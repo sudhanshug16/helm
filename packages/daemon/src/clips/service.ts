@@ -4,7 +4,7 @@
  *  - Serves HTTP Range (`206 Partial Content`) video streaming, thumbnail, and a sleek Loom-style HTML5 watch page
  *    at `/clips/<id>` (playback speed 0.75x–2x, trim-aware playback, clickable transcript, summary, action items, download)
  *  - Reuses `DictationService` for auto-transcription (Sarvam AI / Groq / OpenAI / Gemini / local Whisper)
- *  - Provides AI / extractive title, summary & action-item generation + Agent MCP tools (`helm.clips.*`)
+ *  - Provides extractive title, summary & action-item generation + Agent MCP tools (`helm.clips.*`)
  */
 import { createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -14,7 +14,6 @@ import {
   ClipId,
   ClipRecord,
   ulid,
-  type ClipChapter,
   type ClipHubShare,
   type HubClip,
   type HubClipUploadMeta,
@@ -78,7 +77,7 @@ function formatDurationClock(ms: number): string {
     : `${m}:${String(s).padStart(2, "0")}`;
 }
 
-/** Deterministic extractive fallback for summary & action items when no LLM polish provider is configured. */
+/** Deterministic extractive summary & action items. */
 export function summarizeTranscriptHeuristically(transcript: string, currentTitle?: string): {
   title: string;
   summary: string;
@@ -345,13 +344,11 @@ export class ClipsService {
       throw new Error("Transcribe this clip first before generating a summary.");
     }
     const result = summarizeTranscriptHeuristically(transcript, clip.title);
-    const chapters: ClipChapter[] = clip.chapters.length > 0 ? clip.chapters : [];
     return this.writeMeta({
       ...clip,
       title: result.title,
       summary: result.summary,
       actionItems: result.actionItems,
-      chapters,
       updatedAt: new Date().toISOString(),
     });
   }
@@ -600,13 +597,10 @@ ${thumbUrl ? `<meta property="og:image" content="${thumbUrl}" />` : ""}
 export function registerClipsTools(registry: ToolRegistry, clips: ClipsService): void {
   registry.register({
     name: "helm_clips_list",
-    policyName: "helm.clips.list",
     title: "List recorded Clips",
     description: "List recorded Helm Clips (screen/camera videos) with titles, durations, watch links, and transcript status.",
     input: z.object({ limit: z.number().int().min(1).max(100).default(25) }),
     readOnly: true,
-    riskClass: "read",
-    target: () => "clips",
     run: async ({ limit }) => {
       const items = clips.list().slice(0, limit).map((c) => ({
         id: c.id,
@@ -624,37 +618,28 @@ export function registerClipsTools(registry: ToolRegistry, clips: ClipsService):
 
   registry.register({
     name: "helm_clips_get",
-    policyName: "helm.clips.get",
     title: "Get Clip details",
     description: "Read full details, transcript, summary, and action items for a recorded Helm Clip by ID.",
     input: z.object({ id: ClipId }),
     readOnly: true,
-    riskClass: "read",
-    target: ({ id }) => id,
     run: async ({ id }) => ({ clip: clips.get(id) }),
   });
 
   registry.register({
     name: "helm_clips_transcribe",
-    policyName: "helm.clips.transcribe",
     title: "Transcribe Clip",
     description: "Transcribe a recorded Helm Clip's audio using Helm's configured speech-to-text provider.",
     input: z.object({ id: ClipId }),
     readOnly: false,
-    riskClass: "low_write",
-    target: ({ id }) => id,
     run: async ({ id }) => ({ clip: await clips.transcribe({ id }) }),
   });
 
   registry.register({
     name: "helm_clips_summarize",
-    policyName: "helm.clips.summarize",
     title: "Summarize Clip",
     description: "Generate a title, summary, and action items from a recorded Helm Clip's transcript.",
     input: z.object({ id: ClipId }),
     readOnly: false,
-    riskClass: "low_write",
-    target: ({ id }) => id,
     run: async ({ id }) => ({ clip: await clips.summarize(id) }),
   });
 }

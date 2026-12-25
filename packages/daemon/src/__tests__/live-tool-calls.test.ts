@@ -55,7 +55,6 @@ describe("direct-API runtime: live tool calls", () => {
     const commentary = await stream.waitEvent("message.created", (e) => e.message.runId === runId && e.message.content === "Let me look.");
     const sms = await until(() => toolEvents(runId).find((e) => e.toolCall.id === "toolu_sms_0" && e.toolCall.status === "succeeded"));
     expect(sms.toolCall).toMatchObject({ tool: "android_command", output: { status: "pending" } });
-    expect(sms.toolCall.decisionId).toBeUndefined();
     expect(sms).toMatchObject({ threadId, messageId: commentary.message.id });
     expect(toolEvents(runId).map((e) => [e.toolCall.id, e.toolCall.status])).toEqual([
       ["toolu_list", "running"],
@@ -71,7 +70,6 @@ describe("direct-API runtime: live tool calls", () => {
     // Iteration 2's deltas use its own id, matching its message.created.
     const deltas = stream.frames.flatMap((f) => (f.kind === "event" && f.event.type === "message.delta" && f.event.runId === runId ? [f.event] : []));
     expect(new Set(deltas.map((d) => d.messageId))).toEqual(new Set([commentary.message.id, final.message.id]));
-    expect((await t.rpc("decisions.list", {})).items).toEqual([]);
   });
 
   test("liveToolCall bounds huge input / output / error and leaves small calls untouched", () => {

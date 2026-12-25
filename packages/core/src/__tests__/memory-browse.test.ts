@@ -55,7 +55,7 @@ describe("memory browsing", () => {
     // Metadata-only match (the path), and FTS-hostile syntax falls back safely.
     expect(core.memory.listEpisodes({ query: "SKILL.md" }).episodes.map((e) => e.metadata.title)).toEqual(["QA skill"]);
     expect(() => core.memory.listEpisodes({ query: '"unbalanced AND (' })).not.toThrow();
-    expect(core.memory.listEpisodes({ query: "100%_literal" }).total).toBe(0);
+    expect(core.memory.listEpisodes({ query: "MEMORY%md" }).total).toBe(0);
     core.close();
   });
 

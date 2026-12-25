@@ -14,7 +14,6 @@ import {
   type StudioAskTurn,
   type StudioConnectionMetadata,
   type StudioIssue,
-  type StudioScalar,
   type StudioTextComponent,
   STUDIO_LIMITS,
   studioAttachedIds,
@@ -40,7 +39,7 @@ import {
 } from "./model";
 import { Callout, PageView, TextView, type ViewMode } from "./PageView";
 import { PageRunner, type RunnerState } from "./runner";
-import { STUDIO_SAMPLE_CONNECTION, studioConnections, studioSampleMetadata, studioSampleParams, usesSampleConnection } from "./starters";
+import { STUDIO_SAMPLE_CONNECTION, studioConnections, studioSampleMetadata, studioSampleParams } from "./starters";
 
 /**
  * One open App: Edit (sample data, palette, selection, Builder), Preview (sample data, links and
@@ -54,10 +53,6 @@ export type EditorInitial = {
   selected?: ComponentId;
   builder?: Anchor;
   turns?: StudioAskTurn[];
-  metadata?: Record<string, StudioConnectionMetadata | null>;
-  dialog?: "history";
-  /** Live: params for the first page (harness/tests). */
-  liveParams?: Record<string, StudioScalar>;
   now?: number;
 };
 
@@ -118,10 +113,10 @@ export function StudioEditor(props: EditorProps) {
   const builder = target ?? resumeTarget(pageId);
   const attached = studioAttachedIds(builder);
   const [editingText, setEditingText] = useState<ComponentId>();
-  const [dialog, setDialog] = useState<"history" | "delete" | undefined>(seed?.dialog);
+  const [dialog, setDialog] = useState<"history" | "delete" | undefined>();
   const [publishResult, setPublishResult] = useState<PublishResult>();
   const [publishing, setPublishing] = useState(false);
-  const [metadata, setMetadata] = useState<Record<string, StudioConnectionMetadata | null>>(seed?.metadata ?? {});
+  const [metadata, setMetadata] = useState<Record<string, StudioConnectionMetadata | null>>({});
   const [rootRef, width] = useWidth<HTMLDivElement>();
   const narrow = width < 600;
   const [palette, setPalette] = useState(false);
@@ -163,7 +158,6 @@ export function StudioEditor(props: EditorProps) {
       const m = c === STUDIO_SAMPLE_CONNECTION ? studioSampleMetadata(c, now) : metadata[c];
       if (m) list.push(m);
     }
-    if (!list.some((m) => m.connection === STUDIO_SAMPLE_CONNECTION) && usesSampleConnection(draft)) list.push(studioSampleMetadata(STUDIO_SAMPLE_CONNECTION, now));
     return list;
   }, [draft, metadata]);
   const metadataRef = useRef(metadataList);
@@ -198,7 +192,7 @@ export function StudioEditor(props: EditorProps) {
       docFor: (appId) => appId === latest.current.draft.id ? latest.current.published : otherDocs.current.get(`published:${appId}` as AppId),
       loadDoc: (appId) => loadOther(appId, "published"),
       now: nowFn,
-    }, { appId: draft.id, pageId: start, ...(seed?.liveParams ? { params: seed.liveParams } : {}) });
+    }, { appId: draft.id, pageId: start });
   }, [controller, state.published?.revision, mode === "live"]);
   useEffect(() => () => editRunner.dispose(), [editRunner]);
   useEffect(() => () => previewRunner.dispose(), [previewRunner]);
@@ -524,7 +518,7 @@ export function StudioEditor(props: EditorProps) {
     </header>
 
     {mode === "edit" && state.offline && <div className="px-3 pt-2"><Callout tone="bad" action={<button type="button" className="btn h-6 px-2 text-xs" onClick={() => controller.retry()}>Retry</button>}>{state.offline} Your edits are kept here.</Callout></div>}
-    {mode === "edit" && state.notice && <div className="px-3 pt-2"><Callout tone={state.notice.tone === "bad" ? "bad" : state.notice.tone === "warn" ? "warn" : "info"} live onDismiss={() => controller.dismissNotice()}>{state.notice.text}</Callout></div>}
+    {mode === "edit" && state.notice && <div className="px-3 pt-2"><Callout tone={state.notice.tone} live onDismiss={() => controller.dismissNotice()}>{state.notice.text}</Callout></div>}
 
     {publishResult?.ok && <div className="px-3 pt-2"><Callout tone="ok" live onDismiss={() => setPublishResult(undefined)}
       action={mode !== "live" && <button type="button" className="btn h-6 px-2 text-xs" onClick={() => switchMode("live")}>Open Live</button>}>

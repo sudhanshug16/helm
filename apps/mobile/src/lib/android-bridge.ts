@@ -1,8 +1,8 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import androidControl, {
-  type AndroidCapabilities, type NativeResult, type PermissionKind, type VoiceEvent, type VoiceMode, type VoiceSnippet,
+  type AndroidCapabilities, type NativeResult, type PermissionKind, type VoiceEvent, type VoiceSnippet,
 } from "@helm/android-control";
-import { AndroidCommand, AndroidControlEvent, ulidTime, type CommandId } from "@helm/protocol";
+import { AndroidCommand, AndroidControlEvent, ulidTime } from "@helm/protocol";
 import { Alert } from "react-native";
 import { podRoutes } from "./pod-address";
 import type { PodClient } from "./pod-client";
@@ -28,12 +28,10 @@ export interface BridgeSnapshot {
   error?: string;
   /** Last 12 local Helm Voice events (keyboard, floating bubble, in-app), newest first. Never forwarded. */
   voiceEvents: VoiceEvent[];
-  lastVoiceEvent?: VoiceEvent;
 }
 
 /** Native voice options layered on top of the active pod origin + token. */
 export interface VoiceSyncOptions {
-  mode?: VoiceMode;
   autoPaste?: boolean;
   snippets?: VoiceSnippet[];
 }
@@ -127,7 +125,7 @@ export class AndroidBridge {
   }
 
   private recordVoiceEvent(event: VoiceEvent) {
-    this.update({ voiceEvents: [event, ...this.snapshot.voiceEvents].slice(0, MAX_VOICE_EVENTS), lastVoiceEvent: event });
+    this.update({ voiceEvents: [event, ...this.snapshot.voiceEvents].slice(0, MAX_VOICE_EVENTS) });
     if (event.type === "overlay_started" || event.type === "overlay_stopped") void this.refreshCapabilities().catch(() => undefined);
   }
 
@@ -142,7 +140,6 @@ export class AndroidBridge {
     const desired = settings ? {
       podOrigin: settings.url,
       token: settings.token,
-      ...(voice.mode && { mode: voice.mode }),
       ...(voice.autoPaste !== undefined && { autoPaste: voice.autoPaste }),
       ...(voice.snippets && { snippets: voice.snippets }),
     } : null;
@@ -159,8 +156,8 @@ export class AndroidBridge {
     return androidControl.openImePicker();
   }
 
-  async startVoiceOverlay(autoRecord = false): Promise<NativeResult> {
-    const result = await androidControl.startVoiceOverlay(autoRecord);
+  async startVoiceOverlay(): Promise<NativeResult> {
+    const result = await androidControl.startVoiceOverlay(false);
     await this.refreshCapabilities().catch(() => undefined);
     return result;
   }
@@ -370,7 +367,9 @@ export class AndroidBridge {
           if (node.clickable) refs.add(node.ref);
           stack.push(...node.children);
         }
-        await this.publishSnapshot(command.commandId, snapshot.packageName, JSON.stringify(snapshot.root), signal);
+        await this.report({
+          type: "accessibility_snapshot", commandId: command.commandId, packageName: snapshot.packageName, tree: JSON.stringify(snapshot.root),
+        }, signal);
         this.accessibilityCommand = { packageName: snapshot.packageName, refs };
         return { ok: true };
       }
@@ -381,9 +380,5 @@ export class AndroidBridge {
         }
         return androidControl.performAccessibilityAction(command.target.ref, "click");
     }
-  }
-
-  private publishSnapshot(commandId: CommandId, packageName: string, tree: string, signal: AbortSignal) {
-    return this.report({ type: "accessibility_snapshot", commandId, packageName, tree }, signal);
   }
 }

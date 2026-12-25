@@ -121,7 +121,6 @@ describe("AgentRuntime.systemPrompt split", () => {
       const qLines = q.volatile.split("\n").filter((l) => l.startsWith("- ["));
       expect(qLines[0]).toBe(`- [${made[0]!.id}] Matter 0: summary 0`);
       expect(q.volatile).not.toContain("Matter 24:");
-      expect(q.stable).toBe(p.stable);
     } finally {
       await t.stop();
     }

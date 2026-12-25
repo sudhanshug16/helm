@@ -2,7 +2,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DaemonSystemMethods, RpcMethods } from "@helm/protocol";
+import { DaemonSystemMethods } from "@helm/protocol";
 import { authenticateOwner, isOwnerToken } from "../auth";
 import { resolveConfig } from "../config";
 import {
@@ -123,22 +123,5 @@ describe("shared pod config (pods.json)", () => {
 
     await b.rpc("mesh.remove_peer", { url: a.url });
     expect(read().pods.map((p: { podId?: string }) => p.podId)).toEqual([b.daemon.core.podId]);
-  });
-});
-
-describe("memory browsing over HTTP", () => {
-  test("memory.episodes.list, memory.facts.list and memory.search episodes", async () => {
-    const d = await startDaemon();
-    started.push(d);
-    d.daemon.core.memory.recordEpisode({ kind: "note", content: "Deploy freeze every Friday afternoon.", metadata: { title: "MEMORY.md", path: "MEMORY.md" } });
-    d.daemon.core.memory.upsertFact({ entity: "deploys", predicate: "frozen_on", object: "Friday afternoons" });
-    const episodes = RpcMethods["memory.episodes.list"].output.parse(await d.rpc("memory.episodes.list", {}));
-    expect(episodes.total).toBe(1);
-    expect(episodes.episodes[0]?.metadata.title).toBe("MEMORY.md");
-    const facts = RpcMethods["memory.facts.list"].output.parse(await d.rpc("memory.facts.list", {}));
-    expect(facts).toMatchObject({ total: 1, entities: [{ entity: "deploys", count: 1 }] });
-    const search = RpcMethods["memory.search"].output.parse(await d.rpc("memory.search", { query: "friday deploy" }));
-    expect(search.hits.length).toBeGreaterThan(0);
-    expect(search.episodes?.[0]?.metadata.path).toBe("MEMORY.md");
   });
 });

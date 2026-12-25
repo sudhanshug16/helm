@@ -3,6 +3,8 @@ import {
   isSyncActive,
   PodCapabilities,
   type BrowserCapability,
+  type MeshPeerState,
+  type MeshSyncStats,
   type OpLogEntry,
   type PeerSyncProgress,
   type PodNode,
@@ -33,7 +35,7 @@ export type MeshPodInfo = z.infer<typeof MeshPodInfo>;
 export const HeartbeatBody = z.object({ pod: MeshPodInfo, cursor: z.record(z.string(), z.number()).default({}) });
 export type HeartbeatBody = z.infer<typeof HeartbeatBody>;
 
-export type PeerSource = "config" | "manual" | "tailscale" | "heartbeat";
+export type PeerSource = MeshPeerState["source"];
 
 interface PeerState {
   baseUrl: string;
@@ -53,7 +55,7 @@ interface PeerState {
 interface SyncRun {
   /** Settles once the heartbeat proved the link (auth, reachability, not-self). */
   handshake: Promise<void>;
-  done: Promise<SyncStats>;
+  done: Promise<MeshSyncStats>;
   progress: PeerSyncProgress;
   /** Published to the stream: owner-initiated, or a background run that found work clients must hear about. */
   visible: boolean;
@@ -122,13 +124,6 @@ export const isLoopbackUrl = (url: string): boolean => {
   }
 };
 
-export { detectTailscaleIpv4 } from "./tailscale";
-
-export interface SyncStats {
-  pulled: number;
-  pushed: number;
-}
-
 export function localOs(): PodCapabilities["os"] {
   const p = platform();
   return p === "darwin" ? "macos" : p === "win32" ? "windows" : p === "android" ? "android" : "linux";
@@ -173,14 +168,13 @@ export class SyncManager implements BrowserPeerDirectory {
       version: string;
       /** Read on every call so a live mesh-token change (joining another mesh) takes effect immediately. */
       meshToken: () => string;
-      peers: string[] | { url: string; source: PeerSource; podId?: string; podName?: string }[];
+      peers: { url: string; source: PeerSource; podId?: string; podName?: string }[];
       tailscale: boolean;
       port: number;
       intervalMs: number;
       browserCapabilities: () => BrowserCapability[];
       logger: Logger;
       fetch?: typeof fetch;
-      onPodStatus?: (pod: PodNode) => void;
       onAnchorChanged?: () => void;
       /** Persist a peer learned from an authenticated heartbeat. */
       onPeerLearned?: (peer: { url: string; podId: string; podName: string }) => void;
@@ -195,14 +189,11 @@ export class SyncManager implements BrowserPeerDirectory {
   ) {
     this.tuning = { ...DEFAULT_SYNC_TUNING, ...opts.sync };
     for (const p of opts.peers) {
-      if (typeof p === "string") this.addPeer(p, "config");
-      else {
-        this.addPeer(p.url, p.source);
-        const state = this.peers.get(p.url.replace(/\/$/, ""));
-        if (state) {
-          state.podId ??= p.podId;
-          state.podName ??= p.podName;
-        }
+      this.addPeer(p.url, p.source);
+      const state = this.peers.get(p.url.replace(/\/$/, ""));
+      if (state) {
+        state.podId ??= p.podId;
+        state.podName ??= p.podName;
       }
     }
   }
@@ -249,7 +240,7 @@ export class SyncManager implements BrowserPeerDirectory {
     return removed;
   }
 
-  peerStates(): { baseUrl: string; podId?: string; podName?: string; lastOkAt?: string; lastError?: string; failures: number; source: PeerSource }[] {
+  peerStates(): MeshPeerState[] {
     return [...this.peers.values()].map((p) => ({
       baseUrl: p.baseUrl,
       podId: p.podId,
@@ -453,7 +444,7 @@ export class SyncManager implements BrowserPeerDirectory {
     return run;
   }
 
-  private async runSync(peer: PeerState, run: SyncRun, handshakeOk: () => void, handshakeFailed: (e: unknown) => void): Promise<SyncStats> {
+  private async runSync(peer: PeerState, run: SyncRun, handshakeOk: () => void, handshakeFailed: (e: unknown) => void): Promise<MeshSyncStats> {
     const p = run.progress;
     const core = this.opts.core;
     const { pullChunk, pushChunk, pageBytes, maxPages } = this.tuning;
@@ -668,7 +659,7 @@ export class SyncManager implements BrowserPeerDirectory {
    * the heartbeat proves the link; `done` when the chunked backfill finishes.
    * Rejections are `MeshPeerError`s for handshake failures.
    */
-  startPeerSync(baseUrl: string): { handshake: Promise<void>; done: Promise<SyncStats & { podId?: string; podName?: string }>; progress: () => PeerSyncProgress } {
+  startPeerSync(baseUrl: string): { handshake: Promise<void>; done: Promise<MeshSyncStats & { podId?: string; podName?: string }>; progress: () => PeerSyncProgress } {
     const peer = this.peers.get(baseUrl.replace(/\/$/, ""));
     if (!peer) throw new MeshPeerError(`${baseUrl} is not a peer of this pod.`, "protocol");
     this.registerSelf();
@@ -681,15 +672,10 @@ export class SyncManager implements BrowserPeerDirectory {
     return { handshake: run.handshake, done, progress: () => ({ ...run.progress }) };
   }
 
-  /** Heartbeat + full chunked pull + push with one peer. Throws `MeshPeerError` on failure. */
-  async syncPeerNow(baseUrl: string): Promise<SyncStats & { podId?: string; podName?: string }> {
-    return this.startPeerSync(baseUrl).done;
-  }
-
   /** Sync with every peer now (tests / `mesh.sync` RPC). */
-  async syncNow(): Promise<Record<string, SyncStats | { error: string }>> {
+  async syncNow(): Promise<Record<string, MeshSyncStats | { error: string }>> {
     this.registerSelf();
-    const out: Record<string, SyncStats | { error: string }> = {};
+    const out: Record<string, MeshSyncStats | { error: string }> = {};
     await Promise.all(
       [...this.peers.values()].map(async (p) => {
         try {
@@ -754,7 +740,7 @@ export class SyncManager implements BrowserPeerDirectory {
    * heartbeats register the pod without re-adding peers.
    */
   acceptHeartbeat(body: HeartbeatBody, source: PeerSource | "peer-reply" = "heartbeat", meta: { remoteIp?: string } = {}): HeartbeatBody {
-    const pod = this.opts.core.registerPod({
+    this.opts.core.registerPod({
       id: body.pod.id as PodNode["id"],
       name: body.pod.name,
       baseUrl: body.pod.baseUrl,
@@ -763,7 +749,6 @@ export class SyncManager implements BrowserPeerDirectory {
       version: body.pod.version,
       status: body.pod.status,
     });
-    this.opts.onPodStatus?.(pod);
     if (source === "heartbeat") this.learnPeer(body, meta.remoteIp);
     return { pod: this.selfInfo(), cursor: this.opts.core.getSyncCursor() };
   }

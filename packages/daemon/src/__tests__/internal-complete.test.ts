@@ -40,12 +40,10 @@ async function expectInternalError(p: Promise<unknown>, reason: InternalComplete
 describe("AgentRuntime.complete (codex default)", () => {
   let t: TestDaemon;
   const hubEvents: HelmStreamEvent[] = [];
-  const finished: string[] = [];
 
   beforeAll(async () => {
     t = await startDaemon({ internalModel: "real", env: { PATH: BIN, HOME: work, MOCK_CODEX_LOG: LOG } });
     t.daemon.hub.subscribe((f) => hubEvents.push(f.event));
-    t.daemon.runtime.onRunFinished((info) => finished.push(info.run.id));
   });
   afterAll(async () => {
     await t?.stop();
@@ -54,7 +52,6 @@ describe("AgentRuntime.complete (codex default)", () => {
   beforeEach(() => rmSync(LOG, { force: true }));
 
   test("default internal model is Codex gpt-6-luna, low effort, fast, with fallback", () => {
-    expect(DEFAULT_INTERNAL_MODEL).toMatchObject({ mode: "codex", model: "gpt-6-luna", effort: "low", fast: true, fallback: true });
     expect(t.daemon.runtime.getInternalModel()).toEqual(DEFAULT_INTERNAL_MODEL);
     expect(t.daemon.runtime.internalModelStatus().available.codex).toBe(true);
     expect(t.daemon.runtime.internalModelStatus().effective).toBe("codex");
@@ -93,7 +90,6 @@ describe("AgentRuntime.complete (codex default)", () => {
     expect(t.daemon.core.threads.transcript(thread.id)).toEqual([]);
     expect(hubEvents.some((e) => isSystemInternalEvent(t.daemon.core, e))).toBe(false);
     expect(hubEvents.some((e) => "run" in e && (e as { run: { id: string } }).run.id === res.runId)).toBe(false);
-    expect(finished).not.toContain(res.runId);
 
     // Codex: fresh thread, empty temp cwd, never-ask, read-only, no MCP servers; system as developer instructions.
     const start = inbound("thread/start").at(-1)!.m.params;

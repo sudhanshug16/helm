@@ -12,10 +12,9 @@ import { basename, join } from "node:path";
 import { ElectronChromeExtensions } from "electron-chrome-extensions";
 import type { BrowserExtensionInfo } from "../src/lib/browser-features";
 import type { BrowserStorage } from "./browser-storage";
+import { diag } from "./diagnostics";
 import { findBundledExtensionDir, readManifestInfo, UBLOCK_BUNDLED_KEY } from "./extension-manifest";
 import { purgePoisonedExtensionStorage } from "./extension-storage-rescue";
-
-export { UBLOCK_BUNDLED_KEY, findBundledExtensionDir, readManifestInfo };
 
 export interface ExtensionManagerHost {
   openExtensionTab(url: string, activate: boolean): { webContents: WebContents; window: BrowserWindow };
@@ -140,8 +139,9 @@ export class ExtensionManager {
           this.scheduleEmit();
         };
       }
-    } catch {
-      /* extension host unavailable in minimal test environments */
+    } catch (error) {
+      // Browsing works without extensions, so a broken extension host must not stop the browser.
+      diag.warn("app", "extension host failed to start", { error });
     }
   }
 

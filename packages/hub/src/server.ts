@@ -40,8 +40,6 @@ export interface HubServerOptions {
   fetch?: FetchLike;
   /** Environment to read provider keys from (default `process.env`). */
   env?: Record<string, string | undefined>;
-  /** Git executable (default `git`). */
-  gitBinary?: string;
   /** Allow members to push to `org/shared.git` (default true). */
   orgRepoWritable?: boolean;
   /** Max webhook body size in bytes (default 1 MiB). */
@@ -100,7 +98,6 @@ export function createHubServer(opts: HubServerOptions): HubServer {
     upstreamBases: opts.upstreamBases ?? {},
     cliProxy,
     fetch: opts.fetch ?? ((req) => fetch(req)),
-    gitBinary: opts.gitBinary ?? "git",
     orgRepoWritable: opts.orgRepoWritable ?? true,
     maxWebhookBytes: opts.maxWebhookBytes ?? 1024 * 1024,
     maxClipBytes: opts.maxClipBytes ?? (Number(env.HELM_HUB_MAX_CLIP_BYTES) > 0 ? Number(env.HELM_HUB_MAX_CLIP_BYTES) : DEFAULT_MAX_CLIP_BYTES),
@@ -108,7 +105,7 @@ export function createHubServer(opts: HubServerOptions): HubServer {
   };
 
   try {
-    ensureBareRepo(ctx, orgRepoPath(ctx));
+    ensureBareRepo(orgRepoPath(ctx));
   } catch (err) {
     ctx.log(`could not initialise org repo: ${err instanceof Error ? err.message : String(err)}`);
   }

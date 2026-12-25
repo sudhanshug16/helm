@@ -1,10 +1,10 @@
 import { forwardRef, useCallback, useEffect, useLayoutEffect, useRef, useState, type DragEvent, type ReactNode } from "react";
 import { Archive, Check, FolderOpen, GitBranch, ListTodo, MessageSquare, AppWindow, Bell, BellOff, Blocks, Bot, ExternalLink, Globe, LayoutGrid, PanelLeftClose, Pencil, PictureInPicture2, Pin, Plus, RotateCcw, RotateCw, Volume2, VolumeX, X } from "lucide-react";
-import { isTerminalRunStatus, type AgentRole, type PodBrowserTab, type Thread, type WebApp } from "@helm/protocol";
+import { isTerminalRunStatus, type PodBrowserTab, type Thread, type WebApp } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { helmWaiting, isWaiting, threadWaiting, waitingLabel } from "../lib/attention";
 import { chatLabel, earliestOwnerMessage, sidebarRecentChats } from "../lib/chat-list";
-import { currentTab, focusAddressBar, sortTabs, sortWebApps, urlHost } from "../lib/browser";
+import { currentTab, focusAddressBar, sortTabs, urlHost } from "../lib/browser";
 import { navScopeDisplay, shortcutBadge, shortcutKeycap, stepUpLabel } from "../lib/nav-scope";
 import { modKey } from "../lib/presentation";
 import { liveT3ThreadIds, waitingT3ThreadIds } from "../lib/t3-watches";
@@ -571,85 +571,6 @@ export function BrowserTabRow({ tab, active, badgeIndex, audible, muted, sleepin
       <X size={10} />
     </button>}
   </div>;
-}
-
-/** Standalone Apps list (used in tests and focused views). */
-export function AppsNav() {
-  const {
-    webApps, browserTabs, activeAppId, activeAppTabs, appUnread,
-    openWebApp, newWebAppTab, closeBrowserTab, openWebAppModal, notify,
-  } = useHelmStore(useShallow((state) => ({
-    webApps: state.webApps,
-    browserTabs: state.browserTabs,
-    activeAppId: state.section === "app" ? state.activeAppId : undefined,
-    activeAppTabs: state.activeAppTabs,
-    appUnread: state.appUnread,
-    openWebApp: state.openWebApp,
-    newWebAppTab: state.newWebAppTab,
-    closeBrowserTab: state.closeBrowserTab,
-    openWebAppModal: state.openWebAppModal,
-    notify: state.notify,
-  })));
-  const apps = sortWebApps(webApps);
-  const fail = (error: unknown) => notify(errorText(error));
-
-  return <nav aria-label="Sites" className="mt-4 flex flex-col gap-px px-2.5">
-    <SectionHeader title="Sites" addLabel="Add site" onAdd={() => openWebAppModal({})} />
-    {apps.map((app) => {
-      const appTabs = browserTabs.filter((item) => item.appId === app.id);
-      const mainTab = appTabs[0];
-      const subTabs = appTabs.slice(1);
-      const activeTabId = activeAppId === app.id ? (activeAppTabs[app.id] ?? mainTab?.tabId) : undefined;
-      const mainActive = app.id === activeAppId && (!mainTab || activeTabId === mainTab.tabId);
-      const unread = appUnread[app.id] ?? 0;
-
-      return <div key={app.id} data-app-id={app.id} className="flex flex-col">
-        <div className={cx("group relative flex items-center rounded-md", mainActive ? "bg-active" : "hover:bg-hover")}>
-          <button type="button" aria-current={mainActive ? "page" : undefined} onClick={(event) => { event.currentTarget.blur(); openWebApp(app.id, mainTab?.tabId); }}
-            className={cx(row, "group-hover:pr-7", mainActive ? "text-fg" : "text-fg-2 group-hover:text-fg")}>
-            {mainTab?.loading ? <Spinner size={13} className="shrink-0" /> : <WebAppIcon app={app} favIconUrl={mainTab?.favIconUrl} />}
-            <span className="min-w-0 flex-1 truncate">{app.name}</span>
-            {unread > 0
-              ? <span className="tnum shrink-0 rounded-[5px] bg-info-soft px-1 text-2xs font-semibold text-info group-hover:opacity-0" aria-label={`${unread} unread notifications`}>{unread}</span>
-              : mainTab?.agentActive && <span className="size-1.5 shrink-0 rounded-full bg-info transition-opacity group-hover:opacity-0 group-focus-within:opacity-0" role="img"
-                aria-label="An agent is using this site" title="An agent is using this site" />}
-          </button>
-          <div className="absolute right-1.5 flex items-center gap-0.5">
-            <button type="button" className="icon-btn size-5 opacity-0 group-hover:opacity-100 focus-visible:opacity-100"
-              title={`New tab in ${app.name}`} aria-label={`New tab in ${app.name}`}
-              onClick={() => void newWebAppTab(app.id).catch(fail)}><Plus size={11} /></button>
-          </div>
-        </div>
-        {subTabs.length > 0 && <div role="group" aria-label={`${app.name} tabs`}
-          className="mt-0.5 mb-1 ml-[15px] flex flex-col gap-px border-l border-line pl-2">
-          {subTabs.map((subTab) => {
-            const subActive = app.id === activeAppId && activeTabId === subTab.tabId;
-            const subLabel = subTab.title || urlHost(subTab.url) || app.name;
-            return <div key={subTab.tabId} data-app-subtab={subTab.tabId}
-              className={cx("group/sub relative flex items-center rounded-md", subActive ? "bg-active" : "hover:bg-hover")}>
-              <button type="button" aria-current={subActive ? "page" : undefined} onClick={(event) => { event.currentTarget.blur(); openWebApp(app.id, subTab.tabId); }}
-                className={cx("flex h-[26px] w-full items-center gap-2 rounded-md pr-6 pl-1.5 text-left text-xs transition-colors",
-                  subActive ? "text-fg" : "text-fg-3 group-hover/sub:text-fg-2")}>
-                <SubTabFavicon tab={subTab} />
-                <span className="min-w-0 flex-1 truncate">{subLabel}</span>
-              </button>
-              <button type="button" className="icon-btn absolute right-0.5 size-5 opacity-0 group-hover/sub:opacity-100 focus-visible:opacity-100"
-                title={`Close ${subLabel}`} aria-label={`Close ${subLabel}`}
-                onClick={() => void closeBrowserTab(subTab.tabId).catch(fail)}><X size={10} /></button>
-            </div>;
-          })}
-        </div>}
-      </div>;
-    })}
-    {!apps.length && <button type="button" onClick={() => openWebAppModal({})} className={cx(row, "text-fg-3 hover:bg-hover hover:text-fg-2")}>
-      <Plus size={13} /><span className="truncate">Add site (Slack, Admin, Gmail…)</span></button>}
-  </nav>;
-}
-
-/** Permanent agents first (the default agent leads), then temporary ones. */
-export function sidebarAgents(roles: readonly AgentRole[], defaultRoleId?: AgentRole["id"]): AgentRole[] {
-  const rank = (role: AgentRole) => (role.id === defaultRoleId ? 0 : role.kind === "permanent" ? 1 : 2);
-  return [...roles].sort((a, b) => rank(a) - rank(b));
 }
 
 /**

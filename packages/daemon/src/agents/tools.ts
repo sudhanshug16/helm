@@ -38,7 +38,7 @@ import { BrowserMode, type BrowserRouter } from "../browser/router";
 import type { SlackConnector } from "../events/connectors/slack";
 import type { SlackWorkspaceClient } from "../slack/client";
 import { registerSlackTools } from "../slack/tools";
-import { cliPolicyName, type CliRunner } from "../tools/cli-runner";
+import type { CliRunner } from "../tools/cli-runner";
 import type { McpCallResult, McpClientManager } from "../tools/mcp-client";
 import { T3_IDLE_STATUSES, t3ActiveRun, t3LaunchInfo, t3McpPayload, t3ObservedOutcome, t3ThreadMetadata, type T3McpWatcher } from "../integrations/t3-mcp-watcher";
 import { mcpAccessDeniedMessage, roleAllowsMcpServer } from "./mcp-access";
@@ -337,9 +337,6 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
       skill: SkillSlug.default("general").describe("Skill slug the worker follows (general, builder, browser, or a custom skill)"),
       effort: SkillEffort.optional().describe("Reasoning effort (default: the skill's default, else high)"),
     }),
-    policyName: "helm.thread.handoff",
-    riskClass: "low_write",
-    target: (i) => i.project ?? i.title,
     run: async (i, ctx) => {
       const parent = ctx.threadId && core.getThread(ctx.threadId);
       const origin = ctx.runId && core.runs.get(ctx.runId);
@@ -373,8 +370,6 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
     title: "List projects",
     description: "List projects (e.g. Core, Support, a client). Work and memory are Global unless they belong to one.",
     input: z.object({ includeArchived: z.boolean().default(false) }),
-    policyName: "helm.project.list",
-    riskClass: "read",
     readOnly: true,
     run: async (i) => ({ projects: core.listProjects(i) }),
   });
@@ -389,9 +384,6 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
       color: ProjectColor.optional().describe(`Accent #rrggbb, e.g. ${PROJECT_COLORS.slice(0, 3).join(", ")}`),
       slug: z.string().optional(),
     }),
-    policyName: "helm.project.create",
-    riskClass: "low_write",
-    target: (i) => i.name,
     run: async (i) => ({ project: core.createProject(i) }),
   });
 
@@ -406,9 +398,6 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
       color: ProjectColor.optional(),
       archived: z.boolean().optional(),
     }),
-    policyName: "helm.project.update",
-    riskClass: "low_write",
-    target: (i) => i.project,
     run: async (i) => {
       const id = projectOf(core, i.project).id;
       let project = i.name !== undefined || i.description !== undefined || i.color !== undefined
@@ -432,8 +421,6 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
       project: z.string().optional().describe('Project id/slug, or "global" for tasks in no project. Omit for all.'),
       limit: z.number().int().min(1).max(200).default(50),
     }),
-    policyName: "helm.task.list",
-    riskClass: "read",
     readOnly: true,
     run: async (i) => {
       const r = core.listTasks({ status: i.status, query: i.query, roleId: i.roleId, limit: i.limit, projectId: projectIdOf(core, i.project) });
@@ -446,8 +433,6 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
     title: "Get task",
     description: "Fetch a task with its breadcrumb timeline and conversation.",
     input: z.object({ task: TaskRef }),
-    policyName: "helm.task.get",
-    riskClass: "read",
     readOnly: true,
     run: async (i) => {
       const { task, breadcrumbs } = core.getTask(i.task);
@@ -473,9 +458,6 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
         "Called from an unlinked side chat, the new task is linked to it automatically; pass false to leave the chat unlinked, or true to relink an already-linked side chat.",
       ),
     }),
-    policyName: "helm.task.create",
-    riskClass: "low_write",
-    target: (i) => i.title,
     run: async (i, ctx) => {
       const { project, linkCurrentThread, ...rest } = i;
       const projectId = projectIdOf(core, project) ?? undefined;
@@ -518,9 +500,6 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
         }).nullable().optional().describe("Attach or update the task's pull request (pass null to unlink)"),
       }),
     }),
-    policyName: "helm.task.update",
-    riskClass: "low_write",
-    target: (i) => i.task,
     run: async (i, ctx) => {
       const { project, pr: prPatch, ...patch } = i.patch;
       const projectId = projectIdOf(core, project);
@@ -554,9 +533,6 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
       "shipped = finished and in effect: for code, merged with the main branch's checks green after the merge, not merely merged. Until then leave it in_review. " +
       "Shipping or archiving auto-archives linked side chats; pass `result` to post the outcome to the task board.",
     input: z.object({ task: TaskRef, status: TaskStatus, note: z.string().optional(), result: z.string().optional() }),
-    policyName: "helm.task.move",
-    riskClass: "low_write",
-    target: (i) => `${i.task}:${i.status}`,
     run: async (i, ctx) => {
       const r = core.moveTaskStatus(i.task, i.status, actorOf(ctx), i.note);
       if (i.result) {
@@ -572,9 +548,6 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
     title: "Comment on task",
     description: "Append a comment breadcrumb to a task's timeline.",
     input: z.object({ task: TaskRef, text: z.string().min(1) }),
-    policyName: "helm.task.comment",
-    riskClass: "low_write",
-    target: (i) => i.task,
     run: async (i, ctx) => core.commentOnTask(i.task, i.text, actorOf(ctx)),
   });
 
@@ -583,9 +556,6 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
     title: "Post task result",
     description: "Post a result to the task's conversation (flags the task for the owner's attention).",
     input: z.object({ task: TaskRef, content: z.string().min(1) }),
-    policyName: "helm.task.post_result",
-    riskClass: "low_write",
-    target: (i) => i.task,
     run: async (i, ctx) => ({ message: core.postTaskResult(i.task, { ...authorOf(core, ctx), content: i.content }) }),
   });
 
@@ -596,8 +566,6 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
     title: "List threads",
     description: "List threads (role main chats, side chats, task threads).",
     input: z.object({ roleId: AgentId.optional(), taskId: z.string().optional(), status: ThreadStatus.optional(), limit: z.number().int().min(1).max(200).default(50) }),
-    policyName: "helm.thread.list",
-    riskClass: "read",
     readOnly: true,
     run: async (i) => core.listThreads(i as Parameters<HelmCore["listThreads"]>[0]),
   });
@@ -610,8 +578,6 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
       "(the latest agent message, else the latest message). It never returns the full transcript. To ask that thread for a " +
       "summary, a status update or a follow-up answer, use helm_thread_send instead.",
     input: z.object({ threadId: ThreadId }),
-    policyName: "helm.thread.read",
-    riskClass: "read",
     readOnly: true,
     run: async (i) => threadPeek(core, i.threadId),
   });
@@ -625,8 +591,6 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
       taskId: z.string().optional(),
       autoArchiveOnTaskLand: z.boolean().optional(),
     }),
-    policyName: "helm.thread.create",
-    riskClass: "low_write",
     run: async (i, ctx) => {
       const taskId = i.taskId ? core.getTask(i.taskId).task.id : undefined;
       return {
@@ -640,9 +604,6 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
     title: "Reply in thread",
     description: "Post a message to a thread without waking its agent.",
     input: z.object({ threadId: ThreadId, content: z.string().min(1) }),
-    policyName: "helm.thread.reply",
-    riskClass: "low_write",
-    target: (i) => i.threadId,
     run: async (i, ctx) => ({ message: core.replyToThread(i.threadId, { ...authorOf(core, ctx), content: i.content }) }),
   });
 
@@ -660,9 +621,6 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
       wake: z.boolean().default(true),
       interrupt: z.boolean().default(false).describe("Cancel the thread's running turn(s) first so this message takes effect immediately"),
     }),
-    policyName: "helm.thread.send",
-    riskClass: "low_write",
-    target: (i) => i.threadId,
     run: async (i, ctx) => {
       // Never cancel the calling run itself (an agent messaging its own thread).
       const active = core.listActiveRuns().filter((r) => r.threadId === i.threadId && r.id !== ctx.runId);
@@ -691,9 +649,6 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
       "alternative direction can run in parallel without disturbing the original. The fork does not start a run; use " +
       "helm_thread_send on the returned thread to continue it.",
     input: z.object({ threadId: ThreadId, messageId: MessageId, title: z.string().optional() }),
-    policyName: "helm.thread.branch",
-    riskClass: "low_write",
-    target: (i) => i.threadId,
     run: async (i) => {
       const thread = core.branchThread(i.threadId, i.messageId, { title: i.title });
       return { thread, forkedFrom: { threadId: i.threadId, messageId: i.messageId }, copiedMessages: core.threads.transcript(thread.id).length };
@@ -705,9 +660,6 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
     title: "Archive thread",
     description: "Archive a thread.",
     input: z.object({ threadId: ThreadId }),
-    policyName: "helm.thread.archive",
-    riskClass: "low_write",
-    target: (i) => i.threadId,
     run: async (i) => ({ thread: core.archiveThread(i.threadId) }),
   });
 
@@ -719,9 +671,6 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
       thread: z.string().optional().describe("Side chat thread id (defaults to the current thread)"),
       task: TaskRef.nullable(),
     }),
-    policyName: "helm.thread.link_task",
-    riskClass: "low_write",
-    target: (i) => `${i.thread ?? "current thread"} -> ${i.task ?? "unlinked"}`,
     run: async (i, ctx) => {
       const threadId = i.thread ?? ctx.threadId;
       if (!threadId) throw new Error("No current thread: pass `thread` with the side chat id to link.");
@@ -747,8 +696,6 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
       project: ProjectRef.optional().describe("Only Matters associated with this project (id or slug)"),
       limit: z.number().int().min(1).max(20).default(5),
     }),
-    policyName: "memory.search",
-    riskClass: "read",
     readOnly: true,
     run: async (i) => {
       const matters = await core.matters.search({
@@ -776,9 +723,6 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
       matterId: MatterId.optional().describe("Existing Matter to append to"),
       project: ProjectRef.optional().describe("Associate with this project (default: the thread's project)"),
     }),
-    policyName: "memory.remember",
-    riskClass: "low_write",
-    target: (i) => i.matterId ?? i.title ?? clipText(i.text, 60),
     run: async (i, ctx) => {
       const thread = ctx.threadId ? core.getThread(ctx.threadId) : undefined;
       const projectId = i.project ? projectOf(core, i.project).id : thread?.handoff?.projectId;
@@ -811,8 +755,6 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
     description:
       "List the owner's Habits & Preferences: plain-English standing preferences already included in your context. Use it to find a habit's id before editing or deleting it.",
     input: z.object({}),
-    policyName: "helm.habit.list",
-    riskClass: "read",
     readOnly: true,
     run: async () => ({ habits: core.habits.list().map((h) => ({ id: h.id, text: habitDisplayText(h) })) }),
   });
@@ -828,14 +770,10 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
       id: HabitId.optional().describe("Existing habit to update (from helm_habit_list); omit to create a new habit"),
       text: z.string().trim().min(1).max(1000).describe("The habit in plain English, ideally in the owner's words"),
     }),
-    policyName: "helm.habit.save",
-    riskClass: "low_write",
     readOnly: false,
-    target: (i) => i.id ?? clipText(i.text, 60),
     run: async (i) => {
-      const before = i.id ? core.habits.require(i.id) : undefined;
       const habit = core.habits.upsert({ ...(i.id ? { id: i.id } : {}), contextSummary: i.text });
-      return { habit: { id: habit.id, text: habitDisplayText(habit) }, created: !before };
+      return { habit: { id: habit.id, text: habitDisplayText(habit) }, created: !i.id };
     },
   });
 
@@ -844,10 +782,7 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
     title: "Delete habit",
     description: "Delete one of the owner's habits by id (from helm_habit_list). Only when the owner asks to drop or forget that habit.",
     input: z.object({ id: HabitId.describe("Habit id from helm_habit_list") }),
-    policyName: "helm.habit.delete",
-    riskClass: "low_write",
     readOnly: false,
-    target: (i) => i.id,
     run: async (i) => {
       const habit = core.habits.require(i.id);
       core.habits.delete(habit.id);
@@ -862,8 +797,6 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
     title: "List skills",
     description: "List available skills (on-demand runbooks): slug, title, description and whether it is built in. Read one with skill_read only when the current task matches it.",
     input: z.object({}),
-    policyName: "helm.skill.list",
-    riskClass: "read",
     readOnly: true,
     run: async () => ({
       skills: core.skills.list().map((sk) => ({ slug: sk.slug, title: sk.title, description: sk.description, builtin: sk.builtin })),
@@ -878,8 +811,6 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
       slug: z.string().trim().min(1).max(80).optional().describe("Skill slug, e.g. vendor-payments"),
       id: z.string().trim().min(1).max(80).optional().describe("Skill id (skl_...)"),
     }).refine((v) => !!(v.slug || v.id), { message: "pass slug or id" }),
-    policyName: "helm.skill.read",
-    riskClass: "read",
     readOnly: true,
     run: async (i) => {
       const ref = (i.id ?? i.slug) as string;
@@ -896,8 +827,6 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
     title: "List browser tabs and Web Apps",
     description: "Find configured sidebar Web Apps, pod browser tabs, and delegated Chrome tabs.",
     input: z.object({}),
-    policyName: "browser.tabs",
-    riskClass: "read",
     readOnly: true,
     run: async () => ({
       apps: s.webApps.listApps().map(compactWebApp),
@@ -920,9 +849,6 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
       mode: BrowserMode.default("auto"),
       newTab: z.boolean().optional().describe("With appId: open a fresh sub-tab of the Web App instead of reusing its tab."),
     }).default({ mode: "auto" }),
-    policyName: "browser.open",
-    riskClass: "low_write",
-    target: (i) => i.appId ? s.webApps.listApps().find(({ id }) => id === i.appId)?.url ?? i.appId : i.url ?? "",
     run: async (i) => {
       const userChrome = i.mode === "user-chrome" || (i.mode === "auto" && i.newTab === true && s.extHub.desktopConnected);
       if (userChrome) {
@@ -945,9 +871,6 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
       "Close a browser tab by tabId. mode: managed-pod (pod Chromium tab), user-chrome (a Helm Desktop tab an agent opened; the owner's own tabs " +
       "are refused), auto (user-chrome when tabId is a delegated Helm Desktop tab, else managed-pod).",
     input: DaemonSystemMethods["browser.tabs.close"].input.extend({ mode: BrowserMode.default("auto") }),
-    policyName: "browser.close",
-    riskClass: "low_write",
-    target: (i) => `tab:${i.tabId}`,
     run: async (i) => {
       let userChrome = i.mode === "user-chrome";
       if (i.mode === "auto" && s.extHub.tabs().some(({ tabId }) => tabId === i.tabId)) {
@@ -967,8 +890,6 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
     title: "Browser status",
     description: "Browser capabilities across the mesh: delegated Chrome tabs and managed browsers.",
     input: z.object({}),
-    policyName: "browser.status",
-    riskClass: "read",
     readOnly: true,
     run: async () => ({ local: s.browser.localCapabilities(), chrome: s.extHub.status(), tabs: s.extHub.tabs() }),
   });
@@ -985,10 +906,6 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
       action: BrowserAction,
       timeoutMs: z.number().int().positive().max(120_000).default(15_000),
     }),
-    policyName: (i) => `browser.${i.action.kind}`,
-    policyProbe: "browser.navigate",
-    riskClass: (i) => (i.action.kind === "snapshot_aria" || i.action.kind === "screenshot" ? "read" : "low_write"),
-    target: (i) => (i.action.kind === "navigate" ? i.action.url : i.tabId !== undefined ? `tab:${i.tabId}` : i.mode),
     run: async (i, ctx) => capAriaSnapshot(await s.browser.route({ ...i, ...(ctx.runId ? { runId: ctx.runId } : {}) })),
   });
 
@@ -997,9 +914,6 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
     title: "Request human takeover",
     description: "Ask the human to take over a pod browser or delegated Chrome tab. Automation pauses until they resume.",
     input: z.object({ tabId: z.number().int(), reason: z.string().min(1) }),
-    policyName: "browser.takeover",
-    riskClass: "low_write",
-    target: (i) => `tab:${i.tabId}`,
     run: async (i) => {
       s.browser.requestTakeover(i.tabId, i.reason);
       return { ok: true, paused: true };
@@ -1019,8 +933,6 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
       kind: ActivityKindFilter.default("all").describe("all | web (Web Apps + Browser tabs) | helm (Helm sections) | one kind: web_app, browser_tab, board, task, agent, thread, inbox, app, clip, memory, settings, os_app"),
       query: z.string().trim().max(200).optional().describe("Case-insensitive match on title, URL, app name, or entity id"),
     }),
-    policyName: "helm.activity.read",
-    riskClass: "read",
     readOnly: true,
     run: async (i) => userActivityView(core, i),
   });
@@ -1037,8 +949,6 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
       tool: z.string().optional().describe("Return full inputSchema for this tool (exact name, else substring match)"),
       full: z.boolean().optional().describe("Return every tool's full inputSchema (large)"),
     }),
-    policyName: "mcp.list",
-    riskClass: "read",
     readOnly: true,
     run: async (i, ctx) => {
       const role = ctx.roleId ? core.getRole(ctx.roleId) : undefined;
@@ -1076,11 +986,8 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
   t({
     name: "mcp_call",
     title: "Call MCP tool",
-    description: "Invoke a tool on a registered MCP server (policy-gated as mcp.<server>.<tool>; the server must be in this agent's allowedMcpServers). Returns { result } (the tool's structured/JSON output) or { text }, plus isError / _meta when set.",
+    description: "Invoke a tool on a registered MCP server (the server must be in this agent's allowedMcpServers). Returns { result } (the tool's structured/JSON output) or { text }, plus isError / _meta when set.",
     input: z.object({ server: z.string().min(1), tool: z.string().min(1), arguments: McpArguments.describe("Object with the tool's own parameters") }),
-    policyName: (i) => `mcp.${i.server}.${i.tool}`,
-    policyProbe: "mcp.x.y",
-    target: (i) => i.server,
     run: async (i, ctx) => {
       if (ctx.roleId) {
         const role = core.getRole(ctx.roleId);
@@ -1123,8 +1030,6 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
     title: "List CLIs",
     description: "List CLIs discovered on this pod's PATH plus user-registered CLIs.",
     input: z.object({}),
-    policyName: "shell.list",
-    riskClass: "read",
     readOnly: true,
     run: async () => ({ clis: s.cli.discover().map((c) => ({ name: c.name, description: c.description, custom: c.custom })) }),
   });
@@ -1133,7 +1038,7 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
     name: "cli_run",
     title: "Run CLI",
     description:
-      "Run a CLI installed on this pod with an argv array (no shell). Your context lists the well-known CLIs this pod does not have. Policy-gated as shell.<cli>.<subcommand>.<verb>, e.g. `git status` → shell.git.status.",
+      "Run a CLI installed on this pod with an argv array (no shell). Your context lists the well-known CLIs this pod does not have.",
     input: z.object({
       cli: z.string().min(1),
       args: z.array(z.string()).default([]),
@@ -1141,11 +1046,6 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
       stdin: z.string().optional(),
       timeoutMs: z.number().int().positive().max(600_000).default(60_000),
     }),
-    policyName: (i) => cliPolicyName(i.cli, i.args),
-    policyProbe: "shell.x.y",
-    // A process runs with the daemon user's filesystem and credential access.
-    riskClass: "payments_auth_secrets",
-    target: (i) => [i.cli, ...i.args].join(" ").slice(0, 500),
     run: async (i) => s.cli.run(i),
   });
 
@@ -1156,9 +1056,6 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
     title: "Post to Slack",
     description: "Post a message to a Slack channel or thread.",
     input: z.object({ channel: z.string().min(1), text: z.string().min(1), threadTs: z.string().optional() }),
-    policyName: "slack.post_message",
-    riskClass: "external_comms",
-    target: (i) => i.channel,
     run: async (i) => {
       const slack = s.slack();
       if (slack) return slack.postMessage(i);
@@ -1196,10 +1093,6 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
       ]),
       waitMs: z.number().int().min(0).max(120_000).default(0),
     }),
-    policyName: (i) => `android.${i.command.type}`,
-    policyProbe: "android.sms_send",
-    riskClass: "device_private",
-    target: (i) => ("to" in i.command ? i.command.to : "packageName" in i.command ? (i.command.packageName ?? "") : ""),
     run: async (i, ctx) => {
       const rec = s.android.enqueue(i.command as Parameters<AndroidCommandQueue["enqueue"]>[0], actorOf(ctx));
       if (!i.waitMs) return { commandId: rec.command.commandId, status: rec.status };

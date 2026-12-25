@@ -124,8 +124,6 @@ export const hudHtml = (nativeDrag: boolean) => `<!doctype html>
   .label { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 220px; }
   #pill.has-mic .label { max-width: 150px; }
   .timer { font-variant-numeric: tabular-nums; color: rgba(244,245,247,0.62); font-size: 11px; }
-  .badge { display: none; flex-shrink: 0; height: 18px; padding: 0 7px; border-radius: 999px; align-items: center;
-    font-size: 10px; font-weight: 600; letter-spacing: 0.01em; color: #ede9fe; background: rgba(139, 92, 246, 0.32); }
   #mic { ${nativeDrag ? "-webkit-app-region: no-drag; app-region: no-drag;" : ""}
     display: none; position: relative; flex: none; align-items: center; gap: 1px; height: 30px; padding: 0 7px 0 8px;
     border: 0; border-radius: 999px; cursor: pointer; font: inherit;
@@ -166,18 +164,6 @@ export const hudHtml = (nativeDrag: boolean) => `<!doctype html>
   #reset { border: 0; background: transparent; font: inherit; font-size: 11.5px; color: #93c5fd; cursor: pointer; padding: 4px 0; }
   #reset:hover { color: #bfdbfe; }
   #note { min-width: 0; flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 11px; color: #fbbf24; text-align: right; }
-  /* Talk to Agent: violet identity so it is never confused with Dictate & Paste (emerald/red). */
-  #pill.agent { border-color: rgba(167, 139, 250, 0.55); box-shadow: 0 10px 30px rgba(0,0,0,0.45), 0 0 0 1px rgba(139,92,246,0.25), 0 0 18px rgba(139,92,246,0.35); }
-  #pill.agent .badge { display: inline-flex; }
-  #pill.agent .dot { background: #8b5cf6; }
-  #pill.agent .dot.ok { background: #a78bfa; }
-  #pill.agent .dot.warn { background: #f59e0b; }
-  #pill.agent .dot.spin { background: transparent; border-top-color: #a78bfa; }
-  #pill.agent .bar { background: #c4b5fd; }
-  #pill.agent #mic.temp { color: #ddd6fe; background: rgba(139,92,246,0.24); }
-  #pill.agent #mic.temp::after { background: #a78bfa; }
-  #wrap.agent #pop { border-color: rgba(167,139,250,0.4); }
-  #wrap.agent .tag.temp { color: #ddd6fe; background: rgba(139,92,246,0.26); }
 </style>
 </head>
 <body>
@@ -185,7 +171,6 @@ export const hudHtml = (nativeDrag: boolean) => `<!doctype html>
     <div id="row">
       <div id="pill" title="Drag to move">
         <span class="grip" aria-hidden="true"></span>
-        <span id="badge" class="badge">Agent</span>
         <span id="dot" class="dot"></span>
         <span id="bars" class="bars" style="display:none">
           <span class="bar"></span><span class="bar"></span><span class="bar"></span><span class="bar"></span><span class="bar"></span><span class="bar"></span><span class="bar"></span>
@@ -298,13 +283,11 @@ export const hudHtml = (nativeDrag: boolean) => `<!doctype html>
     });
     function render(state) {
       const phase = state.phase || "idle";
-      const agent = state.mode === "agent";
-      const who = state.target || "agent";
       const picker = state.picker || {};
       const mic = state.mic;
       const micShown = Boolean(hud) && phase === "listening" && Boolean(mic) && mic.devices.length > 0;
-      pill.className = (agent ? "agent" : "") + (micShown ? " has-mic" : "") + (state.dragging ? " dragging" : "");
-      wrap.className = (picker.direction === "up" ? "up" : "down") + (picker.open && micShown ? " open" : "") + (agent ? " agent" : "");
+      pill.className = (micShown ? "has-mic" : "") + (state.dragging ? " dragging" : "");
+      wrap.className = (picker.direction === "up" ? "up" : "down") + (picker.open && micShown ? " open" : "");
       micBtn.className = (micShown ? "show" : "") + (picker.open ? " open" : "") + (mic && mic.isTemporary ? " temp" : "") + (mic && mic.switching ? " switching" : "");
       micBtn.setAttribute("aria-expanded", picker.open ? "true" : "false");
       if (micShown) renderMics(mic);
@@ -317,17 +300,17 @@ export const hudHtml = (nativeDrag: boolean) => `<!doctype html>
           const h = Math.max(3, Math.min(17, Math.round(3 + lv * 14 * weights[i] * jitter)));
           b.style.height = h + "px";
         });
-        label.textContent = state.detail || (agent ? "Listening for " + who + "\\u2026" : "Listening");
+        label.textContent = state.detail || "Listening";
         timer.textContent = fmt(state.durationMs);
       } else if (phase === "transcribing" || phase === "polishing") {
         dot.className = "dot spin";
         bars.style.display = "none";
-        label.textContent = state.detail || (agent ? "Sending to " + who + "\\u2026" : phase === "polishing" ? "Polishing\\u2026" : "Transcribing\\u2026");
+        label.textContent = state.detail || (phase === "polishing" ? "Polishing\\u2026" : "Transcribing\\u2026");
         timer.textContent = state.durationMs ? fmt(state.durationMs) : "";
       } else if (phase === "done") {
         dot.className = "dot ok";
         bars.style.display = "none";
-        label.textContent = state.detail || (agent ? "Sent to " + who + " \\u2713" : "Pasted");
+        label.textContent = state.detail || "Pasted";
         timer.textContent = "";
       } else if (phase === "error") {
         dot.className = "dot warn";

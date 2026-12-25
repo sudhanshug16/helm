@@ -50,3 +50,28 @@ test("screenshot captures a CSS-size JPEG using layout metrics only", async () =
   await shot(true);
   expect(calls.at(-1)!.params).toEqual({ format: "jpeg", quality: 80, captureBeyondViewport: true, clip: { x: 0, y: 0, width: 1000, height: 3000, scale: 0.5 } });
 });
+
+test("press sends full key events and type with submit presses Enter", async () => {
+  let calls: { method: string; params?: Record<string, unknown> }[] = [];
+  const cdp = (async (method: string, params?: Record<string, unknown>) => {
+    calls.push({ method, params });
+    if (method === "DOM.describeNode") return { node: { nodeName: "INPUT", attributes: [] } };
+    return {};
+  }) as Cdp;
+  const refs = new Map([["r-1", { backendNodeId: 7, role: "textbox" }]]);
+  const keys = async (action: Parameters<typeof runBrowserAction>[0]) => {
+    calls = [];
+    await runBrowserAction(action, cdp, refs, "r");
+    return calls.filter((call) => call.method === "Input.dispatchKeyEvent").map((call) => call.params);
+  };
+  const enter = [
+    { type: "keyDown", key: "Enter", text: "\r", windowsVirtualKeyCode: 13 },
+    { type: "keyUp", key: "Enter", windowsVirtualKeyCode: 13 },
+  ];
+  expect(await keys({ kind: "press", key: "Enter" })).toMatchObject(enter);
+  expect(await keys({ kind: "type", ref: "r-1", text: "hi", submit: true })).toMatchObject(enter);
+  expect(await keys({ kind: "press", key: "Backspace" })).toMatchObject([{ type: "rawKeyDown", windowsVirtualKeyCode: 8 }, { type: "keyUp" }]);
+  expect(await keys({ kind: "press", key: "a", ref: "r-1" })).toMatchObject([{ type: "keyDown", text: "a", code: "KeyA", windowsVirtualKeyCode: 65 }, { type: "keyUp" }]);
+  expect(await keys({ kind: "press", key: "Control+a" })).toMatchObject([{ type: "rawKeyDown", key: "a", modifiers: 2 }, { type: "keyUp", modifiers: 2 }]);
+  await expect(keys({ kind: "press", key: "a" })).rejects.toThrow("Pass the ref");
+});

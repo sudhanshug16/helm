@@ -13,7 +13,7 @@
 import type { ClipRecord } from "@helm/protocol";
 import { bubbleCircle, type CameraBubbleCorner } from "./clip-bubble-geometry";
 import { publishClipToHub } from "./clip-hub";
-import { getDesktopBridge, type DesktopCameraBubbleInput, type DesktopClipHudState } from "./desktop-bridge";
+import { getDesktopBridge, type DesktopCameraBubbleInput, type DesktopClipHudState, type DesktopClipSpool } from "./desktop-bridge";
 import { tokenForPod } from "./pod-config";
 import { useHelmStore } from "../store/useHelmStore";
 
@@ -45,20 +45,29 @@ export interface ClipRecorderState {
   durationMs: number;
   level: number;
   bytesSpool: number;
+  /** Disk spool of the recording in progress (until its upload settles). */
+  spoolId?: string;
   error?: string;
   options?: ClipRecordOptions;
+}
+
+/** Local spools left to recover: not uploaded yet, and not the recording still in progress. */
+export function recoverableSpools(spools: readonly DesktopClipSpool[], activeSpoolId = state.spoolId): DesktopClipSpool[] {
+  return spools.filter((s) => s.status !== "uploaded" && s.id !== activeSpoolId);
 }
 
 type Listener = (state: ClipRecorderState) => void;
 
 const listeners = new Set<Listener>();
-let state: ClipRecorderState = {
+const IDLE = {
   phase: "idle",
   countdown: 0,
   durationMs: 0,
   level: 0,
   bytesSpool: 0,
-};
+  spoolId: undefined,
+} satisfies ClipRecorderState;
+let state: ClipRecorderState = IDLE;
 
 function setState(patch: Partial<ClipRecorderState>): void {
   state = { ...state, ...patch };
@@ -187,7 +196,6 @@ export function getClipPreviewStream(): MediaStream | undefined {
 interface ActiveSession {
   spoolId: string;
   options: ClipRecordOptions;
-  mimeType: string;
   recorder: MediaRecorder;
   streams: MediaStream[];
   audioCtx?: AudioContext;
@@ -208,8 +216,14 @@ interface ActiveSession {
 }
 
 let active: ActiveSession | undefined;
-let starting = false;
-let countdownTimer: ReturnType<typeof setInterval> | undefined;
+/** A start that has no session yet (opening devices, counting down, creating the spool). */
+interface PendingStart {
+  cancelled: boolean;
+  /** Ends a running countdown early. */
+  endCountdown?: () => void;
+}
+
+let starting: PendingStart | undefined;
 
 function syncHud(hud: DesktopClipHudState): void {
   try { getDesktopBridge()?.clips?.updateHud(hud); } catch { /* ignore */ }
@@ -254,25 +268,38 @@ export async function startClipRecording(
   }
 
   setState({ error: undefined, options });
-  starting = true;
+  const start: PendingStart = { cancelled: false };
+  starting = start;
   try {
-    await runClipRecording(options, bridge, onClipReady);
+    await runClipRecording(start, options, bridge, onClipReady);
   } finally {
-    starting = false;
+    starting = undefined;
   }
 }
 
 type ClipsBridge = NonNullable<NonNullable<ReturnType<typeof getDesktopBridge>>["clips"]>;
 
-async function runClipRecording(options: ClipRecordOptions, bridge: ClipsBridge, onClipReady?: (clip: ClipRecord) => void): Promise<void> {
+async function runClipRecording(start: PendingStart, options: ClipRecordOptions, bridge: ClipsBridge, onClipReady?: (clip: ClipRecord) => void): Promise<void> {
   const streams: MediaStream[] = [];
   let bubbleFeed: BubbleFeed | undefined;
+  let canvasTimer: ReturnType<typeof setInterval> | undefined;
+  let audioCtx: AudioContext | undefined;
+  let spoolId: string | undefined;
   /** Undo everything opened before the session exists (cancelled countdown, device / setup errors). */
   const cleanupStart = () => {
     bubbleFeed?.stop();
     bubbleFeed = undefined;
+    if (canvasTimer) clearInterval(canvasTimer);
+    void audioCtx?.close().catch(() => {});
     stopStreams(streams);
     previewStream = undefined;
+    active = undefined;
+    if (spoolId) void bridge.deleteSpool(spoolId).catch(() => {});
+    syncHud({ phase: "idle" });
+  };
+  /** Call after every await: the user may have cancelled while it was pending. */
+  const throwIfCancelled = () => {
+    if (start.cancelled) throw new Error("Clip recording cancelled");
   };
   try {
     let screenStream: MediaStream | undefined;
@@ -316,6 +343,7 @@ async function runClipRecording(options: ClipRecordOptions, bridge: ClipsBridge,
         }
       }
       streams.push(screenStream);
+      throwIfCancelled();
     }
 
     if (options.mode === "camera" || options.mode === "screen-cam") {
@@ -329,6 +357,7 @@ async function runClipRecording(options: ClipRecordOptions, bridge: ClipsBridge,
         audio: false,
       });
       streams.push(camStream);
+      throwIfCancelled();
     }
 
     if (options.includeMic) {
@@ -342,6 +371,7 @@ async function runClipRecording(options: ClipRecordOptions, bridge: ClipsBridge,
         video: false,
       });
       streams.push(micStream);
+      throwIfCancelled();
     }
 
     // The camera <video> feeds both the composite and the live floating bubble (one camera open, total).
@@ -353,6 +383,7 @@ async function runClipRecording(options: ClipRecordOptions, bridge: ClipsBridge,
       camVideo.muted = true;
       camVideo.playsInline = true;
       await camVideo.play();
+      throwIfCancelled();
       const request = cameraBubbleRequest(options);
       if (request) {
         bubbleFeed = startBubbleFeed(camVideo, request);
@@ -364,39 +395,28 @@ async function runClipRecording(options: ClipRecordOptions, bridge: ClipsBridge,
       let remaining = Math.min(5, Math.max(1, Math.round(options.countdownSec)));
       setState({ phase: "countdown", countdown: remaining, durationMs: 0, level: 0, bytesSpool: 0 });
       syncHud({ phase: "countdown", countdown: remaining });
-      const completed = await new Promise<boolean>((resolve) => {
-        countdownTimer = setInterval(() => {
+      await new Promise<void>((resolve) => {
+        const timer = setInterval(() => {
           remaining -= 1;
           if (remaining <= 0) {
-            clearInterval(countdownTimer);
-            countdownTimer = undefined;
-            resolve(true);
+            finish();
             return;
           }
           setState({ countdown: remaining });
           syncHud({ phase: "countdown", countdown: remaining });
         }, 1000);
-        // Allow cancel during countdown by resolving false if phase flipped to idle
-        const checkCancel = () => {
-          if (state.phase === "idle" && countdownTimer) {
-            clearInterval(countdownTimer);
-            countdownTimer = undefined;
-            resolve(false);
-          }
+        const finish = () => {
+          clearInterval(timer);
+          start.endCountdown = undefined;
+          resolve();
         };
-        listeners.add(checkCancel);
-        setTimeout(() => listeners.delete(checkCancel), (options.countdownSec + 1) * 1000);
+        start.endCountdown = finish;
       });
-      if (!completed || state.phase === "idle") {
-        syncHud({ phase: "idle" });
-        cleanupStart();
-        return;
-      }
+      throwIfCancelled();
     }
 
     // Build video stream (direct or canvas-composited with circular webcam bubble).
     let outputVideoStream: MediaStream;
-    let canvasTimer: ReturnType<typeof setInterval> | undefined;
     let width = 1280;
     let height = 720;
     let captureThumbCanvas: (() => string | undefined) | undefined;
@@ -407,6 +427,7 @@ async function runClipRecording(options: ClipRecordOptions, bridge: ClipsBridge,
       screenVideo.muted = true;
       screenVideo.playsInline = true;
       await screenVideo.play();
+      throwIfCancelled();
 
       const cam = camVideo;
       const rawW = screenVideo.videoWidth || 1280;
@@ -494,7 +515,6 @@ async function runClipRecording(options: ClipRecordOptions, bridge: ClipsBridge,
     }
 
     // Mix mic + system audio and tap 16kHz mono PCM for instant zero-ffmpeg STT transcription.
-    let audioCtx: AudioContext | undefined;
     let analyser: AnalyserNode | undefined;
     let pcmProcessor: ScriptProcessorNode | undefined;
     const mixedTracks: MediaStreamTrack[] = [...outputVideoStream.getVideoTracks()];
@@ -534,10 +554,11 @@ async function runClipRecording(options: ClipRecordOptions, bridge: ClipsBridge,
 
     const combinedStream = new MediaStream(mixedTracks);
     const mimeType = pickVideoMimeType();
-    const spoolId = `spool_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    spoolId = `spool_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     const defaultTitle = options.title?.trim()
       || `${options.sourceName ? `${options.sourceName} · ` : ""}${new Date().toLocaleString("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}`;
 
+    setState({ spoolId });
     await bridge.startSpool({
       id: spoolId,
       title: defaultTitle,
@@ -546,6 +567,7 @@ async function runClipRecording(options: ClipRecordOptions, bridge: ClipsBridge,
       hasCamera: options.mode === "camera" || options.mode === "screen-cam",
       hasAudio: micAudioTracks.length > 0,
     });
+    throwIfCancelled();
 
     const recorder = new MediaRecorder(combinedStream, {
       mimeType,
@@ -556,7 +578,6 @@ async function runClipRecording(options: ClipRecordOptions, bridge: ClipsBridge,
     const session: ActiveSession = {
       spoolId,
       options,
-      mimeType,
       recorder,
       streams,
       audioCtx,
@@ -637,9 +658,12 @@ async function runClipRecording(options: ClipRecordOptions, bridge: ClipsBridge,
     }, 150);
   } catch (error) {
     cleanupStart();
-    syncHud({ phase: "idle" });
+    if (start.cancelled) {
+      setState(IDLE);
+      return;
+    }
     const msg = error instanceof Error ? error.message : String(error);
-    setState({ phase: "idle", error: msg });
+    setState({ ...IDLE, error: msg });
     useHelmStore.getState().notify(`Could not start clip recording: ${msg}`);
   }
 }
@@ -661,7 +685,7 @@ async function finalizeSession(session: ActiveSession, onClipReady?: (clip: Clip
     if (bridge) await bridge.deleteSpool(session.spoolId).catch(() => {});
     const shouldRestart = session.restarting;
     const prevOpts = session.options;
-    setState({ phase: "idle", durationMs: 0, level: 0, bytesSpool: 0 });
+    setState(IDLE);
     if (shouldRestart) {
       void startClipRecording(prevOpts, onClipReady);
     }
@@ -689,7 +713,7 @@ async function finalizeSession(session: ActiveSession, onClipReady?: (clip: Clip
     }) as { clip: ClipRecord };
 
     let clip = uploaded.clip;
-    setState({ phase: "idle", durationMs: 0, level: 0, bytesSpool: 0 });
+    setState(IDLE);
     onClipReady?.(clip);
     store.notify(`Saved clip "${clip.title}"`);
 
@@ -712,7 +736,7 @@ async function finalizeSession(session: ActiveSession, onClipReady?: (clip: Clip
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
     if (bridge) await bridge.markSpool({ id: session.spoolId, status: "error", error: msg }).catch(() => {});
-    setState({ phase: "idle", error: msg });
+    setState({ phase: "idle", spoolId: undefined, error: msg });
     useHelmStore.getState().notify(`Clip saved locally on disk (upload failed: ${msg})`);
   }
 }
@@ -745,13 +769,14 @@ export function stopClipRecording(): void {
 }
 
 export function cancelClipRecording(): void {
-  if (countdownTimer) {
-    clearInterval(countdownTimer);
-    countdownTimer = undefined;
-  }
   syncHud({ phase: "idle" });
   if (!active) {
-    setState({ phase: "idle", countdown: 0, durationMs: 0, level: 0, bytesSpool: 0 });
+    if (starting) {
+      starting.cancelled = true;
+      starting.endCountdown?.();
+    }
+    // While finishing, the spool is still uploading: keep `spoolId` so it is not offered for deletion.
+    setState(state.phase === "finishing" ? { ...IDLE, spoolId: state.spoolId } : IDLE);
     return;
   }
   active.discarded = true;

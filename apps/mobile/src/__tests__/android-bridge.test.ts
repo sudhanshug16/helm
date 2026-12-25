@@ -19,7 +19,6 @@ test("records the last 12 native voice events and refreshes capabilities on over
   const snapshot = bridge.getSnapshot();
   expect(snapshot.voiceEvents).toHaveLength(12);
   expect(snapshot.voiceEvents[0]!.text).toBe("t13");
-  expect(snapshot.lastVoiceEvent?.text).toBe("t13");
   androidCalls.length = 0;
   emitAndroid("onVoiceEvent", { type: "overlay_started", at: new Date().toISOString() });
   await Promise.resolve();

@@ -14,7 +14,6 @@ import { DiagLogEntry, formatDiagEntry, redactDiagText } from "./diag-log";
  * {@link redactChatDebugSnapshot} on every snapshot they touch.
  */
 
-export const CHAT_DEBUG_SCHEME = "helm:";
 export const CHAT_DEBUG_SNAPSHOT_VERSION = 1;
 /** Largest snapshot (JSON + Markdown) a Hub accepts. */
 export const CHAT_DEBUG_MAX_BYTES = 2 * 1024 * 1024;

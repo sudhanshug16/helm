@@ -1,7 +1,6 @@
 /**
  * System-wide Helm Dictation (Wispr Flow alternative) for Electron main process:
  * - Global hotkey registration (`Alt+Space` default, customizable; bare modifiers like Right Option on macOS via `modifier-hotkey.ts`)
- * - Optional second "Talk to Agent" hotkey (`mode: "agent"`): same capture pipeline, transcript goes to an agent thread
  * - Crash-safe incremental audio spooling to `~/.helm/dictation/recordings/` (2s chunks appended directly to disk so 10m+ recordings are never lost)
  * - Non-focus-stealing draggable floating HUD (Dictation Pill) that remembers its last position, with an
  *   in-pill microphone switcher (temporary override, switchable mid-recording)
@@ -17,7 +16,7 @@ import {
 import type {
   DesktopDictationHudState, DesktopDictationPermissions, DesktopDictationSpool,
 } from "../src/lib/desktop-bridge";
-import { formatAcceleratorLabel, isSingleModifierShortcut, shortcutsCollide } from "../src/lib/shortcut-recorder";
+import { formatAcceleratorLabel, isSingleModifierShortcut } from "../src/lib/shortcut-recorder";
 import { EVENTS } from "./channels";
 import { diag } from "./diagnostics";
 import { frontmostAppName, preventPanelActivation } from "./mac-panel";
@@ -70,83 +69,15 @@ async function detectFrontmostAppName(platform: NodeJS.Platform, run: RunCommand
   return undefined;
 }
 
-/** Frontmost OS app + window title (Talk to Agent context). Every field is best-effort. */
-export interface FrontmostWindowInfo {
-  appName?: string;
-  windowTitle?: string;
-}
-
-/**
- * The window title needs Accessibility on macOS; without it System Events throws, which the
- * `try` swallows so the app name still comes back. One osascript round-trip, short timeout.
- */
-const FRONTMOST_WINDOW_SCRIPT = [
-  'tell application "System Events"',
-  "set p to first application process whose frontmost is true",
-  "set n to name of p",
-  'set t to ""',
-  "try",
-  "set t to name of front window of p",
-  "end try",
-  "end tell",
-  "return n & linefeed & t",
-];
-
-/** Parse `name\ntitle` printed by {@link FRONTMOST_WINDOW_SCRIPT} (missing value / empty → undefined). */
-export function parseFrontmostWindowOutput(stdout: string): FrontmostWindowInfo {
-  const [rawName = "", ...rest] = stdout.split(/\r?\n/);
-  const clean = (value: string, max: number) => {
-    const text = value.trim();
-    return text && text !== "missing value" ? text.slice(0, max) : undefined;
-  };
-  const appName = clean(rawName, 200);
-  const windowTitle = clean(rest.join(" "), 500);
-  return { ...(appName && { appName }), ...(windowTitle && windowTitle !== appName && { windowTitle }) };
-}
-
-async function detectFrontmostWindow(platform: NodeJS.Platform): Promise<FrontmostWindowInfo> {
-  try {
-    if (platform === "darwin") {
-      const res = await runCommand("osascript", FRONTMOST_WINDOW_SCRIPT.flatMap((line) => ["-e", line]), 1200);
-      return res.ok && res.stdout ? parseFrontmostWindowOutput(res.stdout) : {};
-    }
-    if (platform === "linux") {
-      const [title, pid] = await Promise.all([
-        runCommand("xdotool", ["getactivewindow", "getwindowname"], 800),
-        runCommand("xdotool", ["getactivewindow", "getwindowpid"], 800),
-      ]);
-      let appName: string | undefined;
-      if (pid.ok && /^\d+$/.test(pid.stdout)) {
-        try { appName = readFileSync(`/proc/${pid.stdout}/comm`, "utf8").trim() || undefined; } catch { /* best effort */ }
-      }
-      const windowTitle = title.ok && title.stdout ? title.stdout.slice(0, 500) : undefined;
-      return { ...(appName && { appName }), ...(windowTitle && { windowTitle }) };
-    }
-  } catch { /* never block Talk to Agent on OS introspection */ }
-  return {};
-}
-
-/** What the owner was looking at when Talk to Agent started (sent with `mode: "agent"` toggles). */
-export interface DictationViewInfo {
-  /** Any Helm window (main or a popped-out Web App) is focused. */
-  helmFocused: boolean;
-  focusedOsApp?: string;
-  focusedOsWindowTitle?: string;
-}
-
 export interface DictationManagerOptions {
   /** Directory for crash-safe local audio spools (defaults to `~/.helm/dictation/recordings`). */
   spoolDir?: string;
   /** Returns the currently visible native browser tab webContents (if any), for direct paste inside Web Apps. */
   activeBrowserContents?: () => WebContents | undefined;
-  /** Bring the window hosting Chat (`section:agents` pop-out or main) to the front for Talk to Agent. */
-  focusAgentsWindow?: () => BrowserWindow | undefined;
   /** `app.getAppPath()`, used to find a dev-built `resources/bin/helm-modifier-key`. */
   appRoot?: string;
   /** Override for tests. */
   modifierMonitor?: ModifierHotkeyMonitor;
-  /** Override for tests: monitor for a single-modifier Talk to Agent hotkey. */
-  agentModifierMonitor?: ModifierHotkeyMonitor;
   /** Override for tests (defaults to `process.platform`). */
   platform?: NodeJS.Platform;
   /** Override for tests: the in-process macOS front app lookup. */
@@ -172,16 +103,9 @@ const DEFAULT_HUD_IDLE_DESTROY_MS = 60_000;
 /** What the pill page renders (renderer state + main-owned mic list / drag state). */
 type HudRenderState = DesktopDictationHudState & { picker?: { open: boolean; direction: "down" | "up" }; dragging?: boolean };
 
-/** Which voice mode a hotkey drives: paste at cursor, or hand the transcript to an agent thread. */
-export type DictationHotkeyMode = "dictate" | "agent";
-
 export interface DictationShortcutInput {
   enabled: boolean;
   shortcut: string;
-  /** Optional second hotkey for Talk to Agent (empty / omitted = disabled). */
-  agentShortcut?: string;
-  /** Display name of the target agent (HUD fallback labels). */
-  agentName?: string;
 }
 
 export interface DictationShortcutRegistration {
@@ -190,16 +114,11 @@ export interface DictationShortcutRegistration {
   error?: string;
   /** e.g. `permission_denied` when a single-modifier hotkey lacks Accessibility / Input Monitoring. */
   errorCode?: string;
-  /** True when every configured hotkey registered (an empty hotkey counts as fine). */
+  /** True when the hotkey registered (an empty hotkey counts as fine). */
   ok: boolean;
-  agentRegistered?: boolean;
-  agentShortcut?: string;
-  agentError?: string;
-  /** `conflict` when it equals the Dictation hotkey; otherwise the same codes as `errorCode`. */
-  agentErrorCode?: string;
 }
 
-type SlotRegistration = { registered: boolean; error?: string; errorCode?: string };
+type HotkeyResult = { registered: boolean; error?: string; errorCode?: string };
 
 type HudDisplay = Pick<Electron.Display, "id" | "workArea">;
 type HudPosition = { displayId: number; left: number; top: number };
@@ -236,11 +155,10 @@ export function dictationHudPoint(_displays: HudDisplay[], active: HudDisplay, [
 
 export class DictationManager {
   private readonly spoolDir: string;
-  /** Accelerators currently bound through `globalShortcut`, per mode. */
-  private readonly accelerators: Partial<Record<DictationHotkeyMode, string>> = {};
-  private readonly modifierMonitors: Record<DictationHotkeyMode, ModifierHotkeyMonitor>;
+  /** Accelerator currently bound through `globalShortcut`. */
+  private accelerator?: string;
+  private readonly modifierMonitor: ModifierHotkeyMonitor;
   private readonly platform: NodeJS.Platform;
-  private agentName?: string;
   private cancelRegistered = false;
   private hud?: BrowserWindow;
   private hudIdleTimer?: ReturnType<typeof setTimeout>;
@@ -268,81 +186,49 @@ export class DictationManager {
     this.positionPath = join(this.spoolDir, ".hud-position");
     try { this.hudPosition = JSON.parse(readFileSync(this.positionPath, "utf8")); } catch { /* First use. */ }
     this.platform = opts.platform ?? process.platform;
-    const monitor = (mode: DictationHotkeyMode) => new ModifierHotkeyMonitor({
+    this.modifierMonitor = opts.modifierMonitor ?? new ModifierHotkeyMonitor({
       findBinary: () => findModifierHotkeyBinary(opts.appRoot),
       onFailure: (code, error) => {
-        console.warn(`[dictation] ${mode} modifier hotkey stopped (${code}): ${error}`);
-        diag.warn("dictation", "modifier hotkey stopped", { mode, code, error });
+        console.warn(`[dictation] modifier hotkey stopped (${code}): ${error}`);
+        diag.warn("dictation", "modifier hotkey stopped", { code, error });
       },
     });
-    this.modifierMonitors = {
-      dictate: opts.modifierMonitor ?? monitor("dictate"),
-      agent: opts.agentModifierMonitor ?? monitor("agent"),
-    };
   }
 
   /* --------------------------- global hotkey ---------------------------- */
 
   /**
-   * (Re)register both global hotkeys: the Dictation hotkey (`mode: "dictate"`) and the optional
-   * Talk to Agent hotkey (`mode: "agent"`). Each accepts an Electron accelerator or, on macOS, a bare
-   * single modifier (tap toggles, hold is push-to-talk). Identical hotkeys are rejected for the agent.
+   * (Re)register the global Dictation hotkey: an Electron accelerator or, on macOS, a bare single
+   * modifier (tap toggles, hold is push-to-talk).
    */
   async configureShortcut(input: DictationShortcutInput): Promise<DictationShortcutRegistration> {
     const generation = ++this.shortcutGeneration;
     this.unregisterShortcut();
     const accel = (input.shortcut ?? "").trim();
-    const agentAccel = (input.agentShortcut ?? "").trim();
-    this.agentName = input.agentName?.trim() || undefined;
-    if (!input.enabled || this.disposed) {
-      return { ok: true, registered: false, shortcut: accel, agentRegistered: false, agentShortcut: agentAccel };
-    }
+    if (!input.enabled || this.disposed) return { ok: true, registered: false, shortcut: accel };
 
-    const primary: SlotRegistration = accel ? await this.registerSlot("dictate", accel, generation) : { registered: false };
-    let agent: SlotRegistration = { registered: false };
-    if (agentAccel) {
-      if (generation !== this.shortcutGeneration) {
-        agent = { registered: false, errorCode: "superseded", error: "Hotkey changed while registering." };
-      } else if (shortcutsCollide(accel, agentAccel, this.platform === "darwin")) {
-        agent = {
-          registered: false,
-          errorCode: "conflict",
-          error: `${formatAcceleratorLabel(agentAccel, this.platform === "darwin")} is already your Dictate & Paste hotkey. Pick a different key for Talk to Agent.`,
-        };
-      } else {
-        agent = await this.registerSlot("agent", agentAccel, generation);
-      }
-    }
-
-    diag[(!accel || primary.registered) && (!agentAccel || agent.registered) ? "info" : "warn"]("dictation", "hotkeys configured", {
-      shortcut: accel, registered: primary.registered, errorCode: primary.errorCode, error: primary.error,
-      agentShortcut: agentAccel, agentRegistered: agent.registered, agentErrorCode: agent.errorCode, agentError: agent.error,
+    const result: HotkeyResult = accel ? await this.registerHotkey(accel, generation) : { registered: false };
+    const ok = !accel || result.registered;
+    diag[ok ? "info" : "warn"]("dictation", "hotkeys configured", {
+      shortcut: accel, registered: result.registered, errorCode: result.errorCode, error: result.error,
     });
     return {
-      ok: (!accel || primary.registered) && (!agentAccel || agent.registered),
-      registered: primary.registered,
+      ok,
+      registered: result.registered,
       shortcut: accel,
-      ...(primary.error && { error: primary.error }),
-      ...(primary.errorCode && { errorCode: primary.errorCode }),
-      agentRegistered: agent.registered,
-      agentShortcut: agentAccel,
-      ...(agent.error && { agentError: agent.error }),
-      ...(agent.errorCode && { agentErrorCode: agent.errorCode }),
+      ...(result.error && { error: result.error }),
+      ...(result.errorCode && { errorCode: result.errorCode }),
     };
   }
 
-  private async registerSlot(mode: DictationHotkeyMode, accel: string, generation: number): Promise<SlotRegistration> {
-    if (isSingleModifierShortcut(accel)) {
-      return this.registerModifierShortcut(mode, accel, generation);
-    }
+  private async registerHotkey(accel: string, generation: number): Promise<HotkeyResult> {
+    if (isSingleModifierShortcut(accel)) return this.registerModifierShortcut(accel, generation);
     try {
-      const ok = globalShortcut.register(accel, () => {
-        void this.triggerToggle("toggle", mode);
-      });
+      const ok = globalShortcut.register(accel, () => { void this.triggerToggle(); });
       if (!ok) {
         return { registered: false, error: `Shortcut "${accel}" is already claimed by another app.` };
       }
-      this.accelerators[mode] = accel;
+      this.accelerator = accel;
       return { registered: true };
     } catch (error) {
       return { registered: false, error: error instanceof Error ? error.message : String(error) };
@@ -350,7 +236,7 @@ export class DictationManager {
   }
 
   /** Bare modifier (e.g. `RightOption`): tap toggles, hold is push-to-talk. macOS only. */
-  private async registerModifierShortcut(mode: DictationHotkeyMode, shortcut: string, generation: number): Promise<SlotRegistration> {
+  private async registerModifierShortcut(shortcut: string, generation: number): Promise<HotkeyResult> {
     const isMac = this.platform === "darwin";
     const keyCode = modifierKeyCodeFor(shortcut);
     if (!isMac || keyCode === undefined) {
@@ -360,8 +246,8 @@ export class DictationManager {
         error: `${formatAcceleratorLabel(shortcut, isMac)} on its own only works as a hotkey on macOS. Pick a key combination like Alt+Space instead.`,
       };
     }
-    const result = await this.modifierMonitors[mode].start(keyCode, (action) => {
-      void this.triggerToggle(action, mode);
+    const result = await this.modifierMonitor.start(keyCode, (action) => {
+      void this.triggerToggle(action);
     });
     if (generation !== this.shortcutGeneration) {
       return { registered: false, errorCode: "superseded", error: "Hotkey changed while registering." };
@@ -370,13 +256,10 @@ export class DictationManager {
   }
 
   private unregisterShortcut(): void {
-    for (const mode of ["dictate", "agent"] as const) {
-      this.modifierMonitors[mode].stop();
-      const accel = this.accelerators[mode];
-      if (accel) {
-        try { globalShortcut.unregister(accel); } catch { /* ignore */ }
-        delete this.accelerators[mode];
-      }
+    this.modifierMonitor.stop();
+    if (this.accelerator) {
+      try { globalShortcut.unregister(this.accelerator); } catch { /* ignore */ }
+      this.accelerator = undefined;
     }
   }
 
@@ -396,7 +279,7 @@ export class DictationManager {
     }
   }
 
-  /** Toggle IPC sends, in hotkey order (an agent start's OS capture must never land after its stop). */
+  /** Toggle IPC sends, in hotkey order (a start's front app lookup must never land after its stop). */
   private toggleQueue: Promise<unknown> = Promise.resolve();
 
   /** Focused Helm window (main or a pop-out shell), excluding the floating dictation pill itself. */
@@ -408,18 +291,13 @@ export class DictationManager {
     return undefined;
   }
 
-  private triggerToggle(action: ModifierHotkeyAction = "toggle", mode: DictationHotkeyMode = "dictate"): Promise<void> {
+  private triggerToggle(action: ModifierHotkeyAction = "toggle"): Promise<void> {
     if (this.disposed || this.win.isDestroyed()) return Promise.resolve();
     const helmFocused = Boolean(this.focusedHelmWindow());
     const run = this.opts.runCommand ?? runCommand;
     let warmSystemEvents = false;
     // Captured now (in parallel), delivered in order.
     const payload = (async () => {
-      if (mode === "agent" && action !== "stop") {
-        // Recording start: what the owner was looking at when they pressed the hotkey.
-        const view = await this.captureViewInfo();
-        return { appName: helmFocused ? "Helm" : view.focusedOsApp, helmFocused, action, mode, view };
-      }
       // Stopping needs no target app: the renderer only reads the name when a recording starts. A toggle
       // hotkey pressed while macOS is listening is that stop press too.
       const stopping = action === "stop" || (this.platform === "darwin" && this.hudState?.phase === "listening");
@@ -430,7 +308,7 @@ export class DictationManager {
         if (appName) warmSystemEvents = true;
         else appName = await detectFrontmostAppName(this.platform, run);
       }
-      return { appName, helmFocused, action, mode };
+      return { appName, helmFocused, action };
     })();
     const send = this.toggleQueue.then(() => payload).then((message) => {
       if (this.win.isDestroyed()) return;
@@ -445,18 +323,6 @@ export class DictationManager {
 
   private nativeFrontmostAppName(): string | undefined {
     return this.opts.frontmostAppName ? this.opts.frontmostAppName() : frontmostAppName({ appRoot: this.opts.appRoot, platform: this.platform });
-  }
-
-  /** Helm focus (main or popped-out window) and, when another app is in front, its name + window title. */
-  async captureViewInfo(): Promise<DictationViewInfo> {
-    const helmFocused = Boolean(this.focusedHelmWindow());
-    if (helmFocused) return { helmFocused };
-    const front = await detectFrontmostWindow(this.platform);
-    return {
-      helmFocused: false,
-      ...(front.appName && { focusedOsApp: front.appName }),
-      ...(front.windowTitle && { focusedOsWindowTitle: front.windowTitle }),
-    };
   }
 
   /* ---------------------------- floating HUD ---------------------------- */
@@ -748,7 +614,6 @@ export class DictationManager {
     if (!hud || hud.isDestroyed() || !state || !this.hudLoaded || hud.webContents.isDestroyed()) return;
     const payload: HudRenderState = {
       ...state,
-      ...(state.mode === "agent" && !state.target && this.agentName && { target: this.agentName }),
       picker: { open: Boolean(this.picker), direction: this.picker?.direction ?? this.pickerDirection },
       ...(this.drag?.moved && { dragging: true }),
     };
@@ -832,7 +697,7 @@ export class DictationManager {
     if (state.phase === "done" || state.phase === "error") {
       this.hideTimer = setTimeout(() => {
         this.hideHud();
-      }, state.phase === "error" ? 3200 : state.mode === "agent" ? 2000 : 1400);
+      }, state.phase === "error" ? 3200 : 1400);
     }
   }
 
@@ -1023,16 +888,6 @@ export class DictationManager {
     return pasted ? { mode: "pasted" } : { mode: "copied", ...(needsAccessibility && { needsAccessibility: true }) };
   }
 
-  /** Bring Helm's Chat window (popped-out Chat or main) to the front (Talk to Agent "Open Helm & show thread"). */
-  focusMainWindow(): void {
-    if (this.disposed) return;
-    if (this.opts.focusAgentsWindow?.()) return;
-    if (this.win.isDestroyed()) return;
-    if (this.win.isMinimized()) this.win.restore();
-    this.win.show();
-    this.win.focus();
-  }
-
   getPermissions(): DesktopDictationPermissions {
     if (process.platform === "darwin") {
       const mic = systemPreferences.getMediaAccessStatus("microphone");
@@ -1065,8 +920,7 @@ export class DictationManager {
     }
     this.shortcutGeneration++;
     this.unregisterShortcut();
-    this.modifierMonitors.dictate.dispose();
-    this.modifierMonitors.agent.dispose();
+    this.modifierMonitor.dispose();
     this.setCancelShortcut(false);
     this.setSleepBlocked(false);
     if (this.hud && !this.hud.isDestroyed()) {

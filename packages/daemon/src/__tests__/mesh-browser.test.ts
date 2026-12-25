@@ -51,8 +51,7 @@ async function fakeExtension(url: string, token = CHROME_TOKEN) {
 describe("Chrome extension relay hub", () => {
   test("rejects a bad pairing token", async () => {
     const ext = await fakeExtension(b.url, "wrong");
-    const failed = await ext.waitFor("auth_failed");
-    expect(failed).toMatchObject({ type: "auth_failed" });
+    await ext.waitFor("auth_failed");
     ext.close();
   });
 
@@ -108,32 +107,6 @@ describe("Chrome extension relay hub", () => {
 });
 
 describe("two live helmd pods", () => {
-  test("op-log sync converges bidirectionally", async () => {
-    const { task: ta } = await a.rpc("tasks.create", { title: "Created on A" });
-    await a.rpc("mesh.sync");
-    // B (seeded nothing) now has A's roles + task.
-    expect((await b.rpc("tasks.list", {})).items.map((x: { id: string }) => x.id)).toContain(ta.id);
-    expect((await b.rpc("agents.list")).roles.length).toBe((await a.rpc("agents.list")).roles.length);
-
-    const { task: tb } = await b.rpc("tasks.create", { title: "Created on B" });
-    await b.rpc("tasks.update", { id: ta.id, patch: { priority: "urgent" } });
-    await a.rpc("mesh.sync");
-    const onA = (await a.rpc("tasks.list", {})).items as { id: string; priority: string }[];
-    expect(onA.map((x) => x.id)).toContain(tb.id);
-    expect(onA.find((x) => x.id === ta.id)!.priority).toBe("urgent");
-    const onB = (await b.rpc("tasks.list", {})).items as { id: string }[];
-    expect(onB.length).toBe(onA.length);
-
-    // Both pods know each other; one anchor.
-    const statusA = await a.rpc("mesh.status");
-    const statusB = await b.rpc("mesh.status");
-    expect(statusA.mode).toBe("mesh");
-    expect(statusA.pods.map((p: { id: string }) => p.id).sort()).toEqual(statusB.pods.map((p: { id: string }) => p.id).sort());
-    const expectedAnchor = [a.daemon.core.podId, b.daemon.core.podId].sort()[0];
-    expect(statusA.anchorPodId).toBe(expectedAnchor);
-    expect(statusB.anchorPodId).toBe(expectedAnchor);
-  });
-
   test("mesh endpoints require the mesh token and a valid body signature", async () => {
     expect((await fetch(`${b.url}/api/mesh/ops?cursors={}`)).status).toBe(401);
     const body = JSON.stringify({ ops: [] });

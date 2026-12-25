@@ -28,17 +28,13 @@ import { AutomationsView, runAutomationNow } from "../views/AutomationsView";
 import { SETTINGS_TABS } from "../views/SettingsView";
 import { resolveSidebarItems } from "../lib/sidebar-order";
 import { sections } from "../components/AppShell";
+import { storeHarness } from "./helpers/store";
 
 const HELM_ROLE = helmAgentTemplate();
 const instantiateHelm = (template: AgentRoleTemplate): AgentRole => ({ ...template, id: newId("agent"), createdAt: nowIso(), updatedAt: nowIso() } as AgentRole);
 
-const serverState = useHelmStore.getInitialState();
-const initial: HelmState = { ...serverState };
-afterEach(() => {
-  Object.assign(serverState, initial);
-  useHelmStore.setState(initial, true);
-  setPendingHubOnboarding(undefined);
-});
+const { serverState } = storeHarness();
+afterEach(() => setPendingHubOnboarding(undefined));
 
 /** Records every system call and answers with `reply`. */
 function fakeCallSystem(reply: (method: string, input: unknown) => unknown) {

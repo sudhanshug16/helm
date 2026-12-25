@@ -42,10 +42,6 @@ export const Skill = z.object({
 });
 export type Skill = z.infer<typeof Skill>;
 
-/** Index entry (`skill_list`, prompt index): everything but the body. */
-export const SkillSummary = Skill.pick({ id: true, slug: true, title: true, description: true, builtin: true, defaultEffort: true, archivedAt: true });
-export type SkillSummary = z.infer<typeof SkillSummary>;
-
 /**
  * Create or update a skill keyed by `slug` (slugs are immutable). Omitted fields keep their current
  * value on update. `scopeTools: null` / `defaultEffort: null` clear them. Upserting an archived slug

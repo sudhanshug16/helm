@@ -45,8 +45,6 @@ import {
 import { diag, hostSummary } from "./diagnostics";
 import { PermissionsStore } from "./permissions-store";
 
-export { PermissionsStore };
-
 /**
  * After "Not now", silently deny repeat requests for this long. Short enough that a deliberate fresh click
  * (e.g. re-pressing Huddle) prompts again, long enough to swallow an app's immediate automatic retry burst.
@@ -59,10 +57,6 @@ const DISMISS_COOLDOWN_MS = 2_500;
  * while the site rule is still "ask" (see `handlePermissionCheck`).
  */
 const REQUEST_GATED_CAPABILITIES: ReadonlySet<SiteCapability> = new Set(["microphone", "camera", "screen", "location"]);
-
-export function isRequestGatedCapability(capability: SiteCapability): boolean {
-  return REQUEST_GATED_CAPABILITIES.has(capability);
-}
 
 const MAC_PRIVACY_URLS: Record<OsPermissionKey, string> = {
   microphone: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone",
@@ -400,7 +394,7 @@ export class PermissionsManager {
     for (const cap of mapped) {
       const rule = this.store.getRule(origin, cap);
       if (rule === "block") return false;
-      if (rule !== "allow" && !isRequestGatedCapability(cap)) return false;
+      if (rule !== "allow" && !REQUEST_GATED_CAPABILITIES.has(cap)) return false;
     }
     return true;
   }
@@ -551,7 +545,6 @@ export class PermissionsManager {
       callback({});
       return;
     }
-    // Check OS Screen Recording permission first.
     const osCheck = await this.ensureOsAccess("screen");
     if (!osCheck.ok) {
       const entry = this.record(
@@ -568,7 +561,6 @@ export class PermissionsManager {
       return;
     }
 
-    // Check site Screen Share rule.
     const rule = this.store.getRule(origin, "screen");
     if (rule === "block") {
       this.record(origin, "screen", "display-capture", "granted", "block", "blocked_by_site", `Screen Share blocked for ${hostLabelOfOrigin(origin)}`);

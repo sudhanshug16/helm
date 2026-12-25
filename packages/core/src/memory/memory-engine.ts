@@ -3,10 +3,13 @@ import {
   type AgentId,
   type BlockId,
   type HelmStreamEvent,
+  type MemoryEpisode,
   type MemoryFact,
   type MemoryFactType,
+  type MemoryProjectScope,
   type MemoryScope,
   type MemorySearchHit,
+  type MemorySearchInput,
   type MessageId,
   type ProjectId,
   type WorkingMemoryBlock,
@@ -22,28 +25,6 @@ import { blobToVector, cosineSimilarity, ftsQuery, tokenize, vectorToBlob, type 
 /* -------------------------------------------------------------------------- */
 /* Types                                                                      */
 /* -------------------------------------------------------------------------- */
-
-/** Tier 1: an immutable record of something that happened. */
-export interface MemoryEpisode {
-  id: string;
-  kind: string;
-  roleId?: string;
-  taskId?: string;
-  threadId?: string;
-  /** Unset = Global. */
-  projectId?: ProjectId;
-  actor: string;
-  content: string;
-  metadata: Record<string, unknown>;
-  occurredAt: string;
-  createdAt: string;
-  /** Full content length (set on list / search previews). */
-  contentLength?: number;
-  /** True when `content` is a preview of a longer episode. */
-  truncated?: boolean;
-  /** Excerpt around the first query match (filtered lists / search). */
-  snippet?: string;
-}
 
 export interface ListEpisodesInput {
   limit?: number;
@@ -75,18 +56,10 @@ export interface RecordEpisodeInput {
 }
 
 /**
- * Project scoping for memory reads (mirrors `MemoryProjectScope` in the protocol).
- * - no `projectId`, or `includeAllProjects`: every project + Global.
- * - `projectId`: that project + Global (Global dropped when `includeGlobal === false`).
+ * SQL predicate for `column` under a project scope (empty when unrestricted). A `projectId` reads that
+ * project + Global, or without Global when `includeGlobal === false`.
  */
-export interface ProjectScopeQuery {
-  projectId?: string;
-  includeGlobal?: boolean;
-  includeAllProjects?: boolean;
-}
-
-/** SQL predicate for `column` under a project scope (empty when unrestricted). */
-export function projectScopeSql(column: string, q: ProjectScopeQuery = {}): { sql?: string; params: SqlParam[] } {
+export function projectScopeSql(column: string, q: MemoryProjectScope = {}): { sql?: string; params: SqlParam[] } {
   if (!q.projectId || q.includeAllProjects) return { params: [] };
   return q.includeGlobal === false
     ? { sql: `${column} = ?`, params: [q.projectId] }
@@ -127,7 +100,7 @@ export interface UpsertFactResult {
   created: boolean;
 }
 
-export interface FactQuery extends ProjectScopeQuery {
+export interface FactQuery extends MemoryProjectScope {
   entity?: string;
   predicate?: string;
   factType?: MemoryFactType;
@@ -419,7 +392,7 @@ export class MemoryEngine {
 
   /** Chronological episodes (oldest first) filtered by task / role / thread / time window. */
   getTimeline(
-    opts: { taskId?: string; roleId?: string; threadId?: string; since?: string; until?: string; limit?: number } & ProjectScopeQuery = {},
+    opts: { taskId?: string; roleId?: string; threadId?: string; since?: string; until?: string; limit?: number } & MemoryProjectScope = {},
   ): MemoryEpisode[] {
     const where: string[] = [];
     const params: SqlParam[] = [];
@@ -504,7 +477,7 @@ export class MemoryEngine {
   /** Hybrid FTS5 (BM25) + vector cosine + recency search over episodes. */
   async searchEpisodes(
     query: string,
-    opts: { limit?: number; roleId?: string; taskId?: string; since?: string } & ProjectScopeQuery = {},
+    opts: { limit?: number; roleId?: string; taskId?: string; since?: string } & MemoryProjectScope = {},
   ): Promise<EpisodeSearchHit[]> {
     const where: string[] = [];
     const params: SqlParam[] = [];
@@ -540,13 +513,8 @@ export class MemoryEngine {
    * FTS5 BM25 + vector cosine + recency, plus graph expansion from entities
    * named in the query.
    */
-  async searchMemory(input: {
-    query: string;
-    scopeRoleId?: AgentId;
-    asOf?: string;
-    limit?: number;
-  } & ProjectScopeQuery): Promise<{ hits: MemorySearchHit[] }> {
-    const scope: ProjectScopeQuery = {
+  async searchMemory(input: MemorySearchInput): Promise<{ hits: MemorySearchHit[] }> {
+    const scope: MemoryProjectScope = {
       projectId: input.projectId,
       includeGlobal: input.includeGlobal,
       includeAllProjects: input.includeAllProjects,
@@ -687,7 +655,7 @@ export class MemoryEngine {
   /**
    * Facts true now (or at `asOf`), global plus those scoped to `scopeRoleId`.
    * Project scope: every project + Global by default; with `projectId`, that
-   * project + Global (see `ProjectScopeQuery`).
+   * project + Global (see `MemoryProjectScope`).
    */
   getCurrentFacts(q: FactQuery = {}): MemoryFact[] {
     const where: string[] = [];
@@ -757,7 +725,7 @@ export class MemoryEngine {
   /** Multi-hop traversal of the entity graph (subject → object and object ← subject edges). */
   getNeighborhood(
     entity: string,
-    opts: { depth?: number; scopeRoleId?: AgentId; asOf?: string; maxEdges?: number } & ProjectScopeQuery = {},
+    opts: { depth?: number; scopeRoleId?: AgentId; asOf?: string; maxEdges?: number } & MemoryProjectScope = {},
   ): Neighborhood {
     const depth = Math.max(1, Math.min(opts.depth ?? 2, 5));
     const maxEdges = opts.maxEdges ?? 500;
@@ -857,7 +825,7 @@ export class MemoryEngine {
    * project's blocks plus the non-project (Global / role / task) ones — or only
    * the project's when `includeGlobal === false`.
    */
-  listWorkingBlocks(q: { scope?: MemoryScope; scopeId?: string } & ProjectScopeQuery = {}): { blocks: WorkingMemoryBlock[] } {
+  listWorkingBlocks(q: { scope?: MemoryScope; scopeId?: string } & MemoryProjectScope = {}): { blocks: WorkingMemoryBlock[] } {
     const where: string[] = [];
     const params: SqlParam[] = [];
     if (q.scope) (where.push("scope = ?"), params.push(q.scope));

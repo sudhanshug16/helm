@@ -456,7 +456,6 @@ test("select resolves the ref and sets the option in-page, without CDP mouse or 
   const evaluation = transport.calls.find(({ method, params }) => method === "Runtime.evaluate" && String(params.expression).includes("HTMLSelectElement"));
   expect(String(evaluation?.params.expression)).toContain('"e3"');
   expect(String(evaluation?.params.expression)).toContain('"Canceled"');
-  expect(String(evaluation?.params.expression)).toContain("new Event('change', { bubbles: true })");
   expect(transport.commands("Input.dispatchMouseEvent")).toEqual([]);
   expect(transport.commands("Input.dispatchKeyEvent")).toEqual([]);
 });

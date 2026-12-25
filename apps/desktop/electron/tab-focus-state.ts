@@ -107,11 +107,6 @@ export class TabFocusTracker {
     return false;
   }
 
-  /** The state last given to a tab's page (undefined before its first `initial` / `sync`). */
-  get(tabId: number): boolean | undefined {
-    return this.last.get(tabId);
-  }
-
   forget(tabId: number): void {
     this.cancelUnfocus(tabId);
     this.last.delete(tabId);

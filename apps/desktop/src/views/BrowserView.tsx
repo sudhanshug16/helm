@@ -79,7 +79,6 @@ function HomeButton({ appName, disabled, onConfirm }: { appName: string; disable
   </button>;
 }
 
-/** Take over (pause the agent) / Resume agent. */
 function TakeoverButton({ tab }: { tab?: PodBrowserTab }) {
   const updateBrowserTab = useHelmStore((state) => state.updateBrowserTab);
   const action = useAction();
@@ -99,7 +98,6 @@ function InspectButton({ tab }: { tab?: PodBrowserTab }) {
   return <ChromeButton label="Inspect (DevTools · F12)" onClick={() => void action.run(() => native.openDevTools(tab.tabId))}><SquareTerminal size={13} /></ChromeButton>;
 }
 
-/** Open the tab's page in the system browser. */
 function ExternalButton({ tab }: { tab?: PodBrowserTab }) {
   const action = useAction();
   if (!tab) return null;
@@ -126,7 +124,6 @@ function DockButton({ popoutKey }: { popoutKey: PopoutKey }) {
     onClick={() => void action.run(() => dockTarget(popoutKey))}><PanelLeftClose size={13} /></button>;
 }
 
-/** Downloads / History / Extensions quick-panel toggles in the browser toolbar. */
 function BrowserPanelButtons() {
   const { panel, togglePanel, downloads, extensions, native } = useHelmStore(useShallow((state) => ({
     panel: state.browserPanel,
@@ -153,12 +150,11 @@ function BrowserPanelButtons() {
   </div>;
 }
 
-/** Thin indeterminate loading bar overlaid along a header's bottom edge or a frameless viewport's top edge (never in-flow, zero layout shift). */
-export function LoadingStrip({ loading, edge = "bottom" }: { loading?: boolean; edge?: "top" | "bottom" }) {
+/** Thin indeterminate loading bar overlaid along a header's bottom edge (never in-flow, zero layout shift). */
+export function LoadingStrip({ loading }: { loading?: boolean }) {
   if (!loading) return null;
   return <div role="progressbar" aria-label="Loading page" data-loading-strip
-    className={cx("pointer-events-none absolute inset-x-0 z-20 h-[2px] overflow-hidden",
-      edge === "top" ? "top-0 bg-line/40" : "bottom-0")}>
+    className="pointer-events-none absolute inset-x-0 bottom-0 z-20 h-[2px] overflow-hidden">
     <div className="absolute inset-y-0 left-0 w-[35%] animate-indeterminate bg-info" />
   </div>;
 }
@@ -250,11 +246,11 @@ export function useRefocusTabOnClose(open: boolean, tabId: number | undefined): 
 
 /**
  * Main stage: the page viewport with its floating chrome (Find card, agent status pill, hover-link
- * preview, frameless loading bar) — none of them in-flow, so the viewport never moves or resizes
+ * preview) — none of them in-flow, so the viewport never moves or resizes
  * when they appear — plus the docked BrowserSidePanel and Agent Drawer beside it.
  */
-function Stage({ tab, empty, frameless = false, onOpenUrl }: {
-  tab?: PodBrowserTab; empty: ReactNode; frameless?: boolean; onOpenUrl?: (url: string, background?: boolean) => void;
+function Stage({ tab, empty, onOpenUrl }: {
+  tab?: PodBrowserTab; empty: ReactNode; onOpenUrl?: (url: string, background?: boolean) => void;
 }) {
   const { drawerOpen, findOpen, native } = useHelmStore(useShallow((state) => ({
     drawerOpen: state.agentDrawerOpen, findOpen: state.browserFindOpen, native: !!state.nativeBrowser,
@@ -272,10 +268,9 @@ function Stage({ tab, empty, frameless = false, onOpenUrl }: {
     : <BrowserCanvas key={tab.tabId} tabId={tab.tabId} />);
   return <div className="relative flex min-h-0 flex-1">
     <div ref={stageRef} data-browser-stage className="relative flex min-h-0 min-w-0 flex-1 flex-col">
-      {frameless && <LoadingStrip loading={tab?.loading} edge="top" />}
       {view ?? empty}
     </div>
-    {!frameless && onOpenUrl && <BrowserSidePanel onOpenUrl={onOpenUrl} />}
+    {onOpenUrl && <BrowserSidePanel onOpenUrl={onOpenUrl} />}
     {drawerOpen && <AgentDrawer contextTabId={tab?.tabId} />}
   </div>;
 }
@@ -403,10 +398,7 @@ function AddressBar({ tab }: { tab: PodBrowserTab }) {
   </form>;
 }
 
-const toOverlayItem = (item: OmniboxSuggestion): OmniboxOverlayItem => ({
-  kind: item.kind === "search" || item.kind === "bookmark" || item.kind === "history" || item.kind === "tab" ? item.kind : "url",
-  title: item.title, url: item.url,
-});
+const toOverlayItem = ({ kind, title, url }: OmniboxSuggestion): OmniboxOverlayItem => ({ kind, title, url });
 
 /**
  * Omnibox suggestions dropdown, floating directly beneath the Address Bar over the page (zero layout
@@ -681,7 +673,7 @@ function WebAppMode({ popoutTarget }: { popoutTarget?: PopoutTarget }) {
       </>}
       <LoadingStrip loading={tab?.loading} />
     </header>
-    <Stage frameless={false} tab={tab} empty={<div className="grid min-h-0 flex-1 place-items-center">
+    <Stage tab={tab} empty={<div className="grid min-h-0 flex-1 place-items-center">
       {error ? <EmptyState icon={Globe} title={`Couldn’t open ${app.name}`}>{error}</EmptyState>
         : <div className="flex items-center gap-2 text-sm text-fg-3"><Spinner /> Opening {app.name}…</div>}
     </div>} />

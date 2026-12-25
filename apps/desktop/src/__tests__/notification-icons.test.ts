@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { installMockElectron } from "./mock-electron";
 import {
-  absoluteIconUrl, appIconEmoji, isSafeImageDataUrl, originFaviconUrl, planNotificationIcon, prewarmSourcesForApp,
+  absoluteIconUrl, appIconEmoji, isSafeImageDataUrl, originFaviconUrl, planNotificationIcon,
 } from "../lib/notification-icons";
 import { bannerIconHtml, buildBannerHtml } from "../../electron/notification-banner-html";
 import { decodeDataUrl, decodeIco, notificationIconSize, sniffImageKind } from "../../electron/icon-codec";
@@ -84,8 +84,6 @@ describe("notification icon source precedence", () => {
     expect(appIconEmoji("AB")).toBe("AB");
     expect(appIconEmoji("slack-logo")).toBeUndefined();
     expect(appIconEmoji("https://x.test/a.png")).toBeUndefined();
-    expect(prewarmSourcesForApp({ url: "https://mail.example.com/u/0", icon: "https://cdn.test/m.png" }, "https://mail.example.com/f.png"))
-      .toEqual(["https://cdn.test/m.png", "https://mail.example.com/f.png", "https://mail.example.com/favicon.ico"]);
   });
 });
 

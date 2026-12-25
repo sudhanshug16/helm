@@ -56,7 +56,6 @@ describe("habits in agent context", () => {
     const before = runtime.systemPrompt(role, thread);
     expect(before.volatile).not.toContain("## Owner Habits & Preferences");
     expect(before.stable).toContain("Follow the owner's Habits & Preferences");
-    expect(before.stable).not.toContain("run pauses until the owner decides");
 
     const h = core.habits.upsert({ contextSummary: "Ask me in chat before posting to #general on Slack" });
     const withHabit = runtime.systemPrompt(role, thread);
@@ -92,9 +91,9 @@ describe("helm_habit_* tools", () => {
     const role = core.upsertRole({ role: { ...helmAgentTemplate(), slug: "habit-agent" } }).role;
     const names = new Set(tools.forRole(role).map((x) => x.name));
     for (const n of ["helm_habit_list", "helm_habit_save", "helm_habit_delete"]) expect(names.has(n)).toBe(true);
-    expect(tools.get("helm_habit_list")).toMatchObject({ policyName: "helm.habit.list", readOnly: true });
-    expect(tools.get("helm_habit_save")).toMatchObject({ policyName: "helm.habit.save", readOnly: false });
-    expect(tools.get("helm_habit_delete")).toMatchObject({ policyName: "helm.habit.delete", readOnly: false });
+    expect(tools.get("helm_habit_list")).toMatchObject({ readOnly: true });
+    expect(tools.get("helm_habit_save")).toMatchObject({ readOnly: false });
+    expect(tools.get("helm_habit_delete")).toMatchObject({ readOnly: false });
 
     const call = (name: string, args: unknown) => t.rpc("tools.call", { name, arguments: args, asRole: role.id });
     const created = await call("helm_habit_save", { text: "Always include test output in PRs" });

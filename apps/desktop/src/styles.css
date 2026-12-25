@@ -37,7 +37,6 @@
   --c-info-soft: rgb(56 189 248 / 0.1);
   --shadow-pop: 0 0 0 1px rgb(255 255 255 / 0.06), 0 24px 64px -12px rgb(0 0 0 / 0.7), 0 8px 24px -8px rgb(0 0 0 / 0.5);
   --shadow-card: 0 1px 0 rgb(255 255 255 / 0.03) inset, 0 1px 2px rgb(0 0 0 / 0.3);
-  --titanium: linear-gradient(180deg, #f5f6f8 0%, #d9dce2 100%);
   --c-bubble: rgb(255 255 255 / 0.055);
   --c-code: #0c0e12;
   --c-code-bar: rgb(255 255 255 / 0.03);
@@ -74,7 +73,6 @@
   --c-info-soft: rgb(2 132 199 / 0.08);
   --shadow-pop: 0 0 0 1px rgb(15 17 22 / 0.06), 0 24px 64px -16px rgb(15 17 22 / 0.22), 0 8px 20px -10px rgb(15 17 22 / 0.14);
   --shadow-card: 0 1px 2px rgb(15 17 22 / 0.05);
-  --titanium: linear-gradient(180deg, #2a2d35 0%, #121419 100%);
   --c-bubble: rgb(15 17 22 / 0.045);
   --c-code: #f6f7f9;
   --c-code-bar: rgb(15 17 22 / 0.03);

@@ -20,6 +20,7 @@ import { join } from "node:path";
 import { BrowserWindow, screen } from "electron";
 import { diag } from "./diagnostics";
 import { preventPanelActivation } from "./mac-panel";
+import type { Rect } from "./window-state";
 
 // --- Preference persistence ----------------------------------------------------------------------
 
@@ -237,13 +238,6 @@ export function interceptQuitShortcut<W>(
 }
 
 // --- HUD placement -------------------------------------------------------------------------------
-
-export interface Rect {
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-}
 
 export const HUD_PILL_WIDTH = 236;
 export const HUD_PILL_HEIGHT = 40;

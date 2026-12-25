@@ -1,6 +1,6 @@
 import { useSyncExternalStore } from "react";
 import type { UserActivityEntry, UserViewContext } from "@helm/protocol";
-import { ActivityTracker, deriveActivityView, type ActivitySnapshot, type OsFocusInfo } from "./activity-tracker";
+import { ActivityTracker, deriveActivityView, type OsFocusInfo } from "./activity-tracker";
 import { useHelmStore, type HelmState } from "../store/useHelmStore";
 
 /**
@@ -39,15 +39,6 @@ export const tracker = new ActivityTracker({
   send: (batch) => useHelmStore.getState().callSystem("activity.record", batch),
 });
 
-function snapshotOf(s: HelmState): ActivitySnapshot {
-  return {
-    section: s.section, activeAppId: s.activeAppId, activeAppTabs: s.activeAppTabs, activeBrowserTabId: s.activeBrowserTabId,
-    browserTabs: s.browserTabs, webApps: s.webApps, taskId: s.taskId, tasks: s.tasks, projects: s.projects, activeProjectId: s.activeProjectId,
-    threadId: s.threadId, threads: s.threads, roles: s.roles, settingsTab: s.settingsTab,
-    memoryEntity: s.memoryEntity, viewDetail: s.viewDetail,
-  };
-}
-
 const TRACKED_KEYS = [
   "section", "activeAppId", "activeAppTabs", "activeBrowserTabId", "browserTabs", "webApps", "taskId", "tasks", "projects",
   "activeProjectId", "threadId", "threads", "roles", "settingsTab", "memoryEntity", "viewDetail",
@@ -59,7 +50,7 @@ function observeStore(state: HelmState, force = false): void {
   // Streaming deltas and other unrelated updates keep every tracked field's identity: skip them cheaply.
   if (!force && TRACKED_KEYS.every((key) => last[key] === state[key])) return;
   last = Object.fromEntries(TRACKED_KEYS.map((key) => [key, state[key]]));
-  tracker.observe(deriveActivityView(snapshotOf(state)));
+  tracker.observe(deriveActivityView(state));
 }
 
 /** Start following Helm navigation (call once from the shell). Returns a stop function. */

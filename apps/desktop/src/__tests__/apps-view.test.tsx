@@ -1,22 +1,18 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { AutomationManifestSchema, AutomationSourceSchema, type AutomationSummary } from "@helm/protocol";
 import { sections } from "../components/AppShell";
 import { PrimaryNav } from "../components/SidebarNav";
 import { deriveActivityView } from "../lib/activity-tracker";
 import { readSidebarOrder, resolveSidebarItems, SIDEBAR_ORDER_STORAGE_KEY, type SidebarItemKey } from "../lib/sidebar-order";
-import { useHelmStore, type HelmState } from "../store/useHelmStore";
+import { useHelmStore } from "../store/useHelmStore";
 import { APPS_MODES, AppsFrame, AppsView, appsModeKind } from "../views/AppsView";
 import { automationNoun, NewAutomationModal } from "../views/AutomationsView";
 import { StudioWorkspace } from "../views/studio/StudioWorkspace";
 import { hubAutomationsApi, type CallSystemFn } from "../lib/helm-client";
+import { storeHarness } from "./helpers/store";
 
-const serverState = useHelmStore.getInitialState();
-const initial: HelmState = { ...serverState };
-afterEach(() => {
-  Object.assign(serverState, initial);
-  useHelmStore.setState(initial, true);
-});
+storeHarness();
 
 const summary = (input: Parameters<typeof AutomationManifestSchema.parse>[0]): AutomationSummary => ({
   manifest: AutomationManifestSchema.parse(input), lastRunAt: null, lastRunStatus: null, recentNPlusOneCount: 0, recentErrorCount: 0,

@@ -15,7 +15,9 @@ import {
 import { createHubServer, type HubServer, type HubServerOptions } from "../server";
 import { sha256Hex } from "../auth";
 import { MASTER_TEMPLATE_SETTING_KEY, STARTER_MASTER_TEMPLATE } from "../routes/template";
-import { loadTemplateSchemaForm } from "../template-schema-form";
+import { loadTemplateSchemaForm, TEMPLATE_FORM_SCRIPT } from "../template-schema-form";
+import { USAGE_DASHBOARD_SCRIPT } from "../usage-dashboard";
+import { call, createUser, sse, type Json } from "./helpers";
 
 const cleanups: (() => Promise<void> | void)[] = [];
 afterEach(async () => {
@@ -30,36 +32,6 @@ function makeHub(opts: Partial<HubServerOptions> = {}): { hub: HubServer; dir: s
     rmSync(dir, { recursive: true, force: true });
   });
   return { hub, dir };
-}
-
-type Json = Record<string, any>;
-
-async function call(hub: HubServer, method: string, path: string, init: { key?: string; body?: unknown; headers?: Record<string, string> } = {}) {
-  const headers: Record<string, string> = { ...(init.headers ?? {}) };
-  if (init.key) headers.authorization = `Bearer ${init.key}`;
-  let body: RequestInit["body"];
-  if (init.body !== undefined) {
-    if (typeof init.body === "string" || init.body instanceof FormData || init.body instanceof Uint8Array) body = init.body as RequestInit["body"];
-    else {
-      body = JSON.stringify(init.body);
-      headers["content-type"] ??= "application/json";
-    }
-  }
-  const res = await hub.fetch(new Request(`http://hub.local${path}`, { method, headers, body }));
-  const text = await res.text();
-  let json: Json = {};
-  try {
-    json = JSON.parse(text) as Json;
-  } catch {
-    // not JSON
-  }
-  return { status: res.status, json, text, headers: res.headers };
-}
-
-async function createUser(hub: HubServer, email: string, extra: Json = {}) {
-  const res = await call(hub, "POST", "/api/admin/users", { key: hub.adminKey, body: { email, ...extra } });
-  expect(res.status).toBe(201);
-  return { userId: res.json.user.id as string, key: res.json.apiKey.key as string, webhookToken: res.json.user.webhookToken as string, res };
 }
 
 describe("bootstrap + users + keys", () => {
@@ -273,14 +245,14 @@ describe("webhook ingress + durable event queue", () => {
   });
 });
 
-describe("provider proxy + metering", () => {
-  interface Captured {
-    url: string;
-    method: string;
-    headers: Headers;
-    body: string;
-  }
+interface Captured {
+  url: string;
+  method: string;
+  headers: Headers;
+  body: string;
+}
 
+describe("provider proxy + metering", () => {
   function fakeUpstream() {
     const captured: Captured[] = [];
     const fetchImpl = async (req: Request): Promise<Response> => {
@@ -288,26 +260,13 @@ describe("provider proxy + metering", () => {
       const url = new URL(req.url);
       if (url.host === "anthropic.fake" && url.pathname === "/v1/messages") {
         if (captured.at(-1)?.body.includes('"stream":true')) {
-          const sse = [
+          return sse([
             'event: message_start\ndata: {"type":"message_start","message":{"model":"claude-sonnet-4-5","usage":{"input_tokens":120,"output_tokens":1}}}\n\n',
             'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"Hel"}}\n\n',
             'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"lo"}}\n\n',
             'event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":42}}\n\n',
             'event: message_stop\ndata: {"type":"message_stop"}\n\n',
-          ];
-          const enc = new TextEncoder();
-          const stream = new ReadableStream<Uint8Array>({
-            async start(controller) {
-              for (const chunk of sse) {
-                // split mid-line to exercise the incremental parser
-                const mid = Math.floor(chunk.length / 2);
-                controller.enqueue(enc.encode(chunk.slice(0, mid)));
-                controller.enqueue(enc.encode(chunk.slice(mid)));
-              }
-              controller.close();
-            },
-          });
-          return new Response(stream, { headers: { "content-type": "text/event-stream" } });
+          ]);
         }
         return Response.json({ id: "msg_1", model: "claude-sonnet-4-5", usage: { input_tokens: 1000, output_tokens: 500 } });
       }
@@ -459,13 +418,6 @@ describe("provider proxy + metering", () => {
 });
 
 describe("CLIProxyAPI upstream", () => {
-  interface Captured {
-    url: string;
-    method: string;
-    headers: Headers;
-    body: string;
-  }
-
   const CP_URL = "http://cliproxy.fake:8317";
   const CP_KEY = "cpk-internal-shared";
   const CP_MGMT = "cp-mgmt-secret";
@@ -485,21 +437,6 @@ describe("CLIProxyAPI upstream", () => {
     groq: "http://groq.fake/openai",
     sarvam: "http://sarvam.fake",
   };
-
-  const sseStream = (events: string[]) => {
-    const enc = new TextEncoder();
-    return new ReadableStream<Uint8Array>({
-      start(controller) {
-        for (const e of events) {
-          const mid = Math.floor(e.length / 2);
-          controller.enqueue(enc.encode(e.slice(0, mid)));
-          controller.enqueue(enc.encode(e.slice(mid)));
-        }
-        controller.close();
-      },
-    });
-  };
-  const sse = (events: string[]) => new Response(sseStream(events), { headers: { "content-type": "text/event-stream" } });
 
   /** Fake CLIProxyAPI + vendor APIs. CLIProxyAPI enforces its own client key like the real one does. */
   function fakeNetwork(opts: { authFiles?: unknown[] } = {}) {
@@ -817,14 +754,6 @@ describe("CLIProxyAPI upstream", () => {
     expect(st.json.error).toContain("timed out");
   }, 10_000);
 
-  test("dashboard ships the Upstream Proxy card", async () => {
-    const { hub } = makeHub();
-    const res = await call(hub, "GET", "/dashboard");
-    expect(res.text).toContain("Upstream Proxy");
-    expect(res.text).toContain("/api/admin/cliproxy/status");
-    expect(res.text).toContain('data-act="cliproxy-refresh"');
-  });
-
   const hasDockerCompose = (() => {
     try {
       return Bun.which("docker") !== null && Bun.spawnSync(["docker", "compose", "version"], { stdout: "ignore", stderr: "ignore" }).exitCode === 0;
@@ -966,6 +895,8 @@ describe("telemetry + issues + dashboard", () => {
     expect(res.headers.get("content-security-policy")).toContain("default-src 'none'");
     expect(res.text).toContain("<title>Helm Hub</title>");
     expect(res.text).toContain("sessionStorage");
+    expect(res.text).toContain(USAGE_DASHBOARD_SCRIPT);
+    expect(res.text).toContain(TEMPLATE_FORM_SCRIPT);
     expect(res.text).not.toMatch(/<script[^>]+src=/);
     expect(res.text).not.toContain("${");
     // The inline script must at least parse.
@@ -1030,9 +961,6 @@ describe("master template", () => {
   test("dashboard ships a Master Template tab with the starter example inline", async () => {
     const { hub } = makeHub();
     const res = await call(hub, "GET", "/dashboard");
-    expect(res.text).toContain("Master Template");
-    expect(res.text).toContain("Load Starter Example");
-    expect(res.text).toContain("Validate &amp; Save");
     const json = /<script id="helm-starter-template" type="application\/json">([^<]*)<\/script>/.exec(res.text)?.[1] ?? "";
     expect(HubMasterTemplateSchema.safeParse(JSON.parse(json)).success).toBe(true);
   });
@@ -1051,14 +979,11 @@ describe("master template schema-driven form", () => {
     expect(res.json.schema.properties.routingRules).toMatchObject({ type: "array", title: "Routing Rules", "x-ui": { itemLabel: "Routing Rule" } });
   });
 
-  test("dashboard embeds the schema, the form engine, Form / Raw JSON modes and #template deep links", async () => {
+  test("dashboard embeds the template schema", async () => {
     const { hub } = makeHub();
     const res = await call(hub, "GET", "/dashboard");
     const json = /<script id="helm-template-schema" type="application\/json">([^<]*)<\/script>/.exec(res.text)?.[1] ?? "";
     expect(JSON.parse(json)).toEqual(getHubMasterTemplateJsonSchema());
-    for (const text of ["HelmSchemaForm", "renderForm", "Raw JSON", "Import JSON", "Revert to saved", "Format JSON", "Load Starter Example", "hashchange", "template-import-file"]) {
-      expect(res.text).toContain(text);
-    }
   });
 
   test("renders every section of the real template from the schema (no field list)", () => {

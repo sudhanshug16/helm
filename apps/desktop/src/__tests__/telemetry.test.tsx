@@ -67,8 +67,6 @@ describe("telemetry preference (userData/telemetry.json)", () => {
   });
 
   test("IPC: helm:telemetry:get / helm:telemetry:set (boolean only)", async () => {
-    expect(IPC.telemetryGet).toBe("helm:telemetry:get");
-    expect(IPC.telemetrySet).toBe("helm:telemetry:set");
     const handlers = new Map<string, (...args: unknown[]) => unknown>();
     const dir = tempDir();
     registerTelemetryIpc((channel, fn) => { handlers.set(channel, fn); }, controller(dir));

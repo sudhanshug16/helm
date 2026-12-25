@@ -42,7 +42,9 @@ describe("TabFocusTracker", () => {
     expect(sent.at(-1)).toEqual([1, false]);
     expect(sent).toHaveLength(3);
     tracker.forget(1);
-    expect(tracker.get(1)).toBeUndefined();
+    // Forgotten: the same state counts as a change again.
+    tracker.sync(1, off);
+    expect(sent).toHaveLength(4);
   });
 
   test("a brief blur-then-focus (Chromium reloading a focused tab) never reaches the page; a real blur does", () => {
@@ -302,7 +304,6 @@ describe("BrowserManager tab page focus state", () => {
     // The focus-state code only reads window / view state.
     const section = manager.slice(manager.indexOf("  /* --------------------------- tab page focus state"), manager.indexOf("  private onTabFocus("));
     expect(section).not.toMatch(/\.focus\(\)|focusShell|claimForTab|releaseToShell|debugger/);
-    expect(read("focus-controller.ts")).not.toContain("tab-focus-state");
     expect(read("main.ts")).toContain("event.returnValue = browserManager ? browserManager.tabFocusForPage(event.sender) : true;");
     const preload = read("tab-preload.ts");
     expect(preload).toContain("ipcRenderer.sendSync(IPC.tabFocusQuery)");
@@ -417,13 +418,6 @@ describe("page focus bridge (tab preload main world)", () => {
     page.helm(true);
     expect(page.events).toEqual(["focus", "focus:bubble-listener"]);
     expect(page.hasFocus()).toBe(true);
-  });
-
-  test("synthetic events are non-bubbling window events", () => {
-    const page = fakePage({ native: false, helm: false });
-    page.state.native = true;
-    page.helm(true);
-    expect(page.events).toEqual(["focus", "focus:bubble-listener"]); // no "(bubbles)"
   });
 
   test("the injected script (serialized bridge) installs, overrides hasFocus and dispatches", () => {

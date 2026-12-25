@@ -148,7 +148,7 @@ export function matchMeshPeerForHost(
 ): MeshPeerMatch | undefined {
   const host = normalizeHost(hostname);
   if (!host || LOOPBACK.has(host) || host.startsWith("127.")) return undefined;
-  type Candidate = { podId: string; podName: string; tailscaleIp?: string; peerUrl?: string; podUrl?: string };
+  type Candidate = { podId: string; podName: string; tailscaleIp?: string; peerUrl: string; podUrl?: string };
   const candidates: Candidate[] = [];
   const reachable = (p: MeshPeerLike) => !!p.lastOkAt || !p.failures;
   for (const peer of peers) {
@@ -167,8 +167,7 @@ export function matchMeshPeerForHost(
     ?? candidates.find((c) => c.podName.toLowerCase() === host || stripLocal(c.podName) === stripLocal(host))
     ?? (label && !/^\d+$/.test(label) ? candidates.find((c) => firstLabel(c.podName) === label) : undefined);
   if (!found) return undefined;
-  const baseUrl = found.peerUrl ?? found.podUrl ?? `http://${found.tailscaleIp}:4242`;
-  return { podId: found.podId, podName: found.podName, baseUrl };
+  return { podId: found.podId, podName: found.podName, baseUrl: found.peerUrl };
 }
 
 /* ---------------------------- error classifying ---------------------------- */
@@ -226,7 +225,7 @@ function relayTarget(url: string): URL | undefined {
   }
   if (u.protocol !== "http:" || !u.port) return undefined;
   const port = Number(u.port);
-  if (port < 1024 || port > 65535) return undefined;
+  if (port < 1024) return undefined;
   const host = normalizeHost(u.hostname);
   if (LOOPBACK.has(host) || host.startsWith("127.")) return undefined;
   return u;
@@ -235,16 +234,15 @@ function relayTarget(url: string): URL | undefined {
 /**
  * Wrap `baseFetch` for MCP / MCP-OAuth traffic: when a remote `http://host:port`
  * request fails to connect and a paired Helm pod runs on that host, relay it via
- * that pod's loopback. Remembers the working relay per host for `cacheTtlMs`.
+ * that pod's loopback. Remembers the working relay per host for a minute.
  */
 export function createMeshAwareMcpFetch(opts: {
   baseFetch: typeof fetch;
   getPeers: () => MeshMcpPeerAccess | undefined;
   logger?: Logger;
-  cacheTtlMs?: number;
   now?: () => number;
 }): { fetch: typeof fetch; relayPeerFor: (url: string) => string | undefined } {
-  const ttl = opts.cacheTtlMs ?? 60_000;
+  const ttl = 60_000;
   const now = opts.now ?? Date.now;
   const cache = new Map<string, { peer: MeshPeerMatch; expiresAt: number }>();
 

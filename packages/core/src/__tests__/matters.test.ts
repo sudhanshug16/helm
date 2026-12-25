@@ -49,7 +49,7 @@ describe("MatterStore CRUD", () => {
     }
   });
 
-  test("associations soft-end and upgrade; links retract; batch is atomic", () => {
+  test("associations soft-end and upgrade; links dedupe; batch is atomic", () => {
     const core = new HelmCore();
     try {
       const a = core.matters.create({ title: "A", evidence: ev("a") });
@@ -69,9 +69,6 @@ describe("MatterStore CRUD", () => {
       const link = core.matters.link({ fromMatterId: a.id, toMatterId: b.id, kind: "related", justification: "same vendor" });
       expect(core.matters.link({ fromMatterId: b.id, toMatterId: a.id, kind: "related" }).id).toBe(link.id);
       expect(core.matters.require(b.id).links).toHaveLength(1);
-      core.matters.unlink(link.id);
-      expect(core.matters.require(a.id).links).toEqual([]);
-      expect(core.matters.links(a.id, true)[0]?.endedAt).toBeString();
       expect(() => core.matters.link({ fromMatterId: a.id, toMatterId: a.id, kind: "related" })).toThrow();
 
       const rev = core.memory.memoryRev;
@@ -192,7 +189,6 @@ describe("legacy migration", () => {
     // Guides are untouched and still readable as working-memory blocks.
     expect(seed.memory.getWorkingBlock({ scope: "global", scopeId: "global", label: "guide:payments" })?.content).toContain("Step 1");
     expect(seed.memory.getCurrentFacts({ entity: "guide:payments" })).toHaveLength(1);
-    expect(titles.some((t) => t.startsWith("guide:"))).toBe(false);
 
     // Idempotent; deterministic ids so a second pod migrating the same rows converges.
     const ops = seed.oplog.count();

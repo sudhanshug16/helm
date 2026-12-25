@@ -85,7 +85,6 @@ func elementsAttr(_ element: AXUIElement, _ name: String) -> [AXUIElement] {
   let array = value as! CFArray
   var out: [AXUIElement] = []
   let count = CFArrayGetCount(array)
-  if count <= 0 { return out }
   for index in 0..<min(count, 200) {
     let raw = CFArrayGetValueAtIndex(array, index)
     let item = Unmanaged<CFTypeRef>.fromOpaque(raw!).takeUnretainedValue()

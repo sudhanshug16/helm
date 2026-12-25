@@ -24,7 +24,6 @@ import {
   studioSampleMetadata,
   studioSampleParams,
   studioSampleRows,
-  usesSampleConnection,
 } from "../views/studio/starters";
 import templateJson from "../views/studio/templates/orientations.app.json";
 
@@ -102,10 +101,8 @@ describe("Orientations starter document", () => {
   test("uses one connection throughout and the sample connection by default", () => {
     const sample = createOrientationsApp();
     expect(studioConnections(sample)).toEqual([STUDIO_SAMPLE_CONNECTION]);
-    expect(usesSampleConnection(sample)).toBe(true);
     const bound = createOrientationsApp("ops-backend");
     expect(studioConnections(bound)).toEqual(["ops-backend"]);
-    expect(usesSampleConnection(bound)).toBe(false);
     expect(validateApp(bound).saveable).toBe(true);
   });
 

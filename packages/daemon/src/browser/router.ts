@@ -98,8 +98,7 @@ export class BrowserRouter {
       : this.wanted(req.mode);
     for (const cap of wanted) {
       try {
-        const r = await this.runLocal(cap, req);
-        if (r) return { ...r, attempts };
+        return { ...(await this.runLocal(cap, req)), attempts };
       } catch (e) {
         if (e instanceof BrowserError && e.code === "human_takeover") {
           return {
@@ -133,7 +132,7 @@ export class BrowserRouter {
     throw new BrowserError(`no browser available for mode ${req.mode}${summary ? ` (${summary})` : ""}`, "unavailable");
   }
 
-  private async runLocal(cap: BrowserCapability, req: z.output<typeof BrowserRouteRequest>): Promise<Omit<BrowserRouteResult, "attempts"> | undefined> {
+  private async runLocal(cap: BrowserCapability, req: z.output<typeof BrowserRouteRequest>): Promise<Omit<BrowserRouteResult, "attempts">> {
     if (cap === "chrome_extension") {
       if (!this.opts.hub.connected) throw new BrowserError("no Chrome extension connected", "no_session");
       const tab = this.opts.hub.pickTab(req.tabId);

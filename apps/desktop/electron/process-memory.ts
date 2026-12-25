@@ -33,7 +33,6 @@ export interface CollectProcessMemoryInput {
   metrics: readonly ProcessMetricLike[];
   webContents: readonly WebContentsProcessInfo[];
   tabCounts: { live: number; sleeping: number };
-  now?: () => Date;
 }
 
 const KIND_PRIORITY: Record<WebContentsProcessInfo["kind"], number> = {
@@ -148,7 +147,7 @@ export function collectProcessMemory(input: CollectProcessMemoryInput): DesktopM
   processes.sort((a, b) => b.memoryMB - a.memoryMB || a.pid - b.pid);
 
   return {
-    capturedAt: (input.now?.() ?? new Date()).toISOString(),
+    capturedAt: new Date().toISOString(),
     totalMB: round1(totalMB),
     mainMB: round1(mainMB),
     gpuMB: round1(gpuMB),

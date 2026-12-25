@@ -131,7 +131,7 @@ export class PageRunner {
 
   private sampleRun(entry: NavEntry): NavEntry {
     const doc = this.deps.docFor(entry.appId);
-    if (!doc) return { ...entry, run: { revision: 0, now: this.now(), params: {}, results: {}, actions: {}, calls: 0, pageError: "This App is not available." } };
+    if (!doc) return { ...entry, run: { revision: 0, now: this.now(), params: {}, results: {}, actions: {}, pageError: "This App is not available." } };
     const run = samplePageRun(doc, entry.pageId, { params: entry.params, state: entry.state, now: this.now(), metadata: this.deps.metadata?.() ?? [] });
     return { ...entry, run, selection: pruneSelection(doc, entry, run) };
   }
@@ -163,7 +163,7 @@ export class PageRunner {
       const doc = this.deps.docFor(entry.appId);
       if (!doc || result.revision !== revision || result.revision !== doc.revision) return this.rejectRevision(entry.appId);
       if (result.appId !== entry.appId || result.pageId !== entry.pageId) throw new Error("The server returned a different page.");
-      const run: PageRun = { revision, now: new Date(result.now).getTime(), params: result.params, results: result.results, actions: result.actions, calls: result.calls };
+      const run: PageRun = { revision, now: new Date(result.now).getTime(), params: result.params, results: result.results, actions: result.actions };
       const current = this.current;
       this.replaceTop({ ...current, run, selection: pruneSelection(doc, current, run) }, { loading: false });
     } catch (error) {

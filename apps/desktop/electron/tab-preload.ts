@@ -112,12 +112,10 @@ const PAGE_BRIDGE_SCRIPT = `(function() {
   }
 
   if (typeof ServiceWorkerRegistration !== "undefined" && ServiceWorkerRegistration.prototype) {
-    var origShow = ServiceWorkerRegistration.prototype.showNotification;
     ServiceWorkerRegistration.prototype.showNotification = function(title, options) {
       emit(title, options, null);
       return Promise.resolve();
     };
-    ServiceWorkerRegistration.prototype.__helmOrigShowNotification = origShow;
   }
 
   // Hook Badging API (used by Slack Web, Gmail, Linear, and modern PWAs for live unread counts).

@@ -1,7 +1,8 @@
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DEFAULT_FLAGSHIP_MODEL, HelmServerFrame, type HelmStreamEvent } from "@helm/protocol";
+import type { HelmCore } from "@helm/core";
+import { DEFAULT_FLAGSHIP_MODEL, HelmServerFrame, newId, type HelmStreamEvent } from "@helm/protocol";
 import { MockLlmProvider, type LlmRequest, type MockScript, type MockTurn } from "../llm/router";
 import { CHAT_TITLE_SYSTEM } from "../agents/chat-titler";
 import { createHelmDaemon, type HelmDaemon, type HelmDaemonOptions } from "../server";
@@ -117,6 +118,37 @@ export async function startDaemon(
       await daemon.stop();
     },
   };
+}
+
+/** Store a pending decision row, as pods from before approvals were retired still replicate. */
+export function seedDecision(core: HelmCore, input: { roleId: string; threadId?: string; runId?: string; summary: string }): string {
+  const id = newId("decision");
+  core.oplog.commit("decisions", id, "upsert", {
+    id,
+    task_id: null,
+    project_id: null,
+    thread_id: input.threadId ?? null,
+    run_id: input.runId ?? null,
+    role_id: input.roleId,
+    requester_type: "owner",
+    requester_name: "Owner",
+    action_tool: "review",
+    action_target: "",
+    action_digest: id,
+    risk_class: "low_write",
+    summary: input.summary,
+    preview_payload_json: "{}",
+    urgent_bypass: 0,
+    status: "pending",
+    created_at: new Date().toISOString(),
+    expires_at: null,
+    resolved_at: null,
+    resolved_by: null,
+    resolution_note: null,
+    allowance_id: null,
+    consumed_at: null,
+  });
+  return id;
 }
 
 export function cleanupDirs(): void {

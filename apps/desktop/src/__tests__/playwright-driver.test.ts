@@ -85,6 +85,14 @@ const PAGE = `<!doctype html><title>Driver page</title>
 <div style="height:3000px"></div>
 <iframe srcdoc="<button onclick=&quot;parent.document.body.dataset.framed='yes'&quot;>Frame button</button>"></iframe>`;
 
+/** Pixel height from the JPEG's start-of-frame segment. */
+function jpegHeight(base64: string) {
+  const bytes = Buffer.from(base64, "base64");
+  let at = 2;
+  while (bytes[at + 1]! < 0xc0 || bytes[at + 1]! > 0xc2) at += 2 + bytes.readUInt16BE(at + 2);
+  return bytes.readUInt16BE(at + 5);
+}
+
 describe.skipIf(!executable)("PlaywrightDesktopDriver on real Chromium", () => {
   let chrome: TestChromium;
   let server: Server;
@@ -195,7 +203,7 @@ describe.skipIf(!executable)("PlaywrightDesktopDriver on real Chromium", () => {
         expect(shot.screenshot!.mimeType).toBe("image/jpeg");
         expect(Buffer.from(shot.screenshot!.base64, "base64").subarray(0, 3).toString("hex")).toBe("ffd8ff");
         const full = await run({ kind: "screenshot", fullPage: true });
-        expect(full.screenshot!.base64.length).toBeGreaterThan(shot.screenshot!.base64.length / 2);
+        expect(jpegHeight(full.screenshot!.base64)).toBeGreaterThan(jpegHeight(shot.screenshot!.base64) * 2);
       });
 
       test("wait for text", async () => {

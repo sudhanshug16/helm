@@ -301,9 +301,6 @@ export interface CdpRelayOptions {
   /** Chrome version string for `Browser.getVersion` (e.g. `process.versions.chrome`). */
   chromeVersion?: string;
   userAgent?: string;
-  /** Called on `Target.activateTarget` so the host can surface the tab. */
-  onActivate?(tabId: number): void;
-  log?(message: string): void;
   /** Every client command as received (diagnostics / tests), before the policy check. */
   onClientCommand?(method: string, sessionId?: string): void;
   /** Every debugger event of an exposed tab (root and child sessions), e.g. for dialog tracking. */
@@ -685,8 +682,7 @@ export class CdpRelay {
         return {};
       }
       case "Target.activateTarget": {
-        const entry = this.requireTarget(params.targetId);
-        this.opts.onActivate?.(entry.tab.tabId);
+        this.requireTarget(params.targetId);
         return {};
       }
       case "Target.createTarget":

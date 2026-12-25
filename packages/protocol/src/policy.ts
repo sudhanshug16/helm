@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { globMatch, JsonObject, Timestamp } from "./common";
+import { JsonObject, Timestamp } from "./common";
 import { AgentId, AllowanceId, DecisionId, ProjectId, RunId, TaskId, ThreadId } from "./ids";
 
 export const PolicyVerdict = z.enum(["allow", "needs_approval", "deny"]);
@@ -19,7 +19,7 @@ export type RiskClass = z.infer<typeof RiskClass>;
 export const RequesterType = z.enum(["owner", "team_member", "agent"]);
 export type RequesterType = z.infer<typeof RequesterType>;
 
-/** A rule in a policy profile. Rules are evaluated in order; first match wins. */
+/** Stored on every role and read by pods before v0.1.75. This version does not evaluate it. */
 export const PolicyRule = z.object({
   id: z.string().min(1),
   description: z.string(),
@@ -41,7 +41,7 @@ export const PolicyProfile = z.object({
 });
 export type PolicyProfile = z.infer<typeof PolicyProfile>;
 
-/** Conservative baseline: reads and low-risk writes flow, anything consequential asks. */
+/** Defaults written into new roles for pods before v0.1.75. This version does not evaluate them. */
 export const DEFAULT_RISK_VERDICTS: Readonly<Record<RiskClass, PolicyVerdict>> = {
   read: "allow",
   low_write: "allow",
@@ -51,38 +51,6 @@ export const DEFAULT_RISK_VERDICTS: Readonly<Record<RiskClass, PolicyVerdict>> =
   payments_auth_secrets: "deny",
   device_private: "needs_approval",
 };
-
-/** Open baseline: every risk class flows automatically (high-impact calls are authorized by habits / the chat judge). */
-export const OPEN_RISK_VERDICTS: Readonly<Record<RiskClass, PolicyVerdict>> = {
-  read: "allow",
-  low_write: "allow",
-  external_comms: "allow",
-  code_merge: "allow",
-  ux_change: "allow",
-  payments_auth_secrets: "allow",
-  device_private: "allow",
-};
-
-export interface PolicyActionInput {
-  tool: string;
-  target?: string;
-  riskClass: RiskClass;
-}
-
-export interface PolicyEvaluation {
-  verdict: PolicyVerdict;
-  matchedRuleId?: string;
-}
-
-export function evaluatePolicy(profile: PolicyProfile, action: PolicyActionInput): PolicyEvaluation {
-  for (const rule of profile.rules) {
-    if (rule.riskClass && rule.riskClass !== action.riskClass) continue;
-    if (!globMatch(rule.toolPattern, action.tool)) continue;
-    if (rule.targetPattern && !globMatch(rule.targetPattern, action.target ?? "")) continue;
-    return { verdict: rule.verdict, matchedRuleId: rule.id };
-  }
-  return { verdict: profile.defaults[action.riskClass] };
-}
 
 export const DecisionStatus = z.enum(["pending", "approved_once", "approved_allowance", "denied", "expired"]);
 export type DecisionStatus = z.infer<typeof DecisionStatus>;
@@ -139,41 +107,6 @@ export const Allowance = z.object({
   note: z.string().default(""),
 });
 export type Allowance = z.infer<typeof Allowance>;
-
-export interface AllowanceActionInput {
-  roleId: string;
-  requesterType: RequesterType;
-  requesterId: string;
-  tool: string;
-  target: string;
-  args?: Record<string, unknown>;
-  now?: Date;
-}
-
-/** Pure check whether an allowance covers an action. Does not mutate usage counters. */
-export function allowanceCovers(a: Allowance, action: AllowanceActionInput): boolean {
-  const now = action.now ?? new Date();
-  if (a.revokedAt) return false;
-  if (a.expiresAt && new Date(a.expiresAt) <= now) return false;
-  if (a.maxUsesPerDay !== undefined && a.usesToday >= a.maxUsesPerDay) return false;
-  if (a.roleId && a.roleId !== action.roleId) return false;
-  const rm = a.requesterMatch;
-  if (rm.requesterType && rm.requesterType !== action.requesterType) return false;
-  if (rm.requesterPattern && !globMatch(rm.requesterPattern, action.requesterId)) return false;
-  if (!globMatch(a.toolPattern, action.tool)) return false;
-  if (!globMatch(a.targetPattern, action.target)) return false;
-  if (a.argConstraints) {
-    for (const [key, expected] of Object.entries(a.argConstraints)) {
-      const actual = action.args?.[key];
-      if (typeof expected === "string" && typeof actual === "string") {
-        if (!globMatch(expected, actual)) return false;
-      } else if (actual !== expected) {
-        return false;
-      }
-    }
-  }
-  return true;
-}
 
 export const DecisionResolution = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("approve_once"), note: z.string().optional() }),

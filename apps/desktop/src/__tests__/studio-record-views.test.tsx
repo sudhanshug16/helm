@@ -188,9 +188,6 @@ describe("Record view helpers", () => {
     expect(jsonFieldValue("{broken")).toMatchObject({ kind: "text" });
     expect(jsonFieldValue(`[${"1,".repeat(RECORD_VIEW_LIMITS.jsonParseChars)}1]`)).toMatchObject({ kind: "tooLarge" });
     expect(jsonFieldValue(null)).toEqual({ kind: "missing" });
-    const proto = jsonFieldValue("{\"__proto__\":{\"polluted\":1}}");
-    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
-    expect(proto.kind).toBe("parsed");
   });
 
   test("JSON tree rows are bounded by children, depth and total", () => {

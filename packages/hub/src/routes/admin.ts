@@ -115,7 +115,7 @@ export function adminRoutes(ctx: HubContext): Hono<HubEnv> {
     });
     const { record, key } = issueApiKey(ctx.store, user.id, input.keyLabel);
     try {
-      ensureBareRepo(ctx, userRepoPath(ctx, user.id));
+      ensureBareRepo(userRepoPath(ctx, user.id));
     } catch (err) {
       ctx.log(`could not initialise git repo for ${user.id}: ${err instanceof Error ? err.message : String(err)}`);
     }

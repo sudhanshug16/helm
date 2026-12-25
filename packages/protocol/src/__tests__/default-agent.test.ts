@@ -101,7 +101,6 @@ describe("Canonical Helm agent template", () => {
     expect(main).toMatchObject({ slug: HELM_AGENT_SLUG, name: "Helm", kind: "permanent", isDefaultPack: false });
     expect(HELM_AGENT_SLUG).toBe("helm");
     expect(main.systemInstructions).toContain("You are Helm");
-    expect(main.systemInstructions).not.toMatch(/Orchestrator|Builder|BizOps|Growth/);
     expect(main.modelConfig).toEqual(DEFAULT_FLAGSHIP_MODEL);
     expect(main.allowedTools).toEqual(["helm.*", "memory.*", "mcp.*", "slack.*", "github.*", "browser.*"]);
     // Every registered MCP server works in chat immediately (owner narrows it in Edit Agent).
@@ -124,9 +123,7 @@ describe("default MCP access", () => {
 });
 
 describe("RPC + stream schemas", () => {
-  test("Helm's config RPCs exist and threads.list strips roleId", () => {
-    expect("agents.list" in RpcMethods).toBe(true);
-    expect("agents.upsert" in RpcMethods).toBe(true);
+  test("threads.list ignores the roleId older clients send", () => {
     expect(parseRpcParams("threads.list", { roleId: DEFAULT_MAIN_AGENT_ID })).not.toHaveProperty("roleId");
   });
 

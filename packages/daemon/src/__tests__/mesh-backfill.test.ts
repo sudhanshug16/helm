@@ -1,6 +1,6 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { DaemonSystemMethods, HelmStreamEvent, type PeerSyncProgress } from "@helm/protocol";
-import { cleanupDirs, MESH_TOKEN, startDaemon, type TestDaemon } from "./helpers";
+import { cleanupDirs, MESH_TOKEN, startDaemon, until, type TestDaemon } from "./helpers";
 
 const started: TestDaemon[] = [];
 afterAll(async () => {
@@ -37,15 +37,6 @@ function progressEvents(d: TestDaemon, peerUrl: string): PeerSyncProgress[] {
 }
 
 const nonDecreasing = (values: number[]) => values.every((v, i) => i === 0 || v >= values[i - 1]!);
-
-async function until(check: () => Promise<boolean>, timeoutMs = 15_000) {
-  const end = Date.now() + timeoutMs;
-  while (Date.now() < end) {
-    if (await check()) return;
-    await Bun.sleep(25);
-  }
-  throw new Error("condition not met in time");
-}
 
 describe("chunked op-log backfill", () => {
   test("GET /api/mesh/ops pages with remaining + totalAvailable", async () => {
@@ -109,7 +100,6 @@ describe("chunked op-log backfill", () => {
     expect(status.active).toBe(false);
     expect(status.peers).toContainEqual(expect.objectContaining({ peerUrl: a.url, phase: "idle", pulledOps: remoteTotal, percent: 100 }));
 
-    // A quiet follow-up sync with nothing to move keeps the last real counters.
     await b.rpc("mesh.sync");
     const again = DaemonSystemMethods["mesh.sync_status"].output.parse(await b.rpc("mesh.sync_status"));
     expect(again.peers.find((p) => p.peerUrl === a.url)).toMatchObject({ phase: "idle" });
@@ -125,7 +115,7 @@ describe("chunked op-log backfill", () => {
     expect(added.syncing).toBe(true);
     expect(added.podName).toBe("big-mesh");
 
-    await until(async () => !DaemonSystemMethods["mesh.sync_status"].output.parse(await b.rpc("mesh.sync_status")).active);
+    await until(async () => !DaemonSystemMethods["mesh.sync_status"].output.parse(await b.rpc("mesh.sync_status")).active, 15_000);
     expect(b.daemon.core.getSyncCursor()).toEqual(a.daemon.core.getSyncCursor());
     expect(events.at(-1)).toMatchObject({ phase: "idle", percent: 100 });
     expect(nonDecreasing(events.map((e) => e.pulledOps))).toBe(true);

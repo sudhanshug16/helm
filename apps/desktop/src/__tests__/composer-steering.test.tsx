@@ -56,7 +56,6 @@ test("running composer: Steer is the default send, with an unchecked Follow-up c
   expect(html).toContain(`placeholder="Steer Helm… (${FOLLOWUP_SHORTCUT} to queue follow-up)"`);
   // The field keeps its accessible name.
   expect(html).toContain('aria-label="Message Helm…"');
-  expect(html).toContain(FOLLOWUP_SHORTCUT);
   // Archived / disabled threads never offer steering.
   const disabled = renderToStaticMarkup(<Composer placeholder="Archived" running disabled send={async () => {}} />);
   expect(disabled).not.toContain("data-followup-toggle");

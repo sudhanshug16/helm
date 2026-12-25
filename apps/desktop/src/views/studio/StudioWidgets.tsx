@@ -24,7 +24,7 @@ import {
   type StudioWidgetComponent,
 } from "@helm/protocol";
 import { cx, Spinner } from "../../components/ui";
-import { formatValue, humanize } from "./model";
+import { formatValue, humanize, initials } from "./model";
 import { AskHint, Bar, queryProblem, targetName, type PageHost } from "./PageParts";
 import { StudioChart } from "./StudioChart";
 import { StudioMap } from "./StudioMap";
@@ -178,7 +178,7 @@ function linkState(host: PageHost, link: StudioLink | undefined, row?: StudioRow
   const target = targetName(host, link);
   return {
     target,
-    disabled: resolved.kind === "disabled" || resolved.kind === "url" ? (resolved.kind === "disabled" ? resolved.reason : "Opens in Live") : undefined,
+    disabled: resolved.kind === "disabled" ? resolved.reason : undefined,
     title: host.mode === "edit" ? `Opens ${target.name} in Preview and Live` : undefined,
   };
 }
@@ -487,8 +487,7 @@ function ImageView({ host, componentId, component: c }: Props<Widget<"image">>) 
     return rowsState(host, data, "image") ?? null;
   }
   const src = studioImageSource(scalarOf(data?.status === "ok" ? data.rows : undefined, c.valueField)) ?? studioImageSource(c.src);
-  let host_ = "";
-  try { host_ = src ? new URL(src).host : ""; } catch { /* studioImageSource already parsed it */ }
+  const host_ = src ? new URL(src).host : "";
   if (src && host.mode === "live") {
     return <figure className="m-0 flex flex-col gap-1.5">
       <img src={src} alt={c.label} loading="lazy" referrerPolicy="no-referrer" className="w-full rounded-[10px] object-cover shadow-[inset_0_0_0_1px_var(--c-line)]" style={{ height }} />
@@ -590,7 +589,7 @@ function CollectionView({ host, componentId, component: c }: Props<Widget<"list"
   const noun = c.kind === "kanban" ? "board" : c.kind === "cards" ? "card list" : "list";
   const header = <div className="flex items-baseline gap-2">
     <h3 className="text-[13px] font-semibold text-fg">{c.label}</h3>
-    {data.status === "ok" && <span className="text-xs text-fg-3 tnum">{data.rows.length}{data.status === "ok" && data.result?.hasMore ? "+" : ""}</span>}
+    {data.status === "ok" && <span className="text-xs text-fg-3 tnum">{data.rows.length}{data.result?.hasMore ? "+" : ""}</span>}
   </div>;
   const problem = rowsState(host, data, noun);
   if (problem || data.status !== "ok") return <div className="flex flex-col gap-2">{header}{problem}</div>;
@@ -603,7 +602,7 @@ function CollectionView({ host, componentId, component: c }: Props<Widget<"list"
     category: fields.categoryField ? displayText(readField(row, fields.categoryField)) : "",
     link: linkState(host, c.link, row),
   });
-  const valueText = (v: unknown) => v === undefined || v === null || v === "" ? "" : formatValue(v, toNumber(v) !== undefined && typeof v === "number" ? "number" : undefined, now);
+  const valueText = (v: unknown) => v === undefined || v === null || v === "" ? "" : formatValue(v, typeof v === "number" ? "number" : undefined, now);
   const open = (row: StudioRow) => c.link && follow(host, c.link, row);
 
   let body: ReactNode;
@@ -614,7 +613,7 @@ function CollectionView({ host, componentId, component: c }: Props<Widget<"list"
         const it = item(row, i);
         return <li key={rowKeyOf(row, i)} className={cx(i < rows.length - 1 && "border-b border-line")}>
           <RowShell host={host} link={it.link} onOpen={() => open(row)} label={it.title} className="flex min-h-11 w-full items-center gap-3 px-3 py-2 text-left">
-            <span aria-hidden className="grid size-7 shrink-0 place-items-center rounded-full bg-active text-[10.5px] font-semibold text-fg-2">{initialsOf(it.title)}</span>
+            <span aria-hidden className="grid size-7 shrink-0 place-items-center rounded-full bg-active text-[10.5px] font-semibold text-fg-2">{initials(it.title)}</span>
             <span className="min-w-0 flex-1">
               <span className="block truncate text-[13px] font-medium text-fg">{it.title}</span>
               {it.category && <span className="block truncate text-xs text-fg-3">{humanize(it.category)}</span>}
@@ -674,7 +673,6 @@ const rowKeyOf = (row: StudioRow, i: number) => {
   const id = readField(row, "id");
   return typeof id === "string" || typeof id === "number" ? `${typeof id}:${id}` : `idx:${i}`;
 };
-const initialsOf = (text: string) => text.split(/\s+/).filter(Boolean).slice(0, 2).map((w) => w[0]?.toUpperCase() ?? "").join("");
 const Chevron = ({ outside }: { outside: boolean }) => outside
   ? <ArrowUpRight size={14} className="shrink-0 text-fg-3" aria-hidden />
   : <ChevronRight size={14} className="shrink-0 text-fg-3" aria-hidden />;

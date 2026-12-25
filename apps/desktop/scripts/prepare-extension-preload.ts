@@ -8,7 +8,7 @@
  *  3. Drop the upstream `chrome.storage.managed`/`sync` -> `chrome.storage.local` alias, which made uBlock Origin
  *     recursively nest `cachedManagedStorage` into a multi-GiB value (92% CPU + OOM crash of the main process).
  */
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -102,7 +102,6 @@ export function prepareExtensionPreload(desktopDir = DESKTOP_DIR): string {
   const outDir = join(desktopDir, "dist-electron");
   const outPath = join(outDir, "chrome-extension-api.preload.cjs");
   mkdirSync(outDir, { recursive: true });
-  rmSync(join(outDir, "chrome-extension-api.preload.js"), { force: true });
   const raw = readFileSync(srcPath, "utf8");
   const patched = patchExtensionPreloadSource(raw);
   writeFileSync(outPath, patched, "utf8");

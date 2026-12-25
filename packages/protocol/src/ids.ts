@@ -21,7 +21,6 @@ export const ID_PREFIXES = {
   block: "blk",
   pod: "pod",
   browserAction: "brw",
-  proposal: "prop",
   op: "op",
   breadcrumb: "crumb",
   connector: "conn",
@@ -144,7 +143,6 @@ export const MemoryId = idSchema("mem");
 export const BlockId = idSchema("blk");
 export const PodId = idSchema("pod");
 export const BrowserActionId = idSchema("brw");
-export const ProposalId = idSchema("prop");
 export const OpId = idSchema("op");
 export const BreadcrumbId = idSchema("crumb");
 export const ConnectorId = idSchema("conn");
@@ -167,7 +165,6 @@ export type MemoryId = z.infer<typeof MemoryId>;
 export type BlockId = z.infer<typeof BlockId>;
 export type PodId = z.infer<typeof PodId>;
 export type BrowserActionId = z.infer<typeof BrowserActionId>;
-export type ProposalId = z.infer<typeof ProposalId>;
 export type OpId = z.infer<typeof OpId>;
 export type BreadcrumbId = z.infer<typeof BreadcrumbId>;
 export type ConnectorId = z.infer<typeof ConnectorId>;

@@ -23,12 +23,6 @@ export const providerLabels: Record<ModelProvider, string> = {
 
 const apiProviders = ModelProvider.options.filter((item) => item !== "acp");
 
-export function modelSummary(config: ModelConfig): string {
-  if (config.provider !== "acp") return `${providerLabels[config.provider]} · ${config.model}`;
-  const harness = config.acpPreset && config.acpPreset !== "custom" ? ACP_PRESETS[config.acpPreset].label : config.acpCommand ?? "ACP";
-  return config.model && config.model !== ACP_DEFAULT_MODEL ? `${harness} · ${config.model}` : harness;
-}
-
 export function harnessStatus(agent?: AcpAgentInfo): { tone: Tone; text: string } {
   if (!agent) return { tone: "quiet", text: "Unknown" };
   if (agent.installed) return { tone: "ok", text: agent.version ? `Ready · v${agent.version}` : "Ready" };

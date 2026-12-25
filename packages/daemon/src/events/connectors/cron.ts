@@ -115,17 +115,6 @@ export function cronMatches(expr: string | CronFields, date: Date, timeZone = "U
   return domOk && dowOk;
 }
 
-/** Next matching minute strictly after `from` (searches up to ~1 year). */
-export function nextCronRun(expr: string, from: Date, timeZone = "UTC"): Date | undefined {
-  const c = parseCron(expr);
-  const d = new Date(Math.floor(from.getTime() / 60_000) * 60_000 + 60_000);
-  for (let i = 0; i < 366 * 24 * 60; i++) {
-    if (cronMatches(c, d, timeZone)) return d;
-    d.setTime(d.getTime() + 60_000);
-  }
-  return undefined;
-}
-
 /* ========================================================================== */
 /* Scheduler                                                                  */
 /* ========================================================================== */

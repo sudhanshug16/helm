@@ -22,7 +22,6 @@ export interface ProjectedPoint {
 export interface OsmTileSpec {
   key: string;
   tileId: string;
-  z: number;
   x: number;
   y: number;
   left: number;
@@ -33,8 +32,6 @@ export interface OsmTileSpec {
 
 export interface DirectionsLink {
   url: string;
-  travelMode: StudioTravelMode;
-  waypointCount: number;
   omittedWaypoints: number;
   transitOmittedWaypoints: boolean;
 }
@@ -191,12 +188,11 @@ export function fitViewport(
   width: number,
   height: number,
   options?: {
-    padding?: number;
     fallbackCenter?: { lat: number; lng: number };
     fallbackZoom?: number;
   },
 ): MapViewport {
-  const padding = options?.padding ?? 48;
+  const padding = 48;
   const fallbackCenter = options?.fallbackCenter;
   const fallbackZoom = options?.fallbackZoom;
 
@@ -312,7 +308,6 @@ function tilesAtZoom(viewport: MapViewport, width: number, height: number, tileZ
       tiles.push({
         key: `${tileZoom}/${tx}/${ty}`,
         tileId: `${tileZoom}/${wrappedX}/${ty}`,
-        z: tileZoom,
         x: wrappedX,
         y: ty,
         left,
@@ -383,7 +378,6 @@ export function buildGoogleMapsDirectionsUrl(
   const coord = (p: Pick<StudioMapPin, "lat" | "lng">) =>
     `${formatCoordNumber(p.lat)},${formatCoordNumber(p.lng)}`;
 
-  let waypointCount = 0;
   let omittedWaypoints = 0;
   let transitOmittedWaypoints = false;
 
@@ -405,19 +399,14 @@ export function buildGoogleMapsDirectionsUrl(
       omittedWaypoints = middle.length;
     } else {
       const kept = middle.slice(0, MAX_GOOGLE_WAYPOINTS);
-      waypointCount = kept.length;
       omittedWaypoints = Math.max(0, middle.length - MAX_GOOGLE_WAYPOINTS);
-      if (kept.length > 0) {
         url.searchParams.set("waypoints", kept.map(coord).join("|"));
-      }
     }
   }
 
   url.searchParams.set("travelmode", mode);
   return {
     url: url.href,
-    travelMode: mode,
-    waypointCount,
     omittedWaypoints,
     transitOmittedWaypoints,
   };
@@ -464,10 +453,6 @@ export function contrastInk(hex: string): string {
   const luminance = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
   return luminance > 0.62 ? "#0b0c10" : "#ffffff";
 }
-
-// ---------------------------------------------------------------------------
-// Protocol pin resolution (uses @helm/protocol's studioMapPins directly)
-// ---------------------------------------------------------------------------
 
 /** Match the selected record itself across filtering or reordering, never its old position. */
 export function selectedPinIndex(

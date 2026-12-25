@@ -61,7 +61,7 @@ afterAll(async () => {
 beforeEach(async () => {
   requests = [];
   respond = (_method, _params, send) => send();
-  await pod.save(daemon.url, OWNER_TOKEN);
+  await pod.addPod(daemon.url, OWNER_TOKEN);
   await waitFor(() => pod.getSnapshot().streaming, "the stream");
 });
 afterEach(async () => {

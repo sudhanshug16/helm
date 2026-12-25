@@ -3,15 +3,13 @@ import { Linking, Pressable, Text, TextInput, View } from "react-native";
 import type { AgentRun, MessageId, SecretRequest, ThreadMessage, ToolCall } from "@helm/protocol";
 import { copyText } from "../lib/clipboard";
 import { joinDictatedText, type DictationMode } from "../lib/dictation";
-import { useDictation, useHelm } from "../lib/helm";
+import { errorText, useDictation, useHelm } from "../lib/helm";
 import type { LiveStream } from "../lib/stream-store";
 import { splitSystemNote } from "../lib/system-note";
 import { useThemeColors, type ThemeColors } from "../lib/theme";
 import { toolDetails } from "../lib/tool-preview";
 import { MarkdownText, safeLinkUrl } from "./MarkdownText";
 import { Banner, Button, SegmentedControl, StatusDot, VoiceWaveform, monoFont } from "./ui";
-
-const errorText = (error: unknown) => error instanceof Error ? error.message : "Something went wrong";
 
 export function formatElapsed(ms: number): string {
   const total = Math.max(0, Math.floor(ms / 1000));
@@ -182,18 +180,17 @@ export function ActiveRunBar({ run, activeToolName, onCancel, cancelling = false
   );
 }
 
-/** Shown after a failed/cancelled run so the owner can re-wake the thread (`run.dispatch`). */
+/** Shown after a failed run so the owner can re-wake the thread (`run.dispatch`). */
 export function RunFailedBanner({ run, onRetry, retrying = false, onDismiss }: {
   run: AgentRun; onRetry: () => void; retrying?: boolean; onDismiss?: () => void;
 }) {
-  const failed = run.status === "failed";
   return (
     <Banner
-      tone={failed ? "red" : "gold"}
-      title={failed ? "The agent run failed" : "The agent run was stopped"}
+      tone="red"
+      title="The agent run failed"
       body={run.error}
       onDismiss={onDismiss}
-      action={<View style={{ flexDirection: "row" }}><Button label="Retry" size="sm" tone={failed ? "danger" : "normal"} loading={retrying} onPress={onRetry} /></View>}
+      action={<View style={{ flexDirection: "row" }}><Button label="Retry" size="sm" tone="danger" loading={retrying} onPress={onRetry} /></View>}
     />
   );
 }
@@ -217,10 +214,6 @@ export function SecretRequestCard({ request, onSubmit, onCancel }: {
 
   async function run(kind: "submit" | "cancel") {
     if (busy) return;
-    if (kind === "submit" && missing.length) {
-      setError(`Fill in ${missing.map((field) => field.label).join(", ")}`);
-      return;
-    }
     setBusy(kind);
     setError(undefined);
     try {
@@ -294,11 +287,10 @@ function TypingDots() {
 }
 
 /** One message bubble (owner right, agent left, system centered) with markdown, tool calls and attachments. */
-export const MessageBubble = memo(function MessageBubble({ message, streaming = false, roleName, onCopy, onLoadDetails }: {
+export const MessageBubble = memo(function MessageBubble({ message, streaming = false, roleName, onLoadDetails }: {
   message: { id: string } & Pick<ThreadMessage, "authorType" | "authorName" | "content" | "createdAt"> & Partial<Pick<ThreadMessage, "attachments" | "toolCalls">>;
   streaming?: boolean;
   roleName?: string;
-  onCopy?: (text: string) => void;
   /** Loads tool values the message came without. Must be stable, or every bubble re-renders. */
   onLoadDetails?: (messageId: MessageId) => Promise<void>;
 }) {
@@ -321,8 +313,7 @@ export const MessageBubble = memo(function MessageBubble({ message, streaming = 
   const mine = message.authorType === "owner";
   const copy = () => {
     if (!message.content) return;
-    if (onCopy) onCopy(message.content);
-    else void copyText(message.content).then((ok) => {
+    void copyText(message.content).then((ok) => {
       if (!ok) return;
       setCopied(true);
       setTimeout(() => setCopied(false), 1500);
@@ -400,7 +391,7 @@ export function VoiceComposer({
   onSend: () => void;
   sending?: boolean;
   placeholder?: string;
-  onVoiceDispatched?: (result: { text: string; threadId?: string; runId?: string }) => void;
+  onVoiceDispatched?: (result: { text: string; threadId?: string }) => void;
   mode?: DictationMode;
   allowAgentToggle?: boolean;
   disabled?: boolean;
@@ -429,7 +420,7 @@ export function VoiceComposer({
   async function handle(result: Awaited<ReturnType<typeof controller.stopAndProcess>>) {
     if (!result.ok) return;
     setOwns(false);
-    if (result.mode === "agent") onVoiceDispatched?.({ text: result.text, threadId: result.threadId, runId: result.runId });
+    if (result.mode === "agent") onVoiceDispatched?.({ text: result.text, threadId: result.threadId });
     else onChangeText(joinDictatedText(latest.current, result.text));
   }
 
@@ -454,7 +445,7 @@ export function VoiceComposer({
         <View style={{ flexDirection: "row", alignItems: "center", gap: 10, backgroundColor: c.panel, borderRadius: 14, borderWidth: 1, borderColor: (voiceMode === "agent" ? c.violet : c.accent) + "55", paddingHorizontal: 10, paddingVertical: 8 }}>
           <StatusDot color={c.red} pulse />
           <Text style={{ color: c.text, fontSize: 13, fontVariant: ["tabular-nums"], minWidth: 38 }}>{formatElapsed(dictation.durationMs)}</Text>
-          <VoiceWaveform level={dictation.level} active color={voiceMode === "agent" ? c.violet : c.accent} height={26} />
+          <VoiceWaveform level={dictation.level} color={voiceMode === "agent" ? c.violet : c.accent} height={26} />
           <Button label="Cancel" size="sm" tone="ghost" onPress={() => { setOwns(false); void controller.cancelRecording(); }} />
           <Button label={voiceMode === "agent" ? "Send" : "Done"} size="sm" tone={voiceMode === "agent" ? "violet" : "accent"} onPress={() => void mic()} />
         </View>

@@ -493,7 +493,7 @@ describe("SlackWorkspaceClient", () => {
 /* ------------------------------ daemon wiring ------------------------------ */
 
 describe("Helm daemon: RPC, tools and /mcp", () => {
-  test("slack.session.* RPCs, tool flags, MCP listing, policy gates and slack_post_message fallback", async () => {
+  test("slack.session.* RPCs, tool flags, MCP listing, ungated sends and slack_post_message fallback", async () => {
     const mock = slackMock({
       ...USERS,
       "auth.test": () => ({ team_id: "T0ACME", team: "NoScrubs", user: "owner", user_id: "U0OWNER" }),
@@ -524,18 +524,15 @@ describe("Helm daemon: RPC, tools and /mcp", () => {
     // Status / names RPCs never leak secrets.
     expect(JSON.stringify(await t.rpc("secrets.list"))).not.toContain("xoxc-");
 
-    // Registry flags: reads auto-approved, writes gated.
+    // Registry flags: reads are read-only, writes are not.
     for (const name of SLACK_READ_TOOLS) {
       const tool = t.daemon.tools.get(name)!;
-      expect({ name, readOnly: tool.readOnly, risk: tool.riskClass }).toEqual({ name, readOnly: true, risk: "read" });
+      expect({ name, readOnly: tool.readOnly }).toEqual({ name, readOnly: true });
     }
     for (const name of SLACK_WRITE_TOOLS) {
       const tool = t.daemon.tools.get(name)!;
       expect({ name, readOnly: tool.readOnly }).toEqual({ name, readOnly: false });
-      expect(tool.riskClass).not.toBe("read");
     }
-    expect(t.daemon.tools.get("slack_send")!.policyName).toBe("slack.send");
-    expect(t.daemon.tools.get("slack_read")!.policyName).toBe("slack.read");
 
     // /mcp lists every Slack tool with the right readOnlyHint.
     const role = t.daemon.core.getRole(DEFAULT_MAIN_AGENT_ID)!;
@@ -552,7 +549,7 @@ describe("Helm daemon: RPC, tools and /mcp", () => {
       expect(byName.has("slack_post_message")).toBe(true);
     }
 
-    // Tools are no longer hidden by role globs: every agent sees the whole Slack surface; sends are gated per call.
+    // Role globs do not hide tools: every agent sees the whole Slack surface.
     const orch = { ...role, allowedTools: ["helm.*", "slack.read_*"] };
     const orchNames = new Set(t.daemon.tools.forRole(orch).map((x) => x.name));
     for (const name of [...SLACK_READ_TOOLS, ...SLACK_WRITE_TOOLS]) expect(orchNames.has(name)).toBe(true);

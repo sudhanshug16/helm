@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { PodBrowserTab, ThreadMessage, UserActivityInput, UserViewContext } from "@helm/protocol";
 import { ActivityTracker, deriveActivityView, type ActivitySnapshot } from "../lib/activity-tracker";
-import { formatTalkToAgentMessage, parseTalkToAgentContext } from "../lib/talk-context";
+import { parseTalkToAgentContext } from "../lib/talk-context";
 import { MessageRow } from "../components/ThreadMessages";
 
 /* --------------------------------- fixtures -------------------------------- */
@@ -235,72 +235,20 @@ describe("ActivityTracker", () => {
   });
 });
 
-/* ------------------------- Talk to Agent formatting ------------------------- */
+/* ----------------------- old Talk to Agent messages ----------------------- */
 
-const iso = (secAgo: number, nowMs = T0) => new Date(nowMs - secAgo * 1000).toISOString();
-const recentFixture: UserActivityInput[] = [
-  { id: "a", ts: iso(5), kind: "web_app", section: "app", title: "Order #4821", appId: "app_admin", appName: "Admin", tabId: 7, url: "https://manage.example.com/admin/orders/4821" },
-  { id: "b", ts: iso(15), kind: "web_app", section: "app", title: "#ops", appId: "app_slack", appName: "Slack", tabId: 3, url: "https://app.slack.com/client/T1/C1" },
-  { id: "c", ts: iso(130), kind: "task", section: "board", title: "Fix refund webhook", subtitle: "T-12", entityId: "task_01" },
-  { id: "d", ts: iso(200), kind: "web_app", section: "app", title: "#ops", appId: "app_slack", appName: "Slack", tabId: 3, url: "https://app.slack.com/client/T1/C1" },
-  { id: "e", ts: iso(300), kind: "thread", section: "agents", title: "Deploy plan", subtitle: "@builder", entityId: "thr_01" },
-  { id: "f", ts: iso(400), kind: "app", section: "apps", title: "Refund lookup", entityId: "refund-lookup" },
-];
-
-describe("formatTalkToAgentMessage", () => {
-  test("Helm-focused Web App: request first, active view with tabId + URL, distinct recent views with ages", () => {
-    const view: UserViewContext = {
-      capturedAt: iso(0), helmFocused: true, section: "app", appId: "app_admin", appName: "Admin", tabId: 7,
-      title: "Order #4821", url: "https://manage.example.com/admin/orders/4821",
-    };
-    const message = formatTalkToAgentMessage("  Refund this order please  ", view, recentFixture, T0);
-    expect(message).toBe([
-      "Refund this order please",
+describe("parseTalkToAgentContext", () => {
+  test("an old message renders a compact chip instead of a wall of text", () => {
+    const content = [
+      "Refund this order",
       "",
       "<helm_view_context>",
       'Viewing in Helm: Admin — "Order #4821" (tabId=7) · https://manage.example.com/admin/orders/4821',
       "Recently:",
       '- 15s ago: Slack — "#ops" (tabId=3)',
-      '- 2m ago: Board task "Fix refund webhook" (T-12, taskId=task_01)',
-      '- 5m ago: Agent thread "Deploy plan" with @builder (threadId=thr_01)',
-      '- 6m ago: App "Refund lookup" (appId=refund-lookup)',
       "(Captured when I started talking. Fuller history: helm_user_activity.)",
       "</helm_view_context>",
-    ].join("\n"));
-  });
-
-  test("Helm-focused Board task", () => {
-    const view: UserViewContext = {
-      capturedAt: iso(0), helmFocused: true, section: "board", entityId: "task_01", entityTitle: "Fix refund webhook", title: "Fix refund webhook",
-      projectId: "prj_core", projectName: "Core",
-    };
-    const message = formatTalkToAgentMessage("Can you pick this up?", view, recentFixture.slice(2), T0);
-    expect(message).toContain('Viewing in Helm: Board task "Fix refund webhook" (T-12, taskId=task_01)');
-    expect(message).not.toContain('2m ago: Board task');
-    expect(message).toContain('- 3m ago: Slack — "#ops" (tabId=3)');
-  });
-
-  test("external OS app focused: names the app + window, then the last Helm view", () => {
-    const view: UserViewContext = {
-      capturedAt: iso(0), helmFocused: false, focusedOsApp: "Google Chrome", focusedOsWindowTitle: "PR #123 · acme/helm",
-      section: "app", appId: "app_admin", appName: "Admin", tabId: 7, title: "Order #4821", url: "https://manage.example.com/admin/orders/4821",
-    };
-    const lines = formatTalkToAgentMessage("Review this PR", view, recentFixture, T0).split("\n");
-    expect(lines[0]).toBe("Review this PR");
-    expect(lines[3]).toBe('Viewing outside Helm: Google Chrome — "PR #123 · acme/helm"');
-    expect(lines[4]).toBe('Last Helm view: Admin — "Order #4821" (tabId=7) · https://manage.example.com/admin/orders/4821');
-  });
-
-  test("sharing disabled: the transcript is sent untouched", () => {
-    expect(formatTalkToAgentMessage("  just this  ", undefined, recentFixture, T0)).toBe("just this");
-  });
-
-  test("parse round-trips and the chat renders a compact chip instead of a wall of text", () => {
-    const view: UserViewContext = {
-      capturedAt: iso(0), helmFocused: true, section: "app", appId: "app_admin", appName: "Admin", tabId: 7,
-      title: "Order #4821", url: "https://manage.example.com/admin/orders/4821",
-    };
-    const content = formatTalkToAgentMessage("Refund this order", view, recentFixture, T0);
+    ].join("\n");
     const parsed = parseTalkToAgentContext(content);
     expect(parsed.body).toBe("Refund this order");
     expect(parsed.summary).toBe('Admin — "Order #4821"');
@@ -309,7 +257,7 @@ describe("formatTalkToAgentMessage", () => {
 
     const message = {
       id: "msg_1", threadId: "thr_main", authorType: "owner", authorId: "owner", authorName: "Owner", content,
-      attachments: [], toolCalls: [], createdAt: iso(0),
+      attachments: [], toolCalls: [], createdAt: new Date(T0).toISOString(),
     } as unknown as ThreadMessage;
     const html = renderToStaticMarkup(<MessageRow message={message} focused={false} />);
     expect(html).toContain("Refund this order");

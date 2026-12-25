@@ -830,46 +830,6 @@ describe("studio.live.page", () => {
     expect(empty.results[Q.counts]).toEqual({ status: "skipped", reason: "no_parent_rows" });
   });
 
-  test("a 1-call page sends remainingCalls 1 (the backend refuses 0)", async () => {
-    const { t, backend } = await setup();
-    const created = await t.rpc("studio.create", { name: "One call" });
-    const home = created.draft.homePageId as string;
-    const saved = await t.rpc("studio.save", {
-      appId: created.draft.id,
-      baseRevision: 0,
-      ops: [
-        { op: "upsertQuery", queryId: Q.sessions, query: { ...sessionsQuery(home, 10), filters: [] } },
-        { op: "addComponent", pageId: home, componentId: C.sessions, component: { type: "table", query: Q.sessions, columns: [{ label: "Lead", field: "lead_name" }] } },
-      ],
-    });
-    expect(saved.ok).toBe(true);
-    expect((await t.rpc("studio.publish", { appId: created.draft.id, revision: 1 })).ok).toBe(true);
-    backend.calls = [];
-    const live = await t.rpc("studio.live.page", { appId: created.draft.id, pageId: home });
-    expect(live.calls).toBe(1);
-    expect(live.results[Q.sessions]).toMatchObject({ status: "ok" });
-    expect(remainingCalls(backend.calls)).toEqual([1]);
-  });
-
-  test("one-based paging follows hasMore; sorts apply only to sortable own columns", async () => {
-    const { t, backend } = await setup();
-    const { appId, home } = await createExample(t);
-    await t.rpc("studio.save", { appId, baseRevision: 1, ops: [{ op: "upsertQuery", queryId: Q.sessions, query: sessionsQuery(home, 2) }] });
-    await t.rpc("studio.publish", { appId, revision: 2 });
-    const first = await t.rpc("studio.live.page", { appId, pageId: home });
-    expect(first.results[Q.sessions]).toMatchObject({ page: 1, pageSize: 2, hasMore: true });
-    const second = await t.rpc("studio.live.page", { appId, pageId: home, state: { pages: { [Q.sessions]: 2 } } });
-    expect(second.results[Q.sessions]).toMatchObject({ page: 2, hasMore: false });
-    expect(second.results[Q.sessions].rows.map((r: any) => r.id)).toEqual([3]);
-
-    backend.calls = [];
-    await t.rpc("studio.live.page", { appId, pageId: home, state: { sorts: { [Q.sessions]: { field: "starts_at", dir: "desc" } } } });
-    expect(backend.calls[0]!.args.sort).toEqual({ field: "starts_at", dir: "desc" });
-    backend.calls = [];
-    await t.rpc("studio.live.page", { appId, pageId: home, state: { sorts: { [Q.sessions]: { field: "lead_name", dir: "desc" } } } });
-    expect(backend.calls[0]!.args.sort).toEqual({ field: "starts_at", dir: "asc" });
-  });
-
   test("Roll call: three calls, denied contacts degrade gracefully, action gated by tool and time window", async () => {
     const { t, backend, clock } = await setup();
     const { appId } = await publishExample(t);

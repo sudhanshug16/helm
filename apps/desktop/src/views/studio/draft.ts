@@ -3,7 +3,6 @@ import {
   applyStudioOps,
   type StudioAppSummary,
   type StudioAskTurn,
-  type StudioIssue,
   type StudioOp,
   type StudioPublishResult,
 } from "@helm/protocol";
@@ -30,8 +29,6 @@ export type DraftState = {
   /** What the author sees: `confirmed` plus pending ops. */
   draft: AppDoc;
   published: AppDoc | null;
-  /** Validation issues helmd returned with the last accepted save. */
-  issues: StudioIssue[];
   saving: boolean;
   pending: number;
   /** A save that failed for a transport reason; `retry()` sends it again. */
@@ -89,7 +86,6 @@ export class DraftController {
       confirmed: initial.draft,
       draft: initial.draft,
       published: initial.published,
-      issues: [],
       saving: false,
       pending: 0,
       undo: [],
@@ -190,7 +186,6 @@ export class DraftController {
             summary: result.summary,
             confirmed: result.draft,
             draft,
-            issues: result.issues,
             pending: this.queue.length,
             undo: [...this.state.undo, { revision: base.revision, label: batch.label }].slice(-50),
           });
@@ -264,7 +259,6 @@ export class DraftController {
     if (result.ok) {
       this.replaceBase(result.draft, {
         summary: result.summary,
-        issues: result.issues,
         undo: message ? this.state.undo.slice(0, -1) : [{ revision: base.revision, label: "Restore" }],
         notice: { tone: "info", text: message ?? `Restored revision ${revision}.` },
       });
@@ -303,7 +297,7 @@ export class DraftController {
       if (result.ok) {
         if (result.published.revision === base.revision) this.set({ summary: result.summary, published: result.published });
         else this.replaceBase(result.published, {
-          summary: result.summary, published: result.published, issues: result.issues,
+          summary: result.summary, published: result.published,
           undo: [...this.state.undo, { revision: base.revision, label: "Connect live data" }].slice(-50),
         });
       } else if (result.reason === "stale_revision") {

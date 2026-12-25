@@ -95,14 +95,20 @@ export function previewToolCall(call: ToolCall, maxChars: number): ToolCall {
  * Minimal glob matcher used for tool / target / channel patterns.
  * `*` matches any run of characters except `/`, `**` matches anything,
  * `?` matches one character, `{a,b}` matches either alternative.
- * Matching is case-sensitive and anchored.
+ * All wildcards match line breaks; a `{` without its `}` is a literal. Matching is case-sensitive and anchored.
  */
 export function globMatch(pattern: string, value: string): boolean {
+  const unclosed: number[] = [];
+  for (let i = 0; i < pattern.length; i++) {
+    if (pattern[i] === "{") unclosed.push(i);
+    else if (pattern[i] === "}") unclosed.pop();
+  }
+  const literalBraces = new Set(unclosed);
   let re = "";
   let braceDepth = 0;
   for (let i = 0; i < pattern.length; i++) {
     const ch = pattern[i] as string;
-    if (ch === "{") {
+    if (ch === "{" && !literalBraces.has(i)) {
       braceDepth++;
       re += "(?:";
     } else if (ch === "}" && braceDepth > 0) {
@@ -123,5 +129,5 @@ export function globMatch(pattern: string, value: string): boolean {
       re += ch.replace(/[.+^${}()|[\]\\]/g, "\\$&");
     }
   }
-  return new RegExp(`^${re}$`).test(value);
+  return new RegExp(`^${re}$`, "s").test(value);
 }

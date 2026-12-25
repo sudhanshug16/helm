@@ -11,7 +11,6 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
-import android.provider.Telephony
 import android.telephony.SmsManager
 import android.telephony.SubscriptionManager
 import androidx.core.content.ContextCompat
@@ -30,27 +29,6 @@ internal object HelmSmsManager {
 
   fun allowed(context: Context, permission: String): Boolean = supported(context) &&
     ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
-
-  fun recent(context: Context, limit: Int): List<Map<String, Any?>> {
-    if (!allowed(context, Manifest.permission.READ_SMS)) return emptyList()
-    val address = Telephony.Sms.ADDRESS
-    val body = Telephony.Sms.BODY
-    val date = Telephony.Sms.DATE
-    return runCatching {
-      context.contentResolver.query(
-        Telephony.Sms.Inbox.CONTENT_URI, arrayOf(address, body, date),
-        null, null, "$date DESC"
-      )?.use { cursor ->
-        buildList {
-          while (size < limit.coerceIn(1, 100) && cursor.moveToNext()) {
-            val from = cursor.getString(0).orEmpty()
-            val message = cursor.getString(1).orEmpty()
-            if (from.isNotBlank() && !DeviceEvents.looksSensitive(message)) add(payload(from, message, cursor.getLong(2)))
-          }
-        }
-      }.orEmpty()
-    }.getOrDefault(emptyList())
-  }
 
   @Suppress("DEPRECATION")
   fun send(context: Context, address: String, body: String, subscriptionId: Int?, promise: Promise) {

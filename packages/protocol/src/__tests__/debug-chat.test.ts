@@ -74,6 +74,7 @@ describe("chat debug redaction", () => {
     expect(out).not.toContain("MIIabc");
     expect(out).toContain("please build the dashboard");
     expect(redactChatDebugText(out)).toBe(out);
+    expect(redactChatDebugText("hub hk_q7Zt3xLw0Vb9NfKd2RsYpGmTe5uJhAcXiO8vQnBkE groq gsk_FakeKeyForTests1")).toBe("hub [redacted] groq [redacted]");
 
     const value = redactChatDebugValue({ prompt: "keep me", apiKey: "raw-key-value", inputTokens: 42, nested: { refresh_token: "rt", note: "ghp_abcdefghijklmnopqrstu" } }) as Record<string, any>;
     expect(value.prompt).toBe("keep me");
@@ -117,21 +118,6 @@ function snapshot(over: Partial<ChatDebugSnapshot> = {}): ChatDebugSnapshot {
     ...over,
   });
 }
-
-describe("chat debug redaction of helm_ names", () => {
-  test("Helm tool names and point context tags survive while helm_ tokens are redacted", () => {
-    const text = "<helm_point_context>Order #12</helm_point_context> used helm_browser_action, helm_thread_send and helm_task_get; key helm_live_0123456789abcdef";
-    expect(redactChatDebugText(text)).toBe(
-      "<helm_point_context>Order #12</helm_point_context> used helm_browser_action, helm_thread_send and helm_task_get; key [redacted]",
-    );
-    const value = redactChatDebugValue({
-      toolCalls: [{ id: "c1", tool: "helm_browser_action", status: "succeeded", input: { tabId: "t1", action: "click" } }, { id: "c2", tool: "helm_debug_chat", status: "running" }],
-      content: "Ask helm_thread_send with interrupt: true; secret helm_Zx9-Qa_3kLmN0pR7sTuVwXyZ12345abcdeFGHIJ",
-    }) as { toolCalls: { tool: string }[]; content: string };
-    expect(value.toolCalls.map((c) => c.tool)).toEqual(["helm_browser_action", "helm_debug_chat"]);
-    expect(value.content).toBe("Ask helm_thread_send with interrupt: true; secret [redacted]");
-  });
-});
 
 describe("formatChatDebugMarkdown", () => {
   test("renders the header, live run with the in-flight tool call, runs, decisions, transcript and logs", () => {

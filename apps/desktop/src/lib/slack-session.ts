@@ -51,11 +51,8 @@ export async function syncSlackSession(callSystem: CallSystem, session: DesktopS
 }
 
 /** Read the Slack session from Helm's browser tabs and sync it; null when Slack isn't signed in in Helm. */
-export async function syncSlackFromTabs(
-  callSystem: CallSystem,
-  bridge: Pick<HelmDesktopBridge, "browser"> | undefined = getDesktopBridge(),
-): Promise<SlackSyncResult | null> {
-  const session = await bridge?.browser.extractSlackSession?.();
+export async function syncSlackFromTabs(callSystem: CallSystem): Promise<SlackSyncResult | null> {
+  const session = await getDesktopBridge()?.browser.extractSlackSession?.();
   return session?.workspaces.length ? syncSlackSession(callSystem, session) : null;
 }
 

@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { encodeMeshJoinCode, newId, nowIso, parseMeshJoinCode, PROTOCOL_VERSION, type HelmClientFrame } from "@helm/protocol";
 import {
-  DEFAULT_DAEMON, HelmClient, HelmRpcError, normalizeDaemonUrl, readPodBookmarks, removePodBookmark, savePodBookmark,
+  DEFAULT_DAEMON, HelmClient, HelmRpcError, normalizeDaemonUrl, readPodBookmarks, 
 } from "../helm-client";
 
 describe("daemon RPC", () => {
@@ -35,6 +35,31 @@ describe("daemon RPC", () => {
       return Response.json({ id, ok: true, result: { items: [{ status: "in_review" }] } });
     });
     await expect(wrongResult.call("tasks.list", {})).rejects.toThrow();
+  });
+
+  test("slow methods get a long timeout, the rest keep the short one", async () => {
+    const original = globalThis.setTimeout;
+    const delays: unknown[] = [];
+    globalThis.setTimeout = ((fn: () => void, ms?: number) => { delays.push(ms); return original(fn, ms); }) as typeof setTimeout;
+    try {
+      const client = new HelmClient("http://127.0.0.1:4242", async (_url, init) => {
+        const { id } = JSON.parse(String(init?.body));
+        return Response.json({ id, ok: false, error: { code: "bad_request", message: "stop here" } });
+      });
+      const delayOf = async (run: Promise<unknown>) => { await run.catch(() => {}); return delays.splice(0)[0]; };
+      const id = `clp_${"0".repeat(26)}`;
+      expect(await delayOf(client.callSystem("dictation.transcribe", { audioBase64: "AAAA", mimeType: "audio/webm" }))).toBe(300_000);
+      expect(await delayOf(client.callSystem("dictation.retry", { id }))).toBe(300_000);
+      expect(await delayOf(client.callSystem("clips.transcribe", { id }))).toBe(300_000);
+      expect(await delayOf(client.callSystem("clips.summarize", { id }))).toBe(300_000);
+      expect(await delayOf(client.callSystem("debug.publishChat", { ref: "chat" }))).toBe(300_000);
+      // The pod gives the Hub upload ten minutes.
+      expect(await delayOf(client.callSystem("clips.publishToHub", { id }))).toBeGreaterThan(600_000);
+      expect(await delayOf(client.callSystem("clips.list", {}))).toBe(6500);
+      expect(await delayOf(client.call("tasks.list", {}))).toBe(6500);
+    } finally {
+      globalThis.setTimeout = original;
+    }
   });
 
   test("maps auth failures and unreachable pods to actionable errors", async () => {
@@ -183,11 +208,8 @@ describe("pod bookmarks", () => {
     });
     try {
       expect(readPodBookmarks()).toEqual([{ origin: DEFAULT_DAEMON, name: "Local pod" }]);
-      savePodBookmark("100.75.158.99", "jalebi");
-      savePodBookmark("http://100.75.158.99:4242/");
+      store.set("helm.daemon.bookmarks", JSON.stringify([{ origin: "100.75.158.99", name: "jalebi" }, { origin: "http://100.75.158.99:4242/" }]));
       expect(readPodBookmarks()).toEqual([{ origin: DEFAULT_DAEMON, name: "Local pod" }, { origin: "http://100.75.158.99:4242", name: "jalebi" }]);
-      expect(removePodBookmark(DEFAULT_DAEMON)[0]?.origin).toBe(DEFAULT_DAEMON);
-      expect(removePodBookmark("http://100.75.158.99:4242")).toEqual([{ origin: DEFAULT_DAEMON, name: "Local pod" }]);
       store.set("helm.daemon.bookmarks", "{corrupt");
       expect(readPodBookmarks()).toEqual([{ origin: DEFAULT_DAEMON, name: "Local pod" }]);
     } finally {

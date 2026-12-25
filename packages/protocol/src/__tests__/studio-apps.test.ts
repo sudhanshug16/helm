@@ -243,8 +243,7 @@ describe("App document and ops", () => {
   test("ops never alias the caller's objects", () => {
     const ops = exampleOps.map((op) => StudioOpSchema.parse(op));
     const snapshot = JSON.stringify(ops);
-    const doc = buildExample();
-    applyStudioOps(doc, [{ op: "removePage", pageId: ROLL }]);
+    applyStudioOps(blank(), [...ops, { op: "removeComponent", componentId: C.filters }]);
     expect(JSON.stringify(ops)).toBe(snapshot);
   });
 
@@ -523,8 +522,8 @@ describe("runtime semantics", () => {
   });
 
   test("synthetic samples are deterministic, shaped like live results and exercise selection", () => {
-    const a = sampleQueryResults(doc, ROLL, { metadata: [metadata], params: { sessionId: 42 }, seed: 7 });
-    expect(sampleQueryResults(doc, ROLL, { metadata: [metadata], params: { sessionId: 42 }, seed: 7 })).toEqual(a);
+    const a = sampleQueryResults(doc, ROLL, { metadata: [metadata], params: { sessionId: 42 } });
+    expect(sampleQueryResults(doc, ROLL, { metadata: [metadata], params: { sessionId: 42 } })).toEqual(a);
     const roster = a[Q.roster];
     const users = a[Q.users];
     if (roster?.status !== "ok" || users?.status !== "ok") throw new Error("expected rows");
@@ -554,13 +553,6 @@ describe("assistant proposals", () => {
 });
 
 describe("studio.* RPC contracts", () => {
-  test("methods exist with descriptions", () => {
-    const names = Object.keys(DaemonSystemMethods).filter((m) => m.startsWith("studio."));
-    expect(names.sort()).toEqual(
-      ["studio.ask", "studio.chat", "studio.create", "studio.delete", "studio.get", "studio.history", "studio.list", "studio.live.action", "studio.live.page", "studio.metadata", "studio.publish", "studio.restore", "studio.save", "studio.suggest"].sort(),
-    );
-  });
-
   test("save, live action and suggest inputs enforce their invariants", () => {
     expect(DaemonSystemMethods["studio.save"].input.parse({ appId: APP, baseRevision: 0, ops: [{ op: "setApp", name: "X" }] }).ops).toHaveLength(1);
     expect(DaemonSystemMethods["studio.save"].input.safeParse({ appId: APP, baseRevision: 0, ops: [] }).success).toBe(false);

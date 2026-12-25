@@ -37,7 +37,6 @@ function write(level: DiagLevel, area: DiagArea, msg: string, data?: Record<stri
 }
 
 export const diag = {
-  debug: (area: DiagArea, msg: string, data?: Record<string, unknown>) => write("debug", area, msg, data),
   info: (area: DiagArea, msg: string, data?: Record<string, unknown>) => write("info", area, msg, data),
   warn: (area: DiagArea, msg: string, data?: Record<string, unknown>) => write("warn", area, msg, data),
   error: (area: DiagArea, msg: string, data?: Record<string, unknown>) => write("error", area, msg, data),
@@ -70,7 +69,6 @@ export interface DesktopDiagnosticsInput {
   osRelease?: string;
   osPermissions?: OsPermissionsSnapshot | null;
   memory?: DesktopMemorySnapshot | null;
-  limit?: number;
 }
 
 /** The main-process half of the Diagnostics bundle (redacted again here on export). */
@@ -86,7 +84,7 @@ export function buildDesktopDiagnostics(input: DesktopDiagnosticsInput): Desktop
     osPermissions: input.osPermissions ?? null,
     ...(input.memory !== undefined ? { memory: input.memory } : {}),
     logDir: logDir ? redactDiagText(logDir) : null,
-    mainEntries: diagTail(input.limit ?? 300),
+    mainEntries: diagTail(),
   };
 }
 

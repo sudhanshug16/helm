@@ -2,7 +2,7 @@ import AsyncStorage from "@react-native-async-storage/async-storage";
 import * as SecureStore from "expo-secure-store";
 import { Platform } from "react-native";
 import {
-  DaemonSystemMethods, HelmClientFrame, HelmServerFrame, PROTOCOL_VERSION, RpcMethods, RpcRequest, RpcResponse,
+  DaemonSystemMethods, HelmClientFrame, HelmServerFrame, PROTOCOL_VERSION, RpcMethods, RpcResponse,
   parseRpcParams, type DaemonSystemInput, type DaemonSystemMethod, type DaemonSystemOutput, type HelmStreamEvent,
   type RpcInput, type RpcMethod, type RpcOutput,
 } from "@helm/protocol";
@@ -64,6 +64,8 @@ export class PodRpcError extends Error {
 type NativeSocket = new (url: string, protocols?: string[], options?: { headers: Record<string, string> }) => WebSocket;
 export type PendingTask = {
   id: string;
+  /** The pod the task was added for. It is never sent to another one. */
+  podUrl: string;
   title: string;
   input: RpcInput<"tasks.create">;
   state: "queued" | "sending" | "failed";
@@ -200,7 +202,8 @@ export class PodClient {
   private listeners = new Set<() => void>();
   private events = new Set<(event: HelmStreamEvent) => void>();
   private queue: PendingTask[] = [];
-  private queueDraining = false;
+  /** Session whose flush is running. */
+  private draining?: AbortSignal;
   private queueListeners = new Set<() => void>();
   private pods: SavedPod[] = [];
   private podListeners = new Set<() => void>();
@@ -353,6 +356,7 @@ export class PodClient {
     await writeSecure(podTokenKey(url), null);
     const remaining = this.pods.filter((pod) => pod.url !== url);
     await this.persistPods(remaining);
+    if (this.queue.some((entry) => entry.podUrl === url)) this.setQueue(this.queue.filter((entry) => entry.podUrl !== url));
     if (this.settings?.url !== url) return;
     for (const next of remaining) {
       const token = await readSecure(podTokenKey(next.url));
@@ -370,12 +374,6 @@ export class PodClient {
     this.use(undefined);
   }
 
-  async renamePod(url: string, name: string) {
-    if (!this.pods.some((pod) => pod.url === url)) throw new Error("That pod is not saved on this device");
-    const trimmed = name.trim().slice(0, 80);
-    await this.persistPods(this.pods.map((pod) => pod.url === url ? { ...pod, name: trimmed || undefined } : pod));
-  }
-
   /** Probes one pod's `system.health` with its stored token, recording latency or the error. */
   private async probePod(pod: SavedPod, timeoutMs: number): Promise<SavedPod> {
     const started = Date.now();
@@ -383,7 +381,7 @@ export class PodClient {
       const token = await readSecure(podTokenKey(pod.url));
       if (!token) throw new Error("Access token missing");
       const health = RpcMethods["system.health"].output.parse(
-        await this.postRpc({ url: pod.url, token }, "system.health", {}, { timeoutMs }),
+        await this.postRpc({ url: pod.url, token }, "system.health", {}, timeoutMs),
       );
       if (!health.ok || health.protocolVersion !== PROTOCOL_VERSION) throw new Error("Pod protocol version differs from this app");
       return { ...pod, lastLatencyMs: Date.now() - started, lastOkAt: new Date().toISOString(), lastError: undefined };
@@ -523,10 +521,6 @@ export class PodClient {
     }
   }
 
-  async save(value: string, token: string) {
-    await this.addPod(value, token, undefined, true);
-  }
-
   async forget() {
     const active = this.settings?.url;
     if (active) {
@@ -553,9 +547,19 @@ export class PodClient {
     this.enabled = false;
     clearInterval(this.healthTimer);
     this.closeStream();
+    this.endSession();
+  }
+
+  private endSession() {
     this.session.abort();
     this.session = new AbortController();
     this.healthPending = false;
+    // An interrupted send may or may not have committed; surface it instead of replaying.
+    if (this.queue.some((entry) => entry.state === "sending")) {
+      this.setQueue(this.queue.map((entry) => entry.state === "sending"
+        ? { ...entry, state: "failed", error: "Interrupted while sending; check the board before retrying" }
+        : entry));
+    }
   }
 
   private closeStream() {
@@ -570,14 +574,11 @@ export class PodClient {
   private use(settings: PodSettings | undefined) {
     if (this.settings?.url === settings?.url && this.settings?.token === settings?.token) return;
     this.closeStream();
-    this.session.abort();
-    this.session = new AbortController();
-    this.healthPending = false;
+    this.endSession();
     this.settings = settings;
     this.cache.clear();
     this.lastSeq = undefined;
     this.streamId = undefined;
-    this.setQueue([]);
     this.update({
       state: settings ? "checking" : "unpaired",
       revision: this.snapshot.revision + 1,
@@ -598,7 +599,7 @@ export class PodClient {
       this.uptimeSec = uptimeSec;
       this.update({ state: "online", health, error: undefined });
       this.connectStream();
-      if (recovered || this.queue.some((entry) => entry.state === "queued")) void this.flushQueue();
+      void this.flushQueue();
       if (recovered && this.settings) this.scheduleMeshSync(this.settings.url);
     } catch (error) {
       if (session.aborted) return;
@@ -672,10 +673,10 @@ export class PodClient {
   /* Requests                                                               */
   /* ---------------------------------------------------------------------- */
 
-  async request(path: string, options: RequestInit = {}, timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS): Promise<Response> {
+  async request(path: string, options: RequestInit = {}): Promise<Response> {
     const settings = this.settings;
     if (!settings) throw new Error("Pair a pod on the Device tab");
-    return this.fetchPod(settings, path, options, timeoutMs, this.session.signal);
+    return this.fetchPod(settings, path, options, DEFAULT_REQUEST_TIMEOUT_MS, this.session.signal);
   }
 
   private async fetchPod(settings: PodSettings, path: string, options: RequestInit, timeoutMs: number, session?: AbortSignal) {
@@ -709,15 +710,15 @@ export class PodClient {
   /** Posts one JSON-RPC envelope and returns the raw (unvalidated) result. */
   private async postRpc(
     settings: PodSettings | undefined, method: string, params: unknown,
-    options: { timeoutMs?: number; signal?: AbortSignal } = {},
+    timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
   ): Promise<unknown> {
     if (!settings) throw new Error("Pair a pod on the Device tab");
     const active = settings === this.settings;
     const session = this.session.signal;
     const id = `mobile-${Date.now()}-${++this.nextId}`;
     const response = await this.fetchPod(settings, podRoutes.rpc, {
-      method: "POST", body: JSON.stringify({ id, method, params }), signal: options.signal,
-    }, options.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS, active ? session : undefined);
+      method: "POST", body: JSON.stringify({ id, method, params }),
+    }, timeoutMs, active ? session : undefined);
     const payload: unknown = await response.json().catch(() => undefined);
     if (active && session.aborted) throw new Error("Pod connection changed");
     if (response.status === 401) throw new Error("The pod rejected this access token");
@@ -730,7 +731,6 @@ export class PodClient {
 
   async rpc<M extends RpcMethod>(method: M, input: RpcInput<M>): Promise<RpcOutput<M>> {
     const params = parseRpcParams(method, input);
-    RpcRequest.shape.method.parse(method);
     const result = await this.postRpc(this.settings, method, params);
     const value = RpcMethods[method].output.parse(result) as RpcOutput<M>;
     if (method.endsWith(".list") || method === "threads.messages") this.cache.set(JSON.stringify([method, input]), value);
@@ -738,14 +738,10 @@ export class PodClient {
   }
 
   /** Owner-facing daemon system methods (`run.dispatch`, `dictation.*`, `secrets.requests.*`, …) over `/api/rpc`. */
-  async callSystem<M extends DaemonSystemMethod>(
-    method: M, input: DaemonSystemInput<M>, options: { timeoutMs?: number; signal?: AbortSignal } = {},
-  ): Promise<DaemonSystemOutput<M>> {
+  async callSystem<M extends DaemonSystemMethod>(method: M, input: DaemonSystemInput<M>): Promise<DaemonSystemOutput<M>> {
     const { input: inputSchema, output } = DaemonSystemMethods[method];
     const params: unknown = inputSchema.parse(input);
-    const result = await this.postRpc(this.settings, method, params, {
-      timeoutMs: options.timeoutMs ?? systemMethodTimeout(method), signal: options.signal,
-    });
+    const result = await this.postRpc(this.settings, method, params, systemMethodTimeout(method));
     return output.parse(result) as DaemonSystemOutput<M>;
   }
 
@@ -762,7 +758,8 @@ export class PodClient {
    * With `dispatch`, the task is also routed to an agent via `board.dispatch` once it exists.
    */
   async quickAdd(input: RpcInput<"tasks.create">, options: { dispatch?: boolean } = {}): Promise<QuickAddResult | undefined> {
-    if (!this.settings) throw new Error("Pair a pod to add a live task");
+    const podUrl = this.settings?.url;
+    if (!podUrl) throw new Error("Pair a pod to add a live task");
     const parsed = parseRpcParams("tasks.create", input);
     if (this.snapshot.state === "online") {
       const created = await this.rpc("tasks.create", parsed);
@@ -774,9 +771,9 @@ export class PodClient {
         return { ...created, dispatchError: message(error, "Dispatch failed") };
       }
     }
-    if (this.queue.length >= MAX_QUEUE) throw new Error("The offline task queue is full");
+    if (this.queue.filter((entry) => entry.podUrl === podUrl).length >= MAX_QUEUE) throw new Error("The offline task queue is full");
     this.setQueue([...this.queue, {
-      id: `task-${++this.nextId}`, title: parsed.title, input: parsed, state: "queued",
+      id: `task-${++this.nextId}`, podUrl, title: parsed.title, input: parsed, state: "queued",
       ...(options.dispatch && { dispatch: true }),
     }]);
     return undefined;
@@ -789,12 +786,6 @@ export class PodClient {
     if (this.snapshot.state === "online") void this.flushQueue();
   }
 
-  removeQueued(id: string) {
-    const entry = this.queue.find((pending) => pending.id === id);
-    if (!entry || entry.state === "sending") return;
-    this.setQueue(this.queue.filter((pending) => pending.id !== id));
-  }
-
   clearFailedQueued() {
     if (this.queue.some((entry) => entry.state === "failed")) this.setQueue(this.queue.filter((entry) => entry.state !== "failed"));
   }
@@ -804,12 +795,13 @@ export class PodClient {
   }
 
   private async flushQueue() {
-    if (this.queueDraining || !this.queue.some((entry) => entry.state === "queued")) return;
-    this.queueDraining = true;
     const session = this.session.signal;
+    const podUrl = this.settings?.url;
+    if (this.draining === session) return;
+    this.draining = session;
     try {
       while (!session.aborted && this.snapshot.state === "online") {
-        const entry = this.queue.find((candidate) => candidate.state === "queued");
+        const entry = this.queue.find((candidate) => candidate.podUrl === podUrl && candidate.state === "queued");
         if (!entry) break;
         this.patchQueued(entry.id, { state: "sending", error: undefined });
         let taskId = entry.taskId;
@@ -818,6 +810,8 @@ export class PodClient {
             const { task } = await this.rpc("tasks.create", entry.input);
             if (session.aborted) break;
             taskId = task.id;
+            // The task exists; a retry must only re-dispatch it.
+            this.patchQueued(entry.id, { taskId });
             this.emit({ type: "task.created", task });
           }
           if (entry.dispatch) {
@@ -825,8 +819,7 @@ export class PodClient {
               await this.callSystem("board.dispatch", { taskId });
             } catch (error) {
               if (session.aborted) break;
-              // The task exists; a retry must only re-dispatch it.
-              this.patchQueued(entry.id, { state: "failed", taskId, error: `Created, but dispatch failed: ${message(error, "unknown error")}` });
+              this.patchQueued(entry.id, { state: "failed", error: `Created, but dispatch failed: ${message(error, "unknown error")}` });
               continue;
             }
             if (session.aborted) break;
@@ -839,13 +832,7 @@ export class PodClient {
         }
       }
     } finally {
-      this.queueDraining = false;
-      // A send interrupted by backgrounding may or may not have committed; surface it instead of replaying.
-      if (session.aborted && this.queue.some((entry) => entry.state === "sending")) {
-        this.setQueue(this.queue.map((entry) => entry.state === "sending"
-          ? { ...entry, state: "failed", error: "Interrupted while sending; check the board before retrying" }
-          : entry));
-      }
+      if (this.draining === session) this.draining = undefined;
     }
   }
 }

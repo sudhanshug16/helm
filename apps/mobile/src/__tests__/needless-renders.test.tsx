@@ -44,7 +44,7 @@ beforeEach(async () => {
   streamStore.start();
   await pod.addPod("https://spare.example", "token", "Spare", false);
   await pod.probePods();
-  await pod.save("https://helm.example", "token");
+  await pod.addPod("https://helm.example", "token");
   pod.start();
   await settle();
 });

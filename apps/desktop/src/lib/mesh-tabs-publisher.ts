@@ -141,7 +141,6 @@ export function startMeshTabsPublishing(
   let lastTabs: MeshTabsStoreState["browserTabs"] | undefined;
 
   const observe = (state: MeshTabsStoreState) => {
-    if (state.popoutTarget) return;
     // Only this device's own Electron tabs (never a remote pod browser listed over RPC), once listed.
     const ready = !!state.nativeBrowser && state.browserEngine === "electron";
     const live = state.mode === "live";

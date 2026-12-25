@@ -13,7 +13,7 @@ import { execFile } from "node:child_process";
 import { appendFileSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { BrowserWindow, desktopCapturer, dialog, globalShortcut, screen, shell } from "electron";
-import type { DesktopClipHudState, DesktopClipSource, DesktopClipSpool } from "../src/lib/desktop-bridge";
+import type { DesktopClipHudState, DesktopClipsApi, DesktopClipSource, DesktopClipSpool } from "../src/lib/desktop-bridge";
 import { EVENTS } from "./channels";
 import { diag, urlSummary } from "./diagnostics";
 import { ClipCameraBubble, type CameraBubbleShowInput, type CameraBubbleShowResult } from "./clip-camera-bubble";
@@ -476,21 +476,17 @@ export class ClipsManager {
   }
 
   /** Export a recorded clip (from pod URL or local spool) as `.webm` or `.mp4` (with optional trim when ffmpeg is available). */
-  async exportClip(input: {
-    title: string;
-    format: "webm" | "mp4";
-    videoUrl?: string;
-    token?: string;
-    spoolId?: string;
-    trimStartMs?: number;
-    trimEndMs?: number;
-  }): Promise<{ savedPath?: string; canceled?: boolean; usedFfmpeg?: boolean }> {
+  async exportClip(input: Parameters<DesktopClipsApi["exportClip"]>[0]): ReturnType<DesktopClipsApi["exportClip"]> {
     const win = this.getMainWindow();
     const safeName = (input.title || "helm-clip").replace(/[^a-zA-Z0-9._ -]+/g, "_").trim() || "helm-clip";
     const wantMp4 = input.format === "mp4";
     const hasFfmpeg = await probeFfmpeg();
     if (wantMp4 && !hasFfmpeg) {
       throw new Error("MP4 export requires ffmpeg on PATH (install via `brew install ffmpeg` or export as WebM instead).");
+    }
+    const hasTrim = (input.trimStartMs ?? 0) > 0 || (input.trimEndMs !== undefined && input.trimEndMs > 0);
+    if (hasTrim && !hasFfmpeg) {
+      throw new Error("Exporting a trimmed clip requires ffmpeg on PATH (install via `brew install ffmpeg`, or reset the trim to export the full WebM).");
     }
 
     const picked = await dialog.showSaveDialog(win ?? ({} as BrowserWindow), {
@@ -520,15 +516,7 @@ export class ClipsManager {
       }
       if (!sourcePath) throw new Error("No video source found for export.");
 
-      const hasTrim = (input.trimStartMs ?? 0) > 0 || (input.trimEndMs !== undefined && input.trimEndMs > 0);
       if (!wantMp4 && !hasTrim) {
-        copyFileSync(sourcePath, picked.filePath);
-        shell.showItemInFolder(picked.filePath);
-        return { savedPath: picked.filePath, usedFfmpeg: false };
-      }
-
-      if (!hasFfmpeg) {
-        // Fallback when user asked for trimmed WebM without ffmpeg: save full WebM cleanly.
         copyFileSync(sourcePath, picked.filePath);
         shell.showItemInFolder(picked.filePath);
         return { savedPath: picked.filePath, usedFfmpeg: false };

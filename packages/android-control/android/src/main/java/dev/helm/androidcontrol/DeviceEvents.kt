@@ -22,11 +22,8 @@ internal object DeviceEvents {
     main.post { observers.forEach { it(name, data) } }
     if (name == "onNotificationRemoved") return
     forwarding.execute {
-      try {
         runCatching { EventOutbox.enqueue(context.applicationContext, data) }
-      } finally {
         afterEnqueue?.invoke()
-      }
     }
   }
 

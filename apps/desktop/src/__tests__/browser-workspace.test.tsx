@@ -1,48 +1,23 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { helmAgentTemplate, newId, nowIso, PodBrowserTab, type AgentId, type AgentRole, type AgentRoleTemplate, type Project, type ProjectId, type RpcInput, type RpcMethod, type Thread, type WebApp } from "@helm/protocol";
+import { helmAgentTemplate, newId, nowIso, PodBrowserTab, type AgentId, type AgentRole, type AgentRoleTemplate, type Project, type ProjectId, type Thread, type WebApp } from "@helm/protocol";
 import {
   browserStreamUrl, snapshot, useHelmStore, type HelmState,
 } from "../store/useHelmStore";
 import {
-  buildBrowserStreamUrl, formatMessageWithTabContext, isShellShortcut, modifierMask, normalizeAddress, normalizeWebAppUrl, sortTabs,
+  buildBrowserStreamUrl, formatMessageWithTabContext, isShellShortcut, modifierMask, normalizeWebAppUrl, sortTabs,
   tabContextLabel, toViewport,
 } from "../lib/browser";
 import { AppShell } from "../components/AppShell";
-import { AgentsNav, AppsNav, BrowserTabRow, PrimaryNav, sidebarAgents } from "../components/SidebarNav";
+import { AgentsNav, BrowserTabRow, PrimaryNav } from "../components/SidebarNav";
 import { AgentDrawer, resolveTabContext } from "../components/AgentDrawer";
 import { BrowserView } from "../views/BrowserView";
 import { BoardView } from "../views/BoardView";
+import { fakeTransport, storeHarness } from "./helpers/store";
 
 const HELM_ROLE = helmAgentTemplate();
 
-const serverState = useHelmStore.getInitialState();
-const initial: HelmState = { ...serverState };
-afterEach(() => {
-  Object.assign(serverState, initial);
-  useHelmStore.setState(initial, true);
-});
-
-/** SSR renders read zustand's server snapshot (the initial state object), so patch that for render tests. */
-function renderState(patch: Partial<HelmState>) {
-  Object.assign(serverState, patch);
-  useHelmStore.setState(patch);
-}
-
-function fakeTransport(handlers: Partial<Record<string, (params: never) => unknown>>) {
-  const calls: { method: string; params: unknown }[] = [];
-  const handle = async (method: string, params: unknown) => {
-    calls.push({ method, params });
-    const handler = handlers[method];
-    if (!handler) throw new Error(`no fake for ${method}`);
-    return handler(params as never);
-  };
-  useHelmStore.setState({
-    call: ((method: RpcMethod, params: RpcInput<RpcMethod>) => handle(method, params)) as HelmState["call"],
-    callSystem: ((method: string, params: unknown) => handle(method, params)) as HelmState["callSystem"],
-  });
-  return calls;
-}
+const { initial, renderState } = storeHarness();
 
 const roleOf = (template: AgentRoleTemplate, overrides: Partial<AgentRole> = {}): AgentRole =>
   ({ ...template, id: newId("agent") as AgentId, createdAt: nowIso(), updatedAt: nowIso(), ...overrides });
@@ -92,10 +67,6 @@ describe("browser helpers", () => {
     expect(normalizeWebAppUrl("http://localhost:3000/x")).toBe("http://localhost:3000/x");
     expect(normalizeWebAppUrl("javascript:alert(1)")).toBeUndefined();
     expect(normalizeWebAppUrl("  ")).toBeUndefined();
-    expect(normalizeAddress("github.com/helm")).toBe("https://github.com/helm");
-    expect(normalizeAddress("localhost:5173")).toBe("https://localhost:5173/");
-    expect(normalizeAddress("https://linear.app")).toBe("https://linear.app");
-    expect(normalizeAddress("helm pod browser")).toBe("https://www.google.com/search?q=helm%20pod%20browser");
   });
 
   test("input mapping: modifier bitmask, shell shortcuts pass through, pointer → viewport", () => {
@@ -312,18 +283,15 @@ describe("sidebar layout", () => {
     live();
     const html = renderToStaticMarkup(<AgentsNav onCreate={() => {}} />);
     expect(html).toContain(">Chat<");
-    expect(html).not.toContain("New agent");
-    expect(html).not.toContain("data-temp");
     for (const role of [builder, temp, orchestrator]) expect(html).not.toContain(`>${role.name}<`);
-    expect(sidebarAgents([temp, builder, orchestrator], orchestrator.id).map((role) => role.id)).toEqual([orchestrator.id, builder.id, temp.id]);
   });
 
   test("Sites section shows sites (blue dot only when an agent is active), or a one-line add action when empty", () => {
     live();
-    expect(renderToStaticMarkup(<AppsNav />)).toContain("Add site (Slack, Admin, Gmail…)");
+    expect(renderToStaticMarkup(<PrimaryNav boardWaiting={false} />)).toContain("Add site (Slack, Admin, Gmail…)");
     const slack = app({ id: "app_slack" });
     live({ webApps: [slack], browserTabs: [tab({ tabId: 1, appId: "app_slack" })], section: "app", activeAppId: "app_slack" });
-    const idleHtml = renderToStaticMarkup(<AppsNav />);
+    const idleHtml = renderToStaticMarkup(<PrimaryNav boardWaiting={false} />);
     expect(idleHtml).toContain(">Slack<");
     expect(idleHtml).toContain('aria-current="page"');
     expect(idleHtml).not.toContain("bg-ok");
@@ -331,7 +299,7 @@ describe("sidebar layout", () => {
     expect(idleHtml).not.toContain("Add site (Slack");
 
     live({ webApps: [slack], browserTabs: [tab({ tabId: 1, appId: "app_slack", agentActive: true })], section: "app", activeAppId: "app_slack" });
-    expect(renderToStaticMarkup(<AppsNav />)).toContain('aria-label="An agent is using this site"');
+    expect(renderToStaticMarkup(<PrimaryNav boardWaiting={false} />)).toContain('aria-label="An agent is using this site"');
   });
 });
 
@@ -350,15 +318,14 @@ describe("Board header projects", () => {
 });
 
 describe("BrowserView", () => {
-  test("Browser chrome: no top tab strip (tabs live in the sidebar), address bar, takeover and Ask Agent", () => {
+  test("Browser chrome: no top tab strip (tabs live in the sidebar), address bar and takeover", () => {
     renderState({
       mode: "live", section: "browser", activeBrowserTabId: 3,
       browserTabs: [tab({ tabId: 3, title: "Docs" }), tab({ tabId: 5, title: "Pinned mail", pinned: true }), tab({ tabId: 8, title: "Slack", appId: "app_slack" })],
     });
     const html = renderToStaticMarkup(<BrowserView />);
     expect(html).not.toContain('role="tablist"');
-    // The Address Bar row is now the draggable top chrome, clearing the custom window controls.
-    expect(html).toMatch(/<header data-drag-region="true" data-browser-chrome="true" class="[^"]*h-\[52px\][^"]*pr-\[calc\(0\.75rem\+var\(--wc-pad,0px\)\)\]/);
+    expect(html).toContain('<header data-drag-region="true" data-browser-chrome="true"');
     expect(html).toContain('aria-label="Address"');
     expect(html).toContain("Take over");
 

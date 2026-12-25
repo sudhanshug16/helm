@@ -1,5 +1,5 @@
 import type { HelmCore } from "@helm/core";
-import { canTransitionTask, TASK_KEY_REGEX, type CiStatus, type ConnectorConfig, type Task, type TaskPRInfo } from "@helm/protocol";
+import { canTransitionTask, TASK_KEY_REGEX, type CiStatus, type ConnectorConfig, type Task, type TaskPRInfo, type TaskStatus } from "@helm/protocol";
 import { hmacSha256Hex, safeEqual } from "../../util/crypto";
 import type { SecretStore } from "../../secrets";
 import type { Logger } from "../../util/log";
@@ -7,6 +7,8 @@ import type { BusIngestResult, EventBus } from "../bus";
 import { configString, connectorSecret, publishConnectorStatus } from "./config";
 
 type Raw = Record<string, unknown>;
+
+const OPEN_STATUSES = ["backlog", "working", "needs_decision", "blocked", "in_review", "parked", "ready"] as const satisfies readonly TaskStatus[];
 
 export interface GithubWebhookResult {
   status: number;
@@ -71,6 +73,16 @@ const CI_FROM_CONCLUSION = (status: string | undefined, conclusion: string | und
       return "pending";
   }
 };
+
+/** A failure recorded without its check (set by an agent, or before checks were tracked). Only a new head SHA clears it. */
+const UNKNOWN_CHECK = "unknown";
+
+/** Identity of a check across re-runs and new workflow runs on the same commit, so its next pass clears its failure. */
+function checkKey(kind: "check_suite" | "check_run" | "workflow_run", run: Raw): string {
+  if (kind === "workflow_run") return `${kind}:${String(run.workflow_id ?? run.name ?? "")}`;
+  const app = (run.app ?? {}) as Raw;
+  return `${kind}:${String(app.id ?? app.slug ?? "")}${kind === "check_run" ? `:${String(run.name ?? "")}` : ""}`;
+}
 
 /**
  * GitHub webhook connector: `X-Hub-Signature-256` HMAC verification,
@@ -196,23 +208,47 @@ export class GithubConnector {
 
   private tasksForPr(repo: string, number: number): Task[] {
     const all = this.opts.core.listTasks({
-      status: ["backlog", "working", "needs_decision", "parked", "ready", "shipped"],
+      status: [...OPEN_STATUSES, "shipped"],
       limit: 500,
     }).items;
     return all.filter((t) => t.pr?.repo === repo && t.pr.number === number);
   }
 
   private tasksForSha(repo: string, sha: string): Task[] {
-    const all = this.opts.core.listTasks({ status: ["backlog", "working", "needs_decision", "parked", "ready"], limit: 500 }).items;
+    const all = this.opts.core.listTasks({ status: [...OPEN_STATUSES], limit: 500 }).items;
     return all.filter((t) => t.pr?.repo === repo && t.pr.headSha === sha);
   }
 
-  private patchPr(task: Task, patch: Partial<TaskPRInfo>, crumb?: { kind: "pr_updated" | "ci_status_changed" | "review_completed" | "pr_opened"; label: string }): void {
+  private patchPr(task: Task, patch: Partial<TaskPRInfo>, crumb?: { kind: "pr_updated" | "review_completed"; label: string }): void {
     if (!task.pr) return;
     const next = { ...task.pr, ...patch };
     if (JSON.stringify(next) === JSON.stringify(task.pr)) return;
     this.opts.core.updateTask(task.id, { pr: next }, "github");
     if (crumb) this.opts.core.addBreadcrumb({ taskId: task.id, kind: crumb.kind, label: crumb.label, actorId: "github" });
+  }
+
+  /** Checks that failed on `sha` and have not passed since, from the task's own timeline. */
+  private failedChecks(task: Task, sha: string): string[] {
+    if (task.pr?.ciStatus !== "failed") return [];
+    const last = this.opts.core.tasks.breadcrumbs(task.id)
+      .findLast((b) => b.kind === "ci_status_changed" && b.payload.headSha === sha && Array.isArray(b.payload.failedChecks));
+    const checks = (last?.payload.failedChecks ?? []) as string[];
+    return checks.length ? checks : [UNKNOWN_CHECK];
+  }
+
+  /** Apply one check's result. A failed check keeps the PR failed until that same check passes or the head moves. */
+  private applyCheck(task: Task, sha: string, check: string, result: CiStatus): void {
+    const before = this.failedChecks(task, sha);
+    const failed = new Set(before);
+    if (result === "failed") failed.add(check);
+    else if (result === "passed") failed.delete(check);
+    const ciStatus = failed.size ? "failed" : result;
+    if (ciStatus === task.pr?.ciStatus && failed.size === before.length) return;
+    this.patchPr(task, { ciStatus });
+    this.opts.core.addBreadcrumb({
+      taskId: task.id, kind: "ci_status_changed", label: `CI ${ciStatus} @ ${sha.slice(0, 7)}`, actorId: "github",
+      payload: { headSha: sha, failedChecks: [...failed] },
+    });
   }
 
   private applyToTasks(kind: string, p: Raw, repo: string, reviewer?: string): string[] {
@@ -263,7 +299,7 @@ export class GithubConnector {
         const prs = ((run.pull_requests as Raw[]) ?? []).map((x) => Number(x.number));
         const tasks = [...this.tasksForSha(repo, sha), ...prs.flatMap((n) => this.tasksForPr(repo, n).filter((t) => t.pr?.headSha === sha))];
         for (const task of new Map(tasks.map((t) => [t.id, t])).values()) {
-          this.patchPr(task, { ciStatus: ci }, { kind: "ci_status_changed", label: `CI ${ci} @ ${sha.slice(0, 7)}` });
+          this.applyCheck(task, sha, checkKey(kind, run), ci);
           touched.add(task.id);
         }
       } else if (kind === "issue_comment" || kind === "pull_request_review" || kind === "pull_request_review_comment") {

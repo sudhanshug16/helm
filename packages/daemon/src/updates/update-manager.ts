@@ -7,11 +7,11 @@ import {
 import { CHECKSUM_NAME, daemonAsset, desktopAssets, desktopCommandAssets, type Release, type ReleaseClient } from "./release-client";
 import { isNewerVersion } from "./semver";
 import type { DesktopInstallation, UpdateInstaller } from "./installer";
+import { errorMessage } from "../util/log";
 
 const DEFAULT_REPO = "sudhanshug16/helm";
 const RETRIES_KEY = "local.updates.retries";
 const TIMEOUT = 10 * 60_000;
-const message = (e: unknown) => e instanceof Error ? e.message : String(e);
 
 interface Peer {
   baseUrl: string;
@@ -167,7 +167,7 @@ export class UpdateManager {
       } catch (error) {
         if (!this.stopped && repo === this.config().repo) {
           this.checkedAt = this.time();
-          if (!this.localJob && !this.restartPending) this.setPhase("error", undefined, undefined, message(error));
+          if (!this.localJob && !this.restartPending) this.setPhase("error", undefined, undefined, errorMessage(error));
         }
       }
       return this.emitSummary();
@@ -240,7 +240,7 @@ export class UpdateManager {
           }
           return { plan, response };
         } catch (error) {
-          this.peerErrors.set(plan.url, message(error));
+          this.peerErrors.set(plan.url, errorMessage(error));
           this.emitSummary();
           return undefined;
         }
@@ -442,7 +442,7 @@ export class UpdateManager {
           await this.opts.installer.installDesktop(release, asset, sums, desktop, progress);
           await this.refreshDesktop(true);
         } catch (error) {
-          desktopError = message(error);
+          desktopError = errorMessage(error);
         }
       }
       if (components.includes("daemon") && desktopError && this.opts.installer.bundledDesktopApp?.()) {
@@ -461,7 +461,7 @@ export class UpdateManager {
         this.setPhase(this.localState().updateAvailable ? "available" : "up_to_date", `Installed ${release.tag}`, 100);
       }
     }).catch((error) => {
-      this.setPhase("error", undefined, undefined, message(error));
+      this.setPhase("error", undefined, undefined, errorMessage(error));
     }).finally(() => {
       if (!this.restartPending) this.activeVersion = undefined;
       this.localJob = undefined;
@@ -566,7 +566,7 @@ export class UpdateManager {
       }
       return status;
     }).catch((error) => {
-      this.peerErrors.set(url, message(error));
+      this.peerErrors.set(url, errorMessage(error));
       this.emitSummary();
       throw error;
     }).finally(() => this.peerReads.delete(url));

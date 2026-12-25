@@ -447,7 +447,7 @@ describe("DictationManager pill: never focuses Helm, drags itself, mic list in-p
   };
 
   const mic = { activeId: "mic_mb", defaultId: "mic_mb", isTemporary: false, devices: [MACBOOK, AIRPODS, YETI] };
-  const listening: DesktopDictationHudState = { phase: "listening", level: 0.3, durationMs: 1000, mode: "dictate", mic };
+  const listening: DesktopDictationHudState = { phase: "listening", level: 0.3, durationMs: 1000, mic };
   const mouse = (type: string, x: number, y: number, button: string | undefined = "left") => ({ type, x, y, button, modifiers: [] });
   let spoolDir = "";
   afterEach(() => { if (spoolDir) rmSync(spoolDir, { recursive: true, force: true }); });
@@ -547,7 +547,7 @@ describe("DictationManager pill: never focuses Helm, drags itself, mic list in-p
     // Recording stops while the list is open: it closes.
     manager.handleHudAction(hud.webContents as never, { op: "toggle-mics" });
     expect(hud.bounds().height).toBeGreaterThan(56);
-    manager.updateHud({ phase: "transcribing", mode: "dictate" });
+    manager.updateHud({ phase: "transcribing" });
     expect(hud.bounds()).toEqual({ x: 380, y: 766, width: 360, height: 56 });
     manager.handleHudAction(hud.webContents as never, { op: "toggle-mics" });
     expect(hud.bounds().height).toBe(56);
@@ -599,7 +599,7 @@ describe("DictationManager pill: never focuses Helm, drags itself, mic list in-p
     expect(hud.bounds()).toEqual({ x: 1280 + 780, y: 1002, width: 360, height: 56 });
 
     // No focused Helm window: cursor display, using the drag saved on display 1.
-    manager.updateHud({ phase: "done", mode: "dictate" });
+    manager.updateHud({ phase: "done" });
     manager.updateHud({ phase: "idle" });
     focused = null;
     manager.updateHud(listening);
@@ -607,7 +607,7 @@ describe("DictationManager pill: never focuses Helm, drags itself, mic list in-p
 
     // Pill still visible from the `done` timer when the next recording starts on display 2's Space:
     // re-positioned there and re-joined to all workspaces before showInactive.
-    manager.updateHud({ phase: "done", mode: "dictate" });
+    manager.updateHud({ phase: "done" });
     workspaces.length = 0;
     onTop.length = 0;
     const shows = hud.calls.showInactive;
@@ -692,32 +692,32 @@ describe("DictationManager pill: never focuses Helm, drags itself, mic list in-p
     });
 
     // Repeated 15fps listening updates acquire only one prevent-display-sleep blocker.
-    manager.updateHud({ phase: "listening", mode: "dictate", level: 0.2, durationMs: 100 });
-    manager.updateHud({ phase: "listening", mode: "dictate", level: 0.8, durationMs: 500 });
+    manager.updateHud({ phase: "listening", level: 0.2, durationMs: 100 });
+    manager.updateHud({ phase: "listening", level: 0.8, durationMs: 500 });
     expect(started).toEqual(["prevent-display-sleep"]);
     expect(active.size).toBe(1);
 
     // Stays held through transcribing & polishing so the screen doesn't lock before paste lands.
-    manager.updateHud({ phase: "transcribing", mode: "dictate", durationMs: 4200 });
-    manager.updateHud({ phase: "polishing", mode: "dictate", durationMs: 4200 });
+    manager.updateHud({ phase: "transcribing", durationMs: 4200 });
+    manager.updateHud({ phase: "polishing", durationMs: 4200 });
     expect(started).toEqual(["prevent-display-sleep"]);
     expect(active.size).toBe(1);
 
     // Released immediately on done (without waiting for HUD fade-out timer).
-    manager.updateHud({ phase: "done", mode: "dictate" });
+    manager.updateHud({ phase: "done" });
     expect(active.size).toBe(0);
     expect(stopped).toEqual([11]);
 
     // Starts a fresh blocker on the next dictation and releases on error.
-    manager.updateHud({ phase: "listening", mode: "agent", level: 0.4, durationMs: 200 });
+    manager.updateHud({ phase: "listening", level: 0.4, durationMs: 200 });
     expect(started).toEqual(["prevent-display-sleep", "prevent-display-sleep"]);
     expect(active.size).toBe(1);
-    manager.updateHud({ phase: "error", mode: "agent", detail: "Network error" });
+    manager.updateHud({ phase: "error", detail: "Network error" });
     expect(active.size).toBe(0);
     expect(stopped).toEqual([11, 12]);
 
     // Releases cleanly if disposed mid-dictation.
-    manager.updateHud({ phase: "listening", mode: "dictate", level: 0.3, durationMs: 300 });
+    manager.updateHud({ phase: "listening", level: 0.3, durationMs: 300 });
     expect(active.size).toBe(1);
     manager.dispose();
     expect(active.size).toBe(0);

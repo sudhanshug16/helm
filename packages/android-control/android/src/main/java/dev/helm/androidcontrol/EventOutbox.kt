@@ -230,8 +230,8 @@ class HelmForwardingJob : JobService() {
     active = params
     work = worker.submit {
       val retry = runCatching { EventOutbox.deliver(applicationContext) }.getOrDefault(true)
-      mainExecutorCompat {
-        if (active !== params) return@mainExecutorCompat
+      android.os.Handler(mainLooper).post {
+        if (active !== params) return@post
         active = null
         jobFinished(params, retry)
         if (!retry) EventOutbox.scheduleIfWaiting(applicationContext)
@@ -250,9 +250,5 @@ class HelmForwardingJob : JobService() {
     active = null
     worker.shutdownNow()
     super.onDestroy()
-  }
-
-  private fun mainExecutorCompat(action: () -> Unit) {
-    android.os.Handler(mainLooper).post { action() }
   }
 }

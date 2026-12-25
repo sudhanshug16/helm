@@ -126,8 +126,4 @@ export class SlackSessionChangeDetector {
     this.last = next;
     return true;
   }
-
-  reset(): void {
-    this.last = undefined;
-  }
 }

@@ -96,7 +96,6 @@ describe("Helm Voice native bridge", () => {
       requestPermissions: record("requestPermissions", capabilities),
       listActiveNotifications: record("listActiveNotifications", []),
       replyToNotification: record("replyToNotification", { ok: true }),
-      listRecentSms: record("listRecentSms", []),
       sendSms: record("sendSms", { ok: true }),
       launchIntent: record("launchIntent", { ok: true }),
       getAccessibilityTree: record("getAccessibilityTree", null),

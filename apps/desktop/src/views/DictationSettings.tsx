@@ -17,7 +17,6 @@ import {
   RefreshCw,
   RotateCcw,
   Save,
-  Send,
   ShieldCheck,
   Sliders,
   Sparkles,
@@ -47,7 +46,6 @@ import {
   clearDictationError,
   getDictationState,
   getLastShortcutRegistration,
-  resendVoiceToAgent,
   retryLocalSpool,
   setCachedDictationConfig,
   subscribeDictationState,
@@ -180,7 +178,7 @@ function fmtDuration(ms: number): string {
 export function HotkeyField({
   kind, label, value, isMac, presets, recordingPrompt, onCommit, onRecordingChange, onNotice, presetBlockedReason, children,
 }: {
-  kind: "dictate" | "agent" | "point";
+  kind: "dictate" | "point";
   label: string;
   value: string;
   isMac: boolean;
@@ -252,10 +250,8 @@ export function HotkeyField({
     commitShortcut(captured.accelerator);
   };
 
-  const recorderAttrs = kind === "agent" ? { "data-agent-shortcut-recorder": true }
-    : kind === "point" ? { "data-point-shortcut-recorder": true } : { "data-shortcut-recorder": true };
-  const captureAttrs = kind === "agent" ? { "data-agent-shortcut-capture": true }
-    : kind === "point" ? { "data-point-shortcut-capture": true } : { "data-shortcut-capture": true };
+  const recorderAttrs = kind === "point" ? { "data-point-shortcut-recorder": true } : { "data-shortcut-recorder": true };
+  const captureAttrs = kind === "point" ? { "data-point-shortcut-capture": true } : { "data-shortcut-capture": true };
 
   return (
     <div className="flex flex-col gap-1.5 text-xs" {...recorderAttrs}>
@@ -338,6 +334,8 @@ export function DictationSettings() {
   const [spools, setSpools] = useState<DesktopDictationSpool[]>([]);
   const [live, setLive] = useState<DictationLiveState>(() => getDictationState());
   const [loading, setLoading] = useState(true);
+  /** `config` holds the pod's settings, not the built-in defaults it starts with. */
+  const [configLoaded, setConfigLoaded] = useState(false);
   const [shortcutNotice, setShortcutNotice] = useState<string | undefined>(() => {
     const last = getLastShortcutRegistration();
     return last && !last.registered ? last.error : undefined;
@@ -375,13 +373,19 @@ export function DictationSettings() {
 
   const desktopDict = getDesktopBridge()?.dictation;
 
+  const loadConfig = useCallback(async () => {
+    const res = await callSystem("dictation.get", {});
+    setConfig(res.config);
+    setConfigLoaded(true);
+    setStatus(res.status);
+    setHistory(res.history);
+    setCachedDictationConfig(res.config);
+    return res.config;
+  }, [callSystem]);
+
   const refresh = useCallback(async () => {
     try {
-      const res = await callSystem("dictation.get", {});
-      setConfig(res.config);
-      setStatus(res.status);
-      setHistory(res.history);
-      setCachedDictationConfig(res.config);
+      await loadConfig();
     } catch {
       /* pod may not be live in tests */
     } finally {
@@ -392,7 +396,7 @@ export function DictationSettings() {
         setSpools(await desktopDict.listSpools());
       } catch { /* ignore */ }
     }
-  }, [callSystem, desktopDict]);
+  }, [loadConfig, desktopDict]);
 
   const refreshMics = useCallback(async () => {
     try {
@@ -427,9 +431,10 @@ export function DictationSettings() {
   const savePatch = useCallback(async (patch: DictationConfigPatch, toast?: string) => {
     const res = await callSystem("dictation.set", { config: patch });
     setConfig(res.config);
+    setConfigLoaded(true);
     setStatus(res.status);
     setCachedDictationConfig(res.config);
-    if (patch.shortcut !== undefined || patch.enabled !== undefined || patch.agentShortcut !== undefined) {
+    if (patch.shortcut !== undefined || patch.enabled !== undefined) {
       const reg = await syncDictationShortcut(res.config);
       setShortcutNotice(reg && !reg.registered && res.config.enabled ? (reg.error ?? `Could not register ${formatAcceleratorLabel(res.config.shortcut, isMac)}`) : undefined);
       setShortcutNeedsPermission(reg?.errorCode === "permission_denied");
@@ -438,7 +443,7 @@ export function DictationSettings() {
     if (toast) notify(toast);
   }, [callSystem, notify, isMac]);
 
-  // While a hotkey field is recording, pause both global hotkeys so the combo being pressed can't start a recording.
+  // While a hotkey field is recording, pause the global hotkeys so the combo being pressed can't start a recording.
   const pauseHotkeys = useCallback((recording: boolean) => {
     if (recording) void desktopDict?.configureShortcut({ enabled: false, shortcut: "" }).catch(() => {});
     else void syncDictationShortcut(config);
@@ -532,11 +537,15 @@ export function DictationSettings() {
     notify(`Saved & activated profile "${name}" (${mic.label})`);
   };
 
+  // The dictionary and snippets are saved as whole lists, so an addition must start from the stored ones:
+  // building on the defaults after a failed load would replace everything saved.
+  const storedConfig = async () => (configLoaded ? config : loadConfig());
+
   const addDictTerm = () => {
     const terms = dictInput.split(/[,\n]+/).map((t) => t.trim()).filter(Boolean);
     if (!terms.length) return;
-    const merged = [...new Set([...config.dictionary, ...terms])].slice(0, 200);
     void action.run(async () => {
+      const merged = [...new Set([...(await storedConfig()).dictionary, ...terms])].slice(0, 200);
       await savePatch({ dictionary: merged }, `Added ${terms.length} dictionary term${terms.length > 1 ? "s" : ""}`);
       clearDictInput();
     });
@@ -546,22 +555,15 @@ export function DictationSettings() {
     const trigger = snippetTrigger.trim();
     const replacement = snippetReplacement.trim();
     if (!trigger || !replacement) return;
-    const next = [...config.snippets.filter((s) => s.trigger.toLowerCase() !== trigger.toLowerCase()), { trigger, replacement }];
     void action.run(async () => {
+      const next = [...(await storedConfig()).snippets.filter((s) => s.trigger.toLowerCase() !== trigger.toLowerCase()), { trigger, replacement }];
       await savePatch({ snippets: next }, `Saved snippet "${trigger}"`);
       clearSnippetTrigger();
       clearSnippetReplacement();
     });
   };
 
-  const classifiedError = !live.lastError ? null : live.lastError.agentText
-    ? {
-      title: "Voice message not sent",
-      recovery: "Your recording and transcript are saved. Send it again once Helm is connected — no need to re-record.",
-      detail: live.lastError.message,
-      action: { kind: "retry", label: "Send again" } as const,
-    }
-    : classifyDictationIssue(live.lastError.message);
+  const classifiedError = live.lastError ? classifyDictationIssue(live.lastError.message) : null;
   const providerStatusById = new Map((status?.providers ?? []).map((p) => [p.id, p]));
   const activeEngine = status?.activeProvider ?? (config.provider === "auto" ? undefined : config.provider);
   const showSarvamControls = config.provider === "sarvam" || activeEngine === "sarvam" || config.provider === "auto";
@@ -573,7 +575,6 @@ export function DictationSettings() {
 
   return (
     <div className="flex flex-col gap-5" data-dictation-settings>
-      {/* Actionable Vaani-style Error Recovery Banner */}
       {classifiedError && (
         <div role="alert" data-dictation-error
           className="flex flex-wrap items-start justify-between gap-3 rounded-xl border border-bad/40 bg-bad-soft/35 px-4 py-3 text-xs"
@@ -605,19 +606,6 @@ export function DictationSettings() {
                 <ShieldCheck size={11} /> {classifiedError.action.label}
               </button>
             )}
-            {live.lastError?.agentText && (
-              <button
-                type="button"
-                className="btn btn-primary btn-sm"
-                disabled={action.busy}
-                onClick={() => void action.run(async () => {
-                  await resendVoiceToAgent(live.lastError!.agentText!);
-                  await refresh();
-                })}
-              >
-                <Send size={11} /> Send again
-              </button>
-            )}
             {live.lastError?.spoolId && (
               <button
                 type="button"
@@ -625,7 +613,6 @@ export function DictationSettings() {
                 disabled={action.busy}
                 onClick={() => void action.run(async () => {
                   await retryLocalSpool(live.lastError!.spoolId!);
-                  clearDictationError();
                   await refresh();
                 })}
               >
@@ -639,7 +626,6 @@ export function DictationSettings() {
         </div>
       )}
 
-      {/* 1. Hero Voice Dictation Control Bar */}
       <Panel
         title="Voice Dictation (System-Wide)"
         icon={Mic}
@@ -663,7 +649,6 @@ export function DictationSettings() {
         }
       >
         <div className="flex flex-col gap-4 p-4">
-          {/* Status summary pills */}
           <div className="flex flex-wrap items-center gap-2 text-xs">
             <Pill tone={status?.ready ? "ok" : "warn"}>
               {loading ? "Checking engines…" : status?.ready ? `Ready · ${providerStatusById.get(status.activeProvider!)?.label ?? status.activeProvider}` : "No API key configured"}
@@ -782,10 +767,8 @@ export function DictationSettings() {
         </div>
       </Panel>
 
-      {/* 1c. Ask Helm with optional screen context */}
       <PointAskSettings dictation={config} isMac={isMac} />
 
-      {/* 2. Speech Recognition Engine (Gemini Transcribe 1 + Vaani Sarvam AI + others) */}
       <Panel
         title="Speech Engine & API Keys"
         icon={Sliders}
@@ -954,7 +937,6 @@ export function DictationSettings() {
         </div>
       </Panel>
 
-      {/* 3. Smart Polish, Personal Dictionary & Voice Snippets */}
       <Panel
         title="Smart Polish, Dictionary & Snippets"
         icon={Sparkles}
@@ -1068,7 +1050,6 @@ export function DictationSettings() {
             </div>
           )}
 
-          {/* Personal Dictionary */}
           <div className="flex flex-col gap-2">
             <div className="flex items-center justify-between">
               <h4 className="text-xs font-semibold text-fg">Personal Dictionary</h4>
@@ -1106,7 +1087,6 @@ export function DictationSettings() {
             )}
           </div>
 
-          {/* Voice Snippets */}
           <div className="flex flex-col gap-2 border-t border-line pt-3">
             <h4 className="text-xs font-semibold text-fg">Voice Snippets</h4>
             <div className="grid grid-cols-1 gap-2 sm:grid-cols-[1fr_1.5fr_auto]">
@@ -1153,7 +1133,6 @@ export function DictationSettings() {
         </div>
       </Panel>
 
-      {/* 4. Microphones & Desk Setup Profiles (Ported from Vaani, Helm-native UI) */}
       <Panel
         title="Microphones & Desk Setups"
         icon={Laptop}
@@ -1169,7 +1148,6 @@ export function DictationSettings() {
         }
       >
         <div className="flex flex-col gap-4 p-4" data-mic-profiles>
-          {/* Current Desk Setup Banner + Live Level Meter */}
           <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-line bg-field/40 px-3.5 py-2.5">
             <div className="min-w-0">
               <div className="flex items-center gap-2 text-xs font-medium text-fg">
@@ -1206,7 +1184,6 @@ export function DictationSettings() {
             </div>
           )}
 
-          {/* Connected Microphone Picker + Remember / Save Profile */}
           <div className="flex flex-col gap-2">
             <div className="flex flex-wrap items-center gap-2">
               <select
@@ -1251,7 +1228,6 @@ export function DictationSettings() {
             </div>
           </div>
 
-          {/* Saved Desk Setups & Named Profiles Lists */}
           {(savedSetupsList.length > 0 || manualProfilesList.length > 0) && (
             <div className="grid grid-cols-1 gap-3 border-t border-line pt-3 md:grid-cols-2">
               <div>
@@ -1323,7 +1299,6 @@ export function DictationSettings() {
         </div>
       </Panel>
 
-      {/* 5. Recent Dictations & Crash-Safe Disk Recovery */}
       <Panel
         title="Recent Dictations & Recovery"
         icon={HardDrive}

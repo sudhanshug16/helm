@@ -6,7 +6,7 @@ import { HelmCore } from "@helm/core";
 import { ToolRegistry } from "../agents/tool-registry";
 import { SecretStore } from "../secrets";
 import {
-  applyDictationSnippets, buildPolishPrompt, DictationService, geminiThinkingConfig, normalizeSarvamLanguage, pcm16ToWav, registerDictationTools, resamplePcm16,
+  applyDictationSnippets, buildPolishPrompt, DictationService, geminiThinkingConfig, normalizeSarvamLanguage, registerDictationTools, resamplePcm16,
 } from "../dictation/service";
 import { DictationStreamSession, type UpstreamSocket } from "../dictation/stream";
 
@@ -175,9 +175,6 @@ describe("Helm Dictation service", () => {
       // Register internal agent tools
       const tools = new ToolRegistry(core);
       registerDictationTools(tools, svc);
-      for (const name of ["helm_dictation_list", "helm_dictation_get", "helm_dictation_retry", "helm_dictation_dictionary_add"]) {
-        expect(tools.get(name)).toBeDefined();
-      }
 
       const ownerCtx = { requester: { type: "owner" as const, id: "owner", name: "Owner" } };
       const listed = await tools.invoke("helm_dictation_list", { status: "failed" }, ownerCtx);
@@ -215,11 +212,6 @@ describe("Helm Dictation service", () => {
       expect(normalizeSarvamLanguage("en")).toBe("en-IN");
       expect(normalizeSarvamLanguage("hi")).toBe("hi-IN");
       expect(normalizeSarvamLanguage("auto")).toBe("unknown");
-
-      const wav = pcm16ToWav(new Uint8Array([0, 0, 1, 0]), 16000);
-      expect(wav.subarray(0, 4).toString("ascii")).toBe("RIFF");
-      expect(wav.subarray(8, 12).toString("ascii")).toBe("WAVE");
-      expect(wav.byteLength).toBe(48);
 
       let sarvamHeader = "";
       const mockFetch: typeof fetch = (async (input: string | URL | Request, init?: RequestInit) => {

@@ -9,7 +9,7 @@
  *
  *   claude -p --output-format stream-json --verbose --include-partial-messages
  *          --mcp-config <file> --allowedTools mcp__helm
- *          --permission-mode <mode> [--permission-prompts none]
+ *          --permission-mode bypassPermissions
  *          [--model <m>] [--effort low|medium|high|xhigh|max]
  *          [--session-id <uuid> --append-system-prompt <system>] | [--resume <session>]
  *
@@ -270,8 +270,8 @@ function mapStopReason(subtype: string, stopReason?: string): AcpStopReason {
 
 /**
  * `--permission-mode` for the Claude CLI: `-p` has no host to answer prompts, so ordinary work runs
- * without them. Helm's own MCP tools (external sends, integrations) are always allowed and pass
- * Helm's impact-tier authorization gate inside `ToolRegistry.invoke`.
+ * without them. Helm's own MCP tools are always allowed;
+ * `ToolRegistry.invoke` checks owner-only access and worker scope.
  */
 export function claudePermissionArgs(): string[] {
   return ["--permission-mode", "bypassPermissions"];
@@ -307,7 +307,6 @@ export function buildClaudeCliArgs(a: ClaudeCliArgsInput): string[] {
 /* ---------------------------------- runner ---------------------------------- */
 
 interface Session extends VolatileCursor {
-  threadId: string;
   key: string;
   claudeSessionId: string;
   /** Last thread message the Claude session has processed. */
@@ -317,7 +316,6 @@ interface Session extends VolatileCursor {
   /** Last non-zero `total_cost_usd` reported for this Claude session. */
   lastCostUsd: number;
   pid: number;
-  lastUsed: number;
 }
 
 /** The part of a reported `total_cost_usd` that belongs to this turn; moves the session's baseline to `total`. */
@@ -333,7 +331,6 @@ function turnCostUsd(session: Session | undefined, total: number | undefined, ve
 
 interface Turn {
   runId: string;
-  role: AgentRole;
   thread: AcpTurnInput["thread"];
   requester: ToolContext["requester"];
   messageId: MessageId;
@@ -363,7 +360,6 @@ export class ClaudeCliRunner {
   private readonly sessions = new Map<string, Session>();
   private readonly turnsByRun = new Map<string, Turn>();
   private readonly threadLocks = new Map<string, Promise<void>>();
-  private readonly wakeAfter = new Set<string>();
   private readonly closeAfter = new Set<string>();
   private unsubscribe?: () => void;
 
@@ -390,10 +386,6 @@ export class ClaudeCliRunner {
 
   busy(threadId: string): boolean {
     return this.threadLocks.has(threadId);
-  }
-
-  requestWake(threadId: string): void {
-    this.wakeAfter.add(threadId);
   }
 
   hasSession(threadId: string): boolean {
@@ -460,21 +452,8 @@ export class ClaudeCliRunner {
   }
 
   private afterThreadIdle(input: AcpTurnInput): void {
-    const { core } = this.opts;
     const threadId = input.thread.id;
     if (this.closeAfter.delete(threadId)) this.dropSession(threadId);
-    if (this.wakeAfter.delete(threadId)) {
-      const thread = core.getThread(threadId);
-      if (thread && thread.status === "active") {
-        setTimeout(() => {
-          try {
-            core.startRun({ agentId: thread.roleId, threadId, taskId: thread.taskId, targetPodId: core.podId });
-          } catch (e) {
-            this.opts.logger.warn("claude follow-up wake failed", { threadId, error: errorMessage(e) });
-          }
-        }, 0);
-      }
-    }
   }
 
   private env(): Env {
@@ -513,7 +492,6 @@ export class ClaudeCliRunner {
 
     const turn: Turn = {
       runId: input.run.id,
-      role: input.role,
       thread: input.thread,
       requester: input.requester,
       messageId,
@@ -587,8 +565,6 @@ export class ClaudeCliRunner {
       turn.abort.abort();
       this.turnsByRun.delete(input.run.id);
       rmSync(dir, { recursive: true, force: true });
-      const s = this.sessions.get(input.thread.id);
-      if (s) s.lastUsed = Date.now();
     }
   }
 
@@ -643,16 +619,12 @@ export class ClaudeCliRunner {
         return;
       }
       this.sessions.set(input.thread.id, {
-        threadId: input.thread.id,
         key: l.key,
         claudeSessionId: sessionId,
-        ...(s?.lastMessageId && s.claudeSessionId === sessionId ? { lastMessageId: s.lastMessageId } : {}),
-        ...(s?.interrupted && s.claudeSessionId === sessionId ? { interrupted: true } : {}),
         ...(volatile.lastMemoryRev !== undefined ? { lastMemoryRev: volatile.lastMemoryRev } : {}),
         ...(volatile.lastVolatileHash ? { lastVolatileHash: volatile.lastVolatileHash } : {}),
         lastCostUsd: 0,
         pid: child.pid ?? 0,
-        lastUsed: Date.now(),
       });
     };
 
@@ -808,7 +780,6 @@ export function helmSystemPrompt(system: string): string {
     "",
     "## Helm tools",
     "Helm's tools (tasks, threads, agents, memory, decisions, browser pod, MCP servers, CLIs, Android) are available through the `helm` MCP server attached to this session (tools named `mcp__helm__*`). Use them for anything that touches the owner's workspace.",
-    "Every Helm tool call is checked by the owner's Helm policy; denied actions must not be retried or routed around.",
     "Only the text after your last tool call is kept as your reply. Finish every tool call first, task updates included, then write the complete answer once.",
     "</helm-context>",
   ].join("\n");

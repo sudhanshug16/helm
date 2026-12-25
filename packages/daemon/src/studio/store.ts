@@ -25,7 +25,8 @@ import { type StudioMeshRecord, StudioMeshRecordSchema, studioHeadNewer } from "
  * Pod-local store for Helm Studio Apps (`<dataDir>/studio`).
  *
  * Deliberately outside the Git-backed automation workspace (`<dataDir>/workspace`),
- * its `-X ours` Hub pull and `publishToShared`, and outside the mesh op log.
+ * its `-X ours` Hub pull and `publishToShared`. The draft and published copy are
+ * mirrored to mesh peers (see `mesh-sync.ts`); everything else stays on this pod.
  * It holds App documents, their draft revision snapshots, the local published
  * copy, history entries and cached connection metadata. It never holds rows,
  * action results or credentials.

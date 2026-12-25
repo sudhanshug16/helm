@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { HubConfigSchema, newId, nowIso, type AgentId, type AgentRole, type HubStatus, type Task, type TaskId, type Thread, type ThreadId, helmAgentTemplate } from "@helm/protocol";
 import { AgentDrawer } from "../components/AgentDrawer";
@@ -8,16 +8,12 @@ import { CopyDebugLinkButton } from "../components/CopyDebugLinkButton";
 import { copyChatDebugLink, hubUsable } from "../lib/chat-debug-link";
 import { installDeepLinkBridge, routeDeepLink } from "../lib/deep-links";
 import type { CallSystemFn } from "../lib/helm-client";
-import { useHelmStore, type HelmState } from "../store/useHelmStore";
+import { useHelmStore } from "../store/useHelmStore";
+import { storeHarness } from "./helpers/store";
 
 const HELM_ROLE = helmAgentTemplate();
 
-const serverState = useHelmStore.getInitialState();
-const initial: HelmState = { ...serverState };
-afterEach(() => {
-  Object.assign(serverState, initial);
-  useHelmStore.setState(initial, true);
-});
+const { renderState } = storeHarness();
 
 const THREAD = "thr_01JABCDEFGHJKMNPQRSTVWXYZ0" as ThreadId;
 const target = { kind: "thread", threadId: THREAD } as const;
@@ -136,12 +132,6 @@ describe("CopyDebugLinkButton", () => {
     expect(on).toContain("opens anywhere · 7 days");
   });
 });
-
-/** SSR renders read zustand's server snapshot, so patch that too. */
-function renderState(patch: Partial<HelmState>) {
-  Object.assign(serverState, patch);
-  useHelmStore.setState(patch);
-}
 
 describe("chat headers carry the debug link", () => {
   const role: AgentRole = { ...HELM_ROLE, id: newId("agent") as AgentId, createdAt: nowIso(), updatedAt: nowIso() };

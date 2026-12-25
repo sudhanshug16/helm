@@ -1,5 +1,5 @@
 import { mkdirSync } from "node:fs";
-import type { BrowserAction, BrowserActionResult, BrowserTabInfo } from "@helm/protocol";
+import type { BrowserAction, BrowserActionResult } from "@helm/protocol";
 import type { Logger } from "../util/log";
 import { domSelectBody, findRef } from "./action-scripts";
 import { SNAPSHOT_SCRIPT } from "./aria-snapshot";
@@ -24,7 +24,6 @@ interface PwPage {
   locator(sel: string): PwLocator;
   evaluate<T>(fn: string): Promise<T>;
   screenshot(o?: { fullPage?: boolean; type?: "png" | "jpeg" }): Promise<Uint8Array>;
-  close(): Promise<void>;
   isClosed(): boolean;
   on?(event: "dialog", listener: (dialog: PwDialog) => void): unknown;
 }
@@ -37,7 +36,6 @@ interface PwDialog {
 }
 interface PwContext {
   newPage(): Promise<PwPage>;
-  pages(): PwPage[];
   close(): Promise<void>;
 }
 interface PwModule {
@@ -115,18 +113,6 @@ export class PlaywrightPod {
 
   hasTab(tabId: number): boolean {
     return this.pages.get(tabId)?.isClosed() === false;
-  }
-
-  async tabs(): Promise<BrowserTabInfo[]> {
-    const out: BrowserTabInfo[] = [];
-    for (const [tabId, page] of this.pages) {
-      if (page.isClosed()) {
-        this.pages.delete(tabId);
-        continue;
-      }
-      out.push({ tabId, windowId: 0, url: page.url(), title: await page.title().catch(() => ""), active: false, delegated: true });
-    }
-    return out;
   }
 
   async openTab(url?: string): Promise<number> {

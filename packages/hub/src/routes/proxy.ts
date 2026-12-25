@@ -506,10 +506,10 @@ export function proxyRoutes(ctx: HubContext): Hono<HubEnv> {
   };
 
   /** Shared filter parsing for /api/usage/analytics and /api/usage/logs. */
-  const parseFilter = (c: Context<HubEnv>, defaultSince: () => string): UsageFilter & { scope: string | undefined } => {
+  const parseFilter = (c: Context<HubEnv>): UsageFilter & { scope: string | undefined } => {
     const { userId, scope } = scopedUser(c);
     const until = isoParam(c.req.query("until")) ?? new Date().toISOString();
-    const since = isoParam(c.req.query("since")) ?? defaultSince();
+    const since = isoParam(c.req.query("since")) ?? new Date(Date.now() - 30 * 86_400_000).toISOString();
     const text = (name: string) => c.req.query(name)?.trim() || undefined;
     return {
       since,
@@ -523,7 +523,6 @@ export function proxyRoutes(ctx: HubContext): Hono<HubEnv> {
       upstream: text("upstream")?.toLowerCase(),
     };
   };
-  const thirtyDaysAgo = () => new Date(Date.now() - 30 * 86_400_000).toISOString();
 
   /** Usage report: the caller's own rows, or all users for admins (`?userId=` to filter). */
   app.get("/api/usage", ctx.auth.requireAuth(), (c) => {
@@ -541,7 +540,7 @@ export function proxyRoutes(ctx: HubContext): Hono<HubEnv> {
    * userId (admins only), provider, model, kind, serviceTier ("unspecified" = unknown), upstream.
    */
   app.get("/api/usage/analytics", ctx.auth.requireAuth(), (c) => {
-    const f = parseFilter(c, thirtyDaysAgo);
+    const f = parseFilter(c);
     if (Date.parse(f.since) > Date.parse(f.until)) return c.json({ error: "since must be before until" }, 400);
     const bucketParam = c.req.query("bucket");
     const bucket = bucketParam === "hour" || bucketParam === "day" ? bucketParam : undefined;
@@ -555,7 +554,7 @@ export function proxyRoutes(ctx: HubContext): Hono<HubEnv> {
 
   /** Individual proxied requests, newest first. Same filters as analytics, plus limit (≤ 200) / offset. */
   app.get("/api/usage/logs", ctx.auth.requireAuth(), (c) => {
-    const f = parseFilter(c, thirtyDaysAgo);
+    const f = parseFilter(c);
     const limit = Math.max(1, intParam(c.req.query("limit"), 50, 200));
     const offset = intParam(c.req.query("offset"), 0);
     return c.json(usageLogs(ctx.store.raw, f, limit, offset));

@@ -278,10 +278,6 @@ export class ClipCameraBubble {
   }
 
   dispose(): void {
-    if (this.idleTimer) {
-      clearTimeout(this.idleTimer);
-      this.idleTimer = undefined;
-    }
     this.hide();
     if (this.idleTimer) {
       clearTimeout(this.idleTimer);

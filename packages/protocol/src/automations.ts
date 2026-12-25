@@ -103,31 +103,6 @@ export type AutomationSummary = z.output<typeof AutomationSummarySchema>;
 /** Key under an MCP request/response `_meta` that carries Helm's automation budget + telemetry convention. */
 export const HELM_MCP_META_KEY = "helm";
 
-/** Sent as `_meta.helm` on each MCP `tools/call` an automation makes, so servers can self-limit. */
-export const AutomationMcpRequestMetaSchema = z.object({
-  automationId: z.string(),
-  runId: z.string(),
-  /** Calls left in the run's budget, including the current call. */
-  remainingCalls: z.number().int().nonnegative().optional(),
-  /** Rows the server may still return before the run is over budget. */
-  remainingRows: z.number().int().nonnegative().optional(),
-  /** Absolute deadline (epoch ms) for the whole run. */
-  deadlineMs: z.number().int().nonnegative().optional(),
-});
-export type AutomationMcpRequestMeta = z.infer<typeof AutomationMcpRequestMetaSchema>;
-
-/** Optional `_meta.helm` an MCP server returns to report backend cost for one call. */
-export const AutomationMcpResponseMetaSchema = z.object({
-  /** Backend SQL / API queries executed to serve this call. */
-  sqlCount: z.number().int().nonnegative().optional(),
-  rowsReturned: z.number().int().nonnegative().optional(),
-  durationMs: z.number().nonnegative().optional(),
-  /** Server-detected N+1 (e.g. a per-row query inside a list resolver). */
-  nPlusOne: z.object({ count: z.number().int().nonnegative(), message: z.string() }).optional(),
-  warnings: z.array(z.string()).optional(),
-});
-export type AutomationMcpResponseMeta = z.infer<typeof AutomationMcpResponseMetaSchema>;
-
 export const AutomationLogLevelSchema = z.enum(["debug", "info", "warn", "error"]);
 export type AutomationLogLevel = z.infer<typeof AutomationLogLevelSchema>;
 
@@ -298,7 +273,6 @@ export const AutomationUiBlockSchema = z.discriminatedUnion("type", [
   }),
 ]);
 export type AutomationUiBlock = z.infer<typeof AutomationUiBlockSchema>;
-export type AutomationUiBlockType = AutomationUiBlock["type"];
 
 export const AutomationUiSpecSchema = z.object({
   title: z.string(),

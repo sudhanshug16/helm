@@ -43,11 +43,7 @@ export interface ResolvedMicChoice {
   missingPreferred: boolean;
 }
 
-const EMPTY_STATE: MicProfilesState = {
-  setups: {},
-  manualProfiles: {},
-  manualProfileId: null,
-};
+const emptyState = (): MicProfilesState => ({ setups: {}, manualProfiles: {}, manualProfileId: null });
 
 /** Filter out Chromium pseudo-devices (`default`, `communications`) and blank entries. */
 export function realAudioInputs(devices: readonly AudioInputDevice[]): AudioInputDevice[] {
@@ -93,9 +89,8 @@ export function computeHardwareSetup(devices: readonly AudioInputDevice[]): { se
 
 export function readMicProfiles(): MicProfilesState {
   try {
-    if (typeof localStorage === "undefined") return { ...EMPTY_STATE, setups: {}, manualProfiles: {} };
     const raw = localStorage.getItem(MIC_PROFILES_STORAGE_KEY);
-    if (!raw) return { ...EMPTY_STATE, setups: {}, manualProfiles: {} };
+    if (!raw) return emptyState();
     const parsed = JSON.parse(raw) as Partial<MicProfilesState>;
     return {
       setups: parsed.setups && typeof parsed.setups === "object" ? { ...parsed.setups } : {},
@@ -103,15 +98,13 @@ export function readMicProfiles(): MicProfilesState {
       manualProfileId: typeof parsed.manualProfileId === "string" ? parsed.manualProfileId : null,
     };
   } catch {
-    return { ...EMPTY_STATE, setups: {}, manualProfiles: {} };
+    return emptyState();
   }
 }
 
 export function writeMicProfiles(next: MicProfilesState): MicProfilesState {
   try {
-    if (typeof localStorage !== "undefined") {
-      localStorage.setItem(MIC_PROFILES_STORAGE_KEY, JSON.stringify(next));
-    }
+    localStorage.setItem(MIC_PROFILES_STORAGE_KEY, JSON.stringify(next));
   } catch {
     /* ignore storage failures */
   }

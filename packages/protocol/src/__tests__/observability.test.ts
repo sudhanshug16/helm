@@ -196,10 +196,8 @@ describe("createEventRateLimiter", () => {
     expect(limiter.shouldSend(errorEvent(type, value))).toBe(false);
   });
 
-  test("keeps ECONNREFUSED to non-loopback hosts and honours custom ignores", () => {
+  test("keeps ECONNREFUSED to non-loopback hosts, and keepNoisy turns the filter off", () => {
     expect(isNoisyErrorEvent(errorEvent("Error", "connect ECONNREFUSED 10.0.0.5:443"))).toBe(false);
-    const limiter = createEventRateLimiter({ ignore: [/flaky widget/] });
-    expect(limiter.shouldSend(errorEvent("Error", "flaky widget exploded"))).toBe(false);
     expect(createEventRateLimiter({ keepNoisy: true }).shouldSend(errorEvent("AbortError", "aborted"))).toBe(true);
   });
 

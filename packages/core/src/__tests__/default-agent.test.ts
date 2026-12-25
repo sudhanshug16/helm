@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ACP_DEFAULT_MODEL, DEFAULT_AGENT_SETTING_KEY, DEFAULT_CATCH_ALL_RULE_ID, DEFAULT_MAIN_AGENT_ID, helmAgentTemplate, type HelmStreamEvent } from "@helm/protocol";
 import { HelmCore } from "../core";
-import { makeCore, replicatedSnapshot, syncPair } from "./helpers";
+import { replicatedSnapshot, syncPair } from "./helpers";
 
 const dirs: string[] = [];
 afterAll(() => {
@@ -26,15 +26,8 @@ const defaultChanges = (events: HelmStreamEvent[]) =>
 const slackDm = (key: string) => ({ dedupeKey: key, source: "slack" as const, connectorId: "conn_slack", actorId: "U1", channelOrRepo: "D1", summary: "hi" });
 
 describe("ensureDefaultMainAgent", () => {
-  test("a bare HelmCore still starts with zero roles and rules", () => {
-    const core = makeCore({ seedDefaults: false });
-    expect(core.listRoles()).toEqual([]);
-    expect(core.listRoutingRules().rules).toEqual([]);
-    expect(core.getDefaultRoleId()).toBeUndefined();
-  });
-
   test("seeds the canonical Helm agent, its main thread, the default setting and the catch-all rule — once", () => {
-    const core = makeCore();
+    const core = new HelmCore();
     const events = record(core);
     expect(core.needsDefaultMainAgent()).toBe(true);
     const seeded = core.ensureDefaultMainAgent();
@@ -59,7 +52,7 @@ describe("ensureDefaultMainAgent", () => {
   });
 
   test("uses the given model config", () => {
-    const core = makeCore();
+    const core = new HelmCore();
     const { role } = core.ensureDefaultMainAgent({ modelConfig: { provider: "acp", model: ACP_DEFAULT_MODEL, acpPreset: "codex-acp" } });
     expect(role?.modelConfig).toEqual({ provider: "acp", model: ACP_DEFAULT_MODEL, acpPreset: "codex-acp" });
     expect(role?.allowedTools).toContain("acp.*");
@@ -82,8 +75,8 @@ describe("ensureDefaultMainAgent", () => {
 
 describe("mesh convergence", () => {
   test("two pods booting independently converge on one Main agent, one main thread, one catch-all rule", () => {
-    const a = makeCore();
-    const b = makeCore();
+    const a = new HelmCore();
+    const b = new HelmCore();
     a.ensureDefaultMainAgent();
     b.ensureDefaultMainAgent({ modelConfig: { provider: "acp", model: ACP_DEFAULT_MODEL, acpPreset: "opencode" } });
     syncPair(a, b);
@@ -99,13 +92,13 @@ describe("mesh convergence", () => {
   });
 
   test("a pod that boots fresh later never undoes Helm's configured model (seeds lose to real edits)", () => {
-    const a = makeCore();
+    const a = new HelmCore();
     a.ensureDefaultMainAgent();
     a.upsertRole({ id: DEFAULT_MAIN_AGENT_ID, role: { ...helmAgentTemplate(), modelConfig: { provider: "openai", model: "gpt-6" } } });
     a.upsertRoutingRule({ rule: { ...a.events.getRule(DEFAULT_CATCH_ALL_RULE_ID)!, priority: -50 } });
 
     // B boots fresh (seeding its own Helm + catch-all) and only then joins the mesh.
-    const b = makeCore();
+    const b = new HelmCore();
     expect(b.ensureDefaultMainAgent().created).toBe(true);
     syncPair(a, b);
 
@@ -118,10 +111,10 @@ describe("mesh convergence", () => {
   });
 
   test("a deleted catch-all rule stays deleted when a fresh pod joins", () => {
-    const a = makeCore();
+    const a = new HelmCore();
     a.ensureDefaultMainAgent();
     a.deleteRoutingRule(DEFAULT_CATCH_ALL_RULE_ID);
-    const b = makeCore();
+    const b = new HelmCore();
     b.ensureDefaultMainAgent();
     syncPair(a, b);
     for (const core of [a, b]) {
@@ -133,7 +126,7 @@ describe("mesh convergence", () => {
 
 describe("routing with the catch-all", () => {
   test("an unmatched Slack DM routes to Helm; a user rule at priority 0 overrides the catch-all", () => {
-    const core = makeCore();
+    const core = new HelmCore();
     core.ensureDefaultMainAgent();
     const dm = core.ingestEvent(slackDm("d1"));
     expect(dm.event).toMatchObject({ status: "routed", routedRoleId: DEFAULT_MAIN_AGENT_ID });

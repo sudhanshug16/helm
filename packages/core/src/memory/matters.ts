@@ -13,6 +13,7 @@ import {
   type MatterEventDecision,
   type MatterLink,
   type MatterLinkKind,
+  type MatterSearchInput,
   type MatterSourceKind,
 } from "@helm/protocol";
 import type { HelmDatabase, SqlParam } from "../db/database";
@@ -158,17 +159,10 @@ export interface AppendMatterInput {
   associations?: MatterAssociationSpec[];
 }
 
-export interface MatterSearchQuery {
-  query?: string;
-  entityType?: string;
-  entityId?: string;
-  projectId?: string;
-  includeArchived?: boolean;
-  limit?: number;
+export interface MatterSearchQuery extends MatterSearchInput {
   /** Event window per hit (default first 2 + last 10, bodies capped at 600 chars). */
   headEvents?: number;
   tailEvents?: number;
-  maxEventChars?: number;
 }
 
 export interface MatterStoreOptions {
@@ -309,10 +303,10 @@ export class MatterStore {
   }
 
   /** Active links touching a Matter (either direction). */
-  links(matterId: string, includeEnded = false): MatterLink[] {
+  links(matterId: string): MatterLink[] {
     return this.db
       .all<LinkRow>(
-        `SELECT * FROM matter_links WHERE (from_matter_id = ? OR to_matter_id = ?) ${includeEnded ? "" : "AND ended_at IS NULL"} ORDER BY created_at, id`,
+        `SELECT * FROM matter_links WHERE (from_matter_id = ? OR to_matter_id = ?) AND ended_at IS NULL ORDER BY created_at, id`,
         matterId,
         matterId,
       )
@@ -324,17 +318,10 @@ export class MatterStore {
     return this.db.all<AssociationRow>("SELECT * FROM matter_associations WHERE matter_id = ? ORDER BY created_at, id", matterId).map(associationFromRow);
   }
 
-  /** A Matter with its timeline: everything by default, or a head/tail window with capped bodies. */
-  get(id: string, window?: { head: number; tail: number; maxChars: number }): MatterDetail | undefined {
-    const matter = this.getMatter(id);
-    if (!matter) return undefined;
-    return this.detail(matter, window);
-  }
-
   require(id: string): MatterDetail {
-    const m = this.get(id);
-    if (!m) throw notFound("matter", id);
-    return m;
+    const matter = this.getMatter(id);
+    if (!matter) throw notFound("matter", id);
+    return this.detail(matter);
   }
 
   private detail(matter: Matter, window?: { head: number; tail: number; maxChars: number }): MatterDetail {
@@ -416,7 +403,7 @@ export class MatterStore {
     const window = {
       head: q.headEvents ?? MATTER_SEARCH_HEAD_EVENTS,
       tail: q.tailEvents ?? MATTER_SEARCH_TAIL_EVENTS,
-      maxChars: q.maxEventChars ?? MATTER_SEARCH_EVENT_CHARS,
+      maxChars: MATTER_SEARCH_EVENT_CHARS,
     };
     const { where, params } = this.filters(q);
     const clause = where.length ? `WHERE ${where.join(" AND ")}` : "";
@@ -733,19 +720,6 @@ export class MatterStore {
       this.touch(input.toMatterId);
       return linkFromRow(this.db.get<LinkRow>("SELECT * FROM matter_links WHERE id = ?", id) as LinkRow);
     });
-  }
-
-  /** Retract a Matter link (kept for history). */
-  unlink(id: string): MatterLink {
-    const r = this.db.get<LinkRow>("SELECT * FROM matter_links WHERE id = ?", id);
-    if (!r) throw notFound("matter link", id);
-    if (r.ended_at) return linkFromRow(r);
-    this.batch(() => {
-      this.oplog.commit("matter_links", id, "patch", { ended_at: this.now() });
-      this.touch(r.from_matter_id);
-      this.touch(r.to_matter_id);
-    });
-    return linkFromRow(this.db.get<LinkRow>("SELECT * FROM matter_links WHERE id = ?", id) as LinkRow);
   }
 
   /** Insert one immutable evidence row and its immutable link to `matterId`. */

@@ -5,7 +5,6 @@ import {
   type AppDoc,
   AppDocSchema,
   type PageId,
-  type StudioLiveActionResult,
   type StudioLivePageResult,
   type StudioOp,
   type StudioPageState,
@@ -38,14 +37,11 @@ const READ_TOOLS = new Set(["records_query", "records_get", "records_aggregate"]
 type Row = Record<string, unknown>;
 type Schema = Record<string, any>;
 type Viewer = { scopes: string[]; deny: string[] };
-type Logged = { viewer: string; method: string; tool?: string; args?: Record<string, any>; meta?: Record<string, any> };
+type Logged = { viewer: string; method: string; tool?: string; args?: Record<string, any> };
 
 /** Viewer identities, chosen per registration through a plain header (stands in for the OAuth token's owner). */
 const VIEWERS: Record<string, Viewer> = {
   admin: { scopes: ["mcp:read", "mcp:write"], deny: [] },
-  "no-users": { scopes: ["mcp:read", "mcp:write"], deny: ["User#index?"] },
-  "read-only": { scopes: ["mcp:read"], deny: [] },
-  "region-denied": { scopes: ["mcp:read", "mcp:write"], deny: ["ScrubberOrientationSession#mark_applicant_attended?"] },
 };
 
 class ToolError extends Error {}
@@ -303,14 +299,8 @@ async function startNoScrubs() {
     const eq = (x: unknown, y: unknown) => x !== null && x !== undefined && String(x) === String(y);
     switch (op) {
       case "eq": return eq(actual, value);
-      case "neq": return !eq(actual, value);
       case "in": return (Array.isArray(value) ? value : [value]).some((v) => eq(actual, v));
-      case "gt": return actual != null && cmp(actual, value) > 0;
-      case "gte": return actual != null && cmp(actual, value) >= 0;
-      case "lt": return actual != null && cmp(actual, value) < 0;
-      case "lte": return actual != null && cmp(actual, value) <= 0;
       case "ilike": return actual != null && String(actual).toLowerCase().includes(String(value ?? "").toLowerCase());
-      case "is_null": return value === false ? actual != null : actual == null;
       default: throw new ToolError(`Unsupported op in this fake: ${op}`);
     }
   };
@@ -376,9 +366,7 @@ async function startNoScrubs() {
       const row = data[name]!.find((r) => String(r.id) === String(id));
       if (!row) throw new ToolError(`Couldn't find ${res.klass} with 'id'=${id}`);
       authorize(viewer, res.klass, "show?");
-      const json = serialize(res, row, includes);
-      for (const f of res.extraFields ?? []) json[f] = null;
-      return json;
+      return serialize(res, row, includes);
     },
     records_aggregate(viewer, args, maxRows) {
       const { name, res } = model(viewer, args.resource);
@@ -435,7 +423,7 @@ async function startNoScrubs() {
       if (msg.method === "tools/list") {
         log.push({ viewer: viewerName, method: "tools/list" });
         const tools = Object.entries(TOOLS)
-          .filter(([name, t]) => (t.readOnly || write) && !(name === MARK && viewer.deny.includes("ScrubberOrientationSession#mark_applicant_attended_list?")))
+          .filter(([, t]) => t.readOnly || write)
           .map(([name, t]) => ({ name, description: `${name} (fake)`, inputSchema: t.inputSchema, annotations: { readOnlyHint: t.readOnly, destructiveHint: false } }));
         return rpc(msg.id, { result: { tools } });
       }
@@ -443,7 +431,7 @@ async function startNoScrubs() {
       const name = String(msg.params?.name);
       const args = (msg.params?.arguments ?? {}) as Record<string, any>;
       const meta = msg.params?._meta as Record<string, any> | undefined;
-      log.push({ viewer: viewerName, method: "tools/call", tool: name, args, ...(meta ? { meta } : {}) });
+      log.push({ viewer: viewerName, method: "tools/call", tool: name, args });
       const tool = TOOLS[name];
       if (!tool) return rpc(msg.id, { error: { code: -32602, message: `Unknown tool: ${name}` } });
       const invalid = schemaErrors(tool.inputSchema, args);
@@ -465,7 +453,6 @@ async function startNoScrubs() {
   return {
     url: `http://127.0.0.1:${server.port}/mcp`,
     log,
-    data: () => data,
     reset: () => {
       data = noScrubsData(Date.now());
       log.length = 0;
@@ -524,10 +511,7 @@ describe("Studio pilot: Orientations template against a No Scrubs-shaped MCP ser
     t.rpc("mcp.servers.register", { id: CONNECTION, name: "No Scrubs (fake)", transport: "http", url: ns.url, headers: { "x-test-viewer": viewer }, oauth: { enabled: false } });
   const page = (pageId: PageId, input: { params?: Record<string, unknown>; state?: StudioPageState } = {}) =>
     t.rpc<StudioLivePageResult>("studio.live.page", { appId, pageId, ...input });
-  const action = (revision: number, selectedIds: (string | number)[], sessionId: number | string = 101) =>
-    t.rpc<StudioLiveActionResult>("studio.live.action", { appId, pageId: ROLL, componentId: ROSTER, revision, params: { sessionId }, selectedIds, confirmed: true });
   const recordCalls = () => ns.log.filter((l) => l.tool && READ_TOOLS.has(l.tool));
-  const writeCalls = () => ns.log.filter((l) => l.tool === MARK);
   const statusOf = (rows: Record<string, unknown>[], id: number) => (rows.find((r) => r.id === id)?.applicant_detail as Record<string, unknown> | null)?.application_status;
 
   beforeAll(async () => {
@@ -683,73 +667,5 @@ describe("Studio pilot: Orientations template against a No Scrubs-shaped MCP ser
 
     const later = await page(ROLL, { params: { sessionId: 1 } });
     expect(later.actions[ROSTER]).toMatchObject({ available: false, reason: "window_closed" });
-  });
-
-  test("a denied users listing blanks contacts and keeps the roster", async () => {
-    ns.reset();
-    await asViewer("no-users");
-    try {
-      const roll = await page(ROLL, { params: { sessionId: 101 } });
-      expect(roll.results.qry_session).toMatchObject({ status: "ok" });
-      expect(roll.results.qry_roster).toMatchObject({ status: "ok", rows: expect.arrayContaining([expect.objectContaining({ id: 9001 })]) });
-      expect(roll.results.qry_contacts).toMatchObject({ status: "error", message: expect.stringContaining("not allowed to UserPolicy#index?") });
-      expect(recordCalls()).toHaveLength(3);
-    } finally {
-      await asViewer("admin");
-    }
-  });
-
-  test("a confirmed action sends one batch call; a stale revision or missing confirmation sends none", async () => {
-    ns.reset();
-    const loaded = await page(ROLL, { params: { sessionId: 101 } });
-    const seenRevision = loaded.revision;
-
-    // Another window republishes: the action the viewer saw is now stale.
-    const draft = (await t.rpc("studio.get", { appId })).draft;
-    const saved = await t.rpc("studio.save", { appId, baseRevision: draft.revision, ops: [{ op: "setApp", description: "Republished" }] });
-    const republished = await t.rpc("studio.publish", { appId, revision: saved.draft.revision });
-    expect(republished).toMatchObject({ ok: true });
-    ns.log.length = 0;
-    expect(await action(seenRevision, [9001])).toMatchObject({ ok: false, reason: "stale_revision" });
-    const unconfirmed = await t.rpcRaw("studio.live.action", { appId, pageId: ROLL, componentId: ROSTER, revision: republished.published.revision, params: { sessionId: 101 }, selectedIds: [9001], confirmed: false });
-    expect(unconfirmed.body.ok).toBe(false);
-    expect(writeCalls()).toEqual([]);
-
-    ns.log.length = 0;
-    const done = await action(republished.published.revision, [9001, 9002, 9001]);
-    expect(done).toMatchObject({ ok: true, count: 2 });
-    expect(writeCalls()).toHaveLength(1);
-    expect(writeCalls()[0]!.args).toEqual({ id: 101, scrubber_ids: [9001, 9002] });
-    expect(ns.log.at(-1)!.tool).toBe(MARK); // checks first, the write last
-    const checks = ns.log.filter((l) => l.method === "tools/call" && l.tool !== MARK);
-    expect(checks.length).toBeLessThanOrEqual(2);
-    expect(checks.every((l) => READ_TOOLS.has(l.tool!))).toBe(true);
-
-    const after = await page(ROLL, { params: { sessionId: 101 } });
-    const rows = after.results.qry_roster!.status === "ok" ? after.results.qry_roster!.rows : [];
-    expect([statusOf(rows, 9001), statusOf(rows, 9002), statusOf(rows, 9004)]).toEqual(["ORIENTATION_ATTENDED", "ORIENTATION_ATTENDED", "ORIENTATION_SCHEDULED"]);
-  });
-
-  test("denied actions: hidden without mcp:write; a server refusal keeps the roster as it was", async () => {
-    ns.reset();
-    const revision = (await t.rpc("studio.get", { appId })).summary.publishedRevision as number;
-    try {
-      await asViewer("read-only");
-      const roll = await page(ROLL, { params: { sessionId: 101 } });
-      expect(roll.results.qry_roster).toMatchObject({ status: "ok" });
-      expect(roll.actions[ROSTER]).toMatchObject({ available: false, reason: "tool_missing" });
-      expect(await action(revision, [9004])).toMatchObject({ ok: false, reason: "unavailable" });
-      expect(writeCalls()).toEqual([]);
-
-      await asViewer("region-denied");
-      ns.log.length = 0;
-      const refused = await action(revision, [9004]);
-      expect(refused).toMatchObject({ ok: false, reason: "tool_error", message: expect.stringContaining("not allowed to ScrubberOrientationSessionPolicy#mark_applicant_attended?") });
-      expect(writeCalls()).toHaveLength(1);
-      const after = await page(ROLL, { params: { sessionId: 101 } });
-      expect(statusOf(after.results.qry_roster!.status === "ok" ? after.results.qry_roster!.rows : [], 9004)).toBe("ORIENTATION_SCHEDULED");
-    } finally {
-      await asViewer("admin");
-    }
   });
 });

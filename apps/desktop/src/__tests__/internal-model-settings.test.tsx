@@ -2,7 +2,6 @@ import { describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { DEFAULT_INTERNAL_MODEL, InternalModelConfigPatch } from "@helm/protocol";
 import { InternalModelForm, internalModelSummary, switchInternalMode, toInternalPatch } from "../views/InternalModelSettings";
-import { SETTINGS_DIRECTORY } from "../lib/palette-search";
 
 describe("internal model settings", () => {
   test("default is Codex gpt-6-luna", () => {
@@ -35,9 +34,5 @@ describe("internal model settings", () => {
     expect(html).toContain("ACP harness");
     expect(html).toContain("Cloud API");
     expect(html).toContain("Helm currently uses Cloud API");
-  });
-
-  test("the palette finds it under Harnesses & Runs", () => {
-    expect(SETTINGS_DIRECTORY.find((e) => e.id === "internal-model")?.tab).toBe("harnesses");
   });
 });

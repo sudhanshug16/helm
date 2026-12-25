@@ -96,13 +96,10 @@ export function registerAutomationAndHubTools(reg: ToolRegistry, deps: Automatio
 
   reg.register({
     name: "helm_automation_list",
-    policyName: "helm.automation.list",
     title: "List automations",
     description: "List Apps (kind ui) and Automations (kind headless), personal + shared, with recent run health and N+1 warning counts.",
     input: z.object({ scope: AutomationScopeSchema.optional(), kind: AutomationKindSchema.optional() }),
     readOnly: true,
-    riskClass: "read",
-    target: (i) => i.scope ?? "all",
     run: async (i) => ({
       items: store.list(i).map((s) => {
         const summary = automationSummary(core, s);
@@ -119,27 +116,21 @@ export function registerAutomationAndHubTools(reg: ToolRegistry, deps: Automatio
 
   reg.register({
     name: "helm_automation_get",
-    policyName: "helm.automation.get",
     title: "Get automation",
     description: "Read an App's or Automation's manifest, code, and UI code.",
     input: Id,
     readOnly: true,
-    riskClass: "read",
-    target: (i) => i.id,
     run: async (i) => ({ source: store.require(i.id), summary: automationSummary(core, store.require(i.id)) }),
   });
 
   reg.register({
     name: "helm_automation_save",
-    policyName: "helm.automation.save",
     title: "Save automation",
     description:
       "Create or update an App (kind ui) or Automation (kind headless). `code` is TypeScript exporting `run(ctx)` (headless) or `render(ctx)` + optional `onAction(action, payload, ctx)` (UI). " +
       "ctx has mcp.call(serverId, tool, args), kv.get/set/delete/list, notify({title, body}), emit(topic, payload), log(...), input, event. " +
       "No fetch/process/imports. Syntax errors are rejected; N+1 lint warnings are returned.",
     input: AutomationSourceSchema.omit({ repoPath: true }),
-    riskClass: "low_write",
-    target: (i) => i.manifest.id,
     run: async (i) => {
       const res = store.save(i);
       return { source: res.source, warnings: res.warnings, ...(res.commitSha ? { commitSha: res.commitSha } : {}) };
@@ -148,14 +139,12 @@ export function registerAutomationAndHubTools(reg: ToolRegistry, deps: Automatio
 
   reg.register({
     name: "helm_automation_run",
-    policyName: "helm.automation.run",
     title: "Run automation",
     description: "Run an Automation's run(ctx) now with optional input (ctx.input) and a test event (ctx.event). Returns status, result, logs, telemetry (MCP calls, SQL count, rows) and N+1 warnings.",
     input: Id.extend({
       input: z.record(z.string(), z.unknown()).optional(),
       event: z.record(z.string(), z.unknown()).optional(),
     }),
-    target: (i) => i.id,
     run: async (i, ctx) => {
       const run = await runner.run(i.id, {
         trigger: { kind: "manual", ...(i.event ? { event: i.event } : {}) },
@@ -168,21 +157,17 @@ export function registerAutomationAndHubTools(reg: ToolRegistry, deps: Automatio
 
   reg.register({
     name: "helm_automation_render",
-    policyName: "helm.automation.render",
     title: "Render App",
     description:
       "Render an App (kind \"ui\") exactly as Helm's Apps section would, with optional params (ctx.input). Returns runId, mode, spec (structured) or initialData (sandbox), " +
       "telemetry (MCP calls, SQL count, rows, N+1 warnings), durationMs and error. Use it to verify a dashboard shows real rows with zero N+1s before handing it to the owner.",
     input: Id.extend({ params: z.record(z.string(), z.unknown()).optional() }),
     readOnly: true,
-    riskClass: "read",
-    target: (i) => i.id,
     run: async (i, ctx) => runner.renderUi(i.id, i.params ?? {}, { allowServer: serverGuardFor(core, ctx) }),
   });
 
   reg.register({
     name: "helm_automation_runs",
-    policyName: "helm.automation.runs",
     title: "Automation runs",
     description: "Inspect recent App and Automation runs (newest first): status, logs, MCP call counts, SQL counts, rows and N+1 warnings.",
     input: z.object({
@@ -191,30 +176,22 @@ export function registerAutomationAndHubTools(reg: ToolRegistry, deps: Automatio
       limit: z.number().int().min(1).max(100).default(10),
     }),
     readOnly: true,
-    riskClass: "read",
-    target: (i) => i.automationId ?? "all",
     run: async (i) => ({ items: core.automationRuns.list(i) }),
   });
 
   reg.register({
     name: "helm_automation_delete",
-    policyName: "helm.automation.delete",
     title: "Delete automation",
     description: "Delete a personal App or Automation (its code and manifest; run history is kept).",
     input: Id,
-    riskClass: "low_write",
-    target: (i) => i.id,
     run: async (i) => ({ deleted: store.delete(i.id) }),
   });
 
   reg.register({
     name: "helm_automation_publish",
-    policyName: "helm.automation.publish",
     title: "Publish automation",
     description: "Publish a personal App or Automation to the org's shared automations repo on Helm Hub (moves it to scope `shared`).",
     input: Id.extend({ message: z.string().trim().min(1).optional() }),
-    riskClass: "external_comms",
-    target: (i) => i.id,
     run: async (i) => {
       const res = await store.publishToShared(i.id, hub.gitSync(), i.message);
       return { manifest: res.manifest, commitSha: res.commitSha, pushed: res.pushed, ...(res.error ? { error: res.error } : {}) };
@@ -223,13 +200,10 @@ export function registerAutomationAndHubTools(reg: ToolRegistry, deps: Automatio
 
   reg.register({
     name: "helm_hub_info",
-    policyName: "helm.hub.info",
     title: "Helm Hub info",
     description: "Helm Hub connection status, the universal webhook URL (<webhookBaseUrl>/<topic>) for event-triggered automations, proxy settings, and enabled MCP servers with OAuth status and whether you may call each one.",
     input: z.object({}),
     readOnly: true,
-    riskClass: "read",
-    target: () => "hub",
     run: async (_i, ctx) => {
       const status = hub.getStatus();
       const role = ctx.roleId ? core.getRole(ctx.roleId) : undefined;
@@ -253,13 +227,10 @@ export function registerAutomationAndHubTools(reg: ToolRegistry, deps: Automatio
 
   reg.register({
     name: "helm_report_issue",
-    policyName: "helm.issue.report",
     title: "Report issue",
     description:
       "File a structured issue (backend_n_plus_one, slow_tool, missing_capability, automation_bug, helm_bug, feature_request) with severity, title, description and optional automationId/runId/mcpServerId/mcpTool/attachments. Saved locally and synced to Helm Hub. Never include credentials.",
     input: IssueReportInputSchema,
-    riskClass: (i) => ((i.attachments?.length ?? 0) > 0 ? "external_comms" : "low_write"),
-    target: (i) => i.mcpServerId ?? i.automationId ?? i.kind,
     run: async (i) => {
       if (i.automationId && !AutomationIdSchema.safeParse(i.automationId).success) throw new HelmError("bad_request", `invalid automationId ${i.automationId}`);
       return { issue: await hub.createIssue(i) };

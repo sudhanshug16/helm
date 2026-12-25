@@ -10,9 +10,10 @@ import {
 import { mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { errorMessage } from "../util/log";
 import { probeClaudeCliModels } from "./claude-cli";
 import { ACP_ERRORS, AcpProcess, AcpRpcError, acp, type AcpConfigOption, type AcpNewSessionResult } from "./client";
-import { probeCodexAppServerModels } from "./codex-app-server";
+import { probeCodexAppServerModels, withTimeout } from "./codex-app-server";
 import { findExecutable, resolveAcpLaunch, type Env } from "./presets";
 
 export interface AcpModelsQuery {
@@ -29,8 +30,6 @@ export interface AcpModelRegistryOptions {
   timeoutMs?: number;
   /** How long a successful probe is reused. Default 10 minutes. */
   ttlMs?: number;
-  /** How long a failed probe is reused before retrying on its own. Default 1 minute. */
-  failureTtlMs?: number;
   /** Empty directory the probe session runs in. Default `$TMPDIR/helm-acp-probe`. */
   probeCwd?: string;
   logger?: { debug(msg: string, data?: Record<string, unknown>): void };
@@ -107,18 +106,6 @@ export function parseAcpModels(preset: AcpPreset, res: AcpNewSessionResult | nul
   };
 }
 
-function withTimeout<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  return Promise.race([
-    p,
-    new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error(`${what} timed out after ${Math.round(ms / 1000)}s`)), ms);
-    }),
-  ]).finally(() => clearTimeout(timer));
-}
-
-const errorMessage = (e: unknown): string => (e instanceof Error ? e.message : String(e));
-
 /**
  * Launch a harness in an empty temp dir with no MCP servers and Helm
  * credentials stripped, read what `session/new` advertises, and kill it.
@@ -165,7 +152,6 @@ export async function probeAcpModels(query: AcpModelsQuery, opts: AcpModelRegist
       acpCwd: cwd,
     } as ModelConfig,
     env,
-    cwd,
   );
   let proc: AcpProcess | undefined;
   try {
@@ -223,7 +209,7 @@ export class AcpModelRegistry {
     const key = AcpModelRegistry.key(query);
     if (!query.refresh) {
       const hit = this.cache.get(key);
-      const ttl = hit?.ok ? (this.opts.ttlMs ?? 10 * 60_000) : (this.opts.failureTtlMs ?? 60_000);
+      const ttl = hit?.ok ? (this.opts.ttlMs ?? 10 * 60_000) : 60_000;
       if (hit && Date.now() - hit.at < ttl) return hit.ok ? { ...hit.result, source: "cached" } : hit.result;
     }
     const running = this.inflight.get(key);
@@ -233,10 +219,6 @@ export class AcpModelRegistry {
     });
     this.inflight.set(key, run);
     return run;
-  }
-
-  clear(): void {
-    this.cache.clear();
   }
 
   private async probe(query: AcpModelsQuery): Promise<AcpModelsResult> {

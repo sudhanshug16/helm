@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
 import { shallow } from "zustand/shallow";
 import {
-  newId, nowIso, type AgentRun, type HelmStreamEvent, type PeerSyncProgress, type RpcInput, type RpcMethod, type Task, type Thread,
+  newId, nowIso, type AgentRun, type HelmStreamEvent, type PeerSyncProgress, type Task, type Thread,
   type ThreadId, type ThreadMessage,
 } from "@helm/protocol";
 import { applyEvent, failedRunNotice, MESSAGE_PAGE, useHelmStore, type HelmState } from "../store/useHelmStore";
@@ -17,6 +17,7 @@ import { AgentForm, effortLabel } from "../components/AgentForm";
 import { buildConnectorConfig, sanitizeSecretSlug } from "../components/ConnectorForm";
 import { defaultThreadFor } from "../views/AgentsView";
 import { toLocalInput } from "../components/TaskDetailDrawer";
+import { fakeTransport } from "./helpers/store";
 
 const initial = useHelmStore.getInitialState();
 afterEach(() => { useHelmStore.setState(initial, true); });
@@ -33,22 +34,6 @@ const message = (threadId: ThreadId, n: number): ThreadMessage => ({
 
 function receive(state: HelmState, event: HelmStreamEvent): HelmState {
   return { ...state, ...applyEvent(state, event) };
-}
-
-/** Replace the live transport with a scripted one; returns the recorded calls. */
-function fakeTransport(handlers: Partial<Record<string, (params: never) => unknown>>) {
-  const calls: { method: string; params: unknown }[] = [];
-  const handle = async (method: string, params: unknown) => {
-    calls.push({ method, params });
-    const handler = handlers[method];
-    if (!handler) throw new Error(`no fake for ${method}`);
-    return handler(params as never);
-  };
-  useHelmStore.setState({
-    call: ((method: RpcMethod, params: RpcInput<RpcMethod>) => handle(method, params)) as HelmState["call"],
-    callSystem: ((method: string, params: unknown) => handle(method, params)) as HelmState["callSystem"],
-  });
-  return calls;
 }
 
 describe("failed agent runs", () => {
@@ -177,6 +162,7 @@ describe("board ergonomics", () => {
     expect(result.id).toBe(created.id);
     expect(calls.map(({ method }) => method)).toEqual(["tasks.create"]);
     expect(calls[0]!.params).toMatchObject({ status: "backlog" });
+    expect(calls[0]!.params).not.toHaveProperty("description");
     expect(useHelmStore.getState().tasks.map(({ id }) => id)).toEqual([created.id]);
     expect(useHelmStore.getState().notices.at(-1)).toBe("T-7 added to Backlog");
   });
@@ -301,13 +287,10 @@ describe("selector stability (useShallow regressions)", () => {
 });
 
 describe("agent form and agents view", () => {
-  test("the agent form has no allowed-tools or policy-profile controls (authorization is per call)", () => {
+  test("the agent form offers MCP servers", () => {
     expect(effortLabel("none")).toBe("Disabled");
     const html = renderToStaticMarkup(<AgentForm close={() => {}} />);
     expect(html).toContain("MCP servers");
-    expect(html).not.toContain("Allowed tools");
-    expect(html).not.toContain("Allowed tool families");
-    expect(html).not.toContain("Policy profile");
   });
 
   test("an agent without a main thread falls back to its most recent active chat", () => {

@@ -8,7 +8,7 @@ import type { ChildProcess } from "node:child_process";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { AgentRun, ThreadMessage } from "@helm/protocol";
 import {
-  MAC_SWIFT_HELPERS, modifierKeyHelperPlan, screenPointHelperPlan, swiftHelperPlan,
+  MAC_SWIFT_HELPERS, swiftHelperPlan,
 } from "../../scripts/prepare-sidecar";
 import {
   buildScreenPointRequest, normalizeHit, parseScreenPointLine, ScreenPointHelper, ScreenPointHelperError,
@@ -18,7 +18,7 @@ import {
   POINT_ASK_DEFAULT_SHORTCUT, POINT_CONTEXT_MAX, type PointTarget,
 } from "../lib/point-context";
 import {
-  clampRect, composeCardHeight, isDrag, placePopover, popoverWindowSize, rectFromPoints, resizePopover,
+  clampRect, composeCardHeight, placePopover, popoverWindowSize, resizePopover,
   POINT_COMPOSE_CARD, POINT_COMPOSE_CARD_MAX_HEIGHT, POINT_POPOVER_GAP, POINT_POPOVER_PAD,
 } from "../lib/point-geometry";
 import { buildPointChatSnapshot, fileUrl, reservedHotkeys } from "../lib/point-ask";
@@ -41,18 +41,13 @@ const swift = readFileSync(join(DESKTOP, "scripts/helm-screen-point.swift"), "ut
 describe("helm-screen-point Swift helper", () => {
   test("is compiled next to helm-modifier-key for macOS targets only", () => {
     expect(MAC_SWIFT_HELPERS).toEqual(["helm-modifier-key", "helm-screen-point"]);
-    expect(screenPointHelperPlan("linux-x64", "linux")).toBeUndefined();
-    expect(screenPointHelperPlan("windows-x64", "darwin")).toBeUndefined();
-    expect(screenPointHelperPlan("darwin-arm64", "linux")).toBeUndefined();
-    expect(screenPointHelperPlan("darwin-arm64", "darwin", "/app")?.command).toEqual([
+    expect(swiftHelperPlan("helm-screen-point", "linux-x64", "linux")).toBeUndefined();
+    expect(swiftHelperPlan("helm-screen-point", "windows-x64", "darwin")).toBeUndefined();
+    expect(swiftHelperPlan("helm-screen-point", "darwin-arm64", "linux")).toBeUndefined();
+    expect(swiftHelperPlan("helm-screen-point", "darwin-arm64", "darwin", "/app")?.command).toEqual([
       "swiftc", "-O", "-target", "arm64-apple-macos13.0", "-o", "/app/resources/bin/helm-screen-point", "/app/scripts/helm-screen-point.swift",
     ]);
-    expect(screenPointHelperPlan("darwin-x64", "darwin", "/app")?.command[3]).toBe("x86_64-apple-macos13.0");
-    // The modifier-key plan is unchanged by the shared Swift helper builder.
-    expect(modifierKeyHelperPlan("darwin-arm64", "darwin", "/app")?.command).toEqual([
-      "swiftc", "-O", "-target", "arm64-apple-macos13.0", "-o", "/app/resources/bin/helm-modifier-key", "/app/scripts/helm-modifier-key.swift",
-    ]);
-    expect(swiftHelperPlan("helm-screen-point", "darwin-arm64", "darwin", "/app")?.source).toBe("/app/scripts/helm-screen-point.swift");
+    expect(swiftHelperPlan("helm-screen-point", "darwin-x64", "darwin", "/app")?.command[3]).toBe("x86_64-apple-macos13.0");
     const prepare = readFileSync(join(DESKTOP, "scripts/prepare-sidecar.ts"), "utf8");
     expect(prepare).toContain("buildScreenPointHelper(target);");
   });
@@ -265,12 +260,6 @@ describe("Point & Ask geometry", () => {
     expect(resizePopover({ x: 100, y: 700, width: 476, height: 112 }, chat, work, { keepBottom: true })).toEqual({ x: 100, y: 432, width: 456, height: 380 });
     // Clamped when growing down would leave the screen.
     expect(resizePopover({ x: 100, y: 800, width: 476, height: 112 }, chat, work).y).toBe(work.y + work.height - 8 - 380);
-  });
-
-  test("a press is a drag only past the threshold; rects normalise any drag direction", () => {
-    expect(isDrag({ x: 0, y: 0 }, { x: 5, y: 5 })).toBe(false);
-    expect(isDrag({ x: 0, y: 0 }, { x: 9, y: 0 })).toBe(true);
-    expect(rectFromPoints({ x: 50, y: 80 }, { x: 10, y: 20 })).toEqual({ x: 10, y: 20, width: 40, height: 60 });
   });
 });
 
@@ -604,14 +593,14 @@ describe("Point & Ask hotkey", () => {
     managers.push(manager);
     return manager;
   };
-  const dictation = { enabled: true, shortcut: "Alt+Space", agentShortcut: "CommandOrControl+Shift+Space" };
+  const dictation = { enabled: true, shortcut: "Alt+Space" };
 
   test("reserved hotkeys come from enabled Dictation only", () => {
     expect(reservedHotkeys(dictation)).toEqual([
       { label: "Dictate & Paste", shortcut: "Alt+Space" },
     ]);
     expect(reservedHotkeys({ ...dictation, enabled: false })).toEqual([]);
-    expect(reservedHotkeys({ enabled: true, shortcut: "RightOption", agentShortcut: "" })).toEqual([{ label: "Dictate & Paste", shortcut: "RightOption" }]);
+    expect(reservedHotkeys({ enabled: true, shortcut: "RightOption" })).toEqual([{ label: "Dictate & Paste", shortcut: "RightOption" }]);
     expect(pointShortcutCollision("Command+Shift+Space", reservedHotkeys(dictation), true)).toBeUndefined();
     expect(pointShortcutCollision("Alt+Shift+Space", reservedHotkeys(dictation), true)).toBeUndefined();
   });
@@ -635,8 +624,8 @@ describe("Point & Ask hotkey", () => {
     const vsDictation = manager.configure({ enabled: true, shortcut: "Alt+Space", reserved: reservedHotkeys(dictation) });
     expect(vsDictation).toMatchObject({ ok: false, registered: false, errorCode: "conflict" });
     expect(vsDictation.error).toContain("Dictate & Paste");
-    const vsAgent = manager.configure({ enabled: true, shortcut: "Command+Shift+Space", reserved: reservedHotkeys(dictation) });
-    expect(vsAgent).toMatchObject({ ok: true, registered: true });
+    const free = manager.configure({ enabled: true, shortcut: "Command+Shift+Space", reserved: reservedHotkeys(dictation) });
+    expect(free).toMatchObject({ ok: true, registered: true });
     expect(mockGlobalShortcuts.size).toBe(1);
     expect(manager.configure({ enabled: true, shortcut: "RightOption" })).toMatchObject({ ok: false, errorCode: "unsupported" });
     mockGlobalShortcuts.set("Control+Alt+K", () => {});
@@ -646,13 +635,12 @@ describe("Point & Ask hotkey", () => {
 
   test("on Linux / Windows CommandOrControl collides with Control", () => {
     const manager = make("linux");
-    expect(manager.configure({ enabled: true, shortcut: "Control+Shift+Space", reserved: [{ label: "Talk to Agent", shortcut: "CommandOrControl+Shift+Space" }] }))
+    expect(manager.configure({ enabled: true, shortcut: "Control+Shift+Space", reserved: [{ label: "Dictate & Paste", shortcut: "CommandOrControl+Shift+Space" }] }))
       .toMatchObject({ ok: false, errorCode: "conflict" });
   });
 
   test("overlay IPC is ignored when no Point session is open", async () => {
     const manager = make();
-    expect(manager.active).toBe(false);
     expect(await manager.handleInvoke({} as never, { op: "hit", x: 1, y: 1 })).toBeUndefined();
     manager.handleUpdate({ sessionId: "pt_x", chat: { phase: "done", messages: [] } });
   });

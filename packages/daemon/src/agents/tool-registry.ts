@@ -5,7 +5,6 @@ import {
   type AgentId,
   type AgentRole,
   type RequesterType,
-  type RiskClass,
   type RunId,
   type TaskId,
   type ThreadId,
@@ -30,13 +29,6 @@ export interface HelmTool<I = Record<string, unknown>> {
   title: string;
   description: string;
   input: z.ZodType<I>;
-  /** Dotted action name (`helm.task.create`, `slack.post_message`), or derived from input. */
-  policyName: string | ((input: I) => string);
-  /** Representative action name when `policyName` is dynamic. */
-  policyProbe?: string;
-  /** The concrete target of a call (branch, channel, recipient), for logs and diagnostics. */
-  target?: (input: I, ctx: ToolContext) => string;
-  riskClass?: RiskClass | ((input: I) => RiskClass | undefined);
   readOnly?: boolean;
   /** Never callable by agents (e.g. owner-only settings). */
   ownerOnly?: boolean;
@@ -50,8 +42,6 @@ export type ToolInvocation =
   | { status: "ok"; output: unknown }
   | { status: "error"; error: string }
   | { status: "denied"; reason: string };
-
-export class ToolInputError extends Error {}
 
 const stripSchema = (s: Record<string, unknown>): Record<string, unknown> => {
   const { $schema, ...rest } = s;
@@ -87,9 +77,6 @@ export function toolJsonSchema(tool: Pick<HelmTool<any>, "input">): Readonly<Rec
 /** Default tool scope of the built-in `browser` worker skill: browser tools plus the read-only skill reader. */
 export const BROWSER_WORKER_TOOLS: readonly string[] = ["helm_browser_*", "skill_read"];
 
-/** Tools a browser handoff worker may use by default: browser tools plus `skill_read`. */
-export const browserWorkerTool = (name: string): boolean => BROWSER_WORKER_TOOLS.some((p) => skillToolMatch(p, name));
-
 /**
  * Tool-name globs a handoff worker is limited to: its skill's `scopeTools`, or the browser scope for
  * the `browser` skill when the skill row has none (e.g. not replicated yet). `undefined` = no limit.
@@ -122,10 +109,6 @@ export class ToolRegistry {
 
   list(): HelmTool<any>[] {
     return [...this.tools.values()].filter((tool) => tool.enabled?.() ?? true);
-  }
-
-  policyNameOf(tool: HelmTool<any>, input: unknown): string {
-    return typeof tool.policyName === "function" ? tool.policyName(input) : tool.policyName;
   }
 
   /**

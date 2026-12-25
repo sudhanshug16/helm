@@ -34,18 +34,17 @@ export function pickTailscaleIpv4(interfaces: InterfaceMap): string | undefined 
 }
 
 /** First IPv4 printed by `tailscale ip -4`, or undefined when the CLI is absent / Tailscale is stopped. */
-export async function tailscaleCliIpv4(timeoutMs = 3000): Promise<string | undefined> {
+export async function tailscaleCliIpv4(): Promise<string | undefined> {
   const bin = Bun.which("tailscale");
   if (!bin) return undefined;
   try {
     const proc = Bun.spawn([bin, "ip", "-4"], { stdout: "pipe", stderr: "ignore" });
-    const timer = setTimeout(() => proc.kill(), timeoutMs);
+    const timer = setTimeout(() => proc.kill(), 3000);
     const text = await new Response(proc.stdout as ReadableStream).text();
     clearTimeout(timer);
     if ((await proc.exited) !== 0) return undefined;
     return text
       .split(/\s+/)
-      .map((l) => l.trim())
       .find((l) => IPV4.test(l));
   } catch {
     return undefined;
@@ -56,8 +55,7 @@ export interface DetectTailscaleOptions {
   /** Interface table (defaults to `os.networkInterfaces()`). */
   interfaces?: () => InterfaceMap;
   /** Fallback when no interface matches (defaults to `tailscale ip -4`). */
-  cli?: (timeoutMs: number) => Promise<string | undefined>;
-  timeoutMs?: number;
+  cli?: () => Promise<string | undefined>;
 }
 
 /**
@@ -72,5 +70,5 @@ export async function detectTailscaleIpv4(opts: DetectTailscaleOptions = {}): Pr
     fromInterfaces = undefined;
   }
   if (fromInterfaces) return fromInterfaces;
-  return (opts.cli ?? tailscaleCliIpv4)(opts.timeoutMs ?? 3000);
+  return (opts.cli ?? tailscaleCliIpv4)();
 }

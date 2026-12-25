@@ -132,8 +132,6 @@ export function createRpcHandlers(core: HelmCore): RpcHandlers<RpcContext> {
 
     "decisions.list": async (p) => core.listDecisions(p),
     "decisions.resolve": async (p, ctx) => core.resolveDecision(p.id, p.resolution, actor(ctx)),
-    "allowances.list": async (p) => core.listAllowances(p),
-    "allowances.revoke": async (p) => core.revokeAllowance(p.id),
     "quietTime.get": async () => ({ config: core.getQuietTime() }),
     "quietTime.set": async (p) => ({ config: core.setQuietTime(p.config) }),
 

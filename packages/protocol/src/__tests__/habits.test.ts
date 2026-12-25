@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { habitDisplayText, HabitUpsertInput, RpcMethods, UserHabit } from "../index";
+import { habitDisplayText, HabitUpsertInput, UserHabit } from "../index";
 
 describe("habitDisplayText", () => {
   test("plain-English contextSummary is the habit text", () => {
@@ -33,9 +33,5 @@ describe("habit schemas + RPCs", () => {
     });
     expect(HabitUpsertInput.safeParse({ contextSummary: "x", actionKey: "bad key" }).success).toBe(false);
     expect(UserHabit.shape.stance.options).toEqual(["allow", "always_ask"]);
-  });
-
-  test("habits.* and authz.verdicts.list RPCs are registered", () => {
-    for (const m of ["habits.list", "habits.upsert", "habits.setStance", "habits.delete", "authz.verdicts.list"]) expect(m in RpcMethods).toBe(true);
   });
 });

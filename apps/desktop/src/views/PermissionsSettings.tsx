@@ -220,7 +220,6 @@ export function PermissionsSettings() {
 
   return (
     <div className="flex flex-col gap-5" data-permissions-settings>
-      {/* Layer 1: OS / System Permissions */}
       <Panel
         title="System / OS Permissions"
         icon={ShieldCheck}
@@ -280,7 +279,6 @@ export function PermissionsSettings() {
         </div>
       </Panel>
 
-      {/* Layer 2: Per-Site & Web App Permissions */}
       <Panel
         title="Site & Web App Permissions"
         icon={Globe}
@@ -391,7 +389,6 @@ export function PermissionsSettings() {
         )}
       </Panel>
 
-      {/* Layer 3: Live Diagnostic Permission Activity Log (OS vs Site attribution!) */}
       <Panel
         title="Recent Permission Activity"
         icon={osBlockedCount > 0 ? ShieldAlert : History}

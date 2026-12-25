@@ -10,7 +10,6 @@ export interface NativeAndroidControl {
   requestPermissions(kind: PermissionKind): Promise<AndroidCapabilities>;
   listActiveNotifications(): Promise<unknown[]>;
   replyToNotification(key: string, text: string): Promise<NativeResult>;
-  listRecentSms(limit: number): Promise<unknown[]>;
   sendSms(address: string, body: string, subscriptionId: number | null): Promise<NativeResult>;
   launchIntent(action: string, uri: string | null, packageName: string | null, extras: Record<string, string | number | boolean>): Promise<NativeResult>;
   getAccessibilityTree(): Promise<{ packageName: string; tree: string } | null>;
@@ -120,11 +119,6 @@ export function createAndroidControl(platform: string, load: () => NativeAndroid
       return items.flatMap((item) => normalizeEvent("onNotificationReceived", item) ?? []);
     },
     async replyToNotification(key, text) { return native?.replyToNotification(key, text) ?? unavailable(); },
-    async listRecentSms(limit = 20) {
-      const bounded = Number.isFinite(limit) ? Math.max(1, Math.min(100, Math.floor(limit))) : 20;
-      const items = await native?.listRecentSms(bounded) ?? [];
-      return items.flatMap((item) => normalizeEvent("onSmsReceived", item) ?? []);
-    },
     async sendSms(address, body, subscriptionId) { return native?.sendSms(address, body, subscriptionId ?? null) ?? unavailable(); },
     async launchIntent(action, uri, packageName, extras = {}) {
       return native?.launchIntent(action, uri ?? null, packageName ?? null, extras) ?? unavailable();

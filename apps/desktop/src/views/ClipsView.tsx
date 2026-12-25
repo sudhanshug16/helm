@@ -39,6 +39,7 @@ import {
   cancelClipRecording,
   getClipPreviewStream,
   getClipRecorderState,
+  recoverableSpools,
   restartClipRecording,
   startClipRecording,
   stopClipRecording,
@@ -97,7 +98,6 @@ export function ClipsView() {
   const [spools, setSpools] = useState<DesktopClipSpool[]>([]);
   const [studioOpen, setStudioOpen] = useState(false);
 
-  // Recorder studio state
   const [recState, setRecState] = useState<ClipRecorderState>(() => getClipRecorderState());
   const [sources, setSources] = useState<DesktopClipSource[]>([]);
   const [ffmpegAvailable, setFfmpegAvailable] = useState(false);
@@ -140,7 +140,7 @@ export function ClipsView() {
     if (clipsBridge) {
       try {
         const list = await clipsBridge.listSpools();
-        setSpools(list.filter((s) => s.status !== "uploaded"));
+        setSpools(recoverableSpools(list));
       } catch { /* ignore */ }
     }
   }, [callSystem, clipsBridge]);
@@ -356,7 +356,6 @@ export function ClipsView() {
 
       <div className="min-h-0 flex-1 overflow-y-auto">
         <div className="mx-auto flex max-w-[1120px] flex-col gap-5 px-5 py-5 md:px-7">
-          {/* Active Recording Live Bar */}
           {isRecording && (
             <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-bad/40 bg-bad-soft/40 px-4 py-3" data-recording-banner>
               <div className="flex items-center gap-3">
@@ -398,7 +397,6 @@ export function ClipsView() {
             </div>
           )}
 
-          {/* New Clip Recorder Studio */}
           {studioOpen && !isRecording && (
             <Panel
               title="Record a New Clip"
@@ -431,7 +429,6 @@ export function ClipsView() {
                       </div>
                     )}
 
-                    {/* Mode + Title */}
                     <div className="flex flex-wrap items-center gap-3">
                       <Segmented
                         label="Capture mode"
@@ -452,7 +449,6 @@ export function ClipsView() {
                       />
                     </div>
 
-                    {/* Screen / Window Source Picker */}
                     {mode !== "camera" && (
                       <div className="flex flex-col gap-2">
                         <div className="flex items-center justify-between">
@@ -496,7 +492,6 @@ export function ClipsView() {
                       </div>
                     )}
 
-                    {/* Audio, Camera & Options Row */}
                     <div className="grid grid-cols-1 gap-3 border-t border-line pt-3 sm:grid-cols-2 lg:grid-cols-4">
                       <label className="flex flex-col gap-1 text-xs">
                         <span className="flex items-center justify-between text-fg-2">
@@ -606,7 +601,6 @@ export function ClipsView() {
             </Panel>
           )}
 
-          {/* Crash-Recovery Local Spools */}
           {spools.length > 0 && (
             <Panel title="Recoverable Local Recordings" icon={AlertTriangle}>
               <div className="divide-y divide-line">
@@ -654,7 +648,6 @@ export function ClipsView() {
             </Panel>
           )}
 
-          {/* Clips Library */}
           {loading ? (
             <div className="flex items-center justify-center py-16 text-sm text-fg-3"><Spinner /> Loading clips…</div>
           ) : clips.length === 0 ? (
@@ -948,7 +941,6 @@ function ClipDetailView({
       </div>
 
       <div className="grid min-h-0 flex-1 grid-cols-1 gap-4 overflow-y-auto p-5 lg:grid-cols-3">
-        {/* Left 2 cols: Player + Trim Editor */}
         <div className="flex flex-col gap-4 lg:col-span-2">
           <ClipHubShareBar clip={clip} hubConnected={hubConnected} onUpdated={onUpdated} />
           <div className="overflow-hidden rounded-xl border border-line bg-black shadow-lg">
@@ -1066,7 +1058,6 @@ function ClipDetailView({
           )}
         </div>
 
-        {/* Right col: Transcript & Summary */}
         <Panel
           title={rightTab === "transcript" ? "Transcript" : "Summary & Actions"}
           icon={rightTab === "transcript" ? FileText : Sparkles}

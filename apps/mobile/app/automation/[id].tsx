@@ -12,6 +12,7 @@ import { MarkdownText } from "../../src/components/MarkdownText";
 import {
   BackHeader, Banner, Button, Chip, EmptyState, Feedback, ModalSheet, Panel, SectionHeader, StatusDot, monoFont, useUi, type ButtonTone, type Tone,
 } from "../../src/components/ui";
+import { parseDate } from "../../src/lib/dates";
 import { copyText } from "../../src/lib/clipboard";
 import { errorText, useHelm } from "../../src/lib/helm";
 import { useThemeColors } from "../../src/lib/theme";
@@ -68,14 +69,12 @@ function formatWhen(iso?: string | null) {
 function cell(value: unknown, kind?: string): string {
   if (value === undefined || value === null || value === "") return "—";
   if (kind === "date") {
-    const date = typeof value === "string" || typeof value === "number" ? new Date(value) : undefined;
+    const date = typeof value === "string" || typeof value === "number" ? parseDate(value) : undefined;
     if (date && !Number.isNaN(date.getTime())) return date.toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
   }
   if (kind === "number" && typeof value === "number") return value.toLocaleString();
   if (typeof value === "boolean") return value ? "Yes" : "No";
-  if (typeof value === "object") {
-    try { return JSON.stringify(value).slice(0, 300); } catch { return "—"; }
-  }
+  if (typeof value === "object") return JSON.stringify(value).slice(0, 300);
   return String(value);
 }
 
@@ -381,10 +380,7 @@ function RunCard({ run }: { run: AutomationRunRecord }) {
   const c = useThemeColors();
   const [open, setOpen] = useState(false);
   const warnings = run.telemetry.nPlusOneWarnings;
-  let output = "";
-  if (run.resultJson !== undefined) {
-    try { output = JSON.stringify(run.resultJson, null, 2) ?? ""; } catch { output = String(run.resultJson); }
-  }
+  const output = run.resultJson === undefined ? "" : JSON.stringify(run.resultJson, null, 2);
   return (
     <View style={[s.panel, { padding: 12, gap: 8 }]}>
       <Pressable accessibilityRole="button" accessibilityState={{ expanded: open }} onPress={() => setOpen((value) => !value)} style={{ gap: 6 }}>

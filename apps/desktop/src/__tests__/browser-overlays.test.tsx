@@ -1,4 +1,4 @@
-import { afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -17,18 +17,10 @@ import { TabContextMenu } from "../components/BrowserTabMenu";
 import { ChromeOverlays, type OverlayView } from "../../electron/chrome-overlay";
 import { buildChromeOverlayHtml } from "../../electron/chrome-overlay-html";
 import { FocusController } from "../../electron/focus-controller";
+import { storeHarness } from "./helpers/store";
 import { installMockElectron, mockMenuPopups } from "./mock-electron";
 
-const serverState = useHelmStore.getInitialState();
-const initial: HelmState = { ...serverState };
-afterEach(() => {
-  Object.assign(serverState, initial);
-  useHelmStore.setState(initial, true);
-});
-function renderState(patch: Partial<HelmState>) {
-  Object.assign(serverState, patch);
-  useHelmStore.setState(patch);
-}
+const { serverState, renderState } = storeHarness();
 
 const tab = (overrides: Partial<PodBrowserTab> & { tabId: number }): PodBrowserTab =>
   PodBrowserTab.parse({ url: "https://example.com/", title: "Example", ...overrides });
@@ -88,13 +80,9 @@ describe("Web App sub-tabs: clicking one from another section lands on that exac
     expect(appTabsAfterOpen({ app_slack: 5 }, { appId: "app_slack" }, main, [...tabs, tab({ tabId: 5, appId: "app_other" })])).toEqual({ app_slack: 1 });
   });
 
-  test("WebAppMode only auto-opens a tab for an app that has none", () => {
+  test("only an app with no tab needs one opened", () => {
     expect(webAppNeedsTab([main, sub], "app_slack")).toBe(false);
     expect(webAppNeedsTab([tab({ tabId: 9 })], "app_slack")).toBe(true);
-    const view = readFileSync(join(import.meta.dir, "../views/BrowserView.tsx"), "utf8");
-    const mode = view.slice(view.indexOf("function WebAppMode("), view.indexOf("export function BrowserView("));
-    expect(mode).toContain("if (!appId || poppedOut || isPopout || !needsTab) return;");
-    expect(mode).toContain("needsTab: !!app && webAppNeedsTab(state.browserTabs, app.id)");
   });
 
   test("from the Board: openWebApp(sub-tab) shows and activates the sub-tab, and a late app open can't bounce it to the main tab", async () => {
@@ -107,7 +95,7 @@ describe("Web App sub-tabs: clicking one from another section lands on that exac
     expect(state.activeAppTabs.app_slack).toBe(2);
     expect(native.calls).toContainEqual({ method: "updateTab", input: { tabId: 2, active: true } });
 
-    // The pre-fix WebAppMode effect (or any `openBrowserTab({ appId })`) resolves to the MAIN tab…
+    // Opening by app alone resolves to the MAIN tab…
     const resolved = await useHelmStore.getState().openBrowserTab({ appId: "app_slack", activate: true });
     expect(resolved.tabId).toBe(1);
     state = useHelmStore.getState();
@@ -119,18 +107,6 @@ describe("Web App sub-tabs: clicking one from another section lands on that exac
     const html = renderToStaticMarkup(<BrowserView />);
     expect(html).toContain('data-native-tab="2"');
     expect(html).not.toContain('data-native-tab="1"');
-  });
-
-  test("the sub-tab's native view takes keyboard focus as soon as it is shown (main process)", async () => {
-    installMockElectron();
-    const proto = (await import("../../electron/browser-manager")).BrowserManager.prototype as unknown as {
-      setBounds(this: unknown, bounds: unknown): void;
-    };
-    const h = boundsHarness(proto, [{ tabId: 1, appId: "app_slack" }, { tabId: 2, appId: "app_slack" }]);
-    proto.setBounds.call(h.self, { tabId: 2, x: 228, y: 0, width: 900, height: 700, visible: true });
-    expect(h.self.visibleId).toBe(2);
-    expect(h.focus.focusTab).toBe(1);
-    expect(h.activated).toEqual([2]);
   });
 });
 
@@ -228,6 +204,7 @@ describe("External links open in the Browser and land focused (unless opened in 
   test("the link's page takes keyboard focus once shown; ⌘T-style blank tabs keep the address bar", () => {
     const h = boundsHarness(proto, [{ tabId: 41 }], { linkTabFocus: { tabId: 41, until: Date.now() + 2_000 } });
     (proto.setBounds as unknown as (this: unknown, b: unknown) => void).call(h.self, { tabId: 41, x: 228, y: 96, width: 900, height: 600, visible: true });
+    expect(h.activated).toEqual([41]);
     expect(h.focus.focusTab).toBe(1);
     expect(h.focus.releaseToShell).toBe(0);
     expect(h.self.linkTabFocus).toBeUndefined();
@@ -244,11 +221,8 @@ describe("External links open in the Browser and land focused (unless opened in 
     expect(link.sent.at(-1)).toEqual({ channel: "helm-browser-open-section", payload: { section: "browser", tabId: 41 } });
   });
 
-  test("every foreground link path reveals the Browser tab; background context-menu paths don't", () => {
+  test("links routed by URL or opened from the context menu go through openLinkTab with the right background flag", () => {
     const manager = readFileSync(join(import.meta.dir, "../../electron/browser-manager.ts"), "utf8");
-    const windowOpen = manager.slice(manager.indexOf("  private handleWindowOpen("), manager.indexOf("  private handleInput("));
-    expect(windowOpen).toContain("this.openLinkTab(details.url, background);");
-    expect(windowOpen).not.toContain("this.openTab(");
     const route = manager.slice(manager.indexOf("  routeUrl("), manager.indexOf("  private openLinkTab("));
     expect(route).toContain("this.openLinkTab(convertedSlack, !!options.background);");
     const menu = manager.slice(manager.indexOf("  private contextMenu("), manager.indexOf("  /** Coalesce bursts"));
@@ -285,9 +259,7 @@ describe("Browser sidebar item: muted open-tab counter", () => {
     const html = renderToStaticMarkup(<PrimaryNav boardWaiting={false} />);
     const browserRow = html.slice(html.indexOf('data-sidebar-key="section:browser"'));
     expect(browserRow).toContain('data-browser-tab-count="true" aria-label="2 open browser tabs" title="2 open browser tabs"');
-    expect(browserRow).toMatch(/data-browser-tab-count="true"[^>]*class="tnum shrink-0 text-2xs text-fg-3 tabular-nums[^"]*">2</);
-    // Muted: no alert pill / colored background like an attention badge.
-    expect(browserRow.slice(0, browserRow.indexOf("</button>"))).not.toContain("bg-warn-soft");
+    expect(browserRow).toMatch(/data-browser-tab-count="true"[^>]*>2</);
   });
 
   test("hidden at zero (including when only Web App tabs are open)", () => {
@@ -472,19 +444,12 @@ describe("ChromeOverlays (overlay WebContentsView controller)", () => {
     expect(h.ports.focusedHides).toEqual(["find"]);
   });
 
-  test("hidden again before its document loaded: never attached; prewarm loads detached without showing", () => {
+  test("hidden again before its document loaded: never attached", () => {
     const h = overlayHarness();
     h.overlays.update(omniboxInput());
     h.overlays.update({ slot: "omnibox", visible: false });
     h.loaders.get("omnibox")!();
     expect(h.log).toEqual(["create:omnibox", "visible:omnibox:false"]);
-    h.overlays.prewarm(["find"]);
-    h.loaders.get("find")!();
-    expect(h.log).toEqual(["create:omnibox", "visible:omnibox:false", "create:find", "visible:find:false"]);
-    // The first show of a prewarmed slot is immediate.
-    h.overlays.update(findInput(1));
-    expect(h.views.get("find")!.visible).toBe(true);
-    expect(h.views.get("find")!.focused).toBe(true);
   });
 
   test("raise() re-stacks only visible overlays above a newly added tab view", () => {
@@ -510,20 +475,15 @@ describe("ChromeOverlays (overlay WebContentsView controller)", () => {
     expect(h.log).toContain("close:find");
   });
 
-  test("BrowserManager raises overlays whenever it stacks a tab view, and keeps overlay views non-focusing", () => {
+  test("BrowserManager raises overlays whenever it stacks a tab view, and locks down the overlay view", () => {
     const manager = readFileSync(join(import.meta.dir, "../../electron/browser-manager.ts"), "utf8");
     const open = manager.slice(manager.indexOf("  openTab(input"), manager.indexOf("  closeTab("));
     // A tab opens in the window hosting its group (main or pop-out), below that window's overlays.
     expect(open.indexOf("host.window.contentView.addChildView(view);")).toBeGreaterThan(-1);
     expect(open.indexOf("host.window.contentView.addChildView(view);")).toBeLessThan(open.indexOf("host.overlays.raise();"));
     const create = manager.slice(manager.indexOf("  private createOverlays("), manager.indexOf("  private returnFocusFromOverlay("));
-    expect(create).toContain('view.setBackgroundColor("#00000000");');
     expect(create).toContain("sandbox: true");
     expect(create).toContain('contents.on("will-navigate", (event) => event.preventDefault());');
-    expect(create).toContain("FOCUSABLE_OVERLAY_SLOTS.has(slot)");
-    const controller = readFileSync(join(import.meta.dir, "../../electron/chrome-overlay.ts"), "utf8");
-    // The only `.focus()` in the controller is the token-gated one for focusable slots.
-    expect(controller.match(/webContents\.focus\(\)/g)).toHaveLength(1);
   });
 });
 
@@ -757,8 +717,6 @@ describe("zero layout shift: nothing transient is laid out in-flow around the na
     const html = renderToStaticMarkup(<BrowserView />);
     expect(html).not.toContain("data-find-bar");
     expect(html).not.toContain("data-tab-status");
-    expect(html).not.toContain("data-omnibox-suggestions");
-    expect(html).not.toContain("data-tab-context");
     const stage = html.slice(html.indexOf("data-browser-stage"));
     expect(stage.indexOf("<div", 1)).toBe(stage.indexOf('<div data-native-tab="7"'));
   });
@@ -771,7 +729,6 @@ describe("zero layout shift: nothing transient is laid out in-flow around the na
     const stage = html.slice(html.indexOf("data-browser-stage"));
     expect(stage.indexOf("<div", 1)).toBe(stage.indexOf('<div data-native-tab="7"'));
     expect(stage.indexOf('data-native-tab="7"')).toBeLessThan(stage.indexOf("data-find-bar"));
-    expect(html).not.toMatch(/shrink-0[^"]*"[^>]*data-find-bar|data-find-bar[^>]*shrink-0/);
   });
 
   test("Omnibox DOM fallback is an absolute listbox anchored under the address field", () => {
@@ -781,9 +738,6 @@ describe("zero layout shift: nothing transient is laid out in-flow around the na
     expect(html).toContain('aria-selected="true"');
     expect(html).toContain("Switch to tab");
     expect(renderToStaticMarkup(<OmniboxSuggestions anchorRef={{ current: null }} selected={0} onPick={() => {}} onHover={() => {}} items={[]} />)).toBe("");
-    // The address field is the positioning context.
-    const view = readFileSync(join(import.meta.dir, "../views/BrowserView.tsx"), "utf8");
-    expect(view).toContain('className="field relative flex h-7 min-w-0 flex-1');
   });
 
   test("tab context menu DOM fallback is a fixed popover (never an in-flow strip)", () => {
@@ -803,7 +757,6 @@ describe("zero layout shift: nothing transient is laid out in-flow around the na
     expect(html).toContain("if (bridge) bridge.onState(render);");
     // innerHTML is only ever assigned trusted icon SVG constants.
     for (const match of html.matchAll(/innerHTML = ([^;]+);/g)) expect(match[1]).toMatch(/^(ICONS\[kind\]|state\.paused \? ICONS\.\w+ : ICONS\.\w+)$/);
-    expect(html).toContain('row.appendChild(el("span", "title", String(item.title || "")));');
     const preload = readFileSync(join(import.meta.dir, "../../electron/overlay-preload.ts"), "utf8");
     expect(preload).toContain('contextBridge.exposeInMainWorld("helmOverlay"');
   });

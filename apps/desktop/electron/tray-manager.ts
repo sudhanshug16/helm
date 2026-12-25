@@ -13,7 +13,7 @@ import { Menu, Tray, nativeImage, type NativeImage } from "electron";
 import type { WebApp } from "@helm/protocol";
 import { formatBadgeCount, type WebAppBadge } from "../src/lib/web-app-routing";
 import { isIconUrl } from "../src/lib/notification-icons";
-import { AppIconCache } from "./app-icons";
+import type { AppIconCache } from "./app-icons";
 
 export interface TrayManagerHost {
   focusApp(appId: string): void;
@@ -22,8 +22,6 @@ export interface TrayManagerHost {
   reloadApp(appId: string): void;
   disableTray(appId: string): void;
   isPoppedOut(appId: string): boolean;
-  /** Optional session-aware fetch (carries Web App cookies so authenticated favicons load). */
-  fetchUrl?: (url: string, signal: AbortSignal) => Promise<Response>;
   /** Start Point & Ask ("Point & Ask…" menu item; omitted = no item). */
   pointAsk?: () => void;
 }
@@ -150,12 +148,8 @@ export class TrayManager {
   private readonly favicons = new Map<string, string>();
   private disposed = false;
 
-  private readonly icons: AppIconCache;
-
-  /** `icons` is the shared Web App icon cache (also used for notification icons); one is created if omitted. */
-  constructor(private readonly host: TrayManagerHost, icons?: AppIconCache) {
-    this.icons = icons ?? new AppIconCache({ fetchUrl: host.fetchUrl });
-  }
+  /** `icons` is the shared Web App icon cache (also used for notification icons). */
+  constructor(private readonly host: TrayManagerHost, private readonly icons: AppIconCache) {}
 
   /** Reconcile active OS tray icons against the user's configured Web Apps. */
   syncApps(apps: readonly WebApp[]): void {

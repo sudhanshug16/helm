@@ -15,13 +15,10 @@ import { BrowserWindow, screen } from "electron";
 import { preventPanelActivation } from "./mac-panel";
 import { buildBannerHtml, type BannerNotificationOptions } from "./notification-banner-html";
 
-export type { BannerNotificationOptions } from "./notification-banner-html";
-
 interface ActiveBanner {
   id: string;
   win: BrowserWindow;
   timer: ReturnType<typeof setTimeout>;
-  onClick?: () => void;
 }
 
 const BANNER_WIDTH = 348;
@@ -104,8 +101,8 @@ export class NotificationBannerManager {
       }
     });
 
-    const timer = setTimeout(() => this.dismiss(id), opts.durationMs ?? DEFAULT_DURATION_MS);
-    this.active.push({ id, win, timer, onClick: opts.onClick });
+    const timer = setTimeout(() => this.dismiss(id), DEFAULT_DURATION_MS);
+    this.active.push({ id, win, timer });
 
     win.once("ready-to-show", () => {
       if (this.disposed || win.isDestroyed()) return;

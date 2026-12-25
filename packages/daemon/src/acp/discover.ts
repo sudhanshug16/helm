@@ -24,7 +24,6 @@ export interface DiscoverOptions {
   env: Env;
   /** Probe `--version` on installed binaries (default true). */
   probeVersions?: boolean;
-  versionTimeoutMs?: number;
 }
 
 /** Run `<bin> --version` with a hard timeout; returns the first version-looking token. */
@@ -61,7 +60,7 @@ export async function discoverAcpAgents(opts: DiscoverOptions): Promise<AcpAgent
       const native = NATIVE_HARNESSES[preset];
       const nativeFound = native && findExecutable(native.command, env);
       if (native && nativeFound) {
-        const version = opts.probeVersions === false ? undefined : await probeVersion(nativeFound.path, env, opts.versionTimeoutMs);
+        const version = opts.probeVersions === false ? undefined : await probeVersion(nativeFound.path, env);
         return {
           preset,
           label: spec.label,
@@ -77,7 +76,7 @@ export async function discoverAcpAgents(opts: DiscoverOptions): Promise<AcpAgent
       }
       const found = findExecutable(spec.command, env);
       if (found) {
-        const version = opts.probeVersions === false ? undefined : await probeVersion(found.path, env, opts.versionTimeoutMs);
+        const version = opts.probeVersions === false ? undefined : await probeVersion(found.path, env);
         return {
           preset,
           label: spec.label,

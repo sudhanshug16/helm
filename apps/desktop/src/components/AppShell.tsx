@@ -520,7 +520,7 @@ export function AppShell() {
   try { quietActive = isQuietTime(quiet, clock); } catch { /* The Quiet Time settings can correct an invalid timezone. */ }
 
   useEffect(() => { void start(); return stop; }, [start, stop]);
-  // Unified navigation history for agents (helm_user_activity) + Talk to Agent view context.
+  // Unified navigation history for agents (helm_user_activity).
   useEffect(() => startActivityTracking(), []);
   // Mesh Open Tabs: this window's open Browser / Web App tab URLs (main window only; AppShell never renders in a pop-out).
   useEffect(() => startMeshTabsPublishing(useHelmStore), []);
@@ -671,8 +671,8 @@ export function AppShell() {
     if (!dictation || mode !== "live") return;
     // Register Ask after Dictate & Paste so conflicting shortcuts are detected.
     void syncDictationShortcut().finally(() => { void syncPointAsk(); });
-    const unsubToggle = dictation.onToggle(({ appName, action, mode: voiceMode, view }) => {
-      void handleDictationHotkey(action, { appName, mode: voiceMode, ...(view && { osContext: view }) });
+    const unsubToggle = dictation.onToggle(({ appName, action }) => {
+      void handleDictationHotkey(action, { appName });
     });
     const unsubCancel = dictation.onCancel(() => {
       void cancelDictation();

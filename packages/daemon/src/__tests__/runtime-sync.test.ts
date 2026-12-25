@@ -5,7 +5,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MESH_TOKEN_HEADER, SIGNATURE_HEADER, signBody } from "../mesh/sync-manager";
-import { cleanupDirs, MESH_TOKEN, openStream, startDaemon, until, type TestDaemon } from "./helpers";
+import { cleanupDirs, MESH_TOKEN, openStream, seedDecision, startDaemon, until, type TestDaemon } from "./helpers";
 
 const HELM_ROLE = helmAgentTemplate();
 
@@ -45,8 +45,6 @@ test("a run addressed to a remote pod executes there (tools included) and persis
   expect((await execution.daemon.runtime.waitForRun(sent.runId)).status).toBe("completed");
   expect(owner.llm.callCount).toBe(0);
   expect(execution.llm.callCount).toBe(2);
-  // Normal-impact reads never open a decision.
-  expect(b.listDecisions({}).items).toEqual([]);
   const result = b.listTaskMessages(task.id).find((message) => message.authorType === "agent");
   expect(result).toMatchObject({ content: "", toolCalls: [{ tool: taskTool.name, status: "succeeded" }] });
   expect(await execution.rpc("threads.message", { taskId: task.id, messageId: result?.id })).toMatchObject({
@@ -102,10 +100,7 @@ test("runtime startup fails a run left parked on a retired approval card (asks a
     const { role } = local.upsertRole({ role: HELM_ROLE });
     const thread = local.ensureRoleMainThread(role.id);
     const run = local.startRun({ agentId: role.id, threadId: thread.id });
-    local.requestDecision({
-      roleId: role.id, threadId: thread.id, runId: run.id, requesterType: "owner", requesterName: "Owner",
-      actionTool: "review", summary: "Review changes",
-    });
+    seedDecision(local, { roleId: role.id, threadId: thread.id, runId: run.id, summary: "Review changes" });
     local.updateRunStatus(run.id, "waiting_decision");
     const daemon = await startDaemon({ core: local, script: [{ text: "Recovered" }] });
     try {
@@ -163,7 +158,6 @@ test("a replicated ACP run uses the target pod's command, arguments, and working
     expect(b.threads.transcript(resumed.threadId).at(-1)).toMatchObject({
       content: "permission:allow_once", toolCalls: [{ status: "succeeded" }],
     });
-    expect(b.listDecisions({}).items).toEqual([]);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

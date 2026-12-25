@@ -228,7 +228,6 @@ export type StudioListQuery = z.infer<typeof StudioListQuerySchema>;
 export type StudioLookupQuery = z.infer<typeof StudioLookupQuerySchema>;
 export type StudioAggregateQuery = z.infer<typeof StudioAggregateQuerySchema>;
 export type StudioGetQuery = z.infer<typeof StudioGetQuerySchema>;
-export type StudioQueryKind = StudioQuery["kind"];
 
 /** Filters of a query (`get` has none). */
 export const studioQueryFilters = (q: StudioQuery): StudioQueryFilter[] => (q.kind === "get" ? [] : (q.filters ?? []));

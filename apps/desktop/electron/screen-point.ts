@@ -4,8 +4,9 @@
  *
  * Flow:
  * 1. A global hotkey (default `Alt+Shift+Space`), the Command Palette or a tray menu calls
- *    {@link ScreenPointManager.start}: a transparent, content-protected overlay window covers the
- *    display under the cursor (a non-activating panel on macOS, so the app you were in stays active).
+ *    {@link ScreenPointManager.start}, which opens the popover. Pointing from there covers the display
+ *    under the cursor with a transparent, content-protected overlay window (a non-activating panel on
+ *    macOS, so the app you were in stays active).
  * 2. Hovering hit-tests what is under the cursor:
  *    - macOS: the on-demand `helm-screen-point` Accessibility helper (`screen-point-helper.ts`),
  *      which also reports when the topmost window is Helm's own;
@@ -263,11 +264,6 @@ export class ScreenPointManager {
 
   private get isMac(): boolean {
     return this.platform === "darwin";
-  }
-
-  /** Whether a pointing overlay or popover is open (for tests / diagnostics). */
-  get active(): boolean {
-    return Boolean(this.session);
   }
 
   /* ------------------------------ hotkey -------------------------------- */
@@ -967,7 +963,7 @@ export class ScreenPointManager {
     this.disposed = true;
     this.closeSession("dispose");
     this.unregisterHotkey();
-    this.helper.dispose();
+    this.helper.stop();
   }
 }
 

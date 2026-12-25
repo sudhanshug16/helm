@@ -220,10 +220,6 @@ export class UserActivityRepository {
     return rows.map(rowToEntry);
   }
 
-  count(): number {
-    return this.ctx.db.get<{ n: number }>("SELECT COUNT(*) AS n FROM user_activity")?.n ?? 0;
-  }
-
   /** The owner's latest view snapshot, if any was reported (URL already sanitized). */
   current(): UserViewContext | undefined {
     const raw = getLocalMeta(this.ctx, CURRENT_META);

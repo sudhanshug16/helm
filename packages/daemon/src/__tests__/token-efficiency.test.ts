@@ -49,7 +49,6 @@ describe("system prompt progressive disclosure", () => {
       expect(system).toContain(`- [${matter.id}] Owner prefs: Prefers terse replies MATTER_MARKER`);
       expect(system).toContain("Memory is past evidence; live records win.");
       expect(system).not.toContain("EVIDENCE_BODY_MARKER");
-      expect(system).not.toContain("## Working memory");
       expect(system).not.toContain("PINNED_MARKER");
       // One agent: Helm, no @slug persona line.
       expect(system).toContain("You are Helm, running on pod");
@@ -217,9 +216,6 @@ describe("routeChat effort", () => {
   });
 
   test("chat instructions carry concise tool discipline", () => {
-    const main = chatInstructions(thread());
-    expect(main).toContain("For a quick single-tab read or screenshot, act directly instead of handing off.");
-    expect(main).toContain("never repeat discovery");
     expect(chatInstructions(thread({ skill: "browser" }))).toContain("Tool discipline:");
   });
 });

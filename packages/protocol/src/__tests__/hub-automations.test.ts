@@ -10,7 +10,6 @@ import {
   IssueReportInputSchema,
   IssueReportSchema,
   AutomationManifestSchema,
-  AutomationMcpResponseMetaSchema,
   AutomationRunRecordSchema,
   AutomationSourceSchema,
   AutomationTriggerSchema,
@@ -186,7 +185,6 @@ describe("Automation contracts", () => {
     });
     expect(run.telemetry.callsByTool).toEqual({});
     expect(() => AutomationRunRecordSchema.parse({ ...run, logs: [{ ts: "a", level: "trace", message: "x" }] })).toThrow();
-    expect(AutomationMcpResponseMetaSchema.parse({ sqlCount: 40, nPlusOne: { count: 39, message: "per-row" } }).sqlCount).toBe(40);
   });
 
   test("UI Kit spec validates every block type", () => {

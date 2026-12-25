@@ -5,6 +5,7 @@ const DEFAULT_RELEASE_VERSION = "0.1.0";
 const SEMVER = /^(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z][0-9A-Za-z.-]*)?$/;
 
 // Kept inline so @expo/config's single-file Node CJS loader works on Node 20+ without sibling .ts require().
+// Android only installs an APK over the previous one when versionCode grew, so it is major * 10_000_000 + minor * 10_000 + patch.
 function resolveReleaseVersion(raw: string | undefined): { version: string; versionCode: number } {
   const version = raw?.trim() ? raw.trim().replace(/^v/, "") : DEFAULT_RELEASE_VERSION;
   const match = SEMVER.exec(version);

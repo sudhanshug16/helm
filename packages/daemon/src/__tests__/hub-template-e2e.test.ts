@@ -6,7 +6,7 @@ import type { HubMasterTemplateInput, HubTemplateChecklistItem } from "@helm/pro
 // A real Helm Hub, imported by path so the daemon keeps no package dependency on @helm/hub.
 import { createHubServer, type HubServer } from "../../../hub/src/server";
 import { TEMPLATE_FACT_ENTITY } from "../hub/template";
-import { cleanupDirs, startDaemon, type TestDaemon } from "./helpers";
+import { cleanupDirs, startDaemon, until, type TestDaemon } from "./helpers";
 
 const dirs: string[] = [];
 afterAll(() => {
@@ -69,16 +69,6 @@ async function hubCall(hub: HubServer, method: string, path: string, key: string
     ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
   });
   return { status: res.status, json: (await res.json().catch(() => ({}))) as any };
-}
-
-async function until<T>(fn: () => T | undefined | false, timeoutMs = 3000): Promise<T> {
-  const deadline = Date.now() + timeoutMs;
-  for (;;) {
-    const v = fn();
-    if (v) return v;
-    if (Date.now() > deadline) throw new Error("timed out waiting for condition");
-    await Bun.sleep(20);
-  }
 }
 
 const byId = (items: HubTemplateChecklistItem[], id: string) => items.find((i) => i.id === id);

@@ -14,20 +14,32 @@ import {
   studioAskPage,
   type StudioActionAvailability,
   type StudioAppSummary,
+  type StudioComponent,
   type StudioConnectionMetadata,
   type StudioHistoryEntry,
   type StudioLiveActionResult,
   type StudioLivePageResult,
   type StudioAskTurn,
   type StudioOp,
+  type StudioQuery,
   type StudioQueryResult,
   type StudioRow,
   type StudioToolCall,
   validateApp,
 } from "@helm/protocol";
 import type { StudioApi } from "../../views/studio/api";
-import { rebindOps, samplePageRun } from "../../views/studio/model";
-import { STUDIO_SAMPLE_CONNECTION, usesSampleConnection } from "../../views/studio/starters";
+import { samplePageRun } from "../../views/studio/model";
+import { STUDIO_SAMPLE_CONNECTION, studioConnections } from "../../views/studio/starters";
+
+/** What helmd's publish does to sample queries: the same doc on `to`, as ops. */
+function rebindOps(doc: AppDoc, to: string, from: string): StudioOp[] {
+  const ops: StudioOp[] = [];
+  for (const [queryId, q] of Object.entries(doc.queries) as [QueryId, StudioQuery][]) if (q.connection === from) ops.push({ op: "upsertQuery", queryId, query: { ...q, connection: to } });
+  for (const [componentId, c] of Object.entries(doc.components) as [ComponentId, StudioComponent][]) {
+    if (c.type === "table" && c.batchAction?.connection === from) ops.push({ op: "updateComponent", componentId, component: { ...c, batchAction: { ...c.batchAction, connection: to } } });
+  }
+  return ops;
+}
 
 /**
  * Test-only, in-memory stand-in for helmd's `studio.*` methods, typed as `StudioApi`. Drafts, history,
@@ -198,7 +210,7 @@ export function fakeStudio(opts: FakeStudioOptions = {}) {
       const s = must(appId);
       if (revision !== s.draft.revision) return { ok: false, reason: "stale_revision", message: "Draft moved on.", currentRevision: s.draft.revision };
       const [candidate] = metadataList();
-      if (usesSampleConnection(s.draft) && candidate && metadataList().length === 1) {
+      if (studioConnections(s.draft).includes(STUDIO_SAMPLE_CONNECTION) && candidate && metadataList().length === 1) {
         const bound = applyStudioEdit(s.draft, { baseRevision: revision, ops: rebindOps(s.draft, candidate.connection, STUDIO_SAMPLE_CONNECTION) }, { metadata: [candidate] });
         if (bound.ok && bound.validation.publishable) {
           s.draft = bound.doc;
@@ -309,6 +321,5 @@ export function fakeStudio(opts: FakeStudioOptions = {}) {
     seed,
     store,
     methods: () => calls.map((c) => c.method),
-    setNow: (ms: number) => { clock = ms; },
   };
 }

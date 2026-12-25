@@ -1,9 +1,9 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { DEFAULT_FLAGSHIP_MODEL, type ModelConfig } from "@helm/protocol";
-import { cronMatches, nextCronRun, parseCron } from "../events/connectors/cron";
+import { cronMatches, parseCron } from "../events/connectors/cron";
 import { estimateCostUsd, LlmRouter, lookupPrice } from "../llm/router";
 import { SecretStore } from "../secrets";
-import { cliPolicyName, CliRunner } from "../tools/cli-runner";
+import { CliRunner } from "../tools/cli-runner";
 import { McpClientManager } from "../tools/mcp-client";
 import { hmacSha256Hex } from "../util/crypto";
 import { cleanupDirs, startDaemon, until } from "./helpers";
@@ -205,7 +205,6 @@ describe("cron", () => {
     expect(cronMatches("0 0 1 * 0", at("2026-12-06T00:00:00Z"))).toBe(true); // Sunday, not the 1st
     expect(cronMatches("@daily", at("2026-12-07T00:00:00Z"))).toBe(true);
     expect(cronMatches("0 9 * * *", at("2026-12-07T14:00:00Z"), "America/New_York")).toBe(true);
-    expect(nextCronRun("30 8 * * *", at("2026-12-07T09:00:00Z"))?.toISOString()).toBe("2026-12-08T08:30:00.000Z");
     expect(() => parseCron("61 * * * *")).toThrow();
     expect(() => parseCron("* * *")).toThrow();
   });
@@ -232,7 +231,6 @@ describe("MCP client + CLI discovery", () => {
   test("registers an HTTP MCP server (another helmd), discovers and calls its tools", async () => {
     const remote = await startDaemon();
     try {
-      remote.daemon.secrets.set("unused", "x");
       const mgr = new McpClientManager(new SecretStore(undefined, {}));
       mgr.register({ id: "remote-helm", transport: "http", url: `${remote.url}/mcp` });
       expect(() => mgr.register({ id: "bad", transport: "http", url: `${remote.url}/mcp`, headers: { Authorization: "Bearer raw" } })).toThrow("reference");
@@ -266,7 +264,7 @@ describe("MCP client + CLI discovery", () => {
     mgr.close();
   });
 
-  test("CLI discovery and argv-only execution; policy names classify risk", async () => {
+  test("CLI discovery and argv-only execution", async () => {
     const cli = new CliRunner();
     const found = cli.discover().map((c) => c.name);
     expect(found).toContain("bun");
@@ -274,9 +272,6 @@ describe("MCP client + CLI discovery", () => {
     expect(r.exitCode).toBe(0);
     expect(r.stdout.trim()).toMatch(/^\d+\.\d+/);
     await expect(cli.run({ cli: "definitely-not-a-cli" })).rejects.toThrow("not installed on this pod");
-    expect(cliPolicyName("gh", ["pr", "merge", "12", "--squash"])).toBe("shell.gh.pr.merge");
-    expect(cliPolicyName("git", ["commit", "-m", "x y"])).toBe("shell.git.commit");
-    expect(cliPolicyName("kubectl", ["get", "pods"])).toBe("shell.kubectl.get.pods");
   });
 });
 
@@ -350,6 +345,6 @@ describe("anchor failover", () => {
 
 describe("Slack signature helper", () => {
   test("hmac matches Slack's documented v0 scheme", () => {
-    expect(hmacSha256Hex("8f742231b10e8888abcd99yyyzzz85a5", "v0:1531420618:token=xyz")).toMatch(/^[0-9a-f]{64}$/);
+    expect(hmacSha256Hex("8f742231b10e8888abcd99yyyzzz85a5", "v0:1531420618:token=xyz")).toBe("7d1e505747e16b2e9a5cb99318cbd784d12290a7129487637e0b023164e4aafb");
   });
 });

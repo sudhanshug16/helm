@@ -15,7 +15,7 @@ import { AcpProcess, acp } from "../acp/client";
 import { discoverAcpAgents } from "../acp/discover";
 import { resolveAcpLaunch } from "../acp/presets";
 import { MCP_STDIO_PROXY_COMMAND, isCompiledBinary, mcpStdioProxyLaunch } from "../acp/proxy-launch";
-import { isHelmMcpCall, riskFor, targetOf } from "../acp/runner";
+import { isHelmMcpCall } from "../acp/runner";
 import { buildChildPath, childEnv } from "../util/child-path";
 import { cleanupDirs, OWNER_TOKEN, openStream, startDaemon, until, type TestDaemon } from "./helpers";
 
@@ -167,16 +167,6 @@ describe("ACP protocol + launch", () => {
       proc.kill();
       await proc.exited;
     }
-  });
-
-  test("risk + target mapping for permission requests", () => {
-    expect(targetOf([{ path: "/repo/a.ts" }], { command: "x" }, "t")).toBe("/repo/a.ts");
-    expect(targetOf(undefined, { command: ["git", "push"] }, "t")).toBe("git push");
-    expect(targetOf(undefined, undefined, "Edit file")).toBe("Edit file");
-    expect(riskFor("read", "/repo/a.ts", undefined)).toBe("read");
-    expect(riskFor("execute", "npm test", undefined)).toBe("low_write");
-    expect(riskFor("read", "/home/me/.ssh/id_rsa", undefined)).toBe("payments_auth_secrets");
-    expect(riskFor("edit", "/repo/.env", undefined)).toBe("payments_auth_secrets");
   });
 
   test("raw client speaks NDJSON JSON-RPC 2.0 to a real agent process", async () => {

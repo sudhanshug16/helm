@@ -120,7 +120,6 @@ export function BrowserCanvas({ tabId }: { tabId: number }) {
     ws.onmessage = (event: MessageEvent) => {
       if (disposed) return;
       if (event.data instanceof Blob) { void draw(event.data); return; }
-      if (event.data instanceof ArrayBuffer) { void draw(new Blob([event.data], { type: "image/jpeg" })); return; }
       if (typeof event.data !== "string") return;
       let parsed: unknown;
       try { parsed = JSON.parse(event.data); } catch { return; }

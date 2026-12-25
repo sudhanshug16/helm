@@ -136,11 +136,6 @@ export function clampOverlayBounds(rect: OverlayRect, window?: { width: number; 
 
 export type TabMenuAction =
   | "reload" | "duplicate" | "pin" | "mute" | "sleep" | "copy" | "close" | "close-others" | "close-right" | "reopen";
-export const TAB_MENU_ACTIONS: readonly TabMenuAction[] = [
-  "reload", "duplicate", "pin", "mute", "sleep", "copy", "close", "close-others", "close-right", "reopen",
-];
-export const isTabMenuAction = (value: unknown): value is TabMenuAction =>
-  typeof value === "string" && (TAB_MENU_ACTIONS as readonly string[]).includes(value);
 
 export type TabMenuEntry = { type: "item"; action: TabMenuAction; label: string; enabled: boolean } | { type: "separator" };
 

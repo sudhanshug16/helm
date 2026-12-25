@@ -305,10 +305,6 @@ export class ScreenPointHelper {
     try { child.stdin?.end(); } catch { /* ignore */ }
     try { child.kill("SIGTERM"); } catch { /* ignore */ }
   }
-
-  dispose(): void {
-    this.stop();
-  }
 }
 
 function defaultSpawn(binary: string): ChildProcess {

@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, expect, setSystemTime, test } from "bun:test";
 import { dateLabel, dateTime, shortTime } from "../presentation";
+import { formatCell } from "../automations";
+import { formatValue, splitDateTime } from "../../views/studio/model";
 
 const NativeDateTimeFormat = Intl.DateTimeFormat;
 const zone = new NativeDateTimeFormat().resolvedOptions().timeZone;
@@ -87,4 +89,21 @@ test("setting the clock back does not keep a formatter past its minute", () => {
   at(clock - 30 * MINUTE);
   dateTime(value);
   expect(built).toBe(2);
+});
+
+test("date-only values keep their calendar day west and east of UTC", () => {
+  try {
+    for (const tz of ["America/Los_Angeles", "UTC", "Asia/Kolkata"]) {
+      process.env.TZ = tz;
+      const now = new Date(2026, 5, 1).getTime();
+      expect(formatValue("2026-12-18", "date", now)).toBe("Fri, Dec 18");
+      expect(formatValue("2026-01-01", "date", now)).toBe("Thu, Jan 1");
+      expect(splitDateTime("2026-12-18", now)?.primary).toBe("Dec 18");
+      expect(formatCell("2026-12-18", "date")).toContain("18");
+    }
+    process.env.TZ = "America/Los_Angeles";
+    expect(formatValue("2026-12-18T02:00:00Z", "date", new Date(2026, 5, 1).getTime())).toBe("Thu, Dec 17");
+  } finally {
+    process.env.TZ = zone;
+  }
 });

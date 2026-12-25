@@ -74,7 +74,7 @@ test("+ New chat opens a blank draft with the composer ready, never a title moda
     expect(html).toContain("data-draft-chat");
     expect(html).toContain(`<span class="truncate">New chat</span>`);
     expect(html).toContain("Message Helm…");
-    for (const text of ["New side chat", "Create side chat", "Linked task", "What are you exploring?", "role=\"dialog\""]) expect(html).not.toContain(text);
+    for (const text of ["Linked task", "role=\"dialog\"", "<dialog"]) expect(html).not.toContain(text);
     // No existing chat is highlighted while drafting; the rail still lists them.
     expect(html).not.toContain(`aria-current="page"`);
     expect(html).toContain(`title="Payroll"`);

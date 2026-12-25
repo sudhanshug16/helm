@@ -102,8 +102,3 @@ export function planNotificationIcon(ctx: NotificationIconContext): Notification
   push(originFaviconUrl(ctx.tabUrl ?? ctx.pageUrl));
   return { sources };
 }
-
-/** Sources worth fetching ahead of time for a configured Web App (so its first notification is instant). */
-export function prewarmSourcesForApp(app: Pick<WebApp, "url" | "icon">, liveFavIconUrl?: string): string[] {
-  return planNotificationIcon({ app: { id: "_", ...app }, tabFavIconUrl: liveFavIconUrl }).sources;
-}

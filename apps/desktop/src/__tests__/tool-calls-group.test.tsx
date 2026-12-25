@@ -1,22 +1,11 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { nowIso, type MessageId, type ThreadId, type ThreadMessage, type ToolCall } from "@helm/protocol";
 import { groupTranscriptItems, ThreadMessages, ToolCallsGroup, toolCallsSummary } from "../components/ThreadMessages";
-import { useHelmStore, type HelmState } from "../store/useHelmStore";
+import { storeHarness } from "./helpers/store";
 
 const threadId = "thr_01TESTTHREAD00000000000000" as ThreadId;
-const serverState = useHelmStore.getInitialState();
-const initialState: HelmState = { ...serverState };
-
-afterEach(() => {
-  Object.assign(serverState, initialState);
-  useHelmStore.setState(initialState, true);
-});
-
-function renderState(patch: Partial<HelmState>) {
-  Object.assign(serverState, patch);
-  useHelmStore.setState(patch);
-}
+const { renderState } = storeHarness();
 
 function call(index: number, overrides: Partial<ToolCall> = {}): ToolCall {
   return {

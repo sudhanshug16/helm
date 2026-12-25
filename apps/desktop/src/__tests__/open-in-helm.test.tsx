@@ -37,53 +37,6 @@ describe("openInHelm link routing", () => {
     ]);
   });
 
-  test("falls back to Web App urlPatterns matching or Helm built-in Browser when preload lacks openUrl", async () => {
-    const openedTabs: Array<Record<string, unknown>> = [];
-    const openedExternal: string[] = [];
-    const browserApi = {
-      openTab: async (input: Record<string, unknown>) => {
-        openedTabs.push(input);
-        const tab = { tabId: openedTabs.length, url: String(input.url ?? ""), title: "", active: true, appId: input.appId as string | undefined };
-        return { tab, tabs: [tab] };
-      },
-      updateTab: async () => ({ tab: { tabId: 1, url: "", title: "", active: true }, tabs: [] }),
-    };
-    g.window = {
-      helmDesktop: {
-        externalUrl: async (url: string) => { openedExternal.push(url); },
-        browser: browserApi,
-      },
-    };
-    useHelmStore.setState({
-      nativeBrowser: browserApi as never,
-      webApps: [{
-        id: "app_slack",
-        name: "Slack",
-        url: "https://app.slack.com/client/T01DZ9UR2KW",
-        urlPatterns: ["^https://noscrubsgroup\\.slack\\.com.*"],
-        order: 0,
-        createdAt: "2026-12-17T00:00:00.000Z",
-      }],
-    });
-
-    await openInHelm("https://noscrubsgroup.slack.com/archives/C08DJ4LQFYp/p179");
-    expect(openedExternal).toEqual([]);
-    expect(openedTabs[0]).toMatchObject({
-      appId: "app_slack",
-      url: "https://noscrubsgroup.slack.com/archives/C08DJ4LQFYp/p179",
-      activate: true,
-    });
-    expect(useHelmStore.getState().activeAppId).toBe("app_slack");
-
-    await openInHelm("https://github.com/noscrubs-dev/noscrubs/pull/5224");
-    expect(openedExternal).toEqual([]);
-    expect(openedTabs[1]).toMatchObject({
-      url: "https://github.com/noscrubs-dev/noscrubs/pull/5224",
-      activate: true,
-    });
-    expect(useHelmStore.getState().section).toBe("browser");
-  });
-
   test("allows custom desktop-app protocols (t3-thread://, t3://, zoommtg://, mailto:) while blocking dangerous schemes", async () => {
     expect(externalAppUrl("t3-thread://v2/env-1/mcp:abc")).toEqual({ scheme: "t3-thread", url: "t3-thread://v2/env-1/mcp:abc" });
     expect(externalAppUrl("t3://threads/abc")).toEqual({ scheme: "t3", url: "t3://threads/abc" });

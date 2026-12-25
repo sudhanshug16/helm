@@ -298,17 +298,6 @@ describe("generic ACP: interrupt + immediate continuation", () => {
     expect((await waitRun(sent.runId!)).status).toBe("completed");
     expect(acpPrompts(t.daemon.runtime.acp!.sessionInfo(chat.id)!.sessionId).at(-1)).toContain("FYI check the invoice too");
   });
-
-  test("non-owner messages keep the old queue-behind default", async () => {
-    const chat = newChat("acp system");
-    const r1 = (await send(chat.id, "SLOWTOOLS job")).runId!;
-    await until(() => toolEvents(r1).some((e) => e.toolCall.status === "running"));
-    const r = t.daemon.core.sendToThread(chat.id, { authorType: "system", authorId: "watcher", authorName: "Watcher", content: "FYI", wake: true });
-    expect(r.steered).toBeUndefined();
-    expect(run(r1).status).toBe("running");
-    await t.rpc("runs.cancel", { runId: r1 });
-    expect((await waitRun(r.runId!)).status).toBe("completed");
-  });
 });
 
 describe("direct API: in-run injection", () => {

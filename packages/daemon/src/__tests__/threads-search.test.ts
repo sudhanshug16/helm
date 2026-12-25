@@ -69,9 +69,10 @@ describe("threads.search", () => {
 
   test("title matches rank ahead of message-only matches", async () => {
     const t = await daemon();
-    await seed(t);
+    const s = await seed(t);
+    t.daemon.core.replyToThread(s.misc.id, { content: "deploy finished", authorType: "owner", authorId: "owner", createdAt: at(9) });
     const { items } = await t.rpc<{ items: ThreadSearchHit[] }>("threads.search", { query: "deploy" });
-    expect(items[0]!.title).toBe("Deploy chat");
+    expect(items.map((item) => item.title)).toEqual(["Deploy chat", "Random"]);
   });
 
   test("snippets are compact, centred on the match, and never leak secrets", async () => {

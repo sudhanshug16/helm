@@ -1,6 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { nowIso, PodBrowserTab, type PodTabsSnapshot, type WebApp } from "@helm/protocol";
 import {
@@ -12,18 +10,11 @@ import {
   buildMeshTabSnapshots, createMeshTabsPublisher, startMeshTabsPublishing, type MeshPublishableTab, type MeshTabsStoreState,
 } from "../lib/mesh-tabs-publisher";
 import { useHelmStore, type HelmState } from "../store/useHelmStore";
+import { installDom } from "./helpers/dom";
 import { BrowserView } from "../views/BrowserView";
+import { storeHarness } from "./helpers/store";
 
-const serverState = useHelmStore.getInitialState();
-const initial: HelmState = { ...serverState };
-afterEach(() => {
-  Object.assign(serverState, initial);
-  useHelmStore.setState(initial, true);
-});
-function renderState(patch: Partial<HelmState>) {
-  Object.assign(serverState, patch);
-  useHelmStore.setState(patch);
-}
+const { renderState } = storeHarness();
 
 const tab = (tabId: number, url: string, extra: Partial<MeshPublishableTab> = {}): MeshPublishableTab => ({ tabId, url, title: `Tab ${tabId}`, ...extra });
 const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -270,10 +261,18 @@ describe("MeshTabsPanel / MeshTabsPopover", () => {
     expect(open).toContain('data-mesh-tabs-state="loading"');
   });
 
-  test("registers a shell overlay while open so native tab views yield to the popover", () => {
-    const source = readFileSync(join(import.meta.dir, "../components/MeshTabsPopover.tsx"), "utf8");
-    const component = source.slice(source.indexOf("export function MeshTabsPopover("));
-    expect(component).toContain("useOverlayModal(open);");
+  test("registers a shell overlay while open so native tab views yield to the popover", async () => {
+    const dom = await installDom();
+    try {
+      useHelmStore.setState({ overlayModalCount: 0, callSystem: (() => new Promise(() => {})) as unknown as HelmState["callSystem"] });
+      const popover = await dom.mount(<MeshTabsPopover initialOpen />);
+      expect(useHelmStore.getState().overlayModalCount).toBe(1);
+      await popover.unmount();
+      expect(useHelmStore.getState().overlayModalCount).toBe(0);
+    } finally {
+      await dom.cleanup();
+      await dom.restore();
+    }
     // That overlay count is exactly what hides native `WebContentsView`s.
     const base = { section: "browser" as const, mode: "live" as const };
     expect(nativeViewportHidden({ ...base, overlayModalCount: 0 })).toBe(false);

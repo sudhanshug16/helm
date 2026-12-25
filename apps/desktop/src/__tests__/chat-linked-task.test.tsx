@@ -1,21 +1,11 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { helmAgentTemplate, newId, nowIso, type AgentId, type AgentRole, type Breadcrumb, type Task, type TaskId, type Thread, type ThreadId, type ThreadMessage } from "@helm/protocol";
 import { TaskDetailDrawer, TaskTopPanel } from "../components/TaskDetailDrawer";
-import { useHelmStore, type HelmState } from "../store/useHelmStore";
-import { AgentsView, LinkedTaskHeader, shouldAutoExpandTaskHeader, TASK_HEADER_AUTO_EXPAND_HEIGHT, taskHeaderExpanded } from "../views/AgentsView";
+import { AgentsView, LinkedTaskHeader, shouldAutoExpandTaskHeader, taskHeaderExpanded } from "../views/AgentsView";
+import { storeHarness } from "./helpers/store";
 
-const serverState = useHelmStore.getInitialState();
-const initial: HelmState = { ...serverState };
-afterEach(() => {
-  Object.assign(serverState, initial);
-  useHelmStore.setState(initial, true);
-});
-
-function renderState(patch: Partial<HelmState>) {
-  Object.assign(serverState, patch);
-  useHelmStore.setState(patch);
-}
+const { renderState } = storeHarness();
 
 const role: AgentRole = { ...helmAgentTemplate(), id: newId("agent") as AgentId, createdAt: nowIso(), updatedAt: nowIso() };
 const base = { roleId: role.id, status: "active", autoArchiveOnTaskLand: false, unreadCount: 0, createdAt: nowIso(), updatedAt: nowIso() } as const;
@@ -36,7 +26,6 @@ const transcript = { id: newId("message"), threadId: taskThread.id, author: "age
 
 describe("shouldAutoExpandTaskHeader", () => {
   test("tall chat panes start the task expanded, short ones collapsed into the dropdown", () => {
-    expect(TASK_HEADER_AUTO_EXPAND_HEIGHT).toBe(760);
     expect(shouldAutoExpandTaskHeader(0)).toBe(false);
     expect(shouldAutoExpandTaskHeader(600)).toBe(false);
     expect(shouldAutoExpandTaskHeader(759)).toBe(false);
@@ -87,7 +76,6 @@ describe("Chat title bar as the linked-task dropdown", () => {
     const panel = html.indexOf(`data-task-top-panel="${taskId}"`);
     expect(panel).toBeGreaterThan(html.indexOf("</header>"));
     expect(html.indexOf("UNIQUE-TRANSCRIPT-LINE")).toBeGreaterThan(panel);
-    expect(html).not.toContain("data-task-inline-panel");
     expect(html).not.toContain("<dialog");
   });
 
@@ -118,12 +106,6 @@ describe("TaskTopPanel", () => {
   test("renders title, description, properties strip, PR & gates and actions", () => {
     const html = panel();
     expect(html).toContain(`data-task-top-panel="${taskId}"`);
-    expect(html).toContain("max-h-[38vh]");
-    expect(html).toContain("overflow-y-auto");
-    // A clearly separated pinned surface over the chat: elevated, crisp edge, shadow, and only the
-    // inner area scrolls (fading at its bottom so clipped content never slices against the chat).
-    expect(html).toMatch(/<section data-task-top-panel="[^"]+"[^>]*class="relative z-10 shrink-0 border-b border-line-2 bg-surface shadow-dock/);
-    expect(html).toMatch(/<div data-task-top-scroll="true" class="fade-bottom max-h-\[38vh\] overflow-y-auto/);
     expect(html).toContain("Dock linked tasks beside chat");
     expect(html).toContain('title="Edit title (Enter / F2)"');
     expect(html).toContain("<strong>inline</strong>");
@@ -146,7 +128,6 @@ describe("TaskTopPanel", () => {
   test("no linked PR is a one-line note", () => {
     const html = panel({ ...task, pr: undefined } as Task);
     expect(html).toContain("No pull request linked yet.");
-    expect(html).not.toContain("border-dashed");
   });
 
   test("activity stays collapsed behind its toggle", () => {

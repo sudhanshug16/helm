@@ -2,7 +2,6 @@ package dev.helm.androidcontrol
 
 import android.content.Context
 import android.graphics.Canvas
-import android.graphics.Color
 import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Typeface
@@ -71,7 +70,7 @@ internal object HelmVoiceUi {
     }
 }
 
-/** Lightweight 12-bar live level meter; feed it normalized 0..1 levels at ~15 fps. */
+/** Lightweight live level meter; feed it normalized 0..1 levels at ~15 fps. */
 internal class VoiceLevelView(context: Context, private val bars: Int = 12) : View(context) {
   private val history = FloatArray(bars)
   private var cursor = 0
@@ -114,9 +113,5 @@ internal class VoiceLevelView(context: Context, private val bars: Int = 12) : Vi
       canvas.drawRoundRect(rect, barWidth / 2f, barWidth / 2f, paint)
     }
     paint.alpha = 255
-  }
-
-  init {
-    setBackgroundColor(Color.TRANSPARENT)
   }
 }

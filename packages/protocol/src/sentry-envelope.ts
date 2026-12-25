@@ -11,7 +11,7 @@
  * `createEventRateLimiter` before it is sent; when no DSN is configured the
  * reporter is a no-op that never touches the network.
  */
-import { createEventRateLimiter, scrubSensitiveText, scrubSentryEvent, type EventRateLimiter } from "./observability";
+import { createEventRateLimiter, scrubSensitiveText, scrubSentryEvent } from "./observability";
 
 export interface ParsedSentryDsn {
   /** Full envelope endpoint: `https://host[:port]/[path/]api/<project>/envelope/`. */
@@ -58,7 +58,7 @@ const V8_FRAME = /^\s*at (?:(.+?) \((.+?):(\d+):(\d+)\)|(.+?):(\d+):(\d+))\s*$/;
 const V8_NATIVE = /^\s*at (?:(.+?) \((native|<anonymous>)\)|(native))\s*$/;
 
 /** Parse a V8 / JSC (Bun) `error.stack` into Sentry frames, oldest call first. */
-export function parseStackFrames(stack: string | undefined, maxFrames = 50): SentryStackFrame[] {
+export function parseStackFrames(stack: string | undefined): SentryStackFrame[] {
   if (!stack) return [];
   const frames: SentryStackFrame[] = [];
   for (const line of stack.split("\n")) {
@@ -74,7 +74,7 @@ export function parseStackFrames(stack: string | undefined, maxFrames = 50): Sen
     const native = V8_NATIVE.exec(line);
     if (native) frames.push({ function: native[1] ?? "<native>", filename: "native", in_app: false });
   }
-  return frames.slice(0, maxFrames).reverse();
+  return frames.slice(0, 50).reverse();
 }
 
 function frameFor(file: string, fn: string | undefined, lineno: number, colno: number): SentryStackFrame {
@@ -123,14 +123,6 @@ function safeJson(value: unknown): string {
   try { return JSON.stringify(value) ?? String(value); } catch { return String(value); }
 }
 
-export interface SentryBreadcrumb {
-  timestamp?: number;
-  category?: string;
-  message?: string;
-  level?: "debug" | "info" | "warning" | "error" | "fatal";
-  data?: Record<string, unknown>;
-}
-
 export interface CaptureContext {
   tags?: Record<string, string>;
   extra?: Record<string, unknown>;
@@ -146,8 +138,6 @@ export interface SentryReporterOptions {
   /** e.g. `helmd@0.4.1`. */
   release: string;
   environment?: string;
-  /** Sentry `platform` (default `node`). */
-  platform?: string;
   /** Reported as the SDK name, e.g. `helm.helmd`. */
   sdkName?: string;
   /** Tags on every event (e.g. `{ service: "helmd" }`). */
@@ -156,10 +146,6 @@ export interface SentryReporterOptions {
   enabled?: () => boolean;
   /** Defaults to the global `fetch`. */
   fetch?: SentryFetch;
-  rateLimiter?: EventRateLimiter;
-  /** Extra filter / mutation after scrubbing; return `null` to drop. */
-  beforeSend?: (event: Record<string, unknown>) => Record<string, unknown> | null;
-  maxBreadcrumbs?: number;
   /** Clock + id hooks for tests. */
   now?: () => number;
   randomId?: () => string;
@@ -169,8 +155,6 @@ export interface SentryReporter {
   /** False when no (valid) DSN is configured: every call is a no-op. */
   readonly active: boolean;
   captureException(error: unknown, context?: CaptureContext): string | undefined;
-  captureMessage(message: string, context?: CaptureContext): string | undefined;
-  addBreadcrumb(breadcrumb: SentryBreadcrumb): void;
   /** Wait (bounded) for in-flight sends. Resolves `true` when everything finished. */
   flush(timeoutMs?: number): Promise<boolean>;
 }
@@ -209,19 +193,15 @@ export function createSentryReporter(options: SentryReporterOptions): SentryRepo
   const noop: SentryReporter = {
     active: false,
     captureException: () => undefined,
-    captureMessage: () => undefined,
-    addBreadcrumb: () => {},
     flush: async () => true,
   };
   if (!parsed) return noop;
 
   const send = options.fetch ?? ((url, init) => fetch(url, init));
-  const limiter = options.rateLimiter ?? createEventRateLimiter();
+  const limiter = createEventRateLimiter();
   const now = options.now ?? (() => Date.now());
   const randomId = options.randomId ?? defaultRandomId;
-  const maxBreadcrumbs = options.maxBreadcrumbs ?? 30;
   const sdk = { name: options.sdkName ?? "helm.envelope", version: SDK_VERSION, settings: { infer_ip: "never" } };
-  const breadcrumbs: SentryBreadcrumb[] = [];
   const inFlight = new Set<Promise<void>>();
   let blockedUntil = 0;
 
@@ -233,21 +213,18 @@ export function createSentryReporter(options: SentryReporterOptions): SentryRepo
       const raw: Record<string, unknown> = {
         event_id: eventId,
         timestamp: now() / 1000,
-        platform: options.platform ?? "node",
+        platform: "node",
         level: context?.level ?? "error",
         release: options.release,
         environment: options.environment ?? "production",
         sdk,
         tags: { ...options.tags, ...context?.tags },
         ...(context?.extra ? { extra: context.extra } : {}),
-        ...(breadcrumbs.length ? { breadcrumbs: { values: [...breadcrumbs] } } : {}),
         contexts: { runtime: runtimeContext() },
         ...partial,
       };
-      let event: Record<string, unknown> | null = scrubSentryEvent(raw);
+      const event = scrubSentryEvent(raw);
       if (!limiter.shouldSend(event)) return undefined;
-      if (options.beforeSend) event = options.beforeSend(event);
-      if (!event) return undefined;
       const body = [
         JSON.stringify({ event_id: eventId, sent_at: new Date(now()).toISOString(), dsn: parsed.dsn, sdk: { name: sdk.name, version: sdk.version } }),
         JSON.stringify({ type: "event", content_type: "application/json" }),
@@ -277,13 +254,6 @@ export function createSentryReporter(options: SentryReporterOptions): SentryRepo
     captureException(error, context) {
       const mechanism = context?.mechanism ?? { type: "generic", handled: true };
       return capture({ exception: { values: errorToSentryExceptions(error, mechanism) } }, context);
-    },
-    captureMessage(message, context) {
-      return capture({ message: { formatted: message } }, { level: "info", ...context });
-    },
-    addBreadcrumb(breadcrumb) {
-      breadcrumbs.push({ timestamp: now() / 1000, ...breadcrumb });
-      if (breadcrumbs.length > maxBreadcrumbs) breadcrumbs.splice(0, breadcrumbs.length - maxBreadcrumbs);
     },
     async flush(timeoutMs = 2000) {
       if (!inFlight.size) return true;
@@ -320,7 +290,7 @@ export interface ProcessLike {
 export function installProcessErrorHandlers(
   reporter: SentryReporter,
   proc: ProcessLike,
-  opts: { log?: (message: string) => void; flushTimeoutMs?: number; exit?: boolean } = {},
+  opts: { log?: (message: string) => void } = {},
 ): void {
   if (!reporter.active) return;
   const log = opts.log ?? ((message: string) => console.error(message));
@@ -328,9 +298,9 @@ export function installProcessErrorHandlers(
   const fatal = (kind: "uncaughtException" | "unhandledRejection", error: unknown) => {
     reporter.captureException(error, { level: "fatal", mechanism: { type: `onUncaught${kind === "uncaughtException" ? "Exception" : "Rejection"}`, handled: false } });
     log(`${kind}: ${error instanceof Error ? error.stack ?? error.message : String(error)}`);
-    if (opts.exit === false || exiting) return;
+    if (exiting) return;
     exiting = true;
-    void reporter.flush(opts.flushTimeoutMs ?? 2000).finally(() => proc.exit(1));
+    void reporter.flush().finally(() => proc.exit(1));
   };
   proc.on("uncaughtException", (error) => fatal("uncaughtException", error));
   proc.on("unhandledRejection", (reason) => fatal("unhandledRejection", reason));

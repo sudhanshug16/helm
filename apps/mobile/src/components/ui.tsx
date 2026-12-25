@@ -5,10 +5,7 @@ import {
   TextInput, View, type StyleProp, type TextInputProps, type ViewStyle,
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
-import { darkColors, useThemeColors, type ThemeColors } from "../lib/theme";
-
-/** Dark palette for legacy static `StyleSheet` imports. Prefer `useThemeColors()` in components. */
-export const colors = darkColors;
+import { useThemeColors, type ThemeColors } from "../lib/theme";
 
 export const monoFont = Platform.select({ ios: "Menlo", default: "monospace" });
 
@@ -16,7 +13,6 @@ export function makeUi(c: ThemeColors) {
   return StyleSheet.create({
     safe: { flex: 1, backgroundColor: c.bg },
     page: { width: "100%", maxWidth: 620, alignSelf: "center", paddingHorizontal: 20, paddingTop: 16, paddingBottom: 32, gap: 18 },
-    fill: { flex: 1, width: "100%", maxWidth: 620, alignSelf: "center" },
     header: { gap: 5, marginBottom: 4, flexShrink: 1 },
     headingRow: { flexDirection: "row", justifyContent: "space-between", alignItems: "center", gap: 10 },
     heading: { fontSize: 34, fontWeight: "800", color: c.text, letterSpacing: -1.5 },
@@ -35,17 +31,13 @@ export function makeUi(c: ThemeColors) {
     input: { minHeight: 46, backgroundColor: c.bg, color: c.text, borderWidth: 1, borderColor: c.line, borderRadius: 12, paddingHorizontal: 12, paddingVertical: 10, fontSize: 15 },
     error: { color: c.red, fontSize: 13, lineHeight: 19 },
     success: { color: c.green, fontSize: 13, lineHeight: 19 },
-    chip: { backgroundColor: c.panelAlt, borderRadius: 20, borderWidth: 1, borderColor: c.line, paddingVertical: 5, paddingHorizontal: 9 },
-    chipText: { fontSize: 11, fontWeight: "700", color: c.muted },
   });
 }
 
 export type UiStyles = ReturnType<typeof makeUi>;
-/** Legacy static styles (dark palette). Prefer `useUi()` for theme-aware styles. */
-export const ui = makeUi(darkColors);
-const themedUi = new WeakMap<ThemeColors, UiStyles>([[darkColors, ui]]);
+const themedUi = new WeakMap<ThemeColors, UiStyles>();
 
-/** Theme-aware version of `ui` (memoized per palette). */
+/** Shared styles for the current theme (memoized per palette). */
 export function useUi(): UiStyles {
   const c = useThemeColors();
   let styles = themedUi.get(c);
@@ -61,10 +53,10 @@ export function useUi(): UiStyles {
 /* ------------------------------------------------------------------------ */
 
 export function Screen({
-  title, subtitle, badge, rightAction, refreshing = false, onRefresh, scrollable = true, children,
+  title, subtitle, rightAction, refreshing = false, onRefresh, children,
 }: PropsWithChildren<{
-  title: string; subtitle?: string; badge?: string; rightAction?: ReactNode;
-  refreshing?: boolean; onRefresh?: () => void; scrollable?: boolean;
+  title: string; subtitle?: string; rightAction?: ReactNode;
+  refreshing?: boolean; onRefresh?: () => void;
 }>) {
   const s = useUi();
   const c = useThemeColors();
@@ -75,7 +67,6 @@ export function Screen({
         {subtitle && <Text style={s.muted}>{subtitle}</Text>}
       </View>
       <View style={s.row}>
-        {badge && <View style={s.chip}><Text style={s.chipText}>{badge}</Text></View>}
         {rightAction}
       </View>
     </View>
@@ -83,21 +74,14 @@ export function Screen({
   return (
     <SafeAreaView style={s.safe} edges={["top", "left", "right"]}>
       <KeyboardAvoidingView style={s.safe} behavior={Platform.OS === "ios" ? "padding" : undefined}>
-        {scrollable ? (
-          <ScrollView
-            keyboardShouldPersistTaps="handled"
-            contentContainerStyle={s.page}
-            refreshControl={onRefresh ? <RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={c.muted} colors={[c.accent]} /> : undefined}
-          >
-            {header}
-            {children}
-          </ScrollView>
-        ) : (
-          <View style={s.fill}>
-            <View style={{ paddingHorizontal: 20, paddingTop: 16, paddingBottom: 8 }}>{header}</View>
-            <View style={{ flex: 1 }}>{children}</View>
-          </View>
-        )}
+        <ScrollView
+          keyboardShouldPersistTaps="handled"
+          contentContainerStyle={s.page}
+          refreshControl={onRefresh ? <RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={c.muted} colors={[c.accent]} /> : undefined}
+        >
+          {header}
+          {children}
+        </ScrollView>
       </KeyboardAvoidingView>
     </SafeAreaView>
   );
@@ -193,9 +177,10 @@ export function Panel({ children, title, style }: { children?: ReactNode; title?
 
 export function ConnectPodCard() {
   const router = useRouter();
+  const s = useUi();
   return (
     <Panel title="Not connected to a Helm pod">
-      <View style={ui.actions}>
+      <View style={s.actions}>
         <Button label="Pair a pod" tone="primary" onPress={() => router.push("/device")} />
       </View>
     </Panel>
@@ -268,14 +253,13 @@ export function SegmentedControl<T extends string>({ options, value, onChange, d
   );
 }
 
-export function Badge({ count, label, tone = "red" }: { count?: number; label?: string; tone?: Tone }) {
+export function Badge({ count, tone = "red" }: { count?: number; tone?: Tone }) {
   const c = useThemeColors();
-  const text = label ?? (count === undefined ? "" : count > 99 ? "99+" : String(count));
-  if (!text || (count !== undefined && count <= 0 && !label)) return null;
+  if (count === undefined || count <= 0) return null;
   const { ink } = toneInk(c, tone);
   return (
     <View style={{ minWidth: 18, height: 18, borderRadius: 9, paddingHorizontal: 5, alignItems: "center", justifyContent: "center", backgroundColor: ink }}>
-      <Text style={{ fontSize: 11, fontWeight: "800", color: tone === "neutral" ? c.bg : "#ffffff" }}>{text}</Text>
+      <Text style={{ fontSize: 11, fontWeight: "800", color: tone === "neutral" ? c.bg : "#ffffff" }}>{count > 99 ? "99+" : count}</Text>
     </View>
   );
 }
@@ -307,9 +291,9 @@ export function SectionHeader({ title, action, detail }: { title: string; detail
   );
 }
 
-export function ListRow({ title, subtitle, left, right, onPress, onLongPress, badge, disabled = false }: {
+export function ListRow({ title, subtitle, left, right, onPress, onLongPress, disabled = false }: {
   title: string; subtitle?: string; left?: ReactNode; right?: ReactNode; onPress?: () => void; onLongPress?: () => void;
-  badge?: number; disabled?: boolean;
+  disabled?: boolean;
 }) {
   const c = useThemeColors();
   const content = (pressed: boolean) => (
@@ -319,7 +303,6 @@ export function ListRow({ title, subtitle, left, right, onPress, onLongPress, ba
         <Text numberOfLines={1} style={{ color: c.text, fontSize: 15, fontWeight: "700" }}>{title}</Text>
         {subtitle ? <Text numberOfLines={2} style={{ color: c.muted, fontSize: 13, lineHeight: 18 }}>{subtitle}</Text> : null}
       </View>
-      {badge ? <Badge count={badge} /> : null}
       {right ?? (onPress ? <Text style={{ color: c.muted, fontSize: 20 }}>›</Text> : null)}
     </View>
   );
@@ -366,27 +349,23 @@ export function Banner({ tone = "accent", title, body, action, onDismiss }: {
   );
 }
 
+const WAVEFORM_BARS = 28;
+
 /** Reactive audio level bars: pushes each new `level` (0..1) into a scrolling history. */
-export function VoiceWaveform({ level, active = true, bars = 28, color, height = 32 }: {
-  level: number; active?: boolean; bars?: number; color?: string; height?: number;
-}) {
+export function VoiceWaveform({ level, color, height = 32 }: { level: number; color?: string; height?: number }) {
   const c = useThemeColors();
-  const [history, setHistory] = useState<number[]>(() => Array.from({ length: bars }, () => 0));
+  const [history, setHistory] = useState<number[]>(() => Array.from({ length: WAVEFORM_BARS }, () => 0));
   const last = useRef(-1);
   useEffect(() => {
-    if (!active) {
-      setHistory(Array.from({ length: bars }, () => 0));
-      return;
-    }
     if (level === last.current) return;
     last.current = level;
-    setHistory((values) => [...values.slice(-(bars - 1)), Math.max(0, Math.min(1, level))]);
-  }, [active, bars, level]);
+    setHistory((values) => [...values.slice(-(WAVEFORM_BARS - 1)), Math.max(0, Math.min(1, level))]);
+  }, [level]);
   const ink = color ?? c.accent;
   return (
     <View accessibilityLabel="Recording level" style={{ flexDirection: "row", alignItems: "center", gap: 2, height, flex: 1 }}>
       {history.map((value, index) => (
-        <View key={index} style={{ flex: 1, maxWidth: 4, borderRadius: 2, backgroundColor: ink, height: Math.max(3, value * height), opacity: active ? 0.4 + value * 0.6 : 0.3 }} />
+        <View key={index} style={{ flex: 1, maxWidth: 4, borderRadius: 2, backgroundColor: ink, height: Math.max(3, value * height), opacity: 0.4 + value * 0.6 }} />
       ))}
     </View>
   );

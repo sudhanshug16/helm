@@ -20,11 +20,6 @@ const ADAPTIVE = /claude-(fable|mythos|opus|sonnet|haiku)-(5|4-[6-9])/;
 const FALLBACK_MODELS = /^claude-(fable-5-2|fable-5-1|mythos-5-2|mythos-5-1|opus-5-5|opus-5|sonnet-5-5)$/;
 const FALLBACK_BETA = "server-side-fallback-2026-07-01";
 
-export interface AnthropicOptions {
-  /** Send `fallbacks: "default"` on supporting models against the first-party API (default true). */
-  serverSideFallbacks?: boolean;
-}
-
 type Raw = Record<string, unknown>;
 
 function toWire(messages: LlmMessage[]): Raw[] {
@@ -85,7 +80,6 @@ const STOP: Record<string, LlmStopReason> = {
  */
 export class AnthropicProvider implements LlmProvider {
   readonly id = "anthropic";
-  constructor(private readonly opts: AnthropicOptions = {}) {}
 
   async complete(req: LlmRequest, ctx: ProviderContext): Promise<LlmResponse> {
     const cfg = req.config;
@@ -119,7 +113,7 @@ export class AnthropicProvider implements LlmProvider {
       "anthropic-version": "2023-06-01",
       "x-api-key": ctx.apiKey,
     };
-    if (firstParty && this.opts.serverSideFallbacks !== false && FALLBACK_MODELS.test(cfg.model)) {
+    if (firstParty && FALLBACK_MODELS.test(cfg.model)) {
       headers["anthropic-beta"] = FALLBACK_BETA;
       body.fallbacks = "default";
     }
@@ -210,7 +204,6 @@ export class AnthropicProvider implements LlmProvider {
         });
       } else {
         const { _json, ...raw } = b;
-        void _json;
         content.push({ type: "opaque", provider: "anthropic", raw });
       }
     }

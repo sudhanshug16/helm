@@ -6,16 +6,12 @@ export interface BannerNotificationOptions {
   subtitle?: string;
   body?: string;
   silent?: boolean;
-  durationMs?: number;
   onClick?: () => void;
   /** Web App icon as `data:image/(png|jpeg|gif|webp);base64,...`; anything else is ignored. */
   iconDataUrl?: string;
   /** Short configured glyph (e.g. "💬") used when no image icon is given. */
   iconEmoji?: string;
 }
-
-/** Alias matching the notification options naming used elsewhere. */
-export type NotificationBannerOptions = BannerNotificationOptions;
 
 export function escapeHtml(raw: string): string {
   return raw

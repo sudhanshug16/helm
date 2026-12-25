@@ -1,10 +1,9 @@
 import { Fragment, useEffect, useRef, useState, type ReactNode } from "react";
 import {
-  ArrowUpRight, Check, ChevronLeft, Info, ChevronRight, ChevronDown, ChevronUp, Component, FileText, LayoutTemplate, Link2, ListFilter, Mail, Phone, Search, Sparkles,
-  Table2, TriangleAlert, Type, X,
+  ArrowUpRight, Check, ChevronLeft, Info, ChevronRight, ChevronDown, ChevronUp, FileText, ListFilter, Mail, Phone, Search, Sparkles,
+  Table2, TriangleAlert, X,
 } from "lucide-react";
 import {
-  type AppDoc,
   cellValue,
   type ComponentId,
   isRowSelectable,
@@ -30,8 +29,8 @@ import {
 } from "@helm/protocol";
 import { cx, Spinner } from "../../components/ui";
 import { componentTitle, effectiveSort, formatValue, initials, rowKey, splitDateTime, textBlocks } from "./model";
-import { AskHint, Bar, Callout, queryProblem, targetName, type ViewMode } from "./PageParts";
-import type { NavEntry, PageRunner, RunnerState } from "./runner";
+import { AskHint, Bar, Callout, queryProblem, targetName, type PageHost, type ViewMode } from "./PageParts";
+import type { NavEntry } from "./runner";
 import { CustomView, WidgetView } from "./StudioWidgets";
 import { anyInputActive } from "./widget-data";
 
@@ -44,30 +43,14 @@ export { Callout, type ViewMode };
  * Registry widgets and custom compositions render through `StudioWidgets`.
  */
 
-export type PageViewProps = {
-  doc: AppDoc;
-  /** Other installed Apps by id (names for cross-App link captions). */
-  appNames?: Readonly<Record<string, string>>;
-  siteNames?: Readonly<Record<string, string>>;
-  runner: PageRunner;
-  state: RunnerState;
-  mode: ViewMode;
+export type PageViewProps = Omit<PageHost, "entry"> & {
   /** Edit mode: wrap each component with selection chrome. */
   wrap?(componentId: ComponentId, component: StudioComponent, body: ReactNode, index: number): ReactNode;
   /** Edit mode: edit a text component in place. */
   textEditor?(componentId: ComponentId, component: StudioTextComponent): ReactNode | undefined;
-  /** Edit mode: open Ask anchored on a component (e.g. to connect an unbound one to data). */
-  onAsk?(componentId: ComponentId): void;
-  openSite?(siteId: string): boolean;
-  openIntegrations?(): void;
   /** Shown when the page has no components (Edit supplies a drop zone). */
   empty?: ReactNode;
-  /** Rendered after the last component (Edit's trailing drop target). */
-  after?: ReactNode;
 };
-
-const iconFor = { table: Table2, filters: ListFilter, text: Type, detail: FileText, link: Link2, widget: Component, custom: LayoutTemplate } as const;
-export const componentIcon = (type: StudioComponent["type"]) => iconFor[type];
 
 export function PageView(input: Omit<PageViewProps, "doc">) {
   const { state, mode } = input;
@@ -95,7 +78,7 @@ export function PageView(input: Omit<PageViewProps, "doc">) {
     {state.error && <Callout tone="bad" action={<button type="button" className="btn h-6 px-2 text-xs" onClick={() => void props.runner.load()}>Retry</button>}>
       Couldn’t load this page: {state.error}
     </Callout>}
-    {state.notice && !state.notice.componentId && <Callout tone={state.notice.tone === "ok" ? "ok" : state.notice.tone} live onDismiss={() => props.runner.dismissNotice()}>{state.notice.text}</Callout>}
+    {state.notice && !state.notice.componentId && <Callout tone={state.notice.tone} live onDismiss={() => props.runner.dismissNotice()}>{state.notice.text}</Callout>}
     {page.components.length === 0 ? (props.empty ?? <p className="py-10 text-center text-sm text-fg-3">Nothing on this page yet.</p>)
       : page.components.map((componentId, index) => {
         const component = doc.components[componentId];
@@ -103,7 +86,6 @@ export function PageView(input: Omit<PageViewProps, "doc">) {
         const body = <ComponentBody {...props} componentId={componentId} component={component} entry={entry} />;
         return <Fragment key={componentId}>{props.wrap ? props.wrap(componentId, component, body, index) : body}</Fragment>;
       })}
-    {props.after}
   </div>;
 }
 

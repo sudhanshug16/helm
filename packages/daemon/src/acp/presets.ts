@@ -1,9 +1,7 @@
-import { ACP_PRESETS, type AcpPreset, type AcpPresetSpec, type ModelConfig } from "@helm/protocol";
+import { ACP_PRESETS, type AcpPreset, type ModelConfig } from "@helm/protocol";
 import { existsSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, isAbsolute, join } from "node:path";
-
-export { ACP_PRESETS, type AcpPresetSpec };
 
 export type Env = Record<string, string | undefined>;
 

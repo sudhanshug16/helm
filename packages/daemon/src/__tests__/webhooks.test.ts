@@ -124,6 +124,55 @@ describe("GitHub webhook", () => {
     expect(t.llm.callCount).toBe(before);
   });
 
+  const linkedTask = async (number: number, sha: string) => {
+    const { task } = await t.rpc("tasks.create", { title: `Linked to ${number}`, status: "working" });
+    const pr = {
+      repository: { full_name: "acme/web" },
+      sender: { login: "dev1" },
+      pull_request: { number, title: `${task.key}: change`, body: "", html_url: `https://github.com/acme/web/pull/${number}`, head: { sha, ref: `pr-${number}` } },
+    };
+    await github("pull_request", `open-${number}`, { ...pr, action: "opened" });
+    return { task, pr, get: async () => (await t.rpc("tasks.get", { id: task.id })).task };
+  };
+  // Each delivery comes from a new check suite, as when GitHub starts another workflow run on the same commit.
+  const checkRun = (delivery: string, sha: string, name: string, conclusion: string) => github("check_run", delivery, {
+    action: "completed", repository: { full_name: "acme/web" }, sender: { login: "github-actions" },
+    check_run: { name, head_sha: sha, status: "completed", conclusion, check_suite: { id: Number(delivery.slice(-1)) }, pull_requests: [] },
+  });
+
+  test("tracks CI on and ships tasks that are in review or blocked", async () => {
+    for (const [i, status] of (["in_review", "blocked"] as const).entries()) {
+      const number = 50 + i;
+      const sha = `5${i}00000aaaabbbb`;
+      const { task, pr, get } = await linkedTask(number, sha);
+      t.daemon.core.moveTaskStatus(task.id, status);
+      await checkRun(`ci-${number}`, sha, "build", "success");
+      expect(await get()).toMatchObject({ status, pr: { ciStatus: "passed" } });
+      await github("pull_request", `merge-${number}`, { ...pr, action: "closed", pull_request: { ...pr.pull_request, merged: true } });
+      expect((await get()).status).toBe("shipped");
+    }
+  });
+
+  test("a failed check keeps CI failed until that same check passes or the head SHA changes", async () => {
+    const sha = "6000000aaaabbbb";
+    const { pr, get } = await linkedTask(60, sha);
+    const ci = async () => (await get()).pr.ciStatus;
+    await checkRun("f-1", sha, "test", "failure");
+    await checkRun("f-2", sha, "lint", "failure");
+    await checkRun("f-3", sha, "build", "success");
+    expect(await ci()).toBe("failed");
+    await checkRun("f-4", sha, "test", "success");
+    expect(await ci()).toBe("failed");
+    await checkRun("f-5", sha, "lint", "success");
+    expect(await ci()).toBe("passed");
+
+    await checkRun("f-6", sha, "test", "failure");
+    const next = "6111111aaaabbbb";
+    await github("pull_request", "sync-60", { ...pr, action: "synchronize", pull_request: { ...pr.pull_request, head: { sha: next, ref: "pr-60" } } });
+    await checkRun("f-7", next, "build", "success");
+    expect(await ci()).toBe("passed");
+  });
+
   test("parses codex-review-state markers in both formats", () => {
     expect(parseCodexReviewState("codex-review-state:v1 head=abc1234 status=blocking")).toEqual({ headSha: "abc1234", clean: false });
     expect(parseCodexReviewState('x <!-- codex-review-state:v1 {"headSha":"deadbeef","blocking":0} -->')).toEqual({ headSha: "deadbeef", clean: true });
@@ -178,13 +227,10 @@ describe("Slack Events API", () => {
 
 describe("generic webhook connector", () => {
   test("HMAC-verified, idempotent, and a create_task rule files a task with zero LLM calls", async () => {
-    process.env.HELM_TEST_HOOK_SECRET = "hook-secret";
-    const { connector } = await t.rpc("connectors.upsert", { connector: { kind: "webhook", name: "uptime", config: { auth: "hmac", secret: "env:HELM_TEST_HOOK_SECRET" } } });
+    const { connector } = await t.rpc("connectors.upsert", { connector: { kind: "webhook", name: "uptime", config: { auth: "hmac", secret: "secret:uptime-hook" } } });
     const { role: orch } = t.daemon.core.upsertRole({ role: HELM_ROLE });
     await t.rpc("routing.rules.upsert", { rule: { name: "outages", source: "webhook", matchPattern: "uptime:*DOWN*", targetRoleId: orch.id, action: "create_task" } });
-    // SecretStore reads env captured at daemon construction; inject through the daemon's store.
     t.daemon.secrets.set("uptime-hook", "hook-secret");
-    await t.rpc("connectors.upsert", { connector: { ...connector, config: { auth: "hmac", secret: "secret:uptime-hook" } } });
 
     const send = (body: unknown, key: string, secret = "hook-secret") => {
       const raw = JSON.stringify(body);

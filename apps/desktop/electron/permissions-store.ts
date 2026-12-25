@@ -12,6 +12,7 @@ import {
   type SitePermissionDecision,
   type SitePermissionRule,
 } from "../src/lib/permissions";
+import { diag } from "./diagnostics";
 
 const MAX_ACTIVITY = 60;
 
@@ -61,8 +62,9 @@ export class PermissionsStore {
       const tmp = `${this.filePath}.${process.pid}.tmp`;
       writeFileSync(tmp, JSON.stringify(payload, null, 2), "utf8");
       renameSync(tmp, this.filePath);
-    } catch {
-      /* ignore disk write failure */
+    } catch (error) {
+      // The rule still applies in memory until Helm quits.
+      diag.warn("permissions", "could not save site permissions", { error });
     }
   }
 
