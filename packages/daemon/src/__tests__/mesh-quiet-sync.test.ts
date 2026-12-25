@@ -76,6 +76,7 @@ const reply = (f: Fixture, threadId: string, authorType: "agent" | "owner") =>
 const QUIET: Record<string, { write: (f: Fixture) => void; event?: HelmStreamEvent["type"] }> = {
   "shared tabs": { write: (f) => f.core.settings.set(`${MESH_TABS_SETTING_PREFIX}${f.core.podId}`, { tabs: [] }) },
   "dictation history": { write: (f) => f.core.settings.set(DICTATION_HISTORY_SETTING_KEY, [{ text: "synthetic" }]) },
+  "one saved dictation": { write: (f) => f.core.settings.set(`${DICTATION_HISTORY_SETTING_KEY}.${f.core.podId}.0`, { text: "synthetic" }) },
   "task patch": { write: (f) => f.commit("tasks", f.task.id, "patch", { title: "Renamed" }), event: "task.updated" },
   "task status": { write: (f) => f.commit("tasks", f.task.id, "patch", { status: "shipped" }), event: "task.updated" },
   "new thread": { write: (f) => void f.core.createThread({ roleId: f.role.id, title: "Another chat", kind: "side_chat" }), event: "thread.created" },
@@ -98,7 +99,7 @@ const QUIET: Record<string, { write: (f: Fixture) => void; event?: HelmStreamEve
 const RELOAD: Record<string, (f: Fixture) => void> = {
   "another setting": (f) => f.core.settings.set("synthetic.setting", 1),
   "the dictation config": (f) => f.core.settings.set(DICTATION_SETTING_KEY, { enabled: true }),
-  "a key that only starts like dictation history": (f) => f.core.settings.set(`${DICTATION_HISTORY_SETTING_KEY}.other`, []),
+  "a key that only starts like dictation history": (f) => f.core.settings.set(`${DICTATION_HISTORY_SETTING_KEY}Other`, []),
   "agent role": (f) => f.commit("agent_roles", f.role.id, "patch", { updated_at: "2026-12-02T00:00:00.000Z" }),
   breadcrumb: (f) => void f.core.tasks.comment(f.task.id, "note"),
   memory: (f) => void f.core.memory.recordEpisode({ content: "note", kind: "note" }),

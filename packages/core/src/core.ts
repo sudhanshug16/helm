@@ -146,7 +146,9 @@ export const SYNCED_TABLE_REFRESH: Record<SyncedTable, "events" | "reload"> = {
 
 /** Settings no client reload reads: shared tabs and dictation history are fetched when their UI opens. */
 const isUnloadedSetting = (entityId: string): boolean =>
-  entityId.startsWith(settingEntityId(MESH_TABS_SETTING_PREFIX)) || entityId === settingEntityId(DICTATION_HISTORY_SETTING_KEY);
+  entityId.startsWith(settingEntityId(MESH_TABS_SETTING_PREFIX)) ||
+  entityId === settingEntityId(DICTATION_HISTORY_SETTING_KEY) ||
+  entityId.startsWith(settingEntityId(`${DICTATION_HISTORY_SETTING_KEY}.`)); // one key per saved dictation
 
 /** Whether events can stand in for a reload after this op. The first op of a pod's chain is its first backfill. */
 function isCoveredByEvents(raw: unknown): boolean {
