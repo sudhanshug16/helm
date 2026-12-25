@@ -309,7 +309,6 @@ export function AgentsView() {
     bulkUpdateThreads: state.bulkUpdateThreads, unarchiveThread: state.unarchiveThread, notify: state.notify,
     draft: state.chatDraft, startNewChat: state.startNewChat,
   })));
-  const [selectedId, setSelectedId] = useState<Thread["id"] | undefined>(threadId);
   const [showSide, setShowSide] = useState(true);
   /**
    * The owner's expand / collapse of a chat's linked task panel. It only applies to the chat it was
@@ -360,13 +359,12 @@ export function AgentsView() {
   const bulk = useAction();
   // The sidebar picks the thread (`openThread` / `openChat`); follow it.
   useEffect(() => {
-    setSelectedId(threadId);
     if (threadId && threads.some((t) => t.id === threadId && t.handoff)) setShowSide(false);
   }, [threadId]);
   // Helm is the one agent: every chat (main, side, task, legacy) is Helm's, so selection never filters by role.
   const main = threads.find(t => t.kind === "role_main");
   // A `+ New chat` draft has no thread until its first message is sent.
-  const current = draft ? undefined : (selectedId ? threads.find((thread) => thread.id === selectedId) : undefined)
+  const current = draft ? undefined : (threadId ? threads.find((thread) => thread.id === threadId) : undefined)
     ?? defaultThreadFor(threads.filter(t => !t.handoff && t.kind !== "system_internal"));
   const pending = { secretRequests };
   const linkedTaskId = current?.taskId;
@@ -420,15 +418,13 @@ export function AgentsView() {
     setSelection(previous => toggleChatSelection(pruneChatSelection(previous, order), id, order, shift));
   };
   const select = (thread?: Thread) => {
-    setSelectedId(thread?.id);
     if (thread) openThread(thread.id, thread.id === main?.id ? undefined : hits.get(thread.id)?.messageId);
     else openChat();
   };
   const runBulk = (ids: readonly ThreadId[], kind: ThreadBulkAction) => void bulk.run(async () => {
     setRunning(kind);
     try {
-      const { updated, threadIds } = await bulkUpdateThreads(ids, kind);
-      if (kind === "archive" && current && threadIds.includes(current.id)) select(main);
+      const { updated } = await bulkUpdateThreads(ids, kind);
       exitSelection();
       notify(updated ? bulkSummary(kind, updated) : "Nothing to update");
     } finally {
@@ -526,10 +522,7 @@ export function AgentsView() {
           : thread.unreadCount > 0 && <button title="Mark read" aria-label="Mark read" className="icon-btn size-6" disabled={action.busy} onClick={() => void action.run(() => markThreadRead(thread.id))}><Check size={13} /></button>}
         {thread.taskId && <button title="Open task" aria-label="Open task" className="icon-btn size-6" onClick={() => { select(thread); setTaskExpanded(thread, true); }}><ArrowUpRight size={13} /></button>}
         <button title="Fork chat" aria-label="Fork chat" className="icon-btn size-6" disabled={action.busy} onClick={() => void action.run(() => createSide(`Branch · ${title}`, thread))}><GitBranch size={13} /></button>
-        {!archived && thread.kind !== "role_main" && <button title="Archive chat" aria-label="Archive chat" className="icon-btn size-6" disabled={action.busy} onClick={() => void action.run(async () => {
-          await bulkUpdateThreads([thread.id], "archive");
-          if (active) select(main);
-        })}><Archive size={13} /></button>}
+        {!archived && thread.kind !== "role_main" && <button title="Archive chat" aria-label="Archive chat" className="icon-btn size-6" disabled={action.busy} onClick={() => void action.run(() => bulkUpdateThreads([thread.id], "archive"))}><Archive size={13} /></button>}
       </div>}
     </div>;
   };
@@ -551,7 +544,7 @@ export function AgentsView() {
         onOpenTaskBoard={linkedTaskId ? () => openTask(linkedTaskId) : undefined}
         onFork={fork} onForkThread={(source) => createSide(`Branch · ${source.title || role?.name || "Side chat"}`, source)} onUnarchive={unarchive}
         draft={draft} onStartDraft={startDraft}
-        onNewChat={startNewChat} onStarted={(id) => { setSelectedId(id); openThread(id); }} />
+        onNewChat={startNewChat} onStarted={(id) => openThread(id)} />
       {showSide && <aside className="flex w-[304px] shrink-0 flex-col border-l border-line bg-rail animate-fade-in">
         <header data-drag-region className="flex h-[52px] shrink-0 items-center gap-2 border-b border-line pr-[calc(1rem+var(--wc-pad,0px))] pl-4">
           <h2 className="text-sm font-semibold">Chats</h2>

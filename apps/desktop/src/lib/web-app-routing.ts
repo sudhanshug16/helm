@@ -19,10 +19,6 @@ export interface DesktopWebNotification {
   title: string;
   subtitle?: string;
   body: string;
-  sender?: string;
-  channel?: string;
-  isDm?: boolean;
-  isMention?: boolean;
   deepLink?: string;
   pageUrl: string;
   receivedAt: string;
@@ -276,7 +272,6 @@ export function parseWebNotification(
     isDm = isKnownDmChannel;
   }
 
-  const isMention = /\bmentioned you\b|@(?:channel|here|everyone)\b/i.test(`${title} ${body}`);
   const deepLink = extractSlackDeepLink(raw);
   const subtitle = channel ? `Slack · ${channel}` : isDm ? "Slack · Direct message" : "Slack";
 
@@ -288,10 +283,6 @@ export function parseWebNotification(
     title: sender && channel ? `${sender} in ${channel}` : sender ?? channel ?? title,
     subtitle,
     body,
-    ...(sender && { sender }),
-    ...(channel && { channel }),
-    ...(isDm && { isDm: true }),
-    ...(isMention && { isMention: true }),
     ...(deepLink && { deepLink }),
     pageUrl: raw.pageUrl,
     receivedAt,

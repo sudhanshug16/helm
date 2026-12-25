@@ -1,9 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { newId, nowIso, PodBrowserTab, type AgentId, type AgentRole, type AgentRun, type MessageId, type Thread, type ThreadId, type ThreadMessage, helmAgentTemplate } from "@helm/protocol";
+import { newId, nowIso, type AgentId, type AgentRole, type AgentRun, type MessageId, type Thread, type ThreadId, type ThreadMessage, helmAgentTemplate } from "@helm/protocol";
 import { codeLanguage, Composer, Markdown } from "../components/ui";
 import { ChatWelcome, MessageRow, ThreadMessages } from "../components/ThreadMessages";
-import { AgentDrawer } from "../components/AgentDrawer";
 import { ActiveRunBar } from "../components/ActiveRunBar";
 import { agentStarterPrompts } from "../views/AgentsView";
 import { storeHarness } from "./helpers/store";
@@ -122,19 +121,5 @@ describe("composer, run pill, and welcome", () => {
     const html = renderToStaticMarkup(<ChatWelcome title="Ask Orchestrator" prompts={agentStarterPrompts} onPrompt={() => {}} />);
     expect(html.match(/data-starter-prompt/g)).toHaveLength(agentStarterPrompts.length);
     expect(renderToStaticMarkup(<ChatWelcome title="Ask Orchestrator" prompts={agentStarterPrompts} />)).not.toContain("data-starter-prompt");
-  });
-
-  test("AgentDrawer greets with page prompts when a tab is attached, and check-in prompts when not", () => {
-    const tab = PodBrowserTab.parse({ tabId: 7, url: "https://admin.example.com/orders", title: "Orders" });
-    renderState({ mode: "live", roles: [orchestrator], defaultRoleId: orchestrator.id, threads: [], browserTabs: [tab] });
-    const withTab = renderToStaticMarkup(<AgentDrawer contextTabId={7} />);
-    expect(withTab).toContain("Ask Helm");
-    expect(withTab).toContain("Summarize this page");
-    expect(withTab).toContain("data-helm-title");
-
-    renderState({ browserTabs: [] });
-    const noTab = renderToStaticMarkup(<AgentDrawer />);
-    expect(noTab).toContain("What needs my attention?");
-    expect(noTab).not.toContain("Summarize this page");
   });
 });

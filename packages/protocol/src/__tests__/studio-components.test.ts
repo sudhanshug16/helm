@@ -139,7 +139,7 @@ describe("Shared data, navigation and map pins", () => {
   const doc = build({ cmp_map1: map, cmp_chart: chart }, { [QUERY]: list });
 
   test("one list can feed a chart and a map, including synthetic paths and values", () => {
-    expect(validateApp(doc)).toMatchObject({ publishable: true, callsByPage: { [HOME]: 1 } });
+    expect(validateApp(doc)).toMatchObject({ publishable: true });
     expect(componentQueryRefs(map)).toEqual([QUERY]);
     expect(studioFieldBindings(map).map(([, field]) => field)).toEqual(expect.arrayContaining(["point.lat", "point.lng", "name", "status"]));
     const result = sampleQueryResults(doc, HOME, { rows: 4 })[QUERY];

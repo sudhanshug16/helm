@@ -386,17 +386,19 @@ export function DictationSettings() {
   const refresh = useCallback(async () => {
     try {
       await loadConfig();
-    } catch {
-      /* pod may not be live in tests */
+    } catch (e) {
+      notify(`Couldn’t load dictation settings: ${errorText(e)}`);
     } finally {
       setLoading(false);
     }
     if (desktopDict) {
       try {
         setSpools(await desktopDict.listSpools());
-      } catch { /* ignore */ }
+      } catch (e) {
+        notify(`Couldn’t list saved recordings: ${errorText(e)}`);
+      }
     }
-  }, [loadConfig, desktopDict]);
+  }, [loadConfig, desktopDict, notify]);
 
   const refreshMics = useCallback(async () => {
     try {

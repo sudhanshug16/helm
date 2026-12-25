@@ -382,11 +382,6 @@ export class DictationManager {
     // clicked unless the window prevents activation natively (`mac-panel.ts`, electron/electron#53889).
     if (this.platform === "darwin") preventPanelActivation(hud, { appRoot: this.opts.appRoot, platform: this.platform });
     try { hud.setAlwaysOnTop(true, "screen-saver"); } catch { /* linux/win fallback */ }
-    if (this.platform === "darwin") {
-      // CRITICAL: `skipTransformProcessType: true` prevents Electron from switching Helm's entire macOS
-      // activationPolicy from Regular -> Accessory (which hides Helm from the Dock and Cmd+Tab!).
-      try { hud.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true }); } catch { /* ignore */ }
-    }
     const dragMode = dictationHudDragMode(this.platform, {
       waylandDisplay: process.env.WAYLAND_DISPLAY,
       ozonePlatform: app.commandLine?.getSwitchValue?.("ozone-platform"),
@@ -684,6 +679,8 @@ export class DictationManager {
       if (this.platform === "darwin") {
         // Re-join the current Space (incl. full-screen Spaces / secondary Desktops) before showing, so
         // macOS renders the pill where the owner is instead of on the Space it was first shown on.
+        // CRITICAL: `skipTransformProcessType: true` prevents Electron from switching Helm's entire macOS
+        // activationPolicy from Regular -> Accessory (which hides Helm from the Dock and Cmd+Tab!).
         try { hud.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true }); } catch { /* ignore */ }
         try { hud.setAlwaysOnTop(true, "screen-saver"); } catch { /* ignore */ }
       }
@@ -920,7 +917,6 @@ export class DictationManager {
     }
     this.shortcutGeneration++;
     this.unregisterShortcut();
-    this.modifierMonitor.dispose();
     this.setCancelShortcut(false);
     this.setSleepBlocked(false);
     if (this.hud && !this.hud.isDestroyed()) {

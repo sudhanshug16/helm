@@ -27,11 +27,12 @@ const columns = (db: Database, table: string) =>
   (db.query(`PRAGMA table_info(${table})`).all() as { name: string }[]).map((c) => c.name).sort();
 
 /**
- * Rewrite a database file to the exact v1 shape (as a live pod such as
- * `jalebi` has it): drop everything migration v2 added and reset user_version.
+ * Take a database file back to v1 as far as the migrations need: drop the columns and tables that would
+ * collide with them and reset user_version. Some later tables stay, so this is not a pristine v1 file.
  */
 function downgradeToV1(path: string): void {
   const db = new Database(path);
+  db.exec("PRAGMA synchronous = OFF"); // a throwaway fixture: do not wait for the disk after every statement
   db.exec(`
     DROP VIEW IF EXISTS v_tasks; DROP VIEW IF EXISTS v_current_facts; DROP VIEW IF EXISTS v_episodes;
     DROP VIEW IF EXISTS v_decisions; DROP VIEW IF EXISTS v_projects;
@@ -55,7 +56,7 @@ function downgradeToV1(path: string): void {
   `);
   db.exec(MIGRATIONS[0]!.sql); // recreates the v1 views (everything else is IF NOT EXISTS)
   db.exec("PRAGMA user_version = 1");
-  // Sanity: the file now matches a pristine v1 schema.
+  // Sanity: these tables have their v1 columns again.
   const pristine = new Database(":memory:");
   pristine.exec(MIGRATIONS[0]!.sql);
   for (const table of ["tasks", "event_routing_rules", "decisions", "memory_facts", "memory_episodes", "working_memory_blocks"]) {
@@ -66,7 +67,7 @@ function downgradeToV1(path: string): void {
   db.close();
 }
 
-describe("migration v1 → v11", () => {
+describe("migration v1 → latest", () => {
   test("a populated v1 database migrates in place, keeping every row Global", async () => {
     const dir = mkdtempSync(join(tmpdir(), "helm-projects-"));
     dirs.push(dir);

@@ -108,7 +108,7 @@ test("runs move from active to last run, and terminal runs clear streaming", () 
   store.stop();
 });
 
-test("secret requests are tracked live and counted in badges", () => {
+test("secret requests are tracked live", () => {
   const { pod, emit } = fakePod();
   const store = new HelmStreamStore(pod, 10_000);
   store.start();
@@ -116,37 +116,35 @@ test("secret requests are tracked live and counted in badges", () => {
   const request = secretFixture({ threadId: run.threadId });
   emit({ type: "secret_request.created", request });
   emit({ type: "secret_request.created", request: secretFixture() });
-  expect(store.getSnapshot().badges.pendingSecrets).toBe(2);
+  expect(store.getSnapshot().pendingSecrets).toHaveLength(2);
   expect(selectThreadLive(store.getSnapshot(), run.threadId).pendingSecrets.map((entry) => entry.id)).toEqual([request.id]);
   emit({ type: "secret_request.resolved", request: { ...request, status: "submitted" } });
   expect(store.getSnapshot().pendingSecrets).toHaveLength(1);
-  expect(store.getSnapshot().badges.pendingSecrets).toBe(1);
   store.stop();
 });
 
-test("refreshSummary hydrates secrets, active runs, unread threads and needs-you tasks", async () => {
+test("refreshSummary hydrates secrets, active runs and unread threads", async () => {
   const active = runFixture({ status: "running" });
   const { pod, calls } = fakePod({
     "secrets.requests.list": () => ({ items: [secretFixture(), secretFixture({ status: "submitted" })] }),
     "runs.list": () => ({ items: [active] }),
     "threads.list": () => ({ items: [{ unreadCount: 2 }, { unreadCount: 0 }, { unreadCount: 1 }] }),
-    "tasks.list": () => ({ items: [taskFixture()], counts: { needs_decision: 2, in_review: 1, working: 4 } }),
   });
   const store = new HelmStreamStore(pod, 10_000);
   await store.refreshSummary();
-  const { badges, activeRunsByThread } = store.getSnapshot();
-  expect(badges).toEqual({ pendingSecrets: 1, unreadThreads: 2, needsYouTasks: 3, activeRuns: 1 });
+  const { badges, activeRunsByThread, pendingSecrets } = store.getSnapshot();
+  expect(badges).toEqual({ unreadThreads: 2, activeRuns: 1 });
+  expect(pendingSecrets).toHaveLength(1);
   expect(activeRunsByThread[active.threadId]?.id).toBe(active.id);
   expect(calls.find((call) => call.method === "secrets.requests.list")!.params).toEqual({ status: ["pending"] });
   expect(calls.find((call) => call.method === "runs.list")!.params).toEqual({ status: ["queued", "running", "waiting_decision", "waiting_input"], limit: 50 });
   expect(calls.find((call) => call.method === "threads.list")!.params).toEqual({ status: "active", limit: 100 });
-  expect(calls.find((call) => call.method === "tasks.list")!.params).toEqual({ limit: 1 });
 });
 
 test("refetches the summary when the live stream reconnects, since events may have been missed", async () => {
   const { pod, calls, set } = fakePod({
     "secrets.requests.list": () => ({ items: [] }), "runs.list": () => ({ items: [] }),
-    "threads.list": () => ({ items: [] }), "tasks.list": () => ({ items: [], counts: {} }),
+    "threads.list": () => ({ items: [] }),
   });
   const store = new HelmStreamStore(pod, 5);
   store.start();
@@ -166,7 +164,6 @@ test("event bursts debounce into one summary refresh", async () => {
     "secrets.requests.list": () => ({ items: [] }),
     "runs.list": () => ({ items: [] }),
     "threads.list": () => ({ items: [] }),
-    "tasks.list": () => ({ items: [], counts: {} }),
   });
   const store = new HelmStreamStore(pod, 20);
   store.start();
@@ -174,7 +171,7 @@ test("event bursts debounce into one summary refresh", async () => {
   calls.length = 0;
   for (let index = 0; index < 5; index++) emit({ type: "task.updated", task: taskFixture(), changed: ["status"] });
   await sleep(60);
-  expect(calls.filter((call) => call.method === "tasks.list")).toHaveLength(1);
+  expect(calls.filter((call) => call.method === "runs.list")).toHaveLength(1);
   store.stop();
 });
 
@@ -184,7 +181,6 @@ test("run progress updates state without refetching; status changes still refres
     "secrets.requests.list": () => ({ items: [] }),
     "runs.list": () => ({ items: [run] }),
     "threads.list": () => ({ items: [] }),
-    "tasks.list": () => ({ items: [], counts: {} }),
   });
   const store = new HelmStreamStore(pod, 5);
   store.start();
@@ -254,7 +250,6 @@ async function chatStore(items: Thread[], retryMs?: number) {
     "secrets.requests.list": () => ({ items: [] }),
     "runs.list": () => ({ items: [] }),
     "threads.list": () => ({ ...page }),
-    "tasks.list": () => ({ items: [], counts: { needs_decision: 1 } }),
   });
   const store = new HelmStreamStore(fake.pod, 5, retryMs);
   store.start();
@@ -268,7 +263,6 @@ async function chatStore(items: Thread[], retryMs?: number) {
 test("thread events update the list and the unread badge without a request", async () => {
   const [a, b] = [threadFixture({ updatedAt: "2026-12-07T12:00:02.000Z" }), threadFixture({ updatedAt: "2026-12-07T12:00:01.000Z" })];
   const { store, emit, calls, unread } = await chatStore([a, b]);
-  const { badges } = store.getSnapshot();
   emit({ type: "message.created", message: messageFixture({ threadId: b.id }) });
   emit({ type: "thread.updated", thread: { ...b, unreadCount: 1, updatedAt: "2026-12-07T12:00:03.000Z" } });
   expect(store.getSnapshot().threads.active!.items.map((thread) => thread.id)).toEqual([b.id, a.id]);
@@ -279,7 +273,6 @@ test("thread events update the list and the unread badge without a request", asy
   const same = store.getSnapshot().badges;
   emit({ type: "thread.updated", thread: { ...a, title: "Renamed" } });
   expect(store.getSnapshot().badges).toBe(same);
-  expect(badges.needsYouTasks).toBe(1);
   emit({ type: "thread.created", thread: threadFixture({ kind: "system_internal", unreadCount: 1 }) });
   expect(store.getSnapshot().threads.active!.items).toHaveLength(2);
   await sleep(60);
@@ -287,12 +280,12 @@ test("thread events update the list and the unread badge without a request", asy
   store.stop();
 });
 
-test("task events refresh the needs-you count but not the chat list", async () => {
+test("task events refresh the summary but not the chat list", async () => {
   const { store, emit, calls, lists } = await chatStore([]);
   emit({ type: "task.created", task: taskFixture() });
   emit({ type: "task.updated", task: taskFixture({ status: "in_review" }), changed: ["status"] });
-  await waitFor(() => calls.some((call) => call.method === "tasks.list"));
-  expect(calls.filter((call) => call.method === "tasks.list")).toHaveLength(1);
+  await waitFor(() => calls.some((call) => call.method === "runs.list"));
+  expect(calls.filter((call) => call.method === "runs.list")).toHaveLength(1);
   expect(lists()).toBe(0);
   store.stop();
 });
@@ -402,7 +395,7 @@ test("a thread's live view is the same object until that thread changes", async 
   const { pod, emit, set } = fakePod({
     "secrets.requests.list": () => ({ items: [{ ...request }, secretFixture()] }),
     "runs.list": () => ({ items: [{ ...run }, runFixture()] }),
-    "threads.list": () => ({ items: [] }), "tasks.list": () => ({ items: [], counts: {} }),
+    "threads.list": () => ({ items: [] }),
   });
   const store = new HelmStreamStore(pod, 10_000);
   store.start();

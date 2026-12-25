@@ -20,6 +20,15 @@ export async function* parseSse(body: ReadableStream<Uint8Array> | null): AsyncG
     data = [];
     return out;
   };
+  const parseLine = (line: string): void => {
+    if (line.startsWith(":")) return;
+    const colon = line.indexOf(":");
+    const field = colon < 0 ? line : line.slice(0, colon);
+    let value = colon < 0 ? "" : line.slice(colon + 1);
+    if (value.startsWith(" ")) value = value.slice(1);
+    if (field === "event") event = value;
+    else if (field === "data") data.push(value);
+  };
   try {
     for (;;) {
       const { done, value } = await reader.read();
@@ -34,22 +43,11 @@ export async function* parseSse(body: ReadableStream<Uint8Array> | null): AsyncG
           if (e) yield e;
           continue;
         }
-        if (line.startsWith(":")) continue;
-        const colon = line.indexOf(":");
-        const field = colon < 0 ? line : line.slice(0, colon);
-        let value2 = colon < 0 ? "" : line.slice(colon + 1);
-        if (value2.startsWith(" ")) value2 = value2.slice(1);
-        if (field === "event") event = value2;
-        else if (field === "data") data.push(value2);
+        parseLine(line);
       }
     }
     buffer += decoder.decode();
-    if (buffer.length) {
-      for (const line of buffer.split(/\r\n|\r|\n/)) {
-        if (line.startsWith("data:")) data.push(line.slice(5).replace(/^ /, ""));
-        else if (line.startsWith("event:")) event = line.slice(6).trim();
-      }
-    }
+    if (buffer) parseLine(buffer);
     const last = flush();
     if (last) yield last;
   } finally {

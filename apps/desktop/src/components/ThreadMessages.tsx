@@ -209,36 +209,20 @@ export function groupTranscriptItems(messages: readonly ThreadMessage[]): Transc
   return out;
 }
 
-/** Talk to Agent view context, folded into one quiet line that expands to the full block the agent saw. */
-export function ViewContextChip({ context, className = "mt-2" }: { context: Required<Pick<ParsedTalkContext, "context">> & Pick<ParsedTalkContext, "summary">; className?: string }) {
+/** What the owner was viewing, or pointed at (Point & Ask), folded into one quiet line that expands to the full block the agent saw. */
+function ContextChip({ kind, context }: { kind: "view" | "point"; context: Required<Pick<ParsedTalkContext, "context">> & Pick<ParsedTalkContext, "summary"> }) {
   const [open, setOpen] = useState(false);
-  return <div className={cx("min-w-0 max-w-full", className)} data-view-context>
+  const point = kind === "point";
+  return <div className="flex min-w-0 max-w-full flex-col items-end" {...{ [`data-${kind}-context`]: true }}>
     <button type="button" onClick={() => setOpen((value) => !value)} aria-expanded={open}
-      title="What you were looking at when you started talking (shared with the agent)"
+      title={point ? "What you pointed at on screen (shared with the agent)" : "What you were looking at when you started talking (shared with the agent)"}
       className="inline-flex h-6 max-w-full items-center gap-1.5 rounded-full border border-line bg-surface px-2 text-2xs text-fg-2 transition-colors hover:border-line-2 hover:text-fg">
-      <Eye size={11} className="shrink-0 text-fg-3" />
-      <span className="shrink-0 text-fg-3">Viewing</span>
+      {point ? <Crosshair size={11} className="shrink-0 text-info" /> : <Eye size={11} className="shrink-0 text-fg-3" />}
+      <span className="shrink-0 text-fg-3">{point ? "Pointed at" : "Viewing"}</span>
       <span className="min-w-0 truncate font-medium">{context.summary ?? "your screen"}</span>
       {open ? <ChevronDown size={11} className="shrink-0 text-fg-3" /> : <ChevronRight size={11} className="shrink-0 text-fg-3" />}
     </button>
-    {open && <pre className="selectable mt-1.5 overflow-x-auto rounded-md border border-line bg-field/40 px-2.5 py-2 font-mono text-2xs leading-relaxed whitespace-pre-wrap text-fg-2">
-      {context.context.join("\n")}</pre>}
-  </div>;
-}
-
-/** Point & Ask: what the owner pointed at on screen, folded into one quiet "Pointed at …" line. */
-export function PointContextChip({ context, className = "mt-2" }: { context: Required<Pick<ParsedTalkContext, "context">> & Pick<ParsedTalkContext, "summary">; className?: string }) {
-  const [open, setOpen] = useState(false);
-  return <div className={cx("min-w-0 max-w-full", className)} data-point-context>
-    <button type="button" onClick={() => setOpen((value) => !value)} aria-expanded={open}
-      title="What you pointed at on screen (shared with the agent)"
-      className="inline-flex h-6 max-w-full items-center gap-1.5 rounded-full border border-line bg-surface px-2 text-2xs text-fg-2 transition-colors hover:border-line-2 hover:text-fg">
-      <Crosshair size={11} className="shrink-0 text-info" />
-      <span className="shrink-0 text-fg-3">Pointed at</span>
-      <span className="min-w-0 truncate font-medium">{context.summary ?? "your screen"}</span>
-      {open ? <ChevronDown size={11} className="shrink-0 text-fg-3" /> : <ChevronRight size={11} className="shrink-0 text-fg-3" />}
-    </button>
-    {open && <pre className="selectable mt-1.5 max-h-[320px] overflow-auto rounded-md border border-line bg-field/40 px-2.5 py-2 font-mono text-2xs leading-relaxed whitespace-pre-wrap text-fg-2">
+    {open && <pre className={cx("selectable mt-1.5 rounded-md border border-line bg-field/40 px-2.5 py-2 font-mono text-2xs leading-relaxed whitespace-pre-wrap text-fg-2", point ? "max-h-[320px] overflow-auto" : "overflow-x-auto")}>
       {context.context.join("\n")}</pre>}
   </div>;
 }
@@ -433,8 +417,8 @@ export const MessageRow = memo(function MessageRow({ message, fallbackSlug, focu
           className="min-w-0 max-w-full rounded-2xl rounded-br-[5px] border border-line bg-bubble px-3.5 py-2 text-fg">
           <Markdown content={body} className="markdown-chat" cached />
         </div>}
-        {pointContext && <PointContextChip context={pointContext} className="flex flex-col items-end" />}
-        {viewContext && <ViewContextChip context={viewContext} className="flex flex-col items-end" />}
+        {pointContext && <ContextChip kind="point" context={pointContext} />}
+        {viewContext && <ContextChip kind="view" context={viewContext} />}
         {attachments}
       </div>
       {toolCalls}

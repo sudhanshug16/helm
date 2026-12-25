@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { AcpPreset } from "./acp";
-import { ReasoningEffort } from "./agents";
+import { ApiKeyRef, ReasoningEffort } from "./agents";
 
 /**
  * Helm's internal / background model (synced setting `agents.internalModel`):
@@ -30,8 +30,6 @@ export const INTERNAL_CLOUD_DEFAULT_MODELS: Readonly<Record<InternalCloudProvide
   openrouter: "openai/gpt-6-luna",
   "openai-compatible": "gpt-6-luna",
 };
-
-const ApiKeyRef = z.string().regex(/^(env|secret):[\w./-]+$/, "use env:VAR or secret:ref, never a raw key");
 
 export const InternalModelConfig = z.object({
   mode: InternalModelMode.default("codex"),

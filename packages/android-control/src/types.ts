@@ -11,20 +11,11 @@ export interface NotificationRemoval {
 
 export type VoiceMode = "dictate" | "agent";
 export type VoiceSource = "ime" | "overlay" | "app";
-export type VoiceEventType =
-  | "overlay_started"
-  | "overlay_stopped"
-  | "mode_changed"
-  | "recording_started"
-  | "recording_stopped"
-  | "recording_cancelled"
-  | "recording_limit"
-  | "transcribing"
-  | "transcribed"
-  | "inserted"
-  | "copied"
-  | "dispatched"
-  | "error";
+export const VOICE_EVENT_TYPES = [
+  "overlay_started", "overlay_stopped", "mode_changed", "recording_started", "recording_stopped", "recording_cancelled",
+  "recording_limit", "transcribing", "transcribed", "inserted", "copied", "dispatched", "error",
+] as const;
+export type VoiceEventType = (typeof VOICE_EVENT_TYPES)[number];
 
 /** Local lifecycle event from Helm Voice (keyboard, floating bubble, in-app capture). Never forwarded to the pod. */
 export interface VoiceEvent {
@@ -63,7 +54,6 @@ export type EventMap = {
 };
 
 export type PermissionKind = "notification" | "sms" | "accessibility" | "microphone" | "overlay" | "ime";
-export type AccessibilityAction = "click" | "setText" | "scrollForward" | "scrollBackward";
 
 export interface AndroidCapabilities {
   isSupported: boolean;
@@ -148,10 +138,10 @@ export interface AndroidControl {
   requestPermissions(kind?: PermissionKind): Promise<AndroidCapabilities>;
   listActiveNotifications(): Promise<NotificationEvent[]>;
   replyToNotification(notificationKey: string, replyText: string): Promise<NativeResult>;
-  sendSms(address: string, body: string, subscriptionId?: number): Promise<NativeResult>;
+  sendSms(address: string, body: string): Promise<NativeResult>;
   launchIntent(action: string, uri?: string, packageName?: string, extras?: Record<string, string | number | boolean>): Promise<NativeResult>;
   getAccessibilityTree(): Promise<AccessibilityTree | null>;
-  performAccessibilityAction(nodeId: string, action: AccessibilityAction, text?: string): Promise<NativeResult>;
+  performAccessibilityAction(nodeId: string): Promise<NativeResult>;
   configureEventForwarding(settings: EventForwardingSettings | null): Promise<void>;
   /** Shows Android's keyboard picker (switch to / from Helm Voice). */
   openImePicker(): Promise<NativeResult>;

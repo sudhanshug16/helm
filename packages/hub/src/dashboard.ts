@@ -152,26 +152,12 @@ const SCRIPT = `
   var openItems = typeof WeakMap === "function" ? new WeakMap() : null;
   var SF = HelmSchemaForm;
   var HU = HelmUsage;
+  var esc = HU.esc, usd = HU.usd, ago = HU.ago;
   // Usage tab: range preset, dimension filters, chart metric, recent-requests page.
   var usage = { range: "30d", filters: {}, metric: "tokens", offset: 0, pageSize: 25, data: null, logs: null, seq: 0 };
   var root = document.getElementById("app");
 
-  function esc(v) {
-    return String(v == null ? "" : v).replace(/[&<>"']/g, function (c) {
-      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
-    });
-  }
   function num(n) { return Number(n || 0).toLocaleString(); }
-  function usd(n) { var v = Number(n || 0); return "$" + (v >= 100 ? v.toFixed(0) : v >= 1 ? v.toFixed(2) : v.toFixed(4)); }
-  function ago(iso) {
-    if (!iso) return "—";
-    var s = Math.round((Date.now() - Date.parse(iso)) / 1000);
-    if (!isFinite(s)) return esc(iso);
-    if (s < 60) return s + "s ago";
-    if (s < 3600) return Math.round(s / 60) + "m ago";
-    if (s < 86400) return Math.round(s / 3600) + "h ago";
-    return Math.round(s / 86400) + "d ago";
-  }
   function toast(msg) {
     var t = document.getElementById("toast");
     t.textContent = msg; t.classList.add("on");

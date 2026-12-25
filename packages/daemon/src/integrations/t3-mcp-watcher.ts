@@ -68,26 +68,19 @@ const toWatch = (r: Row): T3McpWatch => ({
 export const isRecord = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
 export const str = (v: unknown): string | undefined => typeof v === "string" && v.trim() ? v.trim() : undefined;
 
-/** The JSON payload of an MCP tool result: `structuredContent`, a JSON text block, or the object itself. */
+/** The JSON payload of an MCP tool result: `structuredContent` or a JSON text block. */
 export function t3McpPayload(raw: unknown): Record<string, unknown> | undefined {
   if (!isRecord(raw)) return undefined;
   if (isRecord(raw.structuredContent)) return raw.structuredContent;
-  if (isRecord(raw.result)) return raw.result;
-  const content = Array.isArray(raw.content) ? raw.content : undefined;
-  if (content) {
-    for (const block of content) {
-      if (!isRecord(block) || block.type !== "text" || typeof block.text !== "string") continue;
-      try {
-        const parsed = JSON.parse(block.text) as unknown;
-        if (isRecord(parsed)) return parsed;
-      } catch { /* not JSON */ }
-    }
-    if (typeof raw.text === "string") {
-      try { const parsed = JSON.parse(raw.text) as unknown; if (isRecord(parsed)) return parsed; } catch { /* not JSON */ }
-    }
-    return undefined;
+  if (!Array.isArray(raw.content)) return undefined;
+  for (const block of raw.content) {
+    if (!isRecord(block) || block.type !== "text" || typeof block.text !== "string") continue;
+    try {
+      const parsed = JSON.parse(block.text) as unknown;
+      if (isRecord(parsed)) return parsed;
+    } catch { /* not JSON */ }
   }
-  return raw;
+  return undefined;
 }
 
 /** Thread / run identifiers in a `t3_thread_launch` / `t3_thread_send` result. */

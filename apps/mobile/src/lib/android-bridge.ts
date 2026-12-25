@@ -378,7 +378,7 @@ export class AndroidBridge {
             !this.allowed(this.accessibilityCommand.packageName) || !this.accessibilityCommand.refs.has(command.target.ref)) {
           throw new Error("Tap requires a current reference from an allowed app");
         }
-        return androidControl.performAccessibilityAction(command.target.ref, "click");
+        return androidControl.performAccessibilityAction(command.target.ref);
     }
   }
 }

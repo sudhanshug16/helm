@@ -1,27 +1,13 @@
-import { describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { HelmDaemon } from "../server";
+import { afterAll, describe, expect, test } from "bun:test";
 import { summarizeTranscriptHeuristically } from "../clips/service";
+import { cleanupDirs, startDaemon } from "./helpers";
+
+afterAll(cleanupDirs);
 
 describe("Helm Clips (local-first Loom) daemon service & HTTP watch page", () => {
   test("uploads clip, streams video with HTTP 206 Range support, serves watch page, updates trim, summarizes, and exposes MCP tools", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "helm-clips-test-"));
-    const daemon = new HelmDaemon({
-      config: {
-        dataDir: dir,
-        host: "127.0.0.1",
-        port: 0,
-        tailscale: false,
-      },
-      background: false,
-      seedMainAgent: false,
-      env: { HELM_TAILSCALE: "0" },
-    });
-    await daemon.start();
+    const { daemon, rpc, url: base } = await startDaemon();
     try {
-      const base = daemon.url;
       const fakeVideo = new Uint8Array(64).map((_, i) => i + 1);
       const fakePng = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
       const fakeWav = new Uint8Array(60).fill(0);
@@ -68,17 +54,6 @@ describe("Helm Clips (local-first Loom) daemon service & HTTP watch page", () =>
       expect(html).toContain('data-rate="1.5"');
       expect(html).toContain('data-rate="2"');
 
-      const rpc = async (method: string, params: Record<string, unknown> = {}) => {
-        const res = await fetch(`${base}/api/rpc`, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ id: "1", method, params }),
-        });
-        const body = (await res.json()) as { ok: boolean; result?: any; error?: any };
-        if (!body.ok) throw new Error(body.error?.message || "rpc failed");
-        return body.result;
-      };
-
       const updated = await rpc("clips.update", {
         id: clip.id,
         trimStartMs: 2500,
@@ -108,7 +83,6 @@ describe("Helm Clips (local-first Loom) daemon service & HTTP watch page", () =>
       expect((await rpc("clips.list")).clips).toHaveLength(0);
     } finally {
       await daemon.stop();
-      rmSync(dir, { recursive: true, force: true });
     }
   });
 

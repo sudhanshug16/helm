@@ -171,7 +171,7 @@ describe("connecting", () => {
   });
 });
 
-test("a Web App pop-out loads no runs until its agent drawer opens", async () => {
+test("a Web App pop-out loads no runs", async () => {
   const pod = startPod();
   const live = makeRun(1, { status: "running", finishedAt: undefined });
   pod.runs.push(live);
@@ -180,11 +180,7 @@ test("a Web App pop-out loads no runs until its agent drawer opens", async () =>
   try {
     await connect(pod);
     expect(pod.runCalls()).toEqual([]);
-    store().toggleAgentDrawer(true);
-    await waitFor(() => loaded(live.id), "runs");
-    expect(store().runs).toHaveLength(RECENT_RUNS + 1);
   } finally {
-    store().toggleAgentDrawer(false);
     useHelmStore.setState({ popoutTarget: undefined });
   }
 });
@@ -430,7 +426,7 @@ describe("Settings → Harnesses & Runs", () => {
     const before = pod.runCalls().length;
     await reconnect(pod);
     expect(pod.runCalls().slice(before).map(({ params }) => params.limit)).toEqual([RECENT_RUNS, 500]);
-  });
+  }, 15_000); // first load of the Settings view, then two real reconnect delays of about 1 s each
 
   test("offers a retry instead of partial totals when the history cannot be loaded", async () => {
     const pod = startPod();

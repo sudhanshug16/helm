@@ -3,7 +3,7 @@ import { createServer, type Server } from "node:http";
 import { connect as netConnect, type AddressInfo, type Socket } from "node:net";
 import { chromium } from "playwright-core";
 import {
-  BLOCKED_CDP_METHODS, CdpRelay, encodeFrame, isBlockedCdpMethod, targetIdFor, websocketAccept, type RelayDebugger,
+  BLOCKED_CDP_METHODS, CdpRelay, encodeFrame, isBlockedCdpMethod, websocketAccept, type RelayDebugger,
 } from "../../electron/cdp-relay";
 import { CHROMIUM_LAUNCH_HOOK_MS, TestChromium, findChromium } from "./helpers/chromium-debugger";
 import { expectRejection } from "./helpers/rejection";
@@ -116,19 +116,14 @@ describe("CdpRelay transport", () => {
     expect(await relay.start()).toBe(url);
   });
 
-  test("answers /json/version and /json/list only under the secret", async () => {
-    relay = new CdpRelay({ chromeVersion: "140.0.1.2", userAgent: "UA" });
-    relay.addTab(tab(1));
-    relay.addTab(tab(2), { exposed: false });
-    const wsUrl = await relay.start();
-    const version = await (await fetch(`${relay.httpUrl}/json/version`)).json();
-    expect(version).toEqual({ Browser: "Chrome/140.0.1.2", "Protocol-Version": "1.3", "User-Agent": "UA", webSocketDebuggerUrl: wsUrl });
-    const list = (await (await fetch(`${relay.httpUrl}/json/list`)).json()) as { id: string }[];
-    expect(list.map((item) => item.id)).toEqual([targetIdFor(1)]);
-    const origin = new URL(wsUrl).origin.replace("ws:", "http:");
+  test("refuses HTTP requests without the secret or with a page Origin", async () => {
+    relay = new CdpRelay();
+    const url = (await relay.start()).replace("ws:", "http:");
+    const { origin } = new URL(url);
     expect((await fetch(`${origin}/json/version`)).status).toBe(403);
     expect((await fetch(`${origin}/cdp/wrong-secret/json/version`)).status).toBe(403);
-    expect((await fetch(`${relay.httpUrl}/json/version`, { headers: { Origin: "https://evil.example" } })).status).toBe(403);
+    expect((await fetch(url, { headers: { Origin: "https://evil.example" } })).status).toBe(403);
+    expect((await fetch(url)).status).toBe(404);
   });
 
   test("rejects WebSocket upgrades with a wrong secret or a page Origin", async () => {

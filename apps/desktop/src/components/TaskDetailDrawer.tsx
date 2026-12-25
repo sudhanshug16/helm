@@ -10,7 +10,7 @@ import {
 import { clearSentDraft, getDraft, useDraft } from "../lib/drafts";
 import { age, dateTime, modKey, shortTime, taskStatuses, textLabel } from "../lib/presentation";
 import { primaryT3Watch, t3WatchesForTask, t3WatchPhase } from "../lib/t3-watches";
-import { defaultRoleOf, taskPrimaryThread, useHelmStore } from "../store/useHelmStore";
+import { applyEvent, defaultRoleOf, taskPrimaryThread, useHelmStore } from "../store/useHelmStore";
 import { ChatPane } from "./ChatPane";
 import { CopyDebugLinkButton } from "./CopyDebugLinkButton";
 import { ProjectSelect } from "./ProjectPicker";
@@ -18,7 +18,7 @@ import { T3StatusPill, T3ThreadList } from "./T3Status";
 import { PriorityIcon, StatusIcon } from "./TaskGlyphs";
 import { TaskLinkPicker } from "./TaskLinkPicker";
 import { ChatWelcome, useThreadRead } from "./ThreadMessages";
-import { cx, EmptyState, Kbd, Markdown, openInHelm, Pill, PropRow, Segmented, Spinner, useAction, type Tone } from "./ui";
+import { cx, EmptyState, Kbd, Markdown, openInHelm, Pill, PropRow, Segmented, Spinner, useAction, useCopy, type Tone } from "./ui";
 
 const crumbIcon = (kind: Breadcrumb["kind"]) => {
   if (kind.startsWith("pr_")) return GitPullRequest;
@@ -52,16 +52,11 @@ export const isTitleEditKey = (key: string) => key === "Enter" || key === "F2";
 
 /** Task key in the drawer header: click copies it, with a brief check. */
 function CopyKey({ taskKey }: { taskKey?: string }) {
-  const [copied, setCopied] = useState(false);
-  useEffect(() => {
-    if (!copied) return;
-    const timer = window.setTimeout(() => setCopied(false), 1400);
-    return () => window.clearTimeout(timer);
-  }, [copied]);
+  const { copied, copy } = useCopy(1400);
   if (!taskKey) return <span className="font-mono text-sm text-fg-2">Task</span>;
   return <button type="button" title={`Copy ${taskKey}`} aria-label={`Copy ${taskKey}`}
     className="group/key -mx-1 flex items-center gap-1 rounded px-1 font-mono text-sm text-fg-2 transition-colors hover:bg-hover hover:text-fg"
-    onClick={() => void navigator.clipboard.writeText(taskKey).then(() => setCopied(true), () => useHelmStore.getState().notify("Couldn’t copy to the clipboard"))}>
+    onClick={() => copy(taskKey)}>
     {taskKey}
     {copied ? <Check size={12} className="text-ok" /> : <Copy size={11} className="text-fg-3 opacity-0 transition-opacity group-hover/key:opacity-100 group-focus-visible/key:opacity-100" />}
   </button>;
@@ -131,15 +126,7 @@ function useTaskEditor(id: Task["id"], initial?: Task) {
   const update = async (patch: TaskUpdateInput) => {
     const result = await call("tasks.update", { id, patch });
     setDetail(result.task);
-    useHelmStore.setState((previous) => {
-      const { task } = result;
-      const replace = (items: Task[] | undefined, status: Task["status"]) => items
-        ?.filter((item) => item.id !== id).concat(task.status === status ? [task] : []);
-      return {
-        tasks: previous.tasks.filter((item) => item.id !== id).concat(task.status !== "shipped" && task.status !== "archived" ? [task] : []),
-        history: { shipped: replace(previous.history.shipped, "shipped"), archived: replace(previous.history.archived, "archived") },
-      };
-    });
+    useHelmStore.setState((previous) => applyEvent(previous, { type: "task.updated", task: result.task, changed: Object.keys(patch) }));
     void loadTask(id).catch(() => {});
     if (patch.status) void getCounts().catch(() => {});
   };
@@ -358,9 +345,7 @@ export function TaskDetailDrawer({ id, initial, onClose, onNavigate, canPrev, ca
   const { task, error, roles, editing, cancelEdit, crumbs } = editor;
   const { sendTaskMessage, openThread, thread, role } = useHelmStore(useShallow((state) => ({
     sendTaskMessage: state.sendTaskMessage, openThread: state.openThread, role: defaultRoleOf(state),
-    thread: taskPrimaryThread(
-      state.tasks.find((item) => item.id === id) ?? state.history.shipped?.find((item) => item.id === id) ?? state.history.archived?.find((item) => item.id === id) ?? initial,
-      state.threads, id),
+    thread: taskPrimaryThread(task, state.threads, id),
   })));
   const sideChats = useHelmStore(useShallow((state) => state.threads.filter((item) => item.taskId === id && item.kind === "side_chat")));
   const [pane, setPane] = useState<"thread" | "activity">("thread");

@@ -12,7 +12,7 @@ import {
 import type { HubAutomationsApi } from "../lib/helm-client";
 import { useHelmStore, type HelmState } from "../store/useHelmStore";
 import { AgentsView } from "../views/AgentsView";
-import { AutomationsView } from "../views/AutomationsView";
+import { AutomationsWorkspace } from "../views/AutomationsView";
 import { BoardView } from "../views/BoardView";
 import { DictationSettings } from "../views/DictationSettings";
 import { HabitsSettings } from "../views/HabitsSettings";
@@ -545,7 +545,7 @@ describe("settings and app editors", () => {
     } as unknown as AutomationSource);
     const view = (tab: "code" | "overview", code = "export const run = 1;") => {
       const detail = { source: source(code), summary: { manifest: source(code).manifest, lastRunAt: null, lastRunStatus: null, recentNPlusOneCount: 0, recentErrorCount: 0 } };
-      return dom.mount(<AutomationsView api={{} as HubAutomationsApi} initial={{ automations: [detail.summary], detail, tab } as never} />);
+      return dom.mount(<AutomationsWorkspace kind="headless" api={{} as HubAutomationsApi} initial={{ automations: [detail.summary], detail, tab } as never} />);
     };
     let page = await view("code");
     await type(field(page.container, "Code (run)"), "export const run = 2;");

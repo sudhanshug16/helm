@@ -88,8 +88,7 @@ describe("Web Notification parser (Slack + generic)", () => {
     );
     expect(chan).toMatchObject({
       source: "slack",
-      sender: "Jane Doe",
-      channel: "#engineering",
+      title: "Jane Doe in #engineering",
       subtitle: "Slack · #engineering",
       deepLink: "https://app.slack.com/archives/C09ENG999/p1700000000123456",
     });
@@ -106,9 +105,7 @@ describe("Web Notification parser (Slack + generic)", () => {
     );
     expect(dm).toMatchObject({
       source: "slack",
-      sender: "Alex",
-      isDm: true,
-      isMention: true,
+      title: "Alex",
       subtitle: "Slack · Direct message",
       deepLink: "https://app.slack.com/client/T01ABC/D01DM9999",
     });
@@ -124,32 +121,27 @@ describe("Web Notification parser (Slack + generic)", () => {
       { id: "n4", title: "#ops-alerts (NoScrubs)", body: "Deploy finished", pageUrl: "https://app.slack.com/client/T01/C01" },
       { tabId: 8, appId: "app_slack", appName: "Slack" },
     );
-    expect(chanWithWorkspace.channel).toBe("#ops-alerts");
-    expect(chanWithWorkspace.isDm).toBeUndefined();
+    expect(chanWithWorkspace.title).toBe("#ops-alerts");
     expect(chanWithWorkspace.subtitle).toBe("Slack · #ops-alerts");
 
     const privateChan = parseWebNotification(
       { id: "n5", title: "New message in exec-ops (NoScrubs)", body: "Update posted", pageUrl: "https://app.slack.com/client/T01/G01PRIV999" },
       { tabId: 8, appId: "app_slack", appName: "Slack" },
     );
-    expect(privateChan.channel).toBe("exec-ops");
-    expect(privateChan.isDm).toBeUndefined();
+    expect(privateChan.title).toBe("exec-ops");
     expect(privateChan.subtitle).toBe("Slack · exec-ops");
 
     const fromInChan = parseWebNotification(
       { id: "n6", title: "New message from Priya in #support", body: "Customer ticket", pageUrl: "https://app.slack.com/client/T01/C01" },
       { tabId: 8, appId: "app_slack", appName: "Slack" },
     );
-    expect(fromInChan.sender).toBe("Priya");
-    expect(fromInChan.channel).toBe("#support");
-    expect(fromInChan.isDm).toBeUndefined();
+    expect(fromInChan.title).toBe("Priya in #support");
     expect(fromInChan.subtitle).toBe("Slack · #support");
 
     const unknownTitle = parseWebNotification(
       { id: "n7", title: "NoScrubs", body: "Alice: hey team", pageUrl: "https://app.slack.com/client/T01/C01", tag: "C09ENG999" },
       { tabId: 8, appId: "app_slack", appName: "Slack" },
     );
-    expect(unknownTitle.isDm).toBeUndefined();
     expect(unknownTitle.subtitle).toBe("Slack");
   });
 });
@@ -195,7 +187,7 @@ describe("Sidebar vertical sub-tabs, context menu, and unread badges", () => {
   test("Web App keeps full width (no right-edge gutter) with its header loading strip; Ask Helm lives in the sidebar", () => {
     renderState({
       mode: "live", section: "app", activeAppId: "app_slack", webApps: [slackApp],
-      browserTabs: [tab({ tabId: 1, appId: "app_slack", loading: true })], agentDrawerOpen: false,
+      browserTabs: [tab({ tabId: 1, appId: "app_slack", loading: true })],
     });
     const viewHtml = renderToStaticMarkup(<BrowserView />);
     expect(viewHtml).toContain('data-loading-strip="true"');

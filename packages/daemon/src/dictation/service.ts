@@ -335,11 +335,7 @@ export class DictationService {
   }
 
   private hubProxy(provider: HubProxiedDictationProvider): { baseUrl: string; apiKey: string } | undefined {
-    try {
-      return this.deps.getHubProxyOverride?.(provider);
-    } catch {
-      return undefined;
-    }
+    return this.deps.getHubProxyOverride?.(provider);
   }
 
   /** API key for a batch STT / polish call: the hub key when the hub proxy is on, else the provider key. */
@@ -443,7 +439,7 @@ export class DictationService {
       gemini: geminiKey,
       anthropic: anthropicKey,
     };
-    const chosenPolish = this.resolvePolishEngine(config, activeProvider, polishKeyMap);
+    const chosenPolish = this.resolvePolishCandidates(config, activeProvider, polishKeyMap)[0];
 
     return {
       ready: !!activeProvider,
@@ -482,12 +478,27 @@ export class DictationService {
     return out;
   }
 
-  private resolvePolishEngine(
-    config: DictationConfig,
-    sttProvider: DictationEngine | undefined,
-    keys: Record<Exclude<DictationPolishProvider, "auto">, { value: string; source: string } | undefined>,
-  ): { provider: Exclude<DictationPolishProvider, "auto">; model: string; apiKey: string } | undefined {
-    return this.resolvePolishCandidates(config, sttProvider, keys)[0];
+  /** Smart Polish with fallback across the configured engines; undefined when none returned text. */
+  private async polishWithFallback(text: string, config: DictationConfig, sttProvider: DictationEngine, appName: string | undefined): Promise<string | undefined> {
+    const keys = {
+      groq: this.providerKey("groq"),
+      openai: this.providerKey("openai"),
+      gemini: this.providerKey("gemini"),
+      anthropic: this.resolveKey("anthropic_api_key", ["ANTHROPIC_API_KEY"]),
+    };
+    for (const polishEngine of this.resolvePolishCandidates(config, sttProvider, keys)) {
+      try {
+        const cleaned = await this.polishText(text, config, polishEngine, appName);
+        if (cleaned) return applyDictationSnippets(cleaned, config.snippets);
+      } catch (error) {
+        this.deps.logger?.warn("dictation polish failed; trying fallback or raw transcript", {
+          provider: polishEngine.provider,
+          model: polishEngine.model,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      }
+    }
+    return undefined;
   }
 
   /**
@@ -619,28 +630,10 @@ export class DictationService {
         finalText = withSnippets;
 
         if (wantPolish && withSnippets) {
-          const keys = {
-            groq: this.providerKey("groq"),
-            openai: this.providerKey("openai"),
-            gemini: this.providerKey("gemini"),
-            anthropic: this.resolveKey("anthropic_api_key", ["ANTHROPIC_API_KEY"]),
-          };
-          const candidates = this.resolvePolishCandidates(config, engine, keys);
-          for (const polishEngine of candidates) {
-            try {
-              const cleaned = await this.polishText(withSnippets, config, polishEngine, input.appName);
-              if (cleaned) {
-                finalText = applyDictationSnippets(cleaned, config.snippets);
-                polished = true;
-                break;
-              }
-            } catch (error) {
-              this.deps.logger?.warn("dictation polish failed; trying fallback or raw transcript", {
-                provider: polishEngine.provider,
-                model: polishEngine.model,
-                error: error instanceof Error ? error.message : String(error),
-              });
-            }
+          const cleaned = await this.polishWithFallback(withSnippets, config, engine, input.appName);
+          if (cleaned !== undefined) {
+            finalText = cleaned;
+            polished = true;
           }
         }
       }
@@ -758,28 +751,10 @@ export class DictationService {
     if (input.alreadyPolished) {
       polished = true;
     } else if (config.polish && !input.rawOnly && withSnippets) {
-      const keys = {
-        groq: this.providerKey("groq"),
-        openai: this.providerKey("openai"),
-        gemini: this.providerKey("gemini"),
-        anthropic: this.resolveKey("anthropic_api_key", ["ANTHROPIC_API_KEY"]),
-      };
-      const candidates = this.resolvePolishCandidates(config, input.provider, keys);
-      for (const polishEngine of candidates) {
-        try {
-          const cleaned = await this.polishText(withSnippets, config, polishEngine, input.appName);
-          if (cleaned) {
-            finalText = applyDictationSnippets(cleaned, config.snippets);
-            polished = true;
-            break;
-          }
-        } catch (error) {
-          this.deps.logger?.warn("dictation polish failed on streamed transcript; trying fallback or raw", {
-            provider: polishEngine.provider,
-            model: polishEngine.model,
-            error: error instanceof Error ? error.message : String(error),
-          });
-        }
+      const cleaned = await this.polishWithFallback(withSnippets, config, input.provider, input.appName);
+      if (cleaned !== undefined) {
+        finalText = cleaned;
+        polished = true;
       }
     }
 

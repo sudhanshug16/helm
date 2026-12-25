@@ -27,12 +27,6 @@ import type { AutomationStore } from "./store";
 /** Thrown inside a run when a budget limit is hit; ends the run with status `budget_exceeded`. */
 export class AutomationBudgetExceededError extends Error {
   override readonly name = "AutomationBudgetExceededError";
-  constructor(
-    message: string,
-    readonly limit: "maxMcpCalls" | "maxCallsPerTool" | "maxDurationMs" | "maxRowsReturned" | "nPlusOne",
-  ) {
-    super(message);
-  }
 }
 
 /** An MCP tool returned `isError: true`. */
@@ -361,9 +355,9 @@ export class AutomationRunner {
       if (opts.allowServer && !opts.allowServer(serverId)) throw new Error(serverDeniedMessage(opts.allowServer, [serverId]));
       if (controller.signal.aborted) throw budgetError ?? new Error("automation run aborted");
       const remainingMs = deadline - Date.now();
-      if (remainingMs <= 0) fail(new AutomationBudgetExceededError(`maxDurationMs (${budget.maxDurationMs}) exceeded`, "maxDurationMs"));
+      if (remainingMs <= 0) fail(new AutomationBudgetExceededError(`maxDurationMs (${budget.maxDurationMs}) exceeded`));
       if (telemetry.mcpCalls + 1 > budget.maxMcpCalls) {
-        fail(new AutomationBudgetExceededError(`maxMcpCalls (${budget.maxMcpCalls}) exceeded calling ${serverId}:${tool}`, "maxMcpCalls"));
+        fail(new AutomationBudgetExceededError(`maxMcpCalls (${budget.maxMcpCalls}) exceeded calling ${serverId}:${tool}`));
       }
       const key = `${serverId}:${tool}`;
       const count = (telemetry.callsByTool[key] ?? 0) + 1;
@@ -382,7 +376,7 @@ export class AutomationRunner {
           log("warn", `N+1 suspected: ${warning.message}`);
         }
         if (budget.blockOnNPlusOne) {
-          fail(new AutomationBudgetExceededError(`N+1 blocked: ${key} called more than maxCallsPerTool (${budget.maxCallsPerTool}) times`, "nPlusOne"));
+          fail(new AutomationBudgetExceededError(`N+1 blocked: ${key} called more than maxCallsPerTool (${budget.maxCallsPerTool}) times`));
         }
       }
       // Generic convention: remainingCalls counts THIS call (servers refuse < 1), so the last allowed call sends 1.
@@ -414,7 +408,7 @@ export class AutomationRunner {
         result = await this.deps.mcp.callTool(serverId, tool, args, { meta, timeoutMs: Math.max(1, Math.floor(remainingMs)), signal: controller.signal });
       } catch (e) {
         if (budgetError) throw budgetError;
-        if (Date.now() >= deadline) fail(new AutomationBudgetExceededError(`maxDurationMs (${budget.maxDurationMs}) exceeded during ${key}`, "maxDurationMs"));
+        if (Date.now() >= deadline) fail(new AutomationBudgetExceededError(`maxDurationMs (${budget.maxDurationMs}) exceeded during ${key}`));
         throw e;
       }
       const value = decodeMcpResult(result);
@@ -429,10 +423,10 @@ export class AutomationRunner {
         };
         telemetry.nPlusOneWarnings.push(warning);
         log("warn", `Backend N+1 reported: ${warning.message}`);
-        if (budget.blockOnNPlusOne) fail(new AutomationBudgetExceededError(`N+1 blocked: ${warning.message}`, "nPlusOne"));
+        if (budget.blockOnNPlusOne) fail(new AutomationBudgetExceededError(`N+1 blocked: ${warning.message}`));
       }
       if (telemetry.rowsReturned > budget.maxRowsReturned) {
-        fail(new AutomationBudgetExceededError(`maxRowsReturned (${budget.maxRowsReturned}) exceeded: ${telemetry.rowsReturned} rows`, "maxRowsReturned"));
+        fail(new AutomationBudgetExceededError(`maxRowsReturned (${budget.maxRowsReturned}) exceeded: ${telemetry.rowsReturned} rows`));
       }
       if (result.isError) {
         throw new AutomationMcpToolError(`${key} failed: ${stringify(value)}`.slice(0, 1_000), serverId, tool);
@@ -497,7 +491,7 @@ export class AutomationRunner {
       const factory = compileAutomation(source.code, manifest.entryFile);
       const timeout = new Promise<never>((_, reject) => {
         timer = setTimeout(() => {
-          const err = new AutomationBudgetExceededError(`maxDurationMs (${budget.maxDurationMs}) exceeded`, "maxDurationMs");
+          const err = new AutomationBudgetExceededError(`maxDurationMs (${budget.maxDurationMs}) exceeded`);
           budgetError ??= err;
           controller.abort(err);
           reject(err);

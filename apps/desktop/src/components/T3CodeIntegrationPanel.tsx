@@ -7,7 +7,7 @@ import { mcpOAuthApi } from "../lib/helm-client";
 import { activeProjects } from "../lib/presentation";
 import { errorText, useHelmStore, type HelmState } from "../store/useHelmStore";
 import { signInMcpOAuth } from "./McpOAuth";
-import { cx, Panel, Pill, Spinner, Toggle, useAction, type Tone } from "./ui";
+import { cx, Panel, Pill, Spinner, Toggle, useAction, useCopy, type Tone } from "./ui";
 
 /* ------------------------------- pure helpers ------------------------------ */
 
@@ -152,11 +152,11 @@ export const connectT3Server = (callSystem: CallSystem, input: T3CodeConnectInpu
 
 /** Copyable one-line fix command (e.g. `tailscale serve …`) shown under a refused-connection error. */
 function T3FixCommand({ command }: { command: string }) {
-  const [copied, setCopied] = useState(false);
+  const { copied, copy } = useCopy();
   return <div className="flex min-w-0 items-center gap-2 rounded-md border border-line bg-raised px-2 py-1.5" aria-label="T3 Code fix command">
     <code className="min-w-0 flex-1 truncate font-mono text-2xs text-fg-2" title={command}>{command}</code>
     <button type="button" className="btn h-6 shrink-0 px-2 text-xs" aria-label="Copy fix command"
-      onClick={() => void navigator.clipboard.writeText(command).then(() => setCopied(true), () => useHelmStore.getState().notify("Couldn’t copy to the clipboard"))}>
+      onClick={() => copy(command)}>
       {copied ? <Check size={11} /> : <Copy size={11} />} {copied ? "Copied" : "Copy"}</button>
   </div>;
 }

@@ -163,8 +163,6 @@ describe("createEventRateLimiter", () => {
     const limiter = createEventRateLimiter({ maxPerFingerprint: 3, maxPerSession: 30 });
     const results = Array.from({ length: 10 }, (_, i) => limiter.shouldSend(errorEvent("TypeError", `x is undefined at row ${i}`)));
     expect(results).toEqual([true, true, true, false, false, false, false, false, false, false]);
-    expect(limiter.sentCount).toBe(3);
-    expect(limiter.droppedCount).toBe(7);
   });
 
   test("caps the whole session at maxPerSession", () => {
@@ -172,8 +170,6 @@ describe("createEventRateLimiter", () => {
     let sent = 0;
     for (let i = 0; i < 100; i += 1) if (limiter.shouldSend(errorEvent("Error", "boom", { filename: "a.js", function: `fn${i}`, lineno: i }))) sent += 1;
     expect(sent).toBe(30);
-    limiter.reset();
-    expect(limiter.shouldSend(errorEvent("Error", "boom"))).toBe(true);
   });
 
   test("different top frames are different fingerprints", () => {

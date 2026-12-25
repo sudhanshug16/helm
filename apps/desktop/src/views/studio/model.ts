@@ -19,7 +19,6 @@ import {
   type StudioActionAvailability,
   type StudioComponent,
   type StudioConnectionMetadata,
-  type StudioFilterOp,
   type StudioFormat,
   type StudioListQuery,
   type StudioOp,
@@ -32,10 +31,12 @@ import {
   studioQueryFilters,
 } from "@helm/protocol";
 import {
+  holds,
   STUDIO_SAMPLE_CONNECTION,
   studioSampleMetadata,
   studioSampleParams,
   studioSampleRows,
+  swapIds,
 } from "./starters";
 import { parseDate } from "../../lib/presentation";
 
@@ -184,7 +185,6 @@ export function describeOps(doc: AppDoc, ops: readonly StudioOp[]): string {
 // ---------------------------------------------------------------------------
 
 const isEmpty = (v: unknown) => v === undefined || v === null || v === "" || (Array.isArray(v) && v.length === 0);
-const same = (a: unknown, b: unknown) => a === b || (a !== null && a !== undefined && b !== null && b !== undefined && String(a) === String(b));
 
 function compare(a: unknown, b: unknown): number {
   const missing = (v: unknown) => v === null || v === undefined || v === "";
@@ -195,30 +195,6 @@ function compare(a: unknown, b: unknown): number {
   const sa = String(a);
   const sb = String(b);
   return sa < sb ? -1 : sa > sb ? 1 : 0;
-}
-
-/** Local mirror of server filter semantics, used only on sample rows. */
-export function filterHolds(op: StudioFilterOp, actual: unknown, expected: unknown): boolean {
-  switch (op) {
-    case "eq":
-      return same(actual, expected);
-    case "neq":
-      return !same(actual, expected);
-    case "in":
-      return (Array.isArray(expected) ? expected : [expected]).some((v) => same(actual, v));
-    case "gt":
-      return actual != null && compare(actual, expected) > 0;
-    case "gte":
-      return actual != null && compare(actual, expected) >= 0;
-    case "lt":
-      return actual != null && compare(actual, expected) < 0;
-    case "lte":
-      return actual != null && compare(actual, expected) <= 0;
-    case "ilike":
-      return actual != null && String(actual).toLowerCase().includes(String(expected ?? "").toLowerCase());
-    case "is_null":
-      return expected === false ? actual != null : actual == null;
-  }
 }
 
 /** The table a list query feeds, if any. */
@@ -307,7 +283,7 @@ function sampleQueryResult(
     for (const filter of studioQueryFilters(q)) {
       if (!("input" in filter.value)) continue;
       const resolved = resolveStudioFilter(doc, filter, run.params, state);
-      if (resolved) rows = rows.filter((row) => filterHolds(resolved.op, readField(row, resolved.field), resolved.value));
+      if (resolved) rows = rows.filter((row) => holds(resolved.op, readField(row, resolved.field), resolved.value, compare));
     }
     const sort = effectiveSort(doc, queryId, state);
     if (sort) rows = [...rows].sort((a, b) => compare(readField(a, sort.field), readField(b, sort.field)) * (sort.dir === "desc" ? -1 : 1));
@@ -350,13 +326,7 @@ export function requiredParams(doc: AppDoc, pageId: PageId): string[] {
 /** Replace the template's App id and Home page id so its pages and links land on an existing blank draft. */
 export function retargetTemplate(template: AppDoc, appId: AppId, homePageId: PageId): AppDoc {
   const swap = new Map<string, string>([[template.id, appId], [template.homePageId, homePageId]]);
-  const walk = (value: unknown): unknown => {
-    if (typeof value === "string") return swap.get(value) ?? value;
-    if (Array.isArray(value)) return value.map(walk);
-    if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([k, v]) => [swap.get(k) ?? k, walk(v)]));
-    return value;
-  };
-  return walk(template) as AppDoc;
+  return swapIds(template, swap) as AppDoc;
 }
 
 /**

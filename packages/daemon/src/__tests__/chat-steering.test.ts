@@ -3,7 +3,7 @@ import { ACP_DEFAULT_ALLOWED_TOOLS, DEFAULT_RISK_VERDICTS, type AgentRole, type 
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { steeredCursor, steeringLine } from "../acp/prompt";
+import { steeredCursor } from "../acp/prompt";
 import { cleanupDirs, sleep, startDaemon, until, type TestDaemon } from "./helpers";
 
 /**
@@ -138,10 +138,6 @@ afterAll(async () => {
 });
 
 describe("prompt helpers for steering", () => {
-  test("steeringLine matches the transcript prompt format", () => {
-    expect(steeringLine({ id: "msg_1", authorName: "Owner", authorId: "owner", authorType: "owner", content: "use staging" })).toBe("[msg_1] Owner (owner): use staging");
-  });
-
   test("steeredCursor moves over steered messages and stops at the first undelivered one", () => {
     const h = [
       { id: "m1", content: "start" },

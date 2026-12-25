@@ -1,4 +1,4 @@
-import { STUDIO_STRIPE_LIST_TOOLS, type StudioResourceMeta, type StudioRow } from "@helm/protocol";
+import { STUDIO_METADATA_TOOL, STUDIO_READ_TOOLS, STUDIO_STRIPE_LIST_TOOLS, type StudioResourceMeta, type StudioRow } from "@helm/protocol";
 import type { McpServerConfig, McpToolInfo } from "../tools/mcp-client";
 
 // Stripe's list tools return full objects. Publish only the scalar fields we
@@ -14,7 +14,7 @@ const columns: Record<typeof STUDIO_STRIPE_LIST_TOOLS[number], string[]> = {
 const numeric = new Set(["balance", "total", "amount_due", "amount_paid", "amount", "amount_received", "unit_amount", "created", "start_date", "cancel_at"]);
 
 export function stripeResources(server: McpServerConfig | undefined, tools: McpToolInfo[]): StudioResourceMeta[] {
-  if (!server || tools.some((t) => t.name === "schema_describe" || t.name === "records_query")) return [];
+  if (!server || tools.some((t) => t.name === STUDIO_METADATA_TOOL || t.name === STUDIO_READ_TOOLS.list)) return [];
   if (!/(^|[^a-z])stripe([^a-z]|$)/i.test(`${server.id} ${server.name}`) &&
       !tools.some((t) => t.name === "get_stripe_account_info" || t.name === "list_payment_intents")) return [];
   return STUDIO_STRIPE_LIST_TOOLS.flatMap((name) => {

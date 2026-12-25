@@ -3,7 +3,7 @@ import { Square } from "lucide-react";
 import { isTerminalRunStatus, type AgentRun, type TaskId, type ThreadId } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { runDuration, textLabel } from "../lib/presentation";
-import { t3WatchesForTask, t3WatchesForThread, t3WatchPhase } from "../lib/t3-watches";
+import { t3WatchesForThread, t3WatchPhase } from "../lib/t3-watches";
 import { upsert, useHelmStore, type HelmState } from "../store/useHelmStore";
 import { SecretRequestCard, selectThreadSecretRequests } from "./SecretRequestCard";
 import { T3RunBar } from "./T3Status";
@@ -14,22 +14,21 @@ const idleSummary: Partial<Record<AgentRun["status"], string>> = {
   queued: "Queued…", running: "Thinking…", waiting_input: "Waiting for input",
 };
 
-/** The live (non-terminal) run for a thread — or, with no thread yet, for the task — newest first. */
-export function selectLiveRun(threadId?: ThreadId, taskId?: TaskId) {
+/** The newest live (non-terminal) run for a thread. */
+export function selectLiveRun(threadId: ThreadId) {
   return (state: HelmState): AgentRun | undefined => {
     let live: AgentRun | undefined;
     for (const run of state.runs) {
-      if (isTerminalRunStatus(run.status)) continue;
-      if (threadId ? run.threadId !== threadId : !taskId || run.taskId !== taskId) continue;
+      if (isTerminalRunStatus(run.status) || run.threadId !== threadId) continue;
       if (!live || (run.startedAt ?? "") > (live.startedAt ?? "")) live = run;
     }
     return live;
   };
 }
 
-/** Running / waiting-for-input T3 Code watches for a thread — or, with no thread yet, for the task. */
-export function selectActiveT3Watches(threadId?: ThreadId, taskId?: TaskId) {
-  return (state: HelmState) => (threadId ? t3WatchesForThread(state, threadId) : t3WatchesForTask(state, taskId))
+/** Running / waiting-for-input T3 Code watches for a thread. */
+export function selectActiveT3Watches(threadId: ThreadId) {
+  return (state: HelmState) => t3WatchesForThread(state, threadId)
     .filter((watch) => { const phase = t3WatchPhase(watch); return phase === "running" || phase === "waiting_input"; });
 }
 
@@ -39,11 +38,11 @@ export function selectActiveT3Watches(threadId?: ThreadId, taskId?: TaskId) {
  * even before (or after) any live run row — so the agent can be unblocked. High-impact actions have
  * no approval card: the agent asks in plain chat and the reply is the go-ahead.
  */
-export function ActiveRunBar({ threadId, taskId }: { threadId?: ThreadId; taskId?: TaskId }) {
-  const run = useHelmStore(selectLiveRun(threadId, taskId));
+export function ActiveRunBar({ threadId, taskId }: { threadId: ThreadId; taskId?: TaskId }) {
+  const run = useHelmStore(selectLiveRun(threadId));
   const secrets = useHelmStore(useShallow(selectThreadSecretRequests(threadId, taskId)));
   // A Helm run can finish while T3 Code keeps working: show those too, stacked under Helm's bar.
-  const t3 = useHelmStore(useShallow(selectActiveT3Watches(threadId, taskId)));
+  const t3 = useHelmStore(useShallow(selectActiveT3Watches(threadId)));
   const call = useHelmStore((state) => state.call);
   const stop = useAction();
   const [now, setNow] = useState(() => Date.now());

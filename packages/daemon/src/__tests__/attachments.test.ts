@@ -93,7 +93,7 @@ describe("AttachmentStore", () => {
     expect(saved).toEqual({ id: saved.id, kind: "image", name: "shot.png", mimeType: "image/png", url: `/api/attachments/${saved.id}`, sizeBytes: PNG.length });
     expect(isAttachmentId(saved.id)).toBe(true);
     const file = store.get(saved.id)!;
-    expect(file).toEqual({ id: saved.id, path: join(store.dir, `${saved.id}.png`), name: "shot.png", mimeType: "image/png", sizeBytes: PNG.length });
+    expect(file).toEqual({ path: join(store.dir, `${saved.id}.png`), name: "shot.png", mimeType: "image/png", sizeBytes: PNG.length });
     expect(new Uint8Array(readFileSync(file.path))).toEqual(PNG);
     expect(readdirSync(store.dir).filter((f) => f.endsWith(".tmp"))).toEqual([]);
 

@@ -38,7 +38,7 @@ function snapshot(patch: Partial<ActivitySnapshot> = {}): ActivitySnapshot {
 }
 
 /** Manual timers so debounce / flush windows are deterministic. */
-function harness(opts: { enabled?: () => boolean; online?: () => boolean; fail?: boolean } = {}) {
+function harness(opts: { enabled?: () => boolean; online?: () => boolean; fail?: () => boolean } = {}) {
   let now = T0;
   let seq = 0;
   const timers = new Map<number, { at: number; fn: () => void }>();
@@ -46,7 +46,7 @@ function harness(opts: { enabled?: () => boolean; online?: () => boolean; fail?:
   let ids = 0;
   const tracker = new ActivityTracker({
     send: async (batch) => {
-      if (opts.fail) throw new Error("offline");
+      if (opts.fail?.()) throw new Error("offline");
       sent.push(structuredClone(batch));
     },
     isEnabled: opts.enabled,
@@ -216,10 +216,14 @@ describe("ActivityTracker", () => {
     await h.go({ section: "memory" }, 3_000);
     expect(h.sent.flatMap((b) => b.entries).map((e) => e.kind)).toEqual(expect.arrayContaining(["board", "memory"]));
 
-    const failing = harness({ fail: true });
+    let fail = true;
+    const failing = harness({ fail: () => fail });
     await failing.go({ section: "board" }, 2_000);
     await failing.tracker.flush();
     expect(failing.sent).toHaveLength(0);
+    fail = false;
+    await failing.tracker.flush();
+    expect(failing.sent.flatMap((b) => b.entries).map((e) => e.kind)).toEqual(["board"]);
 
     h.tracker.clear();
     expect(h.tracker.getRecentActivity()).toEqual([]);

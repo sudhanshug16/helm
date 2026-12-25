@@ -1,5 +1,6 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, isAbsolute } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { isAbsolute } from "node:path";
+import { writePrivateJson } from "../config";
 import { buildChildPath, childEnv } from "../util/child-path";
 
 /** `which` over the enriched PATH, so Homebrew/user-installed CLIs resolve under a GUI/launchd daemon. */
@@ -82,8 +83,7 @@ export class CliRunner {
 
   private persist(): void {
     if (!this.file) return;
-    mkdirSync(dirname(this.file), { recursive: true, mode: 0o700 });
-    writeFileSync(this.file, JSON.stringify([...this.custom.values()], null, 2), { mode: 0o600 });
+    writePrivateJson(this.file, [...this.custom.values()]);
   }
 
   register(input: { name: string; path?: string; description?: string }): CliInfo {

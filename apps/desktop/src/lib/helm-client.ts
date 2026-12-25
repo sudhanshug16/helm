@@ -1,5 +1,5 @@
 import {
-  Attachment, DaemonSystemMethods, HelmServerFrame, newId, parseRpcParams, PROTOCOL_VERSION, RpcMethods, RpcResponse,
+  Attachment, DaemonSystemMethods, HelmServerFrame, newId, normalizePodUrl, parseRpcParams, PROTOCOL_VERSION, RpcMethods, RpcResponse,
   type DaemonSystemInput, type DaemonSystemMethod, type DaemonSystemOutput,
   type ClientUpdateRegistration, type HelmStreamEvent, type RpcErrorCode, type RpcInput, type RpcMethod, type RpcOutput,
 } from "@helm/protocol";
@@ -7,21 +7,7 @@ import {
 export const DEFAULT_DAEMON = "http://127.0.0.1:4242";
 const DAEMON_KEY = "helm.daemon";
 
-export function normalizeDaemonUrl(value: string): string {
-  const entered = value.trim();
-  const hasScheme = entered.includes("://");
-  const bareIpv6 = !hasScheme && /^[a-f0-9:]+$/i.test(entered) && entered.indexOf(":") !== entered.lastIndexOf(":");
-  const address = bareIpv6 ? `[${entered}]` : entered;
-  const authority = address.replace(/\/$/, "");
-  const hasPort = authority.startsWith("[") ? authority.includes("]:") : authority.includes(":");
-  const url = new URL(hasScheme ? address : `http://${address}`);
-  if (!hasScheme && !hasPort) url.port = "4242";
-  if (!["http:", "https:"].includes(url.protocol) || url.username || url.password ||
-      url.pathname !== "/" || url.search || url.hash) {
-    throw new Error("Use a daemon origin such as http://127.0.0.1:4242.");
-  }
-  return url.origin;
-}
+export const normalizeDaemonUrl = normalizePodUrl;
 
 export function saveDaemonUrl(origin: string) {
   try { localStorage.setItem(DAEMON_KEY, origin); } catch { /* storage may be disabled */ }

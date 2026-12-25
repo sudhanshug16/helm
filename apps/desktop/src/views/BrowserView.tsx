@@ -5,7 +5,6 @@ import {
 } from "lucide-react";
 import type { PodBrowserTab, WebApp } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
-import { AgentDrawer } from "../components/AgentDrawer";
 import { BrowserCanvas } from "../components/BrowserCanvas";
 import {
   BookmarksBar, BookmarkStarButton, BrowserSidePanel, ExtensionActionButtons, FindBar, TargetUrlBar,
@@ -247,15 +246,14 @@ export function useRefocusTabOnClose(open: boolean, tabId: number | undefined): 
 /**
  * Main stage: the page viewport with its floating chrome (Find card, agent status pill, hover-link
  * preview) — none of them in-flow, so the viewport never moves or resizes
- * when they appear — plus the docked BrowserSidePanel and Agent Drawer beside it.
+ * when they appear — plus the docked BrowserSidePanel beside it.
  */
 function Stage({ tab, empty, onOpenUrl }: {
   tab?: PodBrowserTab; empty: ReactNode; onOpenUrl?: (url: string, background?: boolean) => void;
 }) {
-  const { drawerOpen, findOpen, native } = useHelmStore(useShallow((state) => ({
-    drawerOpen: state.agentDrawerOpen, findOpen: state.browserFindOpen, native: !!state.nativeBrowser,
+  const { findOpen, native } = useHelmStore(useShallow((state) => ({
+    findOpen: state.browserFindOpen, native: !!state.nativeBrowser,
   })));
-  useRefocusTabOnClose(drawerOpen, native ? tab?.tabId : undefined);
   useRefocusTabOnClose(findOpen, native ? tab?.tabId : undefined);
   const stageRef = useRef<HTMLDivElement>(null);
   const view = tab && (native
@@ -271,7 +269,6 @@ function Stage({ tab, empty, onOpenUrl }: {
       {view ?? empty}
     </div>
     {onOpenUrl && <BrowserSidePanel onOpenUrl={onOpenUrl} />}
-    {drawerOpen && <AgentDrawer contextTabId={tab?.tabId} />}
   </div>;
 }
 
@@ -347,10 +344,6 @@ function AddressBar({ tab }: { tab: PodBrowserTab }) {
     void action.run(() => navigateBrowserTab({ tabId: tab.tabId, url: item.url }));
   };
 
-  useEffect(() => {
-    setSelectedIdx(0);
-  }, [value, editing]);
-
   const submit = (event: FormEvent) => {
     event.preventDefault();
     const picked = suggestions[selectedIdx];
@@ -371,9 +364,9 @@ function AddressBar({ tab }: { tab: PodBrowserTab }) {
   return <form ref={formRef} onSubmit={submit} className="field relative flex h-7 min-w-0 flex-1 items-center gap-1.5 px-2 focus-within:border-line-2">
     <SecurityIndicator url={tab.url} />
     <input aria-label="Address" spellCheck={false} value={value} placeholder={searchEngineOf(prefs).placeholder} autoFocus={!shown}
-      onFocus={(event) => { setEditing(true); event.currentTarget.select(); }}
+      onFocus={(event) => { setEditing(true); setSelectedIdx(0); event.currentTarget.select(); }}
       onBlur={() => setTimeout(() => setEditing(false), 120)}
-      onChange={(event) => setValue(event.target.value)}
+      onChange={(event) => { setValue(event.target.value); setSelectedIdx(0); }}
       onKeyDown={(event) => {
         if (event.key === "Escape") { setValue(shown); setEditing(false); event.currentTarget.blur(); }
         else if (event.key === "ArrowDown" && suggestions.length > 0) {

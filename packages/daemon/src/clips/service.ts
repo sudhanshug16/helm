@@ -22,6 +22,7 @@ import {
 } from "@helm/protocol";
 import type { ToolRegistry } from "../agents/tool-registry";
 import type { DictationService } from "../dictation/service";
+import { escapeHtml } from "../util/html";
 import type { Logger } from "../util/log";
 
 export interface ClipUploadMeta {
@@ -49,22 +50,11 @@ export interface ClipUploadFiles {
   thumb?: Uint8Array;
 }
 
-const VALID_CLIP_ID = /^clp_[0-9A-HJKMNP-TV-Z]{26}$/;
-
 function videoExtForMime(mimeType: string): string {
   const base = mimeType.split(";")[0]?.trim().toLowerCase() ?? "video/webm";
   if (base === "video/mp4") return "mp4";
   if (base === "video/quicktime") return "mov";
   return "webm";
-}
-
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
 }
 
 function formatDurationClock(ms: number): string {
@@ -132,7 +122,7 @@ export class ClipsService {
   }
 
   private clipDir(id: string): string {
-    if (!VALID_CLIP_ID.test(id)) throw new Error("Invalid clip ID");
+    if (!ClipId.safeParse(id).success) throw new Error("Invalid clip ID");
     return join(this.rootDir, id);
   }
 
@@ -175,7 +165,7 @@ export class ClipsService {
     if (!existsSync(this.rootDir)) return [];
     const items: ClipRecord[] = [];
     for (const entry of readdirSync(this.rootDir, { withFileTypes: true })) {
-      if (!entry.isDirectory() || !VALID_CLIP_ID.test(entry.name)) continue;
+      if (!entry.isDirectory() || !ClipId.safeParse(entry.name).success) continue;
       const clip = this.readMeta(entry.name);
       if (clip) items.push(clip);
     }
@@ -222,7 +212,7 @@ export class ClipsService {
     if (!files.video || files.video.byteLength === 0) {
       throw new Error("Video upload is empty");
     }
-    const id = meta.id && VALID_CLIP_ID.test(meta.id) ? meta.id : `clp_${ulid()}`;
+    const id = meta.id && ClipId.safeParse(meta.id).success ? meta.id : `clp_${ulid()}`;
     const dir = this.clipDir(id);
     mkdirSync(dir, { recursive: true });
 

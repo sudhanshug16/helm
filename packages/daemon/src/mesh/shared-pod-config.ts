@@ -34,10 +34,8 @@ const trimUrl = (url: string) => url.trim().replace(/\/+$/, "");
 
 /** Read `<dataDir>/pods.json`; a missing or corrupt file reads as the empty default. */
 export function readSharedPodConfig(file: string): SharedPodConfig {
-  if (!existsSync(file)) return emptySharedPodConfig();
   try {
-    const parsed = SharedPodConfig.safeParse(JSON.parse(readFileSync(file, "utf8")));
-    return parsed.success ? parsed.data : emptySharedPodConfig();
+    return SharedPodConfig.parse(JSON.parse(readFileSync(file, "utf8")));
   } catch {
     return emptySharedPodConfig();
   }

@@ -210,7 +210,7 @@ export interface SettingsEntry {
   keywords: readonly string[];
 }
 
-/** Settings pages, in rail order (titles match the Settings rail). */
+/** Settings pages, in rail order. */
 export const SETTINGS_TABS: readonly SettingsEntry[] = [
   { id: "general", tab: "general", title: "General", keywords: ["appearance", "theme", "pod", "connection", "typing", "preferences"] },
   { id: "habits", tab: "habits", title: "Habits", keywords: ["approvals", "always ask", "allow", "permissions", "confirm", "force push", "send"] },

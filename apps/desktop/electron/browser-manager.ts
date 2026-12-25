@@ -487,13 +487,7 @@ export class BrowserManager {
           this.clearPendingPopoutFocus();
           return;
         }
-        if (!host.window.isFocused()) {
-          if (host.window.isMinimized()) host.window.restore();
-          host.window.show();
-          host.window.moveTop();
-          host.window.focus();
-          if (host.focus.tabOwnsFocus) host.focus.focusTab();
-        }
+        if (!host.window.isFocused()) this.reassertPendingPopoutFocus();
       }, ms);
       timers.add(timer);
     }
@@ -511,6 +505,16 @@ export class BrowserManager {
     win.focus();
     win.moveTop();
     if (isPopoutHost(host)) this.armPendingPopoutFocus(host);
+  }
+
+  /** Show a Settings page in the window that hosts Settings. */
+  private openSettings(section: "settings-browser" | "settings-permissions"): void {
+    if (this.disposed) return;
+    const host = this.popouts.get("section:settings") ?? this.mainHost;
+    if (host.window.isDestroyed()) return;
+    if (!host.window.isFocused()) this.showHostWindow(host);
+    host.window.webContents.send(EVENTS.browserOpenSection, { section });
+    this.focusShell(host);
   }
 
   /** The shell window currently hosting `section` (its pop-out window if popped out, else the main window). */
@@ -592,14 +596,7 @@ export class BrowserManager {
         const tab = [...this.tabs.values()].find((item) => item.view?.webContents === wc);
         if (tab) this.closeTab(tab.info.tabId);
       },
-      openExtensionsSettings: () => {
-        if (this.disposed) return;
-        const host = this.popouts.get("section:settings") ?? this.mainHost;
-        if (host.window.isDestroyed()) return;
-        if (!host.window.isFocused()) this.showHostWindow(host);
-        host.window.webContents.send(EVENTS.browserOpenSection, { section: "settings-browser" });
-        this.focusShell(host);
-      },
+      openExtensionsSettings: () => this.openSettings("settings-browser"),
       onChanged: (extensions) => this.broadcast(EVENTS.browserExtensionsChanged, extensions),
     }, opts.appRoot);
     this.icons = new AppIconCache({
@@ -817,11 +814,6 @@ export class BrowserManager {
       this.win.webContents.send(EVENTS.browserOpenSection, { section: target.section, ...(tabId !== undefined && { tabId }) });
     }
     return { poppedOut: this.listPopouts() };
-  }
-
-  /** Live pop-out windows, with or without tabs (kept on-screen across monitor changes by the window-state tracker). */
-  popoutWindows(): BrowserWindow[] {
-    return [...this.popouts.values()].map((host) => host.window).filter((popWin) => !popWin.isDestroyed());
   }
 
   /** A pop-out shell window with its own focus controller, chrome overlays and Back / Forward inputs. */
@@ -1599,17 +1591,20 @@ export class BrowserManager {
     this.sessionTimer = setTimeout(() => {
       this.sessionTimer = undefined;
       if (this.disposed) return;
-      const browserTabs = [...this.tabs.values()]
-        .filter((t) => !t.info.appId)
-        .map((t) => ({
-          url: t.info.url,
-          ...(t.info.title && { title: t.info.title }),
-          ...(t.info.favIconUrl && { favIconUrl: t.info.favIconUrl }),
-          pinned: t.info.pinned,
-          active: t.info.active,
-        }));
-      this.storage.saveSession(browserTabs);
+      this.saveSessionNow();
     }, 500);
+  }
+
+  private saveSessionNow(): void {
+    this.storage.saveSession([...this.tabs.values()]
+      .filter((t) => !t.info.appId)
+      .map((t) => ({
+        url: t.info.url,
+        ...(t.info.title && { title: t.info.title }),
+        ...(t.info.favIconUrl && { favIconUrl: t.info.favIconUrl }),
+        pinned: t.info.pinned,
+        active: t.info.active,
+      })));
   }
 
   private restoreSessionIfEnabled(): void {
@@ -2015,16 +2010,7 @@ export class BrowserManager {
     this.overlays.dispose();
     this.banners.dispose();
     // Persist the current Browser tabs synchronously before tearing them down.
-    const browserTabs = [...this.tabs.values()]
-      .filter((t) => !t.info.appId)
-      .map((t) => ({
-        url: t.info.url,
-        ...(t.info.title && { title: t.info.title }),
-        ...(t.info.favIconUrl && { favIconUrl: t.info.favIconUrl }),
-        pinned: t.info.pinned,
-        active: t.info.active,
-      }));
-    this.storage.saveSession(browserTabs);
+    this.saveSessionNow();
     this.storage.flush();
     this.extensions.dispose();
     if (!this.win.isDestroyed()) {
@@ -2320,7 +2306,7 @@ export class BrowserManager {
     return workspaces.length ? { cookieD, workspaces } : null;
   }
 
-  /** Push lightweight overlay state (hover link preview, page loading bar) directly into the tab's isolated preload so overlays float above the page with zero layout shift. */
+  /** Push lightweight overlay state (hover link preview) directly into the tab's isolated preload so overlays float above the page with zero layout shift. */
   private sendTabOverlay(tab: Tab, channel: string, payload: unknown): void {
     if (this.disposed || !tab.view || tab.view.webContents.isDestroyed()) return;
     try { tab.view.webContents.send(channel, payload); } catch { /* ignore closing webContents */ }
@@ -2330,9 +2316,6 @@ export class BrowserManager {
     if (!tab.view) return;
     const contents = tab.view.webContents;
     const refresh = () => this.refresh(tab);
-    // Web Apps and Browser tabs both draw the shell header's `LoadingStrip` now, so the page's own fixed top loading bar
-    // (`EVENTS.tabLoading` in `tab-preload.ts`) stays off: a second bar would paint over the page right under the header.
-    const clearPageLoadingBar = () => this.sendTabOverlay(tab, EVENTS.tabLoading, false);
     contents.on("focus", () => this.onTabFocus(tab));
     contents.on("blur", () => this.syncTabFocus(tab));
     // Clicks / key presses in the page prove it holds focus (covers a focus move no event reported).
@@ -2345,7 +2328,6 @@ export class BrowserManager {
     contents.on("did-start-loading", refresh);
     contents.on("did-stop-loading", refresh);
     contents.on("dom-ready", () => {
-      clearPageLoadingBar();
       // The page read its starting state from `tabFocusForPage`; re-push in case an update raced the navigation.
       this.syncTabFocus(tab, true);
     });
@@ -3010,14 +2992,7 @@ export class BrowserManager {
         { type: "separator" },
         {
           label: "Site Permissions…",
-          click: () => {
-            if (this.disposed) return;
-            const settingsHost = this.popouts.get("section:settings") ?? this.mainHost;
-            if (settingsHost.window.isDestroyed()) return;
-            if (!settingsHost.window.isFocused()) this.showHostWindow(settingsHost);
-            settingsHost.window.webContents.send(EVENTS.browserOpenSection, { section: "settings-permissions" });
-            this.focusShell(settingsHost);
-          },
+          click: () => this.openSettings("settings-permissions"),
         },
       );
     }

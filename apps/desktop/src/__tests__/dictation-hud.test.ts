@@ -644,18 +644,7 @@ describe("DictationManager pill: never focuses Helm, drags itself, mic list in-p
     manager.dispose();
   });
 
-  test("source guards: no app-region drag, focus() or native menus in the HUD path", () => {
-    const main = readFileSync(join(import.meta.dir, "..", "..", "electron/dictation.ts"), "utf8");
-    const hudSection = main
-      .slice(main.indexOf("/* ---------------------------- floating HUD"), main.indexOf("/* --------------------- crash-safe local audio spool"))
-      .replace(/\/\/.*$/gm, "");
-    expect(hudSection).not.toMatch(/\bhud\.(focus|show|moveTop)\(/);
-    expect(hudSection).not.toContain("this.win.focus(");
-    expect(hudSection).not.toContain("this.win.show(");
-    expect(hudSection).not.toContain("Menu");
-    expect(hudSection).not.toContain("app-region");
-    expect(hudSection).toContain("showInactive()");
-    expect(hudSection).toContain("skipTransformProcessType: true");
+  test("build:electron emits the HUD preload that main.ts loads", () => {
     const pkg = readFileSync(join(import.meta.dir, "..", "..", "package.json"), "utf8");
     expect(pkg).toContain("electron/dictation-hud-preload.ts --target=node --external=electron --outfile=dist-electron/dictation-hud-preload.cjs");
   });

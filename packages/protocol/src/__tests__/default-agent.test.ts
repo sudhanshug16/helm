@@ -17,7 +17,6 @@ import {
   matchRoutingRule,
   newId,
   parseRpcParams,
-  routeEvent,
   RoutingSource,
   RpcMethods,
   type AgentId,
@@ -88,10 +87,6 @@ describe("matchRoutingRule", () => {
     const support = rule({ name: "support", matchPattern: "#support:**" });
     expect(matchRoutingRule([support, catchAll], slackDm)?.name).toBe("catch-all");
     expect(matchRoutingRule([{ ...catchAll, enabled: false }], slackDm)).toBeUndefined();
-  });
-
-  test("routeEvent stays an alias", () => {
-    expect(routeEvent).toBe(matchRoutingRule);
   });
 });
 

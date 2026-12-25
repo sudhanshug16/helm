@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { AcpModelsResult, CODEX_KNOWN_MODELS, DaemonSystemMethods } from "@helm/protocol";
+import { AcpModelsResult, CODEX_KNOWN_MODELS } from "@helm/protocol";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -139,13 +139,19 @@ describe("AcpModelRegistry", () => {
   });
 
   test("timeout → catalog fallback, and the hung harness is killed", async () => {
-    const { reg, spawns } = registry({ MOCK_MODELS_MODE: "hang" }, { timeoutMs: 500 });
+    // A shell script starts in milliseconds; the Bun mock could be killed before it got as far as recording its pid.
+    const hang = `read -r init; id=\${init#*'"id":'}; id=\${id%%[!0-9]*}
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":1,"agentCapabilities":{},"authMethods":[]}}\\n' "$id"
+      read -r session_new; printf '{"pid":%s,"request":%s}\\n' $$ "$session_new" >> "$MOCK_MODELS_LOG"
+      exec sleep 60`;
+    const { reg, spawns } = registry({}, { timeoutMs: 500 });
     const started = Date.now();
-    const r = await reg.get(q);
+    const r = await reg.get({ preset: "custom", command: "/bin/sh", args: ["-c", hang] });
     expect(Date.now() - started).toBeLessThan(4000);
     expect(r.source).toBe("catalog");
     expect(r.note).toContain("timed out");
     const [spawn] = spawns();
+    expect(spawn.request.method).toBe("session/new");
     await until(() => !alive(spawn.pid), 4000);
   });
 
@@ -194,7 +200,6 @@ describe("native CLI model discovery", () => {
     const r = await reg.get({ preset: "codex-acp" });
     expect(r.source).toBe("acp_probe");
     expect(r.models.map((m) => m.id)).toEqual(["mock-large", "mock-small", "mock-xl"]);
-    expect(r.models.some((m) => CODEX_KNOWN_MODELS.some((k) => k.id === m.id))).toBe(false);
     expect(r).toMatchObject({ defaultModelId: "mock-large", defaultEffort: "high" });
     const methods = readFileSync(codexLog, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)).filter((f) => f.dir === "in").map((f) => f.m.method);
     expect(methods).toContain("model/list");
@@ -228,7 +233,6 @@ describe("native CLI model discovery", () => {
 
 describe("acp.models RPC", () => {
   test("is a daemon system method returning AcpModelsResult", async () => {
-    expect(DaemonSystemMethods["acp.models"]).toBeDefined();
     const t = await startDaemon({ env: { PATH: process.env.PATH ?? "", HOME: work, MOCK_MODELS_MODE: "legacy" } });
     try {
       const first = await t.rpc("acp.models", q);

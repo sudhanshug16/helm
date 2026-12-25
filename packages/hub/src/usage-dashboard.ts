@@ -590,7 +590,7 @@ var HelmUsage = (function () {
 
   return {
     COLORS: COLORS, RANGES: RANGES, FILTERS: FILTERS,
-    esc: esc, int: int, compact: compact, usd: usd, pct: pct, msLabel: msLabel, hitTone: hitTone, statusTone: statusTone,
+    esc: esc, int: int, compact: compact, usd: usd, ago: ago, pct: pct, msLabel: msLabel, hitTone: hitTone, statusTone: statusTone,
     rangeBounds: rangeBounds, buildQuery: buildQuery, stateToHash: stateToHash, hashToState: hashToState,
     timeOfDay: timeOfDay, csvCell: csvCell, logsCsv: logsCsv, CSV_COLUMNS: CSV_COLUMNS,
     timeseriesSvg: timeseriesSvg, timeOfDaySvg: timeOfDaySvg,
@@ -678,6 +678,7 @@ export interface UsageDashboardApi {
   esc(v: unknown): string;
   compact(n: number): string;
   usd(n: number): string;
+  ago(iso: string | null | undefined, now?: number): string;
   pct(rate: number | null, digits?: number): string;
   statusTone(code: number): string;
   buildQuery(range: string, filters: Record<string, string>, extra?: Record<string, string | number>, now?: number): string;

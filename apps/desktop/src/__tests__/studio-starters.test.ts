@@ -78,9 +78,6 @@ describe("Orientations starter document", () => {
   test("has Home with batched counts and a Roll call page with one confirmed action", () => {
     const doc = createOrientationsApp();
     const p = parts(doc);
-    const v = validateApp(doc);
-    expect(v.callsByPage[p.home]).toBe(2);
-    expect(v.callsByPage[p.rollCall]).toBe(3);
     expect(doc.pages[p.rollCall]?.returnTo).toBe(p.home);
     expect(doc.pages[p.rollCall]?.params).toEqual({ sessionId: { type: "id" } });
     expect(doc.queries[p.aggregate]).toMatchObject({ kind: "aggregate", metrics: ["count"], via: { parent: p.sessionsQuery, parentField: "id" } });

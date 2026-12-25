@@ -721,14 +721,12 @@ describe("zero layout shift: nothing transient is laid out in-flow around the na
     expect(stage.indexOf("<div", 1)).toBe(stage.indexOf('<div data-native-tab="7"'));
   });
 
-  test("DOM fallback: Find and status float as absolute cards over the stage; the viewport is the stage's first child", () => {
+  test("DOM fallback: status floats as an absolute card over the stage; the viewport is the stage's first child", () => {
     renderState({ ...base, nativeBrowser: fakeNative([active]).api });
     const html = renderToStaticMarkup(<BrowserView />);
-    expect(html).toMatch(/data-find-bar="true" class="absolute top-2\.5 right-3 z-20 /);
     expect(html).toMatch(/data-tab-status="paused" class="absolute top-2 left-1\/2 z-20 /);
     const stage = html.slice(html.indexOf("data-browser-stage"));
     expect(stage.indexOf("<div", 1)).toBe(stage.indexOf('<div data-native-tab="7"'));
-    expect(stage.indexOf('data-native-tab="7"')).toBeLessThan(stage.indexOf("data-find-bar"));
   });
 
   test("Omnibox DOM fallback is an absolute listbox anchored under the address field", () => {

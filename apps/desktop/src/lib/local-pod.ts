@@ -3,7 +3,7 @@ import { DEFAULT_DAEMON } from "./helm-client";
 
 /**
  * Local engine: the `helmd` Helm Desktop bundles and manages on this computer.
- * Mirrors `LocalPodStatus` in `electron/sidecar.ts`.
+ * Same fields as `DesktopLocalPodStatus`, the type the bridge returns.
  */
 export interface LocalPodStatus {
   /** A helmd binary is available to start (bundled beside the app, or a dev fallback). */
@@ -64,9 +64,7 @@ async function call(command: "status" | "ensure" | "stop" | "forceRestart"): Pro
   const bridge = getDesktopBridge();
   if (!bridge) return unavailableLocalPod();
   try {
-    const fn = bridge.localPod[command] as (() => Promise<unknown>) | undefined;
-    if (!fn) return unavailableLocalPod("Update Helm Desktop to use this action.");
-    return parseStatus(await fn());
+    return parseStatus(await bridge.localPod[command]());
   } catch (error) {
     return unavailableLocalPod(error instanceof Error ? error.message : String(error));
   }

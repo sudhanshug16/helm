@@ -19,8 +19,8 @@ import type { OpLogEngine } from "../oplog/sync";
 import { sha256Hex } from "../util/canonical";
 import type { Clock } from "../util/clock";
 import { badRequest, conflict, HelmError, notFound } from "../util/errors";
-import { compact, opt, parseJson, placeholders, toJson } from "../util/rows";
-import { blobToVector, cosineSimilarity, ftsQuery, tokenize, vectorToBlob, type Embedder } from "./embedder";
+import { compact, opt, parseJson, toJson } from "../util/rows";
+import { cosineSimilarity, ensureEmbeddings, ftsQuery, MIN_VECTOR_SIMILARITY, RANK_WEIGHTS, RECENCY_HALF_LIFE_DAYS, tokenize, type Embedder } from "./embedder";
 
 /* -------------------------------------------------------------------------- */
 /* Types                                                                      */
@@ -45,11 +45,7 @@ export interface ListFactsInput {
 export interface RecordEpisodeInput {
   content: string;
   kind?: string;
-  roleId?: string;
   taskId?: string;
-  threadId?: string;
-  /** Defaults to the task's project when `taskId` is set, else Global. */
-  projectId?: string;
   actor?: string;
   metadata?: Record<string, unknown>;
   occurredAt?: string;
@@ -80,8 +76,6 @@ export interface UpsertFactInput {
   scopeRoleId?: AgentId;
   /** Unset = Global. A project-scoped fact never supersedes a Global one (or another project's). */
   scopeProjectId?: ProjectId;
-  confidence?: number;
-  provenanceMessageIds?: MessageId[];
   /** When the fact became true in the world. Defaults to now. */
   validFrom?: string;
   /**
@@ -110,25 +104,10 @@ export interface FactQuery extends MemoryProjectScope {
   asOf?: string;
 }
 
-export interface Neighborhood {
-  root: string;
-  nodes: string[];
-  edges: MemoryFact[];
-}
-
 export interface ReadOnlyQueryResult {
   columns: string[];
   rows: Record<string, unknown>[];
   truncated: boolean;
-}
-
-export interface MemoryEngineOptions {
-  /** Weights for hybrid ranking; normalized scores in [0,1] are combined linearly. */
-  weights?: { fts: number; vector: number; recency: number };
-  /** Recency half-life in days. */
-  recencyHalfLifeDays?: number;
-  /** Vector-only candidates below this cosine similarity are ignored. */
-  minVectorSimilarity?: number;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -317,9 +296,6 @@ const DAY_MS = 86_400_000;
 type MemoryStreamEvent = Extract<HelmStreamEvent, { type: `memory.${string}` | "allowance.changed" }>;
 
 export class MemoryEngine {
-  private readonly weights: { fts: number; vector: number; recency: number };
-  private readonly halfLifeDays: number;
-  private readonly minVectorSim: number;
   private rev = 0;
 
   constructor(
@@ -327,13 +303,8 @@ export class MemoryEngine {
     private readonly oplog: OpLogEngine,
     private readonly clock: Clock,
     readonly embedder: Embedder,
-    opts: MemoryEngineOptions = {},
     private readonly emit?: (event: MemoryStreamEvent) => void,
-  ) {
-    this.weights = opts.weights ?? { fts: 0.45, vector: 0.45, recency: 0.1 };
-    this.halfLifeDays = opts.recencyHalfLifeDays ?? 30;
-    this.minVectorSim = opts.minVectorSimilarity ?? 0.12;
-  }
+  ) {}
 
   /**
    * Monotonic in-process revision of agent-visible memory: bumped whenever an
@@ -362,18 +333,16 @@ export class MemoryEngine {
     if (!input.content.trim()) throw badRequest("episode content is required");
     const id = newId("memory");
     const now = this.now();
-    const projectId =
-      input.projectId ??
-      (input.taskId
-        ? this.db.get<{ project_id: string | null }>("SELECT project_id FROM tasks WHERE id = ?", input.taskId)?.project_id
-        : undefined) ??
-      null;
+    // The task's project, else Global.
+    const projectId = input.taskId
+      ? this.db.get<{ project_id: string | null }>("SELECT project_id FROM tasks WHERE id = ?", input.taskId)?.project_id ?? null
+      : null;
     this.oplog.commit("memory_episodes", id, "append", {
       id,
       kind: input.kind ?? "note",
-      role_id: input.roleId ?? null,
+      role_id: null,
       task_id: input.taskId ?? null,
-      thread_id: input.threadId ?? null,
+      thread_id: null,
       project_id: projectId,
       actor: input.actor ?? "",
       content: input.content,
@@ -410,8 +379,8 @@ export class MemoryEngine {
 
   /**
    * `memory.episodes.list`: browse episodes newest first, optionally by
-   * `kind`. With `query`, matches FTS5 over content (falling back to LIKE
-   * when the FTS query cannot run) or LIKE over the metadata (title / path),
+   * `kind`. With `query`, matches FTS5 over content (or LIKE when
+   * the query has no usable token) or LIKE over the metadata (title / path),
    * ranked by BM25 relevance, then recency. Content is cut to a preview of
    * `maxContentChars` so multi-hundred-KB living guides stay cheap to list.
    */
@@ -427,16 +396,7 @@ export class MemoryEngine {
     if (query) {
       const like = `%${query.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
       const match = ftsQuery(query);
-      let ftsOk = false;
       if (match) {
-        try {
-          this.db.get("SELECT rowid FROM memory_episodes_fts WHERE memory_episodes_fts MATCH ? LIMIT 1", match);
-          ftsOk = true;
-        } catch {
-          ftsOk = false;
-        }
-      }
-      if (ftsOk && match) {
         rankJoin = `LEFT JOIN (SELECT rowid AS rid, bm25(memory_episodes_fts) AS rank FROM memory_episodes_fts WHERE memory_episodes_fts MATCH ?) m ON m.rid = e.rowid`;
         where.push("(m.rid IS NOT NULL OR e.metadata_json LIKE ? ESCAPE '\\')");
         params.unshift(match);
@@ -534,9 +494,9 @@ export class MemoryEngine {
     for (const entity of entities) {
       const eTokens = tokenize(entity);
       if (eTokens.length === 0 || !eTokens.every((t) => qTokens.has(t))) continue;
-      const hood = this.getNeighborhood(entity, { depth: 1, scopeRoleId: input.scopeRoleId, asOf: input.asOf, ...scope });
-      for (const edge of hood.edges) {
-        if (byId.has(edge.id)) graph.set(edge.id, Math.max(graph.get(edge.id) ?? 0, edge.entity === entity ? 1 : 0.6));
+      for (const f of facts) {
+        if (f.entity === entity) graph.set(f.id, 1);
+        else if (f.object === entity) graph.set(f.id, Math.max(graph.get(f.id) ?? 0, 0.6));
       }
     }
 
@@ -581,8 +541,6 @@ export class MemoryEngine {
     const entity = input.entity.trim();
     const predicate = input.predicate.trim();
     if (!entity || !predicate) throw badRequest("entity and predicate are required");
-    const confidence = input.confidence ?? 1;
-    if (confidence < 0 || confidence > 1) throw badRequest("confidence must be within [0, 1]");
     const scope = input.scopeRoleId ?? null;
     const projectScope = input.scopeProjectId ?? null;
 
@@ -596,14 +554,9 @@ export class MemoryEngine {
     );
 
     if (current && current.object === input.object) {
-      // Same value: merge provenance, keep the stronger confidence. No new version.
-      const prov = [...new Set([...parseJson<string[]>(current.provenance_json, []), ...(input.provenanceMessageIds ?? [])])];
-      const nextConfidence = Math.max(current.confidence, confidence);
-      if (prov.length !== parseJson<string[]>(current.provenance_json, []).length || nextConfidence !== current.confidence) {
-        this.oplog.commit("memory_facts", current.id, "patch", {
-          provenance_json: toJson(prov),
-          confidence: nextConfidence,
-        });
+      // Same value: no new version. Facts stored with a lower confidence are now fully asserted.
+      if (current.confidence < 1) {
+        this.oplog.commit("memory_facts", current.id, "patch", { provenance_json: current.provenance_json, confidence: 1 });
         this.bumpMemoryRev();
       }
       return { fact: this.getFact(current.id) as MemoryFact, created: false };
@@ -619,8 +572,8 @@ export class MemoryEngine {
       fact_type: input.factType ?? "entity",
       scope_role_id: scope,
       scope_project_id: projectScope,
-      confidence,
-      provenance_json: toJson(input.provenanceMessageIds ?? []),
+      confidence: 1,
+      provenance_json: toJson([]),
       valid_from: validFrom,
       valid_until: null,
       ingested_at: now,
@@ -720,49 +673,6 @@ export class MemoryEngine {
     if (input.predicate) (sql += " AND predicate = ?"), params.push(input.predicate);
     sql += " ORDER BY predicate, valid_from, ingested_at";
     return { facts: this.db.all<FactRow>(sql, ...params).map(factFromRow) };
-  }
-
-  /** Multi-hop traversal of the entity graph (subject → object and object ← subject edges). */
-  getNeighborhood(
-    entity: string,
-    opts: { depth?: number; scopeRoleId?: AgentId; asOf?: string; maxEdges?: number } & MemoryProjectScope = {},
-  ): Neighborhood {
-    const depth = Math.max(1, Math.min(opts.depth ?? 2, 5));
-    const maxEdges = opts.maxEdges ?? 500;
-    const facts = this.getCurrentFacts({
-      scopeRoleId: opts.scopeRoleId,
-      asOf: opts.asOf,
-      projectId: opts.projectId,
-      includeGlobal: opts.includeGlobal,
-      includeAllProjects: opts.includeAllProjects,
-    });
-    const out = new Map<string, MemoryFact[]>();
-    const inc = new Map<string, MemoryFact[]>();
-    for (const f of facts) {
-      (out.get(f.entity) ?? out.set(f.entity, []).get(f.entity))?.push(f);
-      (inc.get(f.object) ?? inc.set(f.object, []).get(f.object))?.push(f);
-    }
-    const nodes = new Set<string>([entity]);
-    const edges = new Map<string, MemoryFact>();
-    let frontier = [entity];
-    for (let d = 0; d < depth && frontier.length && edges.size < maxEdges; d++) {
-      const next: string[] = [];
-      for (const node of frontier) {
-        for (const f of [...(out.get(node) ?? []), ...(inc.get(node) ?? [])]) {
-          if (edges.size >= maxEdges) break;
-          edges.set(f.id, f);
-          for (const n of [f.entity, f.object]) {
-            // Only expand through values that are themselves entities in the graph.
-            if (!nodes.has(n) && (out.has(n) || inc.has(n))) {
-              nodes.add(n);
-              if (out.has(n)) next.push(n);
-            }
-          }
-        }
-      }
-      frontier = next;
-    }
-    return { root: entity, nodes: [...nodes], edges: [...edges.values()] };
   }
 
   /** The current `source_of_record` fact for a topic (case-insensitive), highest confidence first. */
@@ -935,12 +845,7 @@ export class MemoryEngine {
     const match = ftsQuery(query);
     const scores = new Map<string, number>();
     if (!match) return scores;
-    let rows: { id: string; rank: number }[];
-    try {
-      rows = this.db.all<{ id: string; rank: number }>(sql, match);
-    } catch {
-      return scores;
-    }
+    const rows = this.db.all<{ id: string; rank: number }>(sql, match);
     // bm25() is lower-is-better (negative); flip and normalize to [0,1].
     let best = 0;
     for (const r of rows) best = Math.max(best, -r.rank);
@@ -956,75 +861,30 @@ export class MemoryEngine {
     graph: Map<string, number> = new Map(),
   ): Promise<{ id: string; score: number; matchedBy: MemorySearchHit["matchedBy"] }[]> {
     if (candidates.length === 0) return [];
-    const vectors = await this.ensureEmbeddings(kind, candidates);
+    const vectors = await ensureEmbeddings(
+      this.db,
+      this.embedder,
+      () => this.now(),
+      kind,
+      candidates.map((c) => ({ id: c.id, hash: sha256Hex(c.text).slice(0, 16), text: () => c.text })),
+    );
     const [qv] = await this.embedder.embed([query]);
     const nowMs = this.clock().getTime();
-    const w = this.weights;
+    const w = RANK_WEIGHTS;
     const out: { id: string; score: number; matchedBy: MemorySearchHit["matchedBy"] }[] = [];
     for (const c of candidates) {
       const f = fts.get(c.id) ?? 0;
       const v = qv && vectors.get(c.id) ? cosineSimilarity(qv, vectors.get(c.id) as Float32Array) : 0;
-      const vec = v >= this.minVectorSim ? v : 0;
+      const vec = v >= MIN_VECTOR_SIMILARITY ? v : 0;
       const g = graph.get(c.id) ?? 0;
       if (f === 0 && vec === 0 && g === 0) continue;
       const ageDays = Math.max(0, (nowMs - Date.parse(c.time)) / DAY_MS);
-      const recency = Math.pow(0.5, ageDays / this.halfLifeDays);
+      const recency = Math.pow(0.5, ageDays / RECENCY_HALF_LIFE_DAYS);
       const score = (w.fts * f + w.vector * vec + w.recency * recency + 0.3 * g) * c.weight;
       const matchedBy: MemorySearchHit["matchedBy"] =
         f > 0 && vec > 0 ? "hybrid" : f > 0 ? (g > 0 ? "hybrid" : "fts") : vec > 0 ? (g > 0 ? "hybrid" : "vector") : "graph";
       out.push({ id: c.id, score: Math.round(score * 1e6) / 1e6, matchedBy });
     }
     return out.sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : 1));
-  }
-
-  /** Load cached vectors; embed (in one batch) any candidate missing or stale for this embedder. */
-  private async ensureEmbeddings(
-    kind: "episode" | "fact",
-    candidates: { id: string; text: string }[],
-  ): Promise<Map<string, Float32Array>> {
-    const vectors = new Map<string, Float32Array>();
-    const hashes = new Map(candidates.map((c) => [c.id, sha256Hex(c.text).slice(0, 16)]));
-    const ids = candidates.map((c) => c.id);
-    const cached = new Map<string, { vector: Uint8Array; text_hash: string }>();
-    for (let i = 0; i < ids.length; i += 500) {
-      const chunk = ids.slice(i, i + 500);
-      for (const r of this.db.all<{ entity_id: string; vector: Uint8Array; text_hash: string }>(
-        `SELECT entity_id, vector, text_hash FROM memory_embeddings WHERE model = ? AND entity_id IN (${placeholders(chunk.length)})`,
-        this.embedder.id,
-        ...chunk,
-      )) {
-        cached.set(r.entity_id, r);
-      }
-    }
-    const missing = candidates.filter((c) => cached.get(c.id)?.text_hash !== hashes.get(c.id));
-    for (const c of candidates) {
-      const hit = cached.get(c.id);
-      if (hit && hit.text_hash === hashes.get(c.id)) vectors.set(c.id, blobToVector(hit.vector));
-    }
-    if (missing.length) {
-      const embedded = await this.embedder.embed(missing.map((m) => m.text));
-      const now = this.now();
-      this.db.tx(() => {
-        missing.forEach((m, i) => {
-          const v = embedded[i];
-          if (!v) return;
-          vectors.set(m.id, v);
-          this.db.run(
-            `INSERT INTO memory_embeddings (entity_id, kind, model, dims, vector, text_hash, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?)
-             ON CONFLICT(entity_id, model) DO UPDATE SET vector = excluded.vector, dims = excluded.dims,
-               text_hash = excluded.text_hash, updated_at = excluded.updated_at`,
-            m.id,
-            kind,
-            this.embedder.id,
-            v.length,
-            vectorToBlob(v),
-            hashes.get(m.id) as string,
-            now,
-          );
-        });
-      });
-    }
-    return vectors;
   }
 }

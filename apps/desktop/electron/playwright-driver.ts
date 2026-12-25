@@ -23,7 +23,6 @@
 import type { BrowserAction, BrowserActionResult } from "@helm/protocol";
 import type { Browser, BrowserContext, Dialog, Locator, Page } from "playwright-core";
 import { AGENT_SCREENSHOT, agentScreenshotParams, type ScreenshotMetrics } from "../../../packages/daemon/src/browser/agent-screenshot";
-import { SNAPSHOT_SCRIPT } from "../../../packages/daemon/src/browser/aria-snapshot";
 import {
   DOM_CLICK_BODY, DOM_HOVER_BODY, FOCUS_REF_BODY, TYPE_PREPARE_BODY, domPressScript, domSelectBody, domTypeFallbackBody,
 } from "../../../packages/daemon/src/browser/action-scripts";
@@ -102,8 +101,6 @@ const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve,
 
 interface TabState {
   page?: Page;
-  /** Which ref scheme the last snapshot produced. */
-  refMode: "aria" | "helm";
   /** The last snapshot the agent received, and the page it was taken from (its refs may outlive the connection). */
   agentSnapshot?: { text: string; url: string };
   /** The connection that issued the agent's refs is gone. */
@@ -193,7 +190,7 @@ export class PlaywrightDesktopDriver {
   private state(tabId: number): TabState {
     let state = this.states.get(tabId);
     if (!state) {
-      state = { refMode: "aria", dialogWaiters: new Set() };
+      state = { dialogWaiters: new Set() };
       this.states.set(tabId, state);
     }
     return state;
@@ -430,19 +427,19 @@ export class PlaywrightDesktopDriver {
   private async recoverRefs(page: Page, state: TabState): Promise<void> {
     const last = state.agentSnapshot;
     const same = last && last.url === page.url();
-    const now = same ? await this.snapshot(page, state, PAGE_LOOKUP_MS) : "";
-    state.refMap = same && state.refMode === "aria" ? remapRefs(last.text, now) : new Map();
+    const now = same ? await this.snapshot(page, PAGE_LOOKUP_MS) : "";
+    state.refMap = same ? remapRefs(last.text, now) : new Map();
     state.refsDetached = false;
   }
 
   /** Resolve a snapshot ref, failing fast (instead of waiting out the timeout) when it is stale. */
   private async locator(page: Page, state: TabState, ref: string): Promise<Locator> {
     if (!REF_PATTERN.test(ref)) throw new Error(STALE_REF);
-    // `data-helm-ref` attributes live in the page and survive a reconnect; Playwright's own refs do not.
-    if (state.refMode === "aria" && state.refsDetached) await this.recoverRefs(page, state);
+    // Playwright's refs do not survive a reconnect.
+    if (state.refsDetached) await this.recoverRefs(page, state);
     const current = state.refMap ? state.refMap.get(ref) : ref;
     if (!current) throw new Error(STALE_REF);
-    const locator = state.refMode === "helm" ? page.locator(`[data-helm-ref="${ref}"]`) : page.locator(`aria-ref=${current}`);
+    const locator = page.locator(`aria-ref=${current}`);
     let count = 0;
     try { count = await locator.count(); } catch { count = 0; }
     if (count === 0) throw new Error(STALE_REF);
@@ -459,7 +456,7 @@ export class PlaywrightDesktopDriver {
     try {
       switch (action.kind) {
         case "snapshot_aria": {
-          const text = await this.snapshot(page, state, timeout());
+          const text = await this.snapshot(page, timeout());
           state.agentSnapshot = { text, url: page.url() };
           state.refsDetached = false;
           state.refMap = undefined;
@@ -545,23 +542,8 @@ export class PlaywrightDesktopDriver {
     }
   }
 
-  private async snapshot(page: Page, state: TabState, timeout: number): Promise<string> {
-    let snapshot: string | undefined;
-    try {
-      snapshot = await page.ariaSnapshot({ mode: "ai", timeout });
-      state.refMode = "aria";
-    } catch (error) {
-      const legacy = (page as unknown as { _snapshotForAI?(o?: unknown): Promise<string | { full: string }> })._snapshotForAI;
-      if (!/\bmode\b|unexpected|not a function|unknown option/i.test(String(error))) throw error;
-      if (typeof legacy === "function") {
-        const result = await legacy.call(page, { timeout });
-        snapshot = typeof result === "string" ? result : result.full;
-        state.refMode = "aria";
-      } else {
-        snapshot = await page.evaluate<string>(SNAPSHOT_SCRIPT);
-        state.refMode = "helm";
-      }
-    }
+  private async snapshot(page: Page, timeout: number): Promise<string> {
+    const snapshot = await page.ariaSnapshot({ mode: "ai", timeout });
     return snapshot.length > MAX_SNAPSHOT_CHARS ? `${snapshot.slice(0, MAX_SNAPSHOT_CHARS)}\n…` : snapshot;
   }
 

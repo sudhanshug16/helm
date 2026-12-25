@@ -85,9 +85,6 @@ beforeAll(async () => {
       return { text: `direct reply ${index}` };
     },
   });
-  // Helm is the one agent: each block configures it for the harness it exercises.
-  acpRole = t.daemon.core.upsertRole({ role: acpTemplate }).role;
-  directRole = { ...acpRole, ...HELM_ROLE, id: acpRole.id };
   t.daemon.hub.subscribe((frame) => void events.push(frame.event));
 });
 
@@ -159,6 +156,7 @@ describe("prompt helpers", () => {
   });
 });
 
+// Helm is the one agent: each block configures it for the harness it exercises.
 const useAcp = () => { acpRole = t.daemon.core.upsertRole({ role: acpTemplate }).role; };
 const useDirect = () => { directRole = t.daemon.core.upsertRole({ role: HELM_ROLE }).role; };
 

@@ -100,15 +100,6 @@ export function telemetryRoutes(ctx: HubContext): Hono<HubEnv> {
     return c.json({ issues: issues.map((i) => IssueReportSchema.parse(i)) });
   });
 
-  app.get("/api/issues/:id", auth, (c) => {
-    const principal = c.get("principal");
-    const issue = ctx.store.getIssue(c.req.param("id"));
-    if (!issue || (!isAdmin(principal) && issue.userId !== principalUser(principal)?.id)) {
-      return c.json({ error: "issue not found" }, 404);
-    }
-    return c.json({ issue: IssueReportSchema.parse(issue) });
-  });
-
   app.patch("/api/issues/:id", auth, async (c) => {
     const principal = c.get("principal");
     const issue = ctx.store.getIssue(c.req.param("id"));

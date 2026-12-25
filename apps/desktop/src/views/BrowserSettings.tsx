@@ -5,7 +5,7 @@ import { Panel, Toggle, useAction } from "../components/ui";
 import { SEARCH_ENGINES, SLEEP_AFTER_OPTIONS, type SearchEngineId } from "../lib/browser-features";
 import { useDraft } from "../lib/drafts";
 import { modKey } from "../lib/presentation";
-import { errorText, useHelmStore } from "../store/useHelmStore";
+import { useHelmStore } from "../store/useHelmStore";
 
 /** Settings → Browser & Extensions: pre-installed uBlock Origin, partial Chrome extensions, search engine, bookmarks, session restore & Memory Saver. */
 export function BrowserSettings() {
@@ -32,7 +32,7 @@ export function BrowserSettings() {
         onClick={() => void action.run(async () => {
           const res = await native.loadUnpackedExtension?.();
           if (res?.added) notify(`Loaded extension ${res.added.name}`);
-        }).catch((err) => notify(errorText(err)))}>
+        })}>
         <Plus size={12} /> Load unpacked extension…
       </button>}
     >
@@ -104,7 +104,7 @@ export function BrowserSettings() {
           const res = await native.sleepIdleTabs?.();
           const count = res?.slept ?? 0;
           notify(count > 0 ? `Put ${count} background tab${count === 1 ? "" : "s"} to sleep` : "No eligible background tabs to sleep");
-        }).catch((err) => notify(errorText(err)))}>
+        })}>
         <Moon size={12} /> Sleep idle tabs now
       </button>}
     >
@@ -142,7 +142,7 @@ export function BrowserSettings() {
                   urlPatterns: app.urlPatterns ?? null, showInTray: app.showInTray,
                   preloadOnStart, silentNotifications: app.silentNotifications, order: app.order,
                 });
-              }).catch((err) => notify(errorText(err)))}
+              })}
               label={app.name}
               description={pinnedToTray
                 ? "Kept live because this site is pinned to the status bar."

@@ -1,10 +1,7 @@
 import type { SecretRequest, Task, Thread, WebApp } from "@helm/protocol";
 import { sidebarRecentChats } from "./chat-list";
 
-/**
- * What a role / thread / task is waiting on from the owner: secure-input requests. (High-impact actions no
- * longer park on approval cards; the agent asks in plain chat.)
- */
+/** What a role / thread / task is waiting on from the owner: secure-input requests. */
 export interface Waiting {
   secrets: number;
 }

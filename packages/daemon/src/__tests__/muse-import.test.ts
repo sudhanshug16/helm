@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DaemonSystemMethods } from "@helm/protocol";
-import { cleanupDirs, OWNER_TOKEN, startDaemon, type TestDaemon } from "./helpers";
+import { cleanupDirs, startDaemon, type TestDaemon } from "./helpers";
 
 const started: TestDaemon[] = [];
 const dirs: string[] = [];
@@ -38,20 +38,9 @@ test("importer.muse_bundle imports a pod-local export directory idempotently and
   const again = DaemonSystemMethods["importer.muse_bundle"].output.parse(await a.rpc("importer.muse_bundle", { dirPath: root }));
   expect(again).toMatchObject({ tasksImported: 0, tasksSkipped: 1, episodesImported: 0, factsImported: 0, workingBlocksUpdated: 0, documentsUnchanged: 4 });
 
-  // The same import over HTTP, as a structured bundle.
-  const res = await fetch(`${a.url}/api/import/muse-bundle`, {
-    method: "POST",
-    headers: { "content-type": "application/json", authorization: `Bearer ${OWNER_TOKEN}` },
-    body: JSON.stringify({ files: [{ path: "TOOLS.md", content: "# Tools\n- Use gh for GitHub\n" }] }),
-  });
-  expect(res.status).toBe(200);
-  expect(await res.json()).toMatchObject({ ok: true, summary: { episodesImported: 1, workingBlocksUpdated: 1 } });
-  const missing = await fetch(`${a.url}/api/import/muse-bundle`, {
-    method: "POST",
-    headers: { "content-type": "application/json", authorization: `Bearer ${OWNER_TOKEN}` },
-    body: JSON.stringify({ dirPath: join(root, "nope") }),
-  });
-  expect(missing.status).toBe(404);
+  // The same import as a structured bundle.
+  const inline = await a.rpc("importer.muse_bundle", { bundle: { files: [{ path: "TOOLS.md", content: "# Tools\n- Use gh for GitHub\n" }] } });
+  expect(inline).toMatchObject({ episodesImported: 1, workingBlocksUpdated: 1 });
 
   // Imported history replicates to a newly paired pod.
   await b.rpc("mesh.add_peer", { url: a.url });

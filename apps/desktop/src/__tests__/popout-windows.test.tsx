@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { PodBrowserTab } from "@helm/protocol";
 import {
-  POPOUT_SECTIONS, isBrowserPopoutTarget, isPopoutSection, isTargetPoppedOut, normalizePopoutKey, parsePopoutKey, popoutKeyForApp,
+  POPOUT_SECTIONS, isBrowserPopoutTarget, isPopoutSection, isTargetPoppedOut, parsePopoutKey, popoutKeyForApp,
   popoutKeyForSection, popoutLabel, popoutSectionLabel, popoutTargetFromSearch, poppedOutAppIds, type PopoutKey,
 } from "../lib/popout";
 import { NavCommandDeduper } from "../lib/nav-history";
@@ -24,22 +24,10 @@ describe("pop-out keys", () => {
     expect(popoutKeyForSection("board")).toBe("section:board");
     expect(parsePopoutKey("app:app_slack")).toEqual({ kind: "app", appId: "app_slack", key: "app:app_slack" });
     expect(parsePopoutKey("section:browser")).toEqual({ kind: "section", section: "browser", key: "section:browser" });
-    for (const bad of ["section:app", "section:", "app:", "app: ", "board", "", undefined, null]) expect(parsePopoutKey(bad)).toBeUndefined();
+    for (const bad of ["section:app", "section:inbox", "section:nope", "app_gmail", "section:", "app:", "app: ", "board", "", undefined, null]) expect(parsePopoutKey(bad)).toBeUndefined();
     for (const section of POPOUT_SECTIONS) expect(parsePopoutKey(popoutKeyForSection(section))?.key).toBe(`section:${section}`);
     expect(isPopoutSection("memory")).toBe(true);
     expect(isPopoutSection("app")).toBe(false);
-  });
-
-  test("normalize accepts canonical keys and bare legacy Web App ids, never a malformed prefixed key", () => {
-    expect(normalizePopoutKey("section:memory")).toBe("section:memory");
-    // The retired Inbox section is dropped from any saved pop-out list.
-    expect(normalizePopoutKey("section:inbox")).toBeUndefined();
-    expect(normalizePopoutKey("app:app_gmail")).toBe("app:app_gmail");
-    expect(normalizePopoutKey("app_gmail")).toBe("app:app_gmail");
-    expect(normalizePopoutKey("section:nope")).toBeUndefined();
-    expect(normalizePopoutKey("app:")).toBeUndefined();
-    expect(normalizePopoutKey("  ")).toBeUndefined();
-    expect(normalizePopoutKey(undefined)).toBeUndefined();
   });
 
   test("the window's target comes from `?popout=`", () => {
@@ -158,7 +146,6 @@ type Manager = {
   dockTarget(key: PopoutKey): { poppedOut: PopoutKey[] };
   popOutApp(appId: string): { poppedOut: string[] };
   listPopouts(): PopoutKey[];
-  popoutWindows(): unknown[];
   setBounds(bounds: Record<string, unknown>, sender?: unknown): void;
   handleHistoryCommand(direction: "back" | "forward", source: string, opts?: Record<string, unknown>): string;
   closeTab(tabId: number): unknown;
@@ -262,7 +249,6 @@ describe("BrowserManager pop-out windows", () => {
     expect(h.self.popOutApp("app_slack")).toEqual({ poppedOut: ["app_slack"] });
     expect(h.created).toHaveLength(1);
     expect(pop.state.shown).toBeGreaterThan(0);
-    expect(h.self.popoutWindows()).toEqual([pop]);
   });
 
   test("each shell window lays out only the tabs it hosts", () => {

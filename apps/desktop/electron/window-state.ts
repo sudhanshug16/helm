@@ -12,7 +12,7 @@
  * All rects are in logical screen points (DIP), the same space as `BrowserWindow.getBounds()`.
  */
 import * as nodeFs from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 export interface Rect {
   x: number;
@@ -378,6 +378,19 @@ export interface WindowStateFs {
   rmSync(path: string, options: { force: true }): void;
 }
 
+/** Write pretty JSON via a temp file + rename. A failed write removes the temp file and throws. */
+export function writeJsonAtomic(file: string, value: unknown, fs: Omit<WindowStateFs, "readFileSync">): void {
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.mkdirSync(dirname(file), { recursive: true });
+  try {
+    fs.writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`);
+    fs.renameSync(tmp, file);
+  } catch (error) {
+    try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
+    throw error;
+  }
+}
+
 export function windowStatePath(userDataDir: string, fileName = WINDOW_STATE_FILE): string {
   return join(userDataDir, fileName);
 }
@@ -393,16 +406,7 @@ export function loadWindowState(userDataDir: string, fs: WindowStateFs = nodeFs,
 
 /** Atomic write (temp file + rename) so a crash or forced quit never leaves a truncated file. Throws on failure. */
 export function saveWindowState(userDataDir: string, state: SavedWindowState, fs: WindowStateFs = nodeFs, fileName = WINDOW_STATE_FILE): void {
-  const file = windowStatePath(userDataDir, fileName);
-  const tmp = `${file}.${process.pid}.tmp`;
-  fs.mkdirSync(userDataDir, { recursive: true });
-  try {
-    fs.writeFileSync(tmp, `${JSON.stringify(state, null, 2)}\n`);
-    fs.renameSync(tmp, file);
-  } catch (error) {
-    try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
-    throw error;
-  }
+  writeJsonAtomic(windowStatePath(userDataDir, fileName), state, fs);
 }
 
 /** Read one pop-out window's saved state from `<userData>/popout-window-states.json`. */
@@ -437,15 +441,7 @@ export function savePopoutWindowState(
     }
   } catch { /* fresh or corrupt file: start clean */ }
   all[key] = state;
-  const tmp = `${file}.${process.pid}.tmp`;
-  nodeFs.mkdirSync(userDataDir, { recursive: true });
-  try {
-    nodeFs.writeFileSync(tmp, `${JSON.stringify(all, null, 2)}\n`);
-    nodeFs.renameSync(tmp, file);
-  } catch (error) {
-    try { nodeFs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
-    throw error;
-  }
+  writeJsonAtomic(file, all, nodeFs);
 }
 
 // ---------------------------------------------------------------------------
@@ -484,8 +480,6 @@ export interface Timers {
 }
 
 export interface WindowStatePersistenceOptions {
-  /** Other user-facing windows (e.g. popped-out Web Apps) to keep visible on display changes; never persisted. */
-  extraWindows?: () => WindowLike[];
   log?: (message: string, fields?: Record<string, unknown>) => void;
   timers?: Timers;
   fs?: WindowStateFs;
@@ -498,7 +492,7 @@ export interface WindowStatePersistenceOptions {
 export interface WindowStatePersistence {
   /** Capture the window now and write it if it changed (synchronous). */
   flush(): void;
-  /** Re-check every tracked window against the connected displays now. */
+  /** Re-check the window against the connected displays now. */
   reconcileNow(): void;
   /** Last captured state. */
   current(): SavedWindowState | undefined;
@@ -515,7 +509,7 @@ const defaultTimers: Timers = {
 };
 
 function minSizeOf(win: WindowLike): MinSize {
-  const [w, h] = (() => { try { return win.getMinimumSize(); } catch { return []; } })();
+  const [w, h] = win.getMinimumSize();
   return { minWidth: w && w > 0 ? w : 1, minHeight: h && h > 0 ? h : 1 };
 }
 
@@ -525,7 +519,7 @@ function normalBoundsOf(win: WindowLike): Rect {
 
 /**
  * Persist `win`'s normal bounds + maximized/fullscreen flags to `<userDataDir>/window-state.json`
- * (debounced while dragging, synchronous on close), and keep it (and `extraWindows`) visible when
+ * (debounced while dragging, synchronous on close), and keep it visible when
  * monitors are added, removed, or change resolution.
  */
 export function attachWindowStatePersistence(
@@ -543,12 +537,8 @@ export function attachWindowStatePersistence(
   let saveTimer: unknown;
   let displayTimer: unknown;
   let disposed = false;
-  const rescues = new Map<WindowLike, RescueRecord>();
-  let lastDisplays: DisplayInfo[] = safeDisplays();
-
-  function safeDisplays(): DisplayInfo[] {
-    try { return screen.getAllDisplays(); } catch { return []; }
-  }
+  let rescue: RescueRecord | undefined;
+  let lastDisplays: DisplayInfo[] = screen.getAllDisplays();
 
   function capture(): void {
     if (win.isDestroyed()) return;
@@ -566,7 +556,7 @@ export function attachWindowStatePersistence(
       if (isValidRect(normal) && (!rectsClose(normal, current) || !bounds)) bounds = normal;
     }
     if (!bounds || !isValidRect(bounds)) return;
-    const displays = safeDisplays();
+    const displays = screen.getAllDisplays();
     const next: SavedWindowState = { bounds: roundRect(bounds), isMaximized, isFullScreen };
     if (displays.length) {
       const display = displayMatchingRect(current, displays, displays[0]!);
@@ -602,66 +592,56 @@ export function attachWindowStatePersistence(
     saveTimer = timers.setTimeout(() => { saveTimer = undefined; capture(); write(); }, SAVE_DEBOUNCE_MS);
   }
 
-  function applyBounds(target: WindowLike, bounds: Rect, remaximize: boolean): void {
+  function applyBounds(bounds: Rect, remaximize: boolean): void {
     if (remaximize) {
-      target.unmaximize();
-      target.setBounds(bounds);
-      target.maximize();
+      win.unmaximize();
+      win.setBounds(bounds);
+      win.maximize();
     } else {
-      target.setBounds(bounds);
+      win.setBounds(bounds);
     }
   }
 
-  function reconcileWindow(target: WindowLike, displays: DisplayInfo[], primary: DisplayInfo, label: string): void {
-    if (target.isDestroyed() || target.isMinimized() || target.isFullScreen()) return;
-    const min = minSizeOf(target);
-    const isMaximized = target.isMaximized();
+  function reconcileWindow(displays: DisplayInfo[], primary: DisplayInfo): void {
+    if (win.isDestroyed() || win.isMinimized() || win.isFullScreen()) return;
+    const min = minSizeOf(win);
+    const isMaximized = win.isMaximized();
 
-    const rescue = rescues.get(target);
     if (rescue) {
-      const normal = normalBoundsOf(target);
+      const normal = normalBoundsOf(win);
       const home = restoreAfterReattach(rescue, normal, displays, min);
       if (home) {
-        rescues.delete(target);
-        applyBounds(target, home, isMaximized);
-        log("window returned to reconnected display", { window: label, displayId: rescue.fromDisplayId, bounds: home });
+        const displayId = rescue.fromDisplayId;
+        rescue = undefined;
+        applyBounds(home, isMaximized);
+        log("window returned to reconnected display", { window: "main", displayId, bounds: home });
         return;
       }
       // The user moved it since: forget the old monitor.
-      if (!rectsClose(normal, rescue.rescuedBounds)) rescues.delete(target);
+      if (!rectsClose(normal, rescue.rescuedBounds)) rescue = undefined;
     }
 
-    const current = target.getBounds();
-    const normal = isMaximized ? target.getNormalBounds() : current;
+    const current = win.getBounds();
+    const normal = isMaximized ? win.getNormalBounds() : current;
     const result = reconcileWindowOnDisplays(current, isMaximized, displays, primary, min, normal);
     if (!result) return;
     const from = lastDisplays.length ? displayMatchingRect(current, lastDisplays, lastDisplays[0]!) : undefined;
-    applyBounds(target, result.bounds, result.remaximize);
+    applyBounds(result.bounds, result.remaximize);
     if (from && !displays.some((d) => d.id === from.id)) {
-      rescues.set(target, { fromDisplayId: from.id, fromWorkArea: from.workArea, previousBounds: normal, rescuedBounds: result.bounds });
+      rescue = { fromDisplayId: from.id, fromWorkArea: from.workArea, previousBounds: normal, rescuedBounds: result.bounds };
     }
     log("window moved after display change", {
-      window: label, reason: result.reason, displayId: result.displayId, from: current, to: result.bounds, remaximized: result.remaximize,
+      window: "main", reason: result.reason, displayId: result.displayId, from: current, to: result.bounds, remaximized: result.remaximize,
     });
   }
 
   function reconcileNow(): void {
     if (disposed) return;
-    const displays = safeDisplays();
-    let primary: DisplayInfo | undefined;
-    try { primary = screen.getPrimaryDisplay(); } catch { primary = displays[0]; }
-    if (!primary) return;
-    const windows: Array<[WindowLike, string]> = [[win, "main"]];
-    try {
-      for (const extra of options.extraWindows?.() ?? []) if (extra !== win) windows.push([extra, "pop-out"]);
-    } catch { /* ignore */ }
-    for (const [target, label] of windows) {
-      try { reconcileWindow(target, displays, primary, label); } catch (error) {
-        log("window reconcile failed", { window: label, error: error instanceof Error ? error.message : String(error) });
-      }
+    const displays = screen.getAllDisplays();
+    try { reconcileWindow(displays, screen.getPrimaryDisplay()); } catch (error) {
+      log("window reconcile failed", { window: "main", error: error instanceof Error ? error.message : String(error) });
     }
     lastDisplays = displays;
-    for (const target of [...rescues.keys()]) if (target.isDestroyed()) rescues.delete(target);
     scheduleSave();
   }
 
@@ -700,7 +680,6 @@ export function attachWindowStatePersistence(
       win.removeListener("close", onClose);
       win.removeListener("closed", onClosed);
     }
-    rescues.clear();
   }
 
   return { flush, reconcileNow, current: () => state, dispose };

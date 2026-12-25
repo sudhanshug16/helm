@@ -89,7 +89,7 @@ export interface RelayTab {
 
 export const BROWSER_CONTEXT_ID = "helm-browser";
 export const BROWSER_TARGET_ID = "helm-browser-target";
-export const targetIdFor = (tabId: number) => `helm-tab-${tabId}`;
+const targetIdFor = (tabId: number) => `helm-tab-${tabId}`;
 export const tabIdFromTargetId = (targetId: unknown): number | undefined => {
   const match = typeof targetId === "string" ? /^helm-tab-(\d+)$/.exec(targetId) : null;
   return match ? Number(match[1]) : undefined;
@@ -346,10 +346,6 @@ export class CdpRelay {
     return `ws://127.0.0.1:${this.port}${this.basePath}`;
   }
 
-  get httpUrl(): string {
-    return this.wsUrl.replace(/^ws:/, "http:");
-  }
-
   get running(): boolean {
     return !!this.server;
   }
@@ -549,26 +545,8 @@ export class CdpRelay {
   }
 
   private onHttp(req: IncomingMessage, res: ServerResponse): void {
-    const rest = this.authorized(req);
-    if (rest === undefined || req.method !== "GET") {
+    if (this.authorized(req) === undefined || req.method !== "GET") {
       res.writeHead(403, { "content-type": "text/plain" }).end("Forbidden");
-      return;
-    }
-    const json = (body: unknown) => res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(body));
-    if (rest === "/json/version" || rest === "/json/version/") {
-      json({
-        Browser: `Chrome/${this.opts.chromeVersion ?? "0.0.0.0"}`,
-        "Protocol-Version": "1.3",
-        "User-Agent": this.opts.userAgent ?? "",
-        webSocketDebuggerUrl: this.wsUrl,
-      });
-      return;
-    }
-    if (rest === "/json" || rest === "/json/" || rest === "/json/list" || rest === "/json/list/") {
-      json(this.exposedTabs().map((entry) => {
-        const info = this.targetInfo(entry);
-        return { id: info.targetId, type: info.type, title: info.title, url: info.url, description: "" };
-      }));
       return;
     }
     res.writeHead(404, { "content-type": "text/plain" }).end("Not found");

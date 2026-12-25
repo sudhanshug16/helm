@@ -362,7 +362,7 @@ export const DaemonMethods = {
     try {
       return await d.slackWorkspace.testAll(p.workspace);
     } catch (e) {
-      if (e instanceof SlackSessionError) return { ok: false, results: [] };
+      if (e instanceof SlackSessionError) throw new HelmError("bad_request", e.message);
       throw e;
     }
   }),

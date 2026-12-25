@@ -30,7 +30,7 @@ import orientationsTemplateJson from "./templates/orientations.app.json";
  * particular backend needs (resource names, fields, statuses, tool names) lives
  * in those JSON files. The logic here is generic: it copies a template with
  * fresh ids, binds it to one MCP connection and answers sample rows for any
- * query from fixtures (when a fixture set knows the resource) or from the
+ * query from fixtures (when they know the resource) or from the
  * query's own fields. Sample rows are computed on demand, never stored in the
  * App and never read from a server.
  */
@@ -38,7 +38,7 @@ import orientationsTemplateJson from "./templates/orientations.app.json";
 /** Connection id a starter carries until the author picks a registered MCP server. Edit and Preview run on sample data only. */
 export const STUDIO_SAMPLE_CONNECTION = "sample-data";
 
-/** Rows a list gets when no fixture set knows its resource. */
+/** Rows a list gets when no fixture knows its resource. */
 const GENERIC_LIST_ROWS = 6;
 
 // ---------------------------------------------------------------------------
@@ -66,16 +66,7 @@ type FixtureSet = {
 const isRecord = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v);
 const isTime = (v: unknown): v is FixtureTime => isRecord(v) && isRecord(v.$fromNow);
 
-/** Fixture sets, consulted in order by resource name. */
-const FIXTURE_SETS: readonly FixtureSet[] = [orientationsFixtureJson as FixtureSet];
-
-function fixtureFor(resource: string): { set: FixtureSet; res: FixtureResource } | undefined {
-  for (const set of FIXTURE_SETS) {
-    const res = set.resources[resource];
-    if (res) return { set, res };
-  }
-  return undefined;
-}
+const FIXTURES = orientationsFixtureJson as FixtureSet;
 
 function materialize(value: FixtureValue, now: number): StudioScalar {
   if (!isTime(value)) return value;
@@ -102,6 +93,14 @@ export type StudioStarter = {
   create(connection?: string): AppDoc;
 };
 
+/** Copy of `value` with every string and object key found in `ids` replaced. */
+export function swapIds(value: unknown, ids: ReadonlyMap<string, string>): unknown {
+  if (typeof value === "string") return ids.get(value) ?? value;
+  if (Array.isArray(value)) return value.map((v) => swapIds(v, ids));
+  if (isRecord(value)) return Object.fromEntries(Object.entries(value).map(([k, v]) => [ids.get(k) ?? k, swapIds(v, ids)]));
+  return value;
+}
+
 /**
  * Copy a template App with fresh random ids for the App and every page,
  * component and query (references follow), at revision 0. When `connection`
@@ -112,13 +111,7 @@ export function instantiateStudioTemplate(template: AppDoc, opts: { connection?:
   for (const id of Object.keys(template.pages)) ids.set(id, newStudioId("page", opts.now));
   for (const id of Object.keys(template.components)) ids.set(id, newStudioId("component", opts.now));
   for (const id of Object.keys(template.queries)) ids.set(id, newStudioId("query", opts.now));
-  const swap = (value: unknown): unknown => {
-    if (typeof value === "string") return ids.get(value) ?? value;
-    if (Array.isArray(value)) return value.map(swap);
-    if (isRecord(value)) return Object.fromEntries(Object.entries(value).map(([k, v]) => [ids.get(k) ?? k, swap(v)]));
-    return value;
-  };
-  const doc = AppDocSchema.parse({ ...(swap(template) as AppDoc), revision: 0 });
+  const doc = AppDocSchema.parse({ ...(swapIds(template, ids) as AppDoc), revision: 0 });
   return opts.connection === undefined ? doc : rebindStudioConnection(doc, opts.connection);
 }
 
@@ -170,34 +163,28 @@ export function rebindStudioConnection(doc: AppDoc, connection: string): AppDoc 
 
 /**
  * Connection metadata (tools, resources, columns, includes, scopes, enums)
- * derived from the fixture sets, so field pickers and validation work offline
+ * derived from the fixtures, so field pickers and validation work offline
  * in sample mode. Never contains rows.
  */
 export function studioSampleMetadata(connection: string = STUDIO_SAMPLE_CONNECTION, now: number = Date.now()): StudioConnectionMetadata {
-  const tools = new Map<string, StudioConnectionMetadata["tools"][number]>();
-  const resources: StudioConnectionMetadata["resources"] = [];
-  for (const set of FIXTURE_SETS) {
-    for (const tool of set.tools) if (!tools.has(tool.name)) tools.set(tool.name, { ...tool });
-    for (const [resource, res] of Object.entries(set.resources)) {
-      if (resources.some((r) => r.resource === resource)) continue;
-      const types = new Map<string, string>();
-      for (const row of res.rows) {
-        for (const [name, value] of Object.entries(row)) {
-          const type = columnType(value);
-          if (type || !types.has(name)) types.set(name, type || types.get(name) || "");
-        }
+  const resources = Object.entries(FIXTURES.resources).map(([resource, res]): StudioConnectionMetadata["resources"][number] => {
+    const types = new Map<string, string>();
+    for (const row of res.rows) {
+      for (const [name, value] of Object.entries(row)) {
+        const type = columnType(value);
+        if (type || !types.has(name)) types.set(name, type || types.get(name) || "");
       }
-      resources.push({
-        resource,
-        columns: [...types].map(([name, type]) => ({ name, type })),
-        ...(res.enums ? { enums: res.enums } : {}),
-        includes: Object.entries(res.includes ?? {}).map(([name, rel]) => ({ name, resource: rel.resource })),
-        scopes: Object.keys(res.scopes ?? {}),
-        extraFields: [],
-      });
     }
-  }
-  return { connection, fetchedAt: new Date(now).toISOString(), tools: [...tools.values()], resources };
+    return {
+      resource,
+      columns: [...types].map(([name, type]) => ({ name, type })),
+      ...(res.enums ? { enums: res.enums } : {}),
+      includes: Object.entries(res.includes ?? {}).map(([name, rel]) => ({ name, resource: rel.resource })),
+      scopes: Object.keys(res.scopes ?? {}),
+      extraFields: [],
+    };
+  });
+  return { connection, fetchedAt: new Date(now).toISOString(), tools: FIXTURES.tools.map((tool) => ({ ...tool })), resources };
 }
 
 function columnType(value: FixtureValue): string {
@@ -298,7 +285,7 @@ function rowsFor(ctx: SampleCtx, queryId: QueryId, params: StudioParamValues): S
   if (!q) return [];
   const parentRows = q.kind === "lookup" || q.kind === "aggregate" ? rowsFor(ctx, q.via.parent, params) : undefined;
   const generic = genericRows(ctx, queryId, q, params, parentRows);
-  const fixture = fixtureFor(q.resource);
+  const fixture = FIXTURES.resources[q.resource];
   if (!fixture) return generic;
   const rows = fixtureRows(ctx, fixture, q, params, parentRows);
   if (q.kind === "aggregate") return rows;
@@ -429,24 +416,23 @@ function realisticRow(row: StudioRow, resource: string, prefix = ""): StudioRow 
 
 function fixtureRows(
   ctx: SampleCtx,
-  fixture: { set: FixtureSet; res: FixtureResource },
+  res: FixtureResource,
   q: StudioQuery,
   params: StudioParamValues,
   parentRows: StudioRow[] | undefined,
 ): StudioRow[] {
-  const { set, res } = fixture;
   const resource = q.resource;
   const tableCache = new Map<string, StudioRow[]>();
   const table = (name: string): StudioRow[] => {
     let rows = tableCache.get(name);
-    if (!rows) tableCache.set(name, (rows = (set.resources[name]?.rows ?? []).map((r) => materializeRow(r, ctx.now))));
+    if (!rows) tableCache.set(name, (rows = (FIXTURES.resources[name]?.rows ?? []).map((r) => materializeRow(r, ctx.now))));
     return rows;
   };
   /** Read a path through declared includes (`include.col`), JSON keys or exact keys. */
   const read = (name: string, row: StudioRow | undefined, path: string): unknown => {
     if (!row) return undefined;
     const [first = "", ...rest] = path.split(".");
-    const rel = set.resources[name]?.includes?.[first];
+    const rel = FIXTURES.resources[name]?.includes?.[first];
     if (rel && rest.length > 0 && !(first in row)) {
       return read(rel.resource, related(rel, row), rest.join("."));
     }
@@ -537,7 +523,8 @@ function compare(a: unknown, b: unknown): number {
   return sa < sb ? -1 : sa > sb ? 1 : 0;
 }
 
-function holds(op: StudioFilterOp, actual: unknown, expected: unknown): boolean {
+/** Local mirror of server filter semantics, used only on sample rows. `order` decides the range operators. */
+export function holds(op: StudioFilterOp, actual: unknown, expected: unknown, order = compare): boolean {
   switch (op) {
     case "eq":
       return same(actual, expected);
@@ -546,13 +533,13 @@ function holds(op: StudioFilterOp, actual: unknown, expected: unknown): boolean 
     case "in":
       return (Array.isArray(expected) ? expected : [expected]).some((v) => same(actual, v));
     case "gt":
-      return actual != null && compare(actual, expected) > 0;
+      return actual != null && order(actual, expected) > 0;
     case "gte":
-      return actual != null && compare(actual, expected) >= 0;
+      return actual != null && order(actual, expected) >= 0;
     case "lt":
-      return actual != null && compare(actual, expected) < 0;
+      return actual != null && order(actual, expected) < 0;
     case "lte":
-      return actual != null && compare(actual, expected) <= 0;
+      return actual != null && order(actual, expected) <= 0;
     case "ilike":
       return actual != null && String(actual).toLowerCase().includes(String(expected ?? "").toLowerCase());
     case "is_null":

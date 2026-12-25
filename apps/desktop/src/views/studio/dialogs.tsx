@@ -44,10 +44,10 @@ export function PublishError({ result, onAsk, onRetry, onClose }: {
 
 const HISTORY_LABEL: Record<StudioHistoryEntry["kind"], string> = { create: "Created", save: "Saved", restore: "Restored", publish: "Published" };
 
-export function HistoryDialog({ api, controller, state, onClose, initialItems }: {
-  api: StudioApi; controller: DraftController; state: DraftState; onClose(): void; initialItems?: StudioHistoryEntry[];
+export function HistoryDialog({ api, controller, state, onClose }: {
+  api: StudioApi; controller: DraftController; state: DraftState; onClose(): void;
 }) {
-  const [items, setItems] = useState<StudioHistoryEntry[] | undefined>(initialItems);
+  const [items, setItems] = useState<StudioHistoryEntry[]>();
   const [error, setError] = useState<string>();
   const [busy, setBusy] = useState<number>();
   const now = Date.now();
@@ -55,7 +55,7 @@ export function HistoryDialog({ api, controller, state, onClose, initialItems }:
     setError(undefined);
     api.history(state.confirmed.id, 100).then(({ items: list }) => setItems(list), (e: unknown) => setError(e instanceof Error ? e.message : String(e)));
   };
-  useEffect(() => { if (!initialItems) load(); }, []);
+  useEffect(load, []);
   const published = state.summary.publishedRevision;
   return <Modal title="History" description="Every save is a revision. Restoring saves that content as a new revision, so nothing is lost." onClose={onClose} width={520}>
     {error ? <div className="flex flex-col items-start gap-2 text-sm"><p className="text-bad">Couldn’t load history: {error}</p><button type="button" className="btn" onClick={load}>Retry</button></div>
@@ -89,13 +89,10 @@ export function HistoryDialog({ api, controller, state, onClose, initialItems }:
 }
 
 /** A small anchored menu (page picker, More). Closes on outside click and Escape; arrow keys move focus. */
-export function MenuButton({ label, button, children, align = "left", width = 300, className, buttonClassName, open: controlledOpen, onOpenChange }: {
+export function MenuButton({ label, button, children, align = "left", width = 300, className, buttonClassName }: {
   label: string; button: ReactNode; children: (close: () => void) => ReactNode; align?: "left" | "right"; width?: number; className?: string; buttonClassName?: string;
-  open?: boolean; onOpenChange?(open: boolean): void;
 }) {
-  const [localOpen, setLocalOpen] = useState(false);
-  const open = controlledOpen ?? localOpen;
-  const setOpen = (next: boolean) => { setLocalOpen(next); onOpenChange?.(next); };
+  const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!open) return;

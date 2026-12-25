@@ -57,6 +57,7 @@ test("task messages preserve tool calls on migration, reopen, and replication", 
   const oldMessageId = newId("message");
   const at = new Date().toISOString();
   const raw = new Database(path);
+  raw.exec("PRAGMA synchronous = OFF"); // a throwaway fixture: do not wait for the disk after every statement
   raw.exec(MIGRATIONS[0]!.sql);
   raw.exec("PRAGMA user_version = 1");
   raw.run(
@@ -203,24 +204,5 @@ test("a queued remote run projects when its dependencies arrive on a different p
     target.close();
     dispatcher.close();
     author.close();
-  }
-});
-
-test("repairing Helm's main thread on two pods converges on one main thread", () => {
-  const first = new HelmCore({ seedDefaults: true });
-  const second = new HelmCore();
-  try {
-    const role = first.listRoles()[0]!;
-    expect(second.pullFrom(first).rejected).toEqual([]);
-    first.upsertRole({ id: role.id, role });
-    second.upsertRole({ id: role.id, role });
-    expect(first.pullFrom(second).rejected).toEqual([]);
-    expect(second.pullFrom(first).rejected).toEqual([]);
-    const threads = first.listThreads({ kind: "role_main" }).items;
-    expect(threads).toHaveLength(1);
-    expect(second.listThreads({ kind: "role_main" }).items).toEqual(threads);
-  } finally {
-    second.close();
-    first.close();
   }
 });

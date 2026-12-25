@@ -198,31 +198,8 @@ export type DictationTranscribeResult = z.infer<typeof DictationTranscribeResult
 
 /** Apply a partial dictation config patch (`null` clears optional overrides). */
 export function mergeDictationConfig(current: DictationConfig, patch: DictationConfigPatch): DictationConfig {
-  const clearable = <T>(next: T | null | undefined, prev: T | undefined) => (next === null ? undefined : next !== undefined ? next : prev);
-  return DictationConfig.parse({
-    ...current,
-    ...(patch.enabled !== undefined && { enabled: patch.enabled }),
-    ...(patch.shortcut !== undefined && { shortcut: patch.shortcut }),
-    ...(patch.provider !== undefined && { provider: patch.provider }),
-    model: clearable(patch.model, current.model),
-    baseUrl: clearable(patch.baseUrl, current.baseUrl),
-    localCliPath: clearable(patch.localCliPath, current.localCliPath),
-    language: clearable(patch.language, current.language),
-    ...(patch.sarvamMode !== undefined && { sarvamMode: patch.sarvamMode }),
-    ...(patch.geminiMode !== undefined && { geminiMode: patch.geminiMode }),
-    ...(patch.recognitionHints !== undefined && { recognitionHints: patch.recognitionHints }),
-    ...(patch.streaming !== undefined && { streaming: patch.streaming }),
-    ...(patch.rawCapture !== undefined && { rawCapture: patch.rawCapture }),
-    ...(patch.polish !== undefined && { polish: patch.polish }),
-    ...(patch.polishProvider !== undefined && { polishProvider: patch.polishProvider }),
-    polishModel: clearable(patch.polishModel, current.polishModel),
-    polishBaseUrl: clearable(patch.polishBaseUrl, current.polishBaseUrl),
-    polishPrompt: clearable(patch.polishPrompt, current.polishPrompt),
-    ...(patch.dictionary !== undefined && { dictionary: patch.dictionary }),
-    ...(patch.snippets !== undefined && { snippets: patch.snippets }),
-    ...(patch.autoPaste !== undefined && { autoPaste: patch.autoPaste }),
-    ...(patch.restoreClipboard !== undefined && { restoreClipboard: patch.restoreClipboard }),
-    ...(patch.agentShortcut !== undefined && { agentShortcut: patch.agentShortcut }),
-    ...(patch.agentOpenOnSend !== undefined && { agentOpenOnSend: patch.agentOpenOnSend }),
-  });
+  const changes = Object.entries(patch)
+    .filter(([, value]) => value !== undefined)
+    .map(([key, value]) => [key, value === null ? undefined : value]);
+  return DictationConfig.parse({ ...current, ...Object.fromEntries(changes) });
 }

@@ -1,5 +1,4 @@
 import {
-  actionAvailability,
   type AppDoc,
   type AppId,
   applyStudioEdit,
@@ -62,9 +61,6 @@ type Stored = {
 export type FakeBackend = {
   /** Answer one read tool call with its `structuredContent` (or throw / return `{ isError }`). */
   read(call: StudioToolCall): unknown;
-  /** Answer the batch action call. */
-  action?(call: StudioToolCall): { ok: true; count?: number; message?: string } | { ok: false; message: string };
-  tools?: string[];
 };
 
 type FakeEdit = { ops: StudioOp[]; summary: string };
@@ -162,14 +158,7 @@ export function fakeStudio(opts: FakeStudioOptions = {}) {
         }
       }
     }
-    const actions: Record<ComponentId, StudioActionAvailability> = {};
-    for (const id of published.pages[input.pageId]?.components ?? []) {
-      const c = published.components[id];
-      if (c?.type !== "table" || !c.batchAction) continue;
-      const rec = c.batchAction.record ? results[c.batchAction.record] : undefined;
-      actions[id] = actionAvailability(c.batchAction, { tools: backend.tools ?? [], ...(rec?.status === "ok" && rec.rows[0] ? { record: rec.rows[0] } : {}), now: clock });
-    }
-    return { appId: published.id, pageId: input.pageId, revision: published.revision, now: new Date(clock).toISOString(), params: resolved.params, calls: count, results, actions };
+    return { appId: published.id, pageId: input.pageId, revision: published.revision, now: new Date(clock).toISOString(), params: resolved.params, calls: count, results, actions: {} };
   };
 
   const api: StudioApi = {
@@ -274,8 +263,7 @@ export function fakeStudio(opts: FakeStudioOptions = {}) {
           for (const scrubber of scrubber_ids) attended.add(attendanceKey(plan.call.connection, id, scrubber));
         }
       }
-      const answer = opts.backend?.action?.(plan.call) ?? { ok: true as const };
-      return answer.ok ? { ok: true, count: answer.count ?? plan.count, ...(answer.message ? { message: answer.message } : {}) } : { ok: false, reason: "tool_error", message: answer.message };
+      return { ok: true, count: plan.count };
     },
     async ask(input) {
       record("studio.ask", input);

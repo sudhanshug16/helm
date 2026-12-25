@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { GENESIS_HASH, HLC_REGEX, compareHlc, newId, type OpLogEntry } from "@helm/protocol";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { HelmCore } from "../core";
 import { hashOpEntry } from "../oplog/sync";
 import { replicatedSnapshot, syncPair, testClock } from "./helpers";
@@ -146,7 +148,7 @@ describe("two-pod sync", () => {
   });
 
   test("standalone pod persists its identity and op log across restarts", () => {
-    const path = `/tmp/helm-core-test-${crypto.randomUUID()}.sqlite`;
+    const path = join(tmpdir(), `helm-core-test-${crypto.randomUUID()}.sqlite`);
     const first = HelmCore.open(path, { seedDefaults: true });
     const podId = first.podId;
     first.createTask({ title: "Durable" });

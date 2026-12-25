@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import {
-  Activity, AlertTriangle, Blocks, Clock, Code2, Flag, Hand, LayoutDashboard, Play, Plus, RefreshCw, Save, Search, Server, Share2, Trash2, Webhook, X, Zap,
+  Activity, AlertTriangle, Clock, Code2, Flag, Hand, LayoutDashboard, Play, Plus, RefreshCw, Save, Search, Server, Share2, Trash2, Webhook, X, Zap,
 } from "lucide-react";
 import {
   AutomationManifestSchema, type AutomationBudget, type AutomationKind, type AutomationManifestInput, type AutomationRunRecord, type AutomationSource, type AutomationSummary,
@@ -10,13 +10,13 @@ import { useShallow } from "zustand/react/shallow";
 import { IssueReportModal } from "../components/IssueReportModal";
 import { AppSandboxFrame } from "../components/AppSandboxFrame";
 import { AlertBlock, AppUiRenderer, TelemetryStrip } from "../components/AppUiRenderer";
-import { cx, Dot, EmptyState, Modal, Pill, Segmented, Spinner, Toggle, useAction, ViewHeader } from "../components/ui";
+import { cx, Dot, EmptyState, Modal, Pill, Spinner, Toggle, useAction } from "../components/ui";
 import { useDraft, useFormDraft } from "../lib/drafts";
 import { hubAutomationsApi, type HubAutomationsApi } from "../lib/helm-client";
 import {
   callsByToolRows, filterAutomations, formatDate, formatDuration, formatInt, formatLogs, lintAutomationCode, AUTOMATION_TEMPLATES, nPlusOneIssueDraft, nPlusOneTone,
   runIssueContext, runStatusLabel, runStatusTone, slugifyAutomationId, telemetrySummary, triggerLabel,
-  type IssueContext, type LintWarning, type AutomationFilter,
+  type IssueContext, type LintWarning,
 } from "../lib/automations";
 import { errorText, useHelmStore } from "../store/useHelmStore";
 
@@ -29,27 +29,14 @@ export const automationTabs = (kind: AutomationKind): { value: AutomationTab; la
 
 /**
  * User-facing words for an automation kind. `kind: "ui"` automations are "scripted apps" (to keep them apart from the
- * Apps people build in Studio) and `kind: "headless"` automations are "Automations". `undefined` is the
- * legacy combined list. Identifiers, RPCs and manifests keep the `automation` name.
+ * Apps people build in Studio) and `kind: "headless"` automations are "Automations". Identifiers, RPCs and manifests keep the `automation` name.
  */
-export function automationNoun(kind?: AutomationKind) {
+export function automationNoun(kind: AutomationKind) {
   if (kind === "ui") return { one: "scripted app", many: "scripted apps", title: "Scripted apps", create: "New scripted app" } as const;
-  if (kind === "headless") return { one: "Automation", many: "Automations", title: "Automations", create: "New Automation" } as const;
-  return { one: "script", many: "scripted apps and Automations", title: "Scripted apps & Automations", create: "New" } as const;
+  return { one: "Automation", many: "Automations", title: "Automations", create: "New Automation" } as const;
 }
-
-const kindLabel = (manifest: Pick<AutomationSummary["manifest"], "kind" | "uiMode">) =>
-  manifest.kind === "ui" ? manifest.uiMode === "sandbox" ? "Scripted app · Sandbox" : "Scripted app" : "Automation";
 
 export const defaultAutomationTab = (kind: AutomationKind): AutomationTab => kind === "ui" ? "app" : "overview";
-
-/** "Run Now" for automations, "Refresh" (re-render) for UI apps. */
-export async function runAutomationNow(api: Pick<HubAutomationsApi, "automationsRun" | "automationsRenderUi">, automation: Pick<AutomationSummary, "manifest">, params: Payload = {}):
-  Promise<{ kind: "render"; result: AutomationUiRenderResult } | { kind: "run"; run: AutomationRunRecord }> {
-  if (automation.manifest.kind === "ui") return { kind: "render", result: await api.automationsRenderUi({ id: automation.manifest.id, params }) };
-  const { run } = await api.automationsRun({ id: automation.manifest.id, ...(Object.keys(params).length ? { input: params } : {}) });
-  return { kind: "run", run };
-}
 
 export interface AutomationsViewInitial {
   automations?: AutomationSummary[];
@@ -91,25 +78,17 @@ export function AutomationListItem({ automation, active, onSelect }: { automatio
   </button>;
 }
 
-function AutomationList({ automations, kind, filter, setFilter, search, setSearch, selectedId, onSelect, onCreate }: {
-  automations?: AutomationSummary[]; kind?: AutomationKind; filter: AutomationFilter; setFilter: (value: AutomationFilter) => void; search: string; setSearch: (value: string) => void;
+function AutomationList({ automations, kind, search, setSearch, selectedId, onSelect, onCreate }: {
+  automations?: AutomationSummary[]; kind: AutomationKind; search: string; setSearch: (value: string) => void;
   selectedId?: string; onSelect: (id: string) => void; onCreate: () => void;
 }) {
   const noun = automationNoun(kind);
-  const visible = filterAutomations(automations ?? [], kind ?? filter, search);
-  const count = (only?: AutomationKind) => (automations ?? []).filter((item) => !only || item.manifest.kind === only).length;
+  const visible = filterAutomations(automations ?? [], kind, search);
+  const hasAny = automations?.some((item) => item.manifest.kind === kind);
   const emptyHint = kind === "ui" ? "Code-backed screens over your MCP servers, drawn by Helm or in a sandboxed frame."
-    : kind === "headless" ? "Background jobs that run on webhooks, on a schedule, or when you start them."
-    : "Code-backed screens, and background jobs that run on webhooks and schedules.";
+    : "Background jobs that run on webhooks, on a schedule, or when you start them.";
   return <aside aria-label={noun.title} className="flex min-h-0 flex-col border-b border-line md:border-r md:border-b-0">
     <div className="flex flex-col gap-2 border-b border-line p-3">
-      {!kind && <div className="flex items-center gap-2">
-        <Segmented label="Kind" size="sm" value={filter} onChange={setFilter} options={[
-          { value: "all", label: "All", count: count() },
-          { value: "ui", label: "Scripted apps", count: count("ui") },
-          { value: "headless", label: "Automations", count: count("headless") },
-        ]} />
-      </div>}
       <div className="flex items-center gap-1.5">
         <label className="relative min-w-0 flex-1">
           <Search size={13} className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-fg-3" />
@@ -123,8 +102,8 @@ function AutomationList({ automations, kind, filter, setFilter, search, setSearc
       {!automations ? <div className="grid h-24 place-items-center"><Spinner /></div>
         : visible.length ? <div className="flex flex-col gap-0.5">{visible.map((automation) => <AutomationListItem key={automation.manifest.id} automation={automation}
             active={automation.manifest.id === selectedId} onSelect={() => onSelect(automation.manifest.id)} />)}</div>
-        : <EmptyState compact icon={kind ? undefined : Blocks} title={count(kind) ? "No matches" : `No ${noun.many} yet`}>
-            {count(kind) ? "Try another filter or search." : emptyHint}
+        : <EmptyState compact title={hasAny ? "No matches" : `No ${noun.many} yet`}>
+            {hasAny ? "Try another filter or search." : emptyHint}
           </EmptyState>}
     </div>
   </aside>;
@@ -450,12 +429,12 @@ function CodeTab({ source, api, onSaved }: { source: AutomationSource; api: HubA
 /* ------------------------------ new automation ------------------------------ */
 
 export function NewAutomationModal({ api, kind, onClose, onCreated, existingIds = [] }: {
-  api: HubAutomationsApi; kind?: AutomationKind; onClose: () => void; onCreated: (source: AutomationSource) => void; existingIds?: string[];
+  api: HubAutomationsApi; kind: AutomationKind; onClose: () => void; onCreated: (source: AutomationSource) => void; existingIds?: string[];
 }) {
   const noun = automationNoun(kind);
-  const templates = useMemo(() => kind ? AUTOMATION_TEMPLATES.filter((item) => templateKind(item.id) === kind) : AUTOMATION_TEMPLATES, [kind]);
+  const templates = useMemo(() => AUTOMATION_TEMPLATES.filter((item) => templateKind(item.id) === kind), [kind]);
   // Scripted apps and Automations keep separate drafts. Cancel discards one, closing the dialog another way doesn't.
-  const scope = kind ? `apps.new.${kind}` : "apps.new";
+  const scope = `apps.new.${kind}`;
   const [name, setName, clearName] = useDraft(`${scope}.name`);
   const [id, setId, clearId] = useDraft(`${scope}.id`);
   const discard = () => { clearName(); clearId(); };
@@ -475,7 +454,7 @@ export function NewAutomationModal({ api, kind, onClose, onCreated, existingIds 
     discard();
     onCreated(saved);
   }
-  return <Modal title={kind ? noun.create : "New scripted app or Automation"} description="Start from a template. Everything stays editable under Code." width={640} onClose={onClose}>
+  return <Modal title={noun.create} description="Start from a template. Everything stays editable under Code." width={640} onClose={onClose}>
     <form className="flex flex-col gap-4" onSubmit={(event) => { event.preventDefault(); void action.run(create); }}>
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
         <label className="label">Name<input className="field" value={name} autoFocus placeholder="Scrubber admin" onChange={(e) => setName(e.target.value)} /></label>
@@ -534,24 +513,23 @@ function LiveView({ source, render, params, rendering, api, onRender, onAction, 
     </div>;
   }
   if (!render.spec) return <AlertBlock tone="danger" title="Script error" message={render.error ?? "The script returned no UI spec."} />;
-  return <AppUiRenderer spec={render.spec} telemetry={render.telemetry} durationMs={render.durationMs} runId={render.runId} automationId={manifest.id} automationName={manifest.name}
-    params={params} busy={rendering} error={render.error} onAction={onAction} onParamsChange={onRender} onFlagIssue={onFlag} />;
+  return <AppUiRenderer spec={render.spec} telemetry={render.telemetry} durationMs={render.durationMs}
+    params={params} busy={rendering} error={render.error} onAction={onAction} onParamsChange={onRender} onFlagIssue={telemetryFlag} />;
 }
 
 /* ------------------------------ workspace ------------------------------ */
 
 /**
  * List + detail workspace for existing automations. `kind` scopes it to scripted apps (`"ui"`) or Automations
- * (`"headless"`), as the Apps section does; without it the list shows both with a kind filter.
+ * (`"headless"`), as the Apps section does.
  */
-export function AutomationsWorkspace({ initial, api: apiOverride, kind }: { initial?: AutomationsViewInitial; api?: HubAutomationsApi; kind?: AutomationKind }) {
+export function AutomationsWorkspace({ initial, api: apiOverride, kind }: { initial?: AutomationsViewInitial; api?: HubAutomationsApi; kind: AutomationKind }) {
   const { callSystem, session, notify } = useHelmStore(useShallow((state) => ({ callSystem: state.callSystem, session: state.session, notify: state.notify })));
   const api = useMemo(() => apiOverride ?? hubAutomationsApi(callSystem), [apiOverride, callSystem]);
   const noun = automationNoun(kind);
-  const inScope = useCallback((item: AutomationSummary) => !kind || item.manifest.kind === kind, [kind]);
+  const inScope = useCallback((item: AutomationSummary) => item.manifest.kind === kind, [kind]);
   const [automations, setAutomations] = useState<AutomationSummary[] | undefined>(initial?.automations);
-  const [filter, setFilter] = useState<AutomationFilter>("all");
-  const [search, setSearch] = useDraft(kind ? `apps.search.${kind}` : "apps.search");
+  const [search, setSearch] = useDraft(`apps.search.${kind}`);
   const [selectedId, setSelectedId] = useState<string | undefined>(initial?.selectedId ?? initial?.detail?.source.manifest.id ?? initial?.automations?.find(inScope)?.manifest.id);
   const [detail, setDetail] = useState(initial?.detail);
   const [tab, setTab] = useState<AutomationTab | undefined>(initial?.tab);
@@ -699,9 +677,7 @@ export function AutomationsWorkspace({ initial, api: apiOverride, kind }: { init
   async function runNow() {
     if (!manifest) return;
     if (manifest.kind === "ui") { setTab("app"); await doRender(params); return; }
-    const outcome = await runAutomationNow(api, { manifest }, {});
-    if (outcome.kind !== "run") return;
-    const { run } = outcome;
+    const { run } = await api.automationsRun({ id: manifest.id });
     setRuns((prev) => prev ? [run, ...prev.filter((item) => item.runId !== run.runId)] : prev);
     notify(`${manifest.name}: ${runStatusLabel(run.status)} · ${telemetrySummary(run.telemetry, run.durationMs)}`);
     void loadList().catch(() => {});
@@ -737,16 +713,15 @@ export function AutomationsWorkspace({ initial, api: apiOverride, kind }: { init
   });
 
   return <div className="grid min-h-0 flex-1 grid-rows-[minmax(0,220px)_minmax(0,1fr)] md:grid-cols-[288px_minmax(0,1fr)] md:grid-rows-1">
-    <AutomationList automations={automations} kind={kind} filter={filter} setFilter={setFilter} search={search} setSearch={setSearch} selectedId={selectedId}
+    <AutomationList automations={automations} kind={kind} search={search} setSearch={setSearch} selectedId={selectedId}
       onSelect={select} onCreate={() => setCreating(true)} />
     <section className="min-h-0 min-w-0 overflow-y-auto" aria-label={manifest ? manifest.name : noun.title}>
       {loadError && <div className="p-5"><AlertBlock tone="danger" title={`Couldn't load ${noun.many}`} message={loadError} /></div>}
-      {!manifest ? !automations ? null : <EmptyState icon={kind === "headless" ? Zap : kind === "ui" ? LayoutDashboard : Blocks}
-          title={automations.some(inScope) ? `Select ${kind === "headless" ? "an Automation" : kind === "ui" ? "a scripted app" : "an item"}` : `No ${noun.many} yet`}
+      {!manifest ? !automations ? null : <EmptyState icon={kind === "headless" ? Zap : LayoutDashboard}
+          title={automations.some(inScope) ? `Select ${kind === "headless" ? "an Automation" : "a scripted app"}` : `No ${noun.many} yet`}
           action={<button type="button" className="btn btn-primary" onClick={() => setCreating(true)}><Plus size={12} /> {noun.create}</button>}>
           {kind === "headless" ? "Automations run in the background on webhooks, on a schedule, or when you start them."
-            : kind === "ui" ? "Scripted apps are code-backed screens over your MCP servers."
-            : "Scripted apps are code-backed screens. Automations run in the background on webhooks and schedules."}
+            : "Scripted apps are code-backed screens over your MCP servers."}
         </EmptyState>
         : <div className="mx-auto flex max-w-[1180px] flex-col gap-4 px-5 py-5">
           <header className="flex flex-wrap items-start gap-3">
@@ -755,7 +730,7 @@ export function AutomationsWorkspace({ initial, api: apiOverride, kind }: { init
               <div className="flex flex-wrap items-center gap-2">
                 <h2 className="truncate text-lg font-semibold tracking-[-0.01em] text-fg">{manifest.name}</h2>
                 <Pill tone={manifest.scope === "shared" ? "info" : "quiet"}>{manifest.scope === "shared" ? "Shared" : "Personal"}</Pill>
-                {kind ? manifest.kind === "ui" && manifest.uiMode === "sandbox" && <Pill>Sandbox</Pill> : <Pill>{kindLabel(manifest)}</Pill>}
+                {manifest.kind === "ui" && manifest.uiMode === "sandbox" && <Pill>Sandbox</Pill>}
                 <span className="font-mono text-2xs text-fg-3">{manifest.id} · v{manifest.version}</span>
               </div>
               {manifest.description && <p className="mt-0.5 text-sm text-fg-3">{manifest.description}</p>}
@@ -818,15 +793,3 @@ export function AutomationsWorkspace({ initial, api: apiOverride, kind }: { init
     {flag && <IssueReportModal api={api} context={flag} onClose={() => setFlag(undefined)} />}
   </div>;
 }
-
-/**
- * Legacy combined view of scripted apps and Automations. The Apps section (`AppsView`) is what the shell
- * routes to now; it mounts `AutomationsWorkspace` per kind. Kept for embedding and tests.
- */
-export function AutomationsView({ initial, api }: { initial?: AutomationsViewInitial; api?: HubAutomationsApi }) {
-  return <div className="flex min-h-0 flex-1 flex-col">
-    <ViewHeader title={automationNoun().title} icon={Blocks} />
-    <AutomationsWorkspace initial={initial} api={api} />
-  </div>;
-}
-

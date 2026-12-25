@@ -5,7 +5,6 @@ import { renderToStaticMarkup } from "react-dom/server";
 import {
   helmAgentTemplate, newId, nowIso, type AgentId, type AgentRole, type PodBrowserTab, type Task, type TaskId, type Thread, type ThreadId, type ThreadMessage,
 } from "@helm/protocol";
-import { AgentDrawer } from "../components/AgentDrawer";
 import { ChatPane } from "../components/ChatPane";
 import { TaskDetailDrawer } from "../components/TaskDetailDrawer";
 import { useHelmStore } from "../store/useHelmStore";
@@ -51,13 +50,6 @@ function expectUnifiedChat(html: string, reply: string) {
 }
 
 describe("one chat UI across Helm", () => {
-  test("⌘J drawer renders ChatPane with the unified transcript, model switcher and the on-screen tab attached", () => {
-    seed();
-    const html = renderToStaticMarkup(<AgentDrawer contextTabId={7} />);
-    expectUnifiedChat(html, "MAIN-REPLY");
-    expect(html).toContain("Example Docs");
-    expect(html).not.toContain(">Attach tab<");
-  });
 
   test("Chat renders the same ChatPane, detached by default (Attach tab)", () => {
     seed();
@@ -84,7 +76,7 @@ describe("one chat UI across Helm", () => {
   });
 
   test("every chat surface renders through ChatPane", () => {
-    for (const file of ["components/AgentDrawer.tsx", "views/AgentsView.tsx", "components/TaskDetailDrawer.tsx"]) {
+    for (const file of ["views/AgentsView.tsx", "components/TaskDetailDrawer.tsx"]) {
       const view = src(file);
       expect(view).toContain("<ChatPane");
       expect(view).not.toContain("<ThreadMessages");

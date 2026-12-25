@@ -1,17 +1,9 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { ClipRecord } from "@helm/protocol";
-// A real Helm Hub, imported by path so the daemon keeps no package dependency on @helm/hub.
-import { createHubServer } from "../../../hub/src/server";
 import { cleanupDirs, startDaemon, type TestDaemon } from "./helpers";
+import { startHub } from "./hub-helper";
 
-const dirs: string[] = [];
-afterAll(() => {
-  for (const d of dirs) rmSync(d, { recursive: true, force: true });
-  cleanupDirs();
-});
+afterAll(cleanupDirs);
 
 async function uploadPodClip(t: TestDaemon, title: string): Promise<ClipRecord> {
   const form = new FormData();
@@ -25,19 +17,9 @@ async function uploadPodClip(t: TestDaemon, title: string): Promise<ClipRecord> 
 
 describe("Clips → Helm Hub publishing (live pod ↔ hub)", () => {
   test("publishToHub uploads the pod clip, records the public Hub watch link, and re-publishing keeps it", async () => {
-    const hubDir = mkdtempSync(join(tmpdir(), "helm-hub-clips-e2e-"));
-    dirs.push(hubDir);
-    const hub = createHubServer({ dataDir: hubDir, env: {}, log: () => {} });
-    hub.listen(0);
+    const { hub, memberKey, stop } = await startHub("rec@acme.test");
     let t: TestDaemon | undefined;
     try {
-      const created = await fetch(`${hub.ctx.publicUrl}/api/admin/users`, {
-        method: "POST",
-        headers: { authorization: `Bearer ${hub.adminKey}`, "content-type": "application/json" },
-        body: JSON.stringify({ email: "rec@acme.test", name: "Rec" }),
-      });
-      const memberKey = ((await created.json()) as { apiKey: { key: string } }).apiKey.key;
-
       t = await startDaemon({ env: { HUB_KEY: memberKey } });
       const clip = await uploadPodClip(t, "Checkout bug");
 
@@ -78,23 +60,14 @@ describe("Clips → Helm Hub publishing (live pod ↔ hub)", () => {
       expect(hub.store.listClips({ limit: 10 })[0]?.title).toBe("Checkout bug (renamed)");
     } finally {
       await t?.stop();
-      await hub.close();
+      await stop();
     }
   });
 
   test("a Hub failure keeps the pod clip intact, records the error, and preserves an earlier Hub link", async () => {
-    const hubDir = mkdtempSync(join(tmpdir(), "helm-hub-clips-fail-"));
-    dirs.push(hubDir);
-    const hub = createHubServer({ dataDir: hubDir, env: {}, log: () => {}, maxClipBytes: 1024 });
-    hub.listen(0);
+    const { hub, memberKey, stop } = await startHub("rec@acme.test", { maxClipBytes: 1024 });
     let t: TestDaemon | undefined;
     try {
-      const created = await fetch(`${hub.ctx.publicUrl}/api/admin/users`, {
-        method: "POST",
-        headers: { authorization: `Bearer ${hub.adminKey}`, "content-type": "application/json" },
-        body: JSON.stringify({ email: "rec@acme.test" }),
-      });
-      const memberKey = ((await created.json()) as { apiKey: { key: string } }).apiKey.key;
       t = await startDaemon({ env: { HUB_KEY: memberKey } });
       await t.rpc("hub.configure", { config: { url: hub.ctx.publicUrl, apiKeyRef: "env:HUB_KEY", enabled: true } });
       const clip = await uploadPodClip(t, "Small");
@@ -114,7 +87,7 @@ describe("Clips → Helm Hub publishing (live pod ↔ hub)", () => {
       expect(new Uint8Array(await podVideo.arrayBuffer()).byteLength).toBe(32);
     } finally {
       await t?.stop();
-      await hub.close();
+      await stop();
     }
   });
 });

@@ -517,6 +517,23 @@ function taskExportOf(value: unknown): Record<string, unknown> | undefined {
   return undefined;
 }
 
+/** Import a task board dump plus the sidecar files next to it. `read` returns undefined for a file the bundle lacks. */
+function importTaskDump(core: HelmCore, path: string, read: (path: string) => string | undefined, summary: MuseImportSummary): void {
+  try {
+    const data = taskExportOf(JSON.parse(read(path) ?? ""));
+    if (!data) throw new Error("no tasks array");
+    const dir = dirName(path);
+    for (const side of TASK_SIDECARS) {
+      if (data[side] !== undefined) continue;
+      const sidecar = read(`${dir ? `${dir}/` : ""}${side}.json`);
+      if (sidecar !== undefined) data[side] = JSON.parse(sidecar);
+    }
+    addTaskReport(summary, importHelmV1FromJson(core, data));
+  } catch (e) {
+    summary.warnings.push(`${path}: not a task board export (${(e as Error).message})`);
+  }
+}
+
 /* --------------------------------- entry --------------------------------- */
 
 export interface MuseBundle {
@@ -553,20 +570,7 @@ export function importMuseBundle(core: HelmCore, bundle: MuseBundle): MuseImport
     }
     const name = baseName(f.path);
     if (TASK_DUMP_NAMES.has(name.toLowerCase())) {
-      try {
-        const data = taskExportOf(JSON.parse(f.content));
-        if (!data) throw new Error("no tasks array");
-        const dir = dirName(f.path);
-        for (const side of TASK_SIDECARS) {
-          const sidecar = byPath.get(`${dir ? `${dir}/` : ""}${side}.json`);
-          if (sidecar && data[side] === undefined) {
-            data[side] = JSON.parse(sidecar.content);
-          }
-        }
-        addTaskReport(summary, importHelmV1FromJson(core, data));
-      } catch (e) {
-        summary.warnings.push(`${f.path}: not a task board export (${(e as Error).message})`);
-      }
+      importTaskDump(core, f.path, (path) => (path === f.path ? f.content : byPath.get(path)?.content), summary);
       continue;
     }
     if (!/\.md$/i.test(name)) continue;
@@ -683,18 +687,10 @@ export function importMuseBundleFromDir(core: HelmCore, dirPath: string): MuseIm
 
   // Task board first, so later notes can reference imported work.
   for (const f of taskJson) {
-    try {
-      const data = taskExportOf(JSON.parse(readFileSync(f.abs, "utf8")));
-      if (!data) throw new Error("no tasks array");
-      const dir = dirName(f.rel);
-      for (const side of TASK_SIDECARS) {
-        const abs = all.get(`${dir ? `${dir}/` : ""}${side}.json`);
-        if (abs && data[side] === undefined) data[side] = JSON.parse(readFileSync(abs, "utf8"));
-      }
-      addTaskReport(summary, importHelmV1FromJson(core, data));
-    } catch (e) {
-      summary.warnings.push(`${f.rel}: not a task board export (${(e as Error).message})`);
-    }
+    importTaskDump(core, f.rel, (path) => {
+      const abs = all.get(path);
+      return abs === undefined ? undefined : readFileSync(abs, "utf8");
+    }, summary);
   }
   for (const f of sqlite) {
     try {

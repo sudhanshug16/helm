@@ -73,7 +73,7 @@ describe("habit store events, replication and RPC", () => {
     expect(replicatedSnapshot(a).user_habits).toEqual(replicatedSnapshot(b).user_habits);
   });
 
-  test("habits.* and authz.verdicts.list RPCs", async () => {
+  test("habits.* RPCs", async () => {
     const core = new HelmCore();
     const handlers = createRpcHandlers(core);
     const call = (method: string, params: unknown) => dispatchRpc(handlers, { id: 1, method, params } as never, {});
@@ -85,7 +85,6 @@ describe("habit store events, replication and RPC", () => {
     const edited = (await call("habits.upsert", { id, contextSummary: "Always include test output and screenshots in PRs" })) as { result: { habit: { id: string; contextSummary: string } } };
     expect(edited.result.habit).toMatchObject({ id, contextSummary: "Always include test output and screenshots in PRs" });
     expect(((await call("habits.setStance", { id, stance: "always_ask" })) as { result: { habit: { stance: string } } }).result.habit.stance).toBe("always_ask");
-    expect(((await call("authz.verdicts.list", {})) as { result: { verdicts: unknown[] } }).result.verdicts).toEqual([]);
     expect(((await call("habits.delete", { id })) as { result: { ok: boolean } }).result.ok).toBe(true);
     expect(core.habits.list()).toHaveLength(1);
     const bad = (await call("habits.upsert", { contextSummary: "   " })) as { error?: unknown };

@@ -12,6 +12,7 @@ import { request } from "node:http";
 import { basename, delimiter, join, posix } from "node:path";
 import { diag } from "./diagnostics";
 import { dataDir } from "./pods";
+import type { DesktopLocalPodStatus } from "../src/lib/desktop-bridge";
 
 export const LOCAL_PORT = 4242;
 const START_TIMEOUT_MS = 10_000;
@@ -24,24 +25,8 @@ const LOG_TAIL_BYTES = 2048;
 export const BINARY_NAME = process.platform === "win32" ? "helmd.exe" : "helmd";
 export const localUrl = (port = LOCAL_PORT) => `http://127.0.0.1:${port}`;
 
-/** What the renderer sees (`LocalPodStatus` in `src/lib/local-pod.ts`). */
-export interface LocalPodStatus {
-  bundled: boolean;
-  running: boolean;
-  managed: boolean;
-  url: string;
-  pid?: number;
-  binaryPath?: string;
-  error?: string;
-  /** Something holds the port but never answers `/health` (a hung helmd, usually). */
-  unresponsive?: boolean;
-  /** A non-helmd HTTP service answers on the port. */
-  otherService?: boolean;
-  /** PID of the process holding the port, when it could be identified. */
-  blockingPid?: number;
-  /** Command name of that process (`helmd`, `node`, ...). */
-  blockingCommand?: string;
-}
+/** What the renderer sees (fields documented in `src/lib/local-pod.ts`). */
+export type LocalPodStatus = DesktopLocalPodStatus;
 
 /* ------------------------------------------------------------------------ */
 /* Binary resolution                                                        */

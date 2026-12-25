@@ -126,7 +126,6 @@ export interface TaskListQuery {
   projectId?: string | null;
   roleId?: string;
   query?: string;
-  needsAttention?: boolean;
   limit?: number;
   cursor?: string;
 }
@@ -271,7 +270,6 @@ export class TaskRepository {
       where.push("(assigned_role_id = ? OR EXISTS (SELECT 1 FROM json_each(assignee_role_ids_json) WHERE value = ?))");
       params.push(q.roleId, q.roleId);
     }
-    if (q.needsAttention !== undefined) (where.push("needs_attention = ?"), params.push(q.needsAttention ? 1 : 0));
     if (q.query?.trim()) {
       const like = `%${q.query.trim().replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
       where.push("(title LIKE ? ESCAPE '\\' OR description LIKE ? ESCAPE '\\' OR ('T-' || key_num) = ?)");

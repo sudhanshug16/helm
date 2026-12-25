@@ -336,10 +336,10 @@ export class ExtensionHub {
     return this.desktopSession() !== undefined;
   }
 
-  /** The most recently connected Helm Desktop session (or `sessionId`, if it is one). */
-  private desktopSession(sessionId?: string): Session | undefined {
+  /** The most recently connected Helm Desktop session. */
+  private desktopSession(): Session | undefined {
     return [...this.sessions.values()]
-      .filter((s) => s.authed && s.browser === HELM_DESKTOP_BROWSER && (sessionId === undefined || s.id === sessionId))
+      .filter((s) => s.authed && s.browser === HELM_DESKTOP_BROWSER)
       .at(-1);
   }
 
@@ -347,13 +347,12 @@ export class ExtensionHub {
     session: Session,
     message: Extract<ChromeExtMessage, { type: "open_tab" | "close_tab" }>,
     type: T,
-    timeoutMs: number,
   ): Promise<Extract<TabOpResult, { type: T }>> {
     return new Promise((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pendingTabOps.delete(message.requestId);
         reject(new BrowserError(`${message.type} timed out`, "timeout"));
-      }, timeoutMs);
+      }, TAB_REQUEST_TIMEOUT_MS);
       this.pendingTabOps.set(message.requestId, {
         sessionId: session.id,
         type,
@@ -369,15 +368,15 @@ export class ExtensionHub {
    * with the owner's sessions. `appId` + `newTab` gives a fresh sub-tab of that Web App without touching
    * the owner's own app tab. The new tab is delegated right away.
    */
-  async openTab(input: OpenUserTabInput, opts: { sessionId?: string; timeoutMs?: number } = {}): Promise<DelegatedTab> {
-    const session = this.desktopSession(opts.sessionId);
+  async openTab(input: OpenUserTabInput): Promise<DelegatedTab> {
+    const session = this.desktopSession();
     if (!session) throw new BrowserError("No Helm Desktop is connected to open a user-chrome tab", "no_session");
     const requestId = crypto.randomUUID();
     const result = await this.tabRequest(session, {
       type: "open_tab", requestId,
       ...(input.url && { url: input.url }), ...(input.appId && { appId: input.appId }), ...(input.newTab && { newTab: true }),
       activate: input.activate === true,
-    }, "open_tab_result", opts.timeoutMs ?? TAB_REQUEST_TIMEOUT_MS);
+    }, "open_tab_result");
     if (!result.ok || !result.tab) throw new BrowserError(result.error ?? "Helm Desktop could not open the tab");
     const tab: DelegatedTab = {
       ...result.tab, delegated: true, sessionId: session.id, paused: session.tabs.get(result.tab.tabId)?.paused ?? false,
@@ -387,13 +386,13 @@ export class ExtensionHub {
   }
 
   /** Close a Helm Desktop tab an agent opened (Helm Desktop refuses the owner's own tabs). */
-  async closeTab(tabId: number, opts: { sessionId?: string; timeoutMs?: number } = {}): Promise<{ ok: true; tabId: number }> {
-    const session = this.sessionForTab(tabId, opts.sessionId);
+  async closeTab(tabId: number): Promise<{ ok: true; tabId: number }> {
+    const session = this.sessionForTab(tabId);
     if (!session) throw new BrowserError(`tab ${tabId} is not delegated to Helm`, "no_tab");
     if (session.browser !== HELM_DESKTOP_BROWSER) {
       throw new BrowserError("Only tabs agents opened in Helm Desktop can be closed via user-chrome", "unavailable");
     }
-    const result = await this.tabRequest(session, { type: "close_tab", requestId: crypto.randomUUID(), tabId }, "close_tab_result", opts.timeoutMs ?? TAB_REQUEST_TIMEOUT_MS);
+    const result = await this.tabRequest(session, { type: "close_tab", requestId: crypto.randomUUID(), tabId }, "close_tab_result");
     if (!result.ok) throw new BrowserError(result.error ?? "Helm Desktop could not close the tab");
     if (session.tabs.delete(tabId)) {
       this.rejectActions(session.id, new BrowserError("Tab was closed"), tabId);

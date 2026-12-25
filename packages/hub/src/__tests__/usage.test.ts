@@ -36,6 +36,7 @@ describe("migration 5: rich usage telemetry", () => {
   test("upgrading a v3 database adds every new hub_usage_logs column and keeps existing rows", () => {
     const path = join(tempDir(), "hub.db");
     const old = new Database(path, { create: true });
+    old.exec("PRAGMA synchronous = OFF"); // a throwaway fixture: do not wait for the disk after every statement
     for (const m of HUB_MIGRATIONS.filter((m) => m.version <= 3)) old.exec(m.sql);
     old.exec("PRAGMA user_version = 3");
     old.exec(`INSERT INTO hub_usage_logs (id, user_id, kind, provider, model, requests, input_tokens, output_tokens, audio_seconds, estimated_cost_usd, created_at)
@@ -516,6 +517,11 @@ describe("usage dashboard", () => {
   test("helpers: formatting, CSV escaping, hash state, local time-of-day folding", () => {
     expect(U.compact(1_234_567)).toBe("1.23M");
     expect(U.compact(12_345)).toBe("12.3K");
+    expect(U.usd(12.5)).toBe("$12.50");
+    const now = Date.parse("2026-12-01T10:00:00.000Z");
+    expect(U.ago("2026-12-01T09:55:00.000Z", now)).toBe("5m ago");
+    expect(U.ago("2026-12-01T10:00:03.000Z", now)).toBe("0s ago");
+    expect(U.ago(null, now)).toBe("—");
     expect(U.pct(0.3025)).toBe("30.3%");
     expect(U.pct(null)).toBe("—");
     expect(U.statusTone(200)).toBe("ok");

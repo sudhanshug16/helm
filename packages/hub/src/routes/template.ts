@@ -1,4 +1,4 @@
-import { getHubMasterTemplateJsonSchema, HubMasterTemplateSchema, type HubMasterTemplate, type HubMasterTemplateInput } from "@helm/protocol";
+import { HubMasterTemplateSchema, type HubMasterTemplate, type HubMasterTemplateInput } from "@helm/protocol";
 import { Hono } from "hono";
 import type { HubEnv } from "../auth";
 import { parseJsonBody, type HubContext } from "../context";
@@ -75,14 +75,11 @@ export function readMasterTemplate(ctx: HubContext): HubMasterTemplate | null {
   return parsed.data;
 }
 
-/** `GET /api/template` + `GET /api/template/schema` (any key) and `PUT` / `DELETE /api/admin/template` (admin only). */
+/** `GET /api/template` (any key) and `PUT` / `DELETE /api/admin/template` (admin only). */
 export function templateRoutes(ctx: HubContext): Hono<HubEnv> {
   const app = new Hono<HubEnv>();
 
   app.get("/api/template", ctx.auth.requireAuth(), (c) => c.json({ template: readMasterTemplate(ctx) }));
-
-  /** JSON Schema of the Master Template (titles, descriptions, `x-ui` hints) — what the dashboard form renders from. */
-  app.get("/api/template/schema", ctx.auth.requireAuth(), (c) => c.json({ schema: getHubMasterTemplateJsonSchema() }));
 
   app.put("/api/admin/template", ctx.auth.requireAdmin(), async (c) => {
     const body = await parseJsonBody(c, HubMasterTemplateSchema);

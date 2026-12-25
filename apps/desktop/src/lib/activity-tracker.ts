@@ -20,7 +20,7 @@ import { currentTab } from "./browser";
  * `deriveActivityView` maps a store snapshot to "where the owner is", and
  * `ActivityTracker` turns a stream of those views into visits with dwell
  * times, a local ring buffer (instant Talk to Agent context), and debounced
- * `activity.record` batches for the pod. Wiring lives in `activity-wiring.ts`.
+ * `activity.record` batches for the pod. Wiring lives in `activity-sharing.ts`.
  */
 
 /** The store fields the tracker reads (a structural subset of `HelmState`). */

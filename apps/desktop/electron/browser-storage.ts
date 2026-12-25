@@ -4,7 +4,7 @@
  * and enabled/custom Chrome extensions.
  */
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import {
   DEFAULT_BROWSER_PREFS,
   isTrackableUrl,
@@ -13,6 +13,7 @@ import {
   type BrowserHistoryEntry,
   type BrowserPrefs,
 } from "../src/lib/browser-features";
+import { diag } from "./diagnostics";
 
 export interface SavedSessionTab {
   url: string;
@@ -39,7 +40,9 @@ function readJson<T>(filePath: string, fallback: T): T {
   try {
     if (!existsSync(filePath)) return fallback;
     return JSON.parse(readFileSync(filePath, "utf8")) as T;
-  } catch {
+  } catch (error) {
+    // A parse error quotes the file, which can hold visited pages.
+    diag.error("browser", "stored file unreadable, using defaults", { file: basename(filePath), error: error instanceof SyntaxError ? "invalid JSON" : error });
     return fallback;
   }
 }
@@ -55,7 +58,8 @@ function writeText(filePath: string, text: string): boolean {
     try {
       writeFileSync(filePath, text, "utf8");
       return true;
-    } catch {
+    } catch (error) {
+      diag.error("browser", "stored file not saved", { file: basename(filePath), error });
       return false;
     }
   }
@@ -285,14 +289,7 @@ export class BrowserStorage {
   saveSession(tabs: readonly SavedSessionTab[]): void {
     const clean = tabs
       .filter((t) => isTrackableUrl(t.url))
-      .slice(0, MAX_SESSION_TABS)
-      .map((t) => ({
-        url: t.url,
-        ...(t.title ? { title: t.title } : {}),
-        ...(t.favIconUrl ? { favIconUrl: t.favIconUrl } : {}),
-        pinned: !!t.pinned,
-        active: !!t.active,
-      }));
+      .slice(0, MAX_SESSION_TABS);
     const text = `${JSON.stringify(clean, null, 2)}\n`;
     if (text === this.savedSession) return;
     if (writeText(this.sessionPath, text)) this.savedSession = text;

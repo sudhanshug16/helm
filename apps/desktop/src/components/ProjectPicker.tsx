@@ -1,10 +1,11 @@
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { useRef, useState, type FormEvent } from "react";
 import { Archive, ArchiveRestore, Check, ChevronDown, FolderKanban, Globe2, Pencil, Plus } from "lucide-react";
 import { defaultProjectColor, PROJECT_COLORS, slugifyProjectName, type Project, type ProjectId } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { useFormDraft } from "../lib/drafts";
 import { activeProjects, projectById } from "../lib/presentation";
 import { useHelmStore } from "../store/useHelmStore";
+import { useDismiss } from "./BrowserTabMenu";
 import { cx, Modal, useAction } from "./ui";
 
 export function ProjectDot({ color, size = 8, className }: { color?: string; size?: number; className?: string }) {
@@ -53,14 +54,7 @@ export function ProjectPicker() {
   const live = activeProjects(projects);
   const archived = projects.filter((project) => project.archivedAt);
 
-  useEffect(() => {
-    if (!open) return;
-    const away = (event: MouseEvent) => { if (!root.current?.contains(event.target as Node)) setOpen(false); };
-    const escape = (event: KeyboardEvent) => { if (event.key === "Escape") { event.stopPropagation(); setOpen(false); } };
-    document.addEventListener("mousedown", away);
-    window.addEventListener("keydown", escape, true);
-    return () => { document.removeEventListener("mousedown", away); window.removeEventListener("keydown", escape, true); };
-  }, [open]);
+  useDismiss(root, open, setOpen);
 
   const pick = (id: ProjectId | null) => { setActiveProject(id); setOpen(false); };
   const row = "flex h-8 w-full items-center gap-2.5 rounded-md px-2 text-left text-[13px] transition-colors duration-75";

@@ -26,13 +26,6 @@ function measure(element: HTMLElement): Viewport {
   };
 }
 
-function base64Blob(data: string, type: string): Blob {
-  const binary = atob(data);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-  return new Blob([bytes], { type });
-}
-
 /** Text a keydown should insert remotely (printable keys, Enter, Tab). */
 function keyText(event: ReactKeyboardEvent): string | undefined {
   if (event.metaKey || event.ctrlKey) return undefined;
@@ -129,9 +122,6 @@ export function BrowserCanvas({ tabId }: { tabId: number }) {
       switch (frame.type) {
         case "meta":
           receiveBrowserTab(frame.tab);
-          break;
-        case "frame":
-          if (frame.tabId === tabId) void draw(base64Blob(frame.data, frame.mimeType));
           break;
         case "closed":
           if (frame.tabId === tabId) { dropBrowserTab(tabId); setStatus("closed"); }

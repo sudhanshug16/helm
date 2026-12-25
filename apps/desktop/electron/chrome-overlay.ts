@@ -79,7 +79,6 @@ export class ChromeOverlays {
     }
     if (!input.bounds || !input.state || input.state.kind !== input.slot) return;
     const entry = this.ensure(input.slot);
-    if (!entry || entry.view.webContents.isDestroyed()) return;
     if (entry.idleTimer) {
       clearTimeout(entry.idleTimer);
       entry.idleTimer = undefined;
@@ -187,7 +186,7 @@ export class ChromeOverlays {
     }
   }
 
-  private ensure(slot: OverlaySlot): SlotEntry | undefined {
+  private ensure(slot: OverlaySlot): SlotEntry {
     const existing = this.slots.get(slot);
     if (existing && !existing.view.webContents.isDestroyed()) return existing;
     let entry: SlotEntry | undefined;
@@ -204,7 +203,6 @@ export class ChromeOverlays {
   }
 
   private send(entry: SlotEntry, payload: unknown): void {
-    if (entry.view.webContents.isDestroyed()) return;
     try { entry.view.webContents.send(this.ports.stateChannel, payload); } catch { /* closing */ }
   }
 }

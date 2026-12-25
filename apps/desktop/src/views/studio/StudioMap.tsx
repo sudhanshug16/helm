@@ -287,10 +287,6 @@ export function StudioMap({ component, rows, mode, onRow }: StudioMapProps) {
   });
 
   useEffect(() => {
-    setStageSize((prev) => (prev.height === mapHeight ? prev : { ...prev, height: mapHeight }));
-  }, [mapHeight]);
-
-  useEffect(() => {
     const el = stageRef.current;
     if (!el || typeof ResizeObserver === "undefined") return;
     const update = () => {

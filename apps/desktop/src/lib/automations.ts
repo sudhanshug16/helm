@@ -2,6 +2,7 @@ import type {
   HubNPlusOneWarning, IssueAttachment, IssueKind, IssueReportInput, IssueSeverity, AutomationLogEntry, AutomationRunRecord, AutomationRunTelemetry,
   AutomationSource, AutomationSummary, AutomationTrigger, AutomationUiActionDef, AutomationUiColumnKind, AutomationUiField, AutomationUiTone,
 } from "@helm/protocol";
+import { slugify } from "@helm/protocol";
 import type { Tone } from "../components/ui";
 import { parseDate } from "./presentation";
 
@@ -68,10 +69,11 @@ export function badgeTone(value: unknown): Tone {
 
 export type SortDir = "asc" | "desc";
 
+const isBlank = (v: unknown) => v === null || v === undefined || v === "";
+
+/** Compares two non-blank cells. */
 function compareValues(a: unknown, b: unknown): number {
   if (a === b) return 0;
-  if (a === null || a === undefined || a === "") return 1;
-  if (b === null || b === undefined || b === "") return -1;
   const na = typeof a === "number" ? a : Number(a);
   const nb = typeof b === "number" ? b : Number(b);
   if (Number.isFinite(na) && Number.isFinite(nb) && String(a).trim() !== "" && String(b).trim() !== "") return na - nb;
@@ -84,17 +86,9 @@ function compareValues(a: unknown, b: unknown): number {
 /** Client-side sort of a page of rows (empty values always sink to the bottom). */
 export function sortRows<T extends Record<string, unknown>>(rows: readonly T[], key: string | undefined, dir: SortDir): T[] {
   if (!key) return [...rows];
-  const sorted = [...rows].sort((a, b) => {
-    const empty = (v: unknown) => v === null || v === undefined || v === "";
-    if (empty(a[key]) !== empty(b[key])) return empty(a[key]) ? 1 : -1;
-    return compareValues(a[key], b[key]);
-  });
-  if (dir === "desc") {
-    const filled = sorted.filter((row) => !(row[key] === null || row[key] === undefined || row[key] === ""));
-    const blanks = sorted.slice(filled.length);
-    return [...filled.reverse(), ...blanks];
-  }
-  return sorted;
+  const filled = rows.filter((row) => !isBlank(row[key])).sort((a, b) => compareValues(a[key], b[key]));
+  if (dir === "desc") filled.reverse();
+  return [...filled, ...rows.filter((row) => isBlank(row[key]))];
 }
 
 /** Pagination summary for a table block (`page` is zero-based). */
@@ -332,7 +326,7 @@ export function triggerLabel(trigger: AutomationTrigger): string {
 
 /** Lowercase slug usable as an automation id (2–64 chars). */
 export function slugifyAutomationId(name: string): string {
-  const slug = name.toLowerCase().normalize("NFKD").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 64);
+  const slug = slugify(name, 64, "");
   return slug.length >= 2 ? slug : `automation-${slug || "new"}`.slice(0, 64);
 }
 

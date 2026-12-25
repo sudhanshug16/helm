@@ -57,8 +57,6 @@ export interface ToolServices {
   slack: () => SlackConnector | undefined;
   /** Helm-native Slack tools over the owner's Helm browser session (or the bot token); registers `slack_*`. */
   slackWorkspace?: SlackWorkspaceClient;
-  /** Cancel a run through the agent runtime (same path as the owner's Stop button). Defaults to `core.cancelRun`. */
-  cancelRun?: (runId: string) => unknown;
   /** Watches T3 Code MCP runs started via `mcp_call` and wakes the calling thread when they settle. */
   t3McpWatcher?: T3McpWatcher;
   /** Learns T3 Code projects from an agent's own `t3_project_list` calls (prompt context). */
@@ -628,7 +626,7 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
       if (i.interrupt) {
         for (const run of active) {
           try {
-            (s.cancelRun ?? ((id: string) => core.cancelRun(id)))(run.id);
+            core.cancelRun(run.id);
             interruptedRunIds.push(run.id);
           } catch {
             // finished concurrently

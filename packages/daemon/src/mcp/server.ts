@@ -27,8 +27,6 @@ const rpcError = (id: JsonRpcId, code: number, message: string, data?: unknown) 
  * tool scope applied) when the client sends `X-Helm-Thread: <thread id>`.
  */
 export class McpServer {
-  private readonly sessions = new Map<string, { createdAt: number; protocolVersion: string; client?: unknown }>();
-
   constructor(
     private readonly core: HelmCore,
     private readonly tools: ToolRegistry,
@@ -48,11 +46,7 @@ export class McpServer {
 
   async handle(req: Request, allowSecretWait?: () => void): Promise<Response> {
     if (req.method === "GET") return new Response("SSE stream not offered; use POST", { status: 405, headers: { allow: "POST, DELETE" } });
-    if (req.method === "DELETE") {
-      const sid = req.headers.get("mcp-session-id");
-      if (sid) this.sessions.delete(sid);
-      return new Response(null, { status: 204 });
-    }
+    if (req.method === "DELETE") return new Response(null, { status: 204 });
     if (req.method !== "POST") return new Response("Method not allowed", { status: 405 });
 
     let body: unknown;
@@ -68,7 +62,7 @@ export class McpServer {
     const responses: unknown[] = [];
     for (const msg of messages) {
       if (msg?.method === "tools/call" && msg.params?.name === "helm_request_secret") allowSecretWait?.();
-      const out = await this.dispatch(msg, headers, req.headers.get("mcp-session-id"), threadRef, req.signal);
+      const out = await this.dispatch(msg, headers, threadRef, req.signal);
       if (out !== undefined) responses.push(out);
     }
     if (!responses.length) return new Response(null, { status: 202, headers });
@@ -78,7 +72,6 @@ export class McpServer {
   private async dispatch(
     msg: JsonRpcMessage,
     headers: Headers,
-    sessionId: string | null,
     threadRef: string | undefined,
     signal: AbortSignal,
   ): Promise<unknown> {
@@ -92,9 +85,7 @@ export class McpServer {
         case "initialize": {
           const requested = String(msg.params?.protocolVersion ?? LATEST);
           const protocolVersion = SUPPORTED_VERSIONS.includes(requested) ? requested : LATEST;
-          const sid = crypto.randomUUID();
-          this.sessions.set(sid, { createdAt: Date.now(), protocolVersion, client: msg.params?.clientInfo });
-          headers.set("mcp-session-id", sid);
+          headers.set("mcp-session-id", crypto.randomUUID());
           return {
             jsonrpc: "2.0",
             id,
@@ -150,7 +141,6 @@ export class McpServer {
         }
         default:
           if (msg.method.startsWith("notifications/")) return undefined;
-          if (sessionId && !this.sessions.has(sessionId)) return rpcError(id, -32001, "Unknown session");
           return isNotification ? undefined : rpcError(id, -32601, `Method not found: ${msg.method}`);
       }
     } catch (e) {

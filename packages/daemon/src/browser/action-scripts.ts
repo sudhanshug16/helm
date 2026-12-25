@@ -31,19 +31,23 @@ export const CLICK_POINT_BODY = `${CLICK_GEOMETRY}
   return point;
 `;
 
-/**
- * Click via DOM events for hidden views, where Chromium drops synthesized CDP
- * mouse input. `el.click()` fires the real click (link navigation, form submit,
- * framework handlers) exactly once.
- */
-export const DOM_CLICK_BODY = `${CLICK_GEOMETRY}
-  const init = { bubbles: true, cancelable: true, composed: true, view: window, clientX: point.x, clientY: point.y, button: 0 };
+/** Move a synthetic pointer onto `el`: defines `pointer` / `mouse` and fires over + enter. */
+const POINTER_ENTER = `${CLICK_GEOMETRY}
+  const init = { bubbles: true, cancelable: true, composed: true, view: window, clientX: point.x, clientY: point.y };
   const pointer = (type, extra) => el.dispatchEvent(typeof PointerEvent === 'function'
     ? new PointerEvent(type, { ...init, pointerId: 1, pointerType: 'mouse', isPrimary: true, ...extra })
     : new MouseEvent(type, { ...init, ...extra }));
   const mouse = (type, extra) => el.dispatchEvent(new MouseEvent(type, { ...init, ...extra }));
   pointer('pointerover'); mouse('mouseover');
   pointer('pointerenter', { bubbles: false, cancelable: false }); mouse('mouseenter', { bubbles: false, cancelable: false });
+`;
+
+/**
+ * Click via DOM events for hidden views, where Chromium drops synthesized CDP
+ * mouse input. `el.click()` fires the real click (link navigation, form submit,
+ * framework handlers) exactly once.
+ */
+export const DOM_CLICK_BODY = `${POINTER_ENTER}
   pointer('pointerdown', { buttons: 1 }); mouse('mousedown', { buttons: 1 });
   if (typeof el.focus === 'function' && (el.tabIndex >= 0 || el.isContentEditable)) el.focus({ preventScroll: true });
   pointer('pointerup', { buttons: 0 }); mouse('mouseup', { buttons: 0 });
@@ -52,14 +56,7 @@ export const DOM_CLICK_BODY = `${CLICK_GEOMETRY}
 `;
 
 /** Hover via DOM events for hidden views (pointer/mouse over + enter + move at the element's center). */
-export const DOM_HOVER_BODY = `${CLICK_GEOMETRY}
-  const init = { bubbles: true, cancelable: true, composed: true, view: window, clientX: point.x, clientY: point.y };
-  const pointer = (type, extra) => el.dispatchEvent(typeof PointerEvent === 'function'
-    ? new PointerEvent(type, { ...init, pointerId: 1, pointerType: 'mouse', isPrimary: true, ...extra })
-    : new MouseEvent(type, { ...init, ...extra }));
-  const mouse = (type, extra) => el.dispatchEvent(new MouseEvent(type, { ...init, ...extra }));
-  pointer('pointerover'); mouse('mouseover');
-  pointer('pointerenter', { bubbles: false, cancelable: false }); mouse('mouseenter', { bubbles: false, cancelable: false });
+export const DOM_HOVER_BODY = `${POINTER_ENTER}
   pointer('pointermove'); mouse('mousemove');
   return point;
 `;
@@ -147,8 +144,6 @@ export const domTypeFallbackBody = (text: string) => `
   return true;
 `;
 
-const DOM_KEY_CODES: Record<string, string> = { Enter: "Enter", Tab: "Tab", Escape: "Escape", Backspace: "Backspace", " ": "Space" };
-
 /**
  * Hidden-view `press`: dispatch DOM `keydown`/`keyup` on the focused element.
  * Enter on a link/button activates it, and inside a form submits it, unless
@@ -160,7 +155,7 @@ export function domPressScript(chord: string, modifiers = 0): string {
   const mods = new Set(parts.map((part) => part === "Ctrl" ? "Control" : part));
   const init = {
     key,
-    code: DOM_KEY_CODES[key] ?? (/^[a-z]$/i.test(key) ? `Key${key.toUpperCase()}` : /^\d$/.test(key) ? `Digit${key}` : key),
+    code: key === " " ? "Space" : /^[a-z]$/i.test(key) ? `Key${key.toUpperCase()}` : /^\d$/.test(key) ? `Digit${key}` : key,
     altKey: mods.has("Alt") || !!(modifiers & 1),
     ctrlKey: mods.has("Control") || !!(modifiers & 2),
     metaKey: mods.has("Meta") || !!(modifiers & 4),

@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { AndroidControlEvent } from "@helm/protocol/mesh";
-import { createAndroidControl, isInlineReplyFresh, normalizeEvent } from "../adapter";
+import { createAndroidControl, normalizeEvent } from "../adapter";
 
 const notification = {
   type: "notification_received",
@@ -30,20 +30,6 @@ describe("Android event normalization", () => {
     const event = normalizeEvent("onNotificationRemoved", notification);
     expect(event).toEqual({ notificationKey: notification.notificationKey, packageName: notification.packageName });
     expect(AndroidControlEvent.safeParse(event).success).toBe(false);
-  });
-});
-
-describe("Inline reply expiry", () => {
-  test("expires at the deadline and rejects future timestamps", () => {
-    const posted = Date.parse(notification.postedAt);
-    expect(isInlineReplyFresh(notification.postedAt, posted + 899_999)).toBe(true);
-    expect(isInlineReplyFresh(notification.postedAt, posted + 900_000)).toBe(false);
-    expect(isInlineReplyFresh(notification.postedAt, posted - 1)).toBe(false);
-    expect(isInlineReplyFresh("invalid", posted)).toBe(false);
-  });
-  test("suppresses expired reply capability", () => {
-    const postedAt = new Date(Date.now() - 16 * 60_000).toISOString();
-    expect(normalizeEvent("onNotificationReceived", { ...notification, postedAt })?.canInlineReply).toBe(false);
   });
 });
 
