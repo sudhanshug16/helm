@@ -43,12 +43,36 @@ export const sortTasks = (a: Task, b: Task) => b.updatedAt.localeCompare(a.updat
 export const priorityTone = { urgent: "bad", high: "warn", normal: "quiet", low: "quiet" } as const;
 export const roleIcons = { orchestrator: "Orbit", builder: "Code", support: "Headphones", bizops: "Layers", growth: "TrendingUp" } as const;
 
+/**
+ * A `format` that reuses its Intl.DateTimeFormat: building one costs far more than formatting, and list rows format
+ * on every render. A formatter keeps the time zone it was built with, so it is rebuilt after a minute; asking for the
+ * current time zone on every call would cost as much as building one.
+ */
+function dateFormat(options: Intl.DateTimeFormatOptions) {
+  let formatter: Intl.DateTimeFormat | undefined;
+  let builtAt = 0;
+  return (date: Date) => {
+    const now = Date.now();
+    // `now < builtAt`: the clock was set back.
+    if (!formatter || now < builtAt || now - builtAt >= 60_000) {
+      formatter = new Intl.DateTimeFormat(undefined, options);
+      builtAt = now;
+    }
+    return formatter.format(date);
+  };
+}
+
+const formatDateTime = dateFormat({ month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+const formatDate = dateFormat({ month: "short", day: "numeric", year: "numeric" });
+const formatTime = dateFormat({ hour: "numeric", minute: "2-digit" });
+const formatDay = dateFormat({ month: "short", day: "numeric" });
+
 export function dateTime(value?: string) {
-  return value ? new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" }).format(new Date(value)) : "—";
+  return value ? formatDateTime(new Date(value)) : "—";
 }
 
 export function dateLabel(value?: string) {
-  return value ? new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", year: "numeric" }).format(new Date(value)) : "—";
+  return value ? formatDate(new Date(value)) : "—";
 }
 
 export function age(value: string, now = Date.now()) {
@@ -134,7 +158,7 @@ export function shortTime(value?: string, now = Date.now()) {
   if (!value) return "—";
   const date = new Date(value);
   const sameDay = new Date(now).toDateString() === date.toDateString();
-  return new Intl.DateTimeFormat(undefined, sameDay ? { hour: "numeric", minute: "2-digit" } : { month: "short", day: "numeric" }).format(date);
+  return sameDay ? formatTime(date) : formatDay(date);
 }
 
 /* ------------------------------ mesh sync ------------------------------ */
