@@ -115,6 +115,12 @@ export function parseMeshJoinCode(code: string): MeshJoinPayload {
 /* Mesh sync progress                                                       */
 /* ------------------------------------------------------------------------ */
 
+/**
+ * A pod that receives more ops than this from another pod in one batch does not stream an event per
+ * changed task, thread or message. Clients reload when that sync's `mesh.sync.progress` turns idle.
+ */
+export const REPLICATION_EVENT_LIMIT = 50;
+
 export const PeerSyncPhase = z.enum(["idle", "connecting", "pulling", "applying", "pushing", "error"]);
 export type PeerSyncPhase = z.infer<typeof PeerSyncPhase>;
 

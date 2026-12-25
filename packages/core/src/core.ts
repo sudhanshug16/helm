@@ -11,6 +11,7 @@ import {
   RETIRED_INSTRUCTION_HASHES,
   newId,
   PROTOCOL_VERSION,
+  REPLICATION_EVENT_LIMIT,
   type AgentId,
   type AgentRole,
   type AgentRun,
@@ -108,8 +109,7 @@ export interface HelmCoreOptions {
 
 const POD_ID_META = "pod_id";
 const SEEDED_META = "seeded_default_roles";
-/** Above this many ops, `applyRemoteOps` stops streaming one event per changed task, thread or message. */
-export const REPLICATION_EVENT_LIMIT = 50;
+export { REPLICATION_EVENT_LIMIT };
 const LIVE_REPLICATION_TABLES = new Set<SyncedTable>(["agent_runs", "agent_roles", "decisions", "connectors", "projects", "skills", "user_habits"]);
 const DETAIL_REPLICATION_TABLES = new Set<SyncedTable>(["tasks", "threads", "thread_messages", "task_messages", "allowances", "allowance_uses", "matters"]);
 
@@ -440,7 +440,10 @@ export class HelmCore {
 
   private afterTaskMessage(m: TaskThreadMessage): void {
     const message = this.threads.getMessage(m.id);
-    if (message) this.emit({ type: "message.created", message });
+    if (!message) return;
+    this.emit({ type: "message.created", message });
+    // The message moved the thread up the chat list and may have raised its unread count.
+    this.emit({ type: "thread.updated", thread: this.threads.require(message.threadId) });
   }
 
   listTaskMessages(idOrKey: string): TaskThreadMessage[] {

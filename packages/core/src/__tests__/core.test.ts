@@ -121,6 +121,8 @@ describe("tasks", () => {
   test("messages, results, unread + attention, search across all statuses", () => {
     const core = new HelmCore({ seedDefaults: true });
     const t = core.createTask({ title: "Checkout bug", description: "500 on /pay" });
+    const threads: Thread[] = [];
+    core.subscribe((event) => { if (event.type === "thread.updated") threads.push(event.thread); });
     core.postTaskMessage(t.id, { content: "Owner context", authorType: "owner", authorId: "owner" });
     core.postTaskMessage(t.id, { content: "Investigating the stripe webhook", authorType: "agent", authorId: "builder", authorName: "Builder" });
     core.postTaskResult(t.id, { content: "Fixed in PR #42", authorType: "agent", authorId: "builder", authorName: "Builder" });
@@ -131,6 +133,10 @@ describe("tasks", () => {
     expect(core.getThread(task.threadId as string)?.kind).toBe("task_thread");
     expect(core.listTaskMessages(t.id).map((m) => m.content)).toEqual(["Owner context", "Investigating the stripe webhook", "Fixed in PR #42"]);
     expect(core.listThreadMessages(task.threadId as string).items[0]?.content).toBe("Fixed in PR #42"); // newest first
+
+    // Each message also announces its thread, whose place in the chat list and unread count it changed.
+    expect(threads.map((thread) => thread.unreadCount)).toEqual([0, 1, 2]);
+    expect(threads.every((thread) => thread.id === task.threadId)).toBe(true);
 
     core.markTaskRead(t.id);
     expect(core.getTaskMeta(t.id)).toMatchObject({ unreadCount: 0, needsAttention: false });

@@ -1290,7 +1290,7 @@ export class HelmDaemon {
       ws.data.session = new DictationStreamSession(ws, this.dictation, this.logger);
       return;
     }
-    this.sendFrame(ws, { kind: "hello", podId: this.core.podId, serverVersion: HELMD_VERSION, protocolVersion: PROTOCOL_VERSION, streamId: this.streamId });
+    this.sendFrame(ws, { kind: "hello", podId: this.core.podId, serverVersion: HELMD_VERSION, protocolVersion: PROTOCOL_VERSION, streamId: this.streamId, seq: this.hub.lastSeq });
   }
 
   private wsMessage(ws: ServerWebSocket<WsData>, message: string | Buffer): void {

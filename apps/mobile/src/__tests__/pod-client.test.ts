@@ -274,6 +274,14 @@ test("stream subscribes to every topic and resumes with sinceSeq on reconnect", 
   const third = FakeSocket.instances[2]!;
   third.onmessage?.({ data: JSON.stringify({ kind: "hello", podId: health.podId, serverVersion: "1", streamId: "s2", protocolVersion: 1 }) });
   expect(JSON.parse(third.sent[0]!).sinceSeq).toBeUndefined();
+
+  // A pod that reports its position: nothing published before it reads the subscription is missed.
+  pod.stop();
+  pod.start();
+  await waitFor(() => FakeSocket.instances.length === 4);
+  const fourth = FakeSocket.instances[3]!;
+  fourth.onmessage?.({ data: JSON.stringify({ kind: "hello", podId: health.podId, serverVersion: "1", streamId: "s3", seq: 40, protocolVersion: 1 }) });
+  expect(JSON.parse(fourth.sent[0]!).sinceSeq).toBe(40);
 });
 
 

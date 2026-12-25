@@ -1,14 +1,15 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { ActivityIndicator, Pressable, Text, TextInput, View } from "react-native";
-import { useRouter } from "expo-router";
+import { useFocusEffect, useRouter } from "expo-router";
 import type { AgentRole, Thread, ThreadSearchHit } from "@helm/protocol";
 import {
   Badge, Banner, Button, ConnectPodCard, EmptyState, Feedback, Field, ListRow, ModalSheet, Screen, SectionHeader,
   SegmentedControl, StatusDot, VoiceWaveform, useUi,
 } from "../../src/components/ui";
 import { formatElapsed, runStatusLabel } from "../../src/components/ThreadPrimitives";
-import { errorText, useDictation, useHelm, useActiveRuns } from "../../src/lib/helm";
+import { errorText, useDictation, useHelm, useActiveRuns, useThreadList } from "../../src/lib/helm";
 import { useThemeColors } from "../../src/lib/theme";
+import { THREAD_LIST_LIMIT } from "../../src/lib/thread-list";
 
 type Filter = "active" | "unread" | "archived";
 const FILTERS = [
@@ -45,17 +46,15 @@ export default function Chat() {
   const router = useRouter();
   const c = useThemeColors();
   const s = useUi();
-  const { pod, connection, refresh, badges } = useHelm("thread agent");
+  const { pod, connection, refresh, badges, streamStore } = useHelm("agent");
   const activeRuns = useActiveRuns();
   const live = connection.state === "online";
   const [filter, setFilter] = useState<Filter>("active");
   const status = filter === "archived" ? "archived" : "active";
-  const query = useMemo(() => ({ status, limit: 100 } as const), [status]);
-  const [threads, setThreads] = useState<{ status: string; revision: number; items: Thread[] }>();
+  const { items: threads, error: threadsError } = useThreadList(status);
   const [roles, setRoles] = useState<AgentRole[]>(() => pod.cached("agents.list", {})?.roles ?? []);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string>();
-  const generation = useRef(0);
 
   // Search
   const [search, setSearch] = useState("");
@@ -73,21 +72,21 @@ export default function Chat() {
   const dictation = useDictation();
   const { controller } = dictation;
 
-  const load = useCallback(async () => {
+  const loadRoles = useCallback(async () => {
     if (!live) return;
-    const request = ++generation.current;
-    const [list, agents] = await Promise.allSettled([pod.rpc("threads.list", query), pod.rpc("agents.list", {})]);
-    if (request !== generation.current) return;
-    if (list.status === "fulfilled") {
-      setThreads({ status: query.status, revision: connection.revision, items: list.value.items });
-      setError(undefined);
-    } else setError(errorText(list.reason));
-    if (agents.status === "fulfilled") {
-      setRoles(agents.value.roles);
-    }
-  }, [connection.revision, live, pod, query]);
+    const { revision } = pod.getSnapshot();
+    const agents = await pod.rpc("agents.list", {}).catch(() => undefined);
+    if (agents && pod.getSnapshot().revision === revision) setRoles(agents.roles);
+  }, [live, pod]);
 
-  useEffect(() => { void load(); }, [load, refresh]);
+  // Agents have few events, so also look when the screen opens and after a stream gap.
+  useFocusEffect(useCallback(() => { void loadRoles(); }, [loadRoles, refresh, connection.revision, connection.streaming]));
+  useEffect(() => status === "archived" ? streamStore.watchArchived() : undefined, [status, streamStore]);
+  // Without the event stream, `refresh` ticks every 10 seconds.
+  useEffect(() => {
+    if (live && !pod.getSnapshot().streaming) void streamStore.refreshThreads(status);
+  }, [live, pod, refresh, status, streamStore]);
+  useEffect(() => setError(threadsError?.message), [threadsError]);
 
   // Debounced full-text search.
   useEffect(() => {
@@ -112,41 +111,28 @@ export default function Chat() {
     return () => { active = false; clearTimeout(timer); };
   }, [live, pod, search]);
 
-  const cached = pod.cached("threads.list", query)?.items;
-  const fresh = threads && threads.status === status && threads.revision === connection.revision ? threads.items : undefined;
-  const source = fresh ?? cached;
+  const source = threads ?? pod.cached("threads.list", { status, limit: THREAD_LIST_LIMIT })?.items;
   const visible = useMemo(() => (source ?? [])
-    .filter((thread) => thread.kind !== "system_internal")
-    .filter((thread) => filter !== "unread" || thread.unreadCount > 0)
-    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)), [filter, source]);
+    .filter((thread) => filter !== "unread" || thread.unreadCount > 0), [filter, source]);
   const roleById = useMemo(() => new Map(roles.map((role) => [role.id, role])), [roles]);
   const unreadIds = (source ?? []).filter((thread) => thread.unreadCount > 0).map((thread) => thread.id);
 
   async function onRefresh() {
     setRefreshing(true);
-    try { await load(); } finally { setRefreshing(false); }
-  }
-
-  function patchThread(id: Thread["id"], patch: Partial<Thread> | undefined) {
-    setThreads((current) => current && {
-      ...current,
-      items: patch ? current.items.map((thread) => thread.id === id ? { ...thread, ...patch } : thread) : current.items.filter((thread) => thread.id !== id),
-    });
+    try { await Promise.all([streamStore.refreshThreads(status), loadRoles()]); } finally { setRefreshing(false); }
   }
 
   async function threadAction(thread: Thread, action: "read" | "archive" | "unarchive") {
     if (actionBusy || !live) return;
     setActionBusy(true);
     try {
+      const threadId = thread.id;
       if (action === "read") {
-        await pod.rpc("threads.markRead", { threadId: thread.id });
-        patchThread(thread.id, { unreadCount: 0 });
+        await streamStore.changeThreads([threadId], () => pod.rpc("threads.markRead", { threadId }), { unreadCount: 0 });
       } else if (action === "archive") {
-        await pod.rpc("threads.archive", { threadId: thread.id });
-        patchThread(thread.id, undefined);
+        await streamStore.changeThreads([threadId], () => pod.rpc("threads.archive", { threadId }), { status: "archived", unreadCount: 0 });
       } else {
-        await pod.rpc("threads.unarchive", { threadId: thread.id });
-        patchThread(thread.id, undefined);
+        await streamStore.changeThreads([threadId], () => pod.rpc("threads.unarchive", { threadId }), { status: "active" });
       }
       setActionThread(undefined);
     } catch (failure) {
@@ -160,8 +146,7 @@ export default function Chat() {
   async function markAllRead() {
     if (!unreadIds.length || !live) return;
     try {
-      await pod.rpc("threads.bulk", { threadIds: unreadIds.slice(0, 500), action: "mark_read" });
-      setThreads((current) => current && { ...current, items: current.items.map((thread) => ({ ...thread, unreadCount: 0 })) });
+      await streamStore.changeThreads(unreadIds, () => pod.rpc("threads.bulk", { threadIds: unreadIds, action: "mark_read" }), { unreadCount: 0 });
     } catch (failure) {
       setError(errorText(failure));
     }
