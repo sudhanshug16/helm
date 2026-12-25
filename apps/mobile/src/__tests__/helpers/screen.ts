@@ -6,12 +6,13 @@ import { mock } from "bun:test";
 import "./native-mocks";
 import { createElement, Fragment, type ReactNode } from "react";
 
-type Props = Record<string, unknown> & { children?: ReactNode };
+type Props = Record<string, unknown> & { children?: ReactNode | ((state: { pressed: boolean }) => ReactNode) };
+// These fakes stay in place for test files that run later in the same process, so they must do all that `native-mocks` does.
 /** Keeps the handlers readable on the element (see `press`) but away from React DOM, which rejects native styles. */
 const view = (name: string) => ({ children, accessibilityLabel, onPress, accessibilityState }: Props) => createElement("div", {
   "data-view": name, "aria-label": accessibilityLabel as string, "aria-expanded": (accessibilityState as { expanded?: boolean })?.expanded,
   ref: (node: Pressable | null) => { if (node) node.press = onPress as () => void; },
-}, children);
+}, typeof children === "function" ? children({ pressed: false }) : children);
 interface Pressable extends HTMLElement { press?: () => void }
 
 interface ListProps { data: unknown[]; renderItem: (row: { item: unknown }) => ReactNode; keyExtractor: (item: unknown) => string; ListHeaderComponent?: ReactNode; ListFooterComponent?: ReactNode }
@@ -21,8 +22,6 @@ const FlatList = ({ data, renderItem, keyExtractor, ListHeaderComponent, ListFoo
 const native = await import("react-native") as unknown as Record<string, unknown>;
 const views = ["View", "Text", "Pressable", "ScrollView", "TextInput", "Modal", "ActivityIndicator", "KeyboardAvoidingView", "RefreshControl"];
 mock.module("react-native", () => ({ ...native, ...Object.fromEntries(views.map((name) => [name, view(name)])), FlatList }));
-mock.module("expo-router", () => ({ useRouter: () => ({}), useRootNavigationState: () => undefined }));
-mock.module("react-native-safe-area-context", () => ({ SafeAreaView: view("SafeAreaView") }));
 
 const GLOBALS = ["window", "document", "navigator", "HTMLElement", "HTMLIFrameElement", "Element", "Node", "Event"] as const;
 const resolve = (name: string, from: string) => import(Bun.resolveSync(name, `${import.meta.dir}/../../../../${from}`));
