@@ -446,6 +446,112 @@ describe("DictationManager dual hotkeys (electron mocked)", () => {
     manager.dispose();
   });
 
+  /** Another app is in front; every OS command stays pending until the test answers it. */
+  const frontAppHarness = async (platform: NodeJS.Platform, native?: () => string | undefined) => {
+    const { DictationManager } = await import("../../electron/dictation");
+    const { win, sent } = fakeWindow();
+    win.isFocused = () => false;
+    const monitor = fakeMonitor();
+    const commands: Array<{ cmd: string; args: string[]; answer: (stdout: string) => void; fail: (error: Error) => void }> = [];
+    let lookups = 0;
+    const manager = new DictationManager(win as never, {
+      platform, spoolDir: "/nonexistent", modifierMonitor: monitor.monitor, hudIdleDestroyMs: 0,
+      // Without a native answer, use the real lookup: this path has no addon, like a build that lacks it.
+      ...(native ? { frontmostAppName: () => { lookups++; return native(); } } : { appRoot: "/nonexistent" }),
+      runCommand: (cmd, args) => new Promise((resolve, reject) => {
+        commands.push({ cmd, args, answer: (stdout) => resolve({ ok: true, stdout }), fail: reject });
+      }),
+    });
+    await manager.configureShortcut({ enabled: true, shortcut: platform === "darwin" ? "RightOption" : "Alt+Space" });
+    const press = (action: ModifierHotkeyAction = "toggle") => (platform === "darwin" ? monitor.state.onAction!(action) : bound.get("Alt+Space")!());
+    return { manager, win, sent, commands, press, lookups: () => lookups };
+  };
+  const SYSTEM_EVENTS_APP = ["-e", 'tell application "System Events" to get name of first application process whose frontmost is true'];
+
+  for (const action of ["toggle", "start"] as const) {
+    test(`macOS dictate ${action}: the in-process app name is sent while System Events is still waking up`, async () => {
+      const h = await frontAppHarness("darwin", () => "Slack");
+      h.press(action);
+      await flush();
+      expect(h.sent.map((s) => s.payload)).toEqual([{ appName: "Slack", helmFocused: false, action, mode: "dictate" }]);
+      // One background call, still unanswered. Its late answer or failure changes nothing.
+      expect(h.commands.map((c) => [c.cmd, c.args])).toEqual([["osascript", SYSTEM_EVENTS_APP]]);
+      h.commands[0]!.fail(new Error("spawn failed"));
+      await flush();
+      expect(h.sent).toHaveLength(1);
+      h.press("stop");
+      await flush();
+      expect(h.sent[1]!.payload).toEqual({ appName: undefined, helmFocused: false, action: "stop", mode: "dictate" });
+      expect([h.lookups(), h.commands.length]).toEqual([1, 1]);
+      h.manager.dispose();
+    });
+  }
+
+  test("macOS dictate start: without an in-process name it waits for one System Events lookup, keeping hotkey order", async () => {
+    const h = await frontAppHarness("darwin");
+    h.press("start");
+    h.press("stop");
+    await flush();
+    expect(h.sent).toEqual([]);
+    expect(h.commands.map((c) => [c.cmd, c.args])).toEqual([["osascript", SYSTEM_EVENTS_APP]]);
+    h.commands[0]!.answer("Notes");
+    await flush();
+    expect(h.sent.map((s) => [s.payload.action, s.payload.appName])).toEqual([["start", "Notes"], ["stop", undefined]]);
+    expect(h.commands).toHaveLength(1);
+    h.manager.dispose();
+  });
+
+  test("macOS toggle hotkey: the press that stops a recording looks nothing up", async () => {
+    const h = await frontAppHarness("darwin", () => "Slack");
+    // The phase the pill was last told; set directly because the HUD window is not faked here.
+    const live = h.manager as unknown as { hudState?: { phase: string; level: number; durationMs: number } };
+    live.hudState = { phase: "listening", level: 0, durationMs: 0 };
+    h.press();
+    await flush();
+    expect(h.sent.map((s) => s.payload)).toEqual([{ appName: undefined, helmFocused: false, action: "toggle", mode: "dictate" }]);
+    expect([h.lookups(), h.commands.length]).toEqual([0, 0]);
+    live.hudState = { phase: "done", level: 0, durationMs: 0 };
+    h.press();
+    await flush();
+    expect(h.sent[1]!.payload.appName).toBe("Slack");
+    expect([h.lookups(), h.commands.length]).toEqual([1, 1]);
+    h.manager.dispose();
+  });
+
+  test("macOS: dictating into Helm itself looks nothing up", async () => {
+    const h = await frontAppHarness("darwin", () => "Slack");
+    h.win.isFocused = () => true;
+    h.press();
+    await flush();
+    expect(h.sent[0]!.payload).toEqual({ appName: "Helm", helmFocused: true, action: "toggle", mode: "dictate" });
+    expect([h.lookups(), h.commands.length]).toEqual([0, 0]);
+    h.manager.dispose();
+  });
+
+  test("Linux still waits for xdotool on every toggle and Windows still sends no name", async () => {
+    const linux = await frontAppHarness("linux", () => "Slack");
+    const live = linux.manager as unknown as { hudState?: { phase: string; level: number; durationMs: number } };
+    for (const phase of ["idle", "listening"]) {
+      live.hudState = { phase, level: 0, durationMs: 0 };
+      linux.press();
+      await flush();
+      const command = linux.commands.at(-1)!;
+      expect([command.cmd, command.args]).toEqual(["xdotool", ["getactivewindow", "getwindowname"]]);
+      command.answer("Terminal");
+      await flush();
+    }
+    expect(linux.sent.map((s) => s.payload.appName)).toEqual(["Terminal", "Terminal"]);
+    expect([linux.lookups(), linux.commands.length]).toEqual([0, 2]);
+    linux.manager.dispose();
+
+    const windows = await frontAppHarness("win32", () => "Slack");
+    windows.press();
+    await flush();
+    expect(windows.sent.map((s) => s.payload)).toEqual([{ appName: undefined, helmFocused: false, action: "toggle", mode: "dictate" }]);
+    expect([windows.lookups(), windows.commands.length]).toEqual([0, 0]);
+    windows.manager.dispose();
+  });
+
   test("floating HUD has a distinct violet Talk to Agent identity", async () => {
     const { hudHtml } = await import("../../electron/dictation-hud-html");
     const page = hudHtml(false);

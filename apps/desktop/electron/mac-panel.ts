@@ -12,6 +12,8 @@
  *
  * Call {@link preventPanelActivation} right after creating a panel window and before showing it.
  * Everything here is best-effort: no addon, another OS or a failing call only logs and returns false.
+ *
+ * The same addon answers {@link frontmostAppName} for the Dictation hotkey.
  */
 import { existsSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
@@ -21,6 +23,8 @@ export const MAC_PANEL_ADDON = "helm-mac-panel.node";
 
 export interface MacPanelAddon {
   setPreventsActivation(nativeHandle: Buffer, prevents?: boolean): boolean;
+  /** Missing from addons built before it was added. */
+  frontmostAppName?(): string | undefined;
 }
 
 export type PanelWindowLike = {
@@ -79,7 +83,7 @@ function defaultLoadAddon(appRoot?: string): MacPanelAddon | undefined {
   return module.exports as MacPanelAddon;
 }
 
-export interface PreventPanelActivationOptions {
+export interface MacPanelOptions {
   /** `app.getAppPath()`, so a dev build finds `apps/desktop/resources/bin/helm-mac-panel.node`. */
   appRoot?: string;
   /** Overrides for tests. */
@@ -91,7 +95,7 @@ export interface PreventPanelActivationOptions {
 let cachedAddon: MacPanelAddon | null | undefined;
 let cachedWithoutAppRoot = false;
 
-function addon(opts: PreventPanelActivationOptions): MacPanelAddon | null {
+function addon(opts: MacPanelOptions): MacPanelAddon | null {
   if (cachedAddon !== undefined && !(cachedAddon === null && cachedWithoutAppRoot && opts.appRoot)) return cachedAddon;
   try {
     const loaded = (opts.loadAddon ?? defaultLoadAddon)(opts.appRoot);
@@ -116,7 +120,7 @@ function addon(opts: PreventPanelActivationOptions): MacPanelAddon | null {
  * activates Helm or raises its main window. Call before the first `show()` / `showInactive()`.
  * Returns whether it was applied; never throws.
  */
-export function preventPanelActivation(win: PanelWindowLike | undefined, opts: PreventPanelActivationOptions = {}): boolean {
+export function preventPanelActivation(win: PanelWindowLike | undefined, opts: MacPanelOptions = {}): boolean {
   if ((opts.platform ?? process.platform) !== "darwin") return false;
   try {
     if (!win || win.isDestroyed() || typeof win.getNativeWindowHandle !== "function") return false;
@@ -129,6 +133,21 @@ export function preventPanelActivation(win: PanelWindowLike | undefined, opts: P
   } catch (error) {
     diag.warn("app", "mac panel: preventing activation failed", { error: error instanceof Error ? error.message : String(error) });
     return false;
+  }
+}
+
+/**
+ * macOS: name of the app that receives key events, read in-process (no `osascript`). Undefined when the
+ * addon is missing, predates this function, fails or has no answer; callers then ask System Events. Never throws.
+ */
+export function frontmostAppName(opts: MacPanelOptions = {}): string | undefined {
+  if ((opts.platform ?? process.platform) !== "darwin") return undefined;
+  try {
+    const name = addon(opts)?.frontmostAppName?.();
+    return typeof name === "string" ? name.trim() || undefined : undefined;
+  } catch (error) {
+    diag.warn("app", "mac panel: reading the front app failed", { error: error instanceof Error ? error.message : String(error) });
+    return undefined;
   }
 }
 

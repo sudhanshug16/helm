@@ -9,9 +9,13 @@
 // non-activating behaviour while keeping clicks, drags and keyboard input working.
 //
 //   setPreventsActivation(nativeHandle: Buffer, prevents = true): boolean
+//   frontmostAppName(): string | undefined
 //
 // `nativeHandle` is `BrowserWindow#getNativeWindowHandle()` (on macOS an 8-byte `NSView*`, the
 // content view). Returns true when the private selector was applied, false otherwise. Never throws.
+//
+// `frontmostAppName` is the localized name of the app that receives key events, read in-process so the
+// Dictation hotkey does not wait for `osascript`. Undefined when there is none. Never throws.
 //
 // Built by `scripts/prepare-sidecar.ts` (macOS only) without node-gyp or Node headers:
 //   clang++ -O2 -std=c++17 -ObjC++ -fobjc-arc -bundle -undefined dynamic_lookup
@@ -22,7 +26,7 @@
 // `js_native_api.h` and `node_api.h` (ABI-stable, NAPI_VERSION 8). Compile with
 // `-DHELM_NAPI_ABI_CHECK -include node_api.h` to have the compiler verify every prototype against
 // the real headers (see `src/__tests__/mac-panel.test.ts`). Without Objective-C (Linux ABI checks)
-// the Cocoa half is stubbed out and the function always returns false.
+// the Cocoa half is stubbed out: the functions return false / undefined.
 
 #include <stddef.h>
 #include <stdint.h>
@@ -57,6 +61,7 @@ napi_status napi_get_buffer_info(napi_env env, napi_value value, void** data, si
 napi_status napi_typeof(napi_env env, napi_value value, napi_valuetype* result);
 napi_status napi_get_value_bool(napi_env env, napi_value value, bool* result);
 napi_status napi_get_boolean(napi_env env, bool value, napi_value* result);
+napi_status napi_create_string_utf8(napi_env env, const char* str, size_t length, napi_value* result);
 napi_status napi_create_function(napi_env env, const char* utf8name, size_t length, napi_callback cb,
                                  void* data, napi_value* result);
 napi_status napi_set_named_property(napi_env env, napi_value object, const char* utf8name, napi_value value);
@@ -88,13 +93,35 @@ static bool HelmApplyPreventsActivation(void* raw, bool prevents) {
   }
   return applied;
 }
+
+// AppKit may refresh `frontmostApplication` only when the main run loop turns (documented for the related
+// `runningApplications`). Electron's main thread runs that loop between events, so it is not pumped here. A
+// switch still in flight at the hotkey can at worst name the previous app, which only hints at the tone.
+static napi_value HelmCreateFrontmostAppName(napi_env env) {
+  if (![NSThread isMainThread]) return nullptr;
+  napi_value result = nullptr;
+  @autoreleasepool {
+    @try {
+      const char* name = [[[[NSWorkspace sharedWorkspace] frontmostApplication] localizedName] UTF8String];
+      if (name != nullptr && napi_create_string_utf8(env, name, strlen(name), &result) != napi_ok) result = nullptr;
+    } @catch (NSException* exception) {
+      result = nullptr;
+    }
+  }
+  return result;
+}
 #elif defined(HELM_MAC_PANEL_TEST_STUB)
 // Linux/CI loader tests only: "applies" for one sentinel handle so the argument checks are observable.
 static bool HelmApplyPreventsActivation(void* raw, bool prevents) {
   return raw == reinterpret_cast<void*>(static_cast<uintptr_t>(0x0123456789abcdefULL)) && prevents;
 }
+static napi_value HelmCreateFrontmostAppName(napi_env env) {
+  napi_value result = nullptr;
+  return napi_create_string_utf8(env, "Stub App", 8, &result) == napi_ok ? result : nullptr;
+}
 #else
 static bool HelmApplyPreventsActivation(void*, bool) { return false; }
+static napi_value HelmCreateFrontmostAppName(napi_env) { return nullptr; }
 #endif
 
 static napi_value HelmSetPreventsActivation(napi_env env, napi_callback_info info) {
@@ -126,11 +153,17 @@ static napi_value HelmSetPreventsActivation(napi_env env, napi_callback_info inf
   return result;
 }
 
+// A null return is `undefined` in JavaScript.
+static napi_value HelmFrontmostAppName(napi_env env, napi_callback_info) { return HelmCreateFrontmostAppName(env); }
+
 static napi_value HelmInit(napi_env env, napi_value exports) {
   napi_value fn = nullptr;
   if (napi_create_function(env, "setPreventsActivation", static_cast<size_t>(-1) /* NAPI_AUTO_LENGTH */,
                            HelmSetPreventsActivation, nullptr, &fn) == napi_ok) {
     napi_set_named_property(env, exports, "setPreventsActivation", fn);
+  }
+  if (napi_create_function(env, "frontmostAppName", static_cast<size_t>(-1), HelmFrontmostAppName, nullptr, &fn) == napi_ok) {
+    napi_set_named_property(env, exports, "frontmostAppName", fn);
   }
   return exports;
 }
