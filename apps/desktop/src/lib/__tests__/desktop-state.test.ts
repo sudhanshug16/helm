@@ -198,7 +198,6 @@ function mockPod({ token, seedDefaults = false }: { token?: string; seedDefaults
     setOnline(value: boolean) { online = value; },
     get registration() { return registration; },
     setUpdateStatus(value: MeshUpdateStatus) { updateStatus = value; },
-    emit,
     restartStream() {
       streamId = crypto.randomUUID();
       sequence = 0;
