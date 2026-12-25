@@ -207,9 +207,12 @@ describe("replay", () => {
     expected.push(JSON.stringify(hub().publish(liveOnly("during the replay"))), JSON.stringify(hub().publish(durable(0))));
     // A topic change half-way keeps what is still queued.
     client.send({ kind: "subscribe", topics: ["pod"] });
-    await until(() => client.texts.length > expected.length, 15_000);
+    await until(() => client.texts.length > expected.length + 1, 15_000);
     expect(client.closed).toBe(false);
-    expect(client.texts.slice(1)).toEqual(expected);
+    // The replies in progress come after the replay and before anything newer.
+    const texts = client.texts.slice(1);
+    expect(texts.splice(2500, 1)[0]).toContain('"type":"message.live"');
+    expect(texts).toEqual(expected);
     // Caught up: live events go straight out again.
     const last = JSON.stringify(hub().publish(durable(1)));
     await until(() => client.texts.at(-1) === last);

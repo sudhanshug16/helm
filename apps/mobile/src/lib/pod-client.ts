@@ -656,7 +656,7 @@ export class PodClient {
         })));
         this.update({ streaming: true });
       } else if (frame.kind === "event" && this.snapshot.streaming) {
-        if (this.lastSeq !== undefined && frame.seq <= this.lastSeq) return;
+        if (frame.event.type !== "message.live" && this.lastSeq !== undefined && frame.seq <= this.lastSeq) return;
         this.lastSeq = frame.seq;
         this.emit(frame.event);
       }

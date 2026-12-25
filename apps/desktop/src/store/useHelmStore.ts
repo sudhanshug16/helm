@@ -1,6 +1,6 @@
 import {
   DEFAULT_MAIN_AGENT_ID, isQuietTime, isNewerVersion, nowIso, QuietTimeConfig, type AgentId, type Attachment, type AgentRole, type AgentRun, AgentRunStatus, type Breadcrumb,
-  type ClientUpdateRegistration, type ConnectorConfig, type EventRoutingRule, type HelmStreamEvent, type InboundEvent,
+  type ClientUpdateRegistration, type ConnectorConfig, type EventRoutingRule, type HelmStreamEvent, type InboundEvent, type LiveMessage,
   type Matter, type McpServerConfig, type SecretRequest, type MeshUpdateStatus, type PeerSyncProgress, type PodNode, type PodUpdateState,
   type Project, type ProjectCreateInput, type ProjectId, type ProjectUpdateInput, type Skill, type SkillId, type SkillUpsertInput, type RpcInput, type RpcMethod, type Task, type TaskId,
   type TaskStatus, type Thread, type ThreadBulkAction, type ThreadId, type ThreadMessage, type MessageDelivery, type MessageId, type UserHabit,
@@ -221,6 +221,8 @@ export interface StreamingMessage {
   segments: StreamSegment[];
   /** Latest live state of every tool call in `segments`. */
   toolCalls: Record<string, ToolCall>;
+  /** The connection dropped: text is missing here unless the pod sends `message.live` (pods before it do not). */
+  cut?: boolean;
 }
 
 const emptyStream = (threadId: ThreadId, runId: AgentRun["id"]): StreamingMessage => ({ threadId, runId, text: "", segments: [], toolCalls: {} });
@@ -244,6 +246,28 @@ export function upsertStreamTool(stream: StreamingMessage, call: ToolCall): Stre
     segments: known ? segments : [...segments, { kind: "tool", toolCallId: call.id }],
     toolCalls: { ...stream.toolCalls, [call.id]: call },
   };
+}
+
+/** A reply as the pod has it, with its text and tool calls back in order. */
+function liveStream(state: HelmState, { threadId, runId, messageId, text, tools }: LiveMessage): StreamingMessage {
+  const stored = state.messages[threadId];
+  const known = state.streaming[messageId]?.toolCalls;
+  let stream = emptyStream(threadId, runId);
+  let shown = stored?.some((item) => item.id === messageId) ? text.length : 0;
+  const showText = (end: number) => {
+    if (end > shown) stream = appendStreamText(stream, text.slice(shown, end));
+    shown = Math.max(shown, end);
+  };
+  for (const { at, call } of tools) {
+    showText(at);
+    if (toolPersisted(stored, call)) continue;
+    const had = known?.[call.id];
+    // The pod leaves out large values. Those of a finished call no longer change.
+    const full = call.omitted && had && call.finishedAt && had.finishedAt === call.finishedAt;
+    stream = upsertStreamTool(stream, full ? had : call.omitted?.includes("input") ? { ...call, input: undefined } : call);
+  }
+  showText(text.length);
+  return stream;
 }
 
 /** Drop live tool calls a persisted message now carries; drops an entry left with nothing to show. */
@@ -854,8 +878,12 @@ export function applyEvent(state: HelmStore, event: HelmStreamEvent): Partial<He
     }
     case "message.delta": {
       if (state.messages[event.threadId]?.some((item) => item.id === event.messageId)) return {};
-      const current = state.streaming[event.messageId] ?? emptyStream(event.threadId, event.runId);
-      return { streaming: { ...state.streaming, [event.messageId]: appendStreamText(current, event.delta) } };
+      const { cut, ...current } = state.streaming[event.messageId] ?? emptyStream(event.threadId, event.runId);
+      return { streaming: { ...state.streaming, [event.messageId]: appendStreamText(current, cut ? ` […] ${event.delta}` : event.delta) } };
+    }
+    case "message.live": {
+      const streaming = event.messages.map((item) => [item.messageId, liveStream(state, item)] as const).filter(([, item]) => item.segments.length);
+      return streaming.length || Object.keys(state.streaming).length ? { streaming: Object.fromEntries(streaming) } : {};
     }
     case "message.tool_call": {
       // A direct-API run posts an iteration's text before its tools run, so tool frames may follow that
@@ -2090,7 +2118,11 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
               set({ streamOnline: false });
               if (get().mode === "live") void checkPod();
             },
-            reconnect: () => { if (get().mode === "live") void refreshOnce(); },
+            reconnect: () => {
+              deltas.flush();
+              set(({ streaming }) => ({ streaming: Object.fromEntries(Object.entries(streaming).map(([id, item]) => [id, { ...item, cut: true }])) }));
+              if (get().mode === "live") void refreshOnce();
+            },
           });
           const applyUpdateStatus = requestUpdateStatus();
           const { data, missing } = await snapshot(live, signal, get().nativeBrowser, { syncWebApps: isMainWindow(), lightweight: isLightweightPopout() });

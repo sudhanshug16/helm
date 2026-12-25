@@ -16,6 +16,8 @@ export interface LiveStream {
   toolCalls: ToolCall[];
   startedAt: number;
   updatedAt: number;
+  /** The connection dropped: text is missing here unless the pod sends `message.live` (pods before it do not). */
+  cut?: boolean;
 }
 
 export interface Badges {
@@ -188,6 +190,10 @@ export class HelmStreamStore {
       this.reset();
       return;
     }
+    if (pod.streaming && !previousStreaming && Object.keys(this.snapshot.streamingByThread).length) {
+      const cut = Object.entries(this.snapshot.streamingByThread).map(([id, live]) => [id, { ...live, cut: true }] as const);
+      this.set({ ...this.snapshot, streamingByThread: Object.fromEntries(cut) });
+    }
     // Recovered, or the live stream (re)connected: events may have been missed.
     if (pod.state === "online" && (previousState !== "online" || (pod.streaming && !previousStreaming))) this.scheduleFullRefresh();
   }
@@ -201,9 +207,25 @@ export class HelmStreamStore {
       case "message.delta": {
         const entry = state.streamingByThread[event.threadId];
         const next: LiveStream = entry && entry.messageId === event.messageId
-          ? { ...entry, text: entry.text + event.delta, updatedAt: now }
+          ? { ...entry, text: entry.text + (entry.cut ? " […] " : "") + event.delta, updatedAt: now, cut: undefined }
           : { messageId: event.messageId, runId: event.runId, text: event.delta, toolCalls: [], startedAt: now, updatedAt: now };
         this.set({ ...state, streamingByThread: { ...state.streamingByThread, [event.threadId]: next } });
+        return;
+      }
+      case "message.live": {
+        const streamingByThread: Record<string, LiveStream> = {};
+        // The newest reply of a thread comes last.
+        for (const { threadId, runId, messageId, text, tools } of event.messages) {
+          const entry = state.streamingByThread[threadId];
+          const known = entry?.messageId === messageId ? entry : undefined;
+          const toolCalls = tools.map(({ call }) => {
+            const had = known?.toolCalls.find((candidate) => candidate.id === call.id);
+            // The pod leaves out large values. Those of a finished call no longer change.
+            return call.omitted && had && call.finishedAt && had.finishedAt === call.finishedAt ? had : call;
+          });
+          streamingByThread[threadId] = { messageId, runId, text, toolCalls, startedAt: known?.startedAt ?? now, updatedAt: now };
+        }
+        if (event.messages.length || Object.keys(state.streamingByThread).length) this.set({ ...state, streamingByThread });
         return;
       }
       case "message.tool_call": {

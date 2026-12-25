@@ -67,6 +67,50 @@ test("streamed text leaves the active-run map untouched, so screens selecting it
   store.stop();
 });
 
+test("message.live replaces live text: what a gap swallowed is back, and replies that ended in it are gone", () => {
+  const { pod, emit, set } = fakePod();
+  const store = new HelmStreamStore(pod, 10_000);
+  store.start();
+  const [run, over] = [runFixture(), runFixture()];
+  const { threadId, id: runId } = run;
+  const messageId = messageFixture().id;
+  const live = () => store.getSnapshot().streamingByThread;
+  const delta = (text: string) => emit({ type: "message.delta", threadId, runId, messageId, delta: text });
+  delta("one ");
+  emit({ type: "message.delta", threadId: over.threadId, runId: over.id, messageId: messageFixture().id, delta: "ended" });
+  const done = toolCallFixture({ status: "succeeded", output: "long", finishedAt: now() });
+  emit({ type: "message.tool_call", threadId, runId, messageId, toolCall: done });
+
+  set({ streaming: false });
+  set({ streaming: true });
+  const { output, ...rest } = done;
+  const next = toolCallFixture({ id: "call-2" });
+  emit({ type: "message.live", messages: [
+    { threadId, runId, messageId: messageFixture().id, text: "", tools: [{ at: 0, call: toolCallFixture({ id: "earlier" }) }] },
+    { threadId, runId, messageId, text: "one two ", tools: [{ at: 4, call: { ...rest, input: null, omitted: ["input", "output"] } }, { at: 8, call: next }] },
+  ] });
+  delta("three");
+  expect(Object.keys(live())).toEqual([threadId]);
+  expect(live()[threadId]).toMatchObject({ messageId, runId, text: "one two three", toolCalls: [done, next] });
+  store.stop();
+});
+
+test("a pod that cannot send live text again: the gap is marked once", () => {
+  const { pod, emit, set } = fakePod();
+  const store = new HelmStreamStore(pod, 10_000);
+  store.start();
+  const { threadId, id: runId } = runFixture();
+  const messageId = messageFixture().id;
+  const delta = (text: string) => emit({ type: "message.delta", threadId, runId, messageId, delta: text });
+  delta("before");
+  set({ streaming: false });
+  set({ streaming: true });
+  delta("after");
+  delta(" and on");
+  expect(store.getSnapshot().streamingByThread[threadId]!.text).toBe("before […] after and on");
+  store.stop();
+});
+
 test("message.tool_call upserts by id and message.created finalizes the stream", () => {
   const { pod, emit } = fakePod();
   const store = new HelmStreamStore(pod, 10_000);
