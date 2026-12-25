@@ -57,6 +57,7 @@ test("task messages preserve tool calls on migration, reopen, and replication", 
   const oldMessageId = newId("message");
   const at = new Date().toISOString();
   const raw = new Database(path);
+  raw.exec("PRAGMA synchronous = OFF"); // a throwaway fixture: do not wait for the disk after every statement
   raw.exec(MIGRATIONS[0]!.sql);
   raw.exec("PRAGMA user_version = 1");
   raw.run(

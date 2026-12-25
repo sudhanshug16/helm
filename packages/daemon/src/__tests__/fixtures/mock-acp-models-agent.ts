@@ -1,7 +1,7 @@
 #!/usr/bin/env bun
 /**
  * A tiny ACP agent for `acp.models` probing tests. Behavior via env:
- *   MOCK_MODELS_MODE  config (default) | legacy | codex-old | auth | hang | crash
+ *   MOCK_MODELS_MODE  config (default) | legacy | codex-old | auth | crash
  *   MOCK_MODELS_DELAY ms to wait before answering session/new
  *   MOCK_MODELS_LOG   file: one JSON line per spawn ({ pid, cwd, leaked, mcpServers })
  */
@@ -72,7 +72,6 @@ for await (const chunk of Bun.stdin.stream() as unknown as AsyncIterable<Uint8Ar
         const leaked = Object.keys(process.env).filter((k) => /^HELM_.*(TOKEN|SECRET|KEY)/.test(k));
         appendFileSync(LOG, `${JSON.stringify({ pid: process.pid, cwd: process.cwd(), paramsCwd: msg.params?.cwd, leaked, mcpServers: msg.params?.mcpServers })}\n`);
       }
-      if (MODE === "hang") continue;
       if (MODE === "auth") {
         send({ jsonrpc: "2.0", id: msg.id, error: { code: -32000, message: "Authentication required" } });
         continue;

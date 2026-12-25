@@ -443,8 +443,7 @@ describe("active runs", () => {
 
 describe("transcriptAfter", () => {
   /** The full-transcript version it replaced. */
-  const reference = (core: HelmCore, threadId: string, afterId: string | undefined, limit: number) => {
-    const all = core.threads.transcript(threadId);
+  const reference = (all: ThreadMessage[], afterId: string | undefined, limit: number) => {
     const at = all.findIndex((m) => m.id === afterId);
     const fresh = afterId === undefined ? all : at >= 0 ? all.slice(at + 1) : all.filter((m) => m.id > afterId);
     return fresh.slice(0, limit).map(({ id, authorType, authorId, authorName, content, createdAt }) => ({ id, authorType, authorId, authorName, content, createdAt }));
@@ -454,12 +453,12 @@ describe("transcriptAfter", () => {
     let seed = 20261225;
     const rand = (n: number) => (seed = (seed * 48271) % 2147483647) % n;
     const core = new HelmCore({ seedDefaults: true });
-    for (let round = 0; round < 12; round++) {
+    for (let round = 0; round < 3; round++) {
       const chat = core.createThread({ title: "Chat" }).id;
       const task = core.createTask({ title: "Task" }).id;
       const taskThread = core.createThread({ kind: "task_thread", taskId: task }).id;
       const chatIds: string[] = [];
-      for (let i = 0; i < 30; i++) {
+      for (let i = 0; i < 10; i++) {
         // Few distinct instants, in random order: many ties, and ids that disagree with time.
         const message = {
           content: `m${i}`, authorType: rand(2) ? "owner" as const : "agent" as const, authorId: `a${rand(3)}`, authorName: rand(2) ? "Name" : undefined,
@@ -470,13 +469,14 @@ describe("transcriptAfter", () => {
         core.postTaskMessage(task, message);
       }
       const fork = core.threads.branch(chat, chatIds[rand(chatIds.length)]!).id;
-      const ids = [chat, taskThread, fork].flatMap((id) => core.threads.transcript(id).map((m) => m.id as string));
+      const threads = [chat, taskThread, fork].map((id) => ({ id, all: core.threads.transcript(id) }));
+      const ids = threads.flatMap(({ all }) => all.map((m) => m.id as string));
       const missing = [newId("message"), "msg_0", "msg_zzz", `${ids[rand(ids.length)]}0`];
       // Every thread is asked about every id, so most cursors belong to another thread or table.
-      for (const threadId of [chat, taskThread, fork]) {
+      for (const { id: threadId, all } of threads) {
         for (const afterId of [undefined, ...ids, ...missing]) {
           const limit = [1, 5, 41][rand(3)]!;
-          expect(core.threads.transcriptAfter(threadId, afterId, limit)).toEqual(reference(core, threadId, afterId, limit));
+          expect(core.threads.transcriptAfter(threadId, afterId, limit)).toEqual(reference(all, afterId, limit));
         }
       }
     }

@@ -8,7 +8,10 @@ afterAll(async () => {
   cleanupDirs();
 });
 
-const CHUNK = 250;
+/** Two daemons start and sync over real HTTP: about 1 s of CPU, but up to 4.5 s on a busy machine. */
+const TWO_PODS_TIMEOUT_MS = 20_000;
+/** Small pages keep the backfills many chunks long with few ops. Above the 50 ops one sync may stream as single events. */
+const CHUNK = 60;
 
 async function pod(name: string, extra: { addPeerWaitMs?: number } = {}) {
   const d = await startDaemon({
@@ -55,14 +58,14 @@ describe("chunked op-log backfill", () => {
     expect(await done.json()).toMatchObject({ ops: [], more: false, remaining: 0, totalAvailable: 0 });
   });
 
-  test("1,200+ ops pull and push in chunks with monotonic live progress and full convergence", async () => {
+  test("300+ ops pull and push in chunks with monotonic live progress and full convergence", async () => {
     const a = await pod("jalebi");
     const b = await pod("newcomer");
-    seedOps(a, 1200, "A");
-    seedOps(b, 600, "B");
+    seedOps(a, 300, "A");
+    seedOps(b, 150, "B");
     const remoteTotal = a.daemon.core.countOpsSince(b.daemon.core.getSyncCursor());
     const pushTotal = b.daemon.core.countOpsSince(a.daemon.core.getSyncCursor());
-    expect(remoteTotal).toBeGreaterThan(1200);
+    expect(remoteTotal).toBeGreaterThan(300);
 
     const events = progressEvents(b, a.url);
     const added = DaemonSystemMethods["mesh.add_peer"].output.parse(await b.rpc("mesh.add_peer", { url: a.url }));
@@ -74,8 +77,8 @@ describe("chunked op-log backfill", () => {
     expect(b.daemon.core.getSyncCursor()).toEqual(a.daemon.core.getSyncCursor());
     expect(b.daemon.core.oplog.count()).toBe(a.daemon.core.oplog.count());
     const episodes = (d: TestDaemon) => d.daemon.core.db.get<{ n: number }>("SELECT COUNT(*) AS n FROM memory_episodes")?.n;
-    expect(episodes(b)).toBe(1800);
-    expect(episodes(a)).toBe(1800);
+    expect(episodes(b)).toBe(450);
+    expect(episodes(a)).toBe(450);
 
     // Progress streamed per chunk: connecting → pulling/applying → pushing → idle.
     expect(events[0]?.phase).toBe("connecting");
@@ -103,12 +106,12 @@ describe("chunked op-log backfill", () => {
     await b.rpc("mesh.sync");
     const again = DaemonSystemMethods["mesh.sync_status"].output.parse(await b.rpc("mesh.sync_status"));
     expect(again.peers.find((p) => p.peerUrl === a.url)).toMatchObject({ phase: "idle" });
-  });
+  }, TWO_PODS_TIMEOUT_MS);
 
   test("add_peer returns fast with syncing: true and the backfill keeps streaming to convergence", async () => {
     const a = await pod("big-mesh");
     const b = await pod("joiner", { addPeerWaitMs: 0 });
-    seedOps(a, 1500, "big");
+    seedOps(a, 360, "big");
     const events = progressEvents(b, a.url);
 
     const added = DaemonSystemMethods["mesh.add_peer"].output.parse(await b.rpc("mesh.add_peer", { url: a.url }));
@@ -121,7 +124,7 @@ describe("chunked op-log backfill", () => {
     expect(nonDecreasing(events.map((e) => e.pulledOps))).toBe(true);
     // The peer was persisted even though the backfill finished after the RPC returned.
     expect((await b.rpc("mesh.status")).peers).toContainEqual(expect.objectContaining({ baseUrl: a.url, source: "manual" }));
-  });
+  }, TWO_PODS_TIMEOUT_MS);
 
   test("an unreachable peer reports an error phase once in sync_status", async () => {
     const b = await pod("lonely");

@@ -1,6 +1,8 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { Database } from "bun:sqlite";
 import { unlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { HelmCore } from "../core";
 import { importHelmV1FromJson, importHelmV1FromSqlite, type HelmV1Export } from "../importer/helm-v1-importer";
 
@@ -116,9 +118,10 @@ describe("Helm v1 importer", () => {
   });
 
   test("imports a real Helm v1 SQLite (D1) file read-only, including wrangler JSON envelopes", () => {
-    const path = `/tmp/helm-v1-${crypto.randomUUID()}.sqlite`;
+    const path = join(tmpdir(), `helm-v1-${crypto.randomUUID()}.sqlite`);
     tmpFiles.push(path);
     const v1 = new Database(path, { create: true });
+    v1.exec("PRAGMA synchronous = OFF"); // a throwaway fixture: do not wait for the disk after every statement
     v1.exec(V1_SCHEMA);
     const now = "2025-11-01T00:00:00.000Z";
     for (const u of FIXTURE.users ?? []) {
