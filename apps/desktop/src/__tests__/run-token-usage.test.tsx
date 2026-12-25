@@ -84,5 +84,7 @@ describe("RunUsage", () => {
     expect(html.match(/data-run-usage/g)).toHaveLength(1);
     expect(html.indexOf("1.6M tok")).toBeGreaterThan(html.indexOf("Sam said ship it."));
     expect(html).toContain("3 tool calls\"");
+    // RunUsage lives inside the hover-revealed MessageActions bar (no floating resting token count).
+    expect(html).toMatch(/data-message-actions="true"[^>]*opacity-0[^>]*group-hover\/msg:opacity-100[^>]*>[\s\S]*data-run-usage="true"/);
   });
 });

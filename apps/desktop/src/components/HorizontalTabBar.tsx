@@ -49,7 +49,7 @@ function TabFavicon({ tab, app }: { tab: PodBrowserTab; app?: TabBarApp }) {
  * the popped-out Web App, or every regular Browser tab, with live agent / takeover / audio indicators, then `+` and
  * Dock back into Helm. The empty bar space drags the window; every tab and button is `no-drag`.
  */
-export function HorizontalTabBar({ target, app }: { target: PopoutTarget; app?: TabBarApp }) {
+export function HorizontalTabBar({ target, app, docked = false }: { target: PopoutTarget; app?: TabBarApp; docked?: boolean }) {
   const { browserTabs, active, meta, native, openWebApp, openBrowser, openBrowserTab, newWebAppTab, updateBrowserTab, closeBrowserTab, toggleTabMute, dockTarget, notify } =
     useHelmStore(useShallow((state) => ({
       browserTabs: state.browserTabs,
@@ -103,8 +103,11 @@ export function HorizontalTabBar({ target, app }: { target: PopoutTarget; app?: 
   };
 
   return <div data-drag-region data-horizontal-tab-bar={target.key}
-    className={cx("relative flex h-[40px] shrink-0 items-center gap-1 border-b border-line bg-rail", popoutTitlebarPad())}>
-    <div role="tablist" aria-label={isApp ? `${fallbackLabel} tabs` : "Browser tabs"} className="flex min-w-0 shrink items-center gap-1 overflow-hidden">
+    className={cx("relative flex h-[40px] shrink-0 items-center gap-1 border-b border-line bg-rail",
+      docked ? "px-2 pr-[calc(0.5rem+var(--wc-pad,0px))]" : popoutTitlebarPad())}
+    data-docked={docked || undefined}>
+    <div role="tablist" aria-label={isApp ? `${fallbackLabel} tabs` : "Browser tabs"}
+      className="flex min-w-0 shrink items-center gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
       {tabs.map((tab) => {
         const selected = tab.tabId === active;
         const label = tab.title || urlHost(tab.url) || fallbackLabel;
@@ -123,7 +126,7 @@ export function HorizontalTabBar({ target, app }: { target: PopoutTarget; app?: 
           onMouseDown={(event) => { if (event.button === 1) event.preventDefault(); }}
           onAuxClick={(event) => { if (event.button === 1 && closable) { event.preventDefault(); close(tab); } }}
           className={cx("no-drag group/tab relative flex h-[30px] cursor-default items-center gap-1.5 rounded-md text-xs transition-colors duration-100",
-            pinned ? "w-10 shrink-0 justify-center px-1" : "w-[200px] min-w-[72px] shrink pr-1 pl-2",
+            pinned ? "w-10 shrink-0 justify-center px-1" : "w-[200px] min-w-[96px] shrink pr-1 pl-2",
             selected ? "bg-active text-fg shadow-[0_1px_0_rgb(255_255_255/0.03)_inset]" : "text-fg-3 hover:bg-hover hover:text-fg-2")}>
           <span className={cx("inline-flex shrink-0", sleeping && !selected && "opacity-50")}><TabFavicon tab={tab} app={isApp ? app : undefined} /></span>
           {!pinned && <span className={cx("min-w-0 flex-1 truncate", sleeping && !selected && "opacity-75")}>{label}</span>}
@@ -150,11 +153,11 @@ export function HorizontalTabBar({ target, app }: { target: PopoutTarget; app?: 
       <Plus size={14} />
     </button>
     <div data-drag-region className="h-full min-w-6 flex-1" />
-    <button type="button" data-dock-button={target.key} title="Dock back into Helm" aria-label="Dock back into Helm"
+    {!docked && <button type="button" data-dock-button={target.key} title="Dock back into Helm" aria-label="Dock back into Helm"
       onClick={() => void dockTarget(target.key).catch(fail)}
       className="no-drag btn btn-ghost h-7 shrink-0 gap-1.5 px-2 text-xs text-fg-3 hover:text-fg">
       <PanelLeftClose size={13} /> <span className="hidden sm:inline">Dock</span>
-    </button>
+    </button>}
     {!isApp && browserMenu.menu}
   </div>;
 }

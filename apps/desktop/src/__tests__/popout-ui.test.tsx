@@ -218,6 +218,30 @@ describe("HorizontalTabBar", () => {
     expect(view).not.toContain("data-popout-button");
   });
 
+  test("docked Browser renders HorizontalTabBar (without Dock) when tabs exist; multi-tab Web App renders docked strip while single-tab stays flat", () => {
+    renderState({
+      mode: "live", section: "browser", nativeBrowser: fakeNative, activeBrowserTabId: 5,
+      browserTabs: [tab({ tabId: 5, url: "https://x.dev/", title: "X" }), tab({ tabId: 6, url: "https://y.dev/", title: "Y" })],
+    });
+    const browserHtml = html(<BrowserView />);
+    expect(browserHtml).toContain('data-horizontal-tab-bar="section:browser"');
+    expect(browserHtml).toContain('data-docked="true"');
+    expect(browserHtml).not.toContain('data-dock-button="section:browser"');
+    expect(browserHtml).toContain('data-horizontal-tab="5"');
+    expect(browserHtml).toContain('data-horizontal-tab="6"');
+
+    // Docked multi-tab Web App shows the docked strip; single-tab Web App stays flat.
+    renderState({
+      mode: "live", section: "app", activeAppId: "app_slack", webApps: [slackApp], nativeBrowser: fakeNative,
+      activeAppTabs: { app_slack: 1 },
+      browserTabs: [tab({ tabId: 1, appId: "app_slack", title: "Slack 1" }), tab({ tabId: 2, appId: "app_slack", title: "Slack 2" })],
+    });
+    const multiAppHtml = html(<BrowserView />);
+    expect(multiAppHtml).toContain('data-horizontal-tab-bar="app:app_slack"');
+    expect(multiAppHtml).toContain('data-docked="true"');
+    expect(multiAppHtml).not.toContain('data-dock-button="app:app_slack"');
+  });
+
   test("Browser pop-out start page: the strip still shows + and Dock (no empty header)", () => {
     renderState({ mode: "live", section: "browser", nativeBrowser: fakeNative, popoutTarget: browserTarget, browserTabs: [] });
     const view = html(<BrowserView popoutTarget={browserTarget} />);

@@ -28,21 +28,21 @@ const chat = (title: string, overrides: Partial<Thread> = {}): Thread => {
 const ids = (threads: readonly Thread[]) => threads.map((thread) => thread.id);
 
 describe("sidebarRecentChats", () => {
-  test("unread chats first (newest first), then the most recent read chats, capped at 5", () => {
+  test("unread chats first (newest first), then the most recent read chats, capped at 4", () => {
     const read = Array.from({ length: 4 }, (_, i) => chat(`Read ${i}`));
     const unread = [chat("Unread A", { unreadCount: 2 }), chat("Unread B", { unreadCount: 1 })];
     const { items, totalUnread, overflowUnread } = sidebarRecentChats([...read, ...unread]);
-    expect(items.map((t) => t.title)).toEqual(["Unread B", "Unread A", "Read 3", "Read 2", "Read 1"]);
+    expect(items.map((t) => t.title)).toEqual(["Unread B", "Unread A", "Read 3", "Read 2"]);
     expect(totalUnread).toBe(2);
     expect(overflowUnread).toBe(0);
   });
 
-  test("more than 5 unread: only unread rows show, the rest is overflow", () => {
+  test("more than 4 unread: only unread rows show, the rest is overflow", () => {
     const unread = Array.from({ length: 8 }, (_, i) => chat(`U${i}`, { unreadCount: 1 }));
     const { items, totalUnread, overflowUnread } = sidebarRecentChats([chat("Read"), ...unread]);
-    expect(items.map((t) => t.title)).toEqual(["U7", "U6", "U5", "U4", "U3"]);
+    expect(items.map((t) => t.title)).toEqual(["U7", "U6", "U5", "U4"]);
     expect(totalUnread).toBe(8);
-    expect(overflowUnread).toBe(3);
+    expect(overflowUnread).toBe(4);
   });
 
   test("excludes archived, background handoffs and main threads (main still counts toward the badge)", () => {
@@ -201,21 +201,22 @@ describe("sidebar: recent chats nested under Chat", () => {
     const run = { id: newId("run"), threadId: live.id, agentId: roleId, status: "running" } as unknown as AgentRun;
     renderState({ roles: [role], defaultRoleId: roleId, threads: [main, chat("Read"), ...unread], runs: [run], section: "agents", threadId: unread[5]!.id });
     const html = renderToStaticMarkup(<AgentsNav />);
-    expect(html.match(/data-sidebar-chat="/g)).toHaveLength(5);
+    expect(html.match(/data-sidebar-chat="/g)).toHaveLength(4);
     expect(html).not.toContain(">Read<");
     expect(html).not.toContain(">Main<");
+    expect(html).toContain('data-sidebar-new-chat="true"');
     expect(html).toMatch(new RegExp(`data-sidebar-chat="${unread[5]!.id}"[^>]*class="[^"]*bg-active`));
     // The open nested chat carries the highlight, not the Chat row (like Browser tabs).
     expect(html.match(/aria-current="page"/g)).toHaveLength(1);
     expect(html).toMatch(new RegExp(`data-sidebar-chat="${unread[5]!.id}"[^>]*><button type="button" aria-current="page"`));
     expect(html).toMatch(new RegExp(`data-sidebar-chat="${live.id}".*?animate-spin`));
-    expect(html.match(/aria-label="Unread"/g)).toHaveLength(5);
+    expect(html.match(/aria-label="Unread"/g)).toHaveLength(4);
     expect(html).toContain(`aria-label="Mark Unread 6 read"`);
-    expect(html).toContain("+2 more unread");
+    expect(html).toContain("+3 more unread");
     // Chat badge counts unread chats, main included.
     expect(html).toContain('aria-label="8 unread chats"');
-    // Alignment rules from the nav-scope suite still hold.
-    expect(html).not.toMatch(/\bpr-7\b/);
+    // Alignment rules from the nav-scope suite still hold (no permanent pr-7 gutter at rest).
+    expect(html).not.toMatch(/(?:^|\s)pr-7\b/);
   });
 
   test("read chats offer Archive instead of Mark read; no nested list without chats", () => {
@@ -231,12 +232,13 @@ describe("sidebar: recent chats nested under Chat", () => {
   });
 });
 
-describe("Chats rail: counts, Mark all read, selection and Archived", () => {
+describe("All chats popover: counts, Mark all read, selection and Archived", () => {
   test("Unread / Archived counts, Select and Mark all read; per-row checkbox and Mark read", () => {
     const main = chat("Main", { kind: "role_main" });
     const threads = [main, chat("One", { unreadCount: 2 }), chat("Two", { unreadCount: 1 }), chat("Three"), chat("Gone", { status: "archived" })];
     renderState({ roles: [role], defaultRoleId: roleId, threads, section: "agents" });
-    const html = renderToStaticMarkup(<AgentsView />);
+    const html = renderToStaticMarkup(<AgentsView initialAllChatsOpen />);
+    expect(html).toContain("data-all-chats-popover");
     expect(html).toMatch(/aria-label="2 unread chats"[^>]*>Unread<span[^>]*>2<\/span>/);
     expect(html).toMatch(/aria-label="1 archived chat"[^>]*>Archived<span[^>]*>1<\/span>/);
     expect(html).toContain('data-mark-all-read="true"');
@@ -248,11 +250,11 @@ describe("Chats rail: counts, Mark all read, selection and Archived", () => {
     expect(html).not.toContain("Unarchive chat");
   });
 
-  test("Archived view rows offer Unarchive; an archived chat's header offers Unarchive beside Fork", () => {
+  test("Archived view rows offer Unarchive; an archived chat's footer offers Unarchive beside Fork", () => {
     const main = chat("Main", { kind: "role_main" });
     const gone = chat("Gone", { status: "archived" });
     renderState({ roles: [role], defaultRoleId: roleId, threads: [main, gone], section: "agents", threadId: gone.id, chatListFilter: "archived" });
-    const html = renderToStaticMarkup(<AgentsView />);
+    const html = renderToStaticMarkup(<AgentsView initialAllChatsOpen />);
     expect(html).toContain('aria-label="Unarchive chat"');
     expect(html).not.toContain('aria-label="Archive chat"');
     expect(html).not.toContain("data-mark-all-read");

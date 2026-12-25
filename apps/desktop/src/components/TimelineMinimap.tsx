@@ -1,23 +1,63 @@
-import { useCallback, useEffect, useState, type RefObject } from "react";
+import { useCallback, useEffect, useRef, useState, type RefObject } from "react";
 import type { ThreadMessage } from "@helm/protocol";
+import { parseMessageTabContext } from "../lib/browser";
+import { parsePointContext } from "../lib/point-context";
+import { shortTime } from "../lib/presentation";
+import { parseTalkToAgentContext } from "../lib/talk-context";
 import { cx } from "./ui";
 
 /** Minimum conversational turns required before showing the right-edge timeline minimap. */
 export const MINIMAP_MIN_TURNS = 4;
 
+/** Strip Helm context blocks, browser tab prefixes, and Markdown formatting noise for a clean excerpt. */
+export function minimapExcerpt(message: Pick<ThreadMessage, "content" | "attachments">): string {
+  const withoutPoint = parsePointContext(message.content).body;
+  const withoutView = parseTalkToAgentContext(withoutPoint).body;
+  const withoutTab = parseMessageTabContext(withoutView).body;
+  const stripped = withoutTab
+    .replace(/<helm_(?:point|view)_context>[\s\S]*?<\/helm_(?:point|view)_context>/gi, " ")
+    .replace(/\[Browser Tab #\d+[^\]]*\]/g, " ")
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .replace(/```[^\n]*/g, " ")
+    .replace(/^\s*#{1,6}\s+/gm, "")
+    .replace(/^\s*>\s?/gm, "")
+    .replace(/[*`#]+/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (stripped) return stripped;
+  if (message.attachments.length > 0) {
+    return `${message.attachments.length} attachment${message.attachments.length === 1 ? "" : "s"}`;
+  }
+  return "";
+}
+
 /** Build a compact tooltip preview (`Turn N · first 60 chars`) for a minimap tick. */
 export function minimapPreview(message: Pick<ThreadMessage, "content" | "attachments">, turnNumber: number): string {
-  const cleaned = message.content.replace(/\s+/g, " ").trim();
-  const snippet = cleaned
-    ? (cleaned.length > 60 ? `${cleaned.slice(0, 60).trimEnd()}…` : cleaned)
-    : `${message.attachments.length} attachment${message.attachments.length === 1 ? "" : "s"}`;
+  const cleaned = minimapExcerpt(message);
+  const snippet = cleaned.length > 60 ? `${cleaned.slice(0, 60).trimEnd()}…` : cleaned;
   return `Turn ${turnNumber} · ${snippet}`;
 }
+
+function minimapAuthor(message: Pick<ThreadMessage, "authorType" | "authorName">): string {
+  if (message.authorType === "owner") return "You";
+  if (message.authorType === "team_member") return message.authorName?.trim() || "Teammate";
+  if (message.authorType === "agent") return "Helm";
+  return message.authorName?.trim() || "Helm";
+}
+
+interface HoveredTick {
+  message: ThreadMessage;
+  turnNumber: number;
+  top: number;
+}
+
+const PREVIEW_CARD_ESTIMATED_HEIGHT = 72;
 
 /**
  * Lightweight right-edge vertical scrub rail for long transcripts.
  * Each tick represents a conversational turn (owner vs agent width differentiation), highlights the
- * currently active/visible turn in `bg-info`, and smoothly scrolls `#${message.id}` into view on click.
+ * currently active/visible turn in `bg-info`, shows an instant floating preview card on hover/focus,
+ * and smoothly scrolls `#${message.id}` into view on click.
  */
 export function TimelineMinimap({ messages, scroller, activeId }: {
   messages: readonly ThreadMessage[];
@@ -26,6 +66,8 @@ export function TimelineMinimap({ messages, scroller, activeId }: {
 }) {
   const fallbackId = activeId ?? messages.at(-1)?.id;
   const [visibleId, setVisibleId] = useState<string | undefined>(fallbackId);
+  const [hovered, setHovered] = useState<HoveredTick | null>(null);
+  const navRef = useRef<HTMLElement>(null);
 
   useEffect(() => {
     if (activeId && messages.some((m) => m.id === activeId)) {
@@ -34,6 +76,10 @@ export function TimelineMinimap({ messages, scroller, activeId }: {
     }
     setVisibleId((current) => (current && messages.some((m) => m.id === current) ? current : messages.at(-1)?.id));
   }, [activeId, messages]);
+
+  useEffect(() => {
+    setHovered((current) => (current && messages.some((m) => m.id === current.message.id) ? current : null));
+  }, [messages]);
 
   const computeVisible = useCallback(() => {
     const node = scroller.current;
@@ -84,19 +130,51 @@ export function TimelineMinimap({ messages, scroller, activeId }: {
     document.getElementById(id)?.scrollIntoView({ behavior: "smooth", block: "center" });
   };
 
-  return <nav aria-label="Conversation timeline" data-timeline-minimap
+  const showHover = (message: ThreadMessage, turnNumber: number, target: HTMLButtonElement) => {
+    const navRect = navRef.current?.getBoundingClientRect();
+    const tickRect = target.getBoundingClientRect();
+    let top = 0;
+    if (navRect && navRect.height > 0) {
+      const center = tickRect.top + tickRect.height / 2 - navRect.top;
+      const maxTop = Math.max(0, navRect.height - PREVIEW_CARD_ESTIMATED_HEIGHT);
+      top = Math.max(0, Math.min(center - PREVIEW_CARD_ESTIMATED_HEIGHT / 2, maxTop));
+    }
+    setHovered({ message, turnNumber, top });
+  };
+
+  const clearHover = () => setHovered(null);
+
+  return <nav ref={navRef} aria-label="Conversation timeline" data-timeline-minimap
+    onMouseLeave={clearHover}
     className="pointer-events-none absolute inset-y-4 right-1.5 z-10 hidden sm:flex flex-col items-end justify-center">
-    <div className="pointer-events-auto flex max-h-full flex-col items-end gap-0.5 overflow-y-auto py-1">
+    {hovered && <div data-minimap-preview
+      style={{ top: hovered.top }}
+      className="pointer-events-none absolute right-7 z-20 w-[236px] rounded-xl border border-line-2 bg-raised px-3 py-2 shadow-pop animate-fade-in">
+      <div className="mb-1 flex items-center justify-between gap-2 text-2xs">
+        <div className="flex min-w-0 items-center gap-1.5">
+          <span className="truncate font-medium text-fg">{minimapAuthor(hovered.message)}</span>
+          <span className="shrink-0 text-fg-3 tnum">Turn {hovered.turnNumber}</span>
+        </div>
+        <time className="shrink-0 text-fg-3 tnum" dateTime={hovered.message.createdAt}>{shortTime(hovered.message.createdAt)}</time>
+      </div>
+      <p className="line-clamp-2 text-xs leading-snug text-fg-2">
+        {minimapExcerpt(hovered.message)}
+      </p>
+    </div>}
+    <div onMouseLeave={clearHover} className="pointer-events-auto flex max-h-full flex-col items-end gap-0.5 overflow-y-auto py-1">
       {messages.map((message, index) => {
         const isOwner = message.authorType === "owner" || message.authorType === "team_member";
         const isActive = message.id === currentId;
-        const preview = minimapPreview(message, index + 1);
+        const turnNumber = index + 1;
+        const preview = minimapPreview(message, turnNumber);
         return <button key={message.id} type="button"
           data-minimap-tick={message.id}
           data-minimap-role={isOwner ? "owner" : "agent"}
           data-minimap-active={isActive ? "true" : undefined}
-          title={preview}
           aria-label={preview}
+          onMouseEnter={(e) => showHover(message, turnNumber, e.currentTarget)}
+          onFocus={(e) => showHover(message, turnNumber, e.currentTarget)}
+          onBlur={clearHover}
           onClick={() => jump(message.id)}
           className="group/tick flex h-2.5 w-6 shrink-0 items-center justify-end pr-0.5">
           <span aria-hidden className={cx(

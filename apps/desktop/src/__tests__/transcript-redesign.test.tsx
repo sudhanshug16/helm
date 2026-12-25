@@ -11,7 +11,7 @@ import { BackgroundWork } from "../components/BackgroundWork";
 import {
   collapseConsecutiveTools, isRoutineToolGroup, LIVE_TOOL_STEP_WINDOW, LiveToolFeed, ThreadMessages,
 } from "../components/ThreadMessages";
-import { minimapPreview } from "../components/TimelineMinimap";
+import { minimapExcerpt, minimapPreview } from "../components/TimelineMinimap";
 import { isMac } from "../lib/presentation";
 import { useHelmStore } from "../store/useHelmStore";
 import { click, installDom, type TestDom } from "./helpers/dom";
@@ -244,13 +244,21 @@ describe("ChatActivity routine-tool filter", () => {
 });
 
 describe("Right-edge TimelineMinimap", () => {
-  test("minimapPreview formats Turn N · first 60 chars", () => {
+  test("minimapPreview and minimapExcerpt strip Helm context blocks, tab refs, and Markdown symbols", () => {
     expect(minimapPreview({ content: "Hello\n  world", attachments: [] }, 1)).toBe("Turn 1 · Hello world");
     const long = "a".repeat(80);
     expect(minimapPreview({ content: long, attachments: [] }, 3)).toBe(`Turn 3 · ${"a".repeat(60)}…`);
+    expect(minimapExcerpt({
+      content: "[Browser Tab #4 (Slack): #eng — https://app.slack.com]\n\n## **Ship** `v2` *now*\n\n<helm_point_context>\nPointed at: Slack\n</helm_point_context>",
+      attachments: [],
+    })).toBe("Ship v2 now");
+    expect(minimapExcerpt({
+      content: "Check this view\n\n<helm_view_context>\nViewing in Helm: Board\n</helm_view_context>",
+      attachments: [],
+    })).toBe("Check this view");
   });
 
-  test("renders only when >=4 conversational turns and showMinimap !== false; clicking scrolls message smoothly into view", async () => {
+  test("renders only when >=4 conversational turns and showMinimap !== false; hover shows instant preview card and click scrolls into view", async () => {
     // 3 conversational messages + 2 T3 events -> should NOT render minimap.
     const shortList = [
       msg(1, { authorType: "owner", content: "First" }),
@@ -263,24 +271,51 @@ describe("Right-edge TimelineMinimap", () => {
 
     // 4 conversational messages -> renders minimap unless showMinimap={false}.
     const four = [
-      msg(1, { authorType: "owner", content: "First owner turn" }),
+      msg(1, { authorType: "owner", content: "## **First** `owner` turn\n\n<helm_point_context>\nPointed at: Slack\n</helm_point_context>" }),
       msg(2, { authorType: "agent", content: "Second agent reply" }),
-      msg(3, { authorType: "owner", content: "Third owner turn" }),
+      msg(3, { authorType: "team_member", authorName: "Priya", content: "Third teammate turn" }),
       msg(4, { authorType: "agent", content: "Fourth agent reply" }),
     ];
     useHelmStore.setState({ roles: [role], threads: [mainThread], runs: [], streaming: {}, messageCursors: {}, messages: { [threadId]: four } });
     expect(renderToStaticMarkup(<ThreadMessages threadId={threadId} showMinimap={false} />)).not.toContain("data-timeline-minimap");
 
     const { container } = await dom.mount(<ThreadMessages threadId={threadId} />);
+    const nav = container.querySelector<HTMLElement>("[data-timeline-minimap]")!;
     const ticks = container.querySelectorAll<HTMLButtonElement>("[data-minimap-tick]");
     expect(ticks).toHaveLength(4);
-    expect(ticks[0]!.title).toBe("Turn 1 · First owner turn");
+    expect(ticks[0]!.getAttribute("aria-label")).toBe("Turn 1 · First owner turn");
     expect(ticks[3]!.dataset.minimapActive).toBe("true");
     expect(ticks[3]!.innerHTML).toContain("bg-info");
 
     // Subtle width differentiation between owner and agent ticks.
     expect(ticks[0]!.innerHTML).toContain("w-2");
     expect(ticks[1]!.innerHTML).toContain("w-3.5");
+
+    // No preview card at rest; hovering/focusing a tick shows the instant floating preview card.
+    expect(container.querySelector("[data-minimap-preview]")).toBeNull();
+    await fire(ticks[0]!, new MouseEvent("mouseover", { bubbles: true }));
+    const ownerCard = container.querySelector<HTMLElement>("[data-minimap-preview]")!;
+    expect(ownerCard).not.toBeNull();
+    expect(ownerCard.textContent).toContain("You");
+    expect(ownerCard.textContent).toContain("Turn 1");
+    expect(ownerCard.textContent).toContain("First owner turn");
+    expect(ownerCard.textContent).not.toContain("helm_point_context");
+    expect(ownerCard.textContent).not.toContain("**");
+
+    // Focus teammate tick updates card header to teammate name + Turn 3.
+    await fire(ticks[2]!, new Event("focusin", { bubbles: true }));
+    const teamCard = container.querySelector<HTMLElement>("[data-minimap-preview]")!;
+    expect(teamCard.textContent).toContain("Priya");
+    expect(teamCard.textContent).toContain("Turn 3");
+    expect(teamCard.textContent).toContain("Third teammate turn");
+
+    // Leaving nav / blurring tick hides the preview card.
+    await fire(ticks[2]!, new Event("focusout", { bubbles: true }));
+    expect(container.querySelector("[data-minimap-preview]")).toBeNull();
+    await fire(ticks[1]!, new MouseEvent("mouseover", { bubbles: true }));
+    expect(container.querySelector("[data-minimap-preview]")?.textContent).toContain("Helm");
+    await fire(nav, new MouseEvent("mouseout", { bubbles: true }));
+    expect(container.querySelector("[data-minimap-preview]")).toBeNull();
 
     // Clicking first tick scrolls #msg_... smoothly into view and highlights it.
     let scrolledOpts: ScrollIntoViewOptions | boolean | undefined;

@@ -7,7 +7,7 @@ import {
   type T3CodeWatch, type Thread, type ThreadId, type ThreadMessage,
 } from "@helm/protocol";
 import { addQuoteDraft, clearAllQuoteDrafts } from "../lib/composer-quotes";
-import { ChatPane, latestTokenRun } from "../components/ChatPane";
+import { ChatPane } from "../components/ChatPane";
 import { countLiveSessionItems, LiveSessionRail, sessionNowSummary } from "../components/LiveSessionRail";
 import { ReadOnlyComposerBar } from "../components/ReadOnlyComposerBar";
 import { useHelmStore, type HelmState } from "../store/useHelmStore";
@@ -208,17 +208,6 @@ describe("LiveSessionRail & countLiveSessionItems", () => {
 });
 
 describe("ChatPane shell polish", () => {
-  test("latestTokenRun picks the newest run for the thread that has token counts", () => {
-    const tid = newId("thread") as ThreadId;
-    const other = newId("thread") as ThreadId;
-    const older = makeRun(tid, { status: "completed", startedAt: "2026-12-20T09:00:00.000Z", inputTokens: 100, outputTokens: 50 });
-    const newer = makeRun(tid, { status: "completed", startedAt: "2026-12-20T10:00:00.000Z", inputTokens: 4000, cachedTokens: 1200, outputTokens: 300 });
-    const empty = makeRun(tid, { status: "running", startedAt: "2026-12-20T11:00:00.000Z" });
-    const foreign = makeRun(other, { status: "completed", startedAt: "2026-12-20T12:00:00.000Z", inputTokens: 9999 });
-    expect(latestTokenRun([older, newer, empty, foreign], tid)?.id).toBe(newer.id);
-    expect(latestTokenRun([empty, foreign], tid)).toBeUndefined();
-  });
-
   test("centeredWelcome centers emptyState and the real Composer together with welcomeHalo while keeping footer attrs", () => {
     renderState({ roles: [role], defaultRoleId: roleId, browserTabs: [] });
     const html = renderToStaticMarkup(
@@ -239,7 +228,7 @@ describe("ChatPane shell polish", () => {
     expect(html).toContain("composer-welcome-halo");
   });
 
-  test("docks ActiveRunBar inside Composer bannerStack, renders ContextRingGauge from latest token run, and jumps to cited messages", async () => {
+  test("docks ActiveRunBar inside Composer bannerStack (with no ContextRingGauge) and jumps to cited messages", async () => {
     const dom = await installDom();
     const tid = newId("thread") as ThreadId;
     const msgId = newId("message") as MessageId;
@@ -273,8 +262,8 @@ describe("ChatPane shell polish", () => {
       const composerForm = container.querySelector("[data-composer]")!;
       expect(composerForm.querySelector('[data-run-bar="running"]')).toBeTruthy();
       expect(composerForm.textContent).toContain("Analyzing diff");
-      // Context window ring gauge renders for the thread's latest token-bearing run.
-      expect(composerForm.querySelector("[data-context-ring]")).toBeTruthy();
+      // Context window ring gauge was removed from Composer.
+      expect(composerForm.querySelector("[data-context-ring]")).toBeNull();
 
       // Clicking a quote chip opens the popover and "Jump to source" scrolls + flashes the message node.
       const targetNode = document.getElementById(msgId)!;
@@ -351,7 +340,7 @@ describe("AgentsView: Activity filter, Session rail tab, centered welcome, and a
     expect(localStorage.getItem(ACTIVITY_FILTER_KEY)).toBe("clean");
   });
 
-  test("Right rail switches between Chats (default) and Session, showing live green dot when runs exist", async () => {
+  test("Dedicated right Session drawer starts closed, shows live dot + count in ChatTabBar, and opens on toggle", async () => {
     const main = makeThread("Main", { kind: "role_main" });
     const side = makeThread("Active side chat");
     renderState({
@@ -363,13 +352,17 @@ describe("AgentsView: Activity filter, Session rail tab, centered welcome, and a
       t3Watches: [],
     });
     const { container } = await dom.mount(<AgentsView />);
-    const tabs = container.querySelector("[data-rail-mode-tabs]")!;
-    expect(tabs).toBeTruthy();
-    expect(tabs.querySelector("[data-session-live-dot]")).toBeTruthy();
+    const sessionToggle = container.querySelector<HTMLButtonElement>("[data-session-toggle]")!;
+    expect(sessionToggle).toBeTruthy();
+    expect(sessionToggle.getAttribute("aria-expanded")).toBe("false");
+    expect(sessionToggle.querySelector("[data-session-live-dot]")).toBeTruthy();
     expect(container.querySelector("[data-live-session-rail]")).toBeNull();
+    expect(container.querySelector("[data-session-drawer]")).toBeNull();
 
-    const sessionBtn = [...tabs.querySelectorAll("button")].find((b) => b.textContent?.includes("Session"))!;
-    await click(sessionBtn);
+    await click(sessionToggle);
+    expect(sessionToggle.getAttribute("aria-expanded")).toBe("true");
+    expect(container.querySelector("[data-session-drawer]")).toBeTruthy();
+    expect(container.querySelector('[data-resize-handle="vertical"]')).toBeTruthy();
     expect(container.querySelector("[data-live-session-rail]")).toBeTruthy();
     expect(container.textContent).toContain("Active Helm Runs");
     expect(container.textContent).toContain("Indexing workspace");

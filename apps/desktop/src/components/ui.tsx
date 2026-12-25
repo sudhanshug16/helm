@@ -1,7 +1,7 @@
 import { memo, useEffect, useLayoutEffect, useRef, useState, type ClipboardEvent, type ComponentProps, type FormEvent, type KeyboardEvent, type ReactNode, type RefObject } from "react";
 import {
-  AlertCircle, ArrowUp, Bold, CaseSensitive, Check, Code, Code2, Copy, Eye, Headphones, ImageIcon, Italic, Layers3, Link2, List, ListOrdered, LoaderCircle, Mic, Orbit, Paperclip, Pencil,
-  PictureInPicture2, Quote, RotateCcw, Square, SquareCode, Strikethrough, TrendingUp, X, type LucideIcon,
+  AlertCircle, ArrowUp, Check, Code2, Copy, Headphones, ImageIcon, Layers3, LoaderCircle, Mic, Orbit, Paperclip,
+  PictureInPicture2, RotateCcw, Square, TrendingUp, X, type LucideIcon,
 } from "lucide-react";
 import ReactMarkdown, { defaultUrlTransform, type Components, type ExtraProps, type UrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -24,7 +24,6 @@ import { createTextCache } from "../lib/text-cache";
 import { DropOverlay, PendingAttachments } from "./Attachments";
 import { ComposerQuotes } from "./ComposerQuotes";
 import { ComposerSendSplit } from "./ComposerSendSplit";
-import { ContextRingGauge, type ContextUsage } from "./ContextRingGauge";
 import { convertSlackDeepLink, externalAppUrl } from "../lib/web-app-routing";
 
 export const cx = (...parts: (string | false | null | undefined)[]) => parts.filter(Boolean).join(" ");
@@ -380,17 +379,16 @@ export function composerDelivery(running: boolean, followupOn: boolean, forceFol
   return forceFollowup || followupOn ? "followup" : "steer";
 }
 
-const COMBO = isMac ? { mod: "⌘", modShift: "⇧⌘" } : { mod: "Ctrl+", modShift: "Ctrl+Shift+" };
-const FORMATS: readonly { action: FormatAction; label: string; icon: LucideIcon; shift?: boolean; key: string }[] = [
-  { action: "bold", label: "Bold", icon: Bold, key: "b" },
-  { action: "italic", label: "Italic", icon: Italic, key: "i" },
-  { action: "strike", label: "Strikethrough", icon: Strikethrough, shift: true, key: "x" },
-  { action: "code", label: "Inline code", icon: Code, key: "e" },
-  { action: "codeblock", label: "Code block", icon: SquareCode, shift: true, key: "e" },
-  { action: "bullet", label: "Bulleted list", icon: List, shift: true, key: "8" },
-  { action: "ordered", label: "Numbered list", icon: ListOrdered, shift: true, key: "7" },
-  { action: "quote", label: "Block quote", icon: Quote, shift: true, key: "9" },
-  { action: "link", label: "Link", icon: Link2, key: "k" },
+const FORMAT_SHORTCUTS: readonly { action: FormatAction; shift?: boolean; key: string }[] = [
+  { action: "bold", key: "b" },
+  { action: "italic", key: "i" },
+  { action: "strike", shift: true, key: "x" },
+  { action: "code", key: "e" },
+  { action: "codeblock", shift: true, key: "e" },
+  { action: "bullet", shift: true, key: "8" },
+  { action: "ordered", shift: true, key: "7" },
+  { action: "quote", shift: true, key: "9" },
+  { action: "link", key: "k" },
 ];
 
 /** The format a composer shortcut toggles. Exactly the platform's modifier: on macOS, Ctrl+B / Ctrl+E… move the caret. */
@@ -400,31 +398,7 @@ export function composerFormatShortcut(
   if (e.altKey || !(mac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey)) return undefined;
   // Shift turns the digits into symbols that depend on the keyboard layout.
   const key = e.shiftKey && /^Digit\d$/.test(e.code ?? "") ? e.code!.slice(5) : e.key.toLowerCase();
-  return FORMATS.find((format) => format.key === key && !!format.shift === e.shiftKey)?.action;
-}
-
-const FORMAT_BAR_KEY = "helm.composer.formatBar";
-function savedFormatBar(): boolean {
-  try { return localStorage.getItem(FORMAT_BAR_KEY) === "true"; } catch { return false; }
-}
-
-/** Formatting buttons and the Preview toggle. Pressing one never takes the focus (or the selection) from the text. */
-function FormatBar({ preview, disabled, onFormat, onPreview }: {
-  preview: boolean; disabled: boolean; onFormat: (action: FormatAction) => void; onPreview: () => void;
-}) {
-  return <div role="toolbar" aria-label="Formatting" data-composer-format-bar onMouseDown={(e) => e.preventDefault()}
-    className="flex min-w-0 items-center gap-0.5 border-b border-line/60 px-2.5 py-1">
-    <div className="flex min-w-0 flex-wrap items-center gap-0.5">
-      {FORMATS.map(({ action, label, icon: Icon, shift, key }) => <button key={action} type="button" data-format={action} aria-label={label}
-        title={`${label}  ${shift ? COMBO.modShift : COMBO.mod}${key.toUpperCase()}`} disabled={disabled || preview}
-        onMouseDown={(e) => e.preventDefault()} onClick={() => onFormat(action)} className="icon-btn"><Icon size={14} /></button>)}
-    </div>
-    <button type="button" data-composer-preview-toggle aria-pressed={preview} disabled={disabled} title={preview ? "Back to editing" : "Preview the formatted message"}
-      onMouseDown={(e) => e.preventDefault()} onClick={onPreview}
-      className={cx("ml-auto flex h-7 shrink-0 items-center gap-1.5 rounded-md px-2 text-2xs font-medium transition-colors hover:bg-hover hover:text-fg disabled:opacity-35",
-        preview ? "bg-active text-fg" : "text-fg-3")}>
-      {preview ? <Pencil size={12} /> : <Eye size={13} />}{preview ? "Edit" : "Preview"}</button>
-  </div>;
+  return FORMAT_SHORTCUTS.find((format) => format.key === key && !!format.shift === e.shiftKey)?.action;
 }
 
 /** Replace what differs through the browser's own editing, so ⌘Z undoes it. False where that isn't available. */
@@ -459,11 +433,11 @@ type FailedSendAttempt = {
  * to run after it instead (`delivery: "followup"`). Idle, it sends normally and shows no extra controls.
  * With `uploadFile`, files can be picked, pasted or dropped; they upload right away and are sent with the message.
  * Passages quoted from the chat (`lib/composer-quotes`) appear as numbered citation chips with optional notes.
- * Markdown shortcuts always work; `Aa` shows them as a toolbar, with a preview.
+ * Markdown keyboard shortcuts (bold, italic, code, lists, links, URL paste) always work.
  */
 export function Composer({
   placeholder, send, disabled = false, hint, actions, autoFocus = false, seed, running = false, draftKey, inputRef, uploadFile, attachRef,
-  onJumpToMessage, contextUsage, bannerStack, welcomeHalo = false,
+  onJumpToMessage, bannerStack, welcomeHalo = false,
 }: {
   placeholder: string; send: (text: string, opts?: { delivery?: ComposerDelivery; attachments?: Attachment[] }) => Promise<unknown>; disabled?: boolean; hint?: ReactNode; actions?: ReactNode; autoFocus?: boolean;
   /** Prefill (and focus) the field, e.g. from a starter prompt chip. */
@@ -480,8 +454,6 @@ export function Composer({
   attachRef?: RefObject<((files: File[]) => void) | null>;
   /** Jump to a quoted message in the transcript. */
   onJumpToMessage?: (messageId: string) => void;
-  /** Token usage for the compact context ring gauge in the footer. */
-  contextUsage?: ContextUsage;
   /** Live banners (active run, background work) docked flush inside the top of the composer card. */
   bannerStack?: ReactNode;
   /** Subtle breathing focus halo used on the centered welcome dock. */
@@ -501,21 +473,12 @@ export function Composer({
     setDictationPhase(next.phase);
     if (next.phase === "idle" || next.phase === "done" || next.phase === "error") setDictatingHere(false);
   }), []);
-  const [showFormat, setShowFormat] = useState(savedFormatBar);
-  const [preview, setPreview] = useState(false);
-  const toggleFormatBar = () => {
-    const next = !showFormat;
-    setShowFormat(next);
-    if (!next) setPreview(false);
-    try { localStorage.setItem(FORMAT_BAR_KEY, String(next)); } catch { /* storage may be disabled */ }
-  };
   useEffect(() => {
     const node = area.current;
     if (!node) return;
-    if (preview) { node.style.height = ""; return; }
     node.style.height = "auto";
     node.style.height = `${Math.min(node.scrollHeight, 200)}px`;
-  }, [value, preview]);
+  }, [value]);
   // A selection to restore once the edited text is in the field.
   const nextSelection = useRef<[number, number]>(undefined);
   useLayoutEffect(() => {
@@ -638,7 +601,6 @@ export function Composer({
     e?.preventDefault();
     if (!ready) return;
     const text = formatQuotesForMessage(quotes.items, value);
-    setPreview(false);
     const delivery = composerDelivery(running, followup, queue);
     // One message at a time: the next message starts in Steer again.
     setFollowup(false);
@@ -661,7 +623,6 @@ export function Composer({
     const { error: _ignored, ...attempt } = failedSend;
     executeSend(attempt);
   };
-  const previewMarkdown = preview ? formatQuotesForMessage(quotes.items, value) : "";
   const onMicClick = () => {
     if (disabled) return;
     const starting = dictationPhase !== "listening";
@@ -701,11 +662,6 @@ export function Composer({
     />
     {uploadFile && <PendingAttachments items={pending.items} disabled={action.busy} onRemove={(id) => removePendingAttachments(pending.key, [id])}
       onRetry={(id) => retryPendingAttachment(pending.key, id, uploadFile)} />}
-    {showFormat && <FormatBar preview={preview} disabled={disabled || action.busy} onPreview={() => {
-      setPreview(!preview);
-      if (preview) area.current?.focus({ preventScroll: true });
-    }}
-      onFormat={(format) => { editText((state) => applyComposerFormat(state, format)); }} />}
     {failedSend && (
       <div
         role="alert"
@@ -736,13 +692,9 @@ export function Composer({
         </button>
       </div>
     )}
-    {preview && <div data-composer-preview className="max-h-[200px] min-h-[40px] overflow-y-auto px-4 pt-3 pb-1">
-      {previewMarkdown ? <Markdown content={previewMarkdown} className="markdown-chat" /> : <p className="text-[14px] leading-[21px] text-fg-3">Nothing to preview yet</p>}
-    </div>}
-    {/* Under a preview the field is only visually hidden: focusing it or typing goes back to editing. */}
-    <textarea ref={area} aria-label={placeholder} tabIndex={preview ? -1 : undefined} onFocus={() => setPreview(false)} rows={1} value={value} autoFocus={autoFocus}
+    <textarea ref={area} aria-label={placeholder} rows={1} value={value} autoFocus={autoFocus}
       placeholder={running && !disabled ? (followup ? "Queue a follow-up for after this run…" : `Steer Helm… (${FOLLOWUP_SHORTCUT} to queue follow-up)`) : placeholder}
-      onChange={(e) => { setValue(e.target.value); setPreview(false); }} disabled={disabled || action.busy}
+      onChange={(e) => setValue(e.target.value)} disabled={disabled || action.busy}
       onKeyDown={(e) => {
         if (e.nativeEvent.isComposing) return;
         if (onShortcut(e)) { e.preventDefault(); return; }
@@ -751,17 +703,13 @@ export function Composer({
         else if (act === "send") submit(e);
         else if (act === "blur") e.currentTarget.blur();
       }}
-      className={preview ? "sr-only" : "block max-h-[200px] min-h-[40px] w-full resize-none bg-transparent px-4 pt-3 pb-1 text-[14px] leading-[21px] text-fg outline-none placeholder:text-fg-3"} />
+      className="block max-h-[200px] min-h-[40px] w-full resize-none bg-transparent px-4 pt-3 pb-1 text-[14px] leading-[21px] text-fg outline-none placeholder:text-fg-3" />
     <footer className="flex min-h-11 items-center gap-2 pt-1 pr-2 pb-2 pl-3">
       <span className="flex min-w-0 items-center gap-1.5 text-2xs text-fg-3">{hint ?? <span className="flex min-w-0 items-center gap-1.5 overflow-hidden whitespace-nowrap">{running && !disabled
         ? <><Kbd>↵</Kbd> {followup ? "queue" : "steer"} <span className="mx-0.5 opacity-50">·</span> <Kbd>{FOLLOWUP_SHORTCUT}</Kbd> follow-up</>
         : <><Kbd>↵</Kbd> send <span className="mx-0.5 opacity-50">·</span> <Kbd>⇧↵</Kbd> newline</>}</span>}</span>
       <div className="ml-auto flex shrink-0 items-center gap-1">
         {actions}
-        <ContextRingGauge usage={contextUsage} />
-        <button type="button" aria-label="Formatting" aria-pressed={showFormat} title="Formatting toolbar" data-format-toggle
-          onMouseDown={(e) => e.preventDefault()} onClick={toggleFormatBar}
-          className={cx("icon-btn size-8 rounded-full", showFormat && "bg-active text-fg")}><CaseSensitive size={17} /></button>
         {uploadFile && <>
           <input ref={picker} type="file" multiple hidden tabIndex={-1} aria-hidden data-attach-input
             onChange={(e) => { attach([...(e.target.files ?? [])]); e.target.value = ""; }} />

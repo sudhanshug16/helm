@@ -470,14 +470,18 @@ describe("Arc-style Browser tabs in the sidebar", () => {
     expect(html.slice(html.indexOf('data-sidebar-key="section:browser"'))).toMatch(/aria-current="page"[^>]*title="Browser/);
   });
 
-  test("BrowserView no longer renders the top tab strip; the start page keeps a draggable New tab header", () => {
+  test("BrowserView renders docked HorizontalTabBar when tabs exist; the start page keeps a draggable New tab header with no tab bar", () => {
     renderState({ mode: "live", section: "browser", browserTabs: [docs, news], activeBrowserTabId: 30 });
     let html = renderToStaticMarkup(<BrowserView />);
-    expect(html).not.toContain('role="tablist"');
-    expect(html).not.toContain('aria-label="Browser tabs"');
+    expect(html).toContain('data-horizontal-tab-bar="section:browser"');
+    expect(html).toContain('data-docked="true"');
+    expect(html).toContain('role="tablist"');
+    expect(html).toContain('aria-label="Browser tabs"');
+    expect(html).not.toContain("data-dock-button");
     expect(html).toContain('data-browser-chrome="true"');
     renderState({ browserTabs: [], activeBrowserTabId: undefined });
     html = renderToStaticMarkup(<BrowserView />);
+    expect(html).not.toContain("data-horizontal-tab-bar");
     expect(html).toMatch(/<header data-drag-region="true" data-browser-chrome="empty" class="[^"]*h-\[52px\][^"]*var\(--wc-pad,0px\)/);
     expect(html).toContain('aria-label="New tab"');
     expect(html).toContain('aria-label="Open URL"');

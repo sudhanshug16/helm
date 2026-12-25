@@ -309,18 +309,18 @@ describe("waiting-on-you visibility", () => {
     expect(anyTaskWaiting(pending, [{ id: newId("task") as TaskId }])).toBe(false);
   });
 
-  test("sidebar Chat flags everything Helm waits on; AgentsView flags the waiting threads in the side rail", () => {
+  test("sidebar Chat flags everything Helm waits on; AgentsView flags the waiting threads in All chats", () => {
     const main = thread("role_main");
     const side = thread("side_chat", { title: "Deploy notes" });
     renderState({ roles: [builder, otherRole], threads: [main, side], secretRequests: [secretRequest({ threadId: main.id }), secretRequest({ roleId: otherRoleId })] });
-    const html = renderToStaticMarkup(<><AgentsNav onCreate={() => {}} /><AgentsView /></>);
+    const html = renderToStaticMarkup(<><AgentsNav onCreate={() => {}} /><AgentsView initialAllChatsOpen /></>);
     // Both requests count for Helm, whatever legacy role id one carries.
     expect(html).toContain('aria-label="2 waiting"');
     expect(html).toContain("border-warn/50");
     expect(html.match(/data-waiting="true"/g)?.length).toBeGreaterThanOrEqual(2); // unified Chat + the main thread row
     expect(html).toMatch(/Main thread.*?>Secret</);
-    // Scoped to the Chats rail: the sidebar also lists "Deploy notes" (nested under Chat) before the view's Main thread row.
-    expect(renderToStaticMarkup(<AgentsView />)).not.toMatch(/Deploy notes.*?>(Approval|Secret)</);
+    // Scoped to the All chats popover: the sidebar also lists "Deploy notes" (nested under Chat) before the view's Main thread row.
+    expect(renderToStaticMarkup(<AgentsView initialAllChatsOpen />)).not.toMatch(/Deploy notes.*?>(Approval|Secret)</);
     expect(renderToStaticMarkup(<AgentsNav />)).toMatch(new RegExp(`data-sidebar-chat="${side.id}"(?:(?!data-sidebar-chat=).)*?>Deploy notes<`));
     expect(renderToStaticMarkup(<AgentsNav />)).not.toMatch(new RegExp(`data-sidebar-chat="${side.id}"(?:(?!data-sidebar-chat=).)*bg-warn`));
     expect(html).not.toMatch(/animate-(ping|pulse)[^"]*bg-warn/);
@@ -333,7 +333,7 @@ describe("waiting-on-you visibility", () => {
     const linked = task();
     const side = thread("task_thread", { taskId: linked.id, title: "T-1 thread" });
     renderState({ roles: [builder], threads: [main, side], tasks: [linked], secretRequests: [secretRequest({ taskId: linked.id })] });
-    const html = renderToStaticMarkup(<><AgentsNav onCreate={() => {}} /><AgentsView /></>);
+    const html = renderToStaticMarkup(<><AgentsNav onCreate={() => {}} /><AgentsView initialAllChatsOpen /></>);
     expect(html).toContain("Needs input");
     expect(html).toMatch(/T-1: Ship the login fix.*?>Secret</);
   });

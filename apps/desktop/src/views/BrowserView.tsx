@@ -535,7 +535,8 @@ function BrowserMode({ popoutTarget }: { popoutTarget?: PopoutTarget }) {
   const action = useAction();
   const isPopout = !!popoutTarget;
 
-  // Tabs are listed in the sidebar under Browser (Arc-style), or in a pop-out's tab strip; Web App tabs live under their own entries.
+  // Regular Browser tabs live in the horizontal tab bar at the top of Browser (and MRU top 4 in the sidebar).
+  const regularTabs = useMemo(() => allTabs.filter((tab) => !tab.appId), [allTabs]);
   const active = currentTab({ section: "browser", browserTabs: allTabs, activeBrowserTabId });
   const pin = (tab: PodBrowserTab) => void action.run(() => updateBrowserTab({ tabId: tab.tabId, pinned: !tab.pinned }));
   const open = (url?: string, background = false) => openBrowserTab({ ...(url && { url }), activate: !background });
@@ -551,12 +552,16 @@ function BrowserMode({ popoutTarget }: { popoutTarget?: PopoutTarget }) {
   if (elsewhere) return <PoppedOutPlaceholder target={BROWSER_POPOUT} />;
 
   const popOut = !isPopout && hasNative && <PopOutButton popoutKey={BROWSER_POPOUT.key} />;
+  const hasDockedTabBar = !isPopout && regularTabs.length > 0;
+  const hasTabBar = isPopout || hasDockedTabBar;
   return <div className="flex min-h-0 flex-1 flex-col" data-nav-scope={scope}>
-    {/* A popped-out Browser lists its tabs in a Chrome-style strip (it has no sidebar); `+` and Dock live there too. */}
-    {popoutTarget && <HorizontalTabBar target={popoutTarget} />}
+    {/* Horizontal Chrome-style tab bar: always in a Browser pop-out, and docked in Browser whenever regular tabs exist. */}
+    {popoutTarget
+      ? <HorizontalTabBar target={popoutTarget} />
+      : hasDockedTabBar && <HorizontalTabBar target={BROWSER_POPOUT} docked />}
     {active
       ? <header data-drag-region data-browser-chrome
-        className={cx("relative flex shrink-0 items-center gap-1.5 border-b border-line", chromeRowClass(isPopout, isPopout),
+        className={cx("relative flex shrink-0 items-center gap-1.5 border-b border-line", chromeRowClass(isPopout, hasTabBar),
           !isPopout && scope === "item" && scopeEdge)}>
         <NavButtons tab={active} />
         <AddressBar key={active.tabId} tab={active} />
@@ -637,11 +642,15 @@ function WebAppMode({ popoutTarget }: { popoutTarget?: PopoutTarget }) {
   const key = popoutKeyForApp(app.id);
   if (poppedOut) return <PoppedOutPlaceholder target={{ kind: "app", appId: app.id, key: `app:${app.id}` }} />;
 
-  const tabBar = isPopout && showsHorizontalTabBar(popoutTarget, browserTabs);
+  const appTarget: PopoutTarget = popoutTarget ?? { kind: "app", appId: app.id, key: `app:${app.id}` };
+  const popoutTabBar = isPopout && showsHorizontalTabBar(popoutTarget, browserTabs);
+  const dockedTabBar = !isPopout && appTabCount > 1;
+  const tabBar = popoutTabBar || dockedTabBar;
   const fail = (reason: unknown) => notify(errorText(reason));
   const away = !!tab && !!app.url && isAwayFromHome(tab.url, app.url);
   return <div className="flex min-h-0 flex-1 flex-col" data-webapp-mode={app.id} data-nav-scope={scope}>
-    {tabBar && popoutTarget && <HorizontalTabBar target={popoutTarget} app={app} />}
+    {popoutTabBar && popoutTarget && <HorizontalTabBar target={popoutTarget} app={app} />}
+    {dockedTabBar && <HorizontalTabBar target={appTarget} app={app} docked />}
     <header data-drag-region data-webapp-chrome={app.id}
       className={cx("relative flex shrink-0 items-center gap-1.5 border-b border-line", chromeRowClass(isPopout, tabBar),
         !isPopout && scope === "item" && scopeEdge)}>

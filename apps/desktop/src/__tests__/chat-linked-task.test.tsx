@@ -54,10 +54,12 @@ describe("Chat title bar as the linked-task dropdown", () => {
     expect(html).toContain(">T-499</span>");
     expect(html).toContain("Dock linked tasks beside chat");
     expect(html).toMatch(/aria-expanded="(true|false)"[^>]*aria-label="(Collapse|Expand) task details"/);
-    // Debug link + side-chats toggle stay on the right, outside the dropdown button.
-    expect(html).toContain('aria-label="Toggle side chats"');
+    // Activity filter + debug link stay on the right, outside the dropdown button.
+    expect(html).toContain("data-activity-filter");
+    expect(html).toContain(`data-copy-debug-link="helm://chat/thread/${taskThread.id}"`);
     const dropdown = html.match(/<button[^>]*data-linked-task[^]*?<\/button>/)?.[0] ?? "";
-    expect(dropdown).not.toContain("Toggle side chats");
+    expect(dropdown).not.toContain("data-activity-filter");
+    expect(dropdown).not.toContain("data-copy-debug-link");
   });
 
   test("chats without a task keep a plain title: no dropdown, no task panel", () => {

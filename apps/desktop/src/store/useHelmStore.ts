@@ -35,6 +35,9 @@ import { waitingThreadFor } from "../lib/attention";
 import { DeltaBuffer } from "../lib/delta-buffer";
 import { CHAT_SEARCH_DRAFT, clearDraft } from "../lib/drafts";
 import { applyThreadBulk, bulkActionApplies, type ChatListFilter } from "../lib/chat-list";
+import {
+  addOpenChatTab, pruneOpenChatTabs, readOpenChatTabs, removeOpenChatTab, resolveOpenChatTabs, writeOpenChatTabs,
+} from "../lib/open-chat-tabs";
 import { isUnclearFailure, postMessage } from "../lib/post-message";
 import { draftTaskFromPrompt } from "../lib/presentation";
 import { readSidebarOrder, writeSidebarOrder, type SidebarItemKey } from "../lib/sidebar-order";
@@ -356,6 +359,16 @@ interface HelmStore extends Snapshot {
   chatListNonce: number;
   /** The Chat view shows a blank draft chat (`+ New chat`); the first message creates the side chat. */
   chatDraft: boolean;
+  /** Open working chat tabs in the horizontal ChatTabBar (persisted in localStorage). */
+  openChatTabs: ThreadId[];
+  /** Remove `id` from `openChatTabs` (never archives or deletes the thread) and switch to a neighbor tab. */
+  closeChatTab(id: ThreadId): void;
+  /** Close the blank `+ New chat` draft tab, returning to an open chat tab or main thread. */
+  closeChatDraft(): void;
+  /** Replace the working chat tab list (used for initial seeding). */
+  setOpenChatTabs(tabs: readonly ThreadId[]): void;
+  /** Last-activated timestamp per regular browser tab (drives MRU left-sidebar selection). */
+  browserTabLastUsed: Record<number, number>;
   /** `+ New chat`: show Chat on a blank draft with the composer focused (no thread yet). */
   startNewChat(): void;
   setChatListFilter(filter: ChatListFilter): void;
@@ -1203,12 +1216,22 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
         state.navigate("board");
         get().openTask(target.taskId as TaskId | undefined);
         return;
-      case "agents":
-        set({
-          section: "agents", threadId: target.threadId as ThreadId | undefined,
-          messageId: undefined,
+      case "agents": {
+        const id = target.threadId as ThreadId | undefined;
+        set((current) => {
+          const thread = id ? current.threads.find((item) => item.id === id) : undefined;
+          const shouldAdd = !!id && !thread?.handoff && thread?.kind !== "system_internal" && !current.openChatTabs.includes(id);
+          const openChatTabs = shouldAdd ? addOpenChatTab(current.openChatTabs, id) : current.openChatTabs;
+          if (shouldAdd) writeOpenChatTabs(openChatTabs);
+          return {
+            section: "agents", threadId: id,
+            messageId: undefined,
+            chatDraft: false,
+            openChatTabs,
+          };
         });
         return;
+      }
       case "settings":
         state.openSettings(target.settingsTab as SettingsTab | undefined);
         return;
@@ -1254,6 +1277,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     popoutTarget, ...popoutView(popoutTarget),
     breadcrumbs: {}, messages: {}, messageCursors: {}, runCursors: {}, toolDetails: {}, streaming: {}, history: { shipped: undefined, archived: undefined }, counts: {}, notices: [], settingsTab: "general", appsMode: "apps",
     chatListFilter: "active", chatListNonce: 0, chatDraft: false,
+    openChatTabs: readOpenChatTabs(), browserTabLastUsed: {},
     overlayModalCount: 0, nativeBrowser: undefined,
     sidebarOrder: readSidebarOrder(),
     setSidebarOrder: (sidebarOrder) => { writeSidebarOrder(sidebarOrder); set({ sidebarOrder }); },
@@ -1500,11 +1524,16 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     // `taskId` is the Board's open task: it only shows while `section === "board"`, so leaving the Board keeps it and
     // coming back restores the task exactly as it was. Only `openTask()` (close) or a Back / Forward step clears it.
     navigate: (section) => set({ section, ...settleNavScope(isScopedSection(section) ? "item" : "global") }),
-    openBrowser: (tabId) => set((state) => ({
-      section: "browser",
-      ...settleNavScope("item"),
-      activeBrowserTabId: tabId ?? state.activeBrowserTabId,
-    })),
+    openBrowser: (tabId) => set((state) => {
+      const nextId = tabId ?? state.activeBrowserTabId;
+      const regular = nextId !== undefined && !state.browserTabs.find((tab) => tab.tabId === nextId)?.appId;
+      return {
+        section: "browser",
+        ...settleNavScope("item"),
+        activeBrowserTabId: nextId,
+        ...(regular && { browserTabLastUsed: { ...state.browserTabLastUsed, [nextId]: Date.now() } }),
+      };
+    }),
     openWebApp: (activeAppId, tabId) => {
       const state = get();
       const appTabs = state.browserTabs.filter((tab) => tab.appId === activeAppId);
@@ -1561,15 +1590,68 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       const state = get();
       const chats = state.threads.filter((thread) => !thread.handoff);
       const thread = waitingThreadFor(state, chats) ?? chats.find((item) => item.kind === "role_main");
+      const shouldAdd = !!thread && !thread.handoff && thread.kind !== "system_internal" && !state.openChatTabs.includes(thread.id);
+      const openChatTabs = shouldAdd ? addOpenChatTab(state.openChatTabs, thread.id) : state.openChatTabs;
+      if (shouldAdd) writeOpenChatTabs(openChatTabs);
       set({
         section: "agents",
         threadId: thread?.id,
         messageId: undefined,
         chatDraft: false,
+        openChatTabs,
         ...settleNavScope("item"),
       });
     },
     startNewChat: () => set({ section: "agents", chatDraft: true, messageId: undefined }),
+    setOpenChatTabs: (tabs) => {
+      const next = [...new Set(tabs)];
+      writeOpenChatTabs(next);
+      set({ openChatTabs: next });
+    },
+    closeChatTab: (id) => set((state) => {
+      const effectiveActive = state.chatDraft
+        ? undefined
+        : state.threadId
+          ?? state.threads.find((thread) => thread.kind === "role_main" && !thread.handoff)?.id
+          ?? [...state.threads]
+              .filter((thread) => thread.status === "active" && !thread.handoff && thread.kind !== "system_internal")
+              .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0]?.id;
+      const baseOpen = state.openChatTabs.includes(id)
+        ? (state.threads.length > 0 ? pruneOpenChatTabs(state.openChatTabs, state.threads, effectiveActive) : state.openChatTabs)
+        : resolveOpenChatTabs(state.openChatTabs, state.threads, effectiveActive, state.chatDraft);
+      const { open, nextActive } = removeOpenChatTab(baseOpen, id, effectiveActive);
+      writeOpenChatTabs(open);
+      if (effectiveActive !== id) {
+        return { openChatTabs: open };
+      }
+      if (nextActive) {
+        return { openChatTabs: open, threadId: nextActive, messageId: undefined, chatDraft: false };
+      }
+      return { openChatTabs: open, threadId: undefined, messageId: undefined, chatDraft: true };
+    }),
+    closeChatDraft: () => {
+      const state = get();
+      if (!state.chatDraft) return;
+      const validOpen = state.threads.length > 0
+        ? pruneOpenChatTabs(state.openChatTabs, state.threads)
+        : state.openChatTabs;
+      const target = state.threadId && validOpen.includes(state.threadId) ? state.threadId : validOpen.at(-1);
+      if (target) {
+        set({ chatDraft: false, threadId: target, messageId: undefined });
+        return;
+      }
+      const fallback = state.threads.find((thread) => thread.kind === "role_main" && !thread.handoff)
+        ?? [...state.threads]
+            .filter((thread) => thread.status === "active" && !thread.handoff && thread.kind !== "system_internal")
+            .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0];
+      if (fallback) {
+        const openChatTabs = addOpenChatTab(state.openChatTabs, fallback.id);
+        writeOpenChatTabs(openChatTabs);
+        set({ chatDraft: false, threadId: fallback.id, messageId: undefined, openChatTabs });
+      } else {
+        set({ chatDraft: false });
+      }
+    },
     openWebAppModal: (webAppModal) => set({ webAppModal }),
     refreshBrowserState: async () => {
       const session = get().session;
@@ -1626,6 +1708,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       set((state) => ({
         browserTabs: openTabs(tabs),
         ...(!input.appId && { activeBrowserTabId: tab.tabId }),
+        ...(!input.appId && input.activate !== false && { browserTabLastUsed: { ...state.browserTabLastUsed, [tab.tabId]: Date.now() } }),
         // Opening another tab in the Browser on screen re-locks ⌘1–9 onto it.
         ...(!input.appId && input.activate !== false && state.section === "browser" && settleNavScope("item")),
         ...(input.appId && { activeAppTabs: appTabsAfterOpen(state.activeAppTabs, input, tab, tabs) }),
@@ -1656,7 +1739,11 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
         if (state.activeBrowserTabId === tabId) {
           const at = state.browserTabs.filter((tab) => !tab.appId).findIndex((tab) => tab.tabId === tabId);
           const browsing = browserTabs.filter((tab) => !tab.appId);
-          next.activeBrowserTabId = browsing[Math.min(Math.max(at, 0), browsing.length - 1)]?.tabId;
+          const fallbackId = browsing[Math.min(Math.max(at, 0), browsing.length - 1)]?.tabId;
+          next.activeBrowserTabId = fallbackId;
+          if (fallbackId !== undefined) {
+            next.browserTabLastUsed = { ...state.browserTabLastUsed, [fallbackId]: Date.now() };
+          }
         }
         return next;
       });
@@ -1747,7 +1834,13 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       return project;
     },
     openTask: (taskId) => set(taskId ? { taskId, section: "board" } : { taskId }),
-    openThread: (threadId, messageId) => set({ section: "agents", threadId, messageId, chatDraft: false, ...settleNavScope("item") }),
+    openThread: (threadId, messageId) => set((state) => {
+      const thread = state.threads.find((item) => item.id === threadId);
+      const shouldAdd = !thread?.handoff && thread?.kind !== "system_internal" && !state.openChatTabs.includes(threadId);
+      const openChatTabs = shouldAdd ? addOpenChatTab(state.openChatTabs, threadId) : state.openChatTabs;
+      if (shouldAdd) writeOpenChatTabs(openChatTabs);
+      return { section: "agents", threadId, messageId, chatDraft: false, openChatTabs, ...settleNavScope("item") };
+    }),
     setChatListFilter: (chatListFilter) => set({ chatListFilter }),
     openChatList: (filter) => {
       const state = get();
@@ -1775,7 +1868,14 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
           // Archiving the chat on screen lands on the default agent's main thread instead of a read-only transcript.
           const away = action === "archive" && current.threadId && changed.includes(current.threadId);
           const main = away ? threads.find((thread) => thread.kind === "role_main") : undefined;
-          return { threads, ...(away && { threadId: main?.id, messageId: undefined }) };
+          let openChatTabs = current.openChatTabs;
+          if (action === "archive") {
+            const archivedSet = new Set(changed);
+            const filtered = openChatTabs.filter((id) => !archivedSet.has(id));
+            openChatTabs = away && main ? addOpenChatTab(filtered, main.id) : filtered;
+            writeOpenChatTabs(openChatTabs);
+          }
+          return { threads, openChatTabs, ...(away && { threadId: main?.id, messageId: undefined }) };
         });
       }
       return { updated: changed.length, threadIds: changed };

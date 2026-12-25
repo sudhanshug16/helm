@@ -293,47 +293,16 @@ describe("quotes in the composer", () => {
 });
 
 describe("composer formatting", () => {
-  test("Aa toggles the toolbar and is remembered", async () => {
-    const { container, unmount } = await dom.mount(pane());
-    const bar = (root: ParentNode) => root.querySelector("[data-composer-format-bar]");
-    expect(bar(container)).toBeNull();
-    expect(button(container, "Formatting").getAttribute("aria-pressed")).toBe("false");
-    await click(button(container, "Formatting"));
-    expect(bar(container)).not.toBeNull();
-    expect(button(container, "Formatting").getAttribute("aria-pressed")).toBe("true");
-    expect(localStorage.getItem("helm.composer.formatBar")).toBe("true");
-    expect(button(container, "Bold").title).toBe(isMac ? "Bold  ⌘B" : "Bold  Ctrl+B");
-    await unmount();
-    const again = await dom.mount(pane());
-    expect(bar(again.container)).not.toBeNull();
-    await click(button(again.container, "Formatting"));
-    expect(bar(again.container)).toBeNull();
-    expect(localStorage.getItem("helm.composer.formatBar")).toBe("false");
-  });
-
-  test("toolbar buttons format the selection and keep it", async () => {
+  test("does not render formatting toolbar toggle, format bar, or preview chrome", async () => {
     localStorage.setItem("helm.composer.formatBar", "true");
     const { container } = await dom.mount(pane());
-    const node = input(container);
-    await write(node, "ship it now", "it");
-    const mousedown = new MouseEvent("mousedown", { bubbles: true, cancelable: true });
-    await fire(button(container, "Bold"), mousedown);
-    expect(mousedown.defaultPrevented).toBe(true);
-    await click(button(container, "Bold"));
-    expect([node.value, selected(node), document.activeElement === node]).toEqual(["ship **it** now", "it", true]);
-    await click(button(container, "Bold"));
-    expect([node.value, selected(node)]).toEqual(["ship it now", "it"]);
-    await click(button(container, "Bulleted list"));
-    expect(node.value).toBe("- ship it now");
-    await click(button(container, "Numbered list"));
-    expect(node.value).toBe("1. ship it now");
-    await click(button(container, "Numbered list"));
-    await click(button(container, "Block quote"));
-    expect(node.value).toBe("> ship it now");
-    expect(getDraft(KEY)).toBe("> ship it now");
+    expect(container.querySelector("[data-format-toggle]")).toBeNull();
+    expect(container.querySelector("[data-composer-format-bar]")).toBeNull();
+    expect(container.querySelector("[data-composer-preview]")).toBeNull();
+    expect(container.querySelector("[data-composer-preview-toggle]")).toBeNull();
   });
 
-  test("shortcuts work with the toolbar closed and stay in the composer", async () => {
+  test("keyboard shortcuts format text, preserve selection, and stay in the composer", async () => {
     const { container } = await dom.mount(pane());
     const node = input(container);
     let leaked = 0;
@@ -348,6 +317,14 @@ describe("composer formatting", () => {
       expect((await combo(node, name, extra)).defaultPrevented).toBe(true);
       expect(node.value).toBe(expected);
     }
+    expect(getDraft(KEY)).toBe("> say hi");
+
+    await write(node, "ship it now", "it");
+    await combo(node, "b");
+    expect([node.value, selected(node), document.activeElement === node]).toEqual(["ship **it** now", "it", true]);
+    await combo(node, "b");
+    expect([node.value, selected(node)]).toEqual(["ship it now", "it"]);
+
     expect(leaked).toBe(0);
     await combo(node, "p");
     expect(leaked).toBe(1);
@@ -403,37 +380,5 @@ describe("composer formatting", () => {
     expect((await paste(node, "https://a.test")).defaultPrevented).toBe(true);
     expect([node.value, node.selectionStart]).toEqual(["see [docs](https://a.test)", 26]);
     expect((await paste(node, "https://a.test")).defaultPrevented).toBe(false);
-  });
-
-  test("Preview renders the message with its quotes and goes back to editing", async () => {
-    localStorage.setItem("helm.composer.formatBar", "true");
-    addQuoteDraft(KEY, { text: "Check staging" });
-    const { container } = await dom.mount(pane());
-    const node = input(container);
-    const preview = () => container.querySelector<HTMLElement>("[data-composer-preview]");
-    const toggle = () => click(container.querySelector<HTMLElement>("[data-composer-preview-toggle]")!);
-    await type(node, "it is **done**");
-    await toggle();
-    expect(preview()!.querySelector("blockquote")!.textContent!.trim()).toBe("Check staging");
-    expect(preview()!.querySelector("strong")!.textContent).toBe("done");
-    expect(button(container, "Bold").disabled).toBe(true);
-    await toggle();
-    expect(preview()).toBeNull();
-    expect(node.value).toBe("it is **done**");
-
-    // Focusing the text, closing the toolbar and sending all leave the preview.
-    node.blur();
-    await toggle();
-    await act(async () => node.focus());
-    expect(preview()).toBeNull();
-    await toggle();
-    await click(button(container, "Formatting"));
-    expect(preview()).toBeNull();
-    await click(button(container, "Formatting"));
-    await toggle();
-    expect(preview()).not.toBeNull();
-    await click(button(container, "Send"));
-    expect(preview()).toBeNull();
-    expect(sent()).toEqual(["> Check staging\n\nit is **done**"]);
   });
 });

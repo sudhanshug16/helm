@@ -189,8 +189,8 @@ describe("T3 status in Desktop UI", () => {
         watch(asked.id, { status: "completed", t3Status: "waiting_input" }),
       ],
     });
-    const html = renderToStaticMarkup(<AgentsView />);
-    const header = html.slice(0, html.indexOf("</header>"));
+    const html = renderToStaticMarkup(<AgentsView initialAllChatsOpen />);
+    const header = html.match(/<header[^]*?<\/header>/)?.[0] ?? "";
     expect(header).toContain('data-chat-t3-status="running"');
     expect(header).toContain("T3 running");
     // Only Helm's own run puts the header in "Working" / steer mode.
@@ -206,7 +206,7 @@ describe("T3 status in Desktop UI", () => {
 
     renderState({ threadId: asked.id });
     const askedHtml = renderToStaticMarkup(<AgentsView />);
-    expect(askedHtml.slice(0, askedHtml.indexOf("</header>"))).toContain('data-chat-t3-status="waiting_input"');
+    expect(askedHtml.match(/<header[^]*?<\/header>/)?.[0] ?? "").toContain('data-chat-t3-status="waiting_input"');
   });
 
   test("Board cards and list rows show T3 running / input / failed even when Helm is idle", () => {

@@ -11,6 +11,7 @@ import { useDraft } from "../lib/drafts";
 import { age, modKey } from "../lib/presentation";
 import { errorText, useHelmStore } from "../store/useHelmStore";
 import { useElementRect, useNativeOverlay } from "./NativeOverlay";
+import { ResizeHandle, useResizablePane } from "./ResizeHandle";
 import { cx, Toggle, useAction } from "./ui";
 
 function SmallFavicon({ url, size = 12 }: { url?: string; size?: number }) {
@@ -187,6 +188,7 @@ export function BrowserSidePanel({ onOpenUrl }: { onOpenUrl: (url: string, backg
   const [historyQuery, setHistoryQuery] = useDraft("browser.history.search");
   const [historyItems, setHistoryItems] = useState<BrowserHistoryEntry[]>([]);
   const action = useAction();
+  const sidePane = useResizablePane("browser-side-panel", { defaultSize: 320, min: 240, max: 520 });
 
   useEffect(() => {
     if (panel !== "history" || !native?.listHistory) return;
@@ -205,8 +207,22 @@ export function BrowserSidePanel({ onOpenUrl }: { onOpenUrl: (url: string, backg
     { id: "extensions", label: "Extensions" },
   ];
 
-  return <aside aria-label={`Browser ${panel}`} data-browser-panel={panel}
-    className="flex w-[320px] shrink-0 flex-col border-l border-line bg-canvas">
+  return <>
+    <ResizeHandle
+      orientation="vertical"
+      edge="start"
+      size={sidePane.size}
+      min={240}
+      max={520}
+      defaultSize={320}
+      onResize={sidePane.setSize}
+      onReset={sidePane.reset}
+      onDraggingChange={sidePane.setDragging}
+      label="Resize browser side panel"
+    />
+    <aside aria-label={`Browser ${panel}`} data-browser-panel={panel}
+      style={{ width: sidePane.size }}
+      className="flex shrink-0 flex-col border-l border-line bg-canvas">
     <div className="flex h-10 shrink-0 items-center gap-1 border-b border-line px-2">
       {tabs.map((item) => (
         <button key={item.id} type="button" onClick={() => setPanel(item.id)}
@@ -316,7 +332,8 @@ export function BrowserSidePanel({ onOpenUrl }: { onOpenUrl: (url: string, backg
           : extensions.map((ext) => <ExtensionCard key={ext.key} ext={ext} compact />)}
       </div>
     </div>}
-  </aside>;
+    </aside>
+  </>;
 }
 
 /** Shared card for uBlock Origin and any user-loaded unpacked Chrome extension. */

@@ -36,6 +36,7 @@ import { CommandPalette } from "./CommandPalette";
 import { ProjectModal } from "./ProjectPicker";
 import { AgentsNav, NavScopeFrame, PoppedOutMark, PrimaryNav, SidebarPopoutButton } from "./SidebarNav";
 import { PoppedOutPlaceholder } from "./PoppedOutPlaceholder";
+import { ResizeHandle, useResizablePane } from "./ResizeHandle";
 import { WebAppModal } from "./WebAppModal";
 import { ConnectPodScreen } from "./ConnectPodScreen";
 import { chatPaneForTyping } from "../lib/chat-focus";
@@ -318,6 +319,10 @@ export function handleBrowserShortcut(key: string, state: HelmState, shift = fal
     return true;
   }
   if (key === "t" && !shift) {
+    if (state.section === "agents") {
+      state.startNewChat();
+      return true;
+    }
     if (state.section === "app" && state.activeAppId) {
       void state.newWebAppTab(state.activeAppId).catch(fail);
       return true;
@@ -343,6 +348,19 @@ export function handleBrowserShortcut(key: string, state: HelmState, shift = fal
     return true;
   }
   if (key === "w" && !shift) {
+    if (state.section === "agents") {
+      if (state.chatDraft) {
+        state.closeChatDraft();
+        return true;
+      }
+      const activeChatId = state.threadId
+        ?? state.threads.find((thread) => thread.kind === "role_main" && !thread.handoff)?.id
+        ?? state.openChatTabs[0];
+      if (activeChatId) {
+        state.closeChatTab(activeChatId);
+        return true;
+      }
+    }
     if (state.section === "browser" && tab && !tab.appId) {
       void state.closeBrowserTab(tab.tabId).catch(fail);
       return true;
@@ -505,6 +523,7 @@ export function AppShell() {
   })));
   const { section, navigate, quiet, mode, streamOnline, notLoaded, origin, start, stop, session, notices, dismissNotice, podName, openSettings, count, agentsWaiting, boardWaiting, nativeVisible, poppedOutSection } = shell;
   const { theme, setTheme } = useThemePref(useShallow((state) => ({ theme: state.theme, setTheme: state.setTheme })));
+  const sidebarPane = useResizablePane("app-sidebar", { defaultSize: 228, min: 180, max: 360 });
   const [palette, setPalette] = useState(false);
 
   const [focus, setFocus] = useState(0);
@@ -752,8 +771,8 @@ export function AppShell() {
     {toast}
   </>;
 
-  return <div className="grid h-full grid-cols-[228px_minmax(0,1fr)] bg-canvas" style={{ ["--wc-pad" as string]: platform === "desktop" ? "100px" : "0px" }}>
-    <aside className="flex min-h-0 flex-col border-r border-line bg-rail">
+  return <div className="flex h-full bg-canvas" style={{ ["--wc-pad" as string]: platform === "desktop" ? "100px" : "0px" }}>
+    <aside data-app-sidebar style={{ width: sidebarPane.size }} className="flex min-h-0 shrink-0 flex-col border-r border-line bg-rail">
       <div data-drag-region className={cx("flex h-[52px] shrink-0 items-center gap-2.5 pr-3", platform === "mac" ? "pl-[80px]" : "pl-2.5")}>
         <NavHistoryButtons />
         <button type="button" onClick={() => openSettings("pods")} title={`${notLoaded.length ? `Not loaded yet: ${partNames(notLoaded)}` : streamOnline ? `Live · ${origin}` : "Event stream reconnecting"}\nOpen Settings → Pods & Mesh`}
@@ -802,7 +821,19 @@ export function AppShell() {
         </div>
       </div>
     </aside>
-    <main className="relative flex min-h-0 min-w-0 flex-col" key={session}>
+    <ResizeHandle
+      orientation="vertical"
+      edge="end"
+      size={sidebarPane.size}
+      min={180}
+      max={360}
+      defaultSize={228}
+      onResize={sidebarPane.setSize}
+      onReset={sidebarPane.reset}
+      onDraggingChange={sidebarPane.setDragging}
+      label="Resize sidebar"
+    />
+    <main className="relative flex min-h-0 min-w-0 flex-1 flex-col" key={session}>
       <Suspense fallback={<div className="grid flex-1 place-items-center"><Spinner /></div>}>
         {poppedOutSection ? <PoppedOutPlaceholder target={{ kind: "section", section: poppedOutSection, key: `section:${poppedOutSection}` }} />
           : section === "board" ? <BoardView addFocus={focus} /> : section === "browser" || section === "app" ? <BrowserView />

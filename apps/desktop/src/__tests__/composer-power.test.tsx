@@ -1,6 +1,5 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { act } from "react";
-import { ContextRingGauge, contextRingMetrics, DEFAULT_CONTEXT_LIMIT } from "../components/ContextRingGauge";
 import { Composer, FOLLOWUP_SHORTCUT, type ComposerDelivery } from "../components/ui";
 import {
   addQuoteDraft, clearAllQuoteDrafts, formatQuotesForMessage, getQuoteDrafts, QUOTE_STORAGE_PREFIX, updateQuoteComment,
@@ -220,56 +219,19 @@ describe("ComposerSendSplit split Steer / Queue CTA", () => {
   });
 });
 
-describe("ContextRingGauge", () => {
-  test("computes arc >= 1% for any non-zero usage and shifts tone at 65% and 85%", () => {
-    const tiny = contextRingMetrics({ input: 10, cached: 0, output: 0, total: 10 });
-    expect(tiny.limit).toBe(DEFAULT_CONTEXT_LIMIT);
-    expect(tiny.arcPercent).toBe(1);
-    expect(tiny.tone).toBe("info");
-    expect(tiny.toneTextClass).toBe("text-info");
-
-    const mid = contextRingMetrics({ input: 100_000, cached: 20_000, output: 10_000, total: 130_000 });
-    expect(mid.rawPercent).toBe(65);
-    expect(mid.tone).toBe("warn");
-    expect(mid.toneTextClass).toBe("text-warn");
-
-    const high = contextRingMetrics({ input: 150_000, cached: 20_000, output: 10_000, total: 180_000 });
-    expect(high.rawPercent).toBe(90);
-    expect(high.tone).toBe("bad");
-    expect(high.toneTextClass).toBe("text-bad");
-  });
-
-  test("renders 20px SVG ring only when total > 0 and toggles breakdown popover", async () => {
-    const empty = await dom.mount(<ContextRingGauge usage={{ input: 0, cached: 0, output: 0, total: 0 }} />);
-    expect(empty.container.querySelector("[data-context-ring]")).toBeNull();
-    await empty.unmount();
-
+describe("Composer clean footer", () => {
+  test("does not render a context ring gauge or formatting toolbar toggle", async () => {
     const { container } = await dom.mount(
       <Composer
         placeholder="Message Helm…"
-        contextUsage={{ input: 42_000, cached: 18_000, output: 4_000, total: 64_000, limit: 200_000 }}
         send={async () => {}}
       />,
     );
 
-    const ringBtn = container.querySelector<HTMLButtonElement>("[data-context-ring]")!;
-    expect(ringBtn).not.toBeNull();
-    expect(ringBtn.getAttribute("data-context-tone")).toBe("info");
-    const svg = ringBtn.querySelector("svg")!;
-    expect(svg.getAttribute("width")).toBe("20");
-    expect(svg.getAttribute("height")).toBe("20");
-
-    await click(ringBtn);
-    const pop = container.querySelector<HTMLElement>("[data-context-ring-popover]")!;
-    expect(pop).not.toBeNull();
-    expect(pop.textContent).toContain("42k");
-    expect(pop.textContent).toContain("18k");
-    expect(pop.textContent).toContain("4k");
-    expect(pop.textContent).toContain("64k / 200k");
-
-    // Escape closes popover.
-    await fire(document, new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    expect(container.querySelector("[data-context-ring]")).toBeNull();
     expect(container.querySelector("[data-context-ring-popover]")).toBeNull();
+    expect(container.querySelector("[data-format-toggle]")).toBeNull();
+    expect(container.querySelector("[data-composer-format-bar]")).toBeNull();
   });
 });
 

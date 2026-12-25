@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, type CSSProperties } from "react";
 import {
   Activity, ArrowUpRight, BookOpen, Bot, Check, Chrome, Cloud, Copy, Cpu, Download, Globe, KeyRound, Laptop, Lock, Mic, MoonStar, Play, Plug, Plus, RefreshCw, Repeat, RotateCcw, Server, Settings2, SlidersHorizontal, Square, X,
   type LucideIcon,
@@ -6,6 +6,7 @@ import {
 import { isSyncActive, isTerminalRunStatus, type AgentRun, type DaemonSystemOutput, type MeshPeerState, type PeerSyncProgress, type PodNode } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { AddPodModal } from "../components/AddPodModal";
+import { ResizeHandle, useResizablePane } from "../components/ResizeHandle";
 import { SecretRequestsStrip } from "../components/SecretRequestCard";
 import { cx, Dot, EmptyState, Modal, Panel, Pill, ProgressBar, Segmented, Spinner, Toggle, useAction, ViewHeader, type Tone } from "../components/ui";
 import { urlHost } from "../lib/browser";
@@ -511,10 +512,13 @@ export function SettingsView() {
 
 export function SettingsLayout({ tab, onSelect }: { tab: SettingsTab; onSelect: (tab: SettingsTab) => void }) {
   const current = SETTINGS_TABS.find((item) => item.id === tab) ?? SETTINGS_TABS[0];
+  const navPane = useResizablePane("settings-nav", { defaultSize: 204, min: 156, max: 320 });
   return <div className="flex min-h-0 flex-1 flex-col">
     <ViewHeader title="Settings" icon={Settings2} />
     <div className="flex min-h-0 flex-1 flex-col md:flex-row">
-      <nav aria-label="Settings" className="flex shrink-0 gap-px overflow-x-auto border-b border-line px-2.5 py-2 md:w-[204px] md:flex-col md:overflow-x-visible md:overflow-y-auto md:border-r md:border-b-0 md:py-3">
+      <nav aria-label="Settings"
+        style={{ "--pane-w": `${navPane.size}px` } as CSSProperties}
+        className="flex shrink-0 gap-px overflow-x-auto border-b border-line px-2.5 py-2 md:w-[var(--pane-w)] md:flex-col md:overflow-x-visible md:overflow-y-auto md:border-r md:border-b-0 md:py-3">
         {SETTINGS_TABS.map(({ id, label, icon: Icon }) => {
           const active = id === current.id;
           return <button key={id} type="button" onClick={() => onSelect(id)} aria-current={active ? "page" : undefined}
@@ -525,6 +529,19 @@ export function SettingsLayout({ tab, onSelect }: { tab: SettingsTab; onSelect: 
           </button>;
         })}
       </nav>
+      <ResizeHandle
+        orientation="vertical"
+        edge="end"
+        size={navPane.size}
+        min={156}
+        max={320}
+        defaultSize={204}
+        onResize={navPane.setSize}
+        onReset={navPane.reset}
+        onDraggingChange={navPane.setDragging}
+        label="Resize settings navigation"
+        className="hidden md:block"
+      />
       <div className="min-h-0 min-w-0 flex-1 overflow-y-auto">
         <div className="mx-auto flex max-w-[960px] flex-col gap-5 px-5 py-6 md:px-8">
           <header>

@@ -1,13 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { Globe, Link2, X } from "lucide-react";
-import type { AgentRole, AgentRun, Attachment, MessageDelivery, MessageId, PodBrowserTab, TaskId, ThreadId, ThreadMessage, WebApp } from "@helm/protocol";
+import type { AgentRole, Attachment, MessageDelivery, MessageId, PodBrowserTab, TaskId, ThreadId, ThreadMessage, WebApp } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { movePendingAttachments, useBlockStrayFileDrops, useFileDrop, type UploadFile } from "../lib/attachments";
 import { addQuoteDraft, moveQuoteDrafts, useQuoteDrafts } from "../lib/composer-quotes";
 import { chatPaneForTyping, clickFocusesComposer } from "../lib/chat-focus";
 import { formatMessageWithTabContext, sortTabs, tabContextLabel, urlHost } from "../lib/browser";
 import { clearSendId, moveDraft, sendIdFor } from "../lib/drafts";
-import { runTokenUsage } from "../lib/presentation";
 import { useHelmStore } from "../store/useHelmStore";
 import { ActiveRunBar, selectActiveT3Watches, selectLiveRun } from "./ActiveRunBar";
 import { DropOverlay } from "./Attachments";
@@ -95,23 +94,6 @@ const uploadFile: UploadFile = (file, signal) => useHelmStore.getState().uploadA
 const JUMP_FLASH_CLASSES = ["jump-highlight", "ring-2", "ring-info/50", "bg-info-soft"] as const;
 const JUMP_FLASH_MS = 1600;
 
-/** Latest run (finished or running) on `threadId` that carries non-zero token counts. */
-export function latestTokenRun(runs: readonly AgentRun[], threadId?: ThreadId): AgentRun | undefined {
-  if (!threadId) return undefined;
-  let best: AgentRun | undefined;
-  let bestTime = "";
-  for (const run of runs) {
-    if (run.threadId !== threadId) continue;
-    if (runTokenUsage(run).total <= 0) continue;
-    const time = run.startedAt ?? run.finishedAt ?? "";
-    if (!best || time > bestTime || (time === bestTime && run.id > best.id)) {
-      best = run;
-      bestTime = time;
-    }
-  }
-  return best;
-}
-
 /**
  * Helm's one chat body, shared by every chat surface (⌘J Ask Helm, Chat and its pop-out, the Board task
  * sheet): the unified {@link ThreadMessages} transcript (or an empty state before a thread exists), then
@@ -160,8 +142,6 @@ export function ChatPane({
   centeredWelcome?: boolean;
 }) {
   const { hasTabs } = useHelmStore(useShallow((state) => ({ hasTabs: state.browserTabs.length > 0 })));
-  const tokenRun = useHelmStore((state) => latestTokenRun(state.runs, threadId));
-  const contextUsage = useMemo(() => tokenRun ? runTokenUsage(tokenRun) : undefined, [tokenRun]);
   const hasDockedBanner = useHelmStore((state) => Boolean(
     threadId && !readOnlyBar && (
       state.threads.some((t) => t.parentThreadId === threadId && t.handoff)
@@ -268,7 +248,6 @@ export function ChatPane({
       hint={hasTabs ? <TabContextChip choice={choice} onChange={setChoice} fallbackTabId={autoAttachTabId} /> : undefined}
       actions={role && <ModelSwitcher role={role} compact disabled={archived} />}
       bannerStack={bannerStack}
-      contextUsage={contextUsage}
       onJumpToMessage={jumpToMessage}
       welcomeHalo={isCenteredWelcome}
       inputRef={composerInput} uploadFile={uploadFile} attachRef={attachFiles} send={deliver} />;

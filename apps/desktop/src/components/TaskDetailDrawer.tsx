@@ -14,6 +14,7 @@ import { applyEvent, defaultRoleOf, taskPrimaryThread, useHelmStore } from "../s
 import { ChatPane } from "./ChatPane";
 import { CopyDebugLinkButton } from "./CopyDebugLinkButton";
 import { ProjectSelect } from "./ProjectPicker";
+import { ResizeHandle, useResizablePane } from "./ResizeHandle";
 import { T3StatusPill, T3ThreadList } from "./T3Status";
 import { PriorityIcon, StatusIcon } from "./TaskGlyphs";
 import { TaskLinkPicker } from "./TaskLinkPicker";
@@ -350,6 +351,8 @@ export function TaskDetailDrawer({ id, initial, onClose, onNavigate, canPrev, ca
   const sideChats = useHelmStore(useShallow((state) => state.threads.filter((item) => item.taskId === id && item.kind === "side_chat")));
   const [pane, setPane] = useState<"thread" | "activity">("thread");
   const [showDescription, setShowDescription] = useState(true);
+  const sheetWidth = useResizablePane("task-sheet-width", { defaultSize: 1080, min: 640, max: 1400 });
+  const railWidth = useResizablePane("task-sheet-rail", { defaultSize: 296, min: 220, max: 480 });
   /** Bumped when the owner sends, so the transcript remounts pinned to the bottom and follows the reply. */
   const [followNonce, setFollowNonce] = useState(0);
   const actions = useRef({ onNavigate, canPrev, canNext, onClose, editing, cancelEdit });
@@ -389,7 +392,21 @@ export function TaskDetailDrawer({ id, initial, onClose, onNavigate, canPrev, ca
     <button type="button" tabIndex={-1} aria-label="Close task" data-task-sheet-scrim onClick={onClose}
       className="absolute inset-0 block size-full cursor-default bg-scrim/60 animate-fade-in" />
     <section role="region" aria-label={task?.title ?? "Task detail"}
-      className="absolute inset-y-0 right-0 flex w-[min(1080px,calc(100%-36px))] flex-col border-l border-line-2 bg-canvas text-fg shadow-pop animate-slide-in">
+      style={{ width: `min(${sheetWidth.size}px, calc(100% - 36px))` }}
+      className="absolute inset-y-0 right-0 flex flex-col border-l border-line-2 bg-canvas text-fg shadow-pop animate-slide-in">
+    <ResizeHandle
+      orientation="vertical"
+      edge="start"
+      size={sheetWidth.size}
+      min={640}
+      max={1400}
+      defaultSize={1080}
+      onResize={sheetWidth.setSize}
+      onReset={sheetWidth.reset}
+      onDraggingChange={sheetWidth.setDragging}
+      label="Resize task sheet"
+      className="absolute inset-y-0 -left-[4px] z-30"
+    />
     <header className="flex h-[52px] shrink-0 items-center gap-2 border-b border-line pr-[calc(0.75rem+var(--wc-pad,0px))] pl-5">
       <span className="text-sm text-fg-3">Board</span><ChevronRight size={13} className="text-fg-3" />
       {task && <StatusIcon status={task.status} size={13} />}
@@ -447,7 +464,19 @@ export function TaskDetailDrawer({ id, initial, onClose, onNavigate, canPrev, ca
           </div>
         </div>
 
-        <aside className="flex w-[296px] shrink-0 flex-col gap-6 overflow-y-auto border-l border-line bg-rail px-5 py-5">
+        <ResizeHandle
+          orientation="vertical"
+          edge="start"
+          size={railWidth.size}
+          min={220}
+          max={480}
+          defaultSize={296}
+          onResize={railWidth.setSize}
+          onReset={railWidth.reset}
+          onDraggingChange={railWidth.setDragging}
+          label="Resize task properties panel"
+        />
+        <aside style={{ width: railWidth.size }} className="flex shrink-0 flex-col gap-6 overflow-y-auto border-l border-line bg-rail px-5 py-5">
           <TaskProperties editor={editor} />
 
           {sideChats.length > 0 && <section className="flex flex-col">
@@ -490,6 +519,7 @@ export function TaskTopPanel({ id, initial, onCollapse, onOpenSheet, onOpenBoard
   const editor = useTaskEditor(id, initial);
   const { task, error, roles, crumbs } = editor;
   const [showActivity, setShowActivity] = useState(false);
+  const panelHeight = useResizablePane("task-top-panel", { defaultSize: 280, min: 120, max: 560 });
   const unlinking = useAction();
   const sideChat = linkedThread?.kind === "side_chat" ? linkedThread : undefined;
   // A pinned header surface over the chat: opaque, crisp bottom edge and a soft shadow cast onto the
@@ -497,7 +527,7 @@ export function TaskTopPanel({ id, initial, onCollapse, onOpenSheet, onOpenBoard
   // card dissolves instead of slicing against the chat below.
   return <section data-task-top-panel={id} aria-label={task ? `Task ${task.key}` : "Linked task"}
     className="relative z-10 shrink-0 border-b border-line-2 bg-surface shadow-dock animate-fade-in">
-    <div data-task-top-scroll className="fade-bottom max-h-[38vh] overflow-y-auto overscroll-contain">
+    <div data-task-top-scroll style={{ maxHeight: panelHeight.size }} className="fade-bottom overflow-y-auto overscroll-contain">
     {!task ? <div className="grid place-items-center px-6 py-6">{error ? <EmptyState title="Couldn’t load this task">{error}</EmptyState> : <Spinner />}</div>
       : <div className="mx-auto flex max-w-[740px] flex-col gap-4 px-6 pt-3 pb-5">
         <div className="flex items-start gap-2">
@@ -528,5 +558,18 @@ export function TaskTopPanel({ id, initial, onCollapse, onOpenSheet, onOpenBoard
         </section>
       </div>}
     </div>
+    <ResizeHandle
+      orientation="horizontal"
+      edge="end"
+      size={panelHeight.size}
+      min={120}
+      max={560}
+      defaultSize={280}
+      onResize={panelHeight.setSize}
+      onReset={panelHeight.reset}
+      onDraggingChange={panelHeight.setDragging}
+      label="Resize task panel height"
+      className="absolute inset-x-0 -bottom-[5px] z-20"
+    />
   </section>;
 }

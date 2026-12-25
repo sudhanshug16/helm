@@ -92,7 +92,7 @@ test("rows look the same closed, and an opened one loads its own values whole, o
 });
 
 test("calls merged from several messages each load from their own message", async () => {
-  const messages = [reply(1, [bash("item_1", { output: "first" })]), reply(2, [bash("item_2", { output: "second" })], ""), reply(3, [bash("item_3", { output: "third" })], "")];
+  const messages = [reply(1, [bash("item_1", { output: "first" })], ""), reply(2, [bash("item_2", { output: "second" })], ""), reply(3, [bash("item_3", { output: "third" })])];
   const { fetches } = pod(messages);
   const root = await open();
   await click(button(root, "3 tool calls"));

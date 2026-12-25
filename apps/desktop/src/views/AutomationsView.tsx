@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent, type ReactNode } from "react";
 import {
   Activity, AlertTriangle, Clock, Code2, Flag, Hand, LayoutDashboard, Play, Plus, RefreshCw, Save, Search, Server, Share2, Trash2, Webhook, X, Zap,
 } from "lucide-react";
@@ -10,6 +10,7 @@ import { useShallow } from "zustand/react/shallow";
 import { IssueReportModal } from "../components/IssueReportModal";
 import { AppSandboxFrame } from "../components/AppSandboxFrame";
 import { AlertBlock, AppUiRenderer, TelemetryStrip } from "../components/AppUiRenderer";
+import { ResizeHandle, useResizablePane } from "../components/ResizeHandle";
 import { cx, Dot, EmptyState, Modal, Pill, Spinner, Toggle, useAction } from "../components/ui";
 import { useDraft, useFormDraft } from "../lib/drafts";
 import { hubAutomationsApi, type HubAutomationsApi } from "../lib/helm-client";
@@ -78,16 +79,18 @@ export function AutomationListItem({ automation, active, onSelect }: { automatio
   </button>;
 }
 
-function AutomationList({ automations, kind, search, setSearch, selectedId, onSelect, onCreate }: {
+function AutomationList({ automations, kind, search, setSearch, selectedId, onSelect, onCreate, width }: {
   automations?: AutomationSummary[]; kind: AutomationKind; search: string; setSearch: (value: string) => void;
-  selectedId?: string; onSelect: (id: string) => void; onCreate: () => void;
+  selectedId?: string; onSelect: (id: string) => void; onCreate: () => void; width: number;
 }) {
   const noun = automationNoun(kind);
   const visible = filterAutomations(automations ?? [], kind, search);
   const hasAny = automations?.some((item) => item.manifest.kind === kind);
   const emptyHint = kind === "ui" ? "Code-backed screens over your MCP servers, drawn by Helm or in a sandboxed frame."
     : "Background jobs that run on webhooks, on a schedule, or when you start them.";
-  return <aside aria-label={noun.title} className="flex min-h-0 flex-col border-b border-line md:border-r md:border-b-0">
+  return <aside aria-label={noun.title}
+    style={{ "--pane-w": `${width}px` } as CSSProperties}
+    className="flex max-h-[220px] min-h-0 shrink-0 flex-col border-b border-line md:max-h-none md:w-[var(--pane-w)] md:border-r md:border-b-0">
     <div className="flex flex-col gap-2 border-b border-line p-3">
       <div className="flex items-center gap-1.5">
         <label className="relative min-w-0 flex-1">
@@ -542,6 +545,7 @@ export function AutomationsWorkspace({ initial, api: apiOverride, kind }: { init
   const [creating, setCreating] = useState(initial?.creating ?? false);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [loadError, setLoadError] = useState("");
+  const listPane = useResizablePane("automations-list", { defaultSize: 280, min: 200, max: 440 });
   const header = useAction();
   const renderSeq = useRef(0);
   /** Automation id whose live view already auto-rendered (so a failing render is not retried in a loop). */
@@ -712,10 +716,23 @@ export function AutomationsWorkspace({ initial, api: apiOverride, kind }: { init
     ...(render && { telemetry: render.telemetry, attach: { telemetry: true } }),
   });
 
-  return <div className="grid min-h-0 flex-1 grid-rows-[minmax(0,220px)_minmax(0,1fr)] md:grid-cols-[288px_minmax(0,1fr)] md:grid-rows-1">
+  return <div className="flex min-h-0 flex-1 flex-col md:flex-row">
     <AutomationList automations={automations} kind={kind} search={search} setSearch={setSearch} selectedId={selectedId}
-      onSelect={select} onCreate={() => setCreating(true)} />
-    <section className="min-h-0 min-w-0 overflow-y-auto" aria-label={manifest ? manifest.name : noun.title}>
+      onSelect={select} onCreate={() => setCreating(true)} width={listPane.size} />
+    <ResizeHandle
+      orientation="vertical"
+      edge="end"
+      size={listPane.size}
+      min={200}
+      max={440}
+      defaultSize={280}
+      onResize={listPane.setSize}
+      onReset={listPane.reset}
+      onDraggingChange={listPane.setDragging}
+      label={`Resize ${noun.many} list`}
+      className="hidden md:block"
+    />
+    <section className="min-h-0 min-w-0 flex-1 overflow-y-auto" aria-label={manifest ? manifest.name : noun.title}>
       {loadError && <div className="p-5"><AlertBlock tone="danger" title={`Couldn't load ${noun.many}`} message={loadError} /></div>}
       {!manifest ? !automations ? null : <EmptyState icon={kind === "headless" ? Zap : LayoutDashboard}
           title={automations.some(inScope) ? `Select ${kind === "headless" ? "an Automation" : "a scripted app"}` : `No ${noun.many} yet`}

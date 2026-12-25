@@ -1,12 +1,13 @@
 import { createContext, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
 import type { LucideIcon } from "lucide-react";
-import { AlertTriangle, AppWindow, ArrowDown, Check, ChevronDown, ChevronRight, Copy, Crosshair, ExternalLink, Eye, GitBranch, Globe, History, Quote, RotateCcw, Sparkles, Terminal, Wrench } from "lucide-react";
+import { AlertTriangle, AppWindow, ArrowDown, Check, ChevronDown, ChevronRight, Copy, Crosshair, ExternalLink, Eye, FilePenLine, FileText, GitBranch, Globe, History, ListTodo, MessageSquare, Quote, RotateCcw, Search, Sparkles, Terminal, Wrench } from "lucide-react";
 import { isTerminalRunStatus, type AgentRun, type ThreadId, type ThreadMessage, type ToolCall, toolInputLine } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { parseMessageTabContext, urlHost, type MessageTabRef } from "../lib/browser";
 import { dateTime, formatTokenCount, isMac, latestRun, runTokenUsage, shortTime } from "../lib/presentation";
 import { parsePointContext } from "../lib/point-context";
 import { parseTalkToAgentContext, type ParsedTalkContext } from "../lib/talk-context";
+import { formatToolCall, type ToolFormatKind } from "../lib/tool-format";
 import { errorText, markThreadRead, toolDetailsKey, useHelmStore, type HelmState, type StreamingMessage } from "../store/useHelmStore";
 import { MessageAttachments } from "./Attachments";
 import { MINIMAP_MIN_TURNS, TimelineMinimap } from "./TimelineMinimap";
@@ -174,6 +175,18 @@ export function isRoutineToolGroup(calls: readonly ToolCall[]): boolean {
   return calls.length > 0 && calls.every((call) => call.status === "succeeded");
 }
 
+const toolKindIcon: Record<ToolFormatKind, LucideIcon> = {
+  read: FileText,
+  edit: FilePenLine,
+  run: Terminal,
+  search: Search,
+  t3: GitBranch,
+  task: ListTodo,
+  slack: MessageSquare,
+  browser: Globe,
+  generic: Wrench,
+};
+
 export function ToolCallRow({ call, source, defaultOpen = false, live = false, count = 1 }: {
   call: ToolCall; source?: ToolCallSource; defaultOpen?: boolean; live?: boolean; count?: number;
 }) {
@@ -181,7 +194,8 @@ export function ToolCallRow({ call, source, defaultOpen = false, live = false, c
   const { whole, error: loadError, retry } = useWholeCall(call, source, open);
   const online = useHelmStore((state) => state.streamOnline);
   useResized(open, open && !!whole, loadError);
-  const preview = call.inputLine ?? toolInputLine(call.input);
+  const formatted = useMemo(() => formatToolCall(call), [call]);
+  const Icon = toolKindIcon[formatted.kind];
   const activeRunning = live && call.status === "running";
   return <div className="flex min-w-0 max-w-full flex-col" data-tool-call={call.status} {...(live && { "data-live-tool-call": call.id })}>
     <button type="button" onClick={() => setOpen((value) => !value)} aria-expanded={open}
@@ -191,15 +205,16 @@ export function ToolCallRow({ call, source, defaultOpen = false, live = false, c
         activeRunning ? "border border-info/20 bg-info-soft/50 hover:bg-info-soft/70" : "hover:bg-hover",
       )}>
       <ToolStatusMark status={call.status} />
-      <span className="shrink-0 font-mono text-[11.5px] text-fg-2 group-hover/tool:text-fg">{call.tool}</span>
+      <Icon size={12} strokeWidth={1.8} className="shrink-0 text-fg-3 group-hover/tool:text-fg-2" />
+      <span className="shrink-0 text-xs font-medium text-fg-2 group-hover/tool:text-fg">{formatted.verb}</span>
       {count > 1 && <span data-tool-repeat={count} className="shrink-0 rounded bg-hover px-1 font-mono text-[10px] font-medium text-fg-3 tnum">×{count}</span>}
-      <span className="min-w-0 flex-1 truncate font-mono text-2xs text-fg-3">{preview}</span>
-      {live && <ToolElapsed call={call} />}
+      <span className="min-w-0 flex-1 truncate font-mono text-2xs text-fg-3">{formatted.detail}</span>
+      <ToolElapsed call={call} />
       {call.status !== "succeeded" && <Pill tone={toolStatusTone[call.status]} className="h-[18px] px-1.5">{toolStatusLabel[call.status]}</Pill>}
       <ChevronRight size={11} className={cx("shrink-0 text-fg-3 transition-transform duration-150", open && "rotate-90")} />
     </button>
     {open && <div className="mt-1 mb-1.5 ml-2 flex min-w-0 flex-col gap-2.5 rounded-lg border border-line bg-code p-3 font-mono text-2xs leading-[1.55] animate-fade-in">
-      <p className="font-sans text-2xs text-fg-3">{toolStatusLabel[call.status]}{call.startedAt ? ` · ${dateTime(call.startedAt)}` : ""}</p>
+      <p className="font-sans text-2xs text-fg-3">{call.tool} · {toolStatusLabel[call.status]}{call.startedAt ? ` · ${dateTime(call.startedAt)}` : ""}</p>
       {!whole && (loadError
         ? <div role="alert" data-tool-details="failed" className="flex items-center gap-2 font-sans text-fg-2 select-none">
           <span className="min-w-0 flex-1">{online ? `Could not load the details. ${loadError}` : "Not connected. The details load when the pod is back."}</span>
@@ -216,8 +231,8 @@ export function ToolCallRow({ call, source, defaultOpen = false, live = false, c
 }
 
 /**
- * Tool activity as one calm, collapsed-by-default disclosure chip so transcripts stay focused on
- * conversation. Expanding lists each call; clicking a call reveals its input/output inspector.
+ * Tool activity as one quiet, borderless collapsed-by-default disclosure row so transcripts stay
+ * focused on conversation. Expanding lists each call; clicking a call reveals its raw inspector.
  */
 export function ToolCallsGroup({ calls, sources, between = false, flush = false, compact = false, defaultExpanded = false, anchorIds }: {
   calls: readonly ToolCall[];
@@ -233,6 +248,17 @@ export function ToolCallsGroup({ calls, sources, between = false, flush = false,
 }) {
   const [expanded, setExpanded] = useState(defaultExpanded);
   useResized(expanded);
+  const verbSummary = useMemo(() => {
+    const seen: string[] = [];
+    for (const call of calls) {
+      const verb = formatToolCall(call).verb;
+      if (verb && !seen.includes(verb)) {
+        seen.push(verb);
+        if (seen.length === 2) break;
+      }
+    }
+    return seen.join(", ");
+  }, [calls]);
   if (!calls.length) return null;
   const running = calls.some((call) => call.status === "running");
   const failed = calls.some((call) => call.status === "failed");
@@ -241,16 +267,17 @@ export function ToolCallsGroup({ calls, sources, between = false, flush = false,
   return <div data-tool-calls-group={calls.length}
     className={cx("flex min-w-0 max-w-full flex-col", between ? (compact ? "-mt-1" : "-mt-1.5") : !flush && "mt-2")}>
     {anchorIds?.map((id) => <span key={id} id={id} aria-hidden className="sr-only" />)}
-    <button type="button" onClick={() => setExpanded((value) => !value)} aria-expanded={expanded}
-      className={cx("inline-flex h-7 max-w-full items-center gap-2 self-start rounded-lg border bg-field pr-2 pl-2.5 text-left text-xs text-fg-2 transition-colors",
-        "hover:border-line-2 hover:bg-hover hover:text-fg focus-visible:border-line-2",
-        expanded ? "border-line-2" : "border-line")}>
+    <button type="button" onClick={() => setExpanded((value) => !value)} aria-expanded={expanded} aria-label={summary}
+      className="inline-flex h-6 max-w-full items-center gap-1.5 self-start px-0 text-left text-xs text-fg-3 transition-colors hover:text-fg-2 focus-visible:text-fg">
+      <ChevronRight size={11} className={cx("shrink-0 text-fg-3 transition-transform duration-150", expanded && "rotate-90")} />
       {running ? <Spinner size={11} className="shrink-0 text-info" />
-        : <Wrench size={11} strokeWidth={2} className={cx("shrink-0", failed ? "text-bad" : blocked ? "text-warn" : "text-fg-3")} />}
-      <span className="truncate">{summary}</span>
-      <ChevronRight size={12} className={cx("shrink-0 text-fg-3 transition-transform duration-150", expanded && "rotate-90")} />
+        : failed ? <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-bad" />
+        : blocked ? <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-warn" />
+        : null}
+      <span className={cx("shrink-0", failed ? "text-bad" : blocked ? "text-warn" : undefined)}>{summary}</span>
+      {!expanded && verbSummary && <span className="min-w-0 truncate text-fg-3/70">· {verbSummary}</span>}
     </button>
-    {expanded && <div className="mt-1.5 ml-3 flex min-w-0 max-w-full flex-col gap-px border-l border-line pl-2 animate-fade-in">
+    {expanded && <div className="mt-1 ml-1.5 flex min-w-0 max-w-full flex-col gap-px border-l border-line pl-2.5 animate-fade-in">
       {calls.map((call, index) => <ToolCallRow key={call.id} call={call} source={sources?.[index]} defaultOpen={calls.length === 1} />)}
     </div>}
   </div>;
@@ -261,9 +288,9 @@ export type TranscriptItem =
   | { kind: "tools"; key: string; anchorIds: string[]; calls: ToolCall[]; sources: ToolCallSource[] };
 
 /**
- * Split a sorted message list into conversational messages and grouped tool-call links between them.
- * Consecutive tool-only messages (and a message's own tool calls followed by tool-only turns) merge
- * into one quiet collapsed link so tool traffic never breaks up the conversation.
+ * Split a sorted message list into conversational messages and grouped tool-call rows placed
+ * chronologically BEFORE the response they produced. Consecutive tool-only messages merge cleanly
+ * with the following message's pre-response tools so tool traffic never breaks up the conversation.
  */
 export function groupTranscriptItems(messages: readonly ThreadMessage[]): TranscriptItem[] {
   const out: TranscriptItem[] = [];
@@ -286,8 +313,8 @@ export function groupTranscriptItems(messages: readonly ThreadMessage[]): Transc
       pushTools(message.id, message, message.id);
       continue;
     }
-    out.push({ kind: "message", message });
     if (message.toolCalls.length > 0) pushTools(`${message.id}:tools`, message);
+    out.push({ kind: "message", message });
   }
   return out;
 }
@@ -410,9 +437,9 @@ export function T3CodeEventRow({ message, focused = false, defaultExpanded = fal
 }
 
 
-/** Quiet per-message actions (Copy, Branch, time). Always laid out so revealing them on hover never shifts the transcript. */
-export function MessageActions({ copyText, createdAt, onFork, forking = false, align = "start", className }: {
-  copyText: string; createdAt: string; onFork?: () => void; forking?: boolean; align?: "start" | "end"; className?: string;
+/** Quiet per-message actions (Copy, Branch, time, optional trailing token usage). Always laid out so revealing them on hover never shifts the transcript. */
+export function MessageActions({ copyText, createdAt, onFork, forking = false, align = "start", className, trailing }: {
+  copyText: string; createdAt: string; onFork?: () => void; forking?: boolean; align?: "start" | "end"; className?: string; trailing?: ReactNode;
 }) {
   const { copied, copy } = useCopy();
   const time = <time className="px-1 text-2xs text-fg-3 tnum" dateTime={createdAt} title={dateTime(createdAt)}>{shortTime(createdAt)}</time>;
@@ -427,6 +454,7 @@ export function MessageActions({ copyText, createdAt, onFork, forking = false, a
     {onFork && <button type="button" className={actionButton} title="Branch a side chat from here" aria-label="Branch from this message"
       disabled={forking} onClick={onFork}>{forking ? <Spinner size={11} /> : <GitBranch size={12} />}</button>}
     {align === "start" && time}
+    {trailing}
   </div>;
 }
 
@@ -514,13 +542,10 @@ export const MessageRow = memo(function MessageRow({ message, fallbackSlug, focu
   return <article id={message.id} data-message-role={message.authorType} data-message-author={isAgent ? undefined : authorName}
     className={cx("group/msg flex min-w-0 flex-col", focused && "-mx-3 rounded-xl bg-info-soft px-3 py-2")}>
     {!continued && <AuthorLine slug={slug} name={authorName} system={message.authorType === "system"} />}
-    {(body.trim() || !attachments) && <Markdown content={body} className="markdown-chat" cached />}
     {toolCalls}
+    {(body.trim() || !attachments) && <Markdown content={body} className="markdown-chat" cached />}
     {attachments}
-    <div className="mt-1 flex h-6 items-center">
-      <MessageActions copyText={message.content} createdAt={message.createdAt} onFork={fork} forking={action.busy} />
-      {usage}
-    </div>
+    <MessageActions className="mt-1" copyText={message.content} createdAt={message.createdAt} onFork={fork} forking={action.busy} trailing={usage} />
   </article>;
 });
 

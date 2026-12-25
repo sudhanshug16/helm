@@ -339,6 +339,7 @@ describe("views", () => {
     const [a, b] = [chat("Alpha"), chat("Beta")];
     useHelmStore.setState({ roles: [role], threads: [a, b], threadId: a.id, section: "agents", ...fakeCall() });
     let view = await dom.mount(<AgentsView />);
+    await click(view.container.querySelector<HTMLElement>("[data-all-chats-trigger]")!);
     await type(field(view.container, "Search chats and messages"), "a");
     await type(field(view.container, "Message Helm…"), "to Alpha");
     await act(async () => useHelmStore.getState().openThread(b.id));
@@ -346,6 +347,7 @@ describe("views", () => {
     await type(field(view.container, "Message Helm…"), "to Beta");
     await view.unmount();
     view = await dom.mount(<AgentsView />);
+    await click(view.container.querySelector<HTMLElement>("[data-all-chats-trigger]")!);
     expect(field(view.container, "Search chats and messages").value).toBe("a");
     expect(field(view.container, "Message Helm…").value).toBe("to Beta");
     await act(async () => useHelmStore.getState().openThread(a.id));

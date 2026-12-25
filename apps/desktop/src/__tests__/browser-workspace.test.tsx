@@ -313,13 +313,13 @@ describe("Board header projects", () => {
 });
 
 describe("BrowserView", () => {
-  test("Browser chrome: no top tab strip (tabs live in the sidebar), address bar and takeover", () => {
+  test("Browser chrome: top horizontal tab strip, address bar and takeover", () => {
     renderState({
       mode: "live", section: "browser", activeBrowserTabId: 3,
       browserTabs: [tab({ tabId: 3, title: "Docs" }), tab({ tabId: 5, title: "Pinned mail", pinned: true }), tab({ tabId: 8, title: "Slack", appId: "app_slack" })],
     });
     const html = renderToStaticMarkup(<BrowserView />);
-    expect(html).not.toContain('role="tablist"');
+    expect(html).toContain('role="tablist"');
     expect(html).toContain('<header data-drag-region="true" data-browser-chrome="true"');
     expect(html).toContain('aria-label="Address"');
     expect(html).toContain("Take over");

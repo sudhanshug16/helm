@@ -4,6 +4,7 @@ import { isTerminalRunStatus, type PodBrowserTab, type Thread, type WebApp } fro
 import { useShallow } from "zustand/react/shallow";
 import { helmWaiting, isWaiting, threadWaiting, waitingLabel } from "../lib/attention";
 import { chatLabel, earliestOwnerMessage, sidebarRecentChats } from "../lib/chat-list";
+import { selectSidebarBrowserTabs } from "../lib/open-chat-tabs";
 import { currentTab, focusAddressBar, sortTabs, urlHost } from "../lib/browser";
 import { navScopeDisplay, shortcutBadge, shortcutKeycap, stepUpLabel } from "../lib/nav-scope";
 import { modKey } from "../lib/presentation";
@@ -209,7 +210,7 @@ const SECTION_META = {
 export function PrimaryNav({ boardWaiting }: { boardWaiting: boolean }) {
   const {
     section, webApps, browserTabs, browserTabCount, activeAppId, activeAppTabs, appUnread, appBadges, poppedOutApps, sidebarOrder, hasNative,
-    activeBrowserId, browserTabMeta, scopeDisplay, modHeld,
+    activeBrowserId, browserTabMeta, browserTabLastUsed, scopeDisplay, modHeld,
     navigate, openWebApp, newWebAppTab, revertWebAppTab, closeBrowserTab, navigateBrowserTab,
     upsertWebApp, openWebAppModal, setSidebarOrder, notify,
     openBrowser, openBrowserTab, updateBrowserTab, toggleTabMute,
@@ -227,6 +228,7 @@ export function PrimaryNav({ boardWaiting }: { boardWaiting: boolean }) {
     hasNative: canPopOut(state),
     activeBrowserId: state.section === "browser" ? currentTab(state)?.tabId : undefined,
     browserTabMeta: state.browserTabMeta,
+    browserTabLastUsed: state.browserTabLastUsed,
     scopeDisplay: navScopeDisplay(state),
     modHeld: state.navModHeld,
     navigate: state.navigate,
@@ -262,6 +264,7 @@ export function PrimaryNav({ boardWaiting }: { boardWaiting: boolean }) {
   const globalBadges = modHeld && !itemLocked;
   const itemBadges = modHeld && itemLocked;
   const browserTabsOrdered = sortTabs(browserTabs.filter((tab) => !tab.appId));
+  const sidebarBrowser = selectSidebarBrowserTabs(browserTabs, activeBrowserId, browserTabLastUsed);
   const newBrowserTab = () => void openBrowserTab({ activate: true }).then((opened) => {
     useHelmStore.getState().openBrowser(opened.tabId);
     requestAnimationFrame(() => focusAddressBar());
@@ -329,15 +332,24 @@ export function PrimaryNav({ boardWaiting }: { boardWaiting: boolean }) {
             </button>
             <PopoutMenuItem popoutKey={browserKey} onPicked={closeMenu} />
           </SidebarMenu>}
-          {browserTabsOrdered.length > 0 && <div role="group" aria-label="Browser tabs" data-browser-tabs
+          {sidebarBrowser.items.length > 0 && <div role="group" aria-label="Browser tabs" data-browser-tabs
             className="mt-0.5 mb-1 ml-[15px] flex flex-col gap-px border-l border-line pl-2">
-            {browserTabsOrdered.map((tab, tabIndex) => <BrowserTabRow key={tab.tabId} tab={tab} active={tab.tabId === activeBrowserId}
-              badgeIndex={itemBadges && locked ? tabIndex : undefined} audible={!!browserTabMeta[tab.tabId]?.audible} muted={!!browserTabMeta[tab.tabId]?.muted}
-              sleeping={!!browserTabMeta[tab.tabId]?.sleeping}
-              onSelect={() => selectBrowserTab(tab.tabId)}
-              onClose={() => void closeBrowserTab(tab.tabId).catch(fail)}
-              onToggleMute={() => void toggleTabMute(tab.tabId).catch(fail)}
-              onContext={(point, anchor) => browserMenu.open(tab, point, anchor)} />)}
+            {sidebarBrowser.items.map((tab) => {
+              const canonicalIndex = browserTabsOrdered.findIndex((item) => item.tabId === tab.tabId);
+              return <BrowserTabRow key={tab.tabId} tab={tab} active={tab.tabId === activeBrowserId}
+                badgeIndex={itemBadges && locked && canonicalIndex >= 0 ? canonicalIndex : undefined}
+                audible={!!browserTabMeta[tab.tabId]?.audible} muted={!!browserTabMeta[tab.tabId]?.muted}
+                sleeping={!!browserTabMeta[tab.tabId]?.sleeping}
+                onSelect={() => selectBrowserTab(tab.tabId)}
+                onClose={() => void closeBrowserTab(tab.tabId).catch(fail)}
+                onToggleMute={() => void toggleTabMute(tab.tabId).catch(fail)}
+                onContext={(point, anchor) => browserMenu.open(tab, point, anchor)} />;
+            })}
+            {sidebarBrowser.overflow > 0 && <button type="button" data-sidebar-browser-more onClick={() => openBrowser()}
+              title="Show all open tabs in Browser tab bar"
+              className="flex h-[22px] w-full items-center rounded-md pl-[26px] text-left text-2xs text-fg-3 transition-colors hover:bg-hover hover:text-fg-2">
+              +{sidebarBrowser.overflow} more in tab bar
+            </button>}
           </div>}
         </div>;
       }
@@ -617,12 +629,12 @@ export function SidebarChatRow({ thread, title, active, live, waiting, t3Live = 
 
 /** Chat and a light project lens on the existing board. */
 export function AgentsNav(_props: { onCreate?: () => void } = {}) {
-  const { primaryCount, modHeld, scopeDisplay, section, threadId, threads, runs, messages, projects, tasks, activeProjectId,
-    openChat, openThread, openChatList, bulkUpdateThreads, notify, navigate, setActiveProject, openProjectModal, secretRequests, hasNative, t3Watches } = useHelmStore(useShallow((s) => ({
+  const { primaryCount, modHeld, scopeDisplay, section, threadId, chatDraft, threads, runs, messages, projects, tasks, activeProjectId,
+    openChat, openThread, startNewChat, openChatList, bulkUpdateThreads, notify, navigate, setActiveProject, openProjectModal, secretRequests, hasNative, t3Watches } = useHelmStore(useShallow((s) => ({
     primaryCount: resolveSidebarItems(s.webApps, s.sidebarOrder).length,
-    modHeld: s.navModHeld, scopeDisplay: navScopeDisplay(s), section: s.section, threadId: s.threadId,
+    modHeld: s.navModHeld, scopeDisplay: navScopeDisplay(s), section: s.section, threadId: s.threadId, chatDraft: s.chatDraft,
     threads: s.threads, runs: s.runs, messages: s.messages, projects: s.projects, tasks: s.tasks, activeProjectId: s.activeProjectId,
-    openChat: s.openChat, openThread: s.openThread, openChatList: s.openChatList, bulkUpdateThreads: s.bulkUpdateThreads, notify: s.notify,
+    openChat: s.openChat, openThread: s.openThread, startNewChat: s.startNewChat, openChatList: s.openChatList, bulkUpdateThreads: s.bulkUpdateThreads, notify: s.notify,
     navigate: s.navigate, setActiveProject: s.setActiveProject, openProjectModal: s.openProjectModal,
     secretRequests: s.secretRequests, hasNative: canPopOut(s), t3Watches: s.t3Watches,
   })));
@@ -633,15 +645,15 @@ export function AgentsNav(_props: { onCreate?: () => void } = {}) {
   const chatKey = popoutKeyForSection("agents");
   const pending = { secretRequests };
   const waiting = [helmWaiting(pending)].filter(isWaiting);
-  // Unread chats, the same set the Chats rail's `Unread` tab lists (plus main threads, which `Chat` itself opens).
+  // Unread chats, the same set the All chats popover's `Unread` tab lists (plus main threads, which `Chat` itself opens).
   const recent = sidebarRecentChats(threads);
   const count = recent.totalUnread;
   const live = new Set(runs.filter((run) => !isTerminalRunStatus(run.status)).map((run) => run.threadId));
   const t3Live = liveT3ThreadIds({ t3Watches });
   const t3Waiting = waitingT3ThreadIds({ t3Watches });
   const fail = (error: unknown) => notify(errorText(error));
-  // Like the Browser group: an open nested chat carries the highlight; otherwise (main thread) the `Chat` row does.
-  const chatOpen = section === "agents" && recent.items.some((thread) => thread.id === threadId);
+  // Like the Browser group: an open nested chat carries the highlight; otherwise (main thread / draft) the `Chat` row does.
+  const chatOpen = section === "agents" && !chatDraft && recent.items.some((thread) => thread.id === threadId);
   const headerActive = section === "agents" && !chatOpen;
   // ⌘1–9 locked onto Chat (like a multi-tab Web App): ⌘1 = main thread, ⌘2… = the nested recent chats.
   const locked = scopeDisplay === "item" && section === "agents";
@@ -651,23 +663,31 @@ export function AgentsNav(_props: { onCreate?: () => void } = {}) {
   return <nav aria-label="Chat and projects" className="flex flex-col gap-px px-1.5">
     <div data-sidebar-key="section:agents" data-scope-locked={locked || undefined} className={cx("flex flex-col gap-px rounded-md", locked && scopeGroupRing)}>
       <div className="group relative flex items-center rounded-md"
-        onContextMenu={(event) => { if (!hasNative) return; event.preventDefault(); setChatMenu(anchorOf(event.currentTarget)); }}>
+        onContextMenu={(event) => { event.preventDefault(); setChatMenu(anchorOf(event.currentTarget)); }}>
         <button type="button" title={`Chat${shortcut}${locked ? `\n${stepUpHint}` : ""}${hasNative ? "\nRight-click for options" : ""}`} data-waiting={waiting.length > 0 || undefined} aria-current={headerActive ? "page" : undefined}
           onClick={() => openChat()}
-          className={cx(row, hasNative && !modHeld && "group-hover:pr-7", headerActive ? "bg-active text-fg" : section === "agents" ? "text-fg hover:bg-hover" : "text-fg-2 hover:bg-hover hover:text-fg")}>
+          className={cx(row, !modHeld && (hasNative ? "group-hover:pr-12" : "group-hover:pr-7"), headerActive ? "bg-active text-fg" : section === "agents" ? "text-fg hover:bg-hover" : "text-fg-2 hover:bg-hover hover:text-fg")}>
           <MessageSquare size={15} strokeWidth={section === "agents" ? 2 : 1.75} className={cx("shrink-0", section === "agents" ? "text-fg" : "text-fg-3 group-hover:text-fg-2")} />
           <span className="min-w-0 flex-1 truncate text-left">Chat</span>
           <PoppedOutMark popoutKey={chatKey} />
-          {waiting.length > 0 && <span className="size-1.5 shrink-0 rounded-full bg-warn" aria-label={waiting.map(waitingLabel).join(", ")} title={waiting.map(waitingLabel).join(", ")} />}
+          {waiting.length > 0 && <span className="size-1.5 shrink-0 rounded-full bg-warn transition-opacity group-hover:opacity-0 group-focus-within:opacity-0" aria-label={waiting.map(waitingLabel).join(", ")} title={waiting.map(waitingLabel).join(", ")} />}
           {itemBadges ? <ScopeBadge index={0} />
             : globalBadges ? <ScopeBadge index={primaryCount} />
-            : count > 0 && <span className="tnum shrink-0 rounded-[5px] bg-info-soft px-1 text-2xs font-semibold text-info" aria-label={`${count} unread ${count === 1 ? "chat" : "chats"}`}>{count}</span>}
+            : count > 0 && <span className="tnum shrink-0 rounded-[5px] bg-info-soft px-1 text-2xs font-semibold text-info transition-opacity group-hover:opacity-0 group-focus-within:opacity-0" aria-label={`${count} unread ${count === 1 ? "chat" : "chats"}`}>{count}</span>}
         </button>
         <div className="absolute right-1.5 flex items-center gap-0.5">
           <SidebarPopoutButton popoutKey={chatKey} label="Chat" />
+          <button type="button" data-sidebar-new-chat
+            className={cx("icon-btn size-5", hoverAction(modHeld, "group"))}
+            title={`New chat  ${modKey}T`} aria-label="New chat" onClick={() => startNewChat()}>
+            <Plus size={11} />
+          </button>
         </div>
       </div>
       {chatMenu && <SidebarMenu ref={chatMenuRef} anchor={chatMenu} label="Chat options">
+        <button type="button" role="menuitem" className={menuItem} onClick={() => { closeChatMenu(); startNewChat(); }}>
+          <Plus size={12} /> New chat
+        </button>
         <PopoutMenuItem popoutKey={chatKey} onPicked={closeChatMenu} />
       </SidebarMenu>}
       {recent.items.length > 0 && <div role="group" aria-label="Recent chats" data-sidebar-chats

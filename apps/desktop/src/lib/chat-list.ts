@@ -50,7 +50,7 @@ export function draftChatTitle(content: string, max = 60, attachments: readonly 
 }
 
 /** Most chats nested under `Chat` in the left sidebar. */
-export const SIDEBAR_CHAT_LIMIT = 5;
+export const SIDEBAR_CHAT_LIMIT = 4;
 
 export interface SidebarRecentChats {
   /** At most `SIDEBAR_CHAT_LIMIT` chats: unread first (newest first), then the most recent read ones. */
