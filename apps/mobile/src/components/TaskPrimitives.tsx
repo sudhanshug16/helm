@@ -110,6 +110,12 @@ export function useInlineDictation(onText: (text: string) => void) {
     setOwns(true);
     if (!(await controller.startRecording("dictate")) && controller.getSnapshot().phase !== "error") setOwns(false);
   }, [controller, recording]);
+  const retry = useCallback(async () => {
+    const result = await controller.retryLast();
+    if (!result.ok) return;
+    setOwns(false);
+    latest.current(result.text);
+  }, [controller]);
   const cancel = useCallback(() => {
     setOwns(false);
     void controller.cancelRecording();
@@ -120,7 +126,7 @@ export function useInlineDictation(onText: (text: string) => void) {
   }, [controller]);
   return {
     recording, working, error, level: dictation.level, durationMs: dictation.durationMs,
-    otherBusy: !owns && controller.busy, toggle, cancel, dismiss,
+    otherBusy: !owns && controller.busy, retryable: owns && dictation.retryable, toggle, retry, cancel, dismiss,
   };
 }
 
@@ -161,6 +167,15 @@ export function DictationStrip({ state }: { state: ReturnType<typeof useInlineDi
       </View>
     );
   }
-  if (state.error) return <Banner tone="red" title="Dictation failed" body={state.error} onDismiss={state.dismiss} />;
+  if (state.error) {
+    return (
+      <Banner
+        tone="red" title="Dictation failed" body={state.error} onDismiss={state.dismiss}
+        action={state.retryable ? (
+          <View style={{ flexDirection: "row" }}><Button label="Retry" size="sm" tone="danger" onPress={() => void state.retry()} /></View>
+        ) : undefined}
+      />
+    );
+  }
   return null;
 }
