@@ -36,7 +36,7 @@ export default function Board() {
   const router = useRouter();
   const c = useThemeColors();
   const s = useUi();
-  const { pod, connection, queued, refresh } = useHelm("task project");
+  const { pod, pods, connection, queued, refresh } = useHelm("task project");
   const live = connection.state === "online";
   const paired = connection.state !== "unpaired";
   const [segment, setSegment] = useState<Segment>("active");
@@ -89,6 +89,8 @@ export default function Board() {
     const count = segmentCount(value);
     return { value, label: count ? `${SEGMENT_LABEL[value]} ${count}` : SEGMENT_LABEL[value] };
   });
+  const waitingFor = (entry: (typeof queued)[number]) => entry.state === "queued" && entry.podUrl !== connection.url
+    ? ` — waiting for ${pods.find((saved) => saved.url === entry.podUrl)?.name ?? entry.podUrl}` : "";
   const failedQueued = queued.filter((entry) => entry.state === "failed").length;
 
   async function onRefresh() {
@@ -197,7 +199,7 @@ export default function Board() {
         <Banner
           tone={failedQueued ? "red" : "gold"}
           title={`${queued.length} task${queued.length === 1 ? "" : "s"} in the offline queue`}
-          body={queued.map((entry) => `${entry.state === "failed" ? "✕" : entry.state === "sending" ? "↑" : "•"} ${entry.title}${entry.error ? ` — ${entry.error}` : ""}`).join("\n")}
+          body={queued.map((entry) => `${entry.state === "failed" ? "✕" : entry.state === "sending" ? "↑" : "•"} ${entry.title}${entry.error ? ` — ${entry.error}` : waitingFor(entry)}`).join("\n")}
           action={failedQueued ? (
             <View style={s.actions}>
               <Button label="Retry failed" size="sm" tone="danger" onPress={() => pod.retryFailedQueued()} />

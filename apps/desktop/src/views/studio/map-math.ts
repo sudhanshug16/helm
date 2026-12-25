@@ -22,7 +22,6 @@ export interface ProjectedPoint {
 export interface OsmTileSpec {
   key: string;
   tileId: string;
-  z: number;
   x: number;
   y: number;
   left: number;
@@ -33,8 +32,6 @@ export interface OsmTileSpec {
 
 export interface DirectionsLink {
   url: string;
-  travelMode: StudioTravelMode;
-  waypointCount: number;
   omittedWaypoints: number;
   transitOmittedWaypoints: boolean;
 }
@@ -191,12 +188,11 @@ export function fitViewport(
   width: number,
   height: number,
   options?: {
-    padding?: number;
     fallbackCenter?: { lat: number; lng: number };
     fallbackZoom?: number;
   },
 ): MapViewport {
-  const padding = options?.padding ?? 48;
+  const padding = 48;
   const fallbackCenter = options?.fallbackCenter;
   const fallbackZoom = options?.fallbackZoom;
 
@@ -312,7 +308,6 @@ function tilesAtZoom(viewport: MapViewport, width: number, height: number, tileZ
       tiles.push({
         key: `${tileZoom}/${tx}/${ty}`,
         tileId: `${tileZoom}/${wrappedX}/${ty}`,
-        z: tileZoom,
         x: wrappedX,
         y: ty,
         left,
@@ -383,7 +378,6 @@ export function buildGoogleMapsDirectionsUrl(
   const coord = (p: Pick<StudioMapPin, "lat" | "lng">) =>
     `${formatCoordNumber(p.lat)},${formatCoordNumber(p.lng)}`;
 
-  let waypointCount = 0;
   let omittedWaypoints = 0;
   let transitOmittedWaypoints = false;
 
@@ -405,7 +399,6 @@ export function buildGoogleMapsDirectionsUrl(
       omittedWaypoints = middle.length;
     } else {
       const kept = middle.slice(0, MAX_GOOGLE_WAYPOINTS);
-      waypointCount = kept.length;
       omittedWaypoints = Math.max(0, middle.length - MAX_GOOGLE_WAYPOINTS);
         url.searchParams.set("waypoints", kept.map(coord).join("|"));
     }
@@ -414,8 +407,6 @@ export function buildGoogleMapsDirectionsUrl(
   url.searchParams.set("travelmode", mode);
   return {
     url: url.href,
-    travelMode: mode,
-    waypointCount,
     omittedWaypoints,
     transitOmittedWaypoints,
   };

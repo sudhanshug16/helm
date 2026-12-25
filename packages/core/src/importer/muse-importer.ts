@@ -1,6 +1,6 @@
 import { lstatSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { slugifySkillName, type AgentId, type MemoryFactType, type MemoryScope, type MuseBundleFile, type MuseImportSummary } from "@helm/protocol";
+import { slugifySkillName, type MemoryFactType, type MemoryScope, type MuseBundleFile, type MuseImportSummary } from "@helm/protocol";
 import type { HelmCore } from "../core";
 import { sha256Hex } from "../util/canonical";
 import { HelmError } from "../util/errors";
@@ -25,7 +25,7 @@ export const MUSE_SOURCE = "muse";
 
 /** Largest document read (bigger files are reported as warnings). */
 const MAX_DOC_BYTES = 2 * 1024 * 1024;
-/** Working blocks are pinned into agent context: keep them small. */
+/** Working blocks stay short; the full text is kept in the memory episode. */
 const MAX_BLOCK_CHARS = 6000;
 const MAX_FACTS_PER_DOC = 500;
 const MAX_FACT_CHARS = 500;
@@ -215,8 +215,8 @@ function factsFor(doc: ParsedDoc, ctx: { path: string; subject: string; mode: Fa
     }
     const rule = RULE_WORDS.test(text);
     const pref = !rule && PREFERENCE_WORDS.test(text);
-    const kv = !rule && !/https?:\/\/\S*$/.test(text.split(":")[0] ?? "") ? KV.exec(text) : null;
-    if (kv && !/\s{2,}/.test(kv[1]!) && kv[1]!.split(" ").length <= 5) {
+    const kv = rule ? null : KV.exec(text);
+    if (kv && kv[1]!.split(" ").length <= 5) {
       const key = slug(kv[1]!);
       const predicate = isNote || ctx.mode === "profile" || !sectionSlug ? key : `${sectionSlug}.${key}`;
       specs.push({
@@ -603,7 +603,7 @@ function importSkill(core: HelmCore, path: string, content: string, summary: Mus
     return true;
   }
   core.skills.upsert({ slug, title, description, body });
-  summary.skillsUpserted = (summary.skillsUpserted ?? 0) + 1;
+  summary.skillsUpserted++;
   return true;
 }
 

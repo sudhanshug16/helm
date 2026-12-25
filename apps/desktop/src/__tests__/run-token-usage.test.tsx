@@ -1,24 +1,13 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { nowIso, type AgentRun, type MessageId, type RunId, type ThreadId, type ThreadMessage, type ToolCall } from "@helm/protocol";
 import { RunUsage, ThreadMessages } from "../components/ThreadMessages";
 import { formatTokenCount, runTokenUsage } from "../lib/presentation";
-import { useHelmStore, type HelmState } from "../store/useHelmStore";
+import { storeHarness } from "./helpers/store";
 
 const threadId = "thr_01TOKENTHREAD0000000000000" as ThreadId;
 const runId = "run_01TOKENRUN000000000000000" as RunId;
-const serverState = useHelmStore.getInitialState();
-const initialState: HelmState = { ...serverState };
-
-afterEach(() => {
-  Object.assign(serverState, initialState);
-  useHelmStore.setState(initialState, true);
-});
-
-function renderState(patch: Partial<HelmState>) {
-  Object.assign(serverState, patch);
-  useHelmStore.setState(patch);
-}
+const { renderState } = storeHarness();
 
 const call = (id: string): ToolCall => ({ id, tool: "helm_browser_tabs", input: {}, status: "succeeded", startedAt: nowIso(), finishedAt: nowIso() });
 

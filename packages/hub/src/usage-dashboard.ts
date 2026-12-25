@@ -10,9 +10,8 @@
  * Written with `String.raw`: keep it ASCII-only (use `\uXXXX` escapes inside JS strings), and
  * never use backticks or dollar-brace sequences.
  *
- * Chart colors are the dataviz reference palette's dark steps, validated as an adjacent stack on
- * the panel surface (#13161b): cache read = aqua, cache write = amber, uncached input = blue,
- * output = magenta. Errors use the reserved "critical" status red and are always labelled.
+ * COLORS were picked to stay distinct as an adjacent stack in SERIES order on the panel surface
+ * (#13161b); recheck that when changing either. Errors use a reserved red and are always labelled.
  * The cache-hit rate gets its own aligned strip under the token bars (no dual y-axis).
  */
 

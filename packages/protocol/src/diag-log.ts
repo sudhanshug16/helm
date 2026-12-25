@@ -32,9 +32,6 @@ export type DiagLogEntry = z.infer<typeof DiagLogEntry>;
 
 /** One file's cap; each runtime keeps the current file plus one `.prev` file. */
 export const DIAG_LOG_MAX_BYTES = 5 * 1024 * 1024;
-export const DIAG_LOG_FILES = 2;
-/** Hard on-disk cap per runtime (current + `.prev`). */
-export const DIAG_LOG_TOTAL_CAP_BYTES = DIAG_LOG_MAX_BYTES * DIAG_LOG_FILES;
 /** Human copy shown in Settings. */
 export const DIAG_LOG_CAP_NOTE = "Local rotating logs · capped at 10 MB · tokens, prompts & transcripts redacted";
 
@@ -77,6 +74,8 @@ const TEXT_RULES: [RegExp, string | ((match: string, ...groups: string[]) => str
   [/\bxox[a-z]-[A-Za-z0-9-]+/g, REDACTED],
   [/\bxapp-[A-Za-z0-9-]+/g, REDACTED],
   [/\bhelm_[A-Za-z0-9_-]{8,}/g, (m) => (isHelmSecret(m) ? REDACTED : m)],
+  // Helm Hub user / admin keys and Groq keys. Checked in a callback, not a lookahead, so matching stays linear.
+  [/\b(?:hka?|gsk)_[A-Za-z0-9_-]{8,}/g, (m) => (looksRandom(m.slice(m.indexOf("_") + 1)) ? REDACTED : m)],
   // URLs: drop credentials, query strings and fragments (keep scheme, host, path).
   [/\b([a-z][a-z0-9+.-]{1,20}):\/\/([^\s"'<>`/?#@]*@)?([^\s"'<>`?#]*)(\?[^\s"'<>`#]*)?(#[^\s"'<>`]*)?/gi,
     (_m, scheme: string, _cred: string | undefined, rest: string, query: string | undefined, hash: string | undefined) =>
@@ -101,7 +100,10 @@ const TEXT_RULES: [RegExp, string | ((match: string, ...groups: string[]) => str
 export function isHelmSecret(value: string): boolean {
   if (!value.startsWith("helm_")) return false;
   const body = value.slice(5);
-  if (body.length < 8) return false;
+  return body.length >= 8 && looksRandom(body);
+}
+
+function looksRandom(body: string): boolean {
   if (/[A-Z]/.test(body)) return true;
   return body.split(/[_-]/).some((seg) =>
     seg.length >= 24 || (seg.length >= 6 && /\d/.test(seg) && /[a-z]/.test(seg)) || (seg.length >= 8 && /^\d+$/.test(seg)));

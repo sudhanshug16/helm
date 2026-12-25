@@ -243,8 +243,7 @@ describe("App document and ops", () => {
   test("ops never alias the caller's objects", () => {
     const ops = exampleOps.map((op) => StudioOpSchema.parse(op));
     const snapshot = JSON.stringify(ops);
-    const doc = buildExample();
-    applyStudioOps(doc, [{ op: "removePage", pageId: ROLL }]);
+    applyStudioOps(blank(), [...ops, { op: "removeComponent", componentId: C.filters }]);
     expect(JSON.stringify(ops)).toBe(snapshot);
   });
 
@@ -523,8 +522,8 @@ describe("runtime semantics", () => {
   });
 
   test("synthetic samples are deterministic, shaped like live results and exercise selection", () => {
-    const a = sampleQueryResults(doc, ROLL, { metadata: [metadata], params: { sessionId: 42 }, seed: 7 });
-    expect(sampleQueryResults(doc, ROLL, { metadata: [metadata], params: { sessionId: 42 }, seed: 7 })).toEqual(a);
+    const a = sampleQueryResults(doc, ROLL, { metadata: [metadata], params: { sessionId: 42 } });
+    expect(sampleQueryResults(doc, ROLL, { metadata: [metadata], params: { sessionId: 42 } })).toEqual(a);
     const roster = a[Q.roster];
     const users = a[Q.users];
     if (roster?.status !== "ok" || users?.status !== "ok") throw new Error("expected rows");

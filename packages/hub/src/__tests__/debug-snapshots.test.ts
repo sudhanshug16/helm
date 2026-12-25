@@ -122,7 +122,7 @@ describe("Hub chat debug snapshots", () => {
     expect((await upload(hub, hub.adminKey)).status).toBe(403);
   });
 
-  test("expired snapshots disappear (pruned on read and write)", async () => {
+  test("expired snapshots disappear (pruned on read)", async () => {
     const hub = makeHub();
     const key = await createUser(hub, "dev@example.com");
     const { token } = (await (await upload(hub, key)).json()) as { token: string };

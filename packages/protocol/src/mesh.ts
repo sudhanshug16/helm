@@ -380,7 +380,7 @@ export const ChromeExtMessage = z.discriminatedUnion("type", [
 export type ChromeExtMessage = z.infer<typeof ChromeExtMessage>;
 
 /* ------------------------------------------------------------------------ */
-/* Android control (helmd <-> apps/android-control)                         */
+/* Android control (helmd <-> packages/android-control)                     */
 /* ------------------------------------------------------------------------ */
 
 export const AndroidControlEvent = z.discriminatedUnion("type", [

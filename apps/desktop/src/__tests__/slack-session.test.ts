@@ -81,8 +81,6 @@ describe("Slack session detection helpers", () => {
     expect(detector.changed(reordered)).toBe(false);
     expect(detector.changed({ ...a, cookieD: "xoxd-NewLogin%2Fxyz123" })).toBe(true);
     expect(detector.changed({ ...a, cookieD: "xoxd-NewLogin%2Fxyz123", workspaces: [{ teamId: "T0ACME", token: TOKEN_B }] })).toBe(true);
-    detector.reset();
-    expect(detector.changed(a)).toBe(true);
   });
 });
 
@@ -126,18 +124,24 @@ describe("renderer auto-sync", () => {
   });
 
   test("Disconnect turns background auto-sync off until a manual sync", async () => {
-    setSlackAutoSync(false);
+    const saved = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+    const items = new Map<string, string>();
+    Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
+      getItem: (key: string) => items.get(key) ?? null, setItem: (key: string, value: string) => { items.set(key, value); }, removeItem: (key: string) => { items.delete(key); },
+    } });
     try {
-      expect(slackAutoSyncEnabled()).toBe(globalThis.localStorage ? false : true);
-      if (!globalThis.localStorage) return;
+      setSlackAutoSync(false);
+      expect(slackAutoSyncEnabled()).toBe(false);
       let calls = 0;
       const bridge = { browser: { extractSlackSession: async () => session } } as never;
       startSlackSessionSync(bridge, () => (async () => { calls++; return {}; }) as never);
       await new Promise((r) => setTimeout(r, 0));
       expect(calls).toBe(0);
-    } finally {
       setSlackAutoSync(true);
+      expect(slackAutoSyncEnabled()).toBe(true);
+    } finally {
+      if (saved) Object.defineProperty(globalThis, "localStorage", saved);
+      else Reflect.deleteProperty(globalThis, "localStorage");
     }
-    expect(slackAutoSyncEnabled()).toBe(true);
   });
 });

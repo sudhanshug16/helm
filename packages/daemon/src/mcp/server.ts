@@ -23,8 +23,8 @@ const rpcError = (id: JsonRpcId, code: number, message: string, data?: unknown) 
 /**
  * Helm's native MCP server (Streamable HTTP, JSON responses). External
  * agents — T3 Code, Claude Code, Codex — get the exact tool surface Helm's own
- * agents use. Calls run as the owner, or policy-gated as the Helm agent when the
- * client sends `X-Helm-Thread: <thread id>`;
+ * agents use. Calls run as the owner, or as the Helm agent (no owner-only tools, worker
+ * tool scope applied) when the client sends `X-Helm-Thread: <thread id>`.
  */
 export class McpServer {
   private readonly sessions = new Map<string, { createdAt: number; protocolVersion: string; client?: unknown }>();

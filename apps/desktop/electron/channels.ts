@@ -93,7 +93,6 @@ export const IPC = {
   dictationInsertText: "helm:dictation:insert-text",
   dictationPermissions: "helm:dictation:permissions",
   dictationRequestPermission: "helm:dictation:request-permission",
-  dictationFocusMain: "helm:dictation:focus-main",
   /** Dictation Pill page → main: drag layout / mic picker actions (validated against the HUD window). */
   dictationHudAction: "helm:dictation:hud-action",
   permissionsSnapshot: "helm:permissions:snapshot",

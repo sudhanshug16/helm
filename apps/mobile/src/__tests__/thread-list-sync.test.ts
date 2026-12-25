@@ -92,7 +92,7 @@ async function phone(seed: number, counts: { active: number; archived: number })
   store.start();
   pod.start();
   cleanup.push(() => { store.stop(); pod.stop(); });
-  await pod.save(daemon.url, OWNER_TOKEN);
+  await pod.addPod(daemon.url, OWNER_TOKEN);
   await waitFor(() => pod.getSnapshot().streaming, "the stream");
   cleanup.push(store.watchArchived());
 

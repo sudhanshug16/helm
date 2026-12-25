@@ -5,14 +5,14 @@
  * (messages, streaming deltas, runs) — no second SSE / WebSocket connection.
  */
 import type { Attachment, ThreadId, ThreadMessage } from "@helm/protocol";
-import { applyEvent, errorText, upsert, useHelmStore, type HelmState } from "../store/useHelmStore";
+import { applyEvent, defaultRoleOf, errorText, upsert, useHelmStore, type HelmState } from "../store/useHelmStore";
 import {
   getDesktopBridge,
   type DesktopPointAskRegistration,
   type DesktopPointAskSubmit,
   type DesktopReservedShortcut,
 } from "./desktop-bridge";
-import { getCachedDictationConfig, resolveVoiceAgent, toggleDictation } from "./dictation-recorder";
+import { getCachedDictationConfig, toggleDictation } from "./dictation-recorder";
 import {
   formatPointMessage,
   parsePointContext,
@@ -28,12 +28,11 @@ import { resolveTheme, useThemePref } from "./theme";
 
 /* ------------------------------ configuration ----------------------------- */
 
-/** Dictate & Paste / Talk to Agent hotkeys Point & Ask must not reuse. */
-export function reservedHotkeys(dictation: { enabled?: boolean; shortcut?: string; agentShortcut?: string } | undefined): DesktopReservedShortcut[] {
+/** The Dictate & Paste hotkey, which Point & Ask must not reuse. */
+export function reservedHotkeys(dictation: { enabled?: boolean; shortcut?: string } | undefined): DesktopReservedShortcut[] {
   if (!dictation?.enabled) return [];
   return [
     { label: "Dictate & Paste", shortcut: dictation.shortcut?.trim() ?? "" },
-
   ].filter((entry) => entry.shortcut);
 }
 
@@ -49,7 +48,7 @@ export async function syncPointAsk(config: PointAskConfig = readPointAskConfig()
   if (!api) return undefined;
   const store = useHelmStore.getState();
   const dictation = getCachedDictationConfig();
-  const preferred = resolveVoiceAgent(store);
+  const preferred = defaultRoleOf(store);
   try {
     lastRegistration = await api.configure({
       enabled: config.enabled,
@@ -217,7 +216,7 @@ export async function submitPointAsk(payload: DesktopPointAskSubmit): Promise<vo
   try {
     const store = useHelmStore.getState();
     if (store.mode !== "live") throw new Error("Helm isn't connected to a pod right now.");
-    const role = resolveVoiceAgent(store);
+    const role = defaultRoleOf(store);
     if (!role && !session.threadId) throw new Error("Connect Helm to a model before starting a chat.");
     if (role && !session.agentName) session.agentName = "Helm";
     const first = !session.threadId;

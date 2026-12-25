@@ -1,17 +1,12 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { MessageId, ThreadId, ThreadMessage } from "@helm/protocol";
 import { isHandoffResult, isT3CodeEvent, parseHandoffResult, parseT3CodeEvent, T3CodeEventRow, ThreadMessages } from "../components/ThreadMessages";
 import { useHelmStore, type HelmState } from "../store/useHelmStore";
+import { storeHarness } from "./helpers/store";
 
 const threadId = "thr_01TESTTHREAD00000000000000" as ThreadId;
-const serverState = useHelmStore.getInitialState();
-const initialState: HelmState = { ...serverState };
-
-afterEach(() => {
-  Object.assign(serverState, initialState);
-  useHelmStore.setState(initialState, true);
-});
+const { serverState } = storeHarness();
 
 const CONTENT = [
   "T3 Code thread https://t3.test/t/42 (t3code_jalebi) settled: **completed**.",

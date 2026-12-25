@@ -1,16 +1,13 @@
 import { useCallback, useEffect, useState } from "react";
 import { ActivityIndicator, KeyboardAvoidingView, Platform, Pressable, RefreshControl, ScrollView, Text, TextInput, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
-import { slugifySkillName, type Skill, type SkillEffort } from "@helm/protocol";
+import { SkillEffort, SkillSlug, slugifySkillName, type Skill } from "@helm/protocol";
 import { MarkdownText } from "../src/components/MarkdownText";
 import {
   BackHeader, Banner, Button, Chip, ConnectPodCard, EmptyState, Feedback, Field, ModalSheet, monoFont, useUi,
 } from "../src/components/ui";
 import { errorText, useHelm } from "../src/lib/helm";
 import { useThemeColors } from "../src/lib/theme";
-
-const EFFORTS: readonly SkillEffort[] = ["low", "medium", "high", "xhigh"];
-const SLUG = /^[a-z0-9][a-z0-9-]{0,63}$/;
 
 interface Draft { slug: string; title: string; description: string; body: string; effort: SkillEffort | null }
 
@@ -89,7 +86,7 @@ export default function SkillsScreen() {
   async function save() {
     if (!open) return;
     const slug = draft.slug.trim();
-    if (!SLUG.test(slug)) { setSheetError("Slug: lowercase letters, digits and dashes"); return; }
+    if (!SkillSlug.safeParse(slug).success) { setSheetError("Slug: lowercase letters, digits and dashes"); return; }
     if (!draft.title.trim()) { setSheetError("Add a title"); return; }
     setBusy(true);
     setSheetError(undefined);
@@ -210,7 +207,7 @@ export default function SkillsScreen() {
               <Text style={s.label}>Default effort</Text>
               <View style={s.actions}>
                 <Chip label="Agent default" selected={!draft.effort} onPress={() => setDraft((now) => ({ ...now, effort: null }))} />
-                {EFFORTS.map((effort) => <Chip key={effort} label={effort} selected={draft.effort === effort} onPress={() => setDraft((now) => ({ ...now, effort }))} />)}
+                {SkillEffort.options.map((effort) => <Chip key={effort} label={effort} selected={draft.effort === effort} onPress={() => setDraft((now) => ({ ...now, effort }))} />)}
               </View>
             </View>
             <View style={{ gap: 6 }}>

@@ -7,28 +7,17 @@
  * The live `enabled` flag is consulted by every `beforeSend` / transport send,
  * so toggling it off stops all outgoing events immediately (no restart).
  */
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import type { DesktopTelemetryStatus as TelemetryStatus } from "../src/lib/desktop-bridge";
 import { IPC } from "./channels";
 
 export const TELEMETRY_FILE = "telemetry.json";
-
-export interface TelemetryStatus {
-  /** This build (or env) has a Sentry DSN. */
-  configured: boolean;
-  /** The user's preference (default true). */
-  enabled: boolean;
-  /** `configured && enabled`: events are being sent. */
-  active: boolean;
-  environment: "development" | "production";
-  release: string;
-}
 
 /** Saved preference, or `undefined` when never set / unreadable. */
 export function readTelemetryPref(userDataDir: string): boolean | undefined {
   try {
     const path = join(userDataDir, TELEMETRY_FILE);
-    if (!existsSync(path)) return undefined;
     const parsed = JSON.parse(readFileSync(path, "utf8")) as { enabled?: unknown };
     return typeof parsed.enabled === "boolean" ? parsed.enabled : undefined;
   } catch {

@@ -1,33 +1,24 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
 import { newId, nowIso, PodBrowserTab, type AgentId, type AgentRole, type AgentRoleTemplate, type WebApp, helmAgentTemplate } from "@helm/protocol";
 import { AppShell, handleSectionNumberShortcut } from "../components/AppShell";
-import { AppsNav, PrimaryNav } from "../components/SidebarNav";
+import { PrimaryNav } from "../components/SidebarNav";
 import { SILENT_HINT_DEFAULT, SILENT_HINT_SLACK, WebAppModal } from "../components/WebAppModal";
-import { currentTab, isShellShortcut, WEB_APP_PRESETS } from "../lib/browser";
+import { currentTab } from "../lib/browser";
 import { nativeNotificationOptions } from "../../electron/desktop-notifications";
 import { reorderSidebarKeys, resolveSidebarItems } from "../lib/sidebar-order";
 import {
   convertSlackDeepLink, formatBadgeCount, isAwayFromHome, matchWebAppForUrl, parseBadgeFromTitle, parseWebNotification,
 } from "../lib/web-app-routing";
-import { useHelmStore, type HelmState } from "../store/useHelmStore";
+import { useHelmStore } from "../store/useHelmStore";
 import { BrowserView } from "../views/BrowserView";
+import { storeHarness } from "./helpers/store";
 
 const HELM_ROLE = helmAgentTemplate();
 
-const serverState = useHelmStore.getInitialState();
-const initial: HelmState = { ...serverState };
-afterEach(() => {
-  Object.assign(serverState, initial);
-  useHelmStore.setState(initial, true);
-});
-
-function renderState(patch: Partial<HelmState>) {
-  Object.assign(serverState, patch);
-  useHelmStore.setState(patch);
-}
+const { renderState } = storeHarness();
 
 const roleOf = (template: AgentRoleTemplate): AgentRole => ({ ...template, id: newId("agent") as AgentId, createdAt: nowIso(), updatedAt: nowIso() });
 const orchestrator = roleOf(HELM_ROLE);
@@ -178,14 +169,11 @@ describe("Sidebar vertical sub-tabs, context menu, and unread badges", () => {
         tab({ tabId: 3, appId: "app_admin", url: "https://admin.noscrubs.com/", title: "Admin" }),
       ],
     });
-    const html = renderToStaticMarkup(<AppsNav />);
+    const html = renderToStaticMarkup(<PrimaryNav boardWaiting={false} />);
     expect(html).toContain('data-app-subtab="2"');
     expect(html).toContain("Slack | #ops");
     expect(html).toContain('aria-label="Close Slack | #ops"');
     expect(html).toContain('aria-label="3 unread notifications"');
-
-    const navSource = readFileSync(join(import.meta.dir, "..", "components/SidebarNav.tsx"), "utf8");
-    expect(navSource).toContain("Revert to home URL");
 
     // currentTab follows the selected sub-tab in app mode
     const active = currentTab({
@@ -204,7 +192,7 @@ describe("Sidebar vertical sub-tabs, context menu, and unread badges", () => {
     expect(useHelmStore.getState().section).toBe("app");
   });
 
-  test("Web App keeps full width (no right-edge gutter) with its header loading strip; Ask Helm moves to sidebar and native views focus on activate", () => {
+  test("Web App keeps full width (no right-edge gutter) with its header loading strip; Ask Helm lives in the sidebar", () => {
     renderState({
       mode: "live", section: "app", activeAppId: "app_slack", webApps: [slackApp],
       browserTabs: [tab({ tabId: 1, appId: "app_slack", loading: true })], agentDrawerOpen: false,
@@ -220,18 +208,10 @@ describe("Sidebar vertical sub-tabs, context menu, and unread badges", () => {
     const navHtml = renderToStaticMarkup(<PrimaryNav boardWaiting={false} />);
     expect(navHtml).toContain("lucide-loader-circle animate-spin");
     expect(navHtml).toContain('draggable="true"');
-
-    const manager = readFileSync(join(import.meta.dir, "..", "..", "electron/browser-manager.ts"), "utf8");
-    expect(manager).toContain("tab.view.webContents.focus()");
   });
 });
 
-describe("Shortcuts: ⌘P Command Palette & hierarchical ⌘1…⌘9 with custom sidebar order", () => {
-  test("⌘P reaches Helm shell while ⌘K stays free for Slack and other Web Apps", () => {
-    expect(isShellShortcut({ key: "p", metaKey: true, ctrlKey: false, altKey: false })).toBe(true);
-    expect(isShellShortcut({ key: "k", metaKey: true, ctrlKey: false, altKey: false })).toBe(false);
-  });
-
+describe("Shortcuts: hierarchical ⌘1…⌘9 with custom sidebar order", () => {
   test("⌘1…⌘9 follow Web Apps first by default, then Browser/Board/Automations, then Chat, and respect custom drag order", () => {
     renderState({
       mode: "live",

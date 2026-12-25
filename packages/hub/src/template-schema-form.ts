@@ -252,10 +252,7 @@ var HelmSchemaForm = (function () {
     var w = ui(s).visibleWhen;
     if (!w || !w.field) return true;
     var v = isObj(parentValue) ? parentValue[w.field] : undefined;
-    if (own(w, "equals")) return v === w.equals;
-    if (own(w, "notEquals")) return v !== w.notEquals;
-    if (Array.isArray(w["in"])) return w["in"].indexOf(v) >= 0;
-    return true;
+    return v === w.equals;
   }
 
   /** Items under a value, for count badges: array length, or the sum of arrays inside an object. */
@@ -326,7 +323,7 @@ var HelmSchemaForm = (function () {
 
   function control(kind, s, value, key, required) {
     var h = ui(s);
-    var common = ' data-sf-path="' + esc(key) + '" data-sf-kind="' + kind + '"' + attr("placeholder", h.placeholder) + (h.readOnly ? " readonly" : "");
+    var common = ' data-sf-path="' + esc(key) + '" data-sf-kind="' + kind + '"' + attr("placeholder", h.placeholder);
     if (kind === "textarea") {
       var rows = typeof s.maxLength === "number" && s.maxLength > 2000 ? 8 : 4;
       return '<textarea class="field sf-input sf-textarea" rows="' + rows + '"' + common + attr("maxlength", s.maxLength) + ' spellcheck="false">' + esc(value == null ? "" : value) + "</textarea>";
@@ -496,12 +493,10 @@ var HelmSchemaForm = (function () {
   }
 
   return {
-    esc: esc, clone: clone, isObj: isObj,
-    pathKey: pathKey, parsePath: parsePath, getAt: getAt, setAt: setAt,
-    resolve: resolve, typeOf: typeOf, ui: ui, kindOf: kindOf, isCompact: isCompact, labelOf: labelOf, humanize: humanize,
-    itemLabelOf: itemLabelOf, summaryFieldsOf: summaryFieldsOf, summaryText: summaryText, schemaAt: schemaAt,
-    defaultFor: defaultFor, prune: prune, isVisible: isVisible, countOf: countOf, layout: layout,
-    issueMap: issueMap, hasErrorUnder: hasErrorUnder, renderForm: renderForm, renderObjectBody: renderObjectBody,
+    isObj: isObj, pathKey: pathKey, parsePath: parsePath, getAt: getAt, setAt: setAt,
+    resolve: resolve, kindOf: kindOf, labelOf: labelOf, itemLabelOf: itemLabelOf, summaryText: summaryText,
+    schemaAt: schemaAt, defaultFor: defaultFor, prune: prune, countOf: countOf, layout: layout,
+    issueMap: issueMap, renderForm: renderForm,
   };
 })();
 `;
@@ -588,23 +583,15 @@ textarea.field:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--
 }
 `;
 
+/** The members the tests call; the dashboard script uses more of the object. */
 export interface TemplateSchemaFormApi {
-  pathKey(path: (string | number)[]): string;
-  parsePath(key: string): (string | number)[];
-  getAt(obj: unknown, path: (string | number)[]): unknown;
-  setAt<T>(obj: T, path: (string | number)[], value: unknown): T;
-  resolve(schema: unknown, root: unknown): Record<string, any>;
   kindOf(schema: unknown, root: unknown): string;
   layout(root: unknown): { general: string[]; sections: string[] };
   defaultFor(schema: unknown, root: unknown): unknown;
   prune(value: unknown, schema: unknown, root: unknown): any;
-  isVisible(schema: unknown, parentValue: unknown): boolean;
   schemaAt(root: unknown, path: (string | number)[]): Record<string, any>;
   itemLabelOf(arraySchema: unknown, root: unknown, key?: string): string;
-  summaryText(arraySchema: unknown, root: unknown, item: unknown): string;
-  countOf(value: unknown): number | null;
   issueMap(issues: { path?: (string | number)[]; message: string }[]): Record<string, string>;
-  hasErrorUnder(errors: Record<string, string>, key: string): boolean;
   renderForm(schema: unknown, draft: unknown, ctx?: {
     errors?: Record<string, string>;
     isItemOpen?: (item: unknown, key: string) => boolean;

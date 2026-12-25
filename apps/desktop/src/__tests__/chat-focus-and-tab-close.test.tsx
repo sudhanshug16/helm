@@ -79,7 +79,7 @@ describe("chat type-to-focus", () => {
     const { container } = await dom.mount(<>{pane("Msg")}<button>Elsewhere</button></>);
     const composer = field(container, "Msg") as HTMLTextAreaElement;
     await type(composer, "so ");
-    // `c` and `/` are shortcuts on other screens; `j` / `k` used to step through tasks.
+    // `c` and `/` are shortcuts on other screens.
     for (const name of ["h", "H", "c", "j", "k", "/", "7", "[", " "]) {
       blur();
       const event = await key(document.body, name);

@@ -22,7 +22,7 @@ const open = (path: string) => {
 const retiredNames = (db: Database) => db.query("SELECT name FROM sqlite_master WHERE name LIKE '%macro%'").all();
 const columns = (db: Database, table: string) => (db.query(`PRAGMA table_info(${table})`).all() as { name: string }[]).map((c) => c.name);
 
-describe("hub migration v5 (Apps & Automations naming)", () => {
+describe("hub migration v6 (Apps & Automations naming)", () => {
   test("a fresh hub database uses automation names only", () => {
     const store = open(":memory:");
     expect(columns(store.raw, "hub_automation_runs")).toEqual(expect.arrayContaining(["automation_id", "automation_name"]));

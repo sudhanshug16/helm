@@ -60,9 +60,9 @@ export function resolveScheme(mode: ThemeMode, system: string | null | undefined
   return mode;
 }
 
-export function ThemeProvider({ children, initialMode = "dark" }: PropsWithChildren<{ initialMode?: ThemeMode }>) {
+export function ThemeProvider({ children }: PropsWithChildren) {
   const system = useColorScheme();
-  const [mode, setModeState] = useState<ThemeMode>(initialMode);
+  const [mode, setModeState] = useState<ThemeMode>("dark");
   useEffect(() => {
     let active = true;
     void AsyncStorage.getItem(THEME_MODE_KEY).then((stored) => {

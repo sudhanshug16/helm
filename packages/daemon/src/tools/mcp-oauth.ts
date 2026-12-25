@@ -2,7 +2,7 @@ import type { McpOAuthState, McpOAuthStatus, McpServerConfig } from "@helm/proto
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { writePrivateJson } from "../config";
-import type { Logger } from "../util/log";
+import { errorMessage, type Logger } from "../util/log";
 
 /**
  * OAuth 2.1 client for remote MCP servers, per the MCP authorization spec:
@@ -51,7 +51,6 @@ export interface AuthorizationServerMetadata {
 
 export interface McpOAuthDiscovery {
   resource: string;
-  resourceMetadataUrl?: string;
   /** `scope` from the server's `WWW-Authenticate` challenge, if any. */
   challengeScopes: string[];
   resourceScopes: string[];
@@ -344,21 +343,16 @@ export class McpOAuthManager {
     }
     const challengeScopes = splitScopes(challenge.scope);
     let prm: ProtectedResourceMetadata | undefined;
-    let resourceMetadataUrl: string | undefined;
     const candidates = [...(challenge.resource_metadata ? [challenge.resource_metadata] : []), ...protectedResourceMetadataUrls(serverUrl)];
     for (const url of candidates) {
       prm = await this.fetchProtectedResource(url);
-      if (prm) {
-        resourceMetadataUrl = url;
-        break;
-      }
+      if (prm) break;
     }
     // Pre-RFC 9728 servers (MCP 2025-03-26): the MCP server's origin is the authorization server.
     const issuer = prm?.authorizationServers[0] ?? new URL(serverUrl).origin;
     const authServer = await this.fetchAuthServerMetadata(issuer);
     return {
       resource: prm?.resource || serverUrl,
-      ...(resourceMetadataUrl ? { resourceMetadataUrl } : {}),
       challengeScopes,
       resourceScopes: prm?.scopesSupported ?? [],
       authServer,
@@ -426,7 +420,7 @@ export class McpOAuthManager {
       discovery = await this.discover(cfg.url);
       client = await this.clientFor(cfg, discovery.authServer, redirectUri);
     } catch (e) {
-      const message = e instanceof Error ? e.message : String(e);
+      const message = errorMessage(e);
       this.setState(cfg.id, "error", message);
       this.persist();
       throw e instanceof McpOAuthError ? e : new McpOAuthError(message, "discovery");
@@ -544,7 +538,7 @@ export class McpOAuthManager {
         serverUrl: flow.serverUrl,
       }, undefined, flow.scopes);
     } catch (e) {
-      return fail(`Token exchange failed (${e instanceof Error ? e.message : String(e)})`);
+      return fail(`Token exchange failed (${errorMessage(e)})`);
     }
     this.data.tokens[flow.serverId] = tokens;
     delete this.data.states[flow.serverId];

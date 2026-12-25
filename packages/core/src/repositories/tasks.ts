@@ -444,12 +444,12 @@ export class TaskRepository {
         description: p.description,
         domain: p.domain,
         priority: p.priority,
-        project_id: p.projectId === undefined ? undefined : p.projectId,
-        assigned_role_id: p.ownerRoleId === undefined ? undefined : p.ownerRoleId,
+        project_id: p.projectId,
+        assigned_role_id: p.ownerRoleId,
         assignee_role_ids_json: p.assigneeRoleIds ? toJson(p.assigneeRoleIds) : undefined,
         labels_json: p.labels ? toJson(p.labels) : undefined,
         pr_json: p.pr === undefined ? undefined : p.pr === null ? null : toJson(p.pr),
-        due_at: p.dueAt === undefined ? undefined : p.dueAt,
+        due_at: p.dueAt,
       });
       if (Object.keys(fields).length) {
         this.ctx.oplog.commit("tasks", before.id, "patch", { ...fields, updated_at: now });

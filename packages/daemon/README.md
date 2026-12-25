@@ -22,13 +22,13 @@ helmd 0.1.3 listening on http://127.0.0.1:4242 and http://100.75.158.99:4242 (ta
 
 ## ACP-first quickstart (no API keys)
 
-Helm drives local coding agents over the [Agent Client Protocol](https://agentclientprotocol.com): they bring their own login (subscription or CLI auth), Helm brings the task graph, memory, policy engine and Decision Inbox. Install any harness, then point a role at it:
+Helm drives local coding agents over the [Agent Client Protocol](https://agentclientprotocol.com): they bring their own login (subscription or CLI auth), Helm brings the task graph, memory and tools. Agents run their tool calls without asking for approval. Install any harness, then point a role at it:
 
 | Harness | Preset | Launches |
 |---|---|---|
 | OpenCode | `opencode` | `opencode acp` |
-| Claude Code | `claude-acp` | `claude-agent-acp`, or `npx -y @zed-industries/claude-agent-acp` |
-| Codex | `codex-acp` | `codex-acp`, or `npx -y @zed-industries/codex-acp` |
+| Claude Code | `claude-acp` | the installed `claude` CLI, else `claude-agent-acp`, or `npx -y @zed-industries/claude-agent-acp` |
+| Codex | `codex-acp` | the installed `codex` CLI, else `codex-acp`, or `npx -y @zed-industries/codex-acp` |
 | Gemini CLI | `gemini-acp` | `gemini --acp` |
 | Antigravity | `antigravity-acp` | `agy acp` |
 | anything else | `custom` | your `acpCommand` + `acpArgs` |
@@ -39,16 +39,16 @@ Helm drives local coding agents over the [Agent Client Protocol](https://agentcl
 { "provider": "acp", "model": "default", "acpCommand": "/opt/bin/my-agent", "acpArgs": ["--stdio"] }
 ```
 
-`acp.discover` (and **Settings → Harnesses & Runs** in the desktop app) lists what is installed on the pod, what can run through `npx`, and versions. In the desktop **New agent** dialog, *ACP (Local Agent Harness)* is the default provider and needs no credential. Direct API providers (`anthropic`, `openai`, `gemini`, `openrouter`, `openai-compatible`) keep working side by side.
+`acp.discover` (and **Settings → Harnesses & Runs** in the desktop app) lists what is installed on the pod, what can run through `npx`, and versions. In the desktop **Set up Helm** dialog, *ACP (Local Agent Harness)* is the default provider and needs no credential. Direct API providers (`anthropic`, `openai`, `gemini`, `openrouter`, `openai-compatible`) keep working side by side.
 
 How an ACP run works (`src/acp`):
 
 - One agent process per launch config (`Bun.spawn`, NDJSON JSON-RPC 2.0 on stdio, zero dependencies), `initialize` with protocol version 1, and one ACP session per Helm thread. Follow-up turns in a thread reuse the live session and send only new messages; archiving the thread, editing the role, or 15 idle minutes drops it. Forks start a fresh session.
-- `session/new` attaches Helm's own `/mcp` (`type: "http"` with `Authorization: Bearer <owner token>`, `X-Helm-Thread: <thread>`), so the agent gets every Helm tool under Helm's policy, attributed to the current run and requester. Agents without HTTP MCP support get the same server through a stdio bridge (`src/acp/mcp-stdio-proxy.ts`).
+- `session/new` attaches Helm's own `/mcp` (`type: "http"` with `Authorization: Bearer <owner token>`, `X-Helm-Thread: <thread>`), so the agent gets every Helm tool, attributed to the current run and requester. Agents without HTTP MCP support get the same server through a stdio bridge (`src/acp/mcp-stdio-proxy.ts`).
 - A non-`default` `model` / `effort` is applied with `session/set_config_option` (or `session/set_model`) when the agent advertises it.
 - `agent_message_chunk` streams as `message.delta` under the final message id; thoughts, tool calls and plans update the run summary (`run.updated`); tool calls are recorded on the reply; `usage` and `usage_update` costs land on the run.
-- Every `session/request_permission` is evaluated as `acp.<kind>` (`acp.read`, `acp.edit`, `acp.execute`, `acp.delete`, `acp.fetch`, …) against the target (path, command or URL) by `core.evaluateToolCall`. `allow` → `allow_once`, `deny` → `reject_once`, `needs_approval` → a Decision Inbox entry with the run in `waiting_decision`; approve once → `allow_once`, approve with allowance → `allow_always` (and the allowance auto-approves the next match), deny → `reject_once`. Credential-looking targets (`.env`, `~/.ssh`, `~/.aws`, …) are classed `payments_auth_secrets` and denied by default. New ACP roles from the desktop start with `helm.*`, `memory.*`, `acp.*` and ask before `acp.execute` / `acp.delete`.
-- Helm advertises no client `fs` / `terminal` capabilities, so harnesses use their own sandboxed tools; if one calls `fs/*` anyway, it is gated as `acp.fs.read` / `acp.fs.write`. `HELM_*` tokens are stripped from the agent's environment.
+- Agents run tool calls without asking for approval. If a harness still sends `session/request_permission`, Helm answers `allow_once` (`allow_always` when that is the only allow option) and records the call as `acp.<kind>` (`acp.read`, `acp.edit`, `acp.execute`, …).
+- Helm advertises no client `fs` / `terminal` capabilities, so harnesses use their own sandboxed tools; if one calls `fs/*` anyway, Helm serves the request. `HELM_*` tokens are stripped from the agent's environment.
 - Cancelling a run sends `session/cancel`, answers any pending permission request with `cancelled`, and kills the agent if it ignores the cancel for 10 s. `helmd` shutdown kills all agent processes.
 
 | Env | Default |
@@ -72,7 +72,7 @@ ACP roles need no model credentials. For direct API roles, model credentials are
 | `POST /api/rpc` | owner | `RpcRequest` → `RpcResponse` for all protocol `RpcMethods`, plus the daemon methods below. Large lists and pages are gzipped for callers on other machines that accept it (`src/util/rpc-gzip.ts`). |
 | `GET /ws/events` (desktop), `GET /ws` (mobile) | owner (loopback, bearer header, or `?token=`) | `HelmServerFrame` hello, then `subscribe {topics, sinceSeq}` with replay; `rpc` frames; heartbeat every 25 s |
 | `GET /api/events/stream` | owner | SSE. `data:` is the `HelmServerFrame` event frame, `id:` is its seq. Takes `Last-Event-ID` or `?sinceSeq=`, and `?topics=a,b`. |
-| `POST/GET/DELETE /mcp` | owner; optional `X-Helm-Thread` acts as Helm in that thread (policy gating, attributed to the thread's run) | MCP Streamable HTTP (JSON responses), `helm_*` tools |
+| `POST/GET/DELETE /mcp` | owner; optional `X-Helm-Thread` acts as Helm in that thread (attributed to the thread's run) | MCP Streamable HTTP (JSON responses), `helm_*` tools |
 | `POST /api/events/android` | bearer + `X-Helm-Scope: owner` | `AndroidControlEvent`. `Idempotency-Key` dedupes. Returns 202 when new, 200 for a duplicate, 409 for an unknown command result. |
 | `GET /api/events/android/commands` | bearer + `X-Helm-Scope: owner` | one `AndroidCommand`, or 204 when none is queued |
 | `POST/GET /api/android/commands`, `GET /api/events/android/commands/:id` | owner | enqueue a command, list commands, get one command's status |
@@ -86,10 +86,10 @@ ACP roles need no model credentials. For direct API roles, model credentials are
 Daemon RPC methods:
 
 - ACP: `acp.discover`
-- Agents and tools: `run.dispatch`, `runs.get`, `runs.stats`, `decisions.next`, `tasks.move`, `tools.list`, `tools.call`
+- Agents and tools: `run.dispatch`, `runs.get`, `runs.stats`, `tasks.move`, `tools.list`, `tools.call`
 - Browser: `browser.status`, `browser.tabs`, `browser.action`, `browser.takeover`, `browser.revoke`, `browser.stop_all`, `browser.pairing`
 - MCP and CLIs: `mcp.servers.list`, `mcp.servers.register`, `mcp.servers.remove`, `mcp.tools.list`, `mcp.tools.call`, `cli.list`, `cli.register`, `cli.run`
-- Import and learning: `importer.helm_v1`, `learner.run`
+- Import: `importer.helm_v1`
 - Android: `android.commands.enqueue`, `android.commands.list`
 - Mesh: `mesh.status`, `mesh.sync`, `mesh.join_info`, `mesh.add_peer`, `mesh.remove_peer` (`mesh.peers.add` kept for older clients)
 - Cron: `cron.jobs.list`, `cron.jobs.upsert`, `cron.jobs.remove`, `cron.tick`
@@ -98,7 +98,7 @@ Daemon RPC methods:
 ## Architecture
 
 - **Event bus** (`src/events`). Every connector normalizes its input into `core.ingestEvent`, which dedupes events and routes them with deterministic rules. No model call happens unless a rule asks for one: `wake_role` starts a run, `create_task` files a task, and anything else stays in the inbox. The Cron connector fires only on the mesh anchor, with one lease per tick.
-- **Agent runtime** (`src/agents`). Each run loads the role's instructions, its working memory (global, role and task blocks), and the thread history. Agents use the same tool surface that `/mcp` exposes. The runtime calls `core.evaluateToolCall` before every tool call. A `needs_approval` result opens a decision and parks the run in `waiting_decision`. Once the owner resolves the decision, the run resumes at the same tool call. A denial goes back to the model as a tool error. Token use and cost are recorded on every turn. Side chats of ephemeral agents archive themselves and post their result to the task. Agent-to-agent chains stop after 6 hops. The boundary learner only writes proposals; it never applies them, and each proposal lists the IDs of the messages that led to it.
+- **Agent runtime** (`src/agents`). Each run loads the role's instructions, its working memory (global, role and task blocks), and the thread history. Agents use the same tool surface that `/mcp` exposes. Tool calls run without asking for approval: the agent checks in with the owner in chat when its instructions or the owner's habits call for it. Token use and cost are recorded on every turn. Side chats of ephemeral agents archive themselves and post their result to the task. Agent-to-agent chains stop after 6 hops; a T3 Code result, a schedule or another event starts the count again.
 - **LLM router** (`src/llm`) uses native `fetch` and streaming for every provider:
   - Anthropic Messages: adaptive thinking, `output_config.effort`, prompt caching on the system prompt and tools, eager tool-input streaming, thinking-block replay, and `fallbacks: "default"` on the first-party API for models that support it
   - OpenAI Responses: reasoning effort and encrypted reasoning replay
@@ -117,4 +117,4 @@ Daemon RPC methods:
 - Desktop accepts an owner token in the Pod connection dialog and uses it for RPC and `/ws/events`. Local Host and Origin can use tokenless loopback access when enabled.
 - Mobile web cannot send headers on a WebSocket, so `/ws` also accepts `?token=`.
 - `message.delta.messageId` matches the `id` of the final `message.created`, which is what the desktop store needs to close the streaming bubble.
-- Daily allowance budgets are spent on the pod that issued the allowance. Agent CLI subprocesses use the `payments_auth_secrets` policy because they inherit the daemon user's access.
+- Agent CLI subprocesses inherit the daemon user's file and credential access.

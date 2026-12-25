@@ -1,7 +1,8 @@
 import { z } from "zod";
-import { Attachment, AuthorType, JsonObject, Timestamp, ToolCall } from "./common";
+import type { ThreadMessage } from "./agents";
+import { JsonObject, Timestamp } from "./common";
 import { EventSource } from "./events";
-import { AgentId, BreadcrumbId, ConnectorId, EventId, MessageId, ProjectId, TaskId, TaskKey, ThreadId } from "./ids";
+import { AgentId, BreadcrumbId, ConnectorId, EventId, ProjectId, TaskId, TaskKey, ThreadId } from "./ids";
 
 export const TaskStatus = z.enum(["backlog", "working", "needs_decision", "parked", "ready", "shipped", "archived", "blocked", "in_review"]);
 export type TaskStatus = z.infer<typeof TaskStatus>;
@@ -140,19 +141,7 @@ export const Task = z.object({
 });
 export type Task = z.infer<typeof Task>;
 
-export const TaskThreadMessage = z.object({
-  id: MessageId,
-  taskId: TaskId,
-  threadId: ThreadId,
-  authorType: AuthorType,
-  authorId: z.string().min(1),
-  authorName: z.string(),
-  content: z.string(),
-  attachments: z.array(Attachment).default([]),
-  toolCalls: z.array(ToolCall).default([]),
-  createdAt: Timestamp,
-});
-export type TaskThreadMessage = z.infer<typeof TaskThreadMessage>;
+export type TaskThreadMessage = Omit<ThreadMessage, "runId"> & { taskId: TaskId };
 
 export const TaskCreateInput = z.object({
   origin: TaskOrigin.optional(),

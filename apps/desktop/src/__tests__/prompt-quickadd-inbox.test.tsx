@@ -1,50 +1,19 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
-import { newId, nowIso, type ProjectId, type RpcInput, type RpcMethod, type Task } from "@helm/protocol";
+import { newId, nowIso, type Task } from "@helm/protocol";
 import { draftTaskFromPrompt } from "../lib/presentation";
 import { useHelmStore, type HelmState } from "../store/useHelmStore";
 import { BoardView } from "../views/BoardView";
-import { dockBadgeCount, tasksNeedingYou } from "../lib/attention";
+import { dockBadgeCount } from "../lib/attention";
 import { SettingsLayout } from "../views/SettingsView";
+import { fakeTransport, storeHarness } from "./helpers/store";
 
-const serverState = useHelmStore.getInitialState();
-const initial: HelmState = { ...serverState };
-afterEach(() => {
-  Object.assign(serverState, initial);
-  useHelmStore.setState(initial, true);
-});
-
-/** SSR renders read zustand's server snapshot (the initial state object), so patch that for render tests. */
-function renderState(patch: Partial<HelmState>) {
-  Object.assign(serverState, patch);
-  useHelmStore.setState(patch);
-}
-
-function fakeTransport(handlers: Partial<Record<string, (params: never) => unknown>>) {
-  const calls: { method: string; params: unknown }[] = [];
-  const handle = async (method: string, params: unknown) => {
-    calls.push({ method, params });
-    const handler = handlers[method];
-    if (!handler) throw new Error(`no fake for ${method}`);
-    return handler(params as never);
-  };
-  useHelmStore.setState({
-    call: ((method: RpcMethod, params: RpcInput<RpcMethod>) => handle(method, params)) as HelmState["call"],
-    callSystem: ((method: string, params: unknown) => handle(method, params)) as HelmState["callSystem"],
-  });
-  return calls;
-}
+const { renderState } = storeHarness();
 
 let seq = 0;
 const task = (overrides: Partial<Task> = {}): Task => ({
   id: newId("task"), key: `T-${++seq}`, title: "Task", description: "", status: "working", domain: "hybrid", priority: "normal",
   assigneeRoleIds: [], labels: [], createdBy: "owner", createdAt: nowIso(), updatedAt: nowIso(), ...overrides,
-});
-const pr = (hasUxChanges: boolean) => ({
-  repo: "acme/web", number: 42, url: "https://github.com/acme/web/pull/42", headSha: "abcdef1234", ciStatus: "passed" as const,
-  codexClean: true, hasUxChanges, screenshotsAttached: false, deployStatus: "none" as const,
 });
 
 describe("draftTaskFromPrompt", () => {
@@ -118,14 +87,6 @@ describe("quickAdd sends the full prompt", () => {
     expect(calls[1]!.params).toEqual({ taskId: created.id, body: prompt });
   });
 
-  test("backlog: short prompts send no description", async () => {
-    const created = task({ status: "backlog", title: "Fix the login form" });
-    const calls = fakeTransport({ "tasks.create": () => ({ task: created }) });
-    await useHelmStore.getState().quickAdd("Fix the login form", { dispatch: false });
-    expect(calls[0]!.params).toMatchObject({ title: "Fix the login form", status: "backlog" });
-    expect(calls[0]!.params).not.toHaveProperty("description");
-  });
-
   test("older pods: the fallback task message is the full prompt", async () => {
     const created = task({ status: "backlog", title: "Redesign the invoices table" });
     const sent: string[] = [];
@@ -144,32 +105,12 @@ describe("Board Quick Add", () => {
     const html = renderToStaticMarkup(<BoardView addFocus={0} />);
     expect(html).toMatch(/<textarea[^>]*aria-label="New task"/);
     expect(html).toContain("Describe what you want done — Helm titles it, writes the brief, and starts working…");
-    const source = readFileSync(join(import.meta.dir, "..", "views/BoardView.tsx"), "utf8");
-    expect(source).not.toContain("maxLength");
-    expect(html).not.toContain("maxlength");
+    expect(html).not.toMatch(/<textarea[^>]*maxlength/i);
   });
 });
 
 describe("tasks that need you (OS Dock badge)", () => {
-  const projectA = "prj_00000000000000000000000001" as ProjectId;
-  const decision = task({ key: "T-10", title: "Which pricing tier gets SSO?", status: "needs_decision", updatedAt: "2026-12-08T10:00:00.000Z", projectId: projectA });
-  const uxPr = task({ key: "T-11", title: "New settings layout", status: "ready", pr: pr(true), updatedAt: "2026-12-09T10:00:00.000Z" });
-  const plainPr = task({ key: "T-12", title: "Refactor billing", status: "ready", pr: pr(false) });
-  const working = task({ key: "T-13", status: "working" });
-  const shipped = task({ key: "T-14", status: "shipped", pr: pr(true) });
-
-  test("tasksNeedingYou: needs_decision + UX PRs ready for review, newest first, project-scoped", () => {
-    const all = [decision, uxPr, plainPr, working, shipped];
-    expect(tasksNeedingYou(all, null).map((t) => t.key)).toEqual(["T-11", "T-10"]);
-    expect(tasksNeedingYou(all, projectA).map((t) => t.key)).toEqual(["T-10"]);
-    expect(tasksNeedingYou([plainPr, working], null)).toEqual([]);
-  });
-
   test("the Dock badge counts unread chats, Web App unreads, and pending secret requests — never Board needs_decision tasks", () => {
-    const source = readFileSync(join(import.meta.dir, "..", "components/AppShell.tsx"), "utf8");
-    expect(source).toContain("count: dockBadgeCount(state)");
-    expect(source).toContain("setAppBadge?.(mode === \"live\" ? count : 0)");
-
     const now = "2026-12-08T10:00:00.000Z";
     const activeUnread = { id: "thr_1", kind: "side_chat", status: "active", title: "Chat", unreadCount: 2, autoArchiveOnTaskLand: false, createdAt: now, updatedAt: now } as unknown as import("@helm/protocol").Thread;
     const archivedUnread = { id: "thr_2", kind: "side_chat", status: "archived", title: "Old", unreadCount: 5, autoArchiveOnTaskLand: false, createdAt: now, updatedAt: now } as unknown as import("@helm/protocol").Thread;

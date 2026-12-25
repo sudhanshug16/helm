@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   type AppDoc, AppDocSchema, createBlankApp, createStudioComponent, isStudioRecordWidget, sampleQueryResults,
   STUDIO_COMPONENT_CATALOG, STUDIO_RECORD_WIDGET_KINDS, type StudioComponent, StudioComponentSchema, StudioConnectionMetadataSchema,
-  type StudioListQuery, type StudioRecordWidget, type StudioWidgetComponent, studioCatalogPrompt, studioFieldBindings, validateApp,
+  type StudioListQuery, type StudioRecordWidget, type StudioWidgetComponent, studioFieldBindings, validateApp,
 } from "../index";
 
 const HOME = "pg_home";
@@ -42,9 +42,6 @@ describe("Studio record views", () => {
     for (const other of ["list", "map", "barChart", "select"] as const) {
       expect(isStudioRecordWidget(createStudioComponent(other, HOME) as StudioWidgetComponent)).toBe(false);
     }
-    const prompt = studioCatalogPrompt();
-    expect(prompt).toContain("calendar: label=event title, value=event date");
-    expect(prompt).toContain("jsonExplorer: value=one JSON object/array field");
   });
 
   test("schema is strict and keeps existing widget compatibility", () => {

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { newId, type AgentId, type AgentRole, type AgentRun, type Thread, type ThreadId } from "@helm/protocol";
 import { dockBadgeCount } from "../lib/attention";
@@ -10,20 +10,9 @@ import {
 import { AgentsNav } from "../components/SidebarNav";
 import { AgentsView, ChatListToolbar, ChatMassActionBar } from "../views/AgentsView";
 import { useHelmStore, type HelmState } from "../store/useHelmStore";
+import { storeHarness } from "./helpers/store";
 
-const serverState = useHelmStore.getInitialState();
-const initial: HelmState = { ...serverState };
-
-afterEach(() => {
-  Object.assign(serverState, initial);
-  useHelmStore.setState(initial, true);
-});
-
-/** SSR renders read zustand's server snapshot, so patch that too. */
-function renderState(patch: Partial<HelmState>) {
-  Object.assign(serverState, patch);
-  useHelmStore.setState(patch);
-}
+const { renderState } = storeHarness();
 
 const roleId = newId("agent") as AgentId;
 const role = { id: roleId, name: "Helm", slug: "orchestrator", kind: "permanent", modelConfig: { provider: "acp", model: "codex-5" } } as AgentRole;

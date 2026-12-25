@@ -107,8 +107,6 @@ describe("helm-mac-panel.mm", () => {
     expect(src).toContain("@try");
     expect(src).toContain("@catch (NSException*");
     expect(src).toContain("[NSThread isMainThread]");
-    expect(src).toContain("(__bridge NSView*)raw");
-    expect(src).toContain("[view window]");
   });
 
   test("validates a pointer-sized Buffer and copies it alignment-safely", () => {

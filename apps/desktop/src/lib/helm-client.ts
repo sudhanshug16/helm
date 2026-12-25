@@ -63,29 +63,6 @@ export function readPodBookmarks(): PodBookmark[] {
   return [{ origin: DEFAULT_DAEMON, name: local?.name ?? "Local pod" }, ...rest];
 }
 
-function writeBookmarks(items: PodBookmark[]) {
-  try { localStorage.setItem(BOOKMARKS_KEY, JSON.stringify(items)); } catch { /* storage may be disabled */ }
-}
-
-/** Save (or rename) a pod bookmark; returns the updated list. */
-export function savePodBookmark(origin: string, name?: string): PodBookmark[] {
-  const normalized = normalizeDaemonUrl(origin);
-  const items = readPodBookmarks();
-  const existing = items.find((item) => item.origin === normalized);
-  const next = existing
-    ? items.map((item) => item.origin === normalized ? { origin: normalized, name: name?.trim() || item.name } : item)
-    : [...items, { origin: normalized, ...(name?.trim() ? { name: name.trim() } : {}) }];
-  writeBookmarks(next);
-  return next;
-}
-
-/** Remove a bookmark (the local pod always stays). */
-export function removePodBookmark(origin: string): PodBookmark[] {
-  const next = readPodBookmarks().filter((item) => item.origin === DEFAULT_DAEMON || item.origin !== origin);
-  writeBookmarks(next);
-  return next;
-}
-
 /** Anything that can reach daemon system methods (`HelmClient.callSystem` or the store's live-client wrapper). */
 export type CallSystemFn = <M extends DaemonSystemMethod>(
   method: M, params: DaemonSystemInput<M>, signal?: AbortSignal,
@@ -108,7 +85,6 @@ export type McpOAuthApi = ReturnType<typeof mcpOAuthApi>;
 
 /**
  * Typed helpers for Helm Hub, issue reports, and Deterministic Automations (`hub.*`, `issues.*`, `automations.*`).
- * Views build one from the store's `callSystem`; `HelmClient` exposes the same helpers directly.
  */
 export function hubAutomationsApi(callSystem: CallSystemFn) {
   return {
@@ -168,6 +144,34 @@ interface StreamCallbacks {
   reconnect(): void;
 }
 
+const RPC_TIMEOUT_MS = 6500;
+
+/** Methods that wait on a model, a network service or a child process, so they can outlast `RPC_TIMEOUT_MS`. */
+const SLOW_RPC_TIMEOUT_MS: Partial<Record<DaemonSystemMethod, number>> = {
+  "importer.helm_v1": 120_000, "importer.muse_bundle": 120_000,
+  "mesh.add_peer": 60_000, "mesh.sync": 60_000,
+  "acp.models": 30_000, "acp.discover": 30_000,
+  "automations.run": 90_000, "automations.renderUi": 90_000, "automations.runUiAction": 90_000, "automations.publish": 90_000,
+  "hub.test": 30_000, "hub.configure": 30_000, "hub.syncNow": 30_000,
+  "hub.template.get": 30_000, "hub.template.apply": 30_000, "hub.template.publish": 30_000,
+  "mcp.oauth.start": 30_000, "mcp.oauth.refresh": 30_000, "mcp.oauth.disconnect": 30_000,
+  // Uploads every report not on the Hub yet, one after another.
+  "issues.create": 60_000,
+  "slack.session.test": 60_000,
+  "integrations.t3_code.get": 30_000, "integrations.t3_code.set": 30_000, "integrations.t3_code.connect": 30_000,
+  "dictation.transcribe": 300_000, "dictation.finalize": 300_000, "dictation.retry": 300_000,
+  "clips.transcribe": 300_000, "clips.summarize": 300_000,
+  // helmd bounds the upload to the Hub at ten minutes.
+  "clips.publishToHub": 660_000,
+  "debug.publishChat": 300_000,
+  // Studio: the App Builder model request is bounded at 120s in helmd; discovery and Live reach MCP servers.
+  "studio.suggest": 130_000,
+  // Two parallel 15s eligibility reads, then a 60s write, plus transport and tool discovery.
+  "studio.live.action": 100_000,
+  "studio.metadata": 45_000, "studio.live.page": 45_000, "studio.publish": 45_000,
+  "system.update_check": 35_000, "system.update_apply": 35_000,
+};
+
 export class HelmClient implements HelmTransport {
   private socket?: WebSocket;
   private timer?: ReturnType<typeof setTimeout>;
@@ -190,57 +194,14 @@ export class HelmClient implements HelmTransport {
     return RpcMethods[method].output.parse(result) as RpcOutput<M>;
   }
 
-
-  private hubApi?: HubAutomationsApi;
-  private get hubAutomations(): HubAutomationsApi {
-    return this.hubApi ??= hubAutomationsApi((method, params, signal) => this.callSystem(method, params, signal));
-  }
-
-  hubStatus(...args: Parameters<HubAutomationsApi["hubStatus"]>) { return this.hubAutomations.hubStatus(...args); }
-  hubConfigure(...args: Parameters<HubAutomationsApi["hubConfigure"]>) { return this.hubAutomations.hubConfigure(...args); }
-  hubTest(...args: Parameters<HubAutomationsApi["hubTest"]>) { return this.hubAutomations.hubTest(...args); }
-  hubSyncNow(...args: Parameters<HubAutomationsApi["hubSyncNow"]>) { return this.hubAutomations.hubSyncNow(...args); }
-  hubTemplateGet(...args: Parameters<HubAutomationsApi["hubTemplateGet"]>) { return this.hubAutomations.hubTemplateGet(...args); }
-  hubTemplateApply(...args: Parameters<HubAutomationsApi["hubTemplateApply"]>) { return this.hubAutomations.hubTemplateApply(...args); }
-  secretsSet(...args: Parameters<HubAutomationsApi["secretsSet"]>) { return this.hubAutomations.secretsSet(...args); }
-  mcpOAuthStart(...args: Parameters<HubAutomationsApi["mcpOAuthStart"]>) { return this.hubAutomations.mcpOAuthStart(...args); }
-  mcpOAuthStatus(...args: Parameters<HubAutomationsApi["mcpOAuthStatus"]>) { return this.hubAutomations.mcpOAuthStatus(...args); }
-  mcpOAuthRefresh(...args: Parameters<HubAutomationsApi["mcpOAuthRefresh"]>) { return this.hubAutomations.mcpOAuthRefresh(...args); }
-  mcpOAuthDisconnect(...args: Parameters<HubAutomationsApi["mcpOAuthDisconnect"]>) { return this.hubAutomations.mcpOAuthDisconnect(...args); }
-  issuesList(...args: Parameters<HubAutomationsApi["issuesList"]>) { return this.hubAutomations.issuesList(...args); }
-  issuesCreate(...args: Parameters<HubAutomationsApi["issuesCreate"]>) { return this.hubAutomations.issuesCreate(...args); }
-  issuesUpdateStatus(...args: Parameters<HubAutomationsApi["issuesUpdateStatus"]>) { return this.hubAutomations.issuesUpdateStatus(...args); }
-  automationsList(...args: Parameters<HubAutomationsApi["automationsList"]>) { return this.hubAutomations.automationsList(...args); }
-  automationsGet(...args: Parameters<HubAutomationsApi["automationsGet"]>) { return this.hubAutomations.automationsGet(...args); }
-  automationsSave(...args: Parameters<HubAutomationsApi["automationsSave"]>) { return this.hubAutomations.automationsSave(...args); }
-  automationsDelete(...args: Parameters<HubAutomationsApi["automationsDelete"]>) { return this.hubAutomations.automationsDelete(...args); }
-  automationsToggle(...args: Parameters<HubAutomationsApi["automationsToggle"]>) { return this.hubAutomations.automationsToggle(...args); }
-  automationsRun(...args: Parameters<HubAutomationsApi["automationsRun"]>) { return this.hubAutomations.automationsRun(...args); }
-  automationsRenderUi(...args: Parameters<HubAutomationsApi["automationsRenderUi"]>) { return this.hubAutomations.automationsRenderUi(...args); }
-  automationsRunUiAction(...args: Parameters<HubAutomationsApi["automationsRunUiAction"]>) { return this.hubAutomations.automationsRunUiAction(...args); }
-  automationsRuns(...args: Parameters<HubAutomationsApi["automationsRuns"]>) { return this.hubAutomations.automationsRuns(...args); }
-  automationsPublish(...args: Parameters<HubAutomationsApi["automationsPublish"]>) { return this.hubAutomations.automationsPublish(...args); }
-
   async callSystem<M extends DaemonSystemMethod>(
     method: M, params: DaemonSystemInput<M>, signal?: AbortSignal,
   ): Promise<DaemonSystemOutput<M>> {
     const { input, output } = DaemonSystemMethods[method];
-    const timeoutMs = method === "importer.helm_v1" || method === "importer.muse_bundle" ? 120_000
-      : method === "mesh.add_peer" || method === "mesh.sync" ? 60_000
-      : method === "acp.models" ? 30_000
-      : method === "automations.run" || method === "automations.renderUi" || method === "automations.runUiAction" || method === "automations.publish" ? 90_000
-      : method === "hub.test" || method === "hub.syncNow" || method === "hub.template.get" || method === "hub.template.apply" || method === "hub.template.publish" ? 30_000
-      : method === "mcp.oauth.start" || method === "mcp.oauth.refresh" || method === "mcp.oauth.disconnect" ? 30_000
-      // Studio: the App Builder model request is bounded at 120s in helmd; discovery and Live reach MCP servers.
-      : method === "studio.suggest" ? 130_000
-      // Two parallel 15s eligibility reads, then a 60s write, plus transport and tool discovery.
-      : method === "studio.live.action" ? 100_000
-      : method === "studio.metadata" || method === "studio.live.page" || method === "studio.publish" ? 45_000
-      : method === "system.update_check" || method === "system.update_apply" ? 35_000 : undefined;
-    return output.parse(await this.requestRpc(method, input.parse(params), signal, timeoutMs)) as DaemonSystemOutput<M>;
+    return output.parse(await this.requestRpc(method, input.parse(params), signal, SLOW_RPC_TIMEOUT_MS[method])) as DaemonSystemOutput<M>;
   }
 
-  private async requestRpc(method: string, params: unknown, signal?: AbortSignal, timeoutMs = 6500): Promise<unknown> {
+  private async requestRpc(method: string, params: unknown, signal?: AbortSignal, timeoutMs = RPC_TIMEOUT_MS): Promise<unknown> {
     const id = newId("command");
     const payload = { id, method, params };
     const controller = new AbortController();

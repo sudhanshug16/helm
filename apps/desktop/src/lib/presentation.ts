@@ -1,38 +1,18 @@
 import {
-  isSyncActive, isTerminalRunStatus, type AgentRun, type DecisionRequest, type MemoryFact, type PeerSyncProgress, type Project, type ProjectId,
-  type TaskStatus, type TaskDomain, type Task, type WorkingMemoryBlock,
+  isSyncActive, isTerminalRunStatus, type AgentRun, type PeerSyncProgress, type Project, type ProjectId,
+  type TaskStatus, type Task,
 } from "@helm/protocol";
 
 export const taskStatuses: Record<TaskStatus, string> = {
   backlog: "Backlog", working: "Working", needs_decision: "Needs decision", blocked: "Blocked",
   in_review: "In review", parked: "Parked", ready: "Ready", shipped: "Shipped", archived: "Archived",
 };
-export const domains: Record<TaskDomain, string> = { hybrid: "All", engineering: "Engineering", ops: "Ops" };
-export const domainTags: Record<TaskDomain, string> = { hybrid: "Hybrid", engineering: "Eng", ops: "Ops" };
 
 export const textLabel = (value: string) => value.replaceAll("_", " ").replace(/^./, (letter) => letter.toUpperCase());
-export const matchesDomain = (task: Task, domain: TaskDomain) => domain === "hybrid" || task.domain === domain || task.domain === "hybrid";
 /* ------------------------------- projects ------------------------------- */
 
 /** `null` = All projects: everything matches. Otherwise only that project's items. */
 export const matchesProject = (projectId: ProjectId | undefined, active: ProjectId | null) => active === null || projectId === active;
-
-/** A decision belongs to its own project, else to its linked task's project. */
-export function decisionProjectId(decision: DecisionRequest, tasks: readonly Task[]): ProjectId | undefined {
-  return decision.projectId ?? (decision.taskId ? tasks.find((task) => task.id === decision.taskId)?.projectId : undefined);
-}
-
-/** Decisions for the project, plus decisions whose linked task is in it. */
-export const matchesDecisionProject = (decision: DecisionRequest, tasks: readonly Task[], active: ProjectId | null) =>
-  active === null || decision.projectId === active || (!!decision.taskId && tasks.some((task) => task.id === decision.taskId && task.projectId === active));
-
-/** Working blocks: with a project selected, that project's blocks plus every non-project (Global / role / task) block. */
-export const matchesBlockProject = (block: WorkingMemoryBlock, active: ProjectId | null) =>
-  active === null || block.scope !== "project" || block.scopeId === active;
-
-/** Facts: the project's plus Global, unless looking across all projects. */
-export const matchesFactProject = (fact: MemoryFact, active: ProjectId | null, allProjects = false) =>
-  active === null || allProjects || !fact.scopeProjectId || fact.scopeProjectId === active;
 
 export const activeProjects = (projects: readonly Project[]) =>
   projects.filter((project) => !project.archivedAt).sort((a, b) => a.name.localeCompare(b.name));
@@ -40,8 +20,13 @@ export const activeProjects = (projects: readonly Project[]) =>
 export const projectById = (projects: readonly Project[], id: string | undefined) => (id ? projects.find((project) => project.id === id) : undefined);
 
 export const sortTasks = (a: Task, b: Task) => b.updatedAt.localeCompare(a.updatedAt) || b.id.localeCompare(a.id);
-export const priorityTone = { urgent: "bad", high: "warn", normal: "quiet", low: "quiet" } as const;
 export const roleIcons = { orchestrator: "Orbit", builder: "Code", support: "Headphones", bizops: "Layers", growth: "TrendingUp" } as const;
+
+/** A date-only string is that calendar day here: `new Date("2026-12-18")` is UTC midnight, the day before west of UTC. */
+export function parseDate(value: string | number): Date {
+  const day = typeof value === "string" ? /^\s*(\d{4})-(\d{2})-(\d{2})\s*$/.exec(value) : null;
+  return new Date(day ? `${day[1]}-${day[2]}-${day[3]}T00:00:00` : value);
+}
 
 /**
  * A `format` that reuses its Intl.DateTimeFormat: building one costs far more than formatting, and list rows format
@@ -118,9 +103,6 @@ export function latestRun(runs: readonly AgentRun[], threadId?: string): AgentRu
   }
   return latest;
 }
-
-/** Runs that still hold the agent: queued, running, or parked on a decision / input. */
-export const isLiveRun = (run: AgentRun) => !isTerminalRunStatus(run.status);
 
 /** Finished runs, most recently finished first. */
 export function recentRuns(runs: readonly AgentRun[], limit = 50): AgentRun[] {

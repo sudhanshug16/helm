@@ -5,9 +5,8 @@
  *
  * Writes `resources/bin/helmd` (`helmd.exe` on Windows); electron-builder ships that directory as
  * `<app resources>/bin` (`extraResources` in electron-builder.yml), where `electron/sidecar.ts`
- * finds it. Without `--target` the host platform is used. Older Rust-triple targets
- * (`aarch64-apple-darwin`, …) are still accepted. The release version is forwarded through
- * HELM_BUILD_VERSION to `packages/daemon/scripts/build-binary.ts`.
+ * finds it. Without `--target` the host platform is used. The release version is
+ * forwarded through HELM_BUILD_VERSION to `packages/daemon/scripts/build-binary.ts`.
  *
  * macOS targets built on a Mac also get `resources/bin/helm-modifier-key`, the CGEventTap helper that
  * lets a bare modifier (Right Option, Fn, …) act as the Dictation hotkey (`electron/modifier-hotkey.ts`), and
@@ -29,15 +28,6 @@ export const SIDECAR_TARGETS = {
 
 export type SidecarTarget = keyof typeof SIDECAR_TARGETS;
 
-/** Rust triples used by the former Tauri build, mapped to the new target names. */
-const TARGET_ALIASES: Record<string, SidecarTarget> = {
-  "aarch64-apple-darwin": "darwin-arm64",
-  "x86_64-apple-darwin": "darwin-x64",
-  "x86_64-unknown-linux-gnu": "linux-x64",
-  "x86_64-pc-windows-msvc": "windows-x64",
-  "win32-x64": "windows-x64",
-};
-
 const DESKTOP_DIR = resolve(import.meta.dir, "..");
 const DAEMON_BUILD = resolve(DESKTOP_DIR, "../../packages/daemon/scripts/build-binary.ts");
 
@@ -45,9 +35,9 @@ export function isSidecarTarget(value: string): value is SidecarTarget {
   return Object.hasOwn(SIDECAR_TARGETS, value);
 }
 
-/** Canonical target for a name or alias; undefined when unsupported. */
+/** The target with this name; undefined when unsupported. */
 export function resolveTarget(value: string): SidecarTarget | undefined {
-  return isSidecarTarget(value) ? value : TARGET_ALIASES[value];
+  return isSidecarTarget(value) ? value : undefined;
 }
 
 /** Target for the machine running this script. */
@@ -101,12 +91,6 @@ export function swiftHelperPlan(name: MacSwiftHelper, target: SidecarTarget, hos
 /** `swiftc` invocation for the modifier-key helper; undefined when the target or host is not macOS. */
 export function modifierKeyHelperPlan(target: SidecarTarget, hostPlatform: string = process.platform, desktopDir = DESKTOP_DIR) {
   const plan = swiftHelperPlan("helm-modifier-key", target, hostPlatform, desktopDir);
-  return plan && { outfile: plan.outfile, command: plan.command };
-}
-
-/** `swiftc` invocation for the Point & Ask Accessibility hit-tester; undefined when the target or host is not macOS. */
-export function screenPointHelperPlan(target: SidecarTarget, hostPlatform: string = process.platform, desktopDir = DESKTOP_DIR) {
-  const plan = swiftHelperPlan("helm-screen-point", target, hostPlatform, desktopDir);
   return plan && { outfile: plan.outfile, command: plan.command };
 }
 
@@ -219,7 +203,6 @@ if (import.meta.main) {
   console.log(`helmd sidecar ${plan.target} (${plan.bunTarget}) -> ${plan.outfile}`);
   const result = Bun.spawnSync([process.execPath, DAEMON_BUILD, `--target=${plan.bunTarget}`, `--outfile=${plan.outfile}`], {
     cwd: dirname(dirname(DAEMON_BUILD)),
-    env: { ...process.env, ...(process.env.HELM_BUILD_VERSION && { HELM_BUILD_VERSION: process.env.HELM_BUILD_VERSION }) },
     stdio: ["inherit", "inherit", "inherit"],
   });
   if (result.exitCode !== 0) {

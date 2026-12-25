@@ -51,7 +51,7 @@ async function fakeExtension(url: string, token = CHROME_TOKEN) {
 describe("Chrome extension relay hub", () => {
   test("rejects a bad pairing token", async () => {
     const ext = await fakeExtension(b.url, "wrong");
-    const failed = await ext.waitFor("auth_failed");
+    await ext.waitFor("auth_failed");
     ext.close();
   });
 

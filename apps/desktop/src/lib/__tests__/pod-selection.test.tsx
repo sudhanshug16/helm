@@ -2,6 +2,8 @@ import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from
 import { renderToStaticMarkup } from "react-dom/server";
 import { encodeMeshJoinCode, newId, nowIso, parseRpcParams, PROTOCOL_VERSION, RpcMethods, RpcRequest, type PodNode, type RpcMethod } from "@helm/protocol";
 import type { ServerWebSocket } from "bun";
+import "../../__tests__/helpers/local-storage";
+import { waitFor } from "../../__tests__/helpers/wait";
 import { useHelmStore } from "../../store/useHelmStore";
 import { ConnectPodScreen, pairedPodChoices, PairedPodsList } from "../../components/ConnectPodScreen";
 import { DEFAULT_DAEMON } from "../helm-client";
@@ -12,22 +14,6 @@ import {
 
 // The client closes a silent event stream after 6.5s and reconnects: leave room for that recovery.
 setDefaultTimeout(15_000);
-
-const memory = new Map<string, string>();
-if (!globalThis.localStorage) {
-  Object.defineProperty(globalThis, "localStorage", {
-    configurable: true,
-    writable: true,
-    value: {
-      getItem: (key: string) => memory.get(key) ?? null,
-      setItem: (key: string, value: string) => void memory.set(key, value),
-      removeItem: (key: string) => void memory.delete(key),
-      clear: () => memory.clear(),
-      key: () => null,
-      get length() { return memory.size; },
-    } as Storage,
-  });
-}
 
 /** A small Helm pod: public `/health` (with optional delay), the RPCs a snapshot needs, and the event stream. */
 function healthPod({ name, healthDelayMs = 0, podId = newId("pod") }: { name: string; healthDelayMs?: number; podId?: string }) {
@@ -73,16 +59,6 @@ function healthPod({ name, healthDelayMs = 0, podId = newId("pod") }: { name: st
   });
   selfUrl = server.url.origin;
   return { origin: server.url.origin, podId, name, stop() { server.stop(true); } };
-}
-
-async function waitFor<T>(read: () => T | undefined | false, label: string, timeoutMs = 10_000): Promise<T> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const value = read();
-    if (value) return value;
-    await Bun.sleep(20);
-  }
-  throw new Error(`Timed out waiting for ${label}`);
 }
 
 // Never let a real helmd on this machine's 127.0.0.1:4242 answer the tests' probes.
@@ -151,14 +127,13 @@ describe("fastest-pod selection", () => {
       "http://faster.test/health": answer("pod_fast", 1),
       "http://down.test/health": hang,
     };
-    const late: PodProbe[] = [];
     const started = performance.now();
     const probes = await probeUntilFastest(["http://local.test", "http://faster.test", "http://down.test"], {
-      request: (url, init) => routes[url]!(url, init), timeoutMs: 2000, graceMs: () => 60, onProbe: (item) => late.push(item),
+      request: (url, init) => routes[url]!(url, init), timeoutMs: 2000, graceMs: () => 60,
     });
     expect(performance.now() - started).toBeLessThan(1000);
     expect(probes.filter((item) => item.ok).map((item) => item.podId).sort()).toEqual(["pod_fast", "pod_local"]);
-    expect(selectFastest(probes)?.podId).toBeDefined();
+    expect(selectFastest(probes)?.podId).toBe("pod_fast");
     expect(await probeUntilFastest([])).toEqual([]);
   });
 

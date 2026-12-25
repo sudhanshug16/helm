@@ -2,7 +2,7 @@ import { afterAll, describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DaemonSystemMethods, RpcMethods } from "@helm/protocol";
+import { DaemonSystemMethods } from "@helm/protocol";
 import { authenticateOwner, isOwnerToken } from "../auth";
 import { resolveConfig } from "../config";
 import {

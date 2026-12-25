@@ -7,7 +7,8 @@ installMockElectron();
 /* ------------------------------ fakes ------------------------------ */
 
 class FakeTrack {
-  stop() {}
+  stopped = false;
+  stop() { this.stopped = true; }
   getSettings() { return { deviceId: "mic_1" }; }
   addEventListener() {}
   label = "Test Mic";
@@ -87,6 +88,9 @@ const spoolEvents: string[] = [];
 let releaseFinish: (() => void) | undefined;
 let finishGate: Promise<void> = Promise.resolve();
 const inserted: string[] = [];
+/** Microphones opened, in order; `micGate` holds the next ones back (a permission prompt). */
+const opened: FakeStream[] = [];
+let micGate: Promise<void> = Promise.resolve();
 const saved: Record<string, PropertyDescriptor | undefined> = {};
 const g = globalThis as Record<string, unknown>;
 const originalCallSystem = useHelmStore.getState().callSystem;
@@ -134,7 +138,12 @@ beforeAll(() => {
     value: {
       mediaDevices: {
         enumerateDevices: async () => [],
-        getUserMedia: async ({ audio }: { audio: MediaTrackConstraints }) => { constraints.push(audio); return new FakeStream(); },
+        getUserMedia: async ({ audio }: { audio: MediaTrackConstraints }) => { constraints.push(audio);
+          await micGate;
+          const stream = new FakeStream();
+          opened.push(stream);
+          return stream;
+        },
       },
     },
   });
@@ -158,6 +167,8 @@ beforeEach(() => {
   calls.length = 0;
   spoolEvents.length = 0;
   inserted.length = 0;
+  opened.length = 0;
+  micGate = Promise.resolve();
   meterByte = 128;
   withScriptProcessor = true;
   finishGate = Promise.resolve();
@@ -403,5 +414,56 @@ describe("dictation recorder PCM compaction + VAD pause-chunking", () => {
     await flush();
     expect(rec.getDictationState()).toMatchObject({ phase: "idle", partialText: undefined });
     expect(calls.some((c) => c.method === "dictation.finalize")).toBe(false);
+  });
+});
+
+describe("starting while the microphone is still opening", () => {
+  const holdMic = () => {
+    let release!: () => void;
+    micGate = new Promise<void>((resolve) => { release = resolve; });
+    return release;
+  };
+
+  test("a second start opens no second session, and the one recording can be stopped", async () => {
+    const rec = await import("../lib/dictation-recorder");
+    const release = holdMic();
+    const before = recorders.length;
+    const first = rec.startDictation();
+    const second = rec.startDictation();
+    const pushToTalk = rec.handleDictationHotkey("start");
+    await flush();
+    release();
+    await Promise.all([first, second, pushToTalk]);
+    expect(opened).toHaveLength(1);
+    expect(recorders.length - before).toBe(1);
+    expect(rec.isDictationRecording()).toBe(true);
+    await rec.cancelDictation();
+    expect(opened[0]!.tracks[0]!.stopped).toBe(true);
+    expect(recorders.at(-1)!.state).toBe("inactive");
+  });
+
+  test("a stop, cancel or second toggle releases the microphone, and the next start works", async () => {
+    const rec = await import("../lib/dictation-recorder");
+    const aborts = [
+      () => rec.handleDictationHotkey("stop"), () => rec.cancelDictation(), () => rec.stopDictation(), () => rec.toggleDictation(),
+    ];
+    for (const abort of aborts) {
+      opened.length = 0;
+      const before = recorders.length;
+      const release = holdMic();
+      const starting = rec.toggleDictation();
+      await flush();
+      await abort();
+      release();
+      await starting;
+      expect(opened).toHaveLength(1);
+      expect(opened[0]!.tracks[0]!.stopped).toBe(true);
+      expect(recorders.length).toBe(before);
+      expect(rec.isDictationRecording()).toBe(false);
+    }
+    micGate = Promise.resolve();
+    await rec.startDictation();
+    expect(rec.isDictationRecording()).toBe(true);
+    await rec.cancelDictation();
   });
 });

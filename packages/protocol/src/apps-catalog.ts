@@ -25,10 +25,10 @@ const categories = [...fields, "categoryField"];
 const scalar = ["valueField"];
 const options = [{ label: "First", value: "first" }, { label: "Second", value: "second" }];
 const catalog = {
-  table: entry("Table", "Data", "Sortable records, joins and confirmed batch actions", { type: "table", columns: [] }, ["columns"]),
+  table: entry("Table", "Data", "Sortable records, joins and confirmed batch actions", { type: "table", columns: [] }),
   filters: entry("Filters", "Inputs", "A group of named query inputs", { type: "filters", fields: [] }),
   text: entry("Text", "Content", "A short note or instructions", { type: "text", text: "Add a note" }),
-  detail: entry("Record detail", "Data", "Fields of one record", { type: "detail", fields: [] }, ["titleField", "fields"]),
+  detail: entry("Record detail", "Data", "Fields of one record", { type: "detail", fields: [] }),
   link: entry("Link", "Navigation", "Go to a page, App or Site", { type: "link", label: "Open page", link: { kind: "page", pageId: "pg_home" } }),
   switch: control("Switch", "Toggle a setting on or off", { kind: "switch" }),
   checkbox: control("Checkbox", "Check a yes or no condition", { kind: "checkbox" }),
@@ -76,7 +76,7 @@ const catalog = {
   jsonExplorer: widget("JSON explorer", "Data", "Inspect one JSON field as a collapsible tree", { kind: "jsonExplorer" }, categories),
   codeViewer: widget("Code viewer", "Data", "Show one text field verbatim with line numbers", { kind: "codeViewer" }, categories),
   custom: entry("Custom component", "Custom", "Compose and reuse a layout with typed properties",
-    { type: "custom", definitionId: "def_example" }, ["fields"]),
+    { type: "custom", definitionId: "def_example" }),
 } satisfies Record<StudioCatalogType, Omit<StudioCatalogEntry, "type">>;
 
 function entry(label: string, group: StudioCatalogEntry["group"], description: string, defaults: StudioComponent, bindings: readonly string[] = []) {
@@ -136,8 +136,6 @@ export function studioFieldBindings(c: StudioComponent): [string, string][] {
   const names = catalog[c.kind].bindings;
   return Object.entries(c).filter((pair): pair is [string, string] => names.includes(pair[0]) && typeof pair[1] === "string");
 }
-
-export const studioComponentFields = (c: StudioComponent): string[] => studioFieldBindings(c).map(([, field]) => field);
 
 /** Keep examples synchronized with Insert. The assistant still submits strict typed ops. */
 export function studioCatalogPrompt(): string {

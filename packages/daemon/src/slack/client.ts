@@ -46,7 +46,6 @@ export interface SlackWorkspaceClientOptions {
   apiBaseUrl?: string;
   sleep?: (ms: number) => Promise<void>;
   now?: () => number;
-  timeoutMs?: number;
 }
 
 export interface SlackDownloadedFile {
@@ -163,7 +162,7 @@ export class SlackWorkspaceClient {
           method: "POST",
           headers,
           body,
-          signal: AbortSignal.timeout(this.opts.timeoutMs ?? 20_000),
+          signal: AbortSignal.timeout(20_000),
         });
       } catch (e) {
         const name = (e as { name?: string })?.name;

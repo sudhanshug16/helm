@@ -1,5 +1,5 @@
 import { Fragment, memo, useMemo, useState, type ReactNode } from "react";
-import { Linking, Pressable, ScrollView, Text, View, type StyleProp, type TextStyle } from "react-native";
+import { Linking, Pressable, ScrollView, Text, View } from "react-native";
 import { copyText } from "../lib/clipboard";
 import { useThemeColors } from "../lib/theme";
 
@@ -273,13 +273,10 @@ function CodeBlock({ code, lang, open }: { code: string; lang?: string; open?: b
   );
 }
 
-export const MarkdownText = memo(function MarkdownText({ text, color, style, selectable = true }: {
-  text: string; color?: string; style?: StyleProp<TextStyle>; selectable?: boolean;
-}) {
+export const MarkdownText = memo(function MarkdownText({ text }: { text: string }) {
   const c = useThemeColors();
   const blocks = useMemo(() => parseMarkdownBlocks(text), [text]);
-  const ink = color ?? c.text;
-  const base: StyleProp<TextStyle> = [{ color: ink, fontSize: 15, lineHeight: 22 }, style];
+  const base = { color: c.text, fontSize: 15, lineHeight: 22 };
   const inline = (value: string): ReactNode => (
     <Inline nodes={parseInline(value)} linkColor={c.accent} codeBg={c.panelAlt} codeColor={c.text} />
   );
@@ -289,7 +286,7 @@ export const MarkdownText = memo(function MarkdownText({ text, color, style, sel
         switch (block.type) {
           case "heading":
             return (
-              <Text key={position} accessibilityRole="header" selectable={selectable}
+              <Text key={position} accessibilityRole="header" selectable
                 style={[base, { fontWeight: "800", fontSize: block.level === 1 ? 21 : block.level === 2 ? 18 : 16, lineHeight: block.level === 1 ? 27 : 24 }]}>
                 {inline(block.text)}
               </Text>
@@ -299,7 +296,7 @@ export const MarkdownText = memo(function MarkdownText({ text, color, style, sel
           case "quote":
             return (
               <View key={position} style={{ borderLeftWidth: 3, borderLeftColor: c.line, paddingLeft: 10 }}>
-                <Text selectable={selectable} style={[base, { color: c.muted }]}>{inline(block.text)}</Text>
+                <Text selectable style={[base, { color: c.muted }]}>{inline(block.text)}</Text>
               </View>
             );
           case "list":
@@ -308,7 +305,7 @@ export const MarkdownText = memo(function MarkdownText({ text, color, style, sel
                 {block.items.map((item, itemIndex) => (
                   <View key={itemIndex} style={{ flexDirection: "row", gap: 8, paddingLeft: 2 }}>
                     <Text style={[base, { color: c.muted, minWidth: block.ordered ? 20 : 10 }]}>{block.ordered ? `${block.start + itemIndex}.` : "•"}</Text>
-                    <Text selectable={selectable} style={[base, { flex: 1 }]}>{inline(item)}</Text>
+                    <Text selectable style={[base, { flex: 1 }]}>{inline(item)}</Text>
                   </View>
                 ))}
               </View>
@@ -316,7 +313,7 @@ export const MarkdownText = memo(function MarkdownText({ text, color, style, sel
           case "rule":
             return <View key={position} style={{ height: 1, backgroundColor: c.line, marginVertical: 4 }} />;
           case "paragraph":
-            return <Text key={position} selectable={selectable} style={base}>{inline(block.text)}</Text>;
+            return <Text key={position} selectable style={base}>{inline(block.text)}</Text>;
         }
       })}
     </View>

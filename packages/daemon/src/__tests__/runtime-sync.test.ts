@@ -5,7 +5,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MESH_TOKEN_HEADER, SIGNATURE_HEADER, signBody } from "../mesh/sync-manager";
-import { cleanupDirs, MESH_TOKEN, openStream, startDaemon, until, type TestDaemon } from "./helpers";
+import { cleanupDirs, MESH_TOKEN, openStream, seedDecision, startDaemon, until, type TestDaemon } from "./helpers";
 
 const HELM_ROLE = helmAgentTemplate();
 
@@ -100,10 +100,7 @@ test("runtime startup fails a run left parked on a retired approval card (asks a
     const { role } = local.upsertRole({ role: HELM_ROLE });
     const thread = local.ensureRoleMainThread(role.id);
     const run = local.startRun({ agentId: role.id, threadId: thread.id });
-    local.requestDecision({
-      roleId: role.id, threadId: thread.id, runId: run.id, requesterType: "owner", requesterName: "Owner",
-      actionTool: "review", summary: "Review changes",
-    });
+    seedDecision(local, { roleId: role.id, threadId: thread.id, runId: run.id, summary: "Review changes" });
     local.updateRunStatus(run.id, "waiting_decision");
     const daemon = await startDaemon({ core: local, script: [{ text: "Recovered" }] });
     try {

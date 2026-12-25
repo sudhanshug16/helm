@@ -6,7 +6,6 @@ export interface BannerNotificationOptions {
   subtitle?: string;
   body?: string;
   silent?: boolean;
-  durationMs?: number;
   onClick?: () => void;
   /** Web App icon as `data:image/(png|jpeg|gif|webp);base64,...`; anything else is ignored. */
   iconDataUrl?: string;

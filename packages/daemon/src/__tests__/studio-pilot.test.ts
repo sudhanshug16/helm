@@ -5,7 +5,6 @@ import {
   type AppDoc,
   AppDocSchema,
   type PageId,
-  type StudioLiveActionResult,
   type StudioLivePageResult,
   type StudioOp,
   type StudioPageState,
@@ -38,7 +37,7 @@ const READ_TOOLS = new Set(["records_query", "records_get", "records_aggregate"]
 type Row = Record<string, unknown>;
 type Schema = Record<string, any>;
 type Viewer = { scopes: string[]; deny: string[] };
-type Logged = { viewer: string; method: string; tool?: string; args?: Record<string, any>; meta?: Record<string, any> };
+type Logged = { viewer: string; method: string; tool?: string; args?: Record<string, any> };
 
 /** Viewer identities, chosen per registration through a plain header (stands in for the OAuth token's owner). */
 const VIEWERS: Record<string, Viewer> = {
@@ -300,14 +299,8 @@ async function startNoScrubs() {
     const eq = (x: unknown, y: unknown) => x !== null && x !== undefined && String(x) === String(y);
     switch (op) {
       case "eq": return eq(actual, value);
-      case "neq": return !eq(actual, value);
       case "in": return (Array.isArray(value) ? value : [value]).some((v) => eq(actual, v));
-      case "gt": return actual != null && cmp(actual, value) > 0;
-      case "gte": return actual != null && cmp(actual, value) >= 0;
-      case "lt": return actual != null && cmp(actual, value) < 0;
-      case "lte": return actual != null && cmp(actual, value) <= 0;
       case "ilike": return actual != null && String(actual).toLowerCase().includes(String(value ?? "").toLowerCase());
-      case "is_null": return value === false ? actual != null : actual == null;
       default: throw new ToolError(`Unsupported op in this fake: ${op}`);
     }
   };
@@ -373,9 +366,7 @@ async function startNoScrubs() {
       const row = data[name]!.find((r) => String(r.id) === String(id));
       if (!row) throw new ToolError(`Couldn't find ${res.klass} with 'id'=${id}`);
       authorize(viewer, res.klass, "show?");
-      const json = serialize(res, row, includes);
-      for (const f of res.extraFields ?? []) json[f] = null;
-      return json;
+      return serialize(res, row, includes);
     },
     records_aggregate(viewer, args, maxRows) {
       const { name, res } = model(viewer, args.resource);
@@ -432,7 +423,7 @@ async function startNoScrubs() {
       if (msg.method === "tools/list") {
         log.push({ viewer: viewerName, method: "tools/list" });
         const tools = Object.entries(TOOLS)
-          .filter(([name, t]) => (t.readOnly || write) && !(name === MARK && viewer.deny.includes("ScrubberOrientationSession#mark_applicant_attended_list?")))
+          .filter(([, t]) => t.readOnly || write)
           .map(([name, t]) => ({ name, description: `${name} (fake)`, inputSchema: t.inputSchema, annotations: { readOnlyHint: t.readOnly, destructiveHint: false } }));
         return rpc(msg.id, { result: { tools } });
       }
@@ -440,7 +431,7 @@ async function startNoScrubs() {
       const name = String(msg.params?.name);
       const args = (msg.params?.arguments ?? {}) as Record<string, any>;
       const meta = msg.params?._meta as Record<string, any> | undefined;
-      log.push({ viewer: viewerName, method: "tools/call", tool: name, args, ...(meta ? { meta } : {}) });
+      log.push({ viewer: viewerName, method: "tools/call", tool: name, args });
       const tool = TOOLS[name];
       if (!tool) return rpc(msg.id, { error: { code: -32602, message: `Unknown tool: ${name}` } });
       const invalid = schemaErrors(tool.inputSchema, args);
@@ -462,7 +453,6 @@ async function startNoScrubs() {
   return {
     url: `http://127.0.0.1:${server.port}/mcp`,
     log,
-    data: () => data,
     reset: () => {
       data = noScrubsData(Date.now());
       log.length = 0;

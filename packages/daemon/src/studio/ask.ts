@@ -95,7 +95,7 @@ export class StudioAskJobs {
     const pageId = studioAskPage(record.draft, input.anchor);
     const turn: StudioAskTurn = { ...input, pageId, id: ulid(), status: "queued", createdAt: now, updatedAt: now };
     this.store.putTurn(turn);
-    this.live?.begin(input.appId, turn.id, "queued");
+    this.live?.begin(input.appId, turn.id);
     if (!this.workers.has(input.appId)) {
       const controller = new AbortController();
       this.workers.set(input.appId, controller);

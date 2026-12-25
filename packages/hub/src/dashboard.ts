@@ -423,20 +423,16 @@ const SCRIPT = `
     if (resetPage) usage.offset = 0;
     syncUsageHash();
     var seq = ++usage.seq;
-    var host = document.getElementById("usage-root");
-    if (host) host.classList.add("u-busy");
     try {
       await fetchUsage();
       if (seq !== usage.seq) return;
-      host = document.getElementById("usage-root");
+      var host = document.getElementById("usage-root");
       if (!host) return;
       HU.hideTip();
       host.innerHTML = HU.render(usage.data, usage.logs, usageUi());
       paintUsageCharts();
     } catch (e) {
       toast(e.message);
-    } finally {
-      if (host) host.classList.remove("u-busy");
     }
   }
   async function pageUsageLogs(dir) {

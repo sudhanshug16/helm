@@ -457,10 +457,10 @@ export interface BridgeHost {
   setPaused(tabId: number, paused: boolean): void;
   /** Emergency stop from helmd: cancel in-flight actions. */
   stopAll(reason?: string): void;
-  /** Open a tab for an agent (without stealing focus unless `activate`). Hosts without it refuse `open_tab`. */
-  openTab?(input: BridgeOpenTabInput): PodBrowserTab | Promise<PodBrowserTab>;
-  /** Close a tab an agent opened; throws for any other tab. Hosts without it refuse `close_tab`. */
-  closeTab?(tabId: number): void | Promise<void>;
+  /** Open a tab for an agent (without stealing focus unless `activate`). */
+  openTab(input: BridgeOpenTabInput): PodBrowserTab | Promise<PodBrowserTab>;
+  /** Close a tab an agent opened; throws for any other tab. */
+  closeTab(tabId: number): void | Promise<void>;
 }
 
 /** Minimal WebSocket surface (the WHATWG `WebSocket` satisfies it). */
@@ -480,15 +480,13 @@ export interface PodBridgeOptions {
   host: BridgeHost;
   createSocket(url: string): BridgeSocket;
   version: string;
-  onStatus?(status: BridgeStatus): void;
-  /** Reconnect backoff (ms) for attempt n (1-based). */
-  backoff?(attempt: number): number;
   setTimer?(fn: () => void, ms: number): unknown;
   clearTimer?(handle: unknown): void;
 }
 
 const OPEN = 1;
 
+/** Reconnect backoff (ms) for attempt n (1-based). */
 export const defaultBackoff = (attempt: number) => Math.min(30_000, 500 * 2 ** Math.min(attempt - 1, 6));
 
 /** One Helm tab as the hub sees it. */
@@ -542,10 +540,6 @@ export class PodBridge {
       try { socket.close(1000, "Helm Desktop disconnected"); } catch { /* already closed */ }
     }
     this.setStatus({ state: "idle" });
-  }
-
-  get connected(): boolean {
-    return this.authed;
   }
 
   /** Called by the host whenever tabs change: delegate new tabs, revoke closed ones, mirror pause state. */
@@ -663,7 +657,6 @@ export class PodBridge {
   private async openTab(msg: Extract<ChromeExtMessage, { type: "open_tab" }>): Promise<void> {
     const { requestId } = msg;
     const fail = (error: string) => this.send({ type: "open_tab_result", requestId, ok: false, error });
-    if (!this.opts.host.openTab) return fail("This Helm Desktop cannot open tabs for agents");
     let tab: PodBrowserTab;
     try {
       tab = await this.opts.host.openTab({
@@ -683,7 +676,6 @@ export class PodBridge {
   private async closeTab(msg: Extract<ChromeExtMessage, { type: "close_tab" }>): Promise<void> {
     const { requestId } = msg;
     const fail = (error: string) => this.send({ type: "close_tab_result", requestId, ok: false, error });
-    if (!this.opts.host.closeTab) return fail("This Helm Desktop cannot close tabs for agents");
     try {
       await this.opts.host.closeTab(msg.tabId);
     } catch (error) {
@@ -732,7 +724,7 @@ export class PodBridge {
     if (this.stopped) return;
     this.attempt += 1;
     this.setStatus({ state: "disconnected", origin: this.target?.origin, error });
-    const delay = (this.opts.backoff ?? defaultBackoff)(this.attempt);
+    const delay = defaultBackoff(this.attempt);
     const set = this.opts.setTimer ?? ((fn: () => void, ms: number) => setTimeout(fn, ms));
     this.timer = set(() => { this.timer = undefined; this.open(); }, delay);
   }
@@ -758,9 +750,5 @@ export class PodBridge {
 
   private setStatus(status: BridgeStatus): void {
     this.status = status;
-    this.opts.onStatus?.(status);
   }
 }
-
-/** Parse an incoming action request defensively (fills schema defaults such as `timeoutMs`). */
-export const parseActionRequest = (raw: unknown) => BrowserActionRequest.parse(raw);

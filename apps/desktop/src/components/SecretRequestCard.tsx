@@ -94,10 +94,7 @@ export function SecretRequestCard({ request, compact = false, showThreadLink = f
   const [values, setValues] = useState<Record<string, string>>({});
   const action = useAction();
   const missing = missingSecretFields(request, values);
-  const submit = () => {
-    const snapshot = values;
-    void action.run(() => submitSecretValues(request, snapshot, () => setValues({})));
-  };
+  const submit = () => void action.run(() => submitSecretValues(request, values, () => setValues({})));
   const cancel = () => {
     setValues({});
     void action.run(() => cancelSecretRequest(request));

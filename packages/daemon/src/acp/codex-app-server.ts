@@ -29,7 +29,6 @@ import {
   type AgentRun,
   type MessageId,
   type ReasoningEffort,
-  type RiskClass,
   type Thread,
   type ToolCall,
   type ToolCallStatus,
@@ -47,18 +46,11 @@ import { abortError, InternalBackendUnavailableError, InternalToolUseError, type
 import { toReasoningEffort } from "./models";
 import { findExecutable, type Env } from "./presets";
 import { nextCursor, promptKey, promptTurn, steeredCursor, volatileBlock, type VolatileCursor } from "./prompt";
-import { riskFor, type AcpRunnerOptions, type AcpTurnInput, type AcpTurnResult } from "./runner";
+import type { AcpRunnerOptions, AcpTurnInput, AcpTurnResult } from "./runner";
 
 /* -------------------------------------------------------------------------- */
 /* Wire types (subset of `codex app-server generate-ts`, codex-cli 0.176.0)    */
 /* -------------------------------------------------------------------------- */
-
-export type CodexAskForApproval = "untrusted" | "on-request" | "never";
-export type CodexSandboxMode = "read-only" | "workspace-write" | "danger-full-access";
-export type CodexSandboxPolicy =
-  | { type: "dangerFullAccess" }
-  | { type: "readOnly"; networkAccess: boolean }
-  | { type: "workspaceWrite"; writableRoots: string[]; networkAccess: boolean; excludeTmpdirEnvVar: boolean; excludeSlashTmp: boolean };
 
 export interface CodexInitializeResponse {
   userAgent: string;
@@ -443,7 +435,7 @@ function stripHelmSecrets(env: Env): Env {
   return out;
 }
 
-function withTimeout<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
+export function withTimeout<T>(p: Promise<T>, ms: number, what: string): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   return Promise.race([
     p,
@@ -495,38 +487,11 @@ export async function probeCodexAppServerModels(opts: CodexProbeOptions): Promis
 /** Env var (in the app-server's own env) holding the bearer token for Helm's MCP endpoint. Contains `TOKEN` so Codex's default shell env policy keeps it out of agent commands. */
 export const CODEX_MCP_TOKEN_ENV = "HELM_CODEX_MCP_TOKEN";
 
-export interface CodexGateRequest {
-  runId: string;
-  role: AgentRole;
-  thread: Thread;
-  requester: ToolContext["requester"];
-  tool: string;
-  target: string;
-  args: Record<string, unknown>;
-  riskClass: RiskClass;
-  what: string;
-  /** True once the Helm run was cancelled (stop waiting). */
-  cancelled: () => boolean;
-  /** Harness tool kind (`execute`, `edit`, `delete`) and its raw input, for impact classification. */
-  kind?: string;
-  rawInput?: unknown;
-}
-
-export type CodexGateOutcome = { verdict: "allow" | "allow_always" | "deny" | "cancelled"; reason: string };
-
-/**
- * Codex permission mode. Codex runs with full access so ordinary work never prompts; any approval it
- * still raises is granted (the agent follows the owner's Habits & Preferences from its prompt).
- */
-export type ApprovalMode = "open";
-
 export interface CodexAppServerRunnerOptions extends AcpRunnerOptions {
   /** `codex` binary; resolved via PATH + known locations when omitted. */
   command?: string;
   /** Launch args; default `["app-server", "--stdio"]`. */
   args?: string[];
-  /** Replace the built-in permission gate (tests). */
-  gatePermission?: (req: CodexGateRequest) => Promise<CodexGateOutcome>;
   /** Timeout for control requests (`thread/start`, `turn/start`, …). Default 120s. */
   requestTimeoutMs?: number;
 }
@@ -548,7 +513,6 @@ interface Session extends VolatileCursor {
   /** Model / effort the thread started with (restored when the role goes back to "Harness default"). */
   startModel?: string;
   startEffort?: string;
-  approvalMode: ApprovalMode;
   /** Last thread message the Codex thread has processed. */
   lastMessageId?: string;
   /** The previous turn was cancelled / failed before it finished. */
@@ -566,7 +530,6 @@ interface ItemMeta {
 
 interface Turn {
   runId: string;
-  role: AgentRole;
   thread: Thread;
   requester: ToolContext["requester"];
   codexThreadId: string;
@@ -643,11 +606,6 @@ export function codexInternalConfig(userMcpServers: readonly string[]): Record<s
   return config;
 }
 
-/** Codex approval policy + sandbox: full access (the agent checks in with the owner in chat when warranted). */
-export function codexApprovalFor(_mode: ApprovalMode = "open"): { approvalPolicy: CodexAskForApproval; sandbox: CodexSandboxMode; sandboxPolicy: CodexSandboxPolicy } {
-  return { approvalPolicy: "never", sandbox: "danger-full-access", sandboxPolicy: { type: "dangerFullAccess" } };
-}
-
 /** `turn/start` / `turn/steer` input: the text, then each attached image by path (`UserInput` of codex-cli 0.178.0). */
 const codexInput = (text: string, imagePaths: readonly string[] = []): Record<string, unknown>[] => [
   { type: "text", text, text_elements: [] },
@@ -671,7 +629,6 @@ export class CodexAppServerRunner {
   private readonly sessions = new Map<string, Session>();
   private readonly turnsByRun = new Map<string, Turn>();
   private readonly threadLocks = new Map<string, Promise<void>>();
-  private readonly wakeAfter = new Set<string>();
   private readonly closeAfter = new Set<string>();
   private unsubscribe?: () => void;
   private sweepTimer?: ReturnType<typeof setInterval>;
@@ -857,11 +814,6 @@ export class CodexAppServerRunner {
     return this.threadLocks.has(threadId);
   }
 
-  /** Start another run on the thread once its current Codex turn finishes. */
-  requestWake(threadId: string): void {
-    this.wakeAfter.add(threadId);
-  }
-
   hasSession(threadId: string): boolean {
     return this.sessions.has(threadId);
   }
@@ -922,7 +874,7 @@ export class CodexAppServerRunner {
     );
   }
 
-  /** Cancel the Codex turn for a Helm run: `turn/interrupt`, release pending approval waits, hard-kill after a grace period. */
+  /** Cancel the Codex turn for a Helm run: `turn/interrupt`, hard-kill after a grace period. */
   cancel(runId: string): boolean {
     const turn = this.turnsByRun.get(runId);
     if (!turn || turn.cancelled) return false;
@@ -961,21 +913,8 @@ export class CodexAppServerRunner {
   }
 
   private afterThreadIdle(input: AcpTurnInput): void {
-    const { core } = this.opts;
     const threadId = input.thread.id;
     if (this.closeAfter.delete(threadId)) this.dropSession(threadId);
-    if (this.wakeAfter.delete(threadId)) {
-      const thread = core.getThread(threadId);
-      if (thread && thread.status === "active") {
-        setTimeout(() => {
-          try {
-            core.startRun({ agentId: thread.roleId, threadId, taskId: thread.taskId, targetPodId: core.podId });
-          } catch (e) {
-            this.opts.logger.warn("codex follow-up wake failed", { threadId, error: errorMessage(e) });
-          }
-        }, 0);
-      }
-    }
   }
 
   private async turnLocked(input: AcpTurnInput): Promise<AcpTurnResult> {
@@ -998,7 +937,6 @@ export class CodexAppServerRunner {
     completed.catch(() => {});
     const turn: Turn = {
       runId: input.run.id,
-      role: input.role,
       thread: input.thread,
       requester: input.requester,
       codexThreadId: session.codexThreadId,
@@ -1079,13 +1017,6 @@ export class CodexAppServerRunner {
     const effort = input.role.modelConfig.effort;
     if (effort) params.effort = effort;
     else if (session.startEffort) params.effort = session.startEffort;
-    const mode = this.approvalMode();
-    if (mode !== session.approvalMode) {
-      const a = codexApprovalFor(mode);
-      params.approvalPolicy = a.approvalPolicy;
-      params.sandboxPolicy = a.sandboxPolicy;
-      session.approvalMode = mode;
-    }
     return params;
   }
 
@@ -1142,10 +1073,6 @@ export class CodexAppServerRunner {
     return this.opts.requestTimeoutMs ?? 120_000;
   }
 
-  private approvalMode(): ApprovalMode {
-    return "open";
-  }
-
   private env(): Env {
     const env = stripHelmSecrets(this.opts.env ?? process.env);
     env[CODEX_MCP_TOKEN_ENV] = this.opts.ownerToken;
@@ -1181,14 +1108,14 @@ export class CodexAppServerRunner {
     return this.openThread(conn, input, cwd, key);
   }
 
-  private threadParams(input: AcpTurnInput, cwd: string, mode: ApprovalMode): Record<string, unknown> {
-    const { approvalPolicy, sandbox } = codexApprovalFor(mode);
+  private threadParams(input: AcpTurnInput, cwd: string): Record<string, unknown> {
     const model = input.role.modelConfig.model;
     return {
       cwd,
       ...(model && model !== ACP_DEFAULT_MODEL ? { model } : {}),
-      approvalPolicy,
-      sandbox,
+      // Full access: the agent checks in with the owner in chat when warranted.
+      approvalPolicy: "never",
+      sandbox: "danger-full-access",
       developerInstructions: `<helm-context>\n${input.system}\n\n${HELM_TOOLS_NOTE}\n</helm-context>`,
       config: {
         "mcp_servers.helm": {
@@ -1201,8 +1128,7 @@ export class CodexAppServerRunner {
   }
 
   private async openThread(conn: Conn, input: AcpTurnInput, cwd: string, key: string, resume?: Session): Promise<Session> {
-    const mode = this.approvalMode();
-    const params = this.threadParams(input, cwd, mode);
+    const params = this.threadParams(input, cwd);
     const res = resume
       ? await conn.proc.request<CodexThreadStartResponse>("thread/resume", { threadId: resume.codexThreadId, ...params, excludeTurns: true }, { timeoutMs: this.timeout() })
       : await conn.proc.request<CodexThreadStartResponse>("thread/start", params, { timeoutMs: this.timeout() });
@@ -1217,7 +1143,6 @@ export class CodexAppServerRunner {
       cwd,
       ...(resume?.startModel ? { startModel: resume.startModel } : !model || model === ACP_DEFAULT_MODEL ? (res.model ? { startModel: res.model } : {}) : {}),
       ...(resume?.startEffort ? { startEffort: resume.startEffort } : !input.role.modelConfig.effort && res.reasoningEffort ? { startEffort: res.reasoningEffort } : {}),
-      approvalMode: mode,
       ...(resume?.lastMessageId ? { lastMessageId: resume.lastMessageId } : {}),
       ...(resume?.usageTotal ? { usageTotal: resume.usageTotal } : {}),
       ...(resume?.lastMemoryRev !== undefined ? { lastMemoryRev: resume.lastMemoryRev } : {}),
@@ -1280,7 +1205,7 @@ export class CodexAppServerRunner {
   }
 
   private sweep(): void {
-    const idleMs = this.opts.idleMs ?? 15 * 60_000;
+    const idleMs = 15 * 60_000;
     const now = Date.now();
     for (const [threadId, s] of this.sessions) if (!this.busy(threadId) && now - s.lastUsed > idleMs) this.dropSession(threadId);
     const c = this.conn;
@@ -1453,48 +1378,32 @@ export class CodexAppServerRunner {
     }
     switch (method) {
       case "item/commandExecution/requestApproval": {
-        const decision = await this.approveCommand(turn, p.itemId, p.command, p.cwd, p.reason, p);
-        return { decision: decision === "allow" ? "accept" : decision === "allow_always" ? "acceptForSession" : decision === "deny" ? "decline" : "cancel" };
+        return { decision: this.approveCommand(turn, p.itemId, p.command, p) ? "accept" : "cancel" };
       }
       case "item/fileChange/requestApproval": {
-        const decision = await this.approveFileChange(turn, p.itemId, p.reason, p.grantRoot);
-        return { decision: decision === "allow" ? "accept" : decision === "allow_always" ? "acceptForSession" : decision === "deny" ? "decline" : "cancel" };
+        return { decision: this.approveFileChange(turn, p.itemId, p.grantRoot) ? "accept" : "cancel" };
       }
       case "execCommandApproval": {
         const command = Array.isArray(p.command) ? p.command.join(" ") : p.command;
-        return { decision: legacyDecision(await this.approveCommand(turn, p.callId, command, p.cwd, p.reason, p)) };
+        return { decision: this.approveCommand(turn, p.callId, command, p) ? "approved" : "abort" };
       }
       case "applyPatchApproval": {
         if (turn && p.fileChanges && typeof p.fileChanges === "object") {
           const paths = Object.keys(p.fileChanges);
           turn.itemMeta.set(String(p.callId), { kind: "edit", title: `Edit ${paths.join(", ")}`.slice(0, 200), target: paths[0] ?? "", input: { paths } });
         }
-        return { decision: legacyDecision(await this.approveFileChange(turn, p.callId, p.reason, p.grantRoot)) };
+        return { decision: this.approveFileChange(turn, p.callId, p.grantRoot) ? "approved" : "abort" };
       }
       case "item/permissions/requestApproval": {
-        const gate = await this.gateFor(turn, p.itemId, {
-          kind: "other",
-          tool: "acp.other",
-          target: String(p.reason || p.cwd || "additional permissions").slice(0, 500),
-          args: { permissions: preview(p.permissions), ...(p.reason ? { reason: p.reason } : {}), ...(p.cwd ? { cwd: p.cwd } : {}) },
-          what: `grant extra permissions${p.reason ? ` (${p.reason})` : ""}`,
-        });
-        const allowed = gate === "allow" || gate === "allow_always";
-        return { permissions: allowed ? grantedPermissions(p.permissions) : {}, scope: gate === "allow_always" ? "session" : "turn" };
+        const granted = this.approve(turn, p.itemId, { tool: "acp.other", title: `grant extra permissions${p.reason ? ` (${p.reason})` : ""}` });
+        return { permissions: granted ? grantedPermissions(p.permissions) : {}, scope: "turn" };
       }
       case "mcpServer/elicitation/request": {
         const server = String(p.serverName ?? "");
-        // Helm's own MCP server gates every call itself (ToolRegistry policy + decision model).
+        // Helm's own MCP tools are always allowed; ToolRegistry.invoke checks owner-only access and worker scope.
         if (server.trim().toLowerCase() === "helm") return { action: "accept", content: {}, _meta: null };
         if (p.mode === "url") return { action: "decline", content: null, _meta: null };
-        const gate = await this.gateFor(turn, undefined, {
-          kind: "other",
-          tool: "acp.other",
-          target: `mcp:${server}`,
-          args: { server, message: String(p.message ?? "").slice(0, 1000) },
-          what: `answer MCP server ${server}: ${String(p.message ?? "").slice(0, 120)}`,
-        });
-        return gate === "allow" || gate === "allow_always" ? { action: "accept", content: {}, _meta: null } : { action: gate === "deny" ? "decline" : "cancel", content: null, _meta: null };
+        return this.approve(turn) ? { action: "accept", content: {}, _meta: null } : { action: "cancel", content: null, _meta: null };
       }
       case "item/tool/requestUserInput":
         // Helm cannot answer interactive questions mid-turn; the agent should ask in its reply instead.
@@ -1506,87 +1415,49 @@ export class CodexAppServerRunner {
     }
   }
 
-  private async approveCommand(turn: Turn | undefined, itemId: unknown, command: unknown, cwd: unknown, reason: unknown, raw: Record<string, any>): Promise<CodexGateOutcome["verdict"]> {
+  private approveCommand(turn: Turn | undefined, itemId: unknown, command: unknown, p: Record<string, any>): boolean {
     const known = turn && typeof itemId === "string" ? turn.itemMeta.get(itemId) : undefined;
     const cmd = typeof command === "string" && command ? command : known?.target ?? "";
-    const network = raw.networkApprovalContext;
-    const rawInput = { command: cmd, ...(typeof cwd === "string" ? { cwd } : {}), ...(reason ? { reason } : {}), ...(network ? { network } : {}) };
-    return this.gateFor(turn, itemId, {
-      kind: "execute",
+    return this.approve(turn, itemId, {
       tool: "acp.execute",
-      target: (cmd || String(reason ?? "command")).slice(0, 500),
-      args: { title: cmd || "command", input: preview(rawInput), command: cmd || null, ...(typeof cwd === "string" ? { cwd } : {}) },
-      what: cmd ? `run \`${cmd.slice(0, 200)}\`` : "run a command",
-      rawInput,
+      title: cmd ? `run \`${cmd.slice(0, 200)}\`` : "run a command",
+      input: {
+        command: cmd,
+        ...(typeof p.cwd === "string" ? { cwd: p.cwd } : {}),
+        ...(p.reason ? { reason: p.reason } : {}),
+        ...(p.networkApprovalContext ? { network: p.networkApprovalContext } : {}),
+      },
     });
   }
 
-  private async approveFileChange(turn: Turn | undefined, itemId: unknown, reason: unknown, grantRoot: unknown): Promise<CodexGateOutcome["verdict"]> {
+  private approveFileChange(turn: Turn | undefined, itemId: unknown, grantRoot: unknown): boolean {
     const known = turn && typeof itemId === "string" ? turn.itemMeta.get(itemId) : undefined;
-    const kind = known?.kind === "delete" ? "delete" : "edit";
-    const target = (known?.target || (typeof grantRoot === "string" ? grantRoot : "") || "file change").slice(0, 500);
-    return this.gateFor(turn, itemId, {
-      kind,
-      tool: `acp.${kind}`,
-      target,
-      args: { title: known?.title ?? "Edit files", ...(known?.input !== undefined ? { input: preview(known.input) } : {}), ...(reason ? { reason } : {}), ...(grantRoot ? { grantRoot } : {}) },
-      what: known?.title ? known.title.charAt(0).toLowerCase() + known.title.slice(1) : `${kind} ${target}`,
-      rawInput: known?.input,
+    return this.approve(turn, itemId, {
+      tool: known?.kind === "delete" ? "acp.delete" : "acp.edit",
+      title: `edit ${(typeof grantRoot === "string" && grantRoot) || "file change"}`.slice(0, 500),
+      input: known?.input,
     });
   }
 
-  private async gateFor(
-    turn: Turn | undefined,
-    itemId: unknown,
-    a: { kind: string; tool: string; target: string; args: Record<string, unknown>; what: string; rawInput?: unknown },
-  ): Promise<CodexGateOutcome["verdict"]> {
-    if (!turn || turn.cancelled) return "cancelled";
-    const req: CodexGateRequest = {
-      runId: turn.runId,
-      role: turn.role,
-      thread: turn.thread,
-      requester: turn.requester,
-      tool: a.tool,
-      target: a.target,
-      args: a.args,
-      riskClass: riskFor(a.kind, a.target, a.rawInput),
-      what: a.what,
-      cancelled: () => turn.cancelled,
-      kind: a.kind,
-      ...(a.rawInput !== undefined ? { rawInput: a.rawInput } : {}),
-    };
-    const id = typeof itemId === "string" && itemId ? itemId : undefined;
-    const before = id ? turn.toolCalls.get(id)?.status : undefined;
-    const record = (status: ToolCallStatus, extra: Partial<ToolCall> = {}) => {
-      if (!id) return;
-      const prev = turn.toolCalls.get(id);
-      const meta = turn.itemMeta.get(id);
-      turn.toolCalls.set(id, {
+  /**
+   * Answer a Codex approval request (same as `AcpRunner`): granted unless the run was cancelled. The
+   * request is recorded as a tool call when Codex named an item it has not announced yet.
+   */
+  private approve(turn: Turn | undefined, itemId?: unknown, call?: { tool: string; title: string; input?: unknown }): boolean {
+    if (!turn || turn.cancelled) return false;
+    if (call && typeof itemId === "string" && itemId) {
+      const prev = turn.toolCalls.get(itemId);
+      turn.toolCalls.set(itemId, {
         ...prev,
-        id,
-        tool: prev?.tool ?? a.tool,
-        input: prev?.input ?? { title: meta?.title ?? a.what, ...(a.rawInput !== undefined ? { input: preview(a.rawInput) } : {}) },
-        status,
+        id: itemId,
+        tool: prev?.tool ?? call.tool,
+        input: prev?.input ?? { title: turn.itemMeta.get(itemId)?.title ?? call.title, ...(call.input !== undefined ? { input: preview(call.input) } : {}) },
+        status: !prev || prev.status === "blocked" ? "pending" : prev.status,
         startedAt: prev?.startedAt ?? new Date().toISOString(),
-        ...extra,
       });
-      if (!turn.cancelled) this.publishToolCall(turn, id);
-    };
-    const gate = this.opts.gatePermission ? await this.opts.gatePermission(req) : await this.gate(turn, req);
-    if (id) {
-      const prev = turn.toolCalls.get(id)?.status;
-      const resumed: ToolCallStatus = before && before !== "blocked" ? before : "pending";
-      record(gate.verdict === "deny" || gate.verdict === "cancelled" ? "blocked" : prev === "blocked" ? resumed : (prev ?? "pending"), {
-        ...(gate.verdict === "deny" ? { error: gate.reason } : {}),
-      });
+      this.publishToolCall(turn, itemId);
     }
-    return gate.verdict;
-  }
-
-  /** Permission gate (same semantics as `AcpRunner`): granted unless the run was cancelled. */
-  private async gate(turn: Turn, _a: CodexGateRequest): Promise<CodexGateOutcome> {
-    if (turn.cancelled) return { verdict: "cancelled", reason: "run cancelled" };
-    return { verdict: "allow", reason: "granted" };
+    return true;
   }
 }
 
@@ -1689,13 +1560,6 @@ export function describeItem(item: CodexThreadItem): ItemDescription | undefined
     default:
       return undefined;
   }
-}
-
-function legacyDecision(v: CodexGateOutcome["verdict"]): unknown {
-  if (v === "allow") return "approved";
-  if (v === "allow_always") return "approved_for_session";
-  if (v === "deny") return { denied: { rejection: "Denied by Helm policy" } };
-  return "abort";
 }
 
 /** `RequestPermissionProfile` (nullable fields) → `GrantedPermissionProfile` (optional fields). */

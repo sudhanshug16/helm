@@ -1,5 +1,6 @@
 import type { BrowserAction, BrowserActionResult } from "@helm/protocol/mesh";
 import { AGENT_SCREENSHOT, agentScreenshotParams, type ScreenshotMetrics } from "../../../../packages/daemon/src/browser/agent-screenshot";
+import { keyChord } from "../../../../packages/daemon/src/browser/cdp-input";
 import type { CdpMethod } from "./cdp-policy";
 
 interface AxNode {
@@ -123,11 +124,7 @@ export async function runBrowserAction(
         if (!editable.has(reference.role)) throw new Error("This element does not accept text");
         await cdp("DOM.focus", node);
         await cdp("Input.insertText", { text: action.text });
-        if (action.submit) {
-          const enter = { key: "Enter", code: "Enter", windowsVirtualKeyCode: 13 };
-          await cdp("Input.dispatchKeyEvent", { ...enter, type: "rawKeyDown" });
-          await cdp("Input.dispatchKeyEvent", { ...enter, type: "keyUp" });
-        }
+        if (action.submit) for (const event of keyChord("Enter")) await cdp("Input.dispatchKeyEvent", event);
         return {};
       }
       await cdp("DOM.scrollIntoViewIfNeeded", node);
@@ -169,15 +166,18 @@ export async function runBrowserAction(
         await inspectTarget(cdp, reference);
         await cdp("DOM.focus", { backendNodeId: reference.backendNodeId });
       }
-      const payload = { key: action.key, ...(action.modifiers ? { modifiers: action.modifiers } : {}) };
-      await cdp("Input.dispatchKeyEvent", { ...payload, type: "rawKeyDown" });
-      await cdp("Input.dispatchKeyEvent", { ...payload, type: "keyUp" });
+      const events = keyChord(action.key, action.modifiers);
+      if (!action.ref && events[0]!.text && events[0]!.key !== "Enter") {
+        // Without a ref nothing was inspected, and the text could land in a focused password field.
+        throw new Error("Pass the ref of the field to type into, from a fresh ARIA snapshot.");
+      }
+      for (const event of events) await cdp("Input.dispatchKeyEvent", event);
       return {};
     }
     case "scroll": {
-      const amt = action.amount ?? 500;
-      const deltaX = action.direction === "left" ? -amt : action.direction === "right" ? amt : 0;
-      const deltaY = action.direction === "up" ? -amt : action.direction === "down" ? amt : 0;
+      const { amount, direction } = action;
+      const deltaX = direction === "left" ? -amount : direction === "right" ? amount : 0;
+      const deltaY = direction === "up" ? -amount : direction === "down" ? amount : 0;
       await cdp("Input.dispatchMouseEvent", { type: "mouseWheel", x: 100, y: 100, deltaX, deltaY });
       return {};
     }
@@ -188,6 +188,6 @@ export async function runBrowserAction(
     case "go_back":
     case "go_forward":
     case "reload":
-      throw new Error(`Action "${action.kind}" is only supported in Helm's pod browser.`);
+      throw new Error(`Action "${action.kind}" is only supported in Helm's pod or desktop browser.`);
   }
 }

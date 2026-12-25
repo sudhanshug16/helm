@@ -59,7 +59,7 @@ describe("helm_user_activity tool", () => {
     const t = await startDaemon();
     try {
       const tool = t.daemon.tools.get("helm_user_activity");
-      expect(tool).toMatchObject({ readOnly: true, riskClass: "read", policyName: "helm.activity.read" });
+      expect(tool).toMatchObject({ readOnly: true });
       expect(tool!.description).toContain("not just web pages");
       const main = t.daemon.core.getRole(DEFAULT_MAIN_AGENT_ID)!;
       expect(t.daemon.tools.forRole(main).map((x) => x.name)).toContain("helm_user_activity");

@@ -99,10 +99,10 @@ export function normalizeTzOffset(value: string | number | undefined): number {
 }
 
 /** SQLite expression mapping `created_at` to its bucket start (UTC ISO, `.000Z`), honoring a fixed tz offset. */
-function bucketSql(bucket: HubUsageBucket, tz: number, column = "created_at"): string {
+function bucketSql(bucket: HubUsageBucket, tz: number): string {
   const fwd = `'${tz >= 0 ? "+" : ""}${tz} minutes'`;
   const back = `'${-tz >= 0 ? "+" : ""}${-tz} minutes'`;
-  const local = bucket === "hour" ? `strftime('%Y-%m-%d %H:00:00', ${column}, ${fwd})` : `date(${column}, ${fwd})`;
+  const local = bucket === "hour" ? `strftime('%Y-%m-%d %H:00:00', created_at, ${fwd})` : `date(created_at, ${fwd})`;
   return `strftime('%Y-%m-%dT%H:%M:%S.000Z', ${local}, ${back})`;
 }
 

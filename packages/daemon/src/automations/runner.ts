@@ -20,7 +20,7 @@ import {
 } from "@helm/protocol";
 import type { McpCallOptions, McpCallResult } from "../tools/mcp-client";
 import type { Logger } from "../util/log";
-import { compileAutomation, type AutomationModule } from "./compile";
+import { compileAutomation } from "./compile";
 import { loaderFor } from "./lint";
 import type { AutomationStore } from "./store";
 
@@ -72,8 +72,6 @@ export interface AutomationRunnerDeps {
   notify?: (n: AutomationNotification) => void;
   emit?: (topic: string, payload: Record<string, unknown>, source: { automationId: string; runId: string }) => void;
   hub?: AutomationRunnerHubHooks;
-  /** Monotonic ms clock for durations / deadlines (tests inject). */
-  now?: () => number;
 }
 
 export interface AutomationTriggerInput {
@@ -106,7 +104,6 @@ interface ExecuteResult {
   value: unknown;
   /** `render()` output after an action (UI flows). */
   rendered?: unknown;
-  module?: AutomationModule;
 }
 
 const MAX_LOGS = 500;
@@ -222,11 +219,7 @@ function errorMessageOf(e: unknown): string {
  * recorded in `core.automationRuns` and reported to Helm Hub when connected.
  */
 export class AutomationRunner {
-  private readonly now: () => number;
-
-  constructor(private readonly deps: AutomationRunnerDeps) {
-    this.now = deps.now ?? (() => Date.now());
-  }
+  constructor(private readonly deps: AutomationRunnerDeps) {}
 
   /** Run a headless (or any) automation's `run(ctx)`. */
   async run(id: string, opts: { trigger?: AutomationTriggerInput; input?: Record<string, unknown>; allowServer?: AutomationServerGuard } = {}): Promise<AutomationRunRecord> {
@@ -335,7 +328,7 @@ export class AutomationRunner {
     const budget: AutomationBudget = manifest.budget;
     const runId = `mrun_${ulid()}`;
     const startedAtIso = this.deps.core.clock().toISOString();
-    const started = this.now();
+    const started = Date.now();
     const deadline = started + budget.maxDurationMs;
     const logs: AutomationLogEntry[] = [];
     const telemetry: AutomationRunTelemetry = emptyAutomationRunTelemetry();
@@ -367,7 +360,7 @@ export class AutomationRunner {
       if (typeof serverId !== "string" || typeof tool !== "string") throw new TypeError("ctx.mcp.call(serverId, toolName, args)");
       if (opts.allowServer && !opts.allowServer(serverId)) throw new Error(serverDeniedMessage(opts.allowServer, [serverId]));
       if (controller.signal.aborted) throw budgetError ?? new Error("automation run aborted");
-      const remainingMs = deadline - this.now();
+      const remainingMs = deadline - Date.now();
       if (remainingMs <= 0) fail(new AutomationBudgetExceededError(`maxDurationMs (${budget.maxDurationMs}) exceeded`, "maxDurationMs"));
       if (telemetry.mcpCalls + 1 > budget.maxMcpCalls) {
         fail(new AutomationBudgetExceededError(`maxMcpCalls (${budget.maxMcpCalls}) exceeded calling ${serverId}:${tool}`, "maxMcpCalls"));
@@ -421,7 +414,7 @@ export class AutomationRunner {
         result = await this.deps.mcp.callTool(serverId, tool, args, { meta, timeoutMs: Math.max(1, Math.floor(remainingMs)), signal: controller.signal });
       } catch (e) {
         if (budgetError) throw budgetError;
-        if (this.now() >= deadline) fail(new AutomationBudgetExceededError(`maxDurationMs (${budget.maxDurationMs}) exceeded during ${key}`, "maxDurationMs"));
+        if (Date.now() >= deadline) fail(new AutomationBudgetExceededError(`maxDurationMs (${budget.maxDurationMs}) exceeded during ${key}`, "maxDurationMs"));
         throw e;
       }
       const value = decodeMcpResult(result);
@@ -442,8 +435,7 @@ export class AutomationRunner {
         fail(new AutomationBudgetExceededError(`maxRowsReturned (${budget.maxRowsReturned}) exceeded: ${telemetry.rowsReturned} rows`, "maxRowsReturned"));
       }
       if (result.isError) {
-        const text = typeof value === "string" ? value : stringify(value);
-        throw new AutomationMcpToolError(`${key} failed: ${text}`.slice(0, 1_000), serverId, tool);
+        throw new AutomationMcpToolError(`${key} failed: ${stringify(value)}`.slice(0, 1_000), serverId, tool);
       }
       return { result, value };
     };
@@ -496,7 +488,6 @@ export class AutomationRunner {
     let error: string | null = null;
     let value: unknown;
     let rendered: unknown;
-    let module: AutomationModule | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       const blocked = this.missingServersError(manifest);
@@ -510,10 +501,10 @@ export class AutomationRunner {
           budgetError ??= err;
           controller.abort(err);
           reject(err);
-        }, Math.max(1, deadline - this.now()));
+        }, Math.max(1, deadline - Date.now()));
       });
       const work = (async () => {
-        module = await factory(consoleShim);
+        const module = await factory(consoleShim);
         if (opts.entry === "run") {
           if (typeof module.run !== "function") throw new Error(`automation ${manifest.id} does not export run(ctx)`);
           value = await module.run(ctx);
@@ -543,7 +534,7 @@ export class AutomationRunner {
       if (!controller.signal.aborted) controller.abort(new Error("automation run finished"));
     }
 
-    const durationMs = Math.max(0, Math.round(this.now() - started));
+    const durationMs = Math.max(0, Math.round(Date.now() - started));
     const record: AutomationRunRecord = {
       runId,
       automationId: manifest.id,
@@ -561,7 +552,7 @@ export class AutomationRunner {
     if (opts.entry === "run" && status === "ok" && value !== undefined) record.resultJson = jsonSafe(value);
     else if (opts.entry === "onAction") record.resultJson = jsonSafe({ action: opts.action?.name });
     const saved = this.recordRun(record, manifest);
-    return { record: saved, value, rendered, module };
+    return { record: saved, value, rendered };
   }
 
   private recordRun(record: AutomationRunRecord, manifest: AutomationManifest): AutomationRunRecord {

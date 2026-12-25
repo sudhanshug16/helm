@@ -26,14 +26,9 @@ function ago(iso?: string | null) {
   return `${Math.floor(ms / 86_400_000)}d ago`;
 }
 
-/** Validated `http(s)` URL to open on the phone (URL-only; credentials in the URL are refused), or `null`. */
-export function openableUrl(raw: string): string | null {
-  return sanitizeMeshTabUrl(raw);
-}
-
 /** Opens a URL in the phone's browser (or the site's own app). Never imports cookies, sessions or logins. */
 export async function openOnPhone(raw: string): Promise<void> {
-  const url = openableUrl(raw);
+  const url = sanitizeMeshTabUrl(raw);
   if (!url) throw new Error("Only http(s) links can be opened");
   await Linking.openURL(url);
 }
@@ -83,10 +78,10 @@ export function SitesAndTabs({ selfPodId, pods, apps, onOpen }: {
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const appsById = new Map((apps ?? []).map((app) => [app.id, app]));
   const devices = (pods ?? [])
-    .map((pod) => ({ ...pod, tabs: pod.tabs.filter((tab) => openableUrl(tab.url)) }))
+    .map((pod) => ({ ...pod, tabs: pod.tabs.filter((tab) => sanitizeMeshTabUrl(tab.url)) }))
     .filter((pod) => pod.tabs.length > 0)
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-  const sites = (apps ?? []).filter((app) => openableUrl(app.url)).sort((a, b) => a.order - b.order || a.name.localeCompare(b.name));
+  const sites = (apps ?? []).filter((app) => sanitizeMeshTabUrl(app.url)).sort((a, b) => a.order - b.order || a.name.localeCompare(b.name));
 
   return (
     <View style={{ gap: 12 }}>

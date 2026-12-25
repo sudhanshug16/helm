@@ -39,6 +39,7 @@ import {
   cancelClipRecording,
   getClipPreviewStream,
   getClipRecorderState,
+  recoverableSpools,
   restartClipRecording,
   startClipRecording,
   stopClipRecording,
@@ -139,7 +140,7 @@ export function ClipsView() {
     if (clipsBridge) {
       try {
         const list = await clipsBridge.listSpools();
-        setSpools(list.filter((s) => s.status !== "uploaded"));
+        setSpools(recoverableSpools(list));
       } catch { /* ignore */ }
     }
   }, [callSystem, clipsBridge]);

@@ -3,6 +3,7 @@ import type {
   AutomationSource, AutomationSummary, AutomationTrigger, AutomationUiActionDef, AutomationUiColumnKind, AutomationUiField, AutomationUiTone,
 } from "@helm/protocol";
 import type { Tone } from "../components/ui";
+import { parseDate } from "./presentation";
 
 /* ------------------------------ tones ------------------------------ */
 
@@ -35,7 +36,7 @@ export const formatInt = (value: number) => integerFormat.format(Math.round(valu
 
 export function formatDate(value: unknown): string {
   if (value === null || value === undefined || value === "") return "—";
-  const date = new Date(typeof value === "number" ? value : String(value));
+  const date = parseDate(typeof value === "number" ? value : String(value));
   if (Number.isNaN(date.getTime())) return String(value);
   return new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" }).format(date);
 }

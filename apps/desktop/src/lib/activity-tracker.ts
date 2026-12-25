@@ -141,15 +141,8 @@ export interface ActivityTrackerOptions {
   setTimer?: (fn: () => void, ms: number) => unknown;
   clearTimer?: (handle: unknown) => void;
   newId?: () => string;
-  /** Settle time before a new view counts as a visit (SPA redirects / title flicker). */
-  debounceMs?: number;
-  /** Batch window for `activity.record`. */
-  flushMs?: number;
-  /** Local ring buffer size. */
-  bufferSize?: number;
   /** Project names for `UserViewContext.projectName`. */
   projectName?: (id: string) => string | undefined;
-  source?: UserActivityInput["source"];
 }
 
 interface OpenVisit {
@@ -159,6 +152,12 @@ interface OpenVisit {
 }
 
 const MAX_QUEUE = 200;
+/** Settle time before a new view counts as a visit (SPA redirects / title flicker). */
+const DEBOUNCE_MS = 800;
+/** Batch window for `activity.record`. */
+const FLUSH_MS = 1500;
+/** Local ring buffer size. */
+const BUFFER_SIZE = 50;
 let idCounter = 0;
 const defaultId = () => `v${Date.now().toString(36)}${(idCounter++).toString(36)}${Math.random().toString(36).slice(2, 6)}`;
 
@@ -181,10 +180,6 @@ export class ActivityTracker {
       setTimer: (fn, ms) => setTimeout(fn, ms),
       clearTimer: (handle) => clearTimeout(handle as ReturnType<typeof setTimeout>),
       newId: defaultId,
-      debounceMs: 800,
-      flushMs: 1500,
-      bufferSize: 50,
-      source: "desktop",
       ...Object.fromEntries(Object.entries(opts).filter(([, value]) => value !== undefined)),
     } as typeof this.o;
   }
@@ -228,7 +223,7 @@ export class ActivityTracker {
     this.settleTimer = this.o.setTimer(() => {
       this.settleTimer = undefined;
       this.commit();
-    }, this.o.debounceMs);
+    }, DEBOUNCE_MS);
   }
 
   private cancelSettle(): void {
@@ -245,11 +240,11 @@ export class ActivityTracker {
       ...latest.view,
       id: this.o.newId(),
       ts: new Date(latest.since).toISOString(),
-      source: this.o.source,
+      source: "desktop",
     };
     this.visit = { entry, key: latest.key, startedAt: latest.since };
     this.buffer.push(entry);
-    if (this.buffer.length > this.o.bufferSize) this.buffer.splice(0, this.buffer.length - this.o.bufferSize);
+    if (this.buffer.length > BUFFER_SIZE) this.buffer.splice(0, this.buffer.length - BUFFER_SIZE);
     this.enqueue(entry);
   }
 
@@ -270,9 +265,9 @@ export class ActivityTracker {
   /** Record a standalone visit (e.g. the frontmost OS app when Talk to Agent starts outside Helm). */
   recordExternal(view: ActivityView): void {
     if (!this.enabled) return;
-    const entry: LocalActivityEntry = { ...view, id: this.o.newId(), ts: new Date(this.o.now()).toISOString(), source: this.o.source };
+    const entry: LocalActivityEntry = { ...view, id: this.o.newId(), ts: new Date(this.o.now()).toISOString(), source: "desktop" };
     this.buffer.push(entry);
-    if (this.buffer.length > this.o.bufferSize) this.buffer.splice(0, this.buffer.length - this.o.bufferSize);
+    if (this.buffer.length > BUFFER_SIZE) this.buffer.splice(0, this.buffer.length - BUFFER_SIZE);
     this.enqueue(entry);
   }
 
@@ -283,7 +278,7 @@ export class ActivityTracker {
       this.flushTimer = this.o.setTimer(() => {
         this.flushTimer = undefined;
         void this.flush();
-      }, this.o.flushMs);
+      }, FLUSH_MS);
     }
   }
 
@@ -356,9 +351,5 @@ export class ActivityTracker {
     this.queue.clear();
     this.visit = undefined;
     this.latest = undefined;
-  }
-
-  dispose(): void {
-    this.clear();
   }
 }

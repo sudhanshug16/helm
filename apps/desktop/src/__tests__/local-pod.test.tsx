@@ -1,21 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 
-const memory = new Map<string, string>();
-if (!globalThis.localStorage) {
-  Object.defineProperty(globalThis, "localStorage", {
-    configurable: true,
-    writable: true,
-    value: {
-      getItem: (key: string) => memory.get(key) ?? null,
-      setItem: (key: string, value: string) => void memory.set(key, value),
-      removeItem: (key: string) => void memory.delete(key),
-      clear: () => memory.clear(),
-      key: () => null,
-      get length() { return memory.size; },
-    } as Storage,
-  });
-}
+import "./helpers/local-storage";
 
 const { ensureLocalPod, forceRestartLocalPod, localPodStatus, LOCAL_POD_URL, readLocalPodAutoStart, saveLocalPodAutoStart, stopLocalPod, desktopLocalPod } = await import("../lib/local-pod");
 type LocalPodRuntime = import("../lib/local-pod").LocalPodRuntime;
@@ -264,11 +250,10 @@ describe("Settings: Local engine panel", () => {
 
   const noop = () => {};
   test("unresponsive engine: Unresponsive badge, the blocking PID, and a one-click Force restart", () => {
-    let restarted = 0;
     const pod: LocalPodStatus = { bundled: true, running: false, managed: false, url: LOCAL_POD_URL, unresponsive: true, blockingPid: 1234, blockingCommand: "helmd",
       error: "An unresponsive helmd process (PID 1234) is holding port 4242." };
     const html = renderToStaticMarkup(<LocalEngineCard pod={pod} starting={false} stopping={false} autoStart onStart={noop} onStop={noop} onAutoStart={noop}
-      onForceRestart={() => { restarted++; }} />);
+      onForceRestart={noop} />);
     expect(html).toContain("Unresponsive");
     expect(html).not.toContain("Stopped");
     expect(html).toContain("Force restart</button>");
@@ -276,7 +261,6 @@ describe("Settings: Local engine panel", () => {
     expect(html).toContain("helmd, PID 1234");
     expect(html).toContain("An unresponsive helmd process (PID 1234) is holding port 4242.");
     expect(html).toMatch(/<button(?![^>]*disabled)[^>]*>(?:(?!<\/button>).)*Force restart<\/button>/);
-    expect(restarted).toBe(0);
   });
 
   test("port held by another app: Port in use, names the process, no Force restart", () => {

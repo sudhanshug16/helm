@@ -42,7 +42,9 @@ describe("TabFocusTracker", () => {
     expect(sent.at(-1)).toEqual([1, false]);
     expect(sent).toHaveLength(3);
     tracker.forget(1);
-    expect(tracker.get(1)).toBeUndefined();
+    // Forgotten: the same state counts as a change again.
+    tracker.sync(1, off);
+    expect(sent).toHaveLength(4);
   });
 
   test("a brief blur-then-focus (Chromium reloading a focused tab) never reaches the page; a real blur does", () => {

@@ -545,7 +545,7 @@ class HelmVoiceOverlayService : Service() {
       hasSpool = false
       phase = Phase.IDLE
       val inserted = cfg.autoPaste &&
-        HelmAccessibilityService.instance?.insertTextIntoFocusedField(this, text) == true
+        HelmAccessibilityService.instance?.insertTextIntoFocusedField(text) == true
       if (inserted) {
         HelmPodVoiceClient.emitVoiceEvent("inserted", mapOf("source" to "overlay", "mode" to currentMode, "text" to text))
         flash("Inserted ✓", HelmVoiceUi.SUCCESS)

@@ -193,7 +193,7 @@ describe("display resolution shrink", () => {
 
 describe("live display changes", () => {
   test("display-removed: a window left on the vanished monitor is rescued onto the primary", () => {
-    const r = reconcileWindowOnDisplays({ x: 2000, y: 200, width: 1200, height: 800 }, false, false, [laptop], laptop, MIN);
+    const r = reconcileWindowOnDisplays({ x: 2000, y: 200, width: 1200, height: 800 }, false, [laptop], laptop, MIN);
     expect(r?.reason).toBe("offscreen");
     expect(r?.displayId).toBe(1);
     expect(inside(r!.bounds, laptop.workArea)).toBe(true);
@@ -201,51 +201,47 @@ describe("live display changes", () => {
   });
 
   test("display-metrics-changed: a titlebar above the work area is pushed down", () => {
-    const r = reconcileWindowOnDisplays({ x: 100, y: -30, width: 1000, height: 700 }, false, false, [laptop], laptop, MIN);
+    const r = reconcileWindowOnDisplays({ x: 100, y: -30, width: 1000, height: 700 }, false, [laptop], laptop, MIN);
     expect(r?.reason).toBe("titlebar");
     expect(r?.bounds).toEqual({ x: 100, y: 25, width: 1000, height: 700 });
   });
 
   test("a titlebar near the bottom edge is pulled up", () => {
-    const r = reconcileWindowOnDisplays({ x: 100, y: 900 - TITLEBAR_HEIGHT + 10, width: 1000, height: 700 }, false, false, [laptop], laptop, MIN);
+    const r = reconcileWindowOnDisplays({ x: 100, y: 900 - TITLEBAR_HEIGHT + 10, width: 1000, height: 700 }, false, [laptop], laptop, MIN);
     expect(r).toBeDefined();
     expect(inside(r!.bounds, laptop.workArea)).toBe(true);
   });
 
   test("display-metrics-changed: a window larger than its shrunken display is fitted", () => {
     const shrunk = display(1, 0, 0, 1280, 800);
-    const r = reconcileWindowOnDisplays({ x: 0, y: 25, width: 1440, height: 875 }, false, false, [shrunk], shrunk, MIN);
+    const r = reconcileWindowOnDisplays({ x: 0, y: 25, width: 1440, height: 875 }, false, [shrunk], shrunk, MIN);
     expect(r?.reason).toBe("oversize");
     expect(r?.bounds).toEqual({ x: 0, y: 25, width: 1280, height: 775 });
   });
 
   test("display-added: a comfortably visible window is never moved", () => {
-    expect(reconcileWindowOnDisplays({ x: 100, y: 60, width: 1100, height: 700 }, false, false, [laptop, externalRight], laptop, MIN)).toBeUndefined();
+    expect(reconcileWindowOnDisplays({ x: 100, y: 60, width: 1100, height: 700 }, false, [laptop, externalRight], laptop, MIN)).toBeUndefined();
   });
 
   test("a window deliberately spanning two monitors is left alone", () => {
-    expect(reconcileWindowOnDisplays({ x: 1000, y: 100, width: 1600, height: 800 }, false, false, [laptop, externalRight], laptop, MIN)).toBeUndefined();
+    expect(reconcileWindowOnDisplays({ x: 1000, y: 100, width: 1600, height: 800 }, false, [laptop, externalRight], laptop, MIN)).toBeUndefined();
   });
 
   test("a window partly dragged off the side (still grabbable) is left alone", () => {
-    expect(reconcileWindowOnDisplays({ x: 1000, y: 100, width: 1000, height: 600 }, false, false, [laptop], laptop, MIN)).toBeUndefined();
+    expect(reconcileWindowOnDisplays({ x: 1000, y: 100, width: 1000, height: 600 }, false, [laptop], laptop, MIN)).toBeUndefined();
   });
 
   test("Windows-style invisible borders (-7px) do not trigger a move", () => {
     const winDisplay = display(1, 0, 0, 1920, 1080, 0);
-    expect(reconcileWindowOnDisplays({ x: -7, y: 0, width: 967, height: 1047 }, false, false, [winDisplay], winDisplay, MIN)).toBeUndefined();
-  });
-
-  test("fullscreen windows are left to the OS", () => {
-    expect(reconcileWindowOnDisplays({ x: 5000, y: 5000, width: 1000, height: 700 }, false, true, [laptop], laptop, MIN)).toBeUndefined();
+    expect(reconcileWindowOnDisplays({ x: -7, y: 0, width: 967, height: 1047 }, false, [winDisplay], winDisplay, MIN)).toBeUndefined();
   });
 
   test("a maximized window still filling its display is left alone (incl. -8px Windows overhang)", () => {
-    expect(reconcileWindowOnDisplays({ x: -8, y: 17, width: 1456, height: 891 }, true, false, [laptop], laptop, MIN)).toBeUndefined();
+    expect(reconcileWindowOnDisplays({ x: -8, y: 17, width: 1456, height: 891 }, true, [laptop], laptop, MIN)).toBeUndefined();
   });
 
   test("a maximized window whose display was removed is moved and re-maximized on the remaining one", () => {
-    const r = reconcileWindowOnDisplays(externalRight.workArea, true, false, [laptop], laptop, MIN, { x: 1700, y: 200, width: 1200, height: 800 });
+    const r = reconcileWindowOnDisplays(externalRight.workArea, true, [laptop], laptop, MIN, { x: 1700, y: 200, width: 1200, height: 800 });
     expect(r?.remaximize).toBe(true);
     expect(r?.displayId).toBe(1);
     expect(inside(r!.bounds, laptop.workArea)).toBe(true);
@@ -254,7 +250,7 @@ describe("live display changes", () => {
 
   test("a maximized window overflowing a shrunken display is re-maximized to fit", () => {
     const shrunk = display(1, 0, 0, 1280, 800);
-    const r = reconcileWindowOnDisplays(laptop.workArea, true, false, [shrunk], shrunk, MIN, { x: 50, y: 50, width: 1100, height: 700 });
+    const r = reconcileWindowOnDisplays(laptop.workArea, true, [shrunk], shrunk, MIN, { x: 50, y: 50, width: 1100, height: 700 });
     expect(r?.remaximize).toBe(true);
     expect(inside(r!.bounds, shrunk.workArea)).toBe(true);
   });
@@ -341,11 +337,9 @@ describe("file persistence", () => {
     const dir = tempDir();
     const calls: string[] = [];
     const fs: WindowStateFs = {
-      readFileSync: (p, e) => realFs.readFileSync(p, e),
+      ...realFs,
       writeFileSync: (p, d) => { calls.push(`write ${p.slice(dir.length + 1)}`); realFs.writeFileSync(p, d); },
       renameSync: (a, b) => { calls.push(`rename ${a.slice(dir.length + 1)} -> ${b.slice(dir.length + 1)}`); realFs.renameSync(a, b); },
-      mkdirSync: (p, o) => realFs.mkdirSync(p, o),
-      rmSync: (p, o) => realFs.rmSync(p, o),
     };
     saveWindowState(dir, saved({ x: 0, y: 0, width: 1000, height: 700 }), fs);
     const tmp = `${WINDOW_STATE_FILE}.${process.pid}.tmp`;
@@ -357,11 +351,7 @@ describe("file persistence", () => {
     saveWindowState(dir, saved({ x: 1, y: 1, width: 1000, height: 700 }));
     const fs: WindowStateFs = {
       ...realFs,
-      readFileSync: (p, e) => realFs.readFileSync(p, e),
-      writeFileSync: (p, d) => realFs.writeFileSync(p, d),
       renameSync: () => { throw new Error("EXDEV"); },
-      mkdirSync: (p, o) => realFs.mkdirSync(p, o),
-      rmSync: (p, o) => realFs.rmSync(p, o),
     };
     expect(() => saveWindowState(dir, saved({ x: 2, y: 2, width: 900, height: 600 }), fs)).toThrow("EXDEV");
     expect(readdirSync(dir)).toEqual([WINDOW_STATE_FILE]);
@@ -428,11 +418,8 @@ class FakeTimers {
 function countingFs() {
   const writes: string[] = [];
   const fs: WindowStateFs = {
-    readFileSync: (p, e) => realFs.readFileSync(p, e),
+    ...realFs,
     writeFileSync: (p, d) => { writes.push(d); realFs.writeFileSync(p, d); },
-    renameSync: (a, b) => realFs.renameSync(a, b),
-    mkdirSync: (p, o) => realFs.mkdirSync(p, o),
-    rmSync: (p, o) => realFs.rmSync(p, o),
   };
   return { fs, writes };
 }

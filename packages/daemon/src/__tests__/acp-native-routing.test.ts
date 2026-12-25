@@ -15,7 +15,7 @@ import { join } from "node:path";
 import { AcpRunner, type AcpTurnResult } from "../acp/runner";
 import { EventHub } from "../stream/event-hub";
 import { silentLogger } from "../util/log";
-import { sleep, until } from "./helpers";
+import { until } from "./helpers";
 
 /**
  * `AcpRunner` routes `codex-acp` / `claude-acp` roles to the installed native
@@ -117,7 +117,7 @@ afterAll(() => {
 });
 
 describe("AcpRunner native backend routing", () => {
-  test("codex-acp role runs on `codex app-server`; toolContextFor resolves the native turn; cancel + wake go through AcpRunner", async () => {
+  test("codex-acp role runs on `codex app-server`; toolContextFor resolves the native turn; cancel goes through AcpRunner", async () => {
     const role = roleFor("codex-native", { acpPreset: "codex-acp" });
     const first = startTurn(role, "hello codex");
     const res = await first.done;
@@ -138,17 +138,11 @@ describe("AcpRunner native backend routing", () => {
     expect(ctx?.signal?.aborted).toBe(false);
     expect(runner.toolContextFor("thr_unknown")).toBeUndefined();
 
-    // A wake requested mid-turn fires exactly once, after the turn ends (like the runtime: run goes terminal → cancel).
-    runner.requestWake(first.thread.id);
     core.updateRunStatus(slow.runId, "cancelled");
     expect(runner.cancel(slow.runId)).toBe(true);
     expect((await slow.done).stopReason).toBe("cancelled");
     expect(inbound(CODEX_LOG, "turn/interrupt")).toHaveLength(1);
     expect(runner.busy(first.thread.id)).toBe(false);
-    const queued = () => core.listActiveRuns().filter((r) => r.threadId === first.thread.id && r.status === "queued");
-    await until(() => queued().length > 0);
-    await sleep(50);
-    expect(queued()).toHaveLength(1);
     // Without an active turn, the context is just the thread.
     expect(runner.toolContextFor(first.thread.id)?.runId).toBeUndefined();
 

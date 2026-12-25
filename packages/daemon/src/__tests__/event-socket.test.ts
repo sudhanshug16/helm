@@ -98,7 +98,7 @@ async function publishLive(bytes: number, done: () => boolean = () => false): Pr
   const chunk = "x".repeat(100_000);
   let sent = 0;
   while (sent < bytes && !done()) {
-    t.daemon.publish(liveOnly(chunk));
+    t.daemon.hub.publish(liveOnly(chunk));
     sent += chunk.length;
     if (sent % 1_000_000 === 0) await Bun.sleep(1);
   }
@@ -179,7 +179,7 @@ describe("a client that stops reading", () => {
 
   test("is closed when it stalls during a replay and live events pile up behind it", async () => {
     const since = hub().lastSeq;
-    for (let i = 0; i < 300; i++) t.daemon.publish(durable(i, 10_000));
+    for (let i = 0; i < 300; i++) t.daemon.hub.publish(durable(i, 10_000));
     const base = subscribers();
     const client = await RawClient.open();
     client.stall();

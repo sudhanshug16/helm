@@ -4,13 +4,14 @@ import type { AppDoc, ComponentId, StudioLink, StudioQueryResult } from "@helm/p
 import { cx } from "../../components/ui";
 import type { NavEntry, PageRunner, RunnerState } from "./runner";
 
-/** Pieces PageView and the widget renderers share. Kept separate so neither imports the other's module. */
+/** Pieces PageView and the widget renderers share. Kept separate because PageView imports StudioWidgets, so StudioWidgets cannot import PageView. */
 
 export type ViewMode = "edit" | "preview" | "live";
 
 /** What any component renderer needs from the page around it. */
 export type PageHost = {
   doc: AppDoc;
+  /** Other installed Apps by id (names for cross-App link captions). */
   appNames?: Readonly<Record<string, string>>;
   siteNames?: Readonly<Record<string, string>>;
   runner: PageRunner;

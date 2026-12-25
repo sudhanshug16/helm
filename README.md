@@ -3,9 +3,8 @@
 # Helm
 
 A local-first, flagship-model-first AI agent daemon for individuals and small teams.
-`helmd` runs your agent roles (Orchestrator, Builder, Support, BizOps, Growth) against a shared
-task graph, routes events from Slack/GitHub/webhooks/your phone, and gates consequential actions
-behind an owner-approval policy engine. It works on a single machine with no cloud dependency;
+`helmd` runs Helm, your agent, against a shared task graph and routes events from
+Slack/GitHub/webhooks/your phone. Agents run tool calls without asking for approval. It works on a single machine with no cloud dependency;
 extra devices join as pods over Tailscale.
 
 ## Install (macOS & Linux)
@@ -30,7 +29,7 @@ use `| bash -s -- --version v0.1.0 --daemon-only` to pin a release and install j
 
 ### Updates
 
-In Helm Desktop, open **System → Updates** to check GitHub Releases and see the
+In Helm Desktop, open **Settings → Updates** to check GitHub Releases and see the
 daemon, installed Desktop, and connected client versions across the mesh. You can
 update the current client, an individual pod, or the entire connected network.
 **Auto-update** is a synced setting and applies newer stable releases.
@@ -90,7 +89,7 @@ bun run dev:daemon    # start helmd on http://127.0.0.1:4242 (+ your Tailscale I
 
 With Tailscale up, plain `helmd` listens on `127.0.0.1:4242` and on the machine's Tailscale
 IPv4 (`100.x.y.z:4242`), so other pods and your phone reach it across your tailnet with no
-`HELM_HOST`. It never binds LAN or public interfaces. Copy a join code from **System → Pods**
+`HELM_HOST`. It never binds LAN or public interfaces. Copy a join code from **Settings → Pods & Mesh**
 in the desktop app (or `mesh.join_info`) and run `helmd join <code>` on the other machine.
 Set `HELM_HOST=127.0.0.1` to stay loopback-only, or `HELM_TAILSCALE=0` to skip Tailscale.
 
@@ -98,8 +97,8 @@ Set `HELM_HOST=127.0.0.1` to stay loopback-only, or `HELM_TAILSCALE=0` to skip T
 
 Agent roles can run on any local [Agent Client Protocol](https://agentclientprotocol.com) harness
 you are already logged into. No raw API keys are needed: the harness uses its own login,
-and Helm passes its tools in through its `/mcp` server and gates every permission request through
-the owner's policy engine and Decision Inbox.
+and Helm passes its tools in through its `/mcp` server. Agents run tool calls without asking for
+approval, with the access of the user that runs `helmd`.
 
 ```sh
 opencode acp                    # OpenCode            → preset "opencode"
@@ -109,7 +108,7 @@ gemini --acp                    # Gemini CLI          → preset "gemini-acp"
 agy acp                         # Antigravity CLI     → preset "antigravity-acp"
 ```
 
-Install one, open **System → Detected ACP harnesses** in the desktop app (or call `acp.discover`), then
+Install one, open **Settings → Harnesses & Runs** in the desktop app (or call `acp.discover`), then
 create an agent with the *ACP (Local Agent Harness)* provider. Direct API providers
 (`anthropic`, `openai`, `gemini`, `openrouter`, `openai-compatible`) remain available through
 `env:VAR` / `secret:name` credential references. Details: [`packages/daemon/README.md`](packages/daemon/README.md#acp-first-quickstart-no-api-keys).
@@ -118,7 +117,7 @@ create an agent with the *ACP (Local Agent Harness)* provider. Direct API provid
 | -------------------- | ------------------------------------------------- |
 | `bun run dev`        | Run every workspace's `dev` script                |
 | `bun run dev:daemon` | Run `helmd` (`@helm/daemon`) in watch mode        |
-| `bun run dev:desktop`| Run the desktop app (`@helm/desktop`)             |
+| `bun run dev:desktop`| Run the desktop UI in Vite (`electron:dev` in `apps/desktop` runs the app) |
 | `bun run build`      | Build every workspace that defines `build`        |
 | `bun run test`       | `bun test` across the repo                        |
 | `bun run typecheck`  | `tsc --noEmit` in every workspace                 |
@@ -147,7 +146,7 @@ Drag the listening or transcription pill to move it. Helm remembers the position
 ```
 packages/
   protocol/   @helm/protocol — canonical Zod schemas + types for every subsystem
-apps/         daemon, desktop, mobile, chrome-extension, android-control (coming next)
+apps/         desktop, mobile, chrome-extension
 ```
 
 ### `@helm/protocol`
@@ -161,8 +160,8 @@ same-named TypeScript type, or a small pure helper.
 | `work-graph`  | Tasks, statuses & transitions, PR info / ship-readiness, breadcrumbs                     |
 | `agents`      | Agent roles, model config (direct API or `acp`), threads, messages, runs                 |
 | `acp`         | ACP harness presets, discovery info, default ACP tool globs and policy rules             |
-| `role-packs`  | The five default team roles, ready to instantiate                                        |
-| `memory`      | Bi-temporal facts, working-memory blocks, boundary proposals                             |
+| `role-packs`  | The default Helm agent, ready to instantiate                                             |
+| `memory`      | Bi-temporal facts, working-memory blocks                                                 |
 | `policy`      | Risk classes, verdicts, policy evaluation, decisions, allowances, quiet time             |
 | `events`      | Inbound events, routing rules, connectors                                                |
 | `mesh`        | Pods, HLC + hash-chained op log, Chrome-extension and Android control protocols          |

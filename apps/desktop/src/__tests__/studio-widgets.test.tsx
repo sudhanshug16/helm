@@ -20,8 +20,8 @@ import {
   validateApp,
 } from "@helm/protocol";
 import type { StudioApi } from "../views/studio/api";
-import { COMPONENT_LABEL, componentTitle, newComponentFor, samplePageRun } from "../views/studio/model";
-import { componentIcon, PageView, type ViewMode } from "../views/studio/PageView";
+import { componentTitle, samplePageRun } from "../views/studio/model";
+import { PageView, type ViewMode } from "../views/studio/PageView";
 import { PageRunner } from "../views/studio/runner";
 import { studioSampleRows } from "../views/studio/starters";
 import { chartPoints, kanbanColumns, placeholderRows } from "../views/studio/widget-data";
@@ -98,14 +98,10 @@ describe("Studio registry renders in every mode", () => {
     });
   }
 
-  test("component icons, labels and titles cover every component type", () => {
+  test("component titles name registry and custom components", () => {
     const doc = makeDoc({ [cmp("chart0001")]: createStudioComponent("barChart", HOME), [cmp("custom001")]: createStudioComponent("custom", HOME, DEF) });
-    for (const type of Object.keys(COMPONENT_LABEL) as (keyof typeof COMPONENT_LABEL)[]) expect(componentIcon(type)).toBeDefined();
     expect(componentTitle(doc, cmp("chart0001"))).toBe("Bar chart");
     expect(componentTitle(doc, cmp("custom001"))).toBe("Weekly summary");
-    expect(newComponentFor("kanban", doc, HOME)).toMatchObject({ type: "widget", kind: "kanban" });
-    expect(newComponentFor("custom", doc, HOME)).toMatchObject({ type: "custom", definitionId: DEF });
-    expect(newComponentFor("table", doc, HOME)).toEqual({ type: "table", columns: [] });
   });
 
   test("unbound collections show realistic sample rows in Edit and Preview but never in Live", () => {

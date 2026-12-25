@@ -397,15 +397,12 @@ export class ThreadRepository {
     for (const row of matches) if (!best.has(row.thread_id)) best.set(row.thread_id, row);
     const threads = new Map(titled.map((row) => [row.id, row]));
     const missing = [...best.keys()].filter((id) => !threads.has(id));
-    for (let i = 0; i < missing.length; i += 200) {
-      const chunk = missing.slice(i, i + 200);
-      const rows = this.ctx.db.all<ThreadRow>(`SELECT * FROM threads WHERE kind <> 'system_internal' AND id IN (${chunk.map(() => "?").join(", ")})`, ...chunk);
-      for (const row of rows) threads.set(row.id, row);
-    }
+    const rows = this.ctx.db.all<ThreadRow>(`SELECT * FROM threads WHERE kind <> 'system_internal' AND id IN (${missing.map(() => "?").join(", ")})`, ...missing);
+    for (const row of rows) threads.set(row.id, row);
     const titleIds = new Set(titled.map((row) => row.id));
     const ranked = [...threads.values()].map((row) => {
       const message = best.get(row.id);
-      const matchedAt = message && message.created_at > row.updated_at ? message.created_at : (message?.created_at ?? row.updated_at);
+      const matchedAt = message?.created_at ?? row.updated_at;
       return { row, message, title: titleIds.has(row.id), matchedAt };
     }).sort((a, b) => Number(b.title) - Number(a.title) || b.matchedAt.localeCompare(a.matchedAt) || b.row.id.localeCompare(a.row.id));
     return ranked.slice(0, limit).map(({ row, message }) => compact({

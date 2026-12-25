@@ -22,7 +22,7 @@ import { isPopoutSection, popoutKeyForSection, type PopoutKey } from "../lib/pop
 import { roleIcons } from "../lib/presentation";
 import { createTextCache } from "../lib/text-cache";
 import { DropOverlay, PendingAttachments } from "./Attachments";
-import { convertSlackDeepLink, externalAppUrl, matchWebAppForUrl } from "../lib/web-app-routing";
+import { convertSlackDeepLink, externalAppUrl } from "../lib/web-app-routing";
 
 export const cx = (...parts: (string | false | null | undefined)[]) => parts.filter(Boolean).join(" ");
 
@@ -333,19 +333,6 @@ export async function openInHelm(value: string, opts: { background?: boolean } =
   const bridge = getDesktopBridge();
   if (bridge?.browser.openUrl) {
     await bridge.browser.openUrl(converted ? raw : url, opts);
-    return;
-  }
-  if (bridge) {
-    const state = useHelmStore.getState();
-    const matched = matchWebAppForUrl(converted ? raw : url, state.webApps);
-    if (matched) {
-      const app = state.webApps.find((item) => item.id === matched.appId);
-      const opened = await state.openBrowserTab({ appId: matched.appId, url: matched.url, homeUrl: app?.url, newTab: Boolean(opts.background), activate: !opts.background });
-      if (!opts.background) state.openWebApp(matched.appId, opened.tabId);
-      return;
-    }
-    const opened = await state.openBrowserTab({ url, activate: !opts.background });
-    if (!opts.background) state.openBrowser(opened.tabId);
     return;
   }
   window.open(url, "_blank", "noopener,noreferrer");

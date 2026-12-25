@@ -283,8 +283,6 @@ export interface EventRateLimiterOptions {
   maxPerFingerprint?: number;
   /** Max events sent per session, all fingerprints combined (default 30). */
   maxPerSession?: number;
-  /** Extra patterns (matched against `Type: message`) to always drop. */
-  ignore?: readonly RegExp[];
   /** Disable the built-in noisy-error filter (default false). */
   keepNoisy?: boolean;
 }
@@ -307,7 +305,7 @@ export interface EventRateLimiter {
 export function createEventRateLimiter(options: EventRateLimiterOptions = {}): EventRateLimiter {
   const maxPerFingerprint = Math.max(0, options.maxPerFingerprint ?? 3);
   const maxPerSession = Math.max(0, options.maxPerSession ?? 30);
-  const patterns = [...(options.keepNoisy ? [] : NOISY_ERROR_PATTERNS), ...(options.ignore ?? [])];
+  const patterns = options.keepNoisy ? [] : NOISY_ERROR_PATTERNS;
   const counts = new Map<string, number>();
   let sent = 0;
   let dropped = 0;

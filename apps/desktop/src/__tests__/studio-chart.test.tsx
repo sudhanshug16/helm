@@ -1,12 +1,12 @@
 import { describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
+import type { StudioTone } from "@helm/protocol";
 import {
   computeNiceScale,
   formatCompactNumber,
   formatFullNumber,
   StudioChart,
   type StudioChartKind,
-  type StudioChartTone,
 } from "../views/studio/StudioChart";
 
 const SAMPLE_SERIES = [
@@ -69,14 +69,14 @@ describe("StudioChart variants and accessibility", () => {
   });
 
   test("maps all five tones to Helm semantic CSS variables without hardcoded hex colors", () => {
-    const expectedVar: Record<StudioChartTone, string> = {
+    const expectedVar: Record<StudioTone, string> = {
       neutral: "var(--c-primary)",
       accent: "var(--c-info)",
       success: "var(--c-ok)",
       warning: "var(--c-warn)",
       danger: "var(--c-bad)",
     };
-    for (const [tone, token] of Object.entries(expectedVar) as [StudioChartTone, string][]) {
+    for (const [tone, token] of Object.entries(expectedVar) as [StudioTone, string][]) {
       const html = renderToStaticMarkup(
         <StudioChart kind="barChart" label={`Tone ${tone}`} points={SAMPLE_SERIES} tone={tone} />,
       );

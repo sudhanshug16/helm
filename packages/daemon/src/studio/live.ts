@@ -3,11 +3,11 @@ import { redactChatDebugText, type StudioLivePhase, type StudioLiveTrace } from 
 
 /**
  * In-memory live state of Studio App Editor requests, for chat debug links:
- * which phase a request is in (MCP metadata, ACP launch / initialize / session /
- * prompt, direct LLM wait, validation, applying), since when, with which
- * provider / harness / model, how much the model has said so far and the
- * underlying (redacted) error. Nothing here is persisted; the newest few traces
- * per App survive the request so a failed edit can still be inspected.
+ * which phase a request is in (queued, loading sources, waiting for the model,
+ * validating, applying), since when, with which provider / harness / model, how
+ * long the reply was and the underlying (redacted) error. Nothing here is
+ * persisted; the newest few traces per App survive the request so a failed edit
+ * can still be inspected.
  *
  * The model call itself runs through `AgentRuntime.complete()` (purpose
  * `studio_suggest`); this only observes it and changes nothing about how it runs.
@@ -22,8 +22,8 @@ export interface StudioTraceHandle {
   configure(info: { provider?: string; harness?: string; model?: string }): void;
   chars(n: number): void;
   rejectedToolUse(tool: string): void;
-  /** Record the underlying error; an earlier, more specific error is kept unless `overwrite`. */
-  error(e: unknown, overwrite?: boolean): void;
+  /** Record the underlying error; an earlier, more specific error is kept. */
+  error(e: unknown): void;
   finish(outcome: "applied" | "failed" | "cancelled"): void;
 }
 
@@ -35,12 +35,12 @@ export class StudioLiveTracker {
   constructor(private readonly clock: () => Date = () => new Date()) {}
 
   /** Start tracing one request (a queued or running turn). Re-beginning the same turn reuses its trace. */
-  begin(appId: string, turnId?: string, phase: StudioLivePhase = "queued"): StudioTraceHandle {
+  begin(appId: string, turnId: string): StudioTraceHandle {
     const now = this.clock().toISOString();
     const list = this.byApp.get(appId) ?? [];
-    let trace = turnId ? list.find((t) => t.turnId === turnId) : undefined;
+    let trace = list.find((t) => t.turnId === turnId);
     if (!trace) {
-      trace = { appId, ...(turnId ? { turnId } : {}), phase, outcome: "running", startedAt: now, phaseStartedAt: now, charsReceived: 0, phases: [{ phase, at: now }] };
+      trace = { appId, turnId, phase: "queued", outcome: "running", startedAt: now, phaseStartedAt: now, charsReceived: 0, phases: [{ phase: "queued", at: now }] };
       list.push(trace);
       while (list.length > KEEP_PER_APP) list.shift();
       this.byApp.set(appId, list);
@@ -71,8 +71,8 @@ export class StudioLiveTracker {
       rejectedToolUse(tool) {
         trace.rejectedToolUse ??= redactChatDebugText(tool).slice(0, 300);
       },
-      error(e, overwrite = false) {
-        if (trace.rawError && !overwrite) return;
+      error(e) {
+        if (trace.rawError) return;
         trace.rawError = redactChatDebugText(errorText(e)).slice(0, MAX_ERROR_CHARS);
       },
       finish(outcome) {

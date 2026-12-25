@@ -1,11 +1,10 @@
-import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent as ReactMouseEvent } from "react";
-import { Bot, Globe, Hand, PanelLeftClose, Pin, Plus, RotateCcw, RotateCw, Volume2, VolumeX, X } from "lucide-react";
+import type { MouseEvent as ReactMouseEvent } from "react";
+import { Bot, Globe, Hand, PanelLeftClose, Pin, Plus, Volume2, VolumeX, X } from "lucide-react";
 import type { PodBrowserTab, WebApp } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { currentTab, focusAddressBar, sortTabs, urlHost } from "../lib/browser";
 import { desktopPlatform } from "../lib/desktop-bridge";
 import { modKey } from "../lib/presentation";
-import { isAwayFromHome } from "../lib/web-app-routing";
 import type { PopoutTarget } from "../lib/popout";
 import { errorText, useHelmStore } from "../store/useHelmStore";
 import { useBrowserTabMenu } from "./BrowserTabMenu";
@@ -45,51 +44,6 @@ function TabFavicon({ tab, app }: { tab: PodBrowserTab; app?: TabBarApp }) {
   return <Globe size={13} strokeWidth={1.75} className="shrink-0 text-fg-3" />;
 }
 
-/** Right-click menu of a Web App tab in the strip (Browser tabs use the shared Browser tab menu). */
-function AppTabMenu({ tab, app, canClose, anchor, onClose }: {
-  tab: PodBrowserTab; app: TabBarApp; canClose: boolean; anchor: { x: number; y: number }; onClose: () => void;
-}) {
-  const ref = useRef<HTMLDivElement>(null);
-  const [pos, setPos] = useState(anchor);
-  const { navigateBrowserTab, revertWebAppTab, closeBrowserTab, notify } = useHelmStore(useShallow((state) => ({
-    navigateBrowserTab: state.navigateBrowserTab, revertWebAppTab: state.revertWebAppTab, closeBrowserTab: state.closeBrowserTab, notify: state.notify,
-  })));
-  const fail = (error: unknown) => notify(errorText(error));
-  useLayoutEffect(() => {
-    const el = ref.current;
-    if (!el || typeof window === "undefined") return;
-    const { width, height } = el.getBoundingClientRect();
-    setPos({ x: Math.max(8, Math.min(anchor.x, window.innerWidth - width - 8)), y: Math.max(8, Math.min(anchor.y, window.innerHeight - height - 8)) });
-  }, [anchor.x, anchor.y]);
-  useEffect(() => {
-    const onDown = (event: MouseEvent) => { if (ref.current && !ref.current.contains(event.target as Node)) onClose(); };
-    const onKey = (event: KeyboardEvent) => { if (event.key === "Escape") { event.stopPropagation(); onClose(); } };
-    document.addEventListener("mousedown", onDown);
-    document.addEventListener("keydown", onKey, true);
-    return () => {
-      document.removeEventListener("mousedown", onDown);
-      document.removeEventListener("keydown", onKey, true);
-    };
-  }, [onClose]);
-  const item = "flex h-7 items-center gap-2 rounded-md px-2 text-left text-fg-2 transition-colors hover:bg-hover hover:text-fg disabled:opacity-40 disabled:hover:bg-transparent";
-  return <div ref={ref} role="menu" aria-label={`${tab.title || urlHost(tab.url) || app.name} options`} data-tab-context-menu
-    style={{ left: pos.x, top: pos.y }}
-    className="no-drag fixed z-50 flex w-[200px] flex-col gap-px rounded-lg border border-line-2 bg-raised p-1 text-xs shadow-pop animate-pop-in">
-    <button type="button" role="menuitem" className={item}
-      onClick={() => { onClose(); void navigateBrowserTab({ tabId: tab.tabId, action: "reload" }).catch(fail); }}>
-      <RotateCw size={12} /> Reload
-    </button>
-    <button type="button" role="menuitem" className={item} disabled={!isAwayFromHome(tab.url, app.url)}
-      onClick={() => { onClose(); void revertWebAppTab(app.id, tab.tabId).catch(fail); }}>
-      <RotateCcw size={12} /> Revert to home URL
-    </button>
-    <button type="button" role="menuitem" className={item} disabled={!canClose}
-      onClick={() => { onClose(); void closeBrowserTab(tab.tabId).catch(fail); }}>
-      <X size={12} /> Close tab
-    </button>
-  </div>;
-}
-
 /**
  * Chrome-style tab strip at the very top of a pop-out window (the window has no sidebar to list its tabs in): every tab of
  * the popped-out Web App, or every regular Browser tab, with live agent / takeover / audio indicators, then `+` and
@@ -114,7 +68,6 @@ export function HorizontalTabBar({ target, app }: { target: PopoutTarget; app?: 
     })));
   const tabs = popoutTabs(browserTabs, target);
   const browserMenu = useBrowserTabMenu();
-  const [appMenu, setAppMenu] = useState<{ tabId: number; x: number; y: number }>();
   const fail = (error: unknown) => notify(errorText(error));
   const isApp = target.kind === "app";
   const fallbackLabel = isApp ? (app?.name ?? target.appId) : "New tab";
@@ -146,13 +99,8 @@ export function HorizontalTabBar({ target, app }: { target: PopoutTarget; app?: 
       return;
     }
     // Native OS menu in Electron so the popup draws above the WebContentsView (never clipped).
-    if (native?.showTabContextMenu) {
-      native.showTabContextMenu({ tabId: tab.tabId, x: event.clientX, y: event.clientY });
-      return;
-    }
-    setAppMenu((current) => (current?.tabId === tab.tabId ? undefined : { tabId: tab.tabId, x: event.clientX, y: event.clientY }));
+    native?.showTabContextMenu?.({ tabId: tab.tabId, x: event.clientX, y: event.clientY });
   };
-  const menuTab = appMenu ? tabs.find((tab) => tab.tabId === appMenu.tabId) : undefined;
 
   return <div data-drag-region data-horizontal-tab-bar={target.key}
     className={cx("relative flex h-[40px] shrink-0 items-center gap-1 border-b border-line bg-rail", popoutTitlebarPad())}>
@@ -208,7 +156,5 @@ export function HorizontalTabBar({ target, app }: { target: PopoutTarget; app?: 
       <PanelLeftClose size={13} /> <span className="hidden sm:inline">Dock</span>
     </button>
     {!isApp && browserMenu.menu}
-    {isApp && app && menuTab && appMenu && <AppTabMenu tab={menuTab} app={app} canClose={canCloseAppTab} anchor={appMenu}
-      onClose={() => setAppMenu(undefined)} />}
   </div>;
 }

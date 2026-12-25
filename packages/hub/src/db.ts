@@ -533,22 +533,8 @@ export function monthStart(at: Date = new Date()): string {
   return new Date(Date.UTC(at.getUTCFullYear(), at.getUTCMonth(), 1)).toISOString();
 }
 
-export interface UsageTotals {
-  requests: number;
-  inputTokens: number;
-  outputTokens: number;
-  audioSeconds: number;
-  estimatedCostUsd: number;
-  cacheReadTokens: number;
-  cacheWriteTokens: number;
-  reasoningTokens: number;
-  /** `cacheReadTokens / inputTokens`, null without input tokens. */
-  cacheHitRate: number | null;
-  /** Mean upstream latency over requests that recorded one (null when none did). */
-  avgLatencyMs: number | null;
-  /** Requests whose upstream answered with HTTP status >= 400. */
-  errorCount: number;
-}
+/** `avgLatencyMs` covers only requests that recorded a latency; `errorCount` counts upstream HTTP status >= 400. */
+export type UsageTotals = Required<Omit<HubUsageSummaryRow, "userId" | "userName" | "provider" | "model" | "kind">>;
 
 /** One proxied request to record in `hub_usage_logs`. */
 export interface UsageLogInput {

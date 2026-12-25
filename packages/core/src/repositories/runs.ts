@@ -1,10 +1,10 @@
 import {
+  AgentRunStatus,
   isTerminalRunStatus,
   newId,
   TERMINAL_RUN_STATUSES,
   type AgentId,
   type AgentRun,
-  type AgentRunStatus,
   type EventId,
   type PodId,
   type RunId,
@@ -254,7 +254,7 @@ export class RunRepository {
       ...params,
     );
     const byStatus = Object.fromEntries(
-      ["queued", "running", "waiting_decision", "waiting_input", "completed", "failed", "cancelled"].map((s) => [s, 0]),
+      AgentRunStatus.options.map((s) => [s, 0]),
     ) as Record<AgentRunStatus, number>;
     for (const r of this.ctx.db.all<{ status: AgentRunStatus; n: number }>(
       `SELECT status, COUNT(*) AS n FROM agent_runs ${w} GROUP BY status`,

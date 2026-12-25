@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -8,20 +8,11 @@ import {
 import { AgentDrawer } from "../components/AgentDrawer";
 import { ChatPane } from "../components/ChatPane";
 import { TaskDetailDrawer } from "../components/TaskDetailDrawer";
-import { useHelmStore, type HelmState } from "../store/useHelmStore";
+import { useHelmStore } from "../store/useHelmStore";
 import { AgentsView } from "../views/AgentsView";
+import { storeHarness } from "./helpers/store";
 
-const serverState = useHelmStore.getInitialState();
-const initial: HelmState = { ...serverState };
-afterEach(() => {
-  Object.assign(serverState, initial);
-  useHelmStore.setState(initial, true);
-});
-
-function renderState(patch: Partial<HelmState>) {
-  Object.assign(serverState, patch);
-  useHelmStore.setState(patch);
-}
+const { renderState } = storeHarness();
 
 const src = (file: string) => readFileSync(join(import.meta.dir, "..", file), "utf8");
 

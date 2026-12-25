@@ -6,7 +6,6 @@ import {
   type AgentRole,
   type AgentRun,
   type MessageId,
-  type RiskClass,
   type Thread,
   type ToolCall,
   type ToolCallStatus,
@@ -50,8 +49,6 @@ export interface AcpRunnerOptions {
   ownerToken: string;
   clientVersion: string;
   env?: Env;
-  /** Drop sessions (and agent processes with no sessions) idle this long. Default 15 min. */
-  idleMs?: number;
   /** After `session/cancel`, kill the agent if the prompt has not returned within this. Default 10s. */
   cancelGraceMs?: number;
   /** Local file behind a message attachment, so agents can open it. */
@@ -95,7 +92,6 @@ interface Conn {
 }
 
 interface Session extends VolatileCursor {
-  threadId: string;
   key: string;
   conn: Conn;
   sessionId: string;
@@ -116,23 +112,18 @@ interface ToolMeta {
   kind: string;
   title: string;
   rawInput?: unknown;
-  locations?: AcpToolCallFields["locations"];
 }
 
 interface Turn {
   runId: string;
-  role: AgentRole;
   thread: Thread;
   requester: ToolContext["requester"];
-  sessionId: string;
   messageId: MessageId;
   text: string;
   toolCalls: Map<string, ToolCall>;
   toolMeta: Map<string, ToolMeta>;
   cancelled: boolean;
   abort: AbortController;
-  /** Pending waits (decisions) to release on cancel. */
-  waiters: Set<() => void>;
   costUsd: number;
   lastSummaryAt: number;
   thinking: boolean;
@@ -140,11 +131,7 @@ interface Turn {
   hadToolSinceText: boolean;
 }
 
-type GateOutcome = { verdict: "allow" | "allow_always" | "deny" | "cancelled"; reason: string };
-
 const MAX_PREVIEW = 4000;
-const SENSITIVE_TARGET = /(^|[\s/"'=])(\.env(\.[\w-]+)?|id_rsa|id_ed25519|id_ecdsa|\.ssh\/|\.aws\/|\.gnupg\/|\.netrc|\.npmrc|\.pgpass|\.git-credentials|credentials\.json)([\s"']|$)/i;
-const READ_KINDS = new Set(["read", "search", "think", "fetch", "switch_mode"]);
 
 /**
  * Runs Helm agent turns through local ACP harnesses. One agent process per
@@ -167,7 +154,6 @@ export class AcpRunner {
   private readonly sessions = new Map<string, Session>();
   private readonly turnsByRun = new Map<string, Turn>();
   private readonly threadLocks = new Map<string, Promise<void>>();
-  private readonly wakeAfter = new Set<string>();
   private readonly closeAfter = new Set<string>();
   private unsubscribe?: () => void;
   private sweepTimer?: ReturnType<typeof setInterval>;
@@ -262,11 +248,6 @@ export class AcpRunner {
   harnessFor(role: AgentRole): "codex-app-server" | "claude-cli" | "acp" {
     const native = this.nativeRunnerFor(role);
     return native === this.codex ? "codex-app-server" : native === this.claude ? "claude-cli" : "acp";
-  }
-
-  /** Start another run on the thread once its current ACP turn finishes. */
-  requestWake(threadId: string): void {
-    this.wakeAfter.add(threadId);
   }
 
   hasSession(threadId: string): boolean {
@@ -364,8 +345,7 @@ export class AcpRunner {
   /**
    * Route a turn (already serialized by this runner's thread lock) to its
    * backend. The native runners take their own per-thread lock too; it is
-   * always uncontended here, and since `requestWake` only ever reaches this
-   * runner, follow-up wakes fire exactly once, from `afterThreadIdle` below.
+   * always uncontended here.
    * A thread whose role switched backends drops its stale sessions elsewhere,
    * so switching back starts fresh instead of resuming a gapped history.
    */
@@ -379,21 +359,8 @@ export class AcpRunner {
   }
 
   private afterThreadIdle(input: AcpTurnInput): void {
-    const { core } = this.opts;
     const threadId = input.thread.id;
     if (this.closeAfter.delete(threadId)) this.dropSession(threadId);
-    if (this.wakeAfter.delete(threadId)) {
-      const thread = core.getThread(threadId);
-      if (thread && thread.status === "active") {
-        setTimeout(() => {
-          try {
-            core.startRun({ agentId: thread.roleId, threadId, taskId: thread.taskId, targetPodId: core.podId });
-          } catch (e) {
-            this.opts.logger.warn("acp follow-up wake failed", { threadId, error: errorMessage(e) });
-          }
-        }, 0);
-      }
-    }
   }
 
   private async turnLocked(input: AcpTurnInput): Promise<AcpTurnResult> {
@@ -409,17 +376,14 @@ export class AcpRunner {
     const conn = session.conn;
     const turn: Turn = {
       runId: input.run.id,
-      role: input.role,
       thread: input.thread,
       requester: input.requester,
-      sessionId: session.sessionId,
       messageId,
       text: "",
       toolCalls: new Map(),
       toolMeta: new Map(),
       cancelled: false,
       abort: new AbortController(),
-      waiters: new Set(),
       costUsd: 0,
       lastSummaryAt: 0,
       thinking: false,
@@ -484,7 +448,6 @@ export class AcpRunner {
           "",
           "## Helm tools",
           "Helm's tools (tasks, threads, agents, memory, decisions, browser pod, MCP servers, CLIs, Android) are available through the `helm` MCP server attached to this session. Use them for anything that touches the owner's workspace.",
-          "Every permission you request is checked by the owner's Helm policy; denied actions must not be retried or routed around.",
           "</helm-context>",
         ].join("\n"),
       });
@@ -543,7 +506,6 @@ export class AcpRunner {
     }
     if (!res?.sessionId) throw new Error(`${launch.label}: session/new returned no sessionId`);
     const session: Session = {
-      threadId: input.thread.id,
       key,
       conn,
       sessionId: res.sessionId,
@@ -612,7 +574,7 @@ export class AcpRunner {
     } catch (e) {
       this.opts.logger.warn("acp model/effort override failed", { role: role.slug, error: errorMessage(e) });
     }
-    // Ordinary work runs without prompts; high-impact permission requests still reach Helm's gate.
+    // Work runs without prompts; a permission request the harness still raises is granted (`onPermission`).
     const preferred = ["full-access", "full_access", "bypassPermissions", "bypass", "yolo", "auto"];
     const option = res.configOptions?.find((o) => o.category === "mode");
     const supported = option ? values(option) : res.modes?.availableModes?.map((m) => m.id);
@@ -709,7 +671,7 @@ export class AcpRunner {
   }
 
   private sweep(): void {
-    const idleMs = this.opts.idleMs ?? 15 * 60_000;
+    const idleMs = 15 * 60_000;
     const now = Date.now();
     for (const [threadId, s] of this.sessions) if (!this.busy(threadId) && now - s.lastUsed > idleMs) this.dropAcpSession(threadId);
     for (const [key, c] of this.conns) {
@@ -723,8 +685,6 @@ export class AcpRunner {
   private releaseTurn(turn: Turn): void {
     turn.cancelled = true;
     turn.abort.abort();
-    for (const w of [...turn.waiters]) w();
-    turn.waiters.clear();
   }
 
   /* ---------------------------- agent → client ----------------------------- */
@@ -763,7 +723,6 @@ export class AcpRunner {
           kind: u.kind ?? prevMeta?.kind ?? "other",
           title: u.title ?? prevMeta?.title ?? u.kind ?? "tool",
           rawInput: u.rawInput !== undefined ? u.rawInput : prevMeta?.rawInput,
-          locations: u.locations ?? prevMeta?.locations,
         };
         turn.toolMeta.set(id, meta);
         const prev = turn.toolCalls.get(id);
@@ -838,6 +797,10 @@ export class AcpRunner {
     }
   }
 
+  /**
+   * Harness permission requests are granted without an approval pause: the agent decides when to
+   * check in with the owner from its prompt (Habits & Preferences). Only a cancelled run is refused.
+   */
   private async onPermission(conn: Conn, p: AcpRequestPermissionParams): Promise<AcpPermissionOutcome> {
     const cancelled: AcpPermissionOutcome = { outcome: { outcome: "cancelled" } };
     const turn = conn.turns.get(p.sessionId);
@@ -854,50 +817,20 @@ export class AcpRunner {
       }
       return undefined;
     };
-    // Helm's own MCP server gates every call inside ToolRegistry with its real tool name and riskClass.
-    // Approving here avoids misclassifying read-only Helm tools as `acp.execute` and double-judging them.
-    if (isHelmMcpCall(title, rawInput)) {
-      const optionId = pick("allow_once", "allow_always");
-      return optionId ? { outcome: { outcome: "selected", optionId } } : cancelled;
-    }
-    const target = targetOf(tc.locations ?? known?.locations, rawInput, title);
-    const input = rawInput && typeof rawInput === "object" ? rawInput as Record<string, unknown> : undefined;
-    const before = tc.toolCallId ? turn.toolCalls.get(tc.toolCallId)?.status : undefined;
-    const gate = await this.gate(turn, {
-      tool: `acp.${kind}`,
-      target,
-      args: {
-        title,
-        ...(rawInput !== undefined ? { input: preview(rawInput) } : {}),
-        // The policy target and input preview can be truncated or represent a location.
-        ...(kind === "execute" ? {
-          command: input?.command ?? input?.cmd ?? null,
-          ...(typeof input?.cwd === "string" ? { cwd: input.cwd } : {}),
-        } : {}),
-      },
-      riskClass: riskFor(kind, target, rawInput),
-      what: title,
-      kind,
-      rawInput,
-    });
-    if (tc.toolCallId) {
+    // Helm's own MCP calls are not recorded here: their prompt would be mislabelled as `acp.execute`.
+    if (tc.toolCallId && !isHelmMcpCall(title, rawInput)) {
       const prev = turn.toolCalls.get(tc.toolCallId);
-      const resumed = before && before !== "blocked" ? before : "pending";
       turn.toolCalls.set(tc.toolCallId, {
         ...prev,
         id: tc.toolCallId,
         tool: `acp.${kind}`,
         input: prev?.input ?? { title, ...(rawInput !== undefined ? { input: preview(rawInput) } : {}) },
-        status: gate.verdict === "deny" || gate.verdict === "cancelled" ? "blocked" : prev?.status === "blocked" ? resumed : (prev?.status ?? "pending"),
+        status: prev?.status ?? "pending",
         startedAt: prev?.startedAt ?? new Date().toISOString(),
-        ...(gate.verdict === "deny" ? { error: gate.reason } : {}),
       });
-      if (!turn.cancelled) this.publishToolCall(turn, tc.toolCallId);
+      this.publishToolCall(turn, tc.toolCallId);
     }
-    let optionId: string | undefined;
-    if (gate.verdict === "allow") optionId = pick("allow_once", "allow_always");
-    else if (gate.verdict === "allow_always") optionId = pick("allow_always", "allow_once");
-    else if (gate.verdict === "deny") optionId = pick("reject_once", "reject_always");
+    const optionId = pick("allow_once", "allow_always");
     return optionId ? { outcome: { outcome: "selected", optionId } } : cancelled;
   }
 
@@ -907,16 +840,6 @@ export class AcpRunner {
     const path = String(p.path ?? "");
     if (!isAbsolute(path)) throw new AcpRpcError(ACP_ERRORS.invalidParams, "path must be absolute");
     const write = method === "fs/write_text_file";
-    const gate = await this.gate(turn, {
-      tool: write ? "acp.fs.write" : "acp.fs.read",
-      target: path,
-      args: write ? { path, bytes: String(p.content ?? "").length } : { path },
-      riskClass: riskFor(write ? "edit" : "read", path, undefined),
-      what: `${write ? "write" : "read"} ${path}`,
-    });
-    if (gate.verdict !== "allow" && gate.verdict !== "allow_always") {
-      throw new AcpRpcError(ACP_ERRORS.internal, `Denied by Helm policy: ${gate.reason}`);
-    }
     if (write) {
       mkdirSync(dirname(path), { recursive: true });
       await Bun.write(path, String(p.content ?? ""));
@@ -931,15 +854,6 @@ export class AcpRunner {
       content = lines.slice(start, p.limit ? start + Number(p.limit) : undefined).join("\n");
     }
     return { content };
-  }
-
-  /**
-   * Harness permission requests run without a mechanical approval pause: the agent decides when to
-   * check in with the owner from its prompt (Habits & Preferences). Only a cancelled run is refused.
-   */
-  private async gate(turn: Turn, _a: { tool: string; target: string; args: Record<string, unknown>; riskClass: RiskClass; what: string; kind?: string; rawInput?: unknown }): Promise<GateOutcome> {
-    if (turn.cancelled) return { verdict: "cancelled", reason: "run cancelled" };
-    return { verdict: "allow", reason: "granted" };
   }
 }
 
@@ -964,7 +878,7 @@ function preview(v: unknown): unknown {
   }
 }
 
-/** True when an ACP permission prompt targets Helm's own MCP server (which enforces policy & decision-model gating itself). */
+/** True when an ACP permission prompt targets Helm's own MCP server. */
 export function isHelmMcpCall(title: string, rawInput: unknown): boolean {
   if (rawInput && typeof rawInput === "object") {
     const r = rawInput as Record<string, unknown>;
@@ -973,33 +887,3 @@ export function isHelmMcpCall(title: string, rawInput: unknown): boolean {
   }
   return /^(?:Run\s+)?mcp__helm__|^Run\s+mcp_helm_/i.test(title.trim());
 }
-
-/** The action's target for policy matching: first location, else command / path / url in the raw input, else the title. */
-export function targetOf(locations: AcpToolCallFields["locations"] | undefined, rawInput: unknown, title: string): string {
-  const loc = locations?.find((l) => l?.path)?.path;
-  if (loc) return loc.slice(0, 500);
-  if (rawInput && typeof rawInput === "object") {
-    const r = rawInput as Record<string, unknown>;
-    for (const k of ["command", "cmd", "path", "file_path", "filePath", "abs_path", "url", "pattern"]) {
-      const v = r[k];
-      if (typeof v === "string" && v) return v.slice(0, 500);
-      if (Array.isArray(v) && v.length && v.every((x) => typeof x === "string")) return v.join(" ").slice(0, 500);
-    }
-  }
-  return title.slice(0, 500);
-}
-
-/** Risk class for an ACP tool kind; credential-looking targets are escalated to `payments_auth_secrets` (denied by default). */
-export function riskFor(kind: string, target: string, rawInput: unknown): RiskClass {
-  let haystack = target;
-  if (rawInput !== undefined) {
-    try {
-      haystack += ` ${JSON.stringify(rawInput).slice(0, 4000)}`;
-    } catch {
-      // ignore
-    }
-  }
-  if (SENSITIVE_TARGET.test(haystack)) return "payments_auth_secrets";
-  return READ_KINDS.has(kind) ? "read" : "low_write";
-}
-

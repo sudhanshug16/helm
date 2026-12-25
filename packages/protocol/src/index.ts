@@ -2,8 +2,8 @@
  * @helm/protocol — the canonical contract shared by every Helm subsystem
  * (core, daemon, desktop, mobile, chrome-extension, android-control).
  *
- * Every export is a Zod schema plus a same-named TypeScript type, or a small
- * pure helper. No I/O, no runtime state beyond the monotonic ULID generator.
+ * Loaded by browsers and React Native too: nothing exported here may import
+ * `node:` modules (`diag-log-node.ts` is left out for that reason).
  */
 export * from "./common";
 export * from "./ids";

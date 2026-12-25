@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DaemonSystemMethods, PodDiagnosticsBundle, RotatingDiagLog } from "@helm/protocol";
+import { DaemonSystemMethods, RotatingDiagLog } from "@helm/protocol";
 import { createHelmDaemon } from "../server";
 import { createDaemonDiagLog, teeDiagLogger } from "../util/diag-log";
 import { silentLogger, type Logger } from "../util/log";

@@ -1,28 +1,14 @@
 import { afterEach, expect, test } from "bun:test";
 import { newId, nowIso, parseRpcParams, PROTOCOL_VERSION, QuietTimeConfig, RpcMethods, RpcRequest, DaemonSystemMethods, slugifyProjectName, type ClientUpdateRegistration, type DaemonSystemMethod, type DaemonSystemOutput, type HelmStreamEvent, type MeshUpdateStatus, type PeerSyncProgress, type Project, type ProjectId, type RpcMethod, type Task, type Thread, type ThreadMessage, type UpdateClientCommand, helmAgentTemplate, DEFAULT_MAIN_AGENT_ID, type AgentRole } from "@helm/protocol";
 import type { ServerWebSocket } from "bun";
+import "../../__tests__/helpers/local-storage";
+import { waitFor } from "../../__tests__/helpers/wait";
 import { applyEvent, readActiveProject, useHelmStore, validActiveProject } from "../../store/useHelmStore";
 import { emptyPodConfig } from "../pod-config";
 import {
-  activeProjects, activeSyncs, decisionProjectId, matchesBlockProject, matchesDecisionProject, matchesDomain, matchesFactProject, matchesProject,
+  activeProjects, activeSyncs, matchesProject,
   syncedText, syncPillText, syncStatsText, taskSearch,
 } from "../presentation";
-
-const memory = new Map<string, string>();
-if (!globalThis.localStorage) {
-  Object.defineProperty(globalThis, "localStorage", {
-    configurable: true,
-    writable: true,
-    value: {
-      getItem: (key: string) => memory.get(key) ?? null,
-      setItem: (key: string, value: string) => void memory.set(key, value),
-      removeItem: (key: string) => void memory.delete(key),
-      clear: () => memory.clear(),
-      key: () => null,
-      get length() { return memory.size; },
-    } as Storage,
-  });
-}
 
 /** A minimal in-memory Helm pod speaking the real RPC + WebSocket protocol. */
 function mockPod({ token, seedDefaults = false }: { token?: string; seedDefaults?: boolean } = {}) {
@@ -60,7 +46,6 @@ function mockPod({ token, seedDefaults = false }: { token?: string; seedDefaults
       return { project };
     },
     "threads.list": () => page(threads),
-    "decisions.list": () => page([]),
     "runs.list": () => page([]),
     "mesh.pods.list": () => ({ pods: [] }),
     "quietTime.get": () => ({ config: QuietTimeConfig.parse({}) }),
@@ -79,19 +64,6 @@ function mockPod({ token, seedDefaults = false }: { token?: string; seedDefaults
       tasks.push(task);
       return { task };
     },
-    "threads.create": (input: { roleId: Thread["roleId"]; taskId?: Thread["taskId"]; kind: Thread["kind"]; title: string }) => {
-      const now = nowIso();
-      const thread: Thread = { id: newId("thread"), roleId: input.roleId, taskId: input.taskId, kind: input.kind, title: input.title,
-        status: "active", autoArchiveOnTaskLand: false, unreadCount: 0, createdAt: now, updatedAt: now };
-      threads.push(thread);
-      return { thread };
-    },
-    "threads.send": (input: { threadId: Thread["id"]; content: string }) => {
-      const message: ThreadMessage = { id: newId("message"), threadId: input.threadId, authorType: "owner", authorId: "owner", authorName: "Owner",
-        content: input.content, attachments: [], toolCalls: [], createdAt: nowIso() };
-      messages.push(message);
-      return { message };
-    },
   };
   const emit = (event: HelmStreamEvent) => {
     for (const ws of sockets) ws.send(JSON.stringify({ kind: "event", seq: ++sequence, at: nowIso(), event }));
@@ -101,42 +73,33 @@ function mockPod({ token, seedDefaults = false }: { token?: string; seedDefaults
     "board.dispatch": (input: { taskId: Task["id"]; body?: string }) => {
       const task = tasks.find((item) => item.id === input.taskId);
       if (!task) throw new Error("task not found");
-      const role = roles.find((item) => item.slug === "orchestrator") ?? roles[0];
+      const role = roles.find((item) => item.slug === "orchestrator") ?? roles[0]!;
       const now = nowIso();
-      if (role) {
-        task.ownerRoleId = role.id;
-        task.status = "working";
-        task.updatedAt = now;
-        const thread: Thread = {
-          id: newId("thread"), roleId: role.id, taskId: task.id, kind: "task_thread", title: task.title,
-          status: "active", autoArchiveOnTaskLand: false, unreadCount: 0, createdAt: now, updatedAt: now,
-        };
-        threads.push(thread);
-        const message: ThreadMessage = {
-          id: newId("message"), threadId: thread.id, authorType: "owner", authorId: "owner", authorName: "Owner",
-          content: input.body ?? task.title, attachments: [], toolCalls: [], createdAt: now,
-        };
-        messages.push(message);
-        emit({ type: "thread.created", thread });
-        emit({ type: "message.created", message });
-        return {
-          task,
-          event: {
-            id: newId("event"), dedupeKey: `board:${task.id}`, source: "board", connectorId: "conn_00000000000000000000000006",
-            actorId: "owner", actorName: "Owner", isOwner: true, channelOrRepo: "global", summary: task.title, payload: {}, receivedAt: now, status: "routed",
-          },
-          matchedRuleId: newId("rule"),
-          action: "wake_role",
-          threadId: thread.id,
-          runId: newId("run"),
-        };
-      }
+      task.ownerRoleId = role.id;
+      task.status = "working";
+      task.updatedAt = now;
+      const thread: Thread = {
+        id: newId("thread"), roleId: role.id, taskId: task.id, kind: "task_thread", title: task.title,
+        status: "active", autoArchiveOnTaskLand: false, unreadCount: 0, createdAt: now, updatedAt: now,
+      };
+      threads.push(thread);
+      const message: ThreadMessage = {
+        id: newId("message"), threadId: thread.id, authorType: "owner", authorId: "owner", authorName: "Owner",
+        content: input.body ?? task.title, attachments: [], toolCalls: [], createdAt: now,
+      };
+      messages.push(message);
+      emit({ type: "thread.created", thread });
+      emit({ type: "message.created", message });
       return {
         task,
         event: {
           id: newId("event"), dedupeKey: `board:${task.id}`, source: "board", connectorId: "conn_00000000000000000000000006",
-          actorId: "owner", actorName: "Owner", isOwner: true, channelOrRepo: "global", summary: task.title, payload: {}, receivedAt: now, status: "pending",
+          actorId: "owner", actorName: "Owner", isOwner: true, channelOrRepo: "global", summary: task.title, payload: {}, receivedAt: now, status: "routed",
         },
+        matchedRuleId: newId("rule"),
+        action: "wake_role",
+        threadId: thread.id,
+        runId: newId("run"),
       };
     },
   };
@@ -214,16 +177,6 @@ function mockPod({ token, seedDefaults = false }: { token?: string; seedDefaults
     emit,
     stop() { server.stop(true); },
   };
-}
-
-async function waitFor<T>(read: () => T | undefined | false, label: string, timeoutMs = 4000): Promise<T> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const value = read();
-    if (value) return value;
-    await Bun.sleep(20);
-  }
-  throw new Error(`Timed out waiting for ${label}`);
 }
 
 // Connections remember pods in the shared config; start each test without paired pods (no auto failover targets).

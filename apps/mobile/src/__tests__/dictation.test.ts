@@ -71,18 +71,17 @@ test("dictate mode records, transcribes and returns polished text", async () => 
 });
 
 test("talk-to-agent dispatches the transcript to Helm through run.dispatch", async () => {
-  const runId = newId("run");
   const threadId = newId("thread");
   const { pod, calls } = fakePod({
     "dictation.get": () => ({ config, status: { ready: true }, history: [] }),
     "dictation.transcribe": () => ({ entry: entry("Book a flight"), text: "Book a flight", rawText: "book a flight", provider: "groq", polished: true, latencyMs: 300 }),
-    "run.dispatch": () => ({ runId, threadId }),
+    "run.dispatch": () => ({ runId: newId("run"), threadId }),
   });
   const controller = new DictationController(pod, undefined, fakeCapture);
   await controller.loadConfig();
   await controller.startRecording("agent");
   const result = await controller.stopAndProcess();
-  expect(result).toEqual({ ok: true, mode: "agent", text: "Book a flight", threadId, runId });
+  expect(result).toEqual({ ok: true, mode: "agent", text: "Book a flight", threadId });
   expect(calls.at(-1)).toEqual({ method: "run.dispatch", params: { content: "Book a flight" } });
   expect(controller.getSnapshot()).toMatchObject({ phase: "idle", lastThreadId: threadId });
 });

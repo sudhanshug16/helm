@@ -54,7 +54,7 @@ export const EMPTY_NAV_HISTORY: NavHistory = Object.freeze({ entries: Object.fre
 
 /** The store fields a location is read from. */
 export interface NavStateView {
-  section: string;
+  section: NavSection;
   activeAppId?: string;
   activeAppTabs?: Readonly<Record<string, number>>;
   activeBrowserTabId?: number;
@@ -72,15 +72,12 @@ export interface NavWorld {
   tasks: readonly { id: string; title: string }[];
   /** Shipped / archived tasks loaded for the Board's history columns. */
   history?: Readonly<Record<string, readonly { id: string; title: string }[] | undefined>>;
-  roles: readonly { id: string; name: string }[];
   threads: readonly { id: string }[];
 }
 
-const SECTIONS = new Set<string>(["app", "browser", "board", "agents", "apps", "clips", "memory", "settings"]);
-
 /** Where the user is right now. */
 export function locationOf(state: NavStateView): NavLocation {
-  const section = (SECTIONS.has(state.section) ? state.section : "board") as NavSection;
+  const { section } = state;
   switch (section) {
     case "app": {
       if (!state.activeAppId) return { section };
@@ -121,13 +118,13 @@ function refines(prev: NavLocation, next: NavLocation): boolean {
   return false;
 }
 
-/** Record a navigation (no-op when nothing moved; drops forward entries; keeps at most `limit`). */
-export function recordNavLocation(history: NavHistory, location: NavLocation, limit = NAV_HISTORY_LIMIT): NavHistory {
+/** Record a navigation (no-op when nothing moved; drops forward entries; keeps at most `NAV_HISTORY_LIMIT`). */
+export function recordNavLocation(history: NavHistory, location: NavLocation): NavHistory {
   const current = history.entries[history.index];
   if (current && sameLocation(current, location)) return history;
   if (current && refines(current, location)) return replaceCurrentLocation(history, location);
   const entries = [...history.entries.slice(0, history.index + 1), location];
-  const overflow = Math.max(0, entries.length - limit);
+  const overflow = Math.max(0, entries.length - NAV_HISTORY_LIMIT);
   return { entries: entries.slice(overflow), index: entries.length - 1 - overflow };
 }
 
@@ -335,11 +332,9 @@ export const NAV_DEDUPE_MS = 300;
 export class NavCommandDeduper {
   private recent: { source: NavCommandSource; direction: NavDirection; at: number; paired: boolean }[] = [];
 
-  constructor(private readonly windowMs = NAV_DEDUPE_MS) {}
-
   accept(direction: NavDirection, source: NavCommandSource, now = Date.now()): boolean {
     if (!HARDWARE.has(source)) return true;
-    this.recent = this.recent.filter((item) => now - item.at <= this.windowMs);
+    this.recent = this.recent.filter((item) => now - item.at <= NAV_DEDUPE_MS);
     const twin = this.recent.find((item) => !item.paired && item.direction === direction && item.source !== source);
     if (twin) {
       twin.paired = true;

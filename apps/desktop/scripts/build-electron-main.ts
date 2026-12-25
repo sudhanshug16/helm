@@ -17,7 +17,7 @@
 import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
-/** Drop Bun's `//# debugId=` comment (JS) / `debugId` field (map) so `sentry-cli` can inject its own. */
+/** Drop Bun's `//# debugId=` comment from JS output so `sentry-cli` can inject its own. */
 export function stripBunDebugId(code: string): string {
   return code.replace(/\n?\/\/# debugId=[0-9A-Fa-f-]+\s*$/, "\n");
 }

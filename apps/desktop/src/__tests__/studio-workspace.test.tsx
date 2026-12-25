@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
   type AppDoc,
@@ -13,7 +13,6 @@ import {
   type StudioConnectionMetadata,
   STUDIO_COMPONENT_CATALOG,
   STUDIO_LIMITS,
-  type StudioOp,
   type StudioTableComponent,
   validateApp,
 } from "@helm/protocol";
@@ -23,22 +22,18 @@ import { AskStore, attachmentTarget, pageChat } from "../views/studio/ask";
 import { InsertPalette, insertOps } from "../views/studio/InsertPalette";
 import { DraftController } from "../views/studio/draft";
 import {
-  bindTableOps,
-  defaultColumnOptions,
   disconnectedPages,
+  newPageId,
   formatValue,
-  newDetailPageOps,
   opsToBuild,
   reconnectOptions,
-  resourceFieldOptions,
   retargetTemplate,
   samplePageRun,
-  setTableFilterFieldsOps,
   textBlocks,
 } from "../views/studio/model";
 import { PageRunner } from "../views/studio/runner";
 import { PageView } from "../views/studio/PageView";
-import { createOrientationsApp, STUDIO_SAMPLE_CONNECTION, studioConnections, studioSampleMetadata, usesSampleConnection } from "../views/studio/starters";
+import { createOrientationsApp, STUDIO_SAMPLE_CONNECTION, studioConnections, studioSampleMetadata } from "../views/studio/starters";
 import { StudioWorkspace } from "../views/studio/StudioWorkspace";
 import { fakeStudio } from "./helpers/studio-fake";
 
@@ -82,7 +77,7 @@ describe("Studio draft persistence", () => {
     expect(new Set(save.ops.map((o) => o.op))).toEqual(new Set(["setApp", "updatePage", "addPage", "upsertQuery", "addComponent"]));
     expect(doc.revision).toBe(1);
     expect(Object.keys(doc.pages)).toHaveLength(2);
-    expect(usesSampleConnection(doc)).toBe(true);
+    expect(studioConnections(doc)).toEqual([STUDIO_SAMPLE_CONNECTION]);
     expect(validateApp(doc, { metadata: [studioSampleMetadata(STUDIO_SAMPLE_CONNECTION, NOW)] }).publishable).toBe(true);
     expect(disconnectedPages(doc)).toEqual([]);
   });
@@ -795,46 +790,17 @@ describe("Studio operations", () => {
     }
   });
 
-  test("binding a dropped table, filter bar and a new detail page all validate and stay reachable", () => {
-    const starter = createOrientationsApp();
-    const home = starter.homePageId;
-    const tableId = "cmp_newtable1" as ComponentId;
-    let doc: AppDoc = { ...starter, pages: { [home]: { name: "Home", components: [tableId] } }, components: { [tableId]: { type: "table", columns: [] } }, queries: {} };
-    const run = (ops: StudioOp[]) => {
-      const r = applyStudioOps(doc, ops);
-      if (!r.ok) throw new Error(r.message);
-      doc = r.doc;
-    };
-    const meta = studioSampleMetadata(STUDIO_SAMPLE_CONNECTION, NOW);
-    const options = resourceFieldOptions(meta, "scrubber_orientation_sessions");
-    run(bindTableOps(doc, tableId, { connection: STUDIO_SAMPLE_CONNECTION, resource: "scrubber_orientation_sessions", columns: defaultColumnOptions(options), meta }));
-    const table = doc.components[tableId] as StudioTableComponent;
-    expect(table.columns.length).toBeGreaterThan(0);
-    expect(doc.queries[table.query!]).toMatchObject({ kind: "list", connection: STUDIO_SAMPLE_CONNECTION, resource: "scrubber_orientation_sessions", sort: { dir: "asc" } });
-
-    run(setTableFilterFieldsOps(doc, tableId, options.filter((o) => o.path === "language" || o.path === "lead_name")));
-    const filters = doc.pages[home]!.components[0] as ComponentId;
-    expect(doc.components[filters]).toMatchObject({ type: "filters", fields: [{ input: "select" }, { input: "text" }] });
-    const filtered = samplePageRun(doc, home, { now: NOW, state: { inputs: { [filters]: { language: "MIXED" } } } }).results[table.query!];
-    expect(filtered?.status === "ok" && filtered.rows.every((r) => r.language === "MIXED")).toBe(true);
-
-    const detail = newDetailPageOps(doc, tableId, "Session details")!;
-    run(detail.ops);
-    run([{ op: "updateComponent", componentId: tableId, component: { ...(doc.components[tableId] as StudioTableComponent), rowLink: detail.link } }]);
-    const v = validateApp(doc, { metadata: [meta] });
-    expect(v.issues.filter((i) => i.severity !== "warning")).toEqual([]);
-    expect(v.disconnectedPageIds).toEqual([]);
-
-    // Dropping the row link strands the detail page; Reconnect offers a row button that fixes it.
-    const unlinked = { ...(doc.components[tableId] as StudioTableComponent) };
-    delete unlinked.rowLink;
-    run([{ op: "updateComponent", componentId: tableId, component: unlinked }]);
-    expect(disconnectedPages(doc)).toEqual([detail.pageId]);
-    const fix = reconnectOptions(doc, detail.pageId)[0]!;
+  test("Reconnect offers a row button that makes an unreachable page reachable", () => {
+    const pageId = newPageId();
+    const added = applyStudioOps(createOrientationsApp(), [{ op: "addPage", pageId, name: "Session details", params: { recordId: { type: "id" } } }]);
+    if (!added.ok) throw new Error(added.message);
+    expect(disconnectedPages(added.doc)).toEqual([pageId]);
+    const fix = reconnectOptions(added.doc, pageId)[0]!;
     expect(fix.label).toContain("button");
-    run(fix.ops);
-    expect(disconnectedPages(doc)).toEqual([]);
-    expect(validateApp(doc, { metadata: [meta] }).issues.filter((i) => i.severity !== "warning")).toEqual([]);
+    const fixed = applyStudioOps(added.doc, fix.ops);
+    if (!fixed.ok) throw new Error(fixed.message);
+    expect(disconnectedPages(fixed.doc)).toEqual([]);
+    expect(validateApp(fixed.doc, { metadata: [studioSampleMetadata(STUDIO_SAMPLE_CONNECTION, NOW)] }).issues.filter((i) => i.severity !== "warning")).toEqual([]);
   });
 
   test("display formatting and text blocks", () => {

@@ -92,26 +92,6 @@ export function normalizeSarvamLanguage(language?: string): string {
   return raw;
 }
 
-/** Wrap raw 16kHz mono signed-16-bit little-endian PCM bytes in a standard 44-byte RIFF/WAV header. */
-export function pcm16ToWav(pcm: Uint8Array, sampleRate = 16000): Buffer {
-  const header = Buffer.alloc(44);
-  const dataSize = pcm.byteLength;
-  header.write("RIFF", 0);
-  header.writeUInt32LE(36 + dataSize, 4);
-  header.write("WAVE", 8);
-  header.write("fmt ", 12);
-  header.writeUInt32LE(16, 16); // PCM chunk size
-  header.writeUInt16LE(1, 20); // PCM format
-  header.writeUInt16LE(1, 22); // mono
-  header.writeUInt32LE(sampleRate, 24);
-  header.writeUInt32LE(sampleRate * 2, 28); // byte rate
-  header.writeUInt16LE(2, 32); // block align
-  header.writeUInt16LE(16, 34); // bits per sample
-  header.write("data", 36);
-  header.writeUInt32LE(dataSize, 40);
-  return Buffer.concat([header, Buffer.from(pcm.buffer, pcm.byteOffset, pcm.byteLength)]);
-}
-
 const DEFAULT_POLISH_MODEL: Record<Exclude<DictationPolishProvider, "auto">, string> = {
   groq: "llama-3.3-70b-versatile",
   openai: "gpt-6-luna",
@@ -1289,7 +1269,6 @@ export class DictationService {
 export function registerDictationTools(tools: ToolRegistry, dictation: DictationService): void {
   tools.register({
     name: "helm_dictation_list",
-    policyName: "helm.dictation.list",
     title: "List recent dictations",
     description: "List recent Helm voice-to-text dictations (including failed recordings that still have saved audio on disk). Use this to recover a lost or unpasted dictation.",
     input: z.object({
@@ -1298,8 +1277,6 @@ export function registerDictationTools(tools: ToolRegistry, dictation: Dictation
       limit: z.number().int().min(1).max(50).default(15),
     }),
     readOnly: true,
-    riskClass: "read",
-    target: (i) => i.query ?? i.status ?? "recent",
     run: async (input) => {
       let items = dictation.getHistory();
       if (input.status) items = items.filter((item) => item.status === input.status);
@@ -1319,15 +1296,12 @@ export function registerDictationTools(tools: ToolRegistry, dictation: Dictation
 
   tools.register({
     name: "helm_dictation_get",
-    policyName: "helm.dictation.get",
     title: "Get a dictation transcript",
     description: "Retrieve the full polished and raw transcript (plus saved audio file path, if any) for a dictation by id, or omit id to get the most recent dictation.",
     input: z.object({
       id: z.string().optional(),
     }),
     readOnly: true,
-    riskClass: "read",
-    target: (i) => i.id ?? "latest",
     run: async (input) => {
       const entry = input.id ? dictation.getEntry(input.id) : dictation.getHistory()[0];
       if (!entry) throw new Error(input.id ? `Dictation ${input.id} not found.` : "No dictations recorded yet.");
@@ -1337,7 +1311,6 @@ export function registerDictationTools(tools: ToolRegistry, dictation: Dictation
 
   tools.register({
     name: "helm_dictation_retry",
-    policyName: "helm.dictation.retry",
     title: "Retry a failed or saved dictation",
     description: "Re-transcribe a saved dictation from its spooled audio file on disk (e.g. after an internet outage or API timeout) and return the recovered text.",
     input: z.object({
@@ -1346,22 +1319,17 @@ export function registerDictationTools(tools: ToolRegistry, dictation: Dictation
       provider: DictationProvider.optional(),
     }),
     readOnly: false,
-    riskClass: "low_write",
-    target: (i) => i.id,
     run: async (input) => dictation.retry(input.id, { rawOnly: input.rawOnly, provider: input.provider }),
   });
 
   tools.register({
     name: "helm_dictation_dictionary_add",
-    policyName: "helm.dictation.dictionary_add",
     title: "Add words to dictation dictionary",
     description: "Add custom terms, names, or technical vocabulary to Helm Dictation's Personal Dictionary so future voice-to-text spells them accurately.",
     input: z.object({
       terms: z.array(z.string().trim().min(1).max(80)).min(1).max(50),
     }),
     readOnly: false,
-    riskClass: "low_write",
-    target: (i) => i.terms.join(", "),
     run: async (input) => {
       const current = dictation.getConfig();
       const existing = new Set(current.dictionary.map((t) => t.toLowerCase()));

@@ -24,7 +24,6 @@ function makeFakeView(url = "https://example.com", title = "Example") {
   let destroyed = false;
   let muted = false;
   let zoom = 1;
-  const loadedUrls: string[] = [];
   const webContents = {
     id: Math.floor(Math.random() * 10_000) + 1,
     isDestroyed: () => destroyed,
@@ -39,7 +38,7 @@ function makeFakeView(url = "https://example.com", title = "Example") {
     getTitle: () => title,
     navigationHistory: { canGoBack: () => false, canGoForward: () => false, goBack: () => {}, goForward: () => {} },
     debugger: { isAttached: () => false, detach: () => {} },
-    loadURL: async (next: string) => { url = next; loadedUrls.push(next); },
+    loadURL: async (next: string) => { url = next; },
     reload: () => {},
     reloadIgnoringCache: () => {},
     stop: () => {},
@@ -51,7 +50,6 @@ function makeFakeView(url = "https://example.com", title = "Example") {
     setWindowOpenHandler: () => {},
   };
   return {
-    loadedUrls,
     webContents,
     getVisible: () => visible,
     setVisible: (v: boolean) => { visible = v; },
@@ -83,9 +81,6 @@ function makeBrowserManagerHarness(initialNow = 1_000_000) {
   };
   const tabs = new Map<number, Record<string, unknown>>();
   const createdViews: ReturnType<typeof makeFakeView>[] = [];
-  const driverRemoved: number[] = [];
-  const extRemoved: unknown[] = [];
-  const openedInputs: unknown[] = [];
 
   const mgr = Object.assign(Object.create(BrowserManager.prototype), {
     disposed: false,
@@ -111,12 +106,12 @@ function makeBrowserManagerHarness(initialNow = 1_000_000) {
     overlays: { raise: () => {}, hideAll: () => {}, slotFor: () => undefined, isVisible: () => false },
     extensions: {
       addTab: () => {},
-      removeTab: (wc: unknown) => { extRemoved.push(wc); },
+      removeTab: () => {},
       selectTab: () => {},
       isLoadedExtensionUrl: (u: string) => u.startsWith("chrome-extension://"),
       list: () => [],
     },
-    driver: { addTab: () => {}, removeTab: (id: number) => { driverRemoved.push(id); } },
+    driver: { addTab: () => {}, removeTab: () => {} },
     tray: { syncApps: () => {}, setBadge: () => {}, setFavicon: () => {} },
     icons: { prewarmApp: () => {} },
     tabFocus: { forget: () => {}, sync: () => {} },
@@ -144,14 +139,9 @@ function makeBrowserManagerHarness(initialNow = 1_000_000) {
 
   return {
     mgr,
-    dir,
     storage,
     tabs,
-    children,
     createdViews,
-    driverRemoved,
-    extRemoved,
-    openedInputs,
     advance: (ms: number) => { clock += ms; },
     cleanup: () => rmSync(dir, { recursive: true, force: true }),
   };
@@ -462,7 +452,6 @@ describe("Lightweight pop-out hydration", () => {
 describe("Process memory diagnostics", () => {
   test("collectProcessMemory maps OS PIDs to tabs, shells, GPU, extensions, and redacts for bundles", () => {
     const snap = collectProcessMemory({
-      now: () => new Date("2026-12-18T00:00:00.000Z"),
       tabCounts: { live: 2, sleeping: 8 },
       metrics: [
         { pid: 100, type: "Browser", memory: { workingSetSize: 180 * 1024 } },

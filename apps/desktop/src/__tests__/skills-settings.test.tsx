@@ -1,21 +1,12 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { BUILTIN_SKILLS, skillIdForSlug, type HelmStreamEvent, type Skill } from "@helm/protocol";
 import { AgentForm } from "../components/AgentForm";
-import { applyEvent, useHelmStore, type HelmState } from "../store/useHelmStore";
+import { applyEvent, useHelmStore } from "../store/useHelmStore";
 import { parseScopeTools, SkillRow, SkillsSettings, skillFormInput, sortSkills } from "../views/SkillsSettings";
+import { storeHarness } from "./helpers/store";
 
-const serverState = useHelmStore.getInitialState();
-const initial: HelmState = { ...serverState };
-afterEach(() => {
-  Object.assign(serverState, initial);
-  useHelmStore.setState(initial, true);
-});
-
-function renderState(patch: Partial<HelmState>) {
-  Object.assign(serverState, patch);
-  useHelmStore.setState(patch);
-}
+const { renderState } = storeHarness();
 
 const at = "2026-01-01T00:00:00.000Z";
 const builtins: Skill[] = BUILTIN_SKILLS.map((b) => ({

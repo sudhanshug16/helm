@@ -70,7 +70,7 @@ internal object HelmVoiceUi {
     }
 }
 
-/** Lightweight 12-bar live level meter; feed it normalized 0..1 levels at ~15 fps. */
+/** Lightweight live level meter; feed it normalized 0..1 levels at ~15 fps. */
 internal class VoiceLevelView(context: Context, private val bars: Int = 12) : View(context) {
   private val history = FloatArray(bars)
   private var cursor = 0

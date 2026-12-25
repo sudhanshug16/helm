@@ -87,7 +87,7 @@ export function templateRoutes(ctx: HubContext): Hono<HubEnv> {
   app.put("/api/admin/template", ctx.auth.requireAdmin(), async (c) => {
     const body = await parseJsonBody(c, HubMasterTemplateSchema);
     if (!body.ok) return body.response;
-    const template = HubMasterTemplateSchema.parse({ ...body.data, updatedAt: nowIso() });
+    const template = { ...body.data, updatedAt: nowIso() };
     ctx.store.setSetting(MASTER_TEMPLATE_SETTING_KEY, template);
     return c.json({ template });
   });

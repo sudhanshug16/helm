@@ -16,6 +16,8 @@ permissions:
 env:
   BUN_VERSION: "1.4.3"
   EXPO_NO_TELEMETRY: "1"
+  # Electron's types ship with the package; CI never launches it, so skip the Chromium download.
+  ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
 
 # Independent jobs, so wall time is the slowest one rather than the sum. Release waits for all of them.
 jobs:

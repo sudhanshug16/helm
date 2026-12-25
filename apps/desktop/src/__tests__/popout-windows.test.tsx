@@ -182,7 +182,7 @@ function managerHarness(proto: object, tabs: FakeTab[]) {
   const extensionMoves: [unknown, unknown][] = [];
   const overlaysFor = (label: string) => ({
     raise: () => calls.push(`${label}:raise`), hideAll: () => {}, dispose: () => calls.push(`${label}:overlays-dispose`),
-    slotFor: () => undefined, prewarm: () => {}, update: () => {},
+    slotFor: () => undefined, update: () => {},
   });
   const tabMap = new Map(tabs.map((tab) => [tab.info.tabId, tab]));
   const self = Object.assign(Object.create(proto), {

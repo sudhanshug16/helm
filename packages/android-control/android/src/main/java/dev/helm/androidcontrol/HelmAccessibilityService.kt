@@ -1,7 +1,6 @@
 package dev.helm.androidcontrol
 
 import android.accessibilityservice.AccessibilityService
-import android.content.Context
 import android.content.Intent
 import android.graphics.Rect
 import android.os.Build
@@ -124,7 +123,7 @@ class HelmAccessibilityService : AccessibilityService() {
    * Returns false when the field is missing, read-only, a password field, or rejects ACTION_SET_TEXT so the
    * caller can fall back to the clipboard.
    */
-  internal fun insertTextIntoFocusedField(context: Context, text: String): Boolean {
+  internal fun insertTextIntoFocusedField(text: String): Boolean {
     if (!BuildConfig.SIDELOAD || text.isEmpty() || text.length > 4_000) return false
     val node = findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
       ?: rootInActiveWindow?.let { root -> try { root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) } finally { root.recycle() } }

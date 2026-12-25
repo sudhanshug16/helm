@@ -40,7 +40,6 @@ export interface StreamSnapshot {
   threadsError?: { message: string };
   badges: Badges;
   summaryAt?: number;
-  summaryError?: string;
 }
 
 export interface ThreadLive {
@@ -469,10 +468,9 @@ export class HelmStreamStore {
     if (this.pod.getSnapshot().revision !== revision || this.snapshot.revision !== revision) return;
     let state = this.snapshot;
     const patch: Partial<Badges> = {};
-    const errors: string[] = [];
     if (secrets.status === "fulfilled") {
       state = { ...state, pendingSecrets: secrets.value.items.filter((request) => request.status === "pending") };
-    } else errors.push(reason(secrets.reason));
+    }
     if (runs.status === "fulfilled") {
       const activeRunsByThread: Record<string, AgentRun> = {};
       for (const run of runs.value.items) {
@@ -487,12 +485,12 @@ export class HelmStreamStore {
         ...state, activeRunsByThread, streamingByThread,
         lastRunByThread: { ...state.lastRunByThread, ...activeRunsByThread },
       };
-    } else errors.push(reason(runs.reason));
+    }
     if (tasks.status === "fulfilled") {
       const counts: Partial<Record<TaskStatus, number>> = tasks.value.counts ?? {};
       patch.needsYouTasks = (counts.needs_decision ?? 0) + (counts.in_review ?? 0);
-    } else errors.push(reason(tasks.reason));
-    this.set(withBadges({ ...state, summaryAt: Date.now(), summaryError: errors[0] }, patch));
+    }
+    this.set(withBadges({ ...state, summaryAt: Date.now() }, patch));
   }
 
   /* Actions — all agent work routes through the pod's canonical run RPCs. */
@@ -516,8 +514,8 @@ export class HelmStreamStore {
     return request;
   }
 
-  async cancelSecret(id: string, reason?: string) {
-    const { request } = await this.pod.callSystem("secrets.requests.cancel", { id, ...(reason && { reason }) });
+  async cancelSecret(id: string) {
+    const { request } = await this.pod.callSystem("secrets.requests.cancel", { id });
     this.handle({ type: "secret_request.resolved", request });
     return request;
   }

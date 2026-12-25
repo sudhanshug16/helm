@@ -5,7 +5,6 @@ import {
   type AgentId,
   type AgentRole,
   type RequesterType,
-  type RiskClass,
   type RunId,
   type TaskId,
   type ThreadId,
@@ -30,13 +29,6 @@ export interface HelmTool<I = Record<string, unknown>> {
   title: string;
   description: string;
   input: z.ZodType<I>;
-  /** Dotted action name (`helm.task.create`, `slack.post_message`), or derived from input. */
-  policyName: string | ((input: I) => string);
-  /** Representative action name when `policyName` is dynamic. */
-  policyProbe?: string;
-  /** The concrete target of a call (branch, channel, recipient), for logs and diagnostics. */
-  target?: (input: I, ctx: ToolContext) => string;
-  riskClass?: RiskClass | ((input: I) => RiskClass | undefined);
   readOnly?: boolean;
   /** Never callable by agents (e.g. owner-only settings). */
   ownerOnly?: boolean;
@@ -117,10 +109,6 @@ export class ToolRegistry {
 
   list(): HelmTool<any>[] {
     return [...this.tools.values()].filter((tool) => tool.enabled?.() ?? true);
-  }
-
-  policyNameOf(tool: HelmTool<any>, input: unknown): string {
-    return typeof tool.policyName === "function" ? tool.policyName(input) : tool.policyName;
   }
 
   /**

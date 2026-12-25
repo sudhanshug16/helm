@@ -468,7 +468,7 @@ export class BrowserManager {
     const win = pending.host.window;
     if (win.isMinimized()) win.restore();
     win.show();
-    if (typeof win.moveTop === "function") win.moveTop();
+    win.moveTop();
     win.focus();
     if (pending.host.focus.tabOwnsFocus) pending.host.focus.focusTab();
     return true;
@@ -490,7 +490,7 @@ export class BrowserManager {
         if (!host.window.isFocused()) {
           if (host.window.isMinimized()) host.window.restore();
           host.window.show();
-          if (typeof host.window.moveTop === "function") host.window.moveTop();
+          host.window.moveTop();
           host.window.focus();
           if (host.focus.tabOwnsFocus) host.focus.focusTab();
         }
@@ -506,10 +506,10 @@ export class BrowserManager {
     this.clearPendingPopoutFocus();
     if (win.isMinimized()) win.restore();
     win.show();
-    if (typeof win.moveTop === "function") win.moveTop();
+    win.moveTop();
     electronApp.focus({ steal: true });
     win.focus();
-    if (typeof win.moveTop === "function") win.moveTop();
+    win.moveTop();
     if (isPopoutHost(host)) this.armPendingPopoutFocus(host);
   }
 
@@ -613,7 +613,6 @@ export class BrowserManager {
       reloadApp: (appId) => this.reloadApp(appId),
       disableTray: (appId) => this.disableAppTray(appId),
       isPoppedOut: (appId) => this.popouts.has(popoutKeyForApp(appId)),
-      fetchUrl: (url, signal) => this.ses.fetch(url, { signal }),
       ...(opts.onPointAsk && { pointAsk: opts.onPointAsk }),
     }, this.icons);
     this.identity = browserIdentity(opts.nativeUserAgent ?? this.ses.getUserAgent(), process.versions.electron);
@@ -1168,7 +1167,7 @@ export class BrowserManager {
     }
     this.wire(tab);
     const url = tab.info.url || "about:blank";
-    void view.webContents.loadURL(url, { userAgent: userAgentForUrl(url, this.identity) }).catch(() => { /* reported via did-fail-load / title */ });
+    void view.webContents.loadURL(url, { userAgent: userAgentForUrl(url, this.identity) }).catch(() => { /* rejects on failed or aborted loads; must not become an unhandled rejection */ });
     if (emit) {
       this.changed();
       this.emitTabMeta();
@@ -2156,7 +2155,6 @@ export class BrowserManager {
     const view = this.wakeTab(tab);
     this.changed();
     const contents = view.webContents;
-    const throttleToggle = typeof contents.setBackgroundThrottling === "function";
     let throttled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     let aborted: Error | undefined;
@@ -2195,7 +2193,8 @@ export class BrowserManager {
       // If we just woke a sleeping tab for an agent action, wait for its page to finish loading first.
       if (wasSleeping && request.action.kind !== "navigate") await waitForLoad();
       // Hidden / background tabs are throttled (timers, rAF); keep them live while the agent drives them.
-      if (throttleToggle) { contents.setBackgroundThrottling(false); throttled = true; }
+      contents.setBackgroundThrottling(false);
+      throttled = true;
       const remaining = () => Math.max(1, request.timeoutMs - (Date.now() - started));
       const legacy = () => runBrowserAction({ send, check, sleep, waitForLoad, isVisible }, request.action);
       const perform = async () => {
@@ -2234,7 +2233,7 @@ export class BrowserManager {
         const orphan: Promise<void> = work.then(() => {}, () => {}).finally(() => { if (tab.orphan === orphan) tab.orphan = undefined; });
         tab.orphan = orphan;
       }
-      if (throttled && throttleToggle && !contents.isDestroyed()) contents.setBackgroundThrottling(true);
+      if (throttled && !contents.isDestroyed()) contents.setBackgroundThrottling(true);
       tab.lastActiveAt = this.now();
       tab.info.agentActive = false;
       if (this.tabs.has(request.tabId)) this.changed();
@@ -3120,10 +3119,5 @@ export class BrowserManager {
       if (ext.loaded && ext.id) map.set(ext.id, ext.name);
     }
     return map;
-  }
-
-  /** For tests / diagnostics (live tabs only). */
-  get contents(): WebContents[] {
-    return [...this.tabs.values()].flatMap((tab) => (tab.view ? [tab.view.webContents] : []));
   }
 }

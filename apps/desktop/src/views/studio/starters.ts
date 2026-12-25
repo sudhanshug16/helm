@@ -57,7 +57,6 @@ type FixtureResource = {
   /** Named scopes as filters (approximations of the server's scopes). Unknown scopes are ignored in sample mode. */
   scopes?: Record<string, FixtureFilter[]>;
   enums?: Record<string, string[]>;
-  extraFields?: string[];
 };
 type FixtureSet = {
   tools: { name: string; arrayMaxItems?: Record<string, number> }[];
@@ -67,33 +66,8 @@ type FixtureSet = {
 const isRecord = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === "object" && !Array.isArray(v);
 const isTime = (v: unknown): v is FixtureTime => isRecord(v) && isRecord(v.$fromNow);
 
-function assertFixtureSet(raw: unknown, name: string): FixtureSet {
-  const fail = (why: string): never => {
-    throw new Error(`Studio fixture set "${name}" is malformed: ${why}`);
-  };
-  if (!isRecord(raw) || !Array.isArray(raw.tools) || !isRecord(raw.resources)) fail("expected { tools, resources }");
-  const set = raw as Record<string, unknown> & { resources: Record<string, unknown> };
-  for (const [resource, value] of Object.entries(set.resources)) {
-    if (!isRecord(value) || !Array.isArray(value.rows)) fail(`${resource}.rows must be an array`);
-    const res = value as Record<string, unknown> & { rows: unknown[] };
-    for (const row of res.rows) {
-      if (!isRecord(row)) fail(`${resource} has a non-object row`);
-      for (const [field, cell] of Object.entries(row as Record<string, unknown>)) {
-        const scalar = cell === null || ["string", "number", "boolean"].includes(typeof cell);
-        if (!scalar && !isTime(cell)) fail(`${resource}.${field} must be a scalar or { $fromNow }`);
-      }
-    }
-    for (const [include, rel] of Object.entries(isRecord(res.includes) ? res.includes : {})) {
-      if (!isRecord(rel) || typeof rel.resource !== "string" || typeof rel.from !== "string" || typeof rel.to !== "string") {
-        fail(`${resource}.includes.${include} must be { resource, from, to }`);
-      }
-    }
-  }
-  return raw as FixtureSet;
-}
-
 /** Fixture sets, consulted in order by resource name. */
-const FIXTURE_SETS: readonly FixtureSet[] = [assertFixtureSet(orientationsFixtureJson, "orientations")];
+const FIXTURE_SETS: readonly FixtureSet[] = [orientationsFixtureJson as FixtureSet];
 
 function fixtureFor(resource: string): { set: FixtureSet; res: FixtureResource } | undefined {
   for (const set of FIXTURE_SETS) {
@@ -174,11 +148,6 @@ export function studioConnections(doc: AppDoc): string[] {
   return [...out];
 }
 
-/** Whether the App still runs on the sample connection (no real MCP server chosen yet). */
-export function usesSampleConnection(doc: AppDoc): boolean {
-  return studioConnections(doc).includes(STUDIO_SAMPLE_CONNECTION);
-}
-
 /**
  * Point every query and batch action of a single-connection App at
  * `connection` (e.g. when the author picks a real server for a starter).
@@ -224,7 +193,7 @@ export function studioSampleMetadata(connection: string = STUDIO_SAMPLE_CONNECTI
         ...(res.enums ? { enums: res.enums } : {}),
         includes: Object.entries(res.includes ?? {}).map(([name, rel]) => ({ name, resource: rel.resource })),
         scopes: Object.keys(res.scopes ?? {}),
-        extraFields: res.extraFields ?? [],
+        extraFields: [],
       });
     }
   }
@@ -342,7 +311,7 @@ function rowsFor(ctx: SampleCtx, queryId: QueryId, params: StudioParamValues): S
 function genericRows(ctx: SampleCtx, queryId: QueryId, q: StudioQuery, params: StudioParamValues, parentRows?: StudioRow[]): StudioRow[] {
   const result = sampleQueryResults(ctx.doc, q.pageId, { params, now: ctx.now, rows: GENERIC_LIST_ROWS, ...(ctx.metadata ? { metadata: ctx.metadata } : {}) })[queryId];
   const rows = result?.status === "ok" ? result.rows.map((row) => realisticRow(row, q.resource)) : [];
-  if (q.kind !== "lookup" && q.kind !== "aggregate") return satisfyFilters(rows, q, params, ctx.now);
+  if (q.kind !== "lookup" && q.kind !== "aggregate") return satisfyFilters(rows, q, params);
   const keys = distinctKeys(parentRows ?? [], q.via.parentField);
   return keys.map((key, i) => {
     const base = structuredClone(rows.length ? (rows[i % rows.length] as StudioRow) : {});
@@ -361,11 +330,11 @@ function genericRows(ctx: SampleCtx, queryId: QueryId, q: StudioQuery, params: S
  * are written into the rows (an `in` list cycles across them), ranges and `ilike` nudge values that
  * miss, then every filter is applied as the server would. Fixture rows are filtered, not seeded.
  */
-function satisfyFilters(rows: StudioRow[], q: StudioQuery, params: StudioParamValues, now: number): StudioRow[] {
+function satisfyFilters(rows: StudioRow[], q: StudioQuery, params: StudioParamValues): StudioRow[] {
   const filters = studioQueryFilters(q).flatMap((f) => {
     const value = "const" in f.value ? f.value.const : "param" in f.value ? params[f.value.param] : undefined;
     if ("input" in f.value || (!("const" in f.value) && !isPresent(value))) return [];
-    return [{ field: f.field, op: f.op, value: materialize(value as StudioScalar, now) as unknown }];
+    return [{ field: f.field, op: f.op, value: value as unknown }];
   });
   if (filters.length === 0) return rows;
   const seeded = rows.map((source, i) => {

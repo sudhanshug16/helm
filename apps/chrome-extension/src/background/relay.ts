@@ -223,10 +223,9 @@ export class ChromeRelay {
     }
   }
 
-  private async createManagedTab(windowId?: number, value?: string) {
+  private async createManagedTab(windowId?: number) {
     const generation = this.generation;
-    const url = webUrl(value ?? "https://example.com").href;
-    const tab = await chrome.tabs.create({ windowId, url, active: true });
+    const tab = await chrome.tabs.create({ windowId, url: "https://example.com/", active: true });
     if (tab.id === undefined) throw new Error("Chrome did not create a tab");
     const groups = await chrome.tabGroups.query({ windowId: tab.windowId });
     const group = groups.find((candidate) =>
@@ -438,7 +437,7 @@ export class ChromeRelay {
       }
       case "pair": await this.pair(request.settings); break;
       case "delegate": await this.delegate(request.tabId); break;
-      case "managed_tab": await this.createManagedTab(request.windowId, request.url); break;
+      case "managed_tab": await this.createManagedTab(request.windowId); break;
       case "revoke": await this.revoke(request.tabId, undefined, true); break;
       case "takeover": await this.takeover(request.tabId, request.active, true); break;
       case "stop_all": await this.stop("Emergency stop from Chrome", true); break;

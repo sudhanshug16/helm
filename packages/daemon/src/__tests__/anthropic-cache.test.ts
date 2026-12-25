@@ -1,7 +1,8 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { DEFAULT_FLAGSHIP_MODEL, type ModelConfig } from "@helm/protocol";
 import { CHAT_TITLE_SYSTEM } from "../agents/chat-titler";
-import { AnthropicProvider, estimateCostUsd, type LlmBlock, type LlmMessage, type LlmToolDef } from "../llm/router";
+import { AnthropicProvider } from "../llm/providers/anthropic";
+import { estimateCostUsd, type LlmBlock, type LlmMessage, type LlmToolDef } from "../llm/router";
 import { cleanupDirs, startDaemon } from "./helpers";
 
 afterAll(() => cleanupDirs());

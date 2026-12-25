@@ -1,10 +1,8 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
 import { newId, nowIso, PodBrowserTab, type AgentId, type AgentRole, type AgentRoleTemplate, type SecretRequest, type Thread, type ThreadId, type ThreadMessage, type WebApp, helmAgentTemplate } from "@helm/protocol";
-import { useHelmStore, type HelmState } from "../store/useHelmStore";
-import { composerKeyAction } from "../components/ui";
 import { currentTab, formatMessageWithTabContext, isShellShortcut, parseMessageTabContext } from "../lib/browser";
 import type { DesktopBrowserApi } from "../lib/desktop-bridge";
 import { Toast, toastPlacement } from "../components/AppShell";
@@ -12,21 +10,11 @@ import { AgentDrawer, clampDrawerWidth, DRAWER_DEFAULT_WIDTH, HelmDrawerTitle } 
 import { MessageRow } from "../components/ThreadMessages";
 import { BrowserView, LoadingStrip } from "../views/BrowserView";
 import { BrowserTabRow } from "../components/SidebarNav";
+import { storeHarness } from "./helpers/store";
 
 const HELM_ROLE = helmAgentTemplate();
 
-const serverState = useHelmStore.getInitialState();
-const initial: HelmState = { ...serverState };
-afterEach(() => {
-  Object.assign(serverState, initial);
-  useHelmStore.setState(initial, true);
-});
-
-/** SSR renders read zustand's server snapshot (the initial state object), so patch that for render tests. */
-function renderState(patch: Partial<HelmState>) {
-  Object.assign(serverState, patch);
-  useHelmStore.setState(patch);
-}
+const { renderState } = storeHarness();
 
 const roleOf = (template: AgentRoleTemplate): AgentRole => ({ ...template, id: newId("agent") as AgentId, createdAt: nowIso(), updatedAt: nowIso() });
 const orchestrator = roleOf(HELM_ROLE);
@@ -170,7 +158,6 @@ describe("agent drawer", () => {
     expect(html).toContain('aria-label="Helm needs your input"');
     expect(renderToStaticMarkup(<HelmDrawerTitle role={orchestrator} />)).not.toContain("data-drawer-waiting");
     const source = readFileSync(join(import.meta.dir, "..", "components/AgentDrawer.tsx"), "utf8");
-    expect(source).not.toMatch(/bg-warn[^"]*animate-/);
     expect(source).toContain('"helm.agentDrawerWidth"');
   });
 });
@@ -193,17 +180,5 @@ describe("toast placement", () => {
     expect(docked).not.toContain("left-1/2");
     const centered = renderToStaticMarkup(<Toast text="Saved" placement="center" onDismiss={() => {}} />);
     expect(centered).toContain("bottom-5 left-1/2");
-  });
-});
-
-describe("composer", () => {
-  test("Enter, ⌘↵ / Ctrl+↵ send and Escape blurs", () => {
-    const k = (key: string, mods: Partial<{ shiftKey: boolean; metaKey: boolean; ctrlKey: boolean }> = {}) =>
-      composerKeyAction({ key, shiftKey: false, metaKey: false, ctrlKey: false, ...mods });
-    expect([k("Enter"), k("Enter", { metaKey: true }), k("Enter", { ctrlKey: true })]).toEqual(["send", "send", "send"]);
-    expect(k("Enter", { shiftKey: true })).toBeUndefined();
-    expect(k("Escape")).toBe("blur");
-    const source = readFileSync(join(import.meta.dir, "..", "components/ui.tsx"), "utf8");
-    expect(source).toContain('else if (act === "blur") e.currentTarget.blur();');
   });
 });

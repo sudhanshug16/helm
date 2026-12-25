@@ -45,7 +45,7 @@ async function setup(threads: Thread[], options: { old?: boolean; get?: Answer; 
   }) as unknown as typeof fetch;
   const pod = new PodClient();
   stops.push(() => pod.stop());
-  await pod.save("https://helm.example", "tok");
+  await pod.addPod("https://helm.example", "tok");
   const seen: (Thread | undefined)[] = [];
   const watch = (threadId: Thread["id"], retryMs?: number[]) => {
     const stop = watchThread(pod, threadId, (thread) => seen.push(thread), retryMs);

@@ -147,7 +147,7 @@ export function DictationStrip({ state }: { state: ReturnType<typeof useInlineDi
       <View style={{ flexDirection: "row", alignItems: "center", gap: 10, backgroundColor: c.bg, borderRadius: 12, borderWidth: 1, borderColor: c.accent + "55", paddingHorizontal: 10, paddingVertical: 6 }}>
         <StatusDot color={c.red} pulse />
         <Text style={{ color: c.text, fontSize: 13, fontVariant: ["tabular-nums"], minWidth: 38 }}>{formatElapsed(state.durationMs)}</Text>
-        <VoiceWaveform level={state.level} active height={24} />
+        <VoiceWaveform level={state.level} height={24} />
         <Button label="Cancel" size="sm" tone="ghost" onPress={state.cancel} />
         <Button label="Done" size="sm" tone="accent" onPress={() => void state.toggle()} />
       </View>

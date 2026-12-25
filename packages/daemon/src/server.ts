@@ -11,7 +11,10 @@ import { allowedConnections, suggestStudioEdit } from "./studio/suggest";
 import { AutoCorrector } from "./events/auto-correct";
 import { diagnostics } from "./events/diagnostics";
 import { SecretRequestManager } from "./secrets/secret-requests";
-import { createRpcHandlers, HELM_CORE_VERSION, HelmCore, HelmError, type HelmCoreOptions, type RpcContext } from "@helm/core";
+import {
+  createRpcHandlers, HELM_CORE_VERSION, HelmCore, HelmError, importHelmV1FromJson, importHelmV1FromSqlite, importMuseBundle, importMuseBundleFromDir,
+  type HelmCoreOptions, type RpcContext,
+} from "@helm/core";
 import {
   type AcpAgentInfo,
   AndroidControlEvent,
@@ -35,6 +38,7 @@ import {
   type HubTemplateExportResult,
   type ModelConfig,
   type RpcHandlers,
+  type MeshSyncStats,
 } from "@helm/protocol";
 import type { Server, ServerWebSocket } from "bun";
 import { Hono, type Context } from "hono";
@@ -71,7 +75,6 @@ import { createMeshAwareMcpFetch, handleMeshMcpProxy, MESH_MCP_PROXY_PATH, MeshM
 import { MeshPeerStore } from "./mesh/peer-store";
 import { SharedPodConfigStore } from "./mesh/shared-pod-config";
 import {
-  detectTailscaleIpv4,
   HeartbeatBody,
   isLoopbackUrl,
   MeshPeerError,
@@ -79,9 +82,9 @@ import {
   signBody,
   SyncManager,
   verifyBody,
-  type SyncStats,
   type SyncTuning,
 } from "./mesh/sync-manager";
+import { detectTailscaleIpv4 } from "./mesh/tailscale";
 import { handleRpc } from "./rpc/daemon-rpc";
 import { SecretStore } from "./secrets";
 import { handleMeshSecrets, MESH_SECRETS_PATH } from "./mesh/secrets-sync";
@@ -162,7 +165,7 @@ export interface DaemonListener {
 }
 
 type WsData =
-  | { kind: "events"; topics?: Set<string>; subscribed: boolean; unsub?: () => void; client?: ClientUpdateRegistration; backlog?: EventBacklog }
+  | { kind: "events"; topics?: Set<string>; unsub?: () => void; client?: ClientUpdateRegistration; backlog?: EventBacklog }
   | { kind: "chrome" }
   | { kind: "browser_stream"; tabId?: number; viewer?: BrowserStreamViewer; backpressured?: boolean }
   | { kind: "dictation_stream"; session?: DictationStreamSession };
@@ -294,7 +297,7 @@ export class HelmDaemon {
     const env = opts.env ?? process.env;
     this.env = env;
     this.acpModels = new AcpModelRegistry({ env, clientVersion: HELMD_VERSION, logger: this.logger });
-    this.secrets = new SecretStore(persistent ? join(this.config.dataDir, "secrets.json") : undefined, env);
+    this.secrets = new SecretStore(persistent ? join(this.config.dataDir, "secrets.json") : undefined, env, this.logger);
     this.llm = new LlmRouter({
       secrets: this.secrets, fetch: opts.fetch, providers: opts.llmProviders,
       getHubProxyOverride: (provider) => this.hubClient?.getLlmProxyOverride(provider),
@@ -909,7 +912,7 @@ export class HelmDaemon {
     }
     const waitMs = this.opts.addPeerWaitMs ?? 2000;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    let finished: (SyncStats & { podId?: string; podName?: string }) | undefined;
+    let finished: (MeshSyncStats & { podId?: string; podName?: string }) | undefined;
     try {
       finished = await Promise.race([
         run.done,
@@ -1258,7 +1261,7 @@ export class HelmDaemon {
         platform: q.get("clientPlatform"), hostname: q.get("clientHostname") ?? undefined,
         canSelfUpdate: q.get("canSelfUpdate") === "true",
       });
-      if (server.upgrade(req, { data: { kind: "events", subscribed: false, client: metadata.success ? metadata.data : undefined } })) return undefined;
+      if (server.upgrade(req, { data: { kind: "events", client: metadata.success ? metadata.data : undefined } })) return undefined;
       return new Response("Expected WebSocket upgrade", { status: 426 });
     }
     if (url.pathname === "/api/browser/stream") {
@@ -1371,7 +1374,6 @@ export class HelmDaemon {
     if (frame.kind === "subscribe") {
       data.unsub?.();
       data.topics = new Set(frame.topics);
-      data.subscribed = true;
       if (frame.sinceSeq !== undefined) {
         const missed = this.hub.replay(frame.sinceSeq, data.topics);
         if (data.backlog) for (const f of missed) data.backlog.queue.push(f);
@@ -1390,7 +1392,6 @@ export class HelmDaemon {
       if (!frame.topics.length) {
         data.unsub?.();
         data.unsub = undefined;
-        data.subscribed = false;
         if (data.client) this.updates.unregisterClient(data.client.clientId, ws);
       } else {
         for (const t of frame.topics) data.topics?.delete(t);
@@ -1812,7 +1813,6 @@ export class HelmDaemon {
       if (!owner(c)) return unauthorized(c);
       const type = c.req.header("content-type") ?? "";
       try {
-        const { importHelmV1FromJson, importHelmV1FromSqlite } = await import("@helm/core");
         if (type.includes("json")) {
           const body = (await c.req.json()) as Record<string, unknown>;
           if (typeof body.path === "string") return c.json({ ok: true, report: importHelmV1FromSqlite(this.core, body.path) });
@@ -1838,7 +1838,6 @@ export class HelmDaemon {
     app.post("/api/import/muse-bundle", async (c) => {
       if (!owner(c)) return unauthorized(c);
       try {
-        const { importMuseBundle, importMuseBundleFromDir } = await import("@helm/core");
         const raw = (await c.req.json()) as Record<string, unknown>;
         // `{ dirPath }`, `{ bundle: { files, tasks } }`, or the bundle itself.
         const input = DaemonSystemMethods["importer.muse_bundle"].input.parse(

@@ -1,5 +1,4 @@
 import {
-  useCallback,
   useEffect,
   useId,
   useMemo,
@@ -330,12 +329,12 @@ export function StudioMap({ component, rows, mode, onRow }: StudioMapProps) {
   useEffect(() => {
     if (manualView && manualView.signature !== pinSignature) setManualView(null);
   }, [manualView, pinSignature]);
-  const setViewport = useCallback((update: (prev: MapViewport) => MapViewport) => {
+  const setViewport = (update: (prev: MapViewport) => MapViewport) => {
     setManualView((prev) => ({
       signature: pinSignature,
       viewport: update(prev?.signature === pinSignature ? prev.viewport : fittedViewport),
     }));
-  }, [pinSignature, fittedViewport]);
+  };
 
   const dragRef = useRef<{ pointerId: number; lastX: number; lastY: number; moved: boolean } | null>(null);
   const [dragging, setDragging] = useState(false);
@@ -343,40 +342,34 @@ export function StudioMap({ component, rows, mode, onRow }: StudioMapProps) {
   const [failedTiles, setFailedTiles] = useState<ReadonlySet<string>>(() => new Set());
   const [externalError, setExternalError] = useState<string | null>(null);
 
-  const handleFit = useCallback(() => setManualView(null), []);
+  const handleFit = () => setManualView(null);
 
-  const handleZoomBy = useCallback(
-    (delta: number, anchor?: { x: number; y: number }) => {
-      setViewport((prev) => zoomViewport(prev, prev.zoom + delta, stageSize.width, stageSize.height, anchor));
-    },
-    [stageSize.height, stageSize.width, setViewport],
-  );
+  const handleZoomBy = (delta: number, anchor?: { x: number; y: number }) => {
+    setViewport((prev) => zoomViewport(prev, prev.zoom + delta, stageSize.width, stageSize.height, anchor));
+  };
 
-  const handleSelectPin = useCallback(
-    (index: number, centerOnPin: boolean) => {
-      const pin = visiblePins[index];
-      if (!pin) return;
-      setSelection(pin);
-      if (centerOnPin) {
-        setViewport((prev) => ({
-          lat: pin.lat,
-          lng: normalizeLng(pin.lng),
-          zoom: Math.max(prev.zoom, 6),
-        }));
-      }
-    },
-    [visiblePins, setViewport],
-  );
+  const handleSelectPin = (index: number, centerOnPin: boolean) => {
+    const pin = visiblePins[index];
+    if (!pin) return;
+    setSelection(pin);
+    if (centerOnPin) {
+      setViewport((prev) => ({
+        lat: pin.lat,
+        lng: normalizeLng(pin.lng),
+        zoom: Math.max(prev.zoom, 6),
+      }));
+    }
+  };
 
-  const handlePointerDown = useCallback((event: PointerEvent<HTMLDivElement>) => {
+  const handlePointerDown = (event: PointerEvent<HTMLDivElement>) => {
     if (event.button !== 0) return;
     if ((event.target as HTMLElement).closest("button, a")) return;
     dragRef.current = { pointerId: event.pointerId, lastX: event.clientX, lastY: event.clientY, moved: false };
     event.currentTarget.setPointerCapture?.(event.pointerId);
     setDragging(true);
-  }, []);
+  };
 
-  const handlePointerMove = useCallback((event: PointerEvent<HTMLDivElement>) => {
+  const handlePointerMove = (event: PointerEvent<HTMLDivElement>) => {
     const drag = dragRef.current;
     if (!drag || drag.pointerId !== event.pointerId) return;
     const dx = event.clientX - drag.lastX;
@@ -384,90 +377,74 @@ export function StudioMap({ component, rows, mode, onRow }: StudioMapProps) {
     drag.lastX = event.clientX;
     drag.lastY = event.clientY;
     setViewport((prev) => panViewport(prev, dx, dy));
-  }, [setViewport]);
+  };
 
-  const handlePointerUp = useCallback((event: PointerEvent<HTMLDivElement>) => {
+  const handlePointerUp = (event: PointerEvent<HTMLDivElement>) => {
     const drag = dragRef.current;
     if (!drag || drag.pointerId !== event.pointerId) return;
     dragRef.current = null;
     setDragging(false);
     event.currentTarget.releasePointerCapture?.(event.pointerId);
-  }, []);
+  };
 
-  const handleWheel = useCallback(
-    (event: WheelEvent<HTMLDivElement>) => {
-      if (Math.abs(event.deltaY) < 1) return;
-      event.preventDefault();
-      const rect = event.currentTarget.getBoundingClientRect();
-      const anchor = { x: event.clientX - rect.left, y: event.clientY - rect.top };
-      const step = event.deltaY < 0 ? 0.75 : -0.75;
-      handleZoomBy(step, anchor);
-    },
-    [handleZoomBy],
-  );
+  const handleWheel = (event: WheelEvent<HTMLDivElement>) => {
+    if (Math.abs(event.deltaY) < 1) return;
+    event.preventDefault();
+    const rect = event.currentTarget.getBoundingClientRect();
+    const anchor = { x: event.clientX - rect.left, y: event.clientY - rect.top };
+    const step = event.deltaY < 0 ? 0.75 : -0.75;
+    handleZoomBy(step, anchor);
+  };
 
-  const handleStageKeyDown = useCallback(
-    (event: KeyboardEvent<HTMLDivElement>) => {
-      if ((event.target as HTMLElement).closest("button, a")) return;
-      const panStep = 64;
-      switch (event.key) {
-        case "ArrowLeft":
-          event.preventDefault();
-          setViewport((prev) => panViewport(prev, panStep, 0));
-          break;
-        case "ArrowRight":
-          event.preventDefault();
-          setViewport((prev) => panViewport(prev, -panStep, 0));
-          break;
-        case "ArrowUp":
-          event.preventDefault();
-          setViewport((prev) => panViewport(prev, 0, panStep));
-          break;
-        case "ArrowDown":
-          event.preventDefault();
-          setViewport((prev) => panViewport(prev, 0, -panStep));
-          break;
-        case "+":
-        case "=":
-          event.preventDefault();
-          handleZoomBy(1);
-          break;
-        case "-":
-        case "_":
-          event.preventDefault();
-          handleZoomBy(-1);
-          break;
-        case "0":
-          event.preventDefault();
-          handleFit();
-          break;
-      }
-    },
-    [handleFit, handleZoomBy, setViewport],
-  );
+  const handleStageKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
+    if ((event.target as HTMLElement).closest("button, a")) return;
+    const panStep = 64;
+    switch (event.key) {
+      case "ArrowLeft":
+        event.preventDefault();
+        setViewport((prev) => panViewport(prev, panStep, 0));
+        break;
+      case "ArrowRight":
+        event.preventDefault();
+        setViewport((prev) => panViewport(prev, -panStep, 0));
+        break;
+      case "ArrowUp":
+        event.preventDefault();
+        setViewport((prev) => panViewport(prev, 0, panStep));
+        break;
+      case "ArrowDown":
+        event.preventDefault();
+        setViewport((prev) => panViewport(prev, 0, -panStep));
+        break;
+      case "+":
+      case "=":
+        event.preventDefault();
+        handleZoomBy(1);
+        break;
+      case "-":
+      case "_":
+        event.preventDefault();
+        handleZoomBy(-1);
+        break;
+      case "0":
+        event.preventDefault();
+        handleFit();
+        break;
+    }
+  };
 
-  const openSafeExternal = useCallback(
-    (url: string) => {
-      if (!isLive) return;
-      setExternalError(null);
-      void openInHelm(url).catch((error) => {
-        setExternalError(error instanceof Error ? error.message : "Could not open external link.");
-      });
-    },
-    [isLive],
-  );
+  const openSafeExternal = (url: string) => {
+    if (!isLive) return;
+    setExternalError(null);
+    void openInHelm(url).catch((error) => {
+      setExternalError(error instanceof Error ? error.message : "Could not open external link.");
+    });
+  };
 
   const routeMode = component.route ?? "none";
   const showRouteLine = (routeMode === "line" || routeMode === "directions") && visiblePins.length >= 2;
-  const directions = useMemo(
-    () => (routeMode === "directions" ? buildGoogleMapsDirectionsUrl(visiblePins, component.travelMode) : undefined),
-    [component.travelMode, routeMode, visiblePins],
-  );
-
-  const selectedDirections = useMemo(
-    () => (routeMode === "directions" && selectedPin ? buildGoogleMapsDirectionsUrl([selectedPin], component.travelMode) : undefined),
-    [component.travelMode, routeMode, selectedPin],
-  );
+  const directions = routeMode === "directions" ? buildGoogleMapsDirectionsUrl(visiblePins, component.travelMode) : undefined;
+  const selectedDirections = routeMode === "directions" && selectedPin ? buildGoogleMapsDirectionsUrl([selectedPin], component.travelMode) : undefined;
 
   const osmTiles = useMemo(
     () => (isLive ? visibleOsmTiles(viewport, stageSize.width, stageSize.height) : []),
@@ -818,15 +795,13 @@ export function StudioMap({ component, rows, mode, onRow }: StudioMapProps) {
                 <div className="pointer-events-auto flex max-w-[280px] flex-col items-center gap-1 rounded-lg border border-line bg-surface/92 px-4 py-3 text-center shadow-card backdrop-blur-xs">
                   <MapPin size={16} className="text-fg-3" aria-hidden="true" />
                   <p className="text-xs font-medium text-fg">
-                    {effectiveCategory
-                      ? `No pins in "${effectiveCategory}"`
-                      : isLive
+                    {isLive
                         ? component.query
                           ? "No matching locations in the current results."
                           : "No locations to display."
                         : "No pins yet."}
                   </p>
-                  {!isLive && !effectiveCategory && (
+                  {!isLive && (
                     <p className="text-2xs text-fg-3">
                       Add manual pins or bind latitude and longitude fields.
                     </p>
@@ -930,7 +905,7 @@ export function StudioMap({ component, rows, mode, onRow }: StudioMapProps) {
 
           {visiblePins.length === 0 ? (
             <div className="flex flex-1 items-center justify-center px-3 py-6 text-center text-xs text-fg-3">
-              {allPins.length === 0 ? "No valid coordinates to list." : "No pins match this category."}
+              No valid coordinates to list.
             </div>
           ) : (
             <ul

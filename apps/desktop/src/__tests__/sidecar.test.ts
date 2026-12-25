@@ -192,11 +192,6 @@ describe("Sidecar: blocked port", () => {
     const sidecar = new Sidecar({ port: 4242, findBinary: () => "/nowhere/helmd", probeState: async () => "unresponsive", inspectPort: async () => undefined });
     expect(await sidecar.ensure()).toMatchObject({ unresponsive: true, error: "A process is holding port 4242 but not answering /health." });
   });
-
-  test("legacy boolean probe keeps working", async () => {
-    const sidecar = new Sidecar({ port: 1, probe: async () => true, findBinary: () => "/opt/helmd" });
-    expect(await sidecar.status()).toMatchObject({ running: true, managed: false });
-  });
 });
 
 describe("Sidecar.forceRestart", () => {

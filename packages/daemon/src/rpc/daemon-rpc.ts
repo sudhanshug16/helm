@@ -74,9 +74,6 @@ export const DaemonMethods = {
     return { run };
   }),
   "runs.stats": m(z.object({ since: z.string().optional(), until: z.string().optional() }).default({}), "Token / cost accounting.", (p, d) => d.core.getRunStats(p)),
-  "decisions.next": m(z.object({ respectQuietTime: z.boolean().optional() }).default({}), "Next decision for the owner (urgent first).", (p, d) =>
-    d.core.getNextOwnerDecision(p),
-  ),
   "tasks.move": m(z.object({ id: z.string(), status: TaskStatus, note: z.string().optional() }), "Validated status transition.", (p, d, ctx) =>
     d.core.moveTaskStatus(p.id, p.status, ctx.actorId ?? "owner", p.note),
   ),

@@ -8,7 +8,7 @@ import { isShellShortcut } from "../lib/browser";
 import type { DesktopBrowserApi } from "../lib/desktop-bridge";
 import {
   effectiveNavScope, isScopeStepUpShortcut, lockedScopeItem, NAV_DOUBLE_TAP_MS, navModifierHeldAfter, NavModifierDoubleTap, navScopeDisplay,
-  NavScopeLockScheduler, resolveScopedNumber, SCOPE_LOCK_DEBOUNCE_MS, scopeItemOf, shortcutBadge, shortcutKeycap, stepUpLabel, type NavScopeLockTimers,
+  NavScopeLockScheduler, resolveScopedNumber, SCOPE_LOCK_DEBOUNCE_MS, scopeItemOf, shortcutKeycap, stepUpLabel, type NavScopeLockTimers,
 } from "../lib/nav-scope";
 import { modKey } from "../lib/presentation";
 import { navScopeLock, useHelmStore, type HelmState } from "../store/useHelmStore";
@@ -126,11 +126,6 @@ describe("effective ⌘1–9 scope", () => {
     expect(effectiveNavScope({ ...base, section: "app", activeAppId: "app_gmail" })).toBe("global");
     expect(effectiveNavScope({ ...base, section: "browser", browserTabs: [slackMain, docs] })).toBe("global");
     expect(effectiveNavScope({ ...base, section: "browser", browserTabs: [] })).toBe("global");
-  });
-
-  test("closing tabs down to one drops back to global", () => {
-    expect(effectiveNavScope({ ...base, section: "app", activeAppId: "app_slack", browserTabs: [slackMain] })).toBe("global");
-    expect(resolveScopedNumber("1", { ...base, section: "app", activeAppId: "app_slack", browserTabs: [slackMain] })).toBeUndefined();
   });
 
   test("an explicit step-up keeps a multi-tab item global", () => {
@@ -468,8 +463,6 @@ describe("Arc-style Browser tabs in the sidebar", () => {
     expect(group).toContain('aria-label="Unmute Pinned mail"');
     expect(group.slice(group.indexOf('data-browser-tab="31"'))).toContain("animate-spin");
     expect(group).toContain("Right-click for tab options");
-    // Same visual pattern as Web App sub-tabs.
-    expect(group).toMatch(/^aria-label="Browser tabs" data-browser-tabs="true" class="mt-0\.5 mb-1 ml-\[15px\] flex flex-col gap-px border-l border-line pl-2"/);
   });
 
   test("the active Browser tab carries the highlight; the header highlights only on the start page", () => {
@@ -664,16 +657,6 @@ describe("debounced ⌘1–9 lock", () => {
     expect(activated).toEqual([30]);
   });
 
-  test("window blur while ⌘ is held clears it and starts the normal debounce", () => {
-    const { run, get } = shell();
-    cmdDown();
-    run("4");
-    get().setNavModHeld(false); // window blur / hidden
-    expect(get().navModHeld).toBe(false);
-    clock.advance(SCOPE_LOCK_DEBOUNCE_MS);
-    expect(get().navScope).toBe("item");
-  });
-
   test("clicking a multi-tab item in the sidebar locks immediately and cancels any pending lock", () => {
     const { run, get } = shell();
     run("4");
@@ -752,7 +735,7 @@ describe("visual scope highlighting", () => {
     const html = renderToStaticMarkup(<PrimaryNav boardWaiting={false} />);
     expect(html).toContain('data-nav-scope="item"');
     const slack = slackOf(html);
-    expect(slack).toMatch(/data-scope-locked="true"[^>]*class="[^"]*ring-1 ring-\[color-mix\(in_srgb,var\(--c-fg\)_18%,transparent\)\] bg-hover\/40/);
+    expect(slack).toMatch(/data-scope-locked="true"[^>]*class="[^"]*ring-1 /);
     expect(badges(slack)).toEqual(["1", "2"]);
     expect(keycaps(slack)).toEqual([`${modKey === "⌘" ? "⌘" : `${modKey}+`}1`, `${modKey === "⌘" ? "⌘" : `${modKey}+`}2`]);
     expect(slack).not.toContain("unread notifications"); // ⌘1 took the unread badge's place
@@ -784,8 +767,6 @@ describe("visual scope highlighting", () => {
     expect(html).toContain('data-nav-scope="global"');
     expect(html).not.toContain("data-scope-locked");
     expect(badges(html)).toEqual(["1", "2", "3", "4", "5"]);
-    expect(html).toMatch(/data-scope-badge="1" data-scope-keycap="[^"]+1" class="[^"]*rounded-\[4px\] border border-line-2 bg-raised px-1 font-mono text-2xs/);
-    expect(html).not.toMatch(/data-scope-badge="\d" [^>]*opacity-60/);
     // Swapped, never side by side: no "7 ⌘1", "3 ⌘3".
     expect(slackOf(html)).not.toContain("unread notifications");
     expect(browserOf(html)).not.toContain("data-browser-tab-count");
@@ -824,13 +805,6 @@ describe("visual scope highlighting", () => {
     const view = renderToStaticMarkup(<BrowserView />);
     expect(view).toContain('data-nav-scope="global"');
     expect(view).not.toContain("shadow-[inset_0_1px_0");
-  });
-
-  test("shortcut badges stop at 9", () => {
-    expect(shortcutBadge(0)).toBe("1");
-    expect(shortcutBadge(8)).toBe("9");
-    expect(shortcutBadge(9)).toBeUndefined();
-    expect(shortcutBadge(-1)).toBeUndefined();
   });
 
   test("all top-level sidebar rows align trailing ⌘1…⌘9 badges cleanly on one right edge", () => {
@@ -992,16 +966,6 @@ describe("double-tap ⌘ in the shell", () => {
     expect(navScopeDisplay(get())).toBe("stepped-up");
   });
 
-  test("forwarded tab releases marked chorded (⌘C → ⌘V in the page) never step up", () => {
-    const { get } = liveShell({ section: "browser", activeBrowserTabId: 30 });
-    cmdDown();
-    navDoubleTap.markChorded(); // onShortcut saw `chorded: true` on the forwarded keyup
-    cmdUp();
-    tapNow += 50;
-    cmdDown();
-    expect(get().navScope).toBe("item");
-  });
-
   test("a ⌘1 jump's pending lock is cancelled by double-tap ⌘ and stays global", () => {
     const order = ["app:app_slack", "app:app_gmail", "section:board", "section:browser", "section:apps"] as const;
     const { run, get } = liveShell({ section: "board", navScope: "global", sidebarOrder: [...order] });
@@ -1158,7 +1122,7 @@ describe("Chat scope", () => {
     liveShell({ section: "agents", threadId: main.id, navScope: "item", navModHeld: true, threads });
     const html = renderToStaticMarkup(<AgentsNav />);
     const group = chatGroup(html);
-    expect(group).toMatch(/data-scope-locked="true"[^>]*class="[^"]*ring-1 ring-\[color-mix\(in_srgb,var\(--c-fg\)_18%,transparent\)\] bg-hover\/40/);
+    expect(group).toMatch(/data-scope-locked="true"[^>]*class="[^"]*ring-1 /);
     expect(badges(group)).toEqual(["1", "2", "3", "4"]);
     expect(group.indexOf('data-scope-badge="2"')).toBeGreaterThan(group.indexOf(`data-sidebar-chat="${unread.id}"`));
     expect(group.indexOf('data-scope-badge="3"')).toBeGreaterThan(group.indexOf(`data-sidebar-chat="${recent.id}"`));

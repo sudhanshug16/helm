@@ -186,17 +186,14 @@ test("auto-correction reconnects eligible Slack only after the age and cooldown 
   const bus = new EventBus(core, silentLogger);
   const secrets = new SecretStore(undefined, {});
   const connector = bus.ensureConnector("slack", "Slack", { socketMode: true, appToken: "secret:app", botToken: "secret:bot" });
-  let anchor = false;
   let reloads = 0;
   const corrector = new AutoCorrector({
     core, bus, secrets, logger: silentLogger,
-    isAnchor: () => anchor,
+    isAnchor: () => true,
     slackConnector: () => core.events.getConnector(connector.id),
     reloadSlack: async () => { reloads++; },
   });
   try {
-    core.upsertRole({ role: HELM_ROLE });
-    anchor = true;
     corrector.start();
     await corrector.runCheck();
 

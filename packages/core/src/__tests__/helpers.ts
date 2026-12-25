@@ -1,5 +1,5 @@
 import { newId, type DecisionRequest } from "@helm/protocol";
-import { HelmCore, type HelmCoreOptions } from "../core";
+import type { HelmCore } from "../core";
 import { SYNCED_TABLES } from "../oplog/sync";
 
 /** A controllable clock for deterministic tests. */
@@ -16,10 +16,6 @@ export function testClock(startIso = "2026-12-07T12:00:00.000Z") {
     },
     iso: () => new Date(now).toISOString(),
   };
-}
-
-export function makeCore(opts: HelmCoreOptions = {}): HelmCore {
-  return new HelmCore({ ...opts });
 }
 
 /** Snapshot of every replicated table (minus pod-local settings) for convergence checks. */

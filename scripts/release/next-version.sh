@@ -71,4 +71,5 @@ fi
 
 echo "should_release=true"
 echo "version=$version"
+echo "tag=v$version"
 echo "reason=$reason"

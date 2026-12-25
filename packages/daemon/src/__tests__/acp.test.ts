@@ -15,7 +15,7 @@ import { AcpProcess, acp } from "../acp/client";
 import { discoverAcpAgents } from "../acp/discover";
 import { resolveAcpLaunch } from "../acp/presets";
 import { MCP_STDIO_PROXY_COMMAND, isCompiledBinary, mcpStdioProxyLaunch } from "../acp/proxy-launch";
-import { isHelmMcpCall, riskFor, targetOf } from "../acp/runner";
+import { isHelmMcpCall } from "../acp/runner";
 import { buildChildPath, childEnv } from "../util/child-path";
 import { cleanupDirs, OWNER_TOKEN, openStream, startDaemon, until, type TestDaemon } from "./helpers";
 

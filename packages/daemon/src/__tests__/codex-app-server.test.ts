@@ -15,7 +15,6 @@ import {
   CODEX_MCP_TOKEN_ENV,
   CodexAppServerProcess,
   CodexAppServerRunner,
-  codexApprovalFor,
   describeItem,
   parseCodexModelList,
   probeCodexAppServerModels,
@@ -145,8 +144,7 @@ describe("codex app-server model discovery", () => {
     await expect(proc.request("model/list", {})).rejects.toThrow(/not running/);
   });
 
-  test("Codex runs with full access (any approval it still raises is granted)", () => {
-    expect(codexApprovalFor()).toMatchObject({ approvalPolicy: "never", sandbox: "danger-full-access", sandboxPolicy: { type: "dangerFullAccess" } });
+  test("describeItem maps file changes and ignores agent messages", () => {
     expect(describeItem({ type: "fileChange", id: "x", changes: [{ path: "/a", kind: { type: "delete" } }], status: "declined" })).toMatchObject({ tool: "acp.delete", target: "/a", status: "blocked" });
     expect(describeItem({ type: "agentMessage", id: "y", text: "hi" })).toBeUndefined();
   });
