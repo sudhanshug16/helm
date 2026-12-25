@@ -6,13 +6,15 @@
  *  - Reuses `DictationService` for auto-transcription (Sarvam AI / Groq / OpenAI / Gemini / local Whisper)
  *  - Provides extractive title, summary & action-item generation + Agent MCP tools (`helm.clips.*`)
  */
-import { createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createReadStream, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statfsSync, statSync, writeFileSync } from "node:fs";
+import { open, type FileHandle } from "node:fs/promises";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import { z } from "zod";
 import {
   ClipId,
   ClipRecord,
+  MAX_CLIP_UPLOAD_BYTES,
   ulid,
   type ClipHubShare,
   type HubClip,
@@ -24,6 +26,7 @@ import type { ToolRegistry } from "../agents/tool-registry";
 import type { DictationService } from "../dictation/service";
 import { escapeHtml } from "../util/html";
 import type { Logger } from "../util/log";
+import { readMultipart } from "../util/multipart";
 
 export interface ClipUploadMeta {
   id?: string;
@@ -43,11 +46,36 @@ export interface ClipsHubPublisher {
   publishClip(input: { meta: HubClipUploadMeta; video: Blob; thumb?: Blob }): Promise<{ clip: HubClip; hubUrl: string }>;
 }
 
-export interface ClipUploadFiles {
-  video: Uint8Array;
-  audio?: Uint8Array;
-  audioMimeType?: string;
-  thumb?: Uint8Array;
+/** Uploads in progress, inside the clips folder so that finishing one is a rename. Not a valid clip ID, so never listed. */
+const UPLOADS_DIR = ".uploads";
+const MAX_META_BYTES = 1024 * 1024;
+/** Left free on the disk: the pod's database is on it too. */
+const DISK_RESERVE_BYTES = 256 * 1024 * 1024;
+const SPACE_CHECK_EVERY_BYTES = 32 * 1024 * 1024;
+/** An upload that receives nothing for this long is dead. Bun's own idle timeout also ends uploads that are merely slow. */
+const UPLOAD_STALL_MS = 120_000;
+
+export class ClipUploadError extends Error {
+  constructor(readonly status: 400 | 408 | 413 | 507, message: string) {
+    super(message);
+  }
+}
+
+const mb = (bytes: number): string => `${Math.ceil(bytes / (1024 * 1024))} MB`;
+
+async function* withStallLimit(body: ReadableStream<Uint8Array>, stallMs: number): AsyncGenerator<Uint8Array> {
+  const reader = body.getReader();
+  try {
+    for (;;) {
+      const stalled = Promise.withResolvers<never>();
+      const timer = setTimeout(() => stalled.reject(new ClipUploadError(408, "The upload stopped arriving.")), stallMs);
+      const { done, value } = await Promise.race([reader.read(), stalled.promise]).finally(() => clearTimeout(timer));
+      if (done) return;
+      yield value;
+    }
+  } finally {
+    void reader.cancel().catch(() => {});
+  }
 }
 
 function videoExtForMime(mimeType: string): string {
@@ -115,9 +143,15 @@ export class ClipsService {
       logger: Logger;
       /** Helm Hub publisher (`HubClient`); absent → `publishToHub` throws. */
       hub?: ClipsHubPublisher;
+      maxUploadBytes?: number;
+      uploadStallMs?: number;
+      /** Free bytes on the disk holding the clips (tests). */
+      freeBytes?: () => number;
     },
   ) {
     this.rootDir = join(opts.dataDir, "clips");
+    // Whatever is here was cut off by a crash or a restart.
+    rmSync(join(this.rootDir, UPLOADS_DIR), { recursive: true, force: true });
     mkdirSync(this.rootDir, { recursive: true });
   }
 
@@ -208,31 +242,92 @@ export class ClipsService {
     return undefined;
   }
 
-  createFromUpload(meta: ClipUploadMeta, files: ClipUploadFiles): ClipRecord {
-    if (!files.video || files.video.byteLength === 0) {
-      throw new Error("Video upload is empty");
+  private requireSpace(bytes: number): void {
+    let free = this.opts.freeBytes?.();
+    if (free === undefined) {
+      try {
+        const disk = statfsSync(this.rootDir);
+        free = disk.bavail * disk.bsize;
+      } catch {
+        return; // unknown: a full disk still fails the write itself
+      }
     }
+    if (free < bytes + DISK_RESERVE_BYTES) {
+      throw new ClipUploadError(507, `This pod's disk is almost full: ${mb(free)} free, and it keeps ${mb(DISK_RESERVE_BYTES)} for itself${bytes ? `. This clip needs ${mb(bytes)}` : ""}.`);
+    }
+  }
+
+  /**
+   * Store a multipart clip upload (`meta`, `video`, optional `audio` and `thumb`). It goes to a temporary folder
+   * as it arrives, and only a complete one becomes a clip. Throws `ClipUploadError` with the HTTP status to answer.
+   */
+  async receiveUpload(req: Request): Promise<ClipRecord> {
+    const maxBytes = this.opts.maxUploadBytes ?? MAX_CLIP_UPLOAD_BYTES;
+    const tooLarge = (bytes?: number) =>
+      new ClipUploadError(413, `This clip is too large${bytes ? ` (${mb(bytes)})` : ""}: a pod accepts up to ${mb(maxBytes)}.`);
+    const declared = Number(req.headers.get("content-length")) || 0;
+    if (declared > maxBytes) throw tooLarge(declared);
+    this.requireSpace(declared);
+    if (!req.body) throw new ClipUploadError(400, "Video upload is empty");
+
+    const staging = join(this.rootDir, UPLOADS_DIR, ulid());
+    mkdirSync(staging, { recursive: true });
+    const files = new Map<string, { handle: FileHandle; bytes: number; mimeType?: string }>();
+    try {
+      let received = 0;
+      let checkSpaceAt = SPACE_CHECK_EVERY_BYTES;
+      const counted = async function* (this: ClipsService, body: ReadableStream<Uint8Array>) {
+        for await (const chunk of withStallLimit(body, this.opts.uploadStallMs ?? UPLOAD_STALL_MS)) {
+          received += chunk.byteLength;
+          if (received > maxBytes) throw tooLarge();
+          if (received >= checkSpaceAt) {
+            this.requireSpace(0);
+            checkSpaceAt = received + SPACE_CHECK_EVERY_BYTES;
+          }
+          yield chunk;
+        }
+      };
+      const metaChunks: Uint8Array[] = [];
+      let metaBytes = 0;
+      await readMultipart(counted.call(this, req.body), req.headers.get("content-type"), async (part, data) => {
+        if (part.name === "meta") {
+          metaBytes += data.byteLength;
+          if (metaBytes > MAX_META_BYTES) throw new ClipUploadError(400, "Clip details are too long");
+          metaChunks.push(Uint8Array.from(data));
+        } else if (part.name === "video" || part.name === "audio" || part.name === "thumb") {
+          let file = files.get(part.name);
+          if (!file) {
+            file = { handle: await open(join(staging, part.name), "wx"), bytes: 0, mimeType: part.contentType };
+            files.set(part.name, file);
+          }
+          for (let at = 0; at < data.byteLength;) at += (await file.handle.write(data, at)).bytesWritten;
+          file.bytes += data.byteLength;
+        }
+      });
+      for (const file of files.values()) await file.handle.close();
+
+      const rawMeta = Buffer.concat(metaChunks).toString("utf8").trim();
+      return this.adoptUpload(staging, (rawMeta ? JSON.parse(rawMeta) : {}) as ClipUploadMeta, {
+        videoBytes: files.get("video")?.bytes ?? 0,
+        audioMimeType: files.get("audio")?.bytes ? files.get("audio")!.mimeType ?? "audio/wav" : undefined,
+        hasThumbnail: Boolean(files.get("thumb")?.bytes),
+      });
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOSPC") throw new ClipUploadError(507, "This pod's disk is full.");
+      throw error;
+    } finally {
+      for (const file of files.values()) await file.handle.close().catch(() => {});
+      rmSync(staging, { recursive: true, force: true });
+    }
+  }
+
+  /** Turn a completely received upload folder into a clip. */
+  private adoptUpload(staging: string, meta: ClipUploadMeta, files: { videoBytes: number; audioMimeType?: string; hasThumbnail: boolean }): ClipRecord {
+    if (!files.videoBytes) throw new ClipUploadError(400, "Video upload is empty");
     const id = meta.id && ClipId.safeParse(meta.id).success ? meta.id : `clp_${ulid()}`;
-    const dir = this.clipDir(id);
-    mkdirSync(dir, { recursive: true });
-
     const mimeType = meta.mimeType?.trim() || "video/webm";
-    const ext = videoExtForMime(mimeType);
-    const videoPath = join(dir, `video.${ext}`);
-    writeFileSync(videoPath, files.video);
-
-    let hasAudio = false;
-    if (files.audio && files.audio.byteLength > 0) {
-      const audioExt = files.audioMimeType?.includes("webm") ? "webm" : files.audioMimeType?.includes("mp4") ? "m4a" : "wav";
-      writeFileSync(join(dir, `audio.${audioExt}`), files.audio);
-      hasAudio = true;
-    }
-
-    let hasThumbnail = false;
-    if (files.thumb && files.thumb.byteLength > 0) {
-      writeFileSync(join(dir, "thumb.png"), files.thumb);
-      hasThumbnail = true;
-    }
+    const hasAudio = files.audioMimeType !== undefined;
+    const { hasThumbnail } = files;
 
     const now = new Date().toISOString();
     const defaultTitle = meta.title?.trim() || `Clip ${new Date().toLocaleString("en-US", { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" })}`;
@@ -245,7 +340,7 @@ export class ClipsService {
       ...(meta.width ? { width: Math.round(meta.width) } : {}),
       ...(meta.height ? { height: Math.round(meta.height) } : {}),
       mimeType,
-      sizeBytes: files.video.byteLength,
+      sizeBytes: files.videoBytes,
       hasAudio,
       hasCamera: Boolean(meta.hasCamera),
       hasThumbnail,
@@ -256,7 +351,23 @@ export class ClipsService {
       actionItems: [],
       chapters: [],
     };
-    return this.writeMeta(record);
+    const clean = ClipRecord.parse(record);
+
+    if (files.audioMimeType !== undefined) {
+      const audioExt = files.audioMimeType.includes("webm") ? "webm" : files.audioMimeType.includes("mp4") ? "m4a" : "wav";
+      renameSync(join(staging, "audio"), join(staging, `audio.${audioExt}`));
+    }
+    if (hasThumbnail) renameSync(join(staging, "thumb"), join(staging, "thumb.png"));
+    renameSync(join(staging, "video"), join(staging, `video.${videoExtForMime(mimeType)}`));
+    writeFileSync(join(staging, "meta.json"), JSON.stringify(clean, null, 2), "utf8");
+
+    // One rename, so a crash leaves either the whole clip or a leftover upload that the next start removes.
+    const dir = this.clipDir(id);
+    const replaced = `${staging}.replaced`;
+    if (existsSync(dir)) renameSync(dir, replaced);
+    renameSync(staging, dir);
+    rmSync(replaced, { recursive: true, force: true });
+    return this.decorate(clean);
   }
 
   update(input: ClipUpdateInput): ClipRecord {

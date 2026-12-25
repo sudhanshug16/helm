@@ -10,20 +10,25 @@
  *  - Live floating webcam bubble while recording (`ClipCameraBubble`, excluded from capture)
  */
 import { execFile } from "node:child_process";
-import { appendFileSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { BrowserWindow, desktopCapturer, dialog, globalShortcut, screen, shell } from "electron";
+import { MAX_CLIP_UPLOAD_BYTES } from "@helm/protocol";
 import type { DesktopClipHudState, DesktopClipsApi, DesktopClipSource, DesktopClipSpool } from "../src/lib/desktop-bridge";
 import { EVENTS } from "./channels";
 import { diag, urlSummary } from "./diagnostics";
+import { postMultipart, type UploadPart } from "./multipart-upload";
 import { ClipCameraBubble, type CameraBubbleShowInput, type CameraBubbleShowResult } from "./clip-camera-bubble";
 
 const MAX_SAVED_SPOOLS = 30;
 const DEFAULT_CLIP_SHORTCUT = "CommandOrControl+Shift+2";
 
-function pcm16ToWavBuffer(pcm: Uint8Array, sampleRate = 16000): Buffer {
+const inMb = (bytes: number): string => `${Math.ceil(bytes / (1024 * 1024))} MB`;
+
+/** Turn a finished `audio.pcm` (16-bit mono) into `audio.wav`, a piece at a time: an hour of it is over 100 MB. */
+function writeWavFromPcm(pcmPath: string, wavPath: string, sampleRate = 16000): void {
+  const dataSize = statSync(pcmPath).size;
   const header = Buffer.alloc(44);
-  const dataSize = pcm.byteLength;
   header.write("RIFF", 0);
   header.writeUInt32LE(36 + dataSize, 4);
   header.write("WAVE", 8);
@@ -37,7 +42,28 @@ function pcm16ToWavBuffer(pcm: Uint8Array, sampleRate = 16000): Buffer {
   header.writeUInt16LE(16, 34);
   header.write("data", 36);
   header.writeUInt32LE(dataSize, 40);
-  return Buffer.concat([header, Buffer.from(pcm.buffer, pcm.byteOffset, pcm.byteLength)]);
+
+  const tmp = `${wavPath}.tmp`;
+  writeFileSync(tmp, header);
+  const pcm = openSync(pcmPath, "r");
+  try {
+    const piece = Buffer.alloc(1024 * 1024);
+    for (let read; (read = readSync(pcm, piece)) > 0;) appendFileSync(tmp, piece.subarray(0, read));
+  } finally {
+    closeSync(pcm);
+  }
+  renameSync(tmp, wavPath);
+}
+
+/** Why a pod refused an upload, in words the user can act on. */
+function podUploadError(status: number, body: string, bytes: number): string {
+  try {
+    const { error } = JSON.parse(body) as { error?: unknown };
+    if (typeof error === "string" && error) return `Pod upload failed (${status}): ${error}`;
+  } catch { /* not from the clip route */ }
+  // Pods from before streamed uploads refuse everything over 128 MB, without saying why.
+  if (status === 413) return `Pod upload failed (413): this clip is ${inMb(bytes)}, and pods on older versions of Helm stop at 128 MB. Update the pod, then retry.`;
+  return `Pod upload failed (${status})${body ? `: ${body.slice(0, 300)}` : ""}`;
 }
 
 function runFfmpeg(args: string[]): Promise<{ ok: boolean; stderr: string }> {
@@ -363,9 +389,8 @@ export class ClipsManager {
     const dir = this.spoolDir(input.id);
     const pcmPath = join(dir, "audio.pcm");
     if (existsSync(pcmPath)) {
-      const pcm = readFileSync(pcmPath);
-      if (pcm.byteLength > 0) {
-        writeFileSync(join(dir, "audio.wav"), pcm16ToWavBuffer(pcm, 16000));
+      if (statSync(pcmPath).size > 0) {
+        writeWavFromPcm(pcmPath, join(dir, "audio.wav"));
         meta.hasAudio = true;
       }
       try { rmSync(pcmPath, { force: true }); } catch { /* ignore */ }
@@ -423,12 +448,23 @@ export class ClipsManager {
     const pcmPath = join(dir, "audio.pcm");
     const wavPath = join(dir, "audio.wav");
     if (existsSync(pcmPath) && !existsSync(wavPath)) {
-      const pcm = readFileSync(pcmPath);
-      if (pcm.byteLength > 0) writeFileSync(wavPath, pcm16ToWavBuffer(pcm, 16000));
+      if (statSync(pcmPath).size > 0) writeWavFromPcm(pcmPath, wavPath);
     }
 
-    const form = new FormData();
-    form.set("meta", JSON.stringify({
+    const file = (name: string, filename: string, type: string, path: string, emptyBytes = 0): UploadPart[] => {
+      const size = existsSync(path) ? statSync(path).size : 0;
+      return size > emptyBytes ? [{ name, filename, type, path, size }] : [];
+    };
+    const files = [
+      ...file("video", "video.webm", meta.mimeType, videoPath),
+      ...file("audio", "audio.wav", "audio/wav", wavPath, 44),
+      ...file("thumb", "thumb.png", "image/png", join(dir, "thumb.png")),
+    ];
+    const uploadBytes = files.reduce((sum, part) => sum + ("size" in part ? part.size : 0), 0);
+    if (uploadBytes > MAX_CLIP_UPLOAD_BYTES) {
+      throw new Error(`This clip is too large for a pod (${inMb(uploadBytes)}, the most is ${inMb(MAX_CLIP_UPLOAD_BYTES)}). It is still saved on this computer.`);
+    }
+    const details = JSON.stringify({
       title: input.title || meta.title,
       durationMs: meta.durationMs,
       width: meta.width,
@@ -436,33 +472,25 @@ export class ClipsManager {
       mimeType: meta.mimeType,
       hasCamera: meta.hasCamera,
       sourceName: meta.sourceName,
-    }));
-    form.set("video", new Blob([readFileSync(videoPath)], { type: meta.mimeType }), "video.webm");
-    if (existsSync(wavPath) && statSync(wavPath).size > 44) {
-      form.set("audio", new Blob([readFileSync(wavPath)], { type: "audio/wav" }), "audio.wav");
-    }
-    const thumbPath = join(dir, "thumb.png");
-    if (existsSync(thumbPath) && statSync(thumbPath).size > 0) {
-      form.set("thumb", new Blob([readFileSync(thumbPath)], { type: "image/png" }), "thumb.png");
-    }
+    });
 
     const uploadUrl = `${input.origin.replace(/\/+$/, "")}/api/clips/upload`;
     const headers: Record<string, string> = {};
     if (input.token) headers.authorization = `Bearer ${input.token}`;
     const startedAt = Date.now();
-    let res: Response;
+    let res: Awaited<ReturnType<typeof postMultipart>>;
     try {
-      res = await fetch(uploadUrl, { method: "POST", headers, body: form });
+      res = await postMultipart(uploadUrl, headers, [{ name: "meta", text: details }, ...files]);
     } catch (error) {
       diag.error("clips", "pod upload failed", { spoolId: input.id, pod: urlSummary(input.origin), error });
       throw error;
     }
-    if (!res.ok) {
-      const text = await res.text().catch(() => "");
+    if (res.status < 200 || res.status >= 300) {
+      const text = res.body;
       diag.error("clips", "pod upload failed", { spoolId: input.id, pod: urlSummary(input.origin), status: res.status, error: text.slice(0, 300) });
-      throw new Error(`Pod upload failed (${res.status}): ${text || res.statusText}`);
+      throw new Error(podUploadError(res.status, text, uploadBytes));
     }
-    const data = (await res.json()) as { clip: { id?: string } };
+    const data = JSON.parse(res.body) as { clip: { id?: string } };
     diag.info("clips", "pod upload succeeded", { spoolId: input.id, pod: urlSummary(input.origin), clipId: data.clip?.id, latencyMs: Date.now() - startedAt, videoBytes: meta.bytes });
     this.markSpool({ id: input.id, status: "uploaded", clipId: data.clip?.id });
     return data;

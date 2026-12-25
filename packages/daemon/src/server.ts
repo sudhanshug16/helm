@@ -28,6 +28,7 @@ import {
   parseMeshJoinCode,
   type PodNode,
   HelmClientFrame,
+  MAX_CLIP_UPLOAD_BYTES,
   PROTOCOL_VERSION,
   type HelmServerFrame,
   type HubMasterTemplate,
@@ -93,6 +94,7 @@ import { EventHub, matchesTopics, type EventFrame } from "./stream/event-hub";
 import { McpClientManager } from "./tools/mcp-client";
 import { MCP_OAUTH_CALLBACK_PATH, McpOAuthManager } from "./tools/mcp-oauth";
 import { CliRunner } from "./tools/cli-runner";
+import { DEFAULT_MAX_BODY_BYTES, limitBody, MAX_WEBHOOK_BODY_BYTES } from "./util/body-limit";
 import { compressReply } from "./util/compress-reply";
 import { escapeHtml } from "./util/html";
 import { createLogger, errorMessage, type Logger } from "./util/log";
@@ -103,7 +105,7 @@ import { T3McpWatcher } from "./integrations/t3-mcp-watcher";
 import { DictationService, registerDictationTools } from "./dictation/service";
 import { DictationStreamSession } from "./dictation/stream";
 import { AttachmentStore, attachmentHeaders, AttachmentTooLargeError, MAX_ATTACHMENT_BYTES } from "./attachments/store";
-import { ClipsService, registerClipsTools, type ClipUploadMeta } from "./clips/service";
+import { ClipsService, ClipUploadError, registerClipsTools } from "./clips/service";
 import { inspectChat, registerDebugTools } from "./debug/chat-debug";
 import { gzipJson, isCompressible, isLocalCaller } from "./util/rpc-gzip";
 import { sseFrame } from "./util/sse";
@@ -179,6 +181,7 @@ interface EventBacklog {
 }
 
 /** Most a socket may have waiting (Bun's default). Past it `ws.send` drops the message and returns 0. */
+const CLIP_UPLOAD_PATH = "/api/clips/upload";
 const WS_BACKPRESSURE_LIMIT = 16 * 1024 * 1024;
 /** A backlog tops the socket up to this much, leaving the rest of the limit for live events and RPC results. */
 const WS_BACKLOG_HIGH_WATER = 1024 * 1024;
@@ -992,6 +995,9 @@ export class HelmDaemon {
       hostname,
       port,
       idleTimeout: 120,
+      // For clips, which are streamed to disk. `limitBody` holds every other route to its own, much lower limit;
+      // the margin lets the clip route answer with a message, where Bun would send a bare 413.
+      maxRequestBodySize: 2 * MAX_CLIP_UPLOAD_BYTES,
       fetch(req, server) {
         return daemon.fetch(req, server);
       },
@@ -1489,6 +1495,12 @@ export class HelmDaemon {
       }
     });
 
+    // Before every route, so none can read a body without a limit.
+    app.use("*", limitBody((path) =>
+      path === CLIP_UPLOAD_PATH ? Infinity // `receiveUpload` enforces its own
+      : path.startsWith("/api/webhooks/") ? MAX_WEBHOOK_BODY_BYTES
+      : DEFAULT_MAX_BODY_BYTES));
+
     const owner = (c: Context<Env>, opts: { requireBearer?: boolean } = {}) => authenticateOwner(c.req.raw, c.env?.ip, cfg, opts);
     const unauthorized = (c: Context<Env>) => c.json({ error: "unauthorized" }, 401);
 
@@ -1533,27 +1545,15 @@ export class HelmDaemon {
     app.get("/api/health", health);
 
     /* ------------------------------- Clips -------------------------------- */
-    app.post("/api/clips/upload", async (c) => {
+    app.post(CLIP_UPLOAD_PATH, async (c) => {
       if (!owner(c)) return unauthorized(c);
+      // Bun's idle timeout would end a slow upload that is still arriving; `receiveUpload` notices a dead one itself.
       c.env?.allowSecretWait?.();
       try {
-        const form = await c.req.formData();
-        const rawMeta = form.get("meta");
-        const meta = (typeof rawMeta === "string" && rawMeta.trim() ? JSON.parse(rawMeta) : {}) as ClipUploadMeta;
-        const videoField = form.get("video");
-        if (!(videoField instanceof Blob)) {
-          return c.json({ error: "missing video file" }, 400);
-        }
-        const video = new Uint8Array(await videoField.arrayBuffer());
-        const audioField = form.get("audio");
-        const audio = audioField instanceof Blob ? new Uint8Array(await audioField.arrayBuffer()) : undefined;
-        const audioMimeType = audioField instanceof Blob ? audioField.type || undefined : undefined;
-        const thumbField = form.get("thumb");
-        const thumb = thumbField instanceof Blob ? new Uint8Array(await thumbField.arrayBuffer()) : undefined;
-        const clip = this.clips.createFromUpload(meta, { video, audio, audioMimeType, thumb });
-        return c.json({ clip }, 201);
+        return c.json({ clip: await this.clips.receiveUpload(c.req.raw) }, 201);
       } catch (e) {
-        return c.json({ error: errorMessage(e) }, 400);
+        this.logger.warn("clip upload failed", { area: "clips", error: errorMessage(e) });
+        return c.json({ error: errorMessage(e) }, e instanceof ClipUploadError ? e.status : 400);
       }
     });
 
