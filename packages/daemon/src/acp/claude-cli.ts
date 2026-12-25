@@ -21,6 +21,7 @@
 import {
   ACP_DEFAULT_MODEL,
   DIRECT_PROVIDER_MODELS,
+  isNewerVersion,
   isTerminalRunStatus,
   newId,
   ReasoningEffort,
@@ -64,6 +65,8 @@ export const CLAUDE_ATTACHMENT_NOTE = "[system] Use your Read tool on these loca
 
 const MAX_PREVIEW = 4000;
 const STDERR_TAIL = 4000;
+/** Last Claude Code whose resumed `-p` runs report only their own cost; newer ones report the whole session's. */
+const LAST_PER_CALL_COST_VERSION = "2.1.276";
 
 /* ------------------------------- stream parser ------------------------------- */
 
@@ -75,7 +78,7 @@ export interface ClaudeUsage {
 }
 
 export type ClaudeStreamEvent =
-  | { kind: "init"; sessionId: string; model?: string }
+  | { kind: "init"; sessionId: string; model?: string; version?: string }
   | { kind: "text_start" }
   | { kind: "text_delta"; text: string }
   | { kind: "thinking" }
@@ -118,7 +121,7 @@ export function parseClaudeStreamLine(line: string): ClaudeStreamEvent[] {
   switch (m.type) {
     case "system": {
       if (m.subtype !== "init" || !str(m.session_id)) return [];
-      return [{ kind: "init", sessionId: m.session_id, ...(str(m.model) ? { model: m.model } : {}) }];
+      return [{ kind: "init", sessionId: m.session_id, ...(str(m.model) ? { model: m.model } : {}), ...(str(m.claude_code_version) ? { version: m.claude_code_version } : {}) }];
     }
     case "stream_event": {
       const ev = m.event ?? {};
@@ -311,8 +314,21 @@ interface Session extends VolatileCursor {
   lastMessageId?: string;
   /** The previous turn was cancelled / failed before it finished. */
   interrupted?: boolean;
+  /** Last non-zero `total_cost_usd` reported for this Claude session. */
+  lastCostUsd: number;
   pid: number;
   lastUsed: number;
+}
+
+/** The part of a reported `total_cost_usd` that belongs to this turn; moves the session's baseline to `total`. */
+function turnCostUsd(session: Session | undefined, total: number | undefined, version: string | undefined): number {
+  // Error results can carry a zeroed total: it says nothing about the session's spend.
+  if (total === undefined || total <= 0) return 0;
+  const baseline = session?.lastCostUsd ?? 0;
+  if (session) session.lastCostUsd = total;
+  // Per-call or unknown CLI version, or the CLI started counting again: the total is the best figure there is.
+  if (!isNewerVersion(version, LAST_PER_CALL_COST_VERSION) || total < baseline) return total;
+  return total - baseline;
 }
 
 interface Turn {
@@ -543,13 +559,14 @@ export class ClaudeCliRunner {
         throw new Error(`Claude Code exited (${attempt.exit}) without a result${attempt.stderr ? `: ${attempt.stderr.trim().slice(-1000)}` : ""}`);
       }
       const session = this.sessions.get(input.thread.id);
-      if (res.usage || res.costUsd) {
+      const costUsd = turnCostUsd(session, res.costUsd, attempt.version);
+      if (res.usage || costUsd) {
         const u = res.usage ?? {};
         core.updateRunTokens(input.run.id, {
           inputTokens: (u.input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0),
           outputTokens: u.output_tokens ?? 0,
           cachedTokens: u.cache_read_input_tokens ?? 0,
-          costUsd: res.costUsd ?? 0,
+          costUsd,
         });
       }
       if (res.isError || (res.subtype !== "success" && res.subtype !== "error_max_turns")) {
@@ -591,7 +608,7 @@ export class ClaudeCliRunner {
     turn: Turn,
     input: AcpTurnInput,
     l: { command: string; cwd: string; env: Env; key: string; mcpConfigPath: string; config: AgentRole["modelConfig"] },
-  ): Promise<{ result?: Extract<ClaudeStreamEvent, { kind: "result" }>; exit: string; stderr: string; resumeMissing: boolean }> {
+  ): Promise<{ result?: Extract<ClaudeStreamEvent, { kind: "result" }>; exit: string; stderr: string; resumeMissing: boolean; version?: string }> {
     const existing = this.sessions.get(input.thread.id);
     const fresh = !existing;
     const newSessionId = fresh ? randomUUID() : undefined;
@@ -613,6 +630,7 @@ export class ClaudeCliRunner {
     let stderr = "";
     let result: Extract<ClaudeStreamEvent, { kind: "result" }> | undefined;
     let sawInit = false;
+    let version: string | undefined;
     const recordSession = (sessionId: string) => {
       const s = this.sessions.get(input.thread.id);
       if (s && s.claudeSessionId === sessionId) {
@@ -629,6 +647,7 @@ export class ClaudeCliRunner {
         ...(s?.interrupted && s.claudeSessionId === sessionId ? { interrupted: true } : {}),
         ...(volatile.lastMemoryRev !== undefined ? { lastMemoryRev: volatile.lastMemoryRev } : {}),
         ...(volatile.lastVolatileHash ? { lastVolatileHash: volatile.lastVolatileHash } : {}),
+        lastCostUsd: 0,
         pid: child.pid ?? 0,
         lastUsed: Date.now(),
       });
@@ -654,6 +673,7 @@ export class ClaudeCliRunner {
         for (const ev of parseClaudeStreamLine(line)) {
           if (ev.kind === "init") {
             sawInit = true;
+            version = ev.version;
             recordSession(ev.sessionId);
           } else if (ev.kind === "result") {
             result = ev;
@@ -676,7 +696,7 @@ export class ClaudeCliRunner {
         const resumeMissing = !fresh && !sawInit &&
           (result?.startupFailureReason === "resume_target_not_found" || /No conversation found/i.test(stderr) ||
             !!result?.errors.some((e) => /No conversation found/i.test(e)));
-        resolve({ ...(result ? { result } : {}), exit: signal ? `signal ${signal}` : `code ${code}`, stderr, resumeMissing });
+        resolve({ ...(result ? { result } : {}), exit: signal ? `signal ${signal}` : `code ${code}`, stderr, resumeMissing, ...(version ? { version } : {}) });
       });
     });
   }
