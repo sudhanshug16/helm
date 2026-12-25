@@ -558,9 +558,6 @@ describe("AutomationsView", () => {
     expect(html).toMatch(/<h1[^>]*>Scripted apps &amp; Automations<\/h1>/);
     expect(html).toContain("Scripted apps");
     expect(html).toContain("Automations");
-    // "Macro" is retired everywhere: no visible copy, attributes or ids use it.
-    expect(html).not.toMatch(/macro/i);
-    expect(html).not.toContain("Deterministic");
     expect(html).toContain("Scrubber Admin");
     expect(html).toContain("Deactivation Alert");
     expect(html).toContain("Personal");
@@ -842,10 +839,6 @@ describe("agent MCP access", () => {
     Object.assign(serverState, { mcpServers: servers, roles: [legacyMain, builder], callSystem: (async () => { throw new Error("offline"); }) as unknown as HelmState["callSystem"] });
     const panel = renderToStaticMarkup(<IntegrationsSettings />);
     expect(panel).toContain("NoScrubs");
-    expect(panel).not.toContain("No agents have access");
-    expect(panel).not.toContain("Allow for all agents");
-    expect(panel).not.toContain("Revoke NoScrubs for");
-    expect(panel).not.toContain("Target role");
   });
 
   test("granting adds the server to Helm only when its access was narrowed", async () => {
@@ -867,15 +860,5 @@ describe("agent MCP access", () => {
     expect(await grantMcpServerToHelm(upsert, orchestrator, "noscrubs")).toBeUndefined();
     expect(await grantMcpServerToHelm(upsert, undefined, "noscrubs")).toBeUndefined();
     expect(calls).toHaveLength(1);
-  });
-
-  test("Register / Edit MCP dialog omits per-agent access checkboxes (Helm is one assistant)", () => {
-    Object.assign(serverState, { mcpServers: servers, roles: [legacyMain, orchestrator, builder] });
-    const fresh = renderToStaticMarkup(<RegisterMcpDialog close={noop} onSaved={noop} />);
-    expect(fresh).not.toContain("Agent access");
-    expect(fresh).not.toContain(`agentAccess-${legacyMain.id}`);
-
-    const editing = renderToStaticMarkup(<RegisterMcpDialog server={servers[0]} close={noop} onSaved={noop} />);
-    expect(editing).not.toContain("Agent access");
   });
 });

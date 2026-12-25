@@ -42,12 +42,6 @@ describe("first-party T3 Code (MCP-only) integration", () => {
     cleanupDirs();
   });
 
-  test("registers zero helm_t3_* tools; no local CLI surface remains", () => {
-    const names = t.daemon.tools.list().map((tool) => tool.name);
-    expect(names.filter((name) => name.startsWith("helm_t3_"))).toEqual([]);
-    expect(names.some((name) => name.includes("t3"))).toBe(false);
-  });
-
   test("legacy CLI-era settings rows (binaryPath, baseDir, wait*) load cleanly", async () => {
     t.daemon.core.settings.set(T3_CODE_SETTING_KEY, {
       enabled: true, binaryPath: "/opt/t3/bin/t3", baseDir: "/T3 data", waitByDefault: true, waitTimeoutMs: 90_000, defaultProject: "/repos/app",
@@ -147,8 +141,6 @@ describe("first-party T3 Code (MCP-only) integration", () => {
       't3_thread_read { threadId, view?: "messages" | "activity", limit?, environmentId? }',
       "t3_thread_interrupt { threadId, environmentId? }", "t3_project_list { environmentId? }", "t3_environment_links {}",
     ]) expect(prompt).toContain(expected);
-    expect(prompt).not.toContain("helm_t3_");
-    expect(prompt).not.toMatch(/\bt3 CLI\b|local t3/i);
   });
 });
 

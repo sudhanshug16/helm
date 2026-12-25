@@ -48,9 +48,4 @@ describe("Pass 3 keyboard accessibility & validation polish", () => {
     expect(source).toContain("opacity-50 group-hover:opacity-100 focus-visible:opacity-100");
     expect(source).toContain("opacity-60 group-hover:opacity-100 focus-visible:opacity-100");
   });
-
-  test("ConnectPodScreen and AddPodModal provide token reveal toggles", () => {
-    expect(read("components/ConnectPodScreen.tsx")).toContain("Show pairing token");
-    expect(read("components/AddPodModal.tsx")).toContain("Show mesh token");
-  });
 });

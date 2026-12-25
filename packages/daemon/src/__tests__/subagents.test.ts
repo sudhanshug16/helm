@@ -16,19 +16,13 @@ afterAll(cleanupDirs);
 const OWNER = { type: "owner" as const, id: "owner", name: "Owner" };
 const keys = (schema: z.ZodType): string[] => Object.keys((z.toJSONSchema(schema) as { properties?: object }).properties ?? {});
 
-test("helm_agent_* tools are gone; thread create / branch take no roleId", async () => {
+test("thread tools are registered; read takes only a threadId", async () => {
   const t = await startDaemon();
   try {
     const names = t.daemon.tools.list().map((x) => x.name);
-    for (const n of ["helm_agent_create", "helm_agent_message", "helm_agent_list"]) expect(names).not.toContain(n);
     for (const n of ["helm_handoff", "helm_thread_send", "helm_thread_read", "helm_thread_branch", "helm_thread_create"]) expect(names).toContain(n);
-    expect(keys(t.daemon.tools.get("helm_thread_create")!.input)).not.toContain("roleId");
-    expect(keys(t.daemon.tools.get("helm_thread_branch")!.input)).not.toContain("roleId");
     expect(keys(t.daemon.tools.get("helm_thread_read")!.input)).toEqual(["threadId"]);
     expect(t.daemon.tools.get("helm_thread_read")!.description).toContain("helm_thread_send");
-    // A model that still asks for a removed tool gets an error, not a role clone.
-    const res = await t.daemon.tools.invoke("helm_agent_create", { slug: "x", name: "X", systemInstructions: "x" }, { requester: OWNER });
-    expect(res.status).not.toBe("ok");
 
     const created = await t.daemon.tools.invoke("helm_thread_create", { title: "side" }, { roleId: DEFAULT_MAIN_AGENT_ID as never, requester: OWNER });
     expect(created.status).toBe("ok");

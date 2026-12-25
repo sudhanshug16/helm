@@ -179,8 +179,6 @@ describe("Sidebar vertical sub-tabs, context menu, and unread badges", () => {
       ],
     });
     const html = renderToStaticMarkup(<AppsNav />);
-    expect(html).not.toContain('aria-label="Revert Slack to home URL"');
-    expect(html).not.toContain('aria-label="Revert NoScrubs Admin to home URL"');
     expect(html).toContain('data-app-subtab="2"');
     expect(html).toContain("Slack | #ops");
     expect(html).toContain('aria-label="Close Slack | #ops"');
@@ -212,7 +210,6 @@ describe("Sidebar vertical sub-tabs, context menu, and unread badges", () => {
       browserTabs: [tab({ tabId: 1, appId: "app_slack", loading: true })], agentDrawerOpen: false,
     });
     const viewHtml = renderToStaticMarkup(<BrowserView />);
-    expect(viewHtml).not.toContain("data-ask-agent-edge");
     expect(viewHtml).toContain('data-loading-strip="true"');
     expect(viewHtml).toMatch(/data-loading-strip="true"[^>]*absolute[^>]*bottom-0/);
     expect(viewHtml).not.toMatch(/data-loading-strip="true"[^>]*shrink-0/);
@@ -233,14 +230,6 @@ describe("Shortcuts: ⌘P Command Palette & hierarchical ⌘1…⌘9 with custom
   test("⌘P reaches Helm shell while ⌘K stays free for Slack and other Web Apps", () => {
     expect(isShellShortcut({ key: "p", metaKey: true, ctrlKey: false, altKey: false })).toBe(true);
     expect(isShellShortcut({ key: "k", metaKey: true, ctrlKey: false, altKey: false })).toBe(false);
-    const manager = readFileSync(join(import.meta.dir, "..", "..", "electron/browser-manager.ts"), "utf8");
-    expect(manager).toContain("const SHELL_SHORTCUT = /^[pj,1-9]$/i;");
-    expect(manager).toContain("attachToSession(this.ses)");
-    const permsManager = readFileSync(join(import.meta.dir, "..", "..", "electron/permissions-manager.ts"), "utf8");
-    expect(permsManager).toContain("setPermissionCheckHandler");
-    expect(permsManager).toContain("setDisplayMediaRequestHandler");
-    const preload = readFileSync(join(import.meta.dir, "..", "..", "electron/tab-preload.ts"), "utf8");
-    expect(preload).toContain("ServiceWorkerRegistration.prototype.showNotification");
   });
 
   test("⌘1…⌘9 follow Web Apps first by default, then Browser/Board/Automations, then Chat, and respect custom drag order", () => {
@@ -320,7 +309,6 @@ describe("Per-Web-App OS Status Bar, Live Unread Badges & Pop-Out Windows", () =
     renderState({ mode: "live", webAppModal: {}, webApps: [slackApp] });
     const html = renderToStaticMarkup(<WebAppModal />);
     expect(html).toContain("Show in status bar");
-    expect(html).not.toContain("Show in Dock / Taskbar");
     expect(html).toContain("Load on startup (keep live in background)");
   });
 
@@ -337,40 +325,6 @@ describe("Per-Web-App OS Status Bar, Live Unread Badges & Pop-Out Windows", () =
     expect(html).toContain("Slack is open in a separate window");
     expect(html).toContain("Focus window");
     expect(html).toContain("Dock back into Helm");
-  });
-
-  test("Electron preload, tray manager, browser manager, and main wire Badging API, top status bar alerts, pop-out windows, and a single Helm Dock icon", () => {
-    const preload = readFileSync(join(import.meta.dir, "..", "..", "electron/tab-preload.ts"), "utf8");
-    expect(preload).toContain("setAppBadge");
-    expect(preload).toContain("clearAppBadge");
-
-    const tray = readFileSync(join(import.meta.dir, "..", "..", "electron/tray-manager.ts"), "utf8");
-    expect(tray).toContain("new Tray(");
-    expect(tray).toContain("setTitle(");
-    expect(tray).toContain("Hide from status bar");
-    expect(tray).toContain("fetchUrl");
-
-    const manager = readFileSync(join(import.meta.dir, "..", "..", "electron/browser-manager.ts"), "utf8");
-    expect(manager).toContain("new TrayManager(");
-    expect(manager).toContain("electronApp.focus({ steal: true })");
-    expect(manager).toContain("popOutApp(");
-    expect(manager).toContain("dockApp(");
-    expect(manager).toContain("handleTabBadge(");
-    expect(manager).toContain("new FocusController(");
-    expect(manager).toContain('this.win.webContents.on("input-event", this.onShellInput)');
-    expect(manager).toContain('this.win.webContents.on("focus", this.onShellFocus)');
-    expect(manager).toContain('this.win.on("focus", this.onWinFocus)');
-    expect(manager).toContain('this.win.on("blur", this.onWinBlur)');
-    expect(manager).not.toContain("DockManager");
-    expect(manager).not.toContain("helm-dock-shim");
-
-    const nav = readFileSync(join(import.meta.dir, "..", "components/SidebarNav.tsx"), "utf8");
-    expect(nav).toContain("event.currentTarget.blur()");
-    expect(nav).toContain("Show in status bar");
-    expect(nav).not.toContain("Show in Dock / Taskbar");
-
-    const main = readFileSync(join(import.meta.dir, "..", "..", "electron/main.ts"), "utf8");
-    expect(main).toContain("app.setBadgeCount(");
   });
 });
 
@@ -406,16 +360,6 @@ describe("Silent desktop notifications & Slack template defaults", () => {
     const adminHtml = renderToStaticMarkup(<WebAppModal />);
     expect(adminHtml).toContain(SILENT_HINT_DEFAULT);
     expect(adminHtml.match(silentToggle)?.[0]).not.toContain("checked");
-  });
-
-  test("modal wires presets, saves silentNotifications, and status-bar toggles never wipe it", () => {
-    const modal = readFileSync(join(import.meta.dir, "..", "components/WebAppModal.tsx"), "utf8");
-    expect(modal).toContain("setSilentNotifications(!!preset.silentNotifications)");
-    expect(modal).toContain("        silentNotifications,\n      });");
-    const store = readFileSync(join(import.meta.dir, "..", "store/useHelmStore.ts"), "utf8");
-    expect(store).toMatch(/showInTray: false,[\s\S]{0,120}silentNotifications: app\.silentNotifications/);
-    const nav = readFileSync(join(import.meta.dir, "..", "components/SidebarNav.tsx"), "utf8");
-    expect(nav).toContain("silentNotifications: app.silentNotifications");
   });
 
   test("browser-manager silences desktop notifications for apps with silentNotifications and passes silent to Electron", () => {

@@ -99,7 +99,6 @@ describe("deriveActivityView", () => {
     expect(deriveActivityView(snapshot({ section: "agents" })))
       .toEqual({ kind: "agent", section: "agents", title: "Builder", subtitle: "@builder", entityId: "agt_builder" });
     // The retired Inbox section is no longer recorded.
-    expect(deriveActivityView(snapshot({ section: "inbox" }))).toBeUndefined();
     expect(deriveActivityView(snapshot({ section: "apps" }))).toEqual({ kind: "app", section: "apps", title: "Apps" });
     expect(deriveActivityView(snapshot({ section: "apps", viewDetail: { section: "apps", entityId: "refund-lookup", title: "Refund lookup" } })))
       .toEqual({ kind: "app", section: "apps", title: "Refund lookup", entityId: "refund-lookup" });

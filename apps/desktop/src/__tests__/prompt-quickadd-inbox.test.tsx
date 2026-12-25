@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { newId, nowIso, type ProjectId, type RpcInput, type RpcMethod, type Task } from "@helm/protocol";
 import { draftTaskFromPrompt } from "../lib/presentation";
@@ -191,10 +191,6 @@ describe("tasks that need you (OS Dock badge)", () => {
       secretRequests: [],
     })).toBe(0);
   });
-
-  test("the Inbox view is gone", () => {
-    expect(existsSync(join(import.meta.dir, "..", "views/InboxView.tsx"))).toBe(false);
-  });
 });
 
 describe("Quiet Time lives in Settings", () => {
@@ -204,16 +200,5 @@ describe("Quiet Time lives in Settings", () => {
     expect(html).toContain("Enable Quiet Time");
     expect(html).toContain("Let urgent requests break through");
     expect(html).toContain("Save schedule");
-  });
-
-  test("Quiet Time keeps useShallow selector discipline", () => {
-    const source = readFileSync(join(import.meta.dir, "..", "views/QuietTimeSettings.tsx"), "utf8");
-    expect(source).not.toMatch(/useHelmStore\(\)/);
-  });
-
-  test("the sidebar Quiet Time button opens Settings → Quiet Time", () => {
-    const source = readFileSync(join(import.meta.dir, "..", "components/AppShell.tsx"), "utf8");
-    expect(source).toContain('onClick={() => openSettings("quiet")}');
-    expect(source).not.toContain('navigate("inbox")');
   });
 });

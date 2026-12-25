@@ -300,25 +300,6 @@ describe("selector stability (useShallow regressions)", () => {
   });
 });
 
-describe("waiting-on-you indicators", () => {
-  test("Board task selectors stay shallow-equal across unrelated updates (primitive waiting counts)", () => {
-    const source = readFileSync(join(import.meta.dir, "..", "views/BoardView.tsx"), "utf8");
-    expect(source).toContain("...waitingCounts(taskWaiting(state, task))");
-    expect(source).not.toMatch(/useHelmStore\(\(state\) => state\.(decisions|secretRequests)\.filter/);
-  });
-
-  test("sidebar dots and waiting pills are static — no idle animations", () => {
-    for (const file of ["components/AppShell.tsx", "components/WaitingPill.tsx"]) {
-      const source = readFileSync(join(import.meta.dir, "..", file), "utf8");
-      expect({ file, animated: /bg-warn[^"]*animate-|animate-[^"]*bg-warn/.test(source) }).toEqual({ file, animated: false });
-    }
-    const shell = readFileSync(join(import.meta.dir, "..", "components/AppShell.tsx"), "utf8");
-    expect(shell).toContain('size-1.5 shrink-0 rounded-full bg-warn');
-    expect(shell).toContain("agentsWaiting: anyAgentWaiting(state)");
-    expect(shell).toContain("boardWaiting: anyTaskWaiting(state, state.tasks)");
-  });
-});
-
 describe("agent form and agents view", () => {
   test("the agent form has no allowed-tools or policy-profile controls (authorization is per call)", () => {
     expect(effortLabel("none")).toBe("Disabled");

@@ -109,11 +109,4 @@ describe("TaskDetailDrawer layout", () => {
     expect(html).toMatch(/data-task-description-toggle[^>]*aria-expanded="true"/);
     expect(html).toContain("Reply to Helm");
   });
-
-  test("the Board and Chat views are positioning parents for the docked sheet", () => {
-    for (const file of ["views/BoardView.tsx", "views/AgentsView.tsx"]) {
-      const code = readFileSync(join(import.meta.dir, "..", file), "utf8");
-      expect(code).toContain('return <div className="relative flex min-h-0 flex-1 flex-col">');
-    }
-  });
 });

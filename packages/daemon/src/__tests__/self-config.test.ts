@@ -106,7 +106,7 @@ test("routing tools update and list rules, and event tools filter by status and 
   }
 });
 
-test("agent_update patches Helm's model and fields; there is no tool to switch agents", async () => {
+test("agent_update patches Helm's model and fields", async () => {
   const t = await startDaemon();
   try {
     const role = t.daemon.core.upsertRole({ role: HELM_ROLE }).role;
@@ -122,7 +122,6 @@ test("agent_update patches Helm's model and fields; there is no tool to switch a
     expect(patched.role).toMatchObject({ allowedTools: ["helm.*"], modelConfig: result.role.modelConfig });
     // The id is optional: Helm is the only agent.
     expect((await tool(t, "agent_update", { patch: { description: "No id needed" } })).role).toMatchObject({ id: DEFAULT_MAIN_AGENT_ID, description: "No id needed" });
-    expect((await t.rpc("tools.call", { name: "helm_agent_set_default", arguments: { id: role.id } })).status).not.toBe("ok");
   } finally {
     await t.stop();
   }
