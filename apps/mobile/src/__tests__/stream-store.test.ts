@@ -48,6 +48,20 @@ test("message.delta streams text per thread and restarts on a new messageId", ()
   store.stop();
 });
 
+test("streamed text leaves the active-run map untouched, so screens selecting it do not re-render", () => {
+  const { pod, emit } = fakePod();
+  const store = new HelmStreamStore(pod, 10_000);
+  store.start();
+  const run = runFixture({ status: "running" });
+  emit({ type: "run.started", run });
+  const before = store.getSnapshot().activeRunsByThread;
+  emit({ type: "message.delta", threadId: run.threadId, runId: run.id, messageId: messageFixture().id, delta: "Hi" });
+  expect(store.getSnapshot().activeRunsByThread).toBe(before);
+  emit({ type: "run.finished", run: { ...run, status: "completed" } });
+  expect(store.getSnapshot().activeRunsByThread).not.toBe(before);
+  store.stop();
+});
+
 test("message.tool_call upserts by id and message.created finalizes the stream", () => {
   const { pod, emit } = fakePod();
   const store = new HelmStreamStore(pod, 10_000);

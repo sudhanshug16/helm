@@ -188,6 +188,13 @@ export function useStreamSnapshot(): StreamSnapshot {
   return useSyncExternalStore(streamStore.subscribe, streamStore.getSnapshot, streamStore.getSnapshot);
 }
 
+const getActiveRuns = () => streamStore.getSnapshot().activeRunsByThread;
+
+/** Active run per thread. Unlike the full snapshot, this does not re-render the screen for every streamed token. */
+export function useActiveRuns(): StreamSnapshot["activeRunsByThread"] {
+  return useSyncExternalStore(streamStore.subscribe, getActiveRuns, getActiveRuns);
+}
+
 /** Live streaming text, tool calls, active/last run and pending secret cards for one thread. */
 export function useThreadLive(threadId: string | undefined): ThreadLive {
   const snapshot = useStreamSnapshot();

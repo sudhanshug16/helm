@@ -10,7 +10,7 @@ import { MarkdownText, safeLinkUrl } from "../../src/components/MarkdownText";
 import {
   BackHeader, Banner, Button, Chip, EmptyState, Feedback, Field, ModalSheet, SectionHeader, SegmentedControl, StatusDot, useUi,
 } from "../../src/components/ui";
-import { errorText, useHelm, useStreamSnapshot } from "../../src/lib/helm";
+import { errorText, useHelm, useActiveRuns } from "../../src/lib/helm";
 import { useThemeColors } from "../../src/lib/theme";
 import { CiBadge, PRIORITY_TONE, ProjectPill, TASK_STATUS_LABEL, TaskStatusPill } from "../../src/components/TaskPrimitives";
 import { ThreadConversation } from "../../src/components/ThreadConversation";
@@ -46,7 +46,7 @@ export default function TaskDetail() {
   const s = useUi();
   const { pod, connection } = useHelm();
   const live = connection.state === "online";
-  const stream = useStreamSnapshot();
+  const activeRuns = useActiveRuns();
   const [task, setTask] = useState<Task>();
   const [breadcrumbs, setBreadcrumbs] = useState<Breadcrumb[]>([]);
   const [threads, setThreads] = useState<Thread[]>([]);
@@ -112,7 +112,7 @@ export default function TaskDetail() {
   const thread = threads.find((entry) => entry.id === threadId);
   const roleName = roles.find((role) => role.id === (thread?.roleId ?? task?.ownerRoleId))?.name;
   const project = projects.find((entry) => entry.id === task?.projectId);
-  const activeRun = Object.values(stream.activeRunsByThread).find((run) => run.taskId === taskId || (threadId !== undefined && run.threadId === threadId));
+  const activeRun = Object.values(activeRuns).find((run) => run.taskId === taskId || (threadId !== undefined && run.threadId === threadId));
   const transitions = task ? TASK_STATUS_TRANSITIONS[task.status] : [];
 
   async function act(label: string, work: () => Promise<void>) {

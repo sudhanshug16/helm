@@ -7,7 +7,7 @@ import {
   SegmentedControl, StatusDot, VoiceWaveform, useUi,
 } from "../../src/components/ui";
 import { formatElapsed, runStatusLabel } from "../../src/components/ThreadPrimitives";
-import { errorText, useDictation, useHelm, useStreamSnapshot } from "../../src/lib/helm";
+import { errorText, useDictation, useHelm, useActiveRuns } from "../../src/lib/helm";
 import { useThemeColors } from "../../src/lib/theme";
 
 type Filter = "active" | "unread" | "archived";
@@ -45,8 +45,8 @@ export default function Chat() {
   const router = useRouter();
   const c = useThemeColors();
   const s = useUi();
-  const { pod, connection, refresh } = useHelm("thread agent");
-  const stream = useStreamSnapshot();
+  const { pod, connection, refresh, badges } = useHelm("thread agent");
+  const activeRuns = useActiveRuns();
   const live = connection.state === "online";
   const [filter, setFilter] = useState<Filter>("active");
   const status = filter === "archived" ? "archived" : "active";
@@ -221,7 +221,7 @@ export default function Chat() {
   return (
     <Screen
       title="Chat"
-      subtitle={live ? (stream.badges.activeRuns ? `${stream.badges.activeRuns} agent${stream.badges.activeRuns === 1 ? "" : "s"} working` : "Talk to your agents") : "Offline — showing cached chats"}
+      subtitle={live ? (badges.activeRuns ? `${badges.activeRuns} agent${badges.activeRuns === 1 ? "" : "s"} working` : "Talk to your agents") : "Offline — showing cached chats"}
       rightAction={header}
       refreshing={refreshing}
       onRefresh={live ? () => void onRefresh() : undefined}
@@ -275,7 +275,7 @@ export default function Chat() {
           )}
           {visible.map((thread) => {
             const role = roleById.get(thread.roleId);
-            const run = stream.activeRunsByThread[thread.id];
+            const run = activeRuns[thread.id];
             const title = thread.title.trim() || `${role?.name ?? "Helm"} · New chat`;
             const detail = run ? runStatusLabel(run) : thread.firstQuestion;
             const subtitle = [role?.name, thread.kind === "task_thread" ? "Task" : thread.kind === "role_main" ? "Main" : undefined, detail, timeAgo(thread.updatedAt)]
