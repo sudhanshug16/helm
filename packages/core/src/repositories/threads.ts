@@ -22,7 +22,7 @@ import {
 } from "@helm/protocol";
 import type { SqlParam } from "../db/database";
 import { badRequest, conflict, notFound } from "../util/errors";
-import { compact, decodeCursor, opt, pageResult, parseJson, toJson } from "../util/rows";
+import { compact, decodeCursor, likeEscape, opt, pageResult, parseJson, toJson } from "../util/rows";
 import { nowOf, type CoreContext } from "./context";
 import type { RoleRepository } from "./roles";
 
@@ -374,10 +374,12 @@ export class ThreadRepository {
     const tokens = threadSearchTokens(q.query);
     if (!tokens.length) return [];
     const limit = Math.max(1, Math.min(30, q.limit ?? 12));
-    const all = (column: string) => tokens.map(() => `instr(lower(${column}), ?) > 0`).join(" AND ");
+    // LIKE ignores ASCII case by itself; `lower(column)` would copy every message on each search.
+    const all = (column: string) => tokens.map(() => `${column} LIKE ? ESCAPE '\\'`).join(" AND ");
+    const patterns = tokens.map((token) => `%${likeEscape(token)}%`);
     const titled = this.ctx.db.all<ThreadRow>(
       `SELECT * FROM threads WHERE kind <> 'system_internal' AND ${all("title")} ORDER BY updated_at DESC, id DESC LIMIT ?`,
-      ...tokens,
+      ...patterns,
       limit,
     );
     // Newest matching messages across both stores; scan a bounded window, then keep the best one per thread.
@@ -387,8 +389,8 @@ export class ThreadRepository {
          UNION ALL
          SELECT id, thread_id, content, created_at FROM task_messages WHERE ${all("content")}
        ) ORDER BY created_at DESC, id DESC LIMIT ?`,
-      ...tokens,
-      ...tokens,
+      ...patterns,
+      ...patterns,
       Math.min(600, limit * 20),
     );
     const best = new Map<string, (typeof matches)[number]>();
