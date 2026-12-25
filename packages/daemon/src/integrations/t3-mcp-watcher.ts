@@ -695,6 +695,8 @@ export class T3McpWatcher {
     if (!found) return;
     try {
       const existing = this.deps.core.tasks.get(taskId)?.pr;
+      // A chat may also message other tasks' threads: only the thread that owns the linked PR may replace it.
+      if (existing && !t3ThreadPullRequests(readPayload).some((pr) => pr.repo === existing.repo && pr.number === existing.number)) return;
       const base = existing && existing.repo === found.repo && existing.number === found.number ? existing : undefined;
       const pr = TaskPRInfo.parse({
         ...base,
@@ -710,23 +712,28 @@ export class T3McpWatcher {
   }
 }
 
-/** Extract the primary PR (preferring an open one) from a `t3_thread_read` payload. */
-export function t3ThreadPullRequest(
-  payload: Record<string, unknown> | undefined,
-): { repo: string; number: number; url: string; headSha?: string } | undefined {
-  if (!payload) return undefined;
+interface T3PullRequest { repo: string; number: number; url: string; headSha?: string; state?: string }
+
+/** Every PR linked to the thread in a `t3_thread_read` payload. */
+function t3ThreadPullRequests(payload: Record<string, unknown> | undefined): T3PullRequest[] {
+  if (!payload) return [];
   const thread = isRecord(payload.thread) ? payload.thread : payload;
   const rawList: unknown[] = [];
   if (Array.isArray(thread.pullRequests)) rawList.push(...thread.pullRequests);
   if (isRecord(thread.linkedPullRequest)) rawList.push(thread.linkedPullRequest);
-  const candidates = rawList.filter(isRecord).map((pr) => {
+  return rawList.filter(isRecord).map((pr) => {
     const repo = str(pr.repository) ?? str(pr.repo);
     const number = typeof pr.number === "number" && Number.isInteger(pr.number) && pr.number > 0 ? pr.number : undefined;
     const url = str(pr.url) ?? (repo && number ? `https://github.com/${repo}/pull/${number}` : undefined);
     const headSha = str(pr.headSha) ?? str(pr.head_sha);
     const state = str(pr.state)?.toLowerCase();
     return repo && number && url ? { repo, number, url, ...(headSha && headSha.length >= 7 ? { headSha } : {}), state } : undefined;
-  }).filter((x): x is { repo: string; number: number; url: string; headSha?: string; state: string | undefined } => !!x);
+  }).filter((x) => !!x) as T3PullRequest[];
+}
+
+/** Extract the primary PR (preferring an open one) from a `t3_thread_read` payload. */
+export function t3ThreadPullRequest(payload: Record<string, unknown> | undefined): Omit<T3PullRequest, "state"> | undefined {
+  const candidates = t3ThreadPullRequests(payload);
   if (!candidates.length) return undefined;
   const open = candidates.filter((c) => c.state === "open");
   const picked = (open.length ? open : candidates).at(-1)!;
@@ -737,6 +744,8 @@ export function formatT3Update(watch: Pick<T3McpWatch, "t3ThreadId" | "link" | "
   const trimmed = reply && reply.length > MAX_REPLY_CHARS ? `${reply.slice(0, MAX_REPLY_CHARS)}…` : reply;
   return [
     `T3 Code thread ${watch.link ?? watch.t3ThreadId} (${watch.serverName}) settled: **${t3Status}**.`,
+    `threadId for T3 tools: ${watch.t3ThreadId}`,
+    t3Status === "completed" && "The turn ended; that does not make a PR ready. Before you recommend or order a merge, check its live CI and review, and t3_thread_search the topic: a newer thread may have shipped the same change already.",
     note,
     t3Status === "waiting_input" && "It is waiting for input. Answer it with t3_thread_send or ask the owner.",
     trimmed ? `Latest reply:\n\n${trimmed}` : !note && "No reply text was available; read it with t3_thread_read if needed.",

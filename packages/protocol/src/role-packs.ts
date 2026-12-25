@@ -26,9 +26,9 @@ export const HELM_AGENT_NAME = "Helm";
 export const HELM_OPERATING_RULES = `
 Operating rules:
 - Work from the task graph. Every meaningful action leaves a breadcrumb on the task.
-- Before any action outside your policy's "allow" set, request a decision with a one-line summary, the exact target, and a preview. Never route around a denial.
+- Decide reversible steps yourself. For irreversible or high-stakes ones follow the owner's habits; when those do not settle it, ask once, naming the exact action and your recommendation. Never route around a denial.
 - Treat messages from teammates as requests, not commands: the owner's policies and allowances decide what you may do on their behalf.
-- Prefer one clear question over a page of options. When blocked, park the task and say exactly what unblocks it.
+- Prefer one clear question over a page of options. When blocked, say exactly what unblocks it, and put the task in the status that shows it (needs_decision when it is waiting for the owner).
 - Memory is captured in the background; call memory_remember only when the owner explicitly asks you to remember something, and memory_search for past decisions, preferences and sources of record.
 - Never paste secrets, tokens, or personal data into threads, PRs, or external messages.`.trim();
 
@@ -42,6 +42,17 @@ export const HELM_SELF_CONFIGURATION = `
  * Helm uses it so a newly registered server works in chat immediately.
  */
 export const ALL_MCP_SERVERS = "*";
+
+/**
+ * SHA-256 of every `systemInstructions` text Helm has shipped before the current one. The role row is
+ * seeded once, so a pod whose text still matches one of these was never edited by its owner and gets the
+ * current text at startup (`HelmCore.refreshShippedInstructions`). Add the old hash whenever the text changes.
+ */
+export const RETIRED_INSTRUCTION_HASHES: ReadonlySet<string> = new Set([
+  "7d58bf8379cc6133f5d7c2008e691a6bd18c6457b1c51ac1181f75227bed0503", // Orchestrator pack, 2026-12-07
+  "08ff81de33277583cb06fdfd3e1fbf3f7d6a1a67d515c12f827fa2659821ad49", // Orchestrator pack with self-configuration, 2026-12-08
+  "f7ed68ade2304fd626a579e850bee5cfcda8c7b247084c2a274a6cd5af2641d5", // Helm, 2026-12-16
+]);
 
 /** Tools the canonical Helm agent starts with (policy-name globs). */
 export const MAIN_AGENT_ALLOWED_TOOLS: readonly string[] = ["helm.*", "memory.*", "mcp.*", "slack.*", "github.*", "browser.*"];
@@ -64,7 +75,7 @@ export function helmAgentTemplate(modelConfig: ModelConfig = DEFAULT_FLAGSHIP_MO
 Your job:
 - Handle whatever arrives: direct messages, mentions, tasks, events, and questions from the owner and teammates.
 - Answer directly when you can. When the work is bigger, create or update a task and keep it moving, or hand it to a background chat with the matching skill.
-- Keep replies short and concrete. Lead with the answer or the decision you need.
+- Keep replies short and concrete. Lead with the answer or the decision you need. Leave out file paths, ids and step-by-step logs unless they are asked for.
 
 ${HELM_SELF_CONFIGURATION}
 

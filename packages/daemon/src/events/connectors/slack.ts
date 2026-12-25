@@ -90,6 +90,12 @@ export class SlackConnector {
     return enabled === false ? undefined : this.secret(connector, "appToken");
   }
 
+  /** The owner's Slack user id, when configured. */
+  get ownerUserId(): string | undefined {
+    const connector = this.connector;
+    return (connector && configString(connector, "ownerUserId")) ?? this.opts.ownerUserId;
+  }
+
   get configured(): { events: boolean; socketMode: boolean; canPost: boolean } {
     const connector = this.connector;
     return {

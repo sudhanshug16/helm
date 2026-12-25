@@ -5,6 +5,7 @@ import { copyText } from "../lib/clipboard";
 import { joinDictatedText, type DictationMode } from "../lib/dictation";
 import { useDictation } from "../lib/helm";
 import type { LiveStream } from "../lib/stream-store";
+import { splitSystemNote } from "../lib/system-note";
 import { useThemeColors, type ThemeColors } from "../lib/theme";
 import { MarkdownText, safeLinkUrl } from "./MarkdownText";
 import { Banner, Button, SegmentedControl, StatusDot, VoiceWaveform, monoFont } from "./ui";
@@ -283,13 +284,18 @@ export const MessageBubble = memo(function MessageBubble({ message, streaming = 
 }) {
   const c = useThemeColors();
   const [copied, setCopied] = useState(false);
+  const [expanded, setExpanded] = useState(false);
   const attachments = message.attachments ?? [];
   const toolCalls = message.toolCalls ?? [];
   if (message.authorType === "system") {
+    // T3 Code results and background reports are written for Helm: show the headline, the rest on tap.
+    const { headline, details } = splitSystemNote(message.content);
     return (
-      <View style={{ alignItems: "center", paddingVertical: 4, paddingHorizontal: 24 }}>
-        <Text style={{ color: c.muted, fontSize: 12, textAlign: "center", lineHeight: 17 }}>{message.content}</Text>
-      </View>
+      <Pressable disabled={!details} onPress={() => setExpanded((value) => !value)} accessibilityRole={details ? "button" : undefined}
+        accessibilityState={details ? { expanded } : undefined} style={{ alignItems: "center", paddingVertical: 4, paddingHorizontal: 24 }}>
+        <Text style={{ color: c.muted, fontSize: 12, textAlign: "center", lineHeight: 17 }}>{headline}{details ? (expanded ? "  Hide" : "  Details") : ""}</Text>
+        {details && expanded ? <Text style={{ color: c.muted, fontSize: 12, lineHeight: 17, marginTop: 6 }}>{details}</Text> : null}
+      </Pressable>
     );
   }
   const mine = message.authorType === "owner";

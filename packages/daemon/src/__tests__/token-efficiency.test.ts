@@ -369,7 +369,7 @@ describe("MCP payload size", () => {
       const compact = await t.rpc("tools.call", { name: "mcp_list_tools", arguments: { server: "noscrubs" } });
       const summaries = compact.output.servers.noscrubs;
       expect(summaries).toHaveLength(30);
-      expect(summaries[0]).toBe("records_get(resource*, id*, includes, page_size): Reads backend records of kind 0 by id or filter, with optional includes.");
+      expect(summaries[0]).toBe("records_get(resource*, id*, includes: [], page_size): Reads backend records of kind 0 by id or filter, with optional includes.");
       const size = JSON.stringify(compact.output).length;
       console.log(`mcp_list_tools (30 tools): legacy ${legacy} chars → compact ${size} chars`);
       expect(size).toBeLessThan(4000);
@@ -444,6 +444,12 @@ function okResultLegacy(output: unknown) {
 describe("compact MCP tool summaries", () => {
   test("required params come first with *, descriptions keep only the first sentence", () => {
     expect(compactToolParams({ type: "object", properties: { a: {}, b: {}, c: {} }, required: ["c"] })).toEqual(["c*", "a", "b"]);
+    // Names alone made agents send `filters` as an object: shapes they cannot guess are spelled out.
+    expect(compactToolParams({ type: "object", required: ["resource"], properties: {
+      resource: { type: "string" }, page: { type: "integer" }, scopes: { type: "array", items: { type: "string" } },
+      filters: { type: "array", items: { type: "object", required: ["field", "op"], properties: { field: { type: "string" }, op: { enum: ["eq", "in"] }, value: {} } } },
+      sort: { anyOf: [{ type: "object", properties: { dir: { enum: ["asc", "desc"] } } }, { type: "null" }] },
+    } })).toEqual(["resource*", "page", "scopes: []", "filters: [{field*, op*: eq|in, value}]", "sort: {dir: asc|desc}"]);
     expect(compactToolParams(undefined as unknown as Record<string, unknown>)).toEqual([]);
     expect(compactToolSummary({ name: "ping", inputSchema: { type: "object" } })).toBe("ping()");
     const long = compactToolSummary({ name: "x", description: "a".repeat(300), inputSchema: {} });

@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { MessageId, ThreadId, ThreadMessage } from "@helm/protocol";
-import { isT3CodeEvent, parseT3CodeEvent, T3CodeEventRow, ThreadMessages } from "../components/ThreadMessages";
+import { isHandoffResult, isT3CodeEvent, parseHandoffResult, parseT3CodeEvent, T3CodeEventRow, ThreadMessages } from "../components/ThreadMessages";
 import { useHelmStore, type HelmState } from "../store/useHelmStore";
 
 const threadId = "thr_01TESTTHREAD00000000000000" as ThreadId;
@@ -54,6 +54,17 @@ describe("T3 Code event row", () => {
     expect(parseT3CodeEvent("T3 Code thread t3-thr (t3code) settled: **unknown**.").summary).toBe("T3 Code failed");
     expect(parseT3CodeEvent("T3 Code thread t3-thr (t3code) settled: **cancelled**.").summary).toBe("T3 Code cancelled");
     expect(parseT3CodeEvent("T3 Code thread t3-thr (t3code) settled: **still running**.").summary).toBe("T3 Code timed out");
+  });
+
+  test("a background chat's report gets the same collapsed row, titled by the chat", () => {
+    const report = message(1, { authorId: "helm-handoff", authorName: "Background chat", content: 'Background chat "Read the \\"alert\\" code" (thr_01ABC) finished. The owner sees…\n\nRAW_REPORT_MARKER' });
+    expect(isHandoffResult(report)).toBe(true);
+    expect(isT3CodeEvent(report)).toBe(false);
+    expect(parseHandoffResult(report.content)).toEqual({ summary: 'Read the \\"alert\\" code finished', tone: "ok" });
+    expect(parseHandoffResult('Background chat "X" (thr_1) failed. …')).toEqual({ summary: "X failed", tone: "bad" });
+    const html = renderThread([report]);
+    expect(html).toContain('data-t3-code-event="collapsed"');
+    expect(html).not.toContain("RAW_REPORT_MARKER");
   });
 
   test("is collapsed by default: status + thread link, no details, no avatar", () => {

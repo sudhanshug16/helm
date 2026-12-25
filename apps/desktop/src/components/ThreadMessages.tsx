@@ -266,6 +266,18 @@ export function TabRefChip({ tabRef, className = "mb-1.5" }: { tabRef: MessageTa
 
 const actionButton = "inline-flex h-6 min-w-6 items-center justify-center gap-1 rounded-md px-1.5 text-2xs font-medium text-fg-3 transition-colors duration-100 hover:bg-hover hover:text-fg disabled:opacity-40";
 
+/** A background chat's report, filed for Helm by the daemon's `returnHandoff`; Helm then writes the owner's version. */
+export function isHandoffResult(message: Pick<ThreadMessage, "authorType" | "authorId">): boolean {
+  return message.authorType === "system" && message.authorId === "helm-handoff";
+}
+
+/** `Background chat "<title>" (<id>) finished.` → the same one-line row a T3 Code run gets. */
+export function parseHandoffResult(content: string): ParsedT3CodeEvent {
+  const [, title, state] = /^Background chat "(.*)" \(thr_\w+\) (finished|failed)\./.exec(content.trimStart()) ?? [];
+  const failed = state === "failed";
+  return { summary: `${title || "Background chat"} ${failed ? "failed" : "finished"}`, tone: failed ? "bad" : "ok" };
+}
+
 /** A T3 Code run notification posted by the daemon's `t3-mcp-watcher` (an internal system note, not a chat turn). */
 export function isT3CodeEvent(message: Pick<ThreadMessage, "authorType" | "authorId" | "authorName">): boolean {
   return message.authorType === "system" && (message.authorId === "t3-mcp-watcher" || message.authorName === "T3 Code");
@@ -298,13 +310,15 @@ export function T3CodeEventRow({ message, focused = false, defaultExpanded = fal
 }) {
   const [expanded, setExpanded] = useState(defaultExpanded);
   const { copied, copy } = useCopy();
-  const event = useMemo(() => parseT3CodeEvent(message.content), [message.content]);
+  const handoff = isHandoffResult(message);
+  const event = useMemo(() => handoff ? parseHandoffResult(message.content) : parseT3CodeEvent(message.content), [handoff, message.content]);
+  const what = handoff ? "report" : "T3 Code details";
   const openLink = (url: string) => void openInHelm(url).catch((error) => useHelmStore.getState().notify(errorText(error)));
   return <div id={message.id} data-message-role="system" data-t3-code-event={expanded ? "expanded" : "collapsed"}
     className={cx("flex min-w-0 max-w-full flex-col", focused && "-mx-3 rounded-lg bg-info-soft px-3 py-2")}>
     <div role="button" tabIndex={0} aria-expanded={expanded} onClick={() => setExpanded((value) => !value)}
       onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setExpanded((value) => !value); } }}
-      title={expanded ? "Hide T3 Code details" : "Show T3 Code details"}
+      title={expanded ? `Hide ${what}` : `Show ${what}`}
       className={cx("flex h-7 min-w-0 max-w-full cursor-pointer items-center gap-2 self-start rounded-lg border bg-field/40 px-2.5 py-1.5 text-left text-xs text-fg-2 transition-colors",
         "hover:border-line-2 hover:bg-hover hover:text-fg focus-visible:border-line-2", expanded ? "border-line-2" : "border-line")}>
       <Terminal size={11} strokeWidth={2} className={cx("shrink-0", t3ToneClass[event.tone])} />
@@ -406,7 +420,7 @@ export const MessageRow = memo(function MessageRow({ message, fallbackSlug, focu
   const toolCalls = !hideToolCalls && <ToolCallsGroup calls={message.toolCalls} compact />;
 
   // T3 Code run notifications: a compact event row, never a full chat turn.
-  if (isT3CodeEvent(message)) return <T3CodeEventRow message={message} focused={focused} />;
+  if (isT3CodeEvent(message) || isHandoffResult(message)) return <T3CodeEventRow message={message} focused={focused} />;
 
   if (owner) {
     // Owner turns: a soft right-aligned bubble; context rides along as small pills.

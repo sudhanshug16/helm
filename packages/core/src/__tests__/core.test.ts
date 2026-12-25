@@ -103,7 +103,9 @@ describe("tasks", () => {
   test("status moves are validated and leave structured breadcrumbs", () => {
     const core = new HelmCore();
     const t = core.createTask({ title: "Move me" });
-    expect(() => core.moveTaskStatus(t.id, "shipped")).toThrow(/invalid status transition/);
+    const old = core.createTask({ title: "Old" });
+    core.moveTaskStatus(old.id, "archived");
+    expect(() => core.moveTaskStatus(old.id, "shipped")).toThrow("invalid status transition archived → shipped. From archived a task can move to: backlog");
     core.moveTaskStatus(t.id, "working", "builder", "picked up");
     core.updateTask(t.id, { status: "ready", priority: "urgent" }, "builder");
     const shipped = core.moveTaskStatus(t.id, "shipped", "owner").task;

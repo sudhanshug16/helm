@@ -5,12 +5,13 @@ import { cleanupDirs, startDaemon, until } from "./helpers";
 
 afterAll(cleanupDirs);
 
-test("one project handoff uses a separate runtime turn and returns only its answer to Main", async () => {
+test("one project handoff uses a separate runtime turn, returns only its answer to Main, and wakes Main once", async () => {
   const t = await startDaemon({ script: (req, i) => {
     if (req.system.includes("Complete the supplied brief")) return { text: "Three replies drafted." };
     if (!i) return { toolCalls: [{ name: "helm_handoff", input: {
       title: "Draft replies", brief: "Draft outreach for Austin", project: "outreach", effort: "medium",
     } }] };
+    if (JSON.stringify(req.messages).includes("Three replies drafted.")) return { text: "Your three replies are ready." };
     return { text: "Started outreach." };
   } });
   try {
@@ -28,7 +29,8 @@ test("one project handoff uses a separate runtime turn and returns only its answ
     expect(worker.config.effort).toBe("medium");
     expect(JSON.stringify(worker.messages)).not.toContain("Private parent context");
     expect(core.listRuns({ threadId: child!.id }).items[0]?.status).toBe("completed");
-    expect(core.listRuns({ threadId: parent.threadId }).items).toHaveLength(1);
+    await until(() => core.listThreadMessages(parent.threadId).items.some(m => m.content === "Your three replies are ready."));
+    expect(core.listRuns({ threadId: parent.threadId }).items).toHaveLength(2);
     expect(core.getThread(parent.threadId)?.handoff).toBeUndefined();
     const role = core.getRole(DEFAULT_MAIN_AGENT_ID)!;
     const browser = { ...child!, handoff: { ...child!.handoff!, skill: "browser" as const } };

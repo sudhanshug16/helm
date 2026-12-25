@@ -577,12 +577,17 @@ export class HelmDaemon {
       maxTurns: this.config.maxAgentTurns,
       resolveAttachment: (attachment) => this.attachments.resolve(attachment),
       promptAugment: (role, thread) => this.t3Code.promptSection(role, thread),
+      clis: () => ({ missing: this.cli.missingKnown() }),
       hubWebhookUrl: () => (this.hubClient.isConnected ? this.hubClient.webhookUrlTemplate() : undefined),
       connectorSummary: () => {
         const slack = this.slack.configured;
         const slackState = slack.socketMode ? `${this.slack.connectionStatus}${slack.canPost ? "" : ", no bot token"}`
           : slack.canPost || slack.events ? "configured" : "not configured";
-        return `Connectors: slack (${slackState}), github (${this.github.configured ? "configured" : "not configured"}). Check helm_connector_list only if this looks stale.`;
+        const owner = this.slack.ownerUserId;
+        return [
+          `Connectors: slack (${slackState}), github (${this.github.configured ? "configured" : "not configured"}). Check helm_connector_list only if this looks stale.`,
+          owner && `On Slack the owner is <@${owner}> and you are @helm. Any other <@U…> mention is addressed to someone else.`,
+        ].filter(Boolean).join("\n");
       },
       mcpInventory: (role) => {
         const inventory = mcpServerInventory(this.mcpClients.list(), (serverId) => this.mcpOAuth.status(serverId), role, (serverId) => this.mcpClients.cachedTools(serverId)?.map((x) => x.name));
@@ -1183,8 +1188,9 @@ export class HelmDaemon {
   /** Out-of-the-box setup on a pod with no agents: the canonical Helm agent + catch-all rule (see `HelmCore.ensureDefaultMainAgent`). */
   private async seedMainAgent(): Promise<void> {
     if (this.opts.seedMainAgent === false || this.env.HELM_SEED_MAIN_AGENT === "0") return;
-    if (!this.core.needsDefaultMainAgent()) return;
     try {
+      if (this.core.refreshShippedInstructions()) this.logger.info("updated Helm's instructions to the current shipped text");
+      if (!this.core.needsDefaultMainAgent()) return;
       const modelConfig = this.opts.mainAgentModel
         ?? chooseMainAgentModel(await discoverAcpAgents({ env: this.env, probeVersions: false }), this.env);
       const seeded = this.core.ensureDefaultMainAgent({ modelConfig });

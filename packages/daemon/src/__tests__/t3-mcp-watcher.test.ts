@@ -652,6 +652,32 @@ describe("T3 Code MCP delegation", () => {
     expect(core.tasks.get(task.id)?.pr).toBeUndefined();
   });
 
+  test("a chat that messages another task's T3 thread keeps its own task's PR; the wake note names the thread id", async () => {
+    t = await startDaemon();
+    const { core, tools, t3McpWatcher, mcpClients } = t.daemon;
+    await t.rpc("mcp.servers.register", { id: "t3code", name: "T3 Code", transport: "http", url: "https://t3.test/mcp" });
+    (mcpClients as unknown as { callTool: (s: string, tool: string) => Promise<McpCallResult> }).callTool = async (_s, tool) => {
+      if (tool === "t3_thread_send") return text({ threadId: "mcp:other", runId: "run-2", link: "https://t3.test/threads/env-1/mcp%3Aother", status: "running" });
+      if (tool === "t3_thread_wait") return text({ status: "completed" });
+      return text({
+        thread: { status: "completed", activeRunId: null, pullRequests: [{ repository: "acme/web", number: 5301, url: "https://github.com/acme/web/pull/5301", state: "open" }] },
+        items: [{ type: "assistant_message", text: "Rebased #5301." }],
+      });
+    };
+    const role = core.getRole(core.getDefaultRoleId()!)!;
+    const task = core.createTask({ title: "Staff access" });
+    const thread = core.threads.ensureTaskThread(task.id);
+    const ctx: ToolContext = { requester: { type: "agent", id: role.id, name: "Helm" }, roleId: role.id, threadId: thread.id };
+    await tools.invoke("helm_task_update", { task: task.id, patch: { pr: { repo: "acme/web", number: 5307 } } }, ctx);
+
+    await tools.invoke("mcp_call", { server: "t3code", tool: "t3_thread_send", arguments: { threadId: "mcp:other", message: "rebase" } }, ctx);
+    const watch = t3McpWatcher.list()[0]!;
+    await until(() => t3McpWatcher.get(watch.id)!.status === "completed");
+    const note = await until(() => core.threads.transcript(thread.id).find((m) => m.authorId === "t3-mcp-watcher"));
+    expect(core.tasks.get(task.id)?.pr?.number).toBe(5307);
+    expect(note.content).toContain("threadId for T3 tools: mcp:other");
+  });
+
   test("mcp_call t3_thread_read never links a T3 thread; it only refreshes one this chat already started", async () => {
     t = await startDaemon();
     const { core, tools, t3McpWatcher, mcpClients } = t.daemon;

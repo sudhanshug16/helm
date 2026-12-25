@@ -122,6 +122,20 @@ export class CliRunner {
     return out.sort((a, b) => a.name.localeCompare(b.name));
   }
 
+  private missing?: { at: number; names: string[] };
+
+  /**
+   * Well-known CLIs that are neither on PATH nor registered. Cached for a minute: it stats every PATH entry
+   * and runs on every prompt. Says nothing about other tools (`sentry`, `rg`, …), which may well exist.
+   */
+  missingKnown(): string[] {
+    if (!this.missing || Date.now() - this.missing.at > 60_000) {
+      const have = new Set(this.discover().map((c) => c.name));
+      this.missing = { at: Date.now(), names: Object.keys(KNOWN_CLIS).filter((name) => !have.has(name)) };
+    }
+    return this.missing.names;
+  }
+
   resolve(name: string): CliInfo | undefined {
     const c = this.custom.get(name);
     if (c) {
@@ -135,7 +149,11 @@ export class CliRunner {
 
   async run(input: { cli: string; args?: string[]; cwd?: string; stdin?: string; timeoutMs?: number }): Promise<CliRunResult> {
     const info = this.resolve(input.cli);
-    if (!info) throw new Error(`CLI ${input.cli} is not discovered or registered`);
+    if (!info && which(input.cli)) throw new Error(`CLI ${input.cli} is on this pod but not registered with Helm: run it in your shell instead, or ask the owner to register it.`);
+    if (!info) {
+      const installed = this.discover().map((c) => c.name).join(", ") || "none";
+      throw new Error(`CLI ${input.cli} is not installed on this pod, so it is not in the shell either. Installed: ${installed}. Use a registered MCP server instead, or tell the owner what is missing.`);
+    }
     const args = input.args ?? [];
     const started = performance.now();
     const proc = Bun.spawn([info.path, ...args], {

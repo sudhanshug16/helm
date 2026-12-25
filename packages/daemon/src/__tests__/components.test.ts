@@ -273,7 +273,7 @@ describe("MCP client + CLI discovery", () => {
     const r = await cli.run({ cli: "bun", args: ["--version"] });
     expect(r.exitCode).toBe(0);
     expect(r.stdout.trim()).toMatch(/^\d+\.\d+/);
-    await expect(cli.run({ cli: "definitely-not-a-cli" })).rejects.toThrow("not discovered");
+    await expect(cli.run({ cli: "definitely-not-a-cli" })).rejects.toThrow("not installed on this pod");
     expect(cliPolicyName("gh", ["pr", "merge", "12", "--squash"])).toBe("shell.gh.pr.merge");
     expect(cliPolicyName("git", ["commit", "-m", "x y"])).toBe("shell.git.commit");
     expect(cliPolicyName("kubectl", ["get", "pods"])).toBe("shell.kubectl.get.pods");

@@ -364,6 +364,41 @@ describe.skipIf(!executable)("PlaywrightDesktopDriver on real Chromium", () => {
     expect(dbg.isAttached()).toBe(true);
   });
 
+  describe("refs taken before an idle detach", () => {
+    const ROWS = `<ul id="rows"><li>Ada <button onclick="this.closest('li').remove()">Delete</button></li><li>Bob <button onclick="this.closest('li').remove()">Delete</button></li></ul>`;
+    const idle = async () => {
+      for (let i = 0; i < 300 && (driver.connected || dbg.isAttached()); i++) await new Promise((r) => setTimeout(r, 20));
+      expect(driver.connected).toBe(false);
+    };
+    beforeEach(async () => {
+      await driver.dispose();
+      driver = new PlaywrightDesktopDriver({ relayOptions: { chromeVersion: "140.0.0.0" }, idleDisconnectMs: 1_000 });
+      driver.addTab({ tabId: 1, debugger: dbg, url: () => `${origin}/`, title: () => "Driver page" });
+    });
+
+    test("still work on an unchanged page, twice in a row, and after a field was filled", async () => {
+      const before = await snap();
+      await idle();
+      await run({ kind: "type", ref: refOf(before, /textbox "Keys"/), text: "typed", submit: false });
+      await idle();
+      await run({ kind: "select", ref: refOf(before, /combobox "Status"/), value: "Cancelled" });
+      expect(await js<string>("document.querySelector('#keys').value")).toBe("typed");
+      expect(await js<string>("document.body.dataset.changed")).toBe("c");
+    });
+
+    test("are refused, never guessed, when look-alike elements moved", async () => {
+      await js(`document.body.insertAdjacentHTML('afterbegin', ${JSON.stringify(ROWS)})`);
+      const before = await snap();
+      const first = refOf(before, /button "Delete"/);
+      await js("document.querySelector('#rows').prepend(document.querySelector('#rows').lastElementChild)");
+      await idle();
+      await expectRejection(run({ kind: "click", ref: first }), "Unknown ref");
+      const after = await snap();
+      expect(after).toContain("Ada");
+      expect(after).toContain("Bob");
+    });
+  });
+
   test("idleDisconnectMs: 0 keeps the connection", async () => {
     await driver.dispose();
     driver = new PlaywrightDesktopDriver({ relayOptions: { chromeVersion: "140.0.0.0" }, idleDisconnectMs: 0 });

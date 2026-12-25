@@ -288,7 +288,8 @@ describe("ClaudeCliRunner", () => {
     const res = await h.runner.runTurn(input);
 
     expect(res.stopReason).toBe("end_turn");
-    expect(res.text).toBe("Let me check.\n\nAll clean.");
+    // Progress before the last tool call is streamed live, then dropped: the reply is the answer.
+    expect(res.text).toBe("All clean.");
     const deltas = h.events.filter((e) => e.type === "message.delta").map((e: any) => e.delta);
     expect(deltas.join("")).toBe("Let me check.\n\nAll clean.");
     expect(deltas).not.toContain("SUBAGENT");
@@ -474,7 +475,7 @@ describe("ClaudeCliRunner", () => {
     (h.runner as any).sessions.get("thr_1").claudeSessionId = "gone";
     h.say("again");
     const res = await h.runner.runTurn(h.turn());
-    expect(res.text).toBe("Let me check.\n\nAll clean.");
+    expect(res.text).toBe("All clean.");
     const c = calls();
     expect(c).toHaveLength(3);
     expect(argOf(c[1]!, "--resume")).toBe("gone");

@@ -1,5 +1,6 @@
 import {
   canTransitionTask,
+  TASK_STATUS_TRANSITIONS,
   formatTaskKey,
   newId,
   parseTaskKey,
@@ -552,7 +553,7 @@ export class TaskRepository {
       const before = this.require(id);
       if (before.status === to) return { task: before, archivedThreadIds: [] };
       if (!canTransitionTask(before.status, to) && !(routing && (to === "backlog" || to === "working"))) {
-        throw badRequest(`invalid status transition ${before.status} → ${to}`, { from: before.status, to });
+        throw badRequest(`invalid status transition ${before.status} → ${to}. From ${before.status} a task can move to: ${TASK_STATUS_TRANSITIONS[before.status].join(", ")}`, { from: before.status, to });
       }
       const now = nowOf(this.ctx);
       this.ctx.oplog.commit("tasks", before.id, "patch", {

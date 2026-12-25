@@ -578,7 +578,10 @@ export class ClaudeCliRunner {
         session.lastMessageId = nextCursor(session.lastMessageId, lastSeen, { completed: true, producedOutput: true });
         session.interrupted = false;
       }
-      const text = (turn.streamed ? turn.text : turn.assistantText || turn.text).trim() || res.text.trim();
+      // `result` is the text after the last tool call. Everything before it was progress ("Let me check…"),
+      // already streamed live; keeping it would bury the answer.
+      const all = (turn.streamed ? turn.text : turn.assistantText || turn.text).trim();
+      const text = (toolCalls.length && res.text.trim()) || all || res.text.trim();
       return { text, messageId, toolCalls, stopReason: mapStopReason(res.subtype, res.stopReason) };
     } finally {
       turn.abort.abort();
@@ -806,6 +809,7 @@ export function helmSystemPrompt(system: string): string {
     "## Helm tools",
     "Helm's tools (tasks, threads, agents, memory, decisions, browser pod, MCP servers, CLIs, Android) are available through the `helm` MCP server attached to this session (tools named `mcp__helm__*`). Use them for anything that touches the owner's workspace.",
     "Every Helm tool call is checked by the owner's Helm policy; denied actions must not be retried or routed around.",
+    "Only the text after your last tool call is kept as your reply. Finish every tool call first, task updates included, then write the complete answer once.",
     "</helm-context>",
   ].join("\n");
 }

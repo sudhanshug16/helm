@@ -42,7 +42,7 @@ import { cliPolicyName, type CliRunner } from "../tools/cli-runner";
 import type { McpCallResult, McpClientManager } from "../tools/mcp-client";
 import { T3_IDLE_STATUSES, t3ActiveRun, t3LaunchInfo, t3McpPayload, t3ObservedOutcome, t3ThreadMetadata, type T3McpWatcher } from "../integrations/t3-mcp-watcher";
 import { mcpAccessDeniedMessage, roleAllowsMcpServer } from "./mcp-access";
-import { compactMcpCallResult, compactToolSummary, promptToolNames } from "./mcp-compact";
+import { compactMcpCallResult, compactToolParams, compactToolSummary, promptToolNames } from "./mcp-compact";
 import type { HelmTool, ToolContext, ToolRegistry } from "./tool-registry";
 
 export interface ToolServices {
@@ -71,6 +71,28 @@ export interface ToolServices {
 
 const T3_WATCHED_TOOLS = new Set(["t3_thread_launch", "t3_thread_send"]);
 const T3_AUTO_WATCH_NOTE = "Helm is watching this T3 Code run in the background and will wake this thread with the final result. Share the thread link and end your turn; do not poll t3_thread_wait.";
+/** Some harnesses send the object as a JSON string, or null when there is nothing to pass. */
+const McpArguments = z.preprocess((v) => {
+  if (v === null || v === undefined || v === "") return {};
+  if (typeof v !== "string") return v;
+  try {
+    return JSON.parse(v);
+  } catch {
+    return v;
+  }
+}, z.record(z.string(), z.unknown()));
+
+/** `Usage: tool(param*: type, …)` for a failed `mcp_call`, or the server's tool names when the tool does not exist. */
+async function toolUsage(mcp: ToolServices["mcp"], server: string, tool: string): Promise<string | undefined> {
+  try {
+    const tools = mcp.cachedTools(server) ?? await mcp.discoverTools(server);
+    const found = tools.find((t) => t.name === tool);
+    return found ? `Usage: ${tool}(${compactToolParams(found.inputSchema).join(", ")})` : `No tool "${tool}" on ${server}. Tools: ${promptToolNames(tools.map((t) => t.name), 60)}`;
+  } catch {
+    return undefined;
+  }
+}
+
 const optStr = (v: unknown): string | undefined => typeof v === "string" && v.trim() ? v.trim() : undefined;
 
 /**
@@ -528,7 +550,9 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
     name: "helm_task_move",
     title: "Move task status",
     description:
-      "Move a task to a new status (validated transitions). Shipping or archiving auto-archives linked side chats; pass `result` to post the outcome to the task board.",
+      "Move a task straight to the status it is really in; no intermediate steps. needs_decision = the owner must choose something (this is what puts it in front of them, from any active status, including a PR waiting for their call). " +
+      "shipped = finished and in effect: for code, merged with the main branch's checks green after the merge, not merely merged. Until then leave it in_review. " +
+      "Shipping or archiving auto-archives linked side chats; pass `result` to post the outcome to the task board.",
     input: z.object({ task: TaskRef, status: TaskStatus, note: z.string().optional(), result: z.string().optional() }),
     policyName: "helm.task.move",
     riskClass: "low_write",
@@ -742,8 +766,9 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
     name: "memory_remember",
     title: "Remember",
     description:
-      'Save something to memory right away. Use ONLY when the user explicitly asks you to remember something ("remember this", "remember that I prefer X"); ' +
-      "everything else is captured in the background. Pass `matterId` (from your context or memory_search) to add to an existing Matter instead of creating a new one.",
+      'Save something to memory right away. Use ONLY when the user explicitly asks you to remember a fact ("remember this", "note that the Austin lease ends in May"); ' +
+      "everything else is captured in the background. A fact goes here; how the owner wants things done ('remember that I prefer X', 'never do Y') goes to helm_habit_save, because only habits are in every later chat. " +
+      "Pass `matterId` (from your context or memory_search) to add to an existing Matter instead of creating a new one.",
     input: z.object({
       text: z.string().trim().min(1).max(4000).describe("What to remember, in the user's words where possible"),
       title: z.string().trim().min(1).max(120).optional().describe("Concise title for a new Matter (or a new title for matterId)"),
@@ -798,7 +823,7 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
     description:
       "Create a habit, or update one by id: a plain-English standing preference added to every Helm agent's context " +
       '(e.g. "Always open PRs without merging and include test output", "Ask me in chat before posting to #general on Slack"). ' +
-      'Use when the owner states how they like things done ("always…", "never…", "check with me before…") or asks you to add / change a habit.',
+      'Use when the owner states how they like things done ("always…", "never…", "I prefer…", "check with me before…"), including when they say "remember", or asks you to add / change a habit.',
     input: z.object({
       id: HabitId.optional().describe("Existing habit to update (from helm_habit_list); omit to create a new habit"),
       text: z.string().trim().min(1).max(1000).describe("The habit in plain English, ideally in the owner's words"),
@@ -1006,7 +1031,7 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
     name: "mcp_list_tools",
     title: "List MCP tools",
     description:
-      "List enabled MCP servers and the tools they expose. Returns one compact line per tool by default (\"name(param*, optional): summary\", * = required); pass tool: \"<name>\" for a single tool's full JSON schema (full: true for every schema). Servers you may not call are listed with error \"not_allowed_for_agent\" (an agent setting the owner changes in Edit Agent → MCP servers — not a sign-in problem).",
+      "List enabled MCP servers and the tools they expose. Returns one compact line per tool by default (\"name(param*, optional): summary\"; * = required, `: […]` / `: {…}` = a list / object of that shape, a|b = allowed values); pass tool: \"<name>\" for a single tool's full JSON schema (full: true for every schema). Servers you may not call are listed with error \"not_allowed_for_agent\" (an agent setting the owner changes in Edit Agent → MCP servers — not a sign-in problem).",
     input: z.object({
       server: z.string().optional(),
       tool: z.string().optional().describe("Return full inputSchema for this tool (exact name, else substring match)"),
@@ -1052,7 +1077,7 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
     name: "mcp_call",
     title: "Call MCP tool",
     description: "Invoke a tool on a registered MCP server (policy-gated as mcp.<server>.<tool>; the server must be in this agent's allowedMcpServers). Returns { result } (the tool's structured/JSON output) or { text }, plus isError / _meta when set.",
-    input: z.object({ server: z.string().min(1), tool: z.string().min(1), arguments: z.record(z.string(), z.unknown()).default({}) }),
+    input: z.object({ server: z.string().min(1), tool: z.string().min(1), arguments: McpArguments.describe("Object with the tool's own parameters") }),
     policyName: (i) => `mcp.${i.server}.${i.tool}`,
     policyProbe: "mcp.x.y",
     target: (i) => i.server,
@@ -1072,9 +1097,16 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
           // Diagnosis is best-effort; surface the original failure.
         }
         if (hint) throw new Error(hint, { cause: error });
+        // Only a server that answered can explain itself; an outage keeps its own message.
+        const usage = /MCP tools\/call failed/.test((error as Error).message) ? await toolUsage(s.mcp, i.server, i.tool) : undefined;
+        if (usage) throw new Error(`${(error as Error).message}\n${usage}`, { cause: error });
         throw error;
       }
       const out = compactMcpCallResult(raw);
+      if (raw.isError && /schema|argument|parameter|property|required|unknown (?:tool|or hidden field)|invalid_input/i.test(JSON.stringify(out).slice(0, 2_000))) {
+        const usage = await toolUsage(s.mcp, i.server, i.tool);
+        if (usage) out.usage = usage;
+      }
       try {
         const helmAutoWatch = autoWatchT3(s, i.server, i.tool, i.arguments, raw, ctx);
         if (helmAutoWatch) out.helmAutoWatch = helmAutoWatch;
@@ -1101,7 +1133,7 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
     name: "cli_run",
     title: "Run CLI",
     description:
-      "Run a discovered CLI with an argv array (no shell). Policy-gated as shell.<cli>.<subcommand>.<verb>, e.g. `gh pr view 12` → shell.gh.pr.view.",
+      "Run a CLI installed on this pod with an argv array (no shell). Your context lists the well-known CLIs this pod does not have. Policy-gated as shell.<cli>.<subcommand>.<verb>, e.g. `git status` → shell.git.status.",
     input: z.object({
       cli: z.string().min(1),
       args: z.array(z.string()).default([]),
