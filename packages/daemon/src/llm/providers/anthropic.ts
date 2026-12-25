@@ -47,6 +47,27 @@ function toWire(messages: LlmMessage[]): Raw[] {
   }));
 }
 
+const CACHE = { cache_control: { type: "ephemeral" } } as const;
+
+/** A block that may carry `cache_control`: thinking and replayed opaque blocks may not, nor may empty ones. */
+const cacheable = (b: Raw): boolean => b.type === "image" || (b.type === "text" && !!b.text) || (b.type === "tool_result" && !!b.content);
+
+/**
+ * Cache the conversation at the end of the last two user messages, so each step of a tool loop pays full
+ * price only for what it appended. The newest marker writes the entry the next step reads. The one before it
+ * sits exactly where the previous step wrote, so a step that adds more blocks than the 20-block lookback
+ * still hits. With tools and system that makes 4 breakpoints, the most a request may have.
+ */
+function cacheConversation(messages: Raw[]): Raw[] {
+  const marked = new Set(messages.flatMap((m, i) => (m.role === "user" ? [i] : [])).slice(-2));
+  return messages.map((m, i) => {
+    if (!marked.has(i)) return m;
+    const content = m.content as Raw[];
+    const at = content.findLastIndex(cacheable);
+    return at < 0 ? m : { ...m, content: content.with(at, { ...content[at], ...CACHE }) };
+  });
+}
+
 const STOP: Record<string, LlmStopReason> = {
   end_turn: "end_turn",
   tool_use: "tool_use",
@@ -57,8 +78,8 @@ const STOP: Record<string, LlmStopReason> = {
 };
 
 /**
- * Anthropic Messages API over streaming SSE with prompt caching (system +
- * tool definitions cached), adaptive thinking + `output_config.effort`, eager
+ * Anthropic Messages API over streaming SSE with prompt caching (tool
+ * definitions, system and conversation), adaptive thinking + `output_config.effort`, eager
  * tool-input streaming, and opt-in server-side refusal fallbacks. Thinking and
  * other non-text blocks are replayed verbatim on the next turn.
  */
@@ -76,14 +97,16 @@ export class AnthropicProvider implements LlmProvider {
       description: t.description,
       input_schema: t.inputSchema,
       eager_input_streaming: true,
-      ...(i === req.tools.length - 1 ? { cache_control: { type: "ephemeral" } } : {}),
+      ...(i === req.tools.length - 1 ? CACHE : {}),
     }));
+    const messages = toWire(req.messages);
     const body: Raw = {
       model: cfg.model,
       max_tokens: cfg.maxTokens ?? 64_000,
       stream: true,
-      system: [{ type: "text", text: req.system, cache_control: { type: "ephemeral" } }],
-      messages: toWire(req.messages),
+      system: [{ type: "text", text: req.system, ...CACHE }],
+      // Without tools the request is a one-shot (chat title, memory writer): nothing reads it again, so a cache write only adds 25%.
+      messages: tools.length ? cacheConversation(messages) : messages,
       ...(tools.length ? { tools } : {}),
     };
     // `effort: "none"` = thinking disabled: send neither `thinking` nor `output_config`.
@@ -155,11 +178,12 @@ export class AnthropicProvider implements LlmProvider {
         case "message_delta": {
           const delta = data.delta as Raw;
           if (typeof delta.stop_reason === "string") stop = STOP[delta.stop_reason] ?? "other";
+          // Cumulative totals; `null` means not reported here and must not erase what `message_start` said.
           const u = (data.usage ?? {}) as Raw;
-          if (u.output_tokens !== undefined) usage.outputTokens = Number(u.output_tokens);
-          if (u.input_tokens !== undefined) usage.inputTokens = Number(u.input_tokens);
-          if (u.cache_read_input_tokens !== undefined) usage.cacheReadTokens = Number(u.cache_read_input_tokens);
-          if (u.cache_creation_input_tokens !== undefined) usage.cacheWriteTokens = Number(u.cache_creation_input_tokens);
+          if (u.output_tokens != null) usage.outputTokens = Number(u.output_tokens);
+          if (u.input_tokens != null) usage.inputTokens = Number(u.input_tokens);
+          if (u.cache_read_input_tokens != null) usage.cacheReadTokens = Number(u.cache_read_input_tokens);
+          if (u.cache_creation_input_tokens != null) usage.cacheWriteTokens = Number(u.cache_creation_input_tokens);
           break;
         }
         case "error": {
