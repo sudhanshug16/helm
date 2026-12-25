@@ -325,6 +325,7 @@ export class HelmDaemon {
       store: this.automationStore,
       core: this.core,
       mcp: this.mcpClients,
+      podName: this.config.podName,
       logger: this.logger,
       notify: (n) => this.emitAutomationEvent("automation.notify", n.title, { ...n }, `automation.notify:${n.runId}:${n.title}`),
       emit: (topic, payload, src) => this.emitAutomationEvent(`automation.${topic}`, `${src.automationId}: ${topic}`, { ...payload, automationId: src.automationId, runId: src.runId }),
@@ -349,7 +350,7 @@ export class HelmDaemon {
     });
     this.automationCron = new AutomationCronRunner({
       list: () => this.automationStore.list(),
-      run: (source, scheduledFor) => this.automationRunner.runSource(source, {
+      run: (source, scheduledFor) => this.automationRunner.runScheduled(source, {
         trigger: { kind: "cron", eventId: `cron:${source.manifest.id}@${scheduledFor}`, event: { scheduledFor } },
       }),
       logger: this.logger,
