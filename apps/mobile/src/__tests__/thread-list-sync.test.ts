@@ -82,9 +82,10 @@ async function phone(seed: number, counts: { active: number; archived: number })
     }
     return response;
   }) as typeof fetch;
-  globalThis.WebSocket = function (url: string, _protocols: undefined, options: object) {
+  // The daemon shares this process and reads `WebSocket.OPEN`, so the stub keeps the constants.
+  globalThis.WebSocket = Object.assign(function (url: string, _protocols: undefined, options: object) {
     return new (real.WebSocket as unknown as new (url: string, options: object) => WebSocket)(url, options);
-  } as unknown as typeof WebSocket;
+  }, { CONNECTING: 0, OPEN: 1, CLOSING: 2, CLOSED: 3 }) as unknown as typeof WebSocket;
 
   const pod = new PodClient();
   const store = new HelmStreamStore(pod, 4);
