@@ -78,8 +78,21 @@ describe("nav-shortcuts pure helpers", () => {
     map = assignNavShortcut(map, navShortcutKeyForSection("board"), undefined, true);
     expect(map).toEqual({});
 
-    writeNavShortcuts({ "app:app_slack": "Alt+S", "section:board": "Alt+B" });
-    expect(readNavShortcuts()).toEqual({ "app:app_slack": "Alt+S", "section:board": "Alt+B" });
+    const bag = new Map<string, string>();
+    const storage = {
+      getItem: (key: string) => bag.get(key) ?? null,
+      setItem: (key: string, value: string) => { bag.set(key, value); },
+      removeItem: (key: string) => { bag.delete(key); },
+    };
+    const previous = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+    Object.defineProperty(globalThis, "localStorage", { configurable: true, value: storage });
+    try {
+      writeNavShortcuts({ "app:app_slack": "Alt+S", "section:board": "Alt+B" });
+      expect(readNavShortcuts()).toEqual({ "app:app_slack": "Alt+S", "section:board": "Alt+B" });
+    } finally {
+      if (previous) Object.defineProperty(globalThis, "localStorage", previous);
+      else delete (globalThis as { localStorage?: unknown }).localStorage;
+    }
   });
 
   test("findNavShortcutTarget matches macOS Option+<key> via physical event.code even when event.key is a dead/symbol char", () => {
