@@ -2,6 +2,7 @@ import { useState } from "react";
 import { Linking, Pressable, Text, View } from "react-native";
 import { sanitizeMeshTabUrl, type DeviceTabSnapshot, type PodTabsSnapshot, type WebApp } from "@helm/protocol";
 import { Chip, EmptyState, SectionHeader, useUi } from "./ui";
+import { usePolled } from "../lib/helm";
 import { useThemeColors } from "../lib/theme";
 
 /** Tabs shown per pod before "Show all". */
@@ -78,6 +79,7 @@ export function SitesAndTabs({ selfPodId, pods, apps, onOpen }: {
 }) {
   const s = useUi();
   const c = useThemeColors();
+  usePolled(() => (pods ?? []).map((pod) => ago(pod.updatedAt)).join());
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const appsById = new Map((apps ?? []).map((app) => [app.id, app]));
   const devices = (pods ?? [])

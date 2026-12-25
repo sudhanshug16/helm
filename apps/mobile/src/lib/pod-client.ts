@@ -34,7 +34,8 @@ export interface PodSnapshot {
   state: PodState;
   revision: number;
   url: string;
-  health?: RpcOutput<"system.health">;
+  /** Without the uptime, which differs in every reply: see `getUptimeMinutes`. */
+  health?: Omit<RpcOutput<"system.health">, "uptimeSec">;
   streaming: boolean;
   error?: string;
 }
@@ -193,6 +194,7 @@ export class PodClient {
   private session = new AbortController();
   private enabled = false;
   private healthPending = false;
+  private uptimeSec = 0;
   private nextId = 0;
   private cache = new Map<string, unknown>();
   private listeners = new Set<() => void>();
@@ -213,10 +215,13 @@ export class PodClient {
   private streamId?: string;
 
   getSnapshot = () => this.snapshot;
+  /** How long the pod had been up at the last health check. */
+  getUptimeMinutes = () => Math.floor(this.uptimeSec / 60);
   getQueued = () => this.queue;
   getSettings = () => this.settings;
   getPods = () => this.pods;
   getAutoFailover = () => this.autoFailover;
+  /** Runs after every health check too, even when that left the snapshot as it was. */
   subscribe = (listener: () => void) => {
     this.listeners.add(listener);
     return () => { this.listeners.delete(listener); };
@@ -235,7 +240,9 @@ export class PodClient {
   };
 
   private update(snapshot: Partial<PodSnapshot>) {
-    this.snapshot = { ...this.snapshot, ...snapshot };
+    const next = { ...this.snapshot, ...snapshot };
+    // Every screen reads the snapshot: keep the object when nothing in it changed, so they do not re-render.
+    if (JSON.stringify(next) !== JSON.stringify(this.snapshot)) this.snapshot = next;
     this.listeners.forEach((listener) => listener());
   }
 
@@ -584,10 +591,11 @@ export class PodClient {
     const session = this.session.signal;
     this.healthPending = true;
     try {
-      const health = await this.rpc("system.health", {});
+      const { uptimeSec, ...health } = await this.rpc("system.health", {});
       if (!health.ok || health.protocolVersion !== PROTOCOL_VERSION) throw new Error("Pod protocol version differs from this app");
       if (session.aborted) return;
       const recovered = this.snapshot.state !== "online";
+      this.uptimeSec = uptimeSec;
       this.update({ state: "online", health, error: undefined });
       this.connectStream();
       if (recovered || this.queue.some((entry) => entry.state === "queued")) void this.flushQueue();

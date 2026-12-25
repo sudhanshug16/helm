@@ -15,7 +15,7 @@ import {
 } from "../src/components/ui";
 import { copyText } from "../src/lib/clipboard";
 import type { DictationMode } from "../src/lib/dictation";
-import { errorText, useDictation, useHelm } from "../src/lib/helm";
+import { errorText, useDictation, useHelm, useToday } from "../src/lib/helm";
 import { useThemeColors } from "../src/lib/theme";
 
 const PROVIDERS: readonly DictationProvider[] = ["auto", "sarvam", "groq", "openai", "gemini", "local-http", "local-cli"];
@@ -111,6 +111,7 @@ export default function VoiceScreen() {
   const s = useUi();
   const c = useThemeColors();
   const { android, bridge, connection, pod } = useHelm();
+  useToday();
   const dictation = useDictation();
   const { controller, config, status, history } = dictation;
   const capabilities = android.capabilities;

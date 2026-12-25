@@ -92,6 +92,7 @@ import { EventHub, matchesTopics, type EventFrame } from "./stream/event-hub";
 import { McpClientManager } from "./tools/mcp-client";
 import { MCP_OAUTH_CALLBACK_PATH, McpOAuthManager } from "./tools/mcp-oauth";
 import { CliRunner } from "./tools/cli-runner";
+import { compressReply } from "./util/compress-reply";
 import { createLogger, errorMessage, type Logger } from "./util/log";
 import { createDaemonDiagLog, runtimeLabel, teeDiagLogger } from "./util/diag-log";
 import { redactDiagText, type PodDiagnosticsBundle, type RotatingDiagLog } from "@helm/protocol";
@@ -1912,7 +1913,7 @@ export class HelmDaemon {
         return signedJson(c, { accepted: false, error: errorMessage(error) }, 409);
       }
     });
-    app.get("/api/mesh/ops", (c) => {
+    app.get("/api/mesh/ops", async (c) => {
       if (!authenticateMesh(c.req.raw, cfg)) return unauthorized(c);
       let cursor: Record<string, number> = {};
       const raw = c.req.query("cursors") ?? c.req.query("cursor");
@@ -1925,7 +1926,7 @@ export class HelmDaemon {
       }
       // `remaining` / `totalAvailable` in the reply let pullers page and show progress.
       const limit = Math.max(1, Math.min(Number(c.req.query("limit") ?? 2000) || 2000, 10_000));
-      return signedJson(c, this.mesh.exportOps(cursor, limit));
+      return compressReply(c.req.raw, signedJson(c, this.mesh.exportOps(cursor, limit)));
     });
     app.post("/api/mesh/ops", async (c) => {
       const r = await meshBody(c);

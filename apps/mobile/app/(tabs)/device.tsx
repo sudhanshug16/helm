@@ -6,7 +6,7 @@ import {
   Banner, Button, Chip, Feedback, Field, Panel, Screen, SectionHeader, SegmentedControl, StatusDot, useUi, type Tone,
 } from "../../src/components/ui";
 import type { BridgePreferences } from "../../src/lib/android-bridge";
-import { errorText, useHelm } from "../../src/lib/helm";
+import { errorText, useHelm, usePolled } from "../../src/lib/helm";
 import { podSettings } from "../../src/lib/pod-address";
 import { useTheme, useThemeColors, type ThemeMode } from "../../src/lib/theme";
 
@@ -48,6 +48,7 @@ export default function Device() {
   const c = useThemeColors();
   const theme = useTheme();
   const { android, bridge, connection, pod, pods } = useHelm();
+  const uptimeMinutes = usePolled(pod.getUptimeMinutes);
   const [address, setAddress] = useState(connection.url);
   const [token, setToken] = useState("");
   const [packages, setPackages] = useState("");
@@ -192,7 +193,7 @@ export default function Device() {
           <>
             {connection.health ? (
               <Text style={s.muted}>
-                Helm {connection.health.version} · {Math.floor(connection.health.uptimeSec / 60)} min uptime · {connection.streaming ? "live stream connected" : "checking for updates over RPC"}
+                Helm {connection.health.version} · {uptimeMinutes} min uptime · {connection.streaming ? "live stream connected" : "checking for updates over RPC"}
               </Text>
             ) : null}
             <Feedback text={connection.error} error />

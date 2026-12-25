@@ -543,6 +543,25 @@ export function selectThreadLive(snapshot: StreamSnapshot, threadId: string): Th
   };
 }
 
+const NO_THREAD: ThreadLive = { pendingSecrets: [] };
+
+/** Reads one thread's live view, returning the same object until something in that thread changes. */
+export function threadLiveReader(store: Pick<HelmStreamStore, "getSnapshot">, threadId: string | undefined): () => ThreadLive {
+  if (!threadId) return () => NO_THREAD;
+  let seen: StreamSnapshot | undefined;
+  let view = NO_THREAD;
+  return () => {
+    const snapshot = store.getSnapshot();
+    if (snapshot === seen) return view;
+    seen = snapshot;
+    const next = selectThreadLive(snapshot, threadId);
+    // Streamed text can be long and is a new object only when it changed. The rest is also new after each summary refresh.
+    const same = next.live === view.live && JSON.stringify({ ...next, live: undefined }) === JSON.stringify({ ...view, live: undefined });
+    if (!same) view = next;
+    return view;
+  };
+}
+
 /* Hooks (bound to a store; `helm.tsx` re-exports singleton-bound versions). */
 
 export function useStreamSnapshot(store: HelmStreamStore): StreamSnapshot {
@@ -550,16 +569,8 @@ export function useStreamSnapshot(store: HelmStreamStore): StreamSnapshot {
 }
 
 export function useThreadLive(store: HelmStreamStore, threadId: string | undefined): ThreadLive {
-  const snapshot = useStreamSnapshot(store);
-  const live = threadId ? snapshot.streamingByThread[threadId] : undefined;
-  const activeRun = threadId ? snapshot.activeRunsByThread[threadId] : undefined;
-  const lastRun = threadId ? snapshot.lastRunByThread[threadId] : undefined;
-  const secrets = snapshot.pendingSecrets;
-  return useMemo(
-    () => threadId ? selectThreadLive({ ...snapshot, pendingSecrets: secrets }, threadId) : { pendingSecrets: [] },
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [threadId, live, activeRun, lastRun, secrets],
-  );
+  const read = useMemo(() => threadLiveReader(store, threadId), [store, threadId]);
+  return useSyncExternalStore(store.subscribe, read, read);
 }
 
 export function usePendingSecrets(store: HelmStreamStore, threadId?: string): SecretRequest[] {

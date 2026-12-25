@@ -71,13 +71,18 @@ export interface SyncTuning {
   pullChunk: number;
   /** Ops per `POST /api/mesh/ops` batch. */
   pushChunk: number;
+  /** A page or batch also ends at about this many bytes of JSON (never below one op), so a slow link can finish it. */
+  pageBytes: number;
   /** Minimum gap between per-chunk `mesh.sync.progress` events (phase changes always emit). */
   progressIntervalMs: number;
   /** Safety cap on pages per direction per run. */
   maxPages: number;
 }
 
-export const DEFAULT_SYNC_TUNING: SyncTuning = { pullChunk: 500, pushChunk: 500, progressIntervalMs: 150, maxPages: 10_000 };
+export const DEFAULT_SYNC_TUNING: SyncTuning = { pullChunk: 500, pushChunk: 500, pageBytes: 1_000_000, progressIntervalMs: 150, maxPages: 10_000 };
+
+/** Slowest upload a push waits for. `fetch` does not report upload progress, so the time allowed grows with the body. */
+const MIN_PUSH_BYTES_PER_SEC = 8_000;
 
 /** Let timers, sockets and RPCs run between chunks of a large backfill. */
 const yieldToLoop = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
@@ -154,7 +159,6 @@ export class SyncManager implements BrowserPeerDirectory {
   private readonly peers = new Map<string, PeerState>();
   private timer?: ReturnType<typeof setInterval>;
   private discoverTimer?: ReturnType<typeof setInterval>;
-  private ticking = false;
   private tailscaleIp?: string;
   private readonly tuning: SyncTuning;
   /** Last published progress per peer URL. */
@@ -297,17 +301,15 @@ export class SyncManager implements BrowserPeerDirectory {
     clearInterval(this.discoverTimer);
   }
 
-  /** One full round: self heartbeat, all peers heartbeat + sync, anchor election. */
+  /**
+   * One full round: self heartbeat, all peers heartbeat + sync, anchor election. A peer still syncing from an
+   * earlier round is left to finish: on a slow link that takes minutes, and must not hold up the other peers.
+   */
   async tick(): Promise<void> {
-    if (this.ticking) return;
-    this.ticking = true;
-    try {
-      this.registerSelf();
-      await Promise.all([...this.peers.values()].map((p) => this.syncPeer(p).done.catch(() => undefined)));
-      this.electAnchor();
-    } finally {
-      this.ticking = false;
-    }
+    this.registerSelf();
+    const idle = [...this.peers.values()].filter((p) => !p.running);
+    await Promise.all(idle.map((p) => this.syncPeer(p).done.catch(() => undefined)));
+    this.electAnchor();
   }
 
   /* ------------------------------ transport ------------------------------ */
@@ -321,14 +323,14 @@ export class SyncManager implements BrowserPeerDirectory {
     };
   }
 
-  async postToPeer(baseUrl: string, path: string, body: unknown, timeoutMs = 15_000): Promise<Response> {
+  async postToPeer(baseUrl: string, path: string, body: unknown, timeoutMs: number | ((bodyBytes: number) => number) = 15_000): Promise<Response> {
     const text = JSON.stringify(body);
     const res = await this.fetchImpl(`${baseUrl.replace(/\/$/, "")}${path}`, {
       method: "POST",
       headers: this.signedHeaders(text),
       body: text,
       redirect: "error",
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: AbortSignal.timeout(typeof timeoutMs === "number" ? timeoutMs : Math.ceil(timeoutMs(Buffer.byteLength(text)))),
     });
     if (res.ok && !verifyBody(this.opts.meshToken(), await res.clone().text(), res.headers.get(SIGNATURE_HEADER))) {
       throw new Error("peer response signature invalid");
@@ -336,13 +338,27 @@ export class SyncManager implements BrowserPeerDirectory {
     return res;
   }
 
+  /** `timeoutMs` is the longest wait without receiving anything: a large reply on a slow link may take longer overall. */
   async getFromPeer(baseUrl: string, path: string, timeoutMs = 30_000): Promise<unknown> {
-    const res = await this.fetchImpl(`${baseUrl}${path}`, {
-      headers: { [MESH_TOKEN_HEADER]: this.opts.meshToken() },
-      redirect: "error",
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-    const text = await res.text();
+    const abort = new AbortController();
+    const timer = setTimeout(() => abort.abort(new DOMException("The operation timed out.", "TimeoutError")), timeoutMs);
+    let res: Response;
+    let text: string;
+    try {
+      res = await this.fetchImpl(`${baseUrl}${path}`, {
+        headers: { [MESH_TOKEN_HEADER]: this.opts.meshToken() },
+        redirect: "error",
+        signal: abort.signal,
+      });
+      const chunks: Uint8Array[] = [];
+      for await (const chunk of res.body ?? []) {
+        timer.refresh();
+        chunks.push(chunk);
+      }
+      text = Buffer.concat(chunks).toString("utf8");
+    } finally {
+      clearTimeout(timer);
+    }
     if (!res.ok) throw new Error(`HTTP ${res.status}: ${text.slice(0, 200)}`);
     if (!verifyBody(this.opts.meshToken(), text, res.headers.get(SIGNATURE_HEADER))) throw new Error("peer response signature invalid");
     return JSON.parse(text);
@@ -440,7 +456,7 @@ export class SyncManager implements BrowserPeerDirectory {
   private async runSync(peer: PeerState, run: SyncRun, handshakeOk: () => void, handshakeFailed: (e: unknown) => void): Promise<SyncStats> {
     const p = run.progress;
     const core = this.opts.core;
-    const { pullChunk, pushChunk, maxPages } = this.tuning;
+    const { pullChunk, pushChunk, pageBytes, maxPages } = this.tuning;
     try {
       let remote: HeartbeatBody;
       try {
@@ -498,12 +514,12 @@ export class SyncManager implements BrowserPeerDirectory {
       // Push what the peer is missing, in batches. Ops may have landed here during the pull.
       if (!run.pullSkipped) local = core.getSyncCursor();
       for (let page = 0; page < maxPages && (page > 0 || shouldPush()); page++) {
-        const ops = core.exportOpsSince(peer.cursor, pushChunk);
+        const { ops, more } = core.exportOpsPage(peer.cursor, pushChunk, pageBytes);
         if (!ops.length) break;
         // Revealing the run after a quiet pull would make clients reload for it: only worth it for a long push.
         if (!p.appliedOps || ops.length > REPLICATION_EVENT_LIMIT) this.reveal(run);
         if (page === 0) this.setPhase(run, "pushing");
-        const res = await this.postToPeer(peer.baseUrl, "/api/mesh/ops", { ops }, 60_000);
+        const res = await this.postToPeer(peer.baseUrl, "/api/mesh/ops", { ops }, (bytes) => 60_000 + (bytes / MIN_PUSH_BYTES_PER_SEC) * 1000);
         const text = await res.text();
         if (!res.ok) throw new Error(`push HTTP ${res.status}: ${text.slice(0, 200)}`);
         const ack = JSON.parse(text) as { cursor: SyncCursor };
@@ -512,7 +528,7 @@ export class SyncManager implements BrowserPeerDirectory {
         const before = JSON.stringify(peer.cursor);
         peer.cursor = ack.cursor;
         this.publish(run);
-        if (ops.length < pushChunk || JSON.stringify(ack.cursor) === before) break;
+        if (!more || JSON.stringify(ack.cursor) === before) break;
         await yieldToLoop();
       }
 
@@ -783,7 +799,7 @@ export class SyncManager implements BrowserPeerDirectory {
     cursor: SyncCursor,
     limit = 2000,
   ): { podId: string; ops: OpLogEntry[]; more: boolean; remaining: number; totalAvailable: number; cursor: SyncCursor } {
-    const page = this.opts.core.exportOpsPage(cursor, limit);
+    const page = this.opts.core.exportOpsPage(cursor, limit, this.tuning.pageBytes);
     return { podId: this.opts.core.podId, ...page, cursor: this.opts.core.getSyncCursor() };
   }
 
