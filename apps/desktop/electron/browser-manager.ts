@@ -2026,6 +2026,7 @@ export class BrowserManager {
         active: t.info.active,
       }));
     this.storage.saveSession(browserTabs);
+    this.storage.flush();
     this.extensions.dispose();
     if (!this.win.isDestroyed()) {
       this.win.removeListener("blur", this.onWinBlur);
