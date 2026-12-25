@@ -1,4 +1,5 @@
 import type { BrowserAction, BrowserActionResult } from "@helm/protocol/mesh";
+import { AGENT_SCREENSHOT, agentScreenshotParams, type ScreenshotMetrics } from "../../../../packages/daemon/src/browser/agent-screenshot";
 import type { CdpMethod } from "./cdp-policy";
 
 interface AxNode {
@@ -151,17 +152,15 @@ export async function runBrowserAction(
       const { root } = await cdp<{ root: { nodeId: number } }>("DOM.getDocument");
       const { nodeId } = await cdp<{ nodeId: number }>("DOM.querySelector", { nodeId: root.nodeId, selector: sensitiveFields });
       if (nodeId) throw new Error("This page requires human takeover");
-      const options: Record<string, unknown> = { format: "png", captureBeyondViewport: action.fullPage };
+      const metrics = await cdp<ScreenshotMetrics>("Page.getLayoutMetrics");
       if (action.fullPage) {
-        const { cssContentSize } = await cdp<{ cssContentSize: { x: number; y: number; width: number; height: number } }>("Page.getLayoutMetrics");
-        const { width, height } = cssContentSize;
+        const { width, height } = metrics.cssContentSize;
         if (width > 16_384 || height > 16_384 || width * height > 40_000_000) {
           throw new Error("Page is too large for a full-page screenshot");
         }
-        options.clip = { ...cssContentSize, scale: 1 };
       }
-      const { data } = await cdp<{ data: string }>("Page.captureScreenshot", options);
-      return { screenshot: { mimeType: "image/png", base64: data } };
+      const { data } = await cdp<{ data: string }>("Page.captureScreenshot", agentScreenshotParams(metrics, action.fullPage));
+      return { screenshot: { mimeType: AGENT_SCREENSHOT.mimeType, base64: data } };
     }
     case "press": {
       if (action.ref) {

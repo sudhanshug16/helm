@@ -333,10 +333,17 @@ describe("CDP action runner", () => {
     expect(loads).toBe(2);
   });
 
-  test("screenshot returns PNG base64", async () => {
-    const dbg = mockDebugger(() => ({ data: "iVBORw0K" }));
+  test("screenshot returns a CSS-size JPEG of what is scrolled into view", async () => {
+    const dbg = mockDebugger((method) => method === "Page.getLayoutMetrics" ? {
+      contentSize: { width: 1600 }, cssContentSize: { width: 800, height: 2000 },
+      cssVisualViewport: { pageX: 0, pageY: 900, clientWidth: 800, clientHeight: 600, scale: 1, zoom: 1 },
+    } : { data: "/9j/" });
     const result = await runBrowserAction(context(guardedCdp(dbg.target)), { kind: "screenshot", fullPage: false });
-    expect(result.screenshot).toEqual({ mimeType: "image/png", base64: "iVBORw0K" });
+    expect(result.screenshot).toEqual({ mimeType: "image/jpeg", base64: "/9j/" });
+    expect(dbg.calls.at(-1)).toMatchObject({
+      method: "Page.captureScreenshot",
+      params: { format: "jpeg", quality: 80, clip: { x: 0, y: 900, width: 800, height: 600, scale: 0.5 } },
+    });
   });
 
   test("zero cookie or storage reads: the allowlist excludes them and the guard refuses them", async () => {
@@ -355,7 +362,7 @@ describe("CDP action runner", () => {
       seen.add(method);
       if (method === "Runtime.evaluate") return { result: { value: true } };
       if (method === "Page.getNavigationHistory") return { currentIndex: 1, entries: [{ id: 1 }, { id: 2 }, { id: 3 }] };
-      if (method === "Page.getLayoutMetrics") return { cssContentSize: { width: 800, height: 2000 } };
+      if (method === "Page.getLayoutMetrics") return { contentSize: { width: 800 }, cssContentSize: { width: 800, height: 2000 }, cssVisualViewport: { pageX: 0, pageY: 0, clientWidth: 800, clientHeight: 600 } };
       if (method === "Page.captureScreenshot") return { data: "x" };
       return {};
     });

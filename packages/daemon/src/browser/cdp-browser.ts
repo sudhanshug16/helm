@@ -2,6 +2,7 @@ import type {
   BrowserAction, BrowserActionResult, BrowserStreamClientMessage, BrowserStreamServerMessage, PodBrowserTab,
 } from "@helm/protocol";
 import { CLICK_POINT_BODY, FOCUS_REF_BODY, TYPE_PREPARE_BODY, domSelectBody, findRef } from "./action-scripts";
+import { AGENT_SCREENSHOT, agentScreenshotParams, type ScreenshotMetrics } from "./agent-screenshot";
 import { SNAPSHOT_SCRIPT } from "./aria-snapshot";
 import { keyChord, keyEvent } from "./cdp-input";
 import { detectChromiumBinary, launchChromium, type CdpEvent, type CdpTransport } from "./cdp-transport";
@@ -22,6 +23,8 @@ type Tab = {
   sessionId: string;
   viewers: Set<BrowserStreamViewer>;
   viewport: Viewport;
+  /** Device scale emulated for viewers; it stays on after the last one leaves. */
+  emulatedDpr?: number;
   casting: boolean;
   streamWork: Promise<void>;
   resizeTimer?: ReturnType<typeof setTimeout>;
@@ -409,6 +412,7 @@ export class CdpBrowserPod {
       if (!tab.viewers.size || tab.casting) return;
       const { width, height, dpr, quality } = tab.viewport;
       await this.send(tab, "Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: dpr, mobile: false });
+      tab.emulatedDpr = dpr;
       if (!tab.viewers.size || this.stopping) return;
       await this.send(tab, "Page.startScreencast", {
         format: "jpeg", quality, maxWidth: Math.round(width * dpr), maxHeight: Math.round(height * dpr), everyNthFrame: 1,
@@ -581,14 +585,9 @@ export class CdpBrowserPod {
         await this.navigate(tab, { action: "reload" }, send);
         break;
       case "screenshot": {
-        const { cssContentSize } = action.fullPage
-          ? await send<{ cssContentSize: { width: number; height: number } }>("Page.getLayoutMetrics")
-          : {};
-        const { data } = await send<{ data: string }>("Page.captureScreenshot", {
-          format: "png", captureBeyondViewport: action.fullPage,
-          ...(cssContentSize && { clip: { x: 0, y: 0, width: cssContentSize.width, height: cssContentSize.height, scale: 1 } }),
-        });
-        return { screenshot: { mimeType: "image/png", base64: data } };
+        const metrics = await send<ScreenshotMetrics>("Page.getLayoutMetrics");
+        const { data } = await send<{ data: string }>("Page.captureScreenshot", agentScreenshotParams(metrics, action.fullPage, tab.emulatedDpr));
+        return { screenshot: { mimeType: AGENT_SCREENSHOT.mimeType, base64: data } };
       }
     }
     return {};

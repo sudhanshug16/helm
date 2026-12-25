@@ -30,3 +30,23 @@ test("dialog fails with an actionable error and sends no CDP commands", async ()
     .rejects.toThrow('Action "dialog" is not supported in delegated Chrome tabs');
   expect(calls).toEqual([]);
 });
+
+test("screenshot captures a CSS-size JPEG using layout metrics only", async () => {
+  const calls: { method: string; params?: Record<string, unknown> }[] = [];
+  const cdp = (async (method: string, params?: Record<string, unknown>) => {
+    calls.push({ method, params });
+    if (method === "DOM.getDocument") return { root: { nodeId: 1 } };
+    if (method === "DOM.querySelector") return { nodeId: 0 };
+    if (method === "Page.getLayoutMetrics") return {
+      contentSize: { width: 2000, height: 6000 }, cssContentSize: { width: 1000, height: 3000 },
+      cssVisualViewport: { pageX: 0, pageY: 900, clientWidth: 1000, clientHeight: 700, scale: 1, zoom: 1 },
+    };
+    return { data: "/9j/" };
+  }) as Cdp;
+  const shot = (fullPage: boolean) => runBrowserAction({ kind: "screenshot", fullPage }, cdp, new Map(), "r");
+  expect(await shot(false)).toEqual({ screenshot: { mimeType: "image/jpeg", base64: "/9j/" } });
+  expect(calls.map((call) => call.method)).toEqual(["DOM.getDocument", "DOM.querySelector", "Page.getLayoutMetrics", "Page.captureScreenshot"]);
+  expect(calls.at(-1)!.params).toEqual({ format: "jpeg", quality: 80, captureBeyondViewport: false, clip: { x: 0, y: 900, width: 1000, height: 700, scale: 0.5 } });
+  await shot(true);
+  expect(calls.at(-1)!.params).toEqual({ format: "jpeg", quality: 80, captureBeyondViewport: true, clip: { x: 0, y: 0, width: 1000, height: 3000, scale: 0.5 } });
+});

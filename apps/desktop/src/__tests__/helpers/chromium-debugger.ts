@@ -4,7 +4,7 @@
  * (the same scope Electron's debugger has, flat child sessions included).
  */
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import type { RelayDebugger } from "../../../electron/cdp-relay";
@@ -112,12 +112,23 @@ export class ChromiumPageDebugger implements RelayDebugger {
 /** Hook timeout that fits both launch attempts below. */
 export const CHROMIUM_LAUNCH_HOOK_MS = 60_000;
 
+/** `deviceScale` is the screen's (2 for Retina), `pageZoom` the browser's page zoom (0.5 for 50%). */
+export interface TestChromiumOptions {
+  deviceScale?: number;
+  pageZoom?: number;
+}
+
 /** A headless Chromium process with helpers to open page targets. */
 export class TestChromium {
   private constructor(private readonly proc: ChildProcess, private readonly httpBase: string, private readonly dataDir: string) {}
 
-  private static async launchOnce(executable: string, timeoutMs: number): Promise<TestChromium> {
+  private static async launchOnce(executable: string, timeoutMs: number, options: TestChromiumOptions): Promise<TestChromium> {
     const dataDir = mkdtempSync(join(tmpdir(), "helm-relay-test-"));
+    if (options.pageZoom) {
+      mkdirSync(join(dataDir, "Default"));
+      const level = Math.log(options.pageZoom) / Math.log(1.2);
+      writeFileSync(join(dataDir, "Default", "Preferences"), JSON.stringify({ partition: { default_zoom_level: { x: level } } }));
+    }
     const env = { ...process.env };
     // Strip broken container D-Bus addresses so Chromium doesn't spin in dbus/bus.cc reconnect retries.
     delete env.DBUS_SESSION_BUS_ADDRESS;
@@ -127,7 +138,7 @@ export class TestChromium {
       "--no-default-browser-check", "--disable-gpu", "--disable-dev-shm-usage", "--window-size=1280,720",
       "--no-sandbox", "--password-store=basic", "--use-mock-keychain", "--disable-background-networking",
       "--disable-extensions", "--disable-sync", "--disable-default-apps", "--metrics-recording-only",
-      "--mute-audio", "about:blank",
+      "--mute-audio", ...(options.deviceScale ? [`--force-device-scale-factor=${options.deviceScale}`] : []), "about:blank",
     ], { stdio: ["ignore", "ignore", "pipe"], env });
     try {
       const wsUrl = await new Promise<string>((resolve, reject) => {
@@ -150,11 +161,11 @@ export class TestChromium {
   }
 
   /** Up to 45s: callers' `beforeAll` must allow `CHROMIUM_LAUNCH_HOOK_MS`, or the retry is cut off half-way. */
-  static async launch(executable: string): Promise<TestChromium> {
+  static async launch(executable: string, options: TestChromiumOptions = {}): Promise<TestChromium> {
     try {
-      return await TestChromium.launchOnce(executable, 20_000);
+      return await TestChromium.launchOnce(executable, 20_000, options);
     } catch {
-      return await TestChromium.launchOnce(executable, 25_000);
+      return await TestChromium.launchOnce(executable, 25_000, options);
     }
   }
 

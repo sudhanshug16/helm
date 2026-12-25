@@ -22,6 +22,7 @@
  */
 import type { BrowserAction, BrowserActionResult } from "@helm/protocol";
 import type { Browser, BrowserContext, Dialog, Locator, Page } from "playwright-core";
+import { AGENT_SCREENSHOT, agentScreenshotParams, type ScreenshotMetrics } from "../../../packages/daemon/src/browser/agent-screenshot";
 import { SNAPSHOT_SCRIPT } from "../../../packages/daemon/src/browser/aria-snapshot";
 import {
   DOM_CLICK_BODY, DOM_HOVER_BODY, FOCUS_REF_BODY, TYPE_PREPARE_BODY, domPressScript, domSelectBody, domTypeFallbackBody,
@@ -540,7 +541,7 @@ export class PlaywrightDesktopDriver {
           await page.reload({ waitUntil: "domcontentloaded", timeout: timeout() });
           return {};
         case "screenshot":
-          return { screenshot: { mimeType: "image/png", base64: await this.screenshot(page, action.fullPage, hidden, timeout()) } };
+          return { screenshot: { mimeType: AGENT_SCREENSHOT.mimeType, base64: await this.screenshot(page, action.fullPage, hidden, timeout()) } };
         case "dialog":
           throw new Error("unreachable");
       }
@@ -598,17 +599,16 @@ export class PlaywrightDesktopDriver {
   }
 
   private async screenshot(page: Page, fullPage: boolean, hidden: boolean, timeout: number): Promise<string> {
-    if (!hidden) return (await page.screenshot({ type: "png", fullPage, timeout })).toString("base64");
-    // Playwright's screenshotter waits for animation frames, which hidden views never produce.
     const session = await page.context().newCDPSession(page);
     try {
-      const metrics = fullPage
-        ? (await session.send("Page.getLayoutMetrics")) as { cssContentSize: { width: number; height: number } }
-        : undefined;
-      const { data } = (await session.send("Page.captureScreenshot", {
-        format: "png", captureBeyondViewport: fullPage,
-        ...(metrics && { clip: { x: 0, y: 0, width: metrics.cssContentSize.width, height: metrics.cssContentSize.height, scale: 1 } }),
-      })) as { data: string };
+      const metrics = (await session.send("Page.getLayoutMetrics")) as ScreenshotMetrics;
+      // Playwright's screenshotter waits for animation frames, which hidden views never produce, and
+      // clips the wrong part of a page whose zoom is not 100%.
+      if (!hidden && (metrics.cssVisualViewport.zoom ?? 1) === 1) {
+        const { format: type, quality } = AGENT_SCREENSHOT;
+        return (await page.screenshot({ type, quality, scale: "css", fullPage, timeout })).toString("base64");
+      }
+      const { data } = (await session.send("Page.captureScreenshot", agentScreenshotParams(metrics, fullPage))) as { data: string };
       return data;
     } finally {
       await session.detach().catch(() => {});
