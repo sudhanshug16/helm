@@ -147,6 +147,7 @@ export function HelmSession({ children }: PropsWithChildren) {
 /* Hooks                                                                    */
 /* ------------------------------------------------------------------------ */
 
+const REFRESH_DEBOUNCE_MS = 300;
 const getBadges = () => streamStore.getSnapshot().badges;
 
 export function useHelm(topics = '') {
@@ -160,11 +161,20 @@ export function useHelm(topics = '') {
   useEffect(() => {
     if (!topics) return;
     const names = new Set(topics.split(" "));
-    return pod.onEvent((event) => {
+    // Each refresh reloads the screen's lists, so a burst of events counts once.
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const off = pod.onEvent((event) => {
       if (event.type !== "message.delta" && event.type !== "message.tool_call" && names.has(event.type.split(".")[0]!)) {
-        setRefresh((count) => count + 1);
+        timer ??= setTimeout(() => {
+          timer = undefined;
+          setRefresh((count) => count + 1);
+        }, REFRESH_DEBOUNCE_MS);
       }
     });
+    return () => {
+      clearTimeout(timer);
+      off();
+    };
   }, [topics]);
   useEffect(() => {
     if (!topics || connection.state !== "online" || connection.streaming) return;

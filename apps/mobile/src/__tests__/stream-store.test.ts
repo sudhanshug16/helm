@@ -141,6 +141,34 @@ test("event bursts debounce into one summary refresh", async () => {
   store.stop();
 });
 
+test("run progress updates state without refetching; status changes still refresh", async () => {
+  const run = runFixture({ status: "running" });
+  const { pod, emit, calls } = fakePod({
+    "secrets.requests.list": () => ({ items: [] }),
+    "runs.list": () => ({ items: [run] }),
+    "threads.list": () => ({ items: [] }),
+    "tasks.list": () => ({ items: [], counts: {} }),
+  });
+  const store = new HelmStreamStore(pod, 5);
+  store.start();
+  await sleep(30);
+  calls.length = 0;
+  for (let index = 0; index < 10; index++) {
+    emit({ type: "run.updated", run: { ...run, summary: `Step ${index}` } });
+    await sleep(8);
+  }
+  expect(calls).toEqual([]);
+  expect(store.getSnapshot().activeRunsByThread[run.threadId]?.summary).toBe("Step 9");
+
+  emit({ type: "run.updated", run: { ...run, status: "waiting_input" } });
+  await sleep(30);
+  expect(calls.filter((call) => call.method === "runs.list")).toHaveLength(1);
+  emit({ type: "run.finished", run: { ...run, status: "completed" } });
+  await sleep(30);
+  expect(calls.filter((call) => call.method === "runs.list")).toHaveLength(2);
+  store.stop();
+});
+
 test("state resets on pod switch and disconnect", () => {
   const { pod, emit, set } = fakePod();
   const store = new HelmStreamStore(pod, 10_000);

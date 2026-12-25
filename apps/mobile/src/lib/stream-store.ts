@@ -183,8 +183,10 @@ export class HelmStreamStore {
       case "run.started":
       case "run.updated":
       case "run.finished": {
+        const known = state.activeRunsByThread[event.run.threadId];
         this.applyRun(event.run);
-        this.scheduleRefresh();
+        // Progress text and token counts arrive with every tool call; `applyRun` already shows them.
+        if (known?.id !== event.run.id || known.status !== event.run.status) this.scheduleRefresh();
         return;
       }
       case "secret_request.created":
