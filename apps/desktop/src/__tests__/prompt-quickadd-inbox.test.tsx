@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { newId, nowIso, type Task } from "@helm/protocol";
 import { draftTaskFromPrompt } from "../lib/presentation";
-import { useHelmStore, type HelmState } from "../store/useHelmStore";
+import { useHelmStore } from "../store/useHelmStore";
 import { BoardView } from "../views/BoardView";
 import { dockBadgeCount } from "../lib/attention";
 import { SettingsLayout } from "../views/SettingsView";
@@ -87,16 +87,14 @@ describe("quickAdd sends the full prompt", () => {
     expect(calls[1]!.params).toEqual({ taskId: created.id, body: prompt });
   });
 
-  test("older pods: the fallback task message is the full prompt", async () => {
+  test("a failed dispatch keeps the task and says why", async () => {
     const created = task({ status: "backlog", title: "Redesign the invoices table" });
-    const sent: string[] = [];
     fakeTransport({
       "tasks.create": () => ({ task: created }),
-      "board.dispatch": () => { throw new Error("method_not_found"); },
+      "board.dispatch": () => { throw new Error("Role not found"); },
     });
-    useHelmStore.setState({ roles: [], sendTaskMessage: (async (_task: Task, text: string) => { sent.push(text); }) as unknown as HelmState["sendTaskMessage"] });
-    await useHelmStore.getState().quickAdd(prompt);
-    expect(sent).toEqual([prompt]);
+    expect(await useHelmStore.getState().quickAdd(prompt)).toEqual(created);
+    expect(useHelmStore.getState().notices.at(-1)).toContain("Dispatch failed: Role not found");
   });
 });
 

@@ -171,7 +171,7 @@ describe("connecting", () => {
   });
 });
 
-test("a Web App pop-out loads no runs until its agent drawer opens", async () => {
+test("a Web App pop-out loads no runs", async () => {
   const pod = startPod();
   const live = makeRun(1, { status: "running", finishedAt: undefined });
   pod.runs.push(live);
@@ -180,11 +180,7 @@ test("a Web App pop-out loads no runs until its agent drawer opens", async () =>
   try {
     await connect(pod);
     expect(pod.runCalls()).toEqual([]);
-    store().toggleAgentDrawer(true);
-    await waitFor(() => loaded(live.id), "runs");
-    expect(store().runs).toHaveLength(RECENT_RUNS + 1);
   } finally {
-    store().toggleAgentDrawer(false);
     useHelmStore.setState({ popoutTarget: undefined });
   }
 });

@@ -1,24 +1,24 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { newId, nowIso, PodBrowserTab, type AgentId, type AgentRole, type Thread, type WebApp, helmAgentTemplate } from "@helm/protocol";
-import { handleScopeStepUpShortcut, handleSectionNumberShortcut, navDoubleTap, shellBlurKeepsNavModifier, trackNavModifier } from "../components/AppShell";
+import { handleScopeStepUpShortcut, handleSectionNumberShortcut, shellBlurKeepsNavModifier, trackNavModifier } from "../components/AppShell";
 import { browserTabMenuEntries, runBrowserTabMenuAction } from "../components/BrowserTabMenu";
 import { AgentsNav, NavScopeFrame, PrimaryNav } from "../components/SidebarNav";
 import { isShellShortcut } from "../lib/browser";
 import type { DesktopBrowserApi } from "../lib/desktop-bridge";
 import {
-  effectiveNavScope, isScopeStepUpShortcut, lockedScopeItem, NAV_DOUBLE_TAP_MS, navModifierHeldAfter, NavModifierDoubleTap, navScopeDisplay,
+  effectiveNavScope, isScopeStepUpShortcut, lockedScopeItem, NAV_DOUBLE_TAP_MS, navDoubleTap, navModifierHeldAfter, NavModifierDoubleTap, navScopeDisplay,
   NavScopeLockScheduler, resolveScopedNumber, SCOPE_LOCK_DEBOUNCE_MS, scopeItemOf, shortcutKeycap, stepUpLabel, type NavScopeLockTimers,
 } from "../lib/nav-scope";
 import { modKey } from "../lib/presentation";
 import { navScopeLock, useHelmStore, type HelmState } from "../store/useHelmStore";
 import { BrowserView } from "../views/BrowserView";
+import { storeHarness } from "./helpers/store";
 import { installMockElectron } from "./mock-electron";
 
 const HELM_ROLE = helmAgentTemplate();
 
-const serverState = useHelmStore.getInitialState();
-const initial: HelmState = { ...serverState };
+const { serverState, initial, renderState } = storeHarness();
 
 /** Deterministic clock for the debounced ⌘1–9 lock. */
 function fakeClock(): NavScopeLockTimers & { advance(ms: number): void; size(): number } {
@@ -57,12 +57,6 @@ afterEach(() => {
   Object.assign(serverState, initial);
   useHelmStore.setState(initial, true);
 });
-
-/** SSR renders read zustand's server snapshot (the initial state object), so patch that for render tests. */
-function renderState(patch: Partial<HelmState>) {
-  Object.assign(serverState, patch);
-  useHelmStore.setState(patch);
-}
 
 const tab = (overrides: Partial<PodBrowserTab> & { tabId: number }): PodBrowserTab =>
   PodBrowserTab.parse({ url: "https://example.com/", title: "Example", ...overrides });

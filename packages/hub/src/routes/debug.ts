@@ -1,4 +1,3 @@
-import { randomBytes } from "node:crypto";
 import {
   CHAT_DEBUG_MAX_BYTES,
   CHAT_DEBUG_TTL_MS,
@@ -12,6 +11,7 @@ import { Hono, type Context } from "hono";
 import { isAdmin, principalUser, requireUser, type HubEnv } from "../auth";
 import type { HubContext } from "../context";
 import { nowIso, type HubDebugSnapshotRecord } from "../db";
+import { escapeHtml, newShareToken, SHARE_TOKEN_RE } from "./clips";
 
 /**
  * Chat debug links: pods upload a redacted chat debug snapshot
@@ -28,16 +28,10 @@ import { nowIso, type HubDebugSnapshotRecord } from "../db";
 
 /** Longest lifetime a pod may request. */
 export const MAX_DEBUG_SNAPSHOT_TTL_MS = 30 * 24 * 60 * 60 * 1000;
-const TOKEN_RE = /^[A-Za-z0-9_-]{20,64}$/;
-const newToken = (): string => randomBytes(24).toString("base64url");
 
 export function debugSnapshotLinks(ctx: HubContext, token: string): { url: string; mdUrl: string; jsonUrl: string } {
   const url = `${ctx.publicUrl}/d/${token}`;
   return { url, mdUrl: `${url}.md`, jsonUrl: `${url}.json` };
-}
-
-function escapeHtml(text: string): string {
-  return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 }
 
 /** JSON safe to embed in an inline `<script type="application/json">`. */
@@ -163,7 +157,7 @@ export function debugRoutes(ctx: HubContext): Hono<HubEnv> {
     const now = new Date();
     const ttl = Math.min(input.ttlMs ?? CHAT_DEBUG_TTL_MS, MAX_DEBUG_SNAPSHOT_TTL_MS);
     const record = ctx.store.insertDebugSnapshot({
-      token: newToken(),
+      token: newShareToken(),
       userId: user.id,
       uri: snapshot.uri,
       title: snapshot.title.slice(0, 300),
@@ -179,7 +173,7 @@ export function debugRoutes(ctx: HubContext): Hono<HubEnv> {
   app.delete("/api/debug-snapshots/:token", auth, (c) => {
     const principal = c.get("principal");
     const token = c.req.param("token") ?? "";
-    const record = TOKEN_RE.test(token) ? ctx.store.getDebugSnapshot(token) : null;
+    const record = SHARE_TOKEN_RE.test(token) ? ctx.store.getDebugSnapshot(token) : null;
     if (!record || (!isAdmin(principal) && record.userId !== principalUser(principal)?.id)) return c.json({ error: "debug snapshot not found" }, 404);
     ctx.store.deleteDebugSnapshot(token);
     return c.json({ deleted: true });
@@ -190,7 +184,7 @@ export function debugRoutes(ctx: HubContext): Hono<HubEnv> {
     const m = /^(.+?)(?:\.(md|json))?$/.exec(raw);
     const token = m?.[1] ?? "";
     const format: Format = m?.[2] === "md" ? "md" : m?.[2] === "json" ? "json" : negotiateDebugFormat(c.req.header("accept"));
-    const record = TOKEN_RE.test(token) ? ctx.store.getDebugSnapshot(token, nowIso()) : null;
+    const record = SHARE_TOKEN_RE.test(token) ? ctx.store.getDebugSnapshot(token, nowIso()) : null;
     if (!record) {
       return c.body("Debug snapshot not found or expired.", 404, { ...PUBLIC_HEADERS, "content-type": "text/plain; charset=utf-8" });
     }

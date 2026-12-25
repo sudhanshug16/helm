@@ -16,13 +16,13 @@
  * The same addon answers {@link frontmostAppName} for the Dictation hotkey.
  */
 import { existsSync, statSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { diag } from "./diagnostics";
 
 export const MAC_PANEL_ADDON = "helm-mac-panel.node";
 
 export interface MacPanelAddon {
-  setPreventsActivation(nativeHandle: Buffer, prevents?: boolean): boolean;
+  setPreventsActivation(nativeHandle: Buffer): boolean;
   /** Missing from addons built before it was added. */
   frontmostAppName?(): string | undefined;
 }
@@ -33,24 +33,12 @@ export type PanelWindowLike = {
   getNativeWindowHandle?(): Buffer;
 };
 
-/** `dist-electron/` of the running main bundle (never `__dirname`: the bundler inlines it). */
-function runtimeDistDir(): string | undefined {
-  const main = typeof require === "function" ? require.main?.filename : undefined;
-  return main && /main\.cjs$/.test(main) ? dirname(main) : undefined;
-}
-
-/** Candidate addon paths, most specific first: packaged `Resources/bin`, `<appRoot>/resources/bin`, next to the bundle. */
-export function macPanelAddonCandidates(
-  resourcesPath: string | undefined,
-  appRoot: string | undefined,
-  distDir: string | undefined = runtimeDistDir(),
-): string[] {
-  const paths = [
+/** Candidate addon paths, most specific first: packaged `Resources/bin`, then `<appRoot>/resources/bin`. */
+export function macPanelAddonCandidates(resourcesPath: string | undefined, appRoot: string | undefined): string[] {
+  return [
     ...(resourcesPath ? [join(resourcesPath, "bin", MAC_PANEL_ADDON)] : []),
     ...(appRoot ? [join(appRoot, "resources", "bin", MAC_PANEL_ADDON)] : []),
-    ...(distDir ? [join(distDir, "..", "resources", "bin", MAC_PANEL_ADDON)] : []),
   ];
-  return [...new Set(paths)];
 }
 
 function isNonEmptyFile(path: string): boolean {
@@ -91,25 +79,21 @@ export interface MacPanelOptions {
   loadAddon?: (appRoot?: string) => MacPanelAddon | undefined;
 }
 
-/** Loaded once per process: `undefined` = not tried yet, `null` = missing or failed (retried only if `appRoot` wasn't known on the failed try). */
+/** Loaded once per process: `undefined` = not tried yet, `null` = missing or failed. */
 let cachedAddon: MacPanelAddon | null | undefined;
-let cachedWithoutAppRoot = false;
 
 function addon(opts: MacPanelOptions): MacPanelAddon | null {
-  if (cachedAddon !== undefined && !(cachedAddon === null && cachedWithoutAppRoot && opts.appRoot)) return cachedAddon;
+  if (cachedAddon !== undefined) return cachedAddon;
   try {
     const loaded = (opts.loadAddon ?? defaultLoadAddon)(opts.appRoot);
     if (loaded && typeof loaded.setPreventsActivation === "function") {
       cachedAddon = loaded;
-      cachedWithoutAppRoot = false;
     } else {
       cachedAddon = null;
-      cachedWithoutAppRoot = !opts.appRoot;
       diag.warn("app", "mac panel addon missing: floating panels may activate Helm when clicked", { found: Boolean(loaded) });
     }
   } catch (error) {
     cachedAddon = null;
-    cachedWithoutAppRoot = !opts.appRoot;
     diag.warn("app", "mac panel addon failed to load", { error: error instanceof Error ? error.message : String(error) });
   }
   return cachedAddon;
@@ -126,7 +110,7 @@ export function preventPanelActivation(win: PanelWindowLike | undefined, opts: M
     if (!win || win.isDestroyed() || typeof win.getNativeWindowHandle !== "function") return false;
     const loaded = addon(opts);
     if (!loaded) return false;
-    const applied = loaded.setPreventsActivation(win.getNativeWindowHandle(), true) === true;
+    const applied = loaded.setPreventsActivation(win.getNativeWindowHandle()) === true;
     if (applied) diag.info("app", "mac panel activation prevented");
     else diag.warn("app", "mac panel: _setPreventsActivation unavailable; panel clicks may activate Helm");
     return applied;
@@ -154,5 +138,4 @@ export function frontmostAppName(opts: MacPanelOptions = {}): string | undefined
 /** Tests only: forget the cached addon (or its failure). */
 export function resetMacPanelAddonForTests(): void {
   cachedAddon = undefined;
-  cachedWithoutAppRoot = false;
 }

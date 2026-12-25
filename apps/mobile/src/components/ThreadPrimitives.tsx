@@ -2,14 +2,14 @@ import { memo, useEffect, useRef, useState } from "react";
 import { Linking, Pressable, Text, TextInput, View } from "react-native";
 import type { AgentRun, MessageId, SecretRequest, ThreadMessage, ToolCall } from "@helm/protocol";
 import { copyText } from "../lib/clipboard";
-import { joinDictatedText, type DictationMode } from "../lib/dictation";
+import { joinDictatedText } from "../lib/dictation";
 import { errorText, useDictation, useHelm } from "../lib/helm";
 import type { LiveStream } from "../lib/stream-store";
 import { splitSystemNote } from "../lib/system-note";
 import { useThemeColors, type ThemeColors } from "../lib/theme";
 import { toolDetails } from "../lib/tool-preview";
 import { MarkdownText, safeLinkUrl } from "./MarkdownText";
-import { Banner, Button, SegmentedControl, StatusDot, VoiceWaveform, monoFont } from "./ui";
+import { Banner, Button, StatusDot, VoiceWaveform, monoFont } from "./ui";
 
 export function formatElapsed(ms: number): string {
   const total = Math.max(0, Math.floor(ms / 1000));
@@ -376,34 +376,26 @@ export function LiveMessageBubble({ live, roleName }: { live: LiveStream; roleNa
 /* Composer                                                                 */
 /* ------------------------------------------------------------------------ */
 
-const composerModes = [{ value: "dictate", label: "Dictate" }, { value: "agent", label: "Talk to agent" }] as const;
-
 /**
  * Multiline composer with a mic (in-app dictation; live waveform + timer + Cancel/Done) and Send.
- * Dictate mode inserts the polished transcript; agent mode hands it to `run.dispatch` and reports the thread.
+ * Dictation inserts the polished transcript.
  */
 export function VoiceComposer({
-  value, onChangeText, onSend, sending = false, placeholder = "Message", onVoiceDispatched,
-  mode = "dictate", allowAgentToggle = false, disabled = false,
+  value, onChangeText, onSend, sending = false, placeholder = "Message", disabled = false,
 }: {
   value: string;
   onChangeText: (text: string) => void;
   onSend: () => void;
   sending?: boolean;
   placeholder?: string;
-  onVoiceDispatched?: (result: { text: string; threadId?: string }) => void;
-  mode?: DictationMode;
-  allowAgentToggle?: boolean;
   disabled?: boolean;
 }) {
   const c = useThemeColors();
   const dictation = useDictation();
   const { controller } = dictation;
-  const [voiceMode, setVoiceMode] = useState<DictationMode>(mode);
   const [owns, setOwns] = useState(false);
   const latest = useRef(value);
   latest.current = value;
-  useEffect(() => setVoiceMode(mode), [mode]);
   // Release ownership if dictation is reset elsewhere (pod switch).
   useEffect(() => {
     if (owns && dictation.phase === "idle" && !dictation.lastError) setOwns(false);
@@ -413,15 +405,14 @@ export function VoiceComposer({
   }, [controller]);
 
   const recording = owns && dictation.phase === "recording";
-  const working = owns && (dictation.phase === "transcribing" || dictation.phase === "sending");
+  const working = owns && dictation.phase === "transcribing";
   const failed = owns && dictation.phase === "error";
   const otherBusy = !owns && controller.busy;
 
   async function handle(result: Awaited<ReturnType<typeof controller.stopAndProcess>>) {
     if (!result.ok) return;
     setOwns(false);
-    if (result.mode === "agent") onVoiceDispatched?.({ text: result.text, threadId: result.threadId });
-    else onChangeText(joinDictatedText(latest.current, result.text));
+    onChangeText(joinDictatedText(latest.current, result.text));
   }
 
   async function mic() {
@@ -432,28 +423,25 @@ export function VoiceComposer({
     if (controller.busy) return;
     controller.clearError();
     setOwns(true);
-    if (!(await controller.startRecording(voiceMode)) && controller.getSnapshot().phase !== "error") setOwns(false);
+    if (!(await controller.startRecording("dictate")) && controller.getSnapshot().phase !== "error") setOwns(false);
   }
 
   const canSend = Boolean(value.trim()) && !sending && !disabled && !recording && !working;
   return (
     <View style={{ gap: 8, paddingHorizontal: 12, paddingTop: 8, paddingBottom: 10, borderTopWidth: 1, borderTopColor: c.line, backgroundColor: c.bg }}>
-      {allowAgentToggle && !recording && !working && (
-        <SegmentedControl options={composerModes} value={voiceMode} onChange={(next) => { setVoiceMode(next); controller.setMode(next); }} disabled={disabled} />
-      )}
       {recording && (
-        <View style={{ flexDirection: "row", alignItems: "center", gap: 10, backgroundColor: c.panel, borderRadius: 14, borderWidth: 1, borderColor: (voiceMode === "agent" ? c.violet : c.accent) + "55", paddingHorizontal: 10, paddingVertical: 8 }}>
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 10, backgroundColor: c.panel, borderRadius: 14, borderWidth: 1, borderColor: c.accent + "55", paddingHorizontal: 10, paddingVertical: 8 }}>
           <StatusDot color={c.red} pulse />
           <Text style={{ color: c.text, fontSize: 13, fontVariant: ["tabular-nums"], minWidth: 38 }}>{formatElapsed(dictation.durationMs)}</Text>
-          <VoiceWaveform level={dictation.level} color={voiceMode === "agent" ? c.violet : c.accent} height={26} />
+          <VoiceWaveform level={dictation.level} color={c.accent} height={26} />
           <Button label="Cancel" size="sm" tone="ghost" onPress={() => { setOwns(false); void controller.cancelRecording(); }} />
-          <Button label={voiceMode === "agent" ? "Send" : "Done"} size="sm" tone={voiceMode === "agent" ? "violet" : "accent"} onPress={() => void mic()} />
+          <Button label="Done" size="sm" tone="accent" onPress={() => void mic()} />
         </View>
       )}
       {working && (
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 4 }}>
           <StatusDot color={c.accent} pulse />
-          <Text style={{ color: c.muted, fontSize: 13 }}>{dictation.phase === "sending" ? "Sending to agent…" : "Transcribing…"}</Text>
+          <Text style={{ color: c.muted, fontSize: 13 }}>Transcribing…</Text>
         </View>
       )}
       {failed && (
@@ -480,13 +468,13 @@ export function VoiceComposer({
         />
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel={recording ? "Stop recording" : voiceMode === "agent" ? "Talk to agent" : "Dictate"}
+          accessibilityLabel={recording ? "Stop recording" : "Dictate"}
           disabled={disabled || working || otherBusy}
           onPress={() => void mic()}
           style={({ pressed }) => ({
             width: 44, height: 44, borderRadius: 22, alignItems: "center", justifyContent: "center", borderWidth: 1,
-            backgroundColor: recording ? c.redDark : voiceMode === "agent" ? c.violetSoft : c.panelAlt,
-            borderColor: recording ? c.red : voiceMode === "agent" ? c.violet + "66" : c.line,
+            backgroundColor: recording ? c.redDark : c.panelAlt,
+            borderColor: recording ? c.red : c.line,
             opacity: disabled || working || otherBusy ? 0.45 : pressed ? 0.7 : 1,
           })}
         >

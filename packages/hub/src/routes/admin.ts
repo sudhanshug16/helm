@@ -142,16 +142,6 @@ export function adminRoutes(ctx: HubContext): Hono<HubEnv> {
     return c.json({ users, since });
   });
 
-  app.get("/api/admin/users/:id", admin, (c) => {
-    const user = ctx.store.getUser(c.req.param("id"));
-    if (!user) return c.json({ error: "user not found" }, 404);
-    return c.json({
-      user: userView(user),
-      keys: ctx.store.listKeys(user.id).map(publicKey),
-      usage: ctx.store.usageTotals(monthStart(), user.id),
-    });
-  });
-
   app.patch("/api/admin/users/:id", admin, async (c) => {
     const id = c.req.param("id");
     if (!ctx.store.getUser(id)) return c.json({ error: "user not found" }, 404);

@@ -207,6 +207,17 @@ export class SlackWorkspaceClient {
     return compactJson({ teamId: creds.teamId === "bot" ? undefined : creds.teamId, name: creds.name, domain: creds.domain });
   }
 
+  /** The `key` records of each result page, fetched one page at a time until the cursor ends or `maxPages` is reached. */
+  private async *pages(creds: SlackCredentials, method: string, key: string, params: Raw, maxPages: number): AsyncGenerator<Raw[]> {
+    let cursor: string | undefined;
+    for (let page = 0; page < maxPages; page++) {
+      const res = await this.call(creds, method, { ...params, limit: 200, cursor });
+      yield records(res[key]);
+      cursor = str(isRecord(res.response_metadata) ? res.response_metadata.next_cursor : undefined);
+      if (!cursor) return;
+    }
+  }
+
   /* ------------------------------ users ------------------------------ */
 
   private userCache(teamId: string) {
@@ -221,12 +232,8 @@ export class SlackWorkspaceClient {
   private async directory(creds: SlackCredentials): Promise<Raw[]> {
     const cache = this.userCache(creds.teamId);
     if (cache.full) return [...cache.byId.values()];
-    let cursor: string | undefined;
-    for (let page = 0; page < 15; page++) {
-      const res = await this.call(creds, "users.list", { limit: 200, cursor });
-      for (const u of records(res.members)) if (str(u.id)) cache.byId.set(String(u.id), u);
-      cursor = str(isRecord(res.response_metadata) ? res.response_metadata.next_cursor : undefined);
-      if (!cursor) break;
+    for await (const members of this.pages(creds, "users.list", "members", {}, 15)) {
+      for (const u of members) if (str(u.id)) cache.byId.set(String(u.id), u);
     }
     cache.full = true;
     return [...cache.byId.values()];
@@ -321,25 +328,7 @@ export class SlackWorkspaceClient {
     const hit = this.channels.get(key);
     if (hit && this.now() - hit.at < CHANNEL_TTL_MS) return hit.list;
     const list: Raw[] = [];
-    let cursor: string | undefined;
-    try {
-      for (let page = 0; page < 10; page++) {
-        const res = await this.call(creds, "users.conversations", { types, exclude_archived: excludeArchived, limit: 200, cursor });
-        list.push(...records(res.channels));
-        cursor = str(isRecord(res.response_metadata) ? res.response_metadata.next_cursor : undefined);
-        if (!cursor) break;
-      }
-    } catch (e) {
-      if (e instanceof SlackApiError && AUTH_ERRORS.has(e.code)) throw e;
-      cursor = undefined;
-      list.length = 0;
-      for (let page = 0; page < 10; page++) {
-        const res = await this.call(creds, "conversations.list", { types, exclude_archived: excludeArchived, limit: 200, cursor });
-        list.push(...records(res.channels));
-        cursor = str(isRecord(res.response_metadata) ? res.response_metadata.next_cursor : undefined);
-        if (!cursor) break;
-      }
-    }
+    for await (const channels of this.pages(creds, "users.conversations", "channels", { types, exclude_archived: excludeArchived }, 10)) list.push(...channels);
     this.channels.set(key, { at: this.now(), list });
     return list;
   }
@@ -377,12 +366,9 @@ export class SlackWorkspaceClient {
       let cached = this.channels.get(key);
       if (!cached || this.now() - cached.at > CHANNEL_TTL_MS) {
         const list: Raw[] = [];
-        let cursor: string | undefined;
-        for (let page = 0; page < 10; page++) {
-          const res = await this.call(creds, "conversations.list", { types: "public_channel", exclude_archived: true, limit: 200, cursor });
-          list.push(...records(res.channels));
-          cursor = str(isRecord(res.response_metadata) ? res.response_metadata.next_cursor : undefined);
-          if (!cursor || find(list)) break;
+        for await (const channels of this.pages(creds, "conversations.list", "channels", { types: "public_channel", exclude_archived: true }, 10)) {
+          list.push(...channels);
+          if (find(list)) break;
         }
         cached = { at: this.now(), list };
         this.channels.set(key, cached);

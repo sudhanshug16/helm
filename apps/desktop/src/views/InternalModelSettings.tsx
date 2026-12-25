@@ -2,11 +2,11 @@ import { useEffect, useState } from "react";
 import { Check, Cloud, Cpu, RefreshCw, Sparkles, Terminal } from "lucide-react";
 import {
   ACP_DEFAULT_MODEL, ACP_PRESETS, AcpPreset, DEFAULT_INTERNAL_MODEL, INTERNAL_CLOUD_DEFAULT_MODELS, INTERNAL_MODEL_DEFAULT_CODEX_MODEL,
-  type InternalCloudProvider, type InternalModelConfig, type InternalModelConfigPatch, type InternalModelMode, type ReasoningEffort as Effort,
+  InternalCloudProvider, type InternalModelConfig, type InternalModelConfigPatch, type InternalModelMode, type ReasoningEffort as Effort,
 } from "@helm/protocol";
 import { create } from "zustand";
 import { useShallow } from "zustand/react/shallow";
-import { effortLabel } from "../components/AgentForm";
+import { effortLabel, providerLabels } from "../components/AgentForm";
 import { effortsForModel, ModelPicker, useAcpModels } from "../components/ModelPicker";
 import { cx, Pill, Spinner, Toggle, useAction } from "../components/ui";
 import { joinArgs } from "../lib/shell-args";
@@ -21,15 +21,7 @@ export const INTERNAL_MODES: { value: InternalModelMode; title: string; descript
   { value: "cloud", title: "Cloud API", description: "A direct API provider and model. Goes through the Helm Hub LLM proxy when it is on.", icon: Cloud },
 ];
 
-export const CLOUD_PROVIDER_LABELS: Record<InternalCloudProvider, string> = {
-  openai: "OpenAI",
-  anthropic: "Anthropic",
-  gemini: "Gemini",
-  openrouter: "OpenRouter",
-  "openai-compatible": "OpenAI-compatible",
-};
-
-/** Switch mode, resetting the model to the new mode's default unless the owner typed a custom one for it. */
+/** Switch mode, resetting the model to the new mode's default. */
 export function switchInternalMode(draft: InternalModelConfig, mode: InternalModelMode): InternalModelConfig {
   if (draft.mode === mode) return draft;
   const next: InternalModelConfig = { ...draft, mode };
@@ -73,7 +65,7 @@ export function internalModelSummary(config: Pick<InternalModelConfig, "mode" | 
     const harness = config.acpPreset && config.acpPreset !== "custom" ? ACP_PRESETS[config.acpPreset].label : "Custom ACP";
     return config.model === ACP_DEFAULT_MODEL ? harness : `${harness} · ${config.model}`;
   }
-  return `${CLOUD_PROVIDER_LABELS[config.provider ?? "openai"]} · ${config.model}`;
+  return `${providerLabels[config.provider ?? "openai"]} · ${config.model}`;
 }
 
 /* ---------------------------------- store ---------------------------------- */
@@ -198,7 +190,7 @@ export function InternalModelForm({ config, available, effective, reload, loadin
         const next = e.target.value as InternalCloudProvider;
         update({ provider: next, model: INTERNAL_CLOUD_DEFAULT_MODELS[next], ...(next === "openai-compatible" ? {} : { baseUrl: undefined }) });
       }}>
-        {(Object.keys(CLOUD_PROVIDER_LABELS) as InternalCloudProvider[]).map((p) => <option key={p} value={p}>{CLOUD_PROVIDER_LABELS[p]} ({INTERNAL_CLOUD_DEFAULT_MODELS[p]})</option>)}
+        {InternalCloudProvider.options.map((p) => <option key={p} value={p}>{providerLabels[p]} ({INTERNAL_CLOUD_DEFAULT_MODELS[p]})</option>)}
       </select></label>}
       <ModelPicker key={`${draft.mode}:${cloud ? provider : pickerPreset}`} provider={cloud ? provider : "acp"} value={draft.model} required
         acp={cloud ? undefined : acpModels} placeholder={cloud ? INTERNAL_CLOUD_DEFAULT_MODELS[provider] : draft.mode === "codex" ? INTERNAL_MODEL_DEFAULT_CODEX_MODEL : undefined}

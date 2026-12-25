@@ -90,7 +90,7 @@ class HelmAccessibilityService : AccessibilityService() {
       .put("children", children)
   }
 
-  internal fun perform(ref: String, action: String, text: String?): Map<String, Any> {
+  internal fun perform(ref: String): Map<String, Any> {
     val node = references[ref] ?: return DeviceEvents.failed("Take a fresh accessibility snapshot")
     val root = rootInActiveWindow ?: return DeviceEvents.failed("Android has no active app window")
     val sameWindow = try {
@@ -105,16 +105,7 @@ class HelmAccessibilityService : AccessibilityService() {
     if (node.isPassword || DeviceEvents.looksSensitive("${node.text?.toString().orEmpty()} ${node.contentDescription?.toString().orEmpty()}")) {
       return DeviceEvents.failed("Sensitive controls require direct interaction")
     }
-    val success = when (action) {
-      "click" -> node.isClickable && node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-      "setText" -> node.isEditable && text != null && text.length <= 4_000 &&
-        node.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, Bundle().apply {
-          putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, text)
-        })
-      "scrollForward" -> node.performAction(AccessibilityNodeInfo.ACTION_SCROLL_FORWARD)
-      "scrollBackward" -> node.performAction(AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD)
-      else -> false
-    }
+    val success = node.isClickable && node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
     return if (success) DeviceEvents.ok() else DeviceEvents.failed("The active app rejected the accessibility action")
   }
 

@@ -147,8 +147,6 @@ var HelmSchemaForm = (function () {
     if (t === "object") return s.properties ? "object" : "json";
     return "json";
   }
-  var COMPACT = { text: 1, url: 1, select: 1, boolean: 1, number: 1, integer: 1 };
-  function isCompact(kind) { return !!COMPACT[kind]; }
 
   function humanize(key) {
     var words = String(key).replace(/([a-z0-9])([A-Z])/g, "$1 $2").replace(/[_-]+/g, " ").trim();
@@ -441,7 +439,7 @@ var HelmSchemaForm = (function () {
     if (kind === "list") return renderList(s, value, path, label, required, ctx);
     if (kind === "object") return renderNestedObject(s, value, path, label, required, ctx);
     if (kind === "json") return renderJson(s, value, key, label, required, ctx);
-    return '<div class="sf-field sf-k-' + kind + (isCompact(kind) ? "" : " sf-wide") + (ctx.errors && ctx.errors[key] ? " sf-has-err" : "") + '" data-sf-field="' + esc(key) + '">' +
+    return '<div class="sf-field sf-k-' + kind + (kind === "textarea" ? " sf-wide" : "") + (ctx.errors && ctx.errors[key] ? " sf-has-err" : "") + '" data-sf-field="' + esc(key) + '">' +
       '<label class="sf-label"><span class="sf-label-text">' + esc(label) + (required ? '<span class="sf-req">*</span>' : "") + "</span>" + control(kind, s, value, key, required) + "</label>" +
       describe(s) + errorLine(ctx, key) + "</div>";
   }

@@ -111,7 +111,6 @@ describe("TaskDetailDrawer", () => {
     expect(isTitleEditKey("e")).toBe(false);
     expect(code).toContain("group-hover/desc:opacity-100 focus-visible:opacity-100");
     expect(code).toContain("title={`Copy ${taskKey}`}");
-    expect(code).toContain("navigator.clipboard.writeText(taskKey)");
   });
 });
 

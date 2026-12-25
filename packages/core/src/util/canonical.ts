@@ -10,15 +10,11 @@ export function canonicalJson(value: unknown): string {
 }
 
 function normalize(value: unknown): unknown {
-  if (value === null || typeof value !== "object") {
-    if (typeof value === "number" && !Number.isFinite(value)) return null;
-    return value;
-  }
-  if (Array.isArray(value)) return value.map((v) => (v === undefined ? null : normalize(v)));
+  if (value === null || typeof value !== "object") return value;
+  if (Array.isArray(value)) return value.map(normalize);
   const out: Record<string, unknown> = {};
   for (const key of Object.keys(value as Record<string, unknown>).sort()) {
-    const v = (value as Record<string, unknown>)[key];
-    if (v !== undefined) out[key] = normalize(v);
+    out[key] = normalize((value as Record<string, unknown>)[key]);
   }
   return out;
 }

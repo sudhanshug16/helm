@@ -19,7 +19,7 @@ import { getDictationState, subscribeDictationState, toggleDictation } from "../
 import { navDoubleTap } from "../lib/nav-scope";
 import { canPopOut, errorText, useHelmStore } from "../store/useHelmStore";
 import { isPopoutSection, popoutKeyForSection, type PopoutKey } from "../lib/popout";
-import { roleIcons } from "../lib/presentation";
+import { isMac, roleIcons } from "../lib/presentation";
 import { createTextCache } from "../lib/text-cache";
 import { DropOverlay, PendingAttachments } from "./Attachments";
 import { convertSlackDeepLink, externalAppUrl } from "../lib/web-app-routing";
@@ -357,9 +357,8 @@ export type ComposerSeed = { text: string; nonce: number };
 /** How a message sent while Helm is running reaches it (`threads.send` `delivery`). */
 export type ComposerDelivery = "steer" | "followup";
 
-const IS_MAC = typeof navigator !== "undefined" && /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent || "");
 /** `⌘⇧↵` on macOS, `Ctrl+Shift+↵` elsewhere: always queues a follow-up while Helm is running. */
-export const FOLLOWUP_SHORTCUT = IS_MAC ? "⌘⇧↵" : "Ctrl+Shift+↵";
+export const FOLLOWUP_SHORTCUT = isMac ? "⌘⇧↵" : "Ctrl+Shift+↵";
 
 /**
  * What a key press in the composer does: Enter sends (Shift+Enter is a newline), ⌘↵ / Ctrl+↵ always
@@ -378,7 +377,7 @@ export function composerDelivery(running: boolean, followupOn: boolean, forceFol
   return forceFollowup || followupOn ? "followup" : "steer";
 }
 
-const COMBO = IS_MAC ? { mod: "⌘", modShift: "⇧⌘" } : { mod: "Ctrl+", modShift: "Ctrl+Shift+" };
+const COMBO = isMac ? { mod: "⌘", modShift: "⇧⌘" } : { mod: "Ctrl+", modShift: "Ctrl+Shift+" };
 const FORMATS: readonly { action: FormatAction; label: string; icon: LucideIcon; shift?: boolean; key: string }[] = [
   { action: "bold", label: "Bold", icon: Bold, key: "b" },
   { action: "italic", label: "Italic", icon: Italic, key: "i" },
@@ -393,7 +392,7 @@ const FORMATS: readonly { action: FormatAction; label: string; icon: LucideIcon;
 
 /** The format a composer shortcut toggles. Exactly the platform's modifier: on macOS, Ctrl+B / Ctrl+E… move the caret. */
 export function composerFormatShortcut(
-  e: { key: string; code?: string; shiftKey: boolean; metaKey: boolean; ctrlKey: boolean; altKey: boolean }, mac = IS_MAC,
+  e: { key: string; code?: string; shiftKey: boolean; metaKey: boolean; ctrlKey: boolean; altKey: boolean }, mac = isMac,
 ): FormatAction | undefined {
   if (e.altKey || !(mac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey)) return undefined;
   // Shift turns the digits into symbols that depend on the keyboard layout.

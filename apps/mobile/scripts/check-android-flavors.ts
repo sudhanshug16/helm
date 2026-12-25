@@ -11,7 +11,6 @@ type Named = { $: Record<string, string> };
 type Service = Named & { "intent-filter"?: { action?: Named[] }[]; "meta-data"?: Named[] };
 type Introspected = {
   version?: string;
-  extra?: { helmBuildFlavor?: string };
   android?: { package?: string; versionCode?: number };
   _internal: {
     modResults: {
@@ -61,7 +60,6 @@ const receivers = names(app?.receiver);
 const gradleFlavor = android.gradleProperties.filter((entry) => entry.type === "property" && entry.key === "helm.buildFlavor");
 
 check(config.android?.package === "dev.helm.mobile", `${flavor}: android.package is ${config.android?.package}`);
-check(config.extra?.helmBuildFlavor === flavor, `${flavor}: extra.helmBuildFlavor is ${config.extra?.helmBuildFlavor}`);
 check(app?.$["android:usesCleartextTraffic"] === "true", `${flavor}: usesCleartextTraffic is not enabled`);
 check(gradleFlavor.length === 1 && gradleFlavor[0]?.value === flavor, `${flavor}: gradle.properties helm.buildFlavor is ${JSON.stringify(gradleFlavor)}`);
 for (const permission of sms) check(permissions.includes(permission), `${flavor}: ${permission} missing`);
@@ -105,7 +103,7 @@ for (const invalid of ["not-a-version", "201.0.0", "0.1000.0", "0.1.10000"]) {
   check(introspect("sideload", invalid).code !== 0, `HELM_RELEASE_VERSION=${invalid} must be rejected`);
 }
 
-// app.config.ts throws on unknown flavors; the Expo CLI exits non-zero (it does not echo the message).
+// The @helm/android-control plugin throws on unknown flavors; the Expo CLI exits non-zero (it does not echo the message).
 check(introspect("bogus").code !== 0, "an invalid HELM_BUILD_FLAVOR must be rejected");
 
 if (failures.length) {

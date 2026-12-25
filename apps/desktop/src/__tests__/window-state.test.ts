@@ -424,7 +424,7 @@ function countingFs() {
   return { fs, writes };
 }
 
-function setup(opts: { displays?: DisplayInfo[]; bounds?: Rect; extra?: FakeWindow[] } = {}) {
+function setup(opts: { displays?: DisplayInfo[]; bounds?: Rect } = {}) {
   const dir = tempDir();
   const timers = new FakeTimers();
   const screen = new FakeScreen(opts.displays ?? [laptop, externalRight], laptop);
@@ -432,7 +432,7 @@ function setup(opts: { displays?: DisplayInfo[]; bounds?: Rect; extra?: FakeWind
   const { fs, writes } = countingFs();
   const logs: string[] = [];
   const handle = attachWindowStatePersistence(win, dir, screen, {
-    timers, fs, extraWindows: () => opts.extra ?? [], log: (m) => logs.push(m),
+    timers, fs, log: (m) => logs.push(m),
   });
   const read = () => JSON.parse(readFileSync(join(dir, WINDOW_STATE_FILE), "utf8")) as SavedWindowState;
   return { dir, timers, screen, win, writes, logs, handle, read };
@@ -580,21 +580,15 @@ describe("attachWindowStatePersistence", () => {
     expect(inside(win.getNormalBounds(), laptop.workArea)).toBe(true);
   });
 
-  test("popped-out windows are kept visible too; minimized and fullscreen ones are skipped", () => {
-    const pop = new FakeWindow({ x: 2500, y: 300, width: 900, height: 600 }, [520, 420]);
-    const minimized = new FakeWindow({ x: 2500, y: 300, width: 900, height: 600 }, [520, 420]);
-    minimized.minimized = true;
-    const full = new FakeWindow({ x: 2500, y: 300, width: 900, height: 600 }, [520, 420]);
-    full.fullScreen = true;
-    const { screen, timers, win } = setup({ extra: [pop, minimized, full] });
-    screen.displays = [laptop];
-    screen.emit("display-removed", {}, externalRight);
-    timers.advance(100);
-    expect(inside(pop.getBounds(), laptop.workArea)).toBe(true);
-    expect(pop.getBounds().width).toBe(900);
-    expect(minimized.setBoundsCalls).toHaveLength(0);
-    expect(full.setBoundsCalls).toHaveLength(0);
-    expect(win.setBoundsCalls).toHaveLength(0);
+  test("minimized and fullscreen windows are not moved on a display change", () => {
+    for (const flag of ["minimized", "fullScreen"] as const) {
+      const { win, screen, timers } = setup({ bounds: { x: 2500, y: 300, width: 900, height: 600 } });
+      win[flag] = true;
+      screen.displays = [laptop];
+      screen.emit("display-removed", {}, externalRight);
+      timers.advance(100);
+      expect(win.setBoundsCalls).toHaveLength(0);
+    }
   });
 
   test("restoring a window minimized across a monitor change rescues it", () => {

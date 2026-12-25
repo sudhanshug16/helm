@@ -111,7 +111,7 @@ import { Project, ProjectCreateInput, ProjectUpdateInput } from "./projects";
 import { Skill, SkillId, SkillSlug, SkillUpsertInput } from "./skills";
 import { BrowserCapability, BrowserTabInfo, PeerSyncProgress, PodNode, PodStatus } from "./mesh";
 import { Allowance, DecisionRequest, DecisionResolution, DecisionStatus, QuietTimeConfig } from "./policy";
-import { AuthzVerdictRecord, HabitId, HabitStance, HabitUpsertInput, UserHabit } from "./habits";
+import { HabitId, HabitStance, HabitUpsertInput, UserHabit } from "./habits";
 import { InternalModelConfig, InternalModelConfigPatch, InternalModelMode } from "./internal-model";
 import { T3CodeConfig, T3CodeConfigPatch, T3CodeConnectInput, T3CodeStatus, T3CodeWatch } from "./t3-code";
 import { DeviceTabSnapshot, PodBrowserTab, PodTabsSnapshot, WebApp, WebAppUpsertInput } from "./browser-workspace";
@@ -953,11 +953,6 @@ export const RpcMethods = {
     "Legacy: switch a structured habit's stance (allow / always ask). Kept for older clients.",
   ),
   "habits.delete": method(z.object({ id: HabitId }), z.object({ ok: z.literal(true) }), "Delete a habit."),
-  "authz.verdicts.list": method(
-    z.object({ threadId: z.string().optional(), runId: z.string().optional(), limit: z.number().int().min(1).max(500).default(100) }).default({ limit: 100 }),
-    z.object({ verdicts: z.array(AuthzVerdictRecord) }),
-    "Legacy authorization verdicts recorded on this pod by the retired authorization judge (diagnostics), newest first.",
-  ),
 
   /* projects */
   "projects.list": method(

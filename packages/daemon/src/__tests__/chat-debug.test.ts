@@ -1,13 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { ChatDebugSnapshotSchema, formatChatDebugUri, type ChatDebugInspectResult, type StudioAskTurn, type StudioOp, helmAgentTemplate } from "@helm/protocol";
 import { z } from "zod";
-// A real Helm Hub, imported by path so the daemon keeps no package dependency on @helm/hub.
-import { createHubServer } from "../../../hub/src/server";
 import { matchingLogLines } from "../debug/chat-debug";
 import { cleanupDirs, OWNER_TOKEN, startDaemon, until, type TestDaemon } from "./helpers";
+import { startHub } from "./hub-helper";
 
 const HELM_ROLE = helmAgentTemplate();
 
@@ -220,20 +216,8 @@ describe("chat debug: Studio App Editor", () => {
 
 describe("chat debug: Hub publishing", () => {
   test("publishChat needs a configured Hub, then returns shareable links that serve the redacted report", async () => {
-    const hubDir = mkdtempSync(join(tmpdir(), "helm-hub-debug-e2e-"));
-    const hub = createHubServer({ dataDir: hubDir, env: {}, log: () => {} });
-    hub.listen(0);
-    cleanups.push(async () => {
-      await hub.close();
-      rmSync(hubDir, { recursive: true, force: true });
-    });
-    const created = await fetch(`${hub.ctx.publicUrl}/api/admin/users`, {
-      method: "POST",
-      headers: { authorization: `Bearer ${hub.adminKey}`, "content-type": "application/json" },
-      body: JSON.stringify({ email: "dbg@acme.test", name: "Dbg" }),
-    });
-    const memberKey = ((await created.json()) as { apiKey: { key: string } }).apiKey.key;
-
+    const { hub, memberKey, stop } = await startHub("dbg@acme.test");
+    cleanups.push(stop);
     const t = await daemon({ env: { HUB_KEY: memberKey } });
     const { threadId, release } = await stuckThread(t);
 

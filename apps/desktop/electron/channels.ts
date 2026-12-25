@@ -162,7 +162,6 @@ export const EVENTS = {
   overlayState: "helm-overlay-state",
   tabNotificationClick: "helm-tab-notification-click",
   tabTargetUrl: "helm-tab-target-url",
-  tabLoading: "helm-tab-loading",
   /** Main → tab preload: whether the page is really focused (host window key + tab on screen + tab holds focus). */
   tabFocusState: "helm-tab-focus-state",
   dictationToggle: "helm-dictation-toggle",

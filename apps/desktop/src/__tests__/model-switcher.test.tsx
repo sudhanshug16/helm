@@ -1,14 +1,13 @@
 import { describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { ACP_DEFAULT_ALLOWED_TOOLS, ACP_DEFAULT_MODEL, ACP_DEFAULT_POLICY_RULES, newId, nowIso, type AgentId, type AgentRole, type ModelConfig, helmAgentTemplate } from "@helm/protocol";
-import { AgentDrawer } from "../components/AgentDrawer";
 import { primeAcpModels } from "../components/ModelPicker";
 import { buildSwitchedRoleTemplate, ModelSwitcher, modelTriggerLabel } from "../components/ModelSwitcher";
 import { storeHarness } from "./helpers/store";
 
 const HELM_ROLE = helmAgentTemplate();
 
-const { renderState } = storeHarness();
+storeHarness();
 
 function makeRole(modelConfig: ModelConfig, extra: Partial<AgentRole> = {}): AgentRole {
   return {
@@ -104,13 +103,5 @@ describe("ModelSwitcher UI", () => {
     expect(open).toContain("OpenAI");
     expect(open).toContain("claude-sonnet-4-6");
     expect(open).toContain("Reasoning effort");
-  });
-
-  test("AgentDrawer includes the inline model switcher in its composer", () => {
-    const role = makeRole({ provider: "acp", model: "gemini-4-neon", acpPreset: "antigravity-acp" });
-    renderState({ roles: [role], threads: [], browserTabs: [], webApps: [] });
-    const html = renderToStaticMarkup(<AgentDrawer />);
-    expect(html).toContain("data-model-switcher");
-    expect(html).toContain("Antigravity · gemini-4-neon");
   });
 });

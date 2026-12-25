@@ -44,18 +44,6 @@ export function parsePopoutKey(raw: string | null | undefined): PopoutTarget | u
   return undefined;
 }
 
-/**
- * A canonical key, or a bare legacy Web App id (older `popOutApp(appId)` callers) as `app:<appId>`.
- * A bare id that collides with the `app:` / `section:` prefixes is never reinterpreted.
- */
-export function normalizePopoutKey(raw: string | null | undefined): PopoutKey | undefined {
-  if (typeof raw !== "string") return undefined;
-  const parsed = parsePopoutKey(raw);
-  if (parsed) return parsed.key;
-  if (raw.startsWith("app:") || raw.startsWith("section:") || !raw.trim()) return undefined;
-  return popoutKeyForApp(raw);
-}
-
 /** The pop-out a shell window was opened for (`?popout=<key>`), if any. */
 export function popoutTargetFromSearch(search: string): PopoutTarget | undefined {
     return parsePopoutKey(new URLSearchParams(search).get(POPOUT_QUERY_PARAM));

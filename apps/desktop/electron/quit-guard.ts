@@ -20,7 +20,7 @@ import { join } from "node:path";
 import { BrowserWindow, screen } from "electron";
 import { diag } from "./diagnostics";
 import { preventPanelActivation } from "./mac-panel";
-import type { Rect } from "./window-state";
+import { writeJsonAtomic, type Rect } from "./window-state";
 
 // --- Preference persistence ----------------------------------------------------------------------
 
@@ -57,16 +57,7 @@ export function loadQuitGuardPrefs(userDataDir: string, fs: QuitGuardFs = nodeFs
 
 /** Atomic write (temp file + rename, like `window-state.ts`). Throws on failure. */
 export function saveQuitGuardPrefs(userDataDir: string, prefs: QuitGuardPrefs, fs: QuitGuardFs = nodeFs): void {
-  const file = join(userDataDir, QUIT_GUARD_FILE);
-  const tmp = `${file}.${process.pid}.tmp`;
-  fs.mkdirSync(userDataDir, { recursive: true });
-  try {
-    fs.writeFileSync(tmp, `${JSON.stringify({ warnBeforeQuit: prefs.warnBeforeQuit }, null, 2)}\n`);
-    fs.renameSync(tmp, file);
-  } catch (error) {
-    try { fs.rmSync(tmp, { force: true }); } catch { /* ignore */ }
-    throw error;
-  }
+  writeJsonAtomic(join(userDataDir, QUIT_GUARD_FILE), { warnBeforeQuit: prefs.warnBeforeQuit }, fs);
 }
 
 export interface QuitGuardStore {
@@ -126,9 +117,7 @@ export class QuitGuardController<W = unknown> {
     this.now = opts.now ?? Date.now;
     this.schedule = opts.setTimeout ?? ((fn, ms) => setTimeout(fn, ms));
     this.cancel = opts.clearTimeout ?? ((handle) => clearTimeout(handle as ReturnType<typeof setTimeout>));
-    let enabled: boolean = DEFAULT_QUIT_GUARD_PREFS.warnBeforeQuit;
-    try { enabled = opts.store.load().warnBeforeQuit; } catch { /* default */ }
-    this.enabled = enabled;
+    this.enabled = opts.store.load().warnBeforeQuit;
   }
 
   isEnabled(): boolean {

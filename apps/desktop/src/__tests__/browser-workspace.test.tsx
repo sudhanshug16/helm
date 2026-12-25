@@ -10,7 +10,7 @@ import {
 } from "../lib/browser";
 import { AppShell } from "../components/AppShell";
 import { AgentsNav, BrowserTabRow, PrimaryNav } from "../components/SidebarNav";
-import { AgentDrawer, resolveTabContext } from "../components/AgentDrawer";
+import { resolveTabContext } from "../components/ChatPane";
 import { BrowserView } from "../views/BrowserView";
 import { BoardView } from "../views/BoardView";
 import { fakeTransport, storeHarness } from "./helpers/store";
@@ -105,14 +105,14 @@ describe("store actions", () => {
     const data = await snapshot(modern as unknown as Parameters<typeof snapshot>[0], new AbortController().signal);
     expect(data.webApps).toEqual([slack]);
     expect(data.browserTabs?.map((item) => item.tabId)).toEqual([1]);
-    expect(data).toMatchObject({ browserAvailable: true, browserEngine: "chromium" });
+    expect(data).toMatchObject({ browserEngine: "chromium" });
 
     const legacy = { ...base, callSystem: async (method: string) => { throw new Error(`method_not_found: ${method}`); } };
     const old = await snapshot(legacy as unknown as Parameters<typeof snapshot>[0], new AbortController().signal);
     // No Web Apps key: a fresh connect spreads this over `emptySnapshot()`, so the list is `[]`.
     expect("webApps" in old).toBe(false);
     expect({ ...initial, ...old }.webApps).toEqual([]);
-    expect(old).toMatchObject({ browserTabs: [], browserAvailable: false });
+    expect(old).toMatchObject({ browserTabs: [] });
   });
 
   test("snapshot (refreshLive): a transient browser.apps.list failure keeps loaded Web Apps and never wipes native ones", async () => {
@@ -202,7 +202,7 @@ describe("store actions", () => {
     const store = useHelmStore.getState();
     await store.openBrowserTab({ url: "https://linear.app/", activate: true });
     expect(calls[0]).toEqual({ method: "browser.tabs.open", params: { url: "https://linear.app/", activate: true } });
-    expect(useHelmStore.getState()).toMatchObject({ activeBrowserTabId: 2, browserAvailable: true });
+    expect(useHelmStore.getState()).toMatchObject({ activeBrowserTabId: 2 });
     expect(useHelmStore.getState().browserTabs.map((item) => item.tabId)).toEqual([1, 2]);
 
     await store.updateBrowserTab({ tabId: 2, pinned: true });
@@ -239,18 +239,13 @@ describe("store actions", () => {
     expect(useHelmStore.getState()).toMatchObject({ section: "agents", threadId: undefined });
   });
 
-  test("openBrowser, agent drawer toggles, and stream meta frames", () => {
+  test("openBrowser and stream meta frames", () => {
     const store = useHelmStore.getState();
     expect(store.section).toBe("board");
     store.openBrowser(3);
     expect(useHelmStore.getState()).toMatchObject({ section: "browser", activeBrowserTabId: 3 });
     store.openBrowser();
     expect(useHelmStore.getState().activeBrowserTabId).toBe(3);
-    expect(useHelmStore.getState().agentDrawerOpen).toBe(false);
-    store.toggleAgentDrawer();
-    expect(useHelmStore.getState().agentDrawerOpen).toBe(true);
-    store.toggleAgentDrawer(false);
-    expect(useHelmStore.getState().agentDrawerOpen).toBe(false);
     store.receiveBrowserTab(tab({ tabId: 3, title: "Loading", loading: true }));
     store.receiveBrowserTab(tab({ tabId: 3, title: "Ready" }));
     expect(useHelmStore.getState().browserTabs).toHaveLength(1);
@@ -347,12 +342,11 @@ describe("BrowserView", () => {
     expect(html).toContain('aria-label="Open URL"');
   });
 
-  test("Web App mode has browser chrome (Address Bar, no title header); the drawer docks when open", () => {
+  test("Web App mode has browser chrome (Address Bar, no title header)", () => {
     const slack = app({ id: "app_slack" });
     renderState({
       mode: "live", section: "app", activeAppId: "app_slack", webApps: [slack], roles: [orchestrator], defaultRoleId: orchestrator.id,
       browserTabs: [tab({ tabId: 8, title: "Slack | #ops", url: "https://app.slack.com/client", appId: "app_slack", agentActive: true })],
-      agentDrawerOpen: true,
     });
     const html = renderToStaticMarkup(<BrowserView />);
     expect(html).toContain('data-webapp-mode="app_slack"');
@@ -360,9 +354,6 @@ describe("BrowserView", () => {
     expect(html).toContain('aria-label="Address"');
     expect(html).not.toContain('role="tablist"');
     expect(html).toContain("Agent is controlling this tab");
-    expect(html).toContain('aria-label="Agent drawer"');
-    expect(html).toContain("Tab: Slack · app.slack.com");
-    expect(html).toContain('aria-label="Open full view"');
   });
 
   test("paused tabs offer Resume agent", () => {
@@ -382,14 +373,6 @@ describe("BrowserView", () => {
     expect(pinned).toContain('aria-label="Pinned"');
     expect(pinned).toContain('data-pinned="true"');
     expect(pinned).not.toContain('aria-label="Close Two"');
-  });
-
-  test("AgentDrawer talks to Helm, the one agent", () => {
-    renderState({ mode: "live", roles: [{ ...builder, name: "Legacy Builder" }], defaultRoleId: builder.id });
-    const html = renderToStaticMarkup(<AgentDrawer />);
-    expect(html).toContain("data-helm-title");
-    expect(html).toContain("Ask Helm");
-    expect(html).not.toContain("Legacy Builder");
   });
 });
 

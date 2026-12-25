@@ -34,7 +34,7 @@ import {
 } from "lucide-react";
 import type { ClipRecord, HubStatus } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
-import { cx, EmptyState, Panel, Pill, Segmented, Spinner, Toggle, useAction, ViewHeader } from "../components/ui";
+import { cx, EmptyState, openExternal, Panel, Pill, Segmented, Spinner, Toggle, useAction, ViewHeader } from "../components/ui";
 import {
   cancelClipRecording,
   getClipPreviewStream,
@@ -132,8 +132,9 @@ export function ClipsView() {
     try {
       const res = await callSystem("clips.list", {});
       setClips(res.clips);
-    } catch {
-      /* pod may not support clips yet */
+    } catch (e) {
+      // Pods without Clips support answer "unknown method".
+      if (!/method_not_found|unknown method/i.test(errorText(e))) notify(errorText(e));
     } finally {
       setLoading(false);
     }
@@ -143,7 +144,7 @@ export function ClipsView() {
         setSpools(recoverableSpools(list));
       } catch { /* ignore */ }
     }
-  }, [callSystem, clipsBridge]);
+  }, [callSystem, clipsBridge, notify]);
 
   const loadStudioDevices = useCallback(async () => {
     if (permsBridge) {
@@ -318,8 +319,10 @@ export function ClipsView() {
             selectedClip.summary ? `Summary: ${selectedClip.summary}` : "",
             selectedClip.transcript ? `Transcript:\n${selectedClip.transcript}` : "",
           ].filter(Boolean).join("\n\n");
-          void navigator.clipboard.writeText(snippet).catch(() => {});
-          notify("Opened Chat & copied clip context to clipboard");
+          void navigator.clipboard.writeText(snippet).then(
+            () => notify("Opened Chat & copied clip context to clipboard"),
+            (e: unknown) => notify(errorText(e)),
+          );
         }}
       />
     );
@@ -908,11 +911,7 @@ function ClipDetailView({
           <button
             type="button"
             className="btn btn-sm"
-            onClick={() => {
-              const bridge = getDesktopBridge();
-              if (bridge) void bridge.externalUrl(watchUrl, true);
-              else window.open(watchUrl, "_blank", "noopener");
-            }}
+            onClick={() => void openExternal(watchUrl).catch((e: unknown) => notify(errorText(e)))}
           >
             <ExternalLink size={12} /> Watch Page
           </button>
@@ -955,7 +954,6 @@ function ClipDetailView({
                 if (Number.isFinite(d) && d > 0) {
                   const ms = Math.round(d * 1000);
                   setMediaDurationMs(ms);
-                  if (!clip.trimEndMs) setTrimEndMs(ms);
                 }
                 if (trimStartMs > 0) e.currentTarget.currentTime = trimStartMs / 1000;
               }}
@@ -1225,11 +1223,7 @@ export function ClipHubShareBar({ clip, hubConnected, onUpdated }: { clip: ClipR
   const copy = (url: string) => {
     void navigator.clipboard.writeText(url).then(() => notify("Copied Hub link"), (e: unknown) => notify(errorText(e)));
   };
-  const open = (url: string) => {
-    const bridge = getDesktopBridge();
-    if (bridge) void bridge.externalUrl(url, true);
-    else window.open(url, "_blank", "noopener");
-  };
+  const open = (url: string) => void openExternal(url).catch((e: unknown) => notify(errorText(e)));
   const uploading = busy || share?.status === "uploading";
   const watchUrl = share?.watchUrl;
 

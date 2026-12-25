@@ -1,4 +1,4 @@
-import { useEffect, useState, type ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { Blocks } from "lucide-react";
 import type { AutomationKind } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
@@ -34,9 +34,6 @@ export function AppsView({ initialMode, automationsInitial, api }: {
   const mode = localMode ?? storeMode;
   const [studioFocused, setStudioFocused] = useState(false);
   const focused = studioFocused && mode === "apps";
-
-  // Focus mode belongs to the Studio instance that reported it; leaving Studio drops it.
-  useEffect(() => { if (mode !== "apps") setStudioFocused(false); }, [mode]);
 
   const select = (next: AppsMode) => {
     if (next === mode) return;

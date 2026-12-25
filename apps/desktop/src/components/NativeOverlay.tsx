@@ -58,14 +58,13 @@ export function useElementRect(ref: RefObject<HTMLElement | null>, active: boole
 /**
  * Drive one floating chrome overlay `WebContentsView` (Helm Desktop) from shell state.
  * `payload` undefined (or the native viewport hidden) hides it. Actions from the overlay page
- * arrive in `onAction`. Returns whether the native overlay is in use (callers render the DOM
- * fallback otherwise).
+ * arrive in `onAction`.
  */
 export function useNativeOverlay(
   slot: OverlaySlot,
   payload: { bounds: OverlayRect; state: OverlayState; focusToken?: number } | undefined,
   onAction: (action: OverlayAction) => void,
-): boolean {
+): void {
   const native = useHelmStore((state) => state.nativeBrowser);
   const hidden = useHelmStore(nativeViewportHidden);
   const supported = !!native?.setOverlay;
@@ -99,5 +98,4 @@ export function useNativeOverlay(
   }, [native, slot, supported, serialized, theme]);
 
   useEffect(() => () => { native?.setOverlay?.({ slot, visible: false }); }, [native, slot]);
-  return supported;
 }

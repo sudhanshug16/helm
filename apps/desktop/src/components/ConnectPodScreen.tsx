@@ -1,12 +1,13 @@
 import { useEffect, useState } from "react";
 import { ArrowRight, Check, ChevronDown, Cloud, Copy, Eye, EyeOff, Gauge, Globe, KeyRound, Laptop, Play, RotateCw, ShieldAlert, WifiOff } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
+import { urlHost } from "../lib/browser";
 import { isDesktop } from "../lib/desktop-bridge";
 import { DEFAULT_DAEMON } from "../lib/helm-client";
 import { pendingHubOnboarding, setPendingHubOnboarding } from "../lib/hub";
 import { hostOf, latencyText, mergePodsIntoConfig, parsePodTarget, podChoices, type PodChoice, type PodProbe, type SharedPodConfig } from "../lib/pod-config";
 import { useHelmStore } from "../store/useHelmStore";
-import { cx, Dot, Spinner } from "./ui";
+import { cx, Dot, Spinner, useCopy } from "./ui";
 import logo from "../../assets/icons/icon.png";
 
 const snippets = [
@@ -15,16 +16,8 @@ const snippets = [
 ];
 
 function CopySnippet({ label, command }: { label: string; command: string }) {
-  const [copied, setCopied] = useState(false);
-  useEffect(() => {
-    if (!copied) return;
-    const timer = setTimeout(() => setCopied(false), 1400);
-    return () => clearTimeout(timer);
-  }, [copied]);
-  return <button type="button" title={`Copy “${command}”`} onClick={() => {
-    void navigator.clipboard.writeText(command).then(() => setCopied(true))
-      .catch(() => useHelmStore.getState().notify("Clipboard is unavailable. Select the command to copy it."));
-  }} className="group flex h-9 w-full items-center gap-2.5 rounded-lg border border-line bg-field px-3 text-left transition-colors hover:border-line-2 hover:bg-hover">
+  const { copied, copy } = useCopy(1400);
+  return <button type="button" title={`Copy “${command}”`} onClick={() => copy(command)} className="group flex h-9 w-full items-center gap-2.5 rounded-lg border border-line bg-field px-3 text-left transition-colors hover:border-line-2 hover:bg-hover">
     <span className="font-mono text-xs text-fg-3 select-none">$</span>
     <code className="flex-1 truncate font-mono text-sm text-fg">{command}</code>
     <span className="text-2xs text-fg-3 group-hover:hidden">{label}</span>
@@ -178,7 +171,7 @@ export function ConnectPodScreen() {
   useEffect(() => { setUrl(origin); }, [origin]);
   useEffect(() => { if (needsToken) setShowToken(true); }, [needsToken]);
 
-  const host = (() => { try { return new URL(origin).host; } catch { return origin; } })();
+  const host = urlHost(origin);
   const status = startingLocalPod
     ? { icon: <Spinner size={13} />, text: "Starting Helm on this computer…" }
     : findingPod

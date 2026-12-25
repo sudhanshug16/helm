@@ -185,22 +185,18 @@ ipcRenderer.on(EVENTS.tabNotificationClick, (_event, id: unknown) => {
 });
 
 // ---------------------------------------------------------------------------
-// Zero-layout-shift floating overlays (bottom-left link preview & frameless
-// top loading bar) rendered inside a closed Shadow DOM in the isolated preload
-// world. Uses CSSOM property setters + Web Animations API so strict page CSP
-// (`style-src 'none'`) never logs a violation and page layout never shifts.
+// Zero-layout-shift floating overlay (bottom-left link preview) rendered inside
+// a closed Shadow DOM in the isolated preload world. Uses CSSOM property setters
+// so strict page CSP (`style-src 'none'`) never logs a violation and page layout
+// never shifts.
 // ---------------------------------------------------------------------------
 interface TabOverlayElements {
   host: HTMLDivElement;
   pill: HTMLDivElement;
-  loaderTrack: HTMLDivElement;
-  loaderBar: HTMLDivElement;
-  loaderAnim?: Animation;
 }
 
 let overlayEls: TabOverlayElements | null = null;
 let pendingTargetUrl = "";
-let pendingLoading = false;
 let mountScheduled = false;
 
 function ensureTabOverlay(): TabOverlayElements | null {
@@ -234,43 +230,6 @@ function ensureTabOverlay(): TabOverlayElements | null {
 
   const shadow = host.attachShadow({ mode: "closed" });
 
-  const loaderTrack = document.createElement("div");
-  Object.assign(loaderTrack.style, {
-    position: "fixed",
-    top: "0",
-    left: "0",
-    right: "0",
-    height: "2px",
-    overflow: "hidden",
-    pointerEvents: "none",
-    backgroundColor: "rgba(56, 189, 248, 0.16)",
-    opacity: "0",
-    visibility: "hidden",
-    transition: "opacity 120ms ease",
-  });
-
-  const loaderBar = document.createElement("div");
-  Object.assign(loaderBar.style, {
-    position: "absolute",
-    top: "0",
-    bottom: "0",
-    left: "0",
-    width: "35%",
-    borderRadius: "9999px",
-    backgroundColor: "#38bdf8",
-    willChange: "transform",
-  });
-  loaderTrack.appendChild(loaderBar);
-
-  let loaderAnim: Animation | undefined;
-  if (typeof loaderBar.animate === "function") {
-    loaderAnim = loaderBar.animate(
-      [{ transform: "translateX(-100%)" }, { transform: "translateX(380%)" }],
-      { duration: 1200, iterations: Infinity, easing: "ease-in-out" },
-    );
-    loaderAnim.pause();
-  }
-
   const pill = document.createElement("div");
   Object.assign(pill.style, {
     position: "fixed",
@@ -297,16 +256,15 @@ function ensureTabOverlay(): TabOverlayElements | null {
     transition: "opacity 100ms ease",
   });
 
-  shadow.appendChild(loaderTrack);
   shadow.appendChild(pill);
   root.appendChild(host);
 
-  overlayEls = { host, pill, loaderTrack, loaderBar, loaderAnim };
+  overlayEls = { host, pill };
   return overlayEls;
 }
 
 function syncTabOverlay(): void {
-  if (!pendingTargetUrl && !pendingLoading && !overlayEls) return;
+  if (!pendingTargetUrl && !overlayEls) return;
   const els = ensureTabOverlay();
   if (!els) return;
 
@@ -318,25 +276,10 @@ function syncTabOverlay(): void {
     els.pill.style.opacity = "0";
     els.pill.style.visibility = "hidden";
   }
-
-  if (pendingLoading) {
-    els.loaderTrack.style.visibility = "visible";
-    els.loaderTrack.style.opacity = "1";
-    els.loaderAnim?.play();
-  } else {
-    els.loaderTrack.style.opacity = "0";
-    els.loaderTrack.style.visibility = "hidden";
-    els.loaderAnim?.pause();
-  }
 }
 
 ipcRenderer.on(EVENTS.tabTargetUrl, (_event, url: unknown) => {
   pendingTargetUrl = typeof url === "string" ? url : "";
-  syncTabOverlay();
-});
-
-ipcRenderer.on(EVENTS.tabLoading, (_event, loading: unknown) => {
-  pendingLoading = Boolean(loading);
   syncTabOverlay();
 });
 

@@ -147,7 +147,7 @@ export class HabitStore {
    * habit (`actionKey: "context"`) is always a new row; a legacy dotted key updates its
    * `(actionKey, targetPattern)` row. Restores an archived habit.
    */
-  upsert(input: HabitUpsertInput, opts: { evidenceDelta?: number; confirmed?: boolean } = {}): UserHabit {
+  upsert(input: HabitUpsertInput): UserHabit {
     const p = HabitUpsertInput.parse(input);
     const habit = this.ctx.db.tx(() => {
       const before = p.id
@@ -164,9 +164,9 @@ export class HabitStore {
           target_pattern: p.targetPattern,
           context_summary: p.contextSummary,
           stance: p.stance,
-          evidence_count: Math.max(0, opts.evidenceDelta ?? 0),
+          evidence_count: 0,
           evidence_refs_json: JSON.stringify(mergeRefs([], p.evidenceRefs)),
-          last_confirmed_at: opts.confirmed ? now : null,
+          last_confirmed_at: null,
           archived_at: null,
           created_at: now,
           updated_at: now,
@@ -178,9 +178,8 @@ export class HabitStore {
         target_pattern: p.targetPattern,
         context_summary: p.contextSummary,
         stance: p.stance,
-        evidence_count: before.evidenceCount + Math.max(0, opts.evidenceDelta ?? 0),
+        evidence_count: before.evidenceCount,
         evidence_refs_json: JSON.stringify(mergeRefs(before.evidenceRefs, p.evidenceRefs)),
-        ...(opts.confirmed ? { last_confirmed_at: now } : {}),
         archived_at: null,
         updated_at: now,
       });

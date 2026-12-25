@@ -1,6 +1,6 @@
 import { McpServerConfig } from "@helm/protocol";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { writePrivateJson } from "../config";
 import { SecretStore } from "../secrets";
 import { childEnv } from "../util/child-path";
 import { errorMessage, type Logger } from "../util/log";
@@ -369,8 +369,7 @@ export class McpClientManager {
 
   private persist(): void {
     if (!this.file) return;
-    mkdirSync(dirname(this.file), { recursive: true, mode: 0o700 });
-    writeFileSync(this.file, JSON.stringify([...this.servers.values()], null, 2), { mode: 0o600 });
+    writePrivateJson(this.file, [...this.servers.values()]);
   }
 
   list(): McpServerConfig[] {

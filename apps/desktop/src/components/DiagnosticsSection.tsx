@@ -4,7 +4,6 @@ import { ChevronDown, ChevronRight, Copy, Cpu, Flag, FolderOpen, Moon, RefreshCw
 import { DIAG_LOG_CAP_NOTE } from "@helm/protocol";
 import { getDesktopBridge, type DesktopMemorySnapshot, type HelmDesktopBridge } from "../lib/desktop-bridge";
 import { buildDiagnosticsReport } from "../lib/diagnostics-bundle";
-import type { CallSystemFn, HubAutomationsApi } from "../lib/helm-client";
 import type { IssueContext } from "../lib/automations";
 import { errorText, useHelmStore } from "../store/useHelmStore";
 import { IssueReportModal } from "./IssueReportModal";
@@ -23,11 +22,7 @@ export function diagnosticsIssueContext(diagnostics: string): IssueContext {
  * Settings → General → Diagnostics: copy the 1-click redacted Diagnostics
  * bundle, file it with an issue, or open the local rotating logs folder.
  */
-export function DiagnosticsSection({ bridge: bridgeOverride, api, writeClipboard }: {
-  bridge?: HelmDesktopBridge | null;
-  api?: HubAutomationsApi;
-  writeClipboard?: (text: string) => Promise<void>;
-} = {}) {
+export function DiagnosticsSection({ bridge: bridgeOverride }: { bridge?: HelmDesktopBridge | null } = {}) {
   const { callSystem, origin, connected, notify } = useHelmStore(useShallow((s) => ({ callSystem: s.callSystem, origin: s.origin, connected: s.mode === "live", notify: s.notify })));
   const bridge = bridgeOverride === undefined ? getDesktopBridge() : bridgeOverride ?? undefined;
   const [busy, setBusy] = useState<"copy" | "report" | "logs" | "memory" | "sleep">();
@@ -51,7 +46,7 @@ export function DiagnosticsSection({ bridge: bridgeOverride, api, writeClipboard
 
   const build = () => buildDiagnosticsReport({
     ...(bridge ? { bridge } : {}),
-    callSystem: callSystem as CallSystemFn,
+    callSystem,
     podConnected: connected,
     origin,
     ...(typeof navigator !== "undefined" ? { userAgent: navigator.userAgent } : {}),
@@ -65,7 +60,7 @@ export function DiagnosticsSection({ bridge: bridgeOverride, api, writeClipboard
 
   const copy = () => run("copy", async () => {
     const { text } = await build();
-    await (writeClipboard ?? ((value: string) => navigator.clipboard.writeText(value)))(text);
+    await navigator.clipboard.writeText(text);
     notify("Copied diagnostics bundle");
   });
   const report = () => run("report", async () => {
@@ -133,6 +128,6 @@ export function DiagnosticsSection({ bridge: bridgeOverride, api, writeClipboard
         </div>}
       </>}
     </div>}
-    {reporting && <IssueReportModal context={reporting} {...(api ? { api } : {})} onClose={() => setReporting(undefined)} />}
+    {reporting && <IssueReportModal context={reporting} onClose={() => setReporting(undefined)} />}
   </section>;
 }

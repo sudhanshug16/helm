@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef } from "react";
-import type { AutomationUiRenderResult, AutomationUiTone } from "@helm/protocol";
+import type { AutomationUiRenderResult } from "@helm/protocol";
 import type { HubAutomationsApi } from "../lib/helm-client";
 import type { IssueDraft } from "../lib/automations";
 import { errorText } from "../store/useHelmStore";
@@ -99,7 +99,6 @@ ${html}
 
 /* ------------------------------ parent-side bridge ------------------------------ */
 
-export type SandboxTone = AutomationUiTone;
 interface WindowLike { postMessage(message: unknown, targetOrigin: string): void }
 
 export interface SandboxBridgeOptions {
@@ -112,11 +111,10 @@ export interface SandboxBridgeOptions {
   getParams?: () => Record<string, unknown>;
   onShellReady?: () => void;
   onResult?: (result: AutomationUiRenderResult, params?: Record<string, unknown>) => void;
-  onToast?: (message: string, tone: SandboxTone) => void;
+  onToast?: (message: string) => void;
   onFlagIssue?: (draft: IssueDraft) => void;
 }
 
-const TONES = new Set<SandboxTone>(["neutral", "accent", "ok", "warn", "danger"]);
 const isRecord = (value: unknown): value is Record<string, unknown> => !!value && typeof value === "object" && !Array.isArray(value);
 
 /** Deep-copy untrusted JSON-ish data from the frame (drops functions / cycles, caps the size). */
@@ -179,8 +177,7 @@ export function createSandboxBridge(options: SandboxBridgeOptions) {
         }
         case "toast": {
           const message = typeof data.message === "string" ? data.message.slice(0, 300) : "";
-          const tone = TONES.has(data.tone as SandboxTone) ? data.tone as SandboxTone : "neutral";
-          if (message) options.onToast?.(message, tone);
+          if (message) options.onToast?.(message);
           reply(id, { ok: true });
           return "handled";
         }
@@ -205,16 +202,15 @@ export function createSandboxBridge(options: SandboxBridgeOptions) {
 
 /* ------------------------------ component ------------------------------ */
 
-export function AppSandboxFrame({ automationId, automationName, html, initialData, api, params, onResult, onToast, onFlagIssue, height = 560, nonce: fixedNonce }: {
+export function AppSandboxFrame({ automationId, automationName, html, initialData, api, params, onResult, onToast, onFlagIssue }: {
   automationId: string; automationName?: string; html: string; initialData?: unknown;
   api: Pick<HubAutomationsApi, "automationsRunUiAction" | "automationsRenderUi">;
   params?: Record<string, unknown>;
   onResult?: SandboxBridgeOptions["onResult"]; onToast?: SandboxBridgeOptions["onToast"]; onFlagIssue?: SandboxBridgeOptions["onFlagIssue"];
-  height?: number; nonce?: string;
 }) {
   const frame = useRef<HTMLIFrameElement>(null);
   // A fresh nonce per document: a reload never accepts the previous document's messages.
-  const nonce = useMemo(() => fixedNonce ?? newSandboxNonce(), [fixedNonce, html]);
+  const nonce = useMemo(() => newSandboxNonce(), [html]);
   const latest = useRef({ params, onResult, onToast, onFlagIssue, initialData });
   latest.current = { params, onResult, onToast, onFlagIssue, initialData };
   const delivered = useRef(false);
@@ -231,7 +227,7 @@ export function AppSandboxFrame({ automationId, automationName, html, initialDat
         frame.current?.contentWindow?.postMessage({ __helmAppHost: "render", doc: buildSandboxDocument({ html, initialData: latest.current.initialData, nonce }) }, "*");
       },
       onResult: (result, used) => latest.current.onResult?.(result, used),
-      onToast: (message, tone) => latest.current.onToast?.(message, tone),
+      onToast: (message) => latest.current.onToast?.(message),
       onFlagIssue: (draft) => latest.current.onFlagIssue?.(draft),
     });
     const listener = (event: MessageEvent) => { void handle(event); };
@@ -241,5 +237,5 @@ export function AppSandboxFrame({ automationId, automationName, html, initialDat
 
   return <iframe ref={frame} key={nonce} title={`${automationName ?? automationId} (sandboxed)`} src={SANDBOX_SHELL_URL}
     sandbox={SANDBOX_FLAGS} referrerPolicy="no-referrer" loading="eager" data-app-sandbox={automationId}
-    className="block w-full rounded-xl border border-line bg-surface" style={{ height }} />;
+    className="block w-full rounded-xl border border-line bg-surface" style={{ height: 560 }} />;
 }

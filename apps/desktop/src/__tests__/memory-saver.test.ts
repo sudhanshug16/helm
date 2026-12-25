@@ -438,7 +438,7 @@ describe("Lightweight pop-out hydration", () => {
 
   test("applyEvent ignores daemon task/run/message churn on browser pop-outs while the Agent Drawer is closed", () => {
     const base = useHelmStore.getState();
-    const popState = { ...base, popoutTarget: parsePopoutKey("app:slack"), agentDrawerOpen: false };
+    const popState = { ...base, popoutTarget: parsePopoutKey("app:slack") };
     const patch = applyEvent(popState, {
       type: "event.received",
       event: {

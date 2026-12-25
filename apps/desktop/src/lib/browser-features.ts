@@ -141,8 +141,7 @@ export function normalizeAddressWithPrefs(input: string, prefs?: Partial<Browser
   );
   if (looksLikeHost) {
     try {
-      const parsed = new URL(`https://${value}`);
-      if (parsed.protocol === "http:" || parsed.protocol === "https:") return parsed.toString();
+      return new URL(`https://${value}`).toString();
     } catch { /* fall through to search */ }
   }
   return buildSearchUrl(value, prefs);

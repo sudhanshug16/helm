@@ -43,10 +43,10 @@ import { promptImagePaths } from "../attachments/prompt";
 import { childEnv } from "../util/child-path";
 import { errorMessage } from "../util/log";
 import { abortError, InternalBackendUnavailableError, InternalToolUseError, type InternalCompletionRequest, type InternalCompletionResult } from "./bare-session";
-import { toReasoningEffort } from "./models";
+import { sortEfforts, toReasoningEffort } from "./models";
 import { findExecutable, type Env } from "./presets";
 import { nextCursor, promptKey, promptTurn, steeredCursor, volatileBlock, type VolatileCursor } from "./prompt";
-import type { AcpRunnerOptions, AcpTurnInput, AcpTurnResult } from "./runner";
+import { preview, updateRunSummary, type AcpRunnerOptions, type AcpTurnInput, type AcpTurnResult } from "./runner";
 
 /* -------------------------------------------------------------------------- */
 /* Wire types (subset of `codex app-server generate-ts`, codex-cli 0.176.0)    */
@@ -371,12 +371,6 @@ export interface CodexModelsParsed {
   defaultEffort?: ReasoningEffort;
 }
 
-const EFFORT_ORDER: readonly ReasoningEffort[] = ["none", "low", "medium", "high", "xhigh", "max"];
-const sortEfforts = (efforts: Iterable<ReasoningEffort | undefined>): ReasoningEffort[] => {
-  const set = new Set(efforts);
-  return EFFORT_ORDER.filter((e) => set.has(e));
-};
-
 /** Map `model/list` entries onto Helm's model catalog (hidden models dropped; unknown efforts like `ultra` skipped). */
 export function parseCodexModelList(data: readonly CodexModel[]): CodexModelsParsed {
   const models: AcpModelOption[] = [];
@@ -554,8 +548,6 @@ interface Turn {
   completed: Promise<CodexTurn>;
 }
 
-const MAX_PREVIEW = 4000;
-
 /** An in-flight `completeInternal` turn on its own ephemeral Codex thread. */
 interface InternalTurn {
   codexThreadId: string;
@@ -628,9 +620,6 @@ export class CodexAppServerRunner {
   private connecting?: Promise<Conn>;
   private readonly sessions = new Map<string, Session>();
   private readonly turnsByRun = new Map<string, Turn>();
-  private readonly threadLocks = new Map<string, Promise<void>>();
-  private readonly closeAfter = new Set<string>();
-  private unsubscribe?: () => void;
   private sweepTimer?: ReturnType<typeof setInterval>;
   /** Codex thread id → internal one-shot turn (`completeInternal`). */
   private readonly internal = new Map<string, InternalTurn>();
@@ -639,21 +628,14 @@ export class CodexAppServerRunner {
   constructor(private readonly opts: CodexAppServerRunnerOptions) {}
 
   start(): void {
-    if (this.unsubscribe) return;
-    this.unsubscribe = this.opts.core.subscribe((e) => {
-      if (e.type === "thread.updated" && e.thread.status === "archived") {
-        if (this.busy(e.thread.id)) this.closeAfter.add(e.thread.id);
-        else this.dropSession(e.thread.id);
-      }
-    });
+    if (this.sweepTimer) return;
     this.sweepTimer = setInterval(() => this.sweep(), 60_000);
     (this.sweepTimer as { unref?: () => void }).unref?.();
   }
 
   stop(): void {
-    this.unsubscribe?.();
-    this.unsubscribe = undefined;
     clearInterval(this.sweepTimer);
+    this.sweepTimer = undefined;
     for (const turn of this.turnsByRun.values()) this.releaseTurn(turn);
     this.conn?.proc.kill();
     this.conn = undefined;
@@ -809,11 +791,6 @@ export class CodexAppServerRunner {
     }
   }
 
-
-  busy(threadId: string): boolean {
-    return this.threadLocks.has(threadId);
-  }
-
   hasSession(threadId: string): boolean {
     return this.sessions.has(threadId);
   }
@@ -893,31 +870,8 @@ export class CodexAppServerRunner {
 
   /* --------------------------------- turns --------------------------------- */
 
+  /** One turn. `AcpRunner` serializes turns per thread before calling this. */
   async runTurn(input: AcpTurnInput): Promise<AcpTurnResult> {
-    const threadId = input.thread.id;
-    const prev = this.threadLocks.get(threadId) ?? Promise.resolve();
-    let unlock!: () => void;
-    const mine = new Promise<void>((r) => (unlock = r));
-    const chained = prev.then(() => mine);
-    this.threadLocks.set(threadId, chained);
-    await prev;
-    try {
-      return await this.turnLocked(input);
-    } finally {
-      unlock();
-      if (this.threadLocks.get(threadId) === chained) {
-        this.threadLocks.delete(threadId);
-        this.afterThreadIdle(input);
-      }
-    }
-  }
-
-  private afterThreadIdle(input: AcpTurnInput): void {
-    const threadId = input.thread.id;
-    if (this.closeAfter.delete(threadId)) this.dropSession(threadId);
-  }
-
-  private async turnLocked(input: AcpTurnInput): Promise<AcpTurnResult> {
     const { core } = this.opts;
     const messageId = newId("message") as MessageId;
     const cancelled = (toolCalls: ToolCall[] = []): AcpTurnResult => ({ text: "", messageId, toolCalls, stopReason: "cancelled" });
@@ -1207,7 +1161,7 @@ export class CodexAppServerRunner {
   private sweep(): void {
     const idleMs = 15 * 60_000;
     const now = Date.now();
-    for (const [threadId, s] of this.sessions) if (!this.busy(threadId) && now - s.lastUsed > idleMs) this.dropSession(threadId);
+    for (const [threadId, s] of this.sessions) if (!s.conn.turns.has(s.codexThreadId) && now - s.lastUsed > idleMs) this.dropSession(threadId);
     const c = this.conn;
     if (c && !this.sessions.size && !c.turns.size && !this.internal.size && now - c.lastUsed > idleMs) {
       this.conn = undefined;
@@ -1349,19 +1303,7 @@ export class CodexAppServerRunner {
 
   /** Live run telemetry via the run summary (`run.updated`), throttled. */
   private telemetry(turn: Turn, summary: string, important = false): void {
-    const { core } = this.opts;
-    const now = Date.now();
-    if (!important && now - turn.lastSummaryAt < 500) return;
-    const run = core.runs.get(turn.runId);
-    if (!run || run.status !== "running") return;
-    const text = summary.slice(0, 280);
-    if (run.summary === text) return; // unchanged: no op_log row, no run.updated
-    turn.lastSummaryAt = now;
-    try {
-      core.updateRunStatus(turn.runId, "running", { summary: text });
-    } catch {
-      // run finished concurrently
-    }
+    updateRunSummary(this.opts.core, turn, summary, important);
   }
 
   /* ----------------------- server → client: requests ------------------------ */
@@ -1566,16 +1508,4 @@ export function describeItem(item: CodexThreadItem): ItemDescription | undefined
 function grantedPermissions(requested: unknown): Record<string, unknown> {
   if (!requested || typeof requested !== "object") return {};
   return Object.fromEntries(Object.entries(requested as Record<string, unknown>).filter(([, v]) => v !== null && v !== undefined));
-}
-
-function preview(v: unknown): unknown {
-  if (v === undefined || v === null || typeof v !== "object") {
-    return typeof v === "string" && v.length > MAX_PREVIEW ? `${v.slice(0, MAX_PREVIEW)}…` : v;
-  }
-  try {
-    const text = JSON.stringify(v);
-    return text.length <= MAX_PREVIEW ? v : { truncated: text.slice(0, MAX_PREVIEW) };
-  } catch {
-    return String(v);
-  }
 }

@@ -4,11 +4,10 @@ import {
 } from "lucide-react";
 import type { AutomationRunTelemetry, AutomationUiActionDef, AutomationUiBlock, AutomationUiField, AutomationUiSpec, AutomationUiTone } from "@helm/protocol";
 import {
-  actionButtonClass, badgeTone, coerceFieldValues, dispatchUiAction, fieldDefaults, formatCell, nPlusOneIssueDraft, nPlusOneTone, pageInfo,
+  actionButtonClass, badgeTone, coerceFieldValues, dispatchUiAction, fieldDefaults, formatCell, nPlusOneTone, pageInfo,
   rowActionPayload, sortRows, telemetryParts, uiTone, uiToneBg, uiToneSoft, uiToneText, validateFields,
-  type FieldValues, type IssueContext, type PendingAction, type SortDir,
+  type FieldValues, type PendingAction, type SortDir,
 } from "../lib/automations";
-import { IssueReportModal } from "./IssueReportModal";
 import { cx, EmptyState, Markdown, Modal, Pill, Spinner } from "./ui";
 
 type Payload = Record<string, unknown>;
@@ -365,28 +364,18 @@ function Block({ block, ctx }: { block: AutomationUiBlock; ctx: RenderCtx }) {
 }
 
 /** Renders a structured `AutomationUiSpec` with Helm's UI Kit. */
-export function AppUiRenderer({ spec, telemetry, durationMs, runId, automationId, automationName, params = {}, busy = false, error, onAction, onParamsChange, onFlagIssue }: {
-  spec: AutomationUiSpec; telemetry?: AutomationRunTelemetry; durationMs?: number; runId?: string; automationId?: string; automationName?: string;
+export function AppUiRenderer({ spec, telemetry, durationMs, params = {}, busy = false, error, onAction, onParamsChange, onFlagIssue }: {
+  spec: AutomationUiSpec; telemetry?: AutomationRunTelemetry; durationMs?: number;
   params?: Payload; busy?: boolean; error?: string | null;
   onAction: AutomationActionHandler; onParamsChange: (params: Payload) => unknown;
-  /** Flag Issue from the telemetry strip; when omitted the renderer opens its own IssueReportModal. */
-  onFlagIssue?: (context: IssueContext) => void;
+  /** Flag Issue from the telemetry strip. */
+  onFlagIssue: () => void;
 }) {
   const [pending, setPending] = useState<PendingAction>();
-  const [flag, setFlag] = useState<IssueContext>();
   const ctx: RenderCtx = {
     busy, params, onParamsChange,
     request: (next) => dispatchUiAction(next, { confirm: setPending, run: onAction }),
   };
-  const flagIssue = telemetry && (() => {
-    const context: IssueContext = {
-      draft: telemetry.nPlusOneWarnings.length
-        ? nPlusOneIssueDraft({ warnings: telemetry.nPlusOneWarnings, automationId, automationName, runId })
-        : { kind: "automation_bug", severity: "medium", title: `${automationName ?? spec.title}: `, ...(automationId && { automationId }), ...(runId && { runId }) },
-      telemetry, attach: { telemetry: true },
-    };
-    if (onFlagIssue) onFlagIssue(context); else setFlag(context);
-  });
   const hasHeader = spec.blocks[0]?.type === "header";
   return <div className={cx("flex min-w-0 flex-col gap-4", busy && "opacity-70 transition-opacity")} aria-busy={busy || undefined}>
     {!hasHeader && <header className="flex items-center gap-2">
@@ -396,9 +385,8 @@ export function AppUiRenderer({ spec, telemetry, durationMs, runId, automationId
     </header>}
     {error && <AlertBlock tone="danger" title="App error" message={error} />}
     {spec.blocks.map((block, index) => <Block key={`${block.type}-${index}`} block={block} ctx={ctx} />)}
-    {telemetry && <TelemetryStrip telemetry={telemetry} durationMs={durationMs} onFlagIssue={flagIssue} />}
+    {telemetry && <TelemetryStrip telemetry={telemetry} durationMs={durationMs} onFlagIssue={onFlagIssue} />}
     {pending && <ConfirmActionModal pending={pending} onCancel={() => setPending(undefined)}
       onConfirm={() => { const next = pending; setPending(undefined); void onAction(next.def.action, next.payload); }} />}
-    {flag && <IssueReportModal context={flag} onClose={() => setFlag(undefined)} />}
   </div>;
 }

@@ -5,7 +5,7 @@ import {
   type AcpModelOption, type AcpModelsResult, type AcpPreset, type DirectModelProvider,
 } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
-import { cx, Spinner } from "./ui";
+import { Spinner } from "./ui";
 import { errorText, useHelmStore } from "../store/useHelmStore";
 
 /** Anything that takes a model id: a direct / decision-model API provider, or a local ACP harness. */
@@ -115,7 +115,6 @@ export interface ModelPickerProps {
   /** `useAcpModels` state, for ACP harnesses. */
   acp?: AcpModelsState;
   placeholder?: string;
-  className?: string;
 }
 
 /**
@@ -124,7 +123,7 @@ export interface ModelPickerProps {
  * curated catalog. A saved id that isn't listed is never dropped: ACP keeps it
  * as a "(custom)" option, API providers open the custom input pre-filled.
  */
-export function ModelPicker({ provider, value, onChange, name, label = "Model", required, acp, placeholder, className }: ModelPickerProps) {
+export function ModelPicker({ provider, value, onChange, name, label = "Model", required, acp, placeholder }: ModelPickerProps) {
   const isAcp = provider === "acp";
   const options = modelOptions(provider, acp?.result);
   const known = useMemo(() => new Set(options.map((o) => o.id)), [options]);
@@ -146,7 +145,7 @@ export function ModelPicker({ provider, value, onChange, name, label = "Model", 
       aria-label="Refresh models" title="Re-detect the harness’s models" disabled={acp.loading} onClick={acp.refresh}><RefreshCw size={11} /></button>}
   </>;
 
-  return <div className={cx("label", className)}>
+  return <div className="label">
     <span className="flex min-h-5 items-center gap-1.5">{label}{tools}</span>
     {name && <input type="hidden" name={name} value={isAcp && isAcpDefaultModel(value) ? "" : value} />}
     {textMode

@@ -20,8 +20,6 @@ function resolveReleaseVersion(raw: string | undefined): { version: string; vers
 const iconBackground = "#0B0D10";
 
 export default ({ config }: ConfigContext): ExpoConfig => {
-  const flavor = process.env.HELM_BUILD_FLAVOR ?? "sideload";
-  if (flavor !== "sideload") throw new Error("HELM_BUILD_FLAVOR must be sideload");
   const { version, versionCode } = resolveReleaseVersion(process.env.HELM_RELEASE_VERSION);
 
   return withAndroidManifest({
@@ -41,7 +39,7 @@ export default ({ config }: ConfigContext): ExpoConfig => {
     plugins: [
       "expo-router",
       ["expo-audio", { microphonePermission: "Let Helm record short voice messages.", recordAudioAndroid: true }],
-      ["@helm/android-control", { flavor }],
+      "@helm/android-control",
     ],
     ios: {
       bundleIdentifier: "dev.helm.mobile",
@@ -60,7 +58,6 @@ export default ({ config }: ConfigContext): ExpoConfig => {
       },
     },
     web: { bundler: "metro", output: "single", favicon: "./assets/favicon.png" },
-    extra: { helmBuildFlavor: flavor },
   }, (mod) => {
     const application = mod.modResults.manifest.application?.[0];
     if (application) application.$["android:usesCleartextTraffic"] = "true";

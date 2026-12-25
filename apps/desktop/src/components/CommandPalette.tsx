@@ -3,7 +3,7 @@ import { createPortal } from "react-dom";
 import {
   ArrowLeft, ArrowRight, Blocks, Bookmark, Brain, Bug, Clock, Copy, CornerDownLeft, Crosshair, Download, FileText, FolderPlus, Globe, Globe2,
   KeyRound, LayoutDashboard, LayoutGrid, MessageSquare, MessagesSquare, Moon, MoonStar, Pin, Plus, Puzzle, Search, Server,
-  Settings2, Shield, Sparkles, Sun, Undo2, UserPlus, Video, Volume2, Zap, type LucideIcon,
+  Settings2, Shield, Sparkles, Sun, Undo2, Video, Volume2, Zap, type LucideIcon,
 } from "lucide-react";
 import {
   TaskKey, type ChatDebugTarget, type MessageId, type ThreadId, type ClipRecord, type AutomationSummary, type Matter, type StudioAppSummary, type Task,
@@ -76,10 +76,6 @@ export interface PaletteRemote {
   browserHistory: BrowserHistoryEntry[];
 }
 
-export const emptyPaletteRemote = (): PaletteRemote => ({
-  threadHits: [], tasks: [], matters: [], studioApps: [], automations: [], clips: [], browserHistory: [],
-});
-
 /** The store fields the palette reads (selected shallowly so streaming deltas never re-render it). */
 export const paletteSource = (state: HelmState) => ({
   tasks: state.tasks, history: state.history, threads: state.threads, roles: state.roles, defaultRoleId: state.defaultRoleId, runs: state.runs,
@@ -94,7 +90,6 @@ export type PaletteSource = ReturnType<typeof paletteSource>;
 
 export interface PaletteOptions {
   newTask: () => void;
-  newAgent?: () => void;
   theme: ThemePref;
   setTheme: (theme: ThemePref) => void;
   /** Desktop bridge capabilities (Point & Ask). */
@@ -350,7 +345,6 @@ export function buildPaletteItems(source: PaletteSource, remote: PaletteRemote, 
       run: () => { if (!useHelmStore.getState().goBack()) notify("Nothing to go back to"); } },
     { key: "forward", group: "Commands", title: "Go forward", meta: `${modKey}]`, keywords: ["next", "history", "navigate"], icon: <ArrowRight size={15} />,
       run: () => { if (!useHelmStore.getState().goForward()) notify("Nothing to go forward to"); } },
-    ...(opts.newAgent ? [{ key: "new-agent", group: "Commands", title: "New Agent", keywords: ["create agent", "role"], icon: <UserPlus size={15} />, run: opts.newAgent }] : []),
     { key: "quiet", group: "Commands", title: source.quiet.enabled ? "Turn Quiet Time off" : "Turn Quiet Time on", keywords: ["do not disturb", "dnd", "notifications"], icon: <MoonStar size={15} />, run: async () => {
       const { config } = await useHelmStore.getState().call("quietTime.set", { config: { ...source.quiet, enabled: !source.quiet.enabled } });
       useHelmStore.setState({ quiet: config });
@@ -512,7 +506,7 @@ function useQueryData(text: string): { data: Partial<QueryData>; searching: bool
 /* The palette                                                              */
 /* ------------------------------------------------------------------------ */
 
-export function CommandPalette({ close, newTask, newAgent }: { close: () => void; newTask: () => void; newAgent?: () => void }) {
+export function CommandPalette({ close, newTask }: { close: () => void; newTask: () => void }) {
   const source = useHelmStore(useShallow(paletteSource));
   const { theme, setTheme } = useThemePref(useShallow((state) => ({ theme: state.theme, setTheme: state.setTheme })));
   useOverlayModal();
@@ -538,13 +532,12 @@ export function CommandPalette({ close, newTask, newAgent }: { close: () => void
     };
   }, [found, open]);
   // The shell passes fresh callbacks each render: read them through a ref so items only rebuild when data changes.
-  const handlers = useRef({ newTask, newAgent });
-  handlers.current = { newTask, newAgent };
-  const canCreateAgent = !!newAgent;
+  const handlers = useRef({ newTask });
+  handlers.current = { newTask };
   const items = useMemo(() => buildPaletteItems(source, remote, {
-    newTask: () => handlers.current.newTask(), newAgent: canCreateAgent ? () => handlers.current.newAgent?.() : undefined,
+    newTask: () => handlers.current.newTask(),
     theme, setTheme, pointAsk: !!getDesktopBridge()?.pointAsk,
-  }), [source, remote, canCreateAgent, theme, setTheme]);
+  }), [source, remote, theme, setTheme]);
   const sections = useMemo(() => paletteSections(items, text, category), [items, text, category]);
   const rows = useMemo(() => sections.flatMap((section) => section.items.map((item, index) => ({ item, section: section.title, first: index === 0 }))), [sections]);
   const index = Math.min(selected, rows.length - 1);

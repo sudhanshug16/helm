@@ -24,7 +24,7 @@ import {
   ALL_SNAPSHOT_SECTIONS, bumpTemplateVersion, hubPatch, HubSettings, HubTemplatePanel, HubTemplateSnapshotPanel, mergeSnapshotIntoTemplate, snapshotInclude, templateApplySummary,
   templateCounts, type HubTemplateState,
 } from "../views/HubSettings";
-import { AutomationsView, runAutomationNow } from "../views/AutomationsView";
+import { AutomationsWorkspace } from "../views/AutomationsView";
 import { SETTINGS_TABS } from "../views/SettingsView";
 import { resolveSidebarItems } from "../lib/sidebar-order";
 import { sections } from "../components/AppShell";
@@ -86,8 +86,8 @@ const inputTag = (html: string, name: string) => html.match(new RegExp(`<input[^
 
 describe("AppUiRenderer", () => {
   test("renders header, metrics, filters, table + pagination, chart, detail, form, markdown, alert, and the telemetry strip", () => {
-    const html = renderToStaticMarkup(<AppUiRenderer spec={spec} telemetry={telemetry} durationMs={812} runId="run_1" automationId="scrubbers" automationName="Scrubbers"
-      onAction={noop} onParamsChange={noop} />);
+    const html = renderToStaticMarkup(<AppUiRenderer spec={spec} telemetry={telemetry} durationMs={812}
+      onAction={noop} onParamsChange={noop} onFlagIssue={noop} />);
     // header + badges + actions
     expect(html).toContain("Scrubbers");
     expect(html).toContain("Admin");
@@ -189,7 +189,7 @@ describe("AppUiRenderer", () => {
 describe("AppSandboxFrame", () => {
   test("renders a strict allow-scripts sandbox without same-origin, top navigation, or popups", () => {
     const api = hubAutomationsApi(fakeCallSystem(() => ({})).callSystem);
-    const html = renderToStaticMarkup(<AppSandboxFrame automationId="custom" html="<p>Hi</p>" api={api} nonce="abc123" />);
+    const html = renderToStaticMarkup(<AppSandboxFrame automationId="custom" html="<p>Hi</p>" api={api} />);
     expect(html).toContain('sandbox="allow-scripts"');
     expect(html).not.toContain("allow-same-origin");
     expect(html).not.toContain("allow-top-navigation");
@@ -231,7 +231,7 @@ describe("AppSandboxFrame", () => {
     const results: unknown[] = [];
     const handle = createSandboxBridge({
       nonce: "good", automationId: "custom", api, getFrame: () => frame, getParams: () => ({ q: "x" }),
-      onToast: (message, tone) => toasts.push({ message, tone }), onFlagIssue: (draft) => flags.push(draft), onResult: (value) => results.push(value),
+      onToast: (message) => toasts.push(message), onFlagIssue: (draft) => flags.push(draft), onResult: (value) => results.push(value),
     });
 
     // Another window (or a nested frame) can't drive the bridge.
@@ -250,7 +250,7 @@ describe("AppSandboxFrame", () => {
     expect(results).toHaveLength(2);
 
     expect(await handle({ source: frame, data: { __helmApp: true, nonce: "good", id: 9, type: "toast", message: "Archived", tone: "ok" } })).toBe("handled");
-    expect(toasts).toEqual([{ message: "Archived", tone: "ok" }]);
+    expect(toasts).toEqual(["Archived"]);
     expect(await handle({ source: frame, data: { __helmApp: true, nonce: "good", id: 10, type: "flagIssue", draft: { title: "Broken", kind: "automation_bug", evil: () => 1 } } })).toBe("handled");
     expect(flags).toEqual([{ title: "Broken", kind: "automation_bug", automationId: "custom" }]);
 
@@ -547,20 +547,20 @@ const run: AutomationRunRecord = {
   telemetry, error: null,
 };
 
-describe("AutomationsView", () => {
+describe("AutomationsWorkspace", () => {
   test("lists scripted apps and automations with scope, status, and N+1 badges", () => {
-    const html = renderToStaticMarkup(<AutomationsView initial={{ automations: [uiAutomation, headless], selectedId: "deactivation-alert", runs: [run],
+    const html = renderToStaticMarkup(<AutomationsWorkspace kind="headless" initial={{ automations: [uiAutomation, headless], selectedId: "deactivation-alert", runs: [run],
       detail: { source: AutomationSourceSchema.parse({ manifest: headless.manifest, code: "export default {}" }), summary: headless } }} />);
-    expect(html).toMatch(/<h1[^>]*>Scripted apps &amp; Automations<\/h1>/);
-    expect(html).toContain("Scripted apps");
-    expect(html).toContain("Automations");
-    expect(html).toContain("Scrubber Admin");
+    const apps = renderToStaticMarkup(<AutomationsWorkspace kind="ui" initial={{ automations: [uiAutomation, headless] }} />);
+    expect(apps).toContain("Scrubber Admin");
+    expect(apps).not.toContain("Deactivation Alert");
+    expect(apps).toContain("Personal");
     expect(html).toContain("Deactivation Alert");
-    expect(html).toContain("Personal");
+    expect(html).not.toContain("Scrubber Admin");
     expect(html).toContain("Shared");
-    expect(html).toContain("N+1 · 3");
-    expect(html).toContain('aria-label="New"');
-    expect(html).toContain('aria-label="Search scripted apps and Automations"');
+    expect(apps + html).toContain("N+1 · 3");
+    expect(html).toContain('aria-label="New Automation"');
+    expect(html).toContain('aria-label="Search Automations"');
     // Headless overview: triggers, dedupe, MCPs, budget (collapsed under Limits), test-run panel. Shared → no publish / delete.
     expect(html).toContain("Run Now");
     expect(html.split('role="tab" ').find((chunk) => chunk.split("</button>")[0]!.endsWith("</svg>Overview"))).toStartWith('aria-selected="true"');
@@ -580,7 +580,7 @@ describe("AutomationsView", () => {
 
   test("scripted apps render their live app with Refresh and Publish to Shared", () => {
     const render: AutomationUiRenderResult = { runId: "run_r", mode: "structured", spec, telemetry, durationMs: 400 };
-    const html = renderToStaticMarkup(<AutomationsView initial={{ automations: [uiAutomation, headless], selectedId: "scrubbers", render,
+    const html = renderToStaticMarkup(<AutomationsWorkspace kind="ui" initial={{ automations: [uiAutomation, headless], selectedId: "scrubbers", render,
       detail: { source: AutomationSourceSchema.parse({ manifest: uiAutomation.manifest, code: "export default {}" }), summary: uiAutomation } }} />);
     expect(html).toContain("Refresh");
     expect(html).toContain("Publish to Shared");
@@ -593,8 +593,8 @@ describe("AutomationsView", () => {
   test("Run Now calls automations.run for automations and automations.renderUi for UI apps", async () => {
     const { calls, callSystem } = fakeCallSystem((method) => method === "automations.run" ? { run } : { runId: "r", mode: "structured", spec, telemetry, durationMs: 1 });
     const api = hubAutomationsApi(callSystem);
-    expect((await runAutomationNow(api, headless)).kind).toBe("run");
-    expect((await runAutomationNow(api, uiAutomation, { page: 1 })).kind).toBe("render");
+    expect((await api.automationsRun({ id: "deactivation-alert" })).run).toEqual(run);
+    expect((await api.automationsRenderUi({ id: "scrubbers", params: { page: 1 } })).runId).toBe("r");
     expect(calls).toEqual([
       { method: "automations.run", input: { id: "deactivation-alert" } },
       { method: "automations.renderUi", input: { id: "scrubbers", params: { page: 1 } } },
@@ -604,7 +604,7 @@ describe("AutomationsView", () => {
   test("Flag Issue opens the report modal with user-selectable run log / telemetry attachments", () => {
     const context = runIssueContext(run);
     expect(context.draft).toMatchObject({ kind: "backend_n_plus_one", automationId: "deactivation-alert", runId: "run_9", mcpServerId: "backend", mcpTool: "get_owner" });
-    const html = renderToStaticMarkup(<AutomationsView initial={{ automations: [uiAutomation, headless], selectedId: "deactivation-alert", tab: "runs", runs: [run], flag: context,
+    const html = renderToStaticMarkup(<AutomationsWorkspace kind="headless" initial={{ automations: [uiAutomation, headless], selectedId: "deactivation-alert", tab: "runs", runs: [run], flag: context,
       detail: { source: AutomationSourceSchema.parse({ manifest: headless.manifest, code: "export default {}" }), summary: headless } }} />);
     expect(html.split('role="tab" ').find((chunk) => chunk.split("</button>")[0]!.endsWith("</svg>Runs"))).toStartWith('aria-selected="true"');
     expect(html).toContain("Flag an issue");

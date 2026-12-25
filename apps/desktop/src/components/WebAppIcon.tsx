@@ -1,19 +1,8 @@
 import { useEffect, useState } from "react";
 import { Globe } from "lucide-react";
 import type { WebApp } from "@helm/protocol";
+import { originFaviconUrl } from "../lib/notification-icons";
 import { cx } from "./ui";
-
-/** Derive a site's `/favicon.ico` URL from an http(s) URL, if valid. */
-export function faviconForUrl(url?: string): string | undefined {
-  if (!url) return undefined;
-  try {
-    const parsed = new URL(url);
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return undefined;
-    return `${parsed.origin}/favicon.ico`;
-  } catch {
-    return undefined;
-  }
-}
 
 /**
  * Sidebar / header glyph for a Web App:
@@ -36,7 +25,7 @@ export function WebAppIcon({
     icon && /^https?:\/\//i.test(icon)
       ? icon
       : !icon
-        ? (favIconUrl && /^(?:https?:|data:image\/)/i.test(favIconUrl) ? favIconUrl : faviconForUrl(app.url))
+        ? (favIconUrl && /^(?:https?:|data:image\/)/i.test(favIconUrl) ? favIconUrl : originFaviconUrl(app.url))
         : undefined;
   const [failedSrc, setFailedSrc] = useState<string>();
   useEffect(() => { setFailedSrc(undefined); }, [imageSrc]);

@@ -1,7 +1,7 @@
 import { Fragment, useEffect, useId, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { ArrowUpRight, ChevronDown, ChevronLeft, ChevronRight, Copy, WrapText } from "lucide-react";
 import { readField, STUDIO_LIMITS, Timestamp, type StudioRecordWidget, type StudioRow } from "@helm/protocol";
-import { cx } from "../../components/ui";
+import { cx, useCopy } from "../../components/ui";
 import { formatValue } from "./model";
 
 /**
@@ -160,9 +160,7 @@ export function recordFields(row: StudioRow, skip: readonly (string | undefined)
     if (out.length >= RECORD_VIEW_LIMITS.recordFields) break;
     if (skip.includes(key)) continue;
     let text = detailText(key, value);
-    if (!text && value !== null && typeof value === "object") {
-      try { text = JSON.stringify(value).slice(0, 160); } catch { text = ""; }
-    }
+    if (!text && value !== null && typeof value === "object") text = JSON.stringify(value).slice(0, 160);
     out.push({ key, label: humanKey(key), text: text || "—" });
   }
   return out;
@@ -714,12 +712,8 @@ function JsonValueText({ node: n, open }: { node: JsonNode; open: boolean }) {
 
 /** Text for the code viewer: strings verbatim, structured values as indented JSON, bounded in characters and lines. */
 export function codeText(value: unknown): { text: string; lines: string[]; truncated: boolean } | undefined {
-  let text: string;
   if (value === undefined || value === null || value === "") return undefined;
-  if (typeof value === "string") text = value;
-  else if (typeof value === "object") {
-    try { text = JSON.stringify(value, null, 2) ?? ""; } catch { return undefined; }
-  } else text = String(value);
+  let text = typeof value === "object" ? JSON.stringify(value, null, 2) : String(value);
   let truncated = text.length > RECORD_VIEW_LIMITS.codeChars;
   if (truncated) text = text.slice(0, RECORD_VIEW_LIMITS.codeChars);
   let lines = text.replace(/\r\n?/g, "\n").split("\n");
@@ -732,11 +726,7 @@ function CodeView(ctx: Ctx) {
   const code = useMemo(() => codeText(read(row, ctx.fields.value)), [row, ctx.fields.value]);
   const language = categoryOf(ctx, row);
   const [wrap, setWrap] = useState(false);
-  const [copied, setCopied] = useState(false);
-  const copy = async () => {
-    if (!code) return;
-    try { await navigator.clipboard.writeText(code.text); setCopied(true); setTimeout(() => setCopied(false), 1500); } catch { setCopied(false); }
-  };
+  const { copied, copy } = useCopy();
   return <div className="flex flex-col gap-2">
     {picker}
     {!ctx.fields.value ? <Note>Choose the text field to show.</Note>
@@ -746,7 +736,7 @@ function CodeView(ctx: Ctx) {
             <span className="text-[11px] font-medium text-fg-2">{language || "Text"}</span>
             <span className="text-[11px] text-fg-3 tnum">{code.lines.length} {code.lines.length === 1 ? "line" : "lines"}</span>
             <button type="button" className="icon-btn ml-auto" aria-pressed={wrap} aria-label="Wrap lines" title="Wrap lines" onClick={() => setWrap(!wrap)}><WrapText size={13} /></button>
-            <button type="button" className="icon-btn" aria-label={copied ? "Copied" : "Copy code"} title={copied ? "Copied" : "Copy"} onClick={() => void copy()}><Copy size={13} /></button>
+            <button type="button" className="icon-btn" aria-label={copied ? "Copied" : "Copy code"} title={copied ? "Copied" : "Copy"} onClick={() => copy(code.text)}><Copy size={13} /></button>
             <span role="status" className="sr-only">{copied ? "Copied" : ""}</span>
           </div>
           <div role="region" tabIndex={0} aria-label={`${ctx.component.label}: ${titleOf(ctx, row, index)}${language ? ` (${language})` : ""}`}

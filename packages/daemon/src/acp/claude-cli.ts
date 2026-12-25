@@ -46,7 +46,7 @@ import { errorMessage } from "../util/log";
 import type { AcpStopReason } from "./client";
 import { findExecutable, type Env } from "./presets";
 import { nextCursor, promptKey, promptTurn, volatileBlock, type PromptCore, type VolatileCursor } from "./prompt";
-import type { AcpRunnerOptions, AcpTurnInput, AcpTurnResult } from "./runner";
+import { preview, updateRunSummary, type AcpRunnerOptions, type AcpTurnInput, type AcpTurnResult } from "./runner";
 
 export const CLAUDE_CLI_COMMAND = "claude";
 
@@ -63,7 +63,6 @@ export const CLAUDE_CLI_MODEL_ALIASES: readonly AcpModelOption[] = [
 
 export const CLAUDE_ATTACHMENT_NOTE = "[system] Use your Read tool on these local paths to inspect attached images/files.";
 
-const MAX_PREVIEW = 4000;
 const STDERR_TAIL = 4000;
 /** Last Claude Code whose resumed `-p` runs report only their own cost; newer ones report the whole session's. */
 const LAST_PER_CALL_COST_VERSION = "2.1.276";
@@ -196,18 +195,6 @@ function toolResultOutput(content: unknown): unknown {
     return preview(text);
   }
   return preview(content);
-}
-
-function preview(v: unknown): unknown {
-  if (v === undefined || v === null || typeof v !== "object") {
-    return typeof v === "string" && v.length > MAX_PREVIEW ? `${v.slice(0, MAX_PREVIEW)}…` : v;
-  }
-  try {
-    const text = JSON.stringify(v);
-    return text.length <= MAX_PREVIEW ? v : { truncated: text.slice(0, MAX_PREVIEW) };
-  } catch {
-    return String(v);
-  }
 }
 
 /** Helm's `acp.<kind>` tool family for a Claude Code tool name (matches the ACP adapter's kinds). */
@@ -359,33 +346,16 @@ export type ClaudeCliRunnerOptions = AcpRunnerOptions & {
 export class ClaudeCliRunner {
   private readonly sessions = new Map<string, Session>();
   private readonly turnsByRun = new Map<string, Turn>();
-  private readonly threadLocks = new Map<string, Promise<void>>();
-  private readonly closeAfter = new Set<string>();
-  private unsubscribe?: () => void;
 
   constructor(private readonly opts: ClaudeCliRunnerOptions) {}
 
-  start(): void {
-    this.unsubscribe = this.opts.core.subscribe((e) => {
-      if (e.type === "thread.updated" && e.thread.status === "archived") {
-        if (this.busy(e.thread.id)) this.closeAfter.add(e.thread.id);
-        else this.dropSession(e.thread.id);
-      }
-    });
-  }
-
   stop(): void {
-    this.unsubscribe?.();
     for (const turn of this.turnsByRun.values()) {
       turn.cancelled = true;
       turn.abort.abort();
       turn.child?.kill("SIGKILL");
     }
     this.sessions.clear();
-  }
-
-  busy(threadId: string): boolean {
-    return this.threadLocks.has(threadId);
   }
 
   hasSession(threadId: string): boolean {
@@ -432,30 +402,6 @@ export class ClaudeCliRunner {
     return true;
   }
 
-  async runTurn(input: AcpTurnInput): Promise<AcpTurnResult> {
-    const threadId = input.thread.id;
-    const prev = this.threadLocks.get(threadId) ?? Promise.resolve();
-    let unlock!: () => void;
-    const mine = new Promise<void>((r) => (unlock = r));
-    const chained = prev.then(() => mine);
-    this.threadLocks.set(threadId, chained);
-    await prev;
-    try {
-      return await this.turnLocked(input);
-    } finally {
-      unlock();
-      if (this.threadLocks.get(threadId) === chained) {
-        this.threadLocks.delete(threadId);
-        this.afterThreadIdle(input);
-      }
-    }
-  }
-
-  private afterThreadIdle(input: AcpTurnInput): void {
-    const threadId = input.thread.id;
-    if (this.closeAfter.delete(threadId)) this.dropSession(threadId);
-  }
-
   private env(): Env {
     const env = { ...(this.opts.env ?? process.env) };
     // Never leak Helm's own credentials into third-party agent processes.
@@ -473,7 +419,8 @@ export class ClaudeCliRunner {
     throw new Error(`Claude Code: \`${want}\` was not found on PATH. Install Claude Code or pick another harness.`);
   }
 
-  private async turnLocked(input: AcpTurnInput): Promise<AcpTurnResult> {
+  /** One turn. `AcpRunner` serializes turns per thread before calling this. */
+  async runTurn(input: AcpTurnInput): Promise<AcpTurnResult> {
     const { core } = this.opts;
     const messageId = newId("message") as MessageId;
     const cancelled = (toolCalls: ToolCall[] = []): AcpTurnResult => ({ text: "", messageId, toolCalls, stopReason: "cancelled" });
@@ -756,19 +703,7 @@ export class ClaudeCliRunner {
   }
 
   private telemetry(turn: Turn, summary: string, important = false): void {
-    const { core } = this.opts;
-    const now = Date.now();
-    if (!important && now - turn.lastSummaryAt < 500) return;
-    const run = core.runs.get(turn.runId);
-    if (!run || run.status !== "running") return;
-    const text = summary.slice(0, 280);
-    if (run.summary === text) return; // unchanged: no op_log row, no run.updated
-    turn.lastSummaryAt = now;
-    try {
-      core.updateRunStatus(turn.runId, "running", { summary: text });
-    } catch {
-      // run finished concurrently
-    }
+    updateRunSummary(this.opts.core, turn, summary, important);
   }
 }
 

@@ -2,23 +2,17 @@ import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
-import { newId, nowIso, PodBrowserTab, type AgentId, type AgentRole, type AgentRoleTemplate, type SecretRequest, type Thread, type ThreadId, type ThreadMessage, type WebApp, helmAgentTemplate } from "@helm/protocol";
+import { newId, nowIso, PodBrowserTab, type ThreadId, type ThreadMessage, type WebApp } from "@helm/protocol";
 import { currentTab, formatMessageWithTabContext, isShellShortcut, parseMessageTabContext } from "../lib/browser";
 import type { DesktopBrowserApi } from "../lib/desktop-bridge";
 import { Toast, toastPlacement } from "../components/AppShell";
-import { AgentDrawer, clampDrawerWidth, DRAWER_DEFAULT_WIDTH, HelmDrawerTitle } from "../components/AgentDrawer";
 import { MessageRow } from "../components/ThreadMessages";
 import { BrowserView, LoadingStrip } from "../views/BrowserView";
 import { BrowserTabRow } from "../components/SidebarNav";
 import { storeHarness } from "./helpers/store";
 
-const HELM_ROLE = helmAgentTemplate();
-
 const { renderState } = storeHarness();
 
-const roleOf = (template: AgentRoleTemplate): AgentRole => ({ ...template, id: newId("agent") as AgentId, createdAt: nowIso(), updatedAt: nowIso() });
-const orchestrator = roleOf(HELM_ROLE);
-const builder = roleOf(HELM_ROLE);
 const tab = (overrides: Partial<PodBrowserTab> & { tabId: number }): PodBrowserTab => PodBrowserTab.parse({ url: "https://example.com/", title: "Example", ...overrides });
 const slackApp: WebApp = { id: "app_slack", name: "Slack", url: "https://noscrubsgroup.slack.com/", order: 0, createdAt: nowIso() };
 const fakeNative = { setBounds() {}, openDevTools: async () => {} } as unknown as DesktopBrowserApi;
@@ -132,44 +126,11 @@ describe("browser chrome polish", () => {
   });
 });
 
-describe("agent drawer", () => {
-  test("renders a resize handle at the default width and a compact drawer transcript", () => {
-    const main = { id: newId("thread"), roleId: orchestrator.id, title: "Main", kind: "role_main", status: "active", unreadCount: 0, createdAt: nowIso(), updatedAt: nowIso() } as unknown as Thread;
-    renderState({ mode: "live", roles: [orchestrator], defaultRoleId: orchestrator.id, threads: [main] });
-    const html = renderToStaticMarkup(<AgentDrawer />);
-    expect(html).toContain('aria-label="Resize agent drawer"');
-    expect(html).toContain("cursor-col-resize");
-    expect(html).toContain(`width:${DRAWER_DEFAULT_WIDTH}px`);
-    expect(html).toContain("data-chat-pane");
-    expect(html).toContain("gap-3 px-4 pb-4");
-    expect(clampDrawerWidth(100)).toBe(320);
-    expect(clampDrawerWidth(5000)).toBe(720);
-    expect(clampDrawerWidth(Number.NaN)).toBe(DRAWER_DEFAULT_WIDTH);
-  });
-
-  test("flags Helm waiting on secure input with a static dot", () => {
-    const request = {
-      id: "sreq_1", roleId: builder.id, title: "Connect Linear", reason: "Need a key.", delivery: "secretRef", status: "pending", createdAt: nowIso(),
-      fields: [{ name: "api_key", label: "API key", secret: true, required: true }],
-    } as unknown as SecretRequest;
-    renderState({ mode: "live", roles: [orchestrator, builder], defaultRoleId: orchestrator.id, secretRequests: [request] });
-    const html = renderToStaticMarkup(<AgentDrawer />);
-    expect(html).toContain("data-drawer-waiting");
-    expect(html).toContain('aria-label="Helm needs your input"');
-    expect(renderToStaticMarkup(<HelmDrawerTitle role={orchestrator} />)).not.toContain("data-drawer-waiting");
-    const source = readFileSync(join(import.meta.dir, "..", "components/AgentDrawer.tsx"), "utf8");
-    expect(source).toContain('"helm.agentDrawerWidth"');
-  });
-});
-
 describe("toast placement", () => {
   test("docks in the sidebar while a native tab is on screen, else bottom-center", () => {
-    const base = { native: true, section: "browser" as const, overlayModalCount: 0, dialogOpen: false };
+    const base = { native: true, dialogOpen: false };
     expect(toastPlacement(base)).toBe("sidebar");
-    expect(toastPlacement({ ...base, section: "app" })).toBe("sidebar");
-    expect(toastPlacement({ ...base, section: "board" })).toBe("center");
     expect(toastPlacement({ ...base, native: false })).toBe("center");
-    expect(toastPlacement({ ...base, overlayModalCount: 1 })).toBe("center");
     expect(toastPlacement({ ...base, dialogOpen: true })).toBe("center");
   });
 

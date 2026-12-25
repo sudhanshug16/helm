@@ -81,10 +81,10 @@ export type QuickAddResult = RpcOutput<"tasks.create"> & {
   dispatchError?: string;
 };
 
-/** Every stream topic the mobile app renders live. */
+/** Every stream topic a mobile screen or store handles. `mesh` resyncs the chat list after a peer sync. */
 export const STREAM_TOPICS = [
-  "task", "breadcrumb", "habit", "memory", "thread", "message", "agent", "run", "pod", "project",
-  "secret_request", "quiet_time", "skill", "decision", "event", "system", "mesh",
+  "task", "breadcrumb", "memory", "thread", "message", "agent", "run", "project",
+  "secret_request", "skill", "mesh",
 ] as const;
 
 const methodTimeouts: Partial<Record<DaemonSystemMethod, number>> = {

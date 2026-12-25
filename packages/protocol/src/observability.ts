@@ -290,11 +290,6 @@ export interface EventRateLimiterOptions {
 export interface EventRateLimiter {
   /** Records the event and returns whether it may be sent. */
   shouldSend(event: object): boolean;
-  /** Events allowed through so far this session. */
-  readonly sentCount: number;
-  /** Events dropped so far this session (noise + caps). */
-  readonly droppedCount: number;
-  reset(): void;
 }
 
 /**
@@ -308,22 +303,17 @@ export function createEventRateLimiter(options: EventRateLimiterOptions = {}): E
   const patterns = options.keepNoisy ? [] : NOISY_ERROR_PATTERNS;
   const counts = new Map<string, number>();
   let sent = 0;
-  let dropped = 0;
-  const drop = () => { dropped += 1; return false; };
   return {
     shouldSend(event) {
-      if (patterns.length && isNoisyErrorEvent(event, patterns)) return drop();
-      if (sent >= maxPerSession) return drop();
+      if (patterns.length && isNoisyErrorEvent(event, patterns)) return false;
+      if (sent >= maxPerSession) return false;
       const fingerprint = sentryEventFingerprint(event);
       const seen = counts.get(fingerprint) ?? 0;
-      if (seen >= maxPerFingerprint) return drop();
+      if (seen >= maxPerFingerprint) return false;
       counts.set(fingerprint, seen + 1);
       sent += 1;
       return true;
     },
-    get sentCount() { return sent; },
-    get droppedCount() { return dropped; },
-    reset() { counts.clear(); sent = 0; dropped = 0; },
   };
 }
 

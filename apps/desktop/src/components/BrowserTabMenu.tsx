@@ -1,8 +1,20 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import type { PodBrowserTab } from "@helm/protocol";
 import { sortTabs, urlHost } from "../lib/browser";
 import { tabContextMenuItems, type TabMenuAction, type TabMenuEntry } from "../lib/browser-overlays";
 import { errorText, useHelmStore } from "../store/useHelmStore";
+
+/** While `open`, close a popover on a press outside `ref` or on Escape. Pass a stable `close`. */
+export function useDismiss(ref: RefObject<HTMLElement | null>, open: boolean, close: (open: false) => void): void {
+  useEffect(() => {
+    if (!open) return;
+    const away = (event: MouseEvent) => { if (!ref.current?.contains(event.target as Node)) close(false); };
+    const escape = (event: KeyboardEvent) => { if (event.key === "Escape") { event.stopPropagation(); close(false); } };
+    document.addEventListener("mousedown", away);
+    window.addEventListener("keydown", escape, true);
+    return () => { document.removeEventListener("mousedown", away); window.removeEventListener("keydown", escape, true); };
+  }, [ref, open, close]);
+}
 
 /**
  * Tab right-click menu (DOM fallback; Helm Desktop pops up a native OS menu instead). A fixed-position
@@ -26,16 +38,7 @@ export function TabContextMenu({ tab, entries, anchor, onClose, onAction }: {
       y: Math.max(8, Math.min(anchor.y, window.innerHeight - height - 8)),
     });
   }, [anchor.x, anchor.y]);
-  useEffect(() => {
-    const onDown = (event: MouseEvent) => { if (ref.current && !ref.current.contains(event.target as Node)) onClose(); };
-    const onKey = (event: KeyboardEvent) => { if (event.key === "Escape") { event.stopPropagation(); onClose(); } };
-    document.addEventListener("mousedown", onDown);
-    document.addEventListener("keydown", onKey, true);
-    return () => {
-      document.removeEventListener("mousedown", onDown);
-      document.removeEventListener("keydown", onKey, true);
-    };
-  }, [onClose]);
+  useDismiss(ref, true, onClose);
   return <div ref={ref} role="menu" aria-label={`${tab.title || urlHost(tab.url) || "Tab"} options`} data-tab-context-menu
     style={{ left: pos.x, top: pos.y }}
     className="fixed z-50 flex w-[220px] flex-col gap-px rounded-lg border border-line-2 bg-raised p-1 text-xs shadow-pop animate-pop-in">

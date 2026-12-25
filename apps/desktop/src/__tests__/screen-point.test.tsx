@@ -49,7 +49,7 @@ describe("helm-screen-point Swift helper", () => {
     ]);
     expect(swiftHelperPlan("helm-screen-point", "darwin-x64", "darwin", "/app")?.command[3]).toBe("x86_64-apple-macos13.0");
     const prepare = readFileSync(join(DESKTOP, "scripts/prepare-sidecar.ts"), "utf8");
-    expect(prepare).toContain("buildScreenPointHelper(target);");
+    expect(prepare).toContain("for (const name of MAC_SWIFT_HELPERS)");
   });
 
   test("source uses only standard frameworks, no C callbacks, and the documented JSON protocol", () => {
@@ -91,11 +91,10 @@ describe("ScreenPointHelper protocol", () => {
     expect(JSON.parse(buildScreenPointRequest(7, { cmd: "hit", x: 10.26, y: 20.74, helmPid: 42, ignoreWindowIds: [9, 1.5 as number] }))).toEqual({
       id: 7, cmd: "hit", x: 10.5, y: 20.5, helmPid: 42, ignoreWindowIds: [9],
     });
-    expect(() => buildScreenPointRequest(2, { cmd: "hit", x: Number.NaN, y: 1 })).toThrow();
   });
 
-  test("parses ready, permission, element, Helm and empty hits", () => {
-    expect(parseScreenPointLine('{"event":"ready","trusted":true}')).toEqual({ kind: "ready", trusted: true });
+  test("skips the ready line; parses permission, element, Helm and empty hits", () => {
+    expect(parseScreenPointLine('{"event":"ready","trusted":true}')).toBeUndefined();
     expect(parseScreenPointLine('{"id":3,"ok":true,"trusted":false}')).toEqual({ kind: "response", id: 3, ok: true, trusted: false });
     const hit = parseScreenPointLine(JSON.stringify({
       id: 4, ok: true,
@@ -111,14 +110,14 @@ describe("ScreenPointHelper protocol", () => {
     });
     expect((hit as unknown as { hit: Record<string, unknown> }).hit.title).toBeUndefined(); // blank strings dropped
     expect(parseScreenPointLine('{"id":5,"ok":true,"hit":{"helm":true,"pid":9,"windowId":77}}')).toEqual({
-      kind: "response", id: 5, ok: true, hit: { helm: true, pid: 9, windowId: 77 },
+      kind: "response", id: 5, ok: true, hit: { helm: true, windowId: 77 },
     });
     expect(parseScreenPointLine('{"id":6,"ok":true,"hit":null}')).toEqual({ kind: "response", id: 6, ok: true, hit: null });
   });
 
-  test("parses errors (with the window under the cursor) and survives malformed lines", () => {
-    expect(parseScreenPointLine('{"id":8,"ok":false,"code":"not_trusted","error":"nope","window":{"pid":3,"appName":"Notes"}}')).toEqual({
-      kind: "response", id: 8, ok: false, code: "not_trusted", error: "nope", window: { pid: 3, windowId: undefined, appName: "Notes" },
+  test("parses errors and survives malformed lines", () => {
+    expect(parseScreenPointLine('{"id":8,"ok":false,"code":"not_trusted","error":"nope"}')).toEqual({
+      kind: "response", id: 8, ok: false, code: "not_trusted", error: "nope",
     });
     expect(parseScreenPointLine('{"ok":false,"code":"bad_json","error":"x"}')).toEqual({ kind: "orphan", code: "bad_json", error: "x" });
     for (const junk of ["", "   ", "hello", "{not json", "[1,2]", '{"ok":"yes"}', '{"ok":true}', "null"]) {
@@ -165,7 +164,6 @@ describe("ScreenPointHelper protocol", () => {
     children[0]!.stdout.write(`{"id":${ids[1]},"ok":true,"trusted":true}\n`);
     children[0]!.stdout.write(`{"id":${ids[0]},"ok":true,"hit":{"role":"AXRow","bounds":{"x":1,"y":2,"width":30,"height":40}}}\n`);
     expect(await b).toBe(true);
-    expect(helper.trusted).toBe(true);
     expect(await a).toMatchObject({ role: "AXRow", bounds: { x: 1, y: 2, width: 30, height: 40 } });
 
     // A request with no answer times out without killing the helper.
@@ -185,7 +183,6 @@ describe("ScreenPointHelper protocol", () => {
     const nextId = JSON.parse(children[1]!.writes[0]!).id;
     children[1]!.stdout.write(`{"id":${nextId},"ok":false,"code":"not_trusted","error":"Accessibility permission is not granted."}\n`);
     await expect(again).rejects.toBeInstanceOf(ScreenPointHelperError);
-    expect(helper.trusted).toBe(false);
 
     // stop(): pending requests reject, stdin closes, process is killed.
     const pending = helper.hit(3, 3);

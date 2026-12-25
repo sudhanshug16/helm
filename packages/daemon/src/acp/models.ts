@@ -53,7 +53,8 @@ const flatOptions = (o: AcpConfigOption): FlatOption[] =>
     "value" in x && typeof x.value === "string" ? [x as FlatOption] : ((x as { options?: FlatOption[] }).options ?? []),
   );
 
-const sortEfforts = (efforts: Iterable<ReasoningEffort>): ReasoningEffort[] => {
+/** Unique efforts in `ReasoningEffort` order; undefined entries are dropped. */
+export const sortEfforts = (efforts: Iterable<ReasoningEffort | undefined>): ReasoningEffort[] => {
   const set = new Set(efforts);
   return ReasoningEffort.options.filter((e) => set.has(e));
 };

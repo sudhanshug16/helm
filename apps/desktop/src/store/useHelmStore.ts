@@ -3,7 +3,7 @@ import {
   type ClientUpdateRegistration, type ConnectorConfig, type EventRoutingRule, type HelmStreamEvent, type InboundEvent,
   type Matter, type McpServerConfig, type SecretRequest, type MeshUpdateStatus, type PeerSyncProgress, type PodNode, type PodUpdateState,
   type Project, type ProjectCreateInput, type ProjectId, type ProjectUpdateInput, type Skill, type SkillId, type SkillUpsertInput, type RpcInput, type RpcMethod, type Task, type TaskId,
-  type TaskStatus, type Thread, type ThreadBulkAction, type ThreadId, type ThreadMessage, type MessageDelivery, type UserHabit, type WorkingMemoryBlock,
+  type TaskStatus, type Thread, type ThreadBulkAction, type ThreadId, type ThreadMessage, type MessageDelivery, type UserHabit,
   type DaemonSystemInput, type T3CodeWatch, type PodBrowserTab, type WebApp, type WebAppUpsertInput, type ToolCall, isTerminalRunStatus, parseChatDebugUri,
 } from "@helm/protocol";
 import { create } from "zustand";
@@ -30,7 +30,7 @@ import {
 import {
   isBrowserPopoutTarget, isTargetPoppedOut, parsePopoutKey, popoutKeyForApp, poppedOutAppIds, popoutTargetFromSearch, type PopoutKey, type PopoutTarget,
 } from "../lib/popout";
-import type { DesktopWebNotification, WebAppBadge } from "../lib/web-app-routing";
+import type { WebAppBadge } from "../lib/web-app-routing";
 import { waitingThreadFor } from "../lib/attention";
 import { DeltaBuffer } from "../lib/delta-buffer";
 import { CHAT_SEARCH_DRAFT, clearDraft } from "../lib/drafts";
@@ -56,8 +56,7 @@ export function popoutView(target: PopoutTarget | undefined): Partial<Pick<HelmS
 /** `poppedOutTargets` and the legacy `poppedOutApps` list, always in sync. */
 const poppedOutState = (keys: readonly PopoutKey[]) => ({ poppedOutTargets: [...keys], poppedOutApps: poppedOutAppIds(keys) });
 
-/** A transport that can also reach daemon system methods (the real client); test transports may not. */
-type SnapshotTransport = HelmTransport & Partial<Pick<HelmClient, "callSystem">>;
+type SnapshotTransport = HelmTransport & Pick<HelmClient, "callSystem">;
 
 export const activeStatuses = ["backlog", "working", "needs_decision", "blocked", "in_review", "parked", "ready"] as const satisfies readonly TaskStatus[];
 export type HistoryStatus = "shipped" | "archived";
@@ -95,8 +94,6 @@ interface Snapshot {
   allRuns: boolean;
   /** User Habits (allow / always ask), loaded by Settings → Habits and kept live by `habit.updated` / `habit.deleted`. */
   habits: UserHabit[];
-  /** Working-memory blocks (guides until Phase 2 moves them to skills). */
-  blocks: WorkingMemoryBlock[];
   /** Unified memory: Matters, most recently active first (archived ones included once seen). */
   matters: Matter[];
   pods: PodNode[];
@@ -117,16 +114,15 @@ interface Snapshot {
   webApps: WebApp[];
   /** Live tabs: Helm Desktop's native tabs, else the pod-hosted Chromium (`browser.tabs.list`). */
   browserTabs: PodBrowserTab[];
-  browserAvailable: boolean;
   browserEngine?: string;
   browserError?: string;
 }
 
 const emptySnapshot = (): Snapshot => ({
-  projects: [], skills: [], tasks: [], threads: [], roles: [], defaultRoleId: undefined, runs: [], allRuns: false, habits: [], blocks: [], matters: [],
+  projects: [], skills: [], tasks: [], threads: [], roles: [], defaultRoleId: undefined, runs: [], allRuns: false, habits: [], matters: [],
   pods: [], connectors: [], rules: [], events: [], quiet: QuietTimeConfig.parse({}),
   syncProgress: {}, updateStatus: null, mcpServers: [], secretRequests: [], t3Watches: [],
-  webApps: [], browserTabs: [], browserAvailable: false, browserEngine: undefined, browserError: undefined,
+  webApps: [], browserTabs: [], browserEngine: undefined, browserError: undefined,
 });
 
 const clearedView = () => ({
@@ -164,7 +160,7 @@ export type BrowserTabNavigateInput = DaemonSystemInput<"browser.tabs.navigate">
 
 type BrowserTabsList = { tabs: PodBrowserTab[]; available: boolean; engine?: string; error?: string };
 const browserFields = (result: BrowserTabsList) => ({
-  browserTabs: result.tabs, browserAvailable: result.available, browserEngine: result.engine, browserError: result.error,
+  browserTabs: result.tabs, browserEngine: result.engine, browserError: result.error,
 });
 
 const nativeTabsList = (native: DesktopBrowserApi): Promise<BrowserTabsList> =>
@@ -457,8 +453,6 @@ interface HelmStore extends Snapshot {
   activeAppId?: string;
   /** Active tab id per Web App (for vertical sub-tabs under an app; defaults to the app's first/main tab). */
   activeAppTabs: Record<string, number>;
-  /** Recent parsed Web App notifications (Slack, etc.) captured from embedded tabs. */
-  appNotifications: DesktopWebNotification[];
   /** Unread notification count per Web App while it is in the background. */
   appUnread: Record<string, number>;
   /** Live unread badge state per Web App (from navigator.setAppBadge / document.title). */
@@ -501,7 +495,6 @@ interface HelmStore extends Snapshot {
   /** Tab shown when `section === "browser"`. */
   activeBrowserTabId?: number;
   /** Right-hand Agent Drawer beside a Web App / Browser tab. */
-  agentDrawerOpen: boolean;
   webAppModal?: WebAppModalState;
   openBrowser(tabId?: number): void;
   openWebApp(appId: string, tabId?: number): void;
@@ -523,7 +516,6 @@ interface HelmStore extends Snapshot {
   receiveBrowserTab(tab: PodBrowserTab): void;
   /** `closed` frame from the browser stream. */
   dropBrowserTab(tabId: number): void;
-  toggleAgentDrawer(open?: boolean): void;
   /**
    * Helm Desktop's native browser (Electron `WebContentsView` tabs). When set, tab CRUD goes
    * straight to it, while Web Apps still sync through the pod. Undefined in a plain browser.
@@ -592,13 +584,13 @@ export function mergeRuns(current: AgentRun[], fetched: readonly AgentRun[]): Ag
   return [...merged.values()];
 }
 
-const everyRun = (rpc: SnapshotTransport, signal?: AbortSignal) =>
+const everyRun = (rpc: HelmTransport, signal?: AbortSignal) =>
   allPages((cursor) => rpc.call("runs.list", { cursor, limit: 500 }, signal));
 
 /** Runs by id; ones the pod does not have are left out. A pod without `runs.get` answers with its whole history. */
 async function runsById(rpc: SnapshotTransport, ids: readonly AgentRun["id"][], signal?: AbortSignal): Promise<AgentRun[]> {
-  if (!ids.length || !rpc.callSystem) return [];
-  const results = await Promise.allSettled(ids.map((runId) => rpc.callSystem!("runs.get", { runId }, signal)));
+  if (!ids.length) return [];
+  const results = await Promise.allSettled(ids.map((runId) => rpc.callSystem("runs.get", { runId }, signal)));
   if (results.some((result) => result.status === "rejected" && isMethodMissing(result.reason))) return everyRun(rpc, signal);
   return results.flatMap((result) => result.status === "fulfilled" ? [result.value.run] : []);
 }
@@ -661,13 +653,9 @@ export async function snapshot(
     // Browser / Web App pop-out windows only need Web Apps, agent roles, and tab metadata — skip hydrating tasks/threads/runs/memory.
     const [{ roles, defaultRoleId }, webApps, browser] = await Promise.all([
       call("agents.list", {}),
-      rpc.callSystem
-        ? rpc.callSystem("browser.apps.list", {}, signal).then((value) => ({ status: "fulfilled" as const, value }), () => ({ status: "rejected" as const }))
-        : Promise.resolve({ status: "rejected" as const }),
+      rpc.callSystem("browser.apps.list", {}, signal).then((value) => ({ status: "fulfilled" as const, value }), () => ({ status: "rejected" as const })),
       (native ? nativeTabsList(native)
-        : rpc.callSystem
-        ? rpc.callSystem("browser.tabs.list", {}, signal).catch((): BrowserTabsList => ({ tabs: [], available: false }))
-        : Promise.reject(new Error("no system transport")))
+        : rpc.callSystem("browser.tabs.list", {}, signal).catch((): BrowserTabsList => ({ tabs: [], available: false })))
         .then((value) => ({ status: "fulfilled" as const, value }), () => ({ status: "rejected" as const })),
     ]);
     return {
@@ -686,26 +674,24 @@ export async function snapshot(
       allPages((cursor) => call("threads.list", { cursor, limit: 500, includeQuestions: true })),
       opts.allRuns ? everyRun(rpc, signal) : liveRuns(rpc, signal, opts.knownRuns ?? []),
       call("mesh.pods.list", {}), call("quietTime.get", {}),
-      call("memory.blocks.list", {}), call("routing.rules.list", {}), call("connectors.list", {}),
+      call("routing.rules.list", {}), call("connectors.list", {}),
       call("events.list", { limit: 50 }),
-      rpc.callSystem ? rpc.callSystem("mesh.sync_status", {}, signal) : Promise.reject(new Error("no system transport")),
-      rpc.callSystem ? rpc.callSystem("mcp.servers.list", {}, signal) : Promise.reject(new Error("no system transport")),
+      rpc.callSystem("mesh.sync_status", {}, signal),
+      rpc.callSystem("mcp.servers.list", {}, signal),
       call("memory.matters.list", { limit: 200, includeArchived: false }),
       // Older pods lack this method: the rejection just leaves the list empty.
-      rpc.callSystem ? rpc.callSystem("secrets.requests.list", { status: ["pending"] }, signal) : Promise.reject(new Error("no system transport")),
+      rpc.callSystem("secrets.requests.list", { status: ["pending"] }, signal),
       // A failure (older pod without the browser workspace, or a transient timeout) stays `rejected`:
       // a fresh connect keeps `emptySnapshot()`'s `[]`, a refresh keeps the loaded Web Apps.
-      rpc.callSystem ? rpc.callSystem("browser.apps.list", {}, signal) : Promise.reject(new Error("no system transport")),
+      rpc.callSystem("browser.apps.list", {}, signal),
       // Older pods lack this method: the rejection keeps the empty list.
-      rpc.callSystem ? rpc.callSystem("integrations.t3_code.watches.list", { limit: 100 }, signal) : Promise.reject(new Error("no system transport")),
+      rpc.callSystem("integrations.t3_code.watches.list", { limit: 100 }, signal),
       // Helm Desktop: tabs are native WebContentsViews; Web Apps still sync through the pod.
       native ? nativeTabsList(native)
-        : rpc.callSystem
-        ? rpc.callSystem("browser.tabs.list", {}, signal).catch((): BrowserTabsList => ({ tabs: [], available: false }))
-        : Promise.reject(new Error("no system transport")),
+        : rpc.callSystem("browser.tabs.list", {}, signal).catch((): BrowserTabsList => ({ tabs: [], available: false })),
     ] as const),
   ] as const);
-  const [threads, runs, pods, quiet, blocks, rules, connectors, events, sync, mcp, matters, secretRequests, webApps, t3Watches, browser] = extras[0];
+  const [threads, runs, pods, quiet, rules, connectors, events, sync, mcp, matters, secretRequests, webApps, t3Watches, browser] = extras[0];
   // Only the main window syncs Web Apps into the main process (pop-outs pass `syncWebApps: false`).
   if (webApps.status === "fulfilled" && opts.syncWebApps !== false) native?.setWebApps?.(webApps.value.apps);
   return {
@@ -715,7 +701,6 @@ export async function snapshot(
     ...(runs.status === "fulfilled" && { runs: runs.value }),
     ...(pods.status === "fulfilled" && { pods: pods.value.pods }),
     ...(quiet.status === "fulfilled" && { quiet: quiet.value.config }),
-    ...(blocks.status === "fulfilled" && { blocks: blocks.value.blocks }),
     ...(rules.status === "fulfilled" && { rules: rules.value.rules }),
     ...(connectors.status === "fulfilled" && { connectors: connectors.value.connectors }),
     ...(events.status === "fulfilled" && { events: events.value.items }),
@@ -781,7 +766,7 @@ function handoffNotice(state: HelmState, answered: NonNullable<ReturnType<typeof
 
 export function applyEvent(state: HelmStore, event: HelmStreamEvent): Partial<HelmStore> {
   // Browser / Web App pop-out shells stay lightweight and skip daemon event accumulation while the Agent Drawer is closed.
-  if (isBrowserPopoutTarget(state.popoutTarget) && !state.agentDrawerOpen) return {};
+  if (isBrowserPopoutTarget(state.popoutTarget)) return {};
   switch (event.type) {
     case "task.created":
     case "task.updated": {
@@ -872,9 +857,8 @@ export function applyEvent(state: HelmStore, event: HelmStreamEvent): Partial<He
     case "habit.deleted":
       return { habits: state.habits.filter((habit) => habit.id !== event.habitId) };
     case "memory.fact.added":
-      return {};
     case "memory.block.updated":
-      return { blocks: upsert(state.blocks, event.block) };
+      return {};
     case "memory.matter.updated":
       return { matters: upsert(state.matters, event.matter) };
     case "event.received":
@@ -983,8 +967,8 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
   };
   /** `applyEvent` could not tell whether to announce this answer: the run that asked for it is not loaded. */
   const noticeOldHandoff = async (answered: NonNullable<ReturnType<typeof handoffAnswered>>) => {
-    const { session, popoutTarget, agentDrawerOpen } = get();
-    if (isBrowserPopoutTarget(popoutTarget) && !agentDrawerOpen) return;
+    const { session, popoutTarget } = get();
+    if (isBrowserPopoutTarget(popoutTarget)) return;
     await loadRuns([answered.originRunId]);
     const notice = session === get().session && handoffNotice(get(), answered);
     if (notice) get().notify(notice);
@@ -1188,7 +1172,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     popoutTarget, ...popoutView(popoutTarget),
     breadcrumbs: {}, messages: {}, messageCursors: {}, runCursors: {}, streaming: {}, history: { shipped: undefined, archived: undefined }, counts: {}, notices: [], settingsTab: "general", appsMode: "apps",
     chatListFilter: "active", chatListNonce: 0, chatDraft: false,
-    agentDrawerOpen: false, overlayModalCount: 0, nativeBrowser: undefined,
+    overlayModalCount: 0, nativeBrowser: undefined,
     sidebarOrder: readSidebarOrder(),
     setSidebarOrder: (sidebarOrder) => { writeSidebarOrder(sidebarOrder); set({ sidebarOrder }); },
     navScope: "item",
@@ -1203,7 +1187,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       if (get().navModHeld !== held) set({ navModHeld: held });
       navScopeLock.setModHeld(held);
     },
-    activeAppTabs: {}, appNotifications: [], appUnread: {}, appBadges: {}, poppedOutTargets: [], poppedOutApps: [],
+    activeAppTabs: {}, appUnread: {}, appBadges: {}, poppedOutTargets: [], poppedOutApps: [],
     browserBookmarks: [], browserDownloads: [], browserPrefs: DEFAULT_BROWSER_PREFS, browserExtensions: [], browserTabMeta: {},
     browserFindOpen: false, browserFindSeq: 0, browserFindResult: undefined, browserPanel: undefined, browserTargetUrl: "",
     pushOverlayModal: () => set((state) => ({ overlayModalCount: state.overlayModalCount + 1 })),
@@ -1224,7 +1208,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       // Another browser: tab ids still closing on the previous one mean nothing here.
       tabCloses = { ids: new Set(), pending: 0 };
       if (api) {
-        const unsubTabs = api.onTabsChanged((tabs) => set({ browserTabs: openTabs(tabs), browserAvailable: true, browserEngine: "electron", browserError: undefined }));
+        const unsubTabs = api.onTabsChanged((tabs) => set({ browserTabs: openTabs(tabs), browserEngine: "electron", browserError: undefined }));
         const unsubRoute = api.onAppRoute?.((route) => {
           const target = get().popoutTarget;
           if (!target) {
@@ -1242,10 +1226,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
           const appUnread = notification.appId && !viewingApp
             ? { ...state.appUnread, [notification.appId]: (state.appUnread[notification.appId] ?? 0) + 1 }
             : state.appUnread;
-          return {
-            appNotifications: [notification, ...state.appNotifications].slice(0, 50),
-            appUnread,
-          };
+          return { appUnread };
         }));
         const unsubBadge = api.onAppBadge?.((badge) => set((state) => {
           const clearUnread = badge.count === 0 && !badge.hasDot && state.appUnread[badge.appId];
@@ -1562,7 +1543,6 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
         : await get().callSystem("browser.tabs.open", rpcInput);
       set((state) => ({
         browserTabs: openTabs(tabs),
-        browserAvailable: true,
         ...(!input.appId && { activeBrowserTabId: tab.tabId }),
         // Opening another tab in the Browser on screen re-locks ⌘1–9 onto it.
         ...(!input.appId && input.activate !== false && state.section === "browser" && settleNavScope("item")),
@@ -1649,15 +1629,6 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     }),
     dropBrowserTab: (tabId) => set((state) => state.browserTabs.some((item) => item.tabId === tabId)
       ? { browserTabs: state.browserTabs.filter((item) => item.tabId !== tabId) } : {}),
-    toggleAgentDrawer: (open) => {
-      const prev = get().agentDrawerOpen;
-      const next = open ?? !prev;
-      set({ agentDrawerOpen: next });
-      // A browser / Web App pop-out hydrates lightweight by default; fetch full threads/runs on demand when the drawer opens.
-      if (next && !prev && isBrowserPopoutTarget(get().popoutTarget) && get().mode === "live" && get().threads.length === 0) {
-        void get().refreshLive().catch(() => {});
-      }
-    },
     setActiveProject: (activeProjectId) => {
       saveActiveProject(activeProjectId);
       set({ activeProjectId });
@@ -1965,7 +1936,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
           checking = false;
         }
       };
-      const isLightweightPopout = () => isBrowserPopoutTarget(get().popoutTarget) && !get().agentDrawerOpen;
+      const isLightweightPopout = () => isBrowserPopoutTarget(get().popoutTarget);
       /**
        * Start `system.update_status` without holding anything up: one sleeping paired pod delays it by seconds. Call the
        * returned function once the snapshot and its buffered events are applied. A failure leaves the status as it is.
@@ -2181,8 +2152,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
         get().notify(`${task.key} added to Backlog`);
         return task;
       }
-      // Route Board dispatches through the unified EventBus (`board.dispatch`) so routing rules decide the agent,
-      // falling back cleanly to direct dispatch if the connected pod is on an older daemon without `board.dispatch`.
+      // Route Board dispatches through the unified EventBus (`board.dispatch`) so routing rules decide the agent.
       const { task } = await state.call("tasks.create", {
         ...content, domain: "hybrid", status: "backlog", ...(projectId && { projectId }),
       });
@@ -2202,25 +2172,8 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
         }
         return routed.task;
       } catch (error) {
-        const msg = errorText(error);
-        const unsupported = /method_not_found|unknown method|not found/i.test(msg);
-        if (!unsupported) {
-          get().notify(`${task.key} created. Dispatch failed: ${msg}`);
-          return task;
-        }
-        const role = defaultRoleOf(get());
-        try {
-          const updated = role
-            ? (await state.call("tasks.update", { id: task.id, patch: { ownerRoleId: role.id, status: "working" } })).task
-            : task;
-          accept({ type: "task.updated", task: updated, changed: ["status", "ownerRoleId"] });
-          await get().sendTaskMessage(updated, draft.prompt);
-          get().notify(`${updated.key} created and dispatched`);
-          return updated;
-        } catch (fallbackError) {
-          get().notify(`${task.key} created. Dispatch failed: ${errorText(fallbackError)}`);
-          return task;
-        }
+        get().notify(`${task.key} created. Dispatch failed: ${errorText(error)}`);
+        return task;
       }
     },
     sendTaskMessage: async (task, content, opts) => {

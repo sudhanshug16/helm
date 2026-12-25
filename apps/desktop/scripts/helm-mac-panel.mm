@@ -8,7 +8,7 @@
 // Terminal (electron/electron#53889). `-[NSWindow _setPreventsActivation:YES]` restores the
 // non-activating behaviour while keeping clicks, drags and keyboard input working.
 //
-//   setPreventsActivation(nativeHandle: Buffer, prevents = true): boolean
+//   setPreventsActivation(nativeHandle: Buffer): boolean
 //   frontmostAppName(): string | undefined
 //
 // `nativeHandle` is `BrowserWindow#getNativeWindowHandle()` (on macOS an 8-byte `NSView*`, the
@@ -39,10 +39,6 @@ typedef struct napi_env__* napi_env;
 typedef struct napi_value__* napi_value;
 typedef struct napi_callback_info__* napi_callback_info;
 typedef enum {
-  napi_undefined, napi_null, napi_boolean, napi_number, napi_string,
-  napi_symbol, napi_object, napi_function, napi_external, napi_bigint,
-} napi_valuetype;
-typedef enum {
   napi_ok, napi_invalid_arg, napi_object_expected, napi_string_expected, napi_name_expected,
   napi_function_expected, napi_number_expected, napi_boolean_expected, napi_array_expected,
   napi_generic_failure, napi_pending_exception, napi_cancelled, napi_escape_called_twice,
@@ -58,8 +54,6 @@ napi_status napi_get_cb_info(napi_env env, napi_callback_info cbinfo, size_t* ar
                              napi_value* this_arg, void** data);
 napi_status napi_is_buffer(napi_env env, napi_value value, bool* result);
 napi_status napi_get_buffer_info(napi_env env, napi_value value, void** data, size_t* length);
-napi_status napi_typeof(napi_env env, napi_value value, napi_valuetype* result);
-napi_status napi_get_value_bool(napi_env env, napi_value value, bool* result);
 napi_status napi_get_boolean(napi_env env, bool value, napi_value* result);
 napi_status napi_create_string_utf8(napi_env env, const char* str, size_t length, napi_value* result);
 napi_status napi_create_function(napi_env env, const char* utf8name, size_t length, napi_callback cb,
@@ -126,26 +120,19 @@ static napi_value HelmCreateFrontmostAppName(napi_env) { return nullptr; }
 
 static napi_value HelmSetPreventsActivation(napi_env env, napi_callback_info info) {
   bool applied = false;
-  size_t argc = 2;
-  napi_value argv[2] = {nullptr, nullptr};
+  size_t argc = 1;
+  napi_value argv[1] = {nullptr};
   if (napi_get_cb_info(env, info, &argc, argv, nullptr, nullptr) == napi_ok && argc >= 1) {
     bool is_buffer = false;
     void* data = nullptr;
     size_t length = 0;
-    bool prevents = true;
     bool valid = napi_is_buffer(env, argv[0], &is_buffer) == napi_ok && is_buffer &&
                  napi_get_buffer_info(env, argv[0], &data, &length) == napi_ok && data != nullptr &&
                  length == sizeof(void*);
-    if (valid && argc >= 2) {
-      napi_valuetype type = napi_undefined;
-      if (napi_typeof(env, argv[1], &type) != napi_ok) valid = false;
-      else if (type == napi_boolean) valid = napi_get_value_bool(env, argv[1], &prevents) == napi_ok;
-      else valid = type == napi_undefined;
-    }
     if (valid) {
       void* raw = nullptr;
       memcpy(&raw, data, sizeof(void*));  // Buffer memory is not guaranteed to be pointer-aligned.
-      applied = HelmApplyPreventsActivation(raw, prevents);
+      applied = HelmApplyPreventsActivation(raw, true);
     }
   }
   napi_value result = nullptr;

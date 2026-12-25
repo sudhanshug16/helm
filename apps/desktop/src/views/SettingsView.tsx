@@ -8,6 +8,7 @@ import { useShallow } from "zustand/react/shallow";
 import { AddPodModal } from "../components/AddPodModal";
 import { SecretRequestsStrip } from "../components/SecretRequestCard";
 import { cx, Dot, EmptyState, Modal, Panel, Pill, ProgressBar, Segmented, Spinner, Toggle, useAction, ViewHeader, type Tone } from "../components/ui";
+import { urlHost } from "../lib/browser";
 import { isDesktop } from "../lib/desktop-bridge";
 import type { LocalPodStatus } from "../lib/local-pod";
 import { age, compact, recentRuns, runDuration, shortTime, syncedText, syncStatsText, textLabel, usd } from "../lib/presentation";
@@ -39,7 +40,6 @@ type JoinInfo = DaemonSystemOutput<"mesh.join_info">;
 
 const browserLabel = { chrome_extension: "Chrome", managed_playwright: "Playwright" } as const;
 const podTone = (status?: PodNode["status"]): Tone => status === "online" ? "ok" : status === "degraded" ? "warn" : "quiet";
-const hostOf = (url: string) => { try { return new URL(url).host; } catch { return url; } };
 
 interface PodRow {
   key: string;
@@ -197,7 +197,7 @@ export function PodsPanel() {
   }
 
   return <Panel title="Pods & browser routing" icon={Server} actions={<>
-    {status && <span className="mr-1 hidden font-mono text-2xs text-fg-3 md:inline" title="This pod's advertised URL">{hostOf(status.advertiseUrl)}</span>}
+    {status && <span className="mr-1 hidden font-mono text-2xs text-fg-3 md:inline" title="This pod's advertised URL">{urlHost(status.advertiseUrl)}</span>}
     <button className="btn h-7 px-2.5 text-xs" disabled={copy.busy} onClick={() => void copy.run(copyJoinCode)} title="Copy this pod's join code for another pod">
       {copied ? <Check size={12} className="text-ok" /> : copy.busy ? <Spinner size={12} /> : <Copy size={12} />}{copied ? "Copied" : "Copy join code"}</button>
     <button className="btn btn-primary h-7 px-2.5 text-xs" onClick={() => setAdding(true)}><Plus size={12} strokeWidth={2.2} /> Add pod</button>
@@ -208,7 +208,7 @@ export function PodsPanel() {
         const unreachable = !pod && !!peer;
         const tone: Tone = unreachable ? (peer.lastError ? "bad" : "quiet") : podTone(pod?.status);
         const statusText = unreachable ? (peer.lastError ? "Unreachable" : "Connecting") : pod?.status === "online" ? "Online" : pod?.status === "degraded" ? "Degraded" : "Offline";
-        const address = pod?.tailscaleIp ? `tailscale ${pod.tailscaleIp}` : hostOf(peer?.baseUrl ?? pod?.baseUrl ?? "");
+        const address = pod?.tailscaleIp ? `tailscale ${pod.tailscaleIp}` : urlHost(peer?.baseUrl ?? pod?.baseUrl ?? "");
         const busy = busyRow === row.key;
         const progress = progressFor(row, syncProgress);
         const syncing = !!progress && isSyncActive(progress);
@@ -219,7 +219,7 @@ export function PodsPanel() {
           </span>
           <div className="min-w-0 flex-1">
             <p className="flex items-center gap-1.5 text-sm font-medium">
-              <span className="truncate">{pod?.name ?? peer?.podName ?? hostOf(peer?.baseUrl ?? "")}</span>
+              <span className="truncate">{pod?.name ?? peer?.podName ?? urlHost(peer?.baseUrl ?? "")}</span>
               {row.self && <span className="text-2xs font-normal text-fg-3">This pod</span>}
               {pod?.isAnchor && <Pill title="Holds the anchor lease (runs cron and connectors)">Anchor</Pill>}
               {pod?.capabilities.browsers.map((browser) => <Pill key={browser} tone="info">{browserLabel[browser]}</Pill>)}
@@ -295,7 +295,7 @@ export function LocalEngineCard({ pod, starting, stopping, autoStart, onStart, o
     <div className="flex flex-col gap-4 p-4">
       <div className="flex items-start gap-3">
         <div className="min-w-0 flex-1">
-          <p className="text-sm text-fg-2">Helm runs <span className="font-mono">helmd</span> right here at <span className="font-mono text-fg-3">{hostOf(pod?.url ?? "http://127.0.0.1:4242")}</span> for instant, local-first work. Paired remote pods stay optional and sync in the background.</p>
+          <p className="text-sm text-fg-2">Helm runs <span className="font-mono">helmd</span> right here at <span className="font-mono text-fg-3">{urlHost(pod?.url ?? "http://127.0.0.1:4242")}</span> for instant, local-first work. Paired remote pods stay optional and sync in the background.</p>
           {pod?.running && !pod.managed && <p className="mt-1 text-xs text-fg-3">Another helmd is already serving this computer, so Helm uses it and leaves it running.</p>}
           {pod && !pod.bundled && <p className="mt-1 text-xs text-fg-3">No bundled helmd was found. Install Helm Desktop from a release, or run <span className="font-mono">helmd</span> yourself.</p>}
           {unresponsive && <p className="mt-1 text-xs text-fg-3">Something is holding port 4242 but not answering{blocker ? ` (${blocker})` : ""}. Force restart stops a hung helmd and starts a fresh one; it never stops other apps.</p>}

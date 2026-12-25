@@ -1,7 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { HubConfigSchema, newId, nowIso, type AgentId, type AgentRole, type HubStatus, type Task, type TaskId, type Thread, type ThreadId, helmAgentTemplate } from "@helm/protocol";
-import { AgentDrawer } from "../components/AgentDrawer";
 import { TaskDetailDrawer } from "../components/TaskDetailDrawer";
 import { DeepLinkQueue, deepLinkFromArgv, normalizeDeepLink, registerHelmProtocol } from "../../electron/deep-links";
 import { CopyDebugLinkButton } from "../components/CopyDebugLinkButton";
@@ -136,12 +135,6 @@ describe("CopyDebugLinkButton", () => {
 describe("chat headers carry the debug link", () => {
   const role: AgentRole = { ...HELM_ROLE, id: newId("agent") as AgentId, createdAt: nowIso(), updatedAt: nowIso() };
   const base = { roleId: role.id, title: "Main", status: "active", autoArchiveOnTaskLand: false, unreadCount: 0, createdAt: nowIso(), updatedAt: nowIso() } as const;
-
-  test("Agent drawer header", () => {
-    const main = { ...base, id: newId("thread") as ThreadId, kind: "role_main" } as Thread;
-    renderState({ mode: "live", roles: [role], defaultRoleId: role.id, threads: [main], messages: {}, messageCursors: {} });
-    expect(renderToStaticMarkup(<AgentDrawer />)).toContain(`data-copy-debug-link="helm://chat/thread/${main.id}"`);
-  });
 
   test("Board task drawer header", () => {
     const taskId = newId("task") as TaskId;

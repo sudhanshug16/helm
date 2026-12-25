@@ -17,9 +17,9 @@ import { newHubId, nowIso, type HubClipRecord } from "../db";
 
 export const DEFAULT_MAX_CLIP_BYTES = 1024 * 1024 * 1024;
 const MAX_THUMB_BYTES = 5 * 1024 * 1024;
-const SHARE_TOKEN_RE = /^[A-Za-z0-9_-]{20,64}$/;
+export const SHARE_TOKEN_RE = /^[A-Za-z0-9_-]{20,64}$/;
 
-const newShareToken = (): string => randomBytes(24).toString("base64url");
+export const newShareToken = (): string => randomBytes(24).toString("base64url");
 
 function videoExt(mimeType: string): string {
   const base = mimeType.split(";")[0]?.trim().toLowerCase() ?? "";
@@ -60,7 +60,7 @@ function writeAtomic(path: string, bytes: Uint8Array): void {
   renameSync(tmp, path);
 }
 
-function escapeHtml(text: string): string {
+export function escapeHtml(text: string): string {
   return text.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 }
 

@@ -1,7 +1,6 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { act } from "react";
 import { helmAgentTemplate, newId, nowIso, type AgentId, type AgentRole, type Attachment, type Task, type TaskId, type Thread, type ThreadId, type ThreadMessage } from "@helm/protocol";
-import { sendToAgent } from "../components/AgentDrawer";
 import { ChatPane } from "../components/ChatPane";
 import { MessageRow, ThreadMessages } from "../components/ThreadMessages";
 import { Composer } from "../components/ui";
@@ -289,23 +288,19 @@ describe("composer attachments", () => {
 
 describe("every chat surface forwards attachments", () => {
   const files = [attachment("shot.png", "image/png")];
-  test("open chat, ⌘J, tasks and first messages; the key is left out without files", async () => {
+  test("open chat, tasks and first messages; the key is left out without files", async () => {
     const { call } = useHelmStore.getState();
     await sendChatMessage(call, thread.id, "", { attachments: files });
     await sendChatMessage(call, thread.id, "hi", { attachments: [] });
-    await sendToAgent(role.id, thread.id, "", { attachments: files, delivery: "followup" });
     await useHelmStore.getState().sendTaskMessage({ id: newId("task") as TaskId, threadId: thread.id, title: "T" } as Task, "", { attachments: files });
     await startDraftChat(call, "", "", files);
     expect(sent().map(({ threadId: _id, ...rest }) => rest)).toEqual([
       { content: "", wake: true, attachments: files },
       { content: "hi", wake: true },
-      { content: "", wake: true, delivery: "followup", attachments: files },
       { content: "", wake: true, attachments: files },
       { content: "", wake: true, attachments: files },
     ]);
     expect(calls.find((c) => c.method === "threads.create")!.params.title).toBe("shot.png");
-    await sendToAgent(role.id, undefined, "", { attachments: files });
-    expect(calls.find((c) => c.method === "run.dispatch")!.params).toEqual({ agent: role.id, content: "", attachments: files });
   });
 
   test("a new chat starts from a dropped file", async () => {

@@ -7,17 +7,6 @@ const Workspace = z.string().trim().min(1).optional()
 const Target = z.string().trim().min(1)
   .describe("Slack message/thread URL, channel (#general or C…), DM (@handle, email, U…)");
 
-/** Read tools: advertised as read-only. */
-export const SLACK_READ_TOOLS = [
-  "slack_workspaces", "slack_channels", "slack_users", "slack_read", "slack_search", "slack_unreads",
-  "slack_file_download", "slack_drafts_list", "slack_scheduled_list", "slack_canvas_read",
-] as const;
-/** Side-effecting tools. */
-export const SLACK_WRITE_TOOLS = [
-  "slack_send", "slack_edit", "slack_delete", "slack_react", "slack_draft_write", "slack_scheduled_cancel",
-  "slack_channel_manage", "slack_canvas_write",
-] as const;
-
 /**
  * Helm-native Slack tools backed by the owner's signed-in Helm Desktop Slack
  * session (or the Events connector's bot token). Registered in the canonical

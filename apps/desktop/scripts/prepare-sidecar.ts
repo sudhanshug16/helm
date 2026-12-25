@@ -127,17 +127,16 @@ function compileNative(plan: { source: string; outfile: string; command: string[
   return exitCode;
 }
 
-function buildSwiftHelper(name: MacSwiftHelper, target: SidecarTarget): void {
-  const plan = swiftHelperPlan(name, target);
+function buildMacBinary(label: string, plan: { source: string; outfile: string; command: string[] } | undefined, target: SidecarTarget): void {
   if (!plan) {
-    console.log(`${name}: skipped (${target} on ${process.platform}; needs a macOS target built on macOS)`);
+    console.log(`${label}: skipped (${target} on ${process.platform}; needs a macOS target built on macOS)`);
     return;
   }
   if (!existsSync(plan.source)) throw new Error(`Missing ${plan.source}`);
-  console.log(`${name} -> ${plan.outfile}`);
+  console.log(`${label} -> ${plan.outfile}`);
   const exitCode = compileNative(plan);
   if (exitCode !== 0 || !existsSync(plan.outfile)) {
-    console.error(`${name} build failed (exit ${exitCode ?? "signal"})`);
+    console.error(`${label} build failed (exit ${exitCode ?? "signal"})`);
     process.exit(exitCode || 1);
   }
   chmodSync(plan.outfile, 0o755);
@@ -164,29 +163,6 @@ export function macPanelAddonPlan(target: SidecarTarget, hostPlatform: string = 
       "-target", `${arch}-apple-macos13.0`, "-framework", "Cocoa", "-o", outfile, source,
     ],
   };
-}
-
-function buildMacPanelAddon(target: SidecarTarget): void {
-  const plan = macPanelAddonPlan(target);
-  if (!plan) {
-    console.log(`${MAC_PANEL_ADDON}: skipped (${target} on ${process.platform}; needs a macOS target built on macOS)`);
-    return;
-  }
-  if (!existsSync(plan.source)) throw new Error(`Missing ${plan.source}`);
-  console.log(`${MAC_PANEL_ADDON} -> ${plan.outfile}`);
-  const exitCode = compileNative(plan);
-  if (exitCode !== 0 || !existsSync(plan.outfile)) {
-    console.error(`${MAC_PANEL_ADDON} build failed (exit ${exitCode ?? "signal"})`);
-    process.exit(exitCode || 1);
-  }
-}
-
-function buildModifierKeyHelper(target: SidecarTarget): void {
-  buildSwiftHelper("helm-modifier-key", target);
-}
-
-function buildScreenPointHelper(target: SidecarTarget): void {
-  buildSwiftHelper("helm-screen-point", target);
 }
 
 if (import.meta.main) {
@@ -216,9 +192,8 @@ if (import.meta.main) {
   if (process.platform !== "win32") chmodSync(plan.outfile, 0o755);
   console.log(`helmd sidecar ready: ${(statSync(plan.outfile).size / 1024 / 1024).toFixed(1)} MB`);
 
-  buildModifierKeyHelper(target);
-  buildScreenPointHelper(target);
-  buildMacPanelAddon(target);
+  for (const name of MAC_SWIFT_HELPERS) buildMacBinary(name, swiftHelperPlan(name, target), target);
+  buildMacBinary(MAC_PANEL_ADDON, macPanelAddonPlan(target), target);
 
   // Bundle pre-installed browser extensions (uBlock Origin) into resources/extensions/ for extraResources.
   await prepareBundledExtensions(DESKTOP_DIR);

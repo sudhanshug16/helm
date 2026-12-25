@@ -10,7 +10,7 @@ import type {
 import { useShallow } from "zustand/react/shallow";
 import { IssueReportModal } from "../components/IssueReportModal";
 import { useMcpOAuthSignIn } from "../components/McpOAuth";
-import { cx, EmptyState, openInHelm, Panel, Pill, Spinner, Toggle, useAction, type Tone } from "../components/ui";
+import { cx, EmptyState, openInHelm, Panel, Pill, Spinner, Toggle, useAction, useCopy, type Tone } from "../components/ui";
 import { hubAutomationsApi, type HubAutomationsApi } from "../lib/helm-client";
 import { HUB_API_KEY_SECRET, normalizeHubUrl, saveHubSettings, storeHubApiKey } from "../lib/hub";
 import { formatDate, formatInt, issueKindLabel, severityTone } from "../lib/automations";
@@ -78,13 +78,11 @@ function IdentityLine({ identity }: { identity: HubIdentity }) {
 }
 
 function CopyField({ value, label }: { value: string; label: string }) {
-  const [copied, setCopied] = useState(false);
+  const { copied, copy } = useCopy();
   return <div className="flex min-w-0 items-center gap-2 rounded-lg border border-line bg-field py-1 pr-1 pl-3">
     <code className="min-w-0 flex-1 truncate font-mono text-sm text-fg selectable" title={value}>{value}</code>
-    <button type="button" className="btn h-7 shrink-0 px-2.5 text-xs" aria-label={`Copy ${label}`} onClick={() => {
-      void navigator.clipboard.writeText(value).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1600); },
-        () => useHelmStore.getState().notify("Clipboard is unavailable. Select the URL to copy it."));
-    }}>{copied ? <Check size={12} className="text-ok" /> : <Copy size={12} />}{copied ? "Copied" : "Copy"}</button>
+    <button type="button" className="btn h-7 shrink-0 px-2.5 text-xs" aria-label={`Copy ${label}`} onClick={() => copy(value)}>
+      {copied ? <Check size={12} className="text-ok" /> : <Copy size={12} />}{copied ? "Copied" : "Copy"}</button>
   </div>;
 }
 
@@ -538,7 +536,10 @@ export function HubSettings({ initial, api: apiOverride }: {
   const load = useCallback(async (signal?: AbortSignal) => {
     const [nextStatus, nextIssues] = await Promise.all([
       api.hubStatus(signal),
-      api.issuesList({ limit: 20 }, signal).then((result) => result.items).catch(() => [] as IssueReport[]),
+      api.issuesList({ limit: 20 }, signal).then((result) => result.items).catch((reason): IssueReport[] => {
+        if (!signal?.aborted) setError(errorText(reason));
+        return [];
+      }),
     ]);
     if (signal?.aborted) return;
     setStatus(nextStatus);

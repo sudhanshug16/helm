@@ -137,15 +137,6 @@ describe("warnBeforeQuit preference", () => {
     expect(() => controller.setEnabled(false)).not.toThrow();
     expect(controller.isEnabled()).toBe(false);
   });
-
-  test("a store that throws on load falls back to enabled", () => {
-    const noop = () => {};
-    const controller = new qg.QuitGuardController({
-      store: { load: () => { throw new Error("EACCES"); }, save: noop },
-      onQuit: noop, onShowToast: noop, onHideToast: noop,
-    });
-    expect(controller.isEnabled()).toBe(true);
-  });
 });
 
 // --- Double-tap state machine --------------------------------------------------------------------

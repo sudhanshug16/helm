@@ -97,7 +97,7 @@ export const Allowance = z.object({
   roleId: AgentId.optional(),
   toolPattern: z.string().min(1),
   targetPattern: z.string().default("**"),
-  /** JSON-path-ish key → required exact value or glob string. */
+  /** Top-level arg name → required exact value or glob string. */
   argConstraints: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])).optional(),
   maxUsesPerDay: z.number().int().positive().optional(),
   usesToday: z.number().int().nonnegative().default(0),

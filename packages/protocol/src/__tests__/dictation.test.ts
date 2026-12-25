@@ -13,6 +13,15 @@ describe("DictationConfig Talk to Agent fields", () => {
     expect(config.autoPaste).toBe(true);
   });
 
+  test("mergeDictationConfig clears with null and keeps with undefined", () => {
+    const base = DictationConfig.parse({ model: "m1", language: "en", polishPrompt: "p", dictionary: ["Helm"] });
+    const next = mergeDictationConfig(base, { model: null, language: undefined, polishPrompt: null, dictionary: [] });
+    expect(next.model).toBeUndefined();
+    expect(next.polishPrompt).toBeUndefined();
+    expect(next.language).toBe("en");
+    expect(next.dictionary).toEqual([]);
+  });
+
   test("mergeDictationConfig applies and then preserves agentShortcut and agentOpenOnSend", () => {
     const base = DictationConfig.parse({});
     const set = mergeDictationConfig(base, DictationConfigPatch.parse({

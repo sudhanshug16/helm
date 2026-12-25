@@ -516,6 +516,11 @@ describe("usage dashboard", () => {
   test("helpers: formatting, CSV escaping, hash state, local time-of-day folding", () => {
     expect(U.compact(1_234_567)).toBe("1.23M");
     expect(U.compact(12_345)).toBe("12.3K");
+    expect(U.usd(12.5)).toBe("$12.50");
+    const now = Date.parse("2026-12-01T10:00:00.000Z");
+    expect(U.ago("2026-12-01T09:55:00.000Z", now)).toBe("5m ago");
+    expect(U.ago("2026-12-01T10:00:03.000Z", now)).toBe("0s ago");
+    expect(U.ago(null, now)).toBe("—");
     expect(U.pct(0.3025)).toBe("30.3%");
     expect(U.pct(null)).toBe("—");
     expect(U.statusTone(200)).toBe("ok");

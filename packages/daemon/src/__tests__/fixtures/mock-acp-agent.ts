@@ -138,10 +138,7 @@ async function prompt(id: Msg["id"], params: any): Promise<void> {
 
   if (text.includes("SLOW")) {
     chunk(sid, "working…");
-    await new Promise<void>((r) => {
-      s.onCancel = r;
-      if (s.cancelled) r();
-    });
+    await waitCancel();
     return done("cancelled");
   }
 

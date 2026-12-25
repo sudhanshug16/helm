@@ -7,12 +7,12 @@ import { Composer, composerFormatShortcut } from "../components/ui";
 import { addQuoteDraft, clearAllQuoteDrafts, clearQuoteDrafts, getQuoteDrafts, moveQuoteDrafts, QUOTE_STORAGE_PREFIX, removeQuoteDraft } from "../lib/composer-quotes";
 import { clearAllDrafts, getDraft } from "../lib/drafts";
 import { navDoubleTap } from "../lib/nav-scope";
+import { isMac } from "../lib/presentation";
 import { useHelmStore, type HelmState } from "../store/useHelmStore";
 import { sendChatMessage } from "../views/AgentsView";
 import { button, click, field, installDom, press, type, type TestDom } from "./helpers/dom";
 
 const initial: HelmState = { ...useHelmStore.getInitialState() };
-const MAC = /Mac|iPhone|iPad/i.test(navigator.platform || navigator.userAgent || "");
 let dom: TestDom;
 let calls: { method: string; params: any }[] = [];
 let onSend: () => Promise<void>;
@@ -79,7 +79,7 @@ async function select(from: Node, start: number, to: Node, end: number) {
 }
 /** A composer shortcut, with the platform's modifier. */
 async function combo(node: Element, key: string, extra: KeyboardEventInit = {}) {
-  const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, [MAC ? "metaKey" : "ctrlKey"]: true, ...extra });
+  const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true, [isMac ? "metaKey" : "ctrlKey"]: true, ...extra });
   await fire(node, event);
   return event;
 }
@@ -301,7 +301,7 @@ describe("composer formatting", () => {
     expect(bar(container)).not.toBeNull();
     expect(button(container, "Formatting").getAttribute("aria-pressed")).toBe("true");
     expect(localStorage.getItem("helm.composer.formatBar")).toBe("true");
-    expect(button(container, "Bold").title).toBe(MAC ? "Bold  ⌘B" : "Bold  Ctrl+B");
+    expect(button(container, "Bold").title).toBe(isMac ? "Bold  ⌘B" : "Bold  Ctrl+B");
     await unmount();
     const again = await dom.mount(pane());
     expect(bar(again.container)).not.toBeNull();
@@ -367,13 +367,13 @@ describe("composer formatting", () => {
 
   test("⌘B then ⌘I quickly isn't a double-tapped ⌘", async () => {
     const { container } = await dom.mount(pane());
-    const mod = MAC ? "Meta" : "Control";
+    const mod = isMac ? "Meta" : "Control";
     const bare = (kind: string) => ({ type: kind, key: mod, metaKey: false, ctrlKey: false });
     navDoubleTap.useClock(() => 0);
-    navDoubleTap.handle(bare("keydown"), MAC);
+    navDoubleTap.handle(bare("keydown"), isMac);
     await combo(input(container), "b");
-    navDoubleTap.handle(bare("keyup"), MAC);
-    expect(navDoubleTap.handle(bare("keydown"), MAC)).toBe(false);
+    navDoubleTap.handle(bare("keyup"), isMac);
+    expect(navDoubleTap.handle(bare("keydown"), isMac)).toBe(false);
   });
 
   test("Shift+Enter continues lists, Tab indents them; plain text keeps both keys", async () => {

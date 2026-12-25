@@ -163,7 +163,6 @@ describe("Helm Dictation UI & crash-safe Electron guards", () => {
 
     const main = readFileSync(join(import.meta.dir, "..", "..", "electron/dictation.ts"), "utf8");
     expect(main).toContain("isSingleModifierShortcut(accel)");
-    expect(main).toContain("this.modifierMonitor.dispose()");
   });
 
   test("ModifierHotkeyMonitor spawns the helper, forwards tap/hold actions, surfaces permission_denied, and stops cleanly", async () => {
@@ -205,7 +204,6 @@ describe("Helm Dictation UI & crash-safe Electron guards", () => {
 
     const missing = new ModifierHotkeyMonitor({ findBinary: () => undefined });
     expect(await missing.start(61, () => {})).toMatchObject({ ok: false, code: "missing_helper" });
-    monitor.dispose();
   });
 
   test("DictationSettings offers a one-click Right Option (⌥) preset and tap prompt on macOS", () => {
@@ -335,7 +333,6 @@ describe("DictationManager hotkey (electron mocked)", () => {
     const monitor = {
       start: async (keyCode: number, onAction: (a: ModifierHotkeyAction) => void) => { state.keyCode = keyCode; state.onAction = onAction; return { ok: true as const }; },
       stop: () => { state.stops++; state.keyCode = undefined; },
-      dispose: () => {},
     } as unknown as ModifierHotkeyMonitor;
     return { monitor, state };
   };

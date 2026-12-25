@@ -851,8 +851,6 @@ CREATE TEMP TABLE m14_source AS
     r.created_at, r.id
   LIMIT 1;
 
-CREATE TEMP TABLE m14_legacy AS SELECT id, slug FROM agent_roles WHERE id <> ${HELM};
-
 -- The canonical Helm row, carrying the owner's configuration.
 INSERT INTO agent_roles (id, slug, name, description, kind, default_domain, system_instructions, model_config_json,
   allowed_tools_json, allowed_mcp_servers_json, policy_profile_json, auto_archive_side_chats, is_default_pack,
@@ -959,7 +957,6 @@ UPDATE sync_entity_state SET deleted_hlc = NULL, projected = 1, doc_json = (
   WHERE entity_id = ${HELM} AND EXISTS (SELECT 1 FROM agent_roles WHERE id = ${HELM});
 
 DROP TABLE m14_source;
-DROP TABLE m14_legacy;
 DROP TABLE m14_main;
 DROP TABLE m14_demoted;
 DROP TABLE m14_go;

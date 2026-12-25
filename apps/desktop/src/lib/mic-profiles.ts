@@ -11,7 +11,6 @@ export const MIC_PROFILES_STORAGE_KEY = "helm.dictation.micProfiles.v1";
 export interface AudioInputDevice {
   deviceId: string;
   label: string;
-  groupId?: string;
 }
 
 export interface MicSetupPreference {
@@ -56,7 +55,7 @@ export function realAudioInputs(devices: readonly AudioInputDevice[]): AudioInpu
     if (/cadaggregate|private aggregate/i.test(label)) continue;
     if (seen.has(id)) continue;
     seen.add(id);
-    out.push({ deviceId: id, label: label || "Microphone", groupId: d.groupId });
+    out.push({ deviceId: id, label: label || "Microphone" });
   }
   return out;
 }
@@ -173,7 +172,6 @@ export function resolveActiveMic(
 export function rememberMicForCurrentSetup(
   devices: readonly AudioInputDevice[],
   mic: AudioInputDevice,
-  customName?: string,
 ): MicProfilesState {
   const current = readMicProfiles();
   const { setupId, label } = computeHardwareSetup(devices);
@@ -183,7 +181,7 @@ export function rememberMicForCurrentSetup(
     setups: {
       ...current.setups,
       [setupId]: {
-        name: customName?.trim() || current.setups[setupId]?.name || label,
+        name: current.setups[setupId]?.name || label,
         micDeviceId: mic.deviceId,
         micLabel: mic.label,
         updatedAt: new Date().toISOString(),
@@ -193,7 +191,7 @@ export function rememberMicForCurrentSetup(
   return writeMicProfiles(next);
 }
 
-export function saveManualMicProfile(name: string, mic: AudioInputDevice, activate = true): { state: MicProfilesState; profileId: string } {
+export function saveManualMicProfile(name: string, mic: AudioInputDevice, activate = true): { state: MicProfilesState } {
   const current = readMicProfiles();
   const cleanName = name.trim() || mic.label || "Custom Setup";
   const profileId = `prof_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
@@ -210,7 +208,7 @@ export function saveManualMicProfile(name: string, mic: AudioInputDevice, activa
       },
     },
   };
-  return { state: writeMicProfiles(next), profileId };
+  return { state: writeMicProfiles(next) };
 }
 
 export function selectMicProfileMode(profileId: string | null): MicProfilesState {
@@ -242,7 +240,7 @@ export async function enumerateLiveAudioInputs(): Promise<AudioInputDevice[]> {
   return realAudioInputs(
     list
       .filter((d) => d.kind === "audioinput")
-      .map((d) => ({ deviceId: d.deviceId, label: d.label, groupId: d.groupId })),
+      .map((d) => ({ deviceId: d.deviceId, label: d.label })),
   );
 }
 

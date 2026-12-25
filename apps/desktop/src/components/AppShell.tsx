@@ -160,10 +160,6 @@ function UpdatePill() {
   </div>;
 }
 
-/**
- * Where the toast goes. Native `WebContentsView` tabs paint above the page, so while one is on screen (Browser / Web App,
- * no modal hiding it) the toast docks in the sidebar rail instead of the bottom-center, where the tab would bury it.
- */
 /** Whether a native tab view is on screen in the main window (not handed to a pop-out window, no modal hiding it). */
 export function mainNativeVisible(state: HelmState): boolean {
   if (!state.nativeBrowser || state.overlayModalCount > 0) return false;
@@ -178,9 +174,8 @@ export function poppedOutSectionOf(state: HelmState): PopoutSectionId | undefine
   return shownElsewhere(state, popoutKeyForSection(state.section)) ? state.section : undefined;
 }
 
-export function toastPlacement(input: { native: boolean; section: Section; overlayModalCount: number; dialogOpen: boolean }): "sidebar" | "center" {
-  return input.native && (input.section === "browser" || input.section === "app") && input.overlayModalCount === 0 && !input.dialogOpen
-    ? "sidebar" : "center";
+export function toastPlacement(input: { native: boolean; dialogOpen: boolean }): "sidebar" | "center" {
+  return input.native && !input.dialogOpen ? "sidebar" : "center";
 }
 
 /**
@@ -231,7 +226,7 @@ export function handleCopyUrlShortcut(state: HelmState): boolean {
  * sidebar order — and a number past its last tab does nothing (strict lock; ⌘Esc steps up first). Locked onto
  * Chat, ⌘1 opens the main thread and ⌘2… the recent chats nested under `Chat`, top to bottom.
  * In `"global"` scope it follows the user's exact top-to-bottom sidebar order (Web Apps + Browser /
- * Board / Automations in their custom order, followed by Chat). Landing on a Web App / Browser / Chat does not
+ * Board / Apps in their custom order, followed by Chat). Landing on a Web App / Browser / Chat does not
  * lock onto its tabs right away: the lock waits until ⌘ / Ctrl is released and `SCOPE_LOCK_DEBOUNCE_MS`
  * passes without another jump, so holding ⌘ and tapping 1 → 2 → 3… zips past multi-tab items.
  */
@@ -281,8 +276,6 @@ export function handleScopeStepUpShortcut(event: { key: string; metaKey: boolean
   state.setNavScope("global");
   return true;
 }
-
-export { navDoubleTap };
 
 const modalOpen = () => typeof document !== "undefined" && !!document.querySelector("dialog[open]");
 
@@ -747,7 +740,7 @@ export function AppShell() {
   const newTask = useCallback(() => { navigate("board"); setFocus((value) => value + 1); }, [navigate]);
 
   const dialog = notices.length > 0 ? [...document.querySelectorAll("dialog[open]")].at(-1) : undefined;
-  const placement = toastPlacement({ native: nativeVisible, section, overlayModalCount: 0, dialogOpen: !!dialog });
+  const placement = toastPlacement({ native: nativeVisible, dialogOpen: !!dialog });
   const toast = notices.length > 0 && createPortal(
     <Toast text={notices[0]!} placement={mode === "live" ? placement : "center"} onDismiss={dismissNotice} />,
     dialog ?? document.body,

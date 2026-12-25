@@ -3,6 +3,7 @@ import type { ConnectorConfig } from "@helm/protocol";
 import type { SecretStore } from "../../secrets";
 import { hmacSha256Hex, safeEqual } from "../../util/crypto";
 import type { EventBus } from "../bus";
+import { connectorSecret } from "./config";
 
 type Raw = Record<string, unknown>;
 
@@ -25,12 +26,7 @@ export function handleGenericWebhook(
   if (!connector) return { status: 404, body: { error: "unknown webhook connector" } };
   if (!connector.enabled) return { status: 403, body: { error: "connector disabled" } };
   const cfg = connector.config as Raw;
-  let secret: string | undefined;
-  try {
-    secret = deps.secrets.resolveRef(typeof cfg.secret === "string" ? cfg.secret : undefined);
-  } catch {
-    secret = undefined;
-  }
+  const secret = connectorSecret(connector, "secret", deps.secrets);
   if (!secret) return { status: 503, body: { error: "webhook secret not configured" } };
   const mode = cfg.auth === "bearer" ? "bearer" : "hmac";
   const ok =

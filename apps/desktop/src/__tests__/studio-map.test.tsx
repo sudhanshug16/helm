@@ -146,9 +146,7 @@ describe("StudioMap math & Mercator projection", () => {
   });
 
   test("computeScaleBar returns human-readable distance and positive pixel width", () => {
-    const cityScale = computeScaleBar(37.7749, 13);
-    expect(cityScale.widthPx).toBeGreaterThanOrEqual(28);
-    expect(cityScale.label).toMatch(/\d+ (m|km)$/);
+    expect(computeScaleBar(37.7749, 13)).toEqual({ label: "1 km", widthPx: 66 });
   });
 });
 
@@ -255,7 +253,7 @@ describe("StudioMap rendering & mode safety", () => {
       expect(html).toContain("data-map-route-layer");
       // Directions button exists but is disabled outside Live.
       expect(html).toContain('aria-label="Open bicycling directions in Google Maps"');
-      expect(html).toContain("disabled");
+      expect(html).toContain('aria-disabled="true"');
       // Pins render with distinct icons, colors, and (0, 0) coordinates.
       expect(html).toContain('data-pin-icon="home"');
       expect(html).toContain('data-pin-color="#38bdf8"');

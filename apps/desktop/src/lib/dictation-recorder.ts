@@ -16,7 +16,6 @@ export type DictationHotkeyAction = "toggle" | "start" | "stop";
 
 export interface DictationErrorInfo {
   message: string;
-  at: string;
   spoolId?: string;
 }
 
@@ -24,11 +23,7 @@ export interface DictationLiveState {
   phase: DesktopDictationHudState["phase"];
   durationMs: number;
   level: number;
-  appName?: string;
-  activeMicLabel?: string;
   detail?: string;
-  partialText?: string;
-  streaming?: boolean;
   lastError?: DictationErrorInfo;
   /** Mic switcher state shown on the Dictation Pill. */
   mic?: DesktopDictationMicState;
@@ -205,7 +200,6 @@ interface ActiveSession {
   /** Chunks were transcribed without polish; `dictation.finalize` polishes the joined text once. */
   chunkRawOnly: boolean;
   chunkJobs: Array<Promise<ChunkOutcome>>;
-  chunkTexts: Array<string | undefined>;
   /** Background `finishSpool` started on Stop; spool status updates queue behind it. */
   spoolFinish?: Promise<{ audioBase64: string; audioPath?: string } | undefined>;
 }
@@ -416,8 +410,6 @@ function flushChunk(session: ActiveSession, minSpeechMs: number): boolean {
   if (segment.length === 0) return false;
   const compacted = compactSpeechForUpload(segment);
   if (compacted.speechMs < minSpeechMs || compacted.pcm.length === 0) return false;
-  const index = session.chunkJobs.length;
-  session.chunkTexts.push(undefined);
   let call: Promise<StreamTranscriptResult>;
   try {
     call = useHelmStore.getState().callSystem("dictation.transcribe", {
@@ -432,21 +424,7 @@ function flushChunk(session: ActiveSession, minSpeechMs: number): boolean {
     call = Promise.reject(error);
   }
   const job = call.then(
-    (result): ChunkOutcome => {
-      if (!session.cancelled) {
-        session.chunkTexts[index] = result.text;
-        // Live progress while still recording: the in-order prefix of finished chunks.
-        if (active === session && !session.stopping) {
-          const done: string[] = [];
-          for (const text of session.chunkTexts) {
-            if (text === undefined) break;
-            if (text.trim()) done.push(text.trim());
-          }
-          if (done.length > 0) emit({ partialText: done.join(" ") });
-        }
-      }
-      return { ok: true, result };
-    },
+    (result): ChunkOutcome => ({ ok: true, result }),
     (): ChunkOutcome => ({ ok: false }),
   );
   session.chunkJobs.push(job);
@@ -526,8 +504,7 @@ function buildMicState(extra: { switching?: boolean; error?: string } = {}): Des
 }
 
 function emitMic(extra: { switching?: boolean; error?: string } = {}): void {
-  const mic = buildMicState(extra);
-  emit({ mic, activeMicLabel: mic.activeLabel ?? state.activeMicLabel });
+  emit({ mic: buildMicState(extra) });
 }
 
 function noteOnHud(session: ActiveSession, note: string): void {
@@ -729,6 +706,11 @@ export async function startDictation(options: DictationStartOptions = {}): Promi
   }
 }
 
+function failStart(detail: string, message: string): void {
+  emit({ phase: "error", detail, durationMs: 0, level: 0, lastError: { message } });
+  useHelmStore.getState().notify(message);
+}
+
 async function openSession(options: DictationStartOptions, aborted: () => boolean): Promise<void> {
   // Open the TLS connection to the STT provider while the user speaks (fire-and-forget).
   try { void useHelmStore.getState().callSystem("dictation.prewarm", {}).catch(() => {}); } catch { /* optional */ }
@@ -741,10 +723,7 @@ async function openSession(options: DictationStartOptions, aborted: () => boolea
     } catch { /* defaults */ }
   }
   if (typeof navigator === "undefined" || !navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
-    const message = "Microphone recording is not available in this environment.";
-    emit({ phase: "error", detail: "Microphone unavailable", durationMs: 0, level: 0, lastError: { message, at: new Date().toISOString() } });
-    useHelmStore.getState().notify(message);
-    return;
+    return failStart("Microphone unavailable", "Microphone recording is not available in this environment.");
   }
 
   const desktop = getDesktopBridge()?.dictation;
@@ -759,16 +738,7 @@ async function openSession(options: DictationStartOptions, aborted: () => boolea
       temporaryMic = choice.override;
       const resolved = choice.resolved;
       if (!choice.isTemporary && resolved.missingPreferred && resolved.preferred) {
-        const message = `Preferred microphone "${resolved.preferred.micLabel}" (${resolved.profileName ?? "saved setup"}) is disconnected. Pick a microphone in Settings → Dictation → Microphones or switch to Automatic.`;
-        emit({
-          phase: "error",
-          detail: "Preferred mic disconnected",
-          durationMs: 0,
-          level: 0,
-          lastError: { message, at: new Date().toISOString() },
-        });
-        useHelmStore.getState().notify(message);
-        return;
+        return failStart("Preferred mic disconnected", `Preferred microphone "${resolved.preferred.micLabel}" (${resolved.profileName ?? "saved setup"}) is disconnected. Pick a microphone in Settings → Dictation → Microphones or switch to Automatic.`);
       }
       chosenDeviceId = choice.device?.deviceId;
       chosenMicLabel = choice.device?.label;
@@ -791,24 +761,10 @@ async function openSession(options: DictationStartOptions, aborted: () => boolea
         stream = await navigator.mediaDevices.getUserMedia({ audio: micConstraints() });
       } catch (retryErr) {
         if (aborted()) return;
-        const msg = errorText(retryErr);
-        const message = `Microphone permission needed: ${msg}`;
-        emit({ phase: "error", detail: "Microphone access denied", durationMs: 0, level: 0, lastError: { message, at: new Date().toISOString() } });
-        useHelmStore.getState().notify(message);
-        return;
+        return failStart("Microphone access denied", `Microphone permission needed: ${errorText(retryErr)}`);
       }
     } else {
-      const msg = errorText(error);
-      const message = `Microphone permission needed: ${msg}`;
-      emit({
-        phase: "error",
-        detail: "Microphone access denied",
-        durationMs: 0,
-        level: 0,
-        lastError: { message, at: new Date().toISOString() },
-      });
-      useHelmStore.getState().notify(message);
-      return;
+      return failStart("Microphone access denied", `Microphone permission needed: ${errorText(error)}`);
     }
   }
   if (aborted()) {
@@ -883,7 +839,6 @@ async function openSession(options: DictationStartOptions, aborted: () => boolea
     chunking: chunkingEnabled(cachedConfig),
     chunkRawOnly: chunksNeedFinalPolish(cachedConfig),
     chunkJobs: [],
-    chunkTexts: [],
   };
   active = session;
   if (graph) session.pcmTap = attachPcmTap(graph, (pcm) => onPcmFrame(session, pcm));
@@ -919,7 +874,7 @@ async function openSession(options: DictationStartOptions, aborted: () => boolea
         if (rms >= SPEECH_RMS_THRESHOLD) session.lastSpeechAt = Date.now();
         const level = Math.min(1, rms * 4.5);
         const note = session.note && (session.noteUntil ?? 0) > Date.now() ? session.note : undefined;
-        emit({ phase: "listening", level, durationMs: Date.now() - startedAt, appName: options.appName, detail: note ?? "Listening" });
+        emit({ phase: "listening", level, durationMs: Date.now() - startedAt, detail: note ?? "Listening" });
       }, 65);
     }
   } catch { /* meter optional */ }
@@ -938,7 +893,7 @@ async function openSession(options: DictationStartOptions, aborted: () => boolea
   };
 
   recorder.start(2000);
-  emit({ phase: "listening", level: 0.1, durationMs: 0, appName: options.appName, detail: "Listening", partialText: undefined, streaming: false, lastError: undefined });
+  emit({ phase: "listening", level: 0.1, durationMs: 0, detail: "Listening", lastError: undefined });
 }
 
 export async function cancelDictation(): Promise<void> {
@@ -955,7 +910,7 @@ export async function cancelDictation(): Promise<void> {
   if (session.spooled && desktop) {
     void session.spoolQueue.finally(() => { void desktop.deleteSpool(session.id).catch(() => {}); });
   }
-  emit({ phase: "idle", level: 0, durationMs: 0, detail: undefined, partialText: undefined, streaming: false });
+  emit({ phase: "idle", level: 0, durationMs: 0, detail: undefined });
 }
 
 export async function stopDictation(options: { tailDrainMs?: number } = {}): Promise<void> {
@@ -1019,7 +974,7 @@ export async function stopDictation(options: { tailDrainMs?: number } = {}): Pro
     const transcribeStartedAt = Date.now();
     const transcribed = await transcribeSession(session, durationMs, audioPath);
     if (!transcribed) {
-      emit({ phase: "idle", durationMs: 0, level: 0, partialText: undefined, streaming: false });
+      emit({ phase: "idle", durationMs: 0, level: 0 });
       return;
     }
     const { result } = transcribed;
@@ -1032,13 +987,13 @@ export async function stopDictation(options: { tailDrainMs?: number } = {}): Pro
 
     markSpool({ id: session.id, status: "completed", text: result.text, rawText: result.rawText });
     if (!result.text.trim()) {
-      emit({ phase: "done", durationMs, level: 0, detail: "No speech detected", partialText: undefined, streaming: false, lastError: undefined });
+      emit({ phase: "done", durationMs, level: 0, detail: "No speech detected", lastError: undefined });
       return;
     }
 
     if (session.onText) {
       session.onText(result.text);
-      emit({ phase: "done", durationMs, level: 0, detail: "Inserted", partialText: undefined, streaming: false, lastError: undefined });
+      emit({ phase: "done", durationMs, level: 0, detail: "Inserted", lastError: undefined });
       return;
     }
 
@@ -1049,16 +1004,16 @@ export async function stopDictation(options: { tailDrainMs?: number } = {}): Pro
         restoreClipboard: cachedConfig?.restoreClipboard ?? true,
       });
       if (inserted.mode === "pasted") {
-        emit({ phase: "done", durationMs, level: 0, detail: "Pasted", partialText: undefined, streaming: false, lastError: undefined });
+        emit({ phase: "done", durationMs, level: 0, detail: "Pasted", lastError: undefined });
       } else if (inserted.needsAccessibility) {
-        emit({ phase: "done", durationMs, level: 0, detail: "Copied · Enable Accessibility to paste", partialText: undefined, streaming: false, lastError: undefined });
+        emit({ phase: "done", durationMs, level: 0, detail: "Copied · Enable Accessibility to paste", lastError: undefined });
         useHelmStore.getState().notify("Transcript copied. Enable Accessibility in Settings → Dictation for auto-paste.");
       } else {
-        emit({ phase: "done", durationMs, level: 0, detail: "Copied to clipboard", partialText: undefined, streaming: false, lastError: undefined });
+        emit({ phase: "done", durationMs, level: 0, detail: "Copied to clipboard", lastError: undefined });
       }
     } else if (typeof navigator !== "undefined" && navigator.clipboard) {
       await navigator.clipboard.writeText(result.text);
-      emit({ phase: "done", durationMs, level: 0, detail: "Copied to clipboard", partialText: undefined, streaming: false, lastError: undefined });
+      emit({ phase: "done", durationMs, level: 0, detail: "Copied to clipboard", lastError: undefined });
       useHelmStore.getState().notify("Dictation copied to clipboard");
     }
   } catch (error) {
@@ -1070,9 +1025,7 @@ export async function stopDictation(options: { tailDrainMs?: number } = {}): Pro
       durationMs,
       level: 0,
       detail: session.spooled ? "Saved locally · Retry in Dictation" : "Transcription failed",
-      partialText: undefined,
-      streaming: false,
-      lastError: { message, at: new Date().toISOString(), ...(session.spooled && { spoolId: session.id }) },
+      lastError: { message, ...(session.spooled && { spoolId: session.id }) },
     });
     useHelmStore.getState().notify(
       session.spooled

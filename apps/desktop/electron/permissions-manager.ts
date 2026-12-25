@@ -29,7 +29,6 @@ import {
 } from "electron";
 import {
   CAPABILITY_LABELS,
-  hostLabelOfOrigin,
   mapElectronPermission,
   normalizePermissionOrigin,
   osGateForCapability,
@@ -42,6 +41,7 @@ import {
   type SiteCapability,
   type SitePermissionDecision,
 } from "../src/lib/permissions";
+import { urlHost } from "../src/lib/browser";
 import { diag, hostSummary } from "./diagnostics";
 import { PermissionsStore } from "./permissions-store";
 
@@ -435,14 +435,14 @@ export class PermissionsManager {
     const rules = mapped.map((cap) => ({ cap, rule: this.store.getRule(origin, cap) }));
     const blocked = rules.find((item) => item.rule === "block");
     if (blocked) {
-      this.record(origin, blocked.cap, permission, "granted", "block", "blocked_by_site", `Blocked by site rule for ${hostLabelOfOrigin(origin)}`);
+      this.record(origin, blocked.cap, permission, "granted", "block", "blocked_by_site", `Blocked by site rule for ${urlHost(origin)}`);
       return false;
     }
 
     const needsAsk = rules.filter((item) => item.rule === "ask");
     if (needsAsk.length === 0) {
       for (const { cap } of rules) {
-        this.record(origin, cap, permission, "granted", "allow", "allowed", `Allowed by saved rule for ${hostLabelOfOrigin(origin)}`);
+        this.record(origin, cap, permission, "granted", "allow", "allowed", `Allowed by saved rule for ${urlHost(origin)}`);
       }
       return true;
     }
@@ -465,7 +465,7 @@ export class PermissionsManager {
   }
 
   private async promptUserForSite(
-    contents: WebContents,
+    contents: WebContents | undefined,
     origin: string,
     capabilities: SiteCapability[],
     rawPermission: string,
@@ -473,7 +473,7 @@ export class PermissionsManager {
     let owner: BrowserWindow | null | undefined;
     try {
       // `WebContentsView` contents (Web App tabs) may not resolve via `fromWebContents` — ask the browser manager first.
-      owner = contents && typeof contents.isDestroyed === "function" && !contents.isDestroyed()
+      owner = contents && !contents.isDestroyed()
         ? (this.hooks.resolveWindowForContents?.(contents) ?? BrowserWindow.fromWebContents(contents))
         : null;
     } catch {
@@ -489,7 +489,7 @@ export class PermissionsManager {
         /* ignore */
       }
     }
-    const host = hostLabelOfOrigin(origin);
+    const host = urlHost(origin);
     const labelList = capabilities.map((c) => CAPABILITY_LABELS[c]).join(" & ");
 
     const opts: Electron.MessageBoxOptions = {
@@ -563,19 +563,18 @@ export class PermissionsManager {
 
     const rule = this.store.getRule(origin, "screen");
     if (rule === "block") {
-      this.record(origin, "screen", "display-capture", "granted", "block", "blocked_by_site", `Screen Share blocked for ${hostLabelOfOrigin(origin)}`);
+      this.record(origin, "screen", "display-capture", "granted", "block", "blocked_by_site", `Screen Share blocked for ${urlHost(origin)}`);
       callback({});
       return;
     }
     if (rule === "ask") {
-      const win = this.getMainWindow();
-      const allowed = await this.promptUserForSite(win?.webContents ?? ({} as WebContents), origin, ["screen"], "display-capture");
+      const allowed = await this.promptUserForSite(this.getMainWindow()?.webContents, origin, ["screen"], "display-capture");
       if (!allowed) {
         callback({});
         return;
       }
     } else {
-      this.record(origin, "screen", "display-capture", "granted", "allow", "allowed", `Screen Share allowed for ${hostLabelOfOrigin(origin)}`);
+      this.record(origin, "screen", "display-capture", "granted", "allow", "allowed", `Screen Share allowed for ${urlHost(origin)}`);
     }
 
     try {

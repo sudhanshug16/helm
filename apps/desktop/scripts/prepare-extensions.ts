@@ -19,8 +19,8 @@ export interface BundledExtensionSpec {
   version: string;
   url: string;
   sha256: string;
-  /** Optional subfolder inside the zip that contains manifest.json. */
-  innerDir?: string;
+  /** Subfolder inside the zip that contains manifest.json. */
+  innerDir: string;
 }
 
 export const BUNDLED_EXTENSIONS: readonly BundledExtensionSpec[] = [
@@ -93,9 +93,7 @@ export async function prepareBundledExtensions(desktopDir = DESKTOP_DIR): Promis
       writeFileSync(zipPath, bytes);
       extractZip(zipPath, extractDir);
 
-      const sourceDir = spec.innerDir && existsSync(join(extractDir, spec.innerDir, "manifest.json"))
-        ? join(extractDir, spec.innerDir)
-        : extractDir;
+      const sourceDir = join(extractDir, spec.innerDir);
       if (!existsSync(join(sourceDir, "manifest.json"))) {
         throw new Error(`Extracted ${spec.name} archive did not contain manifest.json`);
       }

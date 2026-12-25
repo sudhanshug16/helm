@@ -62,8 +62,6 @@ export type StudioValidation = {
   reachablePageIds: PageId[];
   /** Pages no link from Home reaches. Studio alerts on them; Publish lists them. */
   disconnectedPageIds: PageId[];
-  /** MCP calls one load of each page may make (one per query). */
-  callsByPage: Record<PageId, number>;
 };
 
 // ---------------------------------------------------------------------------
@@ -319,7 +317,6 @@ export function validateApp(doc: AppDoc, ctx: StudioValidateContext = {}): Studi
   };
 
   // --- queries ------------------------------------------------------------------
-  const callsByPage = Object.fromEntries(pageIds.map((id) => [id, 0])) as Record<PageId, number>;
   for (const [queryId, q] of entries(doc.queries)) {
     const base = `queries.${queryId}`;
     const at = { queryId, pageId: q.pageId };
@@ -327,7 +324,6 @@ export function validateApp(doc: AppDoc, ctx: StudioValidateContext = {}): Studi
       add("error", "dangling_ref", `Query page ${q.pageId} does not exist.`, `${base}.pageId`, { queryId });
       continue;
     }
-    callsByPage[q.pageId] = (callsByPage[q.pageId] ?? 0) + 1;
     studioQueryFilters(q).forEach((filter, i) => {
       checkQueryValue(q.pageId, filter.value, filter.op, `${base}.filters.${i}.value`, queryId);
       if (filter.op === "is_null" && !("const" in filter.value && typeof filter.value.const === "boolean")) {
@@ -707,7 +703,6 @@ export function validateApp(doc: AppDoc, ctx: StudioValidateContext = {}): Studi
     publishable: !issues.some((i) => i.severity !== "warning"),
     reachablePageIds,
     disconnectedPageIds,
-    callsByPage,
   };
 }
 

@@ -285,7 +285,7 @@ export class GithubConnector {
             const fresh = core.getTask(task.id).task;
             if (fresh.status !== "shipped" && canTransitionTask(fresh.status, "shipped")) {
               core.moveTaskStatus(task.id, "shipped", "github", `PR #${number} merged`);
-            } else if (fresh.status === "working" && canTransitionTask("ready", "shipped")) {
+            } else if (fresh.status === "working") {
               core.moveTaskStatus(task.id, "ready", "github", `PR #${number} merged`);
               core.moveTaskStatus(task.id, "shipped", "github", `PR #${number} merged`);
             }

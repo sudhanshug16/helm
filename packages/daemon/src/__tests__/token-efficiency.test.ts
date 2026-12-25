@@ -6,7 +6,7 @@ import { mcpServerInventory } from "../agents/mcp-access";
 import { compactMcpCallResult, compactToolParams, compactToolSummary, promptToolNames } from "../agents/mcp-compact";
 import { okResult, STRUCTURED_CONTENT_MAX_CHARS } from "../mcp/server";
 import type { McpCallResult, McpToolInfo } from "../tools/mcp-client";
-import { connectorSummaryLine, skillIndexSection, summarizeSkill } from "../agents/runtime";
+import { skillIndexSection, summarizeSkill } from "../agents/runtime";
 import { capAriaSnapshot, clipUrl, compactMatterHit, compactTab, compactWebApp, userActivityView } from "../agents/tools";
 import { cleanupDirs, startDaemon, until, type TestDaemon } from "./helpers";
 
@@ -137,7 +137,7 @@ describe("system prompt progressive disclosure", () => {
     }
   });
 
-  test("summarizeSkill, skillIndexSection and connectorSummaryLine stay one short line", () => {
+  test("summarizeSkill and skillIndexSection stay one short line", () => {
     expect(summarizeSkill("---\nname: x\n---\n# Refunds\n\n- Issue refunds from Admin.\n")).toBe("Refunds — Issue refunds from Admin.");
     expect(summarizeSkill(`# Title\n\n${"word ".repeat(100)}`).length).toBeLessThanOrEqual(140);
     const skill = (slug: string, description = "", body = "") => ({ slug, title: slug, description, body });
@@ -146,8 +146,6 @@ describe("system prompt progressive disclosure", () => {
       .toBe("## Available skills (on demand)\nCall skill_read with the skill's slug only when the current task matches it.\n- refunds: Issue refunds");
     expect(skillIndexSection([skill("refunds", "Issue refunds"), skill("browser", "Browser-only worker")], { browserOnly: true })).toBeUndefined();
     expect(skillIndexSection([skill("gmail-login", "Sign in to Gmail")], { browserOnly: true })).toContain("- gmail-login: Sign in to Gmail");
-    expect(connectorSummaryLine([{ kind: "slack", enabled: true, status: "connected" }, { kind: "github", enabled: false, status: "connected" }]))
-      .toStartWith("Connectors: slack (connected), github (disabled).");
   });
 });
 

@@ -92,7 +92,7 @@ const threadFromRow = (r: ThreadRow): Thread =>
     updatedAt: r.updated_at,
   });
 
-const messageFromRow = (r: ThreadMessageRow): ThreadMessage =>
+const messageFromRow = (r: Omit<ThreadMessageRow, "copied_from_message_id">): ThreadMessage =>
   compact({
     id: r.id as MessageId,
     threadId: r.thread_id as ThreadId,
@@ -118,20 +118,6 @@ export const taskMessageFromRow = (r: TaskMessageRow): TaskThreadMessage => ({
   toolCalls: parseJson<ToolCall[]>(r.tool_calls_json, []),
   createdAt: r.created_at,
 });
-
-const taskMessageAsThreadMessage = (r: TaskMessageRow): ThreadMessage =>
-  compact({
-    id: r.id as MessageId,
-    threadId: r.thread_id as ThreadId,
-    authorType: r.author_type as AuthorType,
-    authorId: r.author_id,
-    authorName: r.author_name,
-    content: r.content,
-    attachments: parseJson<Attachment[]>(r.attachments_json, []),
-    toolCalls: parseJson<ToolCall[]>(r.tool_calls_json, []),
-    runId: opt(r.run_id) as RunId | undefined,
-    createdAt: r.created_at,
-  });
 
 /** The text of a message: what `transcriptAfter` returns. */
 export type TranscriptText = Pick<ThreadMessage, "id" | "authorType" | "authorId" | "authorName" | "content" | "createdAt">;
@@ -181,7 +167,6 @@ export interface PostMessageInput {
 
 export interface PostTaskMessageInput extends PostMessageInput {
   kind?: "message" | "result";
-  sourceRef?: string;
 }
 
 /** Lower-cased, de-duplicated query words for `threads.search` (bounded so a pasted paragraph stays cheap). */
@@ -281,17 +266,9 @@ export class ThreadRepository {
     const limit = q.limit ?? 50;
     const offset = decodeCursor(q.cursor);
     const dir = q.order === "asc" ? "ASC" : "DESC";
-    if (thread.kind === "task_thread") {
-      const rows = this.ctx.db.all<TaskMessageRow>(
-        `SELECT * FROM task_messages WHERE thread_id = ? ORDER BY created_at ${dir}, id ${dir} LIMIT ? OFFSET ?`,
-        threadId,
-        limit + 1,
-        offset,
-      );
-      return pageResult(rows.map(taskMessageAsThreadMessage), limit, offset);
-    }
+    const table = thread.kind === "task_thread" ? "task_messages" : "thread_messages";
     const rows = this.ctx.db.all<ThreadMessageRow>(
-      `SELECT * FROM thread_messages WHERE thread_id = ? ORDER BY created_at ${dir}, id ${dir} LIMIT ? OFFSET ?`,
+      `SELECT * FROM ${table} WHERE thread_id = ? ORDER BY created_at ${dir}, id ${dir} LIMIT ? OFFSET ?`,
       threadId,
       limit + 1,
       offset,
@@ -311,11 +288,8 @@ export class ThreadRepository {
     const thread = this.require(threadId);
     const filter = `thread_id = ?${authorType ? " AND author_type = ?" : ""} AND TRIM(content) != ''`;
     const args = authorType ? [threadId, authorType] : [threadId];
-    if (thread.kind === "task_thread") {
-      const r = this.ctx.db.get<TaskMessageRow>(`SELECT * FROM task_messages WHERE ${filter} ORDER BY created_at DESC, id DESC LIMIT 1`, ...args);
-      return r ? taskMessageAsThreadMessage(r) : undefined;
-    }
-    const r = this.ctx.db.get<ThreadMessageRow>(`SELECT * FROM thread_messages WHERE ${filter} ORDER BY created_at DESC, id DESC LIMIT 1`, ...args);
+    const table = thread.kind === "task_thread" ? "task_messages" : "thread_messages";
+    const r = this.ctx.db.get<ThreadMessageRow>(`SELECT * FROM ${table} WHERE ${filter} ORDER BY created_at DESC, id DESC LIMIT 1`, ...args);
     return r ? messageFromRow(r) : undefined;
   }
 
@@ -362,7 +336,7 @@ export class ThreadRepository {
     }
     const t = this.ctx.db.get<TaskMessageRow>("SELECT * FROM task_messages WHERE id = ?", id);
     if (!t || (scope.threadId && t.thread_id !== scope.threadId) || (scope.taskId && t.task_id !== scope.taskId)) return undefined;
-    return taskMessageAsThreadMessage(t);
+    return messageFromRow(t);
   }
 
   /**
@@ -576,7 +550,6 @@ export class ThreadRepository {
         attachments_json: toJson((input.attachments ?? []).map((a) => Attachment.parse(a))),
         tool_calls_json: input.toolCalls?.length ? toJson(input.toolCalls) : undefined,
         run_id: input.runId ?? null,
-        source_ref: input.sourceRef ?? null,
         created_at: at,
       });
       this.touch(thread, input.authorType, at);

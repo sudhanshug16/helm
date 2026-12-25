@@ -1,7 +1,6 @@
 import { expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { newId, type AgentRole, type AgentRun, type Task, type Thread, type ThreadMessage } from "@helm/protocol";
-import { sendToAgent } from "../components/AgentDrawer";
 import { Composer, composerDelivery, composerKeyAction, FOLLOWUP_SHORTCUT } from "../components/ui";
 import { useHelmStore } from "../store/useHelmStore";
 import { AgentsView, sendChatMessage } from "../views/AgentsView";
@@ -103,7 +102,7 @@ function recordingCall() {
   return { sent, call };
 }
 
-test("chat, drawer and task sends pass delivery to threads.send (steer vs followup), and omit it when idle", async () => {
+test("chat and task sends pass delivery to threads.send (steer vs followup), and omit it when idle", async () => {
   const state = useHelmStore.getInitialState();
   const original = { ...state };
   const thread = chat();
@@ -113,8 +112,6 @@ test("chat, drawer and task sends pass delivery to threads.send (steer vs follow
     await sendChatMessage(call, thread.id, "use the staging db", { delivery: "steer" });
     await sendChatMessage(call, thread.id, "then translate it", { delivery: "followup" });
     await sendChatMessage(call, thread.id, "hello");
-    await sendToAgent(roleId as never, thread.id, "drawer steer", { delivery: "steer" });
-    await sendToAgent(roleId as never, thread.id, "drawer follow-up", { delivery: "followup" });
     const task = { id: newId("task"), key: "T-1", title: "Ship", threadId: thread.id } as unknown as Task;
     await useHelmStore.getState().sendTaskMessage(task, "task follow-up", { delivery: "followup" });
     await useHelmStore.getState().sendTaskMessage(task, "task idle");
@@ -122,8 +119,6 @@ test("chat, drawer and task sends pass delivery to threads.send (steer vs follow
       { threadId: thread.id, content: "use the staging db", wake: true, delivery: "steer" },
       { threadId: thread.id, content: "then translate it", wake: true, delivery: "followup" },
       { threadId: thread.id, content: "hello", wake: true },
-      { threadId: thread.id, content: "drawer steer", wake: true, delivery: "steer" },
-      { threadId: thread.id, content: "drawer follow-up", wake: true, delivery: "followup" },
       { threadId: thread.id, content: "task follow-up", wake: true, delivery: "followup" },
       { threadId: thread.id, content: "task idle", wake: true },
     ]);

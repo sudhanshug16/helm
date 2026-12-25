@@ -89,11 +89,7 @@ export class LlmRouter {
   /** Hub proxy override for this request, unless the model pins its own `baseUrl`. */
   private hubProxy(req: LlmRequest): { baseUrl: string; apiKey: string } | undefined {
     if (!this.opts.getHubProxyOverride || req.config.baseUrl || !HUB_PROXIED.has(req.config.provider)) return undefined;
-    try {
-      return this.opts.getHubProxyOverride(req.config.provider as HubProxiedLlmProvider);
-    } catch {
-      return undefined;
-    }
+    return this.opts.getHubProxyOverride(req.config.provider as HubProxiedLlmProvider);
   }
 }
 

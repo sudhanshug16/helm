@@ -8,7 +8,6 @@ import {
   defaultSiteDecision,
   mapElectronPermission,
   normalizePermissionOrigin,
-  type PermissionsSnapshot,
 } from "../lib/permissions";
 import { useHelmStore } from "../store/useHelmStore";
 import { ClipsView } from "../views/ClipsView";
@@ -51,46 +50,10 @@ describe("Permissions Manager & Settings → Permissions", () => {
   });
 
   test("PermissionsSettings renders OS layer, Web App / Site rules, and OS-vs-Site activity log", () => {
-    const fakeSnap: PermissionsSnapshot = {
-      os: {
-        platform: "darwin",
-        microphone: "denied",
-        camera: "granted",
-        screen: "not-determined",
-        accessibility: true,
-        notifications: "granted",
-        checkedAt: "2026-12-10T18:00:00Z",
-      },
-      sites: [
-        { origin: "https://app.slack.com", rules: { microphone: "allow", camera: "ask" }, updatedAt: "2026-12-10T18:00:00Z" },
-      ],
-      activity: [
-        {
-          id: "perm_1",
-          timestamp: "2026-12-10T18:00:00Z",
-          origin: "https://app.slack.com",
-          capability: "microphone",
-          rawPermission: "media",
-          osStatus: "denied",
-          siteRule: "allow",
-          outcome: "blocked_by_os",
-          reason: "macOS denied Microphone access — enable Helm in Settings → Permissions",
-        },
-      ],
-    };
-
     (globalThis as unknown as { window: unknown }).window = {
       helmDesktop: {
         platform: "darwin",
-        permissions: {
-          getSnapshot: async () => fakeSnap,
-          requestOs: async () => fakeSnap.os,
-          openOsSettings: async () => true,
-          setSiteRule: async () => fakeSnap,
-          resetSite: async () => fakeSnap,
-          clearAllSites: async () => fakeSnap,
-          clearActivity: async () => fakeSnap,
-        },
+        permissions: {},
       },
     };
 

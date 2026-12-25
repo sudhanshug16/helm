@@ -57,13 +57,6 @@ const runFromRow = (r: RunRow): AgentRun =>
     error: opt(r.error),
   });
 
-/** USD per million tokens. Supply real prices via `HelmCoreOptions.modelPricing`; unknown models cost 0. */
-export interface ModelPricing {
-  inputPerMTok: number;
-  outputPerMTok: number;
-  cachedInputPerMTok?: number;
-}
-
 export interface StartRunInput {
   agentId: string;
   threadId: string;
@@ -79,7 +72,6 @@ export interface TokenUsageDelta {
   inputTokens?: number;
   outputTokens?: number;
   cachedTokens?: number;
-  /** Explicit cost for this delta; otherwise estimated from `modelPricing`. */
   costUsd?: number;
 }
 
@@ -115,7 +107,6 @@ export class RunRepository {
   constructor(
     private readonly ctx: CoreContext,
     private readonly roles: RoleRepository,
-    private readonly pricing: Record<string, ModelPricing> = {},
   ) {}
 
   get(id: string): AgentRun | undefined {
@@ -172,18 +163,11 @@ export class RunRepository {
       const inT = delta.inputTokens ?? 0;
       const outT = delta.outputTokens ?? 0;
       const cachedT = delta.cachedTokens ?? 0;
-      const price = this.pricing[run.model];
-      const cost =
-        delta.costUsd ??
-        (price
-          ? (inT * price.inputPerMTok + outT * price.outputPerMTok + cachedT * (price.cachedInputPerMTok ?? price.inputPerMTok)) /
-            1_000_000
-          : 0);
       this.ctx.oplog.commit("agent_runs", id, "patch", {
         input_tokens: run.inputTokens + inT,
         output_tokens: run.outputTokens + outT,
         cached_tokens: run.cachedTokens + cachedT,
-        estimated_cost_usd: Math.round((run.estimatedCostUsd + cost) * 1e8) / 1e8,
+        estimated_cost_usd: Math.round((run.estimatedCostUsd + (delta.costUsd ?? 0)) * 1e8) / 1e8,
       });
       return this.get(id) as AgentRun;
     });

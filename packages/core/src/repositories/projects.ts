@@ -108,8 +108,7 @@ export class ProjectRepository {
     return this.ctx.db.tx(() => {
       const before = this.require(p.id);
       if (p.slug && p.slug !== before.slug) {
-        const clash = this.getBySlug(p.slug);
-        if (clash && clash.id !== before.id) throw conflict(`project slug already in use: ${p.slug}`);
+        if (this.getBySlug(p.slug)) throw conflict(`project slug already in use: ${p.slug}`);
       }
       const fields = compact({ name: p.name, description: p.description, color: p.color, slug: p.slug });
       this.ctx.oplog.commit("projects", before.id, "patch", { ...fields, updated_at: nowOf(this.ctx) });

@@ -71,10 +71,9 @@ export async function pollMcpOAuth(opts: McpOAuthPollOptions): Promise<McpOAuthS
 /** Start sign-in, open the authorization page in the system browser, and wait for the daemon's callback. */
 export async function signInMcpOAuth(opts: Omit<McpOAuthPollOptions, "api"> & {
   api: Pick<McpOAuthApi, "mcpOAuthStart" | "mcpOAuthStatus">;
-  scopes?: string[];
   open?: (url: string) => Promise<void>;
 }): Promise<McpOAuthStatus | undefined> {
-  const { authorizeUrl } = await opts.api.mcpOAuthStart(opts.serverId, opts.scopes, opts.signal);
+  const { authorizeUrl } = await opts.api.mcpOAuthStart(opts.serverId, undefined, opts.signal);
   await (opts.open ?? openExternal)(authorizeUrl);
   return pollMcpOAuth(opts);
 }
@@ -93,13 +92,13 @@ export function useMcpOAuthSignIn(api: McpOAuthApi, handlers: {
   const latest = useRef(handlers);
   latest.current = handlers;
   useEffect(() => () => controller.current?.abort(), []);
-  const signIn = useCallback(async (serverId: string, scopes?: string[]) => {
+  const signIn = useCallback(async (serverId: string) => {
     controller.current?.abort();
     const ctl = new AbortController();
     controller.current = ctl;
     setBusyId(serverId);
     try {
-      const final = await signInMcpOAuth({ api, serverId, scopes, signal: ctl.signal, onStatus: (s) => latest.current.onStatus?.(s) });
+      const final = await signInMcpOAuth({ api, serverId, signal: ctl.signal, onStatus: (s) => latest.current.onStatus?.(s) });
       if (!ctl.signal.aborted) await latest.current.onDone?.(serverId, final);
     } catch (error) {
       if (!ctl.signal.aborted) latest.current.onError?.(error);
@@ -110,12 +109,7 @@ export function useMcpOAuthSignIn(api: McpOAuthApi, handlers: {
       }
     }
   }, [api]);
-  const cancel = useCallback(() => {
-    controller.current?.abort();
-    controller.current = undefined;
-    setBusyId(undefined);
-  }, []);
-  return { busyId, signIn, cancel };
+  return { busyId, signIn };
 }
 
 /** Status pill, granted scopes, and Sign in / Refresh / Disconnect for one MCP server. */
