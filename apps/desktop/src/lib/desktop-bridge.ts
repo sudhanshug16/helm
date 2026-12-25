@@ -466,7 +466,8 @@ export interface DesktopPointAskSubmit {
   sessionId: string;
   text: string;
   target?: PointTarget;
-  screenshot?: Omit<PointScreenshot, "thumbDataUrl">;
+  /** `bytes`: the PNG itself, on a session's first question, so it can be stored on the pod. */
+  screenshot?: Omit<PointScreenshot, "thumbDataUrl"> & { bytes?: Uint8Array<ArrayBuffer> };
   agentRoleId?: string;
   /** Follow-ups reuse the session's thread. */
   threadId?: string;
@@ -474,7 +475,7 @@ export interface DesktopPointAskSubmit {
 
 export interface DesktopPointAskApi {
   configure(input: DesktopPointAskConfigureInput): Promise<DesktopPointAskRegistration>;
-  /** Open the pointing overlay on the display under the cursor. */
+  /** Open the floating composer on the display under the cursor and attach what is on screen. */
   start(): Promise<{ ok: boolean; error?: string }>;
   /** Push the live mini-chat state (or dictated text) to the open popover. */
   update(input: { sessionId: string; chat?: PointChatSnapshot; insertText?: string }): void;

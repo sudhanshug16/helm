@@ -904,6 +904,7 @@ if (!app.requestSingleInstanceLock()) {
       mainWindow: () => mainWindow,
       focusAgentsWindow: () => browserManager?.focusSectionWindow("agents"),
       surfaces: () => browserManager?.pointSurfaces() ?? [],
+      isShellWindow: (win) => shellWindows.has(win),
       preloadPath: join(appRoot(), "dist-electron/screen-point-preload.cjs"),
       appRoot: appRoot(),
     });

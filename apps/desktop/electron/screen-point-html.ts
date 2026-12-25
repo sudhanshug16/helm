@@ -6,6 +6,7 @@
  * - {@link POINT_POPOVER_HTML}: the floating Spotlight-style composer pill that expands into the
  *   mini-chat popover (Markdown answers, live tool activity, docked follow-up composer).
  * - {@link buildDomHitScript}: the DOM hit-test run inside Helm tabs / the shell.
+ * - {@link buildDomScreenContextScript}: the visible text of a Helm tab / the shell when Ask Helm opens.
  *
  * Both pages talk to the main process only through `window.helmPoint` (`screen-point-preload.ts`).
  * All dynamic text is inserted with `textContent` or through {@link POINT_MARKDOWN_JS}, which
@@ -512,7 +513,22 @@ export const POINT_POPOVER_HTML = String.raw`<!doctype html>
   .ctx .app { font-weight: 600; flex-shrink: 0; letter-spacing: -0.005em; max-width: 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .ctx .snip { color: var(--fg2); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
   .ctx .snip:empty { display: none; }
+  .ctx .app + .thumb { margin-left: 1px; }
+  .ctx .drop { width: 18px; height: 18px; margin: 0 -5px 0 -1px; border: 0; border-radius: 5px; background: transparent; color: var(--fg3); cursor: pointer;
+    display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; transition: background-color 120ms ease, color 120ms ease; }
+  .ctx .drop:hover { background: var(--fill-2); color: var(--fg); }
+  .ctx .drop:focus-visible { outline: 2px solid color-mix(in srgb, var(--accent) 60%, transparent); }
+  .ctx .reading { color: var(--fg3); animation: reading 1.4s ease-in-out infinite; }
+  @keyframes reading { 0%, 100% { opacity: 1; } 50% { opacity: 0.55; } }
   #ctx .spacer { flex: 1; }
+  #point { flex-shrink: 0; white-space: nowrap; }
+  #point svg { display: none; }
+  /* With a context chip, pointing is a small button after it. */
+  #ctx.has #point { order: 1; width: 26px; padding: 0; }
+  #ctx.has #point svg { display: block; }
+  #ctx.has #point .lbl { display: none; }
+  #ctx.has .spacer { order: 2; }
+  #ctx.has #compose-close { order: 3; }
 
   /* Mini-chat log. */
   #log { flex: 1; min-height: 0; overflow-y: auto; padding: 14px 16px 10px; display: none; flex-direction: column; gap: 14px;
@@ -633,7 +649,7 @@ export const POINT_POPOVER_HTML = String.raw`<!doctype html>
     <button type="button" class="hbtn icon" id="open" title="Open in Helm" aria-label="Open in Helm">${icon("external", 15)}</button>
     <button type="button" class="hbtn icon" id="close" title="Close (Esc)" aria-label="Close">${icon("x", 15)}</button>
   </header>
-  <div id="ctx"><button class="hbtn" type="button" id="point" title="Select an element or draw a region">Point at screen</button><span class="ctx" id="ctxPill"></span><span class="spacer"></span>
+  <div id="ctx"><button class="hbtn" type="button" id="point" title="Select an element or draw a region" aria-label="Point at screen">${icon("pointer", 14)}<span class="lbl">Point at screen</span></button><span class="ctx" id="ctxPill"></span><span class="spacer"></span>
     <button type="button" class="hbtn icon" id="compose-close" title="Cancel (Esc)" aria-label="Cancel">${icon("x", 14)}</button></div>
   <div id="log" aria-live="polite"></div>
   <div id="err" role="alert"></div>
@@ -691,20 +707,47 @@ ${POINT_MARKDOWN_JS}
       var dims = String(s.summary || "").split(" \u00b7 ").slice(1).join(" \u00b7 ").replace(/^region\s*/, "").replace("\u00d7", " \u00d7 ");
       return "Region" + (dims ? " \u00b7 " + dims : "");
     }
+    if (s.kind === "screen") return s.snippet || "";
     return s.snippet ? "\u201c" + s.snippet + "\u201d" : "";
   }
   function fillCtx(el, s) {
     el.textContent = "";
-    if (s.thumb) {
-      var img = document.createElement("img"); img.className = "thumb"; img.alt = ""; img.src = s.thumb;
-      el.appendChild(img);
-    } else {
+    var img = null;
+    if (s.thumb) { img = document.createElement("img"); img.className = "thumb"; img.alt = ""; img.src = s.thumb; }
+    if (img && s.kind !== "screen") el.appendChild(img);
+    else {
       var tile = document.createElement("span"); setTile(tile, s.icon, s.appLabel, 11); el.appendChild(tile);
     }
     var app = document.createElement("span"); app.className = "app"; app.textContent = s.appLabel || "";
     var snip = document.createElement("span"); snip.className = "snip"; snip.textContent = snipText(s);
     el.appendChild(app); el.appendChild(snip);
+    // A screen's thumbnail arrives after its name: last in the row, so nothing already shown moves.
+    if (img && s.kind === "screen") el.appendChild(img);
     el.title = s.summary || "";
+  }
+
+  /** The composer strip: context with an optional x, a quiet reading hint, or the plain label. */
+  function renderStrip(s) {
+    var pill = $("ctxPill");
+    var has = s.kind !== "plain";
+    $("ctx").classList.toggle("has", has);
+    if (has) fillCtx(pill, s);
+    else {
+      pill.textContent = ""; pill.title = "";
+      var label = document.createElement("span");
+      label.className = s.capturing ? "reading" : "";
+      label.textContent = s.capturing ? "Reading screen\u2026" : "Ask Helm";
+      pill.appendChild(label);
+    }
+    if (has && s.clearable) {
+      var drop = document.createElement("button");
+      drop.type = "button"; drop.className = "drop"; drop.title = "Don't include screen context";
+      drop.setAttribute("aria-label", drop.title);
+      drop.innerHTML = svg("x", 11, 2.4);
+      drop.addEventListener("mousedown", function (e) { e.preventDefault(); });
+      drop.addEventListener("click", function () { api.invoke("clear-context", {}); input.focus(); });
+      pill.appendChild(drop);
+    }
   }
 
   /* ---- mini-chat ---- */
@@ -791,10 +834,14 @@ ${POINT_MARKDOWN_JS}
     body.classList.add("ready");
     document.documentElement.setAttribute("data-theme", s.theme === "light" ? "light" : "dark");
     body.classList.toggle("up", Boolean(s.growUp));
-    var key = [s.icon, s.appLabel, s.snippet, s.summary, s.kind, s.thumb ? s.thumb.length : 0].join("|");
-    if (key !== ctxKey) { ctxKey = key; fillCtx($("ctxPill"), s); ctxLine = null; }
-    $("point").style.display = s.kind === "plain" ? "" : "none";
-    if (s.kind === "plain") $("ctxPill").textContent = "Ask Helm";
+    var key = [s.icon, s.appLabel, s.snippet, s.summary, s.kind, s.thumb ? s.thumb.length : 0, Boolean(s.clearable), s.kind === "plain" && Boolean(s.capturing)].join("|");
+    if (key !== ctxKey) {
+      ctxKey = key;
+      renderStrip(s);
+      if (ctxLine && ctxLine.parentNode) ctxLine.parentNode.removeChild(ctxLine);
+      ctxLine = null;
+    }
+    $("point").style.display = s.kind === "plain" || s.kind === "screen" ? "" : "none";
     mic.style.display = s.dictationAvailable ? "" : "none";
     if (s.insert && s.insert.id !== lastInsert) {
       lastInsert = s.insert.id;
@@ -808,7 +855,7 @@ ${POINT_MARKDOWN_JS}
     phase = s.phase;
     body.classList.toggle("compose", phase === "compose");
     body.classList.toggle("chat", phase === "chat");
-    input.placeholder = phase === "chat" ? "Ask a follow-up\u2026" : s.kind === "plain" ? "Ask Helm anything…" : "Ask anything about this\u2026";
+    input.placeholder = phase === "chat" ? "Ask a follow-up\u2026" : s.kind === "plain" || s.kind === "screen" ? "Ask Helm anything\u2026" : "Ask anything about this\u2026";
     if (s.chat) renderChat(s.chat);
     refreshSend();
     fit();
@@ -816,12 +863,14 @@ ${POINT_MARKDOWN_JS}
   function submit() {
     var text = input.value.trim();
     if (!text || sending) return;
-    sending = true; stick = true; refreshSend();
+    // The answer can take a moment while the screen is still being read: hold the text until it is sent.
+    sending = true; stick = true; input.readOnly = true; refreshSend();
     api.invoke("send", { text: text }).then(function (res) {
+      input.readOnly = false;
       if (res && res.ok) { input.value = ""; autosize(); }
       else sending = false;
       refreshSend();
-    }, function () { sending = false; refreshSend(); });
+    }, function () { sending = false; input.readOnly = false; refreshSend(); });
   }
 
   $("form").addEventListener("submit", function (e) { e.preventDefault(); submit(); });
@@ -1002,6 +1051,186 @@ export function buildDomHitScript(x: number, y: number): string {
   return {
     rect: { x: r.left + offX, y: r.top + offY, width: r.width, height: r.height },
     role, title: clip(title, 200), snippet, contextText: lines.join("\\n"), docTitle: clip(flat(document.title), 300), url: String(location.href).slice(0, 2000),
+  };
+})()`;
+}
+
+/**
+ * What the owner can read on a Helm surface right now, run via `executeJavaScript(InIsolatedWorld)`.
+ * Resolves to `{ title, url, heading, selection, contextText }` and never changes the page.
+ *
+ * `contextText` is the selection (labelled) followed by the text inside the viewport, in reading order:
+ * open dialogs, then the main content, then everything around it. Text scrolled out of view, hidden or
+ * marked `aria-hidden` is skipped, as are secret fields; cross-origin frames are skipped. The walk stops at
+ * {@link DOM_CONTEXT_MAX} characters or after 25 ms, whichever comes first.
+ *
+ * `heading` names the current page in Helm's own navigation (its document title is always "Helm").
+ */
+export function buildDomScreenContextScript(): string {
+  return `(() => {
+  const MAX = ${DOM_CONTEXT_MAX}, STOP = performance.now() + 25;
+  const flat = (s) => String(s || "").replace(/\\s+/g, " ").trim();
+  const clip = (s, n) => (s.length > n ? s.slice(0, n - 1) + "\\u2026" : s);
+  const SKIP = /^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE|SVG|CANVAS|VIDEO|AUDIO|OBJECT|EMBED|HEAD)$/i;
+  const secret = (n) => n.tagName === "INPUT" && /^(password|hidden|file)$/i.test(n.type || "")
+    || /password|one-time-code|cc-/i.test(n.getAttribute("autocomplete") || "")
+    || /passw|passcode|secret|cvv|cvc/i.test((n.name || "") + " " + (n.id || ""));
+  const isField = (n) => n.tagName === "INPUT" || n.tagName === "TEXTAREA" || n.tagName === "SELECT";
+  const fieldText = (n) => {
+    if (secret(n)) return "";
+    if (n.tagName === "SELECT") return flat(n.selectedOptions && n.selectedOptions[0] && n.selectedOptions[0].textContent);
+    if (/^(checkbox|radio)$/i.test(n.type || "")) return n.checked ? "[x]" : "[ ]";
+    if (/^(range|color|image|reset)$/i.test(n.type || "")) return "";
+    return n.tagName === "TEXTAREA" ? String(n.value || "").trim() : flat(n.value);
+  };
+  const meet = (a, b) => ({ left: Math.max(a.left, b.left), top: Math.max(a.top, b.top), right: Math.min(a.right, b.right), bottom: Math.min(a.bottom, b.bottom) });
+  const empty = (r) => r.right - r.left < 1 || r.bottom - r.top < 1;
+
+  const lines = [], done = new Set();
+  let used = 0, line = "";
+  const over = () => used >= MAX || performance.now() > STOP;
+  const flush = () => {
+    const text = line.replace(/[ \\t]+/g, " ").replace(/^[ |]+|[ |]+$/g, "");
+    line = "";
+    if (!text || text === lines[lines.length - 1] || used >= MAX) return;
+    const piece = clip(text, MAX - used);
+    lines.push(piece); used += piece.length + 1;
+  };
+  // A long run of text (a log, a source file) is mostly scrolled away: keep the part inside the clip.
+  const visiblePart = (node, text, clipRect) => {
+    if (text.length < 1500) return text;
+    const range = node.ownerDocument.createRange();
+    const search = (past) => {
+      let lo = 0, hi = text.length;
+      while (lo < hi) {
+        const mid = (lo + hi) >> 1;
+        range.setStart(node, mid); range.setEnd(node, Math.min(text.length, mid + 1));
+        if (past(range.getBoundingClientRect())) hi = mid; else lo = mid + 1;
+      }
+      return lo;
+    };
+    const from = search((r) => r.bottom > clipRect.top);
+    return text.slice(from, Math.min(Math.max(from, search((r) => r.top >= clipRect.bottom)), from + MAX));
+  };
+  // A long list scrolled far away from its start: bisect to the entries on screen instead of measuring every one
+  // before them. Entries laid out in no particular order find nothing there, and are all looked at.
+  const near = (kids, clipRect) => {
+    if (kids.length < 80) return kids;
+    const box = (i) => {
+      for (let j = i; j < kids.length && j < i + 20; j++) {
+        const r = kids[j].nodeType === 1 && kids[j].getBoundingClientRect();
+        if (r && r.width > 0 && r.height > 0) return r;
+      }
+      return null;
+    };
+    const start = box(0), end = box(kids.length - 20);
+    if (!start || !end) return kids;
+    const down = end.top >= start.top;
+    let lo = 0, hi = kids.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1, r = box(mid);
+      if (!r) return kids;
+      if (down ? r.bottom > clipRect.top : r.top < clipRect.bottom) hi = mid; else lo = mid + 1;
+    }
+    let first = -1, last = -1;
+    for (let i = Math.max(0, lo - 20), miss = 0; i < kids.length && miss < 40; i++) {
+      const r = kids[i].nodeType === 1 && kids[i].getBoundingClientRect();
+      if (r && !empty(meet(r, clipRect))) { if (first < 0) first = i; last = i; miss = 0; } else miss++;
+    }
+    return first < 0 ? kids : kids.slice(first, last + 1);
+  };
+  const walk = (node, view, clipRect, pre, depth) => {
+    if (over() || depth > 200) return;
+    if (node.nodeType === 3) {
+      if (empty(clipRect)) return;
+      if (!/\\S/.test(node.data)) { line += " "; return; }
+      const text = visiblePart(node, node.data, clipRect);
+      if (!pre) { line += text.replace(/\\s+/g, " "); return; }
+      text.split("\\n").forEach((part, i) => { if (i) flush(); line += part; });
+      return;
+    }
+    if (node.nodeType !== 1 || SKIP.test(node.tagName) || done.has(node) || node.getAttribute("aria-hidden") === "true") return;
+    const rect = node.getBoundingClientRect();
+    const sized = rect.width > 0 && rect.height > 0;
+    // Off screen and nothing spills out of the box: skip it before paying for its style (long lists are mostly this).
+    const spills = () => node.scrollHeight > node.clientHeight + 1 || node.scrollWidth > node.clientWidth + 1;
+    const away = sized && empty(meet(rect, clipRect));
+    if (away && !node.childElementCount) return;
+    if (away && !spills()) return;
+    const style = view.getComputedStyle(node);
+    if (!style || style.display === "none" || style.opacity === "0") return;
+    const bounds = style.position === "fixed" ? { left: 0, top: 0, right: view.innerWidth, bottom: view.innerHeight } : clipRect;
+    const seen = meet(rect, bounds);
+    const clips = /auto|scroll|hidden|clip/.test(style.overflowX + " " + style.overflowY);
+    // Off screen with content that spills out (a full-height body, a positioned child): go on, unless the box cuts it off.
+    if (sized && empty(seen) && clips) return;
+    if (clips && !sized && node !== node.ownerDocument.body) return;
+    const block = !/^(inline|contents)/.test(style.display) && style.display !== "table-cell" || node.tagName === "BR";
+    if (block) flush(); else if (style.display === "table-cell") line += line.trim() ? " | " : ""; else if (style.display !== "inline" && style.display !== "contents") line += " ";
+    const hidden = /hidden|collapse/.test(style.visibility);
+    if (node.tagName === "IFRAME" || node.tagName === "FRAME") {
+      let doc = null;
+      try { doc = node.contentDocument; } catch { doc = null; }
+      if (doc && doc.body && !hidden) {
+        const w = doc.defaultView;
+        walk(doc.body, w, { left: Math.max(0, seen.left - rect.left), top: Math.max(0, seen.top - rect.top), right: seen.right - rect.left, bottom: seen.bottom - rect.top }, false, depth + 1);
+      }
+      flush();
+    } else if (isField(node)) {
+      if (!hidden && !empty(seen)) fieldText(node).split("\\n").forEach((part, i) => { if (i) flush(); line += part + " "; });
+    } else if (node.tagName === "IMG") {
+      const alt = flat(node.getAttribute("alt"));
+      if (alt && !hidden && !empty(seen)) line += " " + clip(alt, 200) + " ";
+    } else {
+      const assigned = node.tagName === "SLOT" && node.assignedNodes ? node.assignedNodes() : [];
+      const kids = node.shadowRoot ? node.shadowRoot.childNodes : assigned.length ? assigned : node.childNodes;
+      // Bare text inside this box is only on screen when the box is.
+      const inner = clips ? seen : bounds;
+      const keep = /^(pre|break-spaces)/.test(style.whiteSpace || "");
+      for (const child of near(Array.from(kids), inner)) {
+        if (child.nodeType === 3 && (hidden || sized && empty(seen))) continue;
+        walk(child, view, child.nodeType === 3 && sized ? seen : inner, keep, depth + 1);
+        if (over()) break;
+      }
+    }
+    if (block) flush();
+  };
+
+  let selection = "";
+  try {
+    const active = document.activeElement;
+    if (active && isField(active) && active.tagName !== "SELECT") {
+      if (!secret(active) && typeof active.selectionStart === "number") selection = String(active.value).slice(active.selectionStart, active.selectionEnd).trim();
+    } else selection = String(window.getSelection() || "").trim();
+  } catch { selection = ""; }
+  selection = clip(selection, 2000);
+  if (selection) { lines.push("Selected text: " + selection); used += selection.length + 16; }
+
+  const viewport = { left: 0, top: 0, right: window.innerWidth, bottom: window.innerHeight };
+  const shown = (n) => { const r = n.getBoundingClientRect(); return !empty(meet(r, viewport)); };
+  const roots = [];
+  try {
+    roots.push(...Array.from(document.querySelectorAll('dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]')).filter(shown).reverse());
+    const main = Array.from(document.querySelectorAll('main, [role="main"]')).find(shown);
+    const articles = main ? [] : Array.from(document.querySelectorAll("article")).filter(shown);
+    if (main) roots.push(main); else if (articles.length === 1) roots.push(articles[0]);
+  } catch { /* an unusual document: read the body */ }
+  if (document.body) roots.push(document.body);
+  for (const root of roots) {
+    if (over()) break;
+    try { walk(root, window, viewport, false, 0); } catch { /* a node went away: keep what was read */ }
+    flush();
+    done.add(root);
+  }
+
+  let heading = "";
+  try {
+    const current = Array.from(document.querySelectorAll('[aria-current="page"]')).find(shown);
+    heading = current ? flat((current.getAttribute("title") || "").split("  ")[0]) || flat(current.textContent) : "";
+  } catch { heading = ""; }
+  return {
+    title: clip(flat(document.title), 300), url: String(location.href).slice(0, 2000), heading: clip(heading, 80),
+    selection, contextText: clip(lines.join("\\n"), MAX),
   };
 })()`;
 }

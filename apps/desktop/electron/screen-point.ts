@@ -3,11 +3,14 @@
  * you are in.
  *
  * Flow:
- * 1. A global hotkey (default `Alt+Shift+Space`), the Command Palette or a tray menu calls
- *    {@link ScreenPointManager.start}, which opens the popover. Pointing from there covers the display
- *    under the cursor with a transparent, content-protected overlay window (a non-activating panel on
- *    macOS, so the app you were in stays active).
- * 2. Hovering hit-tests what is under the cursor:
+ * 1. A global hotkey (default `CommandOrControl+J`), the Command Palette or a tray menu calls
+ *    {@link ScreenPointManager.start}: the floating composer opens at once (a non-activating panel on
+ *    macOS, so the app you were in stays active) and what you were looking at is attached behind it:
+ *    - a Helm window: the visible Browser / Web App tab, else Helm's own UI (visible DOM text + `capturePage`);
+ *    - another app: its front window (`helm-screen-point front` on macOS), cropped from a screen capture.
+ *    The composer's × drops that context. Nothing leaves this computer until a question is sent.
+ * 2. "Point at screen" replaces it with something specific: a transparent, content-protected overlay
+ *    covers the display. Hovering hit-tests what is under the cursor:
  *    - macOS: the on-demand `helm-screen-point` Accessibility helper (`screen-point-helper.ts`),
  *      which also reports when the topmost window is Helm's own;
  *    - Helm windows (any OS): the live DOM of the visible Browser / Web App tab (isolated world) or
@@ -19,20 +22,20 @@
  *    pod connection and streams the reply back (`IPC.pointAskUpdate`): no second pod connection.
  *    The composer expands into a draggable mini-chat with Copy / Open in Helm / ×.
  *
- * The helper runs only while pointing (stopped once something is selected or the overlay closes).
+ * The helper runs only while reading the front window or pointing (stopped once that is done).
  */
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { mkdirSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import {
   BrowserWindow, clipboard, desktopCapturer, globalShortcut, screen, shell, systemPreferences,
   type Display, type NativeImage, type WebContents,
 } from "electron";
 import type {
-  DesktopPointAskConfigureInput, DesktopPointAskRegistration, DesktopReservedShortcut,
+  DesktopPointAskConfigureInput, DesktopPointAskRegistration, DesktopPointAskSubmit, DesktopReservedShortcut,
 } from "../src/lib/desktop-bridge";
 import {
-  pointAppLabel, pointIconKind, pointSummary,
+  pointAppLabel, pointContextLabel, pointIconKind, pointScreenDetail, pointSummary,
   type PointAgentOption, type PointChatMessage, type PointChatSnapshot, type PointHoverResult, type PointOverlayState,
   type PointPopoverState, type PointRect, type PointScreenshot, type PointTarget,
 } from "../src/lib/point-context";
@@ -43,13 +46,17 @@ import {
 import { formatAcceleratorLabel, isSingleModifierShortcut, shortcutsCollide } from "../src/lib/shortcut-recorder";
 import { EVENTS } from "./channels";
 import { diag } from "./diagnostics";
+import { detectFrontmostWindow, type FrontmostWindowInfo } from "./dictation";
 import { preventPanelActivation } from "./mac-panel";
-import { buildDomHitScript, POINT_OVERLAY_HTML, POINT_POPOVER_HTML } from "./screen-point-html";
+import { buildDomHitScript, buildDomScreenContextScript, POINT_OVERLAY_HTML, POINT_POPOVER_HTML } from "./screen-point-html";
 import { normalizeBounds, ScreenPointHelper, ScreenPointHelperError, findScreenPointBinary, type ScreenPointElementHit } from "./screen-point-helper";
 
 /** Isolated JS world for DOM hit-tests inside web pages (page scripts cannot see or spoof it). */
 const POINT_WORLD_ID = 1999;
 const DOM_HIT_TIMEOUT_MS = 450;
+/** How long Enter waits for the screen context that is still being read. */
+const AUTO_CAPTURE_SEND_WAIT_MS = 1200;
+const POPOVER_TITLE = "Helm Point & Ask";
 /** Popover window sizes: the card plus the page's transparent shadow pad (`point-geometry.ts`). */
 export const COMPOSE_SIZE = popoverWindowSize(POINT_COMPOSE_CARD);
 export const CHAT_SIZE = popoverWindowSize(POINT_CHAT_CARD);
@@ -139,6 +146,44 @@ export function targetFromDomHit(raw: unknown, surface: PointSurfaceInfo, zoom =
   };
 }
 
+/** {@link buildDomScreenContextScript} result → the whole surface as a target (the page may not have answered). */
+export function targetFromDomScreen(raw: unknown, surface: PointSurfaceInfo): PointTarget {
+  const value = raw && typeof raw === "object" ? raw as Record<string, unknown> : {};
+  const shellUi = surface.kind === "shell";
+  const url = shellUi ? undefined : text(value.url, 2000) ?? surface.url;
+  const title = shellUi ? text(value.heading, 80) : text(value.title, 300) ?? text(surface.title, 300);
+  const snippet = text(value.selection, 120)?.replace(/\s+/g, " ");
+  const contextText = text(value.contextText, 6000);
+  return {
+    kind: "screen",
+    source: shellUi ? "helm-shell" : "helm-tab",
+    bounds: surface.rect,
+    appName: shellUi ? "Helm" : surface.appName ?? hostOf(url) ?? "Helm Browser",
+    ...(title && { windowTitle: title }),
+    ...(snippet && { snippet }),
+    ...(contextText && { contextText }),
+    ...(!shellUi && surface.tabId !== undefined && { tabId: surface.tabId }),
+    ...(!shellUi && surface.appId && { appId: surface.appId }),
+    ...(url && { url }),
+  };
+}
+
+/** The front window of another app → a screen target; `display` stands in when its bounds are unknown. */
+export function targetFromFrontWindow(front: Partial<ScreenPointElementHit>, display: PointRect): PointTarget {
+  return {
+    kind: "screen",
+    source: "os",
+    bounds: front.bounds ?? display,
+    ...(front.appName && { appName: front.appName }),
+    ...(front.bundleId && { bundleId: front.bundleId }),
+    ...(front.pid !== undefined && { pid: front.pid }),
+    ...(front.windowTitle && { windowTitle: front.windowTitle }),
+    ...(front.snippet && { snippet: front.snippet }),
+    ...(front.contextText && { contextText: front.contextText }),
+    ...(front.url && { url: front.url }),
+  };
+}
+
 /** Accessibility hit → target; undefined without usable bounds. */
 export function targetFromOsHit(hit: ScreenPointElementHit): PointTarget | undefined {
   if (!hit.bounds) return undefined;
@@ -195,6 +240,15 @@ interface Resolved {
   hint?: PointHoverResult["hint"];
 }
 
+interface Selection { target: PointTarget; surface?: Surface; screenshot?: PointScreenshot }
+
+/** One background read of the screen the composer opened over. */
+interface AutoCapture {
+  /** Settles when the read ends or is given up; never rejects. */
+  done: Promise<void>;
+  settle(): void;
+}
+
 interface PointSession {
   id: string;
   display: Display;
@@ -204,7 +258,14 @@ interface PointSession {
   helmWindowAtStart?: BrowserWindow;
   hits: Map<number, { target: PointTarget; surface?: Surface }>;
   nextToken: number;
-  selected?: { target: PointTarget; surface?: Surface; screenshot?: PointScreenshot };
+  selected?: Selection;
+  /** The screen is still being read. Cleared by pointing, × and sending, after which late results are dropped. */
+  autoCapture?: AutoCapture;
+  /** The screen context attached before "Point at screen", put back when pointing is cancelled. */
+  beforePoint?: Selection;
+  /** A question went out (its screenshot must outlive the session). */
+  sent?: boolean;
+  submitting?: boolean;
   popoverState?: PointPopoverState;
   placement?: PopoverPlacement;
   threadId?: string;
@@ -224,6 +285,10 @@ export interface ScreenPointManagerOptions {
     window: BrowserWindow; contents: WebContents; viewBounds: PointRect;
     tabId: number; appId?: string; appName?: string; title: string; url: string;
   }>;
+  /** Popped-out Helm section windows: like the main window, their own page is Helm UI. */
+  isShellWindow?: (win: BrowserWindow) => boolean;
+  /** Frontmost app + window title when the macOS helper cannot tell (tests replace it). */
+  frontmostWindow?: (platform: NodeJS.Platform) => Promise<FrontmostWindowInfo>;
   /** `dist-electron/screen-point-preload.cjs`. */
   preloadPath: string;
   appRoot?: string;
@@ -338,7 +403,7 @@ export class ScreenPointManager {
 
   /* ------------------------------ session ------------------------------- */
 
-  /** Open Ask without reading or capturing the screen. */
+  /** Open Ask at once; what was on screen is read and attached behind it ({@link beginAutoCapture}). */
   async start(): Promise<{ ok: boolean; error?: string }> {
     if (this.disposed) return { ok: false, error: "Point & Ask is shutting down." };
     const existing = this.session;
@@ -373,19 +438,24 @@ export class ScreenPointManager {
       phase: "compose", theme: this.config.theme, isMac: this.isMac,
       kind: "plain", appLabel: "Ask Helm", summary: "", snippet: "",
       agents: this.config.agents, agentRoleId: this.config.agentRoleId,
-      dictationAvailable: this.config.dictationAvailable,
+      dictationAvailable: this.config.dictationAvailable, capturing: true,
     };
     session.popover = this.createPointWindow(session, {
       ...COMPOSE_SIZE, x: Math.round(area.x + (area.width - COMPOSE_SIZE.width) / 2),
       y: Math.round(area.y + (area.height - COMPOSE_SIZE.height) / 3),
     }, "popover");
     this.pushPopover(session);
+    this.beginAutoCapture(session);
     return { ok: true };
   }
 
   private point(session: PointSession) {
-    if (session.overlay || session.popoverState?.phase !== "compose") return { ok: false };
+    if (session.overlay || session.submitting || session.popoverState?.phase !== "compose") return { ok: false };
     const { display } = session;
+    this.endAutoCapture(session);
+    // Whatever gets picked replaces the screen context; cancelling brings it back.
+    session.beforePoint = session.selected;
+    session.selected = undefined;
     // The composer vanishes at once, but on macOS it stays ordered in (invisible, click-through) until the
     // overlay is up: dropping the only visible panel first leaves nothing of Helm's in front, and the next
     // window shown could activate Helm. `parkPopover` hides it for real once the overlay shows.
@@ -510,6 +580,9 @@ export class ScreenPointManager {
     session.overlay = undefined;
     this.setEscape(false);
     this.helper.stop();
+    session.selected = session.beforePoint;
+    session.beforePoint = undefined;
+    this.pushPopover(session);
     if (!overlay.isDestroyed()) overlay.destroy();
     this.revealPopover(session);
   }
@@ -519,8 +592,10 @@ export class ScreenPointManager {
     const session = this.session;
     if (!session) return;
     this.session = undefined;
+    this.endAutoCapture(session);
     this.setEscape(false);
     this.helper.stop();
+    if (!session.sent) for (const item of [session.selected, session.beforePoint]) this.discardScreenshot(item?.screenshot);
     for (const win of [session.overlay, session.popover]) {
       if (win && !win.isDestroyed()) {
         try { win.destroy(); } catch { /* ignore */ }
@@ -547,6 +622,7 @@ export class ScreenPointManager {
     const payload = raw as Record<string, unknown>;
     switch (payload.op) {
       case "point": return fromPopover ? this.point(session) : undefined;
+      case "clear-context": return fromPopover ? this.clearContext(session) : undefined;
       case "hit":
         return fromOverlay && !session.selected ? this.hover(session, Number(payload.x), Number(payload.y)) : {};
       case "select":
@@ -667,6 +743,166 @@ export class ScreenPointManager {
     return BrowserWindow.getAllWindows().find((win) => !win.isDestroyed() && parseMediaSourceWindowId(safe(() => win.getMediaSourceId())) === windowId);
   }
 
+  /* ----------------------------- screen context --------------------------- */
+
+  /** Read what the owner was looking at, without holding up the composer. */
+  private beginAutoCapture(session: PointSession): void {
+    let settle = () => {};
+    const done = new Promise<void>((resolve) => { settle = resolve; });
+    const run: AutoCapture = { done, settle };
+    session.autoCapture = run;
+    const started = Date.now();
+    void this.autoCaptureContext(session, run).catch((error) => {
+      diag.warn("app", "ask helm screen context failed", { error: error instanceof Error ? error.message : String(error) });
+    }).then(() => {
+      if (session.autoCapture !== run) return;
+      this.endAutoCapture(session);
+      this.pushPopover(session);
+      const target = session.selected?.target;
+      diag.info("app", "ask helm screen context", {
+        ms: Date.now() - started, source: target?.source, contextChars: target?.contextText?.length ?? 0, screenshot: Boolean(session.selected?.screenshot),
+      });
+    });
+  }
+
+  /** Stop waiting for the screen: whatever it still finds is dropped. */
+  private endAutoCapture(session: PointSession): void {
+    const run = session.autoCapture;
+    session.autoCapture = undefined;
+    if (session.popoverState) delete session.popoverState.capturing;
+    run?.settle();
+  }
+
+  private async autoCaptureContext(session: PointSession, run: AutoCapture): Promise<void> {
+    const live = () => this.session === session && session.autoCapture === run;
+    const attach = (target: PointTarget, surface?: Surface, screenshot?: PointScreenshot) => {
+      if (!live()) {
+        this.discardScreenshot(screenshot);
+        return;
+      }
+      this.attachScreen(session, { target, ...(surface && { surface }), ...(screenshot && { screenshot }) });
+    };
+    const readSurface = async (surface: Surface) => {
+      const shot = this.capture(session, surface.rect, { surface, quiet: true }).catch(() => undefined);
+      const target = targetFromDomScreen(await this.readScreenText(surface), surface);
+      attach(target, surface);
+      const screenshot = await shot;
+      if (screenshot) attach(target, surface, screenshot);
+    };
+
+    const focused = this.screenSurface(session.helmWindowAtStart);
+    if (focused) return readSurface(focused);
+
+    const front = await this.frontWindow(session, live);
+    if (!live()) return;
+    if (front.helm) {
+      const surface = this.screenSurface(front.window) ?? this.screenSurface(this.opts.mainWindow());
+      return surface ? readSurface(surface) : undefined;
+    }
+    // The front window may be on another display than the cursor.
+    const display = (front.hit.bounds && safe(() => screen.getDisplayMatching(roundRect(front.hit.bounds!)))) || session.display;
+    const target = targetFromFrontWindow(front.hit, display.bounds);
+    const named = Boolean(target.appName || target.windowTitle || target.contextText);
+    if (named) attach(target);
+    const screenshot = await this.capture(session, intersectRect(target.bounds, display.bounds), { display, quiet: true });
+    if (screenshot) attach(target, undefined, screenshot);
+  }
+
+  /** The visible page of a Helm window: its Browser / Web App tab, else Helm's own UI. */
+  private screenSurface(win: BrowserWindow | undefined): Surface | undefined {
+    if (!win || win.isDestroyed() || !win.isVisible() || win.isMinimized()) return undefined;
+    const surfaces = this.surfacesFor(win);
+    if (!surfaces.some((item) => item.kind === "shell") && this.opts.isShellWindow?.(win)) {
+      surfaces.push({ kind: "shell", window: win, contents: win.webContents, rect: win.getContentBounds(), appName: "Helm" });
+    }
+    const usable = surfaces.filter((item) => !item.contents.isDestroyed() && item.rect.width >= 2 && item.rect.height >= 2);
+    return usable.find((item) => item.kind === "tab") ?? usable[0];
+  }
+
+  private async readScreenText(surface: Surface): Promise<unknown> {
+    return this.runInSurface(surface, buildDomScreenContextScript());
+  }
+
+  /** Run a read-only script in a Helm surface: isolated from the page's own scripts in tabs. Null when it fails or stalls. */
+  private async runInSurface(surface: Surface, code: string): Promise<unknown> {
+    try {
+      const run = surface.kind === "tab"
+        ? surface.contents.executeJavaScriptInIsolatedWorld(POINT_WORLD_ID, [{ code }])
+        : surface.contents.executeJavaScript(code);
+      return await withTimeout(Promise.resolve(run), DOM_HIT_TIMEOUT_MS);
+    } catch {
+      return null;
+    }
+  }
+
+  /** The front window when no Helm window had focus. Every field is best-effort. */
+  private async frontWindow(session: PointSession, live: () => boolean): Promise<{ helm: true; window?: BrowserWindow } | { helm?: false; hit: Partial<ScreenPointElementHit> }> {
+    if (this.isMac && this.helper.available) {
+      const own = { helmPid: process.pid, ignoreWindowIds: this.ownWindowIds(session) };
+      try {
+        const hit = await this.helper.front(own);
+        if (hit?.helm) return { helm: true, window: this.windowById(hit.windowId) };
+        return { hit: hit ?? {} };
+      } catch (error) {
+        // A helper from an older build: what is under the cursor is the closest it can tell.
+        if (live() && error instanceof ScreenPointHelperError && error.code === "bad_cmd" && await this.helper.permission().catch(() => false) && live()) {
+          const cursor = screen.getCursorScreenPoint();
+          const hit = await this.helper.hit(cursor.x, cursor.y, own).catch(() => null);
+          if (hit && !hit.helm) return { hit: { appName: hit.appName, bundleId: hit.bundleId, pid: hit.pid, windowTitle: hit.windowTitle, contextText: hit.contextText, role: "AXWindow" } };
+        }
+      } finally {
+        // Zero idle cost while you type. Once this read is given up the helper may be serving the pointer.
+        if (live()) this.helper.stop();
+      }
+      if (!live()) return { hit: {} };
+    }
+    const info = await (this.opts.frontmostWindow ?? detectFrontmostWindow)(this.platform).catch((): FrontmostWindowInfo => ({}));
+    // Where focus follows the composer, it can already be the active window itself.
+    return { hit: info.windowTitle === POPOVER_TITLE ? {} : { ...info } };
+  }
+
+  /** Whether a screen capture can run without asking the owner anything (Wayland opens a picker every time). */
+  private canCaptureScreenQuietly(): boolean {
+    return this.platform !== "linux" || !(process.env.WAYLAND_DISPLAY || process.env.XDG_SESSION_TYPE === "wayland");
+  }
+
+  /** Show automatically captured context in the composer. */
+  private attachScreen(session: PointSession, selection: Selection): void {
+    const { target, screenshot } = selection;
+    session.selected = selection;
+    if (!session.popoverState) return;
+    Object.assign(session.popoverState, {
+      kind: target.kind,
+      appLabel: pointContextLabel(target),
+      summary: pointSummary(target),
+      snippet: pointScreenDetail(target, 90),
+      icon: pointIconKind(target),
+      clearable: true,
+      ...(screenshot?.thumbDataUrl && { thumb: screenshot.thumbDataUrl }),
+    } satisfies Partial<PointPopoverState>);
+    this.pushPopover(session);
+  }
+
+  /** ×: ask without the screen context that was attached automatically. */
+  private clearContext(session: PointSession): { ok: boolean } {
+    const state = session.popoverState;
+    if (!state || state.phase !== "compose" || session.overlay) return { ok: false };
+    this.endAutoCapture(session);
+    this.discardScreenshot(session.selected?.screenshot);
+    session.selected = undefined;
+    Object.assign(state, { kind: "plain", appLabel: "Ask Helm", summary: "", snippet: "" } satisfies Partial<PointPopoverState>);
+    delete state.thumb;
+    delete state.icon;
+    delete state.clearable;
+    this.pushPopover(session);
+    return { ok: true };
+  }
+
+  /** Delete a screenshot that was never sent. */
+  private discardScreenshot(screenshot: PointScreenshot | undefined): void {
+    if (screenshot) safe(() => rmSync(screenshot.path, { force: true }));
+  }
+
   private surfacesFor(win: BrowserWindow): Surface[] {
     const content = win.getContentBounds();
     const tabs: Surface[] = (this.opts.surfaces?.() ?? []).filter((item) => item.window === win).map((item) => ({
@@ -691,11 +927,7 @@ export class ScreenPointManager {
     if (!surface || surface.contents.isDestroyed()) return undefined;
     const zoom = safe(() => surface.contents.getZoomFactor()) ?? 1;
     const code = buildDomHitScript((point.x - surface.rect.x) / zoom, (point.y - surface.rect.y) / zoom);
-    const run = surface.kind === "tab"
-      ? surface.contents.executeJavaScriptInIsolatedWorld(POINT_WORLD_ID, [{ code }])
-      : surface.contents.executeJavaScript(code);
-    const raw = await withTimeout(Promise.resolve(run), DOM_HIT_TIMEOUT_MS).catch(() => null);
-    const target = targetFromDomHit(raw, surface, zoom);
+    const target = targetFromDomHit(await this.runInSurface(surface, code), surface, zoom);
     return target ? { target, surface } : { surface };
   }
 
@@ -739,6 +971,8 @@ export class ScreenPointManager {
 
   private async beginCompose(session: PointSession, target: PointTarget, surface?: Surface): Promise<void> {
     session.selected = { target, ...(surface && { surface }) };
+    this.discardScreenshot(session.beforePoint?.screenshot);
+    session.beforePoint = undefined;
     session.hits.clear();
     this.setEscape(false);
     // The helper's job is done: stop it now (zero idle cost while you type / read the answer).
@@ -751,7 +985,7 @@ export class ScreenPointManager {
         anchor: toLocalRect(intersectRect(target.bounds, session.display.bounds), origin),
       } satisfies PointOverlayState);
     }
-    const screenshot = await this.capture(session, target, surface).catch((error) => {
+    const screenshot = await this.capture(session, intersectRect(target.bounds, session.display.bounds), { surface }).catch((error) => {
       diag.warn("app", "point & ask screenshot failed", { error: error instanceof Error ? error.message : String(error) });
       return undefined;
     });
@@ -788,11 +1022,20 @@ export class ScreenPointManager {
     });
   }
 
-  private send(session: PointSession, rawText: unknown, rawAgent: unknown): { ok: boolean; error?: string } {
+  private async send(session: PointSession, rawText: unknown, rawAgent: unknown): Promise<{ ok: boolean; error?: string }> {
     const question = typeof rawText === "string" ? rawText.trim().slice(0, 8000) : "";
+    if (!question || session.submitting) return { ok: false };
+    if (session.autoCapture) {
+      // Enter beat the screen read: give it a moment, then send whatever it has found by then.
+      session.submitting = true;
+      await Promise.race([session.autoCapture.done, sleep(AUTO_CAPTURE_SEND_WAIT_MS)]);
+      session.submitting = false;
+      if (this.session !== session) return { ok: false };
+      this.endAutoCapture(session);
+    }
     const selected = session.selected;
     const state = session.popoverState;
-    if (!question || !state || (!selected && state.kind !== "plain")) return { ok: false };
+    if (!state || (!selected && state.kind !== "plain")) return { ok: false };
     const main = this.opts.mainWindow();
     if (!main || main.isDestroyed()) {
       state.error = "Helm isn't ready yet. Try again in a moment.";
@@ -801,12 +1044,12 @@ export class ScreenPointManager {
     }
     if (!session.threadId && typeof rawAgent === "string" && this.config.agents.some((a) => a.id === rawAgent)) session.agentRoleId = rawAgent;
     session.agentRoleId ??= state.agentRoleId;
-    const { thumbDataUrl: _thumb, ...screenshot } = selected?.screenshot ?? ({} as Partial<PointScreenshot>);
+    session.sent = true;
     main.webContents.send(EVENTS.pointAskSubmit, {
       sessionId: session.id,
       text: question,
       ...(selected && { target: selected.target }),
-      ...(selected?.screenshot && { screenshot }),
+      ...(selected?.screenshot && { screenshot: this.outgoingScreenshot(session, selected.screenshot) }),
       ...(session.agentRoleId && { agentRoleId: session.agentRoleId }),
       ...(session.threadId && { threadId: session.threadId }),
     });
@@ -840,6 +1083,12 @@ export class ScreenPointManager {
     }
     this.pushPopover(session);
     return { ok: true };
+  }
+
+  /** Without the preview; with the PNG while the question has no thread yet, so the renderer can store it on the pod. */
+  private outgoingScreenshot(session: PointSession, { thumbDataUrl: _thumb, ...screenshot }: PointScreenshot): DesktopPointAskSubmit["screenshot"] {
+    const bytes = session.threadId ? undefined : safe(() => new Uint8Array(readFileSync(screenshot.path)));
+    return { ...screenshot, ...(bytes && { bytes }) };
   }
 
   /** Composer only: grow / shrink the window to the card's natural height (auto-growing input, agent menu). */
@@ -887,8 +1136,13 @@ export class ScreenPointManager {
 
   /* ------------------------------ screenshot ----------------------------- */
 
-  private async capture(session: PointSession, target: PointTarget, surface?: Surface): Promise<PointScreenshot | undefined> {
-    const rect = intersectRect(target.bounds, session.display.bounds);
+  /**
+   * Save a PNG of a screen rect: from the Helm page itself when `surface` is given, else cropped from `display`.
+   * `quiet`: nobody asked for this capture, so skip any way of taking it that would prompt the owner.
+   */
+  private async capture(
+    session: PointSession, rect: PointRect, { surface, display = session.display, quiet }: { surface?: Surface; display?: Display; quiet?: boolean } = {},
+  ): Promise<PointScreenshot | undefined> {
     if (rect.width < 2 || rect.height < 2) return undefined;
     let image: NativeImage | undefined;
     if (surface && !surface.contents.isDestroyed()) {
@@ -898,7 +1152,7 @@ export class ScreenPointManager {
       );
       if (local.width >= 2 && local.height >= 2) image = await withTimeout(surface.contents.capturePage(local), 1500).catch(() => undefined);
     }
-    if (!image || image.isEmpty()) image = await this.captureScreen(session, rect);
+    if ((!image || image.isEmpty()) && (!quiet || this.canCaptureScreenQuietly())) image = await this.captureScreen(session, rect, display);
     if (!image || image.isEmpty()) return undefined;
 
     const size = image.getSize();
@@ -918,10 +1172,9 @@ export class ScreenPointManager {
   }
 
   /** Crop the display from a full-resolution desktop capture (the overlay is content-protected). */
-  private async captureScreen(session: PointSession, rect: PointRect): Promise<NativeImage | undefined> {
+  private async captureScreen(session: PointSession, rect: PointRect, display: Display): Promise<NativeImage | undefined> {
     // macOS: never trigger the Screen Recording prompt from Point & Ask; text context still works.
     if (this.isMac && safe(() => systemPreferences.getMediaAccessStatus("screen")) !== "granted") return undefined;
-    const display = session.display;
     const overlay = session.overlay;
     // Linux has no content protection: hide the highlight while capturing.
     const hide = this.platform === "linux" && overlay && !overlay.isDestroyed() && overlay.isVisible();
@@ -970,6 +1223,8 @@ export class ScreenPointManager {
 function safe<T>(fn: () => T): T | undefined {
   try { return fn(); } catch { return undefined; }
 }
+
+const roundRect = (rect: PointRect): PointRect => ({ x: Math.round(rect.x), y: Math.round(rect.y), width: Math.round(rect.width), height: Math.round(rect.height) });
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 

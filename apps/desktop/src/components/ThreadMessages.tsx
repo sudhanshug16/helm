@@ -1,6 +1,6 @@
 import { createContext, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
 import type { LucideIcon } from "lucide-react";
-import { AlertTriangle, ArrowDown, Check, ChevronDown, ChevronRight, Copy, Crosshair, ExternalLink, Eye, GitBranch, Globe, History, Quote, RotateCcw, Sparkles, Terminal, Wrench } from "lucide-react";
+import { AlertTriangle, AppWindow, ArrowDown, Check, ChevronDown, ChevronRight, Copy, Crosshair, ExternalLink, Eye, GitBranch, Globe, History, Quote, RotateCcw, Sparkles, Terminal, Wrench } from "lucide-react";
 import { isTerminalRunStatus, type AgentRun, type ThreadId, type ThreadMessage, type ToolCall, toolInputLine } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { parseMessageTabContext, urlHost, type MessageTabRef } from "../lib/browser";
@@ -245,15 +245,16 @@ export function groupTranscriptItems(messages: readonly ThreadMessage[]): Transc
 }
 
 /** What the owner was viewing, or pointed at (Point & Ask), folded into one quiet line that expands to the full block the agent saw. */
-function ContextChip({ kind, context }: { kind: "view" | "point"; context: Required<Pick<ParsedTalkContext, "context">> & Pick<ParsedTalkContext, "summary"> }) {
+function ContextChip({ kind, context }: { kind: "view" | "point"; context: Required<Pick<ParsedTalkContext, "context">> & Pick<ParsedTalkContext, "summary"> & { viewing?: boolean } }) {
   const [open, setOpen] = useState(false);
   const point = kind === "point";
+  const viewing = !point || Boolean(context.viewing);
   return <div className="flex min-w-0 max-w-full flex-col items-end" {...{ [`data-${kind}-context`]: true }}>
     <button type="button" onClick={() => setOpen((value) => !value)} aria-expanded={open}
-      title={point ? "What you pointed at on screen (shared with the agent)" : "What you were looking at when you started talking (shared with the agent)"}
+      title={point ? (context.viewing ? "What was on your screen (shared with the agent)" : "What you pointed at on screen (shared with the agent)") : "What you were looking at when you started talking (shared with the agent)"}
       className="inline-flex h-6 max-w-full items-center gap-1.5 rounded-full border border-line bg-surface px-2 text-2xs text-fg-2 transition-colors hover:border-line-2 hover:text-fg">
-      {point ? <Crosshair size={11} className="shrink-0 text-info" /> : <Eye size={11} className="shrink-0 text-fg-3" />}
-      <span className="shrink-0 text-fg-3">{point ? "Pointed at" : "Viewing"}</span>
+      {point ? (context.viewing ? <AppWindow size={11} className="shrink-0 text-info" /> : <Crosshair size={11} className="shrink-0 text-info" />) : <Eye size={11} className="shrink-0 text-fg-3" />}
+      <span className="shrink-0 text-fg-3">{viewing ? "Viewing" : "Pointed at"}</span>
       <span className="min-w-0 truncate font-medium">{context.summary ?? "your screen"}</span>
       {open ? <ChevronDown size={11} className="shrink-0 text-fg-3" /> : <ChevronRight size={11} className="shrink-0 text-fg-3" />}
     </button>
@@ -430,7 +431,7 @@ export const MessageRow = memo(function MessageRow({ message, fallbackSlug, focu
     return {
       ...parsed,
       viewContext: talk.context ? { context: talk.context, summary: talk.summary } : undefined,
-      pointContext: point.context ? { context: point.context, summary: point.summary } : undefined,
+      pointContext: point.context ? { context: point.context, summary: point.summary, viewing: point.viewing } : undefined,
     };
   }, [owner, message.content]);
   const authorName = isAgent ? "Helm" : message.authorName || (message.authorType === "system" ? "Helm" : "Unknown");

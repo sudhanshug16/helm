@@ -31,9 +31,11 @@ export interface ScreenPointElementHit {
   bounds?: PointRect;
   snippet?: string;
   contextText?: string;
+  /** `front` only: the address of the front page, for browsers that report it. */
+  url?: string;
 }
 
-/** The topmost window under the cursor belongs to Helm: hit-test its DOM instead. */
+/** The topmost window under the cursor (or the front window) belongs to Helm: hit-test its DOM instead. */
 export interface ScreenPointHelmHit {
   helm: true;
   windowId?: number;
@@ -44,7 +46,9 @@ export type ScreenPointHit = ScreenPointElementHit | ScreenPointHelmHit;
 export type ScreenPointCommand =
   | { cmd: "perm" }
   | { cmd: "prompt" }
-  | { cmd: "hit"; x: number; y: number; helmPid?: number; ignoreWindowIds?: number[] };
+  | { cmd: "hit"; x: number; y: number; helmPid?: number; ignoreWindowIds?: number[] }
+  /** The frontmost app's window (needs no permission; its text needs Accessibility). */
+  | { cmd: "front"; helmPid?: number; ignoreWindowIds?: number[] };
 
 export type ScreenPointLine =
   | { kind: "response"; id: number; ok: true; trusted?: boolean; hit?: ScreenPointHit | null }
@@ -54,6 +58,11 @@ export type ScreenPointLine =
 
 /** One request line (with trailing newline). Coordinates are rounded to 0.5 pt. */
 export function buildScreenPointRequest(id: number, command: ScreenPointCommand): string {
+  const owner = (value: { helmPid?: number; ignoreWindowIds?: number[] }) => ({
+    ...(value.helmPid !== undefined && { helmPid: value.helmPid }),
+    ...(value.ignoreWindowIds?.length && { ignoreWindowIds: value.ignoreWindowIds.filter(Number.isInteger) }),
+  });
+  if (command.cmd === "front") return `${JSON.stringify({ id, cmd: "front", ...owner(command) })}\n`;
   if (command.cmd === "hit") {
     const round = (n: number) => Math.round(n * 2) / 2;
     return `${JSON.stringify({
@@ -61,8 +70,7 @@ export function buildScreenPointRequest(id: number, command: ScreenPointCommand)
       cmd: "hit",
       x: round(command.x),
       y: round(command.y),
-      ...(command.helmPid !== undefined && { helmPid: command.helmPid }),
-      ...(command.ignoreWindowIds?.length && { ignoreWindowIds: command.ignoreWindowIds.filter(Number.isInteger) }),
+      ...owner(command),
     })}\n`;
   }
   return `${JSON.stringify({ id, cmd: command.cmd })}\n`;
@@ -99,6 +107,7 @@ export function normalizeHit(raw: unknown): ScreenPointHit | null {
     appName: str(value.appName, 120), bundleId: str(value.bundleId, 200), windowTitle: str(value.windowTitle, 300),
     title: str(value.title), description: str(value.description), value: str(value.value),
     snippet: str(value.snippet, 120), contextText: str(value.contextText, MAX_CONTEXT),
+    url: typeof value.url === "string" && /^https?:\/\//i.test(value.url) ? str(value.url, 2000) : undefined,
   };
   for (const [key, field] of Object.entries(fields)) if (field) (hit as unknown as Record<string, unknown>)[key] = field;
   if (int(value.pid) !== undefined) hit.pid = int(value.pid);
@@ -188,6 +197,15 @@ export class ScreenPointHelper {
 
   async hit(x: number, y: number, extra: { helmPid?: number; ignoreWindowIds?: number[] } = {}): Promise<ScreenPointHit | null> {
     const res = await this.request({ cmd: "hit", x, y, ...extra });
+    return res.hit ?? null;
+  }
+
+  /**
+   * The frontmost app's window. Works without Accessibility (app, title when macOS shares it, and bounds);
+   * with it, also the selected / visible text. Rejects with `bad_cmd` on a helper that predates it.
+   */
+  async front(extra: { helmPid?: number; ignoreWindowIds?: number[] } = {}): Promise<ScreenPointHit | null> {
+    const res = await this.request({ cmd: "front", ...extra });
     return res.hit ?? null;
   }
 

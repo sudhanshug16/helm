@@ -6,7 +6,7 @@ Use **Chat** for everyday requests. Start a side chat for work you want to revis
 
 On desktop, **Ask Helm** and **Cmd+J** on Mac or **Ctrl+J** on Windows and Linux open the same floating composer. Existing custom shortcuts are respected. Change the shortcut under **Settings → Dictation** if another app uses it. Dictate & Paste still types into another app.
 
-Type or dictate in the composer. Choose **Point at screen** to attach a region or supported screen element. Escape during selection brings back the draft. A plain question sends no screenshot. The first message starts a side chat and follow-ups in the same window continue there.
+Type or dictate in the composer. It opens with what you were looking at attached: the name of the app or page, the text on screen and a screenshot. Click **×** on that context to ask without it, or **Point at screen** to attach one region or supported screen element instead. Escape during selection brings back the draft and the earlier context. Nothing is sent until you press Enter, and closing the composer deletes the screenshot. The first message starts a side chat and follow-ups in the same window continue there.
 
 ## How projects work
 
@@ -17,6 +17,8 @@ A chat can draw on several projects over time. Each background request can carry
 Expand **View work** in the originating chat to inspect progress, answer a question or stop a run. Open the background conversation separately for a closer look. The result comes back to the original conversation automatically. Background conversations stay out of the regular chat list. Opening a project shows its Board tasks and up to five recent handoffs from loaded conversations.
 
 ## Attention and privacy
+
+Inside Helm, the composer reads the visible tab or page directly. For other apps on a Mac, their text needs the Accessibility permission and screenshots need Screen Recording. Ask Helm never asks for either on its own; without them it shares the app name and whatever else is available. On Linux with Wayland, other apps are not captured automatically because every capture would open a system picker. Password fields are left out of the captured text, but a screenshot shows whatever was visible.
 
 The desktop app can show an in-app notice for a reply to your request while you are elsewhere. Quiet Time suppresses routine completion notices. Background runs never send their own completion notice. Blockers return to the originating conversation. Requests for secure input keep their existing controls.
 

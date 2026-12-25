@@ -16,7 +16,7 @@ import { getCachedDictationConfig, toggleDictation } from "./dictation-recorder"
 import {
   formatPointMessage,
   parsePointContext,
-  pointAppLabel,
+  pointContextLabel,
   pointToolStatus,
   readPointAskConfig,
   type PointAskConfig,
@@ -200,10 +200,31 @@ export function fileUrl(path: string): string {
   return `file://${normalized.startsWith("/") ? "" : "/"}${encoded}`;
 }
 
+/** How long the question waits for its screenshot to reach the pod before going out with the local file instead. */
+const UPLOAD_TIMEOUT_MS = 20_000;
+
+/** The screenshot as stored on the connected pod, so remote pods and Chat can show it; undefined when it can't be. */
+async function uploadScreenshot(bytes: Uint8Array<ArrayBuffer> | undefined, name: string): Promise<Attachment | undefined> {
+  if (!bytes?.byteLength) return undefined;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const stored = await Promise.race([
+      useHelmStore.getState().uploadAttachment(new File([bytes], name, { type: "image/png" })),
+      new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("The upload timed out.")), UPLOAD_TIMEOUT_MS); }),
+    ]);
+    return { ...stored, kind: "screenshot" };
+  } catch (error) {
+    noteDiagnostic("dictation", "point & ask screenshot upload failed", { error: errorText(error) }, "warn");
+    return undefined;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /**
  * Post a Point & Ask question. The first message of a session opens a fresh side chat with the
- * Helm and carries the `<helm_point_context>` block + screenshot attachment; follow-ups go
- * to the same thread as plain text.
+ * Helm and carries the `<helm_point_context>` block + screenshot attachment (stored on the pod, or a
+ * `file://` link when the pod can't take uploads); follow-ups go to the same thread as plain text.
  */
 export async function submitPointAsk(payload: DesktopPointAskSubmit): Promise<void> {
   const text = payload.text?.trim();
@@ -226,21 +247,29 @@ export async function submitPointAsk(payload: DesktopPointAskSubmit): Promise<vo
     if (role && !session.agentName) session.agentName = "Helm";
     const first = !session.asked;
     const messageId = session.pending.for(text);
+    const { target } = payload;
+    const screenshot = first && target ? payload.screenshot : undefined;
+    const screenshotName = target ? `${pointContextLabel(target)} screenshot`.replace(/[\\/:*?"<>|]+/g, " ").slice(0, 116) + ".png" : "";
+    const uploading = uploadScreenshot(screenshot?.bytes, screenshotName);
     if (!session.threadId) {
-      const title = payload.target ? `Ask · ${pointAppLabel(payload.target)}`.slice(0, 80) : text.slice(0, 70);
+      const title = target ? `Ask · ${pointContextLabel(target)}`.slice(0, 80) : text.slice(0, 70);
       const { thread } = await store.call("threads.create", { id: chatIdFor(messageId), kind: "side_chat", title });
       useHelmStore.setState((current) => ({ threads: upsert(current.threads, thread) }));
       session.threadId = thread.id;
     }
-    const content = first && payload.target ? formatPointMessage({ question: text, target: payload.target, ...(payload.screenshot && { screenshot: payload.screenshot }) }) : text;
-    const attachments: Attachment[] = first && payload.target && payload.screenshot ? [{
+    const stored = await uploading;
+    const attachments: Attachment[] = stored ? [stored] : screenshot ? [{
       id: `point_${payload.sessionId}`,
       kind: "screenshot",
-      name: `${pointAppLabel(payload.target)} screenshot.png`.slice(0, 120),
+      name: screenshotName,
       mimeType: "image/png",
-      url: fileUrl(payload.screenshot.path),
-      sizeBytes: payload.screenshot.sizeBytes,
+      url: fileUrl(screenshot.path),
+      sizeBytes: screenshot.sizeBytes,
     }] : [];
+    const content = first && target ? formatPointMessage({
+      question: text, target,
+      ...(screenshot && { screenshot: { width: screenshot.width, height: screenshot.height, ...(!stored && { path: screenshot.path }) } }),
+    }) : text;
     watch(session);
     const message = await postMessage(store.call, { threadId: session.threadId, messageId, content, attachments, wake: true });
     session.pending.clear(messageId);
@@ -249,7 +278,7 @@ export async function submitPointAsk(payload: DesktopPointAskSubmit): Promise<vo
     session.optimistic = session.optimistic.filter((item) => item !== text);
     session.sending = false;
     noteDiagnostic("dictation", "point & ask sent", {
-      first, source: payload.target?.source, kind: payload.target?.kind, chars: content.length, screenshot: Boolean(payload.screenshot),
+      first, source: target?.source, kind: target?.kind, chars: content.length, screenshot: Boolean(screenshot), uploaded: Boolean(stored),
     });
   } catch (error) {
     session.sending = false;

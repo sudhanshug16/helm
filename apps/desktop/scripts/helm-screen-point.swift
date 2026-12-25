@@ -2,7 +2,7 @@
 //
 //   helm-screen-point
 //
-// Helm Desktop spawns this helper only while Point mode is active and talks line-delimited JSON
+// Helm Desktop spawns this helper only while it reads the front window or Point mode is active, and talks line-delimited JSON
 // over stdio (one request per line, one response per line, matched by `id`):
 //   {"id":1,"cmd":"perm"}                       -> {"id":1,"ok":true,"trusted":true}
 //   {"id":2,"cmd":"prompt"}                     -> {"id":2,"ok":true,"trusted":false}   (shows the macOS prompt)
@@ -11,6 +11,10 @@
 //                                  bounds:{x,y,width,height},snippet,contextText,helm}}
 //     -> {"id":3,"ok":true,"hit":null}                                   (nothing under the point)
 //     -> {"id":3,"ok":false,"code":"not_trusted","error":"…"}            (Accessibility not granted)
+//   {"id":4,"cmd":"front","helmPid":42,"ignoreWindowIds":[9001]}
+//     -> {"id":4,"ok":true,"hit":{appName,bundleId,pid,windowId,windowTitle,role:"AXWindow",bounds,
+//                                  snippet,contextText,url,helm}}         (the frontmost app's window)
+//     Never fails with not_trusted: without Accessibility it still names the app and its window's bounds.
 //   On start it prints {"event":"ready","trusted":<bool>}.
 //
 // Coordinates are global macOS logical points with a top-left origin (the same space as Electron's
@@ -404,6 +408,159 @@ func handleHit(id: Any, request: [String: Any]) {
   emit(["id": id, "ok": true, "hit": fields])
 }
 
+/* -------------------------------- front ---------------------------------- */
+
+struct FrontWindow {
+  let hit: WindowHit
+  let bounds: CGRect
+}
+
+/// The frontmost app's topmost normal window, else the topmost normal window of any app.
+func frontWindow(ignoring ignored: Set<Int>) -> FrontWindow? {
+  guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+    return nil
+  }
+  let frontPid = NSWorkspace.shared.frontmostApplication?.processIdentifier
+  var topmost: FrontWindow?
+  for info in list {
+    guard let windowId = (info[kCGWindowNumber as String] as? NSNumber)?.intValue, !ignored.contains(windowId),
+          (info[kCGWindowLayer as String] as? NSNumber)?.intValue == 0,
+          (info[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1 >= 0.05,
+          let pid = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value,
+          let boundsDict = info[kCGWindowBounds as String] as? NSDictionary,
+          let bounds = CGRect(dictionaryRepresentation: boundsDict as CFDictionary) else { continue }
+    // Apps keep small helper windows (tab strips, drop targets) next to the real one.
+    if bounds.width < 80 || bounds.height < 60 { continue }
+    let hit = WindowHit(
+      pid: pid,
+      windowId: windowId,
+      title: info[kCGWindowName as String] as? String,
+      ownerName: info[kCGWindowOwnerName as String] as? String
+    )
+    let window = FrontWindow(hit: hit, bounds: bounds)
+    if pid == frontPid { return window }
+    if topmost == nil { topmost = window }
+  }
+  return topmost
+}
+
+func isSecure(_ element: AXUIElement) -> Bool {
+  return stringAttr(element, "AXSubrole") == "AXSecureTextField"
+}
+
+/// The part of a text area that is scrolled into view (a terminal or editor can hold megabytes).
+func visibleAreaText(_ element: AXUIElement) -> String? {
+  guard let range = attr(element, "AXVisibleCharacterRange") else { return nil }
+  var value: CFTypeRef?
+  let err = AXUIElementCopyParameterizedAttributeValue(element, "AXStringForRange" as CFString, range, &value)
+  guard err == .success, let text = value as? String else { return nil }
+  return text.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
+}
+
+/// Menus, scroll bars and the like: never content.
+let skippedRoles: Set<String> = [
+  "AXMenuBar", "AXMenu", "AXMenuItem", "AXMenuBarItem", "AXScrollBar", "AXSplitter", "AXGrowArea", "AXRuler", "AXValueIndicator",
+]
+
+/// Text inside `window`, breadth-first from the focused area outwards, until `budget` characters, the node cap or `deadline`.
+func visibleWindowText(seeds: [AXUIElement], window: CGRect?, budget: Int, deadline: Date) -> (text: String, url: String?) {
+  var parts: [String] = []
+  var seen = Set<String>()
+  var used = 0
+  var url: String?
+  func add(_ text: String) {
+    let clean = text.components(separatedBy: .newlines).map(oneLine).filter { !$0.isEmpty }.joined(separator: "\n")
+    guard !clean.isEmpty, used < budget, seen.insert(clean).inserted else { return }
+    let piece = clip(clean, budget - used)
+    parts.append(piece)
+    used += piece.count + 1
+  }
+  var queue: [(AXUIElement, Int)] = seeds.map { ($0, 0) }
+  var next = 0
+  while next < queue.count && next < 900 && used < budget && Date() < deadline {
+    let (node, depth) = queue[next]
+    next += 1
+    let role = stringAttr(node, "AXRole") ?? ""
+    if skippedRoles.contains(role) || isSecure(node) { continue }
+    if let window, let frame = frameOf(node), frame.width > 0, frame.height > 0, !frame.intersects(window) { continue }
+    if role == "AXWebArea", url == nil, let link = attr(node, "AXURL") as? URL { url = link.absoluteString }
+    if role == "AXTextArea", let text = visibleAreaText(node) {
+      add(text)
+      continue
+    }
+    if role != "AXWindow", let text = ownText(node) { add(text) }
+    if depth >= 24 { continue }
+    // Long tables and lists report just the rows on screen.
+    var children = elementsAttr(node, "AXVisibleRows")
+    if children.isEmpty { children = elementsAttr(node, "AXVisibleChildren") }
+    if children.isEmpty { children = elementsAttr(node, "AXChildren") }
+    for child in children { queue.append((child, depth + 1)) }
+  }
+  return (parts.joined(separator: "\n"), url)
+}
+
+/// The scrolling area or web page around the focused element: what the owner is working in.
+func focusedArea(of element: AXUIElement) -> AXUIElement? {
+  var node: AXUIElement? = element
+  for _ in 0..<16 {
+    guard let current = node else { return nil }
+    let role = stringAttr(current, "AXRole") ?? ""
+    if role == "AXWebArea" || role == "AXScrollArea" || role == "AXTextArea" { return current }
+    if role == "AXWindow" || role == "AXApplication" { return nil }
+    node = elementAttr(current, "AXParent")
+  }
+  return nil
+}
+
+func handleFront(id: Any, request: [String: Any]) {
+  let helmPid = (request["helmPid"] as? NSNumber)?.int32Value ?? -1
+  let ignored = Set((request["ignoreWindowIds"] as? [NSNumber])?.map { $0.intValue } ?? [])
+  guard let front = frontWindow(ignoring: ignored) else {
+    emit(["id": id, "ok": true, "hit": NSNull()])
+    return
+  }
+  let pid = front.hit.pid
+  if pid == helmPid {
+    let helmHit: [String: Any] = ["helm": true, "pid": Int(pid), "windowId": front.hit.windowId]
+    emit(["id": id, "ok": true, "hit": helmHit])
+    return
+  }
+
+  let running = NSRunningApplication(processIdentifier: pid)
+  let bounds: [String: Double] = [
+    "x": Double(front.bounds.origin.x), "y": Double(front.bounds.origin.y),
+    "width": Double(front.bounds.size.width), "height": Double(front.bounds.size.height),
+  ]
+  var fields: [String: Any] = ["pid": Int(pid), "windowId": front.hit.windowId, "role": "AXWindow", "bounds": bounds]
+  if let name = running?.localizedName ?? front.hit.ownerName { fields["appName"] = name }
+  if let bundleId = running?.bundleIdentifier { fields["bundleId"] = bundleId }
+  var title = front.hit.title
+
+  if AXIsProcessTrusted() {
+    let deadline = Date().addingTimeInterval(0.15)
+    let app = AXUIElementCreateApplication(pid)
+    _ = AXUIElementSetMessagingTimeout(app, 0.15)
+    let window = elementAttr(app, "AXFocusedWindow") ?? elementAttr(app, "AXMainWindow")
+    let focused = elementAttr(app, "AXFocusedUIElement")
+    if let window, let better = stringAttr(window, "AXTitle") { title = better }
+
+    var context = ""
+    if let focused, !isSecure(focused), let selected = stringAttr(focused, "AXSelectedText") {
+      fields["snippet"] = clip(oneLine(selected), 90)
+      context = "Selected text: " + clip(selected, 2000) + "\n"
+    }
+    var seeds: [AXUIElement] = []
+    if let focused, let area = focusedArea(of: focused) { seeds.append(area) }
+    if let window { seeds.append(window) }
+    let read = visibleWindowText(seeds: seeds, window: front.bounds, budget: maxContextChars - context.count, deadline: deadline)
+    context += read.text
+    if let text = context.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty { fields["contextText"] = text }
+    if let url = read.url { fields["url"] = url }
+  }
+  if let title = title.map(oneLine)?.nilIfEmpty { fields["windowTitle"] = clip(title, 300) }
+  emit(["id": id, "ok": true, "hit": fields])
+}
+
 /* --------------------------------- main ---------------------------------- */
 
 // Never orphan: exit when the parent (Electron) dies or closes our stdin.
@@ -433,6 +590,8 @@ while let line = readLine() {
     emit(["id": id, "ok": true, "trusted": AXIsProcessTrustedWithOptions(options)])
   case "hit":
     autoreleasepool { handleHit(id: id, request: request) }
+  case "front":
+    autoreleasepool { handleFront(id: id, request: request) }
   default:
     emit(["id": id, "ok": false, "code": "bad_cmd", "error": "Unknown cmd."])
   }

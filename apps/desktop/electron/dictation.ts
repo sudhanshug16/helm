@@ -69,6 +69,61 @@ async function detectFrontmostAppName(platform: NodeJS.Platform, run: RunCommand
   return undefined;
 }
 
+/** Frontmost OS app + window title (Ask Helm fallback context). Every field is best-effort. */
+export interface FrontmostWindowInfo {
+  appName?: string;
+  windowTitle?: string;
+}
+
+/**
+ * The window title needs Accessibility on macOS; without it System Events throws, which the
+ * `try` swallows so the app name still comes back. One osascript round-trip, short timeout.
+ */
+const FRONTMOST_WINDOW_SCRIPT = [
+  'tell application "System Events"',
+  "set p to first application process whose frontmost is true",
+  "set n to name of p",
+  'set t to ""',
+  "try",
+  "set t to name of front window of p",
+  "end try",
+  "end tell",
+  "return n & linefeed & t",
+];
+
+/** Parse `name\ntitle` printed by {@link FRONTMOST_WINDOW_SCRIPT} (missing value / empty → undefined). */
+export function parseFrontmostWindowOutput(stdout: string): FrontmostWindowInfo {
+  const [rawName = "", ...rest] = stdout.split(/\r?\n/);
+  const clean = (value: string, max: number) => {
+    const text = value.trim();
+    return text && text !== "missing value" ? text.slice(0, max) : undefined;
+  };
+  const appName = clean(rawName, 200);
+  const windowTitle = clean(rest.join(" "), 500);
+  return { ...(appName && { appName }), ...(windowTitle && windowTitle !== appName && { windowTitle }) };
+}
+
+export async function detectFrontmostWindow(platform: NodeJS.Platform): Promise<FrontmostWindowInfo> {
+  try {
+    if (platform === "darwin") {
+      const res = await runCommand("osascript", FRONTMOST_WINDOW_SCRIPT.flatMap((line) => ["-e", line]), 1200);
+      return res.ok && res.stdout ? parseFrontmostWindowOutput(res.stdout) : {};
+    }
+    if (platform === "linux") {
+      const [title, pid] = await Promise.all([
+        runCommand("xdotool", ["getactivewindow", "getwindowname"], 800),
+        runCommand("xdotool", ["getactivewindow", "getwindowpid"], 800),
+      ]);
+      let appName: string | undefined;
+      if (pid.ok && /^\d+$/.test(pid.stdout)) {
+        try { appName = readFileSync(`/proc/${pid.stdout}/comm`, "utf8").trim() || undefined; } catch { /* best effort */ }
+      }
+      const windowTitle = title.ok && title.stdout ? title.stdout.slice(0, 500) : undefined;
+      return { ...(appName && { appName }), ...(windowTitle && { windowTitle }) };
+    }
+  } catch { /* never block Ask Helm on OS introspection */ }
+  return {};
+}
 export interface DictationManagerOptions {
   /** Directory for crash-safe local audio spools (defaults to `~/.helm/dictation/recordings`). */
   spoolDir?: string;

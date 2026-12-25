@@ -2,7 +2,7 @@
  * Point & Ask: what the owner pointed at on screen, and the `<helm_point_context>` block that
  * carries it to the agent. The question stays first; the block follows with the source app /
  * Helm tab, the element's role + text, surrounding context and a screenshot path. `ThreadMessages`
- * folds the block into a "Pointed at …" chip, like `<helm_view_context>`.
+ * folds the block into a "Pointed at …" / "Viewing …" chip, like `<helm_view_context>`.
  *
  * Shared by the Electron main process (`electron/screen-point.ts`) and the renderer.
  */
@@ -21,7 +21,8 @@ export type PointSource =
   | "region";
 
 export interface PointTarget {
-  kind: "element" | "region";
+  /** `screen`: the whole Helm view / OS window that was in front when Ask Helm opened. */
+  kind: "element" | "region" | "screen";
   source: PointSource;
   /** Global screen rect in logical points / DIP (top-left origin). */
   bounds: PointRect;
@@ -40,6 +41,7 @@ export interface PointTarget {
   /** Helm tabs only. */
   tabId?: number;
   appId?: string;
+  /** The page's address: Helm tabs, or a browser's front page when macOS reports it. */
   url?: string;
 }
 
@@ -89,6 +91,26 @@ export function pointAppLabel(target: Pick<PointTarget, "source" | "appName">): 
   return name || (target.source === "region" ? "Screen region" : "App");
 }
 
+/** {@link pointAppLabel} for the composer, summary and chat title: a whole screen with no known app is just "Screen". */
+export function pointContextLabel(target: PointTarget): string {
+  return target.kind === "screen" && target.source === "os" && !one(target.appName) ? "Screen" : pointAppLabel(target);
+}
+
+/**
+ * What is on a captured screen besides its app: the window title without a trailing app name
+ * (`Pull requests - Google Chrome` → `Pull requests`), else the snippet; empty when that only repeats the app.
+ */
+export function pointScreenDetail(target: PointTarget, max = 60): string {
+  const app = pointAppLabel(target);
+  const distinct = (value: string | undefined) => {
+    const flat = one(value, 300);
+    if (flat.toLowerCase() === app.toLowerCase()) return "";
+    const head = flat.toLowerCase().endsWith(app.toLowerCase()) ? /^(.+?)\s[-–—|·]\s$/.exec(flat.slice(0, -app.length)) : null;
+    return one(head ? head[1] : flat, max);
+  };
+  return distinct(target.windowTitle) || distinct(target.snippet || target.title);
+}
+
 /** Semantic icon shown in the hover chip / composer header for a point target. */
 export type PointIconKind =
   | "chat" | "mail" | "calendar" | "terminal" | "code" | "sheet" | "doc" | "design" | "browser" | "region" | "helm" | "app";
@@ -109,6 +131,7 @@ const ICON_RULES: ReadonlyArray<[PointIconKind, RegExp]> = [
 export function pointIconKind(target: Pick<PointTarget, "kind" | "source" | "appName" | "bundleId" | "url">): PointIconKind {
   if (target.kind === "region" || target.source === "region") return "region";
   if (target.source === "helm-shell") return "helm";
+  if (target.kind === "screen" && target.source === "os" && !target.appName) return "region";
   let host = "";
   try { host = target.url ? `${new URL(target.url).hostname} ${new URL(target.url).pathname}` : ""; } catch { /* not a URL */ }
   const haystack = `${target.appName ?? ""} ${target.bundleId ?? ""} ${host}`.toLowerCase();
@@ -140,9 +163,14 @@ export function pointToolStatus(tool: string): string {
   return words ? `Running ${words}…` : "Working…";
 }
 
-/** One-line chip summary: `Slack · "I'll write back to all three…"`. */
+/** One-line chip summary: `Slack · "I'll write back to all three…"`, `Helm · Board`. */
 export function pointSummary(target: PointTarget): string {
-  const app = pointAppLabel(target);
+  const app = pointContextLabel(target);
+  if (target.kind === "screen") {
+    const detail = pointScreenDetail(target);
+    if (!detail) return app;
+    return target.source === "helm-shell" ? `${app} · ${detail}` : `${app} · "${detail}"`;
+  }
   if (target.kind === "region") return `${app} · region ${Math.round(target.bounds.width)}×${Math.round(target.bounds.height)}`;
   const snippet = one(target.snippet || target.title || target.value || target.description, 60);
   return snippet ? `${app} · "${snippet}"` : app;
@@ -153,14 +181,15 @@ function sourceLine(target: PointTarget): string {
     case "helm-tab": {
       const handle = target.tabId !== undefined ? ` (tabId=${target.tabId})` : "";
       const kind = target.appId ? "Helm Web App" : "Helm Browser tab";
-      return `Source: ${kind} · ${pointAppLabel(target)}${handle}${target.url ? ` · ${one(target.url, 300)}` : ""}`;
+      // A whole screen lists its address on a `URL:` line of its own.
+      return `Source: ${kind} · ${pointAppLabel(target)}${handle}${target.url && target.kind !== "screen" ? ` · ${one(target.url, 300)}` : ""}`;
     }
     case "helm-shell":
       return `Source: Helm app UI${target.windowTitle ? ` · "${one(target.windowTitle)}"` : ""}`;
     case "region":
       return `Source: dragged screen region${target.appName ? ` over ${one(target.appName, 80)}` : ""}${target.windowTitle ? ` — "${one(target.windowTitle)}"` : ""}`;
     default: {
-      const app = one(target.appName, 80) || "another app";
+      const app = one(target.appName, 80) || (target.kind === "screen" ? "the owner's screen" : "another app");
       const bundle = target.bundleId ? ` (${one(target.bundleId, 120)})` : "";
       return `Source: ${app}${bundle}${target.windowTitle ? ` · window "${one(target.windowTitle)}"` : ""}`;
     }
@@ -170,8 +199,12 @@ function sourceLine(target: PointTarget): string {
 export interface FormatPointMessageInput {
   question: string;
   target: PointTarget;
-  screenshot?: Pick<PointScreenshot, "path" | "width" | "height">;
+  /** `path` is a file on the owner's computer; leave it out once the image is stored on the pod. */
+  screenshot?: Pick<PointScreenshot, "width" | "height"> & { path?: string };
 }
+
+const POINTED_AT = "Pointed at: ";
+const VIEWING = "Viewing: ";
 
 /**
  * The message sent to the agent: the question, then the `<helm_point_context>` block.
@@ -179,19 +212,27 @@ export interface FormatPointMessageInput {
  */
 export function formatPointMessage({ question, target, screenshot }: FormatPointMessageInput): string {
   const text = question.trim();
-  const lines: string[] = [`Pointed at: ${pointSummary(target)}`, sourceLine(target)];
+  const lines: string[] = [`${target.kind === "screen" ? VIEWING : POINTED_AT}${pointSummary(target)}`, sourceLine(target)];
   if (target.kind === "element") {
     const role = friendlyRole(target.role);
     const label = one(target.title || target.description, 200);
     if (role || label) lines.push(`Element: ${role ?? "element"}${label ? ` "${label}"` : ""}`);
     if (target.value && target.value !== target.title) lines.push(`Value: ${one(target.value, 300)}`);
   }
-  const b = target.bounds;
-  lines.push(`Bounds: x=${Math.round(b.x)} y=${Math.round(b.y)} ${Math.round(b.width)}×${Math.round(b.height)} (screen points)`);
-  if (screenshot) lines.push(`Screenshot: ${screenshot.path} (${screenshot.width}×${screenshot.height} PNG, attached)`);
+  if (target.kind === "screen") {
+    if (target.url) lines.push(`URL: ${one(target.url, 1000)}`);
+  } else {
+    const b = target.bounds;
+    lines.push(`Bounds: x=${Math.round(b.x)} y=${Math.round(b.y)} ${Math.round(b.width)}×${Math.round(b.height)} (screen points)`);
+  }
+  if (screenshot) {
+    const size = `${screenshot.width}×${screenshot.height} PNG`;
+    lines.push(`Screenshot: ${screenshot.path ? `${screenshot.path} (${size}, attached)` : `attached (${size})`}`);
+  }
   const context = target.contextText ? capText(target.contextText, POINT_CONTEXT_MAX) : "";
   if (context) lines.push("Context:", context);
   else if (target.kind === "region") lines.push("(No text captured for this region; see the screenshot.)");
+  else if (target.kind === "screen") lines.push(screenshot ? "(No text captured for this screen; see the attached screenshot.)" : "(No text or screenshot captured for this screen.)");
   const block = lines.map(sanitizeBlockText).join("\n");
   return `${text}\n\n${POINT_CONTEXT_OPEN}\n${block}\n${POINT_CONTEXT_CLOSE}`;
 }
@@ -202,6 +243,8 @@ export interface ParsedPointContext {
   context?: string[];
   /** One-line summary for the chip: `Slack · "Launch review"`. */
   summary?: string;
+  /** The block describes the whole screen the owner was on, not something they picked. */
+  viewing?: true;
 }
 
 const BLOCK = /\n*<helm_point_context>\n([\s\S]*?)\n<\/helm_point_context>\s*$/;
@@ -211,9 +254,10 @@ export function parsePointContext(content: string): ParsedPointContext {
   const match = BLOCK.exec(content);
   if (!match) return { body: content };
   const context = match[1]!.split("\n").map((line) => line.trimEnd()).filter(Boolean);
-  const head = context.find((line) => line.startsWith("Pointed at: "));
-  const summary = head?.slice("Pointed at: ".length).trim();
-  return { body: content.slice(0, match.index).trimEnd(), context, summary: summary || undefined };
+  const head = context.find((line) => line.startsWith(POINTED_AT) || line.startsWith(VIEWING));
+  const viewing = head?.startsWith(VIEWING);
+  const summary = head?.slice((viewing ? VIEWING : POINTED_AT).length).trim();
+  return { body: content.slice(0, match.index).trimEnd(), context, summary: summary || undefined, ...(viewing && { viewing }) };
 }
 
 /* ------------------------- hotkey settings (local) ------------------------ */
@@ -295,6 +339,10 @@ export interface PointPopoverState {
   thumb?: string;
   /** Semantic icon for the context header (`pointIconKind`). */
   icon?: PointIconKind;
+  /** The screen behind the composer is still being read. */
+  capturing?: boolean;
+  /** The context was attached automatically: offer × to ask without it. */
+  clearable?: boolean;
   /** The popover sits above its anchor: it grows upward (keeps its bottom edge). */
   growUp?: boolean;
   agents: PointAgentOption[];
