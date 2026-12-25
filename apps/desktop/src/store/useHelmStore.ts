@@ -1029,7 +1029,11 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     deltas.flush();
     const before = event.type === "mesh.sync.progress" ? get().syncProgress[event.progress.peerUrl] : undefined;
     const answered = event.type === "message.created" ? handoffAnswered(get(), event.message) : undefined;
-    set((state) => applyEvent(state, event));
+    set((state) => {
+      const patch = applyEvent(state, event);
+      // Setting even an empty patch runs every selector in the app: a heartbeat must not.
+      return Object.keys(patch).length ? patch : state;
+    });
     if (answered && !get().runs.some((run) => run.id === answered.originRunId)) void noticeOldHandoff(answered);
     // Ops applied by a backfill do not stream as task/thread events: reload once a sync that moved data lands.
     if (event.type === "mesh.sync.progress" && event.progress.phase === "idle" && event.progress.appliedOps > 0

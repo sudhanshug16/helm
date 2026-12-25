@@ -1,7 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { newId, type AgentId, type AgentRole, type AgentRun, type Thread, type ThreadId } from "@helm/protocol";
+import { dockBadgeCount } from "../lib/attention";
 import { HelmRpcError } from "../lib/helm-client";
+import { navScopeDisplay } from "../lib/nav-scope";
 import {
   applyThreadBulk, bulkSummary, emptyChatSelection, pruneChatSelection, selectAllChats, sidebarRecentChats, toggleChatSelection,
 } from "../lib/chat-list";
@@ -64,6 +66,22 @@ describe("sidebarRecentChats", () => {
     expect(ids(result.items)).toEqual([task.id, side.id]);
     expect(result.totalUnread).toBe(2); // main + task chat, never archived / handoff
     expect(sidebarRecentChats([])).toEqual({ items: [], totalUnread: 0, overflowUnread: 0 });
+  });
+
+  test("the badge, number keys and sidebar share one sort per list, and a changed list is sorted again", () => {
+    let reads = 0;
+    const counted = (thread: Thread) => Object.defineProperty({ ...thread }, "status", { enumerable: true, get: () => { reads++; return thread.status; } });
+    const threads = [counted(chat("Read")), counted(chat("Unread", { unreadCount: 1 }))];
+    const state = { ...useHelmStore.getInitialState(), section: "agents" as const, navScope: "item" as const, threads };
+    for (let write = 0; write < 5; write++) {
+      expect(dockBadgeCount(state)).toBe(1);
+      expect(navScopeDisplay(state)).toBe("item");
+      expect(sidebarRecentChats(threads).items.map((t) => t.title)).toEqual(["Unread", "Read"]);
+    }
+    expect(reads).toBe(threads.length);
+    const read = applyThreadBulk(threads, [threads[1]!.id], "mark_read", threads[1]!.updatedAt);
+    expect(dockBadgeCount({ ...state, threads: read })).toBe(0);
+    expect(dockBadgeCount(state)).toBe(1);
   });
 });
 

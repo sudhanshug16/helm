@@ -447,3 +447,31 @@ describe("Settings → Harnesses & Runs", () => {
   });
 });
 
+test("events that change nothing wake no subscriber, and the next real change still does", async () => {
+  const pod = startPod();
+  const thread = makeThread(), done = makeMessage(thread.id, 5), run = makeRun(9, { status: "running" });
+  pod.threads.push(thread);
+  await connect(pod);
+  pod.emit({ type: "message.created", message: done });
+  await waitFor(() => store().messages[thread.id]?.length, "the message");
+  let woken = 0, idle = 0;
+  const off = useHelmStore.subscribe((state, before) => {
+    woken++;
+    if (Object.entries(state).every(([key, value]) => before[key as keyof typeof before] === value)) idle++;
+  });
+  try {
+    pod.emit({ type: "heartbeat" });
+    pod.emit({ type: "message.delta", threadId: thread.id, runId: run.id, messageId: done.id, delta: "late text" });
+    pod.emit({ type: "heartbeat" });
+    // Text still waiting in the delta buffer is flushed by the next event, whatever that event is.
+    const streaming = newId("message");
+    for (const delta of ["one ", "two "]) pod.emit({ type: "message.delta", threadId: thread.id, runId: run.id, messageId: streaming, delta });
+    pod.emit({ type: "heartbeat" });
+    pod.emit({ type: "run.updated", run });
+    await waitFor(() => loaded(run.id), "the run");
+    expect(store().streaming[streaming]?.text).toBe("one two ");
+    expect(store().streaming[done.id]).toBeUndefined();
+    expect(idle).toBe(0);
+    expect(woken).toBeGreaterThanOrEqual(3);
+  } finally { off(); }
+});

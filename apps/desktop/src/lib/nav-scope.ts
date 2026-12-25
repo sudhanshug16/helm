@@ -26,7 +26,7 @@ export type NavScope = "global" | "item";
 export type ScopeItem =
   | { kind: "app"; appId: string; tabs: PodBrowserTab[] }
   | { kind: "browser"; tabs: PodBrowserTab[] }
-  | { kind: "chat"; mainThread?: Thread; recent: Thread[] };
+  | { kind: "chat"; mainThread?: Thread; recent: readonly Thread[] };
 
 /** What a number key selects inside a locked item: a Web App / Browser tab, Chat's main thread, or a nested chat. */
 export type ScopeTarget =
