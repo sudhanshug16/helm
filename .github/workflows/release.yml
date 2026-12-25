@@ -235,6 +235,7 @@ jobs:
         with:
           name: release-daemon
           path: release-assets/*
+          compression-level: 0 # already-compressed installers / archives
           if-no-files-found: error
 
   release-chrome-extension:
@@ -351,7 +352,10 @@ jobs:
         with:
           bun-version: ${{ env.BUN_VERSION }}
 
+      # Linux only: unpacking this cache's many small files takes ~36s on macOS and ~58s on Windows, far
+      # longer than downloading the packages again.
       - name: Cache Bun install cache
+        if: runner.os == 'Linux'
         uses: actions/cache@v6
         with:
           path: ~/.bun/install/cache
@@ -366,7 +370,8 @@ jobs:
           restore-keys: electron-${{ matrix.target }}-
 
       - name: Install dependencies
-        run: bun install --frozen-lockfile
+        # Only what Desktop and its helmd sidecar need (skips Expo / React Native: 483 packages, not 1013).
+        run: bun install --frozen-lockfile --filter @helm/desktop --filter @helm/daemon
 
       # Compiles helmd for this target as apps/desktop/resources/bin/helmd and bundles uBlock Origin;
       # electron-builder ships them via extraResources so Desktop works out of the box.
@@ -523,6 +528,7 @@ jobs:
         with:
           name: release-desktop-${{ matrix.target }}
           path: release-assets/*
+          compression-level: 0 # already-compressed installers / archives
           if-no-files-found: error
 
   release-android:
@@ -672,6 +678,7 @@ jobs:
         with:
           name: release-android
           path: release-assets/*
+          compression-level: 0 # already-compressed installers / archives
           if-no-files-found: error
 
   publish-release:
