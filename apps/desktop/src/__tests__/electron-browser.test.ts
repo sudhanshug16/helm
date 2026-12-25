@@ -801,6 +801,12 @@ describe("electron/updater", () => {
     for (const name of ["Helm_${version}_aarch64.${ext}", "Helm_${version}_amd64.${ext}", "Helm_${version}_x64-setup.${ext}"]) expect(yml).toContain(name);
   });
 
+  test("installers ship the helmd folder without source maps", () => {
+    const yml = readFileSync(join(import.meta.dir, "../../electron-builder.yml"), "utf8");
+    const { extraResources } = Bun.YAML.parse(yml) as { extraResources: { from: string; filter: string[] }[] };
+    expect(extraResources.find(({ from }) => from === "resources/bin")?.filter).toEqual(["**/*", "!**/*.map"]);
+  });
+
   test("checksums: exactly one SHA-256 per asset", () => {
     const hash = "a".repeat(64);
     expect(checksumFor(`${hash}  *Helm.AppImage\r\n`, "Helm.AppImage")).toBe(hash);
