@@ -1,4 +1,5 @@
-/** Time is simulated: `pass` moves the clock, nothing here waits. */
+/** Time is simulated: `pass` moves the clock, nothing here waits. It starts in 1970, or ids made here would
+ * lie ahead of the ones other tests in this process make. */
 import { afterEach, beforeEach, expect, jest, test } from "bun:test";
 import { DictationConfig } from "@helm/protocol";
 import { resetNative } from "./helpers/native-mocks";
@@ -24,7 +25,7 @@ beforeEach(async () => {
   restoreXhr = FakeXhr.install();
   pod = new PodClient();
   await pod.addPod("https://helm.example", "tok-1");
-  jest.useFakeTimers();
+  jest.useFakeTimers({ now: 1 });
 });
 afterEach(() => {
   jest.useRealTimers();

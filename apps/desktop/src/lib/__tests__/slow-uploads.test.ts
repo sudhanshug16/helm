@@ -1,11 +1,12 @@
-/** Time is simulated: `pass` moves the clock, nothing here waits. */
+/** Time is simulated: `pass` moves the clock, nothing here waits. It starts in 1970, or ids made here would
+ * lie ahead of the ones other tests in this process make. */
 import { afterEach, beforeEach, expect, jest, test } from "bun:test";
 import { FakeXhr } from "../../../../../packages/protocol/src/__tests__/fake-xhr";
 import { HelmClient, PodUnreachableError } from "../helm-client";
 import { addPendingAttachments, clearAllPendingAttachments, getPendingAttachments, removePendingAttachments, retryPendingAttachment } from "../attachments";
 
 let restore: () => void;
-beforeEach(() => { restore = FakeXhr.install(); jest.useFakeTimers(); });
+beforeEach(() => { restore = FakeXhr.install(); jest.useFakeTimers({ now: 1 }); });
 afterEach(() => { clearAllPendingAttachments(); jest.useRealTimers(); restore(); });
 
 const pass = (seconds: number) => jest.advanceTimersByTime(seconds * 1000);
