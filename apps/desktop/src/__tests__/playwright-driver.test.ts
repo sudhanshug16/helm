@@ -192,8 +192,8 @@ describe.skipIf(!executable)("PlaywrightDesktopDriver on real Chromium", () => {
 
       test("screenshot (viewport and full page)", async () => {
         const shot = await run({ kind: "screenshot", fullPage: false });
-        expect(shot.screenshot!.mimeType).toBe("image/png");
-        expect(Buffer.from(shot.screenshot!.base64, "base64").subarray(1, 4).toString()).toBe("PNG");
+        expect(shot.screenshot!.mimeType).toBe("image/jpeg");
+        expect(Buffer.from(shot.screenshot!.base64, "base64").subarray(0, 3).toString("hex")).toBe("ffd8ff");
         const full = await run({ kind: "screenshot", fullPage: true });
         expect(full.screenshot!.base64.length).toBeGreaterThan(shot.screenshot!.base64.length / 2);
       });

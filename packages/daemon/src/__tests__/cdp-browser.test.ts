@@ -62,9 +62,13 @@ class MockCdp implements CdpTransport {
         return reply({ result: { value } });
       }
       case "Page.getLayoutMetrics":
-        return reply({ cssContentSize: { width: 800, height: 1200 } });
+        // As Chromium reports it: an emulated device scale does not show up in `contentSize`.
+        return reply({
+          contentSize: { width: 800, height: 1200 }, cssContentSize: { width: 800, height: 1200 },
+          cssVisualViewport: { pageX: 0, pageY: 300, clientWidth: 800, clientHeight: 600, scale: 1, zoom: 1 },
+        });
       case "Page.captureScreenshot":
-        return reply({ data: "iVBORw0KGgo=" });
+        return reply({ data: "/9j/2Q==" });
     }
     return reply({});
   }
@@ -247,10 +251,10 @@ test("CDP actions use refs, dispatch input, honor takeover and deadlines, and re
   expect(keys).toContainEqual(expect.objectContaining({ type: "rawKeyDown", key: "a", modifiers: 2, windowsVirtualKeyCode: 65 }));
   expect(keys).toContainEqual(expect.objectContaining({ type: "keyUp", key: "c", modifiers: 4 }));
   expect(await action({ kind: "screenshot", fullPage: true })).toMatchObject({
-    ok: true, screenshot: { mimeType: "image/png", base64: "iVBORw0KGgo=" },
+    ok: true, screenshot: { mimeType: "image/jpeg", base64: "/9j/2Q==" },
   });
   expect(transport.commands("Page.captureScreenshot")[0]?.params).toMatchObject({
-    captureBeyondViewport: true, clip: { width: 800, height: 1200 },
+    format: "jpeg", quality: 80, captureBeyondViewport: true, clip: { x: 0, y: 0, width: 800, height: 1200, scale: 1 },
   });
   const pending = action({ kind: "wait", ms: 50 });
   expect(await action({ kind: "click", ref: "e1" })).toMatchObject({ ok: false, error: "Another agent action is active on this tab" });
@@ -676,4 +680,16 @@ test("Playwright press targets a ref via locator.press, or the page keyboard wit
   expect(pressed).toEqual(['[data-helm-ref="e4"]:Enter', "page:Control+a"]);
   await pod.close();
   rmSync(profileDir, { recursive: true, force: true });
+});
+
+test("agent screenshots stay at CSS size after a Retina viewer raised the device scale", async () => {
+  const { browser, transport } = fixture();
+  const { tab: { tabId } } = await browser.openTab();
+  const live = viewer();
+  await browser.attachViewer(tabId, live.stream, { width: 800, height: 600, dpr: 2, quality: 78 });
+  browser.detachViewer(tabId, live.stream);
+  await browser.action({ requestId: "shot", tabId, action: { kind: "screenshot", fullPage: false }, timeoutMs: 1000 });
+  expect(transport.commands("Page.captureScreenshot")[0]?.params).toEqual({
+    format: "jpeg", quality: 80, captureBeyondViewport: false, clip: { x: 0, y: 300, width: 800, height: 600, scale: 0.5 },
+  });
 });

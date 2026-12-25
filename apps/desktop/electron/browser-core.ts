@@ -19,6 +19,7 @@ import {
   type PodBrowserTab,
 } from "@helm/protocol";
 import type { Referrer } from "electron";
+import { AGENT_SCREENSHOT, agentScreenshotParams, type ScreenshotMetrics } from "../../../packages/daemon/src/browser/agent-screenshot";
 import { SNAPSHOT_SCRIPT } from "../../../packages/daemon/src/browser/aria-snapshot";
 import {
   CLICK_POINT_BODY, DOM_CLICK_BODY, DOM_HOVER_BODY, FOCUS_REF_BODY, TYPE_PREPARE_BODY, domPressScript, domSelectBody, domTypeFallbackBody, findRef,
@@ -425,14 +426,9 @@ export async function runBrowserAction(ctx: ActionContext, action: BrowserAction
       await ctx.waitForLoad?.();
       return {};
     case "screenshot": {
-      const metrics = action.fullPage
-        ? await ctx.send<{ cssContentSize: { width: number; height: number } }>("Page.getLayoutMetrics")
-        : undefined;
-      const { data } = await ctx.send<{ data: string }>("Page.captureScreenshot", {
-        format: "png", captureBeyondViewport: action.fullPage,
-        ...(metrics && { clip: { x: 0, y: 0, width: metrics.cssContentSize.width, height: metrics.cssContentSize.height, scale: 1 } }),
-      });
-      return { screenshot: { mimeType: "image/png", base64: data } };
+      const metrics = await ctx.send<ScreenshotMetrics>("Page.getLayoutMetrics");
+      const { data } = await ctx.send<{ data: string }>("Page.captureScreenshot", agentScreenshotParams(metrics, action.fullPage));
+      return { screenshot: { mimeType: AGENT_SCREENSHOT.mimeType, base64: data } };
     }
   }
 }
