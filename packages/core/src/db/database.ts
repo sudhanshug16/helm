@@ -53,6 +53,17 @@ export class HelmDatabase {
     return this.raw.query(sql).all(...params) as T[];
   }
 
+  /** Read rows one at a time until `visit` returns false, so later rows are never loaded. */
+  scan<T>(sql: string, params: SqlParam[], visit: (row: T) => boolean): void {
+    const stmt = this.raw.prepare(sql);
+    try {
+      for (const row of stmt.iterate(...params)) if (!visit(row as T)) return;
+    } finally {
+      // A half-read statement stays open and blocks WAL checkpoints.
+      stmt.finalize();
+    }
+  }
+
   get<T>(sql: string, ...params: SqlParam[]): T | undefined {
     return (this.raw.query(sql).get(...params) as T | null) ?? undefined;
   }
