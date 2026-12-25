@@ -1,13 +1,13 @@
 import { useEffect, useState } from "react";
-import { Square } from "lucide-react";
-import { isTerminalRunStatus, type AgentRun, type TaskId, type ThreadId } from "@helm/protocol";
+import { ExternalLink, Pin, Square, Terminal } from "lucide-react";
+import { isTerminalRunStatus, type AgentRun, type T3CodeWatch, type TaskId, type ThreadId } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { runDuration, textLabel } from "../lib/presentation";
-import { t3WatchesForThread, t3WatchPhase } from "../lib/t3-watches";
+import { isT3WatchLive, t3WatchesForThread, t3WatchPhase, t3WatchSummary } from "../lib/t3-watches";
 import { upsert, useHelmStore, type HelmState } from "../store/useHelmStore";
 import { SecretRequestCard, selectThreadSecretRequests } from "./SecretRequestCard";
-import { T3RunBar } from "./T3Status";
-import { Dot, Spinner, useAction, type Tone } from "./ui";
+import { openT3Link, T3RunBar, t3WatchTitle } from "./T3Status";
+import { cx, Dot, Spinner, useAction, type Tone } from "./ui";
 
 const runTone: Partial<Record<AgentRun["status"], Tone>> = { queued: "quiet", running: "info", waiting_input: "warn" };
 const idleSummary: Partial<Record<AgentRun["status"], string>> = {
@@ -32,26 +32,81 @@ export function selectActiveT3Watches(threadId: ThreadId) {
     .filter((watch) => { const phase = t3WatchPhase(watch); return phase === "running" || phase === "waiting_input"; });
 }
 
+function DockedT3RunStrip({ watch, now }: { watch: T3CodeWatch; now: number }) {
+  const phase = t3WatchPhase(watch);
+  if (phase !== "running" && phase !== "waiting_input") return null;
+  const live = isT3WatchLive(watch);
+  return <div role="status" aria-live="polite" data-t3-run-bar={phase} title={t3WatchTitle(watch)}
+    className="flex h-9 min-w-0 items-center gap-2.5 border-b border-line bg-field/45 pr-2 pl-3.5 animate-fade-in">
+    <Dot tone={phase === "running" ? "info" : "warn"} pulse />
+    <Terminal size={12} strokeWidth={2} aria-hidden className={cx("shrink-0", phase === "running" ? "text-info" : "text-warn")} />
+    <span className="shrink-0 text-xs font-medium text-fg-2">T3 Code</span>
+    <span className="min-w-0 flex-1 truncate text-xs text-fg-2">{watch.title ?? t3WatchSummary(watch)}</span>
+    {live && <span className="shrink-0 text-2xs text-fg-3 tnum">{runDuration({ startedAt: watch.createdAt }, now)}</span>}
+    {watch.link
+      ? <button type="button" data-t3-open title="Open this thread in T3 Code"
+        className="inline-flex h-6 shrink-0 items-center gap-1.5 rounded-md border border-line bg-surface/90 px-2 text-xs font-medium text-fg-2 transition-colors hover:bg-hover hover:text-fg"
+        onClick={() => openT3Link(watch.link!)}><ExternalLink size={11} /> Open in T3</button>
+      : <span className="w-1 shrink-0" />}
+  </div>;
+}
+
 /**
- * Live run strip shown above a composer: status, the agent's running summary
- * (`Thinking…`, `⚙ tool`, `Plan 2/5`) and a Stop button. Pending secret requests render here too —
- * even before (or after) any live run row — so the agent can be unblocked. High-impact actions have
- * no approval card: the agent asks in plain chat and the reply is the go-ahead.
+ * Live run strip shown above a composer (or docked flush into the composer's top banner stack):
+ * status, the agent's running summary (`Thinking…`, `⚙ tool`, `Plan 2/5`) and a Stop button.
+ * Pending secret requests render here too — even before (or after) any live run row — so the agent
+ * can be unblocked. High-impact actions have no approval card: the agent asks in plain chat and the
+ * reply is the go-ahead.
  */
-export function ActiveRunBar({ threadId, taskId }: { threadId: ThreadId; taskId?: TaskId }) {
+export function ActiveRunBar({ threadId, taskId, docked = false }: { threadId: ThreadId; taskId?: TaskId; docked?: boolean }) {
   const run = useHelmStore(selectLiveRun(threadId));
   const secrets = useHelmStore(useShallow(selectThreadSecretRequests(threadId, taskId)));
   // A Helm run can finish while T3 Code keeps working: show those too, stacked under Helm's bar.
   const t3 = useHelmStore(useShallow(selectActiveT3Watches(threadId)));
   const call = useHelmStore((state) => state.call);
   const stop = useAction();
+  const hasLiveTicker = Boolean(run) || (docked && t3.some(isT3WatchLive));
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
-    if (!run) return;
+    if (!hasLiveTicker) return;
     const timer = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(timer);
-  }, [run]);
+  }, [hasLiveTicker]);
   if (!run && !secrets.length && !t3.length) return null;
+
+  const stopRun = () => {
+    if (!run) return;
+    void stop.run(async () => {
+      const result = await call("runs.cancel", { runId: run.id });
+      useHelmStore.setState((state) => ({ runs: upsert(state.runs, result.run) }));
+    });
+  };
+
+  if (docked) {
+    return <div data-active-run-stack="docked" className="flex flex-col animate-fade-in">
+      {secrets.length > 0 && <div data-pinned-secrets className="flex max-h-[46vh] flex-col gap-2 overflow-y-auto border-b border-line bg-surface/60 px-3 py-2.5">
+        <div className="flex items-center justify-between gap-2 text-2xs font-medium text-fg-3">
+          <span className="inline-flex items-center gap-1.5 tracking-[0.06em] uppercase">
+            <Pin size={10} className="shrink-0 text-warn" /> Pinned
+          </span>
+          <span className="tnum">{secrets.length === 1 ? "1 secret request" : `${secrets.length} secret requests`}</span>
+        </div>
+        {secrets.map((request) => <SecretRequestCard key={request.id} request={request} compact />)}
+      </div>}
+      {run && <div role="status" aria-live="polite" data-run-bar={run.status}
+        className="flex h-9 min-w-0 items-center gap-2.5 border-b border-line bg-info-soft/45 pr-2 pl-3.5 animate-fade-in">
+        <Dot tone={runTone[run.status] ?? "quiet"} pulse={run.status === "running"} />
+        {run.status !== "running" && !!run.summary?.trim() && <span className="shrink-0 text-xs font-medium text-fg-2">{textLabel(run.status)}</span>}
+        <span className="min-w-0 flex-1 truncate text-xs text-fg-2" title={run.summary}>{run.summary?.trim() || idleSummary[run.status] || "Working…"}</span>
+        <span className="shrink-0 text-2xs text-fg-3 tnum">{runDuration(run, now)}</span>
+        <button type="button" disabled={stop.busy} title="Stop this run" aria-label="Stop this run"
+          className="inline-flex h-6 shrink-0 items-center gap-1.5 rounded-md border border-line bg-surface/90 px-2 text-xs font-medium text-fg-2 transition-colors hover:border-[color-mix(in_srgb,var(--c-bad)_35%,transparent)] hover:bg-bad-soft hover:text-bad disabled:opacity-50"
+          onClick={stopRun}>{stop.busy ? <Spinner size={10} /> : <Square size={8} fill="currentColor" />} Stop</button>
+      </div>}
+      {t3.map((watch) => <DockedT3RunStrip key={watch.id} watch={watch} now={now} />)}
+    </div>;
+  }
+
   return <div className="mb-2 flex flex-col gap-2 animate-fade-in">
     {secrets.length > 0 && <div className="flex max-h-[50vh] flex-col gap-2 overflow-y-auto rounded-xl">
       {secrets.map((request) => <SecretRequestCard key={request.id} request={request} compact />)}
@@ -64,10 +119,7 @@ export function ActiveRunBar({ threadId, taskId }: { threadId: ThreadId; taskId?
       <span className="shrink-0 text-2xs text-fg-3 tnum">{runDuration(run, now)}</span>
       <button type="button" disabled={stop.busy} title="Stop this run" aria-label="Stop this run"
         className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full border border-line bg-surface px-2.5 text-xs font-medium text-fg-2 transition-colors hover:border-[color-mix(in_srgb,var(--c-bad)_35%,transparent)] hover:bg-bad-soft hover:text-bad disabled:opacity-50"
-        onClick={() => void stop.run(async () => {
-          const result = await call("runs.cancel", { runId: run.id });
-          useHelmStore.setState((state) => ({ runs: upsert(state.runs, result.run) }));
-        })}>{stop.busy ? <Spinner size={10} /> : <Square size={8} fill="currentColor" />} Stop</button>
+        onClick={stopRun}>{stop.busy ? <Spinner size={10} /> : <Square size={8} fill="currentColor" />} Stop</button>
     </div>}
     {t3.map((watch) => <T3RunBar key={watch.id} watch={watch} />)}
   </div>;

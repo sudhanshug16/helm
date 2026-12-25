@@ -1,7 +1,7 @@
 import { memo, useEffect, useLayoutEffect, useRef, useState, type ClipboardEvent, type ComponentProps, type FormEvent, type KeyboardEvent, type ReactNode, type RefObject } from "react";
 import {
-  ArrowUp, Bold, CaseSensitive, Check, Code, Code2, Copy, Eye, Headphones, ImageIcon, Italic, Layers3, Link2, List, ListOrdered, ListPlus, LoaderCircle, Mic, Orbit, Paperclip, Pencil,
-  PictureInPicture2, Quote, Square, SquareCode, Strikethrough, TrendingUp, X, type LucideIcon,
+  AlertCircle, ArrowUp, Bold, CaseSensitive, Check, Code, Code2, Copy, Eye, Headphones, ImageIcon, Italic, Layers3, Link2, List, ListOrdered, LoaderCircle, Mic, Orbit, Paperclip, Pencil,
+  PictureInPicture2, Quote, RotateCcw, Square, SquareCode, Strikethrough, TrendingUp, X, type LucideIcon,
 } from "lucide-react";
 import ReactMarkdown, { defaultUrlTransform, type Components, type ExtraProps, type UrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -12,7 +12,7 @@ import {
 import {
   applyComposerFormat, continueMarkdownOnNewline, indentComposerLines, pasteUrlAsLink, type ComposerTextState, type FormatAction,
 } from "../lib/composer-format";
-import { clearQuoteDrafts, formatQuotesForMessage, removeQuoteDraft, useQuoteDrafts, type ComposerQuote } from "../lib/composer-quotes";
+import { clearQuoteDrafts, formatQuotesForMessage, removeQuoteDraft, updateQuoteComment, useQuoteDrafts } from "../lib/composer-quotes";
 import { getDesktopBridge, isDesktop } from "../lib/desktop-bridge";
 import { clearSentDraft, useDraft } from "../lib/drafts";
 import { getDictationState, subscribeDictationState, toggleDictation } from "../lib/dictation-recorder";
@@ -22,6 +22,9 @@ import { isPopoutSection, popoutKeyForSection, type PopoutKey } from "../lib/pop
 import { isMac, roleIcons } from "../lib/presentation";
 import { createTextCache } from "../lib/text-cache";
 import { DropOverlay, PendingAttachments } from "./Attachments";
+import { ComposerQuotes } from "./ComposerQuotes";
+import { ComposerSendSplit } from "./ComposerSendSplit";
+import { ContextRingGauge, type ContextUsage } from "./ContextRingGauge";
 import { convertSlackDeepLink, externalAppUrl } from "../lib/web-app-routing";
 
 export const cx = (...parts: (string | false | null | undefined)[]) => parts.filter(Boolean).join(" ");
@@ -405,23 +408,6 @@ function savedFormatBar(): boolean {
   try { return localStorage.getItem(FORMAT_BAR_KEY) === "true"; } catch { return false; }
 }
 
-/** Passages quoted from the chat, above the composer's text. */
-function PendingQuotes({ items, disabled, onRemove }: { items: readonly ComposerQuote[]; disabled: boolean; onRemove: (id: string) => void }) {
-  if (!items.length) return null;
-  return <ul aria-label="Quotes" className="flex max-h-[150px] flex-col gap-1.5 overflow-y-auto px-3 pt-3 pb-1">
-    {items.map((item) => <li key={item.id} data-composer-quote={item.id}
-      className="flex min-w-0 shrink-0 items-start gap-2 rounded-r-md border-l-2 border-info/70 bg-field/70 py-1.5 pr-1.5 pl-2.5 animate-fade-in">
-      <Quote size={11} aria-hidden className="mt-[2.5px] shrink-0 text-fg-3" />
-      <div className="min-w-0 flex-1">
-        {item.author && <div className="truncate text-2xs font-medium text-fg-3">{item.author}</div>}
-        <p className="line-clamp-2 text-xs break-words whitespace-pre-line text-fg-2" title={item.text}>{item.text.replace(/\s*\n\s*/g, "\n")}</p>
-      </div>
-      <button type="button" aria-label="Remove quote" title="Remove quote" disabled={disabled} onClick={() => onRemove(item.id)}
-        className="grid size-[18px] shrink-0 place-items-center rounded-full text-fg-3 transition-colors hover:bg-hover hover:text-fg"><X size={11} /></button>
-    </li>)}
-  </ul>;
-}
-
 /** Formatting buttons and the Preview toggle. Pressing one never takes the focus (or the selection) from the text. */
 function FormatBar({ preview, disabled, onFormat, onPreview }: {
   preview: boolean; disabled: boolean; onFormat: (action: FormatAction) => void; onPreview: () => void;
@@ -457,15 +443,28 @@ function editNatively(node: HTMLTextAreaElement, value: string): boolean {
   return node.value === value;
 }
 
+type FailedSendAttempt = {
+  text: string;
+  error: string;
+  opts: { delivery?: ComposerDelivery; attachments?: Attachment[] };
+  attachmentIds: string[];
+  quoteIds: string[];
+  draftValue: string;
+  submitKey: string | undefined;
+};
+
 /**
  * Chat composer. While `running` (the thread has an active run), Enter / Send steers that run right
- * away (`delivery: "steer"`); the compact Follow-up toggle or `⌘⇧↵` (`Ctrl+Shift+↵`) queues the message
+ * away (`delivery: "steer"`); the split Steer / Queue CTA or `⌘⇧↵` (`Ctrl+Shift+↵`) queues the message
  * to run after it instead (`delivery: "followup"`). Idle, it sends normally and shows no extra controls.
  * With `uploadFile`, files can be picked, pasted or dropped; they upload right away and are sent with the message.
- * Passages quoted from the chat (`lib/composer-quotes`) go out as blockquotes above the text. Markdown shortcuts
- * always work; `Aa` shows them as a toolbar, with a preview.
+ * Passages quoted from the chat (`lib/composer-quotes`) appear as numbered citation chips with optional notes.
+ * Markdown shortcuts always work; `Aa` shows them as a toolbar, with a preview.
  */
-export function Composer({ placeholder, send, disabled = false, hint, actions, autoFocus = false, seed, running = false, draftKey, inputRef, uploadFile, attachRef }: {
+export function Composer({
+  placeholder, send, disabled = false, hint, actions, autoFocus = false, seed, running = false, draftKey, inputRef, uploadFile, attachRef,
+  onJumpToMessage, contextUsage, bannerStack, welcomeHalo = false,
+}: {
   placeholder: string; send: (text: string, opts?: { delivery?: ComposerDelivery; attachments?: Attachment[] }) => Promise<unknown>; disabled?: boolean; hint?: ReactNode; actions?: ReactNode; autoFocus?: boolean;
   /** Prefill (and focus) the field, e.g. from a starter prompt chip. */
   seed?: ComposerSeed;
@@ -479,9 +478,18 @@ export function Composer({ placeholder, send, disabled = false, hint, actions, a
   uploadFile?: UploadFile;
   /** Receives the function that attaches files, for a parent that is the drop zone instead of the composer. */
   attachRef?: RefObject<((files: File[]) => void) | null>;
+  /** Jump to a quoted message in the transcript. */
+  onJumpToMessage?: (messageId: string) => void;
+  /** Token usage for the compact context ring gauge in the footer. */
+  contextUsage?: ContextUsage;
+  /** Live banners (active run, background work) docked flush inside the top of the composer card. */
+  bannerStack?: ReactNode;
+  /** Subtle breathing focus halo used on the centered welcome dock. */
+  welcomeHalo?: boolean;
 }) {
   const [value, setValue] = useDraft(draftKey);
   const [followup, setFollowup] = useState(false);
+  const [failedSend, setFailedSend] = useState<FailedSendAttempt | null>(null);
   // Follow-up is a per-run choice: back to Steer once the run ends.
   useEffect(() => { if (!running) setFollowup(false); }, [running]);
   const [dictatingHere, setDictatingHere] = useState(false);
@@ -531,6 +539,23 @@ export function Composer({ placeholder, send, disabled = false, hint, actions, a
     }
     return true;
   };
+  const insertQuoteReference = (index: number) => {
+    const ref = `[${index}]`;
+    const node = area.current;
+    if (!node || node.disabled) {
+      setValue((prev) => (prev && !/\s$/.test(prev) ? `${prev} ${ref}` : `${prev}${ref}`));
+      return;
+    }
+    editText((state) => {
+      const before = state.value.slice(0, state.start);
+      const after = state.value.slice(state.end);
+      const lead = before.length > 0 && !/\s$/.test(before) ? " " : "";
+      const trail = after.length > 0 && !/^\s/.test(after) ? " " : "";
+      const inserted = `${lead}${ref}${trail}`;
+      const pos = state.start + inserted.length;
+      return { value: `${before}${inserted}${after}`, start: pos, end: pos };
+    });
+  };
   const onShortcut = (e: KeyboardEvent<HTMLTextAreaElement>): boolean => {
     const format = composerFormatShortcut(e);
     if (format) {
@@ -545,8 +570,9 @@ export function Composer({ placeholder, send, disabled = false, hint, actions, a
     if (e.key === "Tab") return editText((state) => indentComposerLines(state, e.shiftKey));
     return false;
   };
-  // Coming back to a half-written message: continue at its end.
+  // Coming back to a half-written message: continue at its end, and clear stale error banners from other threads.
   useEffect(() => {
+    setFailedSend(null);
     const node = area.current;
     if (node && node === document.activeElement) node.setSelectionRange(node.value.length, node.value.length);
   }, [draftKey]);
@@ -592,26 +618,48 @@ export function Composer({ placeholder, send, disabled = false, hint, actions, a
     attach(files);
   };
   const ready = (!!value.trim() || uploaded.length > 0 || quotes.items.length > 0) && !uploading && !disabled && !action.busy;
+  const executeSend = (attempt: Omit<FailedSendAttempt, "error">) => {
+    setFailedSend(null);
+    void action.run(async () => {
+      try {
+        await (attempt.opts.delivery || attempt.opts.attachments?.length ? send(attempt.text, attempt.opts) : send(attempt.text));
+        setFailedSend(null);
+        removePendingAttachments(pending.key, attempt.attachmentIds);
+        clearQuoteDrafts(quotes.key, attempt.quoteIds);
+        if (attempt.submitKey === undefined) setValue("");
+        else clearSentDraft(attempt.submitKey, attempt.draftValue);
+      } catch (error) {
+        setFailedSend({ ...attempt, error: errorText(error) });
+        throw error;
+      }
+    });
+  };
   const submit = (e?: FormEvent, queue = false) => {
     e?.preventDefault();
     if (!ready) return;
     const text = formatQuotesForMessage(quotes.items, value);
     setPreview(false);
     const delivery = composerDelivery(running, followup, queue);
-    // One message at a time: the next message starts unchecked (steer) again.
+    // One message at a time: the next message starts in Steer again.
     setFollowup(false);
     // The first message of a chat creates its thread, which changes `draftKey` before `send` resolves (or
     // unmounts this composer): clear the draft that was sent, not the one on screen by then.
     const submitKey = draftKey;
     const attachments = uploaded.flatMap((item) => item.attachment ?? []);
     const opts = { ...(delivery && { delivery }), ...(attachments.length > 0 && { attachments }) };
-    void action.run(async () => {
-      await (delivery || attachments.length ? send(text, opts) : send(text));
-      removePendingAttachments(pending.key, uploaded.map((item) => item.id));
-      clearQuoteDrafts(quotes.key, quotes.items.map((item) => item.id));
-      if (submitKey === undefined) setValue("");
-      else clearSentDraft(submitKey, value);
+    executeSend({
+      text,
+      opts,
+      attachmentIds: uploaded.map((item) => item.id),
+      quoteIds: quotes.items.map((item) => item.id),
+      draftValue: value,
+      submitKey,
     });
+  };
+  const retryFailedSend = () => {
+    if (!failedSend || disabled || action.busy) return;
+    const { error: _ignored, ...attempt } = failedSend;
+    executeSend(attempt);
   };
   const previewMarkdown = preview ? formatQuotesForMessage(quotes.items, value) : "";
   const onMicClick = () => {
@@ -631,12 +679,26 @@ export function Composer({ placeholder, send, disabled = false, hint, actions, a
   return <form onSubmit={submit} data-composer onPaste={onPaste} {...drop.handlers}
     className={cx("relative rounded-2xl border border-line-2 bg-raised shadow-composer transition-[border-color,box-shadow] duration-150",
       "focus-within:border-[color-mix(in_srgb,var(--c-fg)_24%,transparent)] focus-within:shadow-[0_0_0_3px_var(--c-line),var(--shadow-composer)]",
+      welcomeHalo && "composer-welcome-halo",
       disabled && "opacity-60")}>
     {drop.dragging && <DropOverlay className="rounded-2xl" />}
-    <PendingQuotes items={quotes.items} disabled={disabled || action.busy} onRemove={(id) => {
-      removeQuoteDraft(quotes.key, id);
-      area.current?.focus({ preventScroll: true });
-    }} />
+    {bannerStack && (
+      <div data-composer-banner-stack className="overflow-hidden rounded-t-2xl border-b border-line empty:hidden">
+        {bannerStack}
+      </div>
+    )}
+    <ComposerQuotes
+      items={quotes.items}
+      disabled={disabled || action.busy}
+      onRemove={(id) => {
+        removeQuoteDraft(quotes.key, id);
+        area.current?.focus({ preventScroll: true });
+      }}
+      onUpdateComment={(id, comment) => updateQuoteComment(quotes.key, id, comment)}
+      onJumpToMessage={onJumpToMessage}
+      onInsertReference={insertQuoteReference}
+      onClosePopover={() => area.current?.focus({ preventScroll: true })}
+    />
     {uploadFile && <PendingAttachments items={pending.items} disabled={action.busy} onRemove={(id) => removePendingAttachments(pending.key, [id])}
       onRetry={(id) => retryPendingAttachment(pending.key, id, uploadFile)} />}
     {showFormat && <FormatBar preview={preview} disabled={disabled || action.busy} onPreview={() => {
@@ -644,6 +706,36 @@ export function Composer({ placeholder, send, disabled = false, hint, actions, a
       if (preview) area.current?.focus({ preventScroll: true });
     }}
       onFormat={(format) => { editText((state) => applyComposerFormat(state, format)); }} />}
+    {failedSend && (
+      <div
+        role="alert"
+        data-failed-send
+        className="mx-3 mt-2 flex items-center gap-2 rounded-lg border border-bad/25 bg-bad-soft px-2.5 py-1.5 text-xs text-bad animate-fade-in"
+      >
+        <AlertCircle size={13} aria-hidden className="shrink-0" />
+        <span className="min-w-0 flex-1 truncate" title={failedSend.error}>{failedSend.error}</span>
+        <button
+          type="button"
+          data-failed-send-retry
+          disabled={disabled || action.busy}
+          onClick={retryFailedSend}
+          className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md border border-bad/30 bg-raised/70 px-2 text-2xs font-medium text-fg transition-colors hover:bg-raised disabled:opacity-45"
+        >
+          <RotateCcw size={11} />
+          Retry
+        </button>
+        <button
+          type="button"
+          data-failed-send-dismiss
+          aria-label="Dismiss send error"
+          title="Dismiss"
+          onClick={() => setFailedSend(null)}
+          className="grid size-5 shrink-0 place-items-center rounded-md text-bad/80 transition-colors hover:bg-bad/15 hover:text-bad"
+        >
+          <X size={12} />
+        </button>
+      </div>
+    )}
     {preview && <div data-composer-preview className="max-h-[200px] min-h-[40px] overflow-y-auto px-4 pt-3 pb-1">
       {previewMarkdown ? <Markdown content={previewMarkdown} className="markdown-chat" /> : <p className="text-[14px] leading-[21px] text-fg-3">Nothing to preview yet</p>}
     </div>}
@@ -666,14 +758,7 @@ export function Composer({ placeholder, send, disabled = false, hint, actions, a
         : <><Kbd>↵</Kbd> send <span className="mx-0.5 opacity-50">·</span> <Kbd>⇧↵</Kbd> newline</>}</span>}</span>
       <div className="ml-auto flex shrink-0 items-center gap-1">
         {actions}
-        {running && !disabled && <label data-followup-toggle
-          title={`Queue after the current run instead of steering immediately (${FOLLOWUP_SHORTCUT})`}
-          className="mr-1 flex h-7 cursor-pointer select-none items-center gap-1.5 rounded-md px-1.5 text-2xs font-medium text-fg-3 transition-colors hover:text-fg-2 has-[:checked]:text-fg-2 has-[:focus-visible]:ring-2 has-[:focus-visible]:ring-line-2">
-          <input type="checkbox" checked={followup} aria-label="Follow-up: queue after the current run"
-            onChange={(e) => { setFollowup(e.target.checked); area.current?.focus(); }}
-            className="size-3.5 cursor-pointer accent-[var(--c-primary)]" />
-          Follow-up
-        </label>}
+        <ContextRingGauge usage={contextUsage} />
         <button type="button" aria-label="Formatting" aria-pressed={showFormat} title="Formatting toolbar" data-format-toggle
           onMouseDown={(e) => e.preventDefault()} onClick={toggleFormatBar}
           className={cx("icon-btn size-8 rounded-full", showFormat && "bg-active text-fg")}><CaseSensitive size={17} /></button>
@@ -691,15 +776,24 @@ export function Composer({ placeholder, send, disabled = false, hint, actions, a
           {transcribingHere ? <LoaderCircle size={14} className="animate-spin" />
             : listeningHere ? <Square size={11} className="fill-current" /> : <Mic size={15} />}
         </button>
-        <button type="submit" aria-label={running && !disabled ? (followup ? "Queue follow-up" : "Steer") : "Send"}
-          title={uploading ? "Waiting for the upload to finish" : running && !disabled
-            ? (followup ? "Queue follow-up: runs after Helm finishes (Enter)" : `Steer: send to Helm's current run now (Enter) · ${FOLLOWUP_SHORTCUT} queues a follow-up`)
-            : "Send (Enter or ⌘↵)"}
-          disabled={!ready} data-ready={ready || undefined} data-delivery={running && !disabled ? (followup ? "followup" : "steer") : undefined}
-          className="grid size-8 place-items-center rounded-full bg-primary text-primary-ink shadow-[0_1px_2px_rgb(0_0_0/0.25)] transition-[background-color,color,box-shadow,transform] duration-150 hover:bg-primary-hover active:scale-95 disabled:bg-active disabled:text-fg-3 disabled:shadow-none">
-          {action.busy ? <LoaderCircle size={15} className="animate-spin" />
-            : running && followup && !disabled ? <ListPlus size={15} strokeWidth={2.3} /> : <ArrowUp size={16} strokeWidth={2.3} />}
-        </button>
+        {running && !disabled ? (
+          <ComposerSendSplit
+            followup={followup}
+            onChangeFollowup={setFollowup}
+            ready={ready}
+            busy={action.busy}
+            uploading={uploading}
+            followupShortcut={FOLLOWUP_SHORTCUT}
+            onCloseMenu={() => area.current?.focus({ preventScroll: true })}
+          />
+        ) : (
+          <button type="submit" aria-label="Send"
+            title={uploading ? "Waiting for the upload to finish" : "Send (Enter or ⌘↵)"}
+            disabled={!ready} data-ready={ready || undefined}
+            className="grid size-8 place-items-center rounded-full bg-primary text-primary-ink shadow-[0_1px_2px_rgb(0_0_0/0.25)] transition-[background-color,color,box-shadow,transform] duration-150 hover:bg-primary-hover active:scale-95 disabled:bg-active disabled:text-fg-3 disabled:shadow-none">
+            {action.busy ? <LoaderCircle size={15} className="animate-spin" /> : <ArrowUp size={16} strokeWidth={2.3} />}
+          </button>
+        )}
       </div>
     </footer>
   </form>;

@@ -6,8 +6,8 @@ import { useHelmStore } from "../store/useHelmStore";
 import { AgentsView, sendChatMessage } from "../views/AgentsView";
 
 /**
- * Sending while Helm is running: Enter / Send steers the active run (`delivery: "steer"`); the compact
- * Follow-up toggle or ⌘⇧↵ (Ctrl+Shift+↵) queues the message after it (`delivery: "followup"`).
+ * Sending while Helm is running: Enter / Steer steers the active run (`delivery: "steer"`); the split
+ * Steer / Queue CTA or ⌘⇧↵ (Ctrl+Shift+↵) queues the message after it (`delivery: "followup"`).
  */
 
 const key = (k: string, mods: Partial<{ shiftKey: boolean; metaKey: boolean; ctrlKey: boolean }> = {}) =>
@@ -34,30 +34,28 @@ test("delivery: idle sends plainly; running steers by default, follows up with t
   expect(composerDelivery(true, false, true)).toBe("followup");
 });
 
-test("idle composer stays clean: no Follow-up toggle, plain Send", () => {
+test("idle composer stays clean: no split send toggle, plain Send", () => {
   const html = renderToStaticMarkup(<Composer placeholder="Message Helm…" send={async () => {}} />);
   expect(html).toContain('aria-label="Send"');
   expect(html).toContain('placeholder="Message Helm…"');
-  expect(html).not.toContain("data-followup-toggle");
-  expect(html).not.toContain("Follow-up");
+  expect(html).not.toContain("data-send-split-toggle");
   expect(html).not.toContain("data-delivery");
 });
 
-test("running composer: Steer is the default send, with an unchecked Follow-up checkbox and the shortcut hint", () => {
+test("running composer: Steer is the default split CTA, with Send mode toggle and shortcut hint", () => {
   const html = renderToStaticMarkup(<Composer placeholder="Message Helm…" running send={async () => {}} />);
   expect(html).toContain('aria-label="Steer"');
   expect(html).toContain('data-delivery="steer"');
-  // Follow-up is a plain checkbox (never a pill that reads like a send button), unchecked by default.
-  expect(html).toMatch(/<label data-followup-toggle[^>]*title="Queue after the current run instead of steering immediately \(/);
-  expect(html).toContain(`steering immediately (${FOLLOWUP_SHORTCUT})"`);
-  expect(html).toMatch(/<input type="checkbox"(?![^>]*checked)[^>]*>Follow-up<\/label>/);
-  expect(html).not.toContain("<button type=\"button\" data-followup-toggle");
+  expect(html).toContain("data-send-split-toggle");
+  expect(html).toContain('aria-label="Send mode"');
+  expect(html).toContain('aria-haspopup="menu"');
+  expect(html).toContain('aria-expanded="false"');
   expect(html).toContain(`placeholder="Steer Helm… (${FOLLOWUP_SHORTCUT} to queue follow-up)"`);
   // The field keeps its accessible name.
   expect(html).toContain('aria-label="Message Helm…"');
   // Archived / disabled threads never offer steering.
   const disabled = renderToStaticMarkup(<Composer placeholder="Archived" running disabled send={async () => {}} />);
-  expect(disabled).not.toContain("data-followup-toggle");
+  expect(disabled).not.toContain("data-send-split-toggle");
   expect(disabled).toContain('aria-label="Send"');
 });
 
@@ -68,7 +66,7 @@ const chat = (overrides: Partial<Thread> = {}): Thread => ({
 });
 const runOn = (thread: Thread, status: AgentRun["status"]): AgentRun => ({ id: newId("run"), threadId: thread.id, agentId: roleId, status } as unknown as AgentRun);
 
-test("AgentsView: the open chat's composer shows Steer + Follow-up only while its run is active", () => {
+test("AgentsView: the open chat's composer shows Split Steer/Queue CTA only while its run is active", () => {
   const state = useHelmStore.getInitialState();
   const original = { ...state };
   const thread = chat();
@@ -77,15 +75,15 @@ test("AgentsView: the open chat's composer shows Steer + Follow-up only while it
       threads: [thread], threadId: thread.id, runs: [] });
     const idle = renderToStaticMarkup(<AgentsView />);
     expect(idle).toContain('aria-label="Send"');
-    expect(idle).not.toContain("data-followup-toggle");
+    expect(idle).not.toContain("data-send-split-toggle");
 
     Object.assign(state, { runs: [runOn(thread, "running")] });
     const running = renderToStaticMarkup(<AgentsView />);
     expect(running).toContain('aria-label="Steer"');
-    expect(running).toContain("data-followup-toggle");
+    expect(running).toContain("data-send-split-toggle");
 
     Object.assign(state, { runs: [runOn(thread, "completed")] });
-    expect(renderToStaticMarkup(<AgentsView />)).not.toContain("data-followup-toggle");
+    expect(renderToStaticMarkup(<AgentsView />)).not.toContain("data-send-split-toggle");
   } finally { Object.assign(state, original); }
 });
 

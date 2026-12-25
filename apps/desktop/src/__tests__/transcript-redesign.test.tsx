@@ -1,0 +1,383 @@
+import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
+import { act } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import {
+  helmAgentTemplate, newId, nowIso,
+  type AgentId, type AgentRole, type AgentRun, type MessageId, type Project, type ProjectId,
+  type SecretRequest, type T3CodeWatch, type Thread, type ThreadId, type ThreadMessage, type ToolCall,
+} from "@helm/protocol";
+import { ActiveRunBar } from "../components/ActiveRunBar";
+import { BackgroundWork } from "../components/BackgroundWork";
+import {
+  collapseConsecutiveTools, isRoutineToolGroup, LIVE_TOOL_STEP_WINDOW, LiveToolFeed, ThreadMessages,
+} from "../components/ThreadMessages";
+import { minimapPreview } from "../components/TimelineMinimap";
+import { isMac } from "../lib/presentation";
+import { useHelmStore } from "../store/useHelmStore";
+import { click, installDom, type TestDom } from "./helpers/dom";
+import { storeHarness } from "./helpers/store";
+
+let dom: TestDom;
+beforeAll(async () => { dom = await installDom(); });
+afterEach(async () => {
+  await dom.cleanup();
+  window.getSelection()?.removeAllRanges();
+});
+afterAll(() => dom.restore());
+
+const { renderState } = storeHarness();
+
+const role: AgentRole = { ...helmAgentTemplate(), id: newId("agent") as AgentId, createdAt: nowIso(), updatedAt: nowIso() };
+const threadId = "thr_01TRANSCRIPTREDESIGN00000" as ThreadId;
+const mainThread: Thread = {
+  id: threadId, roleId: role.id, kind: "role_main", title: "Main", status: "active",
+  autoArchiveOnTaskLand: false, unreadCount: 0, createdAt: nowIso(), updatedAt: nowIso(),
+};
+
+function toolCall(id: string, overrides: Partial<ToolCall> = {}): ToolCall {
+  return {
+    id,
+    tool: overrides.tool ?? "read_file",
+    input: overrides.input ?? { path: `src/${id}.ts` },
+    status: overrides.status ?? "succeeded",
+    startedAt: overrides.startedAt ?? "2026-12-25T10:00:00.000Z",
+    finishedAt: overrides.finishedAt ?? (overrides.status === "running" || overrides.status === "pending" ? undefined : "2026-12-25T10:00:01.000Z"),
+    ...overrides,
+  };
+}
+
+function msg(index: number, overrides: Partial<ThreadMessage> = {}): ThreadMessage {
+  return {
+    id: `msg_01TRANSCRIPT000000000000${String(index).padStart(2, "0")}` as MessageId,
+    threadId,
+    authorType: overrides.authorType ?? (index % 2 === 1 ? "owner" : "agent"),
+    authorId: overrides.authorId ?? (index % 2 === 1 ? "owner" : role.id),
+    authorName: overrides.authorName ?? (index % 2 === 1 ? "Owner" : "Helm"),
+    content: overrides.content ?? `Message number ${index}`,
+    attachments: overrides.attachments ?? [],
+    toolCalls: overrides.toolCalls ?? [],
+    createdAt: overrides.createdAt ?? new Date(Date.UTC(2026, 11, 25, 10, 0, index)).toISOString(),
+    ...overrides,
+  };
+}
+
+const fire = (node: EventTarget, event: Event) => act(async () => { node.dispatchEvent(event); });
+
+async function selectText(node: Node, start: number, end: number) {
+  const range = document.createRange();
+  range.setStart(node, start);
+  range.setEnd(node, end);
+  await act(async () => {
+    window.getSelection()!.removeAllRanges();
+    window.getSelection()!.addRange(range);
+  });
+  await fire(document, new Event("selectionchange"));
+}
+
+describe("Capped Auto-Open Live WorkLog + ×N dedup", () => {
+  test("LIVE_TOOL_STEP_WINDOW is 6 and collapseConsecutiveTools only merges consecutive succeeded identical calls", () => {
+    expect(LIVE_TOOL_STEP_WINDOW).toBe(6);
+    expect(collapseConsecutiveTools([])).toEqual([]);
+
+    const c1 = toolCall("c1", { tool: "grep", inputLine: "TODO src/" });
+    const c2 = toolCall("c2", { tool: "grep", inputLine: "TODO src/" });
+    const c3 = toolCall("c3", { tool: "grep", inputLine: "TODO src/" });
+    const c4 = toolCall("c4", { tool: "grep", inputLine: "FIXME src/" });
+    const c5 = toolCall("c5", { tool: "grep", inputLine: "TODO src/" });
+    const collapsed = collapseConsecutiveTools([c1, c2, c3, c4, c5]);
+    expect(collapsed).toEqual([
+      { call: c3, count: 3 },
+      { call: c4, count: 1 },
+      { call: c5, count: 1 },
+    ]);
+
+    // Never collapse running, pending, blocked, or failed calls even when identical.
+    for (const status of ["running", "pending", "blocked", "failed"] as const) {
+      const a = toolCall("a", { tool: "run", input: { cmd: "test" }, status });
+      const b = toolCall("b", { tool: "run", input: { cmd: "test" }, status });
+      expect(collapseConsecutiveTools([a, b])).toEqual([{ call: a, count: 1 }, { call: b, count: 1 }]);
+    }
+
+    // Succeeded followed by running of the same call stay separate.
+    const ok = toolCall("ok", { tool: "run", input: { cmd: "test" }, status: "succeeded" });
+    const live = toolCall("live", { tool: "run", input: { cmd: "test" }, status: "running" });
+    expect(collapseConsecutiveTools([ok, live])).toEqual([{ call: ok, count: 1 }, { call: live, count: 1 }]);
+  });
+
+  test("LiveToolFeed renders on crisp left track, shows ×N badges, tints running row, and caps to 6 steps with toggle", async () => {
+    const calls: ToolCall[] = [
+      toolCall("s1", { tool: "read_file", inputLine: "a.ts" }),
+      toolCall("s2", { tool: "read_file", inputLine: "b.ts" }),
+      toolCall("s3", { tool: "read_file", inputLine: "c.ts" }),
+      toolCall("s4", { tool: "read_file", inputLine: "d.ts" }),
+      toolCall("s5", { tool: "read_file", inputLine: "e.ts" }),
+      toolCall("s6", { tool: "grep", inputLine: "foo" }),
+      toolCall("s7", { tool: "grep", inputLine: "foo" }),
+      toolCall("s8", { tool: "grep", inputLine: "foo" }),
+      toolCall("s9", { tool: "edit_file", inputLine: "z.ts" }),
+      toolCall("s10", { tool: "run_tests", inputLine: "bun test", status: "running" }),
+    ];
+    // 10 raw calls -> 8 collapsed steps (s6+s7+s8 -> ×3) -> 2 earlier steps hidden behind toggle.
+    const { container } = await dom.mount(<LiveToolFeed calls={calls} />);
+    const feed = container.querySelector<HTMLElement>("[data-live-tool-feed]")!;
+    expect(feed.dataset.liveToolFeed).toBe("10");
+    expect(feed.className).toContain("border-l-2");
+    expect(feed.className).toContain("border-line-2");
+
+    // Only latest 6 collapsed steps visible initially (s3..s10).
+    expect(container.querySelectorAll("[data-live-tool-call]")).toHaveLength(6);
+    expect(container.querySelector('[data-live-tool-call="s1"]')).toBeNull();
+    expect(container.querySelector('[data-live-tool-call="s2"]')).toBeNull();
+    expect(container.querySelector('[data-live-tool-call="s8"]')).not.toBeNull();
+
+    // ×3 dedup badge on s8.
+    const repeat = container.querySelector('[data-live-tool-call="s8"] [data-tool-repeat="3"]');
+    expect(repeat?.textContent).toBe("×3");
+
+    // Active running row gets subtle info highlight tint.
+    const runningBtn = container.querySelector<HTMLButtonElement>('[data-live-tool-call="s10"] button')!;
+    expect(runningBtn.className).toContain("bg-info-soft/50");
+    expect(runningBtn.className).toContain("border-info/20");
+
+    // Toggle earlier steps open and back closed.
+    const earlierBtn = container.querySelector<HTMLButtonElement>("[data-worklog-earlier]")!;
+    expect(earlierBtn.textContent?.trim()).toBe("+2 earlier steps");
+    await click(earlierBtn);
+    expect(container.querySelectorAll("[data-live-tool-call]")).toHaveLength(8);
+    expect(container.querySelector('[data-live-tool-call="s1"]')).not.toBeNull();
+    await click(earlierBtn);
+    expect(container.querySelectorAll("[data-live-tool-call]")).toHaveLength(6);
+  });
+});
+
+describe("Selection Quote [N] and ⌘⇧Q shortcut", () => {
+  test("QuotePopover keeps exact 'Quote' when stagedQuoteCount=0, shows 'Quote [N+1]' when >0, and triggers on ⌘⇧Q / Ctrl+Shift+Q", async () => {
+    const quoted: { text: string; author?: string; messageId?: string }[] = [];
+    const messages = [msg(1, { authorType: "agent", content: "Check staging before shipping." })];
+    useHelmStore.setState({ roles: [role], threads: [mainThread], messages: { [threadId]: messages } });
+
+    const view = await dom.mount(
+      <ThreadMessages threadId={threadId} stagedQuoteCount={0} onQuote={(q) => quoted.push(q)} />,
+    );
+    const textNode = view.container.querySelector(`#${messages[0]!.id} .markdown p`)!.firstChild!;
+    await selectText(textNode, 0, 13);
+    const pop = () => view.container.querySelector<HTMLElement>("[data-quote-popover]");
+    expect(pop()?.textContent?.trim()).toBe("Quote");
+
+    // Re-render with 2 staged quotes -> shows Quote [3] with aria-label="Quote".
+    await view.rerender(
+      <ThreadMessages threadId={threadId} stagedQuoteCount={2} onQuote={(q) => quoted.push(q)} />,
+    );
+    expect(pop()?.textContent?.trim()).toBe("Quote [3]");
+    expect(pop()?.querySelector("button")?.getAttribute("aria-label")).toBe("Quote");
+
+    // Trigger platform ⌘⇧Q / Ctrl+Shift+Q while popover is open.
+    const shortcut = new KeyboardEvent("keydown", {
+      key: "Q",
+      code: "KeyQ",
+      shiftKey: true,
+      [isMac ? "metaKey" : "ctrlKey"]: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    await fire(window, shortcut);
+    expect(shortcut.defaultPrevented).toBe(true);
+    expect(quoted).toEqual([{ text: "Check staging", author: "Helm", messageId: messages[0]!.id }]);
+    expect(pop()).toBeNull();
+    expect(window.getSelection()?.toString()).toBe("");
+  });
+});
+
+describe("ChatActivity routine-tool filter", () => {
+  test("isRoutineToolGroup is true iff every call succeeded", () => {
+    expect(isRoutineToolGroup([])).toBe(false);
+    expect(isRoutineToolGroup([toolCall("1"), toolCall("2")])).toBe(true);
+    expect(isRoutineToolGroup([toolCall("1"), toolCall("2", { status: "failed" })])).toBe(false);
+    expect(isRoutineToolGroup([toolCall("1", { status: "running" })])).toBe(false);
+    expect(isRoutineToolGroup([toolCall("1", { status: "blocked" })])).toBe(false);
+    expect(isRoutineToolGroup([toolCall("1", { status: "pending" })])).toBe(false);
+  });
+
+  test("hideRoutineTools hides succeeded tool groups and routine T3/handoff rows while preserving errors, active tools, and messages", () => {
+    const failedRun = {
+      id: "run_fail", threadId, status: "failed", error: "Upstream timeout",
+      startedAt: "2026-12-25T10:05:00.000Z", finishedAt: "2026-12-25T10:05:10.000Z",
+    } as unknown as AgentRun;
+
+    const items: ThreadMessage[] = [
+      msg(1, { authorType: "owner", content: "Deploy build" }),
+      msg(2, { authorType: "agent", content: "", toolCalls: [toolCall("ok1"), toolCall("ok2")] }),
+      msg(3, { authorType: "system", authorId: "t3-mcp-watcher", authorName: "T3 Code", content: "T3 Code thread https://t3.test/1 (s) settled: **completed**." }),
+      msg(4, { authorType: "system", authorId: "helm-handoff", authorName: "Background chat", content: 'Background chat "Audit" (thr_1) finished.' }),
+      msg(5, { authorType: "agent", content: "", toolCalls: [toolCall("bad1", { status: "failed", error: "boom" })] }),
+      msg(6, { authorType: "system", authorId: "t3-mcp-watcher", authorName: "T3 Code", content: "T3 Code thread https://t3.test/2 (s) settled: **waiting_input**." }),
+      msg(7, { authorType: "system", authorId: "t3-mcp-watcher", authorName: "T3 Code", content: "T3 Code thread https://t3.test/3 (s) settled: **failed**." }),
+      msg(8, { authorType: "agent", content: "Done with caveat." }),
+    ];
+
+    renderState({
+      roles: [role], threads: [mainThread], runs: [failedRun], streaming: {}, messageCursors: {},
+      messages: { [threadId]: items },
+    });
+
+    const allHtml = renderToStaticMarkup(<ThreadMessages threadId={threadId} hideRoutineTools={false} />);
+    expect(allHtml).toContain("2 tool calls");
+    expect(allHtml).toContain("T3 Code completed");
+    expect(allHtml).toContain("Audit finished");
+    expect(allHtml).toContain("1 tool call · failed");
+    expect(allHtml).toContain("T3 Code waiting for input");
+    expect(allHtml).toContain("T3 Code failed");
+    expect(allHtml).toContain("Agent run failed");
+
+    const cleanHtml = renderToStaticMarkup(<ThreadMessages threadId={threadId} hideRoutineTools />);
+    expect(cleanHtml).not.toContain("2 tool calls");
+    expect(cleanHtml).not.toContain("T3 Code completed");
+    expect(cleanHtml).not.toContain("Audit finished");
+    // Must NEVER hide failed/running/blocked tools, waiting/failed T3 events, failed run banner, or chat messages.
+    expect(cleanHtml).toContain("1 tool call · failed");
+    expect(cleanHtml).toContain("T3 Code waiting for input");
+    expect(cleanHtml).toContain("T3 Code failed");
+    expect(cleanHtml).toContain("Agent run failed");
+    expect(cleanHtml).toContain("Deploy build");
+    expect(cleanHtml).toContain("Done with caveat.");
+  });
+});
+
+describe("Right-edge TimelineMinimap", () => {
+  test("minimapPreview formats Turn N · first 60 chars", () => {
+    expect(minimapPreview({ content: "Hello\n  world", attachments: [] }, 1)).toBe("Turn 1 · Hello world");
+    const long = "a".repeat(80);
+    expect(minimapPreview({ content: long, attachments: [] }, 3)).toBe(`Turn 3 · ${"a".repeat(60)}…`);
+  });
+
+  test("renders only when >=4 conversational turns and showMinimap !== false; clicking scrolls message smoothly into view", async () => {
+    // 3 conversational messages + 2 T3 events -> should NOT render minimap.
+    const shortList = [
+      msg(1, { authorType: "owner", content: "First" }),
+      msg(2, { authorType: "agent", content: "Second" }),
+      msg(3, { authorType: "owner", content: "Third" }),
+      msg(4, { authorType: "system", authorId: "t3-mcp-watcher", authorName: "T3 Code", content: "T3 Code thread x (s) settled: **completed**." }),
+    ];
+    renderState({ roles: [role], threads: [mainThread], runs: [], streaming: {}, messageCursors: {}, messages: { [threadId]: shortList } });
+    expect(renderToStaticMarkup(<ThreadMessages threadId={threadId} />)).not.toContain("data-timeline-minimap");
+
+    // 4 conversational messages -> renders minimap unless showMinimap={false}.
+    const four = [
+      msg(1, { authorType: "owner", content: "First owner turn" }),
+      msg(2, { authorType: "agent", content: "Second agent reply" }),
+      msg(3, { authorType: "owner", content: "Third owner turn" }),
+      msg(4, { authorType: "agent", content: "Fourth agent reply" }),
+    ];
+    useHelmStore.setState({ roles: [role], threads: [mainThread], runs: [], streaming: {}, messageCursors: {}, messages: { [threadId]: four } });
+    expect(renderToStaticMarkup(<ThreadMessages threadId={threadId} showMinimap={false} />)).not.toContain("data-timeline-minimap");
+
+    const { container } = await dom.mount(<ThreadMessages threadId={threadId} />);
+    const ticks = container.querySelectorAll<HTMLButtonElement>("[data-minimap-tick]");
+    expect(ticks).toHaveLength(4);
+    expect(ticks[0]!.title).toBe("Turn 1 · First owner turn");
+    expect(ticks[3]!.dataset.minimapActive).toBe("true");
+    expect(ticks[3]!.innerHTML).toContain("bg-info");
+
+    // Subtle width differentiation between owner and agent ticks.
+    expect(ticks[0]!.innerHTML).toContain("w-2");
+    expect(ticks[1]!.innerHTML).toContain("w-3.5");
+
+    // Clicking first tick scrolls #msg_... smoothly into view and highlights it.
+    let scrolledOpts: ScrollIntoViewOptions | boolean | undefined;
+    const firstEl = container.querySelector<HTMLElement>(`#${four[0]!.id}`)!;
+    firstEl.scrollIntoView = (arg?: boolean | ScrollIntoViewOptions) => { scrolledOpts = arg; };
+    await click(ticks[0]!);
+    expect(scrolledOpts).toEqual({ behavior: "smooth", block: "center" });
+    expect(ticks[0]!.dataset.minimapActive).toBe("true");
+    expect(ticks[0]!.innerHTML).toContain("bg-info");
+  });
+});
+
+describe("Docked ComposerBannerStack (ActiveRunBar + BackgroundWork)", () => {
+  test("ActiveRunBar with docked renders flush pinned secrets, tinted live run strip, and stacked T3 strip", () => {
+    const run = {
+      id: "run_dock", threadId, status: "running", summary: "Running test suite",
+      startedAt: new Date(Date.now() - 12_000).toISOString(),
+    } as unknown as AgentRun;
+    const secret: SecretRequest = {
+      id: "sreq_dock", roleId: role.id, threadId, title: "API Token", reason: "Need deploy token",
+      delivery: "secretRef", status: "pending", createdAt: nowIso(),
+      fields: [{ name: "token", label: "Token", secret: true, required: true }],
+    };
+    const watch: T3CodeWatch = {
+      id: "t3w_dock", serverName: "t3code", t3ThreadId: "t3-1", helmThreadId: threadId,
+      title: "Refactor composer", link: "https://t3.test/1", status: "watching", t3Status: "running",
+      createdAt: nowIso(), updatedAt: nowIso(),
+    };
+    renderState({ roles: [role], threads: [mainThread], runs: [run], secretRequests: [secret], t3Watches: [watch] });
+
+    const dockedHtml = renderToStaticMarkup(<ActiveRunBar threadId={threadId} docked />);
+    expect(dockedHtml).toContain('data-active-run-stack="docked"');
+    expect(dockedHtml).toContain("data-pinned-secrets");
+    expect(dockedHtml).toContain("max-h-[46vh]");
+    expect(dockedHtml).toContain("Pinned");
+    expect(dockedHtml).toContain('data-run-bar="running"');
+    expect(dockedHtml).toContain("bg-info-soft/45");
+    expect(dockedHtml).toContain("Running test suite");
+    expect(dockedHtml).toContain('data-t3-run-bar="running"');
+    expect(dockedHtml).toContain("Refactor composer");
+    expect(dockedHtml).toContain("Open in T3");
+    // Flush strips instead of floating pills.
+    expect(dockedHtml).not.toContain("mx-2 rounded-full");
+
+    // Ordering: secrets -> Helm run -> T3 strip.
+    expect(dockedHtml.indexOf("data-pinned-secrets")).toBeLessThan(dockedHtml.indexOf('data-run-bar="running"'));
+    expect(dockedHtml.indexOf('data-run-bar="running"')).toBeLessThan(dockedHtml.indexOf('data-t3-run-bar="running"'));
+
+    // Standalone (undocked) keeps pill chrome.
+    const standaloneHtml = renderToStaticMarkup(<ActiveRunBar threadId={threadId} />);
+    expect(standaloneHtml).not.toContain('data-active-run-stack="docked"');
+    expect(standaloneHtml).toContain("rounded-full");
+  });
+
+  test("BackgroundWork with docked renders a sleek flush strip with project/title, live summary, status, expand, and Open", async () => {
+    const projectId = newId("project") as ProjectId;
+    const childId = "thr_01HANDOFFCHILD00000000000" as ThreadId;
+    const project = { id: projectId, name: "Chunnu" } as Project;
+    const child: Thread = {
+      id: childId, roleId: role.id, parentThreadId: threadId, kind: "side_chat", title: "Audit logs",
+      status: "active", autoArchiveOnTaskLand: false, unreadCount: 0,
+      handoff: { projectId } as Thread["handoff"], createdAt: nowIso(), updatedAt: nowIso(),
+    };
+    const childRun = {
+      id: "run_child", threadId: childId, status: "running", summary: "Scanning 4 files",
+      startedAt: nowIso(),
+    } as unknown as AgentRun;
+    let opened: ThreadId | undefined;
+    renderState({
+      roles: [role], projects: [project], threads: [mainThread, child], runs: [childRun],
+      messages: { [childId]: [] },
+      openThread: (id) => { opened = id; },
+    });
+
+    const dockedHtml = renderToStaticMarkup(<BackgroundWork parent={threadId} docked />);
+    expect(dockedHtml).toContain('data-background-work="docked"');
+    expect(dockedHtml).toContain("border-b border-line");
+    expect(dockedHtml).not.toContain("rounded-xl");
+    expect(dockedHtml).toContain("Chunnu · ");
+    expect(dockedHtml).toContain("Audit logs");
+    expect(dockedHtml).toContain("Scanning 4 files");
+    expect(dockedHtml).toContain("Working");
+    expect(dockedHtml).toContain("Open");
+
+    // Standalone keeps rounded-xl container.
+    const standaloneHtml = renderToStaticMarkup(<BackgroundWork parent={threadId} />);
+    expect(standaloneHtml).not.toContain('data-background-work="docked"');
+    expect(standaloneHtml).toContain("rounded-xl border border-line");
+
+    // Interactive expand & Open in DOM.
+    const { container } = await dom.mount(<BackgroundWork parent={threadId} docked />);
+    const expandBtn = container.querySelector<HTMLButtonElement>('button[aria-expanded="false"]')!;
+    await click(expandBtn);
+    expect(expandBtn.getAttribute("aria-expanded")).toBe("true");
+    expect(container.querySelector('[data-transcript="chat"]')).not.toBeNull();
+    const openBtn = container.querySelector<HTMLButtonElement>('button[aria-label="Open background chat"]')!;
+    await click(openBtn);
+    expect(opened).toBe(childId);
+  });
+});

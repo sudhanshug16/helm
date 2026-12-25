@@ -120,7 +120,7 @@ describe("quoting selected chat text", () => {
     await click(button(popover(container)!, "Quote"));
     expect(popover(container)).toBeNull();
     expect(window.getSelection()!.toString()).toBe("");
-    expect(cards(container)).toEqual(["HelmCheck staging first"]);
+    expect(cards(container)).toEqual(["1HelmCheck staging first"]);
     expect(getQuoteDrafts(KEY)).toMatchObject([{ text: "Check staging first", author: "Helm", messageId: "msg_agent" }]);
     expect(document.activeElement).toBe(input(container));
   });
@@ -197,7 +197,7 @@ describe("quotes in the composer", () => {
     addQuoteDraft(KEY, { text: "first", author: "Helm" });
     addQuoteDraft(KEY, { text: "second" });
     const one = await dom.mount(pane());
-    expect(cards(one.container)).toEqual(["Helmfirst", "second"]);
+    expect(cards(one.container)).toEqual(["1Helmfirst", "2second"]);
     await one.unmount();
     expect(JSON.parse(sessionStorage.getItem(QUOTE_STORAGE_PREFIX + KEY)!)).toMatchObject([{ text: "first" }, { text: "second" }]);
 
@@ -206,7 +206,7 @@ describe("quotes in the composer", () => {
     await other.unmount();
     const two = await dom.mount(pane());
     await click(button(two.container, "Remove quote"));
-    expect(cards(two.container)).toEqual(["second"]);
+    expect(cards(two.container)).toEqual(["1second"]);
     await click(button(two.container, "Remove quote"));
     expect(cards(two.container)).toEqual([]);
     expect(sessionStorage.getItem(QUOTE_STORAGE_PREFIX + KEY)).toBeNull();
@@ -238,7 +238,7 @@ describe("quotes in the composer", () => {
     const { container } = await dom.mount(pane());
     await type(input(container), "hello");
     await press(input(container), "Enter");
-    expect(cards(container)).toEqual(["keep me"]);
+    expect(cards(container)).toEqual(["1keep me"]);
     expect(input(container).value).toBe("hello");
 
     let finish = () => {};
@@ -247,7 +247,7 @@ describe("quotes in the composer", () => {
     await act(async () => { addQuoteDraft(KEY, { text: "late" }); });
     await act(async () => finish());
     expect(sent()).toEqual(["> keep me\n\nhello", "> keep me\n\nhello"]);
-    expect(cards(container)).toEqual(["late"]);
+    expect(cards(container)).toEqual(["1late"]);
   });
 
   test("follow the text to the thread when a chat's first message fails", async () => {
@@ -262,7 +262,7 @@ describe("quotes in the composer", () => {
     await type(input(view.container), "hello");
     await press(input(view.container), "Enter");
     expect(getDraft(KEY)).toBe("hello");
-    expect(cards(view.container)).toEqual(["quoted"]);
+    expect(cards(view.container)).toEqual(["1quoted"]);
     expect(getQuoteDrafts(composerDraftKey(undefined, "new")!)).toEqual([]);
   });
 

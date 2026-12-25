@@ -5,21 +5,59 @@ import { useShallow } from "zustand/react/shallow";
 import { useHelmStore } from "../store/useHelmStore";
 import { ActiveRunBar } from "./ActiveRunBar";
 import { ThreadMessages, useThreadRead } from "./ThreadMessages";
+import { cx, Dot } from "./ui";
 
 /** Show automatic handoffs only at the conversation that started them. */
-export function BackgroundWork({ parent }: { parent?: ThreadId }) {
+export function BackgroundWork({ parent, docked = false }: { parent?: ThreadId; docked?: boolean }) {
   const [expanded, setExpanded] = useState<ThreadId>();
   useThreadRead(expanded);
   const { threads, projects, runs, openThread } = useHelmStore(useShallow((s) => ({
     threads: s.threads, projects: s.projects, runs: s.runs, openThread: s.openThread,
   })));
-  const children = threads.filter(t => parent && t.parentThreadId === parent && t.handoff)
-    .sort((a,b) => b.updatedAt.localeCompare(a.updatedAt));
+  const children = threads.filter((t) => parent && t.parentThreadId === parent && t.handoff)
+    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   if (!children.length) return null;
+
+  if (docked) {
+    return <section aria-label="Background work" data-background-work="docked"
+      className="flex max-h-[38vh] w-full shrink-0 flex-col overflow-y-auto border-b border-line bg-field/40">
+      {children.map((t) => {
+        const project = projects.find((p) => p.id === t.handoff?.projectId);
+        const active = runs.find((r) => r.threadId === t.id && !isTerminalRunStatus(r.status));
+        const waiting = Boolean(active && active.status.startsWith("waiting"));
+        const status = !active ? "View work" : waiting ? "Needs you" : "Working";
+        const liveSummary = active?.summary?.trim();
+        const isOpen = expanded === t.id;
+        return <div key={t.id} className="border-t border-line first:border-t-0">
+          <div className="flex min-h-8 items-center gap-2 px-3 py-1.5">
+            <button type="button" className="flex min-w-0 flex-1 items-center gap-2 text-left text-xs"
+              aria-expanded={isOpen}
+              onClick={() => setExpanded(isOpen ? undefined : t.id)}>
+              <ChevronDown size={13} className={cx("shrink-0 text-fg-3 transition-transform duration-150", !isOpen && "-rotate-90")} />
+              <Dot tone={!active ? "ok" : waiting ? "warn" : "info"} pulse={Boolean(active && !waiting)} />
+              <span className="max-w-[45%] shrink-0 truncate font-medium text-fg">{project ? `${project.name} · ` : ""}{t.title}</span>
+              {liveSummary && <span className="min-w-0 flex-1 truncate text-fg-3" title={liveSummary}>{liveSummary}</span>}
+              <span className={cx("ml-auto shrink-0 text-2xs font-medium", !active ? "text-fg-3" : waiting ? "text-warn" : "text-info")}>{status}</span>
+            </button>
+            <button type="button" title="Open background chat" aria-label="Open background chat"
+              className="inline-flex h-6 shrink-0 items-center gap-1 rounded-md border border-line bg-surface/90 px-2 text-2xs font-medium text-fg-2 transition-colors hover:bg-hover hover:text-fg"
+              onClick={() => openThread(t.id)}>
+              Open <ArrowUpRight size={11} />
+            </button>
+          </div>
+          {isOpen && <div className="flex h-[26vh] min-h-32 flex-col border-t border-line bg-surface/80">
+            <ThreadMessages threadId={t.id} showMinimap={false} />
+            <ActiveRunBar threadId={t.id} docked />
+          </div>}
+        </div>;
+      })}
+    </section>;
+  }
+
   return <section aria-label="Background work" className="mx-auto max-h-[38vh] w-full max-w-[740px] shrink-0 overflow-y-auto rounded-xl border border-line bg-surface">
-    {children.map(t => {
-      const project = projects.find(p => p.id === t.handoff?.projectId);
-      const active = runs.find(r => r.threadId === t.id && !isTerminalRunStatus(r.status));
+    {children.map((t) => {
+      const project = projects.find((p) => p.id === t.handoff?.projectId);
+      const active = runs.find((r) => r.threadId === t.id && !isTerminalRunStatus(r.status));
       const status = !active ? "View work" : active.status.startsWith("waiting") ? "Needs you" : "Working";
       return <div key={t.id}>
         <div className="flex items-center gap-2 px-3 py-1.5">
@@ -32,7 +70,7 @@ export function BackgroundWork({ parent }: { parent?: ThreadId }) {
           <button className="icon-btn" title="Open background chat" aria-label="Open background chat" onClick={() => openThread(t.id)}><ArrowUpRight size={14} /></button>
         </div>
         {expanded === t.id && <div className="flex h-[26vh] min-h-32 flex-col">
-          <ThreadMessages threadId={t.id} />
+          <ThreadMessages threadId={t.id} showMinimap={false} />
           <ActiveRunBar threadId={t.id} />
         </div>}
       </div>;

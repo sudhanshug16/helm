@@ -4,11 +4,12 @@ import { AlertTriangle, AppWindow, ArrowDown, Check, ChevronDown, ChevronRight, 
 import { isTerminalRunStatus, type AgentRun, type ThreadId, type ThreadMessage, type ToolCall, toolInputLine } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { parseMessageTabContext, urlHost, type MessageTabRef } from "../lib/browser";
-import { dateTime, formatTokenCount, latestRun, runTokenUsage, shortTime } from "../lib/presentation";
+import { dateTime, formatTokenCount, isMac, latestRun, runTokenUsage, shortTime } from "../lib/presentation";
 import { parsePointContext } from "../lib/point-context";
 import { parseTalkToAgentContext, type ParsedTalkContext } from "../lib/talk-context";
 import { errorText, markThreadRead, toolDetailsKey, useHelmStore, type HelmState, type StreamingMessage } from "../store/useHelmStore";
 import { MessageAttachments } from "./Attachments";
+import { MINIMAP_MIN_TURNS, TimelineMinimap } from "./TimelineMinimap";
 import { cx, Markdown, openInHelm, Pill, RoleAvatar, Spinner, useAction, useCopy, type Tone } from "./ui";
 
 export function useThreadRead(id?: ThreadId) {
@@ -133,18 +134,65 @@ function useWholeCall(call: ToolCall, source: ToolCallSource | undefined, open: 
   return { whole: missing ? undefined : loaded ?? call, error, retry: () => setAttempt((value) => value + 1) };
 }
 
-export function ToolCallRow({ call, source, defaultOpen = false, live = false }: { call: ToolCall; source?: ToolCallSource; defaultOpen?: boolean; live?: boolean }) {
+/** Maximum visible collapsed tool steps in a live worklog before earlier steps fold behind a toggle. */
+export const LIVE_TOOL_STEP_WINDOW = 6;
+
+export interface CollapsedToolStep {
+  call: ToolCall;
+  count: number;
+}
+
+function toolStepSignature(call: ToolCall): string {
+  return `${call.tool}\0${call.inputLine ?? toolInputLine(call.input) ?? ""}`;
+}
+
+/**
+ * Collapse consecutive settled (`succeeded`) identical calls (same tool name and input preview)
+ * into `{ call: lastCall, count }`. Running, pending, blocked, and failed calls are never collapsed.
+ */
+export function collapseConsecutiveTools(calls: readonly ToolCall[]): CollapsedToolStep[] {
+  const out: CollapsedToolStep[] = [];
+  for (const call of calls) {
+    const prev = out.at(-1);
+    if (
+      call.status === "succeeded" &&
+      prev &&
+      prev.call.status === "succeeded" &&
+      toolStepSignature(prev.call) === toolStepSignature(call)
+    ) {
+      prev.call = call;
+      prev.count += 1;
+    } else {
+      out.push({ call, count: 1 });
+    }
+  }
+  return out;
+}
+
+/** Whether a tool group contains only settled routine (`succeeded`) calls. */
+export function isRoutineToolGroup(calls: readonly ToolCall[]): boolean {
+  return calls.length > 0 && calls.every((call) => call.status === "succeeded");
+}
+
+export function ToolCallRow({ call, source, defaultOpen = false, live = false, count = 1 }: {
+  call: ToolCall; source?: ToolCallSource; defaultOpen?: boolean; live?: boolean; count?: number;
+}) {
   const [open, setOpen] = useState(defaultOpen);
   const { whole, error: loadError, retry } = useWholeCall(call, source, open);
   const online = useHelmStore((state) => state.streamOnline);
   useResized(open, open && !!whole, loadError);
   const preview = call.inputLine ?? toolInputLine(call.input);
+  const activeRunning = live && call.status === "running";
   return <div className="flex min-w-0 max-w-full flex-col" data-tool-call={call.status} {...(live && { "data-live-tool-call": call.id })}>
     <button type="button" onClick={() => setOpen((value) => !value)} aria-expanded={open}
       title={call.error ?? `${call.tool} · ${call.status}`}
-      className="group/tool flex h-7 min-w-0 max-w-full items-center gap-2 rounded-md px-2 text-left text-xs transition-colors hover:bg-hover">
+      className={cx(
+        "group/tool flex h-7 min-w-0 max-w-full items-center gap-2 rounded-md px-2 text-left text-xs transition-colors",
+        activeRunning ? "border border-info/20 bg-info-soft/50 hover:bg-info-soft/70" : "hover:bg-hover",
+      )}>
       <ToolStatusMark status={call.status} />
       <span className="shrink-0 font-mono text-[11.5px] text-fg-2 group-hover/tool:text-fg">{call.tool}</span>
+      {count > 1 && <span data-tool-repeat={count} className="shrink-0 rounded bg-hover px-1 font-mono text-[10px] font-medium text-fg-3 tnum">×{count}</span>}
       <span className="min-w-0 flex-1 truncate font-mono text-2xs text-fg-3">{preview}</span>
       {live && <ToolElapsed call={call} />}
       {call.status !== "succeeded" && <Pill tone={toolStatusTone[call.status]} className="h-[18px] px-1.5">{toolStatusLabel[call.status]}</Pill>}
@@ -485,13 +533,24 @@ export function ThinkingIndicator() {
 }
 
 /**
- * Tool activity of a reply that is still streaming: every call visible as it happens on a quiet rail
- * (no disclosure to open). Clicking a row opens its Input / Output / Error inspector mid-run.
+ * Tool activity of a reply that is still streaming: capped auto-open live worklog on a crisp rail
+ * with consecutive identical settled steps deduplicated (`×N`). Clicking a row opens its Input /
+ * Output / Error inspector mid-run.
  */
 export function LiveToolFeed({ calls }: { calls: readonly ToolCall[] }) {
+  const [showAll, setShowAll] = useState(false);
+  const collapsed = useMemo(() => collapseConsecutiveTools(calls), [calls]);
+  useResized(showAll);
   if (!calls.length) return null;
-  return <div data-live-tool-feed={calls.length} className="my-1.5 ml-1 flex min-w-0 max-w-full flex-col gap-px border-l border-line pl-2.5 animate-fade-in first:mt-0 last:mb-0">
-    {calls.map((call) => <ToolCallRow key={call.id} call={call} live />)}
+  const hidden = Math.max(0, collapsed.length - LIVE_TOOL_STEP_WINDOW);
+  const visible = hidden > 0 && !showAll ? collapsed.slice(-LIVE_TOOL_STEP_WINDOW) : collapsed;
+  return <div data-live-tool-feed={calls.length} className="my-1.5 ml-1 flex min-w-0 max-w-full flex-col gap-0.5 border-l-2 border-line-2 pl-2.5 animate-fade-in first:mt-0 last:mb-0">
+    {hidden > 0 && <button type="button" data-worklog-earlier aria-expanded={showAll}
+      onClick={() => setShowAll((value) => !value)}
+      className="inline-flex h-6 items-center gap-1.5 self-start rounded-md px-2 text-2xs font-medium text-fg-3 transition-colors hover:bg-hover hover:text-fg-2">
+      {showAll ? "Show fewer steps" : `+${hidden} earlier ${hidden === 1 ? "step" : "steps"}`}
+    </button>}
+    {visible.map(({ call, count }) => <ToolCallRow key={call.id} call={call} count={count} live />)}
   </div>;
 }
 
@@ -671,11 +730,14 @@ export function extractTranscriptSelection(container: HTMLElement): TranscriptSe
 
 export type QuoteHandler = (quote: { text: string; author?: string; messageId?: string }) => void;
 
-const QUOTE_BUTTON = { width: 78, height: 30, gap: 8, margin: 6 };
+const QUOTE_BUTTON = { width: 78, wideWidth: 98, height: 30, gap: 8, margin: 6 };
 
 /** Floats a "Quote" button over text selected in the transcript (`scroller`), positioned within its parent. */
-function QuotePopover({ scroller, onQuote }: { scroller: RefObject<HTMLDivElement | null>; onQuote: QuoteHandler }) {
+function QuotePopover({ scroller, onQuote, stagedQuoteCount = 0 }: {
+  scroller: RefObject<HTMLDivElement | null>; onQuote: QuoteHandler; stagedQuoteCount?: number;
+}) {
   const [shown, setShown] = useState<TranscriptSelection & { left: number; top: number }>();
+  const buttonWidth = stagedQuoteCount > 0 ? QUOTE_BUTTON.wideWidth : QUOTE_BUTTON.width;
   useEffect(() => {
     const node = scroller.current;
     if (!node) return;
@@ -685,13 +747,13 @@ function QuotePopover({ scroller, onQuote }: { scroller: RefObject<HTMLDivElemen
       const selection = extractTranscriptSelection(node);
       if (!selection) return hide();
       const { rect } = selection;
-      const { width, height, gap, margin } = QUOTE_BUTTON;
+      const { height, gap, margin } = QUOTE_BUTTON;
       const area = node.getBoundingClientRect();
       const clamp = (value: number, min: number, max: number) => Math.max(min, Math.min(value, max));
       const above = rect.top - area.top - height - gap;
       setShown({
         ...selection,
-        left: clamp(rect.left + rect.width / 2 - area.left, width / 2 + margin, area.width - width / 2 - margin),
+        left: clamp(rect.left + rect.width / 2 - area.left, buttonWidth / 2 + margin, area.width - buttonWidth / 2 - margin),
         top: clamp(above >= margin ? above : rect.bottom - area.top + gap, margin, area.height - height - margin),
       });
     };
@@ -715,32 +777,59 @@ function QuotePopover({ scroller, onQuote }: { scroller: RefObject<HTMLDivElemen
       document.removeEventListener("selectionchange", selectionchange);
       window.removeEventListener("resize", hide);
     };
-  }, [scroller]);
-  const open = !!shown;
+  }, [scroller, buttonWidth]);
+
+  const quoteSelection = useCallback(() => {
+    if (!shown) return;
+    const picked = shown;
+    setShown(undefined);
+    // Before `onQuote` focuses the composer: clearing the selection afterwards would take its caret away.
+    window.getSelection()?.removeAllRanges();
+    onQuote({ text: picked.text, ...(picked.author && { author: picked.author }), ...(picked.messageId && { messageId: picked.messageId }) });
+  }, [shown, onQuote]);
+
   useEffect(() => {
-    if (!open) return;
-    // Escape closes only this, not the task sheet around it.
-    const escape = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
-      event.preventDefault();
-      event.stopPropagation();
-      setShown(undefined);
-    };
-    window.addEventListener("keydown", escape, true);
-    return () => window.removeEventListener("keydown", escape, true);
-  }, [open]);
-  if (!shown) return null;
-  return <div data-quote-popover className="absolute z-20 -translate-x-1/2 animate-pop-in" style={{ left: shown.left, top: shown.top }}>
-    <button type="button" title="Quote in your message" onMouseDown={(e) => e.preventDefault()}
-      onClick={() => {
+    if (!shown) return;
+    // Escape closes only this, not the task sheet around it; ⌘⇧Q / Ctrl+Shift+Q quotes immediately.
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
         setShown(undefined);
-        // Before `onQuote` focuses the composer: clearing the selection afterwards would take its caret away.
-        window.getSelection()?.removeAllRanges();
-        onQuote({ text: shown.text, ...(shown.author && { author: shown.author }), ...(shown.messageId && { messageId: shown.messageId }) });
-      }}
+        return;
+      }
+      const mod = isMac ? event.metaKey && !event.ctrlKey : event.ctrlKey && !event.metaKey;
+      if (mod && event.shiftKey && !event.altKey && (event.key.toLowerCase() === "q" || event.code === "KeyQ")) {
+        event.preventDefault();
+        event.stopPropagation();
+        quoteSelection();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [shown, quoteSelection]);
+  if (!shown) return null;
+  const label = stagedQuoteCount > 0 ? `Quote [${stagedQuoteCount + 1}]` : "Quote";
+  return <div data-quote-popover className="absolute z-20 -translate-x-1/2 animate-pop-in" style={{ left: shown.left, top: shown.top }}>
+    <button type="button" aria-label={stagedQuoteCount > 0 ? "Quote" : undefined}
+      title={isMac ? "Quote in your message (⌘⇧Q)" : "Quote in your message (Ctrl+Shift+Q)"}
+      onMouseDown={(e) => e.preventDefault()}
+      onClick={quoteSelection}
       className="flex h-[30px] items-center gap-1.5 rounded-full border border-line-2 bg-raised px-3 text-xs font-medium text-fg-2 shadow-pop transition-colors hover:bg-hover hover:text-fg">
-      <Quote size={12} className="text-info" /> Quote</button>
+      <Quote size={12} className="text-info" /> {label}</button>
   </div>;
+}
+
+function isRoutineEventMessage(message: ThreadMessage): boolean {
+  if (isHandoffResult(message)) {
+    const { tone } = parseHandoffResult(message.content);
+    return tone === "ok" || tone === "quiet";
+  }
+  if (isT3CodeEvent(message)) {
+    const { tone } = parseT3CodeEvent(message.content);
+    return tone === "ok" || tone === "quiet";
+  }
+  return false;
 }
 
 /**
@@ -748,7 +837,10 @@ function QuotePopover({ scroller, onQuote }: { scroller: RefObject<HTMLDivElemen
  * through {@link ChatPane}. Owner bubbles on the right, agent prose full-width (never in bubbles),
  * compact tool groups, a tight centered column that reads the same at drawer and full-page widths.
  */
-export function ThreadMessages({ threadId, onFork, focusMessageId, emptyState, docked = false, onQuote }: {
+export function ThreadMessages({
+  threadId, onFork, focusMessageId, emptyState, docked = false, onQuote,
+  stagedQuoteCount = 0, hideRoutineTools = false, showMinimap = true,
+}: {
   threadId?: ThreadId; focusMessageId?: ThreadMessage["id"]; onFork?: (message: ThreadMessage) => Promise<unknown>;
   /** Replaces the default welcome when the thread has no messages yet. */
   emptyState?: ReactNode;
@@ -756,6 +848,12 @@ export function ThreadMessages({ threadId, onFork, focusMessageId, emptyState, d
   docked?: boolean;
   /** Quote selected message text in a reply; without it, selecting text offers nothing. */
   onQuote?: QuoteHandler;
+  /** Number of quotes currently staged in the composer (`Quote [N+1]` when > 0). */
+  stagedQuoteCount?: number;
+  /** Hide routine completed tool groups and settled routine T3/handoff rows. */
+  hideRoutineTools?: boolean;
+  /** Render the right-edge timeline minimap when the thread has at least 4 conversational turns. */
+  showMinimap?: boolean;
 }) {
   const view = useHelmStore(useShallow(selectThreadView(threadId)));
   const streamed = useHelmStore(selectStreamSignal(threadId));
@@ -775,6 +873,18 @@ export function ThreadMessages({ threadId, onFork, focusMessageId, emptyState, d
   }, [focusMessageId, messagesForThread]);
   const items = useMemo(() => [...(messagesForThread ?? [])].sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id)), [messagesForThread]);
   const timelineItems = useMemo(() => groupTranscriptItems(items), [items]);
+  const visibleTimelineItems = useMemo(() => {
+    if (!hideRoutineTools) return timelineItems;
+    return timelineItems.filter((entry) => {
+      if (entry.kind === "tools") return !isRoutineToolGroup(entry.calls);
+      if (isT3CodeEvent(entry.message) || isHandoffResult(entry.message)) return !isRoutineEventMessage(entry.message);
+      return true;
+    });
+  }, [timelineItems, hideRoutineTools]);
+  const minimapMessages = useMemo(
+    () => items.filter((m) => !isT3CodeEvent(m) && !isHandoffResult(m) && (m.content.trim() || m.attachments.length > 0)),
+    [items],
+  );
   // Each run's token readout sits on its last message; the tooltip counts the run's tool calls.
   const runUsage = useMemo(() => {
     const byRun = new Map<string, { last?: string; tools: number }>();
@@ -821,7 +931,7 @@ export function ThreadMessages({ threadId, onFork, focusMessageId, emptyState, d
   let lastAuthor: string | undefined;
   const authorKey = (message: ThreadMessage) => `${message.authorType}:${message.authorId}`;
   const AGENT_TURN = "agent:*";
-  const rows = timelineItems.map((entry) => {
+  const rows = visibleTimelineItems.map((entry) => {
     if (entry.kind === "tools") {
       const opensTurn = !lastAuthor?.startsWith("agent:");
       if (opensTurn) lastAuthor = AGENT_TURN;
@@ -853,7 +963,8 @@ export function ThreadMessages({ threadId, onFork, focusMessageId, emptyState, d
   return <div className="relative flex min-h-0 flex-1 flex-col" data-transcript="chat">
     <div ref={timeline} data-thread-transcript className={cx("min-h-0 flex-1 overflow-y-auto", docked && "fade-top")}
       onScroll={() => measure(false)}><TranscriptResized value={measure}>{list}</TranscriptResized></div>
-    {onQuote && <QuotePopover scroller={timeline} onQuote={onQuote} />}
+    {showMinimap && minimapMessages.length >= MINIMAP_MIN_TURNS && <TimelineMinimap messages={minimapMessages} scroller={timeline} activeId={focusMessageId} />}
+    {onQuote && <QuotePopover scroller={timeline} onQuote={onQuote} stagedQuoteCount={stagedQuoteCount} />}
     {!atBottom && <button type="button" onClick={jumpToLatest} aria-label="Jump to latest message"
       className="absolute bottom-3 left-1/2 z-10 flex h-8 -translate-x-1/2 items-center gap-1.5 rounded-full border border-line-2 bg-raised/80 pr-3.5 pl-3 text-xs font-medium text-fg-2 shadow-pop backdrop-blur-md transition-colors animate-rise-in hover:text-fg">
       <ArrowDown size={13} /> Jump to latest</button>}

@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
-import { Activity, Archive, ArchiveRestore, ArrowUpRight, Bell, Boxes, Check, CheckCheck, ChevronDown, ChevronUp, GitBranch, GitPullRequest, Link2, ListChecks, ListTodo, MessageSquare, PanelRightClose, PanelRightOpen, Plus, Search, Sparkles, SquareKanban, X } from "lucide-react";
+import { Activity, Archive, ArchiveRestore, ArrowUpRight, Bell, Boxes, Check, CheckCheck, ChevronDown, ChevronUp, GitBranch, GitPullRequest, Link2, ListChecks, ListFilter, ListTodo, MessageSquare, PanelRightClose, PanelRightOpen, Plus, Search, Sparkles, SquareKanban, X } from "lucide-react";
 import { isPRReadyToShip, isTerminalRunStatus, type Attachment, type ThreadSearchHit, type AgentRole, type Task, type Thread, type ThreadBulkAction, type ThreadId, type ThreadMessage, type MessageDelivery, type MessageId } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { CopyDebugLinkButton } from "../components/CopyDebugLinkButton";
 import { AgentForm } from "../components/AgentForm";
 import { ChatPane } from "../components/ChatPane";
+import { countLiveSessionItems, LiveSessionRail } from "../components/LiveSessionRail";
+import { ReadOnlyComposerBar } from "../components/ReadOnlyComposerBar";
 import { TaskDetailDrawer, TaskTopPanel } from "../components/TaskDetailDrawer";
 import { StatusIcon } from "../components/TaskGlyphs";
 import { TaskLinkPicker } from "../components/TaskLinkPicker";
@@ -34,6 +36,25 @@ type HelmCall = ReturnType<typeof useHelmStore.getState>["call"];
 
 /** Width of the right-hand Chats rail. */
 export const CHAT_RAIL_WIDTH = 304;
+
+export type ChatActivityFilter = "all" | "clean";
+export type RailMode = "chats" | "session";
+
+export const ACTIVITY_FILTER_KEY = "helm.chat.activityFilter";
+
+export function readActivityFilter(): ChatActivityFilter {
+  try {
+    return localStorage.getItem(ACTIVITY_FILTER_KEY) === "clean" ? "clean" : "all";
+  } catch {
+    return "all";
+  }
+}
+
+export function saveActivityFilter(value: ChatActivityFilter): void {
+  try {
+    localStorage.setItem(ACTIVITY_FILTER_KEY, value);
+  } catch { /* storage may be disabled */ }
+}
 
 /**
  * Chat pane height from which a linked task starts expanded at the top of the chat: room for the
@@ -125,7 +146,7 @@ export const agentStarterPrompts: readonly StarterPrompt[] = [
   { label: "What can you help me with?", icon: Sparkles },
 ];
 
-function ChatCanvas({ role, thread, draft = false, showSide, toggleSide, onFork, onForkThread, onUnarchive, isMain, onNewChat, onStarted, onStartDraft, linkedTask, taskExpanded = false, onToggleTask, onOpenTaskSheet, onOpenTaskBoard }: {
+function ChatCanvas({ role, thread, draft = false, showSide, toggleSide, onFork, onForkThread, onUnarchive, isMain, onNewChat, onStarted, onStartDraft, linkedTask, taskExpanded = false, onToggleTask, onOpenTaskSheet, onOpenTaskBoard, activityFilter, onToggleActivityFilter }: {
   role?: AgentRole; thread?: Thread; showSide: boolean; toggleSide: () => void; onFork: (message: ThreadMessage) => Promise<unknown>;
   /** The open thread's task (`undefined` while it loads); the dropdown shows whenever `thread.taskId` is set. */
   linkedTask?: Task;
@@ -145,11 +166,12 @@ function ChatCanvas({ role, thread, draft = false, showSide, toggleSide, onFork,
   draft?: boolean;
   /** Send the draft's first message (`content` as typed, `message` with any attached tab context). */
   onStartDraft?: (content: string, message: string, attachments: Attachment[] | undefined, messageId: MessageId) => Promise<unknown>;
+  activityFilter: ChatActivityFilter;
+  onToggleActivityFilter: () => void;
 }) {
   const { call, callSystem, messageId } = useHelmStore(useShallow((state) => ({
     call: state.call, callSystem: state.callSystem, messageId: state.messageId,
   })));
-  const forking = useAction();
   const [seed, setSeed] = useState<ComposerSeed>();
   const firstMessage = useHelmStore(s => thread && earliestOwnerMessage(s.messages[thread.id]));
   // Helm's own run only: the Composer steers it. T3 Code work keeps going on its own.
@@ -189,11 +211,18 @@ function ChatCanvas({ role, thread, draft = false, showSide, toggleSide, onFork,
       {t3Watch && <T3StatusPill watch={t3Watch} attrs={{ "data-chat-t3-status": t3WatchPhase(t3Watch) }}
         label={t3WatchPhase(t3Watch) === "running" ? "T3 running" : undefined} />}
       {thread?.status === "archived" && <Pill>Archived</Pill>}
-      {thread?.status === "archived" && <button type="button" className="btn h-7 px-2 text-xs" disabled={forking.busy}
-        title="Continue in a new side chat branched from this one" onClick={() => void forking.run(() => onForkThread(thread))}><GitBranch size={12} /> Fork to new chat</button>}
-      {thread?.status === "archived" && <button type="button" data-unarchive-thread className="btn h-7 px-2 text-xs" disabled={forking.busy}
-        title="Restore this chat to your recent chats" onClick={() => void forking.run(() => onUnarchive(thread))}><ArchiveRestore size={12} /> Unarchive</button>}
       <div className="ml-1 flex shrink-0 items-center gap-0.5">
+        <button type="button" data-activity-filter={activityFilter} aria-pressed={activityFilter === "clean"}
+          title={activityFilter === "clean"
+            ? "Activity: Clean (routine completed tool calls hidden) — click to show all"
+            : "Activity: All (showing every tool call) — click to hide routine tool calls"}
+          onClick={onToggleActivityFilter}
+          className={cx("btn btn-ghost h-7 gap-1 px-2 text-xs",
+            activityFilter === "clean" ? "bg-info-soft text-info hover:bg-info-soft hover:text-info" : "text-fg-2")}>
+          <ListFilter size={12} />
+          <span>Activity</span>
+          <span className="text-2xs opacity-75">{activityFilter === "clean" ? "Clean" : "All"}</span>
+        </button>
         {thread?.kind === "side_chat" && !thread.taskId && !archived && <TaskLinkPicker threadId={thread.id} label="Link task"
           className="btn btn-ghost h-7 gap-1 px-2 text-xs text-fg-2"><Link2 size={12} /> Link task</TaskLinkPicker>}
         {thread && <CopyDebugLinkButton target={{ kind: "thread", threadId: thread.id }} />}
@@ -208,6 +237,10 @@ function ChatCanvas({ role, thread, draft = false, showSide, toggleSide, onFork,
     {role ? <ChatPane threadId={thread?.id} taskId={thread?.taskId} role={role} running={running} archived={archived}
       autoFocus seed={seed} onFork={thread ? onFork : undefined} focusMessageId={messageId} emptyState={welcome}
       docked={Boolean(taskId && onToggleTask && taskExpanded)}
+      hideRoutineTools={activityFilter === "clean"}
+      centeredWelcome={draft}
+      readOnlyBar={archived && thread ? <ReadOnlyComposerBar kind="archived" forkLabel="Fork to new chat"
+        onFork={() => onForkThread(thread)} onUnarchive={() => onUnarchive(thread)} /> : undefined}
       placeholder={archived ? "This thread is archived" : "Message Helm…"}
       composerKey={thread?.id ?? (draft ? "draft" : role.id)}
       composerDataAttrs={thread ? undefined : { "data-start-chat": draft ? undefined : "", "data-draft-chat": draft ? "" : undefined }}
@@ -314,6 +347,13 @@ export function AgentsView() {
     draft: state.chatDraft, startNewChat: state.startNewChat,
   })));
   const [showSide, setShowSide] = useState(true);
+  const [railMode, setRailMode] = useState<RailMode>("chats");
+  const [activityFilter, setActivityFilter] = useState<ChatActivityFilter>(readActivityFilter);
+  const toggleActivityFilter = () => setActivityFilter((prev) => {
+    const next: ChatActivityFilter = prev === "clean" ? "all" : "clean";
+    saveActivityFilter(next);
+    return next;
+  });
   /**
    * The owner's expand / collapse of a chat's linked task panel. It only applies to the chat it was
    * made in: switching chats falls back to the height-aware default.
@@ -347,7 +387,7 @@ export function AgentsView() {
     return () => window.removeEventListener("keydown", onKey);
   }, [selecting]);
   // `openChatList` (e.g. the sidebar's `+N more unread`) reopens the Chats rail.
-  useEffect(() => { if (chatListNonce) setShowSide(true); }, [chatListNonce]);
+  useEffect(() => { if (chatListNonce) { setShowSide(true); setRailMode("chats"); } }, [chatListNonce]);
   useEffect(() => {
     setMatches(undefined);
     if (!query || !showSide) return;
@@ -532,6 +572,7 @@ export function AgentsView() {
   };
   const selectedUnread = selectedThreads.some(t => t.unreadCount > 0);
   const archivable = selectedThreads.filter(t => t.kind !== "role_main" && t.status !== "archived").map(t => t.id);
+  const liveSessionCount = countLiveSessionItems({ threads, runs, t3Watches });
 
   // `relative`: "Open full sheet" docks the task sheet inside Chat, never over the sidebar.
   return <div className="relative flex min-h-0 flex-1 flex-col">
@@ -548,58 +589,75 @@ export function AgentsView() {
         onOpenTaskBoard={linkedTaskId ? () => openTask(linkedTaskId) : undefined}
         onFork={fork} onForkThread={(source) => createSide(`Branch · ${source.title || role?.name || "Side chat"}`, source)} onUnarchive={unarchive}
         draft={draft} onStartDraft={startDraft}
+        activityFilter={activityFilter} onToggleActivityFilter={toggleActivityFilter}
         onNewChat={startNewChat} onStarted={(id) => openThread(id)} />
       {showSide && <aside className="flex w-[304px] shrink-0 flex-col border-l border-line bg-rail animate-fade-in">
-        <header data-drag-region className="flex h-[52px] shrink-0 items-center gap-2 border-b border-line pr-[calc(1rem+var(--wc-pad,0px))] pl-4">
-          <h2 className="text-sm font-semibold">Chats</h2>
+        <header data-drag-region className="flex h-[52px] shrink-0 items-center gap-2 border-b border-line pr-[calc(0.75rem+var(--wc-pad,0px))] pl-3">
+          <div data-rail-mode-tabs className="flex shrink-0 items-center">
+            <Segmented label="Right rail" size="sm" value={railMode} onChange={setRailMode} options={[
+              { value: "chats", label: "Chats" },
+              {
+                value: "session",
+                label: <span className="inline-flex items-center gap-1.5">
+                  {liveSessionCount > 0 && <span data-session-live-dot aria-hidden className="size-1.5 rounded-full bg-ok animate-pulse-dot" />}
+                  Session
+                </span>,
+                ...(liveSessionCount > 0 && { count: liveSessionCount, title: `Session (${liveSessionCount} live)` }),
+              },
+            ]} />
+          </div>
           <button className="btn btn-ghost ml-auto h-7 px-2 text-xs" title="New chat" aria-label="New chat" data-new-chat disabled={!role} onClick={startNewChat}><Plus size={14} /> New chat</button>
         </header>
-        <div className="flex shrink-0 flex-col gap-2 px-2.5 pt-3 pb-1">
-          <div className="relative">
-            <Search size={14} className="pointer-events-none absolute left-2.5 top-2 text-fg-3" />
-            <input aria-label="Search chats and messages" className="field h-[30px] w-full px-8 text-xs" placeholder="Search chats and messages" maxLength={200}
-              value={search} onChange={e => setSearch(e.target.value)} onKeyDown={e => {
-                if (e.key === "Escape" && search) { e.stopPropagation(); setSearch(""); }
-                if (e.key === "Enter" && results[0] && !selecting) select(results[0]);
-              }} />
-            {search && <button className="icon-btn absolute right-1 top-1 size-[22px]" aria-label="Clear search" onClick={() => setSearch("")}><X size={12} /></button>}
+        {railMode === "session" ? (
+          <LiveSessionRail threadId={current?.id} />
+        ) : <>
+          <div className="flex shrink-0 flex-col gap-2 px-2.5 pt-3 pb-1">
+            <div className="relative">
+              <Search size={14} className="pointer-events-none absolute left-2.5 top-2 text-fg-3" />
+              <input aria-label="Search chats and messages" className="field h-[30px] w-full px-8 text-xs" placeholder="Search chats and messages" maxLength={200}
+                value={search} onChange={e => setSearch(e.target.value)} onKeyDown={e => {
+                  if (e.key === "Escape" && search) { e.stopPropagation(); setSearch(""); }
+                  if (e.key === "Enter" && results[0] && !selecting) select(results[0]);
+                }} />
+              {search && <button className="icon-btn absolute right-1 top-1 size-[22px]" aria-label="Clear search" onClick={() => setSearch("")}><X size={12} /></button>}
+            </div>
+            {main && (() => {
+              const waiting = threadWaiting(pending, main);
+              const blocked = isWaiting(waiting);
+              return <button onClick={() => select(main)} data-waiting={blocked || undefined} className={cx("flex items-center gap-2 rounded-lg border px-3 py-2 text-left text-[13px] font-medium",
+                blocked ? "border-warn/50" : "border-transparent",
+                current?.id === main.id ? "bg-active text-fg" : cx("text-fg-2 hover:bg-hover", blocked && "bg-warn/5"))}><RoleAvatar slug={role?.slug} size="sm" />Main thread
+                <span className="ml-auto flex items-center gap-1.5">
+                  <WaitingPill waiting={waiting} label="Secret" className="h-4 px-1.5 text-2xs" />
+                  {main.unreadCount > 0 && <span className="size-1.5 rounded-full bg-info" />}
+                </span></button>;
+            })()}
+            <Segmented label="Chat filter" size="sm" value={filter} onChange={setFilter} options={[
+              { value: "active", label: "Recent" },
+              { value: "unread", label: "Unread", ...(unreadTotal > 0 && { count: unreadTotal, title: `${unreadTotal} unread ${unreadTotal === 1 ? "chat" : "chats"}` }) },
+              { value: "archived", label: "Archived", ...(archivedTotal > 0 && { count: archivedTotal, title: `${archivedTotal} archived ${archivedTotal === 1 ? "chat" : "chats"}` }) },
+            ]} />
+            <ChatListToolbar selecting={selecting} total={order.length} selectedCount={selected.ids.size} unread={markAllIds.length}
+              busy={bulk.busy} running={running} onSelect={() => setSelecting(true)} onDone={exitSelection}
+              onSelectAll={(all) => setSelection(all ? selectAllChats(order) : emptyChatSelection)} onMarkAllRead={() => runBulk(markAllIds, "mark_read")} />
           </div>
-          {main && (() => {
-            const waiting = threadWaiting(pending, main);
-            const blocked = isWaiting(waiting);
-            return <button onClick={() => select(main)} data-waiting={blocked || undefined} className={cx("flex items-center gap-2 rounded-lg border px-3 py-2 text-left text-[13px] font-medium",
-              blocked ? "border-warn/50" : "border-transparent",
-              current?.id === main.id ? "bg-active text-fg" : cx("text-fg-2 hover:bg-hover", blocked && "bg-warn/5"))}><RoleAvatar slug={role?.slug} size="sm" />Main thread
-              <span className="ml-auto flex items-center gap-1.5">
-                <WaitingPill waiting={waiting} label="Secret" className="h-4 px-1.5 text-2xs" />
-                {main.unreadCount > 0 && <span className="size-1.5 rounded-full bg-info" />}
-              </span></button>;
-          })()}
-          <Segmented label="Chat filter" size="sm" value={filter} onChange={setFilter} options={[
-            { value: "active", label: "Recent" },
-            { value: "unread", label: "Unread", ...(unreadTotal > 0 && { count: unreadTotal, title: `${unreadTotal} unread ${unreadTotal === 1 ? "chat" : "chats"}` }) },
-            { value: "archived", label: "Archived", ...(archivedTotal > 0 && { count: archivedTotal, title: `${archivedTotal} archived ${archivedTotal === 1 ? "chat" : "chats"}` }) },
-          ]} />
-          <ChatListToolbar selecting={selecting} total={order.length} selectedCount={selected.ids.size} unread={markAllIds.length}
-            busy={bulk.busy} running={running} onSelect={() => setSelecting(true)} onDone={exitSelection}
-            onSelectAll={(all) => setSelection(all ? selectAllChats(order) : emptyChatSelection)} onMarkAllRead={() => runBulk(markAllIds, "mark_read")} />
-        </div>
-        <div ref={list} className="min-h-0 flex-1 overflow-y-auto px-2 pb-3">
-          {query && matches?.failed && <p className="px-2 text-xs text-warn">Message search unavailable. Showing title matches.</p>}
-          {["Needs you", "Today", "Yesterday", "Previous 7 days", "Older"].map(name => {
-            const rows = groups.get(name);
-            return rows && <section key={name}>
-              <h3 className="px-2.5 pt-3 pb-1 text-2xs font-medium text-fg-3">{name}</h3>
-              {rows.map(sideItem)}
-            </section>;
-          })}
-          {results.length > limit && <button className="btn btn-ghost mt-2 w-full text-xs" onClick={() => setLimit(limit + 60)}>Show more chats</button>}
-          {!results.length && <p role="status" className="px-3 py-6 text-center text-xs text-fg-3">
-            {query ? matches?.query === query ? "No matches in this view" : "Searching…" : filter === "unread" ? "You’re all caught up" : filter === "archived" ? "No archived chats" : "Your new chats will appear here"}
-          </p>}
-        </div>
-        {selected.ids.size > 0 && <ChatMassActionBar filter={filter} count={selected.ids.size} canMarkRead={selectedUnread} canArchive={archivable.length > 0}
-          busy={bulk.busy} running={running} onAction={(kind) => runBulk(kind === "archive" ? archivable : [...selected.ids], kind)} />}
+          <div ref={list} className="min-h-0 flex-1 overflow-y-auto px-2 pb-3">
+            {query && matches?.failed && <p className="px-2 text-xs text-warn">Message search unavailable. Showing title matches.</p>}
+            {["Needs you", "Today", "Yesterday", "Previous 7 days", "Older"].map(name => {
+              const rows = groups.get(name);
+              return rows && <section key={name}>
+                <h3 className="px-2.5 pt-3 pb-1 text-2xs font-medium text-fg-3">{name}</h3>
+                {rows.map(sideItem)}
+              </section>;
+            })}
+            {results.length > limit && <button className="btn btn-ghost mt-2 w-full text-xs" onClick={() => setLimit(limit + 60)}>Show more chats</button>}
+            {!results.length && <p role="status" className="px-3 py-6 text-center text-xs text-fg-3">
+              {query ? matches?.query === query ? "No matches in this view" : "Searching…" : filter === "unread" ? "You’re all caught up" : filter === "archived" ? "No archived chats" : "Your new chats will appear here"}
+            </p>}
+          </div>
+          {selected.ids.size > 0 && <ChatMassActionBar filter={filter} count={selected.ids.size} canMarkRead={selectedUnread} canArchive={archivable.length > 0}
+            busy={bulk.busy} running={running} onAction={(kind) => runBulk(kind === "archive" ? archivable : [...selected.ids], kind)} />}
+        </>}
       </aside>}
     </div>}
     {sheetOpen && linkedTaskId && <TaskDetailDrawer key={linkedTaskId} id={linkedTaskId} initial={linkedTask} onClose={() => setSheetFor(undefined)}

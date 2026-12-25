@@ -8,6 +8,8 @@ export interface ComposerQuote {
   /** Who wrote it, as the transcript names them (`You`, `Helm`). */
   author?: string;
   messageId?: string;
+  /** Optional user note/annotation attached to this specific quote. */
+  comment?: string;
 }
 
 export const QUOTE_STORAGE_PREFIX = "helm.quotes.";
@@ -32,7 +34,17 @@ function storage(): Storage | undefined {
 function parse(raw: string | null): ComposerQuote[] {
   try {
     const items: unknown = JSON.parse(raw ?? "[]");
-    return Array.isArray(items) ? items.filter((item) => typeof item?.id === "string" && typeof item.text === "string") : [];
+    if (!Array.isArray(items)) return [];
+    const valid: ComposerQuote[] = [];
+    for (const item of items) {
+      if (!item || typeof item !== "object" || typeof item.id !== "string" || typeof item.text !== "string") continue;
+      const quote: ComposerQuote = { id: item.id, text: item.text };
+      if (typeof item.author === "string") quote.author = item.author;
+      if (typeof item.messageId === "string") quote.messageId = item.messageId;
+      if (typeof item.comment === "string" && item.comment.trim()) quote.comment = item.comment.trim();
+      valid.push(quote);
+    }
+    return valid;
   } catch {
     return [];
   }
@@ -75,8 +87,35 @@ export function getQuoteDrafts(key: string): readonly ComposerQuote[] {
 
 export function addQuoteDraft(key: string, quote: Omit<ComposerQuote, "id">): void {
   if (!quote.text.trim()) return;
+  const trimmedComment = quote.comment?.trim();
+  const next: ComposerQuote = {
+    id: `quote_${Date.now().toString(36)}_${++nextId}`,
+    text: quote.text,
+    ...(quote.author !== undefined && { author: quote.author }),
+    ...(quote.messageId !== undefined && { messageId: quote.messageId }),
+    ...(trimmedComment ? { comment: trimmedComment } : {}),
+  };
   // The time keeps ids apart from ones restored after a reload.
-  setItems(key, [...getQuoteDrafts(key), { ...quote, id: `quote_${Date.now().toString(36)}_${++nextId}` }]);
+  setItems(key, [...getQuoteDrafts(key), next]);
+}
+
+export function updateQuoteComment(key: string, id: string, comment: string): void {
+  const items = getQuoteDrafts(key);
+  const index = items.findIndex((item) => item.id === id);
+  if (index === -1) return;
+  const trimmed = comment.trim();
+  const current = items[index]!;
+  if ((current.comment ?? "") === trimmed) return;
+  const updated: ComposerQuote = {
+    id: current.id,
+    text: current.text,
+    ...(current.author !== undefined && { author: current.author }),
+    ...(current.messageId !== undefined && { messageId: current.messageId }),
+    ...(trimmed ? { comment: trimmed } : {}),
+  };
+  const next = [...items];
+  next[index] = updated;
+  setItems(key, next);
 }
 
 export const removeQuoteDraft = (key: string, id: string): void => clearQuoteDrafts(key, [id]);
@@ -124,7 +163,39 @@ function blockquote(text: string): string {
     .split("\n").map((line) => (line ? `> ${line}` : ">")).join("\n");
 }
 
-/** The message to send: each quote as a blockquote, then what was typed. */
-export function formatQuotesForMessage(items: readonly Pick<ComposerQuote, "text">[], body: string): string {
-  return [...items.filter((item) => item.text.trim()).map((item) => blockquote(item.text)), body.trim()].filter(Boolean).join("\n\n");
+function hasBodyCitationRef(body: string, count: number): boolean {
+  if (!body || count <= 0) return false;
+  for (let i = 1; i <= count; i++) {
+    if (new RegExp(`\\[${i}\\](?!\\()`).test(body)) return true;
+  }
+  return false;
+}
+
+/**
+ * The message to send: each quote as a blockquote, then what was typed.
+ * Plain quotes without comments or `[i]` references emit plain blockquotes (`> q1\n\n> q2\n\nbody`).
+ * When any quote has a comment or `body` cites `[1]`, `[2]`, …, each quote stays clearly bound to its note/index.
+ */
+export function formatQuotesForMessage(items: readonly Pick<ComposerQuote, "text" | "comment">[], body: string): string {
+  const valid = items.filter((item) => item.text.trim());
+  const trimmedBody = body.trim();
+  if (!valid.length) return trimmedBody;
+
+  const hasComment = valid.some((item) => !!item.comment?.trim());
+  const hasRef = hasBodyCitationRef(trimmedBody, valid.length);
+  if (!hasComment && !hasRef) {
+    return [...valid.map((item) => blockquote(item.text)), trimmedBody].filter(Boolean).join("\n\n");
+  }
+
+  const numbered = hasRef || valid.length > 1;
+  const blocks = valid.map((item, idx) => {
+    const quoted = blockquote(item.text);
+    const note = item.comment?.replace(/\r\n?/g, "\n").trim();
+    const parts: string[] = [];
+    if (numbered) parts.push(`[${idx + 1}]`);
+    parts.push(quoted);
+    if (note) parts.push(`Note: ${note}`);
+    return parts.join("\n");
+  });
+  return [...blocks, trimmedBody].filter(Boolean).join("\n\n");
 }

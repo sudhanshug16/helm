@@ -148,6 +148,26 @@
 @keyframes caret-blink { 0%, 45% { opacity: 1; } 55%, 100% { opacity: 0; } }
 /* Studio: the row a viewer came Back to briefly highlights. */
 @keyframes studio-flash { 0%, 30% { background: var(--c-info-soft); } 100% { background: transparent; } }
+/* Centered welcome dock: calibrated cyan/titanium breathing ring on the empty-chat composer. */
+@keyframes helm-welcome-halo {
+  0%, 100% {
+    box-shadow: 0 0 0 1px color-mix(in srgb, var(--c-info) 24%, transparent), 0 0 22px -6px color-mix(in srgb, var(--c-info) 20%, transparent), var(--shadow-composer);
+  }
+  50% {
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--c-info) 18%, transparent), 0 0 32px -4px color-mix(in srgb, var(--c-info) 30%, transparent), var(--shadow-composer);
+  }
+}
+/* Smooth highlight flash when jumping to a cited source message. */
+@keyframes jump-highlight {
+  0%, 30% {
+    background-color: var(--c-info-soft);
+    box-shadow: 0 0 0 2px color-mix(in srgb, var(--c-info) 45%, transparent);
+  }
+  100% {
+    background-color: transparent;
+    box-shadow: 0 0 0 2px transparent;
+  }
+}
 @media (prefers-reduced-motion: reduce) {
   .animate-pulse-dot, .animate-shimmer, .animate-indeterminate, .animate-rise-in { animation: none; }
 }
@@ -324,9 +344,31 @@
     background-clip: text;
     animation: text-shimmer 1.8s linear infinite;
   }
+  .composer-welcome-halo {
+    border-color: color-mix(in srgb, var(--c-info) 30%, var(--c-line-2));
+    animation: helm-welcome-halo 3.6s ease-in-out infinite;
+  }
+  .composer-welcome-halo:focus-within {
+    animation: none;
+    border-color: color-mix(in srgb, var(--c-info) 50%, var(--c-line-2));
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--c-info) 18%, transparent), var(--shadow-composer);
+  }
+  .jump-highlight {
+    border-radius: 10px;
+    animation: jump-highlight 1.6s ease-out both;
+  }
   @media (prefers-reduced-motion: reduce) {
     .text-shimmer { animation: none; color: var(--c-fg-3); background: none; }
     .streaming-caret > .markdown > :last-child::after, .streaming-caret > .markdown > :is(ul, ol) > li:last-child::after { animation: none; }
+    .composer-welcome-halo {
+      animation: none;
+      box-shadow: 0 0 0 1px color-mix(in srgb, var(--c-info) 24%, transparent), var(--shadow-composer);
+    }
+    .jump-highlight {
+      animation: none;
+      background-color: var(--c-info-soft);
+      box-shadow: 0 0 0 2px color-mix(in srgb, var(--c-info) 45%, transparent);
+    }
   }
 }
 

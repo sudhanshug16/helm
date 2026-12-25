@@ -1,18 +1,20 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Globe, Link2, X } from "lucide-react";
-import type { AgentRole, Attachment, MessageDelivery, MessageId, PodBrowserTab, TaskId, ThreadId, ThreadMessage, WebApp } from "@helm/protocol";
+import type { AgentRole, AgentRun, Attachment, MessageDelivery, MessageId, PodBrowserTab, TaskId, ThreadId, ThreadMessage, WebApp } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { movePendingAttachments, useBlockStrayFileDrops, useFileDrop, type UploadFile } from "../lib/attachments";
-import { addQuoteDraft, moveQuoteDrafts } from "../lib/composer-quotes";
+import { addQuoteDraft, moveQuoteDrafts, useQuoteDrafts } from "../lib/composer-quotes";
 import { chatPaneForTyping, clickFocusesComposer } from "../lib/chat-focus";
 import { formatMessageWithTabContext, sortTabs, tabContextLabel, urlHost } from "../lib/browser";
 import { clearSendId, moveDraft, sendIdFor } from "../lib/drafts";
+import { runTokenUsage } from "../lib/presentation";
 import { useHelmStore } from "../store/useHelmStore";
-import { ActiveRunBar } from "./ActiveRunBar";
+import { ActiveRunBar, selectActiveT3Watches, selectLiveRun } from "./ActiveRunBar";
 import { DropOverlay } from "./Attachments";
 import { BackgroundWork } from "./BackgroundWork";
 import { useDismiss } from "./BrowserTabMenu";
 import { ModelSwitcher } from "./ModelSwitcher";
+import { selectThreadSecretRequests } from "./SecretRequestCard";
 import { ThreadMessages } from "./ThreadMessages";
 import { Composer, cx, type ComposerSeed } from "./ui";
 
@@ -90,6 +92,26 @@ export type ChatPaneSendOptions = {
 
 const uploadFile: UploadFile = (file, signal) => useHelmStore.getState().uploadAttachment(file, signal);
 
+const JUMP_FLASH_CLASSES = ["jump-highlight", "ring-2", "ring-info/50", "bg-info-soft"] as const;
+const JUMP_FLASH_MS = 1600;
+
+/** Latest run (finished or running) on `threadId` that carries non-zero token counts. */
+export function latestTokenRun(runs: readonly AgentRun[], threadId?: ThreadId): AgentRun | undefined {
+  if (!threadId) return undefined;
+  let best: AgentRun | undefined;
+  let bestTime = "";
+  for (const run of runs) {
+    if (run.threadId !== threadId) continue;
+    if (runTokenUsage(run).total <= 0) continue;
+    const time = run.startedAt ?? run.finishedAt ?? "";
+    if (!best || time > bestTime || (time === bestTime && run.id > best.id)) {
+      best = run;
+      bestTime = time;
+    }
+  }
+  return best;
+}
+
 /**
  * Helm's one chat body, shared by every chat surface (⌘J Ask Helm, Chat and its pop-out, the Board task
  * sheet): the unified {@link ThreadMessages} transcript (or an empty state before a thread exists), then
@@ -99,6 +121,7 @@ const uploadFile: UploadFile = (file, signal) => useHelmStore.getState().uploadA
 export function ChatPane({
   threadId, taskId, role, running = false, archived = false, placeholder = "Message Helm…", autoFocus = false, seed, emptyState,
   onFork, focusMessageId, docked = false, autoAttachTabId, transcriptKey, body, send, composerKey, composerDataAttrs,
+  hideRoutineTools, showMinimap, readOnlyBar, centeredWelcome = false,
 }: {
   threadId?: ThreadId;
   taskId?: TaskId;
@@ -127,8 +150,26 @@ export function ChatPane({
   /** Remounts the composer — and resets the attached tab — when the conversation changes. Also keys its draft until there is a thread. */
   composerKey?: string;
   composerDataAttrs?: Record<string, string | undefined>;
+  /** Hide routine completed tool-call groups in the transcript while keeping active, failed, and waiting items visible. */
+  hideRoutineTools?: boolean;
+  /** Whether to show the right-edge timeline minimap on long threads. */
+  showMinimap?: boolean;
+  /** Replaces the interactive composer (e.g. for archived threads) while keeping live run status visible when present. */
+  readOnlyBar?: ReactNode;
+  /** Center `emptyState` and the real Composer (with a subtle breathing halo) together in the canvas when `!threadId`. */
+  centeredWelcome?: boolean;
 }) {
   const { hasTabs } = useHelmStore(useShallow((state) => ({ hasTabs: state.browserTabs.length > 0 })));
+  const tokenRun = useHelmStore((state) => latestTokenRun(state.runs, threadId));
+  const contextUsage = useMemo(() => tokenRun ? runTokenUsage(tokenRun) : undefined, [tokenRun]);
+  const hasDockedBanner = useHelmStore((state) => Boolean(
+    threadId && !readOnlyBar && (
+      state.threads.some((t) => t.parentThreadId === threadId && t.handoff)
+      || Boolean(selectLiveRun(threadId)(state))
+      || selectThreadSecretRequests(threadId, taskId)(state).length > 0
+      || selectActiveT3Watches(threadId)(state).length > 0
+    ),
+  ));
   const [choice, setChoice] = useState<TabContextChoice>(undefined);
   // An attached tab belongs to one conversation and one on-screen tab: a new one starts over.
   useEffect(() => { setChoice(undefined); }, [autoAttachTabId, composerKey]);
@@ -136,6 +177,7 @@ export function ChatPane({
   const empty = typeof emptyState === "function" ? emptyState({ attached }) : emptyState;
 
   const draftKey = composerDraftKey(threadId, composerKey);
+  const quotes = useQuoteDrafts(draftKey);
   const latest = useRef({ composerKey, draftKey });
   latest.current = { composerKey, draftKey };
 
@@ -162,15 +204,38 @@ export function ChatPane({
     }
   };
 
+  const readOnly = archived || Boolean(readOnlyBar);
   const attachFiles = useRef<((files: File[]) => void) | null>(null);
-  const drop = useFileDrop(archived ? undefined : (files) => attachFiles.current?.(files));
+  const drop = useFileDrop(readOnly ? undefined : (files) => attachFiles.current?.(files));
   useBlockStrayFileDrops();
 
   const pane = useRef<HTMLDivElement>(null);
   const composerInput = useRef<HTMLTextAreaElement>(null);
+  const flash = useRef<{ node: HTMLElement; timer: ReturnType<typeof setTimeout> } | undefined>(undefined);
+  const clearFlash = useCallback(() => {
+    if (!flash.current) return;
+    clearTimeout(flash.current.timer);
+    flash.current.node.classList.remove(...JUMP_FLASH_CLASSES);
+    flash.current = undefined;
+  }, []);
+  useEffect(() => clearFlash, [clearFlash]);
+
+  const jumpToMessage = useCallback((messageId: string) => {
+    const node = document.getElementById(messageId);
+    if (!node || (pane.current && !pane.current.contains(node))) return;
+    node.scrollIntoView?.({ behavior: "smooth", block: "center" });
+    clearFlash();
+    node.classList.add(...JUMP_FLASH_CLASSES);
+    const timer = setTimeout(() => {
+      node.classList.remove(...JUMP_FLASH_CLASSES);
+      if (flash.current?.node === node) flash.current = undefined;
+    }, JUMP_FLASH_MS);
+    flash.current = { node, timer };
+  }, [clearFlash]);
+
   const focusComposer = () => {
     const input = composerInput.current;
-    if (archived || !input || input.disabled || document.activeElement === input) return;
+    if (readOnly || !input || input.disabled || document.activeElement === input) return;
     input.focus({ preventScroll: true });
     input.setSelectionRange(input.value.length, input.value.length);
   };
@@ -182,25 +247,55 @@ export function ChatPane({
     };
     window.addEventListener("keydown", keydown);
     return () => window.removeEventListener("keydown", keydown);
-  }, [archived]);
+  }, [readOnly]);
 
-  return <div ref={pane} data-chat-pane data-chat-readonly={archived || undefined} className="relative flex min-h-0 min-w-0 flex-1 flex-col" {...drop.handlers}
+  const isCenteredWelcome = Boolean(centeredWelcome && !threadId && !body);
+  const bannerStack = threadId && !readOnlyBar && hasDockedBanner
+    ? <>
+      <BackgroundWork parent={threadId} docked />
+      <ActiveRunBar threadId={threadId} taskId={taskId} docked />
+    </>
+    : undefined;
+
+  const composerSlot = readOnlyBar
+    ? <>
+      {threadId && <BackgroundWork parent={threadId} />}
+      {threadId && <ActiveRunBar threadId={threadId} taskId={taskId} />}
+      {readOnlyBar}
+    </>
+    : <Composer key={composerKey} draftKey={draftKey} autoFocus={autoFocus} seed={seed} running={running} disabled={archived}
+      placeholder={placeholder}
+      hint={hasTabs ? <TabContextChip choice={choice} onChange={setChoice} fallbackTabId={autoAttachTabId} /> : undefined}
+      actions={role && <ModelSwitcher role={role} compact disabled={archived} />}
+      bannerStack={bannerStack}
+      contextUsage={contextUsage}
+      onJumpToMessage={jumpToMessage}
+      welcomeHalo={isCenteredWelcome}
+      inputRef={composerInput} uploadFile={uploadFile} attachRef={attachFiles} send={deliver} />;
+
+  return <div ref={pane} data-chat-pane data-chat-readonly={readOnly || undefined} className="relative flex min-h-0 min-w-0 flex-1 flex-col" {...drop.handlers}
     onClick={(event) => { if (clickFocusesComposer(event)) focusComposer(); }}>
-    {body ?? (threadId
-      ? <ThreadMessages key={transcriptKey ?? threadId} threadId={threadId} onFork={onFork} focusMessageId={focusMessageId} emptyState={empty} docked={docked}
-        onQuote={archived || !draftKey ? undefined : (quote) => { addQuoteDraft(draftKey, quote); focusComposer(); }} />
-      : <div className="grid min-h-0 flex-1 place-items-center overflow-y-auto">{empty}</div>)}
-    <div {...composerDataAttrs} data-chat-pane-footer className="shrink-0 px-3 pb-3 sm:px-4">
-      <div className="mx-auto flex w-full max-w-[740px] flex-col">
-        {threadId && <BackgroundWork parent={threadId} />}
-        {threadId && <ActiveRunBar threadId={threadId} taskId={taskId} />}
-        <Composer key={composerKey} draftKey={draftKey} autoFocus={autoFocus} seed={seed} running={running} disabled={archived}
-          placeholder={placeholder}
-          hint={hasTabs ? <TabContextChip choice={choice} onChange={setChoice} fallbackTabId={autoAttachTabId} /> : undefined}
-          actions={role && <ModelSwitcher role={role} compact disabled={archived} />}
-          inputRef={composerInput} uploadFile={uploadFile} attachRef={attachFiles} send={deliver} />
+    {isCenteredWelcome ? (
+      <div data-centered-welcome className="flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto px-3 pt-4 pb-10 sm:px-4">
+        <div className="flex w-full max-w-[740px] flex-col items-center">
+          {empty}
+          <div {...composerDataAttrs} data-chat-pane-footer className="-mt-4 w-full shrink-0">
+            {composerSlot}
+          </div>
+        </div>
       </div>
-    </div>
+    ) : <>
+      {body ?? (threadId
+        ? <ThreadMessages key={transcriptKey ?? threadId} threadId={threadId} onFork={onFork} focusMessageId={focusMessageId} emptyState={empty} docked={docked}
+          stagedQuoteCount={quotes.items.length} hideRoutineTools={hideRoutineTools} showMinimap={showMinimap}
+          onQuote={readOnly || !draftKey ? undefined : (quote) => { addQuoteDraft(draftKey, quote); focusComposer(); }} />
+        : <div className="grid min-h-0 flex-1 place-items-center overflow-y-auto">{empty}</div>)}
+      <div {...composerDataAttrs} data-chat-pane-footer className="shrink-0 px-3 pb-3 sm:px-4">
+        <div className="mx-auto flex w-full max-w-[740px] flex-col">
+          {composerSlot}
+        </div>
+      </div>
+    </>}
     {drop.dragging && <DropOverlay />}
   </div>;
 }
