@@ -32,6 +32,7 @@ import {
 } from "../lib/popout";
 import type { DesktopWebNotification, WebAppBadge } from "../lib/web-app-routing";
 import { waitingThreadFor } from "../lib/attention";
+import { DeltaBuffer } from "../lib/delta-buffer";
 import { CHAT_SEARCH_DRAFT, clearDraft } from "../lib/drafts";
 import { applyThreadBulk, bulkActionApplies, type ChatListFilter } from "../lib/chat-list";
 import { draftTaskFromPrompt } from "../lib/presentation";
@@ -911,7 +912,12 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
   };
   let syncRefresh: ReturnType<typeof setTimeout> | undefined;
   const seenUpdateCommands = new Set<string>();
+  const deltas = new DeltaBuffer((events) =>
+    set((state) => events.reduce<HelmStore>((next, event) => ({ ...next, ...applyEvent(next, event) }), state)));
   const accept = (event: HelmStreamEvent) => {
+    // The first text of a reply shows at once; the rest is merged into a few updates a second.
+    if (event.type === "message.delta" && get().streaming[event.messageId]) return deltas.push(event);
+    deltas.flush();
     const before = event.type === "mesh.sync.progress" ? get().syncProgress[event.progress.peerUrl] : undefined;
     set((state) => applyEvent(state, event));
     // Ops applied by a backfill do not stream as task/thread events: reload once a sync that moved data lands.
@@ -1683,6 +1689,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       epoch++;
       clearTimeout(probeTimer);
       connection?.abort();
+      deltas.clear();
       client?.close();
       client = undefined;
       retryProbe = undefined;
