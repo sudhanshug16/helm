@@ -30,6 +30,8 @@ export interface ExtensionRegistryFile {
 }
 
 const MAX_HISTORY = 2000;
+/** Visits, titles and favicons change in bursts; the whole history file is rewritten at most this often. */
+const HISTORY_WRITE_DELAY_MS = 2_000;
 const MAX_DOWNLOADS = 100;
 const MAX_SESSION_TABS = 40;
 
@@ -42,19 +44,33 @@ function readJson<T>(filePath: string, fallback: T): T {
   }
 }
 
-function writeJson(filePath: string, value: unknown): void {
+/** Returns whether the text reached the disk. */
+function writeText(filePath: string, text: string): boolean {
   try {
     const tmp = `${filePath}.tmp`;
-    writeFileSync(tmp, `${JSON.stringify(value, null, 2)}\n`, "utf8");
+    writeFileSync(tmp, text, "utf8");
     renameSync(tmp, filePath);
+    return true;
   } catch {
-    try { writeFileSync(filePath, `${JSON.stringify(value, null, 2)}\n`, "utf8"); } catch { /* ignore */ }
+    try {
+      writeFileSync(filePath, text, "utf8");
+      return true;
+    } catch {
+      return false;
+    }
   }
+}
+
+function writeJson(filePath: string, value: unknown): void {
+  writeText(filePath, `${JSON.stringify(value, null, 2)}\n`);
 }
 
 export class BrowserStorage {
   private readonly bookmarksPath: string;
   private readonly historyPath: string;
+  private historyTimer?: ReturnType<typeof setTimeout>;
+  /** Session file content this process last wrote; most tab events leave it unchanged. */
+  private savedSession?: string;
   private readonly downloadsPath: string;
   private readonly sessionPath: string;
   private readonly prefsPath: string;
@@ -174,7 +190,7 @@ export class BrowserStorage {
       });
       if (this.history.length > MAX_HISTORY) this.history.length = MAX_HISTORY;
     }
-    writeJson(this.historyPath, this.history);
+    this.scheduleHistoryWrite();
   }
 
   updateVisitMeta(url: string, meta: { title?: string; favIconUrl?: string }): void {
@@ -190,7 +206,7 @@ export class BrowserStorage {
       entry.favIconUrl = meta.favIconUrl;
       changed = true;
     }
-    if (changed) writeJson(this.historyPath, this.history);
+    if (changed) this.scheduleHistoryWrite();
   }
 
   listHistory(query?: string, limit = 200): BrowserHistoryEntry[] {
@@ -203,14 +219,29 @@ export class BrowserStorage {
 
   deleteHistory(url: string): BrowserHistoryEntry[] {
     this.history = this.history.filter((h) => h.url !== url);
-    writeJson(this.historyPath, this.history);
+    this.writeHistory();
     return this.listHistory();
   }
 
   clearHistory(): BrowserHistoryEntry[] {
     this.history = [];
-    writeJson(this.historyPath, this.history);
+    this.writeHistory();
     return [];
+  }
+
+  private scheduleHistoryWrite(): void {
+    this.historyTimer ??= setTimeout(() => this.writeHistory(), HISTORY_WRITE_DELAY_MS);
+  }
+
+  private writeHistory(): void {
+    clearTimeout(this.historyTimer);
+    this.historyTimer = undefined;
+    writeText(this.historyPath, `${JSON.stringify(this.history)}\n`);
+  }
+
+  /** Write any pending history now (window teardown and quit). */
+  flush(): void {
+    if (this.historyTimer) this.writeHistory();
   }
 
   /* ------------------------------ downloads ------------------------------- */
@@ -262,7 +293,9 @@ export class BrowserStorage {
         pinned: !!t.pinned,
         active: !!t.active,
       }));
-    writeJson(this.sessionPath, clean);
+    const text = `${JSON.stringify(clean, null, 2)}\n`;
+    if (text === this.savedSession) return;
+    if (writeText(this.sessionPath, text)) this.savedSession = text;
   }
 
   /* -------------------------------- prefs --------------------------------- */

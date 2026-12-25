@@ -115,6 +115,39 @@ describe("Basic browser features, storage & uBlock Origin extension support", ()
     expect(items.some((i) => i.kind === "history" && i.url === "https://news.example.net")).toBe(true);
   });
 
+  test("history bursts are written once, clearing is immediate, and an unchanged session is not rewritten", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "helm-browser-store-"));
+    const history = join(dir, "browser-history.json");
+    const session = join(dir, "browser-session.json");
+    try {
+      const store = new BrowserStorage(dir);
+      store.recordVisit({ url: "https://example.com", title: "One" });
+      for (let i = 0; i < 50; i++) store.updateVisitMeta("https://example.com", { title: `Title ${i}` });
+      expect(existsSync(history)).toBe(false);
+      await Bun.sleep(2_200);
+      expect(JSON.parse(readFileSync(history, "utf8"))).toMatchObject([{ url: "https://example.com", title: "Title 49" }]);
+
+      // Clearing must not wait, and must cancel the pending write that still holds the old entries.
+      store.recordVisit({ url: "https://private.example", title: "Private" });
+      store.clearHistory();
+      expect(JSON.parse(readFileSync(history, "utf8"))).toEqual([]);
+      store.recordVisit({ url: "https://private.example", title: "Private" });
+      store.deleteHistory("https://private.example");
+      store.flush();
+      expect(readFileSync(history, "utf8")).not.toContain("private");
+
+      const tabs = [{ url: "https://example.com", pinned: false, active: true }];
+      store.saveSession(tabs);
+      writeFileSync(session, "[]"); // a rewrite would replace this marker
+      store.saveSession(tabs);
+      expect(readFileSync(session, "utf8")).toBe("[]");
+      store.saveSession([{ ...tabs[0]!, pinned: true }]);
+      expect(store.readSession()).toMatchObject([{ url: "https://example.com", pinned: true }]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("BrowserStorage persists bookmarks, history, downloads, session tabs, prefs, and extensions across restarts", () => {
     const dir = mkdtempSync(join(tmpdir(), "helm-browser-store-"));
     try {
@@ -154,6 +187,10 @@ describe("Basic browser features, storage & uBlock Origin extension support", ()
       store1.setPrefs({ searchEngine: "kagi", showBookmarksBar: false });
       store1.setBundledExtensionEnabled(UBLOCK_BUNDLED_KEY, false);
       store1.upsertCustomExtension("/tmp/my-ext", true);
+
+      // History is written in the background; quitting flushes it.
+      expect(existsSync(join(dir, "browser-history.json"))).toBe(false);
+      store1.flush();
 
       // Reload fresh instance from disk
       const store2 = new BrowserStorage(dir);
