@@ -169,6 +169,10 @@ type WsData =
 type Env = { Variables: Record<string, never>; Bindings: { ip?: string; allowSecretWait?: () => void } };
 
 const HEARTBEAT_MS = 25_000;
+/** Automation run history older than this is pruned daily… */
+const AUTOMATION_RUN_RETENTION_MS = 30 * 24 * 60 * 60_000;
+/** …except each automation's newest runs, however old. */
+const AUTOMATION_RUNS_KEPT = 50;
 
 /**
  * helmd: one Bun process per pod serving the canonical RPC API, live event
@@ -244,6 +248,7 @@ export class HelmDaemon {
   private readonly ownsCore: boolean;
   private readonly unsubs: (() => void)[] = [];
   private heartbeatTimer?: ReturnType<typeof setInterval>;
+  private retentionTimer?: ReturnType<typeof setInterval>;
   private readonly startedAt = Date.now();
   private readonly streamId = crypto.randomUUID();
   private readonly env: Record<string, string | undefined>;
@@ -1151,6 +1156,8 @@ export class HelmDaemon {
       this.updates.start(Number.isFinite(interval) && interval >= 0 && interval <= 2_147_483_647 ? interval : 30 * 60_000, process.env.NODE_ENV !== "test");
       this.cron.start();
       this.automationCron.start();
+      this.pruneAutomationRuns();
+      this.retentionTimer = setInterval(() => this.pruneAutomationRuns(), 24 * 60 * 60_000);
       this.hubClient.start();
       void this.slack.startSocketMode().catch((e) => this.logger.warn("slack startup failed", { error: errorMessage(e) }));
     }
@@ -1160,6 +1167,16 @@ export class HelmDaemon {
       version: HELMD_VERSION, platform: process.platform, arch: process.arch, runtime: runtimeLabel(),
     });
     return this;
+  }
+
+  private pruneAutomationRuns(): void {
+    try {
+      const before = new Date(this.core.clock().getTime() - AUTOMATION_RUN_RETENTION_MS).toISOString();
+      const removed = this.core.automationRuns.pruneOld(before, AUTOMATION_RUNS_KEPT);
+      if (removed) this.logger.info("pruned old automation runs", { removed });
+    } catch (e) {
+      this.logger.warn("automation run pruning failed", { error: errorMessage(e) });
+    }
   }
 
   /** Out-of-the-box setup on a pod with no agents: the canonical Helm agent + catch-all rule (see `HelmCore.ensureDefaultMainAgent`). */
@@ -1179,6 +1196,7 @@ export class HelmDaemon {
   async stop(): Promise<void> {
     if (this.server) this.logger.info("helmd stopping", { area: "app", podId: this.core.podId, uptimeMs: Date.now() - this.startedAt });
     clearInterval(this.heartbeatTimer);
+    clearInterval(this.retentionTimer);
     clearTimeout(this.tailscaleWatchTimer);
     this.tailscaleWatchTimer = undefined;
     for (const u of this.unsubs.splice(0)) u();
