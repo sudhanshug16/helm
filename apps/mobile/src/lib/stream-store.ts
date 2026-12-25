@@ -1,6 +1,9 @@
 import { useMemo, useSyncExternalStore } from "react";
-import type { AgentRun, HelmStreamEvent, SecretRequest, TaskStatus, ToolCall } from "@helm/protocol";
+import {
+  REPLICATION_EVENT_LIMIT, type AgentRun, type HelmStreamEvent, type SecretRequest, type TaskStatus, type Thread, type ThreadStatus, type ToolCall,
+} from "@helm/protocol";
 import type { PodClient } from "./pod-client";
+import { THREAD_LIST_LIMIT, applyThread, countUnread, type ThreadList } from "./thread-list";
 
 /** The slice of `PodClient` the live store needs (keeps the store unit-testable with a fake pod). */
 export type StreamPod = Pick<PodClient, "onEvent" | "subscribe" | "getSnapshot" | "rpc" | "callSystem">;
@@ -31,6 +34,10 @@ export interface StreamSnapshot {
   /** Most recent run seen per thread (terminal or not), so the UI can offer Retry after a failure. */
   lastRunByThread: Record<string, AgentRun>;
   pendingSecrets: SecretRequest[];
+  /** The chat lists, kept current by thread events. They outlive a disconnect, so chats stay readable offline. */
+  threads: Partial<Record<ThreadStatus, ThreadList>>;
+  /** Why the last chat list download failed (a new object per failure). */
+  threadsError?: { message: string };
   badges: Badges;
   summaryAt?: number;
   summaryError?: string;
@@ -49,6 +56,10 @@ export const ACTIVE_RUN_STATUSES = ["queued", "running", "waiting_decision", "wa
 const TERMINAL = new Set<AgentRun["status"]>(["completed", "failed", "cancelled"]);
 export const isActiveRun = (run: Pick<AgentRun, "status">) => !TERMINAL.has(run.status);
 const SUMMARY_DEBOUNCE_MS = 300;
+/** A failed chat list download is tried again after this long. */
+const THREADS_RETRY_MS = 10_000;
+/** Bounds how long a change no event announced (a data import, or a gap in an older pod) can stay unseen. */
+const RESYNC_MS = 5 * 60_000;
 const emptyBadges: Badges = { pendingSecrets: 0, unreadThreads: 0, needsYouTasks: 0, activeRuns: 0 };
 
 const without = <T>(record: Record<string, T>, key: string): Record<string, T> => {
@@ -65,7 +76,16 @@ function withBadges(snapshot: StreamSnapshot, patch: Partial<Badges> = {}): Stre
     pendingSecrets: snapshot.pendingSecrets.length,
     activeRuns: Object.keys(snapshot.activeRunsByThread).length,
   };
-  return { ...snapshot, badges };
+  // Every screen reads the badges: keep the object when no count changed, so they do not re-render.
+  const same = (Object.keys(badges) as (keyof Badges)[]).every((key) => badges[key] === snapshot.badges[key]);
+  return same ? snapshot : { ...snapshot, badges };
+}
+
+/** One `threads.list` download. Events that arrive meanwhile are newer than its response. */
+interface ThreadsLoad {
+  promise?: Promise<void>;
+  /** A second request made meanwhile: what prompted it may be missing from this response. */
+  next?: Promise<void>;
 }
 
 export class HelmStreamStore {
@@ -75,10 +95,26 @@ export class HelmStreamStore {
   private timer?: ReturnType<typeof setTimeout>;
   private inFlight?: Promise<void>;
   private dirty = false;
+  private loads: Partial<Record<ThreadStatus, ThreadsLoad>> = {};
+  private threadsTimer?: ReturnType<typeof setTimeout>;
+  private threadsDueAt = 0;
+  /** Lists `threadsTimer` will download, unless a download starts sooner. */
+  private threadsDue = new Set<ThreadStatus>();
+  private archivedWatchers = 0;
+  /** Thread changes seen while a request is in flight, one array per request. */
+  private recorders = new Set<Thread[]>();
+  /** Changes that a thread event should follow, by thread or task id. */
+  private expected = new Map<string, ReturnType<typeof setTimeout>>();
+  private syncPhases = new Map<string, string>();
+  private resyncAt = 0;
   private podState: string;
   private podStreaming: boolean;
 
-  constructor(private readonly pod: StreamPod, private readonly debounceMs = SUMMARY_DEBOUNCE_MS) {
+  constructor(
+    private readonly pod: StreamPod,
+    private readonly debounceMs = SUMMARY_DEBOUNCE_MS,
+    private readonly retryMs = THREADS_RETRY_MS,
+  ) {
     const current = pod.getSnapshot();
     this.snapshot = this.empty(current.revision);
     this.podState = current.state;
@@ -94,7 +130,7 @@ export class HelmStreamStore {
   private empty(revision: number): StreamSnapshot {
     return {
       revision, streamingByThread: {}, activeRunsByThread: {}, lastRunByThread: {},
-      pendingSecrets: [], badges: emptyBadges,
+      pendingSecrets: [], threads: {}, badges: emptyBadges,
     };
   }
 
@@ -111,20 +147,34 @@ export class HelmStreamStore {
       this.pod.subscribe(() => this.onPodChange()),
     ];
     this.onPodChange();
-    if (this.pod.getSnapshot().state === "online") this.scheduleRefresh();
+    if (this.pod.getSnapshot().state === "online") this.scheduleFullRefresh();
   }
 
   stop() {
     for (const off of this.unsubscribe) off();
     this.unsubscribe = [];
-    clearTimeout(this.timer);
+    this.clearTimers();
   }
 
-  /** Clears all live state (pod switch or disconnect). */
-  reset() {
+  private clearTimers() {
     clearTimeout(this.timer);
+    clearTimeout(this.threadsTimer);
+    this.threadsTimer = undefined;
+    this.threadsDue.clear();
+    this.expected.forEach((timer) => clearTimeout(timer));
+    this.expected.clear();
+  }
+
+  /** Clears all live state (pod switch or disconnect). Only a pod switch drops the chat lists. */
+  reset() {
+    this.clearTimers();
     this.dirty = false;
-    this.set(this.empty(this.pod.getSnapshot().revision));
+    // A download from before the gap may hang until it times out: do not wait for it or use it.
+    this.loads = {};
+    const { revision } = this.pod.getSnapshot();
+    const switched = revision !== this.snapshot.revision;
+    if (switched) this.syncPhases.clear();
+    this.set({ ...this.empty(revision), ...(!switched && { threads: this.snapshot.threads }) });
   }
 
   private onPodChange() {
@@ -135,7 +185,7 @@ export class HelmStreamStore {
     this.podStreaming = pod.streaming;
     if (pod.revision !== this.snapshot.revision) {
       this.reset();
-      if (pod.state === "online") this.scheduleRefresh();
+      if (pod.state === "online") this.scheduleFullRefresh();
       return;
     }
     if (pod.state !== "online" && previousState === "online") {
@@ -143,13 +193,14 @@ export class HelmStreamStore {
       return;
     }
     // Recovered, or the live stream (re)connected: events may have been missed.
-    if (pod.state === "online" && (previousState !== "online" || (pod.streaming && !previousStreaming))) this.scheduleRefresh();
+    if (pod.state === "online" && (previousState !== "online" || (pod.streaming && !previousStreaming))) this.scheduleFullRefresh();
   }
 
   /** Applies one live stream event. Public so tests and optimistic UI can feed events directly. */
   handle(event: HelmStreamEvent) {
     const state = this.snapshot;
     const now = Date.now();
+    if (this.resyncAt && now >= this.resyncAt) this.scheduleFullRefresh();
     switch (event.type) {
       case "message.delta": {
         const entry = state.streamingByThread[event.threadId];
@@ -177,7 +228,8 @@ export class HelmStreamStore {
         if (entry && (message.id === entry.messageId || message.authorType === "agent")) {
           this.set({ ...state, streamingByThread: without(state.streamingByThread, message.threadId) });
         }
-        if (message.authorType !== "owner") this.scheduleRefresh();
+        // Older pods announce a message in a task's thread without the thread, whose unread count it raised.
+        this.expectThread(message.threadId, () => true);
         return;
       }
       case "run.started":
@@ -199,10 +251,31 @@ export class HelmStreamStore {
       }
       case "thread.created":
       case "thread.updated":
-      case "task.created":
-      case "task.updated":
+        clearTimeout(this.expected.get(event.thread.id));
+        this.expected.delete(event.thread.id);
+        this.applyThread(event.thread);
+        return;
+      case "task.updated": {
+        const { task, changed } = event;
+        // Landing a task archives its side chats, which not every path announces.
+        if (changed.includes("status") && (task.status === "shipped" || task.status === "archived")) {
+          this.expectThread(task.id, () => Boolean(this.snapshot.threads.archived
+            || this.snapshot.threads.active?.items.some((thread) => thread.taskId === task.id && thread.autoArchiveOnTaskLand)));
+        }
         this.scheduleRefresh();
         return;
+      }
+      case "task.created":
+        this.scheduleRefresh();
+        return;
+      case "mesh.sync.progress": {
+        const { peerUrl, phase, pulledOps, appliedOps } = event.progress;
+        const finished = phase === "idle" && this.syncPhases.get(peerUrl) !== "idle";
+        this.syncPhases.set(peerUrl, phase);
+        // A pod applies a big batch from another pod without task or thread events.
+        if (finished && appliedOps > 0 && pulledOps > REPLICATION_EVENT_LIMIT) this.scheduleFullRefresh();
+        return;
+      }
       default:
         return;
     }
@@ -228,15 +301,146 @@ export class HelmStreamStore {
     }));
   }
 
-  /** Debounced (≈300ms) summary refresh so event bursts do not spam RPCs. */
-  scheduleRefresh() {
-    if (this.pod.getSnapshot().state !== "online") return;
-    clearTimeout(this.timer);
-    this.timer = setTimeout(() => void this.refreshSummary(), this.debounceMs);
+  /**
+   * Downloads the chat lists unless a thread event arrives first, or `stale` finds nothing to correct.
+   * Waits well past the debounce: the event is usually the next frame, but a busy phone reads it late.
+   */
+  private expectThread(id: string, stale: () => boolean) {
+    if (this.expected.has(id)) return;
+    this.expected.set(id, setTimeout(() => {
+      this.expected.delete(id);
+      if (stale()) this.scheduleThreads();
+    }, this.debounceMs * 5));
   }
 
-  /** Hydrates pending secrets, active runs, unread threads and needs-you task counts. */
-  refreshSummary(): Promise<void> {
+  private setThreads(status: ThreadStatus, list: ThreadList) {
+    if (list === this.snapshot.threads[status]) return;
+    const next = { ...this.snapshot, threads: { ...this.snapshot.threads, [status]: list } };
+    this.set(withBadges(next, status === "active" ? { unreadThreads: countUnread(list) } : {}));
+  }
+
+  private applyThread(thread: Thread) {
+    this.recorders.forEach((recorder) => recorder.push(thread));
+    for (const status of ["active", "archived"] as const) {
+      const current = this.snapshot.threads[status];
+      if (!current) continue;
+      const { list, incomplete } = applyThread(current, status, thread);
+      this.setThreads(status, list);
+      if (incomplete) this.scheduleThreads();
+    }
+  }
+
+  private scheduleThreads(delayMs = this.debounceMs) {
+    this.threadsDue.add("active");
+    if (this.archivedWatchers) this.threadsDue.add("archived");
+    const dueAt = Date.now() + delayMs;
+    if (this.threadsTimer && this.threadsDueAt <= dueAt) return;
+    clearTimeout(this.threadsTimer);
+    this.threadsDueAt = dueAt;
+    this.threadsTimer = setTimeout(() => {
+      this.threadsTimer = undefined;
+      for (const status of [...this.threadsDue]) void this.refreshThreads(status);
+      this.threadsDue.clear();
+    }, delayMs);
+  }
+
+  /**
+   * Downloads a chat list. Needed only when events cannot keep it current: on connect, after a stream
+   * gap, when a thread leaves a full page, or when the owner pulls to refresh. Never rejects.
+   */
+  refreshThreads(status: ThreadStatus): Promise<void> {
+    const pod = this.pod.getSnapshot();
+    if (pod.state !== "online" || pod.revision !== this.snapshot.revision) return Promise.resolve();
+    const current = this.loads[status];
+    if (current) {
+      return current.next ??= current.promise!.then(() => this.loads[status]?.promise ?? this.refreshThreads(status));
+    }
+    this.threadsDue.delete(status);
+    const load: ThreadsLoad = {};
+    this.loads[status] = load;
+    return load.promise = this.fetchThreads(status, load);
+  }
+
+  private async fetchThreads(status: ThreadStatus, load: ThreadsLoad) {
+    const newer: Thread[] = [];
+    this.recorders.add(newer);
+    try {
+      const page = await this.pod.rpc("threads.list", { status, limit: THREAD_LIST_LIMIT });
+      if (this.loads[status] !== load) return;
+      let list: ThreadList = { items: page.items, more: page.nextCursor !== undefined };
+      let refetch = false;
+      for (const thread of newer) {
+        const result = applyThread(list, status, thread);
+        list = result.list;
+        refetch ||= result.incomplete;
+      }
+      if (this.snapshot.threadsError) this.set({ ...this.snapshot, threadsError: undefined });
+      this.setThreads(status, list);
+      if (refetch) this.scheduleThreads();
+    } catch (error) {
+      if (this.loads[status] !== load) return;
+      this.set({ ...this.snapshot, threadsError: { message: reason(error) } });
+      // Without the stream, reconnecting downloads the list anyway.
+      if (this.pod.getSnapshot().streaming) this.scheduleThreads(this.retryMs);
+    } finally {
+      this.recorders.delete(newer);
+      if (this.loads[status] === load) delete this.loads[status];
+    }
+  }
+
+  /** Loads the archived list and keeps it current until the returned function runs. */
+  watchArchived() {
+    this.archivedWatchers++;
+    void this.refreshThreads("archived");
+    return () => {
+      if (--this.archivedWatchers) return;
+      const { archived: _, ...threads } = this.snapshot.threads;
+      this.set({ ...this.snapshot, threads });
+    };
+  }
+
+  /** Runs a chat action, then shows its result unless an event already brought a newer state of that thread. */
+  async changeThreads(ids: Thread["id"][], action: () => Promise<unknown>, patch: Partial<Thread>) {
+    const { revision } = this.snapshot;
+    const newer: Thread[] = [];
+    this.recorders.add(newer);
+    try {
+      await action();
+    } finally {
+      this.recorders.delete(newer);
+    }
+    if (this.snapshot.revision !== revision) return;
+    const { active, archived } = this.snapshot.threads;
+    for (const thread of [...active?.items ?? [], ...archived?.items ?? []]) {
+      if (ids.includes(thread.id) && !newer.some((seen) => seen.id === thread.id)) this.applyThread({ ...thread, ...patch });
+    }
+  }
+
+  /**
+   * Debounced (≈300ms) refresh of the small summary lists, so event bursts do not spam RPCs. The chat
+   * lists follow thread events instead, so they are downloaded too only while there is no event stream.
+   */
+  scheduleRefresh() {
+    const pod = this.pod.getSnapshot();
+    if (pod.state !== "online") return;
+    if (!pod.streaming) this.scheduleThreads();
+    clearTimeout(this.timer);
+    this.timer = setTimeout(() => void this.refreshLists(), this.debounceMs);
+  }
+
+  /** Events may have been missed: refresh the summary and the chat lists. */
+  private scheduleFullRefresh() {
+    this.resyncAt = Date.now() + RESYNC_MS;
+    this.scheduleThreads();
+    this.scheduleRefresh();
+  }
+
+  /** Hydrates pending secrets, active runs, needs-you task counts and the chats behind the unread badge. */
+  async refreshSummary(): Promise<void> {
+    await Promise.all([this.refreshLists(), this.refreshThreads("active")]);
+  }
+
+  private refreshLists(): Promise<void> {
     clearTimeout(this.timer);
     if (this.inFlight) {
       this.dirty = true;
@@ -257,10 +461,9 @@ export class HelmStreamStore {
     const pod = this.pod.getSnapshot();
     if (pod.state !== "online") return;
     const revision = pod.revision;
-    const [secrets, runs, threads, tasks] = await Promise.allSettled([
+    const [secrets, runs, tasks] = await Promise.allSettled([
       this.pod.callSystem("secrets.requests.list", { status: ["pending"] }),
       this.pod.rpc("runs.list", { status: [...ACTIVE_RUN_STATUSES], limit: 50 }),
-      this.pod.rpc("threads.list", { status: "active", limit: 100 }),
       this.pod.rpc("tasks.list", { limit: 1 }),
     ]);
     if (this.pod.getSnapshot().revision !== revision || this.snapshot.revision !== revision) return;
@@ -285,9 +488,6 @@ export class HelmStreamStore {
         lastRunByThread: { ...state.lastRunByThread, ...activeRunsByThread },
       };
     } else errors.push(reason(runs.reason));
-    if (threads.status === "fulfilled") {
-      patch.unreadThreads = threads.value.items.filter((thread) => thread.unreadCount > 0).length;
-    } else errors.push(reason(threads.reason));
     if (tasks.status === "fulfilled") {
       const counts: Partial<Record<TaskStatus, number>> = tasks.value.counts ?? {};
       patch.needsYouTasks = (counts.needs_decision ?? 0) + (counts.in_review ?? 0);

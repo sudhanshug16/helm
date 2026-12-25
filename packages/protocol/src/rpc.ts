@@ -1416,6 +1416,8 @@ export const HelmServerFrame = z.discriminatedUnion("kind", [
     podId: PodId,
     serverVersion: z.string(),
     streamId: z.string().optional(),
+    /** Latest sequence number. A new client subscribes with it as `sinceSeq` to miss nothing in between. */
+    seq: z.number().int().nonnegative().optional(),
     protocolVersion: z.number().int(),
   }),
   z.object({ kind: z.literal("rpc_result"), response: RpcResponse }),

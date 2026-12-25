@@ -636,6 +636,8 @@ export class PodClient {
         clearTimeout(this.helloTimer);
         if (frame.streamId !== this.streamId) this.lastSeq = undefined;
         this.streamId = frame.streamId;
+        // Start from here, so nothing published before the pod reads the subscription is missed.
+        this.lastSeq ??= frame.seq;
         socket.send(JSON.stringify(HelmClientFrame.parse({
           kind: "subscribe",
           topics: [...STREAM_TOPICS],
