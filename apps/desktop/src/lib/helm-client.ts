@@ -377,7 +377,7 @@ export class HelmClient implements HelmTransport {
       clearTimeout(watchdog);
       // helmd heartbeats every 25 s: >2 missed heartbeats (+10 s grace) means the pod is wedged.
       watchdog = setTimeout(() => socket.close(), 60_000);
-      if (frame.kind === "event" && (this.sequence === undefined || frame.seq > this.sequence)) {
+      if (frame.kind === "event" && (frame.event.type === "message.live" || this.sequence === undefined || frame.seq > this.sequence)) {
         this.sequence = frame.seq;
         callbacks.event(frame.event);
       }

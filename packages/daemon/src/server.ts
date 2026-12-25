@@ -31,6 +31,7 @@ import {
   MAX_CLIP_UPLOAD_BYTES,
   PROTOCOL_VERSION,
   type HelmServerFrame,
+  type HelmStreamEvent,
   type HubMasterTemplate,
   type HubTemplateApplyResult,
   type HubTemplateChecklistItem,
@@ -1379,11 +1380,11 @@ export class HelmDaemon {
     if (frame.kind === "subscribe") {
       data.unsub?.();
       data.topics = new Set(frame.topics);
-      if (frame.sinceSeq !== undefined) {
-        const missed = this.hub.replay(frame.sinceSeq, data.topics);
-        if (data.backlog) for (const f of missed) data.backlog.queue.push(f);
-        else if (missed.length) data.backlog = { queue: missed, liveChars: 0 };
-      }
+      const missed = frame.sinceSeq === undefined ? [] : this.hub.replay(frame.sinceSeq, data.topics);
+      const live: HelmStreamEvent = { type: "message.live", messages: this.runtime.liveMessages() };
+      if (matchesTopics(live, data.topics)) missed.push({ kind: "event", seq: this.hub.lastSeq, at: new Date().toISOString(), event: live });
+      if (data.backlog) for (const f of missed) data.backlog.queue.push(f);
+      else if (missed.length) data.backlog = { queue: missed, liveChars: 0 };
       data.unsub = this.hub.subscribe((f, json) => {
         if (f.event.type === "system.update.client_command" &&
             (!data.client?.canSelfUpdate || data.client.clientKind !== "desktop" ||

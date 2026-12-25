@@ -1355,6 +1355,17 @@ export function parseRpcParams<M extends RpcMethod>(m: M, params: unknown): RpcP
 export const T3WatchUpdatedEvent = z.object({ type: z.literal("t3.watch.updated"), watch: T3CodeWatch });
 export type T3WatchUpdatedEvent = z.infer<typeof T3WatchUpdatedEvent>;
 
+/** A reply that is still streaming: what its `message.delta` and `message.tool_call` events have added up to. */
+export const LiveMessage = z.object({
+  threadId: ThreadId,
+  runId: RunId,
+  messageId: MessageId,
+  text: z.string(),
+  /** In the order they started. `at`: how much of `text` came before the call. Large values may be `omitted`. */
+  tools: z.array(z.object({ at: z.number().int().nonnegative(), call: ToolCall })),
+});
+export type LiveMessage = z.infer<typeof LiveMessage>;
+
 export const HelmStreamEvent = z.discriminatedUnion("type", [
   z.object({ type: z.literal("task.created"), task: Task }),
   z.object({ type: z.literal("task.updated"), task: Task, changed: z.array(z.string()) }),
@@ -1382,6 +1393,12 @@ export const HelmStreamEvent = z.discriminatedUnion("type", [
     messageId: MessageId,
     toolCall: ToolCall,
   }),
+  /**
+   * Every reply this pod is streaming right now, sent to one subscriber when it subscribes: after the replayed events and
+   * before any newer one, so later deltas continue exactly where `text` ends. It replaces all live text the client holds;
+   * a reply that is not listed is over. Its `seq` is the latest one, which the client may already have seen.
+   */
+  z.object({ type: z.literal("message.live"), messages: z.array(LiveMessage) }),
   z.object({ type: z.literal("agent.deleted"), agentId: AgentId }),
   z.object({ type: z.literal("agent.default_changed"), defaultRoleId: AgentId.nullable() }),
   z.object({ type: z.literal("project.created"), project: Project }),

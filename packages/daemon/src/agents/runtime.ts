@@ -20,11 +20,13 @@ import {
   type AgentRun,
   type AgentRunStatus,
   type HelmStreamEvent,
+  type LiveMessage,
   type MessageId,
   type PodId,
   type RequesterType,
   type RunId,
   type Thread,
+  type ThreadId,
   type ThreadMessage,
   type ToolCall,
   type Skill,
@@ -33,6 +35,7 @@ import {
   BROWSER_SKILL_PATTERN,
   BUILTIN_SKILLS,
   skillToolMatch,
+  toolValueBudget,
 } from "@helm/protocol";
 import { z } from "zod";
 import { abortError, InternalBackendUnavailableError, InternalToolUseError, type InternalCompletionResult, type InternalCompletionUsage } from "../acp/bare-session";
@@ -240,16 +243,22 @@ export function skillIndexSection(skills: readonly Pick<Skill, "slug" | "title" 
   return ["## Available skills (on demand)", "Call skill_read with the skill's slug only when the current task matches it.", ...lines].join("\n");
 }
 const MAX_HISTORY = 200;
-/** Tail of streamed text kept per live run for debug inspection. */
+/** Tail of streamed text shown by debug inspection. */
 const LIVE_TEXT_CHARS = 8_000;
-/** Most tool calls kept per live run for debug inspection. */
+/** Most tool calls per live run that keep their input and output, and most shown by debug inspection. */
 const LIVE_TOOL_CALLS = 100;
+/** Characters of tool input and output that `liveMessages` carries, newest call first: under a second at 1 Mbit/s. */
+const LIVE_TOOL_BUDGET_CHARS = 100_000;
 
-/** Read-only trace of what a run has streamed so far (any harness), kept only while it is active. */
+/** What a run has streamed so far (any harness), kept only while it is active. */
 interface LiveTrace {
-  threadId: string;
-  messageId?: string;
-  text: string;
+  threadId: ThreadId;
+  /** Text of message `messageId` once it is stored, for debug inspection until the next one starts. */
+  storedText?: string;
+  /** Replies not stored yet, exactly as a client that saw every event shows them. */
+  messages: Map<MessageId, { text: string; /** Call id → length of `text` when it started. */ tools: Map<string, number> }>;
+  messageId?: MessageId;
+  /** Every call of the run, least recently updated first. */
   toolCalls: Map<string, ToolCall>;
   lastEventAt: string;
 }
@@ -405,6 +414,7 @@ export class AgentRuntime {
 
   /** Record streamed text and tool calls per run, whichever harness (direct API, ACP, Codex, Claude CLI) emits them. */
   private onLiveEvent(e: HelmStreamEvent): void {
+    if (e.type === "message.created") return this.onLiveMessageStored(e.message);
     if (e.type !== "message.delta" && e.type !== "message.tool_call") return;
     try {
       const run = this.deps.core.runs.get(e.runId);
@@ -415,7 +425,7 @@ export class AgentRuntime {
       }
       let trace = this.live.get(e.runId);
       if (!trace) {
-        trace = { threadId: e.threadId, text: "", toolCalls: new Map(), lastEventAt: "" };
+        trace = { threadId: e.threadId, messages: new Map(), toolCalls: new Map(), lastEventAt: "" };
         this.live.set(e.runId, trace);
         // Safety bound: drop traces of runs that are no longer active (a missed terminal event).
         if (this.live.size > 64) {
@@ -427,18 +437,54 @@ export class AgentRuntime {
       if (trace.messageId !== e.messageId) {
         // A new LLM iteration / ACP turn: the previous text was finalized as its own message.
         trace.messageId = e.messageId;
-        trace.text = "";
+        trace.storedText = undefined;
       }
+      let message = trace.messages.get(e.messageId);
+      if (!message) trace.messages.set(e.messageId, message = { text: "", tools: new Map() });
       if (e.type === "message.delta") {
-        trace.text = (trace.text + e.delta).slice(-LIVE_TEXT_CHARS);
+        message.text += e.delta;
       } else {
-        trace.toolCalls.delete(e.toolCall.id);
-        trace.toolCalls.set(e.toolCall.id, e.toolCall);
-        if (trace.toolCalls.size > LIVE_TOOL_CALLS) trace.toolCalls.delete(trace.toolCalls.keys().next().value as string);
+        const { id } = e.toolCall;
+        if (!message.tools.has(id)) message.tools.set(id, message.text.length);
+        trace.toolCalls.delete(id);
+        trace.toolCalls.set(id, e.toolCall);
+        const old = trace.toolCalls.size - LIVE_TOOL_CALLS;
+        // Each event moves one call past the limit at most.
+        if (old > 0) {
+          const [oldId, call] = [...trace.toolCalls][old - 1]!;
+          if (!call.omitted) trace.toolCalls.set(oldId, toolValueBudget(0)(call));
+        }
       }
     } catch {
-      // debug telemetry only
+      // live telemetry only
     }
+  }
+
+  /** Clients drop a live reply, and the live calls a message carries, once that message is stored. */
+  private onLiveMessageStored(stored: ThreadMessage): void {
+    const trace = stored.runId && this.live.get(stored.runId);
+    if (!trace || trace.threadId !== stored.threadId) return;
+    if (trace.messageId === stored.id) trace.storedText = trace.messages.get(stored.id)?.text;
+    trace.messages.delete(stored.id);
+    for (const [id, message] of trace.messages) {
+      for (const call of stored.toolCalls) message.tools.delete(call.id);
+      if (!message.text && !message.tools.size) trace.messages.delete(id);
+    }
+  }
+
+  /** Every reply streaming on this pod, for a client that missed some or all of its events. */
+  liveMessages(): LiveMessage[] {
+    const fit = toolValueBudget(LIVE_TOOL_BUDGET_CHARS);
+    return [...this.live].flatMap(([id, trace]) => {
+      const run = this.deps.core.runs.get(id);
+      if (!run || isTerminalRunStatus(run.status)) return [];
+      const shown = new Set([...trace.messages.values()].flatMap((message) => [...message.tools.keys()]));
+      const calls = new Map([...trace.toolCalls.values()].reverse().filter((call) => shown.has(call.id)).map((call) => [call.id, fit(call)]));
+      return [...trace.messages].map(([messageId, { text, tools }]) => ({
+        threadId: trace.threadId, runId: run.id, messageId, text,
+        tools: [...tools].map(([callId, at]) => ({ at, call: calls.get(callId)! })),
+      }));
+    });
   }
 
   /** Which harness runs `role` on this pod. */
@@ -458,17 +504,18 @@ export class AgentRuntime {
     if (!run) return undefined;
     const role = core.getRole(run.agentId);
     const trace = this.live.get(run.id);
+    const text = trace?.messageId && trace.messages.get(trace.messageId)?.text || trace?.storedText || "";
     // The direct-API loop also keeps its own records.
     const state = this.states.get(run.id);
     const calls = new Map<string, ToolCall>();
     for (const c of state?.toolCalls ?? []) calls.set(c.id, c);
-    for (const c of trace?.toolCalls.values() ?? []) calls.set(c.id, c);
+    for (const c of [...trace?.toolCalls.values() ?? []].slice(-LIVE_TOOL_CALLS)) if (!c.omitted || !calls.has(c.id)) calls.set(c.id, c);
     const session = this.acp?.sessionInfo(threadId);
     return {
       run,
       harness: role ? this.harnessFor(role) : "unknown",
       ...(session ? { session } : {}),
-      text: trace?.text ?? "",
+      text: text.slice(-LIVE_TEXT_CHARS),
       toolCalls: [...calls.values()],
       ...(run.summary ? { summary: run.summary } : {}),
       ...(trace?.lastEventAt ? { lastEventAt: trace.lastEventAt } : {}),

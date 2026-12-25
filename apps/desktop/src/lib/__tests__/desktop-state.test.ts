@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { newId, nowIso, parseRpcParams, PROTOCOL_VERSION, QuietTimeConfig, RpcMethods, RpcRequest, DaemonSystemMethods, slugifyProjectName, type ClientUpdateRegistration, type DaemonSystemMethod, type DaemonSystemOutput, type HelmStreamEvent, type MeshUpdateStatus, type PeerSyncProgress, type Project, type ProjectId, type RpcMethod, type Task, type Thread, type ThreadMessage, type UpdateClientCommand, helmAgentTemplate, DEFAULT_MAIN_AGENT_ID, type AgentRole } from "@helm/protocol";
+import { newId, nowIso, parseRpcParams, PROTOCOL_VERSION, QuietTimeConfig, RpcMethods, RpcRequest, DaemonSystemMethods, slugifyProjectName, type ClientUpdateRegistration, type DaemonSystemMethod, type DaemonSystemOutput, type HelmStreamEvent, type LiveMessage, type ToolCall, type MeshUpdateStatus, type PeerSyncProgress, type Project, type ProjectId, type RpcMethod, type Task, type Thread, type ThreadMessage, type UpdateClientCommand, helmAgentTemplate, DEFAULT_MAIN_AGENT_ID, type AgentRole } from "@helm/protocol";
 import type { ServerWebSocket } from "bun";
 import "../../__tests__/helpers/local-storage";
 import { waitFor } from "../../__tests__/helpers/wait";
@@ -26,6 +26,7 @@ function mockPod({ token, seedDefaults = false }: { token?: string; seedDefaults
   let updateHold: Promise<void> | undefined;
   let registration: URLSearchParams | undefined;
   let streamId = crypto.randomUUID();
+  let live: LiveMessage[] | undefined;
   let syncStatus: DaemonSystemOutput<"mesh.sync_status"> | undefined;
   const page = <T,>(items: T[]) => ({ items });
   const handlers: Partial<Record<RpcMethod, (params: never) => unknown>> = {
@@ -154,7 +155,10 @@ function mockPod({ token, seedDefaults = false }: { token?: string; seedDefaults
         ws.send(JSON.stringify({ kind: "hello", podId, protocolVersion: PROTOCOL_VERSION, serverVersion: "test", streamId }));
       },
       close(ws) { sockets.delete(ws); },
-      message(ws) { ws.send(JSON.stringify({ kind: "event", seq: ++sequence, at: nowIso(), event: { type: "heartbeat" } })); },
+      message(ws) {
+        if (live) ws.send(JSON.stringify({ kind: "event", seq: sequence, at: nowIso(), event: { type: "message.live", messages: live } }));
+        ws.send(JSON.stringify({ kind: "event", seq: ++sequence, at: nowIso(), event: { type: "heartbeat" } }));
+      },
     },
   });
   return {
@@ -168,6 +172,9 @@ function mockPod({ token, seedDefaults = false }: { token?: string; seedDefaults
       updateHold = promise;
       return () => { updateHold = undefined; resolve(); };
     },
+    /** Replies sent to every new subscriber; `undefined`: a pod from before `message.live`. */
+    set live(value: LiveMessage[] | undefined) { live = value; },
+    dropSockets() { for (const ws of sockets) ws.close(); },
     restartStream() {
       streamId = crypto.randomUUID();
       sequence = 0;
@@ -311,6 +318,96 @@ test("streamed text is merged into few store updates, stays ordered against tool
     unsubscribe();
     pod.stop();
   }
+});
+
+const running = (id: string): ToolCall => ({ id, tool: "shell", input: { id }, status: "running" });
+
+test("a dropped connection leaves no hole in a streaming reply: the pod sends it again, tool calls in place", async () => {
+  const pod = mockPod();
+  try {
+    useHelmStore.getState().connect(pod.origin);
+    await waitFor(() => useHelmStore.getState().mode === "live" && useHelmStore.getState().streamOnline, "live stream");
+    const [threadId, runId, messageId, over] = [newId("thread"), newId("run"), newId("message"), newId("message")];
+    const stream = () => useHelmStore.getState().streaming[messageId];
+    const delta = (text: string, id = messageId) => pod.emit({ type: "message.delta", threadId, runId, messageId: id, delta: text });
+    delta("one ");
+    delta("ended while offline", over);
+    // Finished before the gap: its full output is already here, and the pod leaves it out.
+    const done: ToolCall = { ...running("a"), status: "succeeded", output: "long output", finishedAt: nowIso() };
+    pod.emit({ type: "message.tool_call", threadId, runId, messageId, toolCall: done });
+    await waitFor(() => stream()?.toolCalls.a && useHelmStore.getState().streaming[over], "text before the gap");
+
+    const { output, ...rest } = done;
+    pod.live = [{ threadId, runId, messageId, text: "one two three ", tools: [
+      { at: 4, call: { ...rest, input: null, omitted: ["input", "output"] } }, { at: 8, call: running("b") }] }];
+    pod.dropSockets();
+    await waitFor(() => stream()?.text === "one two three ", "text sent again");
+    delta("four");
+    await waitFor(() => stream()?.text === "one two three four", "text after the gap");
+    expect(stream()!.segments).toEqual([
+      { kind: "text", text: "one " }, { kind: "tool", toolCallId: "a" }, { kind: "text", text: "two " },
+      { kind: "tool", toolCallId: "b" }, { kind: "text", text: "three four" },
+    ]);
+    expect(stream()!.toolCalls).toEqual({ a: done, b: running("b") });
+    expect(useHelmStore.getState().streaming[over]).toBeUndefined();
+
+    // The pod restarted: nothing is streaming any more, and no event will say so.
+    pod.live = [];
+    pod.restartStream();
+    await waitFor(() => !stream(), "live text of the old pod process to go");
+  } finally {
+    pod.stop();
+  }
+});
+
+test("opening the app in the middle of a reply shows its beginning, and a pop-out does the same", async () => {
+  const pod = mockPod();
+  try {
+    const [threadId, runId, messageId] = [newId("thread"), newId("run"), newId("message")];
+    pod.live = [{ threadId, runId, messageId, text: "The beginning, ", tools: [] }];
+    for (const popoutTarget of [null, { kind: "section", section: "agents" }] as const) {
+      useHelmStore.setState({ popoutTarget: popoutTarget as never });
+      useHelmStore.getState().connect(pod.origin);
+      await waitFor(() => useHelmStore.getState().mode === "live" && useHelmStore.getState().streaming[messageId], "the reply so far");
+      pod.emit({ type: "message.delta", threadId, runId, messageId, delta: "the rest" });
+      await waitFor(() => useHelmStore.getState().streaming[messageId]?.text === "The beginning, the rest", "the whole reply");
+      useHelmStore.getState().disconnect();
+    }
+  } finally {
+    useHelmStore.setState({ popoutTarget: null as never });
+    pod.stop();
+  }
+});
+
+test("a pod that cannot send the text again: the gap is marked, once per drop", async () => {
+  const pod = mockPod();
+  try {
+    useHelmStore.getState().connect(pod.origin);
+    await waitFor(() => useHelmStore.getState().mode === "live" && useHelmStore.getState().streamOnline, "live stream");
+    const [threadId, runId, messageId] = [newId("thread"), newId("run"), newId("message")];
+    const text = () => useHelmStore.getState().streaming[messageId]?.text;
+    const delta = (value: string) => pod.emit({ type: "message.delta", threadId, runId, messageId, delta: value });
+    delta("before");
+    await waitFor(() => text() === "before", "text before the gap");
+    pod.dropSockets();
+    await waitFor(() => !useHelmStore.getState().streamOnline, "the drop");
+    await waitFor(() => useHelmStore.getState().streamOnline, "the stream to return");
+    delta("after");
+    delta(" and on");
+    await waitFor(() => text() === "before […] after and on", "a marked gap");
+  } finally {
+    pod.stop();
+  }
+});
+
+test("live text that arrives after the stored reply was loaded is not shown twice", () => {
+  const [threadId, runId, messageId] = [newId("thread"), newId("run"), newId("message")];
+  const stored: ThreadMessage = {
+    id: messageId, threadId, runId, authorType: "agent", authorId: "a", authorName: "Helm", content: "Done", attachments: [], toolCalls: [running("a")], createdAt: nowIso(),
+  };
+  const state = { ...useHelmStore.getState(), messages: { [threadId]: [stored] }, streaming: {} };
+  const live = { type: "message.live", messages: [{ threadId, runId, messageId, text: "Done", tools: [{ at: 0, call: running("a") }, { at: 4, call: running("b") }] }] } as HelmStreamEvent;
+  expect(applyEvent(state, live).streaming![messageId]).toMatchObject({ text: "", segments: [{ kind: "tool", toolCallId: "b" }] });
 });
 
 test("disconnect returns to idle and clears the workspace", async () => {

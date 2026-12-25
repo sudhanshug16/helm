@@ -328,6 +328,12 @@ test("stream subscribes to every topic and resumes with sinceSeq on reconnect", 
   const fourth = FakeSocket.instances[3]!;
   fourth.onmessage?.({ data: JSON.stringify({ kind: "hello", podId: health.podId, serverVersion: "1", streamId: "s3", seq: 40, protocolVersion: 1 }) });
   expect(JSON.parse(fourth.sent[0]!).sinceSeq).toBe(40);
+  // The replies in progress carry the position already reached; events at or before it are still skipped.
+  events.length = 0;
+  for (const event of [{ type: "message.live", messages: [] }, { type: "heartbeat" }]) {
+    fourth.onmessage?.({ data: JSON.stringify({ kind: "event", seq: 40, at: new Date().toISOString(), event }) });
+  }
+  expect(events).toEqual(["message.live"]);
 });
 
 
