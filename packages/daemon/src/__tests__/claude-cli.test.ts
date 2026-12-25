@@ -22,7 +22,7 @@ const SESSION = "5b0c1f43-2b6f-4a9e-9d58-0c1f2b6f4a9e";
 
 /** A fake `claude` speaking the real `-p --output-format stream-json --verbose --include-partial-messages` protocol. */
 const MOCK_SRC = String.raw`
-import { appendFileSync, existsSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 const args = process.argv.slice(2);
 const opt = (name) => { const i = args.indexOf(name); return i >= 0 ? args[i + 1] : undefined; };
 if (args[0] === "--version") { console.log("2.1.341 (Claude Code)"); process.exit(0); }
@@ -43,7 +43,15 @@ if (resume && (mode === "missing" || resume === "gone")) {
   out({ type: "result", subtype: "error_during_execution", is_error: true, errors: ["No conversation found with session ID: " + resume], startup_failure_reason: "resume_target_not_found", total_cost_usd: 0 });
   process.exit(1);
 }
-out({ type: "system", subtype: "init", model: opt("--model") ?? "claude-sonnet-5-5", tools: [], mcp_servers: [{ name: "helm", status: "connected" }] });
+// MOCK_CLAUDE_COST is what this turn really costs. Like the real CLI, 2.1.277+ adds the total saved for a resumed session.
+const version = process.env.MOCK_CLAUDE_VERSION;
+const ledger = process.env.MOCK_CLAUDE_LEDGER;
+const saved = ledger && existsSync(ledger) ? JSON.parse(readFileSync(ledger, "utf8")) : {};
+const restored = resume && version !== "2.1.276" ? saved[sid] ?? 0 : 0;
+const cost = Number(process.env.MOCK_CLAUDE_COST ?? 0.0123);
+const total = cost ? restored + cost : 0;
+if (ledger && total) writeFileSync(ledger, JSON.stringify({ ...saved, [sid]: total }));
+out({ type: "system", subtype: "init", ...(version ? { claude_code_version: version } : {}), model: opt("--model") ?? "claude-sonnet-5-5", tools: [], mcp_servers: [{ name: "helm", status: "connected" }] });
 if (mode === "hang") {
   out({ type: "stream_event", event: { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } } });
   out({ type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "Working" } } });
@@ -52,7 +60,7 @@ if (mode === "hang") {
 } else if (mode === "silent") {
   setInterval(() => {}, 1000);
 } else if (mode === "error") {
-  out({ type: "result", subtype: "success", is_error: true, result: "Invalid API key · Please run /login", total_cost_usd: 0 });
+  out({ type: "result", subtype: "success", is_error: true, result: "Invalid API key · Please run /login", total_cost_usd: process.env.MOCK_CLAUDE_COST ? total : 0 });
 } else {
   const ev = (event) => out({ type: "stream_event", event, parent_tool_use_id: null });
   ev({ type: "message_start", message: { id: "msg_1", role: "assistant", content: [] } });
@@ -68,7 +76,7 @@ if (mode === "hang") {
   ev({ type: "content_block_start", index: 0, content_block: { type: "text", text: "" } });
   ev({ type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "All clean." } });
   out({ type: "assistant", message: { id: "msg_2", role: "assistant", content: [{ type: "text", text: "All clean." }] }, parent_tool_use_id: null });
-  out({ type: "result", subtype: "success", is_error: false, result: "All clean.", stop_reason: "end_turn", total_cost_usd: 0.0123, usage: { input_tokens: 10, cache_creation_input_tokens: 5, cache_read_input_tokens: 100, output_tokens: 20 } });
+  out({ type: "result", subtype: "success", is_error: false, result: "All clean.", stop_reason: "end_turn", total_cost_usd: total, usage: { input_tokens: 10, cache_creation_input_tokens: 5, cache_read_input_tokens: 100, output_tokens: 20 } });
 }
 `;
 
@@ -494,6 +502,96 @@ describe("ClaudeCliRunner", () => {
     h.say("hi");
     await expect(h.runner.runTurn(h.turn())).rejects.toThrow(/was not found/);
   });
+});
+
+describe("ClaudeCliRunner cost per run", () => {
+  const LEDGER = join(work, "ledger.json");
+  beforeEach(() => rmSync(LEDGER, { force: true }));
+
+  type Harness = ReturnType<typeof harness>;
+  const costHarness = (version?: string) => harness({ MOCK_CLAUDE_LEDGER: LEDGER, ...(version ? { MOCK_CLAUDE_VERSION: version } : {}) });
+  /** Run one turn whose true cost is `cost`; returns the cost recorded on its run. */
+  const spend = async (h: Harness, cost: number, opts: { mode?: "error"; version?: string; system?: string } = {}) => {
+    const env = (h.runner as any).opts.env;
+    env.MOCK_CLAUDE_COST = String(cost);
+    env.MOCK_CLAUDE_MODE = opts.mode ?? "normal";
+    if (opts.version) env.MOCK_CLAUDE_VERSION = opts.version;
+    h.say("go");
+    const input = h.turn(opts.system);
+    const turn = h.runner.runTurn(input);
+    if (opts.mode === "error") await expect(turn).rejects.toThrow(/Invalid API key/);
+    else await turn;
+    return h.tokens.filter((t) => t.id === input.run.id).reduce((sum, t) => sum + t.delta.costUsd, 0);
+  };
+
+  test("a resumed session records each run's own cost, not the running total", async () => {
+    const h = costHarness("2.1.277");
+    const costs = [0.05, 0.02, 0.03, 0.01, 0.04, 0.02, 0.06, 0.01, 0.03, 0.02];
+    const recorded: number[] = [];
+    for (const cost of costs) recorded.push(await spend(h, cost));
+    const sum = (xs: number[]) => xs.reduce((a, b) => a + b, 0);
+    expect(calls().filter((c) => c.args.includes("--resume"))).toHaveLength(9);
+    expect(sum(recorded)).toBeCloseTo(sum(costs), 8);
+    recorded.forEach((r, i) => expect(r).toBeCloseTo(costs[i]!, 8));
+    // Token counts are already per turn and stay as reported.
+    for (const t of h.tokens) expect(t.delta).toMatchObject({ inputTokens: 15, outputTokens: 20, cachedTokens: 100 });
+  }, 60_000);
+
+  test("a total below the baseline is recorded as it is and becomes the new baseline", async () => {
+    const h = costHarness("2.1.300");
+    expect(await spend(h, 0.5)).toBeCloseTo(0.5, 8);
+    rmSync(LEDGER); // the CLI lost its saved total and counts from zero again
+    expect(await spend(h, 0.1)).toBeCloseTo(0.1, 8);
+    expect(await spend(h, 0.2)).toBeCloseTo(0.2, 8);
+  }, 60_000);
+
+  test("an error result with a zero total keeps the baseline; one with a real total moves it", async () => {
+    const h = costHarness("2.1.300");
+    expect(await spend(h, 0.5)).toBeCloseTo(0.5, 8);
+    expect(await spend(h, 0, { mode: "error" })).toBe(0);
+    expect(await spend(h, 0.1)).toBeCloseTo(0.1, 8);
+    expect(await spend(h, 0.2, { mode: "error" })).toBeCloseTo(0.2, 8);
+    expect(await spend(h, 0.3)).toBeCloseTo(0.3, 8);
+  }, 60_000);
+
+  test("a replaced session starts from a zero baseline", async () => {
+    const h = costHarness("2.1.300");
+    expect(await spend(h, 0.1)).toBeCloseTo(0.1, 8);
+    // Changed instructions replace the session; its first total is above the old baseline.
+    expect(await spend(h, 0.4, { system: "OTHER PROMPT" })).toBeCloseTo(0.4, 8);
+    expect(calls()[1]!.args).not.toContain("--resume");
+    // So does a session whose transcript is gone.
+    (h.runner as any).sessions.get("thr_1").claudeSessionId = "gone";
+    expect(await spend(h, 0.7, { system: "OTHER PROMPT" })).toBeCloseTo(0.7, 8);
+    expect(calls().at(-1)!.args).not.toContain("--resume");
+  }, 60_000);
+
+  test("CLI versions before 2.1.277 report per-call cost, which is recorded unchanged", async () => {
+    const h = costHarness("2.1.276");
+    expect(await spend(h, 0.1)).toBeCloseTo(0.1, 8);
+    expect(await spend(h, 0.4)).toBeCloseTo(0.4, 8);
+    // Updating the CLI mid-session: the total it restores is the last one the old version reported.
+    expect(await spend(h, 0.2, { version: "2.1.277" })).toBeCloseTo(0.2, 8);
+  }, 60_000);
+
+  test("an unknown CLI version records the reported total unchanged", async () => {
+    const h = costHarness();
+    expect(await spend(h, 0.1)).toBeCloseTo(0.1, 8);
+    expect(await spend(h, 0.4)).toBeCloseTo(0.5, 8);
+  }, 60_000);
+
+  test("after a Helm restart the thread gets a new Claude session, so the old total is not counted again", async () => {
+    const before = costHarness("2.1.300");
+    expect(await spend(before, 0.5)).toBeCloseTo(0.5, 8);
+    before.runner.stop();
+    const after = costHarness("2.1.300");
+    expect(await spend(after, 0.6)).toBeCloseTo(0.6, 8);
+    expect(await spend(after, 0.1)).toBeCloseTo(0.1, 8);
+    const [first, second, third] = calls();
+    expect(second!.args).not.toContain("--resume");
+    expect(argOf(second!, "--session-id")).not.toBe(argOf(first!, "--session-id"));
+    expect(argOf(third!, "--resume")).toBe(argOf(second!, "--session-id"));
+  }, 60_000);
 });
 
 describe("probeClaudeCliModels", () => {
