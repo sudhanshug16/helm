@@ -10,7 +10,7 @@
     "build": "expo export --output-dir dist --max-workers 2",
     "test": "bun test",
     "check:android": "bun scripts/check-android-flavors.ts",
-    "typecheck": "tsc -p tsconfig.json --noEmit"
+    "typecheck": "../../node_modules/.bin/tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
     "@helm/android-control": "workspace:*",
@@ -34,6 +34,7 @@
     "react-native-web": "~0.21.0"
   },
   "devDependencies": {
-    "@types/react": "~19.1.10"
+    "@types/react": "~19.1.10",
+    "typescript": "~5.9.3"
   }
 }
