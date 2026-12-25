@@ -42,3 +42,6 @@ export function pageResult<T>(rows: T[], limit: number, offset: number): { items
 }
 
 export const placeholders = (n: number): string => Array.from({ length: n }, () => "?").join(", ");
+
+/** Escape text so `LIKE ? ESCAPE '\'` treats `%`, `_` and `\` in it as ordinary characters. */
+export const likeEscape = (text: string): string => text.replace(/[\\%_]/g, (c) => `\\${c}`);

@@ -554,6 +554,9 @@ jobs:
     if: needs.prepare.outputs.should_release == 'true'
     runs-on: macos-15
     timeout-minutes: 10
+    # `publish-release` reads the result itself. Without this, a release that was published because no runner
+    # turned up would still be marked as failed.
+    continue-on-error: true
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
       SIGNED: ${{ secrets.CSC_LINK != '' && secrets.CSC_KEY_PASSWORD != '' }}
@@ -731,32 +734,37 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release
-    needs: [prepare, release-daemon, release-chrome-extension, release-desktop, verify-macos, release-android]
-    # Not simply "all needs succeeded": GitHub sometimes has no free Apple Silicon runner and gives up on
-    # `verify-macos` before it starts. The first step tells that apart from a check that ran and failed.
-    if: >-
-      !cancelled() && needs.prepare.outputs.should_release == 'true' && needs.prepare.outputs.publish == 'true'
-      && needs.release-daemon.result == 'success' && needs.release-chrome-extension.result == 'success'
-      && needs.release-desktop.result == 'success' && needs.release-android.result == 'success'
+    needs: [prepare, release-daemon, release-chrome-extension, release-desktop, release-android]
+    # `verify-macos` is not in `needs`: GitHub can take 15 minutes to give up on finding an Apple Silicon runner, and a
+    # newer push cancels a release that is still waiting. The first step waits for it, but not for a runner.
+    if: needs.prepare.outputs.should_release == 'true' && needs.prepare.outputs.publish == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 20
     permissions:
       actions: read
       contents: write
     steps:
-      - name: Require the macOS check, unless no runner was available
-        if: needs.verify-macos.result != 'success'
+      - name: Wait for the macOS check, but at most 4 minutes for its runner
         env:
           GH_TOKEN: ${{ github.token }}
+          POLL_SECONDS: 10
         run: |
-          state="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" --jq '
-            [.jobs[] | select(.name == "Verify macOS app (arm64)")]
-            | if length == 1 and .[0].status == "completed" and (.[0].runner_name // "") == "" and (.[0].steps | length) == 0
-              then "never-started" else "ran" end')"
-          if [ "$state" != "never-started" ]; then
-            echo "::error::The macOS app failed its checks; not publishing."
-            exit 1
-          fi
+          deadline=$((SECONDS + 240))
+          while :; do
+            # "<status> <conclusion> <has a runner>"; an API error or a missing job reads as "unknown".
+            job="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" --jq '
+              [.jobs[] | select(.name == "Verify macOS app (arm64)")][0]
+              | "\(.status) \(.conclusion) \((.runner_name // "") != "" or (.steps // [] | length) > 0)"' 2>/dev/null || echo unknown)"
+            case "$job" in
+              "completed success "*) exit 0 ;;
+              completed*true) echo "::error::The macOS app failed its checks; not publishing."; exit 1 ;;
+              completed*false) break ;;
+              *true) ;; # Running: it has its own timeout, and so does this job.
+              queued*false | waiting*false | pending*false) if [ "$SECONDS" -ge "$deadline" ]; then break; fi ;;
+              *) if [ "$SECONDS" -ge "$deadline" ]; then echo "::error::Could not read the macOS check: $job"; exit 1; fi ;;
+            esac
+            sleep "$POLL_SECONDS"
+          done
           echo "::warning::No Apple Silicon runner was available, so the macOS app was published without its start check."
 
       - uses: actions/download-artifact@v8

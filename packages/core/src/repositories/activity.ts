@@ -15,7 +15,7 @@ import {
   type UserActivityInput,
 } from "@helm/protocol";
 import type { SqlParam } from "../db/database";
-import { opt } from "../util/rows";
+import { likeEscape, opt } from "../util/rows";
 import { getLocalMeta, setLocalMeta } from "./settings";
 import type { CoreContext } from "./context";
 
@@ -70,8 +70,6 @@ function rowToEntry(r: ActivityRow): UserActivityEntry {
   set("source", r.source as ActivitySource | null);
   return entry;
 }
-
-const likeEscape = (text: string) => text.replace(/[\\%_]/g, (c) => `\\${c}`);
 
 /**
  * Pod-local Helm navigation history (`user_activity`) plus the owner's latest
