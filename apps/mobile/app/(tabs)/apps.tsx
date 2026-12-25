@@ -6,7 +6,7 @@ import {
   Banner, Button, Chip, ConnectPodCard, EmptyState, Feedback, Screen, SegmentedControl, StatusDot, useUi, type Tone,
 } from "../../src/components/ui";
 import { SitesAndTabs, openOnPhone } from "../../src/components/sites-tabs";
-import { errorText, useHelm } from "../../src/lib/helm";
+import { errorText, useHelm, usePolled } from "../../src/lib/helm";
 import { useThemeColors } from "../../src/lib/theme";
 
 type Tab = "studio" | "automations" | "sites";
@@ -59,6 +59,8 @@ export default function AppsScreen() {
   const [error, setError] = useState<string>();
   const [busy, setBusy] = useState<string>();
   const [feedback, setFeedback] = useState<{ text: string; error?: boolean }>();
+
+  usePolled(() => [...(apps ?? []).map((app) => app.updatedAt), ...(automations ?? []).map((item) => item.lastRunAt)].map(timeAgo).join());
 
   const load = useCallback(async (which: Tab) => {
     if (pod.getSnapshot().state !== "online") return;

@@ -7,7 +7,7 @@ import {
   SegmentedControl, StatusDot, VoiceWaveform, useUi,
 } from "../../src/components/ui";
 import { formatElapsed, runStatusLabel } from "../../src/components/ThreadPrimitives";
-import { errorText, useDictation, useHelm, useActiveRuns, useThreadList } from "../../src/lib/helm";
+import { errorText, useDictation, useHelm, useActiveRuns, usePolled, useThreadList } from "../../src/lib/helm";
 import { useThemeColors } from "../../src/lib/theme";
 import { THREAD_LIST_LIMIT } from "../../src/lib/thread-list";
 
@@ -114,6 +114,7 @@ export default function Chat() {
   const source = threads ?? pod.cached("threads.list", { status, limit: THREAD_LIST_LIMIT })?.items;
   const visible = useMemo(() => (source ?? [])
     .filter((thread) => filter !== "unread" || thread.unreadCount > 0), [filter, source]);
+  usePolled(() => (hits ?? visible).map((item) => timeAgo(item.updatedAt)).join());
   const roleById = useMemo(() => new Map(roles.map((role) => [role.id, role])), [roles]);
   const unreadIds = (source ?? []).filter((thread) => thread.unreadCount > 0).map((thread) => thread.id);
 
