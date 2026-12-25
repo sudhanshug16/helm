@@ -156,7 +156,7 @@ describe("AcpModelRegistry", () => {
     const crash = await registry({ MOCK_MODELS_MODE: "crash" }).reg.get(q);
     expect(crash.source).toBe("catalog");
     expect(crash.note).toContain("exited");
-    const codex = await registry({ PATH: join(work, "empty-path") }).reg.get({ preset: "codex-acp" });
+    const codex = await registry({ PATH: join(work, "empty-path") }, { timeoutMs: 500 }).reg.get({ preset: "codex-acp" });
     expect(codex.source).toBe("catalog");
     expect(codex.models.map((m) => m.id)).toContain("gpt-6.2-sol");
   });

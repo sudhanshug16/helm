@@ -19,11 +19,25 @@ env:
   # Electron's types ship with the package; CI never launches it, so skip the Chromium download.
   ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
 
+# Everything runs at once on separate runners (standard runners are free for public repos). release.yml waits for
+# the whole workflow to succeed, so new jobs gate releases automatically. Native Desktop installers & the Android
+# sideload APK are built there.
 jobs:
-  verify:
-    name: Typecheck, test, build
+  typecheck:
+    name: Typecheck (${{ matrix.name }})
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: desktop
+            filter: --filter @helm/desktop
+          - name: mobile, daemon
+            filter: --filter @helm/mobile --filter @helm/daemon
+          # Exclusions, so a new workspace package is checked here without touching this file.
+          - name: everything else
+            filter: --filter !@helm/desktop --filter !@helm/mobile --filter !@helm/daemon
     steps:
       - uses: actions/checkout@v7
 
@@ -41,12 +55,71 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
-      # Fast cross-platform checks (native Desktop installers & Android sideload APK are built in release.yml).
       - name: Typecheck
-        run: bun run typecheck
+        run: bun run ${{ matrix.filter }} typecheck
+
+  # Whole files are split across runners and still run one at a time on each: `bun test --parallel` is
+  # faster on paper but starves the timing-sensitive tests and flakes. Every file always lands in exactly
+  # one shard; test-timings.json only balances them (new or stale entries just make shards uneven). Refresh:
+  #   bun test --timings=.github/test-timings.json --update-timings
+  test:
+    name: Test ${{ matrix.shard }}/${{ strategy.job-total }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5]
+    env:
+      # Same browser as the warm-up step below (the test helper would otherwise pick /usr/bin/chromium).
+      HELM_TEST_CHROMIUM: /usr/bin/google-chrome
+    steps:
+      # The first browser launch on a fresh runner pages the binary in from a cold disk, which slows the
+      # real-Chromium tests and can push them past their launch timeouts. Do that while dependencies install.
+      - name: Warm Chrome in the background
+        run: |
+          nohup timeout 60 "$HELM_TEST_CHROMIUM" --headless=new --no-sandbox --disable-gpu \
+            --user-data-dir="$(mktemp -d)" --dump-dom about:blank > /dev/null 2>&1 &
+
+      - uses: actions/checkout@v7
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Cache Bun install cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ env.BUN_VERSION }}-${{ hashFiles('bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-${{ env.BUN_VERSION }}-
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
 
       - name: Test
-        run: bun run test
+        run: bun test --shard=${{ matrix.shard }}/${{ strategy.job-total }} --timings=.github/test-timings.json
+
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Cache Bun install cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ env.BUN_VERSION }}-${{ hashFiles('bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-${{ env.BUN_VERSION }}-
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
 
       - name: Build
         run: bun run --filter '!@helm/mobile' build
