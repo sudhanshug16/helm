@@ -66,6 +66,8 @@ export interface AutomationRunnerDeps {
     callTool(serverId: string, tool: string, args?: Record<string, unknown>, opts?: McpCallOptions): Promise<McpCallResult>;
     get(serverId: string): unknown;
   };
+  /** This pod's name, used to say where a required MCP server is missing. */
+  podName?: string;
   logger?: Logger;
   notify?: (n: AutomationNotification) => void;
   emit?: (topic: string, payload: Record<string, unknown>, source: { automationId: string; runId: string }) => void;
@@ -109,6 +111,7 @@ interface ExecuteResult {
 
 const MAX_LOGS = 500;
 const MAX_LOG_CHARS = 2_000;
+const MAX_ERROR_CHARS = 2_000;
 const MAX_RESULT_BYTES = 256_000;
 const ROW_ARRAY_KEYS = ["items", "rows", "data", "results", "records", "nodes", "edges", "list"];
 
@@ -232,9 +235,28 @@ export class AutomationRunner {
     return record;
   }
 
-  /** Same as `run` for an already-loaded source (webhook / cron paths). */
+  /** Same as `run` for an already-loaded source. */
   async runSource(source: AutomationSource, opts: { trigger: AutomationTriggerInput; input?: Record<string, unknown> }): Promise<AutomationRunRecord> {
     return (await this.execute(source, { ...opts, entry: "run" })).record;
+  }
+
+  /**
+   * Cron path. A missing required MCP server fails every tick the same way, so it is recorded once: while the
+   * newest stored run already gives this exact reason, the tick is skipped and returns undefined. The state is
+   * read from history, so it survives restarts and clears itself once the servers are registered.
+   */
+  async runScheduled(source: AutomationSource, opts: { trigger: AutomationTriggerInput }): Promise<AutomationRunRecord | undefined> {
+    const blocked = this.missingServersError(source.manifest);
+    if (blocked && this.deps.core.automationRuns.list({ automationId: source.manifest.id, limit: 1 })[0]?.error === blocked) return undefined;
+    return this.runSource(source, opts);
+  }
+
+  /** Why this automation cannot run on this pod, or undefined when every required server is registered. Sorted, so the text only depends on the set. */
+  private missingServersError(manifest: AutomationManifest): string | undefined {
+    const missing = [...new Set(manifest.requiredMcps)].filter((id) => !this.deps.mcp.get(id)).sort();
+    if (!missing.length) return undefined;
+    const pod = this.deps.podName ? ` (${this.deps.podName})` : "";
+    return `required MCP server(s) not registered on this pod${pod}: ${missing.join(", ")}`.slice(0, MAX_ERROR_CHARS);
   }
 
   /** Render a UI automation. `allowServer` restricts MCP servers (agent renders honor `allowedMcpServers`). */
@@ -477,8 +499,8 @@ export class AutomationRunner {
     let module: AutomationModule | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const missing = manifest.requiredMcps.filter((id) => !this.deps.mcp.get(id));
-      if (missing.length) throw new Error(`required MCP server(s) not registered: ${missing.join(", ")}`);
+      const blocked = this.missingServersError(manifest);
+      if (blocked) throw new Error(blocked);
       const denied = opts.allowServer ? manifest.requiredMcps.filter((id) => !opts.allowServer!(id)) : [];
       if (denied.length) throw new Error(serverDeniedMessage(opts.allowServer!, denied));
       const factory = compileAutomation(source.code, manifest.entryFile);
@@ -514,7 +536,7 @@ export class AutomationRunner {
     } catch (e) {
       const err = budgetError ?? e;
       status = err instanceof AutomationBudgetExceededError ? "budget_exceeded" : "error";
-      error = errorMessageOf(err).slice(0, 2_000);
+      error = errorMessageOf(err).slice(0, MAX_ERROR_CHARS);
       log("error", error);
     } finally {
       clearTimeout(timer);

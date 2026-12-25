@@ -32,6 +32,7 @@ logs/
 apps/desktop/dist-electron/
 apps/desktop/release/
 apps/desktop/resources/bin/
+apps/desktop/.native-cache/
 .expo/
 .expo-shared/
 ios/Pods/

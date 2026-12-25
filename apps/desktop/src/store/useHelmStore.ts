@@ -1,7 +1,7 @@
 import {
   DEFAULT_MAIN_AGENT_ID, isQuietTime, isNewerVersion, nowIso, QuietTimeConfig, type AgentId, type Attachment, type AgentRole, type AgentRun, type Breadcrumb,
   type ClientUpdateRegistration, type ConnectorConfig, type EventRoutingRule, type HelmStreamEvent, type InboundEvent,
-  type Matter, type McpServerConfig, type SecretRequest, type MeshUpdateStatus, type PeerSyncProgress, type PodNode,
+  type Matter, type McpServerConfig, type SecretRequest, type MeshUpdateStatus, type PeerSyncProgress, type PodNode, type PodUpdateState,
   type Project, type ProjectCreateInput, type ProjectId, type ProjectUpdateInput, type Skill, type SkillId, type SkillUpsertInput, type RpcInput, type RpcMethod, type Task, type TaskId,
   type TaskStatus, type Thread, type ThreadBulkAction, type ThreadId, type ThreadMessage, type MessageDelivery, type UserHabit, type WorkingMemoryBlock,
   type DaemonSystemInput, type T3CodeWatch, type PodBrowserTab, type WebApp, type WebAppUpsertInput, type ToolCall, isTerminalRunStatus, parseChatDebugUri,
@@ -263,6 +263,11 @@ interface HelmStore extends Snapshot {
   podLatencies: Record<string, number>;
   /** Last probe per pod URL. */
   podProbes: Record<string, PodProbe>;
+  /**
+   * The `system.update_status` request in flight. `pods` are the per-pod events to replay onto its reply; `base` is
+   * the `updateStatus` those events left behind, so any other value means something newer landed and the reply is stale.
+   */
+  updateStatusWait?: { request: Promise<MeshUpdateStatus | undefined>; base: MeshUpdateStatus | null; pods: PodUpdateState[] };
   /** Probing every known pod to pick one. */
   findingPod: boolean;
   /** Local engine (the helmd Desktop bundles) on this computer; null until first checked or outside Helm Desktop. */
@@ -594,7 +599,10 @@ function withCachedMessages(
   return next;
 }
 
-/** Hydrate everything a live view needs from one pod (exported for tests). */
+/**
+ * Hydrate everything a live view needs from one pod (exported for tests). Going live waits for all of it, so
+ * `system.update_status` (the pod asks every paired pod) is not part of it: see `requestUpdateStatus`.
+ */
 export async function snapshot(
   rpc: SnapshotTransport, signal: AbortSignal, native?: DesktopBrowserApi, opts: { syncWebApps?: boolean; lightweight?: boolean } = {},
 ): Promise<Partial<Snapshot> & Pick<Snapshot, "tasks" | "roles" | "defaultRoleId">> {
@@ -631,7 +639,6 @@ export async function snapshot(
       call("memory.blocks.list", {}), call("routing.rules.list", {}), call("connectors.list", {}),
       call("events.list", { limit: 50 }),
       rpc.callSystem ? rpc.callSystem("mesh.sync_status", {}, signal) : Promise.reject(new Error("no system transport")),
-      rpc.callSystem ? rpc.callSystem("system.update_status", {}, signal) : Promise.reject(new Error("no system transport")),
       rpc.callSystem ? rpc.callSystem("mcp.servers.list", {}, signal) : Promise.reject(new Error("no system transport")),
       call("memory.matters.list", { limit: 200, includeArchived: false }),
       // Older pods lack this method: the rejection just leaves the list empty.
@@ -648,7 +655,7 @@ export async function snapshot(
         : Promise.reject(new Error("no system transport")),
     ] as const),
   ] as const);
-  const [threads, runs, pods, quiet, blocks, rules, connectors, events, sync, updates, mcp, matters, secretRequests, webApps, t3Watches, browser] = extras[0];
+  const [threads, runs, pods, quiet, blocks, rules, connectors, events, sync, mcp, matters, secretRequests, webApps, t3Watches, browser] = extras[0];
   // Only the main window syncs Web Apps into the main process (pop-outs pass `syncWebApps: false`).
   if (webApps.status === "fulfilled" && opts.syncWebApps !== false) native?.setWebApps?.(webApps.value.apps);
   return {
@@ -662,7 +669,6 @@ export async function snapshot(
     ...(rules.status === "fulfilled" && { rules: rules.value.rules }),
     ...(connectors.status === "fulfilled" && { connectors: connectors.value.connectors }),
     ...(events.status === "fulfilled" && { events: events.value.items }),
-    ...(updates.status === "fulfilled" && updates.value && { updateStatus: updates.value }),
     ...(mcp.status === "fulfilled" && { mcpServers: mcp.value.servers }),
     ...(sync.status === "fulfilled" && sync.value && { syncProgress: Object.fromEntries(sync.value.peers.map((peer) => [peer.peerUrl, peer])) }),
     ...(matters.status === "fulfilled" && { matters: matters.value.items }),
@@ -824,9 +830,15 @@ export function applyEvent(state: HelmStore, event: HelmStreamEvent): Partial<He
       if (current && current.updatedAt > progress.updatedAt) return {};
       return { syncProgress: { ...state.syncProgress, [progress.peerUrl]: progress } };
     }
-    case "system.update.status":
-      if ("pods" in event.status) return { updateStatus: event.status };
-      return state.updateStatus ? { updateStatus: mergePodUpdate(state.updateStatus, event.status) } : {};
+    case "system.update.status": {
+      if ("pods" in event.status) return { updateStatus: event.status, updateStatusWait: undefined };
+      const updateStatus = state.updateStatus && mergePodUpdate(state.updateStatus, event.status);
+      const wait = state.updateStatusWait;
+      return {
+        ...(updateStatus && { updateStatus }),
+        ...(wait && wait.base === state.updateStatus && { updateStatusWait: { ...wait, base: updateStatus, pods: [...wait.pods, event.status] } }),
+      };
+    }
     case "secret_request.created":
       return { secretRequests: event.request.status === "pending"
         ? upsert(state.secretRequests, event.request) : withoutSecretRequest(state.secretRequests, event.request.id) };
@@ -1675,6 +1687,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       client = undefined;
       retryProbe = undefined;
       refreshLive = undefined;
+      set({ updateStatusWait: undefined });
     },
     disconnect: () => {
       get().stop();
@@ -1837,8 +1850,27 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
         }
       };
       const isLightweightPopout = () => isBrowserPopoutTarget(get().popoutTarget) && !get().agentDrawerOpen;
+      /**
+       * Start `system.update_status` without holding anything up: one sleeping paired pod delays it by seconds. Call the
+       * returned function once the snapshot and its buffered events are applied. A failure leaves the status as it is.
+       */
+      const requestUpdateStatus = () => {
+        if (isLightweightPopout()) return async () => {};
+        const request = live.callSystem("system.update_status", {}, signal).catch(() => undefined);
+        set({ updateStatusWait: { request, base: get().updateStatus, pods: [] } });
+        return async () => {
+          const { session } = get();
+          const status = await request;
+          if (epoch !== current || session !== get().session) return;
+          set(({ updateStatus, updateStatusWait: wait }) => wait?.request !== request ? {} : {
+            updateStatusWait: undefined,
+            ...(status && wait.base === updateStatus && { updateStatus: wait.pods.reduce(mergePodUpdate, status) }),
+          });
+        };
+      };
       const refresh = async () => {
         pendingEvents = [];
+        const applyUpdateStatus = requestUpdateStatus();
         try {
           const data = await snapshot(live, signal, get().nativeBrowser, { syncWebApps: isMainWindow(), lightweight: isLightweightPopout() });
           if (epoch !== current) return;
@@ -1856,7 +1888,10 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
         } finally {
           const events = pendingEvents ?? [];
           pendingEvents = undefined;
-          if (epoch === current) events.forEach(accept);
+          if (epoch === current) {
+            events.forEach(accept);
+            void applyUpdateStatus();
+          }
         }
       };
       let refreshing: Promise<void> | undefined;
@@ -1891,6 +1926,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
             },
             reconnect: () => { if (get().mode === "live") void refreshOnce(); },
           });
+          const applyUpdateStatus = requestUpdateStatus();
           const data = await snapshot(live, signal, get().nativeBrowser, { syncWebApps: isMainWindow(), lightweight: isLightweightPopout() });
           if (epoch !== current) return;
           refreshLive = async () => {
@@ -1908,6 +1944,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
           const events = pendingEvents;
           pendingEvents = undefined;
           events.forEach(accept);
+          void applyUpdateStatus();
         } catch (error) {
           if (epoch !== current) return;
           live?.close();
@@ -1994,19 +2031,10 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     getCounts: async () => {
       const generation = ++countsGeneration;
       const session = get().session;
-      const count = async (status: HistoryStatus) => {
-        let cursor: string | undefined;
-        let total = 0;
-        const seen = new Set<string>();
-        do {
-          const page = await get().call("tasks.list", { status: [status], limit: 500, cursor });
-          total += page.items.length;
-          cursor = page.nextCursor;
-          if (cursor && seen.has(cursor)) throw new Error("Daemon returned a repeated page cursor.");
-          if (cursor) seen.add(cursor);
-        } while (cursor);
-        return total;
-      };
+      // Every reply carries board-wide counts by status; page through the tasks only if the pod leaves them out.
+      const { counts } = await get().call("tasks.list", { limit: 1 });
+      const count = async (status: HistoryStatus) => counts ? counts[status] ?? 0
+        : (await allPages((cursor) => get().call("tasks.list", { status: [status], limit: 500, cursor }))).length;
       const [shipped, archived] = await Promise.all([count("shipped"), count("archived")]);
       if (generation === countsGeneration && session === get().session) set({ counts: { shipped, archived } });
     },

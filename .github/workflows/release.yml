@@ -235,6 +235,7 @@ jobs:
         with:
           name: release-daemon
           path: release-assets/*
+          compression-level: 0 # already-compressed installers / archives
           if-no-files-found: error
 
   release-chrome-extension:
@@ -351,7 +352,10 @@ jobs:
         with:
           bun-version: ${{ env.BUN_VERSION }}
 
+      # Linux only: unpacking this cache's many small files takes ~36s on macOS and ~58s on Windows, far
+      # longer than downloading the packages again.
       - name: Cache Bun install cache
+        if: runner.os == 'Linux'
         uses: actions/cache@v6
         with:
           path: ~/.bun/install/cache
@@ -366,13 +370,26 @@ jobs:
           restore-keys: electron-${{ matrix.target }}-
 
       - name: Install dependencies
-        run: bun install --frozen-lockfile
+        # Only what Desktop and its helmd sidecar need (skips Expo / React Native: 483 packages, not 1013).
+        run: bun install --frozen-lockfile --filter @helm/desktop --filter @helm/daemon
+
+      # The macOS Swift/ObjC++ helpers and the pinned uBlock Origin almost never change, but compiling / unpacking
+      # them costs ~35s on macOS and ~20s on Windows. prepare-sidecar.ts re-checks both by content hash / pinned
+      # version, so a stale cache can only cause a rebuild. helmd itself is always compiled fresh.
+      - name: Cache native helpers & bundled extensions
+        uses: actions/cache@v6
+        with:
+          path: |
+            apps/desktop/.native-cache
+            apps/desktop/resources/extensions
+          key: desktop-native-${{ matrix.target }}-${{ hashFiles('apps/desktop/scripts/*.swift', 'apps/desktop/scripts/*.mm', 'apps/desktop/scripts/prepare-*.ts') }}
 
       # Compiles helmd for this target as apps/desktop/resources/bin/helmd and bundles uBlock Origin;
       # electron-builder ships them via extraResources so Desktop works out of the box.
       - name: Bundle helmd sidecar & extensions
         env:
           HELM_BUILD_VERSION: ${{ needs.prepare.outputs.version }}
+          HELM_NATIVE_CACHE_DIR: ${{ github.workspace }}/apps/desktop/.native-cache
         run: bun run --cwd apps/desktop prepare:sidecar -- --target "${{ matrix.target }}"
 
       # Verify the cross-compiled darwin-arm64 helmd sidecar (native smoke test on arm64 hosts; Mach-O check on Intel).
@@ -523,6 +540,7 @@ jobs:
         with:
           name: release-desktop-${{ matrix.target }}
           path: release-assets/*
+          compression-level: 0 # already-compressed installers / archives
           if-no-files-found: error
 
   release-android:
@@ -672,6 +690,7 @@ jobs:
         with:
           name: release-android
           path: release-assets/*
+          compression-level: 0 # already-compressed installers / archives
           if-no-files-found: error
 
   publish-release:

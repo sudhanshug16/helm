@@ -596,6 +596,123 @@ describe("AutomationRunner", () => {
 });
 
 /* -------------------------------------------------------------------------- */
+/* Cron automations blocked by a missing MCP server                             */
+/* -------------------------------------------------------------------------- */
+
+describe("cron automation with a missing required MCP server", () => {
+  const TICK_MS = 5 * 60_000;
+  const CODE = "export async function run() { return 1 }";
+  const server = (id: string) => ({ id, transport: "stdio", command: "unused" });
+
+  /** A real daemon on a fake clock; `ticks(n)` fires n consecutive 5-minute cron ticks through its own wiring. */
+  async function blockedDaemon(dataDir = tmp(), time = { now: Date.parse("2026-01-01T00:00:00Z") }) {
+    const t = await startDaemon({ coreOptions: { clock: () => new Date(time.now) }, config: { dataDir, dbPath: join(dataDir, "helm.db") } });
+    return {
+      t,
+      dataDir,
+      time,
+      save: (requiredMcps: string[]) => t.daemon.automationStore.save({
+        manifest: manifest({ triggers: [{ kind: "cron", expression: "*/5 * * * *", timezone: "UTC" }], requiredMcps }),
+        code: CODE,
+      }),
+      async ticks(n: number) {
+        for (let i = 0; i < n; i++) {
+          time.now += TICK_MS;
+          expect(await t.daemon.automationCron.tick()).toEqual(["demo"]);
+        }
+      },
+      rows: () => t.daemon.core.automationRuns.list({ automationId: "demo", limit: 500 }),
+    };
+  }
+
+  test("288 blocked ticks store one error run, and the list still shows the error", async () => {
+    const d = await blockedDaemon();
+    try {
+      d.save(["crm"]);
+      await d.ticks(288);
+      const rows = d.rows();
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({
+        status: "error", triggerKind: "cron", startedAt: "2026-01-01T00:05:00.000Z",
+        error: "required MCP server(s) not registered on this pod (test-pod): crm",
+      });
+      const list = await d.t.rpc("automations.list");
+      expect(list.items[0]).toMatchObject({ lastRunStatus: "error", lastRunAt: "2026-01-01T00:05:00.000Z", recentErrorCount: 1 });
+    } finally {
+      await d.t.stop();
+    }
+  });
+
+  test("records again only when the set of missing servers changes, and resumes once they are registered", async () => {
+    const d = await blockedDaemon();
+    try {
+      d.save(["crm", "db"]);
+      await d.ticks(3);
+      d.save(["db", "crm"]); // same set, other order
+      await d.ticks(3);
+      expect(d.rows().map((r) => r.error)).toEqual([expect.stringContaining(": crm, db")]);
+
+      d.t.daemon.mcpClients.register(server("crm"));
+      await d.ticks(3);
+      expect(d.rows().map((r) => r.error)).toEqual([expect.stringMatching(/: db$/), expect.stringContaining(": crm, db")]);
+
+      d.t.daemon.mcpClients.register(server("db"));
+      await d.ticks(2);
+      expect(d.rows().map((r) => r.status)).toEqual(["ok", "ok", "error", "error"]);
+
+      // Blocked again after a success is a new state change.
+      d.t.daemon.mcpClients.remove("db");
+      await d.ticks(3);
+      expect(d.rows().map((r) => r.status)).toEqual(["error", "ok", "ok", "error", "error"]);
+    } finally {
+      await d.t.stop();
+    }
+  });
+
+  test("a daemon restart does not record the same reason again", async () => {
+    const first = await blockedDaemon();
+    try {
+      first.save(["crm"]);
+      await first.ticks(2);
+      expect(first.rows()).toHaveLength(1);
+    } finally {
+      await first.t.stop();
+    }
+    const second = await blockedDaemon(first.dataDir, first.time);
+    try {
+      await second.ticks(3);
+      expect(second.rows()).toHaveLength(1);
+      second.t.daemon.mcpClients.register(server("crm"));
+      await second.ticks(1);
+      expect(second.rows().map((r) => r.status)).toEqual(["ok", "error"]);
+    } finally {
+      await second.t.stop();
+    }
+  });
+
+  test("manual and webhook runs still check and record the error every time", async () => {
+    const d = await blockedDaemon();
+    try {
+      d.save(["crm"]);
+      await d.ticks(2);
+      for (let i = 0; i < 2; i++) {
+        d.time.now += 1_000;
+        const { run } = await d.t.rpc("automations.run", { id: "demo" });
+        expect(run).toMatchObject({ status: "error", triggerKind: "manual", error: expect.stringContaining("crm") });
+      }
+      d.time.now += 1_000;
+      const hook = await d.t.daemon.automationRunner.run("demo", { trigger: { kind: "webhook", eventId: "evt_1" } });
+      expect(hook).toMatchObject({ status: "error", triggerKind: "webhook" });
+      expect(d.rows()).toHaveLength(4);
+      await d.ticks(2); // the newest row already gives this reason
+      expect(d.rows()).toHaveLength(4);
+    } finally {
+      await d.t.stop();
+    }
+  });
+});
+
+/* -------------------------------------------------------------------------- */
 /* HubClient                                                                    */
 /* -------------------------------------------------------------------------- */
 
