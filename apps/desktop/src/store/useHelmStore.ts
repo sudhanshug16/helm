@@ -1994,19 +1994,10 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     getCounts: async () => {
       const generation = ++countsGeneration;
       const session = get().session;
-      const count = async (status: HistoryStatus) => {
-        let cursor: string | undefined;
-        let total = 0;
-        const seen = new Set<string>();
-        do {
-          const page = await get().call("tasks.list", { status: [status], limit: 500, cursor });
-          total += page.items.length;
-          cursor = page.nextCursor;
-          if (cursor && seen.has(cursor)) throw new Error("Daemon returned a repeated page cursor.");
-          if (cursor) seen.add(cursor);
-        } while (cursor);
-        return total;
-      };
+      // Every reply carries board-wide counts by status; page through the tasks only if the pod leaves them out.
+      const { counts } = await get().call("tasks.list", { limit: 1 });
+      const count = async (status: HistoryStatus) => counts ? counts[status] ?? 0
+        : (await allPages((cursor) => get().call("tasks.list", { status: [status], limit: 500, cursor }))).length;
       const [shipped, archived] = await Promise.all([count("shipped"), count("archived")]);
       if (generation === countsGeneration && session === get().session) set({ counts: { shipped, archived } });
     },
