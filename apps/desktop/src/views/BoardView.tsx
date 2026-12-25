@@ -15,6 +15,9 @@ import { activeStatuses, useHelmStore, type HelmState, type HistoryStatus } from
 
 type Collection = "active" | HistoryStatus;
 
+/** Shipped and Archived only grow, so they render this many rows at a time. */
+const HISTORY_PAGE = 100;
+
 const waitingCounts = ({ secrets }: Waiting) => ({ waitingSecrets: secrets });
 
 /**
@@ -142,6 +145,8 @@ export function BoardView({ addFocus }: { addFocus: number }) {
     try { return localStorage.getItem("helm.board.view") === "list" ? "list" : "board"; } catch { return "board"; }
   });
   const [collection, setCollection] = useState<Collection>("active");
+  // One limit per list, kept when switching between them so a saved scroll position still has its rows.
+  const [limits, setLimits] = useState<Record<HistoryStatus, number>>({ shipped: HISTORY_PAGE, archived: HISTORY_PAGE });
   const [title, setTitle] = useDraft(QUICK_ADD_DRAFT);
   // Quick Add files into the active project by default; the dropdown can retarget it (Global or another project).
   const [quickProject, setQuickProject] = useState<ProjectId | null>(activeProjectId);
@@ -342,7 +347,11 @@ export function BoardView({ addFocus }: { addFocus: number }) {
                 <StatusIcon status={status} size={13} /><h2 className="text-sm font-medium text-fg">{taskStatuses[status]}</h2>
                 <span className="text-xs text-fg-3 tnum">{visible.length}</span>
               </header>
-              {visible.map((task) => <TaskRow key={task.id} task={task} onOpen={open} />)}
+              {(collection === "active" ? visible : visible.slice(0, limits[collection])).map((task) => <TaskRow key={task.id} task={task} onOpen={open} />)}
+              {collection !== "active" && visible.length > limits[collection] && <div className="px-2 pt-2">
+                <button type="button" className="btn btn-ghost w-full text-xs"
+                  onClick={() => setLimits({ ...limits, [collection]: limits[collection] + HISTORY_PAGE })}>Show more tasks</button>
+              </div>}
               {!visible.length && <p className="px-5 py-3 text-sm text-fg-3">{filtering ? "No matches" : collection === "active" ? "Nothing here" : `No ${taskStatuses[status].toLowerCase()} tasks`}</p>}
             </section>)}</div>
             : <div className="flex h-full min-w-max gap-3 px-5 pb-5">
