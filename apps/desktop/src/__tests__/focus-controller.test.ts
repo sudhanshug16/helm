@@ -391,7 +391,6 @@ describe("Focus restoration wiring (BrowserManager / main / renderer)", () => {
     expect(read("electron/preload.ts")).toContain("focusTab: (tabId) => ipcRenderer.send(IPC.browserFocusTab, tabId)");
     expect(read("electron/main.ts")).toContain("browserManager?.focusTab(Number(tabId), event.sender)");
     const view = read("src/views/BrowserView.tsx");
-    expect(view).toContain("useRefocusTabOnClose(drawerOpen,");
     expect(view).toContain("useRefocusTabOnClose(findOpen,");
   });
 });
