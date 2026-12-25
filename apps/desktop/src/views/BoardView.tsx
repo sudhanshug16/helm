@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Archive, ArrowRight, Columns3, CornerDownLeft, FolderPlus, LayoutGrid, Pencil, Plus, Rows3, Search, Terminal, Timer, X } from "lucide-react";
 import { type ProjectId, type Task } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
@@ -9,7 +9,8 @@ import { PriorityIcon, PRPills, StatusIcon } from "../components/TaskGlyphs";
 import { clearSentDraft, useDraft } from "../lib/drafts";
 import { isWaiting, taskWaiting, type Waiting } from "../lib/attention";
 import { WaitingPill } from "../components/WaitingPill";
-import { primaryT3Watch, t3WatchesForTask, t3WatchPhase, type T3WatchPhase } from "../lib/t3-watches";
+import { runningTaskIds, unreadTaskIds } from "../lib/task-badges";
+import { t3PhaseByTask, type T3WatchPhase } from "../lib/t3-watches";
 import { age, isEditing, matchesProject, projectById, sortTasks, taskSearch, taskStatuses } from "../lib/presentation";
 import { activeStatuses, useHelmStore, type HelmState, type HistoryStatus } from "../store/useHelmStore";
 
@@ -49,28 +50,20 @@ function T3StatusBadge({ phase }: { phase?: T3WatchPhase }) {
   return null;
 }
 
-/** The task's primary T3 Code phase (a primitive, so the shallow selector stays cheap). */
-function taskT3Phase(state: HelmState, taskId: Task["id"]): T3WatchPhase | undefined {
-  if (!state.t3Watches.length) return undefined;
-  const watch = primaryT3Watch(t3WatchesForTask(state, taskId));
-  return watch && t3WatchPhase(watch);
-}
-
+/** Runs for every card on every store write (a reply streaming in any chat too), so it only does lookups. */
 function useTaskMeta(task: Task) {
   return useHelmStore(useShallow((state) => ({
     allProjects: state.activeProjectId === null,
     role: state.roles.find((item) => item.id === task.ownerRoleId),
-    running: state.runs.some((run) => run.taskId === task.id && (run.status === "running" || run.status === "queued")),
-    unread: state.threads.some((thread) => thread.taskId === task.id && thread.unreadCount > 0),
+    running: runningTaskIds(state.runs).has(task.id),
+    unread: unreadTaskIds(state.threads).has(task.id),
     // Primitives (not arrays) so unrelated store updates keep this selector shallow-equal.
     ...waitingCounts(taskWaiting(state, task)),
-    t3Phase: taskT3Phase(state, task.id),
+    t3Phase: t3PhaseByTask(state).get(task.id),
   })));
 }
 
-
-function TaskChips({ task, compact }: { task: Task; compact?: boolean }) {
-  const { allProjects, t3Phase } = useTaskMeta(task);
+function TaskChips({ task, allProjects, t3Phase, compact }: { task: Task; allProjects: boolean; t3Phase?: T3WatchPhase; compact?: boolean }) {
   const pr = task.pr;
   const chips = [
     allProjects && task.projectId && <ProjectBadge key="project" projectId={task.projectId} />,
@@ -84,8 +77,15 @@ function TaskChips({ task, compact }: { task: Task; compact?: boolean }) {
   return chips.length ? <>{chips}</> : null;
 }
 
-function TaskCard({ task, onOpen }: { task: Task; onOpen: (id: Task["id"]) => void }) {
-  const { role, unread, running, waitingSecrets, t3Phase } = useTaskMeta(task);
+interface TaskItemProps {
+  task: Task;
+  /** `age(task.updatedAt)`, a prop so a memoised item renders again once its text changes. */
+  updated: string;
+  onOpen: (id: Task["id"]) => void;
+}
+
+const TaskCard = memo(function TaskCard({ task, updated, onOpen }: TaskItemProps) {
+  const { allProjects, role, unread, running, waitingSecrets, t3Phase } = useTaskMeta(task);
   const waiting: Waiting = { secrets: waitingSecrets };
   const blocked = isWaiting(waiting);
   return <button type="button" onClick={() => onOpen(task.id)} data-task={task.id} data-waiting={blocked || undefined}
@@ -102,16 +102,16 @@ function TaskCard({ task, onOpen }: { task: Task; onOpen: (id: Task["id"]) => vo
     </span>
     <span className="line-clamp-2 text-[13px] leading-[18px] font-medium text-fg">{task.title}</span>
     {blocked && <span className="flex"><WaitingPill waiting={waiting} /></span>}
-    <span className="flex flex-wrap items-center gap-1 empty:hidden"><TaskChips task={task} compact /></span>
+    <span className="flex flex-wrap items-center gap-1 empty:hidden"><TaskChips task={task} allProjects={allProjects} t3Phase={t3Phase} compact /></span>
     <span className="flex items-center gap-1.5 text-2xs text-fg-3">
       {role ? <><RoleAvatar slug={role.slug} size="sm" /><span className="truncate">Helm</span></> : <span className="truncate">Unassigned</span>}
-      <span className="ml-auto shrink-0 tnum">{age(task.updatedAt)}</span>
+      <span className="ml-auto shrink-0 tnum">{updated}</span>
     </span>
   </button>;
-}
+});
 
-function TaskRow({ task, onOpen }: { task: Task; onOpen: (id: Task["id"]) => void }) {
-  const { role, unread, running, waitingSecrets, t3Phase } = useTaskMeta(task);
+const TaskRow = memo(function TaskRow({ task, updated, onOpen }: TaskItemProps) {
+  const { allProjects, role, unread, running, waitingSecrets, t3Phase } = useTaskMeta(task);
   const waiting: Waiting = { secrets: waitingSecrets };
   const blocked = isWaiting(waiting);
   return <button type="button" onClick={() => onOpen(task.id)} data-task={task.id} data-waiting={blocked || undefined}
@@ -126,11 +126,11 @@ function TaskRow({ task, onOpen }: { task: Task; onOpen: (id: Task["id"]) => voi
     <T3StatusBadge phase={t3Phase} />
     {/* Always visible — never folded into the lg-only chip cluster. */}
     <WaitingPill waiting={waiting} />
-    <span className="hidden shrink-0 items-center gap-1 lg:flex"><TaskChips task={task} compact /></span>
+    <span className="hidden shrink-0 items-center gap-1 lg:flex"><TaskChips task={task} allProjects={allProjects} t3Phase={t3Phase} compact /></span>
     {role && <span title="Helm"><RoleAvatar slug={role.slug} size="sm" /></span>}
-    <span className="w-14 shrink-0 text-right text-2xs text-fg-3 tnum">{age(task.updatedAt)}</span>
+    <span className="w-14 shrink-0 text-right text-2xs text-fg-3 tnum">{updated}</span>
   </button>;
-}
+});
 
 const QUICK_ADD_DRAFT = "board.quickAdd";
 
@@ -200,7 +200,16 @@ export function BoardView({ addFocus }: { addFocus: number }) {
     return () => window.removeEventListener("keydown", keydown);
   }, []);
 
-  const remember = () => { if (scroll.current) positions.current[scrollKey] = { x: scroll.current.scrollLeft, y: scroll.current.scrollTop }; };
+  // Keeps "5m ago" current while nothing else renders the Board (a pop-out window has no clock of its own).
+  const [, tick] = useState(0);
+  useEffect(() => {
+    const timer = setInterval(() => tick((count) => count + 1), 30_000);
+    return () => clearInterval(timer);
+  }, []);
+
+  const remember = useCallback(() => {
+    if (scroll.current) positions.current[scrollKey] = { x: scroll.current.scrollLeft, y: scroll.current.scrollTop };
+  }, [scrollKey]);
   const switchCollection = (next: Collection) => { remember(); setCollection(next); };
   const groups = useMemo(() => {
     const statuses = collection === "active" ? activeStatuses : [collection];
@@ -219,7 +228,7 @@ export function BoardView({ addFocus }: { addFocus: number }) {
       const task = tasks.find((item) => item.id === thread.taskId);
       return task && matchesProject(task.projectId, activeProjectId) ? [{ task, thread }] : [];
     });
-  const open = (id: Task["id"]) => { remember(); openTask(id); };
+  const open = useCallback((id: Task["id"]) => { remember(); openTask(id); }, [remember, openTask]);
   const navigateDetail = (direction: number) => {
     const current = ordered.findIndex((task) => task.id === taskId);
     const other = ordered[current + direction];
@@ -347,7 +356,7 @@ export function BoardView({ addFocus }: { addFocus: number }) {
                 <StatusIcon status={status} size={13} /><h2 className="text-sm font-medium text-fg">{taskStatuses[status]}</h2>
                 <span className="text-xs text-fg-3 tnum">{visible.length}</span>
               </header>
-              {(collection === "active" ? visible : visible.slice(0, limits[collection])).map((task) => <TaskRow key={task.id} task={task} onOpen={open} />)}
+              {(collection === "active" ? visible : visible.slice(0, limits[collection])).map((task) => <TaskRow key={task.id} task={task} updated={age(task.updatedAt)} onOpen={open} />)}
               {collection !== "active" && visible.length > limits[collection] && <div className="px-2 pt-2">
                 <button type="button" className="btn btn-ghost w-full text-xs"
                   onClick={() => setLimits({ ...limits, [collection]: limits[collection] + HISTORY_PAGE })}>Show more tasks</button>
@@ -363,7 +372,7 @@ export function BoardView({ addFocus }: { addFocus: number }) {
                   {status === "backlog" && <button className="icon-btn ml-auto size-6" title="Add to Backlog (no agent is woken)" aria-label="Add a task to Backlog" onClick={() => startAdd("backlog")}><Plus size={13} /></button>}
                 </header>
                 <div className="flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto px-2 pb-2">
-                  {visible.map((task) => <TaskCard key={task.id} task={task} onOpen={open} />)}
+                  {visible.map((task) => <TaskCard key={task.id} task={task} updated={age(task.updatedAt)} onOpen={open} />)}
                   {!visible.length && <div className="grid h-20 place-items-center rounded-lg border border-dashed border-line text-xs text-fg-3">{filtering ? "No matches" : "No tasks"}</div>}
                 </div>
               </section>)}
