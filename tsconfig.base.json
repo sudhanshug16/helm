@@ -26,6 +26,9 @@
     "declarationMap": true,
     "sourceMap": true,
     "noEmit": true,
+    // Repeat typechecks only re-check what changed. One git-ignored cache per tsconfig.
+    "incremental": true,
+    "tsBuildInfoFile": "${configDir}/.tsbuildinfo",
 
     "types": ["bun"],
     "paths": {
