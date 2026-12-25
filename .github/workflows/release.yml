@@ -614,6 +614,7 @@ jobs:
           mkdir -p ~/.cache/ccache
 
       - name: Cache Android NDK ccache
+        id: ccache
         uses: actions/cache@v6
         with:
           path: ~/.cache/ccache
@@ -621,10 +622,11 @@ jobs:
           restore-keys: |
             android-ccache-${{ runner.os }}-${{ steps.prebuild.outputs.ndk_version }}-
 
-      # Allow cache writes on releases so Maven dependencies and Gradle build cache stay warm across runs.
+      # Restore the Gradle cache on every release, but only write it when the lockfile or NDK changed (a ccache
+      # miss on the same inputs). Each write uploads ~460MB, which also pushes other caches out of the repo's limit.
       - uses: gradle/actions/setup-gradle@v6
         with:
-          cache-read-only: false
+          cache-read-only: ${{ steps.ccache.outputs.cache-hit == 'true' }}
 
       # With all signing secrets set the APK is release-signed; otherwise it keeps the Expo
       # template's debug signature, which still installs as a sideload build.
