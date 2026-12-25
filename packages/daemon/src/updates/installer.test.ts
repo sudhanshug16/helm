@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { bundledMacAppPath, UpdateInstaller } from "./installer";
@@ -111,3 +111,32 @@ test("the Mac app installer only removes the quarantine attribute", async () => 
   expect(xattr).toEqual([["/usr/bin/xattr", "-dr", "com.apple.quarantine", join(root, ".Helm.app.helm-update", "Helm.app")]]);
   expect(calls.some(([command]) => command === "/usr/bin/pgrep")).toBe(true);
 });
+
+test("the Mac app installer recovers a killed updater's lock and respects a live or recordless one", async () => {
+  const install = async (leave: (lock: string) => Promise<void>) => {
+    const root = await mkdtemp(join(tmpdir(), "helm-installer-test-"));
+    temp.push(root);
+    const lock = join(root, ".Helm.app.helm-update");
+    await mkdir(lock);
+    await leave(lock);
+    const calls: string[] = [];
+    const installer = new UpdateInstaller({ downloadVerified: async () => {} } as unknown as ReleaseClient, {
+      platform: "darwin", arch: "arm64", home: root,
+      run: async (command, args) => {
+        calls.push([command.split("/").at(-1), args[0]].join(" "));
+        if (command.endsWith("ditto")) throw new Error("stop before the swap");
+        return command.endsWith("sysctl") ? "boot-now" : command.endsWith("ps") ? "/sbin/launchd" : "";
+      },
+    });
+    const asset = { name: `Helm_${VERSION}_aarch64.dmg`, url: "https://example.invalid/Helm.dmg" };
+    const error = await installer.installDesktop(release, asset, new Map(), { path: join(root, "Helm.app"), kind: "app" }, () => {}).catch((e: Error) => e.message);
+    return { error, detached: calls.at(-1) === "hdiutil detach", left: await readdir(root) };
+  };
+  const owner = (pid: number) => (lock: string) => symlink(JSON.stringify({ token: "t", pid, host: "", boot: "boot-now" }), join(lock, "owner"));
+  const [stale, live, recordless] = await Promise.all([install(owner(Bun.spawnSync(["true"]).pid)), install(owner(process.pid)), install(async () => {})]);
+  expect(stale).toEqual({ error: "stop before the swap", detached: true, left: [] });
+  for (const kept of [live, recordless]) {
+    expect(kept).toMatchObject({ detached: true, left: [".Helm.app.helm-update"] });
+    expect(kept.error).toContain("EEXIST");
+  }
+}, 15_000);

@@ -25,7 +25,7 @@ import { readOwnerToken, readSharedPodConfig, writeSharedPodConfig } from "./pod
 import { Sidecar, findHelmdBinary } from "./sidecar";
 import { ScreenPointManager } from "./screen-point";
 import { registerTelemetryIpc } from "./telemetry";
-import { applySelfUpdate, getClientInfo, type ApplyInput } from "./updater";
+import { applySelfUpdate, createQuitHold, getClientInfo, type ApplyInput } from "./updater";
 import {
   DEFAULT_WINDOW, attachWindowStatePersistence, loadPopoutWindowState, loadWindowState, resolveInitialWindowState,
   savePopoutWindowState, type WindowStatePersistence,
@@ -562,6 +562,7 @@ function registerIpc(): void {
     version: app.getVersion(), isPackaged: app.isPackaged, execPath: process.execPath,
     emit: (progress: unknown) => broadcastToShells(EVENTS.updateProgress, progress),
     exit: () => { quitting = true; void shutdown().finally(() => app.exit(0)); },
+    holdQuit: () => updateQuitHold.hold(),
   });
   handle(IPC.clientInfo, () => getClientInfo(updaterHost()));
   handle(IPC.applyUpdate, (input: ApplyInput) => applySelfUpdate(updaterHost(), input));
@@ -755,6 +756,7 @@ function registerIpc(): void {
 }
 
 let quitting = false;
+const updateQuitHold = createQuitHold({ quitting: () => quitting, quit: () => app.quit() });
 let shutdownPromise: Promise<void> | undefined;
 
 /** Stop the app-managed helmd (never an external one) and close every tab. */
@@ -820,6 +822,10 @@ if (!app.requestSingleInstanceLock()) {
     for (const persistence of popoutWindowStates.values()) persistence.flush();
     if (quitting) return;
     event.preventDefault();
+    if (updateQuitHold.postpone()) {
+      diag.info("app", "quit waits for the update being installed");
+      return;
+    }
     quitting = true;
     diag.info("app", "quitting", { uptimeMs: Math.round(process.uptime() * 1000) });
     void shutdown().finally(() => app.quit());
