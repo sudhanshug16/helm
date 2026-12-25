@@ -7,6 +7,7 @@ import {
 } from "../../electron/playwright-driver";
 import { loadPlaywrightCore, playwrightCandidates } from "../../electron/playwright-loader";
 import { ChromiumPageDebugger, TestChromium, findChromium } from "./helpers/chromium-debugger";
+import { expectRejection } from "./helpers/rejection";
 
 setDefaultTimeout(30_000);
 
@@ -168,8 +169,7 @@ describe.skipIf(!executable)("PlaywrightDesktopDriver on real Chromium", () => {
         await run({ kind: "type", ref: refOf(snapshot, /textbox "Name"/), text: "Grace Hopper", submit: true });
         expect(await js<string>("document.getElementById('name').value")).toBe("Grace Hopper");
         expect(await js<string>("document.body.dataset.submitted")).toBe("Grace Hopper");
-        await expect(run({ kind: "type", ref: refOf(snapshot, /combobox "Status"/), text: "x", submit: false }))
-          .rejects.toThrow('Use action kind "select"');
+        await expectRejection(run({ kind: "type", ref: refOf(snapshot, /combobox "Status"/), text: "x", submit: false }), 'Use action kind "select"');
       });
 
       test("select by label (case-insensitive) and lists options on a miss", async () => {
@@ -177,8 +177,7 @@ describe.skipIf(!executable)("PlaywrightDesktopDriver on real Chromium", () => {
         await run({ kind: "select", ref, value: "cancelled" });
         expect(await js<string>("document.body.dataset.changed")).toBe("c");
         const started = Date.now();
-        await expect(run({ kind: "select", ref, value: "Canceled" }))
-          .rejects.toThrow('No enabled option matches "Canceled". Available options: "Active" (value "a"), "Cancelled" (value "c").');
+        await expectRejection(run({ kind: "select", ref, value: "Canceled" }), 'No enabled option matches "Canceled". Available options: "Active" (value "a"), "Cancelled" (value "c").');
         // Fails fast instead of waiting out the 8s action timeout.
         expect(Date.now() - started).toBeLessThan(6_000);
       });
@@ -202,7 +201,7 @@ describe.skipIf(!executable)("PlaywrightDesktopDriver on real Chromium", () => {
       test("wait for text", async () => {
         await run({ kind: "click", ref: refOf(await snap(), /button "Later"/) });
         await run({ kind: "wait", text: "Loaded later", ms: 3_000 });
-        await expect(run({ kind: "wait", text: "Never shows up", ms: 300 })).rejects.toThrow("Timed out waiting for browser text");
+        await expectRejection(run({ kind: "wait", text: "Never shows up", ms: 300 }), "Timed out waiting for browser text");
       });
 
       test("dialogs are reported, block other actions, and are answered", async () => {
@@ -225,7 +224,7 @@ describe.skipIf(!executable)("PlaywrightDesktopDriver on real Chromium", () => {
         await run({ kind: "dialog", accept: true, promptText: "Grace" });
         expect(await js<string>("document.body.dataset.prompted")).toBe("Grace");
 
-        await expect(run({ kind: "dialog", accept: true })).rejects.toThrow("No JavaScript dialog is open");
+        await expectRejection(run({ kind: "dialog", accept: true }), "No JavaScript dialog is open");
       });
     });
   }
@@ -233,8 +232,8 @@ describe.skipIf(!executable)("PlaywrightDesktopDriver on real Chromium", () => {
   test("stale refs fail fast with a fresh-snapshot hint", async () => {
     await snap();
     const started = Date.now();
-    await expect(run({ kind: "click", ref: "e999" })).rejects.toThrow("Unknown ref. Take a fresh ARIA snapshot.");
-    await expect(run({ kind: "click", ref: "bad\"ref" })).rejects.toThrow("Unknown ref");
+    await expectRejection(run({ kind: "click", ref: "e999" }), "Unknown ref. Take a fresh ARIA snapshot.");
+    await expectRejection(run({ kind: "click", ref: "bad\"ref" }), "Unknown ref");
     expect(Date.now() - started).toBeLessThan(6_000);
   });
 
@@ -247,10 +246,10 @@ describe.skipIf(!executable)("PlaywrightDesktopDriver on real Chromium", () => {
     expect((await driver.pageFor(1)).url()).toBe(`${origin}/`);
     await run({ kind: "go_forward" });
     expect((await driver.pageFor(1)).url()).toBe(`${origin}/second`);
-    await expect(run({ kind: "go_forward" })).rejects.toThrow("No next page");
+    await expectRejection(run({ kind: "go_forward" }), "No next page");
     await run({ kind: "reload" });
     expect(await js<string>("document.title")).toBe("Second");
-    await expect(run({ kind: "navigate", url: "https://user:pw@example.com/" })).rejects.toThrow("Only http(s) URLs");
+    await expectRejection(run({ kind: "navigate", url: "https://user:pw@example.com/" }), "Only http(s) URLs");
   });
 
   test("lazy connect, reuse, reconnect after the connection drops, and dispose", async () => {
@@ -274,7 +273,7 @@ describe.skipIf(!executable)("PlaywrightDesktopDriver on real Chromium", () => {
     await driver.dispose();
     expect(driver.relay.running).toBe(false);
     expect(dbg.isAttached()).toBe(false);
-    await expect(run({ kind: "reload" })).rejects.toThrow();
+    await expectRejection(run({ kind: "reload" }));
   });
 
   test("only tabs an agent acts on are exposed to Playwright", async () => {
@@ -290,7 +289,7 @@ describe.skipIf(!executable)("PlaywrightDesktopDriver on real Chromium", () => {
       expect(second.ariaSnapshot).toContain('heading "Second page"');
       expect((await driver.pageFor(1)).context().pages()).toHaveLength(2);
       driver.removeTab(2);
-      await expect(driver.runAction(2, { kind: "reload" }, opts())).rejects.toThrow(/not registered/);
+      await expectRejection(driver.runAction(2, { kind: "reload" }, opts()), /not registered/);
     } finally {
       other.close();
     }
