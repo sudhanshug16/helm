@@ -2,10 +2,13 @@ import {
   parseRpcParams,
   previewToolCall,
   RpcMethods,
+  toolValueBudget,
   type RpcHandlers,
   type RpcMethod,
   type RpcOutput,
   type RpcResponse,
+  type ThreadMessage,
+  type ToolCall,
 } from "@helm/protocol";
 import type { HelmCore } from "./core";
 import { HelmError, notFound } from "./util/errors";
@@ -17,6 +20,9 @@ export interface RpcContext {
   actorType?: "owner" | "team_member" | "agent";
   actorName?: string;
 }
+
+const mapToolCalls = (message: ThreadMessage, change: (call: ToolCall) => ToolCall): ThreadMessage =>
+  ({ ...message, toolCalls: message.toolCalls.map(change) });
 
 /**
  * The protocol's `RpcHandlers` implemented over `HelmCore`. Transports (HTTP,
@@ -71,14 +77,20 @@ export function createRpcHandlers(core: HelmCore): RpcHandlers<RpcContext> {
     "threads.create": async (p) => ({ thread: core.createThread(p) }),
     "threads.messages": async (p) => {
       const page = core.listThreadMessages(p.threadId, { limit: p.limit, cursor: p.cursor });
-      const chars = p.toolPreviewChars;
-      if (chars === undefined) return page;
-      return { ...page, items: page.items.map((m) => ({ ...m, toolCalls: m.toolCalls.map((call) => previewToolCall(call, chars)) })) };
+      const { toolPreviewChars: chars, toolBudgetChars: budget } = p;
+      if (chars === undefined && budget === undefined) return page;
+      const fit = budget === undefined ? undefined : toolValueBudget(budget);
+      const trim = (call: ToolCall) => {
+        const short = chars === undefined ? call : previewToolCall(call, chars);
+        return fit ? fit(short) : short;
+      };
+      return { ...page, items: page.items.map((m) => mapToolCalls(m, trim)) };
     },
     "threads.message": async (p) => {
       const message = core.threads.getMessage(p.messageId, p);
       if (!message) throw notFound("message", p.messageId);
-      return { message };
+      const chars = p.toolPreviewChars;
+      return { message: chars === undefined ? message : mapToolCalls(message, (call) => previewToolCall(call, chars)) };
     },
     "threads.send": async (p, ctx) =>
       core.sendToThread(p.threadId, {

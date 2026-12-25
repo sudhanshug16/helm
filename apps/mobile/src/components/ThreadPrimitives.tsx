@@ -1,13 +1,13 @@
 import { memo, useEffect, useRef, useState } from "react";
 import { Linking, Pressable, Text, TextInput, View } from "react-native";
-import type { AgentRun, SecretRequest, ThreadMessage, ToolCall } from "@helm/protocol";
+import type { AgentRun, MessageId, SecretRequest, ThreadMessage, ToolCall } from "@helm/protocol";
 import { copyText } from "../lib/clipboard";
 import { joinDictatedText, type DictationMode } from "../lib/dictation";
-import { errorText, useDictation } from "../lib/helm";
+import { errorText, useDictation, useHelm } from "../lib/helm";
 import type { LiveStream } from "../lib/stream-store";
 import { splitSystemNote } from "../lib/system-note";
 import { useThemeColors, type ThemeColors } from "../lib/theme";
-import { preview } from "../lib/tool-preview";
+import { toolDetails } from "../lib/tool-preview";
 import { MarkdownText, safeLinkUrl } from "./MarkdownText";
 import { Banner, Button, SegmentedControl, StatusDot, VoiceWaveform, monoFont } from "./ui";
 
@@ -61,7 +61,7 @@ const toolStatusLabel: Record<ToolCall["status"], string> = {
   pending: "Starting", running: "Running", succeeded: "Done", failed: "Failed", blocked: "Waiting for approval",
 };
 
-function ToolCallRow({ call }: { call: ToolCall }) {
+function ToolCallRow({ call, onLoadDetails }: { call: ToolCall; onLoadDetails?: () => Promise<void> }) {
   const c = useThemeColors();
   const [open, setOpen] = useState(false);
   const live = call.status === "running" || call.status === "pending";
@@ -69,8 +69,7 @@ function ToolCallRow({ call }: { call: ToolCall }) {
   const started = call.startedAt ? Date.parse(call.startedAt) : NaN;
   const finished = call.finishedAt ? Date.parse(call.finishedAt) : NaN;
   const duration = Number.isFinite(started) ? (Number.isFinite(finished) ? finished - started : live ? now - started : NaN) : NaN;
-  const input = open ? preview(call.input) : "";
-  const output = open ? preview(call.error ?? call.output) : "";
+  const { input, output, missing } = open ? toolDetails(call) : { input: "", output: "", missing: false };
   return (
     <Pressable
       accessibilityRole="button" accessibilityState={{ expanded: open }}
@@ -89,10 +88,38 @@ function ToolCallRow({ call }: { call: ToolCall }) {
         <View style={{ gap: 6 }}>
           {input ? <PreviewBox label="Input" text={input} /> : null}
           {output ? <PreviewBox label={call.error ? "Error" : "Output"} text={output} tone={call.error ? c.red : undefined} /> : null}
-          {!input && !output ? <Text style={{ color: c.muted, fontSize: 12 }}>No details yet</Text> : null}
+          {missing && onLoadDetails ? <MissingDetails onLoad={onLoadDetails} /> : null}
+          {!input && !output && !missing ? <Text style={{ color: c.muted, fontSize: 12 }}>No details yet</Text> : null}
         </View>
       )}
     </Pressable>
+  );
+}
+
+/** Stands in for the values an open row still has to load, and loads them. */
+function MissingDetails({ onLoad }: { onLoad: () => Promise<void> }) {
+  const c = useThemeColors();
+  const { connection } = useHelm();
+  const online = connection.state === "online";
+  const [error, setError] = useState<string>();
+  const [attempt, setAttempt] = useState(0);
+  const load = useRef(onLoad);
+  load.current = onLoad;
+  // Also tries again when the pod or its event stream comes back.
+  useEffect(() => {
+    if (!online) return;
+    let active = true;
+    setError(undefined);
+    load.current().catch((failure) => { if (active) setError(errorText(failure)); });
+    return () => { active = false; };
+  }, [attempt, connection.revision, connection.streaming, online]);
+  if (!online) return <Text style={{ color: c.muted, fontSize: 12 }}>Offline. Details load when the pod reconnects.</Text>;
+  if (error === undefined) return <Text accessibilityLiveRegion="polite" style={{ color: c.muted, fontSize: 12 }}>Loading details…</Text>;
+  return (
+    <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
+      <Text accessibilityLiveRegion="polite" style={{ flex: 1, color: c.red, fontSize: 12 }}>Could not load details: {error}</Text>
+      <Button label="Retry" size="sm" onPress={() => setAttempt((count) => count + 1)} />
+    </View>
   );
 }
 
@@ -107,12 +134,12 @@ function PreviewBox({ label, text, tone }: { label: string; text: string; tone?:
 }
 
 /** Live and completed tool calls for one message, each expandable to an input/output preview. */
-export function ToolCallGroup({ toolCalls }: { toolCalls: ToolCall[] }) {
+export function ToolCallGroup({ toolCalls, onLoadDetails }: { toolCalls: ToolCall[]; onLoadDetails?: () => Promise<void> }) {
   const c = useThemeColors();
   if (!toolCalls.length) return null;
   return (
     <View style={{ borderWidth: 1, borderColor: c.line, borderRadius: 12, paddingVertical: 4, backgroundColor: c.panel }}>
-      {toolCalls.map((call) => <ToolCallRow key={call.id} call={call} />)}
+      {toolCalls.map((call) => <ToolCallRow key={call.id} call={call} onLoadDetails={onLoadDetails} />)}
     </View>
   );
 }
@@ -260,10 +287,12 @@ function TypingDots() {
 }
 
 /** One message bubble (owner right, agent left, system centered) with markdown, tool calls and attachments. */
-export const MessageBubble = memo(function MessageBubble({ message, streaming = false, roleName }: {
+export const MessageBubble = memo(function MessageBubble({ message, streaming = false, roleName, onLoadDetails }: {
   message: { id: string } & Pick<ThreadMessage, "authorType" | "authorName" | "content" | "createdAt"> & Partial<Pick<ThreadMessage, "attachments" | "toolCalls">>;
   streaming?: boolean;
   roleName?: string;
+  /** Loads tool values the message came without. Must be stable, or every bubble re-renders. */
+  onLoadDetails?: (messageId: MessageId) => Promise<void>;
 }) {
   const c = useThemeColors();
   const [copied, setCopied] = useState(false);
@@ -303,7 +332,7 @@ export const MessageBubble = memo(function MessageBubble({ message, streaming = 
           paddingHorizontal: 12, paddingVertical: 10,
         }}
       >
-        {toolCalls.length > 0 && <ToolCallGroup toolCalls={toolCalls} />}
+        {toolCalls.length > 0 && <ToolCallGroup toolCalls={toolCalls} onLoadDetails={onLoadDetails && (() => onLoadDetails(message.id as MessageId))} />}
         {message.content ? <MarkdownText text={message.content} /> : streaming && !toolCalls.length ? <TypingDots /> : null}
         {streaming && message.content ? <Text style={{ color: c.accent, fontSize: 14 }}>▍</Text> : null}
         {attachments.length > 0 && (

@@ -77,7 +77,7 @@ mock.module("react-native", () => ({
   useColorScheme: () => "dark",
   View: host("View"), Text: host("Text"), Pressable: host("Pressable"), ScrollView: host("ScrollView"),
   TextInput: host("TextInput"), Modal: host("Modal"), ActivityIndicator: host("ActivityIndicator"),
-  KeyboardAvoidingView: host("KeyboardAvoidingView"), RefreshControl: host("RefreshControl"), Switch: host("Switch"),
+  KeyboardAvoidingView: host("KeyboardAvoidingView"), RefreshControl: host("RefreshControl"), Switch: host("Switch"), FlatList: host("FlatList"),
 }));
 mock.module("react-native-safe-area-context", () => ({
   SafeAreaView: host("SafeAreaView"), useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }),

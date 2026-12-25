@@ -1,0 +1,50 @@
+/**
+ * Renders the phone's real components into happy-dom, with each native view as a plain element, so a test can read
+ * text and call press handlers. Layout, gestures and native behaviour are not covered.
+ */
+import { mock } from "bun:test";
+import "./native-mocks";
+import { createElement, Fragment, type ReactNode } from "react";
+
+type Props = Record<string, unknown> & { children?: ReactNode | ((state: { pressed: boolean }) => ReactNode) };
+// These fakes stay in place for test files that run later in the same process, so they must do all that `native-mocks` does.
+/** Keeps the handlers readable on the element (see `press`) but away from React DOM, which rejects native styles. */
+const view = (name: string) => ({ children, accessibilityLabel, onPress, accessibilityState }: Props) => createElement("div", {
+  "data-view": name, "aria-label": accessibilityLabel as string, "aria-expanded": (accessibilityState as { expanded?: boolean })?.expanded,
+  ref: (node: Pressable | null) => { if (node) node.press = onPress as () => void; },
+}, typeof children === "function" ? children({ pressed: false }) : children);
+interface Pressable extends HTMLElement { press?: () => void }
+
+interface ListProps { data: unknown[]; renderItem: (row: { item: unknown }) => ReactNode; keyExtractor: (item: unknown) => string; ListHeaderComponent?: ReactNode; ListFooterComponent?: ReactNode }
+const FlatList = ({ data, renderItem, keyExtractor, ListHeaderComponent, ListFooterComponent }: ListProps) => createElement(Fragment, null,
+  ListHeaderComponent, data.map((item) => createElement(Fragment, { key: keyExtractor(item) }, renderItem({ item }))), ListFooterComponent);
+
+const native = await import("react-native") as unknown as Record<string, unknown>;
+const views = ["View", "Text", "Pressable", "ScrollView", "TextInput", "Modal", "ActivityIndicator", "KeyboardAvoidingView", "RefreshControl"];
+mock.module("react-native", () => ({ ...native, ...Object.fromEntries(views.map((name) => [name, view(name)])), FlatList }));
+
+const GLOBALS = ["window", "document", "navigator", "HTMLElement", "HTMLIFrameElement", "Element", "Node", "Event"] as const;
+const resolve = (name: string, from: string) => import(Bun.resolveSync(name, `${import.meta.dir}/../../../../${from}`));
+
+/** Mounts `node`; `close` unmounts it and removes the DOM globals again. */
+export async function openScreen(node: ReactNode) {
+  const { Window } = await resolve("happy-dom", "desktop") as { Window: new (options: object) => Record<string, unknown> & { happyDOM: { close(): Promise<void> } } };
+  const window = new Window({ url: "http://localhost/" });
+  const saved = GLOBALS.map((name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)] as const);
+  for (const name of GLOBALS) Object.defineProperty(globalThis, name, { configurable: true, writable: true, value: name === "window" ? window : window[name] });
+  const { createRoot } = await resolve("react-dom/client", "mobile") as { createRoot(element: Element): { render(node: ReactNode): void; unmount(): void } };
+  const element = document.createElement("div");
+  document.body.append(element);
+  const root = createRoot(element);
+  root.render(node);
+  return {
+    text: () => element.textContent ?? "",
+    labelled: (label: string) => [...element.querySelectorAll<Pressable>(`[aria-label="${label}"]`)],
+    async close() {
+      root.unmount();
+      await new Promise((done) => setTimeout(done, 5));
+      for (const [name, descriptor] of saved) descriptor ? Object.defineProperty(globalThis, name, descriptor) : Reflect.deleteProperty(globalThis, name);
+      await window.happyDOM.close();
+    },
+  };
+}
