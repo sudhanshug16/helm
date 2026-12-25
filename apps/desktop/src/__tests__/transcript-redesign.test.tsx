@@ -79,29 +79,69 @@ describe("Capped Auto-Open Live WorkLog + ×N dedup", () => {
     expect(LIVE_TOOL_STEP_WINDOW).toBe(6);
     expect(collapseConsecutiveTools([])).toEqual([]);
 
-    const c1 = toolCall("c1", { tool: "grep", inputLine: "TODO src/" });
-    const c2 = toolCall("c2", { tool: "grep", inputLine: "TODO src/" });
-    const c3 = toolCall("c3", { tool: "grep", inputLine: "TODO src/" });
-    const c4 = toolCall("c4", { tool: "grep", inputLine: "FIXME src/" });
-    const c5 = toolCall("c5", { tool: "grep", inputLine: "TODO src/" });
+    const c1 = toolCall("c1", { tool: "grep", input: { query: "TODO", path: "src/" } });
+    const c2 = toolCall("c2", { tool: "grep", input: { query: "TODO", path: "src/" } });
+    const c3 = toolCall("c3", { tool: "grep", input: { query: "TODO", path: "src/" } });
+    const c4 = toolCall("c4", { tool: "grep", input: { query: "FIXME", path: "src/" } });
+    const c5 = toolCall("c5", { tool: "grep", input: { query: "TODO", path: "src/" } });
     const collapsed = collapseConsecutiveTools([c1, c2, c3, c4, c5]);
     expect(collapsed).toEqual([
-      { call: c3, count: 3 },
-      { call: c4, count: 1 },
-      { call: c5, count: 1 },
+      { call: c3, calls: [c1, c2, c3], count: 3 },
+      { call: c4, calls: [c4], count: 1 },
+      { call: c5, calls: [c5], count: 1 },
+    ]);
+
+    // Different files sharing a >60-char prefix MUST NEVER be falsely collapsed into ×N!
+    const longPrefix = "/Users/sudhanshug16/.gemini/antigravity-cli/mcp/helm/";
+    const r1 = toolCall("r1", { tool: "acp.read", input: { title: `File ${longPrefix}helm_task_get.json`, input: { Path: `${longPrefix}helm_task_get.json` } } });
+    const r2 = toolCall("r2", { tool: "acp.read", input: { title: `File ${longPrefix}helm_task_list.json`, input: { Path: `${longPrefix}helm_task_list.json` } } });
+    const r3 = toolCall("r3", { tool: "acp.read", input: { title: `File ${longPrefix}helm_project_list.json`, input: { Path: `${longPrefix}helm_project_list.json` } } });
+    expect(collapseConsecutiveTools([r1, r2, r3])).toEqual([
+      { call: r1, calls: [r1], count: 1 },
+      { call: r2, calls: [r2], count: 1 },
+      { call: r3, calls: [r3], count: 1 },
+    ]);
+
+    // Truncated inputLine (omitted input ending with "…") is never collapsed either.
+    const t1 = toolCall("t1", { tool: "acp.read", input: null, omitted: ["input"], inputLine: "title: File Users/sudhanshug16/.gemini/antigravity-cli/mcp/…" });
+    const t2 = toolCall("t2", { tool: "acp.read", input: null, omitted: ["input"], inputLine: "title: File Users/sudhanshug16/.gemini/antigravity-cli/mcp/…" });
+    expect(collapseConsecutiveTools([t1, t2])).toEqual([
+      { call: t1, calls: [t1], count: 1 },
+      { call: t2, calls: [t2], count: 1 },
     ]);
 
     // Never collapse running, pending, blocked, or failed calls even when identical.
     for (const status of ["running", "pending", "blocked", "failed"] as const) {
       const a = toolCall("a", { tool: "run", input: { cmd: "test" }, status });
       const b = toolCall("b", { tool: "run", input: { cmd: "test" }, status });
-      expect(collapseConsecutiveTools([a, b])).toEqual([{ call: a, count: 1 }, { call: b, count: 1 }]);
+      expect(collapseConsecutiveTools([a, b])).toEqual([{ call: a, calls: [a], count: 1 }, { call: b, calls: [b], count: 1 }]);
     }
 
     // Succeeded followed by running of the same call stay separate.
     const ok = toolCall("ok", { tool: "run", input: { cmd: "test" }, status: "succeeded" });
     const live = toolCall("live", { tool: "run", input: { cmd: "test" }, status: "running" });
-    expect(collapseConsecutiveTools([ok, live])).toEqual([{ call: ok, count: 1 }, { call: live, count: 1 }]);
+    expect(collapseConsecutiveTools([ok, live])).toEqual([{ call: ok, calls: [ok], count: 1 }, { call: live, calls: [live], count: 1 }]);
+  });
+
+  test("expanding a genuinely repeated ×N step shows every individual call (#1..#N) with its own output", async () => {
+    const calls: ToolCall[] = [
+      toolCall("p1", { tool: "bash", input: { command: "git status" }, output: "first output", startedAt: "2026-12-25T11:18:01.000Z" }),
+      toolCall("p2", { tool: "bash", input: { command: "git status" }, output: "second output", startedAt: "2026-12-25T11:18:03.000Z" }),
+      toolCall("p3", { tool: "bash", input: { command: "git status" }, output: "third output", startedAt: "2026-12-25T11:18:05.000Z" }),
+    ];
+    const { container } = await dom.mount(<LiveToolFeed calls={calls} />);
+    const rowBtn = container.querySelector<HTMLButtonElement>('[data-live-tool-call="p3"] > button')!;
+    expect(rowBtn.querySelector('[data-tool-repeat="3"]')?.textContent).toBe("×3");
+    await click(rowBtn);
+    const list = container.querySelector('[data-tool-repeat-list="3"]')!;
+    expect(list).not.toBeNull();
+    expect(list.querySelectorAll("[data-tool-repeat-item]")).toHaveLength(3);
+    // Latest (#3) is expanded immediately; clicking #1 reveals call #1's distinct output.
+    expect(list.textContent).toContain("third output");
+    expect(list.textContent).not.toContain("first output");
+    const firstItemBtn = list.querySelector<HTMLButtonElement>('[data-tool-repeat-item="1"] > button')!;
+    await click(firstItemBtn);
+    expect(list.textContent).toContain("first output");
   });
 
   test("LiveToolFeed renders on crisp left track, shows ×N badges, tints running row, and caps to 6 steps with toggle", async () => {
@@ -111,9 +151,9 @@ describe("Capped Auto-Open Live WorkLog + ×N dedup", () => {
       toolCall("s3", { tool: "read_file", inputLine: "c.ts" }),
       toolCall("s4", { tool: "read_file", inputLine: "d.ts" }),
       toolCall("s5", { tool: "read_file", inputLine: "e.ts" }),
-      toolCall("s6", { tool: "grep", inputLine: "foo" }),
-      toolCall("s7", { tool: "grep", inputLine: "foo" }),
-      toolCall("s8", { tool: "grep", inputLine: "foo" }),
+      toolCall("s6", { tool: "grep", input: { query: "foo" } }),
+      toolCall("s7", { tool: "grep", input: { query: "foo" } }),
+      toolCall("s8", { tool: "grep", input: { query: "foo" } }),
       toolCall("s9", { tool: "edit_file", inputLine: "z.ts" }),
       toolCall("s10", { tool: "run_tests", inputLine: "bun test", status: "running" }),
     ];

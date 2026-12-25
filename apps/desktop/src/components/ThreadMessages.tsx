@@ -1,7 +1,7 @@
 import { createContext, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
 import type { LucideIcon } from "lucide-react";
 import { AlertTriangle, AppWindow, ArrowDown, Check, ChevronDown, ChevronRight, Copy, Crosshair, ExternalLink, Eye, FilePenLine, FileText, GitBranch, Globe, History, ListTodo, MessageSquare, Quote, RotateCcw, Search, Sparkles, Terminal, Wrench } from "lucide-react";
-import { isTerminalRunStatus, type AgentRun, type ThreadId, type ThreadMessage, type ToolCall, toolInputLine } from "@helm/protocol";
+import { isTerminalRunStatus, type AgentRun, type ThreadId, type ThreadMessage, type ToolCall } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { parseMessageTabContext, urlHost, type MessageTabRef } from "../lib/browser";
 import { dateTime, formatTokenCount, isMac, latestRun, runTokenUsage, shortTime } from "../lib/presentation";
@@ -139,32 +139,65 @@ function useWholeCall(call: ToolCall, source: ToolCallSource | undefined, open: 
 export const LIVE_TOOL_STEP_WINDOW = 6;
 
 export interface CollapsedToolStep {
+  /** Representative (latest) call for header display. */
   call: ToolCall;
+  /** Every individual call collapsed into this step, in chronological order (`calls.length === count`). */
+  calls: ToolCall[];
   count: number;
 }
 
-function toolStepSignature(call: ToolCall): string {
-  return `${call.tool}\0${call.inputLine ?? toolInputLine(call.input) ?? ""}`;
+function canonicalInputKey(value: unknown): string {
+  if (value === undefined) return "undefined";
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(canonicalInputKey).join(",")}]`;
+  const entries = Object.entries(value as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b));
+  return `{${entries.map(([k, v]) => `${JSON.stringify(k)}:${canonicalInputKey(v)}`).join(",")}}`;
 }
 
 /**
- * Collapse consecutive settled (`succeeded`) identical calls (same tool name and input preview)
- * into `{ call: lastCall, count }`. Running, pending, blocked, and failed calls are never collapsed.
+ * Exact identity key for consecutive call deduplication.
+ * Uses the full untruncated `call.input` so two calls with long shared prefixes (e.g. reading different files in
+ * the same directory) are NEVER falsely collapsed. Returns `undefined` when an omitted/budgeted `inputLine` was
+ * truncated (`…`), because the truncated suffix could differ.
+ */
+function toolStepSignature(call: ToolCall): string | undefined {
+  if (call.omitted?.includes("input")) {
+    if (!call.inputLine || call.inputLine.endsWith("…")) return undefined;
+    return `${call.tool}\0line:${call.inputLine}`;
+  }
+  if (call.input !== undefined && call.input !== null) {
+    return `${call.tool}\0json:${canonicalInputKey(call.input)}`;
+  }
+  if (call.inputLine !== undefined) {
+    if (call.inputLine.endsWith("…")) return undefined;
+    return `${call.tool}\0line:${call.inputLine}`;
+  }
+  return `${call.tool}\0empty`;
+}
+
+/**
+ * Collapse consecutive settled (`succeeded`) identical calls (same tool name and full untruncated input)
+ * into `{ call: lastCall, calls: [...allCalls], count }`. Running, pending, blocked, failed, and
+ * truncated-input calls are never collapsed.
  */
 export function collapseConsecutiveTools(calls: readonly ToolCall[]): CollapsedToolStep[] {
   const out: CollapsedToolStep[] = [];
+  let prevSig: string | undefined;
   for (const call of calls) {
+    const sig = call.status === "succeeded" ? toolStepSignature(call) : undefined;
     const prev = out.at(-1);
     if (
-      call.status === "succeeded" &&
+      sig !== undefined &&
       prev &&
       prev.call.status === "succeeded" &&
-      toolStepSignature(prev.call) === toolStepSignature(call)
+      prevSig === sig
     ) {
       prev.call = call;
+      prev.calls.push(call);
       prev.count += 1;
     } else {
-      out.push({ call, count: 1 });
+      out.push({ call, calls: [call], count: 1 });
+      prevSig = sig;
     }
   }
   return out;
@@ -187,19 +220,60 @@ const toolKindIcon: Record<ToolFormatKind, LucideIcon> = {
   generic: Wrench,
 };
 
-export function ToolCallRow({ call, source, defaultOpen = false, live = false, count = 1 }: {
-  call: ToolCall; source?: ToolCallSource; defaultOpen?: boolean; live?: boolean; count?: number;
+function ToolCallInspector({ call, source }: { call: ToolCall; source?: ToolCallSource }) {
+  const { whole, error: loadError, retry } = useWholeCall(call, source, true);
+  const online = useHelmStore((state) => state.streamOnline);
+  useResized(true, !!whole, loadError);
+  return <div className="mt-1 mb-1.5 ml-2 flex min-w-0 flex-col gap-2.5 rounded-lg border border-line bg-code p-3 font-mono text-2xs leading-[1.55] animate-fade-in">
+    <p className="font-sans text-2xs text-fg-3">{call.tool} · {toolStatusLabel[call.status]}{call.startedAt ? ` · ${dateTime(call.startedAt)}` : ""}</p>
+    {!whole && (loadError
+      ? <div role="alert" data-tool-details="failed" className="flex items-center gap-2 font-sans text-fg-2 select-none">
+        <span className="min-w-0 flex-1">{online ? `Could not load the details. ${loadError}` : "Not connected. The details load when the pod is back."}</span>
+        <button type="button" className="btn h-6 shrink-0 px-2 text-2xs" onClick={retry}><RotateCcw size={11} /> Retry</button>
+      </div>
+      : <p role="status" data-tool-details="loading" className="flex items-center gap-2 font-sans text-fg-3 select-none"><Spinner size={11} /> Loading details…</p>)}
+    {whole && whole.input !== undefined && <InspectorBlock label="Input">
+      <pre className="max-h-[200px] overflow-auto whitespace-pre-wrap text-fg-2 selectable">{pretty(whole.input)}</pre></InspectorBlock>}
+    {whole && whole.output !== undefined && <InspectorBlock label="Output">
+      <pre className="max-h-[200px] overflow-auto whitespace-pre-wrap text-fg-2 selectable">{pretty(whole.output)}</pre></InspectorBlock>}
+    {call.error && <InspectorBlock label="Error" tone="bad"><p className="whitespace-pre-wrap text-bad selectable">{call.error}</p></InspectorBlock>}
+  </div>;
+}
+
+function RepeatedCallSubRow({ call, index, total, defaultOpen = false }: {
+  call: ToolCall; index: number; total: number; defaultOpen?: boolean;
 }) {
   const [open, setOpen] = useState(defaultOpen);
-  const { whole, error: loadError, retry } = useWholeCall(call, source, open);
-  const online = useHelmStore((state) => state.streamOnline);
-  useResized(open, open && !!whole, loadError);
+  useResized(open);
+  const isLatest = index === total - 1;
+  return <div className="flex min-w-0 max-w-full flex-col" data-tool-repeat-item={index + 1}>
+    <button type="button" onClick={() => setOpen((value) => !value)} aria-expanded={open}
+      className="flex h-6 min-w-0 max-w-full items-center gap-2 rounded-md px-2 text-left text-2xs text-fg-3 transition-colors hover:bg-hover hover:text-fg-2">
+      <ToolStatusMark status={call.status} />
+      <span className="shrink-0 font-mono font-medium text-fg-2 tnum">#{index + 1}</span>
+      {call.startedAt && <time className="min-w-0 truncate tnum" dateTime={call.startedAt} title={dateTime(call.startedAt)}>{shortTime(call.startedAt)}</time>}
+      {isLatest && <span className="shrink-0 rounded bg-hover px-1 text-[10px] text-fg-3">latest</span>}
+      <span className="flex-1" />
+      <ToolElapsed call={call} />
+      <ChevronRight size={10} className={cx("shrink-0 text-fg-3 transition-transform duration-150", open && "rotate-90")} />
+    </button>
+    {open && <ToolCallInspector call={call} />}
+  </div>;
+}
+
+export function ToolCallRow({ call, calls, source, defaultOpen = false, live = false, count = 1 }: {
+  call: ToolCall; calls?: readonly ToolCall[]; source?: ToolCallSource; defaultOpen?: boolean; live?: boolean; count?: number;
+}) {
+  const [open, setOpen] = useState(defaultOpen);
+  useResized(open);
   const formatted = useMemo(() => formatToolCall(call), [call]);
   const Icon = toolKindIcon[formatted.kind];
   const activeRunning = live && call.status === "running";
+  const items = calls && calls.length > 1 ? calls : undefined;
+  const repeatCount = items ? items.length : count;
   return <div className="flex min-w-0 max-w-full flex-col" data-tool-call={call.status} {...(live && { "data-live-tool-call": call.id })}>
     <button type="button" onClick={() => setOpen((value) => !value)} aria-expanded={open}
-      title={call.error ?? `${call.tool} · ${call.status}`}
+      title={call.error ?? `${call.tool} · ${call.status}${repeatCount > 1 ? ` · ${repeatCount} identical calls` : ""}`}
       className={cx(
         "group/tool flex h-7 min-w-0 max-w-full items-center gap-2 rounded-md px-2 text-left text-xs transition-colors",
         activeRunning ? "border border-info/20 bg-info-soft/50 hover:bg-info-soft/70" : "hover:bg-hover",
@@ -207,26 +281,17 @@ export function ToolCallRow({ call, source, defaultOpen = false, live = false, c
       <ToolStatusMark status={call.status} />
       <Icon size={12} strokeWidth={1.8} className="shrink-0 text-fg-3 group-hover/tool:text-fg-2" />
       <span className="shrink-0 text-xs font-medium text-fg-2 group-hover/tool:text-fg">{formatted.verb}</span>
-      {count > 1 && <span data-tool-repeat={count} className="shrink-0 rounded bg-hover px-1 font-mono text-[10px] font-medium text-fg-3 tnum">×{count}</span>}
+      {repeatCount > 1 && <span data-tool-repeat={repeatCount} className="shrink-0 rounded bg-hover px-1 font-mono text-[10px] font-medium text-fg-3 tnum">×{repeatCount}</span>}
       <span className="min-w-0 flex-1 truncate font-mono text-2xs text-fg-3">{formatted.detail}</span>
       <ToolElapsed call={call} />
       {call.status !== "succeeded" && <Pill tone={toolStatusTone[call.status]} className="h-[18px] px-1.5">{toolStatusLabel[call.status]}</Pill>}
       <ChevronRight size={11} className={cx("shrink-0 text-fg-3 transition-transform duration-150", open && "rotate-90")} />
     </button>
-    {open && <div className="mt-1 mb-1.5 ml-2 flex min-w-0 flex-col gap-2.5 rounded-lg border border-line bg-code p-3 font-mono text-2xs leading-[1.55] animate-fade-in">
-      <p className="font-sans text-2xs text-fg-3">{call.tool} · {toolStatusLabel[call.status]}{call.startedAt ? ` · ${dateTime(call.startedAt)}` : ""}</p>
-      {!whole && (loadError
-        ? <div role="alert" data-tool-details="failed" className="flex items-center gap-2 font-sans text-fg-2 select-none">
-          <span className="min-w-0 flex-1">{online ? `Could not load the details. ${loadError}` : "Not connected. The details load when the pod is back."}</span>
-          <button type="button" className="btn h-6 shrink-0 px-2 text-2xs" onClick={retry}><RotateCcw size={11} /> Retry</button>
-        </div>
-        : <p role="status" data-tool-details="loading" className="flex items-center gap-2 font-sans text-fg-3 select-none"><Spinner size={11} /> Loading details…</p>)}
-      {whole && whole.input !== undefined && <InspectorBlock label="Input">
-        <pre className="max-h-[200px] overflow-auto whitespace-pre-wrap text-fg-2 selectable">{pretty(whole.input)}</pre></InspectorBlock>}
-      {whole && whole.output !== undefined && <InspectorBlock label="Output">
-        <pre className="max-h-[200px] overflow-auto whitespace-pre-wrap text-fg-2 selectable">{pretty(whole.output)}</pre></InspectorBlock>}
-      {call.error && <InspectorBlock label="Error" tone="bad"><p className="whitespace-pre-wrap text-bad selectable">{call.error}</p></InspectorBlock>}
-    </div>}
+    {open && (items
+      ? <div data-tool-repeat-list={items.length} className="mt-1 mb-1.5 ml-3 flex min-w-0 max-w-full flex-col gap-0.5 border-l border-line pl-2 animate-fade-in">
+        {items.map((item, idx) => <RepeatedCallSubRow key={item.id} call={item} index={idx} total={items.length} defaultOpen={idx === items.length - 1} />)}
+      </div>
+      : <ToolCallInspector call={call} source={source} />)}
   </div>;
 }
 
@@ -575,7 +640,7 @@ export function LiveToolFeed({ calls }: { calls: readonly ToolCall[] }) {
       className="inline-flex h-6 items-center gap-1.5 self-start rounded-md px-2 text-2xs font-medium text-fg-3 transition-colors hover:bg-hover hover:text-fg-2">
       {showAll ? "Show fewer steps" : `+${hidden} earlier ${hidden === 1 ? "step" : "steps"}`}
     </button>}
-    {visible.map(({ call, count }) => <ToolCallRow key={call.id} call={call} count={count} live />)}
+    {visible.map(({ call, calls: stepCalls, count }) => <ToolCallRow key={call.id} call={call} calls={stepCalls} count={count} live />)}
   </div>;
 }
 
