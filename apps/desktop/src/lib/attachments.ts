@@ -4,7 +4,7 @@ import type { Attachment } from "@helm/protocol";
 /** Largest file a pod accepts (`MAX_ATTACHMENT_BYTES` in helmd). */
 export const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
 
-export type UploadFile = (file: File) => Promise<Attachment>;
+export type UploadFile = (file: File, signal: AbortSignal) => Promise<Attachment>;
 
 /** `812 B`, `48 KB`, `3.2 MB`; empty when unknown. */
 export function formatBytes(bytes?: number): string {
@@ -163,7 +163,13 @@ function patch(id: string, change: Partial<PendingAttachment>) {
   }
 }
 
-const release = (item: PendingAttachment) => { if (item.previewUrl) URL.revokeObjectURL(item.previewUrl); };
+/** Uploads still running, by item id. */
+const uploads = new Map<string, AbortController>();
+
+const release = (item: PendingAttachment) => {
+  uploads.get(item.id)?.abort();
+  if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+};
 
 function upload(item: PendingAttachment, send: UploadFile) {
   if (item.sizeBytes > MAX_ATTACHMENT_BYTES) {
@@ -171,10 +177,12 @@ function upload(item: PendingAttachment, send: UploadFile) {
     return;
   }
   patch(item.id, { status: "uploading", error: undefined });
-  void Promise.resolve().then(() => send(item.file)).then(
+  const cancel = new AbortController();
+  uploads.set(item.id, cancel);
+  void Promise.resolve().then(() => send(item.file, cancel.signal)).then(
     (attachment) => patch(item.id, { status: "ready", attachment }),
     (error: unknown) => patch(item.id, { status: "error", error: error instanceof Error ? error.message : String(error) }),
-  );
+  ).finally(() => { if (uploads.get(item.id) === cancel) uploads.delete(item.id); });
 }
 
 export const getPendingAttachments = (key: string): readonly PendingAttachment[] => pending.get(key) ?? NONE;

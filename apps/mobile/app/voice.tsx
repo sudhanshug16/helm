@@ -382,7 +382,7 @@ export default function VoiceScreen() {
                     <Button label={dictation.mode === "agent" ? "Stop & send" : "Stop"} tone="primary" onPress={() => void toggleMic()} />
                   </View>
                 </>
-              ) : null}
+              ) : dictation.phase === "transcribing" ? <Button label="Cancel" onPress={() => void controller.cancelRecording()} /> : null}
             </View>
             {dictation.lastError ? (
               <Banner

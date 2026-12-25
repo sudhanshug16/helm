@@ -1,5 +1,6 @@
 import {
-  Attachment, DaemonSystemMethods, HelmServerFrame, newId, normalizePodUrl, parseRpcParams, PROTOCOL_VERSION, RpcMethods, RpcResponse,
+  Attachment, DaemonSystemMethods, HelmServerFrame, LARGE_BODY_BYTES, newId, normalizePodUrl, parseRpcParams, PROTOCOL_VERSION, RpcMethods, RpcResponse,
+  uploadLimitMs, uploadRequest,
   type DaemonSystemInput, type DaemonSystemMethod, type DaemonSystemOutput,
   type ClientUpdateRegistration, type HelmStreamEvent, type RpcErrorCode, type RpcInput, type RpcMethod, type RpcOutput,
 } from "@helm/protocol";
@@ -124,7 +125,10 @@ export interface HelmTransport {
   call<M extends RpcMethod>(method: M, params: RpcInput<M>, signal?: AbortSignal): Promise<RpcOutput<M>>;
 }
 
-type FetchRequest = (url: string, init: RequestInit) => Promise<Response>;
+/** `onProgress` is passed for a large request body, and called while the request moves in either direction. */
+type FetchRequest = (url: string, init: RequestInit, onProgress?: () => void) => Promise<Response>;
+
+const defaultRequest: FetchRequest = (url, init, onProgress) => onProgress ? uploadRequest(url, init, onProgress) : globalThis.fetch(url, init);
 
 interface StreamCallbacks {
   event(event: HelmStreamEvent): void;
@@ -137,6 +141,26 @@ interface StreamCallbacks {
 const RPC_TIMEOUT_MS = 6500;
 /** Longest a reply may keep arriving: about 3.6 MB at 256 kbit/s. */
 const MAX_REPLY_MS = 120_000;
+/** Longest silence during a file upload, including the wait for the pod's answer. */
+const UPLOAD_SILENCE_MS = 120_000;
+
+/** Aborts a request when nothing `moved` for `silenceMs`, when its `limit` is over, or when the caller's signal does. */
+function watchRequest(silenceMs: number, message: string, signal?: AbortSignal) {
+  const controller = new AbortController();
+  const abort = () => controller.abort(signal?.reason);
+  if (signal?.aborted) abort();
+  signal?.addEventListener("abort", abort, { once: true });
+  const expire = () => controller.abort(new Error(message));
+  let silence = setTimeout(expire, silenceMs);
+  let whole: ReturnType<typeof setTimeout> | undefined;
+  return {
+    signal: controller.signal,
+    // A request that still moves over a slow link is not a dead pod.
+    moved: () => { clearTimeout(silence); silence = setTimeout(expire, silenceMs); },
+    limit: (ms: number) => { clearTimeout(whole); whole = setTimeout(expire, ms); },
+    stop: () => { clearTimeout(silence); clearTimeout(whole); signal?.removeEventListener("abort", abort); },
+  };
+}
 
 /** Methods that wait on a model, a network service or a child process, so their reply may start after `RPC_TIMEOUT_MS`. */
 const SLOW_RPC_TIMEOUT_MS: Partial<Record<DaemonSystemMethod, number>> = {
@@ -190,7 +214,7 @@ export class HelmClient implements HelmTransport {
 
   constructor(
     readonly origin: string,
-    private readonly request: FetchRequest = globalThis.fetch.bind(globalThis),
+    private readonly request: FetchRequest = defaultRequest,
     private readonly token?: string,
     private readonly registration?: ClientUpdateRegistration,
   ) {}
@@ -209,19 +233,10 @@ export class HelmClient implements HelmTransport {
 
   private async requestRpc(method: string, params: unknown, signal?: AbortSignal, timeoutMs = RPC_TIMEOUT_MS): Promise<unknown> {
     const id = newId("command");
-    const payload = { id, method, params };
-    const controller = new AbortController();
-    const abort = () => controller.abort(signal?.reason);
-    if (signal?.aborted) abort();
-    signal?.addEventListener("abort", abort, { once: true });
-    const expire = () => controller.abort(new Error("Daemon request timed out."));
-    let silence = setTimeout(expire, timeoutMs);
-    let whole: ReturnType<typeof setTimeout> | undefined;
-    // A reply that is still arriving over a slow link is not a dead pod.
-    const received = () => {
-      clearTimeout(silence);
-      silence = setTimeout(expire, timeoutMs);
-    };
+    const body = JSON.stringify({ id, method, params });
+    const large = body.length > LARGE_BODY_BYTES;
+    const watch = watchRequest(timeoutMs, "Daemon request timed out.", signal);
+    if (large) watch.limit(uploadLimitMs(body.length, timeoutMs));
     let response: Response;
     let raw: unknown;
     try {
@@ -232,28 +247,26 @@ export class HelmClient implements HelmTransport {
           ...(this.token && { authorization: `Bearer ${this.token}` }),
           ...(method === "system.update_apply" && this.registration && { "x-helm-client-id": this.registration.clientId }),
         },
-        body: JSON.stringify(payload),
-        signal: controller.signal,
+        body,
+        signal: watch.signal,
         redirect: "error",
-      }).catch((error: unknown) => {
-        if (controller.signal.aborted) throw controller.signal.reason instanceof Error ? controller.signal.reason : error;
+      }, large ? watch.moved : undefined).catch((error: unknown) => {
+        if (watch.signal.aborted) throw watch.signal.reason instanceof Error ? watch.signal.reason : error;
         throw new PodUnreachableError(`No Helm pod is answering at ${this.origin}.`);
       });
       if (response.status === 401) {
         throw new HelmRpcError("unauthorized", this.token ? "The pairing token was rejected by this pod." : "This pod requires a pairing token.");
       }
       if (response.status === 403) throw new HelmRpcError("forbidden", "This pod does not accept requests from this app's origin.");
-      received();
-      whole = setTimeout(expire, Math.max(MAX_REPLY_MS, timeoutMs));
-      raw = await readJson(response, received).catch((error: unknown) => {
-        if (controller.signal.aborted && controller.signal.reason instanceof Error) throw controller.signal.reason;
+      watch.moved();
+      watch.limit(Math.max(MAX_REPLY_MS, timeoutMs));
+      raw = await readJson(response, watch.moved).catch((error: unknown) => {
+        if (watch.signal.aborted && watch.signal.reason instanceof Error) throw watch.signal.reason;
         if (error instanceof PodUnreachableError) throw error;
         throw new Error(`The pod answered with HTTP ${response.status} instead of Helm RPC.`);
       });
     } finally {
-      clearTimeout(silence);
-      clearTimeout(whole);
-      signal?.removeEventListener("abort", abort);
+      watch.stop();
     }
     const envelope = RpcResponse.safeParse(raw);
     if (!envelope.success || envelope.data.id !== id) {
@@ -270,17 +283,18 @@ export class HelmClient implements HelmTransport {
   async uploadAttachment(file: File, signal?: AbortSignal): Promise<Attachment> {
     const form = new FormData();
     form.append("file", file, file.name || "file");
-    const timeout = AbortSignal.timeout(120_000);
+    const watch = watchRequest(UPLOAD_SILENCE_MS, "The upload timed out.", signal);
+    watch.limit(uploadLimitMs(file.size, UPLOAD_SILENCE_MS));
     const response = await this.request(`${this.origin}/api/attachments/upload`, {
       method: "POST",
       ...(this.token && { headers: { authorization: `Bearer ${this.token}` } }),
       body: form,
-      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+      signal: watch.signal,
       redirect: "error",
-    }).catch((error: unknown) => {
+    }, watch.moved).catch((error: unknown) => {
       if (signal?.aborted) throw error;
-      throw new Error(timeout.aborted ? "The upload timed out." : `No Helm pod is answering at ${this.origin}.`);
-    });
+      throw new Error(watch.signal.aborted ? "The upload timed out." : `No Helm pod is answering at ${this.origin}.`);
+    }).finally(watch.stop);
     const body = await response.json().catch(() => undefined) as { attachment?: unknown; error?: unknown } | undefined;
     if (response.status === 401) throw new HelmRpcError("unauthorized", this.token ? "The pairing token was rejected by this pod." : "This pod requires a pairing token.");
     // An older pod has no upload route.

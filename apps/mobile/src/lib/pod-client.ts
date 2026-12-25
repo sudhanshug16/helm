@@ -2,8 +2,8 @@ import AsyncStorage from "@react-native-async-storage/async-storage";
 import * as SecureStore from "expo-secure-store";
 import { Platform } from "react-native";
 import {
-  DaemonSystemMethods, HelmClientFrame, HelmServerFrame, PROTOCOL_VERSION, RpcMethods, RpcResponse,
-  newId, parseRpcParams, type DaemonSystemInput, type DaemonSystemMethod, type DaemonSystemOutput, type HelmStreamEvent,
+  DaemonSystemMethods, HelmClientFrame, HelmServerFrame, LARGE_BODY_BYTES, PROTOCOL_VERSION, RpcMethods, RpcResponse,
+  newId, parseRpcParams, uploadLimitMs, uploadRequest, type DaemonSystemInput, type DaemonSystemMethod, type DaemonSystemOutput, type HelmStreamEvent,
   type RpcInput, type RpcMethod, type RpcOutput, type TaskId,
 } from "@helm/protocol";
 import { podRoutes, podSettings, streamUrl, type PodSettings } from "./pod-address";
@@ -681,6 +681,7 @@ export class PodClient {
     return this.fetchPod(settings, path, options, DEFAULT_REQUEST_TIMEOUT_MS, this.session.signal);
   }
 
+  /** `timeoutMs` is how long nothing may happen: a large body that is still being sent restarts it. */
   private async fetchPod(settings: PodSettings, path: string, options: RequestInit, timeoutMs: number, session?: AbortSignal) {
     const controller = new AbortController();
     const abort = () => controller.abort();
@@ -688,14 +689,18 @@ export class PodClient {
     session?.addEventListener("abort", abort, { once: true });
     external?.addEventListener("abort", abort, { once: true });
     if (session?.aborted || external?.aborted) abort();
-    const timer = setTimeout(abort, timeoutMs);
+    let timer = setTimeout(abort, timeoutMs);
+    const moved = () => { clearTimeout(timer); timer = setTimeout(abort, timeoutMs); };
+    const size = typeof options.body === "string" ? options.body.length : 0;
+    const large = size > LARGE_BODY_BYTES;
+    const whole = large ? setTimeout(abort, uploadLimitMs(size, timeoutMs)) : undefined;
     try {
       const headers = new Headers(options.headers);
       headers.set("Authorization", `Bearer ${settings.token}`);
       if (options.body) headers.set("Content-Type", "application/json");
-      const response = await fetch(`${settings.url}${path}`, {
-        ...options, headers, signal: controller.signal, redirect: "error",
-      });
+      const url = `${settings.url}${path}`;
+      const init = { ...options, headers, signal: controller.signal };
+      const response = await (large ? uploadRequest(url, init, moved) : fetch(url, { ...init, redirect: "error" }));
       if (controller.signal.aborted) throw new Error("Pod connection changed");
       return response;
     } catch (error) {
@@ -704,6 +709,7 @@ export class PodClient {
       throw error;
     } finally {
       clearTimeout(timer);
+      clearTimeout(whole);
       session?.removeEventListener("abort", abort);
       external?.removeEventListener("abort", abort);
     }
@@ -712,14 +718,14 @@ export class PodClient {
   /** Posts one JSON-RPC envelope and returns the raw (unvalidated) result. */
   private async postRpc(
     settings: PodSettings | undefined, method: string, params: unknown,
-    timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS,
+    timeoutMs = DEFAULT_REQUEST_TIMEOUT_MS, signal?: AbortSignal,
   ): Promise<unknown> {
     if (!settings) throw new Error("Pair a pod on the Device tab");
     const active = settings === this.settings;
     const session = this.session.signal;
     const id = `mobile-${Date.now()}-${++this.nextId}`;
     const response = await this.fetchPod(settings, podRoutes.rpc, {
-      method: "POST", body: JSON.stringify({ id, method, params }),
+      method: "POST", body: JSON.stringify({ id, method, params }), signal,
     }, timeoutMs, active ? session : undefined);
     const payload: unknown = await response.json().catch(() => undefined);
     if (active && session.aborted) throw new Error("Pod connection changed");
@@ -740,10 +746,10 @@ export class PodClient {
   }
 
   /** Owner-facing daemon system methods (`run.dispatch`, `dictation.*`, `secrets.requests.*`, …) over `/api/rpc`. */
-  async callSystem<M extends DaemonSystemMethod>(method: M, input: DaemonSystemInput<M>): Promise<DaemonSystemOutput<M>> {
+  async callSystem<M extends DaemonSystemMethod>(method: M, input: DaemonSystemInput<M>, signal?: AbortSignal): Promise<DaemonSystemOutput<M>> {
     const { input: inputSchema, output } = DaemonSystemMethods[method];
     const params: unknown = inputSchema.parse(input);
-    const result = await this.postRpc(this.settings, method, params, systemMethodTimeout(method));
+    const result = await this.postRpc(this.settings, method, params, systemMethodTimeout(method), signal);
     return output.parse(result) as DaemonSystemOutput<M>;
   }
 

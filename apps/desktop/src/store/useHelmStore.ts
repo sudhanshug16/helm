@@ -425,7 +425,7 @@ interface HelmStore extends Snapshot {
   call: HelmTransport["call"];
   callSystem: HelmClient["callSystem"];
   /** Upload a file to the connected pod, to send in a message's `attachments`. */
-  uploadAttachment(file: File): Promise<Attachment>;
+  uploadAttachment(file: File, signal?: AbortSignal): Promise<Attachment>;
   refreshLive(): Promise<void>;
   /** Connect to one pod. Without a token, a non-loopback pod gets its saved token or the shared mesh token. */
   connect(url: string, token?: string, opts?: DesktopUpdateRuntime | { notice?: string; updateRuntime?: DesktopUpdateRuntime }): void;
@@ -2169,7 +2169,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     },
     call: (method, params, signal) => withLiveClient((source) => source.call(method, params, signal)),
     callSystem: (method, params, signal) => withLiveClient((source) => source.callSystem(method, params, signal)),
-    uploadAttachment: (file) => withLiveClient((source) => source.uploadAttachment(file)),
+    uploadAttachment: (file, signal) => withLiveClient((source) => source.uploadAttachment(file, signal)),
     refreshLive: async () => { await refreshLive?.(); },
     loadTask: async (id) => {
       const { task, breadcrumbs } = await get().call("tasks.get", { id });

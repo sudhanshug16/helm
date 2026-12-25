@@ -23,6 +23,7 @@ export * from "./role-packs";
 export * from "./skills";
 export * from "./habits";
 export * from "./updates";
+export * from "./upload-request";
 export * from "./semver";
 export * from "./stream";
 export * from "./secret-requests";

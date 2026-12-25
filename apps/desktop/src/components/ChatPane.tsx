@@ -88,7 +88,7 @@ export type ChatPaneSendOptions = {
   messageId: MessageId;
 };
 
-const uploadFile: UploadFile = (file) => useHelmStore.getState().uploadAttachment(file);
+const uploadFile: UploadFile = (file, signal) => useHelmStore.getState().uploadAttachment(file, signal);
 
 /**
  * Helm's one chat body, shared by every chat surface (⌘J Ask Helm, Chat and its pop-out, the Board task

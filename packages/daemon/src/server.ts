@@ -95,7 +95,7 @@ import { EventHub, matchesTopics, type EventFrame } from "./stream/event-hub";
 import { McpClientManager } from "./tools/mcp-client";
 import { MCP_OAUTH_CALLBACK_PATH, McpOAuthManager } from "./tools/mcp-oauth";
 import { CliRunner } from "./tools/cli-runner";
-import { DEFAULT_MAX_BODY_BYTES, limitBody, MAX_WEBHOOK_BODY_BYTES } from "./util/body-limit";
+import { DEFAULT_MAX_BODY_BYTES, limitBody, MAX_WEBHOOK_BODY_BYTES, readJson } from "./util/body-limit";
 import { compressReply } from "./util/compress-reply";
 import { escapeHtml } from "./util/html";
 import { createLogger, errorMessage, type Logger } from "./util/log";
@@ -181,13 +181,17 @@ interface EventBacklog {
   liveChars: number;
 }
 
-/** Most a socket may have waiting (Bun's default). Past it `ws.send` drops the message and returns 0. */
 const CLIP_UPLOAD_PATH = "/api/clips/upload";
+
+/** Most a socket may have waiting (Bun's default). Past it `ws.send` drops the message and returns 0. */
 const WS_BACKPRESSURE_LIMIT = 16 * 1024 * 1024;
 /** A backlog tops the socket up to this much, leaving the rest of the limit for live events and RPC results. */
 const WS_BACKLOG_HIGH_WATER = 1024 * 1024;
 
-type Env = { Variables: Record<string, never>; Bindings: { ip?: string; allowSecretWait?: () => void } };
+/** Longest silence on an HTTP connection. Bun also counts the time a body takes to arrive, however steadily: see `readJson`. */
+const HTTP_IDLE_SEC = 120;
+
+type Env = { Variables: Record<string, never>; Bindings: { ip?: string; allowSecretWait?: () => void; bodyArriving?: () => void } };
 
 const HEARTBEAT_MS = 25_000;
 /** Automation run history older than this is pruned daily… */
@@ -995,7 +999,7 @@ export class HelmDaemon {
     return Bun.serve<WsData>({
       hostname,
       port,
-      idleTimeout: 120,
+      idleTimeout: HTTP_IDLE_SEC,
       // For clips, which are streamed to disk. `limitBody` holds every other route to its own, much lower limit;
       // the margin lets the clip route answer with a message, where Bun would send a bare 413.
       maxRequestBodySize: 2 * MAX_CLIP_UPLOAD_BYTES,
@@ -1288,7 +1292,7 @@ export class HelmDaemon {
       if (server.upgrade(req, { data: { kind: "chrome" } })) return undefined;
       return new Response("Expected WebSocket upgrade", { status: 426 });
     }
-    return this.app.fetch(req, { ip, allowSecretWait: () => server.timeout(req, 0) });
+    return this.app.fetch(req, { ip, allowSecretWait: () => server.timeout(req, 0), bodyArriving: () => server.timeout(req, HTTP_IDLE_SEC) });
   }
 
   /* ================================ websocket ============================== */
@@ -1642,7 +1646,7 @@ export class HelmDaemon {
       if (!owner(c)) return unauthorized(c);
       let body: unknown;
       try {
-        body = await c.req.json();
+        body = await readJson(c.req.raw, c.env?.bodyArriving);
       } catch {
         return c.json({ id: "", ok: false, error: { code: "bad_request", message: "invalid JSON" } }, 400);
       }
