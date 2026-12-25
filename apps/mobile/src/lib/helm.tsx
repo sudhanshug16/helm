@@ -148,6 +148,17 @@ export function HelmSession({ children }: PropsWithChildren) {
 /* Hooks                                                                    */
 /* ------------------------------------------------------------------------ */
 
+/**
+ * Re-renders when `read` returns something new. For text that goes stale without an event, such as "5m ago" or the
+ * pod's uptime: it is read again after every health check, so every 15 seconds and on return to the app.
+ */
+export function usePolled<T extends string | number>(read: () => T): T {
+  return useSyncExternalStore(pod.subscribe, read, read);
+}
+
+/** Re-renders at midnight, for times that are shown without a date only on the same day. */
+export const useToday = () => usePolled(() => new Date().toDateString());
+
 const REFRESH_DEBOUNCE_MS = 300;
 const getBadges = () => streamStore.getSnapshot().badges;
 

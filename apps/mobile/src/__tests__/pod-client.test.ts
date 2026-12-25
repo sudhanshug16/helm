@@ -424,3 +424,47 @@ test("with auto-failover off the client stays on the offline active pod", async 
   await next.restore();
   expect(next.getAutoFailover()).toBe(false);
 });
+
+test("a health check replaces the snapshot only when something in it changed, including fields added later", async () => {
+  const base = healthFixture();
+  let health: Record<string, unknown> = base;
+  let failure: string | undefined;
+  const rpc = installRpc({});
+  restoreFetch = rpc.restore;
+  const pod = client();
+  // Answers past the schema, which drops fields it does not know yet.
+  pod.rpc = (async () => { if (failure) throw new Error(failure); return health; }) as unknown as typeof pod.rpc;
+  await pod.save("https://helm.example", "tok");
+  pod.start();
+  await waitFor(() => pod.getSnapshot().state === "online");
+  let checks = 0;
+  pod.subscribe(() => { checks++; });
+
+  const replaced = async () => {
+    const before = pod.getSnapshot();
+    checks = 0;
+    await pod.refreshHealth();
+    expect(checks).toBeGreaterThan(0);
+    expect(pod.getSnapshot()).toBe(pod.getSnapshot());
+    return pod.getSnapshot() !== before;
+  };
+  expect(await replaced()).toBe(false);
+  health = { ...base, uptimeSec: 7_384 };
+  expect(await replaced()).toBe(false);
+  expect(pod.getUptimeMinutes()).toBe(123);
+  for (const patch of [{ version: "1.0.1" }, { podId: newId("pod") }, { added: { later: 1 } }, { added: { later: 2 } }]) {
+    health = { ...base, ...patch };
+    expect(await replaced()).toBe(true);
+    expect(pod.getSnapshot().health).toMatchObject(patch);
+    expect(await replaced()).toBe(false);
+  }
+  failure = "Pod request timed out";
+  expect(await replaced()).toBe(true);
+  expect(await replaced()).toBe(false);
+  failure = "The pod rejected this access token";
+  expect(await replaced()).toBe(true);
+  expect(pod.getSnapshot()).toMatchObject({ state: "offline", error: failure });
+  failure = undefined;
+  expect(await replaced()).toBe(true);
+  expect(pod.getSnapshot()).toMatchObject({ state: "online", error: undefined });
+});

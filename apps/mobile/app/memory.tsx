@@ -11,7 +11,7 @@ import {
   BackHeader, Banner, Button, Chip, ConnectPodCard, EmptyState, Feedback, Field, ModalSheet, SectionHeader, SegmentedControl,
   StatusDot, monoFont, useUi,
 } from "../src/components/ui";
-import { errorText, useHelm } from "../src/lib/helm";
+import { errorText, useHelm, useToday } from "../src/lib/helm";
 import { useThemeColors } from "../src/lib/theme";
 
 type Tab = "matters" | "blocks" | "episodes" | "facts";
@@ -75,6 +75,7 @@ export default function MemoryScreen() {
   const s = useUi();
   const c = useThemeColors();
   const { connection, pod, refresh: tick } = useHelm("memory");
+  useToday();
   const online = connection.state === "online";
 
   const [tab, setTab] = useState<Tab>("matters");

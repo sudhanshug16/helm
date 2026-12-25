@@ -3,6 +3,7 @@
  * runs under `bun test`. Import this first, then `await import(...)` the module under test.
  */
 import { mock } from "bun:test";
+import { createElement, useEffect, type ReactNode } from "react";
 
 export const storage = new Map<string, string>();
 export const secure = new Map<string, string>();
@@ -60,7 +61,12 @@ mock.module("expo-secure-store", () => ({
   deleteItemAsync: async (key: string) => { validKey(key); secure.delete(key); },
 }));
 
-const host = (name: string) => name;
+/** Renders only its children, including a Pressable's `({ pressed }) => …`. */
+const host = (name: string) => Object.assign(
+  ({ children }: { children?: ReactNode | ((state: { pressed: boolean }) => ReactNode) }) =>
+    createElement("div", null, typeof children === "function" ? children({ pressed: false }) : children),
+  { displayName: name },
+);
 mock.module("react-native", () => ({
   Platform: platform,
   Alert: { alert: () => undefined },
@@ -71,7 +77,17 @@ mock.module("react-native", () => ({
   useColorScheme: () => "dark",
   View: host("View"), Text: host("Text"), Pressable: host("Pressable"), ScrollView: host("ScrollView"),
   TextInput: host("TextInput"), Modal: host("Modal"), ActivityIndicator: host("ActivityIndicator"),
-  KeyboardAvoidingView: host("KeyboardAvoidingView"), RefreshControl: host("RefreshControl"),
+  KeyboardAvoidingView: host("KeyboardAvoidingView"), RefreshControl: host("RefreshControl"), Switch: host("Switch"),
+}));
+mock.module("react-native-safe-area-context", () => ({
+  SafeAreaView: host("SafeAreaView"), useSafeAreaInsets: () => ({ top: 0, bottom: 0, left: 0, right: 0 }),
+}));
+const router = { push: () => undefined, back: () => undefined, replace: () => undefined };
+mock.module("expo-router", () => ({
+  useRouter: () => router,
+  useLocalSearchParams: () => ({}),
+  useRootNavigationState: () => ({ key: "root" }),
+  useFocusEffect: (effect: () => void | (() => void)) => useEffect(effect, [effect]),
 }));
 
 mock.module("@helm/android-control", () => ({ default: android, androidControl: android }));

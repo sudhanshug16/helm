@@ -10,7 +10,7 @@ import { MarkdownText, safeLinkUrl } from "../../src/components/MarkdownText";
 import {
   BackHeader, Banner, Button, Chip, EmptyState, Feedback, Field, ModalSheet, SectionHeader, SegmentedControl, StatusDot, useUi,
 } from "../../src/components/ui";
-import { errorText, useHelm, useActiveRuns } from "../../src/lib/helm";
+import { errorText, useHelm, useActiveRuns, useToday } from "../../src/lib/helm";
 import { useThemeColors } from "../../src/lib/theme";
 import { CiBadge, PRIORITY_TONE, ProjectPill, TASK_STATUS_LABEL, TaskStatusPill } from "../../src/components/TaskPrimitives";
 import { ThreadConversation } from "../../src/components/ThreadConversation";
@@ -45,6 +45,7 @@ export default function TaskDetail() {
   const c = useThemeColors();
   const s = useUi();
   const { pod, connection } = useHelm();
+  useToday();
   const live = connection.state === "online";
   const activeRuns = useActiveRuns();
   const [task, setTask] = useState<Task>();

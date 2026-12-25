@@ -5,7 +5,7 @@ import type { DaemonSystemOutput } from "@helm/protocol";
 import {
   BackHeader, Banner, Button, Chip, Feedback, Field, ModalSheet, Panel, SectionHeader, StatusDot, monoFont, useUi, type Tone,
 } from "../src/components/ui";
-import { bridge, errorText, usePods } from "../src/lib/helm";
+import { bridge, errorText, usePods, usePolled } from "../src/lib/helm";
 import type { SavedPod } from "../src/lib/pod-client";
 import { useThemeColors } from "../src/lib/theme";
 
@@ -62,6 +62,9 @@ export default function PodsScreen() {
   const [hubError, setHubError] = useState<string>();
   const [hubTest, setHubTest] = useState<HubTest>();
   const [diagnostics, setDiagnostics] = useState<Diagnostics>();
+
+  const uptimeMinutes = usePolled(pod.getUptimeMinutes);
+  usePolled(() => [...pods.map((saved) => saved.lastOkAt), ...(mesh?.peers ?? []).map((peer) => peer.lastOkAt), hub?.lastSyncAt, hub?.lastEventPollAt].map(ago).join());
 
   const loadStatus = useCallback(async () => {
     if (pod.getSnapshot().state !== "online") return;
@@ -282,7 +285,7 @@ export default function PodsScreen() {
                   {diagnostics ? <Chip label={diagnostics.ok ? "Healthy" : `${diagnostics.issues.length} issue${diagnostics.issues.length === 1 ? "" : "s"}`} tone={diagnostics.ok ? "green" : "gold"} selected /> : null}
                 </View>
                 {connection.health ? (
-                  <Text style={s.muted}>Helm {connection.health.version} · up {Math.floor(connection.health.uptimeSec / 3600)}h {Math.floor((connection.health.uptimeSec % 3600) / 60)}m · {connection.streaming ? "live stream connected" : "polling over RPC"}</Text>
+                  <Text style={s.muted}>Helm {connection.health.version} · up {Math.floor(uptimeMinutes / 60)}h {uptimeMinutes % 60}m · {connection.streaming ? "live stream connected" : "polling over RPC"}</Text>
                 ) : null}
                 {diagnostics ? (
                   <>
