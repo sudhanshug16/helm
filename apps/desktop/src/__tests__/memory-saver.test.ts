@@ -431,7 +431,7 @@ describe("Lightweight pop-out hydration", () => {
         throw new Error(`Unexpected system RPC in lightweight snapshot: ${method}`);
       },
     };
-    const data = await snapshot(rpc as never, new AbortController().signal, undefined, { lightweight: true });
+    const { data } = await snapshot(rpc as never, new AbortController().signal, undefined, { lightweight: true });
     expect(data.tasks).toEqual([]);
     expect(called.sort()).toEqual(["agents.list", "browser.apps.list", "browser.tabs.list"]);
   });

@@ -1,7 +1,7 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { encodeMeshJoinCode, newId, nowIso, parseMeshJoinCode, PROTOCOL_VERSION, type HelmClientFrame } from "@helm/protocol";
 import {
-  DEFAULT_DAEMON, HelmClient, HelmRpcError, normalizeDaemonUrl, readPodBookmarks, 
+  DEFAULT_DAEMON, HelmClient, HelmRpcError, normalizeDaemonUrl, PodUnreachableError, readPodBookmarks,
 } from "../helm-client";
 
 describe("daemon RPC", () => {
@@ -83,6 +83,66 @@ describe("daemon RPC", () => {
     expect(() => normalizeDaemonUrl("http://name:secret@host.example")).toThrow();
     expect(() => normalizeDaemonUrl("https://host.example/api/rpc")).toThrow();
     expect(() => normalizeDaemonUrl("file:///tmp/pod")).toThrow();
+  });
+});
+
+describe("replies over a slow link", () => {
+  const original = globalThis.setTimeout;
+  // Every limit in the client runs 50 times faster: 6.5 s is 130 ms, the two-minute cap 2.4 s.
+  beforeEach(() => { globalThis.setTimeout = ((fn: () => void, ms = 0) => original(fn, ms >= 6500 ? ms / 50 : ms)) as typeof setTimeout; });
+  afterEach(() => { globalThis.setTimeout = original; });
+
+  type Ending = "end" | "stall" | "break";
+  /** Send `pieces` of a reply 50 ms apart, then end, go silent or break the connection. */
+  const client = (pieces: number, ending: Ending = "end") => new HelmClient("http://100.64.0.7:4242", async (_url, init) => {
+    const { id } = JSON.parse(String(init.body));
+    const bytes = new TextEncoder().encode(JSON.stringify({ id, ok: true, result: { items: [], nextCursor: "é→".repeat(200) } }));
+    const size = Math.ceil(bytes.length / pieces);
+    return new Response(new ReadableStream({
+      async start(controller) {
+        init.signal!.addEventListener("abort", () => { try { controller.error(init.signal!.reason); } catch { /* already over */ } });
+        const sent = ending === "end" ? pieces : 2;
+        for (let i = 0; i < sent && !init.signal!.aborted; i++) {
+          controller.enqueue(bytes.slice(i * size, (i + 1) * size));
+          await new Promise((resolve) => original(resolve, 50));
+        }
+        if (init.signal!.aborted) return;
+        if (ending === "end") controller.close();
+        if (ending === "break") controller.error(new TypeError("network error"));
+      },
+    }));
+  });
+  const elapsed = async (run: Promise<unknown>) => { const from = performance.now(); await run.catch(() => {}); return performance.now() - from; };
+
+  test("a reply that keeps arriving may take longer than the silence limit, and split characters survive", async () => {
+    const from = performance.now();
+    expect(await client(12).call("tasks.list", {})).toEqual({ items: [], nextCursor: "é→".repeat(200) });
+    expect(performance.now() - from).toBeGreaterThan(400);
+  });
+
+  test("a reply that stops arriving times out, and one that never stops hits the cap", async () => {
+    await expect(client(12, "stall").call("tasks.list", {})).rejects.toThrow("Daemon request timed out.");
+    const endless = client(400).call("tasks.list", {});
+    const took = elapsed(endless);
+    await expect(endless).rejects.toThrow("Daemon request timed out.");
+    expect(await took).toBeGreaterThan(2000);
+  });
+
+  test("a pod that accepts the request and never answers is noticed after the silence limit", async () => {
+    const hung = new HelmClient("http://100.64.0.7:4242", (_url, init) =>
+      new Promise((_resolve, reject) => init.signal!.addEventListener("abort", () => reject(init.signal!.reason))));
+    const run = hung.call("system.health", {});
+    const took = elapsed(run);
+    await expect(run).rejects.toThrow("Daemon request timed out.");
+    expect(await took).toBeLessThan(1000);
+  });
+
+  test("a connection that breaks mid-reply, and a caller that stops waiting, both end the request", async () => {
+    await expect(client(12, "break").call("tasks.list", {})).rejects.toBeInstanceOf(PodUnreachableError);
+    const caller = new AbortController();
+    const run = client(12).call("tasks.list", {}, caller.signal);
+    original(() => caller.abort(new Error("caller stopped")), 75);
+    await expect(run).rejects.toThrow("caller stopped");
   });
 });
 

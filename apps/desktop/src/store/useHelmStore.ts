@@ -8,7 +8,7 @@ import {
 } from "@helm/protocol";
 import { create } from "zustand";
 import { desktopUpdates, mergePodUpdate, type ClientUpdateProgress, type DesktopUpdateRuntime } from "../lib/desktop-updates";
-import { HelmClient, HelmRpcError, normalizeDaemonUrl, readDaemonUrl, saveDaemonUrl, type HelmTransport } from "../lib/helm-client";
+import { HelmClient, HelmRpcError, normalizeDaemonUrl, PodUnreachableError, readDaemonUrl, saveDaemonUrl, type HelmTransport } from "../lib/helm-client";
 import {
   candidateUrls, hostOf, isLoopbackUrl, latencyText, loadPodConfig, mergePodsIntoConfig, probePod, probePods, readCachedPodConfig,
   probeUntilFastest, savePodConfig, selectFastest, tokenForPod, type PodMode, type PodProbe, type SharedPodConfig,
@@ -167,6 +167,13 @@ const nativeTabsList = (native: DesktopBrowserApi): Promise<BrowserTabsList> =>
   native.listTabs().then((tabs) => ({ tabs, available: true, engine: "electron" }), (error: unknown): BrowserTabsList =>
     ({ tabs: [], available: false, error: errorText(error) }));
 
+/** Tabs in the pod's own browser; none on a pod that predates it. Any other failure rejects, so loaded tabs are kept. */
+const podTabsList = (rpc: Pick<HelmClient, "callSystem">, signal?: AbortSignal): Promise<BrowserTabsList> =>
+  rpc.callSystem("browser.tabs.list", {}, signal).catch((error: unknown): BrowserTabsList => {
+    if (isMethodMissing(error)) return { tabs: [], available: false };
+    throw error;
+  });
+
 /** WebSocket URL for the connected pod's live browser stream (token appended when the pod needs one). */
 export function browserStreamUrl(state: Pick<HelmState, "origin" | "podConfig">): string {
   return buildBrowserStreamUrl(state.origin, tokenForPod(state.podConfig, state.origin));
@@ -293,6 +300,8 @@ interface HelmStore extends Snapshot {
   issueCode?: string;
   hasToken: boolean;
   streamOnline: boolean;
+  /** Parts of this pod's data that have not loaded since connecting; they are being asked for again. */
+  notLoaded: EssentialPart[];
   session: number;
   issue?: string;
   section: Section;
@@ -548,6 +557,7 @@ interface HelmStore extends Snapshot {
 let client: HelmClient | undefined;
 let unbindNativeBrowser: (() => void) | undefined;
 let probeTimer: ReturnType<typeof setTimeout> | undefined;
+let missingTimer: ReturnType<typeof setTimeout> | undefined;
 let connection: AbortController | undefined;
 let epoch = 0;
 let retryProbe: (() => void) | undefined;
@@ -572,6 +582,8 @@ async function allPages<T>(
 
 /** Finished runs loaded on connect; older ones load where they are shown. */
 export const RECENT_RUNS = 100;
+/** Wait before asking again for data that failed to load; doubles each time. */
+const MISSING_RETRY_MS = 3000;
 const activeRunStatuses = AgentRunStatus.options.filter((status) => !isTerminalRunStatus(status));
 
 /**
@@ -640,78 +652,97 @@ function withCachedMessages(
   return next;
 }
 
+type SnapshotOptions = { syncWebApps?: boolean; lightweight?: boolean; allRuns?: boolean; knownRuns?: readonly AgentRun[] };
+
+/** Ask once more when the connection broke: every request here only reads. Silence and the pod's own errors are not repeated. */
+function repeatDropped(rpc: SnapshotTransport, signal: AbortSignal): SnapshotTransport {
+  const twice = <T>(request: () => Promise<T>) => request().catch((error: unknown) => {
+    if (!(error instanceof PodUnreachableError) || signal.aborted) throw error;
+    return request();
+  });
+  return {
+    call: (method, params, from) => twice(() => rpc.call(method, params, from)),
+    callSystem: (method, params, from) => twice(() => rpc.callSystem(method, params, from)),
+  };
+}
+
+/**
+ * Parts of a live view that would be wrong when missing: an empty list reads as "you have none", and saving a form
+ * over a default loses the real setting. When one fails, the owner is told and it is asked for again (`refresh`).
+ */
+const essentialParts = {
+  threads: "chats", runs: "agent runs", projects: "projects", secretRequests: "secret requests", webApps: "Web Apps", matters: "memory",
+  quiet: "Quiet Time", rules: "routing rules", connectors: "connectors", mcpServers: "MCP servers",
+};
+export type EssentialPart = keyof typeof essentialParts;
+export const partNames = (parts: readonly EssentialPart[]) =>
+  new Intl.ListFormat("en").format(parts.map((part) => essentialParts[part]));
+
+/** Load `only` these parts, or all of them. Parts that fail are left out; the essential ones are named in `missing`. */
+export async function snapshotParts(
+  source: SnapshotTransport, signal: AbortSignal, native?: DesktopBrowserApi, opts: SnapshotOptions = {}, only?: readonly EssentialPart[],
+): Promise<{ data: Partial<Snapshot>; missing: EssentialPart[] }> {
+  const rpc = repeatDropped(source, signal);
+  const call = <M extends RpcMethod>(method: M, params: RpcInput<M>) => rpc.call(method, params, signal);
+  // Browser / Web App pop-out windows need only these two.
+  const shell = {
+    webApps: async () => {
+      const { apps } = await rpc.callSystem("browser.apps.list", {}, signal);
+      // Only the main window syncs Web Apps into the main process (pop-outs pass `syncWebApps: false`).
+      if (opts.syncWebApps !== false) native?.setWebApps?.(apps);
+      return { webApps: apps };
+    },
+    // Helm Desktop: tabs are native WebContentsViews; Web Apps still sync through the pod.
+    browserTabs: async () => browserFields(await (native ? nativeTabsList(native) : podTabsList(rpc, signal))),
+  };
+  const loaders: Partial<Record<keyof Snapshot, () => Promise<Partial<Snapshot>>>> = opts.lightweight ? shell : {
+    ...shell,
+    projects: async () => ({ projects: (await call("projects.list", { includeArchived: true })).projects }),
+    threads: async () => ({ threads: await allPages((cursor) => call("threads.list", { cursor, limit: 500, includeQuestions: true })) }),
+    runs: async () => ({ runs: await (opts.allRuns ? everyRun(rpc, signal) : liveRuns(rpc, signal, opts.knownRuns ?? [])) }),
+    quiet: async () => ({ quiet: (await call("quietTime.get", {})).config }),
+    rules: async () => ({ rules: (await call("routing.rules.list", {})).rules }),
+    connectors: async () => ({ connectors: (await call("connectors.list", {})).connectors }),
+    mcpServers: async () => ({ mcpServers: (await rpc.callSystem("mcp.servers.list", {}, signal)).servers }),
+    matters: async () => ({ matters: (await call("memory.matters.list", { limit: 200, includeArchived: false })).items }),
+    secretRequests: async () => {
+      const { items } = await rpc.callSystem("secrets.requests.list", { status: ["pending"] }, signal);
+      return { secretRequests: items.filter((item) => item.status === "pending") };
+    },
+    // These may fail quietly: status that events or their own page bring up to date, or a log of recent activity.
+    pods: async () => ({ pods: (await call("mesh.pods.list", {})).pods }),
+    events: async () => ({ events: (await call("events.list", { limit: 50 })).items }),
+    syncProgress: async () => {
+      const sync = await rpc.callSystem("mesh.sync_status", {}, signal);
+      return sync ? { syncProgress: Object.fromEntries(sync.peers.map((peer) => [peer.peerUrl, peer])) } : {};
+    },
+    t3Watches: async () => ({ t3Watches: (await rpc.callSystem("integrations.t3_code.watches.list", { limit: 100 }, signal)).items }),
+  };
+  const missing: EssentialPart[] = [];
+  const parts = await Promise.all(Object.entries(loaders).filter(([part]) => !only || only.includes(part as EssentialPart)).map(([part, load]) =>
+    load().catch((error: unknown): Partial<Snapshot> => {
+      // A pod without the method has nothing to load.
+      if (part in essentialParts && !isMethodMissing(error)) missing.push(part as EssentialPart);
+      return {};
+    })));
+  return { data: Object.assign({}, ...parts) as Partial<Snapshot>, missing };
+}
+
 /**
  * Hydrate everything a live view needs from one pod (exported for tests). Going live waits for all of it, so
  * `system.update_status` (the pod asks every paired pod) is not part of it: see `requestUpdateStatus`.
+ * Rejects without tasks and agents; other parts that fail are left out and named in `missing`.
  */
 export async function snapshot(
-  rpc: SnapshotTransport, signal: AbortSignal, native?: DesktopBrowserApi,
-  opts: { syncWebApps?: boolean; lightweight?: boolean; allRuns?: boolean; knownRuns?: readonly AgentRun[] } = {},
-): Promise<Partial<Snapshot> & Pick<Snapshot, "tasks" | "roles" | "defaultRoleId">> {
-  const call = <M extends RpcMethod>(method: M, params: RpcInput<M>) => rpc.call(method, params, signal);
-  if (opts.lightweight) {
-    // Browser / Web App pop-out windows only need Web Apps, agent roles, and tab metadata — skip hydrating tasks/threads/runs/memory.
-    const [{ roles, defaultRoleId }, webApps, browser] = await Promise.all([
-      call("agents.list", {}),
-      rpc.callSystem("browser.apps.list", {}, signal).then((value) => ({ status: "fulfilled" as const, value }), () => ({ status: "rejected" as const })),
-      (native ? nativeTabsList(native)
-        : rpc.callSystem("browser.tabs.list", {}, signal).catch((): BrowserTabsList => ({ tabs: [], available: false })))
-        .then((value) => ({ status: "fulfilled" as const, value }), () => ({ status: "rejected" as const })),
-    ]);
-    return {
-      tasks: [],
-      roles,
-      defaultRoleId,
-      ...(webApps.status === "fulfilled" && { webApps: webApps.value.apps }),
-      ...(browser.status === "fulfilled" && browserFields(browser.value)),
-    };
-  }
-  const [tasks, { roles, defaultRoleId }, projectsResult, ...extras] = await Promise.all([
-    allPages((cursor) => call("tasks.list", { status: [...activeStatuses], cursor, limit: 500 })),
-    call("agents.list", {}),
-    call("projects.list", { includeArchived: true }).then(({ projects }) => projects, () => undefined),
-    Promise.allSettled([
-      allPages((cursor) => call("threads.list", { cursor, limit: 500, includeQuestions: true })),
-      opts.allRuns ? everyRun(rpc, signal) : liveRuns(rpc, signal, opts.knownRuns ?? []),
-      call("mesh.pods.list", {}), call("quietTime.get", {}),
-      call("routing.rules.list", {}), call("connectors.list", {}),
-      call("events.list", { limit: 50 }),
-      rpc.callSystem("mesh.sync_status", {}, signal),
-      rpc.callSystem("mcp.servers.list", {}, signal),
-      call("memory.matters.list", { limit: 200, includeArchived: false }),
-      // Older pods lack this method: the rejection just leaves the list empty.
-      rpc.callSystem("secrets.requests.list", { status: ["pending"] }, signal),
-      // A failure (older pod without the browser workspace, or a transient timeout) stays `rejected`:
-      // a fresh connect keeps `emptySnapshot()`'s `[]`, a refresh keeps the loaded Web Apps.
-      rpc.callSystem("browser.apps.list", {}, signal),
-      // Older pods lack this method: the rejection keeps the empty list.
-      rpc.callSystem("integrations.t3_code.watches.list", { limit: 100 }, signal),
-      // Helm Desktop: tabs are native WebContentsViews; Web Apps still sync through the pod.
-      native ? nativeTabsList(native)
-        : rpc.callSystem("browser.tabs.list", {}, signal).catch((): BrowserTabsList => ({ tabs: [], available: false })),
-    ] as const),
-  ] as const);
-  const [threads, runs, pods, quiet, rules, connectors, events, sync, mcp, matters, secretRequests, webApps, t3Watches, browser] = extras[0];
-  // Only the main window syncs Web Apps into the main process (pop-outs pass `syncWebApps: false`).
-  if (webApps.status === "fulfilled" && opts.syncWebApps !== false) native?.setWebApps?.(webApps.value.apps);
-  return {
-    tasks, roles, defaultRoleId,
-    ...(projectsResult && { projects: projectsResult }),
-    ...(threads.status === "fulfilled" && { threads: threads.value }),
-    ...(runs.status === "fulfilled" && { runs: runs.value }),
-    ...(pods.status === "fulfilled" && { pods: pods.value.pods }),
-    ...(quiet.status === "fulfilled" && { quiet: quiet.value.config }),
-    ...(rules.status === "fulfilled" && { rules: rules.value.rules }),
-    ...(connectors.status === "fulfilled" && { connectors: connectors.value.connectors }),
-    ...(events.status === "fulfilled" && { events: events.value.items }),
-    ...(mcp.status === "fulfilled" && { mcpServers: mcp.value.servers }),
-    ...(sync.status === "fulfilled" && sync.value && { syncProgress: Object.fromEntries(sync.value.peers.map((peer) => [peer.peerUrl, peer])) }),
-    ...(matters.status === "fulfilled" && { matters: matters.value.items }),
-    ...(secretRequests.status === "fulfilled" && { secretRequests: secretRequests.value.items.filter((item) => item.status === "pending") }),
-    ...(webApps.status === "fulfilled" && { webApps: webApps.value.apps }),
-    ...(t3Watches.status === "fulfilled" && { t3Watches: t3Watches.value.items }),
-    ...(browser.status === "fulfilled" && browserFields(browser.value)),
-  };
+  source: SnapshotTransport, signal: AbortSignal, native?: DesktopBrowserApi, opts: SnapshotOptions = {},
+): Promise<{ data: Partial<Snapshot> & Pick<Snapshot, "tasks" | "roles" | "defaultRoleId">; missing: EssentialPart[] }> {
+  const rpc = repeatDropped(source, signal);
+  const [tasks, { roles, defaultRoleId }, { data, missing }] = await Promise.all([
+    opts.lightweight ? [] : allPages((cursor) => rpc.call("tasks.list", { status: [...activeStatuses], cursor, limit: 500 }, signal)),
+    rpc.call("agents.list", {}, signal),
+    snapshotParts(source, signal, native, opts),
+  ]);
+  return { data: { ...data, tasks, roles, defaultRoleId }, missing };
 }
 
 /** Hydrated sync status, keeping any streamed entry that is fresher (peers the pod no longer lists drop out). */
@@ -1168,7 +1199,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     ...emptySnapshot(),
     podMode: readCachedPodConfig().mode, podConfig: readCachedPodConfig(), podLatencies: {}, podProbes: {}, findingPod: false,
     localPod: null, startingLocalPod: false, localPodAutoStart: readLocalPodAutoStart(), localPodRuntime: desktopLocalPod,
-    origin: readDaemonUrl(), mode: "idle", probing: false, hasToken: false, session: 0, streamOnline: false, section: "board", activeProjectId: readActiveProject(),
+    origin: readDaemonUrl(), mode: "idle", probing: false, hasToken: false, session: 0, streamOnline: false, notLoaded: [], section: "board", activeProjectId: readActiveProject(),
     popoutTarget, ...popoutView(popoutTarget),
     breadcrumbs: {}, messages: {}, messageCursors: {}, runCursors: {}, streaming: {}, history: { shipped: undefined, archived: undefined }, counts: {}, notices: [], settingsTab: "general", appsMode: "apps",
     chatListFilter: "active", chatListNonce: 0, chatDraft: false,
@@ -1495,11 +1526,11 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       const [apps, tabs] = await Promise.all([
         // A transient failure must not wipe the sidebar's Web Apps: keep the loaded list.
         get().callSystem("browser.apps.list", {}).catch(() => undefined),
-        native ? nativeTabsList(native) : get().callSystem("browser.tabs.list", {}).catch((): BrowserTabsList => ({ tabs: [], available: false })),
+        native ? nativeTabsList(native) : podTabsList(get()).catch(() => undefined),
       ]);
       if (session === get().session) {
         if (apps) syncNativeWebApps(native, apps.apps);
-        set({ ...(apps && { webApps: apps.apps }), ...browserFields(tabs), browserTabs: openTabs(tabs.tabs) });
+        set({ ...(apps && { webApps: apps.apps }), ...(tabs && { ...browserFields(tabs), browserTabs: openTabs(tabs.tabs) }) });
       }
     },
     upsertWebApp: async (input) => {
@@ -1768,13 +1799,14 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     stop: () => {
       epoch++;
       clearTimeout(probeTimer);
+      clearTimeout(missingTimer);
       connection?.abort();
       deltas.clear();
       client?.close();
       client = undefined;
       retryProbe = undefined;
       refreshLive = undefined;
-      set({ updateStatusWait: undefined });
+      set({ updateStatusWait: undefined, notLoaded: [] });
     },
     disconnect: () => {
       get().stop();
@@ -1955,19 +1987,34 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
           });
         };
       };
-      const refresh = async () => {
+      let misses = 0;
+      /** Ask again for what failed (`undefined`: a whole refresh), waiting longer each time. */
+      const retryLater = (missing: readonly EssentialPart[] | undefined) => {
+        clearTimeout(missingTimer);
+        if (missing && !missing.length) { misses = 0; return; }
+        missingTimer = setTimeout(() => {
+          // A refresh already on its way settles what is missing by itself.
+          if (!refreshing) retrying = refresh(missing).finally(() => { retrying = undefined; });
+        }, Math.min(300_000, MISSING_RETRY_MS * 2 ** misses++));
+      };
+      /** Load everything again, or `only` the parts that failed before. What cannot be loaded stays as it was. */
+      const refresh = async (only?: readonly EssentialPart[]) => {
+        clearTimeout(missingTimer);
         pendingEvents = [];
-        const applyUpdateStatus = requestUpdateStatus();
+        const applyUpdateStatus = only ? async () => {} : requestUpdateStatus();
         try {
           const { allRuns, runs: knownRuns } = get();
-          const data = await snapshot(live, signal, get().nativeBrowser,
-            { syncWebApps: isMainWindow(), lightweight: isLightweightPopout(), allRuns, knownRuns });
+          const opts = { syncWebApps: isMainWindow(), lightweight: isLightweightPopout(), allRuns, knownRuns };
+          const { data, missing } = await (only ? snapshotParts(live, signal, get().nativeBrowser, opts, only)
+            : snapshot(live, signal, get().nativeBrowser, opts));
           if (epoch !== current) return;
-          set((state) => ({ ...data,
+          retryLater(missing);
+          set((state) => ({ ...data, notLoaded: state.notLoaded.filter((part) => missing.includes(part)),
             // Keep the finished runs loaded so far; only the pod knows which ones are still live.
             ...(data.runs && { runs: mergeRuns(state.runs.filter((run) => isTerminalRunStatus(run.status)), data.runs) }),
             ...(data.syncProgress && { syncProgress: mergeSyncProgress(state.syncProgress, data.syncProgress) }),
             ...(data.projects && { activeProjectId: validActiveProject(data.projects, state.activeProjectId) }) }));
+          if (only) return;
           const { taskId, threadId, history } = get();
           if (taskId) void get().loadTask(taskId).catch(() => {});
           if (threadId) void get().loadMessages(threadId).catch(() => {});
@@ -1976,7 +2023,10 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
           }
           void get().getCounts().catch(() => {});
         } catch (error) {
-          if (epoch === current) set({ issue: errorText(error) });
+          if (epoch === current) {
+            set({ issue: errorText(error) });
+            retryLater(only);
+          }
         } finally {
           const events = pendingEvents ?? [];
           pendingEvents = undefined;
@@ -1987,7 +2037,8 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
         }
       };
       let refreshing: Promise<void> | undefined;
-      const refreshOnce = () => refreshing ??= refresh().finally(() => { refreshing = undefined; });
+      let retrying: Promise<void> | undefined;
+      const refreshOnce = () => refreshing ??= (retrying ? retrying.then(() => refresh()) : refresh()).finally(() => { refreshing = undefined; });
 
       let attempts = 0;
       let probing = false;
@@ -2019,13 +2070,13 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
             reconnect: () => { if (get().mode === "live") void refreshOnce(); },
           });
           const applyUpdateStatus = requestUpdateStatus();
-          const data = await snapshot(live, signal, get().nativeBrowser, { syncWebApps: isMainWindow(), lightweight: isLightweightPopout() });
+          const { data, missing } = await snapshot(live, signal, get().nativeBrowser, { syncWebApps: isMainWindow(), lightweight: isLightweightPopout() });
           if (epoch !== current) return;
           refreshLive = async () => {
             await refreshing;
             if (epoch === current) await refreshOnce();
           };
-          set({ ...emptySnapshot(), ...data, mode: "live", probing: false, issue: undefined, issueCode: undefined,
+          set({ ...emptySnapshot(), ...data, notLoaded: missing, mode: "live", probing: false, issue: undefined, issueCode: undefined,
             session: get().session + 1, ...clearedView(), ...popoutView(get().popoutTarget),
             ...(data.projects && { activeProjectId: validActiveProject(data.projects, get().activeProjectId) }) });
           retryProbe = undefined;
@@ -2033,6 +2084,8 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
           // Hand Helm Desktop's native tabs to this pod's agents (loopback pods pair via helmd's owner token). Main window only.
           if (isMainWindow()) void get().nativeBrowser?.connectPodBridge({ origin, ...(token && { token }) }).catch(() => {});
           if (opts.notice) get().notify(opts.notice);
+          if (missing.length) get().notify(`Could not load ${partNames(missing)} from this pod. Trying again…`);
+          retryLater(missing);
           const events = pendingEvents;
           pendingEvents = undefined;
           events.forEach(accept);

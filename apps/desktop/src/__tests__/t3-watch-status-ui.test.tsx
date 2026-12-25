@@ -56,11 +56,11 @@ describe("T3 watch store wiring", () => {
       },
       connect: () => {}, close: () => {},
     }) as unknown as Parameters<typeof snapshot>[0];
-    const data = await snapshot(transport({ "integrations.t3_code.watches.list": () => ({ items: [live] }) }), new AbortController().signal);
+    const { data } = await snapshot(transport({ "integrations.t3_code.watches.list": () => ({ items: [live] }) }), new AbortController().signal);
     expect(data.t3Watches).toEqual([live]);
     expect(calls.find((c) => c.method === "integrations.t3_code.watches.list")?.params).toEqual({ limit: 100 });
     // Older pods: the key is left out, so the store keeps its empty default.
-    const older = await snapshot(transport({}), new AbortController().signal);
+    const { data: older } = await snapshot(transport({}), new AbortController().signal);
     expect(older.t3Watches).toBeUndefined();
     expect(useHelmStore.getState().t3Watches).toEqual([]);
   });

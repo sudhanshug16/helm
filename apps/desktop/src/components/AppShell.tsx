@@ -28,7 +28,7 @@ import {
   navHistoryKey, navKeyScope, navMouseButton, navShortcutLabel, resolveNavScope, type NavDirection, type NavKeyInput, type NavScope,
 } from "../lib/nav-history";
 import {
-  errorText, navButtonState, navTab, shownElsewhere, startNavHistoryTracking, useHelmStore, type HelmState, type NavButtonState, type Section,
+  errorText, navButtonState, navTab, shownElsewhere, startNavHistoryTracking, useHelmStore, type HelmState, type NavButtonState, type Section, partNames,
 } from "../store/useHelmStore";
 import { isPopoutSection, popoutKeyForApp, popoutKeyForSection, type PopoutKey, type PopoutSectionId } from "../lib/popout";
 import { BoardView } from "../views/BoardView";
@@ -489,7 +489,7 @@ export function NavHistoryButtons() {
 
 export function AppShell() {
   const shell = useHelmStore(useShallow((state) => ({
-    section: state.section, navigate: state.navigate, quiet: state.quiet, mode: state.mode, streamOnline: state.streamOnline,
+    section: state.section, navigate: state.navigate, quiet: state.quiet, mode: state.mode, streamOnline: state.streamOnline, notLoaded: state.notLoaded,
     origin: state.origin, start: state.start, stop: state.stop, session: state.session, notices: state.notices,
     dismissNotice: state.dismissNotice, podName: activePodName(state), openSettings: state.openSettings,
 
@@ -503,7 +503,7 @@ export function AppShell() {
     // This section lives in its own pop-out window: show its placeholder here.
     poppedOutSection: poppedOutSectionOf(state),
   })));
-  const { section, navigate, quiet, mode, streamOnline, origin, start, stop, session, notices, dismissNotice, podName, openSettings, count, agentsWaiting, boardWaiting, nativeVisible, poppedOutSection } = shell;
+  const { section, navigate, quiet, mode, streamOnline, notLoaded, origin, start, stop, session, notices, dismissNotice, podName, openSettings, count, agentsWaiting, boardWaiting, nativeVisible, poppedOutSection } = shell;
   const { theme, setTheme } = useThemePref(useShallow((state) => ({ theme: state.theme, setTheme: state.setTheme })));
   const [palette, setPalette] = useState(false);
 
@@ -756,9 +756,9 @@ export function AppShell() {
     <aside className="flex min-h-0 flex-col border-r border-line bg-rail">
       <div data-drag-region className={cx("flex h-[52px] shrink-0 items-center gap-2.5 pr-3", platform === "mac" ? "pl-[80px]" : "pl-2.5")}>
         <NavHistoryButtons />
-        <button type="button" onClick={() => openSettings("pods")} title={`${streamOnline ? `Live · ${origin}` : "Event stream reconnecting"}\nOpen Settings → Pods & Mesh`}
+        <button type="button" onClick={() => openSettings("pods")} title={`${notLoaded.length ? `Not loaded yet: ${partNames(notLoaded)}` : streamOnline ? `Live · ${origin}` : "Event stream reconnecting"}\nOpen Settings → Pods & Mesh`}
           className="ml-auto flex h-6 items-center gap-1.5 rounded-md px-1.5 text-2xs text-fg-3 hover:bg-hover hover:text-fg-2">
-          <Dot tone={streamOnline ? "ok" : "warn"} />{streamOnline ? "Live" : "Syncing"}
+          <Dot tone={streamOnline && !notLoaded.length ? "ok" : "warn"} />{streamOnline && !notLoaded.length ? "Live" : "Syncing"}
         </button>
       </div>
       <div className="px-2.5 pt-1 pb-3">

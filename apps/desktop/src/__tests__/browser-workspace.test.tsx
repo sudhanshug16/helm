@@ -102,13 +102,13 @@ describe("store actions", () => {
       if (method === "browser.tabs.list") return { tabs: [tab({ tabId: 1 })], available: true, running: true, engine: "chromium" };
       throw new Error(`unavailable: ${method}`);
     } };
-    const data = await snapshot(modern as unknown as Parameters<typeof snapshot>[0], new AbortController().signal);
+    const { data } = await snapshot(modern as unknown as Parameters<typeof snapshot>[0], new AbortController().signal);
     expect(data.webApps).toEqual([slack]);
     expect(data.browserTabs?.map((item) => item.tabId)).toEqual([1]);
     expect(data).toMatchObject({ browserEngine: "chromium" });
 
     const legacy = { ...base, callSystem: async (method: string) => { throw new Error(`method_not_found: ${method}`); } };
-    const old = await snapshot(legacy as unknown as Parameters<typeof snapshot>[0], new AbortController().signal);
+    const { data: old } = await snapshot(legacy as unknown as Parameters<typeof snapshot>[0], new AbortController().signal);
     // No Web Apps key: a fresh connect spreads this over `emptySnapshot()`, so the list is `[]`.
     expect("webApps" in old).toBe(false);
     expect({ ...initial, ...old }.webApps).toEqual([]);
@@ -133,13 +133,13 @@ describe("store actions", () => {
       },
     } as unknown as Parameters<typeof snapshot>[0];
 
-    const first = await snapshot(rpc, new AbortController().signal, native, { syncWebApps: true });
+    const { data: first } = await snapshot(rpc, new AbortController().signal, native, { syncWebApps: true });
     expect(first.webApps).toEqual([slack, admin]);
     expect(nativeSets).toEqual([[slack, admin]]);
     useHelmStore.setState({ webApps: [slack, admin] });
 
     appsList = async () => { throw new Error("rpc timeout: browser.apps.list"); };
-    const refreshed = await snapshot(rpc, new AbortController().signal, native, { syncWebApps: true });
+    const { data: refreshed } = await snapshot(rpc, new AbortController().signal, native, { syncWebApps: true });
     expect("webApps" in refreshed).toBe(false);
     expect(nativeSets).toEqual([[slack, admin]]); // no `setWebApps([])`
     // refreshLive merges the snapshot into state: the loaded Web Apps survive.
