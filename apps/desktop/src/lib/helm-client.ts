@@ -117,6 +117,9 @@ export class HelmRpcError extends Error {
   }
 }
 
+/** The pod could not be reached, or the connection broke before its whole reply was here. */
+export class PodUnreachableError extends Error {}
+
 export interface HelmTransport {
   call<M extends RpcMethod>(method: M, params: RpcInput<M>, signal?: AbortSignal): Promise<RpcOutput<M>>;
 }
@@ -130,9 +133,12 @@ interface StreamCallbacks {
   reconnect(): void;
 }
 
+/** Longest silence before a pod counts as gone: until a reply starts, and between two pieces of it. */
 const RPC_TIMEOUT_MS = 6500;
+/** Longest a reply may keep arriving: about 3.6 MB at 256 kbit/s. */
+const MAX_REPLY_MS = 120_000;
 
-/** Methods that wait on a model, a network service or a child process, so they can outlast `RPC_TIMEOUT_MS`. */
+/** Methods that wait on a model, a network service or a child process, so their reply may start after `RPC_TIMEOUT_MS`. */
 const SLOW_RPC_TIMEOUT_MS: Partial<Record<DaemonSystemMethod, number>> = {
   "importer.helm_v1": 120_000, "importer.muse_bundle": 120_000,
   "mesh.add_peer": 60_000, "mesh.sync": 60_000,
@@ -157,6 +163,20 @@ const SLOW_RPC_TIMEOUT_MS: Partial<Record<DaemonSystemMethod, number>> = {
   "studio.metadata": 45_000, "studio.live.page": 45_000, "studio.publish": 45_000,
   "system.update_check": 35_000, "system.update_apply": 35_000,
 };
+
+/** `response.json()`, calling `received` for every piece of the body. */
+async function readJson(response: Response, received: () => void): Promise<unknown> {
+  const reader = response.body?.getReader();
+  if (!reader) return response.json();
+  const decoder = new TextDecoder();
+  let text = "";
+  for (;;) {
+    const { done, value } = await reader.read().catch(() => { throw new PodUnreachableError("The connection to the pod broke during its reply."); });
+    if (done) return JSON.parse(text + decoder.decode());
+    received();
+    text += decoder.decode(value, { stream: true });
+  }
+}
 
 export class HelmClient implements HelmTransport {
   private socket?: WebSocket;
@@ -194,7 +214,14 @@ export class HelmClient implements HelmTransport {
     const abort = () => controller.abort(signal?.reason);
     if (signal?.aborted) abort();
     signal?.addEventListener("abort", abort, { once: true });
-    const timer = setTimeout(() => controller.abort(new Error("Daemon request timed out.")), timeoutMs);
+    const expire = () => controller.abort(new Error("Daemon request timed out."));
+    let silence = setTimeout(expire, timeoutMs);
+    let whole: ReturnType<typeof setTimeout> | undefined;
+    // A reply that is still arriving over a slow link is not a dead pod.
+    const received = () => {
+      clearTimeout(silence);
+      silence = setTimeout(expire, timeoutMs);
+    };
     let response: Response;
     let raw: unknown;
     try {
@@ -210,17 +237,22 @@ export class HelmClient implements HelmTransport {
         redirect: "error",
       }).catch((error: unknown) => {
         if (controller.signal.aborted) throw controller.signal.reason instanceof Error ? controller.signal.reason : error;
-        throw new Error(`No Helm pod is answering at ${this.origin}.`);
+        throw new PodUnreachableError(`No Helm pod is answering at ${this.origin}.`);
       });
       if (response.status === 401) {
         throw new HelmRpcError("unauthorized", this.token ? "The pairing token was rejected by this pod." : "This pod requires a pairing token.");
       }
       if (response.status === 403) throw new HelmRpcError("forbidden", "This pod does not accept requests from this app's origin.");
-      raw = await response.json().catch(() => {
+      received();
+      whole = setTimeout(expire, Math.max(MAX_REPLY_MS, timeoutMs));
+      raw = await readJson(response, received).catch((error: unknown) => {
+        if (controller.signal.aborted && controller.signal.reason instanceof Error) throw controller.signal.reason;
+        if (error instanceof PodUnreachableError) throw error;
         throw new Error(`The pod answered with HTTP ${response.status} instead of Helm RPC.`);
       });
     } finally {
-      clearTimeout(timer);
+      clearTimeout(silence);
+      clearTimeout(whole);
       signal?.removeEventListener("abort", abort);
     }
     const envelope = RpcResponse.safeParse(raw);
