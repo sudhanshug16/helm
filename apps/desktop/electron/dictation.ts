@@ -20,7 +20,7 @@ import type {
 import { formatAcceleratorLabel, isSingleModifierShortcut, shortcutsCollide } from "../src/lib/shortcut-recorder";
 import { EVENTS } from "./channels";
 import { diag } from "./diagnostics";
-import { preventPanelActivation } from "./mac-panel";
+import { frontmostAppName, preventPanelActivation } from "./mac-panel";
 import {
   dictationHudAnchor, dictationHudBounds, dictationHudCanDrag, dictationHudDragMode, dictationHudPopoverHeight,
   HUD_PILL_HEIGHT, HUD_WIDTH, hudHtml, type HudDragLayout, type HudExpansion, type HudRect,
@@ -52,14 +52,19 @@ function runCommand(cmd: string, args: string[], timeoutMs = 4000): Promise<{ ok
   });
 }
 
+type RunCommand = typeof runCommand;
+
+/** macOS front app through System Events: a slow round-trip, and slower still after a pause. */
+async function systemEventsAppName(run: RunCommand): Promise<string | undefined> {
+  const res = await run("osascript", ["-e", 'tell application "System Events" to get name of first application process whose frontmost is true'], 1200);
+  return res.ok && res.stdout ? res.stdout : undefined;
+}
+
 /** Detect the currently focused OS application name (used to adapt dictation tone lightly). */
-async function detectFrontmostAppName(): Promise<string | undefined> {
-  if (process.platform === "darwin") {
-    const res = await runCommand("osascript", ["-e", 'tell application "System Events" to get name of first application process whose frontmost is true'], 1200);
-    return res.ok && res.stdout ? res.stdout : undefined;
-  }
-  if (process.platform === "linux") {
-    const res = await runCommand("xdotool", ["getactivewindow", "getwindowname"], 1000);
+async function detectFrontmostAppName(platform: NodeJS.Platform, run: RunCommand): Promise<string | undefined> {
+  if (platform === "darwin") return systemEventsAppName(run);
+  if (platform === "linux") {
+    const res = await run("xdotool", ["getactivewindow", "getwindowname"], 1000);
     return res.ok && res.stdout ? res.stdout.slice(0, 80) : undefined;
   }
   return undefined;
@@ -144,6 +149,10 @@ export interface DictationManagerOptions {
   agentModifierMonitor?: ModifierHotkeyMonitor;
   /** Override for tests (defaults to `process.platform`). */
   platform?: NodeJS.Platform;
+  /** Override for tests: the in-process macOS front app lookup. */
+  frontmostAppName?: () => string | undefined;
+  /** Override for tests: runs the OS command behind a Dictation front app lookup. */
+  runCommand?: RunCommand;
   /** `dist-electron/dictation-hud-preload.cjs`: the pill's mic switcher + drag layout bridge. */
   hudPreloadPath?: string;
   /** Override for tests: builds the HUD window. */
@@ -402,6 +411,8 @@ export class DictationManager {
   private triggerToggle(action: ModifierHotkeyAction = "toggle", mode: DictationHotkeyMode = "dictate"): Promise<void> {
     if (this.disposed || this.win.isDestroyed()) return Promise.resolve();
     const helmFocused = Boolean(this.focusedHelmWindow());
+    const run = this.opts.runCommand ?? runCommand;
+    let warmSystemEvents = false;
     // Captured now (in parallel), delivered in order.
     const payload = (async () => {
       if (mode === "agent" && action !== "stop") {
@@ -409,15 +420,31 @@ export class DictationManager {
         const view = await this.captureViewInfo();
         return { appName: helmFocused ? "Helm" : view.focusedOsApp, helmFocused, action, mode, view };
       }
-      // Stopping needs no target app; skip the osascript round-trip so push-to-talk release is instant.
-      const appName = helmFocused ? "Helm" : action === "stop" ? undefined : await detectFrontmostAppName();
+      // Stopping needs no target app: the renderer only reads the name when a recording starts. A toggle
+      // hotkey pressed while macOS is listening is that stop press too.
+      const stopping = action === "stop" || (this.platform === "darwin" && this.hudState?.phase === "listening");
+      let appName: string | undefined;
+      if (helmFocused) appName = "Helm";
+      else if (!stopping) {
+        if (this.platform === "darwin") appName = this.nativeFrontmostAppName();
+        if (appName) warmSystemEvents = true;
+        else appName = await detectFrontmostAppName(this.platform, run);
+      }
       return { appName, helmFocused, action, mode };
     })();
     const send = this.toggleQueue.then(() => payload).then((message) => {
-      if (!this.win.isDestroyed()) this.win.webContents.send(EVENTS.dictationToggle, message);
+      if (this.win.isDestroyed()) return;
+      this.win.webContents.send(EVENTS.dictationToggle, message);
+      // Pasting goes through System Events, whose first call after a pause is slow. Wake it while the owner
+      // talks; the answer is not used.
+      if (warmSystemEvents) void systemEventsAppName(run).catch(() => {});
     });
     this.toggleQueue = send.catch(() => {});
     return send;
+  }
+
+  private nativeFrontmostAppName(): string | undefined {
+    return this.opts.frontmostAppName ? this.opts.frontmostAppName() : frontmostAppName({ appRoot: this.opts.appRoot, platform: this.platform });
   }
 
   /** Helm focus (main or popped-out window) and, when another app is in front, its name + window title. */

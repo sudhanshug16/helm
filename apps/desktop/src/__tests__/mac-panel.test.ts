@@ -1,11 +1,12 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { installMockElectron } from "./mock-electron";
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { MAC_PANEL_ADDON as BUILD_ADDON_NAME, macPanelAddonPlan } from "../../scripts/prepare-sidecar";
 import {
-  findMacPanelAddon, MAC_PANEL_ADDON, macPanelAddonCandidates, preventPanelActivation, resetMacPanelAddonForTests,
+  findMacPanelAddon, frontmostAppName, MAC_PANEL_ADDON, macPanelAddonCandidates, preventPanelActivation, resetMacPanelAddonForTests,
   type MacPanelAddon,
 } from "../../electron/mac-panel";
 import { diagTail, resetDiagnosticsForTests } from "../../electron/diagnostics";
@@ -135,6 +136,25 @@ describe("helm-mac-panel.mm", () => {
     expect(check.status).toBe(0);
   });
 
+  test.skipIf(!nodeHeaders || !clang || process.platform !== "linux")("both functions load and answer through Node-API (stubbed Cocoa half)", () => {
+    const dir = mkdtempSync(join(tmpdir(), "helm-mac-panel-"));
+    try {
+      const out = join(dir, "stub.node");
+      const build = spawnSync("clang++", [
+        "-std=c++17", "-x", "c++", "-DHELM_MAC_PANEL_TEST_STUB", "-shared", "-fPIC", "-o", out, join(DESKTOP, "scripts/helm-mac-panel.mm"),
+      ], { encoding: "utf8" });
+      expect(build.stderr).toBe("");
+      const run = spawnSync("node", ["-e", `
+        const m = { exports: {} };
+        process.dlopen(m, process.argv[1]);
+        console.log(JSON.stringify([Object.keys(m.exports), m.exports.frontmostAppName(), m.exports.setPreventsActivation(Buffer.alloc(8))]));
+      `, out], { encoding: "utf8" });
+      expect(run.stdout.trim()).toBe('[["setPreventsActivation","frontmostAppName"],"Stub App",false]');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   test("registers like NAPI_MODULE in node_api.h (symbol-based, NAPI_VERSION 8)", () => {
     expect(src).toContain("int32_t node_api_module_get_api_version_v1(void) { return 8; }");
     expect(src).toContain("napi_value napi_register_module_v1(napi_env env, napi_value exports)");
@@ -234,6 +254,43 @@ describe("preventPanelActivation", () => {
 
   test("the default loader finds nothing in a checkout without the macOS build (no throw)", () => {
     expect(preventPanelActivation(fakeWindow(), { platform: "darwin", appRoot: "/nonexistent/helm" })).toBe(false);
+  });
+});
+
+describe("frontmostAppName", () => {
+  const withName = (frontmost: () => unknown): MacPanelAddon => ({ ...fakeAddon().addon, frontmostAppName: frontmost as () => string });
+
+  test("returns the addon's name on macOS and never loads it elsewhere", () => {
+    let loads = 0;
+    const loadAddon = () => { loads++; return withName(() => " Slack\n"); };
+    expect(frontmostAppName({ platform: "linux", loadAddon })).toBeUndefined();
+    expect(frontmostAppName({ platform: "win32", loadAddon })).toBeUndefined();
+    expect(loads).toBe(0);
+    expect(frontmostAppName({ platform: "darwin", loadAddon })).toBe("Slack");
+    expect(frontmostAppName({ platform: "darwin", loadAddon })).toBe("Slack");
+    expect(loads).toBe(1);
+  });
+
+  test("undefined when the addon is missing, older, throws or has no answer", () => {
+    const cases: Array<() => MacPanelAddon | undefined> = [
+      () => undefined,
+      () => { throw new Error("dlopen failed"); },
+      () => fakeAddon().addon,
+      () => withName(() => { throw new Error("boom"); }),
+      () => withName(() => undefined),
+      () => withName(() => ""),
+      () => withName(() => 42),
+    ];
+    for (const loadAddon of cases) {
+      resetMacPanelAddonForTests();
+      expect(frontmostAppName({ platform: "darwin", loadAddon })).toBeUndefined();
+    }
+  });
+
+  test("an older addon without it still keeps panels from activating Helm", () => {
+    const { addon } = fakeAddon(true);
+    expect(frontmostAppName({ platform: "darwin", loadAddon: () => addon })).toBeUndefined();
+    expect(preventPanelActivation(fakeWindow(), { platform: "darwin", loadAddon: () => addon })).toBe(true);
   });
 });
 
