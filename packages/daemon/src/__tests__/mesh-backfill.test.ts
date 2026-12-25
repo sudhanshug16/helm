@@ -67,6 +67,13 @@ describe("chunked op-log backfill", () => {
     const pushTotal = b.daemon.core.countOpsSince(a.daemon.core.getSyncCursor());
     expect(remoteTotal).toBeGreaterThan(300);
 
+    // A sync under 50 ms reports no speed, and an idle machine is that fast: make every page take a moment.
+    const exportOps = a.daemon.mesh.exportOps.bind(a.daemon.mesh);
+    a.daemon.mesh.exportOps = (...args) => {
+      Bun.sleepSync(15);
+      return exportOps(...args);
+    };
+
     const events = progressEvents(b, a.url);
     const added = DaemonSystemMethods["mesh.add_peer"].output.parse(await b.rpc("mesh.add_peer", { url: a.url }));
     expect(added.syncing).toBe(false);
