@@ -1,5 +1,5 @@
 import type { HelmCore, MatterAssociationSpec } from "@helm/core";
-import { MatterEntityType, type InboundEvent, type Matter, type Thread, type ThreadMessage } from "@helm/protocol";
+import { MatterEntityType, type InboundEvent, type Matter, type Thread } from "@helm/protocol";
 import { z } from "zod";
 import type { CompleteInput, CompleteResult } from "../agents/runtime";
 import { errorMessage, type Logger } from "../util/log";
@@ -452,13 +452,8 @@ export class MemoryWriter {
     const { core } = this.opts;
     const thread = core.getThread(threadId);
     if (!thread || thread.kind === "system_internal") return { status: "empty" };
-    const transcript = core.threads.transcript(threadId);
-    const cursor = this.cursor(threadId);
-    let fresh: ThreadMessage[] = transcript;
-    if (cursor) {
-      const at = transcript.findIndex((m) => m.id === cursor.lastMessageId);
-      fresh = at >= 0 ? transcript.slice(at + 1) : transcript.filter((m) => m.id > cursor.lastMessageId);
-    }
+    // One more than a chunk, to know whether another pass is needed.
+    const fresh = core.threads.transcriptAfter(threadId, this.cursor(threadId)?.lastMessageId, MEMORY_WRITER_MAX_ITEMS + 1);
     const chunk = fresh.slice(0, MEMORY_WRITER_MAX_ITEMS);
     const last = chunk[chunk.length - 1];
     if (!last) return { status: "empty" };

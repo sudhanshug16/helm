@@ -133,6 +133,9 @@ const taskMessageAsThreadMessage = (r: TaskMessageRow): ThreadMessage =>
     createdAt: r.created_at,
   });
 
+/** The text of a message: what `transcriptAfter` returns. */
+export type TranscriptText = Pick<ThreadMessage, "id" | "authorType" | "authorId" | "authorName" | "content" | "createdAt">;
+
 export interface CreateThreadInput {
   /** Legacy: every thread belongs to Helm (`DEFAULT_MAIN_AGENT_ID`) whatever is passed. */
   roleId?: string;
@@ -306,6 +309,26 @@ export class ThreadRepository {
   /** The newest `limit` messages, oldest first: `transcript().slice(-limit)` without parsing the rest of the thread. */
   recentTranscript(threadId: string, limit: number): ThreadMessage[] {
     return this.listMessages(threadId, { limit, order: "desc" }).items.reverse();
+  }
+
+  /**
+   * Up to `limit` messages that follow `afterId` in `transcript()` order, without attachments or tool calls.
+   * No `afterId` starts at the beginning; one that is not in this thread falls back to every message with a greater id.
+   */
+  transcriptAfter(threadId: string, afterId: string | undefined, limit: number): TranscriptText[] {
+    const table = this.require(threadId).kind === "task_thread" ? "task_messages" : "thread_messages";
+    const at = afterId === undefined
+      ? undefined
+      : this.ctx.db.get<{ created_at: string }>(`SELECT created_at FROM ${table} WHERE id = ? AND thread_id = ?`, afterId, threadId)?.created_at;
+    const after = afterId === undefined ? "" : at === undefined ? "AND id > ?" : "AND (created_at, id) > (?, ?)";
+    const params = afterId === undefined ? [] : at === undefined ? [afterId] : [at, afterId];
+    return this.ctx.db.all<TranscriptText>(
+      `SELECT id, author_type AS authorType, author_id AS authorId, author_name AS authorName, content, created_at AS createdAt
+       FROM ${table} WHERE thread_id = ? ${after} ORDER BY created_at, id LIMIT ?`,
+      threadId,
+      ...params,
+      limit,
+    );
   }
 
   getMessage(id: string, scope: { threadId?: string; taskId?: string } = {}): ThreadMessage | undefined {
