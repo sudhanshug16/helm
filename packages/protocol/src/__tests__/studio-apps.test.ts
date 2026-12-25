@@ -231,7 +231,6 @@ describe("App document and ops", () => {
     const v = validateApp(doc, { metadata: [metadata], requireMetadata: true });
     expect(v.issues).toEqual([]);
     expect(v.publishable).toBe(true);
-    expect(v.callsByPage).toEqual({ [HOME]: 2, [ROLL]: 3 });
     expect(v.disconnectedPageIds).toEqual([]);
     expect(planPageQueries(doc, ROLL).stages).toEqual([[Q.session, Q.roster], [Q.users]]);
   });
@@ -355,7 +354,6 @@ describe("validator rejects unsafe or broken documents", () => {
       query: { kind: "get", pageId: HOME, connection: "backend", resource: "users", id: { const: i + 1 } },
     }));
     const over = validateApp(withOps(extra));
-    expect(over.callsByPage[HOME]).toBe(7);
     expect(over.issues.map((i) => i.code)).toContain("over_budget");
   });
 

@@ -14,20 +14,19 @@ export type ModelProvider = z.infer<typeof ModelProvider>;
 export const ReasoningEffort = z.enum(["none", "low", "medium", "high", "xhigh", "max"]);
 export type ReasoningEffort = z.infer<typeof ReasoningEffort>;
 
+/**
+ * Where to find a credential: `env:VAR_NAME` or `secret:<ref>` (OS keychain / vault ref).
+ * Raw keys never travel over the protocol.
+ */
+export const ApiKeyRef = z.string().regex(/^(env|secret):[\w./-]+$/, "use env:VAR or secret:ref, never a raw key");
+
 export const ModelConfig = z
   .object({
     provider: ModelProvider,
     model: z.string().min(1),
     /** Required for `openai-compatible`; optional override elsewhere. */
     baseUrl: z.url().optional(),
-    /**
-     * Where to find the credential: `env:VAR_NAME` or `secret:<ref>` (OS keychain / vault ref).
-     * Raw keys never travel over the protocol.
-     */
-    apiKeyEnvOrRef: z
-      .string()
-      .regex(/^(env|secret):[\w./-]+$/, "use env:VAR or secret:ref, never a raw key")
-      .optional(),
+    apiKeyEnvOrRef: ApiKeyRef.optional(),
     effort: ReasoningEffort.optional(),
     fast: z.boolean().optional(),
     /** Ignored by providers/models that reject sampling params. */

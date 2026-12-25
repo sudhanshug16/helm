@@ -1,7 +1,8 @@
 import { AndroidControlEvent } from "@helm/protocol/mesh";
+import { VOICE_EVENT_TYPES, type VoiceEventType } from "./types";
 import type {
-  AccessibilityAction, AccessibilityTree, AndroidCapabilities, AndroidControl, EventForwardingSettings,
-  EventMap, NativeRecordingResult, NativeResult, PermissionKind, Subscription, VoiceEvent, VoiceEventType,
+  AccessibilityTree, AndroidCapabilities, AndroidControl, EventForwardingSettings,
+  EventMap, NativeRecordingResult, NativeResult, PermissionKind, Subscription, VoiceEvent,
   VoiceLevelEvent, VoiceSettings,
 } from "./types";
 
@@ -10,10 +11,10 @@ export interface NativeAndroidControl {
   requestPermissions(kind: PermissionKind): Promise<AndroidCapabilities>;
   listActiveNotifications(): Promise<unknown[]>;
   replyToNotification(key: string, text: string): Promise<NativeResult>;
-  sendSms(address: string, body: string, subscriptionId: number | null): Promise<NativeResult>;
+  sendSms(address: string, body: string): Promise<NativeResult>;
   launchIntent(action: string, uri: string | null, packageName: string | null, extras: Record<string, string | number | boolean>): Promise<NativeResult>;
   getAccessibilityTree(): Promise<{ packageName: string; tree: string } | null>;
-  performAccessibilityAction(ref: string, action: AccessibilityAction, text: string | null): Promise<NativeResult>;
+  performAccessibilityAction(ref: string): Promise<NativeResult>;
   configureEventForwarding(settings: EventForwardingSettings | null): Promise<void>;
   openImePicker(): Promise<NativeResult>;
   configureVoice(settings: VoiceSettings | null): Promise<void>;
@@ -36,21 +37,11 @@ const unsupported: AndroidCapabilities = {
 const UNAVAILABLE = "Android Control requires a native Android build";
 const unavailable = (): NativeResult => ({ ok: false, error: UNAVAILABLE });
 
-const INLINE_REPLY_TTL_MS = 15 * 60_000;
-
-export function isInlineReplyFresh(postedAt: string, now = Date.now()): boolean {
-  const age = now - Date.parse(postedAt);
-  return age >= 0 && age < INLINE_REPLY_TTL_MS;
-}
-
-const VOICE_EVENT_TYPES: ReadonlySet<string> = new Set<VoiceEventType>([
-  "overlay_started", "overlay_stopped", "mode_changed", "recording_started", "recording_stopped", "recording_cancelled",
-  "recording_limit", "transcribing", "transcribed", "inserted", "copied", "dispatched", "error",
-]);
+const voiceEventTypes: ReadonlySet<string> = new Set(VOICE_EVENT_TYPES);
 
 function normalizeVoiceEvent(fields: Record<string, unknown>): VoiceEvent | undefined {
   const { type, at } = fields;
-  if (typeof type !== "string" || !VOICE_EVENT_TYPES.has(type) || typeof at !== "string") return undefined;
+  if (typeof type !== "string" || !voiceEventTypes.has(type) || typeof at !== "string") return undefined;
   const event: VoiceEvent = { type: type as VoiceEventType, at };
   if (fields.source === "ime" || fields.source === "overlay" || fields.source === "app") event.source = fields.source;
   if (fields.mode === "dictate" || fields.mode === "agent") event.mode = fields.mode;
@@ -101,11 +92,7 @@ export function normalizeEvent<K extends keyof EventMap>(name: K, value: unknown
   const date = typeof stamp === "number" || typeof stamp === "string" ? new Date(stamp) : undefined;
   if (!date || !Number.isFinite(date.getTime()) || fields.type !== type) return undefined;
   const result = AndroidControlEvent.safeParse({ ...fields, [timeKey]: date.toISOString() });
-  if (!result.success) return undefined;
-  if (result.data.type === "notification_received" && !isInlineReplyFresh(result.data.postedAt)) {
-    return { ...result.data, canInlineReply: false } as EventMap[K];
-  }
-  return result.data as EventMap[K];
+  return result.success ? result.data as EventMap[K] : undefined;
 }
 
 export function createAndroidControl(platform: string, load: () => NativeAndroidControl | null): AndroidControl {
@@ -119,7 +106,7 @@ export function createAndroidControl(platform: string, load: () => NativeAndroid
       return items.flatMap((item) => normalizeEvent("onNotificationReceived", item) ?? []);
     },
     async replyToNotification(key, text) { return native?.replyToNotification(key, text) ?? unavailable(); },
-    async sendSms(address, body, subscriptionId) { return native?.sendSms(address, body, subscriptionId ?? null) ?? unavailable(); },
+    async sendSms(address, body) { return native?.sendSms(address, body) ?? unavailable(); },
     async launchIntent(action, uri, packageName, extras = {}) {
       return native?.launchIntent(action, uri ?? null, packageName ?? null, extras) ?? unavailable();
     },
@@ -127,9 +114,7 @@ export function createAndroidControl(platform: string, load: () => NativeAndroid
       const result = await native?.getAccessibilityTree();
       return result ? { packageName: result.packageName, root: JSON.parse(result.tree) as AccessibilityTree["root"] } : null;
     },
-    async performAccessibilityAction(ref, action, text) {
-      return native?.performAccessibilityAction(ref, action, text ?? null) ?? unavailable();
-    },
+    async performAccessibilityAction(ref) { return native?.performAccessibilityAction(ref) ?? unavailable(); },
     async configureEventForwarding(settings) { await native?.configureEventForwarding(settings); },
     async openImePicker() { return native?.openImePicker() ?? unavailable(); },
     async configureVoice(settings) { await native?.configureVoice(settings); },

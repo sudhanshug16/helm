@@ -31,7 +31,7 @@ internal object HelmSmsManager {
     ContextCompat.checkSelfPermission(context, permission) == PackageManager.PERMISSION_GRANTED
 
   @Suppress("DEPRECATION")
-  fun send(context: Context, address: String, body: String, subscriptionId: Int?, promise: Promise) {
+  fun send(context: Context, address: String, body: String, promise: Promise) {
     if (!allowed(context, Manifest.permission.SEND_SMS)) {
       promise.resolve(DeviceEvents.failed("Send SMS permission is unavailable"))
       return
@@ -41,7 +41,7 @@ internal object HelmSmsManager {
       promise.resolve(DeviceEvents.failed("A valid phone number and a message of up to 4000 characters are required"))
       return
     }
-    val id = subscriptionId ?: SubscriptionManager.getDefaultSmsSubscriptionId()
+    val id = SubscriptionManager.getDefaultSmsSubscriptionId()
     if (!SubscriptionManager.isValidSubscriptionId(id)) {
       promise.resolve(DeviceEvents.failed("Choose a default SMS SIM in Android settings"))
       return

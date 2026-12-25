@@ -214,7 +214,7 @@ export default function Device() {
         <Text style={s.muted}>{theme.mode === "system" ? `Following your phone (${theme.scheme})` : `Always ${theme.mode}`}</Text>
       </Panel>
 
-      <SectionHeader title="Android Control Bridge" detail={native ? (capabilities?.flavor === "sideload" ? "Sideload build" : "Play build") : undefined} />
+      <SectionHeader title="Android Control Bridge" detail={native ? "Sideload build" : undefined} />
       <Panel>
         {native ? (
           <>

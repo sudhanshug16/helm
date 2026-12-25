@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
 import { writePrivateJson } from "../config";
@@ -33,7 +33,7 @@ const trim = (url: string) => url.replace(/\/$/, "");
  * so pairing survives restarts.
  */
 export class MeshPeerStore {
-  private data: PeerFile = { version: 1, peers: [], forgotten: [] };
+  private data: PeerFile;
 
   constructor(readonly file: string) {
     this.data = MeshPeerStore.read(file);
@@ -44,7 +44,6 @@ export class MeshPeerStore {
   }
 
   static read(file: string): PeerFile {
-    if (!existsSync(file)) return { version: 1, peers: [], forgotten: [] };
     try {
       return PeerFile.parse(JSON.parse(readFileSync(file, "utf8")));
     } catch {

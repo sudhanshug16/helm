@@ -45,7 +45,6 @@ export function createRpcHandlers(core: HelmCore): RpcHandlers<RpcContext> {
       core.habits.delete(p.id);
       return { ok: true as const };
     },
-    "authz.verdicts.list": async (p) => ({ verdicts: core.authzAudit.list(p) }),
     "projects.list": async (p) => ({ projects: core.listProjects(p) }),
     "projects.create": async (p) => ({ project: core.createProject(p) }),
     "projects.update": async (p) => ({ project: core.updateProject(p) }),

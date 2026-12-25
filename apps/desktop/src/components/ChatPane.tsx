@@ -11,6 +11,7 @@ import { useHelmStore } from "../store/useHelmStore";
 import { ActiveRunBar } from "./ActiveRunBar";
 import { DropOverlay } from "./Attachments";
 import { BackgroundWork } from "./BackgroundWork";
+import { useDismiss } from "./BrowserTabMenu";
 import { ModelSwitcher } from "./ModelSwitcher";
 import { ThreadMessages } from "./ThreadMessages";
 import { Composer, cx, type ComposerSeed } from "./ui";
@@ -45,14 +46,7 @@ export function TabContextChip({ choice, onChange, fallbackTabId }: {
   const [open, setOpen] = useState(false);
   const root = useRef<HTMLSpanElement>(null);
   const { tab, app } = resolveTabContext(choice, fallbackTabId, browserTabs, webApps);
-  useEffect(() => {
-    if (!open) return;
-    const away = (event: MouseEvent) => { if (!root.current?.contains(event.target as Node)) setOpen(false); };
-    const escape = (event: KeyboardEvent) => { if (event.key === "Escape") { event.stopPropagation(); setOpen(false); } };
-    document.addEventListener("mousedown", away);
-    window.addEventListener("keydown", escape, true);
-    return () => { document.removeEventListener("mousedown", away); window.removeEventListener("keydown", escape, true); };
-  }, [open]);
+  useDismiss(root, open, setOpen);
   if (!browserTabs.length) return null;
   const appFor = (item: PodBrowserTab) => item.appId ? webApps.find((candidate) => candidate.id === item.appId) : undefined;
   return <span ref={root} className="relative inline-flex min-w-0" data-tab-context-chip>

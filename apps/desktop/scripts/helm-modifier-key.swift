@@ -1,12 +1,12 @@
 // helm-modifier-key: turns a bare modifier key (e.g. Right Option) into Helm Dictation hotkey events.
 //
-//   helm-modifier-key <keyCode> [--hold-ms <ms>]
+//   helm-modifier-key <keyCode>
 //
 // Electron's globalShortcut cannot bind a lone modifier, so Helm Desktop spawns this listen-only
 // CGEventTap helper and reads newline-delimited JSON from stdout:
 //   {"event":"ready"}       tap installed
 //   {"event":"toggle"}      clean quick tap (no other key/modifier/click while held)
-//   {"event":"hold_start"}  held for >= hold-ms with nothing else pressed (push-to-talk start)
+//   {"event":"hold_start"}  held for >= 350 ms with nothing else pressed (push-to-talk start)
 //   {"event":"hold_end"}    released after hold_start
 //   {"event":"error",...}   e.g. code "permission_denied" (exits non-zero)
 // Exits when stdin reaches EOF or the parent process dies, so it never outlives Helm.
@@ -22,11 +22,9 @@ func emit(_ fields: [String: Any]) {
 }
 
 var targetKeyCode: Int64 = -1
-var holdMs = 350
-var argv = CommandLine.arguments.dropFirst().makeIterator()
-while let arg = argv.next() {
-  if arg == "--hold-ms", let value = argv.next(), let ms = Int(value), ms > 0 { holdMs = ms }
-  else if let code = Int64(arg) { targetKeyCode = code }
+let holdMs = 350
+for arg in CommandLine.arguments.dropFirst() {
+  if let code = Int64(arg) { targetKeyCode = code }
 }
 
 // Family flag per key, plus device-dependent bits (NX_DEVICE*KEYMASK) that tell left from right.
@@ -40,7 +38,7 @@ let deviceBits: [Int64: (own: UInt64, family: UInt64)] = [
 ]
 
 guard let targetMask = familyMasks[targetKeyCode] else {
-  emit(["event": "error", "code": "bad_key", "message": "Usage: helm-modifier-key <keyCode 54-63> [--hold-ms <ms>]"])
+  emit(["event": "error", "code": "bad_key", "message": "Usage: helm-modifier-key <keyCode 54-63>"])
   exit(2)
 }
 

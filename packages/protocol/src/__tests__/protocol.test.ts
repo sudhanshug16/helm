@@ -16,6 +16,7 @@ import {
   isIdOf,
   isPRReadyToShip,
   isQuietTime,
+  matchRoutingRule,
   MemoryFact,
   ModelConfig,
   newId,
@@ -23,7 +24,6 @@ import {
   parseTaskKey,
   PROTOCOL_VERSION,
   QuietTimeConfig,
-  routeEvent,
   RpcMethods,
   RpcResponse,
   Task,
@@ -217,9 +217,9 @@ describe("events", () => {
     const disabled = mk({ name: "off", matchPattern: "#support:**", priority: 100, enabled: false });
     const gh = mk({ name: "gh", source: "github", priority: 50 });
     const rules = [catchAll, support, disabled, gh];
-    expect(routeEvent(rules, { source: "slack", channelOrRepo: "#support", summary: "help" })?.name).toBe("support");
-    expect(routeEvent(rules, { source: "slack", channelOrRepo: "#random", summary: "hi" })?.name).toBe("catch-all");
-    expect(routeEvent(rules, { source: "cron", channelOrRepo: "daily", summary: "x" })).toBeUndefined();
+    expect(matchRoutingRule(rules, { source: "slack", channelOrRepo: "#support", summary: "help" })?.name).toBe("support");
+    expect(matchRoutingRule(rules, { source: "slack", channelOrRepo: "#random", summary: "hi" })?.name).toBe("catch-all");
+    expect(matchRoutingRule(rules, { source: "cron", channelOrRepo: "daily", summary: "x" })).toBeUndefined();
   });
 });
 
@@ -257,7 +257,7 @@ describe("mesh", () => {
 });
 
 describe("rpc & stream", () => {
-  test("every method has input/output schemas and a description", () => {
+  test("every method has a dotted name and a description", () => {
     for (const [name, def] of Object.entries(RpcMethods)) {
       expect(name).toMatch(/^[a-zA-Z]+(\.[a-zA-Z_]+)+$/);
       expect(def.description.length).toBeGreaterThan(0);

@@ -13,6 +13,7 @@
 import type { ClipRecord } from "@helm/protocol";
 import { bubbleCircle, type CameraBubbleCorner } from "./clip-bubble-geometry";
 import { publishClipToHub } from "./clip-hub";
+import { downsampleTo16k } from "./dictation-audio";
 import { getDesktopBridge, type DesktopCameraBubbleInput, type DesktopClipHudState, type DesktopClipSpool } from "./desktop-bridge";
 import { tokenForPod } from "./pod-config";
 import { useHelmStore } from "../store/useHelmStore";
@@ -93,24 +94,13 @@ function bytesToBase64(bytes: Uint8Array): string {
   return btoa(binary);
 }
 
-function downsampleToInt16Pcm(input: Float32Array, inputRate: number, targetRate = 16000): Uint8Array {
-  if (input.length === 0) return new Uint8Array(0);
-  const ratio = inputRate / targetRate;
-  const outLen = Math.max(1, Math.floor(input.length / ratio));
-  const out = new Int16Array(outLen);
-  for (let i = 0; i < outLen; i++) {
-    const start = Math.floor(i * ratio);
-    const end = Math.min(input.length, Math.floor((i + 1) * ratio));
-    let sum = 0;
-    let count = 0;
-    for (let j = start; j < end; j++) {
-      sum += input[j]!;
-      count++;
-    }
-    const sample = Math.max(-1, Math.min(1, count > 0 ? sum / count : input[start]!));
-    out[i] = sample < 0 ? sample * 0x8000 : sample * 0x7fff;
-  }
-  return new Uint8Array(out.buffer);
+/** PNG (base64) of a 480px-wide still of `source`. */
+function thumbnailPng(source: HTMLCanvasElement | HTMLVideoElement, width: number, height: number): string | undefined {
+  const thumb = document.createElement("canvas");
+  thumb.width = 480;
+  thumb.height = Math.max(180, Math.round((480 * height) / width));
+  thumb.getContext("2d")?.drawImage(source, 0, 0, thumb.width, thumb.height);
+  return thumb.toDataURL("image/png").split(",")[1];
 }
 
 function pickVideoMimeType(): string {
@@ -209,6 +199,8 @@ interface ActiveSession {
   width: number;
   height: number;
   pendingWrites: Promise<void>;
+  /** First failed chunk write; later chunks are still written, so the clip is missing a part. */
+  writeError?: string;
   discarded: boolean;
   restarting: boolean;
   thumbSaved: boolean;
@@ -482,14 +474,7 @@ async function runClipRecording(start: PendingStart, options: ClipRecordOptions,
       drawFrame();
       canvasTimer = setInterval(drawFrame, 33);
       outputVideoStream = canvas.captureStream(30);
-      captureThumbCanvas = () => {
-        const thumb = document.createElement("canvas");
-        thumb.width = 480;
-        thumb.height = Math.max(180, Math.round((480 * height) / width));
-        const tctx = thumb.getContext("2d");
-        tctx?.drawImage(canvas, 0, 0, thumb.width, thumb.height);
-        return thumb.toDataURL("image/png").split(",")[1];
-      };
+      captureThumbCanvas = () => thumbnailPng(canvas, width, height);
     } else {
       const primary = (options.mode === "camera" ? camStream : screenStream)!;
       const vTrack = primary.getVideoTracks()[0];
@@ -503,15 +488,8 @@ async function runClipRecording(start: PendingStart, options: ClipRecordOptions,
       previewVideo.muted = true;
       previewVideo.playsInline = true;
       void previewVideo.play().catch(() => {});
-      captureThumbCanvas = () => {
-        if (!previewVideo.videoWidth) return undefined;
-        const thumb = document.createElement("canvas");
-        thumb.width = 480;
-        thumb.height = Math.max(180, Math.round((480 * previewVideo.videoHeight) / previewVideo.videoWidth));
-        const tctx = thumb.getContext("2d");
-        tctx?.drawImage(previewVideo, 0, 0, thumb.width, thumb.height);
-        return thumb.toDataURL("image/png").split(",")[1];
-      };
+      captureThumbCanvas = () =>
+        previewVideo.videoWidth ? thumbnailPng(previewVideo, previewVideo.videoWidth, previewVideo.videoHeight) : undefined;
     }
 
     // Mix mic + system audio and tap 16kHz mono PCM for instant zero-ffmpeg STT transcription.
@@ -541,7 +519,7 @@ async function runClipRecording(start: PendingStart, options: ClipRecordOptions,
         pcmProcessor.onaudioprocess = (ev) => {
           if (state.phase !== "recording") return;
           const input = ev.inputBuffer.getChannelData(0);
-          pcmQueue.push(downsampleToInt16Pcm(input, sampleRate, 16000));
+          pcmQueue.push(new Uint8Array(downsampleTo16k(input, sampleRate).buffer));
         };
         const silentGain = audioCtx.createGain();
         silentGain.gain.value = 0;
@@ -611,7 +589,9 @@ async function runClipRecording(start: PendingStart, options: ClipRecordOptions,
           durationMs: elapsed,
         });
         setState({ bytesSpool: res.bytes });
-      }).catch(() => {});
+      }).catch((error) => {
+        session.writeError ??= error instanceof Error ? error.message : String(error);
+      });
 
       if (!session.thumbSaved && captureThumbCanvas) {
         const png = captureThumbCanvas();
@@ -715,7 +695,9 @@ async function finalizeSession(session: ActiveSession, onClipReady?: (clip: Clip
     let clip = uploaded.clip;
     setState(IDLE);
     onClipReady?.(clip);
-    store.notify(`Saved clip "${clip.title}"`);
+    store.notify(session.writeError
+      ? `Saved clip "${clip.title}", but part of the recording could not be written to disk: ${session.writeError}`
+      : `Saved clip "${clip.title}"`);
 
     // Auto-transcribe in the background when mic audio was captured
     if (session.options.autoTranscribe && clip.hasAudio) {

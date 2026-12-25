@@ -61,6 +61,5 @@ describe("one Helm agent", () => {
   test("setting up Helm offers the Helm agent", () => {
     const html = renderToStaticMarkup(<AgentForm close={() => {}} />);
     expect(html).toContain("Set up Helm");
-    expect(html).toContain('value="Helm"');
   });
 });

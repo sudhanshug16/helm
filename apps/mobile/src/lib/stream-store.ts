@@ -1,6 +1,6 @@
 import { useMemo, useSyncExternalStore } from "react";
 import {
-  REPLICATION_EVENT_LIMIT, type AgentRun, type HelmStreamEvent, type SecretRequest, type TaskStatus, type Thread, type ThreadStatus, type ToolCall,
+  REPLICATION_EVENT_LIMIT, type AgentRun, type HelmStreamEvent, type SecretRequest, type Thread, type ThreadStatus, type ToolCall,
 } from "@helm/protocol";
 import type { PodClient } from "./pod-client";
 import { THREAD_LIST_LIMIT, applyThread, countUnread, type ThreadList } from "./thread-list";
@@ -19,9 +19,7 @@ export interface LiveStream {
 }
 
 export interface Badges {
-  pendingSecrets: number;
   unreadThreads: number;
-  needsYouTasks: number;
   activeRuns: number;
 }
 
@@ -59,7 +57,7 @@ const SUMMARY_DEBOUNCE_MS = 300;
 const THREADS_RETRY_MS = 10_000;
 /** Bounds how long a change no event announced (a data import, or a gap in an older pod) can stay unseen. */
 const RESYNC_MS = 5 * 60_000;
-const emptyBadges: Badges = { pendingSecrets: 0, unreadThreads: 0, needsYouTasks: 0, activeRuns: 0 };
+const emptyBadges: Badges = { unreadThreads: 0, activeRuns: 0 };
 
 const without = <T>(record: Record<string, T>, key: string): Record<string, T> => {
   if (!(key in record)) return record;
@@ -72,7 +70,6 @@ function withBadges(snapshot: StreamSnapshot, patch: Partial<Badges> = {}): Stre
   const badges = {
     ...snapshot.badges,
     ...patch,
-    pendingSecrets: snapshot.pendingSecrets.length,
     activeRuns: Object.keys(snapshot.activeRunsByThread).length,
   };
   // Every screen reads the badges: keep the object when no count changed, so they do not re-render.
@@ -245,7 +242,7 @@ export class HelmStreamStore {
         const request = event.request;
         const others = state.pendingSecrets.filter((pending) => pending.id !== request.id);
         const pendingSecrets = request.status === "pending" ? [request, ...others] : others;
-        this.set(withBadges({ ...state, pendingSecrets }));
+        this.set({ ...state, pendingSecrets });
         return;
       }
       case "thread.created":
@@ -434,7 +431,7 @@ export class HelmStreamStore {
     this.scheduleRefresh();
   }
 
-  /** Hydrates pending secrets, active runs, needs-you task counts and the chats behind the unread badge. */
+  /** Hydrates pending secrets, active runs and the chats behind the unread badge. */
   async refreshSummary(): Promise<void> {
     await Promise.all([this.refreshLists(), this.refreshThreads("active")]);
   }
@@ -460,14 +457,12 @@ export class HelmStreamStore {
     const pod = this.pod.getSnapshot();
     if (pod.state !== "online") return;
     const revision = pod.revision;
-    const [secrets, runs, tasks] = await Promise.allSettled([
+    const [secrets, runs] = await Promise.allSettled([
       this.pod.callSystem("secrets.requests.list", { status: ["pending"] }),
       this.pod.rpc("runs.list", { status: [...ACTIVE_RUN_STATUSES], limit: 50 }),
-      this.pod.rpc("tasks.list", { limit: 1 }),
     ]);
     if (this.pod.getSnapshot().revision !== revision || this.snapshot.revision !== revision) return;
     let state = this.snapshot;
-    const patch: Partial<Badges> = {};
     if (secrets.status === "fulfilled") {
       state = { ...state, pendingSecrets: secrets.value.items.filter((request) => request.status === "pending") };
     }
@@ -486,11 +481,7 @@ export class HelmStreamStore {
         lastRunByThread: { ...state.lastRunByThread, ...activeRunsByThread },
       };
     }
-    if (tasks.status === "fulfilled") {
-      const counts: Partial<Record<TaskStatus, number>> = tasks.value.counts ?? {};
-      patch.needsYouTasks = (counts.needs_decision ?? 0) + (counts.in_review ?? 0);
-    }
-    this.set(withBadges({ ...state, summaryAt: Date.now() }, patch));
+    this.set(withBadges({ ...state, summaryAt: Date.now() }));
   }
 
   /* Actions — all agent work routes through the pod's canonical run RPCs. */

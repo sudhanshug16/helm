@@ -139,9 +139,11 @@ function useControl(host: PageHost, componentId: ComponentId, key = "value") {
   return [value, set] as const;
 }
 
-/** Local text that follows the stored value, so debounced typing never jumps. */
+const inputText = (value: StudioInputValue | undefined) => value === undefined || value === null || Array.isArray(value) ? "" : String(value);
+
+/** Local text that follows the stored value, so a half-typed number like `1.0` is kept as typed. */
 function useText(value: StudioInputValue | undefined) {
-  const outer = value === undefined || value === null || Array.isArray(value) ? "" : String(value);
+  const outer = inputText(value);
   const [text, setText] = useState(outer);
   useEffect(() => setText(outer), [outer]);
   return [text, setText] as const;
@@ -235,9 +237,9 @@ function BooleanInput({ host, componentId, component: c }: Props<Widget<"switch"
 
 function TextInput({ host, componentId, component: c }: Props<Widget<"textInput" | "search" | "textarea" | "email">>) {
   const [value, set] = useControl(host, componentId);
-  const [text, setText] = useText(value);
+  const text = inputText(value);
   const id = useId();
-  const change = (next: string) => { setText(next); set(next || undefined, true); };
+  const change = (next: string) => set(next || undefined, true);
   const invalid = c.kind === "email" && text !== "" && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(text);
   if (c.kind === "textarea") {
     return <Field label={c.label} htmlFor={id} wide>
@@ -314,15 +316,13 @@ function SliderInput({ host, componentId, component: c }: Props<Widget<"slider">
   const min = c.min ?? 0;
   const max = c.max !== undefined && c.max > min ? c.max : min + 100;
   const current = typeof value === "number" ? value : undefined;
-  const [local, setLocal] = useState(current);
-  useEffect(() => setLocal(current), [current]);
   const id = useId();
   return <Field label={c.label} htmlFor={id} action={<span className="flex items-center gap-1">
-    <output htmlFor={id} className={cx("text-xs tnum", local === undefined ? "text-fg-3" : "font-medium text-fg")}>{local === undefined ? "Any" : formatStat(local)}</output>
+    <output htmlFor={id} className={cx("text-xs tnum", current === undefined ? "text-fg-3" : "font-medium text-fg")}>{current === undefined ? "Any" : formatStat(current)}</output>
     {current !== undefined && <ClearButton label={c.label} onClear={() => set(undefined)} />}
   </span>}>
-    <input id={id} type="range" className="h-5 w-full accent-[var(--c-primary)]" min={min} max={max} step={c.step ?? 1} value={local ?? min}
-      onChange={(e) => { const n = Number(e.target.value); setLocal(n); set(n, true); }} />
+    <input id={id} type="range" className="h-5 w-full accent-[var(--c-primary)]" min={min} max={max} step={c.step ?? 1} value={current ?? min}
+      onChange={(e) => set(Number(e.target.value), true)} />
     <span className="flex justify-between text-[11px] text-fg-3 tnum"><span>{formatStat(min)}</span><span>{formatStat(max)}</span></span>
   </Field>;
 }

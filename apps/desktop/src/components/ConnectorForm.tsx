@@ -163,7 +163,6 @@ export function ConnectorEditor({ connector, close }: { connector?: ConnectorCon
   const [rawJson, setRawJson] = useState(() => JSON.stringify(initial, null, 2));
   const [confirmDelete, setConfirmDelete] = useState(false);
 
-  // Slack fields
   const [socketMode, setSocketMode] = useState<boolean>(initial.socketMode !== false);
   const [slackAppToken, setSlackAppToken] = useState<SecretFieldValue>(() => emptySecret(str(initial.appToken)));
   const [slackBotToken, setSlackBotToken] = useState<SecretFieldValue>(() => emptySecret(str(initial.botToken)));
@@ -171,11 +170,9 @@ export function ConnectorEditor({ connector, close }: { connector?: ConnectorCon
   const [slackOwnerUserId, setSlackOwnerUserId] = useState(() => str(initial.ownerUserId));
   const [slackBotUserId, setSlackBotUserId] = useState(() => str(initial.botUserId));
 
-  // GitHub fields
   const [githubWebhookSecret, setGithubWebhookSecret] = useState<SecretFieldValue>(() => emptySecret(str(initial.webhookSecret)));
   const [githubReviewerLogin, setGithubReviewerLogin] = useState(() => str(initial.reviewerLogin));
 
-  // Generic webhook fields
   const [webhookSecret, setWebhookSecret] = useState<SecretFieldValue>(() => emptySecret(str(initial.secret)));
 
   const rawJsonError = (() => {
@@ -222,9 +219,7 @@ export function ConnectorEditor({ connector, close }: { connector?: ConnectorCon
       void action.run(async () => {
         let config: Record<string, unknown>;
         if (showRaw) {
-          const parsed: unknown = JSON.parse(rawJson || "{}");
-          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("Connector settings must be a JSON object.");
-          config = parsed as Record<string, unknown>;
+          config = JSON.parse(rawJson || "{}") as Record<string, unknown>;
         } else {
           const appToken = kind === "slack" ? await resolveSecret(slackAppToken, defaultSecret("app_token")) : "";
           const botToken = kind === "slack" ? await resolveSecret(slackBotToken, defaultSecret("bot_token")) : "";

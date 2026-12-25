@@ -18,7 +18,6 @@ export interface ChatTitlerOptions {
   /** `AgentRuntime.complete` (late-bound so tests can stub the runtime). */
   complete: ChatTitleCompleteFn;
   logger: Logger;
-  timeoutMs?: number;
 }
 
 export const CHAT_TITLE_TIMEOUT_MS = 15_000;
@@ -164,7 +163,7 @@ export class ChatTitler {
         user,
         schema: TitleReply,
         model: "fast",
-        timeoutMs: this.opts.timeoutMs ?? CHAT_TITLE_TIMEOUT_MS,
+        timeoutMs: CHAT_TITLE_TIMEOUT_MS,
         signal: this.abort.signal,
       });
       raw = res.json?.title ?? res.text;

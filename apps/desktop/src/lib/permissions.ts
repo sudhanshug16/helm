@@ -90,14 +90,6 @@ export function normalizePermissionOrigin(raw: string): string | undefined {
   }
 }
 
-export function hostLabelOfOrigin(origin: string): string {
-  try {
-    return new URL(origin).host || origin;
-  } catch {
-    return origin;
-  }
-}
-
 /** Non-sensitive Electron permissions that should always pass without nagging. */
 export const AUTO_ALLOWED_ELECTRON_PERMISSIONS = new Set([
   "fullscreen",

@@ -1,5 +1,5 @@
-import { Component, useEffect, useMemo, useState, useSyncExternalStore } from "react";
-import type { PropsWithChildren, ReactNode } from "react";
+import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import type { PropsWithChildren } from "react";
 import { AppState } from "react-native";
 import { useRootNavigationState, useRouter, type Href } from "expo-router";
 import type { ThreadStatus } from "@helm/protocol";
@@ -49,8 +49,11 @@ export function useOpenReason(): OpenReason | undefined {
 
 export const VOICE_ROUTE = "/voice" as Href;
 
-/** Starts the floating bubble for the tile; falls back to the Voice screen when it cannot start. */
-function OpenReasonRouter() {
+/**
+ * Routes launch reasons once navigation is ready; renders nothing. Starts the floating bubble for the tile and
+ * falls back to the Voice screen when it cannot start.
+ */
+function HelmOpenReasonHandler() {
   const router = useRouter();
   const navigation = useRootNavigationState();
   const reason = useOpenReason();
@@ -67,17 +70,6 @@ function OpenReasonRouter() {
     })();
   }, [reason, ready, router]);
   return null;
-}
-
-class SilentBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
-  override state = { failed: false };
-  static getDerivedStateFromError() { return { failed: true }; }
-  override render() { return this.state.failed ? null : this.props.children; }
-}
-
-/** Routes launch reasons once navigation is ready; renders nothing (and stays inert outside a router). */
-export function HelmOpenReasonHandler() {
-  return <SilentBoundary><OpenReasonRouter /></SilentBoundary>;
 }
 
 /* ------------------------------------------------------------------------ */
@@ -166,7 +158,6 @@ export function useHelm(topics = '') {
   const android = useSyncExternalStore(bridge.subscribe, bridge.getSnapshot, bridge.getSnapshot);
   const queued = useSyncExternalStore(pod.subscribeQueue, pod.getQueued, pod.getQueued);
   const pods = useSyncExternalStore(pod.subscribePods, pod.getPods, pod.getPods);
-  const autoFailover = useSyncExternalStore(pod.subscribePods, pod.getAutoFailover, pod.getAutoFailover);
   const badges = useSyncExternalStore(streamStore.subscribe, getBadges, getBadges);
   const [refresh, setRefresh] = useState(0);
   useEffect(() => {
@@ -192,7 +183,7 @@ export function useHelm(topics = '') {
     const timer = setInterval(() => setRefresh((count) => count + 1), 10_000);
     return () => clearInterval(timer);
   }, [connection.state, connection.streaming, topics]);
-  return { pod, bridge, connection, android, queued, refresh, streamStore, dictation, pods, autoFailover, badges };
+  return { pod, bridge, connection, android, queued, refresh, streamStore, pods, badges };
 }
 
 const getActiveRuns = () => streamStore.getSnapshot().activeRunsByThread;

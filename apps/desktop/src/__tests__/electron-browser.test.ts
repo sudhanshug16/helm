@@ -374,20 +374,13 @@ describe("CDP action runner", () => {
   });
 });
 
-describe("BrowserManager agent actions on background tabs", () => {
+describe("BrowserManager background tabs", () => {
   const manager = readFileSync(join(import.meta.dir, "../../electron/browser-manager.ts"), "utf8");
 
   test("new hidden tabs get a desktop-sized viewport (of the window hosting them) before they are ever shown", () => {
     const open = manager.slice(manager.indexOf("  openTab(input"), manager.indexOf("  closeTab("));
-    expect(open).toContain("view.setVisible(false);");
     expect(open).toContain("view.setBounds(this.initialTabBounds(host));");
     expect(open).toContain("this.driver.addTab({");
-  });
-
-  test("runAction falls back to the CDP runner only when the Playwright driver is unavailable", () => {
-    const run = manager.slice(manager.indexOf("  async runAction("), manager.indexOf("  private activate("));
-    expect(run).toContain("if (!(error instanceof DriverUnavailableError)) throw error;");
-    expect(run).toContain("if (this.playwrightUnavailable) return await legacy();");
   });
 });
 

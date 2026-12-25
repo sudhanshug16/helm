@@ -18,7 +18,7 @@ import { SlackWorkspacePanel } from "../components/SlackWorkspacePanel";
 import { T3CodeIntegrationPanel } from "../components/T3CodeIntegrationPanel";
 import { cx, EmptyState, Modal, Panel, Pill, Segmented, Spinner, Toggle, useAction, type Tone } from "../components/ui";
 import { activeProjects, projectById, shortTime, textLabel } from "../lib/presentation";
-import { splitArgs } from "../lib/shell-args";
+import { joinArgs, splitArgs } from "../lib/shell-args";
 import { defaultRoleOf, errorText, upsert, useHelmStore } from "../store/useHelmStore";
 
 type ImportReport = DaemonSystemOutput<"importer.helm_v1">["report"];
@@ -51,7 +51,6 @@ function parsePairs(text: string, field: string) {
 }
 
 const pairsText = (pairs: Record<string, string>) => Object.entries(pairs).map(([key, value]) => `${key}=${value}`).join("\n");
-const argsText = (args: string[]) => args.map((arg) => (/[\s"'\\]/.test(arg) ? JSON.stringify(arg) : arg)).join(" ");
 
 /** Register a new MCP server, or edit `server` (same id). HTTP servers can sign in with OAuth 2.1 instead of a static key. */
 export function RegisterMcpDialog({ server, close, onSaved }: { server?: McpServerConfig; close: () => void; onSaved: (server: McpServerConfig) => void }) {
@@ -96,7 +95,7 @@ export function RegisterMcpDialog({ server, close, onSaved }: { server?: McpServ
         : <div className="grid grid-cols-2 gap-3">
           <label className="label">Command<input className="field font-mono text-sm" name="command" required placeholder="npx" defaultValue={server?.command} /></label>
           <label className="label">Arguments<input className="field font-mono text-sm" name="args" placeholder={'-y @acme/mcp-server --root "/My Docs"'}
-            defaultValue={server ? argsText(server.args) : undefined} title="Quote arguments that contain spaces" /></label>
+            defaultValue={server ? joinArgs(server.args) : undefined} title="Quote arguments that contain spaces" /></label>
         </div>}
       {transport === "http" && <div className="flex flex-col gap-2 rounded-lg border border-line bg-field p-3">
         <Toggle checked={oauth} onChange={setOAuth} name="oauth" label="OAuth 2.1 (Sign in with browser)"

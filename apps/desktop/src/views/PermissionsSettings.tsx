@@ -23,13 +23,13 @@ import {
 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { EmptyState, Panel, Pill, Segmented, useAction, type Tone } from "../components/ui";
+import { urlHost } from "../lib/browser";
 import { getDesktopBridge } from "../lib/desktop-bridge";
 import { useDraft } from "../lib/drafts";
 import {
   CAPABILITY_LABELS,
   SITE_CAPABILITIES,
   defaultSiteDecision,
-  hostLabelOfOrigin,
   normalizePermissionOrigin,
   type OsPermissionKey,
   type OsPermissionStatus,
@@ -39,7 +39,7 @@ import {
   type SitePermissionDecision,
 } from "../lib/permissions";
 import { shortTime } from "../lib/presentation";
-import { useHelmStore } from "../store/useHelmStore";
+import { errorText, useHelmStore } from "../store/useHelmStore";
 
 const CAPABILITY_ICONS: Record<SiteCapability, LucideIcon> = {
   microphone: Mic,
@@ -93,10 +93,10 @@ export function PermissionsSettings() {
     try {
       const next = await api.getSnapshot();
       setSnapshot(next);
-    } catch {
-      /* ignore */
+    } catch (error) {
+      notify(errorText(error));
     }
-  }, [api]);
+  }, [api, notify]);
 
   useEffect(() => {
     void refresh();
@@ -212,7 +212,7 @@ export function PermissionsSettings() {
       const next = await api.setSiteRule({ origin: norm, capability: "microphone", decision: "allow" });
       setSnapshot(next);
       clearNewOrigin();
-      notify(`Added ${hostLabelOfOrigin(norm)}`);
+      notify(`Added ${urlHost(norm)}`);
     });
   };
 
@@ -339,7 +339,7 @@ export function PermissionsSettings() {
                 <div key={row.origin} className="flex flex-col gap-2.5 px-4 py-3" data-site-permission={row.origin}>
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex min-w-0 items-center gap-2">
-                      <span className="truncate text-sm font-medium text-fg">{row.appName ? `${row.appName} (${hostLabelOfOrigin(row.origin)})` : hostLabelOfOrigin(row.origin)}</span>
+                      <span className="truncate text-sm font-medium text-fg">{row.appName ? `${row.appName} (${urlHost(row.origin)})` : urlHost(row.origin)}</span>
                       {row.appName && <Pill tone="info">Web App</Pill>}
                       {hasOverrides && <Pill tone="quiet">Custom</Pill>}
                     </div>
@@ -368,7 +368,7 @@ export function PermissionsSettings() {
                             {CAPABILITY_LABELS[cap]}
                           </span>
                           <Segmented
-                            label={`${hostLabelOfOrigin(row.origin)} ${CAPABILITY_LABELS[cap]}`}
+                            label={`${urlHost(row.origin)} ${CAPABILITY_LABELS[cap]}`}
                             size="sm"
                             value={value}
                             onChange={(decision) => handleSetRule(row.origin, cap, decision)}
@@ -432,7 +432,7 @@ export function PermissionsSettings() {
                   return (
                     <tr key={entry.id} className="hover:bg-hover">
                       <td className="px-4 py-2 whitespace-nowrap text-fg-3 tnum">{shortTime(entry.timestamp)}</td>
-                      <td className="max-w-[160px] truncate px-4 py-2 font-medium text-fg">{hostLabelOfOrigin(entry.origin)}</td>
+                      <td className="max-w-[160px] truncate px-4 py-2 font-medium text-fg">{urlHost(entry.origin)}</td>
                       <td className="px-4 py-2 text-fg-2">{CAPABILITY_LABELS[entry.capability]}</td>
                       <td className="px-4 py-2"><Pill tone={osBadge.tone}>{osBadge.label}</Pill></td>
                       <td className="px-4 py-2 capitalize text-fg-2">{entry.siteRule}</td>

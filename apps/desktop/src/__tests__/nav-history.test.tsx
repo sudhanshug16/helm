@@ -10,10 +10,10 @@ import {
   resolveNavScope, stepNavHistory, type NavCommandSource, type NavDirection, type NavHistory, type NavLocation, type NavWorld,
 } from "../lib/nav-history";
 import { navButtonState, navTab, startNavHistoryTracking, useHelmStore, type HelmState } from "../store/useHelmStore";
+import { storeHarness } from "./helpers/store";
 import { installMockElectron } from "./mock-electron";
 
-const serverState = useHelmStore.getInitialState();
-const initial: HelmState = { ...serverState };
+const { serverState, initial, renderState } = storeHarness();
 let stopTracking: (() => void) | undefined;
 /** Other test files share this process's store: start every test from a clean navigation state. */
 const cleanNav: Partial<HelmState> = {
@@ -30,12 +30,6 @@ afterEach(() => {
   Object.assign(serverState, initial);
   useHelmStore.setState(initial, true);
 });
-
-/** SSR renders read zustand's server snapshot (the initial state object), so patch that for render tests. */
-function renderState(patch: Partial<HelmState>) {
-  Object.assign(serverState, patch);
-  useHelmStore.setState(patch);
-}
 
 const tab = (overrides: Partial<PodBrowserTab> & { tabId: number }): PodBrowserTab =>
   PodBrowserTab.parse({ url: "https://example.com/", title: "Example", ...overrides });

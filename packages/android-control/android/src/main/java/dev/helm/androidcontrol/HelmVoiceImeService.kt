@@ -4,7 +4,6 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.content.ClipData
 import android.content.ClipboardManager
-import android.content.Intent
 import android.content.pm.PackageManager
 import android.inputmethodservice.InputMethodService
 import android.os.Build
@@ -571,9 +570,7 @@ class HelmVoiceImeService : InputMethodService() {
   }
 
   private fun openHelm() {
-    val intent = packageManager.getLaunchIntentForPackage(packageName) ?: return
-    intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-    intent.putExtra(HelmVoiceOverlayService.EXTRA_OPEN_REASON, "voiceSetup")
+    val intent = HelmVoiceOverlayService.launchIntent(this, "voiceSetup") ?: return
     runCatching { startActivity(intent) }
     requestHideSelf(0)
   }

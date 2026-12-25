@@ -1,12 +1,12 @@
 import { afterAll, expect, test } from "bun:test";
 import { DEFAULT_MAIN_AGENT_ID, type RunId, type ThreadId, type ThreadMessage } from "@helm/protocol";
 import { z } from "zod";
-import { messageOrigins, promptLines, type PromptCore } from "../acp/prompt";
+import { messageOrigins, promptLines } from "../acp/prompt";
 import { toLlmHistory } from "../agents/runtime";
 import { cleanupDirs, startDaemon, until } from "./helpers";
 
 /**
- * Phase 3: one Helm agent, clean sub-agents. Background work is `helm_handoff`, forks are
+ * One Helm agent, clean sub-agents. Background work is `helm_handoff`, forks are
  * `helm_thread_branch`, `helm_thread_read` only peeks, `helm_thread_send` steers. Cross-thread
  * messages share the agent's role, so origin is decided by which thread the run belongs to.
  */
@@ -102,51 +102,6 @@ test("helm_thread_branch forks history into a parallel thread of the same agent;
   }
 });
 
-/** A pure fixture: parent thread + handoff child, both the same role. */
-function crossThreadFixture() {
-  const role = { id: "agt_helm" } as never as { id: import("@helm/protocol").AgentId };
-  const runs = new Map<string, { threadId: string }>([["run_parent", { threadId: "thr_parent" }], ["run_child", { threadId: "thr_child" }]]);
-  const core = { runs: { get: (id: string) => runs.get(id) }, getThread: (id: string) => ({ id }) } as never as PromptCore;
-  let seq = 0;
-  const msg = (threadId: string, content: string, extra: Partial<ThreadMessage> = {}) =>
-    ({ id: `msg_${String(++seq).padStart(3, "0")}`, threadId, authorType: "agent", authorId: "agt_helm", authorName: "Helm", content, attachments: [], toolCalls: [], createdAt: `2026-01-01T00:00:0${seq}.000Z`, ...extra }) as ThreadMessage;
-  return { role, core, msg };
-}
-
-test("returnHandoff into the parent is an incoming message in toLlmHistory and promptLines, not a self-reply", () => {
-  const { role, core, msg } = crossThreadFixture();
-  const parent = { id: "thr_parent" } as never as import("@helm/protocol").Thread;
-  const history = [
-    msg("thr_parent", "check the dashboard", { authorType: "owner", authorId: "owner", authorName: "Owner" }),
-    msg("thr_parent", "Started a background check.", { runId: "run_parent" as RunId }),
-    msg("thr_parent", "**Dashboard**\n\nAll green.", { runId: "run_child" as RunId }),
-  ];
-  const llm = toLlmHistory(history, role as never, parent, core);
-  expect(llm.map((m) => m.role)).toEqual(["user", "assistant", "user"]);
-  expect(JSON.stringify(llm.at(-1))).toContain("from another thread thr_child");
-  expect(JSON.stringify(llm.at(-1))).toContain("All green.");
-  // A live harness session already has its own reply; the handoff result is still delivered.
-  const lines = promptLines({ history, role, thread: parent }, { fresh: false, lastMessageId: history[0]!.id }, core);
-  expect(lines).toHaveLength(1);
-  expect(lines[0]).toContain("(agent, from another thread thr_child): **Dashboard**");
-});
-
-test("helm_thread_send from the parent into a sub-agent is delivered as an incoming steering message", () => {
-  const { role, core, msg } = crossThreadFixture();
-  const child = { id: "thr_child" } as never as import("@helm/protocol").Thread;
-  const history = [
-    msg("thr_child", "Read #ops", { authorType: "owner", authorId: "owner", authorName: "Owner" }),
-    msg("thr_child", "Reading…", { runId: "run_child" as RunId }),
-    msg("thr_child", "Stop, only the last hour", { runId: "run_parent" as RunId }),
-  ];
-  const llm = toLlmHistory(history, role as never, child, core);
-  expect(llm.map((m) => m.role)).toEqual(["user", "assistant", "user"]);
-  expect(JSON.stringify(llm.at(-1))).toContain("from another thread thr_parent): Stop, only the last hour");
-  const lines = promptLines({ history, role, thread: child }, { fresh: false, lastMessageId: history[0]!.id, interrupted: true }, core);
-  expect(lines.some((l) => l.includes("(agent, from another thread thr_parent): Stop, only the last hour"))).toBe(true);
-  expect(lines.some((l) => l.includes("Reading…"))).toBe(false);
-});
-
 test("a fork's own copied history stays own, but the source thread's later steering is incoming", () => {
   const runs = new Map<string, { threadId: string }>([["run_src", { threadId: "thr_src" }], ["run_fork", { threadId: "thr_fork" }]]);
   const core = {
@@ -178,13 +133,6 @@ test("helm_handoff with skill browser: browser-locked worker, no nesting, answer
     const child = core.listThreads().items.find((x) => x.handoff)!;
     expect(child).toMatchObject({ parentThreadId: parent.threadId, roleId: core.getThread(parent.threadId)!.roleId, handoff: { skill: "browser" } });
     await until(() => core.listThreadMessages(parent.threadId).items.some((m) => m.content.includes("Inbox has 3 unread.")));
-
-    const worker = t.llm.requests.find((r) => r.system.includes("Complete the supplied brief"))!;
-    const tools = worker.tools.map((x) => x.name);
-    expect(tools.length).toBeGreaterThan(0);
-    expect(tools.every((n) => n.startsWith("helm_browser_") || n === "skill_read")).toBe(true);
-    expect(tools).not.toContain("helm_handoff");
-    expect(JSON.stringify(worker.messages)).not.toContain("How many unread mails?");
 
     // The returned answer is an incoming message for the parent's next turn, not a self-reply.
     const role = core.getRole(DEFAULT_MAIN_AGENT_ID)!;

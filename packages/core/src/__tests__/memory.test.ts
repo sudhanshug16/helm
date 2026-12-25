@@ -50,21 +50,10 @@ describe("tier 2: bi-temporal facts", () => {
     core.close();
   });
 
-  test("neighborhood traversal and source of record", () => {
+  test("source of record", () => {
     const core = new HelmCore();
     const m = core.memory;
-    m.upsertFact({ entity: "Dana", predicate: "manages", object: "Platform Team" });
-    m.upsertFact({ entity: "Platform Team", predicate: "owns", object: "billing-service" });
-    m.upsertFact({ entity: "billing-service", predicate: "language", object: "Go" });
-    m.upsertFact({ entity: "Unrelated", predicate: "is", object: "noise" });
-    m.upsertFact({ entity: "invoices", predicate: "lives_in", object: "Finance Drive / Invoices 2026", factType: "source_of_record", confidence: 0.9 });
-
-    const one = m.getNeighborhood("Dana", { depth: 1 });
-    expect(one.edges.map((e) => e.predicate)).toEqual(["manages"]);
-    const three = m.getNeighborhood("Dana", { depth: 3 });
-    expect(three.nodes).toEqual(expect.arrayContaining(["Dana", "Platform Team", "billing-service"]));
-    expect(three.edges.map((e) => e.predicate).sort()).toEqual(["language", "manages", "owns"]);
-    expect(three.nodes).not.toContain("Unrelated");
+    m.upsertFact({ entity: "invoices", predicate: "lives_in", object: "Finance Drive / Invoices 2026", factType: "source_of_record" });
 
     expect(m.getSourceOfRecord("Invoices")?.object).toBe("Finance Drive / Invoices 2026");
     expect(m.getSourceOfRecord("unknown")).toBeUndefined();

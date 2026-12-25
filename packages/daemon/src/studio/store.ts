@@ -6,6 +6,7 @@ import {
   type StudioAskTurn,
   StudioAskTurnSchema,
   studioAskPage,
+  type StudioAppSummary,
   studioAttachedIds,
   type StudioConnectionMetadata,
   StudioConnectionIdSchema,
@@ -123,6 +124,20 @@ export function writeJsonAtomic(file: string, value: unknown): void {
 
 const clone = <T>(value: T): T => structuredClone(value);
 
+export function summarize(record: StudioAppRecord): StudioAppSummary {
+  return {
+    id: record.id,
+    name: record.draft.name,
+    ...(record.draft.description ? { description: record.draft.description } : {}),
+    draftRevision: record.draft.revision,
+    publishedRevision: record.published?.revision ?? null,
+    createdAt: record.createdAt,
+    updatedAt: record.updatedAt,
+    publishedAt: record.publishedAt,
+    hasUnpublishedChanges: record.published?.revision !== record.draft.revision,
+  };
+}
+
 export class StudioStore {
   readonly root: string;
   private readonly appsDir: string;
@@ -184,7 +199,7 @@ export class StudioStore {
 
   /** Queue or update a turn without advancing the draft or affecting Undo. */
   putTurn(turn: StudioAskTurn): void {
-    const record = this.requireLive(turn.appId);
+    const record = this.require(turn.appId);
     const index = record.turns.findIndex((t) => t.id === turn.id);
     if (index < 0) record.turns = [...record.turns, turn].slice(-MAX_ASK_TURNS);
     else record.turns[index] = turn;
@@ -201,7 +216,7 @@ export class StudioStore {
     next: AppDoc,
     entry: { kind: "save" | "restore"; summary?: string; restoredFrom?: number; turnId?: string },
   ): StudioAppRecord {
-    const current = this.requireLive(appId);
+    const current = this.require(appId);
     if (current.draft.revision !== baseRevision) {
       throw new StudioStaleError(current.draft.revision, `Draft is at revision ${current.draft.revision}; this change was made against ${baseRevision}.`);
     }
@@ -255,7 +270,7 @@ export class StudioStore {
 
   /** Promote draft `revision` to the published copy, guarded by the current draft revision. */
   publish(appId: AppId, revision: number): StudioAppRecord {
-    const current = this.requireLive(appId);
+    const current = this.require(appId);
     if (current.draft.revision !== revision) {
       throw new StudioStaleError(current.draft.revision, `Draft is at revision ${current.draft.revision}; revision ${revision} cannot be published.`);
     }
@@ -306,17 +321,7 @@ export class StudioStore {
     return StudioMeshRecordSchema.parse({
       kind: "app",
       appId: record.id,
-      summary: {
-        id: record.id,
-        name: record.draft.name,
-        ...(record.draft.description ? { description: record.draft.description } : {}),
-        draftRevision: record.draft.revision,
-        publishedRevision: record.published?.revision ?? null,
-        createdAt: record.createdAt,
-        updatedAt: record.updatedAt,
-        publishedAt: record.publishedAt,
-        hasUnpublishedChanges: record.published?.revision !== record.draft.revision,
-      },
+      summary: summarize(record),
       draft: record.draft,
       published: record.published,
       updatedAt: record.updatedAt,
@@ -439,12 +444,6 @@ export class StudioStore {
     return join(this.appDir(appId), "revisions", `${revision}.json`);
   }
 
-  private requireLive(appId: AppId): StudioAppRecord {
-    const record = this.load().get(appId);
-    if (!record) throw new StudioNotFoundError(`App not found: ${appId}`);
-    return clone(record);
-  }
-
   private writeSnapshot(doc: AppDoc): void {
     writeJsonAtomic(this.snapshotFile(doc.id, doc.revision), doc);
   }
@@ -457,16 +456,11 @@ export class StudioStore {
 
   private pruneSnapshots(record: StudioAppRecord): void {
     const dir = join(this.appDir(record.id), "revisions");
-    let revisions: number[];
-    try {
-      revisions = readdirSync(dir)
-        .map((name) => /^(\d+)\.json$/.exec(name)?.[1])
-        .filter((n): n is string => n !== undefined)
-        .map(Number)
-        .sort((a, b) => a - b);
-    } catch {
-      return;
-    }
+    const revisions = readdirSync(dir)
+      .map((name) => /^(\d+)\.json$/.exec(name)?.[1])
+      .filter((n): n is string => n !== undefined)
+      .map(Number)
+      .sort((a, b) => a - b);
     const excess = revisions.length - STUDIO_MAX_SNAPSHOTS;
     if (excess <= 0) return;
     const keep = new Set([record.draft.revision, ...(record.published ? [record.published.revision] : [])]);

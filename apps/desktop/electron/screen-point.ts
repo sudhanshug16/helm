@@ -469,9 +469,8 @@ export class ScreenPointManager {
 
   private setState(win: BrowserWindow | undefined, state: unknown): void {
     if (!win || win.isDestroyed()) return;
-    const entry = this.windows.get(win) ?? { loaded: false };
+    const entry = this.windows.get(win)!;
     entry.state = state;
-    this.windows.set(win, entry);
     if (entry.loaded && !win.webContents.isDestroyed()) win.webContents.send(EVENTS.screenPointState, state);
   }
 
@@ -777,11 +776,9 @@ export class ScreenPointManager {
       ...(agentRoleId && { agentRoleId }),
       dictationAvailable: this.config.dictationAvailable,
     };
-    if (session.popover && !session.popover.isDestroyed()) {
-      // Reuse the composer and its unsent text after pointing.
-      session.popover.setBounds(placed);
-      this.revealPopover(session);
-    } else session.popover = this.createPointWindow(session, placed, "popover");
+    // Reuse the composer and its unsent text after pointing.
+    session.popover?.setBounds(placed);
+    this.revealPopover(session);
     this.pushPopover(session);
     diag.info("app", "point & ask selected", {
       kind: target.kind, source: target.source, role: target.role, contextChars: target.contextText?.length ?? 0, screenshot: Boolean(screenshot),

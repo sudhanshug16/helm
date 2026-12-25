@@ -503,8 +503,7 @@ export class MemoryWriter {
   }
 
   private async processEvents(): Promise<WriterOutcome> {
-    const { core } = this.opts;
-    const events = [...this.pendingEvents.values()].filter((e) => !core.matters.hasEvidence("event", e.id)).slice(-MEMORY_WRITER_MAX_ITEMS);
+    const events = [...this.pendingEvents.values()].slice(-MEMORY_WRITER_MAX_ITEMS);
     this.pendingEvents.clear();
     if (!events.length) return { status: "empty" };
     const slackNames = await this.resolveSlackEventNames(events);

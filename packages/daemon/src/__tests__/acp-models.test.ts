@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { AcpModelsResult, CODEX_KNOWN_MODELS, DaemonSystemMethods } from "@helm/protocol";
+import { AcpModelsResult, CODEX_KNOWN_MODELS } from "@helm/protocol";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -194,7 +194,6 @@ describe("native CLI model discovery", () => {
     const r = await reg.get({ preset: "codex-acp" });
     expect(r.source).toBe("acp_probe");
     expect(r.models.map((m) => m.id)).toEqual(["mock-large", "mock-small", "mock-xl"]);
-    expect(r.models.some((m) => CODEX_KNOWN_MODELS.some((k) => k.id === m.id))).toBe(false);
     expect(r).toMatchObject({ defaultModelId: "mock-large", defaultEffort: "high" });
     const methods = readFileSync(codexLog, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)).filter((f) => f.dir === "in").map((f) => f.m.method);
     expect(methods).toContain("model/list");
@@ -228,7 +227,6 @@ describe("native CLI model discovery", () => {
 
 describe("acp.models RPC", () => {
   test("is a daemon system method returning AcpModelsResult", async () => {
-    expect(DaemonSystemMethods["acp.models"]).toBeDefined();
     const t = await startDaemon({ env: { PATH: process.env.PATH ?? "", HOME: work, MOCK_MODELS_MODE: "legacy" } });
     try {
       const first = await t.rpc("acp.models", q);

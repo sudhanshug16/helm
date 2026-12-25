@@ -47,7 +47,7 @@ import {
 import { HelmDatabase } from "./db/database";
 import { HashEmbedder, type Embedder } from "./memory/embedder";
 import { MatterStore } from "./memory/matters";
-import { MemoryEngine, type MemoryEngineOptions } from "./memory/memory-engine";
+import { MemoryEngine } from "./memory/memory-engine";
 import { OpLogEngine, settingEntityId, SYNCED_TABLES, type ApplyResult, type FieldValue, type SyncCursor, type SyncedTable } from "./oplog/sync";
 import { DecisionInbox, PolicyEngine } from "./policy/policy-engine";
 import type { CoreContext } from "./repositories/context";
@@ -60,7 +60,7 @@ import { ProjectRepository } from "./repositories/projects";
 import { SkillStore } from "./skills/skill-store";
 import { AuthzAuditStore, HabitStore } from "./habits/habit-store";
 import { RoleRepository } from "./repositories/roles";
-import { RunRepository, type ModelPricing, type RunStats, type StartRunInput, type TokenUsageDelta } from "./repositories/runs";
+import { RunRepository, type RunStats, type StartRunInput, type TokenUsageDelta } from "./repositories/runs";
 import { getLocalMeta, setLocalMeta, SettingsRepository } from "./repositories/settings";
 import {
   TaskRepository,
@@ -88,11 +88,8 @@ export interface HelmCoreOptions {
   seedDefaults?: boolean;
   /** Embedding provider; default is the deterministic offline `HashEmbedder`. */
   embedder?: Embedder;
-  memory?: MemoryEngineOptions;
   /** Injectable clock (tests, simulations). */
   clock?: Clock;
-  /** USD prices per million tokens, keyed by model id, for run cost estimates. */
-  modelPricing?: Record<string, ModelPricing>;
   /** Pods without a heartbeat for this long are reported offline (default 60s). */
   podOfflineAfterMs?: number;
 }
@@ -222,13 +219,13 @@ export class HelmCore {
     this.projects = new ProjectRepository(ctx);
     this.threads = new ThreadRepository(ctx, this.roles);
     this.tasks = new TaskRepository(ctx, this.threads);
-    this.runs = new RunRepository(ctx, this.roles, opts.modelPricing);
+    this.runs = new RunRepository(ctx, this.roles);
     this.mesh = new MeshRepository(ctx, opts.podOfflineAfterMs);
     this.automationRuns = new AutomationRunsRepository(ctx);
     this.automationKv = new AutomationKvRepository(ctx);
     this.issues = new IssueReportsRepository(ctx);
     this.activity = new UserActivityRepository(ctx);
-    this.memory = new MemoryEngine(this.db, this.oplog, this.clock, opts.embedder ?? new HashEmbedder(), opts.memory, (event) => this.emit(event));
+    this.memory = new MemoryEngine(this.db, this.oplog, this.clock, opts.embedder ?? new HashEmbedder(), (event) => this.emit(event));
     this.policy = new PolicyEngine(this.db, this.oplog, this.clock);
     this.decisions = new DecisionInbox(this.db, this.oplog, this.clock, this.policy);
     this.events = new EventRepository(ctx, {

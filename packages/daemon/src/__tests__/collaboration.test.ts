@@ -96,7 +96,7 @@ describe("collaborative request → post → ship → auto-archive; habits steer
     expect(posted.length).toBe(1);
     expect(posted[0]).toMatchObject({ channel: "C-SUPPORT", text: "We're on it and shipping the fix.", auth: "Bearer xoxb-test" });
     expect((await t.rpc("decisions.list", {})).items.length).toBe(0);
-    expect((await t.rpc("authz.verdicts.list", {})).verdicts).toEqual([]);
+    expect(t.daemon.core.authzAudit.list()).toEqual([]);
 
     const shipped = (await t.rpc("tasks.get", { id: task.id })).task;
     expect(shipped.status).toBe("shipped");

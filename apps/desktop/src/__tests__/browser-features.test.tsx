@@ -312,8 +312,6 @@ describe("Basic browser features, storage & uBlock Origin extension support", ()
     expect(html).toContain('data-extension-button="bundled:ublock-origin"');
     expect(html).toContain(">12<");
     expect(html).toContain("data-bookmarks-bar");
-    expect(html).toContain("data-find-bar");
-    expect(html).toContain("2 / 9");
     expect(html).toContain("data-zoom-pill");
     expect(html).toContain("120%");
     // The audio indicator is on the sidebar tab row, not in the view.

@@ -171,10 +171,6 @@ export class ModifierHotkeyMonitor {
     try { child.stdin?.end(); } catch { /* ignore */ }
     try { child.kill("SIGTERM"); } catch { /* ignore */ }
   }
-
-  dispose(): void {
-    this.stop();
-  }
 }
 
 function defaultSpawn(binary: string, args: string[]): ChildProcess {

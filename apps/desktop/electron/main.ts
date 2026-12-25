@@ -10,7 +10,7 @@ import { release } from "node:os";
 import { join } from "node:path";
 import { BrowserManager, type PopoutWindowRequest } from "./browser-manager";
 import { convertSlackDeepLink, externalAppUrl } from "../src/lib/web-app-routing";
-import { normalizePopoutKey, POPOUT_QUERY_PARAM, type PopoutSectionId } from "../src/lib/popout";
+import { parsePopoutKey, POPOUT_QUERY_PARAM, type PopoutSectionId } from "../src/lib/popout";
 import { NAV_COMMAND_SOURCES, navAppCommand, navSwipe, type NavCommandSource } from "../src/lib/nav-history";
 import { scrubUserAgent } from "./browser-core";
 import { EVENTS, IPC } from "./channels";
@@ -257,7 +257,6 @@ function createWindow(): BrowserWindow {
   });
   windowState = attachWindowStatePersistence(win, userData, screen, {
     initial: { ...(saved ?? { isMaximized: false, isFullScreen: false }), bounds: resolved.bounds },
-    extraWindows: () => (browserManager?.popoutWindows() ?? []).filter((pop) => !popoutWindowStates.has(pop)),
     log: (message, fields) => diag.info("app", message, fields),
   });
   win.on("focus", () => diag.info("focus", "main window focused"));
@@ -430,8 +429,8 @@ function handleMain<A extends unknown[], R>(channel: string, fn: (...args: A) =>
 }
 
 /** The shell window an IPC came from (window controls act on their own window). */
-const senderWindow = (event: ShellIpcEvent): BrowserWindow | undefined => {
-  const win = BrowserWindow.fromWebContents(event.sender) ?? mainWindow;
+const senderWindow = (sender: Electron.WebContents): BrowserWindow | undefined => {
+  const win = BrowserWindow.fromWebContents(sender) ?? mainWindow;
   return win && !win.isDestroyed() ? win : undefined;
 };
 
@@ -520,21 +519,14 @@ function registerIpc(): void {
   // A pop-out never takes the main window's buffered deep links.
   handleMain(IPC.deepLinkTake, () => deepLinks.take(), () => []);
   // Window controls act on the window whose shell asked (a pop-out's own minimize / maximize / close).
-  ipcMain.handle(IPC.windowMinimize, (event) => {
-    if (!fromShell(event)) throw new Error("Unauthorized IPC sender");
-    senderWindow(event)?.minimize();
-  });
-  ipcMain.handle(IPC.windowToggleMaximize, (event) => {
-    if (!fromShell(event)) throw new Error("Unauthorized IPC sender");
-    const win = senderWindow(event);
+  handleFrom(IPC.windowMinimize, (sender) => { senderWindow(sender)?.minimize(); });
+  handleFrom(IPC.windowToggleMaximize, (sender) => {
+    const win = senderWindow(sender);
     if (!win) return;
     if (win.isMaximized()) win.unmaximize();
     else win.maximize();
   });
-  ipcMain.handle(IPC.windowClose, (event) => {
-    if (!fromShell(event)) throw new Error("Unauthorized IPC sender");
-    senderWindow(event)?.close();
-  });
+  handleFrom(IPC.windowClose, (sender) => { senderWindow(sender)?.close(); });
   ipcMain.on(IPC.appBadge, (event, count) => {
     if (!isMainShell(event)) return;
     const n = Math.max(0, Math.floor(Number(count) || 0));
@@ -602,7 +594,7 @@ function registerIpc(): void {
   handle(IPC.browserPopOut, (appId: string) => browser().popOutApp(String(appId)));
   handle(IPC.browserDockBack, (appId: string) => browser().dockApp(String(appId)));
   const popoutKey = (raw: unknown) => {
-    const key = normalizePopoutKey(typeof raw === "string" ? raw : undefined);
+    const key = parsePopoutKey(typeof raw === "string" ? raw : undefined)?.key;
     if (!key) throw new Error("Unknown pop-out target.");
     return key;
   };
@@ -758,6 +750,17 @@ let quitting = false;
 const updateQuitHold = createQuitHold({ quitting: () => quitting, quit: () => app.quit() });
 let shutdownPromise: Promise<void> | undefined;
 
+function disposeManagers(): void {
+  screenPointManager?.dispose();
+  screenPointManager = undefined;
+  clipsManager?.dispose();
+  clipsManager = undefined;
+  dictationManager?.dispose();
+  dictationManager = undefined;
+  browserManager?.dispose();
+  browserManager = undefined;
+}
+
 /** Stop the app-managed helmd (never an external one) and close every tab. */
 function shutdown(): Promise<void> {
   shutdownPromise ??= (async () => {
@@ -767,14 +770,7 @@ function shutdown(): Promise<void> {
     windowState?.dispose();
     windowState = undefined;
     quitGuard?.dispose();
-    screenPointManager?.dispose();
-    screenPointManager = undefined;
-    clipsManager?.dispose();
-    clipsManager = undefined;
-    dictationManager?.dispose();
-    dictationManager = undefined;
-    browserManager?.dispose();
-    browserManager = undefined;
+    disposeManagers();
     await sidecar.shutdownManaged().catch(() => {});
     await flushMainSentry();
   })();
@@ -935,14 +931,7 @@ if (!app.requestSingleInstanceLock()) {
         win.hide();
         return;
       }
-      screenPointManager?.dispose();
-      screenPointManager = undefined;
-      clipsManager?.dispose();
-      clipsManager = undefined;
-      dictationManager?.dispose();
-      dictationManager = undefined;
-      browserManager?.dispose();
-      browserManager = undefined;
+      disposeManagers();
     });
     mainWindow.on("closed", () => { mainWindow = undefined; });
   });

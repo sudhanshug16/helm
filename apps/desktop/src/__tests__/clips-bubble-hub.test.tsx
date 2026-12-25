@@ -181,7 +181,7 @@ describe("Clips: live floating webcam bubble", () => {
     }
   });
 
-  test("pushes JPEG preview frames once loaded, with back-pressure, and rejects non-frames", () => {
+  test("pushes JPEG preview frames once loaded, with back-pressure, and rejects non-frames", async () => {
     const { bubble, windows } = makeBubble();
     expect(bubble.pushFrame(JPEG)).toBe(false); // no session yet
     bubble.show({ mode: "screen-cam", corner: "bottom-left" });
@@ -194,13 +194,15 @@ describe("Clips: live floating webcam bubble", () => {
     expect(win.scripts.at(-1)).toContain(`data:image/jpeg;base64,${Buffer.from(JPEG).toString("base64")}`);
     expect(bubble.pushFrame(JPEG)).toBe(false); // previous frame still painting → dropped
     win.flushScripts();
-    return Promise.resolve().then(() => new Promise((r) => setTimeout(r, 0))).then(() => {
-      win.holdScripts = false;
-      expect(bubble.pushFrame(JPEG)).toBe(true);
-      expect(bubble.pushFrame(new Uint8Array([0x89, 0x50, 0x4e, 0x47]))).toBe(false); // PNG, not ours
-      expect(bubble.pushFrame("nope")).toBe(false);
-      expect(bubble.pushFrame(new Uint8Array(600 * 1024).fill(0xff))).toBe(false); // too large
-    });
+    await new Promise((r) => setTimeout(r, 0));
+    win.holdScripts = false;
+    expect(bubble.pushFrame(new Uint8Array([0x89, 0x50, 0x4e, 0x47]))).toBe(false); // PNG, not ours
+    expect(bubble.pushFrame("nope")).toBe(false);
+    expect(bubble.pushFrame(new Uint8Array())).toBe(false);
+    const tooLarge = new Uint8Array(600 * 1024);
+    tooLarge.set([0xff, 0xd8]);
+    expect(bubble.pushFrame(tooLarge)).toBe(false);
+    expect(bubble.pushFrame(JPEG)).toBe(true); // no frame was in flight, so the bytes were what got rejected
   });
 
   test("hide on stop/cancel/error drops frames and resets; next session reuses the window; dispose destroys it", async () => {

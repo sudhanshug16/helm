@@ -19,7 +19,6 @@ import {
   type Attachment,
   type AgentRun,
   type AgentRunStatus,
-  type ConnectorConfig,
   type HelmStreamEvent,
   type MessageId,
   type PodId,
@@ -214,15 +213,6 @@ const oneLine = (text: string, max: number): string => {
   return flat.length > max ? `${flat.slice(0, max - 1).trimEnd()}…` : flat;
 };
 
-/** Default one-line connector status for the prompt (Slack and GitHub: the integrations agents most often probe for). */
-export function connectorSummaryLine(connectors: readonly Pick<ConnectorConfig, "kind" | "enabled" | "status">[]): string {
-  const state = (kind: ConnectorConfig["kind"]) => {
-    const c = connectors.find((x) => x.kind === kind);
-    return !c ? "not configured" : !c.enabled ? "disabled" : c.status;
-  };
-  return `Connectors: slack (${state("slack")}), github (${state("github")}). Check helm_connector_list only if this looks stale.`;
-}
-
 /** Fallback skill summary (no description): its first `# Heading` plus the first body line. */
 export function summarizeSkill(content: string): string {
   const lines = content.replace(/^---\n[\s\S]*?\n---\n?/, "").split("\n").map((l) => l.trim()).filter(Boolean);
@@ -322,7 +312,7 @@ export class AgentRuntime {
       /** Enabled MCP servers with OAuth status and whether `role` may call each one (prompt inventory). */
       mcpInventory?: (role: AgentRole) => McpServerAccessInfo[];
       /** One compact line of connector status (`Connectors: slack (connected), github (not configured)`), saving a discovery round-trip. */
-      connectorSummary?: () => string | undefined;
+      connectorSummary: () => string;
       /** Local file behind a message attachment (`AttachmentStore.resolve`), for every harness. */
       resolveAttachment?: AttachmentResolver;
       acp?: Omit<AcpRunnerOptions, "core" | "hub" | "logger" | "resolveAttachment">;
@@ -533,15 +523,6 @@ export class AgentRuntime {
       };
       check();
     });
-  }
-
-  /**
-   * Cancel a run exactly like the owner's Stop button (`runs.cancel`): the run goes `cancelled`, and
-   * this runtime reacts to that status by aborting the direct-API loop or cancelling the harness turn.
-   * Whatever the run streamed so far is persisted to the transcript as it unwinds.
-   */
-  cancelRun(runId: string): AgentRun {
-    return this.deps.core.cancelRun(runId);
   }
 
   /* -------------------------------- steering -------------------------------- */
@@ -916,7 +897,7 @@ export class AgentRuntime {
 
   /* ------------------------------ execution ------------------------------ */
 
-  async execute(runId: string, note?: string): Promise<void> {
+  async execute(runId: string): Promise<void> {
     const { core, logger } = this.deps;
     if (this.active.has(runId)) return;
     const run = core.runs.get(runId);
@@ -938,7 +919,7 @@ export class AgentRuntime {
         return;
       }
       if (role.modelConfig.provider === "acp") {
-        await this.executeAcp(run, role, thread, history, note);
+        await this.executeAcp(run, role, thread, history);
         return;
       }
       // A follow-up queued behind an active direct-API run on this thread starts only once it finished.
@@ -955,7 +936,7 @@ export class AgentRuntime {
           requester: requesterOf(latest),
           system: joinSystemPrompt(this.systemPrompt(role, thread)),
           tools: this.deps.tools.forRole(role, thread.id).map((t) => ({ name: t.name, description: t.description, inputSchema: toolJsonSchema(t) })),
-          messages: toLlmHistory(latest, role, thread, core, note, this.deps.resolveAttachment),
+          messages: toLlmHistory(latest, role, thread, core, this.deps.resolveAttachment),
           toolCalls: [],
           partialText: "",
           turns: 0,
@@ -977,7 +958,7 @@ export class AgentRuntime {
   }
 
   /** One ACP turn: the harness owns the tool loop; Helm streams, grants permission requests, and records the reply. */
-  private async executeAcp(run: AgentRun, role: AgentRole, thread: Thread, history: PromptMessage[], note?: string): Promise<void> {
+  private async executeAcp(run: AgentRun, role: AgentRole, thread: Thread, history: PromptMessage[]): Promise<void> {
     const { core } = this.deps;
     if (!this.acp) throw new Error("ACP agents are not enabled on this daemon");
     const prompt = this.systemPrompt(role, thread);
@@ -989,7 +970,6 @@ export class AgentRuntime {
       system: prompt.stable,
       volatile: prompt.volatile,
       memoryRev: core.memory.memoryRev,
-      note,
       requester: requesterOf(history),
     });
     const now = core.runs.get(run.id);
@@ -1041,13 +1021,8 @@ export class AgentRuntime {
   systemPrompt(role: AgentRole, thread: Thread): SystemPrompt {
     const { core } = this.deps;
     const projectId = thread.handoff?.projectId;
-    let workerSkill: Pick<Skill, "slug" | "title" | "body"> | undefined;
-    try {
-      const slug = thread.handoff?.skill;
-      workerSkill = slug ? core.skills.getBySlug(slug) ?? BUILTIN_SKILLS.find((b) => b.slug === slug) : undefined;
-    } catch {
-      workerSkill = undefined;
-    }
+    const slug = thread.handoff?.skill;
+    const workerSkill = slug ? core.skills.getBySlug(slug) ?? BUILTIN_SKILLS.find((b) => b.slug === slug) : undefined;
     const parts = [
       role.systemInstructions.trim(),
       chatInstructions(thread, workerSkill),
@@ -1081,33 +1056,16 @@ export class AgentRuntime {
       if (recent) parts.push(recent);
     }
     // Owner Habits & Preferences: read fresh every turn so Settings edits apply on the next turn.
-    let habits: UserHabit[] = [];
-    try {
-      habits = core.habits.list();
-    } catch {
-      habits = [];
-    }
-    const habitsSection = habitsPromptSection(habits);
+    const habitsSection = habitsPromptSection(core.habits.list());
     if (habitsSection) parts.push(habitsSection);
     // Skills load on demand: a one-line index here, the body via skill_read. A worker whose skill
     // scope excludes skill_read gets no index.
     const scope = workerToolScope(core, thread.handoff);
     if (!scope || scope.some((p) => skillToolMatch(p, "skill_read"))) {
-      let skills: Skill[] = [];
-      try {
-        skills = core.skills.list();
-      } catch {
-        skills = [];
-      }
-      const index = skillIndexSection(skills, { browserOnly: browserWorker });
+      const index = skillIndexSection(core.skills.list(), { browserOnly: browserWorker });
       if (index) parts.push(index);
     }
-    let connectors: string | undefined;
-    try {
-      connectors = (this.deps.connectorSummary?.() ?? connectorSummaryLine(core.listConnectors().connectors))?.trim();
-    } catch {
-      connectors = undefined;
-    }
+    const connectors = this.deps.connectorSummary().trim();
     const clis = this.deps.clis?.();
     const ctx = [`## Context`, `Thread: ${thread.id} (${thread.kind}${thread.title ? `, "${thread.title}"` : ""})`];
     if (thread.taskId) {
@@ -1132,19 +1090,13 @@ export class AgentRuntime {
     parts.push(ctx.join("\n"));
     // A browser worker only reads / drives tabs: it never authors automations or launches coding threads.
     if (browserWorker) return done();
-    let webhookUrl: string | undefined;
-    try {
-      webhookUrl = this.deps.hubWebhookUrl?.();
-    } catch {
-      webhookUrl = undefined;
-    }
     let mcpServers: McpServerAccessInfo[] = [];
     try {
       mcpServers = this.deps.mcpInventory?.(role) ?? [];
     } catch {
       mcpServers = [];
     }
-    parts.push(appsAndAutomationsPromptSection({ webhookUrlTemplate: webhookUrl, mcpServers }));
+    parts.push(appsAndAutomationsPromptSection({ webhookUrlTemplate: this.deps.hubWebhookUrl?.(), mcpServers }));
     const augmentation = this.deps.promptAugment?.(role, thread)?.trim();
     if (augmentation) parts.push(augmentation);
     return done();
@@ -1207,20 +1159,13 @@ export class AgentRuntime {
       if (!calls.length) {
         if (state.steer.length) {
           // The answer landed just as a steering message arrived: post it and keep going with the message.
-          if (text) postAgentMessage(core, state.thread.id, messageId, { content: text, authorId: state.role.id, authorName: state.role.name, runId: state.run.id });
+          if (text) this.postReply(state, messageId, text);
           continue;
         }
         this.finish(state, text, messageId);
         return;
       }
-      if (text) {
-        postAgentMessage(core, state.thread.id, messageId, {
-          content: text,
-          authorId: state.role.id,
-          authorName: state.role.name,
-          runId: state.run.id,
-        });
-      }
+      if (text) this.postReply(state, messageId, text);
       if (res.stopReason === "max_tokens") {
         // Tool inputs may be truncated: never execute them.
         state.messages.push({
@@ -1254,7 +1199,7 @@ export class AgentRuntime {
     if (!text) return;
     state.messages.push({ role: "assistant", content: [{ type: "text", text }] });
     try {
-      postAgentMessage(this.deps.core, state.thread.id, messageId, { content: text, authorId: state.role.id, authorName: state.role.name, runId: state.run.id });
+      this.postReply(state, messageId, text);
     } catch (e) {
       this.deps.logger.warn("persisting superseded reply failed", { runId: state.run.id, error: errorMessage(e) });
     }
@@ -1324,6 +1269,17 @@ export class AgentRuntime {
     publishToolCall(this.deps.hub, { threadId: state.thread.id, runId: state.run.id, messageId: state.messageId }, call);
   }
 
+  /** Persist agent text (and tool calls) in the run's thread under `messageId`. */
+  private postReply(state: FinishState, messageId: MessageId, content: string, toolCalls?: ToolCall[]) {
+    return postAgentMessage(this.deps.core, state.thread.id, messageId, {
+      content,
+      authorId: state.role.id,
+      authorName: state.role.name,
+      runId: state.run.id,
+      ...(toolCalls ? { toolCalls } : {}),
+    });
+  }
+
   private finish(state: FinishState, text: string, messageId: MessageId, reason?: "refusal" | "turn_limit"): void {
     const { core } = this.deps;
     this.states.delete(state.run.id);
@@ -1335,15 +1291,7 @@ export class AgentRuntime {
       // Silent, but not hidden: whatever it did stays in the transcript.
       text = "";
     }
-    if (text || state.toolCalls.length > 0) {
-      postAgentMessage(core, state.thread.id, messageId, {
-        content: text,
-        authorId: state.role.id,
-        authorName: state.role.name,
-        runId: state.run.id,
-        toolCalls: state.toolCalls,
-      });
-    }
+    if (text || state.toolCalls.length > 0) this.postReply(state, messageId, text, state.toolCalls);
     const summary = (reason === "turn_limit" ? text : text.split("\n")[0] ?? "").slice(0, 280);
     core.updateRunStatus(state.run.id, "completed", summary ? { summary } : {});
     this.autoArchive(state, text);
@@ -1361,13 +1309,7 @@ export class AgentRuntime {
     if (!content && !state.toolCalls.length) return undefined;
     try {
       if (core.threads.getMessage(messageId)) return undefined;
-      return postAgentMessage(core, state.thread.id, messageId, {
-        content,
-        authorId: state.role.id,
-        authorName: state.role.name,
-        runId: state.run.id,
-        toolCalls: finalizeCancelledToolCalls(state.toolCalls),
-      });
+      return this.postReply(state, messageId, content, finalizeCancelledToolCalls(state.toolCalls));
     } catch (e) {
       logger.warn("persisting cancelled run output failed", { runId: state.run.id, error: errorMessage(e) });
       return undefined;
@@ -1424,7 +1366,7 @@ function requesterOf(history: PromptMessage[]): { type: RequesterType; id: strin
 /** The message's attachments that go to a direct-API model inline. */
 const inlineBlocks = (m: PromptMessage, inline: ReturnType<typeof inlineAttachments>): LlmBlock[] => m.attachments.flatMap((a) => inline.get(a) ?? []);
 
-export function toLlmHistory(history: PromptMessage[], role: AgentRole, thread: Thread, core: PromptCore, note?: string, resolveAttachment?: AttachmentResolver): LlmMessage[] {
+export function toLlmHistory(history: PromptMessage[], role: AgentRole, thread: Thread, core: PromptCore, resolveAttachment?: AttachmentResolver): LlmMessage[] {
   const { origin, sourceThread } = messageOrigins(core, role, thread);
   const out: LlmMessage[] = [];
   const push = (r: "user" | "assistant", text: string, extra: LlmBlock[] = []) => {
@@ -1446,7 +1388,6 @@ export function toLlmHistory(history: PromptMessage[], role: AgentRole, thread: 
     } else push("user", `[${m.id}] ${m.authorName || m.authorId} (${m.authorType}): ${text}`, inlineBlocks(m, inline));
   }
   while (out[0]?.role === "assistant") out.shift();
-  if (note) push("user", `[system] ${note}`);
   if (!out.length) out.push({ role: "user", content: [{ type: "text", text: "[system] You were started without a message. Check your tasks and continue." }] });
   if (out.at(-1)?.role === "assistant") push("user", "[system] Continue.");
   return out;

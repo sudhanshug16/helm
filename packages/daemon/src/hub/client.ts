@@ -104,6 +104,13 @@ export function topicMatches(pattern: string, topic: string): boolean {
   return match(0, 0);
 }
 
+/** A non-2xx hub response; the message is already redacted. */
+class HubHttpError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+  }
+}
+
 /** Token bucket: `capacity` tokens refilled evenly over one minute. */
 export class TokenBucket {
   private tokens: number;
@@ -260,23 +267,25 @@ export class HubClient {
 
   /* ------------------------------ HTTP ------------------------------ */
 
-  private async request<T>(base: { url: string; apiKey: string }, path: string, init: { method?: string; body?: unknown } = {}): Promise<T> {
+  private async request<T>(base: { url: string; apiKey: string }, path: string, init: { method?: string; body?: unknown; timeout?: { ms: number; message: string } } = {}): Promise<T> {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(new Error("hub request timed out")), 15_000);
+    const { ms, message } = init.timeout ?? { ms: 15_000, message: "hub request timed out" };
+    const timer = setTimeout(() => controller.abort(new Error(message)), ms);
+    const isForm = init.body instanceof FormData;
     try {
       const res = await this.fetchImpl(`${base.url}${path}`, {
         method: init.method ?? "GET",
         headers: {
           authorization: `Bearer ${base.apiKey}`,
           accept: "application/json",
-          ...(init.body !== undefined ? { "content-type": "application/json" } : {}),
+          ...(init.body !== undefined && !isForm ? { "content-type": "application/json" } : {}),
         },
-        ...(init.body !== undefined ? { body: JSON.stringify(init.body) } : {}),
+        ...(init.body !== undefined ? { body: isForm ? (init.body as FormData) : JSON.stringify(init.body) } : {}),
         signal: controller.signal,
       });
       if (!res.ok) {
         const detail = redactSecrets((await res.text().catch(() => "")).slice(0, 300));
-        throw new Error(`hub ${init.method ?? "GET"} ${path} failed (${res.status})${detail ? `: ${detail}` : ""}`);
+        throw new HubHttpError(res.status, `hub ${init.method ?? "GET"} ${path} failed (${res.status})${detail ? `: ${detail}` : ""}`);
       }
       const text = await res.text();
       return (text ? JSON.parse(text) : {}) as T;
@@ -292,12 +301,6 @@ export class HubClient {
     return this.request<T>(base, path, init);
   }
 
-  private parseIdentity(body: unknown): HubIdentity {
-    const b = body as Record<string, unknown> | undefined;
-    const candidate = b?.identity ?? b?.user ?? b;
-    return HubIdentitySchema.parse(candidate);
-  }
-
   /** `GET /api/me` against saved or patched settings, without saving anything. */
   async testConnection(patch?: HubConfigPatch): Promise<HubTestResult> {
     const config = patch ? mergeHubConfig(this.getConfig(), patch) : this.getConfig();
@@ -306,7 +309,7 @@ export class HubClient {
     if (!apiKey) return { ok: false, identity: null, error: `Hub API key ${config.apiKeyRef} is not set` };
     const started = this.now();
     try {
-      const identity = this.parseIdentity(await this.request<unknown>({ url: normalizeUrl(config.url), apiKey }, "/api/me"));
+      const identity = HubIdentitySchema.parse(await this.request<unknown>({ url: normalizeUrl(config.url), apiKey }, "/api/me"));
       return { ok: true, identity, latencyMs: Math.max(0, Math.round(this.now() - started)) };
     } catch (e) {
       return { ok: false, identity: null, latencyMs: Math.max(0, Math.round(this.now() - started)), error: redactSecrets(errorMessage(e)) };
@@ -321,7 +324,7 @@ export class HubClient {
     }
     const wasConnected = this.connected;
     try {
-      this.identityCache = this.parseIdentity(await this.request<unknown>(base, "/api/me"));
+      this.identityCache = HubIdentitySchema.parse(await this.request<unknown>(base, "/api/me"));
       this.connected = true;
       this.lastError = null;
       if (!wasConnected) this.deps.logger?.info("hub connected", { area: "hub", host: hostOf(base.url) });
@@ -427,9 +430,8 @@ export class HubClient {
     let events: HubQueuedEvent[];
     try {
       const qs = new URLSearchParams({ deviceId, afterSeq: String(afterSeq), limit: String(limit) });
-      const body = await this.request<unknown>(base, `/api/events/poll?${qs.toString()}`);
-      const list = Array.isArray(body) ? body : ((body as { events?: unknown[] })?.events ?? []);
-      events = list.flatMap((raw) => {
+      const body = await this.request<{ events?: unknown[] }>(base, `/api/events/poll?${qs.toString()}`);
+      events = (body.events ?? []).flatMap((raw) => {
         const parsed = HubQueuedEventSchema.safeParse(raw);
         return parsed.success ? [parsed.data] : [];
       }).sort((a, b) => a.seq - b.seq).filter((e) => e.seq > afterSeq).slice(0, limit);
@@ -565,26 +567,16 @@ export class HubClient {
     form.set("meta", JSON.stringify({ ...input.meta, deviceId: input.meta.deviceId ?? this.getConfig().deviceId }));
     form.set("video", input.video, "video.webm");
     if (input.thumb) form.set("thumb", input.thumb, "thumb.png");
-    const controller = new AbortController();
-    // Uploads scale with clip size; give them far longer than JSON calls (default 10 min).
-    const timer = setTimeout(() => controller.abort(new Error("hub clip upload timed out")), 10 * 60_000);
     try {
-      const res = await this.fetchImpl(`${base.url}/api/clips`, {
+      const body = await this.request<{ clip?: unknown }>(base, "/api/clips", {
         method: "POST",
-        headers: { authorization: `Bearer ${base.apiKey}`, accept: "application/json" },
         body: form,
-        signal: controller.signal,
+        // Uploads scale with clip size; give them far longer than JSON calls.
+        timeout: { ms: 10 * 60_000, message: "hub clip upload timed out" },
       });
-      if (!res.ok) {
-        const detail = redactSecrets((await res.text().catch(() => "")).slice(0, 300));
-        throw new Error(`hub POST /api/clips failed (${res.status})${detail ? `: ${detail}` : ""}`);
-      }
-      const body = (await res.json()) as { clip?: unknown };
       return { clip: HubClipSchema.parse(body.clip), hubUrl: base.url };
     } catch (e) {
       throw new Error(redactSecrets(errorMessage(e)));
-    } finally {
-      clearTimeout(timer);
     }
   }
 
@@ -595,25 +587,16 @@ export class HubClient {
   async publishDebugSnapshot(input: HubDebugSnapshotUpload): Promise<HubDebugSnapshotCreated & { hubUrl: string }> {
     const base = this.active();
     if (!base) throw new HelmError("precondition_failed", "Helm Hub is not configured. Connect a Hub in Settings → Hub, or share the local helm:// link instead.");
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(new Error("hub debug snapshot upload timed out")), 30_000);
     try {
-      const res = await this.fetchImpl(`${base.url}/api/debug-snapshots`, {
+      const body = await this.request<unknown>(base, "/api/debug-snapshots", {
         method: "POST",
-        headers: { authorization: `Bearer ${base.apiKey}`, accept: "application/json", "content-type": "application/json" },
-        body: JSON.stringify(input),
-        signal: controller.signal,
+        body: input,
+        timeout: { ms: 30_000, message: "hub debug snapshot upload timed out" },
       });
-      if (!res.ok) {
-        const detail = redactSecrets((await res.text().catch(() => "")).slice(0, 300));
-        throw new HelmError(res.status === 413 ? "bad_request" : "unavailable", `hub POST /api/debug-snapshots failed (${res.status})${detail ? `: ${detail}` : ""}`);
-      }
-      return { ...HubDebugSnapshotCreatedSchema.parse(await res.json()), hubUrl: base.url };
+      return { ...HubDebugSnapshotCreatedSchema.parse(body), hubUrl: base.url };
     } catch (e) {
-      if (e instanceof HelmError) throw e;
-      throw new HelmError("unavailable", redactSecrets(errorMessage(e)));
-    } finally {
-      clearTimeout(timer);
+      const code = e instanceof HubHttpError && e.status === 413 ? "bad_request" : "unavailable";
+      throw new HelmError(code, redactSecrets(errorMessage(e)));
     }
   }
 

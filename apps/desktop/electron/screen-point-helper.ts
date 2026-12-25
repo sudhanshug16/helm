@@ -23,10 +23,8 @@ export interface ScreenPointElementHit {
   appName?: string;
   bundleId?: string;
   pid?: number;
-  windowId?: number;
   windowTitle?: string;
   role: string;
-  subrole?: string;
   title?: string;
   description?: string;
   value?: string;
@@ -38,7 +36,6 @@ export interface ScreenPointElementHit {
 /** The topmost window under the cursor belongs to Helm: hit-test its DOM instead. */
 export interface ScreenPointHelmHit {
   helm: true;
-  pid?: number;
   windowId?: number;
 }
 
@@ -50,16 +47,14 @@ export type ScreenPointCommand =
   | { cmd: "hit"; x: number; y: number; helmPid?: number; ignoreWindowIds?: number[] };
 
 export type ScreenPointLine =
-  | { kind: "ready"; trusted: boolean }
   | { kind: "response"; id: number; ok: true; trusted?: boolean; hit?: ScreenPointHit | null }
-  | { kind: "response"; id: number; ok: false; code: string; error: string; window?: { pid?: number; windowId?: number; appName?: string } }
+  | { kind: "response"; id: number; ok: false; code: string; error: string }
   /** A response without a usable id (e.g. bad JSON): logged, never matched. */
   | { kind: "orphan"; code: string; error: string };
 
-/** One request line (with trailing newline). Coordinates are rounded to 0.5 pt and must be finite. */
+/** One request line (with trailing newline). Coordinates are rounded to 0.5 pt. */
 export function buildScreenPointRequest(id: number, command: ScreenPointCommand): string {
   if (command.cmd === "hit") {
-    if (!Number.isFinite(command.x) || !Number.isFinite(command.y)) throw new Error("hit needs finite coordinates");
     const round = (n: number) => Math.round(n * 2) / 2;
     return `${JSON.stringify({
       id,
@@ -96,18 +91,17 @@ export function normalizeHit(raw: unknown): ScreenPointHit | null {
   if (!raw || typeof raw !== "object") return null;
   const value = raw as Record<string, unknown>;
   if (value.helm === true) {
-    return { helm: true, ...(int(value.pid) !== undefined && { pid: int(value.pid) }), ...(int(value.windowId) !== undefined && { windowId: int(value.windowId) }) };
+    return { helm: true, ...(int(value.windowId) !== undefined && { windowId: int(value.windowId) }) };
   }
   const bounds = normalizeBounds(value.bounds);
   const hit: ScreenPointElementHit = { role: str(value.role, 60) ?? "AXUnknown" };
   const fields = {
     appName: str(value.appName, 120), bundleId: str(value.bundleId, 200), windowTitle: str(value.windowTitle, 300),
-    subrole: str(value.subrole, 60), title: str(value.title), description: str(value.description), value: str(value.value),
+    title: str(value.title), description: str(value.description), value: str(value.value),
     snippet: str(value.snippet, 120), contextText: str(value.contextText, MAX_CONTEXT),
   };
   for (const [key, field] of Object.entries(fields)) if (field) (hit as unknown as Record<string, unknown>)[key] = field;
   if (int(value.pid) !== undefined) hit.pid = int(value.pid);
-  if (int(value.windowId) !== undefined) hit.windowId = int(value.windowId);
   if (bounds) hit.bounds = bounds;
   return hit;
 }
@@ -124,18 +118,13 @@ export function parseScreenPointLine(line: string): ScreenPointLine | undefined 
   }
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
   const value = raw as Record<string, unknown>;
-  if (value.event === "ready") return { kind: "ready", trusted: value.trusted === true };
   if (typeof value.ok !== "boolean") return undefined;
   const id = int(value.id);
   if (!value.ok) {
     const code = str(value.code, 60) ?? "error";
     const error = str(value.error, 300) ?? "Screen point helper failed.";
     if (id === undefined) return { kind: "orphan", code, error };
-    const win = value.window && typeof value.window === "object" ? value.window as Record<string, unknown> : undefined;
-    return {
-      kind: "response", id, ok: false, code, error,
-      ...(win && { window: { pid: int(win.pid), windowId: int(win.windowId), appName: str(win.appName, 120) } }),
-    };
+    return { kind: "response", id, ok: false, code, error };
   }
   if (id === undefined) return undefined;
   return {
@@ -151,7 +140,7 @@ export function findScreenPointBinary(appDir?: string): string | undefined {
 }
 
 export class ScreenPointHelperError extends Error {
-  constructor(readonly code: string, message: string, readonly window?: { pid?: number; windowId?: number; appName?: string }) {
+  constructor(readonly code: string, message: string) {
     super(message);
     this.name = "ScreenPointHelperError";
   }
@@ -174,7 +163,6 @@ export class ScreenPointHelper {
   private child?: ChildProcess;
   private nextId = 1;
   private readonly pending = new Map<number, Pending>();
-  private lastTrusted?: boolean;
 
   constructor(private readonly opts: ScreenPointHelperOptions = {}) {}
 
@@ -187,22 +175,15 @@ export class ScreenPointHelper {
     return Boolean((this.opts.findBinary ?? findScreenPointBinary)());
   }
 
-  /** Last `trusted` value the helper reported (ready line or `perm`). */
-  get trusted(): boolean | undefined {
-    return this.lastTrusted;
-  }
-
   async permission(): Promise<boolean> {
     const res = await this.request({ cmd: "perm" });
-    this.lastTrusted = res.trusted === true;
-    return this.lastTrusted;
+    return res.trusted === true;
   }
 
   /** Show the macOS Accessibility prompt (registers Helm in System Settings). */
   async prompt(): Promise<boolean> {
     const res = await this.request({ cmd: "prompt" }, 3000);
-    this.lastTrusted = res.trusted === true;
-    return this.lastTrusted;
+    return res.trusted === true;
   }
 
   async hit(x: number, y: number, extra: { helmPid?: number; ignoreWindowIds?: number[] } = {}): Promise<ScreenPointHit | null> {
@@ -218,12 +199,7 @@ export class ScreenPointHelper {
       return Promise.reject(error instanceof ScreenPointHelperError ? error : new ScreenPointHelperError("spawn_failed", String(error)));
     }
     const id = this.nextId++;
-    let line: string;
-    try {
-      line = buildScreenPointRequest(id, command);
-    } catch (error) {
-      return Promise.reject(new ScreenPointHelperError("bad_request", error instanceof Error ? error.message : String(error)));
-    }
+    const line = buildScreenPointRequest(id, command);
     return new Promise<Extract<ScreenPointLine, { kind: "response"; ok: true }>>((resolve, reject) => {
       const timer = setTimeout(() => {
         if (!this.pending.delete(id)) return;
@@ -258,10 +234,6 @@ export class ScreenPointHelper {
         if (this.child !== child) return;
         const parsed = parseScreenPointLine(raw);
         if (!parsed) return;
-        if (parsed.kind === "ready") {
-          this.lastTrusted = parsed.trusted;
-          return;
-        }
         if (parsed.kind === "orphan") {
           this.opts.onLog?.("screen point helper orphan error", { code: parsed.code });
           return;
@@ -271,10 +243,7 @@ export class ScreenPointHelper {
         this.pending.delete(parsed.id);
         clearTimeout(pending.timer);
         if (parsed.ok) pending.resolve(parsed);
-        else {
-          if (parsed.code === "not_trusted") this.lastTrusted = false;
-          pending.reject(new ScreenPointHelperError(parsed.code, parsed.error, parsed.window));
-        }
+        else pending.reject(new ScreenPointHelperError(parsed.code, parsed.error));
       });
     }
     const fail = (code: string, message: string) => {

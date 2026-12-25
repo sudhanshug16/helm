@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { Timestamp } from "./common";
 import { deterministicId, idSchema, ID_PREFIXES } from "./ids";
+import { slugify } from "./projects";
 
 /**
  * Skills are first-class, replicated runbooks the one Helm agent loads on demand: its prompt carries
@@ -61,17 +62,7 @@ export type SkillUpsertInput = z.input<typeof SkillUpsertInput>;
 export const skillIdForSlug = (slug: string): SkillId => deterministicId("skill", `skill:${slug}`) as SkillId;
 
 /** `"Vendor Payments!"` → `"vendor-payments"` (falls back to `"skill"`). */
-export function slugifySkillName(name: string): string {
-  const slug = name
-    .normalize("NFKD")
-    .replace(/[̀-ͯ]/g, "")
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 64)
-    .replace(/-+$/, "");
-  return slug || "skill";
-}
+export const slugifySkillName = (name: string): string => slugify(name, 64, "skill");
 
 /** True when `name` matches a tool-name glob (`*` any run, `?` one char). */
 export function skillToolMatch(pattern: string, name: string): boolean {

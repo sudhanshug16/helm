@@ -11,12 +11,8 @@ export const isCompiledBinary = (moduleUrl: string): boolean => /[/\\](?:\$bunfs
 export function mcpStdioProxyLaunch(moduleUrl: string = import.meta.url, execPath: string = process.execPath): { command: string; args: string[] } | undefined {
   if (isCompiledBinary(moduleUrl)) return { command: execPath, args: [MCP_STDIO_PROXY_COMMAND] };
   for (const name of ["./mcp-stdio-proxy.ts", "./mcp-stdio-proxy.js", "./acp/mcp-stdio-proxy.js"]) {
-    try {
-      const p = fileURLToPath(new URL(name, moduleUrl));
-      if (existsSync(p)) return { command: execPath, args: [p] };
-    } catch {
-      // not a file URL
-    }
+    const p = fileURLToPath(new URL(name, moduleUrl));
+    if (existsSync(p)) return { command: execPath, args: [p] };
   }
   return undefined;
 }

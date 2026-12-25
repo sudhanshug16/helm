@@ -13,13 +13,7 @@ if (!url) {
   process.stderr.write("HELM_MCP_URL is required\n");
   process.exit(2);
 }
-const baseHeaders: Record<string, string> = (() => {
-  try {
-    return JSON.parse(process.env.HELM_MCP_HEADERS ?? "{}") as Record<string, string>;
-  } catch {
-    return {};
-  }
-})();
+const baseHeaders = JSON.parse(process.env.HELM_MCP_HEADERS ?? "{}") as Record<string, string>;
 let sessionId: string | undefined;
 
 const send = (msg: unknown) => process.stdout.write(`${JSON.stringify(msg)}\n`);

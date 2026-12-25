@@ -32,10 +32,10 @@ function fakeWindow(opts: { destroyed?: boolean; handle?: Buffer; throws?: boole
 }
 
 function fakeAddon(result: unknown = true) {
-  const calls: Array<{ handle: Buffer; prevents: boolean | undefined }> = [];
+  const calls: Array<{ handle: Buffer }> = [];
   const addon: MacPanelAddon = {
-    setPreventsActivation: (handle, prevents) => {
-      calls.push({ handle, prevents });
+    setPreventsActivation: (handle) => {
+      calls.push({ handle });
       if (result instanceof Error) throw result;
       return result as boolean;
     },
@@ -77,8 +77,8 @@ describe("macPanelAddonPlan", () => {
   test("prepare-sidecar builds it right after the Swift helpers, and it ships signed in Resources/bin", () => {
     const prepare = read("scripts/prepare-sidecar.ts");
     const main = prepare.slice(prepare.indexOf("if (import.meta.main)"));
-    expect(main.indexOf("buildScreenPointHelper(target)")).toBeGreaterThan(-1);
-    expect(main.indexOf("buildMacPanelAddon(target)")).toBeGreaterThan(main.indexOf("buildScreenPointHelper(target)"));
+    expect(main.indexOf("of MAC_SWIFT_HELPERS)")).toBeGreaterThan(-1);
+    expect(main.indexOf("macPanelAddonPlan(target)")).toBeGreaterThan(main.indexOf("of MAC_SWIFT_HELPERS)"));
     const builder = read("electron-builder.yml");
     expect(builder).toMatch(/from: resources\/bin\s+to: bin/);
     // `.node` must not be skipped by @electron/osx-sign (hardened runtime needs it signed).
@@ -113,9 +113,6 @@ describe("helm-mac-panel.mm", () => {
     expect(src).toContain("napi_is_buffer(env, argv[0], &is_buffer)");
     expect(src).toContain("length == sizeof(void*)");
     expect(src).toContain("memcpy(&raw, data, sizeof(void*))");
-    // A non-boolean second argument is rejected; omitted / undefined means `true`.
-    expect(src).toContain("bool prevents = true;");
-    expect(src).toContain("type == napi_undefined");
   });
 
   // Every hand-written Node-API prototype must match the real headers (a mismatch is a hard compile error).
@@ -166,13 +163,12 @@ describe("helm-mac-panel.mm", () => {
 /* ------------------------------------------------------------------------- */
 
 describe("findMacPanelAddon", () => {
-  test("prefers the packaged Resources/bin, then the dev app root, then next to the main bundle", () => {
-    expect(macPanelAddonCandidates("/App/Contents/Resources", "/repo/apps/desktop", "/repo/apps/desktop/dist-electron")).toEqual([
+  test("prefers the packaged Resources/bin, then the dev app root", () => {
+    expect(macPanelAddonCandidates("/App/Contents/Resources", "/repo/apps/desktop")).toEqual([
       "/App/Contents/Resources/bin/helm-mac-panel.node",
       "/repo/apps/desktop/resources/bin/helm-mac-panel.node",
     ]);
-    expect(macPanelAddonCandidates(undefined, undefined, "/x/dist-electron")).toEqual(["/x/resources/bin/helm-mac-panel.node"]);
-    expect(macPanelAddonCandidates(undefined, undefined, undefined)).toEqual([]);
+    expect(macPanelAddonCandidates(undefined, undefined)).toEqual([]);
   });
 
   test("returns the first existing candidate", () => {
@@ -197,7 +193,7 @@ describe("preventPanelActivation", () => {
     const { addon, calls } = fakeAddon(true);
     const win = fakeWindow();
     expect(preventPanelActivation(win, { platform: "darwin", loadAddon: () => addon })).toBe(true);
-    expect(calls).toEqual([{ handle: HANDLE, prevents: true }]);
+    expect(calls).toEqual([{ handle: HANDLE }]);
     expect(diagTail().some((e) => e.msg === "mac panel activation prevented")).toBe(true);
   });
 

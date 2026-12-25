@@ -151,7 +151,7 @@ describe("AgentRuntime.complete (codex default)", () => {
     const p = t.daemon.runtime.complete({ purpose: "cancel_probe", system: "s", user: "SLOW" });
     const runId = await started;
     await Bun.sleep(50);
-    t.daemon.runtime.cancelRun(runId);
+    t.daemon.core.cancelRun(runId);
     await expectInternalError(p, "cancelled");
     expect(t.daemon.core.runs.get(runId)?.status).toBe("cancelled");
   });

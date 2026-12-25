@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { HelmCore } from "@helm/core";
 import { DEFAULT_FLAGSHIP_MODEL, HelmServerFrame, newId, type HelmStreamEvent } from "@helm/protocol";
-import { MockLlmProvider, type LlmRequest, type MockScript, type MockTurn } from "../llm/router";
+import { MockLlmProvider, type LlmRequest, type MockScript } from "../llm/router";
 import { CHAT_TITLE_SYSTEM } from "../agents/chat-titler";
 import { createHelmDaemon, type HelmDaemon, type HelmDaemonOptions } from "../server";
 import { silentLogger } from "../util/log";
@@ -23,15 +23,14 @@ export interface InternalStub {
 /** Wrap a mock script so internal completions (chat titles) never consume or confuse it. */
 export function withInternalStub(script: MockScript, stub: InternalStub): MockScript {
   let i = 0;
-  return (req, callIndex) => {
+  return (req) => {
     if (req.system.startsWith(CHAT_TITLE_SYSTEM.slice(0, 40))) {
       stub.titleCalls.push(req);
       return { text: JSON.stringify(stub.title(req)) };
     }
-    void callIndex;
     const n = i++;
     if (typeof script === "function") return script(req, n);
-    return (script[Math.min(n, script.length - 1)] ?? { text: "" }) as MockTurn;
+    return script[Math.min(n, script.length - 1)] ?? { text: "" };
   };
 }
 

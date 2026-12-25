@@ -10,8 +10,8 @@
 # remote-management.secret-key with its bcrypt hash, so keep the plaintext copy
 # in .env (CLIPROXY_MANAGEMENT_KEY). Mount it read-write, as docker-compose.yml does.
 
-# Listen on all interfaces inside the container; docker-compose.yml publishes no
-# host ports, so only helm-hub (on helm-net) can reach it.
+# Listen on all interfaces inside the container; helm-hub reaches it on
+# helm-net, and docker-compose.yml publishes the port on host loopback only.
 host: ""
 port: 8317
 

@@ -21,7 +21,7 @@ import type { OpLogEngine } from "../oplog/sync";
 import type { Clock } from "../util/clock";
 import { badRequest, conflict, notFound } from "../util/errors";
 import { compact, decodeCursor, opt, pageResult, parseJson, placeholders, toJson } from "../util/rows";
-import { blobToVector, cosineSimilarity, ftsQuery, vectorToBlob, type Embedder } from "./embedder";
+import { cosineSimilarity, ensureEmbeddings, ftsQuery, MIN_VECTOR_SIMILARITY, RANK_WEIGHTS, RECENCY_HALF_LIFE_DAYS, type Embedder } from "./embedder";
 
 /* -------------------------------------------------------------------------- */
 /* Rows                                                                       */
@@ -165,12 +165,6 @@ export interface MatterSearchQuery extends MatterSearchInput {
   tailEvents?: number;
 }
 
-export interface MatterStoreOptions {
-  weights?: { fts: number; vector: number; recency: number };
-  recencyHalfLifeDays?: number;
-  minVectorSimilarity?: number;
-}
-
 const DAY_MS = 86_400_000;
 const TITLE_MAX = 200;
 const SUMMARY_MAX = 500;
@@ -187,9 +181,6 @@ const oneLine = (text: string, max: number): string => {
  * `batch()`: one SQLite transaction, one `memoryRev` bump and one change event per touched Matter.
  */
 export class MatterStore {
-  private readonly weights: { fts: number; vector: number; recency: number };
-  private readonly halfLifeDays: number;
-  private readonly minVectorSim: number;
   private pending?: Set<string>;
 
   constructor(
@@ -198,12 +189,7 @@ export class MatterStore {
     private readonly clock: Clock,
     private readonly embedder: Embedder,
     private readonly hooks: { bump: () => void; changed?: (matter: Matter) => void },
-    opts: MatterStoreOptions = {},
-  ) {
-    this.weights = opts.weights ?? { fts: 0.45, vector: 0.45, recency: 0.1 };
-    this.halfLifeDays = opts.recencyHalfLifeDays ?? 30;
-    this.minVectorSim = opts.minVectorSimilarity ?? 0.12;
-  }
+  ) {}
 
   private now(): string {
     return this.clock().toISOString();
@@ -386,11 +372,6 @@ export class MatterStore {
     return { where, params };
   }
 
-  /** Source keys already recorded (idempotency for the Memory Writer). */
-  hasEvidence(sourceKind: MatterSourceKind, sourceKey: string): boolean {
-    return !!this.db.get("SELECT 1 FROM matter_events WHERE source_kind = ? AND source_key = ? LIMIT 1", sourceKind, sourceKey);
-  }
-
   /* ------------------------------- search -------------------------------- */
 
   /**
@@ -416,18 +397,25 @@ export class MatterStore {
     if (!rows.length) return [];
     const byId = new Map(rows.map((r) => [r.id, r]));
     const fts = this.ftsScores(query, byId);
-    const vectors = await this.ensureEmbeddings(rows);
+    // Keyed by search revision, so cached Matters skip the evidence query in `embeddingText`.
+    const vectors = await ensureEmbeddings(
+      this.db,
+      this.embedder,
+      () => this.now(),
+      "matter",
+      rows.map((r) => ({ id: r.id, hash: `rev:${r.search_revision}:${r.lock_version}`, text: () => this.embeddingText(r) })),
+    );
     const [qv] = await this.embedder.embed([query]);
     const nowMs = this.clock().getTime();
     const scored: { id: string; score: number }[] = [];
     for (const r of rows) {
       const f = fts.get(r.id) ?? 0;
       const v = qv && vectors.get(r.id) ? cosineSimilarity(qv, vectors.get(r.id) as Float32Array) : 0;
-      const vec = v >= this.minVectorSim ? v : 0;
+      const vec = v >= MIN_VECTOR_SIMILARITY ? v : 0;
       if (f === 0 && vec === 0) continue;
       const ageDays = Math.max(0, (nowMs - Date.parse(r.last_occurred_at)) / DAY_MS);
-      const recency = Math.pow(0.5, ageDays / this.halfLifeDays);
-      const score = this.weights.fts * f + this.weights.vector * vec + this.weights.recency * recency;
+      const recency = Math.pow(0.5, ageDays / RECENCY_HALF_LIFE_DAYS);
+      const score = RANK_WEIGHTS.fts * f + RANK_WEIGHTS.vector * vec + RANK_WEIGHTS.recency * recency;
       scored.push({ id: r.id, score: Math.round(score * 1e6) / 1e6 });
     }
     scored.sort((a, b) => b.score - a.score || (a.id < b.id ? -1 : 1));
@@ -442,12 +430,7 @@ export class MatterStore {
     const out = new Map<string, number>();
     if (!match) return out;
     const take = (sql: string, weight: number) => {
-      let rows: { id: string; rank: number }[];
-      try {
-        rows = this.db.all<{ id: string; rank: number }>(sql, match).filter((r) => allowed.has(r.id));
-      } catch {
-        return;
-      }
+      const rows = this.db.all<{ id: string; rank: number }>(sql, match).filter((r) => allowed.has(r.id));
       // bm25() is lower-is-better (negative); flip and normalize per source.
       let best = 0;
       for (const r of rows) best = Math.max(best, -r.rank);
@@ -479,54 +462,6 @@ export class MatterStore {
       )
       .map((b) => b.body.slice(0, 1000));
     return [r.title, r.summary, ...bodies].join("\n");
-  }
-
-  private async ensureEmbeddings(rows: MatterRow[]): Promise<Map<string, Float32Array>> {
-    const vectors = new Map<string, Float32Array>();
-    const cached = new Map<string, { vector: Uint8Array; text_hash: string }>();
-    const ids = rows.map((r) => r.id);
-    for (let i = 0; i < ids.length; i += 500) {
-      const chunk = ids.slice(i, i + 500);
-      for (const c of this.db.all<{ entity_id: string; vector: Uint8Array; text_hash: string }>(
-        `SELECT entity_id, vector, text_hash FROM memory_embeddings WHERE model = ? AND entity_id IN (${placeholders(chunk.length)})`,
-        this.embedder.id,
-        ...chunk,
-      )) {
-        cached.set(c.entity_id, c);
-      }
-    }
-    // The cache is keyed by search revision: only Matters whose searchable text changed are re-embedded.
-    const missing: { id: string; text: string; hash: string }[] = [];
-    for (const r of rows) {
-      const revKey = `rev:${r.search_revision}:${r.lock_version}`;
-      const hit = cached.get(r.id);
-      if (hit && hit.text_hash === revKey) vectors.set(r.id, blobToVector(hit.vector));
-      else missing.push({ id: r.id, text: this.embeddingText(r), hash: revKey });
-    }
-    if (missing.length) {
-      const embedded = await this.embedder.embed(missing.map((m) => m.text));
-      const now = this.now();
-      this.db.tx(() => {
-        missing.forEach((m, i) => {
-          const v = embedded[i];
-          if (!v) return;
-          vectors.set(m.id, v);
-          this.db.run(
-            `INSERT INTO memory_embeddings (entity_id, kind, model, dims, vector, text_hash, updated_at)
-             VALUES (?, 'matter', ?, ?, ?, ?, ?)
-             ON CONFLICT(entity_id, model) DO UPDATE SET vector = excluded.vector, dims = excluded.dims,
-               text_hash = excluded.text_hash, updated_at = excluded.updated_at`,
-            m.id,
-            this.embedder.id,
-            v.length,
-            vectorToBlob(v),
-            m.hash,
-            now,
-          );
-        });
-      });
-    }
-    return vectors;
   }
 
   /* -------------------------------- writes -------------------------------- */

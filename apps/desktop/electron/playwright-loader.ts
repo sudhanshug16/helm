@@ -5,23 +5,13 @@
  * `node_modules` is excluded from the app; dev builds and `bun test` fall back
  * to the workspace dependency.
  */
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 
 export type PlaywrightCore = typeof import("playwright-core");
 
-/** `dist-electron/` at runtime: the directory of the main bundle (never `__dirname`: the bundler inlines it). */
-function runtimeDistDir(): string | undefined {
-  const main = typeof require === "function" ? require.main?.filename : undefined;
-  return main && /main\.cjs$/.test(main) ? dirname(main) : undefined;
-}
-
-/**
- * Candidate module ids, most specific first: `<appRoot>/dist-electron/vendor/playwright-core`, the vendored copy
- * next to the running main bundle, then the workspace dependency.
- */
+/** Candidate module ids: the vendored copy in `<appRoot>/dist-electron/`, then the workspace dependency. */
 export function playwrightCandidates(appRoot?: string): string[] {
-  const dirs = [appRoot ? join(appRoot, "dist-electron") : undefined, runtimeDistDir()].filter((dir): dir is string => !!dir);
-  return [...new Set(dirs.map((dir) => join(dir, "vendor", "playwright-core"))), "playwright-core"];
+  return [...(appRoot ? [join(appRoot, "dist-electron", "vendor", "playwright-core")] : []), "playwright-core"];
 }
 
 export function loadPlaywrightCore(

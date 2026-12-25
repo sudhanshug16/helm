@@ -193,6 +193,8 @@ export function ModelSwitcher({ role, compact = false, disabled = false, default
     applyConfig(buildApiConfig(modelId));
   };
 
+  const pickModel = runtime === "acp" ? pickAcpModel : pickApiModel;
+
   const pickEffort = (nextEffort?: ReasoningEffort) => {
     if (runtime === "acp") {
       const modelId = currentIsAcp && currentPreset === preset ? current.model : ACP_DEFAULT_MODEL;
@@ -272,19 +274,8 @@ export function ModelSwitcher({ role, compact = false, disabled = false, default
             <span className="min-w-0 flex-1 truncate">{harnessDefaultLabel(acpModels.result)}</span>
             {activeAcpModel && isAcpDefaultModel(activeAcpModel) && <Check size={12} className="shrink-0 text-fg" />}
           </button>
-          {viewedAcpModels.map((option) => {
-            const selected = activeAcpModel === option.id;
-            return <button key={option.id} type="button" role="option" aria-selected={selected}
-              disabled={saving.busy} title={option.description ?? option.id} onClick={() => pickAcpModel(option.id)}
-              className={cx("flex items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs transition-colors hover:bg-hover",
-                selected ? "bg-active text-fg" : "text-fg-2")}>
-              <span className="min-w-0 flex-1 truncate">
-                <span className="font-medium">{option.name}</span>
-                {option.name !== option.id && <span className="ml-1.5 font-mono text-2xs text-fg-3">{option.id}</span>}
-              </span>
-              {selected && <Check size={12} className="shrink-0 text-fg" />}
-            </button>;
-          })}
+          {viewedAcpModels.map((option) => <ModelOptionRow key={option.id} id={option.id} name={option.name} title={option.description ?? option.id}
+            selected={activeAcpModel === option.id} disabled={saving.busy} onPick={pickAcpModel} />)}
           {unknownAcpSaved && activeAcpModel && <button type="button" role="option" aria-selected disabled={saving.busy}
             onClick={() => pickAcpModel(activeAcpModel)}
             className="flex items-center gap-2 rounded-lg bg-active px-2 py-1.5 text-left text-xs text-fg">
@@ -293,17 +284,6 @@ export function ModelSwitcher({ role, compact = false, disabled = false, default
           </button>}
           {acpModels.loading && !viewedAcpModels.length && <p className="px-2 py-1 text-2xs text-fg-3">Detecting models…</p>}
           {acpModels.error && !acpModels.result && <p className="px-2 py-1 text-2xs text-fg-3">Couldn’t list models ({acpModels.error}).</p>}
-        </div>
-
-        <div className="flex items-center gap-1.5">
-          <input className="field h-7 min-w-0 flex-1 font-mono text-xs" value={customModel}
-            aria-label="Custom model id" placeholder="Custom model id…" spellCheck={false}
-            onChange={(event) => setCustomModel(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === "Enter" && customModel.trim()) { event.preventDefault(); pickAcpModel(customModel); }
-            }} />
-          {customModel.trim() && <button type="button" className="btn btn-primary h-7 px-2 text-2xs" disabled={saving.busy}
-            onClick={() => pickAcpModel(customModel)}>Use</button>}
         </div>
       </> : <>
         <div className="flex flex-wrap gap-1" role="group" aria-label="API provider">
@@ -321,32 +301,21 @@ export function ModelSwitcher({ role, compact = false, disabled = false, default
           aria-label="Base URL" placeholder="https://proxy.example/v1" onChange={(event) => setBaseUrl(event.target.value)} />}
 
         {viewedApiModels.length > 0 && <div className="flex max-h-[190px] flex-col gap-0.5 overflow-y-auto pr-0.5" role="listbox" aria-label="API models">
-          {viewedApiModels.map((option) => {
-            const selected = activeApiModel === option.id;
-            return <button key={option.id} type="button" role="option" aria-selected={selected}
-              disabled={saving.busy} title={option.id} onClick={() => pickApiModel(option.id)}
-              className={cx("flex items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs transition-colors hover:bg-hover",
-                selected ? "bg-active text-fg" : "text-fg-2")}>
-              <span className="min-w-0 flex-1 truncate">
-                <span className="font-medium">{option.name}</span>
-                {option.name !== option.id && <span className="ml-1.5 font-mono text-2xs text-fg-3">{option.id}</span>}
-              </span>
-              {selected && <Check size={12} className="shrink-0 text-fg" />}
-            </button>;
-          })}
+          {viewedApiModels.map((option) => <ModelOptionRow key={option.id} id={option.id} name={option.name} title={option.id}
+            selected={activeApiModel === option.id} disabled={saving.busy} onPick={pickApiModel} />)}
         </div>}
-
-        <div className="flex items-center gap-1.5">
-          <input className="field h-7 min-w-0 flex-1 font-mono text-xs" value={customModel}
-            aria-label="Custom model id" placeholder="Custom model id…" spellCheck={false}
-            onChange={(event) => setCustomModel(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === "Enter" && customModel.trim()) { event.preventDefault(); pickApiModel(customModel); }
-            }} />
-          {customModel.trim() && <button type="button" className="btn btn-primary h-7 px-2 text-2xs" disabled={saving.busy}
-            onClick={() => pickApiModel(customModel)}>Use</button>}
-        </div>
       </>}
+
+      <div className="flex items-center gap-1.5">
+        <input className="field h-7 min-w-0 flex-1 font-mono text-xs" value={customModel}
+          aria-label="Custom model id" placeholder="Custom model id…" spellCheck={false}
+          onChange={(event) => setCustomModel(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === "Enter" && customModel.trim()) { event.preventDefault(); pickModel(customModel); }
+          }} />
+        {customModel.trim() && <button type="button" className="btn btn-primary h-7 px-2 text-2xs" disabled={saving.busy}
+          onClick={() => pickModel(customModel)}>Use</button>}
+      </div>
 
       <div className="flex flex-col gap-1 border-t border-line pt-2">
         <span className="text-2xs text-fg-3">Reasoning effort</span>
@@ -370,4 +339,18 @@ export function ModelSwitcher({ role, compact = false, disabled = false, default
       </div>
     </div>}
   </div>;
+}
+
+function ModelOptionRow({ id, name, title, selected, disabled, onPick }: {
+  id: string; name: string; title: string; selected: boolean; disabled: boolean; onPick: (id: string) => void;
+}) {
+  return <button type="button" role="option" aria-selected={selected} disabled={disabled} title={title} onClick={() => onPick(id)}
+    className={cx("flex items-center gap-2 rounded-lg px-2 py-1.5 text-left text-xs transition-colors hover:bg-hover",
+      selected ? "bg-active text-fg" : "text-fg-2")}>
+    <span className="min-w-0 flex-1 truncate">
+      <span className="font-medium">{name}</span>
+      {name !== id && <span className="ml-1.5 font-mono text-2xs text-fg-3">{id}</span>}
+    </span>
+    {selected && <Check size={12} className="shrink-0 text-fg" />}
+  </button>;
 }

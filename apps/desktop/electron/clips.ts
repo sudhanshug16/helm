@@ -489,13 +489,14 @@ export class ClipsManager {
       throw new Error("Exporting a trimmed clip requires ffmpeg on PATH (install via `brew install ffmpeg`, or reset the trim to export the full WebM).");
     }
 
-    const picked = await dialog.showSaveDialog(win ?? ({} as BrowserWindow), {
+    const options = {
       title: "Export Clip",
       defaultPath: `${safeName}.${input.format}`,
       filters: wantMp4
         ? [{ name: "MP4 Video", extensions: ["mp4"] }]
         : [{ name: "WebM Video", extensions: ["webm"] }],
-    });
+    };
+    const picked = await (win ? dialog.showSaveDialog(win, options) : dialog.showSaveDialog(options));
     if (picked.canceled || !picked.filePath) return { canceled: true };
 
     let sourcePath: string | undefined;

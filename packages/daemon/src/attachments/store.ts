@@ -27,14 +27,6 @@ export class AttachmentTooLargeError extends Error {
   }
 }
 
-export interface StoredAttachment {
-  id: string;
-  path: string;
-  name: string;
-  mimeType: string;
-  sizeBytes: number;
-}
-
 /** An attachment's file on this machine. */
 export interface ResolvedAttachment {
   path: string;
@@ -90,7 +82,7 @@ export class AttachmentStore {
     return { id, kind: mimeType.startsWith("image/") ? "image" : "file", name, mimeType, url: `/api/attachments/${id}`, sizeBytes: input.bytes.byteLength };
   }
 
-  get(id: string): StoredAttachment | undefined {
+  get(id: string): ResolvedAttachment | undefined {
     if (!isAttachmentId(id)) return undefined;
     try {
       const meta = JSON.parse(readFileSync(join(this.dir, `${id}.meta.json`), "utf8")) as { file?: unknown; name?: unknown; mimeType?: unknown };
@@ -100,7 +92,7 @@ export class AttachmentStore {
       const path = join(this.dir, file);
       const stat = statSync(path);
       if (!stat.isFile()) return undefined;
-      return { id, path, name: String(meta.name ?? file), mimeType: String(meta.mimeType ?? DEFAULT_MIME), sizeBytes: stat.size };
+      return { path, name: String(meta.name ?? file), mimeType: String(meta.mimeType ?? DEFAULT_MIME), sizeBytes: stat.size };
     } catch {
       return undefined;
     }
@@ -119,10 +111,7 @@ export class AttachmentStore {
       }
       if (url.protocol !== "http:" && url.protocol !== "https:") return undefined;
       const id = URL_PATH.exec(url.pathname)?.[1];
-      const stored = id && this.get(id);
-      if (!stored) return undefined;
-      const { path, name, mimeType, sizeBytes } = stored;
-      return { path, name, mimeType, sizeBytes };
+      return id ? this.get(id) : undefined;
     } catch {
       return undefined;
     }
@@ -150,7 +139,7 @@ export class AttachmentStore {
 const INLINE_TYPE = /^(?:image\/(?!svg)|audio\/|video\/|application\/(?:pdf|json)$|text\/(?!html|javascript|ecmascript|xml|xsl))/;
 
 /** Response headers for a stored file: scriptable or unknown types always download. */
-export function attachmentHeaders(file: Pick<StoredAttachment, "name" | "mimeType">): Record<string, string> {
+export function attachmentHeaders(file: Pick<ResolvedAttachment, "name" | "mimeType">): Record<string, string> {
   const ascii = file.name.replace(/[^\x20-\x7e]|["\\%]/g, "_");
   const encoded = encodeURIComponent(file.name.replace(/\p{Surrogate}/gu, "_")).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
   return {

@@ -1,7 +1,9 @@
 import type { McpOAuthState, McpOAuthStatus, McpServerConfig } from "@helm/protocol";
-import { createHash, randomBytes } from "node:crypto";
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
 import { writePrivateJson } from "../config";
+import { isTailscaleIpv4 } from "../mesh/tailscale";
+import { randomToken } from "../util/crypto";
 import { errorMessage, type Logger } from "../util/log";
 
 /**
@@ -134,9 +136,7 @@ export interface McpOAuthCallbackResult {
   error?: string;
 }
 
-const b64url = (buf: Buffer) => buf.toString("base64url");
-export const randomUrlToken = (bytes = 32) => b64url(randomBytes(bytes));
-export const pkceChallenge = (verifier: string) => b64url(createHash("sha256").update(verifier).digest());
+export const pkceChallenge = (verifier: string) => createHash("sha256").update(verifier).digest("base64url");
 
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
 
@@ -144,10 +144,7 @@ const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
 function isTailscaleHost(hostname: string): boolean {
   const host = hostname.toLowerCase();
   if (host.endsWith(".ts.net") && host.length > ".ts.net".length) return true;
-  const parts = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(host);
-  if (!parts) return false;
-  const [a, b, c, d] = parts.slice(1).map(Number);
-  return a === 100 && b! >= 64 && b! <= 127 && c! <= 255 && d! <= 255;
+  return isTailscaleIpv4(host);
 }
 
 /** HTTPS, or plain HTTP only on a loopback or Tailscale (WireGuard-encrypted) host. */
@@ -431,8 +428,8 @@ export class McpOAuthManager {
       : discovery.challengeScopes.length ? discovery.challengeScopes
       : discovery.resourceScopes.length ? discovery.resourceScopes
       : as.scopesSupported;
-    const state = randomUrlToken(32);
-    const codeVerifier = randomUrlToken(32);
+    const state = randomToken();
+    const codeVerifier = randomToken();
     const expiresAt = this.now() + MCP_OAUTH_PENDING_TTL_MS;
     this.pending.set(state, {
       serverId: cfg.id,

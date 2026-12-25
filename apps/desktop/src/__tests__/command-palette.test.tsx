@@ -4,7 +4,7 @@ import {
   type StudioAppSummary, type Task, type Thread, type ThreadSearchHit, type WebApp,
 } from "@helm/protocol";
 import {
-  buildPaletteItems, currentChatTarget, emptyPaletteRemote, loadPaletteOpenData, loadPaletteQueryData, paletteSections, paletteSource,
+  buildPaletteItems, currentChatTarget, loadPaletteOpenData, loadPaletteQueryData, paletteSections, paletteSource,
   type PaletteFetchDeps, type PaletteItem, type PaletteOptions, type PaletteRemote,
 } from "../components/CommandPalette";
 import {
@@ -169,8 +169,11 @@ const matter = (id: string, title: string, summary: string, extra: Partial<Matte
   ({ id, title, summary, firstOccurredAt: iso(100), lastOccurredAt: iso(40), lockVersion: 0, searchRevision: 0, createdAt: iso(100), updatedAt: iso(40), associations: [], eventCount: 1, ...extra }) as unknown as Matter;
 const secretRequest = { id: "sr_1", roleId: "agt_main", title: "Linear API key", reason: "To file the bug", fields: [{ name: "key", label: "API key" }], status: "pending", createdAt: iso(6) } as unknown as SecretRequest;
 
+const emptyRemote: PaletteRemote = {
+  threadHits: [], tasks: [], matters: [], studioApps: [], automations: [], clips: [], browserHistory: [],
+};
 const remote = (patch: Partial<PaletteRemote> = {}): PaletteRemote => ({
-  ...emptyPaletteRemote(),
+  ...emptyRemote,
   studioApps: [{ id: "app_01STUDIO", name: "Order Desk", description: "Look up and refund orders", draftRevision: 3, publishedRevision: 2, createdAt: iso(800), updatedAt: iso(50), publishedAt: iso(60), hasUnpublishedChanges: true } as StudioAppSummary],
   automations: [
     { manifest: { id: "deploy-dashboard", name: "Deploy Dashboard", description: "Release health", kind: "ui", scope: "personal", tags: ["ops"] }, lastRunAt: null, lastRunStatus: null, recentNPlusOneCount: 0, recentErrorCount: 0 },
@@ -244,7 +247,6 @@ afterEach(() => { useHelmStore.setState(initial, true); });
 
 const options = (patch: Partial<PaletteOptions> = {}): PaletteOptions => ({
   newTask: () => { calls.push({ method: "newTask", input: undefined }); },
-  newAgent: () => { calls.push({ method: "newAgent", input: undefined }); },
   theme: "dark", setTheme: (theme) => { themeSet.push(theme); }, ...patch,
 });
 const build = (data: Partial<PaletteRemote> = {}, opts: Partial<PaletteOptions> = {}) => buildPaletteItems(paletteSource(useHelmStore.getState()), remote(data), options(opts));
@@ -420,14 +422,11 @@ describe("CommandPalette: history, settings, switchers, commands", () => {
     expect(useHelmStore.getState().activeProjectId).toBe("prj_1");
   });
 
-  test("commands: back / forward, new agent, navigation; debug link only on a chat", async () => {
+  test("commands: back / forward, navigation; debug link only on a chat", async () => {
     let items = build();
     expect(find(items, "back").meta).toContain("[");
     expect(find(items, "forward").meta).toContain("]");
     expect(items.some((item) => item.key === "copy-debug-link")).toBe(false);
-    await find(items, "new-agent").run();
-    expect(calls).toContainEqual({ method: "newAgent", input: undefined });
-    expect(build({}, { newAgent: undefined }).some((item) => item.key === "new-agent")).toBe(false);
     expect(keys(search(">hist"))[0]).toBe("browser-history");
     useHelmStore.setState({ section: "agents", threadId: "thr_side" as Thread["id"] });
     items = build();
@@ -500,7 +499,7 @@ describe("CommandPalette: landing view, filter pills, offline", () => {
   });
 
   test("offline: no pod data still yields a working palette from local state", () => {
-    const items = buildPaletteItems(paletteSource(useHelmStore.getState()), emptyPaletteRemote(), options());
+    const items = buildPaletteItems(paletteSource(useHelmStore.getState()), emptyRemote, options());
     expect(keys(paletteSections(items, "slack", "all", NOW))[0]).toBe("app-app_slack");
     expect(paletteSections(items, "", "all", NOW).length).toBeGreaterThan(0);
   });

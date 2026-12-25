@@ -1,6 +1,6 @@
 # Helm Studio pilot
 
-Studio builds personal Apps on the current pod. Open **Apps** in Helm Desktop and choose **Blank App**, or try **Orientations** and follow a session to **Roll call**. Scripted apps and Automations remain separate. The [prototype](prototype.html) is historical. Team publishing, roles and updates are [follow-up work](roles-and-updates.md).
+Studio builds personal Apps on the current pod. Open **Apps** in Helm Desktop and choose **Blank App**, or try **Orientations** and follow a session to **Roll call**. Scripted apps and Automations remain separate. Team publishing, roles and updates are [follow-up work](roles-and-updates.md).
 
 ## Build and try an App
 
@@ -52,7 +52,7 @@ For Stripe MCP servers that expose individual list tools, Studio supports recent
 
 The [desktop editor](../../apps/desktop/src/views/studio/) sends `studio.ask` with the saved revision, scope and prompt. The [daemon](../../packages/daemon/src/studio/) tracks the job and conversation through `studio.chat`. It checks scope, query ownership, grants and validation before saving. A component request can read an existing query without gaining permission to change another component's data. A page or component request can create a definition for its own instance or edit a definition used only by that instance.
 
-The App Builder uses the `app-builder` agent or the default agent. The model gets the design, relevant metadata, the author's request and up to six previous completed turns on the same page, each with its original target. Only the current message determines which components or page it may edit. It has no tools and receives no retrieved rows or service credentials. Keep sensitive information out of prompts and design constants, including manually entered map pins. Unsent requests are kept locally. The pod stores accepted conversations, draft snapshots, publication history and cached metadata under `<dataDir>/studio`. Apps do not sync through Git, Hub or other pods.
+The App Builder uses the default agent. The model gets the design, relevant metadata, the author's request and up to six previous completed turns on the same page, each with its original target. Only the current message determines which components or page it may edit. It has no tools and receives no retrieved rows or service credentials. Keep sensitive information out of prompts and design constants, including manually entered map pins. Unsent requests are kept locally. The pod stores accepted conversations, draft snapshots, publication history and cached metadata under `<dataDir>/studio`. Apps do not sync through Git, Hub or other pods.
 
 ## App document and edits
 

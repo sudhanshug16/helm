@@ -187,9 +187,6 @@ export function messageUserIds(msg: Raw): string[] {
   const user = str(msg.user);
   if (user) ids.add(user);
   for (const m of String(msg.text ?? "").matchAll(/<@([UW][A-Z0-9]+)/g)) ids.add(m[1]!);
-  for (const r of Array.isArray(msg.reactions) ? msg.reactions : []) {
-    for (const u of isRecord(r) && Array.isArray(r.users) ? r.users : []) if (typeof u === "string") ids.add(u);
-  }
   return [...ids];
 }
 

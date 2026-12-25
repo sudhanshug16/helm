@@ -12,7 +12,7 @@ import { AutoCorrector } from "./events/auto-correct";
 import { diagnostics } from "./events/diagnostics";
 import { SecretRequestManager } from "./secrets/secret-requests";
 import {
-  createRpcHandlers, HELM_CORE_VERSION, HelmCore, HelmError, importHelmV1FromJson, importHelmV1FromSqlite, importMuseBundle, importMuseBundleFromDir,
+  createRpcHandlers, HELM_CORE_VERSION, HelmCore, HelmError, importHelmV1FromJson, importHelmV1FromSqlite,
   type HelmCoreOptions, type RpcContext,
 } from "@helm/core";
 import {
@@ -23,7 +23,6 @@ import {
   ClientUpdateRegistration,
   PeerUpdateRequest,
   UpdateRelayPath,
-  DaemonSystemMethods,
   encodeMeshJoinCode,
   normalizePodUrl,
   parseMeshJoinCode,
@@ -95,6 +94,7 @@ import { McpClientManager } from "./tools/mcp-client";
 import { MCP_OAUTH_CALLBACK_PATH, McpOAuthManager } from "./tools/mcp-oauth";
 import { CliRunner } from "./tools/cli-runner";
 import { compressReply } from "./util/compress-reply";
+import { escapeHtml } from "./util/html";
 import { createLogger, errorMessage, type Logger } from "./util/log";
 import { createDaemonDiagLog, runtimeLabel, teeDiagLogger } from "./util/diag-log";
 import { redactDiagText, type PodDiagnosticsBundle, type RotatingDiagLog } from "@helm/protocol";
@@ -566,7 +566,6 @@ export class HelmDaemon {
       android: this.android,
       slack: () => (this.slack.configured.canPost ? this.slack : undefined),
       slackWorkspace: this.slackWorkspace,
-      cancelRun: (runId) => this.runtime.cancelRun(runId),
       t3McpWatcher: this.t3McpWatcher,
       t3Code: this.t3Code,
     });
@@ -1835,24 +1834,6 @@ export class HelmDaemon {
       }
     });
 
-    app.post("/api/import/muse-bundle", async (c) => {
-      if (!owner(c)) return unauthorized(c);
-      try {
-        const raw = (await c.req.json()) as Record<string, unknown>;
-        // `{ dirPath }`, `{ bundle: { files, tasks } }`, or the bundle itself.
-        const input = DaemonSystemMethods["importer.muse_bundle"].input.parse(
-          typeof raw.dirPath === "string" || raw.bundle ? raw : { bundle: raw },
-        );
-        const summary = "dirPath" in input ? importMuseBundleFromDir(this.core, input.dirPath) : importMuseBundle(this.core, input.bundle);
-        this.core.matters.migrateLegacy();
-        this.core.skills.migrateLegacyGuides();
-        return c.json({ ok: true, summary });
-      } catch (e) {
-        const status = (e as { code?: string })?.code === "not_found" ? 404 : 400;
-        return c.json({ ok: false, error: errorMessage(e) }, status);
-      }
-    });
-
     /* ------------------------------ Webhooks ------------------------------ */
     app.post("/api/webhooks/slack", async (c) => {
       const raw = await c.req.text();
@@ -1913,7 +1894,7 @@ export class HelmDaemon {
     app.get("/api/mesh/ops", async (c) => {
       if (!authenticateMesh(c.req.raw, cfg)) return unauthorized(c);
       let cursor: Record<string, number> = {};
-      const raw = c.req.query("cursors") ?? c.req.query("cursor");
+      const raw = c.req.query("cursors");
       if (raw) {
         try {
           cursor = JSON.parse(raw) as Record<string, number>;
@@ -2001,8 +1982,6 @@ export async function createHelmDaemon(opts: HelmDaemonOptions = {}): Promise<He
   const d = new HelmDaemon(opts);
   return d.start();
 }
-
-const escapeHtml = (s: string) => s.replace(/[&<>"']/g, (ch) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[ch]!);
 
 /** Minimal static page shown in the browser after an MCP OAuth redirect (no scripts). */
 export function oauthCallbackPage(result: { ok: boolean; serverName?: string; error?: string }): string {

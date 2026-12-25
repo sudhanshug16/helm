@@ -108,8 +108,7 @@ export class UserActivityRepository {
     if (!Number.isFinite(tsMs) || tsMs < nowMs - this.retention.maxAgeMs) return false;
     const ts = new Date(Math.min(tsMs, nowMs + MAX_FUTURE_SKEW_MS)).toISOString();
     const url = input.url ? sanitizeActivityUrl(input.url) || undefined : undefined;
-    const entry: UserActivityInput = { ...input, ts, ...(url !== undefined ? { url } : {}) };
-    if (url === undefined) delete entry.url;
+    const entry: UserActivityInput = { ...input, ts, url };
     const targetKey = activityTargetKey(entry);
     const dwell = entry.dwellMs === undefined ? null : Math.max(0, Math.round(entry.dwellMs));
 
@@ -233,11 +232,8 @@ export class UserActivityRepository {
   }
 
   setCurrent(view: UserViewContext): void {
-    const url = view.url ? sanitizeActivityUrl(view.url) : undefined;
-    const clean: UserViewContext = { ...view };
-    if (url) clean.url = url;
-    else delete clean.url;
-    setLocalMeta(this.ctx, CURRENT_META, JSON.stringify(clean));
+    const url = view.url ? sanitizeActivityUrl(view.url) || undefined : undefined;
+    setLocalMeta(this.ctx, CURRENT_META, JSON.stringify({ ...view, url }));
   }
 
   /** Delete every recorded visit and the current-view snapshot. Returns the number of visits removed. */

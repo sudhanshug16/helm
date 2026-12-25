@@ -34,7 +34,6 @@ export const POINT_ICONS: Readonly<Record<string, string>> = {
   copy: '<rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>',
   check: '<path d="M20 6 9 17l-5-5"/>',
   external: '<path d="M7 7h10v10"/><path d="M7 17 17 7"/>',
-  chevron: '<path d="m6 9 6 6 6-6"/>',
   alert: '<circle cx="12" cy="12" r="10"/><path d="M12 8v4M12 16h.01"/>',
 };
 
@@ -478,7 +477,7 @@ export const POINT_POPOVER_HTML = String.raw`<!doctype html>
   .hbtn.icon { width: 26px; padding: 0; }
   .hbtn:hover:not(:disabled) { background: var(--fill-2); color: var(--fg); }
   .hbtn:disabled { opacity: 0.4; cursor: default; }
-  .hbtn:focus-visible, .round:focus-visible, .pick:focus-visible { outline: 2px solid color-mix(in srgb, var(--accent) 60%, transparent); outline-offset: 1px; }
+  .hbtn:focus-visible, .round:focus-visible { outline: 2px solid color-mix(in srgb, var(--accent) 60%, transparent); outline-offset: 1px; }
 
   /* Chat header (draggable). */
   header { display: none; align-items: center; gap: 9px; height: 46px; padding: 0 8px 0 12px; flex-shrink: 0; -webkit-app-region: drag;
@@ -607,29 +606,7 @@ export const POINT_POPOVER_HTML = String.raw`<!doctype html>
   body.chat form { flex-direction: row; align-items: flex-end; border-top: 0.5px solid var(--line); padding: 6px 8px 8px 2px; }
   body.chat textarea { flex: 1; min-width: 0; font-size: 13.5px; line-height: 20px; padding: 8px 6px 8px 14px; min-height: 36px; max-height: 120px; }
   body.chat .bar { padding: 0; flex-shrink: 0; }
-  body.chat .pick, body.chat .keys, body.chat .bar .spacer, body.chat #menu { display: none !important; }
-
-  /* Agent selector chip + inline menu. */
-  .pick { -webkit-app-region: no-drag; height: 26px; max-width: 190px; padding: 0 7px 0 4px; border-radius: 999px; border: 0; cursor: pointer;
-    display: inline-flex; align-items: center; gap: 6px; background: var(--fill); box-shadow: inset 0 0 0 0.5px var(--line); color: var(--fg2);
-    font-size: 12px; font-weight: 550; transition: background-color 120ms ease, color 120ms ease; min-width: 0; }
-  .pick:hover, body.menu .pick { background: var(--fill-2); color: var(--fg); }
-  .pick .lbl { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
-  .pick .chev { opacity: 0.6; transition: transform 200ms var(--spring); }
-  body.menu .pick .chev { transform: rotate(180deg); }
-  .pick.single { cursor: default; padding-right: 9px; }
-  .pick.single .chev { display: none; }
-  .pick.single:hover { background: var(--fill); color: var(--fg2); }
-  .av { width: 18px; height: 18px; border-radius: 50%; display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0;
-    font-size: 9.5px; font-weight: 700; color: #fff; background: linear-gradient(135deg, #6d8dff 0%, #8b5cf6 100%);
-    box-shadow: inset 0 0 0 0.5px rgba(255, 255, 255, 0.25); }
-  #menu { display: none; margin: 2px 10px 2px; padding: 4px; border-radius: 12px; background: var(--fill); box-shadow: inset 0 0 0 0.5px var(--line);
-    max-height: 164px; overflow-y: auto; scrollbar-width: thin; }
-  body.menu #menu { display: block; animation: fadeUp 220ms var(--spring) both; }
-  .opt { display: flex; align-items: center; gap: 8px; height: 30px; padding: 0 8px 0 6px; border-radius: 8px; cursor: pointer; font-size: 12.5px; color: var(--fg); }
-  .opt .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; flex: 1; }
-  .opt.active { background: var(--fill-2); }
-  .opt .chk { color: var(--accent-fg); display: inline-flex; }
+  body.chat .keys, body.chat .bar .spacer { display: none !important; }
 
   /* Round mic + send. */
   .round { -webkit-app-region: no-drag; position: relative; width: 30px; height: 30px; border-radius: 50%; border: 0; cursor: pointer; flex-shrink: 0;
@@ -662,10 +639,7 @@ export const POINT_POPOVER_HTML = String.raw`<!doctype html>
   <div id="err" role="alert"></div>
   <form id="form">
     <textarea id="input" rows="1" placeholder="Ask anything about this&#x2026;" spellcheck="true" aria-label="Question"></textarea>
-    <div id="menu" role="listbox" aria-label="Agent"></div>
     <div class="bar">
-      <button type="button" class="pick" id="agentBtn" aria-haspopup="listbox" aria-expanded="false" title="Choose the agent">
-        <span class="av" id="agentAv"></span><span class="lbl" id="agentLabel"></span><span class="chev">${icon("chevron", 12, 2.2)}</span></button>
       <span class="keys"><kbd>&#x21B5;</kbd> send<span class="dim">&#xB7;</span><kbd>esc</kbd></span>
       <span class="spacer"></span>
       <button type="button" class="round" id="mic" title="Dictate" aria-label="Dictate" style="display:none">${icon("mic", 15)}</button>
@@ -680,15 +654,12 @@ ${POINT_MARKDOWN_JS}
   var api = window.helmPoint;
   var body = document.body;
   var $ = function (id) { return document.getElementById(id); };
-  var card = $("card"), input = $("input"), send = $("send"), log = $("log"), mic = $("mic"), menu = $("menu"), agentBtn = $("agentBtn");
+  var card = $("card"), input = $("input"), send = $("send"), log = $("log"), mic = $("mic");
   var state = null;
   var phase = "compose";
   var lastInsert = 0;
   var lastAgentText = "";
   var sending = false;
-  var agentId = "";
-  var agentPicked = false;
-  var menuIndex = 0;
   var stick = true;
   var rows = {};
   var ctxKey = "";
@@ -697,12 +668,6 @@ ${POINT_MARKDOWN_JS}
   var lastFit = 0;
   var copyTimer = 0;
 
-  function agents() { return (state && state.agents) || []; }
-  function currentAgent() {
-    var list = agents();
-    for (var i = 0; i < list.length; i++) if (list[i].id === agentId) return list[i];
-    return list[0];
-  }
   function fit() {
     if (phase !== "compose") return;
     var h = card.offsetHeight;
@@ -719,58 +684,6 @@ ${POINT_MARKDOWN_JS}
     fit();
   }
   function refreshSend() { send.disabled = sending || !input.value.trim(); }
-
-  /* ---- agent chip + inline menu ---- */
-  function renderAgent() {
-    var list = agents(), a = currentAgent();
-    agentBtn.style.display = "none";
-    agentBtn.classList.toggle("single", list.length < 2);
-    $("agentAv").textContent = monogram(a && a.name);
-    $("agentLabel").textContent = a ? a.name : "";
-  }
-  function menuOpen() { return body.classList.contains("menu"); }
-  function buildMenu() {
-    menu.textContent = "";
-    var cur = currentAgent();
-    agents().forEach(function (a, i) {
-      var row = document.createElement("div");
-      row.className = "opt" + (i === menuIndex ? " active" : "");
-      row.setAttribute("role", "option");
-      row.setAttribute("aria-selected", cur && a.id === cur.id ? "true" : "false");
-      var av = document.createElement("span"); av.className = "av"; av.textContent = monogram(a.name);
-      var nm = document.createElement("span"); nm.className = "nm"; nm.textContent = a.name;
-      row.appendChild(av); row.appendChild(nm);
-      if (cur && a.id === cur.id) { var chk = document.createElement("span"); chk.className = "chk"; chk.innerHTML = svg("check", 13, 2.4); row.appendChild(chk); }
-      row.addEventListener("mousedown", function (e) { e.preventDefault(); pick(i); });
-      row.addEventListener("mousemove", function () { if (menuIndex !== i) { menuIndex = i; highlight(); } });
-      menu.appendChild(row);
-    });
-  }
-  function highlight() {
-    Array.prototype.forEach.call(menu.children, function (el, i) { el.classList.toggle("active", i === menuIndex); });
-    var el = menu.children[menuIndex];
-    if (el && el.scrollIntoView) el.scrollIntoView({ block: "nearest" });
-  }
-  function openMenu(open) {
-    if (open && (agents().length < 2 || phase !== "compose")) open = false;
-    if (open === menuOpen()) return;
-    if (open) {
-      var cur = currentAgent();
-      menuIndex = Math.max(0, agents().indexOf(cur));
-      buildMenu();
-    }
-    body.classList.toggle("menu", open);
-    agentBtn.setAttribute("aria-expanded", open ? "true" : "false");
-    if (open) highlight();
-    fit();
-  }
-  function pick(i) {
-    var a = agents()[i];
-    if (a) { agentId = a.id; agentPicked = true; }
-    renderAgent();
-    openMenu(false);
-    input.focus();
-  }
 
   /* ---- pointed-at context (composer strip + chat chip) ---- */
   function snipText(s) {
@@ -810,7 +723,7 @@ ${POINT_MARKDOWN_JS}
   }
   function renderChat(chat) {
     var busy = chat.phase === "sending" || chat.phase === "working";
-    $("agentName").textContent = chat.agentName || (currentAgent() || {}).name || "Helm";
+    $("agentName").textContent = chat.agentName || "Helm";
     $("liveDot").className = "dot" + (busy ? " live" : chat.phase === "waiting" ? " wait" : chat.phase === "error" ? " err" : "");
     if (!ctxLine) { ctxLine = document.createElement("div"); ctxLine.className = "ctxline"; var pill = document.createElement("span"); pill.className = "ctx"; fillCtx(pill, state); ctxLine.appendChild(pill); }
     ctxLine.style.display = state.kind === "plain" ? "none" : "";
@@ -864,7 +777,6 @@ ${POINT_MARKDOWN_JS}
   }
   function expand() {
     var h0 = card.offsetHeight;
-    openMenu(false);
     card.style.transition = "none";
     card.style.height = h0 + "px";
     body.classList.remove("compose"); body.classList.add("chat");
@@ -884,11 +796,6 @@ ${POINT_MARKDOWN_JS}
     $("point").style.display = s.kind === "plain" ? "" : "none";
     if (s.kind === "plain") $("ctxPill").textContent = "Ask Helm";
     mic.style.display = s.dictationAvailable ? "" : "none";
-    var list = agents();
-    var known = list.some(function (a) { return a.id === agentId; });
-    if (!agentPicked || !known) { agentPicked = false; agentId = s.agentRoleId || (list[0] && list[0].id) || ""; }
-    renderAgent();
-    if (menuOpen()) buildMenu();
     if (s.insert && s.insert.id !== lastInsert) {
       lastInsert = s.insert.id;
       mic.classList.remove("live");
@@ -909,9 +816,8 @@ ${POINT_MARKDOWN_JS}
   function submit() {
     var text = input.value.trim();
     if (!text || sending) return;
-    sending = true; stick = true; refreshSend(); openMenu(false);
-    var a = currentAgent();
-    api.invoke("send", { text: text, agentRoleId: a ? a.id : undefined }).then(function (res) {
+    sending = true; stick = true; refreshSend();
+    api.invoke("send", { text: text }).then(function (res) {
       if (res && res.ok) { input.value = ""; autosize(); }
       else sending = false;
       refreshSend();
@@ -921,24 +827,12 @@ ${POINT_MARKDOWN_JS}
   $("form").addEventListener("submit", function (e) { e.preventDefault(); submit(); });
   input.addEventListener("input", function () { autosize(); refreshSend(); });
   input.addEventListener("keydown", function (e) {
-    if (menuOpen()) {
-      var n = agents().length;
-      if (e.key === "ArrowDown") { e.preventDefault(); menuIndex = (menuIndex + 1) % n; highlight(); return; }
-      if (e.key === "ArrowUp") { e.preventDefault(); menuIndex = (menuIndex - 1 + n) % n; highlight(); return; }
-      if (e.key === "Enter" && !e.isComposing) { e.preventDefault(); pick(menuIndex); return; }
-    }
     if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); submit(); }
   });
   document.addEventListener("keydown", function (e) {
     if (e.key !== "Escape") return;
     e.preventDefault();
-    if (menuOpen()) { openMenu(false); input.focus(); return; }
     api.invoke("close", {});
-  });
-  agentBtn.addEventListener("mousedown", function (e) { e.preventDefault(); });
-  agentBtn.addEventListener("click", function () { openMenu(!menuOpen()); input.focus(); });
-  document.addEventListener("mousedown", function (e) {
-    if (menuOpen() && !menu.contains(e.target) && !agentBtn.contains(e.target)) openMenu(false);
   });
   log.addEventListener("scroll", function () { stick = log.scrollHeight - log.scrollTop - log.clientHeight < 32; });
   log.addEventListener("click", function (e) {

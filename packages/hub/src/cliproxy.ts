@@ -118,15 +118,7 @@ function redactor(ctx: HubContext): (text: string) => string {
 async function probe(ctx: HubContext, path: string, headers: Record<string, string>): Promise<Response> {
   const signal = AbortSignal.timeout(CLIPROXY_PROBE_TIMEOUT_MS);
   const req = new Request(`${ctx.cliProxy.url}${path}`, { method: "GET", headers, signal, redirect: "manual" });
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error(`timed out after ${CLIPROXY_PROBE_TIMEOUT_MS}ms`)), CLIPROXY_PROBE_TIMEOUT_MS);
-  });
-  try {
-    return await Promise.race([ctx.fetch(req), timeout]);
-  } finally {
-    clearTimeout(timer);
-  }
+  return ctx.fetch(req);
 }
 
 const errText = (err: unknown): string => (err instanceof Error ? err.message : String(err));

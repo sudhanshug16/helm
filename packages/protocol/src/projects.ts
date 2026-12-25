@@ -49,18 +49,21 @@ export const ProjectUpdateInput = z
   .refine((v) => Object.keys(v).length > 1, { message: "update must change at least one field" });
 export type ProjectUpdateInput = z.input<typeof ProjectUpdateInput>;
 
-/** `"Client: ACME Corp!"` → `"client-acme-corp"` (falls back to `"project"`). */
-export function slugifyProjectName(name: string): string {
+/** Lowercase dash-separated slug of at most `max` characters, accents stripped; `fallback` when nothing is left. */
+export function slugify(name: string, max: number, fallback: string): string {
   const slug = name
     .normalize("NFKD")
     .replace(/[̀-ͯ]/g, "")
     .toLowerCase()
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "")
-    .slice(0, 48)
+    .slice(0, max)
     .replace(/-+$/, "");
-  return slug || "project";
+  return slug || fallback;
 }
+
+/** `"Client: ACME Corp!"` → `"client-acme-corp"` (falls back to `"project"`). */
+export const slugifyProjectName = (name: string): string => slugify(name, 48, "project");
 
 /** Deterministic default accent for a name (stable across pods). */
 export function defaultProjectColor(seed: string): ProjectColor {

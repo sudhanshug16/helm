@@ -59,34 +59,20 @@ export async function discoverAcpAgents(opts: DiscoverOptions): Promise<AcpAgent
     entries.map(async ([preset, spec]): Promise<AcpAgentInfo> => {
       const native = NATIVE_HARNESSES[preset];
       const nativeFound = native && findExecutable(native.command, env);
-      if (native && nativeFound) {
-        const version = opts.probeVersions === false ? undefined : await probeVersion(nativeFound.path, env);
-        return {
-          preset,
-          label: spec.label,
-          command: nativeFound.path,
-          args: [...native.args],
-          installed: true,
-          available: true,
-          source: nativeFound.source,
-          path: nativeFound.path,
-          ...(version ? { version } : {}),
-          note: native.note,
-        };
-      }
-      const found = findExecutable(spec.command, env);
+      const found = nativeFound ?? findExecutable(spec.command, env);
       if (found) {
         const version = opts.probeVersions === false ? undefined : await probeVersion(found.path, env);
         return {
           preset,
           label: spec.label,
           command: found.path,
-          args: spec.args,
+          args: native && nativeFound ? [...native.args] : spec.args,
           installed: true,
           available: true,
           source: found.source,
           path: found.path,
           ...(version ? { version } : {}),
+          ...(native && nativeFound ? { note: native.note } : {}),
         };
       }
       if (spec.npxPackage && npx) {

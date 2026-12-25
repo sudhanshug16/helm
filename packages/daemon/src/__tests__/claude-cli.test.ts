@@ -12,6 +12,7 @@ import {
 } from "../acp/claude-cli";
 import type { AcpTurnInput } from "../acp/runner";
 import { silentLogger } from "../util/log";
+import { until } from "./helpers";
 
 const work = mkdtempSync(join(tmpdir(), "helm-claude-cli-"));
 const BIN = join(work, "bin");
@@ -431,8 +432,7 @@ describe("ClaudeCliRunner", () => {
     const m1 = h.say("M1 do the long browser job");
     const input = h.turn();
     const p = h.runner.runTurn(input);
-    const start = Date.now();
-    while (!h.events.some((e) => e.type === "message.delta") && Date.now() - start < 10_000) await Bun.sleep(20);
+    await until(() => h.events.some((e) => e.type === "message.delta"), 10_000);
     // M2 arrives from the parent thread (same role) while run 1 is busy.
     const parent = h.foreignRun("thr_parent");
     const m2 = h.say("M2 STOP, owner changed their mind", "agent", "role_1", parent.id);
@@ -456,8 +456,7 @@ describe("ClaudeCliRunner", () => {
     const m1 = h.say("M1 please answer me");
     const input = h.turn();
     const p = h.runner.runTurn(input);
-    const start = Date.now();
-    while (!h.runner.sessionInfo("thr_1") && Date.now() - start < 10_000) await Bun.sleep(20);
+    await until(() => h.runner.sessionInfo("thr_1"), 10_000);
     expect(h.runner.cancel(input.run.id)).toBe(true);
     const res = await p;
     expect(res).toMatchObject({ stopReason: "cancelled", text: "", toolCalls: [] });
@@ -497,8 +496,7 @@ describe("ClaudeCliRunner", () => {
     h.say("long job");
     const input = h.turn();
     const p = h.runner.runTurn(input);
-    const start = Date.now();
-    while (!h.events.some((e) => e.type === "message.delta") && Date.now() - start < 10_000) await Bun.sleep(20);
+    await until(() => h.events.some((e) => e.type === "message.delta"), 10_000);
     const pid = h.runner.sessionInfo("thr_1")!.pid;
     expect(h.runner.cancel(input.run.id)).toBe(true);
     const res = await p;
@@ -516,8 +514,7 @@ describe("ClaudeCliRunner", () => {
     h.say("stubborn job");
     const input = h.turn();
     const p = h.runner.runTurn(input);
-    const start = Date.now();
-    while (!h.events.some((e) => e.type === "message.delta") && Date.now() - start < 10_000) await Bun.sleep(20);
+    await until(() => h.events.some((e) => e.type === "message.delta"), 10_000);
     expect(h.runner.cancel(input.run.id)).toBe(true);
     const res = await p;
     expect(res.stopReason).toBe("cancelled");

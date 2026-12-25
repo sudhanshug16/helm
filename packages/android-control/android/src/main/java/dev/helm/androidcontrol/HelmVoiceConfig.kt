@@ -54,12 +54,11 @@ internal object HelmVoiceConfig {
 
   fun isConfigured(context: Context): Boolean = read(context) != null
 
-  fun setMode(context: Context, mode: String): VoiceConfig? = synchronized(lock) {
-    require(mode == MODE_DICTATE || mode == MODE_AGENT) { "Voice mode must be dictate or agent" }
-    val current = readLocked(context) ?: return null
-    val next = current.copy(mode = mode)
-    if (next != current) write(context, next)
-    next
+  fun setMode(context: Context, mode: String) {
+    synchronized(lock) {
+      val current = readLocked(context) ?: return
+      if (current.mode != mode) write(context, current.copy(mode = mode))
+    }
   }
 
   /** Normalizes `https://pod.example`, `https://pod.example/` and `https://pod.example/api/rpc` to an origin. */

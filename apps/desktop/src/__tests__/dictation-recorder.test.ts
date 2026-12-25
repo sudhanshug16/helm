@@ -312,7 +312,6 @@ describe("dictation recorder PCM compaction + VAD pause-chunking", () => {
     feed(ctx.processor!, new Float32Array(16 * 800));
     expect(transcribes()).toHaveLength(1);
     await flush();
-    expect(rec.getDictationState().partialText).toBe("chunk 1.");
     feed(ctx.processor!, sine(1500, 0.3, 330));
     recorders.at(-1)!.emit("webm");
     await rec.stopDictation({ tailDrainMs: 0 });
@@ -412,7 +411,7 @@ describe("dictation recorder PCM compaction + VAD pause-chunking", () => {
     expect(ctx.processor!.onaudioprocess).toBeNull();
     release();
     await flush();
-    expect(rec.getDictationState()).toMatchObject({ phase: "idle", partialText: undefined });
+    expect(rec.getDictationState().phase).toBe("idle");
     expect(calls.some((c) => c.method === "dictation.finalize")).toBe(false);
   });
 });

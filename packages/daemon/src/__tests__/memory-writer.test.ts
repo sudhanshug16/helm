@@ -331,7 +331,6 @@ describe("debounce, cursor, events", () => {
       const [m] = h.core.matters.list().items;
       const ev = h.core.matters.require(m!.id).events[0]!;
       expect(ev).toMatchObject({ sourceKind: "event", sourceKey: r.event.id });
-      expect(h.core.matters.hasEvidence("event", r.event.id)).toBe(true);
 
       const hidden = h.core.createThread({ roleId: h.role.id, kind: "system_internal", title: "internal:memory_writer" });
       h.say(hidden.id, "Never deploy on Fridays");

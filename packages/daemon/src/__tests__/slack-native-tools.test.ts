@@ -7,8 +7,18 @@ import { SecretStore } from "../secrets";
 import { compactJson, htmlToMarkdown, parseSlackCanvasId, parseSlackTarget, toSlackMrkdwn, formatCompactMessage } from "../slack/compact";
 import { SlackSessionStore, SLACK_SESSION_SECRET } from "../slack/session";
 import { isSlackFileUrl, SlackWorkspaceClient } from "../slack/client";
-import { SLACK_READ_TOOLS, SLACK_WRITE_TOOLS } from "../slack/tools";
 import { cleanupDirs, OWNER_TOKEN, startDaemon, type TestDaemon } from "./helpers";
+
+/** Read tools: advertised as read-only. */
+const SLACK_READ_TOOLS = [
+  "slack_workspaces", "slack_channels", "slack_users", "slack_read", "slack_search", "slack_unreads",
+  "slack_file_download", "slack_drafts_list", "slack_scheduled_list", "slack_canvas_read",
+] as const;
+/** Side-effecting tools. */
+const SLACK_WRITE_TOOLS = [
+  "slack_send", "slack_edit", "slack_delete", "slack_react", "slack_draft_write", "slack_scheduled_cancel",
+  "slack_channel_manage", "slack_canvas_write",
+] as const;
 
 const XOXC = "xoxc-1111111111-2222222222-3333333333-abcdef0123456789";
 const XOXC2 = "xoxc-9999999999-8888888888-7777777777-fedcba9876543210";
@@ -327,6 +337,23 @@ describe("SlackWorkspaceClient", () => {
     expect(res).toMatchObject({ total: 1, messages: [{ channel: "#general", channelId: "C0ABC123", user: "alice", text: "deploy done" }] });
   });
 
+  test("listChannels follows the cursor and reports a failed page instead of listing channels the user has not joined", async () => {
+    let fail = false;
+    const { client: c, mock } = client({
+      ...USERS,
+      "users.conversations": (p) => {
+        if (!p.cursor) return { channels: [{ id: "C0ONE", name: "one" }], response_metadata: { next_cursor: "next" } };
+        return fail ? Response.json({ ok: false, error: "fatal_error" }) : { channels: [{ id: "C0TWO", name: "two" }] };
+      },
+      "conversations.list": () => ({ channels: [{ id: "C0OTHER", name: "not-joined" }] }),
+    });
+    expect((await c.listChannels()).channels.map((channel) => channel.id)).toEqual(["C0ONE", "C0TWO"]);
+    expect(mock.of("users.conversations").map((call) => call.params.cursor)).toEqual([undefined, "next"]);
+    fail = true;
+    await expect(c.listChannels({ includeArchived: true })).rejects.toThrow(/users\.conversations failed: fatal_error/);
+    expect(mock.of("conversations.list")).toHaveLength(0);
+  });
+
   test("listUnreads uses client.counts for browser sessions", async () => {
     const { client: c, mock } = client({
       ...USERS,
@@ -536,18 +563,16 @@ describe("Helm daemon: RPC, tools and /mcp", () => {
 
     // /mcp lists every Slack tool with the right readOnlyHint.
     const role = t.daemon.core.getRole(DEFAULT_MAIN_AGENT_ID)!;
-    for (const headers of [{}, { "x-helm-role": role.slug }] as Record<string, string>[]) {
-      const res = await fetch(`${t.url}/mcp`, {
-        method: "POST",
-        headers: { "content-type": "application/json", authorization: `Bearer ${OWNER_TOKEN}`, ...headers },
-        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
-      });
-      const { result } = await res.json() as { result: { tools: { name: string; annotations: { readOnlyHint: boolean } }[] } };
-      const byName = new Map(result.tools.map((x) => [x.name, x]));
-      for (const name of SLACK_READ_TOOLS) expect(byName.get(name)?.annotations.readOnlyHint).toBe(true);
-      for (const name of SLACK_WRITE_TOOLS) expect(byName.get(name)?.annotations.readOnlyHint).toBe(false);
-      expect(byName.has("slack_post_message")).toBe(true);
-    }
+    const res = await fetch(`${t.url}/mcp`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${OWNER_TOKEN}` },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+    });
+    const { result } = await res.json() as { result: { tools: { name: string; annotations: { readOnlyHint: boolean } }[] } };
+    const byName = new Map(result.tools.map((x) => [x.name, x]));
+    for (const name of SLACK_READ_TOOLS) expect(byName.get(name)?.annotations.readOnlyHint).toBe(true);
+    for (const name of SLACK_WRITE_TOOLS) expect(byName.get(name)?.annotations.readOnlyHint).toBe(false);
+    expect(byName.has("slack_post_message")).toBe(true);
 
     // Role globs do not hide tools: every agent sees the whole Slack surface.
     const orch = { ...role, allowedTools: ["helm.*", "slack.read_*"] };

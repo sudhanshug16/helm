@@ -346,13 +346,7 @@ func handleHit(id: Any, request: [String: Any]) {
     return
   }
   guard AXIsProcessTrusted() else {
-    var fields: [String: Any] = ["id": id, "ok": false, "code": "not_trusted", "error": "Accessibility permission is not granted."]
-    if let window {
-      var partial: [String: Any] = ["pid": Int(window.pid), "windowId": window.windowId]
-      if let name = window.ownerName { partial["appName"] = name }
-      fields["window"] = partial
-    }
-    emit(fields)
+    emit(["id": id, "ok": false, "code": "not_trusted", "error": "Accessibility permission is not granted."])
     return
   }
 
@@ -400,7 +394,6 @@ func handleHit(id: Any, request: [String: Any]) {
   if let title { fields["title"] = clip(title, maxFieldChars) }
   if let value { fields["value"] = clip(value, maxFieldChars) }
   if let description { fields["description"] = clip(description, maxFieldChars) }
-  if let subrole = stringAttr(element, "AXSubrole") { fields["subrole"] = subrole }
   if let frame = frameOf(element) {
     let bounds: [String: Double] = [
       "x": Double(frame.origin.x), "y": Double(frame.origin.y),

@@ -1,4 +1,4 @@
-import { HelmError } from "@helm/core";
+import { canonicalJson, HelmError, sha256Hex } from "@helm/core";
 import { parseStudioMeshRecord, putStudioMeshRecord, STUDIO_MESH_SETTING_PREFIX, type StudioMeshCore, studioHeadNewer, studioMeshKey } from "./mesh-sync";
 import {
   actionAvailability,
@@ -57,13 +57,12 @@ import {
   ulid,
   validateApp,
 } from "@helm/protocol";
-import { createHash } from "node:crypto";
 import type { z } from "zod";
 import { decodeMcpResult } from "../automations/runner";
 import type { McpCallOptions, McpCallResult, McpServerConfig, McpToolInfo } from "../tools/mcp-client";
 import { McpOAuthError } from "../tools/mcp-oauth";
 import { errorMessage, type Logger } from "../util/log";
-import { sameAnchor, type StudioAppRecord, StudioNotFoundError, StudioStaleError, StudioStore } from "./store";
+import { sameAnchor, type StudioAppRecord, StudioNotFoundError, StudioStaleError, StudioStore, summarize } from "./store";
 import { StudioAskJobs, type StudioAssistant, type StudioConnection } from "./ask";
 import { StudioLiveTracker } from "./live";
 import { ambiguous, bindingOnly, bindSample, designOnly, matchingResources, namedConnections, SAMPLE_CONNECTION } from "./connections";
@@ -105,17 +104,11 @@ export interface StudioServiceOptions {
   sites?: () => readonly string[];
   /** Trace identity attached to MCP `_meta.trace` (never credentials). */
   identity?: { userId(): string | undefined; deviceId(): string | undefined };
-  /** Wall-clock budget for one Live page load (default 30s). */
-  pageTimeoutMs?: number;
-  /** Timeout for the single action call (default 60s). */
-  actionTimeoutMs?: number;
-  /** Timeout per metadata call (default 15s). */
-  metadataTimeoutMs?: number;
   /**
-   * Replicated settings (`HelmCore`). When set, every local App change is
+   * Replicated settings (`HelmCore`). Every local App change is
    * mirrored to `studio.mesh.<appId>` and `reconcileFromMesh` imports peers' Apps.
    */
-  core?: StudioMeshCore;
+  core: StudioMeshCore;
 }
 
 export type StudioSaveParams = z.output<typeof StudioSaveInputSchema>;
@@ -129,6 +122,12 @@ const DESCRIBE_CONCURRENCY = 4;
 const MAX_TOOLS = 1_000;
 const MAX_RESOURCE_NAMES = 1_000;
 const MAX_ACTION_RESULT_BYTES = 64_000;
+/** Wall-clock budget for one Live page load. */
+const PAGE_TIMEOUT_MS = 30_000;
+/** Timeout for the single action call. */
+const ACTION_TIMEOUT_MS = 60_000;
+/** Timeout per metadata call. */
+const METADATA_TIMEOUT_MS = 15_000;
 const SEGMENT = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 
 type ToolAccess =
@@ -166,7 +165,7 @@ export class StudioService {
       dataDir: opts.dataDir,
       clock: opts.clock,
       logger: opts.logger,
-      onMutated: opts.core ? (appId, change) => this.publishToMesh(appId, change) : undefined,
+      onMutated: (appId, change) => this.publishToMesh(appId, change),
     });
     this.live = new StudioLiveTracker(opts.clock);
     this.jobs = new StudioAskJobs(this.store, opts.clock, this.buildAsk.bind(this), opts.logger, this.live);
@@ -223,21 +222,14 @@ export class StudioService {
     }
     const snapshot = this.store.revision(record.id, input.revision);
     if (!snapshot) throw new HelmError("not_found", `Revision ${input.revision} of ${record.id} is not stored.`);
-    const parsed = AppDocSchema.safeParse({ ...snapshot, id: record.id, revision: input.baseRevision + 1 });
-    if (!parsed.success) {
-      const issues: StudioIssue[] = parsed.error.issues.map((i) => ({ severity: "error", code: "schema", message: i.message, path: i.path.map(String).join(".") }));
-      return { ok: false, reason: "invalid", message: issues[0]?.message ?? "Invalid document.", issues };
-    }
-    const validation = validateApp(parsed.data, this.validateContext(parsed.data, "draft"));
-    if (!validation.saveable) {
-      const issues = validation.issues.filter((i) => i.severity === "error");
-      return { ok: false, reason: "invalid", message: issues[0]?.message ?? "Invalid document.", issues };
-    }
-    return this.commit(record, input.baseRevision, parsed.data, { kind: "restore", restoredFrom: input.revision, summary: `Restored revision ${input.revision}` }, validation.issues);
+    const base = { ...snapshot, revision: input.baseRevision };
+    const result = applyStudioEdit(base, { baseRevision: input.baseRevision, ops: [] }, this.validateContext(base, "draft"));
+    if (!result.ok) return { ok: false, reason: "invalid", message: result.message, issues: result.reason === "invalid" ? result.issues : [] };
+    return this.commit(record, input.baseRevision, result.doc, { kind: "restore", restoredFrom: input.revision, summary: `Restored revision ${input.revision}` }, result.validation.issues);
   }
 
-  history(appId: string, limit = 50): StudioHistoryEntry[] {
-    return this.record(appId).history.slice(0, Math.max(1, limit));
+  history(appId: string, limit: number): StudioHistoryEntry[] {
+    return this.record(appId).history.slice(0, limit);
   }
 
   delete(appId: string): boolean {
@@ -251,7 +243,6 @@ export class StudioService {
 
   private publishToMesh(appId: AppId, change: "upsert" | "delete"): void {
     const core = this.opts.core;
-    if (!core) return;
     if (change === "delete") {
       putStudioMeshRecord(core, { kind: "deleted", appId, updatedAt: this.opts.clock().toISOString() });
       return;
@@ -268,7 +259,6 @@ export class StudioService {
   reconcileFromMesh(): { pushed: number; imported: number; deleted: number } {
     const core = this.opts.core;
     const out = { pushed: 0, imported: 0, deleted: 0 };
-    if (!core) return out;
     const entries = core.settings.list(STUDIO_MESH_SETTING_PREFIX);
     const pushed = new Set<string>();
     for (const local of this.store.list()) {
@@ -581,7 +571,7 @@ export class StudioService {
       const call = async (args: Record<string, unknown>) => {
         const result = await this.opts.mcp.callTool(connection, STUDIO_METADATA_TOOL, args, {
           meta: { trace: { studio: "metadata" } },
-          timeoutMs: this.opts.metadataTimeoutMs ?? 15_000,
+          timeoutMs: METADATA_TIMEOUT_MS,
           ...(signal ? { signal } : {}),
         });
         const value = decodeMcpResult(result);
@@ -686,7 +676,7 @@ export class StudioService {
     await Promise.all(connections.map(async (c) => access.set(c, await this.viewerTools(c))));
 
     const runId = ulid();
-    const deadline = Date.now() + (this.opts.pageTimeoutMs ?? 30_000);
+    const deadline = Date.now() + PAGE_TIMEOUT_MS;
     let calls = 0;
     const results: Partial<Record<QueryId, StudioQueryResult>> = {};
     const runQuery = async (queryId: QueryId): Promise<StudioQueryResult> => {
@@ -721,7 +711,6 @@ export class StudioService {
       }
       const remainingMs = deadline - Date.now();
       if (remainingMs <= 0) return { status: "error", message: "The page took too long to load." };
-      if (calls >= plan.calls) return { status: "error", message: "The page call budget is used up." };
       // `remainingCalls` counts this call: the last planned call sends 1, never 0.
       const remainingCalls = plan.calls - calls;
       calls++;
@@ -922,8 +911,8 @@ export class StudioService {
     let result: McpCallResult;
     try {
       result = await this.opts.mcp.callTool(planned.call.connection, planned.call.tool, planned.call.args, {
-        meta: this.callMeta(trace, { maxRows: planned.count, timeoutMs: this.opts.actionTimeoutMs ?? 60_000, remainingCalls: plannedCalls - sent }),
-        timeoutMs: this.opts.actionTimeoutMs ?? 60_000,
+        meta: this.callMeta(trace, { maxRows: planned.count, timeoutMs: ACTION_TIMEOUT_MS, remainingCalls: plannedCalls - sent }),
+        timeoutMs: ACTION_TIMEOUT_MS,
         ...(signal ? { signal } : {}),
       });
     } catch (e) {
@@ -985,12 +974,7 @@ export class StudioService {
       const cached = this.store.getMetadata(c)?.metadata;
       return cached ? [cached] : [];
     });
-    let sites: readonly string[] | undefined;
-    try {
-      sites = this.opts.sites?.();
-    } catch {
-      sites = undefined;
-    }
+    const sites = this.opts.sites?.();
     return { apps, metadata, ...(sites ? { sites } : {}) };
   }
 
@@ -1029,20 +1013,6 @@ export class StudioService {
 // -----------------------------------------------------------------------------
 // Pure helpers
 // -----------------------------------------------------------------------------
-
-function summarize(record: StudioAppRecord): StudioAppSummary {
-  return {
-    id: record.id,
-    name: record.draft.name,
-    ...(record.draft.description ? { description: record.draft.description } : {}),
-    draftRevision: record.draft.revision,
-    publishedRevision: record.published?.revision ?? null,
-    createdAt: record.createdAt,
-    updatedAt: record.updatedAt,
-    publishedAt: record.publishedAt,
-    hasUnpublishedChanges: record.published?.revision !== record.draft.revision,
-  };
-}
 
 const unique = <T>(values: Iterable<T>): T[] => [...new Set(values)];
 
@@ -1194,14 +1164,6 @@ function actionArgumentIssues(doc: AppDoc, rawTools: ReadonlyMap<string, McpTool
   return issues;
 }
 
-function canonicalJson(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
-  if (value && typeof value === "object") {
-    return `{${Object.keys(value as Record<string, unknown>).sort().map((k) => `${JSON.stringify(k)}:${canonicalJson((value as Record<string, unknown>)[k])}`).join(",")}}`;
-  }
-  return JSON.stringify(value) ?? "null";
-}
-
 /** Safe tool metadata: name, input schema hash, array limits, advisory read-only hint. Never descriptions. */
 export function toolMeta(tool: McpToolInfo): StudioToolMeta {
   const schema = tool.inputSchema && typeof tool.inputSchema === "object" ? tool.inputSchema : {};
@@ -1216,7 +1178,7 @@ export function toolMeta(tool: McpToolInfo): StudioToolMeta {
   const readOnly = tool.annotations?.readOnlyHint;
   return {
     name: tool.name,
-    inputSchemaHash: createHash("sha256").update(canonicalJson(schema)).digest("hex").slice(0, 32),
+    inputSchemaHash: sha256Hex(canonicalJson(schema)).slice(0, 32),
     ...(Object.keys(arrayMaxItems).length ? { arrayMaxItems } : {}),
     ...(typeof readOnly === "boolean" ? { readOnlyHint: readOnly } : {}),
   };

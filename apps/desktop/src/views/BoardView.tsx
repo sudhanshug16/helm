@@ -19,8 +19,6 @@ type Collection = "active" | HistoryStatus;
 /** Shipped and Archived only grow, so they render this many rows at a time. */
 const HISTORY_PAGE = 100;
 
-const waitingCounts = ({ secrets }: Waiting) => ({ waitingSecrets: secrets });
-
 /**
  * Active tasks in the current project lens waiting on a secret request,
  * as a sorted space-joined id string (a primitive, so unrelated store updates don't re-render).
@@ -58,21 +56,21 @@ function useTaskMeta(task: Task) {
     running: runningTaskIds(state.runs).has(task.id),
     unread: unreadTaskIds(state.threads).has(task.id),
     // Primitives (not arrays) so unrelated store updates keep this selector shallow-equal.
-    ...waitingCounts(taskWaiting(state, task)),
+    waitingSecrets: taskWaiting(state, task).secrets,
     t3Phase: t3PhaseByTask(state).get(task.id),
   })));
 }
 
-function TaskChips({ task, allProjects, t3Phase, compact }: { task: Task; allProjects: boolean; t3Phase?: T3WatchPhase; compact?: boolean }) {
+function TaskChips({ task, allProjects, t3Phase }: { task: Task; allProjects: boolean; t3Phase?: T3WatchPhase }) {
   const pr = task.pr;
   const chips = [
     allProjects && task.projectId && <ProjectBadge key="project" projectId={task.projectId} />,
     (t3Phase === "completed" || t3Phase === "cancelled" || t3Phase === "timed_out") &&
       <span key="t3" data-task-t3-chip={t3Phase} title={t3Phase === "completed" ? "Linked T3 Code thread is done" : t3Phase === "cancelled" ? "Linked T3 Code thread stopped" : "Helm stopped watching the T3 Code thread"}>
         <Pill tone="quiet"><Terminal size={10} />T3</Pill></span>,
-    pr && <PRPills key="pr" pr={pr} compact={compact} />,
+    pr && <PRPills key="pr" pr={pr} compact />,
     task.dueAt && <Pill key="sla" tone="warn"><Timer size={11} />SLA {new Date(task.dueAt).toLocaleDateString(undefined, { month: "short", day: "numeric" })}</Pill>,
-    ...(!pr ? task.labels.slice(0, compact ? 1 : 2).map((label) => <Pill key={label}>{label}</Pill>) : []),
+    ...(!pr ? task.labels.slice(0, 1).map((label) => <Pill key={label}>{label}</Pill>) : []),
   ].filter(Boolean);
   return chips.length ? <>{chips}</> : null;
 }
@@ -102,7 +100,7 @@ const TaskCard = memo(function TaskCard({ task, updated, onOpen }: TaskItemProps
     </span>
     <span className="line-clamp-2 text-[13px] leading-[18px] font-medium text-fg">{task.title}</span>
     {blocked && <span className="flex"><WaitingPill waiting={waiting} /></span>}
-    <span className="flex flex-wrap items-center gap-1 empty:hidden"><TaskChips task={task} allProjects={allProjects} t3Phase={t3Phase} compact /></span>
+    <span className="flex flex-wrap items-center gap-1 empty:hidden"><TaskChips task={task} allProjects={allProjects} t3Phase={t3Phase} /></span>
     <span className="flex items-center gap-1.5 text-2xs text-fg-3">
       {role ? <><RoleAvatar slug={role.slug} size="sm" /><span className="truncate">Helm</span></> : <span className="truncate">Unassigned</span>}
       <span className="ml-auto shrink-0 tnum">{updated}</span>
@@ -126,7 +124,7 @@ const TaskRow = memo(function TaskRow({ task, updated, onOpen }: TaskItemProps) 
     <T3StatusBadge phase={t3Phase} />
     {/* Always visible — never folded into the lg-only chip cluster. */}
     <WaitingPill waiting={waiting} />
-    <span className="hidden shrink-0 items-center gap-1 lg:flex"><TaskChips task={task} allProjects={allProjects} t3Phase={t3Phase} compact /></span>
+    <span className="hidden shrink-0 items-center gap-1 lg:flex"><TaskChips task={task} allProjects={allProjects} t3Phase={t3Phase} /></span>
     {role && <span title="Helm"><RoleAvatar slug={role.slug} size="sm" /></span>}
     <span className="w-14 shrink-0 text-right text-2xs text-fg-3 tnum">{updated}</span>
   </button>;

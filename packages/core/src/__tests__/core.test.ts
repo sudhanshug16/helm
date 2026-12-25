@@ -92,7 +92,7 @@ test("preassigned message IDs persist and stream once in both thread stores", ()
       expect(() => core.replyToThread(thread.id, input)).toThrow("already exists");
       expect(core.getThread(thread.id)?.unreadCount).toBe(1);
       expect(events.filter((event) => event.type === "message.created" && event.message.id === input.id)).toHaveLength(1);
-      // Messages are no longer auto-recorded as raw episodes (the Memory Writer distills Matters instead).
+      // Chat messages are not raw episodes; the Memory Writer distills Matters.
       expect(core.memory.getTimeline({ threadId: thread.id })).toHaveLength(0);
     }
   } finally {
@@ -101,7 +101,7 @@ test("preassigned message IDs persist and stream once in both thread stores", ()
 });
 
 describe("tasks", () => {
-  test("T-N keys, default active list with counts for all 7 statuses, lazy shipped/archived", () => {
+  test("T-N keys, default active list with counts for all statuses, lazy shipped/archived", () => {
     const core = new HelmCore();
     const t1 = core.createTask({ title: "First" });
     const t2 = core.createTask({ title: "Second", status: "working", priority: "high" });
@@ -175,7 +175,7 @@ describe("tasks", () => {
     expect(core.searchTasks("stripe webhook").map((x) => x.key)).toEqual(["T-1"]);
     expect(core.searchTasks("T-1")[0]?.id).toBe(t.id);
     expect(core.listTasks({ query: "checkout" }).items).toHaveLength(0); // archived isn't in the default list
-    // Messages are not recorded as raw memory episodes any more.
+    // Chat messages are not raw episodes; the Memory Writer distills Matters.
     expect(core.memory.getTimeline({ taskId: t.id })).toHaveLength(0);
     core.close();
   });
@@ -260,23 +260,13 @@ describe("threads & side chats", () => {
     core.close();
   });
 
-  test("threads.send queues a run of the thread's role", () => {
-    const core = new HelmCore({ seedDefaults: true });
-    const support = roleId(core, "helm");
-    const thread = core.createThread({ roleId: support, title: "Help" });
-    const { message, runId } = core.sendToThread(thread.id, { content: "Can you check ticket 9?", authorType: "owner", authorId: "owner" });
-    expect(message.threadId).toBe(thread.id);
-    expect(core.runs.get(runId as string)?.status).toBe("queued");
-    expect(core.sendToThread(thread.id, { content: "fyi", authorType: "owner", authorId: "owner", wake: false }).runId).toBeUndefined();
-    core.close();
-  });
-
   test("threads.send while a run is active: owner messages steer by default, followup / others queue behind", () => {
     const core = new HelmCore({ seedDefaults: true });
     const helm = roleId(core, "helm");
     const thread = core.createThread({ roleId: helm, title: "Steer" });
     const owner = { authorType: "owner" as const, authorId: "owner" };
     const first = core.sendToThread(thread.id, { ...owner, content: "start" });
+    expect(core.runs.get(first.runId!)?.status).toBe("queued");
     core.updateRunStatus(first.runId!, "running");
     const seen: { messageId: string; active: string[] }[] = [];
     core.setSteerHandler(({ message, activeRuns }) => {
@@ -333,7 +323,7 @@ describe("threads & side chats", () => {
 
 describe("agent runs", () => {
   test("token accounting, status lifecycle, active runs, stats by role & model", () => {
-    const core = new HelmCore({ seedDefaults: true, modelPricing: { "claude-opus-5-5": { inputPerMTok: 10, outputPerMTok: 50 } } });
+    const core = new HelmCore({ seedDefaults: true });
     const builder = roleId(core, "helm");
     const support = roleId(core, "helm");
     const task = core.createTask({ title: "Run me" });
@@ -341,8 +331,8 @@ describe("agent runs", () => {
 
     const r1 = core.startRun({ agentId: builder, threadId: thread.id, taskId: task.id, status: "running" });
     expect(r1.startedAt).toBeDefined();
-    core.updateRunTokens(r1.id, { inputTokens: 1_000_000, outputTokens: 100_000 });
-    core.updateRunTokens(r1.id, { inputTokens: 500_000, cachedTokens: 200_000 });
+    core.updateRunTokens(r1.id, { inputTokens: 1_000_000, outputTokens: 100_000, costUsd: 15 });
+    core.updateRunTokens(r1.id, { inputTokens: 500_000, cachedTokens: 200_000, costUsd: 7 });
     const r2 = core.startRun({ agentId: support, threadId: thread.id, model: "other-model" });
     core.updateRunTokens(r2.id, { inputTokens: 10, costUsd: 0.25 });
     expect(core.listActiveRuns().map((r) => r.id).sort()).toEqual([r1.id, r2.id].sort());
@@ -350,7 +340,7 @@ describe("agent runs", () => {
     const done = core.updateRunStatus(r1.id, "completed", { summary: "shipped the fix" });
     expect(AgentRun.safeParse(done).success).toBe(true);
     expect(done.inputTokens).toBe(1_500_000);
-    expect(done.estimatedCostUsd).toBeCloseTo(10 + 5 + 5 + 2, 6); // 1M in + 100k out + 500k in + 200k cached(at input price)
+    expect(done.estimatedCostUsd).toBeCloseTo(22, 6);
     expect(() => core.updateRunStatus(r1.id, "running")).toThrow(/already completed/);
     core.cancelRun(r2.id);
     expect(core.listActiveRuns()).toHaveLength(0);

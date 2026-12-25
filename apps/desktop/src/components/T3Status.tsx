@@ -32,8 +32,8 @@ export function t3WatchTitle(watch: T3CodeWatch): string {
  * Compact T3 Code status chip (`● T3 running`, `T3 needs input`, `T3 done`…). A button that opens the
  * T3 thread when it has a link; plain text otherwise. `label` overrides the default short label.
  */
-export function T3StatusPill({ watch, label, attrs, className }: {
-  watch: T3CodeWatch; label?: string; attrs?: Record<string, string | undefined>; className?: string;
+export function T3StatusPill({ watch, label, attrs }: {
+  watch: T3CodeWatch; label?: string; attrs?: Record<string, string | undefined>;
 }) {
   const phase = t3WatchPhase(watch);
   const tone = t3WatchTone(phase);
@@ -44,7 +44,7 @@ export function T3StatusPill({ watch, label, attrs, className }: {
     <span className="truncate">{label ?? t3WatchShortLabel(watch)}</span>
     {watch.link && <ExternalLink size={10} aria-hidden className="shrink-0 opacity-60" />}
   </>;
-  const classes = cx("inline-flex h-5 min-w-0 shrink-0 items-center gap-1 rounded-full px-2 text-2xs font-medium whitespace-nowrap", pillTone[tone], className);
+  const classes = cx("inline-flex h-5 min-w-0 shrink-0 items-center gap-1 rounded-full px-2 text-2xs font-medium whitespace-nowrap", pillTone[tone]);
   return watch.link
     ? <button type="button" {...attrs} title={t3WatchTitle(watch)} className={cx(classes, "transition-opacity hover:opacity-80")}
       onClick={(event) => { event.stopPropagation(); openT3Link(watch.link!); }}>{body}</button>

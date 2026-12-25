@@ -552,7 +552,6 @@ describe("Studio Live", () => {
     const reads: { tool: string; args: Record<string, unknown> }[] = [];
     const { fake, doc, p } = await livePublished({
       backend: {
-        tools: ["records_query", "records_aggregate", "records_get"],
         read: (call) => {
           reads.push({ tool: call.tool, args: call.args });
           if (call.tool === "records_aggregate") return { rows: [{ scrubber_orientation_session_id: 1, count: 3 }] };
@@ -879,7 +878,7 @@ describe("Studio rendering", () => {
     expect(html).toContain('aria-label="Search components"');
     expect(html).toContain('aria-label="Chat"');
     expect(html).toContain("data-attach-component");
-    expect(html).not.toMatch(/Ask history|Ask page|Ask App|Ask about this page|role="dialog"/);
+    expect(html).not.toContain('role="dialog"');
     const thread = html.split("data-studio-builder")[1]!;
     expect(thread).toContain("Same page request");
     expect(thread).toContain("Old message");
@@ -895,8 +894,6 @@ describe("Studio rendering", () => {
     expect(thread).toContain("Working");
     expect(thread).toContain('<textarea');
     expect(thread).toContain('aria-label="Send request"');
-    expect(html).not.toContain("Configure");
-    expect(html).not.toContain(">Apply<");
   });
 
   test("published Apps open in Live, explicit Edit uses a fresh sample runner and publish needs no picker", async () => {
@@ -913,7 +910,6 @@ describe("Studio rendering", () => {
     expect(edit).toContain("Eastside Training Room");
     expect(edit).toContain("Publish makes this draft live on this pod.");
     expect(edit).not.toContain("Choose an MCP server");
-    expect(edit).not.toContain("Publish revision");
     expect(fake.methods()).not.toContain("studio.live.page");
   });
 

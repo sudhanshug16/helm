@@ -203,7 +203,6 @@ export class AcpRunner {
 
   start(): void {
     this.codex.start();
-    this.claude.start();
     this.unsubscribe = this.opts.core.subscribe((e) => {
       if (e.type === "thread.updated" && e.thread.status === "archived") {
         if (this.busy(e.thread.id)) this.closeAfter.add(e.thread.id);
@@ -227,7 +226,7 @@ export class AcpRunner {
   }
 
   busy(threadId: string): boolean {
-    return this.threadLocks.has(threadId) || this.codex.busy(threadId) || this.claude.busy(threadId);
+    return this.threadLocks.has(threadId);
   }
 
   /**
@@ -344,8 +343,7 @@ export class AcpRunner {
 
   /**
    * Route a turn (already serialized by this runner's thread lock) to its
-   * backend. The native runners take their own per-thread lock too; it is
-   * always uncontended here.
+   * backend. The native runners have no lock of their own.
    * A thread whose role switched backends drops its stale sessions elsewhere,
    * so switching back starts fresh instead of resuming a gapped history.
    */
@@ -766,21 +764,8 @@ export class AcpRunner {
     publishToolCall(this.opts.hub, { threadId: turn.thread.id, runId: turn.runId, messageId: turn.messageId }, turn.toolCalls.get(id));
   }
 
-  /** Live run telemetry via the run summary (`run.updated`), throttled. */
   private telemetry(turn: Turn, summary: string, important = false): void {
-    const { core } = this.opts;
-    const now = Date.now();
-    if (!important && now - turn.lastSummaryAt < 500) return;
-    const run = core.runs.get(turn.runId);
-    if (!run || run.status !== "running") return;
-    const text = summary.slice(0, 280);
-    if (run.summary === text) return; // unchanged: no op_log row, no run.updated
-    turn.lastSummaryAt = now;
-    try {
-      core.updateRunStatus(turn.runId, "running", { summary: text });
-    } catch {
-      // run finished concurrently
-    }
+    updateRunSummary(this.opts.core, turn, summary, important);
   }
 
   private async onAgentRequest(conn: Conn, method: string, params: unknown): Promise<unknown> {
@@ -859,6 +844,22 @@ export class AcpRunner {
 
 /* -------------------------------------------------------------------------- */
 
+/** Live run telemetry via the run summary (`run.updated`), throttled. Shared by every harness runner. */
+export function updateRunSummary(core: HelmCore, turn: { runId: string; lastSummaryAt: number }, summary: string, important: boolean): void {
+  const now = Date.now();
+  if (!important && now - turn.lastSummaryAt < 500) return;
+  const run = core.runs.get(turn.runId);
+  if (!run || run.status !== "running") return;
+  const text = summary.slice(0, 280);
+  if (run.summary === text) return; // unchanged: no op_log row, no run.updated
+  turn.lastSummaryAt = now;
+  try {
+    core.updateRunStatus(turn.runId, "running", { summary: text });
+  } catch {
+    // run finished concurrently
+  }
+}
+
 function mapToolStatus(s: string): ToolCallStatus {
   if (s === "completed") return "succeeded";
   if (s === "failed") return "failed";
@@ -866,7 +867,8 @@ function mapToolStatus(s: string): ToolCallStatus {
   return "pending";
 }
 
-function preview(v: unknown): unknown {
+/** A tool input / output small enough to store with the run: long text and large objects are truncated. */
+export function preview(v: unknown): unknown {
   if (v === undefined || v === null || typeof v !== "object") {
     return typeof v === "string" && v.length > MAX_PREVIEW ? `${v.slice(0, MAX_PREVIEW)}…` : v;
   }

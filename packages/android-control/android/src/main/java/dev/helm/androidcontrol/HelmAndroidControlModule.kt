@@ -76,8 +76,8 @@ class HelmAndroidControlModule : Module() {
         ?: DeviceEvents.failed("Notification Listener is disconnected")
     }.runOnQueue(Queues.MAIN)
 
-    AsyncFunction("sendSms") { address: String, body: String, subscriptionId: Int?, promise: Promise ->
-      HelmSmsManager.send(context.applicationContext, address, body, subscriptionId, promise)
+    AsyncFunction("sendSms") { address: String, body: String, promise: Promise ->
+      HelmSmsManager.send(context.applicationContext, address, body, promise)
     }.runOnQueue(Queues.MAIN)
 
     AsyncFunction("launchIntent") { action: String, uri: String?, packageName: String?, extras: Map<String, Any> ->
@@ -88,8 +88,8 @@ class HelmAndroidControlModule : Module() {
       if (BuildConfig.SIDELOAD) HelmAccessibilityService.instance?.snapshot() else null
     }.runOnQueue(Queues.MAIN)
 
-    AsyncFunction("performAccessibilityAction") { ref: String, action: String, text: String? ->
-      if (BuildConfig.SIDELOAD) HelmAccessibilityService.instance?.perform(ref, action, text)
+    AsyncFunction("performAccessibilityAction") { ref: String ->
+      if (BuildConfig.SIDELOAD) HelmAccessibilityService.instance?.perform(ref)
         ?: DeviceEvents.failed("Accessibility Service is disabled")
       else DeviceEvents.failed("Accessibility requires Helm's sideload build")
     }.runOnQueue(Queues.MAIN)

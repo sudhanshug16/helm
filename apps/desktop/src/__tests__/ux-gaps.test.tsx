@@ -257,11 +257,9 @@ describe("selector stability (useShallow regressions)", () => {
 
   test("run bar selectors are stable across unrelated updates", () => {
     const threadId = newId("thread");
-    const taskId = newId("task");
     const live = run({ threadId, status: "running", summary: "⚙ github.create_pr" });
     let state: HelmState = { ...useHelmStore.getInitialState(), runs: [live, run({ status: "completed", threadId })] };
     expect(selectLiveRun(threadId)(state)?.summary).toBe("⚙ github.create_pr");
-    expect(selectLiveRun(undefined, taskId)(state)).toBeUndefined();
     const before = selectLiveRun(threadId)(state);
     state = receive(state, { type: "mesh.sync.progress", progress: progress() });
     expect(selectLiveRun(threadId)(state)).toBe(before);
@@ -275,7 +273,7 @@ describe("selector stability (useShallow regressions)", () => {
       "components/ConnectorForm.tsx", "views/AgentsView.tsx", "views/QuietTimeSettings.tsx", "views/SettingsView.tsx", "views/SettingsGeneral.tsx", "views/SystemIntegrations.tsx", "components/CommandPalette.tsx",
       "views/HabitsSettings.tsx", "components/SecretRequestCard.tsx", "components/DiagnosticsPanel.tsx", "components/T3CodeIntegrationPanel.tsx",
       "views/BoardView.tsx", "components/AppShell.tsx", "components/WaitingPill.tsx",
-      "views/BrowserView.tsx", "components/BrowserCanvas.tsx", "components/AgentDrawer.tsx", "components/WebAppModal.tsx", "components/SidebarNav.tsx",
+      "views/BrowserView.tsx", "components/BrowserCanvas.tsx", "components/WebAppModal.tsx", "components/SidebarNav.tsx",
       "components/ConnectPodScreen.tsx", "views/MemoryView.tsx", "views/SystemUpdates.tsx", "components/AddPodModal.tsx",
       "components/ProjectPicker.tsx", "components/ModelPicker.tsx", "components/AgentForm.tsx",
     ];

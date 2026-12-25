@@ -59,8 +59,7 @@ export const MAIN_AGENT_ALLOWED_TOOLS: readonly string[] = ["helm.*", "memory.*"
 
 /**
  * The one canonical Helm agent a fresh pod starts with (seeded under `DEFAULT_MAIN_AGENT_ID`).
- * Standard policy: reads and low-risk writes flow, anything consequential goes to the Decision
- * Inbox. ACP models also get the harness tool kinds and their approval rules.
+ * ACP models also get the harness tool kinds.
  */
 export function helmAgentTemplate(modelConfig: ModelConfig = DEFAULT_FLAGSHIP_MODEL): AgentRoleTemplate {
   const acp = modelConfig.provider === "acp";

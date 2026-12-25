@@ -88,9 +88,6 @@ export function matchRoutingRule(
     .find((r) => globMatch(r.matchPattern, subject));
 }
 
-/** @deprecated Use `matchRoutingRule`. */
-export const routeEvent = matchRoutingRule;
-
 export const ConnectorKind = z.enum(["slack", "github", "webhook", "cron", "android", "board", "internal"]);
 export type ConnectorKind = z.infer<typeof ConnectorKind>;
 
