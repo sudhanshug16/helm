@@ -380,6 +380,27 @@ describe("events & connectors", () => {
   });
 });
 
+describe("recent transcript", () => {
+  test("is the tail of the full transcript for chats and task threads, including same-instant messages", () => {
+    const t = testClock();
+    const core = new HelmCore({ clock: t.clock, seedDefaults: true });
+    const thread = core.createThread({ title: "Long chat" });
+    const task = core.createTask({ title: "Long task" });
+    for (let i = 0; i < 12; i++) {
+      core.replyToThread(thread.id, { content: `m${i}`, authorType: "owner", authorId: "owner" });
+      core.postTaskMessage(task.id, { content: `t${i}`, authorType: "owner", authorId: "owner" });
+      if (i % 3 === 0) t.advance(1_000); // most messages share a timestamp, so ordering falls back to the id
+    }
+    const taskThread = core.createThread({ kind: "task_thread", taskId: task.id }).id;
+    for (const id of [thread.id, taskThread]) {
+      const all = core.threads.transcript(id);
+      expect(all.length).toBeGreaterThanOrEqual(12);
+      for (const limit of [1, 5, all.length, 200]) expect(core.threads.recentTranscript(id, limit)).toEqual(all.slice(-limit));
+    }
+    core.close();
+  });
+});
+
 describe("pods & leases", () => {
   test("fenced anchor lease fails over after expiry; stale holder is fenced out", () => {
     const t = testClock("2026-12-07T12:00:00.000Z");
