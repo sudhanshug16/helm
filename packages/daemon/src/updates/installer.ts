@@ -6,6 +6,7 @@ import { basename, dirname, join } from "node:path";
 import { finished } from "node:stream/promises";
 import { promisify } from "node:util";
 import type { UpdatePhase } from "@helm/protocol";
+import { withUpdateLock } from "@helm/protocol/update-lock-node";
 import { desktopAssets, platformKey, type Release, type ReleaseAsset, type ReleaseClient } from "./release-client";
 import { compareSemver, isNewerVersion } from "./semver";
 import { parseSemver } from "@helm/protocol";
@@ -44,7 +45,7 @@ export function bundledMacAppPath(execPath: string, os: string = process.platfor
   return /^(.+?\.app)\/Contents\//i.exec(execPath)?.[1];
 }
 const exec = promisify(execFile);
-const run: Run = async (command, args) => (await exec(command, args, { timeout: 30_000 })).stdout.trim();
+const run: Run = async (command, args) => (await exec(command, args, { timeout: 30_000, maxBuffer: 64 * 1024 * 1024 })).stdout.trim();
 const detached: Detached = (command, args, options) => new Promise((resolve, reject) => {
   const child = spawn(command, args, { ...options, detached: true, stdio: "ignore" });
   child.once("error", reject);
@@ -203,7 +204,7 @@ export class UpdateInstaller {
     await this.run("/usr/bin/hdiutil", ["attach", "-nobrowse", "-readonly", "-mountpoint", mount, download]);
     let pids: number[] = [];
     try {
-      await withDesktopLock(target, async (lock) => {
+      await withUpdateLock(target, { platform: this.os, run: this.run }, async (lock) => {
         const installed = await this.desktop();
         if (installed?.version && !isNewerVersion(release.version, installed.version)) return;
         const app = join(lock, "Helm.app");
@@ -235,7 +236,7 @@ export class UpdateInstaller {
 
   private async installAppImage(release: Release, target: string, download: string): Promise<void> {
     let pids: number[] = [];
-    await withDesktopLock(target, async (lock) => {
+    await withUpdateLock(target, { platform: this.os, run: this.run }, async (lock) => {
       const installed = await this.desktop();
       if (installed?.version && !isNewerVersion(release.version, installed.version)) return;
       const staged = join(lock, "Helm.AppImage");
@@ -329,19 +330,6 @@ async function extractBinary(archive: string, member: string, path: string): Pro
 
 function readOptional(path: string): string | undefined {
   try { return readFileSync(path, "utf8").trim() || undefined; } catch { return undefined; }
-}
-
-async function withDesktopLock(path: string, action: (lock: string) => Promise<void>): Promise<void> {
-  const lock = join(dirname(path), `.${basename(path)}.helm-update`);
-  for (let attempt = 0;; attempt++) {
-    try { await mkdir(lock, { mode: 0o700 }); break; }
-    catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST" || attempt >= 50) throw error;
-      await delay(100);
-    }
-  }
-  try { await action(lock); }
-  finally { await rm(lock, { recursive: true, force: true }); }
 }
 
 function appImageProcesses(target: string): number[] {
