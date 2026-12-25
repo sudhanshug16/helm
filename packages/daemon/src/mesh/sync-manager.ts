@@ -57,6 +57,10 @@ interface SyncRun {
   progress: PeerSyncProgress;
   /** Published to the stream: owner-initiated, or a background run that found work. */
   visible: boolean;
+  /** Owner-initiated: always pull and push, whatever the heartbeat cursors say. */
+  full: boolean;
+  /** The heartbeat showed the peer has nothing new, so this run did not pull. */
+  pullSkipped?: boolean;
   lastEmitAt: number;
   startedMs: number;
 }
@@ -78,6 +82,19 @@ export const DEFAULT_SYNC_TUNING: SyncTuning = { pullChunk: 500, pushChunk: 500,
 /** Let timers, sockets and RPCs run between chunks of a large backfill. */
 const yieldToLoop = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
 const iso = (ms: number) => new Date(ms).toISOString();
+
+/**
+ * Whether the holder of `ours` has ops the holder of `theirs` lacks, for any
+ * origin pod. A pod missing from `theirs` counts as never seen.
+ */
+const isAhead = (ours: SyncCursor, theirs: SyncCursor): boolean =>
+  Object.entries(ours).some(([pod, seq]) => seq > (theirs[pod] ?? 0));
+
+/** A heartbeat cursor we can compare. Older pods omit it, which parses as `{}`. */
+const isUsableCursor = (cursor: SyncCursor): boolean => {
+  const seqs = Object.values(cursor);
+  return seqs.length > 0 && seqs.every((seq) => Number.isSafeInteger(seq) && seq >= 0);
+};
 
 /** Failure talking to a peer, with a message meant for the owner. */
 export class MeshPeerError extends Error {
@@ -127,7 +144,8 @@ export const verifyBody = (secret: string, body: string, signature: string | nul
  * Standalone mode (no peers) needs nothing: the pod registers itself and holds
  * the anchor lease. In mesh mode each tick heartbeats every peer (exchanging
  * pod info, browser capabilities and op-log cursors), pulls missing ops
- * (`GET /api/mesh/ops`), pushes ops the peer lacks (`POST /api/mesh/ops`),
+ * (`GET /api/mesh/ops`), pushes ops the peer lacks (`POST /api/mesh/ops`) —
+ * each only when the cursors show there is something to move —
  * and re-elects the anchor: the current holder while it stays online, else the
  * lowest online pod id — so a dead anchor fails over within one lease TTL.
  * Every mesh body is HMAC-signed with the shared mesh token.
@@ -368,11 +386,14 @@ export class SyncManager implements BrowserPeerDirectory {
    * page by page, then push what the peer lacks in batches, yielding to the
    * event loop between chunks so huge backfills never starve RPCs or time out
    * a single HTTP request. `announce` makes the run visible on the stream even
-   * when it turns out to have nothing to move (owner-initiated syncs).
+   * when it turns out to have nothing to move (owner-initiated syncs), and
+   * makes it a full round even when the cursors already match.
    */
   private syncPeer(peer: PeerState, announce = false): SyncRun {
     const existing = peer.running;
-    if (existing) {
+    // An owner sync cannot join a run that already skipped its pull: it runs right after it.
+    if (existing && !(announce && existing.pullSkipped)) {
+      if (announce) existing.full = true;
       if (announce && !existing.visible) {
         existing.visible = true;
         this.publish(existing, true);
@@ -391,6 +412,7 @@ export class SyncManager implements BrowserPeerDirectory {
       handshake,
       done: Promise.resolve({ pulled: 0, pushed: 0 }),
       visible: announce,
+      full: announce,
       lastEmitAt: 0,
       startedMs: now,
       progress: {
@@ -407,7 +429,8 @@ export class SyncManager implements BrowserPeerDirectory {
       },
     };
     peer.running = run;
-    run.done = this.runSync(peer, run, handshakeOk, handshakeFailed).finally(() => {
+    const start = () => this.runSync(peer, run, handshakeOk, handshakeFailed);
+    run.done = (existing ? existing.done.then(start, start) : start()).finally(() => {
       if (peer.running === run) peer.running = undefined;
     });
     if (run.visible) this.publish(run, true);
@@ -432,12 +455,16 @@ export class SyncManager implements BrowserPeerDirectory {
       peer.cursor = remote.cursor;
       p.peerPodId = remote.pod.id;
       p.peerName = remote.pod.name;
-      p.totalPushOps = core.countOpsSince(peer.cursor);
+      let local = core.getSyncCursor();
+      const shouldPush = () => run.full || !isUsableCursor(peer.cursor) || isAhead(local, peer.cursor);
+      p.totalPushOps = shouldPush() ? core.countOpsSince(peer.cursor) : 0;
       handshakeOk();
 
       // Pull what we are missing, one chunk per request.
-      this.setPhase(run, "pulling");
-      for (let page = 0; page < maxPages; page++) {
+      run.pullSkipped = !run.full && isUsableCursor(remote.cursor) && !isAhead(remote.cursor, local);
+      if (run.pullSkipped) p.totalRemoteOps = 0;
+      else this.setPhase(run, "pulling");
+      for (let page = 0; !run.pullSkipped && page < maxPages; page++) {
         const cursor = encodeURIComponent(JSON.stringify(core.getSyncCursor()));
         const body = (await this.getFromPeer(peer.baseUrl, `/api/mesh/ops?cursors=${cursor}&limit=${pullChunk}`)) as {
           ops: OpLogEntry[];
@@ -466,8 +493,9 @@ export class SyncManager implements BrowserPeerDirectory {
         await yieldToLoop();
       }
 
-      // Push what the peer is missing, in batches.
-      for (let page = 0; page < maxPages; page++) {
+      // Push what the peer is missing, in batches. Ops may have landed here during the pull.
+      if (!run.pullSkipped) local = core.getSyncCursor();
+      for (let page = 0; page < maxPages && (page > 0 || shouldPush()); page++) {
         const ops = core.exportOpsSince(peer.cursor, pushChunk);
         if (!ops.length) break;
         this.reveal(run);
