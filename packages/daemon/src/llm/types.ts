@@ -28,7 +28,7 @@ export interface LlmToolDef {
   name: string;
   description: string;
   /** JSON Schema (object) for the tool input. */
-  inputSchema: Record<string, unknown>;
+  inputSchema: Readonly<Record<string, unknown>>;
 }
 
 export type LlmStopReason = "end_turn" | "tool_use" | "max_tokens" | "refusal" | "stop_sequence" | "pause_turn" | "other";

@@ -59,13 +59,29 @@ const stripSchema = (s: Record<string, unknown>): Record<string, unknown> => {
   return rest;
 };
 
-/** JSON Schema for a tool's input (what MCP `tools/list` and LLM tool definitions carry). */
-export function toolJsonSchema(tool: HelmTool<any>): Record<string, unknown> {
-  try {
-    return stripSchema(z.toJSONSchema(tool.input, { io: "input", unrepresentable: "any" }) as Record<string, unknown>);
-  } catch {
-    return { type: "object", additionalProperties: true };
+const deepFreeze = <T>(value: T): T => {
+  if (value && typeof value === "object" && !Object.isFrozen(value)) {
+    Object.freeze(value);
+    for (const child of Object.values(value)) deepFreeze(child);
   }
+  return value;
+};
+
+/** Converted once per Zod schema: every agent turn lists every tool. A replaced tool brings its own schema, so it is never stale. */
+const jsonSchemas = new WeakMap<z.ZodType, Readonly<Record<string, unknown>>>();
+
+/** JSON Schema for a tool's input (what MCP `tools/list` and LLM tool definitions carry). Shared between callers, so it is frozen. */
+export function toolJsonSchema(tool: Pick<HelmTool<any>, "input">): Readonly<Record<string, unknown>> {
+  let schema = jsonSchemas.get(tool.input);
+  if (!schema) {
+    try {
+      schema = stripSchema(z.toJSONSchema(tool.input, { io: "input", unrepresentable: "any" }) as Record<string, unknown>);
+    } catch {
+      schema = { type: "object", additionalProperties: true };
+    }
+    jsonSchemas.set(tool.input, deepFreeze(schema));
+  }
+  return schema;
 }
 
 /** Default tool scope of the built-in `browser` worker skill: browser tools plus the read-only skill reader. */
