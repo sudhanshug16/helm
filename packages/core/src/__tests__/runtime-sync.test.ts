@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { HelmCore } from "../core";
 import { LATEST_SCHEMA_VERSION, MIGRATIONS } from "../db/schema";
-import { testClock } from "./helpers";
+import { seedDecision, testClock } from "./helpers";
 
 const roleTemplate = helmAgentTemplate();
 
@@ -34,10 +34,7 @@ test("task stays in needs_decision until the last approval and stays there on a 
   try {
     const { role } = core.upsertRole({ role: roleTemplate });
     const task = core.createTask({ title: "Decision-driven task", status: "working" });
-    const request = (actionTool: string) => core.requestDecision({
-      taskId: task.id, roleId: role.id, requesterType: "owner", requesterName: "Owner",
-      actionTool, summary: actionTool,
-    }).decision;
+    const request = (actionTool: string) => seedDecision(core, { taskId: task.id, roleId: role.id, actionTool, summary: actionTool });
     const first = request("review");
     const second = request("publish");
     expect(core.getTask(task.id).task.status).toBe("needs_decision");
@@ -111,11 +108,8 @@ test("remote stream events follow the committed projection and coalesce replayed
     const main = a.ensureRoleMainThread(role.id);
     a.replyToThread(main.id, { content: "Review", authorType: "owner", authorId: "owner" });
     const run = a.startRun({ agentId: role.id, threadId: main.id, taskId: task.id });
-    const allowance = a.createAllowance({ grantedBy: "owner", toolPattern: "review" });
-    const decision = a.requestDecision({
-      roleId: role.id, taskId: task.id, runId: run.id, requesterType: "owner", requesterName: "Owner",
-      actionTool: "review", summary: "Review changes",
-    }).decision;
+    const allowance = a.policy.createAllowance({ grantedBy: "owner", toolPattern: "review" });
+    const decision = seedDecision(a, { roleId: role.id, taskId: task.id, runId: run.id, actionTool: "review", summary: "Review changes" });
     const events: HelmStreamEvent[] = [];
     const statesAtDecision: unknown[] = [];
     b.subscribe((event) => {
@@ -139,7 +133,7 @@ test("remote stream events follow the committed projection and coalesce replayed
     a.updateTask(task.id, { title: "Approved revision" });
     a.resolveDecision(decision.id, { kind: "approve_once" });
     a.updateRunStatus(run.id, "running");
-    a.revokeAllowance(allowance.id);
+    a.oplog.commit("allowances", allowance.id, "patch", { revoked_at: clock.iso() });
     expect(b.pullFrom(a).rejected).toEqual([]);
     expect(statesAtDecision).toEqual(["working"]);
     expect(events.map((event) => event.type).sort()).toEqual([
@@ -168,9 +162,7 @@ test("bulk backfill keeps execution events and publishes a refresh edge", () => 
     const waiting = source.startRun({ agentId: role.id, threadId: thread.id });
     peer.pullFrom(source);
     source.updateRunStatus(waiting.id, "waiting_decision");
-    const decision = source.requestDecision({
-      roleId: role.id, runId: waiting.id, requesterType: "owner", requesterName: "Owner", actionTool: "test", summary: "Test",
-    }).decision;
+    const decision = seedDecision(source, { roleId: role.id, runId: waiting.id, summary: "Test" });
     source.resolveDecision(decision.id, { kind: "approve_once" });
     const queued = source.startRun({ agentId: role.id, threadId: thread.id, targetPodId: peer.podId });
     const cancelled = source.startRun({ agentId: role.id, threadId: thread.id });

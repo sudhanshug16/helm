@@ -64,7 +64,6 @@ import { SecretRequestCreatedEvent, SecretRequestResolvedEvent, UpdateClientComm
 import { Attachment, Timestamp, ToolCall } from "./common";
 import {
   AgentId,
-  AllowanceId,
   BlockId,
   ConnectorId,
   DecisionId,
@@ -1106,7 +1105,7 @@ export const RpcMethods = {
   ),
   "runs.cancel": method(z.object({ runId: RunId }), z.object({ run: AgentRun }), "Cancel a run."),
 
-  /* decisions & allowances */
+  /* decisions replicated from pods before v0.1.75 */
   "decisions.list": method(
     Page.extend({
       status: z.array(DecisionStatus).optional(),
@@ -1122,12 +1121,6 @@ export const RpcMethods = {
     z.object({ decision: DecisionRequest, allowance: Allowance.optional() }),
     "Approve once, approve and grant a standing allowance, or deny.",
   ),
-  "allowances.list": method(
-    Page.extend({ roleId: AgentId.optional(), includeRevoked: z.boolean().default(false) }),
-    pageOut(Allowance),
-    "List standing allowances.",
-  ),
-  "allowances.revoke": method(z.object({ id: AllowanceId }), z.object({ allowance: Allowance }), "Revoke."),
   "quietTime.get": method(Empty, z.object({ config: QuietTimeConfig }), "Read quiet-time settings."),
   "quietTime.set": method(z.object({ config: QuietTimeConfig }), z.object({ config: QuietTimeConfig }), "Update."),
 

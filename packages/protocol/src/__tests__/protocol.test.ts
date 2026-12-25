@@ -1,7 +1,5 @@
 import { describe, expect, test } from "bun:test";
 import {
-  allowanceCovers,
-  Allowance,
   AndroidCommand,
   canTransitionTask,
   ChromeExtMessage,
@@ -9,7 +7,6 @@ import {
   DecisionRequest,
   decodeHlc,
   encodeHlc,
-  evaluatePolicy,
   EventRoutingRule,
   formatTaskKey,
   globMatch,
@@ -38,8 +35,6 @@ import {
   tickHlc,
   ulid,
   ulidTime,
-  DEFAULT_RISK_VERDICTS,
-  type PolicyProfile,
 } from "../index";
 
 const NOW = "2026-12-07T12:00:00.000Z";
@@ -153,18 +148,6 @@ describe("agents", () => {
 });
 
 describe("policy", () => {
-  const builderPolicy: PolicyProfile = {
-    name: "builder",
-    defaults: { ...DEFAULT_RISK_VERDICTS },
-    rules: [
-      // Order matters: first match wins, so the protected-branch deny precedes the general allow.
-      { id: "build-protected-push", description: "", toolPattern: "github.push*", targetPattern: "**:{main,master,release/**}", verdict: "deny" },
-      { id: "build-branches", description: "", toolPattern: "github.{push,create_pr,update_pr,comment}*", verdict: "allow" },
-      { id: "build-merge", description: "", toolPattern: "github.merge*", verdict: "needs_approval" },
-      { id: "build-secrets", description: "", toolPattern: "**", riskClass: "payments_auth_secrets", verdict: "deny" },
-    ],
-  };
-
   test("glob matching", () => {
     expect(globMatch("github.*", "github.merge_pr")).toBe(true);
     expect(globMatch("github.*", "slack.post")).toBe(false);
@@ -172,17 +155,6 @@ describe("policy", () => {
     expect(globMatch("a/*", "a/b/c")).toBe(false);
     expect(globMatch("github.{push,create_pr}*", "github.create_pr")).toBe(true);
     expect(globMatch("x.y", "xzy")).toBe(false);
-  });
-
-  test("first matching rule wins, then risk defaults", () => {
-    expect(evaluatePolicy(builderPolicy, { tool: "github.merge_pr", riskClass: "code_merge" })).toEqual({
-      verdict: "needs_approval",
-      matchedRuleId: "build-merge",
-    });
-    expect(evaluatePolicy(builderPolicy, { tool: "github.push", target: "acme/api:main", riskClass: "low_write" }).verdict).toBe("deny");
-    expect(evaluatePolicy(builderPolicy, { tool: "github.push", target: "acme/api:feat/x", riskClass: "low_write" }).verdict).toBe("allow");
-    expect(evaluatePolicy(builderPolicy, { tool: "fs.read", riskClass: "read" })).toEqual({ verdict: "allow" });
-    expect(evaluatePolicy(builderPolicy, { tool: "vault.read", riskClass: "payments_auth_secrets" }).verdict).toBe("deny");
   });
 
   test("decision request defaults", () => {
@@ -200,29 +172,6 @@ describe("policy", () => {
     });
     expect(d.status).toBe("pending");
     expect(d.urgentBypass).toBe(false);
-  });
-
-  test("allowance coverage", () => {
-    const roleId = newId("agent");
-    const a = Allowance.parse({
-      id: newId("allowance"),
-      grantedBy: "owner",
-      roleId,
-      requesterMatch: { requesterType: "team_member" },
-      toolPattern: "slack.post_message",
-      targetPattern: "#eng-*",
-      argConstraints: { threadOnly: true },
-      maxUsesPerDay: 2,
-      createdAt: NOW,
-    });
-    const action = { roleId, requesterType: "team_member" as const, requesterId: "U1", tool: "slack.post_message", target: "#eng-alerts", args: { threadOnly: true } };
-    expect(allowanceCovers(a, action)).toBe(true);
-    expect(allowanceCovers(a, { ...action, target: "#general" })).toBe(false);
-    expect(allowanceCovers(a, { ...action, args: { threadOnly: false } })).toBe(false);
-    expect(allowanceCovers(a, { ...action, requesterType: "agent" })).toBe(false);
-    expect(allowanceCovers({ ...a, usesToday: 2 }, action)).toBe(false);
-    expect(allowanceCovers({ ...a, revokedAt: NOW }, action)).toBe(false);
-    expect(allowanceCovers({ ...a, expiresAt: NOW }, { ...action, now: new Date(NOW) })).toBe(false);
   });
 
   test("quiet time wraps midnight in the configured timezone", () => {

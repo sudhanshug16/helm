@@ -1,3 +1,4 @@
+import { newId, type DecisionRequest } from "@helm/protocol";
 import { HelmCore, type HelmCoreOptions } from "../core";
 import { SYNCED_TABLES } from "../oplog/sync";
 
@@ -41,4 +42,18 @@ export function syncPair(a: HelmCore, b: HelmCore): void {
     }
     if (x.applied === 0 && y.applied === 0) return;
   }
+}
+
+/** Store a pending decision the way a pod before v0.1.75 did, including its effect on the linked task. */
+export function seedDecision(core: HelmCore, input: { roleId: string; summary: string; actionTool?: string; taskId?: string; projectId?: string; runId?: string; urgent?: boolean; expiresAt?: string }): DecisionRequest {
+  const id = newId("decision");
+  core.oplog.commit("decisions", id, "upsert", {
+    id, task_id: input.taskId ?? null, project_id: input.projectId ?? null, thread_id: null, run_id: input.runId ?? null,
+    role_id: input.roleId, requester_type: "owner", requester_name: "Owner", action_tool: input.actionTool ?? "test", action_target: "",
+    action_digest: `digest-${id}`, risk_class: "low_write", summary: input.summary, preview_payload_json: "{}",
+    urgent_bypass: input.urgent ? 1 : 0, status: "pending", created_at: core.clock().toISOString(), expires_at: input.expiresAt ?? null,
+    resolved_at: null, resolved_by: null, resolution_note: null, allowance_id: null, consumed_at: null,
+  });
+  if (input.taskId && core.tasks.get(input.taskId)?.status === "working") core.moveTaskStatus(input.taskId, "needs_decision", input.roleId);
+  return core.decisions.getDecision(id) as DecisionRequest;
 }

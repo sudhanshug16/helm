@@ -67,7 +67,6 @@ function mockPod({ token, seedDefaults = false }: { token?: string; seedDefaults
     "memory.blocks.list": () => ({ blocks: [] }),
     "routing.rules.list": () => ({ rules: [] }),
     "connectors.list": () => ({ connectors: [] }),
-    "allowances.list": () => page([]),
     "memory.matters.list": () => page([]),
     "events.list": () => page([]),
     "tasks.create": (input: { title: string; domain: Task["domain"]; status: Task["status"]; ownerRoleId?: Task["ownerRoleId"]; projectId?: ProjectId }) => {
@@ -241,9 +240,6 @@ test("presentation helpers search keys, titles and PR numbers and respect the do
   expect(taskSearch(task, "PR #482")).toBe(true);
   expect(taskSearch(task, "t-138 reconnect")).toBe(true);
   expect(taskSearch(task, "PR #481")).toBe(false);
-  expect(matchesDomain(task, "hybrid")).toBe(true);
-  expect(matchesDomain(task, "engineering")).toBe(true);
-  expect(matchesDomain(task, "ops")).toBe(false);
 });
 
 test("stream deltas are combined, finalized messages replace them and replay is idempotent", () => {
@@ -697,36 +693,6 @@ test("project filters: All shows everything, a project shows its items (decision
   const global = taskOf("global work");
   expect([inCore, global].filter((task) => matchesProject(task.projectId, null))).toHaveLength(2);
   expect([inCore, global].filter((task) => matchesProject(task.projectId, core.id))).toEqual([inCore]);
-
-  const decision = (extra: Partial<import("@helm/protocol").DecisionRequest>) => ({
-    id: newId("decision"), roleId: newId("agent"), requesterType: "agent" as const, requesterName: "b", actionTool: "x", actionTarget: "",
-    actionDigest: "abcdef0123", riskClass: "read" as const, summary: "s", previewPayload: {}, urgentBypass: false, status: "pending" as const,
-    createdAt: at, ...extra,
-  });
-  const viaTask = decision({ taskId: inCore.id });
-  const explicit = decision({ projectId: support.id });
-  const standalone = decision({});
-  const tasks = [inCore, global];
-  expect([viaTask, explicit, standalone].filter((d) => matchesDecisionProject(d, tasks, core.id))).toEqual([viaTask]);
-  expect([viaTask, explicit, standalone].filter((d) => matchesDecisionProject(d, tasks, support.id))).toEqual([explicit]);
-  expect([viaTask, explicit, standalone].filter((d) => matchesDecisionProject(d, tasks, null))).toHaveLength(3);
-  expect(decisionProjectId(viaTask, tasks)).toBe(core.id);
-  expect(decisionProjectId(standalone, tasks)).toBeUndefined();
-
-  const block = (scope: "global" | "project" | "role", scopeId: string) => ({
-    id: newId("block"), scope, scopeId, label: scope, content: "", version: 0, updatedBy: "owner", updatedAt: at,
-  });
-  const blocks = [block("global", "global"), block("project", core.id), block("project", support.id), block("role", newId("agent"))];
-  expect(blocks.filter((b) => matchesBlockProject(b, core.id)).map((b) => b.scopeId)).toEqual([blocks[0]!.scopeId, core.id, blocks[3]!.scopeId]);
-  expect(blocks.filter((b) => matchesBlockProject(b, null))).toHaveLength(4);
-
-  const fact = (scopeProjectId?: ProjectId) => ({
-    id: newId("memory"), entity: "e", predicate: "p", object: "o", factType: "entity" as const, confidence: 1, provenanceMessageIds: [],
-    validFrom: at, ingestedAt: at, ...(scopeProjectId && { scopeProjectId }),
-  });
-  const facts = [fact(), fact(core.id), fact(support.id)];
-  expect(facts.filter((f) => matchesFactProject(f, core.id))).toHaveLength(2);
-  expect(facts.filter((f) => matchesFactProject(f, core.id, true))).toHaveLength(3);
   expect(activeProjects([support, projectOf("Archived", { archivedAt: at }), core]).map((p) => p.name)).toEqual(["Core", "Support"]);
 });
 

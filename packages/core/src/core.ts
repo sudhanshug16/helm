@@ -49,15 +49,7 @@ import { HashEmbedder, type Embedder } from "./memory/embedder";
 import { MatterStore } from "./memory/matters";
 import { MemoryEngine, type MemoryEngineOptions } from "./memory/memory-engine";
 import { OpLogEngine, settingEntityId, SYNCED_TABLES, type ApplyResult, type FieldValue, type SyncCursor, type SyncedTable } from "./oplog/sync";
-import {
-  DecisionInbox,
-  PolicyEngine,
-  type CreateAllowanceInput,
-  type NextDecision,
-  type RequestDecisionInput,
-  type ToolCallEvaluation,
-  type ToolCallInput,
-} from "./policy/policy-engine";
+import { DecisionInbox, PolicyEngine } from "./policy/policy-engine";
 import type { CoreContext } from "./repositories/context";
 import { EventRepository, type IngestEventInput, type IngestEventResult } from "./repositories/events";
 import { UserActivityRepository } from "./repositories/activity";
@@ -237,7 +229,7 @@ export class HelmCore {
     this.issues = new IssueReportsRepository(ctx);
     this.activity = new UserActivityRepository(ctx);
     this.memory = new MemoryEngine(this.db, this.oplog, this.clock, opts.embedder ?? new HashEmbedder(), opts.memory, (event) => this.emit(event));
-    this.policy = new PolicyEngine(this.db, this.oplog, this.clock, (id) => this.roles.get(id));
+    this.policy = new PolicyEngine(this.db, this.oplog, this.clock);
     this.decisions = new DecisionInbox(this.db, this.oplog, this.clock, this.policy);
     this.events = new EventRepository(ctx, {
       routeTask: (event, rule) => this.routeTask(event, rule),
@@ -763,45 +755,6 @@ export class HelmCore {
   /* Policy, decisions & allowances                                           */
   /* ======================================================================== */
 
-  evaluateToolCall(input: ToolCallInput): ToolCallEvaluation {
-    return this.policy.evaluateToolCall(input);
-  }
-
-  /** Open a decision; links it to the task (breadcrumb + attention flag) when `taskId` is set. */
-  requestDecision(input: RequestDecisionInput): { decision: DecisionRequest; created: boolean } {
-    let breadcrumb: Breadcrumb | undefined;
-    let transition: MoveStatusResult | undefined;
-    const r = this.db.tx(() => {
-      const r = this.decisions.requestDecision(input);
-      const taskId = r.decision.taskId;
-      if (taskId) {
-        if (r.created) {
-          breadcrumb = this.tasks.addBreadcrumb({
-            taskId,
-            kind: "decision_requested",
-            label: r.decision.summary,
-            actorId: r.decision.roleId,
-            payload: { decisionId: r.decision.id, tool: r.decision.actionTool, riskClass: r.decision.riskClass },
-          });
-        }
-        if (this.tasks.get(taskId)?.status === "working") {
-          transition = this.tasks.moveStatus(taskId, "needs_decision", r.decision.roleId);
-        } else if (r.created) {
-          this.oplog.commit("tasks", taskId, "patch", { needs_attention: 1 });
-        }
-      }
-      return r;
-    });
-    if (breadcrumb) this.emit({ type: "breadcrumb.added", breadcrumb });
-    if (transition) this.emitTaskTransition(transition);
-    if (r.created) this.emit({ type: "decision.requested", decision: r.decision });
-    return r;
-  }
-
-  getNextOwnerDecision(opts: { respectQuietTime?: boolean } = {}): NextDecision {
-    return this.decisions.getNextOwnerDecision(opts);
-  }
-
   listDecisions(q: { status?: DecisionStatus[]; taskId?: string; projectId?: string | null; limit?: number; cursor?: string } = {}) {
     return this.decisions.listDecisions(q);
   }
@@ -839,22 +792,6 @@ export class HelmCore {
     return r;
   }
 
-  createAllowance(input: CreateAllowanceInput): Allowance {
-    const a = this.policy.createAllowance(input);
-    this.emit({ type: "allowance.changed", allowance: a });
-    return a;
-  }
-
-  listAllowances(q: { roleId?: string; includeRevoked?: boolean; limit?: number; cursor?: string } = {}) {
-    return this.policy.listAllowances(q);
-  }
-
-  revokeAllowance(id: string): { allowance: Allowance } {
-    const r = this.policy.revokeAllowance(id);
-    this.emit({ type: "allowance.changed", allowance: r.allowance });
-    return r;
-  }
-
   getQuietTime(): QuietTimeConfig {
     return this.policy.getQuietTime();
   }
@@ -863,10 +800,6 @@ export class HelmCore {
     const c = this.policy.setQuietTime(config);
     this.emit({ type: "quiet_time.changed", config: c });
     return c;
-  }
-
-  shouldNotify(input: { kind?: string; urgent?: boolean; at?: Date } = {}): { notify: boolean; reason: string } {
-    return this.policy.shouldNotify(input);
   }
 
   /* ======================================================================== */
