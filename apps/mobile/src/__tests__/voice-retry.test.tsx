@@ -3,6 +3,7 @@ import { afterEach, beforeEach, expect, setDefaultTimeout, test } from "bun:test
 import { openScreen } from "./helpers/screen";
 import { android, resetNative } from "./helpers/native-mocks";
 import { useState, type ComponentType } from "react";
+import { newId } from "@helm/protocol";
 import { FakeSocket, healthFixture, installRpc, now } from "./helpers/fixtures";
 
 // Loading the DOM is slow on a busy machine. Every wait below ends as soon as its condition holds.
@@ -10,6 +11,7 @@ setDefaultTimeout(30_000);
 
 const { pod, dictation } = await import("../lib/helm");
 const { DictationStrip, MicButton, useInlineDictation } = await import("../components/TaskPrimitives");
+const { ThreadConversation } = await import("../components/ThreadConversation");
 const { VoiceComposer } = await import("../components/ThreadPrimitives");
 
 const socket = globalThis.WebSocket;
@@ -83,3 +85,9 @@ for (const [name, Surface, stop] of surfaces) {
     expect(uploads.map((call) => new URL(call.url).host)).toEqual(["desktop.example", "laptop.example"]);
   });
 }
+
+test("a chat whose pod is away does not promise to send the draft by itself", async () => {
+  screen = await openScreen(<ThreadConversation threadId={newId("thread")} />);
+  await shows("Your draft stays in the box. Send it once the pod reconnects.");
+  expect(screen.text()).not.toContain("will send");
+});

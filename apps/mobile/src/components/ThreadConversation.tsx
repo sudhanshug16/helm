@@ -206,7 +206,7 @@ export function ThreadConversation({ threadId, roleName, topContent, readOnly = 
           <RunFailedBanner run={failedRun} retrying={retrying} onRetry={() => void retry()} onDismiss={() => setDismissedRunId(failedRun.id)} />
         )}
         {error && <Banner tone="red" title="Something went wrong" body={error} onDismiss={() => setError(undefined)} />}
-        {!live && <Banner tone="gold" title="Pod offline" body={connection.state === "unpaired" ? "Pair a pod to chat." : "Messages will send once the pod reconnects."} />}
+        {!live && <Banner tone="gold" title="Pod offline" body={connection.state === "unpaired" ? "Pair a pod to chat." : "Your draft stays in the box. Send it once the pod reconnects."} />}
         {live && readOnly && <Banner tone="neutral" title="This chat is archived" body="Unarchive it to keep talking." />}
       </View>
       <VoiceComposer
