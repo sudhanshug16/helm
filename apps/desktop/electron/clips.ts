@@ -10,7 +10,7 @@
  *  - Live floating webcam bubble while recording (`ClipCameraBubble`, excluded from capture)
  */
 import { execFile } from "node:child_process";
-import { appendFileSync, copyFileSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, copyFileSync, existsSync, mkdirSync, openAsBlob, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { BrowserWindow, desktopCapturer, dialog, globalShortcut, screen, shell } from "electron";
 import type { DesktopClipHudState, DesktopClipSource, DesktopClipSpool } from "../src/lib/desktop-bridge";
@@ -149,6 +149,10 @@ export class ClipsManager {
   private disposed = false;
   private throttlingDisabled = false;
   readonly cameraBubble: ClipCameraBubble;
+  /** Spool dir → running uploads. Uploads stream from disk, so the files must stay put until they end. */
+  private readonly uploading = new Map<string, number>();
+  /** Spool dirs this process is still recording into (their files keep growing). */
+  private readonly recording = new Set<string>();
 
   constructor(
     userDataDir: string,
@@ -322,6 +326,7 @@ export class ClipsManager {
       videoPath,
     };
     this.writeSpoolMeta(meta);
+    this.recording.add(dir);
     diag.info("clips", "recording started", { spoolId: input.id, mimeType: meta.mimeType, hasCamera: meta.hasCamera, hasAudio: meta.hasAudio });
     return meta;
   }
@@ -377,6 +382,7 @@ export class ClipsManager {
     meta.height = input.height;
     meta.status = "saved";
     this.writeSpoolMeta(meta);
+    this.recording.delete(dir);
     diag.info("clips", "recording stopped", {
       spoolId: input.id, durationMs: meta.durationMs, videoBytes: meta.bytes, width: meta.width, height: meta.height, hasAudio: meta.hasAudio, hasCamera: meta.hasCamera,
     });
@@ -409,8 +415,23 @@ export class ClipsManager {
     return list.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   }
 
-  /** Upload a finished local spool directly from disk to the connected Helm pod (`POST /api/clips/upload`) without inflating renderer RAM. */
+  /**
+   * Upload a local spool to the connected Helm pod (`POST /api/clips/upload`), streaming the video and audio from disk.
+   * The spool can't be deleted until the upload ends: a file that changes while it streams fails the upload.
+   */
   async uploadSpoolToPod(input: { id: string; origin: string; token?: string; title?: string }): Promise<{ clip: unknown }> {
+    const dir = this.spoolDir(input.id);
+    this.uploading.set(dir, (this.uploading.get(dir) ?? 0) + 1);
+    try {
+      return await this.uploadSpool(input);
+    } finally {
+      const left = (this.uploading.get(dir) ?? 1) - 1;
+      if (left > 0) this.uploading.set(dir, left);
+      else this.uploading.delete(dir);
+    }
+  }
+
+  private async uploadSpool(input: { id: string; origin: string; token?: string; title?: string }): Promise<{ clip: unknown }> {
     const meta = this.readSpoolMeta(input.id);
     if (!meta) throw new Error(`Clip spool not found: ${input.id}`);
     const dir = this.spoolDir(input.id);
@@ -427,6 +448,10 @@ export class ClipsManager {
       if (pcm.byteLength > 0) writeFileSync(wavPath, pcm16ToWavBuffer(pcm, 16000));
     }
 
+    // A clip that is still recording keeps growing, so upload a copy of what is on disk now.
+    const live = this.recording.has(dir);
+    const openFile = async (path: string, type: string) => live ? new Blob([readFileSync(path)], { type }) : openAsBlob(path, { type });
+
     const form = new FormData();
     form.set("meta", JSON.stringify({
       title: input.title || meta.title,
@@ -437,9 +462,9 @@ export class ClipsManager {
       hasCamera: meta.hasCamera,
       sourceName: meta.sourceName,
     }));
-    form.set("video", new Blob([readFileSync(videoPath)], { type: meta.mimeType }), "video.webm");
+    form.set("video", await openFile(videoPath, meta.mimeType), "video.webm");
     if (existsSync(wavPath) && statSync(wavPath).size > 44) {
-      form.set("audio", new Blob([readFileSync(wavPath)], { type: "audio/wav" }), "audio.wav");
+      form.set("audio", await openFile(wavPath, "audio/wav"), "audio.wav");
     }
     const thumbPath = join(dir, "thumb.png");
     if (existsSync(thumbPath) && statSync(thumbPath).size > 0) {
@@ -471,7 +496,9 @@ export class ClipsManager {
   deleteSpool(id: string): boolean {
     const dir = this.spoolDir(id);
     if (!existsSync(dir)) return false;
+    if (this.uploading.has(dir)) throw new Error("This clip is still uploading. Delete it after the upload finishes.");
     rmSync(dir, { recursive: true, force: true });
+    this.recording.delete(dir);
     return true;
   }
 
@@ -557,7 +584,7 @@ export class ClipsManager {
   private pruneOldSpools(): void {
     const all = this.listSpools().filter((s) => s.status === "uploaded");
     for (const stale of all.slice(MAX_SAVED_SPOOLS)) {
-      this.deleteSpool(stale.id);
+      if (!this.uploading.has(this.spoolDir(stale.id))) this.deleteSpool(stale.id);
     }
   }
 
