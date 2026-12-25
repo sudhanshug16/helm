@@ -954,8 +954,11 @@ export class HelmCore {
   /* ======================================================================== */
 
   registerPod(input: RegisterPodInput): PodNode {
+    // Heartbeats re-register every few seconds: only a status change is news. A pod whose heartbeat
+    // went stale already reads as `offline` here, so its recovery is still announced.
+    const before = this.mesh.getPod(input.id)?.status;
     const pod = this.mesh.registerPod(input);
-    this.emit({ type: "pod.status", podId: pod.id, status: pod.status });
+    if (pod.status !== before) this.emit({ type: "pod.status", podId: pod.id, status: pod.status });
     return pod;
   }
 

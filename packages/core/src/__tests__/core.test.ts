@@ -428,6 +428,35 @@ describe("pods & leases", () => {
   });
 });
 
+describe("pod status events", () => {
+  test("repeated heartbeats are silent; new, changed and recovered pods are announced", () => {
+    const t = testClock();
+    const core = new HelmCore({ clock: t.clock });
+    const seen: string[] = [];
+    core.subscribe((event) => {
+      if (event.type === "pod.status") seen.push(event.status);
+    });
+    const peer = { id: newId("pod"), name: "Peer", baseUrl: "http://peer:7777", capabilities: { os: "linux" as const, arch: "x64" as const } };
+    core.registerPod(peer);
+    for (let i = 0; i < 5; i++) {
+      t.advance(5_000);
+      core.registerPod(peer);
+    }
+    expect(seen).toEqual(["online"]);
+    expect(core.listPods().pods.find((p) => p.id === peer.id)?.lastHeartbeatAt).toBe(t.iso() as never); // still recorded
+
+    core.registerPod({ ...peer, status: "degraded" });
+    core.registerPod({ ...peer, status: "degraded" });
+    expect(seen).toEqual(["online", "degraded"]);
+
+    core.registerPod(peer);
+    t.advance(61_000); // heartbeat goes stale, so the pod reads as offline
+    core.registerPod(peer);
+    expect(seen).toEqual(["online", "degraded", "online", "online"]);
+    core.close();
+  });
+});
+
 describe("rpc surface", () => {
   test("every protocol method has a handler and responses validate", async () => {
     const core = new HelmCore();
