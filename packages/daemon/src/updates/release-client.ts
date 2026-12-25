@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { open } from "node:fs/promises";
-import { UpdateRepo, UpdateVersion } from "@helm/protocol";
+import { downloadBytes, RELEASE_DOWNLOAD, UpdateRepo, UpdateVersion, type DownloadLimits } from "@helm/protocol";
 import { isStableVersion } from "./semver";
 
 export const CHECKSUM_NAME = "SHA256SUMS.txt";
@@ -88,6 +88,7 @@ export class ReleaseClient {
     fetch?: ReleaseFetch;
     token?: string;
     openFile?: typeof open;
+    limits?: DownloadLimits;
   } = {}) {
     this.fetch = options.fetch ?? fetch;
     this.userAgent = `helmd/${version}`;
@@ -179,7 +180,7 @@ export class ReleaseClient {
       repo, version, tag, stable, assets: new Map([[CHECKSUM_NAME, checksumAsset]]),
       url: `https://github.com/${repo}/releases/tag/${encodeURIComponent(tag)}`,
     };
-    const sums = parseSha256Sums(await (await this.download(stub, checksumAsset, 30_000)).text());
+    const sums = parseSha256Sums(await (await this.download(stub, checksumAsset, AbortSignal.timeout(30_000))).text());
     for (const name of sums.keys()) {
       if (!/^[\w.+-]+$/.test(name) || stub.assets.has(name)) continue;
       stub.assets.set(name, { name, url: `https://github.com/${repo}/releases/download/${tag}/${name}` });
@@ -190,7 +191,7 @@ export class ReleaseClient {
   async checksums(release: Release): Promise<Map<string, string>> {
     const asset = release.assets.get(CHECKSUM_NAME);
     if (!asset) throw new Error(`Release ${release.tag} is missing ${CHECKSUM_NAME}`);
-    const response = await this.download(release, asset, 30_000);
+    const response = await this.download(release, asset, AbortSignal.timeout(30_000));
     return parseSha256Sums(await response.text());
   }
 
@@ -201,16 +202,17 @@ export class ReleaseClient {
   ): Promise<void> {
     const expected = sums.get(asset.name);
     if (!expected || !/^[a-f\d]{64}$/i.test(expected)) throw new Error(`Missing SHA-256 checksum for ${asset.name}`);
-    const response = await this.download(release, asset, 10 * 60_000);
-    if (!response.body) throw new Error(`Empty response for ${asset.name}`);
     const file = await (this.options.openFile ?? open)(path, "wx", 0o600);
     const hash = createHash("sha256");
-    const size = Number(response.headers.get("content-length"));
+    let size: number | undefined;
     let downloaded = 0;
     let lastPercent = -1;
-    onProgress(size ? 0 : undefined);
     try {
-      for await (const chunk of response.body) {
+      const chunks = downloadBytes((headers, signal) => this.download(release, asset, signal, headers), this.options.limits ?? RELEASE_DOWNLOAD, (bytes) => {
+        size = bytes;
+        onProgress(size ? 0 : undefined);
+      });
+      for await (const chunk of chunks) {
         for (let offset = 0; offset < chunk.byteLength;) {
           const { bytesWritten } = await file.write(chunk, offset, chunk.byteLength - offset);
           if (!bytesWritten) throw new Error(`Could not write ${asset.name}`);
@@ -218,8 +220,8 @@ export class ReleaseClient {
         }
         hash.update(chunk);
         downloaded += chunk.byteLength;
-        const percent = Math.min(100, Math.floor(downloaded * 100 / size));
-        if (size && percent > lastPercent) {
+        const percent = size ? Math.min(100, Math.floor(downloaded * 100 / size)) : -1;
+        if (percent > lastPercent) {
           lastPercent = percent;
           onProgress(percent);
         }
@@ -239,17 +241,16 @@ export class ReleaseClient {
     return headers;
   }
 
-  private async download(release: Release, asset: ReleaseAsset, timeout: number): Promise<Response> {
+  private async download(release: Release, asset: ReleaseAsset, signal: AbortSignal, extra: Record<string, string> = {}): Promise<Response> {
     const api = !!(this.options.token && Number.isSafeInteger(asset.id) && asset.id! > 0);
     let url = new URL(api ? `https://api.github.com/repos/${release.repo}/releases/assets/${asset.id}` : asset.url);
-    const signal = AbortSignal.timeout(timeout);
     for (let redirects = 0; redirects < 5; redirects++) {
       if (url.protocol !== "https:" || url.port || url.username || url.password || !trustedAssetHosts.has(url.hostname)) {
         throw new Error(`Unexpected GitHub download host for ${asset.name}`);
       }
-      const response = await this.fetch(url, {
-        headers: this.headers("application/octet-stream", api && redirects === 0), redirect: "manual", signal,
-      });
+      const headers = this.headers("application/octet-stream", api && redirects === 0);
+      for (const [name, value] of Object.entries(extra)) headers.set(name, value);
+      const response = await this.fetch(url, { headers, redirect: "manual", signal });
       if (response.ok) return response;
       const location = response.headers.get("location");
       await response.body?.cancel();

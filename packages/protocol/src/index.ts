@@ -28,6 +28,7 @@ export * from "./semver";
 export * from "./stream";
 export * from "./secret-requests";
 export * from "./diagnostics";
+export * from "./download";
 export * from "./diag-log";
 export * from "./debug-chat";
 export * from "./t3-code";

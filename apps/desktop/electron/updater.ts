@@ -12,7 +12,7 @@ import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { isNewerVersion, parseSemver, compareSemver } from "@helm/protocol";
+import { compareSemver, downloadBytes, isNewerVersion, parseSemver, RELEASE_DOWNLOAD, type DownloadLimits } from "@helm/protocol";
 import { withUpdateLock } from "@helm/protocol/update-lock-node";
 
 export const SHA256_SUMS = "SHA256SUMS.txt";
@@ -91,6 +91,7 @@ export interface UpdaterDeps {
   installation: (host: UpdaterHost) => string | undefined;
   child: RunChild;
   relaunch: (program: string, args: string[]) => void;
+  limits: DownloadLimits;
 }
 
 const SUFFIXES: Record<string, string[]> = {
@@ -162,15 +163,17 @@ export async function sha256File(path: string): Promise<string> {
   return hash.digest("hex");
 }
 
-async function download(url: string, path: string, timeoutMs: number, onPercent?: (percent?: number) => void): Promise<void> {
-  const response = await fetch(url, { redirect: "follow", signal: AbortSignal.timeout(timeoutMs) });
-  if (!response.url.startsWith("https://")) throw new Error("Release downloads must stay on HTTPS.");
-  if (!response.ok || !response.body) throw new Error(`Download failed: HTTP ${response.status}`);
-  const total = Number(response.headers.get("content-length")) || 0;
+async function download(url: string, path: string, limits: DownloadLimits, onPercent?: (percent?: number) => void): Promise<void> {
+  let total: number | undefined;
   let received = 0;
   let last = -1;
-  const body = Readable.fromWeb(response.body as unknown as import("node:stream/web").ReadableStream<Uint8Array>);
-  body.on("data", (chunk: Buffer) => {
+  const body = Readable.from(downloadBytes(async (headers, signal) => {
+    const response = await fetch(url, { redirect: "follow", headers, signal });
+    if (!response.url.startsWith("https://")) throw new Error("Release downloads must stay on HTTPS.");
+    if (!response.ok || !response.body) throw new Error(`Download failed: HTTP ${response.status}`);
+    return response;
+  }, limits, (size) => { total = size; }));
+  body.on("data", (chunk: Uint8Array) => {
     received += chunk.length;
     if (!total || !onPercent) return;
     const percent = Math.min(100, Math.floor((received / total) * 100));
@@ -186,9 +189,9 @@ async function ghDownload(child: RunChild, release: [string, string], version: s
   if (result.status !== 0) throw new Error("gh release download failed");
 }
 
-async function fetchAsset(child: RunChild, url: string, path: string, release: [string, string], version: string, timeoutMs: number, onPercent?: (percent?: number) => void) {
+async function fetchAsset(child: RunChild, url: string, path: string, release: [string, string], version: string, limits: DownloadLimits, onPercent?: (percent?: number) => void) {
   try {
-    await download(url, path, timeoutMs, onPercent);
+    await download(url, path, limits, onPercent);
   } catch (error) {
     rmSync(path, { force: true });
     onPercent?.(undefined);
@@ -333,7 +336,7 @@ function installWindows(target: string, asset: string, stage: string): void {
 
 let updating = false;
 
-const defaultDeps: UpdaterDeps = { platform: process.platform, arch: process.arch, installation: (host) => installation(host), child: runChild, relaunch };
+const defaultDeps: UpdaterDeps = { platform: process.platform, arch: process.arch, installation: (host) => installation(host), child: runChild, relaunch, limits: RELEASE_DOWNLOAD };
 
 export async function applySelfUpdate(host: UpdaterHost, input: ApplyInput, overrides: Partial<UpdaterDeps> = {}): Promise<void> {
   const deps = { ...defaultDeps, ...overrides };
@@ -355,10 +358,10 @@ export async function applySelfUpdate(host: UpdaterHost, input: ApplyInput, over
     const sums = join(stage, SHA256_SUMS);
     const asset = join(stage, input.assetName);
     host.emit({ phase: "downloading", detail: "Fetching checksums…" });
-    await fetchAsset(deps.child, input.sha256SumsUrl, sums, release, version, 30_000);
+    await fetchAsset(deps.child, input.sha256SumsUrl, sums, release, version, { ...deps.limits, maxMs: 30_000 });
     const expected = checksumFor(readFileSync(sums, "utf8"), input.assetName);
     host.emit({ phase: "downloading", progressPercent: 0, detail: `Downloading ${input.assetName}…` });
-    await fetchAsset(deps.child, input.assetUrl, asset, release, version, 600_000, (percent) => host.emit({
+    await fetchAsset(deps.child, input.assetUrl, asset, release, version, deps.limits, (percent) => host.emit({
       phase: "downloading", ...(percent !== undefined && { progressPercent: percent }),
       detail: percent !== undefined ? `Downloading ${input.assetName} (${percent}%)` : `Downloading ${input.assetName}…`,
     }));

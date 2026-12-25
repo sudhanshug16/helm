@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { flakyServer } from "../../../../packages/protocol/src/__tests__/flaky-server";
 import { createQuitHold, runChild, swapMacApp, verifyMacSignature, type ChildResult, type RunChild } from "../../electron/updater";
 
 const temps: string[] = [];
@@ -34,7 +35,10 @@ const ASSET = `Helm_${VERSION}_aarch64.dmg`;
 const url = (name: string) => `https://github.com/example/helm/releases/download/v${VERSION}/${name}`;
 
 /** `on` may answer a step itself; returning nothing keeps the normal outcome. */
-async function simulate(on: (step: Step, args: string[]) => ChildResult | void | Promise<ChildResult | void> = () => {}) {
+async function simulate(
+  on: (step: Step, args: string[]) => ChildResult | void | Promise<ChildResult | void> = () => {},
+  request: typeof fetch = (async () => { throw new Error("offline"); }) as unknown as typeof fetch,
+) {
   // `updating` is module state and stays set after a success, so every simulation gets its own module.
   const { applySelfUpdate } = await import(`../../electron/updater?copy=${++copies}`) as typeof import("../../electron/updater");
   const root = mkdtempSync(join(tmpdir(), "helm-updater-test-"));
@@ -49,7 +53,7 @@ async function simulate(on: (step: Step, args: string[]) => ChildResult | void |
   let quitting = false;
   const quit = () => { if (hold.postpone()) return; quitting = true; events.push(`quit lock=${existsSync(lock)}`); };
   const hold = createQuitHold({ quitting: () => quitting, quit });
-  globalThis.fetch = (async () => { throw new Error("offline"); }) as unknown as typeof fetch;
+  globalThis.fetch = request;
   const child: RunChild = async (program, args) => {
     const step = stepOf(program, args);
     steps.push(step);
@@ -71,6 +75,7 @@ async function simulate(on: (step: Step, args: string[]) => ChildResult | void |
     exit: () => { quitting = true; events.push("exit"); },
   }, { version: VERSION, assetName: ASSET, assetUrl: url(ASSET), sha256SumsUrl: url("SHA256SUMS.txt") }, {
     platform: "darwin", arch: "arm64", installation: () => target, child, relaunch: () => { events.push("relaunch"); },
+    limits: { silenceMs: 60_000, maxMs: 60_000, retryMs: 0 },
   });
   return {
     root, target, lock, steps, events, quit, apply,
@@ -124,6 +129,42 @@ describe("macOS self-update", () => {
       expect(mac.steps).toEqual(["gh"]);
     });
   }
+
+  /** GitHub, with a connection that breaks at 90% of the disk image. */
+  const github = (image: Uint8Array) => {
+    const server = flakyServer(image, [{ upTo: Math.floor(image.length * 0.9), then: "cut" }]);
+    const sums = `${createHash("sha256").update(image).digest("hex")}  ${ASSET}\n`;
+    const request = (async (target: string, init: RequestInit) => {
+      const response = target.endsWith(ASSET) ? await server.request(init.headers as Record<string, string>, init.signal!) : new Response(sums);
+      return Object.defineProperty(response, "url", { value: "https://release-assets.githubusercontent.com/x" });
+    }) as unknown as typeof fetch;
+    return { server, request };
+  };
+  const noGh = (step: Step) => step === "gh" ? FAILED : undefined;
+  const IMAGE = Uint8Array.from({ length: 50_000 }, (_, i) => i % 251);
+
+  test("a download cut at 90% continues, and the attached image is the verified one", async () => {
+    const { server, request } = github(IMAGE);
+    let attached: Buffer | undefined;
+    const mac = await simulate((step, args) => { if (step === "attach") attached = readFileSync(args.at(-1)!); }, request);
+    await mac.apply();
+    expect(server.ranges).toEqual([undefined, "bytes=45000-"]);
+    expect(attached!.equals(Buffer.from(IMAGE))).toBe(true);
+    expect(mac.steps).toEqual(INSTALL);
+    expect(mac.installed()).toBe("new");
+  });
+
+  test("a release that changes during the download installs nothing", async () => {
+    for (const [file, error] of [[new Uint8Array(50_000), "failed SHA-256 verification"], [new Uint8Array(60_000), "changed during the download"]] as const) {
+      const { server, request } = github(IMAGE);
+      server.afterFirst = { file };
+      const mac = await simulate(noGh, request);
+      await expect(mac.apply()).rejects.toThrow(error);
+      expect(mac.steps).not.toContain("attach");
+      expect(mac.installed()).toBe("old");
+      expect(readdirSync(mac.root)).toEqual(["Helm.app"]);
+    }
+  });
 
   test("a wrong checksum installs nothing", async () => {
     const mac = await simulate((step, args) => {

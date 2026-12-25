@@ -4,6 +4,7 @@ import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawnSync } from "node:child_process";
+import { flakyServer } from "../../../protocol/src/__tests__/flaky-server";
 import { UpdateInstaller } from "./installer";
 import { CHECKSUM_NAME, daemonAsset, desktopAssets, desktopCommandAssets, parseSha256Sums, platformKey, ReleaseClient } from "./release-client";
 
@@ -95,6 +96,52 @@ test("checks a streamed asset and rejects missing, duplicate, and tampered check
   expect(progress.at(-1)).toBe(100);
   payload = "tampered helmd";
   await expect(client.downloadVerified(release, asset, sums, join(path, "tampered"))).rejects.toThrow("checksum mismatch");
+});
+
+/** An installed daemon and a release server that breaks the connection in the middle of the archive. */
+async function interrupted(changed?: (bytes: Uint8Array) => Uint8Array) {
+  const path = await fixture();
+  const daemon = join(path, "helmd-installed");
+  const archive = join(path, "helmd.tar.gz");
+  await Promise.all([writeFile(daemon, "previous binary"), writeFile(join(path, "helmd"), "updated binary")]);
+  expect(spawnSync("tar", ["-czf", archive, "-C", path, "helmd"]).status).toBe(0);
+  const bytes = await readFile(archive);
+  const middle = Math.floor(bytes.length * 0.9);
+  const server = flakyServer(bytes, [{ upTo: middle, then: "cut" }]);
+  if (changed) server.afterFirst = { file: changed(bytes) };
+  const client = new ReleaseClient("0.1.0", { limits: { silenceMs: 60_000, maxMs: 60_000, retryMs: 0 }, fetch: async (url, init) => {
+    if (String(url).endsWith("/latest")) return response();
+    const range = new Headers(init?.headers).get("range");
+    return server.request(range ? { range } : {}, init!.signal!);
+  } });
+  const installer = new UpdateInstaller(client, { platform: "linux", arch: "x64", home: path, execPath: daemon });
+  const release = await client.release(REPO);
+  const asset = daemonAsset(release, installer.platform)!;
+  const progress: (number | undefined)[] = [];
+  return {
+    middle, server, progress, installed: () => readFile(daemon, "utf8"),
+    install: () => installer.installDaemon(release, asset, new Map([[asset.name, digest(bytes)]]), (_phase, _detail, percent) => { progress.push(percent); }),
+  };
+}
+
+test("a pod update cut at 90% continues and installs the verified archive", async () => {
+  const { server, middle, progress, install, installed } = await interrupted();
+  await install();
+  expect(await installed()).toBe("updated binary");
+  expect(server.ranges).toEqual([undefined, `bytes=${middle}-`]);
+  const shown = progress.filter((percent) => percent !== undefined);
+  expect(shown).toEqual([...shown].sort((a, b) => a - b));
+  expect(shown.at(-1)).toBe(100);
+});
+
+test("a release that changes during the download is never installed", async () => {
+  // Same length and tag: only the checksum can tell.
+  const same = await interrupted((bytes) => new Uint8Array(bytes.length));
+  await expect(same.install()).rejects.toThrow("checksum mismatch");
+  expect(await same.installed()).toBe("previous binary");
+  const longer = await interrupted((bytes) => new Uint8Array(bytes.length + 500));
+  await expect(longer.install()).rejects.toThrow("changed during the download");
+  expect(await longer.installed()).toBe("previous binary");
 });
 
 test("rejects a mismatched download URL and releases with no checksum file", async () => {
