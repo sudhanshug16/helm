@@ -148,6 +148,21 @@ export class AutomationRunsRepository {
     return this.ctx.db.run("DELETE FROM automation_runs WHERE started_at < ?", beforeIso).changes;
   }
 
+  /**
+   * Retention: delete runs that started before `beforeIso`, but always keep each automation's
+   * newest `keepLatest`, so rarely-run automations never lose their history or health.
+   */
+  pruneOld(beforeIso: string, keepLatest: number): number {
+    return this.ctx.db.run(
+      `DELETE FROM automation_runs WHERE started_at < ? AND run_id IN (
+         SELECT run_id FROM (
+           SELECT run_id, ROW_NUMBER() OVER (PARTITION BY automation_id ORDER BY started_at DESC, run_id DESC) AS n FROM automation_runs
+         ) WHERE n > ?)`,
+      beforeIso,
+      keepLatest,
+    ).changes;
+  }
+
   /** Delete every run of an automation (e.g. when the automation is deleted). */
   deleteForAutomation(automationId: string): number {
     return this.ctx.db.run("DELETE FROM automation_runs WHERE automation_id = ?", automationId).changes;

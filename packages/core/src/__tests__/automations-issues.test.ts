@@ -146,6 +146,21 @@ describe("AutomationRunsRepository", () => {
   });
 });
 
+describe("automation run retention", () => {
+  test("prunes old runs but keeps each automation's newest ones", () => {
+    const { core } = setup();
+    for (let i = 0; i < 6; i++) core.automationRuns.record(run({ runId: `busy${i}`, automationId: "busy", startedAt: `2026-12-0${i + 1}T10:00:00.000Z` }));
+    for (let i = 0; i < 2; i++) core.automationRuns.record(run({ runId: `rare${i}`, automationId: "rare", startedAt: `2026-01-0${i + 1}T10:00:00.000Z` }));
+
+    expect(core.automationRuns.pruneOld("2026-12-05T00:00:00.000Z", 3)).toBe(3);
+    expect(core.automationRuns.list().map((r) => r.runId)).toEqual(["busy5", "busy4", "busy3", "rare1", "rare0"]);
+    expect(core.automationRuns.pruneOld("2026-12-05T00:00:00.000Z", 3)).toBe(0);
+    // Recent runs survive even beyond the per-automation floor.
+    expect(core.automationRuns.pruneOld("2026-12-05T00:00:00.000Z", 1)).toBe(2);
+    expect(core.automationRuns.list().map((r) => r.runId)).toEqual(["busy5", "busy4", "rare1"]);
+  });
+});
+
 describe("AutomationKvRepository", () => {
   test("stores JSON per automation with prefix listing", () => {
     const { core, clock } = setup();
