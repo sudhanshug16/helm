@@ -9,6 +9,9 @@ import { McpOAuthError, type McpOAuthManager } from "./mcp-oauth";
 
 export const MCP_PROTOCOL_VERSION = "2025-06-18";
 
+/** Limit for each HTTP handshake step; the same as the stdio default for a request. */
+const HANDSHAKE_TIMEOUT_MS = 60_000;
+
 export { McpServerConfig };
 
 export interface McpToolInfo {
@@ -51,13 +54,20 @@ interface RequestOptions {
 
 interface Connection {
   request(method: string, params?: unknown, opts?: RequestOptions): Promise<unknown>;
-  notify(method: string, params?: unknown): Promise<void>;
+  notify(method: string, params?: unknown, opts?: RequestOptions): Promise<void>;
   close(): void;
 }
 
 function abortError(method: string, signal?: AbortSignal): Error {
   const reason = signal?.reason;
   return reason instanceof Error ? reason : new Error(`MCP ${method} aborted`);
+}
+
+class McpTimeoutError extends Error {
+  constructor(readonly method: string) {
+    super(`MCP ${method} timed out`);
+    this.name = "McpTimeoutError";
+  }
 }
 
 /** Run `fn` with a combined timeout + caller abort signal (HTTP transport). */
@@ -75,7 +85,7 @@ async function withDeadline<T>(method: string, opts: RequestOptions, fn: (signal
   try {
     return await fn(controller.signal);
   } catch (e) {
-    if (timedOut) throw new Error(`MCP ${method} timed out`);
+    if (timedOut) throw new McpTimeoutError(method);
     if (opts.signal?.aborted) throw abortError(method, opts.signal);
     throw e;
   } finally {
@@ -201,9 +211,11 @@ class HttpConnection implements Connection {
     return msg.result;
   }
 
-  async notify(method: string, params?: unknown): Promise<void> {
-    const res = await this.postAuthed({ jsonrpc: "2.0", method, ...(params === undefined ? {} : { params }) });
-    await res.body?.cancel().catch(() => undefined);
+  async notify(method: string, params?: unknown, opts: RequestOptions = {}): Promise<void> {
+    await withDeadline(method, opts, async (signal) => {
+      const res = await this.postAuthed({ jsonrpc: "2.0", method, ...(params === undefined ? {} : { params }) }, signal);
+      await res.body?.cancel().catch(() => undefined);
+    });
   }
 
   close(): void {
@@ -339,6 +351,8 @@ export class McpClientManager {
     readonly oauth?: McpOAuthManager,
     /** Connection / tool failures go here (`area: "mcp"`, never arguments or results). */
     private readonly logger?: Logger,
+    /** Limit for each HTTP handshake step (injectable for tests). */
+    private readonly handshakeTimeoutMs = HANDSHAKE_TIMEOUT_MS,
   ) {
     oauth?.attach({ get: (id) => this.get(id), list: () => this.list(), resetConnection: (id) => this.disconnect(id) });
     if (file && existsSync(file)) {
@@ -447,12 +461,19 @@ export class McpClientManager {
         cfg.transport === "http"
           ? new HttpConnection(cfg.url as string, this.secrets.resolveRecord(cfg.headers), this.fetchImpl, this.httpAuth(cfg))
           : new StdioConnection(cfg, this.secrets.resolveRecord(cfg.env), () => this.invalidateIfSame(id, p));
-      await conn.request("initialize", {
-        protocolVersion: MCP_PROTOCOL_VERSION,
-        capabilities: {},
-        clientInfo: { name: "helmd", version: "0.1.0" },
-      });
-      await conn.notify("notifications/initialized");
+      // Stdio keeps its own default request timeout.
+      const limit: RequestOptions = cfg.transport === "http" ? { timeoutMs: this.handshakeTimeoutMs } : {};
+      try {
+        await conn.request("initialize", {
+          protocolVersion: MCP_PROTOCOL_VERSION,
+          capabilities: {},
+          clientInfo: { name: "helmd", version: "0.1.0" },
+        }, limit);
+        await conn.notify("notifications/initialized", undefined, limit);
+      } catch (e) {
+        if (e instanceof McpTimeoutError) throw new Error(`MCP server '${id}' did not respond to ${e.method} (timed out)`);
+        throw e;
+      }
       return conn;
     })();
     this.connections.set(id, p);
@@ -468,6 +489,21 @@ export class McpClientManager {
   }
 
   /**
+   * Wait for a connection, but let an HTTP caller stop at its own `deadline`. The handshake is
+   * shared, so it keeps running for the other callers, up to its own limit.
+   */
+  private waitForConnection(id: string, conn: Promise<Connection>, deadline?: number): Promise<Connection> {
+    if (deadline === undefined || this.servers.get(id)?.transport !== "http") return conn;
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(
+        () => reject(new Error(`MCP server '${id}' did not respond while connecting (timed out)`)),
+        Math.max(1, deadline - Date.now()),
+      );
+      void conn.then(resolve, reject).finally(() => clearTimeout(timer));
+    });
+  }
+
+  /**
    * Run one operation against server `id`; if the Streamable HTTP server answers
    * 404 for a stale `Mcp-Session-Id` (e.g. after the server restarted), drop the
    * cached connection, re-initialize a fresh session, and retry once.
@@ -478,7 +514,7 @@ export class McpClientManager {
     opts: { signal?: AbortSignal; deadline?: number } = {},
   ): Promise<T> {
     const connPromise = this.connect(id);
-    const conn = await connPromise;
+    const conn = await this.waitForConnection(id, connPromise, opts.deadline);
     try {
       return await op(conn);
     } catch (e) {
@@ -486,7 +522,7 @@ export class McpClientManager {
       this.invalidateIfSame(id, connPromise);
       if (opts.signal?.aborted || (opts.deadline !== undefined && Date.now() >= opts.deadline)) throw e;
       this.logger?.info("mcp session expired; re-initializing", { area: "mcp", serverId: id });
-      const fresh = await this.connect(id);
+      const fresh = await this.waitForConnection(id, this.connect(id), opts.deadline);
       return op(fresh);
     }
   }
