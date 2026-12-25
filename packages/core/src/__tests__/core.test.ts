@@ -1,9 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { AgentRun, DEFAULT_MAIN_AGENT_ID, HelmStreamEvent, RpcMethods, Task, Thread, ThreadMessage, helmAgentTemplate, newId } from "@helm/protocol";
+import { AgentRun, AgentRunStatus, DEFAULT_MAIN_AGENT_ID, HelmStreamEvent, RpcMethods, TERMINAL_RUN_STATUSES, Task, Thread, ThreadMessage, helmAgentTemplate, newId } from "@helm/protocol";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { HelmCore } from "../core";
+import type { SqlParam } from "../db/database";
+import { OpLogEngine } from "../oplog/sync";
 import { createRpcHandlers, dispatchRpc } from "../rpc";
 import { HelmError } from "../util/errors";
 import { testClock } from "./helpers";
@@ -23,6 +25,30 @@ describe("bootstrap", () => {
       expect(core.exportOpsSince()).toEqual([]);
     } finally {
       core.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("only an empty op log is seeded, and opening a database does not count its ops", () => {
+    const dir = mkdtempSync(join(tmpdir(), "helm-core-"));
+    const count = OpLogEngine.prototype.count;
+    OpLogEngine.prototype.count = () => {
+      throw new Error("counted the op log");
+    };
+    try {
+      const used = join(dir, "used.sqlite");
+      const before = HelmCore.open(used);
+      expect(before.oplog.isEmpty()).toBe(true);
+      before.createTask({ title: "Written before seeding" });
+      expect(before.oplog.isEmpty()).toBe(false);
+      before.close();
+      for (const [path, roles] of [[used, 0], [join(dir, "new.sqlite"), 1]] as const) {
+        const core = HelmCore.open(path, { seedDefaults: true });
+        expect(core.listRoles()).toHaveLength(roles);
+        core.close();
+      }
+    } finally {
+      OpLogEngine.prototype.count = count;
       rmSync(dir, { recursive: true, force: true });
     }
   });
@@ -378,6 +404,86 @@ describe("events & connectors", () => {
     expect(core.events.getConnector(connector.id)?.lastEventAt).toBeDefined();
     const crumbs = core.getTask(first.task?.id as string).breadcrumbs.map((b) => b.kind);
     expect(crumbs).toEqual(["task_created", "event_linked"]);
+    core.close();
+  });
+});
+
+describe("active runs", () => {
+  const seedRuns = () => {
+    const core = new HelmCore({ clock: testClock().clock, seedDefaults: true });
+    const agentId = roleId(core, "helm");
+    const threadId = core.createThread({ title: "Runs" }).id;
+    // Two rounds in one instant, so order depends on the tie-break. The *_paused statuses stand for ones only a newer pod knows.
+    const statuses = [...AgentRunStatus.options, "a_paused", "cz_paused", "e_paused", "zz_paused"];
+    const runs = [...statuses, ...statuses.toReversed()].map((status) => {
+      const { id } = core.startRun({ agentId, threadId });
+      core.db.run("UPDATE agent_runs SET status = ? WHERE id = ?", status, id);
+      return { id: id as string, status };
+    });
+    return { core, runs };
+  };
+
+  test("are every status that is not terminal, unknown ones included, in creation order", () => {
+    const { core, runs } = seedRuns();
+    const expected = runs.filter((r) => !(TERMINAL_RUN_STATUSES as readonly string[]).includes(r.status));
+    expect(core.listActiveRuns().map((r) => ({ id: r.id as string, status: r.status as string }))).toEqual(expected);
+    core.close();
+  });
+
+  test("are found through the status index, not by reading every run", () => {
+    const { core } = seedRuns();
+    const all = core.db.all.bind(core.db);
+    let plan: string[] = [];
+    core.db.all = <T,>(sql: string, ...params: SqlParam[]): T[] => {
+      plan = all<{ detail: string }>(`EXPLAIN QUERY PLAN ${sql}`, ...params).map((r) => r.detail);
+      return all<T>(sql, ...params);
+    };
+    core.listActiveRuns();
+    expect(plan.some((d) => d.includes("idx_agent_runs_status"))).toBe(true);
+    expect(plan.filter((d) => d.startsWith("SCAN"))).toEqual([]);
+    core.close();
+  });
+});
+
+describe("transcriptAfter", () => {
+  /** The full-transcript version it replaced. */
+  const reference = (core: HelmCore, threadId: string, afterId: string | undefined, limit: number) => {
+    const all = core.threads.transcript(threadId);
+    const at = all.findIndex((m) => m.id === afterId);
+    const fresh = afterId === undefined ? all : at >= 0 ? all.slice(at + 1) : all.filter((m) => m.id > afterId);
+    return fresh.slice(0, limit).map(({ id, authorType, authorId, authorName, content, createdAt }) => ({ id, authorType, authorId, authorName, content, createdAt }));
+  };
+
+  test("matches slicing the full transcript for random chats, task threads and forks", () => {
+    let seed = 20261225;
+    const rand = (n: number) => (seed = (seed * 48271) % 2147483647) % n;
+    const core = new HelmCore({ seedDefaults: true });
+    for (let round = 0; round < 12; round++) {
+      const chat = core.createThread({ title: "Chat" }).id;
+      const task = core.createTask({ title: "Task" }).id;
+      const taskThread = core.createThread({ kind: "task_thread", taskId: task }).id;
+      const chatIds: string[] = [];
+      for (let i = 0; i < 30; i++) {
+        // Few distinct instants, in random order: many ties, and ids that disagree with time.
+        const message = {
+          content: `m${i}`, authorType: rand(2) ? "owner" as const : "agent" as const, authorId: `a${rand(3)}`, authorName: rand(2) ? "Name" : undefined,
+          createdAt: `2026-12-25T10:00:0${rand(6)}.000Z`,
+          toolCalls: rand(3) ? [] : [{ id: `c${i}`, tool: "shell", input: {}, status: "succeeded" as const, output: "x".repeat(50) }],
+        };
+        chatIds.push(core.replyToThread(chat, message).id);
+        core.postTaskMessage(task, message);
+      }
+      const fork = core.threads.branch(chat, chatIds[rand(chatIds.length)]!).id;
+      const ids = [chat, taskThread, fork].flatMap((id) => core.threads.transcript(id).map((m) => m.id as string));
+      const missing = [newId("message"), "msg_0", "msg_zzz", `${ids[rand(ids.length)]}0`];
+      // Every thread is asked about every id, so most cursors belong to another thread or table.
+      for (const threadId of [chat, taskThread, fork]) {
+        for (const afterId of [undefined, ...ids, ...missing]) {
+          const limit = [1, 5, 41][rand(3)]!;
+          expect(core.threads.transcriptAfter(threadId, afterId, limit)).toEqual(reference(core, threadId, afterId, limit));
+        }
+      }
+    }
     core.close();
   });
 });

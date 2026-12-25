@@ -153,14 +153,28 @@ export class AutomationRunsRepository {
    * newest `keepLatest`, so rarely-run automations never lose their history or health.
    */
   pruneOld(beforeIso: string, keepLatest: number): number {
-    return this.ctx.db.run(
-      `DELETE FROM automation_runs WHERE started_at < ? AND run_id IN (
-         SELECT run_id FROM (
-           SELECT run_id, ROW_NUMBER() OVER (PARTITION BY automation_id ORDER BY started_at DESC, run_id DESC) AS n FROM automation_runs
-         ) WHERE n > ?)`,
-      beforeIso,
-      keepLatest,
-    ).changes;
+    const { db } = this.ctx;
+    return db.tx(() => {
+      let removed = 0;
+      // Only automations with a run past the cutoff. `+` keeps SQLite on the `started_at` index: a plain DISTINCT walks every run.
+      const due = db.all<{ id: string }>("SELECT DISTINCT +automation_id AS id FROM automation_runs WHERE started_at < ?", beforeIso);
+      for (const { id } of due) {
+        const newestExtra = db.get<{ started_at: string; run_id: string }>(
+          "SELECT started_at, run_id FROM automation_runs WHERE automation_id = ? ORDER BY started_at DESC, run_id DESC LIMIT 1 OFFSET ?",
+          id,
+          keepLatest,
+        );
+        if (!newestExtra) continue;
+        removed += db.run(
+          "DELETE FROM automation_runs WHERE automation_id = ? AND started_at < ? AND (started_at, run_id) <= (?, ?)",
+          id,
+          beforeIso,
+          newestExtra.started_at,
+          newestExtra.run_id,
+        ).changes;
+      }
+      return removed;
+    });
   }
 
   /** Delete every run of an automation (e.g. when the automation is deleted). */
