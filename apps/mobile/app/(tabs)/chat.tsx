@@ -330,7 +330,8 @@ export default function Chat() {
         ) : dictation.phase === "transcribing" || dictation.phase === "sending" ? (
           <View style={{ flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 12 }}>
             <ActivityIndicator color={c.violet} />
-            <Text style={s.body}>{dictation.phase === "sending" ? "Sending to agent…" : "Transcribing…"}</Text>
+            <Text style={[s.body, { flex: 1 }]}>{dictation.phase === "sending" ? "Sending to agent…" : "Transcribing…"}</Text>
+            {dictation.phase === "transcribing" && <Button label="Cancel" size="sm" tone="ghost" onPress={() => { void controller.cancelRecording(); setTalkOpen(false); }} />}
           </View>
         ) : dictation.phase === "error" ? (
           <Banner

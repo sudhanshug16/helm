@@ -60,6 +60,8 @@ interface Recording {
   /** The pod it was recorded for, or the one the owner last sent it to with Retry. It never goes to another by itself. */
   podUrl: string;
   mode: DictationMode;
+  /** Ends the upload when the recording is discarded. */
+  upload?: AbortController;
   audio?: CapturedAudio;
   /** Set once transcribed; the audio is released then. */
   transcript?: { text: string; provider: string; latencyMs: number; messageId: MessageId };
@@ -368,14 +370,16 @@ export class DictationController {
     }
   }
 
+  /** Also while it is being uploaded or transcribed; a request already handed to an agent cannot be taken back. */
   async cancelRecording() {
-    if (this.snapshot.phase === "recording") await this.discard();
+    if (this.snapshot.phase === "recording" || this.snapshot.phase === "transcribing") await this.discard();
   }
 
   /** Drops the recording at any stage. A reply that still arrives for it is ignored. */
   private async discard() {
     const capture = this.capture;
     this.capture = undefined;
+    this.current?.upload?.abort();
     this.current = undefined;
     this.update({ phase: "idle", level: 0, durationMs: 0, lastError: undefined, retryable: false });
     await capture?.cancel().catch(() => undefined);
@@ -451,10 +455,11 @@ export class DictationController {
         const earlier = recording.unconfirmed ? await this.findTranscript(recording.id) : undefined;
         if (!earlier && changed()) throw new Error("Pod connection changed");
         if (this.current !== recording) return DISCARDED;
+        recording.upload = new AbortController();
         const result = earlier ?? await this.pod.callSystem("dictation.transcribe", {
           entryId: recording.id, audioBase64: audio.audioBase64, mimeType: audio.mimeType,
           durationMs: Math.round(audio.durationMs), appName: APP_NAME,
-        });
+        }, recording.upload.signal);
         if (this.current !== recording) return DISCARDED;
         if (!changed()) this.recordEntry(result.entry);
         if (!result.text.trim()) return this.fail("No speech was detected", false);

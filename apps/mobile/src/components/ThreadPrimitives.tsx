@@ -441,7 +441,8 @@ export function VoiceComposer({
       {working && (
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingHorizontal: 4 }}>
           <StatusDot color={c.accent} pulse />
-          <Text style={{ color: c.muted, fontSize: 13 }}>Transcribing…</Text>
+          <Text style={{ color: c.muted, fontSize: 13, flex: 1 }}>Transcribing…</Text>
+          <Button label="Cancel" size="sm" tone="ghost" onPress={() => { setOwns(false); void controller.cancelRecording(); }} />
         </View>
       )}
       {failed && (
