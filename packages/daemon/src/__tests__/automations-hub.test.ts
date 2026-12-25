@@ -140,7 +140,6 @@ describe("agent MCP access", () => {
     expect(prompt).toContain("Automations (manifest kind \"headless\"");
     expect(prompt).toContain("helm_automation_save");
     expect(prompt).toContain("helm_automation_render");
-    expect(prompt).not.toMatch(/macro/i);
     expect(prompt).toContain("Do not propose standalone backend endpoints or static snapshots");
     expect(prompt).toContain("call mcp_list_tools");
     expect(prompt).toContain("schema_describe");

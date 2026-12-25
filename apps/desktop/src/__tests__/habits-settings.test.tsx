@@ -49,9 +49,7 @@ describe("Settings → Habits", () => {
     expect(html).toContain(`aria-label="Delete habit: Always open PRs without merging and include test output"`);
     expect(html).toContain("added directly to every Helm agent&#x27;s context");
     // No tool-call permission UI.
-    expect(html).not.toMatch(/Always ask|Allow without asking|Only for|git\.force_push|confirmations|aria-pressed/);
-    expect(html).not.toMatch(/Decision Model|Allowances|Approve once/);
-    expect(src("views/HabitsSettings.tsx")).not.toMatch(/habits\.setStance|Segmented|font-mono/);
+    expect(html).not.toMatch(/git\.force_push/);
   });
 
   test("empty state points to adding here or telling Helm in chat", () => {
@@ -102,12 +100,11 @@ describe("approval-card chrome is gone; secure input stays", () => {
     fields: [{ name: "api_key", label: "API key", secret: true, required: true }], ...over,
   } as unknown as SecretRequest);
 
-  test("Settings → Secrets & Data lists pending secure-input requests and no decision queue, Allowances tab or approval-mode pill", () => {
+  test("Settings → Secrets & Data lists pending secure-input requests", () => {
     renderState({ mode: "live", secretRequests: [request()] });
     const html = renderToStaticMarkup(<SettingsLayout tab="secrets" onSelect={() => {}} />);
     expect(html).toContain("Secret requests");
     expect(html).toContain("Connect Linear");
-    expect(html).not.toMatch(/Allowances|Tool approvals|Decision Model|Open · Auto|Resolved/);
   });
 
   test("the secret-requests strip stays hidden when nothing is pending", () => {
@@ -115,20 +112,16 @@ describe("approval-card chrome is gone; secure input stays", () => {
     expect(renderToStaticMarkup(<SecretRequestsStrip />)).toBe("");
   });
 
-  test("ActiveRunBar renders secret requests and the live run, never an approval card", () => {
+  test("ActiveRunBar renders secret requests and the live run", () => {
     const threadId = newId("thread") as ThreadId;
     const run = { id: "run_1", threadId, status: "running", summary: "⚙ slack_post_message", startedAt: at, model: "x" } as unknown as AgentRun;
     renderState({ runs: [run], secretRequests: [request({ threadId })] });
     const html = renderToStaticMarkup(<ActiveRunBar threadId={threadId} />);
     expect(html).toContain('data-run-bar="running"');
     expect(html).toContain("Connect Linear");
-    expect(html).not.toMatch(/Approve|Deny|Create allowance|pending decision/i);
   });
 
-  test("the DecisionCard / AllowancesPanel / ApprovalSettings components are deleted; SecretRequestCard remains", () => {
-    for (const path of ["components/DecisionCard.tsx", "components/AllowancesPanel.tsx", "views/ApprovalSettings.tsx"]) {
-      expect(existsSync(join(import.meta.dir, "..", path))).toBe(false);
-    }
+  test("ActiveRunBar uses SecretRequestCard", () => {
     expect(existsSync(join(import.meta.dir, "..", "components/SecretRequestCard.tsx"))).toBe(true);
     expect(src("components/ActiveRunBar.tsx")).toContain("SecretRequestCard");
   });

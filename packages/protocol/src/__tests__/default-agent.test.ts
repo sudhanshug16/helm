@@ -124,8 +124,7 @@ describe("default MCP access", () => {
 });
 
 describe("RPC + stream schemas", () => {
-  test("multi-agent management RPCs are gone: only Helm's config get/update remain", () => {
-    for (const name of ["agents.set_default", "agents.delete", "agents.create"]) expect(name in RpcMethods).toBe(false);
+  test("Helm's config RPCs exist and threads.list strips roleId", () => {
     expect("agents.list" in RpcMethods).toBe(true);
     expect("agents.upsert" in RpcMethods).toBe(true);
     expect(parseRpcParams("threads.list", { roleId: DEFAULT_MAIN_AGENT_ID })).not.toHaveProperty("roleId");

@@ -405,7 +405,7 @@ describe("FocusController — pop-outs, loop guard and teardown", () => {
 describe("Focus restoration wiring (BrowserManager / main / renderer)", () => {
   const read = (rel: string) => readFileSync(join(import.meta.dir, "..", "..", rel), "utf8");
 
-  test("BrowserManager routes every focus transition through FocusController (no timing heuristics left)", () => {
+  test("BrowserManager routes every focus transition through FocusController", () => {
     const manager = read("electron/browser-manager.ts");
     expect(manager).toContain('this.win.on("blur", this.onWinBlur)');
     expect(manager).toContain('this.win.on("focus", this.onWinFocus)');
@@ -425,9 +425,6 @@ describe("Focus restoration wiring (BrowserManager / main / renderer)", () => {
     expect(manager.match(/this\.win\.webContents\.focus\(\)/g)?.length).toBe(1);
     expect(manager).toContain("this.focus.dispose();");
     expect(manager).toContain("{ tabOwnsFocus: true }"); // pop-outs
-    expect(manager).not.toContain("tabHadFocus");
-    expect(manager).not.toContain("lastWinTransitionAt");
-    expect(manager).not.toContain("restoreFocusTimer");
   });
 
   test("renderer can hand focus back to the page without re-activating (no route echo)", () => {

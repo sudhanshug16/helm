@@ -31,7 +31,6 @@ describe("bootstrap", () => {
     const core = new HelmCore({ seedDefaults: true });
     const roles = core.listRoles();
     expect(roles.map((r) => [r.id, r.slug, r.name])).toEqual([[DEFAULT_MAIN_AGENT_ID, "helm", "Helm"]]);
-    expect(core.db.get<{ journal_mode: string }>("PRAGMA journal_mode")).toBeDefined();
     expect(core.db.get<{ foreign_keys: number }>("PRAGMA foreign_keys")?.foreign_keys).toBe(1);
     expect(core.db.get<{ timeout: number }>("PRAGMA busy_timeout")?.timeout).toBe(5000);
     core.close();

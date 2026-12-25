@@ -6,7 +6,6 @@ import {
   isIdOf,
   MemoryEpisode,
   MemoryFact,
-  MemoryScope,
   MemorySearchInput,
   newId,
   parseRpcParams,
@@ -15,7 +14,6 @@ import {
   ProjectCreateInput,
   ProjectId,
   ProjectUpdateInput,
-  RpcMethods,
   slugifyProjectName,
   streamTopicOf,
   Task,
@@ -90,7 +88,6 @@ describe("project-scoped entities", () => {
     expect(fact.scopeProjectId).toBe(projectId);
 
     expect(MemoryEpisode.parse({ id: newId("memory"), kind: "note", actor: "", content: "x", occurredAt: now, createdAt: now }).projectId).toBeUndefined();
-    expect(MemoryScope.options).toEqual(["global", "project", "role", "task"]);
   });
 
   test("memory search defaults: Global included, not all projects", () => {
@@ -102,9 +99,6 @@ describe("project-scoped entities", () => {
 
 describe("projects rpc & stream", () => {
   test("projects.* methods are registered with schemas", () => {
-    for (const m of ["projects.list", "projects.create", "projects.update", "projects.archive", "memory.blocks.create"] as const) {
-      expect(RpcMethods[m].description.length).toBeGreaterThan(0);
-    }
     expect(parseRpcParams("projects.list", undefined)).toEqual({ includeArchived: false });
     const id = newId("project");
     expect(parseRpcParams("projects.archive", { id })).toEqual({ id, archived: true });

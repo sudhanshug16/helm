@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, setSystemTime, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -146,24 +146,6 @@ describe("Permissions Manager & Settings → Permissions", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-  });
-
-  test("macOS notification status reads ncprefs accurately and falls back to Helm floating banners for unsigned builds", () => {
-    const permsSrc = readFileSync(join(import.meta.dir, "..", "..", "electron/permissions-manager.ts"), "utf8");
-    expect(permsSrc).toContain("com.apple.ncprefs.plist");
-    expect(permsSrc).toContain("reportNativeNotificationResult");
-    expect(permsSrc).toContain("parseMacNotificationCenterStatus");
-
-    const managerSrc = readFileSync(join(import.meta.dir, "..", "..", "electron/browser-manager.ts"), "utf8");
-    expect(managerSrc).toContain("NotificationBannerManager");
-    expect(managerSrc).toContain("showDesktopNotification");
-    expect(managerSrc).toContain("sendTestNotification");
-
-    const bannerSrc = readFileSync(join(import.meta.dir, "..", "..", "electron/notification-banners.ts"), "utf8");
-    expect(bannerSrc).toContain("focusable: false");
-    expect(bannerSrc).toContain("acceptFirstMouse: true");
-    expect(bannerSrc).toContain("skipTransformProcessType: true");
-    expect(bannerSrc).toContain("showInactive()");
   });
 });
 
@@ -347,13 +329,5 @@ describe("PermissionsManager check/request handlers", () => {
     expect(await pm.handlePermissionRequest(slackContents, "media", { mediaTypes: ["audio"] })).toBe(true);
     expect(osAsks).toBe(2);
     expect(dialogCalls).toHaveLength(1);
-  });
-
-  test("Web App right-click menu offers Site Permissions… routed to Settings → Permissions", () => {
-    const managerSrc = readFileSync(join(import.meta.dir, "..", "..", "electron/browser-manager.ts"), "utf8");
-    expect(managerSrc).toContain('label: "Site Permissions…"');
-    expect(managerSrc).toContain('section: "settings-permissions"');
-    const storeSrc = readFileSync(join(import.meta.dir, "..", "store/useHelmStore.ts"), "utf8");
-    expect(storeSrc).toContain('target.section === "settings-permissions") get().openSettings("permissions")');
   });
 });

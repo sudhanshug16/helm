@@ -156,7 +156,11 @@ describe("AcpModelRegistry", () => {
     const crash = await registry({ MOCK_MODELS_MODE: "crash" }).reg.get(q);
     expect(crash.source).toBe("catalog");
     expect(crash.note).toContain("exited");
-    const codex = await registry({ PATH: join(work, "empty-path") }).reg.get({ preset: "codex-acp" });
+    // A stub `npx` first on PATH: the real one (found in /usr/local/bin on CI) would download the adapter from npm.
+    const npxBin = join(work, "npx-bin");
+    mkdirSync(npxBin, { recursive: true });
+    writeFileSync(join(npxBin, "npx"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    const codex = await registry({ PATH: npxBin }).reg.get({ preset: "codex-acp" });
     expect(codex.source).toBe("catalog");
     expect(codex.models.map((m) => m.id)).toContain("gpt-6.2-sol");
   });

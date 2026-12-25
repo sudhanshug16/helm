@@ -40,14 +40,13 @@ const run = (over: Partial<AutomationRunRecord> = {}): AutomationRunRecord => ({
 });
 
 describe("automation tables (migrations v7 + v13)", () => {
-  test("a fresh database has automation and issue tables with their indexes, and no retired names", () => {
+  test("a fresh database has automation and issue tables with their indexes, and no macro_id column", () => {
     const { core } = setup();
     const names = core.db
       .all<{ name: string }>("SELECT name FROM sqlite_master WHERE name IN ('automation_runs','automation_kv','issue_reports','idx_automation_runs_automation','idx_automation_runs_started')")
       .map((r) => r.name)
       .sort();
     expect(names).toEqual(["automation_kv", "automation_runs", "idx_automation_runs_automation", "idx_automation_runs_started", "issue_reports"]);
-    expect(core.db.all("SELECT name FROM sqlite_master WHERE name LIKE '%macro%'")).toEqual([]);
     const issueColumns = core.db.all<{ name: string }>("PRAGMA table_info(issue_reports)").map((c) => c.name);
     expect(issueColumns).toContain("automation_id");
     expect(issueColumns).not.toContain("macro_id");

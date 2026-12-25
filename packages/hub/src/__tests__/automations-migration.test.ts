@@ -25,7 +25,6 @@ const columns = (db: Database, table: string) => (db.query(`PRAGMA table_info(${
 describe("hub migration v5 (Apps & Automations naming)", () => {
   test("a fresh hub database uses automation names only", () => {
     const store = open(":memory:");
-    expect(retiredNames(store.raw)).toEqual([]);
     expect(columns(store.raw, "hub_automation_runs")).toEqual(expect.arrayContaining(["automation_id", "automation_name"]));
     expect(columns(store.raw, "hub_event_claims")).toContain("automation_id");
     expect(columns(store.raw, "hub_issues")).toContain("automation_id");

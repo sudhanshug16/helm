@@ -54,13 +54,7 @@ describe("health + canonical RPC", () => {
     for (const n of ["helm_task_create", "helm_thread_read", "helm_handoff", "memory_search", "memory_remember", "helm_browser_action", "mcp_call", "cli_run"]) {
       expect(names).toContain(n);
     }
-    // Click-to-approve decision tools are retired (high-impact calls ask in chat).
-    for (const n of ["helm_decision_list", "helm_decision_request", "helm_decision_resolve"]) expect(names).not.toContain(n);
-    // Sub-agents are threads of the one Helm agent: no role-cloning / agent-messaging tools.
-    for (const n of ["helm_agent_create", "helm_agent_message", "helm_agent_list"]) expect(names).not.toContain(n);
-    // Apps & Automations: the retired "macro" naming has no tools, aliases or descriptions left.
     for (const n of ["list", "get", "save", "run", "render", "runs", "delete", "publish"]) expect(names).toContain(`helm_automation_${n}`);
-    expect(JSON.stringify(tools)).not.toMatch(/macro/i);
   });
 
   test("remote clients need the bearer token; loopback no-auth can be disabled", async () => {

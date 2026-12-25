@@ -7,7 +7,7 @@ import { z } from "zod";
 import { InternalCompleteError } from "../agents/internal-model";
 import { isSystemInternalEvent } from "../agents/runtime";
 import type { LlmRequest } from "../llm/router";
-import { cleanupDirs, startDaemon, type TestDaemon } from "./helpers";
+import { cleanupDirs, startDaemon, until, type TestDaemon } from "./helpers";
 
 const MOCK_CODEX = join(import.meta.dir, "fixtures", "mock-codex-app-server.ts");
 const work = mkdtempSync(join(tmpdir(), "helm-internal-complete-"));
@@ -140,7 +140,7 @@ describe("AgentRuntime.complete (codex default)", () => {
     // The mock's default turn runs a shell command before answering.
     const err = await expectInternalError(t.daemon.runtime.complete({ purpose: "memory_writer", system: "s", user: "list files" }), "tool_use");
     expect(t.daemon.core.runs.get(err.runId!)?.status).toBe("failed");
-    expect(inbound("turn/interrupt").length).toBeGreaterThan(0);
+    await until(() => inbound("turn/interrupt").length > 0); // the mock logs it a moment after the run settles
   });
 
   test("Stop on the run (runs.cancel) cancels the in-flight request", async () => {

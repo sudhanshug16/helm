@@ -224,8 +224,15 @@ export class OpLogEngine {
 
   /** Highest contiguous `pod_seq` held for every pod this pod knows about. */
   getCursor(): SyncCursor {
+    // Skip-scan over the UNIQUE(pod_id, pod_seq) index: one seek per pod instead of reading every op.
     const rows = this.db.all<{ pod_id: string; s: number }>(
-      "SELECT pod_id, MAX(pod_seq) AS s FROM op_log GROUP BY pod_id ORDER BY pod_id",
+      `WITH RECURSIVE known(pod_id) AS (
+         SELECT MIN(pod_id) FROM op_log
+         UNION ALL
+         SELECT (SELECT MIN(o.pod_id) FROM op_log o WHERE o.pod_id > known.pod_id) FROM known WHERE known.pod_id IS NOT NULL
+       )
+       SELECT pod_id, (SELECT MAX(o.pod_seq) FROM op_log o WHERE o.pod_id = known.pod_id) AS s
+       FROM known WHERE pod_id IS NOT NULL ORDER BY pod_id`,
     );
     return Object.fromEntries(rows.map((r) => [r.pod_id, r.s]));
   }
@@ -236,16 +243,45 @@ export class OpLogEngine {
    * order, so truncating at `limit` never creates gaps.
    */
   exportOpsSince(cursor: SyncCursor = {}, limit = 10_000): OpLogEntry[] {
+    const from = this.firstMissingRow(cursor);
+    if (from === undefined) return [];
     const { filter, params } = cursorFilter(cursor);
     return this.db
-      .all<OpRow>(`SELECT * FROM op_log ${filter} ORDER BY seq LIMIT ?`, ...params, Math.max(1, limit))
+      .all<OpRow>(
+        `SELECT * FROM op_log WHERE seq >= ? ${filter ? `AND ${filter}` : ""} ORDER BY seq LIMIT ?`,
+        from,
+        ...params,
+        Math.max(1, limit),
+      )
       .map(rowToEntry);
   }
 
   /** How many ops `exportOpsSince(cursor)` would return without a limit (the backfill denominator). */
   countOpsSince(cursor: SyncCursor = {}): number {
-    const { filter, params } = cursorFilter(cursor);
-    return this.db.get<{ n: number }>(`SELECT COUNT(*) AS n FROM op_log ${filter}`, ...params)?.n ?? 0;
+    let total = 0;
+    for (const podId of Object.keys(this.getCursor())) {
+      total +=
+        this.db.get<{ n: number }>("SELECT COUNT(*) AS n FROM op_log WHERE pod_id = ? AND pod_seq > ?", podId, cursorSeq(cursor, podId))?.n ?? 0;
+    }
+    return total;
+  }
+
+  /**
+   * Local arrival position of the first op `cursor` is missing, or undefined when it is up to date.
+   * Peers poll every few seconds and are almost always up to date, so this must stay index-only.
+   */
+  private firstMissingRow(cursor: SyncCursor): number | undefined {
+    let first: number | undefined;
+    for (const podId of Object.keys(this.getCursor())) {
+      // Each pod's ops arrive in chain order, so its lowest missing pod_seq is also its earliest row.
+      const row = this.db.get<{ seq: number }>(
+        "SELECT seq FROM op_log WHERE pod_id = ? AND pod_seq > ? ORDER BY pod_seq LIMIT 1",
+        podId,
+        cursorSeq(cursor, podId),
+      );
+      if (row && (first === undefined || row.seq < first)) first = row.seq;
+    }
+    return first;
   }
 
   /**
@@ -552,10 +588,16 @@ export class OpLogEngine {
   }
 }
 
+/** The usable sequence for a pod in a peer-supplied cursor; anything unknown or malformed means "has nothing". */
+function cursorSeq(cursor: SyncCursor, podId: string): number {
+  const s = Object.hasOwn(cursor, podId) ? cursor[podId] : undefined;
+  return s !== undefined && Number.isSafeInteger(s) && s > 0 ? s : 0;
+}
+
 function cursorFilter(cursor: SyncCursor): { filter: string; params: (string | number)[] } {
   const known = Object.entries(cursor).filter(([, s]) => Number.isSafeInteger(s) && s > 0);
   return {
-    filter: known.length ? `WHERE CASE pod_id ${known.map(() => "WHEN ? THEN pod_seq > ?").join(" ")} ELSE 1 END` : "",
+    filter: known.length ? `CASE pod_id ${known.map(() => "WHEN ? THEN pod_seq > ?").join(" ")} ELSE 1 END` : "",
     params: known.flatMap(([pod, s]) => [pod, s]),
   };
 }

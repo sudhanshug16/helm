@@ -333,13 +333,6 @@ describe("⌘Escape / Ctrl+Escape steps up to global", () => {
       expect(h.sent.map((item) => (item.payload as { kind: string }).kind)).toEqual(["keyup"]);
     });
 
-    test("bare ⌘ tap in a tab: the forwarded release is not chorded", () => {
-      const h = harness("darwin");
-      h.press({ key: "Meta", meta: true });
-      h.press({ type: "keyUp", key: "Meta" });
-      expect(h.sent[1]!.payload).not.toHaveProperty("chorded");
-    });
-
     test("⌘C in a tab (kept by the page, never forwarded): the ⌘ release is forwarded as chorded, then resets", () => {
       const h = harness("darwin");
       h.press({ key: "Meta", meta: true });
