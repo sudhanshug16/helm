@@ -188,7 +188,7 @@ const WS_BACKPRESSURE_LIMIT = 16 * 1024 * 1024;
 /** A backlog tops the socket up to this much, leaving the rest of the limit for live events and RPC results. */
 const WS_BACKLOG_HIGH_WATER = 1024 * 1024;
 
-/** Longest silence on an HTTP connection. Bun also counts the time a body takes to arrive, however steadily: see `readJson`. */
+/** Longest silence on an HTTP connection. Bun also closes one whose body arrives very slowly: see `readJson`. */
 const HTTP_IDLE_SEC = 120;
 
 type Env = { Variables: Record<string, never>; Bindings: { ip?: string; allowSecretWait?: () => void; bodyArriving?: () => void } };

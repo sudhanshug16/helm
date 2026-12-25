@@ -37,8 +37,8 @@ export function limitBody(limitFor: (path: string) => number): MiddlewareHandler
 const SLOW_BODY_BYTES = 64 * 1024;
 
 /**
- * `req.json()`, calling `arriving` for every piece of a large body. Bun closes a connection whose body takes longer
- * than the idle timeout even while it is still arriving, so the caller has to restart that timeout.
+ * `req.json()`, calling `arriving` for every piece of a large body. Below about 100 kbit/s
+ * Bun counts a body that is still arriving as idle and closes the connection, so the caller has to restart its timeout.
  */
 export async function readJson(req: Request, arriving: () => void = () => {}): Promise<unknown> {
   if (!req.body || Number(req.headers.get("content-length")) <= SLOW_BODY_BYTES) return req.json();
