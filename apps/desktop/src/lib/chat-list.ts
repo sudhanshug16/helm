@@ -1,4 +1,5 @@
 import { redactChatDebugText, type Attachment, type Task, type Thread, type ThreadBulkAction, type ThreadId, type ThreadMessage } from "@helm/protocol";
+import { perArray } from "./per-array";
 
 /** The Chats rail filter (`Recent` | `Unread` | `Archived`). */
 export type ChatListFilter = "active" | "unread" | "archived";
@@ -52,8 +53,8 @@ export function draftChatTitle(content: string, max = 60, attachments: readonly 
 export const SIDEBAR_CHAT_LIMIT = 5;
 
 export interface SidebarRecentChats {
-  /** At most `limit` chats: unread first (newest first), then the most recent read ones. */
-  items: Thread[];
+  /** At most `SIDEBAR_CHAT_LIMIT` chats: unread first (newest first), then the most recent read ones. */
+  items: readonly Thread[];
   /** Unread active chats, main threads included (the `Chat` badge). */
   totalUnread: number;
   /** Unread chats that didn't fit in `items` (main threads excluded: `Chat` itself opens main). */
@@ -67,19 +68,19 @@ export const isListedChat = (thread: Thread) => thread.status === "active" && !t
 
 /**
  * The chats nested under `Chat` in the left sidebar (Arc-style). Unread chats win the slots, then the most
- * recently active read chats fill the rest, so the sidebar never grows past `limit` rows. Main threads are
- * left out (the `Chat` row opens main) but still count toward `totalUnread`.
+ * recently active read chats fill the rest, so the sidebar never grows past `SIDEBAR_CHAT_LIMIT` rows. Main threads
+ * are left out (the `Chat` row opens main) but still count toward `totalUnread`. Several selectors read this on every
+ * store write, so they share one result per `threads` array.
  */
-export function sidebarRecentChats(threads: readonly Thread[], opts: { limit?: number } = {}): SidebarRecentChats {
-  const limit = Math.max(0, opts.limit ?? SIDEBAR_CHAT_LIMIT);
+export const sidebarRecentChats = perArray((threads: readonly Thread[]): SidebarRecentChats => {
   const listed = threads.filter(isListedChat);
   const totalUnread = listed.filter((thread) => thread.unreadCount > 0).length;
   const chats = listed.filter((thread) => thread.kind !== "role_main");
   const unread = chats.filter((thread) => thread.unreadCount > 0).sort(newestFirst);
   const read = chats.filter((thread) => thread.unreadCount <= 0).sort(newestFirst);
-  const items = [...unread.slice(0, limit), ...read.slice(0, Math.max(0, limit - unread.length))];
-  return { items, totalUnread, overflowUnread: Math.max(0, unread.length - limit) };
-}
+  const items = [...unread.slice(0, SIDEBAR_CHAT_LIMIT), ...read.slice(0, Math.max(0, SIDEBAR_CHAT_LIMIT - unread.length))];
+  return { items, totalUnread, overflowUnread: Math.max(0, unread.length - SIDEBAR_CHAT_LIMIT) };
+});
 
 /* ------------------------------ multi-select ------------------------------ */
 

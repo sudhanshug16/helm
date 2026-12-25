@@ -1,4 +1,5 @@
 import type { T3CodeWatch, TaskId, Thread, ThreadId } from "@helm/protocol";
+import { perArray } from "./per-array";
 
 /**
  * Pure helpers over the T3 Code threads linked to Helm chats and tasks (`state.t3Watches`).
@@ -94,6 +95,19 @@ export function primaryT3Watch(watches: readonly T3CodeWatch[]): T3CodeWatch | u
   for (const watch of watches) if (!best || compareT3Watches(watch, best) < 0) best = watch;
   return best;
 }
+
+const phasesByTask = perArray((watches: WatchState["t3Watches"]) => perArray((threads: WatchThreadState["threads"]) => {
+  if (!watches.length) return new Map<string, T3WatchPhase>();
+  const byTask = new Map<string, T3CodeWatch[]>();
+  const taskOf = new Map<string, string | undefined>(threads.map((thread) => [thread.id, thread.taskId]));
+  for (const watch of watches) for (const taskId of new Set([watch.taskId, taskOf.get(watch.helmThreadId)])) {
+    if (taskId) byTask.set(taskId, [...byTask.get(taskId) ?? [], watch]);
+  }
+  return new Map([...byTask].map(([taskId, linked]) => [taskId, t3WatchPhase(primaryT3Watch(latestPerT3Thread(linked))!)]));
+}));
+
+/** The phase of every task's primary watch: `primaryT3Watch(t3WatchesForTask(state, id))` for all tasks in one pass. */
+export const t3PhaseByTask = (state: WatchThreadState): ReadonlyMap<string, T3WatchPhase> => phasesByTask(state.t3Watches)(state.threads);
 
 /** Helm threads with a T3 Code run in flight. */
 export function liveT3ThreadIds(state: WatchState): Set<ThreadId> {
