@@ -1,4 +1,5 @@
-import type { AgentRole, Skill, Thread, ThreadMessage } from "@helm/protocol";
+import type { PromptMessage } from "@helm/core";
+import type { AgentRole, Skill, Thread } from "@helm/protocol";
 
 /** Prompts that genuinely need deep reasoning: long briefs or architecture / coding / debugging work. */
 const DEEP_PROMPT = /\b(architect\w*|audit|debug\w*|implement\w*|migrat\w*|refactor\w*|investigat\w*|review\w*|design|root cause|code|bug|fix|build|optimi[sz]e)\b/i;
@@ -10,7 +11,7 @@ export function isDeepPrompt(prompt: string): boolean {
 
 // The main model chooses the worker's skill and budget. Keep the same account,
 // harness, grants and policy. Never rewrite the owner's saved configuration.
-export function routeChat(role: AgentRole, thread: Thread, history: ThreadMessage[]): AgentRole {
+export function routeChat(role: AgentRole, thread: Thread, history: readonly PromptMessage[]): AgentRole {
   const config = role.modelConfig;
   const job = thread.handoff;
   const codex = config.provider === "acp" && config.acpPreset === "codex-acp";

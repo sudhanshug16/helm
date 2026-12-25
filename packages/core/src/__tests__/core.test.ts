@@ -495,21 +495,27 @@ describe("transcriptAfter", () => {
 });
 
 describe("recent transcript", () => {
-  test("is the tail of the full transcript for chats and task threads, including same-instant messages", () => {
+  test("is the tail of the full transcript, without tool calls, for chats and task threads, including same-instant messages", () => {
     const t = testClock();
     const core = new HelmCore({ clock: t.clock, seedDefaults: true });
     const thread = core.createThread({ title: "Long chat" });
     const task = core.createTask({ title: "Long task" });
     for (let i = 0; i < 12; i++) {
-      core.replyToThread(thread.id, { content: `m${i}`, authorType: "owner", authorId: "owner" });
-      core.postTaskMessage(task.id, { content: `t${i}`, authorType: "owner", authorId: "owner" });
+      const extra = {
+        toolCalls: i % 2 ? [{ id: `call${i}`, tool: "helm_task_get", input: {}, output: "tool output", status: "succeeded" as const }] : [],
+        attachments: i % 4 ? [] : [{ id: `att${i}`, kind: "file" as const, name: `a${i}.txt`, text: "attached" }],
+      };
+      core.replyToThread(thread.id, { content: `m${i}`, authorType: "owner", authorId: "owner", ...extra });
+      core.postTaskMessage(task.id, { content: `t${i}`, authorType: "owner", authorId: "owner", ...extra });
       if (i % 3 === 0) t.advance(1_000); // most messages share a timestamp, so ordering falls back to the id
     }
     const taskThread = core.createThread({ kind: "task_thread", taskId: task.id }).id;
     for (const id of [thread.id, taskThread]) {
       const all = core.threads.transcript(id);
       expect(all.length).toBeGreaterThanOrEqual(12);
-      for (const limit of [1, 5, all.length, 200]) expect(core.threads.recentTranscript(id, limit)).toEqual(all.slice(-limit));
+      expect(all.some((m) => m.toolCalls.length)).toBe(true);
+      const withoutToolCalls = all.map(({ toolCalls: _, ...m }) => m);
+      for (const limit of [1, 5, all.length, 200]) expect(core.threads.recentTranscript(id, limit)).toStrictEqual(withoutToolCalls.slice(-limit));
     }
     core.close();
   });

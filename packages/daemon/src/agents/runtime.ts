@@ -1,4 +1,4 @@
-import type { HelmCore } from "@helm/core";
+import type { HelmCore, PromptMessage } from "@helm/core";
 import {
   DEFAULT_INTERNAL_MODEL,
   INTERNAL_MODEL_SETTING_KEY,
@@ -990,7 +990,7 @@ export class AgentRuntime {
   }
 
   /** One ACP turn: the harness owns the tool loop; Helm streams, gates permissions, and records the reply. */
-  private async executeAcp(run: AgentRun, role: AgentRole, thread: Thread, history: ThreadMessage[], note?: string): Promise<void> {
+  private async executeAcp(run: AgentRun, role: AgentRole, thread: Thread, history: PromptMessage[], note?: string): Promise<void> {
     const { core } = this.deps;
     if (!this.acp) throw new Error("ACP agents are not enabled on this daemon");
     const prompt = this.systemPrompt(role, thread);
@@ -1028,7 +1028,7 @@ export class AgentRuntime {
     if (run && !isTerminalRunStatus(run.status)) core.updateRunStatus(runId, "failed", { error: errorMessage(e).slice(0, 1000) });
   }
 
-  private hopFor(history: ThreadMessage[]): number {
+  private hopFor(history: PromptMessage[]): number {
     const last = [...history].reverse().find((m) => m.authorType !== "system");
     if (!last || last.authorType !== "agent" || !last.runId) return 0;
     return (this.hops.get(last.runId) ?? 0) + 1;
@@ -1428,16 +1428,16 @@ export class AgentRuntime {
 
 /* -------------------------------------------------------------------------- */
 
-function requesterOf(history: ThreadMessage[]): { type: RequesterType; id: string; name: string } {
+function requesterOf(history: PromptMessage[]): { type: RequesterType; id: string; name: string } {
   const last = [...history].reverse().find((m) => m.authorType === "owner" || m.authorType === "team_member");
   if (!last) return { type: "owner", id: "owner", name: "Owner" };
   return { type: last.authorType as RequesterType, id: last.authorId, name: last.authorName || last.authorId };
 }
 
 /** The message's attachments that go to a direct-API model inline. */
-const inlineBlocks = (m: ThreadMessage, inline: ReturnType<typeof inlineAttachments>): LlmBlock[] => m.attachments.flatMap((a) => inline.get(a) ?? []);
+const inlineBlocks = (m: PromptMessage, inline: ReturnType<typeof inlineAttachments>): LlmBlock[] => m.attachments.flatMap((a) => inline.get(a) ?? []);
 
-export function toLlmHistory(history: ThreadMessage[], role: AgentRole, thread: Thread, core: PromptCore, note?: string, resolveAttachment?: AttachmentResolver): LlmMessage[] {
+export function toLlmHistory(history: PromptMessage[], role: AgentRole, thread: Thread, core: PromptCore, note?: string, resolveAttachment?: AttachmentResolver): LlmMessage[] {
   const { origin, sourceThread } = messageOrigins(core, role, thread);
   const out: LlmMessage[] = [];
   const push = (r: "user" | "assistant", text: string, extra: LlmBlock[] = []) => {

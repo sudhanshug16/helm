@@ -1029,7 +1029,8 @@ export class CodexAppServerRunner {
     this.turnsByRun.set(input.run.id, turn);
     const startSeen = input.history.at(-1)?.id;
     // Messages steered into the turn were processed by it too: the cursor moves past them.
-    const seen = () => steeredCursor(core.threads.transcript(input.thread.id), startSeen, turn.steered, turn.runId);
+    // Without any, it stays at `startSeen`, so the transcript (every message, with its tool output) is not read.
+    const seen = () => turn.steered.size ? steeredCursor(core.threads.transcript(input.thread.id), startSeen, turn.steered, turn.runId) : startSeen;
     // Partial output of a cancelled turn: persisted by the runtime so streamed tool calls survive Stop.
     const partial = (): AcpTurnResult => {
       const text = this.turnText(turn);

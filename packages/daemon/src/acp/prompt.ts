@@ -1,3 +1,4 @@
+import type { PromptMessage } from "@helm/core";
 import type { AgentRole, Thread, ThreadMessage } from "@helm/protocol";
 import { hasPromptContent, withAttachments, type AttachmentResolver } from "../attachments/prompt";
 
@@ -21,9 +22,9 @@ export type MessageOrigin = "own" | "same_role_elsewhere" | "other";
  * its fork) is an incoming message, never the agent's own utterance, even though `authorId` matches.
  */
 export function messageOrigins(core: PromptCore, role: Pick<AgentRole, "id">, thread: Pick<Thread, "id">): {
-  origin: (m: ThreadMessage) => MessageOrigin;
+  origin: (m: PromptMessage) => MessageOrigin;
   /** Thread the cross-thread message was sent from, when known. */
-  sourceThread: (m: ThreadMessage) => string | undefined;
+  sourceThread: (m: PromptMessage) => string | undefined;
 } {
   // Thread id -> latest createdAt a message carrying that thread's run can have and still be a
   // copied (own) message. `undefined` = no bound (this thread, or lineage without timestamps).
@@ -44,12 +45,12 @@ export function messageOrigins(core: PromptCore, role: Pick<AgentRole, "id">, th
       return undefined;
     }
   };
-  const isOwnRunThread = (t: string, m: ThreadMessage): boolean => {
+  const isOwnRunThread = (t: string, m: PromptMessage): boolean => {
     if (!own.has(t)) return false;
     const bound = own.get(t);
     return bound === undefined || !m.createdAt || m.createdAt <= bound;
   };
-  const origin = (m: ThreadMessage): MessageOrigin => {
+  const origin = (m: PromptMessage): MessageOrigin => {
     if (m.authorType !== "agent") return "other";
     const t = m.runId ? runThread(m.runId) : undefined;
     // A run known to belong to another thread: incoming cross-thread message, whatever the role.
@@ -115,7 +116,7 @@ export function promptLines(input: PromptInput, cursor: PromptCursor, core: Prom
 }
 
 export interface PromptInput {
-  history: ThreadMessage[];
+  history: PromptMessage[];
   note?: string;
   role: Pick<AgentRole, "id">;
   thread: Pick<Thread, "id">;
@@ -127,9 +128,9 @@ export function promptTurn(
   cursor: PromptCursor,
   core: PromptCore,
   resolveAttachment?: AttachmentResolver,
-): { lines: string[]; messages: ThreadMessage[] } {
+): { lines: string[]; messages: PromptMessage[] } {
   const { origin, sourceThread } = messageOrigins(core, input.role, input.thread);
-  const fmt = (m: ThreadMessage): string => {
+  const fmt = (m: PromptMessage): string => {
     const o = origin(m);
     let tag: string = m.authorType;
     if (o === "own") tag = `${m.authorType}, you`;
@@ -139,7 +140,7 @@ export function promptTurn(
     }
     return `[${m.id}] ${m.authorName || m.authorId} (${tag}): ${withAttachments(m, resolveAttachment)}`;
   };
-  let msgs: ThreadMessage[];
+  let msgs: PromptMessage[];
   if (cursor.fresh) {
     msgs = input.history.filter(hasPromptContent);
   } else {
