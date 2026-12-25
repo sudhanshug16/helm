@@ -92,6 +92,7 @@ test("subscribes after hello, drops duplicate events, and resumes on reconnect",
   });
   const client = new HelmClient(server.url.origin);
   let heartbeats = 0;
+  let reconnects = 0;
   try {
     await new Promise<void>((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error("WebSocket replay timed out")), 3500);
@@ -100,10 +101,12 @@ test("subscribes after hello, drops duplicate events, and resumes on reconnect",
           if (event.type !== "heartbeat") return;
           if (++heartbeats === 2) { clearTimeout(timer); resolve(); }
         },
-        online: () => {}, offline: () => {}, reconnect: () => {},
+        online: () => {}, offline: () => {}, reconnect: () => { reconnects++; },
       });
     });
     expect(frames).toEqual([{ kind: "subscribe", topics: [] }, { kind: "subscribe", topics: [], sinceSeq: 1 }]);
+    // The store refetches on this: a replay has no live-only events and may start after ones the pod no longer holds.
+    expect(reconnects).toBe(1);
     expect(heartbeats).toBe(2);
   } finally {
     client.close();

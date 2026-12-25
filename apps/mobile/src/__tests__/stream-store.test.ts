@@ -138,6 +138,24 @@ test("refreshSummary hydrates secrets, active runs, unread threads and needs-you
   expect(calls.find((call) => call.method === "tasks.list")!.params).toEqual({ limit: 1 });
 });
 
+test("refetches the summary when the live stream reconnects, since events may have been missed", async () => {
+  const { pod, calls, set } = fakePod({
+    "secrets.requests.list": () => ({ items: [] }), "runs.list": () => ({ items: [] }),
+    "threads.list": () => ({ items: [] }), "tasks.list": () => ({ items: [], counts: {} }),
+  });
+  const store = new HelmStreamStore(pod, 5);
+  store.start();
+  await sleep(30);
+  calls.length = 0;
+  set({ streaming: false });
+  await sleep(30);
+  expect(calls).toEqual([]);
+  set({ streaming: true });
+  await sleep(30);
+  expect(calls.map((call) => call.method)).toContain("runs.list");
+  store.stop();
+});
+
 test("event bursts debounce into one summary refresh", async () => {
   const { pod, emit, calls } = fakePod({
     "secrets.requests.list": () => ({ items: [] }),
