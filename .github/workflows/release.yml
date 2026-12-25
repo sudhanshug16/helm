@@ -732,12 +732,33 @@ jobs:
   publish-release:
     name: Publish GitHub Release
     needs: [prepare, release-daemon, release-chrome-extension, release-desktop, verify-macos, release-android]
-    if: needs.prepare.outputs.should_release == 'true' && needs.prepare.outputs.publish == 'true'
+    # Not simply "all needs succeeded": GitHub sometimes has no free Apple Silicon runner and gives up on
+    # `verify-macos` before it starts. The first step tells that apart from a check that ran and failed.
+    if: >-
+      !cancelled() && needs.prepare.outputs.should_release == 'true' && needs.prepare.outputs.publish == 'true'
+      && needs.release-daemon.result == 'success' && needs.release-chrome-extension.result == 'success'
+      && needs.release-desktop.result == 'success' && needs.release-android.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
+      actions: read
       contents: write
     steps:
+      - name: Require the macOS check, unless no runner was available
+        if: needs.verify-macos.result != 'success'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          state="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" --jq '
+            [.jobs[] | select(.name == "Verify macOS app (arm64)")]
+            | if length == 1 and .[0].status == "completed" and (.[0].runner_name // "") == "" and (.[0].steps | length) == 0
+              then "never-started" else "ran" end')"
+          if [ "$state" != "never-started" ]; then
+            echo "::error::The macOS app failed its checks; not publishing."
+            exit 1
+          fi
+          echo "::warning::No Apple Silicon runner was available, so the macOS app was published without its start check."
+
       - uses: actions/download-artifact@v8
         with:
           pattern: release-*
