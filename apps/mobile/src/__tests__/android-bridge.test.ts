@@ -10,7 +10,7 @@ beforeEach(() => {
 });
 
 const podWith = (settings?: { url: string; token: string }) =>
-  ({ getSettings: () => settings, getSnapshot: () => ({ state: "online" }) }) as unknown as Pod;
+  ({ getSettings: () => settings, getPods: () => settings ? [settings] : [], getSnapshot: () => ({ state: "online" }) }) as unknown as Pod;
 
 test("records the last 12 native voice events and refreshes capabilities on overlay changes", async () => {
   const bridge = new AndroidBridge(podWith());
@@ -39,4 +39,21 @@ test("syncVoiceConfig merges options with the active pod and clears when unpaire
   const unpaired = new AndroidBridge(podWith());
   await unpaired.syncVoiceConfig();
   expect(androidCalls.filter((call) => call.method === "configureVoice").at(-1)!.args[0]).toBeNull();
+});
+
+test("the bubble's and keyboard's failed recording is deleted with a forgotten pod, and survives a switch", async () => {
+  const [a, b] = [{ url: "https://a.example", token: "a" }, { url: "https://b.example", token: "b" }];
+  let active = a;
+  let pods = [a, b];
+  const bridge = new AndroidBridge({ getSettings: () => active, getPods: () => pods, getSnapshot: () => ({ state: "online" }) } as unknown as Pod);
+  const origins = () => androidCalls.filter((call) => call.method === "configureVoice").map((call) => (call.args[0] as { podOrigin: string } | null)?.podOrigin ?? null);
+  await bridge.syncVoiceConfig();
+  active = b;
+  await bridge.syncVoiceConfig();
+  expect(origins()).toEqual([a.url, b.url]);
+  active = a;
+  pods = [a];
+  await bridge.syncVoiceConfig();
+  // `null` is what makes the native side delete the recording.
+  expect(origins()).toEqual([a.url, b.url, null, a.url]);
 });

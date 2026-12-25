@@ -396,7 +396,7 @@ export function VoiceComposer({
   const [owns, setOwns] = useState(false);
   const latest = useRef(value);
   latest.current = value;
-  // Release ownership if dictation is reset elsewhere (pod switch).
+  // Release ownership if dictation is reset elsewhere (its pod was forgotten).
   useEffect(() => {
     if (owns && dictation.phase === "idle" && !dictation.lastError) setOwns(false);
   }, [dictation.phase, dictation.lastError, owns]);

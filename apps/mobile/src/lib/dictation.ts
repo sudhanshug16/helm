@@ -9,7 +9,7 @@ import {
 import { File } from "expo-file-system";
 import { Platform } from "react-native";
 import type { AndroidBridge } from "./android-bridge";
-import type { PodClient } from "./pod-client";
+import { PodRpcError, type PodClient } from "./pod-client";
 
 export type DictationMode = "dictate" | "agent";
 export type DictationPhase = "idle" | "recording" | "transcribing" | "sending" | "error";
@@ -49,8 +49,22 @@ export interface AudioCapture {
   cancel(): Promise<void>;
 }
 
-export type DictationPod = Pick<PodClient, "callSystem" | "getSnapshot" | "subscribe">;
+export type DictationPod = Pick<PodClient, "callSystem" | "getSnapshot" | "subscribe" | "getPods" | "subscribePods">;
 export type DictationBridge = Pick<AndroidBridge, "syncVoiceConfig">;
+
+/** One recording, from the tap on the mic until its text is delivered or it is discarded. */
+interface Recording {
+  /** The history entry id on every pod it is sent to, so a second attempt replaces the first one's entry. */
+  id: string;
+  /** The pod it was recorded for, or the one the owner last sent it to with Retry. It never goes to another by itself. */
+  podUrl: string;
+  mode: DictationMode;
+  audio?: CapturedAudio;
+  /** Set once transcribed; the audio is released then. */
+  transcript?: { text: string; provider: string; latencyMs: number };
+  /** An upload or agent handoff was cut off, so the pod may have handled it without us hearing back. */
+  unconfirmed?: boolean;
+}
 
 const APP_NAME = "Helm Mobile";
 const MAX_HISTORY = 50;
@@ -63,6 +77,7 @@ export function joinDictatedText(current: string, dictated: string): string {
   return /\s$/.test(current) ? `${current}${text}` : `${current} ${text}`;
 }
 
+const DISCARDED: DictationResult = { ok: false, error: "The recording was discarded" };
 const errorText = (error: unknown, fallback: string) => error instanceof Error ? error.message : fallback;
 
 /* ------------------------------------------------------------------------ */
@@ -204,12 +219,11 @@ export class DictationController {
   private listeners = new Set<() => void>();
   private capture?: AudioCapture;
   private starting = false;
-  /** Audio whose transcription failed, kept for retry. */
-  private lastAudio?: CapturedAudio & { mode: DictationMode };
-  /** Transcript whose agent handoff failed, kept so retry only re-dispatches. */
-  private lastTranscript?: { text: string; provider: string; latencyMs: number };
+  /** The only recording held in memory: in progress, being sent, or kept for retry. */
+  private current?: Recording;
   private revision: number;
   private offPod?: () => void;
+  private offPods?: () => void;
 
   constructor(
     private readonly pod: DictationPod,
@@ -230,26 +244,47 @@ export class DictationController {
     this.listeners.forEach((listener) => listener());
   }
 
-  /** Clears pod-scoped state when the active pod changes. */
+  /**
+   * Clears the pod's settings and history when the connection changes. A recording belongs to the owner, not to the
+   * connection, so it stays until it is delivered, dismissed, or its pod is forgotten.
+   */
   start() {
     if (this.offPod) return;
     this.offPod = this.pod.subscribe(() => {
       const { revision } = this.pod.getSnapshot();
       if (revision === this.revision) return;
       this.revision = revision;
-      this.lastAudio = undefined;
-      this.lastTranscript = undefined;
-      void this.cancelRecording();
       this.update({
-        phase: "idle", level: 0, durationMs: 0, retryable: false, lastError: undefined,
         config: undefined, status: undefined, history: [], lastThreadId: undefined,
+        ...(this.current && this.snapshot.retryable && { lastError: this.keptText(this.current) }),
       });
+    });
+    this.offPods = this.pod.subscribePods(() => {
+      const podUrl = this.current?.podUrl;
+      if (podUrl && !this.pod.getPods().some((pod) => pod.url === podUrl)) void this.discard();
     });
   }
 
   stop() {
     this.offPod?.();
+    this.offPods?.();
     this.offPod = undefined;
+    this.offPods = undefined;
+  }
+
+  private podName(url: string) {
+    return this.pod.getPods().find((pod) => pod.url === url)?.name || url.replace(/^https?:\/\//, "");
+  }
+
+  /** Says where Retry will send a recording that outlived a connection change. */
+  private keptText({ podUrl, transcript, unconfirmed }: Recording): string {
+    const { url } = this.pod.getSnapshot();
+    const what = transcript ? "request" : "recording";
+    if (!url) return `No pod is connected. Your ${what} is kept: pair a pod, then retry.`;
+    const name = this.podName(url);
+    const change = url === podUrl ? `The connection to ${name} changed.` : `Helm switched to ${name}.`;
+    const check = transcript && unconfirmed ? ` The agent on ${this.podName(podUrl)} may already have it, so check there first.` : "";
+    return `${change} Your ${what} is kept. Retry sends it to ${name}.${check}`;
   }
 
   private syncNative(config: DictationConfig) {
@@ -307,16 +342,26 @@ export class DictationController {
     if (this.busy) return false;
     this.starting = true;
     const nextMode = mode ?? this.snapshot.mode;
+    const recording: Recording = {
+      // Not `ulid()`: it needs `crypto`, which React Native does not have.
+      id: `dct_${Date.now()}_${Math.random().toString(36).slice(2)}`, podUrl: this.pod.getSnapshot().url, mode: nextMode,
+    };
+    this.current = recording;
     this.update({ mode: nextMode, phase: "recording", level: 0, durationMs: 0, lastError: undefined, retryable: false });
     const capture = this.createCapture();
     try {
       await capture.start((level, durationMs) => {
         if (this.capture === capture) this.update({ level, durationMs });
       });
+      if (this.current !== recording) {
+        // Cancelled while the microphone was starting.
+        await capture.cancel().catch(() => undefined);
+        return false;
+      }
       this.capture = capture;
       return true;
     } catch (error) {
-      this.update({ phase: "error", level: 0, lastError: errorText(error, "Recording could not start"), retryable: false });
+      if (this.current === recording) this.fail(errorText(error, "Recording could not start"), false);
       return false;
     } finally {
       this.starting = false;
@@ -324,85 +369,118 @@ export class DictationController {
   }
 
   async cancelRecording() {
+    if (this.snapshot.phase === "recording") await this.discard();
+  }
+
+  /** Drops the recording at any stage. A reply that still arrives for it is ignored. */
+  private async discard() {
     const capture = this.capture;
     this.capture = undefined;
-    if (!capture) return;
-    this.update({ phase: "idle", level: 0, durationMs: 0 });
-    await capture.cancel().catch(() => undefined);
+    this.current = undefined;
+    this.update({ phase: "idle", level: 0, durationMs: 0, lastError: undefined, retryable: false });
+    await capture?.cancel().catch(() => undefined);
   }
 
   async stopAndProcess(): Promise<DictationResult> {
     const capture = this.capture;
-    if (!capture || this.snapshot.phase !== "recording") return { ok: false, error: "Not recording" };
+    const recording = this.current;
+    if (!capture || !recording || this.snapshot.phase !== "recording") return { ok: false, error: "Not recording" };
     this.capture = undefined;
-    const mode = this.snapshot.mode;
+    // The mode can be changed until the recording ends.
+    recording.mode = this.snapshot.mode;
     this.update({ phase: "transcribing", level: 0 });
     let audio: CapturedAudio;
     try {
       audio = await capture.stop();
     } catch (error) {
-      return this.fail(errorText(error, "Recording failed"), false);
+      return this.current === recording ? this.fail(errorText(error, "Recording failed"), false) : DISCARDED;
     }
+    if (this.current !== recording) return DISCARDED;
     if (audio.durationMs > 0 && audio.durationMs < MIN_DURATION_MS) return this.fail("Recording was too short", false);
-    this.lastAudio = { ...audio, mode };
-    this.lastTranscript = undefined;
-    return this.process(mode);
+    recording.audio = audio;
+    if (this.pod.getSnapshot().url !== recording.podUrl) return this.fail(this.keptText(recording), true);
+    return this.process(recording);
   }
 
-  /** Retries the last failed transcription (or only the agent handoff when transcription already succeeded). */
+  /** Sends the kept recording to the active pod (or only repeats the agent handoff when it is already transcribed). */
   async retryLast(): Promise<DictationResult> {
     if (this.busy) return { ok: false, error: "Dictation is busy" };
-    if (!this.lastAudio && !this.lastTranscript) return { ok: false, error: "Nothing to retry" };
-    return this.process(this.lastAudio?.mode ?? this.snapshot.mode);
+    const recording = this.current;
+    if (!recording) return { ok: false, error: "Nothing to retry" };
+    recording.podUrl = this.pod.getSnapshot().url || recording.podUrl;
+    return this.process(recording);
   }
 
   clearError() {
-    this.lastAudio = undefined;
-    this.lastTranscript = undefined;
+    if (this.busy) return;
+    this.current = undefined;
     if (this.snapshot.phase === "error" || this.snapshot.lastError) this.update({ phase: "idle", lastError: undefined, retryable: false });
   }
 
   private fail(error: string, retryable: boolean): DictationResult {
-    if (!retryable) {
-      this.lastAudio = undefined;
-      this.lastTranscript = undefined;
-    }
+    if (!retryable) this.current = undefined;
     this.update({ phase: "error", level: 0, lastError: error, retryable });
     return { ok: false, error };
   }
 
-  private async process(mode: DictationMode): Promise<DictationResult> {
-    const revision = this.pod.getSnapshot().revision;
-    let transcript = this.lastTranscript;
-    if (!transcript) {
-      const audio = this.lastAudio;
+  /** An earlier upload may have been transcribed although its reply was lost. Pods in a mesh share this history. */
+  private async findTranscript(id: string) {
+    try {
+      const { history } = await this.pod.callSystem("dictation.get", {});
+      const entry = history.find((item) => item.id === id && item.status === "completed");
+      return entry && { entry, text: entry.text, provider: entry.provider, latencyMs: 0 };
+    } catch (error) {
+      if (error instanceof PodRpcError) return undefined;
+      // The pod cannot be reached, so the upload would fail as well.
+      throw error;
+    }
+  }
+
+  private async process(recording: Recording): Promise<DictationResult> {
+    const { mode, audio } = recording;
+    const { revision } = this.pod.getSnapshot();
+    const changed = () => this.pod.getSnapshot().revision !== revision;
+    const failed = (error: unknown, fallback: string) => {
+      if (this.current !== recording) return DISCARDED;
+      return this.fail(changed() ? this.keptText(recording) : errorText(error, fallback), true);
+    };
+    if (!recording.transcript) {
       if (!audio) return this.fail("Nothing to transcribe", false);
       this.update({ phase: "transcribing", lastError: undefined, retryable: false, mode });
       try {
-        const result = await this.pod.callSystem("dictation.transcribe", {
-          audioBase64: audio.audioBase64, mimeType: audio.mimeType, durationMs: Math.round(audio.durationMs), appName: APP_NAME,
+        const earlier = recording.unconfirmed ? await this.findTranscript(recording.id) : undefined;
+        if (!earlier && changed()) throw new Error("Pod connection changed");
+        if (this.current !== recording) return DISCARDED;
+        const result = earlier ?? await this.pod.callSystem("dictation.transcribe", {
+          entryId: recording.id, audioBase64: audio.audioBase64, mimeType: audio.mimeType,
+          durationMs: Math.round(audio.durationMs), appName: APP_NAME,
         });
-        if (this.pod.getSnapshot().revision !== revision) return { ok: false, error: "Pod connection changed" };
-        this.recordEntry(result.entry);
+        if (this.current !== recording) return DISCARDED;
+        if (!changed()) this.recordEntry(result.entry);
         if (!result.text.trim()) return this.fail("No speech was detected", false);
-        transcript = { text: result.text, provider: result.provider, latencyMs: result.latencyMs };
-        this.lastTranscript = transcript;
-        this.lastAudio = undefined;
+        recording.transcript = { text: result.text, provider: result.provider, latencyMs: result.latencyMs };
+        recording.audio = undefined;
+        recording.unconfirmed = false;
       } catch (error) {
-        return this.fail(errorText(error, "Transcription failed"), true);
+        // Once uncertain, only a transcript settles it: a later refusal says nothing about the earlier upload.
+        recording.unconfirmed ||= !(error instanceof PodRpcError);
+        return failed(error, "Transcription failed");
       }
     }
+    const { transcript } = recording;
     let threadId: string | undefined;
     if (mode === "agent") {
+      if (changed()) return failed(undefined, "");
       this.update({ phase: "sending", lastError: undefined, retryable: false, mode });
       try {
         ({ threadId } = await this.pod.callSystem("run.dispatch", { content: transcript.text }));
       } catch (error) {
-        return this.fail(errorText(error, "Could not reach the agent"), true);
+        recording.unconfirmed = !(error instanceof PodRpcError);
+        return failed(error, "Could not reach the agent");
       }
+      if (this.current !== recording) return DISCARDED;
     }
-    this.lastTranscript = undefined;
-    this.lastAudio = undefined;
+    this.current = undefined;
     this.update({
       phase: "idle", level: 0, retryable: false, lastError: undefined,
       lastText: transcript.text, lastProvider: transcript.provider, lastLatencyMs: transcript.latencyMs,

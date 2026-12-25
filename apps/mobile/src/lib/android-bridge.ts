@@ -74,6 +74,8 @@ export class AndroidBridge {
   private snapshot: BridgeSnapshot = { preferences: defaultPreferences, preview: [], voiceEvents: [] };
   private voiceOptions: VoiceSyncOptions = {};
   private voiceConfiguration: Promise<void> = Promise.resolve();
+  /** Pod the native voice surfaces were last set up for. */
+  private voiceOrigin?: string;
   private listeners = new Set<() => void>();
   private configuration: Promise<void> = Promise.resolve();
   private commands?: AbortController;
@@ -145,6 +147,10 @@ export class AndroidBridge {
     } : null;
     const run = this.voiceConfiguration.catch(() => undefined).then(async () => {
       if (!androidControl.isSupported) return;
+      const previous = this.voiceOrigin;
+      this.voiceOrigin = desired?.podOrigin;
+      // Only `null` deletes the failed recording that the bubble and keyboard keep. It must not outlive a forgotten pod.
+      if (desired && previous && !this.pod.getPods().some((pod) => pod.url === previous)) await androidControl.configureVoice(null);
       await androidControl.configureVoice(desired);
       await this.refreshCapabilities();
     });
