@@ -7,6 +7,7 @@ import { useDictation } from "../lib/helm";
 import type { LiveStream } from "../lib/stream-store";
 import { splitSystemNote } from "../lib/system-note";
 import { useThemeColors, type ThemeColors } from "../lib/theme";
+import { preview } from "../lib/tool-preview";
 import { MarkdownText, safeLinkUrl } from "./MarkdownText";
 import { Banner, Button, SegmentedControl, StatusDot, VoiceWaveform, monoFont } from "./ui";
 
@@ -31,16 +32,6 @@ function formatTime(iso: string): string {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return "";
   return `${String(date.getHours()).padStart(2, "0")}:${String(date.getMinutes()).padStart(2, "0")}`;
-}
-
-function preview(value: unknown, limit = 1200): string {
-  if (value === undefined) return "";
-  let text: string;
-  if (typeof value === "string") text = value;
-  else {
-    try { text = JSON.stringify(value, null, 2) ?? ""; } catch { text = String(value); }
-  }
-  return text.length > limit ? `${text.slice(0, limit)}…` : text;
 }
 
 function useNow(active: boolean, intervalMs = 1000) {
