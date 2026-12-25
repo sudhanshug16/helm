@@ -161,10 +161,23 @@ export interface DaemonListener {
 }
 
 type WsData =
-  | { kind: "events"; topics?: Set<string>; subscribed: boolean; unsub?: () => void; client?: ClientUpdateRegistration }
+  | { kind: "events"; topics?: Set<string>; subscribed: boolean; unsub?: () => void; client?: ClientUpdateRegistration; backlog?: EventBacklog }
   | { kind: "chrome" }
   | { kind: "browser_stream"; tabId?: number; viewer?: BrowserStreamViewer; backpressured?: boolean }
   | { kind: "dictation_stream"; session?: DictationStreamSession };
+
+/** Events a socket still has to be sent before live ones: a replay goes out only as fast as the client reads it. */
+interface EventBacklog {
+  /** Oldest first. Replayed frames are serialised when sent; live ones that arrived meanwhile share the publish's text. */
+  queue: (EventFrame | string)[];
+  /** Characters of live text waiting in `queue`. */
+  liveChars: number;
+}
+
+/** Most a socket may have waiting (Bun's default). Past it `ws.send` drops the message and returns 0. */
+const WS_BACKPRESSURE_LIMIT = 16 * 1024 * 1024;
+/** A backlog tops the socket up to this much, leaving the rest of the limit for live events and RPC results. */
+const WS_BACKLOG_HIGH_WATER = 1024 * 1024;
 
 type Env = { Variables: Record<string, never>; Bindings: { ip?: string; allowSecretWait?: () => void } };
 
@@ -980,6 +993,7 @@ export class HelmDaemon {
       },
       websocket: {
         maxPayloadLength: 16 * 1024 * 1024,
+        backpressureLimit: WS_BACKPRESSURE_LIMIT,
         idleTimeout: 180,
         open(ws) {
           daemon.wsOpen(ws);
@@ -989,6 +1003,7 @@ export class HelmDaemon {
         },
         drain(ws) {
           if (ws.data.kind === "browser_stream") ws.data.backpressured = false;
+          else if (ws.data.kind === "events") daemon.flushBacklog(ws, ws.data);
         },
         close(ws) {
           daemon.wsClose(ws);
@@ -1268,9 +1283,44 @@ export class HelmDaemon {
 
   private sendFrame(ws: ServerWebSocket<WsData>, frame: HelmServerFrame): void {
     try {
-      ws.send(JSON.stringify(frame));
+      this.sendText(ws, JSON.stringify(frame));
     } catch {
       // socket closing
+    }
+  }
+
+  /**
+   * Send on an events socket. A dropped message closes it: clients accept sequence gaps, so on an open socket they would
+   * never learn that an event (or RPC result) is missing. On reconnect they resume from `sinceSeq` and refetch.
+   */
+  private sendText(ws: ServerWebSocket<WsData>, text: string): void {
+    if (ws.readyState === WebSocket.OPEN && ws.send(text) === 0) this.dropSlowClient(ws);
+  }
+
+  /** `terminate`, not `close`: a close frame would wait behind the megabytes the client is not reading. Runs `wsClose`. */
+  private dropSlowClient(ws: ServerWebSocket<WsData>): void {
+    this.logger.warn("closing event socket: client too slow", { bufferedBytes: ws.getBufferedAmount() });
+    ws.terminate();
+  }
+
+  private sendLive(ws: ServerWebSocket<WsData>, data: Extract<WsData, { kind: "events" }>, text: string): void {
+    if (!data.backlog) return this.sendText(ws, text);
+    // Clients skip any seq at or below the last one seen, so live events must wait for the replay ahead of them.
+    data.backlog.queue.push(text);
+    data.backlog.liveChars += text.length;
+    if (data.backlog.liveChars > WS_BACKPRESSURE_LIMIT) this.dropSlowClient(ws);
+  }
+
+  /** Send backlog until the socket is full enough; `drain` calls again once the client has read some. */
+  private flushBacklog(ws: ServerWebSocket<WsData>, data: Extract<WsData, { kind: "events" }>): void {
+    while (data.backlog && ws.getBufferedAmount() < WS_BACKLOG_HIGH_WATER) {
+      const item = data.backlog.queue.shift();
+      if (item === undefined) data.backlog = undefined;
+      else if (typeof item !== "string") this.sendFrame(ws, item);
+      else {
+        data.backlog.liveChars -= item.length;
+        this.sendText(ws, item);
+      }
     }
   }
 
@@ -1319,14 +1369,20 @@ export class HelmDaemon {
       data.unsub?.();
       data.topics = new Set(frame.topics);
       data.subscribed = true;
-      if (frame.sinceSeq !== undefined) for (const f of this.hub.replay(frame.sinceSeq, data.topics)) this.sendFrame(ws, f);
-      data.unsub = this.hub.subscribe((f: EventFrame) => {
+      if (frame.sinceSeq !== undefined) {
+        const missed = this.hub.replay(frame.sinceSeq, data.topics);
+        if (data.backlog) for (const f of missed) data.backlog.queue.push(f);
+        else if (missed.length) data.backlog = { queue: missed, liveChars: 0 };
+      }
+      data.unsub = this.hub.subscribe((f, json) => {
         if (f.event.type === "system.update.client_command" &&
             (!data.client?.canSelfUpdate || data.client.clientKind !== "desktop" ||
              (f.event.command.targetClientIds && !f.event.command.targetClientIds.includes(data.client.clientId)))) return;
-        if (matchesTopics(f.event, data.topics)) this.sendFrame(ws, f);
+        if (matchesTopics(f.event, data.topics)) this.sendLive(ws, data, json());
       });
       if (data.client) this.updates.registerClient(data.client, ws);
+      // Last, so that a socket closed from here has everything above to clean up.
+      this.flushBacklog(ws, data);
     } else if (frame.kind === "unsubscribe") {
       if (!frame.topics.length) {
         data.unsub?.();
@@ -1397,6 +1453,7 @@ export class HelmDaemon {
       data.session = undefined;
     } else {
       data.unsub?.();
+      data.backlog = undefined;
       if (data.client) this.updates.unregisterClient(data.client.clientId, ws);
     }
   }
@@ -1637,9 +1694,9 @@ export class HelmDaemon {
       const enc = new TextEncoder();
       const stream = new ReadableStream<Uint8Array>({
         start(controller) {
-          const send = (f: EventFrame) => {
+          const send = (f: EventFrame, json: () => string) => {
             try {
-              controller.enqueue(enc.encode(sseFrame(JSON.stringify(f), { event: f.event.type, ...(f.event.type === "heartbeat" ? {} : { id: f.seq }) })));
+              controller.enqueue(enc.encode(sseFrame(json(), { event: f.event.type, ...(f.event.type === "heartbeat" ? {} : { id: f.seq }) })));
             } catch {
               unsub?.();
             }
@@ -1648,9 +1705,9 @@ export class HelmDaemon {
           controller.enqueue(
             enc.encode(sseFrame(JSON.stringify({ kind: "hello", podId, serverVersion: HELMD_VERSION, protocolVersion: PROTOCOL_VERSION }), { event: "hello" })),
           );
-          if (since !== undefined) for (const f of hub.replay(since, topics)) send(f);
-          unsub = hub.subscribe((f) => {
-            if (f.event.type !== "system.update.client_command" && matchesTopics(f.event, topics)) send(f);
+          if (since !== undefined) for (const f of hub.replay(since, topics)) send(f, () => JSON.stringify(f));
+          unsub = hub.subscribe((f, json) => {
+            if (f.event.type !== "system.update.client_command" && matchesTopics(f.event, topics)) send(f, json);
           });
           c.req.raw.signal.addEventListener("abort", () => {
             unsub?.();
