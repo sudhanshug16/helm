@@ -51,6 +51,20 @@ interface PeerState {
   running?: SyncRun;
 }
 
+/** A pod part-way through pulling our log. While its pages arrive, pushing to it would send the same ops again. */
+interface PeerPull {
+  /** What the pod holds once the last page we served has landed. */
+  served: SyncCursor;
+  /** Requests in a row that came back without the page served before. */
+  misses: number;
+  /** When to stop waiting for the next request. */
+  until: number;
+  startedMs: number;
+  /** For our own progress display: ops the pod was missing, and how many are left after the last page. */
+  total: number;
+  remaining: number;
+}
+
 /** One heartbeat + chunked pull + chunked push round with a peer. */
 interface SyncRun {
   /** Settles once the heartbeat proved the link (auth, reachability, not-self). */
@@ -63,6 +77,8 @@ interface SyncRun {
   full: boolean;
   /** The heartbeat showed the peer has nothing new, so this run did not pull. */
   pullSkipped?: boolean;
+  /** The peer is pulling the same ops from us, so this run left its push out. */
+  pushDeferred?: boolean;
   lastEmitAt: number;
   startedMs: number;
 }
@@ -85,6 +101,15 @@ export const DEFAULT_SYNC_TUNING: SyncTuning = { pullChunk: 500, pushChunk: 500,
 
 /** Slowest upload a push waits for. `fetch` does not report upload progress, so the time allowed grows with the body. */
 const MIN_PUSH_BYTES_PER_SEC = 8_000;
+const pushTimeoutMs = (bytes: number) => 60_000 + (bytes / MIN_PUSH_BYTES_PER_SEC) * 1000;
+
+/**
+ * Longest gap between two page requests of a pull that still counts as running. The gap is one page's transfer plus
+ * its apply, so it gets what a push of a full page gets: about 3 minutes. Ending early only sends some ops twice.
+ */
+export const PULL_GAP_MS = pushTimeoutMs(DEFAULT_SYNC_TUNING.pageBytes);
+/** One lost page is a dropped connection. After two in a row the pod's pulls do not work, and it needs our pushes. */
+const MAX_PULL_MISSES = 1;
 
 /** Let timers, sockets and RPCs run between chunks of a large backfill. */
 const yieldToLoop = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
@@ -159,6 +184,8 @@ export class SyncManager implements BrowserPeerDirectory {
   /** Last published progress per peer URL. */
   private readonly progress = new Map<string, PeerSyncProgress>();
   private electedAnchor?: string;
+  /** Pods pulling from us, by pod id: one pod can have several addresses, and several pods can share one. */
+  private readonly pulls = new Map<string, PeerPull>();
 
   constructor(
     private readonly opts: {
@@ -398,8 +425,8 @@ export class SyncManager implements BrowserPeerDirectory {
    */
   private syncPeer(peer: PeerState, announce = false): SyncRun {
     const existing = peer.running;
-    // An owner sync cannot join a run that already skipped its pull: it runs right after it.
-    if (existing && !(announce && existing.pullSkipped)) {
+    // An owner sync cannot join a run that already skipped its pull or its push: it runs right after it.
+    if (existing && !(announce && (existing.pullSkipped || existing.pushDeferred))) {
       if (announce) existing.full = true;
       if (announce && !existing.visible) {
         existing.visible = true;
@@ -464,6 +491,7 @@ export class SyncManager implements BrowserPeerDirectory {
       p.peerName = remote.pod.name;
       let local = core.getSyncCursor();
       const shouldPush = () => run.full || !isUsableCursor(peer.cursor) || isAhead(local, peer.cursor);
+      if (isUsableCursor(peer.cursor) && !isAhead(local, peer.cursor)) this.pulls.delete(remote.pod.id);
       p.totalPushOps = shouldPush() ? core.countOpsSince(peer.cursor) : 0;
       handshakeOk();
 
@@ -473,7 +501,7 @@ export class SyncManager implements BrowserPeerDirectory {
       else this.setPhase(run, "pulling");
       for (let page = 0; !run.pullSkipped && page < maxPages; page++) {
         const cursor = encodeURIComponent(JSON.stringify(core.getSyncCursor()));
-        const body = (await this.getFromPeer(peer.baseUrl, `/api/mesh/ops?cursors=${cursor}&limit=${pullChunk}`)) as {
+        const body = (await this.getFromPeer(peer.baseUrl, `/api/mesh/ops?cursors=${cursor}&limit=${pullChunk}&pod=${core.podId}`)) as {
           ops: OpLogEntry[];
           more: boolean;
           remaining?: number;
@@ -505,12 +533,15 @@ export class SyncManager implements BrowserPeerDirectory {
       // Push what the peer is missing, in batches. Ops may have landed here during the pull.
       if (!run.pullSkipped) local = core.getSyncCursor();
       for (let page = 0; page < maxPages && (page > 0 || shouldPush()); page++) {
+        // Checked before every batch: the peer often starts pulling just after our first one.
+        run.pushDeferred = !run.full && this.isPulling(remote.pod.id);
+        if (run.pushDeferred) break;
         const { ops, more } = core.exportOpsPage(peer.cursor, pushChunk, pageBytes);
         if (!ops.length) break;
         // Revealing the run after a quiet pull would make clients reload for it: only worth it for a long push.
         if (!p.appliedOps || ops.length > REPLICATION_EVENT_LIMIT) this.reveal(run);
         if (page === 0) this.setPhase(run, "pushing");
-        const res = await this.postToPeer(peer.baseUrl, "/api/mesh/ops", { ops }, (bytes) => 60_000 + (bytes / MIN_PUSH_BYTES_PER_SEC) * 1000);
+        const res = await this.postToPeer(peer.baseUrl, "/api/mesh/ops", { ops }, pushTimeoutMs);
         const text = await res.text();
         if (!res.ok) throw new Error(`push HTTP ${res.status}: ${text.slice(0, 200)}`);
         const ack = JSON.parse(text) as { cursor: SyncCursor };
@@ -528,8 +559,12 @@ export class SyncManager implements BrowserPeerDirectory {
       peer.lastOkAt = Date.now();
       peer.failures = 0;
       peer.lastError = undefined;
-      this.finish(run, peer);
-      return { pulled: p.pulledOps, pushed: p.pushedOps };
+      const stats = { pulled: p.pulledOps, pushed: p.pushedOps };
+      const pull = run.pushDeferred ? this.pulls.get(remote.pod.id) : undefined;
+      // Clients reload when a visible run that applied ops turns idle, so such a run finishes first.
+      if (!pull || (run.visible && p.appliedOps)) this.finish(run, peer);
+      if (pull) this.publishServed(run, pull);
+      return stats;
     } catch (e) {
       peer.failures++;
       peer.lastError = errorMessage(e);
@@ -580,26 +615,52 @@ export class SyncManager implements BrowserPeerDirectory {
     this.publish(run, true);
   }
 
+  /** The peer is still pulling from us: show how far it is, and leave the sync open until a later round finds it done. */
+  private publishServed(run: SyncRun, pull: PeerPull): void {
+    run.startedMs = pull.startedMs;
+    Object.assign(run.progress, {
+      phase: "pushing",
+      startedAt: iso(pull.startedMs),
+      pulledOps: 0,
+      appliedOps: 0,
+      totalRemoteOps: 0,
+      pushedOps: pull.total - pull.remaining,
+      totalPushOps: pull.total,
+      percent: undefined,
+    });
+    this.publish(run, true, true);
+  }
+
   private finish(run: SyncRun, peer: PeerState): void {
     const p = run.progress;
     const now = Date.now();
     const moved = p.pulledOps + p.pushedOps;
     const previous = this.progress.get(peer.baseUrl);
+    // Clients still show an error, or the progress of a pull we served.
+    const stale = !!previous && previous.phase !== "idle";
     p.phase = "idle";
     p.lastSyncedAt = iso(now);
     delete p.error;
     if (!run.visible && moved === 0) {
       // Nothing to do: keep the last real run's counters, refresh the timestamp quietly.
       const next: PeerSyncProgress = previous
-        ? { ...previous, phase: "idle", peerPodId: p.peerPodId, peerName: p.peerName, lastSyncedAt: p.lastSyncedAt, updatedAt: iso(now) }
+        ? {
+            ...previous,
+            phase: "idle",
+            peerPodId: p.peerPodId,
+            peerName: p.peerName,
+            lastSyncedAt: p.lastSyncedAt,
+            updatedAt: iso(now),
+            ...(previous.phase === "pushing" ? { pushedOps: previous.totalPushOps ?? previous.pushedOps, percent: 100, etaSec: 0 } : {}),
+          }
         : { ...this.stamp(run, now), percent: 100, etaSec: 0 };
       delete next.error;
       this.progress.set(peer.baseUrl, next);
-      if (previous?.phase === "error") this.emit(next);
+      if (stale) this.emit(next);
       return;
     }
-    // A quiet run: record it, and publish it only to clear an error.
-    const quiet = !run.visible && previous?.phase !== "error";
+    // A quiet run: record it, and publish it only to clear what clients still show.
+    const quiet = !run.visible && !stale;
     p.totalRemoteOps = Math.max(p.totalRemoteOps ?? 0, p.pulledOps);
     p.totalPushOps = Math.max(p.totalPushOps ?? 0, p.pushedOps);
     if (quiet) this.store(run);
@@ -778,14 +839,41 @@ export class SyncManager implements BrowserPeerDirectory {
   /**
    * One page for `GET /api/mesh/ops`: the ops, `remaining` beyond this page,
    * and `totalAvailable` (everything `cursor` is missing) for the puller's
-   * progress denominator.
+   * progress denominator. `puller` is the pod asking; older pods do not say.
    */
   exportOps(
     cursor: SyncCursor,
     limit = 2000,
+    puller?: string,
   ): { podId: string; ops: OpLogEntry[]; more: boolean; remaining: number; totalAvailable: number; cursor: SyncCursor } {
     const page = this.opts.core.exportOpsPage(cursor, limit, this.tuning.pageBytes);
+    if (puller) this.notePull(puller, cursor, page);
     return { podId: this.opts.core.podId, ...page, cursor: this.opts.core.getSyncCursor() };
+  }
+
+  private notePull(podId: string, cursor: SyncCursor, page: ReturnType<HelmCore["exportOpsPage"]>): void {
+    // The last page: whatever comes next is an ordinary push.
+    if (!page.more) return void this.pulls.delete(podId);
+    const last = this.pulls.get(podId);
+    const now = Date.now();
+    const lapsed = !last || now >= last.until;
+    // Once its pulls count as broken, our pushes move the cursor too, so only reaching the end proves they work again.
+    const missed = !!last && (last.misses > MAX_PULL_MISSES || isAhead(last.served, cursor));
+    const served = { ...cursor };
+    for (const op of page.ops) served[op.podId] = op.seq;
+    this.pulls.set(podId, {
+      served,
+      misses: missed ? last.misses + 1 : 0,
+      until: now + PULL_GAP_MS,
+      startedMs: lapsed ? now : last.startedMs,
+      total: Math.max(lapsed ? 0 : last.total, page.totalAvailable),
+      remaining: page.remaining,
+    });
+  }
+
+  private isPulling(podId: string): boolean {
+    const pull = this.pulls.get(podId);
+    return !!pull && pull.misses <= MAX_PULL_MISSES && Date.now() < pull.until;
   }
 
   importOps(ops: unknown[]): { applied: ApplyResult; cursor: SyncCursor } {
