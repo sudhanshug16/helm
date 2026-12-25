@@ -1923,7 +1923,7 @@ export class HelmDaemon {
       }
       // `remaining` / `totalAvailable` in the reply let pullers page and show progress.
       const limit = Math.max(1, Math.min(Number(c.req.query("limit") ?? 2000) || 2000, 10_000));
-      return compressReply(c.req.raw, signedJson(c, this.mesh.exportOps(cursor, limit)));
+      return compressReply(c.req.raw, signedJson(c, this.mesh.exportOps(cursor, limit, c.req.query("pod"))));
     });
     app.post("/api/mesh/ops", async (c) => {
       const r = await meshBody(c);
