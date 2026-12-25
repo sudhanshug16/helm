@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { ActivityIndicator, FlatList, Platform, Text, View } from "react-native";
-import type { ThreadId, ThreadMessage } from "@helm/protocol";
+import type { MessageId, ThreadId, ThreadMessage } from "@helm/protocol";
 import {
   ActiveRunBar, LiveMessageBubble, MessageBubble, RunFailedBanner, SecretRequestCard, VoiceComposer,
 } from "./ThreadPrimitives";
@@ -8,16 +8,9 @@ import { Banner, Button, EmptyState, useUi } from "./ui";
 import { errorText, streamStore, useHelm, useThreadLive } from "../lib/helm";
 import type { LiveStream } from "../lib/stream-store";
 import { useThemeColors } from "../lib/theme";
-import { messagePage } from "../lib/tool-preview";
+import { mergeMessages, messageDetails, messagePage } from "../lib/tool-preview";
 
 type Row = { kind: "live"; key: string; live: LiveStream } | { kind: "message"; key: string; message: ThreadMessage };
-
-/** Newest first, de-duplicated by id. */
-function mergeMessages(...lists: ThreadMessage[][]): ThreadMessage[] {
-  const byId = new Map<string, ThreadMessage>();
-  for (const list of lists) for (const message of list) byId.set(message.id, message);
-  return [...byId.values()].sort((a, b) => (a.createdAt < b.createdAt ? 1 : a.createdAt > b.createdAt ? -1 : b.id.localeCompare(a.id)));
-}
 
 /**
  * Live conversation for one thread on the canonical agent runtime: paged history (`threads.messages`),
@@ -50,6 +43,7 @@ export function ThreadConversation({ threadId, roleName, topContent, readOnly = 
   const [retrying, setRetrying] = useState(false);
   const [dismissedRunId, setDismissedRunId] = useState<string>();
   const pagedOlder = useRef(false);
+  const detailLoads = useRef(new Map<string, Promise<void>>());
 
   useEffect(() => {
     const cached = pod.cached("threads.messages", messagePage(threadId));
@@ -101,6 +95,17 @@ export function ThreadConversation({ threadId, roleName, topContent, readOnly = 
       setLoadingOlder(false);
     }
   }, [cursor, live, loadingOlder, pod, threadId]);
+
+  /** Loads the tool values the page left out of one message. Rows opened meanwhile share the request. */
+  const loadDetails = useCallback((messageId: MessageId) => {
+    const loads = detailLoads.current;
+    const load = loads.get(messageId) ?? pod.rpc("threads.message", messageDetails(threadId, messageId)).then(({ message }) => {
+      // Not `mergeMessages` alone: the chat may have changed, and must not gain another chat's message.
+      setMessages((current) => current.some((known) => known.id === messageId) ? mergeMessages(current, [message]) : current);
+    }).finally(() => loads.delete(messageId));
+    loads.set(messageId, load);
+    return load;
+  }, [pod, threadId]);
 
   async function send() {
     const content = draft.trim();
@@ -189,7 +194,7 @@ export function ThreadConversation({ threadId, roleName, topContent, readOnly = 
         }
         renderItem={({ item }) => item.kind === "live"
           ? <LiveMessageBubble live={item.live} roleName={roleName} />
-          : <MessageBubble message={item.message} roleName={item.message.authorType === "agent" ? roleName : undefined} />}
+          : <MessageBubble message={item.message} roleName={item.message.authorType === "agent" ? roleName : undefined} onLoadDetails={loadDetails} />}
         initialNumToRender={16}
         windowSize={11}
       />

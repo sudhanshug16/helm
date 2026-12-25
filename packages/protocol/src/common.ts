@@ -29,6 +29,10 @@ export type Attachment = z.infer<typeof Attachment>;
 export const ToolCallStatus = z.enum(["pending", "running", "succeeded", "failed", "blocked"]);
 export type ToolCallStatus = z.infer<typeof ToolCallStatus>;
 
+/** The parts of a tool call that can be large. */
+export const ToolValueKey = z.enum(["input", "output", "error"]);
+export type ToolValueKey = z.infer<typeof ToolValueKey>;
+
 export const ToolCall = z.object({
   id: z.string().min(1),
   tool: z.string().min(1),
@@ -40,11 +44,36 @@ export const ToolCall = z.object({
   error: z.string().optional(),
   startedAt: Timestamp.optional(),
   finishedAt: Timestamp.optional(),
+  /** Values left out of this copy because the reader set a limit (`toolValueBudget`). Never stored. */
+  omitted: z.array(ToolValueKey).optional(),
 });
 export type ToolCall = z.infer<typeof ToolCall>;
 
+/** The text a client shows for a tool value. */
+const toolValueText = (value: unknown): string | undefined => typeof value === "string" ? value : JSON.stringify(value, null, 2);
+
+/**
+ * Lets tool values through until `maxChars` of them have passed, for clients that load the rest when it is needed.
+ * A value that no longer fits is removed from its call (`input` is required, so it becomes null) and named in `omitted`.
+ */
+export function toolValueBudget(maxChars: number): (call: ToolCall) => ToolCall {
+  let left = maxChars;
+  return (call) => {
+    const omitted = ToolValueKey.options.filter((key) => {
+      const length = toolValueText(call[key])?.length ?? 0;
+      if (length > left) return true;
+      left -= length;
+      return false;
+    });
+    if (!omitted.length) return call;
+    const out: ToolCall = { ...call, omitted };
+    for (const key of omitted) key === "input" ? out.input = null : delete out[key];
+    return out;
+  };
+}
+
 function cutToolValue(value: unknown, maxChars: number): unknown {
-  const text = typeof value === "string" ? value : JSON.stringify(value, null, 2);
+  const text = toolValueText(value);
   if (text === undefined || text.length <= maxChars) return value;
   // Drop a surrogate pair that straddles the cut instead of sending half of it.
   const splitsPair = /^[\uD800-\uDBFF][\uDC00-\uDFFF]$/.test(text.slice(maxChars - 1, maxChars + 1));

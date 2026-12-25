@@ -906,6 +906,9 @@ export type DaemonSystemMethod = keyof typeof DaemonSystemMethods;
 export type DaemonSystemInput<M extends DaemonSystemMethod> = z.input<(typeof DaemonSystemMethods)[M]["input"]>;
 export type DaemonSystemOutput<M extends DaemonSystemMethod> = z.output<(typeof DaemonSystemMethods)[M]["output"]>;
 
+/** Cut each tool call's input, output and error to this many characters (`previewToolCall`). Omit for full values. */
+const ToolPreviewChars = z.number().int().positive().optional();
+
 export const RpcMethods = {
   /* system */
   "system.health": method(
@@ -1024,16 +1027,20 @@ export const RpcMethods = {
   "threads.messages": method(
     Page.extend({
       threadId: ThreadId,
-      /** Cut each tool call's input, output and error to this many characters (`previewToolCall`). Omit for full values. */
-      toolPreviewChars: z.number().int().positive().optional(),
+      toolPreviewChars: ToolPreviewChars,
+      /**
+       * Send this many characters of tool values, newest message first. Calls name the values left out in `omitted`,
+       * and `threads.message` has them. Pods that predate it ignore it, so send `toolPreviewChars` too.
+       */
+      toolBudgetChars: z.number().int().nonnegative().optional(),
     }),
     pageOut(ThreadMessage),
     "Page through a thread's messages, newest first.",
   ),
   "threads.message": method(
     z.union([
-      z.object({ messageId: MessageId, threadId: ThreadId, taskId: TaskId.optional() }),
-      z.object({ messageId: MessageId, threadId: ThreadId.optional(), taskId: TaskId }),
+      z.object({ messageId: MessageId, threadId: ThreadId, taskId: TaskId.optional(), toolPreviewChars: ToolPreviewChars }),
+      z.object({ messageId: MessageId, threadId: ThreadId.optional(), taskId: TaskId, toolPreviewChars: ToolPreviewChars }),
     ]),
     z.object({ message: ThreadMessage }),
     "Fetch one message by id within its thread or task.",

@@ -71,7 +71,7 @@ mock.module("react-native", () => ({
   useColorScheme: () => "dark",
   View: host("View"), Text: host("Text"), Pressable: host("Pressable"), ScrollView: host("ScrollView"),
   TextInput: host("TextInput"), Modal: host("Modal"), ActivityIndicator: host("ActivityIndicator"),
-  KeyboardAvoidingView: host("KeyboardAvoidingView"), RefreshControl: host("RefreshControl"),
+  KeyboardAvoidingView: host("KeyboardAvoidingView"), RefreshControl: host("RefreshControl"), FlatList: host("FlatList"),
 }));
 
 mock.module("@helm/android-control", () => ({ default: android, androidControl: android }));

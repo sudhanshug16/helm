@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { previewToolCall, type ToolCall } from "@helm/protocol";
+import { previewToolCall, type ThreadMessage, type ToolCall } from "@helm/protocol";
 import { cleanupDirs, startDaemon, type TestDaemon } from "./helpers";
 
 let t: TestDaemon;
@@ -24,4 +24,40 @@ test("threads.messages cuts tool values only when asked, for chats and task thre
     const preview = await t.rpc("threads.messages", { threadId, toolPreviewChars: 100 });
     expect(preview).toEqual({ ...full, items: [{ ...full.items[0], toolCalls: cut }, ...full.items.slice(1)] });
   }
+});
+
+test("with a budget, the newest messages keep their tool values and threads.message has the others", async () => {
+  const chat = t.daemon.core.createThread({ title: "Chat", kind: "side_chat" });
+  const task = t.daemon.core.createTask({ title: "Task" });
+  const taskThread = t.daemon.core.createThread({ kind: "task_thread", taskId: task.id });
+  for (const { id: threadId } of [chat, taskThread]) {
+    for (let i = 0; i < 3; i++) post(threadId);
+    const [newest, ...older] = (await t.rpc("threads.messages", { threadId, toolPreviewChars: 100, toolBudgetChars: 260 })).items as ThreadMessage[];
+    expect(newest!.toolCalls).toEqual(cut);
+    for (const message of older) {
+      const [log, query] = message.toolCalls;
+      expect(log).toEqual({ id: "c1", tool: "bash", input: log!.input, status: "succeeded", omitted: log!.omitted });
+      expect(log!.omitted).toContain("output");
+      expect(query!.output).toBeUndefined();
+      const { message: loaded } = await t.rpc("threads.message", { threadId, messageId: message.id, toolPreviewChars: 100 });
+      expect(loaded).toEqual({ ...message, toolCalls: cut });
+      expect((await t.rpc("threads.message", { threadId, messageId: message.id })).message.toolCalls).toEqual(toolCalls);
+    }
+  }
+});
+
+test("a page and one message stay small however many tool calls they hold", async () => {
+  const { id: threadId } = t.daemon.core.createThread({ title: "Busy", kind: "side_chat" });
+  const calls = Array.from({ length: 60 }, (_, i): ToolCall => ({ id: `c${i}`, tool: "bash", input: { command: "x".repeat(1_500) }, output: "y".repeat(1_500), status: "succeeded" }));
+  for (let i = 0; i < 20; i++) {
+    const [first, ...others] = calls;
+    const toolCalls = [i === 0 ? { ...first!, output: "y".repeat(1_000_000) } : first!, ...others];
+    t.daemon.core.replyToThread(threadId, { content: "done", authorType: "agent", authorId: "agt", toolCalls });
+  }
+  const page = await t.rpc("threads.messages", { threadId, limit: 40, toolPreviewChars: 1202, toolBudgetChars: 100_000 });
+  expect(page.items[0].toolCalls[0].omitted).toBeUndefined();
+  expect(JSON.stringify(page).length).toBeLessThan(300_000);
+  const { message } = await t.rpc("threads.message", { threadId, messageId: page.items.at(-1).id, toolPreviewChars: 1202 });
+  expect(message.toolCalls.every((call: ToolCall) => !call.omitted)).toBe(true);
+  expect(JSON.stringify(message).length).toBeLessThan(170_000);
 });
