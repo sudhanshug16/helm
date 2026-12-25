@@ -32,6 +32,8 @@ type Env = Record<string, string | undefined>;
 export type LocalCliRunner = (binary: string, args: string[], timeoutMs: number) => Promise<{ exitCode: number; stdout: string; stderr: string }>;
 
 const MAX_HISTORY = 50;
+/** One replicated setting per saved dictation: `<prefix><podId>.<slot>`. */
+const HISTORY_SLOT_PREFIX = `${DICTATION_HISTORY_SETTING_KEY}.`;
 const MAX_SPOOLED_FILES = 30;
 /** Sarvam's synchronous `/speech-to-text` REST API caps audio at 30 seconds; longer clips route through `/speech-to-text/job/v1`. */
 const SARVAM_SYNC_MAX_MS = 28_000;
@@ -231,7 +233,7 @@ export class DictationService {
   private readonly prewarmedAt = new Map<string, number>();
 
   constructor(private readonly deps: {
-    core: Pick<HelmCore, "settings" | "clock">;
+    core: Pick<HelmCore, "settings" | "clock" | "podId">;
     secrets: SecretStore;
     /** Pod data directory: when set, incoming audio is spooled to `<dataDir>/dictation/` before calling any remote API. */
     dataDir?: string;
@@ -263,15 +265,21 @@ export class DictationService {
     return { config: next, status: this.getStatus(next) };
   }
 
+  /**
+   * Newest first, merged across pods. Each pod keeps its own ring of `MAX_HISTORY` settings, so recording a
+   * dictation replicates one entry (not the whole list) and two pods never overwrite each other's entries.
+   * The single-list setting written by older versions is still read.
+   */
   getHistory(): DictationHistoryEntry[] {
-    const raw = this.deps.core.settings.get<unknown[]>(DICTATION_HISTORY_SETTING_KEY, []);
-    if (!Array.isArray(raw)) return [];
-    const parsed: DictationHistoryEntry[] = [];
-    for (const item of raw) {
+    const legacy = this.deps.core.settings.get<unknown>(DICTATION_HISTORY_SETTING_KEY, []);
+    const byId = new Map<string, DictationHistoryEntry>();
+    for (const item of [...Object.values(this.deps.core.settings.list(HISTORY_SLOT_PREFIX)), ...(Array.isArray(legacy) ? legacy : [])]) {
       const result = DictationHistoryEntry.safeParse(item);
-      if (result.success) parsed.push(result.data);
+      if (!result.success) continue;
+      const seen = byId.get(result.data.id);
+      if (!seen || Date.parse(result.data.createdAt) > Date.parse(seen.createdAt)) byId.set(result.data.id, result.data);
     }
-    return parsed;
+    return [...byId.values()].sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)).slice(0, MAX_HISTORY);
   }
 
   getEntry(id: string): DictationHistoryEntry | undefined {
@@ -279,13 +287,30 @@ export class DictationService {
   }
 
   clearHistory(): { ok: true } {
-    this.deps.core.settings.set(DICTATION_HISTORY_SETTING_KEY, []);
+    const { settings } = this.deps.core;
+    const legacy = settings.get<unknown>(DICTATION_HISTORY_SETTING_KEY, []);
+    if (!Array.isArray(legacy) || legacy.length) settings.set(DICTATION_HISTORY_SETTING_KEY, []);
+    for (const [key, value] of Object.entries(settings.list(HISTORY_SLOT_PREFIX))) if (value !== null) settings.set(key, null);
     return { ok: true };
   }
 
+  /** Write into this pod's slot for the same entry (a retry), else a free slot, else the oldest one. */
   private recordHistory(entry: DictationHistoryEntry): void {
-    const next = [entry, ...this.getHistory().filter((item) => item.id !== entry.id)].slice(0, MAX_HISTORY);
-    this.deps.core.settings.set(DICTATION_HISTORY_SETTING_KEY, next);
+    const { settings, podId } = this.deps.core;
+    const prefix = `${HISTORY_SLOT_PREFIX}${podId}.`;
+    const stored = settings.list(prefix);
+    let target: { key: string; rank: number } | undefined;
+    for (let slot = 0; slot < MAX_HISTORY; slot++) {
+      const key = `${prefix}${slot}`;
+      const current = DictationHistoryEntry.safeParse(stored[key]);
+      if (current.success && current.data.id === entry.id) {
+        target = { key, rank: -Infinity };
+        break;
+      }
+      const rank = current.success ? Date.parse(current.data.createdAt) : -1;
+      if (!target || rank < target.rank) target = { key, rank };
+    }
+    settings.set(target!.key, entry);
   }
 
   /** Spool raw audio to disk BEFORE calling any remote API so long recordings can never be lost on disconnect. */

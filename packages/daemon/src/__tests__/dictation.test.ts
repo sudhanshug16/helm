@@ -777,3 +777,67 @@ describe("Dictation speedups: Gemini thinking, prewarm, chunked transcribe + fin
     }
   });
 });
+
+describe("dictation history replication", () => {
+  const service = (core: HelmCore) => new DictationService({ core, secrets: new SecretStore(undefined, {}), env: {} });
+  const say = (svc: DictationService, text: string, entryId?: string) =>
+    svc.finalizeStreamedTranscript({ entryId, rawText: text, provider: "groq", durationMs: 1000, alreadyPolished: true });
+  const ticking = () => {
+    let now = Date.parse("2026-12-07T12:00:00.000Z");
+    return () => new Date((now += 1000));
+  };
+  const texts = (svc: DictationService) => svc.getHistory().map((e) => e.text);
+  const sync = (a: HelmCore, b: HelmCore) => {
+    for (let i = 0; i < 2; i++) for (const r of [a.pullFrom(b), b.pullFrom(a)]) expect(r.rejected).toEqual([]);
+  };
+
+  test("each dictation replicates one entry, and the oldest is evicted past 50", async () => {
+    const core = new HelmCore({ clock: ticking() });
+    const svc = service(core);
+    for (let i = 0; i < 53; i++) await say(svc, `${i} ${"word ".repeat(200)}`);
+    const history = svc.getHistory();
+    expect(history).toHaveLength(50);
+    expect(history[0]!.text.startsWith("52 ")).toBe(true);
+    expect(history.at(-1)!.text.startsWith("3 ")).toBe(true);
+    const last = core.exportOpsSince({}, 100_000).at(-1)!;
+    expect(JSON.stringify(last.payload).length).toBeLessThan(4_000);
+    expect(Object.keys(core.settings.list("workspace.dictation.history."))).toHaveLength(50);
+    core.close();
+  });
+
+  test("a retry replaces its entry instead of adding one", async () => {
+    const core = new HelmCore({ clock: ticking() });
+    const svc = service(core);
+    await say(svc, "first", "dct_a");
+    await say(svc, "other", "dct_b");
+    await say(svc, "first again", "dct_a");
+    expect(texts(svc)).toEqual(["first again", "other"]);
+    core.close();
+  });
+
+  test("two pods dictating at once keep both entries, and clearing on one clears both", async () => {
+    const clock = ticking();
+    const a = new HelmCore({ clock });
+    const b = new HelmCore({ clock, seedDefaults: false });
+    const [sa, sb] = [service(a), service(b)];
+    // History written by an older version stays visible and is cleared too.
+    a.settings.set("workspace.dictation.history", [
+      { id: "old", rawText: "old", text: "old", provider: "groq", polished: false, durationMs: 1, createdAt: "2026-12-01T00:00:00.000Z" },
+    ]);
+    sync(a, b);
+    await say(sa, "from a");
+    await say(sb, "from b");
+    sync(a, b);
+    expect(texts(sa)).toEqual(["from b", "from a", "old"]);
+    expect(texts(sb)).toEqual(texts(sa));
+    sb.clearHistory();
+    sync(a, b);
+    expect(texts(sa)).toEqual([]);
+    expect(texts(sb)).toEqual([]);
+    await say(sa, "after clear");
+    sync(a, b);
+    expect(texts(sb)).toEqual(["after clear"]);
+    a.close();
+    b.close();
+  });
+});
