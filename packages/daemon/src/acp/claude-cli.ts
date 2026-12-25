@@ -465,6 +465,9 @@ export class ClaudeCliRunner {
     const env = { ...(this.opts.env ?? process.env) };
     // Never leak Helm's own credentials into third-party agent processes.
     for (const k of Object.keys(env)) if (/^HELM_.*(TOKEN|SECRET|KEY)/.test(k)) delete env[k];
+    // Chats often resume after the default 5-minute prompt cache has expired. Claude Code ranks this below its
+    // other cache TTL controls, so those still win: https://code.claude.com/docs/en/prompt-caching#choose-the-ttl-yourself
+    if (env.ENABLE_PROMPT_CACHING_1H === undefined) env.ENABLE_PROMPT_CACHING_1H = "1";
     return env;
   }
 
