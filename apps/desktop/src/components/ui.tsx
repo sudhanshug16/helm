@@ -20,6 +20,7 @@ import { navDoubleTap } from "../lib/nav-scope";
 import { canPopOut, errorText, useHelmStore } from "../store/useHelmStore";
 import { isPopoutSection, popoutKeyForSection, type PopoutKey } from "../lib/popout";
 import { roleIcons } from "../lib/presentation";
+import { createTextCache } from "../lib/text-cache";
 import { DropOverlay, PendingAttachments } from "./Attachments";
 import { convertSlackDeepLink, externalAppUrl, matchWebAppForUrl } from "../lib/web-app-routing";
 
@@ -273,10 +274,23 @@ const urlTransform: UrlTransform = (url, key, node) => {
   return defaultUrlTransform(url);
 };
 
-/** GitHub-flavored Markdown (tables, task lists, strikethrough, autolinks); raw HTML is never rendered. */
-export const Markdown = memo(function Markdown({ content, className }: { content: string; className?: string }) {
+const markdownOptions = { skipHtml: true, remarkPlugins, components: markdownComponents, urlTransform };
+
+/**
+ * Parsed Markdown by text, so reopening a chat doesn't parse every message again. `ReactMarkdown` has no hooks and
+ * its options are constants, so the elements it returns depend only on the text. Links, Copy buttons and images are
+ * components inside those elements: they still render, and hold their own state, on every mount.
+ */
+export const markdownCache = createTextCache((text) => ReactMarkdown({ ...markdownOptions, children: text }),
+  { maxEntries: 300, maxChars: 500_000, maxTextChars: 20_000 });
+
+/**
+ * GitHub-flavored Markdown (tables, task lists, strikethrough, autolinks); raw HTML is never rendered.
+ * Set `cached` only for finished text: streaming text would add an entry for every delta.
+ */
+export const Markdown = memo(function Markdown({ content, className, cached = false }: { content: string; className?: string; cached?: boolean }) {
   return <div className={cx("markdown", className)}>
-    <ReactMarkdown skipHtml remarkPlugins={remarkPlugins} components={markdownComponents} urlTransform={urlTransform}>{content}</ReactMarkdown>
+    {cached ? markdownCache.get(content) : <ReactMarkdown {...markdownOptions}>{content}</ReactMarkdown>}
   </div>;
 });
 
