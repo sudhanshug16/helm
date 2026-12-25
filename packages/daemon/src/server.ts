@@ -103,6 +103,7 @@ import { DictationStreamSession } from "./dictation/stream";
 import { AttachmentStore, attachmentHeaders, AttachmentTooLargeError, MAX_ATTACHMENT_BYTES } from "./attachments/store";
 import { ClipsService, registerClipsTools, type ClipUploadMeta } from "./clips/service";
 import { inspectChat, registerDebugTools } from "./debug/chat-debug";
+import { gzipJson, isCompressible, isLocalCaller } from "./util/rpc-gzip";
 import { sseFrame } from "./util/sse";
 import { UpdateInstaller, type InstallerHooks } from "./updates/installer";
 import { ReleaseClient } from "./updates/release-client";
@@ -1666,7 +1667,9 @@ export class HelmDaemon {
       const response = await handleRpc(this, body, {
         actorId: "owner", actorType: "owner", actorName: "Owner", updateClientId: clientId.success ? clientId.data : undefined, signal: c.req.raw.signal,
       });
-      return c.json(response, response.id ? 200 : 400);
+      const status = response.id ? 200 : 400;
+      if (!isCompressible(call?.method) || isLocalCaller(c.req.raw.headers, c.env?.ip, this.tailscaleIp)) return c.json(response, status);
+      return gzipJson(response, status, c.req.header("accept-encoding") ?? null);
     });
 
     /* ------------------------------ Chat debug ----------------------------- */

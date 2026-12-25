@@ -69,7 +69,7 @@ ACP roles need no model credentials. For direct API roles, model credentials are
 | Route | Auth | Contract |
 |---|---|---|
 | `GET /health`, `GET /api/health` | public subset; full details with owner auth | pod, version, uptime, active runs, browser, peers, anchor |
-| `POST /api/rpc` | owner | `RpcRequest` → `RpcResponse` for all protocol `RpcMethods`, plus the daemon methods below |
+| `POST /api/rpc` | owner | `RpcRequest` → `RpcResponse` for all protocol `RpcMethods`, plus the daemon methods below. Large lists and pages are gzipped for callers on other machines that accept it (`src/util/rpc-gzip.ts`). |
 | `GET /ws/events` (desktop), `GET /ws` (mobile) | owner (loopback, bearer header, or `?token=`) | `HelmServerFrame` hello, then `subscribe {topics, sinceSeq}` with replay; `rpc` frames; heartbeat every 25 s |
 | `GET /api/events/stream` | owner | SSE. `data:` is the `HelmServerFrame` event frame, `id:` is its seq. Takes `Last-Event-ID` or `?sinceSeq=`, and `?topics=a,b`. |
 | `POST/GET/DELETE /mcp` | owner; optional `X-Helm-Thread` acts as Helm in that thread (policy gating, attributed to the thread's run) | MCP Streamable HTTP (JSON responses), `helm_*` tools |
