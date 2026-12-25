@@ -763,9 +763,11 @@ export class ClaudeCliRunner {
     if (!important && now - turn.lastSummaryAt < 500) return;
     const run = core.runs.get(turn.runId);
     if (!run || run.status !== "running") return;
+    const text = summary.slice(0, 280);
+    if (run.summary === text) return; // unchanged: no op_log row, no run.updated
     turn.lastSummaryAt = now;
     try {
-      core.updateRunStatus(turn.runId, "running", { summary: summary.slice(0, 280) });
+      core.updateRunStatus(turn.runId, "running", { summary: text });
     } catch {
       // run finished concurrently
     }
