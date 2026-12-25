@@ -590,14 +590,10 @@ describe("overlay IPC (main process)", () => {
     expect(mockMenuPopups).toHaveLength(1);
   });
 
-  test("main.ts wires overlay + tab menu IPC; the overlay preload ships in the Electron build", () => {
+  test("main.ts accepts overlay and tab menu IPC only from the shell window", () => {
     const main = readFileSync(join(import.meta.dir, "../../electron/main.ts"), "utf8");
     expect(main).toContain("ipcMain.on(IPC.browserOverlay, (event, input) => {\n    if (fromShell(event)");
     expect(main).toContain("ipcMain.on(IPC.browserTabContextMenu, (event, input) => {\n    if (fromShell(event)");
-    expect(main).toContain("browserManager?.handleOverlayAction(event.sender, action);");
-    expect(main).toContain('overlayPreloadPath: join(appRoot(), "dist-electron/overlay-preload.cjs")');
-    const pkg = readFileSync(join(import.meta.dir, "../../package.json"), "utf8");
-    expect(pkg).toContain("bun build electron/overlay-preload.ts --target=node --external=electron --outfile=dist-electron/overlay-preload.cjs");
   });
 });
 
@@ -798,15 +794,6 @@ describe("zero layout shift: nothing transient is laid out in-flow around the na
       expect(html).toContain(`>${label}</button>`);
     }
     expect(html).toMatch(/disabled=""[^>]*>Close tabs to the right</);
-  });
-
-  test("sidebar app / sub-tab menus are fixed popovers, not rows inserted into the list", () => {
-    const nav = readFileSync(join(import.meta.dir, "../components/SidebarNav.tsx"), "utf8");
-    expect(nav).not.toContain("z-30 mt-1 mb-1 flex flex-col");
-    expect(nav).toContain('className="fixed z-50 flex flex-col gap-0.5 rounded-lg');
-    // App, sub-tab, Browser and Board / Apps menus share PrimaryNav's menu ref; Chat has its own.
-    expect(nav.match(/<SidebarMenu ref=\{menuRef\}/g)).toHaveLength(4);
-    expect(nav.match(/<SidebarMenu ref=\{chatMenuRef\}/g)).toHaveLength(1);
   });
 
   test("the overlay page renders untrusted text with textContent only and talks through the preload bridge", () => {

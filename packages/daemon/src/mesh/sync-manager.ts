@@ -1,4 +1,4 @@
-import { ANCHOR_LEASE, receivedSyncProgress, type ApplyResult, type HelmCore, type SyncCursor } from "@helm/core";
+import { ANCHOR_LEASE, receivedSyncProgress, REPLICATION_EVENT_LIMIT, type ApplyResult, type HelmCore, type SyncCursor } from "@helm/core";
 import {
   isSyncActive,
   PodCapabilities,
@@ -55,7 +55,7 @@ interface SyncRun {
   handshake: Promise<void>;
   done: Promise<SyncStats>;
   progress: PeerSyncProgress;
-  /** Published to the stream: owner-initiated, or a background run that found work. */
+  /** Published to the stream: owner-initiated, or a background run that found work clients must hear about. */
   visible: boolean;
   /** Owner-initiated: always pull and push, whatever the heartbeat cursors say. */
   full: boolean;
@@ -481,12 +481,14 @@ export class SyncManager implements BrowserPeerDirectory {
           p.totalRemoteOps = Math.max(p.totalRemoteOps ?? 0, p.pulledOps + ops.length + remaining);
         }
         if (!ops.length) break;
-        this.reveal(run);
+        if (ops.length > REPLICATION_EVENT_LIMIT) this.reveal(run);
         p.phase = "applying";
         this.publish(run);
         const r = core.applyRemoteOps(ops, { reportBulkProgress: false });
         p.pulledOps += ops.length;
         p.appliedOps += r.applied;
+        // Clients reload when a visible run ends. Stay quiet if the events just streamed cover this page.
+        if (r.applied > 0 && (r.needsReload || !peer.lastOkAt)) this.reveal(run);
         p.phase = "pulling";
         this.publish(run);
         if (!body.more || (r.applied === 0 && r.duplicates === 0)) break;
@@ -498,7 +500,8 @@ export class SyncManager implements BrowserPeerDirectory {
       for (let page = 0; page < maxPages && (page > 0 || shouldPush()); page++) {
         const ops = core.exportOpsSince(peer.cursor, pushChunk);
         if (!ops.length) break;
-        this.reveal(run);
+        // Revealing the run after a quiet pull would make clients reload for it: only worth it for a long push.
+        if (!p.appliedOps || ops.length > REPLICATION_EVENT_LIMIT) this.reveal(run);
         if (page === 0) this.setPhase(run, "pushing");
         const res = await this.postToPeer(peer.baseUrl, "/api/mesh/ops", { ops }, 60_000);
         const text = await res.text();
@@ -588,9 +591,12 @@ export class SyncManager implements BrowserPeerDirectory {
       if (previous?.phase === "error") this.emit(next);
       return;
     }
+    // A quiet run: record it, and publish it only to clear an error.
+    const quiet = !run.visible && previous?.phase !== "error";
     p.totalRemoteOps = Math.max(p.totalRemoteOps ?? 0, p.pulledOps);
     p.totalPushOps = Math.max(p.totalPushOps ?? 0, p.pushedOps);
-    this.publish(run, true, true);
+    if (quiet) this.store(run);
+    else this.publish(run, true, true);
   }
 
   /** Recompute derived stats (percent, rate, ETA). Percent never goes backwards within a run. */
@@ -624,8 +630,9 @@ export class SyncManager implements BrowserPeerDirectory {
 
   /** Record progress and, for visible runs, emit it (throttled unless `force`). */
   private publish(run: SyncRun, force = false, always = false): void {
-    const snapshot = this.store(run);
+    // Not stored either: a client reading `mesh.sync_status` mid-run would wait for an idle event that never comes.
     if (!run.visible && !always) return;
+    const snapshot = this.store(run);
     const now = Date.now();
     if (!force && now - run.lastEmitAt < this.tuning.progressIntervalMs) return;
     run.lastEmitAt = now;
@@ -781,8 +788,8 @@ export class SyncManager implements BrowserPeerDirectory {
   }
 
   importOps(ops: unknown[]): { applied: ApplyResult; cursor: SyncCursor } {
-    const applied = this.opts.core.applyRemoteOps(ops, { reportBulkProgress: false });
-    this.publishReceivedOps(ops.length, applied.applied);
+    const { needsReload, ...applied } = this.opts.core.applyRemoteOps(ops, { reportBulkProgress: false });
+    if (needsReload) this.publishReceivedOps(ops.length, applied.applied);
     return { applied, cursor: this.opts.core.getSyncCursor() };
   }
 

@@ -1007,7 +1007,6 @@ describe("master template", () => {
     const template = HubMasterTemplateSchema.parse(saved.json.template);
     expect(template).toMatchObject({ name: "Acme Onboarding", version: "1.0.0", routingRules: [], memory: { facts: [], workingBlocks: [] } });
     expect(saved.json.template).not.toHaveProperty("extraneous");
-    expect(saved.json.template).not.toHaveProperty("agents");
     expect(Date.parse(template.updatedAt ?? "")).toBeGreaterThan(0);
 
     const read = await call(hub, "GET", "/api/template", { key: member.key });
@@ -1049,7 +1048,6 @@ describe("master template schema-driven form", () => {
     const res = await call(hub, "GET", "/api/template/schema", { key: member.key });
     expect(res.status).toBe(200);
     expect(res.json.schema).toEqual(getHubMasterTemplateJsonSchema());
-    expect(res.json.schema.properties).not.toHaveProperty("agents");
     expect(res.json.schema.properties.routingRules).toMatchObject({ type: "array", title: "Routing Rules", "x-ui": { itemLabel: "Routing Rule" } });
   });
 

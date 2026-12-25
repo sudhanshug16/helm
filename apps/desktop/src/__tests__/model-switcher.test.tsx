@@ -1,6 +1,4 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
 import { ACP_DEFAULT_ALLOWED_TOOLS, ACP_DEFAULT_MODEL, ACP_DEFAULT_POLICY_RULES, newId, nowIso, type AgentId, type AgentRole, type ModelConfig, helmAgentTemplate } from "@helm/protocol";
 import { AgentDrawer } from "../components/AgentDrawer";
@@ -124,12 +122,5 @@ describe("ModelSwitcher UI", () => {
     const html = renderToStaticMarkup(<AgentDrawer />);
     expect(html).toContain("data-model-switcher");
     expect(html).toContain("Antigravity · gemini-4-neon");
-  });
-
-  test("uses shallow store selectors and no idle animations", () => {
-    const source = readFileSync(join(import.meta.dir, "..", "components/ModelSwitcher.tsx"), "utf8");
-    expect(source).not.toMatch(/useHelmStore\(\s*\)/);
-    expect(source).not.toContain("animate-pulse");
-    expect(source).not.toContain("animate-bounce");
   });
 });

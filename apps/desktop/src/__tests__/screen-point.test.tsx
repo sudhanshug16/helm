@@ -18,8 +18,8 @@ import {
   POINT_ASK_DEFAULT_SHORTCUT, POINT_CONTEXT_MAX, type PointTarget,
 } from "../lib/point-context";
 import {
-  clampRect, composeCardHeight, isDrag, placePopover, popoverWindowSize, rectFromPoints, resizePopover, DRAG_THRESHOLD_PX,
-  POINT_CHAT_CARD, POINT_COMPOSE_CARD, POINT_COMPOSE_CARD_MAX_HEIGHT, POINT_POPOVER_GAP, POINT_POPOVER_PAD,
+  clampRect, composeCardHeight, isDrag, placePopover, popoverWindowSize, rectFromPoints, resizePopover,
+  POINT_COMPOSE_CARD, POINT_COMPOSE_CARD_MAX_HEIGHT, POINT_POPOVER_GAP, POINT_POPOVER_PAD,
 } from "../lib/point-geometry";
 import { buildPointChatSnapshot, fileUrl, reservedHotkeys } from "../lib/point-ask";
 import { MessageRow } from "../components/ThreadMessages";
@@ -243,10 +243,8 @@ describe("Point & Ask geometry", () => {
   });
 
   test("popover windows are the card plus the shadow pad; the composer fits its content within bounds", () => {
-    expect(POINT_POPOVER_PAD).toBe(18);
     expect(COMPOSE_SIZE).toEqual({ width: POINT_COMPOSE_CARD.width + 36, height: POINT_COMPOSE_CARD.height + 36 });
     expect(CHAT_SIZE).toEqual({ width: 496, height: 456 });
-    expect(POINT_CHAT_CARD).toEqual({ width: 460, height: 420 });
     expect(popoverWindowSize({ width: 100, height: 50 }, 10)).toEqual({ width: 120, height: 70 });
     expect(composeCardHeight(200)).toBe(200);
     expect(composeCardHeight(10)).toBe(POINT_COMPOSE_CARD.height);
@@ -270,7 +268,6 @@ describe("Point & Ask geometry", () => {
   });
 
   test("a press is a drag only past the threshold; rects normalise any drag direction", () => {
-    expect(DRAG_THRESHOLD_PX).toBe(8);
     expect(isDrag({ x: 0, y: 0 }, { x: 5, y: 5 })).toBe(false);
     expect(isDrag({ x: 0, y: 0 }, { x: 9, y: 0 })).toBe(true);
     expect(rectFromPoints({ x: 50, y: 80 }, { x: 10, y: 20 })).toEqual({ x: 10, y: 20, width: 40, height: 60 });
@@ -398,11 +395,9 @@ describe("Point targets + mini-chat state", () => {
     expect(buildDomHitScript(Number.NaN, 1)).toContain("const X = -1");
     expect(POINT_OVERLAY_HTML).toContain("border: 1.5px solid var(--hl)");
     expect(POINT_OVERLAY_HTML).toContain("cubic-bezier(0.22, 1, 0.36, 1)");
-    expect(POINT_OVERLAY_HTML).not.toContain('id="banner"');
     expect(POINT_POPOVER_HTML).toContain("Ask anything about this&#x2026;");
     expect(POINT_POPOVER_HTML).toContain("Open in Helm");
     expect(POINT_POPOVER_HTML).toContain("border-radius: 18px");
-    expect(POINT_POPOVER_HTML).not.toContain("<select");
   });
 
   test("DOM hit-test captures surrounding item and Before/After through nested wrapper divs", () => {

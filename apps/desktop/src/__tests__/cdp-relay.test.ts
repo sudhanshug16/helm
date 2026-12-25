@@ -5,7 +5,7 @@ import { chromium } from "playwright-core";
 import {
   BLOCKED_CDP_METHODS, CdpRelay, encodeFrame, isBlockedCdpMethod, targetIdFor, websocketAccept, type RelayDebugger,
 } from "../../electron/cdp-relay";
-import { TestChromium, findChromium } from "./helpers/chromium-debugger";
+import { CHROMIUM_LAUNCH_HOOK_MS, TestChromium, findChromium } from "./helpers/chromium-debugger";
 import { expectRejection } from "./helpers/rejection";
 
 /* ------------------------------------------------------------------------ */
@@ -566,7 +566,7 @@ describe.skipIf(!executable)("CdpRelay with real playwright-core and Chromium", 
     const port = (server.address() as AddressInfo).port;
     origin = `http://127.0.0.1:${port}`;
     crossOrigin = `http://localhost:${port}`;
-  }, 30_000);
+  }, CHROMIUM_LAUNCH_HOOK_MS);
 
   afterAll(async () => {
     await chrome?.close();

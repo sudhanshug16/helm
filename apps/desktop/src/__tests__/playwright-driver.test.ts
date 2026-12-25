@@ -6,7 +6,7 @@ import {
   DialogPendingError, DriverUnavailableError, PlaywrightDesktopDriver, friendlyError, playwrightChord,
 } from "../../electron/playwright-driver";
 import { loadPlaywrightCore, playwrightCandidates } from "../../electron/playwright-loader";
-import { ChromiumPageDebugger, TestChromium, findChromium } from "./helpers/chromium-debugger";
+import { CHROMIUM_LAUNCH_HOOK_MS, ChromiumPageDebugger, TestChromium, findChromium } from "./helpers/chromium-debugger";
 import { expectRejection } from "./helpers/rejection";
 
 setDefaultTimeout(30_000);
@@ -101,7 +101,7 @@ describe.skipIf(!executable)("PlaywrightDesktopDriver on real Chromium", () => {
     });
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
     origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-  }, 30_000);
+  }, CHROMIUM_LAUNCH_HOOK_MS);
 
   afterAll(async () => {
     await chrome?.close();

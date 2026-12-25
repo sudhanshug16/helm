@@ -100,6 +100,9 @@ export class ChromiumPageDebugger implements RelayDebugger {
   }
 }
 
+/** Hook timeout that fits both launch attempts below. */
+export const CHROMIUM_LAUNCH_HOOK_MS = 60_000;
+
 /** A headless Chromium process with helpers to open page targets. */
 export class TestChromium {
   private constructor(private readonly proc: ChildProcess, private readonly httpBase: string, private readonly dataDir: string) {}
@@ -137,6 +140,7 @@ export class TestChromium {
     }
   }
 
+  /** Up to 45s: callers' `beforeAll` must allow `CHROMIUM_LAUNCH_HOOK_MS`, or the retry is cut off half-way. */
   static async launch(executable: string): Promise<TestChromium> {
     try {
       return await TestChromium.launchOnce(executable, 20_000);

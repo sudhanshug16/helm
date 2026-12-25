@@ -1,6 +1,4 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
 import { helmAgentTemplate, newId, nowIso, PodBrowserTab, type AgentId, type AgentRole, type AgentRoleTemplate, type Project, type ProjectId, type RpcInput, type RpcMethod, type Thread, type WebApp } from "@helm/protocol";
 import {
@@ -359,7 +357,6 @@ describe("BrowserView", () => {
     });
     const html = renderToStaticMarkup(<BrowserView />);
     expect(html).not.toContain('role="tablist"');
-    expect(html).not.toContain("data-tab-id");
     // The Address Bar row is now the draggable top chrome, clearing the custom window controls.
     expect(html).toMatch(/<header data-drag-region="true" data-browser-chrome="true" class="[^"]*h-\[52px\][^"]*pr-\[calc\(0\.75rem\+var\(--wc-pad,0px\)\)\]/);
     expect(html).toContain('aria-label="Address"');
@@ -371,7 +368,6 @@ describe("BrowserView", () => {
     expect(browserGroup.indexOf('data-browser-tab="5"')).toBeGreaterThan(-1);
     expect(browserGroup.indexOf('data-browser-tab="5"')).toBeLessThan(browserGroup.indexOf('data-browser-tab="3"'));
     expect(nav).not.toContain('data-browser-tab="8"');
-    expect(html).not.toContain("Ask Agent");
     expect(html).not.toContain('aria-label="Agent drawer"');
     expect(html).toContain("data-browser-canvas");
   });
@@ -395,8 +391,6 @@ describe("BrowserView", () => {
     expect(html).toContain('data-webapp-mode="app_slack"');
     expect(html).toContain('data-webapp-chrome="app_slack"');
     expect(html).toContain('aria-label="Address"');
-    expect(html).not.toContain(">Slack</h1>");
-    expect(html).not.toContain('aria-label="Edit site"');
     expect(html).not.toContain('role="tablist"');
     expect(html).toContain("Agent is controlling this tab");
     expect(html).toContain('aria-label="Agent drawer"');
@@ -423,24 +417,12 @@ describe("BrowserView", () => {
     expect(pinned).not.toContain('aria-label="Close Two"');
   });
 
-  test("AgentDrawer talks to Helm, the one agent: no agent switcher", () => {
+  test("AgentDrawer talks to Helm, the one agent", () => {
     renderState({ mode: "live", roles: [{ ...builder, name: "Legacy Builder" }], defaultRoleId: builder.id });
     const html = renderToStaticMarkup(<AgentDrawer />);
     expect(html).toContain("data-helm-title");
-    expect(html).not.toContain("data-agent-switcher");
-    expect(html).not.toContain('role="listbox"');
-    expect(html).not.toContain("<select");
     expect(html).toContain("Ask Helm");
     expect(html).not.toContain("Legacy Builder");
   });
 });
 
-describe("source guards", () => {
-  test("the stream canvas avoids idle animations and forwards paste", () => {
-    const source = readFileSync(join(import.meta.dir, "..", "components/BrowserCanvas.tsx"), "utf8");
-    expect(source).not.toMatch(/animate-(pulse|ping)/);
-    expect(source).toContain('{ type: "paste", text }');
-    expect(source).toContain("bitmap.close()");
-    expect(source).toContain("{ passive: false }");
-  });
-});

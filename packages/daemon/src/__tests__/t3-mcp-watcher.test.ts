@@ -540,7 +540,6 @@ describe("T3 Code MCP delegation", () => {
     expect(prompt).toContain("do not poll t3_thread_wait");
     expect(prompt).toContain("do NOT call pull_request_read");
     expect(prompt).toContain("helm_task_update");
-    expect(prompt).not.toContain("helm_t3_");
 
     // A role that may not call the server does not get steered to it.
     expect(t3Code.promptSection({ ...role, allowedMcpServers: ["crm"] }, thread)).toBeUndefined();

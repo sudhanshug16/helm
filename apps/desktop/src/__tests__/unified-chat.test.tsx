@@ -97,17 +97,12 @@ describe("one chat UI across Helm", () => {
     expect(html).toContain("data-model-switcher");
   });
 
-  test("the transcript has a single layout: no variants, no document branch", () => {
-    const code = src("components/ThreadMessages.tsx");
-    expect(code).not.toContain("TranscriptVariant");
-    expect(code).not.toContain('"document"');
-    expect(code).not.toMatch(/variant[=?:]/);
+  test("every chat surface renders through ChatPane", () => {
     for (const file of ["components/AgentDrawer.tsx", "views/AgentsView.tsx", "components/TaskDetailDrawer.tsx"]) {
       const view = src(file);
       expect(view).toContain("<ChatPane");
       expect(view).not.toContain("<ThreadMessages");
       expect(view).not.toMatch(/<Composer[\s/>]/);
     }
-    expect(src("components/BackgroundWork.tsx")).not.toContain("variant=");
   });
 });

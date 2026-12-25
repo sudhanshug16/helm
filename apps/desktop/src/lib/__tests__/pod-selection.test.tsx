@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, setDefaultTimeout, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { encodeMeshJoinCode, newId, nowIso, parseRpcParams, PROTOCOL_VERSION, RpcMethods, RpcRequest, type PodNode, type RpcMethod } from "@helm/protocol";
 import type { ServerWebSocket } from "bun";
@@ -10,6 +10,9 @@ import {
   removePodFromConfig, selectFastest, tokenForPod, type PodProbe, type SharedPodConfig,
 } from "../pod-config";
 import { episodeKindLabel, episodePreview, episodeTitle, sizeLabel } from "../presentation";
+
+// The client closes a silent event stream after 6.5s and reconnects: leave room for that recovery.
+setDefaultTimeout(15_000);
 
 const memory = new Map<string, string>();
 if (!globalThis.localStorage) {
@@ -73,7 +76,7 @@ function healthPod({ name, healthDelayMs = 0, podId = newId("pod") }: { name: st
   return { origin: server.url.origin, podId, name, stop() { server.stop(true); } };
 }
 
-async function waitFor<T>(read: () => T | undefined | false, label: string, timeoutMs = 6000): Promise<T> {
+async function waitFor<T>(read: () => T | undefined | false, label: string, timeoutMs = 10_000): Promise<T> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     const value = read();

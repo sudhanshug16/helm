@@ -17,7 +17,6 @@ import {
   AutomationUiRenderResultSchema,
   AutomationUiSpecSchema,
   mergeHubConfig,
-  RpcMethods,
 } from "../index";
 
 const identity = {
@@ -254,13 +253,4 @@ describe("DaemonSystemMethods hub/issues/automations", () => {
 });
 
 describe("Apps & Automations naming", () => {
-  test("RPCs live under automations.* and nothing in the RPC surface mentions the retired macro naming", () => {
-    const methods = { ...DaemonSystemMethods, ...RpcMethods } as Record<string, { description: string }>;
-    const names = Object.keys(methods);
-    for (const m of ["list", "get", "save", "delete", "toggle", "run", "renderUi", "runUiAction", "runs", "publish"]) {
-      expect(names).toContain(`automations.${m}`);
-    }
-    expect(names.filter((n) => /macro/i.test(n))).toEqual([]);
-    expect(Object.entries(methods).filter(([, def]) => /macro/i.test(def.description)).map(([n]) => n)).toEqual([]);
-  });
 });

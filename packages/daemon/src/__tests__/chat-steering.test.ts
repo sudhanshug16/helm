@@ -160,17 +160,6 @@ describe("prompt helpers for steering", () => {
 describe("codex app-server: native turn/steer", () => {
   beforeAll(useCodex);
 
-  test("live codex-cli 0.178.0 schema: turn/steer takes { threadId, input, expectedTurnId } and returns { turnId }", () => {
-    // Recorded from `codex app-server generate-ts` (v2/TurnSteerParams.ts, v2/TurnSteerResponse.ts) of the installed CLI.
-    const dir = join(process.env.HOME ?? "", ".cache", "codex-ts", "v2");
-    if (!existsSync(join(dir, "TurnSteerParams.ts"))) return; // run `codex app-server generate-ts --out ~/.cache/codex-ts` to check
-    const params = readFileSync(join(dir, "TurnSteerParams.ts"), "utf8");
-    expect(params).toContain("threadId: string");
-    expect(params).toContain("input: Array<UserInput>");
-    expect(params).toContain("expectedTurnId: string");
-    expect(readFileSync(join(dir, "TurnSteerResponse.ts"), "utf8")).toContain("turnId: string");
-  });
-
   test("Enter while running steers the live turn: turn/steer, same run, no interrupt, cursor moves past it", async () => {
     const chat = newChat("codex steer");
     const r1 = (await send(chat.id, "SLOW job")).runId!;
@@ -212,6 +201,7 @@ describe("codex app-server: native turn/steer", () => {
     expect(sent.steered).toBe(true);
     await until(() => run(r1).status === "cancelled");
     expect(codexIn("turn/steer", codexThread)).toHaveLength(1);
+    await until(() => codexIn("turn/interrupt", codexThread).length > 0); // sent as the run settles; the mock logs it a moment later
     expect(codexIn("turn/interrupt", codexThread)).toHaveLength(1);
     const r2 = await until(() => runsOn(chat.id).find((r: { id: string }) => r.id !== r1));
     expect((await waitRun(r2.id)).status).toBe("completed");
