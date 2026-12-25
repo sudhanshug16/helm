@@ -19,11 +19,12 @@ env:
   # Electron's types ship with the package; CI never launches it, so skip the Chromium download.
   ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
 
+# Independent jobs, so wall time is the slowest one rather than the sum. Release waits for all of them.
 jobs:
-  verify:
-    name: Typecheck, test, build
+  check:
+    name: Typecheck, build
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
 
@@ -45,11 +46,68 @@ jobs:
       - name: Typecheck
         run: bun run typecheck
 
-      - name: Test
-        run: bun run test
-
       - name: Build
         run: bun run --filter '!@helm/mobile' build
 
       - name: Check Android sideload config
         run: bun run --cwd apps/mobile check:android
+
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Cache Bun install cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ env.BUN_VERSION }}-${{ hashFiles('bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-${{ env.BUN_VERSION }}-
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      # The real-browser files run in the job below, next to nothing else that competes for CPU.
+      - name: Test
+        env:
+          # Temp files in memory: on the runner's disk, SQLite tests stalled past their 5s limit in 4 of 20 runs.
+          TMPDIR: /dev/shm
+        run: >-
+          bun test --parallel=4
+          --path-ignore-patterns='**/cdp-relay.test.ts'
+          --path-ignore-patterns='**/playwright-driver.test.ts'
+
+  test-browser:
+    name: Test (real Chromium)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: ${{ env.BUN_VERSION }}
+
+      - name: Cache Bun install cache
+        uses: actions/cache@v6
+        with:
+          path: ~/.bun/install/cache
+          key: bun-${{ runner.os }}-${{ env.BUN_VERSION }}-${{ hashFiles('bun.lock') }}
+          restore-keys: bun-${{ runner.os }}-${{ env.BUN_VERSION }}-
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      # The first Chrome launch on a fresh runner reads the binary from cold disk: 1-9s measured, sometimes
+      # long enough to time the tests out. Later launches take ~0.4s, so pay for it here.
+      - name: Warm up Chrome
+        run: timeout 90 google-chrome --headless=new --no-sandbox --disable-gpu --user-data-dir="$(mktemp -d)" --dump-dom about:blank > /dev/null 2>&1 || true
+
+      - name: Test
+        run: bun test cdp-relay.test.ts playwright-driver.test.ts

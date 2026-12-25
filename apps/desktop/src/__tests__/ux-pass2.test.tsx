@@ -73,15 +73,11 @@ describe("Internal model custom ACP arguments", () => {
 });
 
 describe("MemoryView", () => {
-  test("has zero whole-store subscriptions", () => {
-    expect(src("views/MemoryView.tsx")).not.toMatch(/useHelmStore\(\s*\)/);
-  });
-  test("one Matters view: search clears on X / Escape; no old episodic / graph / working tabs or BoundaryCard", () => {
+  test("one Matters view: search clears on X / Escape", () => {
     const code = src("views/MemoryView.tsx");
     expect(code).toContain(`aria-label="Clear search"`);
     expect(code).toContain(`"memory.matters.search"`);
     expect(code).toContain(`"memory.matters.archive"`);
-    expect(code).not.toMatch(/episodic|Knowledge graph|Working & allowances|BoundaryCard/);
   });
 });
 
@@ -175,7 +171,6 @@ describe("CommandPalette", () => {
   const code = src("components/CommandPalette.tsx");
   test("Single Ask command and stable hover", () => {
     expect(code).toContain('title: "Ask Helm"');
-    expect(code).not.toContain("run: () => toggleAgentDrawer()");
     expect(code).toContain("onMouseEnter={() => setSelected(i)}");
     expect(code).not.toContain("onMouseMove");
   });

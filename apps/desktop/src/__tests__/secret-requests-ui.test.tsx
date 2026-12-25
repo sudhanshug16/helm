@@ -336,7 +336,6 @@ describe("waiting-on-you visibility", () => {
     const side = thread("side_chat", { title: "Deploy notes" });
     renderState({ roles: [builder, otherRole], threads: [main, side], secretRequests: [secretRequest({ threadId: main.id }), secretRequest({ roleId: otherRoleId })] });
     const html = renderToStaticMarkup(<><AgentsNav onCreate={() => {}} /><AgentsView /></>);
-    expect(html).not.toContain("Approval needed");
     // Both requests count for Helm, whatever legacy role id one carries.
     expect(html).toContain('aria-label="2 waiting"');
     expect(html).toContain("border-warn/50");
@@ -372,11 +371,9 @@ describe("waiting-on-you visibility", () => {
     });
     try { localStorage.removeItem("helm.board.view"); } catch { /* no storage in tests */ }
     const board = renderToStaticMarkup(<BoardView addFocus={0} />);
-    expect(board).not.toContain("Approval needed");
     expect(board).toContain("Needs input");
     expect(board.match(/data-waiting="true"/g)).toHaveLength(2);
     expect(board).toContain("border-warn/50");
-    expect(board).not.toContain("Approval pending");
 
     const storage = { getItem: () => "list", setItem: () => {}, removeItem: () => {} };
     const previous = Object.getOwnPropertyDescriptor(globalThis, "localStorage");

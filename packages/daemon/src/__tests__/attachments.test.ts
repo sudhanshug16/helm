@@ -365,7 +365,7 @@ describe("delivery to every harness", () => {
     expect(inbound(CODEX_LOG, "turn/steer")[0].m.params.input).toEqual([
       { type: "text", text: expect.stringContaining(pathOf(second)), text_elements: [] }, { type: "localImage", path: pathOf(second) },
     ]);
-    t.daemon.runtime.cancelRun(slow.runId);
+    await finish(slow.runId); // the steer completes the mock's SLOW turn
   });
 
   test("generic ACP: `image` content blocks next to the path", async () => {

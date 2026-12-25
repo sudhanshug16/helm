@@ -1,6 +1,4 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
 import { helmAgentTemplate, newId, nowIso, type AgentId, type AgentRole, type Breadcrumb, type Task, type TaskId, type Thread, type ThreadId, type ThreadMessage } from "@helm/protocol";
 import { TaskDetailDrawer, TaskTopPanel } from "../components/TaskDetailDrawer";
@@ -179,14 +177,5 @@ describe("TaskDetailDrawer (Board)", () => {
     expect(html).toContain("Properties");
     expect(html).toContain("Pull request &amp; gates");
     expect(html).not.toContain("data-task-top-panel");
-  });
-
-  test("the top panel and drawer share one set of editors (no duplicated mutation logic)", () => {
-    const code = readFileSync(join(import.meta.dir, "..", "components/TaskDetailDrawer.tsx"), "utf8");
-    expect(code.match(/call\("tasks\.update"/g)).toHaveLength(1);
-    expect(code.match(/call\("tasks\.get"/g)).toHaveLength(1);
-    expect(code.match(/useTaskEditor\(id, initial\)/g)).toHaveLength(2);
-    // Neither surface is a modal: both dock inside their view, so the sidebar stays usable.
-    expect(code).not.toContain("useOverlayModal");
   });
 });

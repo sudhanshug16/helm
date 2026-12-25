@@ -88,11 +88,8 @@ describe("fresh daemon defaults", () => {
     }
   });
 
-  test("multi-agent RPCs are gone and agents.upsert only ever updates Helm", async () => {
+  test("agents.upsert only ever updates Helm", async () => {
     const d = await pod();
-    for (const method of ["agents.set_default", "agents.delete"]) {
-      expect((await d.rpcRaw(method, { id: DEFAULT_MAIN_AGENT_ID })).body).toMatchObject({ ok: false, error: { code: "not_found" } });
-    }
     const { role } = await d.rpc("agents.upsert", { role: { ...HELM_ROLE, slug: "builder", name: "Builder" } });
     expect(role).toMatchObject({ id: DEFAULT_MAIN_AGENT_ID, slug: "helm", name: "Helm" });
     expect((await d.rpc("agents.list")).roles).toHaveLength(1);

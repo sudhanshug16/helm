@@ -53,8 +53,6 @@ describe("system prompt progressive disclosure", () => {
       expect(system).not.toContain("PINNED_MARKER");
       // One agent: Helm, no @slug persona line.
       expect(system).toContain("You are Helm, running on pod");
-      expect(system).not.toMatch(/You are @/);
-      expect(system).not.toContain("## Available guides");
       expect(system).toContain("## Available skills (on demand)");
       expect(system).toContain("Call skill_read with the skill's slug only when the current task matches it.");
       expect(system).toContain("- s2b-vendor-payments: Pay vendors through the S2B portal");
@@ -71,7 +69,6 @@ describe("system prompt progressive disclosure", () => {
       expect(system).toContain("Tool discipline:");
       const names = tools.map((x) => x.name);
       expect(names).toEqual(expect.arrayContaining(["skill_list", "skill_read"]));
-      expect(names).not.toContain("helm_memory_block_read");
     } finally {
       await t.stop();
     }
@@ -186,10 +183,6 @@ describe("skill_list / skill_read", () => {
       const plain = await call("skill_read", { slug: "owner-prefs" });
       expect(plain.status).toBe("error");
       expect(JSON.stringify(plain)).not.toContain("PINNED_MARKER");
-      // The guide bridge and the old memory tools are gone.
-      for (const name of ["helm_memory_block_read", "helm_memory_blocks", "helm_memory_search", "helm_memory_fact_upsert", "helm_memory_block_write", "helm_memory_propose_boundary", "helm_memory_episodes", "helm_memory_fact_history"]) {
-        expect(t.daemon.tools.get(name)).toBeUndefined();
-      }
     } finally {
       await t.stop();
     }

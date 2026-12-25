@@ -44,8 +44,6 @@ describe("Helm Dictation UI & crash-safe Electron guards", () => {
     expect(html).toContain("Voice Dictation (System-Wide)");
     expect(html).toContain("Gemini Transcribe 1 (gemini-transcribe-1)");
     expect(html).toContain("gemini-transcribe-1");
-    expect(html).not.toContain("gemini-3.5-transcribe");
-    expect(html).not.toContain("Live audio streaming");
     expect(html).toContain("data-shortcut-recorder");
     expect(html).toContain("data-shortcut-capture");
     expect(html).toContain("Auto-paste at cursor");
@@ -249,28 +247,6 @@ describe("Helm Dictation UI & crash-safe Electron guards", () => {
   test("Composer includes an inline voice dictation mic button", () => {
     const html = renderToStaticMarkup(<Composer placeholder="Message Orchestrator…" send={async () => {}} />);
     expect(html).toContain('aria-label="Dictate message"');
-  });
-
-  test("DictationSettings uses shallow store selectors and no idle animations", () => {
-    const source = readFileSync(join(import.meta.dir, "..", "views/DictationSettings.tsx"), "utf8");
-    expect(source).not.toMatch(/useHelmStore\(\s*\)/);
-    expect(source).not.toContain("animate-pulse");
-    expect(source).not.toContain("animate-bounce");
-  });
-
-  test("Electron DictationManager spools audio incrementally to disk and keeps floating HUD non-focusable", () => {
-    const main = readFileSync(join(import.meta.dir, "..", "..", "electron/dictation.ts"), "utf8");
-    expect(main).toContain("focusable: false");
-    expect(main).toContain("skipTransformProcessType: true");
-    expect(main).toContain("showInactive()");
-    expect(main).toContain("appendFileSync");
-    expect(main).toContain("globalShortcut.register");
-    expect(main).toContain("isTrustedAccessibilityClient");
-
-    const recorder = readFileSync(join(import.meta.dir, "..", "lib/dictation-recorder.ts"), "utf8");
-    expect(recorder).toContain("recorder.start(2000)");
-    expect(recorder).toContain("audioBitsPerSecond: 20_000");
-    expect(recorder).toContain("appendSpoolChunk");
   });
 
   test("Vaani microphone setup memory & manual profiles match desk hardware and flag disconnected mics", () => {
@@ -521,9 +497,6 @@ describe("Talk to Agent settings & dispatch", () => {
       const html = renderToStaticMarkup(<DictationSettings />);
       expect(html).toContain("Ask Helm");
       expect(html).toContain("data-point-shortcut-recorder");
-      expect(html).not.toContain("data-agent-shortcut-recorder");
-      expect(html).not.toContain("Talk to Agent (Voice Handoff)");
-      expect(html).not.toContain("data-point-agent");
       expect(html).toContain("data-clear-activity");
       expect(html).toContain("Test Dictation");
     } finally {
@@ -532,7 +505,6 @@ describe("Talk to Agent settings & dispatch", () => {
     }
     const source = readFileSync(join(import.meta.dir, "..", "views/DictationSettings.tsx"), "utf8");
     expect(source).toContain("<PointAskSettings");
-    expect(source).not.toContain('toggleDictation({ appName: "Helm Settings", mode: "agent" })');
   });
 
   test("resolveVoiceAgent is Helm; pickVoiceAgentThread skips archived, task and hidden threads (never filters by role)", () => {

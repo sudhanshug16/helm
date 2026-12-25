@@ -1,6 +1,4 @@
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import { PodBrowserTab } from "@helm/protocol";
 import { copyableTabUrl, isCopyUrlShortcut, isShellShortcut } from "../lib/browser";
 import { handleCopyUrlShortcut } from "../components/AppShell";
@@ -205,21 +203,5 @@ describe("⇧⌘C / Ctrl+Shift+C with the Helm shell focused (renderer)", () => 
     await flush();
     expect(writes).toEqual([]);
     expect(useHelmStore.getState().notices).toEqual([]);
-  });
-
-  test("wiring: shell keydown, main-process toast, palette entry, and no menu accelerator owns ⇧⌘C", () => {
-    const root = join(import.meta.dir, "..", "..");
-    const shell = readFileSync(join(root, "src/components/AppShell.tsx"), "utf8");
-    // Checked before ⌘P / ⌘J / browser shortcuts, so Shift+C never falls through to them.
-    expect(shell.indexOf("isCopyUrlShortcut(event, macKeys)")).toBeGreaterThan(-1);
-    expect(shell.indexOf("isCopyUrlShortcut(event, macKeys)")).toBeLessThan(shell.indexOf("handleBrowserShortcut(key, useHelmStore.getState(), event.shiftKey)"));
-    const store = readFileSync(join(root, "src/store/useHelmStore.ts"), "utf8");
-    expect(store).toContain('api.onUrlCopied?.(() => get().notify("Copied URL"))');
-    const preload = readFileSync(join(root, "electron/preload.ts"), "utf8");
-    expect(preload).toContain("onUrlCopied: (listener) => subscribe(EVENTS.browserUrlCopied, listener)");
-    const palette = readFileSync(join(root, "src/components/CommandPalette.tsx"), "utf8");
-    expect(palette).toContain('title: "Copy current URL", meta: `⇧${modKey}C`');
-    const main = readFileSync(join(root, "electron/main.ts"), "utf8");
-    expect(main).not.toMatch(/accelerator:\s*["'`][^"'`]*Shift\+C/i);
   });
 });

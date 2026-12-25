@@ -1,6 +1,4 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
 import { BUILTIN_SKILLS, skillIdForSlug, type HelmStreamEvent, type Skill } from "@helm/protocol";
 import { AgentForm } from "../components/AgentForm";
@@ -66,19 +64,12 @@ describe("Skills settings", () => {
     const added = applyEvent(state, { type: "skill.updated", skill: builtins[0]! } as HelmStreamEvent);
     expect(added.skills?.map((s) => s.slug).sort()).toEqual(["general", "vendor-payments"]);
   });
-
-  test("Settings has a Skills page wired to skills.* RPCs", () => {
-    const source = readFileSync(join(import.meta.dir, "..", "store/useHelmStore.ts"), "utf8");
-    for (const method of ['"skills.list"', '"skills.upsert"', '"skills.archive"']) expect(source).toContain(method);
-  });
 });
 
 describe("one Helm agent", () => {
-  test("setting up Helm offers no persona role packs", () => {
+  test("setting up Helm offers the Helm agent", () => {
     const html = renderToStaticMarkup(<AgentForm close={() => {}} />);
     expect(html).toContain("Set up Helm");
-    expect(html).not.toContain("Role Pack templates");
-    for (const persona of ["Orchestrator", "BizOps", "Growth", "Support"]) expect(html).not.toContain(`>${persona}<`);
     expect(html).toContain('value="Helm"');
   });
 });

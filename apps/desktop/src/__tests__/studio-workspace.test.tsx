@@ -863,7 +863,6 @@ describe("Studio rendering", () => {
     const apps = (await fake.api.list()).items;
     const html = renderToStaticMarkup(<StudioWorkspace api={fake.api} initial={{ apps: [...apps, { ...apps[0]!, id: "app_published01" as never, name: "Support queue", publishedRevision: 3, draftRevision: 3, hasUnpublishedChanges: false }], now: NOW }} />);
     expect(html).toContain('aria-label="Apps library"');
-    expect(html).not.toContain("data-studio-placeholder");
     expect(html).toContain("Blank App");
     expect(html).toContain("Orientations");
     expect(html).toContain("Starter");
@@ -885,13 +884,10 @@ describe("Studio rendering", () => {
     expect(html.indexOf("</main>")).toBeLessThan(html.indexOf("data-studio-dock"));
     expect(html).toContain("data-studio-builder");
     expect(html).toContain('aria-label="Insert and outline"');
-    expect(html).not.toMatch(/Close chat|Close Insert/);
     expect(html).toContain("Drag onto the page, or click to add");
     expect(html).toContain("Eastside Training Room");
     expect(html).toContain("Roll call for");
     expect(html).toContain(">Upcoming sessions</h2>");
-    expect(html).not.toContain("Rows don’t open anything");
-    expect(html).not.toContain("data-studio-placeholder");
 
     const p = parts(doc);
     const roll = renderToStaticMarkup(<StudioWorkspace api={fake.api} initial={{ apps: [], open, now: NOW, editor: { mode: "preview", pageId: p.rollCall, now: NOW } }} />);

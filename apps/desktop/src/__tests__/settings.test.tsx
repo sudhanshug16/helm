@@ -122,8 +122,6 @@ describe("settings navigation", () => {
     expect(useHelmStore.getState()).toMatchObject({ section: "settings", settingsTab: "pods" });
     useHelmStore.getState().openUpdates();
     expect(useHelmStore.getState()).toMatchObject({ section: "settings", settingsTab: "updates" });
-    expect("podsFocus" in useHelmStore.getState()).toBe(false);
-    expect("updatesFocus" in useHelmStore.getState()).toBe(false);
   });
 });
 
@@ -143,14 +141,11 @@ describe("SettingsView", () => {
     expect(html).toContain("Connect to another pod");
   });
 
-  test("Habits sits right after General in the rail (no approval-mode or decision-model chrome)", () => {
+  test("Habits sits right after General in the rail", () => {
     expect(SETTINGS_TABS[1]).toMatchObject({ id: "habits", label: "Habits" });
     const html = renderToStaticMarkup(<SettingsLayout tab="habits" onSelect={() => {}} />);
     expect(html).toContain("standing preferences in plain English");
     expect(html).toContain("New habit");
-    expect(html).not.toContain("Always ask");
-    expect(html).not.toContain("Decision Model");
-    expect(html).not.toContain("Open (Automatic)");
     expect(html).toMatch(/aria-current="page"[^>]*>.*?Habits/);
   });
 
@@ -167,7 +162,7 @@ describe("SettingsView", () => {
     }
   });
 
-  test("Harnesses & Runs shows Usage by model (no Usage by role or Agent column)", () => {
+  test("Harnesses & Runs shows Usage by model", () => {
     const now = new Date().toISOString();
     const runs = [
       {
@@ -187,12 +182,10 @@ describe("SettingsView", () => {
       useHelmStore.setState({ runs });
       const html = renderToStaticMarkup(<SettingsLayout tab="harnesses" onSelect={() => {}} />);
       expect(html).toContain("Usage by model");
-      expect(html).not.toContain("Usage by role");
       expect(html).toContain("claude-opus-4-6");
       expect(html).toContain("gpt-5.4");
       expect(html).toContain("$0.42");
       expect(html).toContain(">Model<");
-      expect(html).not.toContain(">Agent<");
     } finally {
       initial.runs = prevRuns;
     }

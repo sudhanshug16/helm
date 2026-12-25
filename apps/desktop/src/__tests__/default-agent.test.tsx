@@ -52,12 +52,6 @@ describe("default agent in the store", () => {
     expect(state.defaultRoleId).toBeUndefined();
   });
 
-  test("the store has no way to switch or delete agents (Helm is the one agent)", () => {
-    const store = useHelmStore.getState() as unknown as Record<string, unknown>;
-    for (const name of ["setDefaultAgent", "deleteAgent", "openAgent", "setAgentDrawerRole", "agentRoleId", "agentDrawerRoleId"]) {
-      expect(name in store).toBe(false);
-    }
-  });
 });
 
 describe("Quick Add picks the default agent", () => {

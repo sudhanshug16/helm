@@ -33,7 +33,7 @@ if (args[0] === "--help") {
 const stdin = await new Response(Bun.stdin.stream()).text();
 const mcpPath = opt("--mcp-config");
 const mcp = mcpPath && existsSync(mcpPath) ? JSON.parse(readFileSync(mcpPath, "utf8")) : null;
-appendFileSync(process.env.MOCK_CLAUDE_LOG, JSON.stringify({ args, stdin, mcpPath, mcp, cwd: process.cwd(), pid: process.pid, helmToken: process.env.HELM_OWNER_TOKEN ?? null }) + "\n");
+appendFileSync(process.env.MOCK_CLAUDE_LOG, JSON.stringify({ args, stdin, mcpPath, mcp, cwd: process.cwd(), pid: process.pid, helmToken: process.env.HELM_OWNER_TOKEN ?? null, env: process.env }) + "\n");
 const mode = process.env.MOCK_CLAUDE_MODE ?? "normal";
 const resume = opt("--resume");
 const sid = resume ?? opt("--session-id") ?? "${SESSION}";
@@ -79,7 +79,7 @@ chmodSync(CLAUDE, 0o755);
 
 afterAll(() => rmSync(work, { recursive: true, force: true }));
 
-type Call = { args: string[]; stdin: string; mcpPath: string; mcp: any; cwd: string; pid: number; helmToken: string | null };
+type Call = { args: string[]; stdin: string; mcpPath: string; mcp: any; cwd: string; pid: number; helmToken: string | null; env: Record<string, string> };
 const calls = (): Call[] => (existsSync(LOG) ? readFileSync(LOG, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)) : []);
 const argOf = (c: Call, name: string) => {
   const i = c.args.indexOf(name);
@@ -337,6 +337,41 @@ describe("ClaudeCliRunner", () => {
     const order = h.events.flatMap((e) => (e.type === "message.delta" && e.delta.trim() ? [e.delta.trim()] : e.type === "message.tool_call" ? ["tool"] : []));
     expect(order.indexOf("Let me check.")).toBeLessThan(order.indexOf("tool"));
     expect(order.lastIndexOf("tool")).toBeLessThan(order.indexOf("All clean."));
+  });
+
+  test("requests the 1-hour prompt cache by default, on resumed turns too", async () => {
+    const h = harness();
+    h.say("First question");
+    await h.runner.runTurn(h.turn());
+    h.say("Second question");
+    await h.runner.runTurn(h.turn());
+    expect(calls().map((c) => c.env.ENABLE_PROMPT_CACHING_1H)).toEqual(["1", "1"]);
+  });
+
+  test.each(["0", "", "1"])("keeps the user's own ENABLE_PROMPT_CACHING_1H=%p", async (value) => {
+    const h = harness({ ENABLE_PROMPT_CACHING_1H: value });
+    h.say("hi");
+    await h.runner.runTurn(h.turn());
+    expect(calls()[0]!.env.ENABLE_PROMPT_CACHING_1H).toBe(value);
+  });
+
+  test("the 1-hour cache default changes nothing else in the child environment", async () => {
+    // Every other cache control is passed through as the user set it; Claude Code ranks them above the default.
+    const user = { FORCE_PROMPT_CACHING_5M: "1", CLAUDE_CODE_PROMPT_CACHE_TTL: "5m", CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL: "5m", ANTHROPIC_BASE_URL: "http://gateway.invalid" };
+    const run = async (extra: Record<string, string>) => {
+      const h = harness({ ...user, ...extra });
+      const source = (h.runner as any).opts.env;
+      const before = { ...source };
+      h.say("hi");
+      await h.runner.runTurn(h.turn());
+      expect(source).toEqual(before);
+      return calls().at(-1)!.env;
+    };
+    const { ENABLE_PROMPT_CACHING_1H: byDefault, ...withDefault } = await run({});
+    const { ENABLE_PROMPT_CACHING_1H: byUser, ...withUserValue } = await run({ ENABLE_PROMPT_CACHING_1H: "0" });
+    expect([byDefault, byUser]).toEqual(["1", "0"]);
+    expect(withDefault).toEqual(withUserValue);
+    expect(withDefault).toMatchObject(user);
   });
 
   test("follow-up turn resumes the Claude session and sends only new messages", async () => {

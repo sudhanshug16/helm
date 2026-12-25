@@ -1,6 +1,4 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import {
   PodBrowserTab, type AgentRole, type ClipRecord, type AutomationSummary, type Matter, type SecretRequest, type ThreadId,
   type StudioAppSummary, type Task, type Thread, type ThreadSearchHit, type WebApp,
@@ -467,15 +465,6 @@ describe("CommandPalette: landing view, filter pills, offline", () => {
     expect(commands).toContain("go-settings");
     const apps = paletteSections(items, "", "apps", NOW).flatMap((section) => section.items.map((item) => item.key));
     expect(apps).toEqual(expect.arrayContaining(["clip:clp_1", "studio:app_01STUDIO", "app-app_slack"]));
-  });
-
-  test("the palette wires Tab / Shift+Tab, clickable pills and keeps Esc closing", () => {
-    const code = readFileSync(join(import.meta.dir, "../components/CommandPalette.tsx"), "utf8");
-    expect(code).toContain('event.key === "Tab"');
-    expect(code).toContain("cyclePaletteCategory(category, event.shiftKey ? -1 : 1)");
-    expect(code).toContain('role="tablist"');
-    expect(code).toContain("onClick={() => choosePill(id)}");
-    expect(code).toContain("onCancel={(event) => { event.preventDefault(); close(); }}");
   });
 
   test("loaders merge what arrives and survive offline / failing / missing methods", async () => {

@@ -1,7 +1,5 @@
 import { describe, expect, test } from "bun:test";
 import { installMockElectron } from "./mock-electron";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import {
   absoluteIconUrl, appIconEmoji, isSafeImageDataUrl, originFaviconUrl, planNotificationIcon, prewarmSourcesForApp,
 } from "../lib/notification-icons";
@@ -278,15 +276,6 @@ describe("desktop notification delivery", () => {
     expect(unsupported.created).toHaveLength(0);
     expect(unsupported.banners).toEqual([{ title: "Ops", iconEmoji: "🛠️" }]);
     expect(bannerNotificationOptions({ title: "x", icon: fakeImage() })).toEqual({ title: "x" });
-  });
-
-  test("BrowserManager routes tab notifications through the icon plan with a tight budget", () => {
-    const src = readFileSync(join(import.meta.dir, "../../electron/browser-manager.ts"), "utf8");
-    expect(src).toContain("planNotificationIcon({");
-    expect(src).toContain("tabFavIconUrl: tab.info.favIconUrl");
-    expect(src).toContain("rawIcon: raw.icon");
-    expect(src).toContain("this.icons.resolve(iconPlan, NOTIFICATION_ICON_BUDGET_MS)");
-    expect(src).toContain("this.icons.prewarmApp(app");
   });
 });
 

@@ -169,3 +169,67 @@ describe("two-pod sync", () => {
     }
   });
 });
+
+describe("indexed peer cursors", () => {
+  /** Reference semantics: the straightforward full scan the indexed queries must match. */
+  const scan = (core: HelmCore, cursor: Record<string, number>) =>
+    core.oplog
+      .exportOpsSince({}, 100_000)
+      .filter((op) => {
+        const s = cursor[op.podId];
+        return s === undefined || !Number.isSafeInteger(s) || s <= 0 || op.seq > s;
+      });
+
+  function relayedPods() {
+    const a = new HelmCore();
+    const b = new HelmCore({ seedDefaults: false });
+    const c = new HelmCore({ seedDefaults: false });
+    for (let round = 0; round < 4; round++) {
+      a.createTask({ title: `a${round}` });
+      b.settings.set(`b${round}`, round);
+      c.settings.set(`c${round}`, round);
+      syncPair(a, b);
+      syncPair(b, c);
+    }
+    syncPair(a, b);
+    return { a, b, c };
+  }
+
+  test("cursor, export, count and paging match a full scan for every kind of peer", () => {
+    const { a, b, c } = relayedPods();
+    const full = a.getSyncCursor() as Record<string, number>;
+    expect(Object.keys(full)).toEqual([a.podId, b.podId, c.podId].sort());
+    const all = a.exportOpsSince({}, 100_000);
+    for (const [pod, s] of Object.entries(full)) expect(Math.max(...all.filter((op) => op.podId === pod).map((op) => op.seq))).toBe(s);
+
+    const { [b.podId]: _omitted, ...withoutB } = full;
+    const cursors: Record<string, number>[] = [
+      {},
+      full,
+      withoutB,
+      { ...full, [a.podId]: 1 },
+      { ...full, [b.podId]: full[b.podId]! - 1, [c.podId]: 2 },
+      { ...full, [a.podId]: full[a.podId]! + 50 },
+      { ...full, [c.podId]: 0 },
+      { ...full, [c.podId]: -3 },
+      { ...full, [c.podId]: 1.5 },
+      { ...full, pod_unknown: 9 },
+    ];
+    for (const cursor of cursors) {
+      const expected = scan(a, cursor);
+      expect(a.exportOpsSince(cursor)).toEqual(expected);
+      expect(a.countOpsSince(cursor)).toBe(expected.length);
+      expect(a.exportOpsSince(cursor, 3)).toEqual(expected.slice(0, 3));
+      expect(a.oplog.exportPage(cursor, 3)).toMatchObject({ totalAvailable: expected.length, remaining: Math.max(0, expected.length - 3) });
+    }
+    for (const x of [a, b, c]) x.close();
+  });
+
+  test("an empty log has an empty cursor and nothing to export", () => {
+    const core = new HelmCore({ seedDefaults: false });
+    expect(core.getSyncCursor()).toEqual({});
+    expect(core.exportOpsSince()).toEqual([]);
+    expect(core.countOpsSince()).toBe(0);
+    core.close();
+  });
+});
