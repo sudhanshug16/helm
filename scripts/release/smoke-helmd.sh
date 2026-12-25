@@ -41,6 +41,8 @@ code=0
 cache="$(BUN_JSC_verboseDiskCache=1 "$bin" --version 2>&1)"
 grep -q 'Cache hit for sourceCode' <<< "$cache" || fail "helmd did not use its embedded bytecode: $cache"
 
+# Create the log first: the loop below can read it before the background job has opened it.
+: > "$tmp/helmd.log"
 "$bin" > "$tmp/helmd.log" 2>&1 &
 pid=$!
 for _ in $(seq 150); do

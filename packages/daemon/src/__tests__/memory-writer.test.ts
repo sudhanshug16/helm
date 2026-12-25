@@ -286,6 +286,41 @@ describe("debounce, cursor, events", () => {
     }
   });
 
+  test("a pass never loads the full transcript; exactly one chunk does not reschedule, one message more does", async () => {
+    const h = harness(() => create("Rollout", "Rollout details", [1]), 60_000);
+    try {
+      h.core.threads.transcript = () => {
+        throw new Error("loaded the full transcript");
+      };
+      for (const extra of [0, 1]) {
+        const th = h.thread();
+        for (let i = 1; i <= MEMORY_WRITER_MAX_ITEMS + extra; i++) h.say(th.id, `Important detail number ${i} about the rollout.`);
+        expect((await h.writer.flushThread(th.id)).status).toBe("applied");
+        expect(h.writer.pending()).toEqual(extra ? [th.id] : []);
+      }
+    } finally {
+      h.done();
+    }
+  });
+
+  test("a cursor whose message is gone continues with greater ids", async () => {
+    const h = harness(() => create("Rollout", "Rollout details", [1]), 60_000);
+    try {
+      const th = h.thread();
+      h.say(th.id, "The first detail about the rollout.");
+      const gone = h.say(th.id, "The second detail about the rollout.");
+      await h.writer.flushThread(th.id);
+      expect(h.writer.cursor(th.id)?.lastMessageId).toBe(gone.id);
+      h.core.db.run("DELETE FROM thread_messages WHERE id = ?", gone.id);
+      h.say(th.id, "The third detail about the rollout.");
+      await h.writer.flushThread(th.id);
+      expect(h.calls[1]!.user).toContain("third detail");
+      expect(h.calls[1]!.user).not.toContain("first detail");
+    } finally {
+      h.done();
+    }
+  });
+
   test("inbound events become event evidence; system_internal threads are ignored", async () => {
     const h = harness(() => create("Acme escalation", "Acme reported checkout failures", [1]));
     try {

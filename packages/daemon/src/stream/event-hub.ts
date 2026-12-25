@@ -5,6 +5,9 @@ const EPHEMERAL: ReadonlySet<HelmStreamEvent["type"]> = new Set(["message.delta"
 
 export type EventFrame = Extract<HelmServerFrame, { kind: "event" }>;
 
+/** `json()` is the frame's wire text, serialised on first use and shared by every subscriber of that publish. */
+export type EventListener = (frame: EventFrame, json: () => string) => void;
+
 /**
  * Sequenced fan-out of `HelmStreamEvent`s to WebSocket / SSE subscribers with
  * a bounded replay ring, so reconnecting clients resume from `sinceSeq`.
@@ -17,7 +20,7 @@ export type EventFrame = Extract<HelmServerFrame, { kind: "event" }>;
 export class EventHub {
   private seq = 0;
   private readonly ring: EventFrame[] = [];
-  private readonly listeners = new Set<(frame: EventFrame) => void>();
+  private readonly listeners = new Set<EventListener>();
 
   constructor(
     private readonly capacity = 5000,
@@ -40,9 +43,12 @@ export class EventHub {
       this.ring.push(frame);
       if (this.ring.length > this.capacity) this.ring.splice(0, this.ring.length - this.capacity);
     }
+    // Scoped to this call, so the replay ring keeps frames only, never their text.
+    let text: string | undefined;
+    const json = () => (text ??= JSON.stringify(frame));
     for (const fn of this.listeners) {
       try {
-        fn(frame);
+        fn(frame, json);
       } catch {
         // a broken subscriber never affects others
       }
@@ -50,7 +56,7 @@ export class EventHub {
     return frame;
   }
 
-  subscribe(fn: (frame: EventFrame) => void): () => void {
+  subscribe(fn: EventListener): () => void {
     this.listeners.add(fn);
     return () => this.listeners.delete(fn);
   }

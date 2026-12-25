@@ -8,8 +8,7 @@ import { Banner, Button, EmptyState, useUi } from "./ui";
 import { errorText, streamStore, useHelm, useThreadLive } from "../lib/helm";
 import type { LiveStream } from "../lib/stream-store";
 import { useThemeColors } from "../lib/theme";
-
-const PAGE = 40;
+import { messagePage } from "../lib/tool-preview";
 
 type Row = { kind: "live"; key: string; live: LiveStream } | { kind: "message"; key: string; message: ThreadMessage };
 
@@ -39,7 +38,7 @@ export function ThreadConversation({ threadId, roleName, topContent, readOnly = 
   const { pod, connection } = useHelm();
   const live = connection.state === "online";
   const threadLive = useThreadLive(threadId);
-  const initial = pod.cached("threads.messages", { threadId, limit: PAGE });
+  const initial = pod.cached("threads.messages", messagePage(threadId));
   const [messages, setMessages] = useState<ThreadMessage[]>(() => initial?.items ?? []);
   const [cursor, setCursor] = useState<string | undefined>(initial?.nextCursor);
   const [loaded, setLoaded] = useState(Boolean(initial));
@@ -53,7 +52,7 @@ export function ThreadConversation({ threadId, roleName, topContent, readOnly = 
   const pagedOlder = useRef(false);
 
   useEffect(() => {
-    const cached = pod.cached("threads.messages", { threadId, limit: PAGE });
+    const cached = pod.cached("threads.messages", messagePage(threadId));
     setMessages(cached?.items ?? []);
     setCursor(cached?.nextCursor);
     setLoaded(Boolean(cached));
@@ -65,7 +64,7 @@ export function ThreadConversation({ threadId, roleName, topContent, readOnly = 
   useEffect(() => {
     if (!live) return;
     let active = true;
-    void pod.rpc("threads.messages", { threadId, limit: PAGE }).then((page) => {
+    void pod.rpc("threads.messages", messagePage(threadId)).then((page) => {
       if (!active) return;
       setMessages((current) => mergeMessages(current, page.items));
       if (!pagedOlder.current) setCursor(page.nextCursor);
@@ -92,7 +91,7 @@ export function ThreadConversation({ threadId, roleName, topContent, readOnly = 
     if (!cursor || loadingOlder || !live) return;
     setLoadingOlder(true);
     try {
-      const page = await pod.rpc("threads.messages", { threadId, limit: PAGE, cursor });
+      const page = await pod.rpc("threads.messages", messagePage(threadId, cursor));
       pagedOlder.current = true;
       setMessages((current) => mergeMessages(current, page.items));
       setCursor(page.nextCursor);

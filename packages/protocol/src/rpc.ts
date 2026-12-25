@@ -1007,6 +1007,7 @@ export const RpcMethods = {
     pageOut(Thread),
     "List threads.",
   ),
+  "threads.get": method(z.object({ threadId: ThreadId }), z.object({ thread: Thread }), "Fetch one thread, active or archived."),
   "threads.create": method(
     z.object({
       /** Ignored beyond legacy compatibility: every chat belongs to Helm. */
@@ -1021,7 +1022,11 @@ export const RpcMethods = {
     "Open a side chat or task thread, optionally branched from a message.",
   ),
   "threads.messages": method(
-    Page.extend({ threadId: ThreadId }),
+    Page.extend({
+      threadId: ThreadId,
+      /** Cut each tool call's input, output and error to this many characters (`previewToolCall`). Omit for full values. */
+      toolPreviewChars: z.number().int().positive().optional(),
+    }),
     pageOut(ThreadMessage),
     "Page through a thread's messages, newest first.",
   ),
@@ -1411,6 +1416,8 @@ export const HelmServerFrame = z.discriminatedUnion("kind", [
     podId: PodId,
     serverVersion: z.string(),
     streamId: z.string().optional(),
+    /** Latest sequence number. A new client subscribes with it as `sinceSeq` to miss nothing in between. */
+    seq: z.number().int().nonnegative().optional(),
     protocolVersion: z.number().int(),
   }),
   z.object({ kind: z.literal("rpc_result"), response: RpcResponse }),

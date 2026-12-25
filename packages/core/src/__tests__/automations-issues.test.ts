@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { emptyAutomationRunTelemetry, IssueReportSchema, AutomationRunRecordSchema, type AutomationRunRecord } from "@helm/protocol";
 import { HelmCore } from "../core";
+import type { SqlParam } from "../db/database";
 import { LATEST_SCHEMA_VERSION, MIGRATIONS } from "../db/schema";
 import { HelmError } from "../util/errors";
 import { testClock } from "./helpers";
@@ -158,6 +159,56 @@ describe("automation run retention", () => {
     // Recent runs survive even beyond the per-automation floor.
     expect(core.automationRuns.pruneOld("2026-12-05T00:00:00.000Z", 1)).toBe(2);
     expect(core.automationRuns.list().map((r) => r.runId)).toEqual(["busy5", "busy4", "rare1"]);
+  });
+
+  test("leaves the same runs as ranking every run, for random histories with tied timestamps", () => {
+    const { core } = setup();
+    let seed = 20261225;
+    const rand = (n: number) => (seed = (seed * 48271) % 2147483647) % n;
+    const ids = () => core.db.all<{ run_id: string }>("SELECT run_id FROM automation_runs ORDER BY run_id").map((r) => r.run_id);
+    let pruned = 0;
+    for (let round = 0; round < 40; round++) {
+      core.db.run("DELETE FROM automation_runs");
+      for (let a = 0; a < 4; a++) {
+        const runs = rand(14);
+        const days = 1 + rand(9); // few days, many runs: most rounds have ties, some of them at the cutoff
+        for (let i = 0; i < runs; i++) {
+          core.automationRuns.record(run({ runId: `r${rand(1_000_000)}-${a}-${i}`, automationId: `auto${a}`, startedAt: `2026-12-0${1 + rand(days)}T10:00:00.000Z` }));
+        }
+      }
+      const cutoff = `2026-12-0${1 + rand(9)}T10:00:00.000Z`;
+      const keep = rand(8);
+      const before = ids();
+      const due = core.db.all<{ run_id: string }>(
+        `SELECT run_id FROM (
+           SELECT run_id, started_at, ROW_NUMBER() OVER (PARTITION BY automation_id ORDER BY started_at DESC, run_id DESC) AS n FROM automation_runs
+         ) WHERE n > ? AND started_at < ?`,
+        keep,
+        cutoff,
+      ).map((r) => r.run_id);
+      expect(core.automationRuns.pruneOld(cutoff, keep)).toBe(due.length);
+      expect(ids()).toEqual(before.filter((id) => !due.includes(id)));
+      pruned += due.length;
+    }
+    expect(pruned).toBeGreaterThan(100);
+  });
+
+  test("does not read every run to find what is due", () => {
+    const { core } = setup();
+    for (let i = 0; i < 6; i++) core.automationRuns.record(run({ runId: `r${i}`, startedAt: `2026-12-0${i + 1}T10:00:00.000Z` }));
+    const queries: [string, SqlParam[]][] = [];
+    for (const method of ["all", "get", "run"] as const) {
+      const original = core.db[method].bind(core.db) as (sql: string, ...params: SqlParam[]) => unknown;
+      (core.db as unknown as Record<string, typeof original>)[method] = (sql, ...params) => {
+        queries.push([sql, params]);
+        return original(sql, ...params);
+      };
+    }
+    expect(core.automationRuns.pruneOld("2026-12-05T00:00:00.000Z", 3)).toBe(3);
+    const plans = queries.flatMap(([sql, params]) => core.db.raw.query(`EXPLAIN QUERY PLAN ${sql}`).all(...params) as { detail: string }[]);
+    const scans = plans.map((r) => r.detail).filter((d) => d.startsWith("SCAN"));
+    expect(plans.length).toBeGreaterThan(0);
+    expect(scans).toEqual([]);
   });
 });
 

@@ -129,7 +129,7 @@ describe("live event stream", () => {
   test("/ws/events: hello → subscribe → sequenced events, replay from sinceSeq, rpc frames", async () => {
     const s = await openStream(t.url);
     const hello = await s.waitFor((f) => f.kind === "hello");
-    expect(hello).toMatchObject({ kind: "hello", podId: t.daemon.core.podId, protocolVersion: PROTOCOL_VERSION });
+    expect(hello).toMatchObject({ kind: "hello", podId: t.daemon.core.podId, protocolVersion: PROTOCOL_VERSION, seq: t.daemon.hub.lastSeq });
     s.send({ kind: "subscribe", topics: [] });
     await Bun.sleep(20);
     const { task } = await t.rpc("tasks.create", { title: "Stream me" });

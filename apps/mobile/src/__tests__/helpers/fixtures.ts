@@ -1,4 +1,4 @@
-import { EventSource, newId, type AgentRun, type SecretRequest, type Task, type ThreadMessage, type ToolCall } from "@helm/protocol";
+import { EventSource, newId, type AgentRun, type SecretRequest, type Task, type Thread, type ThreadMessage, type ToolCall } from "@helm/protocol";
 
 export const now = () => new Date().toISOString();
 
@@ -21,6 +21,13 @@ export function runFixture(patch: Partial<AgentRun> = {}): AgentRun {
   return {
     id: newId("run"), agentId: newId("agent"), threadId: newId("thread"), podId: newId("pod"), status: "running",
     model: "test", inputTokens: 0, outputTokens: 0, cachedTokens: 0, estimatedCostUsd: 0, startedAt: now(), ...patch,
+  };
+}
+
+export function threadFixture(patch: Partial<Thread> = {}): Thread {
+  return {
+    id: newId("thread"), roleId: newId("agent"), title: "Chat", kind: "side_chat", status: "active",
+    autoArchiveOnTaskLand: false, unreadCount: 0, createdAt: now(), updatedAt: now(), ...patch,
   };
 }
 

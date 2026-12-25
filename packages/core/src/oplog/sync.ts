@@ -386,6 +386,11 @@ export class OpLogEngine {
     return { ok: broken.length === 0, broken };
   }
 
+  /** Whether the local log has no ops, without counting them. */
+  isEmpty(): boolean {
+    return this.db.get("SELECT 1 FROM op_log LIMIT 1") === undefined;
+  }
+
   /** Number of ops in the local log. */
   count(): number {
     return this.db.get<{ n: number }>("SELECT COUNT(*) AS n FROM op_log")?.n ?? 0;

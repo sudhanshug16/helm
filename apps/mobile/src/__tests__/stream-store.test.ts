@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
-import type { HelmStreamEvent } from "@helm/protocol";
-import { messageFixture, runFixture, secretFixture, taskFixture, toolCallFixture } from "./helpers/fixtures";
+import { REPLICATION_EVENT_LIMIT, type HelmStreamEvent, type Thread } from "@helm/protocol";
+import { messageFixture, now, runFixture, secretFixture, taskFixture, threadFixture, toolCallFixture } from "./helpers/fixtures";
 import { HelmStreamStore, selectThreadLive, type StreamPod } from "../lib/stream-store";
 
 type Snapshot = ReturnType<StreamPod["getSnapshot"]>;
@@ -31,6 +31,11 @@ function fakePod(responses: Partial<Record<string, (params: unknown) => unknown>
 }
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+/** Waits for something that must happen, however busy the machine is. */
+const waitFor = async (check: () => boolean) => {
+  const deadline = Date.now() + 3_000;
+  while (!check() && Date.now() < deadline) await sleep(2);
+};
 
 test("message.delta streams text per thread and restarts on a new messageId", () => {
   const { pod, emit } = fakePod();
@@ -138,6 +143,24 @@ test("refreshSummary hydrates secrets, active runs, unread threads and needs-you
   expect(calls.find((call) => call.method === "tasks.list")!.params).toEqual({ limit: 1 });
 });
 
+test("refetches the summary when the live stream reconnects, since events may have been missed", async () => {
+  const { pod, calls, set } = fakePod({
+    "secrets.requests.list": () => ({ items: [] }), "runs.list": () => ({ items: [] }),
+    "threads.list": () => ({ items: [] }), "tasks.list": () => ({ items: [], counts: {} }),
+  });
+  const store = new HelmStreamStore(pod, 5);
+  store.start();
+  await sleep(30);
+  calls.length = 0;
+  set({ streaming: false });
+  await sleep(30);
+  expect(calls).toEqual([]);
+  set({ streaming: true });
+  await sleep(30);
+  expect(calls.map((call) => call.method)).toContain("runs.list");
+  store.stop();
+});
+
 test("event bursts debounce into one summary refresh", async () => {
   const { pod, emit, calls } = fakePod({
     "secrets.requests.list": () => ({ items: [] }),
@@ -219,5 +242,154 @@ test("actions route through runs.cancel, run.dispatch and secrets.requests.*", a
   expect(calls.find((call) => call.method === "run.dispatch")!.params).toEqual({ threadId: run.threadId });
   await store.submitSecret(request.id, { key: "v" });
   expect(store.getSnapshot().pendingSecrets).toEqual([]);
+  store.stop();
+});
+
+/* Chat lists and the unread badge. `thread-list-sync.test.ts` compares them with a real daemon. */
+
+/** A started store whose first downloads are done. `page` is what the pod answers to `threads.list`. */
+async function chatStore(items: Thread[], retryMs?: number) {
+  const page = { items, nextCursor: undefined as string | undefined };
+  const fake = fakePod({
+    "secrets.requests.list": () => ({ items: [] }),
+    "runs.list": () => ({ items: [] }),
+    "threads.list": () => ({ ...page }),
+    "tasks.list": () => ({ items: [], counts: { needs_decision: 1 } }),
+  });
+  const store = new HelmStreamStore(fake.pod, 5, retryMs);
+  store.start();
+  await waitFor(() => Boolean(store.getSnapshot().threads.active && store.getSnapshot().summaryAt));
+  await sleep(10);
+  fake.calls.length = 0;
+  const lists = () => fake.calls.filter((call) => call.method === "threads.list").length;
+  return { ...fake, store, page, lists, unread: () => store.getSnapshot().badges.unreadThreads };
+}
+
+test("thread events update the list and the unread badge without a request", async () => {
+  const [a, b] = [threadFixture({ updatedAt: "2026-12-07T12:00:02.000Z" }), threadFixture({ updatedAt: "2026-12-07T12:00:01.000Z" })];
+  const { store, emit, calls, unread } = await chatStore([a, b]);
+  const { badges } = store.getSnapshot();
+  emit({ type: "message.created", message: messageFixture({ threadId: b.id }) });
+  emit({ type: "thread.updated", thread: { ...b, unreadCount: 1, updatedAt: "2026-12-07T12:00:03.000Z" } });
+  expect(store.getSnapshot().threads.active!.items.map((thread) => thread.id)).toEqual([b.id, a.id]);
+  expect(unread()).toBe(1);
+  emit({ type: "thread.updated", thread: { ...b, updatedAt: "2026-12-07T12:00:03.000Z" } });
+  expect(unread()).toBe(0);
+  // Screens read `badges`: a change that keeps every count must not re-render them.
+  const same = store.getSnapshot().badges;
+  emit({ type: "thread.updated", thread: { ...a, title: "Renamed" } });
+  expect(store.getSnapshot().badges).toBe(same);
+  expect(badges.needsYouTasks).toBe(1);
+  emit({ type: "thread.created", thread: threadFixture({ kind: "system_internal", unreadCount: 1 }) });
+  expect(store.getSnapshot().threads.active!.items).toHaveLength(2);
+  await sleep(60);
+  expect(calls).toEqual([]);
+  store.stop();
+});
+
+test("task events refresh the needs-you count but not the chat list", async () => {
+  const { store, emit, calls, lists } = await chatStore([]);
+  emit({ type: "task.created", task: taskFixture() });
+  emit({ type: "task.updated", task: taskFixture({ status: "in_review" }), changed: ["status"] });
+  await waitFor(() => calls.some((call) => call.method === "tasks.list"));
+  expect(calls.filter((call) => call.method === "tasks.list")).toHaveLength(1);
+  expect(lists()).toBe(0);
+  store.stop();
+});
+
+test("changes an older pod does not announce still download the list", async () => {
+  const task = taskFixture({ status: "shipped" });
+  const side = threadFixture({ taskId: task.id, autoArchiveOnTaskLand: true });
+  const { store, emit, page, lists, unread } = await chatStore([side]);
+  // A message in a task's thread, without its thread.
+  const taskThread = threadFixture({ kind: "task_thread", taskId: task.id, unreadCount: 1 });
+  page.items = [taskThread, side];
+  emit({ type: "message.created", message: messageFixture({ threadId: taskThread.id }) });
+  await waitFor(() => unread() === 1);
+  expect([lists(), unread()]).toEqual([1, 1]);
+  // Landing the task archived its side chat.
+  page.items = [taskThread];
+  emit({ type: "task.updated", task, changed: ["status"] });
+  await waitFor(() => store.getSnapshot().threads.active!.items.length === 1);
+  expect(lists()).toBe(2);
+  expect(store.getSnapshot().threads.active!.items).toEqual([taskThread]);
+  store.stop();
+});
+
+test("a sync too big to stream events downloads the list when it ends; a small one does not", async () => {
+  const { store, emit, lists } = await chatStore([]);
+  const sync = (phase: "applying" | "idle", ops: number) => emit({ type: "mesh.sync.progress",
+    progress: { peerUrl: "mesh:incoming", phase, pulledOps: ops, appliedOps: ops, pushedOps: 0, updatedAt: now() } });
+  sync("applying", REPLICATION_EVENT_LIMIT);
+  sync("idle", REPLICATION_EVENT_LIMIT);
+  await sleep(25);
+  expect(lists()).toBe(0);
+  sync("applying", REPLICATION_EVENT_LIMIT + 1);
+  sync("idle", REPLICATION_EVENT_LIMIT + 1);
+  sync("idle", REPLICATION_EVENT_LIMIT + 1);
+  await waitFor(() => lists() > 0);
+  await sleep(25);
+  expect(lists()).toBe(1);
+  store.stop();
+});
+
+test("a response that was in flight when an event arrived does not overwrite it", async () => {
+  const thread = threadFixture({ unreadCount: 1 });
+  const { store, emit, unread } = await chatStore([thread]);
+  const loading = store.refreshThreads("active");
+  const read = { ...thread, unreadCount: 0, title: "Newer" };
+  emit({ type: "thread.updated", thread: read });
+  await loading;
+  expect(store.getSnapshot().threads.active!.items).toEqual([read]);
+  expect(unread()).toBe(0);
+
+  // The same for the owner's own action: a message that arrived meanwhile stays unread.
+  await store.changeThreads([thread.id], async () => { emit({ type: "thread.updated", thread: { ...read, unreadCount: 1 } }); }, { unreadCount: 0 });
+  expect(unread()).toBe(1);
+  await store.changeThreads([thread.id], async () => undefined, { unreadCount: 0 });
+  expect(unread()).toBe(0);
+  store.stop();
+});
+
+test("a failed download keeps the list, reports the error and is tried again", async () => {
+  const thread = threadFixture();
+  const { store, page, lists } = await chatStore([thread], 20);
+  const items = page.items;
+  Object.defineProperty(page, "items", { configurable: true, enumerable: true, get: () => { throw new Error("Pod request timed out"); } });
+  await store.refreshThreads("active");
+  expect(store.getSnapshot().threads.active!.items).toEqual([thread]);
+  expect(store.getSnapshot().threadsError).toEqual({ message: "Pod request timed out" });
+  Object.defineProperty(page, "items", { value: items, enumerable: true });
+  await waitFor(() => !store.getSnapshot().threadsError);
+  expect(lists()).toBe(2);
+  expect(store.getSnapshot().threadsError).toBeUndefined();
+  store.stop();
+});
+
+test("the list survives a disconnect, is downloaded again on reconnect and dropped on a pod switch", async () => {
+  const thread = threadFixture({ unreadCount: 1 });
+  const { store, set, lists, unread } = await chatStore([thread]);
+  set({ state: "offline", streaming: false });
+  expect(store.getSnapshot().threads.active!.items).toEqual([thread]);
+  expect(unread()).toBe(0);
+  set({ state: "online" });
+  set({ streaming: true });
+  await waitFor(() => unread() === 1);
+  expect(lists()).toBe(1);
+  expect(unread()).toBe(1);
+  // The stream alone dropped and came back.
+  set({ streaming: false });
+  set({ streaming: true });
+  await waitFor(() => lists() === 2);
+  await sleep(10);
+  expect(lists()).toBe(2);
+  // A download that starts now covers the one still waiting for its debounce.
+  set({ streaming: false });
+  set({ streaming: true });
+  await store.refreshSummary();
+  await sleep(25);
+  expect(lists()).toBe(3);
+  set({ revision: 2, state: "checking", streaming: false });
+  expect(store.getSnapshot().threads).toEqual({});
   store.stop();
 });

@@ -2,6 +2,7 @@ import { Component, useEffect, useMemo, useState, useSyncExternalStore } from "r
 import type { PropsWithChildren, ReactNode } from "react";
 import { AppState } from "react-native";
 import { useRootNavigationState, useRouter, type Href } from "expo-router";
+import type { ThreadStatus } from "@helm/protocol";
 import { AndroidBridge } from "./android-bridge";
 import { DictationController, type DictationSnapshot } from "./dictation";
 import { PodClient } from "./pod-client";
@@ -193,6 +194,16 @@ const getActiveRuns = () => streamStore.getSnapshot().activeRunsByThread;
 /** Active run per thread. Unlike the full snapshot, this does not re-render the screen for every streamed token. */
 export function useActiveRuns(): StreamSnapshot["activeRunsByThread"] {
   return useSyncExternalStore(streamStore.subscribe, getActiveRuns, getActiveRuns);
+}
+
+const getThreads = () => streamStore.getSnapshot().threads;
+const getThreadsError = () => streamStore.getSnapshot().threadsError;
+
+/** The chat list for one status, kept current by thread events, and why its last download failed. */
+export function useThreadList(status: ThreadStatus) {
+  const threads = useSyncExternalStore(streamStore.subscribe, getThreads, getThreads);
+  const error = useSyncExternalStore(streamStore.subscribe, getThreadsError, getThreadsError);
+  return { items: threads[status]?.items, error };
 }
 
 /** Live streaming text, tool calls, active/last run and pending secret cards for one thread. */

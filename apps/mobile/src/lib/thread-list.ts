@@ -1,0 +1,37 @@
+import type { Thread, ThreadStatus } from "@helm/protocol";
+
+/** Rows a chat list holds: the first page of `threads.list` for one status. */
+export const THREAD_LIST_LIMIT = 100;
+
+export interface ThreadList {
+  items: Thread[];
+  /** The pod has more threads than this page. */
+  more: boolean;
+}
+
+/** `threads.list` order: `updatedAt`, then `id`, both newest first. */
+const sortsBefore = (a: Thread, b: Thread) => a.updatedAt === b.updatedAt ? a.id > b.id : a.updatedAt > b.updatedAt;
+
+/**
+ * Applies one `thread.created` / `thread.updated` to a list, so it equals a fresh `threads.list`.
+ * `incomplete` means a thread this phone does not hold may now belong on the page: fetch it again.
+ *
+ * Relies on one fact: when there is `more`, every thread not held sorts after the last held one.
+ */
+export function applyThread(list: ThreadList, status: ThreadStatus, thread: Thread): { list: ThreadList; incomplete: boolean } {
+  const items = list.items.filter((item) => item.id !== thread.id);
+  const held = items.length !== list.items.length;
+  if (thread.status !== status || thread.kind === "system_internal") {
+    return held ? { list: { ...list, items }, incomplete: list.more } : { list, incomplete: false };
+  }
+  const last = list.items.at(-1);
+  const pastPage = list.more && (!last || sortsBefore(last, thread));
+  if (pastPage && !held) return { list, incomplete: !last };
+
+  const index = items.findIndex((item) => sortsBefore(thread, item));
+  items.splice(index === -1 ? items.length : index, 0, thread);
+  const more = list.more || items.length > THREAD_LIST_LIMIT;
+  return { list: { items: items.slice(0, THREAD_LIST_LIMIT), more }, incomplete: pastPage };
+}
+
+export const countUnread = (list: ThreadList | undefined) => list?.items.filter((thread) => thread.unreadCount > 0).length ?? 0;
