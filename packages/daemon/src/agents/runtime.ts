@@ -930,7 +930,7 @@ export class AgentRuntime {
       const thread = core.getThread(run.threadId);
       if (!original || !thread) throw new Error("run role or thread no longer exists");
       if (thread.kind === "system_internal") throw new Error("internal threads run only through AgentRuntime.complete()");
-      const history = core.threads.transcript(thread.id).slice(-MAX_HISTORY);
+      const history = core.threads.recentTranscript(thread.id, MAX_HISTORY);
       const role = routeChat(original, thread, history);
       if (role.modelConfig.model !== run.model) core.runs.setRoutedModel(run.id, role.modelConfig.model);
       const hop = this.hopFor(history);
@@ -948,7 +948,7 @@ export class AgentRuntime {
       try {
         const current = core.runs.get(run.id);
         if (!current || current.status !== "queued") return;
-        const latest = core.threads.transcript(thread.id).slice(-MAX_HISTORY);
+        const latest = core.threads.recentTranscript(thread.id, MAX_HISTORY);
         core.updateRunStatus(run.id, "running");
         const state: RunState = {
           run,

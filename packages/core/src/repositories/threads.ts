@@ -303,6 +303,11 @@ export class ThreadRepository {
     return this.listMessages(threadId, { limit: 100_000, order: "asc" }).items;
   }
 
+  /** The newest `limit` messages, oldest first: `transcript().slice(-limit)` without parsing the rest of the thread. */
+  recentTranscript(threadId: string, limit: number): ThreadMessage[] {
+    return this.listMessages(threadId, { limit, order: "desc" }).items.reverse();
+  }
+
   getMessage(id: string, scope: { threadId?: string; taskId?: string } = {}): ThreadMessage | undefined {
     const r = this.ctx.db.get<ThreadMessageRow>("SELECT * FROM thread_messages WHERE id = ?", id);
     if (r) {
