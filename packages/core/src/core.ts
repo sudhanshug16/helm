@@ -253,7 +253,7 @@ export class HelmCore {
       bump: () => this.memory.bumpMemoryRev(),
       changed: (matter) => this.emit({ type: "memory.matter.updated", matter }),
     });
-    const fresh = this.oplog.count() === 0;
+    const fresh = this.oplog.isEmpty();
     this.matters.migrateLegacy();
     this.skills = new SkillStore(ctx, (skill) => {
       this.memory.bumpMemoryRev();

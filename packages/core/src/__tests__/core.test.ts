@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { HelmCore } from "../core";
 import type { SqlParam } from "../db/database";
+import { OpLogEngine } from "../oplog/sync";
 import { createRpcHandlers, dispatchRpc } from "../rpc";
 import { HelmError } from "../util/errors";
 import { testClock } from "./helpers";
@@ -24,6 +25,30 @@ describe("bootstrap", () => {
       expect(core.exportOpsSince()).toEqual([]);
     } finally {
       core.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("only an empty op log is seeded, and opening a database does not count its ops", () => {
+    const dir = mkdtempSync(join(tmpdir(), "helm-core-"));
+    const count = OpLogEngine.prototype.count;
+    OpLogEngine.prototype.count = () => {
+      throw new Error("counted the op log");
+    };
+    try {
+      const used = join(dir, "used.sqlite");
+      const before = HelmCore.open(used);
+      expect(before.oplog.isEmpty()).toBe(true);
+      before.createTask({ title: "Written before seeding" });
+      expect(before.oplog.isEmpty()).toBe(false);
+      before.close();
+      for (const [path, roles] of [[used, 0], [join(dir, "new.sqlite"), 1]] as const) {
+        const core = HelmCore.open(path, { seedDefaults: true });
+        expect(core.listRoles()).toHaveLength(roles);
+        core.close();
+      }
+    } finally {
+      OpLogEngine.prototype.count = count;
       rmSync(dir, { recursive: true, force: true });
     }
   });
