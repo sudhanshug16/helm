@@ -1,4 +1,4 @@
-import { afterAll, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { HelmCore } from "@helm/core";
 import {
   ACP_DEFAULT_ALLOWED_TOOLS,
@@ -208,6 +208,21 @@ describe("CodexAppServerRunner", () => {
     expect(lastTurnText()).not.toContain("## Thread");
     expect(lastTurnText()).not.toContain("hello codex");
     expect(lastTurnText()).toContain("and again");
+  });
+
+  test("a turn nothing was steered into does not read the transcript, and still moves the cursor", async () => {
+    const thread = newThread();
+    const { done } = startTurn(thread, "first");
+    const read = spyOn(core.threads, "transcript");
+    try {
+      await done;
+      expect(read).not.toHaveBeenCalled();
+    } finally {
+      read.mockRestore();
+    }
+    await startTurn(thread, "second").done;
+    expect(lastTurnText()).toContain("second");
+    expect(lastTurnText()).not.toContain("first");
   });
 
   test("command approvals are accepted at once (never widened to the session)", async () => {
