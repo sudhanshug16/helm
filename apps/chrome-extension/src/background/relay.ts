@@ -58,8 +58,16 @@ export class ChromeRelay {
 
   async wake() {
     await this.ready;
-    if (!await chrome.alarms.get(WAKE_ALARM)) await chrome.alarms.create(WAKE_ALARM, { periodInMinutes: 0.5 });
+    await this.syncAlarm();
     this.connect();
+  }
+
+  /** The alarm restarts this worker to reconnect, so it only runs while there is a pairing that could connect. */
+  private async syncAlarm() {
+    const wanted = Boolean(this.settings.token) && this.state !== "rejected";
+    const armed = Boolean(await chrome.alarms.get(WAKE_ALARM));
+    if (wanted && !armed) await chrome.alarms.create(WAKE_ALARM, { periodInMinutes: 0.5 });
+    else if (!wanted && armed) await chrome.alarms.clear(WAKE_ALARM);
   }
 
   private persist() {
@@ -144,6 +152,7 @@ export class ChromeRelay {
         this.state = "rejected";
         this.connectionError = message.reason;
         socket.close();
+        await this.syncAlarm();
         break;
       case "ping":
         this.send({ type: "pong", nonce: message.nonce }, socket);
@@ -408,6 +417,7 @@ export class ChromeRelay {
     } else if (this.state === "rejected") {
       this.state = "disconnected";
     }
+    await this.syncAlarm();
     this.connect();
   }
 
