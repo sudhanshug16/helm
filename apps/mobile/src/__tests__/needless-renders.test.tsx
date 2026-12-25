@@ -1,12 +1,12 @@
 /** Screens must not re-render when nothing they show has changed, and must still follow everything they do show. */
 import { afterAll, afterEach, beforeAll, beforeEach, expect, setSystemTime, test } from "bun:test";
 import { resetNative } from "./helpers/native-mocks";
-import { Profiler, act, createElement, type ComponentType } from "react";
+import { Profiler, act, createElement, useState, type ComponentType } from "react";
 import { newId } from "@helm/protocol";
 import { installDom } from "./helpers/dom";
-import { FakeSocket, healthFixture, installRpc, threadFixture } from "./helpers/fixtures";
+import { FakeSocket, healthFixture, installRpc, messageFixture, runFixture, secretFixture, threadFixture, toolCallFixture } from "./helpers/fixtures";
 
-const { pod, streamStore, useHelm, useToday } = await import("../lib/helm");
+const { pod, streamStore, useHelm, useThreadLive, useToday } = await import("../lib/helm");
 const screen = async (path: string) => (await import(`../../app/${path}.tsx`)).default as ComponentType;
 const [Chat, Device, Pods, Apps] = await Promise.all(["(tabs)/chat", "(tabs)/device", "pods", "(tabs)/apps"].map(screen)) as [ComponentType, ComponentType, ComponentType, ComponentType];
 const { SitesAndTabs } = await import("../components/sites-tabs");
@@ -153,4 +153,40 @@ test("a new pod version, going offline and coming back show at once", async () =
   reachable = true;
   await poll();
   expect(device.text()).toContain("Online · v1.1.0");
+});
+
+test("an open chat follows its own thread and ignores text streaming into others", async () => {
+  const [mine, other] = [runFixture(), runFixture()];
+  let open: (threadId: string) => void = () => undefined;
+  const [chat] = await mount(() => {
+    const [threadId, setThreadId] = useState<string>(mine.threadId);
+    open = setThreadId;
+    const { live, activeRun, lastRun, activeToolName, pendingSecrets } = useThreadLive(threadId);
+    return <>{[live?.text, activeRun?.status, lastRun?.status, activeToolName, pendingSecrets.length].map(String).join(" ")}</>;
+  });
+  const token = (run: typeof mine, delta: string) => act(async () => streamStore.handle({
+    type: "message.delta", threadId: run.threadId, runId: run.id, messageId: messageId(run), delta,
+  }));
+  const ids = new Map<string, ReturnType<typeof messageFixture>["id"]>();
+  const messageId = (run: typeof mine) => ids.get(run.id) ?? ids.set(run.id, messageFixture().id).get(run.id)!;
+  expect(chat.text()).toBe("undefined undefined undefined undefined 0");
+  chat.renders();
+  for (let i = 0; i < 10; i++) await token(other, "x");
+  expect(chat.renders()).toBe(0);
+
+  await act(async () => streamStore.handle({ type: "run.started", run: mine }));
+  await token(mine, "Hello");
+  await act(async () => streamStore.handle({ type: "message.tool_call", threadId: mine.threadId, runId: mine.id, messageId: messageId(mine), toolCall: toolCallFixture() }));
+  await act(async () => streamStore.handle({ type: "secret_request.created", request: secretFixture({ threadId: mine.threadId }) }));
+  expect(chat.text()).toBe("Hello running running shell 1");
+  chat.renders();
+  await token(other, "x");
+  expect(chat.renders()).toBe(0);
+
+  await act(async () => open(other.threadId));
+  expect(chat.text()).toBe("xxxxxxxxxxx undefined undefined undefined 0");
+  await act(async () => open(mine.threadId));
+  expect(chat.text()).toBe("Hello running running shell 1");
+  await act(() => pod.selectPod("https://spare.example"));
+  expect(chat.text()).toBe("undefined undefined undefined undefined 0");
 });

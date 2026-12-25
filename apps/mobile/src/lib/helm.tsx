@@ -7,7 +7,7 @@ import { AndroidBridge } from "./android-bridge";
 import { DictationController, type DictationSnapshot } from "./dictation";
 import { PodClient } from "./pod-client";
 import {
-  HelmStreamStore, selectThreadLive, type Badges, type StreamSnapshot, type ThreadLive,
+  HelmStreamStore, useThreadLive as useStoreThreadLive, type Badges, type StreamSnapshot, type ThreadLive,
 } from "./stream-store";
 import { ThemeProvider } from "./theme";
 
@@ -196,13 +196,9 @@ export function useHelm(topics = '') {
   return { pod, bridge, connection, android, queued, refresh, streamStore, dictation, pods, autoFailover, badges };
 }
 
-export function useStreamSnapshot(): StreamSnapshot {
-  return useSyncExternalStore(streamStore.subscribe, streamStore.getSnapshot, streamStore.getSnapshot);
-}
-
 const getActiveRuns = () => streamStore.getSnapshot().activeRunsByThread;
 
-/** Active run per thread. Unlike the full snapshot, this does not re-render the screen for every streamed token. */
+/** Active run per thread. This does not re-render the screen for every streamed token. */
 export function useActiveRuns(): StreamSnapshot["activeRunsByThread"] {
   return useSyncExternalStore(streamStore.subscribe, getActiveRuns, getActiveRuns);
 }
@@ -219,16 +215,7 @@ export function useThreadList(status: ThreadStatus) {
 
 /** Live streaming text, tool calls, active/last run and pending secret cards for one thread. */
 export function useThreadLive(threadId: string | undefined): ThreadLive {
-  const snapshot = useStreamSnapshot();
-  const live = threadId ? snapshot.streamingByThread[threadId] : undefined;
-  const activeRun = threadId ? snapshot.activeRunsByThread[threadId] : undefined;
-  const lastRun = threadId ? snapshot.lastRunByThread[threadId] : undefined;
-  const secrets = snapshot.pendingSecrets;
-  return useMemo(
-    () => threadId ? selectThreadLive({ ...snapshot, pendingSecrets: secrets }, threadId) : { pendingSecrets: [] },
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [threadId, live, activeRun, lastRun, secrets],
-  );
+  return useStoreThreadLive(streamStore, threadId);
 }
 
 export function usePendingSecrets(threadId?: string) {

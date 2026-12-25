@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { REPLICATION_EVENT_LIMIT, type HelmStreamEvent, type Thread } from "@helm/protocol";
 import { messageFixture, now, runFixture, secretFixture, taskFixture, threadFixture, toolCallFixture } from "./helpers/fixtures";
-import { HelmStreamStore, selectThreadLive, type StreamPod } from "../lib/stream-store";
+import { HelmStreamStore, selectThreadLive, threadLiveReader, type StreamPod } from "../lib/stream-store";
 
 type Snapshot = ReturnType<StreamPod["getSnapshot"]>;
 
@@ -391,5 +391,85 @@ test("the list survives a disconnect, is downloaded again on reconnect and dropp
   expect(lists()).toBe(3);
   set({ revision: 2, state: "checking", streaming: false });
   expect(store.getSnapshot().threads).toEqual({});
+  store.stop();
+});
+
+test("a thread's live view is the same object until that thread changes", async () => {
+  const run = runFixture();
+  const { threadId } = run;
+  const request = secretFixture({ threadId });
+  // The pod answers with new objects every time, as JSON does.
+  const { pod, emit, set } = fakePod({
+    "secrets.requests.list": () => ({ items: [{ ...request }, secretFixture()] }),
+    "runs.list": () => ({ items: [{ ...run }, runFixture()] }),
+    "threads.list": () => ({ items: [] }), "tasks.list": () => ({ items: [], counts: {} }),
+  });
+  const store = new HelmStreamStore(pod, 10_000);
+  store.start();
+  const read = threadLiveReader(store, threadId);
+  let last = read();
+  /** Whether the view was replaced. Either way it must be right, and stay put when read again. */
+  const changed = () => {
+    const next = read();
+    expect(read()).toBe(next);
+    expect({ ...next }).toEqual({ ...selectThreadLive(store.getSnapshot(), threadId) });
+    const replaced = next !== last;
+    last = next;
+    return replaced;
+  };
+  const elsewhere = () => {
+    const other = runFixture();
+    const secret = secretFixture({ threadId: other.threadId });
+    emit({ type: "run.started", run: other });
+    emit({ type: "message.delta", threadId: other.threadId, runId: other.id, messageId: messageFixture().id, delta: "Hi" });
+    emit({ type: "message.tool_call", threadId: other.threadId, runId: other.id, messageId: messageFixture().id, toolCall: toolCallFixture() });
+    emit({ type: "secret_request.created", request: secret });
+    emit({ type: "secret_request.resolved", request: { ...secret, status: "submitted" } });
+    emit({ type: "thread.updated", thread: threadFixture({ id: other.threadId }), changed: ["title"] } as unknown as HelmStreamEvent);
+    emit({ type: "run.finished", run: { ...other, status: "completed" } });
+  };
+  elsewhere();
+  expect(changed()).toBe(false);
+
+  const messageId = messageFixture().id;
+  const steps: HelmStreamEvent[] = [
+    { type: "run.started", run },
+    { type: "message.delta", threadId, runId: run.id, messageId, delta: "Hel" },
+    { type: "message.delta", threadId, runId: run.id, messageId, delta: "lo" },
+    { type: "message.tool_call", threadId, runId: run.id, messageId, toolCall: toolCallFixture() },
+    { type: "message.tool_call", threadId, runId: run.id, messageId, toolCall: toolCallFixture({ status: "succeeded", output: "ok" }) },
+    { type: "run.updated", run: { ...run, status: "waiting_decision" } },
+    { type: "run.updated", run: { ...run, status: "running", summary: "Step 2" } },
+    { type: "secret_request.created", request },
+    { type: "secret_request.resolved", request: { ...request, status: "submitted" } },
+    { type: "message.created", message: messageFixture({ id: messageId, threadId }) },
+    { type: "run.finished", run: { ...run, status: "failed", error: "boom" } },
+  ];
+  for (const event of steps) {
+    emit(event);
+    expect({ event: event.type, replaced: changed() }).toEqual({ event: event.type, replaced: true });
+    elsewhere();
+    expect({ event: event.type, replaced: changed() }).toEqual({ event: event.type, replaced: false });
+  }
+
+  // A summary brings this thread's run and request once. Downloading the same again changes nothing.
+  await store.refreshSummary();
+  expect(changed()).toBe(true);
+  expect(last).toMatchObject({ activeRun: { id: run.id }, pendingSecrets: [{ id: request.id }] });
+  await store.refreshSummary();
+  expect(changed()).toBe(false);
+
+  store.reset();
+  expect(changed()).toBe(true);
+  expect(last.activeRun).toBeUndefined();
+  emit({ type: "run.started", run });
+  expect(changed()).toBe(true);
+  set({ revision: 2, url: "https://other.example" });
+  expect(changed()).toBe(true);
+  expect(last).toMatchObject({ pendingSecrets: [] });
+  expect(last.lastRun).toBeUndefined();
+
+  const none = threadLiveReader(store, undefined);
+  expect(none()).toBe(threadLiveReader(store, undefined)());
   store.stop();
 });
