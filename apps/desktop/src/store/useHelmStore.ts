@@ -1,5 +1,5 @@
 import {
-  DEFAULT_MAIN_AGENT_ID, isQuietTime, isNewerVersion, nowIso, QuietTimeConfig, type AgentId, type Attachment, type AgentRole, type AgentRun, type Breadcrumb,
+  DEFAULT_MAIN_AGENT_ID, isQuietTime, isNewerVersion, nowIso, QuietTimeConfig, type AgentId, type Attachment, type AgentRole, type AgentRun, AgentRunStatus, type Breadcrumb,
   type ClientUpdateRegistration, type ConnectorConfig, type EventRoutingRule, type HelmStreamEvent, type InboundEvent,
   type Matter, type McpServerConfig, type SecretRequest, type MeshUpdateStatus, type PeerSyncProgress, type PodNode, type PodUpdateState,
   type Project, type ProjectCreateInput, type ProjectId, type ProjectUpdateInput, type Skill, type SkillId, type SkillUpsertInput, type RpcInput, type RpcMethod, type Task, type TaskId,
@@ -89,7 +89,10 @@ interface Snapshot {
   roles: AgentRole[];
   /** The default agent (`agents.list` / `agent.default_changed`): Quick Add and the catch-all routing rule use it. */
   defaultRoleId?: AgentId;
+  /** Active runs, the newest finished ones, and older ones loaded where they are shown (see `liveRuns`). */
   runs: AgentRun[];
+  /** Whether `runs` holds every run, which totals need (see `loadAllRuns`). */
+  allRuns: boolean;
   /** User Habits (allow / always ask), loaded by Settings → Habits and kept live by `habit.updated` / `habit.deleted`. */
   habits: UserHabit[];
   /** Working-memory blocks (guides until Phase 2 moves them to skills). */
@@ -120,7 +123,7 @@ interface Snapshot {
 }
 
 const emptySnapshot = (): Snapshot => ({
-  projects: [], skills: [], tasks: [], threads: [], roles: [], defaultRoleId: undefined, runs: [], habits: [], blocks: [], matters: [],
+  projects: [], skills: [], tasks: [], threads: [], roles: [], defaultRoleId: undefined, runs: [], allRuns: false, habits: [], blocks: [], matters: [],
   pods: [], connectors: [], rules: [], events: [], quiet: QuietTimeConfig.parse({}),
   syncProgress: {}, updateStatus: null, mcpServers: [], secretRequests: [], t3Watches: [],
   webApps: [], browserTabs: [], browserAvailable: false, browserEngine: undefined, browserError: undefined,
@@ -128,7 +131,7 @@ const emptySnapshot = (): Snapshot => ({
 
 const clearedView = () => ({
   taskId: undefined, threadId: undefined, messageId: undefined, memoryEntity: undefined, breadcrumbs: {}, messages: {}, streaming: {},
-  messageCursors: {}, history: { shipped: undefined, archived: undefined }, counts: {},
+  messageCursors: {}, runCursors: {}, history: { shipped: undefined, archived: undefined }, counts: {},
 });
 
 const PROJECT_KEY = "helm.projectId";
@@ -367,6 +370,8 @@ interface HelmStore extends Snapshot {
    * `undefined` means the full history is loaded; a missing key means not loaded yet.
    */
   messageCursors: Record<string, string | undefined>;
+  /** `messageCursors` for each thread's own runs, which load a page at a time after its messages. */
+  runCursors: Record<string, string | undefined>;
   streaming: Record<string, StreamingMessage>;
   history: Record<HistoryStatus, Task[] | undefined>;
   counts: Partial<Record<HistoryStatus, number>>;
@@ -413,11 +418,14 @@ interface HelmStore extends Snapshot {
   notify(text: string): void;
   dismissNotice(): void;
   loadTask(id: TaskId): Promise<void>;
+  /** Load a chat's newest messages and the runs they show. */
   loadMessages(id: ThreadId): Promise<void>;
   /** Fetch the next older page of a thread's history (no-op once everything is loaded). */
   loadOlderMessages(id: ThreadId): Promise<void>;
   /** Wake a thread's agent again without re-posting a message (e.g. after a failed run). */
   retryThread(id: ThreadId): Promise<void>;
+  /** Load every run and set `allRuns`, for as long as something needs totals; that view clears `allRuns` when it closes. */
+  loadAllRuns(signal: AbortSignal): Promise<void>;
   loadMcpServers(): Promise<void>;
   loadHistory(status: HistoryStatus): Promise<void>;
   getCounts(): Promise<void>;
@@ -574,6 +582,50 @@ async function allPages<T>(
   return items;
 }
 
+/** Finished runs loaded on connect; older ones load where they are shown. */
+export const RECENT_RUNS = 100;
+const activeRunStatuses = AgentRunStatus.options.filter((status) => !isTerminalRunStatus(status));
+
+/**
+ * Add fetched runs. A finished run never changes back, and live ones are kept current by events, so a reply that was
+ * overtaken by an event on its way here must not bring an older state back.
+ */
+export function mergeRuns(current: AgentRun[], fetched: readonly AgentRun[]): AgentRun[] {
+  const merged = new Map(current.map((run) => [run.id, run]));
+  for (const run of fetched) if (isTerminalRunStatus(run.status) || !merged.has(run.id)) merged.set(run.id, run);
+  return [...merged.values()];
+}
+
+const everyRun = (rpc: SnapshotTransport, signal?: AbortSignal) =>
+  allPages((cursor) => rpc.call("runs.list", { cursor, limit: 500 }, signal));
+
+/** Runs by id; ones the pod does not have are left out. A pod without `runs.get` answers with its whole history. */
+async function runsById(rpc: SnapshotTransport, ids: readonly AgentRun["id"][], signal?: AbortSignal): Promise<AgentRun[]> {
+  if (!ids.length || !rpc.callSystem) return [];
+  const results = await Promise.allSettled(ids.map((runId) => rpc.callSystem!("runs.get", { runId }, signal)));
+  if (results.some((result) => result.status === "rejected" && isMethodMissing(result.reason))) return everyRun(rpc, signal);
+  return results.flatMap((result) => result.status === "fulfilled" ? [result.value.run] : []);
+}
+
+/**
+ * The runs a live view starts from: every active one (Board, sidebar and run bars read only those) and the newest
+ * finished ones. `known` are the runs a refresh already has: any still live there that the pod no longer lists are
+ * read again, so they end instead of staying live.
+ */
+async function liveRuns(rpc: SnapshotTransport, signal: AbortSignal, known: readonly AgentRun[]): Promise<AgentRun[]> {
+  const [recent, active] = await Promise.all([
+    rpc.call("runs.list", { limit: RECENT_RUNS }, signal),
+    allPages((cursor) => rpc.call("runs.list", { status: activeRunStatuses, cursor, limit: 500 }, signal)),
+  ]);
+  const knownIds = new Set(known.map((run) => run.id));
+  // More than a page of runs started since the last look: the ones in between would be missing.
+  if (known.length && recent.nextCursor && !recent.items.some((run) => knownIds.has(run.id))) return everyRun(rpc, signal);
+  const listed = mergeRuns(recent.items, active);
+  const listedIds = new Set(listed.map((run) => run.id));
+  const ended = known.filter((run) => !isTerminalRunStatus(run.status) && !listedIds.has(run.id)).map((run) => run.id);
+  return mergeRuns(listed, await runsById(rpc, ended, signal));
+}
+
 /** Keep at most this many threads' message histories resident in renderer memory (never evicts the active thread). */
 const MAX_CACHED_MESSAGE_THREADS = 40;
 
@@ -605,7 +657,8 @@ function withCachedMessages(
  * `system.update_status` (the pod asks every paired pod) is not part of it: see `requestUpdateStatus`.
  */
 export async function snapshot(
-  rpc: SnapshotTransport, signal: AbortSignal, native?: DesktopBrowserApi, opts: { syncWebApps?: boolean; lightweight?: boolean } = {},
+  rpc: SnapshotTransport, signal: AbortSignal, native?: DesktopBrowserApi,
+  opts: { syncWebApps?: boolean; lightweight?: boolean; allRuns?: boolean; knownRuns?: readonly AgentRun[] } = {},
 ): Promise<Partial<Snapshot> & Pick<Snapshot, "tasks" | "roles" | "defaultRoleId">> {
   const call = <M extends RpcMethod>(method: M, params: RpcInput<M>) => rpc.call(method, params, signal);
   if (opts.lightweight) {
@@ -635,7 +688,7 @@ export async function snapshot(
     call("projects.list", { includeArchived: true }).then(({ projects }) => projects, () => undefined),
     Promise.allSettled([
       allPages((cursor) => call("threads.list", { cursor, limit: 500, includeQuestions: true })),
-      allPages((cursor) => call("runs.list", { cursor, limit: 500 })),
+      opts.allRuns ? everyRun(rpc, signal) : liveRuns(rpc, signal, opts.knownRuns ?? []),
       call("mesh.pods.list", {}), call("quietTime.get", {}),
       call("memory.blocks.list", {}), call("routing.rules.list", {}), call("connectors.list", {}),
       call("events.list", { limit: 50 }),
@@ -714,6 +767,22 @@ function completionNotice(state: HelmState, thread: Thread, run: AgentRun) {
   return thread.kind === "role_main" ? "Your reply is ready in Chat" : `Reply ready · ${thread.title || "Chat"}`;
 }
 
+/** The background handoff whose answer `message` is, when it is news to the chat that started it. */
+function handoffAnswered(state: HelmState, message: ThreadMessage) {
+  const run = message.runId && state.runs.find((item) => item.id === message.runId);
+  const source = run && state.threads.find((thread) => thread.id === run.threadId);
+  if (!run || !source?.handoff || source.parentThreadId !== message.threadId) return;
+  if (state.messages[message.threadId]?.some((item) => item.id === message.id)) return;
+  const parent = state.threads.find((thread) => thread.id === message.threadId);
+  return parent && { run, parent, originRunId: source.handoff.originRunId };
+}
+
+function handoffNotice(state: HelmState, answered: NonNullable<ReturnType<typeof handoffAnswered>>) {
+  const origin = state.runs.find((run) => run.id === answered.originRunId);
+  if (!origin || origin.triggerEventId) return;
+  return answered.run.status === "failed" ? "Background work needs attention in Chat" : completionNotice(state, answered.parent, origin);
+}
+
 export function applyEvent(state: HelmStore, event: HelmStreamEvent): Partial<HelmStore> {
   // Browser / Web App pop-out shells stay lightweight and skip daemon event accumulation while the Agent Drawer is closed.
   if (isBrowserPopoutTarget(state.popoutTarget) && !state.agentDrawerOpen) return {};
@@ -742,12 +811,8 @@ export function applyEvent(state: HelmStore, event: HelmStreamEvent): Partial<He
       const { id, threadId } = event.message;
       const streaming = { ...state.streaming };
       delete streaming[id];
-      const run = event.message.runId && state.runs.find(r => r.id === event.message.runId);
-      const source = run && state.threads.find(t => t.id === run.threadId);
-      const parent = source && source.handoff && source.parentThreadId === threadId && state.threads.find(t => t.id === threadId);
-      const origin = source && source.handoff && state.runs.find(r => r.id === source.handoff?.originRunId);
-      const notice = run && parent && origin && !origin.triggerEventId && !state.messages[threadId]?.some(m => m.id === id)
-        ? run.status === "failed" ? "Background work needs attention in Chat" : completionNotice(state, parent, origin) : undefined;
+      const answered = handoffAnswered(state, event.message);
+      const notice = answered && handoffNotice(state, answered);
       return {
         ...(notice && { notices: [...state.notices.slice(-2), notice] }),
         streaming: withoutPersistedTools(streaming, event.message),
@@ -914,12 +979,58 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
   const seenUpdateCommands = new Set<string>();
   const deltas = new DeltaBuffer((events) =>
     set((state) => events.reduce<HelmStore>((next, event) => ({ ...next, ...applyEvent(next, event) }), state)));
+  /** Fetch runs by id into the store, unless the pod changed meanwhile. */
+  const loadRuns = async (ids: readonly AgentRun["id"][]) => {
+    const { session, call, callSystem } = get();
+    const runs = await runsById({ call, callSystem }, ids).catch(() => []);
+    if (runs.length && session === get().session) set((state) => ({ runs: mergeRuns(state.runs, runs) }));
+  };
+  /** `applyEvent` could not tell whether to announce this answer: the run that asked for it is not loaded. */
+  const noticeOldHandoff = async (answered: NonNullable<ReturnType<typeof handoffAnswered>>) => {
+    const { session, popoutTarget, agentDrawerOpen } = get();
+    if (isBrowserPopoutTarget(popoutTarget) && !agentDrawerOpen) return;
+    await loadRuns([answered.originRunId]);
+    const notice = session === get().session && handoffNotice(get(), answered);
+    if (notice) get().notify(notice);
+  };
+  /** One page of a chat's own runs, newest first. A failure only leaves its runs out. */
+  const loadRunPage = async (threadId: ThreadId, cursor?: string) => {
+    const { session, call } = get();
+    const page = await call("runs.list", { threadId, cursor, limit: MESSAGE_PAGE }).catch(() => undefined);
+    if (!page || session !== get().session) return;
+    set((state) => ({
+      runs: mergeRuns(state.runs, page.items),
+      // As with `messageCursors`, a reload of the newest page must not rewind paging already done.
+      ...((cursor || !Object.hasOwn(state.runCursors, threadId)) && { runCursors: { ...state.runCursors, [threadId]: page.nextCursor } }),
+    }));
+  };
+  /**
+   * Load the runs behind a page of messages, once those are on screen so they never wait for this: a page of the chat's
+   * own (its newest may have failed without a message), then any others the messages name. Those belong to another chat:
+   * a background handoff's answer names the worker's run, and a fork's copied messages the runs of the original chat.
+   */
+  const loadChatRuns = async (threadId: ThreadId, { older = false } = {}) => {
+    const { session, threads, runCursors } = get();
+    const cursor = older ? runCursors[threadId] : undefined;
+    const missing = () => {
+      const { messages, runs } = get();
+      const known = new Set<string>(runs.map((run) => run.id));
+      return [...new Set((messages[threadId] ?? []).flatMap(({ runId }) => runId && !known.has(runId) ? [runId] : []))];
+    };
+    if (!older || cursor) await loadRunPage(threadId, cursor);
+    if (session !== get().session) return;
+    const thread = threads.find((item) => item.id === threadId);
+    if (thread?.branchFromMessageId && thread.parentThreadId && missing().length) await loadRunPage(thread.parentThreadId);
+    if (session === get().session) await loadRuns(missing());
+  };
   const accept = (event: HelmStreamEvent) => {
     // The first text of a reply shows at once; the rest is merged into a few updates a second.
     if (event.type === "message.delta" && get().streaming[event.messageId]) return deltas.push(event);
     deltas.flush();
     const before = event.type === "mesh.sync.progress" ? get().syncProgress[event.progress.peerUrl] : undefined;
+    const answered = event.type === "message.created" ? handoffAnswered(get(), event.message) : undefined;
     set((state) => applyEvent(state, event));
+    if (answered && !get().runs.some((run) => run.id === answered.originRunId)) void noticeOldHandoff(answered);
     // Ops applied by a backfill do not stream as task/thread events: reload once a sync that moved data lands.
     if (event.type === "mesh.sync.progress" && event.progress.phase === "idle" && event.progress.appliedOps > 0
         && before && before.phase !== "idle" && before.phase !== "error") {
@@ -1075,7 +1186,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     localPod: null, startingLocalPod: false, localPodAutoStart: readLocalPodAutoStart(), localPodRuntime: desktopLocalPod,
     origin: readDaemonUrl(), mode: "idle", probing: false, hasToken: false, session: 0, streamOnline: false, section: "board", activeProjectId: readActiveProject(),
     popoutTarget, ...popoutView(popoutTarget),
-    breadcrumbs: {}, messages: {}, messageCursors: {}, streaming: {}, history: { shipped: undefined, archived: undefined }, counts: {}, notices: [], settingsTab: "general", appsMode: "apps",
+    breadcrumbs: {}, messages: {}, messageCursors: {}, runCursors: {}, streaming: {}, history: { shipped: undefined, archived: undefined }, counts: {}, notices: [], settingsTab: "general", appsMode: "apps",
     chatListFilter: "active", chatListNonce: 0, chatDraft: false,
     agentDrawerOpen: false, overlayModalCount: 0, nativeBrowser: undefined,
     sidebarOrder: readSidebarOrder(),
@@ -1879,9 +1990,14 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
         pendingEvents = [];
         const applyUpdateStatus = requestUpdateStatus();
         try {
-          const data = await snapshot(live, signal, get().nativeBrowser, { syncWebApps: isMainWindow(), lightweight: isLightweightPopout() });
+          const { allRuns, runs: knownRuns } = get();
+          const data = await snapshot(live, signal, get().nativeBrowser,
+            { syncWebApps: isMainWindow(), lightweight: isLightweightPopout(), allRuns, knownRuns });
           if (epoch !== current) return;
-          set((state) => ({ ...data, ...(data.syncProgress && { syncProgress: mergeSyncProgress(state.syncProgress, data.syncProgress) }),
+          set((state) => ({ ...data,
+            // Keep the finished runs loaded so far; only the pod knows which ones are still live.
+            ...(data.runs && { runs: mergeRuns(state.runs.filter((run) => isTerminalRunStatus(run.status)), data.runs) }),
+            ...(data.syncProgress && { syncProgress: mergeSyncProgress(state.syncProgress, data.syncProgress) }),
             ...(data.projects && { activeProjectId: validActiveProject(data.projects, state.activeProjectId) }) }));
           const { taskId, threadId, history } = get();
           if (taskId) void get().loadTask(taskId).catch(() => {});
@@ -1995,6 +2111,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
         // Only the first load sets the cursor: a refresh of the newest page must not rewind paging already done.
         ...(!Object.hasOwn(state.messageCursors, threadId) && { messageCursors: { ...state.messageCursors, [threadId]: nextCursor } }),
       }));
+      await loadChatRuns(threadId);
     },
     loadOlderMessages: async (threadId) => {
       const { session, messageCursors } = get();
@@ -2013,6 +2130,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
             messageCursors: { ...state.messageCursors, [threadId]: nextCursor && nextCursor !== cursor ? nextCursor : undefined },
           };
         });
+        void loadChatRuns(threadId, { older: true });
       } finally {
         loadingOlder.delete(threadId);
       }
@@ -2024,6 +2142,11 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
         const run = items.find((item) => item.id === runId);
         if (run) set((state) => ({ runs: upsert(state.runs, run) }));
       }).catch(() => {});
+    },
+    loadAllRuns: async (signal) => {
+      const { session, call } = get();
+      const runs = await everyRun({ call }, signal);
+      if (!signal.aborted && session === get().session) set((state) => ({ allRuns: true, runs: mergeRuns(state.runs, runs) }));
     },
     loadMcpServers: async () => {
       const session = get().session;

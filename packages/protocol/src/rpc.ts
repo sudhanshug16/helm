@@ -473,6 +473,7 @@ export const DaemonSystemMethods = {
     z.object({ runId: RunId, threadId: z.string(), messageId: z.string().optional() }),
     "Start a Helm run: post `content` and / or `attachments` to a thread (or Helm's main chat / a new task side chat) and wake it. With neither it re-wakes the thread. `agent` is legacy and ignored.",
   ),
+  "runs.get": method(z.object({ runId: RunId }), z.object({ run: AgentRun }), "Fetch one run."),
   "cli.list": method(Empty, z.object({
     clis: z.array(z.object({ name: z.string(), path: z.string(), description: z.string(), custom: z.boolean() })),
   }), "Discovered and registered CLIs."),

@@ -367,12 +367,25 @@ const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
 
 /** KPIs + live / recent run registry + usage by model. */
 function RunsOverview() {
-  const { runs, tasks, pods, call, openTask, openThread, streamOnline } = useHelmStore(useShallow((state) => ({
-    runs: state.runs, tasks: state.tasks, pods: state.pods, call: state.call,
+  const { runs, allRuns, loadAllRuns, mode, session, tasks, pods, call, openTask, openThread, streamOnline } = useHelmStore(useShallow((state) => ({
+    runs: state.runs, allRuns: state.allRuns, loadAllRuns: state.loadAllRuns, mode: state.mode, session: state.session, tasks: state.tasks, pods: state.pods, call: state.call,
     openTask: state.openTask, openThread: state.openThread, streamOnline: state.streamOnline,
   })));
   const [runView, setRunView] = useState<"active" | "recent">("active");
   const action = useAction();
+  const [loadError, setLoadError] = useState<string>();
+  const [attempt, setAttempt] = useState(0);
+  // Totals need every run, and the store normally holds only recent ones: load the rest while this panel is open.
+  useEffect(() => {
+    if (mode !== "live") return;
+    const abort = new AbortController();
+    setLoadError(undefined);
+    loadAllRuns(abort.signal).catch((error) => { if (!abort.signal.aborted) setLoadError(errorText(error)); });
+    return () => {
+      abort.abort();
+      useHelmStore.setState({ allRuns: false });
+    };
+  }, [mode, session, attempt, loadAllRuns]);
   const active = runs.filter((run) => !isTerminalRunStatus(run.status)).sort((a, b) => (b.startedAt ?? "").localeCompare(a.startedAt ?? ""));
   const recent = recentRuns(runs);
   const failedRecent = recent.filter((run) => run.status === "failed").length;
@@ -393,18 +406,22 @@ function RunsOverview() {
     byModel.set(model, entry);
   }
   const usage = [...byModel.values()].sort((a, b) => b.tokens - a.tokens || b.count - a.count);
+  const waiting = loadError ? "Run history not loaded" : "Loading run history…";
+  const historyPending = loadError
+    ? <EmptyState compact icon={Activity} title="Couldn’t load run history" action={<button className="btn btn-sm" onClick={() => setAttempt(attempt + 1)}>Retry</button>}>{loadError}</EmptyState>
+    : <div className="grid h-24 place-items-center" role="status" aria-label="Loading run history"><Spinner /></div>;
 
   return <>
     <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
-      <Kpi label="Active runs" value={integer.format(active.length)} detail={`${integer.format(runs.length)} runs loaded`} tone={active.length ? "ok" : undefined} />
+      <Kpi label="Active runs" value={integer.format(active.length)} detail={allRuns ? `${integer.format(runs.length)} runs loaded` : waiting} tone={active.length ? "ok" : undefined} />
       <Kpi label="Online pods" value={`${online}/${pods.length || 1}`} detail={streamOnline ? "Event stream live" : "Event stream reconnecting"} tone={streamOnline ? "ok" : undefined} />
-      <Kpi label="Tokens · 7 days" value={compact.format(weekTotals.tokens)} detail={`${compact.format(weekTotals.cached)} cached · ${integer.format(week.length)} runs`} />
-      <Kpi label="Est. cost · 7 days" value={usd.format(weekTotals.cost)} detail="ACP harnesses bill separately" />
+      <Kpi label="Tokens · 7 days" value={allRuns ? compact.format(weekTotals.tokens) : "—"} detail={allRuns ? `${compact.format(weekTotals.cached)} cached · ${integer.format(week.length)} runs` : waiting} />
+      <Kpi label="Est. cost · 7 days" value={allRuns ? usd.format(weekTotals.cost) : "—"} detail={allRuns ? "ACP harnesses bill separately" : waiting} />
     </div>
     <div className="grid grid-cols-1 gap-4 xl:grid-cols-3">
       <Panel title="Runs" icon={Activity} className="xl:col-span-2" actions={<Segmented label="Runs" size="sm" value={runView} onChange={setRunView} options={[
         { value: "active", label: "Active", count: active.length },
-        { value: "recent", label: <>Recent{failedRecent > 0 && <span className="size-1.5 rounded-full bg-bad" aria-label={`${failedRecent} failed`} />}</>, count: recent.length },
+        { value: "recent", label: <>Recent{allRuns && failedRecent > 0 && <span className="size-1.5 rounded-full bg-bad" aria-label={`${failedRecent} failed`} />}</>, ...(allRuns && { count: recent.length }) },
       ]} />}>
         {runView === "active" ? active.length ? <div className="overflow-x-auto"><table className="w-full text-sm">
           <thead><tr className="border-b border-line text-left text-2xs tracking-wide text-fg-3 uppercase">
@@ -430,7 +447,7 @@ function RunsOverview() {
             </tr>;
           })}</tbody>
         </table></div> : <EmptyState compact icon={Activity} title="No runs in flight">Helm starts runs when you dispatch a task, send a message, or an event triggers a rule.</EmptyState>
-          : recent.length ? <div className="max-h-[420px] overflow-auto"><table className="w-full text-sm">
+          : !allRuns ? historyPending : recent.length ? <div className="max-h-[420px] overflow-auto"><table className="w-full text-sm">
             <thead className="sticky top-0 bg-surface"><tr className="border-b border-line text-left text-2xs tracking-wide text-fg-3 uppercase">
               <th className="px-4 py-2 font-medium">Model</th><th className="px-4 py-2 font-medium">Work</th><th className="px-4 py-2 font-medium">Pod</th>
               <th className="px-4 py-2 font-medium">Status</th><th className="px-4 py-2 text-right font-medium">Duration</th><th className="px-4 py-2 text-right font-medium">Finished</th></tr></thead>
@@ -439,7 +456,7 @@ function RunsOverview() {
           </table></div> : <EmptyState compact icon={Activity} title="No finished runs loaded">Completed, failed and cancelled runs show up here with their errors.</EmptyState>}
       </Panel>
       <Panel title="Usage by model" icon={Cpu}>
-        {usage.length ? <div className="flex flex-col gap-3 p-4">{usage.map(({ model, tokens, cost, count }) => <div key={model} className="flex flex-col gap-1.5">
+        {!allRuns ? historyPending : usage.length ? <div className="flex flex-col gap-3 p-4">{usage.map(({ model, tokens, cost, count }) => <div key={model} className="flex flex-col gap-1.5">
           <div className="flex items-center gap-2 text-sm"><span className="min-w-0 flex-1 truncate font-mono text-xs text-fg" title={model}>{model}</span>
             <span className="text-2xs text-fg-3 tnum">{integer.format(count)} {count === 1 ? "run" : "runs"}</span>
             <span className="text-xs text-fg-2 tnum">{compact.format(tokens)}</span>
