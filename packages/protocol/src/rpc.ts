@@ -1022,7 +1022,11 @@ export const RpcMethods = {
     "Open a side chat or task thread, optionally branched from a message.",
   ),
   "threads.messages": method(
-    Page.extend({ threadId: ThreadId }),
+    Page.extend({
+      threadId: ThreadId,
+      /** Cut each tool call's input, output and error to this many characters (`previewToolCall`). Omit for full values. */
+      toolPreviewChars: z.number().int().positive().optional(),
+    }),
     pageOut(ThreadMessage),
     "Page through a thread's messages, newest first.",
   ),

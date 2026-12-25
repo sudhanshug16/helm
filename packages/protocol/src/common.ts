@@ -43,6 +43,25 @@ export const ToolCall = z.object({
 });
 export type ToolCall = z.infer<typeof ToolCall>;
 
+function cutToolValue(value: unknown, maxChars: number): unknown {
+  const text = typeof value === "string" ? value : JSON.stringify(value, null, 2);
+  if (text === undefined || text.length <= maxChars) return value;
+  // Drop a surrogate pair that straddles the cut instead of sending half of it.
+  const splitsPair = /^[\uD800-\uDBFF][\uDC00-\uDFFF]$/.test(text.slice(maxChars - 1, maxChars + 1));
+  return text.slice(0, splitsPair ? maxChars - 1 : maxChars);
+}
+
+/**
+ * A copy of `call` for clients that only show the start of each value: input, output and error are cut to
+ * `maxChars`. A longer structured value becomes the start of its 2-space indented JSON; shorter values are untouched.
+ */
+export function previewToolCall(call: ToolCall, maxChars: number): ToolCall {
+  const out: ToolCall = { ...call, input: cutToolValue(call.input, maxChars) };
+  if (call.output !== undefined) out.output = cutToolValue(call.output, maxChars);
+  if (call.error !== undefined) out.error = cutToolValue(call.error, maxChars) as string;
+  return out;
+}
+
 /**
  * Minimal glob matcher used for tool / target / channel patterns.
  * `*` matches any run of characters except `/`, `**` matches anything,
