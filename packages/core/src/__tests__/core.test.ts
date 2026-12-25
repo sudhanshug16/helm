@@ -1,9 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { AgentRun, DEFAULT_MAIN_AGENT_ID, HelmStreamEvent, RpcMethods, Task, Thread, ThreadMessage, helmAgentTemplate, newId } from "@helm/protocol";
+import { AgentRun, AgentRunStatus, DEFAULT_MAIN_AGENT_ID, HelmStreamEvent, RpcMethods, TERMINAL_RUN_STATUSES, Task, Thread, ThreadMessage, helmAgentTemplate, newId } from "@helm/protocol";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { HelmCore } from "../core";
+import type { SqlParam } from "../db/database";
 import { createRpcHandlers, dispatchRpc } from "../rpc";
 import { HelmError } from "../util/errors";
 import { testClock } from "./helpers";
@@ -378,6 +379,43 @@ describe("events & connectors", () => {
     expect(core.events.getConnector(connector.id)?.lastEventAt).toBeDefined();
     const crumbs = core.getTask(first.task?.id as string).breadcrumbs.map((b) => b.kind);
     expect(crumbs).toEqual(["task_created", "event_linked"]);
+    core.close();
+  });
+});
+
+describe("active runs", () => {
+  const seedRuns = () => {
+    const core = new HelmCore({ clock: testClock().clock, seedDefaults: true });
+    const agentId = roleId(core, "helm");
+    const threadId = core.createThread({ title: "Runs" }).id;
+    // Two rounds in one instant, so order depends on the tie-break. The *_paused statuses stand for ones only a newer pod knows.
+    const statuses = [...AgentRunStatus.options, "a_paused", "cz_paused", "e_paused", "zz_paused"];
+    const runs = [...statuses, ...statuses.toReversed()].map((status) => {
+      const { id } = core.startRun({ agentId, threadId });
+      core.db.run("UPDATE agent_runs SET status = ? WHERE id = ?", status, id);
+      return { id: id as string, status };
+    });
+    return { core, runs };
+  };
+
+  test("are every status that is not terminal, unknown ones included, in creation order", () => {
+    const { core, runs } = seedRuns();
+    const expected = runs.filter((r) => !(TERMINAL_RUN_STATUSES as readonly string[]).includes(r.status));
+    expect(core.listActiveRuns().map((r) => ({ id: r.id as string, status: r.status as string }))).toEqual(expected);
+    core.close();
+  });
+
+  test("are found through the status index, not by reading every run", () => {
+    const { core } = seedRuns();
+    const all = core.db.all.bind(core.db);
+    let plan: string[] = [];
+    core.db.all = <T,>(sql: string, ...params: SqlParam[]): T[] => {
+      plan = all<{ detail: string }>(`EXPLAIN QUERY PLAN ${sql}`, ...params).map((r) => r.detail);
+      return all<T>(sql, ...params);
+    };
+    core.listActiveRuns();
+    expect(plan.some((d) => d.includes("idx_agent_runs_status"))).toBe(true);
+    expect(plan.filter((d) => d.startsWith("SCAN"))).toEqual([]);
     core.close();
   });
 });

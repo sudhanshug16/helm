@@ -98,6 +98,19 @@ export interface RunStats {
   byStatus: Record<AgentRunStatus, number>;
 }
 
+/**
+ * `status NOT IN (terminal)` written as the ranges between the terminal values, so SQLite can seek
+ * `idx_agent_runs_status` instead of reading every run. Like NOT IN, it matches every non-terminal
+ * status, including one synced from a newer pod that this version does not know.
+ */
+const TERMINAL_SORTED = [...TERMINAL_RUN_STATUSES].sort();
+const ACTIVE_RUN_FILTER = [
+  "status < ?",
+  ...TERMINAL_SORTED.slice(1).map(() => "(status > ? AND status < ?)"),
+  "status > ?",
+].join(" OR ");
+const ACTIVE_RUN_PARAMS = TERMINAL_SORTED.flatMap((s) => [s, s]);
+
 export class RunRepository {
   constructor(
     private readonly ctx: CoreContext,
@@ -217,13 +230,10 @@ export class RunRepository {
     return pageResult(rows.map(runFromRow), limit, offset);
   }
 
-  /** Every non-terminal run (queued, running, waiting on a decision or input). */
+  /** Every non-terminal run (queued, running, waiting on a decision or input), oldest first; ties in insertion order. */
   listActive(): AgentRun[] {
     return this.ctx.db
-      .all<RunRow>(
-        `SELECT * FROM agent_runs WHERE status NOT IN (${placeholders(TERMINAL_RUN_STATUSES.length)}) ORDER BY created_at`,
-        ...TERMINAL_RUN_STATUSES,
-      )
+      .all<RunRow>(`SELECT * FROM agent_runs WHERE ${ACTIVE_RUN_FILTER} ORDER BY created_at, rowid`, ...ACTIVE_RUN_PARAMS)
       .map(runFromRow);
   }
 
