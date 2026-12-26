@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { createPortal } from "react-dom";
 import { useShallow } from "zustand/react/shallow";
 import {
@@ -77,6 +77,8 @@ export const macKeys = platform === "mac" || (platform === "web" && typeof navig
 /** Collapsed sidebar icon rail width: 76px on macOS (clears x: 16..68 traffic lights), 56px elsewhere. */
 export const SIDEBAR_RAIL_WIDTH_MAC = 76;
 export const SIDEBAR_RAIL_WIDTH_DEFAULT = 56;
+export const SIDEBAR_HOVER_OPEN_MS = 260;
+export const SIDEBAR_HOVER_CLOSE_MS = 220;
 
 export function collapsedRailWidth(currentPlatform: "mac" | "desktop" | "web" = desktopPlatform()): number {
   return currentPlatform === "mac" ? SIDEBAR_RAIL_WIDTH_MAC : SIDEBAR_RAIL_WIDTH_DEFAULT;
@@ -669,7 +671,9 @@ export function NavHistoryButtons() {
 
 export function AppShell() {
   const shell = useHelmStore(useShallow((state) => ({
-    section: state.section, navigate: state.navigate, quiet: state.quiet, mode: state.mode, streamOnline: state.streamOnline, notLoaded: state.notLoaded,
+    section: state.section, threadId: state.threadId, activeAppId: state.activeAppId, activeBrowserTabId: state.activeBrowserTabId,
+    taskId: state.taskId, settingsTab: state.settingsTab, overlayModalCount: state.overlayModalCount,
+    navigate: state.navigate, quiet: state.quiet, mode: state.mode, streamOnline: state.streamOnline, notLoaded: state.notLoaded,
     origin: state.origin, start: state.start, stop: state.stop, session: state.session, notices: state.notices,
     dismissNotice: state.dismissNotice, podName: activePodName(state), openSettings: state.openSettings,
     navShortcuts: state.navShortcuts, navModHeld: state.navModHeld,
@@ -687,7 +691,8 @@ export function AppShell() {
     poppedOutSection: poppedOutSectionOf(state),
   })));
   const {
-    section, navigate, quiet, mode, streamOnline, notLoaded, origin, start, stop, session, notices, dismissNotice,
+    section, threadId, activeAppId, activeBrowserTabId, taskId, settingsTab, overlayModalCount,
+    navigate, quiet, mode, streamOnline, notLoaded, origin, start, stop, session, notices, dismissNotice,
     podName, openSettings, navShortcuts, navModHeld, sidebarPeekOpen, sidebarFocused, closeSidebarFocus, pinSidebarOpen,
     count, agentsWaiting, boardWaiting, nativeVisible, poppedOutSection,
   } = shell;
@@ -696,11 +701,149 @@ export function AppShell() {
     setSidebarCollapsed: state.setSidebarCollapsed,
   })));
   const pointAskConfig = usePointAskPref((state) => state.config);
-  const sidebarVisible = isSidebarVisible(sidebarCollapsed, sidebarPeekOpen);
+  const [sidebarHoverOpen, setSidebarHoverOpen] = useState(false);
+  const overlayExpanded = sidebarCollapsed && (sidebarPeekOpen || sidebarHoverOpen);
+  const sidebarVisible = isSidebarVisible(sidebarCollapsed, sidebarPeekOpen, sidebarHoverOpen);
   const sidebarPane = useResizablePane("app-sidebar", { defaultSize: 228, min: 180, max: 360 });
   const [palette, setPalette] = useState(false);
   const sidebarRef = useRef<HTMLElement>(null);
   const mainRef = useRef<HTMLElement>(null);
+  const hoverOpenTimerRef = useRef<number | undefined>(undefined);
+  const hoverCloseTimerRef = useRef<number | undefined>(undefined);
+  const suppressHoverUntilLeaveRef = useRef(false);
+  const pointerInsideSidebarRef = useRef(false);
+  const sidebarHoverOpenRef = useRef(false);
+  sidebarHoverOpenRef.current = sidebarHoverOpen;
+  const sidebarCollapsedRef = useRef(sidebarCollapsed);
+  sidebarCollapsedRef.current = sidebarCollapsed;
+  const paletteOpenRef = useRef(palette);
+  paletteOpenRef.current = palette;
+
+  const clearHoverTimers = useCallback(() => {
+    if (hoverOpenTimerRef.current !== undefined) {
+      window.clearTimeout(hoverOpenTimerRef.current);
+      hoverOpenTimerRef.current = undefined;
+    }
+    if (hoverCloseTimerRef.current !== undefined) {
+      window.clearTimeout(hoverCloseTimerRef.current);
+      hoverCloseTimerRef.current = undefined;
+    }
+  }, []);
+
+  const dismissHoverOverlay = useCallback((suppressUntilLeave = false) => {
+    clearHoverTimers();
+    if (suppressUntilLeave && pointerInsideSidebarRef.current) {
+      suppressHoverUntilLeaveRef.current = true;
+    } else if (!suppressUntilLeave) {
+      suppressHoverUntilLeaveRef.current = false;
+    }
+    setSidebarHoverOpen(false);
+  }, [clearHoverTimers]);
+
+  const scheduleHoverOpen = useCallback(() => {
+    if (hoverOpenTimerRef.current !== undefined) return;
+    hoverOpenTimerRef.current = window.setTimeout(() => {
+      hoverOpenTimerRef.current = undefined;
+      if (!pointerInsideSidebarRef.current || !sidebarCollapsedRef.current || suppressHoverUntilLeaveRef.current) return;
+      if (paletteOpenRef.current || modalOpen() || useHelmStore.getState().overlayModalCount > 0) return;
+      setSidebarHoverOpen(true);
+    }, SIDEBAR_HOVER_OPEN_MS);
+  }, []);
+
+  const scheduleHoverClose = useCallback(() => {
+    if (hoverCloseTimerRef.current !== undefined) return;
+    hoverCloseTimerRef.current = window.setTimeout(() => {
+      hoverCloseTimerRef.current = undefined;
+      if (pointerInsideSidebarRef.current) return;
+      if (document.querySelector("[data-sidebar-menu]")) return;
+      setSidebarHoverOpen(false);
+    }, SIDEBAR_HOVER_CLOSE_MS);
+  }, []);
+
+  const handleSidebarPointerMove = useCallback((event: PointerEvent | ReactPointerEvent<HTMLElement>) => {
+    if (event.pointerType === "touch") return;
+    pointerInsideSidebarRef.current = true;
+    if (hoverCloseTimerRef.current !== undefined) {
+      window.clearTimeout(hoverCloseTimerRef.current);
+      hoverCloseTimerRef.current = undefined;
+    }
+    if (!sidebarCollapsedRef.current || sidebarHoverOpenRef.current || useHelmStore.getState().sidebarPeekOpen || suppressHoverUntilLeaveRef.current) return;
+    if (paletteOpenRef.current || useHelmStore.getState().overlayModalCount > 0 || modalOpen()) return;
+    const target = event.target instanceof Element ? event.target : null;
+    if (target?.closest("[data-rail-drag-spacer]")) {
+      if (hoverOpenTimerRef.current !== undefined) {
+        window.clearTimeout(hoverOpenTimerRef.current);
+        hoverOpenTimerRef.current = undefined;
+      }
+      return;
+    }
+    scheduleHoverOpen();
+  }, [scheduleHoverOpen]);
+
+  const handleSidebarPointerLeave = useCallback((event: PointerEvent | ReactPointerEvent<HTMLElement>) => {
+    if (event.pointerType === "touch") return;
+    pointerInsideSidebarRef.current = false;
+    suppressHoverUntilLeaveRef.current = false;
+    if (hoverOpenTimerRef.current !== undefined) {
+      window.clearTimeout(hoverOpenTimerRef.current);
+      hoverOpenTimerRef.current = undefined;
+    }
+    if (!sidebarHoverOpenRef.current) return;
+    const related = event.relatedTarget instanceof Element ? event.relatedTarget : null;
+    if (related?.closest("[data-sidebar-menu]") || document.querySelector("[data-sidebar-menu]")) return;
+    scheduleHoverClose();
+  }, [scheduleHoverClose]);
+
+  // Attach native pointerenter/pointerleave directly on `<aside>` (and document mouseleave) so leaving the
+  // sidebar directly into a native Electron `WebContentsView` or off the window edge always triggers cleanly.
+  useEffect(() => {
+    const el = sidebarRef.current;
+    if (!el || mode !== "live") return;
+    const onEnter = (event: PointerEvent) => handleSidebarPointerMove(event);
+    const onLeave = (event: PointerEvent) => handleSidebarPointerLeave(event);
+    const onDocLeave = () => {
+      if (!pointerInsideSidebarRef.current && !sidebarHoverOpenRef.current) return;
+      pointerInsideSidebarRef.current = false;
+      suppressHoverUntilLeaveRef.current = false;
+      if (hoverOpenTimerRef.current !== undefined) {
+        window.clearTimeout(hoverOpenTimerRef.current);
+        hoverOpenTimerRef.current = undefined;
+      }
+      if (sidebarHoverOpenRef.current && !document.querySelector("[data-sidebar-menu]")) {
+        scheduleHoverClose();
+      }
+    };
+    el.addEventListener("pointerenter", onEnter);
+    el.addEventListener("pointerleave", onLeave);
+    document.addEventListener("mouseleave", onDocLeave);
+    return () => {
+      el.removeEventListener("pointerenter", onEnter);
+      el.removeEventListener("pointerleave", onLeave);
+      document.removeEventListener("mouseleave", onDocLeave);
+    };
+  }, [mode, handleSidebarPointerMove, handleSidebarPointerLeave, scheduleHoverClose]);
+
+  useEffect(() => () => clearHoverTimers(), [clearHoverTimers]);
+  useEffect(() => {
+    if (!sidebarCollapsed && sidebarHoverOpen) {
+      dismissHoverOverlay(false);
+    }
+  }, [sidebarCollapsed, sidebarHoverOpen, dismissHoverOverlay]);
+  useEffect(() => {
+    if ((palette || overlayModalCount > 0) && (sidebarHoverOpen || hoverOpenTimerRef.current !== undefined)) {
+      dismissHoverOverlay(false);
+    }
+  }, [palette, overlayModalCount, sidebarHoverOpen, dismissHoverOverlay]);
+  const prevNavKeyRef = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    const key = `${section}|${threadId ?? ""}|${activeAppId ?? ""}|${activeBrowserTabId ?? ""}|${taskId ?? ""}|${settingsTab}`;
+    if (prevNavKeyRef.current !== undefined && prevNavKeyRef.current !== key) {
+      if (sidebarHoverOpenRef.current || hoverOpenTimerRef.current !== undefined) {
+        dismissHoverOverlay(true);
+      }
+    }
+    prevNavKeyRef.current = key;
+  }, [section, threadId, activeAppId, activeBrowserTabId, taskId, settingsTab, dismissHoverOverlay]);
 
   const [focus, setFocus] = useState(0);
   const [clock, setClock] = useState(() => new Date());
@@ -783,12 +926,22 @@ export function AppShell() {
     // A pointer over the shell with the modifier up re-syncs a held state whose keyup went missing.
     // Pointer down inside `<main>` exits sidebar peek & keyboard focus without stealing focus from the clicked target.
     const pointer = (event: PointerEvent) => {
+      const target = event.target instanceof Node ? event.target : null;
+      const inSidebar = !!target && !!sidebarRef.current?.contains(target);
+      const inSidebarMenu = target instanceof Element && !!target.closest("[data-sidebar-menu]");
       if (event.type === "pointerdown") {
         navDoubleTap.cancel();
-        if (event.target instanceof Node && mainRef.current?.contains(event.target)) {
+        if (target && mainRef.current?.contains(target)) {
           const st = useHelmStore.getState();
           if (st.sidebarFocused || st.sidebarPeekOpen) st.closeSidebarFocus({ restoreScope: true, refocusTab: false });
+          if (sidebarHoverOpenRef.current || hoverOpenTimerRef.current !== undefined) dismissHoverOverlay(false);
+        } else if (!inSidebar && !inSidebarMenu && sidebarHoverOpenRef.current) {
+          dismissHoverOverlay(false);
         }
+      } else if (event.type === "pointermove" && sidebarHoverOpenRef.current && !inSidebar && !inSidebarMenu) {
+        // Fallback when pointer moves out after closing a context menu or crossing directly over a native WebContentsView.
+        pointerInsideSidebarRef.current = false;
+        scheduleHoverClose();
       }
       if (useHelmStore.getState().navModHeld && !(macKeys ? event.metaKey : event.ctrlKey)) release();
     };
@@ -828,9 +981,10 @@ export function AppShell() {
           st.setBrowserFindOpen(false);
           return;
         }
-        if (st.sidebarFocused || st.sidebarPeekOpen) {
+        if (st.sidebarFocused || st.sidebarPeekOpen || sidebarHoverOpenRef.current) {
           event.preventDefault();
-          st.closeSidebarFocus();
+          if (st.sidebarFocused || st.sidebarPeekOpen) st.closeSidebarFocus();
+          if (sidebarHoverOpenRef.current || hoverOpenTimerRef.current !== undefined) dismissHoverOverlay(true);
           if (document.activeElement instanceof HTMLElement && document.activeElement.closest("[data-app-sidebar]")) {
             document.activeElement.blur();
           }
@@ -870,7 +1024,13 @@ export function AppShell() {
       if (key === "\\" && !event.shiftKey) {
         if (useHelmStore.getState().mode !== "live" || modalOpen()) return;
         event.preventDefault();
-        toggleSidebarFromShell();
+        if (sidebarHoverOpenRef.current && sidebarCollapsedRef.current) {
+          dismissHoverOverlay(false);
+          useHelmStore.getState().pinSidebarOpen();
+        } else {
+          dismissHoverOverlay(true);
+          toggleSidebarFromShell();
+        }
         return;
       }
       if (key === "p" && !event.shiftKey) {
@@ -1022,14 +1182,48 @@ export function AppShell() {
   const peekOpen = sidebarCollapsed && sidebarPeekOpen;
   const openPalette = () => {
     if (sidebarFocused || sidebarPeekOpen) closeSidebarFocus({ restoreScope: false, refocusTab: false });
+    dismissHoverOverlay(true);
     setPalette(true);
   };
   const triggerAskHelm = () => {
     if (sidebarFocused || sidebarPeekOpen) closeSidebarFocus({ restoreScope: false, refocusTab: false });
+    dismissHoverOverlay(true);
     if (getDesktopBridge()?.pointAsk) {
       void startPointAsk().catch((e) => useHelmStore.getState().notify(errorText(e)));
     } else {
       navigate("agents");
+    }
+  };
+  const pinFromOverlay = () => {
+    dismissHoverOverlay(false);
+    pinSidebarOpen();
+  };
+  const collapsePinned = () => {
+    dismissHoverOverlay(true);
+    toggleSidebarFromShell();
+  };
+  const onSidebarPointerMove = (event: ReactPointerEvent<HTMLElement>) => {
+    if (sidebarPane.dragging) return;
+    handleSidebarPointerMove(event);
+  };
+  const onSidebarPointerLeave = (event: ReactPointerEvent<HTMLElement>) => {
+    handleSidebarPointerLeave(event);
+  };
+  const onSidebarPointerDown = (event: ReactPointerEvent<HTMLElement>) => {
+    if (!sidebarVisible) {
+      // Direct click on a collapsed rail icon cancels any pending hover-hold expansion.
+      if (hoverOpenTimerRef.current !== undefined) {
+        window.clearTimeout(hoverOpenTimerRef.current);
+        hoverOpenTimerRef.current = undefined;
+      }
+      suppressHoverUntilLeaveRef.current = true;
+      return;
+    }
+    if (sidebarHoverOpen && event.target instanceof Element) {
+      const btn = event.target.closest("button");
+      if (btn?.getAttribute("aria-current") === "page") {
+        dismissHoverOverlay(true);
+      }
     }
   };
   const railUtilityBtn = (active = false) => cx(
@@ -1039,153 +1233,171 @@ export function AppShell() {
       : "text-fg-3 hover:bg-hover hover:text-fg",
   );
 
-  return <div className="flex h-full bg-canvas" style={{ ["--wc-pad" as string]: currentPlatform === "desktop" ? "100px" : "0px" }}>
-    <aside
-      ref={sidebarRef}
-      data-app-sidebar
-      data-sidebar-collapsed={sidebarVisible ? "false" : "true"}
-      data-sidebar-peek={peekOpen || undefined}
-      data-sidebar-focused={sidebarFocused || undefined}
-      data-sidebar-resizing={sidebarPane.dragging || undefined}
-      style={{ width: sidebarWidth }}
+  return <div className="relative flex h-full bg-canvas" style={{ ["--wc-pad" as string]: currentPlatform === "desktop" ? "100px" : "0px" }}>
+    <div
+      data-sidebar-slot
+      style={{ width: sidebarCollapsed ? railWidth : sidebarPane.size }}
       className={cx(
-        "relative flex min-h-0 shrink-0 flex-col overflow-hidden border-r border-line bg-rail",
-        !sidebarVisible && (isMacChrome ? "w-[76px]" : "w-[56px]"),
+        "relative shrink-0",
         !sidebarPane.dragging && "transition-[width] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none",
-        sidebarFocused && "ring-1 ring-inset ring-[color-mix(in_srgb,var(--c-fg)_18%,transparent)]",
       )}
     >
-      {sidebarVisible ? (
-        <div key="expanded" style={{ width: sidebarPane.size, minWidth: sidebarPane.size }}
-          className="flex min-h-0 flex-1 flex-col whitespace-nowrap animate-fade-in motion-reduce:animate-none">
-          <div data-sidebar-header className={cx("flex h-[52px] shrink-0 items-center pr-2.5", !isMacChrome && "pl-2.5")}>
-            {isMacChrome && <div data-drag-region data-sidebar-drag-spacer className="h-full w-[80px] shrink-0" />}
-            <NavHistoryButtons />
-            <div data-drag-region className="h-full flex-1" />
-            <div className="flex shrink-0 items-center gap-1">
-              <button type="button" data-no-drag onClick={() => openSettings("pods")} title={liveTooltip}
-                className="no-drag flex h-6 shrink-0 items-center gap-1.5 rounded-md px-1.5 text-2xs text-fg-3 hover:bg-hover hover:text-fg-2">
-                <Dot tone={liveOnline ? "ok" : "warn"} />{liveStatusText}
-              </button>
-              {peekOpen
-                ? <button type="button" data-no-drag data-sidebar-toggle="pin" className="no-drag icon-btn size-6 shrink-0 text-fg-3 hover:text-fg"
-                  title={`Pin sidebar open (${shortcutPrefix}\\)`} aria-label="Pin sidebar open" onClick={pinSidebarOpen}>
-                  <Pin size={13} />
+      <aside
+        ref={sidebarRef}
+        data-app-sidebar
+        data-sidebar-collapsed={sidebarVisible ? "false" : "true"}
+        data-sidebar-overlay={overlayExpanded || undefined}
+        data-sidebar-hover={sidebarHoverOpen || undefined}
+        data-sidebar-peek={peekOpen || undefined}
+        data-sidebar-focused={sidebarFocused || undefined}
+        data-sidebar-resizing={sidebarPane.dragging || undefined}
+        onPointerEnter={onSidebarPointerMove}
+        onPointerMove={onSidebarPointerMove}
+        onPointerLeave={onSidebarPointerLeave}
+        onPointerDown={onSidebarPointerDown}
+        style={{ width: sidebarWidth }}
+        className={cx(
+          "absolute inset-y-0 left-0 z-30 flex min-h-0 shrink-0 flex-col overflow-hidden border-r bg-rail",
+          !sidebarVisible && (isMacChrome ? "w-[76px]" : "w-[56px]"),
+          overlayExpanded
+            ? "border-line-2 shadow-[8px_0_28px_rgb(0_0_0/0.32)]"
+            : "border-line",
+          !sidebarPane.dragging && "transition-[width,box-shadow] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none",
+          sidebarFocused && "ring-1 ring-inset ring-[color-mix(in_srgb,var(--c-fg)_18%,transparent)]",
+        )}
+      >
+        {sidebarVisible ? (
+          <div key="expanded" style={{ width: sidebarPane.size, minWidth: sidebarPane.size }}
+            className="flex min-h-0 flex-1 flex-col whitespace-nowrap animate-fade-in motion-reduce:animate-none">
+            <div data-sidebar-header className={cx("flex h-[52px] shrink-0 items-center pr-2.5", !isMacChrome && "pl-2.5")}>
+              {isMacChrome && <div data-drag-region data-sidebar-drag-spacer className="h-full w-[80px] shrink-0" />}
+              <NavHistoryButtons />
+              <div data-drag-region className="h-full flex-1" />
+              <div className="flex shrink-0 items-center gap-1">
+                <button type="button" data-no-drag onClick={() => openSettings("pods")} title={liveTooltip}
+                  className="no-drag flex h-6 shrink-0 items-center gap-1.5 rounded-md px-1.5 text-2xs text-fg-3 hover:bg-hover hover:text-fg-2">
+                  <Dot tone={liveOnline ? "ok" : "warn"} />{liveStatusText}
                 </button>
-                : <button type="button" data-no-drag data-sidebar-toggle="collapse" className="no-drag icon-btn size-6 shrink-0 text-fg-3 hover:text-fg"
-                  title={`Collapse sidebar (${shortcutPrefix}\\)`} aria-label="Collapse sidebar" onClick={() => toggleSidebarFromShell()}>
-                  <PanelLeftClose size={14} />
-                </button>}
+                {overlayExpanded
+                  ? <button type="button" data-no-drag data-sidebar-toggle="pin" className="no-drag icon-btn size-6 shrink-0 text-fg-3 hover:text-fg"
+                    title={`Pin sidebar open (${shortcutPrefix}\\)`} aria-label="Pin sidebar open" onClick={pinFromOverlay}>
+                    <Pin size={13} />
+                  </button>
+                  : <button type="button" data-no-drag data-sidebar-toggle="collapse" className="no-drag icon-btn size-6 shrink-0 text-fg-3 hover:text-fg"
+                    title={`Collapse sidebar (${shortcutPrefix}\\)`} aria-label="Collapse sidebar" onClick={collapsePinned}>
+                    <PanelLeftClose size={14} />
+                  </button>}
+              </div>
             </div>
-          </div>
-          <div className="px-2.5 pt-1 pb-3">
-            <button type="button" data-no-drag onClick={openPalette}
-              className="no-drag flex h-8 w-full items-center gap-2.5 rounded-lg border border-line bg-field px-2 text-sm text-fg-3 transition-colors hover:border-line-2 hover:text-fg-2">
-              <Search size={15} className="shrink-0" /><span className="flex-1 text-left">Search</span><Kbd>{mod}</Kbd><Kbd>P</Kbd>
-            </button>
-          </div>
-          <div className="flex min-h-0 flex-1 flex-col overflow-y-auto pb-3" data-sidebar-nav-region data-agents-waiting={agentsWaiting || undefined}>
-            <NavScopeFrame>
-              <PrimaryNav boardWaiting={boardWaiting} />
-              <AgentsNav />
-            </NavScopeFrame>
-          </div>
-          <UpdatePill />
-          <SyncProgressPill />
-          <div className="flex flex-col gap-px border-t border-line p-2.5" data-sidebar-nav-region>
-            <button type="button" data-no-drag onClick={triggerAskHelm}
-              title={askShortcut ? `Ask Helm  ${askShortcut}` : "Ask Helm"}
-              data-ask-agent-sidebar className="no-drag group flex h-[30px] w-full items-center gap-2.5 rounded-md px-2 text-[13px] font-medium text-fg-2 transition-colors duration-100 hover:bg-hover hover:text-fg">
-              <Sparkles size={15} strokeWidth={1.75} className="shrink-0 text-fg-3 group-hover:text-fg-2" /><span className="flex-1 text-left">Ask Helm</span>
-              {askShortcut && (navModHeld
-                ? <span aria-hidden data-ask-helm-badge={askShortcut}
-                  className="inline-flex h-4 shrink-0 items-center rounded-[4px] border border-line-2 bg-raised px-1 font-mono text-2xs leading-none tabular-nums text-fg shadow-[0_1px_0_rgb(0_0_0/0.12)] animate-fade-in">
-                  {askShortcut}
-                </span>
-                : <span aria-hidden data-ask-helm-hint={askShortcut} className="inline-flex shrink-0 items-center opacity-60 transition-opacity group-hover:opacity-100">
-                  <Kbd>{askShortcut}</Kbd>
-                </span>)}
-            </button>
-            <button type="button" data-no-drag onClick={() => openSettings("quiet")}
-              className="no-drag group flex h-[30px] w-full items-center gap-2.5 rounded-md px-2 text-[13px] font-medium text-fg-2 transition-colors duration-100 hover:bg-hover hover:text-fg">
-              <MoonStar size={15} strokeWidth={1.75} className="shrink-0 text-fg-3 group-hover:text-fg-2" /><span className="flex-1 text-left">Quiet Time</span>
-              <span className={cx("pill", quietActive ? "pill-info" : "")}>{quietActive ? "On" : quiet.enabled ? `${String(quiet.startHour).padStart(2, "0")}–${String(quiet.endHour).padStart(2, "0")}` : "Off"}</span>
-            </button>
-            <NavItem icon={Video} label="Clips" active={section === "clips"} shortcut={`⇧${mod}2`} sectionId="clips" popoutKey={popoutKeyForSection("clips")} onClick={() => navigate("clips")} />
-            <NavItem icon={Settings2} label="Settings" active={section === "settings"} shortcut={`${mod},`} sectionId="settings" popoutKey={popoutKeyForSection("settings")} onClick={() => openSettings()} />
-          </div>
-        </div>
-      ) : (
-        <div key="collapsed" data-sidebar-rail style={{ width: railWidth, minWidth: railWidth }}
-          className="flex min-h-0 flex-1 flex-col items-center animate-fade-in motion-reduce:animate-none">
-          {isMacChrome && <div data-drag-region data-rail-drag-spacer className="h-[44px] w-full shrink-0" />}
-          <div data-rail-top-controls data-no-drag className={cx("no-drag flex w-full shrink-0 flex-col items-center gap-1.5 border-b border-line pb-2", isMacChrome ? "pt-0.5" : "pt-2")}>
-            <div className="flex items-center justify-center gap-0.5">
-              <button type="button" data-no-drag data-sidebar-toggle="expand"
-                className="no-drag flex size-7 items-center justify-center rounded-md text-fg-3 transition-colors duration-100 hover:bg-hover hover:text-fg"
-                title={`Expand sidebar (${shortcutPrefix}\\)`} aria-label="Expand sidebar" onClick={() => setSidebarCollapsed(false)}>
-                <PanelLeftOpen size={15} />
-              </button>
-              <button type="button" data-no-drag data-collapsed-status
-                className="no-drag flex size-5 items-center justify-center rounded-md transition-colors duration-100 hover:bg-hover"
-                title={liveTooltip} aria-label={`${podName} · ${liveStatusText}. Open Settings → Pods & Mesh`} onClick={() => openSettings("pods")}>
-                <Dot tone={liveOnline ? "ok" : "warn"} />
+            <div className="px-2.5 pt-1 pb-3">
+              <button type="button" data-no-drag onClick={openPalette}
+                className="no-drag flex h-8 w-full items-center gap-2.5 rounded-lg border border-line bg-field px-2 text-sm text-fg-3 transition-colors hover:border-line-2 hover:text-fg-2">
+                <Search size={15} className="shrink-0" /><span className="flex-1 text-left">Search</span><Kbd>{mod}</Kbd><Kbd>P</Kbd>
               </button>
             </div>
-            <button type="button" data-no-drag data-collapsed-search
-              className="no-drag relative flex size-9 shrink-0 items-center justify-center rounded-lg border border-line bg-field text-fg-3 transition-colors duration-100 hover:border-line-2 hover:bg-hover hover:text-fg"
-              title={`Search (${shortcutPrefix}P)`} aria-label="Search" onClick={openPalette}>
-              <Search size={15} />
-              {navModHeld && (
-                <span aria-hidden data-search-badge={`${shortcutPrefix}P`}
-                  className="pointer-events-none absolute -right-1 -bottom-1 z-10 inline-flex h-[15px] items-center rounded-[4px] border border-line-2 bg-raised px-1 font-mono text-[9.5px] leading-none tabular-nums text-fg-2 shadow-[0_1px_0_rgb(0_0_0/0.12)] animate-fade-in">
-                  {shortcutPrefix}P
-                </span>
-              )}
-            </button>
+            <div className="flex min-h-0 flex-1 flex-col overflow-y-auto pb-3" data-sidebar-nav-region data-agents-waiting={agentsWaiting || undefined}>
+              <NavScopeFrame>
+                <PrimaryNav boardWaiting={boardWaiting} />
+                <AgentsNav />
+              </NavScopeFrame>
+            </div>
+            <UpdatePill />
+            <SyncProgressPill />
+            <div className="flex flex-col gap-px border-t border-line p-2.5" data-sidebar-nav-region>
+              <button type="button" data-no-drag onClick={triggerAskHelm}
+                title={askShortcut ? `Ask Helm  ${askShortcut}` : "Ask Helm"}
+                data-ask-agent-sidebar className="no-drag group flex h-[30px] w-full items-center gap-2.5 rounded-md px-2 text-[13px] font-medium text-fg-2 transition-colors duration-100 hover:bg-hover hover:text-fg">
+                <Sparkles size={15} strokeWidth={1.75} className="shrink-0 text-fg-3 group-hover:text-fg-2" /><span className="flex-1 text-left">Ask Helm</span>
+                {askShortcut && (navModHeld
+                  ? <span aria-hidden data-ask-helm-badge={askShortcut}
+                    className="inline-flex h-4 shrink-0 items-center rounded-[4px] border border-line-2 bg-raised px-1 font-mono text-2xs leading-none tabular-nums text-fg shadow-[0_1px_0_rgb(0_0_0/0.12)] animate-fade-in">
+                    {askShortcut}
+                  </span>
+                  : <span aria-hidden data-ask-helm-hint={askShortcut} className="inline-flex shrink-0 items-center opacity-60 transition-opacity group-hover:opacity-100">
+                    <Kbd>{askShortcut}</Kbd>
+                  </span>)}
+              </button>
+              <button type="button" data-no-drag onClick={() => openSettings("quiet")}
+                className="no-drag group flex h-[30px] w-full items-center gap-2.5 rounded-md px-2 text-[13px] font-medium text-fg-2 transition-colors duration-100 hover:bg-hover hover:text-fg">
+                <MoonStar size={15} strokeWidth={1.75} className="shrink-0 text-fg-3 group-hover:text-fg-2" /><span className="flex-1 text-left">Quiet Time</span>
+                <span className={cx("pill", quietActive ? "pill-info" : "")}>{quietActive ? "On" : quiet.enabled ? `${String(quiet.startHour).padStart(2, "0")}–${String(quiet.endHour).padStart(2, "0")}` : "Off"}</span>
+              </button>
+              <NavItem icon={Video} label="Clips" active={section === "clips"} shortcut={`⇧${mod}2`} sectionId="clips" popoutKey={popoutKeyForSection("clips")} onClick={() => navigate("clips")} />
+              <NavItem icon={Settings2} label="Settings" active={section === "settings"} shortcut={`${mod},`} sectionId="settings" popoutKey={popoutKeyForSection("settings")} onClick={() => openSettings()} />
+            </div>
           </div>
-          <div className="flex min-h-0 w-full flex-1 flex-col items-center overflow-x-hidden overflow-y-auto py-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
-            data-sidebar-nav-region data-agents-waiting={agentsWaiting || undefined}>
-            <CollapsedSidebarNav boardWaiting={boardWaiting} />
+        ) : (
+          <div key="collapsed" data-sidebar-rail style={{ width: railWidth, minWidth: railWidth }}
+            className="flex min-h-0 flex-1 flex-col items-center animate-fade-in motion-reduce:animate-none">
+            {isMacChrome && <div data-drag-region data-rail-drag-spacer className="h-[44px] w-full shrink-0" />}
+            <div data-rail-top-controls data-no-drag className={cx("no-drag flex w-full shrink-0 flex-col items-center gap-1.5 border-b border-line pb-2", isMacChrome ? "pt-0.5" : "pt-2")}>
+              <div className="flex items-center justify-center gap-0.5">
+                <button type="button" data-no-drag data-sidebar-toggle="expand"
+                  className="no-drag flex size-7 items-center justify-center rounded-md text-fg-3 transition-colors duration-100 hover:bg-hover hover:text-fg"
+                  title={`Expand sidebar (${shortcutPrefix}\\)`} aria-label="Expand sidebar" onClick={() => setSidebarCollapsed(false)}>
+                  <PanelLeftOpen size={15} />
+                </button>
+                <button type="button" data-no-drag data-collapsed-status
+                  className="no-drag flex size-5 items-center justify-center rounded-md transition-colors duration-100 hover:bg-hover"
+                  title={liveTooltip} aria-label={`${podName} · ${liveStatusText}. Open Settings → Pods & Mesh`} onClick={() => openSettings("pods")}>
+                  <Dot tone={liveOnline ? "ok" : "warn"} />
+                </button>
+              </div>
+              <button type="button" data-no-drag data-collapsed-search
+                className="no-drag relative flex size-9 shrink-0 items-center justify-center rounded-lg border border-line bg-field text-fg-3 transition-colors duration-100 hover:border-line-2 hover:bg-hover hover:text-fg"
+                title={`Search (${shortcutPrefix}P)`} aria-label="Search" onClick={openPalette}>
+                <Search size={15} />
+                {navModHeld && (
+                  <span aria-hidden data-search-badge={`${shortcutPrefix}P`}
+                    className="pointer-events-none absolute -right-1 -bottom-1 z-10 inline-flex h-[15px] items-center rounded-[4px] border border-line-2 bg-raised px-1 font-mono text-[9.5px] leading-none tabular-nums text-fg-2 shadow-[0_1px_0_rgb(0_0_0/0.12)] animate-fade-in">
+                    {shortcutPrefix}P
+                  </span>
+                )}
+              </button>
+            </div>
+            <div className="flex min-h-0 w-full flex-1 flex-col items-center overflow-x-hidden overflow-y-auto py-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+              data-sidebar-nav-region data-agents-waiting={agentsWaiting || undefined}>
+              <CollapsedSidebarNav boardWaiting={boardWaiting} />
+            </div>
+            <div data-rail-utilities data-sidebar-nav-region className="flex w-full shrink-0 flex-col items-center gap-1 border-t border-line py-2">
+              <button type="button" data-no-drag onClick={triggerAskHelm}
+                title={askShortcut ? `Ask Helm (${askShortcut})` : "Ask Helm"} aria-label="Ask Helm"
+                data-ask-agent-sidebar className={railUtilityBtn()}>
+                <Sparkles size={16} strokeWidth={1.75} />
+                {askShortcut && navModHeld && (
+                  <span aria-hidden data-ask-helm-badge={askShortcut}
+                    className="pointer-events-none absolute -right-1 -bottom-1 z-10 inline-flex h-[15px] items-center rounded-[4px] border border-line-2 bg-raised px-1 font-mono text-[9.5px] leading-none tabular-nums text-fg shadow-[0_1px_0_rgb(0_0_0/0.12)] animate-fade-in">
+                    {askShortcut}
+                  </span>
+                )}
+              </button>
+              <button type="button" data-no-drag data-rail-quiet-time onClick={() => openSettings("quiet")}
+                title={quietActive ? "Quiet Time (On)" : quiet.enabled ? `Quiet Time (${String(quiet.startHour).padStart(2, "0")}–${String(quiet.endHour).padStart(2, "0")})` : "Quiet Time"}
+                aria-label="Quiet Time" className={railUtilityBtn()}>
+                <MoonStar size={16} strokeWidth={quietActive ? 2 : 1.75} className={quietActive ? "text-info" : undefined} />
+                {(quietActive || quiet.enabled) && (
+                  <span data-quiet-indicator={quietActive ? "active" : "scheduled"} role="img"
+                    aria-label={quietActive ? "Quiet Time active" : "Quiet Time enabled"}
+                    className={cx("pointer-events-none absolute top-1 right-1 size-2 rounded-full ring-2 ring-rail",
+                      quietActive ? "bg-info" : "bg-info/60")} />
+                )}
+              </button>
+              <button type="button" data-no-drag data-rail-clips onClick={() => navigate("clips")}
+                aria-current={section === "clips" ? "page" : undefined}
+                title={`Clips (⇧${shortcutPrefix}2)`} aria-label="Clips" className={railUtilityBtn(section === "clips")}>
+                <Video size={16} strokeWidth={section === "clips" ? 2 : 1.75} />
+              </button>
+              <button type="button" data-no-drag data-rail-settings onClick={() => openSettings()}
+                aria-current={section === "settings" ? "page" : undefined}
+                title={`Settings (${shortcutPrefix},)`} aria-label="Settings" className={railUtilityBtn(section === "settings")}>
+                <Settings2 size={16} strokeWidth={section === "settings" ? 2 : 1.75} />
+              </button>
+            </div>
           </div>
-          <div data-rail-utilities data-sidebar-nav-region className="flex w-full shrink-0 flex-col items-center gap-1 border-t border-line py-2">
-            <button type="button" data-no-drag onClick={triggerAskHelm}
-              title={askShortcut ? `Ask Helm (${askShortcut})` : "Ask Helm"} aria-label="Ask Helm"
-              data-ask-agent-sidebar className={railUtilityBtn()}>
-              <Sparkles size={16} strokeWidth={1.75} />
-              {askShortcut && navModHeld && (
-                <span aria-hidden data-ask-helm-badge={askShortcut}
-                  className="pointer-events-none absolute -right-1 -bottom-1 z-10 inline-flex h-[15px] items-center rounded-[4px] border border-line-2 bg-raised px-1 font-mono text-[9.5px] leading-none tabular-nums text-fg shadow-[0_1px_0_rgb(0_0_0/0.12)] animate-fade-in">
-                  {askShortcut}
-                </span>
-              )}
-            </button>
-            <button type="button" data-no-drag data-rail-quiet-time onClick={() => openSettings("quiet")}
-              title={quietActive ? "Quiet Time (On)" : quiet.enabled ? `Quiet Time (${String(quiet.startHour).padStart(2, "0")}–${String(quiet.endHour).padStart(2, "0")})` : "Quiet Time"}
-              aria-label="Quiet Time" className={railUtilityBtn()}>
-              <MoonStar size={16} strokeWidth={quietActive ? 2 : 1.75} className={quietActive ? "text-info" : undefined} />
-              {(quietActive || quiet.enabled) && (
-                <span data-quiet-indicator={quietActive ? "active" : "scheduled"} role="img"
-                  aria-label={quietActive ? "Quiet Time active" : "Quiet Time enabled"}
-                  className={cx("pointer-events-none absolute top-1 right-1 size-2 rounded-full ring-2 ring-rail",
-                    quietActive ? "bg-info" : "bg-info/60")} />
-              )}
-            </button>
-            <button type="button" data-no-drag data-rail-clips onClick={() => navigate("clips")}
-              aria-current={section === "clips" ? "page" : undefined}
-              title={`Clips (⇧${shortcutPrefix}2)`} aria-label="Clips" className={railUtilityBtn(section === "clips")}>
-              <Video size={16} strokeWidth={section === "clips" ? 2 : 1.75} />
-            </button>
-            <button type="button" data-no-drag data-rail-settings onClick={() => openSettings()}
-              aria-current={section === "settings" ? "page" : undefined}
-              title={`Settings (${shortcutPrefix},)`} aria-label="Settings" className={railUtilityBtn(section === "settings")}>
-              <Settings2 size={16} strokeWidth={section === "settings" ? 2 : 1.75} />
-            </button>
-          </div>
-        </div>
-      )}
-    </aside>
-    {sidebarVisible && (
+        )}
+      </aside>
+    </div>
+    {!sidebarCollapsed && (
       <ResizeHandle
         orientation="vertical"
         edge="end"

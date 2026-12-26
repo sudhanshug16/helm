@@ -47,9 +47,9 @@ useSidebarPrefs.subscribe((state) => {
   useSidebarPrefs.getInitialState().collapsed = state.collapsed;
 });
 
-/** Derived visibility: the sidebar is visible when pinned open OR temporarily peek-expanded (e.g. via ⌘⌘). */
-export function isSidebarVisible(collapsed: boolean, peekOpen: boolean): boolean {
-  return !collapsed || peekOpen;
+/** Derived visibility: the sidebar is expanded when pinned open OR temporarily overlay-expanded (via ⌘⌘ peek or hover-hold). */
+export function isSidebarVisible(collapsed: boolean, peekOpen: boolean, hoverOpen = false): boolean {
+  return !collapsed || peekOpen || hoverOpen;
 }
 
 /** Cross-window `storage` sync for the collapsed sidebar preference. Mount once in `AppShell`. */

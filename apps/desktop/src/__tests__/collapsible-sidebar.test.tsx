@@ -24,6 +24,8 @@ import {
   getSidebarNavButtons,
   handleSectionNumberShortcut,
   macKeys,
+  SIDEBAR_HOVER_CLOSE_MS,
+  SIDEBAR_HOVER_OPEN_MS,
   SIDEBAR_RAIL_WIDTH_DEFAULT,
   SIDEBAR_RAIL_WIDTH_MAC,
   toastPlacement,
@@ -209,7 +211,7 @@ describe("persistent collapsed icon rail, macOS geometry, smooth transitions & z
     expect(asideTag).toContain("w-[56px]");
     expect(asideTag).toContain("shrink-0");
     expect(asideTag).toContain("overflow-hidden");
-    expect(asideTag).toContain("transition-[width]");
+    expect(asideTag).toContain("transition-[width,box-shadow]");
     expect(asideTag).toContain("duration-200");
     expect(asideTag).toContain("ease-[cubic-bezier(0.22,1,0.36,1)]");
     expect(asideTag).toContain("motion-reduce:transition-none");
@@ -351,7 +353,7 @@ describe("persistent collapsed icon rail, macOS geometry, smooth transitions & z
     expect(asideTag).toContain('data-sidebar-peek="true"');
     expect(asideTag).toContain('data-sidebar-focused="true"');
     expect(asideTag).not.toContain("fixed");
-    expect(asideTag).toContain("transition-[width]");
+    expect(asideTag).toContain("transition-[width,box-shadow]");
     expect(asideTag).toContain("overflow-hidden");
     expect(asideTag).toContain("motion-reduce:transition-none");
     expect(peekHtml).toContain('data-sidebar-toggle="pin"');
@@ -362,20 +364,20 @@ describe("persistent collapsed icon rail, macOS geometry, smooth transitions & z
     const { container } = await dom.mount(<AppShell />);
     const aside = () => container.querySelector<HTMLElement>("[data-app-sidebar]")!;
     const handle = container.querySelector<HTMLElement>('[aria-label="Resize sidebar"]')!;
-    expect(aside().className).toContain("transition-[width]");
+    expect(aside().className).toContain("transition-[width,box-shadow]");
     expect(aside().className).toContain("motion-reduce:transition-none");
 
     await act(async () => {
       handle.dispatchEvent(new MouseEvent("mousedown", { button: 0, clientX: 228, bubbles: true, cancelable: true }));
     });
     expect(aside().getAttribute("data-sidebar-resizing")).toBe("true");
-    expect(aside().className).not.toContain("transition-[width]");
+    expect(aside().className).not.toContain("transition-[width,box-shadow]");
 
     await act(async () => {
       window.dispatchEvent(new MouseEvent("mouseup", { button: 0, clientX: 260, bubbles: true }));
     });
     expect(aside().getAttribute("data-sidebar-resizing")).toBeNull();
-    expect(aside().className).toContain("transition-[width]");
+    expect(aside().className).toContain("transition-[width,box-shadow]");
   });
 
   test("NativeBrowserViewport forwards ResizeObserver bounds immediately and skips redundant identical rounded rects", async () => {
@@ -870,6 +872,150 @@ describe("⌘\\ toggle, ⌘⌘ peek-expand + keyboard focus, Arrow/Enter/Esc, po
     now += 40; tap("keyup"); now += 400;
     tap("keydown"); now += 40; tap("keyup"); now += 80; tap("keydown");
     expect(useHelmStore.getState()).toMatchObject({ sidebarFocused: false, sidebarPeekOpen: false });
+  });
+});
+
+describe("hover-hold overlay expansion of collapsed sidebar", () => {
+  const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  test("holding hover on collapsed rail expands as an overlay without reflowing main slot, and collapses back on leave", async () => {
+    renderState({ ...cleanShellState, webApps: [slackApp], projects: [projectAlpha] });
+    await dom.mount(<AppShell />);
+
+    const slot = () => document.querySelector<HTMLElement>("[data-sidebar-slot]")!;
+    const aside = () => document.querySelector<HTMLElement>("[data-app-sidebar]")!;
+    expect(slot().style.width).toBe(`${SIDEBAR_RAIL_WIDTH_DEFAULT}px`);
+    expect(aside().getAttribute("data-sidebar-collapsed")).toBe("true");
+    expect(aside().hasAttribute("data-sidebar-overlay")).toBe(false);
+
+    // Brief hover (< SIDEBAR_HOVER_OPEN_MS) does not expand immediately.
+    await act(async () => {
+      aside().dispatchEvent(new window.PointerEvent("pointerenter", { bubbles: false, pointerType: "mouse" }));
+      aside().dispatchEvent(new window.PointerEvent("pointermove", { bubbles: true, pointerType: "mouse" }));
+      await wait(Math.floor(SIDEBAR_HOVER_OPEN_MS / 2));
+    });
+    expect(aside().getAttribute("data-sidebar-collapsed")).toBe("true");
+
+    // Holding hover past SIDEBAR_HOVER_OPEN_MS expands as an overlay while keeping [data-sidebar-slot] at railWidth!
+    await act(async () => {
+      await wait(SIDEBAR_HOVER_OPEN_MS);
+    });
+    expect(aside().getAttribute("data-sidebar-collapsed")).toBe("false");
+    expect(aside().getAttribute("data-sidebar-overlay")).toBe("true");
+    expect(aside().getAttribute("data-sidebar-hover")).toBe("true");
+    expect(slot().style.width).toBe(`${SIDEBAR_RAIL_WIDTH_DEFAULT}px`);
+    expect(aside().style.width).toBe("228px");
+    expect(document.querySelector('[data-sidebar-toggle="pin"]')).not.toBeNull();
+
+    // Leaving and quickly re-entering inside the grace window keeps the overlay open.
+    await act(async () => {
+      aside().dispatchEvent(new window.PointerEvent("pointerleave", { bubbles: false, pointerType: "mouse" }));
+      await wait(Math.floor(SIDEBAR_HOVER_CLOSE_MS / 2));
+      aside().dispatchEvent(new window.PointerEvent("pointerenter", { bubbles: false, pointerType: "mouse" }));
+      await wait(SIDEBAR_HOVER_CLOSE_MS);
+    });
+    expect(aside().getAttribute("data-sidebar-hover")).toBe("true");
+
+    // Leaving past SIDEBAR_HOVER_CLOSE_MS collapses cleanly back to the icon rail.
+    await act(async () => {
+      aside().dispatchEvent(new window.PointerEvent("pointerleave", { bubbles: false, pointerType: "mouse" }));
+      await wait(SIDEBAR_HOVER_CLOSE_MS + 60);
+    });
+    expect(aside().getAttribute("data-sidebar-collapsed")).toBe("true");
+    expect(aside().hasAttribute("data-sidebar-overlay")).toBe(false);
+    expect(aside().style.width).toBe(`${SIDEBAR_RAIL_WIDTH_DEFAULT}px`);
+  });
+
+  test("direct rail click cancels pending hover open, navigation dismisses hover overlay without re-opening until leave, and Pin docks in-flow", async () => {
+    renderState({ ...cleanShellState, webApps: [slackApp], projects: [projectAlpha] });
+    await dom.mount(<AppShell />);
+
+    const slot = () => document.querySelector<HTMLElement>("[data-sidebar-slot]")!;
+    const aside = () => document.querySelector<HTMLElement>("[data-app-sidebar]")!;
+    const clipsBtn = () => document.querySelector<HTMLButtonElement>("[data-rail-clips]")!;
+
+    // Pointer enters then clicks Clips before hover-hold completes -> navigates without popping overlay open.
+    await act(async () => {
+      aside().dispatchEvent(new window.PointerEvent("pointerenter", { bubbles: false, pointerType: "mouse" }));
+      clipsBtn().dispatchEvent(new window.PointerEvent("pointerdown", { bubbles: true, pointerType: "mouse" }));
+      clipsBtn().click();
+      await wait(SIDEBAR_HOVER_OPEN_MS + 60);
+    });
+    expect(useHelmStore.getState().section).toBe("clips");
+    expect(aside().getAttribute("data-sidebar-collapsed")).toBe("true");
+
+    // Leave and re-enter to hover-open, then click Pin -> permanently pinned in-flow.
+    await act(async () => {
+      aside().dispatchEvent(new window.PointerEvent("pointerleave", { bubbles: false, pointerType: "mouse" }));
+      aside().dispatchEvent(new window.PointerEvent("pointerenter", { bubbles: false, pointerType: "mouse" }));
+      await wait(SIDEBAR_HOVER_OPEN_MS + 60);
+    });
+    expect(aside().getAttribute("data-sidebar-overlay")).toBe("true");
+
+    await click(document.querySelector<HTMLButtonElement>('[data-sidebar-toggle="pin"]')!);
+    expect(useSidebarPrefs.getState().collapsed).toBe(false);
+    expect(aside().hasAttribute("data-sidebar-overlay")).toBe(false);
+    expect(slot().style.width).toBe("228px");
+  });
+
+  test("hovering only the macOS traffic-light spacer does not trigger hover-overlay expansion", async () => {
+    window.helmDesktop = { platform: "darwin" } as HelmDesktopBridge;
+    renderState({ ...cleanShellState });
+    await dom.mount(<AppShell />);
+
+    const aside = () => document.querySelector<HTMLElement>("[data-app-sidebar]")!;
+    const spacer = () => document.querySelector<HTMLElement>("[data-rail-drag-spacer]")!;
+    expect(spacer()).not.toBeNull();
+
+    await act(async () => {
+      spacer().dispatchEvent(new window.PointerEvent("pointermove", { bubbles: true, pointerType: "mouse" }));
+      await wait(SIDEBAR_HOVER_OPEN_MS + 60);
+    });
+    expect(aside().getAttribute("data-sidebar-collapsed")).toBe("true");
+  });
+
+  test("NativeBrowserViewport clips WebContentsView left bound when overlay sidebar extends over it", async () => {
+    const calls: DesktopTabBounds[] = [];
+    const native = {
+      setBounds: (bounds: DesktopTabBounds) => calls.push(bounds),
+    } as unknown as DesktopBrowserApi;
+    const observers: Array<{ target: Element; cb: ResizeObserverCallback }> = [];
+    const SavedRO = globalThis.ResizeObserver;
+    globalThis.ResizeObserver = class {
+      constructor(private cb: ResizeObserverCallback) {}
+      observe(target: Element) { observers.push({ target, cb: this.cb }); }
+      unobserve() {}
+      disconnect() {}
+    } as unknown as typeof ResizeObserver;
+
+    try {
+      let sidebarRight = 76;
+      const fakeAside = document.createElement("aside");
+      fakeAside.setAttribute("data-app-sidebar", "");
+      fakeAside.getBoundingClientRect = () =>
+        ({ left: 0, top: 0, right: sidebarRight, bottom: 900, width: sidebarRight, height: 900, x: 0, y: 0, toJSON: () => ({}) }) as DOMRect;
+      document.body.appendChild(fakeAside);
+
+      renderState({ ...cleanShellState, section: "browser", nativeBrowser: native });
+      await dom.mount(<NativeBrowserViewport tabId={7} />);
+      const vp = document.querySelector<HTMLElement>('[data-native-tab="7"]')!;
+      vp.getBoundingClientRect = () =>
+        ({ left: 76, top: 44, right: 1440, bottom: 900, width: 1364, height: 856, x: 76, y: 44, toJSON: () => ({}) }) as DOMRect;
+
+      // Collapsed rail: right === left (76), so full width (1364).
+      sidebarRight = 76;
+      observers.forEach((o) => o.cb([], {} as ResizeObserver));
+      expect(calls.at(-1)).toEqual({ tabId: 7, x: 76, y: 44, width: 1364, height: 856, visible: true });
+
+      // Hover overlay expands sidebar to 228px: WebContentsView clips cleanly to x=228, width=1212.
+      sidebarRight = 228;
+      observers.forEach((o) => o.cb([], {} as ResizeObserver));
+      expect(calls.at(-1)).toEqual({ tabId: 7, x: 228, y: 44, width: 1212, height: 856, visible: true });
+
+      fakeAside.remove();
+    } finally {
+      globalThis.ResizeObserver = SavedRO;
+    }
   });
 });
 
