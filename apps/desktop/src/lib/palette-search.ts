@@ -201,19 +201,41 @@ export function groupPaletteResults<T extends PaletteSearchable>(
 /* ------------------------------------------------------------------------ */
 
 /** Mirrors the store's `SettingsTab` (kept local so this module stays dependency-free). */
-export type PaletteSettingsTab = "general" | "shortcuts" | "quiet" | "habits" | "permissions" | "dictation" | "browser" | "pods" | "hub" | "integrations" | "skills" | "harnesses" | "secrets" | "updates";
+export type PaletteSettingsTab = "general" | "habits" | "memory" | "shortcuts" | "quiet" | "permissions" | "dictation" | "browser" | "pods" | "hub" | "integrations" | "skills" | "harnesses" | "secrets" | "updates";
+
+export const DEVELOPER_MODE_STORAGE_KEY = "helm.developerMode";
+
+/** Read the persisted Developer Mode preference (`localStorage["helm.developerMode"] === "on"`). */
+export function readDeveloperMode(): boolean {
+  try {
+    return typeof localStorage !== "undefined" && localStorage.getItem(DEVELOPER_MODE_STORAGE_KEY) === "on";
+  } catch {
+    return false;
+  }
+}
 
 export interface SettingsEntry {
   id: string;
   tab: PaletteSettingsTab;
   title: string;
   keywords: readonly string[];
+  /** Hidden in the palette when Developer Mode is off. */
+  devOnly?: boolean;
+}
+
+/** Filter out developer-only Settings entries when `developerMode` is off (defaults to `readDeveloperMode()`). */
+export function filterSettingsEntries<T extends Pick<SettingsEntry, "devOnly">>(
+  entries: readonly T[],
+  developerMode: boolean = readDeveloperMode(),
+): T[] {
+  return developerMode ? [...entries] : entries.filter((entry) => !entry.devOnly);
 }
 
 /** Settings pages, in rail order. */
 export const SETTINGS_TABS: readonly SettingsEntry[] = [
   { id: "general", tab: "general", title: "General", keywords: ["appearance", "theme", "pod", "connection", "typing", "preferences"] },
   { id: "habits", tab: "habits", title: "Habits", keywords: ["approvals", "always ask", "allow", "permissions", "confirm", "force push", "send"] },
+  { id: "memory", tab: "memory", title: "Memory", keywords: ["memory", "matters", "remember", "facts", "context", "knowledge"] },
   { id: "shortcuts", tab: "shortcuts", title: "Shortcuts", keywords: ["keyboard", "hotkeys", "keybindings", "navigation", "remap", "apps", "screens"] },
   { id: "quiet", tab: "quiet", title: "Quiet Time", keywords: ["do not disturb", "dnd", "focus", "schedule", "notifications", "hours"] },
   { id: "permissions", tab: "permissions", title: "Permissions", keywords: ["os access", "privacy", "site permissions"] },
@@ -231,11 +253,12 @@ export const SETTINGS_TABS: readonly SettingsEntry[] = [
 /** Specific settings people look for by name, each pointing at the page that holds it. */
 export const SETTINGS_DIRECTORY: readonly SettingsEntry[] = [
   { id: "theme", tab: "general", title: "Theme & Appearance", keywords: ["dark mode", "light mode", "system theme", "colors", "appearance"] },
+  { id: "developer-mode", tab: "general", title: "Developer Mode", keywords: ["developer mode", "dev mode", "t3", "github pr", "diagnostics", "debug", "mcp", "harnesses", "advanced"] },
   { id: "pod-connection", tab: "general", title: "Pod connection", keywords: ["connect to another pod", "pod selection", "server url"] },
   { id: "spellcheck", tab: "general", title: "Autocorrect & spellcheck", keywords: ["typing", "spelling", "autocorrect"] },
   { id: "crash-reporting", tab: "general", title: "Crash & error reporting", keywords: ["sentry", "crash logs", "telemetry", "diagnostics"] },
   { id: "nav-shortcuts", tab: "shortcuts", title: "App & screen keyboard shortcuts", keywords: ["shortcuts", "hotkeys", "keybindings", "board", "browser", "chat", "slack", "remap"] },
-  { id: "internal-model", tab: "harnesses", title: "Internal model", keywords: ["background model", "codex", "gpt-6-luna", "memory writer", "judge", "studio", "acp", "cloud"] },
+  { id: "internal-model", tab: "harnesses", title: "Internal model", keywords: ["background model", "codex", "gpt-6-luna", "memory writer", "judge", "studio", "acp", "cloud"], devOnly: true },
   { id: "habit-new", tab: "habits", title: "Add a standing habit", keywords: ["always ask", "don't ask", "approval", "allow without asking"] },
   { id: "os-permissions", tab: "permissions", title: "Microphone, Camera & Screen Recording", keywords: ["permissions", "mic", "camera", "screen recording", "screen capture", "privacy", "os access"] },
   { id: "notifications", tab: "permissions", title: "Notifications & site permissions", keywords: ["notifications", "allow", "block", "site rules", "activity log"] },
@@ -255,11 +278,11 @@ export const SETTINGS_DIRECTORY: readonly SettingsEntry[] = [
   { id: "hub-proxy", tab: "hub", title: "LLM & dictation proxy via Helm Hub", keywords: ["hub proxy", "proxy", "llm proxy", "dictation proxy"] },
   { id: "hub-clips", tab: "hub", title: "Clips upload & shared scripts", keywords: ["clips upload", "share clips", "master template", "onboarding"] },
   { id: "hub-webhooks", tab: "hub", title: "Universal webhooks & issue reports", keywords: ["webhook", "issues", "feedback"] },
-  { id: "mcp-servers", tab: "integrations", title: "MCP servers", keywords: ["mcp", "model context protocol", "tools", "oauth"] },
+  { id: "mcp-servers", tab: "integrations", title: "MCP servers", keywords: ["mcp", "model context protocol", "tools", "oauth"], devOnly: true },
   { id: "connectors", tab: "integrations", title: "Event connectors & routing rules", keywords: ["slack", "github", "stripe", "linear", "gmail", "connectors", "routing", "webhooks"] },
-  { id: "t3-code", tab: "integrations", title: "T3 Code delegation", keywords: ["t3", "mcp", "coding agent", "delegate"] },
-  { id: "diagnostics", tab: "integrations", title: "Pod diagnostics", keywords: ["diagnostics bundle", "logs", "debug", "crash logs"] },
-  { id: "harness-list", tab: "harnesses", title: "Agent harnesses (Codex, Claude, OpenCode…)", keywords: ["codex", "claude", "claude code", "opencode", "antigravity", "gemini", "acp", "harness"] },
+  { id: "t3-code", tab: "integrations", title: "T3 Code delegation", keywords: ["t3", "mcp", "coding agent", "delegate"], devOnly: true },
+  { id: "diagnostics", tab: "integrations", title: "Pod diagnostics", keywords: ["diagnostics bundle", "logs", "debug", "crash logs"], devOnly: true },
+  { id: "harness-list", tab: "harnesses", title: "Agent harnesses (Codex, Claude, OpenCode…)", keywords: ["codex", "claude", "claude code", "opencode", "antigravity", "gemini", "acp", "harness"], devOnly: true },
   { id: "models", tab: "harnesses", title: "Models & reasoning effort", keywords: ["model", "reasoning effort", "thinking", "llm"] },
   { id: "runs-spend", tab: "harnesses", title: "Runs, tokens & spend", keywords: ["usage", "cost", "tokens", "runs", "billing"] },
   { id: "secrets-vault", tab: "secrets", title: "API keys & secrets vault", keywords: ["api keys", "secrets", "vault", "credentials", "tokens"] },
