@@ -1,12 +1,13 @@
 import {
-  DEFAULT_MAIN_AGENT_ID, isQuietTime, isNewerVersion, nowIso, QuietTimeConfig, type AgentId, type Attachment, type AgentRole, type AgentRun, AgentRunStatus, type Breadcrumb,
+  DEFAULT_MAIN_AGENT_ID, isQuietTime, isNewerVersion, nowIso, ProjectId, projectThreadId, QuietTimeConfig, type AgentId, type Attachment, type AgentRole, type AgentRun, AgentRunStatus, type Breadcrumb,
   type ClientUpdateRegistration, type ConnectorConfig, type EventRoutingRule, type HelmStreamEvent, type InboundEvent, type LiveMessage,
   type Matter, type McpServerConfig, type SecretRequest, type MeshUpdateStatus, type PeerSyncProgress, type PodNode, type PodUpdateState,
-  type Project, type ProjectCreateInput, type ProjectId, type ProjectUpdateInput, type Skill, type SkillId, type SkillUpsertInput, type RpcInput, type RpcMethod, type Task, type TaskId,
-  type TaskStatus, type Thread, type ThreadBulkAction, type ThreadId, type ThreadMessage, type MessageDelivery, type MessageId, type UserHabit,
+  type Project, type ProjectCreateInput, type ProjectUpdateInput, type Skill, type SkillId, type SkillUpsertInput, type RpcInput, type RpcMethod, type Task, type TaskId,
+  type TaskStatus, type Thread, type ThreadBulkAction, type ThreadId, type ThreadLink, type ThreadLinkAttachInput, type ThreadLinkId, type ThreadLinkUpdateInput, type ThreadMessage, type MessageDelivery, type MessageId, type UserHabit,
   type DaemonSystemInput, type T3CodeWatch, type PodBrowserTab, type WebApp, type WebAppUpsertInput, type ToolCall, isTerminalRunStatus, parseChatDebugUri,
 } from "@helm/protocol";
 import { create } from "zustand";
+import { hasDetectedT3, useDeveloperMode } from "../lib/dev-mode";
 import { desktopUpdates, mergePodUpdate, type ClientUpdateProgress, type DesktopUpdateRuntime } from "../lib/desktop-updates";
 import { HelmClient, HelmRpcError, normalizeDaemonUrl, PodUnreachableError, readDaemonUrl, saveDaemonUrl, type HelmTransport } from "../lib/helm-client";
 import {
@@ -94,6 +95,8 @@ interface Snapshot {
   skills: Skill[];
   tasks: Task[];
   threads: Thread[];
+  /** Generic external links attached to Helm chats (`threads.links.list` + `thread.link.*`). */
+  threadLinks: ThreadLink[];
   roles: AgentRole[];
   /** The default agent (`agents.list` / `agent.default_changed`): Quick Add and the catch-all routing rule use it. */
   defaultRoleId?: AgentId;
@@ -128,7 +131,7 @@ interface Snapshot {
 }
 
 const emptySnapshot = (): Snapshot => ({
-  projects: [], skills: [], tasks: [], threads: [], roles: [], defaultRoleId: undefined, runs: [], allRuns: false, habits: [], matters: [],
+  projects: [], skills: [], tasks: [], threads: [], threadLinks: [], roles: [], defaultRoleId: undefined, runs: [], allRuns: false, habits: [], matters: [],
   pods: [], connectors: [], rules: [], events: [], quiet: QuietTimeConfig.parse({}),
   syncProgress: {}, updateStatus: null, mcpServers: [], secretRequests: [], t3Watches: [],
   webApps: [], browserTabs: [], browserEngine: undefined, browserError: undefined,
@@ -138,27 +141,6 @@ const clearedView = () => ({
   taskId: undefined, threadId: undefined, messageId: undefined, memoryEntity: undefined, breadcrumbs: {}, messages: {}, streaming: {},
   messageCursors: {}, runCursors: {}, toolDetails: {}, history: { shipped: undefined, archived: undefined }, counts: {},
 });
-
-const PROJECT_KEY = "helm.projectId";
-
-/** The persisted project filter (`null` = All projects / Global). */
-export function readActiveProject(): ProjectId | null {
-  try {
-    const value = localStorage.getItem(PROJECT_KEY);
-    return value && value.startsWith("prj_") ? value as ProjectId : null;
-  } catch { return null; }
-}
-
-function saveActiveProject(id: ProjectId | null) {
-  try {
-    if (id) localStorage.setItem(PROJECT_KEY, id); else localStorage.removeItem(PROJECT_KEY);
-  } catch { /* storage may be disabled */ }
-}
-
-/** Keep the filter only while it names a live (non-archived) project. */
-export function validActiveProject(projects: Project[], id: ProjectId | null): ProjectId | null {
-  return id && projects.some((project) => project.id === id && !project.archivedAt) ? id : null;
-}
 
 export type ProjectModalState = { mode: "create" } | { mode: "edit"; id: ProjectId };
 /** Create (no id) or edit a sidebar Web App. */
@@ -350,8 +332,6 @@ interface HelmStore extends Snapshot {
   session: number;
   issue?: string;
   section: Section;
-  /** Board / Memory project filter. `null` = All projects (Global + every project). */
-  activeProjectId: ProjectId | null;
   /** Create / edit project modal (rendered by the shell so any view or the palette can open it). */
   projectModal?: ProjectModalState;
   taskId?: TaskId;
@@ -391,6 +371,12 @@ interface HelmStore extends Snapshot {
   unarchiveThread(threadId: ThreadId): Promise<Thread>;
   /** Link, relink (another task) or unlink (`null`) a side chat and a task through `threads.linkTask`. */
   linkThreadToTask(threadId: ThreadId, taskId: TaskId | null): Promise<{ thread: Thread; task?: Task }>;
+  /** Attach an external object or event source to a chat (`threads.links.attach`). */
+  attachThreadLink(input: ThreadLinkAttachInput): Promise<{ link: ThreadLink; created: boolean }>;
+  /** Update a chat link's metadata, title, status, or watch state (`threads.links.update`). */
+  updateThreadLink(input: ThreadLinkUpdateInput): Promise<ThreadLink>;
+  /** Detach (soft-remove) a chat link (`threads.links.remove`). */
+  detachThreadLink(id: ThreadLinkId): Promise<void>;
   /** Active Settings sub-page. */
   settingsTab: SettingsTab;
   /** Active part of the Apps section; survives leaving and returning to the section. */
@@ -465,7 +451,8 @@ interface HelmStore extends Snapshot {
   disconnect(): void;
   stop(): void;
   navigate(section: Section): void;
-  setActiveProject(id: ProjectId | null): void;
+  /** Open a project's canonical context chat (ensuring it exists on the pod if not already loaded). */
+  openProjectChat(projectId: ProjectId): Promise<Thread | undefined>;
   openProjectModal(state?: ProjectModalState): void;
   createProject(input: ProjectCreateInput): Promise<Project>;
   updateProject(input: ProjectUpdateInput): Promise<Project>;
@@ -498,7 +485,7 @@ interface HelmStore extends Snapshot {
   loadMcpServers(): Promise<void>;
   loadHistory(status: HistoryStatus): Promise<void>;
   getCounts(): Promise<void>;
-  /** Create a task (`dispatch: false` files it in Backlog). `projectId` defaults to the active project; pass `null` for Global. */
+  /** Create a task (`dispatch: false` files it in Backlog). `projectId` defaults to Global (`null`). */
   /** Board Quick Add: an unlimited prompt becomes a task (provisional title + full prompt as description) and, when dispatching, the agent's brief. */
   /** `id`: the new task's id, the same when the draft is sent again after a failure. */
   quickAdd(prompt: string, opts?: { projectId?: ProjectId | null; dispatch?: boolean; id?: TaskId }): Promise<Task>;
@@ -800,6 +787,7 @@ export async function snapshotParts(
       return sync ? { syncProgress: Object.fromEntries(sync.peers.map((peer) => [peer.peerUrl, peer])) } : {};
     },
     t3Watches: async () => ({ t3Watches: (await rpc.callSystem("integrations.t3_code.watches.list", { limit: 100 }, signal)).items }),
+    threadLinks: async () => ({ threadLinks: (await call("threads.links.list", { limit: 200 })).items }),
   };
   const missing: EssentialPart[] = [];
   const parts = await Promise.all(Object.entries(loaders).filter(([part]) => !only || only.includes(part as EssentialPart)).map(([part, load]) =>
@@ -902,6 +890,14 @@ export function applyEvent(state: HelmStore, event: HelmStreamEvent): Partial<He
       const firstQuestion = state.threads.find(t => t.id === event.thread.id)?.firstQuestion;
       return { threads: upsert(state.threads, firstQuestion ? { ...event.thread, firstQuestion } : event.thread) };
     }
+    case "thread.link.updated":
+      return {
+        threadLinks: event.link.removedAt
+          ? state.threadLinks.filter((item) => item.id !== event.link.id)
+          : upsert(state.threadLinks, event.link),
+      };
+    case "thread.link.removed":
+      return { threadLinks: state.threadLinks.filter((item) => item.id !== event.linkId) };
     case "message.created": {
       const { id, threadId } = event.message;
       const streaming = { ...state.streaming };
@@ -934,12 +930,8 @@ export function applyEvent(state: HelmStore, event: HelmStreamEvent): Partial<He
     }
     case "project.created":
     case "project.updated":
-    case "project.archived": {
-      const projects = upsert(state.projects, event.project);
-      const archived = !!event.project.archivedAt && state.activeProjectId === event.project.id;
-      if (archived) saveActiveProject(null);
-      return { projects, ...(archived && { activeProjectId: null }) };
-    }
+    case "project.archived":
+      return { projects: upsert(state.projects, event.project) };
     case "skill.updated":
       return { skills: upsert(state.skills, event.skill) };
     case "agent.deleted":
@@ -1134,6 +1126,9 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       return Object.keys(patch).length ? patch : state;
     });
     if (answered && !get().runs.some((run) => run.id === answered.originRunId)) void noticeOldHandoff(answered);
+    if (event.type === "t3.watch.updated") {
+      useDeveloperMode.getState().setDetectedT3(hasDetectedT3(get()));
+    }
     // Ops applied by a backfill do not stream as task/thread events: reload once a sync that moved data lands.
     if (event.type === "mesh.sync.progress" && event.progress.phase === "idle" && event.progress.appliedOps > 0
         && before && before.phase !== "idle" && before.phase !== "error") {
@@ -1302,7 +1297,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     ...emptySnapshot(),
     podMode: readCachedPodConfig().mode, podConfig: readCachedPodConfig(), podLatencies: {}, podProbes: {}, findingPod: false,
     localPod: null, startingLocalPod: false, localPodAutoStart: readLocalPodAutoStart(), localPodRuntime: desktopLocalPod,
-    origin: readDaemonUrl(), mode: "idle", probing: false, hasToken: false, session: 0, streamOnline: false, notLoaded: [], section: "board", activeProjectId: readActiveProject(),
+    origin: readDaemonUrl(), mode: "idle", probing: false, hasToken: false, session: 0, streamOnline: false, notLoaded: [], section: "board",
     popoutTarget, ...popoutView(popoutTarget),
     breadcrumbs: {}, messages: {}, messageCursors: {}, runCursors: {}, toolDetails: {}, streaming: {}, history: { shipped: undefined, archived: undefined }, counts: {}, notices: [], settingsTab: "general", appsMode: "apps",
     chatListFilter: "active", chatListNonce: 0, chatDraft: false,
@@ -1923,9 +1918,33 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     }),
     dropBrowserTab: (tabId) => set((state) => state.browserTabs.some((item) => item.tabId === tabId)
       ? { browserTabs: state.browserTabs.filter((item) => item.tabId !== tabId) } : {}),
-    setActiveProject: (activeProjectId) => {
-      saveActiveProject(activeProjectId);
-      set({ activeProjectId });
+    openProjectChat: async (projectId) => {
+      const state = get();
+      const parsedId = ProjectId.safeParse(projectId);
+      const canonicalId = parsedId.success ? projectThreadId(parsedId.data) : undefined;
+      const existing = state.threads.find((item) =>
+        item.status === "active" && !item.handoff
+        && ((canonicalId && item.id === canonicalId) || (item.projectId === projectId && !item.parentThreadId)));
+      if (existing) {
+        get().openThread(existing.id);
+        return existing;
+      }
+      const project = state.projects.find((item) => item.id === projectId);
+      let thread: Thread;
+      try {
+        ({ thread } = await state.call("projects.thread", { projectId }));
+      } catch (error) {
+        if (!isMethodMissing(error)) throw error;
+        ({ thread } = await state.call("threads.create", {
+          ...(canonicalId && { id: canonicalId }),
+          kind: "side_chat",
+          projectId,
+          title: project?.name || "Project",
+        }));
+      }
+      set((current) => ({ threads: upsert(current.threads, { ...thread, ...keepFirstQuestion(current.threads, thread.id) }) }));
+      get().openThread(thread.id);
+      return thread;
     },
     openProjectModal: (projectModal) => set({ projectModal }),
     createProject: async (input) => {
@@ -2032,6 +2051,20 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
         return { threads, tasks };
       });
       return task ? { thread, task } : { thread };
+    },
+    attachThreadLink: async (input) => {
+      const result = await get().call("threads.links.attach", input);
+      accept({ type: "thread.link.updated", link: result.link });
+      return result;
+    },
+    updateThreadLink: async (input) => {
+      const { link } = await get().call("threads.links.update", input);
+      accept({ type: "thread.link.updated", link });
+      return link;
+    },
+    detachThreadLink: async (id) => {
+      const { link } = await get().call("threads.links.remove", { id });
+      accept({ type: "thread.link.removed", linkId: id, threadId: link.threadId });
     },
     openStudioApp: (appId, pageId) => set({
       section: "apps", appsMode: "apps", sidebarFocused: false, sidebarPeekOpen: false, ...settleNavScope("global"),
@@ -2292,8 +2325,8 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
           set((state) => ({ ...data, notLoaded: state.notLoaded.filter((part) => missing.includes(part)),
             // Keep the finished runs loaded so far; only the pod knows which ones are still live.
             ...(data.runs && { runs: mergeRuns(state.runs.filter((run) => isTerminalRunStatus(run.status)), data.runs) }),
-            ...(data.syncProgress && { syncProgress: mergeSyncProgress(state.syncProgress, data.syncProgress) }),
-            ...(data.projects && { activeProjectId: validActiveProject(data.projects, state.activeProjectId) }) }));
+            ...(data.syncProgress && { syncProgress: mergeSyncProgress(state.syncProgress, data.syncProgress) }) }));
+          useDeveloperMode.getState().setDetectedT3(hasDetectedT3(get()));
           if (only) return;
           const { taskId, threadId, history } = get();
           if (taskId) void get().loadTask(taskId).catch(() => {});
@@ -2361,8 +2394,8 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
             if (epoch === current) await refreshOnce();
           };
           set({ ...emptySnapshot(), ...data, notLoaded: missing, mode: "live", probing: false, issue: undefined, issueCode: undefined,
-            session: get().session + 1, ...clearedView(), ...popoutView(get().popoutTarget),
-            ...(data.projects && { activeProjectId: validActiveProject(data.projects, get().activeProjectId) }) });
+            session: get().session + 1, ...clearedView(), ...popoutView(get().popoutTarget) });
+          useDeveloperMode.getState().setDetectedT3(hasDetectedT3(get()));
           retryProbe = undefined;
           rememberPods(health.podId, data.pods);
           // Hand Helm Desktop's native tabs to this pod's agents (loopback pods pair via helmd's owner token). Main window only.
@@ -2484,7 +2517,10 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     loadMcpServers: async () => {
       const session = get().session;
       const { servers } = await get().callSystem("mcp.servers.list", {});
-      if (session === get().session) set({ mcpServers: servers });
+      if (session === get().session) {
+        set({ mcpServers: servers });
+        useDeveloperMode.getState().setDetectedT3(hasDetectedT3(get()));
+      }
     },
     loadHistory: async (status) => {
       const session = get().session;
@@ -2506,7 +2542,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       const content = { ...(opts.id && { id: opts.id }), title: draft.title, ...(draft.description ? { description: draft.description } : {}) };
       const dispatch = opts.dispatch ?? true;
       const state = get();
-      const projectId = opts.projectId === undefined ? state.activeProjectId : opts.projectId;
+      const projectId = opts.projectId ?? null;
       if (!dispatch) {
         const role = defaultRoleOf(state);
         const { task } = await state.call("tasks.create", {

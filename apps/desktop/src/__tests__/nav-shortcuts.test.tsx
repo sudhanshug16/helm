@@ -108,6 +108,7 @@ describe("handleCustomNavShortcut dispatch", () => {
   test("jumps straight to Web App, Board, Browser, Chat (preserving active thread), Settings & Project even when locked in tabs", () => {
     const main = chatThread("Main", { kind: "role_main" });
     const side = chatThread("PR review");
+    const projectChat = chatThread("Ops", { projectId: project.id });
     renderState({
       mode: "live",
       section: "browser",
@@ -116,7 +117,7 @@ describe("handleCustomNavShortcut dispatch", () => {
       defaultRoleId: orchestrator.id,
       webApps: [slackApp, gmailApp],
       projects: [project],
-      threads: [main, side],
+      threads: [main, side, projectChat],
       threadId: side.id,
       openChatTabs: [side.id, main.id],
       browserTabs: [tab({ tabId: 1, title: "A" }), tab({ tabId: 2, title: "B" })],
@@ -142,9 +143,9 @@ describe("handleCustomNavShortcut dispatch", () => {
     expect(handleCustomNavShortcut({ key: "ç", code: "KeyC", altKey: true }, useHelmStore.getState(), true)).toBe(true);
     expect(useHelmStore.getState()).toMatchObject({ section: "agents", threadId: side.id });
 
-    // Jump to Project
+    // Jump to Project -> opens Project Context Chat
     expect(handleCustomNavShortcut({ key: "ø", code: "KeyO", altKey: true }, useHelmStore.getState(), true)).toBe(true);
-    expect(useHelmStore.getState()).toMatchObject({ section: "board", activeProjectId: project.id });
+    expect(useHelmStore.getState()).toMatchObject({ section: "agents", threadId: projectChat.id });
 
     // Jump to Settings
     expect(handleCustomNavShortcut({ key: "≤", code: "Comma", altKey: true }, useHelmStore.getState(), true)).toBe(true);

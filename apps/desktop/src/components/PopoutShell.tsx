@@ -7,6 +7,7 @@ import { currentTab, isCopyUrlShortcut } from "../lib/browser";
 import { routeDeepLink } from "../lib/deep-links";
 import { desktopPlatform, getDesktopBridge, type HelmDesktopBridge } from "../lib/desktop-bridge";
 import { useAutocorrectPreference } from "../lib/input-prefs";
+import { useDeveloperModeEffect } from "../lib/dev-mode";
 import { navHistoryKey, navMouseButton } from "../lib/nav-history";
 import { resolveOpenChatTabs } from "../lib/open-chat-tabs";
 import { activePodName } from "../lib/pod-config";
@@ -208,6 +209,7 @@ export function PopoutShell({ target }: { target: PopoutTarget }) {
   const [boardFocus, setBoardFocus] = useState(0);
   const browserish = isBrowserPopoutTarget(target);
   useThemeEffect();
+  useDeveloperModeEffect();
   useAutocorrectPreference();
   useEffect(() => { void start(); return stop; }, [start, stop]);
   useEffect(() => {

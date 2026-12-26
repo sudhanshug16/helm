@@ -205,7 +205,15 @@ describe("Chat title bar as the linked-task dropdown", () => {
     expect(html).not.toContain("<dialog");
   });
 
-  test("collapsed: chevron down plus compact status and PR badges", () => {
+  test("collapsed: chevron down plus compact status and Developer Mode PR badge, with sibling TaskStatusMenu", () => {
+    const offHtml = renderToStaticMarkup(<LinkedTaskHeader task={task} title={task.title} expanded={false} onToggle={() => {}} />);
+    expect(offHtml).toContain(`data-task-status-trigger="${task.id}"`);
+    expect(offHtml).toContain('aria-expanded="false"');
+    expect(offHtml).toContain('aria-label="Expand task details"');
+    expect(offHtml).toContain("Working");
+    expect(offHtml).not.toContain("#812");
+
+    useDeveloperMode.getState().setDeveloperMode(true);
     const html = renderToStaticMarkup(<LinkedTaskHeader task={task} title={task.title} expanded={false} onToggle={() => {}} />);
     expect(html).toContain('aria-expanded="false"');
     expect(html).toContain('aria-label="Expand task details"');

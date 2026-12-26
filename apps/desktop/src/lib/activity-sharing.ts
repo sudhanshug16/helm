@@ -41,7 +41,7 @@ export const tracker = new ActivityTracker({
 
 const TRACKED_KEYS = [
   "section", "activeAppId", "activeAppTabs", "activeBrowserTabId", "browserTabs", "webApps", "taskId", "tasks", "projects",
-  "activeProjectId", "threadId", "threads", "roles", "settingsTab", "memoryEntity", "viewDetail",
+  "threadId", "threads", "roles", "settingsTab", "memoryEntity", "viewDetail",
 ] as const satisfies readonly (keyof HelmState)[];
 
 let last: Partial<Record<(typeof TRACKED_KEYS)[number], unknown>> = {};

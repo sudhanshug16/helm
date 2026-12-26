@@ -58,7 +58,9 @@ describe("Board: Shipped and Archived render 100 tasks at a time", () => {
     expect(show.disabled).toBe(false);
     expect(show.tabIndex).toBe(0);
     const buttons = [...container.querySelectorAll("section button")];
-    expect(buttons.indexOf(show)).toBe(100);
+    // 100 rows × 2 sibling buttons (TaskStatusMenu + open-task button), then Show more tasks right after the last row.
+    expect(buttons.indexOf(show)).toBe(200);
+    expect(buttons.at(-1)).toBe(show);
     await click(show);
     expect(keys(container)).toHaveLength(200);
     await click(more(container)!);

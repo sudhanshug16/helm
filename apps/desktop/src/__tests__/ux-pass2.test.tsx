@@ -115,17 +115,16 @@ describe("TaskDetailDrawer", () => {
 });
 
 describe("BoardView", () => {
-  test("selectWaitingTaskIds counts waiting active tasks in the current lens as a stable primitive", () => {
+  test("selectWaitingTaskIds counts waiting active tasks across all projects as a stable primitive", () => {
     const projectId = newId("project") as Task["projectId"];
     const waiting = task({ key: "T-1" });
     const threadId = newId("thread") as ThreadId;
     const viaThread = task({ key: "T-2", threadId, projectId });
     const idle = task({ key: "T-3" });
-    const state = { tasks: [waiting, viaThread, idle], secretRequests: [secretRequest({ taskId: waiting.id }), secretRequest({ threadId })], activeProjectId: null };
+    const state = { tasks: [waiting, viaThread, idle], secretRequests: [secretRequest({ taskId: waiting.id }), secretRequest({ threadId })] };
     const ids = selectWaitingTaskIds(state);
     expect(ids.split(" ").sort()).toEqual([waiting.id, viaThread.id].sort());
     expect(selectWaitingTaskIds(state)).toBe(ids);
-    expect(selectWaitingTaskIds({ ...state, activeProjectId: projectId! })).toBe(viaThread.id);
     expect(selectWaitingTaskIds({ ...state, secretRequests: [] })).toBe("");
   });
 
@@ -146,11 +145,12 @@ describe("BoardView", () => {
     expect(code).toMatch(/const noMatches = filtering && collectionTotal > 0 && ordered\.length === 0/);
   });
 
-  test("list rows show the Running badge", () => {
+  test("list rows show the Running badge and clickable TaskStatusMenu without nested buttons", () => {
     const running = task({ key: "T-9", title: "Running chore" });
     renderState({ roles: [role], tasks: [running], runs: [{ id: newId("run"), taskId: running.id, status: "running" } as unknown as HelmState["runs"][number]] });
     const list = withListView(() => renderToStaticMarkup(<BoardView addFocus={0} />));
-    const row = list.match(/<button[^>]*data-task="[^"]+"[^]*?<\/button>/)?.[0] ?? "";
+    const row = list.match(/<div[^>]*data-task="[^"]+"[^]*?<\/div>/)?.[0] ?? "";
+    expect(row).toContain(`data-task-status-trigger="${running.id}"`);
     expect(row).toContain("Running chore");
     expect(row).toContain("Running</span>");
   });

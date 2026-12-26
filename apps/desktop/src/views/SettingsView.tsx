@@ -10,6 +10,7 @@ import { ResizeHandle, useResizablePane } from "../components/ResizeHandle";
 import { SecretRequestsStrip } from "../components/SecretRequestCard";
 import { cx, Dot, EmptyState, Modal, Panel, Pill, ProgressBar, Segmented, Spinner, Toggle, useAction, ViewHeader, type Tone } from "../components/ui";
 import { urlHost } from "../lib/browser";
+import { useIsDeveloperMode } from "../lib/dev-mode";
 import { getDesktopBridge, isDesktop, type DesktopCliInstallStatus } from "../lib/desktop-bridge";
 import type { LocalPodStatus } from "../lib/local-pod";
 import { age, compact, recentRuns, runDuration, shortTime, syncedText, syncStatsText, textLabel, usd } from "../lib/presentation";
@@ -290,6 +291,7 @@ export function LocalEngineCard({ pod, starting, stopping, autoStart, onStart, o
   onStart: () => void; onStop: () => void; onAutoStart: (enabled: boolean) => void; onForceRestart?: () => void;
   cli?: DesktopCliInstallStatus | null; installingCli?: boolean; onInstallCli?: () => void;
 }) {
+  const developerMode = useIsDeveloperMode();
   const state = localEngineState(pod);
   const canStart = !pod || pod.bundled;
   const unresponsive = !pod?.running && !!pod?.unresponsive;
@@ -320,7 +322,7 @@ export function LocalEngineCard({ pod, starting, stopping, autoStart, onStart, o
       </div>
       <Toggle checked={autoStart} onChange={onAutoStart} name="localPodAutoStart" label="Start automatically when Helm opens"
         description="In auto mode (or when this computer's pod is pinned) Helm starts its local engine at launch. A remote pinned pod is never overridden." />
-      {cli?.supported && (
+      {developerMode && cli?.supported && (
         <div className="flex items-start gap-3 border-t border-line pt-3.5">
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-2">
@@ -566,7 +568,12 @@ export function SettingsView() {
 }
 
 export function SettingsLayout({ tab, onSelect }: { tab: SettingsTab; onSelect: (tab: SettingsTab) => void }) {
-  const current = SETTINGS_TABS.find((item) => item.id === tab) ?? SETTINGS_TABS[0];
+  const developerMode = useIsDeveloperMode();
+  const visibleTabs = developerMode ? SETTINGS_TABS : SETTINGS_TABS.filter((item) => item.id !== "harnesses");
+  useEffect(() => {
+    if (!developerMode && tab === "harnesses") onSelect("general");
+  }, [developerMode, tab, onSelect]);
+  const current = visibleTabs.find((item) => item.id === tab) ?? visibleTabs[0]!;
   const navPane = useResizablePane("settings-nav", { defaultSize: 204, min: 156, max: 320 });
   return <div className="flex min-h-0 flex-1 flex-col">
     <ViewHeader title="Settings" icon={Settings2} />
@@ -574,7 +581,7 @@ export function SettingsLayout({ tab, onSelect }: { tab: SettingsTab; onSelect: 
       <nav aria-label="Settings"
         style={{ "--pane-w": `${navPane.size}px` } as CSSProperties}
         className="flex shrink-0 gap-px overflow-x-auto border-b border-line px-2.5 py-2 md:w-[var(--pane-w)] md:flex-col md:overflow-x-visible md:overflow-y-auto md:border-r md:border-b-0 md:py-3">
-        {SETTINGS_TABS.map(({ id, label, icon: Icon }) => {
+        {visibleTabs.map(({ id, label, icon: Icon }) => {
           const active = id === current.id;
           return <button key={id} type="button" onClick={() => onSelect(id)} aria-current={active ? "page" : undefined}
             className={cx("group flex h-[30px] shrink-0 items-center gap-2.5 rounded-md px-2 text-[13px] font-medium whitespace-nowrap transition-colors duration-100 md:w-full",

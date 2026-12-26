@@ -162,7 +162,7 @@ describe("T3 status in Desktop UI", () => {
     expect(renderToStaticMarkup(<ActiveRunBar threadId={side.id} />)).toBe("");
   });
 
-  test("sidebar chat rows spin with a T3 tag while T3 runs, and show the amber dot when T3 needs input", () => {
+  test("sidebar chat rows spin with a T3 tag while T3 runs, and show the amber dot when T3 needs input (Developer Mode only)", () => {
     const main = thread("role_main");
     const running = thread("side_chat", { title: "Delegated build", updatedAt: "2026-12-22T09:05:00.000Z" });
     const waiting = thread("side_chat", { title: "Asked a question", updatedAt: "2026-12-22T09:04:00.000Z" });
@@ -171,6 +171,12 @@ describe("T3 status in Desktop UI", () => {
       roles: [role], threads: [main, running, waiting, idle],
       t3Watches: [watch(running.id), watch(waiting.id, { status: "completed", t3Status: "waiting_input" })],
     });
+    // Developer Mode off: T3 tags, spinners, and T3 waiting dots stay hidden.
+    const offHtml = renderToStaticMarkup(<AgentsNav />);
+    expect(offHtml).not.toContain("data-sidebar-t3");
+    expect(offHtml).not.toContain('title="T3 waiting for input"');
+
+    useDeveloperMode.getState().setDeveloperMode(true);
     const html = renderToStaticMarkup(<AgentsNav />);
     const rowOf = (id: ThreadId) => html.match(new RegExp(`data-sidebar-chat="${id}"(?:(?!data-sidebar-chat=)[^])*`))?.[0] ?? "";
     expect(rowOf(running.id)).toContain("animate-spin");
@@ -216,7 +222,7 @@ describe("T3 status in Desktop UI", () => {
     expect(askedHtml.match(/<header[^]*?<\/header>/)?.[0] ?? "").toContain('data-chat-t3-status="waiting_input"');
   });
 
-  test("Board cards and list rows show T3 running / input / failed even when Helm is idle", () => {
+  test("Board cards and list rows show T3 running / input / failed in Developer Mode only", () => {
     const runningThread = thread("task_thread");
     const runningTask = task({ key: "T-1", title: "T3 is building", threadId: runningThread.id });
     runningThread.taskId = runningTask.id;
@@ -235,8 +241,13 @@ describe("T3 status in Desktop UI", () => {
       ],
     });
     try { localStorage.removeItem("helm.board.view"); } catch { /* no storage in tests */ }
+    // Developer Mode off: no T3 badges or chips on Board cards.
+    const boardOff = renderToStaticMarkup(<BoardView addFocus={0} />);
+    expect(boardOff).not.toContain("data-task-t3");
+
+    useDeveloperMode.getState().setDeveloperMode(true);
     const board = renderToStaticMarkup(<BoardView addFocus={0} />);
-    const cardOf = (t: Task) => board.match(new RegExp(`data-task="${t.id}"[^]*?</button>`))?.[0] ?? "";
+    const cardOf = (t: Task) => board.match(new RegExp(`data-task="${t.id}"(?:(?!data-task=)[^])*`))?.[0] ?? "";
     expect(cardOf(runningTask)).toContain('data-task-t3="running"');
     expect(cardOf(runningTask)).toContain("T3 running");
     expect(cardOf(runningTask)).not.toContain(">Running<");
@@ -256,7 +267,7 @@ describe("T3 status in Desktop UI", () => {
     Object.defineProperty(globalThis, "localStorage", { configurable: true, value: storage });
     try {
       const list = renderToStaticMarkup(<BoardView addFocus={0} />);
-      const rowOf = (t: Task) => list.match(new RegExp(`data-task="${t.id}"[^]*?</button>`))?.[0] ?? "";
+      const rowOf = (t: Task) => list.match(new RegExp(`data-task="${t.id}"(?:(?!data-task=)[^])*`))?.[0] ?? "";
       expect(rowOf(runningTask)).toContain('data-task-t3="running"');
       expect(rowOf(inputTask)).toContain('data-task-t3="waiting_input"');
     } finally {

@@ -1,5 +1,5 @@
 import {
-  isSyncActive, isTerminalRunStatus, type AgentRun, type PeerSyncProgress, type Project, type ProjectId,
+  isSyncActive, isTerminalRunStatus, type AgentRun, type PeerSyncProgress, type Project,
   type TaskStatus, type Task,
 } from "@helm/protocol";
 
@@ -10,9 +10,6 @@ export const taskStatuses: Record<TaskStatus, string> = {
 
 export const textLabel = (value: string) => value.replaceAll("_", " ").replace(/^./, (letter) => letter.toUpperCase());
 /* ------------------------------- projects ------------------------------- */
-
-/** `null` = All projects: everything matches. Otherwise only that project's items. */
-export const matchesProject = (projectId: ProjectId | undefined, active: ProjectId | null) => active === null || projectId === active;
 
 export const activeProjects = (projects: readonly Project[]) =>
   projects.filter((project) => !project.archivedAt).sort((a, b) => a.name.localeCompare(b.name));

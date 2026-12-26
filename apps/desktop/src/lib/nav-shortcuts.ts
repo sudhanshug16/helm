@@ -254,7 +254,7 @@ export interface NavShortcutActivationState {
   openChat(): void;
   openSettings(tab?: "memory"): void;
   navigate(section: "board" | "apps" | "agents" | "clips" | "memory"): void;
-  setActiveProject(projectId: ProjectId | null): void;
+  openProjectChat(projectId: ProjectId): void | Promise<unknown>;
 }
 
 /**
@@ -271,8 +271,7 @@ export function activateNavShortcutTarget(target: NavShortcutTargetKey, state: N
   if (target.startsWith("project:")) {
     const projectId = target.slice("project:".length) as ProjectId;
     if (!state.projects.some((project) => project.id === projectId && !project.archivedAt)) return false;
-    state.setActiveProject(projectId);
-    state.navigate("board");
+    void Promise.resolve(state.openProjectChat(projectId)).catch(() => {});
     return true;
   }
   const section = target.slice("section:".length) as NavShortcutSectionId;

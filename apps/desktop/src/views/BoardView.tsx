@@ -1,17 +1,19 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { Archive, ArrowRight, Columns3, CornerDownLeft, FolderPlus, LayoutGrid, Pencil, Plus, Rows3, Search, Terminal, Timer, X } from "lucide-react";
-import { type ProjectId, type Task } from "@helm/protocol";
+import { Archive, ArrowRight, Columns3, CornerDownLeft, LayoutGrid, Plus, Rows3, Search, Terminal, Timer, X } from "lucide-react";
+import { type Task } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { cx, EmptyState, Kbd, Pill, RoleAvatar, Segmented, Spinner, useAction, ViewHeader } from "../components/ui";
 import { TaskDetailDrawer } from "../components/TaskDetailDrawer";
-import { ProjectBadge, ProjectPicker, ProjectSelect } from "../components/ProjectPicker";
+import { ProjectBadge } from "../components/ProjectPicker";
 import { PriorityIcon, PRPills, StatusIcon } from "../components/TaskGlyphs";
+import { TaskStatusMenu } from "../components/TaskStatusMenu";
+import { useIsDeveloperMode } from "../lib/dev-mode";
 import { clearSendId, clearSentDraft, sendIdFor, useDraft } from "../lib/drafts";
 import { isWaiting, taskWaiting, type Waiting } from "../lib/attention";
 import { WaitingPill } from "../components/WaitingPill";
 import { runningTaskIds, unreadTaskIds } from "../lib/task-badges";
 import { t3PhaseByTask, type T3WatchPhase } from "../lib/t3-watches";
-import { age, isEditing, matchesProject, projectById, sortTasks, taskSearch, taskStatuses } from "../lib/presentation";
+import { age, isEditing, sortTasks, taskSearch, taskStatuses } from "../lib/presentation";
 import { activeStatuses, useHelmStore, type HelmState, type HistoryStatus } from "../store/useHelmStore";
 
 type Collection = "active" | HistoryStatus;
@@ -20,12 +22,12 @@ type Collection = "active" | HistoryStatus;
 const HISTORY_PAGE = 100;
 
 /**
- * Active tasks in the current project lens waiting on a secret request,
- * as a sorted space-joined id string (a primitive, so unrelated store updates don't re-render).
+ * Active tasks waiting on a secret request, as a sorted space-joined id string
+ * (a primitive, so unrelated store updates don't re-render).
  */
-export function selectWaitingTaskIds(state: Pick<HelmState, "tasks" | "secretRequests" | "activeProjectId">): string {
+export function selectWaitingTaskIds(state: Pick<HelmState, "tasks" | "secretRequests">): string {
   if (!state.secretRequests.some((item) => item.status === "pending")) return "";
-  return state.tasks.filter((task) => matchesProject(task.projectId, state.activeProjectId) && isWaiting(taskWaiting(state, task)))
+  return state.tasks.filter((task) => isWaiting(taskWaiting(state, task)))
     .map((task) => task.id).sort().join(" ");
 }
 
@@ -39,6 +41,8 @@ function RunningBadge() {
  * run has finished. Completed / stopped T3 work is shown quietly in the chips instead.
  */
 function T3StatusBadge({ phase }: { phase?: T3WatchPhase }) {
+  const developerMode = useIsDeveloperMode();
+  if (!developerMode) return null;
   if (phase === "running") return <span data-task-t3="running" title="Running in T3 Code"
     className="flex shrink-0 items-center gap-1 text-2xs text-info"><span className="size-1.5 animate-pulse rounded-full bg-info" />T3 running</span>;
   if (phase === "waiting_input") return <span data-task-t3="waiting_input" title="T3 Code is waiting for input"
@@ -51,7 +55,6 @@ function T3StatusBadge({ phase }: { phase?: T3WatchPhase }) {
 /** Runs for every card on every store write (a reply streaming in any chat too), so it only does lookups. */
 function useTaskMeta(task: Task) {
   return useHelmStore(useShallow((state) => ({
-    allProjects: state.activeProjectId === null,
     role: state.roles.find((item) => item.id === task.ownerRoleId),
     running: runningTaskIds(state.runs).has(task.id),
     unread: unreadTaskIds(state.threads).has(task.id),
@@ -61,16 +64,17 @@ function useTaskMeta(task: Task) {
   })));
 }
 
-function TaskChips({ task, allProjects, t3Phase }: { task: Task; allProjects: boolean; t3Phase?: T3WatchPhase }) {
+function TaskChips({ task, t3Phase, developerMode }: { task: Task; t3Phase?: T3WatchPhase; developerMode: boolean }) {
   const pr = task.pr;
+  const showPr = developerMode && Boolean(pr);
   const chips = [
-    allProjects && task.projectId && <ProjectBadge key="project" projectId={task.projectId} />,
-    (t3Phase === "completed" || t3Phase === "cancelled" || t3Phase === "timed_out") &&
+    task.projectId && <ProjectBadge key="project" projectId={task.projectId} />,
+    developerMode && (t3Phase === "completed" || t3Phase === "cancelled" || t3Phase === "timed_out") &&
       <span key="t3" data-task-t3-chip={t3Phase} title={t3Phase === "completed" ? "Linked T3 Code thread is done" : t3Phase === "cancelled" ? "Linked T3 Code thread stopped" : "Helm stopped watching the T3 Code thread"}>
         <Pill tone="quiet"><Terminal size={10} />T3</Pill></span>,
-    pr && <PRPills key="pr" pr={pr} compact />,
+    showPr && pr && <PRPills key="pr" pr={pr} compact />,
     task.dueAt && <Pill key="sla" tone="warn"><Timer size={11} />SLA {new Date(task.dueAt).toLocaleDateString(undefined, { month: "short", day: "numeric" })}</Pill>,
-    ...(!pr ? task.labels.slice(0, 1).map((label) => <Pill key={label}>{label}</Pill>) : []),
+    ...(!showPr ? task.labels.slice(0, 1).map((label) => <Pill key={label}>{label}</Pill>) : []),
   ].filter(Boolean);
   return chips.length ? <>{chips}</> : null;
 }
@@ -83,62 +87,71 @@ interface TaskItemProps {
 }
 
 const TaskCard = memo(function TaskCard({ task, updated, onOpen }: TaskItemProps) {
-  const { allProjects, role, unread, running, waitingSecrets, t3Phase } = useTaskMeta(task);
+  const { role, unread, running, waitingSecrets, t3Phase } = useTaskMeta(task);
+  const developerMode = useIsDeveloperMode();
   const waiting: Waiting = { secrets: waitingSecrets };
   const blocked = isWaiting(waiting);
-  return <button type="button" onClick={() => onOpen(task.id)} data-task={task.id} data-waiting={blocked || undefined}
-    className={cx("group flex w-full flex-col gap-2 rounded-lg border p-3 text-left shadow-card transition-[border-color,background,transform] duration-100 hover:bg-raised active:scale-[0.995]",
+  return <div data-task={task.id} data-waiting={blocked || undefined} onClick={() => onOpen(task.id)}
+    className={cx("group relative flex w-full cursor-pointer flex-col rounded-lg border text-left shadow-card transition-[border-color,background,transform] duration-100 hover:bg-raised active:scale-[0.995]",
       blocked ? "border-warn/50 bg-surface hover:border-warn/70" : "border-line bg-surface hover:border-line-2")}>
-    <span className="flex items-center gap-2">
-      <span className="font-mono text-2xs text-fg-3 tnum">{task.key}</span>
-      {unread && <span className="size-1.5 rounded-full bg-info" aria-label="Unread reply" />}
-      <span className="ml-auto flex items-center gap-1.5">
-        {running && <RunningBadge />}
-        <T3StatusBadge phase={t3Phase} />
-        <PriorityIcon priority={task.priority} size={13} />
+    <TaskStatusMenu task={task} size={13} className="absolute top-2 left-2 z-10" />
+    <button type="button" data-task-open={task.id} onClick={(event) => { event.stopPropagation(); onOpen(task.id); }}
+      className="flex w-full flex-col gap-2 rounded-lg p-3 text-left focus-visible:ring-1 focus-visible:ring-line-2 focus-visible:outline-none">
+      <span className="flex items-center gap-2 pl-5">
+        <span className="font-mono text-2xs text-fg-3 tnum">{task.key}</span>
+        {unread && <span className="size-1.5 rounded-full bg-info" aria-label="Unread reply" />}
+        <span className="ml-auto flex items-center gap-1.5">
+          {running && <RunningBadge />}
+          <T3StatusBadge phase={t3Phase} />
+          <PriorityIcon priority={task.priority} size={13} />
+        </span>
       </span>
-    </span>
-    <span className="line-clamp-2 text-[13px] leading-[18px] font-medium text-fg">{task.title}</span>
-    {blocked && <span className="flex"><WaitingPill waiting={waiting} /></span>}
-    <span className="flex flex-wrap items-center gap-1 empty:hidden"><TaskChips task={task} allProjects={allProjects} t3Phase={t3Phase} /></span>
-    <span className="flex items-center gap-1.5 text-2xs text-fg-3">
-      {role ? <><RoleAvatar slug={role.slug} size="sm" /><span className="truncate">Helm</span></> : <span className="truncate">Unassigned</span>}
-      <span className="ml-auto shrink-0 tnum">{updated}</span>
-    </span>
-  </button>;
+      <span className="line-clamp-2 text-[13px] leading-[18px] font-medium text-fg">{task.title}</span>
+      {blocked && <span className="flex"><WaitingPill waiting={waiting} /></span>}
+      <span className="flex flex-wrap items-center gap-1 empty:hidden"><TaskChips task={task} t3Phase={t3Phase} developerMode={developerMode} /></span>
+      <span className="flex items-center gap-1.5 text-2xs text-fg-3">
+        {role ? <><RoleAvatar slug={role.slug} size="sm" /><span className="truncate">Helm</span></> : <span className="truncate">Unassigned</span>}
+        <span className="ml-auto shrink-0 tnum">{updated}</span>
+      </span>
+    </button>
+  </div>;
 });
 
 const TaskRow = memo(function TaskRow({ task, updated, onOpen }: TaskItemProps) {
-  const { allProjects, role, unread, running, waitingSecrets, t3Phase } = useTaskMeta(task);
+  const { role, unread, running, waitingSecrets, t3Phase } = useTaskMeta(task);
+  const developerMode = useIsDeveloperMode();
   const waiting: Waiting = { secrets: waitingSecrets };
   const blocked = isWaiting(waiting);
-  return <button type="button" onClick={() => onOpen(task.id)} data-task={task.id} data-waiting={blocked || undefined}
-    className={cx("group flex h-10 w-full items-center gap-3 border-b border-line px-5 text-left transition-colors hover:bg-hover",
+  return <div data-task={task.id} data-waiting={blocked || undefined} onClick={() => onOpen(task.id)}
+    className={cx("group flex h-10 w-full cursor-pointer items-center gap-2 border-b border-line px-5 text-left transition-colors hover:bg-hover",
       blocked && "bg-warn/5 shadow-[inset_2px_0_0_var(--c-warn)]")}>
     <PriorityIcon priority={task.priority} size={13} />
-    <span className="w-[62px] shrink-0 font-mono text-2xs text-fg-3 tnum">{task.key}</span>
-    <StatusIcon status={task.status} size={13} />
-    <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-fg">{task.title}</span>
-    {unread && <span className="size-1.5 shrink-0 rounded-full bg-info" aria-label="Unread reply" />}
-    {running && <RunningBadge />}
-    <T3StatusBadge phase={t3Phase} />
-    {/* Always visible — never folded into the lg-only chip cluster. */}
-    <WaitingPill waiting={waiting} />
-    <span className="hidden shrink-0 items-center gap-1 lg:flex"><TaskChips task={task} allProjects={allProjects} t3Phase={t3Phase} /></span>
-    {role && <span title="Helm"><RoleAvatar slug={role.slug} size="sm" /></span>}
-    <span className="w-14 shrink-0 text-right text-2xs text-fg-3 tnum">{updated}</span>
-  </button>;
+    <TaskStatusMenu task={task} size={13} />
+    <button type="button" data-task-open={task.id} onClick={(event) => { event.stopPropagation(); onOpen(task.id); }}
+      className="flex h-full min-w-0 flex-1 items-center gap-3 text-left focus-visible:outline-none">
+      <span className="w-[62px] shrink-0 font-mono text-2xs text-fg-3 tnum">{task.key}</span>
+      <span className="min-w-0 flex-1 truncate text-[13px] font-medium text-fg">{task.title}</span>
+      {unread && <span className="size-1.5 shrink-0 rounded-full bg-info" aria-label="Unread reply" />}
+      {running && <RunningBadge />}
+      <T3StatusBadge phase={t3Phase} />
+      {/* Always visible — never folded into the lg-only chip cluster. */}
+      <WaitingPill waiting={waiting} />
+      <span className="hidden shrink-0 items-center gap-1 lg:flex"><TaskChips task={task} t3Phase={t3Phase} developerMode={developerMode} /></span>
+      {role && <span title="Helm"><RoleAvatar slug={role.slug} size="sm" /></span>}
+      <span className="w-14 shrink-0 text-right text-2xs text-fg-3 tnum">{updated}</span>
+    </button>
+  </div>;
 });
 
 const QUICK_ADD_DRAFT = "board.quickAdd";
 
 export function BoardView({ addFocus }: { addFocus: number }) {
   const state = useHelmStore(useShallow((store) => ({
-    activeProjectId: store.activeProjectId, projects: store.projects, tasks: store.tasks, taskId: store.taskId, openTask: store.openTask, threads: store.threads, roles: store.roles,
+    tasks: store.tasks, taskId: store.taskId, openTask: store.openTask, threads: store.threads, roles: store.roles,
     counts: store.counts, history: store.history, loadHistory: store.loadHistory, getCounts: store.getCounts,
-    session: store.session, quickAdd: store.quickAdd, openProjectModal: store.openProjectModal,
+    session: store.session, quickAdd: store.quickAdd,
   })));
-  const { activeProjectId, projects, tasks, taskId, openTask, threads, roles, counts, history, loadHistory, getCounts, session, openProjectModal } = state;
+  const { tasks, taskId, openTask, threads, roles, counts, history, loadHistory, getCounts, session } = state;
   const [view, setView] = useState<"board" | "list">(() => {
     try { return localStorage.getItem("helm.board.view") === "list" ? "list" : "board"; } catch { return "board"; }
   });
@@ -146,10 +159,6 @@ export function BoardView({ addFocus }: { addFocus: number }) {
   // One limit per list, kept when switching between them so a saved scroll position still has its rows.
   const [limits, setLimits] = useState<Record<HistoryStatus, number>>({ shipped: HISTORY_PAGE, archived: HISTORY_PAGE });
   const [title, setTitle] = useDraft(QUICK_ADD_DRAFT);
-  // Quick Add files into the active project by default; the dropdown can retarget it (Global or another project).
-  const [quickProject, setQuickProject] = useState<ProjectId | null>(activeProjectId);
-  useEffect(() => { setQuickProject(activeProjectId); }, [activeProjectId]);
-  const activeProject = projectById(projects, activeProjectId ?? undefined);
   /** Quick add either dispatches to an agent right away or files the task in Backlog without waking anyone. */
   const [addMode, setAddMode] = useState<"dispatch" | "backlog">("dispatch");
   const [filter, setFilter] = useDraft("board.filter");
@@ -215,16 +224,16 @@ export function BoardView({ addFocus }: { addFocus: number }) {
     const onlyWaiting = waitingOnly && collection === "active";
     return statuses.map((status) => ({
       status,
-      tasks: visible.filter((task) => task.status === status && matchesProject(task.projectId, activeProjectId) && (!filter.trim() || taskSearch(task, filter))
+      tasks: visible.filter((task) => task.status === status && (!filter.trim() || taskSearch(task, filter))
         && (!onlyWaiting || waitingIds.has(task.id))).sort(sortTasks),
     }));
-  }, [collection, activeProjectId, history, tasks, filter, waitingOnly, waitingIds]);
+  }, [collection, history, tasks, filter, waitingOnly, waitingIds]);
   const ordered = groups.flatMap((group) => group.tasks);
-  const lensTotal = tasks.filter((task) => matchesProject(task.projectId, activeProjectId)).length;
+  const activeTotal = tasks.length;
   const attention = threads.filter((item) => item.kind === "task_thread" && item.taskId && item.unreadCount > 0)
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).flatMap((thread) => {
       const task = tasks.find((item) => item.id === thread.taskId);
-      return task && matchesProject(task.projectId, activeProjectId) ? [{ task, thread }] : [];
+      return task ? [{ task, thread }] : [];
     });
   const open = useCallback((id: Task["id"]) => { remember(); openTask(id); }, [remember, openTask]);
   const navigateDetail = (direction: number) => {
@@ -235,10 +244,8 @@ export function BoardView({ addFocus }: { addFocus: number }) {
   const list = view === "list" || collection !== "active";
   const waitingFilter = waitingOnly && collection === "active";
   const filtering = !!filter.trim() || waitingFilter;
-  const collectionTotal = collection === "active" ? lensTotal : (history[collection] ?? []).filter((task) => matchesProject(task.projectId, activeProjectId)).length;
+  const collectionTotal = collection === "active" ? activeTotal : (history[collection] ?? []).length;
   const noMatches = filtering && collectionTotal > 0 && ordered.length === 0;
-  const recentWork = activeProject ? threads.filter(t => t.handoff?.projectId === activeProject.id)
-    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).slice(0, 5) : [];
   const clearFilters = () => { setFilter(""); setWaitingOnly(false); };
   const loadingHistory = collection !== "active" && !history[collection];
 
@@ -252,13 +259,6 @@ export function BoardView({ addFocus }: { addFocus: number }) {
         {filter ? <button type="button" aria-label="Clear filter" onClick={() => setFilter("")} className="absolute top-1/2 right-1.5 -translate-y-1/2 text-fg-3 hover:text-fg"><X size={12} /></button>
           : <span className="pointer-events-none absolute top-1/2 right-1.5 -translate-y-1/2"><Kbd>/</Kbd></span>}
       </label>
-      <div role="group" aria-label="Project" className="flex items-center gap-1">
-        <ProjectPicker />
-        {activeProject && <button type="button" className="icon-btn size-7" title={`Edit ${activeProject.name}`} aria-label={`Edit project ${activeProject.name}`}
-          onClick={() => openProjectModal({ mode: "edit", id: activeProject.id })}><Pencil size={13} /></button>}
-        <button type="button" className="btn btn-ghost h-7 px-2 text-xs" title="New project" aria-label="New project"
-          onClick={() => openProjectModal({ mode: "create" })}><FolderPlus size={13} /> Project</button>
-      </div>
       <Segmented label="Layout" value={view} onChange={(next) => { remember(); setView(next); }} options={[
         { value: "board", label: <Columns3 size={13} />, title: "Board" },
         { value: "list", label: <Rows3 size={13} />, title: "List" },
@@ -267,20 +267,15 @@ export function BoardView({ addFocus }: { addFocus: number }) {
     </ViewHeader>
 
     <div className="flex shrink-0 flex-col gap-3 px-5 pt-4 pb-3">
-      {recentWork.length > 0 && <nav aria-label="Recent project work" className="flex items-center gap-2 overflow-x-auto">
-        <span className="shrink-0 text-xs text-fg-3">Recent work</span>
-        {recentWork.map(t => <button key={t.id} type="button" className="btn btn-ghost h-7 max-w-56 shrink-0 text-xs"
-          title={t.title} onClick={() => useHelmStore.getState().openThread(t.id)}><span className="truncate">{t.title}</span></button>)}
-      </nav>}
       <div className="flex items-center gap-3">
         <form ref={quickForm} className="group flex min-h-9 min-w-0 flex-1 items-start gap-2.5 rounded-lg border border-line bg-surface px-3 py-[5px] shadow-card transition-[border-color,box-shadow] focus-within:border-line-2 focus-within:shadow-[0_0_0_3px_var(--c-line)]"
           onSubmit={(event) => {
             event.preventDefault();
             const value = title.trim();
             if (!value) return;
-            const id = sendIdFor(QUICK_ADD_DRAFT, "task", [value, quickProject, addMode]);
+            const id = sendIdFor(QUICK_ADD_DRAFT, "task", [value, null, addMode]);
             void action.run(async () => {
-              await state.quickAdd(value, { projectId: quickProject, dispatch: addMode === "dispatch", id });
+              await state.quickAdd(value, { projectId: null, dispatch: addMode === "dispatch", id });
               clearSendId(QUICK_ADD_DRAFT, id);
               clearSentDraft(QUICK_ADD_DRAFT, title);
               switchCollection("active");
@@ -298,8 +293,6 @@ export function BoardView({ addFocus }: { addFocus: number }) {
           <span className={cx("hidden h-6 shrink-0 items-center gap-1.5 text-2xs text-fg-3 transition-opacity sm:flex", title.trim() ? "opacity-100" : "opacity-0 group-focus-within:opacity-100")}>
             <Kbd><CornerDownLeft size={10} /></Kbd> {addMode === "dispatch" ? `create & dispatch${!roles.length ? " (no agents yet)" : ""}` : "add to backlog"}
           </span>
-          {projects.length > 0 && <ProjectSelect label="New task project" value={quickProject} onChange={setQuickProject} disabled={action.busy}
-            className="h-6 max-w-[150px] shrink-0 border-transparent bg-transparent text-xs text-fg-3 hover:border-line hover:text-fg-2" />}
           <div className="flex h-6 shrink-0 items-center"><Segmented label="When created" size="sm" value={addMode} onChange={(mode) => { setAddMode(mode); quick.current?.focus(); }} options={[
             { value: "dispatch", label: "Dispatch", title: "Create in Working and wake the owner agent" },
             { value: "backlog", label: "Backlog", title: "File in Backlog without waking an agent" },
@@ -311,7 +304,7 @@ export function BoardView({ addFocus }: { addFocus: number }) {
           <span className={cx("size-1.5 rounded-full", waitingCount ? "bg-warn" : "bg-fg-3")} />Waiting<span className="tnum">· {waitingCount}</span>
         </button>}
         <Segmented label="Collection" value={collection} onChange={switchCollection} options={[
-          { value: "active", label: "Active", count: lensTotal },
+          { value: "active", label: "Active", count: activeTotal },
           { value: "shipped", label: "Shipped", count: counts.shipped },
           { value: "archived", label: "Archived", count: counts.archived },
         ]} />
@@ -340,8 +333,8 @@ export function BoardView({ addFocus }: { addFocus: number }) {
       {loadingHistory ? historyError
         ? <EmptyState icon={Archive} title={`Couldn’t load ${taskStatuses[collection].toLowerCase()} tasks`}>{historyError}</EmptyState>
         : <div className="grid h-40 place-items-center"><Spinner /></div>
-        : collection === "active" && lensTotal === 0 && !filter
-          ? <EmptyState icon={LayoutGrid} title={activeProject ? `No tasks in ${activeProject.name} yet` : "No tasks yet"}
+        : collection === "active" && activeTotal === 0 && !filter
+          ? <EmptyState icon={LayoutGrid} title="No tasks yet"
             action={<button className="btn btn-primary" onClick={() => quick.current?.focus()}><Plus size={13} /> Create a task</button>}>
             Describe a bug, feature, or ops issue above. Helm files it and dispatches it to the right agent right away.
           </EmptyState>
@@ -349,7 +342,7 @@ export function BoardView({ addFocus }: { addFocus: number }) {
             ? waitingFilter && waitingCount === 0 && !filter.trim()
               ? <EmptyState icon={LayoutGrid} title="No tasks waiting on you"
                 action={<button className="btn" onClick={() => setWaitingOnly(false)}>Show all tasks</button>}>
-                Every secret request in this lens has been handled.
+                Every secret request has been handled.
               </EmptyState>
               : <EmptyState icon={Search} title={filter.trim() ? `No tasks match “${filter.trim()}”` : "No tasks match these filters"}
                 action={<button className="btn" onClick={clearFilters}><X size={13} /> Clear filters</button>}>

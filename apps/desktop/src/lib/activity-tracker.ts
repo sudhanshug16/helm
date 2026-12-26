@@ -34,9 +34,8 @@ export interface ActivitySnapshot {
   taskId?: string;
   tasks: readonly Pick<Task, "id" | "key" | "title" | "projectId">[];
   projects: readonly Pick<Project, "id" | "name">[];
-  activeProjectId?: string | null;
   threadId?: string;
-  threads: readonly Pick<Thread, "id" | "title" | "kind" | "roleId" | "taskId">[];
+  threads: readonly Pick<Thread, "id" | "title" | "kind" | "roleId" | "taskId" | "projectId">[];
   roles: readonly Pick<AgentRole, "id" | "name" | "slug">[];
   settingsTab?: string;
   memoryEntity?: string;
@@ -65,12 +64,11 @@ const view = (v: ActivityView): ActivityView => compact(v);
 
 /** Where the owner is in Helm right now, or `undefined` for views not worth recording (blank tabs). */
 export function deriveActivityView(s: ActivitySnapshot): ActivityView | undefined {
-  const project = s.activeProjectId ? s.projects.find((p) => p.id === s.activeProjectId) : undefined;
   if (s.taskId && s.section === "board") {
     const task = s.tasks.find((t) => t.id === s.taskId || t.key === s.taskId);
     return view({
       kind: "task", section: s.section, title: task?.title ?? "Task", subtitle: task?.key, entityId: s.taskId,
-      projectId: task?.projectId ?? project?.id,
+      projectId: task?.projectId,
     });
   }
   switch (s.section) {
@@ -90,13 +88,21 @@ export function deriveActivityView(s: ActivitySnapshot): ActivityView | undefine
       return view({ kind: "browser_tab", section: "browser", title: tab.title || tab.url, tabId: tab.tabId, url: sanitizeActivityUrl(tab.url) });
     }
     case "board":
-      return view({ kind: "board", section: "board", title: "Board", subtitle: project?.name ?? "All projects", projectId: project?.id });
+      return view({ kind: "board", section: "board", title: "Board" });
     case "agents": {
       const thread = s.threadId ? s.threads.find((t) => t.id === s.threadId) : undefined;
       const role = s.roles.find((r) => r.id === DEFAULT_MAIN_AGENT_ID) ?? s.roles[0];
       if (s.threadId) {
-        const title = thread?.title?.trim() || (thread?.kind === "role_main" && role ? `${role.name} main chat` : "Chat");
-        return view({ kind: "thread", section: "agents", title, subtitle: role ? `@${role.slug}` : undefined, entityId: s.threadId });
+        const project = thread?.projectId ? s.projects.find((p) => p.id === thread.projectId) : undefined;
+        const title = thread?.title?.trim() || project?.name || (thread?.kind === "role_main" && role ? `${role.name} main chat` : "Chat");
+        return view({
+          kind: "thread",
+          section: "agents",
+          title,
+          subtitle: project ? `Project · ${project.name}` : role ? `@${role.slug}` : undefined,
+          entityId: s.threadId,
+          projectId: thread?.projectId,
+        });
       }
       if (!role) return view({ kind: "agent", section: "agents", title: "Agents" });
       return view({ kind: "agent", section: "agents", title: role.name, subtitle: `@${role.slug}`, entityId: role.id });

@@ -7,6 +7,7 @@ const { ensureLocalPod, forceRestartLocalPod, localPodStatus, LOCAL_POD_URL, rea
 type LocalPodRuntime = import("../lib/local-pod").LocalPodRuntime;
 type LocalPodStatus = import("../lib/local-pod").LocalPodStatus;
 const { useHelmStore } = await import("../store/useHelmStore");
+const { useDeveloperMode } = await import("../lib/dev-mode");
 const { emptyPodConfig } = await import("../lib/pod-config");
 const { DEFAULT_DAEMON } = await import("../lib/helm-client");
 const { ConnectPodScreen } = await import("../components/ConnectPodScreen");
@@ -307,39 +308,56 @@ describe("Settings: Local engine panel", () => {
     expect(renderToStaticMarkup(<SettingsLayout tab="pods" onSelect={noop} />)).not.toContain("Local engine (this computer)");
   });
 
-  test("renders Shell command (helm) CLI status and install button when supported", () => {
+  test("renders Shell command (helm) CLI status and install button in Developer Mode only", () => {
     const pod: LocalPodStatus = { bundled: true, running: true, managed: true, url: LOCAL_POD_URL };
-    const userOnly = renderToStaticMarkup(
-      <LocalEngineCard
-        pod={pod} starting={false} stopping={false} autoStart
-        onStart={noop} onStop={noop} onAutoStart={noop}
-        cli={{
-          supported: true, installed: true, inSystemPath: false,
-          installedPath: "/Users/me/.local/bin/helm",
-          linkedPaths: ["/Users/me/.local/bin/helm"],
-          detail: "Linked at /Users/me/.local/bin/helm.",
-        }}
-        onInstallCli={noop}
-      />,
-    );
-    expect(userOnly).toContain("Shell command (");
-    expect(userOnly).toContain("User PATH");
-    expect(userOnly).toContain("Install in /usr/local/bin");
+    const cliStatus = {
+      supported: true, installed: true, inSystemPath: false,
+      installedPath: "/Users/me/.local/bin/helm",
+      linkedPaths: ["/Users/me/.local/bin/helm"],
+      detail: "Linked at /Users/me/.local/bin/helm.",
+    };
+    try {
+      useDeveloperMode.getState().resetForTests();
+      const nonDev = renderToStaticMarkup(
+        <LocalEngineCard
+          pod={pod} starting={false} stopping={false} autoStart
+          onStart={noop} onStop={noop} onAutoStart={noop}
+          cli={cliStatus}
+          onInstallCli={noop}
+        />,
+      );
+      expect(nonDev).not.toContain("Shell command (");
 
-    const systemInstalled = renderToStaticMarkup(
-      <LocalEngineCard
-        pod={pod} starting={false} stopping={false} autoStart
-        onStart={noop} onStop={noop} onAutoStart={noop}
-        cli={{
-          supported: true, installed: true, inSystemPath: true,
-          installedPath: "/usr/local/bin/helm",
-          linkedPaths: ["/usr/local/bin/helm"],
-          detail: "Linked at /usr/local/bin/helm.",
-        }}
-        onInstallCli={noop}
-      />,
-    );
-    expect(systemInstalled).toContain("Installed");
-    expect(systemInstalled).not.toContain("Install in /usr/local/bin");
+      useDeveloperMode.getState().setDeveloperMode(true);
+      const userOnly = renderToStaticMarkup(
+        <LocalEngineCard
+          pod={pod} starting={false} stopping={false} autoStart
+          onStart={noop} onStop={noop} onAutoStart={noop}
+          cli={cliStatus}
+          onInstallCli={noop}
+        />,
+      );
+      expect(userOnly).toContain("Shell command (");
+      expect(userOnly).toContain("User PATH");
+      expect(userOnly).toContain("Install in /usr/local/bin");
+
+      const systemInstalled = renderToStaticMarkup(
+        <LocalEngineCard
+          pod={pod} starting={false} stopping={false} autoStart
+          onStart={noop} onStop={noop} onAutoStart={noop}
+          cli={{
+            supported: true, installed: true, inSystemPath: true,
+            installedPath: "/usr/local/bin/helm",
+            linkedPaths: ["/usr/local/bin/helm"],
+            detail: "Linked at /usr/local/bin/helm.",
+          }}
+          onInstallCli={noop}
+        />,
+      );
+      expect(systemInstalled).toContain("Installed");
+      expect(systemInstalled).not.toContain("Install in /usr/local/bin");
+    } finally {
+      useDeveloperMode.getState().resetForTests();
+    }
   });
 });

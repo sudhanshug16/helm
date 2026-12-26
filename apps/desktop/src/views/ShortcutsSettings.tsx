@@ -189,7 +189,7 @@ export function ShortcutsSettings() {
       </SettingsGroup>
 
       {activeProjects.length > 0 && (
-        <SettingsGroup title="Projects" description="Jump straight to a project's filtered Board.">
+        <SettingsGroup title="Projects" description="Jump straight to a project's context chat.">
           <div className="card flex flex-col overflow-hidden">
             {activeProjects.map((project) => {
               const target = navShortcutKeyForProject(project.id);
@@ -199,7 +199,7 @@ export function ShortcutsSettings() {
                   target={target}
                   icon={<FolderOpen size={14} style={{ color: project.color }} />}
                   label={project.name}
-                  subtitle="Board project filter"
+                  subtitle="Project chat"
                   value={navShortcuts[target]}
                   isMac={isMac}
                   onChange={(accel) => update(target, project.name, accel)}

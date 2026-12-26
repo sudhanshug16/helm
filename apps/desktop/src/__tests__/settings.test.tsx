@@ -15,6 +15,7 @@ if (!globalThis.localStorage) {
 }
 
 const { applyAutocorrectPreference, applyAutocorrectToElement, MANAGED_ATTR, saveAutocorrect, savedAutocorrect, useInputPrefs } = await import("../lib/input-prefs");
+const { useDeveloperMode } = await import("../lib/dev-mode");
 const { useHelmStore } = await import("../store/useHelmStore");
 const { SettingsLayout, SettingsView, SETTINGS_TABS } = await import("../views/SettingsView");
 
@@ -121,7 +122,10 @@ describe("settings navigation", () => {
 
 describe("SettingsView", () => {
   const initial = useHelmStore.getInitialState();
-  afterEach(() => { useHelmStore.setState(initial, true); });
+  afterEach(() => {
+    useDeveloperMode.getState().resetForTests();
+    useHelmStore.setState(initial, true);
+  });
 
   test("General shows the autocorrect toggle, off by default", () => {
     useInputPrefs.setState({ autocorrect: false });
@@ -143,7 +147,16 @@ describe("SettingsView", () => {
     expect(html).toMatch(/aria-current="page"[^>]*>.*?Habits/);
   });
 
-  test("renders every sub-page, one at a time", () => {
+  test("hides Harnesses & Runs tab when Developer Mode is off and falls back to General", () => {
+    const html = renderToStaticMarkup(<SettingsLayout tab="harnesses" onSelect={() => {}} />);
+    expect(html).not.toContain("Harnesses &amp; Runs");
+    expect(html).not.toContain("ACP harnesses");
+    expect(html).toContain("Appearance");
+    expect(html).toMatch(/aria-current="page"[^>]*>.*?General/);
+  });
+
+  test("renders every sub-page, one at a time (including Harnesses & Runs in Developer Mode)", () => {
+    useDeveloperMode.getState().setDeveloperMode(true);
     const pages: Record<string, string> = {
       general: "Appearance", habits: "added directly to every Helm agent&#x27;s context", memory: "Search what Helm remembers", shortcuts: "Workspace &amp; sites", quiet: "Let urgent requests break through", permissions: "OS and per-site browser permissions", dictation: "Voice Dictation (System-Wide)", browser: "Ad Blocker &amp; Chrome Extensions", pods: "Pods &amp; browser routing", hub: "Universal Webhook URL", integrations: "Routing rules", skills: "New skill", harnesses: "ACP harnesses", secrets: "Import history", updates: "Check now",
     };
@@ -156,7 +169,8 @@ describe("SettingsView", () => {
     }
   });
 
-  test("Harnesses & Runs shows Usage by model", () => {
+  test("Harnesses & Runs shows Usage by model in Developer Mode", () => {
+    useDeveloperMode.getState().setDeveloperMode(true);
     const now = new Date().toISOString();
     const runs = [
       {

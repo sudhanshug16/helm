@@ -5,6 +5,7 @@ import {
   type Thread, type ThreadId,
 } from "@helm/protocol";
 import { taskWaiting } from "../lib/attention";
+import { useDeveloperMode } from "../lib/dev-mode";
 import { clearAllDrafts } from "../lib/drafts";
 import { runningTaskIds, unreadTaskIds } from "../lib/task-badges";
 import { primaryT3Watch, t3PhaseByTask, t3WatchesForTask, t3WatchPhase } from "../lib/t3-watches";
@@ -125,6 +126,7 @@ describe("an open Board", () => {
     await dom.cleanup();
     clearAllDrafts();
     localStorage.clear();
+    useDeveloperMode.getState().resetForTests();
     useHelmStore.setState(initial, true);
     jest.useRealTimers();
     setSystemTime();
@@ -143,6 +145,7 @@ describe("an open Board", () => {
   };
 
   test("every badge follows its task as events arrive", async () => {
+    useDeveloperMode.getState().setDeveloperMode(true);
     const { state, event } = world(random(14), 6);
     useHelmStore.setState(state);
     const { container } = await dom.mount(<BoardView addFocus={0} />);

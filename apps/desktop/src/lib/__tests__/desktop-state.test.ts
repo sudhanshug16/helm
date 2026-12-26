@@ -1,12 +1,13 @@
 import { afterEach, expect, test } from "bun:test";
-import { newId, nowIso, parseRpcParams, PROTOCOL_VERSION, QuietTimeConfig, RpcMethods, RpcRequest, DaemonSystemMethods, slugifyProjectName, type ClientUpdateRegistration, type DaemonSystemMethod, type DaemonSystemOutput, type HelmStreamEvent, type LiveMessage, type ToolCall, type MeshUpdateStatus, type PeerSyncProgress, type Project, type ProjectId, type RpcMethod, type Task, type Thread, type ThreadMessage, type UpdateClientCommand, helmAgentTemplate, DEFAULT_MAIN_AGENT_ID, type AgentRole } from "@helm/protocol";
+import { newId, nowIso, parseRpcParams, projectThreadId, PROTOCOL_VERSION, QuietTimeConfig, RpcMethods, RpcRequest, DaemonSystemMethods, slugifyProjectName, type ClientUpdateRegistration, type DaemonSystemMethod, type DaemonSystemOutput, type HelmStreamEvent, type LiveMessage, type ToolCall, type MeshUpdateStatus, type PeerSyncProgress, type Project, type ProjectId, type RpcMethod, type Task, type Thread, type ThreadLink, type ThreadMessage, type UpdateClientCommand, helmAgentTemplate, DEFAULT_MAIN_AGENT_ID, type AgentRole } from "@helm/protocol";
 import type { ServerWebSocket } from "bun";
 import "../../__tests__/helpers/local-storage";
 import { waitFor } from "../../__tests__/helpers/wait";
-import { applyEvent, readActiveProject, useHelmStore, validActiveProject } from "../../store/useHelmStore";
+import { useDeveloperMode } from "../dev-mode";
+import { applyEvent, useHelmStore } from "../../store/useHelmStore";
 import { emptyPodConfig } from "../pod-config";
 import {
-  activeProjects, activeSyncs, matchesProject,
+  activeProjects, activeSyncs,
   syncedText, syncPillText, syncStatsText, taskSearch,
 } from "../presentation";
 
@@ -17,6 +18,7 @@ function mockPod({ token, seedDefaults = false }: { token?: string; seedDefaults
   const tasks: Task[] = [];
   const projects: Project[] = [];
   const threads: Thread[] = [];
+  const threadLinks: ThreadLink[] = [];
   const messages: ThreadMessage[] = [];
   const calls: string[] = [];
   let online = true;
@@ -46,7 +48,58 @@ function mockPod({ token, seedDefaults = false }: { token?: string; seedDefaults
       if (archived) project.archivedAt = nowIso(); else delete project.archivedAt;
       return { project };
     },
+    "projects.thread": ({ projectId }: { projectId: ProjectId }) => {
+      const project = projects.find((p) => p.id === projectId)!;
+      const id = projectThreadId(projectId);
+      let thread = threads.find((t) => t.id === id);
+      if (!thread) {
+        const now = nowIso();
+        thread = {
+          id, roleId: roles[0]?.id ?? DEFAULT_MAIN_AGENT_ID, kind: "side_chat", projectId,
+          title: project.name, status: "active", autoArchiveOnTaskLand: false, unreadCount: 0, createdAt: now, updatedAt: now,
+        };
+        threads.push(thread);
+      } else if (thread.status === "archived") {
+        thread.status = "active";
+      }
+      return { thread };
+    },
     "threads.list": () => page(threads),
+    "threads.links.list": () => ({ items: threadLinks.filter((item) => !item.removedAt) }),
+    "threads.links.attach": (input: { threadId: Thread["id"]; kind: string; externalId: string; title?: string; url?: string; status?: string; watchEnabled?: boolean }) => {
+      const now = nowIso();
+      const existing = threadLinks.find((item) => item.threadId === input.threadId && item.kind === input.kind && item.externalId === input.externalId);
+      if (existing) {
+        existing.title = input.title ?? existing.title;
+        existing.url = input.url ?? existing.url;
+        existing.status = input.status ?? existing.status;
+        existing.watchEnabled = input.watchEnabled ?? existing.watchEnabled;
+        delete existing.removedAt;
+        existing.updatedAt = now;
+        return { link: existing, created: false };
+      }
+      const link: ThreadLink = {
+        id: newId("threadLink"), threadId: input.threadId, kind: input.kind, externalId: input.externalId,
+        title: input.title ?? "", url: input.url, status: input.status, meta: {},
+        watchEnabled: input.watchEnabled ?? true, createdBy: "owner", createdAt: now, updatedAt: now,
+      };
+      threadLinks.push(link);
+      return { link, created: true };
+    },
+    "threads.links.update": (input: { id: ThreadLink["id"]; title?: string; status?: string | null; watchEnabled?: boolean }) => {
+      const link = threadLinks.find((item) => item.id === input.id)!;
+      if (input.title !== undefined) link.title = input.title;
+      if (input.status !== undefined) link.status = input.status ?? undefined;
+      if (input.watchEnabled !== undefined) link.watchEnabled = input.watchEnabled;
+      link.updatedAt = nowIso();
+      return { link };
+    },
+    "threads.links.remove": ({ id }: { id: ThreadLink["id"] }) => {
+      const link = threadLinks.find((item) => item.id === id)!;
+      link.removedAt = nowIso();
+      link.updatedAt = link.removedAt;
+      return { ok: true, link };
+    },
     "runs.list": () => page([]),
     "mesh.pods.list": () => ({ pods: [] }),
     "quietTime.get": () => ({ config: QuietTimeConfig.parse({}) }),
@@ -731,88 +784,96 @@ const at = "2026-12-08T10:00:00.000Z";
 const projectOf = (name: string, extra: Partial<Project> = {}): Project => ({
   id: newId("project"), slug: slugifyProjectName(name), name, description: "", color: "#7c8cff", createdAt: at, updatedAt: at, ...extra,
 });
-const taskOf = (title: string, projectId?: ProjectId): Task => ({
-  id: newId("task"), key: "T-1", title, description: "", status: "working", domain: "engineering", priority: "normal",
-  assigneeRoleIds: [], labels: [], createdBy: "owner", createdAt: at, updatedAt: at, ...(projectId && { projectId }),
-});
 
-test("project filters: All shows everything, a project shows its items (decisions via their task too)", () => {
+test("activeProjects excludes archived projects and sorts alphabetically", () => {
   const core = projectOf("Core");
   const support = projectOf("Support");
-  const inCore = taskOf("core work", core.id);
-  const global = taskOf("global work");
-  expect([inCore, global].filter((task) => matchesProject(task.projectId, null))).toHaveLength(2);
-  expect([inCore, global].filter((task) => matchesProject(task.projectId, core.id))).toEqual([inCore]);
   expect(activeProjects([support, projectOf("Archived", { archivedAt: at }), core]).map((p) => p.name)).toEqual(["Core", "Support"]);
 });
 
-test("project stream events upsert projects and archiving the active project falls back to All", () => {
+test("project and thread-link stream events upsert and remove cleanly", () => {
   const core = projectOf("Core");
-  const state = { ...useHelmStore.getState(), projects: [], activeProjectId: core.id };
+  const state = { ...useHelmStore.getState(), projects: [], threadLinks: [] };
   const created = applyEvent(state, { type: "project.created", project: core });
   expect(created.projects).toEqual([core]);
-  expect(created.activeProjectId).toBeUndefined();
   const renamed = applyEvent({ ...state, projects: [core] }, { type: "project.updated", project: { ...core, name: "Core Platform" } });
   expect(renamed.projects?.[0]?.name).toBe("Core Platform");
   const archived = applyEvent({ ...state, projects: [core] }, { type: "project.archived", project: { ...core, archivedAt: at } });
-  expect(archived.activeProjectId).toBeNull();
-  expect(validActiveProject([core], core.id)).toBe(core.id);
-  expect(validActiveProject([{ ...core, archivedAt: at }], core.id)).toBeNull();
-  expect(validActiveProject([], core.id)).toBeNull();
+  expect(archived.projects?.[0]?.archivedAt).toBe(at);
+
+  const link: ThreadLink = {
+    id: newId("threadLink"), threadId: newId("thread"), kind: "github_pr", externalId: "helm/helm#12",
+    url: "https://github.com/helm/helm/pull/12", title: "PR #12", status: "open", meta: {},
+    watchEnabled: true, createdBy: "owner", createdAt: at, updatedAt: at,
+  };
+  const added = applyEvent(state, { type: "thread.link.updated", link });
+  expect(added.threadLinks).toEqual([link]);
+  const updated = applyEvent({ ...state, threadLinks: [link] }, { type: "thread.link.updated", link: { ...link, status: "merged", watchEnabled: false } });
+  expect(updated.threadLinks?.[0]?.status).toBe("merged");
+  const removed = applyEvent({ ...state, threadLinks: [link] }, { type: "thread.link.removed", linkId: link.id, threadId: link.threadId });
+  expect(removed.threadLinks).toEqual([]);
 });
 
-test("projects hydrate on connect; creating, switching (persisted) and Quick Add pre-fill the active project", async () => {
+test("projects hydrate on connect; openProjectChat opens canonical context chat, quickAdd defaults to Global, and thread links CRUD updates store", async () => {
   const pod = mockPod({ seedDefaults: true });
   const growth = projectOf("Growth");
   pod.projects.push(growth, projectOf("Old", { archivedAt: at }));
   try {
-    localStorage.removeItem("helm.projectId");
-    useHelmStore.setState({ activeProjectId: null });
     useHelmStore.getState().connect(pod.origin);
     const live = await waitFor(() => useHelmStore.getState().mode === "live" && useHelmStore.getState(), "live");
     expect(live.projects.map((p) => p.name).sort()).toEqual(["Growth", "Old"]);
-    expect(live.activeProjectId).toBeNull();
+    expect(live.threadLinks).toEqual([]);
 
-    // Global by default.
+    // Quick Add defaults to Global; explicit projectId still attaches a project.
     const global = await live.quickAdd("Global task");
     expect(global.projectId).toBeUndefined();
+    const scoped = await useHelmStore.getState().quickAdd("Growth task", { projectId: growth.id });
+    expect(scoped.projectId).toBe(growth.id);
 
+    // openProjectChat ensures and opens the deterministic canonical project thread.
     const core = await useHelmStore.getState().createProject({ name: "Core" });
-    expect(useHelmStore.getState().projects.some((p) => p.id === core.id)).toBe(true);
-    useHelmStore.getState().setActiveProject(core.id);
-    expect(useHelmStore.getState().activeProjectId).toBe(core.id);
-    expect(readActiveProject()).toBe(core.id);
+    const projThread = await useHelmStore.getState().openProjectChat(core.id);
+    expect(projThread?.id).toBe(projectThreadId(core.id));
+    expect(projThread?.projectId).toBe(core.id);
+    expect(useHelmStore.getState()).toMatchObject({ section: "agents", threadId: projThread?.id });
+    expect(useHelmStore.getState().openChatTabs).toContain(projThread!.id);
 
-    const scoped = await useHelmStore.getState().quickAdd("Core task");
-    expect(scoped.projectId).toBe(core.id);
-    const retargeted = await useHelmStore.getState().quickAdd("Growth task", { projectId: growth.id });
-    expect(retargeted.projectId).toBe(growth.id);
-    const forcedGlobal = await useHelmStore.getState().quickAdd("Back to global", { projectId: null });
-    expect(forcedGlobal.projectId).toBeUndefined();
-    const visible = useHelmStore.getState().tasks.filter((task) => matchesProject(task.projectId, useHelmStore.getState().activeProjectId));
-    expect(visible.map((task) => task.title)).toEqual(["Core task"]);
+    // Second openProjectChat reuses the cached canonical thread without another RPC.
+    const callsBefore = pod.calls.filter((m) => m === "projects.thread").length;
+    const reused = await useHelmStore.getState().openProjectChat(core.id);
+    expect(reused?.id).toBe(projThread?.id);
+    expect(pod.calls.filter((m) => m === "projects.thread").length).toBe(callsBefore);
 
-    // Archiving the active project returns every view to All projects.
-    await useHelmStore.getState().archiveProject(core.id);
-    expect(useHelmStore.getState().activeProjectId).toBeNull();
-    expect(readActiveProject()).toBeNull();
-    useHelmStore.getState().setActiveProject(null);
+    // Thread links attach / update / detach update store state immediately.
+    const { link } = await useHelmStore.getState().attachThreadLink({
+      threadId: projThread!.id, kind: "url", externalId: "https://example.com/spec", title: "Spec doc", url: "https://example.com/spec",
+    });
+    expect(useHelmStore.getState().threadLinks).toEqual([link]);
+    const updatedLink = await useHelmStore.getState().updateThreadLink({ id: link.id, watchEnabled: false, title: "Updated spec" });
+    expect(updatedLink.title).toBe("Updated spec");
+    expect(useHelmStore.getState().threadLinks[0]?.watchEnabled).toBe(false);
+    await useHelmStore.getState().detachThreadLink(link.id);
+    expect(useHelmStore.getState().threadLinks).toEqual([]);
   } finally {
+    useDeveloperMode.getState().resetForTests();
     pod.stop();
   }
 });
 
-test("a persisted project that the pod does not know resets to All projects on hydrate", async () => {
-  const pod = mockPod();
+test("snapshot syncs useDeveloperMode.detectedT3 from mcpServers", async () => {
+  const pod = mockPod({ seedDefaults: true });
+  pod.systemHandlers["mcp.servers.list"] = () => ({
+    servers: [{ id: "t3code_local", name: "T3 Code", transport: "stdio", command: "t3code", args: [], enabled: true }],
+  });
   try {
-    const ghost = newId("project");
-    useHelmStore.getState().setActiveProject(ghost);
-    expect(readActiveProject()).toBe(ghost);
+    useDeveloperMode.getState().resetForTests();
+    expect(useDeveloperMode.getState().developerMode).toBe(false);
     useHelmStore.getState().connect(pod.origin);
-    const live = await waitFor(() => useHelmStore.getState().mode === "live" && useHelmStore.getState(), "live");
-    expect(live.activeProjectId).toBeNull();
+    await waitFor(() => useHelmStore.getState().mode === "live", "live with t3 mcp");
+    expect(useDeveloperMode.getState().detectedT3).toBe(true);
+    expect(useDeveloperMode.getState().developerMode).toBe(true);
   } finally {
-    useHelmStore.getState().setActiveProject(null);
+    useDeveloperMode.getState().resetForTests();
     pod.stop();
   }
 });

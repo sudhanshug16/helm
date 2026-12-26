@@ -1,9 +1,10 @@
 import { forwardRef, useCallback, useEffect, useLayoutEffect, useRef, useState, type DragEvent, type ReactNode } from "react";
 import { Archive, Check, FolderOpen, GitBranch, Keyboard, ListTodo, MessageSquare, AppWindow, Bell, BellOff, Blocks, Bot, ExternalLink, Globe, LayoutGrid, PanelLeftClose, Pencil, PictureInPicture2, Pin, Plus, RotateCcw, RotateCw, Volume2, VolumeX, X } from "lucide-react";
-import { isTerminalRunStatus, type PodBrowserTab, type Thread, type WebApp } from "@helm/protocol";
+import { isTerminalRunStatus, ProjectId, projectThreadId, type PodBrowserTab, type Project, type Thread, type WebApp } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { helmWaiting, isWaiting, threadWaiting, waitingLabel } from "../lib/attention";
 import { chatLabel, earliestOwnerMessage, sidebarRecentChats } from "../lib/chat-list";
+import { useIsDeveloperMode } from "../lib/dev-mode";
 import { resolveOpenChatTabs, selectSidebarBrowserTabs } from "../lib/open-chat-tabs";
 import { currentTab, focusAddressBar, sortTabs, urlHost } from "../lib/browser";
 import { desktopPlatform } from "../lib/desktop-bridge";
@@ -18,6 +19,7 @@ import { formatBadgeCount, isAwayFromHome } from "../lib/web-app-routing";
 import { popoutKeyForApp, popoutKeyForSection, type PopoutKey } from "../lib/popout";
 import { canPopOut, errorText, markThreadRead, shownElsewhere, useHelmStore } from "../store/useHelmStore";
 import { useBrowserTabMenu } from "./BrowserTabMenu";
+import { mattersForProject } from "./ProjectContextPanel";
 import { WebAppIcon } from "./WebAppIcon";
 import { cx, Spinner } from "./ui";
 
@@ -629,6 +631,8 @@ export function SidebarChatRow({ thread, title, active, live, waiting, t3Live = 
   modHeld?: boolean;
   onOpen: () => void; onMarkRead: () => void; onArchive: () => void;
 }) {
+  const developerMode = useIsDeveloperMode();
+  const showT3Live = developerMode && t3Live;
   const Icon = thread.parentThreadId ? GitBranch : thread.kind === "task_thread" ? ListTodo : MessageSquare;
   const unread = thread.unreadCount > 0;
   const badged = badgeIndex !== undefined;
@@ -642,8 +646,8 @@ export function SidebarChatRow({ thread, title, active, live, waiting, t3Live = 
       {live ? <Spinner size={12} className="shrink-0" /> : <Icon size={12} strokeWidth={1.75} className={cx("shrink-0", active ? "text-info" : "text-fg-3")} />}
       <span className="min-w-0 flex-1 truncate">{title}</span>
       {badged ? <ScopeBadge index={badgeIndex} />
-        : (waiting || unread || t3Live) && <span className="flex shrink-0 items-center gap-1 transition-opacity group-hover/sub:opacity-0 group-focus-within/sub:opacity-0">
-          {t3Live && <span data-sidebar-t3="running" title="Running in T3 Code" aria-label="Running in T3 Code"
+        : (waiting || unread || showT3Live) && <span className="flex shrink-0 items-center gap-1 transition-opacity group-hover/sub:opacity-0 group-focus-within/sub:opacity-0">
+          {showT3Live && <span data-sidebar-t3="running" title="Running in T3 Code" aria-label="Running in T3 Code"
             className="rounded-[4px] bg-info-soft px-1 text-2xs leading-[14px] font-medium text-info">T3</span>}
           {waiting && <span className="size-1.5 rounded-full bg-warn" role="img" aria-label={waiting} title={waiting} />}
           {unread && <span className="size-1.5 rounded-full bg-info" role="img" aria-label="Unread" />}
@@ -657,20 +661,21 @@ export function SidebarChatRow({ thread, title, active, live, waiting, t3Live = 
   </div>;
 }
 
-/** Chat and a light project lens on the existing board. */
+/** Chat and Project Context Chats. */
 export function AgentsNav(_props: { onCreate?: () => void } = {}) {
-  const { primaryCount, modHeld, scopeDisplay, section, threadId, chatDraft, openChatTabs, navShortcuts, threads, runs, messages, projects, tasks, activeProjectId,
-    openChat, openThread, startNewChat, openChatList, bulkUpdateThreads, notify, navigate, setActiveProject, openProjectModal, secretRequests, hasNative, t3Watches } = useHelmStore(useShallow((s) => ({
+  const { primaryCount, modHeld, scopeDisplay, section, threadId, chatDraft, openChatTabs, navShortcuts, threads, runs, messages, projects, tasks, matters,
+    openChat, openThread, openProjectChat, startNewChat, openChatList, bulkUpdateThreads, notify, openProjectModal, archiveProject, secretRequests, hasNative, t3Watches } = useHelmStore(useShallow((s) => ({
     primaryCount: resolveSidebarItems(s.webApps, s.sidebarOrder).length,
     modHeld: s.navModHeld, scopeDisplay: navScopeDisplay(s), section: s.section, threadId: s.threadId, chatDraft: s.chatDraft,
     openChatTabs: s.openChatTabs, navShortcuts: s.navShortcuts,
-    threads: s.threads, runs: s.runs, messages: s.messages, projects: s.projects, tasks: s.tasks, activeProjectId: s.activeProjectId,
-    openChat: s.openChat, openThread: s.openThread, startNewChat: s.startNewChat, openChatList: s.openChatList, bulkUpdateThreads: s.bulkUpdateThreads, notify: s.notify,
-    navigate: s.navigate, setActiveProject: s.setActiveProject, openProjectModal: s.openProjectModal,
+    threads: s.threads, runs: s.runs, messages: s.messages, projects: s.projects, tasks: s.tasks, matters: s.matters,
+    openChat: s.openChat, openThread: s.openThread, openProjectChat: s.openProjectChat, startNewChat: s.startNewChat, openChatList: s.openChatList,
+    bulkUpdateThreads: s.bulkUpdateThreads, notify: s.notify, openProjectModal: s.openProjectModal, archiveProject: s.archiveProject,
     secretRequests: s.secretRequests, hasNative: canPopOut(s), t3Watches: s.t3Watches,
   })));
+  const developerMode = useIsDeveloperMode();
   const [chatMenu, setChatMenu] = useState<MenuAnchor>();
-  const [projectMenu, setProjectMenu] = useState<{ project: { id: string; name: string }; anchor: MenuAnchor }>();
+  const [projectMenu, setProjectMenu] = useState<{ project: Project; anchor: MenuAnchor }>();
   const chatMenuRef = useRef<HTMLDivElement>(null);
   const projectMenuRef = useRef<HTMLDivElement>(null);
   const closeChatMenu = useCallback(() => setChatMenu(undefined), []);
@@ -684,12 +689,14 @@ export function AgentsNav(_props: { onCreate?: () => void } = {}) {
   const recent = sidebarRecentChats(threads);
   const count = recent.totalUnread;
   const live = new Set(runs.filter((run) => !isTerminalRunStatus(run.status)).map((run) => run.threadId));
-  const t3Live = liveT3ThreadIds({ t3Watches });
-  const t3Waiting = waitingT3ThreadIds({ t3Watches });
+  const t3Live = developerMode ? liveT3ThreadIds({ t3Watches }) : new Set<string>();
+  const t3Waiting = developerMode ? waitingT3ThreadIds({ t3Watches }) : new Set<string>();
   const fail = (error: unknown) => notify(errorText(error));
-  // Like the Browser group: an open nested chat carries the highlight; otherwise (main thread / draft) the `Chat` row does.
+  const currentThread = threadId ? threads.find((thread) => thread.id === threadId) : undefined;
+  const projectChatActive = section === "agents" && !chatDraft && Boolean(currentThread?.projectId && projects.some((p) => !p.archivedAt && p.id === currentThread.projectId));
+  // Like the Browser group: an open nested chat or project chat carries the highlight; otherwise (main thread / draft) the `Chat` row does.
   const chatOpen = section === "agents" && !chatDraft && recent.items.some((thread) => thread.id === threadId);
-  const headerActive = section === "agents" && !chatOpen;
+  const headerActive = section === "agents" && !chatOpen && !projectChatActive;
   // ⌘1–9 locked onto Chat follows the exact horizontal `ChatTabBar` tab order (open working tabs left-to-right).
   const openChatIds = resolveOpenChatTabs(openChatTabs, threads, threadId, chatDraft);
   const mainThread = threads.find((thread) => thread.kind === "role_main" && !thread.handoff);
@@ -762,20 +769,48 @@ export function AgentsNav(_props: { onCreate?: () => void } = {}) {
     <div className="mt-3"><SectionHeader title="Projects" addLabel="New project" onAdd={() => openProjectModal({ mode: "create" })} /></div>
     {projects.filter(p => !p.archivedAt).map(p => {
       const projectShortcut = formatNavShortcut(navShortcuts[navShortcutKeyForProject(p.id)], isMacPlatform());
+      const parsedId = ProjectId.safeParse(p.id);
+      const canonicalId = parsedId.success ? projectThreadId(parsedId.data) : undefined;
+      const projectThread = threads.find((t) =>
+        t.status === "active" && !t.handoff
+        && ((canonicalId && t.id === canonicalId) || (t.projectId === p.id && !t.parentThreadId)));
+      const active = section === "agents" && !chatDraft && (currentThread?.projectId === p.id || (Boolean(canonicalId) && currentThread?.id === canonicalId));
+      const projectRunning = Boolean(projectThread && live.has(projectThread.id));
+      const projectUnread = Boolean(projectThread && projectThread.unreadCount > 0);
+      const memoryCount = mattersForProject(matters, p.id).length;
       return <div key={p.id} className="relative"
         onContextMenu={(event) => { event.preventDefault(); setProjectMenu({ project: p, anchor: anchorOf(event.currentTarget) }); }}>
         <button type="button"
+          data-sidebar-project={p.id}
+          aria-current={active ? "page" : undefined}
           title={`${p.name}${projectShortcut ? `  ${projectShortcut}` : ""}\nRight-click for options`}
-          className={cx(row, section === "board" && activeProjectId === p.id ? "bg-active text-fg" : "text-fg-2 hover:bg-hover hover:text-fg")}
-          onClick={() => { setActiveProject(p.id); navigate("board"); }}>
+          className={cx(row, active ? "bg-active text-fg" : "text-fg-2 hover:bg-hover hover:text-fg")}
+          onClick={() => void openProjectChat(p.id).catch(fail)}>
           <FolderOpen size={15} strokeWidth={1.75} className="shrink-0" style={{ color: p.color }} />
           <span className="min-w-0 flex-1 truncate">{p.name}</span>
-          <span className="tnum shrink-0 text-2xs text-fg-3">{tasks.filter(t => t.projectId === p.id).length || ""}</span>
+          {projectRunning ? <Spinner size={11} className="shrink-0" />
+            : projectUnread ? <span className="size-1.5 shrink-0 rounded-full bg-info" role="img" aria-label="Unread" />
+            : memoryCount > 0 ? <span className="tnum shrink-0 text-2xs text-fg-3" title={`${memoryCount} ${memoryCount === 1 ? "memory" : "memories"}`}>{memoryCount}</span>
+            : null}
         </button>
       </div>;
     })}
     {projectMenu && <SidebarMenu ref={projectMenuRef} anchor={projectMenu.anchor} label={`${projectMenu.project.name} options`}>
+      <button type="button" role="menuitem" className={menuItem} onClick={() => {
+        const id = projectMenu.project.id;
+        closeProjectMenu();
+        openProjectModal({ mode: "edit", id });
+      }}>
+        <Pencil size={12} /> Edit project
+      </button>
       <ShortcutMenuItem target={navShortcutKeyForProject(projectMenu.project.id)} label={projectMenu.project.name} onPicked={closeProjectMenu} />
+      <button type="button" role="menuitem" className={menuItem} onClick={() => {
+        const target = projectMenu.project;
+        closeProjectMenu();
+        void archiveProject(target.id, true).then(() => notify(`${target.name} archived`), fail);
+      }}>
+        <Archive size={12} /> Archive project
+      </button>
     </SidebarMenu>}
   </nav>;
 }
