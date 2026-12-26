@@ -24,6 +24,7 @@ export const IPC = {
   browserNavigate: "helm:browser:navigate",
   browserBounds: "helm:browser:bounds",
   browserFocusTab: "helm:browser:focus-tab",
+  browserFocusShell: "helm:browser:focus-shell",
   browserDevTools: "helm:browser:devtools",
   browserSetApps: "helm:browser:set-apps",
   browserPopOut: "helm:browser:pop-out",

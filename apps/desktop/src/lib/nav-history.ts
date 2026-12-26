@@ -226,8 +226,8 @@ const SECTION_LABELS: Record<NavSection, string> = {
 };
 
 const SETTINGS_LABELS: Record<string, string> = {
-  general: "General", quiet: "Quiet Time", habits: "Habits", permissions: "Permissions", dictation: "Dictation", browser: "Browser", pods: "Pods & Mesh",
-  hub: "Helm Hub", integrations: "Integrations", harnesses: "Harnesses", secrets: "Secrets", updates: "Updates",
+  general: "General", quiet: "Quiet Time", habits: "Habits", memory: "Memory", shortcuts: "Shortcuts", permissions: "Permissions", dictation: "Dictation", browser: "Browser", pods: "Pods & Mesh",
+  hub: "Helm Hub", integrations: "Integrations", skills: "Skills", harnesses: "Harnesses", secrets: "Secrets", updates: "Updates",
 };
 
 /** Human name of a location for the sidebar's ‹ › tooltips (`Slack`, `Board`, `Settings → Updates`…). */

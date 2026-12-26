@@ -41,6 +41,7 @@ import {
 import { isUnclearFailure, postMessage } from "../lib/post-message";
 import { draftTaskFromPrompt } from "../lib/presentation";
 import { readSidebarOrder, writeSidebarOrder, type SidebarItemKey } from "../lib/sidebar-order";
+import { useSidebarPrefs } from "../lib/sidebar-prefs";
 import { NavScopeLockScheduler, type NavScope } from "../lib/nav-scope";
 import {
   assignNavShortcut, navShortcutKeyForApp, readNavShortcuts, writeNavShortcuts, type NavShortcutMap, type NavShortcutTargetKey,
@@ -75,7 +76,7 @@ export type Section = "browser" | "app" | "board" | "apps" | "agents" | "clips" 
  */
 export type AppsMode = "apps" | "scripted" | "automations";
 /** Settings sub-pages (left rail of the Settings view). */
-export type SettingsTab = "general" | "shortcuts" | "quiet" | "habits" | "permissions" | "dictation" | "browser" | "pods" | "hub" | "integrations" | "skills" | "harnesses" | "secrets" | "updates";
+export type SettingsTab = "general" | "habits" | "memory" | "shortcuts" | "quiet" | "permissions" | "dictation" | "browser" | "pods" | "hub" | "integrations" | "skills" | "harnesses" | "secrets" | "updates";
 export type ConnectionMode = "idle" | "connecting" | "offline" | "live";
 /**
  * A specific item another surface (⌘P) asked a section view to show: the Apps section selects the automation,
@@ -530,6 +531,16 @@ interface HelmStore extends Snapshot {
   /** ⌘ (macOS) / Ctrl (elsewhere) is held right now, in the shell or a focused native tab. In-memory only, never persisted. */
   navModHeld: boolean;
   setNavModHeld(held: boolean): void;
+  /** Temporary in-flow sidebar expansion while collapsed (e.g. after ⌘⌘). In-memory only. */
+  sidebarPeekOpen: boolean;
+  /** Keyboard focus is currently inside the sidebar (⌘⌘ navigation mode). In-memory only. */
+  sidebarFocused: boolean;
+  /** Enter sidebar keyboard focus (and peek-expand the sidebar when collapsed), stepping ⌘1–9 up to global Workspace items. */
+  openSidebarFocus(): void;
+  /** Exit sidebar keyboard focus & peek, optionally restoring tab scope and refocusing an on-screen native tab. */
+  closeSidebarFocus(opts?: { restoreScope?: boolean; refocusTab?: boolean }): void;
+  /** Pin a peek-open sidebar permanently open (`sidebarCollapsed = false`, `sidebarPeekOpen = false`). */
+  pinSidebarOpen(): void;
   /** Web App shown when `section === "app"`. */
   activeAppId?: string;
   /** Active tab id per Web App (for vertical sub-tabs under an app; defaults to the app's first/main tab). */
@@ -1057,6 +1068,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     }
     if (target.section === "settings-browser") get().openSettings("browser");
     else if (target.section === "settings-permissions") get().openSettings("permissions");
+    else if (target.section === "memory") get().openSettings("memory");
     else if (target.section === "browser") get().openBrowser(target.tabId);
     else if (target.section === "settings") get().openSettings();
     else if (target.section === "apps") get().openApps();
@@ -1249,6 +1261,9 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       case "settings":
         state.openSettings(target.settingsTab as SettingsTab | undefined);
         return;
+      case "memory":
+        state.openSettings("memory");
+        return;
       case "apps":
         state.openApps();
         return;
@@ -1318,6 +1333,8 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     navScope: "item",
     navScopeLockPending: false,
     navModHeld: false,
+    sidebarPeekOpen: false,
+    sidebarFocused: false,
     setNavScope: (navScope) => set(settleNavScope(navScope)),
     requestNavScopeLock: () => {
       set({ navScope: "global", navScopeLockPending: true });
@@ -1326,6 +1343,40 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     setNavModHeld: (held) => {
       if (get().navModHeld !== held) set({ navModHeld: held });
       navScopeLock.setModHeld(held);
+    },
+    openSidebarFocus: () => {
+      const collapsed = useSidebarPrefs.getState().collapsed;
+      set({
+        sidebarFocused: true,
+        sidebarPeekOpen: collapsed,
+        ...settleNavScope("global"),
+      });
+      get().nativeBrowser?.focusShell?.();
+    },
+    closeSidebarFocus: (opts) => {
+      const state = get();
+      const restoreScope = opts?.restoreScope ?? true;
+      const refocusTab = opts?.refocusTab ?? true;
+      const hadFocus = state.sidebarFocused || state.sidebarPeekOpen;
+      if (hadFocus || restoreScope) {
+        const nextScope: Partial<HelmStore> = restoreScope
+          ? settleNavScope(isScopedSection(state.section) ? "item" : "global")
+          : {};
+        if (hadFocus || Object.keys(nextScope).length) {
+          set({ sidebarFocused: false, sidebarPeekOpen: false, ...nextScope });
+        }
+      }
+      if (refocusTab) {
+        const next = get();
+        if (next.nativeBrowser && next.overlayModalCount === 0) {
+          const tab = navTab(next);
+          if (tab) next.nativeBrowser.focusTab?.(tab.tabId);
+        }
+      }
+    },
+    pinSidebarOpen: () => {
+      useSidebarPrefs.getState().setSidebarCollapsed(false);
+      set({ sidebarPeekOpen: false, sidebarFocused: false });
     },
     activeAppTabs: {}, appUnread: {}, appBadges: {}, poppedOutTargets: [], poppedOutApps: [],
     browserBookmarks: [], browserDownloads: [], browserPrefs: DEFAULT_BROWSER_PREFS, browserExtensions: [], browserTabMeta: {},
@@ -1557,12 +1608,20 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     },
     // `taskId` is the Board's open task: it only shows while `section === "board"`, so leaving the Board keeps it and
     // coming back restores the task exactly as it was. Only `openTask()` (close) or a Back / Forward step clears it.
-    navigate: (section) => set({ section, ...settleNavScope(isScopedSection(section) ? "item" : "global") }),
+    navigate: (section) => {
+      if (section === "memory") {
+        set({ section: "settings", settingsTab: "memory", sidebarFocused: false, sidebarPeekOpen: false, ...settleNavScope("global") });
+        return;
+      }
+      set({ section, sidebarFocused: false, sidebarPeekOpen: false, ...settleNavScope(isScopedSection(section) ? "item" : "global") });
+    },
     openBrowser: (tabId) => set((state) => {
       const nextId = tabId ?? state.activeBrowserTabId;
       const regular = nextId !== undefined && !state.browserTabs.find((tab) => tab.tabId === nextId)?.appId;
       return {
         section: "browser",
+        sidebarFocused: false,
+        sidebarPeekOpen: false,
         ...settleNavScope("item"),
         activeBrowserTabId: nextId,
         ...(regular && { browserTabLastUsed: { ...state.browserTabLastUsed, [nextId]: Date.now() } }),
@@ -1579,7 +1638,9 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       if (alreadyViewing) {
         // Re-selecting the Web App on screen: hand keyboard focus back to its page, not the sidebar.
         // `focusTab` is a pure focus move (no activate / route echo), so this can't ping-pong with main.
-        if (state.navScope !== "item" || state.navScopeLockPending) set(settleNavScope("item"));
+        if (state.navScope !== "item" || state.navScopeLockPending || state.sidebarFocused || state.sidebarPeekOpen) {
+          set({ ...settleNavScope("item"), sidebarFocused: false, sidebarPeekOpen: false });
+        }
         if (targetTabId !== undefined) state.nativeBrowser?.focusTab?.(targetTabId);
         return;
       }
@@ -1588,6 +1649,8 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       set({
         section: "app",
         activeAppId,
+        sidebarFocused: false,
+        sidebarPeekOpen: false,
         ...settleNavScope("item"),
         appUnread: nextUnread,
         ...(targetTabId !== undefined && { activeAppTabs: { ...state.activeAppTabs, [activeAppId]: targetTabId } }),
@@ -1636,10 +1699,12 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
         messageId: undefined,
         chatDraft: false,
         openChatTabs,
+        sidebarFocused: false,
+        sidebarPeekOpen: false,
         ...settleNavScope("item"),
       });
     },
-    startNewChat: () => set({ section: "agents", chatDraft: true, messageId: undefined, ...settleNavScope("item") }),
+    startNewChat: () => set({ section: "agents", chatDraft: true, messageId: undefined, sidebarFocused: false, sidebarPeekOpen: false, ...settleNavScope("item") }),
     setOpenChatTabs: (tabs) => {
       const next = [...new Set(tabs)];
       writeOpenChatTabs(next);
@@ -1893,7 +1958,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       accept({ type: archived ? "project.archived" : "project.updated", project });
       return project;
     },
-    openTask: (taskId) => set(taskId ? { taskId, section: "board" } : { taskId }),
+    openTask: (taskId) => set(taskId ? { taskId, section: "board", sidebarFocused: false, sidebarPeekOpen: false } : { taskId }),
     openThread: (threadId, messageId) => set((state) => {
       const thread = state.threads.find((item) => item.id === threadId);
       const usable = !thread?.handoff && thread?.kind !== "system_internal";
@@ -1903,7 +1968,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
           : state.openChatTabs.includes(threadId) ? state.openChatTabs : addOpenChatTab(state.openChatTabs, threadId))
         : state.openChatTabs;
       if (openChatTabs !== state.openChatTabs) writeOpenChatTabs(openChatTabs);
-      return { section: "agents", threadId, messageId, chatDraft: false, openChatTabs, ...settleNavScope("item") };
+      return { section: "agents", threadId, messageId, chatDraft: false, openChatTabs, sidebarFocused: false, sidebarPeekOpen: false, ...settleNavScope("item") };
     }),
     setChatListFilter: (chatListFilter) => set({ chatListFilter }),
     openChatList: (filter) => {
@@ -1969,20 +2034,20 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       return task ? { thread, task } : { thread };
     },
     openStudioApp: (appId, pageId) => set({
-      section: "apps", appsMode: "apps", ...settleNavScope("global"),
+      section: "apps", appsMode: "apps", sidebarFocused: false, sidebarPeekOpen: false, ...settleNavScope("global"),
       studioLink: { appId, ...(pageId ? { pageId } : {}), nonce: Date.now() + Math.random() },
     }),
     clearStudioLink: (nonce) => { if (get().studioLink?.nonce === nonce) set({ studioLink: undefined }); },
     clearEntityLink: (nonce) => { if (get().entityLink?.nonce === nonce) set({ entityLink: undefined }); },
     openAutomation: (id, kind) => set({
-      section: "apps", appsMode: kind === "ui" ? "scripted" : "automations", ...settleNavScope("global"),
+      section: "apps", appsMode: kind === "ui" ? "scripted" : "automations", sidebarFocused: false, sidebarPeekOpen: false, ...settleNavScope("global"),
       entityLink: { kind: "automation", id, nonce: Date.now() + Math.random() },
     }),
     openClip: (id) => set({
-      section: "clips", ...settleNavScope("global"), entityLink: { kind: "clip", id, nonce: Date.now() + Math.random() },
+      section: "clips", sidebarFocused: false, sidebarPeekOpen: false, ...settleNavScope("global"), entityLink: { kind: "clip", id, nonce: Date.now() + Math.random() },
     }),
     openMatter: (id) => set({
-      section: "memory", memoryEntity: id, ...settleNavScope("global"),
+      section: "settings", settingsTab: "memory", memoryEntity: id, sidebarFocused: false, sidebarPeekOpen: false, ...settleNavScope("global"),
       entityLink: { kind: "matter", id, nonce: Date.now() + Math.random() },
     }),
     openDeepLink: (url) => {
@@ -2005,10 +2070,10 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       set({ viewDetail });
     },
     setAppsMode: (appsMode) => set({ appsMode }),
-    openApps: (mode) => set((state) => ({ section: "apps", appsMode: mode ?? state.appsMode, ...settleNavScope("global") })),
-    openSettings: (tab) => set((state) => ({ section: "settings", settingsTab: tab ?? state.settingsTab })),
-    openPods: () => set({ section: "settings", settingsTab: "pods" }),
-    openUpdates: () => set({ section: "settings", settingsTab: "updates" }),
+    openApps: (mode) => set((state) => ({ section: "apps", appsMode: mode ?? state.appsMode, sidebarFocused: false, sidebarPeekOpen: false, ...settleNavScope("global") })),
+    openSettings: (tab) => set((state) => ({ section: "settings", settingsTab: tab ?? state.settingsTab, sidebarFocused: false, sidebarPeekOpen: false, ...settleNavScope("global") })),
+    openPods: () => set({ section: "settings", settingsTab: "pods", sidebarFocused: false, sidebarPeekOpen: false, ...settleNavScope("global") }),
+    openUpdates: () => set({ section: "settings", settingsTab: "updates", sidebarFocused: false, sidebarPeekOpen: false, ...settleNavScope("global") }),
     notify: (text) => set((state) => ({ notices: [...state.notices.slice(-2), text] })),
     dismissNotice: () => set((state) => ({ notices: state.notices.slice(1) })),
     stop: () => {

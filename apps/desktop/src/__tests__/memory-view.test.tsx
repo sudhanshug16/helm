@@ -62,8 +62,27 @@ describe("MemoryView (Matters)", () => {
     expect(next.matters?.[0]).toMatchObject({ title: "X2", lockVersion: 1 });
   });
 
-  test("openMatter navigates to Memory with a matter entity link", () => {
+  test("embedded mode omits outer ViewHeader while keeping search and New memory controls", () => {
+    renderState({ matters: [matter("mtr_1", "Refund policy", "Refunds within 30 days only", 10)] });
+    const html = renderToStaticMarkup(<MemoryView embedded />);
+    expect(html).toContain('data-memory-embedded="true"');
+    expect(html).not.toContain("<header");
+    expect(html).toContain("Refund policy");
+    expect(html).toContain("New memory");
+    expect(html).toContain("Show archived");
+    expect(html).toContain('aria-label="Search memory"');
+  });
+
+  test("openMatter and navigate('memory') redirect to Settings → Memory with matter entity link", () => {
     useHelmStore.getState().openMatter("mtr_42");
-    expect(useHelmStore.getState()).toMatchObject({ section: "memory", entityLink: { kind: "matter", id: "mtr_42" } });
+    expect(useHelmStore.getState()).toMatchObject({
+      section: "settings",
+      settingsTab: "memory",
+      memoryEntity: "mtr_42",
+      entityLink: { kind: "matter", id: "mtr_42" },
+    });
+    useHelmStore.getState().navigate("board");
+    useHelmStore.getState().navigate("memory");
+    expect(useHelmStore.getState()).toMatchObject({ section: "settings", settingsTab: "memory" });
   });
 });

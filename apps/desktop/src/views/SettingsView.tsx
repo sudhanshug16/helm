@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState, type CSSProperties } from "react";
 import {
-  Activity, ArrowUpRight, BookOpen, Bot, Check, Chrome, Cloud, Copy, Cpu, Download, Globe, KeyRound, Keyboard, Laptop, Lock, Mic, MoonStar, Play, Plug, Plus, RefreshCw, Repeat, RotateCcw, Server, Settings2, SlidersHorizontal, Square, Terminal, X,
+  Activity, ArrowUpRight, BookOpen, Bot, Brain, Check, Chrome, Cloud, Copy, Cpu, Download, Globe, KeyRound, Keyboard, Laptop, Lock, Mic, MoonStar, Play, Plug, Plus, RefreshCw, Repeat, RotateCcw, Server, Settings2, SlidersHorizontal, Square, Terminal, X,
   type LucideIcon,
 } from "lucide-react";
 import { isSyncActive, isTerminalRunStatus, type AgentRun, type DaemonSystemOutput, type MeshPeerState, type PeerSyncProgress, type PodNode } from "@helm/protocol";
@@ -16,6 +16,7 @@ import { age, compact, recentRuns, runDuration, shortTime, syncedText, syncStats
 import { BrowserSettings } from "./BrowserSettings";
 import { DictationSettings } from "./DictationSettings";
 import { HabitsSettings } from "./HabitsSettings";
+import { MemoryView } from "./MemoryView";
 import { PermissionsSettings } from "./PermissionsSettings";
 import { QuietTimeSettings } from "./QuietTimeSettings";
 import { HubSettings } from "./HubSettings";
@@ -522,6 +523,7 @@ function RunsOverview() {
 export const SETTINGS_TABS = [
   { id: "general", label: "General", icon: SlidersHorizontal, description: "Appearance, typing, and which pod this window talks to." },
   { id: "habits", label: "Habits", icon: Repeat, description: "Plain-English standing preferences added to every Helm agent's context, so Helm adapts to how you work." },
+  { id: "memory", label: "Memory", icon: Brain, description: "Decisions, preferences, and people Helm remembers across your conversations." },
   { id: "shortcuts", label: "Shortcuts", icon: Keyboard, description: "Assign direct keyboard shortcuts to any Web App, screen, or project." },
   { id: "quiet", label: "Quiet Time", icon: MoonStar, description: "Hold non-urgent interruptions during set hours. Agents keep working." },
   { id: "permissions", label: "Permissions", icon: Lock, description: "OS hardware access (mic, camera, screen), per-site allow/block rules, and live OS-vs-site activity log." },
@@ -543,6 +545,7 @@ function SettingsPage({ tab }: { tab: SettingsTab }) {
     case "shortcuts": return <ShortcutsSettings />;
     case "quiet": return <QuietTimeSettings />;
     case "habits": return <HabitsSettings />;
+    case "memory": return <MemoryView embedded />;
     case "permissions": return <PermissionsSettings />;
     case "dictation": return <DictationSettings />;
     case "browser": return <BrowserSettings />;

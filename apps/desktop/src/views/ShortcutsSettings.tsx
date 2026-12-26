@@ -23,13 +23,13 @@ const isMacPlatform = () => {
   return p === "mac" || (p === "web" && typeof navigator !== "undefined" && /mac/i.test(navigator.platform));
 };
 
-const CORE_META: Record<NavShortcutSectionId, { label: string; icon: LucideIcon; defaultHint?: string }> = {
+const CORE_META: Record<NavShortcutSectionId, { label: string; icon: LucideIcon; defaultHint?: string; subtitle?: string }> = {
   browser: { label: "Browser", icon: Globe },
   board: { label: "Board", icon: LayoutGrid },
   apps: { label: "Apps", icon: Blocks },
   agents: { label: "Chat", icon: MessageSquare },
   clips: { label: "Clips", icon: Video, defaultHint: `⇧${modKey}2` },
-  memory: { label: "Memory", icon: Brain },
+  memory: { label: "Memory", icon: Brain, subtitle: "Settings → Memory" },
   settings: { label: "Settings", icon: Settings2, defaultHint: `${modKey},` },
 };
 
@@ -178,7 +178,7 @@ export function ShortcutsSettings() {
                 target={target}
                 icon={<Icon size={14} />}
                 label={meta.label}
-                subtitle={meta.defaultHint ? `Built-in: ${meta.defaultHint}` : "No built-in shortcut"}
+                subtitle={meta.subtitle ?? (meta.defaultHint ? `Built-in: ${meta.defaultHint}` : "No built-in shortcut")}
                 value={navShortcuts[target]}
                 isMac={isMac}
                 onChange={(accel) => update(target, meta.label, accel)}
@@ -213,8 +213,9 @@ export function ShortcutsSettings() {
       <SettingsGroup title="Tab & scope navigation" description="Built-in keyboard controls across Chat, Browser, and multi-tab Web Apps.">
         <div className="card divide-y divide-line text-xs">
           {[
-            { label: "Switch open tabs (or top-level sidebar when stepped out)", keys: `${modKey}1 – ${modKey}9` },
-            { label: "Toggle between tabs and top-level sidebar", keys: stepUpLabel(modKey) },
+            { label: "Switch open tabs (or top-level sidebar when sidebar is focused)", keys: `${modKey}1 – ${modKey}9` },
+            { label: "Expand & focus sidebar / toggle tab scope", keys: stepUpLabel(modKey) },
+            { label: "Toggle sidebar open / collapsed", keys: `${modKey}\\` },
             { label: "Step out to top-level sidebar", keys: `${modKey}Esc` },
             { label: "New chat tab / browser tab / site tab", keys: `${modKey}T` },
             { label: "Close active tab", keys: `${modKey}W` },

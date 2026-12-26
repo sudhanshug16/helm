@@ -1,3 +1,5 @@
+import { create } from "zustand";
+
 /**
  * Point & Ask: what the owner pointed at on screen, and the `<helm_point_context>` block that
  * carries it to the agent. The question stays first; the block follows with the source app /
@@ -272,7 +274,8 @@ export interface PointAskConfig {
   agentRoleId?: string;
 }
 
-const STORAGE_KEY = "helm.pointAsk";
+export const POINT_ASK_STORAGE_KEY = "helm.pointAsk";
+const STORAGE_KEY = POINT_ASK_STORAGE_KEY;
 
 export function defaultPointAskConfig(): PointAskConfig {
   return { enabled: true, shortcut: POINT_ASK_DEFAULT_SHORTCUT };
@@ -299,8 +302,45 @@ export function readPointAskConfig(): PointAskConfig {
   }
 }
 
+let pointAskPrefSync: ((config: PointAskConfig) => void) | undefined;
+
 export function savePointAskConfig(config: PointAskConfig): void {
   try { localStorage.setItem(STORAGE_KEY, JSON.stringify(config)); } catch { /* storage may be disabled */ }
+  pointAskPrefSync?.(config);
+}
+
+export interface PointAskPrefState {
+  config: PointAskConfig;
+  setConfig(config: PointAskConfig): void;
+  refresh(): void;
+}
+
+/** Reactive store for device-local Ask Helm hotkey config (kept in sync with `savePointAskConfig` and cross-window `storage` events). */
+export const usePointAskPref = /* @__PURE__ */ create<PointAskPrefState>((set) => {
+  const apply = (config: PointAskConfig) => {
+    usePointAskPref.getInitialState().config = config;
+    set({ config });
+  };
+  pointAskPrefSync = apply;
+  return {
+    config: readPointAskConfig(),
+    setConfig: (config) => {
+      savePointAskConfig(config);
+      apply(config);
+    },
+    refresh: () => apply(readPointAskConfig()),
+  };
+});
+
+/** Subscribe to cross-window `localStorage` changes for Ask Helm config. Returns a cleanup function. */
+export function subscribePointAskStorage(): () => void {
+  if (typeof window === "undefined") return () => {};
+  const onStorage = (event: StorageEvent) => {
+    if (event.key !== null && event.key !== POINT_ASK_STORAGE_KEY) return;
+    usePointAskPref.getState().refresh();
+  };
+  window.addEventListener("storage", onStorage);
+  return () => window.removeEventListener("storage", onStorage);
 }
 
 /* ---------------------- floating mini-chat (IPC shapes) ------------------- */

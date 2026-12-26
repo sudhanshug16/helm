@@ -113,7 +113,7 @@ export function HorizontalTabBar({ target, app, docked = false }: { target: Popo
 
   return <div data-drag-region data-horizontal-tab-bar={target.key}
     className={cx("relative flex h-[40px] shrink-0 items-center gap-1 border-b border-line bg-rail",
-      docked ? "px-2 pr-[calc(0.5rem+var(--wc-pad,0px))]" : popoutTitlebarPad())}
+      docked ? "pl-[calc(0.5rem+var(--left-chrome-pad,0px))] pr-[calc(0.5rem+var(--wc-pad,0px))]" : popoutTitlebarPad())}
     data-docked={docked || undefined}>
     <div role="tablist" aria-label={isApp ? `${fallbackLabel} tabs` : "Browser tabs"}
       className="flex min-w-0 shrink items-center gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">

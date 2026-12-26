@@ -48,8 +48,8 @@ export interface ActivitySnapshot {
 export type ActivityView = Omit<UserActivityInput, "id" | "ts" | "dwellMs" | "source">;
 
 const SETTINGS_LABELS: Record<string, string> = {
-  general: "General", habits: "Habits", permissions: "Permissions", dictation: "Dictation", browser: "Browser",
-  pods: "Pods & Mesh", hub: "Helm Hub", integrations: "Integrations", harnesses: "Harnesses", secrets: "Secrets", updates: "Updates",
+  general: "General", habits: "Habits", memory: "Memory", shortcuts: "Shortcuts", quiet: "Quiet Time", permissions: "Permissions", dictation: "Dictation", browser: "Browser",
+  pods: "Pods & Mesh", hub: "Helm Hub", integrations: "Integrations", skills: "Skills", harnesses: "Harnesses", secrets: "Secrets", updates: "Updates",
 };
 
 const isBlankUrl = (url?: string) => !url || url === "about:blank" || url.startsWith("about:blank");

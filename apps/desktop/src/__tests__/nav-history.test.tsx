@@ -10,6 +10,7 @@ import {
   resolveNavScope, stepNavHistory, type NavCommandSource, type NavDirection, type NavHistory, type NavLocation, type NavWorld,
 } from "../lib/nav-history";
 import { navButtonState, navTab, startNavHistoryTracking, useHelmStore, type HelmState } from "../store/useHelmStore";
+import { useSidebarPrefs } from "../lib/sidebar-prefs";
 import { storeHarness } from "./helpers/store";
 import { installMockElectron } from "./mock-electron";
 
@@ -289,7 +290,8 @@ describe("app stack vs. tab history", () => {
     useHelmStore.setState({ overlayModalCount: 0 });
     runNavHistory("back", store());
     expect(store().section).toBe("board");
-    expect(store().navHistory.entries).toEqual([board, memoryView]);
+    expect(store().navHistory.entries).toEqual([board, { section: "settings", settingsTab: "memory" }]);
+    expect(navLocationLabel({ section: "settings", settingsTab: "memory" }, world())).toBe("Settings → Memory");
     useHelmStore.setState({ mode: "offline" });
     expect(runNavHistory("forward", store())).toBe(false);
   });
@@ -644,18 +646,23 @@ describe("mouse Back / Forward buttons, app-command and swipe", () => {
 describe("sidebar header", () => {
   test("Back / Forward buttons sit before the Live / Syncing pill", () => {
     renderState({ mode: "live", streamOnline: true });
-    const html = renderToStaticMarkup(<AppShell />);
-    const header = html.slice(0, html.indexOf("Search"));
-    expect(header).toContain("data-drag-region");
-    const back = header.indexOf("data-nav-back");
-    const forward = header.indexOf("data-nav-forward");
-    const pill = header.indexOf(">Live<");
-    expect(back).toBeGreaterThan(0);
-    expect(forward).toBeGreaterThan(back);
-    expect(pill).toBeGreaterThan(forward);
-    // Nothing to go back / forward to on a fresh start.
-    expect(header).toMatch(/data-nav-back="true" disabled=""/);
-    expect(header).toMatch(/data-nav-forward="true" disabled=""/);
+    useSidebarPrefs.setState({ collapsed: false });
+    try {
+      const html = renderToStaticMarkup(<AppShell />);
+      const header = html.slice(0, html.indexOf("Search"));
+      expect(header).toContain("data-drag-region");
+      const back = header.indexOf("data-nav-back");
+      const forward = header.indexOf("data-nav-forward");
+      const pill = header.indexOf(">Live<");
+      expect(back).toBeGreaterThan(0);
+      expect(forward).toBeGreaterThan(back);
+      expect(pill).toBeGreaterThan(forward);
+      // Nothing to go back / forward to on a fresh start.
+      expect(header).toMatch(/data-nav-back="true" disabled=""/);
+      expect(header).toMatch(/data-nav-forward="true" disabled=""/);
+    } finally {
+      useSidebarPrefs.setState({ collapsed: true });
+    }
   });
 
   test("the ‹ › capsule names its buttons and shows the shortcut", () => {

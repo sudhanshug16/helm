@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Crosshair, MousePointerClick, ShieldCheck, SquareDashedMousePointer, X } from "lucide-react";
 import type { DictationConfig } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
@@ -6,7 +6,7 @@ import { Kbd, Panel, Toggle, useAction } from "../components/ui";
 import { getDesktopBridge } from "../lib/desktop-bridge";
 
 import { getLastPointAskRegistration, reservedHotkeys, startPointAsk, syncPointAsk } from "../lib/point-ask";
-import { readPointAskConfig, savePointAskConfig, type PointAskConfig } from "../lib/point-context";
+import { subscribePointAskStorage, usePointAskPref, type PointAskConfig } from "../lib/point-context";
 import { formatAcceleratorLabel, shortcutsCollide } from "../lib/shortcut-recorder";
 import { useHelmStore } from "../store/useHelmStore";
 import { HotkeyField } from "./DictationSettings";
@@ -27,7 +27,8 @@ export function PointAskSettings({ dictation, isMac }: { dictation: DictationCon
 
   const action = useAction();
   const desktop = getDesktopBridge()?.pointAsk;
-  const [config, setConfig] = useState<PointAskConfig>(() => readPointAskConfig());
+  const { config, setConfig } = usePointAskPref(useShallow((s) => ({ config: s.config, setConfig: s.setConfig })));
+  useEffect(() => subscribePointAskStorage(), []);
   const [notice, setNotice] = useState<string | undefined>(() => {
     const last = getLastPointAskRegistration();
     return last && !last.ok ? last.error : undefined;
@@ -40,7 +41,6 @@ export function PointAskSettings({ dictation, isMac }: { dictation: DictationCon
   const commit = async (patch: Partial<PointAskConfig>, toast?: string) => {
     const next = { ...config, ...patch };
     if (!next.agentRoleId) delete next.agentRoleId;
-    savePointAskConfig(next);
     setConfig(next);
     const reg = await syncPointAsk(next);
     setNotice(reg && !reg.ok ? reg.error : undefined);

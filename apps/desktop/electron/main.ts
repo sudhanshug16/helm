@@ -625,6 +625,9 @@ function registerIpc(): void {
   ipcMain.on(IPC.browserFocusTab, (event, tabId) => {
     if (fromShell(event) && Number.isInteger(tabId)) browserManager?.focusTab(Number(tabId), event.sender);
   });
+  ipcMain.on(IPC.browserFocusShell, (event) => {
+    if (fromShell(event)) browserManager?.focusShellForSender(event.sender);
+  });
   ipcMain.on(IPC.browserSetApps, (event, apps) => {
     if (isMainShell(event) && Array.isArray(apps)) browserManager?.setWebApps(apps);
   });

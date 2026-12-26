@@ -10,6 +10,7 @@ import {
 } from "../lib/browser";
 import { AppShell } from "../components/AppShell";
 import { AgentsNav, BrowserTabRow, PrimaryNav } from "../components/SidebarNav";
+import { useSidebarPrefs } from "../lib/sidebar-prefs";
 import { resolveTabContext } from "../components/ChatPane";
 import { BrowserView } from "../views/BrowserView";
 import { BoardView } from "../views/BoardView";
@@ -258,20 +259,27 @@ describe("store actions", () => {
 describe("sidebar layout", () => {
   const live = (patch: Partial<HelmState> = {}) => renderState({ mode: "live", roles: [builder, temp, orchestrator], defaultRoleId: orchestrator.id, ...patch });
 
-  test("Web Apps lead by default, then Browser, Board and Apps, Chat and Projects; Memory sits beside Settings", () => {
+  test("Web Apps lead by default, then Browser, Board and Apps, Chat and Projects; Quiet Time, Clips and Settings at the bottom (no Memory or pod footer)", () => {
     live({ webApps: [app({ name: "Slack" }), app({ name: "Admin", url: "https://admin.example.com/", order: 1 })], sidebarOrder: [] });
-    const html = renderToStaticMarkup(<AppShell />);
-    const at = (needle: string) => {
-      const index = html.indexOf(needle);
-      expect({ needle, found: index >= 0 }).toEqual({ needle, found: true });
-      return index;
-    };
-    const order = [">Slack<", ">Admin<", ">Browser<", ">Board<", ">Apps<", 'aria-label="Chat and projects"', ">Quiet Time<", ">Memory<", ">Settings<"].map(at);
-    expect(order).toEqual([...order].sort((a, b) => a - b));
-    expect(html).toContain(">Projects<");
-    expect(html).toContain('title="Browser  ');
-    // Board keeps its project controls in its own header.
-    expect(html).toContain('aria-label="Project filter"');
+    useSidebarPrefs.setState({ collapsed: false });
+    try {
+      const html = renderToStaticMarkup(<AppShell />);
+      const at = (needle: string) => {
+        const index = html.indexOf(needle);
+        expect({ needle, found: index >= 0 }).toEqual({ needle, found: true });
+        return index;
+      };
+      const order = [">Slack<", ">Admin<", ">Browser<", ">Board<", ">Apps<", 'aria-label="Chat and projects"', ">Quiet Time<", ">Clips<", ">Settings<"].map(at);
+      expect(order).toEqual([...order].sort((a, b) => a - b));
+      expect(html).toContain(">Projects<");
+      expect(html).not.toContain(">Memory<");
+      expect(html).not.toContain("Open pod connection settings.");
+      expect(html).toContain('title="Browser  ');
+      // Board keeps its project controls in its own header.
+      expect(html).toContain('aria-label="Project filter"');
+    } finally {
+      useSidebarPrefs.setState({ collapsed: true });
+    }
   });
 
   test("Chat hides permanent and temporary roles", () => {

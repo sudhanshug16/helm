@@ -148,7 +148,7 @@ function MatterModal({ matter, close, onSaved }: { matter?: MatterDetail; close:
 }
 
 /** Memory: every Matter Helm remembers — search, read the evidence timeline, create, edit, archive. */
-export function MemoryView() {
+export function MemoryView({ embedded = false }: { embedded?: boolean } = {}) {
   const { matters, call, loadMatters, notify } = useHelmStore(useShallow((state) => ({
     matters: state.matters, call: state.call, loadMatters: state.loadMatters, notify: state.notify,
   })));
@@ -190,34 +190,50 @@ export function MemoryView() {
     ? results.map((hit) => matters.find((m) => m.id === hit.id && m.lockVersion >= hit.lockVersion) ?? hit)
     : visibleMatters(matters, showArchived);
 
+  const controls = <>
+    <label className="flex items-center gap-1.5 text-xs text-fg-3">
+      <input type="checkbox" checked={showArchived} onChange={(e) => setShowArchived(e.target.checked)} /> Show archived
+    </label>
+    <button type="button" className="btn h-7 text-xs" onClick={() => setEditing("new")}><Plus size={13} /> New memory</button>
+  </>;
+
+  const body = <>
+    {embedded && <div className="flex flex-wrap items-center justify-end gap-2">{controls}</div>}
+    <label className="flex h-11 items-center gap-3 rounded-xl border border-line-2 bg-surface px-4 shadow-card">
+      <Search size={16} className="text-fg-3" />
+      <input autoFocus aria-label="Search memory" value={query} onChange={(event) => setQuery(event.target.value)} onKeyDown={clearOnEscape(() => setQuery(""))}
+        placeholder="Search what Helm remembers — decisions, preferences, people…" className="min-w-0 flex-1 bg-transparent text-[14px] outline-none placeholder:text-fg-3" />
+      {searching && <Spinner size={14} />}
+      {query && <button type="button" className="icon-btn size-6" aria-label="Clear search" title="Clear  Esc" onClick={() => setQuery("")}><X size={13} /></button>}
+    </label>
+    <p className="section-title tnum">{results ? `${listed.length} ${listed.length === 1 ? "match" : "matches"}` : `${listed.length} ${listed.length === 1 ? "memory" : "memories"}`}</p>
+    {listed.map((matter) => <MatterCard key={matter.id} matter={matter} open={openId === matter.id}
+      toggle={() => setOpenId((id) => (id === matter.id ? undefined : matter.id))} edit={setEditing} />)}
+    {!listed.length && (results
+      ? <EmptyState compact icon={Search} title="Nothing remembered for that">Try a person, a project, or a phrase from a past decision.</EmptyState>
+      : <EmptyState icon={Brain} title="Nothing remembered yet"
+        action={<button className="btn" onClick={() => setEditing("new")}><Plus size={13} /> New memory</button>}>
+        Helm remembers decisions, preferences and people from your conversations in the background. Ask an agent to “remember this” to save something right away.
+      </EmptyState>)}
+  </>;
+
+  const modal = editing && <MatterModal matter={editing === "new" ? undefined : editing} close={() => setEditing(undefined)}
+    onSaved={(m) => { setOpenId(m.id); if (results) setResults((r) => r?.map((x) => (x.id === m.id ? m : x))); }} />;
+
+  if (embedded) {
+    return <div className="flex flex-col gap-4" data-memory-embedded>
+      {body}
+      {modal}
+    </div>;
+  }
+
   return <div className="flex min-h-0 flex-1 flex-col">
-    <ViewHeader title="Memory" icon={Brain}>
-      <label className="flex items-center gap-1.5 text-xs text-fg-3">
-        <input type="checkbox" checked={showArchived} onChange={(e) => setShowArchived(e.target.checked)} /> Show archived
-      </label>
-      <button type="button" className="btn h-7 text-xs" onClick={() => setEditing("new")}><Plus size={13} /> New memory</button>
-    </ViewHeader>
+    <ViewHeader title="Memory" icon={Brain}>{controls}</ViewHeader>
     <div className="min-h-0 flex-1 overflow-y-auto">
       <div className="mx-auto flex max-w-[780px] flex-col gap-4 px-6 py-8">
-        <label className="flex h-11 items-center gap-3 rounded-xl border border-line-2 bg-surface px-4 shadow-card">
-          <Search size={16} className="text-fg-3" />
-          <input autoFocus aria-label="Search memory" value={query} onChange={(event) => setQuery(event.target.value)} onKeyDown={clearOnEscape(() => setQuery(""))}
-            placeholder="Search what Helm remembers — decisions, preferences, people…" className="min-w-0 flex-1 bg-transparent text-[14px] outline-none placeholder:text-fg-3" />
-          {searching && <Spinner size={14} />}
-          {query && <button type="button" className="icon-btn size-6" aria-label="Clear search" title="Clear  Esc" onClick={() => setQuery("")}><X size={13} /></button>}
-        </label>
-        <p className="section-title tnum">{results ? `${listed.length} ${listed.length === 1 ? "match" : "matches"}` : `${listed.length} ${listed.length === 1 ? "memory" : "memories"}`}</p>
-        {listed.map((matter) => <MatterCard key={matter.id} matter={matter} open={openId === matter.id}
-          toggle={() => setOpenId((id) => (id === matter.id ? undefined : matter.id))} edit={setEditing} />)}
-        {!listed.length && (results
-          ? <EmptyState compact icon={Search} title="Nothing remembered for that">Try a person, a project, or a phrase from a past decision.</EmptyState>
-          : <EmptyState icon={Brain} title="Nothing remembered yet"
-            action={<button className="btn" onClick={() => setEditing("new")}><Plus size={13} /> New memory</button>}>
-            Helm remembers decisions, preferences and people from your conversations in the background. Ask an agent to “remember this” to save something right away.
-          </EmptyState>)}
+        {body}
       </div>
     </div>
-    {editing && <MatterModal matter={editing === "new" ? undefined : editing} close={() => setEditing(undefined)}
-      onSaved={(m) => { setOpenId(m.id); if (results) setResults((r) => r?.map((x) => (x.id === m.id ? m : x))); }} />}
+    {modal}
   </div>;
 }

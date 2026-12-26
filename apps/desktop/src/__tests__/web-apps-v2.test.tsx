@@ -9,6 +9,7 @@ import { SILENT_HINT_DEFAULT, SILENT_HINT_SLACK, WebAppModal } from "../componen
 import { currentTab } from "../lib/browser";
 import { nativeNotificationOptions } from "../../electron/desktop-notifications";
 import { reorderSidebarKeys, resolveSidebarItems } from "../lib/sidebar-order";
+import { useSidebarPrefs } from "../lib/sidebar-prefs";
 import {
   convertSlackDeepLink, formatBadgeCount, isAwayFromHome, matchWebAppForUrl, parseBadgeFromTitle, parseWebNotification,
 } from "../lib/web-app-routing";
@@ -193,9 +194,14 @@ describe("Sidebar vertical sub-tabs, context menu, and unread badges", () => {
     expect(viewHtml).toContain('data-loading-strip="true"');
     expect(viewHtml).toMatch(/data-loading-strip="true"[^>]*absolute[^>]*bottom-0/);
     expect(viewHtml).not.toMatch(/data-loading-strip="true"[^>]*shrink-0/);
-    const shellHtml = renderToStaticMarkup(<AppShell />);
-    expect(shellHtml).toContain("data-ask-agent-sidebar");
-    expect(shellHtml).toContain("Ask Helm");
+    useSidebarPrefs.setState({ collapsed: false });
+    try {
+      const shellHtml = renderToStaticMarkup(<AppShell />);
+      expect(shellHtml).toContain("data-ask-agent-sidebar");
+      expect(shellHtml).toContain("Ask Helm");
+    } finally {
+      useSidebarPrefs.setState({ collapsed: true });
+    }
 
     const navHtml = renderToStaticMarkup(<PrimaryNav boardWaiting={false} />);
     expect(navHtml).toContain("lucide-loader-circle animate-spin");

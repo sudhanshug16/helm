@@ -6,6 +6,7 @@ import {
   type AgentId, type AgentRole, type AgentRun, type SecretRequest, type T3CodeWatch, type Thread, type ThreadId, type WebApp,
 } from "@helm/protocol";
 import { AppShell, handleBrowserShortcut } from "../components/AppShell";
+import { useSidebarPrefs } from "../lib/sidebar-prefs";
 import { ChatTabBar } from "../components/ChatTabBar";
 import { HorizontalTabBar } from "../components/HorizontalTabBar";
 import { AgentsNav, PrimaryNav } from "../components/SidebarNav";
@@ -497,14 +498,19 @@ describe("AppShell Resizable Sidebar & ⌘T / ⌘W Parity", () => {
     try { localStorage.removeItem("helm.pane.app-sidebar"); } catch { /* ignore */ }
   });
 
-  test("AppShell renders flex resizable sidebar with ResizeHandle", () => {
+  test("AppShell renders flex resizable sidebar with ResizeHandle when expanded", () => {
     renderState({ mode: "live", section: "board", roles: [role], defaultRoleId: roleId });
-    const html = renderToStaticMarkup(<AppShell />);
-    expect(html).toContain('data-app-sidebar="true"');
-    expect(html).toContain('style="width:228px"');
-    expect(html).toContain('aria-label="Resize sidebar"');
-    expect(html).toContain('data-resize-handle="vertical"');
-    expect(html).not.toContain("grid-cols-[228px_minmax(0,1fr)]");
+    useSidebarPrefs.setState({ collapsed: false });
+    try {
+      const html = renderToStaticMarkup(<AppShell />);
+      expect(html).toContain('data-app-sidebar="true"');
+      expect(html).toContain('style="width:228px"');
+      expect(html).toContain('aria-label="Resize sidebar"');
+      expect(html).toContain('data-resize-handle="vertical"');
+      expect(html).not.toContain("grid-cols-[228px_minmax(0,1fr)]");
+    } finally {
+      useSidebarPrefs.setState({ collapsed: true });
+    }
   });
 
   test("⌘T opens a new chat tab and ⌘W closes the active chat tab or draft in Chat", () => {

@@ -141,7 +141,7 @@ export function modifierMask(event: { altKey: boolean; ctrlKey: boolean; metaKey
 /** Helm shortcuts that must reach the shell even while the remote browser has keyboard focus. */
 export function isShellShortcut(event: { key: string; metaKey: boolean; ctrlKey: boolean; altKey: boolean; shiftKey?: boolean }): boolean {
   if (!(event.metaKey || event.ctrlKey) || event.altKey) return false;
-  if (/^[pj,1-9]$/i.test(event.key)) return true;
+  if (/^[pj,1-9\\]$/i.test(event.key)) return true;
   // ⌘Esc / Ctrl+Esc steps ⌘1–9 up to the global sidebar (plain Escape still goes to the page).
   if (event.key === "Escape" && !event.shiftKey) return true;
   // ⇧⌘C / Ctrl+Shift+C copies the current URL (bare ⌘C stays the page's text copy).
