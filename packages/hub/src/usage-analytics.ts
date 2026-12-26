@@ -1,5 +1,6 @@
 import type { Database } from "bun:sqlite";
 import type {
+  HubBirdseyeUsageOverview,
   HubUsageAnalytics,
   HubUsageBucket,
   HubUsageByModel,
@@ -12,7 +13,15 @@ import type {
   HubUsageLogs,
   HubUsageTimeseriesPoint,
 } from "@helm/protocol";
-import { cacheHitRate, monthStart, roundUsd, USAGE_AGG_SQL, type UsageAggRow } from "./db";
+import {
+  cacheHitRate,
+  monthStart,
+  queryBirdseyeUsageOverview,
+  roundUsd,
+  USAGE_AGG_SQL,
+  type BirdseyeUsageOptions,
+  type UsageAggRow,
+} from "./db";
 
 /**
  * Read-side queries behind `GET /api/usage/analytics` and `GET /api/usage/logs`.
@@ -164,8 +173,21 @@ export function usageAnalytics(db: Database, f: UsageFilter, opts: AnalyticsOpti
      GROUP BY provider, model, kind ORDER BY cost DESC, (SUM(input_tokens) + SUM(output_tokens)) DESC`,
   ).map((r) => ({ provider: r.provider, model: r.model, kind: r.kind, ...toCounters(r), avgLatencyMs: ms(r.avg_latency) }));
 
-  const userRows = all<UsageAggRow & { user_id: string; name: string | null; email: string | null; limit_: number | null; last: string }>(
-    `SELECT l.user_id, MAX(u.name) AS name, MAX(u.email) AS email, MAX(u.monthly_token_limit) AS limit_, MAX(l.created_at) AS last, ${USAGE_AGG_SQL}
+  const userRows = all<
+    UsageAggRow & {
+      user_id: string;
+      name: string | null;
+      email: string | null;
+      limit_: number | null;
+      limit_5h: number | null;
+      limit_weekly: number | null;
+      limit_monthly: number | null;
+      last: string;
+    }
+  >(
+    `SELECT l.user_id, MAX(u.name) AS name, MAX(u.email) AS email, MAX(u.monthly_token_limit) AS limit_,
+       MAX(u.limit_5h_usd) AS limit_5h, MAX(u.limit_weekly_usd) AS limit_weekly, MAX(u.limit_monthly_usd) AS limit_monthly,
+       MAX(l.created_at) AS last, ${USAGE_AGG_SQL}
      FROM hub_usage_logs l LEFT JOIN hub_users u ON u.id = l.user_id WHERE ${lw.sql}
      GROUP BY l.user_id ORDER BY (SUM(l.input_tokens) + SUM(l.output_tokens)) DESC, cost DESC`,
     lw.params,
@@ -194,6 +216,9 @@ export function usageAnalytics(db: Database, f: UsageFilter, opts: AnalyticsOpti
     ...toCounters(r),
     monthlyTokenLimit: r.limit_ ?? null,
     usedThisMonth: usedThisMonth.get(r.user_id) ?? 0,
+    limit5hUsd: r.limit_5h ?? null,
+    limitWeeklyUsd: r.limit_weekly ?? null,
+    limitMonthlyUsd: r.limit_monthly ?? null,
     topModels: topModels.get(r.user_id) ?? [],
     lastUsedAt: r.last ?? null,
   }));
@@ -240,7 +265,12 @@ export function usageAnalytics(db: Database, f: UsageFilter, opts: AnalyticsOpti
     };
   });
 
-  const costFor = (upstream: string) => byUpstream.find((r) => r.upstream === upstream)?.estimatedCostUsd ?? 0;
+  const cliProxyCostUsd = roundUsd(
+    byUpstream
+      .filter((r) => r.upstream === "cliproxyapi" || r.upstream.startsWith("native:"))
+      .reduce((sum, r) => sum + r.estimatedCostUsd, 0),
+  );
+  const directCostUsd = byUpstream.find((r) => r.upstream === "direct")?.estimatedCostUsd ?? 0;
   return {
     since: f.since,
     until: f.until,
@@ -254,8 +284,8 @@ export function usageAnalytics(db: Database, f: UsageFilter, opts: AnalyticsOpti
       avgTtftMs: ms(totalsRow?.avg_ttft),
       activeUsers: totalsRow?.users ?? 0,
       activeModels: totalsRow?.models ?? 0,
-      cliProxyCostUsd: costFor("cliproxyapi"),
-      directCostUsd: costFor("direct"),
+      cliProxyCostUsd,
+      directCostUsd,
     },
     timeseries,
     hourlySeries,
@@ -303,6 +333,7 @@ interface LogDbRow {
   model: string;
   service_tier: string;
   upstream: string;
+  account_id: string | null;
   status_code: number;
   requests: number;
   input_tokens: number;
@@ -322,7 +353,7 @@ export function usageLogs(db: Database, f: UsageFilter, limit: number, offset: n
   const total = (db.query(`SELECT COUNT(*) AS n FROM hub_usage_logs WHERE ${w.sql}`).get(w.params) as { n: number }).n;
   const rows = db
     .query(
-      `SELECT l.id, l.created_at, l.user_id, u.name, u.email, l.kind, l.provider, l.model, l.service_tier, l.upstream, l.status_code,
+      `SELECT l.id, l.created_at, l.user_id, u.name, u.email, l.kind, l.provider, l.model, l.service_tier, l.upstream, l.account_id, l.status_code,
          l.requests, l.input_tokens, l.output_tokens, l.cache_read_tokens, l.cache_write_tokens, l.reasoning_tokens, l.audio_seconds,
          l.estimated_cost_usd, l.latency_ms, l.ttft_ms
        FROM hub_usage_logs l LEFT JOIN hub_users u ON u.id = l.user_id
@@ -345,6 +376,7 @@ export function usageLogs(db: Database, f: UsageFilter, limit: number, offset: n
         model: r.model,
         serviceTier: r.service_tier,
         upstream: r.upstream,
+        ...(r.account_id ? { accountId: r.account_id } : {}),
         statusCode: r.status_code,
         requests: r.requests,
         inputTokens: r.input_tokens,
@@ -360,4 +392,9 @@ export function usageLogs(db: Database, f: UsageFilter, limit: number, offset: n
       }),
     ),
   };
+}
+
+/** Bird's-eye overview of all users' usage, live rolling 5h/weekly USD budgets, and provider splits. */
+export function birdseyeUsageOverview(db: Database, opts?: BirdseyeUsageOptions): HubBirdseyeUsageOverview {
+  return queryBirdseyeUsageOverview(db, opts);
 }

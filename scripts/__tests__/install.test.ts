@@ -31,7 +31,7 @@ function releaseFixture() {
   const tools = join(root, "tools");
   for (const dir of [home, temp, tools]) mkdirSync(dir);
   const commands = [
-    "awk", "bash", "cat", "cp", "gzip", "install", "jq", "mkdir", "mktemp", "mv",
+    "awk", "bash", "cat", "cp", "gzip", "install", "jq", "ln", "mkdir", "mktemp", "mv",
     "perl", "python3", "rm", "sha256sum", "shasum", "tar", "unzip",
   ];
   for (const name of commands) {
@@ -162,7 +162,8 @@ describe("Helm installer", () => {
     const result = await fixture.run(["--daemon-only"]);
     expect(result).toMatchObject({ exitCode: 0, stderr: "", stdout: expect.stringContaining("export PATH=") });
     expect(checkedCommand([join(fixture.bin, "helmd")])).toBe("mock helmd\n");
-    expect(readdirSync(fixture.bin)).toEqual(["helmd"]);
+    expect(checkedCommand([join(fixture.bin, "helm")])).toBe("mock helmd\n");
+    expect(readdirSync(fixture.bin).sort()).toEqual(["helm", "helmd"]);
     expect(fixture.requests.map(({ path }) => path)).toEqual([
       fixture.releaseApi + "/latest",
       fixture.downloadDir + "/" + sums,

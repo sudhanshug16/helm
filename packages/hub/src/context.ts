@@ -1,3 +1,4 @@
+import type { HubProviderType } from "@helm/protocol";
 import type { Context } from "hono";
 import type { z } from "zod";
 import type { HubAuth } from "./auth";
@@ -41,6 +42,24 @@ export interface ResolvedCliProxy {
   providers: ProxyProvider[];
 }
 
+/** In-memory pending admin OAuth login session for connecting a native provider account. */
+export interface HubOAuthSession {
+  sessionId: string;
+  providerId: string;
+  providerSlug: string;
+  providerType: HubProviderType;
+  state: string;
+  codeVerifier: string;
+  redirectUri: string;
+  callbackPort: number;
+  callbackPath: string;
+  authorizeUrl: string;
+  label?: string;
+  metadata?: Record<string, unknown>;
+  createdAt: number;
+  expiresAt: number;
+}
+
 /** Shared state every route module receives. */
 export interface HubContext {
   store: HubStore;
@@ -61,6 +80,17 @@ export interface HubContext {
   /** Max accepted clip video upload (`POST /api/clips`), bytes. */
   maxClipBytes: number;
   log: (message: string) => void;
+  /** Pending admin OAuth sessions keyed by `sessionId`. Lazily created via `getOAuthSessions(ctx)`. */
+  oauthSessions?: Map<string, HubOAuthSession>;
+}
+
+/** Return (and lazily initialize) the in-memory OAuth session map on `ctx`, pruning expired entries. */
+export function getOAuthSessions(ctx: HubContext, nowMs: number = Date.now()): Map<string, HubOAuthSession> {
+  if (!ctx.oauthSessions) ctx.oauthSessions = new Map();
+  for (const [id, session] of ctx.oauthSessions) {
+    if (session.expiresAt <= nowMs) ctx.oauthSessions.delete(id);
+  }
+  return ctx.oauthSessions;
 }
 
 /** True when `/proxy/<kind>/<provider>` should go to CLIProxyAPI instead of the vendor API. Dictation always stays direct. */

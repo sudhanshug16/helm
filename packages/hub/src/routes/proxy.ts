@@ -1,7 +1,7 @@
-import type { HubUsageKind } from "@helm/protocol";
+import type { HubUsageKind, HubUserBudgetStatus } from "@helm/protocol";
 import { Hono, type Context } from "hono";
 import { isAdmin, requireUser, type HubEnv } from "../auth";
-import { monthStart, type HubUser } from "../db";
+import { monthStart, type HubUser, type RollingBudgetCheckResult } from "../db";
 import { delegatesToCliProxy, intParam, type HubContext, type ProxyProvider } from "../context";
 import { estimateCacheSavingsUsd, estimateCostUsd } from "../pricing";
 import { normalizeTzOffset, usageAnalytics, usageLogs, type UsageFilter } from "../usage-analytics";
@@ -87,7 +87,48 @@ const STRIPPED_REQUEST_HEADERS = [
 ];
 
 /** Upstream response headers we drop (body is re-framed / decoded by fetch). */
-const STRIPPED_RESPONSE_HEADERS = ["content-encoding", "content-length", "transfer-encoding", "connection", "keep-alive", "set-cookie"];
+export const STRIPPED_RESPONSE_HEADERS = ["content-encoding", "content-length", "transfer-encoding", "connection", "keep-alive", "set-cookie"];
+
+/** Build a standardized HTTP 429 response when a user exceeds a rolling 5h / 7d / monthly USD budget. */
+export function budgetExceededResponse(
+  c: Context<HubEnv>,
+  check: Extract<RollingBudgetCheckResult, { allowed: false }>,
+): Response {
+  const windowLabel = check.window === "5h" ? "5-hour" : check.window === "7d" ? "weekly (7-day)" : "monthly";
+  c.header("Retry-After", String(check.retryAfterSeconds));
+  c.header("x-helm-ratelimit-window", check.window);
+  if (check.resetAt) c.header("x-helm-ratelimit-reset", check.resetAt);
+  return c.json(
+    {
+      error: {
+        type: "hub_rate_limit_exceeded",
+        window: check.window,
+        spentUsd: check.spentUsd,
+        limitUsd: check.limitUsd,
+        resetAt: check.resetAt,
+        retryAfterSeconds: check.retryAfterSeconds,
+        message: `USD budget exceeded for ${windowLabel} window ($${check.spentUsd.toFixed(4)} / $${check.limitUsd.toFixed(2)})`,
+      },
+    },
+    429,
+  );
+}
+
+/** Attach non-blocking `x-helm-budget-*` response headers whenever the user has USD limits configured. */
+export function setBudgetHeaders(headers: Headers, status: HubUserBudgetStatus): void {
+  if (status.window5h.limitUsd !== null) {
+    headers.set("x-helm-budget-5h-used", String(status.window5h.spentUsd));
+    headers.set("x-helm-budget-5h-limit", String(status.window5h.limitUsd));
+  }
+  if (status.windowWeekly.limitUsd !== null) {
+    headers.set("x-helm-budget-7d-used", String(status.windowWeekly.spentUsd));
+    headers.set("x-helm-budget-7d-limit", String(status.windowWeekly.limitUsd));
+  }
+  if (status.windowMonthlyUsd && status.windowMonthlyUsd.limitUsd !== null) {
+    headers.set("x-helm-budget-monthly-used", String(status.windowMonthlyUsd.spentUsd));
+    headers.set("x-helm-budget-monthly-limit", String(status.windowMonthlyUsd.limitUsd));
+  }
+}
 
 // ---------------------------------------------------------------------------
 // Usage extraction
@@ -273,14 +314,14 @@ export function sseUsageTap(onData: (value: unknown) => void): { push: (text: st
 // Request inspection (model + requested service tier)
 // ---------------------------------------------------------------------------
 
-async function inspectRequest(
-  provider: ProxyProvider,
+export async function inspectRequest(
+  provider: string,
   path: string,
   req: Request,
   body: ArrayBuffer | null,
 ): Promise<{ model: string; serviceTier: string }> {
   const gemini = /models\/([^/:]+)/.exec(path);
-  const pathModel = provider === "gemini" && gemini?.[1] ? decodeURIComponent(gemini[1]) : "";
+  const pathModel = (provider === "gemini" || provider === "antigravity") && gemini?.[1] ? decodeURIComponent(gemini[1]) : "";
   if (!body || body.byteLength === 0) return { model: pathModel, serviceTier: "" };
   const contentType = req.headers.get("content-type") ?? "";
   if (contentType.includes("json")) {
@@ -305,7 +346,7 @@ async function inspectRequest(
 }
 
 /** Service tier some upstreams (and CLIProxyAPI) echo as a response header. */
-const headerServiceTier = (headers: Headers): string =>
+export const headerServiceTier = (headers: Headers): string =>
   normalizeServiceTier(headers.get("x-service-tier") ?? headers.get("anthropic-service-tier") ?? headers.get("openai-service-tier"));
 
 // ---------------------------------------------------------------------------
@@ -363,6 +404,10 @@ export function proxyRoutes(ctx: HubContext): Hono<HubEnv> {
     if (user.allowedProviders.length > 0) {
       const allowed = user.allowedProviders.some((p) => p === provider || p === `${kind}:${provider}` || p === `${kind}/${provider}` || p === "*");
       if (!allowed) return c.json({ error: `provider '${provider}' is not allowed for this user` }, 403);
+    }
+    const budgetCheck = kind === "llm" ? ctx.store.checkUserRollingBudget(user) : null;
+    if (budgetCheck && !budgetCheck.allowed) {
+      return budgetExceededResponse(c, budgetCheck);
     }
     if (user.monthlyTokenLimit !== null && user.monthlyTokenLimit !== undefined) {
       const used = ctx.store.tokensUsedSince(user.id, monthStart());
@@ -422,6 +467,7 @@ export function proxyRoutes(ctx: HubContext): Hono<HubEnv> {
     for (const h of STRIPPED_RESPONSE_HEADERS) outHeaders.delete(h);
     outHeaders.set("x-helm-hub-provider", provider);
     outHeaders.set("x-helm-hub-upstream", telemetry.upstream);
+    if (budgetCheck) setBudgetHeaders(outHeaders, budgetCheck.status);
     const contentType = upstream.headers.get("content-type") ?? "";
 
     if (contentType.includes("text/event-stream") && upstream.body) {

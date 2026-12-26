@@ -12,6 +12,7 @@ import { clipRoutes, DEFAULT_MAX_CLIP_BYTES } from "./routes/clips";
 import { debugRoutes } from "./routes/debug";
 import { eventRoutes } from "./routes/events";
 import { ensureBareRepo, gitRoutes, orgRepoPath } from "./routes/git";
+import { providerRoutes } from "./routes/providers";
 import { proxyRoutes, UPSTREAM_KEY_ENV } from "./routes/proxy";
 import { telemetryRoutes } from "./routes/telemetry";
 import { templateRoutes } from "./routes/template";
@@ -134,6 +135,7 @@ export function createHubServer(opts: HubServerOptions): HubServer {
 
   app.route("/", adminRoutes(ctx));
   app.route("/", eventRoutes(ctx));
+  app.route("/", providerRoutes(ctx));
   app.route("/", proxyRoutes(ctx));
   app.route("/", telemetryRoutes(ctx));
   app.route("/", templateRoutes(ctx));

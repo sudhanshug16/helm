@@ -22,6 +22,7 @@ import { ensureBareRepo, userRepoPath } from "./git";
 
 const ProvidersSchema = z.array(z.string().trim().min(1).max(64)).max(32);
 const LimitSchema = z.number().int().nonnegative().nullable();
+const UsdLimitSchema = z.number().finite().nonnegative().nullable();
 
 const CreateUserSchema = z.object({
   email: z.string().trim().toLowerCase().min(3).max(254).regex(/^[^\s@]+@[^\s@]+$/, "invalid email"),
@@ -29,6 +30,9 @@ const CreateUserSchema = z.object({
   role: HubRoleSchema.default("member"),
   allowedProviders: ProvidersSchema.default([]),
   monthlyTokenLimit: LimitSchema.default(null),
+  limit5hUsd: UsdLimitSchema.default(null),
+  limitWeeklyUsd: UsdLimitSchema.default(null),
+  limitMonthlyUsd: UsdLimitSchema.default(null),
   keyLabel: z.string().trim().max(80).default("initial"),
 });
 
@@ -37,6 +41,9 @@ const PatchUserSchema = z.object({
   role: HubRoleSchema.optional(),
   allowedProviders: ProvidersSchema.optional(),
   monthlyTokenLimit: LimitSchema.optional(),
+  limit5hUsd: UsdLimitSchema.optional(),
+  limitWeeklyUsd: UsdLimitSchema.optional(),
+  limitMonthlyUsd: UsdLimitSchema.optional(),
   disabled: z.boolean().optional(),
   /** Issue a new webhook token (invalidates the old webhook URL). */
   rotateWebhookToken: z.boolean().optional(),
@@ -68,21 +75,36 @@ export function adminRoutes(ctx: HubContext): Hono<HubEnv> {
   app.get("/api/me", ctx.auth.requireAuth(), (c) => {
     const user = requireUser(c);
     if (user instanceof Response) return user;
-    return c.json(
-      HubIdentitySchema.parse({
-        userId: user.id,
-        email: user.email,
-        name: user.name,
-        role: user.role,
-        webhookToken: user.webhookToken,
-        webhookBaseUrl: webhookBaseUrl(ctx, user),
-        gitUserRepoUrl: gitUserRepoUrl(ctx, user.id),
-        gitOrgRepoUrl: gitOrgRepoUrl(ctx),
-        allowedProviders: user.allowedProviders,
-        monthlyTokenLimit: user.monthlyTokenLimit,
-        hubVersion: HUB_VERSION,
-      }),
-    );
+    const budget = ctx.store.userBudgetStatus(user);
+    const identity = HubIdentitySchema.parse({
+      userId: user.id,
+      email: user.email,
+      name: user.name,
+      role: user.role,
+      webhookToken: user.webhookToken,
+      webhookBaseUrl: webhookBaseUrl(ctx, user),
+      gitUserRepoUrl: gitUserRepoUrl(ctx, user.id),
+      gitOrgRepoUrl: gitOrgRepoUrl(ctx),
+      allowedProviders: user.allowedProviders,
+      monthlyTokenLimit: user.monthlyTokenLimit,
+      limit5hUsd: user.limit5hUsd,
+      limitWeeklyUsd: user.limitWeeklyUsd,
+      limitMonthlyUsd: user.limitMonthlyUsd,
+      budget,
+      hubVersion: HUB_VERSION,
+    });
+    return c.json({
+      ...identity,
+      user: userView(user),
+      limits: budget,
+    });
+  });
+
+  app.get("/api/me/limits", ctx.auth.requireAuth(), (c) => {
+    const user = requireUser(c);
+    if (user instanceof Response) return user;
+    c.header("Cache-Control", "no-store");
+    return c.json({ limits: ctx.store.userBudgetStatus(user) });
   });
 
   /** Who is this key? Works for the bootstrap admin key too (dashboard uses it). */
@@ -90,6 +112,8 @@ export function adminRoutes(ctx: HubContext): Hono<HubEnv> {
     const p = c.get("principal");
     return c.json({
       kind: p.kind,
+      authKind: p.kind,
+      role: p.kind === "admin" ? "admin" : p.user.role,
       isAdmin: isAdmin(p),
       user: p.kind === "user" ? userView(p.user) : null,
       hubVersion: HUB_VERSION,
@@ -112,6 +136,9 @@ export function adminRoutes(ctx: HubContext): Hono<HubEnv> {
       webhookToken: generateWebhookToken(),
       allowedProviders: input.allowedProviders,
       monthlyTokenLimit: input.monthlyTokenLimit,
+      limit5hUsd: input.limit5hUsd,
+      limitWeeklyUsd: input.limitWeeklyUsd,
+      limitMonthlyUsd: input.limitMonthlyUsd,
     });
     const { record, key } = issueApiKey(ctx.store, user.id, input.keyLabel);
     try {
@@ -235,6 +262,14 @@ export function adminRoutes(ctx: HubContext): Hono<HubEnv> {
   app.get("/api/admin/cliproxy/status", admin, async (c) => {
     c.header("Cache-Control", "no-store");
     return c.json(await cliProxyStatus(ctx));
+  });
+
+  /** Bird's-eye overview of every user's tokens, USD spend, live rolling 5h/weekly budgets, and provider breakdown. */
+  app.get("/api/admin/usage/overview", admin, (c) => {
+    const rawDays = Number.parseInt(c.req.query("days") ?? "", 10);
+    const days = Number.isFinite(rawDays) && rawDays >= 1 ? Math.min(rawDays, 3650) : 30;
+    c.header("Cache-Control", "no-store");
+    return c.json(ctx.store.birdseyeUsageOverview({ days }));
   });
 
   return app;

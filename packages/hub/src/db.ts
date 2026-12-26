@@ -1,15 +1,29 @@
 import { Database } from "bun:sqlite";
 import {
-  type HubEventScope,
   type HubAutomationRunReport,
+  type HubBirdseyeProviderBreakdown,
+  type HubBirdseyeUsageOverview,
+  type HubBirdseyeUserRow,
+  type HubEventScope,
   type HubNPlusOneWarning,
+  type HubProviderAccountSummary,
+  type HubProviderConfig,
+  type HubProviderConfigSummary,
+  type HubProviderSummary,
+  type HubProviderType,
   type HubQueuedEvent,
   type HubRole,
   type HubUsageKind,
   type HubUsageSummaryRow,
+  type HubUserBudgetStatus,
+  type HubUserBudgetWindow,
   type IssueAttachment,
   type IssueReport,
   type IssueStatus,
+  type ProviderQuotaSnapshot,
+  HubProviderSlugSchema,
+  HubProviderTypeSchema,
+  hubProviderProtocol,
   ulid,
 } from "@helm/protocol";
 
@@ -238,6 +252,54 @@ SET value_json = json_remove(
 WHERE json_valid(value_json) AND json_type(value_json, '$.pinnedSharedMacros') = 'array';
 `,
   },
+  {
+    // Native built-in CLIProxyAPI providers + OAuth accounts, per-account usage attribution,
+    // and rolling 5h / weekly / monthly USD user budgets.
+    version: 7,
+    sql: `
+ALTER TABLE hub_users ADD COLUMN limit_5h_usd REAL;
+ALTER TABLE hub_users ADD COLUMN limit_weekly_usd REAL;
+ALTER TABLE hub_users ADD COLUMN limit_monthly_usd REAL;
+ALTER TABLE hub_usage_logs ADD COLUMN account_id TEXT;
+
+CREATE TABLE IF NOT EXISTS hub_providers (
+  id TEXT PRIMARY KEY,
+  slug TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  type TEXT NOT NULL,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  config_json TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS hub_provider_accounts (
+  id TEXT PRIMARY KEY,
+  provider_id TEXT NOT NULL REFERENCES hub_providers(id) ON DELETE CASCADE,
+  label TEXT NOT NULL DEFAULT '',
+  email TEXT,
+  account_id TEXT,
+  project_id TEXT,
+  plan_type TEXT,
+  access_token TEXT NOT NULL,
+  refresh_token TEXT,
+  id_token TEXT,
+  expires_at TEXT,
+  metadata_json TEXT NOT NULL DEFAULT '{}',
+  quota_json TEXT,
+  quota_updated_at TEXT,
+  cooldown_until TEXT,
+  last_used_at TEXT,
+  last_error TEXT,
+  disabled INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_provider_accounts_provider ON hub_provider_accounts(provider_id, disabled);
+CREATE INDEX IF NOT EXISTS idx_usage_logs_account ON hub_usage_logs(account_id, created_at);
+`,
+  },
 ];
 
 export const nowIso = (): string => new Date().toISOString();
@@ -255,9 +317,117 @@ export interface HubUser {
   webhookToken: string;
   allowedProviders: string[];
   monthlyTokenLimit: number | null;
+  limit5hUsd: number | null;
+  limitWeeklyUsd: number | null;
+  limitMonthlyUsd: number | null;
   disabled: boolean;
   createdAt: string;
   updatedAt: string;
+}
+
+export interface HubProvider {
+  id: string;
+  slug: string;
+  name: string;
+  type: HubProviderType;
+  enabled: boolean;
+  config: HubProviderConfig;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface HubProviderAccount {
+  id: string;
+  providerId: string;
+  label: string;
+  email: string | null;
+  accountId: string | null;
+  projectId: string | null;
+  planType: string | null;
+  accessToken: string;
+  refreshToken: string | null;
+  idToken: string | null;
+  expiresAt: string | null;
+  metadata: Record<string, unknown>;
+  quota: ProviderQuotaSnapshot | null;
+  quotaUpdatedAt: string | null;
+  cooldownUntil: string | null;
+  lastUsedAt: string | null;
+  lastError: string | null;
+  disabled: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CreateProviderInput {
+  slug: string;
+  name: string;
+  type: HubProviderType;
+  enabled?: boolean | undefined;
+  config?: HubProviderConfig | undefined;
+}
+
+export interface UpdateProviderPatch {
+  slug?: string | undefined;
+  name?: string | undefined;
+  enabled?: boolean | undefined;
+  config?: HubProviderConfig | undefined;
+}
+
+export interface CreateProviderAccountInput {
+  providerId: string;
+  label?: string | undefined;
+  email?: string | null | undefined;
+  accountId?: string | null | undefined;
+  projectId?: string | null | undefined;
+  planType?: string | null | undefined;
+  accessToken: string;
+  refreshToken?: string | null | undefined;
+  idToken?: string | null | undefined;
+  expiresAt?: string | null | undefined;
+  metadata?: Record<string, unknown> | undefined;
+  quota?: ProviderQuotaSnapshot | null | undefined;
+  quotaUpdatedAt?: string | null | undefined;
+  disabled?: boolean | undefined;
+}
+
+export interface UpdateProviderAccountTokensPatch {
+  accessToken?: string | undefined;
+  refreshToken?: string | null | undefined;
+  idToken?: string | null | undefined;
+  expiresAt?: string | null | undefined;
+  email?: string | null | undefined;
+  accountId?: string | null | undefined;
+  projectId?: string | null | undefined;
+  planType?: string | null | undefined;
+  metadata?: Record<string, unknown> | undefined;
+  clearError?: boolean | undefined;
+}
+
+export interface UpdateProviderAccountPatch {
+  label?: string | undefined;
+  disabled?: boolean | undefined;
+  cooldownUntil?: string | null | undefined;
+  lastError?: string | null | undefined;
+}
+
+export type RollingBudgetWindowKind = "5h" | "7d" | "monthly_usd";
+
+export type RollingBudgetCheckResult =
+  | { allowed: true; status: HubUserBudgetStatus }
+  | {
+      allowed: false;
+      window: RollingBudgetWindowKind;
+      spentUsd: number;
+      limitUsd: number;
+      resetAt: string | null;
+      retryAfterSeconds: number;
+      status: HubUserBudgetStatus;
+    };
+
+export interface BirdseyeUsageOptions {
+  days?: number | undefined;
+  now?: Date | undefined;
 }
 
 export interface HubApiKey {
@@ -376,6 +546,43 @@ interface UserRow {
   webhook_token: string;
   allowed_providers_json: string;
   monthly_token_limit: number | null;
+  limit_5h_usd: number | null;
+  limit_weekly_usd: number | null;
+  limit_monthly_usd: number | null;
+  disabled: number;
+  created_at: string;
+  updated_at: string;
+}
+
+interface ProviderRow {
+  id: string;
+  slug: string;
+  name: string;
+  type: string;
+  enabled: number;
+  config_json: string;
+  created_at: string;
+  updated_at: string;
+}
+
+interface ProviderAccountRow {
+  id: string;
+  provider_id: string;
+  label: string;
+  email: string | null;
+  account_id: string | null;
+  project_id: string | null;
+  plan_type: string | null;
+  access_token: string;
+  refresh_token: string | null;
+  id_token: string | null;
+  expires_at: string | null;
+  metadata_json: string;
+  quota_json: string | null;
+  quota_updated_at: string | null;
+  cooldown_until: string | null;
+  last_used_at: string | null;
+  last_error: string | null;
   disabled: number;
   created_at: string;
   updated_at: string;
@@ -457,10 +664,85 @@ const toUser = (r: UserRow): HubUser => ({
   webhookToken: r.webhook_token,
   allowedProviders: parseJson<string[]>(r.allowed_providers_json, []),
   monthlyTokenLimit: r.monthly_token_limit,
+  limit5hUsd: r.limit_5h_usd ?? null,
+  limitWeeklyUsd: r.limit_weekly_usd ?? null,
+  limitMonthlyUsd: r.limit_monthly_usd ?? null,
   disabled: r.disabled === 1,
   createdAt: r.created_at,
   updatedAt: r.updated_at,
 });
+
+const toProvider = (r: ProviderRow): HubProvider => ({
+  id: r.id,
+  slug: r.slug,
+  name: r.name,
+  type: HubProviderTypeSchema.parse(r.type),
+  enabled: r.enabled === 1,
+  config: parseJson<HubProviderConfig>(r.config_json, {}),
+  createdAt: r.created_at,
+  updatedAt: r.updated_at,
+});
+
+const toProviderAccount = (r: ProviderAccountRow): HubProviderAccount => ({
+  id: r.id,
+  providerId: r.provider_id,
+  label: r.label,
+  email: r.email,
+  accountId: r.account_id,
+  projectId: r.project_id,
+  planType: r.plan_type,
+  accessToken: r.access_token,
+  refreshToken: r.refresh_token,
+  idToken: r.id_token,
+  expiresAt: r.expires_at,
+  metadata: parseJson<Record<string, unknown>>(r.metadata_json, {}),
+  quota: r.quota_json ? parseJson<ProviderQuotaSnapshot | null>(r.quota_json, null) : null,
+  quotaUpdatedAt: r.quota_updated_at,
+  cooldownUntil: r.cooldown_until,
+  lastUsedAt: r.last_used_at,
+  lastError: r.last_error,
+  disabled: r.disabled === 1,
+  createdAt: r.created_at,
+  updatedAt: r.updated_at,
+});
+
+/** Strip secret token / metadata material from a provider account row. */
+export function sanitizeProviderAccount(account: HubProviderAccount): HubProviderAccountSummary {
+  return {
+    id: account.id,
+    providerId: account.providerId,
+    label: account.label,
+    email: account.email,
+    accountId: account.accountId,
+    projectId: account.projectId,
+    planType: account.planType,
+    expiresAt: account.expiresAt,
+    quota: account.quota,
+    quotaUpdatedAt: account.quotaUpdatedAt,
+    cooldownUntil: account.cooldownUntil,
+    lastUsedAt: account.lastUsedAt,
+    lastError: account.lastError,
+    disabled: account.disabled,
+    createdAt: account.createdAt,
+    updatedAt: account.updatedAt,
+  };
+}
+
+/** Produce a secret-free summary of a provider's config (never exposes `apiKey`, `oauthClientSecret`, or `headers`). */
+export function summarizeProviderConfig(provider: Pick<HubProvider, "type" | "config">): HubProviderConfigSummary | undefined {
+  const out: HubProviderConfigSummary = {};
+  if (provider.config.baseUrl) out.baseUrl = provider.config.baseUrl;
+  if (provider.type === "openai_compatible" || provider.config.apiKey !== undefined) {
+    out.hasApiKey = Boolean(provider.config.apiKey && provider.config.apiKey.length > 0);
+  }
+  if (provider.config.models && provider.config.models.length > 0) out.models = [...provider.config.models];
+  if (provider.config.clientVariant) out.clientVariant = provider.config.clientVariant;
+  if (provider.config.oauthClientId) out.oauthClientId = provider.config.oauthClientId;
+  if (provider.type === "antigravity" || provider.config.oauthClientSecret !== undefined) {
+    out.hasOAuthClientSecret = Boolean(provider.config.oauthClientSecret && provider.config.oauthClientSecret.length > 0);
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
 
 const toKey = (r: KeyRow): HubApiKey => ({
   id: r.id,
@@ -533,6 +815,253 @@ export function monthStart(at: Date = new Date()): string {
   return new Date(Date.UTC(at.getUTCFullYear(), at.getUTCMonth(), 1)).toISOString();
 }
 
+/** First instant (UTC) of the month immediately following `at`. */
+export function nextMonthStart(at: Date = new Date()): string {
+  return new Date(Date.UTC(at.getUTCFullYear(), at.getUTCMonth() + 1, 1)).toISOString();
+}
+
+export const WINDOW_5H_MS = 5 * 3_600_000;
+export const WINDOW_7D_MS = 7 * 86_400_000;
+
+function buildBudgetWindow(spentRaw: number | null | undefined, limitUsd: number | null, resetAt: string | null): HubUserBudgetWindow {
+  const spentUsd = Math.max(0, roundUsd(spentRaw ?? 0));
+  if (limitUsd === null) {
+    return { spentUsd, limitUsd: null, remainingUsd: null, utilizationPercent: null, resetAt };
+  }
+  const remainingUsd = Math.max(0, roundUsd(limitUsd - spentUsd));
+  const utilizationPercent = limitUsd > 0 ? Math.round((spentUsd / limitUsd) * 10_000) / 100 : spentUsd > 0 ? 100 : 0;
+  return { spentUsd, limitUsd, remainingUsd, utilizationPercent, resetAt };
+}
+
+function rollingResetAt(oldestSpendAt: string | null | undefined, windowMs: number): string | null {
+  if (!oldestSpendAt) return null;
+  const parsed = Date.parse(oldestSpendAt);
+  if (Number.isNaN(parsed)) return null;
+  return new Date(parsed + windowMs).toISOString();
+}
+
+/** Query the bird's-eye overview directly against `db` (shared by `HubStore` and `usage-analytics.ts`). */
+export function queryBirdseyeUsageOverview(db: Database, opts: BirdseyeUsageOptions = {}): HubBirdseyeUsageOverview {
+  const now = opts.now ?? new Date();
+  const nowMs = now.getTime();
+  const days = Math.max(1, Math.min(3650, Math.floor(opts.days ?? 30)));
+  const since = new Date(nowMs - days * 86_400_000).toISOString();
+  const generatedAt = now.toISOString();
+  const cutoff5h = new Date(nowMs - WINDOW_5H_MS).toISOString();
+  const cutoff7d = new Date(nowMs - WINDOW_7D_MS).toISOString();
+  const monthCutoff = monthStart(now);
+  const monthReset = nextMonthStart(now);
+
+  const allUsers = (db.query("SELECT * FROM hub_users ORDER BY created_at ASC").all() as UserRow[]).map(toUser);
+
+  interface UserRangeAgg {
+    user_id: string;
+    requests: number | null;
+    errors: number | null;
+    input_tokens: number | null;
+    output_tokens: number | null;
+    cache_read_tokens: number | null;
+    cache_write_tokens: number | null;
+    reasoning_tokens: number | null;
+    cost: number | null;
+    last_used_at: string | null;
+  }
+  const rangeByUser = new Map<string, UserRangeAgg>();
+  for (const r of db
+    .query(
+      `SELECT user_id, SUM(requests) AS requests,
+         SUM(CASE WHEN status_code >= 400 THEN requests ELSE 0 END) AS errors,
+         SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens,
+         SUM(cache_read_tokens) AS cache_read_tokens, SUM(cache_write_tokens) AS cache_write_tokens,
+         SUM(reasoning_tokens) AS reasoning_tokens, SUM(estimated_cost_usd) AS cost,
+         MAX(created_at) AS last_used_at
+       FROM hub_usage_logs WHERE created_at >= ? GROUP BY user_id`,
+    )
+    .all(since) as UserRangeAgg[]) {
+    rangeByUser.set(r.user_id, r);
+  }
+
+  interface ProviderAgg {
+    user_id?: string;
+    provider: string;
+    requests: number | null;
+    input_tokens: number | null;
+    output_tokens: number | null;
+    cache_read_tokens: number | null;
+    cache_write_tokens: number | null;
+    reasoning_tokens: number | null;
+    cost: number | null;
+  }
+  const toProviderBreakdown = (r: ProviderAgg): HubBirdseyeProviderBreakdown => {
+    const inputTokens = r.input_tokens ?? 0;
+    const outputTokens = r.output_tokens ?? 0;
+    return {
+      provider: r.provider,
+      requests: r.requests ?? 0,
+      inputTokens,
+      outputTokens,
+      cacheReadTokens: r.cache_read_tokens ?? 0,
+      cacheWriteTokens: r.cache_write_tokens ?? 0,
+      reasoningTokens: r.reasoning_tokens ?? 0,
+      totalTokens: inputTokens + outputTokens,
+      costUsd: roundUsd(r.cost ?? 0),
+    };
+  };
+
+  const userProviders = new Map<string, HubBirdseyeProviderBreakdown[]>();
+  for (const r of db
+    .query(
+      `SELECT user_id, provider, SUM(requests) AS requests,
+         SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens,
+         SUM(cache_read_tokens) AS cache_read_tokens, SUM(cache_write_tokens) AS cache_write_tokens,
+         SUM(reasoning_tokens) AS reasoning_tokens, SUM(estimated_cost_usd) AS cost
+       FROM hub_usage_logs WHERE created_at >= ?
+       GROUP BY user_id, provider
+       ORDER BY cost DESC, (SUM(input_tokens) + SUM(output_tokens)) DESC, provider ASC`,
+    )
+    .all(since) as (ProviderAgg & { user_id: string })[]) {
+    const list = userProviders.get(r.user_id) ?? [];
+    list.push(toProviderBreakdown(r));
+    userProviders.set(r.user_id, list);
+  }
+
+  const byProvider = (
+    db
+      .query(
+        `SELECT provider, SUM(requests) AS requests,
+           SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens,
+           SUM(cache_read_tokens) AS cache_read_tokens, SUM(cache_write_tokens) AS cache_write_tokens,
+           SUM(reasoning_tokens) AS reasoning_tokens, SUM(estimated_cost_usd) AS cost
+         FROM hub_usage_logs WHERE created_at >= ?
+         GROUP BY provider
+         ORDER BY cost DESC, (SUM(input_tokens) + SUM(output_tokens)) DESC, provider ASC`,
+      )
+      .all(since) as ProviderAgg[]
+  ).map(toProviderBreakdown);
+
+  interface RollingSpendRow {
+    user_id: string;
+    spent: number | null;
+    oldest: string | null;
+  }
+  const spend5h = new Map<string, RollingSpendRow>();
+  for (const r of db
+    .query(
+      `SELECT user_id, SUM(estimated_cost_usd) AS spent,
+         MIN(CASE WHEN estimated_cost_usd > 0 THEN created_at END) AS oldest
+       FROM hub_usage_logs WHERE created_at >= ? GROUP BY user_id`,
+    )
+    .all(cutoff5h) as RollingSpendRow[]) {
+    spend5h.set(r.user_id, r);
+  }
+
+  const spend7d = new Map<string, RollingSpendRow>();
+  for (const r of db
+    .query(
+      `SELECT user_id, SUM(estimated_cost_usd) AS spent,
+         MIN(CASE WHEN estimated_cost_usd > 0 THEN created_at END) AS oldest
+       FROM hub_usage_logs WHERE created_at >= ? GROUP BY user_id`,
+    )
+    .all(cutoff7d) as RollingSpendRow[]) {
+    spend7d.set(r.user_id, r);
+  }
+
+  interface MonthlyRow {
+    user_id: string;
+    spent: number | null;
+    tokens: number | null;
+  }
+  const spendMonth = new Map<string, MonthlyRow>();
+  for (const r of db
+    .query(
+      `SELECT user_id, SUM(estimated_cost_usd) AS spent, SUM(input_tokens + output_tokens) AS tokens
+       FROM hub_usage_logs WHERE created_at >= ? GROUP BY user_id`,
+    )
+    .all(monthCutoff) as MonthlyRow[]) {
+    spendMonth.set(r.user_id, r);
+  }
+
+  const users: HubBirdseyeUserRow[] = allUsers.map((u) => {
+    const r = rangeByUser.get(u.id);
+    const s5 = spend5h.get(u.id);
+    const s7 = spend7d.get(u.id);
+    const sm = spendMonth.get(u.id);
+    const monthSpent = sm?.spent ?? 0;
+    const budget: HubUserBudgetStatus = {
+      window5h: buildBudgetWindow(s5?.spent, u.limit5hUsd, rollingResetAt(s5?.oldest, WINDOW_5H_MS)),
+      windowWeekly: buildBudgetWindow(s7?.spent, u.limitWeeklyUsd, rollingResetAt(s7?.oldest, WINDOW_7D_MS)),
+      windowMonthlyUsd: buildBudgetWindow(
+        monthSpent,
+        u.limitMonthlyUsd,
+        monthSpent > 0 || u.limitMonthlyUsd !== null ? monthReset : null,
+      ),
+      monthlyTokens: { used: sm?.tokens ?? 0, limit: u.monthlyTokenLimit },
+    };
+    const inputTokens = r?.input_tokens ?? 0;
+    const outputTokens = r?.output_tokens ?? 0;
+    return {
+      userId: u.id,
+      userName: u.name,
+      email: u.email,
+      role: u.role,
+      disabled: u.disabled,
+      budget,
+      requests: r?.requests ?? 0,
+      errors: r?.errors ?? 0,
+      inputTokens,
+      outputTokens,
+      cacheReadTokens: r?.cache_read_tokens ?? 0,
+      cacheWriteTokens: r?.cache_write_tokens ?? 0,
+      reasoningTokens: r?.reasoning_tokens ?? 0,
+      totalTokens: inputTokens + outputTokens,
+      costUsd: roundUsd(r?.cost ?? 0),
+      lastUsedAt: r?.last_used_at ?? null,
+      byProvider: userProviders.get(u.id) ?? [],
+    };
+  });
+
+  users.sort((a, b) => b.costUsd - a.costUsd || b.totalTokens - a.totalTokens || a.userName.localeCompare(b.userName));
+
+  const totalsRow = db
+    .query(
+      `SELECT SUM(requests) AS requests,
+         SUM(CASE WHEN status_code >= 400 THEN requests ELSE 0 END) AS errors,
+         SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens,
+         SUM(cache_read_tokens) AS cache_read_tokens, SUM(cache_write_tokens) AS cache_write_tokens,
+         SUM(reasoning_tokens) AS reasoning_tokens, SUM(estimated_cost_usd) AS cost
+       FROM hub_usage_logs WHERE created_at >= ?`,
+    )
+    .get(since) as Omit<UserRangeAgg, "user_id" | "last_used_at"> | null;
+
+  const totalSpent5h = (db.query("SELECT SUM(estimated_cost_usd) AS s FROM hub_usage_logs WHERE created_at >= ?").get(cutoff5h) as { s: number | null })?.s ?? 0;
+  const totalSpent7d = (db.query("SELECT SUM(estimated_cost_usd) AS s FROM hub_usage_logs WHERE created_at >= ?").get(cutoff7d) as { s: number | null })?.s ?? 0;
+  const totalInput = totalsRow?.input_tokens ?? 0;
+  const totalOutput = totalsRow?.output_tokens ?? 0;
+
+  return {
+    days,
+    since,
+    generatedAt,
+    totals: {
+      users: allUsers.length,
+      activeUsers: users.filter((u) => u.requests > 0).length,
+      requests: totalsRow?.requests ?? 0,
+      errors: totalsRow?.errors ?? 0,
+      inputTokens: totalInput,
+      outputTokens: totalOutput,
+      cacheReadTokens: totalsRow?.cache_read_tokens ?? 0,
+      cacheWriteTokens: totalsRow?.cache_write_tokens ?? 0,
+      reasoningTokens: totalsRow?.reasoning_tokens ?? 0,
+      totalTokens: totalInput + totalOutput,
+      costUsd: roundUsd(totalsRow?.cost ?? 0),
+      spent5hUsd: roundUsd(totalSpent5h),
+      spentWeeklyUsd: roundUsd(totalSpent7d),
+    },
+    byProvider,
+    users,
+  };
+}
+
 /** `avgLatencyMs` covers only requests that recorded a latency; `errorCount` counts upstream HTTP status >= 400. */
 export type UsageTotals = Required<Omit<HubUsageSummaryRow, "userId" | "userName" | "provider" | "model" | "kind">>;
 
@@ -555,6 +1084,8 @@ export interface UsageLogInput {
   serviceTier?: string;
   /** `cliproxyapi` | `direct`; '' when unknown. */
   upstream?: string;
+  /** Connected provider account id (`acc_...`), when served via a native CLIProxyAPI account. */
+  accountId?: string | null;
   statusCode?: number;
   latencyMs?: number;
   ttftMs?: number | null;
@@ -773,13 +1304,17 @@ export class HubStore {
     webhookToken: string;
     allowedProviders: string[];
     monthlyTokenLimit: number | null;
+    limit5hUsd?: number | null;
+    limitWeeklyUsd?: number | null;
+    limitMonthlyUsd?: number | null;
   }): HubUser {
     const now = nowIso();
     const id = newHubId("usr");
     this.raw
       .query(
-        `INSERT INTO hub_users (id, email, name, role, webhook_token, allowed_providers_json, monthly_token_limit, disabled, created_at, updated_at)
-         VALUES ($id, $email, $name, $role, $token, $providers, $limit, 0, $now, $now)`,
+        `INSERT INTO hub_users (id, email, name, role, webhook_token, allowed_providers_json, monthly_token_limit,
+           limit_5h_usd, limit_weekly_usd, limit_monthly_usd, disabled, created_at, updated_at)
+         VALUES ($id, $email, $name, $role, $token, $providers, $limit, $limit5h, $limitWeekly, $limitMonthly, 0, $now, $now)`,
       )
       .run({
         id,
@@ -789,6 +1324,9 @@ export class HubStore {
         token: input.webhookToken,
         providers: JSON.stringify(input.allowedProviders),
         limit: input.monthlyTokenLimit,
+        limit5h: input.limit5hUsd ?? null,
+        limitWeekly: input.limitWeeklyUsd ?? null,
+        limitMonthly: input.limitMonthlyUsd ?? null,
         now,
       });
     return this.getUser(id) as HubUser;
@@ -815,15 +1353,22 @@ export class HubStore {
 
   updateUser(
     id: string,
-    patch: Partial<Pick<HubUser, "name" | "role" | "allowedProviders" | "monthlyTokenLimit" | "disabled" | "webhookToken">>,
+    patch: Partial<
+      Pick<
+        HubUser,
+        "name" | "role" | "allowedProviders" | "monthlyTokenLimit" | "limit5hUsd" | "limitWeeklyUsd" | "limitMonthlyUsd" | "disabled" | "webhookToken"
+      >
+    >,
   ): HubUser | null {
     const current = this.getUser(id);
     if (!current) return null;
-    const next = { ...current, ...patch };
+    const defined = Object.fromEntries(Object.entries(patch).filter(([, v]) => v !== undefined));
+    const next = { ...current, ...defined };
     this.raw
       .query(
         `UPDATE hub_users SET name = $name, role = $role, allowed_providers_json = $providers,
-           monthly_token_limit = $limit, disabled = $disabled, webhook_token = $token, updated_at = $now WHERE id = $id`,
+           monthly_token_limit = $limit, limit_5h_usd = $limit5h, limit_weekly_usd = $limitWeekly,
+           limit_monthly_usd = $limitMonthly, disabled = $disabled, webhook_token = $token, updated_at = $now WHERE id = $id`,
       )
       .run({
         id,
@@ -831,6 +1376,9 @@ export class HubStore {
         role: next.role,
         providers: JSON.stringify(next.allowedProviders),
         limit: next.monthlyTokenLimit,
+        limit5h: next.limit5hUsd,
+        limitWeekly: next.limitWeeklyUsd,
+        limitMonthly: next.limitMonthlyUsd,
         disabled: next.disabled ? 1 : 0,
         token: next.webhookToken,
         now: nowIso(),
@@ -1182,9 +1730,9 @@ export class HubStore {
       .query(
         `INSERT INTO hub_usage_logs (id, user_id, kind, provider, model, requests, input_tokens, output_tokens, audio_seconds,
            estimated_cost_usd, cache_read_tokens, cache_write_tokens, reasoning_tokens, cache_savings_usd, service_tier, upstream,
-           status_code, latency_ms, ttft_ms, created_at)
+           account_id, status_code, latency_ms, ttft_ms, created_at)
          VALUES ($id, $user, $kind, $provider, $model, $requests, $input, $output, $audio, $cost, $cacheRead, $cacheWrite, $reasoning,
-           $savings, $tier, $upstream, $status, $latency, $ttft, $now)`,
+           $savings, $tier, $upstream, $accountId, $status, $latency, $ttft, $now)`,
       )
       .run({
         id: newHubId("use"),
@@ -1203,6 +1751,7 @@ export class HubStore {
         savings: input.estimatedCacheSavingsUsd ?? 0,
         tier: input.serviceTier ?? "",
         upstream: input.upstream ?? "",
+        accountId: input.accountId ?? null,
         status: input.statusCode ?? 200,
         latency: Math.max(0, Math.round(input.latencyMs ?? 0)),
         ttft: input.ttftMs == null ? null : Math.max(0, Math.round(input.ttftMs)),
@@ -1260,5 +1809,440 @@ export class HubStore {
       )
       .all(since) as (UsageAggRow & { key: string })[];
     return rows.map((r) => ({ key: r.key, ...toTotals(r) }));
+  }
+
+  // -- native providers & accounts -----------------------------------------
+
+  listProviders(): HubProvider[] {
+    return (this.raw.query("SELECT * FROM hub_providers ORDER BY created_at ASC, slug ASC").all() as ProviderRow[]).map(toProvider);
+  }
+
+  /** Look up a provider by `id` OR `slug` (preferring an exact `id` match). */
+  getProvider(idOrSlug: string): HubProvider | null {
+    const row = this.raw
+      .query("SELECT * FROM hub_providers WHERE id = $v OR slug = $v ORDER BY CASE WHEN id = $v THEN 0 ELSE 1 END LIMIT 1")
+      .get({ v: idOrSlug }) as ProviderRow | null;
+    return row ? toProvider(row) : null;
+  }
+
+  getProviderBySlug(slug: string): HubProvider | null {
+    const row = this.raw.query("SELECT * FROM hub_providers WHERE slug = ?").get(slug) as ProviderRow | null;
+    return row ? toProvider(row) : null;
+  }
+
+  createProvider(input: CreateProviderInput): HubProvider {
+    const slug = HubProviderSlugSchema.parse(input.slug.trim());
+    const type = HubProviderTypeSchema.parse(input.type);
+    const name = input.name.trim();
+    if (!name) throw new Error("provider name must not be empty");
+    const id = newHubId("prv");
+    const now = nowIso();
+    this.raw
+      .query(
+        `INSERT INTO hub_providers (id, slug, name, type, enabled, config_json, created_at, updated_at)
+         VALUES ($id, $slug, $name, $type, $enabled, $config, $now, $now)`,
+      )
+      .run({
+        id,
+        slug,
+        name,
+        type,
+        enabled: input.enabled === false ? 0 : 1,
+        config: JSON.stringify(input.config ?? {}),
+        now,
+      });
+    return this.getProvider(id) as HubProvider;
+  }
+
+  updateProvider(idOrSlug: string, patch: UpdateProviderPatch): HubProvider | null {
+    const current = this.getProvider(idOrSlug);
+    if (!current) return null;
+    const slug = patch.slug !== undefined ? HubProviderSlugSchema.parse(patch.slug.trim()) : current.slug;
+    const name = patch.name !== undefined ? patch.name.trim() : current.name;
+    if (!name) throw new Error("provider name must not be empty");
+    const enabled = patch.enabled !== undefined ? patch.enabled : current.enabled;
+    const config: HubProviderConfig =
+      patch.config !== undefined
+        ? {
+            ...current.config,
+            ...Object.fromEntries(Object.entries(patch.config).filter(([, v]) => v !== undefined)),
+          }
+        : current.config;
+    this.raw
+      .query(
+        `UPDATE hub_providers SET slug = $slug, name = $name, enabled = $enabled, config_json = $config, updated_at = $now WHERE id = $id`,
+      )
+      .run({
+        id: current.id,
+        slug,
+        name,
+        enabled: enabled ? 1 : 0,
+        config: JSON.stringify(config),
+        now: nowIso(),
+      });
+    return this.getProvider(current.id);
+  }
+
+  deleteProvider(idOrSlug: string): boolean {
+    const current = this.getProvider(idOrSlug);
+    if (!current) return false;
+    return this.raw.query("DELETE FROM hub_providers WHERE id = ?").run(current.id).changes > 0;
+  }
+
+  /**
+   * Secret-free provider summary for public/admin endpoints.
+   * `activeAccountCount` counts enabled accounts whose cooldown is absent or expired.
+   */
+  summarizeProvider(provider: HubProvider, publicUrl: string, includeAccounts = false, now: Date = new Date()): HubProviderSummary {
+    const accounts = this.listProviderAccounts(provider.id);
+    const nowMs = now.getTime();
+    const activeAccountCount = accounts.filter((a) => {
+      if (a.disabled) return false;
+      if (!a.cooldownUntil) return true;
+      const cd = Date.parse(a.cooldownUntil);
+      return Number.isNaN(cd) || cd <= nowMs;
+    }).length;
+    const base = publicUrl.replace(/\/+$/, "");
+    const configSummary = summarizeProviderConfig(provider);
+    return {
+      id: provider.id,
+      slug: provider.slug,
+      name: provider.name,
+      type: provider.type,
+      enabled: provider.enabled,
+      endpointUrl: `${base}/p/${provider.slug}`,
+      protocol: hubProviderProtocol(provider.type),
+      ...(provider.config.models && provider.config.models.length > 0 ? { models: [...provider.config.models] } : {}),
+      ...(configSummary ? { configSummary } : {}),
+      accountCount: accounts.length,
+      activeAccountCount,
+      ...(includeAccounts ? { accounts: accounts.map(sanitizeProviderAccount) } : {}),
+      createdAt: provider.createdAt,
+      updatedAt: provider.updatedAt,
+    };
+  }
+
+  listProviderAccounts(providerId: string): HubProviderAccount[] {
+    return (
+      this.raw.query("SELECT * FROM hub_provider_accounts WHERE provider_id = ? ORDER BY created_at ASC, id ASC").all(providerId) as ProviderAccountRow[]
+    ).map(toProviderAccount);
+  }
+
+  listAllProviderAccounts(): HubProviderAccount[] {
+    return (this.raw.query("SELECT * FROM hub_provider_accounts ORDER BY provider_id ASC, created_at ASC, id ASC").all() as ProviderAccountRow[]).map(
+      toProviderAccount,
+    );
+  }
+
+  /** Enabled, non-cooled-down accounts for a provider ordered least-recently-used first. */
+  selectAvailableProviderAccounts(providerId: string, now: Date = new Date()): HubProviderAccount[] {
+    const nowMs = now.getTime();
+    return this.listProviderAccounts(providerId)
+      .filter((a) => {
+        if (a.disabled) return false;
+        if (!a.cooldownUntil) return true;
+        const cd = Date.parse(a.cooldownUntil);
+        return Number.isNaN(cd) || cd <= nowMs;
+      })
+      .sort((a, b) => {
+        if (!a.lastUsedAt && !b.lastUsedAt) return a.createdAt.localeCompare(b.createdAt);
+        if (!a.lastUsedAt) return -1;
+        if (!b.lastUsedAt) return 1;
+        return a.lastUsedAt.localeCompare(b.lastUsedAt) || a.createdAt.localeCompare(b.createdAt);
+      });
+  }
+
+  getProviderAccount(accountId: string): HubProviderAccount | null {
+    const row = this.raw.query("SELECT * FROM hub_provider_accounts WHERE id = ?").get(accountId) as ProviderAccountRow | null;
+    return row ? toProviderAccount(row) : null;
+  }
+
+  createProviderAccount(input: CreateProviderAccountInput): HubProviderAccount {
+    const id = newHubId("acc");
+    const now = nowIso();
+    const quotaUpdatedAt = input.quotaUpdatedAt !== undefined ? input.quotaUpdatedAt : input.quota ? input.quota.fetchedAt || now : null;
+    this.raw
+      .query(
+        `INSERT INTO hub_provider_accounts (
+           id, provider_id, label, email, account_id, project_id, plan_type,
+           access_token, refresh_token, id_token, expires_at, metadata_json,
+           quota_json, quota_updated_at, disabled, created_at, updated_at
+         )
+         VALUES (
+           $id, $providerId, $label, $email, $accountId, $projectId, $planType,
+           $accessToken, $refreshToken, $idToken, $expiresAt, $metadata,
+           $quota, $quotaUpdatedAt, $disabled, $now, $now
+         )`,
+      )
+      .run({
+        id,
+        providerId: input.providerId,
+        label: (input.label ?? "").trim(),
+        email: input.email ?? null,
+        accountId: input.accountId ?? null,
+        projectId: input.projectId ?? null,
+        planType: input.planType ?? null,
+        accessToken: input.accessToken,
+        refreshToken: input.refreshToken ?? null,
+        idToken: input.idToken ?? null,
+        expiresAt: input.expiresAt ?? null,
+        metadata: JSON.stringify(input.metadata ?? {}),
+        quota: input.quota ? JSON.stringify(input.quota) : null,
+        quotaUpdatedAt,
+        disabled: input.disabled ? 1 : 0,
+        now,
+      });
+    return this.getProviderAccount(id) as HubProviderAccount;
+  }
+
+  /**
+   * Insert a provider account, or update an existing account under the same provider
+   * when `(providerId, accountId)` or `(providerId, lower(email))` already matches
+   * so re-authenticating updates tokens cleanly instead of creating duplicates.
+   */
+  upsertProviderAccount(input: CreateProviderAccountInput): HubProviderAccount {
+    let existingRow: ProviderAccountRow | null = null;
+    if (input.accountId) {
+      existingRow = this.raw
+        .query("SELECT * FROM hub_provider_accounts WHERE provider_id = ? AND account_id = ? LIMIT 1")
+        .get(input.providerId, input.accountId) as ProviderAccountRow | null;
+    }
+    if (!existingRow && input.email) {
+      existingRow = this.raw
+        .query("SELECT * FROM hub_provider_accounts WHERE provider_id = ? AND LOWER(email) = LOWER(?) LIMIT 1")
+        .get(input.providerId, input.email) as ProviderAccountRow | null;
+    }
+    if (!existingRow) return this.createProviderAccount(input);
+
+    const existing = toProviderAccount(existingRow);
+    const now = nowIso();
+    const label = input.label !== undefined && input.label.trim() !== "" ? input.label.trim() : existing.label;
+    const quota = input.quota !== undefined ? input.quota : existing.quota;
+    const quotaUpdatedAt =
+      input.quotaUpdatedAt !== undefined
+        ? input.quotaUpdatedAt
+        : input.quota
+          ? input.quota.fetchedAt || now
+          : existing.quotaUpdatedAt;
+
+    this.raw
+      .query(
+        `UPDATE hub_provider_accounts
+         SET label = $label, email = $email, account_id = $accountId, project_id = $projectId, plan_type = $planType,
+             access_token = $accessToken, refresh_token = $refreshToken, id_token = $idToken, expires_at = $expiresAt,
+             metadata_json = $metadata, quota_json = $quota, quota_updated_at = $quotaUpdatedAt,
+             cooldown_until = NULL, last_error = NULL, disabled = $disabled, updated_at = $now
+         WHERE id = $id`,
+      )
+      .run({
+        id: existing.id,
+        label,
+        email: input.email ?? existing.email,
+        accountId: input.accountId ?? existing.accountId,
+        projectId: input.projectId ?? existing.projectId,
+        planType: input.planType ?? existing.planType,
+        accessToken: input.accessToken,
+        refreshToken: input.refreshToken ?? existing.refreshToken,
+        idToken: input.idToken ?? existing.idToken,
+        expiresAt: input.expiresAt !== undefined ? input.expiresAt : existing.expiresAt,
+        metadata: JSON.stringify({ ...existing.metadata, ...(input.metadata ?? {}) }),
+        quota: quota ? JSON.stringify(quota) : null,
+        quotaUpdatedAt,
+        disabled: input.disabled !== undefined ? (input.disabled ? 1 : 0) : existing.disabled ? 1 : 0,
+        now,
+      });
+    return this.getProviderAccount(existing.id) as HubProviderAccount;
+  }
+
+  updateProviderAccountTokens(accountId: string, patch: UpdateProviderAccountTokensPatch): HubProviderAccount | null {
+    const existing = this.getProviderAccount(accountId);
+    if (!existing) return null;
+    const clearError = patch.clearError === true;
+    this.raw
+      .query(
+        `UPDATE hub_provider_accounts
+         SET access_token = $accessToken, refresh_token = $refreshToken, id_token = $idToken, expires_at = $expiresAt,
+             email = $email, account_id = $accountId, project_id = $projectId, plan_type = $planType,
+             metadata_json = $metadata, cooldown_until = $cooldown, last_error = $lastError, updated_at = $now
+         WHERE id = $id`,
+      )
+      .run({
+        id: existing.id,
+        accessToken: patch.accessToken !== undefined ? patch.accessToken : existing.accessToken,
+        refreshToken: patch.refreshToken !== undefined ? patch.refreshToken : existing.refreshToken,
+        idToken: patch.idToken !== undefined ? patch.idToken : existing.idToken,
+        expiresAt: patch.expiresAt !== undefined ? patch.expiresAt : existing.expiresAt,
+        email: patch.email !== undefined ? patch.email : existing.email,
+        accountId: patch.accountId !== undefined ? patch.accountId : existing.accountId,
+        projectId: patch.projectId !== undefined ? patch.projectId : existing.projectId,
+        planType: patch.planType !== undefined ? patch.planType : existing.planType,
+        metadata: JSON.stringify(patch.metadata ? { ...existing.metadata, ...patch.metadata } : existing.metadata),
+        cooldown: clearError ? null : existing.cooldownUntil,
+        lastError: clearError ? null : existing.lastError,
+        now: nowIso(),
+      });
+    return this.getProviderAccount(existing.id);
+  }
+
+  updateProviderAccountQuota(accountId: string, quota: ProviderQuotaSnapshot, fetchedAt?: string): HubProviderAccount | null {
+    const existing = this.getProviderAccount(accountId);
+    if (!existing) return null;
+    const now = nowIso();
+    const at = fetchedAt ?? quota.fetchedAt ?? now;
+    const planType = quota.planType ? quota.planType : existing.planType;
+    this.raw
+      .query(
+        `UPDATE hub_provider_accounts
+         SET quota_json = $quota, quota_updated_at = $at, plan_type = $planType, updated_at = $now
+         WHERE id = $id`,
+      )
+      .run({
+        id: existing.id,
+        quota: JSON.stringify(quota),
+        at,
+        planType,
+        now,
+      });
+    return this.getProviderAccount(existing.id);
+  }
+
+  markProviderAccountUsed(accountId: string, at?: string): void {
+    const now = nowIso();
+    const ts = at ?? now;
+    this.raw
+      .query("UPDATE hub_provider_accounts SET last_used_at = $ts, last_error = NULL, updated_at = $now WHERE id = $id")
+      .run({ id: accountId, ts, now });
+  }
+
+  markProviderAccountError(accountId: string, error: string, cooldownUntil?: string | null): void {
+    const now = nowIso();
+    if (cooldownUntil === undefined) {
+      this.raw
+        .query("UPDATE hub_provider_accounts SET last_error = $error, updated_at = $now WHERE id = $id")
+        .run({ id: accountId, error, now });
+      return;
+    }
+    this.raw
+      .query("UPDATE hub_provider_accounts SET last_error = $error, cooldown_until = $cooldown, updated_at = $now WHERE id = $id")
+      .run({ id: accountId, error, cooldown: cooldownUntil, now });
+  }
+
+  updateProviderAccount(accountId: string, patch: UpdateProviderAccountPatch): HubProviderAccount | null {
+    const existing = this.getProviderAccount(accountId);
+    if (!existing) return null;
+    this.raw
+      .query(
+        `UPDATE hub_provider_accounts
+         SET label = $label, disabled = $disabled, cooldown_until = $cooldown, last_error = $lastError, updated_at = $now
+         WHERE id = $id`,
+      )
+      .run({
+        id: existing.id,
+        label: patch.label !== undefined ? patch.label.trim() : existing.label,
+        disabled: patch.disabled !== undefined ? (patch.disabled ? 1 : 0) : existing.disabled ? 1 : 0,
+        cooldown: patch.cooldownUntil !== undefined ? patch.cooldownUntil : existing.cooldownUntil,
+        lastError: patch.lastError !== undefined ? patch.lastError : existing.lastError,
+        now: nowIso(),
+      });
+    return this.getProviderAccount(existing.id);
+  }
+
+  deleteProviderAccount(accountId: string): boolean {
+    return this.raw.query("DELETE FROM hub_provider_accounts WHERE id = ?").run(accountId).changes > 0;
+  }
+
+  sanitizeProviderAccount(account: HubProviderAccount): HubProviderAccountSummary {
+    return sanitizeProviderAccount(account);
+  }
+
+  // -- rolling USD budgets & bird's-eye overview ---------------------------
+
+  private resolveBudgetUser(user: HubUser | string): HubUser | null {
+    return typeof user === "string" ? this.getUser(user) : user;
+  }
+
+  private rollingSpendSummary(userId: string, cutoffIso: string): { spent: number; oldestSpendAt: string | null } {
+    const row = this.raw
+      .query(
+        `SELECT SUM(estimated_cost_usd) AS spent,
+           MIN(CASE WHEN estimated_cost_usd > 0 THEN created_at END) AS oldest
+         FROM hub_usage_logs WHERE user_id = ? AND created_at >= ?`,
+      )
+      .get(userId, cutoffIso) as { spent: number | null; oldest: string | null };
+    return { spent: row.spent ?? 0, oldestSpendAt: row.oldest ?? null };
+  }
+
+  /**
+   * Compute live rolling 5-hour, rolling 7-day, calendar-month USD, and calendar-month token
+   * budget status for `user`.
+   */
+  userBudgetStatus(user: HubUser | string, now: Date = new Date()): HubUserBudgetStatus {
+    const u = this.resolveBudgetUser(user);
+    if (!u) {
+      return {
+        window5h: buildBudgetWindow(0, null, null),
+        windowWeekly: buildBudgetWindow(0, null, null),
+        windowMonthlyUsd: buildBudgetWindow(0, null, null),
+        monthlyTokens: { used: 0, limit: null },
+      };
+    }
+    const nowMs = now.getTime();
+    const s5 = this.rollingSpendSummary(u.id, new Date(nowMs - WINDOW_5H_MS).toISOString());
+    const s7 = this.rollingSpendSummary(u.id, new Date(nowMs - WINDOW_7D_MS).toISOString());
+    const monthCutoff = monthStart(now);
+    const monthRow = this.raw
+      .query("SELECT SUM(estimated_cost_usd) AS spent, SUM(input_tokens + output_tokens) AS tokens FROM hub_usage_logs WHERE user_id = ? AND created_at >= ?")
+      .get(u.id, monthCutoff) as { spent: number | null; tokens: number | null };
+    const monthSpent = monthRow.spent ?? 0;
+
+    return {
+      window5h: buildBudgetWindow(s5.spent, u.limit5hUsd, rollingResetAt(s5.oldestSpendAt, WINDOW_5H_MS)),
+      windowWeekly: buildBudgetWindow(s7.spent, u.limitWeeklyUsd, rollingResetAt(s7.oldestSpendAt, WINDOW_7D_MS)),
+      windowMonthlyUsd: buildBudgetWindow(
+        monthSpent,
+        u.limitMonthlyUsd,
+        monthSpent > 0 || u.limitMonthlyUsd !== null ? nextMonthStart(now) : null,
+      ),
+      monthlyTokens: { used: monthRow.tokens ?? 0, limit: u.monthlyTokenLimit },
+    };
+  }
+
+  /**
+   * Enforce rolling 5h, rolling 7d, and calendar-month USD limits.
+   * Returns `{ allowed: true, status }` or `{ allowed: false, window, spentUsd, limitUsd, resetAt, retryAfterSeconds, status }`.
+   */
+  checkUserRollingBudget(user: HubUser | string, now: Date = new Date()): RollingBudgetCheckResult {
+    const status = this.userBudgetStatus(user, now);
+    const nowMs = now.getTime();
+    const checks: readonly [RollingBudgetWindowKind, HubUserBudgetWindow | undefined][] = [
+      ["5h", status.window5h],
+      ["7d", status.windowWeekly],
+      ["monthly_usd", status.windowMonthlyUsd],
+    ];
+    for (const [kind, win] of checks) {
+      if (!win || win.limitUsd === null) continue;
+      if (win.spentUsd >= win.limitUsd) {
+        const retryAfterSeconds =
+          win.resetAt !== null ? Math.max(1, Math.ceil((Date.parse(win.resetAt) - nowMs) / 1000)) : 0;
+        return {
+          allowed: false,
+          window: kind,
+          spentUsd: win.spentUsd,
+          limitUsd: win.limitUsd,
+          resetAt: win.resetAt,
+          retryAfterSeconds,
+          status,
+        };
+      }
+    }
+    return { allowed: true, status };
+  }
+
+  /**
+   * Bird's-eye overview of all users (including 0-usage users) with live 5h/weekly USD budgets,
+   * token breakdown, spend, request counts, and per-provider splits over the last `days` days.
+   */
+  birdseyeUsageOverview(opts: BirdseyeUsageOptions = {}): HubBirdseyeUsageOverview {
+    return queryBirdseyeUsageOverview(this.raw, opts);
   }
 }

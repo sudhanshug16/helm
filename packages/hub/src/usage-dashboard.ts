@@ -98,8 +98,43 @@ var HelmUsage = (function () {
     if (s < 86400) return Math.round(s / 3600) + "h ago";
     return Math.round(s / 86400) + "d ago";
   }
+  function resetIn(iso, now) {
+    if (!iso) return "";
+    var diff = Date.parse(iso) - (now == null ? Date.now() : now);
+    if (!isFinite(diff)) return "";
+    if (diff <= 0) return "now";
+    var mins = Math.ceil(diff / 60000);
+    if (mins < 60) return mins + "m";
+    var hrs = Math.floor(mins / 60), remM = mins % 60;
+    if (hrs < 24) return hrs + "h" + (remM ? " " + remM + "m" : "");
+    var days = Math.floor(hrs / 24), remH = hrs % 24;
+    return days + "d" + (remH ? " " + remH + "h" : "");
+  }
+  function budgetColor(pctVal) {
+    return pctVal >= 100 ? COLORS.error : pctVal >= 80 ? COLORS.write : COLORS.read;
+  }
+  function providerTitle(type) {
+    if (type === "claude") return "Claude";
+    if (type === "codex") return "Codex";
+    if (type === "antigravity") return "Antigravity";
+    if (type === "openai_compatible") return "OpenAI-Compat";
+    return String(type || "provider");
+  }
+  function providerTone(type) {
+    if (type === "claude") return "accent";
+    if (type === "codex") return "ok";
+    if (type === "antigravity") return "warn";
+    return "";
+  }
   function tierLabel(t) { return t === "unspecified" || !t ? "unspecified" : t; }
-  function upstreamLabel(u) { return u === "cliproxyapi" ? "CLIProxyAPI" : u === "direct" ? "Direct" : "unspecified"; }
+  function isNativeUpstream(u) { return typeof u === "string" && u.indexOf("native:") === 0; }
+  function upstreamLabel(u) {
+    if (u === "cliproxyapi") return "CLIProxyAPI";
+    if (u === "direct") return "Direct";
+    if (isNativeUpstream(u)) return "Native " + providerTitle(u.slice(7));
+    if (!u || u === "unspecified") return "unspecified";
+    return String(u);
+  }
 
   /* ---- data helpers ------------------------------------------------------- */
 
@@ -510,7 +545,7 @@ var HelmUsage = (function () {
           '<td><div>' + esc(r.userName) + "</div>" + (ui.isAdmin ? '<div class="muted u-small">' + esc(r.email) + "</div>" : "") + "</td>" +
           '<td class="u-model"><span class="badge u-prov">' + esc(r.provider) + '</span> <span class="mono">' + esc(r.model || DASH) + "</span>" + (r.kind !== "llm" ? ' <span class="muted u-small">' + esc(r.kind) + "</span>" : "") + "</td>" +
           "<td>" + (r.serviceTier ? badge(esc(r.serviceTier), "accent") : '<span class="muted">' + DASH + "</span>") + "</td>" +
-          "<td>" + (r.upstream ? badge(esc(upstreamLabel(r.upstream)), r.upstream === "cliproxyapi" ? "accent" : "") : '<span class="muted">' + DASH + "</span>") + "</td>" +
+          "<td>" + (r.upstream ? badge(esc(upstreamLabel(r.upstream)), r.upstream === "cliproxyapi" || isNativeUpstream(r.upstream) ? "accent" : "") : '<span class="muted">' + DASH + "</span>") + "</td>" +
           "<td>" + badge(String(r.statusCode), statusTone(r.statusCode)) + "</td>" +
           '<td class="num">' + int(r.inputTokens) + '</td><td class="num" title="' + esc(int(r.reasoningTokens) + " reasoning") + '">' + int(r.outputTokens) + "</td>" +
           '<td class="num" title="' + esc(int(r.cacheReadTokens) + " read / " + int(r.cacheWriteTokens) + " write") + '">' + cache + "</td>" +
@@ -528,9 +563,200 @@ var HelmUsage = (function () {
     return '<div class="u-quota-note ' + (r >= 1 ? "bad" : r >= 0.8 ? "warn" : "") + '">Your monthly quota: <b>' + int(q.usedThisMonth) + "</b> of " + int(q.monthlyTokenLimit) + " tokens (" + pct(r, 0) + ")</div>";
   }
 
+  /* ---- bird's-eye budgets & subscription quota health --------------------- */
+
+  function normBudgetWindow(win, spentFallback, limitFallback, resetFallback) {
+    if (win && typeof win === "object") {
+      return {
+        spentUsd: Number(win.spentUsd || 0),
+        limitUsd: win.limitUsd == null ? null : Number(win.limitUsd),
+        remainingUsd: win.remainingUsd == null ? null : Number(win.remainingUsd),
+        utilizationPercent: win.utilizationPercent == null ? null : Number(win.utilizationPercent),
+        resetAt: win.resetAt || null
+      };
+    }
+    var spent = Number(spentFallback || 0);
+    var limit = limitFallback == null ? null : Number(limitFallback);
+    var util = limit == null ? null : (limit > 0 ? (spent / limit) * 100 : (spent > 0 ? 100 : 0));
+    return {
+      spentUsd: spent,
+      limitUsd: limit,
+      remainingUsd: limit == null ? null : Math.max(0, limit - spent),
+      utilizationPercent: util,
+      resetAt: resetFallback || null
+    };
+  }
+
+  function budgetBarHtml(win, now) {
+    var reset = resetIn(win.resetAt, now);
+    if (win.limitUsd == null) {
+      return '<div class="u-budget"><div class="u-budget-top"><span class="u-strong">' + usd(win.spentUsd) + '</span><span class="muted u-small">no limit</span></div>' +
+        (reset && win.spentUsd > 0 ? '<div class="muted u-small">rolls ' + esc(reset) + "</div>" : "") + "</div>";
+    }
+    var pctVal = win.utilizationPercent != null ? win.utilizationPercent : (win.limitUsd > 0 ? (win.spentUsd / win.limitUsd) * 100 : (win.spentUsd > 0 ? 100 : 0));
+    var fill = Math.min(100, Math.max(pctVal > 0 ? 2 : 0, Math.round(pctVal)));
+    var over = pctVal >= 100;
+    var sub = reset ? "resets in " + esc(reset) : usd(Math.max(0, win.limitUsd - win.spentUsd)) + " left";
+    return '<div class="u-budget" title="' + esc(usd(win.spentUsd) + " of " + usd(win.limitUsd) + (reset ? " (resets in " + reset + ")" : "")) + '">' +
+      '<div class="u-budget-top"><span><b class="u-strong">' + usd(win.spentUsd) + '</b> <span class="muted">/ ' + usd(win.limitUsd) + "</span></span>" +
+      (over ? badge("over", "danger") : '<span class="muted u-small">' + Math.round(pctVal) + "%</span>") + "</div>" +
+      '<div class="u-bar"><span style="width:' + fill + "%;background:" + budgetColor(pctVal) + '"></span></div>' +
+      '<div class="muted u-small">' + sub + "</div></div>";
+  }
+
+  function providerChipsHtml(list) {
+    if (!list || !list.length) return '<span class="muted">' + DASH + "</span>";
+    var items = list.slice(0, 4).map(function (p) {
+      if (typeof p === "string") return '<span class="chip u-mini">' + esc(p) + "</span>";
+      var tok = p.totalTokens != null ? p.totalTokens : tokensOf(p);
+      var cost = p.costUsd != null ? p.costUsd : p.estimatedCostUsd;
+      var tip = (p.provider || "provider") + DOT + compact(tok) + " tokens" + (cost != null ? DOT + usd(cost) : "");
+      return '<span class="chip u-mini" title="' + esc(tip) + '">' + esc(p.provider || "?") + (cost != null && cost > 0 ? " " + usd(cost) : "") + "</span>";
+    });
+    if (list.length > 4) items.push('<span class="muted u-small">+' + (list.length - 4) + "</span>");
+    return '<div class="u-provchips">' + items.join("") + "</div>";
+  }
+
+  function birdseyeCard(overview, ui) {
+    if (!overview || !Array.isArray(overview.users)) return "";
+    var now = ui && ui.now != null ? ui.now : Date.now();
+    var users = overview.users;
+    var totals = overview.totals || {};
+    var period = overview.days ? overview.days + "d" : "period";
+    var summary = '<div class="u-be-strip">' +
+      '<div class="u-be-stat"><span class="muted u-small">Team 5h spend</span><b>' + usd(totals.spent5hUsd || 0) + "</b></div>" +
+      '<div class="u-be-stat"><span class="muted u-small">Team 7d spend</span><b>' + usd(totals.spentWeeklyUsd || 0) + "</b></div>" +
+      '<div class="u-be-stat"><span class="muted u-small">Total USD (' + esc(period) + ")</span><b>" + usd(totals.costUsd || 0) + "</b></div>" +
+      '<div class="u-be-stat"><span class="muted u-small">Total tokens</span><b>' + compact(totals.totalTokens != null ? totals.totalTokens : tokensOf(totals)) + "</b></div>" +
+      '<div class="u-be-stat"><span class="muted u-small">Active users</span><b>' + int(totals.activeUsers || 0) + " / " + int(totals.users != null ? totals.users : users.length) + "</b></div>" +
+      "</div>";
+    var rows = users.map(function (u) {
+      var name = u.userName || u.name || u.email || u.userId;
+      var totTok = u.totalTokens != null ? u.totalTokens : (u.tokensTotal != null ? u.tokensTotal : tokensOf(u));
+      var w5 = normBudgetWindow(u.budget && u.budget.window5h, u.spent5hUsd, u.limit5hUsd, u.reset5hAt);
+      var w7 = normBudgetWindow(u.budget && u.budget.windowWeekly, u.spentWeeklyUsd, u.limitWeeklyUsd, u.resetWeeklyAt);
+      var cost = u.costUsd != null ? u.costUsd : (u.estimatedCostUsd || 0);
+      var tokBreak = compact(u.inputTokens || 0) + " in" + DOT + compact(u.outputTokens || 0) + " out" +
+        (u.cacheReadTokens ? DOT + compact(u.cacheReadTokens) + " cached" : "");
+      return "<tr" + (ui && ui.isAdmin ? xf({ userId: u.userId }) : "") + ">" +
+        '<td><div class="u-strong">' + esc(name) + (u.role === "admin" ? " " + badge("admin", "accent") : "") + (u.disabled ? " " + badge("disabled", "danger") : "") + "</div>" +
+        '<div class="muted u-small">' + esc(u.email || u.userId) + "</div></td>" +
+        '<td class="num"><div class="u-strong">' + compact(totTok) + '</div><div class="muted u-small">' + esc(tokBreak) + "</div></td>" +
+        "<td>" + budgetBarHtml(w5, now) + "</td>" +
+        "<td>" + budgetBarHtml(w7, now) + "</td>" +
+        '<td class="num u-strong">' + usd(cost) + "</td>" +
+        '<td class="num">' + int(u.requests || 0) + (u.errors ? ' <span class="u-err" title="errors">' + int(u.errors) + "\u2717</span>" : "") + "</td>" +
+        "<td>" + providerChipsHtml(u.byProvider) + "</td></tr>";
+    });
+    return '<div class="u-birdseye">' + card(
+      "Bird's-Eye Team Usage & Budgets",
+      users.length + " user" + (users.length === 1 ? "" : "s") + (overview.days ? DOT + overview.days + "d" : ""),
+      summary + table(
+        [{ label: "User" }, { label: "Tokens Used", num: true }, { label: "5h Spend / Limit" }, { label: "7d Spend / Limit" }, { label: "Total USD", num: true }, { label: "Requests", num: true }, { label: "Providers Used" }],
+        rows,
+        "No team members yet"
+      ),
+      overview.generatedAt ? '<span class="muted u-small">updated ' + ago(overview.generatedAt, now) + "</span>" : ""
+    ) + "</div>";
+  }
+
+  function quotaWindowMini(w, providerType, now) {
+    var isAntigravity = providerType === "antigravity" && w.remainingPercent != null;
+    var pctNum = isAntigravity
+      ? Number(w.remainingPercent)
+      : (w.usedPercent != null ? Number(w.usedPercent) : (w.remainingPercent != null ? Math.max(0, 100 - Number(w.remainingPercent)) : 0));
+    var clamped = Math.min(100, Math.max(0, Math.round(pctNum)));
+    var barCol = isAntigravity
+      ? (clamped <= 0 ? COLORS.error : clamped <= 20 ? COLORS.write : COLORS.read)
+      : budgetColor(pctNum);
+    var suffix = isAntigravity ? clamped + "% left" : clamped + "% used";
+    var reset = resetIn(w.resetAt, now);
+    return '<div class="u-qwin">' +
+      '<div class="u-qwin-top"><span>' + esc(w.label || w.name) + '</span><span class="u-qwin-val">' + esc(suffix) + "</span></div>" +
+      '<div class="u-bar"><span style="width:' + Math.max(clamped > 0 ? 2 : 0, clamped) + "%;background:" + barCol + '"></span></div>' +
+      (reset ? '<div class="muted u-small">resets in ' + esc(reset) + "</div>" : "") + "</div>";
+  }
+
+  function quotaHealthStrip(providerStats, now) {
+    var items = Array.isArray(providerStats) ? providerStats : (providerStats && Array.isArray(providerStats.items) ? providerStats.items : []);
+    var nowMs = now == null ? Date.now() : now;
+    var cards = [];
+    items.forEach(function (p) {
+      var accounts = p.accounts || [];
+      if (!accounts.length && p.type === "openai_compatible") return;
+      if (!accounts.length) {
+        cards.push('<div class="u-qh-card"><div class="u-qh-head">' + badge(esc(providerTitle(p.type)), providerTone(p.type)) +
+          ' <span class="u-strong">' + esc(p.name || p.slug) + '</span> <span class="mono muted">/p/' + esc(p.slug) + "</span></div>" +
+          '<div class="muted u-small">No connected accounts</div></div>');
+        return;
+      }
+      accounts.forEach(function (a) {
+        var inCooldown = a.cooldownUntil && Date.parse(a.cooldownUntil) > nowMs;
+        var qErr = a.lastError || (a.quota && a.quota.error) || "";
+        var stBadge = a.disabled ? badge("disabled", "danger")
+          : inCooldown ? badge("cooldown", "warn")
+          : qErr ? badge("error", "danger")
+          : badge("active", "ok");
+        var plan = a.planType || (a.quota && a.quota.planType) || "";
+        var wins = (a.quota && Array.isArray(a.quota.windows)) ? a.quota.windows : [];
+        var winHtml = wins.length
+          ? '<div class="u-qwins">' + wins.slice(0, 4).map(function (w) { return quotaWindowMini(w, p.type, nowMs); }).join("") + "</div>" + (qErr ? '<div class="u-qh-err">' + esc(qErr) + "</div>" : "")
+          : (qErr ? '<div class="u-qh-err">' + esc(qErr) + "</div>" : '<div class="muted u-small">No quota snapshot yet</div>');
+        cards.push('<div class="u-qh-card"><div class="u-qh-head">' +
+          badge(esc(providerTitle(p.type)), providerTone(p.type)) +
+          ' <span class="u-strong">' + esc(a.label || a.email || p.slug) + "</span>" +
+          (plan ? " " + badge(esc(plan), "") : "") +
+          '<span class="spacer"></span>' + stBadge + "</div>" +
+          (a.email && a.label && a.email !== a.label ? '<div class="muted u-small">' + esc(a.email) + "</div>" : "") +
+          winHtml + "</div>");
+      });
+    });
+    if (!cards.length) return "";
+    return '<div class="u-qhealth">' + card(
+      "Subscription Quota Health",
+      cards.length + " account" + (cards.length === 1 ? "" : "s"),
+      '<div class="u-qh-grid">' + cards.join("") + "</div>",
+      '<button type="button" class="btn small" data-u-act="refresh-stats">Refresh quotas</button>'
+    ) + "</div>";
+  }
+
+  function memberBudgetBanner(me, now) {
+    if (!me) return "";
+    var src = me.budget || me.limits || null;
+    var has5 = (src && src.window5h) || me.limit5hUsd != null;
+    var has7 = (src && src.windowWeekly) || me.limitWeeklyUsd != null;
+    var hasMo = (src && src.windowMonthlyUsd && src.windowMonthlyUsd.limitUsd != null) || me.limitMonthlyUsd != null;
+    if (!has5 && !has7 && !hasMo) return "";
+    var nowMs = now == null ? Date.now() : now;
+    var items = [];
+    if (has5) {
+      var w5 = normBudgetWindow(src && src.window5h, 0, me.limit5hUsd, null);
+      items.push('<div class="u-mb-box"><div class="u-mb-lbl">5-Hour Rolling Budget</div>' + budgetBarHtml(w5, nowMs) + "</div>");
+    }
+    if (has7) {
+      var w7 = normBudgetWindow(src && src.windowWeekly, 0, me.limitWeeklyUsd, null);
+      items.push('<div class="u-mb-box"><div class="u-mb-lbl">7-Day Weekly Budget</div>' + budgetBarHtml(w7, nowMs) + "</div>");
+    }
+    if (hasMo) {
+      var wm = normBudgetWindow(src && src.windowMonthlyUsd, 0, me.limitMonthlyUsd, null);
+      items.push('<div class="u-mb-box"><div class="u-mb-lbl">Monthly USD Budget</div>' + budgetBarHtml(wm, nowMs) + "</div>");
+    }
+    return '<div class="u-member-budgets">' + card("Your USD Budgets", null, '<div class="u-mb-grid">' + items.join("") + "</div>") + "</div>";
+  }
+
   /** Whole Usage tab (charts are painted afterwards into [data-u-chart] hosts by paintCharts). */
   function render(data, logs, ui) {
-    var html = filterBar(ui, data);
+    var html = "";
+    if (ui && ui.isAdmin) {
+      var qh = quotaHealthStrip(ui.providerStats, ui.now);
+      if (qh) html += qh + '<div class="u-gap"></div>';
+      var be = birdseyeCard(ui.overview, ui);
+      if (be) html += be + '<div class="u-gap"></div>';
+    } else if (ui && ui.me) {
+      var mb = memberBudgetBanner(ui.me, ui.now);
+      if (mb) html += mb + '<div class="u-gap"></div>';
+    }
+    html += filterBar(ui, data);
     if (!data) return html + '<div class="empty">Loading\u2026</div>';
     html += quotaNote(data) + kpis(data) + chartsRow(data, ui);
     html += '<div class="u-gap"></div>' + usersCard(data, ui) + '<div class="u-gap"></div>' + modelsCard(data) + '<div class="u-gap"></div>';
@@ -590,10 +816,11 @@ var HelmUsage = (function () {
 
   return {
     COLORS: COLORS, RANGES: RANGES, FILTERS: FILTERS,
-    esc: esc, int: int, compact: compact, usd: usd, ago: ago, pct: pct, msLabel: msLabel, hitTone: hitTone, statusTone: statusTone,
+    esc: esc, int: int, compact: compact, usd: usd, ago: ago, resetIn: resetIn, pct: pct, msLabel: msLabel, hitTone: hitTone, statusTone: statusTone, upstreamLabel: upstreamLabel,
     rangeBounds: rangeBounds, buildQuery: buildQuery, stateToHash: stateToHash, hashToState: hashToState,
     timeOfDay: timeOfDay, csvCell: csvCell, logsCsv: logsCsv, CSV_COLUMNS: CSV_COLUMNS,
     timeseriesSvg: timeseriesSvg, timeOfDaySvg: timeOfDaySvg,
+    birdseyeCard: birdseyeCard, quotaHealthStrip: quotaHealthStrip, memberBudgetBanner: memberBudgetBanner,
     render: render, logsCard: logsCard, paintCharts: paintCharts, attachTooltips: attachTooltips, hideTip: hideTip
   };
 })();
@@ -656,6 +883,26 @@ export const USAGE_DASHBOARD_STYLE = `
 .u-sharecell { min-width: 130px; }
 .u-sharecell .u-share { margin-bottom: 3px; }
 .u-quota { min-width: 130px; display: grid; gap: 3px; }
+.u-bar { height: 6px; border-radius: 3px; background: var(--line); overflow: hidden; min-width: 90px; }
+.u-bar > span { display: block; height: 100%; border-radius: 3px; transition: width 0.2s; }
+.u-budget { min-width: 150px; display: grid; gap: 3px; font-variant-numeric: tabular-nums; }
+.u-budget-top { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; white-space: nowrap; }
+.u-provchips { display: flex; flex-wrap: wrap; gap: 4px; max-width: 240px; }
+.u-provchips .chip { margin: 0; }
+.u-be-strip { display: flex; flex-wrap: wrap; gap: 16px; padding: 10px 16px; border-bottom: 1px solid var(--line); background: var(--bg-raised); }
+.u-be-stat { display: grid; gap: 2px; font-variant-numeric: tabular-nums; }
+.u-be-stat b { font-size: 14px; font-weight: 600; }
+.u-qh-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); gap: 10px; padding: 12px 14px; }
+.u-qh-card { background: var(--bg-raised); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; display: grid; gap: 7px; align-content: start; }
+.u-qh-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12.5px; }
+.u-qh-err { color: var(--danger); font-size: 11.5px; overflow-wrap: anywhere; }
+.u-qwins { display: grid; gap: 6px; }
+.u-qwin { display: grid; gap: 3px; }
+.u-qwin-top { display: flex; justify-content: space-between; gap: 8px; font-size: 11.5px; color: var(--text-2); }
+.u-qwin-val { font-variant-numeric: tabular-nums; color: var(--text); font-weight: 600; }
+.u-mb-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr)); gap: 12px; padding: 14px 16px; }
+.u-mb-box { background: var(--bg-raised); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; display: grid; gap: 6px; }
+.u-mb-lbl { color: var(--text-3); font-size: 11px; text-transform: uppercase; letter-spacing: 0.06em; }
 .u-mini { font-size: 11px; padding: 1px 7px; }
 .u-prov { text-transform: lowercase; }
 .u-err { color: var(--danger); font-size: 11px; font-weight: 600; }
@@ -673,14 +920,27 @@ export const USAGE_DASHBOARD_STYLE = `
 }
 `;
 
+export interface UsageDashboardUi {
+  range: string;
+  filters: Record<string, string>;
+  metric: string;
+  isAdmin: boolean;
+  overview?: unknown;
+  providerStats?: unknown;
+  me?: unknown;
+  now?: number;
+}
+
 export interface UsageDashboardApi {
   COLORS: Record<string, string>;
   esc(v: unknown): string;
   compact(n: number): string;
   usd(n: number): string;
   ago(iso: string | null | undefined, now?: number): string;
+  resetIn(iso: string | null | undefined, now?: number): string;
   pct(rate: number | null, digits?: number): string;
   statusTone(code: number): string;
+  upstreamLabel(u: string): string;
   buildQuery(range: string, filters: Record<string, string>, extra?: Record<string, string | number>, now?: number): string;
   stateToHash(range: string, filters: Record<string, string>): string;
   hashToState(hash: string): { range: string; filters: Record<string, string> };
@@ -697,7 +957,10 @@ export interface UsageDashboardApi {
   logsCsv(rows: Record<string, unknown>[]): string;
   CSV_COLUMNS: string[];
   timeseriesSvg(points: unknown[], opts?: { metric?: string; bucket?: string; width?: number }): string;
-  render(data: unknown, logs: unknown, ui: { range: string; filters: Record<string, string>; metric: string; isAdmin: boolean }): string;
+  birdseyeCard(overview: unknown, ui?: { isAdmin?: boolean; now?: number }): string;
+  quotaHealthStrip(providerStats: unknown, now?: number): string;
+  memberBudgetBanner(me: unknown, now?: number): string;
+  render(data: unknown, logs: unknown, ui: UsageDashboardUi): string;
 }
 
 /** Evaluate `USAGE_DASHBOARD_SCRIPT` outside a browser (helpers + renderers only touch strings and data). */

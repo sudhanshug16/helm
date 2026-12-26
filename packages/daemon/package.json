@@ -11,11 +11,12 @@
     "./*": "./src/*.ts"
   },
   "bin": {
+    "helm": "./src/cli.ts",
     "helmd": "./src/cli.ts"
   },
   "scripts": {
-    "dev": "bun --watch src/cli.ts",
-    "start": "bun src/cli.ts",
+    "dev": "bun --watch src/cli.ts d",
+    "start": "bun src/cli.ts d",
     "build": "bun build ./src/cli.ts ./src/index.ts ./src/acp/mcp-stdio-proxy.ts --outdir dist --target bun --format esm --packages external --sourcemap=linked",
     "build:binary": "bun scripts/build-binary.ts",
     "test": "bun test",

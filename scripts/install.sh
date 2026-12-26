@@ -8,7 +8,7 @@ Usage: install.sh [options]
 Install or update Helm on Apple Silicon macOS or x86_64 Linux.
 
   --version <tag>    Release to install (default: latest stable release)
-  --daemon-only      Install helmd only
+  --daemon-only      Install the helm / helmd CLI & daemon only
   --desktop-only     Install the desktop app only
   --with-chrome-ext  Also install the unpacked Chrome extension
   --deb              Install the Linux desktop app with apt-get
@@ -186,6 +186,18 @@ install_binary() {
   printf 'Installed %s\n' "$target"
 }
 
+install_symlink() {
+  local link_target=$1 name=$2 target="$bin_dir/$2"
+  if [[ -z $binary_stage ]]; then
+    mkdir -p -- "$bin_dir" || die "Cannot create $bin_dir. Choose a writable --bin-dir."
+    binary_stage=$(mktemp -d "$bin_dir/.helm-install.XXXXXXXX") || die "Cannot write to $bin_dir."
+  fi
+  [[ ! -d $target ]] || die "Cannot install $target because it is a directory."
+  ln -sfn -- "$link_target" "$binary_stage/$name"
+  mv -f -- "$binary_stage/$name" "$target"
+  printf 'Installed %s -> %s\n' "$target" "$link_target"
+}
+
 stage_directory() {
   local target=$1 parent=${1%/*} stage
   parent=${parent:-/}
@@ -275,7 +287,10 @@ main() {
     *) die "Unsupported platform: $os/$arch. Use Apple Silicon macOS or x86_64 Linux." ;;
   esac
   require "${hash_command[0]}"
-  [[ $mode == desktop-only ]] || require tar
+  if [[ $mode != desktop-only ]]; then
+    require tar
+    require ln
+  fi
   if [[ $os == Darwin ]]; then
     require xattr
     if [[ $mode != daemon-only ]]; then
@@ -330,6 +345,7 @@ main() {
     tar -xOzf "$work_dir/$daemon_asset" helmd > "$work_dir/helmd" || die "Cannot extract helmd from $daemon_asset."
     [[ -s "$work_dir/helmd" ]] || die "The helmd executable in $daemon_asset is empty."
     install_binary "$work_dir/helmd" helmd
+    install_symlink helmd helm
   fi
   [[ -z $desktop_asset ]] || install_desktop "$desktop_asset"
   if [[ -n $chrome_asset ]]; then
@@ -348,7 +364,7 @@ main() {
       *) printf "Add the binary directory to PATH with: export PATH=%q:\"\$PATH\"\n" "$bin_dir" ;;
     esac
   fi
-  [[ -z $daemon_asset ]] || printf 'Start the daemon with: helmd\n'
+  [[ -z $daemon_asset ]] || printf 'Start the daemon with: helm d (or helmd); connect to Hub with: helm hub login\n'
   case "$desktop_asset" in
     *.dmg) printf 'Open the desktop app with: open -a Helm\n' ;;
     *.AppImage) printf 'Open the desktop app with: %q\n' "$bin_dir/Helm.AppImage" ;;

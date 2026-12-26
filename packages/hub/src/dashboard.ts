@@ -134,10 +134,50 @@ pre { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; 
 .upstream .chip { padding: 1px 7px; }
 .upstream .probe { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); }
 .upstream .probe-err { color: var(--danger); font-size: 12px; margin-top: 6px; overflow-wrap: anywhere; }
+.prov-banner { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 11px 16px; margin-bottom: 14px; display: flex; gap: 12px; align-items: center; flex-wrap: wrap; color: var(--text-2); font-size: 13px; }
+.prov-banner code { font-family: var(--mono); font-size: 12px; color: var(--accent); background: var(--accent-soft); padding: 2px 7px; border-radius: 6px; }
+.prov-form { display: grid; gap: 10px; }
+.prov-preview { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 12px; color: var(--text-2); }
+.prov-preview code { font-family: var(--mono); color: var(--accent); background: var(--bg); border: 1px solid var(--line-strong); border-radius: 7px; padding: 3px 8px; overflow-wrap: anywhere; }
+.prov-cond { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; padding-top: 6px; border-top: 1px dashed var(--line); }
+.prov-cond .field { flex: 1 1 200px; }
+.prov-list { display: grid; gap: 14px; }
+.prov-card > h3 { flex-wrap: wrap; row-gap: 8px; }
+.prov-card-actions { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+.prov-endpoint { background: var(--bg-raised); border: 1px solid var(--line-strong); border-radius: 10px; padding: 10px 12px; margin-bottom: 12px; }
+.prov-endpoint .copyline { margin: 4px 0; }
+.prov-endpoint .copyline:first-child code { border-color: rgba(143,179,255,0.4); color: var(--text); }
+.prov-config { display: flex; gap: 12px; flex-wrap: wrap; align-items: center; padding: 8px 0; border-top: 1px solid var(--line); font-size: 13px; }
+.prov-edit { background: var(--bg-raised); border: 1px solid var(--line-strong); border-radius: 10px; padding: 12px; margin-bottom: 12px; display: grid; gap: 8px; }
+.prov-accts { display: grid; gap: 10px; margin-top: 8px; }
+.prov-acct { background: var(--bg-raised); border: 1px solid var(--line); border-radius: 10px; padding: 11px 13px; display: grid; gap: 8px; }
+.prov-acct-head { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.prov-acct-actions { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+.prov-acct-err { color: var(--danger); font-size: 12px; background: var(--danger-soft); border-radius: 7px; padding: 5px 9px; overflow-wrap: anywhere; }
+.prov-quotas { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr)); gap: 10px; }
+.prov-qbar { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; display: grid; gap: 4px; }
+.prov-qbar-top { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; color: var(--text-2); }
+.prov-qbar-val { font-variant-numeric: tabular-nums; font-weight: 600; color: var(--text); }
+.prov-qmeta { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; font-size: 12px; color: var(--text-3); }
+.prov-oauth { margin-top: 10px; background: var(--bg-raised); border: 1px solid rgba(143,179,255,0.38); border-radius: 10px; padding: 12px 14px; display: grid; gap: 10px; }
+.prov-oauth h4 { margin: 0; font-size: 13px; color: var(--accent); display: flex; align-items: center; gap: 8px; }
+.prov-oauth-step { font-size: 12.5px; color: var(--text-2); display: grid; gap: 6px; }
+.prov-oauth-tip { font-size: 12px; color: var(--text-3); display: flex; gap: 8px; align-items: center; flex-wrap: wrap; padding-top: 6px; border-top: 1px solid var(--line); }
+.prov-oauth-tip code { font-family: var(--mono); color: var(--text-2); background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 2px 6px; }
+.prov-foot { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); }
+.usr-limits-summary { font-size: 12px; color: var(--titanium); margin-bottom: 6px; font-variant-numeric: tabular-nums; }
+.usr-limits-grid { display: grid; grid-template-columns: repeat(2, minmax(92px, 118px)); gap: 5px; align-items: center; }
+.usr-lim-field { display: grid; gap: 2px; }
+.usr-lim-field span { font-size: 10.5px; color: var(--text-3); text-transform: uppercase; letter-spacing: 0.04em; }
+.usr-lim-field input.field { padding: 4px 7px; font-size: 12px; width: 100%; }
+.usr-limits-foot { display: flex; gap: 6px; align-items: center; margin-top: 6px; }
+.usr-create-grid { display: grid; gap: 8px; }
+.usr-create-label { font-size: 11px; color: var(--text-3); text-transform: uppercase; letter-spacing: 0.05em; margin-top: 2px; }
 @media (max-width: 640px) {
   .kpi .value { font-size: 22px; }
   .copyline .lbl { width: 100%; }
   .upstream .row .lbl { width: 100%; flex-basis: 100%; }
+  .usr-limits-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   th, td { padding: 8px 10px; }
 }
 `;
@@ -152,9 +192,11 @@ const SCRIPT = `
   var openItems = typeof WeakMap === "function" ? new WeakMap() : null;
   var SF = HelmSchemaForm;
   var HU = HelmUsage;
-  var esc = HU.esc, usd = HU.usd, ago = HU.ago;
-  // Usage tab: range preset, dimension filters, chart metric, recent-requests page.
-  var usage = { range: "30d", filters: {}, metric: "tokens", offset: 0, pageSize: 25, data: null, logs: null, seq: 0 };
+  var esc = HU.esc, usd = HU.usd, ago = HU.ago, resetIn = HU.resetIn;
+  // Providers tab state: cached providers, active inline OAuth flows, inline edit drawers, stats refresh flags.
+  var prov = { items: null, statsById: {}, oauth: {}, editOpen: {}, loadingStats: {}, loadingAllStats: false, addType: "claude", addSlug: "" };
+  // Usage tab: range preset, dimension filters, chart metric, recent-requests page, bird's-eye + quota stats.
+  var usage = { range: "30d", filters: {}, metric: "tokens", offset: 0, pageSize: 25, data: null, logs: null, overview: null, providerStats: null, me: null, seq: 0 };
   var root = document.getElementById("app");
 
   function num(n) { return Number(n || 0).toLocaleString(); }
@@ -331,18 +373,305 @@ const SCRIPT = `
       return html;
     }
     var me = await api("GET", "/api/me");
-    var usage = await api("GET", "/api/usage");
+    var myUsage = await api("GET", "/api/usage");
     var runs = await api("GET", "/api/telemetry/runs?limit=10");
     var limit = me.monthlyTokenLimit;
-    var used = usage.quota ? usage.quota.usedThisMonth : 0;
+    var used = myUsage.quota ? myUsage.quota.usedThisMonth : 0;
+    var lim = me.budget || me.limits || null;
+    var w5 = lim && lim.window5h ? lim.window5h : null;
+    var w7 = lim && lim.windowWeekly ? lim.windowWeekly : null;
+    var budgetKpis = "";
+    if (w5 && w5.limitUsd != null) {
+      budgetKpis += kpi("5h USD budget", usd(w5.spentUsd || 0), "of " + usd(w5.limitUsd) + (w5.resetAt ? " · resets in " + resetIn(w5.resetAt) : ""), w5.spentUsd >= w5.limitUsd ? "danger" : w5.spentUsd >= w5.limitUsd * 0.8 ? "warn" : "");
+    }
+    if (w7 && w7.limitUsd != null) {
+      budgetKpis += kpi("7d USD budget", usd(w7.spentUsd || 0), "of " + usd(w7.limitUsd) + (w7.resetAt ? " · resets in " + resetIn(w7.resetAt) : ""), w7.spentUsd >= w7.limitUsd ? "danger" : w7.spentUsd >= w7.limitUsd * 0.8 ? "warn" : "");
+    }
     return '<div class="grid kpis">' +
       kpi("Tokens · month", num(used), limit != null ? "of " + num(limit) + " limit" : "no limit", limit != null && used >= limit ? "danger" : "") +
-      kpi("Est. spend · month", usd(usage.totals.estimatedCostUsd), num(usage.totals.requests) + " requests") +
+      kpi("Est. spend · month", usd(myUsage.totals.estimatedCostUsd), num(myUsage.totals.requests) + " requests") +
+      budgetKpis +
       kpi("Recent runs", num(runs.runs.length), "") +
       kpi("Providers", me.allowedProviders.length ? esc(me.allowedProviders.join(", ")) : "all", "allowed") +
       "</div>" +
       card("Your endpoints", null, '<div class="body">' + copyLine("Webhook base URL", me.webhookBaseUrl + "/<topic>") + copyLine("Personal automations repo", me.gitUserRepoUrl) + copyLine("Shared automations repo", me.gitOrgRepoUrl) + "</div>") +
       '<div style="height:14px"></div>' + card("Recent runs", runs.runs.length, runsTable(runs.runs));
+  }
+
+  // ---- Built-in Providers & OAuth Accounts ----------------------------------
+
+  var PROVIDER_META = {
+    claude: { label: "Claude", badge: "accent", protocol: "anthropic", sub: true, placeholder: "claude" },
+    codex: { label: "Codex", badge: "ok", protocol: "openai-responses", sub: true, placeholder: "codex" },
+    antigravity: { label: "Antigravity", badge: "warn", protocol: "gemini", sub: true, placeholder: "antigravity" },
+    openai_compatible: { label: "OpenAI-Compatible", badge: "", protocol: "openai", sub: false, placeholder: "openrouter" },
+  };
+  function provMeta(type) { return PROVIDER_META[type] || { label: String(type || "Provider"), badge: "", protocol: "openai", sub: false, placeholder: "provider" }; }
+  function provOrigin() { try { return location.origin && location.origin !== "null" ? location.origin : ""; } catch (e) { return ""; } }
+  function provEndpoint(p) { return p.endpointUrl || (provOrigin() + "/p/" + p.slug); }
+  function provCliHint(p) {
+    if (p.type === "claude") return "helm hub setup claude --provider " + p.slug;
+    if (p.type === "codex") return "helm hub setup codex --provider " + p.slug;
+    if (p.type === "antigravity") return "helm hub setup antigravity --provider " + p.slug;
+    return "OPENAI_BASE_URL=" + provEndpoint(p) + "/v1 OPENAI_API_KEY=<your-hub-key>";
+  }
+  function quotaBarColor(pctVal, inverted) {
+    if (inverted) return pctVal <= 0 ? "var(--danger)" : pctVal <= 20 ? "var(--warn)" : "var(--ok)";
+    return pctVal >= 100 ? "var(--danger)" : pctVal >= 80 ? "var(--warn)" : "var(--ok)";
+  }
+  function renderQuotaBars(quota, providerType) {
+    if (!quota) return '<div class="muted" style="font-size:12px">No quota snapshot yet — click Refresh stats to poll live utilization.</div>';
+    var html = "";
+    var wins = Array.isArray(quota.windows) ? quota.windows : [];
+    if (wins.length) {
+      html += '<div class="prov-quotas">' + wins.map(function (w) {
+        var isAntigravity = providerType === "antigravity" && w.remainingPercent != null;
+        var pctVal = isAntigravity
+          ? Number(w.remainingPercent)
+          : (w.usedPercent != null ? Number(w.usedPercent) : (w.remainingPercent != null ? Math.max(0, 100 - Number(w.remainingPercent)) : 0));
+        var clamped = Math.min(100, Math.max(0, Math.round(pctVal)));
+        var barW = Math.max(clamped > 0 ? 2 : 0, clamped);
+        var valText = isAntigravity ? clamped + "% left" : clamped + "% used";
+        var reset = resetIn(w.resetAt);
+        return '<div class="prov-qbar">' +
+          '<div class="prov-qbar-top"><span>' + esc(w.label || w.name) + '</span><span class="prov-qbar-val">' + esc(valText) + "</span></div>" +
+          '<div class="u-bar"><span style="width:' + barW + "%;background:" + quotaBarColor(pctVal, isAntigravity) + '"></span></div>' +
+          '<div class="muted" style="font-size:11px">' + (reset ? "resets in " + esc(reset) : (w.status ? esc(w.status) : "&nbsp;")) + "</div></div>";
+      }).join("") + "</div>";
+    }
+    var meta = [];
+    if (quota.credits) {
+      if (quota.credits.unlimited) meta.push("Credits: unlimited");
+      else if (quota.credits.balance != null) meta.push("Credits: " + esc(quota.credits.balance));
+    }
+    if (quota.extraUsage && quota.extraUsage.enabled) {
+      meta.push("Extra usage: enabled" + (quota.extraUsage.utilization != null ? " (" + Math.round(quota.extraUsage.utilization) + "%)" : ""));
+    }
+    if (quota.fetchedAt) meta.push("polled " + ago(quota.fetchedAt) + (quota.source ? " via " + esc(quota.source) : ""));
+    if (meta.length) html += '<div class="prov-qmeta">' + meta.join(" · ") + "</div>";
+    if (quota.error) html += '<div class="prov-acct-err">Quota error: ' + esc(quota.error) + "</div>";
+    return html;
+  }
+  function renderAccountRow(p, a) {
+    var nowMs = Date.now();
+    var inCooldown = a.cooldownUntil && Date.parse(a.cooldownUntil) > nowMs;
+    var statusHtml = a.disabled
+      ? '<span class="badge danger">disabled</span>'
+      : inCooldown
+        ? '<span class="badge warn">cooldown · ' + esc(resetIn(a.cooldownUntil, nowMs) || "active") + "</span>"
+        : a.lastError
+          ? '<span class="badge danger">error</span>'
+          : '<span class="badge ok">active</span>';
+    var plan = a.planType || (a.quota && a.quota.planType) || "";
+    var title = a.label || a.email || a.id;
+    return '<div class="prov-acct">' +
+      '<div class="prov-acct-head">' +
+        '<strong>' + esc(title) + "</strong>" +
+        (a.email && a.email !== title ? '<span class="muted">' + esc(a.email) + "</span>" : "") +
+        (plan ? '<span class="badge accent">' + esc(plan) + "</span>" : "") +
+        (a.projectId ? '<span class="mono muted" title="Cloud project">proj: ' + esc(a.projectId) + "</span>" : "") +
+        statusHtml +
+        '<span class="spacer"></span>' +
+        '<div class="prov-acct-actions">' +
+          (inCooldown ? '<button type="button" class="btn small" data-act="acct-clear-cooldown" data-prov="' + esc(p.id) + '" data-acct="' + esc(a.id) + '">Clear cooldown</button>' : "") +
+          '<button type="button" class="btn small" data-act="acct-refresh" data-prov="' + esc(p.id) + '" data-acct="' + esc(a.id) + '">Refresh token</button>' +
+          '<button type="button" class="btn small" data-act="acct-toggle" data-prov="' + esc(p.id) + '" data-acct="' + esc(a.id) + '" data-disabled="' + (a.disabled ? "1" : "0") + '">' + (a.disabled ? "Enable" : "Disable") + "</button>" +
+          '<button type="button" class="btn small danger" data-act="acct-delete" data-prov="' + esc(p.id) + '" data-acct="' + esc(a.id) + '">Delete</button>' +
+        "</div></div>" +
+      (a.lastError ? '<div class="prov-acct-err">' + esc(a.lastError) + "</div>" : "") +
+      renderQuotaBars(a.quota, p.type) +
+      (a.lastUsedAt || a.quotaUpdatedAt ? '<div class="prov-qmeta">' +
+        (a.lastUsedAt ? "Last used " + ago(a.lastUsedAt) : "") +
+        (a.lastUsedAt && a.quotaUpdatedAt ? " · " : "") +
+        (a.quotaUpdatedAt ? "Quota updated " + ago(a.quotaUpdatedAt) : "") + "</div>" : "") +
+      "</div>";
+  }
+  function renderOAuthPanel(p) {
+    var m = provMeta(p.type);
+    var sess = prov.oauth[p.id];
+    var cliAuth = "helm hub auth " + p.slug;
+    if (!sess) {
+      return '<div class="prov-foot">' +
+        '<button type="button" class="btn primary small" data-act="oauth-start" data-prov="' + esc(p.id) + '" data-type="' + esc(p.type) + '">Connect OAuth Account</button>' +
+        '<span class="muted" style="font-size:12px">Or automate locally: <code class="mono">' + esc(cliAuth) + '</code></span>' +
+        '<button type="button" class="btn small ghost" data-copy="' + esc(cliAuth) + '">Copy CLI</button></div>';
+    }
+    return '<div class="prov-oauth" data-oauth-panel="' + esc(p.id) + '">' +
+      '<h4>Connect ' + esc(m.label) + ' OAuth Account <span class="spacer"></span><button type="button" class="btn small ghost" data-act="oauth-cancel" data-prov="' + esc(p.id) + '">Cancel</button></h4>' +
+      '<div class="prov-oauth-step"><div><strong>1. Sign in with your ' + esc(m.label) + ' subscription:</strong></div>' +
+        '<div class="form-row"><a class="btn primary small" href="' + esc(sess.authorizeUrl) + '" target="_blank" rel="noopener noreferrer">Open ' + esc(m.label) + " Sign-In ↗</a>" +
+        '<button type="button" class="btn small" data-copy="' + esc(sess.authorizeUrl) + '">Copy authorize URL</button></div></div>' +
+      '<div class="prov-oauth-step"><div><strong>2. Paste the callback redirect URL (or <code>code#state</code>):</strong> After signing in, your browser redirects to <span class="mono">' + esc(sess.redirectUri || ("http://localhost:" + (sess.callbackPort || "") + (sess.callbackPath || "/callback"))) + '</span> (a connection-refused page is expected on remote hubs). Copy the full URL from your browser address bar and paste it below.</div>' +
+        '<div class="form-row">' +
+          '<input class="field" data-oauth-callback="' + esc(p.id) + '" placeholder="Paste http://localhost:.../callback?code=...&state=... or code#state" value="' + esc(sess.callbackInput || "") + '">' +
+          '<input class="field" style="flex:0 1 180px" data-oauth-label="' + esc(p.id) + '" placeholder="Account label (optional)" value="' + esc(sess.label || "") + '">' +
+          '<button type="button" class="btn primary" data-act="oauth-complete" data-prov="' + esc(p.id) + '"' + (sess.busy ? " disabled" : "") + ">" + (sess.busy ? "Completing…" : "Complete OAuth") + "</button>" +
+        "</div>" +
+        (sess.error ? '<div class="err" style="margin-top:0">' + esc(sess.error) + "</div>" : "") +
+      "</div>" +
+      '<div class="prov-oauth-tip"><span>Tip: run</span><code>' + esc(cliAuth) + '</code><span>locally to capture the localhost callback automatically.</span><button type="button" class="btn small ghost" data-copy="' + esc(cliAuth) + '">Copy</button></div>' +
+      "</div>";
+  }
+  function renderProviderEditForm(p) {
+    var cfg = p.configSummary || {};
+    var models = (p.models || cfg.models || []).join(", ");
+    var inner = '<div class="form-row">' +
+      '<input class="field" name="name" placeholder="Display name" value="' + esc(p.name) + '" required>' +
+      (p.type === "antigravity"
+        ? '<select class="field" name="clientVariant" style="flex:0 1 200px"><option value="consumer"' + ((cfg.clientVariant || "consumer") === "consumer" ? " selected" : "") + '>Consumer (default)</option><option value="unified"' + (cfg.clientVariant === "unified" ? " selected" : "") + ">Unified / Enterprise</option></select>"
+        : "") +
+      "</div>";
+    if (p.type === "antigravity") {
+      inner += '<div class="form-row">' +
+        '<input class="field" name="oauthClientId" placeholder="Custom OAuth client ID (optional — uses built-in default)" value="' + esc(cfg.oauthClientId || "") + '">' +
+        '<input class="field" name="oauthClientSecret" type="password" autocomplete="off" placeholder="' + (cfg.hasOAuthClientSecret ? "Custom OAuth secret configured (leave blank to keep)" : "Custom OAuth client secret (optional)") + '">' +
+        "</div>";
+    }
+    if (p.type === "openai_compatible") {
+      inner += '<div class="form-row">' +
+        '<input class="field" name="baseUrl" type="url" placeholder="https://api.example.com/v1" value="' + esc(cfg.baseUrl || "") + '" required>' +
+        '<input class="field" name="apiKey" type="password" autocomplete="off" placeholder="' + (cfg.hasApiKey ? "API key configured (leave blank to keep)" : "Upstream API key") + '">' +
+        '<input class="field" name="models" placeholder="Models (comma-separated, optional)" value="' + esc(models) + '">' +
+        "</div>";
+    }
+    return '<form class="prov-edit" data-edit-provider="' + esc(p.id) + '" data-edit-type="' + esc(p.type) + '">' +
+      '<div style="font-size:12px;color:var(--text-2);font-weight:600">Edit provider settings</div>' + inner +
+      '<div class="form-row"><button type="submit" class="btn primary small">Save changes</button>' +
+      '<button type="button" class="btn small ghost" data-act="prov-edit-toggle" data-prov="' + esc(p.id) + '">Cancel</button></div></form>';
+  }
+  function mergedProviderAccounts(p) {
+    var base = Array.isArray(p.accounts) ? p.accounts : [];
+    var fresh = prov.statsById[p.id];
+    if (!fresh || !Array.isArray(fresh)) return base;
+    var byId = {};
+    fresh.forEach(function (a) { byId[a.id] = a; });
+    return base.map(function (a) { return byId[a.id] ? Object.assign({}, a, byId[a.id]) : a; });
+  }
+  function renderProviderCard(p) {
+    var m = provMeta(p.type);
+    var cfg = p.configSummary || {};
+    var endpoint = provEndpoint(p);
+    var accounts = mergedProviderAccounts(p);
+    var statsBusy = !!prov.loadingStats[p.id];
+    var head = '<h3>' +
+      '<span class="badge ' + m.badge + '">' + esc(m.label) + "</span>" +
+      '<span>' + esc(p.name) + "</span>" +
+      '<span class="mono muted">/p/' + esc(p.slug) + "</span>" +
+      '<span class="badge">' + esc(p.protocol || m.protocol) + "</span>" +
+      '<span class="badge ' + (p.enabled ? "ok" : "danger") + '">' + (p.enabled ? "enabled" : "disabled") + "</span>" +
+      '<span class="spacer"></span>' +
+      '<div class="prov-card-actions">' +
+        (m.sub ? '<button type="button" class="btn small" data-act="prov-stats-refresh" data-prov="' + esc(p.id) + '"' + (statsBusy ? " disabled" : "") + ">" + (statsBusy ? "Refreshing…" : "Refresh stats") + "</button>" : "") +
+        '<button type="button" class="btn small" data-act="prov-edit-toggle" data-prov="' + esc(p.id) + '">' + (prov.editOpen[p.id] ? "Close edit" : "Edit") + "</button>" +
+        '<button type="button" class="btn small" data-act="prov-toggle" data-prov="' + esc(p.id) + '" data-enabled="' + (p.enabled ? "1" : "0") + '">' + (p.enabled ? "Disable" : "Enable") + "</button>" +
+        '<button type="button" class="btn small danger" data-act="prov-delete" data-prov="' + esc(p.id) + '" data-slug="' + esc(p.slug) + '">Delete</button>' +
+      "</div></h3>";
+    var body = '<div class="body">' +
+      '<div class="prov-endpoint">' +
+        copyLine("Explicit Endpoint URL", endpoint) +
+        copyLine("Quick CLI setup", provCliHint(p)) +
+      "</div>";
+    if (prov.editOpen[p.id]) body += renderProviderEditForm(p);
+    if (p.type === "antigravity") {
+      inner += '<div class="form-row">' +
+        '<input class="field" name="oauthClientId" placeholder="Custom OAuth client ID (optional — uses built-in default)" value="' + esc(cfg.oauthClientId || "") + '">' +
+        '<input class="field" name="oauthClientSecret" type="password" autocomplete="off" placeholder="' + (cfg.hasOAuthClientSecret ? "Custom OAuth secret configured (leave blank to keep)" : "Custom OAuth client secret (optional)") + '">' +
+        "</div>";
+    }
+    if (p.type === "openai_compatible") {
+      var modelList = p.models || cfg.models || [];
+      body += '<div class="prov-config">' +
+        '<div><span class="muted">Upstream URL: </span><span class="mono">' + esc(cfg.baseUrl || "—") + "</span></div>" +
+        '<div>' + (cfg.hasApiKey ? '<span class="badge ok">API key configured</span>' : '<span class="badge warn">API key not set</span>') + "</div>" +
+        '<div><span class="muted">Models: </span>' + (modelList.length ? chips(modelList, "all upstream models") : '<span class="muted">all upstream models</span>') + "</div>" +
+      "</div>";
+    } else {
+      body += '<div class="form-row" style="justify-content:space-between;margin-bottom:4px">' +
+        '<div style="font-size:12.5px;color:var(--text-2)"><strong>Subscription accounts</strong> · ' +
+          num(p.activeAccountCount != null ? p.activeAccountCount : accounts.filter(function (a) { return !a.disabled; }).length) + " active of " + num(accounts.length) +
+          (p.type === "antigravity" && cfg.clientVariant ? ' · <span class="badge">' + esc(cfg.clientVariant) + "</span>" : "") +
+          (p.type === "antigravity" && cfg.hasOAuthClientSecret ? ' · <span class="badge ok">OAuth client configured</span>' : "") +
+        "</div></div>";
+      body += accounts.length
+        ? '<div class="prov-accts">' + accounts.map(function (a) { return renderAccountRow(p, a); }).join("") + "</div>"
+        : '<div class="empty" style="padding:16px">No OAuth accounts connected yet. Connect one below to start routing through /p/' + esc(p.slug) + ".</div>";
+      body += renderOAuthPanel(p);
+    }
+    body += "</div>";
+    return '<div class="card prov-card" data-provider-id="' + esc(p.id) + '">' + head + body + "</div>";
+  }
+  function renderAddProviderCard() {
+    var t = prov.addType || "claude";
+    var m = provMeta(t);
+    var previewSlug = (prov.addSlug || m.placeholder || "my-provider").trim() || "<slug>";
+    var previewUrl = provOrigin() + "/p/" + previewSlug;
+    return card("Add Provider", null, '<div class="body"><form id="create-provider" class="prov-form">' +
+      '<div class="form-row">' +
+        '<select class="field" name="type" data-prov-type-select="1" style="flex:0 1 240px">' +
+          '<option value="claude"' + (t === "claude" ? " selected" : "") + '>Claude (Anthropic subscription)</option>' +
+          '<option value="codex"' + (t === "codex" ? " selected" : "") + '>Codex (OpenAI subscription)</option>' +
+          '<option value="antigravity"' + (t === "antigravity" ? " selected" : "") + '>Antigravity (Google / Gemini subscription)</option>' +
+          '<option value="openai_compatible"' + (t === "openai_compatible" ? " selected" : "") + '>OpenAI-Compatible (API key + base URL)</option>' +
+        "</select>" +
+        '<input class="field" name="slug" data-prov-slug-input="1" pattern="[a-z0-9][a-z0-9_-]{0,63}" placeholder="URL slug (e.g. ' + esc(m.placeholder) + ')" value="' + esc(prov.addSlug || "") + '" required>' +
+        '<input class="field" name="name" placeholder="Display name (e.g. Team ' + esc(m.label) + ')">' +
+        '<button class="btn primary" type="submit">Add provider</button>' +
+      "</div>" +
+      '<div class="prov-preview"><span>Explicit Endpoint URL preview:</span><code id="prov-slug-preview">' + esc(previewUrl) + "</code></div>" +
+      '<div class="prov-cond' + (t === "openai_compatible" ? "" : " hidden") + '" data-prov-cond="openai_compatible">' +
+        '<input class="field" name="baseUrl" type="url" placeholder="Upstream Base URL (e.g. https://openrouter.ai/api/v1)">' +
+        '<input class="field" name="apiKey" type="password" autocomplete="off" placeholder="Upstream API key (sk-...)">' +
+        '<input class="field" name="models" placeholder="Allowed/advertised models (comma-separated, optional)">' +
+      "</div>" +
+      '<div class="prov-cond' + (t === "antigravity" ? "" : " hidden") + '" data-prov-cond="antigravity">' +
+        '<select class="field" name="clientVariant" style="flex:0 1 200px"><option value="consumer">Consumer (default)</option><option value="unified">Unified / Enterprise</option></select>' +
+        '<input class="field" name="oauthClientId" placeholder="Custom OAuth client ID (optional — uses built-in default)">' +
+        '<input class="field" name="oauthClientSecret" type="password" autocomplete="off" placeholder="Custom OAuth client secret (optional)">' +
+      "</div>" +
+      "</form></div>");
+  }
+  function renderProvidersHtml(items) {
+    var totalProviders = items.length;
+    var enabledProviders = items.filter(function (p) { return p.enabled; }).length;
+    var totalAccts = items.reduce(function (s, p) { return s + (p.accountCount != null ? p.accountCount : (p.accounts || []).length); }, 0);
+    var activeAccts = items.reduce(function (s, p) { return s + (p.activeAccountCount != null ? p.activeAccountCount : (p.accounts || []).filter(function (a) { return !a.disabled; }).length); }, 0);
+    var html = '<div class="grid kpis">' +
+      kpi("Configured providers", num(enabledProviders) + ' <span class="muted" style="font-size:15px">/ ' + num(totalProviders) + "</span>", "enabled on /p/<slug>") +
+      kpi("Subscription accounts", num(activeAccts) + ' <span class="muted" style="font-size:15px">/ ' + num(totalAccts) + "</span>", "active across OAuth pools") +
+      "</div>";
+    html += '<div class="prov-banner">' +
+      '<span>Each provider exposes an explicit URL <code>' + esc(provOrigin()) + '/p/&lt;slug&gt;</code> so coding CLIs and SDKs target the exact provider directly.</span>' +
+      '<span class="spacer"></span>' +
+      '<button type="button" class="btn small" data-act="prov-stats-all"' + (prov.loadingAllStats ? " disabled" : "") + ">" + (prov.loadingAllStats ? "Refreshing all stats…" : "Refresh all stats") + "</button>" +
+      "</div>";
+    html += renderAddProviderCard() + '<div style="height:14px"></div>';
+    html += items.length
+      ? '<div class="prov-list">' + items.map(renderProviderCard).join("") + "</div>"
+      : card("Configured providers", 0, '<div class="empty">No built-in providers yet — add Claude, Codex, Antigravity, or an OpenAI-compatible provider above.</div>');
+    return html;
+  }
+  function paintProviders() {
+    var host = document.getElementById("providers-root");
+    if (host && prov.items) host.innerHTML = renderProvidersHtml(prov.items);
+  }
+  async function viewProviders() {
+    var res = await api("GET", "/api/admin/providers");
+    prov.statsById = {};
+    prov.items = Array.isArray(res.items) ? res.items : [];
+    return '<div id="providers-root">' + renderProvidersHtml(prov.items) + "</div>";
+  }
+
+  function usdCap(n) {
+    var v = Number(n);
+    return isFinite(v) && Math.floor(v) === v ? "$" + v.toLocaleString() : usd(v);
+  }
+  function formatUserLimitsSummary(u) {
+    var parts = [];
+    if (u.limit5hUsd != null) parts.push(usdCap(u.limit5hUsd) + " / 5h");
+    if (u.limitWeeklyUsd != null) parts.push(usdCap(u.limitWeeklyUsd) + " / 7d");
+    if (u.limitMonthlyUsd != null) parts.push(usdCap(u.limitMonthlyUsd) + " / mo");
+    if (u.monthlyTokenLimit != null) parts.push(HU.compact(u.monthlyTokenLimit) + " tok / mo");
+    return parts.length ? parts.join(" · ") : "No limits";
   }
 
   async function viewUsers() {
@@ -354,25 +683,42 @@ const SCRIPT = `
         copyLine("User", r.email) + copyLine("API key", r.key) + (r.webhookBaseUrl ? copyLine("Webhook URL", r.webhookBaseUrl + "/<topic>") : "") + (r.gitUserRepoUrl ? copyLine("Automations repo", r.gitUserRepoUrl) : "") +
         '<div style="margin-top:8px"><button class="btn small" data-act="dismiss-reveal">I saved it</button></div></div>';
     }
-    html += card("Create user", null, '<div class="body"><form id="create-user" class="form-row">' +
-      '<input class="field" name="email" type="email" placeholder="email@company.com" required>' +
-      '<input class="field" name="name" placeholder="Name (optional)">' +
-      '<select class="field" name="role" style="flex:0 0 120px"><option value="member">member</option><option value="admin">admin</option></select>' +
-      '<input class="field" name="limit" type="number" min="0" placeholder="Monthly token limit">' +
-      '<input class="field" name="providers" placeholder="Allowed providers (comma, blank = all)">' +
-      '<button class="btn primary" type="submit">Create user</button></form></div>');
+    html += card("Create user", null, '<div class="body"><form id="create-user" class="usr-create-grid">' +
+      '<div class="form-row">' +
+        '<input class="field" name="email" type="email" placeholder="email@company.com" required>' +
+        '<input class="field" name="name" placeholder="Name (optional)">' +
+        '<select class="field" name="role" style="flex:0 0 120px"><option value="member">member</option><option value="admin">admin</option></select>' +
+        '<input class="field" name="providers" placeholder="Allowed providers (comma, blank = all)">' +
+      "</div>" +
+      '<div class="usr-create-label">Optional USD &amp; token budgets (blank = unlimited)</div>' +
+      '<div class="form-row">' +
+        '<input class="field" name="limit5hUsd" type="number" min="0" step="0.01" placeholder="5h USD Limit ($)">' +
+        '<input class="field" name="limitWeeklyUsd" type="number" min="0" step="0.01" placeholder="Weekly (7d) USD Limit ($)">' +
+        '<input class="field" name="limitMonthlyUsd" type="number" min="0" step="0.01" placeholder="Monthly USD Limit ($)">' +
+        '<input class="field" name="limit" type="number" min="0" placeholder="Monthly token limit">' +
+        '<button class="btn primary" type="submit">Create user</button>' +
+      "</div></form></div>");
     html += '<div style="height:14px"></div>';
     html += card("Users & API keys", data.users.length, table(
-      [{ label: "User" }, { label: "Role" }, { label: "Active keys" }, { label: "Monthly limit" }, { label: "Tokens · month", num: true }, { label: "Est. cost", num: true }, { label: "" }],
+      [{ label: "User" }, { label: "Role" }, { label: "Active keys" }, { label: "USD & token limits" }, { label: "Tokens · month", num: true }, { label: "Est. cost", num: true }, { label: "" }],
       data.users.map(function (u) {
         var tokens = u.usage.inputTokens + u.usage.outputTokens;
+        var summary = formatUserLimitsSummary(u);
         return '<tr><td><div><strong>' + esc(u.name) + "</strong> " + (u.disabled ? '<span class="badge danger">disabled</span>' : "") + '</div><div class="muted">' + esc(u.email) + '</div><div class="mono muted">' + esc(u.id) + "</div>" +
           (u.allowedProviders.length ? '<div class="muted">providers: ' + esc(u.allowedProviders.join(", ")) + "</div>" : "") + "</td>" +
           '<td><span class="badge ' + (u.role === "admin" ? "accent" : "") + '">' + esc(u.role) + "</span></td>" +
           "<td>" + (u.keys.length ? u.keys.map(function (k) {
             return '<span class="chip" title="' + esc((k.label || "key") + " · last used " + (k.lastUsedAt || "never")) + '">' + esc(k.prefix) + "…" + '<button data-act="revoke" data-key="' + esc(k.id) + '" title="Revoke">×</button></span>';
           }).join("") : '<span class="muted">none</span>') + '<div><button class="btn small ghost" data-act="new-key" data-user="' + esc(u.id) + '" data-email="' + esc(u.email) + '">+ key</button></div></td>' +
-          '<td><div class="form-row" style="flex-wrap:nowrap"><input class="field" style="width:120px;flex:0 0 120px" type="number" min="0" data-limit-for="' + esc(u.id) + '" value="' + esc(u.monthlyTokenLimit == null ? "" : u.monthlyTokenLimit) + '" placeholder="∞"><button class="btn small" data-act="save-limit" data-user="' + esc(u.id) + '">Save</button></div></td>' +
+          '<td><div class="usr-limits-summary">' + esc(summary) + "</div>" +
+            '<div class="usr-limits-grid">' +
+              '<label class="usr-lim-field"><span>5h USD ($)</span><input class="field" type="number" min="0" step="0.01" data-limit-5h-for="' + esc(u.id) + '" value="' + esc(u.limit5hUsd == null ? "" : u.limit5hUsd) + '" placeholder="∞"></label>' +
+              '<label class="usr-lim-field"><span>7d USD ($)</span><input class="field" type="number" min="0" step="0.01" data-limit-weekly-for="' + esc(u.id) + '" value="' + esc(u.limitWeeklyUsd == null ? "" : u.limitWeeklyUsd) + '" placeholder="∞"></label>' +
+              '<label class="usr-lim-field"><span>Mo USD ($)</span><input class="field" type="number" min="0" step="0.01" data-limit-monthly-for="' + esc(u.id) + '" value="' + esc(u.limitMonthlyUsd == null ? "" : u.limitMonthlyUsd) + '" placeholder="∞"></label>' +
+              '<label class="usr-lim-field"><span>Mo Tokens</span><input class="field" type="number" min="0" data-limit-for="' + esc(u.id) + '" value="' + esc(u.monthlyTokenLimit == null ? "" : u.monthlyTokenLimit) + '" placeholder="∞"></label>' +
+            "</div>" +
+            '<label class="usr-lim-field" style="margin-top:5px"><span>Allowed providers</span><input class="field" data-providers-for="' + esc(u.id) + '" value="' + esc((u.allowedProviders || []).join(", ")) + '" placeholder="all (comma-separated slugs)"></label>' +
+            '<div class="usr-limits-foot"><button class="btn small" data-act="save-limit" data-user="' + esc(u.id) + '">Save limits</button></div></td>' +
           '<td class="num">' + num(tokens) + '</td><td class="num">' + usd(u.usage.estimatedCostUsd) + "</td>" +
           '<td style="white-space:nowrap"><button class="btn small" data-copy="' + esc(u.webhookBaseUrl + "/") + '">Webhook URL</button> ' +
           '<button class="btn small ' + (u.disabled ? "" : "danger") + '" data-act="toggle-user" data-user="' + esc(u.id) + '" data-disabled="' + (u.disabled ? "1" : "0") + '">' + (u.disabled ? "Enable" : "Disable") + "</button></td></tr>";
@@ -384,15 +730,54 @@ const SCRIPT = `
 
   // ---- Usage analytics (HelmUsage renders; this wires data + events) ---------
 
-  function usageUi() { return { range: usage.range, filters: usage.filters, metric: usage.metric, isAdmin: !!state.session.isAdmin }; }
+  function usageDaysForRange(r) { return r === "24h" ? 1 : r === "7d" ? 7 : r === "month" ? 31 : r === "all" ? 365 : 30; }
+  function usageUi() {
+    return {
+      range: usage.range,
+      filters: usage.filters,
+      metric: usage.metric,
+      isAdmin: !!state.session.isAdmin,
+      overview: usage.overview,
+      providerStats: usage.providerStats,
+      me: usage.me,
+    };
+  }
   function usageQuery(extra) { return HU.buildQuery(usage.range, usage.filters, extra); }
   async function fetchUsage() {
-    var res = await Promise.all([
+    var reqs = [
       api("GET", "/api/usage/analytics" + usageQuery()),
       api("GET", "/api/usage/logs" + usageQuery({ limit: usage.pageSize, offset: usage.offset })),
-    ]);
+    ];
+    if (state.session.isAdmin) {
+      reqs.push(api("GET", "/api/admin/usage/overview?days=" + usageDaysForRange(usage.range)).catch(function () { return null; }));
+      reqs.push(api("GET", "/api/admin/providers/stats").catch(function () { return null; }));
+    } else {
+      reqs.push(api("GET", "/api/me").catch(function () { return null; }));
+    }
+    var res = await Promise.all(reqs);
     usage.data = res[0];
     usage.logs = res[1];
+    if (state.session.isAdmin) {
+      usage.overview = res[2];
+      usage.providerStats = res[3];
+      usage.me = null;
+    } else {
+      usage.me = res[2];
+      usage.overview = null;
+      usage.providerStats = null;
+    }
+  }
+  async function refreshUsageQuotaStats() {
+    toast("Refreshing subscription quotas…");
+    try {
+      usage.providerStats = await api("GET", "/api/admin/providers/stats?refresh=1");
+      var host = document.getElementById("usage-root");
+      if (host) {
+        host.innerHTML = HU.render(usage.data, usage.logs, usageUi());
+        paintUsageCharts();
+      }
+      toast("Subscription quotas updated");
+    } catch (e) { toast(e.message); }
   }
   async function viewUsage() {
     await fetchUsage();
@@ -755,12 +1140,13 @@ const SCRIPT = `
     return html;
   }
 
-  var VIEWS = { overview: viewOverview, users: viewUsers, usage: viewUsage, automations: viewAutomations, events: viewEvents, issues: viewIssues, template: viewTemplate };
-  var LABELS = { overview: "Overview", users: "Users & keys", usage: "Usage", automations: "Automations & runs", events: "Events", issues: "Issues", template: "Master Template" };
+  var VIEWS = { overview: viewOverview, providers: viewProviders, users: viewUsers, usage: viewUsage, automations: viewAutomations, events: viewEvents, issues: viewIssues, template: viewTemplate };
+  var LABELS = { overview: "Overview", providers: "Providers", users: "Users & keys", usage: "Usage", automations: "Automations & runs", events: "Events", issues: "Issues", template: "Master Template" };
+  var ADMIN_TABS = { providers: true, users: true };
 
   function shell() {
     var s = state.session;
-    var tabs = Object.keys(VIEWS).filter(function (t) { return t !== "users" || s.isAdmin; });
+    var tabs = Object.keys(VIEWS).filter(function (t) { return !ADMIN_TABS[t] || s.isAdmin; });
     root.innerHTML = '<header class="top"><div class="wrap"><div class="brand"><div class="brand-mark"></div>Helm Hub <small>v' + esc(s.hubVersion) + "</small></div>" +
       '<div class="spacer"></div><div class="who">' + (s.user ? esc(s.user.name) + ' <span class="muted">' + esc(s.user.email) + "</span>" : "Bootstrap admin") +
       (s.isAdmin ? ' <span class="badge accent">admin</span>' : "") + '<button class="btn small" data-act="refresh">Refresh</button><button class="btn small ghost" data-act="logout">Sign out</button></div></div></header>' +
@@ -770,7 +1156,7 @@ const SCRIPT = `
 
   async function render() {
     if (!state.session) return renderLogin();
-    if (state.tab === "users" && !state.session.isAdmin) state.tab = "overview";
+    if (ADMIN_TABS[state.tab] && !state.session.isAdmin) state.tab = "overview";
     shell();
     var view = document.getElementById("view");
     try {
@@ -801,6 +1187,14 @@ const SCRIPT = `
     }
   }
 
+  function parseOptNum(val) {
+    var s = String(val == null ? "" : val).trim();
+    return s === "" ? null : Number(s);
+  }
+  function parseCsvList(val) {
+    return String(val || "").split(",").map(function (s) { return s.trim(); }).filter(Boolean);
+  }
+
   document.addEventListener("submit", async function (ev) {
     var form = ev.target;
     if (form.id === "login") {
@@ -808,14 +1202,67 @@ const SCRIPT = `
       connect(form.key.value.trim());
     } else if (form.id === "create-user") {
       ev.preventDefault();
-      var providers = form.providers.value.split(",").map(function (s) { return s.trim(); }).filter(Boolean);
-      var body = { email: form.email.value.trim(), role: form.role.value, allowedProviders: providers };
+      var providers = parseCsvList(form.providers.value);
+      var body = {
+        email: form.email.value.trim(),
+        role: form.role.value,
+        allowedProviders: providers,
+        monthlyTokenLimit: parseOptNum(form.limit.value),
+        limit5hUsd: parseOptNum(form.limit5hUsd && form.limit5hUsd.value),
+        limitWeeklyUsd: parseOptNum(form.limitWeeklyUsd && form.limitWeeklyUsd.value),
+        limitMonthlyUsd: parseOptNum(form.limitMonthlyUsd && form.limitMonthlyUsd.value),
+      };
       if (form.name.value.trim()) body.name = form.name.value.trim();
-      if (form.limit.value !== "") body.monthlyTokenLimit = Number(form.limit.value);
       try {
         var res = await api("POST", "/api/admin/users", body);
         state.reveal = { email: res.user.email, key: res.apiKey.key, webhookBaseUrl: res.webhookBaseUrl, gitUserRepoUrl: res.gitUserRepoUrl };
         toast("User created");
+        render();
+      } catch (e) { toast(e.message); }
+    } else if (form.id === "create-provider") {
+      ev.preventDefault();
+      var pType = form.type.value;
+      var slug = form.slug.value.trim().toLowerCase();
+      var pName = form.name.value.trim() || provMeta(pType).label + " (" + slug + ")";
+      var pBody = { slug: slug, name: pName, type: pType, enabled: true };
+      var cfg = {};
+      if (pType === "openai_compatible") {
+        if (form.baseUrl && form.baseUrl.value.trim()) cfg.baseUrl = form.baseUrl.value.trim();
+        if (form.apiKey && form.apiKey.value.trim()) cfg.apiKey = form.apiKey.value.trim();
+        var models = parseCsvList(form.models && form.models.value);
+        if (models.length) cfg.models = models;
+      } else if (pType === "antigravity") {
+        if (form.clientVariant && form.clientVariant.value) cfg.clientVariant = form.clientVariant.value;
+        if (form.oauthClientId && form.oauthClientId.value.trim()) cfg.oauthClientId = form.oauthClientId.value.trim();
+        if (form.oauthClientSecret && form.oauthClientSecret.value.trim()) cfg.oauthClientSecret = form.oauthClientSecret.value.trim();
+      }
+      if (Object.keys(cfg).length) pBody.config = cfg;
+      try {
+        await api("POST", "/api/admin/providers", pBody);
+        prov.addSlug = "";
+        toast("Provider /p/" + slug + " added");
+        render();
+      } catch (e) { toast(e.message); }
+    } else if (form.dataset && form.dataset.editProvider) {
+      ev.preventDefault();
+      var pid = form.dataset.editProvider;
+      var eType = form.dataset.editType;
+      var patch = { name: form.name.value.trim() };
+      var eCfg = {};
+      if (eType === "openai_compatible") {
+        if (form.baseUrl && form.baseUrl.value.trim()) eCfg.baseUrl = form.baseUrl.value.trim();
+        if (form.apiKey && form.apiKey.value.trim()) eCfg.apiKey = form.apiKey.value.trim();
+        if (form.models) eCfg.models = parseCsvList(form.models.value);
+      } else if (eType === "antigravity") {
+        if (form.clientVariant && form.clientVariant.value) eCfg.clientVariant = form.clientVariant.value;
+        if (form.oauthClientId && form.oauthClientId.value.trim()) eCfg.oauthClientId = form.oauthClientId.value.trim();
+        if (form.oauthClientSecret && form.oauthClientSecret.value.trim()) eCfg.oauthClientSecret = form.oauthClientSecret.value.trim();
+      }
+      if (Object.keys(eCfg).length) patch.config = eCfg;
+      try {
+        await api("PATCH", "/api/admin/providers/" + encodeURIComponent(pid), patch);
+        delete prov.editOpen[pid];
+        toast("Provider updated");
         render();
       } catch (e) { toast(e.message); }
     }
@@ -825,11 +1272,43 @@ const SCRIPT = `
     var t = ev.target;
     if (!t) return;
     if (t.id === "template-json") { tpl.jsonText = t.value; return; }
+    if (t.dataset && t.dataset.provSlugInput) {
+      prov.addSlug = t.value;
+      var preview = document.getElementById("prov-slug-preview");
+      if (preview) {
+        var s = t.value.trim().toLowerCase() || provMeta(prov.addType).placeholder || "<slug>";
+        preview.textContent = provOrigin() + "/p/" + s;
+      }
+      return;
+    }
+    if (t.dataset && t.dataset.oauthCallback && prov.oauth[t.dataset.oauthCallback]) {
+      prov.oauth[t.dataset.oauthCallback].callbackInput = t.value;
+      return;
+    }
+    if (t.dataset && t.dataset.oauthLabel && prov.oauth[t.dataset.oauthLabel]) {
+      prov.oauth[t.dataset.oauthLabel].label = t.value;
+      return;
+    }
     if (t.dataset && t.dataset.sfPath && t.dataset.sfKind) onFieldInput(t);
   });
   document.addEventListener("change", function (ev) {
     var t = ev.target;
     if (!t) return;
+    if (t.dataset && t.dataset.provTypeSelect) {
+      prov.addType = t.value;
+      var form = document.getElementById("create-provider");
+      if (form) {
+        var m = provMeta(prov.addType);
+        form.querySelectorAll("[data-prov-cond]").forEach(function (el) {
+          el.classList.toggle("hidden", el.dataset.provCond !== prov.addType);
+        });
+        if (form.slug) form.slug.placeholder = "URL slug (e.g. " + m.placeholder + ")";
+        if (form.name) form.name.placeholder = "Display name (e.g. Team " + m.label + ")";
+        var preview = document.getElementById("prov-slug-preview");
+        if (preview) preview.textContent = provOrigin() + "/p/" + ((form.slug && form.slug.value.trim().toLowerCase()) || m.placeholder);
+      }
+      return;
+    }
     if (t.dataset && t.dataset.uFilter) {
       if (t.value) usage.filters[t.dataset.uFilter] = t.value; else delete usage.filters[t.dataset.uFilter];
       return refreshUsage(true);
@@ -940,6 +1419,7 @@ const SCRIPT = `
     }
     if (act === "page") return pageUsageLogs(Number(el.dataset.uDir) || 0);
     if (act === "export") return exportUsageCsv();
+    if (act === "refresh-stats") return refreshUsageQuotaStats();
   }
   document.addEventListener("click", function (ev) {
     var el = ev.target.closest("[data-u-act]");
@@ -968,11 +1448,117 @@ const SCRIPT = `
       if (act === "logout") {
         saveKey(null); state.key = null; state.session = null; state.reveal = null; state.cliproxy = null; state.lastOverview = null;
         tpl.draft = null; tpl.saved = null; tpl.errors = {};
-        usage.data = null; usage.logs = null; usage.offset = 0;
+        prov.items = null; prov.statsById = {}; prov.oauth = {}; prov.editOpen = {}; prov.loadingStats = {}; prov.loadingAllStats = false;
+        usage.data = null; usage.logs = null; usage.overview = null; usage.providerStats = null; usage.me = null; usage.offset = 0;
         return renderLogin();
       }
-      if (act === "refresh") { state.cliproxy = null; return render(); }
+      if (act === "refresh") { state.cliproxy = null; prov.statsById = {}; return render(); }
       if (act === "cliproxy-refresh") return refreshCliProxy();
+      if (act === "prov-edit-toggle") {
+        var editId = el.dataset.prov;
+        if (prov.editOpen[editId]) delete prov.editOpen[editId]; else prov.editOpen[editId] = true;
+        return paintProviders();
+      }
+      if (act === "prov-toggle") {
+        await api("PATCH", "/api/admin/providers/" + encodeURIComponent(el.dataset.prov), { enabled: el.dataset.enabled !== "1" });
+        toast(el.dataset.enabled === "1" ? "Provider disabled" : "Provider enabled");
+        return render();
+      }
+      if (act === "prov-delete") {
+        if (!confirm("Delete provider /p/" + (el.dataset.slug || el.dataset.prov) + " and all connected accounts?")) return;
+        await api("DELETE", "/api/admin/providers/" + encodeURIComponent(el.dataset.prov));
+        delete prov.oauth[el.dataset.prov];
+        delete prov.editOpen[el.dataset.prov];
+        delete prov.statsById[el.dataset.prov];
+        toast("Provider deleted");
+        return render();
+      }
+      if (act === "prov-stats-refresh") {
+        var spId = el.dataset.prov;
+        prov.loadingStats[spId] = true;
+        paintProviders();
+        try {
+          var sRes = await api("POST", "/api/admin/providers/" + encodeURIComponent(spId) + "/stats/refresh", {});
+          if (sRes && Array.isArray(sRes.accounts)) prov.statsById[spId] = sRes.accounts;
+          toast("Quota stats refreshed");
+        } finally {
+          delete prov.loadingStats[spId];
+          paintProviders();
+        }
+        return;
+      }
+      if (act === "prov-stats-all") {
+        prov.loadingAllStats = true;
+        paintProviders();
+        try {
+          var allStats = await api("GET", "/api/admin/providers/stats?refresh=1");
+          (allStats.items || []).forEach(function (it) {
+            if (it.providerId && Array.isArray(it.accounts)) prov.statsById[it.providerId] = it.accounts;
+          });
+          toast("All provider stats refreshed");
+        } finally {
+          prov.loadingAllStats = false;
+          paintProviders();
+        }
+        return;
+      }
+      if (act === "oauth-start") {
+        var opId = el.dataset.prov;
+        var started = await api("POST", "/api/admin/providers/" + encodeURIComponent(opId) + "/oauth/start", {});
+        prov.oauth[opId] = Object.assign({ callbackInput: "", label: "", busy: false, error: "" }, started);
+        paintProviders();
+        return;
+      }
+      if (act === "oauth-cancel") {
+        delete prov.oauth[el.dataset.prov];
+        return paintProviders();
+      }
+      if (act === "oauth-complete") {
+        var cpId = el.dataset.prov;
+        var sess = prov.oauth[cpId];
+        if (!sess) return;
+        var cbInput = document.querySelector('[data-oauth-callback="' + cpId + '"]');
+        var lblInput = document.querySelector('[data-oauth-label="' + cpId + '"]');
+        var callbackUrl = cbInput ? cbInput.value.trim() : (sess.callbackInput || "").trim();
+        var label = lblInput ? lblInput.value.trim() : (sess.label || "").trim();
+        if (!callbackUrl) { sess.error = "Paste the redirect URL (or code#state) first."; return paintProviders(); }
+        sess.busy = true; sess.error = ""; sess.callbackInput = callbackUrl; sess.label = label;
+        paintProviders();
+        try {
+          var payload = { sessionId: sess.sessionId, callbackUrl: callbackUrl };
+          if (label) payload.label = label;
+          await api("POST", "/api/admin/providers/" + encodeURIComponent(cpId) + "/oauth/complete", payload);
+          delete prov.oauth[cpId];
+          toast("OAuth account connected");
+          return render();
+        } catch (err) {
+          sess.busy = false;
+          sess.error = err.message;
+          paintProviders();
+          return;
+        }
+      }
+      if (act === "acct-clear-cooldown") {
+        await api("PATCH", "/api/admin/providers/" + encodeURIComponent(el.dataset.prov) + "/accounts/" + encodeURIComponent(el.dataset.acct), { clearCooldown: true });
+        toast("Cooldown cleared");
+        return render();
+      }
+      if (act === "acct-refresh") {
+        await api("POST", "/api/admin/providers/" + encodeURIComponent(el.dataset.prov) + "/accounts/" + encodeURIComponent(el.dataset.acct) + "/refresh", {});
+        toast("Token refreshed");
+        return render();
+      }
+      if (act === "acct-toggle") {
+        await api("PATCH", "/api/admin/providers/" + encodeURIComponent(el.dataset.prov) + "/accounts/" + encodeURIComponent(el.dataset.acct), { disabled: el.dataset.disabled !== "1" });
+        toast(el.dataset.disabled === "1" ? "Account enabled" : "Account disabled");
+        return render();
+      }
+      if (act === "acct-delete") {
+        if (!confirm("Remove this OAuth account from the provider pool?")) return;
+        await api("DELETE", "/api/admin/providers/" + encodeURIComponent(el.dataset.prov) + "/accounts/" + encodeURIComponent(el.dataset.acct));
+        toast("Account removed");
+        return render();
+      }
       if (act === "dismiss-reveal") { state.reveal = null; return render(); }
       if (act === "issue-filter") { state.issueFilter = el.dataset.status; return render(); }
       if (act === "template-mode") return switchMode(el.dataset.mode);
@@ -1004,10 +1590,19 @@ const SCRIPT = `
         state.reveal = { email: el.dataset.email, key: res.apiKey.key }; return render();
       }
       if (act === "save-limit") {
-        var input = document.querySelector('[data-limit-for="' + el.dataset.user + '"]');
-        var v = input.value.trim();
-        await api("PATCH", "/api/admin/users/" + encodeURIComponent(el.dataset.user), { monthlyTokenLimit: v === "" ? null : Number(v) });
-        toast("Limit saved"); return render();
+        var uid = el.dataset.user;
+        var inputTok = document.querySelector('[data-limit-for="' + uid + '"]');
+        var input5h = document.querySelector('[data-limit-5h-for="' + uid + '"]');
+        var input7d = document.querySelector('[data-limit-weekly-for="' + uid + '"]');
+        var inputMo = document.querySelector('[data-limit-monthly-for="' + uid + '"]');
+        var inputProv = document.querySelector('[data-providers-for="' + uid + '"]');
+        var patch = { monthlyTokenLimit: parseOptNum(inputTok && inputTok.value) };
+        if (input5h) patch.limit5hUsd = parseOptNum(input5h.value);
+        if (input7d) patch.limitWeeklyUsd = parseOptNum(input7d.value);
+        if (inputMo) patch.limitMonthlyUsd = parseOptNum(inputMo.value);
+        if (inputProv) patch.allowedProviders = parseCsvList(inputProv.value);
+        await api("PATCH", "/api/admin/users/" + encodeURIComponent(uid), patch);
+        toast("Limits saved"); return render();
       }
       if (act === "toggle-user") {
         await api("PATCH", "/api/admin/users/" + encodeURIComponent(el.dataset.user), { disabled: el.dataset.disabled !== "1" });

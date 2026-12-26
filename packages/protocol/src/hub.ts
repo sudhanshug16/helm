@@ -76,6 +76,10 @@ export const HubIdentitySchema = z.object({
   gitOrgRepoUrl: z.string(),
   allowedProviders: z.array(z.string()),
   monthlyTokenLimit: z.number().nullable().optional(),
+  limit5hUsd: z.number().nonnegative().nullable().optional(),
+  limitWeeklyUsd: z.number().nonnegative().nullable().optional(),
+  limitMonthlyUsd: z.number().nonnegative().nullable().optional(),
+  budget: z.lazy(() => HubUserBudgetStatusSchema).optional(),
   hubVersion: z.string().optional(),
 });
 export type HubIdentity = z.infer<typeof HubIdentitySchema>;
@@ -344,6 +348,9 @@ export const HubUsageByUserSchema = HubUsageCountersSchema.extend({
   email: z.string(),
   monthlyTokenLimit: z.number().int().nonnegative().nullable(),
   usedThisMonth: tokenCount,
+  limit5hUsd: z.number().nonnegative().nullable().optional(),
+  limitWeeklyUsd: z.number().nonnegative().nullable().optional(),
+  limitMonthlyUsd: z.number().nonnegative().nullable().optional(),
   topModels: z.array(z.object({ provider: z.string(), model: z.string(), tokens: tokenCount, requests: tokenCount })),
   lastUsedAt: z.string().nullable(),
 });
@@ -405,6 +412,7 @@ export const HubUsageLogRowSchema = z.object({
   model: z.string(),
   serviceTier: z.string(),
   upstream: z.string(),
+  accountId: z.string().nullable().optional(),
   statusCode: z.number().int(),
   ...HubUsageCountersSchema.omit({ errors: true, estimatedCacheSavingsUsd: true }).shape,
   latencyMs: z.number().int().nonnegative(),
@@ -690,3 +698,242 @@ export const HubTemplateAppliedStateSchema = z.object({
   appliedAt: z.string().optional(),
 });
 export type HubTemplateAppliedState = z.infer<typeof HubTemplateAppliedStateSchema>;
+
+/* -------------------------------------------------------------------------- */
+/* Native CLIProxyAPI Providers, Accounts, Quotas, Budgets & Bird's-Eye Usage */
+/* -------------------------------------------------------------------------- */
+
+export const HubProviderTypeSchema = z.enum(["claude", "codex", "antigravity", "openai_compatible"]);
+export type HubProviderType = z.infer<typeof HubProviderTypeSchema>;
+
+export const HUB_PROVIDER_SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,63}$/;
+export const HubProviderSlugSchema = z
+  .string()
+  .regex(HUB_PROVIDER_SLUG_RE, "provider slug must match /^[a-z0-9][a-z0-9_-]{0,63}$/");
+export type HubProviderSlug = z.infer<typeof HubProviderSlugSchema>;
+
+export const isValidProviderSlug = (slug: string): boolean => HUB_PROVIDER_SLUG_RE.test(slug);
+
+export const HubProviderProtocolSchema = z.enum(["anthropic", "openai-responses", "gemini", "openai"]);
+export type HubProviderProtocol = z.infer<typeof HubProviderProtocolSchema>;
+
+/** Wire protocol served at `/p/<slug>` for a given provider type. */
+export function hubProviderProtocol(type: HubProviderType): HubProviderProtocol {
+  switch (type) {
+    case "claude":
+      return "anthropic";
+    case "codex":
+      return "openai-responses";
+    case "antigravity":
+      return "gemini";
+    case "openai_compatible":
+      return "openai";
+  }
+}
+
+/** Provider-specific configuration for `openai_compatible`. */
+export const HubOpenAiCompatProviderConfigSchema = z.object({
+  baseUrl: z.url(),
+  apiKey: z.string().min(1),
+  headers: z.record(z.string(), z.string()).optional(),
+  models: z.array(z.string().trim().min(1)).optional(),
+});
+export type HubOpenAiCompatProviderConfig = z.infer<typeof HubOpenAiCompatProviderConfigSchema>;
+
+/** Provider-specific configuration for `antigravity`. */
+export const HubAntigravityProviderConfigSchema = z.object({
+  clientVariant: z.enum(["consumer", "unified"]).optional(),
+  oauthClientId: z.string().trim().min(1).optional(),
+  oauthClientSecret: z.string().optional(),
+});
+export type HubAntigravityProviderConfig = z.infer<typeof HubAntigravityProviderConfigSchema>;
+
+/** Stored configuration blob (`hub_providers.config_json`) for any provider type. */
+export const HubProviderConfigSchema = z.object({
+  baseUrl: z.url().optional(),
+  apiKey: z.string().optional(),
+  headers: z.record(z.string(), z.string()).optional(),
+  models: z.array(z.string().trim().min(1)).optional(),
+  clientVariant: z.enum(["consumer", "unified"]).optional(),
+  oauthClientId: z.string().trim().optional(),
+  oauthClientSecret: z.string().optional(),
+});
+export type HubProviderConfig = z.infer<typeof HubProviderConfigSchema>;
+
+/** One rate-limit / subscription quota window reported by an upstream provider. */
+export const ProviderQuotaWindowSchema = z.object({
+  name: z.string().min(1),
+  label: z.string().optional(),
+  usedPercent: z.number().optional(),
+  remainingPercent: z.number().optional(),
+  resetAt: z.string().optional(),
+  windowSeconds: z.number().int().positive().optional(),
+  status: z.string().optional(),
+});
+export type ProviderQuotaWindow = z.infer<typeof ProviderQuotaWindowSchema>;
+
+export const ProviderQuotaCreditsSchema = z.object({
+  hasCredits: z.boolean().optional(),
+  unlimited: z.boolean().optional(),
+  balance: z.union([z.string(), z.number()]).optional(),
+});
+export type ProviderQuotaCredits = z.infer<typeof ProviderQuotaCreditsSchema>;
+
+export const ProviderQuotaExtraUsageSchema = z.object({
+  enabled: z.boolean().optional(),
+  monthlyLimit: z.number().optional(),
+  usedCredits: z.number().optional(),
+  utilization: z.number().optional(),
+});
+export type ProviderQuotaExtraUsage = z.infer<typeof ProviderQuotaExtraUsageSchema>;
+
+/** Normalized quota / usage snapshot for a connected subscription account. */
+export const ProviderQuotaSnapshotSchema = z.object({
+  planType: z.string().optional(),
+  status: z.string().optional(),
+  windows: z.array(ProviderQuotaWindowSchema),
+  credits: ProviderQuotaCreditsSchema.optional(),
+  extraUsage: ProviderQuotaExtraUsageSchema.optional(),
+  fetchedAt: z.string(),
+  source: z.enum(["poll", "headers"]),
+  error: z.string().optional(),
+});
+export type ProviderQuotaSnapshot = z.infer<typeof ProviderQuotaSnapshotSchema>;
+
+/** Sanitized connected account view (never exposes accessToken, refreshToken, idToken, or raw secrets). */
+export const HubProviderAccountSummarySchema = z.object({
+  id: z.string().min(1),
+  providerId: z.string().min(1),
+  label: z.string(),
+  email: z.string().nullable(),
+  accountId: z.string().nullable(),
+  projectId: z.string().nullable(),
+  planType: z.string().nullable(),
+  expiresAt: z.string().nullable(),
+  quota: ProviderQuotaSnapshotSchema.nullable(),
+  quotaUpdatedAt: z.string().nullable(),
+  cooldownUntil: z.string().nullable(),
+  lastUsedAt: z.string().nullable(),
+  lastError: z.string().nullable(),
+  disabled: z.boolean(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type HubProviderAccountSummary = z.infer<typeof HubProviderAccountSummarySchema>;
+
+/** Safe summary of `HubProviderConfig` (never includes raw `apiKey`, `oauthClientSecret`, or secret headers). */
+export const HubProviderConfigSummarySchema = z.object({
+  baseUrl: z.string().optional(),
+  hasApiKey: z.boolean().optional(),
+  models: z.array(z.string()).optional(),
+  clientVariant: z.string().optional(),
+  oauthClientId: z.string().optional(),
+  hasOAuthClientSecret: z.boolean().optional(),
+});
+export type HubProviderConfigSummary = z.infer<typeof HubProviderConfigSummarySchema>;
+
+/** Public / admin summary of a configured native CLIProxyAPI provider. */
+export const HubProviderSummarySchema = z.object({
+  id: z.string().min(1),
+  slug: HubProviderSlugSchema,
+  name: z.string().min(1),
+  type: HubProviderTypeSchema,
+  enabled: z.boolean(),
+  endpointUrl: z.string(),
+  protocol: HubProviderProtocolSchema,
+  models: z.array(z.string()).optional(),
+  configSummary: HubProviderConfigSummarySchema.optional(),
+  accountCount: tokenCount,
+  activeAccountCount: tokenCount,
+  accounts: z.array(HubProviderAccountSummarySchema).optional(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type HubProviderSummary = z.infer<typeof HubProviderSummarySchema>;
+
+/** Live spend vs. limit for one user budget window (rolling 5h, rolling 7d, or calendar month). */
+export const HubUserBudgetWindowSchema = z.object({
+  spentUsd: z.number().nonnegative(),
+  limitUsd: z.number().nonnegative().nullable(),
+  remainingUsd: z.number().nonnegative().nullable(),
+  utilizationPercent: z.number().nonnegative().nullable(),
+  resetAt: z.string().nullable(),
+});
+export type HubUserBudgetWindow = z.infer<typeof HubUserBudgetWindowSchema>;
+
+/** Complete live budget status for a user across rolling 5h, rolling weekly, monthly USD, and monthly tokens. */
+export const HubUserBudgetStatusSchema = z.object({
+  window5h: HubUserBudgetWindowSchema,
+  windowWeekly: HubUserBudgetWindowSchema,
+  windowMonthlyUsd: HubUserBudgetWindowSchema.optional(),
+  monthlyTokens: z
+    .object({
+      used: tokenCount,
+      limit: tokenCount.nullable(),
+    })
+    .optional(),
+});
+export type HubUserBudgetStatus = z.infer<typeof HubUserBudgetStatusSchema>;
+
+/** Per-provider token & cost breakdown used in the bird's-eye overview. */
+export const HubBirdseyeProviderBreakdownSchema = z.object({
+  provider: z.string(),
+  requests: tokenCount,
+  inputTokens: tokenCount,
+  outputTokens: tokenCount,
+  cacheReadTokens: tokenCount,
+  cacheWriteTokens: tokenCount,
+  reasoningTokens: tokenCount,
+  /** Total tokens (`inputTokens + outputTokens`; `inputTokens` already includes cache reads/writes, `outputTokens` includes reasoning). */
+  totalTokens: tokenCount,
+  costUsd: usd,
+});
+export type HubBirdseyeProviderBreakdown = z.infer<typeof HubBirdseyeProviderBreakdownSchema>;
+
+/** One user row in the admin bird's-eye usage & budget overview (includes 0-usage users). */
+export const HubBirdseyeUserRowSchema = z.object({
+  userId: z.string(),
+  userName: z.string(),
+  email: z.string(),
+  role: HubRoleSchema,
+  disabled: z.boolean(),
+  budget: HubUserBudgetStatusSchema,
+  requests: tokenCount,
+  errors: tokenCount,
+  inputTokens: tokenCount,
+  outputTokens: tokenCount,
+  cacheReadTokens: tokenCount,
+  cacheWriteTokens: tokenCount,
+  reasoningTokens: tokenCount,
+  /** Total tokens (`inputTokens + outputTokens`; `inputTokens` already includes cache reads/writes, `outputTokens` includes reasoning). */
+  totalTokens: tokenCount,
+  costUsd: usd,
+  lastUsedAt: z.string().nullable(),
+  byProvider: z.array(HubBirdseyeProviderBreakdownSchema),
+});
+export type HubBirdseyeUserRow = z.infer<typeof HubBirdseyeUserRowSchema>;
+
+/** Admin bird's-eye overview of all users' token usage, spend, live rolling USD budgets, and provider splits. */
+export const HubBirdseyeUsageOverviewSchema = z.object({
+  days: z.number().int().positive(),
+  since: z.string(),
+  generatedAt: z.string(),
+  totals: z.object({
+    users: tokenCount,
+    activeUsers: tokenCount,
+    requests: tokenCount,
+    errors: tokenCount,
+    inputTokens: tokenCount,
+    outputTokens: tokenCount,
+    cacheReadTokens: tokenCount,
+    cacheWriteTokens: tokenCount,
+    reasoningTokens: tokenCount,
+    totalTokens: tokenCount,
+    costUsd: usd,
+    spent5hUsd: usd,
+    spentWeeklyUsd: usd,
+  }),
+  byProvider: z.array(HubBirdseyeProviderBreakdownSchema),
+  users: z.array(HubBirdseyeUserRowSchema),
+});
+export type HubBirdseyeUsageOverview = z.infer<typeof HubBirdseyeUsageOverviewSchema>;
