@@ -8,7 +8,9 @@ import type { DesktopMenuInput } from "../lib/desktop-bridge";
 import { emptyPinnedPlacesState } from "../lib/places";
 import { useHelmStore } from "../store/useHelmStore";
 import { installDom, type TestDom } from "./helpers/dom";
-import { mockMenuPopups } from "./mock-electron";
+import { installMockElectron, mockMenuPopups } from "./mock-electron";
+
+installMockElectron();
 
 let dom: TestDom;
 let shown: DesktopMenuInput[];
