@@ -31,6 +31,7 @@ import {
   BUILTIN_SKILLS,
   SkillEffort,
   SkillSlug,
+  formatChatDebugUri,
 } from "@helm/protocol";
 import { z } from "zod";
 import type { AndroidCommandQueue } from "../android/command-queue";
@@ -330,7 +331,7 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
   t({
     name: "helm_handoff",
     title: "Work in background",
-    description: "Start one independent background chat and return its answer to this chat automatically. Provide a self-contained brief and optionally an existing project id or slug. Pick a skill: browser for web actions, builder for building, general for other work, or any other skill slug from your skill index. Choose effort for the task. Do not poll or repeat the work.",
+    description: "Start one background worker that reports to this chat: every answer it gives comes back here and wakes you. For work the owner still follows here. When they want it in a separate, new or different chat or thread, or to discuss it elsewhere, use helm_thread_create instead. Provide a self-contained brief and optionally an existing project id or slug. Pick a skill: browser for web actions, builder for building, general for other work, or any other skill slug from your skill index. Choose effort for the task. Do not poll or repeat the work.",
     input: z.object({
       title: z.string().trim().min(1).max(100),
       brief: z.string().trim().min(1).max(16000),
@@ -593,19 +594,44 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
 
   t({
     name: "helm_thread_create",
-    title: "Create side chat",
-    description: "Open an empty side chat with Helm, optionally linked to a task (auto-archives when the task lands). Use helm_handoff to start background work.",
+    title: "Create separate chat",
+    description:
+      "Open a separate chat that the owner continues in, optionally linked to a task. Use it when they ask to take something to a separate, new or different chat, thread or task. " +
+      "Pass `brief` to start Helm working there right away; nothing from that chat comes back here. Give the owner the returned `link`. " +
+      "For background work that should report back here, use helm_handoff.",
     input: z.object({
       title: z.string().default(""),
-      taskId: z.string().optional(),
+      taskId: z.string().optional().describe("Task id or key this chat is about"),
       autoArchiveOnTaskLand: z.boolean().optional(),
+      brief: z.string().trim().min(1).max(16000).optional().describe(
+        "Starts Helm in the new chat with this as its first message. It cannot see this chat: include the goal, what is already decided and the owner's own words",
+      ),
     }),
     run: async (i, ctx) => {
-      const taskId = i.taskId ? core.getTask(i.taskId).task.id : undefined;
-      return {
-        thread: core.createThread({ roleId: helmRoleId(core, ctx), title: i.title, kind: "side_chat", taskId, autoArchiveOnTaskLand: i.autoArchiveOnTaskLand }),
-      };
+      const from = ctx.threadId ? core.getThread(ctx.threadId) : undefined;
+      if (i.brief && from?.handoff) throw new Error("Complete this handoff here. A background worker cannot start another chat.");
+      if (i.brief && ctx.requester.type !== "owner" && ctx.requester.type !== "team_member") throw new Error("Starting a chat needs a human requester.");
+      const task = i.taskId ? core.getTask(i.taskId).task : undefined;
+      const thread = core.createThread({
+        roleId: helmRoleId(core, ctx), title: i.title, kind: "side_chat", taskId: task?.id, autoArchiveOnTaskLand: i.autoArchiveOnTaskLand,
+        ...(from && { parentThreadId: from.id, projectId: task ? task.projectId : from.projectId }),
+      });
+      const link = formatChatDebugUri({ kind: "thread", threadId: thread.id });
+      if (!i.brief) return { thread, link };
+      const { runId } = core.sendToThread(thread.id, {
+        authorType: ctx.requester.type, authorId: ctx.requester.id, authorName: ctx.requester.name,
+        content: i.brief, targetPodId: core.podId, wake: true,
+      });
+      return { thread, link, runId, status: "started" };
     },
+  });
+
+  t({
+    name: "helm_thread_detach",
+    title: "Make chat independent",
+    description: "Turn a background worker started with helm_handoff into the owner's own separate chat: it keeps its history and any running work, and stops reporting back to the chat that started it.",
+    input: z.object({ threadId: ThreadId }),
+    run: async (i) => ({ thread: core.detachThread(i.threadId), link: formatChatDebugUri({ kind: "thread", threadId: i.threadId }) }),
   });
 
   t({

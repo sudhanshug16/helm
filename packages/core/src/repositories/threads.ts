@@ -459,6 +459,10 @@ export class ThreadRepository {
       }, opts);
       if (input.parentThreadId && input.branchFromMessageId) {
         this.copyHistory(input.parentThreadId, input.branchFromMessageId, id);
+      } else if (kind === "side_chat" && input.taskId
+        && !this.ctx.db.get<{ thread_id: string | null }>("SELECT thread_id FROM tasks WHERE id = ?", input.taskId)?.thread_id) {
+        // Same rule as `linkTask`: a task without a chat opens the one started for it. A fork never takes over.
+        this.ctx.oplog.commit("tasks", input.taskId, "patch", { thread_id: id });
       }
       return ThreadSchema.parse(this.get(id));
     });
@@ -741,6 +745,38 @@ export class ThreadRepository {
       }
     });
     return stale.length;
+  }
+
+  /**
+   * Point tasks that have no chat at the oldest active side chat started for them (chats created before
+   * `create` did this). Workers link themselves when they want to. No oplog writes once repaired.
+   */
+  linkOrphanTaskChats(): number {
+    const orphans = this.ctx.db.all<{ task_id: string; thread_id: string }>(
+      `SELECT k.id AS task_id, (
+         SELECT t.id FROM threads t WHERE t.task_id = k.id AND t.kind = 'side_chat' AND t.status = 'active'
+           AND t.handoff_json IS NULL AND t.branch_from_message_id IS NULL ORDER BY t.created_at, t.id LIMIT 1
+       ) AS thread_id FROM tasks k WHERE k.thread_id IS NULL`,
+    ).filter((row) => row.thread_id);
+    if (!orphans.length) return 0;
+    this.ctx.db.tx(() => {
+      for (const row of orphans) this.ctx.oplog.commit("tasks", row.task_id, "patch", { thread_id: row.thread_id });
+    });
+    return orphans.length;
+  }
+
+  /**
+   * Turn a background worker into an ordinary chat of its own: it stops reporting to the chat that started
+   * it and is listed like any other. It keeps its project and where it came from.
+   */
+  detachHandoff(threadId: string): Thread {
+    const thread = this.require(threadId);
+    if (!thread.handoff) return thread;
+    this.ctx.oplog.commit("threads", threadId, "patch", {
+      handoff_json: null,
+      ...(thread.handoff.projectId && !thread.projectId && { project_id: thread.handoff.projectId }),
+    });
+    return this.require(threadId);
   }
 
   /** How many messages in a (non-task) thread were written by `authorType`. */

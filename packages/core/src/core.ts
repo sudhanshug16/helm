@@ -276,6 +276,7 @@ export class HelmCore {
     // Repair any historical `task_thread` rows whose title drifted from their task's current title
     // (no-op with zero oplog writes when every task thread is already in sync).
     this.threads.syncTaskThreadTitles();
+    this.threads.linkOrphanTaskChats();
 
     if (opts.seedDefaults === true && !getLocalMeta(ctx, SEEDED_META)) {
       if (this.roles.list({ includeDeleted: true }).length === 0 && fresh) {
@@ -507,8 +508,11 @@ export class HelmCore {
   createThread(input: CreateThreadInput): Thread {
     const created = input.id && this.threads.get(input.id);
     if (created) return created;
+    const taskBefore = input.taskId ? this.tasks.get(input.taskId) : undefined;
     const thread = this.threads.create(input);
     this.emit({ type: "thread.created", thread });
+    const task = taskBefore && this.tasks.get(taskBefore.id);
+    if (task && task.threadId !== taskBefore.threadId) this.emit({ type: "task.updated", task, changed: ["threadId"] });
     return thread;
   }
 
@@ -586,8 +590,20 @@ export class HelmCore {
     return found ? { message, runId: found.run.id, ...(found.steered && { steered: true }) } : { message };
   }
 
+  /** Make a background worker an independent chat: it no longer reports back to the chat that started it. */
+  detachThread(threadId: string): Thread {
+    const before = this.threads.require(threadId);
+    const thread = this.threads.detachHandoff(threadId);
+    if (before.handoff) this.emit({ type: "thread.updated", thread });
+    return thread;
+  }
+
   private postAndWake(thread: Thread, input: Parameters<HelmCore["sendToThread"]>[1]): SentMessage {
     const threadId = thread.id;
+    // A worker's first message is its brief. Once a person writes there after that, the chat is theirs.
+    if (thread.handoff && (input.authorType === "owner" || input.authorType === "team_member") && this.threads.messageCount(threadId) > 0) {
+      thread = this.detachThread(threadId);
+    }
     let agentId: AgentId | undefined;
     if (input.wake !== false) {
       agentId = this.resolveThreadWakeRole(thread);

@@ -170,3 +170,41 @@ describe("linkThreadToTask", () => {
     }
   });
 });
+
+describe("chats started for a task", () => {
+  test("creating a chat for a task without one makes it the task's chat and tells clients; later chats and forks never take over", () => {
+    const { core, helm, task, taskEvents } = setup();
+    const t = task("Win back customers");
+    const chat = core.createThread({ roleId: helm, title: "Win back", kind: "side_chat", taskId: t.id });
+    expect(core.tasks.get(t.id)!.threadId).toBe(chat.id);
+    expect(taskEvents().at(-1)).toMatchObject({ task: { id: t.id, threadId: chat.id }, changed: ["threadId"] });
+    core.createThread({ roleId: helm, title: "Second", kind: "side_chat", taskId: t.id });
+    expect(core.tasks.get(t.id)!.threadId).toBe(chat.id);
+
+    const other = task("Forked");
+    core.linkThreadToTask(chat.id, other.id);
+    core.db.run("UPDATE tasks SET thread_id = NULL WHERE id = ?", other.id);
+    const { message } = core.sendToThread(chat.id, { content: "hi", authorType: "owner", authorId: "owner", wake: false });
+    core.branchThread(chat.id, message.id);
+    expect(core.tasks.get(other.id)!.threadId).toBeUndefined();
+    core.close();
+  });
+
+  test("opening an existing database repairs tasks whose chat was never linked, once", () => {
+    const dir = mkdtempSync(join(tmpdir(), "helm-orphan-chat-"));
+    try {
+      const path = join(dir, "helm.db");
+      const first = new HelmCore({ path, seedDefaults: true });
+      const t = first.createTask({ title: "Orphan" }, { actor: "owner" });
+      const chat = first.createThread({ title: "Orphan chat", kind: "side_chat", taskId: t.id });
+      first.db.run("UPDATE tasks SET thread_id = NULL WHERE id = ?", t.id);
+      first.close();
+      const second = new HelmCore({ path });
+      expect(second.tasks.get(t.id)!.threadId).toBe(chat.id);
+      expect(second.threads.linkOrphanTaskChats()).toBe(0);
+      second.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
