@@ -72,7 +72,7 @@ import {
 } from "./proxy";
 
 /**
- * Native built-in CLIProxyAPI routes:
+ * Built-in native provider routes:
  *
  * - Explicit provider-in-URL proxy: `ALL /p/:slug` and `ALL /p/:slug/*`
  * - Public/member provider discovery: `GET /api/providers`

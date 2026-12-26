@@ -253,7 +253,7 @@ WHERE json_valid(value_json) AND json_type(value_json, '$.pinnedSharedMacros') =
 `,
   },
   {
-    // Native built-in CLIProxyAPI providers + OAuth accounts, per-account usage attribution,
+    // Native built-in providers + OAuth accounts, per-account usage attribution,
     // and rolling 5h / weekly / monthly USD user budgets.
     version: 7,
     sql: `
@@ -325,6 +325,29 @@ CREATE INDEX IF NOT EXISTS idx_webhook_sources_scope ON hub_webhook_sources(scop
 
 ALTER TABLE hub_events ADD COLUMN source_id TEXT;
 CREATE INDEX IF NOT EXISTS idx_hub_events_source_id ON hub_events(source_id, seq DESC);
+`,
+  },
+  {
+    // Allow re-issuing a custom exact API key after a previous copy was revoked by enforcing
+    // uniqueness on active (non-revoked) keys only while keeping revoked rows for audit.
+    version: 9,
+    sql: `
+CREATE TABLE hub_api_keys_new (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES hub_users(id) ON DELETE CASCADE,
+  label TEXT NOT NULL DEFAULT '',
+  key_prefix TEXT NOT NULL,
+  key_hash TEXT NOT NULL,
+  revoked_at TEXT,
+  last_used_at TEXT,
+  created_at TEXT NOT NULL
+);
+INSERT INTO hub_api_keys_new (id, user_id, label, key_prefix, key_hash, revoked_at, last_used_at, created_at)
+SELECT id, user_id, label, key_prefix, key_hash, revoked_at, last_used_at, created_at FROM hub_api_keys;
+DROP TABLE hub_api_keys;
+ALTER TABLE hub_api_keys_new RENAME TO hub_api_keys;
+CREATE INDEX hub_api_keys_user ON hub_api_keys(user_id);
+CREATE UNIQUE INDEX hub_api_keys_active_hash ON hub_api_keys(key_hash) WHERE revoked_at IS NULL;
 `,
   },
 ];
@@ -1233,9 +1256,9 @@ export interface UsageLogInput {
   estimatedCacheSavingsUsd?: number;
   /** Normalized (trimmed, lowercase) service tier; '' when unknown. */
   serviceTier?: string;
-  /** `cliproxyapi` | `direct`; '' when unknown. */
+  /** `native:<type>` | `direct` (or historical `cliproxyapi`); '' when unknown. */
   upstream?: string;
-  /** Connected provider account id (`acc_...`), when served via a native CLIProxyAPI account. */
+  /** Connected provider account id (`acc_...`), when served via a built-in native provider account. */
   accountId?: string | null;
   statusCode?: number;
   latencyMs?: number;
@@ -1570,6 +1593,13 @@ export class HubStore {
 
   revokeKey(id: string): HubApiKey | null {
     this.raw.query("UPDATE hub_api_keys SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL").run(nowIso(), id);
+    return this.getApiKey(id);
+  }
+
+  updateApiKeyLabel(id: string, label: string): HubApiKey | null {
+    const existing = this.getApiKey(id);
+    if (!existing) return null;
+    this.raw.query("UPDATE hub_api_keys SET label = ? WHERE id = ?").run(label, id);
     return this.getApiKey(id);
   }
 

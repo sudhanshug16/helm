@@ -13,7 +13,8 @@ import {
   type HubAutomationRunReport,
 } from "@helm/protocol";
 import { createHubServer, type HubServer, type HubServerOptions } from "../server";
-import { sha256Hex } from "../auth";
+import { DUPLICATE_API_KEY_ERROR, keyDisplayPrefix, sha256Hex } from "../auth";
+import { HUB_MIGRATIONS, HubStore } from "../db";
 import { MASTER_TEMPLATE_SETTING_KEY, STARTER_MASTER_TEMPLATE } from "../routes/template";
 import { loadTemplateSchemaForm, TEMPLATE_FORM_SCRIPT } from "../template-schema-form";
 import { USAGE_DASHBOARD_SCRIPT } from "../usage-dashboard";
@@ -136,6 +137,188 @@ describe("bootstrap + users + keys", () => {
 
     const session = await call(hub, "GET", "/api/session", { key: hub.adminKey });
     expect(session.json).toMatchObject({ kind: "admin", isAdmin: true, user: null });
+  });
+
+  test("exact custom API keys: create, auth across /api/me, /p/:slug, /proxy/*, rename, 409 duplicate, hka_/adminKey rejection, and self-service /api/me/keys", async () => {
+    const upstreamSeen: { url: string; auth: string | null }[] = [];
+    const { hub, dir } = makeHub({
+      adminKey: "bootstrap-custom-admin-secret",
+      upstreamBases: { openai: "http://openai.fake" },
+      upstreamKeys: { openai: "sk-vendor-openai" },
+      fetch: async (req) => {
+        upstreamSeen.push({ url: req.url, auth: req.headers.get("authorization") });
+        const url = new URL(req.url);
+        if (url.pathname.endsWith("/models")) {
+          return Response.json({ object: "list", data: [{ id: "gpt-5.2" }] });
+        }
+        return Response.json({ id: "cmpl_1", model: "gpt-5.2", usage: { prompt_tokens: 10, completion_tokens: 5 } });
+      },
+    });
+
+    // Add a built-in /p/<slug> provider so we verify custom keys work on native provider routes too.
+    const prov = await call(hub, "POST", "/api/admin/providers", {
+      key: hub.adminKey,
+      body: { slug: "compat-main", name: "Compat", type: "openai_compatible", config: { baseUrl: "http://compat.fake/v1", apiKey: "sk-upstream-compat" } },
+    });
+    expect(prov.status).toBe(201);
+
+    // 1. Create user with an optional custom exact initial key + label (padded whitespace is trimmed).
+    const initialCustomKey = "sk-custom-alice-exact-key-2026";
+    const aliceRes = await call(hub, "POST", "/api/admin/users", {
+      key: hub.adminKey,
+      body: { email: "alice@custom.test", name: "Alice", keyLabel: "MacBook Pro", key: `  ${initialCustomKey}  ` },
+    });
+    expect(aliceRes.status).toBe(201);
+    expect(aliceRes.json.apiKey.key).toBe(initialCustomKey);
+    expect(aliceRes.json.apiKey.label).toBe("MacBook Pro");
+    expect(aliceRes.json.apiKey.prefix).toBe(keyDisplayPrefix(initialCustomKey));
+    const aliceId = aliceRes.json.user.id as string;
+    const aliceKeyId = aliceRes.json.apiKey.id as string;
+
+    // Raw custom key is never stored in hub.db or leaked in list views.
+    expect(readFileSync(join(dir, "hub.db")).includes(Buffer.from(initialCustomKey))).toBe(false);
+    const adminList = await call(hub, "GET", "/api/admin/users", { key: hub.adminKey });
+    expect(JSON.stringify(adminList.json)).not.toContain(initialCustomKey);
+
+    // Authenticate with the non-hk_ exact custom key across /api/me, /p/:slug/*, /proxy/*, and multiple header styles.
+    expect((await call(hub, "GET", "/api/me", { key: initialCustomKey })).status).toBe(200);
+    expect((await call(hub, "GET", "/api/me", { headers: { "x-api-key": initialCustomKey } })).status).toBe(200);
+    expect((await call(hub, "GET", "/api/me", { headers: { "x-goog-api-key": initialCustomKey } })).status).toBe(200);
+    expect((await call(hub, "GET", `/p/compat-main/v1/models`, { key: initialCustomKey })).status).toBe(200);
+    expect((await call(hub, "GET", `/p/compat-main/v1/models?key=${encodeURIComponent(initialCustomKey)}`)).status).toBe(200);
+    expect((await call(hub, "POST", "/proxy/llm/openai/v1/chat/completions", { key: initialCustomKey, body: { model: "gpt-5.2" } })).status).toBe(200);
+    expect(upstreamSeen.some((r) => r.url === "http://compat.fake/v1/models" && r.auth === "Bearer sk-upstream-compat")).toBe(true);
+
+    // 2. Reject invalid custom keys on POST /api/admin/users without creating an orphan user!
+    for (const badKey of ["abc", "has space", "tab\there", "emoji-\u2603", "x".repeat(257), "hka_reserved_prefix", hub.adminKey]) {
+      const bad = await call(hub, "POST", "/api/admin/users", {
+        key: hub.adminKey,
+        body: { email: "orphan@custom.test", key: badKey },
+      });
+      expect(bad.status).toBe(400);
+    }
+    // Duplicate active key on POST /api/admin/users → 409 and no orphan user created.
+    const dupUser = await call(hub, "POST", "/api/admin/users", {
+      key: hub.adminKey,
+      body: { email: "orphan@custom.test", key: initialCustomKey },
+    });
+    expect(dupUser.status).toBe(409);
+    expect(dupUser.json.error).toBe(DUPLICATE_API_KEY_ERROR);
+    expect(hub.store.getUserByEmail("orphan@custom.test")).toBeNull();
+
+    // 3. Admin issues additional exact key (including short 4-char boundary key) and blank-key auto-gen.
+    const shortKey = "abcd";
+    const shortRes = await call(hub, "POST", `/api/admin/users/${aliceId}/keys`, {
+      key: hub.adminKey,
+      body: { label: "Short CLI", key: shortKey },
+    });
+    expect(shortRes.status).toBe(201);
+    expect(shortRes.json.apiKey.key).toBe(shortKey);
+    expect(shortRes.json.apiKey.prefix).toBe("ab"); // never leaks full 4-char key
+    expect((await call(hub, "GET", "/api/me", { key: shortKey })).status).toBe(200);
+
+    const autoRes = await call(hub, "POST", `/api/admin/users/${aliceId}/keys`, {
+      key: hub.adminKey,
+      body: { label: "Auto Key", key: "   " },
+    });
+    expect(autoRes.status).toBe(201);
+    expect((autoRes.json.apiKey.key as string).startsWith("hk_")).toBe(true);
+
+    // Duplicate exact key on POST /api/admin/users/:id/keys → 409.
+    const dupAdminKey = await call(hub, "POST", `/api/admin/users/${aliceId}/keys`, {
+      key: hub.adminKey,
+      body: { label: "Dup", key: initialCustomKey },
+    });
+    expect(dupAdminKey.status).toBe(409);
+    expect(dupAdminKey.json.error).toBe(DUPLICATE_API_KEY_ERROR);
+
+    // 4. Admin rename key label (`PATCH /api/admin/keys/:keyId`).
+    const renamed = await call(hub, "PATCH", `/api/admin/keys/${aliceKeyId}`, {
+      key: hub.adminKey,
+      body: { label: "Work MacBook M4" },
+    });
+    expect(renamed.status).toBe(200);
+    expect(renamed.json.key.label).toBe("Work MacBook M4");
+    expect((await call(hub, "PATCH", "/api/admin/keys/key_missing", { key: hub.adminKey, body: { label: "X" } })).status).toBe(404);
+    expect((await call(hub, "PATCH", `/api/admin/keys/${aliceKeyId}`, { key: initialCustomKey, body: { label: "Nope" } })).status).toBe(403);
+
+    // 5. Self-service `/api/me/keys` (GET, POST, PATCH, DELETE) + cross-user isolation.
+    const bob = await createUser(hub, "bob@custom.test", { name: "Bob" });
+    // Bootstrap admin key has no user identity → 403 on /api/me/keys.
+    expect((await call(hub, "GET", "/api/me/keys", { key: hub.adminKey })).status).toBe(403);
+    expect((await call(hub, "GET", "/api/me/keys")).status).toBe(401);
+
+    const aliceKeys = await call(hub, "GET", "/api/me/keys", { key: initialCustomKey });
+    expect(aliceKeys.status).toBe(200);
+    expect(aliceKeys.json.keys).toHaveLength(3);
+    expect(JSON.stringify(aliceKeys.json)).not.toContain(initialCustomKey);
+    expect(JSON.stringify(aliceKeys.json)).not.toContain(`"${shortKey}"`);
+
+    // Bob creates his own custom exact key via /api/me/keys.
+    const bobCustom = "bob-claude-code-exact-key";
+    const bobCreate = await call(hub, "POST", "/api/me/keys", {
+      key: bob.key,
+      body: { label: "Claude Code", key: bobCustom },
+    });
+    expect(bobCreate.status).toBe(201);
+    expect(bobCreate.json.apiKey.key).toBe(bobCustom);
+    const bobCustomId = bobCreate.json.apiKey.id as string;
+    expect((await call(hub, "GET", "/api/me", { key: bobCustom })).json.email).toBe("bob@custom.test");
+
+    // Bob cannot steal Alice's exact active key (409), use hka_ (400), or match adminKey (400).
+    const bobDup = await call(hub, "POST", "/api/me/keys", { key: bob.key, body: { label: "Steal", key: initialCustomKey } });
+    expect(bobDup.status).toBe(409);
+    expect(bobDup.json.error).toBe(DUPLICATE_API_KEY_ERROR);
+    expect((await call(hub, "POST", "/api/me/keys", { key: bob.key, body: { key: "hka_nope1234" } })).status).toBe(400);
+    expect((await call(hub, "POST", "/api/me/keys", { key: bob.key, body: { key: hub.adminKey } })).status).toBe(400);
+
+    // Bob renames his own key, cannot rename or revoke Alice's key!
+    const bobRename = await call(hub, "PATCH", `/api/me/keys/${bobCustomId}`, { key: bobCustom, body: { label: "Codex Desktop" } });
+    expect(bobRename.status).toBe(200);
+    expect(bobRename.json.key.label).toBe("Codex Desktop");
+    expect((await call(hub, "PATCH", `/api/me/keys/${aliceKeyId}`, { key: bobCustom, body: { label: "Hacked" } })).status).toBe(404);
+    expect((await call(hub, "DELETE", `/api/me/keys/${aliceKeyId}`, { key: bobCustom })).status).toBe(404);
+    expect((await call(hub, "GET", "/api/me", { key: initialCustomKey })).status).toBe(200); // Alice's key still works!
+
+    // Bob revokes his own key → 401 afterwards, cannot rename revoked key (409), and can re-issue same exact string!
+    expect((await call(hub, "DELETE", `/api/me/keys/${bobCustomId}`, { key: bob.key })).status).toBe(200);
+    expect((await call(hub, "GET", "/api/me", { key: bobCustom })).status).toBe(401);
+    expect((await call(hub, "PATCH", `/api/me/keys/${bobCustomId}`, { key: bob.key, body: { label: "After Revoke" } })).status).toBe(409);
+    const reissued = await call(hub, "POST", "/api/me/keys", { key: bob.key, body: { label: "Reissued", key: bobCustom } });
+    expect(reissued.status).toBe(201);
+    expect((await call(hub, "GET", "/api/me", { key: bobCustom })).status).toBe(200);
+
+    // Defense-in-depth: even if a row with an `hka_` hash somehow existed in SQLite, HubAuth.resolve rejects it.
+    const fakeHka = "hka_forged_db_key";
+    hub.store.insertApiKey({ userId: aliceId, label: "forged", prefix: "hka_f", hash: sha256Hex(fakeHka) });
+    expect((await call(hub, "GET", "/api/me", { key: fakeHka })).status).toBe(401);
+  });
+
+  test("DB migration v8 → v9 preserves existing keys and allows re-issuing a revoked custom key", () => {
+    const dir = mkdtempSync(join(tmpdir(), "helm-hub-mig9-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+    const dbPath = join(dir, "hub.db");
+    const { Database } = require("bun:sqlite") as typeof import("bun:sqlite");
+    const raw = new Database(dbPath, { create: true });
+    for (const m of HUB_MIGRATIONS.filter((m) => m.version <= 8)) raw.exec(m.sql);
+    raw.exec("PRAGMA user_version = 8");
+    const now = new Date().toISOString();
+    raw.query("INSERT INTO hub_users (id, email, name, role, webhook_token, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .run("usr_1", "a@b.test", "A", "member", "wh_1", now, now);
+    const hash = sha256Hex("reusable-custom-key");
+    raw.query("INSERT INTO hub_api_keys (id, user_id, label, key_prefix, key_hash, revoked_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .run("key_old", "usr_1", "Old", "reusable", hash, now, now);
+    raw.close();
+
+    const store = new HubStore(dbPath);
+    cleanups.push(() => store.close());
+    expect((store.raw.query("PRAGMA user_version").get() as { user_version: number }).user_version).toBe(HUB_MIGRATIONS.at(-1)!.version);
+    expect(store.getApiKey("key_old")?.revokedAt).toBe(now);
+    const fresh = store.insertApiKey({ userId: "usr_1", label: "New", prefix: "reusable", hash });
+    expect(fresh.id).not.toBe("key_old");
+    expect(store.findActiveKeyByHash(hash)?.id).toBe(fresh.id);
+    // Inserting a second active key with the same hash still fails at the DB layer.
+    expect(() => store.insertApiKey({ userId: "usr_1", label: "Dup", prefix: "reusable", hash })).toThrow();
   });
 });
 
@@ -417,345 +600,29 @@ describe("provider proxy + metering", () => {
   });
 });
 
-describe("CLIProxyAPI upstream", () => {
-  const CP_URL = "http://cliproxy.fake:8317";
-  const CP_KEY = "cpk-internal-shared";
-  const CP_MGMT = "cp-mgmt-secret";
-  const VENDOR_KEYS = {
-    anthropic: "sk-ant-vendor",
-    openai: "sk-openai-vendor",
-    gemini: "gm-vendor",
-    openrouter: "sk-or-vendor",
-    groq: "gsk-vendor",
-    sarvam: "sv-vendor",
-  };
-  const DIRECT_BASES = {
-    anthropic: "http://anthropic.fake",
-    openai: "http://openai.fake",
-    gemini: "http://gemini.fake",
-    openrouter: "http://openrouter.fake/api",
-    groq: "http://groq.fake/openai",
-    sarvam: "http://sarvam.fake",
-  };
-
-  /** Fake CLIProxyAPI + vendor APIs. CLIProxyAPI enforces its own client key like the real one does. */
-  function fakeNetwork(opts: { authFiles?: unknown[] } = {}) {
-    const captured: Captured[] = [];
-    const fetchImpl = async (req: Request): Promise<Response> => {
-      captured.push({ url: req.url, method: req.method, headers: req.headers, body: req.method === "GET" ? "" : await req.text() });
-      const url = new URL(req.url);
-      if (url.host === "cliproxy.fake:8317") {
-        if (url.pathname.startsWith("/v0/management/")) {
-          if (req.headers.get("x-management-key") !== CP_MGMT) return Response.json({ error: "invalid management key" }, { status: 401 });
-          if (url.pathname === "/v0/management/auth-files") return Response.json({ files: opts.authFiles ?? [] });
-          return new Response("not found", { status: 404 });
-        }
-        const presented =
-          req.headers.get("x-api-key") ?? req.headers.get("x-goog-api-key") ?? req.headers.get("authorization")?.replace(/^Bearer /, "") ?? null;
-        if (presented !== CP_KEY) return Response.json({ error: "Invalid API key" }, { status: 401 });
-        if (url.pathname === "/v1/models") {
-          return Response.json({ object: "list", data: [{ id: "claude-sonnet-4-5" }, { id: "gpt-5" }, { id: "gemini-2.5-pro" }] });
-        }
-        if (url.pathname === "/v1/messages") {
-          const body = captured.at(-1)?.body ?? "";
-          if (body.includes('"stream":true')) {
-            return sse([
-              'event: message_start\ndata: {"type":"message_start","message":{"model":"claude-sonnet-4-5","usage":{"input_tokens":200,"output_tokens":1}}}\n\n',
-              'event: content_block_delta\ndata: {"type":"content_block_delta","delta":{"type":"text_delta","text":"via cliproxy"}}\n\n',
-              'event: message_delta\ndata: {"type":"message_delta","usage":{"output_tokens":50}}\n\n',
-              'event: message_stop\ndata: {"type":"message_stop"}\n\n',
-            ]);
-          }
-          return Response.json({ id: "msg_cp", model: "claude-sonnet-4-5", usage: { input_tokens: 1000, output_tokens: 500 } });
-        }
-        if (url.pathname === "/v1/chat/completions") {
-          return sse([
-            'data: {"id":"c1","model":"gpt-5","choices":[{"delta":{"content":"hi"}}]}\n\n',
-            'data: {"id":"c1","model":"gpt-5","choices":[],"usage":{"prompt_tokens":40,"completion_tokens":10}}\n\n',
-            "data: [DONE]\n\n",
-          ]);
-        }
-        if (url.pathname === "/v1beta/models/gemini-2.5-pro:streamGenerateContent") {
-          return sse([
-            'data: {"candidates":[{"content":{"parts":[{"text":"he"}]}}],"usageMetadata":{"promptTokenCount":30,"candidatesTokenCount":2},"modelVersion":"gemini-2.5-pro"}\r\n\r\n',
-            'data: {"candidates":[{"content":{"parts":[{"text":"llo"}]}}],"usageMetadata":{"promptTokenCount":30,"candidatesTokenCount":12,"thoughtsTokenCount":8},"modelVersion":"gemini-2.5-pro"}\r\n\r\n',
-          ]);
-        }
-        return new Response("not found", { status: 404 });
-      }
-      if (url.host === "groq.fake") return Response.json({ text: "hello world", duration: 4 });
-      if (url.host === "sarvam.fake") return Response.json({ transcript: "namaste" });
-      if (url.host === "openai.fake") return Response.json({ text: "whisper says hi", duration: 2 });
-      if (url.host === "openrouter.fake") return Response.json({ model: "meta/llama", usage: { prompt_tokens: 5, completion_tokens: 5 } });
-      return new Response("not found", { status: 404 });
-    };
-    return { captured, fetchImpl };
-  }
-
-  const leaks = (captured: Captured[], secrets: string[]) =>
-    captured.flatMap((c) => secrets.filter((s) => c.url.includes(s) || c.body.includes(s) || JSON.stringify([...c.headers.entries()]).includes(s)));
-
-  test("delegates anthropic/openai/gemini to CLIProxyAPI with its client key, streams SSE, and meters per user", async () => {
-    const { captured, fetchImpl } = fakeNetwork();
-    const { hub } = makeHub({
-      fetch: fetchImpl,
-      upstreamBases: DIRECT_BASES,
-      upstreamKeys: { groq: VENDOR_KEYS.groq, sarvam: VENDOR_KEYS.sarvam, openai: VENDOR_KEYS.openai, openrouter: VENDOR_KEYS.openrouter },
-      cliProxy: { url: `${CP_URL}/`, apiKey: CP_KEY, managementKey: CP_MGMT },
-    });
-    expect(hub.ctx.cliProxy).toMatchObject({ url: CP_URL, providers: ["anthropic", "openai", "gemini"] });
-    const alice = await createUser(hub, "alice@example.com");
-    const bob = await createUser(hub, "bob@example.com");
-
-    // Anthropic SSE — no vendor anthropic key configured at all, CLIProxyAPI handles it.
-    const a = await hub.fetch(
-      new Request("http://hub.local/proxy/llm/anthropic/v1/messages", {
-        method: "POST",
-        headers: { "x-api-key": alice.key, "content-type": "application/json", "x-management-key": "client-supplied" },
-        body: JSON.stringify({ model: "claude-sonnet-4-5", stream: true, max_tokens: 10, messages: [] }),
-      }),
-    );
-    expect(a.status).toBe(200);
-    expect(a.headers.get("content-type")).toContain("text/event-stream");
-    expect(a.headers.get("x-helm-hub-upstream")).toBe("cliproxyapi");
-    expect(a.headers.get("x-helm-hub-provider")).toBe("anthropic");
-    const aText = await a.text();
-    expect(aText).toContain('"text":"via cliproxy"');
-    expect(aText).toContain("message_stop");
-    const upA = captured.at(-1) as Captured;
-    expect(upA.url).toBe(`${CP_URL}/v1/messages`);
-    expect(upA.headers.get("x-api-key")).toBe(CP_KEY);
-    expect(upA.headers.get("anthropic-version")).toBe("2023-06-01");
-    expect(upA.headers.get("authorization")).toBeNull();
-    expect(upA.headers.get("x-management-key")).toBeNull();
-
-    // OpenAI SSE — vendor key exists but LLM calls still go to CLIProxyAPI.
-    const o = await call(hub, "POST", "/proxy/llm/openai/v1/chat/completions?trace=1", {
-      key: alice.key,
-      body: { model: "gpt-5", stream: true, stream_options: { include_usage: true }, messages: [] },
-    });
-    expect(o.status).toBe(200);
-    expect(o.text).toContain("[DONE]");
-    expect(o.headers.get("x-helm-hub-upstream")).toBe("cliproxyapi");
-    const upO = captured.at(-1) as Captured;
-    expect(upO.url).toBe(`${CP_URL}/v1/chat/completions?trace=1`);
-    expect(upO.headers.get("authorization")).toBe(`Bearer ${CP_KEY}`);
-
-    // Gemini SSE — hub key as ?key= is stripped; CLIProxyAPI key goes in x-goog-api-key.
-    const g = await call(hub, "POST", `/proxy/llm/gemini/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse&key=${bob.key}`, {
-      body: { contents: [] },
-    });
-    expect(g.status).toBe(200);
-    expect(g.text).toContain('"text":"llo"');
-    const upG = captured.at(-1) as Captured;
-    expect(upG.url).toBe(`${CP_URL}/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse`);
-    expect(upG.headers.get("x-goog-api-key")).toBe(CP_KEY);
-    expect(upG.headers.get("authorization")).toBeNull();
-
-    // Providers not delegated keep their direct upstream + vendor key.
-    const or = await call(hub, "POST", "/proxy/llm/openrouter/v1/chat/completions", { key: bob.key, body: { model: "meta/llama" } });
-    expect(or.headers.get("x-helm-hub-upstream")).toBe("direct");
-    expect((captured.at(-1) as Captured).url).toBe("http://openrouter.fake/api/v1/chat/completions");
-    expect((captured.at(-1) as Captured).headers.get("authorization")).toBe(`Bearer ${VENDOR_KEYS.openrouter}`);
-
-    // Neither hub keys, the management key, nor vendor keys reach CLIProxyAPI.
-    const toCliProxy = captured.filter((c) => c.url.startsWith(CP_URL));
-    expect(toCliProxy).toHaveLength(3);
-    expect(leaks(toCliProxy, [alice.key, bob.key, CP_MGMT, "client-supplied", ...Object.values(VENDOR_KEYS)])).toEqual([]);
-    expect(leaks(captured, [alice.key, bob.key, CP_MGMT])).toEqual([]);
-    expect(leaks(captured.filter((c) => !c.url.startsWith(CP_URL)), [CP_KEY])).toEqual([]);
-
-    // Metering is per hub user, keyed by the logical provider.
-    const aliceUsage = await call(hub, "GET", "/api/usage", { key: alice.key });
-    const find = (rows: Json[], provider: string, model: string) => rows.find((r) => r.provider === provider && r.model === model);
-    expect(find(aliceUsage.json.rows, "anthropic", "claude-sonnet-4-5")).toMatchObject({ kind: "llm", requests: 1, inputTokens: 200, outputTokens: 50 });
-    expect(find(aliceUsage.json.rows, "openai", "gpt-5")).toMatchObject({ kind: "llm", requests: 1, inputTokens: 40, outputTokens: 10 });
-    expect(aliceUsage.json.quota.usedThisMonth).toBe(250 + 50);
-    const bobUsage = await call(hub, "GET", "/api/usage", { key: bob.key });
-    expect(find(bobUsage.json.rows, "gemini", "gemini-2.5-pro")).toMatchObject({ inputTokens: 30, outputTokens: 20 });
-    expect(bobUsage.json.quota.usedThisMonth).toBe(50 + 10);
-    expect(bobUsage.json.rows.some((r: Json) => r.provider === "anthropic")).toBe(false);
-  });
-
-  test("dictation (sarvam, groq, openai) and non-listed providers stay on direct vendor keys", async () => {
-    const { captured, fetchImpl } = fakeNetwork();
-    const { hub } = makeHub({
-      fetch: fetchImpl,
-      upstreamBases: DIRECT_BASES,
-      upstreamKeys: VENDOR_KEYS,
-      cliProxy: { url: CP_URL, apiKey: CP_KEY },
-    });
-    const alice = await createUser(hub, "alice@example.com");
-
-    const form = new FormData();
-    form.set("model", "whisper-large-v3-turbo");
-    form.set("file", new Blob([new Uint8Array([1, 2, 3])], { type: "audio/wav" }), "clip.wav");
-    const groq = await call(hub, "POST", "/proxy/dictation/groq/v1/audio/transcriptions", { key: alice.key, body: form });
-    expect(groq.json.text).toBe("hello world");
-    expect(groq.headers.get("x-helm-hub-upstream")).toBe("direct");
-    expect((captured.at(-1) as Captured).url).toBe("http://groq.fake/openai/v1/audio/transcriptions");
-    expect((captured.at(-1) as Captured).headers.get("authorization")).toBe(`Bearer ${VENDOR_KEYS.groq}`);
-
-    const sarvam = await call(hub, "POST", "/proxy/dictation/sarvam/speech-to-text", {
-      headers: { "api-subscription-key": alice.key, "content-type": "application/json" },
-      body: "{}",
-    });
-    expect(sarvam.json.transcript).toBe("namaste");
-    expect((captured.at(-1) as Captured).headers.get("api-subscription-key")).toBe(VENDOR_KEYS.sarvam);
-
-    // openai is delegated for LLM, but dictation/openai (Whisper) still uses the vendor API.
-    const whisper = new FormData();
-    whisper.set("model", "whisper-1");
-    whisper.set("file", new Blob([new Uint8Array([4, 5])], { type: "audio/wav" }), "clip.wav");
-    const w = await call(hub, "POST", "/proxy/dictation/openai/v1/audio/transcriptions", { key: alice.key, body: whisper });
-    expect(w.json.text).toBe("whisper says hi");
-    expect((captured.at(-1) as Captured).url).toBe("http://openai.fake/v1/audio/transcriptions");
-    expect((captured.at(-1) as Captured).headers.get("authorization")).toBe(`Bearer ${VENDOR_KEYS.openai}`);
-
-    expect(captured.some((c) => c.url.startsWith(CP_URL))).toBe(false);
-    expect(leaks(captured, [alice.key, CP_KEY])).toEqual([]);
-    const usage = await call(hub, "GET", "/api/usage", { key: alice.key });
-    expect(usage.json.rows.filter((r: Json) => r.kind === "dictation")).toHaveLength(3);
-
-    // Env-driven config: only the listed providers are delegated; unknown names are ignored.
-    const logs: string[] = [];
-    const { hub: envHub } = makeHub({
-      fetch: fetchImpl,
-      upstreamBases: DIRECT_BASES,
-      upstreamKeys: VENDOR_KEYS,
-      log: (m) => logs.push(m),
-      env: { HELM_HUB_CLIPROXY_URL: CP_URL, HELM_HUB_CLIPROXY_KEY: CP_KEY, HELM_HUB_CLIPROXY_PROVIDERS: " Anthropic, bogus " },
-    });
-    expect(envHub.ctx.cliProxy).toMatchObject({ url: CP_URL, apiKey: CP_KEY, managementKey: undefined, providers: ["anthropic"] });
-    expect(logs.join("\n")).toContain("bogus");
-    const carol = await createUser(envHub, "carol@example.com");
-    const before = captured.length;
-    await call(envHub, "POST", "/proxy/llm/openai/v1/chat/completions", { key: carol.key, body: { model: "gpt-4o-mini" } });
-    expect((captured.at(-1) as Captured).url).toBe("http://openai.fake/v1/chat/completions");
-    await call(envHub, "POST", "/proxy/llm/anthropic/v1/messages", { key: carol.key, body: { model: "claude-sonnet-4-5" } });
-    expect((captured.at(-1) as Captured).url).toBe(`${CP_URL}/v1/messages`);
-    expect(captured.length).toBe(before + 2);
-
-    // A non-http URL disables delegation instead of crashing.
-    const { hub: badHub } = makeHub({ fetch: fetchImpl, log: () => {}, env: { HELM_HUB_CLIPROXY_URL: "ftp://nope" } });
-    expect(badHub.ctx.cliProxy.url).toBeUndefined();
-  });
-
-  test("allowedProviders and monthlyTokenLimit (429) are enforced before CLIProxyAPI is contacted", async () => {
-    const { captured, fetchImpl } = fakeNetwork();
-    const { hub } = makeHub({ fetch: fetchImpl, cliProxy: { url: CP_URL, apiKey: CP_KEY } });
-    const bob = await createUser(hub, "bob@example.com", { allowedProviders: ["anthropic"], monthlyTokenLimit: 1000 });
-
-    expect((await call(hub, "POST", "/proxy/llm/openai/v1/chat/completions", { key: bob.key, body: { model: "gpt-5" } })).status).toBe(403);
-    expect(captured).toHaveLength(0);
-
-    const ok = await call(hub, "POST", "/proxy/llm/anthropic/v1/messages", { key: bob.key, body: { model: "claude-sonnet-4-5" } });
-    expect(ok.status).toBe(200);
-    expect(captured).toHaveLength(1);
-
-    const limited = await call(hub, "POST", "/proxy/llm/anthropic/v1/messages", { key: bob.key, body: { model: "claude-sonnet-4-5", stream: true } });
-    expect(limited.status).toBe(429);
-    expect(limited.json).toMatchObject({ type: "hub_quota_exceeded", used: 1500, limit: 1000 });
-    expect(captured).toHaveLength(1);
-    expect((await call(hub, "POST", "/proxy/llm/anthropic/v1/messages", { body: {} })).status).toBe(401);
-    expect(captured).toHaveLength(1);
-
-    // CLIProxyAPI down → 502 without echoing its URL or keys.
-    const { hub: downHub } = makeHub({
-      fetch: async () => {
-        throw new Error(`connect ECONNREFUSED ${CP_URL} (${CP_KEY})`);
-      },
-      cliProxy: { url: CP_URL, apiKey: CP_KEY },
-    });
-    const dave = await createUser(downHub, "dave@example.com");
-    const down = await call(downHub, "POST", "/proxy/llm/anthropic/v1/messages", { key: dave.key, body: { model: "x" } });
-    expect(down.status).toBe(502);
-    expect(down.text).not.toContain(CP_KEY);
-    expect(down.text).not.toContain("cliproxy.fake");
-  });
-
-  test("GET /api/admin/cliproxy/status: disabled, reachable + management, failures — never leaks secrets", async () => {
-    // Disabled.
-    const { hub: off } = makeHub({ upstreamKeys: { groq: "gsk" } });
-    const offStatus = await call(off, "GET", "/api/admin/cliproxy/status", { key: off.adminKey });
-    expect(offStatus.status).toBe(200);
-    expect(offStatus.json).toEqual({ enabled: false, url: null, providers: [], reachable: false, managementConfigured: false });
-    const offOverview = await call(off, "GET", "/api/admin/overview", { key: off.adminKey });
-    expect(offOverview.json.cliProxy).toEqual({ enabled: false, providers: [] });
-    expect(offOverview.json.directProviders).toEqual(["groq"]);
-
-    // Reachable, with the management API.
-    const { captured, fetchImpl } = fakeNetwork({
-      authFiles: [
-        { name: "a@example.com.json", provider: "claude", status: "ready", disabled: false },
-        { name: "b@example.com.json", provider: "codex", status: "ready" },
-        { name: "c@example.com.json", provider: "claude", status: "error", unavailable: true },
-      ],
-    });
-    const secretUrl = "http://ops:url-password@cliproxy.fake:8317";
-    const { hub } = makeHub({ fetch: fetchImpl, cliProxy: { url: secretUrl, apiKey: CP_KEY, managementKey: CP_MGMT, providers: ["anthropic", "openrouter"] } });
-    const member = await createUser(hub, "member@example.com");
-    expect((await call(hub, "GET", "/api/admin/cliproxy/status", { key: member.key })).status).toBe(403);
-    expect((await call(hub, "GET", "/api/admin/cliproxy/status")).status).toBe(401);
-
-    const st = await call(hub, "GET", "/api/admin/cliproxy/status", { key: hub.adminKey });
-    expect(st.status).toBe(200);
-    expect(st.headers.get("cache-control")).toBe("no-store");
-    expect(st.json).toEqual({
-      enabled: true,
-      url: CP_URL,
-      providers: ["anthropic", "openrouter"],
-      reachable: true,
-      managementConfigured: true,
-      managementOk: true,
-      summary: { models: 3, authFiles: 3, activeAuthFiles: 2, authProviders: { claude: 2, codex: 1 } },
-    });
-    const mgmtCall = captured.find((c) => c.url.includes("/v0/management/auth-files"));
-    expect(mgmtCall?.headers.get("x-management-key")).toBe(CP_MGMT);
-    expect(mgmtCall?.headers.get("authorization")).toBeNull();
-    const modelsCall = captured.find((c) => c.url.endsWith("/v1/models"));
-    expect(modelsCall?.headers.get("authorization")).toBe(`Bearer ${CP_KEY}`);
-    expect(modelsCall?.headers.get("x-management-key")).toBeNull();
+describe("external CLIProxyAPI removal & standalone Docker deployment", () => {
+  test("GET /api/admin/cliproxy/status is removed (404) and /api/admin/overview omits cliProxy", async () => {
+    const { hub } = makeHub({ upstreamKeys: { groq: "gsk" } });
+    expect((await call(hub, "GET", "/api/admin/cliproxy/status", { key: hub.adminKey })).status).toBe(404);
     const overview = await call(hub, "GET", "/api/admin/overview", { key: hub.adminKey });
-    expect(overview.json.cliProxy).toEqual({ enabled: true, providers: ["anthropic", "openrouter"] });
-
-    // Wrong client + management keys: reachable, but flagged.
-    const { hub: wrong } = makeHub({ fetch: fetchImpl, cliProxy: { url: CP_URL, apiKey: "wrong-client-key", managementKey: "wrong-mgmt-key" } });
-    const ws = await call(wrong, "GET", "/api/admin/cliproxy/status", { key: wrong.adminKey });
-    expect(ws.json).toMatchObject({ enabled: true, reachable: true, managementConfigured: true, managementOk: false, summary: { modelsStatus: 401 } });
-    expect(ws.json.error).toContain("client key rejected");
-    expect(ws.json.error).toContain("management API returned HTTP 401");
-
-    // Unreachable: the transport error mentions the URL + keys; none of it is echoed back.
-    const { hub: down } = makeHub({
-      fetch: async (req) => {
-        throw new Error(`connect ECONNREFUSED ${req.url} key=${CP_KEY} mgmt=${CP_MGMT}`);
-      },
-      cliProxy: { url: secretUrl, apiKey: CP_KEY, managementKey: CP_MGMT },
-    });
-    const ds = await call(down, "GET", "/api/admin/cliproxy/status", { key: down.adminKey });
-    expect(ds.json).toMatchObject({ enabled: true, url: CP_URL, reachable: false, managementConfigured: true, managementOk: false });
-    expect(ds.json.error).toContain("unreachable");
-    expect(ds.json.error).toContain("[redacted]");
-
-    for (const res of [st, ws, ds, overview]) {
-      for (const secret of [CP_KEY, CP_MGMT, "url-password", "ops:", "wrong-client-key", "wrong-mgmt-key"]) expect(res.text).not.toContain(secret);
-    }
+    expect(overview.status).toBe(200);
+    expect(overview.json).not.toHaveProperty("cliProxy");
+    expect(overview.json.directProviders).toEqual(["groq"]);
   });
 
-  test("status probe gives up after the 3s timeout", async () => {
-    const hang = (req: Request) => new Promise<Response>((_, reject) => {
-      req.signal.addEventListener("abort", () => reject(req.signal.reason));
-    });
-    const { hub } = makeHub({ fetch: hang, cliProxy: { url: CP_URL, apiKey: CP_KEY, managementKey: CP_MGMT } });
-    const started = Date.now();
-    const st = await call(hub, "GET", "/api/admin/cliproxy/status", { key: hub.adminKey });
-    const elapsed = Date.now() - started;
-    expect(elapsed).toBeGreaterThanOrEqual(2900);
-    expect(elapsed).toBeLessThan(4500);
-    expect(st.json).toMatchObject({ reachable: false, managementOk: false });
-    expect(st.json.error).toContain("timed out");
-  }, 10_000);
+  test("deploy/hub contains no external cliproxyapi service, env vars, or example yaml", () => {
+    const repoRoot = join(import.meta.dir, "..", "..", "..", "..");
+    const compose = readFileSync(join(repoRoot, "deploy/hub/docker-compose.yml"), "utf8");
+    const envExample = readFileSync(join(repoRoot, "deploy/hub/.env.example"), "utf8");
+    expect(existsSync(join(repoRoot, "deploy/hub/cliproxyapi.example.yaml"))).toBe(false);
+    expect(existsSync(join(repoRoot, "deploy/hub/cliproxyapi.yaml.example"))).toBe(false);
+    for (const forbidden of ["cliproxyapi", "HELM_HUB_CLIPROXY_", "CLIPROXY_API_KEY", "CLIPROXY_MANAGEMENT_KEY", "cliproxy-auth", "depends_on"]) {
+      expect(compose).not.toContain(forbidden);
+      expect(envExample).not.toContain(forbidden);
+    }
+    expect(compose).toContain("helm-hub:");
+    expect(compose).toContain("helm-hub-data:/data");
+  });
 
   const hasDockerCompose = (() => {
     try {
@@ -765,7 +632,7 @@ describe("CLIProxyAPI upstream", () => {
     }
   })();
 
-  test.skipIf(!hasDockerCompose)("deploy/hub/docker-compose.yml passes `docker compose config`", () => {
+  test.skipIf(!hasDockerCompose)("deploy/hub/docker-compose.yml passes `docker compose config` with standalone helm-hub", () => {
     const repoRoot = join(import.meta.dir, "..", "..", "..", "..");
     const r = Bun.spawnSync(["docker", "compose", "-f", join(repoRoot, "deploy/hub/docker-compose.yml"), "--env-file", join(repoRoot, "deploy/hub/.env.example"), "config", "--format", "json"], {
       stdout: "pipe",
@@ -775,18 +642,14 @@ describe("CLIProxyAPI upstream", () => {
     expect(r.stderr.toString()).not.toContain("error");
     expect(r.exitCode).toBe(0);
     const config = JSON.parse(r.stdout.toString()) as Json;
+    expect(Object.keys(config.services)).toEqual(["helm-hub"]);
+    expect(config.services.cliproxyapi).toBeUndefined();
     const hubSvc = config.services["helm-hub"];
-    const cpSvc = config.services.cliproxyapi;
-    expect(hubSvc.environment.HELM_HUB_CLIPROXY_URL).toBe("http://cliproxyapi:8317");
+    expect(hubSvc.environment.HELM_HUB_CLIPROXY_URL).toBeUndefined();
     expect(hubSvc.environment.HELM_HUB_HOST).toBe("0.0.0.0");
     expect(hubSvc.build.dockerfile).toBe("packages/hub/Dockerfile");
-    expect(Object.keys(hubSvc.depends_on)).toContain("cliproxyapi");
-    expect(cpSvc.image).toBe("eceasy/cli-proxy-api:latest");
-    // Management UI is published on host loopback only — never bound publicly.
-    expect(cpSvc.ports).toEqual([
-      expect.objectContaining({ host_ip: "127.0.0.1", published: "8317", target: 8317 }),
-    ]);
-    expect(Object.keys(cpSvc.networks)).toEqual(["helm-net"]);
+    expect(hubSvc.depends_on).toBeUndefined();
+    expect(Object.keys(config.volumes)).toEqual(["helm-hub-data"]);
     expect(Object.keys(hubSvc.networks)).toEqual(["helm-net"]);
   });
 });

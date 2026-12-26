@@ -2,12 +2,12 @@ import type { HubUsageKind, HubUserBudgetStatus } from "@helm/protocol";
 import { Hono, type Context } from "hono";
 import { isAdmin, requireUser, type HubEnv } from "../auth";
 import { monthStart, type HubUser, type RollingBudgetCheckResult } from "../db";
-import { delegatesToCliProxy, intParam, type HubContext, type ProxyProvider } from "../context";
+import { intParam, type HubContext, type ProxyProvider } from "../context";
 import { estimateCacheSavingsUsd, estimateCostUsd } from "../pricing";
 import { normalizeTzOffset, usageAnalytics, usageLogs, type UsageFilter } from "../usage-analytics";
 
 /**
- * Unified provider proxy with central upstream keys and per-user metering.
+ * Unified direct-key provider proxy with central upstream keys and per-user metering.
  *
  *   /proxy/llm/{anthropic,openai,gemini,openrouter}/*
  *   /proxy/dictation/{sarvam,gemini,groq,openai}/*
@@ -15,14 +15,12 @@ import { normalizeTzOffset, usageAnalytics, usageLogs, type UsageFilter } from "
  * Clients authenticate with their Hub API key using whatever header their
  * SDK already sends (`Authorization: Bearer`, `x-api-key`, `x-goog-api-key`,
  * `api-subscription-key`, or Gemini's `?key=`). The hub swaps in the real
- * upstream secret, enforces `allowedProviders` + `monthlyTokenLimit`, streams
- * SSE straight through, and logs token usage into `hub_usage_logs`.
+ * upstream vendor secret, enforces `allowedProviders`, rolling USD budgets,
+ * and `monthlyTokenLimit`, streams SSE straight through, and logs token usage
+ * into `hub_usage_logs`.
  *
- * With `HELM_HUB_CLIPROXY_URL` set, LLM calls for the providers listed in
- * `HELM_HUB_CLIPROXY_PROVIDERS` (default anthropic, openai, gemini) go to
- * CLIProxyAPI at `${url}<same path>` with the hub's CLIProxyAPI client key in
- * that provider's usual auth header. Every guardrail above still applies;
- * other providers and all dictation routes keep using vendor URLs + keys.
+ * Built-in OAuth subscription pools and custom OpenAI-compatible providers live
+ * under `/p/<slug>/*` (`routes/providers.ts`).
  */
 
 export const DEFAULT_UPSTREAM_BASES: Record<ProxyProvider, string> = {
@@ -48,10 +46,9 @@ const ROUTES: Record<"llm" | "dictation", ProxyProvider[]> = {
   dictation: ["sarvam", "gemini", "groq", "openai"],
 };
 
-/** Put `key` in the header `provider`'s API expects. `key` is undefined for a keyless CLIProxyAPI. */
-function setUpstreamAuth(headers: Headers, provider: ProxyProvider, key: string | undefined): void {
+/** Put `key` in the header `provider`'s API expects. */
+function setUpstreamAuth(headers: Headers, provider: ProxyProvider, key: string): void {
   if (provider === "anthropic" && !headers.has("anthropic-version")) headers.set("anthropic-version", "2023-06-01");
-  if (key === undefined) return;
   switch (provider) {
     case "anthropic":
       headers.set("x-api-key", key);
@@ -345,7 +342,7 @@ export async function inspectRequest(
   return { model: pathModel, serviceTier: "" };
 }
 
-/** Service tier some upstreams (and CLIProxyAPI) echo as a response header. */
+/** Service tier some upstreams echo as a response header. */
 export const headerServiceTier = (headers: Headers): string =>
   normalizeServiceTier(headers.get("x-service-tier") ?? headers.get("anthropic-service-tier") ?? headers.get("openai-service-tier"));
 
@@ -355,7 +352,7 @@ export const headerServiceTier = (headers: Headers): string =>
 
 /** Per-request facts recorded next to token usage. */
 interface RequestTelemetry {
-  upstream: "cliproxyapi" | "direct";
+  upstream: "direct";
   statusCode: number;
   startedAt: number;
   ttftMs: number | null;
@@ -419,17 +416,9 @@ export function proxyRoutes(ctx: HubContext): Hono<HubEnv> {
       }
     }
 
-    const viaCliProxy = delegatesToCliProxy(ctx, kind, provider);
-    let base: string;
-    let upstreamKey: string | undefined;
-    if (viaCliProxy) {
-      base = ctx.cliProxy.url as string;
-      upstreamKey = ctx.cliProxy.apiKey;
-    } else {
-      upstreamKey = ctx.upstreamKeys[provider];
-      if (!upstreamKey) return c.json({ error: `hub has no upstream key configured for '${provider}'` }, 503);
-      base = (ctx.upstreamBases[provider] ?? DEFAULT_UPSTREAM_BASES[provider]).replace(/\/+$/, "");
-    }
+    const upstreamKey = ctx.upstreamKeys[provider];
+    if (!upstreamKey) return c.json({ error: `hub has no upstream key configured for '${provider}'` }, 503);
+    const base = (ctx.upstreamBases[provider] ?? DEFAULT_UPSTREAM_BASES[provider]).replace(/\/+$/, "");
 
     const incoming = new URL(c.req.url);
     const prefix = `/proxy/${kind}/${provider}`;
@@ -448,17 +437,16 @@ export function proxyRoutes(ctx: HubContext): Hono<HubEnv> {
     const body = hasBody ? await req.arrayBuffer() : null;
     const requested = await inspectRequest(provider, rest, req, body);
     const acc = newUsageAccumulator(requested.model, requested.serviceTier);
-    const telemetry: RequestTelemetry = { upstream: viaCliProxy ? "cliproxyapi" : "direct", statusCode: 0, startedAt: Date.now(), ttftMs: null };
+    const telemetry: RequestTelemetry = { upstream: "direct", statusCode: 0, startedAt: Date.now(), ttftMs: null };
 
     let upstream: Response;
     try {
       upstream = await ctx.fetch(new Request(target, { method: req.method, headers, body, redirect: "manual" }));
     } catch (err) {
-      const where = viaCliProxy ? "CLIProxyAPI" : "upstream";
-      ctx.log(`${where} request for ${kind}/${provider} failed: ${err instanceof Error ? err.message : String(err)}`);
+      ctx.log(`upstream request for ${kind}/${provider} failed: ${err instanceof Error ? err.message : String(err)}`);
       telemetry.statusCode = 502;
       logUsage(user, kind, provider, acc, telemetry);
-      return c.json({ error: `${where} request failed`, type: "hub_upstream_unreachable" }, 502);
+      return c.json({ error: "upstream request failed", type: "hub_upstream_unreachable" }, 502);
     }
     telemetry.statusCode = upstream.status;
     acc.serviceTier = headerServiceTier(upstream.headers) || acc.serviceTier;

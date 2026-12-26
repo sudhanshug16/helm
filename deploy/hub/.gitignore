@@ -1,3 +1,2 @@
-# Real secrets — copy from the *.example files.
+# Real secrets — copy from .env.example.
 .env
-cliproxyapi.yaml
