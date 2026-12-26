@@ -1,8 +1,8 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdir, mkdtemp, readFile, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readFile, readdir, readlink, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { bundledMacAppPath, UpdateInstaller } from "./installer";
+import { bundledMacAppPath, ensureSiblingHelmSymlink, UpdateInstaller } from "./installer";
 import { daemonAsset, type Release, type ReleaseClient } from "./release-client";
 
 const VERSION = "0.2.0";
@@ -140,3 +140,24 @@ test("the Mac app installer recovers a killed updater's lock and respects a live
     expect(kept.error).toContain("EEXIST");
   }
 }, 15_000);
+
+test("ensureSiblingHelmSymlink creates helm -> helmd beside standalone helmd and never clobbers foreign helm", async () => {
+  const root = await mkdtemp(join(tmpdir(), "helm-sibling-link-"));
+  temp.push(root);
+  const helmd = join(root, "helmd");
+  await writeFile(helmd, "compiled helmd");
+
+  expect(await ensureSiblingHelmSymlink(helmd, "linux")).toBe(true);
+  expect((await lstat(join(root, "helm"))).isSymbolicLink()).toBe(true);
+  expect(await readlink(join(root, "helm"))).toBe("helmd");
+
+  // Windows returns false without touching anything.
+  expect(await ensureSiblingHelmSymlink(helmd, "win32")).toBe(false);
+
+  // Foreign `helm` regular file is never overwritten.
+  await rm(join(root, "helm"));
+  await writeFile(join(root, "helm"), "kubernetes helm");
+  expect(await ensureSiblingHelmSymlink(helmd, "darwin")).toBe(false);
+  expect((await lstat(join(root, "helm"))).isSymbolicLink()).toBe(false);
+  expect(await readFile(join(root, "helm"), "utf8")).toBe("kubernetes helm");
+});

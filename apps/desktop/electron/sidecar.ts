@@ -63,13 +63,18 @@ export function firstExecutable(candidates: readonly string[]): string | undefin
   return candidates.find(isExecutableFile);
 }
 
+/** Packaged resources, or a local `prepare:sidecar` build — never dev PATH fallbacks. */
+export function findBundledHelmdBinary(appDir?: string): string | undefined {
+  const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
+  return firstExecutable(bundledCandidates(resourcesPath, appDir));
+}
+
 /**
  * Packaged resources, then `<appDir>/resources/bin` (a local `prepare:sidecar` build), then dev fallbacks.
  * `appDir` is Electron's `app.getAppPath()` (apps/desktop in development).
  */
 export function findHelmdBinary(appDir?: string): string | undefined {
-  const resourcesPath = (process as NodeJS.Process & { resourcesPath?: string }).resourcesPath;
-  return firstExecutable(bundledCandidates(resourcesPath, appDir))
+  return findBundledHelmdBinary(appDir)
     ?? firstExecutable(fallbackCandidates(process.env.HOME || process.env.USERPROFILE, process.env.PATH));
 }
 

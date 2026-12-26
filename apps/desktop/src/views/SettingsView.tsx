@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState, type CSSProperties } from "react";
 import {
-  Activity, ArrowUpRight, BookOpen, Bot, Check, Chrome, Cloud, Copy, Cpu, Download, Globe, KeyRound, Keyboard, Laptop, Lock, Mic, MoonStar, Play, Plug, Plus, RefreshCw, Repeat, RotateCcw, Server, Settings2, SlidersHorizontal, Square, X,
+  Activity, ArrowUpRight, BookOpen, Bot, Check, Chrome, Cloud, Copy, Cpu, Download, Globe, KeyRound, Keyboard, Laptop, Lock, Mic, MoonStar, Play, Plug, Plus, RefreshCw, Repeat, RotateCcw, Server, Settings2, SlidersHorizontal, Square, Terminal, X,
   type LucideIcon,
 } from "lucide-react";
 import { isSyncActive, isTerminalRunStatus, type AgentRun, type DaemonSystemOutput, type MeshPeerState, type PeerSyncProgress, type PodNode } from "@helm/protocol";
@@ -10,7 +10,7 @@ import { ResizeHandle, useResizablePane } from "../components/ResizeHandle";
 import { SecretRequestsStrip } from "../components/SecretRequestCard";
 import { cx, Dot, EmptyState, Modal, Panel, Pill, ProgressBar, Segmented, Spinner, Toggle, useAction, ViewHeader, type Tone } from "../components/ui";
 import { urlHost } from "../lib/browser";
-import { isDesktop } from "../lib/desktop-bridge";
+import { getDesktopBridge, isDesktop, type DesktopCliInstallStatus } from "../lib/desktop-bridge";
 import type { LocalPodStatus } from "../lib/local-pod";
 import { age, compact, recentRuns, runDuration, shortTime, syncedText, syncStatsText, textLabel, usd } from "../lib/presentation";
 import { BrowserSettings } from "./BrowserSettings";
@@ -284,9 +284,10 @@ export function localEngineState(pod: LocalPodStatus | null): { label: string; t
 }
 
 /** Presentational Local engine card (exported for tests). */
-export function LocalEngineCard({ pod, starting, stopping, autoStart, onStart, onStop, onAutoStart, onForceRestart }: {
+export function LocalEngineCard({ pod, starting, stopping, autoStart, onStart, onStop, onAutoStart, onForceRestart, cli, installingCli, onInstallCli }: {
   pod: LocalPodStatus | null; starting: boolean; stopping: boolean; autoStart: boolean;
   onStart: () => void; onStop: () => void; onAutoStart: (enabled: boolean) => void; onForceRestart?: () => void;
+  cli?: DesktopCliInstallStatus | null; installingCli?: boolean; onInstallCli?: () => void;
 }) {
   const state = localEngineState(pod);
   const canStart = !pod || pod.bundled;
@@ -318,6 +319,31 @@ export function LocalEngineCard({ pod, starting, stopping, autoStart, onStart, o
       </div>
       <Toggle checked={autoStart} onChange={onAutoStart} name="localPodAutoStart" label="Start automatically when Helm opens"
         description="In auto mode (or when this computer's pod is pinned) Helm starts its local engine at launch. A remote pinned pod is never overridden." />
+      {cli?.supported && (
+        <div className="flex items-start gap-3 border-t border-line pt-3.5">
+          <div className="min-w-0 flex-1">
+            <div className="flex items-center gap-2">
+              <span className="text-sm font-medium text-fg">Shell command (<span className="font-mono">helm</span>)</span>
+              {cli.inSystemPath
+                ? <Pill tone="ok">Installed</Pill>
+                : cli.installed
+                  ? <Pill tone="info">User PATH</Pill>
+                  : cli.conflictPath
+                    ? <Pill tone="warn">Conflict</Pill>
+                    : <Pill tone="quiet">Not in PATH</Pill>}
+            </div>
+            <p className="mt-1 text-xs text-fg-3">
+              {cli.detail ?? "Link the bundled helm CLI into your shell PATH for commands like helm hub login and helm d."}
+            </p>
+          </div>
+          {!cli.inSystemPath && onInstallCli && (
+            <button type="button" className="btn h-7 shrink-0 px-2.5 text-xs" disabled={installingCli} onClick={onInstallCli}>
+              {installingCli ? <Spinner size={12} /> : <Terminal size={11} />}
+              {cli.installed ? "Install in /usr/local/bin" : "Install helm CLI"}
+            </button>
+          )}
+        </div>
+      )}
     </div>
   </Panel>;
 }
@@ -329,15 +355,38 @@ export function LocalEnginePanel() {
     stopLocalPod: state.stopLocalPod, forceRestartLocalPod: state.forceRestartLocalPod, refreshLocalPodStatus: state.refreshLocalPodStatus, setLocalPodAutoStart: state.setLocalPodAutoStart, notify: state.notify,
   })));
   const [stopping, setStopping] = useState(false);
+  const [cli, setCli] = useState<DesktopCliInstallStatus | null>(null);
+  const [installingCli, setInstallingCli] = useState(false);
   useEffect(() => {
     const refresh = () => void refreshLocalPodStatus().catch(() => {});
     refresh();
     const timer = setInterval(refresh, 10_000);
     return () => clearInterval(timer);
   }, [refreshLocalPodStatus]);
+  useEffect(() => {
+    const api = getDesktopBridge()?.cli;
+    if (!api) return;
+    let alive = true;
+    void api.status().then((status) => { if (alive) setCli(status); }).catch(() => {});
+    return () => { alive = false; };
+  }, []);
   if (!localPod && !isDesktop()) return null;
+  const installCli = () => {
+    const api = getDesktopBridge()?.cli;
+    if (!api) return;
+    setInstallingCli(true);
+    void api.install()
+      .then((status) => {
+        setCli(status);
+        if (status.inSystemPath) notify(`Installed helm CLI at ${status.installedPath}`);
+        else if (status.detail) notify(status.detail);
+      })
+      .catch((error) => notify(errorText(error)))
+      .finally(() => setInstallingCli(false));
+  };
   return <LocalEngineCard pod={localPod} starting={startingLocalPod} stopping={stopping} autoStart={localPodAutoStart}
     onStart={() => void startLocalPod()} onAutoStart={setLocalPodAutoStart} onForceRestart={() => void forceRestartLocalPod()}
+    cli={cli} installingCli={installingCli} onInstallCli={installCli}
     onStop={() => {
       setStopping(true);
       void stopLocalPod().catch((error) => notify(errorText(error))).finally(() => setStopping(false));

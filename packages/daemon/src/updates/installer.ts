@@ -1,6 +1,6 @@
 import { execFile, spawn, type SpawnOptions } from "node:child_process";
 import { createWriteStream, existsSync, readFileSync, realpathSync, readdirSync } from "node:fs";
-import { chmod, mkdir, mkdtemp, rename, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readlink, rename, rm, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { finished } from "node:stream/promises";
@@ -55,6 +55,34 @@ const detached: Detached = (command, args, options) => new Promise((resolve, rej
   });
 });
 const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+/**
+ * Ensure a sibling `helm -> helmd` symlink exists beside a standalone Unix `helmd` binary.
+ * Never overwrites a foreign `helm` binary (e.g. Kubernetes Helm) and never throws on error.
+ */
+export async function ensureSiblingHelmSymlink(helmdPath: string, os: string = process.platform): Promise<boolean> {
+  if (os === "win32" || basename(helmdPath) !== "helmd") return false;
+  const dir = dirname(helmdPath);
+  const linkPath = join(dir, "helm");
+  try {
+    const info = await lstat(linkPath);
+    if (!info.isSymbolicLink()) return false;
+    const raw = await readlink(linkPath);
+    if (raw === "helmd" || raw === helmdPath) return true;
+    if (basename(raw) !== "helmd") return false;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") return false;
+  }
+  const tmp = join(dir, `.helm-link-${process.pid}-${Math.random().toString(36).slice(2, 8)}`);
+  try {
+    await symlink("helmd", tmp);
+    await rename(tmp, linkPath);
+    return true;
+  } catch {
+    await unlink(tmp).catch(() => {});
+    return false;
+  }
+}
 
 export class UpdateInstaller {
   private readonly os: string;
@@ -162,6 +190,7 @@ export class UpdateInstaller {
         };
       }
       await rename(binary, target);
+      await ensureSiblingHelmSymlink(target, this.os);
       return () => this.restartDaemon(target);
     } finally {
       if (!deferred) await rm(stage, { recursive: true, force: true });

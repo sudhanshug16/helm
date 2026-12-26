@@ -250,7 +250,7 @@ export const SETTINGS_DIRECTORY: readonly SettingsEntry[] = [
   { id: "browsing-data", tab: "browser", title: "Browsing data & history", keywords: ["clear history", "cookies", "cache", "bookmarks bar"] },
   { id: "tailscale", tab: "pods", title: "Tailscale & remote pods", keywords: ["tailscale", "tailnet", "remote pod", "join code", "pairing"] },
   { id: "mesh", tab: "pods", title: "Mesh sync & browser routing", keywords: ["mesh", "sync", "replication", "browser control", "anchor"] },
-  { id: "local-engine", tab: "pods", title: "Local engine (this computer)", keywords: ["helmd", "local pod", "start automatically"] },
+  { id: "local-engine", tab: "pods", title: "Local engine (this computer)", keywords: ["helmd", "helm", "cli", "path", "terminal", "local pod", "start automatically"] },
   { id: "hub-connect", tab: "hub", title: "Helm Hub connection & API key", keywords: ["hub", "team server", "api key", "sync"] },
   { id: "hub-proxy", tab: "hub", title: "LLM & dictation proxy via Helm Hub", keywords: ["hub proxy", "proxy", "llm proxy", "dictation proxy"] },
   { id: "hub-clips", tab: "hub", title: "Clips upload & shared scripts", keywords: ["clips upload", "share clips", "master template", "onboarding"] },

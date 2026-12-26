@@ -5,7 +5,7 @@
  * self-updater.
  */
 import { flushMainSentry, initMainSentry } from "./sentry";
-import { BrowserWindow, Menu, app, ipcMain, screen, session, shell, webContents, type IpcMainInvokeEvent } from "electron";
+import { BrowserWindow, Menu, app, dialog, ipcMain, screen, session, shell, webContents, type IpcMainInvokeEvent } from "electron";
 import { release } from "node:os";
 import { join } from "node:path";
 import { BrowserManager, type PopoutWindowRequest } from "./browser-manager";
@@ -22,7 +22,8 @@ import { DictationManager } from "./dictation";
 import { PermissionsManager } from "./permissions-manager";
 import { createQuitGuard, interceptQuitShortcut, type QuitGuardController } from "./quit-guard";
 import { readOwnerToken, readSharedPodConfig, writeSharedPodConfig } from "./pods";
-import { Sidecar, findHelmdBinary } from "./sidecar";
+import { ensureCliInPathAuto, getCliInstallStatus, installCliInPath } from "./cli-install";
+import { Sidecar, findBundledHelmdBinary, findHelmdBinary } from "./sidecar";
 import { ScreenPointManager } from "./screen-point";
 import { registerTelemetryIpc } from "./telemetry";
 import { applySelfUpdate, createQuitHold, getClientInfo, type ApplyInput } from "./updater";
@@ -326,12 +327,45 @@ function handleQuitShortcut(event: Electron.KeyboardEvent | { triggeredByAcceler
   if (outcome !== "ignored") diag.info("app", "quit shortcut", { outcome, keyboard: Boolean(event?.triggeredByAccelerator) });
 }
 
+const cliBinaryPath = () => (app.isPackaged ? findBundledHelmdBinary(appRoot()) : undefined);
+
+async function installCliFromMenu(): Promise<void> {
+  const result = await installCliInPath({ binaryPath: cliBinaryPath() });
+  diag.info("app", "cli interactive install", {
+    installed: result.installed,
+    inSystemPath: result.inSystemPath,
+    installedPath: result.installedPath,
+    conflictPath: result.conflictPath,
+  });
+  const parent = BrowserWindow.getFocusedWindow() ?? mainWindow;
+  const opts: Electron.MessageBoxOptions = result.inSystemPath
+    ? {
+        type: "info",
+        title: "Helm CLI Installed",
+        message: "Shell command 'helm' installed in PATH",
+        detail: `Linked at ${result.installedPath}. Open a new terminal and run 'helm --help' or 'helm hub login'.`,
+      }
+    : {
+        type: result.conflictPath ? "warning" : "info",
+        title: "Helm CLI",
+        message: result.installed ? "Linked 'helm' in user PATH" : "Could not install 'helm' in /usr/local/bin",
+        detail: result.detail ?? "Check permissions for /usr/local/bin.",
+      };
+  if (parent && !parent.isDestroyed()) await dialog.showMessageBox(parent, opts);
+  else await dialog.showMessageBox(opts);
+}
+
 /** macOS application menu: the standard items, with Quit routed through the quit guard. */
 function macAppMenu(): Electron.MenuItemConstructorOptions {
   return {
     label: app.name,
     submenu: [
       { role: "about" },
+      { type: "separator" },
+      {
+        label: "Install 'helm' Command in PATH…",
+        click: () => { void installCliFromMenu(); },
+      },
       { type: "separator" },
       { role: "services" },
       { type: "separator" },
@@ -549,6 +583,9 @@ function registerIpc(): void {
   handle(IPC.localPodEnsure, () => sidecar.ensure());
   handle(IPC.localPodStop, () => sidecar.stop());
   handle(IPC.localPodForceRestart, () => sidecar.forceRestart());
+
+  handle(IPC.cliStatus, () => getCliInstallStatus({ binaryPath: cliBinaryPath() }));
+  handle(IPC.cliInstall, () => installCliInPath({ binaryPath: cliBinaryPath() }));
 
   const updaterHost = () => ({
     version: app.getVersion(), isPackaged: app.isPackaged, execPath: process.execPath,
@@ -860,6 +897,19 @@ if (!app.requestSingleInstanceLock()) {
     });
     buildMenu();
     registerIpc();
+    if (app.isPackaged) {
+      try {
+        const cliRes = ensureCliInPathAuto({ binaryPath: findBundledHelmdBinary(appRoot()) });
+        diag.info("app", "auto-linked bundled cli", {
+          installed: cliRes.installed,
+          inSystemPath: cliRes.inSystemPath,
+          linkedPaths: cliRes.linkedPaths,
+          conflictPath: cliRes.conflictPath,
+        });
+      } catch (error) {
+        diag.warn("app", "could not auto-link bundled cli", { error: error instanceof Error ? error.message : String(error) });
+      }
+    }
     try {
       if (registerHelmProtocol(app)) diag.info("app", "registered helm:// protocol handler");
     } catch (error) {

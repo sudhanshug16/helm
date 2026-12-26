@@ -42,6 +42,17 @@ export interface DesktopLocalPodStatus {
   blockingCommand?: string;
 }
 
+export interface DesktopCliInstallStatus {
+  supported: boolean;
+  installed: boolean;
+  installedPath?: string;
+  linkedPaths: string[];
+  binaryPath?: string;
+  inSystemPath: boolean;
+  conflictPath?: string;
+  detail?: string;
+}
+
 export interface DesktopClientInfo { version: string; os: string; arch: string; canSelfUpdate: boolean }
 
 export interface DesktopUpdateProgress {
@@ -497,6 +508,8 @@ export interface HelmDesktopBridge {
   externalUrl(url: string, open: boolean): Promise<void>;
   pods: { read(): Promise<unknown>; write(configJson: string): Promise<void> };
   localPod: { status(): Promise<DesktopLocalPodStatus>; ensure(): Promise<DesktopLocalPodStatus>; stop(): Promise<DesktopLocalPodStatus>; forceRestart(): Promise<DesktopLocalPodStatus> };
+  /** Link the bundled `helm` CLI into `/usr/local/bin` and `~/.local/bin`. */
+  cli?: { status(): Promise<DesktopCliInstallStatus>; install(): Promise<DesktopCliInstallStatus> };
   updates: {
     clientInfo(): Promise<DesktopClientInfo>;
     apply(input: DesktopApplyUpdateInput): Promise<void>;
