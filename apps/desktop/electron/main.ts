@@ -228,8 +228,8 @@ function createPopoutWindow(request: PopoutWindowRequest): BrowserWindow {
   return win;
 }
 
-// Match Helm's 52px topbar height; native macOS traffic lights stay 14pt tall (radius 7) at any zoom factor.
-const WORKSPACE_TOPBAR_HEIGHT = 52;
+// Match Helm's 48px Top Places bar height; native macOS traffic lights stay 14pt tall (radius 7) at any zoom factor.
+const WORKSPACE_TOPBAR_HEIGHT = 48;
 const MACOS_WINDOW_BUTTON_RADIUS = 7;
 const MACOS_TRAFFIC_LIGHT_X = 16;
 

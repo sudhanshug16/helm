@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type DragEvent, type ReactNode } from "react";
 import {
   ArrowDown, ArrowUp, Copy, Check, ChevronDown, ChevronLeft, ChevronRight, CloudOff, Database, Ellipsis, Eye, FileText, GripVertical, History, House, Pencil, Plus, Radio,
-  Rocket, Trash2, TriangleAlert, Undo2,
+  Rocket, Sparkles, Trash2, TriangleAlert, Undo2,
 } from "lucide-react";
 import {
   type AppDoc,
@@ -20,6 +20,9 @@ import {
   validateApp,
 } from "@helm/protocol";
 import { cx, Modal, Spinner } from "../../components/ui";
+import { SidebarDrawerTrigger } from "../../components/WorkSidebar";
+import { attachedKeyForStudio } from "../../lib/attached-chats";
+import { useHelmStore } from "../../store/useHelmStore";
 import type { StudioApi, StudioGetResult } from "./api";
 import { type Anchor, anchorKey, attachmentTarget, pageChat, useAsk, working } from "./ask";
 import { Builder, ChatToggle } from "./Builder";
@@ -460,8 +463,17 @@ export function StudioEditor(props: EditorProps) {
   appNames[activeDoc.id] = activeDoc.name;
   const siteNames = Object.fromEntries(props.sites.map((s) => [s.id, s.name]));
 
+  const studioKey = attachedKeyForStudio(draft.id);
+  const studioAskOpen = useHelmStore((s) => !s.popoutTarget && Boolean(s.attachedChats[studioKey]?.paneOpen || s.askDraftTargetKey === studioKey));
+  const toggleStudioAsk = () => {
+    const s = useHelmStore.getState();
+    if (studioAskOpen) s.closeAskPaneForTarget(studioKey);
+    else s.openAskPaneForTarget(studioKey);
+  };
+
   return <div ref={rootRef} onKeyDown={onKeyDown} className="@container/studio relative flex min-h-0 flex-1 flex-col bg-canvas" data-studio-editor data-studio-mode={mode}>
-    <header data-drag-region className="flex h-[52px] shrink-0 items-center gap-1.5 border-b border-line pr-[calc(1.25rem+var(--wc-pad,0px))] pl-3 @max-[560px]/studio:pr-[calc(0.75rem+var(--wc-pad,0px))] @max-[560px]/studio:pl-2">
+    <header data-drag-region className="flex h-[44px] shrink-0 items-center gap-1.5 border-b border-line px-3 @max-[560px]/studio:px-2">
+      <SidebarDrawerTrigger />
       <button type="button" data-no-drag className="no-drag btn btn-ghost h-7 gap-0.5 pr-2 pl-1 text-fg-2" onClick={async () => {
         await controller.settled();
         if (controller.getSnapshot().offline) switchMode("edit");
@@ -500,6 +512,23 @@ export function StudioEditor(props: EditorProps) {
         </div>
         {mode === "edit" && <button type="button" className="icon-btn @max-[560px]/studio:hidden" aria-label={state.undo.length ? `Undo: ${state.undo.at(-1)?.label}` : "Nothing to undo"} title={state.undo.length ? `Undo: ${state.undo.at(-1)?.label} (⌘Z)` : "Nothing to undo"}
           disabled={!state.undo.length} onClick={() => void controller.undo()}><Undo2 size={15} /></button>}
+        <button
+          type="button"
+          data-no-drag
+          data-studio-ask-helm
+          aria-pressed={studioAskOpen}
+          title={studioAskOpen ? "Hide Ask Helm" : "Ask Helm about this app"}
+          onClick={toggleStudioAsk}
+          className={cx(
+            "no-drag inline-flex h-[26px] shrink-0 items-center gap-1 rounded-[6px] border px-2 text-xs font-medium transition-colors",
+            studioAskOpen
+              ? "border-[color-mix(in_srgb,var(--c-info)_42%,transparent)] bg-[color-mix(in_srgb,var(--c-info)_14%,transparent)] text-info"
+              : "border-line-2 bg-surface text-fg-2 hover:bg-hover hover:text-fg",
+          )}
+        >
+          <Sparkles size={12} className={studioAskOpen ? "text-info" : "text-fg-3"} />
+          <span className="@max-[720px]/studio:hidden">Ask Helm</span>
+        </button>
         {sampleMode && !linkedApp && <button type="button" className={cx("btn h-7 @max-[480px]/studio:hidden", state.summary.hasUnpublishedChanges || state.summary.publishedRevision === null ? "btn-primary" : "")}
           onClick={() => void publish()} disabled={publishing} title={`${PUBLISH_DESCRIPTION} ${publishedLabel}`}>
           {publishing ? <Spinner size={13} /> : <Rocket size={13} />}<span className="@max-[640px]/studio:sr-only">{publishing ? "Publishing…" : "Publish"}</span>

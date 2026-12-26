@@ -10,6 +10,8 @@ import {
   type Matter, type StudioAppSummary, type Task, type ThreadSearchHit,
 } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
+import { findAttachedRecordForThread } from "../lib/attached-chats";
+import { resolvePlaceSlots, slotIndexOfPlace, type PlaceKey } from "../lib/places";
 import { activeProjects, modKey, taskStatuses, textLabel } from "../lib/presentation";
 import { copyableTabUrl, currentTab, sortTabs, urlHost } from "../lib/browser";
 import type { BrowserBookmark, BrowserHistoryEntry } from "../lib/browser-features";
@@ -109,7 +111,8 @@ export const paletteSource = (state: HelmState) => ({
   quiet: state.quiet, section: state.section, threadId: state.threadId,
   taskId: state.taskId, activeAppId: state.activeAppId, activeBrowserTabId: state.activeBrowserTabId, settingsTab: state.settingsTab, appsMode: state.appsMode,
   viewDetail: state.viewDetail, nativeBrowser: state.nativeBrowser, navShortcuts: state.navShortcuts,
-  threadLinks: state.threadLinks,
+  threadLinks: state.threadLinks, pinnedPlaces: state.pinnedPlaces, sidebarOrder: state.sidebarOrder,
+  attachedChats: state.attachedChats,
 });
 export type PaletteSource = ReturnType<typeof paletteSource>;
 
@@ -247,11 +250,18 @@ export function buildPaletteItems(source: PaletteSource, remote: PaletteRemote, 
 
   const isMac = modKey === "⌘";
   const customShortcut = (key: string) => formatNavShortcut(source.navShortcuts?.[key], isMac);
+  const resolvedPlaceSlots = source.pinnedPlaces
+    ? resolvePlaceSlots(source.pinnedPlaces, source.webApps, source.projects, source.sidebarOrder ?? [])
+    : [];
+  const placeSlotMeta = (key: PlaceKey): string | undefined => {
+    const idx = slotIndexOfPlace(resolvedPlaceSlots, key);
+    return idx >= 0 ? sectionMeta(idx + 1) : undefined;
+  };
 
   /* ---- Apps: Web Apps (sites), Studio Apps, Scripted Apps & Automations ---- */
   push(...source.webApps.map((app): PaletteItem => ({
     key: `app-${app.id}`, category: "apps", group: "Sites", title: app.name, subtitle: hostLabel(app.url),
-    meta: customShortcut(navShortcutKeyForApp(app.id)),
+    meta: customShortcut(navShortcutKeyForApp(app.id)) ?? placeSlotMeta(`app:${app.id}`),
     typeLabel: "Site", chips: [{ label: "Site", kind: "type" }],
     keywords: ["open", "site", "web app", app.url], boost: 2, icon: <WebAppIcon app={app} />,
     dedupe: { kind: "app", canonicalKey: `app:${app.id}`, appId: app.id, url: app.url, urlKey: normalizeUrlKey(app.url) },
@@ -283,7 +293,7 @@ export function buildPaletteItems(source: PaletteSource, remote: PaletteRemote, 
     return {
       key: `project-${project.id}`, category: "chats", group: "Projects", title: project.name,
       subtitle: clip(project.description, 100) || undefined,
-      meta: customShortcut(navShortcutKeyForProject(project.id)),
+      meta: customShortcut(navShortcutKeyForProject(project.id)) ?? placeSlotMeta(`project:${project.id}`),
       typeLabel: "Project",
       chips: [
         { label: "Project", kind: "type" },
@@ -321,17 +331,19 @@ export function buildPaletteItems(source: PaletteSource, remote: PaletteRemote, 
     const threadProjectId = (thread as { projectId?: string }).projectId;
     const threadLinks = linksByThreadId.get(thread.id) ?? [];
     const linkKeywords = threadLinks.flatMap((link) => [link.title, link.externalId, link.url].filter((v): v is string => Boolean(v)));
+    const attached = source.attachedChats ? findAttachedRecordForThread(source.attachedChats, thread.id) : undefined;
     const unread = thread.unreadCount > 0;
     const live = liveThreadIds.has(thread.id);
     return {
       key: `thread:${thread.id}`, category: "chats", group: "Chats", title,
-      subtitle: [thread.kind === "side_chat" && linkedTask ? linkedTask.key : undefined, kindLabel(thread.kind), thread.status === "archived" ? "Archived" : undefined].filter(Boolean).join(" · "),
+      subtitle: [attached?.sourceTitle ? `Attached to ${attached.sourceTitle}` : undefined, thread.kind === "side_chat" && linkedTask ? linkedTask.key : undefined, kindLabel(thread.kind), thread.status === "archived" ? "Archived" : undefined].filter(Boolean).join(" · "),
       typeLabel: "Chat",
       chips: [
         { label: "Chat", kind: "type" },
+        ...(attached?.sourceTitle ? [{ label: attached.sourceTitle, kind: "tab" as const }] : []),
         ...(thread.kind === "side_chat" && linkedTask ? [{ label: linkedTask.key, kind: "key" as const, mono: true }] : []),
       ],
-      keywords: [kindLabel(thread.kind), ...(agent ? [agent] : []), ...(linkedTask ? [linkedTask.key, linkedTask.title] : []), ...linkKeywords],
+      keywords: [kindLabel(thread.kind), ...(agent ? [agent] : []), ...(linkedTask ? [linkedTask.key, linkedTask.title] : []), ...(attached?.sourceTitle ? [attached.sourceTitle] : []), ...(attached?.sourceUrl ? [attached.sourceUrl] : []), ...linkKeywords],
       recencyMs: ms(thread.updatedAt),
       boost: thread.status === "archived" ? -6 : thread.kind === "task_thread" ? -1 : 0,
       unread,
@@ -630,6 +642,7 @@ export function buildPaletteItems(source: PaletteSource, remote: PaletteRemote, 
   const commands: Omit<PaletteItem, "category">[] = [
     { key: "new", group: "Commands", title: "Create task", meta: "C", quick: true, keywords: ["new task", "add"], icon: <Plus size={15} />, run: opts.newTask },
     { key: "new-tab", group: "Commands", title: "New browser tab", meta: `${modKey}T`, quick: true, icon: <Globe size={15} />, run: async () => { const tab = await openBrowserTab({ activate: true }); openBrowser(tab.tabId); } },
+    { key: "new-chat", group: "Commands", title: "New chat", meta: `${modKey}N`, quick: true, icon: <MessageSquare size={15} />, run: () => useHelmStore.getState().startNewChat() },
     { key: "back", group: "Commands", title: "Go back", meta: `${modKey}[`, keywords: ["previous", "history", "navigate"], icon: <ArrowLeft size={15} />,
       run: () => { if (!useHelmStore.getState().goBack()) notify("Nothing to go back to"); } },
     { key: "forward", group: "Commands", title: "Go forward", meta: `${modKey}]`, keywords: ["next", "history", "navigate"], icon: <ArrowRight size={15} />,
@@ -661,11 +674,14 @@ export function buildPaletteItems(source: PaletteSource, remote: PaletteRemote, 
     }] : []),
     { key: "new-web-app", group: "Commands", title: "Add site", keywords: ["web app", "new site"], icon: <Plus size={15} />, run: () => openWebAppModal({}) },
 
-    ...sectionItems.map(({ id, label, icon: Icon, shortcut }) => ({
-      key: `go-${id}`, group: "Navigate", title: `Go to ${label}`,
-      meta: customShortcut(navShortcutKeyForSection(id as NavShortcutSectionId)) ?? sectionMeta(shortcut),
-      quick: true, icon: <Icon size={15} />, run: () => navigate(id),
-    })),
+    ...sectionItems.map(({ id, label, icon: Icon, shortcut }) => {
+      const placeKey = (id === "board" || id === "apps" || id === "clips" || id === "settings") ? `section:${id}` as PlaceKey : undefined;
+      return {
+        key: `go-${id}`, group: "Navigate", title: `Go to ${label}`,
+        meta: customShortcut(navShortcutKeyForSection(id as NavShortcutSectionId)) ?? (placeKey ? placeSlotMeta(placeKey) : undefined) ?? (placeKey ? undefined : sectionMeta(shortcut)),
+        quick: true, icon: <Icon size={15} />, run: () => navigate(id),
+      };
+    }),
     // Parts of the Apps section that have no sidebar row of their own.
     { key: "go-apps-scripted", group: "Navigate", title: "Go to Scripted apps", icon: <LayoutDashboard size={15} />, run: () => useHelmStore.getState().openApps("scripted") },
     { key: "go-apps-automations", group: "Navigate", title: "Go to Automations", icon: <Zap size={15} />, run: () => useHelmStore.getState().openApps("automations") },

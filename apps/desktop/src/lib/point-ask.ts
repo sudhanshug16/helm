@@ -23,6 +23,10 @@ import {
   type PointChatMessage,
   type PointChatSnapshot,
 } from "./point-context";
+import {
+  attachedKeyForApp, attachedKeyForStudio, attachedKeyForTab,
+} from "./attached-chats";
+import { addOpenChatTab, writeOpenChatTabs } from "./open-chat-tabs";
 import { chatIdFor, postMessage } from "./post-message";
 import { noteDiagnostic } from "./renderer-diagnostics";
 import { resolveTheme, useThemePref } from "./theme";
@@ -256,6 +260,55 @@ export async function submitPointAsk(payload: DesktopPointAskSubmit): Promise<vo
       const { thread } = await store.call("threads.create", { id: chatIdFor(messageId), kind: "side_chat", title });
       useHelmStore.setState((current) => ({ threads: upsert(current.threads, thread) }));
       session.threadId = thread.id;
+      // Attach conversations started on a Helm Browser tab, Web App, or Studio App directly to that tab/app
+      // so they appear in the attached Ask Helm side pane (and never duplicate in the Chats list).
+      // Questions asked on Helm internal pages (Board, Settings, Clips…) or outside Helm remain standalone chats.
+      if (target?.source === "helm-tab") {
+        if (target.appId) {
+          store.attachThreadToTarget({
+            targetKey: attachedKeyForApp(target.appId),
+            kind: "app",
+            appId: target.appId,
+            ...(target.tabId !== undefined && { tabId: target.tabId }),
+            threadId: thread.id,
+            openPane: true,
+            ...(target.url && { sourceUrl: target.url }),
+            sourceTitle: target.windowTitle ?? target.appName ?? pointContextLabel(target),
+          });
+        } else if (target.tabId !== undefined) {
+          store.attachThreadToTarget({
+            targetKey: attachedKeyForTab(target.tabId),
+            kind: "tab",
+            tabId: target.tabId,
+            threadId: thread.id,
+            openPane: true,
+            ...(target.url && { sourceUrl: target.url }),
+            sourceTitle: target.windowTitle ?? target.appName ?? pointContextLabel(target),
+          });
+        }
+      } else if (
+        target?.source === "helm-shell"
+        && store.section === "apps"
+        && store.appsMode === "apps"
+        && store.viewDetail?.section === "apps"
+        && store.viewDetail.entityId.startsWith("app_")
+      ) {
+        store.attachThreadToTarget({
+          targetKey: attachedKeyForStudio(store.viewDetail.entityId),
+          kind: "studio",
+          studioAppId: store.viewDetail.entityId,
+          threadId: thread.id,
+          openPane: true,
+          sourceTitle: store.viewDetail.title ?? target.windowTitle ?? "Studio App",
+        });
+      } else {
+        // Standalone chat (Board, Settings, Clips, Chat, or external OS app): ensure it shows in active Chats.
+        useHelmStore.setState((current) => {
+          const openChatTabs = addOpenChatTab(current.openChatTabs, thread.id);
+          if (openChatTabs !== current.openChatTabs) writeOpenChatTabs(openChatTabs);
+          return { openChatTabs };
+        });
+      }
     }
     const stored = await uploading;
     const attachments: Attachment[] = stored ? [stored] : screenshot ? [{

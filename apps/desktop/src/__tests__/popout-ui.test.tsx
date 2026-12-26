@@ -11,7 +11,7 @@ import { cyclePopoutTab, handlePopoutShortcut, jumpToPopoutTab, PopoutShell, pop
 import { ViewHeader } from "../components/ui";
 import type { DesktopBrowserApi } from "../lib/desktop-bridge";
 import { useDeveloperMode } from "../lib/dev-mode";
-import { parsePopoutKey, popoutKeyForSection, POPOUT_SECTIONS, type PopoutKey, type PopoutTarget } from "../lib/popout";
+import { parsePopoutKey, popoutKeyForSection, type PopoutTarget } from "../lib/popout";
 import { useSidebarPrefs } from "../lib/sidebar-prefs";
 import { canPopOut, shownElsewhere, useHelmStore, type HelmState } from "../store/useHelmStore";
 import { BrowserView } from "../views/BrowserView";
@@ -227,17 +227,14 @@ describe("HorizontalTabBar", () => {
     expect(view).not.toContain("data-popout-button");
   });
 
-  test("docked Browser renders HorizontalTabBar (without Dock) when tabs exist; multi-tab Web App renders docked strip while single-tab stays flat", () => {
+  test("docked Browser keeps tabs in the left sidebar (no duplicate top strip); multi-tab Web App renders docked strip while single-tab stays flat", () => {
     renderState({
       mode: "live", section: "browser", nativeBrowser: fakeNative, activeBrowserTabId: 5,
       browserTabs: [tab({ tabId: 5, url: "https://x.dev/", title: "X" }), tab({ tabId: 6, url: "https://y.dev/", title: "Y" })],
     });
     const browserHtml = html(<BrowserView />);
-    expect(browserHtml).toContain('data-horizontal-tab-bar="section:browser"');
-    expect(browserHtml).toContain('data-docked="true"');
-    expect(browserHtml).not.toContain('data-dock-button="section:browser"');
-    expect(browserHtml).toContain('data-horizontal-tab="5"');
-    expect(browserHtml).toContain('data-horizontal-tab="6"');
+    expect(browserHtml).not.toContain("data-horizontal-tab-bar");
+    expect(browserHtml).toContain('data-popout-button="section:browser"');
 
     // Docked multi-tab Web App shows the docked strip; single-tab Web App stays flat.
     renderState({
@@ -263,47 +260,29 @@ describe("HorizontalTabBar", () => {
 
 /* ------------------------------------------------------------------------ */
 
-describe("sidebar pop-out controls", () => {
-  // The live shell renders the whole sidebar when expanded: PrimaryNav, AgentsNav and the bottom Clips / Settings items (Memory lives inside Settings).
-  const sidebarSections = POPOUT_SECTIONS.filter((section) => section !== "memory");
-  const sidebar = () => {
+describe("top bar & ViewHeader pop-out controls", () => {
+  const shellHtml = () => {
     useSidebarPrefs.setState({ collapsed: false });
-    try { return html(<AppShell />); } finally { useSidebarPrefs.setState({ collapsed: true }); }
+    try { return html(<AppShell />); } finally { useSidebarPrefs.setState({ collapsed: false }); }
   };
 
-  test("every left-hand item offers Pop out on hover", () => {
-    renderState({ mode: "live", webApps: [slackApp], nativeBrowser: fakeNative, sidebarOrder: [] });
-    const nav = sidebar();
-    for (const key of ["app:app_slack", ...sidebarSections.map(popoutKeyForSection)]) {
-      expect(nav).toContain(`data-sidebar-popout="${key}"`);
-    }
-    expect(nav).not.toContain('data-sidebar-popout="section:memory"');
-    expect(nav).toContain('aria-label="Pop out Slack"');
-    expect(nav).toContain('aria-label="Pop out Chat"');
-    expect(nav).toContain('aria-label="Pop out Settings"');
-    expect(nav).toContain('title="Pop out into separate window"');
-    expect(nav).not.toContain("data-sidebar-dock");
-    // Rows with two hover actions (Pop out + `+`) reserve more room than single-action rows.
-    expect(nav).toMatch(/data-app-id="app_slack"[\s\S]*?group-hover:pr-12/);
-    expect(nav).toMatch(/data-sidebar-key="section:board"[\s\S]*?group-hover:pr-7/);
+  test("top bar renders pinned Place tiles and marks popped-out Places with an external indicator", () => {
+    renderState({ mode: "live", webApps: [slackApp], nativeBrowser: fakeNative, sidebarOrder: [], poppedOutTargets: [] });
+    const idle = shellHtml();
+    expect(idle).toContain('data-place-tile="app:app_slack"');
+    expect(idle).toContain('data-place-tile="section:board"');
+    expect(idle).toContain('data-place-tile="section:apps"');
+    expect(idle).not.toContain('aria-label="Open in separate window"');
+
+    renderState({ poppedOutTargets: ["app:app_slack", "section:board"], poppedOutApps: ["app_slack"] });
+    const popped = shellHtml();
+    expect(popped.match(/aria-label="Open in separate window"/g)?.length).toBe(2);
   });
 
-  test("popped-out items show the at-rest mark and a hover Dock button", () => {
-    const keys: PopoutKey[] = ["app:app_slack", ...sidebarSections.map(popoutKeyForSection)];
-    renderState({ mode: "live", webApps: [slackApp], nativeBrowser: fakeNative, sidebarOrder: [], poppedOutTargets: keys, poppedOutApps: ["app_slack"] });
-    const nav = sidebar();
-    for (const key of keys) expect(nav).toContain(`data-sidebar-dock="${key}"`);
-    expect(nav).not.toContain("data-sidebar-popout");
-    expect(nav.match(/aria-label="Open in separate window"/g)?.length).toBe(keys.length);
-    expect(nav).toContain('aria-label="Dock Board back into Helm"');
-  });
-
-  test("without a pop-out bridge: no hover buttons", () => {
+  test("without a pop-out bridge: no pop-out marks or header buttons", () => {
     renderState({ mode: "live", webApps: [slackApp], sidebarOrder: [] });
     expect(canPopOut(useHelmStore.getState())).toBe(false);
-    const nav = sidebar();
-    expect(nav).not.toContain("data-sidebar-popout");
-    expect(nav).not.toContain("data-sidebar-dock");
+    expect(html(<ViewHeader title="Board" />)).not.toContain("data-header-popout");
   });
 
   test("ViewHeader pops its section out from the main window only", () => {

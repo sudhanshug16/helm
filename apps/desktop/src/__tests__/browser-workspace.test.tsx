@@ -259,7 +259,7 @@ describe("store actions", () => {
 describe("sidebar layout", () => {
   const live = (patch: Partial<HelmState> = {}) => renderState({ mode: "live", roles: [builder, temp, orchestrator], defaultRoleId: orchestrator.id, ...patch });
 
-  test("Web Apps lead by default, then Browser, Board and Apps, Chat and Projects; Quiet Time, Clips and Settings at the bottom (no Memory or pod footer)", () => {
+  test("Top Places bar leads with Web Apps, Board and Apps; left sidebar separates Tabs, Chats and Chat history (no Memory or pod footer)", () => {
     live({ webApps: [app({ name: "Slack" }), app({ name: "Admin", url: "https://admin.example.com/", order: 1 })], sidebarOrder: [] });
     useSidebarPrefs.setState({ collapsed: false });
     try {
@@ -269,16 +269,14 @@ describe("sidebar layout", () => {
         expect({ needle, found: index >= 0 }).toEqual({ needle, found: true });
         return index;
       };
-      const order = [">Slack<", ">Admin<", ">Browser<", ">Board<", ">Apps<", 'aria-label="Chat and projects"', ">Quiet Time<", ">Clips<", ">Settings<"].map(at);
+      const order = ["data-all-places-trigger", ">Slack<", ">Admin<", ">Board<", ">Apps<", "data-sidebar-tabs-section", "data-sidebar-chats-section", "data-chat-history-trigger"].map(at);
       expect(order).toEqual([...order].sort((a, b) => a - b));
-      expect(html).toContain(">Projects<");
       expect(html).not.toContain(">Memory<");
       expect(html).not.toContain("Open pod connection settings.");
-      expect(html).toContain('title="Browser  ');
-      // Board header is simplified (no Project filter dropdown; projects live in sidebar as Project Context Chats).
+      // Board header is simplified (no Project filter dropdown).
       expect(html).not.toContain('aria-label="Project filter"');
     } finally {
-      useSidebarPrefs.setState({ collapsed: true });
+      useSidebarPrefs.setState({ collapsed: false });
     }
   });
 
@@ -320,15 +318,16 @@ describe("Board header simplification", () => {
 });
 
 describe("BrowserView", () => {
-  test("Browser chrome: top horizontal tab strip, address bar and takeover", () => {
+  test("Browser chrome: flat address bar, Ask Helm toggle, takeover, and tabs in sidebar", () => {
     renderState({
       mode: "live", section: "browser", activeBrowserTabId: 3,
       browserTabs: [tab({ tabId: 3, title: "Docs" }), tab({ tabId: 5, title: "Pinned mail", pinned: true }), tab({ tabId: 8, title: "Slack", appId: "app_slack" })],
     });
     const html = renderToStaticMarkup(<BrowserView />);
-    expect(html).toContain('role="tablist"');
+    expect(html).not.toContain('role="tablist"');
     expect(html).toContain('<header data-drag-region="true" data-browser-chrome="true"');
     expect(html).toContain('aria-label="Address"');
+    expect(html).toContain('data-toolbar-ask-helm="true"');
     expect(html).toContain("Take over");
 
     // Pinned first, then regular tabs, nested under Browser in the sidebar; Web App tabs stay under their app.

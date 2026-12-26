@@ -103,7 +103,8 @@ describe("browser chrome polish", () => {
     const idleHtml = renderToStaticMarkup(<BrowserView />);
     expect(idleHtml).toContain('data-webapp-mode="app_slack"');
     expect(idleHtml).not.toContain("data-ask-agent-edge");
-    expect(idleHtml).toMatch(/<header data-drag-region="true" data-webapp-chrome="app_slack" class="[^"]*h-\[52px\][^"]*pr-\[calc\(0\.75rem\+var\(--wc-pad,0px\)\)\]/);
+    expect(idleHtml).toMatch(/<header data-drag-region="true" data-webapp-chrome="app_slack" class="[^"]*h-\[40px\][^"]*px-3\b/);
+    expect(idleHtml).toContain('data-toolbar-ask-helm="true"');
     expect(idleHtml).not.toContain("data-loading-strip");
     expect(idleHtml).not.toContain("data-tab-status");
 
@@ -134,10 +135,10 @@ describe("toast placement", () => {
     expect(toastPlacement({ ...base, dialogOpen: true })).toBe("center");
   });
 
-  test("the docked toast sits inside the 228px sidebar rail", () => {
+  test("the docked toast sits inside the sidebar rail", () => {
     const docked = renderToStaticMarkup(<Toast text="Copied URL" placement="sidebar" onDismiss={() => {}} />);
     expect(docked).toContain('data-toast-dock="sidebar"');
-    expect(docked).toContain("bottom-[76px] left-2.5 w-[208px]");
+    expect(docked).toContain("bottom-[56px] left-2.5 max-w-[224px]");
     expect(docked).not.toContain("left-1/2");
     const centered = renderToStaticMarkup(<Toast text="Saved" placement="center" onDismiss={() => {}} />);
     expect(centered).toContain("bottom-5 left-1/2");

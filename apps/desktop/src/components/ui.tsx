@@ -24,6 +24,7 @@ import { createTextCache } from "../lib/text-cache";
 import { DropOverlay, PendingAttachments } from "./Attachments";
 import { ComposerQuotes, type ActiveCitationEdit } from "./ComposerQuotes";
 import { ComposerSendSplit } from "./ComposerSendSplit";
+import { SidebarDrawerTrigger } from "./SidebarDrawerTrigger";
 import { convertSlackDeepLink, externalAppUrl } from "../lib/web-app-routing";
 
 export const cx = (...parts: (string | false | null | undefined)[]) => parts.filter(Boolean).join(" ");
@@ -108,11 +109,16 @@ function useHeaderPopoutKey(): PopoutKey | undefined {
     ? popoutKeyForSection(state.section) : undefined);
 }
 
-/** 52px view header; doubles as the window drag region. In the main window it can pop its section out into its own window. */
+/** View header; in pop-outs doubles as the 52px window drag region, in the main window sits cleanly below the 48px Top Places bar. */
 export function ViewHeader({ title, icon: Icon, children, meta }: { title: string; icon?: LucideIcon; children?: ReactNode; meta?: ReactNode }) {
   const popoutKey = useHeaderPopoutKey();
+  const isPopout = useHelmStore((state) => !!state.popoutTarget);
   const popOutTarget = useHelmStore((state) => state.popOutTarget);
-  return <header data-drag-region className="flex h-[52px] shrink-0 items-center gap-3 border-b border-line pr-[calc(1.25rem+var(--wc-pad,0px))] pl-5">
+  return <header data-drag-region className={cx(
+    "flex shrink-0 items-center gap-3 border-b border-line",
+    isPopout ? "h-[52px] pr-[calc(1.25rem+var(--wc-pad,0px))] pl-5" : "h-[44px] px-4",
+  )}>
+    <SidebarDrawerTrigger />
     <div data-drag-region className="flex min-w-0 items-center gap-2">
       {Icon && <Icon size={15} strokeWidth={1.8} className="text-fg-3" />}
       <h1 data-drag-region className="truncate text-base font-semibold tracking-[-0.01em] text-fg">{title}</h1>

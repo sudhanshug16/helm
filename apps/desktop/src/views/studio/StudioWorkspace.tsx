@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AppIdSchema, type AppId, type PageId, type StudioAppSummary } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
+import { AttachedAskPane } from "../../components/AttachedAskPane";
 import { Spinner } from "../../components/ui";
+import { attachedKeyForStudio } from "../../lib/attached-chats";
 import { errorText, useHelmStore } from "../../store/useHelmStore";
 import { type StudioApi, studioApi, type StudioGetResult } from "./api";
 import { clearAskDrafts } from "./ask";
@@ -32,10 +34,12 @@ export interface StudioWorkspaceProps {
  * Apps section.
  */
 export function StudioWorkspace({ onFocusModeChange, api: apiProp, initial }: StudioWorkspaceProps = {}) {
-  const { callSystem, pod, servers, webApps, setViewDetail, openWebApp, openSettings, studioLink, clearStudioLink } = useHelmStore(useShallow((s) => ({
+  const { callSystem, pod, servers, webApps, setViewDetail, openWebApp, openSettings, studioLink, clearStudioLink, attachedChats, askDraftTargetKey, closeAskPaneForTarget, popoutTarget } = useHelmStore(useShallow((s) => ({
     callSystem: s.callSystem, pod: s.origin, servers: s.mcpServers, webApps: s.webApps,
     setViewDetail: s.setViewDetail, openWebApp: s.openWebApp, openSettings: s.openSettings,
     studioLink: s.studioLink, clearStudioLink: s.clearStudioLink,
+    attachedChats: s.attachedChats, askDraftTargetKey: s.askDraftTargetKey,
+    closeAskPaneForTarget: s.closeAskPaneForTarget, popoutTarget: s.popoutTarget,
   })));
   const api = useMemo(() => apiProp ?? studioApi(callSystem), [apiProp, callSystem]);
   const [apps, setApps] = useState<StudioAppSummary[] | undefined>(initial?.apps);
@@ -137,24 +141,37 @@ export function StudioWorkspace({ onFocusModeChange, api: apiProp, initial }: St
   };
 
   if (open) {
-    return <StudioEditor key={open.draft.id} api={api} pod={pod} initial={open} apps={apps ?? []} servers={servers}
-      sites={webApps.map((w) => ({ id: w.id, name: w.name }))}
-      onBack={() => { setOpen(undefined); refresh(); }}
-      onDeleted={() => { clearAskDrafts(pod, open.draft.id); setOpen(undefined); refresh(); }}
-      onChanged={(summary) => {
-        setTitle(summary.name);
-        setApps((list) => list?.map((a) => (a.id === summary.id ? summary : a)));
-      }}
-      openSite={(siteId) => {
-        if (!webApps.some((w) => w.id === siteId)) return false;
-        openWebApp(siteId);
-        return true;
-      }}
-      openIntegrations={() => openSettings("integrations")}
-      editorInitial={{
-        ...initial?.editor, ...(edit ? { mode: "edit" as const } : {}), ...(initial?.now ? { now: initial.now } : {}),
-        ...(linkPage?.appId === open.draft.id && open.draft.pages[linkPage.pageId] ? { pageId: linkPage.pageId } : {}),
-      }} />;
+    const studioKey = attachedKeyForStudio(open.draft.id);
+    const studioAskOpen = !popoutTarget && Boolean(attachedChats[studioKey]?.paneOpen || askDraftTargetKey === studioKey);
+    return <div className="flex min-h-0 flex-1 flex-row">
+      <StudioEditor key={open.draft.id} api={api} pod={pod} initial={open} apps={apps ?? []} servers={servers}
+        sites={webApps.map((w) => ({ id: w.id, name: w.name }))}
+        onBack={() => { setOpen(undefined); refresh(); }}
+        onDeleted={() => { clearAskDrafts(pod, open.draft.id); setOpen(undefined); refresh(); }}
+        onChanged={(summary) => {
+          setTitle(summary.name);
+          setApps((list) => list?.map((a) => (a.id === summary.id ? summary : a)));
+        }}
+        openSite={(siteId) => {
+          if (!webApps.some((w) => w.id === siteId)) return false;
+          openWebApp(siteId);
+          return true;
+        }}
+        openIntegrations={() => openSettings("integrations")}
+        editorInitial={{
+          ...initial?.editor, ...(edit ? { mode: "edit" as const } : {}), ...(initial?.now ? { now: initial.now } : {}),
+          ...(linkPage?.appId === open.draft.id && open.draft.pages[linkPage.pageId] ? { pageId: linkPage.pageId } : {}),
+        }} />
+      {studioAskOpen && (
+        <AttachedAskPane
+          targetKey={studioKey}
+          kind="studio"
+          studioAppId={open.draft.id}
+          sourceTitle={title || open.draft.name}
+          onClose={() => closeAskPaneForTarget(studioKey)}
+        />
+      )}
+    </div>;
   }
 
   return <div className="relative flex min-h-0 flex-1 flex-col">

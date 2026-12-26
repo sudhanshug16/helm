@@ -8,7 +8,6 @@ import { PrimaryNav } from "../components/SidebarNav";
 import { SILENT_HINT_DEFAULT, SILENT_HINT_SLACK, WebAppModal } from "../components/WebAppModal";
 import { currentTab } from "../lib/browser";
 import { nativeNotificationOptions } from "../../electron/desktop-notifications";
-import { reorderSidebarKeys, resolveSidebarItems } from "../lib/sidebar-order";
 import { useSidebarPrefs } from "../lib/sidebar-prefs";
 import {
   convertSlackDeepLink, formatBadgeCount, isAwayFromHome, matchWebAppForUrl, parseBadgeFromTitle, parseWebNotification,
@@ -194,13 +193,15 @@ describe("Sidebar vertical sub-tabs, context menu, and unread badges", () => {
     expect(viewHtml).toContain('data-loading-strip="true"');
     expect(viewHtml).toMatch(/data-loading-strip="true"[^>]*absolute[^>]*bottom-0/);
     expect(viewHtml).not.toMatch(/data-loading-strip="true"[^>]*shrink-0/);
+    expect(viewHtml).toContain('data-toolbar-ask-helm="true"');
+    expect(viewHtml).toContain("Ask Helm");
     useSidebarPrefs.setState({ collapsed: false });
     try {
       const shellHtml = renderToStaticMarkup(<AppShell />);
-      expect(shellHtml).toContain("data-ask-agent-sidebar");
-      expect(shellHtml).toContain("Ask Helm");
+      expect(shellHtml).toContain('data-top-places-bar="true"');
+      expect(shellHtml).toContain('data-place-tile="app:app_slack"');
     } finally {
-      useSidebarPrefs.setState({ collapsed: true });
+      useSidebarPrefs.setState({ collapsed: false });
     }
 
     const navHtml = renderToStaticMarkup(<PrimaryNav boardWaiting={false} />);
@@ -209,13 +210,13 @@ describe("Sidebar vertical sub-tabs, context menu, and unread badges", () => {
   });
 });
 
-describe("Shortcuts: hierarchical ⌘1…⌘9 with custom sidebar order", () => {
-  test("⌘1…⌘9 follow Web Apps first by default, then Browser/Board/Automations, then Chat, and respect custom drag order", () => {
+describe("Shortcuts: fixed ⌘1…⌘9 Top Places slots", () => {
+  test("⌘1…⌘9 follow fixed Top Places slots (Web Apps, Board, Apps), and an empty slot opens All places", () => {
     renderState({
       mode: "live",
       sidebarOrder: [],
-      webApps: [adminApp, slackApp], // order 1, order 0 → default: Slack (⌘1), Admin (⌘2), Browser (⌘3), Board (⌘4), Automations (⌘5)
-      roles: [builder, orchestrator], // Chat (⌘6)
+      webApps: [adminApp, slackApp], // order 1, order 0 → default Places: Slack (⌘1), Admin (⌘2), Board (⌘3), Apps (⌘4)
+      roles: [builder, orchestrator],
       defaultRoleId: orchestrator.id,
       threads: [],
     });
@@ -226,22 +227,16 @@ describe("Shortcuts: hierarchical ⌘1…⌘9 with custom sidebar order", () => 
     expect(run("2")).toBe(true);
     expect(useHelmStore.getState()).toMatchObject({ section: "app", activeAppId: "app_admin" });
     expect(run("3")).toBe(true);
-    expect(useHelmStore.getState().section).toBe("browser");
-    expect(run("4")).toBe(true);
     expect(useHelmStore.getState().section).toBe("board");
-    expect(run("5")).toBe(true);
+    expect(run("4")).toBe(true);
     expect(useHelmStore.getState().section).toBe("apps");
-    expect(run("6")).toBe(true);
-    expect(useHelmStore.getState()).toMatchObject({ section: "agents" });
-    expect(run("7")).toBe(false);
-    expect(useHelmStore.getState()).toMatchObject({ section: "agents" });
-    expect(run("8")).toBe(false);
+    // Empty slot opens All places pre-targeted to slot 4 (⌘5).
+    expect(run("5")).toBe(true);
+    expect(useHelmStore.getState()).toMatchObject({ allPlacesOpen: true, allPlacesTargetSlot: 4 });
+    useHelmStore.getState().closeAllPlaces();
 
-    // Drag Board to position 2 (Slack → Board → Admin → Browser → Automations)
-    const keys = resolveSidebarItems([adminApp, slackApp], []).map((item) => item.key);
-    const reordered = reorderSidebarKeys(keys, "section:board", "app:app_admin");
-    expect(reordered).toEqual(["app:app_slack", "section:board", "app:app_admin", "section:browser", "section:apps"]);
-    renderState({ sidebarOrder: reordered });
+    // Explicit swap of slot 2 (Board) and slot 1 (Admin): Admin moves to ⌘3, Board moves to ⌘2.
+    useHelmStore.getState().swapPlaces(2, 1);
     expect(run("2")).toBe(true);
     expect(useHelmStore.getState().section).toBe("board");
     expect(run("3")).toBe(true);

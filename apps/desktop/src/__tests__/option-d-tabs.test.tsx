@@ -246,15 +246,13 @@ describe("Symmetric MRU Left Sidebar & Docked HorizontalTabBar", () => {
     expect(agentsHtml.match(/data-sidebar-chat="/g)).toHaveLength(4);
   });
 
-  test("Browser renders docked HorizontalTabBar with all 15 scrollable tabs and no Dock button; single-tab Web App stays flat, multi-tab shows docked strip", () => {
+  test("Browser renders flat chrome in main window (tabs live in left sidebar); multi-tab Web App shows docked strip while single-tab stays flat", () => {
     const fifteen = Array.from({ length: 15 }, (_, i) => makeTab({ tabId: i + 1 }));
     renderState({ mode: "live", section: "browser", browserTabs: fifteen, activeBrowserTabId: 7 });
     const browserHtml = renderToStaticMarkup(<BrowserView />);
-    expect(browserHtml).toContain('data-horizontal-tab-bar="section:browser"');
-    expect(browserHtml).toContain('data-docked="true"');
-    expect(browserHtml).toContain("overflow-x-auto");
-    expect(browserHtml).not.toContain("data-dock-button");
-    expect(browserHtml.match(/data-horizontal-tab="/g)).toHaveLength(15);
+    expect(browserHtml).not.toContain("data-horizontal-tab-bar");
+    expect(browserHtml).toContain('data-browser-chrome="true"');
+    expect(browserHtml).toContain('data-toolbar-ask-helm="true"');
 
     // Docked HorizontalTabBar component directly omits Dock button & popoutTitlebarPad.
     const dockedBar = renderToStaticMarkup(<HorizontalTabBar target={{ kind: "section", section: "browser", key: "section:browser" }} docked />);
@@ -409,6 +407,7 @@ describe("ChatTabBar, AllChatsPopover & Dedicated Resizable Session Drawer", () 
       threadId: main.id,
       openChatTabs: [main.id],
       chatDraft: false,
+      chatListNonce: 0,
       runs: [],
       t3Watches: [],
       secretRequests: [secretReq],
@@ -445,13 +444,12 @@ describe("ChatTabBar, AllChatsPopover & Dedicated Resizable Session Drawer", () 
     });
     expect(container.querySelector("[data-all-chats-popover]")).toBeTruthy();
 
-    // Clicking a chat row opens it as a tab in ChatTabBar and closes the popover
+    // Clicking a chat row opens it and closes the popover
     const rowBtn = container.querySelector<HTMLButtonElement>(`[data-chat-row="${b.id}"] button`)!;
     await click(rowBtn);
     expect(container.querySelector("[data-all-chats-popover]")).toBeNull();
     expect(useHelmStore.getState().threadId).toBe(b.id);
     expect(useHelmStore.getState().openChatTabs).toContain(b.id);
-    expect(container.querySelector(`[data-chat-tab="${b.id}"]`)).toBeTruthy();
 
     // Escape while selecting exits selection mode without closing the popover
     await click(trigger);
@@ -530,16 +528,16 @@ describe("AppShell Resizable Sidebar & ⌘T / ⌘W Parity", () => {
     try {
       const html = renderToStaticMarkup(<AppShell />);
       expect(html).toContain('data-app-sidebar="true"');
-      expect(html).toContain('style="width:228px"');
+      expect(html).toContain('style="width:240px"');
       expect(html).toContain('aria-label="Resize sidebar"');
       expect(html).toContain('data-resize-handle="vertical"');
       expect(html).not.toContain("grid-cols-[228px_minmax(0,1fr)]");
     } finally {
-      useSidebarPrefs.setState({ collapsed: true });
+      useSidebarPrefs.setState({ collapsed: false });
     }
   });
 
-  test("⌘T opens a new chat tab and ⌘W closes the active chat tab or draft in Chat", () => {
+  test("⌘N opens a new standalone chat and ⌘W closes the active chat tab or draft in Chat", () => {
     const main = makeThread("Main", { kind: "role_main" });
     const side = makeThread("Feature planning");
     renderState({
@@ -554,8 +552,8 @@ describe("AppShell Resizable Sidebar & ⌘T / ⌘W Parity", () => {
       overlayModalCount: 0,
     });
 
-    // ⌘T opens a blank draft tab
-    expect(handleBrowserShortcut("t", useHelmStore.getState())).toBe(true);
+    // ⌘N opens a blank draft chat everywhere
+    expect(handleBrowserShortcut("n", useHelmStore.getState())).toBe(true);
     expect(useHelmStore.getState().chatDraft).toBe(true);
     expect(useHelmStore.getState().openChatTabs).toEqual([main.id, side.id]);
 

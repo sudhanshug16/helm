@@ -837,7 +837,8 @@ describe("Studio rendering", () => {
     const open = await fake.api.get(doc.id);
     const html = renderToStaticMarkup(<StudioWorkspace api={fake.api} initial={{ apps: [], open, now: NOW, editor: { now: NOW } }} />);
     expect(html).toContain('aria-label="Back to Apps library"');
-    expect(html).toMatch(/<header data-drag-region="true" class="[^"]*pr-\[calc\(1\.25rem\+var\(--wc-pad,0px\)\)\][^"]*pl-3\b/);
+    expect(html).toMatch(/<header data-drag-region="true" class="[^"]*h-\[44px\][^"]*px-3\b/);
+    expect(html).toContain('data-studio-ask-helm="true"');
     expect(html).toContain('role="group" aria-label="Mode"');
     expect(html).toContain(">Sample data<");
     expect(html).toContain('data-studio-mode="edit"');

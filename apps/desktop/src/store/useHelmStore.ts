@@ -49,9 +49,17 @@ import {
 } from "../lib/nav-shortcuts";
 import { desktopPlatform } from "../lib/desktop-bridge";
 import {
-  EMPTY_NAV_HISTORY, locationOf, navLocationLabel, peekNavHistory, recordNavLocation, replaceCurrentLocation, stepNavHistory,
+  EMPTY_NAV_HISTORY, locationOf, navLocationLabel, peekNavHistory, recordNavLocation, replaceCurrentLocation, resolveNavLocation, sameLocation, stepNavHistory,
   type NavDirection, type NavHistory, type NavLocation, type NavWorld,
 } from "../lib/nav-history";
+import {
+  formatUnpinNotice, pinPlaceToSlot, readPinnedPlaces, resolvePlaceSlots, swapPlaceSlots, unpinPlace as unpinPlaceState, writePinnedPlaces,
+  type PlaceKey, type PinnedPlacesState,
+} from "../lib/places";
+import {
+  attachThreadToTargetRecord, detachThreadRecord, findAttachedRecordForThread, handleAttachedTabClosed, readAttachedChats, selectAttachedThreadRecord,
+  setAttachedPaneOpenRecord, writeAttachedChats, type AttachedChatsMap, type AttachedTargetKey, type AttachThreadInput,
+} from "../lib/attached-chats";
 
 /** The pop-out this shell window was opened for (`?popout=<key>`); undefined in the main window, a browser and tests. */
 const initialPopoutTarget = (): PopoutTarget | undefined =>
@@ -192,6 +200,11 @@ export const toolDetailsKey = (messageId: ThreadMessage["id"], call: Pick<ToolCa
 
 export function upsert<T extends { id: string }>(items: T[], item: T): T[] {
   return items.some(({ id }) => id === item.id) ? items.map((old) => old.id === item.id ? item : old) : [item, ...items];
+}
+
+export interface NoticeAction {
+  label: string;
+  onClick: () => void;
 }
 
 export type HelmState = HelmStore;
@@ -411,6 +424,8 @@ interface HelmStore extends Snapshot {
   clientUpdateProgress?: ClientUpdateProgress;
   clientUpdateError?: string;
   notices: string[];
+  /** Optional inline action button paired by index with `notices` (e.g. Undo on unpin, Keep chat open on tab close). */
+  noticeActions: (NoticeAction | undefined)[];
   breadcrumbs: Record<string, Breadcrumb[]>;
   messages: Record<string, ThreadMessage[]>;
   /**
@@ -462,14 +477,14 @@ interface HelmStore extends Snapshot {
   upsertSkill(input: SkillUpsertInput): Promise<Skill>;
   archiveSkill(id: SkillId, archived?: boolean): Promise<Skill>;
   openTask(id?: TaskId): void;
-  openThread(id: ThreadId, messageId?: ThreadMessage["id"]): void;
+  openThread(id: ThreadId, messageId?: ThreadMessage["id"], opts?: { forceStandalone?: boolean }): void;
   /** Open Settings, optionally on a sub-page (keeps the last sub-page otherwise). */
   openSettings(tab?: SettingsTab): void;
   /** Settings → Pods & Mesh. */
   openPods(): void;
   /** Settings → Updates. */
   openUpdates(): void;
-  notify(text: string): void;
+  notify(text: string, action?: NoticeAction): void;
   dismissNotice(): void;
   loadTask(id: TaskId): Promise<void>;
   /** Load a chat's newest messages and the runs they show. */
@@ -518,6 +533,45 @@ interface HelmStore extends Snapshot {
   /** ⌘ (macOS) / Ctrl (elsewhere) is held right now, in the shell or a focused native tab. In-memory only, never persisted. */
   navModHeld: boolean;
   setNavModHeld(held: boolean): void;
+  /** Sidebar direct-jump modifier (`⌃` Control on macOS, `Alt` elsewhere) is held right now. In-memory only. */
+  ctrlModHeld: boolean;
+  setCtrlModHeld(held: boolean): void;
+  /** Fixed 9-slot Top Places bar configuration (`⌘1–9`), persisted in localStorage. */
+  pinnedPlaces: PinnedPlacesState;
+  pinPlace(key: PlaceKey, preferredSlot?: number): number | null;
+  unpinPlace(key: PlaceKey, label?: string): void;
+  swapPlaces(fromSlot: number, toSlot: number): void;
+  /** Permanent `All places ▾` popover state on the top bar. */
+  allPlacesOpen: boolean;
+  allPlacesTargetSlot?: number;
+  openAllPlaces(targetSlot?: number): void;
+  closeAllPlaces(): void;
+  toggleAllPlaces(): void;
+  /** Floating `Tabs & chats` drawer state when the persistent sidebar is hidden. */
+  sidebarDrawerOpen: boolean;
+  setSidebarDrawerOpen(open: boolean): void;
+  toggleSidebarDrawer(): void;
+  /** True when the persistent sidebar was temporarily auto-hidden on a narrow viewport to make room for Ask Helm. */
+  sidebarAutoHiddenForAsk: boolean;
+  setSidebarAutoHiddenForAsk(hidden: boolean): void;
+  /** Searchable Chat History overlay (`Chat history` in sidebar footer). */
+  chatHistoryOpen: boolean;
+  setChatHistoryOpen(open: boolean): void;
+  toggleChatHistory(): void;
+  /** Target key currently showing an empty Ask Helm side pane before its first message creates a thread. */
+  askDraftTargetKey?: AttachedTargetKey;
+  openAskPaneForTarget(targetKey: AttachedTargetKey): void;
+  closeAskPaneForTarget(targetKey: AttachedTargetKey): void;
+  /** Chats attached to open Browser tabs, Web Apps, or Studio Apps (rendered in the right-hand Ask Helm side pane). */
+  attachedChats: AttachedChatsMap;
+  attachThreadToTarget(input: AttachThreadInput): void;
+  detachAttachedThread(threadId: ThreadId, opts?: { openStandalone?: boolean }): void;
+  setAttachedPaneOpen(targetKey: AttachedTargetKey, open: boolean): void;
+  toggleAttachedPane(targetKey: AttachedTargetKey): void;
+  selectAttachedThread(targetKey: AttachedTargetKey, threadId: ThreadId): void;
+  /** Most-recently-visited locations across Places, Tabs & Chats (newest first) for global `Ctrl+Tab` and empty `⌘P`. */
+  recentLocations: NavLocation[];
+  cycleRecentLocation(delta?: 1 | -1): boolean;
   /** Temporary overlay sidebar expansion while collapsed (e.g. after ⌘⌘). In-memory only. */
   sidebarPeekOpen: boolean;
   /** Keyboard focus is currently inside the sidebar (⌘⌘ navigation mode). In-memory only. */
@@ -911,7 +965,7 @@ export function applyEvent(state: HelmStore, event: HelmStreamEvent): Partial<He
       const answered = handoffAnswered(state, event.message);
       const notice = answered && handoffNotice(state, answered);
       return {
-        ...(notice && { notices: [...state.notices.slice(-2), notice] }),
+        ...(notice && { notices: [...state.notices.slice(-2), notice], noticeActions: [...(state.noticeActions ?? []).slice(-2), undefined] }),
         streaming: withoutPersistedTools(streaming, event.message),
         messages: withCachedMessages(state.messages, threadId, upsert(state.messages[threadId] ?? [], event.message), state.threadId),
       };
@@ -960,7 +1014,7 @@ export function applyEvent(state: HelmStore, event: HelmStreamEvent): Partial<He
       return {
         runs: upsert(state.runs, run),
         streaming: Object.fromEntries(Object.entries(state.streaming).filter(([, item]) => item.runId !== run.id)),
-        ...(notice && { notices: [...state.notices.slice(-2), notice] }),
+        ...(notice && { notices: [...state.notices.slice(-2), notice], noticeActions: [...(state.noticeActions ?? []).slice(-2), undefined] }),
       };
     }
     // Retired click-to-approve chrome: older pods may still emit these; nothing renders them.
@@ -1305,7 +1359,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     localPod: null, startingLocalPod: false, localPodAutoStart: readLocalPodAutoStart(), localPodRuntime: desktopLocalPod,
     origin: readDaemonUrl(), mode: "idle", probing: false, hasToken: false, session: 0, streamOnline: false, notLoaded: [], section: "board",
     popoutTarget, ...popoutView(popoutTarget),
-    breadcrumbs: {}, messages: {}, messageCursors: {}, runCursors: {}, toolDetails: {}, streaming: {}, history: { shipped: undefined, archived: undefined }, counts: {}, notices: [], settingsTab: "general", appsMode: "apps",
+    breadcrumbs: {}, messages: {}, messageCursors: {}, runCursors: {}, toolDetails: {}, streaming: {}, history: { shipped: undefined, archived: undefined }, counts: {}, notices: [], noticeActions: [], settingsTab: "general", appsMode: "apps",
     chatListFilter: "active", chatListNonce: 0, chatDraft: false,
     openChatTabs: readOpenChatTabs(), browserTabLastUsed: {},
     overlayModalCount: 0, nativeBrowser: undefined,
@@ -1334,6 +1388,125 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     navScope: "item",
     navScopeLockPending: false,
     navModHeld: false,
+    ctrlModHeld: false,
+    setCtrlModHeld: (held) => {
+      if (get().ctrlModHeld !== held) set({ ctrlModHeld: held });
+    },
+    pinnedPlaces: readPinnedPlaces(),
+    pinPlace: (key, preferredSlot) => {
+      const state = get();
+      const resolved = resolvePlaceSlots(state.pinnedPlaces, state.webApps, state.projects, state.sidebarOrder);
+      const { next, slot } = pinPlaceToSlot(state.pinnedPlaces, resolved, key, preferredSlot);
+      writePinnedPlaces(next);
+      set({ pinnedPlaces: next });
+      return slot;
+    },
+    unpinPlace: (key, label) => {
+      const state = get();
+      const resolved = resolvePlaceSlots(state.pinnedPlaces, state.webApps, state.projects, state.sidebarOrder);
+      const { next, freedSlot, preservedRightSlots } = unpinPlaceState(state.pinnedPlaces, resolved, key);
+      if (freedSlot === null) return;
+      writePinnedPlaces(next);
+      set({ pinnedPlaces: next });
+      const mac = desktopPlatform() === "mac" || (desktopPlatform() === "web" && typeof navigator !== "undefined" && /mac/i.test(navigator.platform));
+      const text = formatUnpinNotice(label ?? "Place", preservedRightSlots, mac ? "⌘" : "Ctrl");
+      get().notify(text, {
+        label: "Undo",
+        onClick: () => {
+          get().pinPlace(key, freedSlot);
+          get().dismissNotice();
+        },
+      });
+    },
+    swapPlaces: (fromSlot, toSlot) => {
+      const state = get();
+      const resolved = resolvePlaceSlots(state.pinnedPlaces, state.webApps, state.projects, state.sidebarOrder);
+      const next = swapPlaceSlots(state.pinnedPlaces, resolved, fromSlot, toSlot);
+      writePinnedPlaces(next);
+      set({ pinnedPlaces: next });
+    },
+    allPlacesOpen: false,
+    allPlacesTargetSlot: undefined,
+    openAllPlaces: (targetSlot) => set({ allPlacesOpen: true, allPlacesTargetSlot: targetSlot, sidebarDrawerOpen: false, chatHistoryOpen: false }),
+    closeAllPlaces: () => set({ allPlacesOpen: false, allPlacesTargetSlot: undefined }),
+    toggleAllPlaces: () => set((state) => state.allPlacesOpen
+      ? { allPlacesOpen: false, allPlacesTargetSlot: undefined }
+      : { allPlacesOpen: true, allPlacesTargetSlot: undefined, sidebarDrawerOpen: false, chatHistoryOpen: false }),
+    sidebarDrawerOpen: false,
+    setSidebarDrawerOpen: (open) => set(open ? { sidebarDrawerOpen: true, allPlacesOpen: false, allPlacesTargetSlot: undefined } : { sidebarDrawerOpen: false }),
+    toggleSidebarDrawer: () => set((state) => state.sidebarDrawerOpen
+      ? { sidebarDrawerOpen: false }
+      : { sidebarDrawerOpen: true, allPlacesOpen: false, allPlacesTargetSlot: undefined }),
+    sidebarAutoHiddenForAsk: false,
+    setSidebarAutoHiddenForAsk: (hidden) => {
+      if (get().sidebarAutoHiddenForAsk !== hidden) set({ sidebarAutoHiddenForAsk: hidden });
+    },
+    chatHistoryOpen: false,
+    setChatHistoryOpen: (open) => set(open ? { chatHistoryOpen: true, allPlacesOpen: false, allPlacesTargetSlot: undefined, sidebarDrawerOpen: false } : { chatHistoryOpen: false }),
+    toggleChatHistory: () => set((state) => state.chatHistoryOpen
+      ? { chatHistoryOpen: false }
+      : { chatHistoryOpen: true, allPlacesOpen: false, allPlacesTargetSlot: undefined, sidebarDrawerOpen: false }),
+    askDraftTargetKey: undefined,
+    openAskPaneForTarget: (targetKey) => {
+      const state = get();
+      if (state.attachedChats[targetKey]) {
+        state.setAttachedPaneOpen(targetKey, true);
+        set({ askDraftTargetKey: undefined });
+      } else {
+        set({ askDraftTargetKey: targetKey });
+      }
+    },
+    closeAskPaneForTarget: (targetKey) => {
+      const state = get();
+      if (state.attachedChats[targetKey]) state.setAttachedPaneOpen(targetKey, false);
+      if (state.askDraftTargetKey === targetKey) set({ askDraftTargetKey: undefined });
+    },
+    attachedChats: readAttachedChats(),
+    attachThreadToTarget: (input) => set((state) => {
+      const attachedChats = attachThreadToTargetRecord(state.attachedChats, input);
+      writeAttachedChats(attachedChats);
+      return { attachedChats };
+    }),
+    detachAttachedThread: (threadId, opts) => {
+      const state = get();
+      const { next, detached } = detachThreadRecord(state.attachedChats, threadId);
+      if (detached) {
+        writeAttachedChats(next);
+        set({ attachedChats: next });
+      }
+      if (opts?.openStandalone !== false) {
+        get().openThread(threadId, undefined, { forceStandalone: true });
+      }
+    },
+    setAttachedPaneOpen: (targetKey, open) => set((state) => {
+      const attachedChats = setAttachedPaneOpenRecord(state.attachedChats, targetKey, open);
+      if (attachedChats === state.attachedChats) return {};
+      writeAttachedChats(attachedChats);
+      return { attachedChats };
+    }),
+    toggleAttachedPane: (targetKey) => set((state) => {
+      const rec = state.attachedChats[targetKey];
+      if (!rec) return {};
+      const attachedChats = setAttachedPaneOpenRecord(state.attachedChats, targetKey, !rec.paneOpen);
+      writeAttachedChats(attachedChats);
+      return { attachedChats };
+    }),
+    selectAttachedThread: (targetKey, threadId) => set((state) => {
+      const attachedChats = selectAttachedThreadRecord(state.attachedChats, targetKey, threadId);
+      writeAttachedChats(attachedChats);
+      return { attachedChats };
+    }),
+    recentLocations: [],
+    cycleRecentLocation: (delta = 1) => {
+      const state = get();
+      const world = navWorld(state);
+      const current = locationOf(state);
+      const valid = state.recentLocations.filter((loc) => !sameLocation(loc, current) && !!resolveNavLocation(loc, world));
+      if (!valid.length) return false;
+      const target = delta >= 0 ? valid[0]! : valid.at(-1)!;
+      state.openNavLocation(target);
+      return true;
+    },
     sidebarPeekOpen: false,
     sidebarFocused: false,
     sidebarOverlayCovering: false,
@@ -1883,6 +2056,32 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
         }
         return next;
       });
+      // Clean up any chats attached to this closed browser tab: live/waiting threads promote into Chats,
+      // while idle threads stay safely stored in Chat history with a one-click "Keep chat open" toast.
+      if (closed && !closed.appId) {
+        const afterClose = handleAttachedTabClosed(before.attachedChats, tabId, before.runs, before.secretRequests);
+        if (afterClose.next !== before.attachedChats) {
+          writeAttachedChats(afterClose.next);
+          set((state) => {
+            let openChatTabs = state.openChatTabs;
+            for (const id of afterClose.promotedThreadIds) openChatTabs = addOpenChatTab(openChatTabs, id);
+            if (openChatTabs !== state.openChatTabs) writeOpenChatTabs(openChatTabs);
+            return { attachedChats: afterClose.next, openChatTabs };
+          });
+          if (afterClose.promotedThreadIds.length > 0) {
+            get().notify("Agent still running — moved chat to Chats");
+          } else if (afterClose.savedThreadIds.length > 0) {
+            const savedId = afterClose.savedThreadIds.at(-1)!;
+            get().notify("Chat saved in Chat history", {
+              label: "Keep chat open",
+              onClick: () => {
+                get().openThread(savedId, undefined, { forceStandalone: true });
+                get().dismissNotice();
+              },
+            });
+          }
+        }
+      }
       const optimistic = get();
       try {
         const native = before.nativeBrowser;
@@ -1994,17 +2193,41 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       return project;
     },
     openTask: (taskId) => set(taskId ? { taskId, section: "board", sidebarFocused: false, sidebarPeekOpen: false } : { taskId }),
-    openThread: (threadId, messageId) => set((state) => {
-      const thread = state.threads.find((item) => item.id === threadId);
-      const usable = !thread?.handoff && thread?.kind !== "system_internal";
-      const openChatTabs = usable
-        ? (state.openChatTabs.length === 0 && !state.chatDraft
-          ? resolveOpenChatTabs([], state.threads, threadId, false)
-          : state.openChatTabs.includes(threadId) ? state.openChatTabs : addOpenChatTab(state.openChatTabs, threadId))
-        : state.openChatTabs;
-      if (openChatTabs !== state.openChatTabs) writeOpenChatTabs(openChatTabs);
-      return { section: "agents", threadId, messageId, chatDraft: false, openChatTabs, sidebarFocused: false, sidebarPeekOpen: false, ...settleNavScope("item") };
-    }),
+    openThread: (threadId, messageId, opts) => {
+      const state = get();
+      if (!opts?.forceStandalone) {
+        const attached = findAttachedRecordForThread(state.attachedChats, threadId);
+        if (attached) {
+          if (attached.kind === "tab" && attached.tabId !== undefined && state.browserTabs.some((t) => t.tabId === attached.tabId)) {
+            state.selectAttachedThread(attached.targetKey, threadId);
+            state.openBrowser(attached.tabId);
+            void state.updateBrowserTab({ tabId: attached.tabId, active: true }).catch(() => {});
+            return;
+          }
+          if (attached.kind === "app" && attached.appId && state.webApps.some((a) => a.id === attached.appId)) {
+            state.selectAttachedThread(attached.targetKey, threadId);
+            state.openWebApp(attached.appId, attached.tabId);
+            return;
+          }
+          if (attached.kind === "studio" && attached.studioAppId) {
+            state.selectAttachedThread(attached.targetKey, threadId);
+            state.openStudioApp(attached.studioAppId);
+            return;
+          }
+        }
+      }
+      set((current) => {
+        const thread = current.threads.find((item) => item.id === threadId);
+        const usable = !thread?.handoff && thread?.kind !== "system_internal";
+        const openChatTabs = usable
+          ? (current.openChatTabs.length === 0 && !current.chatDraft
+            ? resolveOpenChatTabs([], current.threads, threadId, false)
+            : current.openChatTabs.includes(threadId) ? current.openChatTabs : addOpenChatTab(current.openChatTabs, threadId))
+          : current.openChatTabs;
+        if (openChatTabs !== current.openChatTabs) writeOpenChatTabs(openChatTabs);
+        return { section: "agents", threadId, messageId, chatDraft: false, openChatTabs, sidebarFocused: false, sidebarPeekOpen: false, ...settleNavScope("item") };
+      });
+    },
     setChatListFilter: (chatListFilter) => set({ chatListFilter }),
     openChatList: (filter) => {
       const state = get();
@@ -2123,8 +2346,14 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     openSettings: (tab) => set((state) => ({ section: "settings", settingsTab: tab ?? state.settingsTab, sidebarFocused: false, sidebarPeekOpen: false, ...settleNavScope("global") })),
     openPods: () => set({ section: "settings", settingsTab: "pods", sidebarFocused: false, sidebarPeekOpen: false, ...settleNavScope("global") }),
     openUpdates: () => set({ section: "settings", settingsTab: "updates", sidebarFocused: false, sidebarPeekOpen: false, ...settleNavScope("global") }),
-    notify: (text) => set((state) => ({ notices: [...state.notices.slice(-2), text] })),
-    dismissNotice: () => set((state) => ({ notices: state.notices.slice(1) })),
+    notify: (text, action) => set((state) => ({
+      notices: [...state.notices.slice(-2), text],
+      noticeActions: [...state.noticeActions.slice(-2), action],
+    })),
+    dismissNotice: () => set((state) => ({
+      notices: state.notices.slice(1),
+      noticeActions: state.noticeActions.slice(1),
+    })),
     stop: () => {
       epoch++;
       clearTimeout(probeTimer);
@@ -2745,9 +2974,20 @@ const NAV_TRACKED_KEYS = [
 
 /** Record one navigation (no-op while Back / Forward is restoring a location). */
 export function recordNavigation(state: HelmState = useHelmStore.getState()): void {
-  if (restoringNav) return;
-  const next = recordNavLocation(state.navHistory, locationOf(state));
-  if (next !== state.navHistory) useHelmStore.setState({ navHistory: next });
+  const loc = locationOf(state);
+  const prevRecent = state.recentLocations;
+  const alreadyTop = prevRecent[0] && sameLocation(prevRecent[0], loc);
+  const recentLocations = alreadyTop
+    ? prevRecent
+    : [loc, ...prevRecent.filter((item) => !sameLocation(item, loc))].slice(0, 20);
+  if (restoringNav) {
+    if (!alreadyTop) useHelmStore.setState({ recentLocations });
+    return;
+  }
+  const next = recordNavLocation(state.navHistory, loc);
+  if (next !== state.navHistory || !alreadyTop) {
+    useHelmStore.setState({ ...(next !== state.navHistory && { navHistory: next }), recentLocations });
+  }
 }
 
 /** Follow navigation anywhere in Helm into `navHistory` (call once from the shell). Returns a stop function. */

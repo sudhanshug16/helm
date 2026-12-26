@@ -3,7 +3,6 @@ import { useShallow } from "zustand/react/shallow";
 import { NavShortcutRecorder } from "../components/ShortcutRecorder";
 import { WebAppIcon } from "../components/WebAppIcon";
 import { desktopPlatform } from "../lib/desktop-bridge";
-import { stepUpLabel } from "../lib/nav-scope";
 import {
   formatNavShortcut,
   navShortcutKeyForApp,
@@ -210,17 +209,20 @@ export function ShortcutsSettings() {
         </SettingsGroup>
       )}
 
-      <SettingsGroup title="Tab & scope navigation" description="Built-in keyboard controls across Chat, Browser, and multi-tab Web Apps.">
+      <SettingsGroup title="Navigation shortcuts" description="Built-in keyboard controls across Top Places, Tabs, Chats, and Ask Helm.">
         <div className="card divide-y divide-line text-xs">
           {[
-            { label: "Switch open tabs (or top-level sidebar when sidebar is focused)", keys: `${modKey}1 – ${modKey}9` },
-            { label: "Expand & focus sidebar / toggle tab scope", keys: stepUpLabel(modKey) },
-            { label: "Toggle sidebar open / collapsed", keys: `${modKey}\\` },
-            { label: "Step out to top-level sidebar", keys: `${modKey}Esc` },
-            { label: "New chat tab / browser tab / site tab", keys: `${modKey}T` },
-            { label: "Close active tab", keys: `${modKey}W` },
-            { label: "Cycle tabs forward / backward", keys: "Ctrl+Tab / Ctrl+Shift+Tab" },
-            { label: "Command Palette", keys: `${modKey}P` },
+            { label: "Jump to pinned Top Place (slots 1–9)", keys: `${modKey}1 – ${modKey}9` },
+            { label: "Jump to sidebar Tabs & Chats (hold modifier to preview badges)", keys: isMac ? "⌃1 – ⌃9" : "Alt+1 – Alt+9" },
+            { label: "Step up / down through Tabs & Chats", keys: isMac ? "⌥⌘↑ / ⌥⌘↓" : "Ctrl+Alt+↑ / ↓" },
+            { label: "Switch between recent Places, Tabs & Chats", keys: "Ctrl+Tab / Ctrl+Shift+Tab" },
+            { label: "Jump to next waiting item", keys: isMac ? "⇧⌘U" : "Ctrl+Shift+U" },
+            { label: "Toggle sidebar open / hidden", keys: `${modKey}\\` },
+            { label: "Ask Helm about current page / screen", keys: `${modKey}J` },
+            { label: "New standalone chat", keys: `${modKey}N` },
+            { label: "New browser tab", keys: `${modKey}T` },
+            { label: "Close active tab or chat", keys: `${modKey}W` },
+            { label: "Command Palette (search everything)", keys: `${modKey}P` },
             { label: "Previous / Next view", keys: `${modKey}[ / ${modKey}]` },
           ].map((item) => (
             <div key={item.label} className="flex items-center justify-between gap-4 px-4 py-2.5">

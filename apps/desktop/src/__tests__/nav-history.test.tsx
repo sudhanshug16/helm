@@ -644,24 +644,18 @@ describe("mouse Back / Forward buttons, app-command and swipe", () => {
 /* ------------------------------------------------------------------------ */
 
 describe("sidebar header", () => {
-  test("Back / Forward buttons sit before the Live / Syncing pill", () => {
+  test("top places bar includes drag region, All places, Search and Live status indicator", () => {
     renderState({ mode: "live", streamOnline: true });
     useSidebarPrefs.setState({ collapsed: false });
     try {
       const html = renderToStaticMarkup(<AppShell />);
-      const header = html.slice(0, html.indexOf("Search"));
-      expect(header).toContain("data-drag-region");
-      const back = header.indexOf("data-nav-back");
-      const forward = header.indexOf("data-nav-forward");
-      const pill = header.indexOf(">Live<");
-      expect(back).toBeGreaterThan(0);
-      expect(forward).toBeGreaterThan(back);
-      expect(pill).toBeGreaterThan(forward);
-      // Nothing to go back / forward to on a fresh start.
-      expect(header).toMatch(/data-nav-back="true" disabled=""/);
-      expect(header).toMatch(/data-nav-forward="true" disabled=""/);
+      expect(html).toContain("data-top-places-bar");
+      expect(html).toContain("data-drag-region");
+      expect(html).toContain("data-all-places-trigger");
+      expect(html).toContain("data-top-search-trigger");
+      expect(html).toContain("data-top-live-indicator");
     } finally {
-      useSidebarPrefs.setState({ collapsed: true });
+      useSidebarPrefs.setState({ collapsed: false });
     }
   });
 

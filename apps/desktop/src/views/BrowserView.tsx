@@ -1,20 +1,23 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode, type RefObject } from "react";
 import {
   ArrowLeft, ArrowRight, Bot, Clock, Download, ExternalLink, Globe, Hand, House, Lock, PanelLeftClose, PictureInPicture2, Pin, PinOff, Play, Plus, Puzzle, RotateCw,
-  Search, ShieldAlert, SquareTerminal, Star, X,
+  Search, ShieldAlert, Sparkles, SquareTerminal, Star, X,
 } from "lucide-react";
 import type { PodBrowserTab, WebApp } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
+import { AttachedAskPane } from "../components/AttachedAskPane";
 import { BrowserCanvas } from "../components/BrowserCanvas";
 import {
   BookmarksBar, BookmarkStarButton, BrowserSidePanel, ExtensionActionButtons, FindBar, TargetUrlBar,
 } from "../components/BrowserChrome";
+import { SidebarDrawerTrigger } from "../components/WorkSidebar";
 import { WebAppIcon } from "../components/WebAppIcon";
 import { MeshTabsPopover } from "../components/MeshTabsPopover";
 import { HorizontalTabBar, popoutTabs, popoutTitlebarPad, showsHorizontalTabBar, type TabBarApp } from "../components/HorizontalTabBar";
 import { PoppedOutPlaceholder } from "../components/PoppedOutPlaceholder";
 import { cx, EmptyState, openExternal, Spinner, useAction } from "../components/ui";
 import { nativeViewportHidden, useElementRect, useNativeOverlay, useNativeOverlaySupport } from "../components/NativeOverlay";
+import { attachedKeyForApp, attachedKeyForTab } from "../lib/attached-chats";
 import { currentTab, urlHost, webAppNeedsTab } from "../lib/browser";
 import { useIsDeveloperMode } from "../lib/dev-mode";
 import { effectiveNavScope } from "../lib/nav-scope";
@@ -263,8 +266,8 @@ export function useRefocusTabOnClose(open: boolean, tabId: number | undefined): 
  * preview) — none of them in-flow, so the viewport never moves or resizes
  * when they appear — plus the docked BrowserSidePanel beside it.
  */
-function Stage({ tab, empty, onOpenUrl }: {
-  tab?: PodBrowserTab; empty: ReactNode; onOpenUrl?: (url: string, background?: boolean) => void;
+function Stage({ tab, empty, onOpenUrl, askPane }: {
+  tab?: PodBrowserTab; empty: ReactNode; onOpenUrl?: (url: string, background?: boolean) => void; askPane?: ReactNode;
 }) {
   const { findOpen, native } = useHelmStore(useShallow((state) => ({
     findOpen: state.browserFindOpen, native: !!state.nativeBrowser,
@@ -284,6 +287,7 @@ function Stage({ tab, empty, onOpenUrl }: {
       {view ?? empty}
     </div>
     {onOpenUrl && <BrowserSidePanel onOpenUrl={onOpenUrl} />}
+    {askPane}
   </div>;
 }
 
@@ -518,14 +522,35 @@ const scopeEdge = "shadow-[inset_0_1px_0_color-mix(in_srgb,var(--c-fg)_22%,trans
 
 const BROWSER_POPOUT: PopoutTarget = { kind: "section", section: "browser", key: "section:browser" };
 
+function AskHelmToolbarButton({ active, hasChat, onClick }: { active: boolean; hasChat: boolean; onClick: () => void }) {
+  return <button
+    type="button"
+    data-no-drag
+    data-toolbar-ask-helm
+    aria-pressed={active}
+    title={active ? `Hide Ask Helm (${modKey}J)` : hasChat ? `Show attached Ask Helm chat (${modKey}J)` : `Ask Helm about this page (${modKey}J)`}
+    onClick={onClick}
+    className={cx(
+      "no-drag inline-flex h-[28px] shrink-0 items-center gap-1.5 rounded-[6px] border px-2 text-xs font-medium whitespace-nowrap transition-colors",
+      active
+        ? "border-[color-mix(in_srgb,var(--c-info)_42%,transparent)] bg-[color-mix(in_srgb,var(--c-info)_14%,transparent)] text-info"
+        : "border-line-2 bg-surface text-fg-2 hover:bg-hover hover:text-fg",
+    )}
+  >
+    <Sparkles size={12} className={active || hasChat ? "text-info" : "text-fg-3"} />
+    <span>Ask Helm</span>
+    <span className={cx("font-mono text-[10px] leading-none", active ? "text-info" : "text-fg-3")}>{modKey}J</span>
+  </button>;
+}
+
 /**
- * Top chrome row padding. In the main window (and as a pop-out's top-most bar) it clears the window controls: `--wc-pad`
- * on Windows / Linux, plus the macOS traffic lights in a pop-out (which has no sidebar beside it). Below a pop-out's
- * tab strip it is a sleek 44px row.
+ * Top chrome row padding. In a pop-out it clears the window controls (`--wc-pad` + macOS traffic lights);
+ * in the main window it sits cleanly below the 48px Top Places bar as a crisp 40px contextual toolbar.
  */
 function chromeRowClass(isPopout: boolean, belowTabBar: boolean): string {
+  if (!isPopout) return "h-[40px] px-3";
   if (belowTabBar) return "h-[44px] px-3";
-  return isPopout ? cx("h-[52px]", popoutTitlebarPad()) : "h-[52px] pr-[calc(0.75rem+var(--wc-pad,0px))] pl-3";
+  return cx("h-[52px]", popoutTitlebarPad());
 }
 
 function BrowserMode({ popoutTarget }: { popoutTarget?: PopoutTarget }) {
@@ -542,16 +567,20 @@ function BrowserMode({ popoutTarget }: { popoutTarget?: PopoutTarget }) {
     scope: effectiveNavScope(store),
     hasNative: canPopOut(store),
     elsewhere: !popoutTarget && shownElsewhere(store, BROWSER_POPOUT.key),
+    attachedChats: store.attachedChats,
+    askDraftTargetKey: store.askDraftTargetKey,
+    openAskPaneForTarget: store.openAskPaneForTarget,
+    closeAskPaneForTarget: store.closeAskPaneForTarget,
   })));
   const {
     tabs: allTabs, activeBrowserTabId, webApps, podName,
     openBrowser, openBrowserTab, updateBrowserTab, navigateBrowserTab, notify, scope, hasNative, elsewhere,
+    attachedChats, askDraftTargetKey, openAskPaneForTarget, closeAskPaneForTarget,
   } = state;
   const action = useAction();
   const isPopout = !!popoutTarget;
 
-  // Regular Browser tabs live in the horizontal tab bar at the top of Browser (and MRU top 4 in the sidebar).
-  const regularTabs = useMemo(() => allTabs.filter((tab) => !tab.appId), [allTabs]);
+  // Regular Browser tabs live in the left sidebar `Tabs` list in the main window (horizontal strip in pop-outs only).
   const active = currentTab({ section: "browser", browserTabs: allTabs, activeBrowserTabId });
   const pin = (tab: PodBrowserTab) => void action.run(() => updateBrowserTab({ tabId: tab.tabId, pinned: !tab.pinned }));
   const open = (url?: string, background = false) => openBrowserTab({ ...(url && { url }), activate: !background });
@@ -567,19 +596,36 @@ function BrowserMode({ popoutTarget }: { popoutTarget?: PopoutTarget }) {
   if (elsewhere) return <PoppedOutPlaceholder target={BROWSER_POPOUT} />;
 
   const popOut = !isPopout && hasNative && <PopOutButton popoutKey={BROWSER_POPOUT.key} />;
-  const hasDockedTabBar = !isPopout && regularTabs.length > 0;
-  const hasTabBar = isPopout || hasDockedTabBar;
+  const hasTabBar = isPopout;
+  const activeTargetKey = active ? attachedKeyForTab(active.tabId) : undefined;
+  const attachedRecord = activeTargetKey ? attachedChats[activeTargetKey] : undefined;
+  const askOpen = Boolean(activeTargetKey && (attachedRecord?.paneOpen || askDraftTargetKey === activeTargetKey));
+  const toggleAsk = () => {
+    if (!activeTargetKey) return;
+    if (askOpen) closeAskPaneForTarget(activeTargetKey);
+    else openAskPaneForTarget(activeTargetKey);
+  };
+  const askPane = !isPopout && active && activeTargetKey && askOpen ? (
+    <AttachedAskPane
+      targetKey={activeTargetKey}
+      kind="tab"
+      tabId={active.tabId}
+      sourceTitle={active.title?.trim() || urlHost(active.url) || "This page"}
+      sourceUrl={active.url}
+      onClose={() => closeAskPaneForTarget(activeTargetKey)}
+    />
+  ) : undefined;
+
   return <div className="flex min-h-0 flex-1 flex-col" data-nav-scope={scope}>
-    {/* Horizontal Chrome-style tab bar: always in a Browser pop-out, and docked in Browser whenever regular tabs exist. */}
-    {popoutTarget
-      ? <HorizontalTabBar target={popoutTarget} />
-      : hasDockedTabBar && <HorizontalTabBar target={BROWSER_POPOUT} docked />}
+    {popoutTarget && <HorizontalTabBar target={popoutTarget} />}
     {active
       ? <header data-drag-region data-browser-chrome
-        className={cx("relative flex shrink-0 items-center gap-1.5 border-b border-line", chromeRowClass(isPopout, hasTabBar),
+        className={cx("relative flex shrink-0 items-center gap-1.5 border-b border-line bg-rail", chromeRowClass(isPopout, hasTabBar),
           !isPopout && scope === "item" && scopeEdge)}>
+        {!isPopout && <SidebarDrawerTrigger />}
         <NavButtons tab={active} />
         <AddressBar key={active.tabId} tab={active} />
+        {!isPopout && <AskHelmToolbarButton active={askOpen} hasChat={!!attachedRecord} onClick={toggleAsk} />}
         <ExtensionActionButtons tab={active} />
         <BrowserPanelButtons />
         <MeshTabsPopover inPopout={isPopout} />
@@ -592,10 +638,9 @@ function BrowserMode({ popoutTarget }: { popoutTarget?: PopoutTarget }) {
 
         <LoadingStrip loading={active.loading} />
       </header>
-      // Start page: a minimal draggable header so the window still moves and the window controls keep their space
-      // (a pop-out's tab strip already is that header).
       : !isPopout && <header data-drag-region data-browser-chrome="empty"
-        className="flex h-[52px] shrink-0 items-center gap-2 border-b border-line pr-[calc(0.75rem+var(--wc-pad,0px))] pl-3">
+        className="flex h-[40px] shrink-0 items-center gap-2 border-b border-line bg-rail px-3">
+        <SidebarDrawerTrigger />
         <button type="button" data-no-drag className="no-drag btn btn-ghost h-7 px-2 text-xs" title={`New tab (${modKey}T)`} aria-label="New tab"
           disabled={action.busy} onClick={() => void action.run(async () => { const opened = await open(); openBrowser(opened.tabId); })}>
           <Plus size={12} /> New tab
@@ -605,7 +650,7 @@ function BrowserMode({ popoutTarget }: { popoutTarget?: PopoutTarget }) {
         {popOut}
       </header>}
     <BookmarksBar onOpen={openUrlFromChrome} />
-    <Stage tab={active} onOpenUrl={openUrlFromChrome} empty={<StartPage podName={podName} apps={webApps} isPopout={isPopout} onOpen={(url) => open(url)} />} />
+    <Stage tab={active} onOpenUrl={openUrlFromChrome} askPane={askPane} empty={<StartPage podName={podName} apps={webApps} isPopout={isPopout} onOpen={(url) => open(url)} />} />
   </div>;
 }
 
@@ -615,7 +660,7 @@ function BrowserMode({ popoutTarget }: { popoutTarget?: PopoutTarget }) {
  * 2+ tabs adds the Chrome-style tab strip above it.
  */
 function WebAppMode({ popoutTarget }: { popoutTarget?: PopoutTarget }) {
-  const { found, tab, appTabCount, needsTab, session, poppedOut, hasNative, browserTabs, openBrowserTab, openWebAppModal, revertWebAppTab, newWebAppTab, notify, scope } = useHelmStore(useShallow((state) => {
+  const { found, tab, appTabCount, needsTab, session, poppedOut, hasNative, browserTabs, openBrowserTab, openWebAppModal, revertWebAppTab, newWebAppTab, notify, scope, attachedChats, askDraftTargetKey, openAskPaneForTarget, closeAskPaneForTarget } = useHelmStore(useShallow((state) => {
     const app = state.webApps.find((item) => item.id === state.activeAppId);
     const tab = state.activeAppId ? currentTab({ section: "app", browserTabs: state.browserTabs, activeAppId: state.activeAppId, activeAppTabs: state.activeAppTabs }) : undefined;
     return {
@@ -627,6 +672,10 @@ function WebAppMode({ popoutTarget }: { popoutTarget?: PopoutTarget }) {
       openBrowserTab: state.openBrowserTab, openWebAppModal: state.openWebAppModal,
       revertWebAppTab: state.revertWebAppTab, newWebAppTab: state.newWebAppTab, notify: state.notify,
       scope: effectiveNavScope(state),
+      attachedChats: state.attachedChats,
+      askDraftTargetKey: state.askDraftTargetKey,
+      openAskPaneForTarget: state.openAskPaneForTarget,
+      closeAskPaneForTarget: state.closeAskPaneForTarget,
     };
   }));
   const isPopout = !!popoutTarget;
@@ -663,12 +712,31 @@ function WebAppMode({ popoutTarget }: { popoutTarget?: PopoutTarget }) {
   const tabBar = popoutTabBar || dockedTabBar;
   const fail = (reason: unknown) => notify(errorText(reason));
   const away = !!tab && !!app.url && isAwayFromHome(tab.url, app.url);
+  const appAskKey = attachedKeyForApp(app.id);
+  const appAttached = attachedChats[appAskKey];
+  const appAskOpen = Boolean(appAttached?.paneOpen || askDraftTargetKey === appAskKey);
+  const toggleAppAsk = () => {
+    if (appAskOpen) closeAskPaneForTarget(appAskKey);
+    else openAskPaneForTarget(appAskKey);
+  };
+  const appAskPane = !isPopout && appAskOpen ? (
+    <AttachedAskPane
+      targetKey={appAskKey}
+      kind="app"
+      appId={app.id}
+      tabId={tab?.tabId}
+      sourceTitle={tab?.title?.trim() || app.name}
+      sourceUrl={tab?.url || app.url}
+      onClose={() => closeAskPaneForTarget(appAskKey)}
+    />
+  ) : undefined;
   return <div className="flex min-h-0 flex-1 flex-col" data-webapp-mode={app.id} data-nav-scope={scope}>
     {popoutTabBar && popoutTarget && <HorizontalTabBar target={popoutTarget} app={app} />}
     {dockedTabBar && <HorizontalTabBar target={appTarget} app={app} docked />}
     <header data-drag-region data-webapp-chrome={app.id}
-      className={cx("relative flex shrink-0 items-center gap-1.5 border-b border-line", chromeRowClass(isPopout, tabBar),
+      className={cx("relative flex shrink-0 items-center gap-1.5 border-b border-line bg-rail", chromeRowClass(isPopout, tabBar),
         !isPopout && scope === "item" && scopeEdge)}>
+      {!isPopout && <SidebarDrawerTrigger />}
       <NavButtons tab={tab} />
       <HomeButton appName={app.name} disabled={!away}
         onConfirm={() => { if (tab) void revertWebAppTab(app.id, tab.tabId).catch(fail); }} />
@@ -679,6 +747,7 @@ function WebAppMode({ popoutTarget }: { popoutTarget?: PopoutTarget }) {
           <WebAppIcon app={app} size={13} />
           <span className="min-w-0 flex-1 truncate">{error ? `Couldn’t open ${app.name}` : `Opening ${app.name}…`}</span>
         </div>}
+      {!isPopout && <AskHelmToolbarButton active={appAskOpen} hasChat={!!appAttached} onClick={toggleAppAsk} />}
       <ExtensionActionButtons tab={tab} />
       <InspectButton tab={tab} />
       <ExternalButton tab={tab} />
@@ -690,7 +759,7 @@ function WebAppMode({ popoutTarget }: { popoutTarget?: PopoutTarget }) {
       </>}
       <LoadingStrip loading={tab?.loading} />
     </header>
-    <Stage tab={tab} empty={<div className="grid min-h-0 flex-1 place-items-center">
+    <Stage tab={tab} askPane={appAskPane} empty={<div className="grid min-h-0 flex-1 place-items-center">
       {error ? <EmptyState icon={Globe} title={`Couldn’t open ${app.name}`}>{error}</EmptyState>
         : <div className="flex items-center gap-2 text-sm text-fg-3"><Spinner /> Opening {app.name}…</div>}
     </div>} />

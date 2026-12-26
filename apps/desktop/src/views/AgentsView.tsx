@@ -15,6 +15,7 @@ import { TaskLinkPicker } from "../components/TaskLinkPicker";
 import { TaskStatusMenu } from "../components/TaskStatusMenu";
 import { ThreadLinksBar } from "../components/ThreadLinksBar";
 import { ChatWelcome, useThreadRead, type StarterPrompt } from "../components/ThreadMessages";
+import { SidebarDrawerTrigger } from "../components/WorkSidebar";
 import { cx, EmptyState, Pill, RoleAvatar, Segmented, Spinner, useAction, ViewHeader, type ComposerSeed } from "../components/ui";
 import { T3StatusPill } from "../components/T3Status";
 import { WaitingPill } from "../components/WaitingPill";
@@ -24,7 +25,6 @@ import {
 } from "../lib/chat-list";
 import { useIsDeveloperMode } from "../lib/dev-mode";
 import { CHAT_SEARCH_DRAFT, useDraft } from "../lib/drafts";
-import { navScopeDisplay } from "../lib/nav-scope";
 import { resolveOpenChatTabs } from "../lib/open-chat-tabs";
 import { chatIdFor, postMessage } from "../lib/post-message";
 import { dateTime, shortTime, taskStatuses } from "../lib/presentation";
@@ -195,7 +195,7 @@ export const projectStarterPrompts: readonly StarterPrompt[] = [
   { label: "Remember a key detail", prompt: "Remember this for this project: ", icon: Sparkles },
 ];
 
-function ChatCanvas({ canvasRef, role, thread, project, projectMemoryCount = 0, projectContextExpanded = false, loadingProjectMemories = false, onToggleProjectContext, onEditProject, onOpenProjectTask, draft = false, onFork, onForkThread, onUnarchive, isMain, onNewChat, onStarted, onStartDraft, linkedTask, taskExpanded = false, taskPlacement = "top", canDockTaskRight = true, onToggleTask, onToggleTaskPlacement, onOpenTaskSheet, onOpenTaskBoard, activityFilter, onToggleActivityFilter }: {
+function ChatCanvas({ canvasRef, role, thread, project, projectMemoryCount = 0, projectContextExpanded = false, loadingProjectMemories = false, onToggleProjectContext, onEditProject, onOpenProjectTask, draft = false, onFork, onForkThread, onUnarchive, isMain, onNewChat, onStarted, onStartDraft, linkedTask, taskExpanded = false, taskPlacement = "top", canDockTaskRight = true, onToggleTask, onToggleTaskPlacement, onOpenTaskSheet, onOpenTaskBoard, activityFilter, onToggleActivityFilter, headerLeft, sessionButton }: {
   canvasRef?: (node: HTMLElement | null) => void;
   role?: AgentRole; thread?: Thread; onFork: (message: ThreadMessage) => Promise<unknown>;
   /** The open project when viewing a Project Context Chat (`thread.projectId`). */
@@ -230,6 +230,8 @@ function ChatCanvas({ canvasRef, role, thread, project, projectMemoryCount = 0, 
   onStartDraft?: (content: string, message: string, attachments: Attachment[] | undefined, messageId: MessageId) => Promise<unknown>;
   activityFilter: ChatActivityFilter;
   onToggleActivityFilter: () => void;
+  headerLeft?: ReactNode;
+  sessionButton?: ReactNode;
 }) {
   const { call, callSystem, messageId } = useHelmStore(useShallow((state) => ({
     call: state.call, callSystem: state.callSystem, messageId: state.messageId,
@@ -306,6 +308,8 @@ function ChatCanvas({ canvasRef, role, thread, project, projectMemoryCount = 0, 
     </div>;
   return <section ref={canvasRef} data-chat-canvas className="flex min-h-0 min-w-0 flex-1 flex-col">
     <header className={cx("flex h-[44px] shrink-0 items-center gap-2 px-4", (hasVisibleLinks || (!taskDockedTop && !showProjectPanel)) && "border-b border-line")}>
+      <SidebarDrawerTrigger />
+      {headerLeft}
       {project
         ? <FolderOpen size={15} strokeWidth={1.9} className="shrink-0" style={{ color: project.color }} aria-hidden />
         : <RoleAvatar slug={role?.slug} live={running || t3Live} />}
@@ -373,6 +377,7 @@ function ChatCanvas({ canvasRef, role, thread, project, projectMemoryCount = 0, 
           <ThreadLinksBar threadId={thread.id} taskId={thread.taskId ?? undefined} compact align="right" className="ml-0.5" />
         )}
         {thread && <CopyDebugLinkButton target={{ kind: "thread", threadId: thread.id }} />}
+        {sessionButton}
       </div>
     </header>
     {thread && !draft && hasVisibleLinks && (
@@ -489,7 +494,7 @@ export function ChatMassActionBar({ filter, count, canMarkRead, canArchive, busy
 export function AgentsView({ initialAllChatsOpen = false }: { initialAllChatsOpen?: boolean } = {}) {
   const { role, threads, threadId, openThread, openTask, openChat, call, tasks, projects, matters, openProjectModal, session, secretRequests, runs, t3Watches,
     filter, setFilter, chatListNonce, bulkUpdateThreads, unarchiveThread, notify, draft, startNewChat,
-    openChatTabs, closeChatTab, closeChatDraft, setOpenChatTabs, navModHeld, scopeDisplay, popoutTarget } = useHelmStore(useShallow((state) => ({
+    openChatTabs, closeChatTab, closeChatDraft, setOpenChatTabs, navModHeld, popoutTarget } = useHelmStore(useShallow((state) => ({
     role: defaultRoleOf(state), threads: state.threads, threadId: state.threadId,
     openThread: state.openThread, openTask: state.openTask, openChat: state.openChat, call: state.call,
     tasks: state.tasks, projects: state.projects, matters: state.matters, openProjectModal: state.openProjectModal, session: state.session,
@@ -498,7 +503,7 @@ export function AgentsView({ initialAllChatsOpen = false }: { initialAllChatsOpe
     bulkUpdateThreads: state.bulkUpdateThreads, unarchiveThread: state.unarchiveThread, notify: state.notify,
     draft: state.chatDraft, startNewChat: state.startNewChat,
     openChatTabs: state.openChatTabs, closeChatTab: state.closeChatTab, closeChatDraft: state.closeChatDraft, setOpenChatTabs: state.setOpenChatTabs,
-    navModHeld: state.navModHeld, scopeDisplay: navScopeDisplay(state), popoutTarget: state.popoutTarget,
+    navModHeld: state.navModHeld, popoutTarget: state.popoutTarget,
   })));
   const developerMode = useIsDeveloperMode();
   const [allChatsOpen, setAllChatsOpen] = useState(initialAllChatsOpen);
@@ -571,8 +576,12 @@ export function AgentsView({ initialAllChatsOpen = false }: { initialAllChatsOpe
       window.removeEventListener("keydown", onKeyDown);
     };
   }, [allChatsOpen, selecting, search, setSearch]);
-  // `openChatList` (e.g. the sidebar's `+N more unread`) opens the All chats popover.
-  useEffect(() => { if (chatListNonce) setAllChatsOpen(true); }, [chatListNonce]);
+  // `openChatList` (e.g. an unread jump) opens the All chats popover once and consumes the request.
+  useEffect(() => {
+    if (!chatListNonce) return;
+    setAllChatsOpen(true);
+    useHelmStore.setState({ chatListNonce: 0 });
+  }, [chatListNonce]);
   useEffect(() => {
     setMatches(undefined);
     if (!query || !allChatsOpen) return;
@@ -875,29 +884,31 @@ export function AgentsView({ initialAllChatsOpen = false }: { initialAllChatsOpe
         Connect a model to start chatting.
       </EmptyState>
     </> : <div className="flex min-h-0 flex-1 flex-col">
-      <ChatTabBar
-        tabs={openTabs}
-        activeThreadId={current?.id}
-        draft={draft}
-        totalChats={activeChatsTotal}
-        unreadCount={allUnreadTotal}
-        allChatsOpen={allChatsOpen}
-        onToggleAllChats={() => setAllChatsOpen((open) => !open)}
-        allChatsTriggerRef={allChatsTriggerRef}
-        popover={allChatsPopover}
-        titleOf={tabTitle}
-        liveThreadIds={liveHelmThreads}
-        t3LiveThreadIds={t3LiveSet}
-        waitingThreadIds={waitingTabIds}
-        onSelectTab={(id) => openThread(id)}
-        onCloseTab={(id) => closeChatTab(id)}
-        onCloseDraft={() => closeChatDraft()}
-        onNewChat={startNewChat}
-        showSession={showSession}
-        onToggleSession={() => setShowSession((prev) => !prev)}
-        liveSessionCount={liveSessionCount}
-        showShortcutBadges={navModHeld && (popoutTarget ? openTabs.length + (draft ? 1 : 0) >= 2 : scopeDisplay === "item")}
-      />
+      {popoutTarget && (
+        <ChatTabBar
+          tabs={openTabs}
+          activeThreadId={current?.id}
+          draft={draft}
+          totalChats={activeChatsTotal}
+          unreadCount={allUnreadTotal}
+          allChatsOpen={allChatsOpen}
+          onToggleAllChats={() => setAllChatsOpen((open) => !open)}
+          allChatsTriggerRef={allChatsTriggerRef}
+          popover={allChatsPopover}
+          titleOf={tabTitle}
+          liveThreadIds={liveHelmThreads}
+          t3LiveThreadIds={t3LiveSet}
+          waitingThreadIds={waitingTabIds}
+          onSelectTab={(id) => openThread(id)}
+          onCloseTab={(id) => closeChatTab(id)}
+          onCloseDraft={() => closeChatDraft()}
+          onNewChat={startNewChat}
+          showSession={showSession}
+          onToggleSession={() => setShowSession((prev) => !prev)}
+          liveSessionCount={liveSessionCount}
+          showShortcutBadges={navModHeld && openTabs.length + (draft ? 1 : 0) >= 2}
+        />
+      )}
       <div className="flex min-h-0 flex-1">
         <ChatCanvas key={session} canvasRef={canvasRef} role={role} thread={current} isMain={current?.id === main?.id}
           project={activeProject}
@@ -914,6 +925,58 @@ export function AgentsView({ initialAllChatsOpen = false }: { initialAllChatsOpe
           onFork={fork} onForkThread={(source) => createSide(`Branch · ${source.title || role?.name || "Side chat"}`, source)} onUnarchive={unarchive}
           draft={draft} onStartDraft={startDraft}
           activityFilter={activityFilter} onToggleActivityFilter={toggleActivityFilter}
+          headerLeft={!popoutTarget ? (
+            <div className="relative flex shrink-0 items-center">
+              <button
+                ref={allChatsTriggerRef}
+                type="button"
+                data-no-drag
+                data-all-chats-trigger
+                aria-expanded={allChatsOpen}
+                aria-haspopup="dialog"
+                onClick={() => setAllChatsOpen((open) => !open)}
+                className={cx(
+                  "no-drag inline-flex h-[26px] items-center gap-1.5 rounded-md border px-2 text-xs font-medium transition-colors",
+                  allChatsOpen ? "border-line-2 bg-active text-fg" : "border-line bg-surface text-fg-2 hover:border-line-2 hover:bg-hover hover:text-fg",
+                )}
+              >
+                <span>All chats</span>
+                <span className="tnum font-mono text-2xs text-fg-3">{activeChatsTotal}</span>
+                {allUnreadTotal > 0 && <span className="size-1.5 rounded-full bg-info" />}
+                <ChevronDown size={11} className="text-fg-3" />
+              </button>
+              {allChatsOpen && allChatsPopover}
+            </div>
+          ) : undefined}
+          sessionButton={!popoutTarget ? (
+            <>
+              <button
+                type="button"
+                data-no-drag
+                data-new-chat
+                aria-label="New chat"
+                title="New chat (⌘N)"
+                onClick={startNewChat}
+                className="no-drag btn btn-ghost ml-0.5 h-7 gap-1 px-2 text-xs text-fg-2 hover:text-fg"
+              >
+                <Plus size={12} />
+                <span>New chat</span>
+              </button>
+              <button
+                type="button"
+                data-session-toggle
+                aria-expanded={showSession}
+                aria-pressed={showSession}
+                onClick={() => setShowSession((prev) => !prev)}
+                title={showSession ? "Hide live session rail" : "Show live session rail"}
+                className={cx("btn btn-ghost ml-0.5 h-7 gap-1.5 px-2 text-xs", showSession ? "bg-active text-fg" : "text-fg-2")}
+              >
+                {liveSessionCount > 0 && <span aria-hidden data-session-live-dot className="size-1.5 rounded-full bg-ok animate-pulse-dot" />}
+                <span>Session</span>
+                {liveSessionCount > 0 && <span data-session-live-count className="tnum text-2xs text-fg-3">{liveSessionCount}</span>}
+              </button>
+            </>
+          ) : undefined}
           onNewChat={startNewChat} onStarted={(id) => openThread(id)} />
         {showSession && <>
           <ResizeHandle

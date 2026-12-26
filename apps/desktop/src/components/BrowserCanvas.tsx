@@ -19,10 +19,11 @@ const clamp = (value: number, min: number, max: number) => Math.max(min, Math.mi
 
 function measure(element: HTMLElement): Viewport {
   const rect = element.getBoundingClientRect();
+  const dpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
   return {
     width: clamp(Math.round(rect.width), 160, 4096),
     height: clamp(Math.round(rect.height), 120, 4096),
-    dpr: clamp(Math.round((window.devicePixelRatio || 1) * 100) / 100, 0.5, 3),
+    dpr: clamp(Math.round(dpr * 100) / 100, 0.5, 3),
   };
 }
 
@@ -106,6 +107,7 @@ export function BrowserCanvas({ tabId }: { tabId: number }) {
     };
 
     ws.onopen = () => {
+      if (disposed) return;
       viewport.current = measure(element);
       emit({ type: "subscribe", tabId, ...viewport.current, quality: QUALITY });
       setStatus("live");
@@ -134,17 +136,20 @@ export function BrowserCanvas({ tabId }: { tabId: number }) {
     ws.onerror = () => { if (!disposed) setError((current) => current ?? "Could not reach the pod browser stream."); };
     ws.onclose = () => { if (!disposed) setStatus((current) => current === "closed" ? current : "disconnected"); };
 
-    const observer = new ResizeObserver(() => {
-      clearTimeout(resizeTimer);
-      resizeTimer = setTimeout(() => {
-        const next = measure(element);
-        const current = viewport.current;
-        if (next.width === current.width && next.height === current.height && next.dpr === current.dpr) return;
-        viewport.current = next;
-        emit({ type: "resize", ...next });
-      }, RESIZE_DEBOUNCE_MS);
-    });
-    observer.observe(element);
+    const observer = typeof ResizeObserver !== "undefined"
+      ? new ResizeObserver(() => {
+        clearTimeout(resizeTimer);
+        resizeTimer = setTimeout(() => {
+          if (disposed) return;
+          const next = measure(element);
+          const current = viewport.current;
+          if (next.width === current.width && next.height === current.height && next.dpr === current.dpr) return;
+          viewport.current = next;
+          emit({ type: "resize", ...next });
+        }, RESIZE_DEBOUNCE_MS);
+      })
+      : undefined;
+    observer?.observe(element);
 
     // Wheel must be non-passive so the remote page scrolls instead of the Helm shell.
     const wheel = (event: WheelEvent) => {
@@ -157,7 +162,7 @@ export function BrowserCanvas({ tabId }: { tabId: number }) {
     return () => {
       disposed = true;
       clearTimeout(resizeTimer);
-      observer.disconnect();
+      observer?.disconnect();
       element.removeEventListener("wheel", wheel);
       ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null;
       ws.close();

@@ -1,16 +1,16 @@
 import { useEffect } from "react";
 import { create } from "zustand";
 
-export const SIDEBAR_COLLAPSED_KEY = "helm.sidebar.collapsed";
+export const SIDEBAR_COLLAPSED_KEY = "helm.sidebar.hidden";
 
-const parseCollapsed = (value: string | null): boolean => value !== "off";
+const parseCollapsed = (value: string | null): boolean => value === "on";
 
-/** Read persisted sidebar collapsed state. Defaults to `true` (collapsed) when unset. */
+/** Read persisted sidebar hidden state. Defaults to `false` (visible) when unset. */
 export function readSidebarCollapsed(): boolean {
   try {
     return parseCollapsed(localStorage.getItem(SIDEBAR_COLLAPSED_KEY));
   } catch {
-    return true;
+    return false;
   }
 }
 

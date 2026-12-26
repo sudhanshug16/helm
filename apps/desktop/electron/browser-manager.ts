@@ -69,10 +69,14 @@ import { isSlackUrl, mergeSlackWorkspaces, parseSlackPageExtract, SLACK_EXTRACT_
 import type { DesktopSlackSession } from "../src/lib/desktop-bridge";
 
 export const BROWSER_PARTITION = "persist:helm-browser";
-/** Helm shortcuts a focused page hands back to the shell: palette (⌘P), drawer (⌘J), settings (⌘,), sidebar toggle (⌘\), sections (⌘1–9). */
-const SHELL_SHORTCUT = /^[pj,1-9\\]$/i;
-/** Chrome-style browser shortcuts forwarded to the shell: ⌘T/W/L/F/D/Y and Shift combos (⇧⌘T reopen, ⇧⌘B bookmarks, ⇧⌘J downloads, ⇧⌘G find prev). */
+/** Helm shortcuts a focused page hands back to the shell: palette (⌘P), drawer (⌘J), new chat (⌘N), settings (⌘,), sidebar toggle (⌘\), places (⌘1–9). */
+const SHELL_SHORTCUT = /^[pjn,1-9\\]$/i;
+/** Chrome-style browser shortcuts forwarded to the shell: ⌘T/W/L/F/D/Y and Shift combos (⇧⌘T reopen, ⇧⌘B bookmarks, ⇧⌘J downloads, ⇧⌘G find prev, ⇧⌘U next waiting). */
 const BROWSER_SHELL_SHORTCUT = /^[twlfdgy]$/i;
+
+/** Sidebar direct-jump modifier (`⌃` Control on macOS, `Alt` elsewhere) for `⌃1–9` / `Alt+1–9`. */
+const sidebarModifierKeyName = () => (process.platform === "darwin" ? "Control" : "Alt");
+const isSidebarModifierInput = (input: Pick<Electron.Input, "key">): boolean => input.key === sidebarModifierKeyName();
 
 /** The ⌘1–9 modifier's `Input.key`: ⌘ (`Meta`) on macOS, `Control` elsewhere. */
 const navModifierKeyName = () => (process.platform === "darwin" ? "Meta" : "Control");
@@ -2892,6 +2896,17 @@ export class BrowserManager {
       if (shortcut) toShell(shortcut);
       return;
     }
+    // Mirror bare Control (macOS) / Alt (elsewhere) press & release so sidebar `⌃1–9` badges appear even with a web page focused.
+    if (isSidebarModifierInput(input)) {
+      const docked = host === this.mainHost && host.visibleId === tab.info.tabId;
+      const mac = process.platform === "darwin";
+      if (input.type === "keyUp") {
+        toShell({ key: sidebarModifierKeyName(), metaKey: input.meta, ctrlKey: false, altKey: false, shiftKey: input.shift, kind: "keyup" });
+      } else if (input.type === "keyDown" && !input.isAutoRepeat && docked) {
+        toShell({ key: sidebarModifierKeyName(), metaKey: input.meta, ctrlKey: mac, altKey: !mac, shiftKey: input.shift, kind: "keydown" });
+      }
+      return;
+    }
     this.noteNavModifierChord(input);
     if (input.type !== "keyDown") return;
     // ⌘Q: the quit guard's double-tap HUD, same as the Quit menu item (`quit-guard.ts`).
@@ -2937,10 +2952,37 @@ export class BrowserManager {
       toShell({ key: "Escape", metaKey: input.meta, ctrlKey: input.control, altKey: false, shiftKey: false });
       return;
     }
-    // Ctrl+Tab / Ctrl+Shift+Tab cycles Browser tabs on every OS (like Chrome).
+    // Ctrl+Tab / Ctrl+Shift+Tab cycles recent Tabs, Chats & Places globally.
     if (input.control && !input.meta && !input.alt && input.key === "Tab") {
       event.preventDefault();
       toShell({ key: "Tab", metaKey: false, ctrlKey: true, altKey: false, shiftKey: input.shift });
+      return;
+    }
+    // Direct sidebar row jump: ⌃1–9 on macOS, Alt+1–9 on Linux/Windows.
+    const isSidebarMod = process.platform === "darwin"
+      ? input.control && !input.meta && !input.alt && !input.shift
+      : input.alt && !input.control && !input.meta && !input.shift;
+    if (isSidebarMod && /^[1-9]$/.test(input.key)) {
+      event.preventDefault();
+      toShell({ key: input.key, metaKey: false, ctrlKey: input.control, altKey: input.alt, shiftKey: false });
+      return;
+    }
+    // Step up/down through sidebar Tabs & Chats: ⌥⌘↑/↓ (Alt+Ctrl+↑/↓ elsewhere) or ⇧⌘[/] (Ctrl+Shift+[/] elsewhere).
+    if (mod && input.alt && !input.shift && (input.key === "ArrowUp" || input.key === "ArrowDown")) {
+      event.preventDefault();
+      toShell({ key: input.key, metaKey: input.meta, ctrlKey: input.control, altKey: true, shiftKey: false });
+      return;
+    }
+    if (mod && !input.alt && input.shift && (input.key === "[" || input.key === "]" || input.key === "{" || input.key === "}")) {
+      event.preventDefault();
+      toShell({ key: input.key, metaKey: input.meta, ctrlKey: input.control, altKey: false, shiftKey: true });
+      return;
+    }
+    // Jump to next waiting item: ⇧⌘U (Ctrl+Shift+U elsewhere).
+    if (mod && !input.alt && input.shift && input.key.toLowerCase() === "u") {
+      event.preventDefault();
+      this.focusShell(host);
+      toShell({ key: input.key, metaKey: input.meta, ctrlKey: input.control, altKey: false, shiftKey: true });
       return;
     }
     if (!mod || input.alt) return;
@@ -2964,8 +3006,8 @@ export class BrowserManager {
       || (BROWSER_SHELL_SHORTCUT.test(input.key) && (!input.shift || key === "t" || key === "g"))
     ) {
       event.preventDefault();
-      // Return focus to the shell for palette / drawer / address bar / find / bookmarks / history.
-      if (key === "p" || key === "j" || key === "l" || key === "f" || key === "y") this.focusShell(host);
+      // Return focus to the shell for palette / drawer / new chat / address bar / find / bookmarks / history.
+      if (key === "p" || key === "j" || key === "n" || key === "l" || key === "f" || key === "y") this.focusShell(host);
       toShell({ key: input.key, metaKey: input.meta, ctrlKey: input.control, altKey: input.alt, shiftKey: input.shift });
     }
   }
