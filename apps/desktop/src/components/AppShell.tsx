@@ -42,7 +42,7 @@ import { BoardView } from "../views/BoardView";
 import { CommandPalette } from "./CommandPalette";
 import { ProjectModal } from "./ProjectPicker";
 import {
-  AgentsNav, anchorOf, NavScopeFrame, PopoutMenuItem, PoppedOutMark, PrimaryNav, ShortcutMenuItem, SidebarMenu, SidebarPopoutButton, useSidebarMenuDismiss, type MenuAnchor,
+  AgentsNav, anchorOf, CollapsedSidebarNav, NavScopeFrame, PopoutMenuItem, PoppedOutMark, PrimaryNav, ShortcutMenuItem, SidebarMenu, SidebarPopoutButton, useSidebarMenuDismiss, type MenuAnchor,
 } from "./SidebarNav";
 import { PoppedOutPlaceholder } from "./PoppedOutPlaceholder";
 import { ResizeHandle, useResizablePane } from "./ResizeHandle";
@@ -74,16 +74,24 @@ const platform = desktopPlatform();
 /** ⌘-based shortcuts on macOS (Helm Desktop, or a Mac browser in web mode); Ctrl-based elsewhere. */
 export const macKeys = platform === "mac" || (platform === "web" && typeof navigator !== "undefined" && /mac/i.test(navigator.platform));
 
+/** Collapsed sidebar icon rail width: 76px on macOS (clears x: 16..68 traffic lights), 56px elsewhere. */
+export const SIDEBAR_RAIL_WIDTH_MAC = 76;
+export const SIDEBAR_RAIL_WIDTH_DEFAULT = 56;
+
+export function collapsedRailWidth(currentPlatform: "mac" | "desktop" | "web" = desktopPlatform()): number {
+  return currentPlatform === "mac" ? SIDEBAR_RAIL_WIDTH_MAC : SIDEBAR_RAIL_WIDTH_DEFAULT;
+}
+
 /** Minimize / Maximize / Close for the frameless window on Windows / Linux, centred on the top bar (`height` px). */
 export function WindowControls({ height = 52 }: { height?: number } = {}) {
   const action = useAction();
   const bridge = getDesktopBridge();
-  if (platform !== "desktop" || !bridge) return null;
+  if (desktopPlatform() !== "desktop" || !bridge) return null;
   const win = () => bridge.window;
-  return <div className="fixed top-0 right-0 z-40 flex items-center gap-0.5 pr-2" style={{ height }} data-window-controls>
-    <button className="icon-btn" title="Minimize" aria-label="Minimize window" onClick={() => void action.run(() => win().minimize())}><Minus size={14} /></button>
-    <button className="icon-btn" title="Maximize" aria-label="Maximize or restore window" onClick={() => void action.run(() => win().toggleMaximize())}><Square size={11} /></button>
-    <button className="icon-btn hover:bg-bad-soft hover:text-bad" title="Close" aria-label="Close window" onClick={() => void action.run(() => win().close())}><X size={15} /></button>
+  return <div data-no-drag className="no-drag fixed top-0 right-0 z-40 flex items-center gap-0.5 pr-2" style={{ height }} data-window-controls>
+    <button data-no-drag className="no-drag icon-btn" title="Minimize" aria-label="Minimize window" onClick={() => void action.run(() => win().minimize())}><Minus size={14} /></button>
+    <button data-no-drag className="no-drag icon-btn" title="Maximize" aria-label="Maximize or restore window" onClick={() => void action.run(() => win().toggleMaximize())}><Square size={11} /></button>
+    <button data-no-drag className="no-drag icon-btn hover:bg-bad-soft hover:text-bad" title="Close" aria-label="Close window" onClick={() => void action.run(() => win().close())}><X size={15} /></button>
   </div>;
 }
 
@@ -645,14 +653,14 @@ export function navButtonTitle(direction: NavDirection, nav: NavButtonState, mac
 export function NavHistoryButtons() {
   const nav = useHelmStore(useShallow(navButtonState));
   const segment = "no-drag inline-flex h-[22px] w-[26px] items-center justify-center text-fg-3 transition-colors duration-100 hover:bg-hover hover:text-fg disabled:pointer-events-none disabled:opacity-30";
-  return <div role="group" aria-label="App navigation" data-nav-capsule
+  return <div role="group" aria-label="App navigation" data-nav-capsule data-no-drag
     className="no-drag inline-flex shrink-0 items-center overflow-hidden rounded-md border border-line bg-field/60">
-    <button type="button" className={segment} data-nav-back disabled={!nav.canBack} title={navButtonTitle("back", nav)} aria-label="Previous view"
+    <button type="button" data-no-drag className={segment} data-nav-back disabled={!nav.canBack} title={navButtonTitle("back", nav)} aria-label="Previous view"
       onClick={() => runNavHistory("back", useHelmStore.getState(), "app")}>
       <ChevronLeft size={13} strokeWidth={2} />
     </button>
     <span aria-hidden className="h-3.5 w-px bg-line" />
-    <button type="button" className={segment} data-nav-forward disabled={!nav.canForward} title={navButtonTitle("forward", nav)} aria-label="Next view"
+    <button type="button" data-no-drag className={segment} data-nav-forward disabled={!nav.canForward} title={navButtonTitle("forward", nav)} aria-label="Next view"
       onClick={() => runNavHistory("forward", useHelmStore.getState(), "app")}>
       <ChevronRight size={13} strokeWidth={2} />
     </button>
@@ -667,10 +675,6 @@ export function AppShell() {
     navShortcuts: state.navShortcuts, navModHeld: state.navModHeld,
     sidebarPeekOpen: state.sidebarPeekOpen, sidebarFocused: state.sidebarFocused,
     closeSidebarFocus: state.closeSidebarFocus, pinSidebarOpen: state.pinSidebarOpen,
-    hasRegularBrowserTabs: state.browserTabs.some((tab) => !tab.appId),
-    activeAppTabCount: state.section === "app" && state.activeAppId
-      ? state.browserTabs.filter((tab) => tab.appId === state.activeAppId).length
-      : 0,
 
     // OS Dock badge: unread active chats, Web App unread counts (e.g. Slack), and pending secret requests.
     count: dockBadgeCount(state),
@@ -685,7 +689,7 @@ export function AppShell() {
   const {
     section, navigate, quiet, mode, streamOnline, notLoaded, origin, start, stop, session, notices, dismissNotice,
     podName, openSettings, navShortcuts, navModHeld, sidebarPeekOpen, sidebarFocused, closeSidebarFocus, pinSidebarOpen,
-    hasRegularBrowserTabs, activeAppTabCount, count, agentsWaiting, boardWaiting, nativeVisible, poppedOutSection,
+    count, agentsWaiting, boardWaiting, nativeVisible, poppedOutSection,
   } = shell;
   const { collapsed: sidebarCollapsed, setSidebarCollapsed } = useSidebarPrefs(useShallow((state) => ({
     collapsed: state.collapsed,
@@ -907,7 +911,7 @@ export function AppShell() {
   useEffect(() => {
     // ⌘P / ⌘J / ⌘1… (and bare ⌘ / Ctrl presses + releases) while a native browser tab had focus: replay them to the shell.
     // A `chorded` release (⌘C / ⌘-click in the page, or the window blurred) never counts toward double-tap ⌘.
-    return getDesktopBridge()?.onShortcut(({ kind, chorded, ...shortcut }) => {
+    return getDesktopBridge()?.onShortcut?.(({ kind, chorded, ...shortcut }) => {
       if (chorded) navDoubleTap.markChorded();
       window.dispatchEvent(new KeyboardEvent(kind === "keyup" ? "keyup" : "keydown", { ...shortcut, bubbles: true, cancelable: true }));
     });
@@ -1006,14 +1010,16 @@ export function AppShell() {
     {toast}
   </>;
 
+  const currentPlatform = desktopPlatform();
+  const isMacChrome = currentPlatform === "mac";
+  const railWidth = collapsedRailWidth(currentPlatform);
+  const sidebarWidth = sidebarVisible ? sidebarPane.size : railWidth;
+  const shortcutPrefix = macKeys ? "⌘" : "Ctrl+";
   const liveOnline = streamOnline && !notLoaded.length;
   const liveStatusText = liveOnline ? "Live" : "Syncing";
   const liveTooltip = `${podName} · ${notLoaded.length ? `Not loaded yet: ${partNames(notLoaded)}` : streamOnline ? `Live · ${origin}` : `Event stream reconnecting · ${origin}`}\nOpen Settings → Pods & Mesh`;
   const askShortcut = askHelmShortcutLabel(pointAskConfig, macKeys);
   const peekOpen = sidebarCollapsed && sidebarPeekOpen;
-  const leftChromePad = sidebarVisible ? "0px" : (platform === "mac" ? "156px" : "84px");
-  const compactTopBar = section === "agents" || (section === "browser" && hasRegularBrowserTabs) || (section === "app" && activeAppTabCount > 1);
-  const collapsedClusterHeight = compactTopBar ? 40 : 52;
   const openPalette = () => {
     if (sidebarFocused || sidebarPeekOpen) closeSidebarFocus({ restoreScope: false, refocusTab: false });
     setPalette(true);
@@ -1026,67 +1032,160 @@ export function AppShell() {
       navigate("agents");
     }
   };
+  const railUtilityBtn = (active = false) => cx(
+    "no-drag group relative flex size-9 shrink-0 items-center justify-center rounded-lg transition-colors duration-100",
+    active
+      ? "bg-active text-fg shadow-[0_1px_0_rgb(255_255_255/0.04)_inset]"
+      : "text-fg-3 hover:bg-hover hover:text-fg",
+  );
 
-  return <div className="flex h-full bg-canvas" style={{ ["--wc-pad" as string]: platform === "desktop" ? "100px" : "0px" }}>
-    {sidebarVisible && <>
-      <aside ref={sidebarRef} data-app-sidebar data-sidebar-peek={peekOpen || undefined} data-sidebar-focused={sidebarFocused || undefined}
-        style={{ width: sidebarPane.size }}
-        className={cx("flex min-h-0 shrink-0 flex-col border-r border-line bg-rail",
-          !nativeVisible && "transition-[width] duration-150",
-          sidebarFocused && "ring-1 ring-inset ring-[color-mix(in_srgb,var(--c-fg)_18%,transparent)]")}>
-        <div data-drag-region data-sidebar-header className={cx("flex h-[52px] shrink-0 items-center gap-1.5 pr-2.5", platform === "mac" ? "pl-[80px]" : "pl-2.5")}>
-          <NavHistoryButtons />
-          <button type="button" onClick={() => openSettings("pods")} title={liveTooltip}
-            className="no-drag ml-auto flex h-6 items-center gap-1.5 rounded-md px-1.5 text-2xs text-fg-3 hover:bg-hover hover:text-fg-2">
-            <Dot tone={liveOnline ? "ok" : "warn"} />{liveStatusText}
-          </button>
-          {peekOpen
-            ? <button type="button" data-sidebar-toggle="pin" className="no-drag icon-btn size-6 shrink-0 text-fg-3 hover:text-fg"
-              title={`Pin sidebar open (${mod}\\)`} aria-label="Pin sidebar open" onClick={pinSidebarOpen}>
-              <Pin size={13} />
+  return <div className="flex h-full bg-canvas" style={{ ["--wc-pad" as string]: currentPlatform === "desktop" ? "100px" : "0px" }}>
+    <aside
+      ref={sidebarRef}
+      data-app-sidebar
+      data-sidebar-collapsed={sidebarVisible ? "false" : "true"}
+      data-sidebar-peek={peekOpen || undefined}
+      data-sidebar-focused={sidebarFocused || undefined}
+      data-sidebar-resizing={sidebarPane.dragging || undefined}
+      style={{ width: sidebarWidth }}
+      className={cx(
+        "relative flex min-h-0 shrink-0 flex-col overflow-hidden border-r border-line bg-rail",
+        !sidebarVisible && (isMacChrome ? "w-[76px]" : "w-[56px]"),
+        !sidebarPane.dragging && "transition-[width] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none",
+        sidebarFocused && "ring-1 ring-inset ring-[color-mix(in_srgb,var(--c-fg)_18%,transparent)]",
+      )}
+    >
+      {sidebarVisible ? (
+        <div key="expanded" style={{ width: sidebarPane.size, minWidth: sidebarPane.size }}
+          className="flex min-h-0 flex-1 flex-col whitespace-nowrap animate-fade-in motion-reduce:animate-none">
+          <div data-sidebar-header className={cx("flex h-[52px] shrink-0 items-center pr-2.5", !isMacChrome && "pl-2.5")}>
+            {isMacChrome && <div data-drag-region data-sidebar-drag-spacer className="h-full w-[80px] shrink-0" />}
+            <NavHistoryButtons />
+            <div data-drag-region className="h-full flex-1" />
+            <div className="flex shrink-0 items-center gap-1">
+              <button type="button" data-no-drag onClick={() => openSettings("pods")} title={liveTooltip}
+                className="no-drag flex h-6 shrink-0 items-center gap-1.5 rounded-md px-1.5 text-2xs text-fg-3 hover:bg-hover hover:text-fg-2">
+                <Dot tone={liveOnline ? "ok" : "warn"} />{liveStatusText}
+              </button>
+              {peekOpen
+                ? <button type="button" data-no-drag data-sidebar-toggle="pin" className="no-drag icon-btn size-6 shrink-0 text-fg-3 hover:text-fg"
+                  title={`Pin sidebar open (${shortcutPrefix}\\)`} aria-label="Pin sidebar open" onClick={pinSidebarOpen}>
+                  <Pin size={13} />
+                </button>
+                : <button type="button" data-no-drag data-sidebar-toggle="collapse" className="no-drag icon-btn size-6 shrink-0 text-fg-3 hover:text-fg"
+                  title={`Collapse sidebar (${shortcutPrefix}\\)`} aria-label="Collapse sidebar" onClick={() => toggleSidebarFromShell()}>
+                  <PanelLeftClose size={14} />
+                </button>}
+            </div>
+          </div>
+          <div className="px-2.5 pt-1 pb-3">
+            <button type="button" data-no-drag onClick={openPalette}
+              className="no-drag flex h-8 w-full items-center gap-2.5 rounded-lg border border-line bg-field px-2 text-sm text-fg-3 transition-colors hover:border-line-2 hover:text-fg-2">
+              <Search size={15} className="shrink-0" /><span className="flex-1 text-left">Search</span><Kbd>{mod}</Kbd><Kbd>P</Kbd>
             </button>
-            : <button type="button" data-sidebar-toggle="collapse" className="no-drag icon-btn size-6 shrink-0 text-fg-3 hover:text-fg"
-              title={`Collapse sidebar (${mod}\\)`} aria-label="Collapse sidebar" onClick={() => toggleSidebarFromShell()}>
-              <PanelLeftClose size={14} />
-            </button>}
+          </div>
+          <div className="flex min-h-0 flex-1 flex-col overflow-y-auto pb-3" data-sidebar-nav-region data-agents-waiting={agentsWaiting || undefined}>
+            <NavScopeFrame>
+              <PrimaryNav boardWaiting={boardWaiting} />
+              <AgentsNav />
+            </NavScopeFrame>
+          </div>
+          <UpdatePill />
+          <SyncProgressPill />
+          <div className="flex flex-col gap-px border-t border-line p-2.5" data-sidebar-nav-region>
+            <button type="button" data-no-drag onClick={triggerAskHelm}
+              title={askShortcut ? `Ask Helm  ${askShortcut}` : "Ask Helm"}
+              data-ask-agent-sidebar className="no-drag group flex h-[30px] w-full items-center gap-2.5 rounded-md px-2 text-[13px] font-medium text-fg-2 transition-colors duration-100 hover:bg-hover hover:text-fg">
+              <Sparkles size={15} strokeWidth={1.75} className="shrink-0 text-fg-3 group-hover:text-fg-2" /><span className="flex-1 text-left">Ask Helm</span>
+              {askShortcut && (navModHeld
+                ? <span aria-hidden data-ask-helm-badge={askShortcut}
+                  className="inline-flex h-4 shrink-0 items-center rounded-[4px] border border-line-2 bg-raised px-1 font-mono text-2xs leading-none tabular-nums text-fg shadow-[0_1px_0_rgb(0_0_0/0.12)] animate-fade-in">
+                  {askShortcut}
+                </span>
+                : <span aria-hidden data-ask-helm-hint={askShortcut} className="inline-flex shrink-0 items-center opacity-60 transition-opacity group-hover:opacity-100">
+                  <Kbd>{askShortcut}</Kbd>
+                </span>)}
+            </button>
+            <button type="button" data-no-drag onClick={() => openSettings("quiet")}
+              className="no-drag group flex h-[30px] w-full items-center gap-2.5 rounded-md px-2 text-[13px] font-medium text-fg-2 transition-colors duration-100 hover:bg-hover hover:text-fg">
+              <MoonStar size={15} strokeWidth={1.75} className="shrink-0 text-fg-3 group-hover:text-fg-2" /><span className="flex-1 text-left">Quiet Time</span>
+              <span className={cx("pill", quietActive ? "pill-info" : "")}>{quietActive ? "On" : quiet.enabled ? `${String(quiet.startHour).padStart(2, "0")}–${String(quiet.endHour).padStart(2, "0")}` : "Off"}</span>
+            </button>
+            <NavItem icon={Video} label="Clips" active={section === "clips"} shortcut={`⇧${mod}2`} sectionId="clips" popoutKey={popoutKeyForSection("clips")} onClick={() => navigate("clips")} />
+            <NavItem icon={Settings2} label="Settings" active={section === "settings"} shortcut={`${mod},`} sectionId="settings" popoutKey={popoutKeyForSection("settings")} onClick={() => openSettings()} />
+          </div>
         </div>
-        <div className="px-2.5 pt-1 pb-3">
-          <button type="button" onClick={openPalette}
-            className="flex h-8 w-full items-center gap-2.5 rounded-lg border border-line bg-field px-2 text-sm text-fg-3 transition-colors hover:border-line-2 hover:text-fg-2">
-            <Search size={15} className="shrink-0" /><span className="flex-1 text-left">Search</span><Kbd>{mod}</Kbd><Kbd>P</Kbd>
-          </button>
+      ) : (
+        <div key="collapsed" data-sidebar-rail style={{ width: railWidth, minWidth: railWidth }}
+          className="flex min-h-0 flex-1 flex-col items-center animate-fade-in motion-reduce:animate-none">
+          {isMacChrome && <div data-drag-region data-rail-drag-spacer className="h-[44px] w-full shrink-0" />}
+          <div data-rail-top-controls data-no-drag className={cx("no-drag flex w-full shrink-0 flex-col items-center gap-1.5 border-b border-line pb-2", isMacChrome ? "pt-0.5" : "pt-2")}>
+            <div className="flex items-center justify-center gap-0.5">
+              <button type="button" data-no-drag data-sidebar-toggle="expand"
+                className="no-drag flex size-7 items-center justify-center rounded-md text-fg-3 transition-colors duration-100 hover:bg-hover hover:text-fg"
+                title={`Expand sidebar (${shortcutPrefix}\\)`} aria-label="Expand sidebar" onClick={() => setSidebarCollapsed(false)}>
+                <PanelLeftOpen size={15} />
+              </button>
+              <button type="button" data-no-drag data-collapsed-status
+                className="no-drag flex size-5 items-center justify-center rounded-md transition-colors duration-100 hover:bg-hover"
+                title={liveTooltip} aria-label={`${podName} · ${liveStatusText}. Open Settings → Pods & Mesh`} onClick={() => openSettings("pods")}>
+                <Dot tone={liveOnline ? "ok" : "warn"} />
+              </button>
+            </div>
+            <button type="button" data-no-drag data-collapsed-search
+              className="no-drag relative flex size-9 shrink-0 items-center justify-center rounded-lg border border-line bg-field text-fg-3 transition-colors duration-100 hover:border-line-2 hover:bg-hover hover:text-fg"
+              title={`Search (${shortcutPrefix}P)`} aria-label="Search" onClick={openPalette}>
+              <Search size={15} />
+              {navModHeld && (
+                <span aria-hidden data-search-badge={`${shortcutPrefix}P`}
+                  className="pointer-events-none absolute -right-1 -bottom-1 z-10 inline-flex h-[15px] items-center rounded-[4px] border border-line-2 bg-raised px-1 font-mono text-[9.5px] leading-none tabular-nums text-fg-2 shadow-[0_1px_0_rgb(0_0_0/0.12)] animate-fade-in">
+                  {shortcutPrefix}P
+                </span>
+              )}
+            </button>
+          </div>
+          <div className="flex min-h-0 w-full flex-1 flex-col items-center overflow-x-hidden overflow-y-auto py-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+            data-sidebar-nav-region data-agents-waiting={agentsWaiting || undefined}>
+            <CollapsedSidebarNav boardWaiting={boardWaiting} />
+          </div>
+          <div data-rail-utilities data-sidebar-nav-region className="flex w-full shrink-0 flex-col items-center gap-1 border-t border-line py-2">
+            <button type="button" data-no-drag onClick={triggerAskHelm}
+              title={askShortcut ? `Ask Helm (${askShortcut})` : "Ask Helm"} aria-label="Ask Helm"
+              data-ask-agent-sidebar className={railUtilityBtn()}>
+              <Sparkles size={16} strokeWidth={1.75} />
+              {askShortcut && navModHeld && (
+                <span aria-hidden data-ask-helm-badge={askShortcut}
+                  className="pointer-events-none absolute -right-1 -bottom-1 z-10 inline-flex h-[15px] items-center rounded-[4px] border border-line-2 bg-raised px-1 font-mono text-[9.5px] leading-none tabular-nums text-fg shadow-[0_1px_0_rgb(0_0_0/0.12)] animate-fade-in">
+                  {askShortcut}
+                </span>
+              )}
+            </button>
+            <button type="button" data-no-drag data-rail-quiet-time onClick={() => openSettings("quiet")}
+              title={quietActive ? "Quiet Time (On)" : quiet.enabled ? `Quiet Time (${String(quiet.startHour).padStart(2, "0")}–${String(quiet.endHour).padStart(2, "0")})` : "Quiet Time"}
+              aria-label="Quiet Time" className={railUtilityBtn()}>
+              <MoonStar size={16} strokeWidth={quietActive ? 2 : 1.75} className={quietActive ? "text-info" : undefined} />
+              {(quietActive || quiet.enabled) && (
+                <span data-quiet-indicator={quietActive ? "active" : "scheduled"} role="img"
+                  aria-label={quietActive ? "Quiet Time active" : "Quiet Time enabled"}
+                  className={cx("pointer-events-none absolute top-1 right-1 size-2 rounded-full ring-2 ring-rail",
+                    quietActive ? "bg-info" : "bg-info/60")} />
+              )}
+            </button>
+            <button type="button" data-no-drag data-rail-clips onClick={() => navigate("clips")}
+              aria-current={section === "clips" ? "page" : undefined}
+              title={`Clips (⇧${shortcutPrefix}2)`} aria-label="Clips" className={railUtilityBtn(section === "clips")}>
+              <Video size={16} strokeWidth={section === "clips" ? 2 : 1.75} />
+            </button>
+            <button type="button" data-no-drag data-rail-settings onClick={() => openSettings()}
+              aria-current={section === "settings" ? "page" : undefined}
+              title={`Settings (${shortcutPrefix},)`} aria-label="Settings" className={railUtilityBtn(section === "settings")}>
+              <Settings2 size={16} strokeWidth={section === "settings" ? 2 : 1.75} />
+            </button>
+          </div>
         </div>
-        <div className="flex min-h-0 flex-1 flex-col overflow-y-auto pb-3" data-sidebar-nav-region data-agents-waiting={agentsWaiting || undefined}>
-          <NavScopeFrame>
-            <PrimaryNav boardWaiting={boardWaiting} />
-            <AgentsNav />
-          </NavScopeFrame>
-        </div>
-        <UpdatePill />
-        <SyncProgressPill />
-        <div className="flex flex-col gap-px border-t border-line p-2.5" data-sidebar-nav-region>
-          <button type="button" onClick={triggerAskHelm}
-            title={askShortcut ? `Ask Helm  ${askShortcut}` : "Ask Helm"}
-            data-ask-agent-sidebar className="group flex h-[30px] w-full items-center gap-2.5 rounded-md px-2 text-[13px] font-medium text-fg-2 transition-colors duration-100 hover:bg-hover hover:text-fg">
-            <Sparkles size={15} strokeWidth={1.75} className="shrink-0 text-fg-3 group-hover:text-fg-2" /><span className="flex-1 text-left">Ask Helm</span>
-            {askShortcut && (navModHeld
-              ? <span aria-hidden data-ask-helm-badge={askShortcut}
-                className="inline-flex h-4 shrink-0 items-center rounded-[4px] border border-line-2 bg-raised px-1 font-mono text-2xs leading-none tabular-nums text-fg shadow-[0_1px_0_rgb(0_0_0/0.12)] animate-fade-in">
-                {askShortcut}
-              </span>
-              : <span aria-hidden data-ask-helm-hint={askShortcut} className="inline-flex shrink-0 items-center opacity-60 transition-opacity group-hover:opacity-100">
-                <Kbd>{askShortcut}</Kbd>
-              </span>)}
-          </button>
-          <button type="button" onClick={() => openSettings("quiet")}
-            className="group flex h-[30px] w-full items-center gap-2.5 rounded-md px-2 text-[13px] font-medium text-fg-2 transition-colors duration-100 hover:bg-hover hover:text-fg">
-            <MoonStar size={15} strokeWidth={1.75} className="shrink-0 text-fg-3 group-hover:text-fg-2" /><span className="flex-1 text-left">Quiet Time</span>
-            <span className={cx("pill", quietActive ? "pill-info" : "")}>{quietActive ? "On" : quiet.enabled ? `${String(quiet.startHour).padStart(2, "0")}–${String(quiet.endHour).padStart(2, "0")}` : "Off"}</span>
-          </button>
-          <NavItem icon={Video} label="Clips" active={section === "clips"} shortcut={`⇧${mod}2`} sectionId="clips" popoutKey={popoutKeyForSection("clips")} onClick={() => navigate("clips")} />
-          <NavItem icon={Settings2} label="Settings" active={section === "settings"} shortcut={`${mod},`} sectionId="settings" popoutKey={popoutKeyForSection("settings")} onClick={() => openSettings()} />
-        </div>
-      </aside>
+      )}
+    </aside>
+    {sidebarVisible && (
       <ResizeHandle
         orientation="vertical"
         edge="end"
@@ -1099,24 +1198,8 @@ export function AppShell() {
         onDraggingChange={sidebarPane.setDragging}
         label="Resize sidebar"
       />
-    </>}
-    {!sidebarVisible && <div data-sidebar-collapsed-controls style={{ height: collapsedClusterHeight }}
-      className={cx("fixed top-0 left-0 z-30 flex items-center gap-0.5", platform === "mac" ? "pl-[80px]" : "pl-2")}>
-      <button type="button" data-sidebar-toggle="expand" className="no-drag icon-btn size-6 text-fg-3 hover:text-fg"
-        title={`Expand sidebar (${mod}\\)`} aria-label="Expand sidebar" onClick={() => setSidebarCollapsed(false)}>
-        <PanelLeftOpen size={14} />
-      </button>
-      <button type="button" data-collapsed-search className="no-drag icon-btn size-6 text-fg-3 hover:text-fg"
-        title={`Search (${mod}P)`} aria-label="Search" onClick={openPalette}>
-        <Search size={14} />
-      </button>
-      <button type="button" data-collapsed-status className="no-drag flex size-6 items-center justify-center rounded-md hover:bg-hover"
-        title={liveTooltip} aria-label={`${podName} · ${liveStatusText}. Open Settings → Pods & Mesh`} onClick={() => openSettings("pods")}>
-        <Dot tone={liveOnline ? "ok" : "warn"} />
-      </button>
-    </div>}
-    <main ref={mainRef} className="relative flex min-h-0 min-w-0 flex-1 flex-col"
-      style={{ ["--left-chrome-pad" as string]: leftChromePad }} key={session}>
+    )}
+    <main ref={mainRef} className="relative flex min-h-0 min-w-0 flex-1 flex-col" key={session}>
       <Suspense fallback={<div className="grid flex-1 place-items-center"><Spinner /></div>}>
         {poppedOutSection ? <PoppedOutPlaceholder target={{ kind: "section", section: poppedOutSection, key: `section:${poppedOutSection}` }} />
           : section === "board" ? <BoardView addFocus={focus} /> : section === "browser" || section === "app" ? <BrowserView />

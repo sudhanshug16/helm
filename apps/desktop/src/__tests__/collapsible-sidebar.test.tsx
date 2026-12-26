@@ -1,13 +1,31 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { act } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { helmAgentTemplate, newId, nowIso, PodBrowserTab, type AgentId, type AgentRole, type WebApp } from "@helm/protocol";
+import {
+  AgentRun,
+  helmAgentTemplate,
+  newId,
+  nowIso,
+  PodBrowserTab,
+  projectThreadId,
+  QuietTimeConfig,
+  type AgentId,
+  type AgentRole,
+  type Project,
+  type Thread,
+  type WebApp,
+} from "@helm/protocol";
 import {
   AppShell,
   askHelmShortcutLabel,
+  collapsedRailWidth,
   getSidebarNavButtons,
   handleSectionNumberShortcut,
   macKeys,
+  SIDEBAR_RAIL_WIDTH_DEFAULT,
+  SIDEBAR_RAIL_WIDTH_MAC,
   toastPlacement,
   toggleSidebarFromShell,
   trackNavModifier,
@@ -17,7 +35,7 @@ import { HorizontalTabBar } from "../components/HorizontalTabBar";
 import { ViewHeader } from "../components/ui";
 import { deriveActivityView } from "../lib/activity-tracker";
 import { isShellShortcut } from "../lib/browser";
-import type { DesktopBrowserApi } from "../lib/desktop-bridge";
+import type { DesktopBrowserApi, DesktopTabBounds, HelmDesktopBridge } from "../lib/desktop-bridge";
 import { navLocationLabel } from "../lib/nav-history";
 import { effectiveNavScope, navDoubleTap } from "../lib/nav-scope";
 import { activateNavShortcutTarget, navShortcutKeyForSection } from "../lib/nav-shortcuts";
@@ -34,7 +52,7 @@ import {
   useSidebarPrefs,
 } from "../lib/sidebar-prefs";
 import { useHelmStore } from "../store/useHelmStore";
-import { BrowserView } from "../views/BrowserView";
+import { BrowserView, NativeBrowserViewport } from "../views/BrowserView";
 import { SettingsLayout, SETTINGS_TABS } from "../views/SettingsView";
 import { ShortcutsSettings } from "../views/ShortcutsSettings";
 import { click, installDom, type TestDom } from "./helpers/dom";
@@ -44,11 +62,21 @@ import { installMockElectron } from "./mock-electron";
 const { serverState, initial, renderState } = storeHarness();
 const role: AgentRole = { ...helmAgentTemplate(), id: newId("agent") as AgentId, createdAt: nowIso(), updatedAt: nowIso() };
 const slackApp: WebApp = { id: "app_slack", name: "Slack", url: "https://app.slack.com/", order: 0, createdAt: nowIso() };
+const projectAlpha: Project = {
+  id: newId("project"),
+  slug: "alpha-launch",
+  name: "Alpha Launch",
+  description: "Launch workstream",
+  color: "#38bdf8",
+  createdAt: nowIso(),
+  updatedAt: nowIso(),
+};
 const tab = (overrides: Partial<PodBrowserTab> & { tabId: number }): PodBrowserTab =>
   PodBrowserTab.parse({ url: "https://example.com/", title: "Example", ...overrides });
 
 let dom: TestDom;
 let previousResizeObserver: typeof globalThis.ResizeObserver | undefined;
+let previousHelmDesktop: HelmDesktopBridge | undefined;
 
 const storageEvent = (key: string | null, newValue: string | null = null): Event =>
   Object.assign(new window.Event("storage"), { key, newValue });
@@ -70,9 +98,22 @@ const cleanShellState = {
   stop: () => {},
 };
 
+const makeThread = (overrides: Partial<Thread> = {}): Thread => ({
+  id: newId("thread"),
+  kind: "side_chat",
+  status: "active",
+  title: "Side chat",
+  roleId: role.id,
+  unreadCount: 0,
+  createdAt: nowIso(),
+  updatedAt: nowIso(),
+  ...overrides,
+} as Thread);
+
 beforeAll(async () => {
   dom = await installDom();
   previousResizeObserver = globalThis.ResizeObserver;
+  previousHelmDesktop = window.helmDesktop;
   if (!globalThis.ResizeObserver) {
     globalThis.ResizeObserver = class {
       observe() {}
@@ -86,6 +127,7 @@ afterEach(async () => {
   await dom.cleanup();
   navDoubleTap.useClock();
   localStorage.clear();
+  window.helmDesktop = previousHelmDesktop;
   useSidebarPrefs.setState({ collapsed: true });
   usePointAskPref.getState().setConfig(defaultPointAskConfig());
   Object.assign(serverState, initial);
@@ -93,6 +135,7 @@ afterEach(async () => {
 });
 
 afterAll(async () => {
+  window.helmDesktop = previousHelmDesktop;
   if (previousResizeObserver) globalThis.ResizeObserver = previousResizeObserver;
   else delete (globalThis as { ResizeObserver?: unknown }).ResizeObserver;
   await dom.restore();
@@ -131,27 +174,96 @@ describe("sidebar-prefs persistence and default collapsed state", () => {
   });
 });
 
-describe("collapsed layout, top-left cluster, chrome padding, toast placement & footer cleanup", () => {
-  test("renders collapsed by default with top-left cluster, rich pod tooltip, and --left-chrome-pad on <main>", () => {
+describe("persistent collapsed icon rail, macOS geometry, smooth transitions & zero --left-chrome-pad", () => {
+  test("renders persistent in-flow icon rail by default (56px on Linux/Windows/web) with workspace items, projects, utilities & no floating overlay", () => {
+    const projectThread = makeThread({
+      id: projectThreadId(projectAlpha.id),
+      projectId: projectAlpha.id,
+      title: projectAlpha.name,
+      unreadCount: 2,
+    });
+    const unreadChat = makeThread({ title: "Release prep", unreadCount: 3 });
     renderState({
       ...cleanShellState,
       streamOnline: true,
       origin: "https://pod.tailnet.ts.net:4242",
       pods: [{ id: "pod_1", name: "Mac Studio", status: "online", baseUrl: "https://pod.tailnet.ts.net:4242", isAnchor: true, capabilities: { os: "darwin", arch: "arm64", browsers: [] } } as never],
       connectedPodId: "pod_1",
+      webApps: [slackApp],
+      appUnread: { app_slack: 4 },
+      browserTabs: [tab({ tabId: 1, title: "Docs" }), tab({ tabId: 2, title: "Issues" })],
+      projects: [projectAlpha],
+      threads: [projectThread, unreadChat],
+      quiet: QuietTimeConfig.parse({ enabled: true, startHour: 22, endHour: 8, timezone: "UTC" }),
     });
+
+    expect(collapsedRailWidth("web")).toBe(SIDEBAR_RAIL_WIDTH_DEFAULT);
+    expect(collapsedRailWidth("desktop")).toBe(SIDEBAR_RAIL_WIDTH_DEFAULT);
+    expect(collapsedRailWidth("mac")).toBe(SIDEBAR_RAIL_WIDTH_MAC);
+
     const html = renderToStaticMarkup(<AppShell />);
-    expect(html).not.toContain("data-app-sidebar");
+    const asideTag = html.match(/<aside[^>]*>/)?.[0] ?? "";
+    expect(asideTag).toContain('data-app-sidebar="true"');
+    expect(asideTag).toContain('data-sidebar-collapsed="true"');
+    expect(asideTag).toContain('style="width:56px"');
+    expect(asideTag).toContain("w-[56px]");
+    expect(asideTag).toContain("shrink-0");
+    expect(asideTag).toContain("overflow-hidden");
+    expect(asideTag).toContain("transition-[width]");
+    expect(asideTag).toContain("duration-200");
+    expect(asideTag).toContain("ease-[cubic-bezier(0.22,1,0.36,1)]");
+    expect(asideTag).toContain("motion-reduce:transition-none");
+    expect(asideTag).not.toContain("fixed");
+
+    // No ResizeHandle when collapsed, no floating collapsed overlay cluster, no --left-chrome-pad hack.
     expect(html).not.toContain('aria-label="Resize sidebar"');
-    expect(html).toContain('data-sidebar-collapsed-controls="true"');
+    expect(html).not.toContain("data-sidebar-collapsed-controls");
+    expect(html).not.toContain("--left-chrome-pad");
+
+    // Top controls: Expand toggle, Live status dot with rich pod tooltip, Search button.
     expect(html).toContain('data-sidebar-toggle="expand"');
-    expect(html).toContain('data-collapsed-search="true"');
     expect(html).toContain('data-collapsed-status="true"');
+    expect(html).toContain('data-collapsed-search="true"');
     expect(html).toContain("Mac Studio · Live · https://pod.tailnet.ts.net:4242");
-    expect(html).toContain("--left-chrome-pad:84px");
+
+    // Middle rail: Workspace items (Slack, Browser with tab count, Board, Apps), Chat, divider + Projects.
+    expect(html).toContain('data-rail-item="app:app_slack"');
+    expect(html).toContain('data-rail-item="section:browser"');
+    expect(html).toContain('data-browser-tab-count="true"');
+    expect(html).toContain('data-rail-item="section:board"');
+    expect(html).toContain('data-rail-item="section:apps"');
+    expect(html).toContain('data-rail-item="section:agents"');
+    expect(html).toContain('data-rail-projects-divider="true"');
+    expect(html).toContain(`data-rail-project="${projectAlpha.id}"`);
+    expect(html).toContain(`color:${projectAlpha.color}`);
+    expect(html).toContain('data-rail-project-unread="true"');
+
+    // Bottom utilities: Ask Helm, Quiet Time (with indicator dot), Clips, Settings — NO Memory, NO pod footer.
+    expect(html).toContain('data-ask-agent-sidebar="true"');
+    expect(html).toContain('data-rail-quiet-time="true"');
+    expect(html).toContain("data-quiet-indicator=");
+    expect(html).toContain('data-rail-clips="true"');
+    expect(html).toContain('data-rail-settings="true"');
+    expect(html).not.toContain(">Memory<");
+    expect(html).not.toContain("Open pod connection settings.");
   });
 
-  test("headers honor var(--left-chrome-pad, 0px) across ViewHeader, HorizontalTabBar, ChatTabBar and BrowserView", () => {
+  test("renders 76px collapsed icon rail with 44px macOS traffic-light drag spacer on macOS Electron", () => {
+    window.helmDesktop = { platform: "darwin", onShortcut: () => () => {} } as unknown as HelmDesktopBridge;
+    renderState({ ...cleanShellState, webApps: [slackApp], projects: [projectAlpha] });
+
+    const html = renderToStaticMarkup(<AppShell />);
+    const asideTag = html.match(/<aside[^>]*>/)?.[0] ?? "";
+    expect(asideTag).toContain('data-app-sidebar="true"');
+    expect(asideTag).toContain('data-sidebar-collapsed="true"');
+    expect(asideTag).toContain('style="width:76px"');
+    expect(asideTag).toContain("w-[76px]");
+    expect(html).toContain('data-drag-region="true" data-rail-drag-spacer="true" class="h-[44px] w-full shrink-0"');
+    expect(html).not.toContain("data-sidebar-collapsed-controls");
+    expect(html).not.toContain("--left-chrome-pad");
+  });
+
+  test("main headers sit flush next to the in-flow rail without --left-chrome-pad offsets", () => {
     renderState({
       mode: "live",
       section: "browser",
@@ -159,25 +271,36 @@ describe("collapsed layout, top-left cluster, chrome padding, toast placement & 
       browserTabs: [tab({ tabId: 1, title: "Docs" })],
       webApps: [slackApp],
     });
-    expect(renderToStaticMarkup(<ViewHeader title="Board" />)).toContain("pl-[calc(1.25rem+var(--left-chrome-pad,0px))]");
-    expect(renderToStaticMarkup(<HorizontalTabBar target={{ kind: "section", section: "browser", key: "section:browser" }} docked />))
-      .toContain("pl-[calc(0.5rem+var(--left-chrome-pad,0px))]");
-    expect(renderToStaticMarkup(
+    const viewHeader = renderToStaticMarkup(<ViewHeader title="Board" />);
+    expect(viewHeader).toContain("pl-5");
+    expect(viewHeader).not.toContain("--left-chrome-pad");
+
+    const horizBar = renderToStaticMarkup(<HorizontalTabBar target={{ kind: "section", section: "browser", key: "section:browser" }} docked />);
+    expect(horizBar).toContain("pl-2");
+    expect(horizBar).not.toContain("--left-chrome-pad");
+
+    const chatBar = renderToStaticMarkup(
       <ChatTabBar
         tabs={[]} draft={false} totalChats={0} unreadCount={0} allChatsOpen={false}
         onToggleAllChats={() => {}} titleOf={() => ""} liveThreadIds={new Set()} t3LiveThreadIds={new Set()} waitingThreadIds={new Set()}
         onSelectTab={() => {}} onCloseTab={() => {}} onNewChat={() => {}} showSession={false} onToggleSession={() => {}} liveSessionCount={0}
       />,
-    )).toContain("pl-[calc(0.5rem+var(--left-chrome-pad,0px))]");
+    );
+    expect(chatBar).toContain("pl-2");
+    expect(chatBar).not.toContain("--left-chrome-pad");
 
-    // Browser start page (no tabs) and single-tab Web App top chrome both honor --left-chrome-pad.
     renderState({ section: "browser", browserTabs: [] });
-    expect(renderToStaticMarkup(<BrowserView />)).toContain("pl-[calc(0.75rem+var(--left-chrome-pad,0px))]");
+    const browserEmpty = renderToStaticMarkup(<BrowserView />);
+    expect(browserEmpty).toContain("pl-3");
+    expect(browserEmpty).not.toContain("--left-chrome-pad");
+
     renderState({ section: "app", activeAppId: "app_slack", webApps: [slackApp], browserTabs: [tab({ tabId: 2, appId: "app_slack" })] });
-    expect(renderToStaticMarkup(<BrowserView />)).toContain("pl-[calc(0.75rem+var(--left-chrome-pad,0px))]");
+    const appChrome = renderToStaticMarkup(<BrowserView />);
+    expect(appChrome).toContain("pl-3");
+    expect(appChrome).not.toContain("--left-chrome-pad");
   });
 
-  test("toastPlacement uses top placement when sidebar is hidden over a native tab", () => {
+  test("toastPlacement uses top placement when sidebar is collapsed over a native tab", () => {
     expect(toastPlacement({ native: true, dialogOpen: false, sidebarVisible: false })).toBe("top");
     expect(toastPlacement({ native: true, dialogOpen: false, sidebarVisible: true })).toBe("sidebar");
     expect(toastPlacement({ native: false, dialogOpen: false, sidebarVisible: false })).toBe("center");
@@ -195,7 +318,8 @@ describe("collapsed layout, top-left cluster, chrome padding, toast placement & 
     useSidebarPrefs.setState({ collapsed: false });
     const html = renderToStaticMarkup(<AppShell />);
     expect(html).toContain('data-app-sidebar="true"');
-    expect(html).toContain("--left-chrome-pad:0px");
+    expect(html).toContain('data-sidebar-collapsed="false"');
+    expect(html).not.toContain("--left-chrome-pad");
     expect(html).toContain('data-sidebar-toggle="collapse"');
     expect(html).toContain("Studio Pod · Live · https://my-pod.ts.net");
     expect(html).toContain(">Ask Helm<");
@@ -208,7 +332,7 @@ describe("collapsed layout, top-left cluster, chrome padding, toast placement & 
     expect(html).not.toContain('aria-label="Toggle theme"');
   });
 
-  test("peek expansion renders in-flow and disables width transition while native tab is visible", () => {
+  test("smooth width transition stays active during peek & native browser views, and disables ONLY while actively dragging ResizeHandle", async () => {
     const fakeNative = { setBounds() {}, openDevTools: async () => {} } as unknown as DesktopBrowserApi;
     renderState({
       mode: "live",
@@ -220,14 +344,275 @@ describe("collapsed layout, top-left cluster, chrome padding, toast placement & 
       sidebarFocused: true,
     });
     useSidebarPrefs.setState({ collapsed: true });
-    const html = renderToStaticMarkup(<AppShell />);
-    const asideTag = html.match(/<aside[^>]*>/)?.[0] ?? "";
+    const peekHtml = renderToStaticMarkup(<AppShell />);
+    const asideTag = peekHtml.match(/<aside[^>]*>/)?.[0] ?? "";
     expect(asideTag).toContain('data-app-sidebar="true"');
+    expect(asideTag).toContain('data-sidebar-collapsed="false"');
     expect(asideTag).toContain('data-sidebar-peek="true"');
     expect(asideTag).toContain('data-sidebar-focused="true"');
     expect(asideTag).not.toContain("fixed");
-    expect(asideTag).not.toContain("transition-[width]");
-    expect(html).toContain('data-sidebar-toggle="pin"');
+    expect(asideTag).toContain("transition-[width]");
+    expect(asideTag).toContain("overflow-hidden");
+    expect(asideTag).toContain("motion-reduce:transition-none");
+    expect(peekHtml).toContain('data-sidebar-toggle="pin"');
+
+    // Mount expanded sidebar and drag ResizeHandle: transition-[width] disables during drag and returns on pointerup.
+    useSidebarPrefs.setState({ collapsed: false });
+    useHelmStore.setState({ ...cleanShellState });
+    const { container } = await dom.mount(<AppShell />);
+    const aside = () => container.querySelector<HTMLElement>("[data-app-sidebar]")!;
+    const handle = container.querySelector<HTMLElement>('[aria-label="Resize sidebar"]')!;
+    expect(aside().className).toContain("transition-[width]");
+    expect(aside().className).toContain("motion-reduce:transition-none");
+
+    await act(async () => {
+      handle.dispatchEvent(new MouseEvent("mousedown", { button: 0, clientX: 228, bubbles: true, cancelable: true }));
+    });
+    expect(aside().getAttribute("data-sidebar-resizing")).toBe("true");
+    expect(aside().className).not.toContain("transition-[width]");
+
+    await act(async () => {
+      window.dispatchEvent(new MouseEvent("mouseup", { button: 0, clientX: 260, bubbles: true }));
+    });
+    expect(aside().getAttribute("data-sidebar-resizing")).toBeNull();
+    expect(aside().className).toContain("transition-[width]");
+  });
+
+  test("NativeBrowserViewport forwards ResizeObserver bounds immediately and skips redundant identical rounded rects", async () => {
+    const calls: DesktopTabBounds[] = [];
+    let roCallback: ResizeObserverCallback | undefined;
+    const prevRo = globalThis.ResizeObserver;
+    globalThis.ResizeObserver = class {
+      constructor(cb: ResizeObserverCallback) { roCallback = cb; }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    } as unknown as typeof ResizeObserver;
+
+    try {
+      const fakeNative = {
+        setBounds: (b: DesktopTabBounds) => { calls.push(b); },
+        openDevTools: async () => {},
+      } as unknown as DesktopBrowserApi;
+      useHelmStore.setState({
+        ...cleanShellState,
+        section: "browser",
+        activeBrowserTabId: 7,
+        browserTabs: [tab({ tabId: 7 })],
+        nativeBrowser: fakeNative,
+      });
+
+      const { container } = await dom.mount(<NativeBrowserViewport tabId={7} />);
+      const el = container.querySelector<HTMLDivElement>('[data-native-tab="7"]')!;
+      let left = 56;
+      let width = 944;
+      el.getBoundingClientRect = () => ({ left, top: 44, width, height: 700, right: left + width, bottom: 744, x: left, y: 44, toJSON: () => ({}) } as DOMRect);
+
+      calls.length = 0;
+      roCallback?.([], {} as ResizeObserver);
+      expect(calls).toEqual([{ tabId: 7, x: 56, y: 44, width: 944, height: 700, visible: true }]);
+
+      // Same rounded bounds → deduplicated (no redundant IPC).
+      left = 56.2;
+      width = 943.8;
+      roCallback?.([], {} as ResizeObserver);
+      expect(calls).toHaveLength(1);
+
+      // Next animation frame of width transition → sent immediately in ResizeObserver callback.
+      left = 112;
+      width = 888;
+      roCallback?.([], {} as ResizeObserver);
+      expect(calls).toHaveLength(2);
+      expect(calls[1]).toEqual({ tabId: 7, x: 112, y: 44, width: 888, height: 700, visible: true });
+    } finally {
+      globalThis.ResizeObserver = prevRo;
+    }
+  });
+});
+
+describe("direct icon clicks & navModHeld keycaps in collapsed icon rail", () => {
+  test("clicking workspace, project, search, status, and utility icons in the collapsed rail navigates directly without expanding", async () => {
+    const openedProjects: string[] = [];
+    const projectThread = makeThread({
+      id: projectThreadId(projectAlpha.id),
+      projectId: projectAlpha.id,
+      title: projectAlpha.name,
+    });
+    const liveRun = AgentRun.parse({
+      id: newId("run"),
+      agentId: role.id,
+      threadId: projectThread.id,
+      podId: newId("pod"),
+      status: "running",
+      model: "claude-sonnet-4-6",
+    });
+
+    useHelmStore.setState({
+      ...cleanShellState,
+      section: "board",
+      webApps: [slackApp],
+      browserTabs: [
+        tab({ tabId: 10, title: "Docs" }),
+        tab({ tabId: 20, title: "Slack", url: "https://app.slack.com/", appId: "app_slack" }),
+      ],
+      projects: [projectAlpha],
+      threads: [projectThread],
+      runs: [liveRun],
+      openProjectChat: async (projectId) => {
+        openedProjects.push(projectId);
+        useHelmStore.setState({ section: "agents", threadId: projectThread.id, chatDraft: false });
+        return projectThread;
+      },
+      refreshBrowserState: async () => {},
+    });
+
+    const { container } = await dom.mount(<AppShell />);
+    const aside = container.querySelector<HTMLElement>("[data-app-sidebar]")!;
+    expect(aside.getAttribute("data-sidebar-collapsed")).toBe("true");
+    expect(container.querySelector("[data-rail-project-live]")).not.toBeNull();
+
+    // Workspace items
+    await click(container.querySelector<HTMLButtonElement>('[data-rail-item="app:app_slack"]')!);
+    expect(useHelmStore.getState()).toMatchObject({ section: "app", activeAppId: "app_slack" });
+    expect(useSidebarPrefs.getState().collapsed).toBe(true);
+
+    await click(container.querySelector<HTMLButtonElement>('[data-rail-item="section:browser"]')!);
+    expect(useHelmStore.getState().section).toBe("browser");
+
+    await click(container.querySelector<HTMLButtonElement>('[data-rail-item="section:apps"]')!);
+    expect(useHelmStore.getState().section).toBe("apps");
+
+    await click(container.querySelector<HTMLButtonElement>('[data-rail-item="section:agents"]')!);
+    expect(useHelmStore.getState().section).toBe("agents");
+
+    await click(container.querySelector<HTMLButtonElement>('[data-rail-item="section:board"]')!);
+    expect(useHelmStore.getState().section).toBe("board");
+
+    // Project icon calls openProjectChat(p.id) and highlights that project icon.
+    await click(container.querySelector<HTMLButtonElement>(`[data-rail-project="${projectAlpha.id}"]`)!);
+    expect(openedProjects).toEqual([projectAlpha.id]);
+    expect(container.querySelector(`[data-rail-project="${projectAlpha.id}"]`)?.getAttribute("aria-current")).toBe("page");
+
+    // Bottom utilities & top controls
+    await click(container.querySelector<HTMLButtonElement>("[data-rail-clips]")!);
+    expect(useHelmStore.getState().section).toBe("clips");
+
+    await click(container.querySelector<HTMLButtonElement>("[data-rail-quiet-time]")!);
+    expect(useHelmStore.getState()).toMatchObject({ section: "settings", settingsTab: "quiet" });
+
+    await click(container.querySelector<HTMLButtonElement>("[data-collapsed-status]")!);
+    expect(useHelmStore.getState()).toMatchObject({ section: "settings", settingsTab: "pods" });
+
+    await click(container.querySelector<HTMLButtonElement>("[data-rail-settings]")!);
+    expect(useHelmStore.getState().section).toBe("settings");
+
+    await click(container.querySelector<HTMLButtonElement>("[data-ask-agent-sidebar]")!);
+    expect(useHelmStore.getState().section).toBe("agents");
+
+    // Search opens Command Palette without expanding sidebar.
+    await click(container.querySelector<HTMLButtonElement>("[data-collapsed-search]")!);
+    expect(document.querySelector("dialog[open]")).not.toBeNull();
+    expect(useSidebarPrefs.getState().collapsed).toBe(true);
+  });
+
+  test("holding ⌘ / Ctrl (navModHeld) in collapsed rail shows Ask Helm ⌘J, Search ⌘P, and workspace ScopeBadges in global scope", async () => {
+    useHelmStore.setState({
+      ...cleanShellState,
+      section: "board",
+      webApps: [slackApp],
+      sidebarOrder: [],
+      navModHeld: false,
+    });
+    const { container } = await dom.mount(<AppShell />);
+    expect(container.querySelector("[data-ask-helm-badge]")).toBeNull();
+    expect(container.querySelector("[data-search-badge]")).toBeNull();
+    expect(container.querySelectorAll("[data-scope-badge]").length).toBe(0);
+
+    await act(async () => { useHelmStore.setState({ navModHeld: true }); });
+    const askBadge = container.querySelector("[data-ask-helm-badge]");
+    expect(askBadge?.textContent).toBe(macKeys ? "⌘J" : "Ctrl+J");
+    expect(container.querySelector("[data-search-badge]")?.textContent).toBe(macKeys ? "⌘P" : "Ctrl+P");
+    // Workspace order: Slack (1), Browser (2), Board (3), Apps (4), Chat (5).
+    const badges = [...container.querySelectorAll("[data-scope-badge]")].map((el) => el.getAttribute("data-scope-badge"));
+    expect(badges).toEqual(["1", "2", "3", "4", "5"]);
+
+    // When locked onto multi-tab Browser (item scope), workspace ScopeBadges hide while Ask Helm & Search stay visible.
+    await act(async () => {
+      useHelmStore.setState({
+        section: "browser",
+        navScope: "item",
+        activeBrowserTabId: 10,
+        browserTabs: [tab({ tabId: 10, title: "A" }), tab({ tabId: 11, title: "B" })],
+      });
+    });
+    const railBadges = container.querySelectorAll("[data-sidebar-rail] [data-scope-badge]");
+    expect(railBadges.length).toBe(0);
+    expect(container.querySelector("[data-sidebar-rail] [data-ask-helm-badge]")).not.toBeNull();
+    expect(container.querySelector("[data-sidebar-rail] [data-search-badge]")).not.toBeNull();
+  });
+});
+
+describe("macOS drag-region clickability regression", () => {
+  test("styles.css exempts interactive controls inside [data-drag-region] and standalone [data-no-drag]", () => {
+    const css = readFileSync(resolve(import.meta.dir, "../styles.css"), "utf8");
+    expect(css).toContain("[data-drag-region] { -webkit-app-region: drag; }");
+    expect(css).toContain("[data-drag-region] button");
+    expect(css).toContain("[data-drag-region] a");
+    expect(css).toContain("[data-drag-region] input");
+    expect(css).toContain('[data-drag-region] [role="button"]');
+    expect(css).toContain("[data-no-drag]");
+    expect(css).toContain("-webkit-app-region: no-drag");
+  });
+
+  test("top-bar and rail interactive controls are never inside an un-exempted drag region or overlapped by a fixed cluster on macOS", async () => {
+    window.helmDesktop = { platform: "darwin", onShortcut: () => () => {} } as unknown as HelmDesktopBridge;
+    useHelmStore.setState({ ...cleanShellState, webApps: [slackApp], projects: [projectAlpha] });
+
+    // Collapsed rail on macOS
+    const { container } = await dom.mount(<AppShell />);
+    expect(container.querySelector("[data-sidebar-collapsed-controls]")).toBeNull();
+    const dragSpacer = container.querySelector("[data-rail-drag-spacer]");
+    expect(dragSpacer?.getAttribute("data-drag-region")).toBe("true");
+    expect(dragSpacer?.querySelector("button")).toBeNull();
+
+    const collapsedControls = container.querySelectorAll<HTMLButtonElement>("[data-sidebar-rail] button");
+    expect(collapsedControls.length).toBeGreaterThanOrEqual(8);
+    for (const button of collapsedControls) {
+      expect(button.closest("[data-drag-region]")).toBeNull();
+      expect(button.hasAttribute("data-no-drag")).toBe(true);
+    }
+
+    // Expanded sidebar on macOS: header buttons sit outside [data-drag-region] and carry data-no-drag.
+    await act(async () => { useSidebarPrefs.getState().setSidebarCollapsed(false); });
+    const headerButtons = container.querySelectorAll<HTMLButtonElement>("[data-sidebar-header] button");
+    expect(headerButtons.length).toBeGreaterThanOrEqual(4);
+    for (const button of headerButtons) {
+      expect(button.closest("[data-drag-region]")).toBeNull();
+      expect(button.hasAttribute("data-no-drag")).toBe(true);
+    }
+    const sidebarDragSpacers = container.querySelectorAll("[data-sidebar-header] [data-drag-region]");
+    expect(sidebarDragSpacers.length).toBeGreaterThanOrEqual(2);
+    for (const spacer of sidebarDragSpacers) {
+      expect(spacer.querySelector("button")).toBeNull();
+    }
+
+    // Main header bars (HorizontalTabBar, ChatTabBar, BrowserView) also mark interactive controls data-no-drag.
+    renderState({
+      ...cleanShellState,
+      section: "browser",
+      activeBrowserTabId: 1,
+      browserTabs: [tab({ tabId: 1, title: "Docs" })],
+    });
+    expect(renderToStaticMarkup(<HorizontalTabBar target={{ kind: "section", section: "browser", key: "section:browser" }} docked />))
+      .toContain('data-no-drag="true"');
+    expect(renderToStaticMarkup(
+      <ChatTabBar
+        tabs={[]} draft={false} totalChats={0} unreadCount={0} allChatsOpen={false}
+        onToggleAllChats={() => {}} titleOf={() => ""} liveThreadIds={new Set()} t3LiveThreadIds={new Set()} waitingThreadIds={new Set()}
+        onSelectTab={() => {}} onCloseTab={() => {}} onNewChat={() => {}} showSession={false} onToggleSession={() => {}} liveSessionCount={0}
+      />,
+    )).toContain('data-no-drag="true"');
+    expect(renderToStaticMarkup(<BrowserView />)).toContain('data-no-drag="true"');
   });
 });
 
@@ -281,29 +666,37 @@ describe("⌘\\ toggle, ⌘⌘ peek-expand + keyboard focus, Arrow/Enter/Esc, po
     });
   };
 
-  test("⌘\\ toggles collapsed sidebar and pins open when currently peek-open", async () => {
+  test("⌘\\ toggles between collapsed icon rail and expanded sidebar on the same <aside>, and pins when peek-open", async () => {
     useHelmStore.setState({ ...cleanShellState });
     const { container } = await dom.mount(<AppShell />);
     expect(useSidebarPrefs.getState().collapsed).toBe(true);
-    expect(container.querySelector("[data-app-sidebar]")).toBeNull();
+    const aside = container.querySelector<HTMLElement>("[data-app-sidebar]")!;
+    expect(aside).not.toBeNull();
+    expect(aside.getAttribute("data-sidebar-collapsed")).toBe("true");
+    expect(container.querySelector('[aria-label="Resize sidebar"]')).toBeNull();
 
-    // ⌘\ expands
+    // ⌘\ expands the exact same <aside> element (smooth width transition, never unmounted/remounted).
     await act(async () => {
       window.dispatchEvent(new KeyboardEvent("keydown", { key: "\\", metaKey: macKeys, ctrlKey: !macKeys, bubbles: true, cancelable: true }));
     });
     expect(useSidebarPrefs.getState().collapsed).toBe(false);
-    expect(container.querySelector("[data-app-sidebar]")).not.toBeNull();
+    expect(container.querySelector("[data-app-sidebar]") === aside).toBe(true);
+    expect(aside.getAttribute("data-sidebar-collapsed")).toBe("false");
+    expect(container.querySelector('[aria-label="Resize sidebar"]')).not.toBeNull();
 
-    // ⌘\ collapses again
+    // ⌘\ collapses back to the icon rail on the same <aside>.
     await act(async () => {
       window.dispatchEvent(new KeyboardEvent("keydown", { key: "\\", metaKey: macKeys, ctrlKey: !macKeys, bubbles: true, cancelable: true }));
     });
     expect(useSidebarPrefs.getState().collapsed).toBe(true);
-    expect(container.querySelector("[data-app-sidebar]")).toBeNull();
+    expect(container.querySelector("[data-app-sidebar]") === aside).toBe(true);
+    expect(aside.getAttribute("data-sidebar-collapsed")).toBe("true");
+    expect(container.querySelector('[aria-label="Resize sidebar"]')).toBeNull();
 
     // While peek-open, clicking Pin (or ⌘\) pins the sidebar open permanently.
     await act(async () => { useHelmStore.getState().openSidebarFocus(); });
     expect(useHelmStore.getState()).toMatchObject({ sidebarPeekOpen: true, sidebarFocused: true });
+    expect(aside.getAttribute("data-sidebar-collapsed")).toBe("false");
     expect(container.querySelector('[data-sidebar-toggle="pin"]')).not.toBeNull();
     await click(container.querySelector<HTMLButtonElement>('[data-sidebar-toggle="pin"]')!);
     expect(useSidebarPrefs.getState().collapsed).toBe(false);
@@ -317,7 +710,7 @@ describe("⌘\\ toggle, ⌘⌘ peek-expand + keyboard focus, Arrow/Enter/Esc, po
     expect(useHelmStore.getState()).toMatchObject({ sidebarPeekOpen: false, sidebarFocused: false });
   });
 
-  test("double-tap ⌘⌘ peeks open collapsed sidebar, calls focusShell, focuses active nav button, supports Arrow/Home/End/Enter, Esc, 2nd ⌘⌘, pointerdown, and ⌘1", async () => {
+  test("double-tap ⌘⌘ peeks open collapsed rail, calls focusShell, focuses active nav button, supports Arrow/Home/End/Enter, Esc, 2nd ⌘⌘, pointerdown, and ⌘1", async () => {
     let now = 1_000;
     navDoubleTap.useClock(() => now);
     const focusCalls: string[] = [];
@@ -349,13 +742,15 @@ describe("⌘\\ toggle, ⌘⌘ peek-expand + keyboard focus, Arrow/Enter/Esc, po
     });
 
     const { container } = await dom.mount(<AppShell />);
+    const aside = container.querySelector<HTMLElement>("[data-app-sidebar]")!;
+    expect(aside.getAttribute("data-sidebar-collapsed")).toBe("true");
 
     // Content focus (!sidebarFocused): ⌘2 switches horizontal Browser tab (Tab B), does NOT leave Browser.
     expect(effectiveNavScope(useHelmStore.getState())).toBe("item");
     expect(handleSectionNumberShortcut("2", useHelmStore.getState())).toBe(true);
     expect(useHelmStore.getState()).toMatchObject({ section: "browser", activeBrowserTabId: 11 });
 
-    // Double-tap ⌘⌘: expands collapsed sidebar in peek mode, focuses shell & active nav button.
+    // Double-tap ⌘⌘: expands collapsed rail in peek mode, focuses shell & active nav button.
     const doubleTap = async () => {
       await act(async () => { window.dispatchEvent(modEvent("keydown")); });
       now += 40;
@@ -367,8 +762,8 @@ describe("⌘\\ toggle, ⌘⌘ peek-expand + keyboard focus, Arrow/Enter/Esc, po
     await doubleTap();
     expect(useHelmStore.getState()).toMatchObject({ sidebarFocused: true, sidebarPeekOpen: true, navScope: "global" });
     expect(focusCalls).toContain("focusShell");
-    const aside = container.querySelector("[data-app-sidebar]");
-    expect(aside).not.toBeNull();
+    expect(container.querySelector("[data-app-sidebar]") === aside).toBe(true);
+    expect(aside.getAttribute("data-sidebar-collapsed")).toBe("false");
     const buttons = getSidebarNavButtons(aside);
     expect(buttons.length).toBeGreaterThan(3);
     const expectedActive = buttons.find((b) => b.getAttribute("aria-current") === "page") ?? buttons[0] ?? null;
@@ -388,28 +783,30 @@ describe("⌘\\ toggle, ⌘⌘ peek-expand + keyboard focus, Arrow/Enter/Esc, po
     await act(async () => { window.dispatchEvent(new KeyboardEvent("keydown", { key: "Home", bubbles: true, cancelable: true })); });
     expect(document.activeElement === buttons[0]).toBe(true);
 
-    // Escape closes peek, exits sidebar focus, restores item scope, and refocuses active native tab.
+    // Escape closes peek, returns cleanly to collapsed icon rail, restores item scope, and refocuses active native tab.
     focusCalls.length = 0;
     await act(async () => { window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })); });
     expect(useHelmStore.getState()).toMatchObject({ sidebarFocused: false, sidebarPeekOpen: false, navScope: "item" });
-    expect(container.querySelector("[data-app-sidebar]")).toBeNull();
+    expect(aside.getAttribute("data-sidebar-collapsed")).toBe("true");
     expect(focusCalls).toEqual(["focusTab:11"]);
 
-    // ⌘⌘ again → then 2nd ⌘⌘ closes peek and refocuses native tab.
+    // ⌘⌘ again → then 2nd ⌘⌘ closes peek back to icon rail and refocuses native tab.
     focusCalls.length = 0;
     now += 500;
     await doubleTap();
     now += 40;
     await act(async () => { window.dispatchEvent(modEvent("keyup")); });
     expect(useHelmStore.getState().sidebarFocused).toBe(true);
+    expect(aside.getAttribute("data-sidebar-collapsed")).toBe("false");
     now += 500;
     await doubleTap();
     now += 40;
     await act(async () => { window.dispatchEvent(modEvent("keyup")); });
     expect(useHelmStore.getState()).toMatchObject({ sidebarFocused: false, sidebarPeekOpen: false, navScope: "item" });
+    expect(aside.getAttribute("data-sidebar-collapsed")).toBe("true");
     expect(focusCalls).toEqual(["focusShell", "focusTab:11"]);
 
-    // ⌘⌘ → pointerdown inside <main> closes peek & restores scope WITHOUT stealing focus via focusTab.
+    // ⌘⌘ → pointerdown inside <main> closes peek back to icon rail & restores scope WITHOUT stealing focus via focusTab.
     focusCalls.length = 0;
     now += 500;
     await doubleTap();
@@ -418,9 +815,10 @@ describe("⌘\\ toggle, ⌘⌘ peek-expand + keyboard focus, Arrow/Enter/Esc, po
     const main = container.querySelector("main")!;
     await act(async () => { main.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, cancelable: true })); });
     expect(useHelmStore.getState()).toMatchObject({ sidebarFocused: false, sidebarPeekOpen: false, navScope: "item" });
+    expect(aside.getAttribute("data-sidebar-collapsed")).toBe("true");
     expect(focusCalls).toEqual(["focusShell"]);
 
-    // ⌘⌘ (still holding 2nd ⌘) + ⌘1 activates Workspace #1 (Slack), exits peek & refocuses Slack tab.
+    // ⌘⌘ (still holding 2nd ⌘) + ⌘1 activates Workspace #1 (Slack), returns to icon rail & refocuses Slack tab.
     focusCalls.length = 0;
     now += 500;
     await doubleTap();
@@ -429,21 +827,22 @@ describe("⌘\\ toggle, ⌘⌘ peek-expand + keyboard focus, Arrow/Enter/Esc, po
       window.dispatchEvent(new KeyboardEvent("keydown", { key: "1", metaKey: macKeys, ctrlKey: !macKeys, bubbles: true, cancelable: true }));
     });
     expect(useHelmStore.getState()).toMatchObject({ section: "app", activeAppId: "app_slack", sidebarFocused: false, sidebarPeekOpen: false });
+    expect(aside.getAttribute("data-sidebar-collapsed")).toBe("true");
     expect(focusCalls).toContain("focusTab:20");
 
-    // ⌘⌘ → rove to Board button and press Enter → navigates to Board and closes peek.
+    // ⌘⌘ → rove to Board button and press Enter → navigates to Board and returns to icon rail.
     now += 40;
     await act(async () => { window.dispatchEvent(modEvent("keyup")); });
     now += 500;
     await doubleTap();
     now += 40;
     await act(async () => { window.dispatchEvent(modEvent("keyup")); });
-    const boardBtn = getSidebarNavButtons(container.querySelector("[data-app-sidebar]")).find((b) => b.textContent?.includes("Board"))!;
+    const boardBtn = getSidebarNavButtons(aside).find((b) => b.textContent?.includes("Board"))!;
     expect(boardBtn).toBeDefined();
     boardBtn.focus();
     await act(async () => { window.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })); });
     expect(useHelmStore.getState()).toMatchObject({ section: "board", sidebarFocused: false, sidebarPeekOpen: false });
-    expect(container.querySelector("[data-app-sidebar]")).toBeNull();
+    expect(aside.getAttribute("data-sidebar-collapsed")).toBe("true");
   });
 
   test("single-tab Browser falls back to global Workspace items on Cmd+1..9 (MIN_SCOPED_TABS = 2)", () => {

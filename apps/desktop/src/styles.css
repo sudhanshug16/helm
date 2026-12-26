@@ -181,7 +181,7 @@
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  .animate-pulse-dot, .animate-shimmer, .animate-indeterminate, .animate-rise-in { animation: none; }
+  .animate-pulse-dot, .animate-fade-in, .animate-shimmer, .animate-indeterminate, .animate-rise-in { animation: none; }
 }
 
 @layer base {
@@ -234,7 +234,20 @@
 
 /* Window drag regions (Helm Desktop's frameless / hidden-inset title bar). Controls inside stay clickable. */
 [data-drag-region] { -webkit-app-region: drag; }
-[data-drag-region] :is(button, a, input, select, textarea, label, summary, form, [role="button"], [role="tab"], [role="menuitem"], [contenteditable="true"], [tabindex]:not([tabindex="-1"])) {
+[data-drag-region] button,
+[data-drag-region] a,
+[data-drag-region] input,
+[data-drag-region] select,
+[data-drag-region] textarea,
+[data-drag-region] label,
+[data-drag-region] summary,
+[data-drag-region] form,
+[data-drag-region] [role="button"],
+[data-drag-region] [role="tab"],
+[data-drag-region] [role="menuitem"],
+[data-drag-region] [contenteditable="true"],
+[data-drag-region] [tabindex]:not([tabindex="-1"]),
+[data-no-drag] {
   -webkit-app-region: no-drag;
 }
 

@@ -112,7 +112,7 @@ function useHeaderPopoutKey(): PopoutKey | undefined {
 export function ViewHeader({ title, icon: Icon, children, meta }: { title: string; icon?: LucideIcon; children?: ReactNode; meta?: ReactNode }) {
   const popoutKey = useHeaderPopoutKey();
   const popOutTarget = useHelmStore((state) => state.popOutTarget);
-  return <header data-drag-region className="flex h-[52px] shrink-0 items-center gap-3 border-b border-line pr-[calc(1.25rem+var(--wc-pad,0px))] pl-[calc(1.25rem+var(--left-chrome-pad,0px))]">
+  return <header data-drag-region className="flex h-[52px] shrink-0 items-center gap-3 border-b border-line pr-[calc(1.25rem+var(--wc-pad,0px))] pl-5">
     <div data-drag-region className="flex min-w-0 items-center gap-2">
       {Icon && <Icon size={15} strokeWidth={1.8} className="text-fg-3" />}
       <h1 data-drag-region className="truncate text-base font-semibold tracking-[-0.01em] text-fg">{title}</h1>
@@ -120,7 +120,7 @@ export function ViewHeader({ title, icon: Icon, children, meta }: { title: strin
     </div>
     <div data-drag-region className="ml-auto flex items-center gap-2">
       {children}
-      {popoutKey && <button type="button" className="icon-btn size-7 text-fg-3" data-header-popout={popoutKey}
+      {popoutKey && <button type="button" data-no-drag className="no-drag icon-btn size-7 text-fg-3" data-header-popout={popoutKey}
         title="Pop out into separate window" aria-label="Pop out into separate window"
         onClick={() => void popOutTarget(popoutKey).catch((error) => useHelmStore.getState().notify(errorText(error)))}>
         <PictureInPicture2 size={14} />

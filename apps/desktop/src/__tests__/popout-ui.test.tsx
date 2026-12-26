@@ -72,7 +72,7 @@ describe("Web App address bar chrome", () => {
     expect(header).toContain('aria-label="Forward in tab');
     expect(header).toContain('aria-label="Reload');
     // Away from home (`/client/T1/C2` vs `/client`): the Home button is enabled.
-    expect(header).toMatch(/<button type="button" class="icon-btn relative size-7" title="Back to Slack home" aria-label="Back to Slack home">/);
+    expect(header).toMatch(/<button type="button" data-no-drag="true" class="no-drag icon-btn relative size-7" title="Back to Slack home" aria-label="Back to Slack home">/);
     expect(header).toContain('aria-label="Address"');
     expect(header).toContain('value="https://app.slack.com/client/T1/C2"');
     expect(header).toContain("data-extension-actions");

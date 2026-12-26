@@ -814,3 +814,197 @@ export function AgentsNav(_props: { onCreate?: () => void } = {}) {
     </SidebarMenu>}
   </nav>;
 }
+
+const railButtonClass = (active: boolean, preserveIconColor = false) => cx(
+  "no-drag group relative flex size-9 shrink-0 items-center justify-center rounded-lg transition-colors duration-100",
+  active
+    ? "bg-active text-fg shadow-[0_1px_0_rgb(255_255_255/0.04)_inset]"
+    : preserveIconColor
+      ? "text-fg-2 hover:bg-hover hover:text-fg"
+      : "text-fg-3 hover:bg-hover hover:text-fg",
+);
+
+const railScopeBadgeClass = "pointer-events-none absolute -right-1 -bottom-1 z-10 h-[15px] px-1 text-[9.5px]";
+
+/**
+ * Compact vertical icon rail rendered inside `<aside data-app-sidebar data-sidebar-collapsed="true">`:
+ * every top-level Workspace item (pinned Web Apps, Browser, Board, Apps), Chat, and a divider followed
+ * by active Projects — all directly clickable, with unread/waiting/live indicators and `ScopeBadge`
+ * keycaps when ⌘ / Ctrl is held in global scope.
+ */
+export function CollapsedSidebarNav({ boardWaiting }: { boardWaiting: boolean }) {
+  const {
+    section, webApps, browserTabs, browserTabCount, activeAppId, appUnread, appBadges, sidebarOrder,
+    scopeDisplay, modHeld, navShortcuts, threads, runs, projects, threadId, chatDraft, secretRequests, t3Watches,
+    navigate, openWebApp, openBrowser, openChat, openProjectChat, notify,
+  } = useHelmStore(useShallow((s) => ({
+    section: s.section,
+    webApps: s.webApps,
+    browserTabs: s.browserTabs,
+    browserTabCount: browserTabCountOf(s.browserTabs),
+    activeAppId: s.section === "app" ? s.activeAppId : undefined,
+    appUnread: s.appUnread,
+    appBadges: s.appBadges,
+    sidebarOrder: s.sidebarOrder,
+    scopeDisplay: navScopeDisplay(s),
+    modHeld: s.navModHeld,
+    navShortcuts: s.navShortcuts,
+    threads: s.threads,
+    runs: s.runs,
+    projects: s.projects,
+    threadId: s.threadId,
+    chatDraft: s.chatDraft,
+    secretRequests: s.secretRequests,
+    t3Watches: s.t3Watches,
+    navigate: s.navigate,
+    openWebApp: s.openWebApp,
+    openBrowser: s.openBrowser,
+    openChat: s.openChat,
+    openProjectChat: s.openProjectChat,
+    notify: s.notify,
+  })));
+  const developerMode = useIsDeveloperMode();
+  const items = resolveSidebarItems(webApps, sidebarOrder);
+  const globalBadges = modHeld && scopeDisplay !== "item";
+  const fail = (error: unknown) => notify(errorText(error));
+  const mac = isMacPlatform();
+  const shortcutPrefix = mac ? "⌘" : "Ctrl+";
+
+  const recent = sidebarRecentChats(threads);
+  const unreadChatCount = recent.totalUnread;
+  const chatWaiting = [helmWaiting({ secretRequests })].filter(isWaiting);
+  const live = new Set(runs.filter((run) => !isTerminalRunStatus(run.status)).map((run) => run.threadId));
+  const t3Live = developerMode ? liveT3ThreadIds({ t3Watches }) : new Set<string>();
+  const visibleProjects = projects.filter((p) => !p.archivedAt);
+  const currentThread = threadId ? threads.find((thread) => thread.id === threadId) : undefined;
+  const projectChatActive = section === "agents" && !chatDraft
+    && Boolean(currentThread?.projectId && visibleProjects.some((p) => p.id === currentThread.projectId));
+  const projectThreadIds = new Set<string>();
+  for (const project of visibleProjects) {
+    const parsedId = ProjectId.safeParse(project.id);
+    const canonicalId = parsedId.success ? projectThreadId(parsedId.data) : undefined;
+    const projectThread = threads.find((t) =>
+      t.status === "active" && !t.handoff
+      && ((canonicalId && t.id === canonicalId) || (t.projectId === project.id && !t.parentThreadId)));
+    if (projectThread) projectThreadIds.add(projectThread.id);
+  }
+  const anyGeneralChatLive = [...live, ...t3Live].some((id) => !projectThreadIds.has(id));
+  const chatActive = section === "agents" && !projectChatActive;
+  const customChatShortcut = formatNavShortcut(navShortcuts[navShortcutKeyForSection("agents")], mac);
+  const chatShortcut = customChatShortcut
+    ? ` (${customChatShortcut})`
+    : items.length < 9 ? ` (${shortcutPrefix}${items.length + 1})` : "";
+
+  return <nav aria-label="Workspace" data-nav-scope={scopeDisplay === "item" ? "item" : "global"}
+    className="flex w-full flex-col items-center gap-1 px-2">
+    {items.map((entry, index) => {
+      const targetKey: NavShortcutTargetKey = entry.kind === "app"
+        ? navShortcutKeyForApp(entry.app.id)
+        : navShortcutKeyForSection(entry.sectionId);
+      const customShortcut = formatNavShortcut(navShortcuts[targetKey], mac);
+      const posShortcut = index < 9 ? `${shortcutPrefix}${index + 1}` : "";
+      const shortcut = customShortcut ? ` (${customShortcut})` : posShortcut ? ` (${posShortcut})` : "";
+      const badge = globalBadges ? <ScopeBadge index={index} className={railScopeBadgeClass} /> : null;
+
+      if (entry.kind === "app") {
+        const app = entry.app;
+        const mainTab = browserTabs.find((item) => item.appId === app.id);
+        const active = section === "app" && activeAppId === app.id;
+        const liveBadge = appBadges[app.id];
+        const unread = Math.max(liveBadge?.count ?? 0, appUnread[app.id] ?? 0);
+        const hasDot = unread === 0 && (!!liveBadge?.hasDot || !!mainTab?.agentActive);
+        return <button key={entry.key} type="button" data-no-drag data-rail-item={entry.key} data-app-id={app.id}
+          aria-current={active ? "page" : undefined} aria-label={app.name}
+          title={`${app.name}${shortcut}${unread > 0 ? ` · ${unread} unread` : ""}`}
+          onClick={() => openWebApp(app.id, mainTab?.tabId)}
+          className={railButtonClass(active, true)}>
+          {mainTab?.loading ? <Spinner size={15} /> : <WebAppIcon app={app} favIconUrl={mainTab?.favIconUrl} size={17} />}
+          {unread > 0
+            ? <span className="tnum pointer-events-none absolute top-0 right-0 flex h-[15px] min-w-[15px] items-center justify-center rounded-full bg-info px-1 text-[9.5px] leading-none font-semibold text-canvas ring-2 ring-rail"
+              aria-label={`${unread} unread notifications`}>{formatBadgeCount(unread, false)}</span>
+            : hasDot && <span className="pointer-events-none absolute top-1 right-1 size-2 rounded-full bg-info ring-2 ring-rail"
+              role="img" aria-label={liveBadge?.hasDot ? "Unread activity" : "An agent is using this site"} />}
+          {badge}
+        </button>;
+      }
+
+      if (entry.sectionId === "browser") {
+        const meta = SECTION_META.browser;
+        const active = section === "browser";
+        return <button key={entry.key} type="button" data-no-drag data-rail-item={entry.key}
+          aria-current={active ? "page" : undefined} aria-label={meta.label}
+          title={`${meta.label}${shortcut}${browserTabCount > 0 ? ` · ${browserTabCount} open ${browserTabCount === 1 ? "tab" : "tabs"}` : ""}`}
+          onClick={() => openBrowser()}
+          className={railButtonClass(active)}>
+          <Globe size={16} strokeWidth={active ? 2 : 1.75} />
+          {browserTabCount > 0 && <span data-browser-tab-count aria-label={`${browserTabCount} open browser ${browserTabCount === 1 ? "tab" : "tabs"}`}
+            className="tnum pointer-events-none absolute top-0.5 right-0.5 flex h-[14px] min-w-[14px] items-center justify-center rounded-full border border-line-2 bg-raised px-1 font-mono text-[9px] leading-none text-fg-2">
+            {browserTabCount}
+          </span>}
+          {badge}
+        </button>;
+      }
+
+      const meta = SECTION_META[entry.sectionId];
+      const Icon = meta.icon;
+      const active = section === entry.sectionId;
+      return <button key={entry.key} type="button" data-no-drag data-rail-item={entry.key}
+        aria-current={active ? "page" : undefined} aria-label={meta.label}
+        title={`${meta.label}${shortcut}${entry.sectionId === "board" && boardWaiting ? " · Tasks waiting on approval" : ""}`}
+        onClick={() => navigate(entry.sectionId)}
+        className={railButtonClass(active)}>
+        <Icon size={16} strokeWidth={active ? 2 : 1.75} />
+        {entry.sectionId === "board" && boardWaiting && <span className="pointer-events-none absolute top-1 right-1 size-2 rounded-full bg-warn ring-2 ring-rail"
+          role="img" aria-label="Tasks waiting on approval" />}
+        {badge}
+      </button>;
+    })}
+
+    <button type="button" data-no-drag data-rail-item="section:agents" data-waiting={chatWaiting.length > 0 || undefined}
+      aria-current={chatActive ? "page" : undefined} aria-label="Chat"
+      title={`Chat${chatShortcut}${unreadChatCount > 0 ? ` · ${unreadChatCount} unread` : ""}${anyGeneralChatLive ? " · Running" : ""}`}
+      onClick={() => openChat()}
+      className={railButtonClass(chatActive)}>
+      <MessageSquare size={16} strokeWidth={chatActive ? 2 : 1.75} />
+      {chatWaiting.length > 0
+        ? <span className="pointer-events-none absolute top-1 right-1 size-2 rounded-full bg-warn ring-2 ring-rail"
+          role="img" aria-label={chatWaiting.map(waitingLabel).join(", ")} />
+        : unreadChatCount > 0
+          ? <span className="tnum pointer-events-none absolute top-0 right-0 flex h-[15px] min-w-[15px] items-center justify-center rounded-full bg-info px-1 text-[9.5px] leading-none font-semibold text-canvas ring-2 ring-rail"
+            aria-label={`${unreadChatCount} unread ${unreadChatCount === 1 ? "chat" : "chats"}`}>{formatBadgeCount(unreadChatCount, false)}</span>
+          : anyGeneralChatLive && <span data-rail-chat-live className="pointer-events-none absolute top-1 right-1 size-2 rounded-full bg-info ring-2 ring-rail animate-pulse-dot"
+            role="img" aria-label="Chat running" />}
+      {globalBadges && <ScopeBadge index={items.length} className={railScopeBadgeClass} />}
+    </button>
+
+    {visibleProjects.length > 0 && <>
+      <div aria-hidden data-rail-projects-divider className="my-1 w-6 shrink-0 border-t border-line" />
+      <div role="group" aria-label="Projects" className="flex w-full flex-col items-center gap-1">
+        {visibleProjects.map((project) => {
+          const projectShortcut = formatNavShortcut(navShortcuts[navShortcutKeyForProject(project.id)], mac);
+          const parsedId = ProjectId.safeParse(project.id);
+          const canonicalId = parsedId.success ? projectThreadId(parsedId.data) : undefined;
+          const projectThread = threads.find((t) =>
+            t.status === "active" && !t.handoff
+            && ((canonicalId && t.id === canonicalId) || (t.projectId === project.id && !t.parentThreadId)));
+          const active = section === "agents" && !chatDraft
+            && (currentThread?.projectId === project.id || (Boolean(canonicalId) && currentThread?.id === canonicalId));
+          const projectRunning = Boolean(projectThread && (live.has(projectThread.id) || t3Live.has(projectThread.id)));
+          const projectUnread = Boolean(projectThread && projectThread.unreadCount > 0);
+          return <button key={project.id} type="button" data-no-drag data-sidebar-project={project.id} data-rail-project={project.id}
+            aria-current={active ? "page" : undefined} aria-label={project.name}
+            title={`${project.name}${projectShortcut ? ` (${projectShortcut})` : ""}`}
+            onClick={() => void openProjectChat(project.id).catch(fail)}
+            className={railButtonClass(active, true)}>
+            <FolderOpen size={16} strokeWidth={active ? 2 : 1.75} style={{ color: project.color }} />
+            {projectRunning
+              ? <span data-rail-project-live className="pointer-events-none absolute top-1 right-1 size-2 rounded-full bg-info ring-2 ring-rail animate-pulse-dot"
+                role="img" aria-label="Running" />
+              : projectUnread && <span data-rail-project-unread className="pointer-events-none absolute top-1 right-1 size-2 rounded-full bg-info ring-2 ring-rail"
+                role="img" aria-label="Unread" />}
+          </button>;
+        })}
+      </div>
+    </>}
+  </nav>;
+}

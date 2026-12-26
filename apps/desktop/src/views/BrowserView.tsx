@@ -32,7 +32,7 @@ import { isAwayFromHome } from "../lib/web-app-routing";
 import { canPopOut, errorText, shownElsewhere, useHelmStore } from "../store/useHelmStore";
 
 function ChromeButton({ label, onClick, disabled, active, children }: { label: string; onClick: (event: React.MouseEvent<HTMLButtonElement>) => void; disabled?: boolean; active?: boolean; children: ReactNode }) {
-  return <button type="button" className={cx("icon-btn relative size-7", active && "bg-active text-fg")} title={label} aria-label={label} aria-pressed={active}
+  return <button type="button" data-no-drag className={cx("no-drag icon-btn relative size-7", active && "bg-active text-fg")} title={label} aria-label={label} aria-pressed={active}
     disabled={disabled} onClick={onClick}>{children}</button>;
 }
 
@@ -71,7 +71,7 @@ function HomeButton({ appName, disabled, onConfirm }: { appName: string; disable
   useEffect(() => { if (disabled) setArming(false); }, [disabled]);
   const label = `Back to ${appName} home`;
   if (!arming) return <ChromeButton label={label} disabled={disabled} onClick={() => setArming(true)}><House size={13} /></ChromeButton>;
-  return <button type="button" autoFocus data-home-confirm className="btn btn-ghost h-7 shrink-0 px-2 text-xs text-warn"
+  return <button type="button" autoFocus data-no-drag data-home-confirm className="no-drag btn btn-ghost h-7 shrink-0 px-2 text-xs text-warn"
     title={`Leave this page and go to ${appName} home`} aria-label={`Confirm: go to ${appName} home`}
     onBlur={() => setArming(false)} onKeyDown={(event) => { if (event.key === "Escape") setArming(false); }}
     onClick={() => { setArming(false); onConfirm(); }}>
@@ -83,7 +83,7 @@ function TakeoverButton({ tab }: { tab?: PodBrowserTab }) {
   const updateBrowserTab = useHelmStore((state) => state.updateBrowserTab);
   const action = useAction();
   if (!tab) return null;
-  return <button type="button" className={cx("btn btn-ghost h-7 px-2 text-xs", tab.paused && "text-warn")} disabled={action.busy}
+  return <button type="button" data-no-drag className={cx("no-drag btn btn-ghost h-7 px-2 text-xs", tab.paused && "text-warn")} disabled={action.busy}
     title={tab.paused ? "Let agents act on this tab again" : "Pause agent actions on this tab and drive it yourself"}
     onClick={() => void action.run(() => updateBrowserTab({ tabId: tab.tabId, paused: !tab.paused }))}>
     {tab.paused ? <><Play size={12} /> Resume agent</> : <><Hand size={12} /> Take over</>}
@@ -111,7 +111,7 @@ function ExternalButton({ tab }: { tab?: PodBrowserTab }) {
 function PopOutButton({ popoutKey }: { popoutKey: PopoutKey }) {
   const popOutTarget = useHelmStore((state) => state.popOutTarget);
   const action = useAction();
-  return <button type="button" className="icon-btn relative size-7" data-popout-button={popoutKey}
+  return <button type="button" data-no-drag className="no-drag icon-btn relative size-7" data-popout-button={popoutKey}
     title="Pop out into separate window" aria-label="Pop out into separate window"
     onClick={() => void action.run(() => popOutTarget(popoutKey))}><PictureInPicture2 size={13} /></button>;
 }
@@ -120,7 +120,7 @@ function PopOutButton({ popoutKey }: { popoutKey: PopoutKey }) {
 function DockButton({ popoutKey }: { popoutKey: PopoutKey }) {
   const dockTarget = useHelmStore((state) => state.dockTarget);
   const action = useAction();
-  return <button type="button" className="icon-btn relative size-7" data-dock-button={popoutKey}
+  return <button type="button" data-no-drag className="no-drag icon-btn relative size-7" data-dock-button={popoutKey}
     title="Dock back into Helm" aria-label="Dock back into Helm"
     onClick={() => void action.run(() => dockTarget(popoutKey))}><PanelLeftClose size={13} /></button>;
 }
@@ -211,13 +211,20 @@ export function NativeBrowserViewport({ tabId }: { tabId: number }) {
       return;
     }
     let frame = 0;
+    let lastKey = "";
     const place = () => {
       const rect = element.getBoundingClientRect();
-      native.setBounds({ tabId, x: rect.left, y: rect.top, width: rect.width, height: rect.height, visible: rect.width > 0 && rect.height > 0 });
+      const visible = rect.width > 0 && rect.height > 0;
+      const key = `${Math.round(rect.left)},${Math.round(rect.top)},${Math.round(rect.width)},${Math.round(rect.height)},${visible}`;
+      if (key === lastKey) return;
+      lastKey = key;
+      native.setBounds({ tabId, x: rect.left, y: rect.top, width: rect.width, height: rect.height, visible });
     };
     const schedule = () => { cancelAnimationFrame(frame); frame = requestAnimationFrame(place); };
     place();
-    const observer = new ResizeObserver(schedule);
+    // `ResizeObserver` already runs once per frame right after layout: calling `place()` directly avoids a 1-frame lag
+    // behind the sidebar's width transition while `lastKey` suppresses redundant IPCs on unchanged integer bounds.
+    const observer = new ResizeObserver(place);
     observer.observe(element);
     window.addEventListener("resize", schedule);
     return () => {
@@ -512,7 +519,7 @@ const BROWSER_POPOUT: PopoutTarget = { kind: "section", section: "browser", key:
  */
 function chromeRowClass(isPopout: boolean, belowTabBar: boolean): string {
   if (belowTabBar) return "h-[44px] px-3";
-  return isPopout ? cx("h-[52px]", popoutTitlebarPad()) : "h-[52px] pr-[calc(0.75rem+var(--wc-pad,0px))] pl-[calc(0.75rem+var(--left-chrome-pad,0px))]";
+  return isPopout ? cx("h-[52px]", popoutTitlebarPad()) : "h-[52px] pr-[calc(0.75rem+var(--wc-pad,0px))] pl-3";
 }
 
 function BrowserMode({ popoutTarget }: { popoutTarget?: PopoutTarget }) {
@@ -582,8 +589,8 @@ function BrowserMode({ popoutTarget }: { popoutTarget?: PopoutTarget }) {
       // Start page: a minimal draggable header so the window still moves and the window controls keep their space
       // (a pop-out's tab strip already is that header).
       : !isPopout && <header data-drag-region data-browser-chrome="empty"
-        className="flex h-[52px] shrink-0 items-center gap-2 border-b border-line pr-[calc(0.75rem+var(--wc-pad,0px))] pl-[calc(0.75rem+var(--left-chrome-pad,0px))]">
-        <button type="button" className="btn btn-ghost h-7 px-2 text-xs" title={`New tab (${modKey}T)`} aria-label="New tab"
+        className="flex h-[52px] shrink-0 items-center gap-2 border-b border-line pr-[calc(0.75rem+var(--wc-pad,0px))] pl-3">
+        <button type="button" data-no-drag className="no-drag btn btn-ghost h-7 px-2 text-xs" title={`New tab (${modKey}T)`} aria-label="New tab"
           disabled={action.busy} onClick={() => void action.run(async () => { const opened = await open(); openBrowser(opened.tabId); })}>
           <Plus size={12} /> New tab
         </button>

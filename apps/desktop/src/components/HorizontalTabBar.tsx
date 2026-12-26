@@ -113,7 +113,7 @@ export function HorizontalTabBar({ target, app, docked = false }: { target: Popo
 
   return <div data-drag-region data-horizontal-tab-bar={target.key}
     className={cx("relative flex h-[40px] shrink-0 items-center gap-1 border-b border-line bg-rail",
-      docked ? "pl-[calc(0.5rem+var(--left-chrome-pad,0px))] pr-[calc(0.5rem+var(--wc-pad,0px))]" : popoutTitlebarPad())}
+      docked ? "pl-2 pr-[calc(0.5rem+var(--wc-pad,0px))]" : popoutTitlebarPad())}
     data-docked={docked || undefined}>
     <div role="tablist" aria-label={isApp ? `${fallbackLabel} tabs` : "Browser tabs"}
       className="flex min-w-0 shrink items-center gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
@@ -125,7 +125,7 @@ export function HorizontalTabBar({ target, app, docked = false }: { target: Popo
         const audible = !!meta[tab.tabId]?.audible;
         const muted = !!meta[tab.tabId]?.muted;
         const sleeping = !!meta[tab.tabId]?.sleeping;
-        return <div key={tab.tabId} role="tab" aria-selected={selected} tabIndex={selected ? 0 : -1} data-horizontal-tab={tab.tabId}
+        return <div key={tab.tabId} role="tab" aria-selected={selected} tabIndex={selected ? 0 : -1} data-no-drag data-horizontal-tab={tab.tabId}
           data-pinned={pinned || undefined} data-sleeping={sleeping || undefined}
           title={`${label}\n${tab.url}${sleeping ? "\nSleeping to save memory · Click to reload" : ""}`}
           onClick={() => select(tab)}
@@ -164,11 +164,11 @@ export function HorizontalTabBar({ target, app, docked = false }: { target: Popo
         </div>;
       })}
     </div>
-    <button type="button" className="no-drag icon-btn size-7 shrink-0" title={`New tab (${modKey}T)`} aria-label="New tab" data-tab-bar-new onClick={newTab}>
+    <button type="button" data-no-drag className="no-drag icon-btn size-7 shrink-0" title={`New tab (${modKey}T)`} aria-label="New tab" data-tab-bar-new onClick={newTab}>
       <Plus size={14} />
     </button>
     <div data-drag-region className="h-full min-w-6 flex-1" />
-    {!docked && <button type="button" data-dock-button={target.key} title="Dock back into Helm" aria-label="Dock back into Helm"
+    {!docked && <button type="button" data-no-drag data-dock-button={target.key} title="Dock back into Helm" aria-label="Dock back into Helm"
       onClick={() => void dockTarget(target.key).catch(fail)}
       className="no-drag btn btn-ghost h-7 shrink-0 gap-1.5 px-2 text-xs text-fg-3 hover:text-fg">
       <PanelLeftClose size={13} /> <span className="hidden sm:inline">Dock</span>

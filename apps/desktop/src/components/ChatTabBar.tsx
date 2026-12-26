@@ -86,12 +86,13 @@ export function ChatTabBar({
     <div
       data-drag-region
       data-chat-tab-bar
-      className="relative flex h-[40px] shrink-0 items-center gap-1 border-b border-line bg-rail pl-[calc(0.5rem+var(--left-chrome-pad,0px))] pr-[calc(0.5rem+var(--wc-pad,0px))]"
+      className="relative flex h-[40px] shrink-0 items-center gap-1 border-b border-line bg-rail pl-2 pr-[calc(0.5rem+var(--wc-pad,0px))]"
     >
       <div className="relative shrink-0">
         <button
           ref={allChatsTriggerRef}
           type="button"
+          data-no-drag
           data-all-chats-trigger
           aria-expanded={allChatsOpen}
           title="Browse, search, and manage all chats"
@@ -143,6 +144,7 @@ export function ChatTabBar({
               tabIndex={active ? 0 : -1}
               data-chat-tab={thread.id}
               data-waiting={waiting || undefined}
+              data-no-drag
               title={title}
               onClick={() => onSelectTab(thread.id)}
               onKeyDown={(event) => {
@@ -211,6 +213,7 @@ export function ChatTabBar({
             aria-selected={true}
             tabIndex={0}
             data-chat-tab="draft"
+            data-no-drag
             title="New chat"
             onClick={() => onSelectDraft?.()}
             onMouseDown={(event) => {
@@ -248,6 +251,7 @@ export function ChatTabBar({
 
       <button
         type="button"
+        data-no-drag
         data-new-chat
         aria-label="New chat"
         title={`New chat (${modKey}T)`}
@@ -261,6 +265,7 @@ export function ChatTabBar({
 
       <button
         type="button"
+        data-no-drag
         data-session-toggle
         aria-expanded={showSession}
         aria-label={liveSessionCount > 0 ? `Session (${liveSessionCount} live)` : "Session"}
