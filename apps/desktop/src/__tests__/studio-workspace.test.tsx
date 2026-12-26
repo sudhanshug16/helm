@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
   type AppDoc,
@@ -35,7 +35,10 @@ import { PageRunner } from "../views/studio/runner";
 import { PageView } from "../views/studio/PageView";
 import { createOrientationsApp, STUDIO_SAMPLE_CONNECTION, studioConnections, studioSampleMetadata } from "../views/studio/starters";
 import { StudioWorkspace } from "../views/studio/StudioWorkspace";
+import { useDeveloperMode } from "../lib/dev-mode";
 import { fakeStudio } from "./helpers/studio-fake";
+
+afterEach(() => useDeveloperMode.getState().resetForTests());
 
 const NOW = Date.UTC(2026, 11, 12, 15, 7, 31);
 
@@ -364,6 +367,7 @@ describe("Studio Ask", () => {
       send: store.send.bind(store, fake.api, controller),
       refresh: store.refresh.bind(store, fake.api, controller),
     };
+    useDeveloperMode.getState().setDeveloperMode(true);
     const render = (publishMessage: string) => renderToStaticMarkup(<Builder doc={doc} target={anchor} ask={ask}
       publishMessage={publishMessage} onOpen={() => {}} />);
     for (const message of [

@@ -1,12 +1,14 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { MessageId, ThreadId, ThreadMessage } from "@helm/protocol";
 import { isHandoffResult, isT3CodeEvent, parseHandoffResult, parseT3CodeEvent, T3CodeEventRow, ThreadMessages } from "../components/ThreadMessages";
+import { useDeveloperMode } from "../lib/dev-mode";
 import { useHelmStore, type HelmState } from "../store/useHelmStore";
 import { storeHarness } from "./helpers/store";
 
 const threadId = "thr_01TESTTHREAD00000000000000" as ThreadId;
 const { serverState } = storeHarness();
+afterEach(() => useDeveloperMode.getState().resetForTests());
 
 const CONTENT = [
   "T3 Code thread https://t3.test/t/42 (t3code_jalebi) settled: **completed**.",
@@ -63,6 +65,10 @@ describe("T3 Code event row", () => {
   });
 
   test("is collapsed by default: status + thread link, no details, no avatar", () => {
+    // Hidden when Developer Mode is off (handoff rows stay visible).
+    expect(renderToStaticMarkup(<T3CodeEventRow message={message(1)} />)).toBe("");
+
+    useDeveloperMode.getState().setDeveloperMode(true);
     const html = renderToStaticMarkup(<T3CodeEventRow message={message(1)} />);
     expect(html).toContain('data-t3-code-event="collapsed"');
     expect(html).toContain('aria-expanded="false"');
@@ -73,6 +79,7 @@ describe("T3 Code event row", () => {
   });
 
   test("expanded shows the full Markdown details in a scroll-capped box with Copy", () => {
+    useDeveloperMode.getState().setDeveloperMode(true);
     const html = renderToStaticMarkup(<T3CodeEventRow message={message(1)} defaultExpanded />);
     expect(html).toContain('data-t3-code-event="expanded"');
     expect(html).toContain('aria-expanded="true"');
@@ -81,7 +88,19 @@ describe("T3 Code event row", () => {
     expect(html).toContain('aria-label="Copy details"');
   });
 
-  test("renders compactly in the unified transcript", () => {
+  test("renders compactly in the unified transcript in Developer Mode, and hides T3 rows when off while keeping handoffs", () => {
+      const handoff = message(4, { authorId: "helm-handoff", authorName: "Background chat", content: 'Background chat "Research" (thr_01XYZ) finished.' });
+      const offHtml = renderThread([
+        message(1, { authorType: "owner", authorId: "owner", authorName: "Owner", content: "Ship it via T3" }),
+        message(2),
+        handoff,
+        message(3, { authorType: "agent", authorId: "agt_orch", authorName: "Helm", content: "T3 finished; PR is merged." }),
+      ]);
+      expect(offHtml).not.toContain("T3 Code completed");
+      expect(offHtml).toContain("Research finished");
+      expect(offHtml).toContain("T3 finished; PR is merged.");
+
+      useDeveloperMode.getState().setDeveloperMode(true);
       const html = renderThread([
         message(1, { authorType: "owner", authorId: "owner", authorName: "Owner", content: "Ship it via T3" }),
         message(2),

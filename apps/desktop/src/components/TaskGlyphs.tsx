@@ -1,6 +1,7 @@
 import type { Task, TaskPriority, TaskStatus } from "@helm/protocol";
 import { GitPullRequest } from "lucide-react";
 import { isPRReadyToShip } from "@helm/protocol";
+import { useIsDeveloperMode } from "../lib/dev-mode";
 import { taskStatuses, textLabel } from "../lib/presentation";
 import { Pill } from "./ui";
 
@@ -52,8 +53,10 @@ export function PriorityIcon({ priority, size = 14 }: { priority: TaskPriority; 
   </svg>;
 }
 
-/** Compact PR / CI / Codex / UX gate pills for a task. */
+/** Compact PR / CI / Codex / UX gate pills for a task (Developer Mode only). */
 export function PRPills({ pr, compact = false }: { pr: NonNullable<Task["pr"]>; compact?: boolean }) {
+  const developerMode = useIsDeveloperMode();
+  if (!developerMode) return null;
   const codexFresh = Boolean(pr.headSha && pr.headSha !== "unknown" && pr.codexReviewSha === pr.headSha);
   return <>
     <Pill title={`${pr.repo} #${pr.number}`} tone={isPRReadyToShip(pr) ? "ok" : "quiet"}><GitPullRequest size={11} />#{pr.number}</Pill>

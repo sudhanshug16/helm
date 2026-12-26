@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { ExternalLink, Terminal } from "lucide-react";
 import type { T3CodeWatch } from "@helm/protocol";
+import { useIsDeveloperMode } from "../lib/dev-mode";
 import { runDuration } from "../lib/presentation";
 import {
   isT3WatchLive, t3WatchName, t3WatchPhase, t3WatchShortLabel, t3WatchSummary, t3WatchTone, type T3WatchPhase,
@@ -35,6 +36,8 @@ export function t3WatchTitle(watch: T3CodeWatch): string {
 export function T3StatusPill({ watch, label, attrs }: {
   watch: T3CodeWatch; label?: string; attrs?: Record<string, string | undefined>;
 }) {
+  const developerMode = useIsDeveloperMode();
+  if (!developerMode) return null;
   const phase = t3WatchPhase(watch);
   const tone = t3WatchTone(phase);
   const body = <>
@@ -55,15 +58,16 @@ const showsBar = (phase: T3WatchPhase) => phase === "running" || phase === "wait
 
 /** Live T3 Code strip shown above a composer (stacks under Helm's own run bar). */
 export function T3RunBar({ watch }: { watch: T3CodeWatch }) {
+  const developerMode = useIsDeveloperMode();
   const phase = t3WatchPhase(watch);
-  const live = isT3WatchLive(watch);
+  const live = developerMode && isT3WatchLive(watch);
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
     if (!live) return;
     const timer = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(timer);
   }, [live]);
-  if (!showsBar(phase)) return null;
+  if (!developerMode || !showsBar(phase)) return null;
   return <div role="status" aria-live="polite" data-t3-run-bar={phase} title={t3WatchTitle(watch)}
     className="mx-2 flex h-9 min-w-0 items-center gap-2.5 rounded-full border border-line bg-raised/90 pr-1 pl-3.5 shadow-card backdrop-blur-md animate-rise-in">
     <Dot tone={phase === "running" ? "info" : "warn"} pulse />
@@ -87,8 +91,9 @@ const COMPACT_SETTLED_LIMIT = 2;
  * shows what is running or needs input but only the latest few settled threads until expanded.
  */
 export function T3ThreadList({ watches, compact = false }: { watches: readonly T3CodeWatch[]; compact?: boolean }) {
+  const developerMode = useIsDeveloperMode();
   const [expanded, setExpanded] = useState(false);
-  if (!watches.length) return null;
+  if (!developerMode || !watches.length) return null;
   const isSettled = (watch: T3CodeWatch) => !showsBar(t3WatchPhase(watch));
   const extra = compact ? watches.filter(isSettled).slice(COMPACT_SETTLED_LIMIT) : [];
   const shown = expanded ? watches : watches.filter((watch) => !extra.includes(watch));

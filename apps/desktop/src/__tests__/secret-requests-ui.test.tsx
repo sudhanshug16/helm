@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
@@ -15,11 +15,13 @@ import { AgentsView } from "../views/AgentsView";
 import { AgentsNav } from "../components/SidebarNav";
 import { BoardView } from "../views/BoardView";
 import { anyAgentWaiting, anyTaskWaiting, helmWaiting, taskWaiting, threadWaiting, waitingLabel, waitingThreadFor } from "../lib/attention";
+import { useDeveloperMode } from "../lib/dev-mode";
 import type { Task, TaskId } from "@helm/protocol";
 import { textLabel } from "../lib/presentation";
 import { storeHarness } from "./helpers/store";
 
 const { initial, renderState } = storeHarness();
+afterEach(() => useDeveloperMode.getState().resetForTests());
 
 const roleId = newId("agent") as AgentId;
 const role = { id: roleId, name: "Builder", slug: "builder", kind: "permanent" } as unknown as AgentRole;
@@ -310,6 +312,7 @@ describe("waiting-on-you visibility", () => {
   });
 
   test("sidebar Chat flags everything Helm waits on; AgentsView flags the waiting threads in All chats", () => {
+    useDeveloperMode.getState().setDeveloperMode(true);
     const main = thread("role_main");
     const side = thread("side_chat", { title: "Deploy notes" });
     renderState({ roles: [builder, otherRole], threads: [main, side], secretRequests: [secretRequest({ threadId: main.id }), secretRequest({ roleId: otherRoleId })] });

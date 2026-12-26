@@ -7,6 +7,7 @@ import {
   type T3CodeWatch, type Thread, type ThreadId, type ThreadMessage,
 } from "@helm/protocol";
 import { addQuoteDraft, clearAllQuoteDrafts } from "../lib/composer-quotes";
+import { useDeveloperMode } from "../lib/dev-mode";
 import { ChatPane } from "../components/ChatPane";
 import { countLiveSessionItems, LiveSessionRail, sessionNowSummary } from "../components/LiveSessionRail";
 import { ReadOnlyComposerBar } from "../components/ReadOnlyComposerBar";
@@ -16,6 +17,7 @@ import { click, installDom, type TestDom } from "./helpers/dom";
 import { storeHarness } from "./helpers/store";
 
 const { renderState } = storeHarness();
+afterEach(() => useDeveloperMode.getState().resetForTests());
 
 const roleId = newId("agent") as AgentId;
 const role: AgentRole = { ...helmAgentTemplate(), id: roleId, createdAt: nowIso(), updatedAt: nowIso() };
@@ -137,7 +139,7 @@ describe("LiveSessionRail & countLiveSessionItems", () => {
     const t3Done = makeWatch(other.id, { status: "completed", t3Status: "completed" });
 
     expect(countLiveSessionItems({ threads: [parent], runs: [], t3Watches: [] })).toBe(0);
-    expect(countLiveSessionItems({
+    const snapshot = {
       threads: [parent, other, liveHandoff, settledHandoff],
       runs: [
         makeRun(liveHandoff.id, { status: "running" }),
@@ -146,7 +148,11 @@ describe("LiveSessionRail & countLiveSessionItems", () => {
         makeRun(parent.id, { status: "completed" }),
       ],
       t3Watches: [t3Running, t3DupSettled, t3Waiting, t3Done],
-    })).toBe(4); // 1 live handoff + 1 other live run + 2 active/waiting T3 threads
+    };
+    // Developer Mode off: T3 watches are excluded from the live count.
+    expect(countLiveSessionItems(snapshot)).toBe(2);
+    useDeveloperMode.getState().setDeveloperMode(true);
+    expect(countLiveSessionItems(snapshot)).toBe(4); // 1 live handoff + 1 other live run + 2 active/waiting T3 threads
   });
 
   test("sessionNowSummary prefers run summary, then streaming tail, then status label", () => {
@@ -165,9 +171,10 @@ describe("LiveSessionRail & countLiveSessionItems", () => {
     expect(html).toContain("data-live-session-rail");
     expect(html).toContain("data-session-empty");
     expect(html).toContain("No active subagents or background runs");
+    expect(html).not.toContain("T3 Code");
   });
 
-  test("renders Subagents / Handoffs, T3 Code Threads, and Active Helm Runs sections", () => {
+  test("renders Subagents / Handoffs, T3 Code Threads (Developer Mode only), and Active Helm Runs sections", () => {
     const projectId = newId("project") as ProjectId;
     const project = { id: projectId, name: "Billing" } as unknown as Project;
     const parent = makeThread("Main", { kind: "role_main" });
@@ -192,6 +199,13 @@ describe("LiveSessionRail & countLiveSessionItems", () => {
       ],
       t3Watches: [watch],
     });
+    const offHtml = renderToStaticMarkup(<LiveSessionRail threadId={parent.id} />);
+    expect(offHtml).toContain("Subagents / Handoffs");
+    expect(offHtml).not.toContain("T3 Code Threads");
+    expect(offHtml).not.toContain("Refactor billing");
+    expect(offHtml).toContain("Active Helm Runs");
+
+    useDeveloperMode.getState().setDeveloperMode(true);
     const html = renderToStaticMarkup(<LiveSessionRail threadId={parent.id} />);
     expect(html).toContain("Subagents / Handoffs");
     expect(html).toContain("Billing · Check invoices");

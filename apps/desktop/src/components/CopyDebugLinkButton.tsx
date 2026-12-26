@@ -3,6 +3,7 @@ import { Bug, Check, ChevronDown, FileText, Globe, Link2 } from "lucide-react";
 import { formatChatDebugUri, type ChatDebugTarget, type HubStatus } from "@helm/protocol";
 import { useHelmStore } from "../store/useHelmStore";
 import { copyChatDebugLink, hubUsable, readHubStatus, type DebugLinkMode } from "../lib/chat-debug-link";
+import { useIsDeveloperMode } from "../lib/dev-mode";
 import { cx, Spinner } from "./ui";
 
 /**
@@ -19,6 +20,7 @@ export function CopyDebugLinkButton({ target, className, defaultOpen = false, hu
   /** Static render / tests: a known Hub status instead of asking the pod. */
   hubStatus?: HubStatus | null;
 }) {
+  const developerMode = useIsDeveloperMode();
   const [open, setOpen] = useState(defaultOpen);
   const [busy, setBusy] = useState<DebugLinkMode>();
   const [copied, setCopied] = useState(false);
@@ -28,16 +30,16 @@ export function CopyDebugLinkButton({ target, className, defaultOpen = false, hu
   useEffect(() => () => clearTimeout(timer.current), []);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open || !developerMode) return;
     if (hubStatus === undefined) void readHubStatus(useHelmStore.getState().callSystem).then(setHub);
     const away = (event: MouseEvent) => { if (!root.current?.contains(event.target as Node)) setOpen(false); };
     const escape = (event: KeyboardEvent) => { if (event.key === "Escape") { event.stopPropagation(); setOpen(false); } };
     document.addEventListener("mousedown", away);
     window.addEventListener("keydown", escape, true);
     return () => { document.removeEventListener("mousedown", away); window.removeEventListener("keydown", escape, true); };
-  }, [open, hubStatus]);
+  }, [open, developerMode, hubStatus]);
 
-  if (!target) return null;
+  if (!developerMode || !target) return null;
 
   const run = async (mode: DebugLinkMode) => {
     if (busy) return;

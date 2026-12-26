@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { ExternalLink, Pin, Square, Terminal } from "lucide-react";
 import { isTerminalRunStatus, type AgentRun, type T3CodeWatch, type TaskId, type ThreadId } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
+import { useIsDeveloperMode } from "../lib/dev-mode";
 import { runDuration, textLabel } from "../lib/presentation";
 import { isT3WatchLive, t3WatchesForThread, t3WatchPhase, t3WatchSummary } from "../lib/t3-watches";
 import { upsert, useHelmStore, type HelmState } from "../store/useHelmStore";
@@ -51,6 +52,8 @@ function DockedT3RunStrip({ watch, now }: { watch: T3CodeWatch; now: number }) {
   </div>;
 }
 
+const EMPTY_WATCHES: readonly T3CodeWatch[] = [];
+
 /**
  * Live run strip shown above a composer (or docked flush into the composer's top banner stack):
  * status, the agent's running summary (`Thinking…`, `⚙ tool`, `Plan 2/5`) and a Stop button.
@@ -59,10 +62,12 @@ function DockedT3RunStrip({ watch, now }: { watch: T3CodeWatch; now: number }) {
  * reply is the go-ahead.
  */
 export function ActiveRunBar({ threadId, taskId, docked = false }: { threadId: ThreadId; taskId?: TaskId; docked?: boolean }) {
+  const developerMode = useIsDeveloperMode();
   const run = useHelmStore(selectLiveRun(threadId));
   const secrets = useHelmStore(useShallow(selectThreadSecretRequests(threadId, taskId)));
-  // A Helm run can finish while T3 Code keeps working: show those too, stacked under Helm's bar.
-  const t3 = useHelmStore(useShallow(selectActiveT3Watches(threadId)));
+  // A Helm run can finish while T3 Code keeps working: show those too (in Developer Mode), stacked under Helm's bar.
+  const rawT3 = useHelmStore(useShallow(selectActiveT3Watches(threadId)));
+  const t3 = developerMode ? rawT3 : EMPTY_WATCHES;
   const call = useHelmStore((state) => state.call);
   const stop = useAction();
   const hasLiveTicker = Boolean(run) || (docked && t3.some(isT3WatchLive));

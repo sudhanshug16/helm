@@ -2,6 +2,7 @@ import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test
 import { renderToStaticMarkup } from "react-dom/server";
 import { helmAgentTemplate, newId, nowIso, type AgentId, type AgentRole, type Breadcrumb, type Task, type TaskId, type Thread, type ThreadId, type ThreadMessage } from "@helm/protocol";
 import { TaskDetailDrawer, TaskTopPanel } from "../components/TaskDetailDrawer";
+import { useDeveloperMode } from "../lib/dev-mode";
 import {
   AgentsView,
   autoTaskPanelPlacement,
@@ -18,6 +19,7 @@ import { click, installDom, type TestDom } from "./helpers/dom";
 import { storeHarness } from "./helpers/store";
 
 const { renderState } = storeHarness();
+afterEach(() => useDeveloperMode.getState().resetForTests());
 
 const role: AgentRole = { ...helmAgentTemplate(), id: newId("agent") as AgentId, createdAt: nowIso(), updatedAt: nowIso() };
 const base = { roleId: role.id, status: "active", autoArchiveOnTaskLand: false, unreadCount: 0, createdAt: nowIso(), updatedAt: nowIso() } as const;
@@ -170,6 +172,7 @@ describe("Chat title bar as the linked-task dropdown", () => {
   const header = (html: string) => html.match(/<header[^]*?<\/header>/)?.[0] ?? "";
 
   test("a task-linked chat's title is the dropdown: status, key, title and chevron", () => {
+    useDeveloperMode.getState().setDeveloperMode(true);
     const html = header(view(taskThread.id));
     expect(html).toContain(`data-linked-task="${taskId}"`);
     expect(html).toContain(">T-499</span>");
@@ -226,7 +229,13 @@ describe("TaskTopPanel", () => {
     return renderToStaticMarkup(<TaskTopPanel id={taskId} initial={value} onCollapse={() => {}} onOpenSheet={() => {}} onOpenBoard={() => {}} />);
   };
 
-  test("renders title, description, properties strip, PR & gates and actions", () => {
+  test("renders title, description, properties strip, PR & gates (Developer Mode only) and actions", () => {
+    const offHtml = panel();
+    expect(offHtml).not.toContain("Pull request &amp; gates");
+    expect(offHtml).not.toContain(">#812</span>");
+    expect(panel({ ...task, pr: undefined } as Task)).not.toContain("No pull request linked");
+
+    useDeveloperMode.getState().setDeveloperMode(true);
     const html = panel();
     expect(html).toContain(`data-task-top-panel="${taskId}"`);
     expect(html).toContain("Dock linked tasks beside chat");
@@ -241,6 +250,7 @@ describe("TaskTopPanel", () => {
   });
 
   test("a PR without a head SHA still renders its gates", () => {
+    useDeveloperMode.getState().setDeveloperMode(true);
     const { headSha: _sha, ...pr } = (task as unknown as { pr: Record<string, unknown> }).pr;
     const html = panel({ ...task, pr } as unknown as Task);
     expect(html).toContain(">#812</span>");
@@ -249,6 +259,7 @@ describe("TaskTopPanel", () => {
   });
 
   test("no linked PR is a one-line note", () => {
+    useDeveloperMode.getState().setDeveloperMode(true);
     const html = panel({ ...task, pr: undefined } as Task);
     expect(html).toContain("No pull request linked yet.");
   });
@@ -272,6 +283,11 @@ describe("TaskTopPanel", () => {
 describe("TaskDetailDrawer (Board)", () => {
   test("keeps its thread tab, composer and labelled properties in a non-modal docked sheet", () => {
     renderState({ mode: "live", roles: [role], threads: [taskThread], tasks: [task], messages: { [taskThread.id]: [transcript] }, messageCursors: {}, breadcrumbs: { [taskId]: [crumb] } });
+    const offHtml = renderToStaticMarkup(<TaskDetailDrawer id={taskId} initial={task} onClose={() => {}} onNavigate={() => {}} canPrev={false} canNext={false} />);
+    expect(offHtml).not.toContain("Pull request &amp; gates");
+    expect(offHtml).not.toContain("No pull request linked");
+
+    useDeveloperMode.getState().setDeveloperMode(true);
     const html = renderToStaticMarkup(<TaskDetailDrawer id={taskId} initial={task} onClose={() => {}} onNavigate={() => {}} canPrev={false} canNext={false} />);
     expect(html).not.toContain("<dialog");
     expect(html).toContain(`data-task-sheet="${taskId}"`);

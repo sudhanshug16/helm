@@ -8,6 +8,7 @@ import {
   canTransitionTask, isPRReadyToShip, isTerminalRunStatus, TaskPriority, TaskStatus, type AgentRole, type Breadcrumb, type Task, type TaskUpdateInput, type Thread,
 } from "@helm/protocol";
 import { clearSentDraft, getDraft, useDraft } from "../lib/drafts";
+import { useIsDeveloperMode } from "../lib/dev-mode";
 import { age, dateTime, modKey, shortTime, taskStatuses, textLabel } from "../lib/presentation";
 import type { TaskPanelPlacement } from "../lib/task-panel-layout";
 import { primaryT3Watch, t3WatchesForTask, t3WatchPhase } from "../lib/t3-watches";
@@ -19,6 +20,7 @@ import { ResizeHandle, useResizablePane } from "./ResizeHandle";
 import { T3StatusPill, T3ThreadList } from "./T3Status";
 import { PriorityIcon, StatusIcon } from "./TaskGlyphs";
 import { TaskLinkPicker } from "./TaskLinkPicker";
+import { TaskStatusMenu } from "./TaskStatusMenu";
 import { ChatWelcome, useThreadRead } from "./ThreadMessages";
 import { cx, EmptyState, Kbd, Markdown, openInHelm, Pill, PropRow, Segmented, Spinner, useAction, useCopy, type Tone } from "./ui";
 
@@ -150,8 +152,12 @@ function useTaskEditor(id: Task["id"], initial?: Task) {
     clearSentDraft(taskDraftKey(id, editing), draft);
     setEditing(undefined);
   });
+  const syncTask = (next: Task) => {
+    setDetail(next);
+    void loadTask(id).catch(() => {});
+  };
   const crumbs = [...(storedCrumbs ?? [])].sort((a, b) => b.createdAt.localeCompare(a.createdAt) || b.id.localeCompare(a.id));
-  return { task, error, roles, editing, setEditing, clearTitle, cancelEdit, draft, setDraft, action, skipBlurSave, update, startEdit, saveEdit, crumbs };
+  return { task, error, roles, editing, setEditing, clearTitle, cancelEdit, draft, setDraft, action, skipBlurSave, update, syncTask, startEdit, saveEdit, crumbs };
 }
 
 type TaskEditor = ReturnType<typeof useTaskEditor>;
@@ -250,12 +256,14 @@ function StripProp({ label, children }: { label: string; children: ReactNode }) 
   </div>;
 }
 
-/** The linked PR with CI / review / screenshot / deploy gates and its ship readiness. */
+/** The linked PR with CI / review / screenshot / deploy gates and its ship readiness (Developer Mode only). */
 function TaskPullRequest({ editor, compact = false }: {
   editor: TaskEditor;
   /** Chat's top task panel: gates in two columns, a one-line note when no PR is linked. */
   compact?: boolean;
 }) {
+  const developerMode = useIsDeveloperMode();
+  if (!developerMode) return null;
   const { action } = editor;
   const pr = editor.task?.pr;
   const hasSha = Boolean(pr?.headSha && pr.headSha !== "unknown");
@@ -292,20 +300,22 @@ function useTaskT3Watches(taskId: Task["id"]) {
   return useHelmStore(useShallow((state) => t3WatchesForTask(state, taskId)));
 }
 
-/** Linked T3 Code threads with live status (task sheet sidebar; a slim strip in Chat's task panel). */
+/** Linked T3 Code threads with live status (Developer Mode only; task sheet sidebar & Chat's task panel). */
 function TaskT3Threads({ taskId, compact = false }: { taskId: Task["id"]; compact?: boolean }) {
+  const developerMode = useIsDeveloperMode();
   const watches = useTaskT3Watches(taskId);
-  if (!watches.length) return null;
+  if (!developerMode || !watches.length) return null;
   return <section data-task-t3-section className="flex flex-col">
     <h2 className="section-title mb-2">T3 Code</h2>
     <T3ThreadList watches={watches} compact={compact} />
   </section>;
 }
 
-/** Header chip when the task's T3 Code work is running or needs input. */
+/** Header chip when the task's T3 Code work is running or needs input (Developer Mode only). */
 function TaskT3HeaderPill({ taskId }: { taskId: Task["id"] }) {
+  const developerMode = useIsDeveloperMode();
   const watch = primaryT3Watch(useTaskT3Watches(taskId));
-  if (!watch) return null;
+  if (!developerMode || !watch) return null;
   const phase = t3WatchPhase(watch);
   if (phase !== "running" && phase !== "waiting_input") return null;
   return <T3StatusPill watch={watch} attrs={{ "data-task-drawer-t3": phase }} label={phase === "running" ? "T3 running" : "T3 needs input"} />;
@@ -343,6 +353,7 @@ const fromField = (target: EventTarget | null) => target instanceof HTMLElement 
 export function TaskDetailDrawer({ id, initial, onClose, onNavigate, canPrev, canNext }: {
   id: Task["id"]; initial?: Task; onClose: () => void; onNavigate: (direction: number) => void; canPrev: boolean; canNext: boolean;
 }) {
+  const developerMode = useIsDeveloperMode();
   const editor = useTaskEditor(id, initial);
   const { task, error, roles, editing, cancelEdit, crumbs } = editor;
   const { sendTaskMessage, openThread, thread, role } = useHelmStore(useShallow((state) => ({
@@ -410,11 +421,11 @@ export function TaskDetailDrawer({ id, initial, onClose, onNavigate, canPrev, ca
     />
     <header className="flex h-[52px] shrink-0 items-center gap-2 border-b border-line pr-[calc(0.75rem+var(--wc-pad,0px))] pl-5">
       <span className="text-sm text-fg-3">Board</span><ChevronRight size={13} className="text-fg-3" />
-      {task && <StatusIcon status={task.status} size={13} />}
+      {task && <TaskStatusMenu task={task} size={13} onChanged={editor.syncTask} />}
       <CopyKey taskKey={task?.key} />
       <TaskT3HeaderPill taskId={id} />
       <div className="ml-auto flex items-center gap-0.5">
-        {threadId && <><CopyDebugLinkButton target={{ kind: "thread", threadId }} /><span className="mx-1 h-4 w-px bg-line" /></>}
+        {developerMode && threadId && <><CopyDebugLinkButton target={{ kind: "thread", threadId }} /><span className="mx-1 h-4 w-px bg-line" /></>}
         <button className="icon-btn" aria-label="Previous task" title="Previous task  [" disabled={!canPrev} onClick={() => onNavigate(-1)}><ChevronUp size={15} /></button>
         <button className="icon-btn" aria-label="Next task" title="Next task  ]" disabled={!canNext} onClick={() => onNavigate(1)}><ChevronDown size={15} /></button>
         <span className="mx-1 h-4 w-px bg-line" />
@@ -627,7 +638,7 @@ export function TaskTopPanel({
             className="absolute inset-y-0 -left-[4px] z-20"
           />
           <div className="flex h-10 shrink-0 items-center gap-2 border-b border-line px-4">
-            {task && <StatusIcon status={task.status} size={13} />}
+            {task && <TaskStatusMenu task={task} size={13} onChanged={editor.syncTask} />}
             <CopyKey taskKey={task?.key} />
             <div className="ml-auto">{actionControls}</div>
           </div>

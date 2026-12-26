@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import {
   helmAgentTemplate, newId, nowIso, type AgentId, type AgentRole, type AgentRun, type HelmStreamEvent, type T3CodeWatch, type Task, type TaskId,
@@ -7,6 +7,7 @@ import {
 import { ActiveRunBar } from "../components/ActiveRunBar";
 import { AgentsNav } from "../components/SidebarNav";
 import { TaskDetailDrawer, TaskTopPanel } from "../components/TaskDetailDrawer";
+import { useDeveloperMode } from "../lib/dev-mode";
 import {
   isT3WatchLive, liveT3ThreadIds, primaryT3Watch, t3WatchesForTask, t3WatchesForThread, t3WatchPhase, t3WatchShortLabel, t3WatchTone,
   waitingT3ThreadIds,
@@ -17,6 +18,7 @@ import { BoardView } from "../views/BoardView";
 import { storeHarness } from "./helpers/store";
 
 const { renderState } = storeHarness();
+afterEach(() => useDeveloperMode.getState().resetForTests());
 
 const role: AgentRole = { ...helmAgentTemplate(), id: newId("agent") as AgentId, createdAt: nowIso(), updatedAt: nowIso() };
 const base = { roleId: role.id, status: "active", autoArchiveOnTaskLand: false, unreadCount: 0, createdAt: "2026-12-22T09:00:00.000Z", updatedAt: "2026-12-22T09:00:00.000Z" } as const;
@@ -131,10 +133,14 @@ describe("t3-watches helpers", () => {
 });
 
 describe("T3 status in Desktop UI", () => {
-  test("ActiveRunBar shows a live T3 bar with Open in T3 even without a Helm run, stacked under Helm's own run", () => {
+  test("ActiveRunBar shows a live T3 bar with Open in T3 in Developer Mode and hides it when Developer Mode is off", () => {
     const side = thread("side_chat");
     const live = watch(side.id, { title: "Fix login bug", link: "https://t3.example/t/1" });
     renderState({ threads: [side], t3Watches: [live] });
+    // Developer Mode off by default: T3 run bar is hidden.
+    expect(renderToStaticMarkup(<ActiveRunBar threadId={side.id} />)).toBe("");
+
+    useDeveloperMode.getState().setDeveloperMode(true);
     const html = renderToStaticMarkup(<ActiveRunBar threadId={side.id} />);
     expect(html).toContain('data-t3-run-bar="running"');
     expect(html).toContain("T3 Code");
@@ -177,6 +183,7 @@ describe("T3 status in Desktop UI", () => {
   });
 
   test("chat header shows T3 status (Composer stays in normal mode) and the Chats rail spins / badges T3 threads", () => {
+    useDeveloperMode.getState().setDeveloperMode(true);
     const main = thread("role_main");
     const open = thread("side_chat", { title: "Delegated build", updatedAt: "2026-12-22T09:05:00.000Z" });
     const failed = thread("side_chat", { title: "Broken run", updatedAt: "2026-12-22T09:04:00.000Z" });
@@ -269,6 +276,16 @@ describe("T3 status in Desktop UI", () => {
         watch(taskThread.id, { title: "Old attempt", status: "completed", t3Status: "completed" }),
       ],
     });
+    // Developer Mode off: T3 pill, T3 section, and PR & gates are hidden on both surfaces.
+    const drawerOff = renderToStaticMarkup(<TaskDetailDrawer id={linked.id} initial={withThread} onClose={() => {}} onNavigate={() => {}} canPrev={false} canNext={false} />);
+    expect(drawerOff).not.toContain("data-task-drawer-t3");
+    expect(drawerOff).not.toContain("data-task-t3-section");
+    expect(drawerOff).not.toContain("Pull request &amp; gates");
+    const panelOff = renderToStaticMarkup(<TaskTopPanel id={linked.id} initial={withThread} onCollapse={() => {}} />);
+    expect(panelOff).not.toContain("data-task-t3-section");
+    expect(panelOff).not.toContain("Pull request &amp; gates");
+
+    useDeveloperMode.getState().setDeveloperMode(true);
     const drawer = renderToStaticMarkup(<TaskDetailDrawer id={linked.id} initial={withThread} onClose={() => {}} onNavigate={() => {}} canPrev={false} canNext={false} />);
     expect(drawer).toContain('data-task-drawer-t3="running"');
     expect(drawer).toContain("data-task-t3-section");

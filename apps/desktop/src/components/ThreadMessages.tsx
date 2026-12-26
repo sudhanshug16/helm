@@ -15,6 +15,7 @@ import {
   type MessageCitation,
 } from "../lib/composer-quotes";
 import { dateTime, formatTokenCount, isMac, latestRun, runTokenUsage, shortTime } from "../lib/presentation";
+import { useIsDeveloperMode } from "../lib/dev-mode";
 import { parsePointContext } from "../lib/point-context";
 import {
   isSelectionRectVisible,
@@ -486,10 +487,12 @@ const t3ToneClass: Record<T3CodeEventTone, string> = { ok: "text-ok", warn: "tex
 export function T3CodeEventRow({ message, focused = false, defaultExpanded = false }: {
   message: ThreadMessage; focused?: boolean; defaultExpanded?: boolean;
 }) {
+  const developerMode = useIsDeveloperMode();
   const [expanded, setExpanded] = useState(defaultExpanded);
   const { copied, copy } = useCopy();
   const handoff = isHandoffResult(message);
   const event = useMemo(() => handoff ? parseHandoffResult(message.content) : parseT3CodeEvent(message.content), [handoff, message.content]);
+  if (!handoff && !developerMode) return null;
   const what = handoff ? "report" : "T3 Code details";
   const openLink = (url: string) => void openInHelm(url).catch((error) => useHelmStore.getState().notify(errorText(error)));
   return <div id={message.id} data-message-role="system" data-t3-code-event={expanded ? "expanded" : "collapsed"}
@@ -1164,6 +1167,7 @@ export function ThreadMessages({
   /** Render the right-edge timeline minimap when the thread has at least 4 conversational turns. */
   showMinimap?: boolean;
 }) {
+  const developerMode = useIsDeveloperMode();
   const view = useHelmStore(useShallow(selectThreadView(threadId)));
   const streamed = useHelmStore(selectStreamSignal(threadId));
   const { messages: messagesForThread, agentSlug, agentName, hasOlder, failedRun } = view;
@@ -1183,13 +1187,16 @@ export function ThreadMessages({
   const items = useMemo(() => [...(messagesForThread ?? [])].sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id)), [messagesForThread]);
   const timelineItems = useMemo(() => groupTranscriptItems(items), [items]);
   const visibleTimelineItems = useMemo(() => {
-    if (!hideRoutineTools) return timelineItems;
     return timelineItems.filter((entry) => {
+      if (entry.kind === "message" && !developerMode && isT3CodeEvent(entry.message) && !isHandoffResult(entry.message)) {
+        return false;
+      }
+      if (!hideRoutineTools) return true;
       if (entry.kind === "tools") return !isRoutineToolGroup(entry.calls);
       if (isT3CodeEvent(entry.message) || isHandoffResult(entry.message)) return !isRoutineEventMessage(entry.message);
       return true;
     });
-  }, [timelineItems, hideRoutineTools]);
+  }, [timelineItems, hideRoutineTools, developerMode]);
   const minimapMessages = useMemo(
     () => items.filter((m) => !isT3CodeEvent(m) && !isHandoffResult(m) && (m.content.trim() || m.attachments.length > 0)),
     [items],
