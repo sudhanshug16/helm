@@ -15,7 +15,7 @@ import {
   trackNavModifier,
 } from "../components/AppShell";
 import { AllPlacesPopover, TopPlacesBar } from "../components/TopPlacesBar";
-import { TabsChatsDrawer } from "../components/WorkSidebar";
+import { TabsChatsDrawer, WorkSidebarContent } from "../components/WorkSidebar";
 import {
   attachedKeyForApp, attachedKeyForStudio, attachedKeyForTab, attachThreadToTargetRecord, detachThreadRecord,
   handleAttachedTabClosed, hiddenAttachedThreadIds, shouldAutoHideSidebarForAsk,
@@ -25,8 +25,9 @@ import {
   swapPlaceSlots, unpinPlace, visiblePlaceBarSlots,
 } from "../lib/places";
 import { submitPointAsk } from "../lib/point-ask";
+import { findHorizontalSlot, findVerticalInsertIndex, LONG_PRESS_MS } from "../lib/pointer-reorder";
 import { useSidebarPrefs } from "../lib/sidebar-prefs";
-import { resolveSidebarWorkItems } from "../lib/work-sidebar";
+import { reorderSidebarWorkKeys, resolveSidebarWorkItems, SIDEBAR_WORK_ORDER_KEY, sidebarWorkItemKey } from "../lib/work-sidebar";
 import { useHelmStore, type HelmState } from "../store/useHelmStore";
 import { BrowserView } from "../views/BrowserView";
 import { click, installDom, type TestDom } from "./helpers/dom";
@@ -41,6 +42,11 @@ const coreProject: Project = {
   id: newId("project"), slug: "core", name: "Core", description: "Core platform", color: "#38bdf8",
   createdAt: nowIso(), updatedAt: nowIso(),
 };
+
+const pointer = (type: string, init: MouseEventInit = {}) =>
+  typeof PointerEvent !== "undefined"
+    ? new PointerEvent(type, { bubbles: true, cancelable: true, ...init })
+    : new MouseEvent(type, { bubbles: true, cancelable: true, ...init });
 
 const makeTab = (overrides: Partial<PodBrowserTab> & { tabId: number }): PodBrowserTab =>
   PodBrowserTab.parse({ url: `https://github.com/noscrubs/pull/${overrides.tabId}`, title: `PR #${overrides.tabId}`, ...overrides });
@@ -64,12 +70,16 @@ const resetNav = () => {
     localStorage.removeItem("helm.attachedChats.v1");
     localStorage.removeItem("helm.sidebar.hidden");
     localStorage.removeItem("helm.chat.openTabs");
+    localStorage.removeItem(SIDEBAR_WORK_ORDER_KEY);
   } catch { /* ignore */ }
   useSidebarPrefs.setState({ collapsed: false });
   useHelmStore.setState({
     ...initial,
     pinnedPlaces: emptyPinnedPlacesState(),
     attachedChats: {},
+    sidebarWorkOrder: [],
+    sidebarWorkFilter: "all",
+    floatingOverlayCount: 0,
     askDraftTargetKey: undefined,
     allPlacesOpen: false,
     allPlacesTargetSlot: undefined,
@@ -279,44 +289,56 @@ describe("Attached Ask Helm chats & Point & Ask routing", () => {
 describe("Unambiguous keyboard navigation", () => {
   afterEach(resetNav);
 
-  test("⌘1–9 always targets Top Places; ⌃1–9 flows straight down Tabs then Chats; ⌥⌘↑/↓ steps cleanly across both", () => {
-    const t1 = makeTab({ tabId: 101, title: "PR #842" });
-    const t2 = makeTab({ tabId: 102, title: "Stripe docs" });
+  test("⌘1–9 always targets Top Places; ⌃1–9 reaches Chats even with 10+ tabs open and follows unified custom drag order", () => {
+    const tabs = Array.from({ length: 10 }, (_, i) => makeTab({ tabId: 101 + i, title: `PR #${842 + i}` }));
+    const t1 = tabs[0]!;
+    const t2 = tabs[1]!;
     const c1 = makeThread("Fix onboarding");
     const c2 = makeThread("Investigate retries");
     renderState({
-      mode: "live", section: "board", webApps: [slackApp, gmailApp], browserTabs: [t1, t2],
+      mode: "live", section: "board", webApps: [slackApp, gmailApp], browserTabs: tabs,
       roles: [role], defaultRoleId: roleId, threads: [c1, c2], openChatTabs: [c1.id, c2.id],
-      pinnedPlaces: emptyPinnedPlacesState(), attachedChats: {},
+      pinnedPlaces: emptyPinnedPlacesState(), attachedChats: {}, sidebarWorkOrder: [], sidebarWorkFilter: "all",
       updateBrowserTab: (async () => t1) as unknown as HelmState["updateBrowserTab"],
     });
 
-    // ⌘1 = Slack, ⌘3 = Board (never hijacked by open browser tabs!)
+    // ⌘1 = Slack, ⌘3 = Board (never hijacked by 10 open browser tabs!)
     expect(handleSectionNumberShortcut("1", useHelmStore.getState())).toBe(true);
     expect(useHelmStore.getState()).toMatchObject({ section: "app", activeAppId: "app_slack" });
     expect(handleSectionNumberShortcut("3", useHelmStore.getState())).toBe(true);
     expect(useHelmStore.getState().section).toBe("board");
 
-    // ⌃1 = Tab 1 (PR #842), ⌃2 = Tab 2 (Stripe docs), ⌃3 = Chat 1 (Fix onboarding), ⌃4 = Chat 2
+    // Unified sidebar seeds standalone chats ahead of unpinned tabs so 10 tabs NEVER bury chats past ⌃9!
+    // Default order: Chat 1 (⌃1), Chat 2 (⌃2), Tab 1 (⌃3), Tab 2 (⌃4)...
     const ctrl = (key: string) => ({ key, metaKey: false, ctrlKey: true, altKey: false, shiftKey: false });
     expect(handleSidebarNumberShortcut(ctrl("1"), useHelmStore.getState(), true)).toBe(true);
-    expect(useHelmStore.getState()).toMatchObject({ section: "browser", activeBrowserTabId: 101 });
-    expect(handleSidebarNumberShortcut(ctrl("3"), useHelmStore.getState(), true)).toBe(true);
     expect(useHelmStore.getState()).toMatchObject({ section: "agents", threadId: c1.id });
-    expect(handleSidebarNumberShortcut(ctrl("4"), useHelmStore.getState(), true)).toBe(true);
+    expect(handleSidebarNumberShortcut(ctrl("2"), useHelmStore.getState(), true)).toBe(true);
+    expect(useHelmStore.getState()).toMatchObject({ section: "agents", threadId: c2.id });
+    expect(handleSidebarNumberShortcut(ctrl("3"), useHelmStore.getState(), true)).toBe(true);
+    expect(useHelmStore.getState()).toMatchObject({ section: "browser", activeBrowserTabId: t1.tabId });
+
+    // Drag Tab 2 right to position 0 (interleaving Tabs & Chats freely!) → ⌃1 is now Tab 2, ⌃2 is Chat 1!
+    useHelmStore.getState().reorderSidebarWork(`tab:${t2.tabId}`, 0);
+    expect(handleSidebarNumberShortcut(ctrl("1"), useHelmStore.getState(), true)).toBe(true);
+    expect(useHelmStore.getState()).toMatchObject({ section: "browser", activeBrowserTabId: t2.tabId });
+    expect(handleSidebarNumberShortcut(ctrl("2"), useHelmStore.getState(), true)).toBe(true);
+    expect(useHelmStore.getState()).toMatchObject({ section: "agents", threadId: c1.id });
+
+    // ⌥⌘↓ steps straight down from Chat 1 → Chat 2 → Tab 1; ⌥⌘↑ steps straight back up!
+    const optCmdDown = { key: "ArrowDown", metaKey: true, ctrlKey: false, altKey: true, shiftKey: false };
+    const optCmdUp = { key: "ArrowUp", metaKey: true, ctrlKey: false, altKey: true, shiftKey: false };
+    expect(handleSidebarStepShortcut(optCmdDown, useHelmStore.getState(), true)).toBe(true);
+    expect(useHelmStore.getState()).toMatchObject({ section: "agents", threadId: c2.id });
+    expect(handleSidebarStepShortcut(optCmdDown, useHelmStore.getState(), true)).toBe(true);
+    expect(useHelmStore.getState()).toMatchObject({ section: "browser", activeBrowserTabId: t1.tabId });
+    expect(handleSidebarStepShortcut(optCmdUp, useHelmStore.getState(), true)).toBe(true);
     expect(useHelmStore.getState()).toMatchObject({ section: "agents", threadId: c2.id });
 
-    // ⌥⌘↑ steps straight up from Chat 2 → Chat 1 → Tab 2 → Tab 1!
-    const optCmdUp = { key: "ArrowUp", metaKey: true, ctrlKey: false, altKey: true, shiftKey: false };
-    expect(handleSidebarStepShortcut(optCmdUp, useHelmStore.getState(), true)).toBe(true);
-    expect(useHelmStore.getState()).toMatchObject({ section: "agents", threadId: c1.id });
-    expect(handleSidebarStepShortcut(optCmdUp, useHelmStore.getState(), true)).toBe(true);
-    expect(useHelmStore.getState()).toMatchObject({ section: "browser", activeBrowserTabId: 102 });
-
-    // Holding Control on macOS sets ctrlModHeld so sidebar renders ⌃1–⌃4 keycaps (or Alt+1–Alt+4 on non-Mac).
+    // Holding Control on macOS sets ctrlModHeld so sidebar renders ⌃1–⌃9 keycaps (or Alt+1–Alt+9 on non-Mac).
     expect(trackNavModifier({ type: "keydown", key: "Control", metaKey: false, ctrlKey: true }, useHelmStore.getState(), true)).toBe(true);
     expect(useHelmStore.getState().ctrlModHeld).toBe(true);
-    renderState({ ctrlModHeld: true });
+    renderState({ ctrlModHeld: true, sidebarWorkOrder: useHelmStore.getState().sidebarWorkOrder });
     const heldNonMacHtml = renderToStaticMarkup(<AppShell />);
     expect(heldNonMacHtml).toContain('data-sidebar-ctrl-badge="Alt+1"');
     expect(heldNonMacHtml).toContain('data-sidebar-ctrl-badge="Alt+3"');
@@ -332,6 +354,39 @@ describe("Unambiguous keyboard navigation", () => {
     }
     expect(trackNavModifier({ type: "keyup", key: "Control", metaKey: false, ctrlKey: false }, useHelmStore.getState(), true)).toBe(true);
     expect(useHelmStore.getState().ctrlModHeld).toBe(false);
+  });
+
+  test("pointer-reorder hit-testing & reorderSidebarWorkKeys handle interleaved and filtered lists cleanly", () => {
+    expect(findHorizontalSlot(125, [
+      { slot: 0, left: 0, right: 80 },
+      { slot: 1, left: 84, right: 164 },
+      { slot: 2, left: 168, right: 248 },
+    ])).toBe(1);
+    expect(findHorizontalSlot(500, [
+      { slot: 0, left: 0, right: 80 },
+      { slot: 2, left: 168, right: 248 },
+    ])).toBe(2);
+
+    expect(findVerticalInsertIndex(10, [
+      { key: "chat:a", top: 0, bottom: 32 },
+      { key: "tab:1", top: 34, bottom: 66 },
+    ])).toBe(0);
+    expect(findVerticalInsertIndex(25, [
+      { key: "chat:a", top: 0, bottom: 32 },
+      { key: "tab:1", top: 34, bottom: 66 },
+    ])).toBe(1);
+    expect(findVerticalInsertIndex(60, [
+      { key: "chat:a", top: 0, bottom: 32 },
+      { key: "tab:1", top: 34, bottom: 66 },
+    ])).toBe(2);
+
+    const a = makeThread("A");
+    const b = makeThread("B");
+    const full = [`chat:${a.id}`, "tab:1", `chat:${b.id}`, "tab:2"] as const;
+    // Move tab:2 to top (index 0)
+    expect(reorderSidebarWorkKeys(full, full, "tab:2", 0)).toEqual(["tab:2", `chat:${a.id}`, "tab:1", `chat:${b.id}`]);
+    // Reorder inside "tabs" subset keeps chats in their exact relative slots!
+    expect(reorderSidebarWorkKeys(full, ["tab:1", "tab:2"], "tab:2", 0)).toEqual([`chat:${a.id}`, "tab:2", `chat:${b.id}`, "tab:1"]);
   });
 
   test("⇧⌘U / waiting pill jumps straight to an attached waiting tab chat or standalone waiting chat", () => {
@@ -465,5 +520,137 @@ describe("Interactive UI: All places, hidden sidebar drawer & AttachedAskPane", 
 
     await click(container.querySelector<HTMLButtonElement>("[data-ask-pane-close]")!);
     expect(container.querySelector("[data-attached-ask-pane]")).toBeNull();
+  });
+
+  test("long-pressing and dragging a Top Place tile swaps slots without navigating; right-click engages floating overlay", async () => {
+    useHelmStore.setState({
+      mode: "live", section: "board", webApps: [slackApp, gmailApp], projects: [coreProject],
+      roles: [role], defaultRoleId: roleId, pinnedPlaces: emptyPinnedPlacesState(),
+    });
+    const { container } = await dom.mount(
+      <TopPlacesBar showMacTrafficLights={false} onOpenPalette={() => {}} onJumpWaiting={() => {}} />,
+    );
+
+    const slackTile = container.querySelector<HTMLButtonElement>('[data-place-tile="app:app_slack"]')!;
+    const gmailTile = container.querySelector<HTMLButtonElement>('[data-place-tile="app:app_gmail"]')!;
+    const boardTile = container.querySelector<HTMLButtonElement>('[data-place-tile="section:board"]')!;
+    slackTile.getBoundingClientRect = () => ({ left: 100, right: 180, top: 8, bottom: 38, width: 80, height: 30, x: 100, y: 8, toJSON: () => ({}) });
+    gmailTile.getBoundingClientRect = () => ({ left: 184, right: 264, top: 8, bottom: 38, width: 80, height: 30, x: 184, y: 8, toJSON: () => ({}) });
+    boardTile.getBoundingClientRect = () => ({ left: 268, right: 348, top: 8, bottom: 38, width: 80, height: 30, x: 268, y: 8, toJSON: () => ({}) });
+
+    // Press and hold Slack (slot 1) for > LONG_PRESS_MS → activates arrange mode!
+    await act(async () => {
+      slackTile.dispatchEvent(pointer("pointerdown", { button: 0, clientX: 130, clientY: 22 }));
+    });
+    await act(async () => { await new Promise((r) => setTimeout(r, LONG_PRESS_MS + 30)); });
+    expect(container.querySelector('[data-place-tile="app:app_slack"]')?.getAttribute("data-place-dragging")).toBe("true");
+
+    // Drag horizontally over Board (slot 3) and release → Slack moves to ⌘3, Board moves to ⌘1, section stays Board!
+    await act(async () => {
+      window.dispatchEvent(pointer("pointermove", { clientX: 300, clientY: 22 }));
+    });
+    expect(container.querySelector('[data-place-tile="section:board"]')?.getAttribute("data-place-drop-target")).toBe("true");
+    await act(async () => {
+      window.dispatchEvent(pointer("pointerup", { clientX: 300, clientY: 22 }));
+    });
+    expect(container.querySelector('[data-place-tile="app:app_slack"]')?.getAttribute("data-place-slot")).toBe("3");
+    expect(container.querySelector('[data-place-tile="section:board"]')?.getAttribute("data-place-slot")).toBe("1");
+    expect(useHelmStore.getState().section).toBe("board");
+
+    // Right-click menu exposes Move right & increments floatingOverlayCount so native webviews freeze underneath!
+    await act(async () => {
+      container.querySelector<HTMLButtonElement>('[data-place-tile="section:board"]')!
+        .dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+    });
+    expect(container.querySelector("[data-place-context-menu]")).toBeTruthy();
+    expect(useHelmStore.getState().floatingOverlayCount).toBe(1);
+    await click(container.querySelector<HTMLButtonElement>("[data-place-menu-move-right]")!);
+    expect(useHelmStore.getState().floatingOverlayCount).toBe(0);
+    expect(container.querySelector('[data-place-tile="section:board"]')?.getAttribute("data-place-slot")).toBe("2");
+  });
+
+  test("unified WorkSidebar lets users drag tabs and chats into any interleaved order and filter All/Tabs/Chats", async () => {
+    const t1 = makeTab({ tabId: 201, title: "PR #201" });
+    const t2 = makeTab({ tabId: 202, title: "Docs" });
+    const c1 = makeThread("Deploy triage");
+    useHelmStore.setState({
+      mode: "live", section: "board", browserTabs: [t1, t2], threads: [c1], openChatTabs: [c1.id],
+      roles: [role], defaultRoleId: roleId, sidebarWorkOrder: [], sidebarWorkFilter: "all",
+    });
+
+    const { container } = await dom.mount(<WorkSidebarContent mode="docked" />);
+    const keysBefore = [...container.querySelectorAll<HTMLElement>("[data-sidebar-work-key]")].map((el) => el.dataset.sidebarWorkKey);
+    expect(keysBefore).toEqual([`chat:${c1.id}`, "tab:201", "tab:202"]);
+
+    // Assign row geometry and drag tab:202 up to the very top (above chat:c1) via pointer drag!
+    const rows = [...container.querySelectorAll<HTMLElement>("[data-sidebar-work-key]")];
+    rows.forEach((row, idx) => {
+      const top = idx * 34;
+      row.getBoundingClientRect = () => ({ left: 0, right: 220, top, bottom: top + 32, width: 220, height: 32, x: 0, y: top, toJSON: () => ({}) });
+    });
+    const tab2Row = container.querySelector<HTMLElement>('[data-sidebar-work-key="tab:202"]')!;
+    await act(async () => {
+      tab2Row.dispatchEvent(pointer("pointerdown", { button: 0, clientX: 60, clientY: 84 }));
+    });
+    await act(async () => {
+      window.dispatchEvent(pointer("pointermove", { clientX: 60, clientY: 4 }));
+    });
+    expect(container.querySelector("[data-sidebar-drop-indicator]")).toBeTruthy();
+    await act(async () => {
+      window.dispatchEvent(pointer("pointerup", { clientX: 60, clientY: 4 }));
+    });
+
+    const keysAfter = [...container.querySelectorAll<HTMLElement>("[data-sidebar-work-key]")].map((el) => el.dataset.sidebarWorkKey);
+    expect(keysAfter).toEqual(["tab:202", `chat:${c1.id}`, "tab:201"]);
+    expect(sidebarWorkItemKey({ kind: "tab", tab: t2 })).toBe("tab:202");
+
+    // Filter to Tabs only, then back to All
+    await click(container.querySelector<HTMLButtonElement>('[data-sidebar-filter="tabs"]')!);
+    expect([...container.querySelectorAll<HTMLElement>("[data-sidebar-work-key]")].map((el) => el.dataset.sidebarWorkKey))
+      .toEqual(["tab:202", "tab:201"]);
+    await click(container.querySelector<HTMLButtonElement>('[data-sidebar-filter="all"]')!);
+    expect([...container.querySelectorAll<HTMLElement>("[data-sidebar-work-key]")].map((el) => el.dataset.sidebarWorkKey))
+      .toEqual(["tab:202", `chat:${c1.id}`, "tab:201"]);
+
+    // Right-click a chat row → opens freeze-framed chat menu → Move to top puts chat:c1 at index 0!
+    await act(async () => {
+      container.querySelector<HTMLElement>(`[data-sidebar-chat-row="${c1.id}"]`)!
+        .dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+    });
+    expect(container.querySelector("[data-chat-context-menu]")).toBeTruthy();
+    expect(useHelmStore.getState().floatingOverlayCount).toBe(1);
+    await click(container.querySelector<HTMLButtonElement>("[data-chat-menu-top]")!);
+    expect(useHelmStore.getState().floatingOverlayCount).toBe(0);
+    expect([...container.querySelectorAll<HTMLElement>("[data-sidebar-work-key]")].map((el) => el.dataset.sidebarWorkKey))
+      .toEqual([`chat:${c1.id}`, "tab:202", "tab:201"]);
+  });
+
+  test("peer sync renders quietly in place of the top-right status dot (never in the sidebar)", () => {
+    renderState({
+      mode: "live",
+      section: "board",
+      streamOnline: true,
+      roles: [role],
+      defaultRoleId: roleId,
+      syncProgress: {
+        peer_mac: {
+          peerId: "peer_mac",
+          peerName: "MacBook Pro",
+          phase: "pulling",
+          direction: "pull",
+          done: 40,
+          total: 100,
+          percent: 40,
+          startedAt: nowIso(),
+          updatedAt: nowIso(),
+        } as unknown as HelmState["syncProgress"][string],
+      },
+    });
+    const html = renderToStaticMarkup(<AppShell />);
+    expect(html).toContain('data-top-live-indicator="true"');
+    expect(html).toContain('data-top-sync-indicator="true"');
+    expect(html).toContain("size-[28px]");
+    // Never renders the old jarring 62px sync pill inside the sidebar!
+    expect(html).not.toContain("h-[62px]");
   });
 });

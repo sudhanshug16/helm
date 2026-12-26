@@ -1,9 +1,11 @@
 import { useHelmStore } from "../store/useHelmStore";
 import { isEditing } from "./presentation";
 
-/** Controls a click belongs to, so clicking them never moves focus to the composer. */
+/** Controls and pinned status strips a click belongs to, so clicking them never moves focus to the composer. */
 const INTERACTIVE = [
-  "button", "a", "input", "textarea", "select", "label", "summary", "audio", "video", "dialog", "[contenteditable=true]", "[data-composer]",
+  "button", "a", "input", "textarea", "select", "label", "summary", "audio", "video", "dialog", "[contenteditable=true]",
+  "[data-composer-banner-stack]", "[data-background-work]", "[data-active-run-stack]", "[data-run-bar]", "[data-t3-run-bar]", "[data-pinned-secrets]",
+  "[data-quote-popover]", "[data-citation-comment-popover]",
   ...["button", "link", "checkbox", "switch", "radio", "option", "menuitem", "menuitemradio", "tab", "textbox"].map((role) => `[role=${role}]`),
 ].join(", ");
 

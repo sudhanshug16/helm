@@ -488,4 +488,78 @@ describe("Docked ComposerBannerStack (ActiveRunBar + BackgroundWork)", () => {
     await click(openBtn);
     expect(opened).toBe(childId);
   });
+
+  test("completed subagents and completed T3 watches are NOT pinned at the bottom and appear chronologically in chat history", () => {
+    useDeveloperMode.getState().setDeveloperMode(true);
+    const doneChildId = "thr_01DONEHANDOFF000000000000" as ThreadId;
+    const liveChildId = "thr_01LIVEHANDOFF000000000000" as ThreadId;
+    const doneChild: Thread = {
+      id: doneChildId, roleId: role.id, parentThreadId: threadId, kind: "side_chat", title: "T-546: PickupOffer nudges",
+      status: "active", autoArchiveOnTaskLand: false, unreadCount: 0,
+      handoff: { skill: "general", effort: "high", originRunId: "run_o1" } as Thread["handoff"],
+      createdAt: "2026-12-26T10:01:00.000Z", updatedAt: "2026-12-26T10:02:00.000Z",
+    };
+    const liveChild: Thread = {
+      id: liveChildId, roleId: role.id, parentThreadId: threadId, kind: "side_chat", title: "T-547: Live audit",
+      status: "active", autoArchiveOnTaskLand: false, unreadCount: 0,
+      handoff: { skill: "general", effort: "high", originRunId: "run_o2" } as Thread["handoff"],
+      createdAt: "2026-12-26T10:04:00.000Z", updatedAt: "2026-12-26T10:04:00.000Z",
+    };
+    const doneRun = {
+      id: "run_done_child", threadId: doneChildId, status: "completed",
+      startedAt: "2026-12-26T10:01:00.000Z", finishedAt: "2026-12-26T10:02:00.000Z",
+    } as unknown as AgentRun;
+    const liveRun = {
+      id: "run_live_child", threadId: liveChildId, status: "running", summary: "Checking diff",
+      startedAt: "2026-12-26T10:04:00.000Z",
+    } as unknown as AgentRun;
+    const doneWatch: T3CodeWatch = {
+      id: "t3w_done", serverName: "t3code", t3ThreadId: "t3-done-1", helmThreadId: threadId,
+      title: "Prod deploy audit", link: "https://t3.test/done-1", status: "completed", t3Status: "completed",
+      createdAt: "2026-12-26T10:02:30.000Z", updatedAt: "2026-12-26T10:03:00.000Z",
+    };
+    const liveWatch: T3CodeWatch = {
+      id: "t3w_live", serverName: "t3code", t3ThreadId: "t3-live-2", helmThreadId: threadId,
+      title: "Live T3 task", link: "https://t3.test/live-2", status: "watching", t3Status: "running",
+      createdAt: "2026-12-26T10:04:30.000Z", updatedAt: "2026-12-26T10:04:30.000Z",
+    };
+    const earlierMsg: ThreadMessage = {
+      id: newId("message"), threadId, authorType: "owner", authorId: "owner", authorName: "Owner",
+      content: "Kick off the audit", toolCalls: [], attachments: [], createdAt: "2026-12-26T10:00:00.000Z",
+    };
+    const laterMsg: ThreadMessage = {
+      id: newId("message"), threadId, authorType: "agent", authorId: role.id, authorName: "Helm",
+      content: "Everything wrapped up cleanly.", toolCalls: [], attachments: [], createdAt: "2026-12-26T10:05:00.000Z",
+    };
+    renderState({
+      roles: [role],
+      threads: [mainThread, doneChild, liveChild],
+      runs: [doneRun, liveRun],
+      t3Watches: [doneWatch, liveWatch],
+      messages: { [threadId]: [earlierMsg, laterMsg] },
+    });
+
+    // Pinned bottom bars show ONLY the running subagent and running T3 watch.
+    const pinnedHandoffs = renderToStaticMarkup(<BackgroundWork parent={threadId} docked />);
+    expect(pinnedHandoffs).toContain("T-547: Live audit");
+    expect(pinnedHandoffs).not.toContain("T-546: PickupOffer nudges");
+
+    const pinnedT3 = renderToStaticMarkup(<ActiveRunBar threadId={threadId} docked />);
+    expect(pinnedT3).toContain("Live T3 task");
+    expect(pinnedT3).not.toContain("Prod deploy audit");
+
+    // Chronological chat history places done subagent (10:02) and done T3 watch (10:03) between 10:00 and 10:05!
+    const transcriptHtml = renderToStaticMarkup(<ThreadMessages threadId={threadId} />);
+    const iEarlier = transcriptHtml.indexOf("Kick off the audit");
+    const iDoneHandoff = transcriptHtml.indexOf(`data-settled-handoff="${doneChildId}"`);
+    const iDoneT3 = transcriptHtml.indexOf('data-settled-t3-watch="t3w_done"');
+    const iLater = transcriptHtml.indexOf("Everything wrapped up cleanly.");
+    expect(iEarlier).toBeGreaterThan(-1);
+    expect(iDoneHandoff).toBeGreaterThan(iEarlier);
+    expect(iDoneT3).toBeGreaterThan(iDoneHandoff);
+    expect(iLater).toBeGreaterThan(iDoneT3);
+    // Live ones are NOT duplicated as settled rows in history.
+    expect(transcriptHtml).not.toContain(`data-settled-handoff="${liveChildId}"`);
+    expect(transcriptHtml).not.toContain('data-settled-t3-watch="t3w_live"');
+  });
 });

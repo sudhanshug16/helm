@@ -18,7 +18,7 @@ export function SidebarDrawerTrigger({ className }: { className?: string } = {})
   const {
     popoutTarget, autoHidden, drawerOpen, toggleDrawer,
     browserTabs, webApps, threads, openChatTabs, threadId, chatDraft, runs, secretRequests, attachedChats,
-    pinnedPlaces, projects, sidebarOrder,
+    pinnedPlaces, projects, sidebarOrder, sidebarWorkOrder,
   } = useHelmStore(useShallow((s) => ({
     popoutTarget: s.popoutTarget,
     autoHidden: s.sidebarAutoHiddenForAsk,
@@ -36,6 +36,7 @@ export function SidebarDrawerTrigger({ className }: { className?: string } = {})
     pinnedPlaces: s.pinnedPlaces,
     projects: s.projects,
     sidebarOrder: s.sidebarOrder,
+    sidebarWorkOrder: s.sidebarWorkOrder,
   })));
 
   const sidebarHidden = collapsed || autoHidden;
@@ -43,11 +44,11 @@ export function SidebarDrawerTrigger({ className }: { className?: string } = {})
     if (!sidebarHidden || popoutTarget) return 0;
     const slots = resolvePlaceSlots(pinnedPlaces, webApps, projects, sidebarOrder);
     const pinnedProjectIds = new Set(slots.filter((k): k is `project:${string}` => !!k && k.startsWith("project:")).map((k) => k.slice(8)));
-    const { tabs, chats } = resolveSidebarWorkItems({
-      browserTabs, webApps, threads, openChatTabs, threadId, chatDraft, runs, secretRequests, attachedChats, pinnedProjectIds,
+    const { items } = resolveSidebarWorkItems({
+      browserTabs, webApps, threads, openChatTabs, threadId, chatDraft, runs, secretRequests, attachedChats, sidebarWorkOrder, pinnedProjectIds,
     });
-    return tabs.length + chats.length;
-  }, [sidebarHidden, popoutTarget, pinnedPlaces, webApps, projects, sidebarOrder, browserTabs, threads, openChatTabs, threadId, chatDraft, runs, secretRequests, attachedChats]);
+    return items.length;
+  }, [sidebarHidden, popoutTarget, pinnedPlaces, webApps, projects, sidebarOrder, sidebarWorkOrder, browserTabs, threads, openChatTabs, threadId, chatDraft, runs, secretRequests, attachedChats]);
 
   if (popoutTarget || !sidebarHidden) return null;
 

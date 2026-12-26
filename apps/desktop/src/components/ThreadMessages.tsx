@@ -1,9 +1,10 @@
 import { createContext, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import type { LucideIcon } from "lucide-react";
-import { AlertTriangle, AppWindow, ArrowDown, Check, ChevronDown, ChevronRight, Copy, Crosshair, ExternalLink, Eye, FilePenLine, FileText, GitBranch, Globe, History, ListTodo, MessageSquare, Quote, RotateCcw, Search, Sparkles, Terminal, Wrench } from "lucide-react";
-import { isTerminalRunStatus, type AgentRun, type ThreadId, type ThreadMessage, type ToolCall } from "@helm/protocol";
+import { AlertTriangle, AppWindow, ArrowDown, ArrowUpRight, Check, ChevronDown, ChevronRight, Copy, Crosshair, ExternalLink, Eye, FilePenLine, FileText, GitBranch, Globe, History, ListTodo, MessageSquare, Quote, RotateCcw, Search, Sparkles, Terminal, Wrench } from "lucide-react";
+import { isTerminalRunStatus, type AgentRun, type T3CodeWatch, type Thread, type ThreadId, type ThreadMessage, type ToolCall } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
+import { isHandoffActive } from "../lib/attention";
 import { parseMessageTabContext, urlHost, type MessageTabRef } from "../lib/browser";
 import { captureTranscriptCitation, type CitationSourceAnchor } from "../lib/citation-highlight";
 import {
@@ -26,11 +27,13 @@ import {
   type SelectionPoint,
 } from "../lib/selection-actions";
 import { parseTalkToAgentContext, type ParsedTalkContext } from "../lib/talk-context";
+import { t3WatchesForThread, t3WatchPhase, t3WatchShortLabel, type T3WatchPhase } from "../lib/t3-watches";
 import { formatToolCall, type ToolFormatKind } from "../lib/tool-format";
 import { errorText, markThreadRead, toolDetailsKey, useHelmStore, type HelmState, type StreamingMessage } from "../store/useHelmStore";
 import { MessageAttachments } from "./Attachments";
+import { openT3Link, t3WatchTitle } from "./T3Status";
 import { MINIMAP_MIN_TURNS, TimelineMinimap } from "./TimelineMinimap";
-import { cx, Markdown, openInHelm, Pill, RoleAvatar, Spinner, useAction, useCopy, type Tone } from "./ui";
+import { cx, Dot, Markdown, openInHelm, Pill, RoleAvatar, Spinner, useAction, useCopy, type Tone } from "./ui";
 
 export function useThreadRead(id?: ThreadId) {
   const unreadCount = useHelmStore((state) => id ? state.threads.find((item) => item.id === id)?.unreadCount ?? 0 : 0);
@@ -132,7 +135,7 @@ const useResized = (open: boolean, ...changes: unknown[]) => {
 };
 
 /** The message a stored tool call belongs to, which is where values its page left out are loaded from. */
-export type ToolCallSource = Pick<ThreadMessage, "id" | "threadId">;
+export type ToolCallSource = Pick<ThreadMessage, "id" | "threadId"> & { createdAt?: string };
 
 /** `call` with every value once an open row has loaded the ones its page left out; until then, how that is going. */
 function useWholeCall(call: ToolCall, source: ToolCallSource | undefined, open: boolean): { whole?: ToolCall; error?: string; retry: () => void } {
@@ -457,6 +460,12 @@ export function parseHandoffResult(content: string): ParsedT3CodeEvent {
   return { summary: `${title || "Background chat"} ${failed ? "failed" : "finished"}`, tone: failed ? "bad" : "ok" };
 }
 
+/** Extract the child handoff thread id from a `helm-handoff` system message when present. */
+export function parseHandoffThreadId(content: string): ThreadId | undefined {
+  const match = /^Background chat ".*" \((thr_\w+)\) (?:finished|failed)\./.exec(content.trimStart());
+  return match?.[1] as ThreadId | undefined;
+}
+
 /** A T3 Code run notification posted by the daemon's `t3-mcp-watcher` (an internal system note, not a chat turn). */
 export function isT3CodeEvent(message: Pick<ThreadMessage, "authorType" | "authorId" | "authorName">): boolean {
   return message.authorType === "system" && (message.authorId === "t3-mcp-watcher" || message.authorName === "T3 Code");
@@ -492,6 +501,8 @@ export function T3CodeEventRow({ message, focused = false, defaultExpanded = fal
   const { copied, copy } = useCopy();
   const handoff = isHandoffResult(message);
   const event = useMemo(() => handoff ? parseHandoffResult(message.content) : parseT3CodeEvent(message.content), [handoff, message.content]);
+  const handoffThreadId = useMemo(() => handoff ? parseHandoffThreadId(message.content) : undefined, [handoff, message.content]);
+  const hasHandoffThread = useHelmStore((s) => Boolean(handoffThreadId && s.threads.some((t) => t.id === handoffThreadId)));
   if (!handoff && !developerMode) return null;
   const what = handoff ? "report" : "T3 Code details";
   const openLink = (url: string) => void openInHelm(url).catch((error) => useHelmStore.getState().notify(errorText(error)));
@@ -504,6 +515,12 @@ export function T3CodeEventRow({ message, focused = false, defaultExpanded = fal
         "hover:border-line-2 hover:bg-hover hover:text-fg focus-visible:border-line-2", expanded ? "border-line-2" : "border-line")}>
       <Terminal size={11} strokeWidth={2} className={cx("shrink-0", t3ToneClass[event.tone])} />
       <span className="min-w-0 truncate font-medium">{event.summary}</span>
+      {hasHandoffThread && handoffThreadId && <button type="button" data-handoff-open={handoffThreadId}
+        title="Open background chat"
+        className="inline-flex shrink-0 items-center gap-0.5 text-2xs text-fg-3 hover:text-fg hover:underline"
+        onClick={(e) => { e.stopPropagation(); useHelmStore.getState().openThread(handoffThreadId); }}
+        onKeyDown={(e) => e.stopPropagation()}>
+        Open <ArrowUpRight size={10} /></button>}
       {event.url && <a href={event.url} target="_blank" rel="noreferrer" data-t3-code-link title={event.url}
         className="inline-flex shrink-0 items-center gap-1 text-2xs text-fg-3 hover:text-fg hover:underline"
         onClick={(e) => { e.stopPropagation(); e.preventDefault(); openLink(event.url!); }}
@@ -519,6 +536,65 @@ export function T3CodeEventRow({ message, focused = false, defaultExpanded = fal
       </button>
       <Markdown content={message.content} className="markdown-chat" />
     </div>}
+  </div>;
+}
+
+/** Chronological transcript row for a settled child handoff/subagent thread without a separate system message. */
+function SettledHandoffRow({ thread, projectName, failed, timestamp }: {
+  thread: Thread; projectName?: string; failed: boolean; timestamp: string;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  useThreadRead(expanded ? thread.id : undefined);
+  const openThread = useHelmStore((s) => s.openThread);
+  const label = `${projectName ? `${projectName} · ` : ""}${thread.title}`;
+  return <div data-settled-handoff={thread.id} data-message-role="system" className="flex min-w-0 max-w-full flex-col">
+    <div className="flex min-w-0 max-w-full items-center gap-1.5 self-start">
+      <div role="button" tabIndex={0} aria-expanded={expanded}
+        onClick={() => setExpanded((v) => !v)}
+        onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setExpanded((v) => !v); } }}
+        title={expanded ? "Hide subagent work" : "View subagent work"}
+        className={cx("flex h-7 min-w-0 max-w-full cursor-pointer items-center gap-2 rounded-lg border bg-field/40 px-2.5 py-1.5 text-left text-xs text-fg-2 transition-colors",
+          "hover:border-line-2 hover:bg-hover hover:text-fg focus-visible:border-line-2", expanded ? "border-line-2" : "border-line")}>
+        <Dot tone={failed ? "bad" : "ok"} />
+        <span className="min-w-0 truncate font-medium">{label}</span>
+        <span className={cx("shrink-0 text-2xs", failed ? "text-bad" : "text-fg-3")}>{failed ? "failed" : "done"}</span>
+        <button type="button" data-handoff-open={thread.id} title="Open background chat" aria-label="Open background chat"
+          className="inline-flex shrink-0 items-center gap-0.5 text-2xs text-fg-3 hover:text-fg hover:underline"
+          onClick={(e) => { e.stopPropagation(); openThread(thread.id); }}
+          onKeyDown={(e) => e.stopPropagation()}>
+          Open <ArrowUpRight size={10} />
+        </button>
+        <time className="shrink-0 text-2xs text-fg-3 tnum" dateTime={timestamp} title={dateTime(timestamp)}>{shortTime(timestamp)}</time>
+        <ChevronRight size={12} className={cx("shrink-0 text-fg-3 transition-transform duration-150", expanded && "rotate-90")} />
+      </div>
+    </div>
+    {expanded && <div className="mt-1.5 ml-3 flex h-[28vh] min-h-36 flex-col overflow-hidden rounded-lg border border-line bg-surface/80 animate-fade-in">
+      <ThreadMessages threadId={thread.id} showMinimap={false} />
+    </div>}
+  </div>;
+}
+
+const settledT3Tone = (phase: T3WatchPhase): T3CodeEventTone =>
+  phase === "completed" ? "ok" : phase === "failed" ? "bad" : phase === "timed_out" ? "warn" : "quiet";
+
+/** Chronological transcript row for a settled T3 Code thread without a separate watcher message in the loaded slice. */
+function SettledT3Row({ watch, timestamp }: { watch: T3CodeWatch; timestamp: string }) {
+  const phase = t3WatchPhase(watch);
+  const tone = settledT3Tone(phase);
+  const status = t3WatchShortLabel(watch);
+  return <div data-settled-t3-watch={watch.id} data-message-role="system" className="flex min-w-0 max-w-full flex-col">
+    <div title={t3WatchTitle(watch)}
+      className="flex h-7 min-w-0 max-w-full items-center gap-2 self-start rounded-lg border border-line bg-field/40 px-2.5 py-1.5 text-left text-xs text-fg-2">
+      <Terminal size={11} strokeWidth={2} className={cx("shrink-0", t3ToneClass[tone])} />
+      <span className="min-w-0 truncate font-medium">{watch.title ?? status}</span>
+      {watch.title && <span className="shrink-0 text-2xs text-fg-3">{status}</span>}
+      {watch.link && <button type="button" data-t3-code-link title="Open this thread in T3 Code"
+        className="inline-flex shrink-0 items-center gap-1 text-2xs text-fg-3 hover:text-fg hover:underline"
+        onClick={() => openT3Link(watch.link!)}>
+        Open in T3 <ExternalLink size={10} />
+      </button>}
+      <time className="shrink-0 text-2xs text-fg-3 tnum" dateTime={timestamp} title={dateTime(timestamp)}>{shortTime(timestamp)}</time>
+    </div>
   </div>;
 }
 
@@ -1169,6 +1245,13 @@ export function ThreadMessages({
 }) {
   const developerMode = useIsDeveloperMode();
   const view = useHelmStore(useShallow(selectThreadView(threadId)));
+  const { threads: allThreads, projects: allProjects, runs: allRuns, secretRequests: allSecretRequests, t3Watches: allT3Watches } = useHelmStore(useShallow((s) => ({
+    threads: s.threads,
+    projects: s.projects,
+    runs: s.runs,
+    secretRequests: s.secretRequests,
+    t3Watches: s.t3Watches,
+  })));
   const streamed = useHelmStore(selectStreamSignal(threadId));
   const { messages: messagesForThread, agentSlug, agentName, hasOlder, failedRun } = view;
   const pending = useMemo(() => view.pendingIds ? view.pendingIds.split("\n") : [], [view.pendingIds]);
@@ -1197,6 +1280,64 @@ export function ThreadMessages({
       return true;
     });
   }, [timelineItems, hideRoutineTools, developerMode]);
+
+  // Done subagents & done T3 watches belong chronologically in chat history rather than pinned above the composer.
+  type ChronologicalEntry =
+    | { kind: "timeline"; entry: TranscriptItem; createdAt: string; order: number }
+    | { kind: "settled_handoff"; thread: Thread; projectName?: string; failed: boolean; createdAt: string; order: number }
+    | { kind: "settled_t3"; watch: T3CodeWatch; createdAt: string; order: number };
+
+  const chronologicalEntries = useMemo<ChronologicalEntry[]>(() => {
+    const out: ChronologicalEntry[] = visibleTimelineItems.map((entry, idx) => ({
+      kind: "timeline",
+      entry,
+      createdAt: entry.kind === "message" ? entry.message.createdAt : (entry.sources[0]?.createdAt ?? ""),
+      order: idx,
+    }));
+    if (!threadId) return out;
+    const oldestLoaded = hasOlder && items.length > 0 ? items[0]!.createdAt : undefined;
+
+    // 1. Settled child handoffs not already represented by a `helm-handoff` message in `items`.
+    const mentionedHandoffIds = new Set<ThreadId>();
+    for (const msg of items) {
+      if (!isHandoffResult(msg)) continue;
+      const parsedId = parseHandoffThreadId(msg.content);
+      if (parsedId) mentionedHandoffIds.add(parsedId);
+    }
+    const settledChildren = allThreads.filter(
+      (t) => t.parentThreadId === threadId && t.handoff && !mentionedHandoffIds.has(t.id) && !isHandoffActive(t, allRuns, allSecretRequests),
+    );
+    for (const child of settledChildren) {
+      const last = latestRun(allRuns, child.id);
+      const failed = last?.status === "failed";
+      if (hideRoutineTools && !failed) continue;
+      const ts = last?.finishedAt ?? child.updatedAt;
+      if (oldestLoaded && ts < oldestLoaded) continue;
+      const projectName = allProjects.find((p) => p.id === child.handoff?.projectId)?.name;
+      out.push({ kind: "settled_handoff", thread: child, ...(projectName && { projectName }), failed, createdAt: ts, order: 1_000_000 });
+    }
+
+    // 2. Settled T3 Code watches (Developer Mode only) not already represented by a `t3-mcp-watcher` message in `items`.
+    if (developerMode) {
+      const t3EventMsgs = items.filter((msg) => isT3CodeEvent(msg) && !isHandoffResult(msg));
+      const watches = t3WatchesForThread({ t3Watches: allT3Watches }, threadId);
+      for (const watch of watches) {
+        const phase = t3WatchPhase(watch);
+        if (phase === "running" || phase === "waiting_input") continue;
+        const alreadyReported = t3EventMsgs.some(
+          (msg) => msg.content.includes(watch.t3ThreadId) || Boolean(watch.link && msg.content.includes(watch.link)),
+        );
+        if (alreadyReported) continue;
+        if (hideRoutineTools && (phase === "completed" || phase === "cancelled")) continue;
+        const ts = watch.updatedAt || watch.createdAt;
+        if (oldestLoaded && ts < oldestLoaded) continue;
+        out.push({ kind: "settled_t3", watch, createdAt: ts, order: 1_000_001 });
+      }
+    }
+
+    out.sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.order - b.order);
+    return out;
+  }, [visibleTimelineItems, threadId, hasOlder, items, allThreads, allRuns, allSecretRequests, allProjects, allT3Watches, developerMode, hideRoutineTools]);
   const minimapMessages = useMemo(
     () => items.filter((m) => !isT3CodeEvent(m) && !isHandoffResult(m) && (m.content.trim() || m.attachments.length > 0)),
     [items],
@@ -1247,7 +1388,16 @@ export function ThreadMessages({
   let lastAuthor: string | undefined;
   const authorKey = (message: ThreadMessage) => `${message.authorType}:${message.authorId}`;
   const AGENT_TURN = "agent:*";
-  const rows = visibleTimelineItems.map((entry) => {
+  const rows = chronologicalEntries.map((item) => {
+    if (item.kind === "settled_handoff") {
+      lastAuthor = "system:handoff";
+      return <SettledHandoffRow key={`handoff:${item.thread.id}`} thread={item.thread} projectName={item.projectName} failed={item.failed} timestamp={item.createdAt} />;
+    }
+    if (item.kind === "settled_t3") {
+      lastAuthor = "system:t3";
+      return <SettledT3Row key={`t3:${item.watch.id}`} watch={item.watch} timestamp={item.createdAt} />;
+    }
+    const { entry } = item;
     if (entry.kind === "tools") {
       const opensTurn = !lastAuthor?.startsWith("agent:");
       if (opensTurn) lastAuthor = AGENT_TURN;
@@ -1269,7 +1419,7 @@ export function ThreadMessages({
     {hasOlder && <button type="button" onClick={loadOlder} disabled={older.busy}
       className="mx-auto flex h-7 items-center gap-1.5 rounded-full border border-line bg-surface px-3 text-xs text-fg-3 shadow-card transition-colors hover:border-line-2 hover:text-fg-2">
       {older.busy ? <Spinner size={11} /> : <History size={12} />} Load older messages</button>}
-    {!items.length && !pending.length && !showFailure && (emptyState ?? <ChatWelcome compact slug={agentSlug} title={`Start a conversation${agentName ? ` with ${agentName}` : ""}`}>
+    {!items.length && !chronologicalEntries.length && !pending.length && !showFailure && (emptyState ?? <ChatWelcome compact slug={agentSlug} title={`Start a conversation${agentName ? ` with ${agentName}` : ""}`}>
       Ask a question, hand off work, or paste context. Replies stream in live.</ChatWelcome>)}
     {rows}
     {pending.map((id, index) => <StreamingRow key={id} id={id} slug={agentSlug} name={agentName} continued={index > 0 || streamingContinues} last={index === pending.length - 1} />)}

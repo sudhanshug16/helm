@@ -1,4 +1,4 @@
-import type { SecretRequest, Task, Thread, WebApp } from "@helm/protocol";
+import { isTerminalRunStatus, type AgentRun, type SecretRequest, type Task, type Thread, type WebApp } from "@helm/protocol";
 import { sidebarRecentChats } from "./chat-list";
 
 /** What a role / thread / task is waiting on from the owner: secure-input requests. */
@@ -80,4 +80,17 @@ export function dockBadgeCount(state: {
   );
   const pendingSecrets = state.secretRequests.filter((request) => request.status === "pending").length;
   return unreadChats + webAppUnread + pendingSecrets;
+}
+
+/**
+ * Whether a child handoff/subagent thread is still active (running or waiting on owner input).
+ * Only active handoffs stay pinned above the composer; completed/settled ones belong chronologically in chat history.
+ */
+export function isHandoffActive(
+  thread: Pick<Thread, "id">,
+  runs: readonly Pick<AgentRun, "threadId" | "status">[],
+  secretRequests: readonly Pick<SecretRequest, "threadId" | "status">[],
+): boolean {
+  return runs.some((run) => run.threadId === thread.id && !isTerminalRunStatus(run.status))
+    || secretRequests.some((req) => req.status === "pending" && req.threadId === thread.id);
 }

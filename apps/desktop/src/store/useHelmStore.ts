@@ -60,6 +60,10 @@ import {
   attachThreadToTargetRecord, detachThreadRecord, findAttachedRecordForThread, handleAttachedTabClosed, readAttachedChats, selectAttachedThreadRecord,
   setAttachedPaneOpenRecord, writeAttachedChats, type AttachedChatsMap, type AttachedTargetKey, type AttachThreadInput,
 } from "../lib/attached-chats";
+import {
+  insertWorkKeyNearTop, readSidebarWorkOrder, removeWorkKey, reorderSidebarWorkKeys, resolveSidebarWorkItems,
+  sidebarWorkItemKey, writeSidebarWorkOrder, type SidebarWorkFilter, type SidebarWorkItemKey,
+} from "../lib/work-sidebar";
 
 /** The pop-out this shell window was opened for (`?popout=<key>`); undefined in the main window, a browser and tests. */
 const initialPopoutTarget = (): PopoutTarget | undefined =>
@@ -508,6 +512,12 @@ interface HelmStore extends Snapshot {
   /** Custom user drag-and-drop ordering for sidebar Web Apps and Workspace sections. */
   sidebarOrder: SidebarItemKey[];
   setSidebarOrder(order: SidebarItemKey[]): void;
+  /** Unified custom drag-and-drop order across regular Browser tabs and standalone Chats. */
+  sidebarWorkOrder: SidebarWorkItemKey[];
+  sidebarWorkFilter: SidebarWorkFilter;
+  setSidebarWorkFilter(filter: SidebarWorkFilter): void;
+  reorderSidebarWork(fromKey: SidebarWorkItemKey, insertIndex: number): void;
+  moveSidebarWorkToTop(key: SidebarWorkItemKey): void;
   /** User-assigned in-app navigation shortcuts (`app:<id>`, `section:<id>`, `project:<id>` → Electron accelerator). */
   navShortcuts: NavShortcutMap;
   setNavShortcut(target: NavShortcutTargetKey, accelerator: string | undefined): void;
@@ -666,6 +676,10 @@ interface HelmStore extends Snapshot {
   overlayModalCount: number;
   pushOverlayModal(): void;
   popOverlayModal(): void;
+  /** Floating context menus / popovers that need the freeze-frame backdrop above live native views. */
+  floatingOverlayCount: number;
+  pushFloatingOverlay(): void;
+  popFloatingOverlay(): void;
   /** Whole-app navigation stack (see `lib/nav-history.ts`). In-memory only. */
   navHistory: NavHistory;
   /**
@@ -1362,9 +1376,57 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     breadcrumbs: {}, messages: {}, messageCursors: {}, runCursors: {}, toolDetails: {}, streaming: {}, history: { shipped: undefined, archived: undefined }, counts: {}, notices: [], noticeActions: [], settingsTab: "general", appsMode: "apps",
     chatListFilter: "active", chatListNonce: 0, chatDraft: false,
     openChatTabs: readOpenChatTabs(), browserTabLastUsed: {},
-    overlayModalCount: 0, nativeBrowser: undefined,
+    overlayModalCount: 0, floatingOverlayCount: 0, nativeBrowser: undefined,
     sidebarOrder: readSidebarOrder(),
     setSidebarOrder: (sidebarOrder) => { writeSidebarOrder(sidebarOrder); set({ sidebarOrder }); },
+    sidebarWorkOrder: readSidebarWorkOrder(),
+    sidebarWorkFilter: "all",
+    setSidebarWorkFilter: (sidebarWorkFilter) => set({ sidebarWorkFilter }),
+    reorderSidebarWork: (fromKey, insertIndex) => {
+      const state = get();
+      const slots = resolvePlaceSlots(state.pinnedPlaces, state.webApps, state.projects, state.sidebarOrder);
+      const pinnedProjectIds = new Set(slots.filter((k): k is `project:${string}` => !!k && k.startsWith("project:")).map((k) => k.slice(8)));
+      const { items, visibleRows } = resolveSidebarWorkItems({
+        browserTabs: state.browserTabs,
+        webApps: state.webApps,
+        threads: state.threads,
+        openChatTabs: state.openChatTabs,
+        threadId: state.threadId,
+        chatDraft: state.chatDraft,
+        runs: state.runs,
+        secretRequests: state.secretRequests,
+        attachedChats: state.attachedChats,
+        sidebarWorkOrder: state.sidebarWorkOrder,
+        pinnedProjectIds,
+      }, { filter: state.sidebarWorkFilter });
+      const fullKeys = items.map(sidebarWorkItemKey);
+      const filteredKeys = visibleRows.map(sidebarWorkItemKey);
+      const nextOrder = reorderSidebarWorkKeys(fullKeys, filteredKeys, fromKey, insertIndex);
+      writeSidebarWorkOrder(nextOrder);
+      set({ sidebarWorkOrder: nextOrder });
+    },
+    moveSidebarWorkToTop: (key) => {
+      const state = get();
+      const slots = resolvePlaceSlots(state.pinnedPlaces, state.webApps, state.projects, state.sidebarOrder);
+      const pinnedProjectIds = new Set(slots.filter((k): k is `project:${string}` => !!k && k.startsWith("project:")).map((k) => k.slice(8)));
+      const { items } = resolveSidebarWorkItems({
+        browserTabs: state.browserTabs,
+        webApps: state.webApps,
+        threads: state.threads,
+        openChatTabs: state.openChatTabs,
+        threadId: state.threadId,
+        chatDraft: state.chatDraft,
+        runs: state.runs,
+        secretRequests: state.secretRequests,
+        attachedChats: state.attachedChats,
+        sidebarWorkOrder: state.sidebarWorkOrder,
+        pinnedProjectIds,
+      });
+      const fullKeys = items.map(sidebarWorkItemKey);
+      const nextOrder = [key, ...fullKeys.filter((item) => item !== key)];
+      writeSidebarWorkOrder(nextOrder);
+      set({ sidebarWorkOrder: nextOrder });
+    },
     navShortcuts: readNavShortcuts(),
     setNavShortcut: (target, accelerator) => set((state) => {
       const isMac = desktopPlatform() === "mac" || (desktopPlatform() === "web" && typeof navigator !== "undefined" && /mac/i.test(navigator.platform));
@@ -1567,6 +1629,8 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     browserFindOpen: false, browserFindSeq: 0, browserFindResult: undefined, browserPanel: undefined, browserTargetUrl: "",
     pushOverlayModal: () => set((state) => ({ overlayModalCount: state.overlayModalCount + 1 })),
     popOverlayModal: () => set((state) => ({ overlayModalCount: Math.max(0, state.overlayModalCount - 1) })),
+    pushFloatingOverlay: () => set((state) => ({ floatingOverlayCount: state.floatingOverlayCount + 1 })),
+    popFloatingOverlay: () => set((state) => ({ floatingOverlayCount: Math.max(0, state.floatingOverlayCount - 1) })),
     navHistory: EMPTY_NAV_HISTORY,
     goBack: () => runNavStep("back"),
     goForward: () => runNavStep("forward"),
@@ -1922,13 +1986,15 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
         : resolveOpenChatTabs(state.openChatTabs, state.threads, effectiveActive, state.chatDraft);
       const { open, nextActive } = removeOpenChatTab(baseOpen, id, effectiveActive);
       writeOpenChatTabs(open);
+      const sidebarWorkOrder = removeWorkKey(state.sidebarWorkOrder, `chat:${id}`);
+      if (sidebarWorkOrder.length !== state.sidebarWorkOrder.length) writeSidebarWorkOrder(sidebarWorkOrder);
       if (effectiveActive !== id) {
-        return { openChatTabs: open };
+        return { openChatTabs: open, sidebarWorkOrder };
       }
       if (nextActive) {
-        return { openChatTabs: open, threadId: nextActive, messageId: undefined, chatDraft: false };
+        return { openChatTabs: open, sidebarWorkOrder, threadId: nextActive, messageId: undefined, chatDraft: false };
       }
-      return { openChatTabs: open, threadId: undefined, messageId: undefined, chatDraft: true };
+      return { openChatTabs: open, sidebarWorkOrder, threadId: undefined, messageId: undefined, chatDraft: true };
     }),
     closeChatDraft: () => {
       const state = get();
@@ -2014,14 +2080,25 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       const { tab, tabs } = native
         ? await native.openTab({ ...input, ...(appUrl && { url: appUrl }), ...(app && !homeUrl && { homeUrl: app.url }) })
         : await get().callSystem("browser.tabs.open", rpcInput);
-      set((state) => ({
-        browserTabs: openTabs(tabs),
-        ...(!input.appId && { activeBrowserTabId: tab.tabId }),
-        ...(!input.appId && input.activate !== false && { browserTabLastUsed: { ...state.browserTabLastUsed, [tab.tabId]: Date.now() } }),
-        // Opening another tab in the Browser on screen re-locks ⌘1–9 onto it.
-        ...(!input.appId && input.activate !== false && state.section === "browser" && settleNavScope("item")),
-        ...(input.appId && { activeAppTabs: appTabsAfterOpen(state.activeAppTabs, input, tab, tabs) }),
-      }));
+      set((state) => {
+        let sidebarWorkOrder = state.sidebarWorkOrder;
+        if (!input.appId && state.sidebarWorkOrder.length > 0) {
+          const pinnedKeys = new Set<SidebarWorkItemKey>(
+            state.browserTabs.filter((t) => !t.appId && t.pinned).map((t): SidebarWorkItemKey => `tab:${t.tabId}`),
+          );
+          sidebarWorkOrder = insertWorkKeyNearTop(state.sidebarWorkOrder, `tab:${tab.tabId}`, pinnedKeys);
+          if (sidebarWorkOrder !== state.sidebarWorkOrder) writeSidebarWorkOrder(sidebarWorkOrder);
+        }
+        return {
+          browserTabs: openTabs(tabs),
+          sidebarWorkOrder,
+          ...(!input.appId && { activeBrowserTabId: tab.tabId }),
+          ...(!input.appId && input.activate !== false && { browserTabLastUsed: { ...state.browserTabLastUsed, [tab.tabId]: Date.now() } }),
+          // Opening another tab in the Browser on screen re-locks ⌘1–9 onto it.
+          ...(!input.appId && input.activate !== false && state.section === "browser" && settleNavScope("item")),
+          ...(input.appId && { activeAppTabs: appTabsAfterOpen(state.activeAppTabs, input, tab, tabs) }),
+        };
+      });
       return tab;
     },
     closeBrowserTab: async (tabId) => {
@@ -2035,7 +2112,9 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       // Take the tab off screen first: the next ⌘W has to see the next tab, not wait for this close.
       set((state) => {
         const browserTabs = state.browserTabs.filter((tab) => tab.tabId !== tabId);
-        const next: Partial<HelmState> = { browserTabs };
+        const sidebarWorkOrder = removeWorkKey(state.sidebarWorkOrder, `tab:${tabId}`);
+        if (sidebarWorkOrder.length !== state.sidebarWorkOrder.length) writeSidebarWorkOrder(sidebarWorkOrder);
+        const next: Partial<HelmState> = { browserTabs, sidebarWorkOrder };
         if (closed?.appId && state.activeAppTabs[closed.appId] === tabId) {
           const at = state.browserTabs.filter((tab) => tab.appId === closed.appId).findIndex((tab) => tab.tabId === tabId);
           const remaining = browserTabs.filter((tab) => tab.appId === closed.appId);
@@ -2225,7 +2304,15 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
             : current.openChatTabs.includes(threadId) ? current.openChatTabs : addOpenChatTab(current.openChatTabs, threadId))
           : current.openChatTabs;
         if (openChatTabs !== current.openChatTabs) writeOpenChatTabs(openChatTabs);
-        return { section: "agents", threadId, messageId, chatDraft: false, openChatTabs, sidebarFocused: false, sidebarPeekOpen: false, ...settleNavScope("item") };
+        let sidebarWorkOrder = current.sidebarWorkOrder;
+        if (usable && current.sidebarWorkOrder.length > 0 && !current.sidebarWorkOrder.includes(`chat:${threadId}`)) {
+          const pinnedKeys = new Set<SidebarWorkItemKey>(
+            current.browserTabs.filter((t) => !t.appId && t.pinned).map((t): SidebarWorkItemKey => `tab:${t.tabId}`),
+          );
+          sidebarWorkOrder = insertWorkKeyNearTop(current.sidebarWorkOrder, `chat:${threadId}`, pinnedKeys);
+          writeSidebarWorkOrder(sidebarWorkOrder);
+        }
+        return { section: "agents", threadId, messageId, chatDraft: false, openChatTabs, sidebarWorkOrder, sidebarFocused: false, sidebarPeekOpen: false, ...settleNavScope("item") };
       });
     },
     setChatListFilter: (chatListFilter) => set({ chatListFilter }),

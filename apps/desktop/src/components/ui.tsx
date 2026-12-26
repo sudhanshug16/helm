@@ -9,6 +9,7 @@ import type { Attachment } from "@helm/protocol";
 import {
   addPendingAttachments, filesFromClipboard, removePendingAttachments, retryPendingAttachment, useFileDrop, usePendingAttachments, type UploadFile,
 } from "../lib/attachments";
+import { clickFocusesComposer } from "../lib/chat-focus";
 import {
   applyComposerFormat, continueMarkdownOnNewline, indentComposerLines, pasteUrlAsLink, type ComposerTextState, type FormatAction,
 } from "../lib/composer-format";
@@ -162,6 +163,19 @@ export function useOverlayModal(active = true) {
     if (!active) return;
     useHelmStore.getState().pushOverlayModal();
     return () => useHelmStore.getState().popOverlayModal();
+  }, [active]);
+}
+
+/**
+ * While mounted, engage AppShell's freeze-frame backdrop over any live native `WebContentsView`
+ * so floating context menus and dropdowns render cleanly above web pages without black flashes
+ * or native z-index occlusion.
+ */
+export function useFloatingOverlay(active = true) {
+  useEffect(() => {
+    if (!active) return;
+    useHelmStore.getState().pushFloatingOverlay();
+    return () => useHelmStore.getState().popFloatingOverlay();
   }, [active]);
 }
 
@@ -633,13 +647,20 @@ export function Composer({
   const listeningHere = dictatingHere && dictationPhase === "listening";
   const transcribingHere = dictatingHere && (dictationPhase === "transcribing" || dictationPhase === "polishing");
   return <form onSubmit={submit} data-composer onPaste={onPaste} {...drop.handlers}
-    className={cx("relative rounded-2xl border border-line-2 bg-raised shadow-composer transition-[border-color,box-shadow] duration-150",
+    onClick={(event) => {
+      const input = area.current;
+      if (!disabled && input && !input.disabled && document.activeElement !== input && clickFocusesComposer(event)) {
+        input.focus({ preventScroll: true });
+        input.setSelectionRange(input.value.length, input.value.length);
+      }
+    }}
+    className={cx("relative cursor-text rounded-2xl border border-line-2 bg-raised shadow-composer transition-[border-color,box-shadow] duration-150",
       "focus-within:border-[color-mix(in_srgb,var(--c-fg)_24%,transparent)] focus-within:shadow-[0_0_0_3px_var(--c-line),var(--shadow-composer)]",
       welcomeHalo && "composer-welcome-halo",
-      disabled && "opacity-60")}>
+      disabled && "cursor-default opacity-60")}>
     {drop.dragging && <DropOverlay className="rounded-2xl" />}
     {bannerStack && (
-      <div data-composer-banner-stack className="overflow-hidden rounded-t-2xl border-b border-line empty:hidden">
+      <div data-composer-banner-stack className="cursor-default overflow-hidden rounded-t-2xl border-b border-line empty:hidden">
         {bannerStack}
       </div>
     )}

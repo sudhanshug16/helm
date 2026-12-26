@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type DragEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import {
-  AppWindow, Bell, BellOff, Blocks, ChevronDown, Download, ExternalLink, LayoutGrid, MessageSquare, MoonStar, PanelLeftClose, Pencil, PictureInPicture2, Pin, PinOff, Plus, Search, Server, Settings2, Video, X,
+  AppWindow, ArrowLeft, ArrowRight, Bell, BellOff, Blocks, ChevronDown, Download, ExternalLink, LayoutGrid, MessageSquare, MoonStar, PanelLeftClose, Pencil, PictureInPicture2, Pin, PinOff, Plus, RefreshCw, Search, Server, Settings2, Video, X,
 } from "lucide-react";
 import { isQuietTime, isUpdateActive, type Project, type WebApp } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
@@ -15,14 +15,15 @@ import {
   type BuiltinPlaceId, type PlaceKey,
 } from "../lib/places";
 import { popoutKeyForApp, popoutKeyForSection, type PopoutKey } from "../lib/popout";
-import { activeProjects, activeSyncs, modKey as defaultModKey } from "../lib/presentation";
+import { activeProjects, activeSyncs, etaText, modKey as defaultModKey, syncPillText } from "../lib/presentation";
 import { attachedKeyForApp } from "../lib/attached-chats";
+import { DRAG_THRESHOLD_PX, findHorizontalSlot, LONG_PRESS_MS, type HorizontalSlotRect } from "../lib/pointer-reorder";
 import { collectWaitingTargets } from "../lib/work-sidebar";
 import { formatBadgeCount } from "../lib/web-app-routing";
 import { canPopOut, errorText, partNames, shownElsewhere, useHelmStore, type HelmState } from "../store/useHelmStore";
 import { ProjectDot } from "./ProjectPicker";
 import { WebAppIcon } from "./WebAppIcon";
-import { cx, Dot } from "./ui";
+import { cx, Dot, useFloatingOverlay } from "./ui";
 
 const isMacKeys = () => {
   const p = desktopPlatform();
@@ -254,17 +255,39 @@ export function TopPlacesBar({
   try { quietActive = isQuietTime(state.quiet, new Date()); } catch { /* ignore invalid tz */ }
 
   const liveOnline = state.streamOnline && !state.notLoaded.length;
-  const syncing = activeSyncs(state.syncProgress).length > 0;
+  const activeSyncList = activeSyncs(state.syncProgress);
+  const syncing = activeSyncList.length > 0;
+  const leadSync = activeSyncList[0];
+  const syncExtra = activeSyncList.length - 1;
+  const syncEta = leadSync ? etaText(leadSync.etaSec) : undefined;
+  const syncSummary = leadSync
+    ? `${syncPillText(leadSync)}${syncExtra > 0 ? ` · +${syncExtra} more` : ""}${syncEta ? ` · ${syncEta}` : ""}`
+    : undefined;
   const updateBusy = Boolean(state.clientUpdating) || Boolean(state.updateStatus?.pods.some((p) => isUpdateActive(p.phase)));
   const updateAvailable = Boolean(state.updateStatus && (
     state.updateStatus.pods.some((p) => p.updateAvailable)
     || state.updateStatus.clients.some((c) => canUpdateClient(state.updateStatus!, c))
   ));
 
-  const [dragFromSlot, setDragFromSlot] = useState<number | null>(null);
-  const [dragOverSlot, setDragOverSlot] = useState<number | null>(null);
+  interface PlacePointerDrag {
+    fromSlot: number;
+    key: PlaceKey;
+    overSlot: number;
+    dx: number;
+  }
+
+  const [pointerDrag, setPointerDrag] = useState<PlacePointerDrag | null>(null);
   const [ctxMenu, setCtxMenu] = useState<PlaceContextMenuState | null>(null);
+  const stripRef = useRef<HTMLElement>(null);
   const ctxMenuRef = useRef<HTMLDivElement>(null);
+  const suppressNextClickRef = useRef(false);
+  const activeDragCleanupRef = useRef<(() => void) | null>(null);
+
+  // Freeze-frame live native Electron `WebContentsView` whenever the top-bar right-click menu is open
+  // so the native web page never paints over the menu.
+  useFloatingOverlay(Boolean(ctxMenu));
+
+  useEffect(() => () => { activeDragCleanupRef.current?.(); }, []);
 
   useEffect(() => {
     if (!ctxMenu) return;
@@ -282,16 +305,103 @@ export function TopPlacesBar({
     };
   }, [ctxMenu]);
 
-  const onDropSlot = (toSlot: number) => (event: DragEvent) => {
-    event.preventDefault();
-    if (dragFromSlot !== null && dragFromSlot !== toSlot) {
-      state.swapPlaces(dragFromSlot, toSlot);
+  const measureSlotRects = (): HorizontalSlotRect[] => {
+    const strip = stripRef.current;
+    if (!strip) return [];
+    const rects: HorizontalSlotRect[] = [];
+    for (const el of strip.querySelectorAll<HTMLElement>("[data-place-slot-index]")) {
+      const slot = Number(el.dataset.placeSlotIndex);
+      if (!Number.isInteger(slot)) continue;
+      const r = el.getBoundingClientRect();
+      rects.push({ slot, left: r.left, right: r.right });
     }
-    setDragFromSlot(null);
-    setDragOverSlot(null);
+    return rects;
   };
 
-  const liveTooltip = `${state.podName} · ${state.notLoaded.length ? `Not loaded: ${partNames(state.notLoaded)}` : syncing ? "Syncing mesh…" : state.streamOnline ? `Live · ${state.origin}` : `Reconnecting · ${state.origin}`}`;
+  const startPlacePointerReorder = (slot: number, key: PlaceKey) => (event: ReactPointerEvent<HTMLButtonElement>) => {
+    if (event.button !== 0) return;
+    activeDragCleanupRef.current?.();
+    const startX = event.clientX;
+    const startY = event.clientY;
+    let activated = false;
+    let currentOverSlot = slot;
+    let rects: HorizontalSlotRect[] = [];
+
+    const activate = (clientX: number) => {
+      if (activated) return;
+      activated = true;
+      rects = measureSlotRects();
+      currentOverSlot = findHorizontalSlot(clientX, rects) ?? slot;
+      setCtxMenu(null);
+      setPointerDrag({ fromSlot: slot, key, overSlot: currentOverSlot, dx: clientX - startX });
+    };
+
+    const timer = window.setTimeout(() => activate(startX), LONG_PRESS_MS);
+
+    const cleanup = () => {
+      window.clearTimeout(timer);
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onCancel);
+      window.removeEventListener("keydown", onKeyDown, true);
+      if (activeDragCleanupRef.current === cleanup) activeDragCleanupRef.current = null;
+    };
+
+    const onMove = (moveEvent: PointerEvent) => {
+      const dx = moveEvent.clientX - startX;
+      const dy = moveEvent.clientY - startY;
+      if (!activated) {
+        if (Math.abs(dy) > 16 && Math.abs(dy) > Math.abs(dx)) {
+          cleanup();
+          return;
+        }
+        if (Math.abs(dx) >= DRAG_THRESHOLD_PX) {
+          window.clearTimeout(timer);
+          activate(moveEvent.clientX);
+        }
+        return;
+      }
+      if (!rects.length) rects = measureSlotRects();
+      const targetSlot = findHorizontalSlot(moveEvent.clientX, rects) ?? slot;
+      currentOverSlot = targetSlot;
+      setPointerDrag({ fromSlot: slot, key, overSlot: targetSlot, dx });
+    };
+
+    const onUp = () => {
+      const wasActive = activated;
+      const targetSlot = currentOverSlot;
+      cleanup();
+      setPointerDrag(null);
+      if (wasActive) {
+        suppressNextClickRef.current = true;
+        window.setTimeout(() => { suppressNextClickRef.current = false; }, 0);
+        if (targetSlot !== slot) {
+          useHelmStore.getState().swapPlaces(slot, targetSlot);
+        }
+      }
+    };
+
+    const onCancel = () => {
+      cleanup();
+      setPointerDrag(null);
+    };
+
+    const onKeyDown = (keyEvent: KeyboardEvent) => {
+      if (keyEvent.key === "Escape") {
+        keyEvent.preventDefault();
+        keyEvent.stopPropagation();
+        onCancel();
+      }
+    };
+
+    activeDragCleanupRef.current = cleanup;
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onCancel);
+    window.addEventListener("keydown", onKeyDown, true);
+  };
+
+  const liveTooltip = `${state.podName} · ${state.notLoaded.length ? `Not loaded: ${partNames(state.notLoaded)}` : syncSummary ? syncSummary : state.streamOnline ? `Live · ${state.origin}` : `Reconnecting · ${state.origin}`}`;
 
   return <header
     data-top-places-bar
@@ -322,31 +432,34 @@ export function TopPlacesBar({
       <span aria-hidden className="h-[18px] w-px shrink-0 bg-line-2" />
     </div>
 
-    {/* Center: fixed ⌘1–⌘9 numbered favorites strip */}
+    {/* Center: fixed ⌘1–⌘9 numbered favorites strip (long-press or drag to rearrange) */}
     <nav
+      ref={stripRef}
       aria-label="Pinned places"
       data-places-strip
-      data-drag-region
-      className="flex min-w-0 flex-1 items-center gap-1 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+      className={cx(
+        "flex h-full min-w-0 flex-1 items-center gap-1 overflow-x-auto px-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden",
+        pointerDrag && "cursor-grabbing",
+      )}
     >
       {barSlots.map(({ slot, key }) => {
         const keycap = formatSlotKeycap(slot, mac);
+        const isDropTarget = pointerDrag !== null && pointerDrag.overSlot === slot && pointerDrag.fromSlot !== slot;
         if (!key) {
           return <button
             key={`empty-${slot}`}
             type="button"
             data-no-drag
+            data-place-slot-index={slot}
             data-place-empty-slot={slot + 1}
+            data-place-drop-target={isDropTarget ? "true" : undefined}
             onClick={() => state.openAllPlaces(slot)}
-            onDragOver={(e) => { e.preventDefault(); setDragOverSlot(slot); }}
-            onDragLeave={() => setDragOverSlot((cur) => (cur === slot ? null : cur))}
-            onDrop={onDropSlot(slot)}
             title={`Empty slot ${keycap} — click to pin a place`}
             aria-label={`Pin a place to ${keycap}`}
             className={cx(
               "no-drag inline-flex h-[30px] shrink-0 items-center gap-1 rounded-[7px] border border-dashed px-2 text-xs transition-colors",
-              dragOverSlot === slot || state.allPlacesTargetSlot === slot
-                ? "border-info/60 bg-info/10 text-info"
+              isDropTarget || state.allPlacesTargetSlot === slot
+                ? "border-info bg-info/15 text-info ring-2 ring-info/50"
                 : "border-info/35 bg-info/[0.05] text-info/80 hover:border-info/60 hover:bg-info/10 hover:text-info",
             )}
           >
@@ -357,36 +470,41 @@ export function TopPlacesBar({
         const meta = resolvePlaceMeta(key, state, mac);
         if (!meta) return null;
         const active = activeKey === key;
+        const isDragging = pointerDrag?.fromSlot === slot;
         return <button
           key={key}
           type="button"
           data-no-drag
-          draggable
+          data-place-slot-index={slot}
           data-place-tile={key}
           data-place-slot={slot + 1}
+          data-place-dragging={isDragging ? "true" : undefined}
+          data-place-drop-target={isDropTarget ? "true" : undefined}
           aria-current={active ? "page" : undefined}
-          title={`${meta.label} (${keycap})\nRight-click to remove from top bar or pop out`}
-          onClick={() => openPlaceKey(key)}
+          title={`${meta.label} (${keycap})\nHold & drag to rearrange · Right-click for options`}
+          style={isDragging ? { transform: `translateX(${pointerDrag.dx}px)` } : undefined}
+          onPointerDown={startPlacePointerReorder(slot, key)}
+          onClick={() => {
+            if (suppressNextClickRef.current) {
+              suppressNextClickRef.current = false;
+              return;
+            }
+            openPlaceKey(key);
+          }}
           onContextMenu={(event) => {
             event.preventDefault();
+            state.closeAllPlaces();
             const rect = event.currentTarget.getBoundingClientRect();
-            setCtxMenu({ meta, slot, left: Math.min(rect.left, window.innerWidth - 220), top: rect.bottom + 6 });
+            const left = typeof window !== "undefined" ? Math.max(8, Math.min(rect.left, window.innerWidth - 220)) : rect.left;
+            setCtxMenu({ meta, slot, left, top: rect.bottom + 6 });
           }}
-          onDragStart={(e) => {
-            setDragFromSlot(slot);
-            e.dataTransfer.effectAllowed = "move";
-            e.dataTransfer.setData("text/plain", String(slot));
-          }}
-          onDragEnd={() => { setDragFromSlot(null); setDragOverSlot(null); }}
-          onDragOver={(e) => { e.preventDefault(); setDragOverSlot(slot); }}
-          onDragLeave={() => setDragOverSlot((cur) => (cur === slot ? null : cur))}
-          onDrop={onDropSlot(slot)}
           className={cx(
-            "no-drag group relative inline-flex h-[30px] shrink-0 items-center gap-1.5 rounded-[7px] px-2 text-[13px] font-medium whitespace-nowrap transition-colors",
+            "no-drag group relative inline-flex h-[30px] shrink-0 touch-none items-center gap-1.5 rounded-[7px] px-2 text-[13px] font-medium whitespace-nowrap transition-[background-color,color,box-shadow]",
             active
               ? "bg-active text-fg shadow-[inset_0_-1.5px_0_var(--c-info)]"
               : "text-fg-2 hover:bg-hover hover:text-fg",
-            dragOverSlot === slot && dragFromSlot !== slot && "ring-1 ring-info/60",
+            isDragging && "z-40 cursor-grabbing bg-raised text-fg shadow-pop ring-2 ring-info/70",
+            isDropTarget && "bg-info/15 ring-2 ring-info/60",
           )}
         >
           <span className="relative inline-flex size-4 shrink-0 items-center justify-center">
@@ -497,12 +615,35 @@ export function TopPlacesBar({
           type="button"
           data-no-drag
           data-top-live-indicator
+          data-top-sync-indicator={syncing ? "true" : undefined}
           onClick={() => state.openSettings("pods")}
           title={`${liveTooltip}\nOpen Settings → Pods & Mesh`}
           aria-label={liveTooltip}
-          className="no-drag inline-flex size-[28px] items-center justify-center rounded-[7px] text-fg-3 transition-colors hover:bg-hover hover:text-fg-2"
+          className="no-drag inline-flex size-[28px] shrink-0 items-center justify-center rounded-[7px] text-fg-3 transition-colors hover:bg-hover hover:text-fg-2"
         >
-          <Dot tone={liveOnline && !syncing ? "ok" : "warn"} />
+          {syncing ? (
+            leadSync?.percent !== undefined ? (
+              <svg width="14" height="14" viewBox="0 0 14 14" aria-hidden className="-rotate-90">
+                <circle cx="7" cy="7" r="5" fill="none" stroke="currentColor" strokeWidth="1.6" className="opacity-25" />
+                <circle
+                  cx="7"
+                  cy="7"
+                  r="5"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="1.6"
+                  strokeLinecap="round"
+                  className="text-info/80 transition-[stroke-dashoffset] duration-300"
+                  strokeDasharray={2 * Math.PI * 5}
+                  strokeDashoffset={2 * Math.PI * 5 * (1 - Math.max(0.08, Math.min(1, leadSync.percent / 100)))}
+                />
+              </svg>
+            ) : (
+              <RefreshCw size={12} strokeWidth={2} aria-hidden className="animate-spin text-fg-3" />
+            )
+          ) : (
+            <Dot tone={liveOnline ? "ok" : "warn"} />
+          )}
         </button>
       )}
     </div>
@@ -530,6 +671,36 @@ export function TopPlacesBar({
         >
           <PinOff size={12} /> Remove from top bar
         </button>
+        {ctxMenu.slot > 0 && (
+          <button
+            type="button"
+            role="menuitem"
+            data-place-menu-move-left
+            onClick={() => {
+              const slot = ctxMenu.slot;
+              setCtxMenu(null);
+              state.swapPlaces(slot, slot - 1);
+            }}
+            className="flex h-7 items-center gap-2 rounded-md px-2 text-left text-fg-2 hover:bg-hover hover:text-fg"
+          >
+            <ArrowLeft size={12} /> Move left ({formatSlotKeycap(ctxMenu.slot - 1, mac)})
+          </button>
+        )}
+        {ctxMenu.slot < MAX_PLACE_SLOTS - 1 && (
+          <button
+            type="button"
+            role="menuitem"
+            data-place-menu-move-right
+            onClick={() => {
+              const slot = ctxMenu.slot;
+              setCtxMenu(null);
+              state.swapPlaces(slot, slot + 1);
+            }}
+            className="flex h-7 items-center gap-2 rounded-md px-2 text-left text-fg-2 hover:bg-hover hover:text-fg"
+          >
+            <ArrowRight size={12} /> Move right ({formatSlotKeycap(ctxMenu.slot + 1, mac)})
+          </button>
+        )}
         {ctxMenu.meta.webApp && (
           <>
             <button

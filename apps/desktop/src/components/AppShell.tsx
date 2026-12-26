@@ -298,8 +298,9 @@ function getSidebarWorkRows(state: HelmState): SidebarWorkItem[] {
     runs: state.runs,
     secretRequests: state.secretRequests,
     attachedChats: state.attachedChats,
+    sidebarWorkOrder: state.sidebarWorkOrder,
     pinnedProjectIds,
-  }).visibleRows;
+  }, { filter: state.sidebarWorkFilter }).visibleRows;
 }
 
 /**
@@ -613,6 +614,7 @@ export function AppShell() {
     navShortcuts: state.navShortcuts,
     allPlacesOpen: state.allPlacesOpen,
     sidebarDrawerOpen: state.sidebarDrawerOpen,
+    floatingOverlayCount: state.floatingOverlayCount,
     sidebarAutoHiddenForAsk: state.sidebarAutoHiddenForAsk,
     setSidebarAutoHiddenForAsk: state.setSidebarAutoHiddenForAsk,
     setSidebarDrawerOpen: state.setSidebarDrawerOpen,
@@ -624,7 +626,7 @@ export function AppShell() {
 
   const {
     section, mode, start, stop, session, notices, noticeActions, dismissNotice, navigate,
-    navShortcuts, allPlacesOpen, sidebarDrawerOpen, sidebarAutoHiddenForAsk, setSidebarAutoHiddenForAsk,
+    navShortcuts, allPlacesOpen, sidebarDrawerOpen, floatingOverlayCount, sidebarAutoHiddenForAsk, setSidebarAutoHiddenForAsk,
     setSidebarDrawerOpen, closeAllPlaces, count, nativeVisible, poppedOutSection,
   } = shell;
 
@@ -647,9 +649,10 @@ export function AppShell() {
     return () => { alive = false; unsub?.(); };
   }, []);
 
-  // Freeze-frame backdrop over native Electron `WebContentsView` whenever `All places` or `Tabs & chats` drawer opens
-  // so floating popovers render cleanly above live web pages without black flashes or z-index occlusion.
-  const floatingDrawerOpen = allPlacesOpen || sidebarDrawerOpen;
+  // Freeze-frame backdrop over native Electron `WebContentsView` whenever `All places`, `Tabs & chats` drawer,
+  // or any floating context menu/popover (`floatingOverlayCount > 0`) opens so DOM menus float cleanly above
+  // live web pages without black flashes or native z-index occlusion.
+  const floatingDrawerOpen = allPlacesOpen || sidebarDrawerOpen || floatingOverlayCount > 0;
   useEffect(() => {
     const st = useHelmStore.getState();
     if (!floatingDrawerOpen) {
@@ -673,7 +676,7 @@ export function AppShell() {
     ]).then((url) => {
       if (cancelled || seq !== captureSeqRef.current) return;
       const latest = useHelmStore.getState();
-      if (!latest.allPlacesOpen && !latest.sidebarDrawerOpen) return;
+      if (!latest.allPlacesOpen && !latest.sidebarDrawerOpen && latest.floatingOverlayCount === 0) return;
       if (url && navTab(latest)?.tabId === tab.tabId) {
         latest.setSidebarOverlaySnapshot({ tabId: tab.tabId, url });
       }
@@ -1001,7 +1004,6 @@ export function AppShell() {
             <WorkSidebarContent
               mode="docked"
               onHideSidebar={hideSidebar}
-              syncSlot={<SyncProgressPill />}
             />
           </aside>
           <ResizeHandle

@@ -13,7 +13,7 @@ import { applyEvent, defaultRoleOf, upsert, useHelmStore } from "../store/useHel
 import { ChatPane } from "./ChatPane";
 import { ResizeHandle, useResizablePane } from "./ResizeHandle";
 import { ChatWelcome, useThreadRead } from "./ThreadMessages";
-import { cx } from "./ui";
+import { cx, useFloatingOverlay } from "./ui";
 
 export interface AttachedAskPaneProps {
   targetKey: AttachedTargetKey;
@@ -58,6 +58,7 @@ export function AttachedAskPane({
   const [creatingNew, setCreatingNew] = useState(false);
   const [switcherOpen, setSwitcherOpen] = useState(false);
   const switcherRef = useRef<HTMLDivElement>(null);
+  useFloatingOverlay(switcherOpen);
 
   // Reset draft mode whenever the user switches to a different tab/app target.
   useEffect(() => {

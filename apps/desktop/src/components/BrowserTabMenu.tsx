@@ -3,6 +3,7 @@ import type { PodBrowserTab } from "@helm/protocol";
 import { sortTabs, urlHost } from "../lib/browser";
 import { tabContextMenuItems, type TabMenuAction, type TabMenuEntry } from "../lib/browser-overlays";
 import { errorText, useHelmStore } from "../store/useHelmStore";
+import { useFloatingOverlay } from "./ui";
 
 /** While `open`, close a popover on a press outside `ref` or on Escape. Pass a stable `close`. */
 export function useDismiss(ref: RefObject<HTMLElement | null>, open: boolean, close: (open: false) => void): void {
@@ -39,6 +40,7 @@ export function TabContextMenu({ tab, entries, anchor, onClose, onAction }: {
     });
   }, [anchor.x, anchor.y]);
   useDismiss(ref, true, onClose);
+  useFloatingOverlay(true);
   return <div ref={ref} role="menu" aria-label={`${tab.title || urlHost(tab.url) || "Tab"} options`} data-tab-context-menu
     style={{ left: pos.x, top: pos.y }}
     className="fixed z-50 flex w-[220px] flex-col gap-px rounded-lg border border-line-2 bg-raised p-1 text-xs shadow-pop animate-pop-in">

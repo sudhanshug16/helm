@@ -73,6 +73,7 @@ const cleanShellState = {
   sidebarAutoHiddenForAsk: false,
   chatHistoryOpen: false,
   overlayModalCount: 0,
+  floatingOverlayCount: 0,
   sidebarOverlayCovering: false,
   sidebarOverlaySnapshot: null,
   popoutTarget: undefined,
@@ -214,6 +215,25 @@ describe("Top Places bar, full-width hidden sidebar, Tabs & chats drawer, and fr
     expect(useHelmStore.getState().sidebarOverlayCovering).toBe(false);
     expect(container.querySelector('[data-native-tab-snapshot="7"]')).toBeNull();
     expect(calls.length).toBeGreaterThan(0);
+
+    // Right-clicking a Top Place tile over a live native tab engages freeze-frame backdrop so the webview never covers the menu!
+    const slackTile = container.querySelector<HTMLButtonElement>('[data-place-tile="app:app_slack"]')!;
+    await act(async () => {
+      slackTile.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true, clientX: 120, clientY: 20 }));
+    });
+    expect(container.querySelector("[data-place-context-menu]")).toBeTruthy();
+    expect(useHelmStore.getState().floatingOverlayCount).toBe(1);
+    await act(async () => { await new Promise((r) => setTimeout(r, 20)); });
+    expect(useHelmStore.getState().sidebarOverlayCovering).toBe(true);
+    expect(container.querySelector('[data-native-tab-snapshot="7"]')?.getAttribute("src")).toBe(fakeDataUrl);
+
+    // Pressing Escape closes the context menu and restores the live WebContentsView.
+    await act(async () => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    });
+    expect(container.querySelector("[data-place-context-menu]")).toBeNull();
+    expect(useHelmStore.getState().floatingOverlayCount).toBe(0);
+    expect(useHelmStore.getState().sidebarOverlayCovering).toBe(false);
 
     // ⌘1 works cleanly from anywhere to jump to Slack.
     expect(handleSectionNumberShortcut("1", useHelmStore.getState())).toBe(true);

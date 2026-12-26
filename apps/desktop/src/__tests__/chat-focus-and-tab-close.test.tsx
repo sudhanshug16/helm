@@ -53,6 +53,37 @@ describe("chat click-to-focus", () => {
     expect(focused()).toBe(composer);
   });
 
+  test("clicking empty space inside the composer focuses the textarea, while clicking pinned running banners does not", async () => {
+    const tid = "thr_01FOCUSCOMPOSER000000000" as Parameters<typeof ChatPane>[0]["threadId"];
+    useHelmStore.setState({
+      runs: [{ id: "run_focus", threadId: tid!, status: "running", summary: "Working…", startedAt: new Date().toISOString() } as never],
+    });
+    const { container } = await dom.mount(<ChatPane threadId={tid} placeholder="Msg" composerKey="focus-test" send={async () => {}} />);
+    const composer = field(container, "Msg") as HTMLTextAreaElement;
+    await type(composer, "draft text");
+    composer.setSelectionRange(2, 2);
+
+    // Clicking empty footer area inside <form data-composer> focuses the textarea with caret at end.
+    blur();
+    const footer = container.querySelector<HTMLElement>("[data-composer] footer")!;
+    await click(footer);
+    expect(focused()).toBe(composer);
+    expect(composer.selectionStart).toBe("draft text".length);
+
+    // Clicking the shortcut hint text inside the composer footer also focuses the textarea.
+    blur();
+    const hintSpan = container.querySelector<HTMLElement>("[data-composer] footer span")!;
+    await click(hintSpan);
+    expect(focused()).toBe(composer);
+
+    // Clicking inside the pinned running-agent banner stack does NOT steal focus to the composer.
+    blur();
+    const pinnedStack = container.querySelector<HTMLElement>("[data-composer-banner-stack]")!;
+    expect(pinnedStack).toBeTruthy();
+    await click(pinnedStack);
+    expect(focused()).not.toBe(composer);
+  });
+
   test("buttons (and their icons), links, role=button rows and summaries keep the click", async () => {
     const { container } = await dom.mount(pane("Msg", { emptyState: content }));
     for (const selector of ["button", "[data-icon]", "[data-link]", "[data-row-text]", "[data-summary]"]) {

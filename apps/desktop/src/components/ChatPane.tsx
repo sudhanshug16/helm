@@ -12,7 +12,7 @@ import { clearSendId, moveDraft, sendIdFor } from "../lib/drafts";
 import { useHelmStore } from "../store/useHelmStore";
 import { ActiveRunBar, selectActiveT3Watches, selectLiveRun } from "./ActiveRunBar";
 import { DropOverlay } from "./Attachments";
-import { BackgroundWork } from "./BackgroundWork";
+import { BackgroundWork, selectActiveHandoffs } from "./BackgroundWork";
 import { useDismiss } from "./BrowserTabMenu";
 import type { ActiveCitationEdit } from "./ComposerQuotes";
 import { ModelSwitcher } from "./ModelSwitcher";
@@ -145,7 +145,7 @@ export function ChatPane({
   const { hasTabs } = useHelmStore(useShallow((state) => ({ hasTabs: state.browserTabs.length > 0 })));
   const hasDockedBanner = useHelmStore((state) => Boolean(
     threadId && !readOnlyBar && (
-      state.threads.some((t) => t.parentThreadId === threadId && t.handoff)
+      selectActiveHandoffs(threadId)(state).length > 0
       || Boolean(selectLiveRun(threadId)(state))
       || selectThreadSecretRequests(threadId, taskId)(state).length > 0
       || (developerMode && selectActiveT3Watches(threadId)(state).length > 0)
