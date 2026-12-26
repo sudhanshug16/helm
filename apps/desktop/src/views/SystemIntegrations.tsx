@@ -14,9 +14,12 @@ import { grantMcpServerToHelm } from "../lib/mcp-access";
 import { harnessStatus, useAcpHarnesses } from "../components/AgentForm";
 import { ConnectorEditor } from "../components/ConnectorForm";
 import { DiagnosticsPanel } from "../components/DiagnosticsPanel";
+import { GithubIntegrationPanel } from "../components/GithubIntegrationPanel";
+import { HubWebhooksPanel } from "../components/HubWebhooksPanel";
 import { SlackWorkspacePanel } from "../components/SlackWorkspacePanel";
 import { T3CodeIntegrationPanel } from "../components/T3CodeIntegrationPanel";
 import { cx, EmptyState, Modal, Panel, Pill, Segmented, Spinner, Toggle, useAction, type Tone } from "../components/ui";
+import { useIsDeveloperMode } from "../lib/dev-mode";
 import { activeProjects, projectById, shortTime, textLabel } from "../lib/presentation";
 import { joinArgs, splitArgs } from "../lib/shell-args";
 import { defaultRoleOf, errorText, upsert, useHelmStore } from "../store/useHelmStore";
@@ -253,8 +256,8 @@ function SecretsPanel() {
   </Panel>;
 }
 
-/** Emergency stop for delegated tabs + the Chrome companion's pairing token. */
-function BrowserControlPanel() {
+/** Emergency stop for delegated tabs + the Chrome companion's pairing token (Developer Mode only). */
+function BrowserControlPanelBody() {
   const { callSystem, notify } = useHelmStore(useShallow((state) => ({ callSystem: state.callSystem, notify: state.notify })));
   const [confirmStop, setConfirmStop] = useState(false);
   const [pairing, setPairing] = useState<Pairing>();
@@ -295,6 +298,12 @@ function BrowserControlPanel() {
       </div>
     </Modal>}
   </Panel>;
+}
+
+function BrowserControlPanel() {
+  const developerMode = useIsDeveloperMode();
+  if (!developerMode) return null;
+  return <BrowserControlPanelBody />;
 }
 
 /** Label for a routing rule's source (`"all"` → "All sources"). */
@@ -379,8 +388,8 @@ function RoutingEditor({ rule, draft, close }: { rule?: EventRoutingRule; draft?
 
 const loading = <div className="grid h-24 place-items-center"><Spinner /></div>;
 
-/** Detected ACP harnesses (`acp.discover`) with a Rescan action. */
-export function HarnessesPanel() {
+/** Detected ACP harnesses (`acp.discover`) with a Rescan action (Developer Mode only). */
+function HarnessesPanelBody() {
   const { agents, error: acpError, refresh } = useAcpHarnesses();
   const rescan = useAction();
   const ready = agents?.filter((agent) => agent.available).length ?? 0;
@@ -399,8 +408,14 @@ export function HarnessesPanel() {
   </Panel>;
 }
 
-/** CLIs the pod discovered on its PATH (`cli.list`). */
-export function CliPanel() {
+export function HarnessesPanel() {
+  const developerMode = useIsDeveloperMode();
+  if (!developerMode) return null;
+  return <HarnessesPanelBody />;
+}
+
+/** CLIs the pod discovered on its PATH (`cli.list`) (Developer Mode only). */
+function CliPanelBody() {
   const callSystem = useHelmStore((state) => state.callSystem);
   const [clis, setClis] = useState<Cli[]>();
   const [error, setError] = useState<string>();
@@ -419,8 +434,14 @@ export function CliPanel() {
   </Panel>;
 }
 
-/** Helm v1 workspace + Muse bundle importers. */
-export function ImportersPanel() {
+export function CliPanel() {
+  const developerMode = useIsDeveloperMode();
+  if (!developerMode) return null;
+  return <CliPanelBody />;
+}
+
+/** Helm v1 workspace + Muse bundle importers (Developer Mode only). */
+function ImportersPanelBody() {
   const [importing, setImporting] = useState(false);
   const [museImporting, setMuseImporting] = useState(false);
   return <Panel title="Import history" icon={Database}>
@@ -434,10 +455,17 @@ export function ImportersPanel() {
   </Panel>;
 }
 
+export function ImportersPanel() {
+  const developerMode = useIsDeveloperMode();
+  if (!developerMode) return null;
+  return <ImportersPanelBody />;
+}
+
 export { BrowserControlPanel, SecretsPanel };
 
-/** Settings → Integrations: connectors · routing · optional T3 Code · pending events · MCP servers. */
+/** Settings → Integrations: connectors · routing · Hub webhooks · Slack · Developer Mode panels (GitHub PRs, T3 Code, Diagnostics, Recent events, MCP servers). */
 export function IntegrationsSettings() {
+  const developerMode = useIsDeveloperMode();
   const { callSystem, notify, connectors, rules, roles, projects, events, mcpServers } = useHelmStore(useShallow((state) => ({
     callSystem: state.callSystem, notify: state.notify, connectors: state.connectors, rules: state.rules, roles: state.roles,
     projects: state.projects, events: state.events, mcpServers: state.mcpServers,
@@ -476,14 +504,15 @@ export function IntegrationsSettings() {
   const [editConnector, setEditConnector] = useState<ConnectorConfig | "new">();
 
   useEffect(() => {
+    if (!developerMode) return;
     const controller = new AbortController();
     reloadMcp(controller.signal).catch((reason: unknown) => { if (!controller.signal.aborted) setMcpError(errorText(reason)); });
     return () => controller.abort();
-  }, [reloadMcp]);
+  }, [developerMode, reloadMcp]);
 
   const pending = events.filter((event) => event.status === "pending").length;
   return <div className="flex flex-col gap-4">
-    <DiagnosticsPanel />
+    {developerMode && <DiagnosticsPanel />}
     <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
       <Panel title="Event connectors" icon={Cable} actions={<button className="btn h-6 px-2 text-xs" onClick={() => setEditConnector("new")}><Plus size={12} /> Add</button>}>
         {connectors.length ? connectors.map((item) => {
@@ -506,11 +535,15 @@ export function IntegrationsSettings() {
       </Panel>
     </div>
 
+    <HubWebhooksPanel />
+
     <SlackWorkspacePanel />
 
-    <T3CodeIntegrationPanel />
+    {developerMode && <GithubIntegrationPanel />}
 
-    <Panel title="Recent events" icon={CircleDot} actions={pending > 0 && <Pill tone="warn">{pending} pending</Pill>} bodyClassName="max-h-[320px] overflow-y-auto">
+    {developerMode && <T3CodeIntegrationPanel />}
+
+    {developerMode && <Panel title="Recent events" icon={CircleDot} actions={pending > 0 && <Pill tone="warn">{pending} pending</Pill>} bodyClassName="max-h-[320px] overflow-y-auto">
       {events.length ? events.slice(0, 12).map((event) => <Row key={event.id} icon={connectorIcons[event.source as ConnectorKind] ?? Webhook}
         title={event.summary} detail={`${textLabel(event.source)} · ${event.channelOrRepo}`}>
         {event.status === "pending" && roles.length > 0 && <button className="btn btn-ghost h-6 px-2 text-xs" title="Create a routing rule for events like this"
@@ -518,9 +551,9 @@ export function IntegrationsSettings() {
         <Pill tone={event.status === "routed" ? "ok" : event.status === "failed" ? "bad" : "quiet"}>{textLabel(event.status)}</Pill>
         <span className="w-14 text-right text-2xs text-fg-3 tnum">{shortTime(event.receivedAt)}</span></Row>)
         : <EmptyState compact icon={CircleDot} title="No inbound events yet" />}
-    </Panel>
+    </Panel>}
 
-    <div className="grid grid-cols-1 gap-4 xl:grid-cols-3">
+    {developerMode && <div className="grid grid-cols-1 gap-4 xl:grid-cols-3">
       <Panel title="MCP servers" icon={Braces} className="xl:col-span-2" actions={<button className="btn h-6 px-2 text-xs" onClick={() => setRegistering(true)}><Plus size={12} /> Register MCP</button>}>
         {servers ? servers.length ? servers.map((server) => <div key={server.id} className="border-b border-line last:border-0">
           <div className="flex min-h-11 items-center gap-3 px-4 py-2">
@@ -558,9 +591,9 @@ export function IntegrationsSettings() {
           : <EmptyState compact icon={Braces} title="No MCP servers">Register one to give Helm new tools.</EmptyState>
           : mcpError ? <EmptyState compact title="Couldn’t load servers">{mcpError}</EmptyState> : loading}
       </Panel>
-    </div>
+    </div>}
 
-    {registering && <RegisterMcpDialog server={registering === true ? undefined : registering} close={() => setRegistering(undefined)} onSaved={(server) => {
+    {developerMode && registering && <RegisterMcpDialog server={registering === true ? undefined : registering} close={() => setRegistering(undefined)} onSaved={(server) => {
       useHelmStore.setState((state) => ({ mcpServers: upsert(state.mcpServers, server) }));
       setServersLoaded(true);
       void oauthApi.mcpOAuthStatus().then((result) => setOAuthStatuses(Object.fromEntries(result.statuses.map((status) => [status.serverId, status]))), () => undefined);

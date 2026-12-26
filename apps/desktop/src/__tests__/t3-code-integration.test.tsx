@@ -1,6 +1,7 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { T3CodeConfig, T3CodeConfigPatch, T3CodeStatus, type Project } from "@helm/protocol";
+import { useDeveloperMode } from "../lib/dev-mode";
 import { type HelmState } from "../store/useHelmStore";
 import {
   adoptT3Server, connectInput, connectT3Server, emptyConnectForm, hasCustomT3Overrides, loadT3Code, mappingIssue, saveT3Code, setT3Enabled,
@@ -10,6 +11,7 @@ import { IntegrationsSettings } from "../views/SystemIntegrations";
 import { storeHarness } from "./helpers/store";
 
 const { renderState } = storeHarness();
+afterEach(() => useDeveloperMode.getState().resetForTests());
 
 const jalebi = { id: "t3code_jalebi", name: "T3 Code", url: "http://100.75.158.99:3773/mcp", transport: "http" as const, enabled: true };
 const notConfigured: T3CodeStatus = T3CodeStatus.parse({ connected: false, error: "No T3 Code MCP server is connected." });
@@ -220,12 +222,22 @@ describe("T3 Code save patch", () => {
 });
 
 describe("Settings → Integrations", () => {
-  test("renders the T3 Code panel alongside connectors and routing", () => {
+  test("gates T3 Code, GitHub PRs, and Recent events behind Developer Mode while keeping connectors and Hub webhooks visible", () => {
     renderState({ callSystem: (async () => { throw new Error("offline"); }) as unknown as HelmState["callSystem"] });
+    const offHtml = renderToStaticMarkup(<IntegrationsSettings />);
+    expect(offHtml).toContain("Event connectors");
+    expect(offHtml).toContain("Routing rules");
+    expect(offHtml).toContain("Helm Hub webhooks");
+    expect(offHtml).not.toContain(">T3 Code<");
+    expect(offHtml).not.toContain(">GitHub PRs<");
+    expect(offHtml).not.toContain("Recent events");
+
+    useDeveloperMode.getState().setDeveloperMode(true);
     const html = renderToStaticMarkup(<IntegrationsSettings />);
     expect(html).toContain("Event connectors");
     expect(html).toContain("Routing rules");
-    expect(html.indexOf("Routing rules")).toBeLessThan(html.indexOf(">T3 Code<"));
+    expect(html.indexOf("Routing rules")).toBeLessThan(html.indexOf(">GitHub PRs<"));
+    expect(html.indexOf(">GitHub PRs<")).toBeLessThan(html.indexOf(">T3 Code<"));
     expect(html.indexOf(">T3 Code<")).toBeLessThan(html.indexOf("Recent events"));
   });
 });

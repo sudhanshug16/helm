@@ -21,6 +21,7 @@ import { T3StatusPill, T3ThreadList } from "./T3Status";
 import { PriorityIcon, StatusIcon } from "./TaskGlyphs";
 import { TaskLinkPicker } from "./TaskLinkPicker";
 import { TaskStatusMenu } from "./TaskStatusMenu";
+import { ThreadLinksBar } from "./ThreadLinksBar";
 import { ChatWelcome, useThreadRead } from "./ThreadMessages";
 import { cx, EmptyState, Kbd, Markdown, openInHelm, Pill, PropRow, Segmented, Spinner, useAction, useCopy, type Tone } from "./ui";
 
@@ -503,6 +504,11 @@ export function TaskDetailDrawer({ id, initial, onClose, onNavigate, canPrev, ca
             </button>)}
           </section>}
 
+          {(threadId ?? sideChats[0]?.id) && <section data-task-links-section className="flex flex-col">
+            <h2 className="section-title mb-2">Links</h2>
+            <ThreadLinksBar threadId={(threadId ?? sideChats[0]!.id)} taskId={id} align="right" />
+          </section>}
+
           <TaskT3Threads taskId={id} />
           <TaskPullRequest editor={editor} />
         </aside>
@@ -538,6 +544,8 @@ export function TaskTopPanel({
 }) {
   const editor = useTaskEditor(id, initial);
   const { task, error, roles, crumbs } = editor;
+  const primaryThread = useHelmStore((state) => taskPrimaryThread(task, state.threads, id));
+  const linkThreadId = linkedThread?.id ?? task?.threadId ?? primaryThread?.id;
   const [showActivity, setShowActivity] = useState(false);
   const panelHeight = useResizablePane("task-top-panel", { defaultSize: 280, min: 120, max: 560 });
   const sideWidth = useResizablePane("task-side-panel", { defaultSize: 380, min: 280, max: 560 });
@@ -596,6 +604,10 @@ export function TaskTopPanel({
       {!isRight && <TaskProperties editor={editor} strip />}
       <TaskDescription editor={editor} />
       {isRight && <TaskProperties editor={editor} />}
+      {linkThreadId && <section data-task-links-section className="flex flex-col">
+        <h2 className="section-title mb-2">Links</h2>
+        <ThreadLinksBar threadId={linkThreadId} taskId={id} compact={!isRight} />
+      </section>}
       <TaskT3Threads taskId={id} compact={!isRight} />
       <TaskPullRequest editor={editor} compact={!isRight} />
       <section className="flex flex-col">
