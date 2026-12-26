@@ -14,34 +14,6 @@ export type ProxyProvider = (typeof PROXY_PROVIDERS)[number];
 
 export const isProxyProvider = (value: string): value is ProxyProvider => (PROXY_PROVIDERS as readonly string[]).includes(value);
 
-/** LLM providers delegated to CLIProxyAPI when `HELM_HUB_CLIPROXY_PROVIDERS` is not set. */
-export const DEFAULT_CLIPROXY_PROVIDERS: readonly ProxyProvider[] = ["anthropic", "openai", "gemini"];
-
-/**
- * Optional CLIProxyAPI (`router-for-me/CLIProxyAPI`) upstream. When `url` is
- * set, `/proxy/llm/<provider>/*` calls for the listed providers go to
- * `${url}<suffix>` with `apiKey` instead of the vendor API with a vendor key.
- * Hub auth, `allowedProviders`, quotas, and metering are unchanged.
- */
-export interface CliProxyConfig {
-  /** Base URL, e.g. `http://cliproxyapi:8317` (`HELM_HUB_CLIPROXY_URL`). */
-  url?: string;
-  /** A client key from CLIProxyAPI's `api-keys` list (`HELM_HUB_CLIPROXY_KEY`). */
-  apiKey?: string;
-  /** Plaintext management key, only used for `/v0/management` status checks (`HELM_HUB_CLIPROXY_MANAGEMENT_KEY`). */
-  managementKey?: string;
-  /** LLM providers to delegate (`HELM_HUB_CLIPROXY_PROVIDERS`, comma-separated); default anthropic, openai, gemini. */
-  providers?: ProxyProvider[];
-}
-
-/** `CliProxyConfig` after env fallback + normalisation. `url` is undefined when delegation is off. */
-export interface ResolvedCliProxy {
-  url: string | undefined;
-  apiKey: string | undefined;
-  managementKey: string | undefined;
-  providers: ProxyProvider[];
-}
-
 /** In-memory pending admin OAuth login session for connecting a native provider account. */
 export interface HubOAuthSession {
   sessionId: string;
@@ -71,7 +43,6 @@ export interface HubContext {
   orgHookToken: string;
   upstreamKeys: Partial<Record<ProxyProvider, string>>;
   upstreamBases: Partial<Record<ProxyProvider, string>>;
-  cliProxy: ResolvedCliProxy;
   fetch: FetchLike;
   /** Whether non-admin users may push to `org/shared.git`. */
   orgRepoWritable: boolean;
@@ -93,11 +64,7 @@ export function getOAuthSessions(ctx: HubContext, nowMs: number = Date.now()): M
   return ctx.oauthSessions;
 }
 
-/** True when `/proxy/<kind>/<provider>` should go to CLIProxyAPI instead of the vendor API. Dictation always stays direct. */
-export const delegatesToCliProxy = (ctx: HubContext, kind: "llm" | "dictation", provider: ProxyProvider): boolean =>
-  kind === "llm" && ctx.cliProxy.url !== undefined && ctx.cliProxy.providers.includes(provider);
-
-export const webhookBaseUrl =(ctx: HubContext, user: HubUser): string => `${ctx.publicUrl}/hooks/${user.webhookToken}`;
+export const webhookBaseUrl = (ctx: HubContext, user: HubUser): string => `${ctx.publicUrl}/hooks/${user.webhookToken}`;
 export const orgWebhookBaseUrl = (ctx: HubContext): string => `${ctx.publicUrl}/hooks/org/${ctx.orgHookToken}`;
 export const gitUserRepoUrl = (ctx: HubContext, userId: string): string => `${ctx.publicUrl}/git/users/${userId}.git`;
 export const gitOrgRepoUrl = (ctx: HubContext): string => `${ctx.publicUrl}/git/org/shared.git`;

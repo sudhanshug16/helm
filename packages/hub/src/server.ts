@@ -3,8 +3,7 @@ import { join } from "node:path";
 import type { Server } from "bun";
 import { Hono } from "hono";
 import { HubAuth, resolveAdminKey, resolveOrgHookToken, type HubEnv } from "./auth";
-import { resolveCliProxy } from "./cliproxy";
-import { HUB_VERSION, PROXY_PROVIDERS, type CliProxyConfig, type FetchLike, type HubContext, type ProxyProvider } from "./context";
+import { HUB_VERSION, PROXY_PROVIDERS, type FetchLike, type HubContext, type ProxyProvider } from "./context";
 import { renderDashboardHtml } from "./dashboard";
 import { HubStore } from "./db";
 import { adminRoutes } from "./routes/admin";
@@ -33,11 +32,6 @@ export interface HubServerOptions {
   upstreamKeys?: Partial<Record<ProxyProvider, string>>;
   /** Override upstream base URLs (tests point these at a fake). */
   upstreamBases?: Partial<Record<ProxyProvider, string>>;
-  /**
-   * CLIProxyAPI upstream for LLM providers; each field falls back to `env`
-   * (`HELM_HUB_CLIPROXY_URL`, `_KEY`, `_MANAGEMENT_KEY`, `_PROVIDERS`).
-   */
-  cliProxy?: CliProxyConfig;
   /** Fetch used for upstream proxy calls. */
   fetch?: FetchLike;
   /** Environment to read provider keys from (default `process.env`). */
@@ -86,7 +80,6 @@ export function createHubServer(opts: HubServerOptions): HubServer {
   const orgHook = resolveOrgHookToken(opts.orgHookToken, dataDir);
   const auth = new HubAuth(store, admin.value);
   const log = opts.log ?? ((m: string) => console.error(`[helm-hub] ${m}`));
-  const cliProxy = resolveCliProxy(opts.cliProxy, env, log);
   const publicUrlFixed = opts.publicUrl !== undefined && opts.publicUrl.trim() !== "";
 
   const ctx: HubContext = {
@@ -98,7 +91,6 @@ export function createHubServer(opts: HubServerOptions): HubServer {
     orgHookToken: orgHook.value,
     upstreamKeys,
     upstreamBases: opts.upstreamBases ?? {},
-    cliProxy,
     fetch: opts.fetch ?? ((req) => fetch(req)),
     orgRepoWritable: opts.orgRepoWritable ?? true,
     maxWebhookBytes: opts.maxWebhookBytes ?? 1024 * 1024,

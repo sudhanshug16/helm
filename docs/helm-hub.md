@@ -38,11 +38,11 @@ Helm Hub does **not** maintain a static model whitelist or require a Hub upgrade
 Install the CLI first ([docs/installation.md](installation.md#cli--daemon-only--headless-linux)). You do **not** need `helm d` running.
 
 ```sh
-# Regular team member (personal hk_... key from Hub Dashboard → Users & keys)
-helm hub login --url https://hub.example.com --key hk_...
+# Regular team member (personal hk_... or custom API key from Hub Dashboard → Users & keys)
+helm hub login --url https://hub.example.com --key <your-hub-api-key>
 
 # Admin who will also add providers & connect OAuth accounts
-helm hub login --url https://hub.example.com --key hk_... --admin-key hka_...
+helm hub login --url https://hub.example.com --key <your-hub-api-key> --admin-key hka_...
 ```
 
 Check your connection, live 5h/weekly USD spend, available providers, and detected local CLIs:
@@ -104,7 +104,7 @@ Pass `--provider <slug>` if you have multiple providers of the same type (e.g., 
 | **Claude Code (`claude`)** | `~/.claude/settings.json` (`env.ANTHROPIC_BASE_URL`, `env.ANTHROPIC_AUTH_TOKEN`, `env.ANTHROPIC_API_KEY=""`) and `~/.claude.json` (`hasCompletedOnboarding: true`) | Routes directly to `https://<hub>/p/<slug>`. Run `claude /logout` if Claude warns about an existing local OAuth session. |
 | **Codex (`codex`)** | `~/.codex/config.toml` (`model_provider = "helm"` + managed `# >>> helm-hub >>>` `[model_providers.helm]` block with `wire_api = "responses"`) | Routes Responses API & live `/models` directly to `https://<hub>/p/<slug>/v1`. |
 | **Antigravity (`agy`)** | `~/.gemini/antigravity-cli/settings.json` (`modelProvider: "gemini"`) + managed `# >>> helm-hub >>>` block in your shell profile (`GEMINI_API_KEY` and `GOOGLE_GEMINI_BASE_URL`; pass `--no-shell` to print instead) | Uses `agy`'s native model catalog routed through `https://<hub>/p/<slug>` with `x-goog-api-key`. Run `source ~/.bashrc` (or `~/.zshrc`) or open a new shell right after setup so the current terminal picks up the env vars. |
-| **OpenAI-compatible / OpenCode** | Managed `# >>> helm-hub-openai >>>` block in your shell profile (`OPENAI_BASE_URL=https://<hub>/p/<slug>/v1` and `OPENAI_API_KEY=<hk_...>`; pass `--no-shell` to print instead) | Works with OpenCode (configure a custom OpenAI-compatible provider pointing at `https://<hub>/p/<slug>/v1` with your `hk_...` key) and any OpenAI SDK. |
+| **OpenAI-compatible / OpenCode** | Managed `# >>> helm-hub-openai >>>` block in your shell profile (`OPENAI_BASE_URL=https://<hub>/p/<slug>/v1` and `OPENAI_API_KEY=<your-hub-api-key>`; pass `--no-shell` to print instead) | Works with OpenCode (configure a custom OpenAI-compatible provider pointing at `https://<hub>/p/<slug>/v1` with your Hub API key) and any OpenAI SDK. |
 
 #### Clean rollback (`helm hub unsetup`)
 

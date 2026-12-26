@@ -324,8 +324,8 @@ export const HubUsageAnalyticsTotalsSchema = HubUsageCountersSchema.extend({
   avgTtftMs: z.number().nonnegative().nullable(),
   activeUsers: tokenCount,
   activeModels: tokenCount,
-  /** Requests / spend split by upstream route (CLIProxyAPI vs direct vendor API). */
-  cliProxyCostUsd: usd,
+  /** Spend served via built-in native `/p/<slug>` providers (plus any historical `cliproxyapi` rows) vs direct vendor API. */
+  cliProxyCostUsd: usd.default(0),
   directCostUsd: usd,
 });
 export type HubUsageAnalyticsTotals = z.infer<typeof HubUsageAnalyticsTotalsSchema>;
@@ -611,7 +611,7 @@ export const HubMasterTemplateSchema = z.object({
   name: z.string().trim().min(1).max(120).default("Workspace Template").meta(ui("Name", undefined, { placeholder: "Workspace Template" })),
   description: z.string().max(2000).optional().meta(ui("Description", "Shown to teammates in Settings → Helm Hub.", { widget: "textarea" })),
   updatedAt: z.string().optional().meta(ui("Updated at", "Stamped by the Hub on save.", { readOnly: true })),
-  /** Route direct-API LLM requests through the hub proxy (CLIProxyAPI or vendor keys). Defaults to `dictation.proxyViaHub` when unset; only turned on once per pod. */
+  /** Route direct-API LLM requests through the hub proxy (built-in `/p/<slug>` providers or vendor keys). Defaults to `dictation.proxyViaHub` when unset; only turned on once per pod. */
   proxyLlm: z.boolean().optional().meta(ui("Proxy LLM via Hub", "Route direct-API LLM calls through the Hub proxy. Unset = follow `Proxy dictation via Hub`.")),
   webApps: z.array(HubTemplateWebAppSchema).default([]).meta(ui("Web Apps", "Sidebar web apps every teammate gets.", { itemLabel: "Web App", summaryFields: ["name", "url"] })),
   routingRules: z.array(HubTemplateRoutingRuleSchema).default([]).meta(ui("Routing Rules", "Which inbound events wake Helm.", { itemLabel: "Routing Rule", summaryFields: ["name", "source", "pattern"] })),
@@ -704,7 +704,7 @@ export const HubTemplateAppliedStateSchema = z.object({
 export type HubTemplateAppliedState = z.infer<typeof HubTemplateAppliedStateSchema>;
 
 /* -------------------------------------------------------------------------- */
-/* Native CLIProxyAPI Providers, Accounts, Quotas, Budgets & Bird's-Eye Usage */
+/* Built-in Native Providers, Accounts, Quotas, Budgets & Bird's-Eye Usage    */
 /* -------------------------------------------------------------------------- */
 
 export const HubProviderTypeSchema = z.enum(["claude", "codex", "antigravity", "openai_compatible"]);
@@ -836,7 +836,7 @@ export const HubProviderConfigSummarySchema = z.object({
 });
 export type HubProviderConfigSummary = z.infer<typeof HubProviderConfigSummarySchema>;
 
-/** Public / admin summary of a configured native CLIProxyAPI provider. */
+/** Public / admin summary of a configured built-in Hub provider. */
 export const HubProviderSummarySchema = z.object({
   id: z.string().min(1),
   slug: HubProviderSlugSchema,

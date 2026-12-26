@@ -4,7 +4,7 @@
 #
 # Build from the repository root (the hub depends on the @helm/protocol workspace):
 #   docker build -f packages/hub/Dockerfile -t helm-hub .
-# or use deploy/hub/docker-compose.yml (helm-hub + CLIProxyAPI).
+# or use deploy/hub/docker-compose.yml.
 
 ARG BUN_VERSION=1.4.3
 
@@ -27,7 +27,7 @@ RUN bun run --cwd packages/hub build
 FROM oven/bun:${BUN_VERSION}-slim AS runtime
 
 # git: the hub's built-in Git smart-HTTP server shells out to `git http-backend`.
-# curl: HEALTHCHECK. ca-certificates: TLS to vendor APIs / a remote CLIProxyAPI.
+# curl: HEALTHCHECK. ca-certificates: TLS to upstream OAuth & vendor APIs.
 RUN apt-get update \
   && apt-get install -y --no-install-recommends git ca-certificates curl \
   && rm -rf /var/lib/apt/lists/*

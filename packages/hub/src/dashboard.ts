@@ -128,12 +128,6 @@ pre { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; 
 .tpl-msg { font-size: 13px; margin-top: 10px; min-height: 18px; white-space: pre-wrap; }
 .tpl-msg.ok { color: var(--ok); }
 .tpl-msg.bad { color: var(--danger); }
-.upstream .row { display: flex; gap: 10px; align-items: baseline; flex-wrap: wrap; padding: 4px 0; }
-.upstream .row .lbl { width: 150px; flex: 0 0 150px; color: var(--text-2); font-size: 12px; }
-.upstream .row .val { flex: 1 1 240px; min-width: 0; overflow-wrap: anywhere; }
-.upstream .chip { padding: 1px 7px; }
-.upstream .probe { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); }
-.upstream .probe-err { color: var(--danger); font-size: 12px; margin-top: 6px; overflow-wrap: anywhere; }
 .prov-banner { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); padding: 11px 16px; margin-bottom: 14px; display: flex; gap: 12px; align-items: center; flex-wrap: wrap; color: var(--text-2); font-size: 13px; }
 .prov-banner code { font-family: var(--mono); font-size: 12px; color: var(--accent); background: var(--accent-soft); padding: 2px 7px; border-radius: 6px; }
 .prov-form { display: grid; gap: 10px; }
@@ -173,10 +167,18 @@ pre { background: var(--bg); border: 1px solid var(--line); border-radius: 8px; 
 .usr-limits-foot { display: flex; gap: 6px; align-items: center; margin-top: 6px; }
 .usr-create-grid { display: grid; gap: 8px; }
 .usr-create-label { font-size: 11px; color: var(--text-3); text-transform: uppercase; letter-spacing: 0.05em; margin-top: 2px; }
+.usr-keys-list { display: grid; gap: 6px; margin-bottom: 6px; min-width: 240px; }
+.usr-key-row { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; background: var(--bg-raised); border: 1px solid var(--line); border-radius: 8px; padding: 4px 8px; }
+.usr-key-lbl { font-size: 12px; font-weight: 500; color: var(--text); }
+.usr-key-actions { display: inline-flex; gap: 4px; align-items: center; margin-left: auto; }
+.usr-key-form { display: grid; gap: 6px; margin-top: 6px; padding: 8px; background: var(--bg-raised); border: 1px solid var(--line-strong); border-radius: 9px; }
+.usr-key-form input.field { padding: 5px 8px; font-size: 12px; }
+.usr-key-rename { display: flex; gap: 4px; align-items: center; flex: 1 1 180px; }
+.usr-key-rename input.field { padding: 3px 7px; font-size: 12px; flex: 1 1 100px; }
+.usr-key-err { color: var(--danger); font-size: 12px; }
 @media (max-width: 640px) {
   .kpi .value { font-size: 22px; }
   .copyline .lbl { width: 100%; }
-  .upstream .row .lbl { width: 100%; flex-basis: 100%; }
   .usr-limits-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   th, td { padding: 8px 10px; }
 }
@@ -186,7 +188,7 @@ const SCRIPT = `
 (function () {
   "use strict";
   var KEY_STORE = "helm-hub-key";
-  var state = { key: null, session: null, tab: "overview", issueFilter: "open", reveal: null, webhookReveal: null, templateMsg: null, cliproxy: null, cliproxyLoading: false };
+  var state = { key: null, session: null, tab: "overview", issueFilter: "open", reveal: null, webhookReveal: null, templateMsg: null };
   // Master Template editor: draft object (Form) and text (Raw JSON) kept in sync on mode switch.
   var tpl = { saved: null, draft: null, mode: "form", jsonText: "", jsonError: "", errors: {}, sections: {}, stash: {} };
   var openItems = typeof WeakMap === "function" ? new WeakMap() : null;
@@ -195,6 +197,8 @@ const SCRIPT = `
   var esc = HU.esc, usd = HU.usd, ago = HU.ago, resetIn = HU.resetIn;
   // Providers tab state: cached providers, active inline OAuth flows, inline edit drawers, stats refresh flags.
   var prov = { items: null, statsById: {}, oauth: {}, editOpen: {}, loadingStats: {}, loadingAllStats: false, addType: "claude", addSlug: "" };
+  // Users & personal API keys inline forms state.
+  var usrKeys = { users: null, meKeys: null, addOpen: {}, renameOpen: {}, addErr: {}, meAddOpen: false, meAddErr: "" };
   // Webhook source creation form state.
   var wh = { addKind: "github", addSlug: "" };
   // Usage tab: range preset, dimension filters, chart metric, recent-requests page, bird's-eye + quota stats.
@@ -290,65 +294,64 @@ const SCRIPT = `
     if (!list || !list.length) return '<span class="muted">' + esc(emptyMsg) + "</span>";
     return list.map(function (p) { return '<span class="chip">' + esc(p) + "</span>"; }).join("");
   }
-  function upstreamRow(label, value) {
-    return '<div class="row"><span class="lbl">' + esc(label) + '</span><span class="val">' + value + "</span></div>";
+
+  function revealBannerHtml() {
+    if (!state.reveal) return "";
+    var r = state.reveal;
+    return '<div class="reveal" id="api-key-reveal"><h4>Save this API key now — it will not be shown again</h4>' +
+      (r.email ? copyLine("User", r.email) : "") +
+      (r.label ? copyLine("Key name", r.label) : "") +
+      copyLine("API key", r.key) +
+      (r.webhookBaseUrl ? copyLine("Webhook URL", r.webhookBaseUrl + "/<topic>") : "") +
+      (r.gitUserRepoUrl ? copyLine("Automations repo", r.gitUserRepoUrl) : "") +
+      '<div style="margin-top:8px"><button type="button" class="btn small" data-act="dismiss-reveal">I saved it</button></div></div>';
   }
-  function cliProxyProbeHtml() {
-    if (state.cliproxyLoading) return '<div class="probe muted">Checking CLIProxyAPI…</div>';
-    var st = state.cliproxy;
-    if (!st) return '<div class="probe muted">Press Refresh to probe CLIProxyAPI.</div>';
-    if (st.failed) return '<div class="probe"><div class="probe-err">' + esc(st.failed) + "</div></div>";
-    if (!st.enabled) return "";
-    var reach = st.reachable ? '<span class="badge ok">reachable</span>' : '<span class="badge danger">unreachable</span>';
-    var mgmt = !st.managementConfigured ? '<span class="badge">not configured</span>'
-      : st.managementOk ? '<span class="badge ok">ok</span>' : '<span class="badge danger">failed</span>';
-    var sum = st.summary || {};
-    var html = '<div class="probe">' + upstreamRow("Reachability", reach + (st.checkedAt ? ' <span class="muted">· checked ' + ago(st.checkedAt) + "</span>" : "")) +
-      upstreamRow("Management API", mgmt);
-    if (sum.models != null) html += upstreamRow("Models", num(sum.models) + ' <span class="muted">listed by /v1/models</span>');
-    if (sum.authFiles != null) {
-      var byProv = Object.keys(sum.authProviders || {}).map(function (k) { return k + " ×" + sum.authProviders[k]; });
-      html += upstreamRow("OAuth accounts", num(sum.activeAuthFiles) + " active of " + num(sum.authFiles) + (byProv.length ? " · " + chips(byProv, "") : ""));
+
+  function renderKeyRow(k, scope) {
+    var title = (k.label || "unnamed") + " · last used " + (k.lastUsedAt || "never");
+    if (usrKeys.renameOpen[k.id]) {
+      return '<div class="usr-key-row">' +
+        '<form class="usr-key-rename" data-rename-key="' + esc(k.id) + '" data-key-scope="' + esc(scope) + '">' +
+          '<input class="field" name="label" maxlength="80" value="' + esc(k.label || "") + '" placeholder="Key name / label">' +
+          '<button type="submit" class="btn primary small">Save</button>' +
+          '<button type="button" class="btn small ghost" data-act="key-rename-cancel" data-key="' + esc(k.id) + '" data-key-scope="' + esc(scope) + '">Cancel</button>' +
+        "</form></div>";
     }
-    if (st.error) html += '<div class="probe-err">' + esc(st.error) + "</div>";
-    return html + "</div>";
+    return '<div class="usr-key-row" title="' + esc(title) + '">' +
+      '<span class="usr-key-lbl">' + (k.label ? esc(k.label) : '<span class="muted">unnamed</span>') + "</span>" +
+      '<span class="mono muted">' + esc(k.prefix) + "…</span>" +
+      '<span class="usr-key-actions">' +
+        '<button type="button" class="btn small ghost" data-act="key-rename-open" data-key="' + esc(k.id) + '" data-key-scope="' + esc(scope) + '">Rename</button>' +
+        '<button type="button" class="btn small danger ghost" data-act="revoke" data-key="' + esc(k.id) + '" data-key-scope="' + esc(scope) + '" title="Revoke">Revoke</button>' +
+      "</span></div>";
   }
-  function upstreamCard(o) {
-    var cp = o.cliProxy || { enabled: false, providers: [] };
-    var direct = o.directProviders || [];
-    var mode = cp.enabled ? '<span class="badge accent">CLIProxyAPI</span>' : '<span class="badge">Direct</span>';
-    var body = '<div class="body upstream">' + upstreamRow("Mode", mode);
-    if (cp.enabled) {
-      var url = state.cliproxy && state.cliproxy.url ? '<span class="mono">' + esc(state.cliproxy.url) + "</span>" : '<span class="muted">—</span>';
-      body += upstreamRow("CLIProxyAPI URL", url) +
-        upstreamRow("Via CLIProxyAPI", chips(cp.providers.map(function (p) { return "llm/" + p; }), "no providers")) +
-        upstreamRow("Direct vendor keys", chips(direct, "none") + ' <span class="muted">· dictation + other providers</span>') +
-        '<div id="cliproxy-status">' + cliProxyProbeHtml() + "</div>";
-    } else {
-      body += upstreamRow("Direct vendor keys", chips(direct, "none configured")) +
-        '<div class="probe muted">Set HELM_HUB_CLIPROXY_URL (and HELM_HUB_CLIPROXY_KEY) to route LLM calls through CLIProxyAPI.</div>';
-    }
-    body += "</div>";
-    return '<div class="card"><h3>Upstream Proxy <span class="count">' + (cp.enabled ? "CLIProxyAPI" : "Direct") + '</span><span class="spacer"></span>' +
-      (cp.enabled ? '<button class="btn small" data-act="cliproxy-refresh"' + (state.cliproxyLoading ? " disabled" : "") + ">Refresh</button>" : "") + "</h3>" + body + "</div>";
+
+  function renderCreateKeyForm(userId, email, scope) {
+    var err = scope === "me" ? usrKeys.meAddErr : (usrKeys.addErr[userId] || "");
+    return '<form class="usr-key-form" data-create-key="' + esc(userId) + '" data-email="' + esc(email || "") + '" data-key-scope="' + esc(scope) + '">' +
+      '<input class="field" name="label" maxlength="80" placeholder="Key name / label (e.g. MacBook, Claude Code)">' +
+      '<input class="field mono" name="key" autocomplete="off" spellcheck="false" placeholder="Leave blank to auto-generate hk_...">' +
+      (err ? '<div class="usr-key-err">' + esc(err) + "</div>" : "") +
+      '<div class="form-row">' +
+        '<button type="submit" class="btn primary small">Create key</button>' +
+        '<button type="button" class="btn small ghost" data-act="key-form-toggle" data-user="' + esc(userId) + '" data-key-scope="' + esc(scope) + '">Cancel</button>' +
+      "</div></form>";
   }
-  async function refreshCliProxy() {
-    if (state.cliproxyLoading) return;
-    state.cliproxyLoading = true;
-    paintCliProxy();
-    try {
-      var st = await api("GET", "/api/admin/cliproxy/status");
-      st.checkedAt = new Date().toISOString();
-      state.cliproxy = st;
-    } catch (e) {
-      state.cliproxy = { failed: "Status check failed: " + e.message };
-    }
-    state.cliproxyLoading = false;
-    paintCliProxy();
+
+  function renderMeKeysCard(keys, user) {
+    var list = keys && keys.length
+      ? '<div class="usr-keys-list">' + keys.map(function (k) { return renderKeyRow(k, "me"); }).join("") + "</div>"
+      : '<div class="muted" style="margin-bottom:8px">No active API keys</div>';
+    var addUi = usrKeys.meAddOpen
+      ? renderCreateKeyForm(user ? user.id : "me", user ? user.email : "", "me")
+      : '<button type="button" class="btn small" data-act="key-form-toggle" data-user="me" data-key-scope="me">+ New key</button>';
+    return card("Your API keys", keys ? keys.length : 0, '<div class="body">' + list + addUi + "</div>");
   }
-  function paintCliProxy() {
-    var slot = document.getElementById("upstream-card");
-    if (slot && state.lastOverview) slot.innerHTML = upstreamCard(state.lastOverview);
+
+  function paintMeKeys() {
+    var host = document.getElementById("me-keys-root");
+    if (host && usrKeys.meKeys) host.innerHTML = renderMeKeysCard(usrKeys.meKeys, state.session && state.session.user);
+    else render();
   }
 
   async function viewOverview() {
@@ -362,8 +365,6 @@ const SCRIPT = `
         kpi("Token spend · month", usd(o.usage.totals.estimatedCostUsd), num(o.usage.totals.inputTokens + o.usage.totals.outputTokens) + " tokens · " + num(o.usage.totals.requests) + " req") +
         kpi("Queued events", num(o.events.total), "webhook deliveries") +
         "</div>";
-      state.lastOverview = { cliProxy: o.cliProxy, directProviders: o.directProviders };
-      html += '<div id="upstream-card">' + upstreamCard(state.lastOverview) + '</div><div style="height:14px"></div>';
       html += '<div class="grid two">' +
         card("Spend by user", null, table([{ label: "User" }, { label: "Requests", num: true }, { label: "Tokens", num: true }, { label: "Est. cost", num: true }],
           o.usage.byUser.map(function (r) { return "<tr><td>" + esc(r.userName) + '</td><td class="num">' + num(r.requests) + '</td><td class="num">' + num(r.inputTokens + r.outputTokens) + '</td><td class="num">' + usd(r.estimatedCostUsd) + "</td></tr>"; }), "No usage yet")) +
@@ -374,9 +375,17 @@ const SCRIPT = `
       html += '<div style="height:14px"></div>' + card("Org endpoints", null, '<div class="body">' + copyLine("Org webhook URL", o.orgWebhookBaseUrl + "/<topic>") + copyLine("Shared automations repo", o.gitOrgRepoUrl) + "</div>");
       return html;
     }
-    var me = await api("GET", "/api/me");
-    var myUsage = await api("GET", "/api/usage");
-    var runs = await api("GET", "/api/telemetry/runs?limit=10");
+    var meRes = await Promise.all([
+      api("GET", "/api/me"),
+      api("GET", "/api/usage"),
+      api("GET", "/api/telemetry/runs?limit=10"),
+      api("GET", "/api/me/keys"),
+    ]);
+    var me = meRes[0];
+    var myUsage = meRes[1];
+    var runs = meRes[2];
+    var myKeys = Array.isArray(meRes[3].keys) ? meRes[3].keys : [];
+    usrKeys.meKeys = myKeys;
     var limit = me.monthlyTokenLimit;
     var used = myUsage.quota ? myUsage.quota.usedThisMonth : 0;
     var lim = me.budget || me.limits || null;
@@ -389,13 +398,15 @@ const SCRIPT = `
     if (w7 && w7.limitUsd != null) {
       budgetKpis += kpi("7d USD budget", usd(w7.spentUsd || 0), "of " + usd(w7.limitUsd) + (w7.resetAt ? " · resets in " + resetIn(w7.resetAt) : ""), w7.spentUsd >= w7.limitUsd ? "danger" : w7.spentUsd >= w7.limitUsd * 0.8 ? "warn" : "");
     }
-    return '<div class="grid kpis">' +
+    return revealBannerHtml() +
+      '<div class="grid kpis">' +
       kpi("Tokens · month", num(used), limit != null ? "of " + num(limit) + " limit" : "no limit", limit != null && used >= limit ? "danger" : "") +
       kpi("Est. spend · month", usd(myUsage.totals.estimatedCostUsd), num(myUsage.totals.requests) + " requests") +
       budgetKpis +
       kpi("Recent runs", num(runs.runs.length), "") +
       kpi("Providers", me.allowedProviders.length ? esc(me.allowedProviders.join(", ")) : "all", "allowed") +
       "</div>" +
+      '<div id="me-keys-root">' + renderMeKeysCard(myKeys, state.session && state.session.user) + '</div><div style="height:14px"></div>' +
       card("Your endpoints", null, '<div class="body">' + copyLine("Webhook base URL", me.webhookBaseUrl + "/<topic>") + copyLine("Personal automations repo", me.gitUserRepoUrl) + copyLine("Shared automations repo", me.gitOrgRepoUrl) + "</div>") +
       '<div style="height:14px"></div>' + card("Recent runs", runs.runs.length, runsTable(runs.runs));
   }
@@ -670,21 +681,19 @@ const SCRIPT = `
     return parts.length ? parts.join(" · ") : "No limits";
   }
 
-  async function viewUsers() {
-    var data = await api("GET", "/api/admin/users");
-    var html = "";
-    if (state.reveal) {
-      var r = state.reveal;
-      html += '<div class="reveal"><h4>Save this API key now — it will not be shown again</h4>' +
-        copyLine("User", r.email) + copyLine("API key", r.key) + (r.webhookBaseUrl ? copyLine("Webhook URL", r.webhookBaseUrl + "/<topic>") : "") + (r.gitUserRepoUrl ? copyLine("Automations repo", r.gitUserRepoUrl) : "") +
-        '<div style="margin-top:8px"><button class="btn small" data-act="dismiss-reveal">I saved it</button></div></div>';
-    }
+  function renderUsersHtml(users) {
+    var html = revealBannerHtml();
     html += card("Create user", null, '<div class="body"><form id="create-user" class="usr-create-grid">' +
       '<div class="form-row">' +
         '<input class="field" name="email" type="email" placeholder="email@company.com" required>' +
         '<input class="field" name="name" placeholder="Name (optional)">' +
         '<select class="field" name="role" style="flex:0 0 120px"><option value="member">member</option><option value="admin">admin</option></select>' +
         '<input class="field" name="providers" placeholder="Allowed providers (comma, blank = all)">' +
+      "</div>" +
+      '<div class="usr-create-label">Optional initial API key (leave blank to auto-generate hk_...)</div>' +
+      '<div class="form-row">' +
+        '<input class="field" name="keyLabel" maxlength="80" placeholder="Key name / label (e.g. MacBook, default: initial)">' +
+        '<input class="field mono" name="key" autocomplete="off" spellcheck="false" placeholder="Leave blank to auto-generate hk_...">' +
       "</div>" +
       '<div class="usr-create-label">Optional USD &amp; token budgets (blank = unlimited)</div>' +
       '<div class="form-row">' +
@@ -695,17 +704,21 @@ const SCRIPT = `
         '<button class="btn primary" type="submit">Create user</button>' +
       "</div></form></div>");
     html += '<div style="height:14px"></div>';
-    html += card("Users & API keys", data.users.length, table(
+    html += card("Users & API keys", users.length, table(
       [{ label: "User" }, { label: "Role" }, { label: "Active keys" }, { label: "USD & token limits" }, { label: "Tokens · month", num: true }, { label: "Est. cost", num: true }, { label: "" }],
-      data.users.map(function (u) {
+      users.map(function (u) {
         var tokens = u.usage.inputTokens + u.usage.outputTokens;
         var summary = formatUserLimitsSummary(u);
+        var keyList = u.keys.length
+          ? '<div class="usr-keys-list">' + u.keys.map(function (k) { return renderKeyRow(k, "admin"); }).join("") + "</div>"
+          : '<div class="muted" style="margin-bottom:6px">none</div>';
+        var addKeyUi = usrKeys.addOpen[u.id]
+          ? renderCreateKeyForm(u.id, u.email, "admin")
+          : '<div><button type="button" class="btn small ghost" data-act="key-form-toggle" data-user="' + esc(u.id) + '" data-email="' + esc(u.email) + '" data-key-scope="admin">+ New key</button></div>';
         return '<tr><td><div><strong>' + esc(u.name) + "</strong> " + (u.disabled ? '<span class="badge danger">disabled</span>' : "") + '</div><div class="muted">' + esc(u.email) + '</div><div class="mono muted">' + esc(u.id) + "</div>" +
           (u.allowedProviders.length ? '<div class="muted">providers: ' + esc(u.allowedProviders.join(", ")) + "</div>" : "") + "</td>" +
           '<td><span class="badge ' + (u.role === "admin" ? "accent" : "") + '">' + esc(u.role) + "</span></td>" +
-          "<td>" + (u.keys.length ? u.keys.map(function (k) {
-            return '<span class="chip" title="' + esc((k.label || "key") + " · last used " + (k.lastUsedAt || "never")) + '">' + esc(k.prefix) + "…" + '<button data-act="revoke" data-key="' + esc(k.id) + '" title="Revoke">×</button></span>';
-          }).join("") : '<span class="muted">none</span>') + '<div><button class="btn small ghost" data-act="new-key" data-user="' + esc(u.id) + '" data-email="' + esc(u.email) + '">+ key</button></div></td>' +
+          "<td>" + keyList + addKeyUi + "</td>" +
           '<td><div class="usr-limits-summary">' + esc(summary) + "</div>" +
             '<div class="usr-limits-grid">' +
               '<label class="usr-lim-field"><span>5h USD ($)</span><input class="field" type="number" min="0" step="0.01" data-limit-5h-for="' + esc(u.id) + '" value="' + esc(u.limit5hUsd == null ? "" : u.limit5hUsd) + '" placeholder="∞"></label>' +
@@ -714,14 +727,26 @@ const SCRIPT = `
               '<label class="usr-lim-field"><span>Mo Tokens</span><input class="field" type="number" min="0" data-limit-for="' + esc(u.id) + '" value="' + esc(u.monthlyTokenLimit == null ? "" : u.monthlyTokenLimit) + '" placeholder="∞"></label>' +
             "</div>" +
             '<label class="usr-lim-field" style="margin-top:5px"><span>Allowed providers</span><input class="field" data-providers-for="' + esc(u.id) + '" value="' + esc((u.allowedProviders || []).join(", ")) + '" placeholder="all (comma-separated slugs)"></label>' +
-            '<div class="usr-limits-foot"><button class="btn small" data-act="save-limit" data-user="' + esc(u.id) + '">Save limits</button></div></td>' +
+            '<div class="usr-limits-foot"><button type="button" class="btn small" data-act="save-limit" data-user="' + esc(u.id) + '">Save limits</button></div></td>' +
           '<td class="num">' + num(tokens) + '</td><td class="num">' + usd(u.usage.estimatedCostUsd) + "</td>" +
-          '<td style="white-space:nowrap"><button class="btn small" data-copy="' + esc(u.webhookBaseUrl + "/") + '">Webhook URL</button> ' +
-          '<button class="btn small ' + (u.disabled ? "" : "danger") + '" data-act="toggle-user" data-user="' + esc(u.id) + '" data-disabled="' + (u.disabled ? "1" : "0") + '">' + (u.disabled ? "Enable" : "Disable") + "</button></td></tr>";
+          '<td style="white-space:nowrap"><button type="button" class="btn small" data-copy="' + esc(u.webhookBaseUrl + "/") + '">Webhook URL</button> ' +
+          '<button type="button" class="btn small ' + (u.disabled ? "" : "danger") + '" data-act="toggle-user" data-user="' + esc(u.id) + '" data-disabled="' + (u.disabled ? "1" : "0") + '">' + (u.disabled ? "Enable" : "Disable") + "</button></td></tr>";
       }),
       "No users yet — create the first one above"
     ));
     return html;
+  }
+
+  function paintUsers() {
+    var host = document.getElementById("users-root");
+    if (host && usrKeys.users) host.innerHTML = renderUsersHtml(usrKeys.users);
+    else render();
+  }
+
+  async function viewUsers() {
+    var data = await api("GET", "/api/admin/users");
+    usrKeys.users = Array.isArray(data.users) ? data.users : [];
+    return '<div id="users-root">' + renderUsersHtml(usrKeys.users) + "</div>";
   }
 
   // ---- Usage analytics (HelmUsage renders; this wires data + events) ---------
@@ -1248,7 +1273,6 @@ const SCRIPT = `
     try {
       view.innerHTML = await VIEWS[state.tab]();
       if (state.tab === "usage") paintUsageCharts();
-      if (state.tab === "overview" && state.session.isAdmin && state.lastOverview && state.lastOverview.cliProxy && state.lastOverview.cliProxy.enabled && !state.cliproxy) refreshCliProxy();
     } catch (e) {
       view.innerHTML = '<div class="empty" style="color:var(--danger)">' + esc(e.message) + "</div>";
     }
@@ -1256,8 +1280,8 @@ const SCRIPT = `
 
   function renderLogin(err) {
     root.innerHTML = '<div class="wrap"><div class="login"><div class="brand" style="margin-bottom:18px"><div class="brand-mark"></div>Helm Hub</div>' +
-      "<h1>Sign in</h1><p>Paste your Hub API key (<span class=\\"mono\\">hk_…</span>) or the admin key. It stays in this tab's session storage only.</p>" +
-      '<form id="login" class="form-row"><input class="field" name="key" type="password" autocomplete="off" placeholder="hk_… or admin key" required><button class="btn primary" type="submit">Connect</button></form>' +
+      "<h1>Sign in</h1><p>Paste your Hub API key or the admin key. It stays in this tab's session storage only.</p>" +
+      '<form id="login" class="form-row"><input class="field" name="key" type="password" autocomplete="off" placeholder="API key (hk_… or custom) or admin key" required><button class="btn primary" type="submit">Connect</button></form>' +
       '<div class="err">' + esc(err || "") + "</div></div></div>";
   }
 
@@ -1299,10 +1323,44 @@ const SCRIPT = `
         limitMonthlyUsd: parseOptNum(form.limitMonthlyUsd && form.limitMonthlyUsd.value),
       };
       if (form.name.value.trim()) body.name = form.name.value.trim();
+      if (form.keyLabel && form.keyLabel.value.trim()) body.keyLabel = form.keyLabel.value.trim();
+      if (form.key && form.key.value.trim()) body.key = form.key.value.trim();
       try {
         var res = await api("POST", "/api/admin/users", body);
-        state.reveal = { email: res.user.email, key: res.apiKey.key, webhookBaseUrl: res.webhookBaseUrl, gitUserRepoUrl: res.gitUserRepoUrl };
+        state.reveal = { email: res.user.email, label: res.apiKey.label, key: res.apiKey.key, webhookBaseUrl: res.webhookBaseUrl, gitUserRepoUrl: res.gitUserRepoUrl };
         toast("User created");
+        render();
+      } catch (e) { toast(e.message); }
+    } else if (form.dataset && form.dataset.createKey) {
+      ev.preventDefault();
+      var kScope = form.dataset.keyScope || "admin";
+      var kUserId = form.dataset.createKey;
+      var kBody = { label: form.label ? form.label.value.trim() : "" };
+      var exactKey = form.key ? form.key.value.trim() : "";
+      if (exactKey) kBody.key = exactKey;
+      var endpoint = kScope === "me" ? "/api/me/keys" : "/api/admin/users/" + encodeURIComponent(kUserId) + "/keys";
+      try {
+        var kRes = await api("POST", endpoint, kBody);
+        if (kScope === "me") { usrKeys.meAddOpen = false; usrKeys.meAddErr = ""; }
+        else { delete usrKeys.addOpen[kUserId]; delete usrKeys.addErr[kUserId]; }
+        state.reveal = { email: form.dataset.email || (state.session && state.session.user ? state.session.user.email : ""), label: kRes.apiKey.label, key: kRes.apiKey.key };
+        toast("API key created");
+        render();
+      } catch (e) {
+        if (kScope === "me") { usrKeys.meAddErr = e.message; paintMeKeys(); }
+        else { usrKeys.addErr[kUserId] = e.message; paintUsers(); }
+        toast(e.message);
+      }
+    } else if (form.dataset && form.dataset.renameKey) {
+      ev.preventDefault();
+      var rKeyId = form.dataset.renameKey;
+      var rScope = form.dataset.keyScope || "admin";
+      var nextLabel = form.label ? form.label.value.trim() : "";
+      var rEndpoint = (rScope === "me" ? "/api/me/keys/" : "/api/admin/keys/") + encodeURIComponent(rKeyId);
+      try {
+        await api("PATCH", rEndpoint, { label: nextLabel });
+        delete usrKeys.renameOpen[rKeyId];
+        toast("Key renamed");
         render();
       } catch (e) { toast(e.message); }
     } else if (form.id === "create-provider") {
@@ -1585,15 +1643,15 @@ const SCRIPT = `
     var act = el.dataset.act;
     try {
       if (act === "logout") {
-        saveKey(null); state.key = null; state.session = null; state.reveal = null; state.webhookReveal = null; state.cliproxy = null; state.lastOverview = null;
+        saveKey(null); state.key = null; state.session = null; state.reveal = null; state.webhookReveal = null;
         tpl.draft = null; tpl.saved = null; tpl.errors = {};
         prov.items = null; prov.statsById = {}; prov.oauth = {}; prov.editOpen = {}; prov.loadingStats = {}; prov.loadingAllStats = false;
+        usrKeys.users = null; usrKeys.meKeys = null; usrKeys.addOpen = {}; usrKeys.renameOpen = {}; usrKeys.addErr = {}; usrKeys.meAddOpen = false; usrKeys.meAddErr = "";
         wh.addSlug = "";
         usage.data = null; usage.logs = null; usage.overview = null; usage.providerStats = null; usage.me = null; usage.offset = 0;
         return renderLogin();
       }
-      if (act === "refresh") { state.cliproxy = null; prov.statsById = {}; return render(); }
-      if (act === "cliproxy-refresh") return refreshCliProxy();
+      if (act === "refresh") { prov.statsById = {}; return render(); }
       if (act === "prov-edit-toggle") {
         var editId = el.dataset.prov;
         if (prov.editOpen[editId]) delete prov.editOpen[editId]; else prov.editOpen[editId] = true;
@@ -1735,11 +1793,31 @@ const SCRIPT = `
       if (act === "issue-status") { await api("PATCH", "/api/issues/" + encodeURIComponent(el.dataset.issue), { status: el.dataset.status }); toast("Issue " + el.dataset.status); return render(); }
       if (act === "revoke") {
         if (!confirm("Revoke this API key? Pods using it will lose access.")) return;
-        await api("DELETE", "/api/admin/keys/" + encodeURIComponent(el.dataset.key)); toast("Key revoked"); return render();
+        var delScope = el.dataset.keyScope || "admin";
+        await api("DELETE", (delScope === "me" ? "/api/me/keys/" : "/api/admin/keys/") + encodeURIComponent(el.dataset.key));
+        delete usrKeys.renameOpen[el.dataset.key];
+        toast("Key revoked");
+        return render();
       }
-      if (act === "new-key") {
-        var res = await api("POST", "/api/admin/users/" + encodeURIComponent(el.dataset.user) + "/keys", { label: "dashboard" });
-        state.reveal = { email: el.dataset.email, key: res.apiKey.key }; return render();
+      if (act === "key-form-toggle") {
+        var tScope = el.dataset.keyScope || "admin";
+        if (tScope === "me") {
+          usrKeys.meAddOpen = !usrKeys.meAddOpen;
+          usrKeys.meAddErr = "";
+          return paintMeKeys();
+        }
+        var tUid = el.dataset.user;
+        if (usrKeys.addOpen[tUid]) delete usrKeys.addOpen[tUid]; else usrKeys.addOpen[tUid] = true;
+        delete usrKeys.addErr[tUid];
+        return paintUsers();
+      }
+      if (act === "key-rename-open") {
+        usrKeys.renameOpen[el.dataset.key] = true;
+        return (el.dataset.keyScope === "me" ? paintMeKeys() : paintUsers());
+      }
+      if (act === "key-rename-cancel") {
+        delete usrKeys.renameOpen[el.dataset.key];
+        return (el.dataset.keyScope === "me" ? paintMeKeys() : paintUsers());
       }
       if (act === "save-limit") {
         var uid = el.dataset.user;

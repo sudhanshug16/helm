@@ -129,7 +129,7 @@ var HelmUsage = (function () {
   function tierLabel(t) { return t === "unspecified" || !t ? "unspecified" : t; }
   function isNativeUpstream(u) { return typeof u === "string" && u.indexOf("native:") === 0; }
   function upstreamLabel(u) {
-    if (u === "cliproxyapi") return "CLIProxyAPI";
+    if (u === "cliproxyapi") return "Legacy proxy";
     if (u === "direct") return "Direct";
     if (isNativeUpstream(u)) return "Native " + providerTitle(u.slice(7));
     if (!u || u === "unspecified") return "unspecified";
@@ -439,7 +439,7 @@ var HelmUsage = (function () {
       kpi("Cache hit rate", '<span class="u-hitval ' + hitTone2 + '">' + pct(t.cacheHitRate) + "</span>",
         compact(t.cacheReadTokens) + " read / " + compact(t.cacheWriteTokens) + " write" + DOT + "est. " + usd(t.estimatedCacheSavingsUsd) + " saved") +
       kpi("Requests", int(t.requests) + errBadge, "avg " + msLabel(t.avgLatencyMs) + DOT + "p95 " + msLabel(t.p95LatencyMs) + (t.avgTtftMs != null ? DOT + "TTFT " + msLabel(t.avgTtftMs) : "")) +
-      kpi("Est. spend", usd(t.estimatedCostUsd), "CLIProxyAPI " + usd(cp) + DOT + "Direct " + usd(dr), "", spendSplit) +
+      kpi("Est. spend", usd(t.estimatedCostUsd), "Providers " + usd(cp) + DOT + "Direct " + usd(dr), "", spendSplit) +
       kpi("Active users & models", int(t.activeUsers) + ' <span class="u-unit">users</span> ' + int(t.activeModels) + ' <span class="u-unit">models</span>', "with proxied traffic in range") +
       kpi("Dictation audio", trim((t.audioSeconds || 0) / 60) + ' <span class="u-unit">min</span>', int(t.audioSeconds) + " s transcribed") +
       "</div>";

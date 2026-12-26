@@ -1,8 +1,18 @@
 import { HubIdentitySchema, HubRoleSchema } from "@helm/protocol";
 import { Hono } from "hono";
 import { z } from "zod";
-import { cliProxyStatus } from "../cliproxy";
-import { generateWebhookToken, isAdmin, issueApiKey, requireUser, type HubEnv } from "../auth";
+import {
+  ApiKeyError,
+  DUPLICATE_API_KEY_ERROR,
+  generateWebhookToken,
+  isAdmin,
+  issueApiKey,
+  isUniqueKeyHashError,
+  prepareApiKey,
+  requireUser,
+  type HubEnv,
+  type PreparedApiKey,
+} from "../auth";
 import { monthStart, type HubApiKey, type HubUser } from "../db";
 import {
   gitOrgRepoUrl,
@@ -34,6 +44,7 @@ const CreateUserSchema = z.object({
   limitWeeklyUsd: UsdLimitSchema.default(null),
   limitMonthlyUsd: UsdLimitSchema.default(null),
   keyLabel: z.string().trim().max(80).default("initial"),
+  key: z.string().optional(),
 });
 
 const PatchUserSchema = z.object({
@@ -49,7 +60,14 @@ const PatchUserSchema = z.object({
   rotateWebhookToken: z.boolean().optional(),
 });
 
-const IssueKeySchema = z.object({ label: z.string().trim().max(80).default("") });
+const IssueKeySchema = z.object({
+  label: z.string().trim().max(80).default(""),
+  key: z.string().optional(),
+});
+
+const RenameKeySchema = z.object({
+  label: z.string().trim().max(80),
+});
 
 const publicKey = (k: HubApiKey) => ({
   id: k.id,
@@ -107,6 +125,57 @@ export function adminRoutes(ctx: HubContext): Hono<HubEnv> {
     return c.json({ limits: ctx.store.userBudgetStatus(user) });
   });
 
+  // -- self-service user API keys ---------------------------------------------
+
+  app.get("/api/me/keys", ctx.auth.requireAuth(), (c) => {
+    const user = requireUser(c);
+    if (user instanceof Response) return user;
+    c.header("Cache-Control", "no-store");
+    const keys = ctx.store
+      .listKeys(user.id)
+      .filter((k) => k.revokedAt === null)
+      .map(publicKey);
+    return c.json({ keys });
+  });
+
+  app.post("/api/me/keys", ctx.auth.requireAuth(), async (c) => {
+    const user = requireUser(c);
+    if (user instanceof Response) return user;
+    const body = await parseJsonBody(c, IssueKeySchema);
+    if (!body.ok) return body.response;
+    try {
+      const { record, key } = issueApiKey(ctx.store, user.id, body.data.label, body.data.key, {
+        isAdminKey: (candidate) => ctx.auth.isAdminKey(candidate),
+      });
+      return c.json({ apiKey: { ...publicKey(record), key } }, 201);
+    } catch (err) {
+      if (err instanceof ApiKeyError) return c.json({ error: err.message }, err.status);
+      throw err;
+    }
+  });
+
+  app.patch("/api/me/keys/:keyId", ctx.auth.requireAuth(), async (c) => {
+    const user = requireUser(c);
+    if (user instanceof Response) return user;
+    const existing = ctx.store.getApiKey(c.req.param("keyId"));
+    if (!existing || existing.userId !== user.id) return c.json({ error: "key not found" }, 404);
+    if (existing.revokedAt !== null) return c.json({ error: "cannot rename a revoked key" }, 409);
+    const body = await parseJsonBody(c, RenameKeySchema);
+    if (!body.ok) return body.response;
+    const updated = ctx.store.updateApiKeyLabel(existing.id, body.data.label);
+    const pub = updated ? publicKey(updated) : null;
+    return c.json({ key: pub, apiKey: pub });
+  });
+
+  app.delete("/api/me/keys/:keyId", ctx.auth.requireAuth(), (c) => {
+    const user = requireUser(c);
+    if (user instanceof Response) return user;
+    const existing = ctx.store.getApiKey(c.req.param("keyId"));
+    if (!existing || existing.userId !== user.id) return c.json({ error: "key not found" }, 404);
+    const key = ctx.store.revokeKey(existing.id);
+    return c.json({ ok: true, key: key ? publicKey(key) : null });
+  });
+
   /** Who is this key? Works for the bootstrap admin key too (dashboard uses it). */
   app.get("/api/session", ctx.auth.requireAuth(), (c) => {
     const p = c.get("principal");
@@ -129,18 +198,43 @@ export function adminRoutes(ctx: HubContext): Hono<HubEnv> {
     if (!body.ok) return body.response;
     const input = body.data;
     if (ctx.store.getUserByEmail(input.email)) return c.json({ error: "a user with that email already exists" }, 409);
-    const user = ctx.store.createUser({
-      email: input.email,
-      name: input.name || (input.email.split("@")[0] ?? input.email),
-      role: input.role,
-      webhookToken: generateWebhookToken(),
-      allowedProviders: input.allowedProviders,
-      monthlyTokenLimit: input.monthlyTokenLimit,
-      limit5hUsd: input.limit5hUsd,
-      limitWeeklyUsd: input.limitWeeklyUsd,
-      limitMonthlyUsd: input.limitMonthlyUsd,
-    });
-    const { record, key } = issueApiKey(ctx.store, user.id, input.keyLabel);
+    let prepared: PreparedApiKey;
+    try {
+      prepared = prepareApiKey(ctx.store, input.key, { isAdminKey: (candidate) => ctx.auth.isAdminKey(candidate) });
+    } catch (err) {
+      if (err instanceof ApiKeyError) return c.json({ error: err.message }, err.status);
+      throw err;
+    }
+    let user: HubUser;
+    let record: HubApiKey;
+    try {
+      const created = ctx.store.raw.transaction(() => {
+        const u = ctx.store.createUser({
+          email: input.email,
+          name: input.name || (input.email.split("@")[0] ?? input.email),
+          role: input.role,
+          webhookToken: generateWebhookToken(),
+          allowedProviders: input.allowedProviders,
+          monthlyTokenLimit: input.monthlyTokenLimit,
+          limit5hUsd: input.limit5hUsd,
+          limitWeeklyUsd: input.limitWeeklyUsd,
+          limitMonthlyUsd: input.limitMonthlyUsd,
+        });
+        const rec = ctx.store.insertApiKey({
+          userId: u.id,
+          label: input.keyLabel,
+          prefix: prepared.prefix,
+          hash: prepared.hash,
+        });
+        return { user: u, record: rec };
+      })();
+      user = created.user;
+      record = created.record;
+    } catch (err) {
+      if (isUniqueKeyHashError(err)) return c.json({ error: DUPLICATE_API_KEY_ERROR }, 409);
+      throw err;
+    }
+    const key = prepared.key;
     try {
       ensureBareRepo(userRepoPath(ctx, user.id));
     } catch (err) {
@@ -188,8 +282,26 @@ export function adminRoutes(ctx: HubContext): Hono<HubEnv> {
     if (!user) return c.json({ error: "user not found" }, 404);
     const body = await parseJsonBody(c, IssueKeySchema);
     if (!body.ok) return body.response;
-    const { record, key } = issueApiKey(ctx.store, user.id, body.data.label);
-    return c.json({ apiKey: { ...publicKey(record), key } }, 201);
+    try {
+      const { record, key } = issueApiKey(ctx.store, user.id, body.data.label, body.data.key, {
+        isAdminKey: (candidate) => ctx.auth.isAdminKey(candidate),
+      });
+      return c.json({ apiKey: { ...publicKey(record), key } }, 201);
+    } catch (err) {
+      if (err instanceof ApiKeyError) return c.json({ error: err.message }, err.status);
+      throw err;
+    }
+  });
+
+  app.patch("/api/admin/keys/:keyId", admin, async (c) => {
+    const existing = ctx.store.getApiKey(c.req.param("keyId"));
+    if (!existing) return c.json({ error: "key not found" }, 404);
+    if (existing.revokedAt !== null) return c.json({ error: "cannot rename a revoked key" }, 409);
+    const body = await parseJsonBody(c, RenameKeySchema);
+    if (!body.ok) return body.response;
+    const updated = ctx.store.updateApiKeyLabel(existing.id, body.data.label);
+    const pub = updated ? publicKey(updated) : null;
+    return c.json({ key: pub, apiKey: pub });
   });
 
   app.delete("/api/admin/keys/:keyId", admin, (c) => {
@@ -247,21 +359,9 @@ export function adminRoutes(ctx: HubContext): Hono<HubEnv> {
       },
       orgWebhookBaseUrl: orgWebhookBaseUrl(ctx),
       gitOrgRepoUrl: gitOrgRepoUrl(ctx),
-      cliProxy: {
-        enabled: ctx.cliProxy.url !== undefined,
-        providers: ctx.cliProxy.url !== undefined ? [...ctx.cliProxy.providers] : [],
-      },
-      /** Providers with a vendor key configured (used for every route not delegated to CLIProxyAPI). */
+      /** Providers with a direct vendor key configured for `/proxy/llm/*` and `/proxy/dictation/*`. */
       directProviders: PROXY_PROVIDERS.filter((p) => ctx.upstreamKeys[p] !== undefined),
     });
-  });
-
-  // -- upstream proxy ---------------------------------------------------------
-
-  /** Live CLIProxyAPI health (3 s probes). Never includes key material. */
-  app.get("/api/admin/cliproxy/status", admin, async (c) => {
-    c.header("Cache-Control", "no-store");
-    return c.json(await cliProxyStatus(ctx));
   });
 
   /** Bird's-eye overview of every user's tokens, USD spend, live rolling 5h/weekly budgets, and provider breakdown. */

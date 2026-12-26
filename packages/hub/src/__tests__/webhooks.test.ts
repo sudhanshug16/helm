@@ -66,7 +66,7 @@ describe("hub migration v7 -> v8 (webhook sources + event source_id)", () => {
     cleanups.push(() => store.close());
 
     const version = (store.raw.query("PRAGMA user_version").get() as { user_version: number }).user_version;
-    expect(version).toBe(8);
+    expect(version).toBe(HUB_MIGRATIONS.at(-1)!.version);
 
     const whCols = (store.raw.query("PRAGMA table_info(hub_webhook_sources)").all() as { name: string }[]).map((c) => c.name);
     expect(whCols).toEqual(

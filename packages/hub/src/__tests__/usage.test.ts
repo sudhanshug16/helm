@@ -170,8 +170,6 @@ describe("accumulateUsage: provider token semantics", () => {
 });
 
 describe("proxy telemetry: cache, tier, status, latency, upstream", () => {
-  const CP_URL = "http://cliproxy.fake:8317";
-
   function network() {
     return async (req: Request): Promise<Response> => {
       const url = new URL(req.url);
@@ -230,14 +228,13 @@ describe("proxy telemetry: cache, tier, status, latency, upstream", () => {
   test("records cache / reasoning / tier / status / latency / TTFT / upstream per request", async () => {
     const hub = makeHub({
       fetch: network(),
-      upstreamBases: { openai: "http://openai.fake", gemini: "http://gemini.fake" },
-      upstreamKeys: { openai: "sk-o", gemini: "gm" },
-      cliProxy: { url: CP_URL, apiKey: "cpk", providers: ["anthropic"] },
+      upstreamBases: { anthropic: "http://anthropic.fake", openai: "http://openai.fake", gemini: "http://gemini.fake" },
+      upstreamKeys: { anthropic: "sk-a", openai: "sk-o", gemini: "gm" },
     });
     const alice = await createUser(hub, "alice@example.com");
     const post = (path: string, body: unknown) => call(hub, "POST", path, { key: alice.key, body });
 
-    // Anthropic SSE via CLIProxyAPI: tier arrives on message_delta; the request asked for "auto".
+    // Anthropic SSE (direct): tier arrives on message_delta; the request asked for "auto".
     expect((await post("/proxy/llm/anthropic/v1/messages", { model: "claude-sonnet-4-5", stream: true, service_tier: "auto", messages: [] })).status).toBe(200);
     // OpenAI JSON + SSE (direct).
     await post("/proxy/llm/openai/v1/chat/completions", { model: "gpt-5", messages: [] });
@@ -247,7 +244,7 @@ describe("proxy telemetry: cache, tier, status, latency, upstream", () => {
     // Gemini JSON + SSE.
     await post("/proxy/llm/gemini/v1beta/models/gemini-2.5-flash:generateContent", { contents: [] });
     await post("/proxy/llm/gemini/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse", { contents: [] });
-    // Errors: 429 (direct), 500 (CLIProxyAPI).
+    // Errors: 429, 500 (direct).
     expect((await post("/proxy/llm/openai/v1/chat/completions", { model: "gpt-5", user: "rate-me" })).status).toBe(429);
     expect((await post("/proxy/llm/anthropic/v1/messages", { model: "claude-sonnet-4-5", metadata: "overloaded" })).status).toBe(500);
 
@@ -257,7 +254,7 @@ describe("proxy telemetry: cache, tier, status, latency, upstream", () => {
 
     expect(anthSse).toMatchObject({
       provider: "anthropic",
-      upstream: "cliproxyapi",
+      upstream: "direct",
       statusCode: 200,
       serviceTier: "priority",
       inputTokens: 1020,
@@ -273,7 +270,7 @@ describe("proxy telemetry: cache, tier, status, latency, upstream", () => {
     expect(gemJson).toMatchObject({ model: "gemini-2.5-flash", inputTokens: 1000, cacheReadTokens: 600, reasoningTokens: 25, outputTokens: 75, cacheHitRate: 0.6, serviceTier: "" });
     expect(gemSse).toMatchObject({ model: "gemini-2.5-pro", inputTokens: 2500, cacheReadTokens: 1800, reasoningTokens: 12, outputTokens: 42 });
     expect(rate).toMatchObject({ statusCode: 429, upstream: "direct", inputTokens: 0 });
-    expect(overloaded).toMatchObject({ statusCode: 500, upstream: "cliproxyapi" });
+    expect(overloaded).toMatchObject({ statusCode: 500, upstream: "direct" });
     for (const r of rows) {
       expect(r.latencyMs).toBeGreaterThanOrEqual(10);
       expect(r.ttftMs).not.toBeNull();
