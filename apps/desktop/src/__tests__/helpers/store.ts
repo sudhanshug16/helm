@@ -2,6 +2,14 @@ import { afterEach } from "bun:test";
 import type { RpcInput, RpcMethod } from "@helm/protocol";
 import { useHelmStore, type HelmState } from "../../store/useHelmStore";
 
+/** Restore zustand's mutable initial-state object completely, including deleting keys added by patches. */
+export function restoreServerState(target: HelmState, snapshot: HelmState): void {
+  for (const key of Object.keys(target)) {
+    if (!(key in snapshot)) delete (target as unknown as Record<string, unknown>)[key];
+  }
+  Object.assign(target, snapshot);
+}
+
 /**
  * Restores the store after every test of the calling file. Each file must call this itself: a hook registered
  * while this module loads would only run for the first file that imports it.
@@ -10,7 +18,7 @@ export function storeHarness(): { serverState: HelmState; initial: HelmState; re
   const serverState = useHelmStore.getInitialState();
   const initial: HelmState = { ...serverState };
   afterEach(() => {
-    Object.assign(serverState, initial);
+    restoreServerState(serverState, initial);
     useHelmStore.setState(initial, true);
   });
   /** SSR renders read zustand's server snapshot (the initial state object), so patch that too. */

@@ -245,7 +245,7 @@ export const SETTINGS_TABS: readonly SettingsEntry[] = [
   { id: "hub", tab: "hub", title: "Helm Hub", keywords: ["team", "server", "webhooks", "proxy", "issues"] },
   { id: "integrations", tab: "integrations", title: "Integrations", keywords: ["connectors", "routing rules", "mcp", "events"] },
   { id: "skills", tab: "skills", title: "Skills", keywords: ["skills", "runbooks", "guides", "playbooks", "browser", "builder", "instructions"] },
-  { id: "harnesses", tab: "harnesses", title: "Harnesses & Runs", keywords: ["acp", "cli", "runs", "tokens", "cost", "spend"] },
+  { id: "harnesses", tab: "harnesses", title: "Harnesses & Runs", keywords: ["acp", "cli", "runs", "tokens", "cost", "spend"], devOnly: true },
   { id: "secrets", tab: "secrets", title: "Secrets & Data", keywords: ["api keys", "vault", "import", "data", "secret requests", "credentials"] },
   { id: "updates", tab: "updates", title: "Updates", keywords: ["release", "version", "upgrade"] },
 ];
@@ -283,9 +283,9 @@ export const SETTINGS_DIRECTORY: readonly SettingsEntry[] = [
   { id: "t3-code", tab: "integrations", title: "T3 Code delegation", keywords: ["t3", "mcp", "coding agent", "delegate"], devOnly: true },
   { id: "diagnostics", tab: "integrations", title: "Pod diagnostics", keywords: ["diagnostics bundle", "logs", "debug", "crash logs"], devOnly: true },
   { id: "harness-list", tab: "harnesses", title: "Agent harnesses (Codex, Claude, OpenCode…)", keywords: ["codex", "claude", "claude code", "opencode", "antigravity", "gemini", "acp", "harness"], devOnly: true },
-  { id: "models", tab: "harnesses", title: "Models & reasoning effort", keywords: ["model", "reasoning effort", "thinking", "llm"] },
-  { id: "runs-spend", tab: "harnesses", title: "Runs, tokens & spend", keywords: ["usage", "cost", "tokens", "runs", "billing"] },
+  { id: "models", tab: "harnesses", title: "Models & reasoning effort", keywords: ["model", "reasoning effort", "thinking", "llm"], devOnly: true },
+  { id: "runs-spend", tab: "harnesses", title: "Runs, tokens & spend", keywords: ["usage", "cost", "tokens", "runs", "billing"], devOnly: true },
   { id: "secrets-vault", tab: "secrets", title: "API keys & secrets vault", keywords: ["api keys", "secrets", "vault", "credentials", "tokens"] },
-  { id: "import-export", tab: "secrets", title: "Import & export data", keywords: ["import", "export", "muse", "helm v1", "backup"] },
+  { id: "import-export", tab: "secrets", title: "Import & export data", keywords: ["import", "export", "muse", "helm v1", "backup"], devOnly: true },
   { id: "auto-update", tab: "updates", title: "Auto-update & release channel", keywords: ["auto update", "release channel", "beta", "stable", "version"] },
 ];

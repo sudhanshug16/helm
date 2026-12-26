@@ -13,6 +13,7 @@ import { ResizeHandle, useResizablePane } from "../components/ResizeHandle";
 import { TaskDetailDrawer, TaskTopPanel } from "../components/TaskDetailDrawer";
 import { TaskLinkPicker } from "../components/TaskLinkPicker";
 import { TaskStatusMenu } from "../components/TaskStatusMenu";
+import { ThreadLinksBar } from "../components/ThreadLinksBar";
 import { ChatWelcome, useThreadRead, type StarterPrompt } from "../components/ThreadMessages";
 import { cx, EmptyState, Pill, RoleAvatar, Segmented, Spinner, useAction, ViewHeader, type ComposerSeed } from "../components/ui";
 import { T3StatusPill } from "../components/T3Status";
@@ -28,6 +29,7 @@ import { resolveOpenChatTabs } from "../lib/open-chat-tabs";
 import { chatIdFor, postMessage } from "../lib/post-message";
 import { dateTime, shortTime, taskStatuses } from "../lib/presentation";
 import { isT3WatchLive, liveT3ThreadIds, primaryT3Watch, t3WatchesForThread, t3WatchPhase, t3WatchShortLabel, waitingT3ThreadIds } from "../lib/t3-watches";
+import { linksForTask, linksForThread, visibleThreadLinks } from "../lib/thread-links";
 import {
   autoTaskPanelPlacement,
   canDockTaskPanelRight,
@@ -239,6 +241,13 @@ function ChatCanvas({ canvasRef, role, thread, project, projectMemoryCount = 0, 
   const running = useHelmStore((state) => !!thread && state.runs.some((run) => run.threadId === thread.id && !isTerminalRunStatus(run.status)));
   const t3Watch = useHelmStore((state) => draft || !developerMode ? undefined : primaryT3Watch(t3WatchesForThread(state, thread?.id)));
   const t3Live = developerMode && !!t3Watch && isT3WatchLive(t3Watch);
+  const hasVisibleLinks = useHelmStore((state) => {
+    if (!thread || draft) return false;
+    const links = thread.taskId
+      ? linksForTask(state.threadLinks, state.threads, thread.taskId, thread.id)
+      : linksForThread(state.threadLinks, thread.id);
+    return visibleThreadLinks(links, developerMode).length > 0;
+  });
   useThreadRead(thread?.id);
   const taskId = draft ? undefined : thread?.taskId;
   const archived = thread?.status === "archived";
@@ -296,7 +305,7 @@ function ChatCanvas({ canvasRef, role, thread, project, projectMemoryCount = 0, 
       <EmptyState icon={MessageSquare} title="Chat">Connect Helm to start chatting.</EmptyState>
     </div>;
   return <section ref={canvasRef} data-chat-canvas className="flex min-h-0 min-w-0 flex-1 flex-col">
-    <header className={cx("flex h-[44px] shrink-0 items-center gap-2 px-4", !taskDockedTop && !showProjectPanel && "border-b border-line")}>
+    <header className={cx("flex h-[44px] shrink-0 items-center gap-2 px-4", (hasVisibleLinks || (!taskDockedTop && !showProjectPanel)) && "border-b border-line")}>
       {project
         ? <FolderOpen size={15} strokeWidth={1.9} className="shrink-0" style={{ color: project.color }} aria-hidden />
         : <RoleAvatar slug={role?.slug} live={running || t3Live} />}
@@ -360,9 +369,20 @@ function ChatCanvas({ canvasRef, role, thread, project, projectMemoryCount = 0, 
         </button>
         {thread?.kind === "side_chat" && !thread.taskId && !thread.projectId && !archived && <TaskLinkPicker threadId={thread.id} label="Link task"
           className="btn btn-ghost h-7 gap-1 px-2 text-xs text-fg-2"><Link2 size={12} /> Link task</TaskLinkPicker>}
+        {thread && !draft && !hasVisibleLinks && (
+          <ThreadLinksBar threadId={thread.id} taskId={thread.taskId ?? undefined} compact align="right" className="ml-0.5" />
+        )}
         {thread && <CopyDebugLinkButton target={{ kind: "thread", threadId: thread.id }} />}
       </div>
     </header>
+    {thread && !draft && hasVisibleLinks && (
+      <div
+        data-chat-links-bar
+        className="flex shrink-0 items-center border-b border-line bg-[color-mix(in_srgb,var(--c-rail)_35%,transparent)] px-4 py-1.5"
+      >
+        <ThreadLinksBar threadId={thread.id} taskId={thread.taskId ?? undefined} compact />
+      </div>
+    )}
     {project && onToggleProjectContext && onEditProject && onOpenProjectTask && (
       <ProjectContextPanel
         project={project}

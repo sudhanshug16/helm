@@ -17,7 +17,8 @@ import {
   type ThreadLinkId,
 } from "@helm/protocol";
 import { TaskDetailDrawer, TaskTopPanel } from "../components/TaskDetailDrawer";
-import { ThreadLinksBar } from "../components/ThreadLinksBar";
+import { computeLinkPopoverPosition, ThreadLinksBar } from "../components/ThreadLinksBar";
+import { AgentsView } from "../views/AgentsView";
 import { useDeveloperMode } from "../lib/dev-mode";
 import {
   linksForTask,
@@ -25,7 +26,7 @@ import {
   parseLinkAttachInput,
   visibleThreadLinks,
 } from "../lib/thread-links";
-import { type HelmState } from "../store/useHelmStore";
+import { useHelmStore, type HelmState } from "../store/useHelmStore";
 import { button, click, field, installDom, type, type TestDom } from "./helpers/dom";
 import { storeHarness } from "./helpers/store";
 
@@ -246,10 +247,80 @@ describe("ThreadLinksBar SSR & Developer Mode gating", () => {
 
   test("reads threadLinks reactively from useHelmStore when available", () => {
     useDeveloperMode.getState().setDeveloperMode(true);
-    renderState({ threadLinks: [prLink, customLinearLink] } as unknown as Partial<HelmState>);
+    renderState({ threadLinks: [prLink, customLinearLink] });
     const html = renderToStaticMarkup(<ThreadLinksBar threadId={threadA} />);
     expect(html).toContain("acme/helm#5307");
     expect(html).toContain("Fix retry loop");
+  });
+
+  test("mounted in AgentsView: stays unobtrusive in header with 0 visible links, expands slim bar when visible links exist, and gates Dev Mode links", () => {
+    const chatThread: Thread = {
+      id: threadA,
+      roleId: role.id,
+      kind: "side_chat",
+      title: "Release coordination",
+      status: "active",
+      autoArchiveOnTaskLand: false,
+      unreadCount: 0,
+      createdAt: nowIso(),
+      updatedAt: nowIso(),
+    } as Thread;
+
+    // 0 links -> compact + Link trigger inside header, no extra sub-bar pushing content down.
+    renderState({
+      mode: "live",
+      roles: [role],
+      defaultRoleId: role.id,
+      threads: [chatThread],
+      threadId: threadA,
+      threadLinks: [],
+      messages: { [threadA]: [] },
+      messageCursors: {},
+    });
+    const emptyHtml = renderToStaticMarkup(<AgentsView />);
+    expect(emptyHtml).toContain(`data-thread-links-bar="${threadA}"`);
+    expect(emptyHtml).toContain("data-thread-links-add");
+    expect(emptyHtml).not.toContain("data-chat-links-bar");
+
+    // Only a github_pr link with Dev Mode OFF -> still 0 visible links, so no sub-bar and PR hidden.
+    renderState({
+      mode: "live",
+      roles: [role],
+      defaultRoleId: role.id,
+      threads: [chatThread],
+      threadId: threadA,
+      threadLinks: [prLink],
+      messages: { [threadA]: [] },
+      messageCursors: {},
+    });
+    const prHiddenHtml = renderToStaticMarkup(<AgentsView />);
+    expect(prHiddenHtml).not.toContain("data-chat-links-bar");
+    expect(prHiddenHtml).not.toContain("acme/helm#5307");
+
+    // With Dev Mode ON -> slim sub-bar appears with the GitHub PR chip.
+    useDeveloperMode.getState().setDeveloperMode(true);
+    const prVisibleHtml = renderToStaticMarkup(<AgentsView />);
+    expect(prVisibleHtml).toContain("data-chat-links-bar");
+    expect(prVisibleHtml).toContain("acme/helm#5307");
+
+    // With Dev Mode OFF + generic links (Slack, Webhook, custom) -> slim sub-bar always appears!
+    useDeveloperMode.getState().setDeveloperMode(false);
+    renderState({
+      mode: "live",
+      roles: [role],
+      defaultRoleId: role.id,
+      threads: [chatThread],
+      threadId: threadA,
+      threadLinks: [prLink, slackLink, webhookLink, customLinearLink],
+      messages: { [threadA]: [] },
+      messageCursors: {},
+    });
+    const genericHtml = renderToStaticMarkup(<AgentsView />);
+    expect(genericHtml).toContain("data-chat-links-bar");
+    expect(genericHtml).not.toContain("acme/helm#5307");
+    expect(genericHtml).toContain("#eng-support escalation");
+    expect(genericHtml).toContain("Stripe billing alerts");
+    expect(genericHtml).toContain("Fix retry loop");
   });
 });
 
@@ -277,6 +348,7 @@ describe("ThreadLinksBar interactive DOM flows", () => {
     };
 
     renderState({
+      mode: "live",
       call: (async (method: string, params: unknown) => {
         calls.push({ method, params });
         if (method === "threads.links.list") return { items: [customLinearLink] };
@@ -316,12 +388,14 @@ describe("ThreadLinksBar interactive DOM flows", () => {
     expect(calls.some((c) => c.method === "threads.links.update")).toBe(true);
     expect(watchBtn.getAttribute("aria-pressed")).toBe("false");
 
-    // Open + Link popover and attach a GitHub PR via quick input
+    // Open + Link popover (portaled to document.body) and attach a GitHub PR via quick input
     await click(view.container.querySelector<HTMLButtonElement>("[data-thread-links-add]")!);
-    expect(view.container.querySelector("[data-thread-links-popover]")).not.toBeNull();
-    await type(field(view.container, "Link reference"), "helm/app#99");
-    expect(view.container.querySelector('[data-thread-links-detected="github_pr"]')).not.toBeNull();
-    await click(button(view.container, "Attach"));
+    const popover = document.body.querySelector("[data-thread-links-popover]");
+    expect(popover).not.toBeNull();
+    expect(view.container.querySelector("[data-thread-links-popover]")).toBeNull();
+    await type(field(document.body, "Link reference"), "helm/app#99");
+    expect(document.body.querySelector('[data-thread-links-detected="github_pr"]')).not.toBeNull();
+    await click(button(document.body, "Attach"));
     await act(async () => {
       await Promise.resolve();
     });
@@ -343,6 +417,7 @@ describe("ThreadLinksBar interactive DOM flows", () => {
     });
     expect(calls.some((c) => c.method === "threads.links.remove")).toBe(true);
     expect(view.container.querySelector(`[data-thread-link="${customLinearLink.id}"]`)).toBeNull();
+    expect(useHelmStore.getState().threadLinks.map((l) => l.id)).toEqual([attachedPr.id]);
   });
 
   test("Webhook tab lists Hub webhook sources and attaches a Hub webhook link", async () => {
@@ -357,6 +432,7 @@ describe("ThreadLinksBar interactive DOM flows", () => {
     });
 
     renderState({
+      mode: "live",
       call: (async (method: string, params: unknown) => {
         calls.push({ method, params });
         if (method === "threads.links.attach") return { link: createdLink, created: true };
@@ -370,12 +446,12 @@ describe("ThreadLinksBar interactive DOM flows", () => {
 
     const view = await dom.mount(<ThreadLinksBar threadId={threadA} links={[]} />);
     await click(view.container.querySelector<HTMLButtonElement>("[data-thread-links-add]")!);
-    await click(button(view.container, "Webhook"));
+    await click(button(document.body, "Webhook"));
     await act(async () => {
       await Promise.resolve();
     });
 
-    const select = view.container.querySelector<HTMLSelectElement>('select[aria-label="Helm Hub webhook source"]')!;
+    const select = document.body.querySelector<HTMLSelectElement>('select[aria-label="Helm Hub webhook source"]')!;
     expect(select).toBeTruthy();
     expect(select.textContent).toContain("Linear Issues");
 
@@ -383,8 +459,8 @@ describe("ThreadLinksBar interactive DOM flows", () => {
       select.value = hubSource.id;
       select.dispatchEvent(new Event("change", { bubbles: true }));
     });
-    await type(field(view.container, "Webhook slug or external ID"), "ENG-900");
-    await click(button(view.container, "Attach webhook"));
+    await type(field(document.body, "Webhook slug or external ID"), "ENG-900");
+    await click(button(document.body, "Attach webhook"));
     await act(async () => {
       await Promise.resolve();
     });
@@ -454,13 +530,16 @@ describe("ThreadLinksBar interactive DOM flows", () => {
     expect(drawer.container.querySelector("[data-task-links-section]")).not.toBeNull();
     expect(drawer.container.textContent).toContain("#eng-support escalation");
 
-    // Open + Link popover and press Escape -> popover closes, drawer stays open.
+    // Open + Link popover (portaled to document.body so TaskDetailDrawer's 296px rail never clips it) and press Escape -> popover closes, drawer stays open.
     await click(drawer.container.querySelector<HTMLButtonElement>("[data-thread-links-add]")!);
-    expect(drawer.container.querySelector("[data-thread-links-popover]")).not.toBeNull();
+    const drawerPopover = document.body.querySelector("[data-thread-links-popover]");
+    expect(drawerPopover).not.toBeNull();
+    expect(drawerPopover?.className).toContain("fixed");
+    expect(drawer.container.querySelector("[data-thread-links-popover]")).toBeNull();
     await act(async () => {
       window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
     });
-    expect(drawer.container.querySelector("[data-thread-links-popover]")).toBeNull();
+    expect(document.body.querySelector("[data-thread-links-popover]")).toBeNull();
     expect(closed).toBe(0);
     await drawer.unmount();
 
@@ -468,5 +547,30 @@ describe("ThreadLinksBar interactive DOM flows", () => {
     const topHtml = renderToStaticMarkup(<TaskTopPanel id={taskId} initial={task} onCollapse={() => {}} />);
     expect(topHtml).toContain("data-task-links-section");
     expect(topHtml).toContain("data-thread-links-add");
+  });
+
+  test("computeLinkPopoverPosition clamps inside viewport edges and auto-flips above trigger near bottom", () => {
+    // TaskDetailDrawer right rail (1440x900), trigger near bottom-right: clamps inside viewport and flips above.
+    const flipped = computeLinkPopoverPosition(
+      { top: 720, bottom: 748, left: 1160, right: 1220 },
+      { width: 340, height: 280 },
+      { width: 1440, height: 900 },
+      "right",
+    );
+    expect(flipped.flipped).toBe(true);
+    expect(flipped.top).toBe(434);
+    expect(flipped.left).toBe(880);
+    expect(flipped.left + 340).toBeLessThanOrEqual(1440 - 12);
+
+    // Narrow right edge: left-aligned trigger at x=1300 clamps left inside right margin.
+    const clampedRight = computeLinkPopoverPosition(
+      { top: 80, bottom: 108, left: 1300, right: 1360 },
+      { width: 340, height: 240 },
+      { width: 1440, height: 900 },
+      "left",
+    );
+    expect(clampedRight.flipped).toBe(false);
+    expect(clampedRight.top).toBe(114);
+    expect(clampedRight.left).toBe(1088);
   });
 });

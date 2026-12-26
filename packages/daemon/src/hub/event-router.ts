@@ -172,7 +172,6 @@ export class HubEventRouter {
         const wake = Boolean(this.deps.core.getDefaultRoleId());
         for (const link of links) {
           if (this.deps.core.threadLinks.hasSeen(link.id, seenKey)) continue;
-          this.deps.core.threadLinks.markSeen(link.id, [seenKey]);
           this.deps.core.sendToThread(link.threadId, {
             authorType: parsed.isOwner ? "owner" : "team_member",
             authorId: parsed.user,
@@ -181,6 +180,7 @@ export class HubEventRouter {
             wake,
             content: `[slack ${parsed.channel}] ${parsed.text}\n\n(Slack ${parsed.channel}, thread_ts ${parsed.threadTs}; reply with slack_post_message)`,
           });
+          this.deps.core.threadLinks.markSeen(link.id, [seenKey]);
           deliveredLinks++;
         }
         return { route: "slack", deliveredLinks };
@@ -217,7 +217,6 @@ export class HubEventRouter {
       let deliveredLinks = 0;
       for (const link of byId.values()) {
         if (this.deps.core.threadLinks.hasSeen(link.id, seenKey)) continue;
-        this.deps.core.threadLinks.markSeen(link.id, [seenKey]);
         this.deps.core.sendToThread(link.threadId, {
           authorType: "system",
           authorId: `hub-webhook:${slug}`,
@@ -226,6 +225,7 @@ export class HubEventRouter {
           wake,
           content,
         });
+        this.deps.core.threadLinks.markSeen(link.id, [seenKey]);
         deliveredLinks++;
       }
 

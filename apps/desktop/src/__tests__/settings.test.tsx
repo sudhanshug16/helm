@@ -153,6 +153,13 @@ describe("SettingsView", () => {
     expect(html).not.toContain("ACP harnesses");
     expect(html).toContain("Appearance");
     expect(html).toMatch(/aria-current="page"[^>]*>.*?General/);
+
+    // Integrations & Secrets descriptions omit dev-only terms when Developer Mode is off.
+    const integrationsOff = renderToStaticMarkup(<SettingsLayout tab="integrations" onSelect={() => {}} />);
+    expect(integrationsOff).not.toContain("MCP servers");
+    expect(integrationsOff).not.toContain("pending events");
+    const secretsOff = renderToStaticMarkup(<SettingsLayout tab="secrets" onSelect={() => {}} />);
+    expect(secretsOff).not.toContain("history imports");
   });
 
   test("renders every sub-page, one at a time (including Harnesses & Runs in Developer Mode)", () => {

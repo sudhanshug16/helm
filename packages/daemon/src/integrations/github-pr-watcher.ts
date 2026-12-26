@@ -469,7 +469,6 @@ export function deliverGithubPrEvents(opts: DeliverGithubPrEventsOptions): Deliv
       for (const { link, wasWatched, wasActiveThread } of snapshots) {
         if (!wasWatched || !wasActiveThread) continue;
         if (core.threadLinks.hasSeen(link.id, ev.key)) continue;
-        core.threadLinks.markSeen(link.id, [ev.key]);
         try {
           const wake = Boolean(config.wakeOnMerge && core.getDefaultRoleId());
           const sent = core.sendToThread(link.threadId, {
@@ -480,6 +479,7 @@ export function deliverGithubPrEvents(opts: DeliverGithubPrEventsOptions): Deliv
             wake,
             content: formatGithubPrMessage(ev),
           });
+          core.threadLinks.markSeen(link.id, [ev.key]);
           delivered++;
           notifiedThreadIds.add(link.threadId);
           if (sent.runId) runIds.push(sent.runId);
@@ -554,8 +554,10 @@ export function deliverGithubPrEvents(opts: DeliverGithubPrEventsOptions): Deliv
 
     for (const link of watchedLinks) {
       if (core.threadLinks.hasSeen(link.id, ev.key)) continue;
-      core.threadLinks.markSeen(link.id, [ev.key]);
-      if (isSelfOrIgnored) continue;
+      if (isSelfOrIgnored) {
+        core.threadLinks.markSeen(link.id, [ev.key]);
+        continue;
+      }
       if (ev.kind !== "issue_comment" && ev.commitId) {
         try {
           core.updateThreadLink(link.id, { meta: { headSha: ev.commitId } });
@@ -574,6 +576,7 @@ export function deliverGithubPrEvents(opts: DeliverGithubPrEventsOptions): Deliv
           wake,
           content: formatGithubPrMessage(ev),
         });
+        core.threadLinks.markSeen(link.id, [ev.key]);
         delivered++;
         notifiedThreadIds.add(link.threadId);
         if (sent.runId) runIds.push(sent.runId);

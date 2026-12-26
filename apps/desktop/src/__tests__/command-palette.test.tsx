@@ -632,15 +632,29 @@ describe("CommandPalette: history, settings, Developer Mode, switchers, commands
     expect(keys(search("set mic")).slice(0, 2).sort()).toEqual(["setting:dictation-mics", "setting:os-permissions"]);
     expect(keys(search("hub")).slice(0, 4)).toContain("settings-hub");
 
-    // With developerMode off (default), dev-only settings and copy-debug-link are filtered out.
+    // With developerMode off (default), dev-only settings (including Harnesses tab & its entries) and copy-debug-link are filtered out.
     const nonDevItems = build({}, { developerMode: false });
-    for (const key of ["setting:t3-code", "setting:diagnostics", "setting:mcp-servers", "setting:harness-list", "setting:internal-model"]) {
+    for (const key of [
+      "settings-harnesses",
+      "setting:t3-code",
+      "setting:diagnostics",
+      "setting:mcp-servers",
+      "setting:harness-list",
+      "setting:internal-model",
+      "setting:models",
+      "setting:runs-spend",
+      "setting:import-export",
+    ]) {
       expect(nonDevItems.some((item) => item.key === key)).toBe(false);
     }
+    expect(keys(search("Harnesses", "all", {}, { developerMode: false }))).not.toContain("settings-harnesses");
     expect(find(nonDevItems, "setting:developer-mode").title).toBe("Developer Mode");
 
     // With developerMode on, dev-only settings are included and open their tab.
     const devItems = build({}, { developerMode: true });
+    for (const key of ["settings-harnesses", "setting:models", "setting:runs-spend", "setting:import-export"]) {
+      expect(devItems.some((item) => item.key === key)).toBe(true);
+    }
     await find(devItems, "setting:harness-list").run();
     expect(useHelmStore.getState()).toMatchObject({ section: "settings", settingsTab: "harnesses" });
   });

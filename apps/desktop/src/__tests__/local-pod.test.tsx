@@ -7,6 +7,7 @@ const { ensureLocalPod, forceRestartLocalPod, localPodStatus, LOCAL_POD_URL, rea
 type LocalPodRuntime = import("../lib/local-pod").LocalPodRuntime;
 type LocalPodStatus = import("../lib/local-pod").LocalPodStatus;
 const { useHelmStore } = await import("../store/useHelmStore");
+const { restoreServerState } = await import("./helpers/store");
 const { useDeveloperMode } = await import("../lib/dev-mode");
 const { emptyPodConfig } = await import("../lib/pod-config");
 const { DEFAULT_DAEMON } = await import("../lib/helm-client");
@@ -63,7 +64,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
-  Object.assign(serverState, serverSnapshot);
+  restoreServerState(serverState, serverSnapshot);
   useHelmStore.getState().stop();
   useHelmStore.setState({
     connect: initial.connect, localPodRuntime: initial.localPodRuntime, localPod: null, startingLocalPod: false, localPodAutoStart: true,

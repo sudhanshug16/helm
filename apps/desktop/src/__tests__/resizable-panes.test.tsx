@@ -23,6 +23,7 @@ import { useHelmStore, type HelmState } from "../store/useHelmStore";
 import { AutomationsWorkspace } from "../views/AutomationsView";
 import { SettingsLayout } from "../views/SettingsView";
 import { installDom, type TestDom } from "./helpers/dom";
+import { restoreServerState } from "./helpers/store";
 
 const initial: HelmState = { ...useHelmStore.getInitialState() };
 let dom: TestDom;
@@ -36,7 +37,7 @@ afterEach(async () => {
   localStorage.clear();
   document.body.style.userSelect = "";
   useHelmStore.setState(initial, true);
-  Object.assign(useHelmStore.getInitialState(), initial);
+  restoreServerState(useHelmStore.getInitialState(), initial);
 });
 
 afterAll(() => dom.restore());

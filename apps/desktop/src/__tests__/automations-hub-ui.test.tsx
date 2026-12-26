@@ -14,6 +14,7 @@ import { AgentForm, McpServerAccessPicker } from "../components/AgentForm";
 import {
   grantMcpServerTemplate, grantMcpServerToHelm, setAllMcpServers, toggleMcpServer,
 } from "../lib/mcp-access";
+import { useDeveloperMode } from "../lib/dev-mode";
 import { applyPendingHubOnboarding, HUB_API_KEY_SECRET, normalizeHubUrl, pendingHubOnboarding, saveHubSettings, setPendingHubOnboarding } from "../lib/hub";
 import {
   attachmentCandidates, buildIssueInput, dispatchUiAction, filterAutomations, lintAutomationCode, AUTOMATION_TEMPLATES, nPlusOneIssueDraft, pageInfo, rowActionPayload,
@@ -34,7 +35,10 @@ const HELM_ROLE = helmAgentTemplate();
 const instantiateHelm = (template: AgentRoleTemplate): AgentRole => ({ ...template, id: newId("agent"), createdAt: nowIso(), updatedAt: nowIso() } as AgentRole);
 
 const { serverState } = storeHarness();
-afterEach(() => setPendingHubOnboarding(undefined));
+afterEach(() => {
+  setPendingHubOnboarding(undefined);
+  useDeveloperMode.getState().resetForTests();
+});
 
 /** Records every system call and answers with `reply`. */
 function fakeCallSystem(reply: (method: string, input: unknown) => unknown) {
@@ -748,6 +752,7 @@ describe("MCP OAuth 2.1 sign-in UI", () => {
   });
 
   test("MCP servers panel shows OAuth controls for OAuth servers and an OAuth toggle + scopes in the editor", () => {
+    useDeveloperMode.getState().setDeveloperMode(true);
     const servers = [
       McpServerConfig.parse({ id: "backend", name: "Backend", transport: "http", url: "https://app.example.com/mcp", oauth: { scopes: ["mcp:read", "mcp:write"] } }),
       McpServerConfig.parse({ id: "plain", name: "Plain", transport: "http", url: "https://plain.example.com/mcp" }),
@@ -832,6 +837,7 @@ describe("agent MCP access", () => {
   });
 
   test("Integrations: MCP server cards and dialog omit legacy per-role agent access pickers", () => {
+    useDeveloperMode.getState().setDeveloperMode(true);
     Object.assign(serverState, { mcpServers: servers, roles: [legacyMain, builder], callSystem: (async () => { throw new Error("offline"); }) as unknown as HelmState["callSystem"] });
     const panel = renderToStaticMarkup(<IntegrationsSettings />);
     expect(panel).toContain("NoScrubs");

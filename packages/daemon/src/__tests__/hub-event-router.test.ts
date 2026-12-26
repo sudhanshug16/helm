@@ -514,6 +514,93 @@ describe("Helm Hub durable event router & hub.webhooks.* RPCs", () => {
         receivedAt: "2026-12-26T00:00:00Z",
       });
       expect(res).toEqual({ route: "unhandled" });
+
+      // Transient sendToThread failure in routeSlack & routeGeneric must NOT markSeen before delivery succeeds,
+      // so subsequent retries deliver cleanly.
+      const retryChat = t.daemon.core.createThread({ kind: "side_chat", title: "Retry durability chat" });
+      const slackLink = t.daemon.core.attachThreadLink({
+        threadId: retryChat.id,
+        kind: "slack_thread",
+        externalId: "C-RETRY:1700000900.000100",
+        watchEnabled: true,
+      }).link;
+      const genericLink = t.daemon.core.attachThreadLink({
+        threadId: retryChat.id,
+        kind: "linear_issue",
+        externalId: "ENG-RETRY",
+        watchEnabled: true,
+      }).link;
+
+      let failOnce = true;
+      const origSend = t.daemon.core.sendToThread.bind(t.daemon.core);
+      const flakyCore = Object.create(t.daemon.core, {
+        sendToThread: {
+          value: (...args: Parameters<typeof origSend>) => {
+            if (failOnce) {
+              failOnce = false;
+              throw new Error("transient send failure");
+            }
+            return origSend(...args);
+          },
+        },
+      }) as typeof t.daemon.core;
+      const retryRouter = new HubEventRouter({
+        core: flakyCore,
+        bus: t.daemon.bus,
+        hubClient: {
+          claimEvent: async () => ({ claimed: true, claimedBy: null }),
+          releaseEventClaim: async (eventId, key) => {
+            released.push({ eventId, key });
+            return { ok: true, released: true };
+          },
+        },
+        github: t.daemon.github,
+        slack: t.daemon.slack,
+      });
+
+      const slackEv = {
+        seq: 3,
+        id: "evt_slack_retry",
+        topic: "slack.message",
+        source: "slack",
+        scope: "shared" as const,
+        payload: {
+          type: "event_callback",
+          team_id: "T1",
+          event_id: "EvRetry1",
+          event: { type: "message", user: "U1", text: "Retry me", channel: "C-RETRY", ts: "1700000901.000100", thread_ts: "1700000900.000100" },
+        },
+        headers: { "x-helm-webhook-kind": "slack" },
+        receivedAt: "2026-12-26T00:00:00Z",
+      };
+      await expect(retryRouter.handleEvent(slackEv)).rejects.toThrow("transient send failure");
+      expect(t.daemon.core.threadLinks.hasSeen(slackLink.id, "slack:C-RETRY:1700000901.000100")).toBe(false);
+      const slackRetryRes = await retryRouter.handleEvent(slackEv);
+      expect(slackRetryRes).toMatchObject({ route: "slack", deliveredLinks: 1 });
+      expect(t.daemon.core.threadLinks.hasSeen(slackLink.id, "slack:C-RETRY:1700000901.000100")).toBe(true);
+
+      failOnce = true;
+      const genericEv = {
+        seq: 4,
+        id: "evt_generic_retry",
+        dedupeKey: "gen-retry-1",
+        topic: "linear.issue.updated",
+        source: "webhook",
+        scope: "shared" as const,
+        payload: { summary: "Retry generic event" },
+        headers: {
+          "x-helm-webhook-kind": "generic",
+          "x-helm-webhook-slug": "linear-hook",
+          "x-helm-link-kind": "linear_issue",
+          "x-helm-external-id": "ENG-RETRY",
+        },
+        receivedAt: "2026-12-26T00:00:00Z",
+      };
+      await expect(retryRouter.handleEvent(genericEv)).rejects.toThrow("transient send failure");
+      expect(t.daemon.core.threadLinks.hasSeen(genericLink.id, "wh:gen-retry-1")).toBe(false);
+      const genericRetryRes = await retryRouter.handleEvent(genericEv);
+      expect(genericRetryRes).toMatchObject({ route: "generic", deliveredLinks: 1 });
+      expect(t.daemon.core.threadLinks.hasSeen(genericLink.id, "wh:gen-retry-1")).toBe(true);
     } finally {
       await t.stop();
     }

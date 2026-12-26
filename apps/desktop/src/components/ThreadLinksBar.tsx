@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   Bell,
   BellOff,
@@ -38,7 +39,44 @@ import {
 import { errorText, useHelmStore } from "../store/useHelmStore";
 import { cx, Dot, openInHelm, Pill, Segmented, Spinner, Toggle, useAction, useOverlayModal } from "./ui";
 
-type StoreWithThreadLinks = { threadLinks?: ThreadLink[] };
+export interface LinkPopoverAnchor {
+  top: number;
+  bottom: number;
+  left: number;
+  right: number;
+}
+
+const POPOVER_MARGIN = 12;
+const POPOVER_GAP = 6;
+const FALLBACK_POPOVER_WIDTH = 340;
+const FALLBACK_POPOVER_HEIGHT = 280;
+
+/**
+ * Compute fixed viewport coordinates for the `+ Link` popover so it never clips inside
+ * narrow or scrolling rails (`TaskDetailDrawer` / `TaskTopPanel`), clamping horizontally
+ * inside the viewport and auto-flipping above the trigger near the bottom edge.
+ */
+export function computeLinkPopoverPosition(
+  anchor: LinkPopoverAnchor,
+  popoverSize: { width: number; height: number },
+  viewport: { width: number; height: number },
+  align: "left" | "right" = "left",
+): { top: number; left: number; flipped: boolean } {
+  const width = Math.min(popoverSize.width, Math.max(200, viewport.width - POPOVER_MARGIN * 2));
+  const below = anchor.bottom + POPOVER_GAP;
+  const fitsBelow = below + popoverSize.height <= viewport.height - POPOVER_MARGIN;
+  const fitsAbove = anchor.top - popoverSize.height - POPOVER_GAP >= POPOVER_MARGIN;
+  const flipped = !fitsBelow && fitsAbove;
+  const top = flipped
+    ? Math.max(POPOVER_MARGIN, anchor.top - popoverSize.height - POPOVER_GAP)
+    : fitsBelow
+      ? below
+      : Math.max(POPOVER_MARGIN, viewport.height - popoverSize.height - POPOVER_MARGIN);
+  const preferredLeft = align === "right" ? anchor.right - width : anchor.left;
+  const maxLeft = Math.max(POPOVER_MARGIN, viewport.width - width - POPOVER_MARGIN);
+  const left = Math.min(Math.max(POPOVER_MARGIN, preferredLeft), maxLeft);
+  return { top, left, flipped };
+}
 
 export interface ThreadLinksBarProps {
   threadId: ThreadId;
@@ -57,18 +95,6 @@ type AttachTab = "quick" | "webhook" | "custom";
 
 function openLinkUrl(url: string): void {
   void openInHelm(url).catch((error) => useHelmStore.getState().notify(errorText(error)));
-}
-
-function updateStoreThreadLinks(updater: (current: ThreadLink[]) => ThreadLink[]): void {
-  const current = (useHelmStore.getState() as unknown as StoreWithThreadLinks).threadLinks;
-  if (!Array.isArray(current)) return;
-  useHelmStore.setState(
-    (state) => {
-      const existing = (state as unknown as StoreWithThreadLinks).threadLinks;
-      if (!Array.isArray(existing)) return {};
-      return { threadLinks: updater(existing) } as Record<string, unknown>;
-    },
-  );
 }
 
 function genericLinkIcon(kind: string) {
@@ -328,51 +354,63 @@ export function ThreadLinksBar({
   defaultOpen = false,
 }: ThreadLinksBarProps) {
   const developerMode = useIsDeveloperMode();
-  const { call, callSystem, notify, threads, storeLinks } = useHelmStore(
+  const {
+    call,
+    callSystem,
+    notify,
+    threads,
+    storeLinks,
+    attachThreadLink,
+    updateThreadLink,
+    detachThreadLink,
+    mode,
+    session,
+  } = useHelmStore(
     useShallow((state) => ({
       call: state.call,
       callSystem: state.callSystem,
       notify: state.notify,
       threads: state.threads,
-      storeLinks: (state as unknown as StoreWithThreadLinks).threadLinks,
+      storeLinks: state.threadLinks,
+      attachThreadLink: state.attachThreadLink,
+      updateThreadLink: state.updateThreadLink,
+      detachThreadLink: state.detachThreadLink,
+      mode: state.mode,
+      session: state.session,
     })),
   );
 
-  // Fallback local state when `links` prop is passed (for local optimistic updates)
-  // or when `useHelmStore.threadLinks` is not yet populated.
+  // Local optimistic state when `links` prop is explicitly provided (used in unit tests).
   const [localLinks, setLocalLinks] = useState<ThreadLink[]>(() => linksProp ?? []);
-  const usingStore = linksProp === undefined && storeLinks !== undefined;
+  const controlled = linksProp !== undefined;
 
   useEffect(() => {
     if (linksProp !== undefined) setLocalLinks(linksProp);
   }, [linksProp]);
 
+  // Hydrate thread/task links on live pods so >200 global links in snapshot never hide an older chat's links.
   useEffect(() => {
-    if (linksProp !== undefined || storeLinks !== undefined) return;
-    let cancelled = false;
-    void call("threads.links.list", taskId ? { taskId } : { threadId })
+    if (controlled || mode !== "live") return;
+    const controller = new AbortController();
+    void call("threads.links.list", taskId ? { taskId } : { threadId }, controller.signal)
       .then((res) => {
-        if (!cancelled && Array.isArray(res?.items)) {
-          setLocalLinks(res.items);
-        }
+        if (controller.signal.aborted || !Array.isArray(res?.items) || !res.items.length) return;
+        useHelmStore.setState((state) => ({
+          threadLinks: res.items.reduce(mergeThreadLinks, state.threadLinks),
+        }));
       })
       .catch(() => {
-        /* Older pods or offline mocks gracefully show no fetched links. */
+        /* Older pods or offline mocks gracefully rely on already-loaded store links. */
       });
-    return () => {
-      cancelled = true;
-    };
-  }, [call, threadId, taskId, linksProp, storeLinks]);
+    return () => controller.abort();
+  }, [call, controlled, mode, session, threadId, taskId]);
 
   const allLinks = useMemo(() => {
-    if (linksProp !== undefined) return localLinks;
-    if (storeLinks !== undefined) {
-      return taskId
-        ? linksForTask(storeLinks, threads, taskId, threadId)
-        : linksForThread(storeLinks, threadId);
-    }
-    return localLinks;
-  }, [linksProp, storeLinks, localLinks, threads, taskId, threadId]);
+    if (controlled) return localLinks;
+    return taskId
+      ? linksForTask(storeLinks, threads, taskId, threadId)
+      : linksForThread(storeLinks, threadId);
+  }, [controlled, storeLinks, localLinks, threads, taskId, threadId]);
 
   const visible = useMemo(() => visibleThreadLinks(allLinks, developerMode), [allLinks, developerMode]);
 
@@ -397,15 +435,39 @@ export function ThreadLinksBar({
   const [formError, setFormError] = useState<string>();
 
   const rootRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const popoverRef = useRef<HTMLDivElement>(null);
+  const [popoverPos, setPopoverPos] = useState<{ top: number; left: number }>({ top: POPOVER_MARGIN, left: POPOVER_MARGIN });
   const action = useAction();
   useOverlayModal(open);
+
+  const reposition = useCallback(() => {
+    const triggerRect = triggerRef.current?.getBoundingClientRect();
+    const anchor: LinkPopoverAnchor = triggerRect
+      ? { top: triggerRect.top, bottom: triggerRect.bottom, left: triggerRect.left, right: triggerRect.right }
+      : { top: POPOVER_MARGIN, bottom: POPOVER_MARGIN + 28, left: POPOVER_MARGIN, right: POPOVER_MARGIN + 64 };
+    const popRect = popoverRef.current?.getBoundingClientRect();
+    const width = popRect && popRect.width > 0 ? popRect.width : FALLBACK_POPOVER_WIDTH;
+    const height = popRect && popRect.height > 0 ? popRect.height : FALLBACK_POPOVER_HEIGHT;
+    const viewport = {
+      width: typeof window !== "undefined" ? window.innerWidth || 1024 : 1024,
+      height: typeof window !== "undefined" ? window.innerHeight || 768 : 768,
+    };
+    const next = computeLinkPopoverPosition(anchor, { width, height }, viewport, align);
+    setPopoverPos((prev) => (prev.top === next.top && prev.left === next.left ? prev : { top: next.top, left: next.left }));
+  }, [align]);
+
+  useLayoutEffect(() => {
+    if (!open) return;
+    reposition();
+  }, [open, tab, hubLoading, formError, quickInput, reposition]);
 
   useEffect(() => {
     if (!open) return;
     const onDown = (event: MouseEvent) => {
-      if (rootRef.current && event.target instanceof Node && !rootRef.current.contains(event.target)) {
-        setOpen(false);
-      }
+      const target = event.target instanceof Node ? event.target : null;
+      if (target && (rootRef.current?.contains(target) || popoverRef.current?.contains(target))) return;
+      setOpen(false);
     };
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
@@ -414,13 +476,21 @@ export function ThreadLinksBar({
         setOpen(false);
       }
     };
+    const onMove = (event: Event) => {
+      if (event.target instanceof Node && popoverRef.current?.contains(event.target)) return;
+      reposition();
+    };
     document.addEventListener("mousedown", onDown, true);
     window.addEventListener("keydown", onKey, true);
+    document.addEventListener("scroll", onMove, true);
+    window.addEventListener("resize", onMove);
     return () => {
       document.removeEventListener("mousedown", onDown, true);
       window.removeEventListener("keydown", onKey, true);
+      document.removeEventListener("scroll", onMove, true);
+      window.removeEventListener("resize", onMove);
     };
-  }, [open]);
+  }, [open, reposition]);
 
   useEffect(() => {
     if (!open || tab !== "webhook" || initialHubSources !== undefined) return;
@@ -467,37 +537,27 @@ export function ThreadLinksBar({
     setFormError(undefined);
   };
 
-  const applyUpsert = (link: ThreadLink) => {
-    if (!usingStore) setLocalLinks((prev) => mergeThreadLinks(prev, link));
-    updateStoreThreadLinks((prev) => mergeThreadLinks(prev, link));
-  };
-
-  const applyRemove = (id: string) => {
-    if (!usingStore) setLocalLinks((prev) => removeThreadLinkById(prev, id));
-    updateStoreThreadLinks((prev) => removeThreadLinkById(prev, id));
-  };
-
   const handleToggleWatch = (link: ThreadLink) => {
     void action.run(async () => {
       const nextWatch = !link.watchEnabled;
-      const result = await call("threads.links.update", { id: link.id, watchEnabled: nextWatch });
-      applyUpsert(result.link);
-      notify(nextWatch ? `Watching ${threadLinkDisplayTitle(result.link)}` : `Paused watch for ${threadLinkDisplayTitle(result.link)}`);
+      const updated = await updateThreadLink({ id: link.id, watchEnabled: nextWatch });
+      if (controlled) setLocalLinks((prev) => mergeThreadLinks(prev, updated));
+      notify(nextWatch ? `Watching ${threadLinkDisplayTitle(updated)}` : `Paused watch for ${threadLinkDisplayTitle(updated)}`);
     });
   };
 
   const handleDetach = (link: ThreadLink) => {
     void action.run(async () => {
-      await call("threads.links.remove", { id: link.id });
-      applyRemove(link.id);
+      await detachThreadLink(link.id);
+      if (controlled) setLocalLinks((prev) => removeThreadLinkById(prev, link.id));
       notify(`Detached ${threadLinkDisplayTitle(link)}`);
     });
   };
 
   const attachLink = (input: ThreadLinkAttachInput) => {
     void action.run(async () => {
-      const result = await call("threads.links.attach", input);
-      applyUpsert(result.link);
+      const result = await attachThreadLink(input);
+      if (controlled) setLocalLinks((prev) => mergeThreadLinks(prev, result.link));
       notify(`Linked ${threadLinkDisplayTitle(result.link)}`);
       resetForm();
       setOpen(false);
@@ -615,6 +675,7 @@ export function ThreadLinksBar({
       ))}
 
       <button
+        ref={triggerRef}
         type="button"
         data-thread-links-add
         aria-label="Attach link"
@@ -633,16 +694,16 @@ export function ThreadLinksBar({
         <Plus size={11} aria-hidden /> Link
       </button>
 
-      {open && (
-        <div
-          role="dialog"
-          aria-label="Attach link"
-          data-thread-links-popover
-          className={cx(
-            "no-drag absolute top-[calc(100%+6px)] z-40 flex max-w-[calc(100vw-24px)] flex-col gap-3 rounded-xl border border-line-2 bg-raised p-3 text-fg shadow-pop animate-pop-in",
-            align === "right" ? "right-0 w-[min(320px,max(248px,100%))]" : "left-0 w-[340px]",
-          )}
-        >
+      {open && (() => {
+        const popoverNode = (
+          <div
+            ref={popoverRef}
+            role="dialog"
+            aria-label="Attach link"
+            data-thread-links-popover
+            style={{ top: popoverPos.top, left: popoverPos.left }}
+            className="no-drag fixed z-50 flex w-[min(340px,calc(100vw-24px))] max-h-[calc(100vh-24px)] flex-col gap-3 overflow-y-auto rounded-xl border border-line-2 bg-raised p-3 text-fg shadow-pop animate-pop-in"
+          >
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-xs font-semibold text-fg">Attach to thread</span>
             <Segmented
@@ -877,8 +938,10 @@ export function ThreadLinksBar({
               </div>
             </form>
           )}
-        </div>
-      )}
+          </div>
+        );
+        return typeof document !== "undefined" ? createPortal(popoverNode, document.body) : popoverNode;
+      })()}
     </div>
   );
 }

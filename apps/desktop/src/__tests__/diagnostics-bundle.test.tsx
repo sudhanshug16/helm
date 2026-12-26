@@ -16,12 +16,13 @@ import { GeneralSettings } from "../views/SettingsGeneral";
 import { useHelmStore, type HelmState } from "../store/useHelmStore";
 import { buildDesktopDiagnostics, diag, diagTail, initDiagnostics, resetDiagnosticsForTests, urlSummary } from "../../electron/diagnostics";
 import { stderrErrorLines } from "../../electron/sidecar";
+import { restoreServerState } from "./helpers/store";
 
 const serverState = useHelmStore.getInitialState();
 const initial: HelmState = { ...serverState };
 const dirs: string[] = [];
 afterEach(() => {
-  Object.assign(serverState, initial);
+  restoreServerState(serverState, initial);
   useHelmStore.setState(initial, true);
   resetRendererDiagnostics();
   resetDiagnosticsForTests();

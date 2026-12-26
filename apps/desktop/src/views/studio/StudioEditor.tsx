@@ -461,7 +461,7 @@ export function StudioEditor(props: EditorProps) {
   const siteNames = Object.fromEntries(props.sites.map((s) => [s.id, s.name]));
 
   return <div ref={rootRef} onKeyDown={onKeyDown} className="@container/studio relative flex min-h-0 flex-1 flex-col bg-canvas" data-studio-editor data-studio-mode={mode}>
-    <header data-drag-region className="flex h-[52px] shrink-0 items-center gap-1.5 border-b border-line pr-[calc(1.25rem+var(--wc-pad,0px))] pl-3 @max-[560px]/studio:pr-[calc(0.75rem+var(--wc-pad,0px))] @max-[560px]/studio:pl-2">
+    <header data-drag-region className="flex h-[52px] shrink-0 items-center gap-1.5 border-b border-line pr-[calc(1.25rem+var(--wc-pad,0px))] pl-[calc(0.75rem+var(--left-chrome-pad,0px))] @max-[560px]/studio:pr-[calc(0.75rem+var(--wc-pad,0px))] @max-[560px]/studio:pl-[calc(0.5rem+var(--left-chrome-pad,0px))]">
       <button type="button" className="btn btn-ghost h-7 gap-0.5 pr-2 pl-1 text-fg-2" onClick={async () => {
         await controller.settled();
         if (controller.getSnapshot().offline) switchMode("edit");

@@ -14,6 +14,7 @@ import { ClipsView } from "../views/ClipsView";
 import { PermissionsSettings } from "../views/PermissionsSettings";
 import { SettingsLayout } from "../views/SettingsView";
 import { installMockElectron, mockDialog, mockSystemPreferences } from "./mock-electron";
+import { restoreServerState } from "./helpers/store";
 
 installMockElectron();
 
@@ -24,8 +25,8 @@ function renderState(patch: Partial<ReturnType<typeof useHelmStore.getState>>) {
 }
 
 afterEach(() => {
-  useHelmStore.setState(initialSnapshot);
-  Object.assign(useHelmStore.getInitialState(), initialSnapshot);
+  useHelmStore.setState(initialSnapshot, true);
+  restoreServerState(useHelmStore.getInitialState(), initialSnapshot);
   delete (globalThis as { window?: unknown }).window;
 });
 

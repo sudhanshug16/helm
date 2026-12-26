@@ -23,6 +23,7 @@ import {
 import type { DesktopBrowserApi } from "../lib/desktop-bridge";
 import { useDeveloperMode } from "../lib/dev-mode";
 import { useHelmStore } from "../store/useHelmStore";
+import { restoreServerState } from "./helpers/store";
 import { BrowserSettings } from "../views/BrowserSettings";
 import { BrowserView } from "../views/BrowserView";
 import { SettingsLayout } from "../views/SettingsView";
@@ -72,8 +73,8 @@ function renderState(patch: Partial<ReturnType<typeof useHelmStore.getState>>) {
 
 afterEach(() => {
   useDeveloperMode.getState().resetForTests();
-  useHelmStore.setState(initialStoreSnapshot);
-  Object.assign(useHelmStore.getInitialState(), initialStoreSnapshot);
+  useHelmStore.setState(initialStoreSnapshot, true);
+  restoreServerState(useHelmStore.getInitialState(), initialStoreSnapshot);
 });
 
 describe("Basic browser features, storage & uBlock Origin extension support", () => {

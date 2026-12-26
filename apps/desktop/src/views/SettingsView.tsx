@@ -574,6 +574,11 @@ export function SettingsLayout({ tab, onSelect }: { tab: SettingsTab; onSelect: 
     if (!developerMode && tab === "harnesses") onSelect("general");
   }, [developerMode, tab, onSelect]);
   const current = visibleTabs.find((item) => item.id === tab) ?? visibleTabs[0]!;
+  const currentDescription = current.id === "integrations" && !developerMode
+    ? "Event connectors, routing rules, Helm Hub webhooks, and Slack workspaces."
+    : current.id === "secrets" && !developerMode
+      ? "Pending secret requests and write-only pod secrets."
+      : current.description;
   const navPane = useResizablePane("settings-nav", { defaultSize: 204, min: 156, max: 320 });
   return <div className="flex min-h-0 flex-1 flex-col">
     <ViewHeader title="Settings" icon={Settings2} />
@@ -608,7 +613,7 @@ export function SettingsLayout({ tab, onSelect }: { tab: SettingsTab; onSelect: 
         <div className="mx-auto flex max-w-[960px] flex-col gap-5 px-5 py-6 md:px-8">
           <header>
             <h2 className="text-lg font-semibold tracking-[-0.01em] text-fg">{current.label}</h2>
-            <p className="mt-0.5 text-sm text-fg-3">{current.description}</p>
+            <p className="mt-0.5 text-sm text-fg-3">{currentDescription}</p>
           </header>
           <SettingsPage tab={current.id} />
         </div>
