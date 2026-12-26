@@ -42,6 +42,8 @@ export interface NavScopeState {
   navScope: NavScope;
   /** A ⌘1–9 jump landed on a Web App / Browser / Chat and the `"item"` lock is waiting on the debounce (see `NavScopeLockScheduler`). */
   navScopeLockPending?: boolean;
+  /** Keyboard focus is currently in the sidebar (e.g. after ⌘⌘): ⌘1–9 always targets top-level Workspace items. */
+  sidebarFocused?: boolean;
   /** Threads, for the `Chat` scope (horizontal open working tabs in `ChatTabBar`). Missing = none. */
   threads?: readonly Thread[];
   /** Open working chat tab ids in `ChatTabBar` order. Missing = auto-seeded from `threads`. */
@@ -97,7 +99,7 @@ const lockable = (item: ScopeItem | undefined): item is ScopeItem => !!item && s
 
 /** What ⌘1–9 targets right now. */
 export function effectiveNavScope(state: NavScopeState): NavScope {
-  if (state.navScope !== "item") return "global";
+  if (state.sidebarFocused || state.navScope !== "item") return "global";
   return lockable(scopeItemOf(state)) ? "item" : "global";
 }
 
@@ -253,7 +255,7 @@ export type NavScopeDisplay = "item" | "stepped-up" | "global";
 
 export function navScopeDisplay(state: NavScopeState): NavScopeDisplay {
   if (effectiveNavScope(state) === "item") return "item";
-  return state.navScope === "global" && !state.navScopeLockPending && lockable(scopeItemOf(state)) ? "stepped-up" : "global";
+  return (state.sidebarFocused || (state.navScope === "global" && !state.navScopeLockPending)) && lockable(scopeItemOf(state)) ? "stepped-up" : "global";
 }
 
 /**

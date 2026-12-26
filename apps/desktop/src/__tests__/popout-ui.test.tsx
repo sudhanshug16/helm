@@ -11,6 +11,7 @@ import { cyclePopoutTab, handlePopoutShortcut, jumpToPopoutTab, PopoutShell, pop
 import { ViewHeader } from "../components/ui";
 import type { DesktopBrowserApi } from "../lib/desktop-bridge";
 import { parsePopoutKey, popoutKeyForSection, POPOUT_SECTIONS, type PopoutKey, type PopoutTarget } from "../lib/popout";
+import { useSidebarPrefs } from "../lib/sidebar-prefs";
 import { canPopOut, shownElsewhere, useHelmStore, type HelmState } from "../store/useHelmStore";
 import { BrowserView } from "../views/BrowserView";
 import { storeHarness } from "./helpers/store";
@@ -255,15 +256,20 @@ describe("HorizontalTabBar", () => {
 /* ------------------------------------------------------------------------ */
 
 describe("sidebar pop-out controls", () => {
-  // The live shell renders the whole sidebar: PrimaryNav, AgentsNav and the bottom Clips / Memory / Settings items.
-  const sidebar = () => html(<AppShell />);
+  // The live shell renders the whole sidebar when expanded: PrimaryNav, AgentsNav and the bottom Clips / Settings items (Memory lives inside Settings).
+  const sidebarSections = POPOUT_SECTIONS.filter((section) => section !== "memory");
+  const sidebar = () => {
+    useSidebarPrefs.setState({ collapsed: false });
+    try { return html(<AppShell />); } finally { useSidebarPrefs.setState({ collapsed: true }); }
+  };
 
   test("every left-hand item offers Pop out on hover", () => {
     renderState({ mode: "live", webApps: [slackApp], nativeBrowser: fakeNative, sidebarOrder: [] });
     const nav = sidebar();
-    for (const key of ["app:app_slack", ...POPOUT_SECTIONS.map(popoutKeyForSection)]) {
+    for (const key of ["app:app_slack", ...sidebarSections.map(popoutKeyForSection)]) {
       expect(nav).toContain(`data-sidebar-popout="${key}"`);
     }
+    expect(nav).not.toContain('data-sidebar-popout="section:memory"');
     expect(nav).toContain('aria-label="Pop out Slack"');
     expect(nav).toContain('aria-label="Pop out Chat"');
     expect(nav).toContain('aria-label="Pop out Settings"');
@@ -275,7 +281,7 @@ describe("sidebar pop-out controls", () => {
   });
 
   test("popped-out items show the at-rest mark and a hover Dock button", () => {
-    const keys: PopoutKey[] = ["app:app_slack", ...POPOUT_SECTIONS.map(popoutKeyForSection)];
+    const keys: PopoutKey[] = ["app:app_slack", ...sidebarSections.map(popoutKeyForSection)];
     renderState({ mode: "live", webApps: [slackApp], nativeBrowser: fakeNative, sidebarOrder: [], poppedOutTargets: keys, poppedOutApps: ["app_slack"] });
     const nav = sidebar();
     for (const key of keys) expect(nav).toContain(`data-sidebar-dock="${key}"`);

@@ -510,7 +510,7 @@ const BROWSER_POPOUT: PopoutTarget = { kind: "section", section: "browser", key:
  */
 function chromeRowClass(isPopout: boolean, belowTabBar: boolean): string {
   if (belowTabBar) return "h-[44px] px-3";
-  return isPopout ? cx("h-[52px]", popoutTitlebarPad()) : "h-[52px] pr-[calc(0.75rem+var(--wc-pad,0px))] pl-3";
+  return isPopout ? cx("h-[52px]", popoutTitlebarPad()) : "h-[52px] pr-[calc(0.75rem+var(--wc-pad,0px))] pl-[calc(0.75rem+var(--left-chrome-pad,0px))]";
 }
 
 function BrowserMode({ popoutTarget }: { popoutTarget?: PopoutTarget }) {
@@ -580,7 +580,7 @@ function BrowserMode({ popoutTarget }: { popoutTarget?: PopoutTarget }) {
       // Start page: a minimal draggable header so the window still moves and the window controls keep their space
       // (a pop-out's tab strip already is that header).
       : !isPopout && <header data-drag-region data-browser-chrome="empty"
-        className="flex h-[52px] shrink-0 items-center gap-2 border-b border-line pr-[calc(0.75rem+var(--wc-pad,0px))] pl-3">
+        className="flex h-[52px] shrink-0 items-center gap-2 border-b border-line pr-[calc(0.75rem+var(--wc-pad,0px))] pl-[calc(0.75rem+var(--left-chrome-pad,0px))]">
         <button type="button" className="btn btn-ghost h-7 px-2 text-xs" title={`New tab (${modKey}T)`} aria-label="New tab"
           disabled={action.busy} onClick={() => void action.run(async () => { const opened = await open(); openBrowser(opened.tabId); })}>
           <Plus size={12} /> New tab

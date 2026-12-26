@@ -69,8 +69,8 @@ import { isSlackUrl, mergeSlackWorkspaces, parseSlackPageExtract, SLACK_EXTRACT_
 import type { DesktopSlackSession } from "../src/lib/desktop-bridge";
 
 export const BROWSER_PARTITION = "persist:helm-browser";
-/** Helm shortcuts a focused page hands back to the shell: palette (⌘P), drawer (⌘J), settings (⌘,), sections (⌘1–9). */
-const SHELL_SHORTCUT = /^[pj,1-9]$/i;
+/** Helm shortcuts a focused page hands back to the shell: palette (⌘P), drawer (⌘J), settings (⌘,), sidebar toggle (⌘\), sections (⌘1–9). */
+const SHELL_SHORTCUT = /^[pj,1-9\\]$/i;
 /** Chrome-style browser shortcuts forwarded to the shell: ⌘T/W/L/F/D/Y and Shift combos (⇧⌘T reopen, ⇧⌘B bookmarks, ⇧⌘J downloads, ⇧⌘G find prev). */
 const BROWSER_SHELL_SHORTCUT = /^[twlfdgy]$/i;
 
@@ -1754,6 +1754,12 @@ export class BrowserManager {
     const host = this.hostForSender(sender);
     if (tabId !== host.visibleId) return;
     host.focus.focusTab();
+  }
+
+  /** Hand keyboard focus back to the calling shell window's renderer (e.g. ⌘⌘ focusing the sidebar). */
+  focusShellForSender(sender?: WebContents): void {
+    if (this.disposed) return;
+    this.focusShell(this.hostForSender(sender));
   }
 
   openDevTools(tabId: number): void {

@@ -2,7 +2,7 @@ import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react"
 import { createPortal } from "react-dom";
 import { useShallow } from "zustand/react/shallow";
 import {
-  ArrowDownToLine, ArrowUpFromLine, Blocks, Brain, ChevronLeft, ChevronRight, Download, Globe, LayoutGrid, Minus, Moon, MoonStar, Search, Settings2, Sparkles, Square, Sun, Video, X,
+  ArrowDownToLine, ArrowUpFromLine, Blocks, ChevronLeft, ChevronRight, Download, Globe, LayoutGrid, Minus, MoonStar, PanelLeftClose, PanelLeftOpen, Pin, Search, Settings2, Sparkles, Square, Video, X,
   type LucideIcon,
 } from "lucide-react";
 import { isQuietTime, isUpdateActive } from "@helm/protocol";
@@ -11,23 +11,25 @@ import { startActivityTracking } from "../lib/activity-sharing";
 import { startMeshTabsPublishing } from "../lib/mesh-tabs-publisher";
 import { cancelDictation, handleDictationHotkey, refreshDictationMics, switchDictationMic, syncDictationShortcut } from "../lib/dictation-recorder";
 import { installPointAskBridge, startPointAsk, syncPointAsk } from "../lib/point-ask";
+import { subscribePointAskStorage, usePointAskPref, type PointAskConfig } from "../lib/point-context";
 import { installDeepLinkBridge } from "../lib/deep-links";
 import { startSlackSessionSync } from "../lib/slack-session";
 import { canUpdateClient } from "../lib/desktop-updates";
 import { applyPendingHubOnboarding, pendingHubOnboarding } from "../lib/hub";
 import { useAutocorrectPreference } from "../lib/input-prefs";
 import { activePodName } from "../lib/pod-config";
-import { resolveTheme, useThemeEffect, useThemePref } from "../lib/theme";
+import { useThemeEffect, useThemePref } from "../lib/theme";
 import { anyAgentWaiting, anyTaskWaiting, dockBadgeCount } from "../lib/attention";
 import { copyableTabUrl, focusAddressBar, isCopyUrlShortcut } from "../lib/browser";
 import { resolveSidebarItems } from "../lib/sidebar-order";
+import { isSidebarVisible, useSidebarPrefs, useSidebarPrefsEffect } from "../lib/sidebar-prefs";
 import {
-  isScopeStepUpShortcut, navDoubleTap, navModifierHeldAfter, navModifierKey, nextScopeOnDoubleTap, resolveScopedNumber, type NavDoubleTapKeyEvent,
+  isScopeStepUpShortcut, navDoubleTap, navModifierHeldAfter, navModifierKey, resolveScopedNumber, type NavDoubleTapKeyEvent,
 } from "../lib/nav-scope";
 import {
   activateNavShortcutTarget, findNavShortcutTarget, formatNavShortcut, isNavShortcutRecording, navShortcutKeyForSection, type NavShortcutSectionId,
 } from "../lib/nav-shortcuts";
-import type { KeyEventLike } from "../lib/shortcut-recorder";
+import { formatAcceleratorLabel, type KeyEventLike } from "../lib/shortcut-recorder";
 import {
   navHistoryKey, navKeyScope, navMouseButton, navShortcutLabel, resolveNavScope, type NavDirection, type NavKeyInput, type NavScope,
 } from "../lib/nav-history";
@@ -51,7 +53,6 @@ import { activeSyncs, etaText, isEditing, modKey as mod, syncCounts, syncPeerNam
 import { cx, Dot, Kbd, ProgressBar, Spinner, useAction } from "./ui";
 
 const AgentsView = lazy(() => import("../views/AgentsView").then((module) => ({ default: module.AgentsView })));
-const MemoryView = lazy(() => import("../views/MemoryView").then((module) => ({ default: module.MemoryView })));
 const SettingsView = lazy(() => import("../views/SettingsView").then((module) => ({ default: module.SettingsView })));
 const BrowserView = lazy(() => import("../views/BrowserView").then((module) => ({ default: module.BrowserView })));
 const AppsView = lazy(() => import("../views/AppsView").then((module) => ({ default: module.AppsView })));
@@ -196,8 +197,111 @@ export function poppedOutSectionOf(state: HelmState): PopoutSectionId | undefine
   return shownElsewhere(state, popoutKeyForSection(state.section)) ? state.section : undefined;
 }
 
-export function toastPlacement(input: { native: boolean; dialogOpen: boolean }): "sidebar" | "center" {
-  return input.native && !input.dialogOpen ? "sidebar" : "center";
+export function toastPlacement(input: { native: boolean; dialogOpen: boolean; sidebarVisible?: boolean }): ToastPlacement {
+  if (!input.native || input.dialogOpen) return "center";
+  return input.sidebarVisible === false ? "top" : "sidebar";
+}
+
+/** Compact display label for the Ask Helm sidebar shortcut (`⌘J` on macOS, `Ctrl+J` elsewhere). */
+export function askHelmShortcutLabel(config: Pick<PointAskConfig, "enabled" | "shortcut">, mac = macKeys): string | undefined {
+  if (!config.enabled || !config.shortcut.trim()) return undefined;
+  const formatted = formatAcceleratorLabel(config.shortcut, mac);
+  if (!formatted || formatted === "Not set") return undefined;
+  return mac ? formatted.replace(/([⌘⌥⇧⌃])\s+/g, "$1") : formatted.replace(/\s*\+\s*/g, "+");
+}
+
+/** Visible navigable buttons inside the sidebar (Workspace items, sub-tabs, Chat, Projects, bottom nav), excluding icon action buttons and context menus. */
+export function getSidebarNavButtons(aside: Element | null): HTMLButtonElement[] {
+  if (!aside) return [];
+  const regions = aside.querySelectorAll("[data-sidebar-nav-region]");
+  const roots: Element[] = regions.length > 0 ? [...regions] : [aside];
+  const out: HTMLButtonElement[] = [];
+  for (const root of roots) {
+    for (const button of root.querySelectorAll<HTMLButtonElement>("button:not(:disabled)")) {
+      if (button.classList.contains("icon-btn")) continue;
+      if (button.closest("[data-sidebar-menu], [role='menu']")) continue;
+      out.push(button);
+    }
+  }
+  return out;
+}
+
+/** Move DOM focus to the active sidebar nav button (or the first visible nav button if none is marked `aria-current="page"`). */
+export function focusActiveSidebarNavButton(aside: Element | null): HTMLButtonElement | undefined {
+  const buttons = getSidebarNavButtons(aside);
+  const target = buttons.find((button) => button.getAttribute("aria-current") === "page") ?? buttons[0];
+  target?.focus();
+  return target;
+}
+
+/** Refocus the visible native tab (if any) and blur any sidebar button after exiting sidebar focus. */
+function returnFocusToContent(): void {
+  if (typeof document !== "undefined" && document.activeElement instanceof HTMLElement && document.activeElement.closest("[data-app-sidebar]")) {
+    document.activeElement.blur();
+  }
+  const latest = useHelmStore.getState();
+  if (mainNativeVisible(latest)) {
+    const tab = navTab(latest);
+    if (tab) latest.nativeBrowser?.focusTab?.(tab.tabId);
+  }
+}
+
+/** Toggle the sidebar open/collapsed (`⌘\` / top-left button). If currently peek-open while collapsed, pins it open. */
+export function toggleSidebarFromShell(): void {
+  const store = useHelmStore.getState();
+  const prefs = useSidebarPrefs.getState();
+  if (prefs.collapsed && store.sidebarPeekOpen) {
+    store.pinSidebarOpen();
+    return;
+  }
+  const nextCollapsed = !prefs.collapsed;
+  prefs.setSidebarCollapsed(nextCollapsed);
+  if (store.sidebarFocused || store.sidebarPeekOpen) {
+    store.closeSidebarFocus({ restoreScope: true, refocusTab: nextCollapsed });
+  }
+}
+
+/** Keyboard roving focus (`ArrowUp`/`ArrowDown`/`Home`/`End`) and activation (`Enter`/`Space`) inside the focused sidebar. */
+export function handleSidebarNavigationKey(
+  event: Pick<KeyboardEvent, "key" | "metaKey" | "ctrlKey" | "altKey" | "shiftKey" | "target">,
+  state: HelmState,
+  aside: Element | null,
+): boolean {
+  if (!state.sidebarFocused || state.mode !== "live" || modalOpen() || state.overlayModalCount > 0) return false;
+  if (event.metaKey || event.ctrlKey || event.altKey || isEditing(event.target)) return false;
+  if (typeof document !== "undefined" && document.querySelector("[data-sidebar-menu]")) return false;
+  const buttons = getSidebarNavButtons(aside);
+  if (!buttons.length) return false;
+  const active = typeof document !== "undefined" ? document.activeElement : null;
+  const idx = active ? buttons.indexOf(active as HTMLButtonElement) : -1;
+  if (event.key === "ArrowDown") {
+    buttons[idx < 0 ? 0 : (idx + 1) % buttons.length]!.focus();
+    return true;
+  }
+  if (event.key === "ArrowUp") {
+    buttons[idx < 0 ? buttons.length - 1 : (idx - 1 + buttons.length) % buttons.length]!.focus();
+    return true;
+  }
+  if (event.key === "Home") {
+    buttons[0]!.focus();
+    return true;
+  }
+  if (event.key === "End") {
+    buttons[buttons.length - 1]!.focus();
+    return true;
+  }
+  if (event.key === "Enter" || event.key === " ") {
+    const target = idx >= 0 ? buttons[idx]! : undefined;
+    if (!target) return false;
+    target.click();
+    const after = useHelmStore.getState();
+    if (after.sidebarFocused || after.sidebarPeekOpen) {
+      after.closeSidebarFocus({ restoreScope: false, refocusTab: false });
+    }
+    returnFocusToContent();
+    return true;
+  }
+  return false;
 }
 
 /**
@@ -268,6 +372,7 @@ export function handleSectionNumberShortcut(key: string, state: HelmState): bool
     }
     return true;
   }
+  const wasSidebarFocused = state.sidebarFocused || state.sidebarPeekOpen;
   const primary = resolveSidebarItems(state.webApps, state.sidebarOrder);
   if (index < primary.length) {
     const target = primary[index]!;
@@ -275,11 +380,23 @@ export function handleSectionNumberShortcut(key: string, state: HelmState): bool
     else if (target.sectionId === "browser") state.openBrowser();
     else state.navigate(target.sectionId);
     if (target.kind === "app" || target.sectionId === "browser") state.requestNavScopeLock();
+    if (wasSidebarFocused) {
+      if (useHelmStore.getState().sidebarFocused || useHelmStore.getState().sidebarPeekOpen) {
+        state.closeSidebarFocus({ restoreScope: false, refocusTab: false });
+      }
+      returnFocusToContent();
+    }
     return true;
   }
   if (index === primary.length) {
     state.openChat();
     state.requestNavScopeLock();
+    if (wasSidebarFocused) {
+      if (useHelmStore.getState().sidebarFocused || useHelmStore.getState().sidebarPeekOpen) {
+        state.closeSidebarFocus({ restoreScope: false, refocusTab: false });
+      }
+      returnFocusToContent();
+    }
     return true;
   }
   return false;
@@ -314,13 +431,18 @@ export function handleCustomNavShortcut(event: KeyEventLike & { repeat?: boolean
  * debounced lock, and detect double-tap ⌘ / Ctrl. Fed by the shell's own key events and by native tabs' forwarded
  * modifier presses / releases. Returns true for a bare modifier key (nothing else to handle).
  *
- * The double-tap fires on the 2nd press, with the modifier still held, toggling cleanly between the active
- * item's tabs and the top-level global sidebar (`nextScopeOnDoubleTap`).
+ * The double-tap fires on the 2nd press, with the modifier still held: entering sidebar focus peek-expands a
+ * collapsed sidebar, focuses the shell + active sidebar item, and steps ⌘1–9 to global Workspace items; a
+ * second double-tap closes sidebar focus & peek and restores tab scope + native tab focus.
  */
 export function trackNavModifier(event: NavDoubleTapKeyEvent, state: HelmState, mac = macKeys): boolean {
   state.setNavModHeld(navModifierHeldAfter(event, mac));
   if (navDoubleTap.handle(event, mac) && state.mode === "live" && !modalOpen()) {
-    state.setNavScope(nextScopeOnDoubleTap(state));
+    if (state.sidebarFocused) {
+      state.closeSidebarFocus();
+    } else {
+      state.openSidebarFocus();
+    }
   }
   return event.key === navModifierKey(mac);
 }
@@ -541,22 +663,39 @@ export function AppShell() {
     section: state.section, navigate: state.navigate, quiet: state.quiet, mode: state.mode, streamOnline: state.streamOnline, notLoaded: state.notLoaded,
     origin: state.origin, start: state.start, stop: state.stop, session: state.session, notices: state.notices,
     dismissNotice: state.dismissNotice, podName: activePodName(state), openSettings: state.openSettings,
-    navShortcuts: state.navShortcuts,
+    navShortcuts: state.navShortcuts, navModHeld: state.navModHeld,
+    sidebarPeekOpen: state.sidebarPeekOpen, sidebarFocused: state.sidebarFocused,
+    closeSidebarFocus: state.closeSidebarFocus, pinSidebarOpen: state.pinSidebarOpen,
+    hasRegularBrowserTabs: state.browserTabs.some((tab) => !tab.appId),
+    activeAppTabCount: state.section === "app" && state.activeAppId
+      ? state.browserTabs.filter((tab) => tab.appId === state.activeAppId).length
+      : 0,
 
     // OS Dock badge: unread active chats, Web App unread counts (e.g. Slack), and pending secret requests.
     count: dockBadgeCount(state),
     // Static amber dots on Agents / Board when something there waits on secure input.
     agentsWaiting: anyAgentWaiting(state),
     boardWaiting: anyTaskWaiting(state, state.tasks),
-    // A native tab is on screen: dock the toast in the sidebar so the WebContentsView can't cover it.
+    // A native tab is on screen: dock the toast in the sidebar (or top bar when collapsed) so WebContentsView can't cover it.
     nativeVisible: mainNativeVisible(state),
     // This section lives in its own pop-out window: show its placeholder here.
     poppedOutSection: poppedOutSectionOf(state),
   })));
-  const { section, navigate, quiet, mode, streamOnline, notLoaded, origin, start, stop, session, notices, dismissNotice, podName, openSettings, navShortcuts, count, agentsWaiting, boardWaiting, nativeVisible, poppedOutSection } = shell;
-  const { theme, setTheme } = useThemePref(useShallow((state) => ({ theme: state.theme, setTheme: state.setTheme })));
+  const {
+    section, navigate, quiet, mode, streamOnline, notLoaded, origin, start, stop, session, notices, dismissNotice,
+    podName, openSettings, navShortcuts, navModHeld, sidebarPeekOpen, sidebarFocused, closeSidebarFocus, pinSidebarOpen,
+    hasRegularBrowserTabs, activeAppTabCount, count, agentsWaiting, boardWaiting, nativeVisible, poppedOutSection,
+  } = shell;
+  const { collapsed: sidebarCollapsed, setSidebarCollapsed } = useSidebarPrefs(useShallow((state) => ({
+    collapsed: state.collapsed,
+    setSidebarCollapsed: state.setSidebarCollapsed,
+  })));
+  const pointAskConfig = usePointAskPref((state) => state.config);
+  const sidebarVisible = isSidebarVisible(sidebarCollapsed, sidebarPeekOpen);
   const sidebarPane = useResizablePane("app-sidebar", { defaultSize: 228, min: 180, max: 360 });
   const [palette, setPalette] = useState(false);
+  const sidebarRef = useRef<HTMLElement>(null);
+  const mainRef = useRef<HTMLElement>(null);
 
   const [focus, setFocus] = useState(0);
   const [clock, setClock] = useState(() => new Date());
@@ -591,7 +730,19 @@ export function AppShell() {
     };
   }, []);
   useThemeEffect();
+  useSidebarPrefsEffect();
   useAutocorrectPreference();
+  useEffect(() => subscribePointAskStorage(), []);
+  useEffect(() => {
+    if (!sidebarCollapsed && sidebarPeekOpen) {
+      useHelmStore.setState({ sidebarPeekOpen: false });
+    }
+  }, [sidebarCollapsed, sidebarPeekOpen]);
+  useEffect(() => {
+    if (sidebarFocused) {
+      focusActiveSidebarNavButton(sidebarRef.current);
+    }
+  }, [sidebarFocused]);
   useEffect(() => {
     const timer = window.setInterval(() => setClock(new Date()), 30_000);
     return () => window.clearInterval(timer);
@@ -624,8 +775,15 @@ export function AppShell() {
       release();
     };
     // A pointer over the shell with the modifier up re-syncs a held state whose keyup went missing.
+    // Pointer down inside `<main>` exits sidebar peek & keyboard focus without stealing focus from the clicked target.
     const pointer = (event: PointerEvent) => {
-      if (event.type === "pointerdown") navDoubleTap.cancel();
+      if (event.type === "pointerdown") {
+        navDoubleTap.cancel();
+        if (event.target instanceof Node && mainRef.current?.contains(event.target)) {
+          const st = useHelmStore.getState();
+          if (st.sidebarFocused || st.sidebarPeekOpen) st.closeSidebarFocus({ restoreScope: true, refocusTab: false });
+        }
+      }
       if (useHelmStore.getState().navModHeld && !(macKeys ? event.metaKey : event.ctrlKey)) release();
     };
     window.addEventListener("keyup", keyup);
@@ -656,12 +814,25 @@ export function AppShell() {
         event.preventDefault();
         return;
       }
-      if (event.key === "Escape" && !event.metaKey && !event.ctrlKey && !event.altKey) {
+      if (event.key === "Escape" && !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) {
         const st = useHelmStore.getState();
+        if (modalOpen() || st.overlayModalCount > 0 || document.querySelector("[data-sidebar-menu]")) return;
         if (st.browserFindOpen) {
           event.preventDefault();
           st.setBrowserFindOpen(false);
+          return;
         }
+        if (st.sidebarFocused || st.sidebarPeekOpen) {
+          event.preventDefault();
+          st.closeSidebarFocus();
+          if (document.activeElement instanceof HTMLElement && document.activeElement.closest("[data-app-sidebar]")) {
+            document.activeElement.blur();
+          }
+        }
+        return;
+      }
+      if (handleSidebarNavigationKey(event, useHelmStore.getState(), sidebarRef.current)) {
+        event.preventDefault();
         return;
       }
       if (event.ctrlKey && !event.metaKey && !event.altKey && event.key === "Tab") {
@@ -690,9 +861,19 @@ export function AppShell() {
         if (!event.repeat && handleCopyUrlShortcut(useHelmStore.getState())) event.preventDefault();
         return;
       }
+      if (key === "\\" && !event.shiftKey) {
+        if (useHelmStore.getState().mode !== "live" || modalOpen()) return;
+        event.preventDefault();
+        toggleSidebarFromShell();
+        return;
+      }
       if (key === "p" && !event.shiftKey) {
         event.preventDefault();
-        if (useHelmStore.getState().mode === "live") setPalette((value) => !value);
+        const st = useHelmStore.getState();
+        if (st.mode === "live") {
+          if (st.sidebarFocused || st.sidebarPeekOpen) st.closeSidebarFocus({ restoreScope: false, refocusTab: false });
+          setPalette((value) => !value);
+        }
         return;
       }
       if (key === "j" && !event.shiftKey && !getDesktopBridge()?.pointAsk) {
@@ -811,7 +992,7 @@ export function AppShell() {
   const newTask = useCallback(() => { navigate("board"); setFocus((value) => value + 1); }, [navigate]);
 
   const dialog = notices.length > 0 ? [...document.querySelectorAll("dialog[open]")].at(-1) : undefined;
-  const placement = toastPlacement({ native: nativeVisible, dialogOpen: !!dialog });
+  const placement = toastPlacement({ native: nativeVisible, dialogOpen: !!dialog, sidebarVisible });
   const toast = notices.length > 0 && createPortal(
     <Toast text={notices[0]!} placement={mode === "live" ? placement : "center"} onDismiss={dismissNotice} />,
     dialog ?? document.body,
@@ -823,75 +1004,123 @@ export function AppShell() {
     {toast}
   </>;
 
+  const liveOnline = streamOnline && !notLoaded.length;
+  const liveStatusText = liveOnline ? "Live" : "Syncing";
+  const liveTooltip = `${podName} · ${notLoaded.length ? `Not loaded yet: ${partNames(notLoaded)}` : streamOnline ? `Live · ${origin}` : `Event stream reconnecting · ${origin}`}\nOpen Settings → Pods & Mesh`;
+  const askShortcut = askHelmShortcutLabel(pointAskConfig, macKeys);
+  const peekOpen = sidebarCollapsed && sidebarPeekOpen;
+  const leftChromePad = sidebarVisible ? "0px" : (platform === "mac" ? "156px" : "84px");
+  const compactTopBar = section === "agents" || (section === "browser" && hasRegularBrowserTabs) || (section === "app" && activeAppTabCount > 1);
+  const collapsedClusterHeight = compactTopBar ? 40 : 52;
+  const openPalette = () => {
+    if (sidebarFocused || sidebarPeekOpen) closeSidebarFocus({ restoreScope: false, refocusTab: false });
+    setPalette(true);
+  };
+  const triggerAskHelm = () => {
+    if (sidebarFocused || sidebarPeekOpen) closeSidebarFocus({ restoreScope: false, refocusTab: false });
+    if (getDesktopBridge()?.pointAsk) {
+      void startPointAsk().catch((e) => useHelmStore.getState().notify(errorText(e)));
+    } else {
+      navigate("agents");
+    }
+  };
+
   return <div className="flex h-full bg-canvas" style={{ ["--wc-pad" as string]: platform === "desktop" ? "100px" : "0px" }}>
-    <aside data-app-sidebar style={{ width: sidebarPane.size }} className="flex min-h-0 shrink-0 flex-col border-r border-line bg-rail">
-      <div data-drag-region className={cx("flex h-[52px] shrink-0 items-center gap-2.5 pr-3", platform === "mac" ? "pl-[80px]" : "pl-2.5")}>
-        <NavHistoryButtons />
-        <button type="button" onClick={() => openSettings("pods")} title={`${notLoaded.length ? `Not loaded yet: ${partNames(notLoaded)}` : streamOnline ? `Live · ${origin}` : "Event stream reconnecting"}\nOpen Settings → Pods & Mesh`}
-          className="ml-auto flex h-6 items-center gap-1.5 rounded-md px-1.5 text-2xs text-fg-3 hover:bg-hover hover:text-fg-2">
-          <Dot tone={streamOnline && !notLoaded.length ? "ok" : "warn"} />{streamOnline && !notLoaded.length ? "Live" : "Syncing"}
-        </button>
-      </div>
-      <div className="px-2.5 pt-1 pb-3">
-        <button type="button" onClick={() => setPalette(true)}
-          className="flex h-8 w-full items-center gap-2.5 rounded-lg border border-line bg-field px-2 text-sm text-fg-3 transition-colors hover:border-line-2 hover:text-fg-2">
-          <Search size={15} className="shrink-0" /><span className="flex-1 text-left">Search</span><Kbd>{mod}</Kbd><Kbd>P</Kbd>
-        </button>
-      </div>
-      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto pb-3" data-agents-waiting={agentsWaiting || undefined}>
-        <NavScopeFrame>
-          <PrimaryNav boardWaiting={boardWaiting} />
-          <AgentsNav />
-        </NavScopeFrame>
-      </div>
-      <UpdatePill />
-      <SyncProgressPill />
-      <div className="flex flex-col gap-px border-t border-line p-2.5">
-        <button type="button" onClick={() => getDesktopBridge()?.pointAsk ? void startPointAsk().catch(e => useHelmStore.getState().notify(errorText(e))) : navigate("agents")}
-          data-ask-agent-sidebar className="group flex h-[30px] w-full items-center gap-2.5 rounded-md px-2 text-[13px] font-medium text-fg-2 transition-colors duration-100 hover:bg-hover hover:text-fg">
-          <Sparkles size={15} strokeWidth={1.75} className="shrink-0 text-fg-3 group-hover:text-fg-2" /><span className="flex-1 text-left">Ask Helm</span>
-        </button>
-        <button type="button" onClick={() => openSettings("quiet")}
-          className="group flex h-[30px] w-full items-center gap-2.5 rounded-md px-2 text-[13px] font-medium text-fg-2 transition-colors duration-100 hover:bg-hover hover:text-fg">
-          <MoonStar size={15} strokeWidth={1.75} className="shrink-0 text-fg-3 group-hover:text-fg-2" /><span className="flex-1 text-left">Quiet Time</span>
-          <span className={cx("pill", quietActive ? "pill-info" : "")}>{quietActive ? "On" : quiet.enabled ? `${String(quiet.startHour).padStart(2, "0")}–${String(quiet.endHour).padStart(2, "0")}` : "Off"}</span>
-        </button>
-        <NavItem icon={Video} label="Clips" active={section === "clips"} shortcut={`⇧${mod}2`} sectionId="clips" popoutKey={popoutKeyForSection("clips")} onClick={() => navigate("clips")} />
-        <NavItem icon={Brain} label="Memory" active={section === "memory"} sectionId="memory" popoutKey={popoutKeyForSection("memory")} onClick={() => navigate("memory")} />
-        <NavItem icon={Settings2} label="Settings" active={section === "settings"} shortcut={`${mod},`} sectionId="settings" popoutKey={popoutKeyForSection("settings")} onClick={() => openSettings()} />
-        <div className="flex items-center gap-1">
-          <button type="button" onClick={() => openSettings("general")} title={`${podName} · ${origin}\nOpen Settings → General`}
-            aria-label={`Connected to ${podName}. Open pod connection settings.`}
-            className="flex min-w-0 flex-1 items-center gap-2.5 rounded-md px-2 py-1.5 text-left hover:bg-hover">
-            <span className="grid size-[26px] shrink-0 place-items-center rounded-md border border-line bg-surface"><Dot tone={streamOnline ? "ok" : "warn"} /></span>
-            <span className="min-w-0 flex-1"><span className="block truncate text-[13px] font-medium text-fg">{podName}</span>
-              <span className="block truncate font-mono text-2xs text-fg-3">{origin.replace(/^https?:\/\//, "")}</span></span>
+    {sidebarVisible && <>
+      <aside ref={sidebarRef} data-app-sidebar data-sidebar-peek={peekOpen || undefined} data-sidebar-focused={sidebarFocused || undefined}
+        style={{ width: sidebarPane.size }}
+        className={cx("flex min-h-0 shrink-0 flex-col border-r border-line bg-rail",
+          !nativeVisible && "transition-[width] duration-150",
+          sidebarFocused && "ring-1 ring-inset ring-[color-mix(in_srgb,var(--c-fg)_18%,transparent)]")}>
+        <div data-drag-region data-sidebar-header className={cx("flex h-[52px] shrink-0 items-center gap-1.5 pr-2.5", platform === "mac" ? "pl-[80px]" : "pl-2.5")}>
+          <NavHistoryButtons />
+          <button type="button" onClick={() => openSettings("pods")} title={liveTooltip}
+            className="no-drag ml-auto flex h-6 items-center gap-1.5 rounded-md px-1.5 text-2xs text-fg-3 hover:bg-hover hover:text-fg-2">
+            <Dot tone={liveOnline ? "ok" : "warn"} />{liveStatusText}
           </button>
-          <button type="button" aria-label="Toggle theme" title="Toggle theme"
-            onClick={() => setTheme(resolveTheme(theme) === "dark" ? "light" : "dark")}
-            className="icon-btn">{resolveTheme(theme) === "dark" ? <Sun size={14} /> : <Moon size={14} />}</button>
+          {peekOpen
+            ? <button type="button" data-sidebar-toggle="pin" className="no-drag icon-btn size-6 shrink-0 text-fg-3 hover:text-fg"
+              title={`Pin sidebar open (${mod}\\)`} aria-label="Pin sidebar open" onClick={pinSidebarOpen}>
+              <Pin size={13} />
+            </button>
+            : <button type="button" data-sidebar-toggle="collapse" className="no-drag icon-btn size-6 shrink-0 text-fg-3 hover:text-fg"
+              title={`Collapse sidebar (${mod}\\)`} aria-label="Collapse sidebar" onClick={() => toggleSidebarFromShell()}>
+              <PanelLeftClose size={14} />
+            </button>}
         </div>
-      </div>
-    </aside>
-    <ResizeHandle
-      orientation="vertical"
-      edge="end"
-      size={sidebarPane.size}
-      min={180}
-      max={360}
-      defaultSize={228}
-      onResize={sidebarPane.setSize}
-      onReset={sidebarPane.reset}
-      onDraggingChange={sidebarPane.setDragging}
-      label="Resize sidebar"
-    />
-    <main className="relative flex min-h-0 min-w-0 flex-1 flex-col" key={session}>
+        <div className="px-2.5 pt-1 pb-3">
+          <button type="button" onClick={openPalette}
+            className="flex h-8 w-full items-center gap-2.5 rounded-lg border border-line bg-field px-2 text-sm text-fg-3 transition-colors hover:border-line-2 hover:text-fg-2">
+            <Search size={15} className="shrink-0" /><span className="flex-1 text-left">Search</span><Kbd>{mod}</Kbd><Kbd>P</Kbd>
+          </button>
+        </div>
+        <div className="flex min-h-0 flex-1 flex-col overflow-y-auto pb-3" data-sidebar-nav-region data-agents-waiting={agentsWaiting || undefined}>
+          <NavScopeFrame>
+            <PrimaryNav boardWaiting={boardWaiting} />
+            <AgentsNav />
+          </NavScopeFrame>
+        </div>
+        <UpdatePill />
+        <SyncProgressPill />
+        <div className="flex flex-col gap-px border-t border-line p-2.5" data-sidebar-nav-region>
+          <button type="button" onClick={triggerAskHelm}
+            title={askShortcut ? `Ask Helm  ${askShortcut}` : "Ask Helm"}
+            data-ask-agent-sidebar className="group flex h-[30px] w-full items-center gap-2.5 rounded-md px-2 text-[13px] font-medium text-fg-2 transition-colors duration-100 hover:bg-hover hover:text-fg">
+            <Sparkles size={15} strokeWidth={1.75} className="shrink-0 text-fg-3 group-hover:text-fg-2" /><span className="flex-1 text-left">Ask Helm</span>
+            {askShortcut && (navModHeld
+              ? <span aria-hidden data-ask-helm-badge={askShortcut}
+                className="inline-flex h-4 shrink-0 items-center rounded-[4px] border border-line-2 bg-raised px-1 font-mono text-2xs leading-none tabular-nums text-fg shadow-[0_1px_0_rgb(0_0_0/0.12)] animate-fade-in">
+                {askShortcut}
+              </span>
+              : <span aria-hidden data-ask-helm-hint={askShortcut} className="inline-flex shrink-0 items-center opacity-60 transition-opacity group-hover:opacity-100">
+                <Kbd>{askShortcut}</Kbd>
+              </span>)}
+          </button>
+          <button type="button" onClick={() => openSettings("quiet")}
+            className="group flex h-[30px] w-full items-center gap-2.5 rounded-md px-2 text-[13px] font-medium text-fg-2 transition-colors duration-100 hover:bg-hover hover:text-fg">
+            <MoonStar size={15} strokeWidth={1.75} className="shrink-0 text-fg-3 group-hover:text-fg-2" /><span className="flex-1 text-left">Quiet Time</span>
+            <span className={cx("pill", quietActive ? "pill-info" : "")}>{quietActive ? "On" : quiet.enabled ? `${String(quiet.startHour).padStart(2, "0")}–${String(quiet.endHour).padStart(2, "0")}` : "Off"}</span>
+          </button>
+          <NavItem icon={Video} label="Clips" active={section === "clips"} shortcut={`⇧${mod}2`} sectionId="clips" popoutKey={popoutKeyForSection("clips")} onClick={() => navigate("clips")} />
+          <NavItem icon={Settings2} label="Settings" active={section === "settings"} shortcut={`${mod},`} sectionId="settings" popoutKey={popoutKeyForSection("settings")} onClick={() => openSettings()} />
+        </div>
+      </aside>
+      <ResizeHandle
+        orientation="vertical"
+        edge="end"
+        size={sidebarPane.size}
+        min={180}
+        max={360}
+        defaultSize={228}
+        onResize={sidebarPane.setSize}
+        onReset={sidebarPane.reset}
+        onDraggingChange={sidebarPane.setDragging}
+        label="Resize sidebar"
+      />
+    </>}
+    {!sidebarVisible && <div data-sidebar-collapsed-controls style={{ height: collapsedClusterHeight }}
+      className={cx("fixed top-0 left-0 z-30 flex items-center gap-0.5", platform === "mac" ? "pl-[80px]" : "pl-2")}>
+      <button type="button" data-sidebar-toggle="expand" className="no-drag icon-btn size-6 text-fg-3 hover:text-fg"
+        title={`Expand sidebar (${mod}\\)`} aria-label="Expand sidebar" onClick={() => setSidebarCollapsed(false)}>
+        <PanelLeftOpen size={14} />
+      </button>
+      <button type="button" data-collapsed-search className="no-drag icon-btn size-6 text-fg-3 hover:text-fg"
+        title={`Search (${mod}P)`} aria-label="Search" onClick={openPalette}>
+        <Search size={14} />
+      </button>
+      <button type="button" data-collapsed-status className="no-drag flex size-6 items-center justify-center rounded-md hover:bg-hover"
+        title={liveTooltip} aria-label={`${podName} · ${liveStatusText}. Open Settings → Pods & Mesh`} onClick={() => openSettings("pods")}>
+        <Dot tone={liveOnline ? "ok" : "warn"} />
+      </button>
+    </div>}
+    <main ref={mainRef} className="relative flex min-h-0 min-w-0 flex-1 flex-col"
+      style={{ ["--left-chrome-pad" as string]: leftChromePad }} key={session}>
       <Suspense fallback={<div className="grid flex-1 place-items-center"><Spinner /></div>}>
         {poppedOutSection ? <PoppedOutPlaceholder target={{ kind: "section", section: poppedOutSection, key: `section:${poppedOutSection}` }} />
           : section === "board" ? <BoardView addFocus={focus} /> : section === "browser" || section === "app" ? <BrowserView />
           : section === "agents" ? <AgentsView />
           : section === "apps" ? <AppsView />
-          : section === "clips" ? <ClipsView /> : section === "memory" ? <MemoryView /> : <SettingsView />}
+          : section === "clips" ? <ClipsView /> : <SettingsView />}
       </Suspense>
     </main>
     <WindowControls />

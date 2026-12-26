@@ -112,7 +112,7 @@ function useHeaderPopoutKey(): PopoutKey | undefined {
 export function ViewHeader({ title, icon: Icon, children, meta }: { title: string; icon?: LucideIcon; children?: ReactNode; meta?: ReactNode }) {
   const popoutKey = useHeaderPopoutKey();
   const popOutTarget = useHelmStore((state) => state.popOutTarget);
-  return <header data-drag-region className="flex h-[52px] shrink-0 items-center gap-3 border-b border-line pr-[calc(1.25rem+var(--wc-pad,0px))] pl-5">
+  return <header data-drag-region className="flex h-[52px] shrink-0 items-center gap-3 border-b border-line pr-[calc(1.25rem+var(--wc-pad,0px))] pl-[calc(1.25rem+var(--left-chrome-pad,0px))]">
     <div data-drag-region className="flex min-w-0 items-center gap-2">
       {Icon && <Icon size={15} strokeWidth={1.8} className="text-fg-3" />}
       <h1 data-drag-region className="truncate text-base font-semibold tracking-[-0.01em] text-fg">{title}</h1>

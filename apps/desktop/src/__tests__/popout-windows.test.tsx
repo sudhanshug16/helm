@@ -511,7 +511,7 @@ describe("store in a pop-out window", () => {
     useHelmStore.getState().bindNativeBrowser(native.api);
     expect(native.calls).toContain("setWebApps");
     native.handlers.section!({ section: "memory" });
-    expect(useHelmStore.getState().section).toBe("memory");
+    expect(useHelmStore.getState()).toMatchObject({ section: "settings", settingsTab: "memory" });
     native.handlers.section!({ section: "settings" });
     expect(useHelmStore.getState().section).toBe("settings");
     native.handlers.section!({ section: "browser", tabId: 9 });

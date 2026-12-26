@@ -78,7 +78,7 @@ export function ChatTabBar({
     <div
       data-drag-region
       data-chat-tab-bar
-      className="relative flex h-[40px] shrink-0 items-center gap-1 border-b border-line bg-rail pl-2 pr-[calc(0.5rem+var(--wc-pad,0px))]"
+      className="relative flex h-[40px] shrink-0 items-center gap-1 border-b border-line bg-rail pl-[calc(0.5rem+var(--left-chrome-pad,0px))] pr-[calc(0.5rem+var(--wc-pad,0px))]"
     >
       <div className="relative shrink-0">
         <button

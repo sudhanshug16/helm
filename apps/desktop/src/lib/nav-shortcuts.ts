@@ -114,6 +114,7 @@ const RESERVED_EDITING_SHORTCUTS: ReadonlyArray<{ accel: string; reason: string 
 /** Built-in Helm shortcuts that a custom shortcut can override, with a heads-up note in the recorder. */
 const BUILTIN_HELM_SHORTCUTS: ReadonlyArray<{ accel: string; label: string }> = [
   { accel: "CommandOrControl+P", label: "Command Palette" },
+  { accel: "CommandOrControl+\\", label: "Toggle sidebar" },
   { accel: "CommandOrControl+T", label: "New tab / chat" },
   { accel: "CommandOrControl+W", label: "Close tab / chat" },
   { accel: "CommandOrControl+,", label: "Settings" },
@@ -251,7 +252,7 @@ export interface NavShortcutActivationState {
   openWebApp(appId: string, tabId?: number): void;
   openBrowser(tabId?: number): void;
   openChat(): void;
-  openSettings(): void;
+  openSettings(tab?: "memory"): void;
   navigate(section: "board" | "apps" | "agents" | "clips" | "memory"): void;
   setActiveProject(projectId: ProjectId | null): void;
 }
@@ -286,6 +287,10 @@ export function activateNavShortcutTarget(target: NavShortcutTargetKey, state: N
     );
     if (hasActiveThread) state.navigate("agents");
     else state.openChat();
+    return true;
+  }
+  if (section === "memory") {
+    state.openSettings("memory");
     return true;
   }
   if (section === "settings") {

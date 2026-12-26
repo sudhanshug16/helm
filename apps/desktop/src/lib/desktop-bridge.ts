@@ -187,6 +187,8 @@ export interface DesktopBrowserApi {
   setBounds(bounds: DesktopTabBounds): void;
   /** Give the on-screen tab keyboard focus (e.g. re-clicking the active Web App). No-op for hidden tabs; never re-routes. */
   focusTab?(tabId: number): void;
+  /** Give the calling shell window's renderer keyboard focus (e.g. ⌘⌘ focusing the sidebar from a native tab). */
+  focusShell?(): void;
   openDevTools(tabId: number): Promise<void>;
   /** Sync the user's configured Web Apps so link clicks and background preloading stay up to date. */
   setWebApps?(apps: readonly WebApp[]): void;
