@@ -23,12 +23,22 @@ import { mattersForProject } from "./ProjectContextPanel";
 import { WebAppIcon } from "./WebAppIcon";
 import { cx, Spinner } from "./ui";
 
-const row = "group flex h-[30px] w-full items-center gap-2.5 rounded-md px-2 text-left text-[13px] font-medium transition-colors duration-100";
+const row = "no-drag group relative flex h-[30px] w-full items-center gap-2.5 overflow-hidden rounded-md pl-[var(--sidebar-row-pl,10px)] pr-2 text-left text-[13px] font-medium whitespace-nowrap transition-[padding-left,background-color,color] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none";
+const collapsedScopeBadgeClass = "pointer-events-none absolute right-0.5 bottom-0.5 z-10 h-[14px] px-1 text-[9px]";
+const collapsedCountPillClass = "tnum pointer-events-none absolute -top-1.5 -right-2 flex h-[14px] min-w-[14px] items-center justify-center rounded-full bg-info px-1 text-[9px] leading-none font-semibold text-canvas ring-2 ring-rail";
+const collapsedDotClass = "pointer-events-none absolute -top-0.5 -right-1 size-2 rounded-full ring-2 ring-rail";
 
-function SectionHeader({ title, addLabel, onAdd }: { title: string; addLabel: string; onAdd: () => void }) {
-  return <div className="group/header flex h-6 items-center px-2">
-    <h2 className="section-title flex-1">{title}</h2>
-    <button type="button" className="icon-btn -mr-0.5 size-5 opacity-60 group-hover/header:opacity-100 focus-visible:opacity-100" title={addLabel} aria-label={addLabel} onClick={onAdd}><Plus size={12} /></button>
+function SectionHeader({ title, addLabel, onAdd, collapsed = false, divider = false }: {
+  title: string; addLabel: string; onAdd: () => void; collapsed?: boolean; divider?: boolean;
+}) {
+  return <div className="group/header relative flex h-6 shrink-0 items-center px-2">
+    <h2 className={cx("section-title flex-1 truncate transition-opacity duration-150", collapsed && "pointer-events-none opacity-0")}>{title}</h2>
+    <button type="button" tabIndex={collapsed ? -1 : undefined}
+      className={cx("icon-btn -mr-0.5 size-5 transition-opacity duration-150",
+        collapsed ? "pointer-events-none opacity-0" : "opacity-60 group-hover/header:opacity-100 focus-visible:opacity-100")}
+      title={addLabel} aria-label={addLabel} onClick={onAdd}><Plus size={12} /></button>
+    {collapsed && divider && <span aria-hidden data-rail-projects-divider
+      className="pointer-events-none absolute inset-x-0 top-1/2 mx-auto w-6 -translate-y-1/2 border-t border-line" />}
   </div>;
 }
 
@@ -212,12 +222,16 @@ const stepUpHint = `${modKey}1–9 switches tabs here · ${stepUpLabel(modKey)} 
  * `data-nav-scope` is the effective scope, and right after ⌘Esc / Ctrl+Esc lifts the lock off a
  * multi-tab item the whole area gets a crisp, quiet focus ring (no layout shift: the ring is a box-shadow).
  */
-export function NavScopeFrame({ children }: { children: ReactNode }) {
-  const display = useHelmStore((state) => navScopeDisplay(state));
+export function NavScopeFrame({ children, collapsed = false }: { children: ReactNode; collapsed?: boolean }) {
+  const { display, sidebarFocused } = useHelmStore(useShallow((state) => ({
+    display: navScopeDisplay(state),
+    sidebarFocused: state.sidebarFocused,
+  })));
+  const showSteppedUpRing = display === "stepped-up" && !sidebarFocused && !collapsed;
   return <div data-nav-scope={display === "item" ? "item" : "global"} data-nav-stepped-up={display === "stepped-up" || undefined}
     title={display === "stepped-up" ? `${modKey}1–9 now targets these sidebar items` : undefined}
     className={cx("mx-1 flex flex-col rounded-xl pb-1 transition-shadow duration-150",
-      display === "stepped-up" && "bg-hover/30 ring-1 ring-inset ring-[color-mix(in_srgb,var(--c-fg)_16%,transparent)]")}>
+      showSteppedUpRing && "bg-hover/30 ring-1 ring-inset ring-[color-mix(in_srgb,var(--c-fg)_16%,transparent)]")}>
     {children}
   </div>;
 }
@@ -233,7 +247,7 @@ const SECTION_META = {
  * Defaults to Web Apps first at the top, followed by Browser, Board, Apps — drag any row to customize
  * your order, and ⌘1…⌘9 automatically follows your exact order top-to-bottom.
  */
-export function PrimaryNav({ boardWaiting }: { boardWaiting: boolean }) {
+export function PrimaryNav({ boardWaiting, collapsed = false }: { boardWaiting: boolean; collapsed?: boolean }) {
   const {
     section, webApps, browserTabs, browserTabCount, activeAppId, activeAppTabs, appUnread, appBadges, poppedOutApps, sidebarOrder, hasNative,
     activeBrowserId, browserTabMeta, browserTabLastUsed, scopeDisplay, modHeld, navShortcuts,
@@ -310,7 +324,7 @@ export function PrimaryNav({ boardWaiting }: { boardWaiting: boolean }) {
   };
 
   return <nav aria-label="Workspace" data-nav-scope={itemLocked ? "item" : "global"} className="relative flex flex-col gap-px px-1.5">
-    <SectionHeader title="Workspace" addLabel="Add site" onAdd={() => openWebAppModal({})} />
+    <SectionHeader title="Workspace" addLabel="Add site" onAdd={() => openWebAppModal({})} collapsed={collapsed} />
     {items.map((entry, index) => {
       const targetKey: NavShortcutTargetKey = entry.kind === "app" ? navShortcutKeyForApp(entry.app.id) : navShortcutKeyForSection(entry.sectionId);
       const customShortcut = formatNavShortcut(navShortcuts[targetKey], isMacPlatform());
@@ -318,7 +332,7 @@ export function PrimaryNav({ boardWaiting }: { boardWaiting: boolean }) {
       const shortcut = customShortcut ? `  ${customShortcut}` : posShortcut ? `  ${posShortcut}` : "";
       const isOver = dragOverKey === entry.key && draggingKey && draggingKey !== entry.key;
 
-      const dragProps = {
+      const dragProps = collapsed ? {} : {
         draggable: true,
         onDragStart: (event: DragEvent<HTMLDivElement>) => { setDraggingKey(entry.key); event.dataTransfer.effectAllowed = "move"; event.dataTransfer.setData("text/plain", entry.key); },
         onDragOver: (event: DragEvent<HTMLDivElement>) => { event.preventDefault(); event.dataTransfer.dropEffect = "move"; if (dragOverKey !== entry.key) setDragOverKey(entry.key); },
@@ -326,35 +340,43 @@ export function PrimaryNav({ boardWaiting }: { boardWaiting: boolean }) {
         onDrop: (event: DragEvent<HTMLDivElement>) => { event.preventDefault(); onDropOn(entry.key); },
         onDragEnd: () => { setDraggingKey(undefined); setDragOverKey(undefined); },
       };
-      const badge = globalBadges ? <ScopeBadge index={index} /> : undefined;
+      const badge = globalBadges ? <ScopeBadge index={index} className={collapsed ? collapsedScopeBadgeClass : undefined} /> : undefined;
 
       if (entry.kind === "section" && entry.sectionId === "browser") {
         const meta = SECTION_META.browser;
         const locked = itemLocked && section === "browser";
         // With tabs open the active *tab* row carries the highlight (Arc-style); the start page highlights the header.
-        const headerActive = section === "browser" && activeBrowserId === undefined;
+        const headerActive = section === "browser" && (collapsed || activeBrowserId === undefined);
         const browserKey = popoutKeyForSection("browser");
         return <div key={entry.key} data-sidebar-key={entry.key} data-scope-locked={locked || undefined} {...dragProps}
-          className={cx("flex flex-col rounded-md", isOver ? "ring-1 ring-info" : locked && scopeGroupRing, draggingKey === entry.key && "opacity-50")}>
+          className={cx("flex flex-col rounded-md", isOver ? "ring-1 ring-info" : !collapsed && locked && scopeGroupRing, draggingKey === entry.key && "opacity-50")}>
           <div
             onContextMenu={(event) => { event.preventDefault(); setMenu({ kind: "section", sectionId: "browser", anchor: anchorOf(event.currentTarget) }); }}
             className={cx("group relative flex items-center rounded-md", headerActive ? "bg-active" : "hover:bg-hover")}>
-            <button type="button" aria-current={headerActive ? "page" : undefined}
+            <button type="button" data-no-drag data-rail-item={entry.key} aria-current={headerActive ? "page" : undefined}
               onClick={(event) => { event.currentTarget.blur(); openBrowser(); }}
               title={`${meta.label}${shortcut}${locked ? `\n${stepUpHint}` : ""}\nRight-click for options · Drag to reorder`}
-              className={cx(row, !modHeld && (hasNative ? "group-hover:pr-12" : "group-hover:pr-7"), section === "browser" ? "text-fg" : "text-fg-2 group-hover:text-fg")}>
-              <Globe size={15} strokeWidth={section === "browser" ? 2 : 1.75} className={cx("shrink-0", section === "browser" ? "text-fg" : "text-fg-3 group-hover:text-fg-2")} />
-              <span className="min-w-0 flex-1 truncate text-left">{meta.label}</span>
-              <PoppedOutMark popoutKey={browserKey} />
-              {badge ?? <BrowserTabCount count={browserTabCount} />}
+              className={cx(row, !collapsed && !modHeld && (hasNative ? "group-hover:pr-12" : "group-hover:pr-7"), section === "browser" ? "text-fg" : "text-fg-2 group-hover:text-fg")}>
+              <span className="relative inline-flex size-4 shrink-0 items-center justify-center">
+                <Globe size={15} strokeWidth={section === "browser" ? 2 : 1.75} className={cx("shrink-0", section === "browser" ? "text-fg" : "text-fg-3 group-hover:text-fg-2")} />
+                {collapsed && browserTabCount > 0 && (
+                  <span data-browser-tab-count aria-label={`${browserTabCount} open browser ${browserTabCount === 1 ? "tab" : "tabs"}`}
+                    className="tnum pointer-events-none absolute -top-1.5 -right-2 flex h-[13px] min-w-[13px] items-center justify-center rounded-full border border-line-2 bg-raised px-0.5 font-mono text-[8.5px] leading-none text-fg-2">
+                    {browserTabCount}
+                  </span>
+                )}
+              </span>
+              <span className={cx("min-w-0 flex-1 truncate text-left transition-opacity duration-150", collapsed && "pointer-events-none opacity-0")}>{meta.label}</span>
+              {!collapsed && <PoppedOutMark popoutKey={browserKey} />}
+              {collapsed ? badge : (badge ?? <BrowserTabCount count={browserTabCount} />)}
             </button>
-            <div className="absolute right-1.5 flex items-center gap-0.5">
+            {!collapsed && <div className="absolute right-1.5 flex items-center gap-0.5">
               <SidebarPopoutButton popoutKey={browserKey} label={meta.label} />
               <button type="button" className={cx("icon-btn size-5", hoverAction(modHeld, "group"))}
                 title={`New browser tab  ${modKey}T`} aria-label="New browser tab" onClick={newBrowserTab}>
                 <Plus size={11} />
               </button>
-            </div>
+            </div>}
           </div>
           {menu?.kind === "section" && menu.sectionId === "browser" && <SidebarMenu ref={menuRef} anchor={menu.anchor} label="Browser options">
             <button type="button" role="menuitem" className={menuItem} onClick={() => { setMenu(undefined); newBrowserTab(); }}>
@@ -364,11 +386,12 @@ export function PrimaryNav({ boardWaiting }: { boardWaiting: boolean }) {
             <PopoutMenuItem popoutKey={browserKey} onPicked={closeMenu} />
           </SidebarMenu>}
           {sidebarBrowser.items.length > 0 && <div role="group" aria-label="Browser tabs" data-browser-tabs
-            className="mt-0.5 mb-1 ml-[15px] flex flex-col gap-px border-l border-line pl-2">
+            className={cx("mt-0.5 mb-1 flex flex-col gap-px transition-[margin,padding] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none",
+              collapsed ? "ml-0 border-l-0 pl-0" : "ml-[15px] border-l border-line pl-2")}>
             {sidebarBrowser.items.map((tab) => {
               const canonicalIndex = browserTabsOrdered.findIndex((item) => item.tabId === tab.tabId);
-              return <BrowserTabRow key={tab.tabId} tab={tab} active={tab.tabId === activeBrowserId}
-                badgeIndex={itemBadges && locked && canonicalIndex >= 0 ? canonicalIndex : undefined}
+              return <BrowserTabRow key={tab.tabId} tab={tab} active={tab.tabId === activeBrowserId} collapsed={collapsed}
+                badgeIndex={!collapsed && itemBadges && locked && canonicalIndex >= 0 ? canonicalIndex : undefined}
                 audible={!!browserTabMeta[tab.tabId]?.audible} muted={!!browserTabMeta[tab.tabId]?.muted}
                 sleeping={!!browserTabMeta[tab.tabId]?.sleeping}
                 onSelect={() => selectBrowserTab(tab.tabId)}
@@ -376,10 +399,11 @@ export function PrimaryNav({ boardWaiting }: { boardWaiting: boolean }) {
                 onToggleMute={() => void toggleTabMute(tab.tabId).catch(fail)}
                 onContext={(point, anchor) => browserMenu.open(tab, point, anchor)} />;
             })}
-            {sidebarBrowser.overflow > 0 && <button type="button" data-sidebar-browser-more onClick={() => openBrowser()}
+            {sidebarBrowser.overflow > 0 && <button type="button" data-no-drag data-sidebar-browser-more onClick={() => openBrowser()}
               title="Show all open tabs in Browser tab bar"
-              className="flex h-[22px] w-full items-center rounded-md pl-[26px] text-left text-2xs text-fg-3 transition-colors hover:bg-hover hover:text-fg-2">
-              +{sidebarBrowser.overflow} more in tab bar
+              className={cx("no-drag flex h-[22px] w-full items-center overflow-hidden rounded-md whitespace-nowrap text-2xs text-fg-3 transition-colors hover:bg-hover hover:text-fg-2",
+                collapsed ? "justify-center px-0 tabular-nums" : "pl-[26px] text-left")}>
+              {collapsed ? `+${sidebarBrowser.overflow}` : `+${sidebarBrowser.overflow} more in tab bar`}
             </button>}
           </div>}
         </div>;
@@ -397,18 +421,23 @@ export function PrimaryNav({ boardWaiting }: { boardWaiting: boolean }) {
               event.preventDefault();
               setMenu({ kind: "section", sectionId: entry.sectionId, anchor: anchorOf(event.currentTarget) });
             }}>
-            <button type="button" onClick={() => navigate(entry.sectionId)} aria-current={active ? "page" : undefined}
+            <button type="button" data-no-drag data-rail-item={entry.key} onClick={() => navigate(entry.sectionId)} aria-current={active ? "page" : undefined}
               title={`${meta.label}${shortcut}\nRight-click for options · Drag to reorder`}
-              className={cx(row, hasNative && !modHeld && "group-hover:pr-7", active ? "bg-active text-fg" : "text-fg-2 hover:bg-hover hover:text-fg")}>
-              <Icon size={15} strokeWidth={active ? 2 : 1.75} className={cx("shrink-0", active ? "text-fg" : "text-fg-3 group-hover:text-fg-2")} />
-              <span className="min-w-0 flex-1 truncate text-left">{meta.label}</span>
-              <PoppedOutMark popoutKey={sectionKey} />
-              {entry.sectionId === "board" && boardWaiting && <span className="size-1.5 shrink-0 rounded-full bg-warn" role="img" aria-label="Tasks waiting on approval" title="Tasks waiting on approval" />}
+              className={cx(row, !collapsed && hasNative && !modHeld && "group-hover:pr-7", active ? "bg-active text-fg" : "text-fg-2 hover:bg-hover hover:text-fg")}>
+              <span className="relative inline-flex size-4 shrink-0 items-center justify-center">
+                <Icon size={15} strokeWidth={active ? 2 : 1.75} className={cx("shrink-0", active ? "text-fg" : "text-fg-3 group-hover:text-fg-2")} />
+                {collapsed && entry.sectionId === "board" && boardWaiting && (
+                  <span className={cx(collapsedDotClass, "bg-warn")} role="img" aria-label="Tasks waiting on approval" title="Tasks waiting on approval" />
+                )}
+              </span>
+              <span className={cx("min-w-0 flex-1 truncate text-left transition-opacity duration-150", collapsed && "pointer-events-none opacity-0")}>{meta.label}</span>
+              {!collapsed && <PoppedOutMark popoutKey={sectionKey} />}
+              {!collapsed && entry.sectionId === "board" && boardWaiting && <span className="size-1.5 shrink-0 rounded-full bg-warn" role="img" aria-label="Tasks waiting on approval" title="Tasks waiting on approval" />}
               {badge}
             </button>
-            <div className="absolute right-1.5 flex items-center gap-0.5">
+            {!collapsed && <div className="absolute right-1.5 flex items-center gap-0.5">
               <SidebarPopoutButton popoutKey={sectionKey} label={meta.label} />
-            </div>
+            </div>}
           </div>
           {menu?.kind === "section" && menu.sectionId === entry.sectionId && <SidebarMenu ref={menuRef} anchor={menu.anchor} label={`${meta.label} options`}>
             <ShortcutMenuItem target={navShortcutKeyForSection(entry.sectionId)} label={meta.label} onPicked={closeMenu} />
@@ -422,7 +451,7 @@ export function PrimaryNav({ boardWaiting }: { boardWaiting: boolean }) {
       const mainTab = appTabs[0];
       const subTabs = appTabs.slice(1);
       const activeTabId = activeAppId === app.id ? (activeAppTabs[app.id] ?? mainTab?.tabId) : undefined;
-      const mainActive = app.id === activeAppId && (!mainTab || activeTabId === mainTab.tabId);
+      const mainActive = app.id === activeAppId && (collapsed || !mainTab || activeTabId === mainTab.tabId);
       const away = mainTab ? isAwayFromHome(mainTab.url, app.url) : false;
       const liveBadge = appBadges[app.id];
       const unread = Math.max(liveBadge?.count ?? 0, appUnread[app.id] ?? 0);
@@ -431,7 +460,7 @@ export function PrimaryNav({ boardWaiting }: { boardWaiting: boolean }) {
       const poppedOut = poppedOutApps.includes(app.id);
       const locked = itemLocked && app.id === activeAppId;
       // The keycap takes the unread badge's place (never both).
-      const appKeycap = globalBadges || (itemBadges && locked);
+      const appKeycap = collapsed ? globalBadges : (globalBadges || (itemBadges && locked));
       const inTray = !!app.showInTray;
       const toggleTray = () => void upsertWebApp({
         id: app.id,
@@ -446,25 +475,33 @@ export function PrimaryNav({ boardWaiting }: { boardWaiting: boolean }) {
       }).then(() => notify(inTray ? `${app.name} hidden from status bar` : `${app.name} pinned to status bar`), fail);
 
       return <div key={entry.key} data-app-id={app.id} data-sidebar-key={entry.key} data-scope-locked={locked || undefined} {...dragProps}
-        className={cx("flex flex-col rounded-md", isOver ? "ring-1 ring-info" : locked && scopeGroupRing, draggingKey === entry.key && "opacity-50")}>
+        className={cx("flex flex-col rounded-md", isOver ? "ring-1 ring-info" : !collapsed && locked && scopeGroupRing, draggingKey === entry.key && "opacity-50")}>
         <div
           onContextMenu={(event) => { event.preventDefault(); setMenu({ kind: "app", app, mainTab, anchor: anchorOf(event.currentTarget) }); }}
           className={cx("group relative flex items-center rounded-md", mainActive ? "bg-active" : "hover:bg-hover")}>
-          <button type="button" aria-current={mainActive ? "page" : undefined}
+          <button type="button" data-no-drag data-rail-item={entry.key} aria-current={mainActive ? "page" : undefined}
             onClick={(event) => { event.currentTarget.blur(); openWebApp(app.id, mainTab?.tabId); }}
             title={`${app.name}${shortcut}${poppedOut ? " · Popped out" : ""}\n${mainTab?.url || app.url}${locked ? `\n${stepUpHint}` : ""}\nRight-click for options · Drag to reorder`}
-            className={cx(row, !modHeld && (hasNative ? "group-hover:pr-12" : "group-hover:pr-7"), mainActive ? "text-fg" : "text-fg-2 group-hover:text-fg")}>
-            {mainTab?.loading ? <Spinner size={13} className="shrink-0" /> : <WebAppIcon app={app} favIconUrl={mainTab?.favIconUrl} />}
-            <span className="min-w-0 flex-1 truncate">{app.name}</span>
-            <PoppedOutMark popoutKey={appKey} />
-            {appKeycap ? <ScopeBadge index={locked ? 0 : index} /> : unread > 0
-              ? <span className="tnum shrink-0 rounded-[5px] bg-info-soft px-1 text-2xs font-semibold text-info group-hover:opacity-0" aria-label={`${unread} unread notifications`}>{formatBadgeCount(unread, false)}</span>
-              : hasDot
-                ? <span className="size-1.5 shrink-0 rounded-full bg-info group-hover:opacity-0" role="img" aria-label="Unread activity" title="Unread activity" />
-                : mainTab?.agentActive && <span className="size-1.5 shrink-0 rounded-full bg-info transition-opacity group-hover:opacity-0 group-focus-within:opacity-0" role="img"
-                  aria-label="An agent is using this site" title="An agent is using this site" />}
+            className={cx(row, !collapsed && !modHeld && (hasNative ? "group-hover:pr-12" : "group-hover:pr-7"), mainActive ? "text-fg" : "text-fg-2 group-hover:text-fg")}>
+            <span className="relative inline-flex size-4 shrink-0 items-center justify-center">
+              {mainTab?.loading ? <Spinner size={13} className="shrink-0" /> : <WebAppIcon app={app} favIconUrl={mainTab?.favIconUrl} />}
+              {collapsed && (unread > 0
+                ? <span className={collapsedCountPillClass} aria-label={`${unread} unread notifications`}>{formatBadgeCount(unread, false)}</span>
+                : (hasDot || mainTab?.agentActive) && <span className={cx(collapsedDotClass, "bg-info")}
+                  role="img" aria-label={hasDot ? "Unread activity" : "An agent is using this site"} />)}
+            </span>
+            <span className={cx("min-w-0 flex-1 truncate transition-opacity duration-150", collapsed && "pointer-events-none opacity-0")}>{app.name}</span>
+            {!collapsed && <PoppedOutMark popoutKey={appKey} />}
+            {collapsed
+              ? (appKeycap && <ScopeBadge index={index} className={collapsedScopeBadgeClass} />)
+              : (appKeycap ? <ScopeBadge index={locked ? 0 : index} /> : unread > 0
+                ? <span className="tnum shrink-0 rounded-[5px] bg-info-soft px-1 text-2xs font-semibold text-info group-hover:opacity-0" aria-label={`${unread} unread notifications`}>{formatBadgeCount(unread, false)}</span>
+                : hasDot
+                  ? <span className="size-1.5 shrink-0 rounded-full bg-info group-hover:opacity-0" role="img" aria-label="Unread activity" title="Unread activity" />
+                  : mainTab?.agentActive && <span className="size-1.5 shrink-0 rounded-full bg-info transition-opacity group-hover:opacity-0 group-focus-within:opacity-0" role="img"
+                    aria-label="An agent is using this site" title="An agent is using this site" />)}
           </button>
-          <div className="absolute right-1.5 flex items-center gap-0.5">
+          {!collapsed && <div className="absolute right-1.5 flex items-center gap-0.5">
             <SidebarPopoutButton popoutKey={appKey} label={app.name} />
             <button type="button"
               className={cx("icon-btn size-5", hoverAction(modHeld, "group"))}
@@ -472,7 +509,7 @@ export function PrimaryNav({ boardWaiting }: { boardWaiting: boolean }) {
               onClick={() => void newWebAppTab(app.id).catch(fail)}>
               <Plus size={11} />
             </button>
-          </div>
+          </div>}
         </div>
 
         {menu?.kind === "app" && menu.app.id === app.id && <SidebarMenu ref={menuRef} anchor={menu.anchor} label={`${app.name} options`}>
@@ -507,7 +544,8 @@ export function PrimaryNav({ boardWaiting }: { boardWaiting: boolean }) {
         </SidebarMenu>}
 
         {subTabs.length > 0 && <div role="group" aria-label={`${app.name} tabs`}
-          className="mt-0.5 mb-1 ml-[15px] flex flex-col gap-px border-l border-line pl-2">
+          className={cx("mt-0.5 mb-1 flex flex-col gap-px transition-[margin,padding] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none",
+            collapsed ? "ml-0 border-l-0 pl-0" : "ml-[15px] border-l border-line pl-2")}>
           {subTabs.map((subTab, subIndex) => {
             const subActive = app.id === activeAppId && activeTabId === subTab.tabId;
             const subLabel = subTab.title || urlHost(subTab.url) || app.name;
@@ -517,22 +555,22 @@ export function PrimaryNav({ boardWaiting }: { boardWaiting: boolean }) {
                 onMouseDown={(event) => { if (event.button === 1) event.preventDefault(); }}
                 onAuxClick={(event) => { if (event.button === 1) { event.preventDefault(); void closeBrowserTab(subTab.tabId).catch(fail); } }}
                 className={cx("group/sub relative flex items-center rounded-md", subActive ? "bg-active" : "hover:bg-hover")}>
-                <button type="button" aria-current={subActive ? "page" : undefined}
+                <button type="button" data-no-drag aria-current={subActive ? "page" : undefined}
                   onClick={(event) => { event.currentTarget.blur(); openWebApp(app.id, subTab.tabId); }}
                   title={`${subLabel}\n${subTab.url}`}
-                  className={cx("flex h-[26px] w-full items-center gap-2 rounded-md pl-1.5 text-left text-xs transition-colors",
-                    itemBadges && locked ? "pr-2" : "pr-2 group-hover/sub:pr-6",
+                  className={cx("no-drag flex h-[26px] w-full items-center gap-2 overflow-hidden rounded-md text-left text-xs whitespace-nowrap transition-[padding-left,background-color,color] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none",
+                    collapsed ? "pl-[var(--sidebar-sub-pl,11px)] pr-2" : cx("pl-1.5", itemBadges && locked ? "pr-2" : "pr-2 group-hover/sub:pr-6"),
                     subActive ? "text-fg" : "text-fg-3 group-hover/sub:text-fg-2")}>
-                  <SubTabFavicon tab={subTab} />
-                  <span className="min-w-0 flex-1 truncate">{subLabel}</span>
-                  {itemBadges && locked && <ScopeBadge index={subIndex + 1} />}
+                  <span className="relative inline-flex size-3.5 shrink-0 items-center justify-center"><SubTabFavicon tab={subTab} /></span>
+                  <span className={cx("min-w-0 flex-1 truncate transition-opacity duration-150", collapsed && "pointer-events-none opacity-0")}>{subLabel}</span>
+                  {!collapsed && itemBadges && locked && <ScopeBadge index={subIndex + 1} />}
                 </button>
-                <button type="button"
+                {!collapsed && <button type="button"
                   className={cx("icon-btn absolute right-1 size-5", hoverAction(modHeld, "group/sub"))}
                   title={`Close ${subLabel}`} aria-label={`Close ${subLabel}`}
                   onClick={() => void closeBrowserTab(subTab.tabId).catch(fail)}>
                   <X size={10} />
-                </button>
+                </button>}
               </div>
               {menu?.kind === "tab" && menu.tab.tabId === subTab.tabId && <SidebarMenu ref={menuRef} anchor={menu.anchor} label={`${subLabel} options`}>
                 <button type="button" role="menuitem"
@@ -556,8 +594,11 @@ export function PrimaryNav({ boardWaiting }: { boardWaiting: boolean }) {
         </div>}
       </div>;
     })}
-    {!webApps.length && <button type="button" onClick={() => openWebAppModal({})} className={cx(row, "text-fg-3 hover:bg-hover hover:text-fg-2")}>
-      <Plus size={13} /><span className="truncate">Add site (Slack, Admin, Gmail…)</span></button>}
+    {!webApps.length && <button type="button" data-no-drag onClick={() => openWebAppModal({})} title="Add site (Slack, Admin, Gmail…)"
+      className={cx(row, "text-fg-3 hover:bg-hover hover:text-fg-2")}>
+      <span className="relative inline-flex size-4 shrink-0 items-center justify-center"><Plus size={13} /></span>
+      <span className={cx("truncate transition-opacity duration-150", collapsed && "pointer-events-none opacity-0")}>Add site (Slack, Admin, Gmail…)</span>
+    </button>}
     {browserMenu.menu}
   </nav>;
 }
@@ -567,9 +608,10 @@ export function PrimaryNav({ boardWaiting }: { boardWaiting: boolean }) {
  * as a Web App sub-tab: favicon / spinner, title, pin / agent / audio indicators, hover close, middle-click
  * close, and a right-click menu (native OS menu in Helm Desktop, fixed popover otherwise — zero layout shift).
  */
-export function BrowserTabRow({ tab, active, badgeIndex, audible, muted, sleeping, onSelect, onClose, onToggleMute, onContext }: {
+export function BrowserTabRow({ tab, active, collapsed = false, badgeIndex, audible, muted, sleeping, onSelect, onClose, onToggleMute, onContext }: {
   tab: PodBrowserTab;
   active: boolean;
+  collapsed?: boolean;
   /** ⌘1–9 index while the Browser is the locked scope and ⌘ / Ctrl is held (shows the keycap, hides the hover close). */
   badgeIndex?: number;
   audible?: boolean;
@@ -594,22 +636,25 @@ export function BrowserTabRow({ tab, active, badgeIndex, audible, muted, sleepin
     onMouseDown={(event) => { if (event.button === 1) event.preventDefault(); }}
     onAuxClick={(event) => { if (event.button === 1 && !tab.pinned) { event.preventDefault(); onClose(); } }}
     className={cx("group/sub relative flex items-center rounded-md", active ? "bg-active" : "hover:bg-hover")}>
-    <button type="button" aria-current={active ? "page" : undefined}
+    <button type="button" data-no-drag aria-current={active ? "page" : undefined}
       onClick={(event) => { event.currentTarget.blur(); onSelect(); }}
       title={`${label}\n${tab.url}${sleeping ? "\nSleeping to save memory · Click to reload" : ""}${tab.pinned ? "\nPinned · Right-click to unpin or manage tab" : "\nRight-click for tab options"}`}
-      className={cx("flex h-[26px] w-full items-center gap-2 rounded-md pl-1.5 text-left text-xs transition-colors",
-        badgeIndex !== undefined ? "pr-2" : showAudio ? "pr-11" : "pr-2 group-hover/sub:pr-6", active ? "text-fg" : "text-fg-3 group-hover/sub:text-fg-2")}>
-      <span className={cx("inline-flex shrink-0", sleeping && !active && "opacity-50")}><SubTabFavicon tab={tab} /></span>
-      <span className={cx("min-w-0 flex-1 truncate", sleeping && !active && "opacity-75")}>{label}</span>
-      {tab.pinned && <Pin size={9} className="shrink-0 text-fg-3" aria-label="Pinned" />}
-      {tab.agentActive && <Bot size={10} className="shrink-0 text-info" aria-label="Agent active" />}
-      {badgeIndex !== undefined && <ScopeBadge index={badgeIndex} />}
+      className={cx("no-drag flex h-[26px] w-full items-center gap-2 overflow-hidden rounded-md text-left text-xs whitespace-nowrap transition-[padding-left,background-color,color] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none",
+        collapsed ? "pl-[var(--sidebar-sub-pl,11px)] pr-2" : cx("pl-1.5", badgeIndex !== undefined ? "pr-2" : showAudio ? "pr-11" : "pr-2 group-hover/sub:pr-6"),
+        active ? "text-fg" : "text-fg-3 group-hover/sub:text-fg-2")}>
+      <span className={cx("relative inline-flex size-3.5 shrink-0 items-center justify-center", sleeping && !active && "opacity-50")}>
+        <SubTabFavicon tab={tab} />
+      </span>
+      <span className={cx("min-w-0 flex-1 truncate transition-opacity duration-150", sleeping && !active && "opacity-75", collapsed && "pointer-events-none opacity-0")}>{label}</span>
+      {!collapsed && tab.pinned && <Pin size={9} className="shrink-0 text-fg-3" aria-label="Pinned" />}
+      {!collapsed && tab.agentActive && <Bot size={10} className="shrink-0 text-info" aria-label="Agent active" />}
+      {!collapsed && badgeIndex !== undefined && <ScopeBadge index={badgeIndex} />}
     </button>
-    {showAudio && badgeIndex === undefined && <button type="button" className="icon-btn absolute right-6 size-5 text-fg-3 hover:text-fg"
+    {!collapsed && showAudio && badgeIndex === undefined && <button type="button" className="icon-btn absolute right-6 size-5 text-fg-3 hover:text-fg"
       title={muted ? "Unmute tab" : "Mute tab"} aria-label={muted ? `Unmute ${label}` : `Mute ${label}`} onClick={onToggleMute}>
       {muted ? <VolumeX size={10} className="text-warn" /> : <Volume2 size={10} />}
     </button>}
-    {!tab.pinned && <button type="button"
+    {!collapsed && !tab.pinned && <button type="button"
       className={cx("icon-btn absolute right-1 size-5", hoverAction(badgeIndex !== undefined, "group/sub"))}
       title={`Close ${label}`} aria-label={`Close ${label}`} onClick={onClose}>
       <X size={10} />
@@ -621,8 +666,8 @@ export function BrowserTabRow({ tab, active, badgeIndex, audible, muted, sleepin
  * One recent / unread chat nested under the sidebar's `Chat` entry (Arc-style, like a Browser tab row): live
  * spinner or kind icon, title, waiting / unread dot, and a hover quick action (Mark read when unread, else Archive).
  */
-export function SidebarChatRow({ thread, title, active, live, waiting, t3Live = false, badgeIndex, modHeld = false, onOpen, onMarkRead, onArchive }: {
-  thread: Thread; title: string; active: boolean; live: boolean; waiting?: string;
+export function SidebarChatRow({ thread, title, active, collapsed = false, live, waiting, t3Live = false, badgeIndex, modHeld = false, onOpen, onMarkRead, onArchive }: {
+  thread: Thread; title: string; active: boolean; collapsed?: boolean; live: boolean; waiting?: string;
   /** A linked T3 Code thread is still working (Helm's own run may already be done). */
   t3Live?: boolean;
   /** Locked onto Chat with ⌘ / Ctrl held: this row's ⌘N keycap (0-based), shown in place of the dots. */
@@ -639,30 +684,36 @@ export function SidebarChatRow({ thread, title, active, live, waiting, t3Live = 
   const actionClass = cx("icon-btn absolute right-0.5 size-5", hoverAction(modHeld, "group/sub"));
   return <div data-sidebar-chat={thread.id} data-unread={unread || undefined}
     className={cx("group/sub relative flex items-center rounded-md", active ? "bg-active" : "hover:bg-hover")}>
-    <button type="button" aria-current={active ? "page" : undefined} title={title}
+    <button type="button" aria-current={active ? "page" : undefined} data-no-drag title={title}
       onClick={(event) => { event.currentTarget.blur(); onOpen(); }}
-      className={cx("flex h-[26px] w-full items-center gap-2 rounded-md pr-2 pl-1.5 text-left text-xs transition-colors", !modHeld && "group-hover/sub:pr-6",
+      className={cx("no-drag flex h-[26px] w-full items-center gap-2 overflow-hidden rounded-md pr-2 text-left text-xs whitespace-nowrap transition-[padding-left,background-color,color] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none",
+        collapsed ? "pl-[var(--sidebar-sub-pl,11px)]" : cx("pl-1.5", !modHeld && "group-hover/sub:pr-6"),
         active || unread ? "text-fg" : "text-fg-3 group-hover/sub:text-fg-2", unread && "font-medium")}>
-      {live ? <Spinner size={12} className="shrink-0" /> : <Icon size={12} strokeWidth={1.75} className={cx("shrink-0", active ? "text-info" : "text-fg-3")} />}
-      <span className="min-w-0 flex-1 truncate">{title}</span>
-      {badged ? <ScopeBadge index={badgeIndex} />
+      <span className="relative inline-flex size-3.5 shrink-0 items-center justify-center">
+        {live ? <Spinner size={12} className="shrink-0" /> : <Icon size={12} strokeWidth={1.75} className={cx("shrink-0", active ? "text-info" : "text-fg-3")} />}
+        {collapsed && (waiting
+          ? <span className="pointer-events-none absolute -top-0.5 -right-1 size-1.5 rounded-full bg-warn ring-1 ring-rail" role="img" aria-label={waiting} />
+          : unread && <span className="pointer-events-none absolute -top-0.5 -right-1 size-1.5 rounded-full bg-info ring-1 ring-rail" role="img" aria-label="Unread" />)}
+      </span>
+      <span className={cx("min-w-0 flex-1 truncate transition-opacity duration-150", collapsed && "pointer-events-none opacity-0")}>{title}</span>
+      {!collapsed && (badged ? <ScopeBadge index={badgeIndex} />
         : (waiting || unread || showT3Live) && <span className="flex shrink-0 items-center gap-1 transition-opacity group-hover/sub:opacity-0 group-focus-within/sub:opacity-0">
           {showT3Live && <span data-sidebar-t3="running" title="Running in T3 Code" aria-label="Running in T3 Code"
             className="rounded-[4px] bg-info-soft px-1 text-2xs leading-[14px] font-medium text-info">T3</span>}
           {waiting && <span className="size-1.5 rounded-full bg-warn" role="img" aria-label={waiting} title={waiting} />}
           {unread && <span className="size-1.5 rounded-full bg-info" role="img" aria-label="Unread" />}
-        </span>}
+        </span>)}
     </button>
-    {unread
+    {!collapsed && (unread
       ? <button type="button" className={actionClass}
         title="Mark read" aria-label={`Mark ${title} read`} onClick={onMarkRead}><Check size={11} /></button>
       : <button type="button" className={actionClass}
-        title="Archive chat" aria-label={`Archive ${title}`} onClick={onArchive}><Archive size={10} /></button>}
+        title="Archive chat" aria-label={`Archive ${title}`} onClick={onArchive}><Archive size={10} /></button>)}
   </div>;
 }
 
 /** Chat and Project Context Chats. */
-export function AgentsNav(_props: { onCreate?: () => void } = {}) {
+export function AgentsNav({ collapsed = false }: { onCreate?: () => void; collapsed?: boolean } = {}) {
   const { primaryCount, modHeld, scopeDisplay, section, threadId, chatDraft, openChatTabs, navShortcuts, threads, runs, messages, projects, tasks, matters,
     openChat, openThread, openProjectChat, startNewChat, openChatList, bulkUpdateThreads, notify, openProjectModal, archiveProject, secretRequests, hasNative, t3Watches } = useHelmStore(useShallow((s) => ({
     primaryCount: resolveSidebarItems(s.webApps, s.sidebarOrder).length,
@@ -693,7 +744,8 @@ export function AgentsNav(_props: { onCreate?: () => void } = {}) {
   const t3Waiting = developerMode ? waitingT3ThreadIds({ t3Watches }) : new Set<string>();
   const fail = (error: unknown) => notify(errorText(error));
   const currentThread = threadId ? threads.find((thread) => thread.id === threadId) : undefined;
-  const projectChatActive = section === "agents" && !chatDraft && Boolean(currentThread?.projectId && projects.some((p) => !p.archivedAt && p.id === currentThread.projectId));
+  const visibleProjects = projects.filter((p) => !p.archivedAt);
+  const projectChatActive = section === "agents" && !chatDraft && Boolean(currentThread?.projectId && visibleProjects.some((p) => p.id === currentThread.projectId));
   // Like the Browser group: an open nested chat or project chat carries the highlight; otherwise (main thread / draft) the `Chat` row does.
   const chatOpen = section === "agents" && !chatDraft && recent.items.some((thread) => thread.id === threadId);
   const headerActive = section === "agents" && !chatOpen && !projectChatActive;
@@ -711,28 +763,36 @@ export function AgentsNav(_props: { onCreate?: () => void } = {}) {
       ? `  ${shortcutKeycap(mainTabIndex, modKey)}`
       : primaryCount < 9 ? `  ${modKey}${primaryCount + 1}` : "";
   return <nav aria-label="Chat and projects" className="flex flex-col gap-px px-1.5">
-    <div data-sidebar-key="section:agents" data-scope-locked={locked || undefined} className={cx("flex flex-col gap-px rounded-md", locked && scopeGroupRing)}>
+    <div data-sidebar-key="section:agents" data-scope-locked={locked || undefined} className={cx("flex flex-col gap-px rounded-md", !collapsed && locked && scopeGroupRing)}>
       <div className="group relative flex items-center rounded-md"
         onContextMenu={(event) => { event.preventDefault(); setChatMenu(anchorOf(event.currentTarget)); }}>
-        <button type="button" title={`Chat${shortcut}${locked ? `\n${stepUpHint}` : ""}\nRight-click for options`} data-waiting={waiting.length > 0 || undefined} aria-current={headerActive ? "page" : undefined}
+        <button type="button" data-no-drag data-rail-item="section:agents" title={`Chat${shortcut}${locked ? `\n${stepUpHint}` : ""}\nRight-click for options`}
+          data-waiting={waiting.length > 0 || undefined} aria-current={headerActive ? "page" : undefined}
           onClick={() => openChat()}
-          className={cx(row, !modHeld && (hasNative ? "group-hover:pr-12" : "group-hover:pr-7"), headerActive ? "bg-active text-fg" : section === "agents" ? "text-fg hover:bg-hover" : "text-fg-2 hover:bg-hover hover:text-fg")}>
-          <MessageSquare size={15} strokeWidth={section === "agents" ? 2 : 1.75} className={cx("shrink-0", section === "agents" ? "text-fg" : "text-fg-3 group-hover:text-fg-2")} />
-          <span className="min-w-0 flex-1 truncate text-left">Chat</span>
-          <PoppedOutMark popoutKey={chatKey} />
-          {waiting.length > 0 && <span className="size-1.5 shrink-0 rounded-full bg-warn transition-opacity group-hover:opacity-0 group-focus-within:opacity-0" aria-label={waiting.map(waitingLabel).join(", ")} title={waiting.map(waitingLabel).join(", ")} />}
-          {itemBadges ? (mainTabIndex >= 0 ? <ScopeBadge index={mainTabIndex} /> : null)
-            : globalBadges ? <ScopeBadge index={primaryCount} />
-            : count > 0 && <span className="tnum shrink-0 rounded-[5px] bg-info-soft px-1 text-2xs font-semibold text-info transition-opacity group-hover:opacity-0 group-focus-within:opacity-0" aria-label={`${count} unread ${count === 1 ? "chat" : "chats"}`}>{count}</span>}
+          className={cx(row, !collapsed && !modHeld && (hasNative ? "group-hover:pr-12" : "group-hover:pr-7"), headerActive ? "bg-active text-fg" : section === "agents" ? "text-fg hover:bg-hover" : "text-fg-2 hover:bg-hover hover:text-fg")}>
+          <span className="relative inline-flex size-4 shrink-0 items-center justify-center">
+            <MessageSquare size={15} strokeWidth={section === "agents" ? 2 : 1.75} className={cx("shrink-0", section === "agents" ? "text-fg" : "text-fg-3 group-hover:text-fg-2")} />
+            {collapsed && (waiting.length > 0
+              ? <span className={cx(collapsedDotClass, "bg-warn")} role="img" aria-label={waiting.map(waitingLabel).join(", ")} />
+              : count > 0 && <span className={collapsedCountPillClass} aria-label={`${count} unread ${count === 1 ? "chat" : "chats"}`}>{formatBadgeCount(count, false)}</span>)}
+          </span>
+          <span className={cx("min-w-0 flex-1 truncate text-left transition-opacity duration-150", collapsed && "pointer-events-none opacity-0")}>Chat</span>
+          {!collapsed && <PoppedOutMark popoutKey={chatKey} />}
+          {!collapsed && waiting.length > 0 && <span className="size-1.5 shrink-0 rounded-full bg-warn transition-opacity group-hover:opacity-0 group-focus-within:opacity-0" aria-label={waiting.map(waitingLabel).join(", ")} title={waiting.map(waitingLabel).join(", ")} />}
+          {collapsed
+            ? (globalBadges && <ScopeBadge index={primaryCount} className={collapsedScopeBadgeClass} />)
+            : (itemBadges ? (mainTabIndex >= 0 ? <ScopeBadge index={mainTabIndex} /> : null)
+              : globalBadges ? <ScopeBadge index={primaryCount} />
+              : count > 0 && <span className="tnum shrink-0 rounded-[5px] bg-info-soft px-1 text-2xs font-semibold text-info transition-opacity group-hover:opacity-0 group-focus-within:opacity-0" aria-label={`${count} unread ${count === 1 ? "chat" : "chats"}`}>{count}</span>)}
         </button>
-        <div className="absolute right-1.5 flex items-center gap-0.5">
+        {!collapsed && <div className="absolute right-1.5 flex items-center gap-0.5">
           <SidebarPopoutButton popoutKey={chatKey} label="Chat" />
           <button type="button" data-sidebar-new-chat
             className={cx("icon-btn size-5", hoverAction(modHeld, "group"))}
             title={`New chat  ${modKey}T`} aria-label="New chat" onClick={() => startNewChat()}>
             <Plus size={11} />
           </button>
-        </div>
+        </div>}
       </div>
       {chatMenu && <SidebarMenu ref={chatMenuRef} anchor={chatMenu} label="Chat options">
         <button type="button" role="menuitem" className={menuItem} onClick={() => { closeChatMenu(); startNewChat(); }}>
@@ -742,7 +802,8 @@ export function AgentsNav(_props: { onCreate?: () => void } = {}) {
         <PopoutMenuItem popoutKey={chatKey} onPicked={closeChatMenu} />
       </SidebarMenu>}
       {recent.items.length > 0 && <div role="group" aria-label="Recent chats" data-sidebar-chats
-        className="mt-0.5 mb-1 ml-[15px] flex flex-col gap-px border-l border-line pl-2">
+        className={cx("mt-0.5 mb-1 flex flex-col gap-px transition-[margin,padding] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none",
+          collapsed ? "ml-0 border-l-0 pl-0" : "ml-[15px] border-l border-line pl-2")}>
         {recent.items.map((thread) => {
           const blocked = threadWaiting(pending, thread);
           const linkedTask = thread.taskId ? tasks.find((task) => task.id === thread.taskId) : undefined;
@@ -751,23 +812,24 @@ export function AgentsNav(_props: { onCreate?: () => void } = {}) {
           const helmWaitingLabel = isWaiting(blocked) ? waitingLabel(blocked) : undefined;
           const t3WaitingLabel = !hasT3Live && t3Waiting.has(thread.id) ? "T3 waiting for input" : undefined;
           const tabIndex = openChatIds.indexOf(thread.id);
-          return <SidebarChatRow key={thread.id} thread={thread} title={title} live={live.has(thread.id) || hasT3Live} t3Live={hasT3Live}
+          return <SidebarChatRow key={thread.id} thread={thread} title={title} collapsed={collapsed} live={live.has(thread.id) || hasT3Live} t3Live={hasT3Live}
             active={section === "agents" && threadId === thread.id}
             waiting={helmWaitingLabel && t3WaitingLabel ? `${helmWaitingLabel}, ${t3WaitingLabel}` : helmWaitingLabel ?? t3WaitingLabel}
-            badgeIndex={itemBadges && tabIndex >= 0 ? tabIndex : undefined} modHeld={modHeld}
+            badgeIndex={!collapsed && itemBadges && tabIndex >= 0 ? tabIndex : undefined} modHeld={modHeld}
             onOpen={() => openThread(thread.id)}
             onMarkRead={() => void markThreadRead(thread.id).catch(fail)}
             onArchive={() => void bulkUpdateThreads([thread.id], "archive").catch(fail)} />;
         })}
-        {recent.overflowUnread > 0 && <button type="button" data-sidebar-chats-more onClick={() => openChatList("unread")}
+        {recent.overflowUnread > 0 && <button type="button" data-no-drag data-sidebar-chats-more onClick={() => openChatList("unread")}
           title="Show every unread chat"
-          className="flex h-[22px] w-full items-center rounded-md pl-[26px] text-left text-2xs text-fg-3 transition-colors hover:bg-hover hover:text-fg-2">
-          +{recent.overflowUnread} more unread
+          className={cx("no-drag flex h-[22px] w-full items-center overflow-hidden rounded-md whitespace-nowrap text-2xs text-fg-3 transition-colors hover:bg-hover hover:text-fg-2",
+            collapsed ? "justify-center px-0 tabular-nums" : "pl-[26px] text-left")}>
+          {collapsed ? `+${recent.overflowUnread}` : `+${recent.overflowUnread} more unread`}
         </button>}
       </div>}
     </div>
-    <div className="mt-3"><SectionHeader title="Projects" addLabel="New project" onAdd={() => openProjectModal({ mode: "create" })} /></div>
-    {projects.filter(p => !p.archivedAt).map(p => {
+    <div className="mt-3"><SectionHeader title="Projects" addLabel="New project" onAdd={() => openProjectModal({ mode: "create" })} collapsed={collapsed} divider /></div>
+    {visibleProjects.map((p) => {
       const projectShortcut = formatNavShortcut(navShortcuts[navShortcutKeyForProject(p.id)], isMacPlatform());
       const parsedId = ProjectId.safeParse(p.id);
       const canonicalId = parsedId.success ? projectThreadId(parsedId.data) : undefined;
@@ -775,23 +837,29 @@ export function AgentsNav(_props: { onCreate?: () => void } = {}) {
         t.status === "active" && !t.handoff
         && ((canonicalId && t.id === canonicalId) || (t.projectId === p.id && !t.parentThreadId)));
       const active = section === "agents" && !chatDraft && (currentThread?.projectId === p.id || (Boolean(canonicalId) && currentThread?.id === canonicalId));
-      const projectRunning = Boolean(projectThread && live.has(projectThread.id));
+      const projectRunning = Boolean(projectThread && (live.has(projectThread.id) || t3Live.has(projectThread.id)));
       const projectUnread = Boolean(projectThread && projectThread.unreadCount > 0);
       const memoryCount = mattersForProject(matters, p.id).length;
       return <div key={p.id} className="relative"
         onContextMenu={(event) => { event.preventDefault(); setProjectMenu({ project: p, anchor: anchorOf(event.currentTarget) }); }}>
-        <button type="button"
+        <button type="button" data-no-drag
           data-sidebar-project={p.id}
+          data-rail-project={p.id}
           aria-current={active ? "page" : undefined}
           title={`${p.name}${projectShortcut ? `  ${projectShortcut}` : ""}\nRight-click for options`}
           className={cx(row, active ? "bg-active text-fg" : "text-fg-2 hover:bg-hover hover:text-fg")}
           onClick={() => void openProjectChat(p.id).catch(fail)}>
-          <FolderOpen size={15} strokeWidth={1.75} className="shrink-0" style={{ color: p.color }} />
-          <span className="min-w-0 flex-1 truncate">{p.name}</span>
-          {projectRunning ? <Spinner size={11} className="shrink-0" />
+          <span className="relative inline-flex size-4 shrink-0 items-center justify-center">
+            <FolderOpen size={15} strokeWidth={1.75} className="shrink-0" style={{ color: p.color }} />
+            {collapsed && (projectRunning
+              ? <span data-rail-project-live className={cx(collapsedDotClass, "bg-info animate-pulse-dot")} role="img" aria-label="Running" />
+              : projectUnread && <span data-rail-project-unread className={cx(collapsedDotClass, "bg-info")} role="img" aria-label="Unread" />)}
+          </span>
+          <span className={cx("min-w-0 flex-1 truncate transition-opacity duration-150", collapsed && "pointer-events-none opacity-0")}>{p.name}</span>
+          {!collapsed && (projectRunning ? <Spinner size={11} className="shrink-0" />
             : projectUnread ? <span className="size-1.5 shrink-0 rounded-full bg-info" role="img" aria-label="Unread" />
             : memoryCount > 0 ? <span className="tnum shrink-0 text-2xs text-fg-3" title={`${memoryCount} ${memoryCount === 1 ? "memory" : "memories"}`}>{memoryCount}</span>
-            : null}
+            : null)}
         </button>
       </div>;
     })}
@@ -812,199 +880,5 @@ export function AgentsNav(_props: { onCreate?: () => void } = {}) {
         <Archive size={12} /> Archive project
       </button>
     </SidebarMenu>}
-  </nav>;
-}
-
-const railButtonClass = (active: boolean, preserveIconColor = false) => cx(
-  "no-drag group relative flex size-9 shrink-0 items-center justify-center rounded-lg transition-colors duration-100",
-  active
-    ? "bg-active text-fg shadow-[0_1px_0_rgb(255_255_255/0.04)_inset]"
-    : preserveIconColor
-      ? "text-fg-2 hover:bg-hover hover:text-fg"
-      : "text-fg-3 hover:bg-hover hover:text-fg",
-);
-
-const railScopeBadgeClass = "pointer-events-none absolute -right-1 -bottom-1 z-10 h-[15px] px-1 text-[9.5px]";
-
-/**
- * Compact vertical icon rail rendered inside `<aside data-app-sidebar data-sidebar-collapsed="true">`:
- * every top-level Workspace item (pinned Web Apps, Browser, Board, Apps), Chat, and a divider followed
- * by active Projects — all directly clickable, with unread/waiting/live indicators and `ScopeBadge`
- * keycaps when ⌘ / Ctrl is held in global scope.
- */
-export function CollapsedSidebarNav({ boardWaiting }: { boardWaiting: boolean }) {
-  const {
-    section, webApps, browserTabs, browserTabCount, activeAppId, appUnread, appBadges, sidebarOrder,
-    scopeDisplay, modHeld, navShortcuts, threads, runs, projects, threadId, chatDraft, secretRequests, t3Watches,
-    navigate, openWebApp, openBrowser, openChat, openProjectChat, notify,
-  } = useHelmStore(useShallow((s) => ({
-    section: s.section,
-    webApps: s.webApps,
-    browserTabs: s.browserTabs,
-    browserTabCount: browserTabCountOf(s.browserTabs),
-    activeAppId: s.section === "app" ? s.activeAppId : undefined,
-    appUnread: s.appUnread,
-    appBadges: s.appBadges,
-    sidebarOrder: s.sidebarOrder,
-    scopeDisplay: navScopeDisplay(s),
-    modHeld: s.navModHeld,
-    navShortcuts: s.navShortcuts,
-    threads: s.threads,
-    runs: s.runs,
-    projects: s.projects,
-    threadId: s.threadId,
-    chatDraft: s.chatDraft,
-    secretRequests: s.secretRequests,
-    t3Watches: s.t3Watches,
-    navigate: s.navigate,
-    openWebApp: s.openWebApp,
-    openBrowser: s.openBrowser,
-    openChat: s.openChat,
-    openProjectChat: s.openProjectChat,
-    notify: s.notify,
-  })));
-  const developerMode = useIsDeveloperMode();
-  const items = resolveSidebarItems(webApps, sidebarOrder);
-  const globalBadges = modHeld && scopeDisplay !== "item";
-  const fail = (error: unknown) => notify(errorText(error));
-  const mac = isMacPlatform();
-  const shortcutPrefix = mac ? "⌘" : "Ctrl+";
-
-  const recent = sidebarRecentChats(threads);
-  const unreadChatCount = recent.totalUnread;
-  const chatWaiting = [helmWaiting({ secretRequests })].filter(isWaiting);
-  const live = new Set(runs.filter((run) => !isTerminalRunStatus(run.status)).map((run) => run.threadId));
-  const t3Live = developerMode ? liveT3ThreadIds({ t3Watches }) : new Set<string>();
-  const visibleProjects = projects.filter((p) => !p.archivedAt);
-  const currentThread = threadId ? threads.find((thread) => thread.id === threadId) : undefined;
-  const projectChatActive = section === "agents" && !chatDraft
-    && Boolean(currentThread?.projectId && visibleProjects.some((p) => p.id === currentThread.projectId));
-  const projectThreadIds = new Set<string>();
-  for (const project of visibleProjects) {
-    const parsedId = ProjectId.safeParse(project.id);
-    const canonicalId = parsedId.success ? projectThreadId(parsedId.data) : undefined;
-    const projectThread = threads.find((t) =>
-      t.status === "active" && !t.handoff
-      && ((canonicalId && t.id === canonicalId) || (t.projectId === project.id && !t.parentThreadId)));
-    if (projectThread) projectThreadIds.add(projectThread.id);
-  }
-  const anyGeneralChatLive = [...live, ...t3Live].some((id) => !projectThreadIds.has(id));
-  const chatActive = section === "agents" && !projectChatActive;
-  const customChatShortcut = formatNavShortcut(navShortcuts[navShortcutKeyForSection("agents")], mac);
-  const chatShortcut = customChatShortcut
-    ? ` (${customChatShortcut})`
-    : items.length < 9 ? ` (${shortcutPrefix}${items.length + 1})` : "";
-
-  return <nav aria-label="Workspace" data-nav-scope={scopeDisplay === "item" ? "item" : "global"}
-    className="flex w-full flex-col items-center gap-1 px-2">
-    {items.map((entry, index) => {
-      const targetKey: NavShortcutTargetKey = entry.kind === "app"
-        ? navShortcutKeyForApp(entry.app.id)
-        : navShortcutKeyForSection(entry.sectionId);
-      const customShortcut = formatNavShortcut(navShortcuts[targetKey], mac);
-      const posShortcut = index < 9 ? `${shortcutPrefix}${index + 1}` : "";
-      const shortcut = customShortcut ? ` (${customShortcut})` : posShortcut ? ` (${posShortcut})` : "";
-      const badge = globalBadges ? <ScopeBadge index={index} className={railScopeBadgeClass} /> : null;
-
-      if (entry.kind === "app") {
-        const app = entry.app;
-        const mainTab = browserTabs.find((item) => item.appId === app.id);
-        const active = section === "app" && activeAppId === app.id;
-        const liveBadge = appBadges[app.id];
-        const unread = Math.max(liveBadge?.count ?? 0, appUnread[app.id] ?? 0);
-        const hasDot = unread === 0 && (!!liveBadge?.hasDot || !!mainTab?.agentActive);
-        return <button key={entry.key} type="button" data-no-drag data-rail-item={entry.key} data-app-id={app.id}
-          aria-current={active ? "page" : undefined} aria-label={app.name}
-          title={`${app.name}${shortcut}${unread > 0 ? ` · ${unread} unread` : ""}`}
-          onClick={() => openWebApp(app.id, mainTab?.tabId)}
-          className={railButtonClass(active, true)}>
-          {mainTab?.loading ? <Spinner size={15} /> : <WebAppIcon app={app} favIconUrl={mainTab?.favIconUrl} size={17} />}
-          {unread > 0
-            ? <span className="tnum pointer-events-none absolute top-0 right-0 flex h-[15px] min-w-[15px] items-center justify-center rounded-full bg-info px-1 text-[9.5px] leading-none font-semibold text-canvas ring-2 ring-rail"
-              aria-label={`${unread} unread notifications`}>{formatBadgeCount(unread, false)}</span>
-            : hasDot && <span className="pointer-events-none absolute top-1 right-1 size-2 rounded-full bg-info ring-2 ring-rail"
-              role="img" aria-label={liveBadge?.hasDot ? "Unread activity" : "An agent is using this site"} />}
-          {badge}
-        </button>;
-      }
-
-      if (entry.sectionId === "browser") {
-        const meta = SECTION_META.browser;
-        const active = section === "browser";
-        return <button key={entry.key} type="button" data-no-drag data-rail-item={entry.key}
-          aria-current={active ? "page" : undefined} aria-label={meta.label}
-          title={`${meta.label}${shortcut}${browserTabCount > 0 ? ` · ${browserTabCount} open ${browserTabCount === 1 ? "tab" : "tabs"}` : ""}`}
-          onClick={() => openBrowser()}
-          className={railButtonClass(active)}>
-          <Globe size={16} strokeWidth={active ? 2 : 1.75} />
-          {browserTabCount > 0 && <span data-browser-tab-count aria-label={`${browserTabCount} open browser ${browserTabCount === 1 ? "tab" : "tabs"}`}
-            className="tnum pointer-events-none absolute top-0.5 right-0.5 flex h-[14px] min-w-[14px] items-center justify-center rounded-full border border-line-2 bg-raised px-1 font-mono text-[9px] leading-none text-fg-2">
-            {browserTabCount}
-          </span>}
-          {badge}
-        </button>;
-      }
-
-      const meta = SECTION_META[entry.sectionId];
-      const Icon = meta.icon;
-      const active = section === entry.sectionId;
-      return <button key={entry.key} type="button" data-no-drag data-rail-item={entry.key}
-        aria-current={active ? "page" : undefined} aria-label={meta.label}
-        title={`${meta.label}${shortcut}${entry.sectionId === "board" && boardWaiting ? " · Tasks waiting on approval" : ""}`}
-        onClick={() => navigate(entry.sectionId)}
-        className={railButtonClass(active)}>
-        <Icon size={16} strokeWidth={active ? 2 : 1.75} />
-        {entry.sectionId === "board" && boardWaiting && <span className="pointer-events-none absolute top-1 right-1 size-2 rounded-full bg-warn ring-2 ring-rail"
-          role="img" aria-label="Tasks waiting on approval" />}
-        {badge}
-      </button>;
-    })}
-
-    <button type="button" data-no-drag data-rail-item="section:agents" data-waiting={chatWaiting.length > 0 || undefined}
-      aria-current={chatActive ? "page" : undefined} aria-label="Chat"
-      title={`Chat${chatShortcut}${unreadChatCount > 0 ? ` · ${unreadChatCount} unread` : ""}${anyGeneralChatLive ? " · Running" : ""}`}
-      onClick={() => openChat()}
-      className={railButtonClass(chatActive)}>
-      <MessageSquare size={16} strokeWidth={chatActive ? 2 : 1.75} />
-      {chatWaiting.length > 0
-        ? <span className="pointer-events-none absolute top-1 right-1 size-2 rounded-full bg-warn ring-2 ring-rail"
-          role="img" aria-label={chatWaiting.map(waitingLabel).join(", ")} />
-        : unreadChatCount > 0
-          ? <span className="tnum pointer-events-none absolute top-0 right-0 flex h-[15px] min-w-[15px] items-center justify-center rounded-full bg-info px-1 text-[9.5px] leading-none font-semibold text-canvas ring-2 ring-rail"
-            aria-label={`${unreadChatCount} unread ${unreadChatCount === 1 ? "chat" : "chats"}`}>{formatBadgeCount(unreadChatCount, false)}</span>
-          : anyGeneralChatLive && <span data-rail-chat-live className="pointer-events-none absolute top-1 right-1 size-2 rounded-full bg-info ring-2 ring-rail animate-pulse-dot"
-            role="img" aria-label="Chat running" />}
-      {globalBadges && <ScopeBadge index={items.length} className={railScopeBadgeClass} />}
-    </button>
-
-    {visibleProjects.length > 0 && <>
-      <div aria-hidden data-rail-projects-divider className="my-1 w-6 shrink-0 border-t border-line" />
-      <div role="group" aria-label="Projects" className="flex w-full flex-col items-center gap-1">
-        {visibleProjects.map((project) => {
-          const projectShortcut = formatNavShortcut(navShortcuts[navShortcutKeyForProject(project.id)], mac);
-          const parsedId = ProjectId.safeParse(project.id);
-          const canonicalId = parsedId.success ? projectThreadId(parsedId.data) : undefined;
-          const projectThread = threads.find((t) =>
-            t.status === "active" && !t.handoff
-            && ((canonicalId && t.id === canonicalId) || (t.projectId === project.id && !t.parentThreadId)));
-          const active = section === "agents" && !chatDraft
-            && (currentThread?.projectId === project.id || (Boolean(canonicalId) && currentThread?.id === canonicalId));
-          const projectRunning = Boolean(projectThread && (live.has(projectThread.id) || t3Live.has(projectThread.id)));
-          const projectUnread = Boolean(projectThread && projectThread.unreadCount > 0);
-          return <button key={project.id} type="button" data-no-drag data-sidebar-project={project.id} data-rail-project={project.id}
-            aria-current={active ? "page" : undefined} aria-label={project.name}
-            title={`${project.name}${projectShortcut ? ` (${projectShortcut})` : ""}`}
-            onClick={() => void openProjectChat(project.id).catch(fail)}
-            className={railButtonClass(active, true)}>
-            <FolderOpen size={16} strokeWidth={active ? 2 : 1.75} style={{ color: project.color }} />
-            {projectRunning
-              ? <span data-rail-project-live className="pointer-events-none absolute top-1 right-1 size-2 rounded-full bg-info ring-2 ring-rail animate-pulse-dot"
-                role="img" aria-label="Running" />
-              : projectUnread && <span data-rail-project-unread className="pointer-events-none absolute top-1 right-1 size-2 rounded-full bg-info ring-2 ring-rail"
-                role="img" aria-label="Unread" />}
-          </button>;
-        })}
-      </div>
-    </>}
   </nav>;
 }

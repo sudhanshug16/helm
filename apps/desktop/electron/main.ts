@@ -228,6 +228,34 @@ function createPopoutWindow(request: PopoutWindowRequest): BrowserWindow {
   return win;
 }
 
+// Match Helm's 52px topbar height; native macOS traffic lights stay 14pt tall (radius 7) at any zoom factor.
+const WORKSPACE_TOPBAR_HEIGHT = 52;
+const MACOS_WINDOW_BUTTON_RADIUS = 7;
+const MACOS_TRAFFIC_LIGHT_X = 16;
+
+function syncMacosWindowButtons(win: BrowserWindow, topbarHeight = WORKSPACE_TOPBAR_HEIGHT): void {
+  if (process.platform !== "darwin" || win.isDestroyed() || win.isFullScreen()) return;
+  const zoom = win.webContents.isDestroyed() ? 1 : win.webContents.getZoomFactor();
+  win.setWindowButtonPosition({
+    x: MACOS_TRAFFIC_LIGHT_X,
+    y: Math.round((topbarHeight * zoom) / 2 - MACOS_WINDOW_BUTTON_RADIUS),
+  });
+}
+
+function attachFullScreenSync(win: BrowserWindow, topbarHeight = WORKSPACE_TOPBAR_HEIGHT): void {
+  const send = (fullScreen: boolean) => {
+    if (!win.isDestroyed() && !win.webContents.isDestroyed()) {
+      win.webContents.send(EVENTS.windowFullScreenChanged, fullScreen);
+    }
+  };
+  win.on("enter-full-screen", () => send(true));
+  win.on("leave-full-screen", () => {
+    syncMacosWindowButtons(win, topbarHeight);
+    send(false);
+  });
+  win.webContents.on("zoom-changed", () => syncMacosWindowButtons(win, topbarHeight));
+}
+
 function createWindow(): BrowserWindow {
   const mac = process.platform === "darwin";
   // Reopen where the user left it (size, position, maximized / fullscreen), adapted to the monitors connected now.
@@ -245,16 +273,24 @@ function createWindow(): BrowserWindow {
     backgroundColor: "#090a0d",
     show: false,
     autoHideMenuBar: true,
-    ...(mac ? { titleBarStyle: "hiddenInset" as const, trafficLightPosition: { x: 16, y: 18 } } : { frame: false }),
+    ...(mac ? {
+      titleBarStyle: "hiddenInset" as const,
+      trafficLightPosition: {
+        x: MACOS_TRAFFIC_LIGHT_X,
+        y: Math.round(WORKSPACE_TOPBAR_HEIGHT / 2 - MACOS_WINDOW_BUTTON_RADIUS),
+      },
+    } : { frame: false }),
     ...(process.platform === "linux" && { icon: join(appRoot(), "assets/icons/icon.png") }),
     webPreferences: shellWebPreferences(),
   });
   registerShellContents(win);
+  attachFullScreenSync(win, WORKSPACE_TOPBAR_HEIGHT);
   win.once("ready-to-show", () => {
     // Maximize before the first paint (it also shows the window on Windows/Linux); macOS only enters fullscreen once visible.
     if (resolved.isMaximized) win.maximize();
     win.show();
     if (resolved.isFullScreen) win.setFullScreen(true);
+    else syncMacosWindowButtons(win, WORKSPACE_TOPBAR_HEIGHT);
   });
   windowState = attachWindowStatePersistence(win, userData, screen, {
     initial: { ...(saved ?? { isMaximized: false, isFullScreen: false }), bounds: resolved.bounds },
@@ -561,6 +597,7 @@ function registerIpc(): void {
     else win.maximize();
   });
   handleFrom(IPC.windowClose, (sender) => { senderWindow(sender)?.close(); });
+  handleFrom(IPC.windowIsFullScreen, (sender) => Boolean(senderWindow(sender)?.isFullScreen()));
   ipcMain.on(IPC.appBadge, (event, count) => {
     if (!isMainShell(event)) return;
     const n = Math.max(0, Math.floor(Number(count) || 0));
@@ -614,6 +651,9 @@ function registerIpc(): void {
   handle(IPC.browserClose, (tabId: number) => browser().closeTab(Number(tabId)));
   handle(IPC.browserUpdate, (input: Parameters<BrowserManager["updateTab"]>[0]) => browser().updateTab(input));
   handle(IPC.browserNavigate, (input: Parameters<BrowserManager["navigateTab"]>[0]) => browser().navigateTab(input));
+  handleFrom(IPC.browserCaptureSnapshot, (sender, tabId: unknown) => (
+    Number.isInteger(tabId) && browserManager ? browserManager.captureTabSnapshot(Number(tabId), sender) : null
+  ));
   handle(IPC.browserDevTools, (tabId: number) => browser().openDevTools(Number(tabId)));
   // The pod bridge belongs to the main window's connection; a pop-out sees the live status.
   handleMain(IPC.browserConnect, (input: { origin: string; token?: string }) => browser().connectPodBridge(input), () => browser().bridge.status);

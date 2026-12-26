@@ -518,10 +518,16 @@ interface HelmStore extends Snapshot {
   /** ⌘ (macOS) / Ctrl (elsewhere) is held right now, in the shell or a focused native tab. In-memory only, never persisted. */
   navModHeld: boolean;
   setNavModHeld(held: boolean): void;
-  /** Temporary in-flow sidebar expansion while collapsed (e.g. after ⌘⌘). In-memory only. */
+  /** Temporary overlay sidebar expansion while collapsed (e.g. after ⌘⌘). In-memory only. */
   sidebarPeekOpen: boolean;
   /** Keyboard focus is currently inside the sidebar (⌘⌘ navigation mode). In-memory only. */
   sidebarFocused: boolean;
+  /** True while the collapsed sidebar overlay is open or finishing its close glide over native browser views. */
+  sidebarOverlayCovering: boolean;
+  /** Pre-captured freeze-frame of the visible native tab so the sidebar overlay floats above it with zero reflow. */
+  sidebarOverlaySnapshot: { tabId: number; url: string } | null;
+  setSidebarOverlayCovering(covering: boolean): void;
+  setSidebarOverlaySnapshot(snapshot: { tabId: number; url: string } | null): void;
   /** Enter sidebar keyboard focus (and peek-expand the sidebar when collapsed), stepping ⌘1–9 up to global Workspace items. */
   openSidebarFocus(): void;
   /** Exit sidebar keyboard focus & peek, optionally restoring tab scope and refocusing an on-screen native tab. */
@@ -1330,6 +1336,16 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     navModHeld: false,
     sidebarPeekOpen: false,
     sidebarFocused: false,
+    sidebarOverlayCovering: false,
+    sidebarOverlaySnapshot: null,
+    setSidebarOverlayCovering: (covering) => {
+      if (get().sidebarOverlayCovering !== covering) set({ sidebarOverlayCovering: covering });
+    },
+    setSidebarOverlaySnapshot: (snapshot) => {
+      const prev = get().sidebarOverlaySnapshot;
+      if (prev?.tabId === snapshot?.tabId && prev?.url === snapshot?.url) return;
+      set({ sidebarOverlaySnapshot: snapshot });
+    },
     setNavScope: (navScope) => set(settleNavScope(navScope)),
     requestNavScopeLock: () => {
       set({ navScope: "global", navScopeLockPending: true });

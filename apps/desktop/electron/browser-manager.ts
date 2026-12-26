@@ -1762,6 +1762,31 @@ export class BrowserManager {
     this.focusShell(this.hostForSender(sender));
   }
 
+  /**
+   * Capture a freeze-frame JPEG data URL of the visible tab so a transient shell overlay (collapsed sidebar
+   * hover / ⌘⌘ peek) can float above the page with a real drop shadow and zero viewport reflow.
+   */
+  async captureTabSnapshot(tabId: number, sender?: WebContents): Promise<string | null> {
+    if (this.disposed) return null;
+    const host = this.hostForSender(sender);
+    const tab = this.tabs.get(tabId);
+    if (!tab?.view || this.hostForTab(tab) !== host) return null;
+    const wc = tab.view.webContents;
+    if (wc.isDestroyed() || !tab.view.getVisible()) return null;
+    try {
+      const image = await Promise.race([
+        wc.capturePage(),
+        new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), 400)),
+      ]);
+      if (!image || image.isEmpty()) return null;
+      const jpeg = image.toJPEG(92);
+      if (!jpeg.length) return null;
+      return `data:image/jpeg;base64,${jpeg.toString("base64")}`;
+    } catch {
+      return null;
+    }
+  }
+
   openDevTools(tabId: number): void {
     const tab = this.require(tabId);
     this.wakeTab(tab).webContents.openDevTools({ mode: "detach" });

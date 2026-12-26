@@ -199,9 +199,11 @@ const hiddenBounds = (tabId: number) => ({ tabId, x: 0, y: 0, width: 0, height: 
  */
 export function NativeBrowserViewport({ tabId }: { tabId: number }) {
   const ref = useRef<HTMLDivElement>(null);
-  const { native, hidden } = useHelmStore(useShallow((state) => ({
+  const { native, hidden, overlayCovering, snapshot } = useHelmStore(useShallow((state) => ({
     native: state.nativeBrowser,
     hidden: nativeViewportHidden(state),
+    overlayCovering: state.sidebarOverlayCovering,
+    snapshot: state.sidebarOverlaySnapshot,
   })));
   useLayoutEffect(() => {
     const element = ref.current;
@@ -212,30 +214,20 @@ export function NativeBrowserViewport({ tabId }: { tabId: number }) {
     }
     let frame = 0;
     let lastKey = "";
-    const sidebar = document.querySelector<HTMLElement>("[data-app-sidebar]");
     const place = () => {
       const rect = element.getBoundingClientRect();
-      // When the collapsed sidebar expands as an overlay (`position: absolute; z-30`), Electron's native
-      // `WebContentsView` paints above renderer DOM — clip its left edge to the sidebar's live right edge
-      // so the hover/peek overlay stays fully visible & interactive while tracking the 200ms width transition.
-      const sidebarRect = sidebar?.getBoundingClientRect();
-      const x = sidebarRect && sidebarRect.width > 0 && sidebarRect.right > rect.left
-        ? Math.min(rect.right, sidebarRect.right)
-        : rect.left;
-      const width = Math.max(0, rect.right - x);
-      const visible = width > 0 && rect.height > 0;
-      const key = `${Math.round(x)},${Math.round(rect.top)},${Math.round(width)},${Math.round(rect.height)},${visible}`;
+      const visible = rect.width > 0 && rect.height > 0;
+      const key = `${Math.round(rect.left)},${Math.round(rect.top)},${Math.round(rect.width)},${Math.round(rect.height)},${visible}`;
       if (key === lastKey) return;
       lastKey = key;
-      native.setBounds({ tabId, x, y: rect.top, width, height: rect.height, visible });
+      native.setBounds({ tabId, x: rect.left, y: rect.top, width: rect.width, height: rect.height, visible });
     };
     const schedule = () => { cancelAnimationFrame(frame); frame = requestAnimationFrame(place); };
     place();
     // `ResizeObserver` already runs once per frame right after layout: calling `place()` directly avoids a 1-frame lag
-    // behind the sidebar's width transition while `lastKey` suppresses redundant IPCs on unchanged integer bounds.
+    // behind docked sidebar resizes while `lastKey` suppresses redundant IPCs on unchanged integer bounds.
     const observer = new ResizeObserver(place);
     observer.observe(element);
-    if (sidebar) observer.observe(sidebar);
     window.addEventListener("resize", schedule);
     return () => {
       cancelAnimationFrame(frame);
@@ -244,7 +236,11 @@ export function NativeBrowserViewport({ tabId }: { tabId: number }) {
       native.setBounds(hiddenBounds(tabId));
     };
   }, [native, tabId, hidden]);
-  return <div ref={ref} data-native-tab={tabId} className="min-h-0 min-w-0 flex-1 bg-canvas" />;
+  const freezeSrc = overlayCovering && snapshot?.tabId === tabId ? snapshot.url : undefined;
+  return <div ref={ref} data-native-tab={tabId} className="relative min-h-0 min-w-0 flex-1 overflow-hidden bg-canvas">
+    {freezeSrc && <img src={freezeSrc} alt="" draggable={false} data-native-tab-snapshot={tabId}
+      className="pointer-events-none block size-full select-none object-fill" />}
+  </div>;
 }
 
 /**

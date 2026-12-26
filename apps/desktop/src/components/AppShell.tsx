@@ -2,7 +2,7 @@ import { lazy, Suspense, useCallback, useEffect, useRef, useState, type PointerE
 import { createPortal } from "react-dom";
 import { useShallow } from "zustand/react/shallow";
 import {
-  ArrowDownToLine, ArrowUpFromLine, Blocks, ChevronLeft, ChevronRight, Download, Globe, LayoutGrid, Minus, MoonStar, PanelLeftClose, PanelLeftOpen, Pin, Search, Settings2, Sparkles, Square, Video, X,
+  ArrowDownToLine, ArrowUpFromLine, Blocks, ChevronLeft, ChevronRight, Download, Globe, LayoutGrid, Minus, MoonStar, PanelLeftClose, Pin, Search, Settings2, Sparkles, Square, Video, X,
   type LucideIcon,
 } from "lucide-react";
 import { isQuietTime, isUpdateActive } from "@helm/protocol";
@@ -42,7 +42,7 @@ import { BoardView } from "../views/BoardView";
 import { CommandPalette } from "./CommandPalette";
 import { ProjectModal } from "./ProjectPicker";
 import {
-  AgentsNav, anchorOf, CollapsedSidebarNav, NavScopeFrame, PopoutMenuItem, PoppedOutMark, PrimaryNav, ShortcutMenuItem, SidebarMenu, SidebarPopoutButton, useSidebarMenuDismiss, type MenuAnchor,
+  AgentsNav, anchorOf, NavScopeFrame, PopoutMenuItem, PoppedOutMark, PrimaryNav, ShortcutMenuItem, SidebarMenu, SidebarPopoutButton, useSidebarMenuDismiss, type MenuAnchor,
 } from "./SidebarNav";
 import { PoppedOutPlaceholder } from "./PoppedOutPlaceholder";
 import { ResizeHandle, useResizablePane } from "./ResizeHandle";
@@ -74,14 +74,16 @@ const platform = desktopPlatform();
 /** ⌘-based shortcuts on macOS (Helm Desktop, or a Mac browser in web mode); Ctrl-based elsewhere. */
 export const macKeys = platform === "mac" || (platform === "web" && typeof navigator !== "undefined" && /mac/i.test(navigator.platform));
 
-/** Collapsed sidebar icon rail width: 76px on macOS (clears x: 16..68 traffic lights), 56px elsewhere. */
-export const SIDEBAR_RAIL_WIDTH_MAC = 76;
+/** Collapsed sidebar icon rail width: 84px on macOS windowed (symmetrically frames x: 16..70 traffic lights), 56px elsewhere / fullscreen. */
+export const SIDEBAR_RAIL_WIDTH_MAC = 84;
 export const SIDEBAR_RAIL_WIDTH_DEFAULT = 56;
 export const SIDEBAR_HOVER_OPEN_MS = 260;
 export const SIDEBAR_HOVER_CLOSE_MS = 220;
+export const SIDEBAR_HOVER_PRECAPTURE_MS = 60;
+export const SIDEBAR_OVERLAY_CLOSE_MS = 240;
 
-export function collapsedRailWidth(currentPlatform: "mac" | "desktop" | "web" = desktopPlatform()): number {
-  return currentPlatform === "mac" ? SIDEBAR_RAIL_WIDTH_MAC : SIDEBAR_RAIL_WIDTH_DEFAULT;
+export function collapsedRailWidth(currentPlatform: "mac" | "desktop" | "web" = desktopPlatform(), fullScreen = false): number {
+  return currentPlatform === "mac" && !fullScreen ? SIDEBAR_RAIL_WIDTH_MAC : SIDEBAR_RAIL_WIDTH_DEFAULT;
 }
 
 /** Minimize / Maximize / Close for the frameless window on Windows / Linux, centred on the top bar (`height` px). */
@@ -97,8 +99,8 @@ export function WindowControls({ height = 52 }: { height?: number } = {}) {
   </div>;
 }
 
-function NavItem({ icon: Icon, label, active, count, waiting, shortcut, sectionId, popoutKey, onClick }: {
-  icon: LucideIcon; label: string; active: boolean; count?: number; waiting?: boolean; shortcut?: string; sectionId?: NavShortcutSectionId; popoutKey?: PopoutKey; onClick: () => void;
+function NavItem({ icon: Icon, label, active, collapsed = false, count, waiting, shortcut, sectionId, popoutKey, railAttr, onClick }: {
+  icon: LucideIcon; label: string; active: boolean; collapsed?: boolean; count?: number; waiting?: boolean; shortcut?: string; sectionId?: NavShortcutSectionId; popoutKey?: PopoutKey; railAttr?: "clips" | "settings"; onClick: () => void;
 }) {
   const { roomForPopout, customShortcut } = useHelmStore(useShallow((state) => ({
     roomForPopout: !!popoutKey && (!!state.nativeBrowser || !!getDesktopBridge()?.popout) && !state.navModHeld,
@@ -111,18 +113,23 @@ function NavItem({ icon: Icon, label, active, count, waiting, shortcut, sectionI
   const displayShortcut = customShortcut ?? shortcut;
   return <div className="group relative flex items-center rounded-md" data-nav-item={popoutKey}
     onContextMenu={sectionId ? (event) => { event.preventDefault(); setMenu(anchorOf(event.currentTarget)); } : undefined}>
-    <button type="button" onClick={onClick} aria-current={active ? "page" : undefined}
+    <button type="button" data-no-drag onClick={onClick} aria-current={active ? "page" : undefined} aria-label={label}
+      data-rail-clips={railAttr === "clips" ? true : undefined}
+      data-rail-settings={railAttr === "settings" ? true : undefined}
       title={`${label}${displayShortcut ? `  ${displayShortcut}` : ""}${sectionId ? "\nRight-click for options" : ""}`}
-      className={cx("group flex h-[30px] w-full items-center gap-2.5 rounded-md px-2 text-[13px] font-medium transition-colors duration-100",
-        roomForPopout && "group-hover:pr-7",
+      className={cx("no-drag group flex h-[30px] w-full items-center gap-2.5 overflow-hidden rounded-md pl-[var(--sidebar-row-pl,10px)] pr-2 text-[13px] font-medium whitespace-nowrap transition-[padding-left,background-color,color] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none",
+        !collapsed && roomForPopout && "group-hover:pr-7",
         active ? "bg-active text-fg shadow-[0_1px_0_rgb(255_255_255/0.03)_inset]" : "text-fg-2 hover:bg-hover hover:text-fg")}>
-      <Icon size={15} strokeWidth={active ? 2 : 1.75} className={active ? "text-fg" : "text-fg-3 group-hover:text-fg-2"} />
-      <span className="flex-1 text-left">{label}</span>
-      {popoutKey && <PoppedOutMark popoutKey={popoutKey} />}
-      {waiting && <span className="size-1.5 shrink-0 rounded-full bg-warn" role="img" aria-label="Something here needs your input" />}
-      {!!count && <span className="tnum min-w-[18px] rounded-[5px] bg-info-soft px-1 text-center text-2xs font-semibold text-info">{count}</span>}
+      <span className="relative inline-flex size-4 shrink-0 items-center justify-center">
+        <Icon size={15} strokeWidth={active ? 2 : 1.75} className={active ? "text-fg" : "text-fg-3 group-hover:text-fg-2"} />
+        {collapsed && waiting && <span className="pointer-events-none absolute -top-0.5 -right-1 size-2 rounded-full bg-warn ring-2 ring-rail" role="img" aria-label="Something here needs your input" />}
+      </span>
+      <span className={cx("flex-1 text-left transition-opacity duration-150", collapsed && "pointer-events-none opacity-0")}>{label}</span>
+      {!collapsed && popoutKey && <PoppedOutMark popoutKey={popoutKey} />}
+      {!collapsed && waiting && <span className="size-1.5 shrink-0 rounded-full bg-warn" role="img" aria-label="Something here needs your input" />}
+      {!collapsed && !!count && <span className="tnum min-w-[18px] rounded-[5px] bg-info-soft px-1 text-center text-2xs font-semibold text-info">{count}</span>}
     </button>
-    {popoutKey && <div className="absolute right-1.5 flex items-center gap-0.5"><SidebarPopoutButton popoutKey={popoutKey} label={label} /></div>}
+    {!collapsed && popoutKey && <div className="absolute right-1.5 flex items-center gap-0.5"><SidebarPopoutButton popoutKey={popoutKey} label={label} /></div>}
     {menu && sectionId && <SidebarMenu ref={menuRef} anchor={menu} label={`${label} options`}>
       <ShortcutMenuItem target={navShortcutKeyForSection(sectionId)} label={label} onPicked={closeMenu} />
       {popoutKey && <PopoutMenuItem popoutKey={popoutKey} onPicked={closeMenu} />}
@@ -133,7 +140,7 @@ function NavItem({ icon: Icon, label, active, count, waiting, shortcut, sectionI
 const opsFormat = new Intl.NumberFormat("en-US");
 
 /** Compact sidebar indicator while any peer backfill / sync is in flight. Opens Settings → Pods & Mesh. */
-export function SyncProgressPill() {
+export function SyncProgressPill({ collapsed = false }: { collapsed?: boolean } = {}) {
   const { syncProgress, openPods } = useHelmStore(useShallow((state) => ({ syncProgress: state.syncProgress, openPods: state.openPods })));
   const active = activeSyncs(syncProgress);
   const lead = active[0];
@@ -143,27 +150,37 @@ export function SyncProgressPill() {
   const title = `${syncPillText(lead)}${extra ? ` · +${extra} more` : ""}`;
   const Icon = direction === "push" ? ArrowUpFromLine : ArrowDownToLine;
   const eta = etaText(lead.etaSec);
-  return <div className="px-2.5 pb-2">
-    <button type="button" onClick={openPods} title={`${title}\nOpen Settings → Pods & Mesh`} aria-label={`${title}. Open Settings, Pods & Mesh.`}
-      className="group flex w-full animate-fade-in flex-col gap-1.5 rounded-lg border border-line bg-surface px-2.5 py-2 text-left shadow-[0_1px_0_rgb(255_255_255/0.04)_inset] transition-colors hover:border-line-2 hover:bg-hover">
-      <span className="flex items-center gap-1.5 text-2xs">
-        <Icon size={11} strokeWidth={2} className="shrink-0 text-fg-3 group-hover:text-fg-2" />
-        <span className="min-w-0 flex-1 truncate font-medium text-fg-2">
-          {lead.phase === "connecting" ? `Connecting to ${syncPeerName(lead)}` : `Syncing ${direction === "push" ? "to" : "from"} ${syncPeerName(lead)}`}
-        </span>
-        {lead.percent !== undefined && <span className="tnum font-medium text-fg">{Math.floor(lead.percent)}%</span>}
-      </span>
-      <ProgressBar percent={lead.phase === "connecting" ? undefined : lead.percent} label={title} />
-      <span className="flex items-center gap-1 text-2xs text-fg-3 tnum">
-        <span className="truncate">{total ? `${opsFormat.format(done)} / ${opsFormat.format(total)} ops` : `${opsFormat.format(done)} ops`}</span>
-        {eta && <span className="ml-auto shrink-0">{eta}</span>}
-        {extra > 0 && <span className={cx("shrink-0", !eta && "ml-auto")}>+{extra}</span>}
-      </span>
+  return <div className="shrink-0 px-2.5 pb-2">
+    <button type="button" data-no-drag onClick={openPods} title={`${title}\nOpen Settings → Pods & Mesh`} aria-label={`${title}. Open Settings, Pods & Mesh.`}
+      className={cx("no-drag group flex h-[62px] w-full animate-fade-in flex-col justify-center gap-1.5 overflow-hidden rounded-lg border border-line bg-surface px-2.5 py-2 text-left shadow-[0_1px_0_rgb(255_255_255/0.04)_inset] transition-colors hover:border-line-2 hover:bg-hover",
+        collapsed && "items-center px-1")}>
+      {collapsed ? (
+        <>
+          <Icon size={13} strokeWidth={2} className="shrink-0 text-fg-2" />
+          <span className="tnum text-[10px] font-medium text-fg-2">{lead.percent !== undefined ? `${Math.floor(lead.percent)}%` : "…"}</span>
+        </>
+      ) : (
+        <>
+          <span className="flex items-center gap-1.5 text-2xs">
+            <Icon size={11} strokeWidth={2} className="shrink-0 text-fg-3 group-hover:text-fg-2" />
+            <span className="min-w-0 flex-1 truncate font-medium text-fg-2">
+              {lead.phase === "connecting" ? `Connecting to ${syncPeerName(lead)}` : `Syncing ${direction === "push" ? "to" : "from"} ${syncPeerName(lead)}`}
+            </span>
+            {lead.percent !== undefined && <span className="tnum font-medium text-fg">{Math.floor(lead.percent)}%</span>}
+          </span>
+          <ProgressBar percent={lead.phase === "connecting" ? undefined : lead.percent} label={title} />
+          <span className="flex items-center gap-1 text-2xs text-fg-3 tnum">
+            <span className="truncate">{total ? `${opsFormat.format(done)} / ${opsFormat.format(total)} ops` : `${opsFormat.format(done)} ops`}</span>
+            {eta && <span className="ml-auto shrink-0">{eta}</span>}
+            {extra > 0 && <span className={cx("shrink-0", !eta && "ml-auto")}>+{extra}</span>}
+          </span>
+        </>
+      )}
     </button>
   </div>;
 }
 
-function UpdatePill() {
+function UpdatePill({ collapsed = false }: { collapsed?: boolean } = {}) {
   const status = useHelmStore((state) => state.updateStatus);
   const clientUpdating = useHelmStore((state) => state.clientUpdating);
   const clientProgress = useHelmStore((state) => state.clientUpdateProgress);
@@ -182,14 +199,17 @@ function UpdatePill() {
           ? `Updating Desktop · ${clientProgress.progressPercent}%`
           : "Updating Helm Desktop…";
   const title = busy ? "Updating mesh…" : clientUpdating ? clientLabel : `Update ${status.releaseTag ?? `v${status.latestVersion}`} available`;
-  return <div className="px-2.5 pb-2">
-    <button type="button" onClick={openUpdates} title={`${title}\nOpen Settings → Updates`} aria-label={`${title}. Open Settings, Updates.`}
-      className="flex w-full flex-col gap-1.5 rounded-lg border border-line bg-surface px-2.5 py-2 text-left text-xs font-medium text-fg-2 transition-colors hover:border-line-2 hover:bg-hover">
+  return <div className="shrink-0 px-2.5 pb-2">
+    <button type="button" data-no-drag onClick={openUpdates} title={`${title}\nOpen Settings → Updates`} aria-label={`${title}. Open Settings, Updates.`}
+      className={cx("no-drag flex w-full flex-col justify-center gap-1.5 overflow-hidden rounded-lg border border-line bg-surface pl-[var(--sidebar-row-pl,10px)] pr-2.5 text-left text-xs font-medium whitespace-nowrap text-fg-2 transition-[padding-left,border-color,background-color] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] hover:border-line-2 hover:bg-hover motion-reduce:transition-none",
+        clientUpdating ? "h-[46px] py-2" : "h-[34px]")}>
       <span className="flex w-full items-center gap-2">
-        <Download size={13} className={cx("shrink-0 text-fg-3", (busy || clientUpdating) && "animate-pulse")} />
-        <span className="truncate tnum">{title}</span>
+        <span className="relative inline-flex size-4 shrink-0 items-center justify-center">
+          <Download size={13} className={cx("shrink-0 text-fg-3", (busy || clientUpdating) && "animate-pulse")} />
+        </span>
+        <span className={cx("truncate tnum transition-opacity duration-150", collapsed && "pointer-events-none opacity-0")}>{title}</span>
       </span>
-      {clientUpdating && <ProgressBar percent={clientProgress?.progressPercent} label={clientProgress?.detail ?? clientLabel} />}
+      {clientUpdating && !collapsed && <ProgressBar percent={clientProgress?.progressPercent} label={clientProgress?.detail ?? clientLabel} />}
     </button>
   </div>;
 }
@@ -696,12 +716,12 @@ export function AppShell() {
     podName, openSettings, navShortcuts, navModHeld, sidebarPeekOpen, sidebarFocused, closeSidebarFocus, pinSidebarOpen,
     count, agentsWaiting, boardWaiting, nativeVisible, poppedOutSection,
   } = shell;
-  const { collapsed: sidebarCollapsed, setSidebarCollapsed } = useSidebarPrefs(useShallow((state) => ({
+  const { collapsed: sidebarCollapsed } = useSidebarPrefs(useShallow((state) => ({
     collapsed: state.collapsed,
-    setSidebarCollapsed: state.setSidebarCollapsed,
   })));
   const pointAskConfig = usePointAskPref((state) => state.config);
   const [sidebarHoverOpen, setSidebarHoverOpen] = useState(false);
+  const [windowFullScreen, setWindowFullScreen] = useState(false);
   const overlayExpanded = sidebarCollapsed && (sidebarPeekOpen || sidebarHoverOpen);
   const sidebarVisible = isSidebarVisible(sidebarCollapsed, sidebarPeekOpen, sidebarHoverOpen);
   const sidebarPane = useResizablePane("app-sidebar", { defaultSize: 228, min: 180, max: 360 });
@@ -710,14 +730,84 @@ export function AppShell() {
   const mainRef = useRef<HTMLElement>(null);
   const hoverOpenTimerRef = useRef<number | undefined>(undefined);
   const hoverCloseTimerRef = useRef<number | undefined>(undefined);
+  const precaptureTimerRef = useRef<number | undefined>(undefined);
+  const overlayCoverCloseTimerRef = useRef<number | undefined>(undefined);
+  const instantOverlayReleaseRef = useRef(false);
+  const captureSeqRef = useRef(0);
+  const capturingTabIdRef = useRef<number | undefined>(undefined);
   const suppressHoverUntilLeaveRef = useRef(false);
   const pointerInsideSidebarRef = useRef(false);
   const sidebarHoverOpenRef = useRef(false);
   sidebarHoverOpenRef.current = sidebarHoverOpen;
+  const overlayExpandedRef = useRef(false);
+  overlayExpandedRef.current = overlayExpanded;
   const sidebarCollapsedRef = useRef(sidebarCollapsed);
   sidebarCollapsedRef.current = sidebarCollapsed;
   const paletteOpenRef = useRef(palette);
   paletteOpenRef.current = palette;
+
+  useEffect(() => {
+    const win = getDesktopBridge()?.window;
+    if (!win) return;
+    let alive = true;
+    void win.isFullScreen?.().then((full) => { if (alive) setWindowFullScreen(Boolean(full)); }).catch(() => {});
+    const unsub = win.onFullScreenChange?.((full) => setWindowFullScreen(Boolean(full)));
+    return () => { alive = false; unsub?.(); };
+  }, []);
+
+  const clearOverlayCoverCloseTimer = useCallback(() => {
+    if (overlayCoverCloseTimerRef.current !== undefined) {
+      window.clearTimeout(overlayCoverCloseTimerRef.current);
+      overlayCoverCloseTimerRef.current = undefined;
+    }
+  }, []);
+
+  const releaseOverlayCoverNow = useCallback(() => {
+    clearOverlayCoverCloseTimer();
+    capturingTabIdRef.current = undefined;
+    captureSeqRef.current += 1;
+    const st = useHelmStore.getState();
+    st.setSidebarOverlayCovering(false);
+    st.setSidebarOverlaySnapshot(null);
+  }, [clearOverlayCoverCloseTimer]);
+
+  const captureActiveTabSnapshot = useCallback(async (): Promise<boolean> => {
+    const st = useHelmStore.getState();
+    if (!mainNativeVisible(st) || st.sidebarOverlayCovering) return false;
+    const tab = navTab(st);
+    const capture = st.nativeBrowser?.captureSnapshot;
+    if (!tab || !capture) return false;
+    if (st.sidebarOverlaySnapshot?.tabId === tab.tabId) return true;
+    if (capturingTabIdRef.current === tab.tabId) return false;
+    capturingTabIdRef.current = tab.tabId;
+    const seq = ++captureSeqRef.current;
+    try {
+      const url = await Promise.race([
+        capture(tab.tabId),
+        new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 180)),
+      ]);
+      if (!url || seq !== captureSeqRef.current) return false;
+      if (typeof Image !== "undefined") {
+        const img = new Image();
+        img.src = url;
+        if (typeof img.decode === "function") {
+          await Promise.race([
+            img.decode().catch(() => {}),
+            new Promise<void>((resolve) => window.setTimeout(resolve, 60)),
+          ]);
+        }
+      }
+      if (seq !== captureSeqRef.current) return false;
+      const latest = useHelmStore.getState();
+      if (navTab(latest)?.tabId !== tab.tabId) return false;
+      latest.setSidebarOverlaySnapshot({ tabId: tab.tabId, url });
+      return true;
+    } catch {
+      return false;
+    } finally {
+      if (capturingTabIdRef.current === tab.tabId) capturingTabIdRef.current = undefined;
+    }
+  }, []);
 
   const clearHoverTimers = useCallback(() => {
     if (hoverOpenTimerRef.current !== undefined) {
@@ -728,27 +818,49 @@ export function AppShell() {
       window.clearTimeout(hoverCloseTimerRef.current);
       hoverCloseTimerRef.current = undefined;
     }
+    if (precaptureTimerRef.current !== undefined) {
+      window.clearTimeout(precaptureTimerRef.current);
+      precaptureTimerRef.current = undefined;
+    }
   }, []);
 
-  const dismissHoverOverlay = useCallback((suppressUntilLeave = false) => {
+  const dismissHoverOverlay = useCallback((suppressUntilLeave = false, instantRelease = false) => {
     clearHoverTimers();
+    if (instantRelease) instantOverlayReleaseRef.current = true;
     if (suppressUntilLeave && pointerInsideSidebarRef.current) {
       suppressHoverUntilLeaveRef.current = true;
     } else if (!suppressUntilLeave) {
       suppressHoverUntilLeaveRef.current = false;
     }
     setSidebarHoverOpen(false);
-  }, [clearHoverTimers]);
+    if (!useHelmStore.getState().sidebarPeekOpen && (instantRelease || !useHelmStore.getState().sidebarOverlayCovering)) {
+      releaseOverlayCoverNow();
+    }
+  }, [clearHoverTimers, releaseOverlayCoverNow]);
 
   const scheduleHoverOpen = useCallback(() => {
+    if (precaptureTimerRef.current === undefined) {
+      precaptureTimerRef.current = window.setTimeout(() => {
+        precaptureTimerRef.current = undefined;
+        if (!pointerInsideSidebarRef.current || !sidebarCollapsedRef.current || suppressHoverUntilLeaveRef.current) return;
+        void captureActiveTabSnapshot();
+      }, SIDEBAR_HOVER_PRECAPTURE_MS);
+    }
     if (hoverOpenTimerRef.current !== undefined) return;
     hoverOpenTimerRef.current = window.setTimeout(() => {
       hoverOpenTimerRef.current = undefined;
       if (!pointerInsideSidebarRef.current || !sidebarCollapsedRef.current || suppressHoverUntilLeaveRef.current) return;
       if (paletteOpenRef.current || modalOpen() || useHelmStore.getState().overlayModalCount > 0) return;
+      const st = useHelmStore.getState();
+      if (mainNativeVisible(st)) {
+        const tab = navTab(st);
+        if (!st.nativeBrowser?.captureSnapshot || (tab && st.sidebarOverlaySnapshot?.tabId === tab.tabId)) {
+          st.setSidebarOverlayCovering(true);
+        }
+      }
       setSidebarHoverOpen(true);
     }, SIDEBAR_HOVER_OPEN_MS);
-  }, []);
+  }, [captureActiveTabSnapshot]);
 
   const scheduleHoverClose = useCallback(() => {
     if (hoverCloseTimerRef.current !== undefined) return;
@@ -775,6 +887,10 @@ export function AppShell() {
         window.clearTimeout(hoverOpenTimerRef.current);
         hoverOpenTimerRef.current = undefined;
       }
+      if (precaptureTimerRef.current !== undefined) {
+        window.clearTimeout(precaptureTimerRef.current);
+        precaptureTimerRef.current = undefined;
+      }
       return;
     }
     scheduleHoverOpen();
@@ -788,7 +904,16 @@ export function AppShell() {
       window.clearTimeout(hoverOpenTimerRef.current);
       hoverOpenTimerRef.current = undefined;
     }
-    if (!sidebarHoverOpenRef.current) return;
+    if (precaptureTimerRef.current !== undefined) {
+      window.clearTimeout(precaptureTimerRef.current);
+      precaptureTimerRef.current = undefined;
+    }
+    if (!sidebarHoverOpenRef.current) {
+      if (!useHelmStore.getState().sidebarOverlayCovering) {
+        useHelmStore.getState().setSidebarOverlaySnapshot(null);
+      }
+      return;
+    }
     const related = event.relatedTarget instanceof Element ? event.relatedTarget : null;
     if (related?.closest("[data-sidebar-menu]") || document.querySelector("[data-sidebar-menu]")) return;
     scheduleHoverClose();
@@ -809,6 +934,10 @@ export function AppShell() {
         window.clearTimeout(hoverOpenTimerRef.current);
         hoverOpenTimerRef.current = undefined;
       }
+      if (precaptureTimerRef.current !== undefined) {
+        window.clearTimeout(precaptureTimerRef.current);
+        precaptureTimerRef.current = undefined;
+      }
       if (sidebarHoverOpenRef.current && !document.querySelector("[data-sidebar-menu]")) {
         scheduleHoverClose();
       }
@@ -823,23 +952,69 @@ export function AppShell() {
     };
   }, [mode, handleSidebarPointerMove, handleSidebarPointerLeave, scheduleHoverClose]);
 
-  useEffect(() => () => clearHoverTimers(), [clearHoverTimers]);
+  useEffect(() => () => {
+    clearHoverTimers();
+    clearOverlayCoverCloseTimer();
+    const st = useHelmStore.getState();
+    st.setSidebarOverlayCovering(false);
+    st.setSidebarOverlaySnapshot(null);
+  }, [clearHoverTimers, clearOverlayCoverCloseTimer]);
+
+  // Manage freeze-frame backdrop over native WebContentsViews during sidebar overlay open & close glide.
+  const prevOverlayExpandedRef = useRef(false);
+  useEffect(() => {
+    const wasExpanded = prevOverlayExpandedRef.current;
+    prevOverlayExpandedRef.current = overlayExpanded;
+    if (overlayExpanded) {
+      clearOverlayCoverCloseTimer();
+      instantOverlayReleaseRef.current = false;
+      const st = useHelmStore.getState();
+      if (!mainNativeVisible(st)) return;
+      if (st.sidebarOverlayCovering) return;
+      const tab = navTab(st);
+      if (!tab || !st.nativeBrowser?.captureSnapshot || st.sidebarOverlaySnapshot?.tabId === tab.tabId) {
+        st.setSidebarOverlayCovering(true);
+        return;
+      }
+      let cancelled = false;
+      void captureActiveTabSnapshot().finally(() => {
+        if (cancelled || !overlayExpandedRef.current) return;
+        const latest = useHelmStore.getState();
+        if (mainNativeVisible(latest)) latest.setSidebarOverlayCovering(true);
+      });
+      return () => { cancelled = true; };
+    }
+    if (!wasExpanded) return;
+    const st = useHelmStore.getState();
+    const reducedMotion = typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (!sidebarCollapsed || instantOverlayReleaseRef.current || !st.sidebarOverlayCovering || !mainNativeVisible(st) || reducedMotion) {
+      instantOverlayReleaseRef.current = false;
+      releaseOverlayCoverNow();
+      return;
+    }
+    clearOverlayCoverCloseTimer();
+    overlayCoverCloseTimerRef.current = window.setTimeout(() => {
+      overlayCoverCloseTimerRef.current = undefined;
+      if (!overlayExpandedRef.current) releaseOverlayCoverNow();
+    }, SIDEBAR_OVERLAY_CLOSE_MS);
+  }, [overlayExpanded, sidebarCollapsed, captureActiveTabSnapshot, clearOverlayCoverCloseTimer, releaseOverlayCoverNow]);
+
   useEffect(() => {
     if (!sidebarCollapsed && sidebarHoverOpen) {
-      dismissHoverOverlay(false);
+      dismissHoverOverlay(false, true);
     }
   }, [sidebarCollapsed, sidebarHoverOpen, dismissHoverOverlay]);
   useEffect(() => {
     if ((palette || overlayModalCount > 0) && (sidebarHoverOpen || hoverOpenTimerRef.current !== undefined)) {
-      dismissHoverOverlay(false);
+      dismissHoverOverlay(false, true);
     }
   }, [palette, overlayModalCount, sidebarHoverOpen, dismissHoverOverlay]);
   const prevNavKeyRef = useRef<string | undefined>(undefined);
   useEffect(() => {
     const key = `${section}|${threadId ?? ""}|${activeAppId ?? ""}|${activeBrowserTabId ?? ""}|${taskId ?? ""}|${settingsTab}`;
     if (prevNavKeyRef.current !== undefined && prevNavKeyRef.current !== key) {
-      if (sidebarHoverOpenRef.current || hoverOpenTimerRef.current !== undefined) {
-        dismissHoverOverlay(true);
+      if (sidebarHoverOpenRef.current || hoverOpenTimerRef.current !== undefined || useHelmStore.getState().sidebarOverlayCovering) {
+        dismissHoverOverlay(true, true);
       }
     }
     prevNavKeyRef.current = key;
@@ -933,10 +1108,11 @@ export function AppShell() {
         navDoubleTap.cancel();
         if (target && mainRef.current?.contains(target)) {
           const st = useHelmStore.getState();
+          instantOverlayReleaseRef.current = true;
           if (st.sidebarFocused || st.sidebarPeekOpen) st.closeSidebarFocus({ restoreScope: true, refocusTab: false });
-          if (sidebarHoverOpenRef.current || hoverOpenTimerRef.current !== undefined) dismissHoverOverlay(false);
+          if (sidebarHoverOpenRef.current || hoverOpenTimerRef.current !== undefined || st.sidebarOverlayCovering) dismissHoverOverlay(false, true);
         } else if (!inSidebar && !inSidebarMenu && sidebarHoverOpenRef.current) {
-          dismissHoverOverlay(false);
+          dismissHoverOverlay(false, true);
         }
       } else if (event.type === "pointermove" && sidebarHoverOpenRef.current && !inSidebar && !inSidebarMenu) {
         // Fallback when pointer moves out after closing a context menu or crossing directly over a native WebContentsView.
@@ -1172,8 +1348,10 @@ export function AppShell() {
 
   const currentPlatform = desktopPlatform();
   const isMacChrome = currentPlatform === "mac";
-  const railWidth = collapsedRailWidth(currentPlatform);
+  const showMacTrafficLights = isMacChrome && !windowFullScreen;
+  const railWidth = collapsedRailWidth(currentPlatform, windowFullScreen);
   const sidebarWidth = sidebarVisible ? sidebarPane.size : railWidth;
+  const collapsed = !sidebarVisible;
   const shortcutPrefix = macKeys ? "⌘" : "Ctrl+";
   const liveOnline = streamOnline && !notLoaded.length;
   const liveStatusText = liveOnline ? "Live" : "Syncing";
@@ -1182,12 +1360,12 @@ export function AppShell() {
   const peekOpen = sidebarCollapsed && sidebarPeekOpen;
   const openPalette = () => {
     if (sidebarFocused || sidebarPeekOpen) closeSidebarFocus({ restoreScope: false, refocusTab: false });
-    dismissHoverOverlay(true);
+    dismissHoverOverlay(true, true);
     setPalette(true);
   };
   const triggerAskHelm = () => {
     if (sidebarFocused || sidebarPeekOpen) closeSidebarFocus({ restoreScope: false, refocusTab: false });
-    dismissHoverOverlay(true);
+    dismissHoverOverlay(true, true);
     if (getDesktopBridge()?.pointAsk) {
       void startPointAsk().catch((e) => useHelmStore.getState().notify(errorText(e)));
     } else {
@@ -1195,11 +1373,11 @@ export function AppShell() {
     }
   };
   const pinFromOverlay = () => {
-    dismissHoverOverlay(false);
+    dismissHoverOverlay(false, true);
     pinSidebarOpen();
   };
   const collapsePinned = () => {
-    dismissHoverOverlay(true);
+    dismissHoverOverlay(true, true);
     toggleSidebarFromShell();
   };
   const onSidebarPointerMove = (event: ReactPointerEvent<HTMLElement>) => {
@@ -1211,10 +1389,14 @@ export function AppShell() {
   };
   const onSidebarPointerDown = (event: ReactPointerEvent<HTMLElement>) => {
     if (!sidebarVisible) {
-      // Direct click on a collapsed rail icon cancels any pending hover-hold expansion.
+      // Direct click on a collapsed rail icon cancels any pending hover-hold expansion & precapture.
       if (hoverOpenTimerRef.current !== undefined) {
         window.clearTimeout(hoverOpenTimerRef.current);
         hoverOpenTimerRef.current = undefined;
+      }
+      if (precaptureTimerRef.current !== undefined) {
+        window.clearTimeout(precaptureTimerRef.current);
+        precaptureTimerRef.current = undefined;
       }
       suppressHoverUntilLeaveRef.current = true;
       return;
@@ -1226,12 +1408,8 @@ export function AppShell() {
       }
     }
   };
-  const railUtilityBtn = (active = false) => cx(
-    "no-drag group relative flex size-9 shrink-0 items-center justify-center rounded-lg transition-colors duration-100",
-    active
-      ? "bg-active text-fg shadow-[0_1px_0_rgb(255_255_255/0.04)_inset]"
-      : "text-fg-3 hover:bg-hover hover:text-fg",
-  );
+  const rowPadLeft = collapsed && showMacTrafficLights ? "24px" : "10px";
+  const subPadLeft = collapsed && showMacTrafficLights ? "25px" : "11px";
 
   return <div className="relative flex h-full bg-canvas" style={{ ["--wc-pad" as string]: currentPlatform === "desktop" ? "100px" : "0px" }}>
     <div
@@ -1255,146 +1433,138 @@ export function AppShell() {
         onPointerMove={onSidebarPointerMove}
         onPointerLeave={onSidebarPointerLeave}
         onPointerDown={onSidebarPointerDown}
-        style={{ width: sidebarWidth }}
+        onTransitionEnd={(event) => {
+          if (event.target !== sidebarRef.current || event.propertyName !== "width") return;
+          if (!overlayExpandedRef.current && useHelmStore.getState().sidebarOverlayCovering) {
+            releaseOverlayCoverNow();
+          }
+        }}
+        style={{
+          width: sidebarWidth,
+          ["--sidebar-row-pl" as string]: rowPadLeft,
+          ["--sidebar-sub-pl" as string]: subPadLeft,
+        }}
         className={cx(
           "absolute inset-y-0 left-0 z-30 flex min-h-0 shrink-0 flex-col overflow-hidden border-r bg-rail",
-          !sidebarVisible && (isMacChrome ? "w-[76px]" : "w-[56px]"),
+          collapsed && (showMacTrafficLights ? "w-[84px]" : "w-[56px]"),
           overlayExpanded
             ? "border-line-2 shadow-[8px_0_28px_rgb(0_0_0/0.32)]"
             : "border-line",
           !sidebarPane.dragging && "transition-[width,box-shadow] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none",
-          sidebarFocused && "ring-1 ring-inset ring-[color-mix(in_srgb,var(--c-fg)_18%,transparent)]",
         )}
       >
-        {sidebarVisible ? (
-          <div key="expanded" style={{ width: sidebarPane.size, minWidth: sidebarPane.size }}
-            className="flex min-h-0 flex-1 flex-col whitespace-nowrap animate-fade-in motion-reduce:animate-none">
-            <div data-sidebar-header className={cx("flex h-[52px] shrink-0 items-center pr-2.5", !isMacChrome && "pl-2.5")}>
-              {isMacChrome && <div data-drag-region data-sidebar-drag-spacer className="h-full w-[80px] shrink-0" />}
-              <NavHistoryButtons />
-              <div data-drag-region className="h-full flex-1" />
-              <div className="flex shrink-0 items-center gap-1">
-                <button type="button" data-no-drag onClick={() => openSettings("pods")} title={liveTooltip}
-                  className="no-drag flex h-6 shrink-0 items-center gap-1.5 rounded-md px-1.5 text-2xs text-fg-3 hover:bg-hover hover:text-fg-2">
-                  <Dot tone={liveOnline ? "ok" : "warn"} />{liveStatusText}
-                </button>
-                {overlayExpanded
-                  ? <button type="button" data-no-drag data-sidebar-toggle="pin" className="no-drag icon-btn size-6 shrink-0 text-fg-3 hover:text-fg"
-                    title={`Pin sidebar open (${shortcutPrefix}\\)`} aria-label="Pin sidebar open" onClick={pinFromOverlay}>
-                    <Pin size={13} />
+        <div
+          data-sidebar-rail={collapsed || undefined}
+          className="flex min-h-0 w-full flex-1 flex-col whitespace-nowrap"
+        >
+          <div data-sidebar-header className={cx("flex h-[52px] shrink-0 items-center overflow-hidden pr-2", !showMacTrafficLights && "pl-2.5")}>
+            {showMacTrafficLights && (
+              <div
+                data-drag-region
+                data-sidebar-drag-spacer
+                data-rail-drag-spacer
+                className="h-full w-[84px] shrink-0"
+              />
+            )}
+            {sidebarVisible ? (
+              <>
+                <NavHistoryButtons />
+                <div data-drag-region className="h-full flex-1" />
+                <div className="flex shrink-0 items-center gap-1 animate-fade-in motion-reduce:animate-none">
+                  <button type="button" data-no-drag onClick={() => openSettings("pods")} title={liveTooltip}
+                    className="no-drag flex h-6 shrink-0 items-center gap-1.5 rounded-md px-1.5 text-2xs text-fg-3 hover:bg-hover hover:text-fg-2">
+                    <Dot tone={liveOnline ? "ok" : "warn"} />{liveStatusText}
                   </button>
-                  : <button type="button" data-no-drag data-sidebar-toggle="collapse" className="no-drag icon-btn size-6 shrink-0 text-fg-3 hover:text-fg"
-                    title={`Collapse sidebar (${shortcutPrefix}\\)`} aria-label="Collapse sidebar" onClick={collapsePinned}>
-                    <PanelLeftClose size={14} />
-                  </button>}
-              </div>
-            </div>
-            <div className="px-2.5 pt-1 pb-3">
-              <button type="button" data-no-drag onClick={openPalette}
-                className="no-drag flex h-8 w-full items-center gap-2.5 rounded-lg border border-line bg-field px-2 text-sm text-fg-3 transition-colors hover:border-line-2 hover:text-fg-2">
-                <Search size={15} className="shrink-0" /><span className="flex-1 text-left">Search</span><Kbd>{mod}</Kbd><Kbd>P</Kbd>
-              </button>
-            </div>
-            <div className="flex min-h-0 flex-1 flex-col overflow-y-auto pb-3" data-sidebar-nav-region data-agents-waiting={agentsWaiting || undefined}>
-              <NavScopeFrame>
-                <PrimaryNav boardWaiting={boardWaiting} />
-                <AgentsNav />
-              </NavScopeFrame>
-            </div>
-            <UpdatePill />
-            <SyncProgressPill />
-            <div className="flex flex-col gap-px border-t border-line p-2.5" data-sidebar-nav-region>
-              <button type="button" data-no-drag onClick={triggerAskHelm}
-                title={askShortcut ? `Ask Helm  ${askShortcut}` : "Ask Helm"}
-                data-ask-agent-sidebar className="no-drag group flex h-[30px] w-full items-center gap-2.5 rounded-md px-2 text-[13px] font-medium text-fg-2 transition-colors duration-100 hover:bg-hover hover:text-fg">
-                <Sparkles size={15} strokeWidth={1.75} className="shrink-0 text-fg-3 group-hover:text-fg-2" /><span className="flex-1 text-left">Ask Helm</span>
-                {askShortcut && (navModHeld
+                  {overlayExpanded
+                    ? <button type="button" data-no-drag data-sidebar-toggle="pin" className="no-drag icon-btn size-6 shrink-0 text-fg-3 hover:text-fg"
+                      title={`Pin sidebar open (${shortcutPrefix}\\)`} aria-label="Pin sidebar open" onClick={pinFromOverlay}>
+                      <Pin size={13} />
+                    </button>
+                    : <button type="button" data-no-drag data-sidebar-toggle="collapse" className="no-drag icon-btn size-6 shrink-0 text-fg-3 hover:text-fg"
+                      title={`Collapse sidebar (${shortcutPrefix}\\)`} aria-label="Collapse sidebar" onClick={collapsePinned}>
+                      <PanelLeftClose size={14} />
+                    </button>}
+                </div>
+              </>
+            ) : (
+              !showMacTrafficLights && <div data-drag-region data-rail-drag-spacer className="h-full flex-1" />
+            )}
+          </div>
+          <div className="shrink-0 px-2.5 pt-1 pb-3">
+            <button type="button" data-no-drag data-collapsed-search={collapsed || undefined} onClick={openPalette}
+              title={`Search (${shortcutPrefix}P)`} aria-label="Search"
+              className="no-drag relative flex h-8 w-full items-center gap-2.5 overflow-hidden rounded-lg border border-line bg-field pl-[var(--sidebar-row-pl,10px)] pr-2 text-sm whitespace-nowrap text-fg-3 transition-[padding-left,border-color,color,background-color] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] hover:border-line-2 hover:bg-hover hover:text-fg-2 motion-reduce:transition-none">
+              <span className="relative inline-flex size-4 shrink-0 items-center justify-center">
+                <Search size={15} className="shrink-0" />
+              </span>
+              <span className={cx("flex-1 text-left transition-opacity duration-150", collapsed && "pointer-events-none opacity-0")}>Search</span>
+              {!collapsed && <><Kbd>{mod}</Kbd><Kbd>P</Kbd></>}
+              {collapsed && navModHeld && (
+                <span aria-hidden data-search-badge={`${shortcutPrefix}P`}
+                  className="pointer-events-none absolute right-0.5 bottom-0.5 z-10 inline-flex h-[14px] items-center rounded-[4px] border border-line-2 bg-raised px-1 font-mono text-[9px] leading-none tabular-nums text-fg-2 shadow-[0_1px_0_rgb(0_0_0/0.12)] animate-fade-in">
+                  {shortcutPrefix}P
+                </span>
+              )}
+            </button>
+          </div>
+          <div
+            className={cx("flex min-h-0 flex-1 flex-col overflow-x-hidden overflow-y-auto pb-3",
+              collapsed && "[scrollbar-width:none] [&::-webkit-scrollbar]:hidden")}
+            data-sidebar-nav-region
+            data-agents-waiting={agentsWaiting || undefined}
+          >
+            <NavScopeFrame collapsed={collapsed}>
+              <PrimaryNav boardWaiting={boardWaiting} collapsed={collapsed} />
+              <AgentsNav collapsed={collapsed} />
+            </NavScopeFrame>
+          </div>
+          <UpdatePill collapsed={collapsed} />
+          <SyncProgressPill collapsed={collapsed} />
+          <div data-rail-utilities className="flex shrink-0 flex-col gap-px border-t border-line p-2.5" data-sidebar-nav-region>
+            <button type="button" data-no-drag onClick={triggerAskHelm}
+              title={askShortcut ? `Ask Helm  ${askShortcut}` : "Ask Helm"} aria-label="Ask Helm"
+              data-ask-agent-sidebar
+              className="no-drag group relative flex h-[30px] w-full items-center gap-2.5 overflow-hidden rounded-md pl-[var(--sidebar-row-pl,10px)] pr-2 text-[13px] font-medium whitespace-nowrap text-fg-2 transition-[padding-left,background-color,color] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] hover:bg-hover hover:text-fg motion-reduce:transition-none">
+              <span className="relative inline-flex size-4 shrink-0 items-center justify-center">
+                <Sparkles size={15} strokeWidth={1.75} className="shrink-0 text-fg-3 group-hover:text-fg-2" />
+              </span>
+              <span className={cx("flex-1 text-left transition-opacity duration-150", collapsed && "pointer-events-none opacity-0")}>Ask Helm</span>
+              {collapsed
+                ? (askShortcut && navModHeld && (
+                  <span aria-hidden data-ask-helm-badge={askShortcut}
+                    className="pointer-events-none absolute right-0.5 bottom-0.5 z-10 inline-flex h-[14px] items-center rounded-[4px] border border-line-2 bg-raised px-1 font-mono text-[9px] leading-none tabular-nums text-fg shadow-[0_1px_0_rgb(0_0_0/0.12)] animate-fade-in">
+                    {askShortcut}
+                  </span>
+                ))
+                : (askShortcut && (navModHeld
                   ? <span aria-hidden data-ask-helm-badge={askShortcut}
                     className="inline-flex h-4 shrink-0 items-center rounded-[4px] border border-line-2 bg-raised px-1 font-mono text-2xs leading-none tabular-nums text-fg shadow-[0_1px_0_rgb(0_0_0/0.12)] animate-fade-in">
                     {askShortcut}
                   </span>
                   : <span aria-hidden data-ask-helm-hint={askShortcut} className="inline-flex shrink-0 items-center opacity-60 transition-opacity group-hover:opacity-100">
                     <Kbd>{askShortcut}</Kbd>
-                  </span>)}
-              </button>
-              <button type="button" data-no-drag onClick={() => openSettings("quiet")}
-                className="no-drag group flex h-[30px] w-full items-center gap-2.5 rounded-md px-2 text-[13px] font-medium text-fg-2 transition-colors duration-100 hover:bg-hover hover:text-fg">
-                <MoonStar size={15} strokeWidth={1.75} className="shrink-0 text-fg-3 group-hover:text-fg-2" /><span className="flex-1 text-left">Quiet Time</span>
-                <span className={cx("pill", quietActive ? "pill-info" : "")}>{quietActive ? "On" : quiet.enabled ? `${String(quiet.startHour).padStart(2, "0")}–${String(quiet.endHour).padStart(2, "0")}` : "Off"}</span>
-              </button>
-              <NavItem icon={Video} label="Clips" active={section === "clips"} shortcut={`⇧${mod}2`} sectionId="clips" popoutKey={popoutKeyForSection("clips")} onClick={() => navigate("clips")} />
-              <NavItem icon={Settings2} label="Settings" active={section === "settings"} shortcut={`${mod},`} sectionId="settings" popoutKey={popoutKeyForSection("settings")} onClick={() => openSettings()} />
-            </div>
-          </div>
-        ) : (
-          <div key="collapsed" data-sidebar-rail style={{ width: railWidth, minWidth: railWidth }}
-            className="flex min-h-0 flex-1 flex-col items-center animate-fade-in motion-reduce:animate-none">
-            {isMacChrome && <div data-drag-region data-rail-drag-spacer className="h-[44px] w-full shrink-0" />}
-            <div data-rail-top-controls data-no-drag className={cx("no-drag flex w-full shrink-0 flex-col items-center gap-1.5 border-b border-line pb-2", isMacChrome ? "pt-0.5" : "pt-2")}>
-              <div className="flex items-center justify-center gap-0.5">
-                <button type="button" data-no-drag data-sidebar-toggle="expand"
-                  className="no-drag flex size-7 items-center justify-center rounded-md text-fg-3 transition-colors duration-100 hover:bg-hover hover:text-fg"
-                  title={`Expand sidebar (${shortcutPrefix}\\)`} aria-label="Expand sidebar" onClick={() => setSidebarCollapsed(false)}>
-                  <PanelLeftOpen size={15} />
-                </button>
-                <button type="button" data-no-drag data-collapsed-status
-                  className="no-drag flex size-5 items-center justify-center rounded-md transition-colors duration-100 hover:bg-hover"
-                  title={liveTooltip} aria-label={`${podName} · ${liveStatusText}. Open Settings → Pods & Mesh`} onClick={() => openSettings("pods")}>
-                  <Dot tone={liveOnline ? "ok" : "warn"} />
-                </button>
-              </div>
-              <button type="button" data-no-drag data-collapsed-search
-                className="no-drag relative flex size-9 shrink-0 items-center justify-center rounded-lg border border-line bg-field text-fg-3 transition-colors duration-100 hover:border-line-2 hover:bg-hover hover:text-fg"
-                title={`Search (${shortcutPrefix}P)`} aria-label="Search" onClick={openPalette}>
-                <Search size={15} />
-                {navModHeld && (
-                  <span aria-hidden data-search-badge={`${shortcutPrefix}P`}
-                    className="pointer-events-none absolute -right-1 -bottom-1 z-10 inline-flex h-[15px] items-center rounded-[4px] border border-line-2 bg-raised px-1 font-mono text-[9.5px] leading-none tabular-nums text-fg-2 shadow-[0_1px_0_rgb(0_0_0/0.12)] animate-fade-in">
-                    {shortcutPrefix}P
-                  </span>
-                )}
-              </button>
-            </div>
-            <div className="flex min-h-0 w-full flex-1 flex-col items-center overflow-x-hidden overflow-y-auto py-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
-              data-sidebar-nav-region data-agents-waiting={agentsWaiting || undefined}>
-              <CollapsedSidebarNav boardWaiting={boardWaiting} />
-            </div>
-            <div data-rail-utilities data-sidebar-nav-region className="flex w-full shrink-0 flex-col items-center gap-1 border-t border-line py-2">
-              <button type="button" data-no-drag onClick={triggerAskHelm}
-                title={askShortcut ? `Ask Helm (${askShortcut})` : "Ask Helm"} aria-label="Ask Helm"
-                data-ask-agent-sidebar className={railUtilityBtn()}>
-                <Sparkles size={16} strokeWidth={1.75} />
-                {askShortcut && navModHeld && (
-                  <span aria-hidden data-ask-helm-badge={askShortcut}
-                    className="pointer-events-none absolute -right-1 -bottom-1 z-10 inline-flex h-[15px] items-center rounded-[4px] border border-line-2 bg-raised px-1 font-mono text-[9.5px] leading-none tabular-nums text-fg shadow-[0_1px_0_rgb(0_0_0/0.12)] animate-fade-in">
-                    {askShortcut}
-                  </span>
-                )}
-              </button>
-              <button type="button" data-no-drag data-rail-quiet-time onClick={() => openSettings("quiet")}
-                title={quietActive ? "Quiet Time (On)" : quiet.enabled ? `Quiet Time (${String(quiet.startHour).padStart(2, "0")}–${String(quiet.endHour).padStart(2, "0")})` : "Quiet Time"}
-                aria-label="Quiet Time" className={railUtilityBtn()}>
-                <MoonStar size={16} strokeWidth={quietActive ? 2 : 1.75} className={quietActive ? "text-info" : undefined} />
-                {(quietActive || quiet.enabled) && (
+                  </span>))}
+            </button>
+            <button type="button" data-no-drag data-rail-quiet-time onClick={() => openSettings("quiet")}
+              title={quietActive ? "Quiet Time (On)" : quiet.enabled ? `Quiet Time (${String(quiet.startHour).padStart(2, "0")}–${String(quiet.endHour).padStart(2, "0")})` : "Quiet Time"}
+              aria-label="Quiet Time"
+              className="no-drag group relative flex h-[30px] w-full items-center gap-2.5 overflow-hidden rounded-md pl-[var(--sidebar-row-pl,10px)] pr-2 text-[13px] font-medium whitespace-nowrap text-fg-2 transition-[padding-left,background-color,color] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] hover:bg-hover hover:text-fg motion-reduce:transition-none">
+              <span className="relative inline-flex size-4 shrink-0 items-center justify-center">
+                <MoonStar size={15} strokeWidth={quietActive ? 2 : 1.75} className={cx("shrink-0", quietActive ? "text-info" : "text-fg-3 group-hover:text-fg-2")} />
+                {collapsed && (quietActive || quiet.enabled) && (
                   <span data-quiet-indicator={quietActive ? "active" : "scheduled"} role="img"
                     aria-label={quietActive ? "Quiet Time active" : "Quiet Time enabled"}
-                    className={cx("pointer-events-none absolute top-1 right-1 size-2 rounded-full ring-2 ring-rail",
+                    className={cx("pointer-events-none absolute -top-0.5 -right-1 size-2 rounded-full ring-2 ring-rail",
                       quietActive ? "bg-info" : "bg-info/60")} />
                 )}
-              </button>
-              <button type="button" data-no-drag data-rail-clips onClick={() => navigate("clips")}
-                aria-current={section === "clips" ? "page" : undefined}
-                title={`Clips (⇧${shortcutPrefix}2)`} aria-label="Clips" className={railUtilityBtn(section === "clips")}>
-                <Video size={16} strokeWidth={section === "clips" ? 2 : 1.75} />
-              </button>
-              <button type="button" data-no-drag data-rail-settings onClick={() => openSettings()}
-                aria-current={section === "settings" ? "page" : undefined}
-                title={`Settings (${shortcutPrefix},)`} aria-label="Settings" className={railUtilityBtn(section === "settings")}>
-                <Settings2 size={16} strokeWidth={section === "settings" ? 2 : 1.75} />
-              </button>
-            </div>
+              </span>
+              <span className={cx("flex-1 text-left transition-opacity duration-150", collapsed && "pointer-events-none opacity-0")}>Quiet Time</span>
+              {!collapsed && <span className={cx("pill", quietActive ? "pill-info" : "")}>{quietActive ? "On" : quiet.enabled ? `${String(quiet.startHour).padStart(2, "0")}–${String(quiet.endHour).padStart(2, "0")}` : "Off"}</span>}
+            </button>
+            <NavItem icon={Video} label="Clips" collapsed={collapsed} railAttr="clips" active={section === "clips"} shortcut={`⇧${mod}2`} sectionId="clips" popoutKey={popoutKeyForSection("clips")} onClick={() => navigate("clips")} />
+            <NavItem icon={Settings2} label="Settings" collapsed={collapsed} railAttr="settings" active={section === "settings"} shortcut={`${mod},`} sectionId="settings" popoutKey={popoutKeyForSection("settings")} onClick={() => openSettings()} />
           </div>
-        )}
+        </div>
       </aside>
     </div>
     {!sidebarCollapsed && (

@@ -13,9 +13,9 @@ import { useHelmStore, type HelmState } from "../store/useHelmStore";
  * (the page is already loaded: popping out Slack must not flash a blank window while the shell connects).
  */
 export const nativeViewportHidden = (
-  state: Pick<HelmState, "overlayModalCount" | "section" | "mode"> & Partial<Pick<HelmState, "popoutTarget" | "nativeBrowser">>,
+  state: Pick<HelmState, "overlayModalCount" | "section" | "mode"> & Partial<Pick<HelmState, "popoutTarget" | "nativeBrowser" | "sidebarOverlayCovering">>,
 ): boolean => {
-  if (state.overlayModalCount > 0 || (state.section !== "browser" && state.section !== "app")) return true;
+  if (state.overlayModalCount > 0 || state.sidebarOverlayCovering || (state.section !== "browser" && state.section !== "app")) return true;
   if (isBrowserPopoutTarget(state.popoutTarget) && !!state.nativeBrowser) return false;
   return state.mode !== "live";
 };

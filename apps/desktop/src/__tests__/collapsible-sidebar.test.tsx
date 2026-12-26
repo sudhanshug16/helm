@@ -26,6 +26,7 @@ import {
   macKeys,
   SIDEBAR_HOVER_CLOSE_MS,
   SIDEBAR_HOVER_OPEN_MS,
+  SIDEBAR_OVERLAY_CLOSE_MS,
   SIDEBAR_RAIL_WIDTH_DEFAULT,
   SIDEBAR_RAIL_WIDTH_MAC,
   toastPlacement,
@@ -93,6 +94,8 @@ const cleanShellState = {
   overlayModalCount: 0,
   sidebarPeekOpen: false,
   sidebarFocused: false,
+  sidebarOverlayCovering: false,
+  sidebarOverlaySnapshot: null,
   navModHeld: false,
   roles: [role],
   defaultRoleId: role.id,
@@ -202,12 +205,13 @@ describe("persistent collapsed icon rail, macOS geometry, smooth transitions & z
     expect(collapsedRailWidth("web")).toBe(SIDEBAR_RAIL_WIDTH_DEFAULT);
     expect(collapsedRailWidth("desktop")).toBe(SIDEBAR_RAIL_WIDTH_DEFAULT);
     expect(collapsedRailWidth("mac")).toBe(SIDEBAR_RAIL_WIDTH_MAC);
+    expect(collapsedRailWidth("mac", true)).toBe(SIDEBAR_RAIL_WIDTH_DEFAULT);
 
     const html = renderToStaticMarkup(<AppShell />);
     const asideTag = html.match(/<aside[^>]*>/)?.[0] ?? "";
     expect(asideTag).toContain('data-app-sidebar="true"');
     expect(asideTag).toContain('data-sidebar-collapsed="true"');
-    expect(asideTag).toContain('style="width:56px"');
+    expect(asideTag).toContain('style="width:56px;--sidebar-row-pl:10px;--sidebar-sub-pl:11px"');
     expect(asideTag).toContain("w-[56px]");
     expect(asideTag).toContain("shrink-0");
     expect(asideTag).toContain("overflow-hidden");
@@ -222,11 +226,10 @@ describe("persistent collapsed icon rail, macOS geometry, smooth transitions & z
     expect(html).not.toContain("data-sidebar-collapsed-controls");
     expect(html).not.toContain("--left-chrome-pad");
 
-    // Top controls: Expand toggle, Live status dot with rich pod tooltip, Search button.
-    expect(html).toContain('data-sidebar-toggle="expand"');
-    expect(html).toContain('data-collapsed-status="true"');
+    // Collapsed rail omits the redundant Expand & Live buttons (hovering opens the header with Live & Pin); keeps Search.
+    expect(html).not.toContain('data-sidebar-toggle="expand"');
+    expect(html).not.toContain('data-collapsed-status="true"');
     expect(html).toContain('data-collapsed-search="true"');
-    expect(html).toContain("Mac Studio · Live · https://pod.tailnet.ts.net:4242");
 
     // Middle rail: Workspace items (Slack, Browser with tab count, Board, Apps), Chat, divider + Projects.
     expect(html).toContain('data-rail-item="app:app_slack"');
@@ -250,7 +253,7 @@ describe("persistent collapsed icon rail, macOS geometry, smooth transitions & z
     expect(html).not.toContain("Open pod connection settings.");
   });
 
-  test("renders 76px collapsed icon rail with 44px macOS traffic-light drag spacer on macOS Electron", () => {
+  test("renders 84px symmetric collapsed icon rail with 52px macOS traffic-light drag header on macOS Electron", () => {
     window.helmDesktop = { platform: "darwin", onShortcut: () => () => {} } as unknown as HelmDesktopBridge;
     renderState({ ...cleanShellState, webApps: [slackApp], projects: [projectAlpha] });
 
@@ -258,9 +261,10 @@ describe("persistent collapsed icon rail, macOS geometry, smooth transitions & z
     const asideTag = html.match(/<aside[^>]*>/)?.[0] ?? "";
     expect(asideTag).toContain('data-app-sidebar="true"');
     expect(asideTag).toContain('data-sidebar-collapsed="true"');
-    expect(asideTag).toContain('style="width:76px"');
-    expect(asideTag).toContain("w-[76px]");
-    expect(html).toContain('data-drag-region="true" data-rail-drag-spacer="true" class="h-[44px] w-full shrink-0"');
+    expect(asideTag).toContain('style="width:84px;--sidebar-row-pl:24px;--sidebar-sub-pl:25px"');
+    expect(asideTag).toContain("w-[84px]");
+    expect(html).toContain('data-drag-region="true" data-sidebar-drag-spacer="true" data-rail-drag-spacer="true" class="h-full w-[84px] shrink-0"');
+    expect(html).not.toContain('data-sidebar-toggle="expand"');
     expect(html).not.toContain("data-sidebar-collapsed-controls");
     expect(html).not.toContain("--left-chrome-pad");
   });
@@ -352,6 +356,9 @@ describe("persistent collapsed icon rail, macOS geometry, smooth transitions & z
     expect(asideTag).toContain('data-sidebar-collapsed="false"');
     expect(asideTag).toContain('data-sidebar-peek="true"');
     expect(asideTag).toContain('data-sidebar-focused="true"');
+    // Clean single focus indicator: no outer inset ring on <aside> or nested NavScopeFrame ring when sidebarFocused.
+    expect(asideTag).not.toContain("ring-1");
+    expect(peekHtml).not.toContain('bg-hover/30 ring-1 ring-inset');
     expect(asideTag).not.toContain("fixed");
     expect(asideTag).toContain("transition-[width,box-shadow]");
     expect(asideTag).toContain("overflow-hidden");
@@ -502,9 +509,6 @@ describe("direct icon clicks & navModHeld keycaps in collapsed icon rail", () =>
     await click(container.querySelector<HTMLButtonElement>("[data-rail-quiet-time]")!);
     expect(useHelmStore.getState()).toMatchObject({ section: "settings", settingsTab: "quiet" });
 
-    await click(container.querySelector<HTMLButtonElement>("[data-collapsed-status]")!);
-    expect(useHelmStore.getState()).toMatchObject({ section: "settings", settingsTab: "pods" });
-
     await click(container.querySelector<HTMLButtonElement>("[data-rail-settings]")!);
     expect(useHelmStore.getState().section).toBe("settings");
 
@@ -564,6 +568,9 @@ describe("macOS drag-region clickability regression", () => {
     expect(css).toContain('[data-drag-region] [role="button"]');
     expect(css).toContain("[data-no-drag]");
     expect(css).toContain("-webkit-app-region: no-drag");
+    // Sidebar focus uses clean unclipped inset highlight instead of the global clipped 2px outer outline.
+    expect(css).toContain("[data-app-sidebar] button:focus-visible");
+    expect(css).toContain("outline: none;");
   });
 
   test("top-bar and rail interactive controls are never inside an un-exempted drag region or overlapped by a fixed cluster on macOS", async () => {
@@ -577,7 +584,7 @@ describe("macOS drag-region clickability regression", () => {
     expect(dragSpacer?.getAttribute("data-drag-region")).toBe("true");
     expect(dragSpacer?.querySelector("button")).toBeNull();
 
-    const collapsedControls = container.querySelectorAll<HTMLButtonElement>("[data-sidebar-rail] button");
+    const collapsedControls = container.querySelectorAll<HTMLButtonElement>("[data-sidebar-rail] button:not(.icon-btn)");
     expect(collapsedControls.length).toBeGreaterThanOrEqual(8);
     for (const button of collapsedControls) {
       expect(button.closest("[data-drag-region]")).toBeNull();
@@ -974,48 +981,90 @@ describe("hover-hold overlay expansion of collapsed sidebar", () => {
     expect(aside().getAttribute("data-sidebar-collapsed")).toBe("true");
   });
 
-  test("NativeBrowserViewport clips WebContentsView left bound when overlay sidebar extends over it", async () => {
+  test("unified sidebar keeps the exact same DOM button nodes across collapsed, hover-overlay, and pinned states (zero remount or scroll reset)", async () => {
+    renderState({
+      ...cleanShellState,
+      webApps: [slackApp],
+      browserTabs: [tab({ tabId: 1, title: "Docs" }), tab({ tabId: 2, title: "PRs" })],
+      projects: [projectAlpha],
+    });
+    await dom.mount(<AppShell />);
+
+    const aside = () => document.querySelector<HTMLElement>("[data-app-sidebar]")!;
+    const boardBefore = document.querySelector<HTMLButtonElement>('[data-rail-item="section:board"]')!;
+    const scrollBefore = document.querySelector<HTMLElement>("[data-sidebar-nav-region]")!;
+    expect(boardBefore).not.toBeNull();
+
+    await act(async () => {
+      aside().dispatchEvent(new window.PointerEvent("pointerenter", { bubbles: false, pointerType: "mouse" }));
+      aside().dispatchEvent(new window.PointerEvent("pointermove", { bubbles: true, pointerType: "mouse" }));
+      await wait(SIDEBAR_HOVER_OPEN_MS + 60);
+    });
+    expect(aside().getAttribute("data-sidebar-overlay")).toBe("true");
+    expect(document.querySelector<HTMLButtonElement>('[data-rail-item="section:board"]')).toBe(boardBefore);
+    expect(document.querySelector<HTMLElement>("[data-sidebar-nav-region]")).toBe(scrollBefore);
+
+    await click(document.querySelector<HTMLButtonElement>('[data-sidebar-toggle="pin"]')!);
+    expect(document.querySelector<HTMLButtonElement>('[data-rail-item="section:board"]')).toBe(boardBefore);
+    expect(document.querySelector<HTMLElement>("[data-sidebar-nav-region]")).toBe(scrollBefore);
+  });
+
+  test("NativeBrowserViewport uses freeze-frame snapshot during sidebar overlay without resizing or pushing WebContentsView", async () => {
     const calls: DesktopTabBounds[] = [];
+    const snapshotsRequested: number[] = [];
+    const fakeDataUrl = "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/";
     const native = {
       setBounds: (bounds: DesktopTabBounds) => calls.push(bounds),
+      captureSnapshot: async (tabId: number) => { snapshotsRequested.push(tabId); return fakeDataUrl; },
+      openDevTools: async () => {},
     } as unknown as DesktopBrowserApi;
-    const observers: Array<{ target: Element; cb: ResizeObserverCallback }> = [];
-    const SavedRO = globalThis.ResizeObserver;
-    globalThis.ResizeObserver = class {
-      constructor(private cb: ResizeObserverCallback) {}
-      observe(target: Element) { observers.push({ target, cb: this.cb }); }
-      unobserve() {}
-      disconnect() {}
-    } as unknown as typeof ResizeObserver;
 
-    try {
-      let sidebarRight = 76;
-      const fakeAside = document.createElement("aside");
-      fakeAside.setAttribute("data-app-sidebar", "");
-      fakeAside.getBoundingClientRect = () =>
-        ({ left: 0, top: 0, right: sidebarRight, bottom: 900, width: sidebarRight, height: 900, x: 0, y: 0, toJSON: () => ({}) }) as DOMRect;
-      document.body.appendChild(fakeAside);
+    renderState({
+      ...cleanShellState,
+      section: "app",
+      activeAppId: "app_slack",
+      webApps: [slackApp],
+      browserTabs: [tab({ tabId: 7, appId: "app_slack", url: "https://app.slack.com/", title: "Slack" })],
+      nativeBrowser: native,
+      refreshBrowserState: async () => {},
+    });
+    await dom.mount(<AppShell />);
 
-      renderState({ ...cleanShellState, section: "browser", nativeBrowser: native });
-      await dom.mount(<NativeBrowserViewport tabId={7} />);
-      const vp = document.querySelector<HTMLElement>('[data-native-tab="7"]')!;
-      vp.getBoundingClientRect = () =>
-        ({ left: 76, top: 44, right: 1440, bottom: 900, width: 1364, height: 856, x: 76, y: 44, toJSON: () => ({}) }) as DOMRect;
+    const aside = () => document.querySelector<HTMLElement>("[data-app-sidebar]")!;
+    const vp = () => document.querySelector<HTMLElement>('[data-native-tab="7"]')!;
+    vp().getBoundingClientRect = () =>
+      ({ left: 56, top: 44, right: 1440, bottom: 900, width: 1384, height: 856, x: 56, y: 44, toJSON: () => ({}) }) as DOMRect;
+    calls.length = 0;
 
-      // Collapsed rail: right === left (76), so full width (1364).
-      sidebarRight = 76;
-      observers.forEach((o) => o.cb([], {} as ResizeObserver));
-      expect(calls.at(-1)).toEqual({ tabId: 7, x: 76, y: 44, width: 1364, height: 856, visible: true });
+    // Hover over collapsed rail: precaptures snapshot and hides native WebContentsView WITHOUT shrinking its width!
+    await act(async () => {
+      aside().dispatchEvent(new window.PointerEvent("pointerenter", { bubbles: false, pointerType: "mouse" }));
+      aside().dispatchEvent(new window.PointerEvent("pointermove", { bubbles: true, pointerType: "mouse" }));
+      await wait(SIDEBAR_HOVER_OPEN_MS + 80);
+    });
+    expect(snapshotsRequested).toEqual([7]);
+    expect(useHelmStore.getState().sidebarOverlayCovering).toBe(true);
+    expect(calls.some((c) => c.visible && c.width < 1384)).toBe(false);
+    expect(calls.at(-1)).toEqual({ tabId: 7, x: 0, y: 0, width: 0, height: 0, visible: false });
+    const img = document.querySelector<HTMLImageElement>('[data-native-tab-snapshot="7"]');
+    expect(img).not.toBeNull();
+    expect(img?.getAttribute("src")).toBe(fakeDataUrl);
 
-      // Hover overlay expands sidebar to 228px: WebContentsView clips cleanly to x=228, width=1212.
-      sidebarRight = 228;
-      observers.forEach((o) => o.cb([], {} as ResizeObserver));
-      expect(calls.at(-1)).toEqual({ tabId: 7, x: 228, y: 44, width: 1212, height: 856, visible: true });
+    // Leave sidebar -> hover close grace collapses overlay while freeze-frame stays up during the 200ms slide-back.
+    await act(async () => {
+      aside().dispatchEvent(new window.PointerEvent("pointerleave", { bubbles: false, pointerType: "mouse" }));
+      await wait(SIDEBAR_HOVER_CLOSE_MS + 40);
+    });
+    expect(aside().getAttribute("data-sidebar-collapsed")).toBe("true");
+    expect(useHelmStore.getState().sidebarOverlayCovering).toBe(true);
 
-      fakeAside.remove();
-    } finally {
-      globalThis.ResizeObserver = SavedRO;
-    }
+    // After the close transition completes, live WebContentsView restores at its exact full 1384px width.
+    await act(async () => {
+      await wait(SIDEBAR_OVERLAY_CLOSE_MS + 60);
+    });
+    expect(useHelmStore.getState().sidebarOverlayCovering).toBe(false);
+    expect(document.querySelector('[data-native-tab-snapshot="7"]')).toBeNull();
+    expect(calls.at(-1)).toEqual({ tabId: 7, x: 56, y: 44, width: 1384, height: 856, visible: true });
   });
 });
 
@@ -1109,6 +1158,32 @@ describe("Electron shortcut forwarding (⌘\\) & focusShellForSender", () => {
       // focusShellForSender invokes host focusShell + focuses shell webContents.
       proto.focusShellForSender!.call(self, undefined);
       expect(shellFocused).toBeGreaterThanOrEqual(2);
+
+      // captureTabSnapshot captures a visible tab as a JPEG data URL and returns null when hidden or unknown.
+      let visible = true;
+      const fakeTab = {
+        info: { tabId: 9, url: "https://app.slack.com/" },
+        view: {
+          getVisible: () => visible,
+          webContents: {
+            isDestroyed: () => false,
+            capturePage: async () => ({ isEmpty: () => false, toJPEG: () => Buffer.from("fake-jpeg") }),
+          },
+        },
+      };
+      const captureHost = Object.assign(Object.create(proto), {
+        disposed: false,
+        tabs: new Map([[9, fakeTab]]),
+        popouts: new Map(),
+        win: { isDestroyed: () => false, webContents: {} },
+      });
+      captureHost.hostForSender = () => captureHost;
+      captureHost.hostForTab = () => captureHost;
+      const snap = await (proto.captureTabSnapshot!.call(captureHost, 9, undefined) as Promise<string | null>);
+      expect(snap).toBe(`data:image/jpeg;base64,${Buffer.from("fake-jpeg").toString("base64")}`);
+      visible = false;
+      expect(await (proto.captureTabSnapshot!.call(captureHost, 9, undefined) as Promise<string | null>)).toBeNull();
+      expect(await (proto.captureTabSnapshot!.call(captureHost, 999, undefined) as Promise<string | null>)).toBeNull();
     } finally {
       Object.defineProperty(process, "platform", { value: realPlatform });
     }

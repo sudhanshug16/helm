@@ -3,6 +3,7 @@ export const IPC = {
   windowMinimize: "helm:window:minimize",
   windowToggleMaximize: "helm:window:toggle-maximize",
   windowClose: "helm:window:close",
+  windowIsFullScreen: "helm:window:is-full-screen",
   /** Shell → main: subscribed to deep links; returns links buffered before the shell was ready. */
   deepLinkTake: "helm:deep-link:take",
   externalUrl: "helm:external-url",
@@ -23,6 +24,7 @@ export const IPC = {
   browserUpdate: "helm:browser:update",
   browserNavigate: "helm:browser:navigate",
   browserBounds: "helm:browser:bounds",
+  browserCaptureSnapshot: "helm:browser:capture-snapshot",
   browserFocusTab: "helm:browser:focus-tab",
   browserFocusShell: "helm:browser:focus-shell",
   browserDevTools: "helm:browser:devtools",
@@ -196,4 +198,6 @@ export const EVENTS = {
   screenPointState: "helm-screen-point-state",
   /** Main → shell: a `helm://chat/...` link was opened (`{ url }`). */
   deepLink: "helm-deep-link",
+  /** Main → shell: the window entered or left OS fullscreen (macOS hides traffic lights in fullscreen). */
+  windowFullScreenChanged: "helm-window-full-screen-changed",
 } as const;

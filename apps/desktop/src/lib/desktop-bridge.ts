@@ -185,6 +185,8 @@ export interface DesktopBrowserApi {
   updateTab(input: DesktopTabUpdateInput): Promise<{ tab: PodBrowserTab; tabs: PodBrowserTab[] }>;
   navigateTab(input: DesktopTabNavigateInput): Promise<{ tab: PodBrowserTab }>;
   setBounds(bounds: DesktopTabBounds): void;
+  /** Capture a JPEG data URL freeze-frame of the visible native tab so shell overlays float over it without reflowing the page. */
+  captureSnapshot?(tabId: number): Promise<string | null>;
   /** Give the on-screen tab keyboard focus (e.g. re-clicking the active Web App). No-op for hidden tabs; never re-routes. */
   focusTab?(tabId: number): void;
   /** Give the calling shell window's renderer keyboard focus (e.g. ⌘⌘ focusing the sidebar from a native tab). */
@@ -503,7 +505,13 @@ export interface DesktopPointAskApi {
 
 export interface HelmDesktopBridge {
   platform: string;
-  window: { minimize(): Promise<void>; toggleMaximize(): Promise<void>; close(): Promise<void> };
+  window: {
+    minimize(): Promise<void>;
+    toggleMaximize(): Promise<void>;
+    close(): Promise<void>;
+    isFullScreen?(): Promise<boolean>;
+    onFullScreenChange?(listener: (fullScreen: boolean) => void): () => void;
+  };
   /** Set Helm's own OS Dock / app badge count (kept strictly for Helm's own attention count, never mixed with Web Apps). */
   setAppBadge?(count: number): void;
   /** Validate (and optionally open in the system browser) an http(s) URL without credentials. */
