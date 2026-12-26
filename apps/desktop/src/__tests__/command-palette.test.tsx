@@ -9,10 +9,11 @@ import {
   type PaletteFetchDeps, type PaletteItem, type PaletteOptions, type PaletteRemote,
 } from "../components/CommandPalette";
 import {
-  cyclePaletteCategory, DEVELOPER_MODE_STORAGE_KEY, filterSettingsEntries, groupPaletteResults, matchToken, PALETTE_CATEGORIES,
+  cyclePaletteCategory, filterSettingsEntries, groupPaletteResults, matchToken, PALETTE_CATEGORIES,
   parsePaletteQuery, rankPaletteItems, readDeveloperMode, recencyBonus, scorePaletteItem, SETTINGS_DIRECTORY, SETTINGS_TABS,
   type PaletteCategory, type PaletteSearchable, type PaletteSettingsTab,
 } from "../lib/palette-search";
+import { useDeveloperMode } from "../lib/dev-mode";
 import type { BrowserBookmark, BrowserHistoryEntry } from "../lib/browser-features";
 import { useHelmStore, type HelmState } from "../store/useHelmStore";
 import { click, installDom } from "./helpers/dom";
@@ -253,12 +254,15 @@ beforeEach(() => {
     navHistory: { entries: [{ section: "settings", settingsTab: "permissions" }, { section: "app", appId: "app_slack", tabId: 1 }, { section: "board" }], index: 2 },
     pods: [], podConfig: { version: 1, mode: "pinned", pinnedUrl: "http://127.0.0.1:4242", pods: [{ name: "Laptop", baseUrl: "http://127.0.0.1:4242" }, { name: "Studio Mac", baseUrl: "http://100.64.0.2:4242" }] },
     podMode: "pinned", origin: "http://127.0.0.1:4242",
-    projects: [{ id: "prj_1", slug: "website", name: "Website", description: "Marketing site", color: "#f00", createdAt: iso(1000), updatedAt: iso(1000) }] as unknown as HelmState["projects"], activeProjectId: null,
+    projects: [{ id: "prj_1", slug: "website", name: "Website", description: "Marketing site", color: "#f00", createdAt: iso(1000), updatedAt: iso(1000) }] as unknown as HelmState["projects"],
     nativeBrowser: fakeNative as unknown as HelmState["nativeBrowser"],
     pinPod: (url: string) => { pinned.push(url); },
   });
 });
-afterEach(() => { useHelmStore.setState(initial, true); });
+afterEach(() => {
+  useDeveloperMode.getState().resetForTests();
+  useHelmStore.setState(initial, true);
+});
 
 const options = (patch: Partial<PaletteOptions> = {}): PaletteOptions => ({
   newTask: () => { calls.push({ method: "newTask", input: undefined }); },
@@ -432,6 +436,34 @@ describe("CommandPalette: Task, Project & Tab entity deduplication", () => {
     expect(keys(search("#5307", "tasks", prRemote, { developerMode: true }))).toEqual(["task:tsk_12"]);
   });
 
+  test("store threadLinks enrich Task keywords and PR/URL tab deduplication", () => {
+    useHelmStore.setState({
+      tasks: [task("tsk_12", "T-12", "Refund order 4821", "working", 10)],
+      threads: [thread("thr_side_12", "agt_main", "Refund chat", "side_chat", 5, { taskId: "tsk_12" })],
+      threadLinks: [
+        {
+          id: "lnk_01J00000000000000000000001" as never,
+          threadId: "thr_side_12" as ThreadId,
+          kind: "github_pr",
+          externalId: "acme/web#8841",
+          url: "https://github.com/acme/web/pull/8841",
+          title: "Fix retry backoff",
+          status: "open",
+          meta: {},
+          watchEnabled: true,
+          createdBy: "owner",
+          createdAt: iso(5),
+          updatedAt: iso(5),
+        },
+      ],
+      browserTabs: [tab(88, "https://github.com/acme/web/pull/8841/files", "PR #8841")],
+    });
+    const rows = flat(search("8841", "all", {}, { developerMode: true }));
+    expect(rows.map((r) => r.key)).toEqual(["task:tsk_12"]);
+    expect(rows[0]!.chips?.some((c) => c.label === "Tab")).toBe(true);
+    expect(keys(search("retry backoff", "all", {}, { developerMode: true }))).toEqual(["task:tsk_12"]);
+  });
+
   test("Task prominence gives working/needs_decision boost 3, other active boost 2, shipped/archived boost -4", () => {
     useHelmStore.setState({
       tasks: [
@@ -483,13 +515,16 @@ describe("CommandPalette: Task, Project & Tab entity deduplication", () => {
     expect(mergedProj.live).toBe(true);
     expect(mergedProj.recencyMs).toBe(Date.parse(iso(1)));
 
-    // Falls back to setActiveProject when openProjectChat isn't on store yet; switches to openProjectChat when present!
+    // Clicking Project item calls openProjectChat directly and opens the canonical project thread!
     await mergedProj.run();
-    expect(useHelmStore.getState().activeProjectId).toBe("prj_1");
+    expect(useHelmStore.getState()).toMatchObject({ section: "agents", threadId: "thr_1" });
 
-    (useHelmStore.getState() as unknown as { openProjectChat?: (id: string) => void }).openProjectChat = (id: string) => {
-      openedProjectChats.push(id);
-    };
+    useHelmStore.setState({
+      openProjectChat: (async (id: string) => {
+        openedProjectChats.push(id);
+        return undefined;
+      }) as unknown as HelmState["openProjectChat"],
+    });
     await mergedProj.run();
     expect(openedProjectChats).toEqual(["prj_1"]);
 
@@ -542,7 +577,7 @@ describe("CommandPalette: tasks, secret requests, memory, clips", () => {
     expect(keys(search("?cobol", "memory", { matters: [matter("mtr_2", "Grace Hopper", "Invented COBOL")] }))).toEqual(["matter:mtr_2"]);
     expect(keys(search("acme corp"))[0]).toBe("matter:mtr_1");
     await find(items, "matter:mtr_1").run();
-    expect(useHelmStore.getState()).toMatchObject({ section: "memory", entityLink: { kind: "matter", id: "mtr_1" } });
+    expect(useHelmStore.getState()).toMatchObject({ section: "settings", settingsTab: "memory", entityLink: { kind: "matter", id: "mtr_1" } });
   });
 
   test("clips match title, summary and transcript and open that clip", async () => {
@@ -739,7 +774,7 @@ describe("CommandPalette DOM: chips, <div role=option>, secondary quick-jump & n
       const dialogProto = (globalThis as unknown as { HTMLDialogElement?: { prototype?: { showModal?: () => void } } }).HTMLDialogElement?.prototype;
       if (dialogProto && !dialogProto.showModal) dialogProto.showModal = () => {};
 
-      localStorage.setItem(DEVELOPER_MODE_STORAGE_KEY, "on");
+      useDeveloperMode.getState().setDeveloperMode(true);
       expect(readDeveloperMode()).toBe(true);
 
       useHelmStore.setState({
@@ -809,8 +844,8 @@ describe("CommandPalette DOM: chips, <div role=option>, secondary quick-jump & n
       expect(useHelmStore.getState()).toMatchObject({ section: "board", taskId: "tsk_42" });
 
       // Turning developerMode off hides the PR #5307 chip on re-render.
-      localStorage.setItem(DEVELOPER_MODE_STORAGE_KEY, "off");
-      await mounted.rerender(<CommandPalette close={() => { closed++; }} newTask={() => {}} developerMode={false} />);
+      useDeveloperMode.getState().setDeveloperMode(false);
+      await mounted.rerender(<CommandPalette close={() => { closed++; }} newTask={() => {}} />);
       const updatedChips = document.querySelector('[data-palette-chips="task:tsk_42"]')?.textContent ?? "";
       expect(updatedChips).not.toContain("PR #5307");
       expect(updatedChips).toContain("Tab");

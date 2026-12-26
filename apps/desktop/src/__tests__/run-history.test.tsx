@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { act } from "react";
 import { isTerminalRunStatus, newId, nowIso, PROTOCOL_VERSION, type AgentRun, type HelmStreamEvent, type Thread, type ThreadMessage } from "@helm/protocol";
 import type { ServerWebSocket } from "bun";
+import { useDeveloperMode } from "../lib/dev-mode";
 import { emptyPodConfig } from "../lib/pod-config";
 import { buildPointChatSnapshot } from "../lib/point-ask";
 import { latestRun } from "../lib/presentation";
@@ -392,8 +393,15 @@ test("runs still loading when the pod changes never reach the next pod's view", 
 
 describe("Settings → Harnesses & Runs", () => {
   let dom: TestDom;
-  beforeEach(async () => { dom = await installDom(); });
-  afterEach(async () => { await dom.cleanup(); await dom.restore(); });
+  beforeEach(async () => {
+    dom = await installDom();
+    useDeveloperMode.getState().setDeveloperMode(true);
+  });
+  afterEach(async () => {
+    useDeveloperMode.getState().resetForTests();
+    await dom.cleanup();
+    await dom.restore();
+  });
   const openPanel = async () => {
     const { SettingsLayout } = await import("../views/SettingsView");
     return dom.mount(<SettingsLayout tab="harnesses" onSelect={() => {}} />);

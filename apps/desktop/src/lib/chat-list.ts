@@ -1,4 +1,4 @@
-import { redactChatDebugText, type Attachment, type Task, type Thread, type ThreadBulkAction, type ThreadId, type ThreadMessage } from "@helm/protocol";
+import { isCanonicalProjectThread, redactChatDebugText, type Attachment, type Task, type Thread, type ThreadBulkAction, type ThreadId, type ThreadMessage } from "@helm/protocol";
 import { citationSummaryText, parseMessageCitations } from "./composer-quotes";
 import { perArray } from "./per-array";
 
@@ -90,7 +90,7 @@ export const sidebarRecentChats = perArray((threads: readonly Thread[]): Sidebar
       .sort(newestFirst)
       .map((thread) => thread.id),
   );
-  const chats = listed.filter((thread) => thread.kind !== "role_main");
+  const chats = listed.filter((thread) => thread.kind !== "role_main" && !isCanonicalProjectThread(thread));
   const unread = chats.filter((thread) => thread.unreadCount > 0).sort(newestFirst);
   const read = chats.filter((thread) => thread.unreadCount <= 0).sort(newestFirst);
   const items = [...unread.slice(0, SIDEBAR_CHAT_LIMIT), ...read.slice(0, Math.max(0, SIDEBAR_CHAT_LIMIT - unread.length))];
@@ -149,7 +149,7 @@ export function pruneChatSelection(selection: ChatSelection, order: readonly Thr
 /** Whether `action` would change this thread (mirrors the pod's `threads.bulk` skip rules). */
 export function bulkActionApplies(thread: Thread, action: ThreadBulkAction): boolean {
   if (action === "mark_read") return thread.unreadCount > 0;
-  if (action === "archive") return thread.kind !== "role_main" && thread.status !== "archived";
+  if (action === "archive") return thread.kind !== "role_main" && !isCanonicalProjectThread(thread) && thread.status !== "archived";
   return thread.status === "archived";
 }
 

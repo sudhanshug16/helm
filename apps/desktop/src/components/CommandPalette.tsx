@@ -6,7 +6,7 @@ import {
   Settings2, Shield, Sparkles, Sun, Undo2, Video, Volume2, Zap, type LucideIcon,
 } from "lucide-react";
 import {
-  isTerminalRunStatus, TaskKey, type ChatDebugTarget, type MessageId, type Project, type ThreadId, type ClipRecord, type AutomationSummary,
+  isTerminalRunStatus, TaskKey, type ChatDebugTarget, type MessageId, type ThreadId, type ClipRecord, type AutomationSummary,
   type Matter, type StudioAppSummary, type Task, type ThreadSearchHit,
 } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
@@ -14,6 +14,7 @@ import { activeProjects, modKey, taskStatuses, textLabel } from "../lib/presenta
 import { copyableTabUrl, currentTab, sortTabs, urlHost } from "../lib/browser";
 import type { BrowserBookmark, BrowserHistoryEntry } from "../lib/browser-features";
 import { copyChatDebugLink } from "../lib/chat-debug-link";
+import { useDeveloperMode, useIsDeveloperMode } from "../lib/dev-mode";
 import { getDesktopBridge, type DesktopBrowserApi } from "../lib/desktop-bridge";
 import { locationOf, navLocationLabel, resolveNavLocation, sameLocation, type NavLocation } from "../lib/nav-history";
 import {
@@ -21,8 +22,8 @@ import {
   type DedupeablePaletteItem, type PaletteChip, type PaletteSecondaryAction,
 } from "../lib/palette-dedupe";
 import {
-  cyclePaletteCategory, DEVELOPER_MODE_STORAGE_KEY, filterSettingsEntries, groupPaletteResults, PALETTE_CATEGORIES, parsePaletteQuery,
-  rankPaletteItems, readDeveloperMode, SETTINGS_DIRECTORY, SETTINGS_TABS,
+  cyclePaletteCategory, filterSettingsEntries, groupPaletteResults, PALETTE_CATEGORIES, parsePaletteQuery,
+  rankPaletteItems, SETTINGS_DIRECTORY, SETTINGS_TABS,
   type PaletteCategory, type PaletteItemCategory, type PaletteSection, type PaletteSettingsTab,
 } from "../lib/palette-search";
 import { startPointAsk } from "../lib/point-ask";
@@ -108,7 +109,7 @@ export const paletteSource = (state: HelmState) => ({
   quiet: state.quiet, section: state.section, threadId: state.threadId,
   taskId: state.taskId, activeAppId: state.activeAppId, activeBrowserTabId: state.activeBrowserTabId, settingsTab: state.settingsTab, appsMode: state.appsMode,
   viewDetail: state.viewDetail, nativeBrowser: state.nativeBrowser, navShortcuts: state.navShortcuts,
-  threadLinks: (state as { threadLinks?: readonly PaletteThreadLink[] }).threadLinks,
+  threadLinks: state.threadLinks,
 });
 export type PaletteSource = ReturnType<typeof paletteSource>;
 
@@ -190,14 +191,7 @@ export function buildPaletteItems(source: PaletteSource, remote: PaletteRemote, 
     openTask, openThread, navigate, openSettings, openWebApp, openBrowser, openBrowserTab, openWebAppModal,
     openProjectModal, openStudioApp, openAutomation, openClip, openMatter, openNavLocation, pinPod, setPodMode, notify,
   } = store;
-  const openProject = (projectId: Project["id"]): void | Promise<unknown> => {
-    const current = useHelmStore.getState();
-    if ("openProjectChat" in current && typeof (current as { openProjectChat?: unknown }).openProjectChat === "function") {
-      return (current as unknown as { openProjectChat: (id: Project["id"]) => void | Promise<unknown> }).openProjectChat(projectId);
-    }
-    current.setActiveProject(projectId);
-  };
-  const developerMode = opts.developerMode ?? readDeveloperMode();
+  const developerMode = opts.developerMode ?? useDeveloperMode.getState().developerMode;
   const items: PaletteItem[] = [];
   const push = (...rows: PaletteItem[]) => { items.push(...rows); };
   const roleName = (id: string | undefined) => source.roles.find((role) => role.id === id)?.name;
@@ -299,7 +293,7 @@ export function buildPaletteItems(source: PaletteSource, remote: PaletteRemote, 
       boost: 1,
       icon: <ProjectDot color={project.color} />,
       dedupe: { kind: "project", canonicalKey: `project:${project.id}`, projectId: project.id },
-      run: () => openProject(project.id),
+      run: () => useHelmStore.getState().openProjectChat(project.id),
     };
   }));
 
@@ -816,17 +810,8 @@ export function CommandPalette({
 }) {
   const source = useHelmStore(useShallow(paletteSource));
   const { theme, setTheme } = useThemePref(useShallow((state) => ({ theme: state.theme, setTheme: state.setTheme })));
-  const [storedDevMode, setStoredDevMode] = useState<boolean>(() => readDeveloperMode());
-  useEffect(() => {
-    if (developerModeProp !== undefined) return;
-    setStoredDevMode(readDeveloperMode());
-    const onStorage = (event: StorageEvent) => {
-      if (!event.key || event.key === DEVELOPER_MODE_STORAGE_KEY) setStoredDevMode(readDeveloperMode());
-    };
-    window.addEventListener("storage", onStorage);
-    return () => window.removeEventListener("storage", onStorage);
-  }, [developerModeProp]);
-  const developerMode = developerModeProp ?? storedDevMode;
+  const storeDevMode = useIsDeveloperMode();
+  const developerMode = developerModeProp ?? storeDevMode;
 
   useOverlayModal();
   const [query, setQuery] = useState("");

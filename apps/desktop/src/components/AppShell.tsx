@@ -17,6 +17,7 @@ import { startSlackSessionSync } from "../lib/slack-session";
 import { canUpdateClient } from "../lib/desktop-updates";
 import { applyPendingHubOnboarding, pendingHubOnboarding } from "../lib/hub";
 import { useAutocorrectPreference } from "../lib/input-prefs";
+import { useDeveloperModeEffect } from "../lib/dev-mode";
 import { activePodName } from "../lib/pod-config";
 import { useThemeEffect, useThemePref } from "../lib/theme";
 import { anyAgentWaiting, anyTaskWaiting, dockBadgeCount } from "../lib/attention";
@@ -731,6 +732,7 @@ export function AppShell() {
   }, []);
   useThemeEffect();
   useSidebarPrefsEffect();
+  useDeveloperModeEffect();
   useAutocorrectPreference();
   useEffect(() => subscribePointAskStorage(), []);
   useEffect(() => {

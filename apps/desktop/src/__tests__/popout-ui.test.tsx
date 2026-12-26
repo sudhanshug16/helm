@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ReactElement } from "react";
@@ -10,6 +10,7 @@ import { PoppedOutPlaceholder } from "../components/PoppedOutPlaceholder";
 import { cyclePopoutTab, handlePopoutShortcut, jumpToPopoutTab, PopoutShell, popoutToastPlacement } from "../components/PopoutShell";
 import { ViewHeader } from "../components/ui";
 import type { DesktopBrowserApi } from "../lib/desktop-bridge";
+import { useDeveloperMode } from "../lib/dev-mode";
 import { parsePopoutKey, popoutKeyForSection, POPOUT_SECTIONS, type PopoutKey, type PopoutTarget } from "../lib/popout";
 import { useSidebarPrefs } from "../lib/sidebar-prefs";
 import { canPopOut, shownElsewhere, useHelmStore, type HelmState } from "../store/useHelmStore";
@@ -17,6 +18,7 @@ import { BrowserView } from "../views/BrowserView";
 import { storeHarness } from "./helpers/store";
 
 const { renderState } = storeHarness();
+afterEach(() => useDeveloperMode.getState().resetForTests());
 
 const html = (element: ReactElement) => renderToStaticMarkup(element);
 const tab = (overrides: Partial<PodBrowserTab> & { tabId: number }): PodBrowserTab =>
@@ -74,7 +76,8 @@ describe("Web App address bar chrome", () => {
     expect(header).toContain('aria-label="Address"');
     expect(header).toContain('value="https://app.slack.com/client/T1/C2"');
     expect(header).toContain("data-extension-actions");
-    expect(header).toContain('aria-label="Inspect (DevTools · F12)"');
+    // DevTools Inspect button is gated behind Developer Mode.
+    expect(header).not.toContain('aria-label="Inspect (DevTools · F12)"');
     expect(header).toContain('aria-label="Open in external browser"');
     expect(header).toContain("Take over");
     expect(header).toContain('data-popout-button="app:app_slack"');
@@ -83,6 +86,11 @@ describe("Web App address bar chrome", () => {
     expect(view).not.toContain("data-horizontal-tab-bar");
     // No Browser-only side panel for Web Apps.
     expect(view).not.toContain("data-browser-side-panel");
+
+    useDeveloperMode.getState().setDeveloperMode(true);
+    const devView = html(<BrowserView />);
+    const devHeader = devView.slice(devView.indexOf("<header"), devView.indexOf("</header>"));
+    expect(devHeader).toContain('aria-label="Inspect (DevTools · F12)"');
   });
 
   test("Home is disabled at the home URL; before the tab exists the header keeps its shape", () => {

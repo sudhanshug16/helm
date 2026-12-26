@@ -275,8 +275,8 @@ describe("sidebar layout", () => {
       expect(html).not.toContain(">Memory<");
       expect(html).not.toContain("Open pod connection settings.");
       expect(html).toContain('title="Browser  ');
-      // Board keeps its project controls in its own header.
-      expect(html).toContain('aria-label="Project filter"');
+      // Board header is simplified (no Project filter dropdown; projects live in sidebar as Project Context Chats).
+      expect(html).not.toContain('aria-label="Project filter"');
     } finally {
       useSidebarPrefs.setState({ collapsed: true });
     }
@@ -306,17 +306,16 @@ describe("sidebar layout", () => {
   });
 });
 
-describe("Board header projects", () => {
-  test("renders the project selector, New Project, and edit for the active project", () => {
+describe("Board header simplification", () => {
+  test("omits ProjectPicker and project filter controls from Board header while keeping task project badges", () => {
     const project = { id: "prj_core" as ProjectId, name: "Core", slug: "core", color: "#4f8cff", createdAt: nowIso(), updatedAt: nowIso() } as unknown as Project;
-    renderState({ mode: "live", projects: [project], activeProjectId: null });
-    let html = renderToStaticMarkup(<BoardView addFocus={0} />);
-    expect(html).toContain('aria-label="Project filter"');
-    expect(html).toContain('aria-label="New project"');
+    renderState({ mode: "live", projects: [project] });
+    const html = renderToStaticMarkup(<BoardView addFocus={0} />);
+    expect(html).not.toContain('aria-label="Project filter"');
+    expect(html).not.toContain('aria-label="New project"');
     expect(html).not.toContain('aria-label="Edit project Core"');
-    renderState({ activeProjectId: project.id });
-    html = renderToStaticMarkup(<BoardView addFocus={0} />);
-    expect(html).toContain('aria-label="Edit project Core"');
+    expect(html).not.toContain('aria-label="New task project"');
+    expect(html).toContain('aria-label="Filter tasks"');
   });
 });
 

@@ -300,7 +300,7 @@ describe("ChatTabBar, AllChatsPopover & Dedicated Resizable Session Drawer", () 
   });
   afterAll(() => dom.restore());
 
-  test("ChatTabBar renders status indicators (spinner, T3 cyan dot, waiting amber dot, unread dot) and supports close + middle-click close", async () => {
+  test("ChatTabBar renders status indicators (spinner, T3 cyan dot in Developer Mode, waiting amber dot, unread dot) and supports close + middle-click close", async () => {
     const tRun = makeThread("Running chat");
     const tT3 = makeThread("T3 chat");
     const tWait = makeThread("Waiting chat");
@@ -309,7 +309,33 @@ describe("ChatTabBar, AllChatsPopover & Dedicated Resizable Session Drawer", () 
     const selected: ThreadId[] = [];
     let newClicked = 0;
 
-    const { container } = await dom.mount(
+    // Developer Mode off: T3 cyan dot stays hidden.
+    const { container, rerender } = await dom.mount(
+      <ChatTabBar
+        tabs={[tRun, tT3, tWait, tUnread]}
+        activeThreadId={tRun.id}
+        draft={false}
+        totalChats={8}
+        unreadCount={2}
+        allChatsOpen={false}
+        onToggleAllChats={() => {}}
+        titleOf={(t) => t.title}
+        liveThreadIds={new Set([tRun.id])}
+        t3LiveThreadIds={new Set([tT3.id])}
+        waitingThreadIds={new Set([tWait.id])}
+        onSelectTab={(id) => selected.push(id)}
+        onCloseTab={(id) => closed.push(id)}
+        onNewChat={() => { newClicked++; }}
+        showSession={false}
+        onToggleSession={() => {}}
+        liveSessionCount={3}
+      />,
+    );
+    expect(container.querySelector(`[data-chat-tab="${tT3.id}"] [data-chat-tab-t3]`)).toBeNull();
+
+    // Developer Mode on: T3 cyan dot appears.
+    await act(async () => { useDeveloperMode.getState().setDeveloperMode(true); });
+    await rerender(
       <ChatTabBar
         tabs={[tRun, tT3, tWait, tUnread]}
         activeThreadId={tRun.id}

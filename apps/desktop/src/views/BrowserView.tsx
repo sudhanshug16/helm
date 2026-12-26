@@ -16,6 +16,7 @@ import { PoppedOutPlaceholder } from "../components/PoppedOutPlaceholder";
 import { cx, EmptyState, openExternal, Spinner, useAction } from "../components/ui";
 import { nativeViewportHidden, useElementRect, useNativeOverlay, useNativeOverlaySupport } from "../components/NativeOverlay";
 import { currentTab, urlHost, webAppNeedsTab } from "../lib/browser";
+import { useIsDeveloperMode } from "../lib/dev-mode";
 import { effectiveNavScope } from "../lib/nav-scope";
 import { omniboxOverlayBounds, statusOverlayBounds, type OmniboxOverlayItem } from "../lib/browser-overlays";
 import {
@@ -89,11 +90,12 @@ function TakeoverButton({ tab }: { tab?: PodBrowserTab }) {
   </button>;
 }
 
-/** Open Chromium DevTools for a native tab (Helm Desktop only). */
+/** Open Chromium DevTools for a native tab (Helm Desktop only, Developer Mode only). */
 function InspectButton({ tab }: { tab?: PodBrowserTab }) {
+  const developerMode = useIsDeveloperMode();
   const native = useHelmStore((state) => state.nativeBrowser);
   const action = useAction();
-  if (!native || !tab) return null;
+  if (!developerMode || !native || !tab) return null;
   return <ChromeButton label="Inspect (DevTools · F12)" onClick={() => void action.run(() => native.openDevTools(tab.tabId))}><SquareTerminal size={13} /></ChromeButton>;
 }
 

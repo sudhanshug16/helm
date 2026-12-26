@@ -1,7 +1,10 @@
 import type { ReactNode, RefObject } from "react";
 import { Activity, ChevronDown, Inbox, Plus, Sparkles, X } from "lucide-react";
 import type { Thread, ThreadId } from "@helm/protocol";
+import { useIsDeveloperMode } from "../lib/dev-mode";
 import { modKey } from "../lib/presentation";
+import { useHelmStore } from "../store/useHelmStore";
+import { ProjectDot } from "./ProjectPicker";
 import { ScopeBadge } from "./SidebarNav";
 import { cx, Spinner } from "./ui";
 
@@ -42,6 +45,8 @@ export interface ChatTabBarProps {
   liveSessionCount: number;
   /** Show `⌘1`…`⌘9` keycaps directly on open horizontal tabs when locked onto Chat with ⌘ / Ctrl held. */
   showShortcutBadges?: boolean;
+  /** Optional accent color resolver for project chat tabs (falls back to store projects). */
+  projectColorOf?: (thread: Thread) => string | undefined;
 }
 
 /**
@@ -73,7 +78,10 @@ export function ChatTabBar({
   onToggleSession,
   liveSessionCount,
   showShortcutBadges = false,
+  projectColorOf,
 }: ChatTabBarProps) {
+  const developerMode = useIsDeveloperMode();
+  const projects = useHelmStore((state) => state.projects);
   return (
     <div
       data-drag-region
@@ -122,9 +130,11 @@ export function ChatTabBar({
           const active = !draft && thread.id === activeThreadId;
           const title = titleOf(thread);
           const live = liveThreadIds.has(thread.id);
-          const t3Live = t3LiveThreadIds.has(thread.id);
+          const t3Live = developerMode && t3LiveThreadIds.has(thread.id);
           const waiting = waitingThreadIds.has(thread.id);
           const unread = thread.unreadCount > 0;
+          const projectColor = projectColorOf?.(thread)
+            ?? (thread.projectId ? projects.find((project) => project.id === thread.projectId)?.color : undefined);
           return (
             <div
               key={thread.id}
@@ -165,6 +175,8 @@ export function ChatTabBar({
                 <span data-chat-tab-waiting role="img" aria-label="Needs input" title="Needs input" className="size-1.5 shrink-0 rounded-full bg-warn" />
               ) : unread ? (
                 <span data-chat-tab-unread role="img" aria-label="Unread" title="Unread" className="size-1.5 shrink-0 rounded-full bg-info" />
+              ) : projectColor ? (
+                <ProjectDot color={projectColor} size={7} />
               ) : null}
               <span className="min-w-0 flex-1 truncate">{title}</span>
               {live && t3Live && (

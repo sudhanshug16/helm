@@ -26,10 +26,10 @@ function snapshot(patch: Partial<ActivitySnapshot> = {}): ActivitySnapshot {
     activeAppTabs: { app_admin: 7 },
     tasks: [{ id: "task_01" as never, key: "T-12" as never, title: "Fix refund webhook", projectId: "prj_core" as never }],
     projects: [{ id: "prj_core" as never, name: "Core" }],
-    activeProjectId: null,
     threads: [
       { id: "thr_01" as never, title: "Deploy plan", kind: "side_chat", roleId: "agt_builder" as never },
       { id: "thr_main" as never, title: "", kind: "role_main", roleId: "agt_builder" as never },
+      { id: "thr_core" as never, title: "Core", kind: "side_chat", roleId: "agt_builder" as never, projectId: "prj_core" as never },
     ],
     roles: [{ id: "agt_builder" as never, name: "Builder", slug: "builder" }],
     settingsTab: "general",
@@ -88,13 +88,15 @@ describe("deriveActivityView", () => {
     expect(deriveActivityView(snapshot({ section: "browser", activeBrowserTabId: 9 })))
       .toEqual({ kind: "browser_tab", section: "browser", title: "PR #12", tabId: 9, url: "https://github.com/acme/helm/pull/12" });
     expect(deriveActivityView(snapshot({ section: "browser", activeBrowserTabId: 10 }))).toBeUndefined();
-    expect(deriveActivityView(snapshot({ section: "board", activeProjectId: "prj_core" as never })))
-      .toEqual({ kind: "board", section: "board", title: "Board", subtitle: "Core", projectId: "prj_core" });
+    expect(deriveActivityView(snapshot({ section: "board" })))
+      .toEqual({ kind: "board", section: "board", title: "Board" });
     expect(deriveActivityView(snapshot({ section: "board", taskId: "task_01" as never }))).toEqual({
       kind: "task", section: "board", title: "Fix refund webhook", subtitle: "T-12", entityId: "task_01", projectId: "prj_core",
     });
     expect(deriveActivityView(snapshot({ section: "agents", threadId: "thr_01" as never })))
       .toEqual({ kind: "thread", section: "agents", title: "Deploy plan", subtitle: "@builder", entityId: "thr_01" });
+    expect(deriveActivityView(snapshot({ section: "agents", threadId: "thr_core" as never })))
+      .toEqual({ kind: "thread", section: "agents", title: "Core", subtitle: "Project · Core", entityId: "thr_core", projectId: "prj_core" });
     expect(deriveActivityView(snapshot({ section: "agents", threadId: "thr_main" as never }))?.title).toBe("Builder main chat");
     expect(deriveActivityView(snapshot({ section: "agents" })))
       .toEqual({ kind: "agent", section: "agents", title: "Builder", subtitle: "@builder", entityId: "agt_builder" });
@@ -308,7 +310,7 @@ describe("activity sharing wiring", () => {
       useHelmStore.setState({
         section: original.section, taskId: original.taskId, tasks: original.tasks, threads: original.threads, roles: original.roles,
         projects: original.projects, browserTabs: original.browserTabs, webApps: original.webApps, activeAppTabs: original.activeAppTabs,
-        activeProjectId: original.activeProjectId, settingsTab: original.settingsTab,
+        settingsTab: original.settingsTab,
       });
     }
   });
