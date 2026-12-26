@@ -16,6 +16,7 @@ import { providerRoutes } from "./routes/providers";
 import { proxyRoutes, UPSTREAM_KEY_ENV } from "./routes/proxy";
 import { telemetryRoutes } from "./routes/telemetry";
 import { templateRoutes } from "./routes/template";
+import { webhookRoutes } from "./routes/webhooks";
 
 export interface HubServerOptions {
   /** Directory for the database, bootstrap secrets, and git repos. */
@@ -135,6 +136,7 @@ export function createHubServer(opts: HubServerOptions): HubServer {
 
   app.route("/", adminRoutes(ctx));
   app.route("/", eventRoutes(ctx));
+  app.route("/", webhookRoutes(ctx));
   app.route("/", providerRoutes(ctx));
   app.route("/", proxyRoutes(ctx));
   app.route("/", telemetryRoutes(ctx));

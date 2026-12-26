@@ -186,7 +186,7 @@ const SCRIPT = `
 (function () {
   "use strict";
   var KEY_STORE = "helm-hub-key";
-  var state = { key: null, session: null, tab: "overview", issueFilter: "open", reveal: null, templateMsg: null, cliproxy: null, cliproxyLoading: false };
+  var state = { key: null, session: null, tab: "overview", issueFilter: "open", reveal: null, webhookReveal: null, templateMsg: null, cliproxy: null, cliproxyLoading: false };
   // Master Template editor: draft object (Form) and text (Raw JSON) kept in sync on mode switch.
   var tpl = { saved: null, draft: null, mode: "form", jsonText: "", jsonError: "", errors: {}, sections: {}, stash: {} };
   var openItems = typeof WeakMap === "function" ? new WeakMap() : null;
@@ -195,6 +195,8 @@ const SCRIPT = `
   var esc = HU.esc, usd = HU.usd, ago = HU.ago, resetIn = HU.resetIn;
   // Providers tab state: cached providers, active inline OAuth flows, inline edit drawers, stats refresh flags.
   var prov = { items: null, statsById: {}, oauth: {}, editOpen: {}, loadingStats: {}, loadingAllStats: false, addType: "claude", addSlug: "" };
+  // Webhook source creation form state.
+  var wh = { addKind: "github", addSlug: "" };
   // Usage tab: range preset, dimension filters, chart metric, recent-requests page, bird's-eye + quota stats.
   var usage = { range: "30d", filters: {}, metric: "tokens", offset: 0, pageSize: 25, data: null, logs: null, overview: null, providerStats: null, me: null, seq: 0 };
   var root = document.getElementById("app");
@@ -277,7 +279,7 @@ const SCRIPT = `
       return '<div class="item"><div class="row1"><span class="mono">#' + esc(e.seq) + "</span><strong>" + esc(e.topic) + "</strong>" +
         '<span class="badge ' + (e.scope === "shared" ? "accent" : "") + '">' + esc(e.scope) + "</span>" +
         '<span class="muted">' + esc(e.source) + "</span>" +
-        (e.claims ? '<span class="badge ok">claimed ×' + esc(e.claims) + "</span>" : "") +
+        (e.claims ? '<span class="badge ok">claimed ×' + esc(e.claims) + "</span>" : '<span class="badge warn">waiting for pod</span>') +
         (e.dedupeKey ? '<span class="muted mono">dedupe ' + esc(e.dedupeKey) + "</span>" : "") +
         '<span class="spacer"></span><span class="muted">' + (e.userId ? esc(e.userId) + " · " : "") + ago(e.receivedAt) + "</span></div>" +
         "<details><summary>Payload</summary><pre>" + esc(JSON.stringify(e.payload, null, 2)) + "</pre></details></div>";
@@ -847,9 +849,99 @@ const SCRIPT = `
     return html + card("Recent runs", runs.runs.length, runsTable(runs.runs));
   }
 
+  function webhookKindBadge(kind) {
+    var tone = kind === "github" ? "accent" : kind === "slack" ? "ok" : "";
+    return '<span class="badge ' + tone + '">' + esc(kind) + "</span>";
+  }
+
+  function canManageWebhook(src) {
+    if (!state.session) return false;
+    if (state.session.isAdmin) return true;
+    return src.scope === "personal" && state.session.user && src.userId === state.session.user.id;
+  }
+
+  function webhookRevealHtml() {
+    var r = state.webhookReveal;
+    if (!r) return "";
+    return '<div class="reveal" id="webhook-secret-reveal"><h4>Webhook source created: ' + esc(r.name) + " (" + esc(r.kind) + ")</h4>" +
+      copyLine("Webhook URL", r.webhookUrl) +
+      (r.secret
+        ? '<p class="dim" style="margin:6px 0 4px;font-size:12.5px">Save this signing secret now — it is shown only once.</p>' + copyLine("Signing secret", r.secret)
+        : '<p class="dim" style="margin:6px 0 4px;font-size:12.5px">No signing secret configured (unsigned webhook).</p>') +
+      '<div style="margin-top:8px"><button class="btn small" data-act="dismiss-wh-reveal">Dismiss</button></div></div>';
+  }
+
+  function webhookSourcesTable(sources) {
+    return table(
+      [{ label: "Source" }, { label: "Kind / Scope" }, { label: "Webhook URL" }, { label: "Routing & Auth" }, { label: "Status" }, { label: "" }],
+      sources.map(function (src) {
+        var meta = [];
+        meta.push(src.hasSecret ? '<span class="badge ok">signed</span>' : '<span class="badge warn">unsigned</span>');
+        if (src.signatureHeader) meta.push('<span class="mono muted">hdr: ' + esc(src.signatureHeader) + "</span>");
+        if (src.defaultTopic) meta.push('<span class="mono muted">topic: ' + esc(src.defaultTopic) + "</span>");
+        if (src.linkKind) meta.push('<span class="mono muted">link: ' + esc(src.linkKind) + "</span>");
+        if (src.externalIdPath) meta.push('<span class="mono muted">extId: ' + esc(src.externalIdPath) + "</span>");
+        var actions = canManageWebhook(src)
+          ? '<div class="form-row">' +
+            '<button class="btn small" data-act="wh-toggle" data-wh="' + esc(src.id) + '" data-enabled="' + (src.enabled ? "1" : "0") + '">' + (src.enabled ? "Disable" : "Enable") + "</button>" +
+            '<button class="btn small danger" data-act="wh-delete" data-wh="' + esc(src.id) + '" data-slug="' + esc(src.slug) + '">Delete</button>' +
+            "</div>"
+          : '<span class="muted">read-only</span>';
+        return "<tr><td><div><strong>" + esc(src.name) + '</strong></div><div class="mono muted">' + esc(src.slug) + "</div></td>" +
+          "<td>" + webhookKindBadge(src.kind) + ' <span class="badge ' + (src.scope === "shared" ? "accent" : "") + '">' + esc(src.scope) + "</span></td>" +
+          '<td><div class="copyline" style="margin:0"><code>' + esc(src.webhookUrl) + '</code><button class="btn small" data-copy="' + esc(src.webhookUrl) + '">Copy</button></div></td>' +
+          '<td><div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">' + meta.join(" ") + "</div></td>" +
+          "<td>" + (src.enabled ? '<span class="badge ok">enabled</span>' : '<span class="badge danger">disabled</span>') + "</td>" +
+          "<td>" + actions + "</td></tr>";
+      }),
+      "No webhook sources configured yet"
+    );
+  }
+
+  function webhookCreateForm() {
+    var s = state.session;
+    var kind = wh.addKind || "github";
+    var previewSlug = (wh.addSlug || "").trim().toLowerCase() || (kind === "github" ? "github-prs" : kind === "slack" ? "slack-events" : "linear-issues");
+    var scopeOpts = s.isAdmin && s.user
+      ? '<option value="shared">Org shared</option><option value="personal">Personal</option>'
+      : s.isAdmin
+        ? '<option value="shared">Org shared</option>'
+        : '<option value="personal">Personal</option>';
+    return '<form id="create-webhook-source" class="prov-form">' +
+      '<div class="form-row">' +
+      '<select class="field" name="kind" data-wh-kind-select="1">' +
+      '<option value="github"' + (kind === "github" ? " selected" : "") + ">GitHub</option>" +
+      '<option value="slack"' + (kind === "slack" ? " selected" : "") + ">Slack Events API</option>" +
+      '<option value="generic"' + (kind === "generic" ? " selected" : "") + ">Generic Webhook</option>" +
+      "</select>" +
+      '<input class="field" name="name" placeholder="Name (e.g. GitHub PRs)" required>' +
+      '<input class="field" name="slug" value="' + esc(wh.addSlug) + '" data-wh-slug-input="1" placeholder="Slug (optional, auto from name)">' +
+      '<select class="field" name="scope">' + scopeOpts + "</select>" +
+      "</div>" +
+      '<div class="prov-preview"><span>Ingress URL:</span><code id="wh-slug-preview">' + esc(provOrigin() + "/webhooks/" + previewSlug) + "</code></div>" +
+      '<div class="form-row">' +
+      '<input class="field" name="secret" type="password" autocomplete="off" placeholder="Signing secret (optional; leave blank to auto-generate)">' +
+      '<label class="dim" style="display:inline-flex;align-items:center;gap:6px;font-size:12.5px;white-space:nowrap"><input type="checkbox" name="generateSecret" checked> Auto-generate secret if blank</label>' +
+      "</div>" +
+      '<div class="prov-cond' + (kind === "generic" ? "" : " hidden") + '" data-wh-cond="generic">' +
+      '<input class="field" name="signatureHeader" placeholder="Signature header (default: x-helm-signature)">' +
+      '<input class="field" name="defaultTopic" placeholder="Default topic (default: webhook.<slug>)">' +
+      '<input class="field" name="linkKind" placeholder="Link kind (e.g. linear_issue, webhook)">' +
+      '<input class="field" name="externalIdPath" placeholder="External ID JSON path (e.g. data.identifier)">' +
+      "</div>" +
+      '<div class="form-row"><span class="muted" style="font-size:12px">Deliveries are verified on Hub and durably queued in hub_events until an online pod claims them.</span><span class="spacer"></span><button class="btn primary" type="submit">Create webhook source</button></div>' +
+      "</form>";
+  }
+
   async function viewEvents() {
-    var ev = await api("GET", "/api/events/recent?limit=100");
-    return card("Queued & recent webhook events", ev.events.length, eventsFeed(ev.events));
+    var results = await Promise.all([api("GET", "/api/webhook-sources"), api("GET", "/api/events/recent?limit=100")]);
+    var sources = results[0].sources || [];
+    var events = results[1].events || [];
+    var html = webhookRevealHtml();
+    html += card("Add webhook source", null, '<div class="body">' + webhookCreateForm() + "</div>") + '<div style="height:14px"></div>';
+    html += card("Webhook sources", sources.length, webhookSourcesTable(sources)) + '<div style="height:14px"></div>';
+    html += card("Queued & recent webhook events", events.length, eventsFeed(events));
+    return html;
   }
 
   function attachmentView(a) {
@@ -1259,6 +1351,35 @@ const SCRIPT = `
         toast("Provider updated");
         render();
       } catch (e) { toast(e.message); }
+    } else if (form.id === "create-webhook-source") {
+      ev.preventDefault();
+      var wBody = {
+        kind: form.kind.value,
+        name: form.name.value.trim(),
+        scope: form.scope.value,
+        enabled: true,
+      };
+      if (form.slug && form.slug.value.trim()) wBody.slug = form.slug.value.trim().toLowerCase();
+      var secretVal = form.secret ? form.secret.value : "";
+      if (secretVal) wBody.secret = secretVal;
+      else if (form.generateSecret && form.generateSecret.checked) wBody.generateSecret = true;
+      if (form.signatureHeader && form.signatureHeader.value.trim()) wBody.signatureHeader = form.signatureHeader.value.trim();
+      if (form.defaultTopic && form.defaultTopic.value.trim()) wBody.defaultTopic = form.defaultTopic.value.trim();
+      if (form.linkKind && form.linkKind.value.trim()) wBody.linkKind = form.linkKind.value.trim();
+      if (form.externalIdPath && form.externalIdPath.value.trim()) wBody.externalIdPath = form.externalIdPath.value.trim();
+      try {
+        var wRes = await api("POST", "/api/webhook-sources", wBody);
+        state.webhookReveal = {
+          name: wRes.source.name,
+          slug: wRes.source.slug,
+          kind: wRes.source.kind,
+          webhookUrl: wRes.source.webhookUrl,
+          secret: wRes.secret || null,
+        };
+        wh.addSlug = "";
+        toast("Webhook source /webhooks/" + wRes.source.slug + " created");
+        render();
+      } catch (e) { toast(e.message); }
     }
   });
 
@@ -1272,6 +1393,15 @@ const SCRIPT = `
       if (preview) {
         var s = t.value.trim().toLowerCase() || provMeta(prov.addType).placeholder || "<slug>";
         preview.textContent = provOrigin() + "/p/" + s;
+      }
+      return;
+    }
+    if (t.dataset && t.dataset.whSlugInput) {
+      wh.addSlug = t.value;
+      var whPreview = document.getElementById("wh-slug-preview");
+      if (whPreview) {
+        var ws = t.value.trim().toLowerCase() || (wh.addKind === "github" ? "github-prs" : wh.addKind === "slack" ? "slack-events" : "linear-issues");
+        whPreview.textContent = provOrigin() + "/webhooks/" + ws;
       }
       return;
     }
@@ -1300,6 +1430,21 @@ const SCRIPT = `
         if (form.name) form.name.placeholder = "Display name (e.g. Team " + m.label + ")";
         var preview = document.getElementById("prov-slug-preview");
         if (preview) preview.textContent = provOrigin() + "/p/" + ((form.slug && form.slug.value.trim().toLowerCase()) || m.placeholder);
+      }
+      return;
+    }
+    if (t.dataset && t.dataset.whKindSelect) {
+      wh.addKind = t.value;
+      var wForm = document.getElementById("create-webhook-source");
+      if (wForm) {
+        wForm.querySelectorAll("[data-wh-cond]").forEach(function (el) {
+          el.classList.toggle("hidden", el.dataset.whCond !== wh.addKind);
+        });
+        var wp = document.getElementById("wh-slug-preview");
+        if (wp) {
+          var fallbackSlug = wh.addKind === "github" ? "github-prs" : wh.addKind === "slack" ? "slack-events" : "linear-issues";
+          wp.textContent = provOrigin() + "/webhooks/" + ((wForm.slug && wForm.slug.value.trim().toLowerCase()) || fallbackSlug);
+        }
       }
       return;
     }
@@ -1440,9 +1585,10 @@ const SCRIPT = `
     var act = el.dataset.act;
     try {
       if (act === "logout") {
-        saveKey(null); state.key = null; state.session = null; state.reveal = null; state.cliproxy = null; state.lastOverview = null;
+        saveKey(null); state.key = null; state.session = null; state.reveal = null; state.webhookReveal = null; state.cliproxy = null; state.lastOverview = null;
         tpl.draft = null; tpl.saved = null; tpl.errors = {};
         prov.items = null; prov.statsById = {}; prov.oauth = {}; prov.editOpen = {}; prov.loadingStats = {}; prov.loadingAllStats = false;
+        wh.addSlug = "";
         usage.data = null; usage.logs = null; usage.overview = null; usage.providerStats = null; usage.me = null; usage.offset = 0;
         return renderLogin();
       }
@@ -1554,6 +1700,18 @@ const SCRIPT = `
         return render();
       }
       if (act === "dismiss-reveal") { state.reveal = null; return render(); }
+      if (act === "dismiss-wh-reveal") { state.webhookReveal = null; return render(); }
+      if (act === "wh-toggle") {
+        await api("PATCH", "/api/webhook-sources/" + encodeURIComponent(el.dataset.wh), { enabled: el.dataset.enabled !== "1" });
+        toast(el.dataset.enabled === "1" ? "Webhook source disabled" : "Webhook source enabled");
+        return render();
+      }
+      if (act === "wh-delete") {
+        if (!confirm("Delete webhook source /webhooks/" + (el.dataset.slug || el.dataset.wh) + "?")) return;
+        await api("DELETE", "/api/webhook-sources/" + encodeURIComponent(el.dataset.wh));
+        toast("Webhook source deleted");
+        return render();
+      }
       if (act === "issue-filter") { state.issueFilter = el.dataset.status; return render(); }
       if (act === "template-mode") return switchMode(el.dataset.mode);
       if (act === "template-import") { var picker = document.getElementById("template-import-file"); if (picker) picker.click(); return; }

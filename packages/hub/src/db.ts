@@ -300,6 +300,33 @@ CREATE INDEX IF NOT EXISTS idx_provider_accounts_provider ON hub_provider_accoun
 CREATE INDEX IF NOT EXISTS idx_usage_logs_account ON hub_usage_logs(account_id, created_at);
 `,
   },
+  {
+    // Named durable webhook sources (GitHub, Slack, Generic) + event source attribution.
+    version: 8,
+    sql: `
+CREATE TABLE IF NOT EXISTS hub_webhook_sources (
+  id TEXT PRIMARY KEY,
+  slug TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('github', 'slack', 'generic')),
+  scope TEXT NOT NULL CHECK (scope IN ('personal', 'shared')),
+  user_id TEXT REFERENCES hub_users(id) ON DELETE CASCADE,
+  secret TEXT,
+  signature_header TEXT,
+  default_topic TEXT NOT NULL DEFAULT '',
+  link_kind TEXT,
+  external_id_path TEXT,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_webhook_sources_user ON hub_webhook_sources(user_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_webhook_sources_scope ON hub_webhook_sources(scope, enabled);
+
+ALTER TABLE hub_events ADD COLUMN source_id TEXT;
+CREATE INDEX IF NOT EXISTS idx_hub_events_source_id ON hub_events(source_id, seq DESC);
+`,
+  },
 ];
 
 export const nowIso = (): string => new Date().toISOString();
@@ -599,6 +626,127 @@ interface KeyRow {
   created_at: string;
 }
 
+export const HUB_WEBHOOK_SLUG_RE = /^[a-z0-9][a-z0-9_-]{1,63}$/;
+
+export type HubWebhookSourceKind = "github" | "slack" | "generic";
+
+/** Internal webhook source row (includes signing secret — never expose directly in API responses). */
+export interface HubWebhookSourceRecord {
+  id: string;
+  slug: string;
+  name: string;
+  kind: HubWebhookSourceKind;
+  scope: HubEventScope;
+  userId: string | null;
+  secret: string | null;
+  signatureHeader: string | null;
+  defaultTopic: string;
+  linkKind: string | null;
+  externalIdPath: string | null;
+  enabled: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** Public webhook source DTO (never returns raw `secret`; exposes `hasSecret` + computed `webhookUrl`). */
+export interface HubWebhookSourcePublic {
+  id: string;
+  slug: string;
+  name: string;
+  kind: HubWebhookSourceKind;
+  scope: HubEventScope;
+  userId?: string;
+  hasSecret: boolean;
+  signatureHeader?: string;
+  defaultTopic: string;
+  linkKind?: string;
+  externalIdPath?: string;
+  enabled: boolean;
+  webhookUrl: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CreateWebhookSourceInput {
+  slug: string;
+  name: string;
+  kind: HubWebhookSourceKind;
+  scope: HubEventScope;
+  userId?: string | null | undefined;
+  secret?: string | null | undefined;
+  signatureHeader?: string | null | undefined;
+  defaultTopic?: string | undefined;
+  linkKind?: string | null | undefined;
+  externalIdPath?: string | null | undefined;
+  enabled?: boolean | undefined;
+}
+
+export interface UpdateWebhookSourcePatch {
+  name?: string | undefined;
+  enabled?: boolean | undefined;
+  secret?: string | null | undefined;
+  signatureHeader?: string | null | undefined;
+  defaultTopic?: string | undefined;
+  linkKind?: string | null | undefined;
+  externalIdPath?: string | null | undefined;
+}
+
+/** Convert an internal webhook source row into a secret-free public DTO. */
+export function toPublicWebhookSource(source: HubWebhookSourceRecord, publicUrl: string): HubWebhookSourcePublic {
+  const base = publicUrl.replace(/\/+$/, "");
+  return {
+    id: source.id,
+    slug: source.slug,
+    name: source.name,
+    kind: source.kind,
+    scope: source.scope,
+    ...(source.userId ? { userId: source.userId } : {}),
+    hasSecret: Boolean(source.secret && source.secret.length > 0),
+    ...(source.signatureHeader ? { signatureHeader: source.signatureHeader } : {}),
+    defaultTopic: source.defaultTopic,
+    ...(source.linkKind ? { linkKind: source.linkKind } : {}),
+    ...(source.externalIdPath ? { externalIdPath: source.externalIdPath } : {}),
+    enabled: source.enabled,
+    webhookUrl: `${base}/webhooks/${source.slug}`,
+    createdAt: source.createdAt,
+    updatedAt: source.updatedAt,
+  };
+}
+
+interface WebhookSourceRow {
+  id: string;
+  slug: string;
+  name: string;
+  kind: string;
+  scope: string;
+  user_id: string | null;
+  secret: string | null;
+  signature_header: string | null;
+  default_topic: string;
+  link_kind: string | null;
+  external_id_path: string | null;
+  enabled: number;
+  created_at: string;
+  updated_at: string;
+}
+
+const toWebhookSource = (r: WebhookSourceRow): HubWebhookSourceRecord => ({
+  id: r.id,
+  slug: r.slug,
+  name: r.name,
+  kind: r.kind === "github" || r.kind === "slack" ? r.kind : "generic",
+  scope: r.scope === "shared" ? "shared" : "personal",
+  userId: r.user_id,
+  secret: r.secret,
+  signatureHeader: r.signature_header,
+  defaultTopic: r.default_topic,
+  linkKind: r.link_kind,
+  externalIdPath: r.external_id_path,
+  enabled: r.enabled === 1,
+  createdAt: r.created_at,
+  updatedAt: r.updated_at,
+});
+
 interface EventRow {
   seq: number;
   id: string;
@@ -606,6 +754,7 @@ interface EventRow {
   scope: string;
   topic: string;
   source: string;
+  source_id: string | null;
   payload_json: string;
   headers_json: string;
   dedupe_key: string | null;
@@ -756,6 +905,7 @@ const toKey = (r: KeyRow): HubApiKey => ({
 
 export interface StoredHubEvent extends HubQueuedEvent {
   userId: string | null;
+  sourceId: string | null;
 }
 
 const toEvent = (r: EventRow): StoredHubEvent => ({
@@ -764,6 +914,7 @@ const toEvent = (r: EventRow): StoredHubEvent => ({
   userId: r.user_id,
   topic: r.topic,
   source: r.source,
+  sourceId: r.source_id ?? null,
   scope: r.scope === "shared" ? "shared" : "personal",
   payload: parseJson<Record<string, unknown>>(r.payload_json, {}),
   headers: parseJson<Record<string, string>>(r.headers_json, {}),
@@ -1434,6 +1585,7 @@ export class HubStore {
     scope: HubEventScope;
     topic: string;
     source: string;
+    sourceId?: string | null | undefined;
     payload: Record<string, unknown>;
     headers: Record<string, string>;
     dedupeKey: string | null;
@@ -1441,8 +1593,8 @@ export class HubStore {
     const id = newHubId("evt");
     const result = this.raw
       .query(
-        `INSERT OR IGNORE INTO hub_events (id, user_id, scope, topic, source, payload_json, headers_json, dedupe_key, received_at)
-         VALUES ($id, $user, $scope, $topic, $source, $payload, $headers, $dedupe, $now)`,
+        `INSERT OR IGNORE INTO hub_events (id, user_id, scope, topic, source, source_id, payload_json, headers_json, dedupe_key, received_at)
+         VALUES ($id, $user, $scope, $topic, $source, $sourceId, $payload, $headers, $dedupe, $now)`,
       )
       .run({
         id,
@@ -1450,6 +1602,7 @@ export class HubStore {
         scope: input.scope,
         topic: input.topic,
         source: input.source,
+        sourceId: input.sourceId ?? null,
         payload: JSON.stringify(input.payload),
         headers: JSON.stringify(input.headers),
         dedupe: input.dedupeKey,
@@ -1539,8 +1692,145 @@ export class HubStore {
     };
   }
 
+  /** Release a claim held by `(userId, deviceId)` so another pod can process the event after a transient error. */
+  releaseClaim(automationId: string, eventId: string, userId: string, deviceId: string): boolean {
+    const result = this.raw
+      .query(
+        `DELETE FROM hub_event_claims
+         WHERE automation_id = $automation
+           AND event_id = $event
+           AND claimed_by_user_id = $user
+           AND claimed_by_device_id = $device`,
+      )
+      .run({ automation: automationId, event: eventId, user: userId, device: deviceId });
+    return result.changes > 0;
+  }
+
   countEvents(): number {
     return (this.raw.query("SELECT COUNT(*) AS n FROM hub_events").get() as { n: number }).n;
+  }
+
+  // -- webhook sources -----------------------------------------------------
+
+  /** List webhook sources visible to `userId` (`shared` + own `personal`), or all sources when `includeAll` / `userId == null`. */
+  listWebhookSources(filter?: { userId?: string | null | undefined; includeAll?: boolean | undefined }): HubWebhookSourceRecord[] {
+    const rows =
+      !filter || filter.includeAll || filter.userId == null
+        ? (this.raw.query("SELECT * FROM hub_webhook_sources ORDER BY created_at DESC, slug ASC").all() as WebhookSourceRow[])
+        : (this.raw
+            .query("SELECT * FROM hub_webhook_sources WHERE scope = 'shared' OR user_id = ? ORDER BY created_at DESC, slug ASC")
+            .all(filter.userId) as WebhookSourceRow[]);
+    return rows.map(toWebhookSource);
+  }
+
+  getWebhookSourceById(id: string): HubWebhookSourceRecord | null {
+    const row = this.raw.query("SELECT * FROM hub_webhook_sources WHERE id = ?").get(id) as WebhookSourceRow | null;
+    return row ? toWebhookSource(row) : null;
+  }
+
+  getWebhookSourceBySlug(slug: string): HubWebhookSourceRecord | null {
+    const row = this.raw.query("SELECT * FROM hub_webhook_sources WHERE slug = ?").get(slug.trim().toLowerCase()) as WebhookSourceRow | null;
+    return row ? toWebhookSource(row) : null;
+  }
+
+  createWebhookSource(input: CreateWebhookSourceInput): HubWebhookSourceRecord {
+    const slug = input.slug.trim().toLowerCase();
+    if (!HUB_WEBHOOK_SLUG_RE.test(slug)) {
+      throw new Error("webhook slug must match /^[a-z0-9][a-z0-9_-]{1,63}$/");
+    }
+    const name = input.name.trim();
+    if (!name) throw new Error("webhook source name must not be empty");
+    const id = newHubId("whs");
+    const now = nowIso();
+    const userId = input.scope === "shared" ? null : (input.userId ?? null);
+    const secret = input.secret && input.secret.length > 0 ? input.secret : null;
+    const signatureHeader = input.signatureHeader?.trim() ? input.signatureHeader.trim().toLowerCase() : null;
+    const defaultTopic = (input.defaultTopic ?? "").trim();
+    const linkKind = input.linkKind?.trim() ? input.linkKind.trim() : null;
+    const externalIdPath = input.externalIdPath?.trim() ? input.externalIdPath.trim() : null;
+    this.raw
+      .query(
+        `INSERT INTO hub_webhook_sources (
+           id, slug, name, kind, scope, user_id, secret, signature_header,
+           default_topic, link_kind, external_id_path, enabled, created_at, updated_at
+         )
+         VALUES (
+           $id, $slug, $name, $kind, $scope, $userId, $secret, $signatureHeader,
+           $defaultTopic, $linkKind, $externalIdPath, $enabled, $now, $now
+         )`,
+      )
+      .run({
+        id,
+        slug,
+        name,
+        kind: input.kind,
+        scope: input.scope,
+        userId,
+        secret,
+        signatureHeader,
+        defaultTopic,
+        linkKind,
+        externalIdPath,
+        enabled: input.enabled === false ? 0 : 1,
+        now,
+      });
+    return this.getWebhookSourceById(id) as HubWebhookSourceRecord;
+  }
+
+  updateWebhookSource(id: string, patch: UpdateWebhookSourcePatch): HubWebhookSourceRecord | null {
+    const current = this.getWebhookSourceById(id);
+    if (!current) return null;
+    const name = patch.name !== undefined ? patch.name.trim() : current.name;
+    if (!name) throw new Error("webhook source name must not be empty");
+    const enabled = patch.enabled !== undefined ? patch.enabled : current.enabled;
+    const secret =
+      patch.secret === undefined
+        ? current.secret
+        : patch.secret && patch.secret.length > 0
+          ? patch.secret
+          : null;
+    const signatureHeader =
+      patch.signatureHeader === undefined
+        ? current.signatureHeader
+        : patch.signatureHeader?.trim()
+          ? patch.signatureHeader.trim().toLowerCase()
+          : null;
+    const defaultTopic = patch.defaultTopic !== undefined ? patch.defaultTopic.trim() : current.defaultTopic;
+    const linkKind =
+      patch.linkKind === undefined
+        ? current.linkKind
+        : patch.linkKind?.trim()
+          ? patch.linkKind.trim()
+          : null;
+    const externalIdPath =
+      patch.externalIdPath === undefined
+        ? current.externalIdPath
+        : patch.externalIdPath?.trim()
+          ? patch.externalIdPath.trim()
+          : null;
+    this.raw
+      .query(
+        `UPDATE hub_webhook_sources
+         SET name = $name, enabled = $enabled, secret = $secret, signature_header = $signatureHeader,
+             default_topic = $defaultTopic, link_kind = $linkKind, external_id_path = $externalIdPath, updated_at = $now
+         WHERE id = $id`,
+      )
+      .run({
+        id: current.id,
+        name,
+        enabled: enabled ? 1 : 0,
+        secret,
+        signatureHeader,
+        defaultTopic,
+        linkKind,
+        externalIdPath,
+        now: nowIso(),
+      });
+    return this.getWebhookSourceById(current.id);
+  }
+
+  deleteWebhookSource(id: string): boolean {
+    return this.raw.query("DELETE FROM hub_webhook_sources WHERE id = ?").run(id).changes > 0;
   }
 
   // -- automation runs ----------------------------------------------------------

@@ -69,7 +69,7 @@ describe("migration v6 -> v7: providers, accounts, and USD budgets", () => {
     cleanups.push(() => store.close());
 
     const version = (store.raw.query("PRAGMA user_version").get() as { user_version: number }).user_version;
-    expect(version).toBe(7);
+    expect(version).toBe(HUB_MIGRATIONS.at(-1)!.version);
     expect(columns(store.raw, "hub_users")).toEqual(expect.arrayContaining(["limit_5h_usd", "limit_weekly_usd", "limit_monthly_usd"]));
     expect(columns(store.raw, "hub_usage_logs")).toContain("account_id");
     expect(columns(store.raw, "hub_providers")).toEqual(

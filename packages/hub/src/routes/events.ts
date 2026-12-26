@@ -199,12 +199,28 @@ export function eventRoutes(ctx: HubContext): Hono<HubEnv> {
     return c.json(HubEventClaimResponseSchema.parse({ claimed: claim.claimed, claimedBy: claim.claimedByDeviceId }));
   });
 
+  app.post("/api/events/:eventId/release", ctx.auth.requireAuth(), async (c) => {
+    const user = requireUser(c);
+    if (user instanceof Response) return user;
+    const body = await parseJsonBody(c, HubEventClaimRequestSchema);
+    if (!body.ok) return body.response;
+    const event = ctx.store.getEvent(c.req.param("eventId"));
+    if (!event || (event.scope !== "shared" && event.userId !== user.id)) return c.json({ error: "event not found" }, 404);
+    const released = ctx.store.releaseClaim(body.data.automationId, event.id, user.id, body.data.deviceId);
+    return c.json({ ok: true, released });
+  });
+
   /** Recent events feed (dashboard): own + shared, or everything for admins. */
   app.get("/api/events/recent", ctx.auth.requireAuth(), (c) => {
     const principal = c.get("principal");
     const limit = Math.max(1, intParam(c.req.query("limit"), 50, 200));
     const userId = isAdmin(principal) ? null : principal.kind === "user" ? principal.user.id : null;
-    const events = ctx.store.recentEvents(userId, limit).map((e) => ({ ...toQueuedEvent(e), userId: e.userId, claims: e.claims }));
+    const events = ctx.store.recentEvents(userId, limit).map((e) => ({
+      ...toQueuedEvent(e),
+      userId: e.userId,
+      ...(e.sourceId ? { sourceId: e.sourceId } : {}),
+      claims: e.claims,
+    }));
     return c.json({ events });
   });
 
