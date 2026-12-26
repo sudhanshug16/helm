@@ -1,13 +1,13 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import {
-  ArrowLeft, ArrowRight, Blocks, Bookmark, Brain, Bug, Clock, Copy, CornerDownLeft, Crosshair, Download, FileText, FolderPlus, Globe, Globe2,
+  ArrowLeft, ArrowRight, Blocks, Bookmark, Brain, Bug, Clock, Copy, CornerDownLeft, Crosshair, Download, FileText, FolderPlus, Globe,
   KeyRound, Keyboard, LayoutDashboard, LayoutGrid, MessageSquare, MessagesSquare, Moon, MoonStar, Pin, Plus, Puzzle, Search, Server,
   Settings2, Shield, Sparkles, Sun, Undo2, Video, Volume2, Zap, type LucideIcon,
 } from "lucide-react";
 import {
-  TaskKey, type ChatDebugTarget, type MessageId, type ThreadId, type ClipRecord, type AutomationSummary, type Matter, type StudioAppSummary, type Task,
-  type ThreadSearchHit,
+  isTerminalRunStatus, TaskKey, type ChatDebugTarget, type MessageId, type Project, type ThreadId, type ClipRecord, type AutomationSummary,
+  type Matter, type StudioAppSummary, type Task, type ThreadSearchHit,
 } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { activeProjects, modKey, taskStatuses, textLabel } from "../lib/presentation";
@@ -17,8 +17,13 @@ import { copyChatDebugLink } from "../lib/chat-debug-link";
 import { getDesktopBridge, type DesktopBrowserApi } from "../lib/desktop-bridge";
 import { locationOf, navLocationLabel, resolveNavLocation, sameLocation, type NavLocation } from "../lib/nav-history";
 import {
-  cyclePaletteCategory, groupPaletteResults, PALETTE_CATEGORIES, parsePaletteQuery, rankPaletteItems, SETTINGS_DIRECTORY, SETTINGS_TABS,
-  type PaletteCategory, type PaletteItemCategory, type PaletteSearchable, type PaletteSection,
+  buildLandingSections, dedupePaletteItems, normalizeUrlKey, prIdentityKey,
+  type DedupeablePaletteItem, type PaletteChip, type PaletteSecondaryAction,
+} from "../lib/palette-dedupe";
+import {
+  cyclePaletteCategory, DEVELOPER_MODE_STORAGE_KEY, filterSettingsEntries, groupPaletteResults, PALETTE_CATEGORIES, parsePaletteQuery,
+  rankPaletteItems, readDeveloperMode, SETTINGS_DIRECTORY, SETTINGS_TABS,
+  type PaletteCategory, type PaletteItemCategory, type PaletteSection, type PaletteSettingsTab,
 } from "../lib/palette-search";
 import { startPointAsk } from "../lib/point-ask";
 import { readPointAskConfig } from "../lib/point-context";
@@ -46,26 +51,41 @@ function pointAskMeta(): string | undefined {
   return formatAcceleratorLabel(config.shortcut, modKey === "⌘");
 }
 
-/** One palette row: what the ranker reads plus how it looks and what Enter does. */
-export interface PaletteItem extends PaletteSearchable {
+/** One palette row: what the ranker + deduper read plus how it looks and what Enter does. */
+export interface PaletteItem extends DedupeablePaletteItem {
   icon: ReactNode;
   mono?: boolean;
-  /** Small trailing indicators (audio, pinned, running). */
+  /** Small trailing indicators (audio, pinned). */
   badges?: ReactNode;
   /** Shown in the empty-query "Quick actions" list. */
   quick?: boolean;
   /** Also listed under these filter pills (Theme toggle is a setting and a command). */
   alsoIn?: readonly PaletteItemCategory[];
+  chips?: PaletteChip[];
+  secondaryAction?: PaletteSecondaryAction;
   run: () => void | Promise<unknown>;
 }
 
-/** Mirrors the sidebar: Browser ⌘1, Board ⌘2, Apps ⌘3 (id `apps`); Agents and Memory have no number shortcut. */
+/** Optional chat link shape (folded into entity deduplication when present on the store). */
+export interface PaletteThreadLink {
+  id: string;
+  threadId: string;
+  kind: string;
+  externalId: string;
+  url?: string;
+  title?: string;
+  status?: string;
+  removedAt?: string;
+}
+
+/** Mirrors the sidebar: Browser ⌘1, Board ⌘2, Apps ⌘3 (id `apps`); Chat and Clips have no number shortcut; Memory lives in Settings. */
 const sectionItems: { id: Section; label: string; icon: LucideIcon; shortcut?: number }[] = [
   { id: "browser", label: "Browser", icon: Globe, shortcut: 1 }, { id: "board", label: "Board", icon: LayoutGrid, shortcut: 2 },
   { id: "apps", label: "Apps", icon: Blocks, shortcut: 3 }, { id: "agents", label: "Chat", icon: MessagesSquare },
-  { id: "clips", label: "Clips", icon: Video }, { id: "memory", label: "Memory", icon: Brain },
+  { id: "clips", label: "Clips", icon: Video },
 ];
-const sectionIcon = (section: string) => sectionItems.find((item) => item.id === section)?.icon ?? (section === "settings" ? Settings2 : Globe);
+const sectionIcon = (section: string) =>
+  sectionItems.find((item) => item.id === section)?.icon ?? (section === "settings" ? Settings2 : section === "memory" ? Brain : Globe);
 
 /** Results the pod / native browser returned for this palette session (all optional: offline pods simply leave them empty). */
 export interface PaletteRemote {
@@ -85,9 +105,10 @@ export const paletteSource = (state: HelmState) => ({
   matters: state.matters, webApps: state.webApps, browserTabs: state.browserTabs, activeAppTabs: state.activeAppTabs,
   browserBookmarks: state.browserBookmarks, browserTabMeta: state.browserTabMeta, navHistory: state.navHistory,
   secretRequests: state.secretRequests, pods: state.pods, podConfig: state.podConfig, podMode: state.podMode, origin: state.origin, projects: state.projects,
-  activeProjectId: state.activeProjectId, quiet: state.quiet, section: state.section, threadId: state.threadId,
+  quiet: state.quiet, section: state.section, threadId: state.threadId,
   taskId: state.taskId, activeAppId: state.activeAppId, activeBrowserTabId: state.activeBrowserTabId, settingsTab: state.settingsTab, appsMode: state.appsMode,
   viewDetail: state.viewDetail, nativeBrowser: state.nativeBrowser, navShortcuts: state.navShortcuts,
+  threadLinks: (state as { threadLinks?: readonly PaletteThreadLink[] }).threadLinks,
 });
 export type PaletteSource = ReturnType<typeof paletteSource>;
 
@@ -97,21 +118,45 @@ export interface PaletteOptions {
   setTheme: (theme: ThemePref) => void;
   /** Desktop bridge capabilities (Point & Ask). */
   pointAsk?: boolean;
+  /** Developer Mode toggle (defaults to reading `localStorage["helm.developerMode"] === "on"`). */
+  developerMode?: boolean;
 }
 
 const ms = (iso: string | undefined) => (iso ? Date.parse(iso) || undefined : undefined);
 const hostLabel = (url: string) => url.replace(/^https?:\/\//, "").replace(/\/$/, "");
 const clip = (text: string | undefined, max: number) => (text && text.length > max ? `${text.slice(0, max - 1)}…` : text);
+const secondaryShortcutLabel = () => (modKey === "⌘" ? "⌥↵" : "Alt+↵");
+
+function linkPrKey(link: PaletteThreadLink): string | undefined {
+  const fromUrl = link.url ? prIdentityKey(link.url) : undefined;
+  if (fromUrl) return fromUrl;
+  if (link.kind === "github_pr" && link.externalId) {
+    const match = /^([^/\s]+\/[^/\s]+)#(\d+)$/.exec(link.externalId.trim());
+    if (match) return prIdentityKey({ repo: match[1]!, number: Number(match[2]) });
+  }
+  return undefined;
+}
+
+function navCanonicalKey(location: NavLocation): string {
+  if (location.section === "board" && location.taskId) return `task:${location.taskId}`;
+  if (location.section === "agents" && location.threadId) return `thread:${location.threadId}`;
+  if (location.section === "browser" && location.browserTabId !== undefined) return `tab:${location.browserTabId}`;
+  if (location.section === "app" && location.tabId !== undefined) return `tab:${location.tabId}`;
+  if (location.section === "app" && location.appId) return `app:${location.appId}`;
+  if (location.section === "settings" && location.settingsTab) return `setting:${location.settingsTab}`;
+  return `section:${location.section}`;
+}
 
 function Favicon({ url }: { url?: string }) {
   if (url && /^(https?:|data:image\/)/.test(url)) return <img src={url} alt="" width={14} height={14} draggable={false} className="shrink-0 rounded-[3px]" />;
   return <Globe size={15} />;
 }
 
-/** Open `url` in the Browser, switching to a tab already showing it. */
+/** Open `url` in the Browser, switching to a tab already showing it (by normalized URL). */
 async function openUrl(url: string) {
   const state = useHelmStore.getState();
-  const open = state.browserTabs.find((tab) => !tab.appId && tab.url === url);
+  const targetKey = normalizeUrlKey(url);
+  const open = state.browserTabs.find((tab) => !tab.appId && (tab.url === url || (targetKey && normalizeUrlKey(tab.url) === targetKey)));
   if (open) {
     state.openBrowser(open.tabId);
     await state.updateBrowserTab({ tabId: open.tabId, active: true }).catch(() => {});
@@ -143,13 +188,43 @@ export function buildPaletteItems(source: PaletteSource, remote: PaletteRemote, 
   const store = useHelmStore.getState();
   const {
     openTask, openThread, navigate, openSettings, openWebApp, openBrowser, openBrowserTab, openWebAppModal,
-    openProjectModal, setActiveProject, openStudioApp, openAutomation, openClip, openMatter, openNavLocation, pinPod, setPodMode, notify,
+    openProjectModal, openStudioApp, openAutomation, openClip, openMatter, openNavLocation, pinPod, setPodMode, notify,
   } = store;
+  const openProject = (projectId: Project["id"]): void | Promise<unknown> => {
+    const current = useHelmStore.getState();
+    if ("openProjectChat" in current && typeof (current as { openProjectChat?: unknown }).openProjectChat === "function") {
+      return (current as unknown as { openProjectChat: (id: Project["id"]) => void | Promise<unknown> }).openProjectChat(projectId);
+    }
+    current.setActiveProject(projectId);
+  };
+  const developerMode = opts.developerMode ?? readDeveloperMode();
   const items: PaletteItem[] = [];
   const push = (...rows: PaletteItem[]) => { items.push(...rows); };
   const roleName = (id: string | undefined) => source.roles.find((role) => role.id === id)?.name;
   const currentUrl = copyableTabUrl(currentTab(source)?.url);
   const resolvedTheme = resolveTheme(opts.theme);
+  const projectById = new Map(source.projects.map((project) => [project.id, project]));
+  const liveRuns = source.runs.filter((run) => !isTerminalRunStatus(run.status));
+  const liveThreadIds = new Set(liveRuns.map((run) => run.threadId).filter(Boolean));
+  const liveTaskIds = new Set(liveRuns.map((run) => run.taskId).filter(Boolean));
+
+  const projectMemoryCounts = new Map<string, number>();
+  for (const matter of source.matters) {
+    if (matter.archivedAt) continue;
+    for (const assoc of matter.associations) {
+      if (assoc.entityType === "project") {
+        projectMemoryCounts.set(assoc.entityId, (projectMemoryCounts.get(assoc.entityId) ?? 0) + 1);
+      }
+    }
+  }
+
+  const linksByThreadId = new Map<string, PaletteThreadLink[]>();
+  for (const link of source.threadLinks ?? []) {
+    if (link.removedAt) continue;
+    const list = linksByThreadId.get(link.threadId) ?? [];
+    list.push(link);
+    linksByThreadId.set(link.threadId, list);
+  }
 
   /* ---- Tabs: every open Browser tab and Web App sub-tab ---- */
   const here = currentTab(source);
@@ -158,12 +233,16 @@ export function buildPaletteItems(source: PaletteSource, remote: PaletteRemote, 
     if (tab.appId && !app) continue;
     const meta = source.browserTabMeta[tab.tabId];
     const onScreen = here?.tabId === tab.tabId && (source.section === "browser" || source.section === "app");
+    const urlKey = normalizeUrlKey(tab.url);
+    const prKey = prIdentityKey(tab.url);
     push({
       key: `tab:${tab.tabId}`, category: "tabs", group: "Open tabs", title: tab.title?.trim() || urlHost(tab.url) || "New tab",
-      subtitle: app ? `${app.name} · ${urlHost(tab.url)}` : urlHost(tab.url), meta: onScreen ? "Current" : app ? "Web App tab" : "Tab",
+      subtitle: app ? `${app.name} · ${urlHost(tab.url)}` : urlHost(tab.url), meta: onScreen ? "Current" : app ? "Web App" : undefined,
+      typeLabel: "Tab", chips: [{ label: "Tab", kind: "type" }],
       keywords: [tab.url, ...(app ? [app.name] : ["browser"])], boost: onScreen ? 1 : 3,
       icon: app ? <WebAppIcon app={app} favIconUrl={tab.favIconUrl} /> : <Favicon url={tab.favIconUrl} />,
       badges: <>{meta?.audible && <Volume2 size={12} aria-label="Playing audio" />}{tab.pinned && <Pin size={12} aria-label="Pinned" />}</>,
+      dedupe: { kind: "tab", canonicalKey: `tab:${tab.tabId}`, tabId: tab.tabId, appId: tab.appId, url: tab.url, urlKey, prKey },
       run: () => {
         if (app) { openWebApp(app.id, tab.tabId); return; }
         openBrowser(tab.tabId);
@@ -178,71 +257,204 @@ export function buildPaletteItems(source: PaletteSource, remote: PaletteRemote, 
   /* ---- Apps: Web Apps (sites), Studio Apps, Scripted Apps & Automations ---- */
   push(...source.webApps.map((app): PaletteItem => ({
     key: `app-${app.id}`, category: "apps", group: "Sites", title: app.name, subtitle: hostLabel(app.url),
-    meta: customShortcut(navShortcutKeyForApp(app.id)) ?? "Web App",
-    keywords: ["open", "site", app.url], boost: 2, icon: <WebAppIcon app={app} />, run: () => openWebApp(app.id),
+    meta: customShortcut(navShortcutKeyForApp(app.id)),
+    typeLabel: "Site", chips: [{ label: "Site", kind: "type" }],
+    keywords: ["open", "site", "web app", app.url], boost: 2, icon: <WebAppIcon app={app} />,
+    dedupe: { kind: "app", canonicalKey: `app:${app.id}`, appId: app.id, url: app.url, urlKey: normalizeUrlKey(app.url) },
+    run: () => openWebApp(app.id),
   })));
   push(...remote.studioApps.map((app): PaletteItem => ({
     key: `studio:${app.id}`, category: "apps", alsoIn: ["chats"], group: "Studio Apps", title: app.name, subtitle: clip(app.description, 90),
-    meta: app.publishedRevision === null ? "Studio · draft" : "Studio App", keywords: ["studio", "app", "chat", app.id], recencyMs: ms(app.updatedAt),
-    icon: <Sparkles size={15} />, run: () => openStudioApp(app.id),
+    meta: app.publishedRevision === null ? "Draft" : undefined,
+    typeLabel: "Studio", chips: [{ label: "Studio", kind: "type" }],
+    keywords: ["studio", "app", "chat", app.id], recencyMs: ms(app.updatedAt),
+    icon: <Sparkles size={15} />,
+    dedupe: { kind: "other", canonicalKey: `studio:${app.id}` },
+    run: () => openStudioApp(app.id),
   })));
   push(...remote.automations.map(({ manifest }): PaletteItem => ({
     key: `automation:${manifest.id}`, category: "apps", group: manifest.kind === "ui" ? "Scripted Apps" : "Automations", title: manifest.name,
-    subtitle: clip(manifest.description, 90), meta: manifest.kind === "ui" ? "Scripted App" : "Automation",
+    subtitle: clip(manifest.description, 90),
+    typeLabel: manifest.kind === "ui" ? "App" : "Automation",
+    chips: [{ label: manifest.kind === "ui" ? "App" : "Automation", kind: "type" }],
     keywords: [manifest.id, manifest.scope, manifest.kind === "ui" ? "scripted app" : "automation", ...manifest.tags], recencyMs: ms(manifest.updatedAt),
-    icon: manifest.kind === "ui" ? <LayoutDashboard size={15} /> : <Zap size={15} />, run: () => openAutomation(manifest.id, manifest.kind),
+    icon: manifest.kind === "ui" ? <LayoutDashboard size={15} /> : <Zap size={15} />,
+    dedupe: { kind: "other", canonicalKey: `automation:${manifest.id}` },
+    run: () => openAutomation(manifest.id, manifest.kind),
   })));
 
-  /* ---- Chats: agents, threads, deep message matches ---- */
+  /* ---- Projects (open Project Context Chat; absorb canonical project thread in dedupe) ---- */
+  push(...activeProjects(source.projects).map((project): PaletteItem => {
+    const memoryCount = projectMemoryCounts.get(project.id) ?? 0;
+    return {
+      key: `project-${project.id}`, category: "chats", group: "Projects", title: project.name,
+      subtitle: clip(project.description, 100) || undefined,
+      meta: customShortcut(navShortcutKeyForProject(project.id)),
+      typeLabel: "Project",
+      chips: [
+        { label: "Project", kind: "type" },
+        ...(memoryCount > 0 ? [{ label: `${memoryCount} ${memoryCount === 1 ? "memory" : "memories"}`, kind: "memory" as const }] : []),
+      ],
+      keywords: ["project", project.slug, ...(project.description ? [project.description.slice(0, 200)] : [])],
+      boost: 1,
+      icon: <ProjectDot color={project.color} />,
+      dedupe: { kind: "project", canonicalKey: `project:${project.id}`, projectId: project.id },
+      run: () => openProject(project.id),
+    };
+  }));
+
+  /* ---- Chats: threads & deep message matches ---- */
   const openChat = (thread: { id: string; kind: string; taskId?: string }, messageId?: string) => {
     if (thread.kind === "task_thread" && thread.taskId) openTask(thread.taskId as Task["id"]);
     else openThread(thread.id as ThreadId, messageId as MessageId | undefined);
   };
   const kindLabel = (kind: string) => (kind === "role_main" ? "Main thread" : kind === "task_thread" ? "Task chat" : "Side chat");
-  const taskById = new Map(source.tasks.map((task) => [task.id, task]));
-  const knownThreads = new Set(source.threads.map((thread) => thread.id));
-  push(...source.threads.filter(t => !t.handoff).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).map((thread): PaletteItem => {
+  const allTasks = [...new Map([...source.tasks, ...(source.history.archived ?? []), ...(source.history.shipped ?? []), ...remote.tasks].map((task) => [task.id, task])).values()];
+  const taskById = new Map<string, Task>(allTasks.map((task) => [task.id, task]));
+  const threadById = new Map<string, PaletteSource["threads"][number]>(source.threads.map((thread) => [thread.id, thread]));
+  const threadIdsByTaskId = new Map<string, Set<string>>();
+  for (const thread of source.threads) {
+    if (!thread.taskId) continue;
+    const set = threadIdsByTaskId.get(thread.taskId) ?? new Set<string>();
+    set.add(thread.id);
+    threadIdsByTaskId.set(thread.taskId, set);
+  }
+
+  push(...source.threads.filter((t) => !t.handoff).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).map((thread): PaletteItem => {
     const agent = roleName(thread.roleId);
-    const linkedTask = thread.kind === "task_thread" && thread.taskId ? taskById.get(thread.taskId) : undefined;
-    const title = linkedTask ? `${linkedTask.key}: ${linkedTask.title}` : (thread.title || kindLabel(thread.kind));
+    const linkedTask = thread.taskId ? taskById.get(thread.taskId) : undefined;
+    const title = thread.kind === "task_thread" && linkedTask ? `${linkedTask.key}: ${linkedTask.title}` : (thread.title || kindLabel(thread.kind));
+    const threadProjectId = (thread as { projectId?: string }).projectId;
+    const threadLinks = linksByThreadId.get(thread.id) ?? [];
+    const linkKeywords = threadLinks.flatMap((link) => [link.title, link.externalId, link.url].filter((v): v is string => Boolean(v)));
+    const unread = thread.unreadCount > 0;
+    const live = liveThreadIds.has(thread.id);
     return {
       key: `thread:${thread.id}`, category: "chats", group: "Chats", title,
-      subtitle: [kindLabel(thread.kind), thread.status === "archived" ? "Archived" : undefined].filter(Boolean).join(" · "),
-      // A task's chat opens the task: the task row itself wins ties.
-      keywords: [kindLabel(thread.kind), ...(agent ? [agent] : [])], recencyMs: ms(thread.updatedAt),
+      subtitle: [thread.kind === "side_chat" && linkedTask ? linkedTask.key : undefined, kindLabel(thread.kind), thread.status === "archived" ? "Archived" : undefined].filter(Boolean).join(" · "),
+      typeLabel: "Chat",
+      chips: [
+        { label: "Chat", kind: "type" },
+        ...(thread.kind === "side_chat" && linkedTask ? [{ label: linkedTask.key, kind: "key" as const, mono: true }] : []),
+      ],
+      keywords: [kindLabel(thread.kind), ...(agent ? [agent] : []), ...(linkedTask ? [linkedTask.key, linkedTask.title] : []), ...linkKeywords],
+      recencyMs: ms(thread.updatedAt),
       boost: thread.status === "archived" ? -6 : thread.kind === "task_thread" ? -1 : 0,
-      icon: <MessageSquare size={15} />, badges: thread.unreadCount > 0 ? <span className="size-1.5 rounded-full bg-info" aria-label="Unread" /> : undefined,
+      unread,
+      live,
+      icon: <MessageSquare size={15} />,
+      dedupe: {
+        kind: "thread",
+        canonicalKey: `thread:${thread.id}`,
+        threadId: thread.id,
+        threadKind: thread.kind,
+        taskId: thread.taskId,
+        projectId: threadProjectId,
+        hasParentThread: Boolean(thread.parentThreadId),
+        unread,
+        live,
+      },
       run: () => openChat(thread),
     };
   }));
-  const background = new Set(source.threads.filter(t => t.handoff).map(t => t.id));
+  const background = new Set(source.threads.filter((t) => t.handoff).map((t) => t.id));
   for (const hit of remote.threadHits) {
     if (background.has(hit.threadId)) continue;
-    if (!hit.messageId && knownThreads.has(hit.threadId)) continue;
     const agent = roleName(hit.roleId);
+    const hitProjectId = (hit as { projectId?: string }).projectId;
+    const jump = () => openChat({ id: hit.threadId, kind: hit.kind, taskId: hit.taskId }, hit.messageId);
     push({
       key: hit.messageId ? `msg:${hit.messageId}` : `thread:${hit.threadId}`, category: "chats", group: hit.messageId ? "Messages" : "Chats",
       title: hit.title || kindLabel(hit.kind), subtitle: hit.snippet ?? kindLabel(hit.kind),
-      keywords: [...(agent ? [agent] : [])], recencyMs: ms(hit.updatedAt), remote: true,
-      icon: hit.messageId ? <MessagesSquare size={15} /> : <MessageSquare size={15} />, run: () => openChat({ id: hit.threadId, kind: hit.kind, taskId: hit.taskId }, hit.messageId),
+      typeLabel: "Chat", chips: [{ label: "Chat", kind: "type" }],
+      keywords: [...(agent ? [agent] : []), ...(hit.snippet ? [hit.snippet] : [])], recencyMs: ms(hit.updatedAt), remote: true,
+      icon: hit.messageId ? <MessagesSquare size={15} /> : <MessageSquare size={15} />,
+      dedupe: {
+        kind: "message",
+        canonicalKey: hit.messageId ? `msg:${hit.messageId}` : `msg:title:${hit.threadId}`,
+        threadId: hit.threadId,
+        threadKind: hit.kind,
+        taskId: hit.taskId,
+        projectId: hitProjectId,
+        messageId: hit.messageId,
+        snippet: hit.snippet,
+        jumpToMessage: jump,
+      },
+      run: jump,
     });
   }
 
   /* ---- Tasks: board + shipped / archived + pod search; pending secret requests ---- */
   const remoteTaskIds = new Set(remote.tasks.map((task) => task.id));
-  const tasks = [...new Map([...source.tasks, ...(source.history.archived ?? []), ...(source.history.shipped ?? []), ...remote.tasks].map((task) => [task.id, task])).values()];
-  push(...tasks.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).map((task): PaletteItem => ({
-    key: `task:${task.id}`, category: "tasks", group: "Tasks", title: task.title, meta: task.key, mono: true,
-    subtitle: [taskStatuses[task.status], roleName(task.ownerRoleId)].filter(Boolean).join(" · "),
-    keywords: [task.key, task.status, ...(task.description ? [task.description.slice(0, 240)] : [])], recencyMs: ms(task.updatedAt),
-    boost: task.status === "archived" || task.status === "shipped" ? -4 : 0, remote: remoteTaskIds.has(task.id),
-    icon: <StatusIcon status={task.status} />, run: () => openTask(task.id),
-  })));
+  push(...allTasks.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).map((task): PaletteItem => {
+    const project = task.projectId ? projectById.get(task.projectId) : undefined;
+    const pr = task.pr;
+    const prKey = prIdentityKey(pr);
+    const prUrlKey = pr?.url ? normalizeUrlKey(pr.url) : undefined;
+    const relatedThreadIds = new Set<string>(threadIdsByTaskId.get(task.id) ?? []);
+    if (task.threadId) relatedThreadIds.add(task.threadId);
+    const taskLinks = [...relatedThreadIds].flatMap((tid) => linksByThreadId.get(tid) ?? []);
+    const extraPrKeys = taskLinks.map(linkPrKey).filter((k): k is string => Boolean(k));
+    const extraUrlKeys = taskLinks.map((link) => (link.url ? normalizeUrlKey(link.url) : "")).filter(Boolean);
+    const linkKeywords = taskLinks.flatMap((link) => [link.title, link.externalId, link.url].filter((v): v is string => Boolean(v)));
+    const boost = task.status === "archived" || task.status === "shipped"
+      ? -4
+      : task.status === "needs_decision" || task.status === "working"
+        ? 3
+        : 2;
+    const live = liveTaskIds.has(task.id) || (task.threadId ? liveThreadIds.has(task.threadId) : false);
+    const keywords = [
+      task.key,
+      task.status,
+      taskStatuses[task.status],
+      ...task.labels,
+      project?.name,
+      pr?.repo,
+      pr ? `#${pr.number}` : undefined,
+      pr ? `PR #${pr.number}` : undefined,
+      pr ? `PR ${pr.number}` : undefined,
+      pr?.url,
+      ...linkKeywords,
+      task.description ? task.description.slice(0, 240) : undefined,
+    ].filter((value): value is string => Boolean(value));
+    const chips: PaletteChip[] = [
+      { label: "Task", kind: "type" },
+      { label: task.key, kind: "key", mono: true },
+      ...(developerMode && pr ? [{ label: `PR #${pr.number}`, kind: "pr" as const, mono: true }] : []),
+    ];
+    return {
+      key: `task:${task.id}`, category: "tasks", group: "Tasks", title: task.title, mono: true,
+      subtitle: [taskStatuses[task.status], project?.name, roleName(task.ownerRoleId)].filter(Boolean).join(" · "),
+      typeLabel: "Task", chips, keywords, recencyMs: ms(task.updatedAt),
+      boost, remote: remoteTaskIds.has(task.id), live,
+      icon: <StatusIcon status={task.status} />,
+      dedupe: {
+        kind: "task",
+        canonicalKey: `task:${task.id}`,
+        taskId: task.id,
+        taskKey: task.key,
+        threadId: task.threadId,
+        projectId: task.projectId,
+        url: pr?.url,
+        urlKey: prUrlKey,
+        prKey,
+        prNumber: pr?.number,
+        extraPrKeys,
+        extraUrlKeys,
+        live,
+        showPrBadge: developerMode,
+      },
+      run: () => openTask(task.id),
+    };
+  }));
   push(...source.secretRequests.filter((item) => item.status === "pending").map((request): PaletteItem => ({
-    key: `secret:${request.id}`, category: "tasks", group: "Waiting on you", title: request.title, subtitle: request.reason, meta: "Secret request",
+    key: `secret:${request.id}`, category: "tasks", group: "Waiting on you", title: request.title, subtitle: request.reason,
+    typeLabel: "Secret", chips: [{ label: "Secret", kind: "type" }],
     keywords: ["secret", "credential", "waiting", ...request.fields.map((field) => field.label)], recencyMs: ms(request.createdAt), boost: 4,
     // Complete it inline in its chat; requests without a thread live in Settings → Secrets & Data.
-    icon: <KeyRound size={15} />, run: () => request.threadId ? openThread(request.threadId) : openSettings("secrets"),
+    icon: <KeyRound size={15} />,
+    dedupe: { kind: "other", canonicalKey: `secret:${request.id}` },
+    run: () => request.threadId ? openThread(request.threadId) : openSettings("secrets"),
   })));
 
   /* ---- Memory: Matters (recent ones locally, older ones through search) ---- */
@@ -250,12 +462,16 @@ export function buildPaletteItems(source: PaletteSource, remote: PaletteRemote, 
   const remoteMatterIds = new Set(remote.matters.map((m) => m.id));
   push(...matters.map((matter): PaletteItem => ({
     key: `matter:${matter.id}`, category: "memory", group: "Memories", title: matter.title, subtitle: clip(matter.summary, 140),
-    meta: matter.archivedAt ? "Archived" : "Memory",
+    meta: matter.archivedAt ? "Archived" : undefined,
+    typeLabel: "Memory", chips: [{ label: "Memory", kind: "type" }],
     keywords: ["memory", "remember", ...matter.associations.map((a) => a.entityType)], recencyMs: ms(matter.lastOccurredAt), remote: remoteMatterIds.has(matter.id),
-    icon: <Brain size={15} />, run: () => openMatter(matter.id),
+    icon: <Brain size={15} />,
+    dedupe: { kind: "other", canonicalKey: `matter:${matter.id}` },
+    run: () => openMatter(matter.id),
   })));
 
-  /* ---- History: recently visited, bookmarks, browser history, clips ---- */
+  /* ---- History: recently visited (landing-only), bookmarks, browser history, clips ---- */
+  const tabLabel = (tab: PaletteSettingsTab) => SETTINGS_TABS.find((item) => item.tab === tab)?.title ?? tab;
   const world = navWorld(source as unknown as HelmState);
   const current = locationOf(source);
   const visited: NavLocation[] = [];
@@ -267,53 +483,126 @@ export function buildPaletteItems(source: PaletteSource, remote: PaletteRemote, 
   visited.forEach((location, index) => {
     const Icon = sectionIcon(location.section);
     const app = location.appId ? source.webApps.find((item) => item.id === location.appId) : undefined;
-    const label = navLocationLabel(location, world);
+    let label = navLocationLabel(location, world);
+    if (location.section === "agents" && location.threadId) {
+      const thr = threadById.get(location.threadId);
+      const linked = thr?.taskId ? taskById.get(thr.taskId) : undefined;
+      if (thr?.kind === "task_thread" && linked) label = `${linked.key}: ${linked.title}`;
+      else if (thr?.title) label = thr.title;
+    } else if (location.section === "settings" && location.settingsTab) {
+      label = `Settings → ${tabLabel(location.settingsTab as PaletteSettingsTab)}`;
+    }
+    const navTypeLabel =
+      location.section === "board" && location.taskId ? "Task"
+        : location.section === "agents" ? "Chat"
+          : location.section === "browser" ? "Tab"
+            : location.section === "app" ? "Site"
+              : location.section === "settings" ? "Setting"
+                : textLabel(location.section === "apps" ? "Apps" : location.section);
     push({
       key: `nav:${JSON.stringify(location)}`, category: "history", group: "Recently visited", title: label,
       subtitle: location.section === "app" ? "Web App" : textLabel(location.section === "apps" ? "Apps" : location.section), meta: index === 0 ? "Previous" : undefined,
-      // Ranked below the tab / app / task it points at (same destination); the landing view keeps their order.
+      typeLabel: navTypeLabel, chips: [{ label: navTypeLabel, kind: "type" }],
       keywords: ["recent", "visited", "back"], boost: -3,
-      icon: app ? <WebAppIcon app={app} /> : <Icon size={15} />, run: () => openNavLocation(location),
+      icon: app ? <WebAppIcon app={app} /> : <Icon size={15} />,
+      dedupe: {
+        kind: "nav",
+        canonicalKey: navCanonicalKey(location),
+        navRank: index,
+        appId: location.appId,
+        tabId: location.tabId ?? location.browserTabId,
+        taskId: location.taskId,
+        threadId: location.threadId,
+      },
+      run: () => openNavLocation(location),
     });
   });
-  const openUrls = new Set(source.browserTabs.filter((tab) => !tab.appId).map((tab) => tab.url));
-  push(...source.browserBookmarks.map((bookmark: BrowserBookmark): PaletteItem => ({
-    key: `bookmark:${bookmark.url}`, category: "history", group: "Bookmarks", title: bookmark.title || urlHost(bookmark.url), subtitle: hostLabel(bookmark.url),
-    meta: openUrls.has(bookmark.url) ? "Open" : "Bookmark", keywords: [bookmark.url, "bookmark"], recencyMs: ms(bookmark.createdAt), boost: 1,
-    icon: <Bookmark size={15} />, run: () => openUrl(bookmark.url),
-  })));
-  const bookmarked = new Set(source.browserBookmarks.map((bookmark) => bookmark.url));
-  push(...remote.browserHistory.filter((entry) => !bookmarked.has(entry.url)).map((entry): PaletteItem => ({
-    key: `history:${entry.url}`, category: "history", group: "Browser history", title: entry.title || urlHost(entry.url), subtitle: hostLabel(entry.url),
-    meta: openUrls.has(entry.url) ? "Open" : undefined, keywords: [entry.url, "history"], recencyMs: ms(entry.visitedAt),
-    icon: <Favicon url={entry.favIconUrl} />, run: () => openUrl(entry.url),
-  })));
+
+  const openBrowserTabs = source.browserTabs.filter((tab) => !tab.appId);
+  const openUrlKeys = new Set(openBrowserTabs.map((tab) => normalizeUrlKey(tab.url)).filter(Boolean));
+  const openPrKeys = new Set(openBrowserTabs.map((tab) => prIdentityKey(tab.url)).filter((k): k is string => Boolean(k)));
+  const isUrlOpen = (urlKey: string, prKey?: string) => (Boolean(urlKey) && openUrlKeys.has(urlKey)) || (Boolean(prKey) && openPrKeys.has(prKey!));
+
+  const bookmarkByUrlKey = new Map<string, PaletteItem>();
+  const bookmarkByPrKey = new Map<string, PaletteItem>();
+  for (const bookmark of source.browserBookmarks as BrowserBookmark[]) {
+    const urlKey = normalizeUrlKey(bookmark.url);
+    const prKey = prIdentityKey(bookmark.url);
+    const row: PaletteItem = {
+      key: `bookmark:${bookmark.url}`, category: "history", group: "Bookmarks", title: bookmark.title || urlHost(bookmark.url), subtitle: hostLabel(bookmark.url),
+      meta: isUrlOpen(urlKey, prKey) ? "Open" : undefined,
+      typeLabel: "Bookmark", chips: [{ label: "Bookmark", kind: "type" }],
+      keywords: [bookmark.url, "bookmark"], recencyMs: ms(bookmark.createdAt), boost: 1,
+      icon: <Bookmark size={15} />,
+      dedupe: { kind: "bookmark", canonicalKey: `bookmark:${urlKey || bookmark.url}`, url: bookmark.url, urlKey, prKey },
+      run: () => openUrl(bookmark.url),
+    };
+    if (urlKey && !bookmarkByUrlKey.has(urlKey)) bookmarkByUrlKey.set(urlKey, row);
+    if (prKey && !bookmarkByPrKey.has(prKey)) bookmarkByPrKey.set(prKey, row);
+    push(row);
+  }
+  for (const entry of remote.browserHistory) {
+    const urlKey = normalizeUrlKey(entry.url);
+    const prKey = prIdentityKey(entry.url);
+    const existingBookmark = (prKey ? bookmarkByPrKey.get(prKey) : undefined) ?? (urlKey ? bookmarkByUrlKey.get(urlKey) : undefined);
+    if (existingBookmark) {
+      if (entry.title && !existingBookmark.keywords?.includes(entry.title)) {
+        existingBookmark.keywords = [...(existingBookmark.keywords ?? []), entry.title];
+      }
+      continue;
+    }
+    push({
+      key: `history:${entry.url}`, category: "history", group: "Browser history", title: entry.title || urlHost(entry.url), subtitle: hostLabel(entry.url),
+      meta: isUrlOpen(urlKey, prKey) ? "Open" : undefined,
+      typeLabel: "History", chips: [{ label: "History", kind: "type" }],
+      keywords: [entry.url, "history"], recencyMs: ms(entry.visitedAt),
+      icon: <Favicon url={entry.favIconUrl} />,
+      dedupe: { kind: "history", canonicalKey: `history:${urlKey || entry.url}`, url: entry.url, urlKey, prKey },
+      run: () => openUrl(entry.url),
+    });
+  }
   push(...remote.clips.map((item): PaletteItem => ({
     key: `clip:${item.id}`, category: "history", alsoIn: ["apps"], group: "Clips", title: item.title, subtitle: clip(item.summary?.replace(/\s+/g, " "), 100),
-    meta: "Clip", keywords: ["clip", "recording", "video", ...(item.transcript ? [item.transcript.slice(0, 600)] : []), ...(item.summary ? [item.summary.slice(0, 300)] : [])],
-    recencyMs: ms(item.updatedAt), icon: <Video size={15} />, run: () => openClip(item.id),
+    typeLabel: "Clip", chips: [{ label: "Clip", kind: "type" }],
+    keywords: ["clip", "recording", "video", ...(item.transcript ? [item.transcript.slice(0, 600)] : []), ...(item.summary ? [item.summary.slice(0, 300)] : [])],
+    recencyMs: ms(item.updatedAt), icon: <Video size={15} />,
+    dedupe: { kind: "other", canonicalKey: `clip:${item.id}` },
+    run: () => openClip(item.id),
   })));
 
   /* ---- Settings & switchers ---- */
-  const tabLabel = (tab: SettingsTab) => SETTINGS_TABS.find((item) => item.tab === tab)?.title ?? tab;
-  push(...SETTINGS_TABS.map((entry): PaletteItem => ({
-    key: `settings-${entry.id}`, category: "settings", group: "Settings", title: `Settings: ${entry.title}`, meta: source.section === "settings" && source.settingsTab === entry.tab ? "Current" : undefined,
-    keywords: ["settings", "preferences", ...entry.keywords], icon: <Settings2 size={15} />, run: () => openSettings(entry.tab),
+  push(...filterSettingsEntries(SETTINGS_TABS, developerMode).map((entry): PaletteItem => ({
+    key: `settings-${entry.id}`, category: "settings", group: "Settings", title: `Settings: ${entry.title}`,
+    meta: source.section === "settings" && (source.settingsTab as string) === entry.tab ? "Current" : undefined,
+    typeLabel: "Setting", chips: [{ label: "Setting", kind: "type" }],
+    keywords: ["settings", "preferences", ...entry.keywords], icon: <Settings2 size={15} />,
+    dedupe: { kind: "other", canonicalKey: `setting:${entry.tab}` },
+    run: () => openSettings(entry.tab as SettingsTab),
   })));
-  push(...SETTINGS_DIRECTORY.map((entry): PaletteItem => ({
+  push(...filterSettingsEntries(SETTINGS_DIRECTORY, developerMode).map((entry): PaletteItem => ({
     key: `setting:${entry.id}`, category: "settings", group: "Settings", title: entry.title, subtitle: `Settings → ${tabLabel(entry.tab)}`,
-    keywords: ["settings", ...entry.keywords], boost: 1, icon: <Settings2 size={15} />, run: () => openSettings(entry.tab),
+    typeLabel: "Setting", chips: [{ label: "Setting", kind: "type" }],
+    keywords: ["settings", ...entry.keywords], boost: 1, icon: <Settings2 size={15} />,
+    dedupe: { kind: "other", canonicalKey: `setting-item:${entry.id}` },
+    run: () => openSettings(entry.tab as SettingsTab),
   })));
   const nextTheme = resolvedTheme === "dark" ? "light" : "dark";
   push({
     key: "theme-toggle", category: "settings", alsoIn: ["commands"], group: "Switch", title: `Switch to ${nextTheme} mode`, meta: `Now ${resolvedTheme}`,
+    typeLabel: "Setting", chips: [{ label: "Setting", kind: "type" }],
     keywords: ["toggle theme", "dark mode", "light mode", "appearance", "theme"], quick: true, boost: 2,
-    icon: nextTheme === "dark" ? <Moon size={15} /> : <Sun size={15} />, run: () => opts.setTheme(nextTheme),
+    icon: nextTheme === "dark" ? <Moon size={15} /> : <Sun size={15} />,
+    dedupe: { kind: "other", canonicalKey: "cmd:theme-toggle" },
+    run: () => opts.setTheme(nextTheme),
   });
   if (opts.theme !== "system") {
     push({
-      key: "theme-system", category: "settings", alsoIn: ["commands"], group: "Switch", title: "Use system theme", keywords: ["theme", "appearance", "auto", "os"],
-      icon: <Moon size={15} />, run: () => opts.setTheme("system"),
+      key: "theme-system", category: "settings", alsoIn: ["commands"], group: "Switch", title: "Use system theme",
+      typeLabel: "Setting", chips: [{ label: "Setting", kind: "type" }],
+      keywords: ["theme", "appearance", "auto", "os"],
+      icon: <Moon size={15} />,
+      dedupe: { kind: "other", canonicalKey: "cmd:theme-system" },
+      run: () => opts.setTheme("system"),
     });
   }
   const pods = [...source.podConfig.pods];
@@ -323,25 +612,24 @@ export function buildPaletteItems(source: PaletteSource, remote: PaletteRemote, 
     const connected = pod.baseUrl === source.origin;
     return {
       key: `pod:${pod.baseUrl}`, category: "settings", alsoIn: ["commands"], group: "Switch", title: `Switch pod: ${name}`, subtitle: hostLabel(pod.baseUrl),
-      meta: connected ? "Connected" : undefined, keywords: ["pod", "server", "connect", "mesh"], boost: connected ? -2 : 0,
-      icon: <Server size={15} />, run: () => { if (!connected) pinPod(pod.baseUrl); },
+      meta: connected ? "Connected" : undefined,
+      typeLabel: "Setting", chips: [{ label: "Setting", kind: "type" }],
+      keywords: ["pod", "server", "connect", "mesh"], boost: connected ? -2 : 0,
+      icon: <Server size={15} />,
+      dedupe: { kind: "other", canonicalKey: `pod:${pod.baseUrl}` },
+      run: () => { if (!connected) pinPod(pod.baseUrl); },
     };
   }));
   if (source.podMode === "pinned" && pods.length > 1) {
     push({
-      key: "pod-auto", category: "settings", alsoIn: ["commands"], group: "Switch", title: "Switch pod: Auto (fastest)", keywords: ["pod", "auto", "failover", "fastest"],
-      icon: <Server size={15} />, run: () => setPodMode("auto"),
+      key: "pod-auto", category: "settings", alsoIn: ["commands"], group: "Switch", title: "Switch pod: Auto (fastest)",
+      typeLabel: "Setting", chips: [{ label: "Setting", kind: "type" }],
+      keywords: ["pod", "auto", "failover", "fastest"],
+      icon: <Server size={15} />,
+      dedupe: { kind: "other", canonicalKey: "cmd:pod-auto" },
+      run: () => setPodMode("auto"),
     });
   }
-  push({
-    key: "project-all", category: "settings", alsoIn: ["commands"], group: "Switch", title: "Filter project: All projects", meta: source.activeProjectId ? "Global + all" : "Current",
-    keywords: ["project", "filter", "global"], icon: <Globe2 size={15} />, run: () => setActiveProject(null),
-  });
-  push(...activeProjects(source.projects).map((project): PaletteItem => ({
-    key: `project-${project.id}`, category: "settings", alsoIn: ["commands"], group: "Switch", title: `Filter project: ${project.name}`,
-    meta: customShortcut(navShortcutKeyForProject(project.id)) ?? (project.id === source.activeProjectId ? "Current" : undefined), keywords: ["project", "filter"],
-    icon: <ProjectDot color={project.color} />, run: () => setActiveProject(project.id),
-  })));
 
   /* ---- Commands & navigation ---- */
   const debugTarget = currentChatTarget(source);
@@ -362,7 +650,7 @@ export function buildPaletteItems(source: PaletteSource, remote: PaletteRemote, 
       key: "copy-url", group: "Commands", title: "Copy current URL", meta: `⇧${modKey}C`, icon: <Copy size={15} />,
       run: () => navigator.clipboard.writeText(currentUrl).then(() => useHelmStore.getState().notify("Copied URL")),
     }] : []),
-    ...(debugTarget ? [{
+    ...(developerMode && debugTarget ? [{
       key: "copy-debug-link", group: "Commands", title: "Copy debug link for this chat", keywords: ["debug", "share", "hub", "helm://"], quick: true, icon: <Bug size={15} />,
       run: () => copyChatDebugLink(debugTarget, "auto", { callSystem: useHelmStore.getState().callSystem, notify }),
     }] : []),
@@ -389,7 +677,13 @@ export function buildPaletteItems(source: PaletteSource, remote: PaletteRemote, 
     { key: "go-apps-automations", group: "Navigate", title: "Go to Automations", icon: <Zap size={15} />, run: () => useHelmStore.getState().openApps("automations") },
     { key: "go-settings", group: "Navigate", title: "Go to Settings", meta: customShortcut(navShortcutKeyForSection("settings")) ?? `${modKey},`, keywords: ["open settings", "preferences"], quick: true, icon: <Settings2 size={15} />, run: () => openSettings() },
   ];
-  push(...commands.map((item): PaletteItem => ({ ...item, category: "commands" })));
+  push(...commands.map((item): PaletteItem => ({
+    ...item,
+    category: "commands",
+    typeLabel: "Command",
+    chips: [{ label: "Command", kind: "type" }],
+    dedupe: { kind: "other", canonicalKey: `cmd:${item.key}` },
+  })));
   return items;
 }
 
@@ -397,34 +691,29 @@ const CATEGORY_LABEL = Object.fromEntries(PALETTE_CATEGORIES.map((item) => [item
 const inCategory = (item: PaletteItem, category: PaletteCategory) => category === "all" || item.category === category || !!item.alsoIn?.includes(category);
 
 /**
- * What the palette shows for `query` in `category`. Empty query in All: a "Jump back in" landing (recent places +
- * open tabs, recent chats, recent tasks, quick actions). Empty query in a pill: everything in it, most recent first.
- * Otherwise ranked results: "Top hits" across categories, then the rest grouped (see `groupPaletteResults`).
+ * What the palette shows for `query` in `category`. Empty query in All: a deduplicated "Jump back in" landing
+ * (recent places + open tabs, recent chats, recent tasks, quick actions). Empty query in a pill: everything in it,
+ * most recent first. Otherwise entity-first deduplicated & ranked results ("Top hits" across categories, then grouped).
  */
-export function paletteSections(items: readonly PaletteItem[], query: string, category: PaletteCategory, now = Date.now()): PaletteSection<PaletteItem>[] {
-  const scoped = category === "all" ? items : items.filter((item) => inCategory(item, category));
+export function paletteSections(
+  items: readonly PaletteItem[],
+  query: string,
+  category: PaletteCategory,
+  now = Date.now(),
+  opts: { developerMode?: boolean } = {},
+): PaletteSection<PaletteItem>[] {
+  const secondaryShortcut = secondaryShortcutLabel();
   if (!query.trim() && category === "all") {
-    const recent = [
-      ...items.filter((item) => item.group === "Recently visited"),
-      ...items.filter((item) => item.category === "tabs").sort((a, b) => (b.boost ?? 0) - (a.boost ?? 0)),
-    ];
-    const seenTitles = new Set<string>();
-    const jump = recent.filter((item) => {
-      const id = item.title.toLowerCase();
-      if (seenTitles.has(id)) return false;
-      seenTitles.add(id);
-      return true;
-    }).slice(0, 5);
-    const chats = items.filter((item) => item.group === "Chats" && item.key.startsWith("thread:") && (item.boost ?? 0) > -6)
-      .sort((a, b) => (b.recencyMs ?? 0) - (a.recencyMs ?? 0)).slice(0, 4);
-    const tasks = items.filter((item) => item.group === "Tasks" && (item.boost ?? 0) >= 0).sort((a, b) => (b.recencyMs ?? 0) - (a.recencyMs ?? 0)).slice(0, 4);
-    const waiting = items.filter((item) => item.group === "Waiting on you").slice(0, 3);
-    const quick = items.filter((item) => item.quick);
-    return [
-      { title: "Jump back in", items: jump }, { title: "Waiting on you", items: waiting }, { title: "Recent chats", items: chats },
-      { title: "Recent tasks", items: tasks }, { title: "Quick actions & navigate", items: quick },
-    ].filter((section) => section.items.length);
+    return buildLandingSections(items, { developerMode: opts.developerMode, now, secondaryShortcut });
   }
+  const { items: deduped } = dedupePaletteItems(items, {
+    category,
+    query,
+    developerMode: opts.developerMode,
+    now,
+    secondaryShortcut,
+  });
+  const scoped = category === "all" ? deduped : deduped.filter((item) => inCategory(item, category));
   const ranked = rankPaletteItems(scoped, query, "all", now);
   return groupPaletteResults(ranked, { category });
 }
@@ -516,15 +805,35 @@ function useQueryData(text: string): { data: Partial<QueryData>; searching: bool
 /* The palette                                                              */
 /* ------------------------------------------------------------------------ */
 
-export function CommandPalette({ close, newTask }: { close: () => void; newTask: () => void }) {
+export function CommandPalette({
+  close,
+  newTask,
+  developerMode: developerModeProp,
+}: {
+  close: () => void;
+  newTask: () => void;
+  developerMode?: boolean;
+}) {
   const source = useHelmStore(useShallow(paletteSource));
   const { theme, setTheme } = useThemePref(useShallow((state) => ({ theme: state.theme, setTheme: state.setTheme })));
+  const [storedDevMode, setStoredDevMode] = useState<boolean>(() => readDeveloperMode());
+  useEffect(() => {
+    if (developerModeProp !== undefined) return;
+    setStoredDevMode(readDeveloperMode());
+    const onStorage = (event: StorageEvent) => {
+      if (!event.key || event.key === DEVELOPER_MODE_STORAGE_KEY) setStoredDevMode(readDeveloperMode());
+    };
+    window.addEventListener("storage", onStorage);
+    return () => window.removeEventListener("storage", onStorage);
+  }, [developerModeProp]);
+  const developerMode = developerModeProp ?? storedDevMode;
+
   useOverlayModal();
   const [query, setQuery] = useState("");
   const [pill, setPill] = useState<PaletteCategory>("all");
   const [selected, setSelected] = useState(0);
   const action = useAction();
-  const active = useRef<HTMLButtonElement>(null);
+  const active = useRef<HTMLDivElement>(null);
   const dialog = useRef<HTMLDialogElement>(null);
   const parsed = parsePaletteQuery(query);
   const category = parsed.category ?? pill;
@@ -546,15 +855,21 @@ export function CommandPalette({ close, newTask }: { close: () => void; newTask:
   handlers.current = { newTask };
   const items = useMemo(() => buildPaletteItems(source, remote, {
     newTask: () => handlers.current.newTask(),
-    theme, setTheme, pointAsk: !!getDesktopBridge()?.pointAsk,
-  }), [source, remote, theme, setTheme]);
-  const sections = useMemo(() => paletteSections(items, text, category), [items, text, category]);
+    theme, setTheme, pointAsk: !!getDesktopBridge()?.pointAsk, developerMode,
+  }), [source, remote, theme, setTheme, developerMode]);
+  const sections = useMemo(() => paletteSections(items, text, category, Date.now(), { developerMode }), [items, text, category, developerMode]);
   const rows = useMemo(() => sections.flatMap((section) => section.items.map((item, index) => ({ item, section: section.title, first: index === 0 }))), [sections]);
-  const index = Math.min(selected, rows.length - 1);
+  const index = Math.min(selected, Math.max(0, rows.length - 1));
+  const activeItem = rows[index]?.item;
   useEffect(() => { active.current?.scrollIntoView({ block: "nearest" }); }, [index]);
   const activate = (item?: PaletteItem) => {
     if (!item) return;
     void action.run(async () => { await item.run(); close(); });
+  };
+  const activateSecondary = (item?: PaletteItem) => {
+    if (!item?.secondaryAction) return;
+    const secondary = item.secondaryAction;
+    void action.run(async () => { await secondary.run(); close(); });
   };
   const choosePill = (next: PaletteCategory) => {
     setPill(next);
@@ -580,7 +895,12 @@ export function CommandPalette({ close, newTask }: { close: () => void; newTask:
           } else if (event.key === "Tab") {
             event.preventDefault();
             choosePill(cyclePaletteCategory(category, event.shiftKey ? -1 : 1));
-          } else if (event.key === "Enter") { event.preventDefault(); activate(rows[index]?.item); }
+          } else if (event.key === "Enter") {
+            event.preventDefault();
+            const currentItem = rows[index]?.item;
+            if (event.altKey && currentItem?.secondaryAction) activateSecondary(currentItem);
+            else activate(currentItem);
+          }
         }} />
       <Kbd>Esc</Kbd>
     </div>
@@ -590,27 +910,73 @@ export function CommandPalette({ close, newTask }: { close: () => void; newTask:
         className={cx("h-6 shrink-0 rounded-full px-2.5 text-xs transition-colors duration-75", category === id ? "bg-active font-medium text-fg" : "text-fg-3 hover:bg-hover hover:text-fg-2")}>{label}</button>)}
     </div>
     <div className="max-h-[min(460px,58vh)] overflow-y-auto p-2" role="listbox" aria-label="Results">
-      {rows.map(({ item, section, first }, i) => <div key={`${section}:${item.key}`}>
-        {first && <p className={cx("section-title px-2.5 pb-1.5", i === 0 ? "pt-1" : "pt-3")}>{section}</p>}
-        <button ref={i === index ? active : undefined} role="option" aria-selected={i === index} data-key={item.key}
-          onMouseEnter={() => setSelected(i)} disabled={action.busy} onClick={() => activate(item)}
-          className={cx("flex h-10 w-full items-center gap-3 rounded-lg px-2.5 text-left transition-colors duration-75", i === index ? "bg-active text-fg" : "text-fg-2")}>
-          <span className={cx("grid w-4 shrink-0 place-items-center", i === index ? "text-fg" : "text-fg-3")}>{item.icon}</span>
-          <span className="flex min-w-0 flex-1 items-baseline gap-2">
-            <span className="min-w-0 shrink truncate text-[13.5px]">{item.title}</span>
-            {item.subtitle && <span className="min-w-0 flex-1 truncate text-xs text-fg-3">{item.subtitle}</span>}
-          </span>
-          {item.badges && <span className="flex shrink-0 items-center gap-1 text-fg-3">{item.badges}</span>}
-          {item.meta && <span className={cx("shrink-0 text-xs text-fg-3", item.mono && "font-mono")}>{item.meta}</span>}
-          {section === "Top hits" && <span className="shrink-0 rounded border border-line px-1.5 text-2xs text-fg-3">{CATEGORY_LABEL[item.category]}</span>}
-          {i === index && <CornerDownLeft size={13} className="shrink-0 text-fg-3" />}
-        </button>
-      </div>)}
+      {rows.map(({ item, section, first }, i) => {
+        const chips = item.chips?.length ? item.chips : item.typeLabel ? [{ label: item.typeLabel, kind: "type" as const }] : [];
+        return <div key={`${section}:${item.key}`}>
+          {first && <p className={cx("section-title px-2.5 pb-1.5", i === 0 ? "pt-1" : "pt-3")}>{section}</p>}
+          <div ref={i === index ? active : undefined} role="option" aria-selected={i === index} data-key={item.key}
+            onMouseEnter={() => setSelected(i)}
+            onClick={() => { if (!action.busy) activate(item); }}
+            className={cx(
+              "flex h-10 w-full cursor-pointer items-center gap-2.5 rounded-lg px-2.5 text-left transition-colors duration-75",
+              i === index ? "bg-active text-fg" : "text-fg-2",
+              action.busy && "pointer-events-none opacity-60",
+            )}>
+            <span className={cx("grid w-4 shrink-0 place-items-center", i === index ? "text-fg" : "text-fg-3")}>{item.icon}</span>
+            <span className="flex min-w-0 flex-1 items-baseline gap-2">
+              <span className="min-w-0 shrink truncate text-[13.5px]">{item.title}</span>
+              {item.subtitle && <span className="min-w-0 flex-1 truncate text-xs text-fg-3">{item.subtitle}</span>}
+            </span>
+            {(item.live || item.unread || item.bookmarked || item.badges) && (
+              <span className="flex shrink-0 items-center gap-1 text-fg-3">
+                {item.live && <span aria-label="Running"><Spinner size={11} /></span>}
+                {item.unread && <span className="size-1.5 rounded-full bg-info" aria-label="Unread" />}
+                {item.bookmarked && <Bookmark size={11} aria-label="Bookmarked" />}
+                {item.badges}
+              </span>
+            )}
+            {item.meta && <span className={cx("shrink-0 text-xs text-fg-3", item.mono && "font-mono")}>{item.meta}</span>}
+            {chips.length > 0 && (
+              <span data-palette-chips={item.key} className="inline-flex shrink-0 items-center gap-1 rounded border border-line bg-surface/60 px-1.5 py-0.5 text-2xs text-fg-3">
+                {chips.map((chip, chipIdx) => (
+                  <span key={`${chip.kind ?? "c"}-${chip.label}-${chipIdx}`} data-chip={chip.kind} className={cx("inline-flex items-center gap-1", chip.mono && "font-mono")}>
+                    {chipIdx > 0 && <span aria-hidden="true" className="opacity-45">·</span>}
+                    <span>{chip.label}</span>
+                  </span>
+                ))}
+              </span>
+            )}
+            {item.secondaryAction && (
+              <button
+                type="button"
+                tabIndex={-1}
+                disabled={action.busy}
+                data-secondary-action={item.key}
+                title={`${item.secondaryAction.label} (${item.secondaryAction.shortcut})`}
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={(event) => {
+                  event.stopPropagation();
+                  activateSecondary(item);
+                }}
+                className="inline-flex shrink-0 items-center gap-1 rounded border border-line bg-surface px-1.5 py-0.5 text-2xs font-medium text-fg-2 transition-colors hover:border-line-2 hover:bg-hover hover:text-fg"
+              >
+                <span>{item.secondaryAction.shortLabel}</span>
+              </button>
+            )}
+            {i === index && <CornerDownLeft size={13} className="shrink-0 text-fg-3" />}
+          </div>
+        </div>;
+      })}
       {!rows.length && <p className="px-3 py-10 text-center text-sm text-fg-3">{searching ? "Searching…" : text ? `No results for “${text}”` : `Nothing in ${CATEGORY_LABEL[category]} yet`}</p>}
     </div>
     <footer className="flex h-10 items-center gap-4 border-t border-line px-4 text-2xs text-fg-3">
       <span className="flex items-center gap-1.5"><Kbd>↑</Kbd><Kbd>↓</Kbd> navigate</span>
       <span className="flex items-center gap-1.5"><Kbd>↵</Kbd> open</span>
+      {activeItem?.secondaryAction && (
+        <span className="flex items-center gap-1.5" data-secondary-hint>
+          <Kbd>{activeItem.secondaryAction.shortcut}</Kbd> {activeItem.secondaryAction.label.toLowerCase()}
+        </span>
+      )}
       <span className="flex items-center gap-1.5"><Kbd>Tab</Kbd> filter</span>
       <span className="hidden items-center gap-1 sm:flex" title="Prefixes: > commands · # tasks · @ chats · / tabs · ? memory · , settings">
         <FileText size={11} /> <span className="font-mono">&gt; # @ / ? ,</span>
