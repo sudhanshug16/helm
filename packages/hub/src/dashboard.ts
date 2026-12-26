@@ -572,12 +572,6 @@ const SCRIPT = `
         copyLine("Quick CLI setup", provCliHint(p)) +
       "</div>";
     if (prov.editOpen[p.id]) body += renderProviderEditForm(p);
-    if (p.type === "antigravity") {
-      inner += '<div class="form-row">' +
-        '<input class="field" name="oauthClientId" placeholder="Custom OAuth client ID (optional — uses built-in default)" value="' + esc(cfg.oauthClientId || "") + '">' +
-        '<input class="field" name="oauthClientSecret" type="password" autocomplete="off" placeholder="' + (cfg.hasOAuthClientSecret ? "Custom OAuth secret configured (leave blank to keep)" : "Custom OAuth client secret (optional)") + '">' +
-        "</div>";
-    }
     if (p.type === "openai_compatible") {
       var modelList = p.models || cfg.models || [];
       body += '<div class="prov-config">' +

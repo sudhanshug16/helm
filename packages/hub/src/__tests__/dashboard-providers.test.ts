@@ -2,6 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import vm from "node:vm";
 import { renderDashboardHtml } from "../dashboard";
 import { createHubServer, type HubServer } from "../server";
 import { loadUsageDashboard, USAGE_DASHBOARD_SCRIPT } from "../usage-dashboard";
@@ -728,5 +729,157 @@ describe("usage dashboard: bird's-eye team budgets, quota health & member USD ba
     expect(html).toContain("Stale Poll");
     expect(html).toContain("55% used");
     expect(html).toContain("upstream 502 during refresh");
+  });
+});
+
+describe("dashboard runtime execution: every admin tab and provider type renders with zero ReferenceErrors", () => {
+  test("executes the inline dashboard script against a real HubServer with all 4 provider types (including Antigravity)", async () => {
+    const hub = makeHub();
+    hub.store.createProvider({ slug: "claude-team", name: "Team Claude", type: "claude" });
+    hub.store.createProvider({ slug: "codex-main", name: "Team Codex", type: "codex" });
+    const agy = hub.store.createProvider({
+      slug: "agy-main",
+      name: "Team Antigravity",
+      type: "antigravity",
+      config: { clientVariant: "consumer", oauthClientId: "test-ag-id", oauthClientSecret: "test-ag-secret" },
+    });
+    hub.store.createProvider({
+      slug: "openrouter",
+      name: "OpenRouter",
+      type: "openai_compatible",
+      config: { baseUrl: "https://openrouter.ai/api/v1", apiKey: "sk-or-test-key", models: ["openai/gpt-5.2"] },
+    });
+    await call(hub, "POST", "/api/admin/users", {
+      key: hub.adminKey,
+      body: { email: "dev@team.test", name: "Dev User", role: "member", limit5hUsd: 10, limitWeeklyUsd: 50 },
+    });
+
+    const html = renderDashboardHtml();
+    const script = /<script>([\s\S]*)<\/script>/.exec(html)?.[1] ?? "";
+    expect(script.length).toBeGreaterThan(1000);
+
+    const starterJson = /<script id="helm-starter-template"[^>]*>([\s\S]*?)<\/script>/.exec(html)?.[1] ?? "{}";
+    const schemaJson = /<script id="helm-template-schema"[^>]*>([\s\S]*?)<\/script>/.exec(html)?.[1] ?? "{}";
+
+    // Lightweight DOM + browser harness executing the exact inline script served by GET /dashboard.
+    const viewEl = { id: "view", innerHTML: "", querySelectorAll: () => [] };
+    const providersRootEl = { id: "providers-root", innerHTML: "" };
+    const rootEl = { id: "app", innerHTML: "" };
+    const toastEl = { id: "toast", textContent: "", classList: { add() {}, remove() {} } };
+    const listeners: Record<string, ((ev: unknown) => void)[]> = {};
+    const storage = new Map<string, string>([["helm-hub-key", hub.adminKey]]);
+    const location = { origin: "https://hub.test", hash: "#providers" };
+
+    const win: Record<string, unknown> = {
+      location,
+      sessionStorage: {
+        getItem: (k: string) => storage.get(k) ?? null,
+        setItem: (k: string, v: string) => { storage.set(k, String(v)); },
+        removeItem: (k: string) => { storage.delete(k); },
+      },
+      navigator: { clipboard: { writeText: async () => {} } },
+      addEventListener: (type: string, fn: (ev: unknown) => void) => {
+        (listeners[type] ??= []).push(fn);
+      },
+      history: { replaceState: (_s: unknown, _t: string, nextHash: string) => { location.hash = nextHash; } },
+      confirm: () => true,
+      fetch: async (path: string, init?: { method?: string; headers?: Record<string, string>; body?: string }) => {
+        const headers = new Headers(init?.headers);
+        const res = await hub.app.request(path, { method: init?.method ?? "GET", headers, body: init?.body });
+        return res;
+      },
+      setTimeout,
+      clearTimeout,
+      encodeURIComponent,
+      decodeURIComponent,
+      URL,
+      URLSearchParams,
+      Date,
+      Math,
+      JSON,
+      Object,
+      Array,
+      Number,
+      String,
+      Boolean,
+      RegExp,
+      Error,
+      Promise,
+      Set,
+      Map,
+      Intl,
+      parseInt,
+      parseFloat,
+      isFinite,
+      isNaN,
+    };
+
+    const doc = {
+      getElementById: (id: string) => {
+        if (id === "app") return rootEl;
+        if (id === "view") return viewEl;
+        if (id === "providers-root") return providersRootEl;
+        if (id === "toast") return toastEl;
+        if (id === "helm-starter-template") return { textContent: starterJson };
+        if (id === "helm-template-schema") return { textContent: schemaJson };
+        return null;
+      },
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      addEventListener: (type: string, fn: (ev: unknown) => void) => {
+        (listeners[type] ??= []).push(fn);
+      },
+    };
+    win.window = win;
+    win.self = win;
+    win.globalThis = win;
+    win.document = doc;
+
+    // Expose a tiny hook at the end of the IIFE? No — drive it through real hashchange & click events!
+    const ctx = vm.createContext(win);
+    vm.runInContext(script, ctx);
+
+    const flush = async () => {
+      for (let i = 0; i < 12; i++) await new Promise((r) => setTimeout(r, 5));
+    };
+    await flush();
+
+    // 1. Initial `#providers` tab must render all 4 providers (including Antigravity) with zero errors.
+    expect(viewEl.innerHTML).not.toContain("color:var(--danger)");
+    expect(viewEl.innerHTML).not.toContain("is not defined");
+    expect(viewEl.innerHTML).toContain("Team Claude");
+    expect(viewEl.innerHTML).toContain("Team Codex");
+    expect(viewEl.innerHTML).toContain("Team Antigravity");
+    expect(viewEl.innerHTML).toContain("OpenRouter");
+    expect(viewEl.innerHTML).toContain("/p/agy-main");
+    expect(viewEl.innerHTML).toContain("OAuth client configured");
+    expect(viewEl.innerHTML).not.toContain("test-ag-secret");
+    expect(viewEl.innerHTML).not.toContain("sk-or-test-key");
+
+    // 2. Toggle Edit form open on the Antigravity provider card via real delegated click handler.
+    const clickTarget = {
+      dataset: { act: "prov-edit-toggle", prov: agy.id },
+      closest: (sel: string) => (sel.includes("[data-act]") ? clickTarget : null),
+    };
+    for (const fn of listeners.click ?? []) fn({ target: clickTarget, preventDefault() {} });
+    await flush();
+    expect(providersRootEl.innerHTML).not.toContain("color:var(--danger)");
+    expect(providersRootEl.innerHTML).toContain(`data-edit-provider="${agy.id}"`);
+    expect(providersRootEl.innerHTML).toContain('name="oauthClientId"');
+    expect(providersRootEl.innerHTML).toContain("test-ag-id");
+    expect(providersRootEl.innerHTML).not.toContain("test-ag-secret");
+
+    // 3. Switch across every single admin tab and confirm zero runtime errors.
+    for (const tab of ["overview", "users", "usage", "automations", "events", "issues", "template", "providers"]) {
+      const tabBtn = {
+        dataset: { tab },
+        closest: (sel: string) => (sel.includes("[data-tab]") ? tabBtn : null),
+      };
+      for (const fn of listeners.click ?? []) fn({ target: tabBtn, preventDefault() {} });
+      await flush();
+      expect(viewEl.innerHTML).not.toContain("color:var(--danger)");
+      expect(viewEl.innerHTML).not.toContain("is not defined");
+      expect(viewEl.innerHTML.length).toBeGreaterThan(20);
+    }
   });
 });
