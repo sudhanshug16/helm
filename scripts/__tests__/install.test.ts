@@ -9,6 +9,7 @@ const repo = "example/helm";
 const version = "0.1.0";
 const tag = "v" + version;
 const daemon = "helmd-0.1.0-linux-x64.tar.gz";
+const arm64Daemon = "helmd-0.1.0-linux-arm64.tar.gz";
 const macDaemon = "helmd-0.1.0-darwin-arm64.tar.gz";
 const appImage = "Helm_0.1.0_amd64.AppImage";
 const deb = "Helm_0.1.0_amd64.deb";
@@ -32,7 +33,7 @@ function releaseFixture() {
   for (const dir of [home, temp, tools]) mkdirSync(dir);
   const commands = [
     "awk", "bash", "cat", "cp", "gzip", "install", "jq", "ln", "mkdir", "mktemp", "mv",
-    "perl", "python3", "rm", "sha256sum", "shasum", "tar", "unzip",
+    "perl", "python3", "readlink", "rm", "sha256sum", "shasum", "tar", "unzip",
   ];
   for (const name of commands) {
     const path = Bun.which(name);
@@ -310,5 +311,35 @@ describe("Helm installer", () => {
       "xattr", "attach", "xattr", "detach",
       "xattr", "attach", "xattr", "detach",
     ]);
+  });
+
+  test("supports --cli-only alias, Linux arm64 CLI-only installs, and never clobbers a foreign helm binary", async () => {
+    const fixture = releaseFixture();
+    fixture.assets.set(arm64Daemon, fixture.assets.get(daemon)!);
+    fixture.publish();
+
+    // Linux aarch64 refuses desktop install with a helpful pointer to --cli-only.
+    expect(await fixture.run([], { MOCK_ARCH: "aarch64" })).toMatchObject({
+      exitCode: 1,
+      stderr: expect.stringContaining("--cli-only"),
+    });
+
+    // Linux aarch64 with --cli-only installs helmd + helm symlink cleanly.
+    const armRes = await fixture.run(["--cli-only"], { MOCK_ARCH: "aarch64" });
+    expect(armRes).toMatchObject({ exitCode: 0, stderr: "" });
+    expect(checkedCommand([join(fixture.bin, "helmd")])).toBe("mock helmd\n");
+    expect(checkedCommand([join(fixture.bin, "helm")])).toBe("mock helmd\n");
+    expect(fixture.requests.some(({ path }) => path === fixture.downloadDir + "/" + arm64Daemon)).toBe(true);
+
+    // Foreign `helm` binary (e.g. Kubernetes Helm) is never overwritten.
+    unlinkSync(join(fixture.bin, "helm"));
+    writeFileSync(join(fixture.bin, "helm"), "#!/bin/sh\necho k8s-helm\n", { mode: 0o755 });
+    const k8sRes = await fixture.run(["--cli-only"]);
+    expect(k8sRes).toMatchObject({
+      exitCode: 0,
+      stderr: expect.stringContaining("not managed by Helm"),
+    });
+    expect(checkedCommand([join(fixture.bin, "helm")])).toBe("k8s-helm\n");
+    expect(checkedCommand([join(fixture.bin, "helmd")])).toBe("mock helmd\n");
   });
 });

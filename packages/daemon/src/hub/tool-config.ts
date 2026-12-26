@@ -88,7 +88,7 @@ interface AntigravityToolState {
   providerUrl: string;
   updatedAt: string;
   previousModelProvider: string | null;
-  customModelName: string;
+  customModelName?: string;
   createdSettingsFile: boolean;
   shellProfile?: string;
 }
@@ -114,7 +114,6 @@ const HELM_BLOCK_START = "# >>> helm-hub >>>";
 const HELM_BLOCK_END = "# <<< helm-hub <<<";
 const HELM_OPENAI_BLOCK_START = "# >>> helm-hub-openai >>>";
 const HELM_OPENAI_BLOCK_END = "# <<< helm-hub-openai <<<";
-const DEFAULT_ANTIGRAVITY_MODEL = "gemini-2.5-pro";
 const CLAUDE_MANAGED_ENV_KEYS = ["ANTHROPIC_BASE_URL", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_API_KEY"] as const;
 
 export function normalizeHubUrl(url: string): string {
@@ -287,12 +286,29 @@ function inspectCodexConfig(home: string, state: CliToolsState): { configured: b
   return { configured: false };
 }
 
-function inspectAntigravityConfig(home: string, state: CliToolsState): { configured: boolean; url?: string; slug?: string } {
+function inspectAntigravityConfig(
+  home: string,
+  state: CliToolsState,
+  env: Record<string, string | undefined>,
+): { configured: boolean; url?: string; slug?: string } {
   const file = join(home, ".gemini", "antigravity-cli", "settings.json");
   if (existsSync(file)) {
     try {
       const { data } = readJsonObject(file);
       if (data.modelProvider === "gemini") {
+        if (state.tools.antigravity) {
+          return {
+            configured: true,
+            url: state.tools.antigravity.providerUrl,
+            slug: state.tools.antigravity.providerSlug,
+          };
+        }
+        const envBase = env.GOOGLE_GEMINI_BASE_URL?.trim();
+        const envSlug = extractSlugFromHubPath(envBase);
+        if (envBase && envSlug) {
+          return { configured: true, url: envBase, slug: envSlug };
+        }
+        // Legacy v0.1.122–v0.1.125 fallback before customModelsConfig was removed.
         const cfg = data.customModelsConfig as { customModels?: unknown } | undefined;
         const models = Array.isArray(cfg?.customModels) ? cfg.customModels : [];
         for (const item of models) {
@@ -306,13 +322,6 @@ function inspectAntigravityConfig(home: string, state: CliToolsState): { configu
             return { configured: true, url: providerUrl, slug };
           }
         }
-        if (state.tools.antigravity) {
-          return {
-            configured: true,
-            url: state.tools.antigravity.providerUrl,
-            slug: state.tools.antigravity.providerSlug,
-          };
-        }
       }
     } catch {
       // ignore parse errors during status inspection
@@ -324,11 +333,12 @@ function inspectAntigravityConfig(home: string, state: CliToolsState): { configu
 /** Detect installed local coding CLIs (`claude`, `codex`, `agy`) and whether they point to Helm Hub. */
 export function detectInstalledTools(opts: ToolConfigOptions = {}): DetectedTool[] {
   const home = resolveHomeDir(opts);
+  const env = resolveEnv(opts);
   const state = loadCliToolsState(opts);
   const specs: Array<{ tool: DetectableCodingTool; binary: string; inspect: () => { configured: boolean; url?: string; slug?: string } }> = [
     { tool: "claude", binary: "claude", inspect: () => inspectClaudeConfig(home, state) },
     { tool: "codex", binary: "codex", inspect: () => inspectCodexConfig(home, state) },
-    { tool: "antigravity", binary: "agy", inspect: () => inspectAntigravityConfig(home, state) },
+    { tool: "antigravity", binary: "agy", inspect: () => inspectAntigravityConfig(home, state, env) },
   ];
   return specs.map(({ tool, binary, inspect }) => {
     const binPath = findBinary(binary, opts);
@@ -783,12 +793,46 @@ export function unsetupCodex(input: ToolUnsetupInput = {}): ToolUnsetupResult {
 
 /* ----------------------------- Antigravity CLI ----------------------------- */
 
+function stripLegacyHelmCustomModels(
+  settings: Record<string, unknown>,
+  savedCustomModelName?: string,
+): { settings: Record<string, unknown>; cleaned: boolean } {
+  const next: Record<string, unknown> = { ...settings };
+  const rawCfg = next.customModelsConfig;
+  if (!rawCfg || typeof rawCfg !== "object" || Array.isArray(rawCfg)) {
+    return { settings: next, cleaned: false };
+  }
+  const customCfg = { ...(rawCfg as Record<string, unknown>) };
+  if (!Array.isArray(customCfg.customModels)) {
+    return { settings: next, cleaned: false };
+  }
+  const before = customCfg.customModels.length;
+  const filtered = customCfg.customModels.filter((item) => {
+    if (!item || typeof item !== "object") return true;
+    const obj = item as Record<string, unknown>;
+    if (savedCustomModelName && obj.modelName === savedCustomModelName) return false;
+    if (typeof obj.modelName === "string" && /^gemini-api:\/\/https?:\/\/.+\/p\/[^/]+\/models\//i.test(obj.modelName)) {
+      return false;
+    }
+    if (typeof obj.label === "string" && obj.label.startsWith("Helm Hub")) return false;
+    return true;
+  });
+  if (filtered.length === before) {
+    return { settings: next, cleaned: false };
+  }
+  if (filtered.length === 0 && Object.keys(customCfg).length === 1) {
+    delete next.customModelsConfig;
+  } else {
+    customCfg.customModels = filtered;
+    next.customModelsConfig = customCfg;
+  }
+  return { settings: next, cleaned: true };
+}
+
 export function setupAntigravity(input: ToolSetupInput): ToolSetupResult {
   const home = resolveHomeDir(input);
   const hubUrl = normalizeHubUrl(input.hubUrl);
   const providerUrl = `${hubUrl}/p/${input.slug}`;
-  const model = input.model?.trim() || DEFAULT_ANTIGRAVITY_MODEL;
-  const customModelName = `gemini-api://${providerUrl}/models/${model}`;
   const settingsFile = join(home, ".gemini", "antigravity-cli", "settings.json");
   const dryRun = !!input.dryRun;
 
@@ -801,38 +845,12 @@ export function setupAntigravity(input: ToolSetupInput): ToolSetupResult {
         ? existingSettings.data.modelProvider
         : null;
 
-  const existingCustomCfg =
-    existingSettings.data.customModelsConfig &&
-    typeof existingSettings.data.customModelsConfig === "object" &&
-    !Array.isArray(existingSettings.data.customModelsConfig)
-      ? { ...(existingSettings.data.customModelsConfig as Record<string, unknown>) }
-      : {};
-  const existingModels = Array.isArray(existingCustomCfg.customModels) ? [...existingCustomCfg.customModels] : [];
-
-  const prevManagedName = state.tools.antigravity?.customModelName;
-  const entry = {
-    modelName: customModelName,
-    label: `Helm Hub (${input.slug})`,
-  };
-  const idx = existingModels.findIndex((item) => {
-    if (!item || typeof item !== "object") return false;
-    const obj = item as Record<string, unknown>;
-    return (
-      obj.modelName === customModelName ||
-      (prevManagedName && obj.modelName === prevManagedName) ||
-      (typeof obj.label === "string" && obj.label.startsWith("Helm Hub"))
-    );
-  });
-  if (idx >= 0) existingModels[idx] = entry;
-  else existingModels.push(entry);
-
+  // `agy` routes direct Gemini API traffic via `modelProvider: "gemini"` + GEMINI_API_KEY + GOOGLE_GEMINI_BASE_URL
+  // (using its own native model catalog — never write invalid `customModelsConfig`). Clean up any legacy Helm entry.
+  const repaired = stripLegacyHelmCustomModels(existingSettings.data, state.tools.antigravity?.customModelName);
   const nextSettings: Record<string, unknown> = {
-    ...existingSettings.data,
+    ...repaired.settings,
     modelProvider: "gemini",
-    customModelsConfig: {
-      ...existingCustomCfg,
-      customModels: existingModels,
-    },
   };
 
   const shellExports = [
@@ -844,11 +862,14 @@ export function setupAntigravity(input: ToolSetupInput): ToolSetupResult {
     {
       file: settingsFile,
       action: existingSettings.exists ? "update" : "create",
-      summary: `Set modelProvider="gemini" and custom model ${customModelName}`,
-      preview: JSON.stringify({ modelProvider: "gemini", customModelsConfig: { customModels: [entry] } }, null, 2),
+      summary: repaired.cleaned
+        ? 'Set modelProvider="gemini" and remove legacy Helm customModelsConfig'
+        : 'Set modelProvider="gemini" (uses agy native model catalog via GOOGLE_GEMINI_BASE_URL)',
+      preview: JSON.stringify({ modelProvider: "gemini" }, null, 2),
     },
   ];
 
+  const warnings: string[] = [];
   let shellProfile: string | undefined;
   if (input.writeShell) {
     shellProfile = detectShellProfile(input);
@@ -866,6 +887,10 @@ export function setupAntigravity(input: ToolSetupInput): ToolSetupResult {
       ].join("\n"),
     });
     if (!dryRun) writeAtomic(shellProfile, nextProfile);
+  } else {
+    warnings.push(
+      `agy requires GEMINI_API_KEY and GOOGLE_GEMINI_BASE_URL in your shell. Export the lines above or re-run with 'helm hub setup antigravity --shell' to persist them.`,
+    );
   }
 
   if (!dryRun) {
@@ -875,14 +900,13 @@ export function setupAntigravity(input: ToolSetupInput): ToolSetupResult {
       providerUrl,
       updatedAt: new Date().toISOString(),
       previousModelProvider,
-      customModelName,
       createdSettingsFile: state.tools.antigravity?.createdSettingsFile ?? !existingSettings.exists,
       ...(shellProfile ? { shellProfile } : state.tools.antigravity?.shellProfile ? { shellProfile: state.tools.antigravity.shellProfile } : {}),
     };
     saveCliToolsState(state, input);
   }
 
-  return { tool: "antigravity", providerSlug: input.slug, providerUrl, dryRun, actions, warnings: [], shellExports };
+  return { tool: "antigravity", providerSlug: input.slug, providerUrl, dryRun, actions, warnings, shellExports };
 }
 
 export function unsetupAntigravity(input: ToolUnsetupInput = {}): ToolUnsetupResult {
@@ -896,28 +920,9 @@ export function unsetupAntigravity(input: ToolUnsetupInput = {}): ToolUnsetupRes
 
   if (existsSync(settingsFile)) {
     const existing = readJsonObject(settingsFile);
-    const next: Record<string, unknown> = { ...existing.data };
-    let settingsChanged = false;
-
-    const customCfg =
-      next.customModelsConfig && typeof next.customModelsConfig === "object" && !Array.isArray(next.customModelsConfig)
-        ? { ...(next.customModelsConfig as Record<string, unknown>) }
-        : undefined;
-    if (customCfg && Array.isArray(customCfg.customModels)) {
-      const before = customCfg.customModels.length;
-      const filtered = customCfg.customModels.filter((item) => {
-        if (!item || typeof item !== "object") return true;
-        const obj = item as Record<string, unknown>;
-        if (saved?.customModelName && obj.modelName === saved.customModelName) return false;
-        if (typeof obj.label === "string" && obj.label.startsWith("Helm Hub")) return false;
-        return true;
-      });
-      if (filtered.length !== before) {
-        customCfg.customModels = filtered;
-        next.customModelsConfig = customCfg;
-        settingsChanged = true;
-      }
-    }
+    const repaired = stripLegacyHelmCustomModels(existing.data, saved?.customModelName);
+    const next = repaired.settings;
+    let settingsChanged = repaired.cleaned;
 
     if (saved) {
       if (saved.previousModelProvider === null) {
@@ -935,7 +940,7 @@ export function unsetupAntigravity(input: ToolUnsetupInput = {}): ToolUnsetupRes
       actions.push({
         file: settingsFile,
         action: "restore",
-        summary: "Remove Helm Hub custom model and restore modelProvider in Antigravity settings",
+        summary: "Restore modelProvider in Antigravity settings",
       });
       if (!dryRun) writeAtomic(settingsFile, `${JSON.stringify(next, null, 2)}\n`);
       changed = true;

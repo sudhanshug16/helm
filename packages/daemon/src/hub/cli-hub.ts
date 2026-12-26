@@ -140,7 +140,7 @@ Usage:
                         [--models m1,m2] [--variant consumer|unified]
   helm hub auth <slug> [--label <label>] [--variant consumer|unified] [--no-browser]
   helm hub setup [claude|codex|antigravity|openai|all]
-                 [--provider <slug>] [--shell] [--dry-run] [--model <name>]
+                 [--provider <slug>] [--shell] [--dry-run]
   helm hub unsetup [claude|codex|antigravity|openai|all] [--dry-run]
 
 Environment:
@@ -1284,7 +1284,7 @@ function printSetupResult(res: ToolSetupResult, out: (s: string) => void): void 
 async function cmdSetup(args: string[], deps: HubCliDeps, out: (s: string) => void): Promise<number> {
   const { positional, flags } = parseArgs(args);
   if (boolFlag(flags, "--help")) {
-    out("Usage: helm hub setup [claude|codex|antigravity|openai|all] [--provider <slug>] [--shell] [--dry-run] [--model <name>]");
+    out("Usage: helm hub setup [claude|codex|antigravity|openai|all] [--provider <slug>] [--shell] [--dry-run]");
     return 0;
   }
 

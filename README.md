@@ -2,177 +2,136 @@
 
 # Helm
 
-A local-first, flagship-model-first AI agent daemon for individuals and small teams.
-`helmd` runs Helm, your agent, against a shared task graph and routes events from
-Slack/GitHub/webhooks/your phone. Agents run tool calls without asking for approval. It works on a single machine with no cloud dependency;
-extra devices join as pods over Tailscale.
+A local-first, flagship-model-first AI agent platform and team LLM proxy for individuals and small teams.
+
+- **Helm Desktop & `helm d` (daemon):** runs your agents against a shared task graph, browser tabs, memory, and inbound events (Slack, GitHub, webhooks, Android) with zero cloud dependency; extra machines join as pods over Tailscale.
+- **`helm` CLI & Helm Hub:** self-hosted team gateway with built-in OAuth subscription routing (Claude, Codex, Antigravity) and OpenAI-compatible API providers at explicit `/p/<slug>` URLs, per-user 5-hour and weekly USD budgets, live subscription quota stats, and one-command local CLI setup (`helm hub setup`).
+
+## Choose your setup
+
+| Setup | Platforms | What you get | Start here |
+| --- | --- | --- | --- |
+| **Desktop + local daemon** | macOS (Apple Silicon), Linux (`x86_64` AppImage / `.deb`), Windows (`x64`) | Full Helm Desktop app with bundled `helmd` sidecar + shell `helm` CLI | [Install Desktop](#install-macos--linux) · [Installation guide](docs/installation.md#desktop--local-daemon) |
+| **CLI / daemon-only & headless Linux** | Linux (`x86_64` & `arm64`), macOS (Apple Silicon) | Single `helm` / `helmd` binary, zero GUI deps — use `helm hub ...` standalone or run headless `helm d` | [Headless / CLI-only](#cli-only--headless-linux) · [Installation guide](docs/installation.md#cli--daemon-only--headless-linux) |
+| **Helm Hub client (coding CLIs)** | Any machine with `helm` CLI | Route `claude`, `codex`, `agy` (Antigravity), and OpenAI-compatible / OpenCode CLIs through `/p/<slug>` with live model discovery & budget tracking | [Helm Hub guide](docs/helm-hub.md) |
+| **Multi-machine Mesh & companions** | macOS, Linux, Windows, Android APK, Chrome extension | Sync tasks, threads, memory, and browser automation across pods over Tailscale | [Mesh & Pods guide](docs/mesh-and-pods.md) |
+| **Self-hosting Helm Hub** | Docker (Linux / cloud VM) | Team gateway with built-in OAuth providers, 5h/weekly USD limits, quota stats & web dashboard | [Hub deployment guide](deploy/hub/README.md) |
 
 ## Install (macOS & Linux)
 
-Install or update `helmd` and Helm Desktop on Apple Silicon macOS or x86_64 Linux.
-Use this command for a public repo.
+Install or update Helm Desktop and the `helm` / `helmd` CLI (Apple Silicon macOS or `x86_64` Linux):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/sudhanshug16/helm/master/scripts/install.sh | bash
 ```
 
-While `sudhanshug16/helm` is private, sign in with `gh auth login` using an account with
-repo access, then fetch the installer through the authenticated GitHub API.
+> **Desktop auto-linking (`v0.1.123+`):** Packaged Helm Desktop automatically links `~/.local/bin/helm` (and `/usr/local/bin/helm` when writable) to its bundled binary on launch, and adds **Helm → Install 'helm' Command in PATH…** in the macOS menu bar and **Settings → Pods & Mesh → Local engine**. Neither the Desktop app nor `install.sh` will ever overwrite an existing non-Helm `helm` binary (such as Kubernetes Helm).
+
+### CLI-only & headless Linux
+
+Install just the `helm` / `helmd` binary with **zero GUI dependencies** (works on `x86_64` and `arm64` Linux servers/VMs as well as Apple Silicon macOS):
 
 ```sh
-gh api --hostname github.com -H 'Accept: application/vnd.github.raw+json' 'repos/sudhanshug16/helm/contents/scripts/install.sh?ref=master' | bash
+curl -fsSL https://raw.githubusercontent.com/sudhanshug16/helm/master/scripts/install.sh | bash -s -- --cli-only
 ```
 
-The installer also accepts `GH_TOKEN` or `GITHUB_TOKEN` with read access to the repository's
-contents. With a local copy of the script, run `bash scripts/install.sh`. For either pipeline,
-use `| bash -s -- --version v0.1.0 --daemon-only` to pin a release and install just `helmd`.
+Common flags:
+- `--bin-dir /usr/local/bin` — install system-wide (default is `~/.local/bin`; add `export PATH="$HOME/.local/bin:$PATH"` if needed)
+- `--version v0.1.125` — pin an exact release
+- `--desktop-only`, `--deb` (Debian/Ubuntu `.deb`), `--with-chrome-ext` — customize Desktop installs
+- Private forks/mirrors: pass `GH_TOKEN` / `GITHUB_TOKEN` or sign in with `gh auth login`.
 
-### Updates
+Windows installers, Android sideload APKs, standalone `helmd` archives, and the Chrome extension ZIP are published on the [latest GitHub Release](https://github.com/sudhanshug16/helm/releases/latest).
 
-In Helm Desktop, open **Settings → Updates** to check GitHub Releases and see the
-daemon, installed Desktop, and connected client versions across the mesh. You can
-update the current client, an individual pod, or the entire connected network.
-**Auto-update** is a synced setting and applies newer stable releases.
+See [docs/installation.md](docs/installation.md) for the complete platform matrix, systemd setup, Kubernetes `helm` collision handling, updates, and uninstall instructions.
 
-By default, helmd checks `sudhanshug16/helm` at startup and every 30 minutes.
-`HELM_UPDATE_REPO` sets the default GitHub repository, and `HELM_UPDATE_CHECK_MS=0`
-disables scheduled checks. A repository set through `system.update_config` takes
-precedence and syncs across pods. helmd supports `HELM_GITHUB_TOKEN` or
-`GITHUB_TOKEN` for authenticated GitHub requests. Desktop clients download
-their own release assets directly from GitHub. For private releases, they can
-use GitHub CLI credentials on the client machine.
+## Using the `helm` CLI
 
-Installations verify release assets against `SHA256SUMS.txt` before replacing
-files. Desktop self-update supports the app in `/Applications/Helm.app`, Linux
-AppImage installations, and Windows installers. Linux `.deb` installations
-use their package manager for updates.
-
-Run with `--help` for all options, including `--desktop-only`, `--deb` for Debian-based Linux,
-and `--with-chrome-ext` to install the unpacked Chrome extension.
-
-The installer verifies SHA-256 checksums before installing. It puts `helmd` in `~/.local/bin`
-and the desktop app in `/Applications/Helm.app` on macOS or `~/.local/bin/Helm.AppImage` on
-Linux. Use `--app-dir "$HOME/Applications"` for a user-local macOS install. The macOS installer
-clears quarantine attributes on the copied app and daemon. Start `helmd` and launch the desktop
-app with `open -a Helm` on macOS or `~/.local/bin/Helm.AppImage` on Linux.
-
-Download the Windows installer, Android APK, and Chrome extension ZIP from the
-[latest Helm release](https://github.com/sudhanshug16/helm/releases/latest).
-
-### Crash & error reporting
-
-Release builds report crashes and errors to Sentry when the `SENTRY_DSN` repository secret is
-set. This covers native Crashpad minidumps, main-process and renderer errors, `helmd`, and Hub.
-Before an event leaves the machine, Helm strips tokens, transcripts, prompts, clipboard
-contents, request bodies, URL query strings, IP addresses, and home-directory usernames. Session
-Replay is never enabled. Each process sends at most 3 events per distinct error and 30 events per
-session, which protects the Free Tier quota. Users can turn reporting off in **Settings → General →
-Privacy**. The change takes effect immediately and also sets `HELM_TELEMETRY=0` for the bundled
-`helmd`.
-
-Standalone `helmd` and `helm-hub` report only when `HELM_SENTRY_DSN` or `SENTRY_DSN` is set.
-`HELM_TELEMETRY=0` or `DO_NOT_TRACK=1` turns reporting off. To upload source maps, set the
-`SENTRY_AUTH_TOKEN`, `SENTRY_ORG`, and `SENTRY_PROJECT` secrets. Without all three, the release
-workflow skips the upload. Source maps are removed before the installers are packaged.
-
-## Quickstart
+`helm` is the single binary for both Hub tooling and running a local pod (`helmd` remains a 100% compatible alias for existing scripts and services):
 
 ```sh
-mise install          # installs the pinned Bun (see mise.toml)
-bun install
-bun test              # run all tests
-bun run typecheck     # strict TS across every workspace
-bun run dev:daemon    # start helmd on http://127.0.0.1:4242 (+ your Tailscale IP)
+# Standalone Hub client (no local daemon required)
+helm hub login --url https://hub.example.com --key hk_...
+helm hub status                       # identity, 5h/weekly USD spend, providers, local CLIs
+helm hub providers --stats            # explicit /p/<slug> URLs & live subscription quota
+helm hub setup all --shell            # configure claude, codex, agy, and openai-compat exports
+
+# Admin provider & OAuth setup (use --no-browser on headless SSH boxes)
+helm hub provider add claude claude-team
+helm hub auth claude-team             # captures localhost OAuth callback (or --no-browser paste)
+
+# Local pod daemon & mesh pairing
+helm d                                # start daemon on 127.0.0.1:4242 (+ Tailscale IPv4)
+helm join <helm-mesh:...|url>         # pair this pod with another pod's mesh
 ```
 
-### More machines: just run `helmd`
+See [docs/helm-hub.md](docs/helm-hub.md) for every provider (`/p/<slug>`), coding CLI config details, live zero-cache model discovery, and rolling 5h/weekly USD budgets.
 
-With Tailscale up, plain `helmd` listens on `127.0.0.1:4242` and on the machine's Tailscale
-IPv4 (`100.x.y.z:4242`), so other pods and your phone reach it across your tailnet with no
-`HELM_HOST`. It never binds LAN or public interfaces. Copy a join code from **Settings → Pods & Mesh**
-in the desktop app (or `mesh.join_info`) and run `helmd join <code>` on the other machine.
-Set `HELM_HOST=127.0.0.1` to stay loopback-only, or `HELM_TAILSCALE=0` to skip Tailscale.
+## Documentation
 
-### ACP first: zero API keys
+| Guide | Covers |
+| --- | --- |
+| [docs/installation.md](docs/installation.md) | All platforms, Desktop vs CLI-only / headless Linux (`x86_64` & `arm64`), PATH & Kubernetes `helm` safety, systemd, updates & telemetry |
+| [docs/helm-hub.md](docs/helm-hub.md) | Built-in CLIProxyAPI providers (`/p/<slug>`), Claude / Codex / Antigravity (`agy`) / OpenAI-compatible (OpenCode) setup, headless OAuth, live model discovery & 5h/weekly USD budgets |
+| [docs/mesh-and-pods.md](docs/mesh-and-pods.md) | Tailscale mesh, `helm join`, headless pods, Android sideload APK, and Chrome Companion |
+| [deploy/hub/README.md](deploy/hub/README.md) | Self-hosting Helm Hub with Docker Compose, admin dashboard, and backups |
+| [packages/daemon/README.md](packages/daemon/README.md) | Daemon internals, ACP harnesses, RPC / MCP / webhook endpoints, and environment variables |
+| [docs/studio/first-slice.md](docs/studio/first-slice.md) | Helm Apps (Studio) builder guide |
+| [apps/mobile/README.md](apps/mobile/README.md) | Helm Mobile & Android Control Bridge |
+| [apps/chrome-extension/README.md](apps/chrome-extension/README.md) | Chrome Companion extension |
 
-Agent roles can run on any local [Agent Client Protocol](https://agentclientprotocol.com) harness
-you are already logged into. No raw API keys are needed: the harness uses its own login,
-and Helm passes its tools in through its `/mcp` server. Agents run tool calls without asking for
-approval, with the access of the user that runs `helmd`.
+## ACP harnesses: zero API keys
+
+Helm agents can run on any local [Agent Client Protocol](https://agentclientprotocol.com) harness you are already logged into (or routed through Helm Hub). Helm passes its tools in over `/mcp`, and agents run with the permissions of the user running `helm d`:
 
 ```sh
 opencode acp                    # OpenCode            → preset "opencode"
-claude-agent-acp                # Claude Code adapter → preset "claude-acp"  (or npx @zed-industries/claude-agent-acp)
-codex-acp                       # Codex adapter       → preset "codex-acp"   (or npx @zed-industries/codex-acp)
+claude-agent-acp                # Claude Code adapter → preset "claude-acp"
+codex-acp                       # Codex adapter       → preset "codex-acp"
 gemini --acp                    # Gemini CLI          → preset "gemini-acp"
 agy acp                         # Antigravity CLI     → preset "antigravity-acp"
 ```
 
-Install one, open **Settings → Harnesses & Runs** in the desktop app (or call `acp.discover`), then
-create an agent with the *ACP (Local Agent Harness)* provider. Direct API providers
-(`anthropic`, `openai`, `gemini`, `openrouter`, `openai-compatible`) remain available through
-`env:VAR` / `secret:name` credential references. Details: [`packages/daemon/README.md`](packages/daemon/README.md#acp-first-quickstart-no-api-keys).
+Open **Settings → Harnesses & Runs** in Helm Desktop (or call `acp.discover`) to detect installed harnesses. Direct API providers (`anthropic`, `openai`, `gemini`, `openrouter`, `openai-compatible`) remain available via `env:VAR` or `secret:name` references.
 
-| Script               | What it does                                      |
-| -------------------- | ------------------------------------------------- |
-| `bun run dev`        | Run every workspace's `dev` script                |
-| `bun run dev:daemon` | Run `helmd` (`@helm/daemon`) in watch mode        |
-| `bun run dev:desktop`| Run the desktop UI in Vite (`electron:dev` in `apps/desktop` runs the app) |
-| `bun run build`      | Build every workspace that defines `build`        |
-| `bun run test`       | `bun test` across the repo                        |
-| `bun run typecheck`  | `tsc --noEmit` in every workspace                 |
-| `bun run check`      | Typecheck, then all tests; full logs in `node_modules/.cache/check` |
-| `bun run check:changed` | The same, with only the tests your changes affect |
+## Development quickstart
 
-### Apps (Studio pilot)
+```sh
+mise install          # installs the pinned Bun (see mise.toml)
+bun install
+bun run check         # strict typecheck across all workspaces, then full test suite
+bun run dev:daemon    # start helm d (@helm/daemon) on http://127.0.0.1:4242 (+ Tailscale)
+```
 
-Open **Apps** in Helm Desktop to start a blank App or try **Orientations** on sample records.
-Use **Insert** for tables, switches, charts, maps and reusable custom layouts. In **Edit**, click
-one or more components to attach them to the page’s **Chat** below the canvas. Remove all
-attachments to edit the whole page. Requests keep running when you leave, and checked edits save to the draft
-automatically. Use **Undo** or **History** to restore a revision.
-
-Each query can use a different MCP server on the same page. Studio matches requests to
-enabled servers the App Builder can access. **Publish**
-checks the draft and makes it live on this pod. Choose **Open Live** to load real records with
-your own sign-in. See the [Studio guide](docs/studio/first-slice.md) for prompts and data handling.
-
-### Dictation
-
-Drag the listening or transcription pill to move it. Helm remembers the position on desktops that allow window placement.
+| Script | What it does |
+| --- | --- |
+| `bun run dev` | Run every workspace's `dev` script |
+| `bun run dev:daemon` | Run `@helm/daemon` (`helm` / `helmd`) in watch mode |
+| `bun run dev:desktop` | Run the desktop UI in Vite (`electron:dev` in `apps/desktop` runs Electron) |
+| `bun run build` | Build every workspace that defines `build` |
+| `bun run check` | Typecheck all workspaces, then run all tests (logs in `node_modules/.cache/check/`) |
+| `bun run check:changed` | Typecheck all workspaces, then run only tests affected by your changes |
 
 ## Layout
 
 ```
 packages/
-  protocol/   @helm/protocol — canonical Zod schemas + types for every subsystem
-apps/         desktop, mobile, chrome-extension
-```
-
-### `@helm/protocol`
-
-The single source of truth all apps compile against. Every export is a Zod schema with a
-same-named TypeScript type, or a small pure helper.
-
-| Module        | Covers                                                                                   |
-| ------------- | ---------------------------------------------------------------------------------------- |
-| `ids`         | Prefixed monotonic ULIDs (`task_…`, `thr_…`, `dec_…`, …) and task keys (`T-1`)           |
-| `work-graph`  | Tasks, statuses & transitions, PR info / ship-readiness, breadcrumbs                     |
-| `agents`      | Agent roles, model config (direct API or `acp`), threads, messages, runs                 |
-| `acp`         | ACP harness presets, discovery info, default ACP tool globs and policy rules             |
-| `role-packs`  | The default Helm agent, ready to instantiate                                             |
-| `memory`      | Bi-temporal facts, working-memory blocks                                                 |
-| `policy`      | Risk classes, verdicts, policy evaluation, decisions, allowances, quiet time             |
-| `events`      | Inbound events, routing rules, connectors                                                |
-| `mesh`        | Pods, HLC + hash-chained op log, Chrome-extension and Android control protocols          |
-| `rpc`         | The "UI = Agent" method map, request/response envelopes, and the live stream event union |
-
-```ts
-import { newId, Task, parseRpcParams, type HelmStreamEvent } from "@helm/protocol";
+  protocol/         @helm/protocol — canonical Zod schemas + types for every subsystem
+  core/             @helm/core     — SQLite work graph, memory, mesh op-log, event engine
+  daemon/           @helm/daemon   — `helm` / `helmd` CLI, agent runtime, ACP, MCP, Hub CLI
+  hub/              @helm/hub      — Helm Hub team server, /p/<slug> proxy, OAuth, dashboard
+  android-control/  @helm/android-control — Android companion protocol helpers
+apps/
+  desktop/          Electron + React desktop app (bundles `helmd` sidecar)
+  mobile/           Expo / React Native Android sideload app
+  chrome-extension/ Chrome Companion extension
+deploy/
+  hub/              Docker Compose deployment for self-hosted Helm Hub
+docs/               Installation, Helm Hub, Mesh, and Studio guides
 ```
 
 ## Conventions
 
 - Bun + TypeScript only, strict mode, ESM, `moduleResolution: bundler`.
 - Timestamps on the wire are ISO-8601 strings; IDs are `<prefix>_<ULID>`.
-- Credentials are referenced as `env:VAR` or `secret:ref` and never sent as raw values; ACP roles need none.
+- Credentials are referenced as `env:VAR` or `secret:ref` and never sent as raw values in synced state.

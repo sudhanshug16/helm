@@ -57,6 +57,7 @@ import {
   exchangeAntigravityOAuth,
   exchangeClaudeOAuth,
   exchangeCodexOAuth,
+  extractAntigravityThinkingLevel,
   fetchAntigravityUsageStats,
   fetchClaudeUsageStats,
   fetchCodexUsageStats,
@@ -67,6 +68,7 @@ import {
   isTokenExpiringSoon,
   joinOpenAiCompatUrl,
   normalizeCodexRequestBody,
+  parseAntigravityActionModel,
   parseCallbackInput,
   parseClaudeRateLimitHeaders,
   parseCodexIdTokenJwt,
@@ -75,6 +77,7 @@ import {
   refreshAntigravityToken,
   refreshClaudeToken,
   refreshCodexToken,
+  resolveAntigravityModelCandidate,
   resolveAntigravityOAuthClient,
   startAntigravityOAuth,
   startClaudeOAuth,
@@ -1239,6 +1242,22 @@ describe("providers/antigravity", () => {
     expect(crlfOut).toContain(": ping\n\n");
     expect(crlfOut).toContain('data: {"candidates":[{"index":0}]}\n\n');
     expect(crlfOut).toContain("data: [DONE]\n\n");
+
+    // Dynamic zero-hardcoding Antigravity model resolution (e.g. `agy` sending `gemini-4-neon` + `thinkingLevel: "HIGH"`).
+    expect(parseAntigravityActionModel("/v1beta/models/gemini-4-neon:streamGenerateContent")).toBe("gemini-4-neon");
+    expect(
+      extractAntigravityThinkingLevel(
+        JSON.stringify({ generationConfig: { thinkingConfig: { includeThoughts: true, thinkingLevel: "HIGH" } } }),
+      ),
+    ).toBe("high");
+    expect(
+      extractAntigravityThinkingLevel(JSON.stringify({ generation_config: { thinking_config: { thinking_level: "MINIMAL" } } })),
+    ).toBe("low");
+    const liveCatalog = ["gemini-4-neon-low", "gemini-4-neon-high", "gemini-3.8-flash-tiered", "gemini-3-flash"];
+    expect(resolveAntigravityModelCandidate("gemini-4-neon", "high", liveCatalog)).toBe("gemini-4-neon-high");
+    expect(resolveAntigravityModelCandidate("gemini-3.8-flash", undefined, liveCatalog)).toBe("gemini-3.8-flash-tiered");
+    expect(resolveAntigravityModelCandidate("gemini-3-flash", "high", liveCatalog)).toBe("gemini-3-flash");
+    expect(resolveAntigravityModelCandidate("gemini-5-new", "xhigh", [])).toBe("gemini-5-new-xhigh");
   });
 
   it("polls Antigravity quota via retrieveUserQuotaSummary and falls back to fetchAvailableModels", async () => {

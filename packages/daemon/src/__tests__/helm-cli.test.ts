@@ -355,8 +355,14 @@ describe("tool-config.ts config writers, dry-run, idempotency & backups", () => 
         {
           theme: "midnight",
           modelProvider: "google",
+          // Simulate a broken legacy customModelsConfig left by v0.1.122–v0.1.125 so setup self-heals it.
           customModelsConfig: {
-            customModels: [{ modelName: "custom://keep", label: "My Custom Model" }],
+            customModels: [
+              {
+                modelName: "gemini-api://https://hub.example.com/p/antigravity/models/gemini-2.5-pro",
+                label: "Helm Hub (antigravity)",
+              },
+            ],
           },
         },
         null,
@@ -382,7 +388,19 @@ describe("tool-config.ts config writers, dry-run, idempotency & backups", () => 
     ]);
     expect(readFileSync(zshrc, "utf8")).toBe('export EDITOR="vim"\n');
 
-    // Setup Antigravity with --shell.
+    // Without --shell, warns clearly that agy requires GEMINI_API_KEY + GOOGLE_GEMINI_BASE_URL in the shell.
+    const noShellWarn = setupAntigravity({
+      homeDir: home,
+      env,
+      hubUrl: "https://hub.example.com",
+      slug: "antigravity",
+      apiKey: "hk_agy_1234",
+      writeShell: false,
+      dryRun: true,
+    });
+    expect(noShellWarn.warnings.join("\n")).toContain("GEMINI_API_KEY");
+
+    // Setup Antigravity with --shell: sets modelProvider="gemini" and removes invalid legacy customModelsConfig.
     setupAntigravity({
       homeDir: home,
       env,
@@ -394,13 +412,7 @@ describe("tool-config.ts config writers, dry-run, idempotency & backups", () => 
     const agyAfter = JSON.parse(readFileSync(agyFile, "utf8"));
     expect(agyAfter.theme).toBe("midnight");
     expect(agyAfter.modelProvider).toBe("gemini");
-    expect(agyAfter.customModelsConfig.customModels).toEqual([
-      { modelName: "custom://keep", label: "My Custom Model" },
-      {
-        modelName: "gemini-api://https://hub.example.com/p/antigravity/models/gemini-2.5-pro",
-        label: "Helm Hub (antigravity)",
-      },
-    ]);
+    expect(agyAfter.customModelsConfig).toBeUndefined();
     const zshAfterAgy = readFileSync(zshrc, "utf8");
     expect(zshAfterAgy).toContain('export EDITOR="vim"');
     expect(zshAfterAgy).toContain("# >>> helm-hub >>>");
@@ -422,7 +434,7 @@ describe("tool-config.ts config writers, dry-run, idempotency & backups", () => 
     expect(zshAfterBoth).toContain("# >>> helm-hub-openai >>>");
     expect(zshAfterBoth).toContain('export OPENAI_BASE_URL="https://hub.example.com/p/groq/v1"');
 
-    // Re-running Antigravity is idempotent (no duplicate model entry or shell block).
+    // Re-running Antigravity is idempotent (no duplicate shell block, still no customModelsConfig).
     setupAntigravity({
       homeDir: home,
       env,
@@ -431,14 +443,14 @@ describe("tool-config.ts config writers, dry-run, idempotency & backups", () => 
       apiKey: "hk_agy_1234",
       writeShell: true,
     });
-    expect(JSON.parse(readFileSync(agyFile, "utf8")).customModelsConfig.customModels).toHaveLength(2);
+    expect(JSON.parse(readFileSync(agyFile, "utf8")).customModelsConfig).toBeUndefined();
     expect(readFileSync(zshrc, "utf8").match(/# >>> helm-hub >>>/g)).toHaveLength(1);
 
     // Unsetup Antigravity restores JSON & removes only the helm-hub block, keeping OpenAI block intact.
     unsetupAntigravity({ homeDir: home, env });
     const agyRestored = JSON.parse(readFileSync(agyFile, "utf8"));
     expect(agyRestored.modelProvider).toBe("google");
-    expect(agyRestored.customModelsConfig.customModels).toEqual([{ modelName: "custom://keep", label: "My Custom Model" }]);
+    expect(agyRestored.customModelsConfig).toBeUndefined();
     const zshAfterUnAgy = readFileSync(zshrc, "utf8");
     expect(zshAfterUnAgy).not.toContain("# >>> helm-hub >>>");
     expect(zshAfterUnAgy).toContain("# >>> helm-hub-openai >>>");

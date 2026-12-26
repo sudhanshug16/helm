@@ -1,0 +1,174 @@
+# Installing Helm
+
+Helm ships as a desktop app (which bundles the `helm` / `helmd` binary) and as a standalone single-file CLI & daemon binary with zero GUI dependencies. Pick whichever matches your machine.
+
+## Platform support matrix
+
+| Platform | Desktop app | Standalone CLI & daemon (`helm` / `helmd`) | Installer command |
+| --- | --- | --- | --- |
+| **macOS Apple Silicon (`darwin-arm64`)** | Yes (signed & notarized `.dmg`) | Yes (`helmd-<ver>-darwin-arm64.tar.gz`) | `curl -fsSL .../install.sh \| bash` |
+| **Linux `x86_64` (`linux-x64`)** | Yes (`.AppImage` & `.deb`) | Yes (`helmd-<ver>-linux-x64.tar.gz`) | `curl -fsSL .../install.sh \| bash` (or `--cli-only` / `--deb`) |
+| **Linux `arm64` (`linux-arm64`)** | — | Yes (`helmd-<ver>-linux-arm64.tar.gz`) | `curl -fsSL .../install.sh \| bash -s -- --cli-only` |
+| **Windows `x64` (`windows-x64`)** | Yes (`-setup.exe`) | Yes (`helmd-<ver>-windows-x64.zip`) | [GitHub Releases](https://github.com/sudhanshug16/helm/releases/latest) |
+| **Android** | Sideload `.apk` | — | [GitHub Releases](https://github.com/sudhanshug16/helm/releases/latest) |
+| **Chrome** | Unpacked extension `.zip` | — | `--with-chrome-ext` or [GitHub Releases](https://github.com/sudhanshug16/helm/releases/latest) |
+
+> **macOS Intel (`darwin-x64`) or other architectures:** Build from source with Bun (see [Building from source](#building-from-source)).
+
+---
+
+## Desktop + local daemon
+
+Best for laptops and workstations where you want the full Helm UI (Chat, Board, built-in Browser, Web Apps, Voice Dictation, Clips, Studio Apps) plus a managed local daemon.
+
+### macOS (Apple Silicon) & Linux (`x86_64`)
+
+```sh
+# macOS (installs /Applications/Helm.app + ~/.local/bin/helm & helmd)
+# Linux x86_64 (installs ~/.local/bin/Helm.AppImage + ~/.local/bin/helm & helmd)
+curl -fsSL https://raw.githubusercontent.com/sudhanshug16/helm/master/scripts/install.sh | bash
+```
+
+Options:
+- **Debian / Ubuntu `.deb`:** `... | bash -s -- --deb`
+- **Desktop app only:** `... | bash -s -- --desktop-only`
+- **User-local macOS app dir:** `... | bash -s -- --app-dir "$HOME/Applications"`
+- **Include Chrome extension:** `... | bash -s -- --with-chrome-ext`
+
+### How Helm Desktop exposes `helm` in your shell (`v0.1.123+`)
+
+Helm Desktop bundles the compiled daemon/CLI binary inside the app bundle (on macOS: `/Applications/Helm.app/Contents/Resources/bin/helmd`).
+
+- **Automatic on launch:** Whenever packaged Helm Desktop opens, it automatically links `~/.local/bin/helm` (and `/usr/local/bin/helm` if `/usr/local/bin` is already user-writable) to the bundled binary.
+- **One-click `/usr/local/bin` install on macOS:** If `/usr/local/bin` requires administrator privileges and `~/.local/bin` isn't in your shell `$PATH`, click **Helm → Install 'helm' Command in PATH…** in the macOS menu bar, or open **Settings → Pods & Mesh → Local engine** and click **Install in /usr/local/bin**.
+- **Stays in sync with updates:** Because the symlink points into `/Applications/Helm.app/Contents/Resources/bin/helmd`, future in-app Desktop updates upgrade the shell `helm` command automatically with no extra steps.
+
+### Windows (`x64`)
+
+Download `Helm_<version>_x64-setup.exe` (and optionally `helmd-<version>-windows-x64.zip`) from the [latest release](https://github.com/sudhanshug16/helm/releases/latest).
+
+---
+
+## CLI / daemon-only & headless Linux
+
+Best for SSH devboxes, cloud VMs, Docker hosts, Raspberry Pi / AWS Graviton (`arm64`), or machines where you only want `helm hub` and/or a headless `helm d` pod. Requires **no GUI libraries, Electron, or display server** — only `curl`, `bash`, `tar`, and `sha256sum`.
+
+```sh
+# Installs ~/.local/bin/helmd and ~/.local/bin/helm (works on Linux x86_64, Linux arm64, and macOS arm64)
+curl -fsSL https://raw.githubusercontent.com/sudhanshug16/helm/master/scripts/install.sh | bash -s -- --cli-only
+```
+
+(`--daemon-only` is an exact alias for `--cli-only`.)
+
+### Common headless options
+
+```sh
+# Install system-wide so every shell and systemd unit finds `helm` without editing ~/.bashrc
+curl -fsSL https://raw.githubusercontent.com/sudhanshug16/helm/master/scripts/install.sh | sudo bash -s -- --cli-only --bin-dir /usr/local/bin
+
+# Pin a specific version
+curl -fsSL https://raw.githubusercontent.com/sudhanshug16/helm/master/scripts/install.sh | bash -s -- --cli-only --version v0.1.125
+```
+
+If you installed to the default `~/.local/bin` and your shell doesn't include it yet:
+
+```sh
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc   # or ~/.zshrc
+export PATH="$HOME/.local/bin:$PATH"
+helm --version
+```
+
+### Standalone CLI vs running the daemon
+
+You do **not** need to run `helm d` just to use Helm Hub with local coding CLIs:
+
+- **Hub CLI only (no daemon needed):** `helm hub login`, `helm hub status`, `helm hub providers`, `helm hub auth`, `helm hub setup`, `helm hub unsetup` store credentials in `~/.helm/hub-cli.json` and talk directly to your Hub server.
+- **Headless pod daemon (`helm d`):** Run `helm d` when you want this machine to act as a Helm pod (agents, task graph, webhooks, cron, Tailscale mesh). Pair it to your main pod with `helm join <code|url>`.
+
+### Headless OAuth login
+
+When connecting a subscription provider (`claude`, `codex`, `antigravity`) from a remote SSH machine with no local browser:
+
+```sh
+helm hub auth <slug> --no-browser
+```
+
+Open the printed URL in your laptop's browser, sign in, and paste the final redirect URL (or `code#state`) back into the terminal — or connect accounts directly from `https://<your-hub>/dashboard#providers`.
+
+### Running `helm d` under systemd (Linux)
+
+Example user service (`~/.config/systemd/user/helm.service`):
+
+```ini
+[Unit]
+Description=Helm Pod Daemon
+After=network-online.target
+
+[Service]
+ExecStart=%h/.local/bin/helm d
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+```
+
+Enable and start:
+
+```sh
+systemctl --user daemon-reload
+systemctl --user enable --now helm
+journalctl --user -u helm -f
+```
+
+---
+
+## Kubernetes `helm` collision safety
+
+If you already have Kubernetes `helm` installed at `/usr/local/bin/helm` or `~/.local/bin/helm`:
+
+- **`install.sh`**, **Helm Desktop's PATH linker**, and **standalone `helmd` self-updates** all inspect existing files/symlinks before writing and **never overwrite a foreign `helm` binary**.
+- `helmd` is always installed alongside it and accepts every `helm` subcommand (`helmd hub ...`, `helmd join ...`, `helmd --version`, or plain `helmd` to start the daemon).
+- Alternatively, install to a separate directory (`--bin-dir "$HOME/.helm/bin"`) or create an alias such as `alias helm-ai="$HOME/.local/bin/helmd"`.
+
+---
+
+## Private forks & mirrors
+
+The official repository `sudhanshug16/helm` is public and requires no GitHub token. If you install from a private fork (`--repo owner/helm`), either:
+
+- Sign in with `gh auth login`, or
+- Export `GH_TOKEN` / `GITHUB_TOKEN` with `Contents: read` access before running `install.sh`.
+
+---
+
+## Updates & telemetry
+
+- **In-app updates:** Open **Settings → Updates** in Helm Desktop to see every pod and client version across your mesh, update one device or all of them, or enable synced **Auto-update**. All downloads are verified against `SHA256SUMS.txt` before replacing files.
+- **Standalone CLI/daemon updates:** Standalone `helmd` self-updates atomically replace `helmd` and keep the sibling `helm -> helmd` symlink updated (respecting foreign `helm` binaries). You can also re-run the `install.sh --cli-only` one-liner at any time.
+- **Linux `.deb`:** Update via `apt` or re-run `install.sh --deb`.
+- **Crash & error reporting:** Release builds report scrubbed errors to Sentry when `SENTRY_DSN` is configured at build time (tokens, prompts, transcripts, request bodies, IPs, and usernames are stripped; Session Replay is never enabled). Turn it off in **Settings → General → Privacy** or set `HELM_TELEMETRY=0` / `DO_NOT_TRACK=1`.
+
+---
+
+## Building from source
+
+For unsupported architectures or local development:
+
+```sh
+git clone https://github.com/sudhanshug16/helm.git
+cd helm
+mise install          # or install Bun matching mise.toml
+bun install
+bun run --cwd packages/daemon build:binary --outfile "$HOME/.local/bin/helmd"
+ln -sf helmd "$HOME/.local/bin/helm"
+```
+
+---
+
+## Uninstall
+
+- **CLI / daemon-only:** Remove `~/.local/bin/helm`, `~/.local/bin/helmd` (and `/usr/local/bin/helm` if linked there). Local pod data and credentials live in `~/.helm/` — delete that directory only if you want to remove local tasks, history, and Hub CLI login state.
+- **macOS Desktop:** Quit Helm, move `/Applications/Helm.app` to Trash, and remove any symlink at `/usr/local/bin/helm` or `~/.local/bin/helm`.
+- **Linux Desktop:** Remove `~/.local/bin/Helm.AppImage` (or `sudo apt remove helm` for `.deb`).
+- **Revert coding CLI configs first:** Run `helm hub unsetup all` before uninstalling to cleanly restore `~/.claude/settings.json`, `~/.codex/config.toml`, `~/.gemini/antigravity-cli/settings.json`, and shell profile blocks.

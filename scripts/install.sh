@@ -5,9 +5,10 @@ usage() {
   cat <<'EOF'
 Usage: install.sh [options]
 
-Install or update Helm on Apple Silicon macOS or x86_64 Linux.
+Install or update Helm on Apple Silicon macOS or Linux (x86_64 desktop + CLI; arm64 CLI & daemon).
 
   --version <tag>    Release to install (default: latest stable release)
+  --cli-only         Install the helm / helmd CLI & daemon only (alias: --daemon-only)
   --daemon-only      Install the helm / helmd CLI & daemon only
   --desktop-only     Install the desktop app only
   --with-chrome-ext  Also install the unpacked Chrome extension
@@ -193,6 +194,16 @@ install_symlink() {
     binary_stage=$(mktemp -d "$bin_dir/.helm-install.XXXXXXXX") || die "Cannot write to $bin_dir."
   fi
   [[ ! -d $target ]] || die "Cannot install $target because it is a directory."
+  if [[ -e $target || -L $target ]]; then
+    local existing_target=''
+    if [[ -L $target ]]; then
+      existing_target=$(readlink -- "$target" 2>/dev/null || true)
+    fi
+    if [[ -z $existing_target || ( $existing_target != "$link_target" && $existing_target != */"$link_target" ) ]]; then
+      printf 'Helm installer: skipping %s (already exists and is not managed by Helm, e.g. Kubernetes helm). Use %s or pass a different --bin-dir.\n' "$target" "$bin_dir/$link_target" >&2
+      return 0
+    fi
+  fi
   ln -sfn -- "$link_target" "$binary_stage/$name"
   mv -f -- "$binary_stage/$name" "$target"
   printf 'Installed %s -> %s\n' "$target" "$link_target"
@@ -262,9 +273,14 @@ main() {
         esac
         shift 2
         ;;
-      --daemon-only|--desktop-only)
-        [[ $mode == both || $mode == "${1#--}" ]] || die "--daemon-only and --desktop-only are mutually exclusive."
-        mode=${1#--}
+      --cli-only|--daemon-only)
+        [[ $mode == both || $mode == daemon-only ]] || die "--cli-only/--daemon-only and --desktop-only are mutually exclusive."
+        mode=daemon-only
+        shift
+        ;;
+      --desktop-only)
+        [[ $mode == both || $mode == desktop-only ]] || die "--cli-only/--daemon-only and --desktop-only are mutually exclusive."
+        mode=desktop-only
         shift
         ;;
       --with-chrome-ext) with_chrome=true; shift ;;
@@ -284,12 +300,19 @@ main() {
   case "$os/$arch" in
     Darwin/arm64) platform=darwin-arm64; desktop_suffix=aarch64.dmg; hash_command=(shasum -a 256) ;;
     Linux/x86_64) platform=linux-x64; desktop_suffix=amd64.AppImage; hash_command=(sha256sum) ;;
-    *) die "Unsupported platform: $os/$arch. Use Apple Silicon macOS or x86_64 Linux." ;;
+    Linux/aarch64|Linux/arm64)
+      platform=linux-arm64; desktop_suffix=''; hash_command=(sha256sum)
+      if [[ $mode != daemon-only ]]; then
+        die "Linux arm64 releases currently ship the helm / helmd CLI & daemon only. Re-run with --cli-only (or --daemon-only)."
+      fi
+      ;;
+    *) die "Unsupported platform: $os/$arch. Use Apple Silicon macOS or Linux (x86_64, or arm64 with --cli-only)." ;;
   esac
   require "${hash_command[0]}"
   if [[ $mode != desktop-only ]]; then
     require tar
     require ln
+    require readlink
   fi
   if [[ $os == Darwin ]]; then
     require xattr

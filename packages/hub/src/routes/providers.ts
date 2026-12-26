@@ -32,11 +32,14 @@ import {
   exchangeAntigravityOAuth,
   exchangeClaudeOAuth,
   exchangeCodexOAuth,
+  extractAntigravityThinkingLevel,
+  fetchAntigravityAvailableModelIds,
   fetchAntigravityUsageStats,
   fetchClaudeUsageStats,
   fetchCodexUsageStats,
   isSubscriptionProvider,
   isTokenExpiringSoon,
+  parseAntigravityActionModel,
   parseCallbackInput,
   parseClaudeRateLimitHeaders,
   parseCodexIdTokenJwt,
@@ -45,6 +48,7 @@ import {
   refreshAntigravityToken,
   refreshClaudeToken,
   refreshCodexToken,
+  resolveAntigravityModelCandidate,
   SingleflightRefreshLock,
   startAntigravityOAuth,
   startClaudeOAuth,
@@ -685,7 +689,11 @@ export function providerRoutes(ctx: HubContext): Hono<HubEnv> {
       );
     }
 
-    const buildPlanForAccount = (account: HubProviderAccount, overrideBaseUrl?: string): UpstreamForwardPlan => {
+    const buildPlanForAccount = (
+      account: HubProviderAccount,
+      overrideBaseUrl?: string,
+      overrideModel?: string,
+    ): UpstreamForwardPlan => {
       if (provider.type === "claude") {
         return buildClaudeForwardRequest({
           path: rest,
@@ -718,31 +726,69 @@ export function providerRoutes(ctx: HubContext): Hono<HubEnv> {
         projectId: account.projectId!,
         accountTrack: getAntigravityTrack(account),
         baseUrl: overrideBaseUrl,
+        overrideModel,
       });
     };
+
+    const agyRequestedModel = provider.type === "antigravity" ? parseAntigravityActionModel(rest) : undefined;
+    const agyThinkingLevel = agyRequestedModel ? extractAntigravityThinkingLevel(bodyBytes) : undefined;
 
     const sendWithFallback = async (
       account: HubProviderAccount,
     ): Promise<{ upstream: Response; plan: UpstreamForwardPlan }> => {
-      const primaryPlan = buildPlanForAccount(account);
       const send = (p: UpstreamForwardPlan) =>
         ctx.fetch(new Request(p.url, { method: p.method, headers: p.headers, body: p.body ?? undefined, redirect: "manual" }));
 
       if (provider.type !== "antigravity") {
+        const primaryPlan = buildPlanForAccount(account);
         return { upstream: await send(primaryPlan), plan: primaryPlan };
       }
 
-      try {
-        const res = await send(primaryPlan);
-        if (res.status < 500) return { upstream: res, plan: primaryPlan };
-        // Antigravity primary endpoint returned 5xx -> retry once on fallback host.
-        await res.body?.cancel().catch(() => {});
-        const fallbackPlan = buildPlanForAccount(account, ANTIGRAVITY_FALLBACK_BASE_URL);
-        return { upstream: await send(fallbackPlan), plan: fallbackPlan };
-      } catch {
-        const fallbackPlan = buildPlanForAccount(account, ANTIGRAVITY_FALLBACK_BASE_URL);
-        return { upstream: await send(fallbackPlan), plan: fallbackPlan };
+      // Dynamic zero-hardcoding model resolution for Antigravity: public Gemini API callers (e.g. `agy` with
+      // `modelProvider: "gemini"`) send bare model names (`gemini-4-neon`) + `thinkingLevel: "HIGH"`, while
+      // `v1internal` expects effort-suffixed IDs (`gemini-4-neon-high`, `gemini-3.8-flash-tiered`).
+      const knownModels = (account.quota?.windows ?? []).map((w) => w.name).filter(Boolean);
+      const initialModel =
+        agyRequestedModel && knownModels.length > 0
+          ? resolveAntigravityModelCandidate(agyRequestedModel, agyThinkingLevel, knownModels) ?? agyRequestedModel
+          : agyRequestedModel;
+      if (initialModel) acc.model = initialModel;
+
+      const sendAgy = async (modelOverride?: string): Promise<{ upstream: Response; plan: UpstreamForwardPlan }> => {
+        const primaryPlan = buildPlanForAccount(account, undefined, modelOverride);
+        try {
+          const res = await send(primaryPlan);
+          if (res.status < 500) return { upstream: res, plan: primaryPlan };
+          // Antigravity primary endpoint returned 5xx -> retry once on fallback host.
+          await res.body?.cancel().catch(() => {});
+          const fallbackPlan = buildPlanForAccount(account, ANTIGRAVITY_FALLBACK_BASE_URL, modelOverride);
+          return { upstream: await send(fallbackPlan), plan: fallbackPlan };
+        } catch {
+          const fallbackPlan = buildPlanForAccount(account, ANTIGRAVITY_FALLBACK_BASE_URL, modelOverride);
+          return { upstream: await send(fallbackPlan), plan: fallbackPlan };
+        }
+      };
+
+      const first = await sendAgy(initialModel);
+      if (first.upstream.status !== 404 || !agyRequestedModel) {
+        return first;
       }
+
+      // Reactive 404 self-heal: fetch live `:fetchAvailableModels` (zero caching) to find a suffixed match
+      // for brand-new models or accounts without a prior quota snapshot.
+      const liveModels = await fetchAntigravityAvailableModelIds(
+        account.accessToken,
+        account.projectId!,
+        { accountTrack: getAntigravityTrack(account) },
+        ctx.fetch,
+      ).catch(() => []);
+      const resolvedModel = resolveAntigravityModelCandidate(agyRequestedModel, agyThinkingLevel, liveModels);
+      if (!resolvedModel || resolvedModel === initialModel) {
+        return first;
+      }
+      await first.upstream.body?.cancel().catch(() => {});
+      acc.model = resolvedModel;
+      return sendAgy(resolvedModel);
     };
 
     let lastFetchErr: unknown;

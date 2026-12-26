@@ -489,6 +489,14 @@ describe("native CLIProxyAPI: /p/:slug/* forwarding across all 4 providers", () 
         expect(url.searchParams.get("alt")).toBe("sse");
         const env = JSON.parse(body) as Json;
         expect(env.project).toBe("proj_agy_1");
+        if (env.model === "gemini-4-neon") {
+          return Response.json({ error: { code: 404, message: "Requested entity was not found.", status: "NOT_FOUND" } }, { status: 404 });
+        }
+        if (env.model === "gemini-4-neon-high") {
+          return sse([
+            'data: {"response":{"candidates":[{"content":{"parts":[{"text":"neon-high-ok"}]}}],"usageMetadata":{"promptTokenCount":50,"candidatesTokenCount":10}}}\n\n',
+          ]);
+        }
         expect(env.model).toBe("gemini-2.5-pro");
         expect(env.userAgent).toBe("antigravity");
         return sse([
@@ -514,6 +522,7 @@ describe("native CLIProxyAPI: /p/:slug/* forwarding across all 4 providers", () 
           models: {
             "gemini-2.5-pro": { displayName: "Gemini 2.5 Pro" },
             "gemini-3-flash": { displayName: "Gemini 3 Flash" },
+            "gemini-4-neon-high": { displayName: "Gemini 4 Neon (High)" },
           },
         });
       }
@@ -629,11 +638,30 @@ describe("native CLIProxyAPI: /p/:slug/* forwarding across all 4 providers", () 
 
     const aModelsGem = await call(hub, "GET", "/p/agy/v1beta/models", { key: alice.key });
     expect(aModelsGem.status).toBe(200);
-    expect((aModelsGem.json.models as Json[]).map((m) => m.name)).toEqual(["models/gemini-2.5-pro", "models/gemini-3-flash"]);
+    expect((aModelsGem.json.models as Json[]).map((m) => m.name)).toEqual([
+      "models/gemini-2.5-pro",
+      "models/gemini-3-flash",
+      "models/gemini-4-neon-high",
+    ]);
 
     const aModelsOai = await call(hub, "GET", "/p/agy/v1/models", { key: alice.key });
     expect(aModelsOai.status).toBe(200);
-    expect((aModelsOai.json.data as Json[]).map((m) => m.id)).toEqual(["gemini-2.5-pro", "gemini-3-flash"]);
+    expect((aModelsOai.json.data as Json[]).map((m) => m.id)).toEqual([
+      "gemini-2.5-pro",
+      "gemini-3-flash",
+      "gemini-4-neon-high",
+    ]);
+
+    // Antigravity 404 self-heal: `agy` sends `gemini-4-neon` + `thinkingLevel: "HIGH"` -> resolves live to `gemini-4-neon-high`.
+    const aNeon = await call(hub, "POST", "/p/agy/v1beta/models/gemini-4-neon:streamGenerateContent?alt=sse", {
+      key: alice.key,
+      body: {
+        contents: [{ role: "user", parts: [{ text: "hi" }] }],
+        generationConfig: { thinkingConfig: { includeThoughts: true, thinkingLevel: "HIGH" } },
+      },
+    });
+    expect(aNeon.status).toBe(200);
+    expect(aNeon.text).toContain("neon-high-ok");
 
     // 4. OpenAI-compatible forwarding
     const oRes = await call(hub, "POST", "/p/compat/v1/chat/completions", {

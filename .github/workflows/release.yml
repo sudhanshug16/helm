@@ -217,9 +217,10 @@ jobs:
             )
           }
 
-          build_target linux-x64   bun-linux-x64   helmd     'ELF 64-bit.*x86-64'    tar.gz
-          build_target darwin-arm64 bun-darwin-arm64 helmd   'Mach-O 64-bit.*arm64'  tar.gz
-          build_target windows-x64 bun-windows-x64 helmd.exe 'PE32\+.*x86-64'        zip
+          build_target linux-x64    bun-linux-x64    helmd     'ELF 64-bit.*x86-64'       tar.gz
+          build_target linux-arm64  bun-linux-arm64  helmd     'ELF 64-bit.*ARM aarch64'  tar.gz
+          build_target darwin-arm64 bun-darwin-arm64 helmd     'Mach-O 64-bit.*arm64'     tar.gz
+          build_target windows-x64  bun-windows-x64  helmd.exe 'PE32\+.*x86-64'           zip
 
       - name: Checksums
         working-directory: release-assets

@@ -192,6 +192,8 @@ export interface AntigravityForwardRequestParams {
   accountTrack?: AntigravityAccountTrack;
   baseUrl?: string;
   requestId?: string;
+  /** Optional dynamically resolved `v1internal` model ID (e.g. `gemini-4-neon-high`). */
+  overrideModel?: string;
 }
 
 export interface AntigravityQuotaOptions {
@@ -639,6 +641,133 @@ function normalizeGeminiRequestBody(raw: Record<string, unknown>): Record<string
 const GEMINI_ACTION_PATH_RE =
   /^\/(?:v1beta\/|v1\/)?models\/([^/:]+):(streamGenerateContent|generateContent|countTokens)$/;
 
+/** Extract the requested model ID from a Gemini REST action path (or undefined for non-action paths). */
+export function parseAntigravityActionModel(path: string): string | undefined {
+  const normalizedPath = (path.startsWith("/") ? path : `/${path}`).replace(/\/+$/, "") || "/";
+  const match = GEMINI_ACTION_PATH_RE.exec(normalizedPath);
+  if (!match) return undefined;
+  return decodeURIComponent(match[1]!).replace(/^models\//, "");
+}
+
+/** Extract normalized effort level (`low` | `medium` | `high` | `xhigh`) from a Gemini `thinkingConfig.thinkingLevel`. */
+export function extractAntigravityThinkingLevel(bodyBytes?: BodyInput): string | undefined {
+  const rawText = decodeBodyToText(bodyBytes);
+  if (!rawText || !rawText.trim()) return undefined;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawText);
+  } catch {
+    return undefined;
+  }
+  if (!isRecord(parsed)) return undefined;
+  const genCfg = isRecord(parsed.generationConfig)
+    ? parsed.generationConfig
+    : isRecord(parsed.generation_config)
+      ? parsed.generation_config
+      : undefined;
+  if (!genCfg) return undefined;
+  const thinkCfg = isRecord(genCfg.thinkingConfig)
+    ? genCfg.thinkingConfig
+    : isRecord(genCfg.thinking_config)
+      ? genCfg.thinking_config
+      : undefined;
+  if (!thinkCfg) return undefined;
+  const rawLevel =
+    (typeof thinkCfg.thinkingLevel === "string" && thinkCfg.thinkingLevel) ||
+    (typeof thinkCfg.thinking_level === "string" && thinkCfg.thinking_level) ||
+    "";
+  const normalized = rawLevel.trim().toLowerCase();
+  if (!normalized) return undefined;
+  if (normalized === "minimal" || normalized === "none") return "low";
+  if (normalized === "low" || normalized === "medium" || normalized === "high" || normalized === "xhigh") {
+    return normalized;
+  }
+  return normalized;
+}
+
+/**
+ * Dynamically resolve a public Gemini Developer API model name (e.g. `gemini-4-neon` + `thinkingLevel: "HIGH"`,
+ * or `gemini-3.8-flash`) to the matching `v1internal` model ID (e.g. `gemini-4-neon-high`, `gemini-3.8-flash-tiered`)
+ * with zero hardcoded model tables.
+ */
+export function resolveAntigravityModelCandidate(
+  requestedModel: string,
+  thinkingLevel?: string,
+  availableModels?: readonly string[],
+): string | undefined {
+  const trimmed = requestedModel.trim();
+  if (!trimmed) return undefined;
+  const level = thinkingLevel?.trim().toLowerCase();
+  const hasEffortSuffix = /(?:^|-)(?:low|medium|high|xhigh|tiered)$/i.test(trimmed);
+
+  const candidates: string[] = [];
+  if (level && !trimmed.toLowerCase().endsWith(`-${level}`)) {
+    candidates.push(`${trimmed}-${level}`);
+    candidates.push(`${trimmed}-tiered-${level}`);
+  }
+  if (!hasEffortSuffix) {
+    candidates.push(`${trimmed}-tiered`);
+    for (const fallbackLevel of ["high", "medium", "low", "xhigh"]) {
+      if (fallbackLevel !== level) candidates.push(`${trimmed}-${fallbackLevel}`);
+    }
+  }
+
+  if (availableModels && availableModels.length > 0) {
+    const byLower = new Map<string, string>();
+    for (const id of availableModels) {
+      const clean = id.trim();
+      if (clean) byLower.set(clean.toLowerCase(), clean);
+    }
+    if (byLower.has(trimmed.toLowerCase())) {
+      return byLower.get(trimmed.toLowerCase());
+    }
+    for (const cand of candidates) {
+      const hit = byLower.get(cand.toLowerCase());
+      if (hit) return hit;
+    }
+    return undefined;
+  }
+
+  return level && !trimmed.toLowerCase().endsWith(`-${level}`) ? `${trimmed}-${level}` : undefined;
+}
+
+/** Fetch live `v1internal` model IDs directly from `v1internal:fetchAvailableModels` (zero caching). */
+export async function fetchAntigravityAvailableModelIds(
+  accessToken: string,
+  projectId: string,
+  opts: { accountTrack?: AntigravityAccountTrack; baseUrl?: string } = {},
+  fetchFn: FetchLike = defaultFetch,
+): Promise<string[]> {
+  const base = (opts.baseUrl ?? ANTIGRAVITY_BASE_URL).replace(/\/+$/, "");
+  const headers = buildAntigravityApiHeaders(accessToken, opts.accountTrack);
+  const res = await fetchFn(
+    new Request(`${base}/v1internal:fetchAvailableModels`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ project: projectId }),
+    }),
+  );
+  if (!res.ok) return [];
+  const raw = (await res.json().catch(() => null)) as unknown;
+  if (isRecord(raw) && isRecord(raw.models)) {
+    return Object.keys(raw.models).filter(Boolean);
+  }
+  if (isRecord(raw) && Array.isArray(raw.models)) {
+    return raw.models
+      .map((item) => {
+        if (!isRecord(item)) return "";
+        return (
+          (typeof item.id === "string" && item.id) ||
+          (typeof item.name === "string" && item.name.replace(/^models\//, "")) ||
+          (typeof item.model === "string" && item.model) ||
+          ""
+        );
+      })
+      .filter(Boolean);
+  }
+  return [];
+}
+
 /**
  * Build an upstream Antigravity `v1internal` request from a standard Gemini REST path:
  * - `/v1beta/models/<model>:streamGenerateContent` (or `/models/<model>:...`)
@@ -670,7 +799,7 @@ export function buildAntigravityForwardRequest(params: AntigravityForwardRequest
     throw new Error(`Unsupported Antigravity Gemini path: ${params.path}`);
   }
 
-  const model = decodeURIComponent(match[1]!).replace(/^models\//, "");
+  const model = (params.overrideModel?.trim() || decodeURIComponent(match[1]!).replace(/^models\//, ""));
   const action = match[2]! as "streamGenerateContent" | "generateContent" | "countTokens";
 
   const isStream = action === "streamGenerateContent";
