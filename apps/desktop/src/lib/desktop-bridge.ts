@@ -73,8 +73,19 @@ export interface DesktopApplyUpdateInput { version: string; assetUrl: string; sh
 export interface DesktopTabOpenInput { url?: string; appId?: string; homeUrl?: string; newTab?: boolean; pinned?: boolean; activate?: boolean }
 export interface DesktopTabUpdateInput { tabId: number; pinned?: boolean; active?: boolean; paused?: boolean }
 export interface DesktopTabNavigateInput { tabId: number; url?: string; action?: "back" | "forward" | "reload" | "hard-reload" | "stop" }
-/** Window-relative CSS px rect for the native tab view; `visible: false` hides every tab view. */
-export interface DesktopTabBounds { tabId?: number; x: number; y: number; width: number; height: number; visible: boolean }
+/** Window-relative CSS px rect for a native tab view; `visible: false` hides that pane's (or every) tab view. */
+export interface DesktopTabBounds {
+  tabId?: number;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  visible: boolean;
+  /** Optional split-pane slot (`"main"` default, or `"left"` / `"right"` in Split Tabs so two native tabs stay visible side by side). */
+  paneId?: string;
+  /** When true in a multi-pane layout, marks this pane's tab as the host's active/focused tab. */
+  active?: boolean;
+}
 export interface DesktopAppRouteEvent { appId: string; tabId?: number }
 /** Main → shell: switch to a section (`tabId` selects a Browser tab). */
 export interface DesktopOpenSectionTarget { section: PopoutSectionId | "settings-browser" | "settings-permissions"; tabId?: number }
@@ -276,6 +287,8 @@ export interface DesktopBrowserApi {
   /** Emitted when a Slack tab's session appears or changes (new login, workspace added, token rotated). */
   onSlackSession?(listener: (session: DesktopSlackSession) => void): () => void;
 
+  /** Emitted when a user clicks/focuses one of the visible native tabs (syncs active split-pane highlight in the shell). */
+  onTabFocused?(listener: (payload: { tabId: number }) => void): () => void;
   /** Pop up the native tab right-click menu at window coordinates. */
   showTabContextMenu?(input: { tabId: number; x: number; y: number }): void;
   /** An item chosen from the native tab right-click menu. */

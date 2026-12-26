@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useShallow } from "zustand/react/shallow";
 import {
@@ -18,7 +18,9 @@ import { useAutocorrectPreference } from "../lib/input-prefs";
 import { useDeveloperMode, useDeveloperModeEffect } from "../lib/dev-mode";
 import { useThemeEffect, useThemePref } from "../lib/theme";
 import { dockBadgeCount } from "../lib/attention";
-import { attachedKeyForApp, attachedKeyForStudio, attachedKeyForTab } from "../lib/attached-chats";
+import {
+  activeSplitGroupOf, otherSplitSide, splitFocusSideFromShortcut, visibleNativeTabIdsOf,
+} from "../lib/split-tabs";
 import { copyableTabUrl, currentTab, focusAddressBar, isCopyUrlShortcut } from "../lib/browser";
 import { resolvePlaceSlots } from "../lib/places";
 import { useSidebarPrefs, useSidebarPrefsEffect } from "../lib/sidebar-prefs";
@@ -48,6 +50,7 @@ import { ProjectModal } from "./ProjectPicker";
 import { PoppedOutPlaceholder } from "./PoppedOutPlaceholder";
 import { ResizeHandle, useResizablePane } from "./ResizeHandle";
 import { NavShortcutModal } from "./ShortcutRecorder";
+import { SplitStage } from "./SplitStage";
 import { AllPlacesPopover, openPlaceKey, TopPlacesBar } from "./TopPlacesBar";
 import { WebAppModal } from "./WebAppModal";
 import { TabsChatsDrawer, WorkSidebarContent } from "./WorkSidebar";
@@ -140,9 +143,10 @@ export function SyncProgressPill({ collapsed = false }: { collapsed?: boolean } 
   </div>;
 }
 
-/** Whether a native tab view is on screen in the main window (not handed to a pop-out window, no modal hiding it). */
+/** Whether at least one native tab view is on screen in the main window (including Split Tabs and Web App/Browser opening states). */
 export function mainNativeVisible(state: HelmState): boolean {
   if (!state.nativeBrowser || state.overlayModalCount > 0) return false;
+  if (visibleNativeTabIdsOf(state).length > 0) return true;
   if (state.section === "browser") return !shownElsewhere(state, popoutKeyForSection("browser"));
   if (state.section === "app") return !state.activeAppId || !shownElsewhere(state, popoutKeyForApp(state.activeAppId));
   return false;
@@ -270,11 +274,15 @@ export function handleCopyUrlShortcut(state: HelmState): boolean {
 
 const modalOpen = () => typeof document !== "undefined" && !!document.querySelector("dialog[open]");
 
-/** Activate one sidebar work item (`tab`, standalone `chat`, or blank `draft`). */
+/** Activate one sidebar work item (`tab`, standalone `chat`, blank `draft`, or paired `split`). */
 function activateSidebarWorkItem(item: SidebarWorkItem, state: HelmState): void {
   state.closeAllPlaces();
   state.setSidebarDrawerOpen(false);
   state.setChatHistoryOpen(false);
+  if (item.kind === "split") {
+    state.activateSplitGroup(item.group.id);
+    return;
+  }
   if (item.kind === "tab") {
     state.openBrowser(item.tab.tabId);
     void state.updateBrowserTab({ tabId: item.tab.tabId, active: true }).catch(() => {});
@@ -298,6 +306,7 @@ function getSidebarWorkRows(state: HelmState): SidebarWorkItem[] {
     runs: state.runs,
     secretRequests: state.secretRequests,
     attachedChats: state.attachedChats,
+    splitGroups: state.splitGroups,
     sidebarWorkOrder: state.sidebarWorkOrder,
     pinnedProjectIds,
   }, { filter: state.sidebarWorkFilter }).visibleRows;
@@ -349,7 +358,8 @@ export function handleSidebarStepShortcut(
   if (!delta) return false;
   const rows = getSidebarWorkRows(state);
   if (!rows.length) return false;
-  const currentIdx = activeSidebarWorkIndex(rows, state);
+  const activeSplit = activeSplitGroupOf(state);
+  const currentIdx = activeSidebarWorkIndex(rows, { ...state, activeSplitGroupId: activeSplit?.id });
   const next = stepSidebarWorkItem(rows, currentIdx, delta);
   if (!next) return false;
   activateSidebarWorkItem(next, state);
@@ -411,29 +421,35 @@ export function shellBlurKeepsNavModifier(state: Pick<HelmState, "nativeBrowser"
   return !!state.nativeBrowser && (state.section === "browser" || state.section === "app") && state.overlayModalCount === 0;
 }
 
-/** Toggle the attached Ask Helm side pane for the current Browser tab, Web App, or Studio App (web fallback when Electron Point & Ask isn't present). */
-function toggleActiveAttachedAskPane(state: HelmState): boolean {
+/** Switch active pane focus inside an active Split Tab (`⌥⌘←` / `⌥⌘→` on macOS, `Ctrl+Alt+←/→` elsewhere). */
+export function handleSplitFocusShortcut(
+  event: { key: string; metaKey: boolean; ctrlKey: boolean; altKey: boolean; shiftKey: boolean },
+  state: HelmState,
+  mac = macKeys,
+): boolean {
+  if (state.mode !== "live" || modalOpen() || state.overlayModalCount > 0) return false;
+  const side = splitFocusSideFromShortcut(event, mac);
+  if (!side) return false;
+  const activeSplit = activeSplitGroupOf(state);
+  if (!activeSplit) return false;
+  state.focusSplitSide(activeSplit.id, side);
+  return true;
+}
+
+/** Toggle/open an Ask Helm Split Tab beside the current Browser tab, Web App, or Studio App (web fallback when Electron Point & Ask isn't present). */
+function toggleActiveAskSplit(state: HelmState): boolean {
   if (state.section === "browser") {
     const tab = currentTab(state);
     if (!tab) return false;
-    const key = attachedKeyForTab(tab.tabId);
-    const open = Boolean(state.attachedChats[key]?.paneOpen || state.askDraftTargetKey === key);
-    if (open) state.closeAskPaneForTarget(key);
-    else state.openAskPaneForTarget(key);
+    state.openAskSplitForTarget({ kind: "tab", tabId: tab.tabId });
     return true;
   }
   if (state.section === "app" && state.activeAppId) {
-    const key = attachedKeyForApp(state.activeAppId);
-    const open = Boolean(state.attachedChats[key]?.paneOpen || state.askDraftTargetKey === key);
-    if (open) state.closeAskPaneForTarget(key);
-    else state.openAskPaneForTarget(key);
+    state.openAskSplitForTarget({ kind: "app", appId: state.activeAppId });
     return true;
   }
   if (state.section === "apps" && state.appsMode === "apps" && state.viewDetail?.section === "apps" && state.viewDetail.entityId.startsWith("app_")) {
-    const key = attachedKeyForStudio(state.viewDetail.entityId);
-    const open = Boolean(state.attachedChats[key]?.paneOpen || state.askDraftTargetKey === key);
-    if (open) state.closeAskPaneForTarget(key);
-    else state.openAskPaneForTarget(key);
+    state.openAskSplitForTarget({ kind: "studio", studioAppId: state.viewDetail.entityId, ...(state.viewDetail.title ? { title: state.viewDetail.title } : {}) });
     return true;
   }
   return false;
@@ -490,6 +506,26 @@ export function handleBrowserShortcut(key: string, state: HelmState, shift = fal
     return true;
   }
   if (key === "w" && !shift) {
+    const activeSplit = activeSplitGroupOf(state);
+    if (activeSplit) {
+      const focusedSide = activeSplit.activeSide;
+      const focusedPane = activeSplit[focusedSide];
+      if (focusedPane.kind === "app") {
+        const appTabs = state.browserTabs.filter((item) => item.appId === focusedPane.appId);
+        if (appTabs.length > 1 && tab) {
+          void state.closeBrowserTab(tab.tabId).catch(fail);
+          return true;
+        }
+        state.closeSplitPane(activeSplit.id, otherSplitSide(focusedSide));
+        return true;
+      }
+      if (focusedPane.kind === "studio") {
+        state.closeSplitPane(activeSplit.id, otherSplitSide(focusedSide));
+        return true;
+      }
+      state.closeSplitPane(activeSplit.id, focusedSide);
+      return true;
+    }
     if (state.section === "agents") {
       if (state.chatDraft) {
         state.closeChatDraft();
@@ -622,6 +658,19 @@ export function AppShell() {
     count: dockBadgeCount(state),
     nativeVisible: mainNativeVisible(state),
     poppedOutSection: poppedOutSectionOf(state),
+    activeBrowserTabId: state.activeBrowserTabId,
+    activeAppId: state.activeAppId,
+    activeAppTabs: state.activeAppTabs,
+    threadId: state.threadId,
+    chatDraft: state.chatDraft,
+    appsMode: state.appsMode,
+    viewDetail: state.viewDetail,
+    browserTabs: state.browserTabs,
+    threads: state.threads,
+    webApps: state.webApps,
+    splitGroups: state.splitGroups,
+    popoutTarget: state.popoutTarget,
+    poppedOutTargets: state.poppedOutTargets,
   })));
 
   const {
@@ -629,6 +678,30 @@ export function AppShell() {
     navShortcuts, allPlacesOpen, sidebarDrawerOpen, floatingOverlayCount, sidebarAutoHiddenForAsk, setSidebarAutoHiddenForAsk,
     setSidebarDrawerOpen, closeAllPlaces, count, nativeVisible, poppedOutSection,
   } = shell;
+
+  const activeSplit = useMemo(() => activeSplitGroupOf({
+    section: shell.section,
+    activeBrowserTabId: shell.activeBrowserTabId,
+    activeAppId: shell.activeAppId,
+    activeAppTabs: shell.activeAppTabs,
+    threadId: shell.threadId,
+    chatDraft: shell.chatDraft,
+    appsMode: shell.appsMode,
+    viewDetail: shell.viewDetail,
+    browserTabs: shell.browserTabs,
+    threads: shell.threads,
+    webApps: shell.webApps,
+    splitGroups: shell.splitGroups,
+    popoutTarget: shell.popoutTarget,
+    poppedOutTargets: shell.poppedOutTargets,
+  }), [
+    shell.section, shell.activeBrowserTabId, shell.activeAppId, shell.activeAppTabs,
+    shell.threadId, shell.chatDraft, shell.appsMode, shell.viewDetail,
+    shell.browserTabs, shell.threads, shell.webApps, shell.splitGroups, shell.popoutTarget, shell.poppedOutTargets,
+  ]);
+  const showMainSplitStage = Boolean(
+    !poppedOutSection && activeSplit && activeSplit.left.kind !== "studio" && activeSplit.right.kind !== "studio",
+  );
 
   const sidebarCollapsed = useSidebarPrefs((s) => s.collapsed);
   const sidebarVisible = !sidebarCollapsed && !sidebarAutoHiddenForAsk;
@@ -649,37 +722,43 @@ export function AppShell() {
     return () => { alive = false; unsub?.(); };
   }, []);
 
-  // Freeze-frame backdrop over native Electron `WebContentsView` whenever `All places`, `Tabs & chats` drawer,
-  // or any floating context menu/popover (`floatingOverlayCount > 0`) opens so DOM menus float cleanly above
-  // live web pages without black flashes or native z-index occlusion.
+  // Freeze-frame backdrop over every visible native Electron `WebContentsView` (single or dual split panes)
+  // whenever `All places`, `Tabs & chats` drawer, or any floating context menu/popover (`floatingOverlayCount > 0`)
+  // opens so DOM menus float cleanly above live web pages without black flashes or native z-index occlusion.
   const floatingDrawerOpen = allPlacesOpen || sidebarDrawerOpen || floatingOverlayCount > 0;
   useEffect(() => {
     const st = useHelmStore.getState();
     if (!floatingDrawerOpen) {
       captureSeqRef.current += 1;
       st.setSidebarOverlayCovering(false);
-      st.setSidebarOverlaySnapshot(null);
+      st.setSidebarOverlaySnapshots({});
       return;
     }
     if (!mainNativeVisible(st)) return;
-    const tab = navTab(st);
+    const tabIds = visibleNativeTabIdsOf(st);
     const capture = st.nativeBrowser?.captureSnapshot;
-    if (!tab || !capture) {
+    if (!tabIds.length || !capture) {
       st.setSidebarOverlayCovering(true);
       return;
     }
     const seq = ++captureSeqRef.current;
     let cancelled = false;
-    void Promise.race([
-      capture(tab.tabId),
-      new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 150)),
-    ]).then((url) => {
+    void Promise.all(tabIds.map(async (tabId) => {
+      const url = await Promise.race([
+        capture(tabId),
+        new Promise<null>((resolve) => window.setTimeout(() => resolve(null), 150)),
+      ]).catch(() => null);
+      return [tabId, url] as const;
+    })).then((pairs) => {
       if (cancelled || seq !== captureSeqRef.current) return;
       const latest = useHelmStore.getState();
       if (!latest.allPlacesOpen && !latest.sidebarDrawerOpen && latest.floatingOverlayCount === 0) return;
-      if (url && navTab(latest)?.tabId === tab.tabId) {
-        latest.setSidebarOverlaySnapshot({ tabId: tab.tabId, url });
+      const liveSet = new Set(visibleNativeTabIdsOf(latest));
+      const nextSnaps: Record<number, string> = {};
+      for (const [tabId, url] of pairs) {
+        if (url && liveSet.has(tabId)) nextSnaps[tabId] = url;
       }
+      if (Object.keys(nextSnaps).length > 0) latest.setSidebarOverlaySnapshots(nextSnaps);
       if (mainNativeVisible(latest)) latest.setSidebarOverlayCovering(true);
     }).catch(() => {
       if (!cancelled && seq === captureSeqRef.current) {
@@ -693,7 +772,7 @@ export function AppShell() {
   useEffect(() => () => {
     const st = useHelmStore.getState();
     st.setSidebarOverlayCovering(false);
-    st.setSidebarOverlaySnapshot(null);
+    st.setSidebarOverlaySnapshots({});
   }, []);
 
   useEffect(() => { void start(); return stop; }, [start, stop]);
@@ -790,6 +869,12 @@ export function AppShell() {
         return;
       }
 
+      // Switch left/right pane focus in an active Split Tab (`⌥⌘←/→`).
+      if (handleSplitFocusShortcut(event, st)) {
+        event.preventDefault();
+        return;
+      }
+
       // Next waiting item (`⇧⌘U`).
       if (isNextWaitingShortcut(event, macKeys) && !modalOpen() && st.overlayModalCount === 0) {
         if (handleJumpToNextWaiting(st)) {
@@ -854,7 +939,7 @@ export function AppShell() {
       }
       if (key === "j" && !event.shiftKey && !getDesktopBridge()?.pointAsk) {
         event.preventDefault();
-        if (!toggleActiveAttachedAskPane(st)) st.navigate("agents");
+        if (!toggleActiveAskSplit(st)) st.navigate("agents");
         return;
       }
       if (key === ",") {
@@ -1023,6 +1108,7 @@ export function AppShell() {
       <main ref={mainRef} className="relative flex min-h-0 min-w-0 flex-1 flex-col" key={session}>
         <Suspense fallback={<div className="grid flex-1 place-items-center"><Spinner /></div>}>
           {poppedOutSection ? <PoppedOutPlaceholder target={{ kind: "section", section: poppedOutSection, key: `section:${poppedOutSection}` }} />
+            : showMainSplitStage && activeSplit ? <SplitStage group={activeSplit} />
             : section === "board" ? <BoardView addFocus={focus} /> : section === "browser" || section === "app" ? <BrowserView />
             : section === "agents" ? <AgentsView />
             : section === "apps" ? <AppsView />

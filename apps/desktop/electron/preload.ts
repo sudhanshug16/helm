@@ -116,6 +116,7 @@ const bridge: HelmDesktopBridge = {
     onOverlayAction: (listener) => subscribe(EVENTS.browserOverlayAction, listener),
     showTabContextMenu: (input) => ipcRenderer.send(IPC.browserTabContextMenu, input),
     onTabContextAction: (listener) => subscribe(EVENTS.browserTabContextAction, listener),
+    onTabFocused: (listener) => subscribe(EVENTS.browserTabFocused, listener),
     extractSlackSession: () => invoke(IPC.browserSlackSession),
     onSlackSession: (listener) => subscribe(EVENTS.slackSessionDetected, listener),
   },

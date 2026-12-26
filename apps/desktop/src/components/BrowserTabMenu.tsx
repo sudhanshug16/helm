@@ -62,7 +62,8 @@ export function runBrowserTabMenuAction(kind: TabMenuAction, target: PodBrowserT
   const state = useHelmStore.getState();
   const fail = (err: unknown) => state.notify(errorText(err));
   const native = state.nativeBrowser;
-  if (kind === "reload") void state.navigateBrowserTab({ tabId: target.tabId, action: "reload" }).catch(fail);
+  if (kind === "split") state.openInSplitView({ kind: "tab", tabId: target.tabId });
+  else if (kind === "reload") void state.navigateBrowserTab({ tabId: target.tabId, action: "reload" }).catch(fail);
   else if (kind === "duplicate") void state.duplicateBrowserTab(target.tabId).catch(fail);
   else if (kind === "pin") void state.updateBrowserTab({ tabId: target.tabId, pinned: !target.pinned }).catch(fail);
   else if (kind === "mute") void state.toggleTabMute(target.tabId).catch(fail);
@@ -86,6 +87,7 @@ export function browserTabMenuEntries(target: PodBrowserTab): TabMenuEntry[] {
     hasOthers: ordered.some((item) => item.tabId !== target.tabId && !item.pinned),
     hasRight: ordered.slice(index + 1).some((item) => !item.pinned),
     canReopen: !!state.nativeBrowser?.reopenClosedTab,
+    canSplit: !state.popoutTarget,
   });
 }
 

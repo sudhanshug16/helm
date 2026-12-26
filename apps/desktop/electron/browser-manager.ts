@@ -148,8 +148,10 @@ type Rect = { x: number; y: number; width: number; height: number };
 interface WindowHost {
   key: "main" | PopoutKey;
   window: BrowserWindow;
-  /** The tab view this host's shell is showing (set by its `setBounds`). */
+  /** The primary / active tab view this host's shell is showing (set by `setBounds` or clicking a split pane). */
   visibleId?: number;
+  /** All currently visible pane rects in this window (`"main"` for single-pane, `"left"`/`"right"` for Split Tabs). */
+  visiblePanes?: Map<string, { tabId: number; rect: Rect }>;
   focus: FocusController;
   overlays: ChromeOverlays;
   /** Last stage rect this host's shell gave a visible tab; its new background tabs start at this size. */
@@ -302,6 +304,20 @@ export class BrowserManager {
   private customNavShortcuts = new Set<string>();
   private nextId = 1;
   private visibleId?: number;
+  private mainVisiblePanes?: Map<string, { tabId: number; rect: Rect }>;
+
+  /** Lazily obtain `host`'s visible-pane map (safe even for lightweight `Object.create` test harnesses). */
+  private panesOf(host: WindowHost): Map<string, { tabId: number; rect: Rect }> {
+    if (!host.visiblePanes) {
+      if (host === this.mainHost) {
+        this.mainVisiblePanes ??= new Map();
+        host.visiblePanes = this.mainVisiblePanes;
+      } else {
+        host.visiblePanes = new Map();
+      }
+    }
+    return host.visiblePanes;
+  }
   /** One thumb-button press reaches us as a page `mouseup` AND a window `app-command`: act once. */
   private readonly navDedupe = new NavCommandDeduper();
   /** Last stage rect the renderer gave a visible tab; new background tabs start at this size. */
@@ -400,6 +416,8 @@ export class BrowserManager {
       get window() { return self.win; },
       get visibleId() { return self.visibleId; },
       set visibleId(next) { self.visibleId = next; },
+      get visiblePanes() { self.mainVisiblePanes ??= new Map(); return self.mainVisiblePanes; },
+      set visiblePanes(next) { self.mainVisiblePanes = next; },
       get focus() { return self.focus; },
       get overlays() { return self.overlays; },
       get lastStageBounds() { return self.lastStageBounds; },
@@ -785,9 +803,14 @@ export class BrowserManager {
     const host = this.createPopoutHost(target);
     this.popouts.set(target.key, host);
     const moved = this.tabsForTarget(target);
-    if (this.visibleId !== undefined && moved.some((tab) => tab.info.tabId === this.visibleId)) {
-      this.visibleId = undefined;
-      this.focus.releaseToShell();
+    const movedIds = new Set(moved.map((tab) => tab.info.tabId));
+    const mainPanes = this.panesOf(this.mainHost);
+    for (const [paneKey, entry] of mainPanes) {
+      if (movedIds.has(entry.tabId)) mainPanes.delete(paneKey);
+    }
+    if (this.visibleId !== undefined && movedIds.has(this.visibleId)) {
+      this.visibleId = [...mainPanes.values()][0]?.tabId;
+      if (this.visibleId === undefined) this.focus.releaseToShell();
     }
     for (const tab of moved) this.moveTabView(tab, this.mainHost, host);
     host.overlays.raise();
@@ -905,6 +928,7 @@ export class BrowserManager {
       target,
       bare,
       window: popWin,
+      visiblePanes: new Map(),
       focus,
       overlays,
       focusShellContents: () => {
@@ -946,6 +970,7 @@ export class BrowserManager {
     }
     if (dock && tabs.length) this.overlays.raise();
     host.visibleId = undefined;
+    host.visiblePanes?.clear();
     host.dispose();
     if (this.disposed) return;
     diag.info("browser", "pop-out closed", { key: host.target.kind === "app" ? "app" : host.key, tabs: tabs.length });
@@ -979,7 +1004,12 @@ export class BrowserManager {
       if (item.view.getVisible() !== visible) item.view.setVisible(visible);
     }
     host.visibleId = tab?.info.tabId;
-    if (tab) tab.lastActiveAt = this.now();
+    const panes = this.panesOf(host);
+    panes.clear();
+    if (tab) {
+      panes.set("main", { tabId: tab.info.tabId, rect: { x: 0, y: 0, width: Math.max(1, width), height: Math.max(1, height) } });
+      tab.lastActiveAt = this.now();
+    }
     if (focusPage && tab?.view && !tab.view.webContents.isDestroyed()) tab.view.webContents.focus();
   }
 
@@ -1179,10 +1209,22 @@ export class BrowserManager {
     return this.materializeTab(tab, true);
   }
 
+  /** Whether a tab is visible in any pane of `host` (single-pane or Split Tab). */
+  private isTabVisibleInHost(host: WindowHost, tabId: number): boolean {
+    if (host.visibleId === tabId) return true;
+    const panes = host.visiblePanes;
+    if (panes) {
+      for (const pane of panes.values()) {
+        if (pane.tabId === tabId) return true;
+      }
+    }
+    return false;
+  }
+
   /** Whether a tab is currently visible on screen in its host window (main or pop-out). */
   private isTabVisible(tab: Tab): boolean {
     const host = this.hostForTab(tab);
-    return host.visibleId === tab.info.tabId && !host.window.isDestroyed();
+    return !host.window.isDestroyed() && this.isTabVisibleInHost(host, tab.info.tabId);
   }
 
   /** Whether a Web App's main tab is configured to stay live in the background (notifications / tray badge). */
@@ -1287,7 +1329,8 @@ export class BrowserManager {
     tab.abortAction?.(new Error("Tab was closed"));
     const host = this.hostForTab(tab);
     // Read before the view goes away: removing the focused view leaves the window without a first responder.
-    const wasVisible = host.visibleId === tabId;
+    const wasVisible = this.isTabVisibleInHost(host, tabId);
+    const wasActive = host.visibleId === tabId;
     const hostFocused = !this.disposed && !host.window.isDestroyed() && host.window.isFocused();
     if (tab.view) {
       try { if (!host.window.isDestroyed()) host.window.contentView.removeChildView(tab.view); } catch { /* ignore */ }
@@ -1297,7 +1340,13 @@ export class BrowserManager {
       try { if (contents.debugger.isAttached()) contents.debugger.detach(); } catch { /* already gone */ }
       if (!contents.isDestroyed()) contents.close();
     }
-    if (wasVisible) host.visibleId = undefined;
+    const panes = this.panesOf(host);
+    for (const [paneKey, entry] of panes) {
+      if (entry.tabId === tabId) panes.delete(paneKey);
+    }
+    if (wasActive) {
+      host.visibleId = [...panes.values()][0]?.tabId;
+    }
     if (tab.info.active) {
       const next = tab.info.appId
         ? [...this.tabs.values()].filter((item) => item.info.appId === tab.info.appId).at(-1)
@@ -1685,31 +1734,80 @@ export class BrowserManager {
   }
 
   /**
-   * Position the visible tab inside the calling shell's stage, or hide that window's tab views. Each shell
-   * window (main or pop-out, by `sender`) only lays out the tabs it hosts.
+   * Position one visible tab pane inside the calling shell's stage, or hide that pane / window's tab views.
+   * Each shell window (main or pop-out, by `sender`) only lays out the tabs it hosts.
+   * Single-pane callers omit `paneId` (default `"main"`); Split Tabs pass `"left"` / `"right"` so two native
+   * `WebContentsView`s remain visible side-by-side in the same host window.
    */
   setBounds(bounds: DesktopTabBounds, sender?: WebContents): void {
     const host = this.hostForSender(sender);
     const owned = (tab: Tab) => this.hostForTab(tab) === host;
+    const paneId = bounds.paneId || "main";
     const target = bounds.tabId !== undefined ? this.tabs.get(bounds.tabId) : undefined;
     const show = bounds.visible && !!target && owned(target) && bounds.width > 0 && bounds.height > 0;
-    if (show && target && !target.view) {
-      this.wakeTab(target);
+    const rect: Rect | undefined = show ? {
+      x: Math.round(bounds.x), y: Math.round(bounds.y), width: Math.max(1, Math.round(bounds.width)), height: Math.max(1, Math.round(bounds.height)),
+    } : undefined;
+
+    const panes = this.panesOf(host);
+    if (paneId === "main") {
+      panes.clear();
+      if (show && target && rect) panes.set("main", { tabId: target.info.tabId, rect });
+    } else {
+      panes.delete("main");
+      if (show && target && rect) {
+        for (const [k, entry] of panes) {
+          if (k !== paneId && entry.tabId === target.info.tabId) panes.delete(k);
+        }
+        panes.set(paneId, { tabId: target.info.tabId, rect });
+      } else {
+        const currentPane = panes.get(paneId);
+        if (currentPane && (bounds.tabId === undefined || currentPane.tabId === bounds.tabId)) {
+          panes.delete(paneId);
+        }
+      }
     }
+
+    // Prune any stale pane pointing at a tab no longer owned by this host.
+    const visibleByTabId = new Map<number, Rect>();
+    for (const [k, entry] of panes) {
+      const t = this.tabs.get(entry.tabId);
+      if (!t || !owned(t)) {
+        panes.delete(k);
+        continue;
+      }
+      if (!t.view) this.wakeTab(t);
+      visibleByTabId.set(entry.tabId, entry.rect);
+    }
+
     for (const [tabId, tab] of this.tabs) {
       if (!owned(tab) || !tab.view) continue;
-      const visible = show && tabId === bounds.tabId;
-      if (visible) {
-        const rect = {
-          x: Math.round(bounds.x), y: Math.round(bounds.y), width: Math.max(1, Math.round(bounds.width)), height: Math.max(1, Math.round(bounds.height)),
-        };
-        tab.view.setBounds(rect);
-        host.lastStageBounds = rect;
+      const paneRect = visibleByTabId.get(tabId);
+      const visible = !!paneRect;
+      if (paneRect) {
+        tab.view.setBounds(paneRect);
+        host.lastStageBounds = paneRect;
         tab.lastActiveAt = this.now();
       }
       if (tab.view.getVisible() !== visible) tab.view.setVisible(visible);
     }
-    const next = show ? bounds.tabId : undefined;
+
+    let next: number | undefined;
+    if (visibleByTabId.size === 0) {
+      next = undefined;
+    } else if (show && bounds.tabId !== undefined && (
+      paneId === "main"
+      || bounds.active === true
+      || host.visibleId === undefined
+      || !visibleByTabId.has(host.visibleId)
+    )) {
+      next = bounds.tabId;
+    } else if (host.visibleId !== undefined && visibleByTabId.has(host.visibleId)) {
+      next = host.visibleId;
+    } else {
+      next = visibleByTabId.keys().next().value;
+    }
+
     const win = host.window;
     if (next !== host.visibleId) {
       const prev = host.visibleId !== undefined ? this.tabs.get(host.visibleId) : undefined;
@@ -1733,11 +1831,13 @@ export class BrowserManager {
         const linkFocus = this.linkTabFocus;
         const openedFromLink = !!linkFocus && linkFocus.tabId === next && Date.now() <= linkFocus.until;
         if (openedFromLink || (linkFocus && Date.now() > linkFocus.until)) this.linkTabFocus = undefined;
-        if (shown?.info.appId || openedFromLink) {
+        // In split mode, only auto-claim keyboard focus for the pane explicitly marked active (or a single-pane Web App).
+        const allowAutoFocus = paneId === "main" || bounds.active !== false;
+        if (allowAutoFocus && (shown?.info.appId || openedFromLink)) {
           // Web Apps take keyboard focus when shown (no address bar to type into), and so does a
           // page the user just opened from a link (blank ⌘T tabs keep the address bar focused).
           host.focus.focusTab();
-        } else if (!shown?.view || shown.view.webContents.isDestroyed() || !shown.view.webContents.isFocused()) {
+        } else if (allowAutoFocus && (!shown?.view || shown.view.webContents.isDestroyed() || !shown.view.webContents.isFocused())) {
           // Browser tabs keep the shell's focus (address bar on a fresh tab) until the page is clicked.
           handToShell();
         }
@@ -1752,11 +1852,12 @@ export class BrowserManager {
     this.syncTabFocus();
   }
 
-  /** Hand keyboard focus to the calling shell's on-screen tab. Pure focus move: no activation, routing or renderer echo. */
+  /** Hand keyboard focus to one of the calling shell's on-screen tabs. Pure focus move: no activation, routing or renderer echo. */
   focusTab(tabId: number, sender?: WebContents): void {
     if (this.disposed) return;
     const host = this.hostForSender(sender);
-    if (tabId !== host.visibleId) return;
+    if (!this.isTabVisibleInHost(host, tabId)) return;
+    host.visibleId = tabId;
     host.focus.focusTab();
   }
 
@@ -1839,7 +1940,8 @@ export class BrowserManager {
   /** Native tab right-click menu in the calling shell's window: zero layout shift and drawn above every `WebContentsView`. */
   showTabContextMenu(input: { tabId: number; x?: number; y?: number }, sender?: WebContents): void {
     const tab = this.tabs.get(input.tabId);
-    const win = this.hostForSender(sender).window;
+    const host = this.hostForSender(sender);
+    const win = host.window;
     if (!tab || this.disposed || win.isDestroyed()) return;
     const group = [...this.tabs.values()].filter((item) => item.info.appId === tab.info.appId);
     const at = Number.isFinite(input.x) && Number.isFinite(input.y) ? { x: Math.round(input.x!), y: Math.round(input.y!) } : {};
@@ -1883,6 +1985,7 @@ export class BrowserManager {
       hasRight: group.slice(index + 1).some((item) => !item.info.pinned),
       canReopen: this.closedTabs.length > 0,
       canSleep: !!tab.view && !this.isTabVisible(tab) && !tab.info.agentActive,
+      canSplit: host === this.mainHost,
     });
     const send = (action: TabMenuAction) => {
       if (!this.disposed && !win.isDestroyed()) {
@@ -2520,7 +2623,7 @@ export class BrowserManager {
   /** Send to the shell window showing `tab` (nothing when the tab is hidden in its window). */
   private sendToVisibleHost(tab: Tab, channel: string, payload: unknown): void {
     const host = this.hostForTab(tab);
-    if (!this.disposed && !host.window.isDestroyed() && host.visibleId === tab.info.tabId) host.window.webContents.send(channel, payload);
+    if (!this.disposed && !host.window.isDestroyed() && this.isTabVisibleInHost(host, tab.info.tabId)) host.window.webContents.send(channel, payload);
   }
 
   /* --------------------------- tab page focus state -------------------------- */
@@ -2536,7 +2639,7 @@ export class BrowserManager {
     return {
       hostFocused: win.isFocused(),
       hostShown: win.isVisible() && !win.isMinimized(),
-      tabShown: host.visibleId === tab.info.tabId && tab.view!.getVisible(),
+      tabShown: this.isTabVisibleInHost(host, tab.info.tabId) && tab.view!.getVisible(),
       tabHasFocus: contents.isFocused(),
     };
   }
@@ -2582,12 +2685,17 @@ export class BrowserManager {
    */
   private onTabFocus(tab: Tab): void {
     if (this.disposed) return;
-    this.syncTabFocus(tab);
     const host = this.hostForTab(tab);
-    if (host.visibleId === tab.info.tabId) {
+    if (this.isTabVisibleInHost(host, tab.info.tabId)) {
+      if (host.visibleId !== tab.info.tabId) host.visibleId = tab.info.tabId;
+      if (host.window && !host.window.isDestroyed() && host.window.webContents?.send) {
+        host.window.webContents.send(EVENTS.browserTabFocused, { tabId: tab.info.tabId });
+      }
+      this.syncTabFocus();
       host.focus.tabFocused(true);
       return;
     }
+    this.syncTabFocus(tab);
     host.focus.focusStolen();
   }
 
@@ -2765,7 +2873,7 @@ export class BrowserManager {
     // If a Web App doesn't report unread counts via Badging API or title, bump its tray badge on background notifications.
     if (tab.info.appId && !this.apiBadgeApps.has(tab.info.appId)) {
       const host = this.hostForTab(tab);
-      const isVisible = host.visibleId === tab.info.tabId && !host.window.isDestroyed() && host.window.isFocused();
+      const isVisible = this.isTabVisibleInHost(host, tab.info.tabId) && !host.window.isDestroyed() && host.window.isFocused();
       if (!isVisible) {
         const cur = this.appBadges.get(tab.info.appId);
         if (!cur || (cur.count === 0 && !cur.hasDot)) {
@@ -2891,14 +2999,14 @@ export class BrowserManager {
     // Presses only from the tab on screen in the main window (a pop-out's keys don't drive the main sidebar's
     // ⌘1–9 keycaps); releases from anywhere, since a release can only clear the held state.
     if (isNavModifierInput(input)) {
-      const docked = host === this.mainHost && host.visibleId === tab.info.tabId;
+      const docked = host === this.mainHost && this.isTabVisibleInHost(host, tab.info.tabId);
       const shortcut = this.forwardNavModifier(input, docked);
       if (shortcut) toShell(shortcut);
       return;
     }
     // Mirror bare Control (macOS) / Alt (elsewhere) press & release so sidebar `⌃1–9` badges appear even with a web page focused.
     if (isSidebarModifierInput(input)) {
-      const docked = host === this.mainHost && host.visibleId === tab.info.tabId;
+      const docked = host === this.mainHost && this.isTabVisibleInHost(host, tab.info.tabId);
       const mac = process.platform === "darwin";
       if (input.type === "keyUp") {
         toShell({ key: sidebarModifierKeyName(), metaKey: input.meta, ctrlKey: false, altKey: false, shiftKey: input.shift, kind: "keyup" });
@@ -2967,8 +3075,10 @@ export class BrowserManager {
       toShell({ key: input.key, metaKey: false, ctrlKey: input.control, altKey: input.alt, shiftKey: false });
       return;
     }
-    // Step up/down through sidebar Tabs & Chats: ⌥⌘↑/↓ (Alt+Ctrl+↑/↓ elsewhere) or ⇧⌘[/] (Ctrl+Shift+[/] elsewhere).
-    if (mod && input.alt && !input.shift && (input.key === "ArrowUp" || input.key === "ArrowDown")) {
+    // Step up/down through sidebar Tabs & Chats (⌥⌘↑/↓) or switch Split Tab pane focus (⌥⌘←/→).
+    if (mod && input.alt && !input.shift && (
+      input.key === "ArrowUp" || input.key === "ArrowDown" || input.key === "ArrowLeft" || input.key === "ArrowRight"
+    )) {
       event.preventDefault();
       toShell({ key: input.key, metaKey: input.meta, ctrlKey: input.control, altKey: true, shiftKey: false });
       return;
@@ -3018,7 +3128,7 @@ export class BrowserManager {
     const url = copyableTabUrl((contents && !contents.isDestroyed() && contents.getURL()) || tab.info.url);
     const host = this.hostForTab(tab);
     // A hidden tab never overwrites the clipboard (it should not hold focus anyway).
-    if (!url || host.visibleId !== tab.info.tabId) return;
+    if (!url || !this.isTabVisibleInHost(host, tab.info.tabId)) return;
     clipboard.writeText(url);
     if (!this.disposed && !host.window.isDestroyed()) host.window.webContents.send(EVENTS.browserUrlCopied, { url });
   }
@@ -3167,10 +3277,18 @@ export class BrowserManager {
       });
     };
     if (this.disposed) return out;
+    const seen = new Set<number>();
+    const addOnce = (window: BrowserWindow, tabId: number, poppedOut: boolean) => {
+      if (seen.has(tabId)) return;
+      seen.add(tabId);
+      add(window, tabId, poppedOut);
+    };
     for (const popped of this.popouts.values()) {
-      if (popped.visibleId !== undefined) add(popped.window, popped.visibleId, true);
+      for (const pane of popped.visiblePanes?.values() ?? []) addOnce(popped.window, pane.tabId, true);
+      if (popped.visibleId !== undefined) addOnce(popped.window, popped.visibleId, true);
     }
-    if (this.visibleId !== undefined) add(this.win, this.visibleId, false);
+    for (const pane of this.mainVisiblePanes?.values() ?? []) addOnce(this.win, pane.tabId, false);
+    if (this.visibleId !== undefined) addOnce(this.win, this.visibleId, false);
     return out;
   }
 

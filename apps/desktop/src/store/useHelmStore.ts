@@ -61,9 +61,16 @@ import {
   setAttachedPaneOpenRecord, writeAttachedChats, type AttachedChatsMap, type AttachedTargetKey, type AttachThreadInput,
 } from "../lib/attached-chats";
 import {
-  insertWorkKeyNearTop, readSidebarWorkOrder, removeWorkKey, reorderSidebarWorkKeys, resolveSidebarWorkItems,
+  insertWorkKeyNearTop, readSidebarWorkOrder, removeWorkKey, reorderSidebarWorkKeys, replaceWorkKey, resolveSidebarWorkItems,
   sidebarWorkItemKey, writeSidebarWorkOrder, type SidebarWorkFilter, type SidebarWorkItemKey,
 } from "../lib/work-sidebar";
+import {
+  activeSplitGroupOf, activeSplitTargetOf, ASK_SPLIT_RATIO, createOrUpdateSplit, findSplitById, findSplitForKey,
+  isSidebarSplitGroup, MAIN_CHAT_DRAFT_ID, makeSplitDraftId, nativeTabIdForPane, otherSplitSide, placeAnchorSide,
+  promoteDraftInSplits, readSplitGroups, removePaneFromSplits, separateSplit, setSplitActiveSide, setSplitRatio,
+  splitPaneKey, splitSideOfKey, swapSplitSides, writeSplitGroups,
+  type SplitGroup, type SplitPaneTarget, type SplitSide,
+} from "../lib/split-tabs";
 
 /** The pop-out this shell window was opened for (`?popout=<key>`); undefined in the main window, a browser and tests. */
 const initialPopoutTarget = (): PopoutTarget | undefined =>
@@ -574,7 +581,19 @@ interface HelmStore extends Snapshot {
   askDraftTargetKey?: AttachedTargetKey;
   openAskPaneForTarget(targetKey: AttachedTargetKey): void;
   closeAskPaneForTarget(targetKey: AttachedTargetKey): void;
-  /** Chats attached to open Browser tabs, Web Apps, or Studio Apps (rendered in the right-hand Ask Helm side pane). */
+  /** Active Split Tabs (persisted in localStorage). Supports tab|chat, chat|chat, tab|tab, app|chat/tab, studio|chat/tab. */
+  splitGroups: SplitGroup[];
+  splitWith(left: SplitPaneTarget, right: SplitPaneTarget, opts?: { ratio?: number; activeSide?: SplitSide; activate?: boolean }): SplitGroup | undefined;
+  openInSplitView(target: SplitPaneTarget): SplitGroup | undefined;
+  openAskSplitForTarget(anchor: SplitPaneTarget): SplitGroup | undefined;
+  activateSplitGroup(groupId: string, side?: SplitSide): void;
+  focusSplitSide(groupId: string, side: SplitSide): void;
+  separateSplitGroup(groupId: string): void;
+  swapSplitGroup(groupId: string): void;
+  setSplitGroupRatio(groupId: string, ratio: number): void;
+  promoteSplitDraft(draftId: string, threadId: ThreadId): void;
+  closeSplitPane(groupId: string, side: SplitSide): void;
+  /** Chats attached to open Browser tabs, Web Apps, or Studio Apps (legacy storage; migrated cleanly alongside Split Tabs). */
   attachedChats: AttachedChatsMap;
   attachThreadToTarget(input: AttachThreadInput): void;
   detachAttachedThread(threadId: ThreadId, opts?: { openStandalone?: boolean }): void;
@@ -592,8 +611,11 @@ interface HelmStore extends Snapshot {
   sidebarOverlayCovering: boolean;
   /** Pre-captured freeze-frame of the visible native tab so the sidebar overlay floats above it with zero reflow. */
   sidebarOverlaySnapshot: { tabId: number; url: string } | null;
+  /** Multi-pane freeze-frame snapshots (`tabId -> data URL`) so BOTH halves of a split Browser/WebApp view freeze cleanly. */
+  sidebarOverlaySnapshots: Record<number, string>;
   setSidebarOverlayCovering(covering: boolean): void;
   setSidebarOverlaySnapshot(snapshot: { tabId: number; url: string } | null): void;
+  setSidebarOverlaySnapshots(snapshots: Record<number, string>): void;
   /** Enter sidebar keyboard focus (and peek-expand the sidebar when collapsed), stepping ⌘1–9 up to global Workspace items. */
   openSidebarFocus(): void;
   /** Exit sidebar keyboard focus & peek, optionally restoring tab scope and refocusing an on-screen native tab. */
@@ -1385,6 +1407,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       runs: state.runs,
       secretRequests: state.secretRequests,
       attachedChats: state.attachedChats,
+      splitGroups: state.splitGroups,
       sidebarWorkOrder: state.sidebarWorkOrder,
       pinnedProjectIds,
     }).items.map(sidebarWorkItemKey).filter((k) => k !== "draft");
@@ -1426,6 +1449,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
         runs: state.runs,
         secretRequests: state.secretRequests,
         attachedChats: state.attachedChats,
+        splitGroups: state.splitGroups,
         sidebarWorkOrder: state.sidebarWorkOrder,
         pinnedProjectIds,
       }, { filter: state.sidebarWorkFilter });
@@ -1449,6 +1473,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
         runs: state.runs,
         secretRequests: state.secretRequests,
         attachedChats: state.attachedChats,
+        splitGroups: state.splitGroups,
         sidebarWorkOrder: state.sidebarWorkOrder,
         pinnedProjectIds,
       });
@@ -1558,6 +1583,340 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       if (state.askDraftTargetKey === targetKey) set({ askDraftTargetKey: undefined });
     },
     attachedChats: readAttachedChats(),
+    splitGroups: readSplitGroups(),
+    splitWith: (left, right, opts) => {
+      const state = get();
+      const { groups, group, displaced } = createOrUpdateSplit(state.splitGroups, left, right, opts);
+      if (!group) return undefined;
+      writeSplitGroups(groups);
+
+      const sidebarKeyForPane = (pane: SplitPaneTarget): SidebarWorkItemKey | undefined => {
+        if (pane.kind === "tab") return `tab:${pane.tabId}`;
+        if (pane.kind === "chat") return `chat:${pane.threadId}`;
+        if (pane.kind === "draft" && pane.draftId === MAIN_CHAT_DRAFT_ID) return "draft";
+        return undefined;
+      };
+
+      set((current) => {
+        let openChatTabs = current.openChatTabs;
+        for (const pane of [group.left, group.right, ...displaced]) {
+          if (pane.kind === "chat" && !openChatTabs.includes(pane.threadId)) {
+            openChatTabs = addOpenChatTab(openChatTabs, pane.threadId);
+          }
+        }
+        if (openChatTabs !== current.openChatTabs) writeOpenChatTabs(openChatTabs);
+
+        let sidebarWorkOrder = current.sidebarWorkOrder;
+        if (isSidebarSplitGroup(group)) {
+          const splitKey: SidebarWorkItemKey = `split:${group.id}`;
+          const lk = sidebarKeyForPane(group.left);
+          const rk = sidebarKeyForPane(group.right);
+          // Seed from current resolved order if sidebarWorkOrder hasn't captured these items yet so position stays exact.
+          const slots = resolvePlaceSlots(current.pinnedPlaces, current.webApps, current.projects, current.sidebarOrder);
+          const pinnedProjectIds = new Set(slots.filter((k): k is `project:${string}` => !!k && k.startsWith("project:")).map((k) => k.slice(8)));
+          const baseKeys = resolveSidebarWorkItems({
+            browserTabs: current.browserTabs,
+            webApps: current.webApps,
+            threads: current.threads,
+            openChatTabs,
+            threadId: current.threadId,
+            chatDraft: current.chatDraft,
+            runs: current.runs,
+            secretRequests: current.secretRequests,
+            attachedChats: current.attachedChats,
+            splitGroups: current.splitGroups,
+            sidebarWorkOrder: current.sidebarWorkOrder,
+            pinnedProjectIds,
+          }).items.map(sidebarWorkItemKey);
+          const leftIdx = lk ? baseKeys.indexOf(lk) : -1;
+          const rightIdx = rk ? baseKeys.indexOf(rk) : -1;
+          const anchorKey = leftIdx >= 0 && (rightIdx < 0 || leftIdx <= rightIdx) ? lk : rightIdx >= 0 ? rk : undefined;
+          if (anchorKey) {
+            sidebarWorkOrder = replaceWorkKey(baseKeys, anchorKey, [splitKey]).filter((k) => k !== lk && k !== rk);
+          } else {
+            sidebarWorkOrder = insertWorkKeyNearTop(baseKeys, splitKey);
+          }
+          // Re-insert any displaced sidebar panes right after the split so nothing jumps to the bottom.
+          for (const d of displaced) {
+            const dk = sidebarKeyForPane(d);
+            if (dk && !sidebarWorkOrder.includes(dk)) {
+              sidebarWorkOrder = insertWorkKeyNearTop(sidebarWorkOrder, dk);
+            }
+          }
+          writeSidebarWorkOrder(sidebarWorkOrder);
+        } else {
+          // Place-anchored split: restore any displaced standalone chat into sidebarWorkOrder.
+          for (const d of displaced) {
+            const dk = sidebarKeyForPane(d);
+            if (dk && !sidebarWorkOrder.includes(dk)) {
+              sidebarWorkOrder = computePrependWorkOrder({ ...current, openChatTabs, sidebarWorkOrder }, dk);
+            }
+          }
+        }
+        return { splitGroups: groups, openChatTabs, sidebarWorkOrder };
+      });
+
+      if (opts?.activate !== false) {
+        get().activateSplitGroup(group.id, group.activeSide);
+      }
+      return group;
+    },
+    openInSplitView: (target) => {
+      const state = get();
+      if (state.popoutTarget) return undefined;
+      const current = activeSplitTargetOf(state);
+      if (!current) {
+        state.notify("Open a browser tab, chat, web app, or Studio app first to use split view");
+        return undefined;
+      }
+      if (splitPaneKey(current) === splitPaneKey(target)) return findSplitForKey(state.splitGroups, splitPaneKey(target));
+      return state.splitWith(current, target, { activeSide: "right", activate: true });
+    },
+    openAskSplitForTarget: (anchor) => {
+      const state = get();
+      if (state.popoutTarget) return undefined;
+      const anchorKey = splitPaneKey(anchor);
+      const existing = findSplitForKey(state.splitGroups, anchorKey);
+      if (existing) {
+        const anchorSide = splitSideOfKey(existing, anchorKey);
+        if (anchorSide) {
+          const peerSide = otherSplitSide(anchorSide);
+          const peer = existing[peerSide];
+          if (peer.kind === "draft") {
+            state.closeSplitPane(existing.id, peerSide);
+            return undefined;
+          }
+          if (peer.kind === "chat") {
+            state.activateSplitGroup(existing.id, peerSide);
+            return existing;
+          }
+        }
+      }
+      return state.splitWith(anchor, { kind: "draft", draftId: makeSplitDraftId() }, {
+        ratio: ASK_SPLIT_RATIO,
+        activeSide: "right",
+        activate: true,
+      });
+    },
+    activateSplitGroup: (groupId, side) => {
+      const state = get();
+      const group = findSplitById(state.splitGroups, groupId);
+      if (!group) return;
+      const targetSide = side ?? group.activeSide;
+      const nextGroups = setSplitActiveSide(state.splitGroups, groupId, targetSide);
+      if (nextGroups !== state.splitGroups) {
+        writeSplitGroups(nextGroups);
+        set({ splitGroups: nextGroups });
+      }
+      const anchorSide = placeAnchorSide(group);
+      const paneToNavigate = anchorSide ? group[anchorSide] : group[targetSide];
+      const fallbackPane = group[otherSplitSide(targetSide)];
+
+      const navigatePane = (pane: SplitPaneTarget) => {
+        if (pane.kind === "app") {
+          const latest = get();
+          const appTabs = latest.browserTabs.filter((tab) => tab.appId === pane.appId);
+          const tabId = latest.activeAppTabs[pane.appId] ?? appTabs[0]?.tabId;
+          const nextUnread = { ...latest.appUnread };
+          delete nextUnread[pane.appId];
+          set({
+            section: "app",
+            activeAppId: pane.appId,
+            sidebarFocused: false,
+            sidebarPeekOpen: false,
+            ...settleNavScope("item"),
+            appUnread: nextUnread,
+            ...(tabId !== undefined && { activeAppTabs: { ...latest.activeAppTabs, [pane.appId]: tabId } }),
+          });
+          return;
+        }
+        if (pane.kind === "studio") {
+          const latest = get();
+          if (!(latest.section === "apps" && latest.appsMode === "apps" && latest.viewDetail?.entityId === pane.studioAppId)) {
+            latest.openStudioApp(pane.studioAppId);
+          }
+          return;
+        }
+        if (pane.kind === "tab") {
+          set((cur) => ({
+            section: "browser",
+            activeBrowserTabId: pane.tabId,
+            sidebarFocused: false,
+            sidebarPeekOpen: false,
+            ...settleNavScope("item"),
+            browserTabLastUsed: { ...cur.browserTabLastUsed, [pane.tabId]: Date.now() },
+          }));
+          void get().updateBrowserTab({ tabId: pane.tabId, active: true }).catch(() => {});
+          return;
+        }
+        if (pane.kind === "chat") {
+          set((cur) => {
+            const openChatTabs = cur.openChatTabs.includes(pane.threadId)
+              ? cur.openChatTabs
+              : addOpenChatTab(cur.openChatTabs, pane.threadId);
+            if (openChatTabs !== cur.openChatTabs) writeOpenChatTabs(openChatTabs);
+            return {
+              section: "agents",
+              threadId: pane.threadId,
+              messageId: undefined,
+              chatDraft: false,
+              openChatTabs,
+              sidebarFocused: false,
+              sidebarPeekOpen: false,
+              ...settleNavScope("item"),
+            };
+          });
+          return;
+        }
+        if (pane.kind === "draft") {
+          if (pane.draftId === MAIN_CHAT_DRAFT_ID) {
+            set({ section: "agents", chatDraft: true, messageId: undefined, sidebarFocused: false, sidebarPeekOpen: false, ...settleNavScope("item") });
+          } else {
+            navigatePane(fallbackPane);
+          }
+        }
+      };
+
+      navigatePane(paneToNavigate);
+      // Hand keyboard focus cleanly when the user specifically focused a native tab pane.
+      const focusedPane = group[targetSide];
+      const latest = get();
+      const focusedTabId = nativeTabIdForPane(focusedPane, latest);
+      if (focusedTabId !== undefined) latest.nativeBrowser?.focusTab?.(focusedTabId);
+      else if (focusedPane.kind === "chat" || focusedPane.kind === "draft" || focusedPane.kind === "studio") {
+        latest.nativeBrowser?.focusShell?.();
+      }
+    },
+    focusSplitSide: (groupId, side) => {
+      const state = get();
+      const group = findSplitById(state.splitGroups, groupId);
+      if (!group) return;
+      state.activateSplitGroup(groupId, side);
+    },
+    separateSplitGroup: (groupId) => {
+      const state = get();
+      const { groups, separated } = separateSplit(state.splitGroups, groupId);
+      if (!separated) return;
+      writeSplitGroups(groups);
+      const sidebarKeyForPane = (pane: SplitPaneTarget): SidebarWorkItemKey | undefined => {
+        if (pane.kind === "tab") return `tab:${pane.tabId}`;
+        if (pane.kind === "chat") return `chat:${pane.threadId}`;
+        if (pane.kind === "draft" && pane.draftId === MAIN_CHAT_DRAFT_ID) return "draft";
+        return undefined;
+      };
+      const focusedPane = separated[separated.activeSide];
+      const otherPane = separated[otherSplitSide(separated.activeSide)];
+
+      set((current) => {
+        let openChatTabs = current.openChatTabs;
+        for (const pane of [separated.left, separated.right]) {
+          if (pane.kind === "chat" && !openChatTabs.includes(pane.threadId)) {
+            openChatTabs = addOpenChatTab(openChatTabs, pane.threadId);
+          }
+        }
+        if (openChatTabs !== current.openChatTabs) writeOpenChatTabs(openChatTabs);
+
+        const replacements = [sidebarKeyForPane(separated.left), sidebarKeyForPane(separated.right)]
+          .filter((k): k is SidebarWorkItemKey => !!k);
+        let sidebarWorkOrder = current.sidebarWorkOrder;
+        if (replacements.length) {
+          const splitKey: SidebarWorkItemKey = `split:${groupId}`;
+          if (sidebarWorkOrder.includes(splitKey)) {
+            sidebarWorkOrder = replaceWorkKey(sidebarWorkOrder, splitKey, replacements);
+            writeSidebarWorkOrder(sidebarWorkOrder);
+          } else {
+            for (const r of [...replacements].reverse()) {
+              sidebarWorkOrder = computePrependWorkOrder({ ...current, splitGroups: groups, openChatTabs, sidebarWorkOrder }, r);
+            }
+          }
+        }
+        return { splitGroups: groups, openChatTabs, sidebarWorkOrder };
+      });
+
+      // Keep the focused pane on screen full-width (fall back to the other pane if focused was a split-local draft).
+      const reveal = focusedPane.kind === "draft" && focusedPane.draftId !== MAIN_CHAT_DRAFT_ID ? otherPane : focusedPane;
+      if (reveal.kind === "tab") get().openBrowser(reveal.tabId);
+      else if (reveal.kind === "chat") get().openThread(reveal.threadId, undefined, { forceStandalone: true });
+      else if (reveal.kind === "draft") get().startNewChat();
+      else if (reveal.kind === "app") get().openWebApp(reveal.appId);
+      else if (reveal.kind === "studio") get().openStudioApp(reveal.studioAppId);
+    },
+    swapSplitGroup: (groupId) => set((state) => {
+      const splitGroups = swapSplitSides(state.splitGroups, groupId);
+      writeSplitGroups(splitGroups);
+      return { splitGroups };
+    }),
+    setSplitGroupRatio: (groupId, ratio) => set((state) => {
+      const splitGroups = setSplitRatio(state.splitGroups, groupId, ratio);
+      if (splitGroups === state.splitGroups) return {};
+      writeSplitGroups(splitGroups);
+      return { splitGroups };
+    }),
+    promoteSplitDraft: (draftId, threadId) => set((state) => {
+      const { groups, promotedGroup } = promoteDraftInSplits(state.splitGroups, draftId, threadId);
+      if (!promotedGroup) return {};
+      writeSplitGroups(groups);
+      const openChatTabs = state.openChatTabs.includes(threadId)
+        ? state.openChatTabs
+        : addOpenChatTab(state.openChatTabs, threadId);
+      if (openChatTabs !== state.openChatTabs) writeOpenChatTabs(openChatTabs);
+      return {
+        splitGroups: groups,
+        openChatTabs,
+        ...(draftId === MAIN_CHAT_DRAFT_ID ? { chatDraft: false, threadId } : {}),
+      };
+    }),
+    closeSplitPane: (groupId, side) => {
+      const state = get();
+      const group = findSplitById(state.splitGroups, groupId);
+      if (!group) return;
+      const pane = group[side];
+      const survivor = group[otherSplitSide(side)];
+      if (pane.kind === "tab") {
+        void state.closeBrowserTab(pane.tabId).catch((err) => state.notify(errorText(err)));
+        return;
+      }
+      if (pane.kind === "chat") {
+        state.closeChatTab(pane.threadId);
+        return;
+      }
+      if (pane.kind === "app" || pane.kind === "studio") {
+        // Top-bar Places cannot be closed like tabs; separate the split and focus the surviving pane.
+        state.separateSplitGroup(groupId);
+        if (survivor.kind === "tab") get().openBrowser(survivor.tabId);
+        else if (survivor.kind === "chat") get().openThread(survivor.threadId, undefined, { forceStandalone: true });
+        else if (survivor.kind === "draft") get().startNewChat();
+        return;
+      }
+      // Closing a draft pane dissolves the split cleanly and keeps the survivor right where it was.
+      const wasActive = activeSplitGroupOf(state)?.id === groupId;
+      const { groups } = removePaneFromSplits(state.splitGroups, splitPaneKey(pane));
+      writeSplitGroups(groups);
+      const survivorKey: SidebarWorkItemKey | undefined =
+        survivor.kind === "tab" ? `tab:${survivor.tabId}`
+          : survivor.kind === "chat" ? `chat:${survivor.threadId}`
+            : survivor.kind === "draft" && survivor.draftId === MAIN_CHAT_DRAFT_ID ? "draft"
+              : undefined;
+      set((current) => {
+        let sidebarWorkOrder = current.sidebarWorkOrder;
+        const splitKey: SidebarWorkItemKey = `split:${groupId}`;
+        if (sidebarWorkOrder.includes(splitKey)) {
+          sidebarWorkOrder = survivorKey ? replaceWorkKey(sidebarWorkOrder, splitKey, [survivorKey]) : removeWorkKey(sidebarWorkOrder, splitKey);
+          writeSidebarWorkOrder(sidebarWorkOrder);
+        }
+        return {
+          splitGroups: groups,
+          sidebarWorkOrder,
+          ...(pane.draftId === MAIN_CHAT_DRAFT_ID ? { chatDraft: false } : {}),
+        };
+      });
+      if (wasActive) {
+        if (survivor.kind === "tab") get().openBrowser(survivor.tabId);
+        else if (survivor.kind === "chat") get().openThread(survivor.threadId, undefined, { forceStandalone: true });
+        else if (survivor.kind === "app") get().openWebApp(survivor.appId);
+        else if (survivor.kind === "studio") get().openStudioApp(survivor.studioAppId);
+      }
+    },
     attachThreadToTarget: (input) => set((state) => {
       const attachedChats = attachThreadToTargetRecord(state.attachedChats, input);
       writeAttachedChats(attachedChats);
@@ -1607,13 +1966,25 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     sidebarFocused: false,
     sidebarOverlayCovering: false,
     sidebarOverlaySnapshot: null,
+    sidebarOverlaySnapshots: {},
     setSidebarOverlayCovering: (covering) => {
       if (get().sidebarOverlayCovering !== covering) set({ sidebarOverlayCovering: covering });
     },
     setSidebarOverlaySnapshot: (snapshot) => {
       const prev = get().sidebarOverlaySnapshot;
       if (prev?.tabId === snapshot?.tabId && prev?.url === snapshot?.url) return;
-      set({ sidebarOverlaySnapshot: snapshot });
+      set({
+        sidebarOverlaySnapshot: snapshot,
+        sidebarOverlaySnapshots: snapshot ? { [snapshot.tabId]: snapshot.url } : {},
+      });
+    },
+    setSidebarOverlaySnapshots: (snapshots) => {
+      const entries = Object.entries(snapshots);
+      const first = entries[0];
+      set({
+        sidebarOverlaySnapshots: snapshots,
+        sidebarOverlaySnapshot: first ? { tabId: Number(first[0]), url: first[1] } : null,
+      });
     },
     setNavScope: (navScope) => set(settleNavScope(navScope)),
     requestNavScopeLock: () => {
@@ -1762,6 +2133,18 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
         const unsubExtensions = api.onExtensionsChanged?.((browserExtensions) => set({ browserExtensions }));
         const unsubTargetUrl = api.onTargetUrl?.(({ url }) => set({ browserTargetUrl: url }));
         const unsubOpenSection = api.onOpenSection?.((target) => openDesktopSection(target));
+        const unsubTabFocused = api.onTabFocused?.(({ tabId }) => {
+          const state = get();
+          const activeSplit = activeSplitGroupOf(state);
+          if (!activeSplit) return;
+          const leftTabId = nativeTabIdForPane(activeSplit.left, state);
+          const rightTabId = nativeTabIdForPane(activeSplit.right, state);
+          if (leftTabId === tabId && activeSplit.activeSide !== "left") {
+            state.activateSplitGroup(activeSplit.id, "left");
+          } else if (rightTabId === tabId && activeSplit.activeSide !== "right") {
+            state.activateSplitGroup(activeSplit.id, "right");
+          }
+        });
         unbindNativeBrowser = () => {
           unsubTabs();
           unsubRoute?.();
@@ -1779,6 +2162,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
           unsubExtensions?.();
           unsubTargetUrl?.();
           unsubOpenSection?.();
+          unsubTabFocused?.();
         };
         syncNativeWebApps(api, get().webApps);
         void popouts?.list().then((keys) => { if (get().nativeBrowser === api) set(poppedOutState(keys)); }).catch(() => {});
@@ -1900,12 +2284,22 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     openBrowser: (tabId) => set((state) => {
       const nextId = tabId ?? state.activeBrowserTabId;
       const regular = nextId !== undefined && !state.browserTabs.find((tab) => tab.tabId === nextId)?.appId;
+      let splitGroups = state.splitGroups;
+      if (regular && nextId !== undefined) {
+        const hit = findSplitForKey(splitGroups, `tab:${nextId}`);
+        const side = hit ? splitSideOfKey(hit, `tab:${nextId}`) : undefined;
+        if (hit && side && hit.activeSide !== side) {
+          splitGroups = setSplitActiveSide(splitGroups, hit.id, side);
+          writeSplitGroups(splitGroups);
+        }
+      }
       return {
         section: "browser",
         sidebarFocused: false,
         sidebarPeekOpen: false,
         ...settleNavScope("item"),
         activeBrowserTabId: nextId,
+        splitGroups,
         ...(regular && { browserTabLastUsed: { ...state.browserTabLastUsed, [nextId]: Date.now() } }),
       };
     }),
@@ -2016,6 +2410,10 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       // An unread chat keeps its row, so removing one also reads it.
       void markThreadRead(id).catch((error) => get().notify(errorText(error)));
       set((state) => {
+        const activeSplitBefore = activeSplitGroupOf(state);
+        const { groups: splitGroups, dissolved } = removePaneFromSplits(state.splitGroups, `chat:${id}`);
+        if (dissolved.length) writeSplitGroups(splitGroups);
+
         const effectiveActive = state.chatDraft
           ? undefined
           : state.threadId
@@ -2028,19 +2426,79 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
           : resolveOpenChatTabs(state.openChatTabs, state.threads, effectiveActive, state.chatDraft);
         const { open, nextActive } = removeOpenChatTab(baseOpen, id, effectiveActive);
         writeOpenChatTabs(open);
-        const sidebarWorkOrder = removeWorkKey(state.sidebarWorkOrder, `chat:${id}`);
-        if (sidebarWorkOrder.length !== state.sidebarWorkOrder.length) writeSidebarWorkOrder(sidebarWorkOrder);
+
+        let sidebarWorkOrder = removeWorkKey(state.sidebarWorkOrder, `chat:${id}`);
+        for (const item of dissolved) {
+          const splitKey: SidebarWorkItemKey = `split:${item.group.id}`;
+          const survivorKey: SidebarWorkItemKey | undefined =
+            item.survivor.kind === "tab" ? `tab:${item.survivor.tabId}`
+              : item.survivor.kind === "chat" ? `chat:${item.survivor.threadId}`
+                : item.survivor.kind === "draft" && item.survivor.draftId === MAIN_CHAT_DRAFT_ID ? "draft"
+                  : undefined;
+          if (sidebarWorkOrder.includes(splitKey)) {
+            sidebarWorkOrder = survivorKey ? replaceWorkKey(sidebarWorkOrder, splitKey, [survivorKey]) : removeWorkKey(sidebarWorkOrder, splitKey);
+          }
+        }
+        if (sidebarWorkOrder !== state.sidebarWorkOrder) writeSidebarWorkOrder(sidebarWorkOrder);
+
+        // If this chat was half of the currently active Split Tab, expand the surviving half full-width!
+        const activeDissolved = activeSplitBefore ? dissolved.find((d) => d.group.id === activeSplitBefore.id) : undefined;
+        if (activeDissolved) {
+          const { survivor } = activeDissolved;
+          if (survivor.kind === "tab") {
+            return { openChatTabs: open, sidebarWorkOrder, splitGroups, section: "browser", activeBrowserTabId: survivor.tabId, messageId: undefined };
+          }
+          if (survivor.kind === "chat") {
+            return { openChatTabs: open, sidebarWorkOrder, splitGroups, section: "agents", threadId: survivor.threadId, chatDraft: false, messageId: undefined };
+          }
+          if (survivor.kind === "app") {
+            return { openChatTabs: open, sidebarWorkOrder, splitGroups, section: "app", activeAppId: survivor.appId, messageId: undefined };
+          }
+          if (survivor.kind === "studio") {
+            return { openChatTabs: open, sidebarWorkOrder, splitGroups };
+          }
+        }
         if (effectiveActive !== id) {
-          return { openChatTabs: open, sidebarWorkOrder };
+          return { openChatTabs: open, sidebarWorkOrder, splitGroups };
         }
         if (nextActive) {
-          return { openChatTabs: open, sidebarWorkOrder, threadId: nextActive, messageId: undefined, chatDraft: false };
+          return { openChatTabs: open, sidebarWorkOrder, splitGroups, threadId: nextActive, messageId: undefined, chatDraft: false };
         }
-        return { openChatTabs: open, sidebarWorkOrder, threadId: undefined, messageId: undefined, chatDraft: true };
+        return { openChatTabs: open, sidebarWorkOrder, splitGroups, threadId: undefined, messageId: undefined, chatDraft: true };
       });
     },
     closeChatDraft: () => {
       const state = get();
+      const activeSplitBefore = activeSplitGroupOf(state);
+      const { groups: splitGroups, dissolved } = removePaneFromSplits(state.splitGroups, `draft:${MAIN_CHAT_DRAFT_ID}`);
+      if (dissolved.length) {
+        writeSplitGroups(splitGroups);
+        let sidebarWorkOrder = state.sidebarWorkOrder;
+        for (const item of dissolved) {
+          const splitKey: SidebarWorkItemKey = `split:${item.group.id}`;
+          const survivorKey: SidebarWorkItemKey | undefined =
+            item.survivor.kind === "tab" ? `tab:${item.survivor.tabId}`
+              : item.survivor.kind === "chat" ? `chat:${item.survivor.threadId}`
+                : undefined;
+          if (sidebarWorkOrder.includes(splitKey)) {
+            sidebarWorkOrder = survivorKey ? replaceWorkKey(sidebarWorkOrder, splitKey, [survivorKey]) : removeWorkKey(sidebarWorkOrder, splitKey);
+          }
+        }
+        writeSidebarWorkOrder(sidebarWorkOrder);
+        const activeDissolved = activeSplitBefore ? dissolved.find((d) => d.group.id === activeSplitBefore.id) : undefined;
+        if (activeDissolved) {
+          const { survivor } = activeDissolved;
+          if (survivor.kind === "tab") {
+            set({ chatDraft: false, splitGroups, sidebarWorkOrder, section: "browser", activeBrowserTabId: survivor.tabId });
+            return;
+          }
+          if (survivor.kind === "chat") {
+            set({ chatDraft: false, splitGroups, sidebarWorkOrder, section: "agents", threadId: survivor.threadId });
+            return;
+          }
+        }
+        set({ splitGroups, sidebarWorkOrder });
+      }
       if (!state.chatDraft) return;
       const validOpen = state.threads.length > 0
         ? pruneOpenChatTabs(state.openChatTabs, state.threads)
@@ -2104,8 +2562,19 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
           delete navShortcuts[appShortcutKey];
           writeNavShortcuts(navShortcuts);
         }
+        const { groups: splitGroups, dissolved } = removePaneFromSplits(state.splitGroups, `app:${id}`);
+        if (dissolved.length) writeSplitGroups(splitGroups);
+        let openChatTabs = state.openChatTabs;
+        for (const d of dissolved) {
+          if (d.survivor.kind === "chat" && !openChatTabs.includes(d.survivor.threadId)) {
+            openChatTabs = addOpenChatTab(openChatTabs, d.survivor.threadId);
+          }
+        }
+        if (openChatTabs !== state.openChatTabs) writeOpenChatTabs(openChatTabs);
         return {
           webApps: apps,
+          splitGroups,
+          openChatTabs,
           activeAppTabs,
           appUnread,
           appBadges,
@@ -2149,10 +2618,60 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       const closed = before.browserTabs[index];
       // Take the tab off screen first: the next ⌘W has to see the next tab, not wait for this close.
       set((state) => {
+        const activeSplitBefore = activeSplitGroupOf(state);
+        const { groups: splitGroups, dissolved } = !closed?.appId
+          ? removePaneFromSplits(state.splitGroups, `tab:${tabId}`)
+          : { groups: state.splitGroups, dissolved: [] };
+        if (dissolved.length) writeSplitGroups(splitGroups);
+
         const browserTabs = state.browserTabs.filter((tab) => tab.tabId !== tabId);
-        const sidebarWorkOrder = removeWorkKey(state.sidebarWorkOrder, `tab:${tabId}`);
-        if (sidebarWorkOrder.length !== state.sidebarWorkOrder.length) writeSidebarWorkOrder(sidebarWorkOrder);
-        const next: Partial<HelmState> = { browserTabs, sidebarWorkOrder };
+        let sidebarWorkOrder = removeWorkKey(state.sidebarWorkOrder, `tab:${tabId}`);
+        for (const item of dissolved) {
+          const splitKey: SidebarWorkItemKey = `split:${item.group.id}`;
+          const survivorKey: SidebarWorkItemKey | undefined =
+            item.survivor.kind === "tab" ? `tab:${item.survivor.tabId}`
+              : item.survivor.kind === "chat" ? `chat:${item.survivor.threadId}`
+                : item.survivor.kind === "draft" && item.survivor.draftId === MAIN_CHAT_DRAFT_ID ? "draft"
+                  : undefined;
+          if (sidebarWorkOrder.includes(splitKey)) {
+            sidebarWorkOrder = survivorKey ? replaceWorkKey(sidebarWorkOrder, splitKey, [survivorKey]) : removeWorkKey(sidebarWorkOrder, splitKey);
+          }
+        }
+        if (sidebarWorkOrder !== state.sidebarWorkOrder) writeSidebarWorkOrder(sidebarWorkOrder);
+        const next: Partial<HelmState> = { browserTabs, sidebarWorkOrder, splitGroups };
+
+        // If this tab was half of the currently active Split Tab, expand the surviving half full-width!
+        const activeDissolved = activeSplitBefore ? dissolved.find((d) => d.group.id === activeSplitBefore.id) : undefined;
+        if (activeDissolved) {
+          const { survivor } = activeDissolved;
+          if (survivor.kind === "tab") {
+            next.section = "browser";
+            next.activeBrowserTabId = survivor.tabId;
+            next.browserTabLastUsed = { ...state.browserTabLastUsed, [survivor.tabId]: Date.now() };
+            return next;
+          }
+          if (survivor.kind === "chat") {
+            next.section = "agents";
+            next.threadId = survivor.threadId;
+            next.chatDraft = false;
+            next.messageId = undefined;
+            if (!state.openChatTabs.includes(survivor.threadId)) {
+              const openChatTabs = addOpenChatTab(state.openChatTabs, survivor.threadId);
+              writeOpenChatTabs(openChatTabs);
+              next.openChatTabs = openChatTabs;
+            }
+            return next;
+          }
+          if (survivor.kind === "app") {
+            next.section = "app";
+            next.activeAppId = survivor.appId;
+            return next;
+          }
+          if (survivor.kind === "studio") {
+            return next;
+          }
+        }
+
         if (closed?.appId && state.activeAppTabs[closed.appId] === tabId) {
           const at = state.browserTabs.filter((tab) => tab.appId === closed.appId).findIndex((tab) => tab.tabId === tabId);
           const remaining = browserTabs.filter((tab) => tab.appId === closed.appId);
@@ -2317,6 +2836,15 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     openThread: (threadId, messageId, opts) => {
       const state = get();
       if (!opts?.forceStandalone) {
+        const splitHit = findSplitForKey(state.splitGroups, `chat:${threadId}`);
+        if (splitHit) {
+          const chatSide = splitSideOfKey(splitHit, `chat:${threadId}`);
+          if (chatSide) {
+            state.activateSplitGroup(splitHit.id, chatSide);
+            if (messageId) set({ messageId });
+            return;
+          }
+        }
         const attached = findAttachedRecordForThread(state.attachedChats, threadId);
         if (attached) {
           if (attached.kind === "tab" && attached.tabId !== undefined && state.browserTabs.some((t) => t.tabId === attached.tabId)) {
@@ -2338,6 +2866,13 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
         }
       }
       set((current) => {
+        let splitGroups = current.splitGroups;
+        const splitHit = findSplitForKey(splitGroups, `chat:${threadId}`);
+        const chatSide = splitHit ? splitSideOfKey(splitHit, `chat:${threadId}`) : undefined;
+        if (splitHit && chatSide && splitHit.activeSide !== chatSide) {
+          splitGroups = setSplitActiveSide(splitGroups, splitHit.id, chatSide);
+          writeSplitGroups(splitGroups);
+        }
         const thread = current.threads.find((item) => item.id === threadId);
         const usable = !thread?.handoff && thread?.kind !== "system_internal";
         const openChatTabs = usable
@@ -2346,10 +2881,10 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
             : current.openChatTabs.includes(threadId) ? current.openChatTabs : addOpenChatTab(current.openChatTabs, threadId))
           : current.openChatTabs;
         if (openChatTabs !== current.openChatTabs) writeOpenChatTabs(openChatTabs);
-        const sidebarWorkOrder = usable && !current.openChatTabs.includes(threadId)
+        const sidebarWorkOrder = usable && !current.openChatTabs.includes(threadId) && !splitHit
           ? computePrependWorkOrder(current, `chat:${threadId}`)
           : current.sidebarWorkOrder;
-        return { section: "agents", threadId, messageId, chatDraft: false, openChatTabs, sidebarWorkOrder, sidebarFocused: false, sidebarPeekOpen: false, ...settleNavScope("item") };
+        return { section: "agents", threadId, messageId, chatDraft: false, openChatTabs, sidebarWorkOrder, splitGroups, sidebarFocused: false, sidebarPeekOpen: false, ...settleNavScope("item") };
       });
     },
     setChatListFilter: (chatListFilter) => set({ chatListFilter }),
@@ -3064,6 +3599,14 @@ export function navWorld(state: HelmState): NavWorld {
 export function navTab(state: HelmState): PodBrowserTab | undefined {
   // The main window shows a placeholder for a popped-out Web App / Browser; the pop-out window itself shows the page.
   if (!state.popoutTarget) {
+    const activeSplit = activeSplitGroupOf(state);
+    if (activeSplit) {
+      const focusedPane = activeSplit[activeSplit.activeSide];
+      const tabId = nativeTabIdForPane(focusedPane, state);
+      if (tabId !== undefined) return state.browserTabs.find((tab) => tab.tabId === tabId);
+      // If focused pane is Chat / Draft / Studio, return undefined so browser shortcuts don't hijack typing.
+      return undefined;
+    }
     if (state.section === "app" && state.activeAppId && state.poppedOutApps.includes(state.activeAppId)) return undefined;
     if (state.section === "browser" && isTargetPoppedOut(state.poppedOutTargets ?? [], "section:browser")) return undefined;
   }

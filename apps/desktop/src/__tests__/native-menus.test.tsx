@@ -53,7 +53,7 @@ test("right-clicking a chat row opens the OS menu with the actions that apply", 
   useHelmStore.setState({ mode: "live", webApps: [], threads: [thread], browserTabs: [], openChatTabs: [], sidebarWorkOrder: [], sidebarWorkFilter: "all" });
   const { container } = await dom.mount(<WorkSidebarContent mode="docked" />);
   await rightClick(container.querySelector(`[data-sidebar-chat-row="${thread.id}"]`)!);
-  expect(labels()).toEqual(["Move to top", "Mark as read", "Archive chat", "Remove from sidebar"]);
+  expect(labels()).toEqual(["Open in split view", "Move to top", "Mark as read", "Archive chat", "Remove from sidebar"]);
 });
 
 test("the OS menu answers with the picked item even when macOS reports the close first, else null", async () => {

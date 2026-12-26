@@ -5,7 +5,6 @@ import {
 } from "lucide-react";
 import type { PodBrowserTab, WebApp } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
-import { AttachedAskPane } from "../components/AttachedAskPane";
 import { BrowserCanvas } from "../components/BrowserCanvas";
 import {
   BookmarksBar, BookmarkStarButton, BrowserSidePanel, ExtensionActionButtons, FindBar, TargetUrlBar,
@@ -17,7 +16,7 @@ import { HorizontalTabBar, popoutTabs, popoutTitlebarPad, showsHorizontalTabBar,
 import { PoppedOutPlaceholder } from "../components/PoppedOutPlaceholder";
 import { cx, EmptyState, openExternal, Spinner, useAction } from "../components/ui";
 import { nativeViewportHidden, useElementRect, useNativeOverlay, useNativeOverlaySupport } from "../components/NativeOverlay";
-import { attachedKeyForApp, attachedKeyForTab } from "../lib/attached-chats";
+import { findSplitForKey, otherSplitSide, splitSideOfKey, type SplitSide } from "../lib/split-tabs";
 import { currentTab, urlHost, webAppNeedsTab } from "../lib/browser";
 import { useIsDeveloperMode } from "../lib/dev-mode";
 import { effectiveNavScope } from "../lib/nav-scope";
@@ -193,26 +192,28 @@ export function TabStatusBanner({ tab, stageRef }: { tab: PodBrowserTab; stageRe
   </div>;
 }
 
-const hiddenBounds = (tabId: number) => ({ tabId, x: 0, y: 0, width: 0, height: 0, visible: false });
+const hiddenBounds = (tabId: number, paneId?: string) => ({ tabId, x: 0, y: 0, width: 0, height: 0, visible: false, ...(paneId && { paneId }) });
 
 /**
  * Placeholder that Helm Desktop's native `WebContentsView` tab is laid over, pixel-aligned via
  * `ResizeObserver` + window resize. Native views always paint above the page, so the tab hides
  * whenever a modal / palette is open or the shell shows another view.
+ * In Split Tabs, `paneId` (`"left"` | `"right"`) lets two native tabs stay visible side-by-side.
  */
-export function NativeBrowserViewport({ tabId }: { tabId: number }) {
+export function NativeBrowserViewport({ tabId, paneId, activePane }: { tabId: number; paneId?: string; activePane?: boolean }) {
   const ref = useRef<HTMLDivElement>(null);
-  const { native, hidden, overlayCovering, snapshot } = useHelmStore(useShallow((state) => ({
+  const { native, hidden, overlayCovering, snapshot, snapshots } = useHelmStore(useShallow((state) => ({
     native: state.nativeBrowser,
     hidden: nativeViewportHidden(state),
     overlayCovering: state.sidebarOverlayCovering,
     snapshot: state.sidebarOverlaySnapshot,
+    snapshots: state.sidebarOverlaySnapshots,
   })));
   useLayoutEffect(() => {
     const element = ref.current;
     if (!native || !element) return;
     if (hidden) {
-      native.setBounds(hiddenBounds(tabId));
+      native.setBounds(hiddenBounds(tabId, paneId));
       return;
     }
     let frame = 0;
@@ -220,10 +221,14 @@ export function NativeBrowserViewport({ tabId }: { tabId: number }) {
     const place = () => {
       const rect = element.getBoundingClientRect();
       const visible = rect.width > 0 && rect.height > 0;
-      const key = `${Math.round(rect.left)},${Math.round(rect.top)},${Math.round(rect.width)},${Math.round(rect.height)},${visible}`;
+      const key = `${Math.round(rect.left)},${Math.round(rect.top)},${Math.round(rect.width)},${Math.round(rect.height)},${visible},${paneId ?? "main"},${activePane ?? ""}`;
       if (key === lastKey) return;
       lastKey = key;
-      native.setBounds({ tabId, x: rect.left, y: rect.top, width: rect.width, height: rect.height, visible });
+      native.setBounds({
+        tabId, x: rect.left, y: rect.top, width: rect.width, height: rect.height, visible,
+        ...(paneId && { paneId }),
+        ...(activePane !== undefined && { active: activePane }),
+      });
     };
     const schedule = () => { cancelAnimationFrame(frame); frame = requestAnimationFrame(place); };
     place();
@@ -236,11 +241,13 @@ export function NativeBrowserViewport({ tabId }: { tabId: number }) {
       cancelAnimationFrame(frame);
       observer.disconnect();
       window.removeEventListener("resize", schedule);
-      native.setBounds(hiddenBounds(tabId));
+      native.setBounds(hiddenBounds(tabId, paneId));
     };
-  }, [native, tabId, hidden]);
-  const freezeSrc = overlayCovering && snapshot?.tabId === tabId ? snapshot.url : undefined;
-  return <div ref={ref} data-native-tab={tabId} className="relative min-h-0 min-w-0 flex-1 overflow-hidden bg-canvas">
+  }, [native, tabId, hidden, paneId, activePane]);
+  const freezeSrc = overlayCovering
+    ? (snapshots?.[tabId] ?? (snapshot?.tabId === tabId ? snapshot.url : undefined))
+    : undefined;
+  return <div ref={ref} data-native-tab={tabId} data-native-pane={paneId} className="relative min-h-0 min-w-0 flex-1 overflow-hidden bg-canvas">
     {freezeSrc && <img src={freezeSrc} alt="" draggable={false} data-native-tab-snapshot={tabId}
       className="pointer-events-none block size-full select-none object-fill" />}
   </div>;
@@ -266,28 +273,28 @@ export function useRefocusTabOnClose(open: boolean, tabId: number | undefined): 
  * preview) — none of them in-flow, so the viewport never moves or resizes
  * when they appear — plus the docked BrowserSidePanel beside it.
  */
-function Stage({ tab, empty, onOpenUrl, askPane }: {
-  tab?: PodBrowserTab; empty: ReactNode; onOpenUrl?: (url: string, background?: boolean) => void; askPane?: ReactNode;
+function Stage({ tab, empty, onOpenUrl, paneId, activePane = true }: {
+  tab?: PodBrowserTab; empty: ReactNode; onOpenUrl?: (url: string, background?: boolean) => void;
+  paneId?: string; activePane?: boolean;
 }) {
   const { findOpen, native } = useHelmStore(useShallow((state) => ({
     findOpen: state.browserFindOpen, native: !!state.nativeBrowser,
   })));
-  useRefocusTabOnClose(findOpen, native ? tab?.tabId : undefined);
+  useRefocusTabOnClose(findOpen, activePane && native ? tab?.tabId : undefined);
   const stageRef = useRef<HTMLDivElement>(null);
   const view = tab && (native
     ? <>
-      <NativeBrowserViewport key={tab.tabId} tabId={tab.tabId} />
-      <TabStatusBanner tab={tab} stageRef={stageRef} />
-      <FindBar tabId={tab.tabId} stageRef={stageRef} />
-      <TargetUrlBar />
+      <NativeBrowserViewport key={tab.tabId} tabId={tab.tabId} paneId={paneId} activePane={paneId ? activePane : undefined} />
+      {activePane && <TabStatusBanner tab={tab} stageRef={stageRef} />}
+      {activePane && <FindBar tabId={tab.tabId} stageRef={stageRef} />}
+      {activePane && <TargetUrlBar />}
     </>
     : <BrowserCanvas key={tab.tabId} tabId={tab.tabId} />);
   return <div className="relative flex min-h-0 flex-1">
     <div ref={stageRef} data-browser-stage className="relative flex min-h-0 min-w-0 flex-1 flex-col">
       {view ?? empty}
     </div>
-    {onOpenUrl && <BrowserSidePanel onOpenUrl={onOpenUrl} />}
-    {askPane}
+    {onOpenUrl && activePane && <BrowserSidePanel onOpenUrl={onOpenUrl} />}
   </div>;
 }
 
@@ -553,7 +560,19 @@ function chromeRowClass(isPopout: boolean, belowTabBar: boolean): string {
   return cx("h-[52px]", popoutTitlebarPad());
 }
 
-function BrowserMode({ popoutTarget }: { popoutTarget?: PopoutTarget }) {
+function BrowserMode({
+  popoutTarget,
+  forcedTabId,
+  splitSide,
+  isActiveSplitPane = true,
+  splitActions,
+}: {
+  popoutTarget?: PopoutTarget;
+  forcedTabId?: number;
+  splitSide?: SplitSide;
+  isActiveSplitPane?: boolean;
+  splitActions?: ReactNode;
+}) {
   const state = useHelmStore(useShallow((store) => ({
     tabs: store.browserTabs,
     activeBrowserTabId: store.activeBrowserTabId,
@@ -567,21 +586,22 @@ function BrowserMode({ popoutTarget }: { popoutTarget?: PopoutTarget }) {
     scope: effectiveNavScope(store),
     hasNative: canPopOut(store),
     elsewhere: !popoutTarget && shownElsewhere(store, BROWSER_POPOUT.key),
-    attachedChats: store.attachedChats,
-    askDraftTargetKey: store.askDraftTargetKey,
-    openAskPaneForTarget: store.openAskPaneForTarget,
-    closeAskPaneForTarget: store.closeAskPaneForTarget,
+    splitGroups: store.splitGroups,
+    openAskSplitForTarget: store.openAskSplitForTarget,
   })));
   const {
     tabs: allTabs, activeBrowserTabId, webApps, podName,
     openBrowser, openBrowserTab, updateBrowserTab, navigateBrowserTab, notify, scope, hasNative, elsewhere,
-    attachedChats, askDraftTargetKey, openAskPaneForTarget, closeAskPaneForTarget,
+    splitGroups, openAskSplitForTarget,
   } = state;
   const action = useAction();
   const isPopout = !!popoutTarget;
+  const inSplit = !!splitSide;
 
   // Regular Browser tabs live in the left sidebar `Tabs` list in the main window (horizontal strip in pop-outs only).
-  const active = currentTab({ section: "browser", browserTabs: allTabs, activeBrowserTabId });
+  const active = forcedTabId !== undefined
+    ? allTabs.find((tab) => tab.tabId === forcedTabId && !tab.appId)
+    : currentTab({ section: "browser", browserTabs: allTabs, activeBrowserTabId });
   const pin = (tab: PodBrowserTab) => void action.run(() => updateBrowserTab({ tabId: tab.tabId, pinned: !tab.pinned }));
   const open = (url?: string, background = false) => openBrowserTab({ ...(url && { url }), activate: !background });
 
@@ -595,62 +615,55 @@ function BrowserMode({ popoutTarget }: { popoutTarget?: PopoutTarget }) {
 
   if (elsewhere) return <PoppedOutPlaceholder target={BROWSER_POPOUT} />;
 
-  const popOut = !isPopout && hasNative && <PopOutButton popoutKey={BROWSER_POPOUT.key} />;
+  const popOut = !isPopout && !inSplit && hasNative && <PopOutButton popoutKey={BROWSER_POPOUT.key} />;
   const hasTabBar = isPopout;
-  const activeTargetKey = active ? attachedKeyForTab(active.tabId) : undefined;
-  const attachedRecord = activeTargetKey ? attachedChats[activeTargetKey] : undefined;
-  const askOpen = Boolean(activeTargetKey && (attachedRecord?.paneOpen || askDraftTargetKey === activeTargetKey));
+  const activeSplit = active ? findSplitForKey(splitGroups, `tab:${active.tabId}`) : undefined;
+  const splitPeer = active && activeSplit
+    ? activeSplit[otherSplitSide(splitSideOfKey(activeSplit, `tab:${active.tabId}`) ?? "left")]
+    : undefined;
+  const askOpen = splitPeer?.kind === "chat" || splitPeer?.kind === "draft";
   const toggleAsk = () => {
-    if (!activeTargetKey) return;
-    if (askOpen) closeAskPaneForTarget(activeTargetKey);
-    else openAskPaneForTarget(activeTargetKey);
+    if (!active) return;
+    openAskSplitForTarget({ kind: "tab", tabId: active.tabId });
   };
-  const askPane = !isPopout && active && activeTargetKey && askOpen ? (
-    <AttachedAskPane
-      targetKey={activeTargetKey}
-      kind="tab"
-      tabId={active.tabId}
-      sourceTitle={active.title?.trim() || urlHost(active.url) || "This page"}
-      sourceUrl={active.url}
-      onClose={() => closeAskPaneForTarget(activeTargetKey)}
-    />
-  ) : undefined;
 
   return <div className="flex min-h-0 flex-1 flex-col" data-nav-scope={scope}>
     {popoutTarget && <HorizontalTabBar target={popoutTarget} />}
     {active
       ? <header data-drag-region data-browser-chrome
         className={cx("relative flex shrink-0 items-center gap-1.5 border-b border-line bg-rail", chromeRowClass(isPopout, hasTabBar),
-          !isPopout && scope === "item" && scopeEdge)}>
-        {!isPopout && <SidebarDrawerTrigger />}
+          !isPopout && !inSplit && scope === "item" && scopeEdge)}>
+        {!isPopout && (!inSplit || splitSide === "left") && <SidebarDrawerTrigger />}
         <NavButtons tab={active} />
         <AddressBar key={active.tabId} tab={active} />
-        {!isPopout && <AskHelmToolbarButton active={askOpen} hasChat={!!attachedRecord} onClick={toggleAsk} />}
-        <ExtensionActionButtons tab={active} />
-        <BrowserPanelButtons />
-        <MeshTabsPopover inPopout={isPopout} />
+        {!isPopout && <AskHelmToolbarButton active={askOpen} hasChat={splitPeer?.kind === "chat"} onClick={toggleAsk} />}
+        {!inSplit && <ExtensionActionButtons tab={active} />}
+        {!inSplit && <BrowserPanelButtons />}
+        {!inSplit && <MeshTabsPopover inPopout={isPopout} />}
         <ChromeButton label={active.pinned ? "Unpin tab" : "Pin tab"} active={active.pinned} onClick={() => pin(active)}>
           {active.pinned ? <PinOff size={13} /> : <Pin size={13} />}</ChromeButton>
         <InspectButton tab={active} />
         <ExternalButton tab={active} />
-        <TakeoverButton tab={active} />
+        {!inSplit && <TakeoverButton tab={active} />}
         {popOut}
+        {splitActions}
 
         <LoadingStrip loading={active.loading} />
       </header>
       : !isPopout && <header data-drag-region data-browser-chrome="empty"
         className="flex h-[40px] shrink-0 items-center gap-2 border-b border-line bg-rail px-3">
-        <SidebarDrawerTrigger />
+        {(!inSplit || splitSide === "left") && <SidebarDrawerTrigger />}
         <button type="button" data-no-drag className="no-drag btn btn-ghost h-7 px-2 text-xs" title={`New tab (${modKey}T)`} aria-label="New tab"
           disabled={action.busy} onClick={() => void action.run(async () => { const opened = await open(); openBrowser(opened.tabId); })}>
           <Plus size={12} /> New tab
         </button>
         <div data-drag-region className="h-full flex-1" />
-        <MeshTabsPopover inPopout={isPopout} />
+        {!inSplit && <MeshTabsPopover inPopout={isPopout} />}
         {popOut}
+        {splitActions}
       </header>}
-    <BookmarksBar onOpen={openUrlFromChrome} />
-    <Stage tab={active} onOpenUrl={openUrlFromChrome} askPane={askPane} empty={<StartPage podName={podName} apps={webApps} isPopout={isPopout} onOpen={(url) => open(url)} />} />
+    {!inSplit && <BookmarksBar onOpen={openUrlFromChrome} />}
+    <Stage tab={active} paneId={splitSide} activePane={isActiveSplitPane} onOpenUrl={inSplit ? undefined : openUrlFromChrome} empty={<StartPage podName={podName} apps={webApps} isPopout={isPopout} onOpen={(url) => open(url)} />} />
   </div>;
 }
 
@@ -659,26 +672,38 @@ function BrowserMode({ popoutTarget }: { popoutTarget?: PopoutTarget }) {
  * Extensions / DevTools / External / Take over, plus Pop out (docked) or `+` / Dock (single-tab pop-out). A pop-out with
  * 2+ tabs adds the Chrome-style tab strip above it.
  */
-function WebAppMode({ popoutTarget }: { popoutTarget?: PopoutTarget }) {
-  const { found, tab, appTabCount, needsTab, session, poppedOut, hasNative, browserTabs, openBrowserTab, openWebAppModal, revertWebAppTab, newWebAppTab, notify, scope, attachedChats, askDraftTargetKey, openAskPaneForTarget, closeAskPaneForTarget } = useHelmStore(useShallow((state) => {
-    const app = state.webApps.find((item) => item.id === state.activeAppId);
-    const tab = state.activeAppId ? currentTab({ section: "app", browserTabs: state.browserTabs, activeAppId: state.activeAppId, activeAppTabs: state.activeAppTabs }) : undefined;
+function WebAppMode({
+  popoutTarget,
+  forcedAppId,
+  splitSide,
+  isActiveSplitPane = true,
+  splitActions,
+}: {
+  popoutTarget?: PopoutTarget;
+  forcedAppId?: string;
+  splitSide?: SplitSide;
+  isActiveSplitPane?: boolean;
+  splitActions?: ReactNode;
+}) {
+  const { found, tab, appTabCount, needsTab, session, poppedOut, hasNative, browserTabs, openBrowserTab, openWebAppModal, revertWebAppTab, newWebAppTab, notify, scope, splitGroups, openAskSplitForTarget } = useHelmStore(useShallow((state) => {
+    const targetAppId = forcedAppId ?? state.activeAppId;
+    const app = state.webApps.find((item) => item.id === targetAppId);
+    const tab = targetAppId ? currentTab({ section: "app", browserTabs: state.browserTabs, activeAppId: targetAppId, activeAppTabs: state.activeAppTabs }) : undefined;
     return {
       found: app, tab, session: state.session, browserTabs: state.browserTabs,
-      appTabCount: state.activeAppId ? state.browserTabs.filter((item) => item.appId === state.activeAppId).length : 0,
+      appTabCount: targetAppId ? state.browserTabs.filter((item) => item.appId === targetAppId).length : 0,
       needsTab: !!app && webAppNeedsTab(state.browserTabs, app.id),
-      poppedOut: !popoutTarget && !!state.activeAppId && shownElsewhere(state, popoutKeyForApp(state.activeAppId)),
+      poppedOut: !popoutTarget && !!targetAppId && shownElsewhere(state, popoutKeyForApp(targetAppId)),
       hasNative: canPopOut(state),
       openBrowserTab: state.openBrowserTab, openWebAppModal: state.openWebAppModal,
       revertWebAppTab: state.revertWebAppTab, newWebAppTab: state.newWebAppTab, notify: state.notify,
       scope: effectiveNavScope(state),
-      attachedChats: state.attachedChats,
-      askDraftTargetKey: state.askDraftTargetKey,
-      openAskPaneForTarget: state.openAskPaneForTarget,
-      closeAskPaneForTarget: state.closeAskPaneForTarget,
+      splitGroups: state.splitGroups,
+      openAskSplitForTarget: state.openAskSplitForTarget,
     };
   }));
   const isPopout = !!popoutTarget;
+  const inSplit = !!splitSide;
   const popoutAppId = popoutTarget?.kind === "app" ? popoutTarget.appId : undefined;
   // A pop-out can show before the pod lists its Web Apps: it still knows its app id and live tabs.
   const fallbackHost = !found && popoutAppId ? urlHost(tab?.url ?? "") : "";
@@ -712,31 +737,22 @@ function WebAppMode({ popoutTarget }: { popoutTarget?: PopoutTarget }) {
   const tabBar = popoutTabBar || dockedTabBar;
   const fail = (reason: unknown) => notify(errorText(reason));
   const away = !!tab && !!app.url && isAwayFromHome(tab.url, app.url);
-  const appAskKey = attachedKeyForApp(app.id);
-  const appAttached = attachedChats[appAskKey];
-  const appAskOpen = Boolean(appAttached?.paneOpen || askDraftTargetKey === appAskKey);
+  const appSplit = findSplitForKey(splitGroups, `app:${app.id}`);
+  const appSplitPeer = appSplit
+    ? appSplit[otherSplitSide(splitSideOfKey(appSplit, `app:${app.id}`) ?? "left")]
+    : undefined;
+  const appAskOpen = appSplitPeer?.kind === "chat" || appSplitPeer?.kind === "draft";
   const toggleAppAsk = () => {
-    if (appAskOpen) closeAskPaneForTarget(appAskKey);
-    else openAskPaneForTarget(appAskKey);
+    openAskSplitForTarget({ kind: "app", appId: app.id });
   };
-  const appAskPane = !isPopout && appAskOpen ? (
-    <AttachedAskPane
-      targetKey={appAskKey}
-      kind="app"
-      appId={app.id}
-      tabId={tab?.tabId}
-      sourceTitle={tab?.title?.trim() || app.name}
-      sourceUrl={tab?.url || app.url}
-      onClose={() => closeAskPaneForTarget(appAskKey)}
-    />
-  ) : undefined;
+
   return <div className="flex min-h-0 flex-1 flex-col" data-webapp-mode={app.id} data-nav-scope={scope}>
     {popoutTabBar && popoutTarget && <HorizontalTabBar target={popoutTarget} app={app} />}
     {dockedTabBar && <HorizontalTabBar target={appTarget} app={app} docked />}
     <header data-drag-region data-webapp-chrome={app.id}
       className={cx("relative flex shrink-0 items-center gap-1.5 border-b border-line bg-rail", chromeRowClass(isPopout, tabBar),
-        !isPopout && scope === "item" && scopeEdge)}>
-      {!isPopout && <SidebarDrawerTrigger />}
+        !isPopout && !inSplit && scope === "item" && scopeEdge)}>
+      {!isPopout && (!inSplit || splitSide === "left") && <SidebarDrawerTrigger />}
       <NavButtons tab={tab} />
       <HomeButton appName={app.name} disabled={!away}
         onConfirm={() => { if (tab) void revertWebAppTab(app.id, tab.tabId).catch(fail); }} />
@@ -747,23 +763,38 @@ function WebAppMode({ popoutTarget }: { popoutTarget?: PopoutTarget }) {
           <WebAppIcon app={app} size={13} />
           <span className="min-w-0 flex-1 truncate">{error ? `Couldn’t open ${app.name}` : `Opening ${app.name}…`}</span>
         </div>}
-      {!isPopout && <AskHelmToolbarButton active={appAskOpen} hasChat={!!appAttached} onClick={toggleAppAsk} />}
-      <ExtensionActionButtons tab={tab} />
+      {!isPopout && <AskHelmToolbarButton active={appAskOpen} hasChat={appSplitPeer?.kind === "chat"} onClick={toggleAppAsk} />}
+      {!inSplit && <ExtensionActionButtons tab={tab} />}
       <InspectButton tab={tab} />
       <ExternalButton tab={tab} />
-      <TakeoverButton tab={tab} />
-      {!isPopout && hasNative && <PopOutButton popoutKey={key} />}
+      {!inSplit && <TakeoverButton tab={tab} />}
+      {!isPopout && !inSplit && hasNative && <PopOutButton popoutKey={key} />}
       {isPopout && appTabCount <= 1 && <>
         <ChromeButton label={`New tab (${modKey}T)`} onClick={() => void newWebAppTab(app.id).catch(fail)}><Plus size={14} /></ChromeButton>
         <DockButton popoutKey={key} />
       </>}
+      {splitActions}
       <LoadingStrip loading={tab?.loading} />
     </header>
-    <Stage tab={tab} askPane={appAskPane} empty={<div className="grid min-h-0 flex-1 place-items-center">
+    <Stage tab={tab} paneId={splitSide} activePane={isActiveSplitPane} empty={<div className="grid min-h-0 flex-1 place-items-center">
       {error ? <EmptyState icon={Globe} title={`Couldn’t open ${app.name}`}>{error}</EmptyState>
         : <div className="flex items-center gap-2 text-sm text-fg-3"><Spinner /> Opening {app.name}…</div>}
     </div>} />
   </div>;
+}
+
+/** Embeddable Browser tab pane used inside SplitStage (supports live dual native WebContentsViews). */
+export function BrowserTabPane({
+  tabId, splitSide, isActiveSplitPane, splitActions,
+}: { tabId: number; splitSide: SplitSide; isActiveSplitPane: boolean; splitActions?: ReactNode }) {
+  return <BrowserMode forcedTabId={tabId} splitSide={splitSide} isActiveSplitPane={isActiveSplitPane} splitActions={splitActions} />;
+}
+
+/** Embeddable Web App pane used inside SplitStage (Slack/Gmail/Admin beside a chat or browser tab). */
+export function WebAppTabPane({
+  appId, splitSide, isActiveSplitPane, splitActions,
+}: { appId: string; splitSide: SplitSide; isActiveSplitPane: boolean; splitActions?: ReactNode }) {
+  return <WebAppMode forcedAppId={appId} splitSide={splitSide} isActiveSplitPane={isActiveSplitPane} splitActions={splitActions} />;
 }
 
 /**

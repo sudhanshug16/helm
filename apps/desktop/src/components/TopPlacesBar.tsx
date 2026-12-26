@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import {
-  AppWindow, Blocks, ChevronDown, Download, ExternalLink, LayoutGrid, MessageSquare, MoonStar, Pin, Plus, RefreshCw, Search, Server, Settings2, Video, X,
+  AppWindow, Blocks, ChevronDown, Columns2, Download, ExternalLink, LayoutGrid, MessageSquare, MoonStar, Pin, Plus, RefreshCw, Search, Server, Settings2, Video, X,
 } from "lucide-react";
 import { isCanonicalProjectThread, isQuietTime, isUpdateActive, type Project, type WebApp } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
@@ -19,6 +19,7 @@ import { isListedChat } from "../lib/chat-list";
 import { useContextMenu } from "./ContextMenu";
 import { activeProjects, activeSyncs, etaText, modKey as defaultModKey, syncPillText } from "../lib/presentation";
 import { attachedKeyForApp } from "../lib/attached-chats";
+import { findSplitForKey } from "../lib/split-tabs";
 import { DRAG_THRESHOLD_PX, findHorizontalSlot, LONG_PRESS_MS, type HorizontalSlotRect } from "../lib/pointer-reorder";
 import { collectWaitingTargets } from "../lib/work-sidebar";
 import { formatBadgeCount } from "../lib/web-app-routing";
@@ -49,6 +50,7 @@ export interface ResolvedPlaceMeta {
   hasDot?: boolean;
   waiting?: boolean;
   hasAttachedChat?: boolean;
+  hasSplit?: boolean;
   popoutKey?: PopoutKey;
   poppedOut?: boolean;
   webApp?: WebApp;
@@ -59,7 +61,7 @@ export interface ResolvedPlaceMeta {
 
 export function resolvePlaceMeta(
   key: PlaceKey,
-  state: Pick<HelmState, "webApps" | "projects" | "threads" | "appBadges" | "appUnread" | "secretRequests" | "tasks" | "attachedChats" | "popoutTarget" | "poppedOutTargets" | "poppedOutApps">,
+  state: Pick<HelmState, "webApps" | "projects" | "threads" | "appBadges" | "appUnread" | "secretRequests" | "tasks" | "attachedChats" | "popoutTarget" | "poppedOutTargets" | "poppedOutApps"> & Partial<Pick<HelmState, "splitGroups">>,
   mac = isMacKeys(),
 ): ResolvedPlaceMeta | undefined {
   if (key.startsWith("app:")) {
@@ -70,6 +72,7 @@ export function resolvePlaceMeta(
     const count = Math.max(badge?.count ?? 0, state.appUnread[app.id] ?? 0);
     const hasDot = Boolean(badge?.hasDot) && count === 0;
     const attached = state.attachedChats[attachedKeyForApp(app.id)];
+    const hasSplit = Boolean(state.splitGroups && findSplitForKey(state.splitGroups, `app:${app.id}`));
     const popoutKey = popoutKeyForApp(app.id);
     return {
       key,
@@ -79,6 +82,7 @@ export function resolvePlaceMeta(
       badgeCount: count > 0 ? count : undefined,
       hasDot,
       hasAttachedChat: !!attached,
+      hasSplit,
       popoutKey,
       poppedOut: shownElsewhere(state, popoutKey),
       webApp: app,
@@ -195,6 +199,9 @@ export function TopPlacesBar({
     secretRequests: s.secretRequests,
     t3Watches: s.t3Watches,
     attachedChats: s.attachedChats,
+    splitGroups: s.splitGroups,
+    openAskSplitForTarget: s.openAskSplitForTarget,
+    openInSplitView: s.openInSplitView,
     popoutTarget: s.popoutTarget,
     poppedOutTargets: s.poppedOutTargets,
     poppedOutApps: s.poppedOutApps,
@@ -395,6 +402,7 @@ export function TopPlacesBar({
       ...(slot > 0 ? [{ action: "move-left", label: `Move left${slotSuffix(slot - 1, mac)}`, onSelect: () => state.swapPlaces(slot, slot - 1) }] : []),
       ...(slot < resolvedSlots.length - 1 ? [{ action: "move-right", label: `Move right${slotSuffix(slot + 1, mac)}`, onSelect: () => state.swapPlaces(slot, slot + 1) }] : []),
       ...(webApp ? [
+        { action: "split-chat", label: "Split with chat", onSelect: () => state.openAskSplitForTarget({ kind: "app", appId: webApp.id }) },
         { action: "new-tab", label: `New ${meta.label} tab`, onSelect: () => { void state.newWebAppTab(webApp.id).catch(fail); } },
         { action: "mute", label: webApp.silentNotifications ? "Unmute notifications" : "Mute notifications", onSelect: () => {
           void state.upsertWebApp({ id: webApp.id, name: webApp.name, url: webApp.url, icon: webApp.icon, silentNotifications: !webApp.silentNotifications }).catch(fail);
@@ -531,7 +539,11 @@ export function TopPlacesBar({
               {formatBadgeCount(meta.badgeCount, Boolean(meta.hasDot))}
             </span>
           )}
-          {meta.hasAttachedChat && (
+          {meta.hasSplit ? (
+            <span title="Open in Split View" data-place-split-badge className="inline-flex size-3.5 items-center justify-center text-info/85">
+              <Columns2 size={10} />
+            </span>
+          ) : meta.hasAttachedChat && (
             <span title="Has attached Ask Helm chat" className="inline-flex size-3.5 items-center justify-center text-info/80">
               <MessageSquare size={10} />
             </span>

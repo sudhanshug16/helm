@@ -1,24 +1,28 @@
-import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from "react";
 import {
-  Clock, Globe, MessageSquare, MessageSquarePlus, PanelLeft, PanelLeftClose, Pin, Plus, SquareKanban, X,
+  Clock, Columns2, Globe, MessageSquare, MessageSquarePlus, PanelLeft, PanelLeftClose, Pin, Plus, Sparkles, SquareKanban, X,
 } from "lucide-react";
-import { isTerminalRunStatus, type PodBrowserTab, type Thread } from "@helm/protocol";
+import { isTerminalRunStatus, type PodBrowserTab, type Thread, type ThreadId } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { isWaiting, threadWaiting } from "../lib/attention";
-import { attachedKeyForTab } from "../lib/attached-chats";
 import { focusAddressBar, urlHost } from "../lib/browser";
 import { bulkActionApplies, chatLabel, earliestOwnerMessage } from "../lib/chat-list";
 import { desktopPlatform } from "../lib/desktop-bridge";
 import { useIsDeveloperMode } from "../lib/dev-mode";
 import { resolvePlaceSlots } from "../lib/places";
-import { useContextMenu } from "./ContextMenu";
-import { DRAG_THRESHOLD_PX, findVerticalInsertIndex, LONG_PRESS_MS, type VerticalRowRect } from "../lib/pointer-reorder";
+import {
+  DRAG_THRESHOLD_PX, findVerticalDropTarget, LONG_PRESS_MS, type VerticalDropTarget, type VerticalRowRect,
+} from "../lib/pointer-reorder";
+import {
+  activeSplitGroupOf, findSplitForKey, MAIN_CHAT_DRAFT_ID, type SplitGroup, type SplitPaneTarget, type SplitSide,
+} from "../lib/split-tabs";
 import { liveT3ThreadIds, waitingT3ThreadIds } from "../lib/t3-watches";
 import {
-  resolveSidebarWorkItems, sidebarWorkItemKey, type SidebarWorkFilter, type SidebarWorkItemKey,
+  resolveSidebarWorkItems, sidebarWorkItemKey, type SidebarSingleWorkItem, type SidebarWorkFilter, type SidebarWorkItemKey,
 } from "../lib/work-sidebar";
 import { errorText, markThreadRead, useHelmStore } from "../store/useHelmStore";
 import { useBrowserTabMenu } from "./BrowserTabMenu";
+import { useContextMenu } from "./ContextMenu";
 import { cx, Spinner } from "./ui";
 
 const isMacKeys = () => {
@@ -31,12 +35,41 @@ function sidebarKeycap(index: number, mac: boolean): string | undefined {
   return mac ? `⌃${index + 1}` : `Alt+${index + 1}`;
 }
 
-function TabFavicon({ tab }: { tab: Pick<PodBrowserTab, "favIconUrl" | "loading"> }) {
-  if (tab.loading) return <Spinner size={12} className="shrink-0" />;
+function TabFavicon({ tab, size = 14 }: { tab: Pick<PodBrowserTab, "favIconUrl" | "loading">; size?: number }) {
+  if (tab.loading) return <Spinner size={Math.max(10, size - 2)} className="shrink-0" />;
   if (tab.favIconUrl && /^(https?:|data:image\/(png|x-icon|vnd\.microsoft\.icon|jpeg|gif|webp);)/.test(tab.favIconUrl)) {
-    return <img src={tab.favIconUrl} alt="" width={14} height={14} draggable={false} className="shrink-0 rounded-[3px]" />;
+    return <img src={tab.favIconUrl} alt="" width={size} height={size} draggable={false} className="shrink-0 rounded-[3px]" />;
   }
-  return <Globe size={13} strokeWidth={1.7} className="shrink-0 text-fg-3" />;
+  return <Globe size={Math.max(11, size - 1)} strokeWidth={1.7} className="shrink-0 text-fg-3" />;
+}
+
+/** Suppress Chromium middle-click autoscroll and invoke `onClose` on middle-click (scroll-wheel click). */
+function middleClickCloseProps(onClose: () => void) {
+  return {
+    onMouseDown: (e: ReactMouseEvent<HTMLElement>) => {
+      if (e.button === 1) {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    },
+    onAuxClick: (e: ReactMouseEvent<HTMLElement>) => {
+      if (e.button === 1) {
+        e.preventDefault();
+        e.stopPropagation();
+        onClose();
+      }
+    },
+  };
+}
+
+function splitPaneFromWorkKey(key: SidebarWorkItemKey): SplitPaneTarget | undefined {
+  if (key === "draft") return { kind: "draft", draftId: MAIN_CHAT_DRAFT_ID };
+  if (key.startsWith("tab:")) {
+    const tabId = Number(key.slice(4));
+    return Number.isInteger(tabId) ? { kind: "tab", tabId } : undefined;
+  }
+  if (key.startsWith("chat:")) return { kind: "chat", threadId: key.slice(5) as ThreadId };
+  return undefined;
 }
 
 export { SidebarDrawerTrigger } from "./SidebarDrawerTrigger";
@@ -44,14 +77,16 @@ export { SidebarDrawerTrigger } from "./SidebarDrawerTrigger";
 interface SidebarPointerDrag {
   fromKey: SidebarWorkItemKey;
   fromIndex: number;
-  insertIndex: number;
+  dropTarget: VerticalDropTarget;
 }
 
 /**
- * Unified left sidebar list where Browser Tabs and standalone Chats live side-by-side as equal,
- * freely reorderable peers (long-press or drag to move any tab or chat into `⌃1–9` or group
- * related tabs and chats next to each other). Shared by the persistent sidebar and the floating
- * `Tabs & chats` drawer.
+ * Unified left sidebar list where Browser Tabs, standalone Chats, and paired Split Tiles live
+ * side-by-side as equal, freely reorderable peers:
+ * - Middle-click any tab, chat, draft, or individual half of a paired split tile to close it.
+ * - Long-press or drag between rows to reorder; drop onto the middle of another row to pair into a Split Tab.
+ * - Option/Alt-click or right-click → Open in split view to pair with the active tab, chat, web app, or Studio app.
+ * - Right-click menus use the OS native menu in Helm Desktop (with a freeze-framed DOM popover fallback).
  */
 export function WorkSidebarContent({
   mode,
@@ -70,8 +105,14 @@ export function WorkSidebarContent({
   const state = useHelmStore(useShallow((s) => ({
     section: s.section,
     activeBrowserTabId: s.activeBrowserTabId,
+    activeAppId: s.activeAppId,
+    activeAppTabs: s.activeAppTabs,
     threadId: s.threadId,
     chatDraft: s.chatDraft,
+    appsMode: s.appsMode,
+    viewDetail: s.viewDetail,
+    popoutTarget: s.popoutTarget,
+    poppedOutTargets: s.poppedOutTargets,
     browserTabs: s.browserTabs,
     webApps: s.webApps,
     projects: s.projects,
@@ -89,6 +130,13 @@ export function WorkSidebarContent({
     secretRequests: s.secretRequests,
     t3Watches: s.t3Watches,
     attachedChats: s.attachedChats,
+    splitGroups: s.splitGroups,
+    splitWith: s.splitWith,
+    openInSplitView: s.openInSplitView,
+    activateSplitGroup: s.activateSplitGroup,
+    separateSplitGroup: s.separateSplitGroup,
+    swapSplitGroup: s.swapSplitGroup,
+    closeSplitPane: s.closeSplitPane,
     ctrlModHeld: s.ctrlModHeld,
     openBrowser: s.openBrowser,
     openBrowserTab: s.openBrowserTab,
@@ -99,8 +147,6 @@ export function WorkSidebarContent({
     closeChatTab: s.closeChatTab,
     closeChatDraft: s.closeChatDraft,
     bulkUpdateThreads: s.bulkUpdateThreads,
-    toggleAttachedPane: s.toggleAttachedPane,
-    setAttachedPaneOpen: s.setAttachedPaneOpen,
     toggleChatHistory: s.toggleChatHistory,
     notify: s.notify,
   })));
@@ -110,7 +156,7 @@ export function WorkSidebarContent({
   const activeDragCleanupRef = useRef<(() => void) | null>(null);
   const [pointerDrag, setPointerDrag] = useState<SidebarPointerDrag | null>(null);
   const chatMenu = useContextMenu("chat");
-
+  const splitMenu = useContextMenu("split");
   const tabMenu = useBrowserTabMenu();
   const mac = isMacKeys();
 
@@ -131,11 +177,33 @@ export function WorkSidebarContent({
     runs: state.runs,
     secretRequests: state.secretRequests,
     attachedChats: state.attachedChats,
+    splitGroups: state.splitGroups,
     sidebarWorkOrder: state.sidebarWorkOrder,
     pinnedProjectIds,
   }, { filter: state.sidebarWorkFilter }), [
     state.browserTabs, state.webApps, state.threads, state.openChatTabs, state.threadId, state.chatDraft,
-    state.runs, state.secretRequests, state.attachedChats, state.sidebarWorkOrder, pinnedProjectIds, state.sidebarWorkFilter,
+    state.runs, state.secretRequests, state.attachedChats, state.splitGroups, state.sidebarWorkOrder, pinnedProjectIds, state.sidebarWorkFilter,
+  ]);
+
+  const activeSplitGroup = useMemo(() => activeSplitGroupOf({
+    section: state.section,
+    activeBrowserTabId: state.activeBrowserTabId,
+    activeAppId: state.activeAppId,
+    activeAppTabs: state.activeAppTabs,
+    threadId: state.threadId,
+    chatDraft: state.chatDraft,
+    appsMode: state.appsMode,
+    viewDetail: state.viewDetail,
+    browserTabs: state.browserTabs,
+    threads: state.threads,
+    webApps: state.webApps,
+    splitGroups: state.splitGroups,
+    popoutTarget: state.popoutTarget,
+    poppedOutTargets: state.poppedOutTargets,
+  }), [
+    state.section, state.activeBrowserTabId, state.activeAppId, state.activeAppTabs,
+    state.threadId, state.chatDraft, state.appsMode, state.viewDetail,
+    state.browserTabs, state.threads, state.webApps, state.splitGroups, state.popoutTarget, state.poppedOutTargets,
   ]);
 
   const liveRunsByThread = useMemo(() => {
@@ -162,7 +230,7 @@ export function WorkSidebarContent({
       const key = el.dataset.sidebarWorkKey;
       if (!key) continue;
       const r = el.getBoundingClientRect();
-      rects.push({ key, top: r.top, bottom: r.bottom });
+      rects.push({ key, top: r.top, bottom: r.bottom, splittable: !key.startsWith("split:") });
     }
     return rects;
   };
@@ -172,18 +240,21 @@ export function WorkSidebarContent({
     if ((event.target as Element | null)?.closest("[data-row-action]")) return;
     activeDragCleanupRef.current?.();
 
+    const allowSplit = !fromKey.startsWith("split:");
     const startX = event.clientX;
     const startY = event.clientY;
     let activated = false;
-    let currentInsert = fromIndex;
+    let currentTarget: VerticalDropTarget = { kind: "insert", index: fromIndex };
     let rects: VerticalRowRect[] = [];
 
     const activate = (clientY: number) => {
       if (activated) return;
       activated = true;
       rects = measureRowRects();
-      currentInsert = rects.length ? findVerticalInsertIndex(clientY, rects) : fromIndex;
-      setPointerDrag({ fromKey, fromIndex, insertIndex: currentInsert });
+      currentTarget = rects.length
+        ? findVerticalDropTarget(clientY, rects, { fromKey, allowSplit })
+        : { kind: "insert", index: fromIndex };
+      setPointerDrag({ fromKey, fromIndex, dropTarget: currentTarget });
     };
 
     const timer = window.setTimeout(() => activate(startY), LONG_PRESS_MS);
@@ -212,21 +283,28 @@ export function WorkSidebarContent({
         return;
       }
       if (!rects.length) rects = measureRowRects();
-      const nextInsert = findVerticalInsertIndex(moveEvent.clientY, rects);
-      currentInsert = nextInsert;
-      setPointerDrag({ fromKey, fromIndex, insertIndex: nextInsert });
+      const nextTarget = findVerticalDropTarget(moveEvent.clientY, rects, { fromKey, allowSplit });
+      currentTarget = nextTarget;
+      setPointerDrag({ fromKey, fromIndex, dropTarget: nextTarget });
     };
 
     const onUp = () => {
       const wasActive = activated;
-      const targetInsert = currentInsert;
+      const target = currentTarget;
       cleanup();
       setPointerDrag(null);
       if (wasActive) {
         suppressNextClickRef.current = true;
         window.setTimeout(() => { suppressNextClickRef.current = false; }, 0);
-        if (targetInsert !== fromIndex && targetInsert !== fromIndex + 1) {
-          useHelmStore.getState().reorderSidebarWork(fromKey, targetInsert);
+        if (target.kind === "split") {
+          const leftPane = splitPaneFromWorkKey(target.targetKey as SidebarWorkItemKey);
+          const rightPane = splitPaneFromWorkKey(fromKey);
+          if (leftPane && rightPane) {
+            useHelmStore.getState().splitWith(leftPane, rightPane, { activeSide: "right", activate: true });
+            onSelectItem?.();
+          }
+        } else if (target.index !== fromIndex && target.index !== fromIndex + 1) {
+          useHelmStore.getState().reorderSidebarWork(fromKey, target.index);
         }
       }
     };
@@ -255,10 +333,21 @@ export function WorkSidebarContent({
     const { id } = thread;
     const fail = (err: unknown) => state.notify(errorText(err));
     chatMenu.open(title, [
+      { action: "split", label: "Open in split view", onSelect: () => { state.openInSplitView({ kind: "chat", threadId: id }); onSelectItem?.(); } },
       { action: "top", label: "Move to top", onSelect: () => state.moveSidebarWorkToTop(`chat:${id}`) },
       ...(thread.unreadCount > 0 ? [{ action: "read", label: "Mark as read", onSelect: () => { void markThreadRead(id).catch(fail); } }] : []),
       ...(bulkActionApplies(thread, "archive") ? [{ action: "archive", label: "Archive chat", onSelect: () => { void state.bulkUpdateThreads([id], "archive").catch(fail); } }] : []),
       { action: "remove", label: "Remove from sidebar", onSelect: () => state.closeChatTab(id) },
+    ], point);
+  };
+
+  const openSplitMenu = (group: SplitGroup, leftLabel: string, rightLabel: string, point: { x: number; y: number }) => {
+    splitMenu.open("Split tab", [
+      { action: "swap", label: "Swap left & right", onSelect: () => state.swapSplitGroup(group.id) },
+      { action: "separate", label: "Separate split", onSelect: () => state.separateSplitGroup(group.id) },
+      { action: "top", label: "Move to top", onSelect: () => state.moveSidebarWorkToTop(`split:${group.id}`) },
+      { action: "close-left", label: `Close ${leftLabel}`, onSelect: () => state.closeSplitPane(group.id, "left") },
+      { action: "close-right", label: `Close ${rightLabel}`, onSelect: () => state.closeSplitPane(group.id, "right") },
     ], point);
   };
 
@@ -283,17 +372,40 @@ export function WorkSidebarContent({
     state.startNewChat();
   };
 
-  const selectTab = (tab: PodBrowserTab) => {
+  const selectTab = (tab: PodBrowserTab, altKey = false) => {
     if (consumeSuppressedClick()) return;
+    if (altKey) {
+      state.openInSplitView({ kind: "tab", tabId: tab.tabId });
+      onSelectItem?.();
+      return;
+    }
+    const split = findSplitForKey(state.splitGroups, `tab:${tab.tabId}`);
+    if (split) {
+      const side: SplitSide = split.left.kind === "tab" && split.left.tabId === tab.tabId ? "left" : "right";
+      state.activateSplitGroup(split.id, side);
+      onSelectItem?.();
+      return;
+    }
     state.openBrowser(tab.tabId);
     void state.updateBrowserTab({ tabId: tab.tabId, active: true }).catch(() => {});
     onSelectItem?.();
   };
 
-  const selectChat = (thread: Thread) => {
+  const selectChat = (thread: Thread, altKey = false) => {
     if (consumeSuppressedClick()) return;
+    if (altKey) {
+      state.openInSplitView({ kind: "chat", threadId: thread.id });
+      onSelectItem?.();
+      return;
+    }
     state.openThread(thread.id, undefined, { forceStandalone: true });
     onSelectItem?.();
+  };
+
+  const labelForSingle = (half: SidebarSingleWorkItem): string => {
+    if (half.kind === "tab") return half.tab.title?.trim() || urlHost(half.tab.url) || "New tab";
+    if (half.kind === "chat") return chatLabel(half.thread, earliestOwnerMessage(state.messages[half.thread.id])).title;
+    return "New chat";
   };
 
   const pending = { secretRequests: state.secretRequests };
@@ -312,6 +424,91 @@ export function WorkSidebarContent({
       <span className="absolute -top-[2px] left-0 size-[6px] rounded-full bg-info" />
     </div>
   );
+
+  const renderSplitHalf = (half: SidebarSingleWorkItem, side: SplitSide, group: SplitGroup, groupActive: boolean) => {
+    const label = labelForSingle(half);
+    const halfActive = groupActive && group.activeSide === side;
+    const closeThisHalf = () => state.closeSplitPane(group.id, side);
+
+    let icon: React.ReactNode;
+    let unread = false;
+    let waiting = false;
+    if (half.kind === "tab") {
+      icon = <TabFavicon tab={half.tab} size={12} />;
+    } else if (half.kind === "chat") {
+      const helmRunning = liveRunsByThread.has(half.thread.id);
+      const t3IsLive = t3Live.has(half.thread.id);
+      waiting = isWaiting(threadWaiting(pending, half.thread)) || (!t3IsLive && t3Waiting.has(half.thread.id));
+      unread = half.thread.unreadCount > 0 && !halfActive;
+      const ChatIcon = half.thread.taskId ? SquareKanban : MessageSquare;
+      icon = helmRunning ? (
+        <Spinner size={11} />
+      ) : waiting ? (
+        <span className="size-1.5 rounded-full bg-warn" title="Waiting for your input" />
+      ) : t3IsLive ? (
+        <span className="size-1.5 rounded-full bg-[#38BDF8] animate-pulse" title="T3 Code running" />
+      ) : (
+        <ChatIcon size={11} strokeWidth={1.8} className={halfActive ? "text-fg" : "text-fg-3"} />
+      );
+    } else {
+      icon = <Sparkles size={11} className="shrink-0 text-info" />;
+    }
+
+    return (
+      <div
+        data-sidebar-split-half={side}
+        data-split-half-active={halfActive ? "true" : undefined}
+        {...middleClickCloseProps(closeThisHalf)}
+        className={cx(
+          "group/half relative flex h-full min-w-0 flex-1 items-center rounded-[5px] transition-colors",
+          halfActive
+            ? "bg-active text-fg shadow-[inset_0_-1.5px_0_var(--c-info)]"
+            : groupActive
+              ? "text-fg-2 hover:bg-hover/90 hover:text-fg"
+              : "text-fg-2 hover:bg-hover hover:text-fg",
+        )}
+      >
+        <button
+          type="button"
+          aria-current={halfActive ? "page" : undefined}
+          title={`${label} (${side === "left" ? "Left" : "Right"} split pane · Middle-click to close)`}
+          onClick={() => {
+            if (consumeSuppressedClick()) return;
+            state.activateSplitGroup(group.id, side);
+            onSelectItem?.();
+          }}
+          className="flex h-full min-w-0 flex-1 items-center gap-1.5 px-1.5 text-left"
+        >
+          <span className="inline-flex size-3.5 shrink-0 items-center justify-center">{icon}</span>
+          <span className={cx("min-w-0 flex-1 truncate text-[12px]", halfActive || unread ? "font-medium text-fg" : "font-normal", half.kind === "draft" && "italic")}>
+            {label}
+          </span>
+        </button>
+        {waiting && !state.ctrlModHeld && (
+          <span className="mr-0.5 size-1.5 shrink-0 rounded-full bg-warn group-hover/half:hidden" aria-label="Waiting" />
+        )}
+        {!waiting && unread && !state.ctrlModHeld && (
+          <span className="mr-0.5 size-1.5 shrink-0 rounded-full bg-info group-hover/half:hidden" aria-label="Unread" />
+        )}
+        {!state.ctrlModHeld && (
+          <button
+            type="button"
+            data-row-action
+            data-sidebar-split-close={side}
+            title={`Close ${label}`}
+            aria-label={`Close ${label}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              closeThisHalf();
+            }}
+            className="icon-btn mr-0.5 hidden size-4 shrink-0 text-fg-3 group-hover/half:inline-flex hover:text-fg"
+          >
+            <X size={10} />
+          </button>
+        )}
+      </div>
+    );
+  };
 
   return <>
     {/* Top header: Hide sidebar (docked) OR Tabs & chats + Keep open (drawer) */}
@@ -373,7 +570,7 @@ export function WorkSidebarContent({
           >
             <span>{f.label}</span>
             {f.count > 0 && <span className="tnum font-mono text-[10px] text-fg-3">{f.count}</span>}
-            {f.unread && <span className="size-1.5 rounded-full bg-info" role="img" aria-label="Unread" />}
+            {f.unread && <span className="size-1.5 rounded-full bg-info" aria-label="Unread chats" />}
           </button>;
         })}
       </div>
@@ -401,7 +598,7 @@ export function WorkSidebarContent({
       </div>
     </div>
 
-    {/* Unified draggable Tabs & Chats list */}
+    {/* Unified draggable Tabs, Chats & Paired Split Tiles list */}
     <section
       aria-label="Tabs and chats"
       data-sidebar-work-list
@@ -438,21 +635,63 @@ export function WorkSidebarContent({
             const key = sidebarWorkItemKey(item);
             const ctrlBadge = state.ctrlModHeld ? sidebarKeycap(idx, mac) : undefined;
             const isDragging = pointerDrag?.fromKey === key;
+            const isSplitDropTarget = pointerDrag !== null
+              && pointerDrag.dropTarget.kind === "split"
+              && pointerDrag.dropTarget.targetKey === key;
             const showIndicatorBefore = pointerDrag !== null
-              && pointerDrag.insertIndex === idx
+              && pointerDrag.dropTarget.kind === "insert"
+              && pointerDrag.dropTarget.index === idx
               && pointerDrag.fromIndex !== idx
               && pointerDrag.fromIndex + 1 !== idx;
 
+            if (item.kind === "split") {
+              const { group, left, right } = item;
+              const groupActive = activeSplitGroup?.id === group.id;
+              const leftLabel = labelForSingle(left);
+              const rightLabel = labelForSingle(right);
+
+              return <div key={key}>
+                {showIndicatorBefore && dropIndicator}
+                <div
+                  data-sidebar-work-key={key}
+                  data-sidebar-split-row={group.id}
+                  data-sidebar-row-dragging={isDragging ? "true" : undefined}
+                  onPointerDown={startRowPointerReorder(key, idx)}
+                  onContextMenu={(event) => {
+                    event.preventDefault();
+                    openSplitMenu(group, leftLabel, rightLabel, { x: event.clientX, y: event.clientY });
+                  }}
+                  className={cx(
+                    "relative flex h-[34px] shrink-0 touch-none items-center gap-0.5 rounded-[7px] border p-0.5 transition-colors",
+                    groupActive
+                      ? "border-[color-mix(in_srgb,var(--c-info)_45%,transparent)] bg-surface"
+                      : "border-line bg-surface/65 hover:border-line-2",
+                    isDragging && "bg-raised/95 opacity-85 shadow-card ring-1 ring-info/60",
+                  )}
+                >
+                  {renderSplitHalf(left, "left", group, groupActive)}
+                  <span aria-hidden className="h-4 w-px shrink-0 bg-line-2" />
+                  {renderSplitHalf(right, "right", group, groupActive)}
+                  {ctrlBadge && (
+                    <span
+                      data-sidebar-ctrl-badge={ctrlBadge}
+                      className="pointer-events-none absolute top-1/2 right-1.5 z-10 inline-flex h-[17px] -translate-y-1/2 items-center rounded-[4px] border border-line-2 bg-raised px-1 font-mono text-[10px] leading-none tabular-nums text-fg shadow-card animate-fade-in"
+                    >
+                      {ctrlBadge}
+                    </span>
+                  )}
+                </div>
+              </div>;
+            }
+
             if (item.kind === "tab") {
               const { tab } = item;
-              const active = state.section === "browser" && state.activeBrowserTabId === tab.tabId;
-              const attached = state.attachedChats[attachedKeyForTab(tab.tabId)];
-              const attachedWorking = attached ? liveRunsByThread.has(attached.threadId) : false;
-              const attachedWaiting = attached
-                ? isWaiting(threadWaiting(pending, { id: attached.threadId }))
-                : false;
-              const attachedUnread = !!attached && state.threads.some((t) => t.id === attached.threadId && t.unreadCount > 0);
+              const active = state.section === "browser" && state.activeBrowserTabId === tab.tabId && !activeSplitGroup;
+              const pairedWithPlace = findSplitForKey(state.splitGroups, `tab:${tab.tabId}`);
               const label = tab.title?.trim() || urlHost(tab.url) || "New tab";
+              const closeTab = () => {
+                void state.closeBrowserTab(tab.tabId).catch((err) => state.notify(errorText(err)));
+              };
 
               return <div key={key}>
                 {showIndicatorBefore && dropIndicator}
@@ -460,11 +699,14 @@ export function WorkSidebarContent({
                   data-sidebar-work-key={key}
                   data-sidebar-tab-row={tab.tabId}
                   data-sidebar-row-dragging={isDragging ? "true" : undefined}
+                  data-sidebar-split-drop-target={isSplitDropTarget ? "true" : undefined}
                   onPointerDown={startRowPointerReorder(key, idx)}
+                  {...middleClickCloseProps(closeTab)}
                   className={cx(
                     "group relative flex h-[32px] shrink-0 touch-none items-center rounded-[7px] transition-colors",
                     active ? "bg-active text-fg" : "text-fg-2 hover:bg-hover hover:text-fg",
                     isDragging && "bg-raised/95 opacity-85 shadow-card ring-1 ring-info/60",
+                    isSplitDropTarget && "bg-info/15 text-fg ring-1 ring-dashed ring-info",
                   )}
                   onContextMenu={(event) => {
                     event.preventDefault();
@@ -478,8 +720,8 @@ export function WorkSidebarContent({
                   <button
                     type="button"
                     aria-current={active ? "page" : undefined}
-                    title={`${label}\n${tab.url}\nHold & drag to move`}
-                    onClick={() => selectTab(tab)}
+                    title={`${label}\n${tab.url}\nHold & drag to reorder or drop onto another row to split · ${mac ? "⌥" : "Alt"}+click to split · Middle-click to close`}
+                    onClick={(e) => selectTab(tab, e.altKey)}
                     className="flex h-full min-w-0 flex-1 items-center gap-2 pr-1 pl-3 text-left"
                   >
                     <span className="inline-flex size-4 shrink-0 items-center justify-center">
@@ -491,7 +733,11 @@ export function WorkSidebarContent({
                   </button>
 
                   <div className="flex shrink-0 items-center gap-1 pr-1.5">
-                    {ctrlBadge ? (
+                    {isSplitDropTarget ? (
+                      <span className="inline-flex h-[18px] items-center gap-1 rounded bg-info/20 px-1.5 text-[10px] font-medium text-info">
+                        <Columns2 size={10} /> Split
+                      </span>
+                    ) : ctrlBadge ? (
                       <span
                         data-sidebar-ctrl-badge={ctrlBadge}
                         className="inline-flex h-[17px] items-center rounded-[4px] border border-line-2 bg-raised px-1 font-mono text-[10px] leading-none tabular-nums text-fg animate-fade-in"
@@ -501,36 +747,10 @@ export function WorkSidebarContent({
                     ) : (
                       <>
                         {tab.pinned && <Pin size={10} className="shrink-0 text-fg-3 group-hover:hidden" aria-label="Pinned tab" />}
-                        {attached && (
-                          <button
-                            type="button"
-                            data-row-action
-                            data-tab-attached-chat={tab.tabId}
-                            title={attached.paneOpen ? "Hide Ask Helm chat" : "Show attached Ask Helm chat"}
-                            aria-label="Toggle attached Ask Helm chat"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              if (active) {
-                                state.toggleAttachedPane(attached.targetKey);
-                              } else {
-                                state.setAttachedPaneOpen(attached.targetKey, true);
-                                selectTab(tab);
-                              }
-                            }}
-                            className={cx(
-                              "relative inline-flex size-5 shrink-0 items-center justify-center rounded-[5px] transition-colors",
-                              attachedWaiting
-                                ? "bg-warn/15 text-warn"
-                                : attachedWorking
-                                  ? "bg-info/20 text-info animate-pulse"
-                                  : attached.paneOpen
-                                    ? "bg-info/15 text-info"
-                                    : "text-info/75 hover:bg-info/15 hover:text-info",
-                            )}
-                          >
-                            <MessageSquare size={11} />
-                            {attachedUnread && <span className="pointer-events-none absolute top-0 right-0 size-1.5 rounded-full bg-info ring-1 ring-rail" role="img" aria-label="Unread" />}
-                          </button>
+                        {pairedWithPlace && (
+                          <span title="Paired in Split View" className="inline-flex size-4 shrink-0 items-center justify-center text-info/80 group-hover:hidden">
+                            <Columns2 size={10} />
+                          </span>
                         )}
                         <button
                           type="button"
@@ -539,7 +759,7 @@ export function WorkSidebarContent({
                           aria-label={`Close ${label}`}
                           onClick={(e) => {
                             e.stopPropagation();
-                            void state.closeBrowserTab(tab.tabId).catch((err) => state.notify(errorText(err)));
+                            closeTab();
                           }}
                           className="icon-btn hidden size-5 shrink-0 text-fg-3 group-hover:inline-flex hover:text-fg"
                         >
@@ -554,7 +774,7 @@ export function WorkSidebarContent({
 
             if (item.kind === "chat") {
               const { thread } = item;
-              const active = state.section === "agents" && !state.chatDraft && state.threadId === thread.id;
+              const active = state.section === "agents" && !state.chatDraft && state.threadId === thread.id && !activeSplitGroup;
               const firstMsg = earliestOwnerMessage(state.messages[thread.id]);
               const { title } = chatLabel(thread, firstMsg);
               const helmRunning = liveRunsByThread.has(thread.id);
@@ -562,6 +782,7 @@ export function WorkSidebarContent({
               const waiting = isWaiting(threadWaiting(pending, thread)) || (!t3IsLive && t3Waiting.has(thread.id));
               const unread = thread.unreadCount > 0 && !active;
               const Icon = thread.taskId ? SquareKanban : MessageSquare;
+              const closeChat = () => state.closeChatTab(thread.id);
 
               return <div key={key}>
                 {showIndicatorBefore && dropIndicator}
@@ -569,7 +790,9 @@ export function WorkSidebarContent({
                   data-sidebar-work-key={key}
                   data-sidebar-chat-row={thread.id}
                   data-sidebar-row-dragging={isDragging ? "true" : undefined}
+                  data-sidebar-split-drop-target={isSplitDropTarget ? "true" : undefined}
                   onPointerDown={startRowPointerReorder(key, idx)}
+                  {...middleClickCloseProps(closeChat)}
                   onContextMenu={(event) => {
                     event.preventDefault();
                     openChatMenu(thread, title, { x: event.clientX, y: event.clientY });
@@ -578,6 +801,7 @@ export function WorkSidebarContent({
                     "group relative flex h-[32px] shrink-0 touch-none items-center rounded-[7px] transition-colors",
                     active ? "bg-active text-fg" : "text-fg-2 hover:bg-hover hover:text-fg",
                     isDragging && "bg-raised/95 opacity-85 shadow-card ring-1 ring-info/60",
+                    isSplitDropTarget && "bg-info/15 text-fg ring-1 ring-dashed ring-info",
                   )}
                 >
                   {active && (
@@ -586,8 +810,8 @@ export function WorkSidebarContent({
                   <button
                     type="button"
                     aria-current={active ? "page" : undefined}
-                    title={`${title}\nHold & drag to move · Right-click for options`}
-                    onClick={() => selectChat(thread)}
+                    title={`${title}\nHold & drag to move or split · ${mac ? "⌥" : "Alt"}+click to split · Middle-click to close`}
+                    onClick={(e) => selectChat(thread, e.altKey)}
                     className="flex h-full min-w-0 flex-1 items-center gap-2 pr-1 pl-3 text-left"
                   >
                     <span className="inline-flex size-4 shrink-0 items-center justify-center">
@@ -607,7 +831,11 @@ export function WorkSidebarContent({
                   </button>
 
                   <div className="flex shrink-0 items-center gap-1 pr-1.5">
-                    {ctrlBadge ? (
+                    {isSplitDropTarget ? (
+                      <span className="inline-flex h-[18px] items-center gap-1 rounded bg-info/20 px-1.5 text-[10px] font-medium text-info">
+                        <Columns2 size={10} /> Split
+                      </span>
+                    ) : ctrlBadge ? (
                       <span
                         data-sidebar-ctrl-badge={ctrlBadge}
                         className="inline-flex h-[17px] items-center rounded-[4px] border border-line-2 bg-raised px-1 font-mono text-[10px] leading-none tabular-nums text-fg animate-fade-in"
@@ -625,7 +853,7 @@ export function WorkSidebarContent({
                           aria-label={`Close ${title}`}
                           onClick={(e) => {
                             e.stopPropagation();
-                            state.closeChatTab(thread.id);
+                            closeChat();
                           }}
                           className="icon-btn hidden size-5 shrink-0 text-fg-3 group-hover:inline-flex hover:text-fg"
                         >
@@ -645,21 +873,28 @@ export function WorkSidebarContent({
                 data-sidebar-work-key={key}
                 data-sidebar-draft-row
                 data-sidebar-row-dragging={isDragging ? "true" : undefined}
+                data-sidebar-split-drop-target={isSplitDropTarget ? "true" : undefined}
                 onPointerDown={startRowPointerReorder(key, idx)}
+                {...middleClickCloseProps(() => state.closeChatDraft())}
                 className={cx(
                   "group relative flex h-[32px] shrink-0 touch-none items-center rounded-[7px] transition-colors",
-                  state.section === "agents" && state.chatDraft ? "bg-active text-fg" : "text-fg-2 hover:bg-hover hover:text-fg",
+                  state.section === "agents" && state.chatDraft && !activeSplitGroup ? "bg-active text-fg" : "text-fg-2 hover:bg-hover hover:text-fg",
                   isDragging && "bg-raised/95 opacity-85 shadow-card ring-1 ring-info/60",
+                  isSplitDropTarget && "bg-info/15 text-fg ring-1 ring-dashed ring-info",
                 )}
               >
-                {state.section === "agents" && state.chatDraft && (
+                {state.section === "agents" && state.chatDraft && !activeSplitGroup && (
                   <span aria-hidden className="pointer-events-none absolute top-1.5 bottom-1.5 left-1 w-[2px] rounded-full bg-info" />
                 )}
                 <button
                   type="button"
-                  onClick={() => {
+                  onClick={(e) => {
                     if (consumeSuppressedClick()) return;
-                    state.startNewChat();
+                    if (e.altKey) {
+                      state.openInSplitView({ kind: "draft", draftId: MAIN_CHAT_DRAFT_ID });
+                    } else {
+                      state.startNewChat();
+                    }
                     onSelectItem?.();
                   }}
                   className="flex h-full min-w-0 flex-1 items-center gap-2 pr-1 pl-3 text-left"
@@ -668,7 +903,11 @@ export function WorkSidebarContent({
                   <span className="min-w-0 flex-1 truncate text-[13px] font-medium italic">New chat</span>
                 </button>
                 <div className="flex shrink-0 items-center gap-1 pr-1.5">
-                  {ctrlBadge ? (
+                  {isSplitDropTarget ? (
+                    <span className="inline-flex h-[18px] items-center gap-1 rounded bg-info/20 px-1.5 text-[10px] font-medium text-info">
+                      <Columns2 size={10} /> Split
+                    </span>
+                  ) : ctrlBadge ? (
                     <span
                       data-sidebar-ctrl-badge={ctrlBadge}
                       className="inline-flex h-[17px] items-center rounded-[4px] border border-line-2 bg-raised px-1 font-mono text-[10px] leading-none tabular-nums text-fg animate-fade-in"
@@ -694,7 +933,8 @@ export function WorkSidebarContent({
         )}
 
         {pointerDrag !== null
-          && pointerDrag.insertIndex === visibleRows.length
+          && pointerDrag.dropTarget.kind === "insert"
+          && pointerDrag.dropTarget.index === visibleRows.length
           && pointerDrag.fromIndex !== visibleRows.length - 1
           && dropIndicator}
       </div>
@@ -723,8 +963,8 @@ export function WorkSidebarContent({
     </button>
 
     {tabMenu.menu}
-
     {chatMenu.menu}
+    {splitMenu.menu}
   </>;
 }
 

@@ -135,7 +135,7 @@ export function clampOverlayBounds(rect: OverlayRect, window?: { width: number; 
 /* ---------------------------- tab context menu ---------------------------- */
 
 export type TabMenuAction =
-  | "reload" | "duplicate" | "pin" | "mute" | "sleep" | "copy" | "close" | "close-others" | "close-right" | "reopen";
+  | "split" | "reload" | "duplicate" | "pin" | "mute" | "sleep" | "copy" | "close" | "close-others" | "close-right" | "reopen";
 
 export type TabMenuEntry = { type: "item"; action: TabMenuAction; label: string; enabled: boolean } | { type: "separator" };
 
@@ -144,10 +144,13 @@ export function tabContextMenuItems(input: {
   pinned: boolean; muted: boolean; url: string; hasOthers: boolean; hasRight: boolean; canReopen: boolean;
   /** When provided, adds a "Put tab to sleep" action (enabled when true, disabled when already sleeping or visible). */
   canSleep?: boolean;
+  /** Whether "Open in split view" is included (default true). */
+  canSplit?: boolean;
 }): TabMenuEntry[] {
   const item = (action: TabMenuAction, label: string, enabled = true): TabMenuEntry => ({ type: "item", action, label, enabled });
   const copyable = !!input.url && input.url !== "about:blank";
   return [
+    ...(input.canSplit !== false ? [item("split", "Open in split view"), { type: "separator" as const }] : []),
     item("reload", "Reload"),
     item("duplicate", "Duplicate"),
     item("pin", input.pinned ? "Unpin tab" : "Pin tab"),

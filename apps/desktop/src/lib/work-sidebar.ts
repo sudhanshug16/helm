@@ -3,14 +3,21 @@ import { sortTabs } from "./browser";
 import { hiddenAttachedThreadIds, type AttachedChatRecord, type AttachedChatsMap } from "./attached-chats";
 import { isListedChat } from "./chat-list";
 import { resolveOpenChatTabs } from "./open-chat-tabs";
+import {
+  hiddenPlaceSplitThreadIds, isSidebarSplitGroup, MAIN_CHAT_DRAFT_ID, type SplitGroup, type SplitPaneTarget,
+} from "./split-tabs";
 import { waitingT3ThreadIds } from "./t3-watches";
 
-export type SidebarWorkItem =
+export type SidebarSingleWorkItem =
   | { kind: "tab"; tab: PodBrowserTab }
   | { kind: "chat"; thread: Thread }
-  | { kind: "draft" };
+  | { kind: "draft"; draftId?: string };
 
-export type SidebarWorkItemKey = `tab:${number}` | `chat:${ThreadId}` | "draft";
+export type SidebarWorkItem =
+  | SidebarSingleWorkItem
+  | { kind: "split"; group: SplitGroup; left: SidebarSingleWorkItem; right: SidebarSingleWorkItem };
+
+export type SidebarWorkItemKey = `tab:${number}` | `chat:${ThreadId}` | "draft" | `split:${string}`;
 export type SidebarWorkFilter = "all" | "tabs" | "chats";
 
 export const SIDEBAR_WORK_ORDER_KEY = "helm.sidebarWorkOrder.v1";
@@ -18,6 +25,7 @@ export const SIDEBAR_WORK_ORDER_KEY = "helm.sidebarWorkOrder.v1";
 export function sidebarWorkItemKey(item: SidebarWorkItem): SidebarWorkItemKey {
   if (item.kind === "tab") return `tab:${item.tab.tabId}`;
   if (item.kind === "chat") return `chat:${item.thread.id}`;
+  if (item.kind === "split") return `split:${item.group.id}`;
   return "draft";
 }
 
@@ -28,6 +36,7 @@ export function isValidSidebarWorkItemKey(value: unknown): value is SidebarWorkI
     const n = Number(value.slice(4));
     return Number.isInteger(n) && n >= 0;
   }
+  if (value.startsWith("split:")) return value.length > 6;
   return value.startsWith("chat:") && value.length > 5;
 }
 
@@ -116,19 +125,66 @@ export interface SidebarWorkState {
   runs: readonly Pick<AgentRun, "threadId" | "status">[];
   secretRequests: readonly Pick<SecretRequest, "threadId" | "taskId" | "status" | "createdAt">[];
   attachedChats: AttachedChatsMap;
-  /** Persisted unified drag order across Browser tabs and standalone Chats. */
+  /** Active Split Tabs (sidebar pairs collapse into one paired tile; place-anchored chats stay with their place). */
+  splitGroups?: readonly SplitGroup[];
+  /** Persisted unified drag order across Browser tabs, standalone Chats, and Split tiles. */
   sidebarWorkOrder?: readonly SidebarWorkItemKey[];
   /** Pinned top-bar project IDs (keeps canonical project threads from duplicating top-bar tiles unless open). */
   pinnedProjectIds?: ReadonlySet<string>;
 }
 
+/** Replace one key in `order` with one or more replacement keys at the exact same slot (deduped). */
+export function replaceWorkKey(
+  order: readonly SidebarWorkItemKey[],
+  targetKey: SidebarWorkItemKey,
+  replacements: readonly SidebarWorkItemKey[],
+): SidebarWorkItemKey[] {
+  const replaceSet = new Set(replacements);
+  const idx = order.indexOf(targetKey);
+  if (idx === -1) {
+    const out = [...order];
+    for (const r of replacements) if (!out.includes(r)) out.push(r);
+    return out;
+  }
+  const before = order.slice(0, idx).filter((k) => !replaceSet.has(k));
+  const after = order.slice(idx + 1).filter((k) => !replaceSet.has(k));
+  return [...before, ...replacements, ...after];
+}
+
+function resolveSidebarSplitHalf(
+  pane: SplitPaneTarget,
+  tabById: ReadonlyMap<number, PodBrowserTab>,
+  threadById: ReadonlyMap<ThreadId, Thread>,
+): SidebarSingleWorkItem | undefined {
+  if (pane.kind === "tab") {
+    const tab = tabById.get(pane.tabId);
+    return tab ? { kind: "tab", tab } : undefined;
+  }
+  if (pane.kind === "chat") {
+    const thread = threadById.get(pane.threadId);
+    return thread ? { kind: "chat", thread } : undefined;
+  }
+  if (pane.kind === "draft") {
+    return { kind: "draft", draftId: pane.draftId };
+  }
+  return undefined;
+}
+
+function singleWorkItemKey(item: SidebarSingleWorkItem): SidebarWorkItemKey | undefined {
+  if (item.kind === "tab") return `tab:${item.tab.tabId}`;
+  if (item.kind === "chat") return `chat:${item.thread.id}`;
+  return !item.draftId || item.draftId === MAIN_CHAT_DRAFT_ID ? "draft" : undefined;
+}
+
 /**
- * Resolve the unified sidebar list where Browser Tabs and standalone Chats live side-by-side
- * as equal, freely reorderable peers, driving `⌃1–9` and `⌥⌘↑/↓` directly.
+ * Resolve the unified sidebar list where Browser Tabs, standalone Chats, and paired Split Tiles
+ * live side-by-side as equal, freely reorderable peers, driving `⌃1–9` and `⌥⌘↑/↓` directly.
  *
  * Ordering rules:
  * - Pinned tabs start at the top on initial seed, followed by active standalone chats (so chats
  *   are immediately reachable in `⌃1–9` even with 10+ browser tabs open), then regular tabs.
+ * - Paired sidebar splits collapse both halves into ONE `kind: "split"` row occupying ONE `⌃N` slot
+ *   at the earliest saved position of the split or either half.
  * - Once the user has a saved `sidebarWorkOrder`, every known item stays at its exact position;
  *   newly created unplaced items appear right below leading pinned tabs so `⌘N` / `⌘T` land in `⌃1–9`.
  */
@@ -146,6 +202,8 @@ export function resolveSidebarWorkItems(
   hasUnread: boolean;
 } {
   const tabs = sortTabs(state.browserTabs.filter((tab) => !tab.appId));
+  const tabById = new Map(tabs.map((tab) => [tab.tabId, tab]));
+  const splitGroups = state.splitGroups ?? [];
   const hiddenAttachedIds = hiddenAttachedThreadIds(
     state.attachedChats,
     state.browserTabs,
@@ -153,6 +211,7 @@ export function resolveSidebarWorkItems(
     state.runs,
     state.secretRequests,
   );
+  for (const id of hiddenPlaceSplitThreadIds(splitGroups)) hiddenAttachedIds.add(id);
 
   // Every unread chat the Dock badge counts needs a row (see `dockBadgeCount`). One attached to an open tab
   // shows on that tab; one attached to an app, or left behind by a closed tab, has no row of its own.
@@ -165,17 +224,32 @@ export function resolveSidebarWorkItems(
   // A pinned project's own chat is its top-bar tile, which shows the unread dot.
   const onPinnedTile = (thread: Thread) => isCanonicalProjectThread(thread) && !!state.pinnedProjectIds?.has(thread.projectId!);
 
-  // Filter eligible threads for standalone Chats (exclude attached tab/app chats so nothing duplicates).
+  // Filter eligible threads for standalone Chats (exclude attached & place-anchored split chats so nothing duplicates).
   const eligibleThreads = state.threads.filter((thread) => !hiddenAttachedIds.has(thread.id));
   const byId = new Map(eligibleThreads.map((thread) => [thread.id, thread]));
+  const allThreadsById = new Map(state.threads.map((thread) => [thread.id, thread]));
   const activeStandaloneId = state.threadId && byId.has(state.threadId) ? state.threadId : undefined;
   const openIds = resolveOpenChatTabs(state.openChatTabs, eligibleThreads, activeStandaloneId, Boolean(state.chatDraft));
   const chats = openIds
     .map((id) => byId.get(id))
     .filter((thread): thread is Thread => !!thread && (!onPinnedTile(thread) || thread.id === activeStandaloneId));
 
-  // Ensure any live, waiting or unread standalone thread surfaces, including chats Helm opened that the owner has not seen.
+  // Ensure any thread participating in a sidebar split group, or any live/waiting/unread standalone thread, surfaces cleanly.
   const listedIds = new Set(chats.map((chat) => chat.id));
+  for (const group of splitGroups) {
+    if (!isSidebarSplitGroup(group)) continue;
+    for (const half of [group.left, group.right]) {
+      if (half.kind === "chat" && !listedIds.has(half.threadId)) {
+        const thread = allThreadsById.get(half.threadId);
+        if (thread) {
+          chats.unshift(thread);
+          listedIds.add(thread.id);
+        }
+      }
+    }
+  }
+
+  // Ensure any live/waiting unattached standalone thread surfaces so running work is visible.
   for (const thread of eligibleThreads) {
     if (listedIds.has(thread.id)) continue;
     if (!isListedChat(thread) || onPinnedTile(thread)) continue;
@@ -189,21 +263,63 @@ export function resolveSidebarWorkItems(
 
   const hasDraft = Boolean(state.chatDraft);
 
-  // Build unified lookup of every live item.
-  const pinnedTabs = tabs.filter((tab) => tab.pinned);
-  const regularTabs = tabs.filter((tab) => !tab.pinned);
-  const pinnedTabKeys = new Set<SidebarWorkItemKey>(pinnedTabs.map((tab) => `tab:${tab.tabId}` as const));
+  // Resolve live sidebar SplitGroups (`tab/chat/draft` paired with `tab/chat/draft`) into single paired rows.
+  const pairedSingleKeys = new Set<SidebarWorkItemKey>();
+  const splitItems: { key: SidebarWorkItemKey; item: Extract<SidebarWorkItem, { kind: "split" }>; memberKeys: SidebarWorkItemKey[]; pinned: boolean }[] = [];
+  for (const group of splitGroups) {
+    if (!isSidebarSplitGroup(group)) continue;
+    const left = resolveSidebarSplitHalf(group.left, tabById, allThreadsById);
+    const right = resolveSidebarSplitHalf(group.right, tabById, allThreadsById);
+    if (!left || !right) continue;
+    const lk = singleWorkItemKey(left);
+    const rk = singleWorkItemKey(right);
+    if (lk && pairedSingleKeys.has(lk)) continue;
+    if (rk && pairedSingleKeys.has(rk)) continue;
+    const memberKeys: SidebarWorkItemKey[] = [];
+    if (lk) { pairedSingleKeys.add(lk); memberKeys.push(lk); }
+    if (rk) { pairedSingleKeys.add(rk); memberKeys.push(rk); }
+    const pinned = (left.kind === "tab" && left.tab.pinned) || (right.kind === "tab" && right.tab.pinned);
+    splitItems.push({
+      key: `split:${group.id}`,
+      item: { kind: "split", group, left, right },
+      memberKeys,
+      pinned,
+    });
+  }
+
+  // Build unified lookup of every live top-level sidebar row.
+  const pinnedTabs = tabs.filter((tab) => tab.pinned && !pairedSingleKeys.has(`tab:${tab.tabId}`));
+  const regularTabs = tabs.filter((tab) => !tab.pinned && !pairedSingleKeys.has(`tab:${tab.tabId}`));
+  const standaloneChats = chats.filter((chat) => !pairedSingleKeys.has(`chat:${chat.id}`));
+  const standaloneDraft = hasDraft && !pairedSingleKeys.has("draft");
+
+  const pinnedKeys = new Set<SidebarWorkItemKey>([
+    ...pinnedTabs.map((tab): SidebarWorkItemKey => `tab:${tab.tabId}`),
+    ...splitItems.filter((s) => s.pinned).map((s) => s.key),
+  ]);
 
   const itemByKey = new Map<SidebarWorkItemKey, SidebarWorkItem>();
-  for (const tab of tabs) itemByKey.set(`tab:${tab.tabId}`, { kind: "tab", tab });
-  for (const thread of chats) itemByKey.set(`chat:${thread.id}`, { kind: "chat", thread });
-  if (hasDraft) itemByKey.set("draft", { kind: "draft" });
+  for (const tab of tabs) {
+    const key: SidebarWorkItemKey = `tab:${tab.tabId}`;
+    if (!pairedSingleKeys.has(key)) itemByKey.set(key, { kind: "tab", tab });
+  }
+  for (const thread of standaloneChats) {
+    itemByKey.set(`chat:${thread.id}`, { kind: "chat", thread });
+  }
+  if (standaloneDraft) itemByKey.set("draft", { kind: "draft", draftId: MAIN_CHAT_DRAFT_ID });
+  const memberToSplitKey = new Map<SidebarWorkItemKey, SidebarWorkItemKey>();
+  for (const s of splitItems) {
+    itemByKey.set(s.key, s.item);
+    for (const mk of s.memberKeys) memberToSplitKey.set(mk, s.key);
+  }
 
-  // Default seed order (when no custom order matches yet): pinned tabs → draft → newest chats first → regular tabs.
-  const chatsNewestFirst = [...chats].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+  // Default seed order (when no custom order matches yet): pinned items → draft → newest chats & splits → regular tabs.
+  const chatsNewestFirst = [...standaloneChats].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   const defaultOrder: SidebarWorkItemKey[] = [
     ...pinnedTabs.map((t): SidebarWorkItemKey => `tab:${t.tabId}`),
-    ...(hasDraft ? (["draft"] as const) : []),
+    ...splitItems.filter((s) => s.pinned).map((s) => s.key),
+    ...(standaloneDraft ? (["draft"] as const) : []),
+    ...splitItems.filter((s) => !s.pinned).map((s) => s.key),
     ...chatsNewestFirst.map((c): SidebarWorkItemKey => `chat:${c.id}`),
     ...regularTabs.map((t): SidebarWorkItemKey => `tab:${t.tabId}`),
   ];
@@ -211,8 +327,9 @@ export function resolveSidebarWorkItems(
   const saved = state.sidebarWorkOrder ?? [];
   const placed: SidebarWorkItemKey[] = [];
   const placedSet = new Set<SidebarWorkItemKey>();
-  for (const key of saved) {
-    if (itemByKey.has(key) && !placedSet.has(key)) {
+  for (const rawKey of saved) {
+    const key = itemByKey.has(rawKey) ? rawKey : memberToSplitKey.get(rawKey);
+    if (key && itemByKey.has(key) && !placedSet.has(key)) {
       placed.push(key);
       placedSet.add(key);
     }
@@ -226,11 +343,11 @@ export function resolveSidebarWorkItems(
     const newUnpinned: SidebarWorkItemKey[] = [];
     for (const key of defaultOrder) {
       if (placedSet.has(key)) continue;
-      if (pinnedTabKeys.has(key)) newPinned.push(key);
+      if (pinnedKeys.has(key)) newPinned.push(key);
       else newUnpinned.push(key);
     }
     let splitAt = 0;
-    while (splitAt < placed.length && pinnedTabKeys.has(placed[splitAt]!)) splitAt++;
+    while (splitAt < placed.length && pinnedKeys.has(placed[splitAt]!)) splitAt++;
     unifiedKeys = [
       ...placed.slice(0, splitAt),
       ...newPinned,
@@ -242,21 +359,47 @@ export function resolveSidebarWorkItems(
   const items = unifiedKeys.map((key) => itemByKey.get(key)!);
   const filter = opts.filter ?? "all";
   const visibleRows = items.filter((item) => {
+    const hasTab = item.kind === "tab" || (item.kind === "split" && (item.left.kind === "tab" || item.right.kind === "tab"));
+    const hasChat = item.kind !== "tab" && (item.kind !== "split" || item.left.kind !== "tab" || item.right.kind !== "tab");
     if (filter === "tabs" || opts.chatsCollapsed) {
-      if (item.kind !== "tab") return false;
+      if (!hasTab) return false;
     }
     if (filter === "chats" || opts.tabsCollapsed) {
-      if (item.kind === "tab") return false;
+      if (!hasChat) return false;
     }
     return true;
   });
 
-  // Keep `tabs` and `chats` aligned with unified order for callers that read them directly.
-  const orderedTabs = items.filter((item): item is { kind: "tab"; tab: PodBrowserTab } => item.kind === "tab").map((item) => item.tab);
-  const orderedChats = items.filter((item): item is { kind: "chat"; thread: Thread } => item.kind === "chat").map((item) => item.thread);
+  // Keep `tabs` and `chats` aligned with unified order for callers that read them directly (including halves inside splits).
+  const orderedTabs: PodBrowserTab[] = [];
+  const orderedChats: Thread[] = [];
+  for (const item of items) {
+    if (item.kind === "tab") orderedTabs.push(item.tab);
+    else if (item.kind === "chat") orderedChats.push(item.thread);
+    else if (item.kind === "split") {
+      for (const half of [item.left, item.right]) {
+        if (half.kind === "tab") orderedTabs.push(half.tab);
+        else if (half.kind === "chat") orderedChats.push(half.thread);
+      }
+    }
+  }
 
   const hasUnread = [...unreadIds].some((id) => listedIds.has(id) || onTabRow.has(id));
   return { tabs: orderedTabs, chats: orderedChats, hasDraft, items, visibleRows, hiddenAttachedIds, hasUnread };
+}
+
+function singleItemMatchesActive(
+  item: SidebarSingleWorkItem,
+  state: { section: string; activeBrowserTabId?: number; threadId?: ThreadId; chatDraft?: boolean },
+): boolean {
+  if (state.section === "browser" && state.activeBrowserTabId !== undefined) {
+    return item.kind === "tab" && item.tab.tabId === state.activeBrowserTabId;
+  }
+  if (state.section === "agents") {
+    if (state.chatDraft) return item.kind === "draft";
+    if (state.threadId) return item.kind === "chat" && item.thread.id === state.threadId;
+  }
+  return false;
 }
 
 /**
@@ -264,16 +407,18 @@ export function resolveSidebarWorkItems(
  */
 export function activeSidebarWorkIndex(
   visibleRows: readonly SidebarWorkItem[],
-  state: { section: string; activeBrowserTabId?: number; threadId?: ThreadId; chatDraft?: boolean },
+  state: { section: string; activeBrowserTabId?: number; threadId?: ThreadId; chatDraft?: boolean; activeSplitGroupId?: string },
 ): number {
-  if (state.section === "browser" && state.activeBrowserTabId !== undefined) {
-    return visibleRows.findIndex((item) => item.kind === "tab" && item.tab.tabId === state.activeBrowserTabId);
+  if (state.activeSplitGroupId) {
+    const bySplit = visibleRows.findIndex((item) => item.kind === "split" && item.group.id === state.activeSplitGroupId);
+    if (bySplit >= 0) return bySplit;
   }
-  if (state.section === "agents") {
-    if (state.chatDraft) return visibleRows.findIndex((item) => item.kind === "draft");
-    if (state.threadId) return visibleRows.findIndex((item) => item.kind === "chat" && item.thread.id === state.threadId);
-  }
-  return -1;
+  return visibleRows.findIndex((item) => {
+    if (item.kind === "split") {
+      return singleItemMatchesActive(item.left, state) || singleItemMatchesActive(item.right, state);
+    }
+    return singleItemMatchesActive(item, state);
+  });
 }
 
 /** Step up (-1) or down (+1) through `visibleRows` cleanly, wrapping around. */

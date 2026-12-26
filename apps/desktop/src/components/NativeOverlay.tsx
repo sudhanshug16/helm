@@ -3,19 +3,45 @@ import {
   readOverlayTheme, type OverlayAction, type OverlayRect, type OverlaySlot, type OverlayState,
 } from "../lib/browser-overlays";
 import { isBrowserPopoutTarget } from "../lib/popout";
+import { visibleNativeTabIdsOf } from "../lib/split-tabs";
 import { resolveTheme, useThemePref } from "../lib/theme";
 import { useHelmStore, type HelmState } from "../store/useHelmStore";
 
 /**
- * Native tab views are hidden while a modal / palette is open, another section is on screen,
- * or the pod isn't live. Floating overlays over the viewport follow the exact same rule.
- * A Web App / Browser pop-out window shows its native page right away, before its pod connection is live
- * (the page is already loaded: popping out Slack must not flash a blank window while the shell connects).
+ * Native tab views are hidden while a modal / palette is open, another section (with no active split
+ * browser/web-app pane) is on screen, or the pod isn't live. Floating overlays over the viewport follow
+ * the exact same rule. A Web App / Browser pop-out window shows its native page right away, before its
+ * pod connection is live (the page is already loaded: popping out Slack must not flash a blank window
+ * while the shell connects).
  */
 export const nativeViewportHidden = (
-  state: Pick<HelmState, "overlayModalCount" | "section" | "mode"> & Partial<Pick<HelmState, "popoutTarget" | "nativeBrowser" | "sidebarOverlayCovering">>,
+  state: Pick<HelmState, "overlayModalCount" | "section" | "mode">
+    & Partial<Pick<HelmState, "popoutTarget" | "nativeBrowser" | "sidebarOverlayCovering" | "activeBrowserTabId" | "activeAppId" | "activeAppTabs" | "threadId" | "chatDraft" | "appsMode" | "viewDetail" | "browserTabs" | "threads" | "webApps" | "splitGroups" | "poppedOutTargets">>,
 ): boolean => {
-  if (state.overlayModalCount > 0 || state.sidebarOverlayCovering || (state.section !== "browser" && state.section !== "app")) return true;
+  if (state.overlayModalCount > 0 || state.sidebarOverlayCovering) return true;
+  if (state.section !== "browser" && state.section !== "app") {
+    // Allow Split Tabs pairing a Chat or Studio App with a Browser tab / Web App to keep the native tab visible!
+    const hasSplitNativeTab = Boolean(
+      state.splitGroups?.length
+      && visibleNativeTabIdsOf({
+        section: state.section,
+        activeBrowserTabId: state.activeBrowserTabId,
+        activeAppId: state.activeAppId,
+        activeAppTabs: state.activeAppTabs ?? {},
+        threadId: state.threadId,
+        chatDraft: state.chatDraft,
+        appsMode: state.appsMode,
+        viewDetail: state.viewDetail,
+        browserTabs: state.browserTabs ?? [],
+        threads: state.threads ?? [],
+        webApps: state.webApps ?? [],
+        splitGroups: state.splitGroups,
+        popoutTarget: state.popoutTarget,
+        poppedOutTargets: state.poppedOutTargets,
+      }).length > 0,
+    );
+    if (!hasSplitNativeTab) return true;
+  }
   if (isBrowserPopoutTarget(state.popoutTarget) && !!state.nativeBrowser) return false;
   return state.mode !== "live";
 };

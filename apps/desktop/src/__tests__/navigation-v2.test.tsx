@@ -17,7 +17,7 @@ import {
 import { AllPlacesPopover, TopPlacesBar } from "../components/TopPlacesBar";
 import { TabsChatsDrawer, WorkSidebarContent } from "../components/WorkSidebar";
 import {
-  attachedKeyForApp, attachedKeyForStudio, attachedKeyForTab, attachThreadToTargetRecord, detachThreadRecord,
+  attachedKeyForTab, attachThreadToTargetRecord, detachThreadRecord,
   handleAttachedTabClosed, hiddenAttachedThreadIds, shouldAutoHideSidebarForAsk,
 } from "../lib/attached-chats";
 import {
@@ -27,6 +27,7 @@ import {
 import { submitPointAsk } from "../lib/point-ask";
 import { findHorizontalSlot, findVerticalInsertIndex, LONG_PRESS_MS } from "../lib/pointer-reorder";
 import { useSidebarPrefs } from "../lib/sidebar-prefs";
+import { SPLIT_TABS_STORAGE_KEY } from "../lib/split-tabs";
 import { reorderSidebarWorkKeys, resolveSidebarWorkItems, SIDEBAR_WORK_ORDER_KEY, sidebarWorkItemKey } from "../lib/work-sidebar";
 import { useHelmStore, type HelmState } from "../store/useHelmStore";
 import { BrowserView } from "../views/BrowserView";
@@ -71,12 +72,14 @@ const resetNav = () => {
     localStorage.removeItem("helm.sidebar.hidden");
     localStorage.removeItem("helm.chat.openTabs");
     localStorage.removeItem(SIDEBAR_WORK_ORDER_KEY);
+    localStorage.removeItem(SPLIT_TABS_STORAGE_KEY);
   } catch { /* ignore */ }
   useSidebarPrefs.setState({ collapsed: false });
   useHelmStore.setState({
     ...initial,
     pinnedPlaces: emptyPinnedPlacesState(),
     attachedChats: {},
+    splitGroups: [],
     sidebarWorkOrder: [],
     sidebarWorkFilter: "all",
     floatingOverlayCount: 0,
@@ -247,7 +250,7 @@ describe("Attached Ask Helm chats & Point & Ask routing", () => {
     expect(afterDetach["tab:42"]).toBeUndefined();
   });
 
-  test("submitPointAsk attaches chats started on a Browser tab, Web App, or Studio App, and keeps Board/OS chats standalone", async () => {
+  test("submitPointAsk opens a first-class Split Tab on Browser tab, Web App, or Studio App, and keeps Board/OS chats standalone", async () => {
     const createdThreads: Thread[] = [];
     const fakeCall = (async (method: string, params: Record<string, unknown>) => {
       if (method === "threads.create") {
@@ -268,46 +271,58 @@ describe("Attached Ask Helm chats & Point & Ask routing", () => {
     const prTab = makeTab({ tabId: 842, title: "PR #842" });
     renderState({
       mode: "live", section: "browser", activeBrowserTabId: 842, browserTabs: [prTab], webApps: [slackApp],
-      roles: [role], defaultRoleId: roleId, call: fakeCall, threads: [], openChatTabs: [], attachedChats: {},
+      roles: [role], defaultRoleId: roleId, call: fakeCall, threads: [], openChatTabs: [], attachedChats: {}, splitGroups: [],
     });
 
-    // 1) Asked on a Helm Browser tab → attached to tab:842 with Ask Helm pane open.
+    // 1) Asked on a Helm Browser tab → paired in a Split Tab (`tab:842 | chat:<id>`).
     await submitPointAsk({
       sessionId: "s_tab", text: "Is this safe to merge?",
       target: { kind: "screen", source: "helm-tab", bounds: { x: 0, y: 0, width: 800, height: 600 }, tabId: 842, url: prTab.url, windowTitle: "PR #842" },
     });
     const tabThread = createdThreads.at(-1)!;
-    expect(useHelmStore.getState().attachedChats[attachedKeyForTab(842)]).toMatchObject({
-      kind: "tab", tabId: 842, threadId: tabThread.id, paneOpen: true,
-    });
-    // Opening that thread (e.g. from ⌘P) navigates back to tab 842 with its pane open!
+    expect(useHelmStore.getState().splitGroups).toEqual([
+      expect.objectContaining({
+        left: { kind: "tab", tabId: 842 },
+        right: { kind: "chat", threadId: tabThread.id },
+        activeSide: "right",
+      }),
+    ]);
+    // Opening that thread (e.g. from ⌘P) navigates right back into that Split Tab!
     useHelmStore.getState().navigate("board");
     useHelmStore.getState().openThread(tabThread.id);
-    expect(useHelmStore.getState()).toMatchObject({ section: "browser", activeBrowserTabId: 842 });
-    expect(useHelmStore.getState().attachedChats[attachedKeyForTab(842)]?.paneOpen).toBe(true);
+    expect(useHelmStore.getState()).toMatchObject({ section: "agents", threadId: tabThread.id });
+    expect(useHelmStore.getState().splitGroups[0]?.activeSide).toBe("right");
 
-    // 2) Asked on a Web App (Slack) → attached to app:app_slack.
+    // 2) Asked on a Web App (Slack) → paired in a Split Tab (`app:app_slack | chat:<id>`).
     await submitPointAsk({
       sessionId: "s_app", text: "Summarize this thread",
       target: { kind: "screen", source: "helm-tab", bounds: { x: 0, y: 0, width: 800, height: 600 }, tabId: 10, appId: "app_slack", appName: "Slack", windowTitle: "Slack | #ops" },
     });
     const appThread = createdThreads.at(-1)!;
-    expect(useHelmStore.getState().attachedChats[attachedKeyForApp("app_slack")]).toMatchObject({
-      kind: "app", appId: "app_slack", threadId: appThread.id, paneOpen: true,
-    });
+    expect(useHelmStore.getState().splitGroups).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        left: { kind: "app", appId: "app_slack" },
+        right: { kind: "chat", threadId: appThread.id },
+        activeSide: "right",
+      }),
+    ]));
 
-    // 3) Asked on a Studio App → attached to studio:app_crm.
+    // 3) Asked on a Studio App → paired in a Split Tab (`studio:app_crm | chat:<id>`).
     useHelmStore.setState({ section: "apps", appsMode: "apps", viewDetail: { section: "apps", entityId: "app_crm", title: "Customer CRM" } });
     await submitPointAsk({
       sessionId: "s_studio", text: "Add a revenue chart",
       target: { kind: "screen", source: "helm-shell", bounds: { x: 0, y: 0, width: 800, height: 600 }, appName: "Helm", windowTitle: "Customer CRM" },
     });
     const studioThread = createdThreads.at(-1)!;
-    expect(useHelmStore.getState().attachedChats[attachedKeyForStudio("app_crm")]).toMatchObject({
-      kind: "studio", studioAppId: "app_crm", threadId: studioThread.id, paneOpen: true,
-    });
+    expect(useHelmStore.getState().splitGroups).toEqual(expect.arrayContaining([
+      expect.objectContaining({
+        left: { kind: "studio", studioAppId: "app_crm", title: "Customer CRM" },
+        right: { kind: "chat", threadId: studioThread.id },
+        activeSide: "right",
+      }),
+    ]));
 
-    // 4) Asked on Helm Board → standalone chat (NOT attached, added to openChatTabs!).
+    // 4) Asked on Helm Board → standalone chat (NOT split, added to openChatTabs!).
     useHelmStore.setState({ section: "board", viewDetail: undefined });
     await submitPointAsk({
       sessionId: "s_board", text: "Prioritize my backlog",
@@ -315,7 +330,9 @@ describe("Attached Ask Helm chats & Point & Ask routing", () => {
     });
     const boardThread = createdThreads.at(-1)!;
     expect(useHelmStore.getState().openChatTabs).toContain(boardThread.id);
-    expect(Object.values(useHelmStore.getState().attachedChats).some((r) => r.threadIds.includes(boardThread.id))).toBe(false);
+    expect(useHelmStore.getState().splitGroups.some((g) =>
+      (g.left.kind === "chat" && g.left.threadId === boardThread.id) || (g.right.kind === "chat" && g.right.threadId === boardThread.id),
+    )).toBe(false);
   });
 
   test("narrow-viewport auto-hide heuristic triggers on MacBook Air widths (1280px) and stays open on wide screens (1440px)", () => {
@@ -558,21 +575,27 @@ describe("Interactive UI: All places, hidden sidebar drawer & AttachedAskPane", 
     expect(container.querySelector("[data-tabs-chats-trigger]")).toBeNull();
   });
 
-  test("clicking Ask Helm button in BrowserView toggles AttachedAskPane right beside the page", async () => {
+  test("clicking Ask Helm button in BrowserView opens a normal Split Tab right beside the page", async () => {
     const prTab = makeTab({ tabId: 842, title: "PR #842 Fix retry logic" });
     useHelmStore.setState({
       mode: "live", section: "browser", activeBrowserTabId: 842, browserTabs: [prTab],
-      nativeBrowser: fakeNative, roles: [role], defaultRoleId: roleId, threads: [], attachedChats: {},
+      nativeBrowser: fakeNative, roles: [role], defaultRoleId: roleId, threads: [], attachedChats: {}, splitGroups: [],
     });
     const { container } = await dom.mount(<BrowserView />);
-    expect(container.querySelector("[data-attached-ask-pane]")).toBeNull();
+    expect(useHelmStore.getState().splitGroups).toHaveLength(0);
 
     await click(container.querySelector<HTMLButtonElement>("[data-toolbar-ask-helm]")!);
-    expect(container.querySelector('[data-attached-ask-pane="tab:842"]')).toBeTruthy();
-    expect(container.textContent).toContain("About PR #842 Fix retry logic");
+    const splits = useHelmStore.getState().splitGroups;
+    expect(splits).toHaveLength(1);
+    expect(splits[0]).toMatchObject({
+      left: { kind: "tab", tabId: 842 },
+      right: { kind: "draft" },
+      activeSide: "right",
+    });
 
-    await click(container.querySelector<HTMLButtonElement>("[data-ask-pane-close]")!);
-    expect(container.querySelector("[data-attached-ask-pane]")).toBeNull();
+    // Clicking Ask Helm again while the peer is still an empty draft cleanly toggles the split off.
+    await click(container.querySelector<HTMLButtonElement>("[data-toolbar-ask-helm]")!);
+    expect(useHelmStore.getState().splitGroups).toHaveLength(0);
   });
 
   test("long-pressing and dragging a Top Place tile swaps slots without navigating; right-click engages floating overlay", async () => {

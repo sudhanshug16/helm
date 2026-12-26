@@ -21,7 +21,7 @@ import {
 } from "@helm/protocol";
 import { cx, Modal, Spinner } from "../../components/ui";
 import { SidebarDrawerTrigger } from "../../components/WorkSidebar";
-import { attachedKeyForStudio } from "../../lib/attached-chats";
+import { findSplitForKey, otherSplitSide, splitSideOfKey } from "../../lib/split-tabs";
 import { useHelmStore } from "../../store/useHelmStore";
 import type { StudioApi, StudioGetResult } from "./api";
 import { type Anchor, anchorKey, attachmentTarget, pageChat, useAsk, working } from "./ask";
@@ -463,12 +463,17 @@ export function StudioEditor(props: EditorProps) {
   appNames[activeDoc.id] = activeDoc.name;
   const siteNames = Object.fromEntries(props.sites.map((s) => [s.id, s.name]));
 
-  const studioKey = attachedKeyForStudio(draft.id);
-  const studioAskOpen = useHelmStore((s) => !s.popoutTarget && Boolean(s.attachedChats[studioKey]?.paneOpen || s.askDraftTargetKey === studioKey));
+  const studioAskOpen = useHelmStore((s) => {
+    if (s.popoutTarget) return false;
+    const hit = findSplitForKey(s.splitGroups, `studio:${draft.id}`);
+    if (!hit) return false;
+    const side = splitSideOfKey(hit, `studio:${draft.id}`);
+    if (!side) return false;
+    const peer = hit[otherSplitSide(side)];
+    return peer.kind === "chat" || peer.kind === "draft";
+  });
   const toggleStudioAsk = () => {
-    const s = useHelmStore.getState();
-    if (studioAskOpen) s.closeAskPaneForTarget(studioKey);
-    else s.openAskPaneForTarget(studioKey);
+    useHelmStore.getState().openAskSplitForTarget({ kind: "studio", studioAppId: draft.id, title: draft.name });
   };
 
   return <div ref={rootRef} onKeyDown={onKeyDown} className="@container/studio relative flex min-h-0 flex-1 flex-col bg-canvas" data-studio-editor data-studio-mode={mode}>

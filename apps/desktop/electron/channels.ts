@@ -164,6 +164,8 @@ export const EVENTS = {
   browserOverlayAction: "helm-browser-overlay-action",
   /** An item picked from the native tab right-click menu. */
   browserTabContextAction: "helm-browser-tab-context-action",
+  /** A visible native tab received focus (used to sync active pane highlight in Split Tabs). */
+  browserTabFocused: "helm-browser-tab-focused",
   /** Main → shell: a Slack tab's signed-in session appeared or changed (payload holds secrets: forward to the pod only). */
   slackSessionDetected: "helm-slack-session-detected",
   /** Main → overlay page: the latest render state. */

@@ -18,7 +18,7 @@ export function SidebarDrawerTrigger({ className }: { className?: string } = {})
   const {
     popoutTarget, autoHidden, drawerOpen, toggleDrawer,
     browserTabs, webApps, threads, openChatTabs, threadId, chatDraft, runs, secretRequests, attachedChats,
-    pinnedPlaces, projects, sidebarOrder, sidebarWorkOrder,
+    pinnedPlaces, projects, sidebarOrder, sidebarWorkOrder, splitGroups,
   } = useHelmStore(useShallow((s) => ({
     popoutTarget: s.popoutTarget,
     autoHidden: s.sidebarAutoHiddenForAsk,
@@ -37,6 +37,7 @@ export function SidebarDrawerTrigger({ className }: { className?: string } = {})
     projects: s.projects,
     sidebarOrder: s.sidebarOrder,
     sidebarWorkOrder: s.sidebarWorkOrder,
+    splitGroups: s.splitGroups,
   })));
 
   const sidebarHidden = collapsed || autoHidden;
@@ -45,10 +46,10 @@ export function SidebarDrawerTrigger({ className }: { className?: string } = {})
     const slots = resolvePlaceSlots(pinnedPlaces, webApps, projects, sidebarOrder);
     const pinnedProjectIds = new Set(slots.filter((k): k is `project:${string}` => !!k && k.startsWith("project:")).map((k) => k.slice(8)));
     const { items, hasUnread } = resolveSidebarWorkItems({
-      browserTabs, webApps, threads, openChatTabs, threadId, chatDraft, runs, secretRequests, attachedChats, sidebarWorkOrder, pinnedProjectIds,
+      browserTabs, webApps, threads, openChatTabs, threadId, chatDraft, runs, secretRequests, attachedChats, splitGroups, sidebarWorkOrder, pinnedProjectIds,
     });
     return { count: items.length, hasUnread };
-  }, [sidebarHidden, popoutTarget, pinnedPlaces, webApps, projects, sidebarOrder, sidebarWorkOrder, browserTabs, threads, openChatTabs, threadId, chatDraft, runs, secretRequests, attachedChats]);
+  }, [sidebarHidden, popoutTarget, pinnedPlaces, webApps, projects, sidebarOrder, sidebarWorkOrder, splitGroups, browserTabs, threads, openChatTabs, threadId, chatDraft, runs, secretRequests, attachedChats]);
 
   if (popoutTarget || !sidebarHidden) return null;
 
