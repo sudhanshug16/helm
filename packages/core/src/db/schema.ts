@@ -995,6 +995,41 @@ ALTER TABLE t3_mcp_watches ADD COLUMN title TEXT;
 CREATE INDEX IF NOT EXISTS idx_t3_mcp_watches_helm_thread ON t3_mcp_watches(helm_thread_id, updated_at DESC);
 `;
 
+/**
+ * v17 — project context chats (`threads.project_id`) + generic chat links (`thread_links`, replicated)
+ * and pod-local watcher/dedupe state (`thread_link_watch_state`, NOT replicated).
+ */
+const M017_PROJECTS_AND_THREAD_LINKS = `
+ALTER TABLE threads ADD COLUMN project_id TEXT;
+CREATE INDEX IF NOT EXISTS idx_threads_project ON threads(project_id, status, updated_at);
+
+CREATE TABLE IF NOT EXISTS thread_links (
+  id TEXT PRIMARY KEY,
+  thread_id TEXT NOT NULL REFERENCES threads(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL,
+  external_id TEXT NOT NULL,
+  url TEXT,
+  title TEXT NOT NULL DEFAULT '',
+  status TEXT,
+  meta_json TEXT NOT NULL DEFAULT '{}',
+  watch_enabled INTEGER NOT NULL DEFAULT 1,
+  created_by TEXT NOT NULL DEFAULT 'owner',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  removed_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_thread_links_thread ON thread_links(thread_id, updated_at DESC) WHERE removed_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_thread_links_kind_ext ON thread_links(kind, external_id) WHERE removed_at IS NULL;
+
+CREATE TABLE IF NOT EXISTS thread_link_watch_state (
+  link_id TEXT PRIMARY KEY,
+  cursor TEXT,
+  seen_ids_json TEXT NOT NULL DEFAULT '[]',
+  last_checked_at TEXT,
+  last_error TEXT
+);
+`;
+
 export const MIGRATIONS: readonly Migration[] = [
   { version: 1, name: "core", sql: M001_CORE },
   { version: 2, name: "projects", sql: M002_PROJECTS },
@@ -1050,6 +1085,7 @@ export const MIGRATIONS: readonly Migration[] = [
   { version: 14, name: "single canonical Helm agent", sql: M014_SINGLE_AGENT },
   { version: 15, name: "pod-local T3 Code MCP run watches", sql: M015_T3_MCP_WATCHES },
   { version: 16, name: "T3 Code watch status and title", sql: M016_T3_WATCH_STATUS },
+  { version: 17, name: "project context chats and generic thread links", sql: M017_PROJECTS_AND_THREAD_LINKS },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1]?.version ?? 0;

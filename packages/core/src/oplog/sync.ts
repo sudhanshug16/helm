@@ -32,6 +32,7 @@ export const SYNCED_TABLES = {
   task_messages: "id",
   threads: "id",
   thread_messages: "id",
+  thread_links: "id",
   agent_runs: "id",
   decisions: "id",
   allowances: "id",

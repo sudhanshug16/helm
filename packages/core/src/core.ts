@@ -10,6 +10,7 @@ import {
   MESH_TABS_SETTING_PREFIX,
   RETIRED_INSTRUCTION_HASHES,
   newId,
+  projectThreadId,
   PROTOCOL_VERSION,
   REPLICATION_EVENT_LIMIT,
   type AgentId,
@@ -42,6 +43,10 @@ import {
   type TaskUpdateInput,
   type Thread,
   type ThreadBulkAction,
+  type ThreadLink,
+  type ThreadLinkAttachInput,
+  type ThreadLinkListInput,
+  type ThreadLinkUpdateInput,
   type ThreadMessage,
 } from "@helm/protocol";
 import { HelmDatabase } from "./db/database";
@@ -72,6 +77,7 @@ import {
   type TaskMeta,
 } from "./repositories/tasks";
 import { ThreadRepository, type CreateThreadInput, type PostMessageInput, type PostTaskMessageInput } from "./repositories/threads";
+import { ThreadLinkRepository } from "./repositories/thread-links";
 import { systemClock, utcDay, type Clock } from "./util/clock";
 import { conflict, HelmError, notFound } from "./util/errors";
 
@@ -111,7 +117,7 @@ const POD_ID_META = "pod_id";
 const SEEDED_META = "seeded_default_roles";
 export { REPLICATION_EVENT_LIMIT };
 const LIVE_REPLICATION_TABLES = new Set<SyncedTable>(["agent_runs", "agent_roles", "decisions", "connectors", "projects", "skills", "user_habits"]);
-const DETAIL_REPLICATION_TABLES = new Set<SyncedTable>(["tasks", "threads", "thread_messages", "task_messages", "allowances", "allowance_uses", "matters"]);
+const DETAIL_REPLICATION_TABLES = new Set<SyncedTable>(["tasks", "threads", "thread_messages", "thread_links", "task_messages", "allowances", "allowance_uses", "matters"]);
 
 /**
  * How connected clients learn about a small synced change to each table: `events` when the events from
@@ -121,6 +127,7 @@ export const SYNCED_TABLE_REFRESH: Record<SyncedTable, "events" | "reload"> = {
   tasks: "events",
   threads: "events",
   thread_messages: "events",
+  thread_links: "events",
   task_messages: "events",
   agent_runs: "events",
   decisions: "events",
@@ -183,6 +190,7 @@ export class HelmCore {
   readonly roles: RoleRepository;
   readonly projects: ProjectRepository;
   readonly threads: ThreadRepository;
+  readonly threadLinks: ThreadLinkRepository;
   readonly tasks: TaskRepository;
   readonly runs: RunRepository;
   readonly events: EventRepository;
@@ -231,6 +239,7 @@ export class HelmCore {
     this.roles = new RoleRepository(ctx);
     this.projects = new ProjectRepository(ctx);
     this.threads = new ThreadRepository(ctx, this.roles);
+    this.threadLinks = new ThreadLinkRepository(ctx);
     this.tasks = new TaskRepository(ctx, this.threads);
     this.runs = new RunRepository(ctx, this.roles);
     this.mesh = new MeshRepository(ctx, opts.podOfflineAfterMs);
@@ -357,9 +366,27 @@ export class HelmCore {
   }
 
   updateProject(input: ProjectUpdateInput): Project {
+    const before = this.projects.require(input.id);
     const project = this.projects.update(input);
+    if (project.name !== before.name || project.description !== before.description) {
+      this.memory.bumpMemoryRev();
+    }
     this.emit({ type: "project.updated", project });
+    if (project.name !== before.name) {
+      const canonicalId = projectThreadId(project.id);
+      if (this.threads.get(canonicalId)) {
+        this.retitleThread(canonicalId, project.name);
+      }
+    }
     return project;
+  }
+
+  /** Ensure and return a project's canonical context chat (unarchiving it if archived). */
+  ensureProjectThread(projectId: string): Thread {
+    const { thread, created, restored } = this.threads.ensureProjectThreadWithResult(projectId);
+    if (created) this.emit({ type: "thread.created", thread });
+    else if (restored) this.emit({ type: "thread.updated", thread });
+    return thread;
   }
 
   /** Archive (default) or restore a project. Tasks, decisions and memory in it are untouched. */
@@ -668,6 +695,39 @@ export class HelmCore {
     const { thread, created } = this.threads.ensureRoleMainThreadWithResult(roleId);
     if (created) this.emit({ type: "thread.created", thread });
     return thread;
+  }
+
+  /* ======================================================================== */
+  /* Thread links (external objects attached to chats)                        */
+  /* ======================================================================== */
+
+  listThreadLinks(q: ThreadLinkListInput = {}): ThreadLink[] {
+    return this.threadLinks.list(q);
+  }
+
+  getThreadLink(id: string, opts?: { includeRemoved?: boolean }): ThreadLink | undefined {
+    return this.threadLinks.get(id, opts);
+  }
+
+  attachThreadLink(input: ThreadLinkAttachInput): { link: ThreadLink; created: boolean } {
+    const result = this.threadLinks.attach(input);
+    this.emit({ type: "thread.link.updated", link: result.link });
+    return result;
+  }
+
+  updateThreadLink(id: string, patch: Omit<ThreadLinkUpdateInput, "id">): ThreadLink {
+    const link = this.threadLinks.update(id, patch);
+    this.emit({ type: "thread.link.updated", link });
+    return link;
+  }
+
+  removeThreadLink(id: string): ThreadLink {
+    const before = this.threadLinks.get(id, { includeRemoved: true });
+    const link = this.threadLinks.remove(id);
+    if (!before?.removedAt) {
+      this.emit({ type: "thread.link.removed", linkId: link.id, threadId: link.threadId });
+    }
+    return link;
   }
 
   /* ======================================================================== */
@@ -1146,6 +1206,16 @@ export class HelmCore {
           }
           break;
         }
+        case "thread_links": {
+          const link = this.threadLinks.get(id, { includeRemoved: true });
+          if (!link) break;
+          if (link.removedAt && !before?.removed_at) {
+            events.push({ type: "thread.link.removed", linkId: link.id, threadId: link.threadId });
+          } else if (!link.removedAt) {
+            events.push({ type: "thread.link.updated", link });
+          }
+          break;
+        }
         case "allowances":
           allowances.add(id);
           break;
@@ -1179,6 +1249,9 @@ export class HelmCore {
         case "projects": {
           const project = this.projects.get(id);
           if (!project) break;
+          if (!before || before.name !== project.name || before.description !== project.description) {
+            this.memory.bumpMemoryRev();
+          }
           events.push({
             type: !before ? "project.created" : project.archivedAt && !before.archived_at ? "project.archived" : "project.updated",
             project,

@@ -1,4 +1,6 @@
 import { z } from "zod";
+import { HubWebhookSourceId } from "./ids";
+import { ThreadLinkKind } from "./thread-links";
 
 /**
  * Helm Hub — an optional, self-hosted team server a pod can connect to for
@@ -146,6 +148,8 @@ export const HubQueuedEventSchema = z.object({
   /** Dotted topic (e.g. `github.pull_request.opened`) matched by automation webhook triggers. */
   topic: z.string().min(1),
   source: z.string(),
+  /** Optional `hub_webhook_sources.id` that accepted this event. */
+  sourceId: z.string().nullable().optional(),
   scope: HubEventScopeSchema,
   payload: z.record(z.string(), z.unknown()),
   headers: z.record(z.string(), z.string()),
@@ -937,3 +941,83 @@ export const HubBirdseyeUsageOverviewSchema = z.object({
   users: z.array(HubBirdseyeUserRowSchema),
 });
 export type HubBirdseyeUsageOverview = z.infer<typeof HubBirdseyeUsageOverviewSchema>;
+
+/* -------------------------------------------------------------------------- */
+/* Named Hub Webhook Sources (`POST /webhooks/:slug`, `/api/webhook-sources`) */
+/* -------------------------------------------------------------------------- */
+
+export const HubWebhookSourceKindSchema = z.enum(["github", "slack", "generic"]);
+export type HubWebhookSourceKind = z.infer<typeof HubWebhookSourceKindSchema>;
+export const HubWebhookSourceKind = HubWebhookSourceKindSchema;
+
+export const HubWebhookSourceSlugSchema = z
+  .string()
+  .trim()
+  .regex(/^[a-z0-9][a-z0-9_-]{1,63}$/, "slug must be 2–64 lowercase letters, digits, - or _");
+export type HubWebhookSourceSlug = z.infer<typeof HubWebhookSourceSlugSchema>;
+
+/** A named, signature-verified webhook ingress source hosted on Helm Hub. Never carries the raw signing secret. */
+export const HubWebhookSourceSchema = z.object({
+  id: HubWebhookSourceId,
+  slug: HubWebhookSourceSlugSchema,
+  name: z.string().trim().min(1).max(120),
+  kind: HubWebhookSourceKindSchema,
+  scope: HubEventScopeSchema,
+  userId: z.string().min(1).nullable().optional(),
+  hasSecret: z.boolean(),
+  signatureHeader: z.string().trim().min(1).max(120).nullable().optional(),
+  defaultTopic: z.string().max(200).default(""),
+  linkKind: ThreadLinkKind.nullable().optional(),
+  externalIdPath: z.string().trim().min(1).max(200).nullable().optional(),
+  enabled: z.boolean().default(true),
+  webhookUrl: z.string().min(1),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type HubWebhookSource = z.infer<typeof HubWebhookSourceSchema>;
+export const HubWebhookSource = HubWebhookSourceSchema;
+
+export const HubWebhookSourceCreateInputSchema = z.object({
+  name: z.string().trim().min(1).max(120),
+  /** Auto-slugified from `name` on the Hub when omitted. */
+  slug: HubWebhookSourceSlugSchema.optional(),
+  kind: HubWebhookSourceKindSchema,
+  scope: HubEventScopeSchema.default("personal"),
+  /** Optional signing secret (stored write-only on the Hub; never returned by list/get). */
+  secret: z.string().min(1).max(512).optional(),
+  /** Ask the Hub to generate a strong random secret and return it once on creation. */
+  generateSecret: z.boolean().optional(),
+  signatureHeader: z.string().trim().min(1).max(120).optional(),
+  defaultTopic: z.string().trim().max(200).optional(),
+  linkKind: ThreadLinkKind.optional(),
+  externalIdPath: z.string().trim().min(1).max(200).optional(),
+  enabled: z.boolean().default(true),
+});
+export type HubWebhookSourceCreateInput = z.input<typeof HubWebhookSourceCreateInputSchema>;
+export const HubWebhookSourceCreateInput = HubWebhookSourceCreateInputSchema;
+
+export const HubWebhookSourceUpdateInputSchema = z
+  .object({
+    id: HubWebhookSourceId,
+    name: z.string().trim().min(1).max(120).optional(),
+    enabled: z.boolean().optional(),
+    /** Provide a new secret to rotate it, or `null` to clear secret verification. */
+    secret: z.string().min(1).max(512).nullish(),
+    signatureHeader: z.string().trim().min(1).max(120).nullish(),
+    defaultTopic: z.string().trim().max(200).optional(),
+    linkKind: ThreadLinkKind.nullish(),
+    externalIdPath: z.string().trim().min(1).max(200).nullish(),
+  })
+  .refine(
+    (v) =>
+      v.name !== undefined ||
+      v.enabled !== undefined ||
+      v.secret !== undefined ||
+      v.signatureHeader !== undefined ||
+      v.defaultTopic !== undefined ||
+      v.linkKind !== undefined ||
+      v.externalIdPath !== undefined,
+    { message: "update must change at least one field" },
+  );
+export type HubWebhookSourceUpdateInput = z.input<typeof HubWebhookSourceUpdateInputSchema>;
+export const HubWebhookSourceUpdateInput = HubWebhookSourceUpdateInputSchema;

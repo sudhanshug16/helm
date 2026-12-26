@@ -110,6 +110,7 @@ export const Thread = z
     id: ThreadId,
     roleId: AgentId,
     taskId: TaskId.optional(),
+    projectId: ProjectId.optional(),
     title: z.string(),
     kind: ThreadKind,
     /** Optional redacted list preview for automatically titled chats. Never persisted. */

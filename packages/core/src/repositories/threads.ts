@@ -1,12 +1,15 @@
 import {
   Attachment,
   DEFAULT_MAIN_AGENT_ID,
+  isCanonicalProjectThread,
   newId,
+  projectThreadId,
   Thread as ThreadSchema,
   ThreadId as ThreadIdSchema,
   type AgentId,
   type AuthorType,
   MessageId,
+  type ProjectId,
   type RunId,
   type TaskId,
   type TaskThreadMessage,
@@ -30,6 +33,7 @@ interface ThreadRow {
   id: string;
   role_id: string;
   task_id: string | null;
+  project_id: string | null;
   title: string;
   kind: string;
   parent_thread_id: string | null;
@@ -79,6 +83,7 @@ const threadFromRow = (r: ThreadRow): Thread =>
     id: r.id as ThreadId,
     roleId: r.role_id as AgentId,
     taskId: opt(r.task_id) as TaskId | undefined,
+    projectId: opt(r.project_id) as ProjectId | undefined,
     title: r.title,
     kind: r.kind as ThreadKind,
     handoff: r.handoff_json ? JSON.parse(r.handoff_json) : undefined,
@@ -148,6 +153,7 @@ export interface CreateThreadInput {
   title?: string;
   kind?: ThreadKind;
   taskId?: string;
+  projectId?: ProjectId;
   parentThreadId?: string;
   handoff?: Thread["handoff"];
   branchFromMessageId?: string;
@@ -228,13 +234,14 @@ export class ThreadRepository {
   }
 
   list(
-    q: { taskId?: string; status?: ThreadStatus; kind?: ThreadKind; includeQuestions?: boolean; limit?: number; cursor?: string } = {},
+    q: { taskId?: string; projectId?: string; status?: ThreadStatus; kind?: ThreadKind; includeQuestions?: boolean; limit?: number; cursor?: string } = {},
   ): { items: Thread[]; nextCursor?: string } {
     const limit = q.limit ?? 50;
     const offset = decodeCursor(q.cursor);
     const where: string[] = [];
     const params: SqlParam[] = [];
     if (q.taskId) (where.push("task_id = ?"), params.push(q.taskId));
+    if (q.projectId) (where.push("project_id = ?"), params.push(q.projectId));
     if (q.status) (where.push("status = ?"), params.push(q.status));
     if (q.kind) (where.push("kind = ?"), params.push(q.kind));
     // Hidden `system_internal` threads (AgentRuntime.complete) are listed only when asked for by kind.
@@ -387,6 +394,7 @@ export class ThreadRepository {
       kind: row.kind as ThreadKind,
       roleId: row.role_id as AgentId,
       taskId: opt(row.task_id) as TaskId | undefined,
+      projectId: opt(row.project_id) as ProjectId | undefined,
       messageId: message?.id as MessageId | undefined,
       snippet: message ? threadSearchSnippet(message.content, tokens) : undefined,
       updatedAt: row.updated_at,
@@ -415,11 +423,16 @@ export class ThreadRepository {
 
   private insertThread(input: CreateThreadInput, id = newId("thread"), opts: { seed?: boolean } = {}): Thread {
     const kind = input.kind ?? "side_chat";
-    const allowUnassigned = kind === "task_thread" && input.roleId === ThreadRepository.UNASSIGNED_TASK_ROLE_ID;
+    const allowUnassigned =
+      (kind === "task_thread" || isCanonicalProjectThread({ id, projectId: input.projectId })) &&
+      input.roleId === ThreadRepository.UNASSIGNED_TASK_ROLE_ID;
     const role = allowUnassigned ? undefined : this.roles.require(DEFAULT_MAIN_AGENT_ID);
     if (input.branchFromMessageId && !input.parentThreadId) throw badRequest("branchFromMessageId requires parentThreadId");
     if (input.taskId && !this.ctx.db.get("SELECT 1 FROM tasks WHERE id = ?", input.taskId)) {
       throw notFound("task", input.taskId);
+    }
+    if (input.projectId && !this.ctx.db.get("SELECT 1 FROM projects WHERE id = ? AND deleted_at IS NULL", input.projectId)) {
+      throw notFound("project", input.projectId);
     }
     return this.ctx.db.tx(() => {
       if (input.parentThreadId) this.require(input.parentThreadId);
@@ -430,6 +443,7 @@ export class ThreadRepository {
         id,
         role_id: role?.id ?? ThreadRepository.UNASSIGNED_TASK_ROLE_ID,
         task_id: input.taskId ?? null,
+        project_id: input.projectId ?? null,
         title: input.title ?? "",
         kind,
         ...(input.handoff && { handoff_json: JSON.stringify(input.handoff) }),
@@ -450,7 +464,7 @@ export class ThreadRepository {
     });
   }
 
-  /** Fork `threadId` at `branchFromMessageId` into a new side chat (inherits role and task). */
+  /** Fork `threadId` at `branchFromMessageId` into a new side chat (inherits role, task, and project). */
   branch(threadId: string, branchFromMessageId: string, opts: { title?: string } = {}): Thread {
     const parent = this.require(threadId);
     return this.create({
@@ -458,6 +472,7 @@ export class ThreadRepository {
       title: opts.title ?? (parent.title ? `${parent.title} (branch)` : "Branch"),
       kind: "side_chat",
       taskId: parent.taskId,
+      projectId: parent.projectId,
       parentThreadId: parent.id,
       branchFromMessageId,
     });
@@ -499,6 +514,51 @@ export class ThreadRepository {
       const thread = this.insertThread({ roleId, kind: "role_main", title: role.name }, id, opts);
       return { thread, created: true };
     });
+  }
+
+  /**
+   * Ensure and return a project's canonical context chat (deterministic `thr_<project-ulid>`,
+   * `kind: "side_chat"`, `projectId`), unarchiving it if it was previously archived.
+   */
+  ensureProjectThreadWithResult(projectId: string): { thread: Thread; created: boolean; restored: boolean } {
+    return this.ctx.db.tx(() => {
+      const project = this.ctx.db.get<{ id: string; name: string }>(
+        "SELECT id, name FROM projects WHERE id = ? AND deleted_at IS NULL",
+        projectId,
+      );
+      if (!project) throw notFound("project", projectId);
+      const id = projectThreadId(project.id as ProjectId);
+      const existing = this.get(id);
+      if (existing) {
+        let thread = existing;
+        let restored = false;
+        if (thread.status === "archived") {
+          thread = this.unarchive(id);
+          restored = true;
+        }
+        if (thread.projectId !== project.id) {
+          this.ctx.oplog.commit("threads", id, "patch", { project_id: project.id });
+          thread = this.require(id);
+        }
+        return { thread, created: false, restored };
+      }
+      const helm = this.roles.get(DEFAULT_MAIN_AGENT_ID);
+      const thread = this.insertThread(
+        {
+          roleId: helm?.id ?? ThreadRepository.UNASSIGNED_TASK_ROLE_ID,
+          kind: "side_chat",
+          projectId: project.id as ProjectId,
+          title: project.name,
+        },
+        id,
+      );
+      return { thread, created: true, restored: false };
+    });
+  }
+
+  /** Ensure and return a project's canonical context chat. */
+  ensureProjectThread(projectId: string): Thread {
+    return this.ensureProjectThreadWithResult(projectId).thread;
   }
 
   /** `threads.send` (without the run): append a message; side effects on unread counts. */
@@ -618,6 +678,7 @@ export class ThreadRepository {
     const thread = this.require(threadId);
     if (thread.kind === "role_main") throw badRequest("the main chat cannot be linked to a task");
     if (thread.kind === "task_thread") throw badRequest("a task's dedicated thread stays linked to its task");
+    if (isCanonicalProjectThread(thread)) throw badRequest("a project's canonical chat cannot be linked to a task");
     if (thread.kind !== "side_chat") throw badRequest(`a ${thread.kind} thread cannot be linked to a task`);
     const taskRow = (id: string) => this.ctx.db.get<{ id: string; thread_id: string | null }>("SELECT id, thread_id FROM tasks WHERE id = ?", id);
     if (taskId !== null && !taskRow(taskId)) throw notFound("task", taskId);
@@ -734,7 +795,7 @@ export class ThreadRepository {
           if (t.unreadCount <= 0) continue;
           this.markRead(id);
         } else if (action === "archive") {
-          if (t.kind === "role_main" || t.status === "archived") continue;
+          if (t.kind === "role_main" || isCanonicalProjectThread(t) || t.status === "archived") continue;
           this.archive(id);
         } else {
           if (t.status !== "archived") continue;

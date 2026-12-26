@@ -20,6 +20,9 @@ import {
   HubTemplateChecklistItemSchema,
   HubTemplateExportInputSchema,
   HubTemplateExportResultSchema,
+  HubWebhookSourceCreateInputSchema,
+  HubWebhookSourceSchema,
+  HubWebhookSourceUpdateInputSchema,
   IssueKindSchema,
   IssueReportInputSchema,
   IssueReportSchema,
@@ -67,6 +70,8 @@ import {
   BlockId,
   ConnectorId,
   DecisionId,
+  HubWebhookSourceId,
+  MatterEdgeId,
   MatterId,
   MessageId,
   PodId,
@@ -76,6 +81,7 @@ import {
   TaskId,
   TaskKey,
   ThreadId,
+  ThreadLinkId,
 } from "./ids";
 import {
   AgentRole,
@@ -114,6 +120,21 @@ import { Allowance, DecisionRequest, DecisionResolution, DecisionStatus, QuietTi
 import { HabitId, HabitStance, HabitUpsertInput, UserHabit } from "./habits";
 import { InternalModelConfig, InternalModelConfigPatch, InternalModelMode } from "./internal-model";
 import { T3CodeConfig, T3CodeConfigPatch, T3CodeConnectInput, T3CodeStatus, T3CodeWatch } from "./t3-code";
+import {
+  GithubAuthMode,
+  GithubAuthSource,
+  GithubIntegrationConfig,
+  GithubIntegrationConfigPatch,
+  GithubIntegrationStatus,
+} from "./github";
+import {
+  ThreadLink,
+  ThreadLinkAttachInput,
+  ThreadLinkListInput,
+  ThreadLinkRemovedEvent,
+  ThreadLinkUpdatedEvent,
+  ThreadLinkUpdateInput,
+} from "./thread-links";
 import { DeviceTabSnapshot, PodBrowserTab, PodTabsSnapshot, WebApp, WebAppUpsertInput } from "./browser-workspace";
 import { Breadcrumb, Task, TaskCreateInput, TaskDomain, TaskStatus, TaskUpdateInput } from "./work-graph";
 
@@ -140,6 +161,7 @@ export const ThreadSearchHit = z.object({
   kind: ThreadKind,
   roleId: AgentId.optional(),
   taskId: TaskId.optional(),
+  projectId: ProjectId.optional(),
   /** Best (newest) matching message; absent for a title-only match. */
   messageId: MessageId.optional(),
   /** ~120-char excerpt centred on the match (secrets redacted). */
@@ -587,6 +609,42 @@ export const DaemonSystemMethods = {
     z.object({ items: z.array(T3CodeWatch) }),
     "List T3 Code threads linked to Helm threads / tasks: every actively watched run plus the latest settled status per T3 thread.",
   ),
+  "integrations.github.get": method(
+    z.object({ refresh: z.boolean().default(false) }).default({ refresh: false }),
+    z.object({ config: GithubIntegrationConfig, status: GithubIntegrationStatus }),
+    "Read the GitHub PR integration settings and live connection/watcher status.",
+  ),
+  "integrations.github.set": method(
+    z.object({
+      config: GithubIntegrationConfigPatch,
+      /** Optional write-only PAT saved to the pod's local secret store (`null` clears the stored PAT). */
+      pat: z.string().trim().min(1).nullish(),
+    }),
+    z.object({ config: GithubIntegrationConfig, status: GithubIntegrationStatus }),
+    "Update the GitHub PR integration settings (and optionally store/clear a local PAT).",
+  ),
+  "integrations.github.test": method(
+    z.object({
+      pat: z.string().trim().min(1).optional(),
+      authMode: GithubAuthMode.optional(),
+    }).default({}),
+    z.object({
+      ok: z.boolean(),
+      authSource: GithubAuthSource.default("none"),
+      login: z.string().optional(),
+      error: z.string().optional(),
+    }),
+    "Verify GitHub API authentication (PAT, environment token, or local `gh` CLI) and return the authenticated login.",
+  ),
+  "integrations.github.poll": method(
+    z.object({ linkId: ThreadLinkId.optional() }).default({}),
+    z.object({
+      checked: z.number().int().nonnegative(),
+      delivered: z.number().int().nonnegative(),
+      status: GithubIntegrationStatus.optional(),
+    }),
+    "Trigger an immediate GitHub PR poll across all watched `github_pr` links (or one specific link).",
+  ),
   "slack.session.sync": method(
     SlackSessionSyncInput,
     z.object({ ok: z.literal(true), workspaces: z.array(SlackWorkspaceSummary), updatedAt: z.string() }),
@@ -742,6 +800,30 @@ export const DaemonSystemMethods = {
     z.object({ template: HubMasterTemplateSchema }),
     z.object({ template: HubMasterTemplateSchema }),
     "Publish a Master Template to Helm Hub (`PUT /api/admin/template`; Hub admins only) and return the stored template.",
+  ),
+  "hub.webhooks.list": method(
+    Empty,
+    z.object({ sources: z.array(HubWebhookSourceSchema) }),
+    "List configured webhook ingress sources hosted on the connected Helm Hub.",
+  ),
+  "hub.webhooks.create": method(
+    HubWebhookSourceCreateInputSchema,
+    z.object({
+      source: HubWebhookSourceSchema,
+      /** Returned once on creation when a secret was generated or supplied. */
+      secret: z.string().optional(),
+    }),
+    "Create a durable GitHub, Slack, or generic webhook ingress source on Helm Hub.",
+  ),
+  "hub.webhooks.update": method(
+    HubWebhookSourceUpdateInputSchema,
+    z.object({ source: HubWebhookSourceSchema }),
+    "Update a Helm Hub webhook ingress source (enable/disable, rotate secret, change topic or link extraction).",
+  ),
+  "hub.webhooks.delete": method(
+    z.object({ id: HubWebhookSourceId }),
+    z.object({ deleted: z.boolean() }),
+    "Delete a Helm Hub webhook ingress source.",
   ),
   "issues.list": method(
     z.object({
@@ -976,6 +1058,11 @@ export const RpcMethods = {
     z.object({ project: Project }),
     "Archive (or restore with archived=false) a project. Its tasks, decisions and memory are kept.",
   ),
+  "projects.thread": method(
+    z.object({ projectId: ProjectId }),
+    z.object({ thread: Thread }),
+    "Ensure and return the project's canonical context chat (restoring it if archived).",
+  ),
 
   /* tasks */
   "tasks.list": method(
@@ -1014,7 +1101,12 @@ export const RpcMethods = {
 
   /* threads */
   "threads.list": method(
-    Page.extend({ taskId: TaskId.optional(), status: ThreadStatus.optional(), includeQuestions: z.boolean().optional() }),
+    Page.extend({
+      taskId: TaskId.optional(),
+      projectId: ProjectId.optional(),
+      status: ThreadStatus.optional(),
+      includeQuestions: z.boolean().optional(),
+    }),
     pageOut(Thread),
     "List threads.",
   ),
@@ -1028,6 +1120,7 @@ export const RpcMethods = {
       title: z.string().default(""),
       kind: z.enum(["side_chat", "task_thread"]).default("side_chat"),
       taskId: TaskId.optional(),
+      projectId: ProjectId.optional(),
       parentThreadId: ThreadId.optional(),
       branchFromMessageId: MessageId.optional(),
     }),
@@ -1109,6 +1202,26 @@ export const RpcMethods = {
     z.object({ threadIds: z.array(ThreadId).min(1).max(500), action: ThreadBulkAction }),
     z.object({ updated: z.number().int().min(0), threadIds: z.array(ThreadId) }),
     "Mark read, archive or unarchive many threads in one transaction. Unknown ids and no-op rows are skipped; role main threads are never archived. Returns the ids that changed.",
+  ),
+  "threads.links.list": method(
+    ThreadLinkListInput.default({ includeRemoved: false, limit: 200 }),
+    z.object({ items: z.array(ThreadLink) }),
+    "List external links attached to a thread, a task's threads, or matching a kind / externalId.",
+  ),
+  "threads.links.attach": method(
+    ThreadLinkAttachInput,
+    z.object({ link: ThreadLink, created: z.boolean() }),
+    "Attach (or idempotently update / restore) an external link on a chat thread.",
+  ),
+  "threads.links.update": method(
+    ThreadLinkUpdateInput,
+    z.object({ link: ThreadLink }),
+    "Update a thread link's title, url, status, metadata, or watch state.",
+  ),
+  "threads.links.remove": method(
+    z.object({ id: ThreadLinkId }),
+    z.object({ ok: z.literal(true), link: ThreadLink }),
+    "Soft-remove a thread link (replicated LWW tombstone).",
   ),
 
   /* agents & runs */
@@ -1258,9 +1371,13 @@ export const RpcMethods = {
       summary: z.string().trim().max(500).optional(),
       /** Append a note to the evidence timeline. */
       note: z.string().trim().min(1).max(20_000).optional(),
+      /** Associate this Matter with additional entities (e.g. a project). */
+      addAssociations: z.array(MatterAssociationInput).max(20).optional(),
+      /** End existing associations by edge id. */
+      removeAssociationIds: z.array(MatterEdgeId).max(20).optional(),
     }),
     z.object({ matter: MatterDetail }),
-    "Edit a Matter's title / summary or append a note (fails with conflict on a stale lockVersion).",
+    "Edit a Matter's title / summary, append a note, or update entity associations (fails with conflict on a stale lockVersion).",
   ),
   "memory.matters.archive": method(
     z.object({ id: MatterId, archived: z.boolean().default(true), expectedLockVersion: z.number().int().nonnegative().optional() }),
@@ -1427,6 +1544,8 @@ export const HelmStreamEvent = z.discriminatedUnion("type", [
   SecretRequestResolvedEvent,
   UpdateClientCommandEvent,
   T3WatchUpdatedEvent,
+  ThreadLinkUpdatedEvent,
+  ThreadLinkRemovedEvent,
   z.object({ type: z.literal("heartbeat") }),
 ]);
 export type HelmStreamEvent = z.infer<typeof HelmStreamEvent>;

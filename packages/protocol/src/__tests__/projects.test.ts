@@ -3,6 +3,7 @@ import {
   DecisionRequest,
   defaultProjectColor,
   HelmStreamEvent,
+  isCanonicalProjectThread,
   isIdOf,
   MemoryEpisode,
   MemoryFact,
@@ -13,12 +14,15 @@ import {
   PROJECT_COLORS,
   ProjectCreateInput,
   ProjectId,
+  projectThreadId,
   ProjectUpdateInput,
   slugifyProjectName,
   streamTopicOf,
   Task,
   TaskCreateInput,
   TaskUpdateInput,
+  Thread,
+  ThreadSearchHit,
 } from "../index";
 
 const now = "2026-12-08T10:00:00.000Z";
@@ -121,5 +125,55 @@ describe("projects rpc & stream", () => {
       const event = HelmStreamEvent.parse({ type, project });
       expect(streamTopicOf(event)).toBe("project");
     }
+  });
+
+  test("canonical project thread id, predicate, thread schemas, and RPCs", () => {
+    const projectId = newId("project");
+    const canonicalId = projectThreadId(projectId);
+    expect(canonicalId).toBe(`thr_${projectId.slice("prj_".length)}`);
+    expect(isCanonicalProjectThread({ id: canonicalId, projectId })).toBe(true);
+    expect(isCanonicalProjectThread({ id: newId("thread"), projectId })).toBe(false);
+    expect(isCanonicalProjectThread({ id: canonicalId, projectId: null })).toBe(false);
+    expect(isCanonicalProjectThread({ id: canonicalId, projectId: "not_a_project" })).toBe(false);
+
+    const thread = Thread.parse({
+      id: canonicalId,
+      roleId: newId("agent"),
+      projectId,
+      title: "Core",
+      kind: "side_chat",
+      createdAt: now,
+      updatedAt: now,
+    });
+    expect(thread.projectId).toBe(projectId);
+
+    const hit = ThreadSearchHit.parse({
+      threadId: canonicalId,
+      title: "Core",
+      kind: "side_chat",
+      projectId,
+      updatedAt: now,
+    });
+    expect(hit.projectId).toBe(projectId);
+
+    expect(parseRpcParams("projects.thread", { projectId })).toEqual({ projectId });
+    expect(parseRpcParams("threads.list", { projectId }).projectId).toBe(projectId);
+    expect(parseRpcParams("threads.create", { title: "Subchat", projectId })).toMatchObject({ projectId, kind: "side_chat" });
+
+    const edgeId = newId("matterEdge");
+    const matterId = newId("matter");
+    expect(
+      parseRpcParams("memory.matters.update", {
+        id: matterId,
+        expectedLockVersion: 1,
+        addAssociations: [{ entityType: "project", entityId: projectId }],
+        removeAssociationIds: [edgeId],
+      }),
+    ).toMatchObject({
+      id: matterId,
+      expectedLockVersion: 1,
+      addAssociations: [{ entityType: "project", entityId: projectId, state: "confirmed" }],
+      removeAssociationIds: [edgeId],
+    });
   });
 });

@@ -104,7 +104,11 @@ function buildLegacyV13(): Uint8Array {
   db.run(`INSERT INTO working_memory_blocks (id, scope, scope_id, label, content, updated_by, updated_at) VALUES (?, 'role', ?, 'persona', 'builder persona', 'owner', ?)`,
     [ids.blockBuilder, BUILDER_ID, at(6)]);
   // LWW docs as the op log left them: one full doc per replicated row (a later patch re-projects the whole doc).
+  const existingTables = new Set(
+    (db.query("SELECT name FROM sqlite_master WHERE type = 'table'").all() as { name: string }[]).map((r) => r.name),
+  );
   for (const [table, pk] of Object.entries(SYNCED_TABLES)) {
+    if (!existingTables.has(table)) continue;
     for (const row of db.query(`SELECT * FROM ${table}`).all() as Record<string, unknown>[]) {
       const entityId = table === "settings" ? `setting:${row.key}` : String(row[pk]);
       db.run("INSERT INTO sync_entity_state (entity_id, tbl, doc_json, clocks_json, projected) VALUES (?, ?, ?, '{}', 1)", [entityId, table, JSON.stringify(row)]);
