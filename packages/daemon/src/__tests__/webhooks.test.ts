@@ -178,6 +178,75 @@ describe("GitHub webhook", () => {
     expect(parseCodexReviewState('x <!-- codex-review-state:v1 {"headSha":"deadbeef","blocking":0} -->')).toEqual({ headSha: "deadbeef", clean: true });
     expect(parseCodexReviewState("no marker")).toBeUndefined();
   });
+
+  test("direct /api/webhooks/github delivers PR comments and PR merged updates to watched github_pr thread_links", async () => {
+    const { core } = t.daemon;
+    const { role } = core.upsertRole({ role: HELM_ROLE });
+    const { task } = await t.rpc("tasks.create", { title: "Ship checkout fix", status: "working" });
+    core.moveTaskStatus(task.id, "in_review");
+    const chat = core.createThread({ roleId: role.id, kind: "side_chat", title: "PR 88", taskId: task.id });
+    const { link } = core.attachThreadLink({
+      threadId: chat.id,
+      kind: "github_pr",
+      externalId: "acme/web#88",
+      url: "https://github.com/acme/web/pull/88",
+      status: "open",
+      watchEnabled: true,
+    });
+
+    // PR issue comment posts to the linked chat and wakes AgentRuntime.
+    const cRes = await github("issue_comment", "pr88-c1", {
+      action: "created",
+      repository: { full_name: "acme/web" },
+      sender: { login: "alice" },
+      issue: { number: 88, pull_request: {} },
+      comment: { id: 8801, body: "Please add a unit test.", html_url: "https://github.com/acme/web/pull/88#issuecomment-8801", user: { login: "alice" } },
+    });
+    expect(cRes.status).toBe(200);
+    const msgsAfterComment = core.listThreadMessages(chat.id).items.filter((m) => m.authorId === "github-pr-watcher");
+    expect(msgsAfterComment).toHaveLength(1);
+    expect(msgsAfterComment[0]!.content).toContain("Please add a unit test.");
+    expect(core.threadLinks.hasSeen(link.id, "ic:8801")).toBe(true);
+
+    // Wait for woken run to settle before merge.
+    for (const run of core.listActiveRuns().filter((r) => r.threadId === chat.id)) {
+      await t.daemon.runtime.waitForRun(run.id);
+    }
+
+    // PR merged marks thread_link merged + watchEnabled=false, ships linked task, and notifies the chat.
+    const mRes = await github("pull_request", "pr88-merge", {
+      action: "closed",
+      repository: { full_name: "acme/web" },
+      sender: { login: "alice" },
+      pull_request: {
+        number: 88,
+        title: "Fix checkout race",
+        merged: true,
+        merged_at: "2026-12-26T10:00:00Z",
+        merged_by: { login: "alice" },
+        merge_commit_sha: "deadbeef1234",
+        html_url: "https://github.com/acme/web/pull/88",
+        head: { sha: "abc1234567890", ref: "fix-checkout" },
+        base: { ref: "main" },
+      },
+    });
+    expect(mRes.status).toBe(200);
+
+    const updatedLink = core.getThreadLink(link.id)!;
+    expect(updatedLink.status).toBe("merged");
+    expect(updatedLink.watchEnabled).toBe(false);
+    expect(updatedLink.meta.merged).toBe(true);
+    expect((await t.rpc("tasks.get", { id: task.id })).task.status).toBe("shipped");
+
+    const msgsAfterMerge = core.threads.transcript(chat.id).filter((m) => m.authorId === "github-pr-watcher");
+    expect(msgsAfterMerge).toHaveLength(2);
+    expect(msgsAfterMerge[1]!.content).toContain("was merged");
+    expect(core.threadLinks.hasSeen(link.id, "pr_merged:88")).toBe(true);
+
+    for (const run of core.listActiveRuns().filter((r) => r.threadId === chat.id)) {
+      await t.daemon.runtime.waitForRun(run.id);
+    }
+  });
 });
 
 describe("Slack Events API", () => {

@@ -2,6 +2,7 @@ import { registerSelfConfigTools } from "./agents/self-config-tools";
 import { registerAutomationAndHubTools } from "./agents/automation-tools";
 import { mcpServerInventory } from "./agents/mcp-access";
 import { HubClient, redactSecrets } from "./hub/client";
+import { HubEventRouter } from "./hub/event-router";
 import { applyHubMasterTemplate, evaluateTemplateChecklist, exportHubMasterTemplate, fetchHubTemplate, publishHubTemplate, readAppliedState, type HubTemplateDeps } from "./hub/template";
 import { AutomationCronRunner } from "./automations/cron";
 import { AutomationRunner } from "./automations/runner";
@@ -103,6 +104,7 @@ import { createDaemonDiagLog, runtimeLabel, teeDiagLogger } from "./util/diag-lo
 import { redactDiagText, type PodDiagnosticsBundle, type RotatingDiagLog } from "@helm/protocol";
 import { T3CodeIntegration } from "./integrations/t3-code";
 import { T3McpWatcher } from "./integrations/t3-mcp-watcher";
+import { GithubPrWatcher } from "./integrations/github-pr-watcher";
 import { DictationService, registerDictationTools } from "./dictation/service";
 import { DictationStreamSession } from "./dictation/stream";
 import { AttachmentStore, attachmentHeaders, AttachmentTooLargeError, MAX_ATTACHMENT_BYTES } from "./attachments/store";
@@ -154,6 +156,10 @@ export interface HelmDaemonOptions {
   mainAgentModel?: ModelConfig;
   /** PATH lookup used for Hub Master Template harness checks (default `Bun.which`; tests inject). */
   which?: (command: string) => string | null | undefined;
+  /** Override GitHub REST API base URL for `GithubPrWatcher` (tests). */
+  githubApiBaseUrl?: string;
+  /** Override `gh auth token` lookup for `GithubPrWatcher` (tests). */
+  readGhToken?: () => Promise<string | undefined>;
   /** Report an unhandled HTTP handler error (5xx) to crash reporting (`observability.ts`). */
   reportError?: (error: unknown, context: { method: string; path: string }) => void;
 }
@@ -235,6 +241,8 @@ export class HelmDaemon {
   readonly slackSession: SlackSessionStore;
   readonly slackWorkspace: SlackWorkspaceClient;
   readonly github: GithubConnector;
+  /** First-party GitHub PR watcher & shared webhook/poll event delivery pipeline. */
+  readonly githubPrWatcher: GithubPrWatcher;
   readonly cron: CronScheduler;
   readonly mesh: SyncManager;
   readonly updates: UpdateManager;
@@ -262,6 +270,8 @@ export class HelmDaemon {
   readonly studio: StudioService;
   /** Helm Hub client (identity, event queue, telemetry, proxies). Not to be confused with `hub` (the event stream). */
   readonly hubClient: HubClient;
+  /** Routes durable events pulled from Helm Hub (GitHub, Slack, generic webhook sources) into chats & EventBus. */
+  readonly hubEventRouter: HubEventRouter;
   readonly rpcHandlers: RpcHandlers<RpcContext>;
   readonly app: Hono<Env>;
   /** Primary listener (loopback in `auto` mode, else the explicit `HELM_HOST`). */
@@ -349,6 +359,9 @@ export class HelmDaemon {
       runWebhookAutomation: (manifest, event) => this.automationRunner.run(manifest.id, {
         trigger: { kind: "webhook", eventId: event.id, event: { ...event } },
       }),
+      onEvent: async (event) => {
+        await this.hubEventRouter.handleEvent(event);
+      },
       syncAutomations: (sync) => this.automationStore.syncWithHub(sync.config, sync.apiKey, sync.identity),
     });
     this.automationRunner = new AutomationRunner({
@@ -518,6 +531,18 @@ export class HelmDaemon {
       // A custom Slack API base (tests / proxies) also disables per-workspace browser endpoints.
       ...(this.config.slack.apiBaseUrl.replace(/\/$/, "") !== "https://slack.com/api" ? { apiBaseUrl: this.config.slack.apiBaseUrl } : {}),
     });
+    this.githubPrWatcher = new GithubPrWatcher({
+      core: this.core,
+      secrets: this.secrets,
+      env,
+      fetch: opts.fetch,
+      logger: this.logger,
+      isAnchor: () => this.mesh.isAnchor(),
+      reviewerLogin: () => this.github.reviewerLogin,
+      hubWebhookUrl: (slug) => this.hubClient.webhookSourceUrl(slug),
+      apiBaseUrl: opts.githubApiBaseUrl,
+      readGhToken: opts.readGhToken,
+    });
     this.github = new GithubConnector({
       core: this.core,
       bus: this.bus,
@@ -525,6 +550,15 @@ export class HelmDaemon {
       secrets: this.secrets,
       webhookSecret: this.config.github.webhookSecret,
       reviewerLogin: this.config.github.reviewerLogin,
+      deliverPrWebhook: (eventName, payload, delivery) => this.githubPrWatcher.deliverWebhook(eventName, payload, delivery),
+    });
+    this.hubEventRouter = new HubEventRouter({
+      core: this.core,
+      bus: this.bus,
+      hubClient: this.hubClient,
+      github: this.github,
+      slack: this.slack,
+      logger: this.logger,
     });
     this.cron = new CronScheduler({ core: this.core, bus: this.bus, logger: this.logger, isAnchor: () => this.mesh.isAnchor(), clock: () => this.core.clock() });
 
@@ -1129,6 +1163,7 @@ export class HelmDaemon {
 
   reloadConnectors(): void {
     this.github.reload();
+    this.githubPrWatcher.reload();
     void this.slack.reload().catch((e) => this.logger.warn("slack reload failed", { error: errorMessage(e) }));
   }
 
@@ -1190,6 +1225,7 @@ export class HelmDaemon {
       this.pruneAutomationRuns();
       this.retentionTimer = setInterval(() => this.pruneAutomationRuns(), 24 * 60 * 60_000);
       this.hubClient.start();
+      this.githubPrWatcher.start();
       void this.slack.startSocketMode().catch((e) => this.logger.warn("slack startup failed", { error: errorMessage(e) }));
     }
     this.heartbeatTimer = setInterval(() => this.hub.publish({ type: "heartbeat" }), HEARTBEAT_MS);
@@ -1241,6 +1277,7 @@ export class HelmDaemon {
     this.cron.stop();
     this.automationCron.stop();
     this.hubClient.stop();
+    this.githubPrWatcher.stop();
     this.slack.stop();
     this.github.stop();
     this.memoryWriter.stop();

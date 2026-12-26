@@ -374,6 +374,7 @@ export class T3McpWatcher {
       input.helmThreadId, now, now, expires, liveT3Status(input.t3Status) ?? "running", input.title ?? null,
     );
     const watch = this.get(id)!;
+    this.syncThreadLink(watch);
     this.emit(watch);
     if (this.running) this.spawn(watch);
     this.deps.logger?.info("watching T3 Code MCP run", { area: "t3", watchId: id, server: input.serverName, t3ThreadId: input.t3ThreadId, t3RunId: input.t3RunId, helmThreadId: input.helmThreadId });
@@ -425,6 +426,7 @@ export class T3McpWatcher {
         next.status, next.t3Status, next.title ?? null, next.link ?? null, next.environmentId ?? null, now, current.id,
       );
       const updated = this.get(current.id)!;
+      this.syncThreadLink(updated);
       this.emit(updated);
       return updated;
     }
@@ -436,6 +438,7 @@ export class T3McpWatcher {
       input.helmThreadId, input.status, now, now, now, input.t3Status, input.title ?? null,
     );
     const watch = this.get(id)!;
+    this.syncThreadLink(watch);
     this.emit(watch);
     return watch;
   }
@@ -527,7 +530,62 @@ export class T3McpWatcher {
     ).changes;
     if (!changed) return;
     Object.assign(watch, next, { updatedAt });
+    this.syncThreadLink(watch);
     this.emit(watch);
+  }
+
+  /** Best-effort mirror of a T3 Code watch into generic `thread_links` (never fails existing T3 behavior). */
+  private syncThreadLink(watch: T3McpWatch): void {
+    try {
+      if (!this.deps.core.getThread(watch.helmThreadId)) return;
+      this.deps.core.attachThreadLink({
+        threadId: watch.helmThreadId as Parameters<HelmCore["attachThreadLink"]>[0]["threadId"],
+        kind: "t3_thread",
+        externalId: `${watch.serverName}:${watch.t3ThreadId}`,
+        url: watch.link,
+        title: watch.title ?? "",
+        status: watch.t3Status ?? watch.status,
+        watchEnabled: watch.status === "watching",
+        createdBy: "t3-mcp-watcher",
+        meta: {
+          serverName: watch.serverName,
+          t3ThreadId: watch.t3ThreadId,
+          ...(watch.t3RunId ? { t3RunId: watch.t3RunId } : {}),
+          ...(watch.environmentId ? { environmentId: watch.environmentId } : {}),
+          watchId: watch.id,
+          watchStatus: watch.status,
+        },
+      });
+    } catch {
+      // Best-effort only: never disrupt T3 watching.
+    }
+  }
+
+  /** Best-effort attach any PRs reported by `t3_thread_read` onto the Helm thread's `thread_links`. */
+  private syncPullRequestLinks(helmThreadId: string, readPayload: Record<string, unknown>): void {
+    try {
+      if (!this.deps.core.getThread(helmThreadId)) return;
+      for (const pr of t3ThreadPullRequests(readPayload)) {
+        const status = pr.state === "merged" ? "merged" : pr.state === "closed" ? "closed" : "open";
+        this.deps.core.attachThreadLink({
+          threadId: helmThreadId as Parameters<HelmCore["attachThreadLink"]>[0]["threadId"],
+          kind: "github_pr",
+          externalId: `${pr.repo}#${pr.number}`,
+          url: pr.url,
+          status,
+          watchEnabled: status === "open",
+          createdBy: "t3-mcp-watcher",
+          meta: {
+            repo: pr.repo,
+            number: pr.number,
+            ...(pr.headSha ? { headSha: pr.headSha } : {}),
+            source: "t3_code",
+          },
+        });
+      }
+    } catch {
+      // Best-effort only: never disrupt T3 watching.
+    }
   }
 
   /** Resolves once the loop for `id` (if any) has exited. Test helper. */
@@ -658,12 +716,16 @@ export class T3McpWatcher {
     ).changes;
     if (!claimed) return;
     const settled = this.get(watch.id);
-    if (settled) this.emit(settled);
+    if (settled) {
+      this.syncThreadLink(settled);
+      this.emit(settled);
+    }
     const thread = this.deps.core.getThread(watch.helmThreadId);
     if (!thread || thread.status === "archived") {
       this.deps.logger?.info("T3 Code MCP run settled; Helm thread gone or archived", { area: "t3", watchId: watch.id, helmThreadId: watch.helmThreadId });
       return;
     }
+    if (readPayload) this.syncPullRequestLinks(watch.helmThreadId, readPayload);
     if (thread.taskId && readPayload) this.attachTaskPullRequest(thread.taskId, readPayload, watch.id);
     const content = formatT3Update(watch, info.t3Status, reply, info.note);
     try {

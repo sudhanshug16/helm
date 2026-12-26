@@ -68,7 +68,7 @@ export function isPlaceholderTitle(title: string, firstOwnerContent: string): bo
 
 /** Whether a thread should get an automatic summary title for this first owner message. */
 export function shouldAutoTitle(thread: Thread, firstOwnerContent: string): boolean {
-  if (thread.kind !== "side_chat" || thread.handoff || thread.taskId) return false;
+  if (thread.kind !== "side_chat" || thread.handoff || thread.taskId || thread.projectId) return false;
   if (thread.status === "archived") return false;
   if (!squash(stripChatContext(firstOwnerContent))) return false;
   return isPlaceholderTitle(thread.title, firstOwnerContent);

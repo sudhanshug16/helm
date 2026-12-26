@@ -1076,13 +1076,24 @@ export class AgentRuntime {
    */
   systemPrompt(role: AgentRole, thread: Thread): SystemPrompt {
     const { core } = this.deps;
-    const projectId = thread.handoff?.projectId;
+    const projectId =
+      thread.projectId ??
+      thread.handoff?.projectId ??
+      (thread.taskId ? core.tasks.get(thread.taskId)?.projectId : undefined);
     const slug = thread.handoff?.skill;
     const workerSkill = slug ? core.skills.getBySlug(slug) ?? BUILTIN_SKILLS.find((b) => b.slug === slug) : undefined;
+    const projectGuidance = projectId
+      ? thread.projectId
+        ? [
+            `Working project: ${projectId}.`,
+            "This is a Project Context Chat. Handle requests directly here or spin off tracked work with helm_task_create (new tasks inherit this project automatically without linking or taking over this project chat). memory_remember automatically tags new memories to this project.",
+          ].join(" ")
+        : `Working project: ${projectId}. Use this project for related tasks and memories.`
+      : undefined;
     const parts = [
       role.systemInstructions.trim(),
       chatInstructions(thread, workerSkill),
-      ...(projectId ? [`Working project: ${core.getProject(projectId)?.name ?? ""} (${projectId}). Use this project for related tasks.`] : []),
+      ...(projectGuidance ? [projectGuidance] : []),
       [
         "## Helm runtime",
         `You are Helm, running on pod ${core.podId}.`,
@@ -1105,10 +1116,34 @@ export class AgentRuntime {
     parts.length = 0;
     const done = (): SystemPrompt => ({ stable, volatile: parts.join("\n\n") });
     const browserWorker = thread.handoff?.skill === "browser";
+    // Active project context (mutable name, description, and project-tagged Matters) lives strictly in
+    // `volatile` so editing a project refreshes context via `memoryRev` without resetting live sessions.
+    const project = projectId ? core.getProject(projectId) : undefined;
+    const projectMatterIds = new Set<string>();
+    if (project) {
+      const projectMatters = !browserWorker
+        ? core.matters.list({ entityType: "project", entityId: project.id, limit: 50 }).items
+        : [];
+      for (const m of projectMatters) projectMatterIds.add(m.id);
+      const projLines = [`## Active Project: ${project.name} (${project.slug})`];
+      const desc = project.description.trim();
+      if (desc) projLines.push(desc.slice(0, 2000));
+      if (projectMatters.length) {
+        projLines.push("### Project memories (summaries only)");
+        for (const m of projectMatters) {
+          const summary = m.summary.replace(/\s+/g, " ").trim();
+          projLines.push(`- [${m.id}] ${m.title.replace(/\s+/g, " ").trim()}${summary ? `: ${summary}` : ""}`);
+        }
+      }
+      parts.push(projLines.join("\n"));
+    }
     // Unified memory: only one-line summaries of the most recent Matters (never evidence text or
     // legacy non-guide working-memory blocks); `memory_search` fetches details on demand.
     if (!browserWorker) {
-      const recent = recentMemoriesSection(core.matters.recent(RECENT_MATTERS_IN_CONTEXT));
+      const recentMatters = projectMatterIds.size
+        ? core.matters.recent(RECENT_MATTERS_IN_CONTEXT).filter((m) => !projectMatterIds.has(m.id))
+        : core.matters.recent(RECENT_MATTERS_IN_CONTEXT);
+      const recent = recentMemoriesSection(recentMatters);
       if (recent) parts.push(recent);
     }
     // Owner Habits & Preferences: read fresh every turn so Settings edits apply on the next turn.

@@ -22,7 +22,10 @@ import {
   TaskPriority,
   TaskStatus,
   ThreadId,
+  ThreadLinkId,
+  ThreadLinkKind,
   ThreadStatus,
+  parseGithubPrRef,
   type MatterDetail,
   type Task,
   BUILTIN_SKILLS,
@@ -343,7 +346,12 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
         throw new Error("A handoff requires an active conversation.");
       }
       if (parent.handoff) throw new Error("Complete this handoff here. Nested handoffs are disabled.");
-      const project = i.project ? projectOf(core, i.project) : undefined;
+      const inheritedProject = !i.project && parent.projectId ? core.getProject(parent.projectId) : undefined;
+      const project = i.project
+        ? projectOf(core, i.project)
+        : inheritedProject && !inheritedProject.archivedAt
+          ? inheritedProject
+          : undefined;
       if (project?.archivedAt) throw new Error("Choose an active project.");
       // Built-in worker skills always work, even before their seed op has projected on this pod.
       const skill = core.skills.getBySlug(i.skill) ?? BUILTIN_SKILLS.find((b) => b.slug === i.skill);
@@ -458,10 +466,13 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
     }),
     run: async (i, ctx) => {
       const { project, linkCurrentThread, ...rest } = i;
-      const projectId = projectIdOf(core, project) ?? undefined;
-      const created = core.createTask({ ...rest, projectId } as Parameters<HelmCore["createTask"]>[0], { actor: actorOf(ctx) });
       const caller = ctx.threadId ? core.getThread(ctx.threadId) : undefined;
-      if (caller?.kind === "side_chat" && (linkCurrentThread === true || (linkCurrentThread !== false && !caller.taskId))) {
+      const explicitProjectId = projectIdOf(core, project);
+      const inheritedProjectId = caller?.projectId ?? caller?.handoff?.projectId;
+      const projectId = explicitProjectId === undefined ? inheritedProjectId : (explicitProjectId ?? undefined);
+      const created = core.createTask({ ...rest, projectId } as Parameters<HelmCore["createTask"]>[0], { actor: actorOf(ctx) });
+      // Never link or take over a project chat when spinning off a tracked task from it.
+      if (caller?.kind === "side_chat" && !caller.projectId && (linkCurrentThread === true || (linkCurrentThread !== false && !caller.taskId))) {
         const { task } = core.linkThreadToTask(caller.id, created.id);
         const linked = task ?? created;
         return { task: { ...compactTask(linked), threadId: linked.threadId }, linkedThreadId: caller.id };
@@ -677,6 +688,111 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
     },
   });
 
+  /* ---------------------------- chat links ------------------------------- */
+
+  t({
+    name: "helm_chat_links_list",
+    title: "List chat links",
+    description:
+      "List external objects / event sources attached to a chat thread or task (github_pr, t3_thread, slack_thread, webhook, url, or custom kinds). " +
+      "Defaults to the current thread when no threadId, taskId, kind, or externalId filter is provided.",
+    input: z.object({
+      threadId: ThreadId.optional().describe("Filter by chat thread id (defaults to current thread when no other filter is set)"),
+      taskId: TaskRef.optional().describe("List links across all threads of this task (task id or T-N key)"),
+      kind: ThreadLinkKind.optional().describe("Filter by link kind (github_pr, t3_thread, slack_thread, webhook, url, or custom)"),
+      externalId: z.string().trim().min(1).max(512).optional().describe("Filter by canonical external id"),
+      watchEnabled: z.boolean().optional(),
+      includeRemoved: z.boolean().default(false),
+      limit: z.number().int().min(1).max(500).default(200),
+    }),
+    readOnly: true,
+    run: async (i, ctx) => {
+      const taskId = i.taskId ? core.getTask(i.taskId).task.id : undefined;
+      const defaultThreadId = !i.threadId && !taskId && !i.kind && !i.externalId ? ctx.threadId : undefined;
+      const links = core.listThreadLinks({
+        threadId: i.threadId ?? defaultThreadId,
+        taskId,
+        kind: i.kind,
+        externalId: i.externalId,
+        watchEnabled: i.watchEnabled,
+        includeRemoved: i.includeRemoved,
+        limit: i.limit,
+      });
+      return { links };
+    },
+  });
+
+  t({
+    name: "helm_chat_link_attach",
+    title: "Attach chat link",
+    description:
+      "Attach (or idempotently update / restore) an external object or event source on a chat thread so inbound updates flow into that chat " +
+      "(supports github_pr, t3_thread, slack_thread, webhook, url, or any custom kind). Defaults `threadId` to the current thread.",
+    input: z.object({
+      threadId: ThreadId.optional().describe("Chat thread id (defaults to the current thread)"),
+      kind: ThreadLinkKind.describe("Link kind: github_pr, t3_thread, slack_thread, webhook, url, or a custom snake_case identifier"),
+      externalId: z.string().trim().min(1).max(512).describe("Canonical external key (e.g. owner/repo#5307 or full PR URL for github_pr, channel:ts for slack_thread, webhook slug, or URL)"),
+      url: z.string().trim().min(1).max(2048).optional(),
+      title: z.string().max(500).optional(),
+      status: z.string().trim().min(1).max(64).optional(),
+      meta: z.record(z.string(), z.unknown()).optional(),
+      watchEnabled: z.boolean().optional(),
+    }),
+    run: async (i, ctx) => {
+      const threadId = i.threadId ?? ctx.threadId;
+      if (!threadId) throw new Error("No current thread: pass `threadId` to attach a link.");
+      let externalId = i.externalId;
+      let url = i.url;
+      let meta = i.meta;
+      if (i.kind === "github_pr") {
+        const parsed = parseGithubPrRef(i.externalId) ?? (i.url ? parseGithubPrRef(i.url) : undefined);
+        if (parsed) {
+          externalId = parsed.externalId;
+          url = url ?? parsed.url;
+          meta = { repo: parsed.repo, number: parsed.number, ...meta };
+        }
+      }
+      return core.attachThreadLink({
+        threadId,
+        kind: i.kind,
+        externalId,
+        url,
+        title: i.title,
+        status: i.status,
+        meta,
+        watchEnabled: i.watchEnabled,
+        createdBy: actorOf(ctx),
+      });
+    },
+  });
+
+  t({
+    name: "helm_chat_link_update",
+    title: "Update chat link",
+    description: "Update a chat link's title, url, status, metadata, or watchEnabled flag.",
+    input: z.object({
+      id: ThreadLinkId,
+      url: z.string().trim().min(1).max(2048).nullish(),
+      title: z.string().max(500).optional(),
+      status: z.string().trim().min(1).max(64).nullish(),
+      meta: z.record(z.string(), z.unknown()).optional(),
+      mergeMeta: z.boolean().optional(),
+      watchEnabled: z.boolean().optional(),
+    }),
+    run: async (i) => {
+      const { id, ...patch } = i;
+      return { link: core.updateThreadLink(id, patch) };
+    },
+  });
+
+  t({
+    name: "helm_chat_link_remove",
+    title: "Remove chat link",
+    description: "Detach (soft-remove) a linked external object from a chat thread.",
+    input: z.object({ id: ThreadLinkId }),
+    run: async (i) => ({ ok: true as const, link: core.removeThreadLink(i.id) }),
+  });
+
   /* ------------------------------- memory -------------------------------- */
 
   t({
@@ -723,7 +839,9 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
     }),
     run: async (i, ctx) => {
       const thread = ctx.threadId ? core.getThread(ctx.threadId) : undefined;
-      const projectId = i.project ? projectOf(core, i.project).id : thread?.handoff?.projectId;
+      const projectId = i.project
+        ? projectOf(core, i.project).id
+        : (thread?.projectId ?? thread?.handoff?.projectId);
       const associations = [
         ...(projectId ? [{ entityType: "project", entityId: projectId, state: "confirmed" as const, origin: "explicit" as const }] : []),
       ];
