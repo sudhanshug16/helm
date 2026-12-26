@@ -3,8 +3,10 @@ import { act } from "react";
 import {
   helmAgentTemplate, newId, nowIso, PodBrowserTab, type AgentId, type AgentRole, type Thread, type ThreadId, type WebApp,
 } from "@helm/protocol";
-import { BrowserManager } from "../../electron/browser-manager";
 import { FocusController } from "../../electron/focus-controller";
+import { installMockElectron } from "./mock-electron";
+
+installMockElectron();
 import { handleBrowserShortcut, handleSplitFocusShortcut } from "../components/AppShell";
 import { runBrowserTabMenuAction } from "../components/BrowserTabMenu";
 import { nativeViewportHidden } from "../components/NativeOverlay";
@@ -169,13 +171,28 @@ describe("Split Tabs model", () => {
   });
 
   test("persists valid split groups and ignores corrupted entries on reload", () => {
-    const c1 = makeThread("Persist");
-    writeSplitGroups([{ id: "sp_1", left: { kind: "tab", tabId: 9 }, right: { kind: "chat", threadId: c1.id }, ratio: 0.6, activeSide: "right", createdAt: 1 }]);
-    expect(readSplitGroups()).toEqual([
-      { id: "sp_1", left: { kind: "tab", tabId: 9 }, right: { kind: "chat", threadId: c1.id }, ratio: 0.6, activeSide: "right", createdAt: 1 },
-    ]);
-    localStorage.setItem(SPLIT_TABS_STORAGE_KEY, JSON.stringify([{ bad: true }, { id: "dup", left: { kind: "tab", tabId: 9 }, right: { kind: "tab", tabId: 9 } }]));
-    expect(readSplitGroups()).toEqual([]);
+    const prevStorage = (globalThis as { localStorage?: Storage }).localStorage;
+    const mem = new Map<string, string>();
+    (globalThis as { localStorage?: Storage }).localStorage = {
+      getItem: (k: string) => mem.get(k) ?? null,
+      setItem: (k: string, v: string) => { mem.set(k, String(v)); },
+      removeItem: (k: string) => { mem.delete(k); },
+      clear: () => { mem.clear(); },
+      key: (i: number) => [...mem.keys()][i] ?? null,
+      get length() { return mem.size; },
+    };
+    try {
+      const c1 = makeThread("Persist");
+      writeSplitGroups([{ id: "sp_1", left: { kind: "tab", tabId: 9 }, right: { kind: "chat", threadId: c1.id }, ratio: 0.6, activeSide: "right", createdAt: 1 }]);
+      expect(readSplitGroups()).toEqual([
+        { id: "sp_1", left: { kind: "tab", tabId: 9 }, right: { kind: "chat", threadId: c1.id }, ratio: 0.6, activeSide: "right", createdAt: 1 },
+      ]);
+      localStorage.setItem(SPLIT_TABS_STORAGE_KEY, JSON.stringify([{ bad: true }, { id: "dup", left: { kind: "tab", tabId: 9 }, right: { kind: "tab", tabId: 9 } }]));
+      expect(readSplitGroups()).toEqual([]);
+    } finally {
+      if (prevStorage === undefined) delete (globalThis as { localStorage?: Storage }).localStorage;
+      else (globalThis as { localStorage?: Storage }).localStorage = prevStorage;
+    }
   });
 
   test("sidebar collapses sidebar splits into ONE paired slot, hides place-anchored chats, and filters cleanly", () => {
@@ -434,7 +451,8 @@ describe("Interactive Split Tabs & Middle-click close", () => {
 /* ------------------------------------------------------------------------ */
 
 describe("BrowserManager multi-pane Split Tab views", () => {
-  test("setBounds with paneId left & right keeps BOTH native tabs visible side-by-side and tracks focus cleanly", () => {
+  test("setBounds with paneId left & right keeps BOTH native tabs visible side-by-side and tracks focus cleanly", async () => {
+    const { BrowserManager } = await import("../../electron/browser-manager");
     const proto = BrowserManager.prototype as unknown as Record<string, (...args: unknown[]) => unknown>;
     const sent: { channel: string; payload: unknown }[] = [];
 
