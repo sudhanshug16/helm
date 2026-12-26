@@ -4,6 +4,7 @@ export const IPC = {
   windowToggleMaximize: "helm:window:toggle-maximize",
   windowClose: "helm:window:close",
   windowIsFullScreen: "helm:window:is-full-screen",
+  showMenu: "helm:window:show-menu",
   /** Shell → main: subscribed to deep links; returns links buffered before the shell was ready. */
   deepLinkTake: "helm:deep-link:take",
   externalUrl: "helm:external-url",

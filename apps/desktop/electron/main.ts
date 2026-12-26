@@ -5,6 +5,8 @@
  * self-updater.
  */
 import { flushMainSentry, initMainSentry } from "./sentry";
+import { popUpMenu } from "./native-menu";
+import type { DesktopMenuInput } from "../src/lib/desktop-bridge";
 import { BrowserWindow, Menu, app, dialog, ipcMain, screen, session, shell, webContents, type IpcMainInvokeEvent } from "electron";
 import { release } from "node:os";
 import { join } from "node:path";
@@ -597,6 +599,10 @@ function registerIpc(): void {
     else win.maximize();
   });
   handleFrom(IPC.windowClose, (sender) => { senderWindow(sender)?.close(); });
+  handleFrom(IPC.showMenu, (sender, input: DesktopMenuInput) => {
+    const window = senderWindow(sender);
+    return window ? popUpMenu(window, input) : null;
+  });
   handleFrom(IPC.windowIsFullScreen, (sender) => Boolean(senderWindow(sender)?.isFullScreen()));
   ipcMain.on(IPC.appBadge, (event, count) => {
     if (!isMainShell(event)) return;

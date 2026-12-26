@@ -6,7 +6,8 @@ import type { SidebarItemKey } from "./sidebar-order";
 export type BuiltinPlaceId = "board" | "apps" | "clips" | "settings";
 export type PlaceKey = `app:${string}` | `section:${BuiltinPlaceId}` | `project:${string}`;
 
-export const MAX_PLACE_SLOTS = 9;
+/** Slots that have a number shortcut (⌘1–⌘9). The bar itself holds any number of places. */
+export const NUMBERED_PLACE_SLOTS = 9;
 export const PINNED_PLACES_STORAGE_KEY = "helm.pinnedPlaces.v1";
 
 export type PinnedPlaceSlots = (PlaceKey | null)[];
@@ -18,7 +19,10 @@ export interface UnpinnedPlaceEntry {
 }
 
 export interface PinnedPlacesState {
-  /** Fixed 9-slot array (indices 0..8 map permanently to ⌘1..⌘9 / Ctrl+1..9). `null` = empty gap. */
+  /**
+   * Indices 0..8 map permanently to ⌘1..⌘9 / Ctrl+1..9, where `null` is an empty gap. Places after those
+   * have no shortcut to keep, so they never leave gaps.
+   */
   slots: PinnedPlaceSlots;
   /** Most recently unpinned places (remembering their former slot) so `All places` surfaces one-click re-pinning. */
   recentlyUnpinned: UnpinnedPlaceEntry[];
@@ -35,7 +39,7 @@ export const BUILTIN_PLACE_KEYS: readonly `section:${BuiltinPlaceId}`[] = [
   "section:settings",
 ];
 
-export const emptySlots = (): PinnedPlaceSlots => Array<PlaceKey | null>(MAX_PLACE_SLOTS).fill(null);
+export const emptySlots = (): PinnedPlaceSlots => Array<PlaceKey | null>(NUMBERED_PLACE_SLOTS).fill(null);
 
 export const emptyPinnedPlacesState = (): PinnedPlacesState => ({
   slots: emptySlots(),
@@ -51,17 +55,24 @@ export function isValidPlaceKey(value: unknown): value is PlaceKey {
   return (BUILTIN_PLACE_KEYS as readonly string[]).includes(value);
 }
 
-export function normalizeSlots(raw: readonly (PlaceKey | null)[]): PinnedPlaceSlots {
+export function normalizeSlots(raw: readonly unknown[]): PinnedPlaceSlots {
   const out = emptySlots();
   const seen = new Set<PlaceKey>();
-  for (let i = 0; i < MAX_PLACE_SLOTS; i++) {
-    const item = raw[i];
-    if (item && isValidPlaceKey(item) && !seen.has(item)) {
-      seen.add(item);
-      out[i] = item;
-    }
-  }
+  raw.forEach((item, i) => {
+    if (!isValidPlaceKey(item) || seen.has(item)) return;
+    seen.add(item);
+    if (i < NUMBERED_PLACE_SLOTS) out[i] = item;
+    else out.push(item);
+  });
   return out;
+}
+
+/** Put `key` in the lowest numbered gap, else at the end. */
+function addToSlots(slots: PinnedPlaceSlots, key: PlaceKey): number {
+  const free = slots.indexOf(null);
+  if (free < 0) return slots.push(key) - 1;
+  slots[free] = key;
+  return free;
 }
 
 export function readPinnedPlaces(): PinnedPlacesState {
@@ -72,22 +83,13 @@ export function readPinnedPlaces(): PinnedPlacesState {
     const parsed: unknown = JSON.parse(raw);
     if (!parsed || typeof parsed !== "object") return emptyPinnedPlacesState();
     const obj = parsed as Record<string, unknown>;
-    const rawSlots = Array.isArray(obj.slots) ? obj.slots : [];
-    const slots = emptySlots();
-    const seen = new Set<PlaceKey>();
-    for (let i = 0; i < MAX_PLACE_SLOTS; i++) {
-      const candidate = rawSlots[i];
-      if (isValidPlaceKey(candidate) && !seen.has(candidate)) {
-        seen.add(candidate);
-        slots[i] = candidate;
-      }
-    }
+    const slots = normalizeSlots(Array.isArray(obj.slots) ? obj.slots : []);
     const recentlyUnpinned: UnpinnedPlaceEntry[] = [];
     if (Array.isArray(obj.recentlyUnpinned)) {
       for (const item of obj.recentlyUnpinned) {
         if (!item || typeof item !== "object") continue;
         const entry = item as Record<string, unknown>;
-        if (isValidPlaceKey(entry.key) && typeof entry.slot === "number" && entry.slot >= 0 && entry.slot < MAX_PLACE_SLOTS) {
+        if (isValidPlaceKey(entry.key) && typeof entry.slot === "number" && entry.slot >= 0) {
           recentlyUnpinned.push({
             key: entry.key,
             slot: Math.floor(entry.slot),
@@ -121,13 +123,13 @@ export function writePinnedPlaces(state: PinnedPlacesState): void {
 }
 
 /**
- * Resolve the effective 9-slot Places bar against the live pod's web apps and projects.
+ * Resolve the effective Places bar against the live pod's web apps and projects.
  *
  * - Before initial seeding (`!state.seeded`), seeds cleanly from the user's web apps (honoring any legacy
- *   `sidebarOrder`), followed by Board, Apps, and active Projects, capped at 9 slots.
+ *   `sidebarOrder`), followed by Board and Apps, then active Projects while a numbered slot is left.
  * - Once seeded, every existing slot index stays rock-solid (`null` gaps never shift later slots).
  * - Deleted web apps or archived/deleted projects become `null` without shifting neighbors.
- * - Newly created web apps (not in `explicitlyUnpinned`) take the lowest free slot if one is available.
+ * - Newly created web apps (not in `explicitlyUnpinned`) take the lowest numbered gap, else the end of the bar.
  */
 export function resolvePlaceSlots(
   state: PinnedPlacesState,
@@ -147,13 +149,9 @@ export function resolvePlaceSlots(
   };
 
   if (!state.seeded) {
-    const out = emptySlots();
     const seen = new Set<PlaceKey>();
-    let cursor = 0;
     const add = (key: PlaceKey) => {
-      if (cursor >= MAX_PLACE_SLOTS || seen.has(key) || !exists(key)) return;
-      seen.add(key);
-      out[cursor++] = key;
+      if (exists(key)) seen.add(key);
     };
     // Respect prior sidebarOrder for web apps + board + apps first.
     for (const legacy of legacySidebarOrder) {
@@ -163,28 +161,16 @@ export function resolvePlaceSlots(
     for (const app of sortedApps) add(`app:${app.id}`);
     add("section:board");
     add("section:apps");
-    for (const project of liveProjects) add(`project:${project.id}`);
-    return out;
+    for (const project of liveProjects) if (seen.size < NUMBERED_PLACE_SLOTS) add(`project:${project.id}`);
+    return normalizeSlots([...seen]);
   }
 
-  const out = emptySlots();
-  const seen = new Set<PlaceKey>();
-  for (let i = 0; i < MAX_PLACE_SLOTS; i++) {
-    const key = state.slots[i];
-    if (key && exists(key) && !seen.has(key)) {
-      seen.add(key);
-      out[i] = key;
-    }
-  }
+  const out = normalizeSlots(state.slots.map((key) => (key && exists(key) ? key : null)));
 
   const unpinnedSet = new Set(state.explicitlyUnpinned);
   for (const app of sortedApps) {
     const key: PlaceKey = `app:${app.id}`;
-    if (seen.has(key) || unpinnedSet.has(key)) continue;
-    const freeIdx = out.indexOf(null);
-    if (freeIdx === -1) break;
-    out[freeIdx] = key;
-    seen.add(key);
+    if (!out.includes(key) && !unpinnedSet.has(key)) addToSlots(out, key);
   }
   return out;
 }
@@ -195,50 +181,40 @@ export function slotIndexOfPlace(slots: readonly (PlaceKey | null)[], key: Place
 }
 
 /**
- * Pin `key` into `preferredSlot` (if given and valid) or the lowest empty slot `0..8`.
- * Never shifts other pinned slots. If `preferredSlot` is already occupied by another place, swaps cleanly
- * (or moves the displaced place to the lowest empty slot if one exists).
+ * Pin `key` into `preferredSlot` (if given and valid), else the lowest numbered gap, else the end of the bar.
+ * Never shifts numbered slots. If `preferredSlot` is already occupied by another place, swaps cleanly
+ * (or moves the displaced place to a gap or the end). Past the numbered slots it is simply inserted there.
  */
 export function pinPlaceToSlot(
   state: PinnedPlacesState,
   currentResolvedSlots: readonly (PlaceKey | null)[],
   key: PlaceKey,
   preferredSlot?: number,
-): { next: PinnedPlacesState; slot: number | null } {
+): { next: PinnedPlacesState; slot: number } {
   const slots = normalizeSlots(currentResolvedSlots);
   const existing = slots.indexOf(key);
 
-  let targetSlot: number | null = null;
-  if (preferredSlot !== undefined && Number.isInteger(preferredSlot) && preferredSlot >= 0 && preferredSlot < MAX_PLACE_SLOTS) {
-    targetSlot = preferredSlot;
-  } else if (existing >= 0) {
-    targetSlot = existing;
-  } else {
-    const free = slots.indexOf(null);
-    targetSlot = free >= 0 ? free : null;
-  }
-
-  if (targetSlot === null) {
-    return { next: { ...state, slots, seeded: true }, slot: null };
-  }
-
-  if (existing >= 0 && existing !== targetSlot) {
-    const displaced = slots[targetSlot];
-    slots[targetSlot] = key;
-    slots[existing] = displaced ?? null;
-  } else if (existing === -1) {
-    const displaced = slots[targetSlot];
-    slots[targetSlot] = key;
-    if (displaced) {
-      const free = slots.indexOf(null);
-      if (free >= 0) slots[free] = displaced;
+  let targetSlot = existing;
+  if (preferredSlot !== undefined && Number.isInteger(preferredSlot) && preferredSlot >= 0) {
+    targetSlot = Math.min(preferredSlot, slots.length);
+    if (existing >= 0) {
+      targetSlot = Math.min(targetSlot, slots.length - 1);
+      [slots[existing], slots[targetSlot]] = [slots[targetSlot]!, key];
+    } else if (targetSlot >= NUMBERED_PLACE_SLOTS) {
+      slots.splice(targetSlot, 0, key);
+    } else {
+      const displaced = slots[targetSlot];
+      slots[targetSlot] = key;
+      if (displaced) addToSlots(slots, displaced);
     }
+  } else if (existing < 0) {
+    targetSlot = addToSlots(slots, key);
   }
 
   return {
     slot: targetSlot,
     next: {
-      slots,
+      slots: normalizeSlots(slots),
       seeded: true,
       recentlyUnpinned: state.recentlyUnpinned.filter((item) => item.key !== key),
       explicitlyUnpinned: state.explicitlyUnpinned.filter((item) => item !== key),
@@ -263,7 +239,7 @@ export function unpinPlace(
   }
   slots[idx] = null;
   const preservedRightSlots: number[] = [];
-  for (let i = idx + 1; i < MAX_PLACE_SLOTS; i++) {
+  for (let i = idx + 1; i < NUMBERED_PLACE_SLOTS; i++) {
     if (slots[i] !== null) preservedRightSlots.push(i + 1);
   }
   const recentlyUnpinned = [
@@ -277,7 +253,7 @@ export function unpinPlace(
     freedSlot: idx,
     preservedRightSlots,
     next: {
-      slots,
+      slots: normalizeSlots(slots),
       seeded: true,
       recentlyUnpinned,
       explicitlyUnpinned,
@@ -293,14 +269,14 @@ export function swapPlaceSlots(
   toSlot: number,
 ): PinnedPlacesState {
   const slots = normalizeSlots(currentResolvedSlots);
-  if (fromSlot === toSlot || fromSlot < 0 || fromSlot >= MAX_PLACE_SLOTS || toSlot < 0 || toSlot >= MAX_PLACE_SLOTS) {
+  if (fromSlot === toSlot || fromSlot < 0 || fromSlot >= slots.length || toSlot < 0 || toSlot >= slots.length) {
     return { ...state, slots, seeded: true };
   }
   const a = slots[fromSlot] ?? null;
   const b = slots[toSlot] ?? null;
   slots[toSlot] = a;
   slots[fromSlot] = b;
-  return { ...state, slots, seeded: true };
+  return { ...state, slots: normalizeSlots(slots), seeded: true };
 }
 
 /**
@@ -309,18 +285,8 @@ export function swapPlaceSlots(
  * trailing clutter after the last pinned favorite.
  */
 export function visiblePlaceBarSlots(slots: readonly (PlaceKey | null)[]): { slot: number; key: PlaceKey | null }[] {
-  let lastOccupied = -1;
-  for (let i = MAX_PLACE_SLOTS - 1; i >= 0; i--) {
-    if (slots[i]) {
-      lastOccupied = i;
-      break;
-    }
-  }
-  const out: { slot: number; key: PlaceKey | null }[] = [];
-  for (let i = 0; i <= lastOccupied; i++) {
-    out.push({ slot: i, key: slots[i] ?? null });
-  }
-  return out;
+  const end = slots.findLastIndex(Boolean) + 1;
+  return slots.slice(0, end).map((key, slot) => ({ slot, key }));
 }
 
 /** Format the self-teaching undo message after unpinning a place (`"Board moved to All places · ⌘4–⌘6 stayed put"`). */

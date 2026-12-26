@@ -28,6 +28,7 @@ const bridge: HelmDesktopBridge = {
     isFullScreen: () => invoke(IPC.windowIsFullScreen),
     onFullScreenChange: (listener) => subscribe(EVENTS.windowFullScreenChanged, listener),
   },
+  showMenu: (input) => invoke(IPC.showMenu, input),
   setAppBadge: (count) => ipcRenderer.send(IPC.appBadge, count),
   externalUrl: (url, open) => invoke(IPC.externalUrl, url, open),
   pods: {

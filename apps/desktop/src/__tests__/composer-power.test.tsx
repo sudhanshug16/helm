@@ -1,5 +1,6 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
-import { act } from "react";
+import { act, useState } from "react";
+import type { ActiveCitationEdit } from "../components/ComposerQuotes";
 import { Composer, FOLLOWUP_SHORTCUT, type ComposerDelivery } from "../components/ui";
 import {
   addQuoteDraft,
@@ -234,6 +235,40 @@ describe("ComposerQuotes T3-style citation chips & floating comment editor", () 
         { id: "quote-2", text: "Then deploy to prod", author: "Asha", messageId: "msg_2", prefix: "", suffix: ".", comment: "Rollout carefully with canary" },
       ],
     });
+  });
+
+  test("saving, cancelling or removing a citation puts the cursor back in the composer, new citations included", async () => {
+    const key = "thread:focus";
+    const Harness = () => {
+      const [edit, setEdit] = useState<ActiveCitationEdit | null>(null);
+      return <>
+        <button type="button" onClick={() => setEdit({ quoteId: addQuoteDraft(key, { text: "Cited text" })!.id, isNew: true })}>Cite</button>
+        <Composer placeholder="Message Helm…" draftKey={key} send={async () => {}} activeCitationEdit={edit} onActiveCitationEditChange={setEdit} />
+      </>;
+    };
+    const { container } = await dom.mount(<Harness />);
+    const textarea = field(container, "Message Helm…");
+    const editor = () => document.querySelector<HTMLElement>("[data-citation-comment-popover]")!;
+    const cite = async () => {
+      await click([...container.querySelectorAll("button")].find((b) => b.textContent === "Cite")!);
+      const note = field(editor(), "Comment on selected text") as HTMLTextAreaElement;
+      expect(document.activeElement).toBe(note);
+      return note;
+    };
+
+    const note = await cite();
+    await type(note, "why?");
+    await press(note, "Enter");
+    expect(getQuoteDrafts(key)[0]!.comment).toBe("why?");
+    expect(document.activeElement).toBe(textarea);
+
+    await press(await cite(), "Escape");
+    expect(getQuoteDrafts(key)).toHaveLength(1);
+    expect(document.activeElement).toBe(textarea);
+
+    (textarea as HTMLElement).blur();
+    await click(button(container, "Remove quote"));
+    expect(document.activeElement).toBe(textarea);
   });
 
   test("Remove button on chip removes quote cleanly", async () => {

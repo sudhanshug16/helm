@@ -5,7 +5,7 @@ import {
 } from "lucide-react";
 import ReactMarkdown, { defaultUrlTransform, type Components, type ExtraProps, type UrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
-import type { Attachment } from "@helm/protocol";
+import { parseChatDebugUri, type Attachment } from "@helm/protocol";
 import {
   addPendingAttachments, filesFromClipboard, removePendingAttachments, retryPendingAttachment, useFileDrop, usePendingAttachments, type UploadFile,
 } from "../lib/attachments";
@@ -267,6 +267,8 @@ function MarkdownPre({ node, children }: ComponentProps<"pre"> & ExtraProps) {
 const markdownComponents: Components = {
   pre: MarkdownPre,
   a: ({ href, children }) => {
+    // A chat Helm links to (`helm://chat/thread/<id>`) opens in place.
+    if (href && parseChatDebugUri(href)) return <a href={href} onClick={(e) => { e.preventDefault(); useHelmStore.getState().openDeepLink(href); }}>{children}</a>;
     const url = href && (validWebUrl(href) ?? (convertSlackDeepLink(href) ? href.trim() : undefined) ?? externalAppUrl(href)?.url);
     return url ? <ExternalLink url={url}>{children}</ExternalLink> : <span>{children}</span>;
   },
@@ -292,7 +294,7 @@ const remarkPlugins = [remarkGfm];
 /** Default sanitizing, except inline `data:image/*` previews and validated desktop-app links (`slack://`, `t3-thread://`, …). */
 const urlTransform: UrlTransform = (url, key, node) => {
   if (key === "src" && node.tagName === "img" && safeImageSource(url)?.kind === "inline") return url;
-  if (key === "href" && node.tagName === "a" && (convertSlackDeepLink(url) || externalAppUrl(url))) return url.trim();
+  if (key === "href" && node.tagName === "a" && (convertSlackDeepLink(url) || externalAppUrl(url) || parseChatDebugUri(url))) return url.trim();
   return defaultUrlTransform(url);
 };
 

@@ -69,8 +69,8 @@ export interface SidebarRecentChats {
 
 const newestFirst = (a: Thread, b: Thread) => b.updatedAt.localeCompare(a.updatedAt) || b.id.localeCompare(a.id);
 
-/** A chat the owner can see and triage: active, not a background handoff. */
-export const isListedChat = (thread: Thread) => thread.status === "active" && !thread.handoff;
+/** A chat the owner can see and triage: active, not a background handoff or an internal request. */
+export const isListedChat = (thread: Thread) => thread.status === "active" && !thread.handoff && thread.kind !== "system_internal";
 
 /**
  * The chats nested under `Chat` in the left sidebar (Arc-style). Unread chats win the slots, then the most
@@ -85,8 +85,7 @@ export const sidebarRecentChats = perArray((threads: readonly Thread[]): Sidebar
   const totalUnread = listed.filter((thread) => thread.unreadCount > 0).length;
   recencyCache.set(
     threads,
-    listed
-      .filter((thread) => thread.kind !== "system_internal")
+    [...listed]
       .sort(newestFirst)
       .map((thread) => thread.id),
   );

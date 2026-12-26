@@ -13,7 +13,7 @@ import {
 import type { DesktopBrowserApi } from "../lib/desktop-bridge";
 import { useHelmStore, type HelmState } from "../store/useHelmStore";
 import { BrowserView, OmniboxSuggestions } from "../views/BrowserView";
-import { TabContextMenu } from "../components/BrowserTabMenu";
+import { MenuPopover } from "../components/BrowserTabMenu";
 import { ChromeOverlays, type OverlayView } from "../../electron/chrome-overlay";
 import { buildChromeOverlayHtml } from "../../electron/chrome-overlay-html";
 import { FocusController } from "../../electron/focus-controller";
@@ -739,9 +739,9 @@ describe("zero layout shift: nothing transient is laid out in-flow around the na
   });
 
   test("tab context menu DOM fallback is a fixed popover (never an in-flow strip)", () => {
-    const html = renderToStaticMarkup(<TabContextMenu tab={active} anchor={{ x: 240, y: 48 }} onClose={() => {}} onAction={() => {}}
+    const html = renderToStaticMarkup(<MenuPopover kind="tab" label={active.title} anchor={{ x: 240, y: 48 }} onClose={() => {}} onAction={() => {}}
       entries={tabContextMenuItems({ pinned: false, muted: false, url: active.url, hasOthers: true, hasRight: false, canReopen: true })} />);
-    expect(html).toMatch(/data-tab-context-menu="true" style="left:240px;top:48px" class="fixed z-50 /);
+    expect(html).toMatch(/data-tab-context-menu="true" style="left:240px;top:48px" class="no-drag fixed z-\[70\] /);
     for (const label of ["Reload", "Duplicate", "Pin tab", "Mute site", "Copy URL", "Close tab", "Close other tabs", "Close tabs to the right", "Reopen closed tab"]) {
       expect(html).toContain(`>${label}</button>`);
     }

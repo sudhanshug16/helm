@@ -22,7 +22,7 @@ import {
 } from "../lib/attached-chats";
 import {
   activePlaceKeyOf, emptyPinnedPlacesState, formatUnpinNotice, pinPlaceToSlot, resolvePlaceSlots,
-  swapPlaceSlots, unpinPlace, visiblePlaceBarSlots,
+  readPinnedPlaces, swapPlaceSlots, unpinPlace, visiblePlaceBarSlots, writePinnedPlaces,
 } from "../lib/places";
 import { submitPointAsk } from "../lib/point-ask";
 import { findHorizontalSlot, findVerticalInsertIndex, LONG_PRESS_MS } from "../lib/pointer-reorder";
@@ -97,7 +97,7 @@ const resetNav = () => {
 /* 1. Fixed 9-slot Places model & unpin safety                              */
 /* ------------------------------------------------------------------------ */
 
-describe("Fixed 9-slot Top Places model", () => {
+describe("Top Places model", () => {
   afterEach(resetNav);
 
   test("unpinning slot 3 (Board) leaves a gap so ⌘4–⌘6 never shift, and Undo restores slot 3", () => {
@@ -129,6 +129,48 @@ describe("Fixed 9-slot Top Places model", () => {
     expect(repinned.next.slots[2]).toBe("section:board");
     expect(repinned.next.slots[3]).toBe("section:apps");
     expect(repinned.next.recentlyUnpinned).toEqual([]);
+  });
+
+  test("the bar holds any number of places; those past ⌘9 have no gaps, survive a reload and reorder", () => {
+    const apps = Array.from({ length: 12 }, (_, i): WebApp => ({ id: `app_${i}`, name: `App ${i}`, url: `https://a${i}.com/`, order: i, createdAt: nowIso() }));
+    const seeded = resolvePlaceSlots(emptyPinnedPlacesState(), apps, [coreProject]);
+    expect(seeded).toEqual([...apps.map((app) => `app:${app.id}` as const), "section:board", "section:apps"]);
+
+    const { next: pinned, slot } = pinPlaceToSlot(emptyPinnedPlacesState(), seeded, `project:${coreProject.id}`);
+    expect(slot).toBe(14);
+    const saved = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+    const kept = new Map<string, string>();
+    Object.defineProperty(globalThis, "localStorage", { configurable: true, value: { getItem: (k: string) => kept.get(k) ?? null, setItem: (k: string, v: string) => { kept.set(k, v); } } });
+    writePinnedPlaces(pinned);
+    const reloaded = readPinnedPlaces();
+    if (saved) Object.defineProperty(globalThis, "localStorage", saved);
+    else delete (globalThis as { localStorage?: Storage }).localStorage;
+    expect(resolvePlaceSlots(reloaded, apps, [coreProject])).toEqual(pinned.slots);
+
+    // Past the numbered slots removing one closes up, and Undo puts it back where it was.
+    const removed = unpinPlace(pinned, pinned.slots, "app:app_10");
+    expect(removed).toMatchObject({ freedSlot: 10, preservedRightSlots: [] });
+    expect(removed.next.slots).toHaveLength(14);
+    expect(removed.next.slots).not.toContain(null);
+    expect(pinPlaceToSlot(removed.next, removed.next.slots, "app:app_10", 10).next.slots).toEqual(pinned.slots);
+    expect(swapPlaceSlots(pinned, pinned.slots, 14, 0).slots[0]).toBe(`project:${coreProject.id}`);
+
+    // Taking a numbered slot never drops the place that was there.
+    const taken = pinPlaceToSlot(removed.next, removed.next.slots, "app:app_10", 0).next.slots;
+    expect([taken[0], taken.at(-1)]).toEqual(["app:app_10", "app:app_0"]);
+  });
+
+  test("shortcut numbers show on the tiles only while ⌘ / Ctrl is held, and only for the first nine", () => {
+    const webApps = Array.from({ length: 11 }, (_, i): WebApp => ({ id: `app_${i}`, name: `App ${i}`, url: `https://a${i}.com/`, order: i, createdAt: nowIso() }));
+    const base: Partial<HelmState> = { mode: "live", section: "board", roles: [role], defaultRoleId: roleId, webApps, pinnedPlaces: emptyPinnedPlacesState() };
+    const count = (html: string, attr: string) => html.split(attr).length - 1;
+    renderState({ ...base, navModHeld: false });
+    const idle = renderToStaticMarkup(<AppShell />);
+    expect(count(idle, "data-place-tile=")).toBe(13);
+    expect(count(idle, "data-place-keycap=")).toBe(0);
+    expect(idle).toContain("data-place-add-slot");
+    renderState({ ...base, navModHeld: true });
+    expect(count(renderToStaticMarkup(<AppShell />), "data-place-keycap=")).toBe(9);
   });
 
   test("explicitly unpinned web apps are never auto-re-pinned on refresh; swapPlaceSlots moves slots cleanly", () => {
@@ -575,7 +617,7 @@ describe("Interactive UI: All places, hidden sidebar drawer & AttachedAskPane", 
     });
     expect(container.querySelector("[data-place-context-menu]")).toBeTruthy();
     expect(useHelmStore.getState().floatingOverlayCount).toBe(1);
-    await click(container.querySelector<HTMLButtonElement>("[data-place-menu-move-right]")!);
+    await click(container.querySelector<HTMLButtonElement>("[data-menu-item=\"move-right\"]")!);
     expect(useHelmStore.getState().floatingOverlayCount).toBe(0);
     expect(container.querySelector('[data-place-tile="section:board"]')?.getAttribute("data-place-slot")).toBe("2");
   });
@@ -630,7 +672,7 @@ describe("Interactive UI: All places, hidden sidebar drawer & AttachedAskPane", 
     });
     expect(container.querySelector("[data-chat-context-menu]")).toBeTruthy();
     expect(useHelmStore.getState().floatingOverlayCount).toBe(1);
-    await click(container.querySelector<HTMLButtonElement>("[data-chat-menu-top]")!);
+    await click(container.querySelector<HTMLButtonElement>("[data-menu-item=\"top\"]")!);
     expect(useHelmStore.getState().floatingOverlayCount).toBe(0);
     expect([...container.querySelectorAll<HTMLElement>("[data-sidebar-work-key]")].map((el) => el.dataset.sidebarWorkKey))
       .toEqual([`chat:${c1.id}`, "tab:202", "tab:201"]);

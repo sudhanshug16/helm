@@ -17,16 +17,19 @@ export function useDismiss(ref: RefObject<HTMLElement | null>, open: boolean, cl
   }, [ref, open, close]);
 }
 
+type MenuEntry<A extends string> = { type: "separator" } | { type?: "item"; action: A; label: string; enabled: boolean };
+
 /**
- * Tab right-click menu (DOM fallback; Helm Desktop pops up a native OS menu instead). A fixed-position
- * popover anchored at the tab: it never pushes the sidebar rows, the Address Bar or the page.
+ * Right-click menu (DOM fallback; Helm Desktop pops up a native OS menu instead). A fixed-position popover
+ * anchored at the click: it never pushes the sidebar rows, the Address Bar or the page.
  */
-export function TabContextMenu({ tab, entries, anchor, onClose, onAction }: {
-  tab: PodBrowserTab;
-  entries: readonly TabMenuEntry[];
+export function MenuPopover<A extends string>({ kind, label, entries, anchor, onClose, onAction }: {
+  kind: string;
+  label: string;
+  entries: readonly MenuEntry<A>[];
   anchor: { x: number; y: number };
   onClose: () => void;
-  onAction: (action: TabMenuAction) => void;
+  onAction: (action: A) => void;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState(anchor);
@@ -41,12 +44,12 @@ export function TabContextMenu({ tab, entries, anchor, onClose, onAction }: {
   }, [anchor.x, anchor.y]);
   useDismiss(ref, true, onClose);
   useFloatingOverlay(true);
-  return <div ref={ref} role="menu" aria-label={`${tab.title || urlHost(tab.url) || "Tab"} options`} data-tab-context-menu
+  return <div ref={ref} role="menu" aria-label={`${label} options`} {...{ [`data-${kind}-context-menu`]: true }}
     style={{ left: pos.x, top: pos.y }}
-    className="fixed z-50 flex w-[220px] flex-col gap-px rounded-lg border border-line-2 bg-raised p-1 text-xs shadow-pop animate-pop-in">
+    className="no-drag fixed z-[70] flex w-[220px] flex-col gap-px rounded-lg border border-line-2 bg-raised p-1 text-xs shadow-pop animate-pop-in">
     {entries.map((entry, idx) => entry.type === "separator"
       ? <div key={`sep-${idx}`} role="separator" className="my-0.5 h-px bg-line" />
-      : <button key={entry.action} type="button" role="menuitem" disabled={!entry.enabled}
+      : <button key={entry.action} type="button" role="menuitem" data-menu-item={entry.action} disabled={!entry.enabled}
         onClick={() => { onClose(); onAction(entry.action); }}
         className="flex h-7 items-center rounded-md px-2 text-left text-fg-2 transition-colors hover:bg-hover hover:text-fg disabled:opacity-40 disabled:hover:bg-transparent">
         {entry.label}
@@ -113,7 +116,7 @@ export function useBrowserTabMenu(): { open: (tab: PodBrowserTab, point: { x: nu
 
   const target = contextMenu ? tabs.find((item) => item.tabId === contextMenu.tabId && !item.appId) : undefined;
   const menu = target && contextMenu
-    ? <TabContextMenu tab={target} entries={browserTabMenuEntries(target)} anchor={contextMenu}
+    ? <MenuPopover kind="tab" label={target.title || urlHost(target.url) || "Tab"} entries={browserTabMenuEntries(target)} anchor={contextMenu}
       onClose={close} onAction={(kind) => runBrowserTabMenuAction(kind, target)} />
     : null;
   return { open, menu };

@@ -336,7 +336,6 @@ function CitationCommentEditor({
 
 function FloatingCitationCommentPopover({
   item,
-  isNew,
   sourceAnchor,
   chipElement,
   disabled,
@@ -347,7 +346,6 @@ function FloatingCitationCommentPopover({
   onClose,
 }: {
   item: ComposerQuote;
-  isNew: boolean;
   sourceAnchor?: CitationSourceAnchor;
   chipElement?: HTMLElement | null;
   disabled: boolean;
@@ -543,11 +541,11 @@ function FloatingCitationCommentPopover({
         onDraftChange={(next) => { draftRef.current = next; }}
         onSubmit={(comment) => {
           onSave(comment);
-          onClose(!isNew && !activeSourceAnchor);
+          onClose(true);
         }}
         onSubmitAndSend={onSaveAndSend ? (comment) => {
           onSaveAndSend(comment);
-          onClose(false);
+          onClose(true);
         } : undefined}
         onCancel={onCancel}
       />
@@ -597,7 +595,7 @@ export function ComposerQuotes({
       onRemove(activeItem.id);
     }
     setEdit(null);
-    if (!edit?.sourceAnchor) onRestoreFocus?.();
+    onRestoreFocus?.();
   }, [edit, activeItem, onRemove, setEdit, onRestoreFocus]);
 
   const openEditorForChip = (item: ComposerQuote) => {
@@ -630,7 +628,6 @@ export function ComposerQuotes({
         <FloatingCitationCommentPopover
           key={activeItem.id}
           item={activeItem}
-          isNew={edit.isNew}
           sourceAnchor={edit.sourceAnchor}
           chipElement={chipRefs.current.get(activeItem.id)}
           disabled={disabled}
@@ -711,6 +708,7 @@ export function ComposerQuotes({
                   event.stopPropagation();
                   if (edit?.quoteId === item.id) setEdit(null);
                   onRemove(item.id);
+                  onRestoreFocus?.();
                 }}
                 className="grid size-[18px] shrink-0 place-items-center rounded-full text-fg-3 transition-colors hover:bg-hover hover:text-fg disabled:opacity-35"
               >

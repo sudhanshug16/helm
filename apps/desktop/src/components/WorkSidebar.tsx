@@ -1,16 +1,17 @@
 import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import {
-  Archive, ArrowUpToLine, Check, Clock, Globe, MessageSquare, MessageSquarePlus, PanelLeft, PanelLeftClose, Pin, Plus, SquareKanban, X,
+  Clock, Globe, MessageSquare, MessageSquarePlus, PanelLeft, PanelLeftClose, Pin, Plus, SquareKanban, X,
 } from "lucide-react";
-import { isCanonicalProjectThread, isTerminalRunStatus, type PodBrowserTab, type Thread } from "@helm/protocol";
+import { isTerminalRunStatus, type PodBrowserTab, type Thread } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { isWaiting, threadWaiting } from "../lib/attention";
 import { attachedKeyForTab } from "../lib/attached-chats";
 import { focusAddressBar, urlHost } from "../lib/browser";
-import { chatLabel, earliestOwnerMessage } from "../lib/chat-list";
+import { bulkActionApplies, chatLabel, earliestOwnerMessage } from "../lib/chat-list";
 import { desktopPlatform } from "../lib/desktop-bridge";
 import { useIsDeveloperMode } from "../lib/dev-mode";
 import { resolvePlaceSlots } from "../lib/places";
+import { useContextMenu } from "./ContextMenu";
 import { DRAG_THRESHOLD_PX, findVerticalInsertIndex, LONG_PRESS_MS, type VerticalRowRect } from "../lib/pointer-reorder";
 import { liveT3ThreadIds, waitingT3ThreadIds } from "../lib/t3-watches";
 import {
@@ -18,7 +19,7 @@ import {
 } from "../lib/work-sidebar";
 import { errorText, markThreadRead, useHelmStore } from "../store/useHelmStore";
 import { useBrowserTabMenu } from "./BrowserTabMenu";
-import { cx, Spinner, useFloatingOverlay } from "./ui";
+import { cx, Spinner } from "./ui";
 
 const isMacKeys = () => {
   const p = desktopPlatform();
@@ -39,13 +40,6 @@ function TabFavicon({ tab }: { tab: Pick<PodBrowserTab, "favIconUrl" | "loading"
 }
 
 export { SidebarDrawerTrigger } from "./SidebarDrawerTrigger";
-
-interface ChatContextMenuState {
-  thread: Thread;
-  title: string;
-  left: number;
-  top: number;
-}
 
 interface SidebarPointerDrag {
   fromKey: SidebarWorkItemKey;
@@ -112,35 +106,15 @@ export function WorkSidebarContent({
   })));
 
   const listRef = useRef<HTMLDivElement>(null);
-  const chatCtxRef = useRef<HTMLDivElement>(null);
   const suppressNextClickRef = useRef(false);
   const activeDragCleanupRef = useRef<(() => void) | null>(null);
   const [pointerDrag, setPointerDrag] = useState<SidebarPointerDrag | null>(null);
-  const [chatCtx, setChatCtx] = useState<ChatContextMenuState | null>(null);
+  const chatMenu = useContextMenu("chat");
 
   const tabMenu = useBrowserTabMenu();
   const mac = isMacKeys();
 
-  // Keep native Electron `WebContentsView` freeze-framed while a chat context menu floats over the window.
-  useFloatingOverlay(Boolean(chatCtx));
-
   useEffect(() => () => { activeDragCleanupRef.current?.(); }, []);
-
-  useEffect(() => {
-    if (!chatCtx) return;
-    const onDown = (e: MouseEvent) => {
-      if (chatCtxRef.current && !chatCtxRef.current.contains(e.target as Node)) setChatCtx(null);
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") { e.stopPropagation(); setChatCtx(null); }
-    };
-    document.addEventListener("mousedown", onDown);
-    document.addEventListener("keydown", onKey, true);
-    return () => {
-      document.removeEventListener("mousedown", onDown);
-      document.removeEventListener("keydown", onKey, true);
-    };
-  }, [chatCtx]);
 
   const pinnedProjectIds = useMemo(() => {
     const slots = resolvePlaceSlots(state.pinnedPlaces, state.webApps, state.projects, state.sidebarOrder);
@@ -209,7 +183,6 @@ export function WorkSidebarContent({
       activated = true;
       rects = measureRowRects();
       currentInsert = rects.length ? findVerticalInsertIndex(clientY, rects) : fromIndex;
-      setChatCtx(null);
       setPointerDrag({ fromKey, fromIndex, insertIndex: currentInsert });
     };
 
@@ -278,6 +251,17 @@ export function WorkSidebarContent({
     window.addEventListener("keydown", onKeyDown, true);
   };
 
+  const openChatMenu = (thread: Thread, title: string, point: { x: number; y: number }) => {
+    const { id } = thread;
+    const fail = (err: unknown) => state.notify(errorText(err));
+    chatMenu.open(title, [
+      { action: "top", label: "Move to top", onSelect: () => state.moveSidebarWorkToTop(`chat:${id}`) },
+      ...(thread.unreadCount > 0 ? [{ action: "read", label: "Mark as read", onSelect: () => { void markThreadRead(id).catch(fail); } }] : []),
+      ...(bulkActionApplies(thread, "archive") ? [{ action: "archive", label: "Archive chat", onSelect: () => { void state.bulkUpdateThreads([id], "archive").catch(fail); } }] : []),
+      { action: "remove", label: "Remove from sidebar", onSelect: () => state.closeChatTab(id) },
+    ], point);
+  };
+
   const consumeSuppressedClick = () => {
     if (!suppressNextClickRef.current) return false;
     suppressNextClickRef.current = false;
@@ -313,10 +297,10 @@ export function WorkSidebarContent({
   };
 
   const pending = { secretRequests: state.secretRequests };
-  const filters: { id: SidebarWorkFilter; label: string; count: number }[] = [
+  const filters: { id: SidebarWorkFilter; label: string; count: number; unread?: boolean }[] = [
     { id: "all", label: "All", count: items.length },
     { id: "tabs", label: "Tabs", count: tabs.length },
-    { id: "chats", label: "Chats", count: chats.length + (state.chatDraft ? 1 : 0) },
+    { id: "chats", label: "Chats", count: chats.length + (state.chatDraft ? 1 : 0), unread: state.sidebarWorkFilter === "tabs" && chats.some((c) => c.unreadCount > 0) },
   ];
 
   const dropIndicator = (
@@ -389,6 +373,7 @@ export function WorkSidebarContent({
           >
             <span>{f.label}</span>
             {f.count > 0 && <span className="tnum font-mono text-[10px] text-fg-3">{f.count}</span>}
+            {f.unread && <span className="size-1.5 rounded-full bg-info" role="img" aria-label="Unread" />}
           </button>;
         })}
       </div>
@@ -466,6 +451,7 @@ export function WorkSidebarContent({
               const attachedWaiting = attached
                 ? isWaiting(threadWaiting(pending, { id: attached.threadId }))
                 : false;
+              const attachedUnread = !!attached && state.threads.some((t) => t.id === attached.threadId && t.unreadCount > 0);
               const label = tab.title?.trim() || urlHost(tab.url) || "New tab";
 
               return <div key={key}>
@@ -532,7 +518,7 @@ export function WorkSidebarContent({
                               }
                             }}
                             className={cx(
-                              "inline-flex size-5 shrink-0 items-center justify-center rounded-[5px] transition-colors",
+                              "relative inline-flex size-5 shrink-0 items-center justify-center rounded-[5px] transition-colors",
                               attachedWaiting
                                 ? "bg-warn/15 text-warn"
                                 : attachedWorking
@@ -543,6 +529,7 @@ export function WorkSidebarContent({
                             )}
                           >
                             <MessageSquare size={11} />
+                            {attachedUnread && <span className="pointer-events-none absolute top-0 right-0 size-1.5 rounded-full bg-info ring-1 ring-rail" role="img" aria-label="Unread" />}
                           </button>
                         )}
                         <button
@@ -585,10 +572,7 @@ export function WorkSidebarContent({
                   onPointerDown={startRowPointerReorder(key, idx)}
                   onContextMenu={(event) => {
                     event.preventDefault();
-                    const rect = event.currentTarget.getBoundingClientRect();
-                    const left = typeof window !== "undefined" ? Math.max(8, Math.min(event.clientX, window.innerWidth - 210)) : event.clientX;
-                    const top = typeof window !== "undefined" ? Math.max(8, Math.min(rect.bottom + 4, window.innerHeight - 160)) : rect.bottom + 4;
-                    setChatCtx({ thread, title, left, top });
+                    openChatMenu(thread, title, { x: event.clientX, y: event.clientY });
                   }}
                   className={cx(
                     "group relative flex h-[32px] shrink-0 touch-none items-center rounded-[7px] transition-colors",
@@ -740,73 +724,7 @@ export function WorkSidebarContent({
 
     {tabMenu.menu}
 
-    {/* Standalone chat right-click context menu (freeze-framed over live native WebViews) */}
-    {chatCtx && (
-      <div
-        ref={chatCtxRef}
-        role="menu"
-        data-chat-context-menu
-        aria-label={`${chatCtx.title} options`}
-        style={{ left: chatCtx.left, top: chatCtx.top }}
-        className="no-drag fixed z-[70] flex w-[200px] flex-col gap-0.5 rounded-lg border border-line-2 bg-raised p-1 text-xs shadow-pop animate-fade-in"
-      >
-        <button
-          type="button"
-          role="menuitem"
-          data-chat-menu-top
-          onClick={() => {
-            const id = chatCtx.thread.id;
-            setChatCtx(null);
-            state.moveSidebarWorkToTop(`chat:${id}`);
-          }}
-          className="flex h-7 items-center gap-2 rounded-md px-2 text-left text-fg-2 hover:bg-hover hover:text-fg"
-        >
-          <ArrowUpToLine size={12} /> Move to top
-        </button>
-        {chatCtx.thread.unreadCount > 0 && (
-          <button
-            type="button"
-            role="menuitem"
-            onClick={() => {
-              const id = chatCtx.thread.id;
-              setChatCtx(null);
-              void markThreadRead(id).catch((err: unknown) => state.notify(errorText(err)));
-            }}
-            className="flex h-7 items-center gap-2 rounded-md px-2 text-left text-fg-2 hover:bg-hover hover:text-fg"
-          >
-            <Check size={12} /> Mark as read
-          </button>
-        )}
-        {chatCtx.thread.status !== "archived"
-          && chatCtx.thread.kind !== "role_main"
-          && !isCanonicalProjectThread(chatCtx.thread) && (
-          <button
-            type="button"
-            role="menuitem"
-            onClick={() => {
-              const id = chatCtx.thread.id;
-              setChatCtx(null);
-              void state.bulkUpdateThreads([id], "archive").catch((err) => state.notify(errorText(err)));
-            }}
-            className="flex h-7 items-center gap-2 rounded-md px-2 text-left text-fg-2 hover:bg-hover hover:text-fg"
-          >
-            <Archive size={12} /> Archive chat
-          </button>
-        )}
-        <button
-          type="button"
-          role="menuitem"
-          onClick={() => {
-            const id = chatCtx.thread.id;
-            setChatCtx(null);
-            state.closeChatTab(id);
-          }}
-          className="flex h-7 items-center gap-2 rounded-md px-2 text-left text-fg-2 hover:bg-hover hover:text-fg"
-        >
-          <X size={12} /> Remove from sidebar
-        </button>
-      </div>
-    )}
+    {chatMenu.menu}
   </>;
 }
 

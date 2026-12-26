@@ -1,6 +1,7 @@
-import { isTerminalRunStatus, type AgentRun, type PodBrowserTab, type SecretRequest, type T3CodeWatch, type Thread, type ThreadId, type WebApp } from "@helm/protocol";
+import { isCanonicalProjectThread, isTerminalRunStatus, type AgentRun, type PodBrowserTab, type SecretRequest, type T3CodeWatch, type Thread, type ThreadId, type WebApp } from "@helm/protocol";
 import { sortTabs } from "./browser";
 import { hiddenAttachedThreadIds, type AttachedChatRecord, type AttachedChatsMap } from "./attached-chats";
+import { isListedChat } from "./chat-list";
 import { resolveOpenChatTabs } from "./open-chat-tabs";
 import { waitingT3ThreadIds } from "./t3-watches";
 
@@ -141,6 +142,8 @@ export function resolveSidebarWorkItems(
   items: SidebarWorkItem[];
   visibleRows: SidebarWorkItem[];
   hiddenAttachedIds: Set<ThreadId>;
+  /** An unread chat is behind one of these rows (a chat, or the chat attached to a tab), whatever the filter hides. */
+  hasUnread: boolean;
 } {
   const tabs = sortTabs(state.browserTabs.filter((tab) => !tab.appId));
   const hiddenAttachedIds = hiddenAttachedThreadIds(
@@ -151,6 +154,17 @@ export function resolveSidebarWorkItems(
     state.secretRequests,
   );
 
+  // Every unread chat the Dock badge counts needs a row (see `dockBadgeCount`). One attached to an open tab
+  // shows on that tab; one attached to an app, or left behind by a closed tab, has no row of its own.
+  const unreadIds = new Set(state.threads.filter((thread) => thread.unreadCount > 0 && isListedChat(thread)).map((thread) => thread.id));
+  const openTabIds = new Set(tabs.map((tab) => tab.tabId));
+  const onTabRow = new Set(Object.values(state.attachedChats)
+    .filter((rec) => rec.kind === "tab" && rec.tabId !== undefined && openTabIds.has(rec.tabId))
+    .map((rec) => rec.threadId));
+  for (const id of unreadIds) if (!onTabRow.has(id)) hiddenAttachedIds.delete(id);
+  // A pinned project's own chat is its top-bar tile, which shows the unread dot.
+  const onPinnedTile = (thread: Thread) => isCanonicalProjectThread(thread) && !!state.pinnedProjectIds?.has(thread.projectId!);
+
   // Filter eligible threads for standalone Chats (exclude attached tab/app chats so nothing duplicates).
   const eligibleThreads = state.threads.filter((thread) => !hiddenAttachedIds.has(thread.id));
   const byId = new Map(eligibleThreads.map((thread) => [thread.id, thread]));
@@ -158,17 +172,16 @@ export function resolveSidebarWorkItems(
   const openIds = resolveOpenChatTabs(state.openChatTabs, eligibleThreads, activeStandaloneId, Boolean(state.chatDraft));
   const chats = openIds
     .map((id) => byId.get(id))
-    .filter((thread): thread is Thread => !!thread && (!thread.projectId || !state.pinnedProjectIds?.has(thread.projectId) || thread.id === activeStandaloneId));
+    .filter((thread): thread is Thread => !!thread && (!onPinnedTile(thread) || thread.id === activeStandaloneId));
 
-  // Ensure any live/waiting unattached standalone thread surfaces so running work is visible.
+  // Ensure any live, waiting or unread standalone thread surfaces, including chats Helm opened that the owner has not seen.
   const listedIds = new Set(chats.map((chat) => chat.id));
   for (const thread of eligibleThreads) {
     if (listedIds.has(thread.id)) continue;
-    if (thread.status === "archived" || thread.handoff || thread.kind === "system_internal") continue;
-    if (thread.projectId && state.pinnedProjectIds?.has(thread.projectId)) continue;
+    if (!isListedChat(thread) || onPinnedTile(thread)) continue;
     const live = state.runs.some((run) => run.threadId === thread.id && !isTerminalRunStatus(run.status));
     const waiting = state.secretRequests.some((req) => req.status === "pending" && (req.threadId === thread.id || (!!thread.taskId && req.taskId === thread.taskId)));
-    if (live || waiting) {
+    if (live || waiting || unreadIds.has(thread.id)) {
       chats.unshift(thread);
       listedIds.add(thread.id);
     }
@@ -242,7 +255,8 @@ export function resolveSidebarWorkItems(
   const orderedTabs = items.filter((item): item is { kind: "tab"; tab: PodBrowserTab } => item.kind === "tab").map((item) => item.tab);
   const orderedChats = items.filter((item): item is { kind: "chat"; thread: Thread } => item.kind === "chat").map((item) => item.thread);
 
-  return { tabs: orderedTabs, chats: orderedChats, hasDraft, items, visibleRows, hiddenAttachedIds };
+  const hasUnread = [...unreadIds].some((id) => listedIds.has(id) || onTabRow.has(id));
+  return { tabs: orderedTabs, chats: orderedChats, hasDraft, items, visibleRows, hiddenAttachedIds, hasUnread };
 }
 
 /**

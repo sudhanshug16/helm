@@ -550,7 +550,7 @@ interface HelmStore extends Snapshot {
   setCtrlModHeld(held: boolean): void;
   /** Fixed 9-slot Top Places bar configuration (`⌘1–9`), persisted in localStorage. */
   pinnedPlaces: PinnedPlacesState;
-  pinPlace(key: PlaceKey, preferredSlot?: number): number | null;
+  pinPlace(key: PlaceKey, preferredSlot?: number): number;
   unpinPlace(key: PlaceKey, label?: string): void;
   swapPlaces(fromSlot: number, toSlot: number): void;
   /** Permanent `All places ▾` popover state on the top bar. */
@@ -2012,29 +2012,33 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
         state.openThread(openIds[nextIdx]!);
       }
     },
-    closeChatTab: (id) => set((state) => {
-      const effectiveActive = state.chatDraft
-        ? undefined
-        : state.threadId
-          ?? state.threads.find((thread) => thread.kind === "role_main" && !thread.handoff)?.id
-          ?? [...state.threads]
-              .filter((thread) => thread.status === "active" && !thread.handoff && thread.kind !== "system_internal")
-              .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0]?.id;
-      const baseOpen = state.openChatTabs.includes(id)
-        ? (state.threads.length > 0 ? pruneOpenChatTabs(state.openChatTabs, state.threads, effectiveActive) : state.openChatTabs)
-        : resolveOpenChatTabs(state.openChatTabs, state.threads, effectiveActive, state.chatDraft);
-      const { open, nextActive } = removeOpenChatTab(baseOpen, id, effectiveActive);
-      writeOpenChatTabs(open);
-      const sidebarWorkOrder = removeWorkKey(state.sidebarWorkOrder, `chat:${id}`);
-      if (sidebarWorkOrder.length !== state.sidebarWorkOrder.length) writeSidebarWorkOrder(sidebarWorkOrder);
-      if (effectiveActive !== id) {
-        return { openChatTabs: open, sidebarWorkOrder };
-      }
-      if (nextActive) {
-        return { openChatTabs: open, sidebarWorkOrder, threadId: nextActive, messageId: undefined, chatDraft: false };
-      }
-      return { openChatTabs: open, sidebarWorkOrder, threadId: undefined, messageId: undefined, chatDraft: true };
-    }),
+    closeChatTab: (id) => {
+      // An unread chat keeps its row, so removing one also reads it.
+      void markThreadRead(id).catch((error) => get().notify(errorText(error)));
+      set((state) => {
+        const effectiveActive = state.chatDraft
+          ? undefined
+          : state.threadId
+            ?? state.threads.find((thread) => thread.kind === "role_main" && !thread.handoff)?.id
+            ?? [...state.threads]
+                .filter((thread) => thread.status === "active" && !thread.handoff && thread.kind !== "system_internal")
+                .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))[0]?.id;
+        const baseOpen = state.openChatTabs.includes(id)
+          ? (state.threads.length > 0 ? pruneOpenChatTabs(state.openChatTabs, state.threads, effectiveActive) : state.openChatTabs)
+          : resolveOpenChatTabs(state.openChatTabs, state.threads, effectiveActive, state.chatDraft);
+        const { open, nextActive } = removeOpenChatTab(baseOpen, id, effectiveActive);
+        writeOpenChatTabs(open);
+        const sidebarWorkOrder = removeWorkKey(state.sidebarWorkOrder, `chat:${id}`);
+        if (sidebarWorkOrder.length !== state.sidebarWorkOrder.length) writeSidebarWorkOrder(sidebarWorkOrder);
+        if (effectiveActive !== id) {
+          return { openChatTabs: open, sidebarWorkOrder };
+        }
+        if (nextActive) {
+          return { openChatTabs: open, sidebarWorkOrder, threadId: nextActive, messageId: undefined, chatDraft: false };
+        }
+        return { openChatTabs: open, sidebarWorkOrder, threadId: undefined, messageId: undefined, chatDraft: true };
+      });
+    },
     closeChatDraft: () => {
       const state = get();
       if (!state.chatDraft) return;

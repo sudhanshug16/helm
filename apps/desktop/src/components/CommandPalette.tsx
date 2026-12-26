@@ -11,7 +11,7 @@ import {
 } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { findAttachedRecordForThread } from "../lib/attached-chats";
-import { resolvePlaceSlots, slotIndexOfPlace, type PlaceKey } from "../lib/places";
+import { NUMBERED_PLACE_SLOTS, resolvePlaceSlots, slotIndexOfPlace, type PlaceKey } from "../lib/places";
 import { activeProjects, modKey, taskStatuses, textLabel } from "../lib/presentation";
 import { copyableTabUrl, currentTab, sortTabs, urlHost } from "../lib/browser";
 import type { BrowserBookmark, BrowserHistoryEntry } from "../lib/browser-features";
@@ -255,7 +255,7 @@ export function buildPaletteItems(source: PaletteSource, remote: PaletteRemote, 
     : [];
   const placeSlotMeta = (key: PlaceKey): string | undefined => {
     const idx = slotIndexOfPlace(resolvedPlaceSlots, key);
-    return idx >= 0 ? sectionMeta(idx + 1) : undefined;
+    return idx >= 0 && idx < NUMBERED_PLACE_SLOTS ? sectionMeta(idx + 1) : undefined;
   };
 
   /* ---- Apps: Web Apps (sites), Studio Apps, Scripted Apps & Automations ---- */

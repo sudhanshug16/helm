@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import {
-  AppWindow, ArrowLeft, ArrowRight, Bell, BellOff, Blocks, ChevronDown, Download, ExternalLink, LayoutGrid, MessageSquare, MoonStar, PanelLeftClose, Pencil, PictureInPicture2, Pin, PinOff, Plus, RefreshCw, Search, Server, Settings2, Video, X,
+  AppWindow, Blocks, ChevronDown, Download, ExternalLink, LayoutGrid, MessageSquare, MoonStar, Pin, Plus, RefreshCw, Search, Server, Settings2, Video, X,
 } from "lucide-react";
-import { isQuietTime, isUpdateActive, type Project, type WebApp } from "@helm/protocol";
+import { isCanonicalProjectThread, isQuietTime, isUpdateActive, type Project, type WebApp } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { anyTaskWaiting } from "../lib/attention";
 import { sortWebApps } from "../lib/browser";
@@ -11,10 +11,12 @@ import { canUpdateClient } from "../lib/desktop-updates";
 import { useIsDeveloperMode } from "../lib/dev-mode";
 import { activePodName } from "../lib/pod-config";
 import {
-  activePlaceKeyOf, MAX_PLACE_SLOTS, resolvePlaceSlots, slotIndexOfPlace, visiblePlaceBarSlots,
+  activePlaceKeyOf, NUMBERED_PLACE_SLOTS, resolvePlaceSlots, slotIndexOfPlace, visiblePlaceBarSlots,
   type BuiltinPlaceId, type PlaceKey,
 } from "../lib/places";
 import { popoutKeyForApp, popoutKeyForSection, type PopoutKey } from "../lib/popout";
+import { isListedChat } from "../lib/chat-list";
+import { useContextMenu } from "./ContextMenu";
 import { activeProjects, activeSyncs, etaText, modKey as defaultModKey, syncPillText } from "../lib/presentation";
 import { attachedKeyForApp } from "../lib/attached-chats";
 import { DRAG_THRESHOLD_PX, findHorizontalSlot, LONG_PRESS_MS, type HorizontalSlotRect } from "../lib/pointer-reorder";
@@ -23,16 +25,20 @@ import { formatBadgeCount } from "../lib/web-app-routing";
 import { canPopOut, errorText, partNames, shownElsewhere, useHelmStore, type HelmState } from "../store/useHelmStore";
 import { ProjectDot } from "./ProjectPicker";
 import { WebAppIcon } from "./WebAppIcon";
-import { cx, Dot, useFloatingOverlay } from "./ui";
+import { cx, Dot } from "./ui";
 
 const isMacKeys = () => {
   const p = desktopPlatform();
   return p === "mac" || (p === "web" && typeof navigator !== "undefined" && /mac/i.test(navigator.platform));
 };
 
+/** `⌘3` for the third slot; empty for places past the numbered slots. */
 export function formatSlotKeycap(slot: number, mac = isMacKeys()): string {
+  if (slot >= NUMBERED_PLACE_SLOTS) return "";
   return mac ? `⌘${slot + 1}` : `Ctrl+${slot + 1}`;
 }
+
+const slotSuffix = (slot: number, mac: boolean) => (formatSlotKeycap(slot, mac) ? ` (${formatSlotKeycap(slot, mac)})` : "");
 
 export interface ResolvedPlaceMeta {
   key: PlaceKey;
@@ -53,7 +59,7 @@ export interface ResolvedPlaceMeta {
 
 export function resolvePlaceMeta(
   key: PlaceKey,
-  state: Pick<HelmState, "webApps" | "projects" | "appBadges" | "appUnread" | "secretRequests" | "tasks" | "attachedChats" | "popoutTarget" | "poppedOutTargets" | "poppedOutApps">,
+  state: Pick<HelmState, "webApps" | "projects" | "threads" | "appBadges" | "appUnread" | "secretRequests" | "tasks" | "attachedChats" | "popoutTarget" | "poppedOutTargets" | "poppedOutApps">,
   mac = isMacKeys(),
 ): ResolvedPlaceMeta | undefined {
   if (key.startsWith("app:")) {
@@ -87,6 +93,7 @@ export function resolvePlaceMeta(
       label: project.name,
       group: "project",
       icon: <ProjectDot color={project.color} size={8} />,
+      hasDot: state.threads.some((thread) => thread.unreadCount > 0 && isListedChat(thread) && thread.projectId === id && isCanonicalProjectThread(thread)),
       project,
     };
   }
@@ -162,13 +169,6 @@ export function openPlaceKey(key: PlaceKey, state: HelmState = useHelmStore.getS
   if (key === "section:settings") { state.openSettings(); return; }
 }
 
-interface PlaceContextMenuState {
-  meta: ResolvedPlaceMeta;
-  slot: number;
-  left: number;
-  top: number;
-}
-
 export function TopPlacesBar({
   showMacTrafficLights,
   onOpenPalette,
@@ -207,6 +207,7 @@ export function TopPlacesBar({
     pinPlace: s.pinPlace,
     unpinPlace: s.unpinPlace,
     swapPlaces: s.swapPlaces,
+    navModHeld: s.navModHeld,
     popOutTarget: s.popOutTarget,
     dockTarget: s.dockTarget,
     openWebAppModal: s.openWebAppModal,
@@ -233,7 +234,9 @@ export function TopPlacesBar({
     [state.pinnedPlaces, state.webApps, state.projects, state.sidebarOrder],
   );
   const barSlots = useMemo(() => visiblePlaceBarSlots(resolvedSlots), [resolvedSlots]);
-  const occupiedCount = useMemo(() => resolvedSlots.filter(Boolean).length, [resolvedSlots]);
+  // The Dock badge counts every Web App, so one without a tile still needs a sign here.
+  const hiddenAppUnread = state.webApps.some((app) => slotIndexOfPlace(resolvedSlots, `app:${app.id}`) === -1
+    && Math.max(state.appBadges[app.id]?.count ?? 0, state.appUnread[app.id] ?? 0) > 0);
   const activeKey = useMemo(() => activePlaceKeyOf({
     section: state.section,
     activeAppId: state.activeAppId,
@@ -242,6 +245,12 @@ export function TopPlacesBar({
     threads: state.threads,
     pinnedSlots: resolvedSlots,
   }), [state.section, state.activeAppId, state.threadId, state.chatDraft, state.threads, resolvedSlots]);
+
+  const stripRef = useRef<HTMLElement>(null);
+  // With more places than fit, opening one that is scrolled away (by key, palette or link) brings it into view.
+  useEffect(() => {
+    if (activeKey) stripRef.current?.querySelector('[aria-current="page"]')?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }, [activeKey]);
 
   const waitingSummary = useMemo(() => collectWaitingTargets({
     threads: state.threads,
@@ -277,33 +286,11 @@ export function TopPlacesBar({
   }
 
   const [pointerDrag, setPointerDrag] = useState<PlacePointerDrag | null>(null);
-  const [ctxMenu, setCtxMenu] = useState<PlaceContextMenuState | null>(null);
-  const stripRef = useRef<HTMLElement>(null);
-  const ctxMenuRef = useRef<HTMLDivElement>(null);
+  const placeMenu = useContextMenu("place");
   const suppressNextClickRef = useRef(false);
   const activeDragCleanupRef = useRef<(() => void) | null>(null);
 
-  // Freeze-frame live native Electron `WebContentsView` whenever the top-bar right-click menu is open
-  // so the native web page never paints over the menu.
-  useFloatingOverlay(Boolean(ctxMenu));
-
   useEffect(() => () => { activeDragCleanupRef.current?.(); }, []);
-
-  useEffect(() => {
-    if (!ctxMenu) return;
-    const onDown = (e: MouseEvent) => {
-      if (ctxMenuRef.current && !ctxMenuRef.current.contains(e.target as Node)) setCtxMenu(null);
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") { e.stopPropagation(); setCtxMenu(null); }
-    };
-    document.addEventListener("mousedown", onDown);
-    document.addEventListener("keydown", onKey);
-    return () => {
-      document.removeEventListener("mousedown", onDown);
-      document.removeEventListener("keydown", onKey);
-    };
-  }, [ctxMenu]);
 
   const measureSlotRects = (): HorizontalSlotRect[] => {
     const strip = stripRef.current;
@@ -332,7 +319,6 @@ export function TopPlacesBar({
       activated = true;
       rects = measureSlotRects();
       currentOverSlot = findHorizontalSlot(clientX, rects) ?? slot;
-      setCtxMenu(null);
       setPointerDrag({ fromSlot: slot, key, overSlot: currentOverSlot, dx: clientX - startX });
     };
 
@@ -401,6 +387,27 @@ export function TopPlacesBar({
     window.addEventListener("keydown", onKeyDown, true);
   };
 
+  const openPlaceMenu = (meta: ResolvedPlaceMeta, slot: number, point: { x: number; y: number }) => {
+    const { webApp, project, popoutKey } = meta;
+    const fail = (e: unknown) => state.notify(errorText(e));
+    placeMenu.open(meta.label, [
+      { action: "unpin", label: "Remove from top bar", onSelect: () => state.unpinPlace(meta.key, meta.label) },
+      ...(slot > 0 ? [{ action: "move-left", label: `Move left${slotSuffix(slot - 1, mac)}`, onSelect: () => state.swapPlaces(slot, slot - 1) }] : []),
+      ...(slot < resolvedSlots.length - 1 ? [{ action: "move-right", label: `Move right${slotSuffix(slot + 1, mac)}`, onSelect: () => state.swapPlaces(slot, slot + 1) }] : []),
+      ...(webApp ? [
+        { action: "new-tab", label: `New ${meta.label} tab`, onSelect: () => { void state.newWebAppTab(webApp.id).catch(fail); } },
+        { action: "mute", label: webApp.silentNotifications ? "Unmute notifications" : "Mute notifications", onSelect: () => {
+          void state.upsertWebApp({ id: webApp.id, name: webApp.name, url: webApp.url, icon: webApp.icon, silentNotifications: !webApp.silentNotifications }).catch(fail);
+        } },
+        { action: "edit-app", label: "Edit web app…", onSelect: () => state.openWebAppModal({ id: webApp.id }) },
+      ] : []),
+      ...(project ? [{ action: "edit-project", label: "Edit project…", onSelect: () => state.openProjectModal({ mode: "edit", id: project.id }) }] : []),
+      ...(state.hasPopout && popoutKey ? [{ action: "popout", label: meta.poppedOut ? "Dock back into Helm" : "Pop out window", onSelect: () => {
+        void (meta.poppedOut ? state.dockTarget(popoutKey) : state.popOutTarget(popoutKey)).catch(fail);
+      } }] : []),
+    ], point);
+  };
+
   const liveTooltip = `${state.podName} · ${state.notLoaded.length ? `Not loaded: ${partNames(state.notLoaded)}` : syncSummary ? syncSummary : state.streamOnline ? `Live · ${state.origin}` : `Reconnecting · ${state.origin}`}`;
 
   return <header
@@ -427,16 +434,19 @@ export function TopPlacesBar({
       >
         <LayoutGrid size={13} strokeWidth={1.75} className={state.allPlacesOpen ? "text-info" : "text-fg-2"} />
         <span>All places</span>
+        {hiddenAppUnread && <span data-all-places-unread className="size-1.5 rounded-full bg-info" role="img" aria-label="Unread in an app that is not pinned" />}
         <ChevronDown size={11} className={cx("text-fg-3 transition-transform duration-150", state.allPlacesOpen && "rotate-180")} />
       </button>
       <span aria-hidden className="h-[18px] w-px shrink-0 bg-line-2" />
     </div>
 
-    {/* Center: fixed ⌘1–⌘9 numbered favorites strip (long-press or drag to rearrange) */}
+    {/* Center: favorites strip, the first nine on ⌘1–⌘9 (long-press or drag to rearrange) */}
     <nav
       ref={stripRef}
       aria-label="Pinned places"
       data-places-strip
+      // The strip scrolls sideways once it overflows; let a plain mouse wheel do that too.
+      onWheel={(event) => { if (Math.abs(event.deltaY) > Math.abs(event.deltaX)) event.currentTarget.scrollLeft += event.deltaY; }}
       className={cx(
         "flex h-full min-w-0 flex-1 items-center gap-1 overflow-x-auto px-0.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden",
         pointerDrag && "cursor-grabbing",
@@ -444,6 +454,11 @@ export function TopPlacesBar({
     >
       {barSlots.map(({ slot, key }) => {
         const keycap = formatSlotKeycap(slot, mac);
+        // Shown over the icon while ⌘ / Ctrl is held, so tiles never change width.
+        const heldKeycap = state.navModHeld && keycap && <span
+          data-place-keycap={keycap}
+          className="pointer-events-none absolute top-1/2 left-1 z-10 inline-flex h-[17px] -translate-y-1/2 items-center rounded-[4px] border border-line-2 bg-raised px-1 font-mono text-[10px] leading-none tabular-nums text-fg animate-fade-in"
+        >{keycap}</span>;
         const isDropTarget = pointerDrag !== null && pointerDrag.overSlot === slot && pointerDrag.fromSlot !== slot;
         if (!key) {
           return <button
@@ -457,14 +472,14 @@ export function TopPlacesBar({
             title={`Empty slot ${keycap} — click to pin a place`}
             aria-label={`Pin a place to ${keycap}`}
             className={cx(
-              "no-drag inline-flex h-[30px] shrink-0 items-center gap-1 rounded-[7px] border border-dashed px-2 text-xs transition-colors",
+              "no-drag relative inline-flex h-[30px] shrink-0 items-center gap-1 rounded-[7px] border border-dashed px-2 text-xs transition-colors",
               isDropTarget || state.allPlacesTargetSlot === slot
                 ? "border-info bg-info/15 text-info ring-2 ring-info/50"
                 : "border-info/35 bg-info/[0.05] text-info/80 hover:border-info/60 hover:bg-info/10 hover:text-info",
             )}
           >
             <Plus size={11} />
-            <span className="font-mono text-[10px] leading-none">{keycap}</span>
+            {heldKeycap}
           </button>;
         }
         const meta = resolvePlaceMeta(key, state, mac);
@@ -481,7 +496,7 @@ export function TopPlacesBar({
           data-place-dragging={isDragging ? "true" : undefined}
           data-place-drop-target={isDropTarget ? "true" : undefined}
           aria-current={active ? "page" : undefined}
-          title={`${meta.label} (${keycap})\nHold & drag to rearrange · Right-click for options`}
+          title={`${meta.label}${keycap && ` (${keycap})`}\nHold & drag to rearrange · Right-click for options`}
           style={isDragging ? { transform: `translateX(${pointerDrag.dx}px)` } : undefined}
           onPointerDown={startPlacePointerReorder(slot, key)}
           onClick={() => {
@@ -494,9 +509,7 @@ export function TopPlacesBar({
           onContextMenu={(event) => {
             event.preventDefault();
             state.closeAllPlaces();
-            const rect = event.currentTarget.getBoundingClientRect();
-            const left = typeof window !== "undefined" ? Math.max(8, Math.min(rect.left, window.innerWidth - 220)) : rect.left;
-            setCtxMenu({ meta, slot, left, top: rect.bottom + 6 });
+            openPlaceMenu(meta, slot, { x: event.clientX, y: event.clientY });
           }}
           className={cx(
             "no-drag group relative inline-flex h-[30px] shrink-0 touch-none items-center gap-1.5 rounded-[7px] px-2 text-[13px] font-medium whitespace-nowrap transition-[background-color,color,box-shadow]",
@@ -524,32 +537,20 @@ export function TopPlacesBar({
             </span>
           )}
           {meta.poppedOut && <ExternalLink size={10} className="shrink-0 text-fg-3" aria-label="Open in separate window" />}
-          <span
-            data-place-keycap={keycap}
-            className={cx(
-              "ml-0.5 inline-flex h-[16px] shrink-0 items-center rounded-[4px] border px-1 font-mono text-[10px] leading-none tabular-nums",
-              active
-                ? "border-line-2 bg-raised text-fg-2"
-                : "border-line bg-surface text-fg-3 group-hover:text-fg-2",
-            )}
-          >
-            {keycap}
-          </span>
+          {heldKeycap}
         </button>;
       })}
-      {occupiedCount < MAX_PLACE_SLOTS && (
-        <button
-          type="button"
-          data-no-drag
-          data-place-add-slot
-          onClick={() => state.openAllPlaces()}
-          title="Pin another place to the top bar"
-          aria-label="Pin a place to the top bar"
-          className="no-drag inline-flex size-[28px] shrink-0 items-center justify-center rounded-[7px] border border-dashed border-line-2 text-fg-3 transition-colors hover:border-fg-3 hover:bg-hover hover:text-fg-2"
-        >
-          <Plus size={12} />
-        </button>
-      )}
+      <button
+        type="button"
+        data-no-drag
+        data-place-add-slot
+        onClick={() => state.openAllPlaces()}
+        title="Pin another place to the top bar"
+        aria-label="Pin a place to the top bar"
+        className="no-drag inline-flex size-[28px] shrink-0 items-center justify-center rounded-[7px] border border-dashed border-line-2 text-fg-3 transition-colors hover:border-fg-3 hover:bg-hover hover:text-fg-2"
+      >
+        <Plus size={12} />
+      </button>
       <div data-drag-region className="h-full min-w-[16px] flex-1" />
     </nav>
 
@@ -648,134 +649,7 @@ export function TopPlacesBar({
       )}
     </div>
 
-    {/* Right-click context menu on a top-bar Place tile */}
-    {ctxMenu && (
-      <div
-        ref={ctxMenuRef}
-        role="menu"
-        data-place-context-menu
-        aria-label={`${ctxMenu.meta.label} options`}
-        style={{ left: ctxMenu.left, top: ctxMenu.top }}
-        className="no-drag fixed z-[70] flex w-[210px] flex-col gap-0.5 rounded-lg border border-line-2 bg-raised p-1 text-xs shadow-pop animate-fade-in"
-      >
-        <button
-          type="button"
-          role="menuitem"
-          data-place-menu-unpin
-          onClick={() => {
-            const { key, label } = ctxMenu.meta;
-            setCtxMenu(null);
-            state.unpinPlace(key, label);
-          }}
-          className="flex h-7 items-center gap-2 rounded-md px-2 text-left text-fg-2 hover:bg-hover hover:text-fg"
-        >
-          <PinOff size={12} /> Remove from top bar
-        </button>
-        {ctxMenu.slot > 0 && (
-          <button
-            type="button"
-            role="menuitem"
-            data-place-menu-move-left
-            onClick={() => {
-              const slot = ctxMenu.slot;
-              setCtxMenu(null);
-              state.swapPlaces(slot, slot - 1);
-            }}
-            className="flex h-7 items-center gap-2 rounded-md px-2 text-left text-fg-2 hover:bg-hover hover:text-fg"
-          >
-            <ArrowLeft size={12} /> Move left ({formatSlotKeycap(ctxMenu.slot - 1, mac)})
-          </button>
-        )}
-        {ctxMenu.slot < MAX_PLACE_SLOTS - 1 && (
-          <button
-            type="button"
-            role="menuitem"
-            data-place-menu-move-right
-            onClick={() => {
-              const slot = ctxMenu.slot;
-              setCtxMenu(null);
-              state.swapPlaces(slot, slot + 1);
-            }}
-            className="flex h-7 items-center gap-2 rounded-md px-2 text-left text-fg-2 hover:bg-hover hover:text-fg"
-          >
-            <ArrowRight size={12} /> Move right ({formatSlotKeycap(ctxMenu.slot + 1, mac)})
-          </button>
-        )}
-        {ctxMenu.meta.webApp && (
-          <>
-            <button
-              type="button"
-              role="menuitem"
-              onClick={() => {
-                const appId = ctxMenu.meta.webApp!.id;
-                setCtxMenu(null);
-                void state.newWebAppTab(appId).catch((e) => state.notify(errorText(e)));
-              }}
-              className="flex h-7 items-center gap-2 rounded-md px-2 text-left text-fg-2 hover:bg-hover hover:text-fg"
-            >
-              <Plus size={12} /> New {ctxMenu.meta.label} tab
-            </button>
-            <button
-              type="button"
-              role="menuitem"
-              onClick={() => {
-                const app = ctxMenu.meta.webApp!;
-                setCtxMenu(null);
-                void state.upsertWebApp({
-                  id: app.id, name: app.name, url: app.url, icon: app.icon, silentNotifications: !app.silentNotifications,
-                }).catch((e) => state.notify(errorText(e)));
-              }}
-              className="flex h-7 items-center gap-2 rounded-md px-2 text-left text-fg-2 hover:bg-hover hover:text-fg"
-            >
-              {ctxMenu.meta.webApp.silentNotifications ? <><Bell size={12} /> Unmute notifications</> : <><BellOff size={12} /> Mute notifications</>}
-            </button>
-            <button
-              type="button"
-              role="menuitem"
-              onClick={() => {
-                const appId = ctxMenu.meta.webApp!.id;
-                setCtxMenu(null);
-                state.openWebAppModal({ id: appId });
-              }}
-              className="flex h-7 items-center gap-2 rounded-md px-2 text-left text-fg-2 hover:bg-hover hover:text-fg"
-            >
-              <Pencil size={12} /> Edit web app…
-            </button>
-          </>
-        )}
-        {ctxMenu.meta.project && (
-          <button
-            type="button"
-            role="menuitem"
-            onClick={() => {
-              const id = ctxMenu.meta.project!.id;
-              setCtxMenu(null);
-              state.openProjectModal({ mode: "edit", id });
-            }}
-            className="flex h-7 items-center gap-2 rounded-md px-2 text-left text-fg-2 hover:bg-hover hover:text-fg"
-          >
-            <Pencil size={12} /> Edit project…
-          </button>
-        )}
-        {state.hasPopout && ctxMenu.meta.popoutKey && (
-          <button
-            type="button"
-            role="menuitem"
-            onClick={() => {
-              const popKey = ctxMenu.meta.popoutKey!;
-              const isOut = ctxMenu.meta.poppedOut;
-              setCtxMenu(null);
-              void (isOut ? state.dockTarget(popKey) : state.popOutTarget(popKey)).catch((e) => state.notify(errorText(e)));
-            }}
-            className="flex h-7 items-center gap-2 rounded-md px-2 text-left text-fg-2 hover:bg-hover hover:text-fg"
-          >
-            {ctxMenu.meta.poppedOut
-              ? <><PanelLeftClose size={12} /> Dock back into Helm</>
-              : <><PictureInPicture2 size={12} /> Pop out window</>}
-          </button>
-        )}
-      </div>
-    )}
+    {placeMenu.menu}
   </header>;
 }
 
@@ -790,6 +664,7 @@ export function AllPlacesPopover({ showMacTrafficLights }: { showMacTrafficLight
     targetSlot: s.allPlacesTargetSlot,
     close: s.closeAllPlaces,
     pinnedPlaces: s.pinnedPlaces,
+    threads: s.threads,
     webApps: s.webApps,
     projects: s.projects,
     sidebarOrder: s.sidebarOrder,
@@ -879,11 +754,7 @@ export function AllPlacesPopover({ showMacTrafficLights }: { showMacTrafficLight
   try { quietActive = isQuietTime(state.quiet, new Date()); } catch { /* ignore */ }
 
   const handlePin = (meta: ResolvedPlaceMeta, preferredSlot?: number) => {
-    const slot = state.pinPlace(meta.key, preferredSlot ?? state.targetSlot);
-    if (slot === null) {
-      state.notify("All 9 top bar slots are full — remove one first");
-      return;
-    }
+    state.pinPlace(meta.key, preferredSlot ?? state.targetSlot);
     if (state.targetSlot !== undefined) state.close();
   };
 
@@ -919,7 +790,7 @@ export function AllPlacesPopover({ showMacTrafficLights }: { showMacTrafficLight
           onClick={() => state.unpinPlace(meta.key, meta.label)}
           className="shrink-0 rounded px-1.5 py-0.5 font-mono text-[11px] text-fg-3 transition-colors hover:bg-active hover:text-fg-2"
         >
-          Pinned · {formatSlotKeycap(slot, mac)}
+          Pinned{formatSlotKeycap(slot, mac) && ` · ${formatSlotKeycap(slot, mac)}`}
         </button>
       ) : (
         <button
@@ -933,7 +804,7 @@ export function AllPlacesPopover({ showMacTrafficLights }: { showMacTrafficLight
               : "border border-line text-fg-3 hover:border-line-2 hover:bg-active hover:text-fg",
           )}
         >
-          {pinTargetSlot !== undefined
+          {pinTargetSlot !== undefined && formatSlotKeycap(pinTargetSlot, mac)
             ? `Pin to ${formatSlotKeycap(pinTargetSlot, mac)}`
             : <><Pin size={10} /> Pin</>}
         </button>

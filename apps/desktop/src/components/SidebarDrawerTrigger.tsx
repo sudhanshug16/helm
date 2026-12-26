@@ -40,14 +40,14 @@ export function SidebarDrawerTrigger({ className }: { className?: string } = {})
   })));
 
   const sidebarHidden = collapsed || autoHidden;
-  const count = useMemo(() => {
-    if (!sidebarHidden || popoutTarget) return 0;
+  const { count, hasUnread } = useMemo(() => {
+    if (!sidebarHidden || popoutTarget) return { count: 0, hasUnread: false };
     const slots = resolvePlaceSlots(pinnedPlaces, webApps, projects, sidebarOrder);
     const pinnedProjectIds = new Set(slots.filter((k): k is `project:${string}` => !!k && k.startsWith("project:")).map((k) => k.slice(8)));
-    const { items } = resolveSidebarWorkItems({
+    const { items, hasUnread } = resolveSidebarWorkItems({
       browserTabs, webApps, threads, openChatTabs, threadId, chatDraft, runs, secretRequests, attachedChats, sidebarWorkOrder, pinnedProjectIds,
     });
-    return items.length;
+    return { count: items.length, hasUnread };
   }, [sidebarHidden, popoutTarget, pinnedPlaces, webApps, projects, sidebarOrder, sidebarWorkOrder, browserTabs, threads, openChatTabs, threadId, chatDraft, runs, secretRequests, attachedChats]);
 
   if (popoutTarget || !sidebarHidden) return null;
@@ -71,6 +71,7 @@ export function SidebarDrawerTrigger({ className }: { className?: string } = {})
     <PanelLeft size={13} className={drawerOpen ? "text-info" : "text-fg-3"} />
     <span>Tabs &amp; chats</span>
     {count > 0 && <span className="tnum font-mono text-[11px] text-fg-3">{count}</span>}
+    {hasUnread && <span className="size-1.5 rounded-full bg-info" role="img" aria-label="Unread" />}
     <ChevronDown size={11} className={join("text-fg-3 transition-transform duration-150", drawerOpen && "rotate-180")} />
   </button>;
 }

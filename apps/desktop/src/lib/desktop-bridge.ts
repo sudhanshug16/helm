@@ -53,6 +53,13 @@ export interface DesktopCliInstallStatus {
   detail?: string;
 }
 
+/** A right-click menu for the OS to draw, at a point in the window. */
+export interface DesktopMenuInput {
+  items: ({ id: string; label: string; enabled?: boolean } | { type: "separator" })[];
+  x: number;
+  y: number;
+}
+
 export interface DesktopClientInfo { version: string; os: string; arch: string; canSelfUpdate: boolean }
 
 export interface DesktopUpdateProgress {
@@ -516,6 +523,8 @@ export interface HelmDesktopBridge {
   setAppBadge?(count: number): void;
   /** Validate (and optionally open in the system browser) an http(s) URL without credentials. */
   externalUrl(url: string, open: boolean): Promise<void>;
+  /** Pop up an OS menu; resolves to the picked item's id, or `null` when dismissed. */
+  showMenu?(input: DesktopMenuInput): Promise<string | null>;
   pods: { read(): Promise<unknown>; write(configJson: string): Promise<void> };
   localPod: { status(): Promise<DesktopLocalPodStatus>; ensure(): Promise<DesktopLocalPodStatus>; stop(): Promise<DesktopLocalPodStatus>; forceRestart(): Promise<DesktopLocalPodStatus> };
   /** Link the bundled `helm` CLI into `/usr/local/bin` and `~/.local/bin`. */
