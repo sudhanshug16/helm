@@ -36,11 +36,13 @@ export const CODEX_CALLBACK_PATH = "/auth/callback";
 export const CODEX_AUTHORIZE_SCOPE = "openid email profile offline_access";
 export const CODEX_REFRESH_SCOPE = "openid profile email";
 export const CODEX_UPSTREAM_URL = "https://chatgpt.com/backend-api/codex/responses";
+export const CODEX_MODELS_URL = "https://chatgpt.com/backend-api/codex/models";
 export const CODEX_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage";
 
+export const CODEX_DEFAULT_CLIENT_VERSION = "0.154.0";
 export const CODEX_DEFAULT_ORIGINATOR = "codex-tui";
 export const CODEX_DEFAULT_USER_AGENT =
-  "codex-tui/0.154.0 (Mac OS 26.5.2; arm64) iTerm.app/3.6.11 (codex-tui; 0.154.0)";
+  `codex-tui/${CODEX_DEFAULT_CLIENT_VERSION} (Mac OS 26.5.2; arm64) iTerm.app/3.6.11 (codex-tui; ${CODEX_DEFAULT_CLIENT_VERSION})`;
 export const CODEX_USAGE_USER_AGENT = "codex-cli";
 
 export const CODEX_UNSUPPORTED_REQUEST_KEYS = [
@@ -92,6 +94,7 @@ export interface CodexForwardRequestParams {
   accessToken: string;
   accountId?: string;
   upstreamUrl?: string;
+  modelsUrl?: string;
   models?: readonly string[];
 }
 
@@ -274,7 +277,7 @@ export async function refreshCodexToken(
   return parseCodexTokenResponse(raw, nowMs, refreshToken);
 }
 
-/** Build a synthetic OpenAI `/v1/models` JSON response listing Codex-supported models. */
+/** Build a synthetic OpenAI `/v1/models` JSON response (used only when an explicit model list is configured). */
 export function buildCodexModelsResponse(models: readonly string[] = CODEX_DEFAULT_MODELS): Response {
   const data = models.map((id) => ({
     id,
@@ -286,6 +289,41 @@ export function buildCodexModelsResponse(models: readonly string[] = CODEX_DEFAU
     status: 200,
     headers: { "content-type": "application/json; charset=utf-8" },
   });
+}
+
+/**
+ * Adapt a live ChatGPT Codex `/backend-api/codex/models` response into standard OpenAI
+ * `{ object: "list", data: [...] }` JSON. If upstream already returns an OpenAI list,
+ * it is returned untouched.
+ */
+export function adaptCodexModelsResponse(raw: unknown): Record<string, unknown> {
+  if (isRecord(raw) && raw.object === "list" && Array.isArray(raw.data)) {
+    return raw;
+  }
+  const source = isRecord(raw) && Array.isArray(raw.models)
+    ? raw.models
+    : isRecord(raw) && Array.isArray(raw.data)
+      ? raw.data
+      : [];
+  const seen = new Set<string>();
+  const data: Array<Record<string, unknown>> = [];
+  for (const entry of source) {
+    if (!isRecord(entry)) continue;
+    const id =
+      (typeof entry.slug === "string" && entry.slug.trim()) ||
+      (typeof entry.id === "string" && entry.id.trim()) ||
+      (typeof entry.name === "string" && entry.name.trim()) ||
+      "";
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    data.push({
+      id,
+      object: "model",
+      created: typeof entry.created === "number" ? entry.created : 1735689600,
+      owned_by: typeof entry.owned_by === "string" && entry.owned_by ? entry.owned_by : "openai",
+    });
+  }
+  return { object: "list", data };
 }
 
 /**
@@ -337,20 +375,57 @@ export function normalizeCodexRequestBody(raw: Record<string, unknown>): Normali
 }
 
 /**
- * Build an upstream ChatGPT Codex Responses API request (`POST https://chatgpt.com/backend-api/codex/responses`),
- * or return a synthetic response for `GET /v1/models`.
+ * Build an upstream ChatGPT Codex request:
+ * - `GET /v1/models`, `/models`, `/codex/models`: forwarded LIVE to `https://chatgpt.com/backend-api/codex/models`
+ *   with zero caching and no static model filter (unless an explicit `params.models` override is configured).
+ *   Callers that send `client_version` (native Codex CLI) or hit `/codex/models` receive the exact raw ChatGPT JSON;
+ *   generic OpenAI SDK callers receive the live catalog adapted to OpenAI `{ object: "list", data: [...] }`.
+ * - `POST /v1/responses` (and aliases): forwarded live to `https://chatgpt.com/backend-api/codex/responses`
+ *   with any model string passed straight through untouched.
  */
 export function buildCodexForwardRequest(params: CodexForwardRequestParams): UpstreamForwardPlan {
   const normalizedPath = (params.path.startsWith("/") ? params.path : `/${params.path}`).replace(/\/+$/, "") || "/";
   const method = params.method.toUpperCase();
+  const isModelsEndpoint =
+    method === "GET" &&
+    (normalizedPath === "/v1/models" || normalizedPath === "/models" || normalizedPath === "/codex/models");
 
-  if (method === "GET" && (normalizedPath === "/v1/models" || normalizedPath === "/models")) {
+  if (isModelsEndpoint && params.models && params.models.length > 0) {
     return {
-      url: params.upstreamUrl ?? CODEX_UPSTREAM_URL,
+      url: params.modelsUrl ?? CODEX_MODELS_URL,
       method,
       headers: new Headers(),
       body: null,
       syntheticResponse: buildCodexModelsResponse(params.models),
+    };
+  }
+
+  const rawIncoming = new Headers(params.incomingHeaders);
+  const headers = cloneSanitizedHeaders(params.incomingHeaders);
+  headers.set("authorization", `Bearer ${params.accessToken}`);
+  if (params.accountId) {
+    headers.set("chatgpt-account-id", params.accountId);
+  }
+  headers.set("originator", rawIncoming.get("originator")?.trim() || CODEX_DEFAULT_ORIGINATOR);
+  headers.set("user-agent", rawIncoming.get("user-agent")?.trim() || CODEX_DEFAULT_USER_AGENT);
+
+  if (isModelsEndpoint) {
+    const query = new URLSearchParams(params.search?.startsWith("?") ? params.search.slice(1) : params.search ?? "");
+    const callerSuppliedClientVersion = query.has("client_version");
+    if (!callerSuppliedClientVersion) {
+      query.set("client_version", CODEX_DEFAULT_CLIENT_VERSION);
+    }
+    const baseModelsUrl = (params.modelsUrl ?? CODEX_MODELS_URL).replace(/\/+$/, "");
+    const qs = query.toString();
+    const targetUrl = qs ? `${baseModelsUrl}?${qs}` : baseModelsUrl;
+    headers.set("accept", "application/json");
+    const wantRawCodexPayload = callerSuppliedClientVersion || normalizedPath === "/codex/models";
+    return {
+      url: targetUrl,
+      method,
+      headers,
+      body: null,
+      ...(wantRawCodexPayload ? {} : { adaptCodexModelsList: "openai" as const }),
     };
   }
 
@@ -374,14 +449,6 @@ export function buildCodexForwardRequest(params: CodexForwardRequestParams): Ups
     if (qs) targetUrl = `${targetUrl}${targetUrl.includes("?") ? "&" : "?"}${qs}`;
   }
 
-  const rawIncoming = new Headers(params.incomingHeaders);
-  const headers = cloneSanitizedHeaders(params.incomingHeaders);
-  headers.set("authorization", `Bearer ${params.accessToken}`);
-  if (params.accountId) {
-    headers.set("chatgpt-account-id", params.accountId);
-  }
-  headers.set("originator", rawIncoming.get("originator")?.trim() || CODEX_DEFAULT_ORIGINATOR);
-  headers.set("user-agent", rawIncoming.get("user-agent")?.trim() || CODEX_DEFAULT_USER_AGENT);
   headers.set("accept", "text/event-stream");
   if (method !== "GET" && method !== "HEAD") {
     headers.set("content-type", "application/json");

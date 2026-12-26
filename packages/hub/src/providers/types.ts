@@ -78,7 +78,9 @@ export interface UpstreamForwardPlan {
   bufferCodexSseToJson?: boolean;
   /** When set, upstream returns `:fetchAvailableModels` which should be adapted to Gemini or OpenAI model-list JSON. */
   adaptAntigravityModelsList?: "gemini" | "openai";
-  /** Optional local synthetic response (e.g. Codex `GET /v1/models`) that avoids an upstream roundtrip. */
+  /** When set, upstream returns ChatGPT Codex `/backend-api/codex/models` which should be adapted to OpenAI model-list JSON. */
+  adaptCodexModelsList?: "openai";
+  /** Optional local synthetic response (e.g. explicit admin-configured `models` override) that avoids an upstream roundtrip. */
   syntheticResponse?: Response;
 }
 

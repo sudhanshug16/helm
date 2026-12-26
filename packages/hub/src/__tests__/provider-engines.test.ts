@@ -32,8 +32,10 @@ import {
   CODEX_CALLBACK_PATH,
   CODEX_CALLBACK_PORT,
   CODEX_CLIENT_ID,
+  CODEX_DEFAULT_CLIENT_VERSION,
   CODEX_DEFAULT_MODELS,
   CODEX_DEFAULT_ORIGINATOR,
+  CODEX_MODELS_URL,
   CODEX_REDIRECT_URI,
   CODEX_REFRESH_SCOPE,
   CODEX_TOKEN_URL,
@@ -42,6 +44,7 @@ import {
   ProviderHttpError,
   SingleflightRefreshLock,
   adaptAntigravityModelsResponse,
+  adaptCodexModelsResponse,
   base64UrlEncode,
   bufferCodexSseResponse,
   buildAntigravityForwardRequest,
@@ -763,19 +766,66 @@ describe("providers/codex", () => {
     });
     expect(nonStreamPlan.bufferCodexSseToJson).toBe(true);
 
-    // GET /v1/models produces a synthetic model list response.
+    // Generic GET /v1/models forwards LIVE to ChatGPT Codex /backend-api/codex/models (zero hardcoded catalog).
     const modelsPlan = buildCodexForwardRequest({
       path: "/v1/models",
       method: "GET",
       accessToken: "codex-access",
+      accountId: "acct_123",
     });
-    expect(modelsPlan.syntheticResponse).toBeDefined();
-    const modelsJson = (await modelsPlan.syntheticResponse!.json()) as { object: string; data: Array<{ id: string }> };
-    expect(modelsJson.object).toBe("list");
-    expect(modelsJson.data.map((m) => m.id)).toEqual([...CODEX_DEFAULT_MODELS]);
+    expect(modelsPlan.syntheticResponse).toBeUndefined();
+    expect(modelsPlan.url).toBe(`${CODEX_MODELS_URL}?client_version=${CODEX_DEFAULT_CLIENT_VERSION}`);
+    expect(modelsPlan.headers.get("authorization")).toBe("Bearer codex-access");
+    expect(modelsPlan.headers.get("chatgpt-account-id")).toBe("acct_123");
+    expect(modelsPlan.adaptCodexModelsList).toBe("openai");
+
+    // Native Codex CLI GET /models?client_version=... forwards raw ChatGPT catalog untouched.
+    const nativeModelsPlan = buildCodexForwardRequest({
+      path: "/models",
+      search: "?client_version=0.165.0",
+      method: "GET",
+      accessToken: "codex-access",
+      accountId: "acct_123",
+    });
+    expect(nativeModelsPlan.url).toBe(`${CODEX_MODELS_URL}?client_version=0.165.0`);
+    expect(nativeModelsPlan.adaptCodexModelsList).toBeUndefined();
+    expect(nativeModelsPlan.syntheticResponse).toBeUndefined();
+
+    // Adapt live ChatGPT `{ models: [...] }` into OpenAI `{ object: "list", data: [...] }`.
+    expect(
+      adaptCodexModelsResponse({
+        models: [{ slug: "gpt-6.3-astra", title: "GPT-6.3 Astra" }, { id: "gpt-6.2-sol" }],
+      }),
+    ).toEqual({
+      object: "list",
+      data: [
+        { id: "gpt-6.3-astra", object: "model", created: 1735689600, owned_by: "openai" },
+        { id: "gpt-6.2-sol", object: "model", created: 1735689600, owned_by: "openai" },
+      ],
+    });
+
+    // Optional explicit admin override still works when `models` is explicitly supplied.
+    const overridePlan = buildCodexForwardRequest({
+      path: "/v1/models",
+      method: "GET",
+      accessToken: "codex-access",
+      models: [...CODEX_DEFAULT_MODELS],
+    });
+    expect(overridePlan.syntheticResponse).toBeDefined();
+    const overrideJson = (await overridePlan.syntheticResponse!.json()) as { object: string; data: Array<{ id: string }> };
+    expect(overrideJson.object).toBe("list");
+    expect(overrideJson.data.map((m) => m.id)).toEqual([...CODEX_DEFAULT_MODELS]);
 
     const directModels = (await buildCodexModelsResponse(["gpt-5.3-codex"]).json()) as { data: Array<{ id: string }> };
     expect(directModels.data.map((m) => m.id)).toEqual(["gpt-5.3-codex"]);
+
+    // Claude /models normalizes to /v1/models for live upstream passthrough.
+    const claudeModelsPlan = buildClaudeForwardRequest({
+      path: "/models",
+      method: "GET",
+      accessToken: "claude-tok",
+    });
+    expect(claudeModelsPlan.url).toBe("https://api.anthropic.com/v1/models");
 
     // Existing max_output_tokens is preserved even when max_tokens is also present.
     const { body: keepMaxOut } = normalizeCodexRequestBody({

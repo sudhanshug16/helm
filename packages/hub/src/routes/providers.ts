@@ -20,6 +20,7 @@ import {
 import { estimateCacheSavingsUsd, estimateCostUsd } from "../pricing";
 import {
   adaptAntigravityModelsResponse,
+  adaptCodexModelsResponse,
   ANTIGRAVITY_FALLBACK_BASE_URL,
   bufferCodexSseResponse,
   buildAntigravityForwardRequest,
@@ -492,6 +493,10 @@ export function providerRoutes(ctx: HubContext): Hono<HubEnv> {
       return headers;
     };
 
+    const isModelDiscoveryRequest =
+      (req.method.toUpperCase() === "GET" || req.method.toUpperCase() === "HEAD") &&
+      /^\/(?:v1\/|v1beta\/|codex\/)?models(?:\/[^:]*)?$/i.test(rest.replace(/\/+$/, "") || "/");
+
     const finalizeResponse = async (
       upstream: Response,
       plan: UpstreamForwardPlan,
@@ -502,14 +507,19 @@ export function providerRoutes(ctx: HubContext): Hono<HubEnv> {
       for (const h of STRIPPED_RESPONSE_HEADERS) outHeaders.delete(h);
       attachHubHeaders(outHeaders);
 
-      // 1. Antigravity models catalog adaptation (`GET /v1beta/models` or `/v1/models`).
-      if (plan.adaptAntigravityModelsList) {
+      // 1. Live models catalog adaptation (Antigravity `:fetchAvailableModels` or Codex `/backend-api/codex/models`).
+      if (plan.adaptAntigravityModelsList || plan.adaptCodexModelsList) {
         const ttftMs = Date.now() - startedAt;
         const text = await upstream.text();
-        recordNativeUsage(user, provider, accountId, acc, { statusCode: upstream.status, startedAt, ttftMs });
+        if (!isModelDiscoveryRequest) {
+          recordNativeUsage(user, provider, accountId, acc, { statusCode: upstream.status, startedAt, ttftMs });
+        }
         if (upstream.ok) {
           try {
-            const adapted = adaptAntigravityModelsResponse(JSON.parse(text), plan.adaptAntigravityModelsList);
+            const parsed = JSON.parse(text);
+            const adapted = plan.adaptAntigravityModelsList
+              ? adaptAntigravityModelsResponse(parsed, plan.adaptAntigravityModelsList)
+              : adaptCodexModelsResponse(parsed);
             outHeaders.set("content-type", "application/json; charset=utf-8");
             return new Response(JSON.stringify(adapted), { status: upstream.status, headers: outHeaders });
           } catch {
@@ -595,12 +605,16 @@ export function providerRoutes(ctx: HubContext): Hono<HubEnv> {
         } catch {
           // non-JSON body despite header
         }
-        recordNativeUsage(user, provider, accountId, acc, { statusCode: upstream.status, startedAt, ttftMs });
+        if (!isModelDiscoveryRequest) {
+          recordNativeUsage(user, provider, accountId, acc, { statusCode: upstream.status, startedAt, ttftMs });
+        }
         return new Response(text, { status: upstream.status, statusText: upstream.statusText, headers: outHeaders });
       }
 
       // 5. Any other binary/text payload: pass through untouched.
-      recordNativeUsage(user, provider, accountId, acc, { statusCode: upstream.status, startedAt, ttftMs });
+      if (!isModelDiscoveryRequest) {
+        recordNativeUsage(user, provider, accountId, acc, { statusCode: upstream.status, startedAt, ttftMs });
+      }
       return new Response(upstream.body, { status: upstream.status, statusText: upstream.statusText, headers: outHeaders });
     };
 
@@ -641,8 +655,8 @@ export function providerRoutes(ctx: HubContext): Hono<HubEnv> {
       return finalizeResponse(upstream, plan, null);
     }
 
-    // -- Codex synthetic `GET /v1/models` (or `/models`) ---------------------
-    if (provider.type === "codex" && req.method.toUpperCase() === "GET") {
+    // -- Codex optional explicit `config.models` override (default: live upstream `/backend-api/codex/models`) --
+    if (provider.type === "codex" && req.method.toUpperCase() === "GET" && provider.config.models && provider.config.models.length > 0) {
       const probePlan = buildCodexForwardRequest({
         path: rest,
         search,

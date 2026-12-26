@@ -371,7 +371,12 @@ function injectClaudeCodeSystemBlock(bodyText: string): string {
 export function buildClaudeForwardRequest(params: ClaudeForwardRequestParams): UpstreamForwardPlan {
   const base = (params.baseUrl ?? CLAUDE_API_BASE_URL).replace(/\/+$/, "");
   let normalizedPath = params.path.startsWith("/") ? params.path : `/${params.path}`;
-  if (normalizedPath === "/messages" || normalizedPath.startsWith("/messages/")) {
+  if (
+    normalizedPath === "/messages" ||
+    normalizedPath.startsWith("/messages/") ||
+    normalizedPath === "/models" ||
+    normalizedPath.startsWith("/models/")
+  ) {
     normalizedPath = `/v1${normalizedPath}`;
   }
 

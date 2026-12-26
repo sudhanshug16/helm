@@ -446,6 +446,25 @@ describe("native CLIProxyAPI: /p/:slug/* forwarding across all 4 providers", () 
         return new Response(res.body, { status: 200, headers });
       }
 
+      // Claude live /v1/models passthrough
+      if (url.hostname === "api.anthropic.com" && url.pathname === "/v1/models") {
+        expect(req.headers.get("authorization")).toBe("Bearer claude_live_at");
+        return Response.json({ data: [{ id: "claude-opus-5-6", type: "model" }] });
+      }
+
+      // Codex live /backend-api/codex/models passthrough (zero hardcoded catalog!)
+      if (url.hostname === "chatgpt.com" && url.pathname === "/backend-api/codex/models") {
+        expect(req.headers.get("authorization")).toBe("Bearer codex_live_at");
+        expect(req.headers.get("chatgpt-account-id")).toBe("acct_codex_9");
+        expect(url.searchParams.get("client_version")).toBeTruthy();
+        return Response.json({
+          models: [
+            { slug: "gpt-6.3-astra", title: "GPT-6.3 Astra", prefer_websockets: true },
+            { slug: "gpt-5.3-codex", title: "GPT-5.3 Codex" },
+          ],
+        });
+      }
+
       // Codex Responses SSE (used for both streaming and buffered non-streaming!)
       if (url.hostname === "chatgpt.com" && url.pathname === "/backend-api/codex/responses") {
         expect(req.headers.get("authorization")).toBe("Bearer codex_live_at");
@@ -570,11 +589,19 @@ describe("native CLIProxyAPI: /p/:slug/* forwarding across all 4 providers", () 
     expect(updatedClaudeAcc.quota?.windows.find((w) => w.name === "7d_opus")?.usedPercent).toBe(12);
     expect(updatedClaudeAcc.quota?.extraUsage?.enabled).toBe(true);
 
-    // 2. Codex synthetic `/v1/models` + non-streaming buffered SSE -> clean JSON + passive x-codex headers.
+    const cModels = await call(hub, "GET", "/p/claude-team/v1/models", { key: alice.key });
+    expect(cModels.status).toBe(200);
+    expect((cModels.json.data as Json[]).map((m) => m.id)).toEqual(["claude-opus-5-6"]);
+
+    // 2. Codex LIVE `/v1/models` (adapted OpenAI list) + native `?client_version=` raw passthrough + non-streaming buffered SSE.
     const xModels = await call(hub, "GET", "/p/codex-main/v1/models", { key: alice.key });
     expect(xModels.status).toBe(200);
     expect(xModels.json.object).toBe("list");
-    expect((xModels.json.data as Json[]).some((m) => m.id === "gpt-5.3-codex")).toBe(true);
+    expect((xModels.json.data as Json[]).map((m) => m.id)).toEqual(["gpt-6.3-astra", "gpt-5.3-codex"]);
+
+    const xModelsRaw = await call(hub, "GET", "/p/codex-main/v1/models?client_version=0.165.0", { key: alice.key });
+    expect(xModelsRaw.status).toBe(200);
+    expect((xModelsRaw.json.models as Json[])[0]).toMatchObject({ slug: "gpt-6.3-astra", prefer_websockets: true });
 
     const xNonStream = await call(hub, "POST", "/p/codex-main/v1/responses", {
       key: alice.key,
