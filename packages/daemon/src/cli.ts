@@ -4,6 +4,7 @@ import { HELMD_VERSION, resolveConfig } from "./config";
 import { DAEMON_HELP, HELM_HELP, isInvokedAsHelmd, resolveCliCommand, runHubCli } from "./hub/cli-hub";
 import { JOIN_USAGE, runJoin } from "./mesh/join-cli";
 import { installDaemonErrorReporting } from "./observability";
+import { runUpdateCli } from "./updates/update-cli";
 
 const rawArgs = process.argv.slice(2);
 const invokedAsHelmd = isInvokedAsHelmd(process.argv, process.argv0);
@@ -44,6 +45,11 @@ if (command.kind === "unknown") {
 
 if (command.kind === "hub") {
   const code = await runHubCli(command.args);
+  process.exit(code);
+}
+
+if (command.kind === "update") {
+  const code = await runUpdateCli(command.args);
   process.exit(code);
 }
 

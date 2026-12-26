@@ -108,6 +108,14 @@ describe("CLI dispatch & helmd backward compatibility", () => {
       kind: "join",
       args: ["http://peer:4242"],
     });
+    expect(resolveCliCommand(["update", "--check"], false)).toEqual({
+      kind: "update",
+      args: ["--check"],
+    });
+    expect(resolveCliCommand(["upgrade", "--version", "v0.1.126"], true)).toEqual({
+      kind: "update",
+      args: ["--version", "v0.1.126"],
+    });
 
     // Unknown command errors cleanly under `helm`.
     expect(resolveCliCommand(["bogus"], false)).toEqual({ kind: "unknown", arg: "bogus" });
@@ -131,6 +139,12 @@ describe("CLI dispatch & helmd backward compatibility", () => {
     expect(help.stdout).toContain("helm d [daemon flags]");
     expect(help.stdout).toContain("helm hub login");
     expect(help.stdout).toContain("helm join");
+    expect(help.stdout).toContain("helm update");
+
+    const updateHelp = await run(["update", "--help"]);
+    expect(updateHelp.exitCode).toBe(0);
+    expect(updateHelp.stdout).toContain("helm update");
+    expect(updateHelp.stdout).toContain("--check");
 
     const ver = await run(["--version"]);
     expect(ver.exitCode).toBe(0);
@@ -371,24 +385,25 @@ describe("tool-config.ts config writers, dry-run, idempotency & backups", () => 
     );
     writeFileSync(zshrc, 'export EDITOR="vim"\n');
 
-    // Dry-run does not modify files.
+    // Dry-run does not modify files (writeShell defaults to true).
     const dry = setupAntigravity({
       homeDir: home,
       env,
       hubUrl: "https://hub.example.com",
       slug: "antigravity",
       apiKey: "hk_agy_1234",
-      writeShell: true,
       dryRun: true,
     });
     expect(dry.dryRun).toBe(true);
+    expect(dry.shellProfile).toBe(zshrc);
+    expect(dry.shellNeedsReload).toBe(true);
     expect(dry.shellExports).toEqual([
       'export GEMINI_API_KEY="hk_agy_1234"',
       'export GOOGLE_GEMINI_BASE_URL="https://hub.example.com/p/antigravity"',
     ]);
     expect(readFileSync(zshrc, "utf8")).toBe('export EDITOR="vim"\n');
 
-    // Without --shell, warns clearly that agy requires GEMINI_API_KEY + GOOGLE_GEMINI_BASE_URL in the shell.
+    // With writeShell: false (--no-shell), warns clearly that agy requires GEMINI_API_KEY + GOOGLE_GEMINI_BASE_URL in the shell.
     const noShellWarn = setupAntigravity({
       homeDir: home,
       env,
@@ -398,17 +413,20 @@ describe("tool-config.ts config writers, dry-run, idempotency & backups", () => 
       writeShell: false,
       dryRun: true,
     });
+    expect(noShellWarn.shellProfile).toBeUndefined();
     expect(noShellWarn.warnings.join("\n")).toContain("GEMINI_API_KEY");
+    expect(noShellWarn.warnings.join("\n")).toContain("--no-shell");
 
-    // Setup Antigravity with --shell: sets modelProvider="gemini" and removes invalid legacy customModelsConfig.
-    setupAntigravity({
+    // Default setup Antigravity (shell on by default): sets modelProvider="gemini", removes invalid legacy customModelsConfig, and updates ~/.zshrc.
+    const agyRes = setupAntigravity({
       homeDir: home,
       env,
       hubUrl: "https://hub.example.com",
       slug: "antigravity",
       apiKey: "hk_agy_1234",
-      writeShell: true,
     });
+    expect(agyRes.shellProfile).toBe(zshrc);
+    expect(agyRes.shellNeedsReload).toBe(true);
     const agyAfter = JSON.parse(readFileSync(agyFile, "utf8"));
     expect(agyAfter.theme).toBe("midnight");
     expect(agyAfter.modelProvider).toBe("gemini");
@@ -419,16 +437,16 @@ describe("tool-config.ts config writers, dry-run, idempotency & backups", () => 
     expect(zshAfterAgy).toContain('export GEMINI_API_KEY="hk_agy_1234"');
     expect(zshAfterAgy).toContain('export GOOGLE_GEMINI_BASE_URL="https://hub.example.com/p/antigravity"');
 
-    // Setup OpenAI with --shell alongside Antigravity.
+    // Default setup OpenAI (shell on by default) alongside Antigravity.
     const openaiRes = setupOpenAi({
       homeDir: home,
       env,
       hubUrl: "https://hub.example.com",
       slug: "groq",
       apiKey: "hk_agy_1234",
-      writeShell: true,
     });
     expect(openaiRes.providerUrl).toBe("https://hub.example.com/p/groq/v1");
+    expect(openaiRes.shellProfile).toBe(zshrc);
     const zshAfterBoth = readFileSync(zshrc, "utf8");
     expect(zshAfterBoth).toContain("# >>> helm-hub >>>");
     expect(zshAfterBoth).toContain("# >>> helm-hub-openai >>>");
@@ -441,7 +459,6 @@ describe("tool-config.ts config writers, dry-run, idempotency & backups", () => 
       hubUrl: "https://hub.example.com",
       slug: "antigravity",
       apiKey: "hk_agy_1234",
-      writeShell: true,
     });
     expect(JSON.parse(readFileSync(agyFile, "utf8")).customModelsConfig).toBeUndefined();
     expect(readFileSync(zshrc, "utf8").match(/# >>> helm-hub >>>/g)).toHaveLength(1);
@@ -459,6 +476,22 @@ describe("tool-config.ts config writers, dry-run, idempotency & backups", () => 
     // Unsetup OpenAI cleans up remaining managed block.
     unsetupOpenAi({ homeDir: home, env });
     expect(readFileSync(zshrc, "utf8")).toBe('export EDITOR="vim"\n');
+
+    // Fish shell writes `set -gx` to ~/.config/fish/config.fish and unsetup removes it cleanly.
+    const fishEnv = { HOME: home, SHELL: "/usr/bin/fish", PATH: "" };
+    const fishCfg = join(home, ".config", "fish", "config.fish");
+    const fishRes = setupAntigravity({
+      homeDir: home,
+      env: fishEnv,
+      hubUrl: "https://hub.example.com",
+      slug: "antigravity",
+      apiKey: "hk_fish_1234",
+    });
+    expect(fishRes.shellProfile).toBe(fishCfg);
+    expect(readFileSync(fishCfg, "utf8")).toContain('set -gx GEMINI_API_KEY "hk_fish_1234"');
+    expect(readFileSync(fishCfg, "utf8")).toContain('set -gx GOOGLE_GEMINI_BASE_URL "https://hub.example.com/p/antigravity"');
+    unsetupAntigravity({ homeDir: home, env: fishEnv });
+    expect(readFileSync(fishCfg, "utf8")).not.toContain("# >>> helm-hub >>>");
   });
 
   test("detectInstalledTools finds binaries on PATH and detects configured status", () => {
@@ -851,31 +884,58 @@ describe("helm hub CLI end-to-end against fake Hub server", () => {
       },
     ]);
 
-    // 6. Setup all (--dry-run first, then real setup with --shell) + setup openai with explicit --provider.
+    // 6. Setup all (--dry-run first, then default setup which updates shell profile + prints reload hint)
+    //    and setup openai with --no-shell opt-out.
     const drySetup = await run(["setup", "all", "--dry-run"]);
     expect(drySetup.code).toBe(0);
     expect(drySetup.stdout).toContain("[dry-run] claude ->");
     expect(drySetup.stdout).toContain("[dry-run] codex ->");
     expect(drySetup.stdout).toContain("[dry-run] antigravity ->");
+    expect(drySetup.stdout).not.toContain("Next: run 'source");
     expect(existsSync(join(home, ".claude", "settings.json"))).toBe(false);
 
-    const realSetup = await run(["setup", "all", "--shell"]);
+    const realSetup = await run(["setup", "all"]);
     expect(realSetup.code).toBe(0);
     expect(realSetup.stdout).toContain(`claude -> ${hub.url}/p/claude`);
     expect(realSetup.stdout).toContain(`codex -> ${hub.url}/p/codex/v1`);
     expect(realSetup.stdout).toContain(`antigravity -> ${hub.url}/p/antigravity`);
+    expect(realSetup.stdout).toContain("Next: run 'source ~/.zshrc' (or open a new shell)");
+    expect(readFileSync(join(home, ".zshrc"), "utf8")).toContain("# >>> helm-hub >>>");
 
-    const openaiSetup = await run(["setup", "openai", "--provider", "groq-fast"]);
-    expect(openaiSetup.code).toBe(0);
-    expect(openaiSetup.stdout).toContain(`export OPENAI_BASE_URL="${hub.url}/p/groq-fast/v1"`);
-    expect(openaiSetup.stdout).toContain('export OPENAI_API_KEY="hk_user_valid"');
+    // --no-shell opts out of shell profile edits and prints raw exports instead.
+    const openaiNoShell = await run(["setup", "openai", "--provider", "groq-fast", "--no-shell"]);
+    expect(openaiNoShell.code).toBe(0);
+    expect(openaiNoShell.stdout).toContain(`export OPENAI_BASE_URL="${hub.url}/p/groq-fast/v1"`);
+    expect(openaiNoShell.stdout).toContain('export OPENAI_API_KEY="hk_user_valid"');
+    expect(openaiNoShell.stdout).not.toContain("Next: run 'source");
+    expect(readFileSync(join(home, ".zshrc"), "utf8")).not.toContain("# >>> helm-hub-openai >>>");
 
-    // Status now reflects configured local CLIs.
+    // Default openai setup (without --no-shell) persists to ~/.zshrc and prints source hint.
+    const openaiDefault = await run(["setup", "openai", "--provider", "groq-fast"]);
+    expect(openaiDefault.code).toBe(0);
+    expect(openaiDefault.stdout).toContain("Next: run 'source ~/.zshrc'");
+    expect(readFileSync(join(home, ".zshrc"), "utf8")).toContain("# >>> helm-hub-openai >>>");
+
+    // Status now reflects configured local CLIs AND notes missing agy shell env in this session.
     const statusAfter = await run(["status"]);
     expect(statusAfter.code).toBe(0);
     expect(statusAfter.stdout).toContain(`configured -> ${hub.url}/p/claude`);
     expect(statusAfter.stdout).toContain(`configured -> ${hub.url}/p/codex/v1`);
     expect(statusAfter.stdout).toContain(`configured -> ${hub.url}/p/antigravity`);
+    expect(statusAfter.stdout).toContain("env not loaded in this shell — run 'source ~/.zshrc'");
+
+    // Once GEMINI_API_KEY & GOOGLE_GEMINI_BASE_URL are loaded in env, status omits the reload note.
+    const statusLoaded = await run(["status"], {
+      env: {
+        HOME: home,
+        PATH: join(home, "bin"),
+        SHELL: "/bin/zsh",
+        GEMINI_API_KEY: "hk_user_valid",
+        GOOGLE_GEMINI_BASE_URL: `${hub.url}/p/antigravity`,
+      },
+    });
+    expect(statusLoaded.code).toBe(0);
+    expect(statusLoaded.stdout).not.toContain("env not loaded in this shell");
 
     // 7. Unsetup all cleanly restores everything.
     const unsetup = await run(["unsetup", "all"]);

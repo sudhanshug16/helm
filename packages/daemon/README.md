@@ -7,9 +7,10 @@ bun run --filter @helm/daemon dev      # or: bun packages/daemon/src/cli.ts d
 helm d --print-token                    # owner + Chrome pairing tokens (alias: helmd --print-token)
 helm hub status                         # standalone Helm Hub CLI (no daemon required)
 helm join <helm-mesh:...|url>           # pair with another pod's mesh
+helm update [--check]                   # self-update helm / helmd from GitHub Releases
 ```
 
-> `helmd` remains a 100% backward-compatible alias (invoking the compiled binary as `helmd` starts the daemon directly, while invoking it as `helm` exposes `helm d`, `helm hub`, and `helm join`).
+> `helmd` remains a 100% backward-compatible alias (invoking the compiled binary as `helmd` starts the daemon directly, while invoking it as `helm` exposes `helm d`, `helm hub`, `helm join`, and `helm update`).
 
 ## Listening: loopback + Tailscale, no flags
 

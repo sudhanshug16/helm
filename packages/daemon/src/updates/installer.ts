@@ -154,6 +154,7 @@ export class UpdateInstaller {
   /** Install the binary and return its restart action so final status can be published first. */
   async installDaemon(
     release: Release, asset: ReleaseAsset, sums: ReadonlyMap<string, string>, progress: Progress,
+    options: { relaunch?: boolean } = {},
   ): Promise<() => Promise<void>> {
     const target = this.daemonTarget();
     const appBundle = bundledMacAppPath(target, this.os);
@@ -184,8 +185,9 @@ export class UpdateInstaller {
       await chmod(binary, 0o755);
       if (this.os === "win32") {
         deferred = true;
+        const relaunch = options.relaunch !== false;
         return async () => {
-          try { await this.restartWindows(target, binary, stage); }
+          try { await this.restartWindows(target, binary, stage, relaunch); }
           catch (error) { await rm(stage, { recursive: true, force: true }); throw error; }
         };
       }
@@ -200,6 +202,7 @@ export class UpdateInstaller {
   async installDesktop(
     release: Release, asset: ReleaseAsset, sums: ReadonlyMap<string, string>,
     desktop: DesktopInstallation, progress: Progress,
+    options: { force?: boolean } = {},
   ): Promise<void> {
     const stage = await mkdtemp(join(tmpdir(), "helm-desktop-download-"));
     try {
@@ -207,9 +210,9 @@ export class UpdateInstaller {
       await this.download(release, asset, sums, download, progress);
       progress("installing", `Installing Helm Desktop ${release.tag}`);
       if (desktop.kind === "app") {
-        await this.installMacApp(release, desktop.path, stage, download);
+        await this.installMacApp(release, desktop.path, stage, download, !!options.force);
       } else if (desktop.kind === "appimage") {
-        await this.installAppImage(release, desktop.path, download);
+        await this.installAppImage(release, desktop.path, download, !!options.force);
       } else if (desktop.kind === "windows") {
         const isMsi = asset.name.endsWith(".msi");
         await this.run(isMsi ? "msiexec.exe" : download, isMsi ? ["/i", download, "/quiet", "/norestart"] : ["/S"]);
@@ -227,7 +230,7 @@ export class UpdateInstaller {
       () => progress("verifying", `Verifying ${asset.name}`));
   }
 
-  private async installMacApp(release: Release, target: string, stage: string, download: string): Promise<void> {
+  private async installMacApp(release: Release, target: string, stage: string, download: string, force = false): Promise<void> {
     const mount = join(stage, "mount");
     await mkdir(mount);
     await this.run("/usr/bin/hdiutil", ["attach", "-nobrowse", "-readonly", "-mountpoint", mount, download]);
@@ -235,7 +238,7 @@ export class UpdateInstaller {
     try {
       await withUpdateLock(target, { platform: this.os, run: this.run }, async (lock) => {
         const installed = await this.desktop();
-        if (installed?.version && !isNewerVersion(release.version, installed.version)) return;
+        if (!force && installed?.version && !isNewerVersion(release.version, installed.version)) return;
         const app = join(lock, "Helm.app");
         await this.run("/usr/bin/ditto", [join(mount, "Helm.app"), app]);
         // Only drop quarantine: clearing every xattr can strip data a signed bundle depends on.
@@ -263,11 +266,11 @@ export class UpdateInstaller {
     }
   }
 
-  private async installAppImage(release: Release, target: string, download: string): Promise<void> {
+  private async installAppImage(release: Release, target: string, download: string, force = false): Promise<void> {
     let pids: number[] = [];
     await withUpdateLock(target, { platform: this.os, run: this.run }, async (lock) => {
       const installed = await this.desktop();
-      if (installed?.version && !isNewerVersion(release.version, installed.version)) return;
+      if (!force && installed?.version && !isNewerVersion(release.version, installed.version)) return;
       const staged = join(lock, "Helm.AppImage");
       await Bun.write(staged, Bun.file(download), { mode: 0o755 });
       await chmod(staged, 0o755);
@@ -314,21 +317,21 @@ export class UpdateInstaller {
     return name && `gui/${process.getuid?.()}/${name}`;
   }
 
-  private async restartWindows(target: string, binary: string, stage: string): Promise<void> {
+  private async restartWindows(target: string, binary: string, stage: string, relaunch = true): Promise<void> {
     const quote = (s: string) => `'${s.replaceAll("'", "''")}'`;
     const args = (this.hooks.args ?? process.argv.slice(2)).map(windowsArgument).join(" ");
     const previous = join(stage, "previous.exe");
-    const start = `Start-Process -FilePath ${quote(target)}${args ? ` -ArgumentList ${quote(args)}` : ""}`;
+    const start = relaunch ? `Start-Process -FilePath ${quote(target)}${args ? ` -ArgumentList ${quote(args)}` : ""}` : undefined;
     const script = [
       "$ErrorActionPreference = 'Stop'",
       `Wait-Process -Id ${process.pid} -Timeout 45 -ErrorAction SilentlyContinue`,
       `if (Get-Process -Id ${process.pid} -ErrorAction SilentlyContinue) { exit 1 }`,
       "try {",
       `  [System.IO.File]::Replace(${quote(binary)}, ${quote(target)}, ${quote(previous)})`,
-      `  ${start}`,
+      ...(start ? [`  ${start}`] : []),
       "} catch {",
       `  if (Test-Path -LiteralPath ${quote(previous)}) { [System.IO.File]::Replace(${quote(previous)}, ${quote(target)}, $null) }`,
-      `  ${start}`,
+      ...(start ? [`  ${start}`] : []),
       "  throw",
       "} finally {",
       `  Remove-Item -LiteralPath ${quote(stage)} -Recurse -Force -ErrorAction SilentlyContinue`,
@@ -337,6 +340,7 @@ export class UpdateInstaller {
     await this.detached("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], {
       env: this.env, windowsHide: true,
     });
+    if (!relaunch) return;
     await delay(400);
     await this.hooks.shutdown?.();
     (this.hooks.exit ?? (() => process.exit(0)))();

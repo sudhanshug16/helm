@@ -90,11 +90,12 @@ Configure one tool, all detected tools, or preview changes first with `--dry-run
 helm hub setup all --dry-run          # preview exact file changes
 helm hub setup claude                 # updates ~/.claude/settings.json
 helm hub setup codex                  # updates ~/.codex/config.toml
-helm hub setup antigravity --shell    # updates ~/.gemini/antigravity-cli/settings.json + ~/.zshrc or ~/.bashrc
-helm hub setup openai --shell         # writes OPENAI_BASE_URL + OPENAI_API_KEY exports to shell profile
+helm hub setup antigravity            # updates ~/.gemini/antigravity-cli/settings.json + shell profile (default)
+helm hub setup openai                 # writes OPENAI_BASE_URL + OPENAI_API_KEY exports to shell profile (default)
+helm hub setup antigravity --no-shell # skip editing ~/.bashrc / ~/.zshrc and print export lines instead
 ```
 
-Pass `--provider <slug>` if you have multiple providers of the same type (e.g., `helm hub setup claude --provider claude-team`).
+Pass `--provider <slug>` if you have multiple providers of the same type (e.g., `helm hub setup claude --provider claude-team`). When `helm hub setup` updates your shell profile (`~/.bashrc`, `~/.zshrc`, or `~/.config/fish/config.fish`), reload your current terminal (e.g., `source ~/.bashrc`) or open a new shell before running `agy` or OpenAI-compatible tools.
 
 #### What `helm hub setup` changes (and backs up)
 
@@ -102,8 +103,8 @@ Pass `--provider <slug>` if you have multiple providers of the same type (e.g., 
 | --- | --- | --- |
 | **Claude Code (`claude`)** | `~/.claude/settings.json` (`env.ANTHROPIC_BASE_URL`, `env.ANTHROPIC_AUTH_TOKEN`, `env.ANTHROPIC_API_KEY=""`) and `~/.claude.json` (`hasCompletedOnboarding: true`) | Routes directly to `https://<hub>/p/<slug>`. Run `claude /logout` if Claude warns about an existing local OAuth session. |
 | **Codex (`codex`)** | `~/.codex/config.toml` (`model_provider = "helm"` + managed `# >>> helm-hub >>>` `[model_providers.helm]` block with `wire_api = "responses"`) | Routes Responses API & live `/models` directly to `https://<hub>/p/<slug>/v1`. |
-| **Antigravity (`agy`)** | `~/.gemini/antigravity-cli/settings.json` (`modelProvider: "gemini"`) + `GEMINI_API_KEY` and `GOOGLE_GEMINI_BASE_URL` in your shell (`--shell` persists them in `~/.zshrc` / `~/.bashrc`) | Uses `agy`'s native model catalog routed through `https://<hub>/p/<slug>` with `x-goog-api-key`. Open a new shell (or `source ~/.bashrc` / `~/.zshrc`) after `--shell`. |
-| **OpenAI-compatible / OpenCode** | Prints (or with `--shell`, writes managed `# >>> helm-hub-openai >>>` block with) `OPENAI_BASE_URL=https://<hub>/p/<slug>/v1` and `OPENAI_API_KEY=<hk_...>` | Works with OpenCode (configure a custom OpenAI-compatible provider pointing at `https://<hub>/p/<slug>/v1` with your `hk_...` key) and any OpenAI SDK. |
+| **Antigravity (`agy`)** | `~/.gemini/antigravity-cli/settings.json` (`modelProvider: "gemini"`) + managed `# >>> helm-hub >>>` block in your shell profile (`GEMINI_API_KEY` and `GOOGLE_GEMINI_BASE_URL`; pass `--no-shell` to print instead) | Uses `agy`'s native model catalog routed through `https://<hub>/p/<slug>` with `x-goog-api-key`. Run `source ~/.bashrc` (or `~/.zshrc`) or open a new shell right after setup so the current terminal picks up the env vars. |
+| **OpenAI-compatible / OpenCode** | Managed `# >>> helm-hub-openai >>>` block in your shell profile (`OPENAI_BASE_URL=https://<hub>/p/<slug>/v1` and `OPENAI_API_KEY=<hk_...>`; pass `--no-shell` to print instead) | Works with OpenCode (configure a custom OpenAI-compatible provider pointing at `https://<hub>/p/<slug>/v1` with your `hk_...` key) and any OpenAI SDK. |
 
 #### Clean rollback (`helm hub unsetup`)
 

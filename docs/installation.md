@@ -144,8 +144,12 @@ The official repository `sudhanshug16/helm` is public and requires no GitHub tok
 
 ## Updates & telemetry
 
+- **CLI self-update (`helm update`):** Run `helm update` (or `helmd update`) to check GitHub Releases, verify `SHA256SUMS.txt`, and atomically update your CLI binary in place.
+  - `helm update --check` — check if a newer release is available without modifying anything
+  - `helm update --version v0.1.126` — pin or roll back to a specific tag (`--force` reinstalls the current version)
+  - On macOS when `helm` is symlinked into `/Applications/Helm.app`, `helm update` updates the full signed `Helm.app` bundle rather than modifying files inside it, keeping macOS code signing intact.
+  - Standalone updates preserve the sibling `helm -> helmd` symlink without touching a foreign Kubernetes `helm` binary, and remind you if a running local `helmd` needs a restart.
 - **In-app updates:** Open **Settings → Updates** in Helm Desktop to see every pod and client version across your mesh, update one device or all of them, or enable synced **Auto-update**. All downloads are verified against `SHA256SUMS.txt` before replacing files.
-- **Standalone CLI/daemon updates:** Standalone `helmd` self-updates atomically replace `helmd` and keep the sibling `helm -> helmd` symlink updated (respecting foreign `helm` binaries). You can also re-run the `install.sh --cli-only` one-liner at any time.
 - **Linux `.deb`:** Update via `apt` or re-run `install.sh --deb`.
 - **Crash & error reporting:** Release builds report scrubbed errors to Sentry when `SENTRY_DSN` is configured at build time (tokens, prompts, transcripts, request bodies, IPs, and usernames are stripped; Session Replay is never enabled). Turn it off in **Settings → General → Privacy** or set `HELM_TELEMETRY=0` / `DO_NOT_TRACK=1`.
 

@@ -9,6 +9,7 @@ import { HELMD_VERSION, httpUrl, localConnectHost, resolveConfig, writePrivateJs
 import { SecretStore } from "../secrets";
 import {
   detectInstalledTools,
+  formatShellProfilePath,
   maskSecret,
   normalizeHubUrl,
   normalizeToolName,
@@ -27,6 +28,7 @@ export type CliCommand =
   | { kind: "daemon"; args: string[] }
   | { kind: "hub"; args: string[] }
   | { kind: "join"; args: string[] }
+  | { kind: "update"; args: string[] }
   | { kind: "version" }
   | { kind: "help"; topic: "helm" | "daemon" }
   | { kind: "unknown"; arg: string };
@@ -64,6 +66,7 @@ export function resolveCliCommand(args: string[], invokedAsHelmd: boolean): CliC
   const first = args[0];
   if (first === "hub") return { kind: "hub", args: args.slice(1) };
   if (first === "join") return { kind: "join", args: args.slice(1) };
+  if (first === "update" || first === "upgrade") return { kind: "update", args: args.slice(1) };
   if (first === "d" || first === "daemon") {
     const rest = args.slice(1);
     if (rest.includes("--help") || rest.includes("-h")) return { kind: "help", topic: "daemon" };
@@ -96,6 +99,7 @@ Usage:
   helm d [daemon flags]                 Start the Helm daemon (alias: helm daemon, helmd)
   helm hub <subcommand> [options]       Connect to Helm Hub, manage providers/OAuth & local CLIs
   helm join <helm-mesh:...|url>         Pair this pod with another pod's mesh
+  helm update [options]                 Update helm / helmd from GitHub Releases (--check, --version)
 
 Hub subcommands:
   helm hub login --url <url> --key <key> [--admin-key <key>]
@@ -116,6 +120,7 @@ export const DAEMON_HELP = `helmd ${HELMD_VERSION} — Helm's local-first daemon
 Usage: helm d [--port N] [--host H] [--db PATH] [--data-dir DIR] [--peers URL,URL] [--print-token] [--version]
        helmd [--port N] [--host H] [--db PATH] [--data-dir DIR] [--peers URL,URL] [--print-token] [--version]
        helm join <helm-mesh:...|http://host:4242> [--token MESH_TOKEN]   pair with another pod's mesh
+       helm update [--check] [--version vX.Y.Z] [--force]                self-update helm / helmd binary
 
 Environment:
   HELM_PORT (4242)  HELM_DATA_DIR (~/.helm)  HELM_DB_PATH (<data>/helm.db)
@@ -123,7 +128,7 @@ Environment:
   HELM_TOKEN / HELM_CHROME_TOKEN / HELM_MESH_TOKEN (auto-generated, stored in <data>/credentials.json)
   HELM_PEERS (comma-separated peer URLs)  HELM_TAILSCALE (1)  HELM_ADVERTISE_URL  HELM_POD_NAME
   HELM_UPDATE_REPO (sudhanshug16/helm)  HELM_UPDATE_CHECK_MS (1800000; 0 disables scheduled checks)
-  HELM_GITHUB_TOKEN / GITHUB_TOKEN (optional GitHub Releases authentication)
+  HELM_GITHUB_TOKEN / GITHUB_TOKEN / GH_TOKEN (optional GitHub Releases authentication)
   SLACK_SIGNING_SECRET SLACK_BOT_TOKEN SLACK_APP_TOKEN HELM_SLACK_OWNER_ID  GITHUB_WEBHOOK_SECRET
   ANTHROPIC_API_KEY / OPENAI_API_KEY / GEMINI_API_KEY / OPENROUTER_API_KEY (referenced by role modelConfig)
   HELM_SENTRY_DSN / SENTRY_DSN (optional crash & error reporting; scrubbed, rate-limited)  HELM_TELEMETRY=0 (opt out)
@@ -140,7 +145,7 @@ Usage:
                         [--models m1,m2] [--variant consumer|unified]
   helm hub auth <slug> [--label <label>] [--variant consumer|unified] [--no-browser]
   helm hub setup [claude|codex|antigravity|openai|all]
-                 [--provider <slug>] [--shell] [--dry-run]
+                 [--provider <slug>] [--no-shell] [--dry-run]
   helm hub unsetup [claude|codex|antigravity|openai|all] [--dry-run]
 
 Environment:
@@ -991,7 +996,8 @@ async function cmdStatus(deps: HubCliDeps, out: (s: string) => void): Promise<nu
   for (const t of tools) {
     const installState = t.installed ? `installed (${t.path})` : "not installed";
     const configState = t.configured ? `configured -> ${t.configuredUrl}` : "not configured";
-    out(`  • ${t.tool.padEnd(12)} ${installState} · ${configState}`);
+    const notePart = t.note ? ` (${t.note})` : "";
+    out(`  • ${t.tool.padEnd(12)} ${installState} · ${configState}${notePart}`);
   }
 
   return 0;
@@ -1270,8 +1276,8 @@ function printSetupResult(res: ToolSetupResult, out: (s: string) => void): void 
   for (const act of res.actions) {
     out(`  ${prefix}[${act.action}] ${act.file}: ${act.summary}`);
   }
-  if (res.shellExports && res.shellExports.length > 0 && !res.actions.some((a) => a.file.endsWith("rc"))) {
-    out("  Shell exports (paste into your shell or re-run with --shell):");
+  if (res.shellExports && res.shellExports.length > 0 && !res.shellProfile) {
+    out("  Shell exports (paste into your shell, or re-run without --no-shell to persist):");
     for (const line of res.shellExports) {
       out(`    ${line}`);
     }
@@ -1284,7 +1290,7 @@ function printSetupResult(res: ToolSetupResult, out: (s: string) => void): void 
 async function cmdSetup(args: string[], deps: HubCliDeps, out: (s: string) => void): Promise<number> {
   const { positional, flags } = parseArgs(args);
   if (boolFlag(flags, "--help")) {
-    out("Usage: helm hub setup [claude|codex|antigravity|openai|all] [--provider <slug>] [--shell] [--dry-run]");
+    out("Usage: helm hub setup [claude|codex|antigravity|openai|all] [--provider <slug>] [--no-shell] [--dry-run]");
     return 0;
   }
 
@@ -1295,7 +1301,8 @@ async function cmdSetup(args: string[], deps: HubCliDeps, out: (s: string) => vo
   }
 
   const explicitSlug = stringFlag(flags, "--provider");
-  const writeShell = boolFlag(flags, "--shell");
+  // Shell profile updates are enabled by default; --no-shell opts out (--shell remains accepted as a no-op).
+  const writeShell = !boolFlag(flags, "--no-shell");
   const dryRun = boolFlag(flags, "--dry-run");
   const model = stringFlag(flags, "--model");
 
@@ -1351,6 +1358,7 @@ async function cmdSetup(args: string[], deps: HubCliDeps, out: (s: string) => vo
     targets = [{ tool: target, provider }];
   }
 
+  const reloadProfiles = new Set<string>();
   for (const { tool, provider } of targets) {
     const result = setupTool(tool, {
       ...toolOpts,
@@ -1362,6 +1370,18 @@ async function cmdSetup(args: string[], deps: HubCliDeps, out: (s: string) => vo
       ...(model ? { model } : {}),
     });
     printSetupResult(result, out);
+    if (!dryRun && result.shellProfile && result.shellNeedsReload) {
+      reloadProfiles.add(result.shellProfile);
+    }
+  }
+
+  if (reloadProfiles.size > 0) {
+    const home = resolveHomeDir(deps);
+    for (const profile of reloadProfiles) {
+      const display = formatShellProfilePath(profile, home);
+      out("");
+      out(`Next: run 'source ${display}' (or open a new shell) so this terminal picks up the new env vars.`);
+    }
   }
 
   return 0;

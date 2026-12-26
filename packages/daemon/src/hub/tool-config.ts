@@ -21,6 +21,7 @@ export interface DetectedTool {
   configured: boolean;
   configuredUrl?: string;
   configuredSlug?: string;
+  note?: string;
 }
 
 export interface PlannedAction {
@@ -34,7 +35,7 @@ export interface ToolSetupInput extends ToolConfigOptions {
   hubUrl: string;
   slug: string;
   apiKey: string;
-  /** Write shell exports to ~/.zshrc or ~/.bashrc when supported (antigravity / openai). */
+  /** Write shell exports to ~/.zshrc, ~/.bashrc, or fish config when supported (default: true). */
   writeShell?: boolean;
   /** Return planned actions without writing any files. */
   dryRun?: boolean;
@@ -50,6 +51,8 @@ export interface ToolSetupResult {
   actions: PlannedAction[];
   warnings: string[];
   shellExports?: string[];
+  shellProfile?: string;
+  shellNeedsReload?: boolean;
 }
 
 export interface ToolUnsetupInput extends ToolConfigOptions {
@@ -290,23 +293,31 @@ function inspectAntigravityConfig(
   home: string,
   state: CliToolsState,
   env: Record<string, string | undefined>,
-): { configured: boolean; url?: string; slug?: string } {
+  opts: ToolConfigOptions,
+): { configured: boolean; url?: string; slug?: string; note?: string } {
   const file = join(home, ".gemini", "antigravity-cli", "settings.json");
   if (existsSync(file)) {
     try {
       const { data } = readJsonObject(file);
       if (data.modelProvider === "gemini") {
+        const missingEnv = !env.GEMINI_API_KEY?.trim() || !env.GOOGLE_GEMINI_BASE_URL?.trim();
+        const profile = state.tools.antigravity?.shellProfile ?? detectShellProfile(opts);
+        const displayProfile = formatShellProfilePath(profile, home);
+        const note = missingEnv
+          ? `env not loaded in this shell — run 'source ${displayProfile}'`
+          : undefined;
         if (state.tools.antigravity) {
           return {
             configured: true,
             url: state.tools.antigravity.providerUrl,
             slug: state.tools.antigravity.providerSlug,
+            ...(note ? { note } : {}),
           };
         }
         const envBase = env.GOOGLE_GEMINI_BASE_URL?.trim();
         const envSlug = extractSlugFromHubPath(envBase);
         if (envBase && envSlug) {
-          return { configured: true, url: envBase, slug: envSlug };
+          return { configured: true, url: envBase, slug: envSlug, ...(note ? { note } : {}) };
         }
         // Legacy v0.1.122–v0.1.125 fallback before customModelsConfig was removed.
         const cfg = data.customModelsConfig as { customModels?: unknown } | undefined;
@@ -319,7 +330,7 @@ function inspectAntigravityConfig(
           const slug = extractSlugFromHubPath(rawUrl);
           if (slug) {
             const providerUrl = rawUrl.replace(/\/models\/[^/?#]+$/, "");
-            return { configured: true, url: providerUrl, slug };
+            return { configured: true, url: providerUrl, slug, ...(note ? { note } : {}) };
           }
         }
       }
@@ -335,10 +346,14 @@ export function detectInstalledTools(opts: ToolConfigOptions = {}): DetectedTool
   const home = resolveHomeDir(opts);
   const env = resolveEnv(opts);
   const state = loadCliToolsState(opts);
-  const specs: Array<{ tool: DetectableCodingTool; binary: string; inspect: () => { configured: boolean; url?: string; slug?: string } }> = [
+  const specs: Array<{
+    tool: DetectableCodingTool;
+    binary: string;
+    inspect: () => { configured: boolean; url?: string; slug?: string; note?: string };
+  }> = [
     { tool: "claude", binary: "claude", inspect: () => inspectClaudeConfig(home, state) },
     { tool: "codex", binary: "codex", inspect: () => inspectCodexConfig(home, state) },
-    { tool: "antigravity", binary: "agy", inspect: () => inspectAntigravityConfig(home, state, env) },
+    { tool: "antigravity", binary: "agy", inspect: () => inspectAntigravityConfig(home, state, env, opts) },
   ];
   return specs.map(({ tool, binary, inspect }) => {
     const binPath = findBinary(binary, opts);
@@ -351,6 +366,7 @@ export function detectInstalledTools(opts: ToolConfigOptions = {}): DetectedTool
       configured: status.configured,
       ...(status.url ? { configuredUrl: status.url } : {}),
       ...(status.slug ? { configuredSlug: status.slug } : {}),
+      ...(status.note ? { note: status.note } : {}),
     };
   });
 }
@@ -361,12 +377,40 @@ function shellDoubleQuote(value: string): string {
   return `"${value.replace(/([\\"$`])/g, "\\$1")}"`;
 }
 
+function isFishProfile(profile: string): boolean {
+  return profile.endsWith(".fish");
+}
+
+function formatShellExport(profile: string, name: string, value: string): string {
+  if (isFishProfile(profile)) {
+    return `set -gx ${name} ${shellDoubleQuote(value)}`;
+  }
+  return `export ${name}=${shellDoubleQuote(value)}`;
+}
+
+export function formatShellProfilePath(profile: string, home: string): string {
+  const normalizedHome = home.replace(/\/+$/, "");
+  if (normalizedHome && profile.startsWith(`${normalizedHome}/`)) {
+    return `~/${profile.slice(normalizedHome.length + 1)}`;
+  }
+  return profile;
+}
+
 export function detectShellProfile(opts: ToolConfigOptions = {}): string {
   const home = resolveHomeDir(opts);
   const env = resolveEnv(opts);
+  const platform = opts.platform ?? process.platform;
+  if (env.FISH_VERSION) return join(home, ".config", "fish", "config.fish");
+  if (env.ZSH_VERSION) return join(home, ".zshrc");
   const shell = (env.SHELL ?? "").trim().toLowerCase();
+  if (shell.endsWith("/fish") || shell === "fish") return join(home, ".config", "fish", "config.fish");
   if (shell.endsWith("/zsh") || shell === "zsh") return join(home, ".zshrc");
-  if (shell.endsWith("/bash") || shell === "bash") return join(home, ".bashrc");
+  if (shell.endsWith("/bash") || shell === "bash" || env.BASH_VERSION) {
+    if (platform === "darwin" && existsSync(join(home, ".bash_profile")) && !existsSync(join(home, ".bashrc"))) {
+      return join(home, ".bash_profile");
+    }
+    return join(home, ".bashrc");
+  }
   if (existsSync(join(home, ".zshrc"))) return join(home, ".zshrc");
   return join(home, ".bashrc");
 }
@@ -853,9 +897,12 @@ export function setupAntigravity(input: ToolSetupInput): ToolSetupResult {
     modelProvider: "gemini",
   };
 
+  const env = resolveEnv(input);
+  const writeShell = input.writeShell ?? true;
+  const detectedProfile = detectShellProfile(input);
   const shellExports = [
-    `export GEMINI_API_KEY=${shellDoubleQuote(input.apiKey)}`,
-    `export GOOGLE_GEMINI_BASE_URL=${shellDoubleQuote(providerUrl)}`,
+    formatShellExport(detectedProfile, "GEMINI_API_KEY", input.apiKey),
+    formatShellExport(detectedProfile, "GOOGLE_GEMINI_BASE_URL", providerUrl),
   ];
 
   const actions: PlannedAction[] = [
@@ -871,8 +918,9 @@ export function setupAntigravity(input: ToolSetupInput): ToolSetupResult {
 
   const warnings: string[] = [];
   let shellProfile: string | undefined;
-  if (input.writeShell) {
-    shellProfile = detectShellProfile(input);
+  let shellNeedsReload = false;
+  if (writeShell) {
+    shellProfile = detectedProfile;
     const existingProfile = existsSync(shellProfile) ? readFileSync(shellProfile, "utf8") : "";
     const nextProfile = upsertManagedBlock(existingProfile, HELM_BLOCK_START, HELM_BLOCK_END, shellExports);
     actions.push({
@@ -881,15 +929,16 @@ export function setupAntigravity(input: ToolSetupInput): ToolSetupResult {
       summary: "Update # >>> helm-hub >>> block with GEMINI_API_KEY and GOOGLE_GEMINI_BASE_URL",
       preview: [
         HELM_BLOCK_START,
-        `export GEMINI_API_KEY=${shellDoubleQuote(maskSecret(input.apiKey))}`,
-        `export GOOGLE_GEMINI_BASE_URL=${shellDoubleQuote(providerUrl)}`,
+        formatShellExport(shellProfile, "GEMINI_API_KEY", maskSecret(input.apiKey)),
+        formatShellExport(shellProfile, "GOOGLE_GEMINI_BASE_URL", providerUrl),
         HELM_BLOCK_END,
       ].join("\n"),
     });
     if (!dryRun) writeAtomic(shellProfile, nextProfile);
+    shellNeedsReload = env.GEMINI_API_KEY !== input.apiKey || env.GOOGLE_GEMINI_BASE_URL !== providerUrl;
   } else {
     warnings.push(
-      `agy requires GEMINI_API_KEY and GOOGLE_GEMINI_BASE_URL in your shell. Export the lines above or re-run with 'helm hub setup antigravity --shell' to persist them.`,
+      "agy requires GEMINI_API_KEY and GOOGLE_GEMINI_BASE_URL in your shell. Export the lines above or re-run 'helm hub setup antigravity' without --no-shell to persist them.",
     );
   }
 
@@ -906,7 +955,16 @@ export function setupAntigravity(input: ToolSetupInput): ToolSetupResult {
     saveCliToolsState(state, input);
   }
 
-  return { tool: "antigravity", providerSlug: input.slug, providerUrl, dryRun, actions, warnings, shellExports };
+  return {
+    tool: "antigravity",
+    providerSlug: input.slug,
+    providerUrl,
+    dryRun,
+    actions,
+    warnings,
+    shellExports,
+    ...(shellProfile ? { shellProfile, shellNeedsReload } : {}),
+  };
 }
 
 export function unsetupAntigravity(input: ToolUnsetupInput = {}): ToolUnsetupResult {
@@ -947,7 +1005,17 @@ export function unsetupAntigravity(input: ToolUnsetupInput = {}): ToolUnsetupRes
     }
   }
 
-  const candidateProfiles = [...new Set([saved?.shellProfile, join(home, ".zshrc"), join(home, ".bashrc")].filter(Boolean) as string[])];
+  const candidateProfiles = [
+    ...new Set(
+      [
+        saved?.shellProfile,
+        join(home, ".zshrc"),
+        join(home, ".bashrc"),
+        join(home, ".bash_profile"),
+        join(home, ".config", "fish", "config.fish"),
+      ].filter(Boolean) as string[],
+    ),
+  ];
   for (const profile of candidateProfiles) {
     if (!existsSync(profile)) continue;
     const content = readFileSync(profile, "utf8");
@@ -977,19 +1045,23 @@ export function unsetupAntigravity(input: ToolUnsetupInput = {}): ToolUnsetupRes
 /* ----------------------------- OpenAI-compatible ----------------------------- */
 
 export function setupOpenAi(input: ToolSetupInput): ToolSetupResult {
+  const env = resolveEnv(input);
   const hubUrl = normalizeHubUrl(input.hubUrl);
   const providerUrl = `${hubUrl}/p/${input.slug}/v1`;
   const dryRun = !!input.dryRun;
+  const writeShell = input.writeShell ?? true;
   const state = loadCliToolsState(input);
+  const detectedProfile = detectShellProfile(input);
   const shellExports = [
-    `export OPENAI_BASE_URL=${shellDoubleQuote(providerUrl)}`,
-    `export OPENAI_API_KEY=${shellDoubleQuote(input.apiKey)}`,
+    formatShellExport(detectedProfile, "OPENAI_BASE_URL", providerUrl),
+    formatShellExport(detectedProfile, "OPENAI_API_KEY", input.apiKey),
   ];
   const actions: PlannedAction[] = [];
 
   let shellProfile: string | undefined;
-  if (input.writeShell) {
-    shellProfile = detectShellProfile(input);
+  let shellNeedsReload = false;
+  if (writeShell) {
+    shellProfile = detectedProfile;
     const existingProfile = existsSync(shellProfile) ? readFileSync(shellProfile, "utf8") : "";
     const nextProfile = upsertManagedBlock(existingProfile, HELM_OPENAI_BLOCK_START, HELM_OPENAI_BLOCK_END, shellExports);
     actions.push({
@@ -998,8 +1070,8 @@ export function setupOpenAi(input: ToolSetupInput): ToolSetupResult {
       summary: "Update # >>> helm-hub-openai >>> block with OPENAI_BASE_URL and OPENAI_API_KEY",
       preview: [
         HELM_OPENAI_BLOCK_START,
-        `export OPENAI_BASE_URL=${shellDoubleQuote(providerUrl)}`,
-        `export OPENAI_API_KEY=${shellDoubleQuote(maskSecret(input.apiKey))}`,
+        formatShellExport(shellProfile, "OPENAI_BASE_URL", providerUrl),
+        formatShellExport(shellProfile, "OPENAI_API_KEY", maskSecret(input.apiKey)),
         HELM_OPENAI_BLOCK_END,
       ].join("\n"),
     });
@@ -1013,9 +1085,19 @@ export function setupOpenAi(input: ToolSetupInput): ToolSetupResult {
       };
       saveCliToolsState(state, input);
     }
+    shellNeedsReload = env.OPENAI_API_KEY !== input.apiKey || env.OPENAI_BASE_URL !== providerUrl;
   }
 
-  return { tool: "openai", providerSlug: input.slug, providerUrl, dryRun, actions, warnings: [], shellExports };
+  return {
+    tool: "openai",
+    providerSlug: input.slug,
+    providerUrl,
+    dryRun,
+    actions,
+    warnings: [],
+    shellExports,
+    ...(shellProfile ? { shellProfile, shellNeedsReload } : {}),
+  };
 }
 
 export function unsetupOpenAi(input: ToolUnsetupInput = {}): ToolUnsetupResult {
@@ -1026,7 +1108,17 @@ export function unsetupOpenAi(input: ToolUnsetupInput = {}): ToolUnsetupResult {
   const actions: PlannedAction[] = [];
   let changed = false;
 
-  const candidateProfiles = [...new Set([saved?.shellProfile, join(home, ".zshrc"), join(home, ".bashrc")].filter(Boolean) as string[])];
+  const candidateProfiles = [
+    ...new Set(
+      [
+        saved?.shellProfile,
+        join(home, ".zshrc"),
+        join(home, ".bashrc"),
+        join(home, ".bash_profile"),
+        join(home, ".config", "fish", "config.fish"),
+      ].filter(Boolean) as string[],
+    ),
+  ];
   for (const profile of candidateProfiles) {
     if (!existsSync(profile)) continue;
     const content = readFileSync(profile, "utf8");
