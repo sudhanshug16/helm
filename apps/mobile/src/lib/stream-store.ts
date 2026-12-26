@@ -348,9 +348,8 @@ export class HelmStreamStore {
     }
   }
 
-  private scheduleThreads(delayMs = this.debounceMs) {
-    this.threadsDue.add("active");
-    if (this.archivedWatchers) this.threadsDue.add("archived");
+  private scheduleThreads(delayMs = this.debounceMs, lists: ThreadStatus[] = this.archivedWatchers ? ["active", "archived"] : ["active"]) {
+    for (const status of lists) this.threadsDue.add(status);
     const dueAt = Date.now() + delayMs;
     if (this.threadsTimer && this.threadsDueAt <= dueAt) return;
     clearTimeout(this.threadsTimer);
@@ -374,6 +373,11 @@ export class HelmStreamStore {
       return current.next ??= current.promise!.then(() => this.loads[status]?.promise ?? this.refreshThreads(status));
     }
     this.threadsDue.delete(status);
+    // Nothing left for the timer to download.
+    if (!this.threadsDue.size) {
+      clearTimeout(this.threadsTimer);
+      this.threadsTimer = undefined;
+    }
     const load: ThreadsLoad = {};
     this.loads[status] = load;
     return load.promise = this.fetchThreads(status, load);
@@ -398,8 +402,8 @@ export class HelmStreamStore {
     } catch (error) {
       if (this.loads[status] !== load) return;
       this.set({ ...this.snapshot, threadsError: { message: reason(error) } });
-      // Without the stream, reconnecting downloads the list anyway.
-      if (this.pod.getSnapshot().streaming) this.scheduleThreads(this.retryMs);
+      // Without the stream, reconnecting downloads the list anyway, and `next` is a download already waiting to start.
+      if (this.pod.getSnapshot().streaming && !load.next) this.scheduleThreads(this.retryMs, [status]);
     } finally {
       this.recorders.delete(newer);
       if (this.loads[status] === load) delete this.loads[status];

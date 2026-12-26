@@ -510,3 +510,40 @@ test("a thread's live view is the same object until that thread changes", async 
   expect(none()).toBe(threadLiveReader(store, undefined)());
   store.stop();
 });
+
+test("a failed list download is retried alone, and not at all when another is waiting or has replaced it", async () => {
+  let fail = true;
+  const { pod, calls } = fakePod({
+    "threads.list": async (params) => {
+      const cut = fail && (params as { status: string }).status === "active";
+      await sleep(5);
+      if (cut) throw new Error("The operation was aborted.");
+      return { items: [] };
+    },
+  });
+  const store = new HelmStreamStore(pod, 5, 40);
+  const unwatch = store.watchArchived();
+  const asked = (status: string) => calls.filter((call) => (call.params as { status: string }).status === status).length;
+  await store.refreshThreads("active");
+  fail = false;
+  await waitFor(() => asked("active") === 2);
+  await sleep(60);
+  expect([asked("active"), asked("archived")]).toEqual([2, 1]);
+
+  fail = true;
+  const cut = store.refreshThreads("active");
+  fail = false;
+  const replacement = store.refreshThreads("active");
+  await Promise.all([cut, replacement]);
+  await sleep(80);
+  expect([asked("active"), asked("archived")]).toEqual([4, 1]);
+
+  fail = true;
+  await store.refreshThreads("active");
+  fail = false;
+  await store.refreshThreads("active");
+  await sleep(80);
+  expect(asked("active")).toBe(6);
+  unwatch();
+  store.stop();
+});
