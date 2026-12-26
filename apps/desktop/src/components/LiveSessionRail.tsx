@@ -3,6 +3,7 @@ import { Activity, ArrowUpRight, Bot, Check, ExternalLink, Sparkles, Terminal } 
 import { isTerminalRunStatus, type AgentRun, type T3CodeWatch, type Thread, type ThreadId } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { chatLabel, earliestOwnerMessage } from "../lib/chat-list";
+import { useDeveloperMode, useIsDeveloperMode } from "../lib/dev-mode";
 import { latestRun, runDuration, shortTime } from "../lib/presentation";
 import {
   compareT3Watches, isT3WatchLive, t3WatchName, t3WatchPhase, t3WatchShortLabel, t3WatchSummary, t3WatchTone,
@@ -54,7 +55,10 @@ function liveRunByThread(runs: readonly AgentRun[]): Map<string, AgentRun> {
  *
  * Used by `AgentsView` to display a quiet live green dot and count on the `Session` rail tab.
  */
-export function countLiveSessionItems(state: Pick<HelmState, "threads" | "runs" | "t3Watches">): number {
+export function countLiveSessionItems(
+  state: Pick<HelmState, "threads" | "runs" | "t3Watches">,
+  options?: { includeT3?: boolean },
+): number {
   const liveByThread = liveRunByThread(state.runs);
   const handoffIds = new Set<string>();
   let liveHandoffs = 0;
@@ -67,7 +71,8 @@ export function countLiveSessionItems(state: Pick<HelmState, "threads" | "runs" 
   for (const threadId of liveByThread.keys()) {
     if (!handoffIds.has(threadId)) otherLiveRuns++;
   }
-  const activeT3 = latestUniqueT3Watches(state.t3Watches).filter(isT3WatchActive).length;
+  const includeT3 = options?.includeT3 ?? useDeveloperMode.getState().developerMode;
+  const activeT3 = includeT3 ? latestUniqueT3Watches(state.t3Watches).filter(isT3WatchActive).length : 0;
   return liveHandoffs + activeT3 + otherLiveRuns;
 }
 
@@ -111,6 +116,7 @@ function SectionHeading({ icon: Icon, title, count }: { icon: typeof Bot; title:
  * and active Helm runs across the workspace with 1-line `SessionNow` summaries and quick jumps.
  */
 export function LiveSessionRail({ threadId }: { threadId?: ThreadId }) {
+  const developerMode = useIsDeveloperMode();
   const { threads, runs, t3Watches, projects, streaming, messages, tasks, openThread } = useHelmStore(useShallow((state) => ({
     threads: state.threads,
     runs: state.runs,
@@ -141,15 +147,17 @@ export function LiveSessionRail({ threadId }: { threadId?: ThreadId }) {
     });
   const handoffIds = new Set(threads.filter((t) => t.handoff).map((t) => t.id));
 
-  // 2. T3 Code Threads: current thread's watches (active + recent) first, plus active workspace-wide T3 watches.
-  const t3List = latestUniqueT3Watches(t3Watches)
-    .filter((w) => (threadId && w.helmThreadId === threadId) || isT3WatchActive(w))
-    .sort((a, b) => {
-      const aHere = Number(Boolean(threadId && a.helmThreadId === threadId));
-      const bHere = Number(Boolean(threadId && b.helmThreadId === threadId));
-      if (aHere !== bHere) return bHere - aHere;
-      return compareT3Watches(a, b);
-    });
+  // 2. T3 Code Threads (Developer Mode only): current thread's watches (active + recent) first, plus active workspace-wide T3 watches.
+  const t3List = developerMode
+    ? latestUniqueT3Watches(t3Watches)
+        .filter((w) => (threadId && w.helmThreadId === threadId) || isT3WatchActive(w))
+        .sort((a, b) => {
+          const aHere = Number(Boolean(threadId && a.helmThreadId === threadId));
+          const bHere = Number(Boolean(threadId && b.helmThreadId === threadId));
+          if (aHere !== bHere) return bHere - aHere;
+          return compareT3Watches(a, b);
+        })
+    : [];
 
   // 3. Active Helm Runs: other live runs across non-handoff threads (current thread first).
   const activeRuns = [...liveByThread.values()]
@@ -183,7 +191,11 @@ export function LiveSessionRail({ threadId }: { threadId?: ThreadId }) {
           <Sparkles size={15} strokeWidth={1.6} />
         </span>
         <p className="text-xs font-medium text-fg-2">No active subagents or background runs</p>
-        <p className="max-w-[220px] text-2xs text-fg-3">Delegated handoffs, T3 Code threads, and live runs appear here.</p>
+        <p className="max-w-[220px] text-2xs text-fg-3">
+          {developerMode
+            ? "Delegated handoffs, T3 Code threads, and live runs appear here."
+            : "Delegated handoffs and live runs appear here."}
+        </p>
       </div>
     ) : <>
       {handoffs.length > 0 && (

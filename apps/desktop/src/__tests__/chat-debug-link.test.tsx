@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { HubConfigSchema, newId, nowIso, type AgentId, type AgentRole, type HubStatus, type Task, type TaskId, type Thread, type ThreadId, helmAgentTemplate } from "@helm/protocol";
 import { TaskDetailDrawer } from "../components/TaskDetailDrawer";
@@ -6,6 +6,7 @@ import { DeepLinkQueue, deepLinkFromArgv, normalizeDeepLink, registerHelmProtoco
 import { CopyDebugLinkButton } from "../components/CopyDebugLinkButton";
 import { copyChatDebugLink, hubUsable } from "../lib/chat-debug-link";
 import { installDeepLinkBridge, routeDeepLink } from "../lib/deep-links";
+import { useDeveloperMode } from "../lib/dev-mode";
 import type { CallSystemFn } from "../lib/helm-client";
 import { useHelmStore } from "../store/useHelmStore";
 import { storeHarness } from "./helpers/store";
@@ -13,6 +14,7 @@ import { storeHarness } from "./helpers/store";
 const HELM_ROLE = helmAgentTemplate();
 
 const { renderState } = storeHarness();
+afterEach(() => useDeveloperMode.getState().resetForTests());
 
 const THREAD = "thr_01JABCDEFGHJKMNPQRSTVWXYZ0" as ThreadId;
 const target = { kind: "thread", threadId: THREAD } as const;
@@ -110,7 +112,10 @@ describe("copyChatDebugLink", () => {
 });
 
 describe("CopyDebugLinkButton", () => {
-  test("renders a compact icon button with an options chevron; nothing without a target", () => {
+  test("returns nothing when Developer Mode is off; renders a compact icon button with an options chevron when on", () => {
+    expect(renderToStaticMarkup(<CopyDebugLinkButton target={target} />)).toBe("");
+
+    useDeveloperMode.getState().setDeveloperMode(true);
     const html = renderToStaticMarkup(<CopyDebugLinkButton target={target} />);
     expect(html).toContain('aria-label="Copy debug link"');
     expect(html).toContain('title="Copy debug link"');
@@ -120,6 +125,7 @@ describe("CopyDebugLinkButton", () => {
   });
 
   test("menu offers Hub link, local link and Markdown report; Hub is disabled and explained without a Hub", () => {
+    useDeveloperMode.getState().setDeveloperMode(true);
     const off = renderToStaticMarkup(<CopyDebugLinkButton target={target} defaultOpen hubStatus={hub({ configured: false })} />);
     expect(off).toContain('role="menu"');
     for (const label of ["Copy Hub debug link", "Copy local helm:// link", "Copy debug report (Markdown)"]) expect(off).toContain(label);
@@ -144,6 +150,13 @@ describe("chat headers carry the debug link", () => {
       threadId: taskThread.id, createdAt: nowIso(), updatedAt: nowIso(),
     } as unknown as Task;
     renderState({ mode: "live", roles: [role], threads: [taskThread], tasks: [task], messages: {}, messageCursors: {}, breadcrumbs: {} });
+    const offHtml = renderToStaticMarkup(<TaskDetailDrawer id={taskId} initial={task} onClose={() => {}} onNavigate={() => {}} canPrev={false} canNext={false} />);
+    expect(offHtml).not.toContain("data-copy-debug-link");
+    // Only one divider (between prev/next and close), no orphaned debug-link divider.
+    const offHeader = offHtml.match(/<header[^]*?<\/header>/)?.[0] ?? "";
+    expect(offHeader.match(/w-px bg-line/g)?.length).toBe(1);
+
+    useDeveloperMode.getState().setDeveloperMode(true);
     const html = renderToStaticMarkup(<TaskDetailDrawer id={taskId} initial={task} onClose={() => {}} onNavigate={() => {}} canPrev={false} canNext={false} />);
     expect(html).toContain(`data-copy-debug-link="helm://chat/thread/${taskThread.id}"`);
   });

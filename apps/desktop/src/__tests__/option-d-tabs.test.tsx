@@ -19,6 +19,7 @@ import {
   SIDEBAR_BROWSER_TAB_LIMIT,
 } from "../lib/open-chat-tabs";
 import { SIDEBAR_CHAT_LIMIT } from "../lib/chat-list";
+import { useDeveloperMode } from "../lib/dev-mode";
 import { useHelmStore, type HelmState } from "../store/useHelmStore";
 import { AgentsView } from "../views/AgentsView";
 import { BrowserView } from "../views/BrowserView";
@@ -294,6 +295,7 @@ describe("ChatTabBar, AllChatsPopover & Dedicated Resizable Session Drawer", () 
       localStorage.removeItem("helm.pane.app-sidebar");
     } catch { /* ignore */ }
     useHelmStore.setState(initial, true);
+    useDeveloperMode.getState().resetForTests();
   });
   afterAll(() => dom.restore());
 
@@ -446,6 +448,7 @@ describe("ChatTabBar, AllChatsPopover & Dedicated Resizable Session Drawer", () 
   });
 
   test("Dedicated resizable right Session drawer toggles cleanly and resizes via keyboard", async () => {
+    useDeveloperMode.getState().setDeveloperMode(true);
     const main = makeThread("Main", { kind: "role_main" });
     const side = makeThread("Deploy release");
     useHelmStore.setState({

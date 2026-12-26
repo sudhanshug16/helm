@@ -7,6 +7,7 @@ import { pulseCitationHighlight } from "../lib/citation-highlight";
 import { addQuoteDraft, moveQuoteDrafts, type MessageCitation } from "../lib/composer-quotes";
 import { chatPaneForTyping, clickFocusesComposer } from "../lib/chat-focus";
 import { formatMessageWithTabContext, sortTabs, tabContextLabel, urlHost } from "../lib/browser";
+import { useIsDeveloperMode } from "../lib/dev-mode";
 import { clearSendId, moveDraft, sendIdFor } from "../lib/drafts";
 import { useHelmStore } from "../store/useHelmStore";
 import { ActiveRunBar, selectActiveT3Watches, selectLiveRun } from "./ActiveRunBar";
@@ -140,13 +141,14 @@ export function ChatPane({
   /** Center `emptyState` and the real Composer (with a subtle breathing halo) together in the canvas when `!threadId`. */
   centeredWelcome?: boolean;
 }) {
+  const developerMode = useIsDeveloperMode();
   const { hasTabs } = useHelmStore(useShallow((state) => ({ hasTabs: state.browserTabs.length > 0 })));
   const hasDockedBanner = useHelmStore((state) => Boolean(
     threadId && !readOnlyBar && (
       state.threads.some((t) => t.parentThreadId === threadId && t.handoff)
       || Boolean(selectLiveRun(threadId)(state))
       || selectThreadSecretRequests(threadId, taskId)(state).length > 0
-      || selectActiveT3Watches(threadId)(state).length > 0
+      || (developerMode && selectActiveT3Watches(threadId)(state).length > 0)
     ),
   ));
   const [choice, setChoice] = useState<TabContextChoice>(undefined);

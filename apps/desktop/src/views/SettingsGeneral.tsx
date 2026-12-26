@@ -4,6 +4,7 @@ import { useShallow } from "zustand/react/shallow";
 import { DiagnosticsSection } from "../components/DiagnosticsSection";
 import { Dot, Pill, Segmented, Toggle } from "../components/ui";
 import type { DesktopTelemetryStatus } from "../lib/desktop-bridge";
+import { useDeveloperMode, useIsDeveloperMode } from "../lib/dev-mode";
 import { useInputPrefs } from "../lib/input-prefs";
 import { activePodName, hostOf, latencyText, mergePodsIntoConfig, parsePodTarget, podChoices, removePodFromConfig, type PodChoice } from "../lib/pod-config";
 import { getTelemetryStatus, setTelemetryEnabled } from "../lib/sentry";
@@ -177,13 +178,33 @@ function PodConnectionSettings() {
   </SettingsGroup>;
 }
 
-/** Settings → General: appearance, typing, pod connection, diagnostics, privacy. */
+function DeveloperSettings() {
+  const { developerMode, setDeveloperMode } = useDeveloperMode(useShallow((state) => ({
+    developerMode: state.developerMode,
+    setDeveloperMode: state.setDeveloperMode,
+  })));
+  return <SettingsGroup title="Developer" description="Advanced tools for coding workflows and troubleshooting.">
+    <div className="card px-4 py-3.5">
+      <Toggle
+        checked={developerMode}
+        onChange={setDeveloperMode}
+        name="developer-mode"
+        label="Enable Developer Mode"
+        description="Reveals T3 Code integration, GitHub PR & CI gates on tasks, chat debug links, diagnostics, MCP/CLI/harness settings, and unpacked browser extensions."
+      />
+    </div>
+  </SettingsGroup>;
+}
+
+/** Settings → General: appearance, typing, pod connection, developer mode, diagnostics, privacy. */
 export function GeneralSettings() {
+  const developerMode = useIsDeveloperMode();
   return <div className="flex flex-col gap-8">
     <AppearanceSettings />
     <TypingSettings />
     <PodConnectionSettings />
-    <DiagnosticsSection />
+    <DeveloperSettings />
+    {developerMode && <DiagnosticsSection />}
     <CrashReportingSettings />
   </div>;
 }

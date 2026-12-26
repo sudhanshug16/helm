@@ -13,6 +13,7 @@ import {
 } from "../components/ThreadMessages";
 import { minimapExcerpt, minimapPreview } from "../components/TimelineMinimap";
 import type { ComposerQuote } from "../lib/composer-quotes";
+import { useDeveloperMode } from "../lib/dev-mode";
 import { isMac } from "../lib/presentation";
 import { useHelmStore } from "../store/useHelmStore";
 import { click, installDom, type TestDom } from "./helpers/dom";
@@ -23,6 +24,7 @@ beforeAll(async () => { dom = await installDom(); });
 afterEach(async () => {
   await dom.cleanup();
   window.getSelection()?.removeAllRanges();
+  useDeveloperMode.getState().resetForTests();
 });
 afterAll(() => dom.restore());
 
@@ -259,6 +261,7 @@ describe("ChatActivity routine-tool filter", () => {
   });
 
   test("hideRoutineTools hides succeeded tool groups and routine T3/handoff rows while preserving errors, active tools, and messages", () => {
+    useDeveloperMode.getState().setDeveloperMode(true);
     const failedRun = {
       id: "run_fail", threadId, status: "failed", error: "Upstream timeout",
       startedAt: "2026-12-25T10:05:00.000Z", finishedAt: "2026-12-25T10:05:10.000Z",
@@ -399,6 +402,7 @@ describe("Right-edge TimelineMinimap", () => {
 
 describe("Docked ComposerBannerStack (ActiveRunBar + BackgroundWork)", () => {
   test("ActiveRunBar with docked renders flush pinned secrets, tinted live run strip, and stacked T3 strip", () => {
+    useDeveloperMode.getState().setDeveloperMode(true);
     const run = {
       id: "run_dock", threadId, status: "running", summary: "Running test suite",
       startedAt: new Date(Date.now() - 12_000).toISOString(),

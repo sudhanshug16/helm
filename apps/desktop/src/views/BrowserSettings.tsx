@@ -3,6 +3,7 @@ import { useShallow } from "zustand/react/shallow";
 import { ExtensionCard } from "../components/BrowserChrome";
 import { Panel, Toggle, useAction } from "../components/ui";
 import { SEARCH_ENGINES, SLEEP_AFTER_OPTIONS, type SearchEngineId } from "../lib/browser-features";
+import { useIsDeveloperMode } from "../lib/dev-mode";
 import { useDraft } from "../lib/drafts";
 import { modKey } from "../lib/presentation";
 import { useHelmStore } from "../store/useHelmStore";
@@ -21,13 +22,14 @@ export function BrowserSettings() {
     notify: state.notify,
   })));
   const [customUrl, setCustomUrl, clearCustomUrl] = useDraft("settings.browser.searchUrl", prefs.customSearchUrl ?? "");
+  const developerMode = useIsDeveloperMode();
   const action = useAction();
 
   return <div className="flex flex-col gap-5">
     <Panel
       title="Ad Blocker & Chrome Extensions"
       icon={Puzzle}
-      actions={native?.loadUnpackedExtension && <button type="button" className="btn btn-primary h-7 px-2.5 text-xs"
+      actions={developerMode && native?.loadUnpackedExtension && <button type="button" className="btn btn-primary h-7 px-2.5 text-xs"
         disabled={action.busy}
         onClick={() => void action.run(async () => {
           const res = await native.loadUnpackedExtension?.();
@@ -37,13 +39,17 @@ export function BrowserSettings() {
       </button>}
     >
       <p className="mb-3 text-xs text-fg-3">
-        uBlock Origin (gorhill/uBlock) is pre-installed and active out of the box. You can also load unpacked Chrome extensions (toolbar popups, content scripts, blocking rules, and context menus are supported).
+        {developerMode
+          ? "uBlock Origin (gorhill/uBlock) is pre-installed and active out of the box. You can also load unpacked Chrome extensions (toolbar popups, content scripts, blocking rules, and context menus are supported)."
+          : "uBlock Origin (gorhill/uBlock) is pre-installed and active out of the box."}
       </p>
       {!native ? (
         <p className="text-xs text-fg-3">Extensions run inside Helm Desktop’s built-in Chromium browser.</p>
       ) : extensions.length === 0 ? (
         <div className="flex items-center gap-2 rounded-lg border border-line bg-surface px-3 py-3 text-xs text-fg-3">
-          <Puzzle size={14} /> No extensions loaded yet. Click <strong>Load unpacked extension…</strong> to add one.
+          <Puzzle size={14} /> {developerMode
+            ? <>No extensions loaded yet. Click <strong>Load unpacked extension…</strong> to add one.</>
+            : "No extensions loaded yet."}
         </div>
       ) : (
         <div className="flex flex-col gap-2.5">

@@ -8,6 +8,7 @@ import { IssueReportModal } from "../components/IssueReportModal";
 import { DiagnosticsSection, diagnosticsIssueContext } from "../components/DiagnosticsSection";
 import type { DesktopDiagnosticsBundle, HelmDesktopBridge } from "../lib/desktop-bridge";
 import { buildDiagnosticsReport, collectDiagnosticsBundle, formatDiagnosticsBundle, type DiagnosticsBundleParts } from "../lib/diagnostics-bundle";
+import { useDeveloperMode } from "../lib/dev-mode";
 import type { CallSystemFn } from "../lib/helm-client";
 import { attachmentCandidates, buildIssueInput } from "../lib/automations";
 import { installRendererDiagnostics, noteDiagnostic, rendererDiagnosticEntries, resetRendererDiagnostics } from "../lib/renderer-diagnostics";
@@ -24,6 +25,7 @@ afterEach(() => {
   useHelmStore.setState(initial, true);
   resetRendererDiagnostics();
   resetDiagnosticsForTests();
+  useDeveloperMode.getState().resetForTests();
   for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 const noop = () => {};
@@ -233,6 +235,8 @@ describe("Settings → Diagnostics card", () => {
     expect(web).toContain("Copy diagnostics");
     expect(web).not.toContain("Open logs folder");
 
+    expect(renderToStaticMarkup(<GeneralSettings />)).not.toContain('aria-label="Diagnostics"');
+    useDeveloperMode.getState().setDeveloperMode(true);
     expect(renderToStaticMarkup(<GeneralSettings />)).toContain('aria-label="Diagnostics"');
   });
 });

@@ -5,6 +5,7 @@ import { handleBrowserShortcut } from "../components/AppShell";
 import { ChatPane } from "../components/ChatPane";
 import { T3ThreadList } from "../components/T3Status";
 import { chatPaneForTyping } from "../lib/chat-focus";
+import { useDeveloperMode } from "../lib/dev-mode";
 import { clearAllDrafts } from "../lib/drafts";
 import { useHelmStore, type HelmState } from "../store/useHelmStore";
 import { button, click, field, installDom, type, type TestDom } from "./helpers/dom";
@@ -15,6 +16,7 @@ beforeAll(async () => { dom = await installDom(); });
 afterEach(async () => {
   await dom.cleanup();
   clearAllDrafts();
+  useDeveloperMode.getState().resetForTests();
   useHelmStore.getState().bindNativeBrowser(undefined);
   useHelmStore.setState(initial, true);
 });
@@ -261,6 +263,7 @@ describe("compact T3 thread list", () => {
   const names = (root: Element) => [...root.querySelectorAll("[data-task-t3-thread]")].map((item) => item.querySelector(".truncate")!.textContent);
 
   test("shows every active thread and two settled ones until expanded", async () => {
+    useDeveloperMode.getState().setDeveloperMode(true);
     const { container } = await dom.mount(<T3ThreadList compact watches={watches} />);
     expect(names(container)).toEqual(["run-a", "run-b", "run-c", "asks", "d1", "d2"]);
     await click(button(container, "Show 2 more"));
@@ -270,6 +273,7 @@ describe("compact T3 thread list", () => {
   });
 
   test("no toggle when nothing is hidden, nor in the full list", async () => {
+    useDeveloperMode.getState().setDeveloperMode(true);
     const few = await dom.mount(<T3ThreadList compact watches={watches.slice(0, 6)} />);
     expect(few.container.querySelector("[data-t3-threads-toggle]")).toBeNull();
     const full = await dom.mount(<T3ThreadList watches={watches} />);

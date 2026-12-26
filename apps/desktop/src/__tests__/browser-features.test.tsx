@@ -21,6 +21,7 @@ import {
   type BrowserExtensionInfo,
 } from "../lib/browser-features";
 import type { DesktopBrowserApi } from "../lib/desktop-bridge";
+import { useDeveloperMode } from "../lib/dev-mode";
 import { useHelmStore } from "../store/useHelmStore";
 import { BrowserSettings } from "../views/BrowserSettings";
 import { BrowserView } from "../views/BrowserView";
@@ -70,6 +71,7 @@ function renderState(patch: Partial<ReturnType<typeof useHelmStore.getState>>) {
 }
 
 afterEach(() => {
+  useDeveloperMode.getState().resetForTests();
   useHelmStore.setState(initialStoreSnapshot);
   Object.assign(useHelmStore.getInitialState(), initialStoreSnapshot);
 });
@@ -333,14 +335,18 @@ describe("Basic browser features, storage & uBlock Origin extension support", ()
       browserDownloads: [],
     });
 
+    const settingsOffHtml = renderToStaticMarkup(<BrowserSettings />);
+    expect(settingsOffHtml).toContain("uBlock Origin");
+    expect(settingsOffHtml).toContain("Pre-installed");
+    expect(settingsOffHtml).toContain("Dashboard &amp; Filter Lists");
+    expect(settingsOffHtml).toContain("Logger");
+    expect(settingsOffHtml).not.toContain("Load unpacked extension");
+    expect(settingsOffHtml).toContain("Default search engine");
+    expect(settingsOffHtml).toContain("Restore open browser tabs on startup");
+
+    useDeveloperMode.getState().setDeveloperMode(true);
     const settingsHtml = renderToStaticMarkup(<BrowserSettings />);
-    expect(settingsHtml).toContain("uBlock Origin");
-    expect(settingsHtml).toContain("Pre-installed");
-    expect(settingsHtml).toContain("Dashboard &amp; Filter Lists");
-    expect(settingsHtml).toContain("Logger");
     expect(settingsHtml).toContain("Load unpacked extension");
-    expect(settingsHtml).toContain("Default search engine");
-    expect(settingsHtml).toContain("Restore open browser tabs on startup");
 
     const layoutHtml = renderToStaticMarkup(<SettingsLayout tab="browser" onSelect={() => {}} />);
     expect(layoutHtml).toContain("Browser");
