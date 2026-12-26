@@ -254,6 +254,19 @@ export const DaemonMethods = {
   "integrations.t3_code.watches.list": system(DaemonSystemMethods["integrations.t3_code.watches.list"], async (p, d) => ({
     items: d.t3McpWatcher.listProtocol(p),
   })),
+  "integrations.github.get": system(DaemonSystemMethods["integrations.github.get"], async (p, d) => ({
+    config: d.githubPrWatcher.getConfig(),
+    status: await d.githubPrWatcher.status(p.refresh),
+  })),
+  "integrations.github.set": system(DaemonSystemMethods["integrations.github.set"], (p, d) =>
+    d.githubPrWatcher.setConfig(p.config, p.pat),
+  ),
+  "integrations.github.test": system(DaemonSystemMethods["integrations.github.test"], (p, d) =>
+    d.githubPrWatcher.testConnection(p),
+  ),
+  "integrations.github.poll": system(DaemonSystemMethods["integrations.github.poll"], (p, d) =>
+    d.githubPrWatcher.pollNow(p.linkId),
+  ),
   "dictation.get": system(DaemonSystemMethods["dictation.get"], (_p, d) => ({
     config: d.dictation.getConfig(),
     status: d.dictation.getStatus(),
@@ -299,6 +312,13 @@ export const DaemonMethods = {
   "hub.template.apply": system(DaemonSystemMethods["hub.template.apply"], async (p, d) => ({ result: await d.hubTemplateApply(p) })),
   "hub.template.export": system(DaemonSystemMethods["hub.template.export"], (p, d) => d.hubTemplateExport(p)),
   "hub.template.publish": system(DaemonSystemMethods["hub.template.publish"], async (p, d) => ({ template: await d.hubTemplatePublish(p.template) })),
+  "hub.webhooks.list": system(DaemonSystemMethods["hub.webhooks.list"], (_p, d) => d.hubClient.listWebhookSources()),
+  "hub.webhooks.create": system(DaemonSystemMethods["hub.webhooks.create"], (p, d) => d.hubClient.createWebhookSource(p)),
+  "hub.webhooks.update": system(DaemonSystemMethods["hub.webhooks.update"], (p, d) => {
+    const { id, ...patch } = p;
+    return d.hubClient.updateWebhookSource(id, patch);
+  }),
+  "hub.webhooks.delete": system(DaemonSystemMethods["hub.webhooks.delete"], (p, d) => d.hubClient.deleteWebhookSource(p.id)),
   "issues.list": system(DaemonSystemMethods["issues.list"], (p, d) => ({ items: d.core.issues.list(p) })),
   "issues.create": system(DaemonSystemMethods["issues.create"], async (p, d) => ({ issue: await d.hubClient.createIssue(p) })),
   "issues.updateStatus": system(DaemonSystemMethods["issues.updateStatus"], (p, d) => ({ issue: d.core.issues.updateStatus(p.id, p.status) })),

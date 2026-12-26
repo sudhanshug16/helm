@@ -26,6 +26,21 @@ export interface SlackConnectorOptions {
   clock?: () => Date;
 }
 
+export interface ParsedSlackMessage {
+  team?: string;
+  eventId?: string;
+  type: "message" | "app_mention";
+  channel: string;
+  channelType?: string;
+  ts: string;
+  threadTs: string;
+  user: string;
+  actorName: string;
+  isOwner: boolean;
+  text: string;
+  dedupeKey: string;
+}
+
 export interface SlackHttpResult {
   status: number;
   body?: unknown;
@@ -144,8 +159,12 @@ export class SlackConnector {
     return { status: 200, body: { ok: true, ...(result ? { eventId: result.event.id, duplicate: result.duplicate, runId: result.runId } : { ignored: true }) } };
   }
 
-  /** Normalize one `event_callback` payload into the bus. Returns undefined when suppressed. */
-  handleEnvelope(payload: Raw): BusIngestResult | undefined {
+  /**
+   * Parse and filter one Slack `event_callback` payload (applying self-bot suppression,
+   * ignored subtypes, owner resolution, and `@helm` mention normalization).
+   * Shared by direct Slack webhooks, Socket Mode, and Hub-relayed Slack events.
+   */
+  parseEnvelope(payload: Raw): ParsedSlackMessage | undefined {
     const connector = this.connector;
     if (!connector?.enabled || payload.type !== "event_callback") return undefined;
     const event = (payload.event ?? {}) as Raw;
@@ -159,33 +178,61 @@ export class SlackConnector {
     const user = String(event.user ?? "");
     if (!user) return undefined;
     const channel = String(event.channel ?? "");
+    const ts = event.ts ? String(event.ts) : "";
+    const threadTs = String(event.thread_ts ?? event.ts ?? "");
     // message + app_mention fire for the same post: dedupe on channel:ts, not event_id.
-    const dedupeKey = event.ts ? `${channel}:${String(event.ts)}` : String(payload.event_id ?? crypto.randomUUID());
+    const dedupeKey = ts ? `${channel}:${ts}` : String(payload.event_id ?? crypto.randomUUID());
     const owner = configString(connector, "ownerUserId") ?? this.opts.ownerUserId;
     const isOwner = !!owner && user === owner;
     const clean = botUser ? text.replaceAll(`<@${botUser}>`, "@helm").trim() : text.trim();
+    const actorName = String(
+      (event.user_profile as Raw | undefined)?.display_name ??
+        (event.user_profile as Raw | undefined)?.real_name ??
+        user,
+    );
+    return {
+      team: typeof payload.team_id === "string" ? payload.team_id : undefined,
+      eventId: typeof payload.event_id === "string" ? payload.event_id : undefined,
+      type: event.type,
+      channel,
+      channelType: typeof event.channel_type === "string" ? event.channel_type : undefined,
+      ts,
+      threadTs,
+      user,
+      actorName,
+      isOwner,
+      text: clean,
+      dedupeKey,
+    };
+  }
+
+  /** Normalize one `event_callback` payload into the bus. Returns undefined when suppressed. */
+  handleEnvelope(payload: Raw): BusIngestResult | undefined {
+    const connector = this.connector;
+    const parsed = this.parseEnvelope(payload);
+    if (!connector || !parsed) return undefined;
     return this.opts.bus.ingest(
       {
         source: "slack",
         connectorId: connector.id,
-        dedupeKey,
-        actorId: user,
-        actorName: String((event.user_profile as Raw | undefined)?.display_name ?? (event.user_profile as Raw | undefined)?.real_name ?? user),
-        isOwner,
-        channelOrRepo: channel,
-        summary: clean.slice(0, 500),
+        dedupeKey: parsed.dedupeKey,
+        actorId: parsed.user,
+        actorName: parsed.actorName,
+        isOwner: parsed.isOwner,
+        channelOrRepo: parsed.channel,
+        summary: parsed.text.slice(0, 500),
         payload: {
-          team: payload.team_id,
-          eventId: payload.event_id,
-          type: event.type,
-          channel,
-          channelType: event.channel_type,
-          ts: event.ts,
-          threadTs: event.thread_ts ?? event.ts,
-          text: clean,
+          team: parsed.team,
+          eventId: parsed.eventId,
+          type: parsed.type,
+          channel: parsed.channel,
+          channelType: parsed.channelType,
+          ts: parsed.ts || undefined,
+          threadTs: parsed.threadTs || undefined,
+          text: parsed.text,
         },
       },
-      { body: `${clean}\n\n(Slack ${channel}, thread_ts ${String(event.thread_ts ?? event.ts ?? "")}; reply with slack_post_message)` },
+      { body: `${parsed.text}\n\n(Slack ${parsed.channel}, thread_ts ${parsed.threadTs}; reply with slack_post_message)` },
     );
   }
 

@@ -25,3 +25,6 @@ export * from "./tools/mcp-client";
 export * from "./tools/cli-runner";
 export * from "./mcp/server";
 export * from "./rpc/daemon-rpc";
+export * from "./hub/client";
+export * from "./hub/event-router";
+export * from "./integrations/github-pr-watcher";

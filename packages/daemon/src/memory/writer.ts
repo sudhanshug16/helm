@@ -465,7 +465,7 @@ export class MemoryWriter {
       occurredAt: m.createdAt,
     }));
     const sourceFacts: MatterAssociationSpec[] = [{ entityType: "thread", entityId: thread.id }];
-    const projectId = thread.handoff?.projectId ?? (thread.taskId ? core.tasks.get(thread.taskId)?.projectId : undefined);
+    const projectId = thread.projectId ?? thread.handoff?.projectId ?? (thread.taskId ? core.tasks.get(thread.taskId)?.projectId : undefined);
     if (projectId) sourceFacts.push({ entityType: "project", entityId: projectId });
     if (thread.taskId) sourceFacts.push({ entityType: "task", entityId: thread.taskId });
     const outcome = await this.plan({ items, thread, sourceFacts }, `thread ${threadId}`);

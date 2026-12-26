@@ -150,6 +150,34 @@ describe("AgentRuntime.systemPrompt split", () => {
       core.close();
     }
   });
+
+  test("updateProject bumps memoryRev on name/description changes while keeping stable prompt unchanged", async () => {
+    const t = await startDaemon();
+    try {
+      const { core, runtime } = t.daemon;
+      const role = core.getRole(core.getDefaultRoleId()!)!;
+      const project = core.createProject({ name: "Search", description: "Initial scope" });
+      const thread = core.ensureProjectThread(project.id);
+
+      const rev0 = core.memory.memoryRev;
+      const prompt0 = runtime.systemPrompt(role, thread);
+      expect(prompt0.volatile).toContain("## Active Project: Search");
+      expect(prompt0.volatile).toContain("Initial scope");
+
+      core.updateProject({ id: project.id, description: "Expanded semantic search scope" });
+      expect(core.memory.memoryRev).toBeGreaterThan(rev0);
+      const rev1 = core.memory.memoryRev;
+      const prompt1 = runtime.systemPrompt(role, core.getThread(thread.id)!);
+      expect(prompt1.stable).toBe(prompt0.stable);
+      expect(prompt1.volatile).toContain("Expanded semantic search scope");
+
+      // Color-only edit does not bump memoryRev.
+      core.updateProject({ id: project.id, color: "#22c55e" });
+      expect(core.memory.memoryRev).toBe(rev1);
+    } finally {
+      await t.stop();
+    }
+  });
 });
 
 /* ----------------------------- harness sessions ----------------------------- */
