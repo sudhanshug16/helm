@@ -518,6 +518,8 @@ interface HelmStore extends Snapshot {
   setSidebarWorkFilter(filter: SidebarWorkFilter): void;
   reorderSidebarWork(fromKey: SidebarWorkItemKey, insertIndex: number): void;
   moveSidebarWorkToTop(key: SidebarWorkItemKey): void;
+  /** Place a newly opened/created tab or chat at the top of unpinned sidebar items if not already present. */
+  prependNewSidebarWork(key: SidebarWorkItemKey): void;
   /** User-assigned in-app navigation shortcuts (`app:<id>`, `section:<id>`, `project:<id>` → Electron accelerator). */
   navShortcuts: NavShortcutMap;
   setNavShortcut(target: NavShortcutTargetKey, accelerator: string | undefined): void;
@@ -1318,11 +1320,13 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
           const shouldAdd = !!id && !thread?.handoff && thread?.kind !== "system_internal" && !current.openChatTabs.includes(id);
           const openChatTabs = shouldAdd ? addOpenChatTab(current.openChatTabs, id) : current.openChatTabs;
           if (shouldAdd) writeOpenChatTabs(openChatTabs);
+          const sidebarWorkOrder = shouldAdd && id ? computePrependWorkOrder(current, `chat:${id}`) : current.sidebarWorkOrder;
           return {
             section: "agents", threadId: id,
             messageId: undefined,
             chatDraft: false,
             openChatTabs,
+            sidebarWorkOrder,
           };
         });
         return;
@@ -1366,6 +1370,32 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
    */
   let tabCloses = { ids: new Set<number>(), pending: 0 };
   const openTabs = (tabs: PodBrowserTab[]) => tabCloses.ids.size ? tabs.filter((tab) => !tabCloses.ids.has(tab.tabId)) : tabs;
+
+  /** Materialize current unified order and insert a newly opened/created key right after leading pinned tabs. */
+  const computePrependWorkOrder = (state: HelmState, key: SidebarWorkItemKey): SidebarWorkItemKey[] => {
+    const slots = resolvePlaceSlots(state.pinnedPlaces, state.webApps, state.projects, state.sidebarOrder);
+    const pinnedProjectIds = new Set(slots.filter((k): k is `project:${string}` => !!k && k.startsWith("project:")).map((k) => k.slice(8)));
+    const currentKeys: SidebarWorkItemKey[] = resolveSidebarWorkItems({
+      browserTabs: state.browserTabs,
+      webApps: state.webApps,
+      threads: state.threads,
+      openChatTabs: state.openChatTabs,
+      threadId: state.threadId,
+      chatDraft: state.chatDraft,
+      runs: state.runs,
+      secretRequests: state.secretRequests,
+      attachedChats: state.attachedChats,
+      sidebarWorkOrder: state.sidebarWorkOrder,
+      pinnedProjectIds,
+    }).items.map(sidebarWorkItemKey).filter((k) => k !== "draft");
+    if (currentKeys.includes(key)) return state.sidebarWorkOrder;
+    const pinnedKeys = new Set<SidebarWorkItemKey>(
+      state.browserTabs.filter((t) => !t.appId && t.pinned).map((t): SidebarWorkItemKey => `tab:${t.tabId}`),
+    );
+    const next = insertWorkKeyNearTop(currentKeys, key, pinnedKeys);
+    writeSidebarWorkOrder(next);
+    return next;
+  };
 
   return {
     ...emptySnapshot(),
@@ -1427,6 +1457,10 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       writeSidebarWorkOrder(nextOrder);
       set({ sidebarWorkOrder: nextOrder });
     },
+    prependNewSidebarWork: (key) => set((state) => {
+      const sidebarWorkOrder = computePrependWorkOrder(state, key);
+      return sidebarWorkOrder === state.sidebarWorkOrder ? {} : { sidebarWorkOrder };
+    }),
     navShortcuts: readNavShortcuts(),
     setNavShortcut: (target, accelerator) => set((state) => {
       const isMac = desktopPlatform() === "mac" || (desktopPlatform() === "web" && typeof navigator !== "undefined" && /mac/i.test(navigator.platform));
@@ -1935,18 +1969,23 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       const state = get();
       const chats = state.threads.filter((thread) => !thread.handoff);
       const thread = waitingThreadFor(state, chats) ?? chats.find((item) => item.kind === "role_main");
+      const wasOpen = Boolean(thread && state.openChatTabs.includes(thread.id));
       const openChatTabs = thread && !thread.handoff && thread.kind !== "system_internal"
         ? (state.openChatTabs.length === 0 && !state.chatDraft
           ? resolveOpenChatTabs([], state.threads, thread.id, false)
           : addOpenChatTab(state.openChatTabs, thread.id))
         : state.openChatTabs;
       if (openChatTabs !== state.openChatTabs) writeOpenChatTabs(openChatTabs);
+      const sidebarWorkOrder = thread && !wasOpen && !thread.handoff && thread.kind !== "system_internal"
+        ? computePrependWorkOrder(state, `chat:${thread.id}`)
+        : state.sidebarWorkOrder;
       set({
         section: "agents",
         threadId: thread?.id,
         messageId: undefined,
         chatDraft: false,
         openChatTabs,
+        sidebarWorkOrder,
         sidebarFocused: false,
         sidebarPeekOpen: false,
         ...settleNavScope("item"),
@@ -2081,14 +2120,9 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
         ? await native.openTab({ ...input, ...(appUrl && { url: appUrl }), ...(app && !homeUrl && { homeUrl: app.url }) })
         : await get().callSystem("browser.tabs.open", rpcInput);
       set((state) => {
-        let sidebarWorkOrder = state.sidebarWorkOrder;
-        if (!input.appId && state.sidebarWorkOrder.length > 0) {
-          const pinnedKeys = new Set<SidebarWorkItemKey>(
-            state.browserTabs.filter((t) => !t.appId && t.pinned).map((t): SidebarWorkItemKey => `tab:${t.tabId}`),
-          );
-          sidebarWorkOrder = insertWorkKeyNearTop(state.sidebarWorkOrder, `tab:${tab.tabId}`, pinnedKeys);
-          if (sidebarWorkOrder !== state.sidebarWorkOrder) writeSidebarWorkOrder(sidebarWorkOrder);
-        }
+        const sidebarWorkOrder = !input.appId
+          ? computePrependWorkOrder(state, `tab:${tab.tabId}`)
+          : state.sidebarWorkOrder;
         return {
           browserTabs: openTabs(tabs),
           sidebarWorkOrder,
@@ -2143,9 +2177,13 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
           writeAttachedChats(afterClose.next);
           set((state) => {
             let openChatTabs = state.openChatTabs;
-            for (const id of afterClose.promotedThreadIds) openChatTabs = addOpenChatTab(openChatTabs, id);
+            let sidebarWorkOrder = state.sidebarWorkOrder;
+            for (const id of afterClose.promotedThreadIds) {
+              openChatTabs = addOpenChatTab(openChatTabs, id);
+              sidebarWorkOrder = computePrependWorkOrder({ ...state, sidebarWorkOrder }, `chat:${id}`);
+            }
             if (openChatTabs !== state.openChatTabs) writeOpenChatTabs(openChatTabs);
-            return { attachedChats: afterClose.next, openChatTabs };
+            return { attachedChats: afterClose.next, openChatTabs, sidebarWorkOrder };
           });
           if (afterClose.promotedThreadIds.length > 0) {
             get().notify("Agent still running — moved chat to Chats");
@@ -2304,14 +2342,9 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
             : current.openChatTabs.includes(threadId) ? current.openChatTabs : addOpenChatTab(current.openChatTabs, threadId))
           : current.openChatTabs;
         if (openChatTabs !== current.openChatTabs) writeOpenChatTabs(openChatTabs);
-        let sidebarWorkOrder = current.sidebarWorkOrder;
-        if (usable && current.sidebarWorkOrder.length > 0 && !current.sidebarWorkOrder.includes(`chat:${threadId}`)) {
-          const pinnedKeys = new Set<SidebarWorkItemKey>(
-            current.browserTabs.filter((t) => !t.appId && t.pinned).map((t): SidebarWorkItemKey => `tab:${t.tabId}`),
-          );
-          sidebarWorkOrder = insertWorkKeyNearTop(current.sidebarWorkOrder, `chat:${threadId}`, pinnedKeys);
-          writeSidebarWorkOrder(sidebarWorkOrder);
-        }
+        const sidebarWorkOrder = usable && !current.openChatTabs.includes(threadId)
+          ? computePrependWorkOrder(current, `chat:${threadId}`)
+          : current.sidebarWorkOrder;
         return { section: "agents", threadId, messageId, chatDraft: false, openChatTabs, sidebarWorkOrder, sidebarFocused: false, sidebarPeekOpen: false, ...settleNavScope("item") };
       });
     },

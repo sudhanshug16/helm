@@ -302,7 +302,8 @@ export async function submitPointAsk(payload: DesktopPointAskSubmit): Promise<vo
           sourceTitle: store.viewDetail.title ?? target.windowTitle ?? "Studio App",
         });
       } else {
-        // Standalone chat (Board, Settings, Clips, Chat, or external OS app): ensure it shows in active Chats.
+        // Standalone chat (Board, Settings, Clips, Chat, or external OS app): put right at the top of the sidebar.
+        store.prependNewSidebarWork(`chat:${thread.id}`);
         useHelmStore.setState((current) => {
           const openChatTabs = addOpenChatTab(current.openChatTabs, thread.id);
           if (openChatTabs !== current.openChatTabs) writeOpenChatTabs(openChatTabs);

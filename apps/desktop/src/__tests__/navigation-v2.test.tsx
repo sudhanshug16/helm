@@ -308,8 +308,8 @@ describe("Unambiguous keyboard navigation", () => {
     expect(handleSectionNumberShortcut("3", useHelmStore.getState())).toBe(true);
     expect(useHelmStore.getState().section).toBe("board");
 
-    // Unified sidebar seeds standalone chats ahead of unpinned tabs so 10 tabs NEVER bury chats past ⌃9!
-    // Default order: Chat 1 (⌃1), Chat 2 (⌃2), Tab 1 (⌃3), Tab 2 (⌃4)...
+    // 1. Default seed puts chats newest-first ahead of unpinned tabs so 10 tabs NEVER bury chats past ⌃9!
+    // (c1 and c2 share updatedAt here, so c1, c2, t1, t2...)
     const ctrl = (key: string) => ({ key, metaKey: false, ctrlKey: true, altKey: false, shiftKey: false });
     expect(handleSidebarNumberShortcut(ctrl("1"), useHelmStore.getState(), true)).toBe(true);
     expect(useHelmStore.getState()).toMatchObject({ section: "agents", threadId: c1.id });
@@ -318,22 +318,33 @@ describe("Unambiguous keyboard navigation", () => {
     expect(handleSidebarNumberShortcut(ctrl("3"), useHelmStore.getState(), true)).toBe(true);
     expect(useHelmStore.getState()).toMatchObject({ section: "browser", activeBrowserTabId: t1.tabId });
 
-    // Drag Tab 2 right to position 0 (interleaving Tabs & Chats freely!) → ⌃1 is now Tab 2, ⌃2 is Chat 1!
+    // Starting a brand-new chat (even before the user has ever dragged anything!) lands at index 0 (⌃1), NOT the bottom!
+    const brandNew = makeThread("Fold support efficiency", { updatedAt: "2026-12-26T20:42:00.000Z" });
+    useHelmStore.setState((s) => ({ threads: [...s.threads, brandNew] }));
+    useHelmStore.getState().openThread(brandNew.id);
+    expect(useHelmStore.getState().sidebarWorkOrder[0]).toBe(`chat:${brandNew.id}`);
+    expect(handleSidebarNumberShortcut(ctrl("1"), useHelmStore.getState(), true)).toBe(true);
+    expect(useHelmStore.getState()).toMatchObject({ section: "agents", threadId: brandNew.id });
+    // Switching back to an existing chat never jumps it to the top.
+    useHelmStore.getState().openThread(c2.id);
+    expect(useHelmStore.getState().sidebarWorkOrder[0]).toBe(`chat:${brandNew.id}`);
+
+    // Drag Tab 2 right to position 0 (interleaving Tabs & Chats freely!) → ⌃1 is now Tab 2, ⌃2 is brandNew!
     useHelmStore.getState().reorderSidebarWork(`tab:${t2.tabId}`, 0);
     expect(handleSidebarNumberShortcut(ctrl("1"), useHelmStore.getState(), true)).toBe(true);
     expect(useHelmStore.getState()).toMatchObject({ section: "browser", activeBrowserTabId: t2.tabId });
     expect(handleSidebarNumberShortcut(ctrl("2"), useHelmStore.getState(), true)).toBe(true);
-    expect(useHelmStore.getState()).toMatchObject({ section: "agents", threadId: c1.id });
+    expect(useHelmStore.getState()).toMatchObject({ section: "agents", threadId: brandNew.id });
 
-    // ⌥⌘↓ steps straight down from Chat 1 → Chat 2 → Tab 1; ⌥⌘↑ steps straight back up!
+    // ⌥⌘↓ steps straight down from brandNew → c1 → c2 → t1; ⌥⌘↑ steps straight back up!
     const optCmdDown = { key: "ArrowDown", metaKey: true, ctrlKey: false, altKey: true, shiftKey: false };
     const optCmdUp = { key: "ArrowUp", metaKey: true, ctrlKey: false, altKey: true, shiftKey: false };
     expect(handleSidebarStepShortcut(optCmdDown, useHelmStore.getState(), true)).toBe(true);
-    expect(useHelmStore.getState()).toMatchObject({ section: "agents", threadId: c2.id });
+    expect(useHelmStore.getState()).toMatchObject({ section: "agents", threadId: c1.id });
     expect(handleSidebarStepShortcut(optCmdDown, useHelmStore.getState(), true)).toBe(true);
-    expect(useHelmStore.getState()).toMatchObject({ section: "browser", activeBrowserTabId: t1.tabId });
-    expect(handleSidebarStepShortcut(optCmdUp, useHelmStore.getState(), true)).toBe(true);
     expect(useHelmStore.getState()).toMatchObject({ section: "agents", threadId: c2.id });
+    expect(handleSidebarStepShortcut(optCmdUp, useHelmStore.getState(), true)).toBe(true);
+    expect(useHelmStore.getState()).toMatchObject({ section: "agents", threadId: c1.id });
 
     // Holding Control on macOS sets ctrlModHeld so sidebar renders ⌃1–⌃9 keycaps (or Alt+1–Alt+9 on non-Mac).
     expect(trackNavModifier({ type: "keydown", key: "Control", metaKey: false, ctrlKey: true }, useHelmStore.getState(), true)).toBe(true);

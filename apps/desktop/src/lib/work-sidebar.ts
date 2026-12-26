@@ -186,11 +186,12 @@ export function resolveSidebarWorkItems(
   for (const thread of chats) itemByKey.set(`chat:${thread.id}`, { kind: "chat", thread });
   if (hasDraft) itemByKey.set("draft", { kind: "draft" });
 
-  // Default seed order (when no custom order matches yet): pinned tabs → draft → chats → regular tabs.
+  // Default seed order (when no custom order matches yet): pinned tabs → draft → newest chats first → regular tabs.
+  const chatsNewestFirst = [...chats].sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
   const defaultOrder: SidebarWorkItemKey[] = [
     ...pinnedTabs.map((t): SidebarWorkItemKey => `tab:${t.tabId}`),
     ...(hasDraft ? (["draft"] as const) : []),
-    ...chats.map((c): SidebarWorkItemKey => `chat:${c.id}`),
+    ...chatsNewestFirst.map((c): SidebarWorkItemKey => `chat:${c.id}`),
     ...regularTabs.map((t): SidebarWorkItemKey => `tab:${t.tabId}`),
   ];
 
