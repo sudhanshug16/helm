@@ -207,4 +207,90 @@ describe("chats started for a task", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  test("shipping or archiving a task auto-archives its task_thread, and one-time upgrade backfill cleans historical shipped tasks without undoing manual revives", () => {
+    const dir = mkdtempSync(join(tmpdir(), "helm-shipped-task-archive-"));
+    const dbPath = join(dir, "core.db");
+    try {
+      const first = new HelmCore({ path: dbPath, seedDefaults: true });
+      const liveEvents: { type: string; thread?: { id: string; status: string } }[] = [];
+      first.subscribe((ev) => {
+        if (ev.type === "thread.updated") liveEvents.push({ type: ev.type, thread: { id: ev.thread.id, status: ev.thread.status } });
+      });
+      const t1 = first.createTask({ title: "Shipped feature", status: "working" }, { actor: "owner" });
+      const th1 = first.threads.ensureTaskThread(t1.id);
+      first.moveTaskStatus(t1.id, "ready", "owner");
+      const res = first.moveTaskStatus(t1.id, "shipped", "owner");
+      expect(res.archivedThreadIds).toContain(th1.id);
+      expect(first.getThread(th1.id)?.status).toBe("archived");
+      expect(liveEvents).toContainEqual({ type: "thread.updated", thread: { id: th1.id, status: "archived" } });
+
+      // Simulate a pre-upgrade pod where an already-shipped task still has an active task_thread.
+      const t2 = first.createTask({ title: "Legacy shipped task", status: "working" }, { actor: "owner" });
+      const th2 = first.threads.ensureTaskThread(t2.id);
+      first.moveTaskStatus(t2.id, "ready", "owner");
+      first.moveTaskStatus(t2.id, "shipped", "owner");
+      first.db.run("UPDATE threads SET status = 'active', archived_at = NULL WHERE id = ?", th2.id);
+      first.db.run("DELETE FROM local_meta WHERE key = 'archived_landed_task_threads_v1'");
+      first.close();
+
+      // Reopening runs the one-time backfill and archives legacy shipped task_threads.
+      const second = new HelmCore({ path: dbPath });
+      expect(second.getThread(th2.id)?.status).toBe("archived");
+      // Owner explicitly revives th2 from History.
+      second.unarchiveThread(th2.id);
+      expect(second.getThread(th2.id)?.status).toBe("active");
+      second.close();
+
+      // Subsequent restarts respect the owner's manual revive and never re-archive it.
+      const third = new HelmCore({ path: dbPath });
+      expect(third.getThread(th2.id)?.status).toBe("active");
+      third.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("linking a generic side chat as a task's primary chat retitles it to the task title, syncs on task rename, and repairs legacy primary chats on reopen", () => {
+    const dir = mkdtempSync(join(tmpdir(), "helm-primary-chat-title-"));
+    const dbPath = join(dir, "core.db");
+    try {
+      const first = new HelmCore({ path: dbPath, seedDefaults: true });
+      const helm = first.getRole("helm")!.id;
+      const chat = first.createThread({ roleId: helm, title: "Build the proposed project", kind: "side_chat" });
+      const task = first.createTask({ title: "ActiveAdmin pickup slot dropdown: highlight unavailable slots in red", status: "working" }, { actor: "owner" });
+
+      // Linking promotes `chat` to `task.threadId` and immediately syncs its title to `T-N: <task.title>`.
+      const linked = first.linkThreadToTask(chat.id, task.id);
+      expect(linked.task?.threadId).toBe(chat.id);
+      expect(linked.thread.title).toBe(`${task.key}: ActiveAdmin pickup slot dropdown: highlight unavailable slots in red`);
+
+      // Linking a secondary side chat to the same task does NOT clobber its custom title.
+      const secondary = first.createThread({ roleId: helm, title: "QA notes", kind: "side_chat" });
+      const secLinked = first.linkThreadToTask(secondary.id, task.id);
+      expect(secLinked.thread.title).toBe("QA notes");
+
+      // Renaming the task retitles its primary side_chat automatically (and leaves secondary side chats alone).
+      first.updateTask(task.id, { title: "ActiveAdmin pickup slot red highlight" });
+      expect(first.getThread(chat.id)?.title).toBe(`${task.key}: ActiveAdmin pickup slot red highlight`);
+      expect(first.getThread(secondary.id)?.title).toBe("QA notes");
+
+      // Simulate a pre-fix DB where the primary side_chat still has a generic title.
+      first.db.run("UPDATE threads SET title = ? WHERE id = ?", "Build the proposed project", chat.id);
+      first.close();
+
+      // Reopening repairs historical primary side_chat titles too, with zero extra oplog writes once synced.
+      const second = new HelmCore({ path: dbPath });
+      expect(second.getThread(chat.id)?.title).toBe(`${task.key}: ActiveAdmin pickup slot red highlight`);
+      const opsAfterRepair = second.oplog.count();
+      second.close();
+
+      const third = new HelmCore({ path: dbPath });
+      expect(third.getThread(chat.id)?.title).toBe(`${task.key}: ActiveAdmin pickup slot red highlight`);
+      expect(third.oplog.count()).toBe(opsAfterRepair);
+      third.close();
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

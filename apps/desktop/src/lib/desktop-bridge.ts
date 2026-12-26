@@ -7,6 +7,7 @@ import type {
   BrowserHistoryEntry,
   BrowserPrefs,
   BrowserTabMeta,
+  ClosedTabEntry,
 } from "./browser-features";
 import type { DesktopOverlayActionEvent, DesktopOverlayInput, TabMenuAction } from "./browser-overlays";
 import type { DesktopWebNotification, WebAppBadge } from "./web-app-routing";
@@ -246,6 +247,16 @@ export interface DesktopBrowserApi {
   sleepTab?(tabId: number): Promise<{ slept: boolean }>;
   /** Sleep all eligible background tabs immediately to reclaim RAM. */
   sleepIdleTabs?(): Promise<{ slept: number }>;
+  /** Auto-tidy idle regular browser tabs past the inactivity timeout (respecting min-tabs floor and pinned/audible/agent/visible protections). */
+  wrangleIdleTabs?(): Promise<{ wrangled: number; tabs: PodBrowserTab[] }>;
+  /** List recently closed and auto-tidied browser tabs persisted on disk. */
+  listClosedTabs?(input?: { query?: string; limit?: number }): Promise<ClosedTabEntry[]>;
+  /** Restore a specific closed/wrangled tab by ID and remove it from the closed-tabs list. */
+  restoreClosedTab?(id: string): Promise<{ tab?: PodBrowserTab; tabs: PodBrowserTab[]; closedTabs: ClosedTabEntry[] }>;
+  /** Dismiss one entry from the closed-tabs list. */
+  removeClosedTab?(id: string): Promise<ClosedTabEntry[]>;
+  /** Clear all closed/wrangled tab entries. */
+  clearClosedTabs?(): Promise<ClosedTabEntry[]>;
   printTab?(tabId: number): Promise<void>;
   getTabMeta?(): Promise<Record<number, BrowserTabMeta>>;
   listBookmarks?(): Promise<BrowserBookmark[]>;
@@ -270,6 +281,7 @@ export interface DesktopBrowserApi {
   onTabMetaChanged?(listener: (meta: Record<number, BrowserTabMeta>) => void): () => void;
   onBookmarksChanged?(listener: (bookmarks: BrowserBookmark[]) => void): () => void;
   onDownloadsChanged?(listener: (downloads: BrowserDownloadItem[]) => void): () => void;
+  onClosedTabsChanged?(listener: (closedTabs: ClosedTabEntry[]) => void): () => void;
   onPrefsChanged?(listener: (prefs: BrowserPrefs) => void): () => void;
   onExtensionsChanged?(listener: (extensions: BrowserExtensionInfo[]) => void): () => void;
   onTargetUrl?(listener: (payload: { tabId: number; url: string }) => void): () => void;
@@ -289,6 +301,8 @@ export interface DesktopBrowserApi {
 
   /** Emitted when a user clicks/focuses one of the visible native tabs (syncs active split-pane highlight in the shell). */
   onTabFocused?(listener: (payload: { tabId: number }) => void): () => void;
+  /** Emitted when the user picks "Open Link in Split Tab" from a webpage context menu. */
+  onOpenSplit?(listener: (payload: { sourceTabId: number; sourceAppId?: string; targetTabId: number }) => void): () => void;
   /** Pop up the native tab right-click menu at window coordinates. */
   showTabContextMenu?(input: { tabId: number; x: number; y: number }): void;
   /** An item chosen from the native tab right-click menu. */

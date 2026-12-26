@@ -15,6 +15,8 @@ import { extname, join } from "node:path";
 import type { BrowserAction, BrowserActionRequest, BrowserActionResult, PodBrowserTab, WebApp } from "@helm/protocol";
 import {
   buildSearchUrl,
+  DEFAULT_BROWSER_PREFS,
+  isTrackableUrl,
   searchEngineOf,
   type BrowserBookmark,
   type BrowserDownloadItem,
@@ -22,6 +24,7 @@ import {
   type BrowserHistoryEntry,
   type BrowserPrefs,
   type BrowserTabMeta,
+  type ClosedTabEntry,
 } from "../src/lib/browser-features";
 import type {
   DesktopBridgeStatus, DesktopShortcut, DesktopTabBounds, DesktopTabNavigateInput, DesktopTabOpenInput, DesktopTabUpdateInput,
@@ -684,7 +687,10 @@ export class BrowserManager {
     });
     const sweepMs = opts.sleepSweepIntervalMs ?? DEFAULT_SLEEP_SWEEP_MS;
     if (sweepMs > 0) {
-      this.sleepTimer = setInterval(() => { this.sleepIdleTabs(); }, sweepMs);
+      this.sleepTimer = setInterval(() => {
+        this.sleepIdleTabs();
+        this.wrangleIdleTabs();
+      }, sweepMs);
       this.sleepTimer.unref?.();
     }
   }
@@ -1299,6 +1305,43 @@ export class BrowserManager {
     return { slept };
   }
 
+  /** Whether a regular browser tab is eligible for automatic inactivity closing (Tab Wrangler). */
+  private canAutoWrangleTab(tab: Tab): boolean {
+    if (tab.info.appId) return false;
+    if (this.isTabVisible(tab)) return false;
+    if (tab.info.pinned || tab.meta.audible) return false;
+    if (tab.info.agentActive || tab.orphan) return false;
+    if (this.extensions?.isLoadedExtensionUrl?.(tab.info.url)) return false;
+    return true;
+  }
+
+  /**
+   * Auto-tidy idle regular browser tabs (Tab Wrangler): closes the oldest unpinned, silent,
+   * non-visible, non-agent tabs past `autoTidyAfterMinutes`, while preserving at least
+   * `autoTidyMinTabs` open regular tabs. Closed tabs persist in the History tab corral.
+   */
+  wrangleIdleTabs(opts: { forceAllEligible?: boolean } = {}): { wrangled: number; tabs: PodBrowserTab[] } {
+    if (this.disposed) return { wrangled: 0, tabs: this.list() };
+    const prefs = this.storage.getPrefs();
+    if (!opts.forceAllEligible && !prefs.autoTidyTabs) return { wrangled: 0, tabs: this.list() };
+    const regularTabs = [...this.tabs.values()].filter((t) => !t.info.appId);
+    const minTabs = Math.max(0, prefs.autoTidyMinTabs ?? DEFAULT_BROWSER_PREFS.autoTidyMinTabs);
+    const maxToClose = regularTabs.length - minTabs;
+    if (maxToClose <= 0) return { wrangled: 0, tabs: this.list() };
+    const cutoff = this.now() - Math.max(1, prefs.autoTidyAfterMinutes ?? DEFAULT_BROWSER_PREFS.autoTidyAfterMinutes) * 60_000;
+    const candidates = regularTabs
+      .filter((tab) => this.canAutoWrangleTab(tab) && (opts.forceAllEligible || tab.lastActiveAt <= cutoff))
+      .sort((a, b) => a.lastActiveAt - b.lastActiveAt);
+    let wrangled = 0;
+    for (const tab of candidates) {
+      if (wrangled >= maxToClose) break;
+      this.closeTab(tab.info.tabId, { reason: "wrangled" });
+      wrangled++;
+    }
+    if (wrangled > 0) diag.info("browser", "auto-tidied idle tabs", { wrangled });
+    return { wrangled, tabs: this.list() };
+  }
+
   /**
    * Bounds for a newly created (hidden) tab in `host`: its last stage rect, else its window (the main window
    * minus the sidebar; a pop-out has none), else 1280x800.
@@ -1315,12 +1358,23 @@ export class BrowserManager {
     return { x: left, y: 0, width, height };
   }
 
-  closeTab(tabId: number): { tabs: PodBrowserTab[] } {
+  closeTab(tabId: number, opts: { reason?: "manual" | "wrangled" } = {}): { tabs: PodBrowserTab[] } {
     const tab = this.tabs.get(tabId);
     if (!tab) return { tabs: this.list() };
     if (tab.info.url && tab.info.url !== "about:blank") {
       this.closedTabs.unshift({ url: tab.info.url, title: tab.info.title, pinned: tab.info.pinned, appId: tab.info.appId });
       if (this.closedTabs.length > MAX_CLOSED_TABS) this.closedTabs.length = MAX_CLOSED_TABS;
+      if (!tab.info.appId && isTrackableUrl(tab.info.url) && this.storage?.recordClosedTab) {
+        const nextClosed = this.storage.recordClosedTab({
+          url: tab.info.url,
+          title: tab.info.title || tab.info.url,
+          ...(tab.info.favIconUrl && { favIconUrl: tab.info.favIconUrl }),
+          reason: opts.reason ?? "manual",
+          ...(tab.info.pinned ? { pinned: true } : {}),
+          closedAt: new Date(this.now()).toISOString(),
+        });
+        this.emitClosedTabs(nextClosed);
+      }
     }
     this.tabs.delete(tabId);
     this.agentOpenedTabs.delete(tabId);
@@ -1486,7 +1540,16 @@ export class BrowserManager {
 
   reopenClosedTab(): { tab?: PodBrowserTab; tabs: PodBrowserTab[] } {
     const last = this.closedTabs.shift();
-    if (!last) return { tabs: this.list() };
+    if (!last) {
+      const persisted = this.storage?.listClosedTabs(undefined, 1)[0];
+      if (!persisted) return { tabs: this.list() };
+      const restored = this.restoreClosedTab(persisted.id);
+      return { ...(restored.tab && { tab: restored.tab }), tabs: restored.tabs };
+    }
+    if (!last.appId && this.storage?.listClosedTabs) {
+      const match = this.storage.listClosedTabs(undefined, 20).find((c) => c.url === last.url);
+      if (match) this.emitClosedTabs(this.storage.removeClosedTab(match.id));
+    }
     const opened = this.openTab({
       url: last.url,
       pinned: last.pinned,
@@ -1496,6 +1559,40 @@ export class BrowserManager {
     if (last.appId) this.emitAppRoute(last.appId, opened.tab.tabId, true);
     else this.revealBrowserTab(opened.tab.tabId);
     return opened;
+  }
+
+  listClosedTabs(input?: { query?: string; limit?: number }): ClosedTabEntry[] {
+    return this.storage.listClosedTabs(input?.query, input?.limit);
+  }
+
+  restoreClosedTab(id: string): { tab?: PodBrowserTab; tabs: PodBrowserTab[]; closedTabs: ClosedTabEntry[] } {
+    const entry = this.storage.listClosedTabs(undefined, 500).find((c) => c.id === id);
+    if (!entry) return { tabs: this.list(), closedTabs: this.storage.listClosedTabs() };
+    const closedTabs = this.storage.removeClosedTab(id);
+    // Keep the in-memory reopen stack aligned so ⇧⌘T doesn't reopen the same URL twice.
+    const memIdx = this.closedTabs.findIndex((c) => !c.appId && c.url === entry.url);
+    if (memIdx >= 0) this.closedTabs.splice(memIdx, 1);
+    const opened = this.openTab({
+      url: entry.url,
+      pinned: Boolean(entry.pinned),
+      activate: true,
+    });
+    this.revealBrowserTab(opened.tab.tabId);
+    this.emitClosedTabs(closedTabs);
+    return { tab: opened.tab, tabs: opened.tabs, closedTabs };
+  }
+
+  removeClosedTab(id: string): ClosedTabEntry[] {
+    const next = this.storage.removeClosedTab(id);
+    this.emitClosedTabs(next);
+    return next;
+  }
+
+  clearClosedTabs(): ClosedTabEntry[] {
+    this.closedTabs.length = 0;
+    const next = this.storage.clearClosedTabs();
+    this.emitClosedTabs(next);
+    return next;
   }
 
   closeOtherTabs(tabId: number): { tabs: PodBrowserTab[] } {
@@ -1632,6 +1729,10 @@ export class BrowserManager {
 
   private emitDownloads(downloads: BrowserDownloadItem[]): void {
     this.broadcast(EVENTS.browserDownloadsChanged, downloads);
+  }
+
+  private emitClosedTabs(closedTabs: ClosedTabEntry[]): void {
+    this.broadcast(EVENTS.browserClosedTabsChanged, closedTabs);
   }
 
   private emitTabMeta(): void {
@@ -2687,6 +2788,7 @@ export class BrowserManager {
     if (this.disposed) return;
     const host = this.hostForTab(tab);
     if (this.isTabVisibleInHost(host, tab.info.tabId)) {
+      tab.lastActiveAt = this.now();
       if (host.visibleId !== tab.info.tabId) host.visibleId = tab.info.tabId;
       if (host.window && !host.window.isDestroyed() && host.window.webContents?.send) {
         host.window.webContents.send(EVENTS.browserTabFocused, { tabId: tab.info.tabId });
@@ -3095,6 +3197,13 @@ export class BrowserManager {
       toShell({ key: input.key, metaKey: input.meta, ctrlKey: input.control, altKey: false, shiftKey: true });
       return;
     }
+    // Open Split View picker beside the current page: ⇧⌘\ (Ctrl+Shift+\ elsewhere; Shift+\ produces "|").
+    if (mod && !input.alt && input.shift && (input.key === "\\" || input.key === "|")) {
+      event.preventDefault();
+      this.focusShell(host);
+      toShell({ key: "\\", metaKey: input.meta, ctrlKey: input.control, altKey: false, shiftKey: true });
+      return;
+    }
     if (!mod || input.alt) return;
     const key = input.key.toLowerCase();
     if (key === "r") {
@@ -3133,9 +3242,24 @@ export class BrowserManager {
     if (!this.disposed && !host.window.isDestroyed()) host.window.webContents.send(EVENTS.browserUrlCopied, { url });
   }
 
+  /** Open `url` in a fresh regular Browser tab and ask the main shell to pair it in Split View beside `sourceTab`. */
+  openLinkInSplitTab(sourceTab: Tab, url: string): PodBrowserTab | undefined {
+    if (this.disposed || this.win.isDestroyed()) return undefined;
+    const opened = this.openTab({ url, activate: true }).tab;
+    this.linkTabFocus = { tabId: opened.tabId, until: Date.now() + LINK_TAB_FOCUS_MS };
+    this.broadcast(EVENTS.tabsChanged, this.list());
+    this.win.webContents.send(EVENTS.browserOpenSplit, {
+      sourceTabId: sourceTab.info.tabId,
+      ...(sourceTab.info.appId ? { sourceAppId: sourceTab.info.appId } : {}),
+      targetTabId: opened.tabId,
+    });
+    return opened;
+  }
+
   private contextMenu(tab: Tab, params: Electron.ContextMenuParams): void {
     const contents = tab.view?.webContents;
     if (!contents || contents.isDestroyed()) return;
+    const host = this.hostForTab(tab);
     const items: Electron.MenuItemConstructorOptions[] = [];
     const link = normalizeTabUrl(params.linkURL) ?? convertSlackDeepLink(params.linkURL);
     const extLink = !link ? externalAppUrl(params.linkURL) : undefined;
@@ -3149,6 +3273,12 @@ export class BrowserManager {
             }
           },
         },
+        ...(host === this.mainHost ? [{
+          label: "Open Link in Split Tab",
+          click: () => {
+            this.openLinkInSplitTab(tab, link);
+          },
+        }] : []),
         { label: "Open Link in External Browser", click: () => {
           diag.info("browser", "link routed", { decision: "external", url: urlSummary(link) });
           void shell.openExternal(link).catch((error) => diag.warn("browser", "external link failed", { url: urlSummary(link), error }));

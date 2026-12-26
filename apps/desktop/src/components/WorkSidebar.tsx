@@ -114,6 +114,7 @@ export function WorkSidebarContent({
     popoutTarget: s.popoutTarget,
     poppedOutTargets: s.poppedOutTargets,
     browserTabs: s.browserTabs,
+    browserClosedTabs: s.browserClosedTabs,
     webApps: s.webApps,
     projects: s.projects,
     sidebarOrder: s.sidebarOrder,
@@ -124,6 +125,7 @@ export function WorkSidebarContent({
     moveSidebarWorkToTop: s.moveSidebarWorkToTop,
     pinnedPlaces: s.pinnedPlaces,
     threads: s.threads,
+    tasks: s.tasks,
     openChatTabs: s.openChatTabs,
     messages: s.messages,
     runs: s.runs,
@@ -172,6 +174,7 @@ export function WorkSidebarContent({
     webApps: state.webApps,
     threads: state.threads,
     openChatTabs: state.openChatTabs,
+    section: state.section,
     threadId: state.threadId,
     chatDraft: state.chatDraft,
     runs: state.runs,
@@ -181,7 +184,7 @@ export function WorkSidebarContent({
     sidebarWorkOrder: state.sidebarWorkOrder,
     pinnedProjectIds,
   }, { filter: state.sidebarWorkFilter }), [
-    state.browserTabs, state.webApps, state.threads, state.openChatTabs, state.threadId, state.chatDraft,
+    state.browserTabs, state.webApps, state.threads, state.openChatTabs, state.section, state.threadId, state.chatDraft,
     state.runs, state.secretRequests, state.attachedChats, state.splitGroups, state.sidebarWorkOrder, pinnedProjectIds, state.sidebarWorkFilter,
   ]);
 
@@ -220,6 +223,11 @@ export function WorkSidebarContent({
   const totalHistoryChats = useMemo(
     () => state.threads.filter((t) => !t.handoff && t.kind !== "system_internal").length,
     [state.threads],
+  );
+
+  const taskById = useMemo(
+    () => new Map(state.tasks.map((task) => [task.id, task])),
+    [state.tasks],
   );
 
   const measureRowRects = (): VerticalRowRect[] => {
@@ -404,7 +412,11 @@ export function WorkSidebarContent({
 
   const labelForSingle = (half: SidebarSingleWorkItem): string => {
     if (half.kind === "tab") return half.tab.title?.trim() || urlHost(half.tab.url) || "New tab";
-    if (half.kind === "chat") return chatLabel(half.thread, earliestOwnerMessage(state.messages[half.thread.id])).title;
+    if (half.kind === "chat") {
+      const linkedTask = half.thread.taskId ? taskById.get(half.thread.taskId) : undefined;
+      return chatLabel(half.thread, earliestOwnerMessage(state.messages[half.thread.id]), linkedTask).title;
+    }
+    if (half.kind === "picker") return "Pick split…";
     return "New chat";
   };
 
@@ -450,6 +462,8 @@ export function WorkSidebarContent({
       ) : (
         <ChatIcon size={11} strokeWidth={1.8} className={halfActive ? "text-fg" : "text-fg-3"} />
       );
+    } else if (half.kind === "picker") {
+      icon = <Columns2 size={11} className="shrink-0 text-info" />;
     } else {
       icon = <Sparkles size={11} className="shrink-0 text-info" />;
     }
@@ -480,7 +494,7 @@ export function WorkSidebarContent({
           className="flex h-full min-w-0 flex-1 items-center gap-1.5 px-1.5 text-left"
         >
           <span className="inline-flex size-3.5 shrink-0 items-center justify-center">{icon}</span>
-          <span className={cx("min-w-0 flex-1 truncate text-[12px]", halfActive || unread ? "font-medium text-fg" : "font-normal", half.kind === "draft" && "italic")}>
+          <span className={cx("min-w-0 flex-1 truncate text-[12px]", halfActive || unread ? "font-medium text-fg" : "font-normal", (half.kind === "draft" || half.kind === "picker") && "italic")}>
             {label}
           </span>
         </button>
@@ -776,7 +790,8 @@ export function WorkSidebarContent({
               const { thread } = item;
               const active = state.section === "agents" && !state.chatDraft && state.threadId === thread.id && !activeSplitGroup;
               const firstMsg = earliestOwnerMessage(state.messages[thread.id]);
-              const { title } = chatLabel(thread, firstMsg);
+              const linkedTask = thread.taskId ? taskById.get(thread.taskId) : undefined;
+              const { title } = chatLabel(thread, firstMsg, linkedTask);
               const helmRunning = liveRunsByThread.has(thread.id);
               const t3IsLive = t3Live.has(thread.id);
               const waiting = isWaiting(threadWaiting(pending, thread)) || (!t3IsLive && t3Waiting.has(thread.id));
@@ -942,7 +957,7 @@ export function WorkSidebarContent({
 
     {syncSlot}
 
-    {/* Anchored Chat history footer */}
+    {/* Anchored unified History footer (closed/auto-tidied tabs + chats) */}
     <button
       type="button"
       data-no-drag
@@ -955,10 +970,12 @@ export function WorkSidebarContent({
     >
       <span className="flex items-center gap-2 text-xs font-medium text-fg-2">
         <Clock size={13} className="text-fg-3" />
-        <span>Chat history</span>
+        <span>History</span>
       </span>
-      {totalHistoryChats > 0 && (
-        <span className="tnum font-mono text-[11px] text-fg-3">{totalHistoryChats}</span>
+      {totalHistoryChats + state.browserClosedTabs.length > 0 && (
+        <span className="tnum font-mono text-[11px] text-fg-3">
+          {totalHistoryChats + state.browserClosedTabs.length}
+        </span>
       )}
     </button>
 

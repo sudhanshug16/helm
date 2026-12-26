@@ -12,6 +12,7 @@ import {
   type BrowserDownloadItem,
   type BrowserHistoryEntry,
   type BrowserPrefs,
+  type ClosedTabEntry,
 } from "../src/lib/browser-features";
 import { diag } from "./diagnostics";
 
@@ -35,6 +36,7 @@ const MAX_HISTORY = 2000;
 const HISTORY_WRITE_DELAY_MS = 2_000;
 const MAX_DOWNLOADS = 100;
 const MAX_SESSION_TABS = 40;
+const MAX_CLOSED_TAB_ENTRIES = 200;
 
 function readJson<T>(filePath: string, fallback: T): T {
   try {
@@ -76,6 +78,7 @@ export class BrowserStorage {
   /** Session file content this process last wrote; most tab events leave it unchanged. */
   private savedSession?: string;
   private readonly downloadsPath: string;
+  private readonly closedTabsPath: string;
   private readonly sessionPath: string;
   private readonly prefsPath: string;
   private readonly extensionsPath: string;
@@ -83,6 +86,7 @@ export class BrowserStorage {
   private bookmarks: BrowserBookmark[];
   private history: BrowserHistoryEntry[];
   private downloads: BrowserDownloadItem[];
+  private closedTabs: ClosedTabEntry[];
   private prefs: BrowserPrefs;
   private extensions: ExtensionRegistryFile;
 
@@ -91,6 +95,7 @@ export class BrowserStorage {
     this.bookmarksPath = join(baseDir, "browser-bookmarks.json");
     this.historyPath = join(baseDir, "browser-history.json");
     this.downloadsPath = join(baseDir, "browser-downloads.json");
+    this.closedTabsPath = join(baseDir, "browser-closed-tabs.json");
     this.sessionPath = join(baseDir, "browser-session.json");
     this.prefsPath = join(baseDir, "browser-prefs.json");
     this.extensionsPath = join(baseDir, "browser-extensions.json");
@@ -111,6 +116,16 @@ export class BrowserStorage {
           .filter((d): d is BrowserDownloadItem => !!d && typeof d === "object" && typeof (d as BrowserDownloadItem).id === "string")
           // Any download that was still progressing when the app exited is now interrupted.
           .map((d) => (d.state === "progressing" ? { ...d, state: "interrupted", paused: false } : d))
+      : [];
+
+    const rawClosed = readJson<unknown>(this.closedTabsPath, []);
+    this.closedTabs = Array.isArray(rawClosed)
+      ? rawClosed
+          .filter((c): c is ClosedTabEntry => !!c && typeof c === "object"
+            && typeof (c as ClosedTabEntry).id === "string"
+            && typeof (c as ClosedTabEntry).url === "string"
+            && isTrackableUrl((c as ClosedTabEntry).url))
+          .slice(0, MAX_CLOSED_TAB_ENTRIES)
       : [];
 
     const rawPrefs = readJson<Partial<BrowserPrefs>>(this.prefsPath, {});
@@ -269,6 +284,49 @@ export class BrowserStorage {
     return this.listDownloads();
   }
 
+  /* ----------------------------- closed tabs ------------------------------ */
+
+  listClosedTabs(query?: string, limit = MAX_CLOSED_TAB_ENTRIES): ClosedTabEntry[] {
+    const q = query?.trim().toLowerCase();
+    const filtered = q
+      ? this.closedTabs.filter((c) => c.url.toLowerCase().includes(q) || c.title.toLowerCase().includes(q))
+      : this.closedTabs;
+    return filtered.slice(0, Math.max(1, limit)).map((c) => ({ ...c }));
+  }
+
+  recordClosedTab(input: { url: string; title?: string; favIconUrl?: string; reason: "wrangled" | "manual"; pinned?: boolean; closedAt?: string }): ClosedTabEntry[] {
+    const url = input.url.trim();
+    if (!isTrackableUrl(url)) return this.listClosedTabs();
+    const entry: ClosedTabEntry = {
+      id: `ct_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
+      url,
+      title: input.title?.trim() || url,
+      ...(input.favIconUrl && { favIconUrl: input.favIconUrl }),
+      closedAt: input.closedAt ?? new Date().toISOString(),
+      reason: input.reason,
+      ...(input.pinned ? { pinned: true } : {}),
+    };
+    // Deduplicate identical URL so History stays concise, always keeping the newest close timestamp & reason.
+    this.closedTabs = [entry, ...this.closedTabs.filter((c) => c.url !== url)].slice(0, MAX_CLOSED_TAB_ENTRIES);
+    writeJson(this.closedTabsPath, this.closedTabs);
+    return this.listClosedTabs();
+  }
+
+  removeClosedTab(id: string): ClosedTabEntry[] {
+    const before = this.closedTabs.length;
+    this.closedTabs = this.closedTabs.filter((c) => c.id !== id);
+    if (this.closedTabs.length !== before) writeJson(this.closedTabsPath, this.closedTabs);
+    return this.listClosedTabs();
+  }
+
+  clearClosedTabs(): ClosedTabEntry[] {
+    if (this.closedTabs.length > 0) {
+      this.closedTabs = [];
+      writeJson(this.closedTabsPath, this.closedTabs);
+    }
+    return [];
+  }
+
   /* ---------------------------- session restore --------------------------- */
 
   readSession(): SavedSessionTab[] {
@@ -305,6 +363,14 @@ export class BrowserStorage {
     const next = { ...this.prefs, ...patch };
     if (typeof next.sleepAfterMinutes !== "number" || !Number.isFinite(next.sleepAfterMinutes) || next.sleepAfterMinutes < 1) {
       next.sleepAfterMinutes = DEFAULT_BROWSER_PREFS.sleepAfterMinutes;
+    }
+    if (typeof next.autoTidyAfterMinutes !== "number" || !Number.isFinite(next.autoTidyAfterMinutes) || next.autoTidyAfterMinutes < 1) {
+      next.autoTidyAfterMinutes = DEFAULT_BROWSER_PREFS.autoTidyAfterMinutes;
+    }
+    if (typeof next.autoTidyMinTabs !== "number" || !Number.isFinite(next.autoTidyMinTabs) || next.autoTidyMinTabs < 0) {
+      next.autoTidyMinTabs = DEFAULT_BROWSER_PREFS.autoTidyMinTabs;
+    } else {
+      next.autoTidyMinTabs = Math.floor(next.autoTidyMinTabs);
     }
     this.prefs = next;
     writeJson(this.prefsPath, this.prefs);

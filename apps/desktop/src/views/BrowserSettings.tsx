@@ -1,8 +1,8 @@
-import { Clock, Cpu, Download, Globe, Moon, Plus, Puzzle, ShieldCheck } from "lucide-react";
+import { Clock, Cpu, Download, Globe, Moon, Plus, Puzzle, ShieldCheck, Sparkles } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { ExtensionCard } from "../components/BrowserChrome";
 import { Panel, Toggle, useAction } from "../components/ui";
-import { SEARCH_ENGINES, SLEEP_AFTER_OPTIONS, type SearchEngineId } from "../lib/browser-features";
+import { AUTO_TIDY_AFTER_OPTIONS, AUTO_TIDY_MIN_TABS_OPTIONS, SEARCH_ENGINES, SLEEP_AFTER_OPTIONS, type SearchEngineId } from "../lib/browser-features";
 import { useIsDeveloperMode } from "../lib/dev-mode";
 import { useDraft } from "../lib/drafts";
 import { modKey } from "../lib/presentation";
@@ -10,7 +10,7 @@ import { useHelmStore } from "../store/useHelmStore";
 
 /** Settings → Browser & Extensions: pre-installed uBlock Origin, partial Chrome extensions, search engine, bookmarks, session restore & Memory Saver. */
 export function BrowserSettings() {
-  const { prefs, extensions, bookmarks, downloads, webApps, native, setBrowserPrefs, upsertWebApp, notify } = useHelmStore(useShallow((state) => ({
+  const { prefs, extensions, bookmarks, downloads, webApps, native, setBrowserPrefs, upsertWebApp, wrangleIdleNow, notify } = useHelmStore(useShallow((state) => ({
     prefs: state.browserPrefs,
     extensions: state.browserExtensions,
     bookmarks: state.browserBookmarks,
@@ -19,6 +19,7 @@ export function BrowserSettings() {
     native: state.nativeBrowser,
     setBrowserPrefs: state.setBrowserPrefs,
     upsertWebApp: state.upsertWebApp,
+    wrangleIdleNow: state.wrangleIdleNow,
     notify: state.notify,
   })));
   const [customUrl, setCustomUrl, clearCustomUrl] = useDraft("settings.browser.searchUrl", prefs.customSearchUrl ?? "");
@@ -157,6 +158,59 @@ export function BrowserSettings() {
           })}
         </div>
       </div>}
+    </Panel>
+
+    <Panel
+      title="Auto-tidy Tabs & Chats"
+      icon={Sparkles}
+      actions={<button type="button" data-auto-tidy-now className="btn btn-ghost h-7 px-2.5 text-xs"
+        disabled={action.busy}
+        onClick={() => void action.run(async () => {
+          const res = await wrangleIdleNow();
+          const parts = [
+            res.tabs > 0 ? `${res.tabs} tab${res.tabs === 1 ? "" : "s"}` : "",
+            res.chats > 0 ? `${res.chats} chat${res.chats === 1 ? "" : "s"}` : "",
+          ].filter(Boolean);
+          notify(parts.length ? `Tidied ${parts.join(" and ")} into History` : "No idle tabs or chats to tidy right now");
+        })}>
+        <Sparkles size={12} /> Tidy now
+      </button>}
+    >
+      <p className="mb-3 text-xs text-fg-3">
+        Automatically closes idle regular browser tabs and clears unactioned chats from the sidebar so your workspace stays clean. Pinned tabs, Web Apps, playing audio, active splits, unread replies, and agent-driven work are never touched. Shipped task chats archive automatically, and everything stays restorable in <strong>History</strong>.
+      </p>
+      <div className="flex flex-col gap-3 rounded-lg border border-line bg-surface px-3.5 py-3">
+        <Toggle
+          checked={prefs.autoTidyTabs}
+          onChange={(autoTidyTabs) => void setBrowserPrefs({ autoTidyTabs })}
+          label="Auto-tidy idle tabs & chats"
+          description="Use right-click → Pin tab to lock any tab from ever being auto-closed."
+        />
+        {prefs.autoTidyTabs && <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <label className="label">Tidy after inactivity
+            <select aria-label="Tidy after inactivity" className="field h-8 text-xs"
+              value={prefs.autoTidyAfterMinutes}
+              onChange={(event) => void setBrowserPrefs({ autoTidyAfterMinutes: Number(event.target.value) })}>
+              {AUTO_TIDY_AFTER_OPTIONS.map((minutes) => (
+                <option key={minutes} value={minutes}>
+                  {minutes < 60 ? `${minutes} minutes` : `${minutes / 60} ${minutes === 60 ? "hour" : "hours"}`}
+                </option>
+              ))}
+            </select>
+          </label>
+          <label className="label">Keep at least open tabs
+            <select aria-label="Keep at least open tabs" className="field h-8 text-xs"
+              value={prefs.autoTidyMinTabs}
+              onChange={(event) => void setBrowserPrefs({ autoTidyMinTabs: Number(event.target.value) })}>
+              {AUTO_TIDY_MIN_TABS_OPTIONS.map((count) => (
+                <option key={count} value={count}>
+                  {count === 0 ? "0 tabs (tidy all idle)" : `${count} tabs`}
+                </option>
+              ))}
+            </select>
+          </label>
+        </div>}
+      </div>
     </Panel>
 
     {native && <Panel title="Browsing Data" icon={Clock}>

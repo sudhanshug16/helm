@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode, type RefObject } from "react";
 import {
-  ArrowLeft, ArrowRight, Bot, Clock, Download, ExternalLink, Globe, Hand, House, Lock, PanelLeftClose, PictureInPicture2, Pin, PinOff, Play, Plus, Puzzle, RotateCw,
+  ArrowLeft, ArrowRight, Bot, Clock, Columns2, Download, ExternalLink, Globe, Hand, House, Lock, PanelLeftClose, PictureInPicture2, Pin, PinOff, Play, Plus, Puzzle, RotateCw,
   Search, ShieldAlert, Sparkles, SquareTerminal, Star, X,
 } from "lucide-react";
 import type { PodBrowserTab, WebApp } from "@helm/protocol";
@@ -550,6 +550,27 @@ function AskHelmToolbarButton({ active, hasChat, onClick }: { active: boolean; h
   </button>;
 }
 
+function SplitToolbarButton({ active, onClick }: { active: boolean; onClick: () => void }) {
+  const shortcut = isMac ? "⇧⌘\\" : "Ctrl+Shift+\\";
+  return <button
+    type="button"
+    data-no-drag
+    data-toolbar-split-view
+    aria-pressed={active}
+    title={active ? `Cancel split view (${shortcut})` : `Open in split view (${shortcut})`}
+    onClick={onClick}
+    className={cx(
+      "no-drag inline-flex h-[28px] shrink-0 items-center gap-1.5 rounded-[6px] border px-2 text-xs font-medium whitespace-nowrap transition-colors",
+      active
+        ? "border-[color-mix(in_srgb,var(--c-info)_42%,transparent)] bg-[color-mix(in_srgb,var(--c-info)_14%,transparent)] text-info"
+        : "border-line-2 bg-surface text-fg-2 hover:bg-hover hover:text-fg",
+    )}
+  >
+    <Columns2 size={12} className={active ? "text-info" : "text-fg-3"} />
+    <span>Split</span>
+  </button>;
+}
+
 /**
  * Top chrome row padding. In a pop-out it clears the window controls (`--wc-pad` + macOS traffic lights);
  * in the main window it sits cleanly below the 48px Top Places bar as a crisp 40px contextual toolbar.
@@ -588,11 +609,12 @@ function BrowserMode({
     elsewhere: !popoutTarget && shownElsewhere(store, BROWSER_POPOUT.key),
     splitGroups: store.splitGroups,
     openAskSplitForTarget: store.openAskSplitForTarget,
+    openSplitPicker: store.openSplitPicker,
   })));
   const {
     tabs: allTabs, activeBrowserTabId, webApps, podName,
     openBrowser, openBrowserTab, updateBrowserTab, navigateBrowserTab, notify, scope, hasNative, elsewhere,
-    splitGroups, openAskSplitForTarget,
+    splitGroups, openAskSplitForTarget, openSplitPicker,
   } = state;
   const action = useAction();
   const isPopout = !!popoutTarget;
@@ -622,6 +644,7 @@ function BrowserMode({
     ? activeSplit[otherSplitSide(splitSideOfKey(activeSplit, `tab:${active.tabId}`) ?? "left")]
     : undefined;
   const askOpen = splitPeer?.kind === "chat" || splitPeer?.kind === "draft";
+  const pickerOpen = splitPeer?.kind === "picker";
   const toggleAsk = () => {
     if (!active) return;
     openAskSplitForTarget({ kind: "tab", tabId: active.tabId });
@@ -636,6 +659,7 @@ function BrowserMode({
         {!isPopout && (!inSplit || splitSide === "left") && <SidebarDrawerTrigger />}
         <NavButtons tab={active} />
         <AddressBar key={active.tabId} tab={active} />
+        {!isPopout && (!inSplit || pickerOpen) && <SplitToolbarButton active={pickerOpen} onClick={() => openSplitPicker({ kind: "tab", tabId: active.tabId })} />}
         {!isPopout && <AskHelmToolbarButton active={askOpen} hasChat={splitPeer?.kind === "chat"} onClick={toggleAsk} />}
         {!inSplit && <ExtensionActionButtons tab={active} />}
         {!inSplit && <BrowserPanelButtons />}
@@ -685,7 +709,7 @@ function WebAppMode({
   isActiveSplitPane?: boolean;
   splitActions?: ReactNode;
 }) {
-  const { found, tab, appTabCount, needsTab, session, poppedOut, hasNative, browserTabs, openBrowserTab, openWebAppModal, revertWebAppTab, newWebAppTab, notify, scope, splitGroups, openAskSplitForTarget } = useHelmStore(useShallow((state) => {
+  const { found, tab, appTabCount, needsTab, session, poppedOut, hasNative, browserTabs, openBrowserTab, openWebAppModal, revertWebAppTab, newWebAppTab, notify, scope, splitGroups, openAskSplitForTarget, openSplitPicker } = useHelmStore(useShallow((state) => {
     const targetAppId = forcedAppId ?? state.activeAppId;
     const app = state.webApps.find((item) => item.id === targetAppId);
     const tab = targetAppId ? currentTab({ section: "app", browserTabs: state.browserTabs, activeAppId: targetAppId, activeAppTabs: state.activeAppTabs }) : undefined;
@@ -700,6 +724,7 @@ function WebAppMode({
       scope: effectiveNavScope(state),
       splitGroups: state.splitGroups,
       openAskSplitForTarget: state.openAskSplitForTarget,
+      openSplitPicker: state.openSplitPicker,
     };
   }));
   const isPopout = !!popoutTarget;
@@ -742,6 +767,7 @@ function WebAppMode({
     ? appSplit[otherSplitSide(splitSideOfKey(appSplit, `app:${app.id}`) ?? "left")]
     : undefined;
   const appAskOpen = appSplitPeer?.kind === "chat" || appSplitPeer?.kind === "draft";
+  const appPickerOpen = appSplitPeer?.kind === "picker";
   const toggleAppAsk = () => {
     openAskSplitForTarget({ kind: "app", appId: app.id });
   };
@@ -763,6 +789,7 @@ function WebAppMode({
           <WebAppIcon app={app} size={13} />
           <span className="min-w-0 flex-1 truncate">{error ? `Couldn’t open ${app.name}` : `Opening ${app.name}…`}</span>
         </div>}
+      {!isPopout && (!inSplit || appPickerOpen) && <SplitToolbarButton active={appPickerOpen} onClick={() => openSplitPicker({ kind: "app", appId: app.id })} />}
       {!isPopout && <AskHelmToolbarButton active={appAskOpen} hasChat={appSplitPeer?.kind === "chat"} onClick={toggleAppAsk} />}
       {!inSplit && <ExtensionActionButtons tab={tab} />}
       <InspectButton tab={tab} />

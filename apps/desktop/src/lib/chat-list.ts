@@ -29,9 +29,9 @@ export function stripHelmContext(content: string): string {
   return withoutScreen.replace(/<helm_citations>[\s\S]*?(?:<\/helm_citations>|$)/g, "");
 }
 
-/** A chat's list title: the live task title for task threads, else its own title or first question. */
-export function chatLabel(thread: Thread, firstMessage?: string, task?: Pick<Task, "key" | "title">) {
-  if (thread.kind === "task_thread" && task?.title) {
+/** A chat's list title: the live task title for primary task threads, else its own title or first question. */
+export function chatLabel(thread: Thread, firstMessage?: string, task?: Pick<Task, "key" | "title" | "threadId">) {
+  if (task?.title && (thread.kind === "task_thread" || task.threadId === thread.id)) {
     return { title: `${task.key}: ${task.title}`, source: undefined };
   }
   const source = /^(?:Point & )?Ask · (.+)$/i.exec(thread.title)?.[1];

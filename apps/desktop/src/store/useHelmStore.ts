@@ -23,6 +23,7 @@ import {
   type BrowserFindResult,
   type BrowserPrefs,
   type BrowserTabMeta,
+  type ClosedTabEntry,
 } from "../lib/browser-features";
 import { desktopLocalPod, LOCAL_POD_URL, readLocalPodAutoStart, saveLocalPodAutoStart, type LocalPodRuntime, type LocalPodStatus } from "../lib/local-pod";
 import {
@@ -37,8 +38,11 @@ import { DeltaBuffer } from "../lib/delta-buffer";
 import { CHAT_SEARCH_DRAFT, clearDraft } from "../lib/drafts";
 import { applyThreadBulk, bulkActionApplies, type ChatListFilter } from "../lib/chat-list";
 import {
-  addOpenChatTab, pruneOpenChatTabs, readOpenChatTabs, removeOpenChatTab, resolveOpenChatTabs, writeOpenChatTabs,
+  addOpenChatTab, hasSavedOpenChatTabs, pruneOpenChatTabs, readOpenChatTabs, removeOpenChatTab, resolveOpenChatTabs, writeOpenChatTabs,
 } from "../lib/open-chat-tabs";
+import {
+  readChatLastActive, selectChatsToTidy, touchChatActivity, writeChatLastActive,
+} from "../lib/auto-tidy";
 import { isUnclearFailure, postMessage } from "../lib/post-message";
 import { draftTaskFromPrompt } from "../lib/presentation";
 import { readSidebarOrder, writeSidebarOrder, type SidebarItemKey } from "../lib/sidebar-order";
@@ -53,7 +57,7 @@ import {
   type NavDirection, type NavHistory, type NavLocation, type NavWorld,
 } from "../lib/nav-history";
 import {
-  formatUnpinNotice, pinPlaceToSlot, readPinnedPlaces, resolvePlaceSlots, swapPlaceSlots, unpinPlace as unpinPlaceState, writePinnedPlaces,
+  formatUnpinNotice, movePlaceSlot, pinPlaceToSlot, readPinnedPlaces, resolvePlaceSlots, swapPlaceSlots, unpinPlace as unpinPlaceState, writePinnedPlaces,
   type PlaceKey, type PinnedPlacesState,
 } from "../lib/places";
 import {
@@ -66,9 +70,9 @@ import {
 } from "../lib/work-sidebar";
 import {
   activeSplitGroupOf, activeSplitTargetOf, ASK_SPLIT_RATIO, createOrUpdateSplit, findSplitById, findSplitForKey,
-  isSidebarSplitGroup, MAIN_CHAT_DRAFT_ID, makeSplitDraftId, nativeTabIdForPane, otherSplitSide, placeAnchorSide,
-  promoteDraftInSplits, readSplitGroups, removePaneFromSplits, separateSplit, setSplitActiveSide, setSplitRatio,
-  splitPaneKey, splitSideOfKey, swapSplitSides, writeSplitGroups,
+  isSidebarSplitGroup, MAIN_CHAT_DRAFT_ID, makeSplitDraftId, makeSplitPickerId, nativeTabIdForPane, otherSplitSide,
+  placeAnchorSide, promoteDraftInSplits, readSplitGroups, removePaneFromSplits, replaceSplitSide, separateSplit,
+  setSplitActiveSide, setSplitRatio, splitPaneKey, splitSideOfKey, swapSplitSides, writeSplitGroups,
   type SplitGroup, type SplitPaneTarget, type SplitSide,
 } from "../lib/split-tabs";
 
@@ -560,6 +564,8 @@ interface HelmStore extends Snapshot {
   pinPlace(key: PlaceKey, preferredSlot?: number): number;
   unpinPlace(key: PlaceKey, label?: string): void;
   swapPlaces(fromSlot: number, toSlot: number): void;
+  /** Slide-insert a place from `fromSlot` to boundary `insertIndex` (Chrome-tab shift, not swap). */
+  movePlace(fromSlot: number, insertIndex: number): void;
   /** Permanent `All places ▾` popover state on the top bar. */
   allPlacesOpen: boolean;
   allPlacesTargetSlot?: number;
@@ -585,6 +591,8 @@ interface HelmStore extends Snapshot {
   splitGroups: SplitGroup[];
   splitWith(left: SplitPaneTarget, right: SplitPaneTarget, opts?: { ratio?: number; activeSide?: SplitSide; activate?: boolean }): SplitGroup | undefined;
   openInSplitView(target: SplitPaneTarget): SplitGroup | undefined;
+  openSplitPicker(anchor?: SplitPaneTarget): SplitGroup | undefined;
+  fulfillSplitPicker(groupId: string, side: SplitSide, chosen: SplitPaneTarget): SplitGroup | undefined;
   openAskSplitForTarget(anchor: SplitPaneTarget): SplitGroup | undefined;
   activateSplitGroup(groupId: string, side?: SplitSide): void;
   focusSplitSide(groupId: string, side: SplitSide): void;
@@ -646,6 +654,10 @@ interface HelmStore extends Snapshot {
   /** Basic browser features (persisted via Electron BrowserStorage & ExtensionManager). */
   browserBookmarks: BrowserBookmark[];
   browserDownloads: BrowserDownloadItem[];
+  /** Recently closed & auto-tidied regular browser tabs persisted on disk (drives unified History). */
+  browserClosedTabs: ClosedTabEntry[];
+  /** Last user-viewed timestamp (ms) per chat thread id (drives idle chat auto-tidy). */
+  chatLastActiveAt: Record<string, number>;
   browserPrefs: BrowserPrefs;
   browserExtensions: BrowserExtensionInfo[];
   browserTabMeta: Record<number, BrowserTabMeta>;
@@ -661,6 +673,13 @@ interface HelmStore extends Snapshot {
   toggleCurrentBookmark(tab: Pick<PodBrowserTab, "url" | "title" | "favIconUrl">): Promise<void>;
   setBrowserPrefs(patch: Partial<BrowserPrefs>): Promise<void>;
   reopenClosedBrowserTab(): Promise<void>;
+  restoreClosedTab(id: string): Promise<void>;
+  removeClosedTab(id: string): Promise<void>;
+  clearClosedTabs(): Promise<void>;
+  /** Sweep archived/shipped task chats and idle unactioned chats out of the sidebar (kept in History). */
+  tidyIdleChats(now?: number): { archived: number; idle: number };
+  /** Trigger an immediate Tab Wrangler + Chat auto-tidy sweep. */
+  wrangleIdleNow(): Promise<{ tabs: number; chats: number }>;
   duplicateBrowserTab(tabId: number): Promise<void>;
   toggleTabMute(tabId: number): Promise<void>;
   setTabZoom(tabId: number, action: "in" | "out" | "reset" | number): Promise<void>;
@@ -986,7 +1005,46 @@ export function applyEvent(state: HelmStore, event: HelmStreamEvent): Partial<He
     case "thread.created":
     case "thread.updated": {
       const firstQuestion = state.threads.find(t => t.id === event.thread.id)?.firstQuestion;
-      return { threads: upsert(state.threads, firstQuestion ? { ...event.thread, firstQuestion } : event.thread) };
+      const threads = upsert(state.threads, firstQuestion ? { ...event.thread, firstQuestion } : event.thread);
+      if (event.thread.status !== "archived") return { threads };
+      const id = event.thread.id;
+      const activeSplit = activeSplitGroupOf(state);
+      const visibleInSplit = Boolean(
+        activeSplit && ((activeSplit.left.kind === "chat" && activeSplit.left.threadId === id)
+          || (activeSplit.right.kind === "chat" && activeSplit.right.threadId === id)),
+      );
+      const viewing = (state.section === "agents" && state.threadId === id && !state.chatDraft) || visibleInSplit;
+      if (viewing) return { threads };
+
+      const openChatTabs = state.openChatTabs.includes(id)
+        ? state.openChatTabs.filter((item) => item !== id)
+        : state.openChatTabs;
+      if (openChatTabs !== state.openChatTabs) writeOpenChatTabs(openChatTabs);
+
+      const { groups: splitGroups, dissolved } = removePaneFromSplits(state.splitGroups, `chat:${id}`);
+      if (dissolved.length) writeSplitGroups(splitGroups);
+
+      let sidebarWorkOrder = removeWorkKey(state.sidebarWorkOrder, `chat:${id}`);
+      for (const item of dissolved) {
+        const splitKey: SidebarWorkItemKey = `split:${item.group.id}`;
+        const survivorKey: SidebarWorkItemKey | undefined =
+          item.survivor.kind === "tab" ? `tab:${item.survivor.tabId}`
+            : item.survivor.kind === "chat" ? `chat:${item.survivor.threadId}`
+              : item.survivor.kind === "draft" && item.survivor.draftId === MAIN_CHAT_DRAFT_ID ? "draft"
+                : undefined;
+        if (sidebarWorkOrder.includes(splitKey)) {
+          sidebarWorkOrder = survivorKey ? replaceWorkKey(sidebarWorkOrder, splitKey, [survivorKey]) : removeWorkKey(sidebarWorkOrder, splitKey);
+        }
+      }
+      if (sidebarWorkOrder !== state.sidebarWorkOrder) writeSidebarWorkOrder(sidebarWorkOrder);
+
+      return {
+        threads,
+        ...(openChatTabs !== state.openChatTabs && { openChatTabs }),
+        ...(dissolved.length > 0 && { splitGroups }),
+        ...(sidebarWorkOrder !== state.sidebarWorkOrder && { sidebarWorkOrder }),
+        ...(state.threadId === id && { threadId: undefined }),
+      };
     }
     case "thread.link.updated":
       return {
@@ -1546,6 +1604,13 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       writePinnedPlaces(next);
       set({ pinnedPlaces: next });
     },
+    movePlace: (fromSlot, insertIndex) => {
+      const state = get();
+      const resolved = resolvePlaceSlots(state.pinnedPlaces, state.webApps, state.projects, state.sidebarOrder);
+      const next = movePlaceSlot(state.pinnedPlaces, resolved, fromSlot, insertIndex);
+      writePinnedPlaces(next);
+      set({ pinnedPlaces: next });
+    },
     allPlacesOpen: false,
     allPlacesTargetSlot: undefined,
     openAllPlaces: (targetSlot) => set({ allPlacesOpen: true, allPlacesTargetSlot: targetSlot, sidebarDrawerOpen: false, chatHistoryOpen: false }),
@@ -1665,12 +1730,98 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       const state = get();
       if (state.popoutTarget) return undefined;
       const current = activeSplitTargetOf(state);
-      if (!current) {
-        state.notify("Open a browser tab, chat, web app, or Studio app first to use split view");
+      // Right-clicking the currently active item, OR right-clicking any item from Board/Settings/Clips:
+      // immediately open `target` beside the interactive Split Picker instead of failing silently!
+      if (!current || splitPaneKey(current) === splitPaneKey(target)) {
+        return state.openSplitPicker(target);
+      }
+      // If the user already has a Split Picker open beside `current`, fulfill it directly with `target`.
+      const existing = findSplitForKey(state.splitGroups, splitPaneKey(current));
+      if (existing) {
+        if (existing.left.kind === "picker") return state.fulfillSplitPicker(existing.id, "left", target);
+        if (existing.right.kind === "picker") return state.fulfillSplitPicker(existing.id, "right", target);
+      }
+      return state.splitWith(current, target, { activeSide: "right", activate: true });
+    },
+    openSplitPicker: (anchor) => {
+      const state = get();
+      if (state.popoutTarget) return undefined;
+      const target = anchor ?? activeSplitTargetOf(state);
+      if (!target) {
+        state.notify("Split view works on browser tabs, chats, web apps, and Studio apps");
         return undefined;
       }
-      if (splitPaneKey(current) === splitPaneKey(target)) return findSplitForKey(state.splitGroups, splitPaneKey(target));
-      return state.splitWith(current, target, { activeSide: "right", activate: true });
+      const targetKey = splitPaneKey(target);
+      const existing = findSplitForKey(state.splitGroups, targetKey);
+      if (existing) {
+        const side = splitSideOfKey(existing, targetKey);
+        if (side) {
+          const peerSide = otherSplitSide(side);
+          if (existing[peerSide].kind === "picker") {
+            state.closeSplitPane(existing.id, peerSide);
+            return undefined;
+          }
+        }
+        state.activateSplitGroup(existing.id);
+        return existing;
+      }
+      return state.splitWith(target, { kind: "picker", pickerId: makeSplitPickerId() }, {
+        ratio: 0.5,
+        activeSide: "right",
+        activate: true,
+      });
+    },
+    fulfillSplitPicker: (groupId, side, chosen) => {
+      const state = get();
+      const { groups, group, displaced } = replaceSplitSide(state.splitGroups, groupId, side, chosen, { activeSide: side });
+      if (!group) return undefined;
+      writeSplitGroups(groups);
+      const sidebarKeyForPane = (pane: SplitPaneTarget): SidebarWorkItemKey | undefined => {
+        if (pane.kind === "tab") return `tab:${pane.tabId}`;
+        if (pane.kind === "chat") return `chat:${pane.threadId}`;
+        if (pane.kind === "draft" && pane.draftId === MAIN_CHAT_DRAFT_ID) return "draft";
+        return undefined;
+      };
+      set((current) => {
+        let openChatTabs = current.openChatTabs;
+        for (const pane of [group.left, group.right, ...displaced]) {
+          if (pane.kind === "chat" && !openChatTabs.includes(pane.threadId)) {
+            openChatTabs = addOpenChatTab(openChatTabs, pane.threadId);
+          }
+        }
+        if (openChatTabs !== current.openChatTabs) writeOpenChatTabs(openChatTabs);
+
+        let sidebarWorkOrder = current.sidebarWorkOrder;
+        const chosenKey = sidebarKeyForPane(chosen);
+        const splitKey: SidebarWorkItemKey = `split:${group.id}`;
+        if (isSidebarSplitGroup(group)) {
+          // Drop the newly absorbed item's old standalone entry so the paired tile keeps its clean slot.
+          if (chosenKey) sidebarWorkOrder = removeWorkKey(sidebarWorkOrder, chosenKey);
+          for (const d of displaced) {
+            const dk = sidebarKeyForPane(d);
+            if (dk && !sidebarWorkOrder.includes(dk)) sidebarWorkOrder = insertWorkKeyNearTop(sidebarWorkOrder, dk);
+          }
+          writeSidebarWorkOrder(sidebarWorkOrder);
+        } else {
+          // Place-anchored split (`app` or `studio` + chosen): restore the anchor's sidebar slot if this picker had a `split:` entry.
+          if (sidebarWorkOrder.includes(splitKey)) {
+            const anchorKey = sidebarKeyForPane(group[otherSplitSide(side)]);
+            sidebarWorkOrder = anchorKey
+              ? replaceWorkKey(sidebarWorkOrder, splitKey, [anchorKey])
+              : removeWorkKey(sidebarWorkOrder, splitKey);
+            writeSidebarWorkOrder(sidebarWorkOrder);
+          }
+          for (const d of displaced) {
+            const dk = sidebarKeyForPane(d);
+            if (dk && !sidebarWorkOrder.includes(dk)) {
+              sidebarWorkOrder = computePrependWorkOrder({ ...current, openChatTabs, sidebarWorkOrder }, dk);
+            }
+          }
+        }
+        return { splitGroups: groups, openChatTabs, sidebarWorkOrder };
+      });
+      get().activateSplitGroup(group.id, side);
+      return group;
     },
     openAskSplitForTarget: (anchor) => {
       const state = get();
@@ -1774,6 +1925,10 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
           } else {
             navigatePane(fallbackPane);
           }
+          return;
+        }
+        if (pane.kind === "picker") {
+          navigatePane(fallbackPane);
         }
       };
 
@@ -1783,7 +1938,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       const latest = get();
       const focusedTabId = nativeTabIdForPane(focusedPane, latest);
       if (focusedTabId !== undefined) latest.nativeBrowser?.focusTab?.(focusedTabId);
-      else if (focusedPane.kind === "chat" || focusedPane.kind === "draft" || focusedPane.kind === "studio") {
+      else if (focusedPane.kind === "chat" || focusedPane.kind === "draft" || focusedPane.kind === "picker" || focusedPane.kind === "studio") {
         latest.nativeBrowser?.focusShell?.();
       }
     },
@@ -1833,8 +1988,10 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
         return { splitGroups: groups, openChatTabs, sidebarWorkOrder };
       });
 
-      // Keep the focused pane on screen full-width (fall back to the other pane if focused was a split-local draft).
-      const reveal = focusedPane.kind === "draft" && focusedPane.draftId !== MAIN_CHAT_DRAFT_ID ? otherPane : focusedPane;
+      // Keep the focused pane on screen full-width (fall back to the other pane if focused was a split-local draft or picker).
+      const reveal = (focusedPane.kind === "draft" && focusedPane.draftId !== MAIN_CHAT_DRAFT_ID) || focusedPane.kind === "picker"
+        ? otherPane
+        : focusedPane;
       if (reveal.kind === "tab") get().openBrowser(reveal.tabId);
       else if (reveal.kind === "chat") get().openThread(reveal.threadId, undefined, { forceStandalone: true });
       else if (reveal.kind === "draft") get().startNewChat();
@@ -1888,7 +2045,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
         else if (survivor.kind === "draft") get().startNewChat();
         return;
       }
-      // Closing a draft pane dissolves the split cleanly and keeps the survivor right where it was.
+      // Closing a draft or picker pane dissolves the split cleanly and keeps the survivor right where it was.
       const wasActive = activeSplitGroupOf(state)?.id === groupId;
       const { groups } = removePaneFromSplits(state.splitGroups, splitPaneKey(pane));
       writeSplitGroups(groups);
@@ -1907,7 +2064,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
         return {
           splitGroups: groups,
           sidebarWorkOrder,
-          ...(pane.draftId === MAIN_CHAT_DRAFT_ID ? { chatDraft: false } : {}),
+          ...(pane.kind === "draft" && pane.draftId === MAIN_CHAT_DRAFT_ID ? { chatDraft: false } : {}),
         };
       });
       if (wasActive) {
@@ -2030,7 +2187,8 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       set({ sidebarPeekOpen: false, sidebarFocused: false });
     },
     activeAppTabs: {}, appUnread: {}, appBadges: {}, poppedOutTargets: [], poppedOutApps: [],
-    browserBookmarks: [], browserDownloads: [], browserPrefs: DEFAULT_BROWSER_PREFS, browserExtensions: [], browserTabMeta: {},
+    browserBookmarks: [], browserDownloads: [], browserClosedTabs: [], chatLastActiveAt: readChatLastActive(),
+    browserPrefs: DEFAULT_BROWSER_PREFS, browserExtensions: [], browserTabMeta: {},
     browserFindOpen: false, browserFindSeq: 0, browserFindResult: undefined, browserPanel: undefined, browserTargetUrl: "",
     pushOverlayModal: () => set((state) => ({ overlayModalCount: state.overlayModalCount + 1 })),
     popOverlayModal: () => set((state) => ({ overlayModalCount: Math.max(0, state.overlayModalCount - 1) })),
@@ -2052,7 +2210,45 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       // Another browser: tab ids still closing on the previous one mean nothing here.
       tabCloses = { ids: new Set(), pending: 0 };
       if (api) {
-        const unsubTabs = api.onTabsChanged((tabs) => set({ browserTabs: openTabs(tabs), browserEngine: "electron", browserError: undefined }));
+        const unsubTabs = api.onTabsChanged((tabs) => set((state) => {
+          const nextTabs = openTabs(tabs);
+          const liveRegularIds = new Set(nextTabs.filter((t) => !t.appId).map((t) => t.tabId));
+          let splitGroups = state.splitGroups;
+          let sidebarWorkOrder = state.sidebarWorkOrder;
+          let splitsChanged = false;
+          for (const group of state.splitGroups) {
+            for (const pane of [group.left, group.right]) {
+              if (pane.kind === "tab" && !liveRegularIds.has(pane.tabId)) {
+                const res = removePaneFromSplits(splitGroups, `tab:${pane.tabId}`);
+                if (res.dissolved.length) {
+                  splitGroups = res.groups;
+                  splitsChanged = true;
+                  for (const item of res.dissolved) {
+                    const splitKey: SidebarWorkItemKey = `split:${item.group.id}`;
+                    const survivorKey: SidebarWorkItemKey | undefined =
+                      item.survivor.kind === "tab" ? `tab:${item.survivor.tabId}`
+                        : item.survivor.kind === "chat" ? `chat:${item.survivor.threadId}`
+                          : item.survivor.kind === "draft" && item.survivor.draftId === MAIN_CHAT_DRAFT_ID ? "draft"
+                            : undefined;
+                    if (sidebarWorkOrder.includes(splitKey)) {
+                      sidebarWorkOrder = survivorKey ? replaceWorkKey(sidebarWorkOrder, splitKey, [survivorKey]) : removeWorkKey(sidebarWorkOrder, splitKey);
+                    }
+                  }
+                }
+                sidebarWorkOrder = removeWorkKey(sidebarWorkOrder, `tab:${pane.tabId}`);
+              }
+            }
+          }
+          if (splitsChanged) writeSplitGroups(splitGroups);
+          if (sidebarWorkOrder !== state.sidebarWorkOrder) writeSidebarWorkOrder(sidebarWorkOrder);
+          return {
+            browserTabs: nextTabs,
+            browserEngine: "electron",
+            browserError: undefined,
+            ...(splitsChanged && { splitGroups }),
+            ...(sidebarWorkOrder !== state.sidebarWorkOrder && { sidebarWorkOrder }),
+          };
+        }));
         const unsubRoute = api.onAppRoute?.((route) => {
           const target = get().popoutTarget;
           if (!target) {
@@ -2129,6 +2325,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
         const unsubMeta = api.onTabMetaChanged?.((browserTabMeta) => set({ browserTabMeta }));
         const unsubBookmarks = api.onBookmarksChanged?.((browserBookmarks) => set({ browserBookmarks }));
         const unsubDownloads = api.onDownloadsChanged?.((browserDownloads) => set({ browserDownloads }));
+        const unsubClosedTabs = api.onClosedTabsChanged?.((browserClosedTabs) => set({ browserClosedTabs }));
         const unsubPrefs = api.onPrefsChanged?.((browserPrefs) => set({ browserPrefs }));
         const unsubExtensions = api.onExtensionsChanged?.((browserExtensions) => set({ browserExtensions }));
         const unsubTargetUrl = api.onTargetUrl?.(({ url }) => set({ browserTargetUrl: url }));
@@ -2145,6 +2342,13 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
             state.activateSplitGroup(activeSplit.id, "right");
           }
         });
+        const unsubOpenSplit = api.onOpenSplit?.(({ sourceTabId, sourceAppId, targetTabId }) => {
+          const state = get();
+          if (state.popoutTarget) return;
+          const left: SplitPaneTarget = sourceAppId ? { kind: "app", appId: sourceAppId } : { kind: "tab", tabId: sourceTabId };
+          const right: SplitPaneTarget = { kind: "tab", tabId: targetTabId };
+          state.splitWith(left, right, { ratio: 0.5, activeSide: "right", activate: true });
+        });
         unbindNativeBrowser = () => {
           unsubTabs();
           unsubRoute?.();
@@ -2158,16 +2362,19 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
           unsubMeta?.();
           unsubBookmarks?.();
           unsubDownloads?.();
+          unsubClosedTabs?.();
           unsubPrefs?.();
           unsubExtensions?.();
           unsubTargetUrl?.();
           unsubOpenSection?.();
           unsubTabFocused?.();
+          unsubOpenSplit?.();
         };
         syncNativeWebApps(api, get().webApps);
         void popouts?.list().then((keys) => { if (get().nativeBrowser === api) set(poppedOutState(keys)); }).catch(() => {});
         void api.listBookmarks?.().then((browserBookmarks) => { if (get().nativeBrowser === api) set({ browserBookmarks }); }).catch(() => {});
         void api.listDownloads?.().then((browserDownloads) => { if (get().nativeBrowser === api) set({ browserDownloads }); }).catch(() => {});
+        void api.listClosedTabs?.().then((browserClosedTabs) => { if (get().nativeBrowser === api) set({ browserClosedTabs }); }).catch(() => {});
         void api.getPrefs?.().then((browserPrefs) => { if (get().nativeBrowser === api) set({ browserPrefs }); }).catch(() => {});
         void api.listExtensions?.().then((browserExtensions) => { if (get().nativeBrowser === api) set({ browserExtensions }); }).catch(() => {});
         void api.getTabMeta?.().then((browserTabMeta) => { if (get().nativeBrowser === api) set({ browserTabMeta }); }).catch(() => {});
@@ -2207,6 +2414,107 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       const canShowBrowserHere = !popout || (popout.kind === "section" && popout.section === "browser");
       if (res.tab && !res.tab.appId && canShowBrowserHere) get().openBrowser(res.tab.tabId);
       else if (!res.tab) get().notify("No recently closed tabs");
+    },
+    restoreClosedTab: async (id) => {
+      const native = get().nativeBrowser;
+      if (native?.restoreClosedTab) {
+        const res = await native.restoreClosedTab(id);
+        set({ browserTabs: openTabs(res.tabs), browserClosedTabs: res.closedTabs });
+        if (res.tab && !res.tab.appId) get().openBrowser(res.tab.tabId);
+        return;
+      }
+      const entry = get().browserClosedTabs.find((c) => c.id === id);
+      if (!entry) return;
+      const opened = await get().openBrowserTab({ url: entry.url, activate: true });
+      set((state) => ({ browserClosedTabs: state.browserClosedTabs.filter((c) => c.id !== id) }));
+      get().openBrowser(opened.tabId);
+    },
+    removeClosedTab: async (id) => {
+      const native = get().nativeBrowser;
+      if (native?.removeClosedTab) {
+        const browserClosedTabs = await native.removeClosedTab(id);
+        set({ browserClosedTabs });
+        return;
+      }
+      set((state) => ({ browserClosedTabs: state.browserClosedTabs.filter((c) => c.id !== id) }));
+    },
+    clearClosedTabs: async () => {
+      const native = get().nativeBrowser;
+      if (native?.clearClosedTabs) {
+        const browserClosedTabs = await native.clearClosedTabs();
+        set({ browserClosedTabs });
+        return;
+      }
+      set({ browserClosedTabs: [] });
+    },
+    tidyIdleChats: (now = Date.now()) => {
+      const state = get();
+      if (state.popoutTarget || state.openChatTabs.length === 0) return { archived: 0, idle: 0 };
+      const activeSplit = activeSplitGroupOf(state);
+      const idleMs = Math.max(1, state.browserPrefs.autoTidyAfterMinutes ?? DEFAULT_BROWSER_PREFS.autoTidyAfterMinutes) * 60_000;
+      const { archivedIds, idleIds, removeIds } = selectChatsToTidy({
+        openChatTabs: state.openChatTabs,
+        threads: state.threads,
+        tasks: state.tasks,
+        runs: state.runs,
+        secretRequests: state.secretRequests,
+        t3Watches: state.t3Watches,
+        activeSplitGroup: activeSplit,
+        section: state.section,
+        activeThreadId: state.chatDraft ? undefined : state.threadId,
+        chatLastActiveAt: state.chatLastActiveAt,
+        now,
+        idleMs,
+        enabled: state.browserPrefs.autoTidyTabs !== false,
+      });
+      if (removeIds.length === 0) return { archived: 0, idle: 0 };
+      const removeSet = new Set(removeIds);
+      set((current) => {
+        const openChatTabs = current.openChatTabs.filter((id) => !removeSet.has(id));
+        writeOpenChatTabs(openChatTabs);
+        let splitGroups = current.splitGroups;
+        let sidebarWorkOrder = current.sidebarWorkOrder;
+        let splitsChanged = false;
+        for (const id of removeIds) {
+          sidebarWorkOrder = removeWorkKey(sidebarWorkOrder, `chat:${id}`);
+          const res = removePaneFromSplits(splitGroups, `chat:${id}`);
+          if (res.dissolved.length) {
+            splitGroups = res.groups;
+            splitsChanged = true;
+            for (const item of res.dissolved) {
+              const splitKey: SidebarWorkItemKey = `split:${item.group.id}`;
+              const survivorKey: SidebarWorkItemKey | undefined =
+                item.survivor.kind === "tab" ? `tab:${item.survivor.tabId}`
+                  : item.survivor.kind === "chat" ? `chat:${item.survivor.threadId}`
+                    : item.survivor.kind === "draft" && item.survivor.draftId === MAIN_CHAT_DRAFT_ID ? "draft"
+                      : undefined;
+              if (sidebarWorkOrder.includes(splitKey)) {
+                sidebarWorkOrder = survivorKey ? replaceWorkKey(sidebarWorkOrder, splitKey, [survivorKey]) : removeWorkKey(sidebarWorkOrder, splitKey);
+              }
+            }
+          }
+        }
+        if (splitsChanged) writeSplitGroups(splitGroups);
+        if (sidebarWorkOrder !== current.sidebarWorkOrder) writeSidebarWorkOrder(sidebarWorkOrder);
+        return {
+          openChatTabs,
+          ...(splitsChanged && { splitGroups }),
+          ...(sidebarWorkOrder !== current.sidebarWorkOrder && { sidebarWorkOrder }),
+          ...(current.threadId && removeSet.has(current.threadId) && current.section !== "agents" ? { threadId: undefined } : {}),
+        };
+      });
+      return { archived: archivedIds.length, idle: idleIds.length };
+    },
+    wrangleIdleNow: async () => {
+      const native = get().nativeBrowser;
+      let tabs = 0;
+      if (native?.wrangleIdleTabs) {
+        const res = await native.wrangleIdleTabs();
+        tabs = res.wrangled;
+        set({ browserTabs: openTabs(res.tabs) });
+      }
+      const chatRes = get().tidyIdleChats();
+      return { tabs, chats: chatRes.archived + chatRes.idle };
     },
     duplicateBrowserTab: async (tabId) => {
       const native = get().nativeBrowser;
@@ -2275,11 +2583,19 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     // `taskId` is the Board's open task: it only shows while `section === "board"`, so leaving the Board keeps it and
     // coming back restores the task exactly as it was. Only `openTask()` (close) or a Back / Forward step clears it.
     navigate: (section) => {
+      const leaving = get();
+      const chatStamp = leaving.section === "agents" && section !== "agents" && leaving.threadId && !leaving.chatDraft
+        ? (() => {
+          const next = touchChatActivity(leaving.chatLastActiveAt, leaving.threadId);
+          writeChatLastActive(next);
+          return { chatLastActiveAt: next };
+        })()
+        : {};
       if (section === "memory") {
-        set({ section: "settings", settingsTab: "memory", sidebarFocused: false, sidebarPeekOpen: false, ...settleNavScope("global") });
+        set({ section: "settings", settingsTab: "memory", sidebarFocused: false, sidebarPeekOpen: false, ...chatStamp, ...settleNavScope("global") });
         return;
       }
-      set({ section, sidebarFocused: false, sidebarPeekOpen: false, ...settleNavScope(isScopedSection(section) ? "item" : "global") });
+      set({ section, sidebarFocused: false, sidebarPeekOpen: false, ...chatStamp, ...settleNavScope(isScopedSection(section) ? "item" : "global") });
     },
     openBrowser: (tabId) => set((state) => {
       const nextId = tabId ?? state.activeBrowserTabId;
@@ -2293,10 +2609,18 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
           writeSplitGroups(splitGroups);
         }
       }
+      const chatStamp = state.section === "agents" && state.threadId && !state.chatDraft
+        ? (() => {
+          const next = touchChatActivity(state.chatLastActiveAt, state.threadId);
+          writeChatLastActive(next);
+          return { chatLastActiveAt: next };
+        })()
+        : {};
       return {
         section: "browser",
         sidebarFocused: false,
         sidebarPeekOpen: false,
+        ...chatStamp,
         ...settleNavScope("item"),
         activeBrowserTabId: nextId,
         splitGroups,
@@ -2322,11 +2646,19 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       }
       const nextUnread = { ...state.appUnread };
       delete nextUnread[activeAppId];
+      const chatStamp = state.section === "agents" && state.threadId && !state.chatDraft
+        ? (() => {
+          const next = touchChatActivity(state.chatLastActiveAt, state.threadId);
+          writeChatLastActive(next);
+          return { chatLastActiveAt: next };
+        })()
+        : {};
       set({
         section: "app",
         activeAppId,
         sidebarFocused: false,
         sidebarPeekOpen: false,
+        ...chatStamp,
         ...settleNavScope("item"),
         appUnread: nextUnread,
         ...(targetTabId !== undefined && { activeAppTabs: { ...state.activeAppTabs, [activeAppId]: targetTabId } }),
@@ -2877,14 +3209,20 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
         const usable = !thread?.handoff && thread?.kind !== "system_internal";
         const openChatTabs = usable
           ? (current.openChatTabs.length === 0 && !current.chatDraft
-            ? resolveOpenChatTabs([], current.threads, threadId, false)
+            ? resolveOpenChatTabs([], current.threads, threadId, false, undefined, { allowEmpty: hasSavedOpenChatTabs() })
             : current.openChatTabs.includes(threadId) ? current.openChatTabs : addOpenChatTab(current.openChatTabs, threadId))
           : current.openChatTabs;
         if (openChatTabs !== current.openChatTabs) writeOpenChatTabs(openChatTabs);
         const sidebarWorkOrder = usable && !current.openChatTabs.includes(threadId) && !splitHit
           ? computePrependWorkOrder(current, `chat:${threadId}`)
           : current.sidebarWorkOrder;
-        return { section: "agents", threadId, messageId, chatDraft: false, openChatTabs, sidebarWorkOrder, splitGroups, sidebarFocused: false, sidebarPeekOpen: false, ...settleNavScope("item") };
+        const now = Date.now();
+        let chatLastActiveAt = touchChatActivity(current.chatLastActiveAt, threadId, now);
+        if (current.section === "agents" && current.threadId && current.threadId !== threadId) {
+          chatLastActiveAt = touchChatActivity(chatLastActiveAt, current.threadId, now);
+        }
+        writeChatLastActive(chatLastActiveAt);
+        return { section: "agents", threadId, messageId, chatDraft: false, openChatTabs, sidebarWorkOrder, splitGroups, chatLastActiveAt, sidebarFocused: false, sidebarPeekOpen: false, ...settleNavScope("item") };
       });
     },
     setChatListFilter: (chatListFilter) => set({ chatListFilter }),

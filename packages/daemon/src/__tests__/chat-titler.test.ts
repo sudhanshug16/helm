@@ -162,6 +162,23 @@ describe("ChatTitler in the daemon", () => {
     } finally { await t.stop(); }
   });
 
+  test("linking a thread to a task while ChatTitler is in flight keeps the task title", async () => {
+    const t = await startDaemon();
+    try {
+      let release!: () => void;
+      const gate = new Promise<void>((r) => (release = r));
+      stubComplete(t, async () => (await gate, { text: '{"title":"Build the proposed project"}', json: { title: "Build the proposed project" } }));
+      const th = await create(t, "Point & Ask · Slack");
+      await t.rpc("threads.send", { threadId: th.id, content: "let's build this" });
+      const task = t.daemon.core.createTask({ title: "ActiveAdmin pickup slot red highlight" }, { actor: "owner" });
+      t.daemon.core.linkThreadToTask(th.id, task.id);
+      expect(titleOf(t, th.id)).toBe(`${task.key}: ActiveAdmin pickup slot red highlight`);
+      release();
+      await t.daemon.chatTitler.waitForIdle();
+      expect(titleOf(t, th.id)).toBe(`${task.key}: ActiveAdmin pickup slot red highlight`);
+    } finally { await t.stop(); }
+  });
+
   test("daemon stop aborts an in-flight title request", async () => {
     const t = await startDaemon();
     let signal: AbortSignal | undefined;

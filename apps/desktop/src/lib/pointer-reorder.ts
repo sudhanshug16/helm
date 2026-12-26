@@ -28,7 +28,7 @@ export type VerticalDropTarget =
   | { kind: "insert"; index: number }
   | { kind: "split"; targetKey: string; index: number };
 
-/** Find which horizontal slot (`0..8`) a pointer X coordinate targets (contains or nearest center). */
+/** Find which horizontal slot (`0..N`) a pointer X coordinate targets (contains or nearest center). */
 export function findHorizontalSlot(clientX: number, rects: readonly HorizontalSlotRect[]): number | undefined {
   if (!rects.length) return undefined;
   let bestSlot = rects[0]!.slot;
@@ -43,6 +43,19 @@ export function findHorizontalSlot(clientX: number, rects: readonly HorizontalSl
     }
   }
   return bestSlot;
+}
+
+/**
+ * Find the horizontal insertion boundary index (`0..rects.length`) for a pointer X coordinate.
+ * `0` = before first tile, `rects.length` = after last tile (Chrome / Arc tab-bar drag behavior).
+ */
+export function findHorizontalInsertIndex(clientX: number, rects: readonly HorizontalSlotRect[]): number {
+  for (let i = 0; i < rects.length; i++) {
+    const rect = rects[i]!;
+    const mid = rect.left + (rect.right - rect.left) / 2;
+    if (clientX < mid) return i;
+  }
+  return rects.length;
 }
 
 /**

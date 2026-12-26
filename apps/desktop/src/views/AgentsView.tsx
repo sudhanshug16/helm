@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
-import { Activity, Archive, ArchiveRestore, ArrowUpRight, Bell, Boxes, Brain, Check, CheckCheck, ChevronDown, ChevronUp, FolderOpen, GitBranch, GitPullRequest, Link2, ListChecks, ListFilter, ListTodo, MessageSquare, Pencil, Plus, Search, Sparkles, SquareKanban, X } from "lucide-react";
+import { Activity, Archive, ArchiveRestore, ArrowUpRight, Bell, Boxes, Brain, Check, CheckCheck, ChevronDown, ChevronUp, Columns2, FolderOpen, GitBranch, GitPullRequest, Link2, ListChecks, ListFilter, ListTodo, MessageSquare, Pencil, Plus, Search, Sparkles, SquareKanban, X } from "lucide-react";
 import { isCanonicalProjectThread, isPRReadyToShip, isTerminalRunStatus, type Attachment, type Project, type ThreadSearchHit, type AgentRole, type Task, type Thread, type ThreadBulkAction, type ThreadId, type ThreadMessage, type MessageDelivery, type MessageId } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { CopyDebugLinkButton } from "../components/CopyDebugLinkButton";
@@ -27,7 +27,8 @@ import { useIsDeveloperMode } from "../lib/dev-mode";
 import { CHAT_SEARCH_DRAFT, useDraft } from "../lib/drafts";
 import { resolveOpenChatTabs } from "../lib/open-chat-tabs";
 import { chatIdFor, postMessage } from "../lib/post-message";
-import { dateTime, shortTime, taskStatuses } from "../lib/presentation";
+import { dateTime, isMac, shortTime, taskStatuses } from "../lib/presentation";
+import { MAIN_CHAT_DRAFT_ID } from "../lib/split-tabs";
 import { isT3WatchLive, liveT3ThreadIds, primaryT3Watch, t3WatchesForThread, t3WatchPhase, t3WatchShortLabel, waitingT3ThreadIds } from "../lib/t3-watches";
 import { linksForTask, linksForThread, visibleThreadLinks } from "../lib/thread-links";
 import {
@@ -253,8 +254,13 @@ function ChatCanvas({ canvasRef, role, thread, project, projectMemoryCount = 0, 
   useThreadRead(thread?.id);
   const taskId = draft ? undefined : thread?.taskId;
   const archived = thread?.status === "archived";
-  const title = draft ? "New chat" : project ? project.name : isMain || !thread ? "Chat"
-    : thread.kind === "task_thread" && linkedTask ? linkedTask.title : chatLabel(thread, firstMessage).title;
+  const isPrimaryTaskChat = Boolean(linkedTask && thread && (thread.kind === "task_thread" || linkedTask.threadId === thread.id));
+  const rawTitle = draft ? "New chat" : project ? project.name : isMain || !thread ? "Chat"
+    : isPrimaryTaskChat && linkedTask ? linkedTask.title
+    : chatLabel(thread, firstMessage, linkedTask).title;
+  const title = taskId && linkedTask && rawTitle.startsWith(`${linkedTask.key}: `)
+    ? rawTitle.slice(linkedTask.key.length + 2)
+    : rawTitle;
   const showTaskPanel = Boolean(taskId && onToggleTask && taskExpanded);
   const showProjectPanel = Boolean(project && projectContextExpanded);
   const taskDockedTop = showTaskPanel && taskPlacement === "top";
@@ -494,7 +500,7 @@ export function ChatMassActionBar({ filter, count, canMarkRead, canArchive, busy
 export function AgentsView({ initialAllChatsOpen = false }: { initialAllChatsOpen?: boolean } = {}) {
   const { role, threads, threadId, openThread, openTask, openChat, call, tasks, projects, matters, openProjectModal, session, secretRequests, runs, t3Watches,
     filter, setFilter, chatListNonce, bulkUpdateThreads, unarchiveThread, notify, draft, startNewChat,
-    openChatTabs, closeChatTab, closeChatDraft, setOpenChatTabs, navModHeld, popoutTarget } = useHelmStore(useShallow((state) => ({
+    openChatTabs, closeChatTab, closeChatDraft, setOpenChatTabs, navModHeld, popoutTarget, openSplitPicker } = useHelmStore(useShallow((state) => ({
     role: defaultRoleOf(state), threads: state.threads, threadId: state.threadId,
     openThread: state.openThread, openTask: state.openTask, openChat: state.openChat, call: state.call,
     tasks: state.tasks, projects: state.projects, matters: state.matters, openProjectModal: state.openProjectModal, session: state.session,
@@ -503,7 +509,7 @@ export function AgentsView({ initialAllChatsOpen = false }: { initialAllChatsOpe
     bulkUpdateThreads: state.bulkUpdateThreads, unarchiveThread: state.unarchiveThread, notify: state.notify,
     draft: state.chatDraft, startNewChat: state.startNewChat,
     openChatTabs: state.openChatTabs, closeChatTab: state.closeChatTab, closeChatDraft: state.closeChatDraft, setOpenChatTabs: state.setOpenChatTabs,
-    navModHeld: state.navModHeld, popoutTarget: state.popoutTarget,
+    navModHeld: state.navModHeld, popoutTarget: state.popoutTarget, openSplitPicker: state.openSplitPicker,
   })));
   const developerMode = useIsDeveloperMode();
   const [allChatsOpen, setAllChatsOpen] = useState(initialAllChatsOpen);
@@ -950,6 +956,20 @@ export function AgentsView({ initialAllChatsOpen = false }: { initialAllChatsOpe
           ) : undefined}
           sessionButton={!popoutTarget ? (
             <>
+              {(draft || current) && (
+                <button
+                  type="button"
+                  data-no-drag
+                  data-toolbar-split-view
+                  aria-label="Open in split view"
+                  title={`Open in split view (${isMac ? "⇧⌘\\" : "Ctrl+Shift+\\"})`}
+                  onClick={() => openSplitPicker(draft ? { kind: "draft", draftId: MAIN_CHAT_DRAFT_ID } : current ? { kind: "chat", threadId: current.id } : undefined)}
+                  className="no-drag btn btn-ghost ml-0.5 h-7 gap-1 px-2 text-xs text-fg-2 hover:text-fg"
+                >
+                  <Columns2 size={12} />
+                  <span>Split</span>
+                </button>
+              )}
               <button
                 type="button"
                 data-no-drag

@@ -50,6 +50,11 @@ export const IPC = {
   browserCloseRight: "helm:browser:close-right",
   browserSleepTab: "helm:browser:sleep-tab",
   browserSleepIdleTabs: "helm:browser:sleep-idle-tabs",
+  browserWrangleIdleTabs: "helm:browser:wrangle-idle-tabs",
+  browserClosedTabsList: "helm:browser:closed-tabs:list",
+  browserClosedTabsRestore: "helm:browser:closed-tabs:restore",
+  browserClosedTabsRemove: "helm:browser:closed-tabs:remove",
+  browserClosedTabsClear: "helm:browser:closed-tabs:clear",
   browserPrint: "helm:browser:print",
   browserTabMeta: "helm:browser:tab-meta",
   browserBookmarksList: "helm:browser:bookmarks:list",
@@ -154,6 +159,7 @@ export const EVENTS = {
   browserTabMetaChanged: "helm-browser-tab-meta",
   browserBookmarksChanged: "helm-browser-bookmarks-changed",
   browserDownloadsChanged: "helm-browser-downloads-changed",
+  browserClosedTabsChanged: "helm-browser-closed-tabs-changed",
   browserPrefsChanged: "helm-browser-prefs-changed",
   browserExtensionsChanged: "helm-browser-extensions-changed",
   browserTargetUrl: "helm-browser-target-url",
@@ -166,6 +172,8 @@ export const EVENTS = {
   browserTabContextAction: "helm-browser-tab-context-action",
   /** A visible native tab received focus (used to sync active pane highlight in Split Tabs). */
   browserTabFocused: "helm-browser-tab-focused",
+  /** Webpage right-click → Open Link in Split Tab: pair `targetTabId` beside `sourceTabId` / `sourceAppId`. */
+  browserOpenSplit: "helm-browser-open-split",
   /** Main → shell: a Slack tab's signed-in session appeared or changed (payload holds secrets: forward to the pod only). */
   slackSessionDetected: "helm-slack-session-detected",
   /** Main → overlay page: the latest render state. */

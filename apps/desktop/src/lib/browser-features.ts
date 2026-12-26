@@ -27,9 +27,17 @@ export interface BrowserPrefs {
   memorySaver: boolean;
   /** Idle minutes before a background tab is put to sleep (default 15). */
   sleepAfterMinutes: number;
+  /** Automatically close idle regular browser tabs and tidy idle sidebar chats (default true). */
+  autoTidyTabs: boolean;
+  /** Idle minutes before an inactive regular tab or unactioned sidebar chat is auto-tidied (default 60). */
+  autoTidyAfterMinutes: number;
+  /** Minimum number of regular browser tabs to keep open before auto-closing idle ones (default 4). */
+  autoTidyMinTabs: number;
 }
 
 export const SLEEP_AFTER_OPTIONS = [5, 15, 30, 60] as const;
+export const AUTO_TIDY_AFTER_OPTIONS = [30, 60, 120, 240, 480] as const;
+export const AUTO_TIDY_MIN_TABS_OPTIONS = [0, 2, 4, 6, 8, 10] as const;
 
 export const DEFAULT_BROWSER_PREFS: BrowserPrefs = {
   searchEngine: "google",
@@ -37,7 +45,21 @@ export const DEFAULT_BROWSER_PREFS: BrowserPrefs = {
   restoreSession: true,
   memorySaver: true,
   sleepAfterMinutes: 15,
+  autoTidyTabs: true,
+  autoTidyAfterMinutes: 60,
+  autoTidyMinTabs: 4,
 };
+
+export interface ClosedTabEntry {
+  id: string;
+  url: string;
+  title: string;
+  favIconUrl?: string;
+  closedAt: string;
+  /** `"wrangled"` when closed automatically after inactivity, `"manual"` when closed by the user. */
+  reason: "wrangled" | "manual";
+  pinned?: boolean;
+}
 
 export interface BrowserBookmark {
   id: string;

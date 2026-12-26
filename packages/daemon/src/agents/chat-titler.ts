@@ -177,6 +177,11 @@ export class ChatTitler {
       logger.debug("chat title rejected", { area: "chat_title", threadId: thread.id, raw: raw.slice(0, 120) });
       return;
     }
+    const latest = core.getThread(thread.id);
+    if (!latest || latest.taskId || latest.status === "archived") {
+      logger.debug("chat title skipped: thread linked to task or archived meanwhile", { area: "chat_title", threadId: thread.id });
+      return;
+    }
     // Compare-and-set: never clobber a title that changed while the model was thinking.
     const updated = core.retitleThread(thread.id, title, { ifTitle: placeholder });
     logger.debug(updated ? "chat titled" : "chat title skipped: renamed meanwhile", { area: "chat_title", threadId: thread.id });

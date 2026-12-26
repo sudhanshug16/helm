@@ -439,12 +439,22 @@ export class ThreadRepository {
       const now = nowOf(this.ctx);
       const autoArchive =
         input.autoArchiveOnTaskLand ?? (kind === "side_chat" && !!input.taskId && Boolean(role?.autoArchiveSideChats));
+      const targetTask = kind === "side_chat" && input.taskId && !input.branchFromMessageId
+        ? this.ctx.db.get<{ key_num: number; title: string; thread_id: string | null }>(
+          "SELECT key_num, title, thread_id FROM tasks WHERE id = ?",
+          input.taskId,
+        )
+        : undefined;
+      const becomesPrimary = Boolean(targetTask && !targetTask.thread_id);
+      const initialTitle = becomesPrimary && targetTask && !input.title?.trim()
+        ? `T-${targetTask.key_num}: ${targetTask.title}`
+        : (input.title ?? "");
       this.ctx.oplog.commit("threads", id, "upsert", {
         id,
         role_id: role?.id ?? ThreadRepository.UNASSIGNED_TASK_ROLE_ID,
         task_id: input.taskId ?? null,
         project_id: input.projectId ?? null,
-        title: input.title ?? "",
+        title: initialTitle,
         kind,
         ...(input.handoff && { handoff_json: JSON.stringify(input.handoff) }),
         parent_thread_id: input.parentThreadId ?? null,
@@ -459,8 +469,7 @@ export class ThreadRepository {
       }, opts);
       if (input.parentThreadId && input.branchFromMessageId) {
         this.copyHistory(input.parentThreadId, input.branchFromMessageId, id);
-      } else if (kind === "side_chat" && input.taskId
-        && !this.ctx.db.get<{ thread_id: string | null }>("SELECT thread_id FROM tasks WHERE id = ?", input.taskId)?.thread_id) {
+      } else if (becomesPrimary && input.taskId) {
         // Same rule as `linkTask`: a task without a chat opens the one started for it. A fork never takes over.
         this.ctx.oplog.commit("tasks", input.taskId, "patch", { thread_id: id });
       }
@@ -684,19 +693,34 @@ export class ThreadRepository {
     if (thread.kind === "task_thread") throw badRequest("a task's dedicated thread stays linked to its task");
     if (isCanonicalProjectThread(thread)) throw badRequest("a project's canonical chat cannot be linked to a task");
     if (thread.kind !== "side_chat") throw badRequest(`a ${thread.kind} thread cannot be linked to a task`);
-    const taskRow = (id: string) => this.ctx.db.get<{ id: string; thread_id: string | null }>("SELECT id, thread_id FROM tasks WHERE id = ?", id);
-    if (taskId !== null && !taskRow(taskId)) throw notFound("task", taskId);
+    const taskRow = (id: string) => this.ctx.db.get<{ id: string; key_num: number; title: string; thread_id: string | null }>(
+      "SELECT id, key_num, title, thread_id FROM tasks WHERE id = ?",
+      id,
+    );
+    const targetTask = taskId !== null ? taskRow(taskId) : undefined;
+    if (taskId !== null && !targetTask) throw notFound("task", taskId);
     return this.ctx.db.tx(() => {
       const prevTaskId = thread.taskId;
+      const becomesPrimary = Boolean(targetTask && (!targetTask.thread_id || targetTask.thread_id === threadId));
+      const canonicalTitle = targetTask ? `T-${targetTask.key_num}: ${targetTask.title}` : undefined;
       if (prevTaskId === (taskId ?? undefined)) {
-        if (taskId !== null && !taskRow(taskId)?.thread_id) this.ctx.oplog.commit("tasks", taskId, "patch", { thread_id: thread.id });
+        if (taskId !== null && targetTask && !targetTask.thread_id) {
+          this.ctx.oplog.commit("tasks", taskId, "patch", { thread_id: thread.id });
+        }
+        if (becomesPrimary && canonicalTitle && thread.title !== canonicalTitle) {
+          this.ctx.oplog.commit("threads", threadId, "patch", { title: canonicalTitle });
+        }
         return { thread: this.require(threadId), taskId: (taskId ?? null) as TaskId | null };
       }
-      this.ctx.oplog.commit("threads", threadId, "patch", { task_id: taskId, updated_at: nowOf(this.ctx) });
+      this.ctx.oplog.commit("threads", threadId, "patch", {
+        task_id: taskId,
+        updated_at: nowOf(this.ctx),
+        ...(becomesPrimary && canonicalTitle && thread.title !== canonicalTitle ? { title: canonicalTitle } : {}),
+      });
       if (prevTaskId && taskRow(prevTaskId)?.thread_id === threadId) {
         this.ctx.oplog.commit("tasks", prevTaskId, "patch", { thread_id: null });
       }
-      if (taskId !== null && !taskRow(taskId)?.thread_id) {
+      if (taskId !== null && targetTask && !targetTask.thread_id) {
         this.ctx.oplog.commit("tasks", taskId, "patch", { thread_id: threadId });
       }
       return compact({ thread: this.require(threadId), taskId: taskId as TaskId | null, previousTaskId: prevTaskId });
@@ -727,16 +751,17 @@ export class ThreadRepository {
   }
 
   /**
-   * Reconcile any stale `task_thread` titles in SQLite with their live `T-<n>: <task.title>`
-   * (e.g. tasks renamed before task-title sync existed, including shipped/archived tasks).
-   * No-op with zero oplog writes when everything already matches.
+   * Reconcile any stale primary task chat titles in SQLite with their live `T-<n>: <task.title>`
+   * (covers both dedicated `task_thread`s and `side_chat`s promoted to `tasks.thread_id`, including
+   * shipped/archived tasks). No-op with zero oplog writes when everything already matches.
    */
   syncTaskThreadTitles(): number {
     const stale = this.ctx.db.all<{ id: string; expected: string }>(
       `SELECT t.id, ('T-' || k.key_num || ': ' || k.title) AS expected
        FROM threads t
        JOIN tasks k ON k.id = t.task_id
-       WHERE t.kind = 'task_thread' AND t.title != ('T-' || k.key_num || ': ' || k.title)`,
+       WHERE (t.kind = 'task_thread' OR k.thread_id = t.id)
+         AND t.title != ('T-' || k.key_num || ': ' || k.title)`,
     );
     if (stale.length === 0) return 0;
     this.ctx.db.tx(() => {
@@ -843,13 +868,37 @@ export class ThreadRepository {
     });
   }
 
-  /** Archive the active side chats linked to a task that opted into auto-archive. Returns archived ids. */
+  /**
+   * Archive all active threads linked to a task when it lands (`shipped` or `archived`):
+   * - Always archives the task's canonical `task_thread`.
+   * - Archives any linked `side_chat` that opted into `auto_archive_on_task_land`.
+   * Returns archived thread ids.
+   */
   autoArchiveForTask(taskId: string): ThreadId[] {
     const rows = this.ctx.db.all<{ id: string }>(
-      `SELECT id FROM threads WHERE task_id = ? AND status = 'active' AND kind = 'side_chat'
-         AND auto_archive_on_task_land = 1 ORDER BY created_at`,
+      `SELECT id FROM threads WHERE task_id = ? AND status = 'active'
+         AND (kind = 'task_thread' OR (kind = 'side_chat' AND auto_archive_on_task_land = 1))
+         ORDER BY created_at`,
       taskId,
     );
+    return this.ctx.db.tx(() => rows.map((r) => this.archive(r.id).id));
+  }
+
+  /**
+   * One-time backfill for pods upgrading from versions that only auto-archived `side_chat`s:
+   * archives any still-active `task_thread` (or auto-archivable `side_chat`) whose task is
+   * already `shipped` or `archived`. Commits through the oplog so mesh peers replicate cleanly.
+   */
+  archiveLandedTaskThreads(): ThreadId[] {
+    const rows = this.ctx.db.all<{ id: string }>(
+      `SELECT th.id FROM threads th
+         JOIN tasks t ON t.id = th.task_id
+        WHERE th.status = 'active'
+          AND t.status IN ('shipped', 'archived')
+          AND (th.kind = 'task_thread' OR (th.kind = 'side_chat' AND th.auto_archive_on_task_land = 1))
+        ORDER BY th.created_at`,
+    );
+    if (rows.length === 0) return [];
     return this.ctx.db.tx(() => rows.map((r) => this.archive(r.id).id));
   }
 

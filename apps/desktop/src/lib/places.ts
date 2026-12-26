@@ -261,7 +261,7 @@ export function unpinPlace(
   };
 }
 
-/** Swap or move a place from `fromSlot` to `toSlot` explicitly (e.g. via drag-and-drop). */
+/** Swap two slots in place (used for adjacent Move left / Move right). */
 export function swapPlaceSlots(
   state: PinnedPlacesState,
   currentResolvedSlots: readonly (PlaceKey | null)[],
@@ -277,6 +277,32 @@ export function swapPlaceSlots(
   slots[toSlot] = a;
   slots[fromSlot] = b;
   return { ...state, slots: normalizeSlots(slots), seeded: true };
+}
+
+/**
+ * Slide-insert a place from `fromSlot` to insertion boundary `insertIndex` (`0..visibleLen`),
+ * shifting intermediate places by 1 like browser tabs instead of swapping endpoints.
+ */
+export function movePlaceSlot(
+  state: PinnedPlacesState,
+  currentResolvedSlots: readonly (PlaceKey | null)[],
+  fromSlot: number,
+  insertIndex: number,
+): PinnedPlacesState {
+  const slots = normalizeSlots(currentResolvedSlots);
+  const visibleEnd = Math.max(fromSlot + 1, slots.findLastIndex(Boolean) + 1);
+  if (fromSlot < 0 || fromSlot >= visibleEnd || !slots[fromSlot]) {
+    return { ...state, slots, seeded: true };
+  }
+  const clampedInsert = Math.max(0, Math.min(visibleEnd, Math.floor(insertIndex)));
+  if (clampedInsert === fromSlot || clampedInsert === fromSlot + 1) {
+    return { ...state, slots, seeded: true };
+  }
+  const head = slots.slice(0, visibleEnd);
+  const [moved] = head.splice(fromSlot, 1);
+  const adjusted = fromSlot < clampedInsert ? clampedInsert - 1 : clampedInsert;
+  head.splice(adjusted, 0, moved!);
+  return { ...state, slots: normalizeSlots(head), seeded: true };
 }
 
 /**

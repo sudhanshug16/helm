@@ -4,7 +4,7 @@ import {
   helmAgentTemplate, newId, nowIso, PodBrowserTab, type AgentId, type AgentRole, type Thread, type ThreadId, type WebApp,
 } from "@helm/protocol";
 import { FocusController } from "../../electron/focus-controller";
-import { installMockElectron } from "./mock-electron";
+import { installMockElectron, mockMenuPopups } from "./mock-electron";
 
 installMockElectron();
 import { handleBrowserShortcut, handleSplitFocusShortcut } from "../components/AppShell";
@@ -12,6 +12,7 @@ import { runBrowserTabMenuAction } from "../components/BrowserTabMenu";
 import { nativeViewportHidden } from "../components/NativeOverlay";
 import { SplitStage } from "../components/SplitStage";
 import { WorkSidebarContent } from "../components/WorkSidebar";
+import { BrowserView } from "../views/BrowserView";
 import { findVerticalDropTarget } from "../lib/pointer-reorder";
 import {
   activeSplitGroupOf, activeSplitTargetOf, createOrUpdateSplit, promoteDraftInSplits, readSplitGroups,
@@ -170,28 +171,34 @@ describe("Split Tabs model", () => {
     })).toEqual([10, 1]);
   });
 
-  test("persists valid split groups and ignores corrupted entries on reload", () => {
-    const prevStorage = (globalThis as { localStorage?: Storage }).localStorage;
+  test("persists valid split groups, skips transient pickers, and ignores corrupted entries on reload", () => {
+    const desc = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
     const mem = new Map<string, string>();
-    (globalThis as { localStorage?: Storage }).localStorage = {
+    const fakeStorage = {
       getItem: (k: string) => mem.get(k) ?? null,
       setItem: (k: string, v: string) => { mem.set(k, String(v)); },
       removeItem: (k: string) => { mem.delete(k); },
       clear: () => { mem.clear(); },
       key: (i: number) => [...mem.keys()][i] ?? null,
       get length() { return mem.size; },
-    };
+    } as Storage;
+    if (typeof localStorage === "undefined") {
+      Object.defineProperty(globalThis, "localStorage", { value: fakeStorage, configurable: true, writable: true });
+    }
     try {
       const c1 = makeThread("Persist");
-      writeSplitGroups([{ id: "sp_1", left: { kind: "tab", tabId: 9 }, right: { kind: "chat", threadId: c1.id }, ratio: 0.6, activeSide: "right", createdAt: 1 }]);
+      writeSplitGroups([
+        { id: "sp_1", left: { kind: "tab", tabId: 9 }, right: { kind: "chat", threadId: c1.id }, ratio: 0.6, activeSide: "right", createdAt: 1 },
+        { id: "sp_pick", left: { kind: "tab", tabId: 10 }, right: { kind: "picker", pickerId: "pick_1" }, ratio: 0.5, activeSide: "right", createdAt: 2 },
+      ]);
       expect(readSplitGroups()).toEqual([
         { id: "sp_1", left: { kind: "tab", tabId: 9 }, right: { kind: "chat", threadId: c1.id }, ratio: 0.6, activeSide: "right", createdAt: 1 },
       ]);
       localStorage.setItem(SPLIT_TABS_STORAGE_KEY, JSON.stringify([{ bad: true }, { id: "dup", left: { kind: "tab", tabId: 9 }, right: { kind: "tab", tabId: 9 } }]));
       expect(readSplitGroups()).toEqual([]);
     } finally {
-      if (prevStorage === undefined) delete (globalThis as { localStorage?: Storage }).localStorage;
-      else (globalThis as { localStorage?: Storage }).localStorage = prevStorage;
+      if (!desc) delete (globalThis as { localStorage?: Storage }).localStorage;
+      else localStorage.removeItem(SPLIT_TABS_STORAGE_KEY);
     }
   });
 
@@ -384,12 +391,104 @@ describe("Interactive Split Tabs & Middle-click close", () => {
       right: { kind: "tab", tabId: 402 },
     });
 
-    // Browser tab menu "split" action also pairs cleanly with active view (and refuses on Board!)
+    // Right-clicking "Open in split view" on a tab from Board (or on the active tab itself) opens the Split Picker — never fails silently!
     useHelmStore.getState().separateSplitGroup(useHelmStore.getState().splitGroups[0]!.id);
     useHelmStore.getState().navigate("board");
     runBrowserTabMenuAction("split", t2);
+    expect(useHelmStore.getState().splitGroups).toHaveLength(1);
+    expect(useHelmStore.getState().splitGroups[0]).toMatchObject({
+      left: { kind: "tab", tabId: 402 },
+      right: { kind: "picker" },
+    });
+    // Closing the picker leaves t2 full-width cleanly
+    useHelmStore.getState().closeSplitPane(useHelmStore.getState().splitGroups[0]!.id, "right");
     expect(useHelmStore.getState().splitGroups).toHaveLength(0);
-    expect(useHelmStore.getState().notices[0]).toContain("split view");
+    // Right-clicking the currently active tab itself ALSO opens the Split Picker!
+    useHelmStore.getState().openBrowser(402);
+    runBrowserTabMenuAction("split", t2);
+    expect(useHelmStore.getState().splitGroups).toHaveLength(1);
+    expect(useHelmStore.getState().splitGroups[0]?.right.kind).toBe("picker");
+  });
+
+  test("Split toolbar button & SplitPickerPane let user pick an open chat/tab, create a new chat, open a URL, or cancel with Esc", async () => {
+    const t1 = makeTab({ tabId: 601, title: "Linear" });
+    const t2 = makeTab({ tabId: 602, title: "Stripe Docs" });
+    const c1 = makeThread("Billing design");
+    const openedUrls: string[] = [];
+    useHelmStore.setState({
+      mode: "live",
+      section: "browser",
+      activeBrowserTabId: 601,
+      browserTabs: [t1, t2],
+      webApps: [slackApp],
+      threads: [c1],
+      openChatTabs: [c1.id],
+      roles: [role],
+      defaultRoleId: roleId,
+      openBrowserTab: (async (input?: { url?: string }) => {
+        const nextTab = makeTab({ tabId: 603, url: input?.url ?? "about:blank", title: input?.url ?? "New tab" });
+        if (input?.url) openedUrls.push(input.url);
+        useHelmStore.setState((s) => ({ browserTabs: [...s.browserTabs, nextTab] }));
+        return nextTab;
+      }) as unknown as HelmState["openBrowserTab"],
+    });
+
+    // Clicking the visible Split button in BrowserView opens the interactive Split Picker beside t1
+    const browserMount = await dom.mount(<BrowserView />);
+    const splitBtn = browserMount.container.querySelector<HTMLButtonElement>("[data-toolbar-split-view]");
+    expect(splitBtn).toBeTruthy();
+    await click(splitBtn!);
+    expect(useHelmStore.getState().splitGroups).toHaveLength(1);
+    expect(useHelmStore.getState().splitGroups[0]).toMatchObject({
+      left: { kind: "tab", tabId: 601 },
+      right: { kind: "picker" },
+    });
+    await dom.cleanup();
+
+    // Render SplitStage with the active SplitPickerPane and pick existing chat `c1`
+    const pickerGroup = useHelmStore.getState().splitGroups[0]!;
+    const stage1 = await dom.mount(<SplitStage group={pickerGroup} />);
+    expect(stage1.container.querySelector(`[data-split-picker-pane="${pickerGroup.id}"]`)).toBeTruthy();
+    const chatOption = stage1.container.querySelector<HTMLButtonElement>(`[data-split-picker-option="chat:${c1.id}"]`);
+    expect(chatOption).toBeTruthy();
+    await click(chatOption!);
+    expect(useHelmStore.getState().splitGroups[0]).toMatchObject({
+      left: { kind: "tab", tabId: 601 },
+      right: { kind: "chat", threadId: c1.id },
+    });
+    await dom.cleanup();
+
+    // Open Split Picker again on t2, type a direct URL + Enter → opens new browser tab straight into the split pane!
+    useHelmStore.getState().openSplitPicker({ kind: "tab", tabId: 602 });
+    const pickerGroup2 = useHelmStore.getState().splitGroups.find((g) => g.left.kind === "tab" && g.left.tabId === 602)!;
+    const stage2 = await dom.mount(<SplitStage group={pickerGroup2} />);
+    const input = stage2.container.querySelector<HTMLInputElement>("[data-split-picker-input]")!;
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, "value")!.set!;
+      setter.call(input, "example.com");
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await act(async () => {
+      input.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(openedUrls).toEqual(["https://example.com/"]);
+    expect(useHelmStore.getState().splitGroups.find((g) => g.id === pickerGroup2.id)).toMatchObject({
+      left: { kind: "tab", tabId: 602 },
+      right: { kind: "tab", tabId: 603 },
+    });
+    await dom.cleanup();
+
+    // Pressing Escape inside SplitPickerPane cancels cleanly
+    useHelmStore.getState().separateSplitGroup(pickerGroup2.id);
+    useHelmStore.getState().openSplitPicker({ kind: "tab", tabId: 602 });
+    const pickerGroup3 = useHelmStore.getState().splitGroups.find((g) => g.left.kind === "tab" && g.left.tabId === 602)!;
+    const stage3 = await dom.mount(<SplitStage group={pickerGroup3} />);
+    const input3 = stage3.container.querySelector<HTMLInputElement>("[data-split-picker-input]")!;
+    await act(async () => {
+      input3.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    });
+    expect(useHelmStore.getState().splitGroups.some((g) => g.id === pickerGroup3.id)).toBe(false);
   });
 
   test("SplitStage renders dual panes, ⌥⌘←/→ switches focus, and ⌘W closes ONLY the focused pane", async () => {
@@ -538,5 +637,80 @@ describe("BrowserManager multi-pane Split Tab views", () => {
     expect(view1.getVisible()).toBe(true);
     expect(view2.getVisible()).toBe(false);
     expect(mgr.visibleId).toBe(1);
+  });
+
+  test("webpage link context menu exposes 'Open Link in Split Tab' next to 'Open Link in New Tab' and emits helm-browser-open-split", async () => {
+    const { BrowserManager } = await import("../../electron/browser-manager");
+    const proto = BrowserManager.prototype as unknown as Record<string, (...args: unknown[]) => unknown>;
+    const sent: { channel: string; payload: unknown }[] = [];
+    const openedCalls: unknown[] = [];
+
+    const win = {
+      isDestroyed: () => false,
+      webContents: {
+        isDestroyed: () => false,
+        send: (channel: string, payload: unknown) => sent.push({ channel, payload }),
+      },
+    };
+    const t1 = {
+      info: makeTab({ tabId: 11, url: "https://github.com/noscrubs", title: "GitHub" }),
+      view: {
+        webContents: {
+          isDestroyed: () => false,
+          isLoading: () => false,
+          navigationHistory: { canGoBack: () => false, canGoForward: () => false, goBack: () => {}, goForward: () => {} },
+          reload: () => {},
+          stop: () => {},
+          print: () => {},
+          inspectElement: () => {},
+          copy: () => {},
+          cut: () => {},
+          paste: () => {},
+          selectAll: () => {},
+        },
+      },
+      lastActiveAt: 0,
+      generation: 0,
+      meta: { zoomFactor: 1, audible: false, muted: false },
+    };
+    const mgr = Object.assign(Object.create(BrowserManager.prototype), {
+      disposed: false,
+      win,
+      tabs: new Map([[11, t1]]),
+      popouts: new Map(),
+      webApps: [],
+      extensions: { getContextMenuItems: () => [] },
+      list: () => [t1.info],
+      broadcast: (channel: string, payload: unknown) => sent.push({ channel, payload }),
+      openTab: (input: unknown) => {
+        openedCalls.push(input);
+        return { tab: makeTab({ tabId: 12, url: "https://github.com/noscrubs/pull/99" }) };
+      },
+      storage: { getPrefs: () => ({ searchEngine: "google" }) },
+    });
+
+    mockMenuPopups.length = 0;
+    (proto.contextMenu as (tab: unknown, params: unknown) => void).call(mgr, t1, {
+      linkURL: "https://github.com/noscrubs/pull/99",
+      selectionText: "",
+      isEditable: false,
+      editFlags: {},
+      x: 100,
+      y: 200,
+    });
+    const popup = mockMenuPopups.at(-1)!;
+    const labels = popup.template.map((item) => item.label);
+    const newTabIdx = labels.indexOf("Open Link in New Tab");
+    const splitTabIdx = labels.indexOf("Open Link in Split Tab");
+    expect(newTabIdx).toBeGreaterThanOrEqual(0);
+    expect(splitTabIdx).toBe(newTabIdx + 1);
+
+    // Triggering "Open Link in Split Tab" opens the URL in a new tab and notifies the shell to pair it beside tab 11!
+    (popup.template[splitTabIdx]!.click as () => void)();
+    expect(openedCalls).toEqual([{ url: "https://github.com/noscrubs/pull/99", activate: true }]);
+    expect(sent).toContainEqual({
+      channel: "helm-browser-open-split",
+      payload: { sourceTabId: 11, targetTabId: 12 },
+    });
   });
 });

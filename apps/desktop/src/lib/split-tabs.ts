@@ -12,6 +12,7 @@ export type SplitPaneTarget =
   | { kind: "tab"; tabId: number }
   | { kind: "chat"; threadId: ThreadId }
   | { kind: "draft"; draftId: string }
+  | { kind: "picker"; pickerId: string }
   | { kind: "app"; appId: string }
   | { kind: "studio"; studioAppId: string; title?: string };
 
@@ -19,6 +20,7 @@ export type SplitPaneKey =
   | `tab:${number}`
   | `chat:${ThreadId}`
   | `draft:${string}`
+  | `picker:${string}`
   | `app:${string}`
   | `studio:${string}`;
 
@@ -49,6 +51,7 @@ export function splitPaneKey(pane: SplitPaneTarget): SplitPaneKey {
     case "tab": return `tab:${pane.tabId}`;
     case "chat": return `chat:${pane.threadId}`;
     case "draft": return `draft:${pane.draftId}`;
+    case "picker": return `picker:${pane.pickerId}`;
     case "app": return `app:${pane.appId}`;
     case "studio": return `studio:${pane.studioAppId}`;
   }
@@ -59,7 +62,7 @@ export function otherSplitSide(side: SplitSide): SplitSide {
 }
 
 export function isSidebarPane(pane: SplitPaneTarget): boolean {
-  return pane.kind === "tab" || pane.kind === "chat" || pane.kind === "draft";
+  return pane.kind === "tab" || pane.kind === "chat" || pane.kind === "draft" || pane.kind === "picker";
 }
 
 export function isPlacePane(pane: SplitPaneTarget): boolean {
@@ -109,6 +112,10 @@ export function makeSplitDraftId(now = Date.now()): string {
   return `draft_${now.toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
 }
 
+export function makeSplitPickerId(now = Date.now()): string {
+  return `pick_${now.toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+}
+
 function isValidSplitPane(value: unknown): value is SplitPaneTarget {
   if (!value || typeof value !== "object") return false;
   const v = value as Record<string, unknown>;
@@ -156,8 +163,10 @@ export function readSplitGroups(): SplitGroup[] {
 export function writeSplitGroups(groups: readonly SplitGroup[]): void {
   try {
     if (typeof localStorage === "undefined") return;
-    if (groups.length === 0) localStorage.removeItem(SPLIT_TABS_STORAGE_KEY);
-    else localStorage.setItem(SPLIT_TABS_STORAGE_KEY, JSON.stringify(groups));
+    // Never persist transient picker panes across app reloads.
+    const persistable = groups.filter((g) => g.left.kind !== "picker" && g.right.kind !== "picker");
+    if (persistable.length === 0) localStorage.removeItem(SPLIT_TABS_STORAGE_KEY);
+    else localStorage.setItem(SPLIT_TABS_STORAGE_KEY, JSON.stringify(persistable));
   } catch {
     /* ignore storage errors */
   }
@@ -280,6 +289,44 @@ export function removePaneFromSplits(
   return { groups: next, dissolved };
 }
 
+/** Replace one side of a split group with `replacement` (e.g. when a Split Picker chooses its target). */
+export function replaceSplitSide(
+  groups: readonly SplitGroup[],
+  groupId: string,
+  side: SplitSide,
+  replacement: SplitPaneTarget,
+  opts: { activeSide?: SplitSide } = {},
+): { groups: SplitGroup[]; group?: SplitGroup; displaced: SplitPaneTarget[] } {
+  const target = groups.find((g) => g.id === groupId);
+  if (!target) return { groups: [...groups], displaced: [] };
+  const anchor = target[otherSplitSide(side)];
+  const repKey = splitPaneKey(replacement);
+  if (splitPaneKey(anchor) === repKey) return { groups: [...groups], displaced: [] };
+
+  const displaced: SplitPaneTarget[] = [];
+  const next: SplitGroup[] = [];
+  let updated: SplitGroup | undefined;
+  for (const g of groups) {
+    if (g.id === groupId) {
+      updated = {
+        ...g,
+        left: side === "left" ? replacement : g.left,
+        right: side === "right" ? replacement : g.right,
+        activeSide: opts.activeSide ?? side,
+      };
+      next.push(updated);
+      continue;
+    }
+    const hitSide = splitSideOfKey(g, repKey);
+    if (hitSide) {
+      displaced.push(g[otherSplitSide(hitSide)]);
+      continue;
+    }
+    next.push(g);
+  }
+  return { groups: next, group: updated, displaced };
+}
+
 /** Replace a split's `{ kind: "draft", draftId }` with `{ kind: "chat", threadId }` in place on first send. */
 export function promoteDraftInSplits(
   groups: readonly SplitGroup[],
@@ -338,6 +385,7 @@ export function isSplitPaneAlive(
     case "tab": return state.browserTabs.some((t) => t.tabId === pane.tabId && !t.appId);
     case "chat": return state.threads.some((t) => t.id === pane.threadId);
     case "draft": return true;
+    case "picker": return true;
     case "app": return state.webApps.some((a) => a.id === pane.appId);
     case "studio": return true;
   }

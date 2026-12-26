@@ -327,7 +327,8 @@ export function buildPaletteItems(source: PaletteSource, remote: PaletteRemote, 
   push(...source.threads.filter((t) => !t.handoff).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).map((thread): PaletteItem => {
     const agent = roleName(thread.roleId);
     const linkedTask = thread.taskId ? taskById.get(thread.taskId) : undefined;
-    const title = thread.kind === "task_thread" && linkedTask ? `${linkedTask.key}: ${linkedTask.title}` : (thread.title || kindLabel(thread.kind));
+    const isPrimaryTaskChat = Boolean(linkedTask && (thread.kind === "task_thread" || linkedTask.threadId === thread.id));
+    const title = isPrimaryTaskChat && linkedTask ? `${linkedTask.key}: ${linkedTask.title}` : (thread.title || kindLabel(thread.kind));
     const threadProjectId = (thread as { projectId?: string }).projectId;
     const threadLinks = linksByThreadId.get(thread.id) ?? [];
     const linkKeywords = threadLinks.flatMap((link) => [link.title, link.externalId, link.url].filter((v): v is string => Boolean(v)));
@@ -493,7 +494,7 @@ export function buildPaletteItems(source: PaletteSource, remote: PaletteRemote, 
     if (location.section === "agents" && location.threadId) {
       const thr = threadById.get(location.threadId);
       const linked = thr?.taskId ? taskById.get(thr.taskId) : undefined;
-      if (thr?.kind === "task_thread" && linked) label = `${linked.key}: ${linked.title}`;
+      if (linked && (thr?.kind === "task_thread" || linked.threadId === thr?.id)) label = `${linked.key}: ${linked.title}`;
       else if (thr?.title) label = thr.title;
     } else if (location.section === "settings" && location.settingsTab) {
       label = `Settings → ${tabLabel(location.settingsTab as PaletteSettingsTab)}`;

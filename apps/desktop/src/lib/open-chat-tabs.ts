@@ -119,6 +119,7 @@ export function resolveOpenChatTabs(
   activeId: ThreadId | undefined,
   draft: boolean,
   seedLimit = SEED_CHAT_TAB_LIMIT,
+  opts: { allowEmpty?: boolean } = {},
 ): ThreadId[] {
   const byId = new Map(threads.map((thread) => [thread.id, thread]));
   const activeThread = !draft && activeId ? byId.get(activeId) : undefined;
@@ -131,6 +132,7 @@ export function resolveOpenChatTabs(
     }
   }
   if (draft) return [];
+  if (opts.allowEmpty) return activeUsable && activeUsable.status !== "archived" ? [activeUsable.id] : [];
 
   const seeded: ThreadId[] = [];
   if (activeUsable) seeded.push(activeUsable.id);
@@ -140,6 +142,15 @@ export function resolveOpenChatTabs(
     if (!seeded.includes(id)) seeded.push(id);
   }
   return seeded;
+}
+
+/** True when `OPEN_CHAT_TABS_KEY` has already been written (including an intentionally emptied `[]`). */
+export function hasSavedOpenChatTabs(): boolean {
+  try {
+    return typeof localStorage !== "undefined" && localStorage.getItem(OPEN_CHAT_TABS_KEY) !== null;
+  } catch {
+    return false;
+  }
 }
 
 /** Read persisted open chat tab ids from localStorage (best-effort, SSR-safe). */

@@ -115,6 +115,7 @@ export interface HelmCoreOptions {
 
 const POD_ID_META = "pod_id";
 const SEEDED_META = "seeded_default_roles";
+const ARCHIVED_LANDED_TASK_THREADS_META = "archived_landed_task_threads_v1";
 export { REPLICATION_EVENT_LIMIT };
 const LIVE_REPLICATION_TABLES = new Set<SyncedTable>(["agent_runs", "agent_roles", "decisions", "connectors", "projects", "skills", "user_habits"]);
 const DETAIL_REPLICATION_TABLES = new Set<SyncedTable>(["tasks", "threads", "thread_messages", "thread_links", "task_messages", "allowances", "allowance_uses", "matters"]);
@@ -273,10 +274,16 @@ export class HelmCore {
     // Legacy guide:* blocks → skills (no-op on a fresh pod). Built-in skills are seeded at daemon boot
     // (`HelmDaemon`) or with `seedDefaults`, so a bare core still starts with an empty op log.
     this.skills.migrateLegacyGuides();
-    // Repair any historical `task_thread` rows whose title drifted from their task's current title
-    // (no-op with zero oplog writes when every task thread is already in sync).
-    this.threads.syncTaskThreadTitles();
+    // Order matters: link any orphan primary chats first, then sync canonical `T-<n>: <title>` across
+    // both dedicated `task_thread`s and primary `side_chat`s (`tasks.thread_id`), with zero oplog writes once synced.
     this.threads.linkOrphanTaskChats();
+    this.threads.syncTaskThreadTitles();
+    // One-time backfill on upgrade: archive active task_threads whose task already shipped/archived,
+    // without re-archiving any chat the owner later revives from History.
+    if (!getLocalMeta(ctx, ARCHIVED_LANDED_TASK_THREADS_META)) {
+      this.threads.archiveLandedTaskThreads();
+      setLocalMeta(ctx, ARCHIVED_LANDED_TASK_THREADS_META, "1");
+    }
 
     if (opts.seedDefaults === true && !getLocalMeta(ctx, SEEDED_META)) {
       if (this.roles.list({ includeDeleted: true }).length === 0 && fresh) {
@@ -433,8 +440,15 @@ export class HelmCore {
     this.emit({ type: "task.updated", task, changed: Object.keys(patch).filter((key) => key !== "status" || before.status !== task.status) });
     if (task.title !== before.title) {
       const nextTitle = `${task.key}: ${task.title}`;
-      for (const thread of this.threads.list({ taskId: task.id, kind: "task_thread", limit: 20 }).items) {
-        this.retitleThread(thread.id, nextTitle);
+      const toRetitle = new Set<string>(
+        this.threads.list({ taskId: task.id, kind: "task_thread", limit: 20 }).items.map((thread) => thread.id),
+      );
+      if (task.threadId) {
+        const primary = this.threads.get(task.threadId);
+        if (primary && primary.taskId === task.id) toRetitle.add(primary.id);
+      }
+      for (const threadId of toRetitle) {
+        this.retitleThread(threadId, nextTitle);
       }
     }
     return task;
@@ -696,7 +710,9 @@ export class HelmCore {
     const prevTaskBefore = before.taskId ? this.tasks.get(before.taskId) : undefined;
     const targetBefore = taskId ? this.tasks.require(taskId) : undefined;
     const { thread, previousTaskId } = this.threads.linkTask(threadId, taskId);
-    if (thread.taskId !== before.taskId || thread.updatedAt !== before.updatedAt) this.emit({ type: "thread.updated", thread });
+    if (thread.taskId !== before.taskId || thread.title !== before.title || thread.updatedAt !== before.updatedAt) {
+      this.emit({ type: "thread.updated", thread });
+    }
     const task = taskId ? this.tasks.require(taskId) : undefined;
     if (task && task.threadId !== targetBefore?.threadId) this.emit({ type: "task.updated", task, changed: ["threadId"] });
     const previousTask = previousTaskId && previousTaskId !== taskId ? this.tasks.get(previousTaskId) : undefined;

@@ -598,7 +598,7 @@ describe("Interactive UI: All places, hidden sidebar drawer & AttachedAskPane", 
     expect(useHelmStore.getState().splitGroups).toHaveLength(0);
   });
 
-  test("long-pressing and dragging a Top Place tile swaps slots without navigating; right-click engages floating overlay", async () => {
+  test("long-pressing and dragging a Top Place tile slide-inserts like browser tabs without swapping endpoints; right-click engages floating overlay", async () => {
     useHelmStore.setState({
       mode: "live", section: "board", webApps: [slackApp, gmailApp], projects: [coreProject],
       roles: [role], defaultRoleId: roleId, pinnedPlaces: emptyPinnedPlacesState(),
@@ -607,31 +607,55 @@ describe("Interactive UI: All places, hidden sidebar drawer & AttachedAskPane", 
       <TopPlacesBar showMacTrafficLights={false} onOpenPalette={() => {}} onJumpWaiting={() => {}} />,
     );
 
-    const slackTile = container.querySelector<HTMLButtonElement>('[data-place-tile="app:app_slack"]')!;
-    const gmailTile = container.querySelector<HTMLButtonElement>('[data-place-tile="app:app_gmail"]')!;
-    const boardTile = container.querySelector<HTMLButtonElement>('[data-place-tile="section:board"]')!;
-    slackTile.getBoundingClientRect = () => ({ left: 100, right: 180, top: 8, bottom: 38, width: 80, height: 30, x: 100, y: 8, toJSON: () => ({}) });
-    gmailTile.getBoundingClientRect = () => ({ left: 184, right: 264, top: 8, bottom: 38, width: 80, height: 30, x: 184, y: 8, toJSON: () => ({}) });
-    boardTile.getBoundingClientRect = () => ({ left: 268, right: 348, top: 8, bottom: 38, width: 80, height: 30, x: 268, y: 8, toJSON: () => ({}) });
+    const tileRects = () => {
+      const tiles = [...container.querySelectorAll<HTMLButtonElement>("[data-place-slot-index]")];
+      tiles.forEach((tile, idx) => {
+        const left = 100 + idx * 84;
+        tile.getBoundingClientRect = () => ({ left, right: left + 80, top: 8, bottom: 38, width: 80, height: 30, x: left, y: 8, toJSON: () => ({}) });
+      });
+    };
+    tileRects();
 
+    // Initial order: Slack (1), Gmail (2), Board (3), Apps (4), Core (5)
     // Press and hold Slack (slot 1) for > LONG_PRESS_MS → activates arrange mode!
+    const slackTile = container.querySelector<HTMLButtonElement>('[data-place-tile="app:app_slack"]')!;
     await act(async () => {
       slackTile.dispatchEvent(pointer("pointerdown", { button: 0, clientX: 130, clientY: 22 }));
     });
     await act(async () => { await new Promise((r) => setTimeout(r, LONG_PRESS_MS + 30)); });
     expect(container.querySelector('[data-place-tile="app:app_slack"]')?.getAttribute("data-place-dragging")).toBe("true");
 
-    // Drag horizontally over Board (slot 3) and release → Slack moves to ⌘3, Board moves to ⌘1, section stays Board!
+    // Drag past the right half of Board (x=330, insertIndex=3) → Gmail shifts to 1, Board shifts to 2, Slack lands at 3!
     await act(async () => {
-      window.dispatchEvent(pointer("pointermove", { clientX: 300, clientY: 22 }));
+      window.dispatchEvent(pointer("pointermove", { clientX: 330, clientY: 22 }));
     });
-    expect(container.querySelector('[data-place-tile="section:board"]')?.getAttribute("data-place-drop-target")).toBe("true");
+    expect(container.querySelector('[data-place-insert-indicator="3"]')).toBeTruthy();
     await act(async () => {
-      window.dispatchEvent(pointer("pointerup", { clientX: 300, clientY: 22 }));
+      window.dispatchEvent(pointer("pointerup", { clientX: 330, clientY: 22 }));
     });
+    expect(container.querySelector('[data-place-tile="app:app_gmail"]')?.getAttribute("data-place-slot")).toBe("1");
+    expect(container.querySelector('[data-place-tile="section:board"]')?.getAttribute("data-place-slot")).toBe("2");
     expect(container.querySelector('[data-place-tile="app:app_slack"]')?.getAttribute("data-place-slot")).toBe("3");
-    expect(container.querySelector('[data-place-tile="section:board"]')?.getAttribute("data-place-slot")).toBe("1");
     expect(useHelmStore.getState().section).toBe("board");
+
+    // Drag the last item (Core at slot 5) to the very front (x=105, insertIndex=0) → Core=1, Gmail=2, Board=3, Slack=4, Apps=5!
+    tileRects();
+    const coreTile = container.querySelector<HTMLButtonElement>(`[data-place-tile="project:${coreProject.id}"]`)!;
+    await act(async () => {
+      coreTile.dispatchEvent(pointer("pointerdown", { button: 0, clientX: 460, clientY: 22 }));
+    });
+    await act(async () => {
+      window.dispatchEvent(pointer("pointermove", { clientX: 105, clientY: 22 }));
+    });
+    expect(container.querySelector('[data-place-insert-indicator="0"]')).toBeTruthy();
+    await act(async () => {
+      window.dispatchEvent(pointer("pointerup", { clientX: 105, clientY: 22 }));
+    });
+    expect(container.querySelector(`[data-place-tile="project:${coreProject.id}"]`)?.getAttribute("data-place-slot")).toBe("1");
+    expect(container.querySelector('[data-place-tile="app:app_gmail"]')?.getAttribute("data-place-slot")).toBe("2");
+    expect(container.querySelector('[data-place-tile="section:board"]')?.getAttribute("data-place-slot")).toBe("3");
+    expect(container.querySelector('[data-place-tile="app:app_slack"]')?.getAttribute("data-place-slot")).toBe("4");
+    expect(container.querySelector('[data-place-tile="section:apps"]')?.getAttribute("data-place-slot")).toBe("5");
 
     // Right-click menu exposes Move right & increments floatingOverlayCount so native webviews freeze underneath!
     await act(async () => {
@@ -642,7 +666,7 @@ describe("Interactive UI: All places, hidden sidebar drawer & AttachedAskPane", 
     expect(useHelmStore.getState().floatingOverlayCount).toBe(1);
     await click(container.querySelector<HTMLButtonElement>("[data-menu-item=\"move-right\"]")!);
     expect(useHelmStore.getState().floatingOverlayCount).toBe(0);
-    expect(container.querySelector('[data-place-tile="section:board"]')?.getAttribute("data-place-slot")).toBe("2");
+    expect(container.querySelector('[data-place-tile="section:board"]')?.getAttribute("data-place-slot")).toBe("4");
   });
 
   test("unified WorkSidebar lets users drag tabs and chats into any interleaved order and filter All/Tabs/Chats", async () => {

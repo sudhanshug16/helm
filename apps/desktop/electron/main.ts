@@ -728,6 +728,11 @@ function registerIpc(): void {
   handle(IPC.browserCloseRight, (tabId: number) => browser().closeTabsToRight(Number(tabId)));
   handle(IPC.browserSleepTab, (tabId: number) => ({ slept: browser().sleepTab(Number(tabId), { force: true }) }));
   handle(IPC.browserSleepIdleTabs, () => browser().sleepIdleTabs({ forceAllEligible: true }));
+  handle(IPC.browserWrangleIdleTabs, () => browser().wrangleIdleTabs());
+  handle(IPC.browserClosedTabsList, (input?: { query?: string; limit?: number }) => browser().listClosedTabs(input));
+  handle(IPC.browserClosedTabsRestore, (id: string) => browser().restoreClosedTab(String(id)));
+  handle(IPC.browserClosedTabsRemove, (id: string) => browser().removeClosedTab(String(id)));
+  handle(IPC.browserClosedTabsClear, () => browser().clearClosedTabs());
   handle(IPC.browserPrint, (tabId: number) => browser().printTab(Number(tabId)));
   handle(IPC.browserTabMeta, () => browser().getTabMeta());
   handle(IPC.browserSlackSession, () => browser().extractSlackSession());

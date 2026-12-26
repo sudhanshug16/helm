@@ -301,6 +301,7 @@ function getSidebarWorkRows(state: HelmState): SidebarWorkItem[] {
     webApps: state.webApps,
     threads: state.threads,
     openChatTabs: state.openChatTabs,
+    section: state.section,
     threadId: state.threadId,
     chatDraft: state.chatDraft,
     runs: state.runs,
@@ -901,6 +902,11 @@ export function AppShell() {
         if (st.allPlacesOpen) { event.preventDefault(); st.closeAllPlaces(); return; }
         if (st.sidebarDrawerOpen) { event.preventDefault(); st.setSidebarDrawerOpen(false); return; }
         if (st.browserFindOpen) { event.preventDefault(); st.setBrowserFindOpen(false); return; }
+        const activeSplit = activeSplitGroupOf(st);
+        if (activeSplit) {
+          if (activeSplit.left.kind === "picker") { event.preventDefault(); st.closeSplitPane(activeSplit.id, "left"); return; }
+          if (activeSplit.right.kind === "picker") { event.preventDefault(); st.closeSplitPane(activeSplit.id, "right"); return; }
+        }
         return;
       }
 
@@ -926,6 +932,12 @@ export function AppShell() {
         if (st.mode !== "live" || modalOpen()) return;
         event.preventDefault();
         toggleSidebarFromShell();
+        return;
+      }
+      if ((key === "\\" || key === "|") && event.shiftKey) {
+        if (st.mode !== "live" || modalOpen() || st.overlayModalCount > 0) return;
+        event.preventDefault();
+        st.openSplitPicker();
         return;
       }
       if (key === "p" && !event.shiftKey) {
@@ -1023,6 +1035,18 @@ export function AppShell() {
   useEffect(() => {
     if (mode !== "live") return;
     return startSlackSessionSync();
+  }, [mode, session]);
+
+  // Periodic chat auto-tidy (removes shipped/archived task chats & idle unactioned chats from sidebar; keeps them in History).
+  useEffect(() => {
+    if (mode !== "live") return;
+    const sweep = () => { useHelmStore.getState().tidyIdleChats(); };
+    const initialTimer = window.setTimeout(sweep, 3_000);
+    const interval = window.setInterval(sweep, 60_000);
+    return () => {
+      window.clearTimeout(initialTimer);
+      window.clearInterval(interval);
+    };
   }, [mode, session]);
 
   useEffect(() => {

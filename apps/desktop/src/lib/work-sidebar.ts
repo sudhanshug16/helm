@@ -2,7 +2,7 @@ import { isCanonicalProjectThread, isTerminalRunStatus, type AgentRun, type PodB
 import { sortTabs } from "./browser";
 import { hiddenAttachedThreadIds, type AttachedChatRecord, type AttachedChatsMap } from "./attached-chats";
 import { isListedChat } from "./chat-list";
-import { resolveOpenChatTabs } from "./open-chat-tabs";
+import { hasSavedOpenChatTabs, resolveOpenChatTabs } from "./open-chat-tabs";
 import {
   hiddenPlaceSplitThreadIds, isSidebarSplitGroup, MAIN_CHAT_DRAFT_ID, type SplitGroup, type SplitPaneTarget,
 } from "./split-tabs";
@@ -11,7 +11,8 @@ import { waitingT3ThreadIds } from "./t3-watches";
 export type SidebarSingleWorkItem =
   | { kind: "tab"; tab: PodBrowserTab }
   | { kind: "chat"; thread: Thread }
-  | { kind: "draft"; draftId?: string };
+  | { kind: "draft"; draftId?: string }
+  | { kind: "picker"; pickerId: string };
 
 export type SidebarWorkItem =
   | SidebarSingleWorkItem
@@ -120,6 +121,8 @@ export interface SidebarWorkState {
   webApps: readonly Pick<WebApp, "id">[];
   threads: readonly Thread[];
   openChatTabs: readonly ThreadId[];
+  /** Current main section (`"agents"`, `"browser"`, `"board"`, etc.) — prevents inactive `threadId` from sticking in sidebar after tidy/archive. */
+  section?: string;
   threadId?: ThreadId;
   chatDraft?: boolean;
   runs: readonly Pick<AgentRun, "threadId" | "status">[];
@@ -167,12 +170,16 @@ function resolveSidebarSplitHalf(
   if (pane.kind === "draft") {
     return { kind: "draft", draftId: pane.draftId };
   }
+  if (pane.kind === "picker") {
+    return { kind: "picker", pickerId: pane.pickerId };
+  }
   return undefined;
 }
 
 function singleWorkItemKey(item: SidebarSingleWorkItem): SidebarWorkItemKey | undefined {
   if (item.kind === "tab") return `tab:${item.tab.tabId}`;
   if (item.kind === "chat") return `chat:${item.thread.id}`;
+  if (item.kind === "picker") return undefined;
   return !item.draftId || item.draftId === MAIN_CHAT_DRAFT_ID ? "draft" : undefined;
 }
 
@@ -228,8 +235,16 @@ export function resolveSidebarWorkItems(
   const eligibleThreads = state.threads.filter((thread) => !hiddenAttachedIds.has(thread.id));
   const byId = new Map(eligibleThreads.map((thread) => [thread.id, thread]));
   const allThreadsById = new Map(state.threads.map((thread) => [thread.id, thread]));
-  const activeStandaloneId = state.threadId && byId.has(state.threadId) ? state.threadId : undefined;
-  const openIds = resolveOpenChatTabs(state.openChatTabs, eligibleThreads, activeStandaloneId, Boolean(state.chatDraft));
+  const viewingActiveThread = state.section === undefined || state.section === "agents";
+  const activeStandaloneId = viewingActiveThread && state.threadId && byId.has(state.threadId) ? state.threadId : undefined;
+  const openIds = resolveOpenChatTabs(
+    state.openChatTabs,
+    eligibleThreads,
+    activeStandaloneId,
+    Boolean(state.chatDraft),
+    undefined,
+    { allowEmpty: hasSavedOpenChatTabs() },
+  );
   const chats = openIds
     .map((id) => byId.get(id))
     .filter((thread): thread is Thread => !!thread && (!onPinnedTile(thread) || thread.id === activeStandaloneId));

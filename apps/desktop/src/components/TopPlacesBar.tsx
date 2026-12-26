@@ -20,7 +20,7 @@ import { useContextMenu } from "./ContextMenu";
 import { activeProjects, activeSyncs, etaText, modKey as defaultModKey, syncPillText } from "../lib/presentation";
 import { attachedKeyForApp } from "../lib/attached-chats";
 import { findSplitForKey } from "../lib/split-tabs";
-import { DRAG_THRESHOLD_PX, findHorizontalSlot, LONG_PRESS_MS, type HorizontalSlotRect } from "../lib/pointer-reorder";
+import { DRAG_THRESHOLD_PX, findHorizontalInsertIndex, LONG_PRESS_MS, type HorizontalSlotRect } from "../lib/pointer-reorder";
 import { collectWaitingTargets } from "../lib/work-sidebar";
 import { formatBadgeCount } from "../lib/web-app-routing";
 import { canPopOut, errorText, partNames, shownElsewhere, useHelmStore, type HelmState } from "../store/useHelmStore";
@@ -201,6 +201,7 @@ export function TopPlacesBar({
     attachedChats: s.attachedChats,
     splitGroups: s.splitGroups,
     openAskSplitForTarget: s.openAskSplitForTarget,
+    openSplitPicker: s.openSplitPicker,
     openInSplitView: s.openInSplitView,
     popoutTarget: s.popoutTarget,
     poppedOutTargets: s.poppedOutTargets,
@@ -214,6 +215,7 @@ export function TopPlacesBar({
     pinPlace: s.pinPlace,
     unpinPlace: s.unpinPlace,
     swapPlaces: s.swapPlaces,
+    movePlace: s.movePlace,
     navModHeld: s.navModHeld,
     popOutTarget: s.popOutTarget,
     dockTarget: s.dockTarget,
@@ -288,7 +290,8 @@ export function TopPlacesBar({
   interface PlacePointerDrag {
     fromSlot: number;
     key: PlaceKey;
-    overSlot: number;
+    insertIndex: number;
+    dragWidth: number;
     dx: number;
   }
 
@@ -318,15 +321,18 @@ export function TopPlacesBar({
     const startX = event.clientX;
     const startY = event.clientY;
     let activated = false;
-    let currentOverSlot = slot;
+    let currentInsertIndex = slot;
+    let dragWidth = 96;
     let rects: HorizontalSlotRect[] = [];
 
     const activate = (clientX: number) => {
       if (activated) return;
       activated = true;
       rects = measureSlotRects();
-      currentOverSlot = findHorizontalSlot(clientX, rects) ?? slot;
-      setPointerDrag({ fromSlot: slot, key, overSlot: currentOverSlot, dx: clientX - startX });
+      const ownRect = rects.find((r) => r.slot === slot);
+      if (ownRect && ownRect.right > ownRect.left) dragWidth = Math.round(ownRect.right - ownRect.left + 4);
+      currentInsertIndex = rects.length ? findHorizontalInsertIndex(clientX, rects) : slot;
+      setPointerDrag({ fromSlot: slot, key, insertIndex: currentInsertIndex, dragWidth, dx: clientX - startX });
     };
 
     const timer = window.setTimeout(() => activate(startX), LONG_PRESS_MS);
@@ -355,21 +361,21 @@ export function TopPlacesBar({
         return;
       }
       if (!rects.length) rects = measureSlotRects();
-      const targetSlot = findHorizontalSlot(moveEvent.clientX, rects) ?? slot;
-      currentOverSlot = targetSlot;
-      setPointerDrag({ fromSlot: slot, key, overSlot: targetSlot, dx });
+      const nextInsert = rects.length ? findHorizontalInsertIndex(moveEvent.clientX, rects) : slot;
+      currentInsertIndex = nextInsert;
+      setPointerDrag({ fromSlot: slot, key, insertIndex: nextInsert, dragWidth, dx });
     };
 
     const onUp = () => {
       const wasActive = activated;
-      const targetSlot = currentOverSlot;
+      const targetInsert = currentInsertIndex;
       cleanup();
       setPointerDrag(null);
       if (wasActive) {
         suppressNextClickRef.current = true;
         window.setTimeout(() => { suppressNextClickRef.current = false; }, 0);
-        if (targetSlot !== slot) {
-          useHelmStore.getState().swapPlaces(slot, targetSlot);
+        if (targetInsert !== slot && targetInsert !== slot + 1) {
+          useHelmStore.getState().movePlace(slot, targetInsert);
         }
       }
     };
@@ -402,6 +408,7 @@ export function TopPlacesBar({
       ...(slot > 0 ? [{ action: "move-left", label: `Move left${slotSuffix(slot - 1, mac)}`, onSelect: () => state.swapPlaces(slot, slot - 1) }] : []),
       ...(slot < resolvedSlots.length - 1 ? [{ action: "move-right", label: `Move right${slotSuffix(slot + 1, mac)}`, onSelect: () => state.swapPlaces(slot, slot + 1) }] : []),
       ...(webApp ? [
+        { action: "split-view", label: "Split view…", onSelect: () => state.openSplitPicker({ kind: "app", appId: webApp.id }) },
         { action: "split-chat", label: "Split with chat", onSelect: () => state.openAskSplitForTarget({ kind: "app", appId: webApp.id }) },
         { action: "new-tab", label: `New ${meta.label} tab`, onSelect: () => { void state.newWebAppTab(webApp.id).catch(fail); } },
         { action: "mute", label: webApp.silentNotifications ? "Unmute notifications" : "Mute notifications", onSelect: () => {
@@ -467,91 +474,126 @@ export function TopPlacesBar({
           data-place-keycap={keycap}
           className="pointer-events-none absolute top-1/2 left-1 z-10 inline-flex h-[17px] -translate-y-1/2 items-center rounded-[4px] border border-line-2 bg-raised px-1 font-mono text-[10px] leading-none tabular-nums text-fg animate-fade-in"
         >{keycap}</span>;
-        const isDropTarget = pointerDrag !== null && pointerDrag.overSlot === slot && pointerDrag.fromSlot !== slot;
+        const isDragging = pointerDrag?.fromSlot === slot;
+        const hasMove = pointerDrag !== null
+          && pointerDrag.insertIndex !== pointerDrag.fromSlot
+          && pointerDrag.insertIndex !== pointerDrag.fromSlot + 1;
+        const showInsertBefore = hasMove && pointerDrag.insertIndex === slot;
+        const shiftPx = !pointerDrag || isDragging ? 0
+          : pointerDrag.insertIndex <= pointerDrag.fromSlot && slot >= pointerDrag.insertIndex && slot < pointerDrag.fromSlot
+            ? pointerDrag.dragWidth
+            : pointerDrag.insertIndex > pointerDrag.fromSlot + 1 && slot > pointerDrag.fromSlot && slot < pointerDrag.insertIndex
+              ? -pointerDrag.dragWidth
+              : 0;
+        const insertIndicator = (
+          <span
+            aria-hidden
+            data-place-insert-indicator={slot}
+            className="pointer-events-none relative mx-0.5 h-[22px] w-[2px] shrink-0 rounded-full bg-info shadow-[0_0_6px_var(--c-info)]"
+          />
+        );
         if (!key) {
-          return <button
-            key={`empty-${slot}`}
-            type="button"
-            data-no-drag
-            data-place-slot-index={slot}
-            data-place-empty-slot={slot + 1}
-            data-place-drop-target={isDropTarget ? "true" : undefined}
-            onClick={() => state.openAllPlaces(slot)}
-            title={`Empty slot ${keycap} — click to pin a place`}
-            aria-label={`Pin a place to ${keycap}`}
-            className={cx(
-              "no-drag relative inline-flex h-[30px] shrink-0 items-center gap-1 rounded-[7px] border border-dashed px-2 text-xs transition-colors",
-              isDropTarget || state.allPlacesTargetSlot === slot
-                ? "border-info bg-info/15 text-info ring-2 ring-info/50"
-                : "border-info/35 bg-info/[0.05] text-info/80 hover:border-info/60 hover:bg-info/10 hover:text-info",
-            )}
-          >
-            <Plus size={11} />
-            {heldKeycap}
-          </button>;
+          return <span key={`empty-${slot}`} className="inline-flex shrink-0 items-center">
+            {showInsertBefore && insertIndicator}
+            <button
+              type="button"
+              data-no-drag
+              data-place-slot-index={slot}
+              data-place-empty-slot={slot + 1}
+              style={pointerDrag ? { transform: `translateX(${shiftPx}px)` } : undefined}
+              onClick={() => state.openAllPlaces(slot)}
+              title={`Empty slot ${keycap} — click to pin a place`}
+              aria-label={`Pin a place to ${keycap}`}
+              className={cx(
+                "no-drag relative inline-flex h-[30px] shrink-0 items-center gap-1 rounded-[7px] border border-dashed px-2 text-xs transition-[background-color,border-color,color,transform] duration-150",
+                state.allPlacesTargetSlot === slot
+                  ? "border-info bg-info/15 text-info ring-2 ring-info/50"
+                  : "border-info/35 bg-info/[0.05] text-info/80 hover:border-info/60 hover:bg-info/10 hover:text-info",
+              )}
+            >
+              <Plus size={11} />
+              {heldKeycap}
+            </button>
+          </span>;
         }
         const meta = resolvePlaceMeta(key, state, mac);
         if (!meta) return null;
         const active = activeKey === key;
-        const isDragging = pointerDrag?.fromSlot === slot;
-        return <button
-          key={key}
-          type="button"
-          data-no-drag
-          data-place-slot-index={slot}
-          data-place-tile={key}
-          data-place-slot={slot + 1}
-          data-place-dragging={isDragging ? "true" : undefined}
-          data-place-drop-target={isDropTarget ? "true" : undefined}
-          aria-current={active ? "page" : undefined}
-          title={`${meta.label}${keycap && ` (${keycap})`}\nHold & drag to rearrange · Right-click for options`}
-          style={isDragging ? { transform: `translateX(${pointerDrag.dx}px)` } : undefined}
-          onPointerDown={startPlacePointerReorder(slot, key)}
-          onClick={() => {
-            if (suppressNextClickRef.current) {
-              suppressNextClickRef.current = false;
-              return;
-            }
-            openPlaceKey(key);
-          }}
-          onContextMenu={(event) => {
-            event.preventDefault();
-            state.closeAllPlaces();
-            openPlaceMenu(meta, slot, { x: event.clientX, y: event.clientY });
-          }}
-          className={cx(
-            "no-drag group relative inline-flex h-[30px] shrink-0 touch-none items-center gap-1.5 rounded-[7px] px-2 text-[13px] font-medium whitespace-nowrap transition-[background-color,color,box-shadow]",
-            active
-              ? "bg-active text-fg shadow-[inset_0_-1.5px_0_var(--c-info)]"
-              : "text-fg-2 hover:bg-hover hover:text-fg",
-            isDragging && "z-40 cursor-grabbing bg-raised text-fg shadow-pop ring-2 ring-info/70",
-            isDropTarget && "bg-info/15 ring-2 ring-info/60",
-          )}
-        >
-          <span className="relative inline-flex size-4 shrink-0 items-center justify-center">
-            {meta.icon}
-            {meta.waiting && <span className="pointer-events-none absolute -top-0.5 -right-0.5 size-1.5 rounded-full bg-warn ring-1 ring-rail" />}
-            {!meta.waiting && meta.hasDot && <span className="pointer-events-none absolute -top-0.5 -right-0.5 size-1.5 rounded-full bg-info ring-1 ring-rail" />}
-          </span>
-          <span className="max-w-[116px] truncate">{meta.label}</span>
-          {meta.badgeCount !== undefined && meta.badgeCount > 0 && (
-            <span className="tnum inline-flex h-[15px] min-w-[15px] items-center justify-center rounded-full bg-info/20 px-1 text-[10px] font-semibold text-info">
-              {formatBadgeCount(meta.badgeCount, Boolean(meta.hasDot))}
+        return <span key={key} className="inline-flex shrink-0 items-center">
+          {showInsertBefore && insertIndicator}
+          <button
+            type="button"
+            data-no-drag
+            data-place-slot-index={slot}
+            data-place-tile={key}
+            data-place-slot={slot + 1}
+            data-place-dragging={isDragging ? "true" : undefined}
+            aria-current={active ? "page" : undefined}
+            title={`${meta.label}${keycap && ` (${keycap})`}\nDrag to rearrange · Right-click for options`}
+            style={isDragging
+              ? { transform: `translateX(${pointerDrag.dx}px)` }
+              : pointerDrag
+                ? { transform: `translateX(${shiftPx}px)` }
+                : undefined}
+            onPointerDown={startPlacePointerReorder(slot, key)}
+            onClick={() => {
+              if (suppressNextClickRef.current) {
+                suppressNextClickRef.current = false;
+                return;
+              }
+              openPlaceKey(key);
+            }}
+            onContextMenu={(event) => {
+              event.preventDefault();
+              state.closeAllPlaces();
+              openPlaceMenu(meta, slot, { x: event.clientX, y: event.clientY });
+            }}
+            className={cx(
+              "no-drag group relative inline-flex h-[30px] shrink-0 touch-none items-center gap-1.5 rounded-[7px] px-2 text-[13px] font-medium whitespace-nowrap",
+              isDragging
+                ? "z-40 cursor-grabbing bg-raised text-fg shadow-pop ring-1 ring-info/70"
+                : pointerDrag
+                  ? "transition-transform duration-150 ease-out"
+                  : "transition-[background-color,color,box-shadow]",
+              !isDragging && (active
+                ? "bg-active text-fg shadow-[inset_0_-1.5px_0_var(--c-info)]"
+                : "text-fg-2 hover:bg-hover hover:text-fg"),
+            )}
+          >
+            <span className="relative inline-flex size-4 shrink-0 items-center justify-center">
+              {meta.icon}
+              {meta.waiting && <span className="pointer-events-none absolute -top-0.5 -right-0.5 size-1.5 rounded-full bg-warn ring-1 ring-rail" />}
+              {!meta.waiting && meta.hasDot && <span className="pointer-events-none absolute -top-0.5 -right-0.5 size-1.5 rounded-full bg-info ring-1 ring-rail" />}
             </span>
-          )}
-          {meta.hasSplit ? (
-            <span title="Open in Split View" data-place-split-badge className="inline-flex size-3.5 items-center justify-center text-info/85">
-              <Columns2 size={10} />
-            </span>
-          ) : meta.hasAttachedChat && (
-            <span title="Has attached Ask Helm chat" className="inline-flex size-3.5 items-center justify-center text-info/80">
-              <MessageSquare size={10} />
-            </span>
-          )}
-          {meta.poppedOut && <ExternalLink size={10} className="shrink-0 text-fg-3" aria-label="Open in separate window" />}
-          {heldKeycap}
-        </button>;
+            <span className="max-w-[116px] truncate">{meta.label}</span>
+            {meta.badgeCount !== undefined && meta.badgeCount > 0 && (
+              <span className="tnum inline-flex h-[15px] min-w-[15px] items-center justify-center rounded-full bg-info/20 px-1 text-[10px] font-semibold text-info">
+                {formatBadgeCount(meta.badgeCount, Boolean(meta.hasDot))}
+              </span>
+            )}
+            {meta.hasSplit ? (
+              <span title="Open in Split View" data-place-split-badge className="inline-flex size-3.5 items-center justify-center text-info/85">
+                <Columns2 size={10} />
+              </span>
+            ) : meta.hasAttachedChat && (
+              <span title="Has attached Ask Helm chat" className="inline-flex size-3.5 items-center justify-center text-info/80">
+                <MessageSquare size={10} />
+              </span>
+            )}
+            {meta.poppedOut && <ExternalLink size={10} className="shrink-0 text-fg-3" aria-label="Open in separate window" />}
+            {heldKeycap}
+          </button>
+        </span>;
       })}
+      {pointerDrag !== null
+        && pointerDrag.insertIndex === barSlots.length
+        && pointerDrag.fromSlot !== barSlots.length - 1 && (
+        <span
+          aria-hidden
+          data-place-insert-indicator={barSlots.length}
+          className="pointer-events-none relative mx-0.5 h-[22px] w-[2px] shrink-0 rounded-full bg-info shadow-[0_0_6px_var(--c-info)]"
+        />
+      )}
       <button
         type="button"
         data-no-drag

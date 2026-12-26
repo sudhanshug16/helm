@@ -42,6 +42,7 @@ export function AttachedAskPane({
   const state = useHelmStore(useShallow((s) => ({
     record: s.attachedChats[targetKey],
     threads: s.threads,
+    tasks: s.tasks,
     messages: s.messages,
     runs: s.runs,
     role: defaultRoleOf(s),
@@ -154,8 +155,9 @@ export function AttachedAskPane({
     useHelmStore.setState((current) => applyEvent(current, { type: "message.created", message: sent }));
   };
 
+  const activeTask = activeThread?.taskId ? state.tasks.find((t) => t.id === activeThread.taskId) : undefined;
   const activeTitle = activeThread
-    ? chatLabel(activeThread, earliestOwnerMessage(state.messages[activeThread.id])).title
+    ? chatLabel(activeThread, earliestOwnerMessage(state.messages[activeThread.id]), activeTask).title
     : "Ask Helm";
 
   const ContextIcon = kind === "studio" ? Blocks : Globe;
@@ -198,7 +200,8 @@ export function AttachedAskPane({
           {switcherOpen && (
             <div className="absolute top-[calc(100%+6px)] left-0 z-50 flex w-[240px] flex-col gap-0.5 rounded-lg border border-line-2 bg-raised p-1 text-xs shadow-pop">
               {tabThreads.map((t) => {
-                const label = chatLabel(t, earliestOwnerMessage(state.messages[t.id])).title;
+                const task = t.taskId ? state.tasks.find((item) => item.id === t.taskId) : undefined;
+                const label = chatLabel(t, earliestOwnerMessage(state.messages[t.id]), task).title;
                 const isSelected = !creatingNew && activeThread?.id === t.id;
                 return <button
                   key={t.id}
