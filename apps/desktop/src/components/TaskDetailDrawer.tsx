@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import {
   Activity, ArrowUpRight, Camera, Check, ChevronDown, ChevronRight, ChevronUp, Circle, Clock, ExternalLink, GitBranch, GitCommitHorizontal, GitPullRequest,
-  Copy, Maximize2, MessageSquare, Pencil, Plus, Replace, Rocket, ShieldCheck, Unlink, X,
+  Copy, Maximize2, MessageSquare, PanelRight, PanelTop, Pencil, Plus, Replace, Rocket, ShieldCheck, Unlink, X,
 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import {
@@ -9,6 +9,7 @@ import {
 } from "@helm/protocol";
 import { clearSentDraft, getDraft, useDraft } from "../lib/drafts";
 import { age, dateTime, modKey, shortTime, taskStatuses, textLabel } from "../lib/presentation";
+import type { TaskPanelPlacement } from "../lib/task-panel-layout";
 import { primaryT3Watch, t3WatchesForTask, t3WatchPhase } from "../lib/t3-watches";
 import { applyEvent, defaultRoleOf, taskPrimaryThread, useHelmStore } from "../store/useHelmStore";
 import { ChatPane } from "./ChatPane";
@@ -500,13 +501,21 @@ export function TaskDetailDrawer({ id, initial, onClose, onNavigate, canPrev, ca
 }
 
 /**
- * The linked task docked at the top of a Chat thread, right under the chat's title bar (which is its
- * expand / collapse toggle): the same title / description / properties / PR & gates editors as
- * {@link TaskDetailDrawer}, plus Activity behind a toggle — never the task's transcript, since the
- * chat below already shows it. Height-capped so the transcript always keeps room and scrolls on its own.
+ * The linked task docked in a Chat thread — adapts between a top collapsible panel (`placement="top"`,
+ * for tall/high-def displays) and a full-height right sidebar (`placement="right"`, for shorter wide
+ * screens like a MacBook Air). Uses the same live title / description / properties / PR & gates editors
+ * as {@link TaskDetailDrawer}, plus Activity behind a toggle, and lets the user toggle placement anytime.
  */
-export function TaskTopPanel({ id, initial, onCollapse, onOpenSheet, onOpenBoard, linkedThread }: {
+export function TaskTopPanel({
+  id, initial, placement = "top", canDockRight = true, onTogglePlacement, onCollapse, onOpenSheet, onOpenBoard, linkedThread,
+}: {
   id: Task["id"]; initial?: Task;
+  /** Where the panel is docked: above the transcript (`"top"`) or as a right sidebar (`"right"`). */
+  placement?: TaskPanelPlacement;
+  /** Whether the canvas is wide enough to dock on the right sidebar. */
+  canDockRight?: boolean;
+  /** Switch between top panel and right sidebar. */
+  onTogglePlacement?: () => void;
   /** The chat this panel sits on: a linked side chat gets Change task / Unlink (never a dedicated task thread). */
   linkedThread?: Thread;
   /** Fold the panel back into the chat's title bar. */
@@ -520,56 +529,133 @@ export function TaskTopPanel({ id, initial, onCollapse, onOpenSheet, onOpenBoard
   const { task, error, roles, crumbs } = editor;
   const [showActivity, setShowActivity] = useState(false);
   const panelHeight = useResizablePane("task-top-panel", { defaultSize: 280, min: 120, max: 560 });
+  const sideWidth = useResizablePane("task-side-panel", { defaultSize: 380, min: 280, max: 560 });
   const unlinking = useAction();
   const sideChat = linkedThread?.kind === "side_chat" ? linkedThread : undefined;
-  // A pinned header surface over the chat: opaque, crisp bottom edge and a soft shadow cast onto the
-  // transcript. Only the inner area scrolls, fading out at its bottom so a clipped description / PR
-  // card dissolves instead of slicing against the chat below.
-  return <section data-task-top-panel={id} aria-label={task ? `Task ${task.key}` : "Linked task"}
-    className="relative z-10 shrink-0 border-b border-line-2 bg-surface shadow-dock animate-fade-in">
-    <div data-task-top-scroll style={{ maxHeight: panelHeight.size }} className="fade-bottom overflow-y-auto overscroll-contain">
-    {!task ? <div className="grid place-items-center px-6 py-6">{error ? <EmptyState title="Couldn’t load this task">{error}</EmptyState> : <Spinner />}</div>
-      : <div className="mx-auto flex max-w-[740px] flex-col gap-4 px-6 pt-3 pb-5">
+  const dockToggleLabel = placement === "right" ? "Move task panel to top" : "Move task panel to right sidebar";
+  const dockToggleDisabled = placement === "top" && !canDockRight;
+  const dockToggleTitle = dockToggleDisabled ? "Widen window to dock task panel on the right" : dockToggleLabel;
+
+  const actionControls = (
+    <div className="flex shrink-0 items-center gap-0.5">
+      {placement === "top" && task && <>
+        <CopyKey taskKey={task.key} />
+        <span aria-hidden className="mx-1 h-4 w-px bg-line" />
+      </>}
+      {onTogglePlacement && (
+        <button
+          type="button"
+          data-task-dock-toggle={placement}
+          disabled={dockToggleDisabled}
+          className="icon-btn size-7"
+          aria-label={dockToggleLabel}
+          title={dockToggleTitle}
+          onClick={onTogglePlacement}
+        >
+          {placement === "right" ? <PanelTop size={14} /> : <PanelRight size={14} />}
+        </button>
+      )}
+      {onOpenSheet && <button type="button" className="icon-btn size-7" aria-label="Open full sheet" title="Open full sheet" onClick={onOpenSheet}><Maximize2 size={13} /></button>}
+      {onOpenBoard && <button type="button" className="icon-btn size-7" aria-label="Open in Board" title="Open in Board" onClick={onOpenBoard}><ArrowUpRight size={14} /></button>}
+      {sideChat && <>
+        <TaskLinkPicker threadId={sideChat.id} currentTaskId={id} label="Change task" className="icon-btn size-7"><Replace size={13} /></TaskLinkPicker>
+        <button type="button" className="icon-btn size-7" aria-label="Unlink task" title="Unlink task" data-unlink-task disabled={unlinking.busy}
+          onClick={() => void unlinking.run(() => useHelmStore.getState().linkThreadToTask(sideChat.id, null))}><Unlink size={13} /></button>
+      </>}
+      <button type="button" className="icon-btn size-7" aria-label="Collapse task details" title="Collapse" onClick={onCollapse}>
+        {placement === "right" ? <X size={14} /> : <ChevronUp size={15} />}
+      </button>
+    </div>
+  );
+
+  const isRight = placement === "right";
+  const content = !task
+    ? <div className={cx("grid place-items-center", isRight ? "px-5 py-10" : "px-6 py-6")}>
+      {error ? <EmptyState title="Couldn’t load this task">{error}</EmptyState> : <Spinner />}
+    </div>
+    : <div className={cx("flex flex-col", isRight ? "gap-5 px-5 py-4" : "mx-auto max-w-[740px] gap-4 px-6 pt-3 pb-5")}>
+      {isRight ? (
+        <TaskTitle editor={editor} compact />
+      ) : (
         <div className="flex items-start gap-2">
           <div className="min-w-0 flex-1"><TaskTitle editor={editor} compact /></div>
-          <div className="flex shrink-0 items-center gap-0.5 pt-0.5">
-            <CopyKey taskKey={task.key} />
-            <span aria-hidden className="mx-1 h-4 w-px bg-line" />
-            {onOpenSheet && <button type="button" className="icon-btn size-7" aria-label="Open full sheet" title="Open full sheet" onClick={onOpenSheet}><Maximize2 size={13} /></button>}
-            {onOpenBoard && <button type="button" className="icon-btn size-7" aria-label="Open in Board" title="Open in Board" onClick={onOpenBoard}><ArrowUpRight size={14} /></button>}
-            {sideChat && <>
-              <TaskLinkPicker threadId={sideChat.id} currentTaskId={id} label="Change task" className="icon-btn size-7"><Replace size={13} /></TaskLinkPicker>
-              <button type="button" className="icon-btn size-7" aria-label="Unlink task" title="Unlink task" data-unlink-task disabled={unlinking.busy}
-                onClick={() => void unlinking.run(() => useHelmStore.getState().linkThreadToTask(sideChat.id, null))}><Unlink size={13} /></button>
-            </>}
-            <button type="button" className="icon-btn size-7" aria-label="Collapse task details" title="Collapse" onClick={onCollapse}><ChevronUp size={15} /></button>
-          </div>
+          <div className="pt-0.5">{actionControls}</div>
         </div>
-        <TaskProperties editor={editor} strip />
-        <TaskDescription editor={editor} />
-        <TaskT3Threads taskId={id} compact />
-        <TaskPullRequest editor={editor} compact />
-        <section className="flex flex-col">
-          <button type="button" data-task-activity-toggle aria-expanded={showActivity} onClick={() => setShowActivity(!showActivity)}
-            className="section-title flex items-center gap-1 self-start text-left hover:text-fg-2">
-            {showActivity ? <ChevronDown size={12} /> : <ChevronRight size={12} />} Activity ({crumbs.length})
-          </button>
-          {showActivity && <div className="mt-2"><TaskActivity crumbs={crumbs} roles={roles} /></div>}
-        </section>
-      </div>}
-    </div>
-    <ResizeHandle
-      orientation="horizontal"
-      edge="end"
-      size={panelHeight.size}
-      min={120}
-      max={560}
-      defaultSize={280}
-      onResize={panelHeight.setSize}
-      onReset={panelHeight.reset}
-      onDraggingChange={panelHeight.setDragging}
-      label="Resize task panel height"
-      className="absolute inset-x-0 -bottom-[5px] z-20"
-    />
-  </section>;
+      )}
+      {!isRight && <TaskProperties editor={editor} strip />}
+      <TaskDescription editor={editor} />
+      {isRight && <TaskProperties editor={editor} />}
+      <TaskT3Threads taskId={id} compact={!isRight} />
+      <TaskPullRequest editor={editor} compact={!isRight} />
+      <section className="flex flex-col">
+        <button type="button" data-task-activity-toggle aria-expanded={showActivity} onClick={() => setShowActivity(!showActivity)}
+          className="section-title flex items-center gap-1 self-start text-left hover:text-fg-2">
+          {showActivity ? <ChevronDown size={12} /> : <ChevronRight size={12} />} Activity ({crumbs.length})
+        </button>
+        {showActivity && <div className="mt-2"><TaskActivity crumbs={crumbs} roles={roles} /></div>}
+      </section>
+    </div>;
+
+  return (
+    <section
+      data-task-panel={id}
+      data-task-top-panel={!isRight ? id : undefined}
+      data-task-side-panel={isRight ? id : undefined}
+      data-task-panel-placement={placement}
+      aria-label={task ? `Task ${task.key}` : "Linked task"}
+      style={isRight ? { width: sideWidth.size, maxWidth: "48%" } : undefined}
+      className={cx(
+        "relative shrink-0 bg-surface animate-fade-in",
+        isRight
+          ? "flex min-h-0 flex-col border-l border-line"
+          : "z-10 border-b border-line-2 shadow-dock",
+      )}
+    >
+      {isRight && (
+        <>
+          <ResizeHandle
+            orientation="vertical"
+            edge="start"
+            size={sideWidth.size}
+            min={280}
+            max={560}
+            defaultSize={380}
+            onResize={sideWidth.setSize}
+            onReset={sideWidth.reset}
+            onDraggingChange={sideWidth.setDragging}
+            label="Resize task sidebar width"
+            className="absolute inset-y-0 -left-[4px] z-20"
+          />
+          <div className="flex h-10 shrink-0 items-center gap-2 border-b border-line px-4">
+            {task && <StatusIcon status={task.status} size={13} />}
+            <CopyKey taskKey={task?.key} />
+            <div className="ml-auto">{actionControls}</div>
+          </div>
+        </>
+      )}
+      <div
+        data-task-top-scroll={!isRight ? "" : undefined}
+        data-task-side-scroll={isRight ? "" : undefined}
+        style={!isRight ? { maxHeight: panelHeight.size } : undefined}
+        className={cx("overflow-y-auto overscroll-contain", isRight ? "min-h-0 flex-1" : "fade-bottom")}
+      >
+        {content}
+      </div>
+      {!isRight && (
+        <ResizeHandle
+          orientation="horizontal"
+          edge="end"
+          size={panelHeight.size}
+          min={120}
+          max={560}
+          defaultSize={280}
+          onResize={panelHeight.setSize}
+          onReset={panelHeight.reset}
+          onDraggingChange={panelHeight.setDragging}
+          label="Resize task panel height"
+          className="absolute inset-x-0 -bottom-[5px] z-20"
+        />
+      )}
+    </section>
+  );
 }

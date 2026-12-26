@@ -1,8 +1,20 @@
-import { describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { helmAgentTemplate, newId, nowIso, type AgentId, type AgentRole, type Breadcrumb, type Task, type TaskId, type Thread, type ThreadId, type ThreadMessage } from "@helm/protocol";
 import { TaskDetailDrawer, TaskTopPanel } from "../components/TaskDetailDrawer";
-import { AgentsView, LinkedTaskHeader, shouldAutoExpandTaskHeader, taskHeaderExpanded } from "../views/AgentsView";
+import {
+  AgentsView,
+  autoTaskPanelPlacement,
+  LinkedTaskHeader,
+  readTaskPanelDock,
+  resolveTaskPanelPlacement,
+  saveTaskPanelDock,
+  shouldAutoExpandTaskHeader,
+  TASK_PANEL_DOCK_KEY,
+  taskHeaderExpanded,
+  toggleTaskPanelDock,
+} from "../views/AgentsView";
+import { click, installDom, type TestDom } from "./helpers/dom";
 import { storeHarness } from "./helpers/store";
 
 const { renderState } = storeHarness();
@@ -31,12 +43,121 @@ describe("shouldAutoExpandTaskHeader", () => {
     expect(shouldAutoExpandTaskHeader(759)).toBe(false);
     expect(shouldAutoExpandTaskHeader(760)).toBe(true);
     expect(shouldAutoExpandTaskHeader(1100)).toBe(true);
+    // Right sidebar consumes zero vertical chat height, so it stays expanded on shorter displays.
+    expect(shouldAutoExpandTaskHeader(600, "right")).toBe(true);
+    expect(shouldAutoExpandTaskHeader(350, "right")).toBe(false);
   });
   test("the owner's toggle wins over the height default either way", () => {
     expect(taskHeaderExpanded(null, 1000)).toBe(true);
     expect(taskHeaderExpanded(null, 600)).toBe(false);
     expect(taskHeaderExpanded(false, 1000)).toBe(false);
     expect(taskHeaderExpanded(true, 600)).toBe(true);
+    expect(taskHeaderExpanded(null, 600, "right")).toBe(true);
+    expect(taskHeaderExpanded(false, 600, "right")).toBe(false);
+  });
+});
+
+describe("Adaptive task panel placement (right sidebar vs top) & user toggle", () => {
+  test("autoTaskPanelPlacement puts MacBook Air default on right and higher-def displays (including Air More Space) on top", () => {
+    // MacBook Air 13" M2/M3/M4 default (1470x923 -> canvas ~1250x879) -> right sidebar
+    expect(autoTaskPanelPlacement(1250, 879)).toBe("right");
+    // MacBook Air 13" M1 default (1440x875 -> canvas ~1220x831) -> right sidebar
+    expect(autoTaskPanelPlacement(1220, 831)).toBe("right");
+    // MacBook Pro 14" default (1512x945 -> canvas ~1292x901) -> right sidebar
+    expect(autoTaskPanelPlacement(1292, 901)).toBe("right");
+    // MacBook Air 13" "More Space" (1710x1112 -> canvas ~1490x970..1031) -> top
+    expect(autoTaskPanelPlacement(1490, 970)).toBe("top");
+    expect(autoTaskPanelPlacement(1490, 1031)).toBe("top");
+    // External high-def monitor (2000x1102 -> canvas ~1780x1058) -> top
+    expect(autoTaskPanelPlacement(1780, 1058)).toBe("top");
+    // Narrow half-screen window -> top (don't crush chat column)
+    expect(autoTaskPanelPlacement(720, 840)).toBe("top");
+  });
+
+  test("user toggle overrides auto placement and returns to auto when toggled back", () => {
+    // On MacBook Air (auto = right): toggling pins "top", toggling again returns to "auto".
+    expect(toggleTaskPanelDock("auto", 1250, 879)).toBe("top");
+    expect(resolveTaskPanelPlacement("top", 1250, 879)).toBe("top");
+    expect(toggleTaskPanelDock("top", 1250, 879)).toBe("auto");
+    expect(resolveTaskPanelPlacement("auto", 1250, 879)).toBe("right");
+
+    // On high-def monitor (auto = top): toggling pins "right", toggling again returns to "auto".
+    expect(toggleTaskPanelDock("auto", 1780, 1058)).toBe("right");
+    expect(resolveTaskPanelPlacement("right", 1780, 1058)).toBe("right");
+    expect(toggleTaskPanelDock("right", 1780, 1058)).toBe("auto");
+    expect(resolveTaskPanelPlacement("auto", 1780, 1058)).toBe("top");
+
+    // Explicit "right" safely falls back to "top" if the window is shrunk ultra-narrow (<640px).
+    expect(resolveTaskPanelPlacement("right", 560, 800)).toBe("top");
+  });
+});
+
+describe("Adaptive task panel DOM interactions in AgentsView", () => {
+  let dom: TestDom;
+  beforeAll(async () => { dom = await installDom(); });
+  afterEach(async () => {
+    await dom.cleanup();
+    localStorage.clear();
+  });
+  afterAll(() => dom.restore());
+
+  const setViewport = (width: number, height: number) => {
+    Object.defineProperty(window, "innerWidth", { value: width, configurable: true, writable: true });
+    Object.defineProperty(window, "innerHeight", { value: height, configurable: true, writable: true });
+  };
+
+  test("auto-docks to right sidebar on MacBook Air viewport, toggles smoothly to top & back, and auto-docks to top on high-def", async () => {
+    renderState({
+      mode: "live", roles: [role], defaultRoleId: role.id, threads: [main, taskThread, sideChat], tasks: [task],
+      threadId: taskThread.id, messages: { [taskThread.id]: [transcript] }, messageCursors: {}, breadcrumbs: { [taskId]: [crumb] },
+      call: (async () => ({ task, breadcrumbs: [crumb] })) as never,
+    });
+
+    // MacBook Air default (1470x923 -> canvas 1250x879): starts on the right sidebar!
+    setViewport(1470, 923);
+    const airView = await dom.mount(<AgentsView />);
+    expect(airView.container.querySelector(`[data-task-side-panel="${taskId}"]`)).not.toBeNull();
+    expect(airView.container.querySelector(`[data-task-top-panel="${taskId}"]`)).toBeNull();
+    expect(airView.container.querySelector('[data-task-properties="rows"]')).not.toBeNull();
+    expect(airView.container.querySelector('[data-chat-task-split="right"]')).not.toBeNull();
+
+    // Open Activity before toggling to prove toggling preserves TaskTopPanel state without unmounting.
+    const activityBtn = airView.container.querySelector<HTMLButtonElement>("[data-task-activity-toggle]")!;
+    await click(activityBtn);
+    expect(activityBtn.getAttribute("aria-expanded")).toBe("true");
+
+    // Toggle to top!
+    const toTopBtn = airView.container.querySelector<HTMLButtonElement>('[data-task-dock-toggle="right"]')!;
+    expect(toTopBtn.getAttribute("aria-label")).toBe("Move task panel to top");
+    await click(toTopBtn);
+    expect(airView.container.querySelector(`[data-task-top-panel="${taskId}"]`)).not.toBeNull();
+    expect(airView.container.querySelector(`[data-task-side-panel="${taskId}"]`)).toBeNull();
+    expect(airView.container.querySelector('[data-task-properties="strip"]')).not.toBeNull();
+    expect(airView.container.querySelector("[data-task-activity-toggle]")?.getAttribute("aria-expanded")).toBe("true");
+    expect(readTaskPanelDock()).toBe("top");
+    expect(localStorage.getItem(TASK_PANEL_DOCK_KEY)).toBe("top");
+
+    // Toggle back to right -> restores "auto" so high-def screens still auto-adapt!
+    const toRightBtn = airView.container.querySelector<HTMLButtonElement>('[data-task-dock-toggle="top"]')!;
+    expect(toRightBtn.getAttribute("aria-label")).toBe("Move task panel to right sidebar");
+    await click(toRightBtn);
+    expect(airView.container.querySelector(`[data-task-side-panel="${taskId}"]`)).not.toBeNull();
+    expect(readTaskPanelDock()).toBe("auto");
+    expect(localStorage.getItem(TASK_PANEL_DOCK_KEY)).toBeNull();
+    await airView.unmount();
+
+    // High-def / MacBook Air "More Space" (1710x1075 -> canvas 1490x1031): auto-docks to top!
+    setViewport(1710, 1075);
+    const hdView = await dom.mount(<AgentsView />);
+    expect(hdView.container.querySelector(`[data-task-top-panel="${taskId}"]`)).not.toBeNull();
+    expect(hdView.container.querySelector(`[data-task-side-panel="${taskId}"]`)).toBeNull();
+    await hdView.unmount();
+
+    // Persisted "right" override is honored on high-def too.
+    saveTaskPanelDock("right");
+    const pinnedRight = await dom.mount(<AgentsView />);
+    expect(pinnedRight.container.querySelector(`[data-task-side-panel="${taskId}"]`)).not.toBeNull();
+    await pinnedRight.unmount();
   });
 });
 

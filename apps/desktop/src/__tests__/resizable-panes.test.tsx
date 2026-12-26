@@ -509,6 +509,32 @@ describe("ResizeHandle mounted across desktop surfaces", () => {
     expect(localStorage.getItem("helm.pane.task-top-panel")).toBe("360");
   });
 
+  test("TaskTopPanel in right-sidebar mode mounts vertical ResizeHandle persisted independently under helm.pane.task-side-panel", async () => {
+    seedTaskStore();
+    const view = await dom.mount(
+      <TaskTopPanel id={taskId} initial={task} placement="right" onTogglePlacement={() => {}} onCollapse={() => {}} onOpenSheet={() => {}} onOpenBoard={() => {}} />,
+    );
+
+    const panel = view.container.querySelector<HTMLElement>(`[data-task-side-panel="${taskId}"]`)!;
+    const handle = view.container.querySelector<HTMLElement>('[role="separator"][data-resize-handle="vertical"]')!;
+    expect(panel).toBeTruthy();
+    expect(handle).toBeTruthy();
+    expect(handle.getAttribute("aria-label")).toBe("Resize task sidebar width");
+    expect(handle.getAttribute("aria-valuenow")).toBe("380");
+    expect(panel.style.width).toBe("380px");
+    expect(panel.style.maxWidth).toBe("48%");
+
+    // Drag left edge leftward (-60px) -> grows from 380px to 440px.
+    await act(async () => {
+      handle.dispatchEvent(pointerEvt("pointerdown", { clientX: 800, pointerId: 13 }));
+      window.dispatchEvent(pointerEvt("pointermove", { clientX: 740, pointerId: 13 }));
+      window.dispatchEvent(pointerEvt("pointerup", { clientX: 740, pointerId: 13 }));
+    });
+    expect(panel.style.width).toBe("440px");
+    expect(localStorage.getItem("helm.pane.task-side-panel")).toBe("440");
+    expect(localStorage.getItem("helm.pane.task-top-panel")).toBeNull();
+  });
+
   test("SettingsLayout mounts vertical ResizeHandle for left settings nav rail and updates width", async () => {
     const view = await dom.mount(<SettingsLayout tab="general" onSelect={() => {}} />);
 

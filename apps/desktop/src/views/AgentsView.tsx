@@ -26,9 +26,43 @@ import { resolveOpenChatTabs } from "../lib/open-chat-tabs";
 import { chatIdFor, postMessage } from "../lib/post-message";
 import { dateTime, shortTime, taskStatuses } from "../lib/presentation";
 import { isT3WatchLive, liveT3ThreadIds, primaryT3Watch, t3WatchesForThread, t3WatchPhase, t3WatchShortLabel, waitingT3ThreadIds } from "../lib/t3-watches";
+import {
+  autoTaskPanelPlacement,
+  canDockTaskPanelRight,
+  readTaskPanelDock,
+  resolveTaskPanelPlacement,
+  saveTaskPanelDock,
+  shouldAutoExpandTaskHeader,
+  TASK_HEADER_AUTO_EXPAND_HEIGHT,
+  TASK_PANEL_DOCK_KEY,
+  TASK_PANEL_MANUAL_SIDEBAR_MIN_WIDTH,
+  TASK_PANEL_SIDEBAR_MIN_WIDTH,
+  TASK_PANEL_TOP_MIN_HEIGHT,
+  taskHeaderExpanded,
+  toggleTaskPanelDock,
+  type TaskPanelDockPreference,
+  type TaskPanelPlacement,
+} from "../lib/task-panel-layout";
 import { applyEvent, defaultRoleOf, markThreadRead, upsert, useHelmStore } from "../store/useHelmStore";
 
-export { chatLabel };
+export {
+  autoTaskPanelPlacement,
+  canDockTaskPanelRight,
+  chatLabel,
+  readTaskPanelDock,
+  resolveTaskPanelPlacement,
+  saveTaskPanelDock,
+  shouldAutoExpandTaskHeader,
+  TASK_HEADER_AUTO_EXPAND_HEIGHT,
+  TASK_PANEL_DOCK_KEY,
+  TASK_PANEL_MANUAL_SIDEBAR_MIN_WIDTH,
+  TASK_PANEL_SIDEBAR_MIN_WIDTH,
+  TASK_PANEL_TOP_MIN_HEIGHT,
+  taskHeaderExpanded,
+  toggleTaskPanelDock,
+  type TaskPanelDockPreference,
+  type TaskPanelPlacement,
+};
 
 /** Helm's main thread, or — before one exists — the most recently active chat. */
 export function defaultThreadFor(threads: readonly Thread[]): Thread | undefined {
@@ -56,38 +90,39 @@ export function saveActivityFilter(value: ChatActivityFilter): void {
   } catch { /* storage may be disabled */ }
 }
 
-/**
- * Chat pane height from which a linked task starts expanded at the top of the chat: room for the
- * height-capped task panel (~200–280px) plus ≥480px of transcript and composer below it. Shorter
- * panes start with the task folded into the title bar's dropdown.
- */
-export const TASK_HEADER_AUTO_EXPAND_HEIGHT = 760;
-export function shouldAutoExpandTaskHeader(containerHeight: number): boolean {
-  return containerHeight >= TASK_HEADER_AUTO_EXPAND_HEIGHT;
-}
-
-/**
- * Whether the open chat's linked task panel shows: the owner's explicit toggle for this chat wins,
- * otherwise it follows {@link shouldAutoExpandTaskHeader}.
- */
-export function taskHeaderExpanded(override: boolean | null, containerHeight: number): boolean {
-  return override ?? shouldAutoExpandTaskHeader(containerHeight);
-}
-
-/** Height of an element, tracked with ResizeObserver (SSR / before layout: the window's height). */
-function useElementHeight<T extends HTMLElement>() {
+/** Width & height of an element, tracked with ResizeObserver (SSR / before layout: sensible viewport defaults). */
+function useElementSize<T extends HTMLElement>(isPopout = false) {
   // A callback ref: the measured element may mount after this view does (e.g. once Helm is set up).
   const [node, setNode] = useState<T | null>(null);
-  const [height, setHeight] = useState(() => typeof window === "undefined" ? 900 : window.innerHeight);
+  const [size, setSize] = useState(() =>
+    typeof window === "undefined"
+      ? { width: 1280, height: 1040 }
+      : { width: Math.max(0, window.innerWidth - (isPopout ? 0 : 220)), height: Math.max(0, window.innerHeight - 44) },
+  );
   useEffect(() => {
     if (!node) return;
-    setHeight(node.getBoundingClientRect().height);
-    if (typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver(([entry]) => { if (entry) setHeight(entry.contentRect.height); });
+    const sync = (width: number, height: number) => {
+      if (width <= 0 && height <= 0) return;
+      setSize((prev) => (prev.width === width && prev.height === height ? prev : { width, height }));
+    };
+    const rect = node.getBoundingClientRect();
+    sync(rect.width, rect.height);
+    if (typeof ResizeObserver === "undefined") {
+      const onResize = () => {
+        const next = node.getBoundingClientRect();
+        if (next.width > 0 || next.height > 0) sync(next.width, next.height);
+        else sync(Math.max(0, window.innerWidth - (isPopout ? 0 : 220)), Math.max(0, window.innerHeight - 44));
+      };
+      window.addEventListener("resize", onResize);
+      return () => window.removeEventListener("resize", onResize);
+    }
+    const observer = new ResizeObserver(([entry]) => {
+      if (entry) sync(entry.contentRect.width, entry.contentRect.height);
+    });
     observer.observe(node);
     return () => observer.disconnect();
-  }, [node]);
-  return [setNode, height] as const;
+  }, [node, isPopout]);
+  return [setNode, size] as const;
 }
 
 /**
@@ -146,13 +181,18 @@ export const agentStarterPrompts: readonly StarterPrompt[] = [
   { label: "What can you help me with?", icon: Sparkles },
 ];
 
-function ChatCanvas({ role, thread, draft = false, onFork, onForkThread, onUnarchive, isMain, onNewChat, onStarted, onStartDraft, linkedTask, taskExpanded = false, onToggleTask, onOpenTaskSheet, onOpenTaskBoard, activityFilter, onToggleActivityFilter }: {
+function ChatCanvas({ canvasRef, role, thread, draft = false, onFork, onForkThread, onUnarchive, isMain, onNewChat, onStarted, onStartDraft, linkedTask, taskExpanded = false, taskPlacement = "top", canDockTaskRight = true, onToggleTask, onToggleTaskPlacement, onOpenTaskSheet, onOpenTaskBoard, activityFilter, onToggleActivityFilter }: {
+  canvasRef?: (node: HTMLElement | null) => void;
   role?: AgentRole; thread?: Thread; onFork: (message: ThreadMessage) => Promise<unknown>;
   /** The open thread's task (`undefined` while it loads); the dropdown shows whenever `thread.taskId` is set. */
   linkedTask?: Task;
-  /** The linked task's panel is expanded at the top of the chat. */
+  /** The linked task's panel is expanded (at top or right sidebar). */
   taskExpanded?: boolean;
+  /** Effective placement of the linked task panel (`top` vs `right` sidebar). */
+  taskPlacement?: TaskPanelPlacement;
+  canDockTaskRight?: boolean;
   onToggleTask?: () => void;
+  onToggleTaskPlacement?: () => void;
   /** Open the linked task's full Board sheet. */
   onOpenTaskSheet?: () => void;
   /** Jump to the linked task on the Board. */
@@ -183,6 +223,9 @@ function ChatCanvas({ role, thread, draft = false, onFork, onForkThread, onUnarc
   const archived = thread?.status === "archived";
   const title = draft ? "New chat" : isMain || !thread ? "Chat"
     : thread.kind === "task_thread" && linkedTask ? linkedTask.title : chatLabel(thread, firstMessage).title;
+  const showTaskPanel = Boolean(taskId && onToggleTask && taskExpanded);
+  const taskDockedTop = showTaskPanel && taskPlacement === "top";
+  const taskDockedRight = showTaskPanel && taskPlacement === "right";
   /** First message to an agent with no chat yet: opens its main thread and wakes it. */
   const startChat = async (content: string, attachments: Attachment[] | undefined, messageId: MessageId) => {
     if (!role) return;
@@ -196,8 +239,37 @@ function ChatCanvas({ role, thread, draft = false, onFork, onForkThread, onUnarc
     footer={!thread && !draft && <button type="button" className="btn btn-ghost h-7 px-2.5 text-xs text-fg-3" onClick={onNewChat}><Plus size={12} /> New chat</button>}>
     Ask a question, pick up a project or start something new.
   </ChatWelcome>;
-  return <section className="flex min-h-0 min-w-0 flex-1 flex-col">
-    <header className={cx("flex h-[44px] shrink-0 items-center gap-2 px-4", !(taskId && taskExpanded) && "border-b border-line")}>
+  const taskPanelNode = showTaskPanel && taskId && onToggleTask ? (
+    <TaskTopPanel
+      key={taskId}
+      id={taskId}
+      initial={linkedTask}
+      placement={taskPlacement}
+      canDockRight={canDockTaskRight}
+      onTogglePlacement={onToggleTaskPlacement}
+      onCollapse={onToggleTask}
+      onOpenSheet={onOpenTaskSheet}
+      onOpenBoard={onOpenTaskBoard}
+      linkedThread={thread}
+    />
+  ) : null;
+  const chatBody = role ? <ChatPane threadId={thread?.id} taskId={thread?.taskId} role={role} running={running} archived={archived}
+    autoFocus seed={seed} onFork={thread ? onFork : undefined} focusMessageId={messageId} emptyState={welcome}
+    docked={taskDockedTop}
+    hideRoutineTools={activityFilter === "clean"}
+    centeredWelcome={draft}
+    readOnlyBar={archived && thread ? <ReadOnlyComposerBar kind="archived" forkLabel="Fork to new chat"
+      onFork={() => onForkThread(thread)} onUnarchive={() => onUnarchive(thread)} /> : undefined}
+    placeholder={archived ? "This thread is archived" : "Message Helm…"}
+    composerKey={thread?.id ?? (draft ? "draft" : role.id)}
+    composerDataAttrs={thread ? undefined : { "data-start-chat": draft ? undefined : "", "data-draft-chat": draft ? "" : undefined }}
+    send={(content, opts) => thread ? sendChatMessage(call, thread.id, content, opts)
+      : draft && onStartDraft ? onStartDraft(opts.raw, content, opts.attachments, opts.messageId) : startChat(content, opts.attachments, opts.messageId)} />
+    : <div className="grid min-h-0 flex-1 place-items-center overflow-y-auto">
+      <EmptyState icon={MessageSquare} title="Chat">Connect Helm to start chatting.</EmptyState>
+    </div>;
+  return <section ref={canvasRef} data-chat-canvas className="flex min-h-0 min-w-0 flex-1 flex-col">
+    <header className={cx("flex h-[44px] shrink-0 items-center gap-2 px-4", !taskDockedTop && "border-b border-line")}>
       <RoleAvatar slug={role?.slug} live={running || t3Live} />
       <div className="flex min-w-0 flex-1 items-center gap-2">
         {taskId && onToggleTask
@@ -228,23 +300,13 @@ function ChatCanvas({ role, thread, draft = false, onFork, onForkThread, onUnarc
         {thread && <CopyDebugLinkButton target={{ kind: "thread", threadId: thread.id }} />}
       </div>
     </header>
-    {taskId && onToggleTask && taskExpanded && <TaskTopPanel key={taskId} id={taskId} initial={linkedTask}
-      onCollapse={onToggleTask} onOpenSheet={onOpenTaskSheet} onOpenBoard={onOpenTaskBoard} linkedThread={thread} />}
-    {role ? <ChatPane threadId={thread?.id} taskId={thread?.taskId} role={role} running={running} archived={archived}
-      autoFocus seed={seed} onFork={thread ? onFork : undefined} focusMessageId={messageId} emptyState={welcome}
-      docked={Boolean(taskId && onToggleTask && taskExpanded)}
-      hideRoutineTools={activityFilter === "clean"}
-      centeredWelcome={draft}
-      readOnlyBar={archived && thread ? <ReadOnlyComposerBar kind="archived" forkLabel="Fork to new chat"
-        onFork={() => onForkThread(thread)} onUnarchive={() => onUnarchive(thread)} /> : undefined}
-      placeholder={archived ? "This thread is archived" : "Message Helm…"}
-      composerKey={thread?.id ?? (draft ? "draft" : role.id)}
-      composerDataAttrs={thread ? undefined : { "data-start-chat": draft ? undefined : "", "data-draft-chat": draft ? "" : undefined }}
-      send={(content, opts) => thread ? sendChatMessage(call, thread.id, content, opts)
-        : draft && onStartDraft ? onStartDraft(opts.raw, content, opts.attachments, opts.messageId) : startChat(content, opts.attachments, opts.messageId)} />
-      : <div className="grid min-h-0 flex-1 place-items-center overflow-y-auto">
-        <EmptyState icon={MessageSquare} title="Chat">Connect Helm to start chatting.</EmptyState>
-      </div>}
+    <div
+      data-chat-task-split={taskDockedRight ? "right" : "top"}
+      className={cx("flex min-h-0 min-w-0 flex-1", taskDockedRight ? "flex-row-reverse" : "flex-col")}
+    >
+      {taskPanelNode}
+      <div className="flex min-h-0 min-w-0 flex-1 flex-col">{chatBody}</div>
+    </div>
   </section>;
 }
 
@@ -359,9 +421,10 @@ export function AgentsView({ initialAllChatsOpen = false }: { initialAllChatsOpe
    * made in: switching chats falls back to the height-aware default.
    */
   const [taskOverride, setTaskOverride] = useState<{ threadId: ThreadId; expanded: boolean }>();
+  const [taskDockPref, setTaskDockPref] = useState<TaskPanelDockPreference>(readTaskPanelDock);
   /** The chat whose linked task is open as the full Board sheet. */
   const [sheetFor, setSheetFor] = useState<ThreadId>();
-  const [container, containerHeight] = useElementHeight<HTMLDivElement>();
+  const [canvasRef, canvasSize] = useElementSize<HTMLElement>(Boolean(popoutTarget));
   const [modal, setModal] = useState(false);
   const [search, setSearch] = useDraft(CHAT_SEARCH_DRAFT);
   const query = search.trim().toLowerCase();
@@ -437,7 +500,18 @@ export function AgentsView({ initialAllChatsOpen = false }: { initialAllChatsOpe
   const linkedTaskId = current?.taskId;
   const linkedTask = useHelmStore((state) => linkedTaskId ? state.tasks.find((task) => task.id === linkedTaskId)
     ?? state.history.shipped?.find((task) => task.id === linkedTaskId) ?? state.history.archived?.find((task) => task.id === linkedTaskId) : undefined);
-  const taskExpanded = !!linkedTaskId && taskHeaderExpanded(current && taskOverride?.threadId === current.id ? taskOverride.expanded : null, containerHeight);
+  const taskPlacement = resolveTaskPanelPlacement(taskDockPref, canvasSize.width, canvasSize.height);
+  const canDockTaskRight = canDockTaskPanelRight(canvasSize.width);
+  const taskExpanded = !!linkedTaskId && taskHeaderExpanded(
+    current && taskOverride?.threadId === current.id ? taskOverride.expanded : null,
+    canvasSize.height,
+    taskPlacement,
+  );
+  const toggleTaskPlacement = () => setTaskDockPref((prev) => {
+    const next = toggleTaskPanelDock(prev, canvasSize.width, canvasSize.height);
+    saveTaskPanelDock(next);
+    return next;
+  });
   const sheetOpen = !!current && !!linkedTaskId && sheetFor === current.id;
   // The header shows the task's key: fetch a linked task the store doesn't hold yet (e.g. Board never opened).
   useEffect(() => {
@@ -688,7 +762,7 @@ export function AgentsView({ initialAllChatsOpen = false }: { initialAllChatsOpe
         action={<button className="btn btn-primary" onClick={() => setModal(true)}><Plus size={13} /> Connect a model</button>}>
         Connect a model to start chatting.
       </EmptyState>
-    </> : <div ref={container} className="flex min-h-0 flex-1 flex-col">
+    </> : <div className="flex min-h-0 flex-1 flex-col">
       <ChatTabBar
         tabs={openTabs}
         activeThreadId={current?.id}
@@ -713,8 +787,9 @@ export function AgentsView({ initialAllChatsOpen = false }: { initialAllChatsOpe
         showShortcutBadges={navModHeld && (popoutTarget ? openTabs.length + (draft ? 1 : 0) >= 2 : scopeDisplay === "item")}
       />
       <div className="flex min-h-0 flex-1">
-        <ChatCanvas key={session} role={role} thread={current} isMain={current?.id === main?.id}
-          linkedTask={linkedTask} taskExpanded={taskExpanded} onToggleTask={toggleTask}
+        <ChatCanvas key={session} canvasRef={canvasRef} role={role} thread={current} isMain={current?.id === main?.id}
+          linkedTask={linkedTask} taskExpanded={taskExpanded} taskPlacement={taskPlacement} canDockTaskRight={canDockTaskRight}
+          onToggleTask={toggleTask} onToggleTaskPlacement={toggleTaskPlacement}
           onOpenTaskSheet={() => current && setSheetFor(current.id)}
           onOpenTaskBoard={linkedTaskId ? () => openTask(linkedTaskId) : undefined}
           onFork={fork} onForkThread={(source) => createSide(`Branch · ${source.title || role?.name || "Side chat"}`, source)} onUnarchive={unarchive}
