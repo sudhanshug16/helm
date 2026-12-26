@@ -32,6 +32,8 @@ export * from "./download";
 export * from "./diag-log";
 export * from "./debug-chat";
 export * from "./t3-code";
+export * from "./thread-links";
+export * from "./github";
 export * from "./browser-workspace";
 export * from "./dictation";
 export * from "./clips";

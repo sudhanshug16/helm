@@ -19,6 +19,7 @@ export * from "./repositories/settings";
 export * from "./repositories/roles";
 export * from "./repositories/projects";
 export * from "./repositories/threads";
+export * from "./repositories/thread-links";
 export * from "./repositories/tasks";
 export * from "./repositories/runs";
 export * from "./repositories/events";

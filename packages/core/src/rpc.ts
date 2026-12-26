@@ -50,6 +50,7 @@ export function createRpcHandlers(core: HelmCore): RpcHandlers<RpcContext> {
     "projects.create": async (p) => ({ project: core.createProject(p) }),
     "projects.update": async (p) => ({ project: core.updateProject(p) }),
     "projects.archive": async (p) => ({ project: core.archiveProject(p.id, p.archived) }),
+    "projects.thread": async (p) => ({ thread: core.ensureProjectThread(p.projectId) }),
 
     "tasks.list": async (p) => {
       return core.listTasks({
@@ -123,6 +124,10 @@ export function createRpcHandlers(core: HelmCore): RpcHandlers<RpcContext> {
       const changed = core.bulkUpdateThreads(p.threadIds, p.action);
       return { updated: changed.length, threadIds: changed.map((thread) => thread.id) };
     },
+    "threads.links.list": async (p) => ({ items: core.listThreadLinks(p) }),
+    "threads.links.attach": async (p, ctx) => core.attachThreadLink({ ...p, createdBy: p.createdBy ?? actor(ctx) }),
+    "threads.links.update": async (p) => ({ link: core.updateThreadLink(p.id, p) }),
+    "threads.links.remove": async (p) => ({ ok: true as const, link: core.removeThreadLink(p.id) }),
 
     "agents.list": async () => {
       const defaultRoleId = core.getDefaultRoleId();
@@ -172,6 +177,10 @@ export function createRpcHandlers(core: HelmCore): RpcHandlers<RpcContext> {
         title: p.title,
         summary: p.summary,
         ...(p.note ? { note: { sourceKind: "user_ui" as const, sourceKey: actor(ctx), body: p.note, metadata: { by: actor(ctx) } } } : {}),
+        ...(p.addAssociations?.length
+          ? { addAssociations: p.addAssociations.map((a) => ({ ...a, origin: "explicit" as const })) }
+          : {}),
+        ...(p.removeAssociationIds?.length ? { removeAssociationIds: p.removeAssociationIds } : {}),
       }),
     }),
     "memory.matters.archive": async (p) => ({ matter: core.matters.archive(p) }),

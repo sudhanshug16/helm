@@ -535,25 +535,77 @@ export class MatterStore {
     return this.require(input.matterId);
   }
 
-  /** Edit title / summary (optimistic lock). */
-  update(input: { id: string; expectedLockVersion: number; title?: string; summary?: string; note?: MatterEvidenceInput }): MatterDetail {
-    if (input.note) {
-      return this.append({ matterId: input.id, expectedLockVersion: input.expectedLockVersion, evidence: input.note, title: input.title, summary: input.summary });
-    }
+  /** Edit title / summary, append a note, and/or add / remove associations (optimistic lock). */
+  update(input: {
+    id: string;
+    expectedLockVersion: number;
+    title?: string;
+    summary?: string;
+    note?: MatterEvidenceInput;
+    addAssociations?: MatterAssociationSpec[];
+    removeAssociationIds?: string[];
+  }): MatterDetail {
     this.batch(() => {
       const row = this.checkLock(input.id, input.expectedLockVersion);
-      const title = input.title !== undefined ? oneLine(input.title, TITLE_MAX) : undefined;
-      if (title === "") throw badRequest("matter title is required");
-      const summary = input.summary !== undefined ? oneLine(input.summary, SUMMARY_MAX) : undefined;
-      if ((title === undefined || title === row.title) && (summary === undefined || summary === row.summary)) return;
-      this.oplog.commit("matters", row.id, "patch", {
-        ...(title !== undefined ? { title } : {}),
-        ...(summary !== undefined ? { summary } : {}),
-        lock_version: row.lock_version + 1,
-        search_revision: row.search_revision + 1,
-        updated_at: this.now(),
-      });
-      this.touch(row.id);
+      const removeIds = input.removeAssociationIds ?? [];
+      for (const assocId of removeIds) {
+        const assoc = this.db.get<AssociationRow>("SELECT * FROM matter_associations WHERE id = ?", assocId);
+        if (!assoc || assoc.matter_id !== row.id) throw notFound("matter association", assocId);
+      }
+
+      let bumpedLock = false;
+      if (input.note) {
+        this.append({
+          matterId: row.id,
+          expectedLockVersion: input.expectedLockVersion,
+          evidence: input.note,
+          title: input.title,
+          summary: input.summary,
+        });
+        bumpedLock = true;
+      } else {
+        const title = input.title !== undefined ? oneLine(input.title, TITLE_MAX) : undefined;
+        if (title === "") throw badRequest("matter title is required");
+        const summary = input.summary !== undefined ? oneLine(input.summary, SUMMARY_MAX) : undefined;
+        if ((title !== undefined && title !== row.title) || (summary !== undefined && summary !== row.summary)) {
+          this.oplog.commit("matters", row.id, "patch", {
+            ...(title !== undefined ? { title } : {}),
+            ...(summary !== undefined ? { summary } : {}),
+            lock_version: row.lock_version + 1,
+            search_revision: row.search_revision + 1,
+            updated_at: this.now(),
+          });
+          this.touch(row.id);
+          bumpedLock = true;
+        }
+      }
+
+      let assocChanged = false;
+      for (const a of input.addAssociations ?? []) {
+        const existing = this.db.get<AssociationRow>(
+          "SELECT * FROM matter_associations WHERE matter_id = ? AND entity_type = ? AND entity_id = ? AND ended_at IS NULL LIMIT 1",
+          row.id,
+          a.entityType.trim(),
+          a.entityId.trim(),
+        );
+        const state = a.state ?? "confirmed";
+        if (!existing || (existing.state !== state && existing.state !== "confirmed")) assocChanged = true;
+        this.associate(row.id, { ...a, origin: a.origin ?? "explicit" });
+      }
+      for (const assocId of removeIds) {
+        const assoc = this.db.get<AssociationRow>("SELECT * FROM matter_associations WHERE id = ?", assocId);
+        if (assoc && !assoc.ended_at) {
+          this.endAssociation(assocId, "removed by user");
+          assocChanged = true;
+        }
+      }
+      if (assocChanged && !bumpedLock) {
+        this.oplog.commit("matters", row.id, "patch", {
+          lock_version: row.lock_version + 1,
+          updated_at: this.now(),
+        });
+        this.touch(row.id);
+      }
     });
     return this.require(input.id);
   }

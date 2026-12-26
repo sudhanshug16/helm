@@ -275,8 +275,10 @@ export class TaskRepository {
     }
     if (q.query?.trim()) {
       const like = `%${q.query.trim().replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
-      where.push("(title LIKE ? ESCAPE '\\' OR description LIKE ? ESCAPE '\\' OR ('T-' || key_num) = ?)");
-      params.push(like, like, q.query.trim().toUpperCase());
+      where.push(
+        "(title LIKE ? ESCAPE '\\' OR description LIKE ? ESCAPE '\\' OR labels_json LIKE ? ESCAPE '\\' OR pr_json LIKE ? ESCAPE '\\' OR ('T-' || key_num) = ?)",
+      );
+      params.push(like, like, like, like, q.query.trim().toUpperCase());
     }
     const rows = this.ctx.db.all<TaskRow>(
       `SELECT * FROM tasks WHERE ${where.join(" AND ")} ORDER BY updated_at DESC, key_num DESC LIMIT ? OFFSET ?`,
@@ -308,10 +310,13 @@ export class TaskRepository {
     const rows = this.ctx.db.all<TaskRow>(
       `SELECT * FROM tasks t WHERE ('T-' || t.key_num) = ?
          OR t.title LIKE ? ESCAPE '\\' OR t.description LIKE ? ESCAPE '\\'
+         OR t.labels_json LIKE ? ESCAPE '\\' OR t.pr_json LIKE ? ESCAPE '\\'
          OR EXISTS (SELECT 1 FROM task_messages m WHERE m.task_id = t.id AND m.content LIKE ? ESCAPE '\\')
        ORDER BY (('T-' || t.key_num) = ?) DESC, (t.title LIKE ? ESCAPE '\\') DESC, t.updated_at DESC
        LIMIT ?`,
       q.toUpperCase(),
+      like,
+      like,
       like,
       like,
       like,

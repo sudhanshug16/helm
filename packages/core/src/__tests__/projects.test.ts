@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { newId, type HelmStreamEvent, type ProjectId } from "@helm/protocol";
+import { isCanonicalProjectThread, newId, projectThreadId, type HelmStreamEvent, type ProjectId } from "@helm/protocol";
 import { HelmCore } from "../core";
 import { createRpcHandlers, dispatchRpc } from "../rpc";
 import { LATEST_SCHEMA_VERSION, MIGRATIONS } from "../db/schema";
@@ -38,6 +38,8 @@ function downgradeToV1(path: string): void {
     DROP VIEW IF EXISTS v_decisions; DROP VIEW IF EXISTS v_projects;
     DROP INDEX IF EXISTS idx_tasks_project; DROP INDEX IF EXISTS idx_decisions_project;
     DROP INDEX IF EXISTS idx_memory_facts_project; DROP INDEX IF EXISTS idx_memory_episodes_project;
+    DROP INDEX IF EXISTS idx_threads_project;
+    ALTER TABLE threads DROP COLUMN project_id;
     ALTER TABLE threads DROP COLUMN handoff_json;
     ALTER TABLE tasks DROP COLUMN origin_json;
     ALTER TABLE event_routing_rules DROP COLUMN project_id;
@@ -53,6 +55,8 @@ function downgradeToV1(path: string): void {
     DROP TABLE IF EXISTS automation_kv;
     DROP TABLE IF EXISTS issue_reports;
     DROP TABLE IF EXISTS t3_mcp_watches;
+    DROP TABLE IF EXISTS thread_links;
+    DROP TABLE IF EXISTS thread_link_watch_state;
   `);
   db.exec(MIGRATIONS[0]!.sql); // recreates the v1 views (everything else is IF NOT EXISTS)
   db.exec("PRAGMA user_version = 1");
@@ -339,5 +343,173 @@ describe("replication", () => {
     }
     expect(replicatedSnapshot(a)).toEqual(replicatedSnapshot(b));
     expect(seenOnB.some((e) => e.type === "project.archived")).toBe(true);
+  });
+});
+
+describe("project context chats, matters associations & task label/PR search", () => {
+  test("ensureProjectThread creates deterministic canonical chat, unarchives, guards linkTask & bulk archive, and syncs title + memoryRev", async () => {
+    const c = core({ seedDefaults: true });
+    const events: HelmStreamEvent[] = [];
+    c.subscribe((e) => events.push(e));
+    const handlers = createRpcHandlers(c);
+
+    const project = c.createProject({ name: "Core", description: "Initial scope" });
+    const res = await dispatchRpc(handlers, { id: "1", method: "projects.thread", params: { projectId: project.id } });
+    expect(res.ok).toBe(true);
+    const thread = (res as { result: { thread: ReturnType<HelmCore["ensureProjectThread"]> } }).result.thread;
+    expect(thread.id).toBe(projectThreadId(project.id));
+    expect(thread.kind).toBe("side_chat");
+    expect(thread.projectId).toBe(project.id);
+    expect(thread.title).toBe("Core");
+    expect(isCanonicalProjectThread(thread)).toBe(true);
+    expect(events.some((e) => e.type === "thread.created" && e.thread.id === thread.id)).toBe(true);
+
+    // Idempotent second call does not emit thread.created again.
+    events.length = 0;
+    expect(c.ensureProjectThread(project.id).id).toBe(thread.id);
+    expect(events).toEqual([]);
+
+    // Guard linkTask against canonical project threads.
+    const task = c.createTask({ title: "Track work", projectId: project.id });
+    expect(() => c.linkThreadToTask(thread.id, task.id)).toThrow(/canonical chat/);
+
+    // Guard bulk archive against canonical project threads, while allowing ordinary project side chats.
+    const side = c.createThread({ title: "Scratch", projectId: project.id });
+    expect(c.listThreads({ projectId: project.id }).items.map((t) => t.id).sort()).toEqual([side.id, thread.id].sort());
+    const archived = c.bulkUpdateThreads([thread.id, side.id], "archive");
+    expect(archived.map((t) => t.id)).toEqual([side.id]);
+    expect(c.getThread(thread.id)?.status).toBe("active");
+
+    // If explicitly archived, ensureProjectThread restores it and emits thread.updated.
+    c.archiveThread(thread.id);
+    expect(c.getThread(thread.id)?.status).toBe("archived");
+    events.length = 0;
+    const restored = c.ensureProjectThread(project.id);
+    expect(restored.status).toBe("active");
+    expect(events.some((e) => e.type === "thread.updated" && e.thread.id === thread.id)).toBe(true);
+
+    // Branch inherits projectId, and search returns projectId.
+    const msg = c.replyToThread(thread.id, { authorType: "owner", authorId: "owner", content: "Discuss billing migration" });
+    const forked = c.branchThread(thread.id, msg.id);
+    expect(forked.projectId).toBe(project.id);
+    expect(isCanonicalProjectThread(forked)).toBe(false);
+    const hits = c.searchThreads({ query: "billing migration" }).items;
+    expect(hits.find((h) => h.threadId === thread.id)?.projectId).toBe(project.id);
+
+    // updateProject bumps memoryRev on name/description changes and retitles canonical project thread.
+    const revBefore = c.memory.memoryRev;
+    c.updateProject({ id: project.id, color: "#4cb782" });
+    expect(c.memory.memoryRev).toBe(revBefore);
+    c.updateProject({ id: project.id, description: "Updated scope" });
+    expect(c.memory.memoryRev).toBeGreaterThan(revBefore);
+    const revAfterDesc = c.memory.memoryRev;
+    events.length = 0;
+    c.updateProject({ id: project.id, name: "Core Platform" });
+    expect(c.memory.memoryRev).toBeGreaterThan(revAfterDesc);
+    expect(c.getThread(thread.id)?.title).toBe("Core Platform");
+    expect(events.some((e) => e.type === "thread.updated" && e.thread.id === thread.id && e.thread.title === "Core Platform")).toBe(true);
+  });
+
+  test("offline pods opening the same project chat converge on one canonical thread and bump memoryRev on remote project edits", () => {
+    const a = core({ seedDefaults: true });
+    const b = core({ seedDefaults: true });
+    const p = a.createProject({ name: "Payments", description: "v1" });
+    syncPair(a, b);
+
+    const ta = a.ensureProjectThread(p.id);
+    const tb = b.ensureProjectThread(p.id);
+    expect(ta.id).toBe(tb.id);
+    a.replyToThread(ta.id, { authorType: "owner", authorId: "owner", content: "from A" });
+    b.replyToThread(tb.id, { authorType: "owner", authorId: "owner", content: "from B" });
+    syncPair(a, b);
+
+    expect(a.listThreadMessages(ta.id).items.map((m) => m.content).sort()).toEqual(["from A", "from B"]);
+    expect(b.listThreadMessages(tb.id).items.map((m) => m.content).sort()).toEqual(["from A", "from B"]);
+
+    const revBefore = b.memory.memoryRev;
+    a.updateProject({ id: p.id, description: "v2" });
+    syncPair(a, b);
+    expect(b.memory.memoryRev).toBeGreaterThan(revBefore);
+    expect(replicatedSnapshot(a)).toEqual(replicatedSnapshot(b));
+  });
+
+  test("memory.matters.update adds and removes entity associations with optimistic locking and ownership check", async () => {
+    const c = core();
+    const handlers = createRpcHandlers(c);
+    const p1 = c.createProject({ name: "Alpha" });
+    const p2 = c.createProject({ name: "Beta" });
+
+    const created = await dispatchRpc(handlers, {
+      id: "1",
+      method: "memory.matters.create",
+      params: { title: "Stripe webhook secret", summary: "Rotated monthly", associations: [{ entityType: "project", entityId: p1.id }] },
+    });
+    expect(created.ok).toBe(true);
+    const m0 = (created as { result: { matter: ReturnType<HelmCore["matters"]["require"]> } }).result.matter;
+    expect(m0.associations).toHaveLength(1);
+    const p1EdgeId = m0.associations[0]!.id;
+
+    // Add p2 and remove p1 in one atomic update.
+    const updated = await dispatchRpc(handlers, {
+      id: "2",
+      method: "memory.matters.update",
+      params: {
+        id: m0.id,
+        expectedLockVersion: m0.lockVersion,
+        addAssociations: [{ entityType: "project", entityId: p2.id }],
+        removeAssociationIds: [p1EdgeId],
+      },
+    });
+    expect(updated.ok).toBe(true);
+    const m1 = (updated as { result: { matter: ReturnType<HelmCore["matters"]["require"]> } }).result.matter;
+    expect(m1.lockVersion).toBe(m0.lockVersion + 1);
+    expect(m1.associations.map((a) => `${a.entityType}:${a.entityId}`)).toEqual([`project:${p2.id}`]);
+
+    // Stale lockVersion fails with conflict.
+    const stale = await dispatchRpc(handlers, {
+      id: "3",
+      method: "memory.matters.update",
+      params: { id: m0.id, expectedLockVersion: m0.lockVersion, addAssociations: [{ entityType: "project", entityId: p1.id }] },
+    });
+    expect(stale).toMatchObject({ ok: false, error: { code: "conflict" } });
+
+    // Cannot remove another matter's association.
+    const other = c.matters.create({
+      title: "Other",
+      evidence: { sourceKind: "user_ui", sourceKey: "owner", body: "other" },
+      associations: [{ entityType: "project", entityId: p1.id, origin: "explicit" }],
+    });
+    const wrongOwner = await dispatchRpc(handlers, {
+      id: "4",
+      method: "memory.matters.update",
+      params: { id: m1.id, expectedLockVersion: m1.lockVersion, removeAssociationIds: [other.associations[0]!.id] },
+    });
+    expect(wrongOwner).toMatchObject({ ok: false, error: { code: "not_found" } });
+  });
+
+  test("tasks.list({ query }) and tasks.search match labels and PR metadata", () => {
+    const c = core();
+    const task = c.createTask({ title: "Fix checkout", labels: ["billing", "p0-urgent"] });
+    c.updateTask(task.id, {
+      pr: {
+        repo: "acme/payments",
+        number: 5307,
+        url: "https://github.com/acme/payments/pull/5307",
+        headSha: "abcdef1234",
+        ciStatus: "passed",
+        codexClean: true,
+        hasUxChanges: false,
+        screenshotsAttached: false,
+        deployStatus: "none",
+      },
+    });
+    const unrelated = c.createTask({ title: "Docs cleanup", labels: ["docs"] });
+
+    expect(c.listTasks({ query: "5307" }).items.map((t) => t.id)).toEqual([task.id]);
+    expect(c.listTasks({ query: "acme/payments" }).items.map((t) => t.id)).toEqual([task.id]);
+    expect(c.listTasks({ query: "p0-urgent" }).items.map((t) => t.id)).toEqual([task.id]);
+    expect(c.searchTasks("5307").map((t) => t.id)).toEqual([task.id]);
+    expect(c.searchTasks("billing").map((t) => t.id)).toEqual([task.id]);
+    expect(c.listTasks({ query: "docs" }).items.map((t) => t.id)).toEqual([unrelated.id]);
   });
 });

@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { Timestamp } from "./common";
-import { ProjectId } from "./ids";
+import { ProjectId, ThreadId } from "./ids";
 
 /**
  * Projects are optional, replicated groupings (Core, Support, Growth, a client…).
@@ -70,4 +70,18 @@ export function defaultProjectColor(seed: string): ProjectColor {
   let h = 0;
   for (const ch of seed) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
   return PROJECT_COLORS[h % PROJECT_COLORS.length] as ProjectColor;
+}
+
+/** Deterministic canonical context-chat id for a project (`prj_<ULID>` → `thr_<ULID>`), so offline pods converge. */
+export function projectThreadId(projectId: ProjectId): ThreadId {
+  const valid = ProjectId.parse(projectId);
+  return ThreadId.parse(`thr_${valid.slice("prj_".length)}`);
+}
+
+/** True when `thread` is the canonical context chat for its project. */
+export function isCanonicalProjectThread(thread: { id: string; projectId?: string | null }): boolean {
+  if (!thread.projectId) return false;
+  const parsed = ProjectId.safeParse(thread.projectId);
+  if (!parsed.success) return false;
+  return thread.id === `thr_${parsed.data.slice("prj_".length)}`;
 }

@@ -33,6 +33,8 @@ export const ID_PREFIXES = {
   skill: "skl",
   habit: "hab",
   authzVerdict: "azv",
+  threadLink: "lnk",
+  hubWebhookSource: "whs",
 } as const;
 
 export type IdKind = keyof typeof ID_PREFIXES;
@@ -153,6 +155,8 @@ export const ProjectId = idSchema("prj");
 export const MatterId = idSchema("mtr");
 export const MatterEventId = idSchema("mev");
 export const MatterEdgeId = idSchema("medg");
+export const ThreadLinkId = idSchema("lnk");
+export const HubWebhookSourceId = idSchema("whs");
 
 export type TaskId = z.infer<typeof TaskId>;
 export type ThreadId = z.infer<typeof ThreadId>;
@@ -175,6 +179,8 @@ export type ProjectId = z.infer<typeof ProjectId>;
 export type MatterId = z.infer<typeof MatterId>;
 export type MatterEventId = z.infer<typeof MatterEventId>;
 export type MatterEdgeId = z.infer<typeof MatterEdgeId>;
+export type ThreadLinkId = z.infer<typeof ThreadLinkId>;
+export type HubWebhookSourceId = z.infer<typeof HubWebhookSourceId>;
 
 /* ------------------------------------------------------------------------ */
 /* Human-readable task keys: T-1, T-2, ...                                  */

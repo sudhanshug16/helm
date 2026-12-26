@@ -233,6 +233,7 @@ export const READ_ONLY_SQL_ALLOWLIST: ReadonlySet<string> = new Set([
   "task_messages",
   "threads",
   "thread_messages",
+  "thread_links",
   "agent_roles",
   "agent_runs",
   "decisions",
