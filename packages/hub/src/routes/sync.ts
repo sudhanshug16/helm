@@ -1,27 +1,31 @@
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
 import {
   HubSyncFileNamespaceSchema,
+  HubSyncTransferDirectionSchema,
+  HubSyncTransferStateSchema,
   OpLogEntry,
+  type HubActiveTransfer,
   type HubSyncFileNamespace,
 } from "@helm/protocol";
 import { Hono } from "hono";
 import { z } from "zod";
 import { requireUser, type HubEnv } from "../auth";
+import { LocalBlobStore, type HubBlobStore } from "../blob-store";
 import { intParam, parseJsonBody, type HubContext } from "../context";
 
 /**
  * Hub multi-device data sync relay:
  * - OpLog relay (`GET /api/sync/cursor`, `POST/GET /api/sync/ops`)
  * - AES-256-GCM encrypted secrets relay (`GET /api/sync/key`, `GET/POST /api/sync/secrets`)
- * - Unified workspace + chat-attachment file sync (`GET /api/sync/files/manifest`,
- *   `PUT/GET /api/sync/files/content`, `DELETE /api/sync/files/entry`) backed by a
- *   content-addressed SHA-256 blob store under `<dataDir>/sync-blobs`.
+ * - Unified workspace + chat-attachment file sync backed by S3 (`HELM_HUB_S3_BUCKET`) or local disk
+ * - Per-user storage quota enforcement (default 20 GiB, configurable per user)
+ * - Fleet-wide live transfer status (`POST /api/sync/transfers`, `GET /api/sync/status`) so
+ *   Desktop/Mobile show active uploads/downloads and agents wait instead of seeing "file missing".
  */
 
 export const DEFAULT_MAX_SYNC_FILE_BYTES = 50 * 1024 * 1024;
 const MAX_OPS_PUSH = 1_000;
+const TRANSFER_TTL_MS = 60_000;
 
 const PushOpsSchema = z.object({
   ops: z.array(OpLogEntry).max(MAX_OPS_PUSH),
@@ -36,6 +40,18 @@ const PushSecretsSchema = z.object({
     ciphertext: z.string(),
   }),
   podId: z.string().trim().min(1).max(120).optional(),
+});
+
+const TransferReportSchema = z.object({
+  transferId: z.string().trim().min(1).max(120),
+  namespace: HubSyncFileNamespaceSchema.default("workspace"),
+  path: z.string().trim().min(1).max(1024),
+  direction: HubSyncTransferDirectionSchema,
+  podId: z.string().trim().min(1).max(120),
+  podName: z.string().trim().min(1).max(120).default("pod"),
+  bytesDone: z.number().int().nonnegative().default(0),
+  totalBytes: z.number().int().nonnegative().default(0),
+  state: HubSyncTransferStateSchema.default("active"),
 });
 
 /**
@@ -61,32 +77,27 @@ function parseNamespace(raw: string | undefined): HubSyncFileNamespace | null {
   return parsed.success ? parsed.data : null;
 }
 
-function blobPath(dataDir: string, sha256: string): string {
-  const shard = sha256.slice(0, 2);
-  return join(dataDir, "sync-blobs", shard, sha256);
-}
-
-function writeBlobAtomic(dataDir: string, sha256: string, bytes: Uint8Array): string {
-  const dest = blobPath(dataDir, sha256);
-  if (existsSync(dest)) return dest;
-  const dir = join(dataDir, "sync-blobs", sha256.slice(0, 2));
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const tmp = `${dest}.${process.pid}.${Date.now()}.tmp`;
-  try {
-    writeFileSync(tmp, bytes, { mode: 0o600 });
-    renameSync(tmp, dest);
-  } catch (err) {
-    rmSync(tmp, { force: true });
-    if (existsSync(dest)) return dest;
-    throw err;
+function listActiveTransfers(ctx: HubContext, userId: string, nowMs = Date.now()): HubActiveTransfer[] {
+  const map = ctx.activeTransfers?.get(userId);
+  if (!map) return [];
+  const live: HubActiveTransfer[] = [];
+  for (const [id, item] of map) {
+    if (item.expiresAt <= nowMs) {
+      map.delete(id);
+      continue;
+    }
+    live.push(item.transfer);
   }
-  return dest;
+  if (map.size === 0) ctx.activeTransfers?.delete(userId);
+  return live;
 }
 
 export function syncRoutes(ctx: HubContext): Hono<HubEnv> {
   const app = new Hono<HubEnv>();
   const auth = ctx.auth.requireAuth();
   const maxFileBytes = ctx.maxSyncFileBytes ?? DEFAULT_MAX_SYNC_FILE_BYTES;
+  const blobStore: HubBlobStore = ctx.blobStore ?? new LocalBlobStore(ctx.dataDir);
+  if (!ctx.activeTransfers) ctx.activeTransfers = new Map();
 
   // -- per-user sync key for encrypted secrets -----------------------------
 
@@ -96,6 +107,60 @@ export function syncRoutes(ctx: HubContext): Hono<HubEnv> {
     c.header("Cache-Control", "no-store");
     const syncKey = ctx.store.syncCloud.ensureUserSyncKey(user.id);
     return c.json({ syncKey });
+  });
+
+  // -- Fleet-wide sync status & live transfer progress ---------------------
+
+  app.get("/api/sync/status", auth, (c) => {
+    const user = requireUser(c);
+    if (user instanceof Response) return user;
+    c.header("Cache-Control", "no-store");
+    const usedBytes = ctx.store.syncCloud.getUserStorageUsedBytes(user.id);
+    const quotaBytes = ctx.store.syncCloud.getUserStorageQuotaBytes(user.id);
+    const activeTransfers = listActiveTransfers(ctx, user.id);
+    return c.json({
+      usedBytes,
+      quotaBytes,
+      storageBackend: blobStore.kind,
+      activeTransfers,
+      serverTime: new Date().toISOString(),
+    });
+  });
+
+  app.post("/api/sync/transfers", auth, async (c) => {
+    const user = requireUser(c);
+    if (user instanceof Response) return user;
+    const body = await parseJsonBody(c, TransferReportSchema);
+    if (!body.ok) return body.response;
+    const relPath = normalizeSyncPath(body.data.path);
+    if (!relPath) return c.json({ error: "invalid file path" }, 400);
+
+    let map = ctx.activeTransfers!.get(user.id);
+    if (body.data.state !== "active") {
+      map?.delete(body.data.transferId);
+      if (map && map.size === 0) ctx.activeTransfers!.delete(user.id);
+      return c.json({ ok: true, activeTransfers: listActiveTransfers(ctx, user.id) });
+    }
+    if (!map) {
+      map = new Map();
+      ctx.activeTransfers!.set(user.id, map);
+    }
+    const nowIsoStr = new Date().toISOString();
+    const prev = map.get(body.data.transferId)?.transfer;
+    const transfer: HubActiveTransfer = {
+      transferId: body.data.transferId,
+      namespace: body.data.namespace,
+      path: relPath,
+      direction: body.data.direction,
+      podId: body.data.podId,
+      podName: body.data.podName,
+      bytesDone: Math.min(body.data.bytesDone, Math.max(body.data.bytesDone, body.data.totalBytes)),
+      totalBytes: body.data.totalBytes,
+      startedAt: prev?.startedAt ?? nowIsoStr,
+      updatedAt: nowIsoStr,
+    };
+    map.set(body.data.transferId, { transfer, expiresAt: Date.now() + TRANSFER_TTL_MS });
+    return c.json({ ok: true, transfer, activeTransfers: listActiveTransfers(ctx, user.id) });
   });
 
   // -- OpLog relay ---------------------------------------------------------
@@ -199,7 +264,7 @@ export function syncRoutes(ctx: HubContext): Hono<HubEnv> {
     });
   });
 
-  // -- Unified workspace + attachments file sync ---------------------------
+  // -- Unified workspace + attachments file sync (S3 or local blob store) --
 
   app.get("/api/sync/files/manifest", auth, (c) => {
     const user = requireUser(c);
@@ -208,7 +273,18 @@ export function syncRoutes(ctx: HubContext): Hono<HubEnv> {
     if (!ns) return c.json({ error: "invalid namespace (expected workspace or attachments)" }, 400);
     const includeDeleted = c.req.query("includeDeleted") !== "0";
     const files = ctx.store.syncCloud.listSyncFiles(user.id, ns, includeDeleted);
-    return c.json({ namespace: ns, files, serverTime: new Date().toISOString() });
+    const usedBytes = ctx.store.syncCloud.getUserStorageUsedBytes(user.id);
+    const quotaBytes = ctx.store.syncCloud.getUserStorageQuotaBytes(user.id);
+    const activeTransfers = listActiveTransfers(ctx, user.id).filter((t) => t.namespace === ns);
+    return c.json({
+      namespace: ns,
+      files,
+      activeTransfers,
+      usedBytes,
+      quotaBytes,
+      storageBackend: blobStore.kind,
+      serverTime: new Date().toISOString(),
+    });
   });
 
   app.put("/api/sync/files/content", auth, async (c) => {
@@ -228,8 +304,24 @@ export function syncRoutes(ctx: HubContext): Hono<HubEnv> {
       return c.json({ error: `file exceeds maximum sync size (${Math.round(maxFileBytes / (1024 * 1024))} MiB)` }, 413);
     }
 
+    // Enforce per-user storage quota (default 20 GiB; accounts for replacing an existing file at this path).
+    const quotaBytes = ctx.store.syncCloud.getUserStorageQuotaBytes(user.id);
+    const usedWithoutThis = ctx.store.syncCloud.getUserStorageUsedBytes(user.id, { namespace: ns, path: relPath });
+    if (usedWithoutThis + buf.byteLength > quotaBytes) {
+      return c.json(
+        {
+          error: "storage_quota_exceeded",
+          message: `Storage quota exceeded (${(usedWithoutThis / (1024 ** 3)).toFixed(2)} GiB / ${(quotaBytes / (1024 ** 3)).toFixed(1)} GiB used)`,
+          usedBytes: usedWithoutThis,
+          quotaBytes,
+          remainingBytes: Math.max(0, quotaBytes - usedWithoutThis),
+        },
+        413,
+      );
+    }
+
     const sha256 = createHash("sha256").update(buf).digest("hex");
-    writeBlobAtomic(ctx.dataDir, sha256, buf);
+    await blobStore.put(sha256, buf);
 
     const rawMtime = Number(c.req.query("mtimeMs") ?? "");
     const mtimeMs = Number.isFinite(rawMtime) && rawMtime > 0 ? rawMtime : Date.now();
@@ -244,10 +336,26 @@ export function syncRoutes(ctx: HubContext): Hono<HubEnv> {
       mtimeMs,
       updatedByPodId: podId,
     });
-    return c.json({ ok: true, entry });
+
+    // Clear any in-flight upload lease for this exact path from this pod once committed.
+    const map = ctx.activeTransfers?.get(user.id);
+    if (map) {
+      for (const [tid, rec] of map) {
+        if (rec.transfer.namespace === ns && rec.transfer.path === relPath && rec.transfer.direction === "upload" && (!podId || rec.transfer.podId === podId)) {
+          map.delete(tid);
+        }
+      }
+    }
+
+    return c.json({
+      ok: true,
+      entry,
+      usedBytes: usedWithoutThis + buf.byteLength,
+      quotaBytes,
+    });
   });
 
-  app.get("/api/sync/files/content", auth, (c) => {
+  app.get("/api/sync/files/content", auth, async (c) => {
     const user = requireUser(c);
     if (user instanceof Response) return user;
     const ns = parseNamespace(c.req.query("namespace"));
@@ -263,17 +371,15 @@ export function syncRoutes(ctx: HubContext): Hono<HubEnv> {
     if (c.req.header("if-none-match") === etag) {
       return new Response(null, { status: 304, headers: { etag } });
     }
-    const diskPath = blobPath(ctx.dataDir, entry.sha256);
-    if (!existsSync(diskPath)) {
+    const blob = await blobStore.get(entry.sha256);
+    if (!blob) {
       return c.json({ error: "file blob missing" }, 404);
     }
-    const stat = statSync(diskPath);
-    const file = Bun.file(diskPath);
-    return new Response(file, {
+    return new Response(blob.body, {
       status: 200,
       headers: {
         "content-type": "application/octet-stream",
-        "content-length": String(stat.size),
+        ...(blob.sizeBytes !== undefined ? { "content-length": String(blob.sizeBytes) } : {}),
         etag,
         "x-helm-file-sha256": entry.sha256,
         "x-helm-file-version": String(entry.version),
@@ -283,7 +389,7 @@ export function syncRoutes(ctx: HubContext): Hono<HubEnv> {
     });
   });
 
-  app.delete("/api/sync/files/entry", auth, (c) => {
+  app.delete("/api/sync/files/entry", auth, async (c) => {
     const user = requireUser(c);
     if (user instanceof Response) return user;
     const ns = parseNamespace(c.req.query("namespace"));
@@ -299,7 +405,7 @@ export function syncRoutes(ctx: HubContext): Hono<HubEnv> {
       updatedByPodId: podId,
     });
     if (prev?.sha256 && !ctx.store.syncCloud.isBlobReferenced(prev.sha256)) {
-      rmSync(blobPath(ctx.dataDir, prev.sha256), { force: true });
+      await blobStore.delete(prev.sha256);
     }
     return c.json({ ok: true, entry });
   });

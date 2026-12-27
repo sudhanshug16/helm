@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { Linking, Pressable, RefreshControl, ScrollView, Share, Text, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
-import type { WorkspaceFileEntry } from "@helm/protocol";
+import type { HubFleetSyncStatus, WorkspaceFileEntry } from "@helm/protocol";
 import {
   BackHeader, Banner, Button, Chip, Feedback, Field, ModalSheet, Panel, monoFont, useUi,
 } from "../src/components/ui";
@@ -22,6 +22,7 @@ export default function CloudFilesScreen() {
 
   const [dir, setDir] = useState("");
   const [entries, setEntries] = useState<WorkspaceFileEntry[]>([]);
+  const [fleetStatus, setFleetStatus] = useState<HubFleetSyncStatus | null>(null);
   const [loading, setLoading] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [busy, setBusy] = useState<string>();
@@ -44,6 +45,7 @@ export default function CloudFilesScreen() {
       if (!res.ok) throw new Error(json.error ?? `HTTP ${res.status}`);
       setEntries(Array.isArray(json.entries) ? json.entries : []);
       setFeedback(undefined);
+      void pod.callSystem("hub.sync.fleetStatus", {}).then((st) => setFleetStatus(st)).catch(() => undefined);
     } catch (err) {
       setFeedback({ text: errorText(err), error: true });
     } finally {
@@ -186,12 +188,25 @@ export default function CloudFilesScreen() {
           <Banner tone="gold" title="Pod offline" body="Connect your Cloud Pod (Pods & Hub → Connect Cloud Pod) to browse and transfer files." />
         ) : (
           <>
+            {fleetStatus && fleetStatus.activeTransfers.length > 0 ? (
+              <Banner
+                tone="accent"
+                title="Fleet sync in progress"
+                body={fleetStatus.activeTransfers.map((t) => `${t.podName} ${t.direction === "upload" ? "uploading" : "downloading"} ${t.path}`).join(" · ")}
+              />
+            ) : null}
+
             <Panel>
               <View style={s.actions}>
                 <Button size="sm" tone="primary" label="+ New note/file" onPress={() => { setNameInput(""); setBodyInput(""); setCreating("file"); }} />
                 <Button size="sm" label="+ Folder" onPress={() => { setNameInput(""); setCreating("folder"); }} />
                 <Button size="sm" label="Sync now" loading={busy === "sync"} onPress={() => void syncNow()} />
               </View>
+              {fleetStatus ? (
+                <Text style={[s.muted, { fontFamily: monoFont, fontSize: 11 }]}>
+                  Storage ({fleetStatus.storageBackend.toUpperCase()}): {formatBytes(fleetStatus.usedBytes)} / {(fleetStatus.quotaBytes / 1024 ** 3).toFixed(0)} GB
+                </Text>
+              ) : null}
               {dir ? (
                 <View style={[s.row, s.divider, { flexWrap: "wrap", gap: 6 }]}>
                   <Chip label="Cloud" onPress={() => setDir("")} />

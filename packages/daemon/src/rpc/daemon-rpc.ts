@@ -323,6 +323,7 @@ export const DaemonMethods = {
   "hub.cloud.ensure": system(DaemonSystemMethods["hub.cloud.ensure"], (p, d) => d.hubClient.ensureCloudPod(p)),
   "hub.cloud.restart": system(DaemonSystemMethods["hub.cloud.restart"], (_p, d) => d.hubClient.restartCloudPod()),
   "hub.files.status": system(DaemonSystemMethods["hub.files.status"], (_p, d) => d.hubSync.getStatus()),
+  "hub.sync.fleetStatus": system(DaemonSystemMethods["hub.sync.fleetStatus"], (_p, d) => d.hubSync.getFleetStatus()),
   "hub.files.syncNow": system(DaemonSystemMethods["hub.files.syncNow"], (_p, d) => d.hubSync.syncNow()),
   "issues.list": system(DaemonSystemMethods["issues.list"], (p, d) => ({ items: d.core.issues.list(p) })),
   "issues.create": system(DaemonSystemMethods["issues.create"], async (p, d) => ({ issue: await d.hubClient.createIssue(p) })),

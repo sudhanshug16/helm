@@ -3,6 +3,7 @@ import { join } from "node:path";
 import type { Server, ServerWebSocket } from "bun";
 import { Hono } from "hono";
 import { HubAuth, resolveAdminKey, resolveOrgHookToken, type HubEnv } from "./auth";
+import { resolveBlobStore, type HubBlobStore } from "./blob-store";
 import { HUB_VERSION, PROXY_PROVIDERS, type FetchLike, type HubContext, type ProxyProvider } from "./context";
 import { renderDashboardHtml } from "./dashboard";
 import { HubStore } from "./db";
@@ -60,6 +61,8 @@ export interface HubServerOptions {
   maxClipBytes?: number;
   /** Max synced file upload in bytes (default 50 MiB, or `HELM_HUB_MAX_SYNC_FILE_BYTES`). */
   maxSyncFileBytes?: number;
+  /** Override blob storage backend (defaults to S3 when `HELM_HUB_S3_BUCKET` is set, else local disk). */
+  blobStore?: HubBlobStore;
   log?: (message: string) => void;
   /** Report an unhandled route error (HTTP 500) to crash reporting (`observability.ts`). */
   reportError?: (error: unknown, context: { method: string; path: string }) => void;
@@ -114,6 +117,8 @@ export function createHubServer(opts: HubServerOptions): HubServer {
     maxWebhookBytes: opts.maxWebhookBytes ?? 1024 * 1024,
     maxClipBytes: opts.maxClipBytes ?? (Number(env.HELM_HUB_MAX_CLIP_BYTES) > 0 ? Number(env.HELM_HUB_MAX_CLIP_BYTES) : DEFAULT_MAX_CLIP_BYTES),
     maxSyncFileBytes: opts.maxSyncFileBytes ?? (Number(env.HELM_HUB_MAX_SYNC_FILE_BYTES) > 0 ? Number(env.HELM_HUB_MAX_SYNC_FILE_BYTES) : DEFAULT_MAX_SYNC_FILE_BYTES),
+    blobStore: opts.blobStore ?? resolveBlobStore(dataDir, env),
+    activeTransfers: new Map(),
     log,
   };
 

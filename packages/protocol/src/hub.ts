@@ -1043,8 +1043,40 @@ export const HubWebhookSourceUpdateInput = HubWebhookSourceUpdateInputSchema;
 /* Hub Sync Relay (OpLog + Encrypted Secrets + Unified Files / Attachments)   */
 /* -------------------------------------------------------------------------- */
 
+export const DEFAULT_USER_STORAGE_QUOTA_BYTES = 20 * 1024 * 1024 * 1024; // 20 GiB per user
+
 export const HubSyncFileNamespaceSchema = z.enum(["workspace", "attachments"]);
 export type HubSyncFileNamespace = z.infer<typeof HubSyncFileNamespaceSchema>;
+
+export const HubSyncTransferDirectionSchema = z.enum(["upload", "download"]);
+export type HubSyncTransferDirection = z.infer<typeof HubSyncTransferDirectionSchema>;
+
+export const HubSyncTransferStateSchema = z.enum(["active", "completed", "failed"]);
+export type HubSyncTransferState = z.infer<typeof HubSyncTransferStateSchema>;
+
+/** Live fleet-wide in-flight file transfer reported by any of the user's pods. */
+export const HubActiveTransferSchema = z.object({
+  transferId: z.string().min(1),
+  namespace: HubSyncFileNamespaceSchema,
+  path: z.string().min(1),
+  direction: HubSyncTransferDirectionSchema,
+  podId: z.string().min(1),
+  podName: z.string().min(1),
+  bytesDone: z.number().int().nonnegative(),
+  totalBytes: z.number().int().nonnegative(),
+  startedAt: z.string(),
+  updatedAt: z.string(),
+});
+export type HubActiveTransfer = z.infer<typeof HubActiveTransferSchema>;
+
+export const HubFleetSyncStatusSchema = z.object({
+  usedBytes: z.number().int().nonnegative(),
+  quotaBytes: z.number().int().positive(),
+  storageBackend: z.enum(["s3", "local"]),
+  activeTransfers: z.array(HubActiveTransferSchema),
+  serverTime: z.string(),
+});
+export type HubFleetSyncStatus = z.infer<typeof HubFleetSyncStatusSchema>;
 
 /** One entry in the Hub file-sync manifest (canonical POSIX relative path). */
 export const HubSyncFileEntrySchema = z.object({
@@ -1063,6 +1095,10 @@ export type HubSyncFileEntry = z.infer<typeof HubSyncFileEntrySchema>;
 export const HubSyncManifestSchema = z.object({
   namespace: HubSyncFileNamespaceSchema,
   files: z.array(HubSyncFileEntrySchema),
+  activeTransfers: z.array(HubActiveTransferSchema).optional(),
+  usedBytes: z.number().int().nonnegative().optional(),
+  quotaBytes: z.number().int().positive().optional(),
+  storageBackend: z.enum(["s3", "local"]).optional(),
   serverTime: z.string(),
 });
 export type HubSyncManifest = z.infer<typeof HubSyncManifestSchema>;
@@ -1086,6 +1122,10 @@ export const HubCloudFolderStatusSchema = z.object({
   syncing: z.boolean(),
   fileCount: z.number().int().nonnegative(),
   attachmentCount: z.number().int().nonnegative(),
+  usedBytes: z.number().int().nonnegative().optional(),
+  quotaBytes: z.number().int().positive().optional(),
+  storageBackend: z.enum(["s3", "local"]).optional(),
+  activeTransfers: z.array(HubActiveTransferSchema).optional(),
   lastSyncedAt: z.string().nullable(),
   lastOpSyncAt: z.string().nullable(),
   lastSecretsSyncAt: z.string().nullable(),

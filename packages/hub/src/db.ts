@@ -430,6 +430,13 @@ CREATE TABLE IF NOT EXISTS hub_cloud_pods (
 CREATE INDEX IF NOT EXISTS idx_hub_cloud_pods_host ON hub_cloud_pods(host_id, status);
 `,
   },
+  {
+    // Per-user Hub/S3 storage quota override in bytes (NULL = default 20 GiB).
+    version: 11,
+    sql: `
+ALTER TABLE hub_users ADD COLUMN storage_quota_bytes INTEGER;
+`,
+  },
 ];
 
 export const nowIso = (): string => new Date().toISOString();

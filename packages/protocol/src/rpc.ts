@@ -16,6 +16,7 @@ import {
   HubCloudPodSchema,
   HubCloudRegionInfoSchema,
   HubConfigPatchSchema,
+  HubFleetSyncStatusSchema,
   HubIdentitySchema,
   HubMasterTemplateSchema,
   HubStatusSchema,
@@ -858,6 +859,11 @@ export const DaemonSystemMethods = {
     Empty,
     HubCloudFolderStatusSchema,
     "Read the local ~/Helm/Cloud folder and Hub data sync relay status.",
+  ),
+  "hub.sync.fleetStatus": method(
+    Empty,
+    HubFleetSyncStatusSchema,
+    "Read fleet-wide live upload/download transfers and 20 GB storage quota usage from Helm Hub.",
   ),
   "hub.files.syncNow": method(
     Empty,

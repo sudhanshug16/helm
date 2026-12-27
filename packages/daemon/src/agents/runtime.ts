@@ -326,6 +326,12 @@ export class AgentRuntime {
       connectorSummary: () => string;
       /** Local file behind a message attachment (`AttachmentStore.resolve`), for every harness. */
       resolveAttachment?: AttachmentResolver;
+      /** Pre-turn handoff sync barrier, prompt workspace context, and post-turn flush for Hub Cloud Workspace. */
+      cloudWorkspace?: {
+        prepareForTurn: () => Promise<unknown>;
+        flushAfterTurn: () => void;
+        promptSection: () => string | undefined;
+      };
       acp?: Omit<AcpRunnerOptions, "core" | "hub" | "logger" | "resolveAttachment">;
     },
   ) {
@@ -974,6 +980,9 @@ export class AgentRuntime {
         core.updateRunStatus(run.id, "failed", { error: `agent-to-agent hop limit reached (${hop})` });
         return;
       }
+      // Seamless laptop <-> Cloud Pod handoff: wait briefly for any in-flight uploads from other devices
+      // and pull latest synced workspace files before handing off to the agent.
+      await this.deps.cloudWorkspace?.prepareForTurn().catch(() => undefined);
       if (role.modelConfig.provider === "acp") {
         await this.executeAcp(run, role, thread, history);
         return;
@@ -1010,6 +1019,7 @@ export class AgentRuntime {
       logger.warn("run failed", { runId, error: errorMessage(e) });
     } finally {
       this.active.delete(runId);
+      this.deps.cloudWorkspace?.flushAfterTurn();
     }
   }
 
@@ -1188,6 +1198,8 @@ export class AgentRuntime {
       mcpServers = [];
     }
     parts.push(appsAndAutomationsPromptSection({ webhookUrlTemplate: this.deps.hubWebhookUrl?.(), mcpServers }));
+    const cloudWs = this.deps.cloudWorkspace?.promptSection()?.trim();
+    if (cloudWs) parts.push(cloudWs);
     const augmentation = this.deps.promptAugment?.(role, thread)?.trim();
     if (augmentation) parts.push(augmentation);
     return done();

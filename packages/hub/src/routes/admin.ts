@@ -56,6 +56,7 @@ const PatchUserSchema = z.object({
   limit5hUsd: UsdLimitSchema.optional(),
   limitWeeklyUsd: UsdLimitSchema.optional(),
   limitMonthlyUsd: UsdLimitSchema.optional(),
+  storageQuotaBytes: z.number().int().positive().nullable().optional(),
   disabled: z.boolean().optional(),
   /** Issue a new webhook token (invalidates the old webhook URL). */
   rotateWebhookToken: z.boolean().optional(),
@@ -87,6 +88,8 @@ export function adminRoutes(ctx: HubContext): Hono<HubEnv> {
     ...u,
     webhookBaseUrl: webhookBaseUrl(ctx, u),
     gitUserRepoUrl: gitUserRepoUrl(ctx, u.id),
+    storageQuotaBytes: ctx.store.syncCloud.getUserStorageQuotaBytes(u.id),
+    storageUsedBytes: ctx.store.syncCloud.getUserStorageUsedBytes(u.id),
   });
 
   // -- identity ---------------------------------------------------------------
@@ -289,9 +292,10 @@ export function adminRoutes(ctx: HubContext): Hono<HubEnv> {
     if (!ctx.store.getUser(id)) return c.json({ error: "user not found" }, 404);
     const body = await parseJsonBody(c, PatchUserSchema);
     if (!body.ok) return body.response;
-    const { rotateWebhookToken, ...rest } = body.data;
+    const { rotateWebhookToken, storageQuotaBytes, ...rest } = body.data;
     const patch = Object.fromEntries(Object.entries(rest).filter(([, v]) => v !== undefined)) as Partial<HubUser>;
     if (rotateWebhookToken) patch.webhookToken = generateWebhookToken();
+    if (storageQuotaBytes !== undefined) ctx.store.syncCloud.setUserStorageQuotaBytes(id, storageQuotaBytes);
     const user = ctx.store.updateUser(id, patch);
     return c.json({ user: user ? userView(user) : null });
   });

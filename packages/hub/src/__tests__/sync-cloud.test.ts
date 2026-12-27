@@ -230,6 +230,104 @@ describe("Hub Sync Relay (OpLog + encrypted secrets + workspace/attachment files
     );
     expect(afterDel.status).toBe(404);
   });
+
+  test("pluggable S3 blob store, per-user 20 GB storage quota enforcement, and fleet transfer tracking", async () => {
+    const s3Objects = new Map<string, Uint8Array>();
+    const fakeS3 = {
+      kind: "s3" as const,
+      async put(sha: string, bytes: Uint8Array) { s3Objects.set(sha, new Uint8Array(bytes)); },
+      async get(sha: string) {
+        const b = s3Objects.get(sha);
+        return b ? { body: new Uint8Array(b), sizeBytes: b.byteLength } : null;
+      },
+      async delete(sha: string) { s3Objects.delete(sha); },
+    };
+    const hub = createHubServer({ dataDir: tempDir("helm-hub-s3-"), dbPath: ":memory:", blobStore: fakeS3 });
+    cleanups.push(() => hub.close());
+    const alice = await createUser(hub, "alice-s3@example.com", "Alice");
+
+    // Default quota is 20 GiB and storageBackend reports "s3".
+    const st0 = (await (
+      await hub.fetch(new Request("http://hub.local/api/sync/status", { headers: { authorization: `Bearer ${alice.apiKey.key}` } }))
+    ).json()) as { usedBytes: number; quotaBytes: number; storageBackend: string; activeTransfers: unknown[] };
+    expect(st0.quotaBytes).toBe(20 * 1024 * 1024 * 1024);
+    expect(st0.storageBackend).toBe("s3");
+    expect(st0.usedBytes).toBe(0);
+
+    // Admin shrinks Alice's quota to 20 bytes to verify hard 413 enforcement.
+    const patchRes = await hub.fetch(
+      new Request(`http://hub.local/api/admin/users/${alice.user.id}`, {
+        method: "PATCH",
+        headers: { authorization: `Bearer ${hub.adminKey}`, "content-type": "application/json" },
+        body: JSON.stringify({ storageQuotaBytes: 20 }),
+      }),
+    );
+    expect(patchRes.status).toBe(200);
+
+    // Report active upload transfer -> visible in /api/sync/status.
+    await hub.fetch(
+      new Request("http://hub.local/api/sync/transfers", {
+        method: "POST",
+        headers: { authorization: `Bearer ${alice.apiKey.key}`, "content-type": "application/json" },
+        body: JSON.stringify({
+          transferId: "tx_1",
+          namespace: "workspace",
+          path: "a.txt",
+          direction: "upload",
+          podId: "pod_mac",
+          podName: "MacBook",
+          bytesDone: 5,
+          totalBytes: 12,
+          state: "active",
+        }),
+      }),
+    );
+    const stActive = (await (
+      await hub.fetch(new Request("http://hub.local/api/sync/status", { headers: { authorization: `Bearer ${alice.apiKey.key}` } }))
+    ).json()) as { activeTransfers: { transferId: string; podName: string; path: string }[] };
+    expect(stActive.activeTransfers).toHaveLength(1);
+    expect(stActive.activeTransfers[0]).toMatchObject({ transferId: "tx_1", podName: "MacBook", path: "a.txt" });
+
+    // Upload 12 bytes succeeds into fakeS3 and clears matching active transfer automatically.
+    const okPut = await hub.fetch(
+      new Request("http://hub.local/api/sync/files/content?namespace=workspace&path=a.txt&podId=pod_mac", {
+        method: "PUT",
+        headers: { authorization: `Bearer ${alice.apiKey.key}` },
+        body: "123456789012",
+      }),
+    );
+    expect(okPut.status).toBe(200);
+    expect(s3Objects.size).toBe(1);
+    const stAfterPut = (await (
+      await hub.fetch(new Request("http://hub.local/api/sync/status", { headers: { authorization: `Bearer ${alice.apiKey.key}` } }))
+    ).json()) as { usedBytes: number; activeTransfers: unknown[] };
+    expect(stAfterPut.usedBytes).toBe(12);
+    expect(stAfterPut.activeTransfers).toHaveLength(0);
+
+    // Replacing a.txt with 15 bytes fits within 20-byte quota (doesn't double-count old 12 bytes).
+    const replacePut = await hub.fetch(
+      new Request("http://hub.local/api/sync/files/content?namespace=workspace&path=a.txt", {
+        method: "PUT",
+        headers: { authorization: `Bearer ${alice.apiKey.key}` },
+        body: "123456789012345",
+      }),
+    );
+    expect(replacePut.status).toBe(200);
+
+    // Uploading a second 10-byte file exceeds 20 bytes (15 + 10 = 25 > 20) -> 413 storage_quota_exceeded!
+    const overPut = await hub.fetch(
+      new Request("http://hub.local/api/sync/files/content?namespace=workspace&path=b.txt", {
+        method: "PUT",
+        headers: { authorization: `Bearer ${alice.apiKey.key}` },
+        body: "1234567890",
+      }),
+    );
+    expect(overPut.status).toBe(413);
+    const overJson = (await overPut.json()) as { error: string; usedBytes: number; quotaBytes: number };
+    expect(overJson.error).toBe("storage_quota_exceeded");
+    expect(overJson.usedBytes).toBe(15);
+    expect(overJson.quotaBytes).toBe(20);
+  });
 });
 
 describe("Multi-region Cloud Pods, nearest-region placement & Cloud Agent proxy", () => {

@@ -1,13 +1,14 @@
 import { randomBytes } from "node:crypto";
 import type { Database } from "bun:sqlite";
-import type {
-  HubCloudHost,
-  HubCloudPod,
-  HubCloudPodStatus,
-  HubCloudRegionInfo,
-  HubSyncFileEntry,
-  HubSyncFileNamespace,
-  OpLogEntry,
+import {
+  DEFAULT_USER_STORAGE_QUOTA_BYTES,
+  type HubCloudHost,
+  type HubCloudPod,
+  type HubCloudPodStatus,
+  type HubCloudRegionInfo,
+  type HubSyncFileEntry,
+  type HubSyncFileNamespace,
+  type OpLogEntry,
 } from "@helm/protocol";
 import { newHubId, nowIso } from "./db";
 
@@ -183,6 +184,39 @@ export class HubSyncCloudStore {
     this.db
       .query("UPDATE hub_users SET preferred_region = $region, updated_at = $now WHERE id = $id")
       .run({ id: userId, region: region?.trim() || null, now: nowIso() });
+  }
+
+  /** Effective per-user synced storage quota in bytes (default 20 GiB when NULL). */
+  getUserStorageQuotaBytes(userId: string): number {
+    const row = this.db
+      .query("SELECT storage_quota_bytes FROM hub_users WHERE id = ?")
+      .get(userId) as { storage_quota_bytes: number | null } | null;
+    const raw = row?.storage_quota_bytes;
+    return typeof raw === "number" && Number.isFinite(raw) && raw > 0 ? Math.floor(raw) : DEFAULT_USER_STORAGE_QUOTA_BYTES;
+  }
+
+  setUserStorageQuotaBytes(userId: string, quotaBytes: number | null): void {
+    const clean = quotaBytes !== null && Number.isFinite(quotaBytes) && quotaBytes > 0 ? Math.floor(quotaBytes) : null;
+    this.db
+      .query("UPDATE hub_users SET storage_quota_bytes = $quota, updated_at = $now WHERE id = $id")
+      .run({ id: userId, quota: clean, now: nowIso() });
+  }
+
+  /** Total live synced bytes across workspace + attachments for `userId` (optionally excluding one path being replaced). */
+  getUserStorageUsedBytes(userId: string, exclude?: { namespace: HubSyncFileNamespace; path: string }): number {
+    if (exclude) {
+      const row = this.db
+        .query(
+          `SELECT COALESCE(SUM(size_bytes), 0) AS total FROM hub_sync_files
+           WHERE user_id = ? AND deleted = 0 AND NOT (namespace = ? AND path = ?)`,
+        )
+        .get(userId, exclude.namespace, exclude.path) as { total: number | null };
+      return row?.total ?? 0;
+    }
+    const row = this.db
+      .query("SELECT COALESCE(SUM(size_bytes), 0) AS total FROM hub_sync_files WHERE user_id = ? AND deleted = 0")
+      .get(userId) as { total: number | null };
+    return row?.total ?? 0;
   }
 
   // -- OpLog relay ---------------------------------------------------------

@@ -1,7 +1,8 @@
-import type { HubProviderType } from "@helm/protocol";
+import type { HubActiveTransfer, HubProviderType } from "@helm/protocol";
 import type { Context } from "hono";
 import type { z } from "zod";
 import type { HubAuth } from "./auth";
+import type { HubBlobStore } from "./blob-store";
 import type { HubStore, HubUser } from "./db";
 
 export const HUB_VERSION = "0.1.0";
@@ -52,6 +53,10 @@ export interface HubContext {
   maxClipBytes: number;
   /** Max accepted sync file upload (`PUT /api/sync/files/content`), bytes. */
   maxSyncFileBytes?: number;
+  /** Content-addressed blob store (S3 when `HELM_HUB_S3_BUCKET` is set, else local disk). */
+  blobStore?: HubBlobStore;
+  /** Live fleet-wide in-flight transfers per user (`userId -> Map<transferId, { transfer, expiresAt }>`). */
+  activeTransfers?: Map<string, Map<string, { transfer: HubActiveTransfer; expiresAt: number }>>;
   log: (message: string) => void;
   /** Pending admin OAuth sessions keyed by `sessionId`. Lazily created via `getOAuthSessions(ctx)`. */
   oauthSessions?: Map<string, HubOAuthSession>;

@@ -206,5 +206,40 @@ describe("Two-pod end-to-end sync through Helm Hub (OpLog + encrypted secrets + 
     const fetchedAtt = await fetch(`${podB.url}/api/attachments/${att2.id}?token=${encodeURIComponent(podB.config.ownerToken)}`);
     expect(fetchedAtt.status).toBe(200);
     expect(new Uint8Array(await fetchedAtt.arrayBuffer())).toEqual(new Uint8Array([1, 2, 3, 4]));
+
+    // 5. Seamless handoff: Pod A is mid-upload of handoff.csv -> Pod B's prepareForAgentTurn waits and pulls it!
+    await fetch(`${hubUrl}/api/sync/transfers`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${apiKey.key}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        transferId: "tx_handoff",
+        namespace: "workspace",
+        path: "handoff.csv",
+        direction: "upload",
+        podId: podA.core.podId,
+        podName: "Laptop",
+        bytesDone: 50,
+        totalBytes: 100,
+        state: "active",
+      }),
+    });
+    // Prompt section surfaces canonical folder path + active upload notice when polled.
+    await podB.hubSync.getFleetStatus();
+    const prompt = podB.hubSync.promptSection() ?? "";
+    expect(prompt).toContain(wsB);
+    expect(prompt).toContain("Laptop uploading handoff.csv (50%)");
+
+    // Simulate Laptop finishing upload 120ms later while Pod B waits in prepareForAgentTurn!
+    setTimeout(() => {
+      void fetch(`${hubUrl}/api/sync/files/content?namespace=workspace&path=handoff.csv&podId=${encodeURIComponent(podA.core.podId)}`, {
+        method: "PUT",
+        headers: { authorization: `Bearer ${apiKey.key}` },
+        body: "col1,col2\n1,2\n",
+      });
+    }, 120);
+
+    await podB.hubSync.prepareForAgentTurn(3000);
+    expect(existsSync(join(wsB, "handoff.csv"))).toBe(true);
+    expect(readFileSync(join(wsB, "handoff.csv"), "utf8")).toBe("col1,col2\n1,2\n");
   });
 });

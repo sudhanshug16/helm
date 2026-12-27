@@ -1251,26 +1251,43 @@ const SCRIPT = `
     return html;
   }
 
+  function fmtBytes(n) {
+    var v = Number(n || 0);
+    if (v >= 1073741824) return (v / 1073741824).toFixed(2) + " GB";
+    if (v >= 1048576) return (v / 1048576).toFixed(1) + " MB";
+    if (v >= 1024) return (v / 1024).toFixed(1) + " KB";
+    return v + " B";
+  }
+
   async function viewCloud() {
     if (!state.session.isAdmin) {
       var mine = await api("GET", "/api/cloud/pod");
+      var syncSt = await api("GET", "/api/sync/status").catch(function () { return null; });
       var p = mine.pod;
       var regionOpts = (mine.regions || []).map(function (r) {
         return '<option value="' + esc(r.region) + '"' + (mine.preferredRegion === r.region ? " selected" : "") + ">" + esc(r.label + " (" + r.region + " · " + r.availableSlots + " free)") + "</option>";
       }).join("");
+      var storageKpi = syncSt ? kpi("Storage (" + esc((syncSt.storageBackend || "local").toUpperCase()) + ")", fmtBytes(syncSt.usedBytes), "of " + fmtBytes(syncSt.quotaBytes)) : "";
+      var xferHtml = syncSt && syncSt.activeTransfers && syncSt.activeTransfers.length
+        ? '<div class="reveal" style="margin-top:12px"><h4>Active Fleet Transfers</h4>' + syncSt.activeTransfers.map(function (t) {
+            return '<div class="mono">' + esc(t.podName + " " + (t.direction === "upload" ? "uploading " : "downloading ") + t.path) + "</div>";
+          }).join("") + "</div>"
+        : "";
       var body = p
         ? '<div class="body"><div class="grid kpis">' +
             kpi("Status", statusBadge(p.status === "running" ? "ok" : p.status === "error" ? "error" : p.status), "Container " + esc(p.containerName)) +
             kpi("Region", esc(p.region), "Nearest AWS region") +
+            storageKpi +
           "</div>" +
           copyLine("Cloud Pod URL", p.proxyUrl) +
+          xferHtml +
           '<div class="form-row" style="margin-top:12px"><button class="btn" data-act="cloud-my-restart">Restart my Cloud Pod</button></div>' +
           (p.lastError ? '<div class="err">' + esc(p.lastError) + "</div>" : "") +
           "</div>"
         : '<div class="body"><p class="dim" style="margin-top:0">No Cloud Pod provisioned yet. Pick a region (or leave Auto for nearest) and provision one now.</p>' +
           '<form id="cloud-my-ensure" class="form-row">' +
           '<select class="field" name="region"><option value="">Auto (nearest region)</option>' + regionOpts + "</select>" +
-          '<button class="btn primary" type="submit">Provision my Cloud Pod</button></form></div>';
+          '<button class="btn primary" type="submit">Provision my Cloud Pod</button></form>' + xferHtml + "</div>";
       return card("My Cloud Pod", null, body);
     }
     var hData = await api("GET", "/api/admin/cloud/hosts");
@@ -1318,15 +1335,16 @@ const SCRIPT = `
       (hData.regions || []).map(function (r) { return '<option value="' + esc(r.region) + '">' + esc(r.region + " (" + r.label + ")") + "</option>"; }).join("");
 
     var podsTable = table(
-      [{ label: "User" }, { label: "Region" }, { label: "Status" }, { label: "Container" }, { label: "Actions" }],
+      [{ label: "User" }, { label: "Storage" }, { label: "Region" }, { label: "Status" }, { label: "Container" }, { label: "Actions" }],
       users.map(function (u) {
         var p = podByUser[u.id];
+        var storageCell = '<div class="mono">' + fmtBytes(u.storageUsedBytes || 0) + ' / <span class="muted">' + fmtBytes(u.storageQuotaBytes || 21474836480) + "</span></div>";
         if (!p) {
-          return "<tr><td><div>" + esc(u.name) + '</div><div class="muted">' + esc(u.email) + '</div></td><td class="muted">—</td><td><span class="badge">none</span></td><td class="muted">—</td>' +
+          return "<tr><td><div>" + esc(u.name) + '</div><div class="muted">' + esc(u.email) + "</div></td><td>" + storageCell + '</td><td class="muted">—</td><td><span class="badge">none</span></td><td class="muted">—</td>' +
             '<td><div class="form-row" style="gap:4px"><select class="field" style="max-width:160px;padding:3px 7px;font-size:12px" data-cloud-region-for="' + esc(u.id) + '">' + regionSelectOpts + "</select>" +
             '<button class="btn small primary" data-act="cloud-pod-provision" data-user="' + esc(u.id) + '">Provision</button></div></td></tr>';
         }
-        return "<tr><td><div>" + esc(u.name) + '</div><div class="muted">' + esc(u.email) + '</div></td><td class="mono">' + esc(p.region) + "</td><td>" +
+        return "<tr><td><div>" + esc(u.name) + '</div><div class="muted">' + esc(u.email) + "</div></td><td>" + storageCell + '</td><td class="mono">' + esc(p.region) + "</td><td>" +
           statusBadge(p.status === "running" ? "ok" : p.status === "error" ? "error" : p.status) +
           (p.lastError ? '<div class="dim" style="color:var(--danger);font-size:12px">' + esc(p.lastError) + "</div>" : "") +
           '</td><td class="mono dim">' + esc(p.containerName) + '</td><td><div class="form-row" style="gap:4px">' +

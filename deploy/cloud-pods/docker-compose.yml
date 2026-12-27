@@ -24,6 +24,8 @@ services:
       HELM_CLOUD_AGENT_TOKEN: ${HELM_CLOUD_AGENT_TOKEN:-}
       HELM_CLOUD_AGENT_STATE_DIR: /var/lib/helm-cloud-agent
       HELM_CLOUD_PODS_ROOT: /srv/helm-pods
+      # Set to /mnt/helm-efs on EFS-backed hosts so per-user /workspace lives on elastic EFS while /data stays on fast EBS.
+      HELM_CLOUD_WORKSPACES_ROOT: ${HELM_CLOUD_WORKSPACES_ROOT:-/mnt/helm-efs}
       HELM_CLOUD_POD_IMAGE: ${HELM_CLOUD_POD_IMAGE:-helm-cloud-pod:latest}
       HELM_CLOUD_MAX_PODS: ${HELM_CLOUD_MAX_PODS:-40}
       HELM_CLOUD_POD_MEMORY: ${HELM_CLOUD_POD_MEMORY:-4g}
@@ -32,3 +34,4 @@ services:
       - /var/run/docker.sock:/var/run/docker.sock
       - /var/lib/helm-cloud-agent:/var/lib/helm-cloud-agent
       - /srv/helm-pods:/srv/helm-pods
+      - /mnt/helm-efs:/mnt/helm-efs

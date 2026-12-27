@@ -4,7 +4,7 @@ import {
   Server, ShieldCheck, TriangleAlert, Upload, WandSparkles, Webhook,
 } from "lucide-react";
 import type {
-  DaemonSystemOutput, HubCloudFolderStatus, HubCloudPod, HubCloudRegionInfo, HubConfigPatch, HubIdentity, HubMasterTemplate, HubStatus, HubTemplateApplyResult, HubTemplateChecklistItem, HubTemplateExportInclude,
+  DaemonSystemOutput, HubCloudFolderStatus, HubCloudPod, HubCloudRegionInfo, HubConfigPatch, HubFleetSyncStatus, HubIdentity, HubMasterTemplate, HubStatus, HubTemplateApplyResult, HubTemplateChecklistItem, HubTemplateExportInclude,
   HubTemplateExportResult, IssueReport, IssueStatus,
 } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
@@ -540,6 +540,7 @@ export function HubSettings({ initial, api: apiOverride }: {
   const [cloudPod, setCloudPod] = useState<HubCloudPod | null>(null);
   const [cloudRegions, setCloudRegions] = useState<HubCloudRegionInfo[]>([]);
   const [filesStatus, setFilesStatus] = useState<HubCloudFolderStatus | null>(null);
+  const [fleetSync, setFleetSync] = useState<HubFleetSyncStatus | null>(null);
   const save = useAction();
   const testing = useAction();
   const syncing = useAction();
@@ -549,15 +550,17 @@ export function HubSettings({ initial, api: apiOverride }: {
   const [templateRev, setTemplateRev] = useState(0);
 
   const loadCloudAndFiles = useCallback(async () => {
-    const [cloudRes, fStatus] = await Promise.all([
+    const [cloudRes, fStatus, fFleet] = await Promise.all([
       callSystem("hub.cloud.status", {}).catch(() => null),
       callSystem("hub.files.status", {}).catch(() => null),
+      callSystem("hub.sync.fleetStatus", {}).catch(() => null),
     ]);
     if (cloudRes) {
       setCloudPod(cloudRes.pod);
       setCloudRegions(cloudRes.regions);
     }
     if (fStatus) setFilesStatus(fStatus);
+    if (fFleet) setFleetSync(fFleet);
   }, [callSystem]);
 
   const load = useCallback(async (signal?: AbortSignal) => {
@@ -795,6 +798,40 @@ export function HubSettings({ initial, api: apiOverride }: {
             {filesSyncAct.busy ? <Spinner size={12} /> : <RefreshCw size={12} />} Sync now
           </button>
         </div>
+        {fleetSync && (
+          <div className="flex flex-col gap-2 rounded-lg border border-line bg-field/40 px-3 py-2 text-xs">
+            <div className="flex items-center justify-between gap-2 text-fg-2">
+              <span>Cloud storage ({fleetSync.storageBackend === "s3" ? "S3" : "Hub"})</span>
+              <span className="font-mono tnum">
+                {fleetSync.usedBytes >= 1024 ** 3
+                  ? `${(fleetSync.usedBytes / 1024 ** 3).toFixed(2)} GB`
+                  : `${(fleetSync.usedBytes / 1024 ** 2).toFixed(1)} MB`}
+                {" / "}
+                {(fleetSync.quotaBytes / 1024 ** 3).toFixed(0)} GB
+              </span>
+            </div>
+            <div className="h-1.5 w-full overflow-hidden rounded-full bg-line">
+              <div
+                className="h-full rounded-full bg-info transition-all"
+                style={{ width: `${Math.min(100, Math.max(0, (fleetSync.usedBytes / Math.max(1, fleetSync.quotaBytes)) * 100))}%` }}
+              />
+            </div>
+            {fleetSync.activeTransfers.length > 0 && (
+              <div className="flex flex-col gap-1 pt-1 text-2xs text-fg-3">
+                {fleetSync.activeTransfers.map((t) => {
+                  const pct = t.totalBytes > 0 ? Math.min(100, Math.round((t.bytesDone / t.totalBytes) * 100)) : 0;
+                  return <div key={t.transferId} className="flex items-center gap-1.5">
+                    <Spinner size={10} />
+                    <span className="truncate">
+                      <span className="font-medium text-fg-2">{t.podName}</span> {t.direction === "upload" ? "uploading" : "downloading"}{" "}
+                      <span className="font-mono text-fg-2">{t.path}</span>{t.totalBytes > 0 ? ` (${pct}%)` : ""}
+                    </span>
+                  </div>;
+                })}
+              </div>
+            )}
+          </div>
+        )}
         {filesStatus?.lastError && <p className="text-xs text-bad selectable">{filesStatus.lastError}</p>}
       </div>
     </Panel>

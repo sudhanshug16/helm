@@ -54,7 +54,10 @@ export interface CloudAgentOptions {
   region: string;
   agentToken: string;
   stateDir: string;
+  /** Local EBS root for fast per-user `/data` (SQLite WAL + Chromium profile). */
   podsRootDir: string;
+  /** Optional separate root (e.g. AWS EFS One Zone at `/mnt/helm-efs`) for per-user `/workspace`. Defaults to `podsRootDir`. */
+  workspacesRootDir?: string;
   podImage?: string;
   memoryLimit?: string;
   cpuLimit?: string;
@@ -235,6 +238,8 @@ export interface CloudAgentServer {
 export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServer {
   mkdirSync(opts.stateDir, { recursive: true, mode: 0o700 });
   mkdirSync(opts.podsRootDir, { recursive: true, mode: 0o700 });
+  const workspacesRootDir = opts.workspacesRootDir?.trim() || opts.podsRootDir;
+  mkdirSync(workspacesRootDir, { recursive: true, mode: 0o700 });
 
   const stateFile = join(opts.stateDir, "pods.json");
   const runtime = opts.runtime ?? createDockerPodRuntime();
@@ -344,12 +349,14 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
     }
 
     const safeUserDir = input.userId.replace(/[^a-zA-Z0-9_-]/g, "_");
-    const userRoot = join(opts.podsRootDir, safeUserDir);
-    const dataDir = join(userRoot, "data");
-    const workspaceDir = join(userRoot, "workspace");
+    const userDataRoot = join(opts.podsRootDir, safeUserDir);
+    const dataDir = join(userDataRoot, "data");
+    const workspaceDir = workspacesRootDir === opts.podsRootDir
+      ? join(userDataRoot, "workspace")
+      : join(workspacesRootDir, safeUserDir, "workspace");
     mkdirSync(dataDir, { recursive: true, mode: 0o700 });
     mkdirSync(workspaceDir, { recursive: true, mode: 0o700 });
-    const envFilePath = join(userRoot, "pod.env");
+    const envFilePath = join(userDataRoot, "pod.env");
     writeFileSync(
       envFilePath,
       buildPodEnvFile({

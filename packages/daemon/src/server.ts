@@ -615,6 +615,7 @@ export class HelmDaemon {
       hubClient: this.hubClient,
       dataDir: this.config.dataDir,
       attachmentsDir: this.attachments.dir,
+      podName: this.config.podName,
       env,
       fetch: opts.fetch,
       logger: this.logger,
@@ -658,6 +659,11 @@ export class HelmDaemon {
       logger: this.logger,
       maxTurns: this.config.maxAgentTurns,
       resolveAttachment: (attachment) => this.attachments.resolve(attachment),
+      cloudWorkspace: {
+        prepareForTurn: () => this.hubSync.prepareForAgentTurn(),
+        flushAfterTurn: () => this.hubSync.flushAfterAgentTurn(),
+        promptSection: () => this.hubSync.promptSection(),
+      },
       promptAugment: (role, thread) => this.t3Code.promptSection(role, thread),
       clis: () => ({ missing: this.cli.missingKnown() }),
       hubWebhookUrl: () => (this.hubClient.isConnected ? this.hubClient.webhookUrlTemplate() : undefined),
@@ -1679,13 +1685,22 @@ export class HelmDaemon {
       }
     });
 
-    app.get("/api/files/content", (c) => {
+    app.get("/api/files/content", async (c) => {
       if (!authenticateOwner(c.req.raw, c.env?.ip, cfg, { allowQueryToken: true })) return unauthorized(c);
       const rawPath = c.req.query("path");
       const clean = rawPath ? normalizeRelativePosixPath(rawPath) : null;
       if (!clean) return c.json({ error: "invalid file path" }, 400);
       const abs = resolveSafeLocalPath(this.hubSync.getCloudFolderPath(), clean);
       if (!abs) return c.json({ error: "invalid file path" }, 400);
+      let ready = false;
+      try {
+        ready = statSync(abs).isFile();
+      } catch {
+        ready = false;
+      }
+      if (!ready) {
+        await this.hubSync.ensureWorkspaceFileReady(clean);
+      }
       try {
         const st = statSync(abs);
         if (!st.isFile()) return c.json({ error: "file not found" }, 404);

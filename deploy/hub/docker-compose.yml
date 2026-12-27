@@ -28,6 +28,13 @@ services:
       # Optional custom Antigravity OAuth client (built-in defaults work out of the box).
       HELM_HUB_ANTIGRAVITY_CLIENT_ID: ${HELM_HUB_ANTIGRAVITY_CLIENT_ID:-}
       HELM_HUB_ANTIGRAVITY_CLIENT_SECRET: ${HELM_HUB_ANTIGRAVITY_CLIENT_SECRET:-}
+      # Optional S3 backend for synced ~/Helm/Cloud files & chat attachments (default: local /data/sync-blobs).
+      HELM_HUB_S3_BUCKET: ${HELM_HUB_S3_BUCKET:-}
+      HELM_HUB_S3_REGION: ${HELM_HUB_S3_REGION:-us-east-1}
+      HELM_HUB_S3_PREFIX: ${HELM_HUB_S3_PREFIX:-helm-sync/blobs}
+      HELM_HUB_S3_ENDPOINT: ${HELM_HUB_S3_ENDPOINT:-}
+      HELM_HUB_S3_ACCESS_KEY_ID: ${HELM_HUB_S3_ACCESS_KEY_ID:-}
+      HELM_HUB_S3_SECRET_ACCESS_KEY: ${HELM_HUB_S3_SECRET_ACCESS_KEY:-}
       # Optional direct vendor keys for /proxy/dictation/* and direct /proxy/llm/*.
       SARVAM_API_KEY: ${SARVAM_API_KEY:-}
       GROQ_API_KEY: ${GROQ_API_KEY:-}
