@@ -1,0 +1,45 @@
+# Per-user Helm Cloud Pod container image (ARM64 + x64 Linux).
+# Includes helmd, Playwright Chromium (lazy launch + 10m idle shutdown), and coding CLIs
+# pre-wired via container env to Helm Hub's `/p/<slug>` endpoints.
+FROM oven/bun:1-debian
+
+ENV DEBIAN_FRONTEND=noninteractive
+
+# Install Node.js 22 (for agent CLIs), git, curl, ca-certificates, and Chromium runtime deps.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates curl git gnupg openssh-client unzip \
+    libnss3 libnspr4 libatk1.0-0 libatk-bridge2.0-0 libcups2 libdrm2 \
+    libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 libxrandr2 \
+    libgbm1 libasound2t64 libpango-1.0-0 libcairo2 fonts-liberation \
+  && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
+  && apt-get install -y --no-install-recommends nodejs \
+  && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY package.json bun.lock tsconfig.base.json ./
+COPY packages/protocol packages/protocol
+COPY packages/core packages/core
+COPY packages/daemon packages/daemon
+
+RUN bun install --frozen-lockfile --ignore-scripts
+
+# Install Playwright + Chromium for on-demand phone/background browser tasks (auto-shuts down after 10m idle).
+RUN bun add playwright && bunx playwright install chromium
+
+# Pre-install coding CLIs so cloud pods work with zero laptop setup.
+RUN npm install -g @anthropic-ai/claude-code @openai/codex || true
+
+RUN mkdir -p /data /workspace
+VOLUME ["/data", "/workspace"]
+EXPOSE 4242
+
+ENV HELM_HOST=0.0.0.0 \
+    HELM_PORT=4242 \
+    HELM_DATA_DIR=/data \
+    HELM_CLOUD_WORKSPACE_DIR=/workspace \
+    HELM_TAILSCALE=0 \
+    HELM_PLAYWRIGHT=1 \
+    HELM_PLAYWRIGHT_HEADLESS=1 \
+    HELM_PLAYWRIGHT_IDLE_MS=600000
+
+CMD ["bun", "run", "packages/daemon/src/bin.ts", "d"]

@@ -1251,8 +1251,99 @@ const SCRIPT = `
     return html;
   }
 
-  var VIEWS = { overview: viewOverview, providers: viewProviders, users: viewUsers, usage: viewUsage, automations: viewAutomations, events: viewEvents, issues: viewIssues, template: viewTemplate };
-  var LABELS = { overview: "Overview", providers: "Providers", users: "Users & keys", usage: "Usage", automations: "Automations & runs", events: "Events", issues: "Issues", template: "Master Template" };
+  async function viewCloud() {
+    if (!state.session.isAdmin) {
+      var mine = await api("GET", "/api/cloud/pod");
+      var p = mine.pod;
+      var regionOpts = (mine.regions || []).map(function (r) {
+        return '<option value="' + esc(r.region) + '"' + (mine.preferredRegion === r.region ? " selected" : "") + ">" + esc(r.label + " (" + r.region + " · " + r.availableSlots + " free)") + "</option>";
+      }).join("");
+      var body = p
+        ? '<div class="body"><div class="grid kpis">' +
+            kpi("Status", statusBadge(p.status === "running" ? "ok" : p.status === "error" ? "error" : p.status), "Container " + esc(p.containerName)) +
+            kpi("Region", esc(p.region), "Nearest AWS region") +
+          "</div>" +
+          copyLine("Cloud Pod URL", p.proxyUrl) +
+          '<div class="form-row" style="margin-top:12px"><button class="btn" data-act="cloud-my-restart">Restart my Cloud Pod</button></div>' +
+          (p.lastError ? '<div class="err">' + esc(p.lastError) + "</div>" : "") +
+          "</div>"
+        : '<div class="body"><p class="dim" style="margin-top:0">No Cloud Pod provisioned yet. Pick a region (or leave Auto for nearest) and provision one now.</p>' +
+          '<form id="cloud-my-ensure" class="form-row">' +
+          '<select class="field" name="region"><option value="">Auto (nearest region)</option>' + regionOpts + "</select>" +
+          '<button class="btn primary" type="submit">Provision my Cloud Pod</button></form></div>';
+      return card("My Cloud Pod", null, body);
+    }
+    var hData = await api("GET", "/api/admin/cloud/hosts");
+    var pData = await api("GET", "/api/admin/cloud/pods");
+    var uData = await api("GET", "/api/admin/users");
+    var hosts = hData.hosts || [];
+    var pods = pData.pods || [];
+    var users = uData.users || [];
+    var runningCount = pods.filter(function (x) { return x.status === "running"; }).length;
+    var totalCap = hosts.reduce(function (acc, h) { return acc + (h.enabled ? h.maxPods : 0); }, 0);
+    var summary = '<div class="grid kpis">' +
+      kpi("Regional hosts", num(hosts.length), hosts.filter(function (h) { return h.enabled; }).length + " enabled") +
+      kpi("Cloud Pods", num(pods.length), runningCount + " running") +
+      kpi("Total capacity", num(totalCap), Math.max(0, totalCap - pods.length) + " free slots") +
+      "</div>";
+
+    var addHostCard = card("Register regional AWS Cloud Host", null,
+      '<div class="body"><form id="create-cloud-host" class="form-row">' +
+      '<input class="field" name="region" placeholder="AWS region (e.g. ap-south-1, us-east-1)" required>' +
+      '<input class="field" name="label" placeholder="Label (e.g. Mumbai EC2 #1)" required>' +
+      '<input class="field" name="endpointUrl" placeholder="Agent URL (https://ap-south-1.pods.noscrubs.dev)" required>' +
+      '<input class="field" name="agentToken" type="password" placeholder="Agent shared secret token" required>' +
+      '<input class="field" name="maxPods" type="number" min="1" max="500" value="40" style="max-width:110px">' +
+      '<button class="btn primary" type="submit">Add host</button></form></div>');
+
+    var hostsTable = table(
+      [{ label: "Region" }, { label: "Label" }, { label: "Endpoint" }, { label: "Pods", num: true }, { label: "Health" }, { label: "Actions" }],
+      hosts.map(function (h) {
+        var health = h.lastHealthError ? '<span class="badge danger" title="' + esc(h.lastHealthError) + '">error</span>'
+          : h.lastHealthAt ? '<span class="badge ok">ok · ' + ago(h.lastHealthAt) + "</span>" : '<span class="muted">not checked</span>';
+        return '<tr><td class="mono">' + esc(h.region) + "</td><td>" + esc(h.label) + (h.enabled ? "" : ' <span class="badge warn">disabled</span>') +
+          '</td><td class="mono dim">' + esc(h.endpointUrl) + '</td><td class="num">' + num(h.activePods) + " / " + num(h.maxPods) +
+          "</td><td>" + health + '</td><td><div class="form-row" style="gap:4px">' +
+          '<button class="btn small" data-act="cloud-host-health" data-host="' + esc(h.id) + '">Check</button>' +
+          '<button class="btn small" data-act="cloud-host-toggle" data-host="' + esc(h.id) + '" data-enabled="' + (h.enabled ? "1" : "0") + '">' + (h.enabled ? "Disable" : "Enable") + "</button>" +
+          '<button class="btn small danger" data-act="cloud-host-delete" data-host="' + esc(h.id) + '">Remove</button>' +
+          "</div></td></tr>";
+      }),
+      "No regional hosts registered yet. Provision an EC2 host with deploy/cloud-pods/provision-aws.sh and register it above."
+    );
+
+    var podByUser = {};
+    pods.forEach(function (p) { podByUser[p.userId] = p; });
+    var regionSelectOpts = '<option value="">Auto (nearest)</option>' +
+      (hData.regions || []).map(function (r) { return '<option value="' + esc(r.region) + '">' + esc(r.region + " (" + r.label + ")") + "</option>"; }).join("");
+
+    var podsTable = table(
+      [{ label: "User" }, { label: "Region" }, { label: "Status" }, { label: "Container" }, { label: "Actions" }],
+      users.map(function (u) {
+        var p = podByUser[u.id];
+        if (!p) {
+          return "<tr><td><div>" + esc(u.name) + '</div><div class="muted">' + esc(u.email) + '</div></td><td class="muted">—</td><td><span class="badge">none</span></td><td class="muted">—</td>' +
+            '<td><div class="form-row" style="gap:4px"><select class="field" style="max-width:160px;padding:3px 7px;font-size:12px" data-cloud-region-for="' + esc(u.id) + '">' + regionSelectOpts + "</select>" +
+            '<button class="btn small primary" data-act="cloud-pod-provision" data-user="' + esc(u.id) + '">Provision</button></div></td></tr>';
+        }
+        return "<tr><td><div>" + esc(u.name) + '</div><div class="muted">' + esc(u.email) + '</div></td><td class="mono">' + esc(p.region) + "</td><td>" +
+          statusBadge(p.status === "running" ? "ok" : p.status === "error" ? "error" : p.status) +
+          (p.lastError ? '<div class="dim" style="color:var(--danger);font-size:12px">' + esc(p.lastError) + "</div>" : "") +
+          '</td><td class="mono dim">' + esc(p.containerName) + '</td><td><div class="form-row" style="gap:4px">' +
+          '<button class="btn small" data-act="cloud-pod-restart" data-user="' + esc(u.id) + '">Restart</button>' +
+          '<button class="btn small" data-act="cloud-pod-stop" data-user="' + esc(u.id) + '">Stop</button>' +
+          '<button class="btn small danger" data-act="cloud-pod-delete" data-user="' + esc(u.id) + '">Delete</button>' +
+          "</div></td></tr>";
+      }),
+      "No users yet"
+    );
+
+    return summary + addHostCard + '<div style="height:14px"></div>' + card("Regional AWS hosts", hosts.length, hostsTable) +
+      '<div style="height:14px"></div>' + card("User Cloud Pods", pods.length, podsTable);
+  }
+
+  var VIEWS = { overview: viewOverview, providers: viewProviders, users: viewUsers, cloud: viewCloud, usage: viewUsage, automations: viewAutomations, events: viewEvents, issues: viewIssues, template: viewTemplate };
+  var LABELS = { overview: "Overview", providers: "Providers", users: "Users & keys", cloud: "Cloud Pods", usage: "Usage", automations: "Automations & runs", events: "Events", issues: "Issues", template: "Master Template" };
   var ADMIN_TABS = { providers: true, users: true };
 
   function shell() {
@@ -1436,6 +1527,30 @@ const SCRIPT = `
         };
         wh.addSlug = "";
         toast("Webhook source /webhooks/" + wRes.source.slug + " created");
+        render();
+      } catch (e) { toast(e.message); }
+    } else if (form.id === "create-cloud-host") {
+      ev.preventDefault();
+      try {
+        await api("POST", "/api/admin/cloud/hosts", {
+          region: form.region.value.trim().toLowerCase(),
+          label: form.label.value.trim(),
+          endpointUrl: form.endpointUrl.value.trim(),
+          agentToken: form.agentToken.value.trim(),
+          maxPods: Number(form.maxPods.value) || 40,
+          enabled: true,
+        });
+        toast("Cloud host registered");
+        render();
+      } catch (e) { toast(e.message); }
+    } else if (form.id === "cloud-my-ensure") {
+      ev.preventDefault();
+      try {
+        var rVal = form.region && form.region.value ? form.region.value : undefined;
+        var tz = "";
+        try { tz = Intl.DateTimeFormat().resolvedOptions().timeZone || ""; } catch (e) {}
+        await api("POST", "/api/cloud/pod/ensure", { region: rVal, timezone: tz || undefined });
+        toast("Cloud Pod ready");
         render();
       } catch (e) { toast(e.message); }
     }
@@ -1836,6 +1951,51 @@ const SCRIPT = `
       }
       if (act === "toggle-user") {
         await api("PATCH", "/api/admin/users/" + encodeURIComponent(el.dataset.user), { disabled: el.dataset.disabled !== "1" });
+        return render();
+      }
+      if (act === "cloud-host-health") {
+        var hRes = await api("POST", "/api/admin/cloud/hosts/" + encodeURIComponent(el.dataset.host) + "/health", {});
+        toast(hRes.ok ? "Host healthy" : "Health check failed");
+        return render();
+      }
+      if (act === "cloud-host-toggle") {
+        await api("PATCH", "/api/admin/cloud/hosts/" + encodeURIComponent(el.dataset.host), { enabled: el.dataset.enabled !== "1" });
+        toast(el.dataset.enabled === "1" ? "Host disabled" : "Host enabled");
+        return render();
+      }
+      if (act === "cloud-host-delete") {
+        if (!confirm("Remove this regional Cloud Host from Hub?")) return;
+        await api("DELETE", "/api/admin/cloud/hosts/" + encodeURIComponent(el.dataset.host));
+        toast("Host removed");
+        return render();
+      }
+      if (act === "cloud-pod-provision") {
+        var cUid = el.dataset.user;
+        var regSel = document.querySelector('[data-cloud-region-for="' + cUid + '"]');
+        var regVal = regSel && regSel.value ? regSel.value : undefined;
+        await api("POST", "/api/admin/cloud/pods/" + encodeURIComponent(cUid) + "/provision", regVal ? { region: regVal } : {});
+        toast("Cloud Pod provisioned");
+        return render();
+      }
+      if (act === "cloud-pod-restart") {
+        await api("POST", "/api/admin/cloud/pods/" + encodeURIComponent(el.dataset.user) + "/restart", {});
+        toast("Cloud Pod restarted");
+        return render();
+      }
+      if (act === "cloud-pod-stop") {
+        await api("POST", "/api/admin/cloud/pods/" + encodeURIComponent(el.dataset.user) + "/stop", {});
+        toast("Cloud Pod stopped");
+        return render();
+      }
+      if (act === "cloud-pod-delete") {
+        if (!confirm("Delete this user's Cloud Pod container?")) return;
+        await api("DELETE", "/api/admin/cloud/pods/" + encodeURIComponent(el.dataset.user));
+        toast("Cloud Pod deleted");
+        return render();
+      }
+      if (act === "cloud-my-restart") {
+        await api("POST", "/api/cloud/pod/restart", {});
+        toast("Cloud Pod restarted");
         return render();
       }
     } catch (e) { toast(e.message); }

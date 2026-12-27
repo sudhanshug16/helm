@@ -8,8 +8,9 @@ import { flushMainSentry, initMainSentry } from "./sentry";
 import { popUpMenu } from "./native-menu";
 import type { DesktopMenuInput } from "../src/lib/desktop-bridge";
 import { BrowserWindow, Menu, app, dialog, ipcMain, screen, session, shell, webContents, type IpcMainInvokeEvent } from "electron";
-import { release } from "node:os";
-import { join } from "node:path";
+import { homedir, release } from "node:os";
+import { mkdirSync } from "node:fs";
+import { join, resolve } from "node:path";
 import { BrowserManager, type PopoutWindowRequest } from "./browser-manager";
 import { convertSlackDeepLink, externalAppUrl } from "../src/lib/web-app-routing";
 import { parsePopoutKey, POPOUT_QUERY_PARAM, type PopoutSectionId } from "../src/lib/popout";
@@ -823,6 +824,20 @@ function registerIpc(): void {
     const error = await shell.openPath(dir);
     if (error) diag.warn("app", "could not open logs folder", { error });
     return error ? { ok: false, error } : { ok: true };
+  });
+  handle(IPC.cloudFolderOpen, async (input?: { path?: string }) => {
+    const raw = input?.path?.trim() || join(homedir(), "Helm", "Cloud");
+    const target = resolve(raw);
+    try {
+      mkdirSync(target, { recursive: true });
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      diag.warn("app", "could not create cloud folder", { error: msg });
+      return { ok: false, path: target, error: msg };
+    }
+    const error = await shell.openPath(target);
+    if (error) diag.warn("app", "could not open cloud folder", { error });
+    return error ? { ok: false, path: target, error } : { ok: true, path: target };
   });
 
   handle(IPC.clipsShowBubble, (input: Parameters<ClipsManager["showCameraBubble"]>[0]) => clips().showCameraBubble(input));

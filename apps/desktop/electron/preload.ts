@@ -178,6 +178,9 @@ const bridge: HelmDesktopBridge = {
     openLogs: () => invoke(IPC.diagnosticsOpenLogs),
     memory: () => invoke(IPC.diagnosticsMemory),
   },
+  cloudFolder: {
+    open: (input) => invoke(IPC.cloudFolderOpen, input),
+  },
   telemetry: {
     get: () => invoke(IPC.telemetryGet),
     set: (enabled) => invoke(IPC.telemetrySet, enabled),

@@ -470,6 +470,11 @@ export interface DesktopDiagnosticsApi {
   memory?(): Promise<DesktopMemorySnapshot>;
 }
 
+export interface DesktopCloudFolderApi {
+  /** Create (if missing) and open the local synced Cloud folder in Finder / Windows Explorer / file manager. */
+  open(input?: { path?: string }): Promise<{ ok: boolean; path: string; error?: string }>;
+}
+
 /** Crash & error reporting state (`electron/telemetry.ts`). */
 export interface DesktopTelemetryStatus {
   /** This build has a Sentry DSN. */
@@ -570,6 +575,8 @@ export interface HelmDesktopBridge {
   clips?: DesktopClipsApi;
   /** Local rotating diagnostic logs + redacted Diagnostics bundle. */
   diagnostics?: DesktopDiagnosticsApi;
+  /** Open the locally synced `~/Helm/Cloud` folder in Finder / Windows Explorer / file manager. */
+  cloudFolder?: DesktopCloudFolderApi;
   /** Crash & error reporting opt-in / opt-out. */
   telemetry?: DesktopTelemetryApi;
   /** Point & Ask: point at anything on screen and ask an agent about it. */

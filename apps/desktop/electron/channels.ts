@@ -132,6 +132,7 @@ export const IPC = {
   diagnosticsBundle: "helm:diagnostics:bundle",
   diagnosticsOpenLogs: "helm:diagnostics:open-logs",
   diagnosticsMemory: "helm:diagnostics:memory",
+  cloudFolderOpen: "helm:cloud-folder:open",
   telemetryGet: "helm:telemetry:get",
   telemetrySet: "helm:telemetry:set",
   /** Shell → main: register / update the Point & Ask hotkey, agents and theme. */

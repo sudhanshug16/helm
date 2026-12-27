@@ -1,0 +1,15 @@
+# Regional Cloud Pod Agent image (runs on each regional AWS EC2 host).
+FROM oven/bun:1-debian
+
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl docker.io \
+  && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+COPY package.json bun.lock tsconfig.base.json ./
+COPY packages/protocol packages/protocol
+COPY packages/hub packages/hub
+
+RUN bun install --frozen-lockfile --ignore-scripts
+
+EXPOSE 4444
+CMD ["bun", "run", "packages/hub/src/cloud-agent/cli.ts"]

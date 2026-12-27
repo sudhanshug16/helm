@@ -1,0 +1,34 @@
+# Regional AWS EC2 Cloud Pod Host stack (run on each regional m7g.2xlarge box).
+#
+#   cp .env.example .env
+#   docker build -t helm-cloud-pod:latest -f deploy/cloud-pods/Dockerfile.pod .
+#   docker compose -f deploy/cloud-pods/docker-compose.yml up -d --build
+#
+name: helm-cloud-host
+
+services:
+  cloud-agent:
+    build:
+      context: ../..
+      dockerfile: deploy/cloud-pods/Dockerfile.agent
+    image: helm-cloud-agent:local
+    init: true
+    restart: unless-stopped
+    # Host networking lets the agent reach 127.0.0.1:<port> for each user container directly
+    # while Caddy terminates TLS on :443 -> 127.0.0.1:4444.
+    network_mode: host
+    environment:
+      HELM_CLOUD_REGION: ${HELM_CLOUD_REGION:-us-east-1}
+      HELM_CLOUD_AGENT_HOST: 127.0.0.1
+      HELM_CLOUD_AGENT_PORT: "4444"
+      HELM_CLOUD_AGENT_TOKEN: ${HELM_CLOUD_AGENT_TOKEN:-}
+      HELM_CLOUD_AGENT_STATE_DIR: /var/lib/helm-cloud-agent
+      HELM_CLOUD_PODS_ROOT: /srv/helm-pods
+      HELM_CLOUD_POD_IMAGE: ${HELM_CLOUD_POD_IMAGE:-helm-cloud-pod:latest}
+      HELM_CLOUD_MAX_PODS: ${HELM_CLOUD_MAX_PODS:-40}
+      HELM_CLOUD_POD_MEMORY: ${HELM_CLOUD_POD_MEMORY:-4g}
+      HELM_CLOUD_POD_CPUS: ${HELM_CLOUD_POD_CPUS:-2}
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /var/lib/helm-cloud-agent:/var/lib/helm-cloud-agent
+      - /srv/helm-pods:/srv/helm-pods

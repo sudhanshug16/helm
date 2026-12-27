@@ -1,0 +1,645 @@
+import { randomBytes } from "node:crypto";
+import type { Database } from "bun:sqlite";
+import type {
+  HubCloudHost,
+  HubCloudPod,
+  HubCloudPodStatus,
+  HubCloudRegionInfo,
+  HubSyncFileEntry,
+  HubSyncFileNamespace,
+  OpLogEntry,
+} from "@helm/protocol";
+import { newHubId, nowIso } from "./db";
+
+/**
+ * Storage helpers for Hub's multi-device sync relay (OpLog, AES-256-GCM secrets,
+ * unified workspace/attachment file manifests) and multi-region AWS Cloud Pods.
+ */
+
+export interface StoredSyncSecrets {
+  userId: string;
+  version: number;
+  envelope: Record<string, unknown>;
+  updatedByPodId: string | null;
+  updatedAt: string;
+}
+
+export interface StoredCloudHost {
+  id: string;
+  region: string;
+  label: string;
+  endpointUrl: string;
+  agentToken: string;
+  maxPods: number;
+  enabled: boolean;
+  lastHealthAt: string | null;
+  lastHealthError: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface StoredCloudPod {
+  id: string;
+  userId: string;
+  userEmail?: string;
+  userName?: string;
+  hostId: string;
+  region: string;
+  containerName: string;
+  ownerToken: string;
+  status: HubCloudPodStatus;
+  lastError: string | null;
+  lastSeenAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface SyncOpRow {
+  hub_seq: number;
+  origin_pod_id: string;
+  seq: number;
+  op_id: string;
+  hlc: string;
+  kind: string;
+  entity_id: string;
+  payload_json: string;
+  prev_hash: string;
+  hash: string;
+}
+
+interface SyncFileRow {
+  namespace: HubSyncFileNamespace;
+  path: string;
+  sha256: string | null;
+  size_bytes: number;
+  mtime_ms: number;
+  version: number;
+  deleted: number;
+  updated_by_pod_id: string | null;
+  updated_at: string;
+}
+
+interface CloudHostRow {
+  id: string;
+  region: string;
+  label: string;
+  endpoint_url: string;
+  agent_token: string;
+  max_pods: number;
+  enabled: number;
+  last_health_at: string | null;
+  last_health_error: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+interface CloudPodRow {
+  id: string;
+  user_id: string;
+  user_email?: string | null;
+  user_name?: string | null;
+  host_id: string;
+  region: string;
+  container_name: string;
+  owner_token: string;
+  status: HubCloudPodStatus;
+  last_error: string | null;
+  last_seen_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+function toSyncFile(r: SyncFileRow): HubSyncFileEntry {
+  return {
+    namespace: r.namespace,
+    path: r.path,
+    sha256: r.sha256,
+    sizeBytes: r.size_bytes,
+    mtimeMs: r.mtime_ms,
+    version: r.version,
+    deleted: r.deleted === 1,
+    updatedByPodId: r.updated_by_pod_id,
+    updatedAt: r.updated_at,
+  };
+}
+
+function toCloudHost(r: CloudHostRow): StoredCloudHost {
+  return {
+    id: r.id,
+    region: r.region,
+    label: r.label,
+    endpointUrl: r.endpoint_url,
+    agentToken: r.agent_token,
+    maxPods: r.max_pods,
+    enabled: r.enabled === 1,
+    lastHealthAt: r.last_health_at,
+    lastHealthError: r.last_health_error,
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+  };
+}
+
+function toCloudPod(r: CloudPodRow): StoredCloudPod {
+  return {
+    id: r.id,
+    userId: r.user_id,
+    ...(r.user_email ? { userEmail: r.user_email } : {}),
+    ...(r.user_name ? { userName: r.user_name } : {}),
+    hostId: r.host_id,
+    region: r.region,
+    containerName: r.container_name,
+    ownerToken: r.owner_token,
+    status: r.status,
+    lastError: r.last_error,
+    lastSeenAt: r.last_seen_at,
+    createdAt: r.created_at,
+    updatedAt: r.updated_at,
+  };
+}
+
+export class HubSyncCloudStore {
+  constructor(private readonly db: Database) {}
+
+  // -- per-user sync key & preferred region --------------------------------
+
+  /** Return (or lazily generate and persist) the user's 256-bit key for encrypted secrets sync. */
+  ensureUserSyncKey(userId: string): string {
+    const row = this.db.query("SELECT sync_key FROM hub_users WHERE id = ?").get(userId) as { sync_key: string | null } | null;
+    if (row?.sync_key) return row.sync_key;
+    const key = `hsk_${randomBytes(32).toString("base64url")}`;
+    this.db
+      .query("UPDATE hub_users SET sync_key = $key, updated_at = $now WHERE id = $id AND (sync_key IS NULL OR sync_key = '')")
+      .run({ id: userId, key, now: nowIso() });
+    const reread = this.db.query("SELECT sync_key FROM hub_users WHERE id = ?").get(userId) as { sync_key: string | null } | null;
+    return reread?.sync_key ?? key;
+  }
+
+  getUserPreferredRegion(userId: string): string | null {
+    const row = this.db.query("SELECT preferred_region FROM hub_users WHERE id = ?").get(userId) as { preferred_region: string | null } | null;
+    return row?.preferred_region ?? null;
+  }
+
+  setUserPreferredRegion(userId: string, region: string | null): void {
+    this.db
+      .query("UPDATE hub_users SET preferred_region = $region, updated_at = $now WHERE id = $id")
+      .run({ id: userId, region: region?.trim() || null, now: nowIso() });
+  }
+
+  // -- OpLog relay ---------------------------------------------------------
+
+  getOpLogCursor(userId: string): { cursor: Record<string, number>; latestHubSeq: number } {
+    const rows = this.db
+      .query("SELECT origin_pod_id, MAX(seq) AS max_seq FROM hub_sync_ops WHERE user_id = ? GROUP BY origin_pod_id")
+      .all(userId) as { origin_pod_id: string; max_seq: number }[];
+    const cursor: Record<string, number> = {};
+    for (const r of rows) cursor[r.origin_pod_id] = r.max_seq;
+    const latest = this.db
+      .query("SELECT MAX(hub_seq) AS max_hub_seq FROM hub_sync_ops WHERE user_id = ?")
+      .get(userId) as { max_hub_seq: number | null } | null;
+    return { cursor, latestHubSeq: latest?.max_hub_seq ?? 0 };
+  }
+
+  insertSyncOps(userId: string, ops: readonly OpLogEntry[]): { stored: number; cursor: Record<string, number> } {
+    const now = nowIso();
+    const stmt = this.db.query(
+      `INSERT OR IGNORE INTO hub_sync_ops
+         (user_id, origin_pod_id, seq, op_id, hlc, kind, entity_id, payload_json, prev_hash, hash, received_at)
+       VALUES ($user, $pod, $seq, $opId, $hlc, $kind, $entityId, $payload, $prevHash, $hash, $now)`,
+    );
+    let stored = 0;
+    this.db.transaction(() => {
+      for (const op of ops) {
+        const res = stmt.run({
+          user: userId,
+          pod: op.podId,
+          seq: op.seq,
+          opId: op.opId,
+          hlc: op.hlc,
+          kind: op.kind,
+          entityId: op.entityId,
+          payload: JSON.stringify(op.payload),
+          prevHash: op.prevHash,
+          hash: op.hash,
+          now,
+        });
+        stored += res.changes;
+      }
+    })();
+    return { stored, cursor: this.getOpLogCursor(userId).cursor };
+  }
+
+  pullSyncOps(userId: string, sinceCursor: Record<string, number>, limit = 500): { ops: OpLogEntry[]; hasMore: boolean; cursor: Record<string, number> } {
+    const safeLimit = Math.max(1, Math.min(2000, Math.floor(limit)));
+    const podIds = Object.keys(sinceCursor).filter((id) => Number.isSafeInteger(sinceCursor[id]) && (sinceCursor[id] ?? 0) >= 0);
+
+    // Filter out rows whose (origin_pod_id, seq) the caller already has.
+    // Build a clean parameterized clause so we never interpolate untrusted input.
+    let rows: SyncOpRow[];
+    if (podIds.length === 0) {
+      rows = this.db
+        .query("SELECT * FROM hub_sync_ops WHERE user_id = ? ORDER BY hub_seq ASC LIMIT ?")
+        .all(userId, safeLimit + 1) as SyncOpRow[];
+    } else {
+      const clauses: string[] = [];
+      const params: (string | number)[] = [userId];
+      // Include any op from an origin pod not listed in sinceCursor OR with seq > sinceCursor[pod].
+      const knownPlaceholders = podIds.map(() => "?").join(", ");
+      clauses.push(`origin_pod_id NOT IN (${knownPlaceholders})`);
+      for (const podId of podIds) params.push(podId);
+      for (const podId of podIds) {
+        clauses.push("(origin_pod_id = ? AND seq > ?)");
+        params.push(podId, sinceCursor[podId]!);
+      }
+      params.push(safeLimit + 1);
+      rows = this.db
+        .query(`SELECT * FROM hub_sync_ops WHERE user_id = ? AND (${clauses.join(" OR ")}) ORDER BY hub_seq ASC LIMIT ?`)
+        .all(...params) as SyncOpRow[];
+    }
+
+    const hasMore = rows.length > safeLimit;
+    const page = hasMore ? rows.slice(0, safeLimit) : rows;
+    const ops: OpLogEntry[] = page.map((r) => ({
+      seq: r.seq,
+      podId: r.origin_pod_id as OpLogEntry["podId"],
+      hlc: r.hlc as OpLogEntry["hlc"],
+      opId: r.op_id as OpLogEntry["opId"],
+      kind: r.kind as OpLogEntry["kind"],
+      entityId: r.entity_id,
+      payload: JSON.parse(r.payload_json) as Record<string, unknown>,
+      prevHash: r.prev_hash,
+      hash: r.hash,
+    }));
+    return { ops, hasMore, cursor: this.getOpLogCursor(userId).cursor };
+  }
+
+  // -- Encrypted secrets relay ---------------------------------------------
+
+  getSyncSecrets(userId: string): StoredSyncSecrets | null {
+    const row = this.db
+      .query("SELECT user_id, version, envelope_json, updated_by_pod_id, updated_at FROM hub_sync_secrets WHERE user_id = ?")
+      .get(userId) as { user_id: string; version: number; envelope_json: string; updated_by_pod_id: string | null; updated_at: string } | null;
+    if (!row) return null;
+    return {
+      userId: row.user_id,
+      version: row.version,
+      envelope: JSON.parse(row.envelope_json) as Record<string, unknown>,
+      updatedByPodId: row.updated_by_pod_id,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  /**
+   * Optimistic-concurrency write of the AES-256-GCM encrypted secrets envelope.
+   * Returns `{ ok: true, record }` on success or `{ ok: false, current }` on version conflict.
+   */
+  putSyncSecrets(input: {
+    userId: string;
+    expectedVersion: number;
+    envelope: Record<string, unknown>;
+    podId?: string | null;
+  }): { ok: true; record: StoredSyncSecrets } | { ok: false; current: StoredSyncSecrets | null } {
+    const now = nowIso();
+    return this.db.transaction(() => {
+      const existing = this.getSyncSecrets(input.userId);
+      const currentVersion = existing?.version ?? 0;
+      if (currentVersion !== input.expectedVersion) {
+        return { ok: false as const, current: existing };
+      }
+      const nextVersion = currentVersion + 1;
+      if (!existing) {
+        this.db
+          .query(
+            `INSERT INTO hub_sync_secrets (user_id, version, envelope_json, updated_by_pod_id, updated_at)
+             VALUES ($user, $version, $envelope, $pod, $now)`,
+          )
+          .run({
+            user: input.userId,
+            version: nextVersion,
+            envelope: JSON.stringify(input.envelope),
+            pod: input.podId ?? null,
+            now,
+          });
+      } else {
+        this.db
+          .query(
+            `UPDATE hub_sync_secrets SET version = $version, envelope_json = $envelope, updated_by_pod_id = $pod, updated_at = $now
+             WHERE user_id = $user`,
+          )
+          .run({
+            user: input.userId,
+            version: nextVersion,
+            envelope: JSON.stringify(input.envelope),
+            pod: input.podId ?? null,
+            now,
+          });
+      }
+      return { ok: true as const, record: this.getSyncSecrets(input.userId)! };
+    })();
+  }
+
+  // -- Unified workspace & attachment file manifest ------------------------
+
+  listSyncFiles(userId: string, namespace: HubSyncFileNamespace, includeDeleted = true): HubSyncFileEntry[] {
+    const sql = includeDeleted
+      ? "SELECT * FROM hub_sync_files WHERE user_id = ? AND namespace = ? ORDER BY path ASC"
+      : "SELECT * FROM hub_sync_files WHERE user_id = ? AND namespace = ? AND deleted = 0 ORDER BY path ASC";
+    return (this.db.query(sql).all(userId, namespace) as SyncFileRow[]).map(toSyncFile);
+  }
+
+  getSyncFile(userId: string, namespace: HubSyncFileNamespace, path: string): HubSyncFileEntry | null {
+    const row = this.db
+      .query("SELECT * FROM hub_sync_files WHERE user_id = ? AND namespace = ? AND path = ?")
+      .get(userId, namespace, path) as SyncFileRow | null;
+    return row ? toSyncFile(row) : null;
+  }
+
+  upsertSyncFile(input: {
+    userId: string;
+    namespace: HubSyncFileNamespace;
+    path: string;
+    sha256: string;
+    sizeBytes: number;
+    mtimeMs: number;
+    updatedByPodId?: string | null;
+  }): HubSyncFileEntry {
+    const now = nowIso();
+    const existing = this.getSyncFile(input.userId, input.namespace, input.path);
+    const nextVersion = (existing?.version ?? 0) + 1;
+    this.db
+      .query(
+        `INSERT INTO hub_sync_files (user_id, namespace, path, sha256, size_bytes, mtime_ms, version, deleted, updated_by_pod_id, updated_at)
+         VALUES ($user, $ns, $path, $sha, $size, $mtime, $version, 0, $pod, $now)
+         ON CONFLICT(user_id, namespace, path) DO UPDATE SET
+           sha256 = excluded.sha256, size_bytes = excluded.size_bytes, mtime_ms = excluded.mtime_ms,
+           version = excluded.version, deleted = 0, updated_by_pod_id = excluded.updated_by_pod_id, updated_at = excluded.updated_at`,
+      )
+      .run({
+        user: input.userId,
+        ns: input.namespace,
+        path: input.path,
+        sha: input.sha256,
+        size: input.sizeBytes,
+        mtime: Math.round(input.mtimeMs),
+        version: nextVersion,
+        pod: input.updatedByPodId ?? null,
+        now,
+      });
+    return this.getSyncFile(input.userId, input.namespace, input.path)!;
+  }
+
+  markSyncFileDeleted(input: {
+    userId: string;
+    namespace: HubSyncFileNamespace;
+    path: string;
+    mtimeMs?: number;
+    updatedByPodId?: string | null;
+  }): HubSyncFileEntry {
+    const now = nowIso();
+    const existing = this.getSyncFile(input.userId, input.namespace, input.path);
+    const nextVersion = (existing?.version ?? 0) + 1;
+    this.db
+      .query(
+        `INSERT INTO hub_sync_files (user_id, namespace, path, sha256, size_bytes, mtime_ms, version, deleted, updated_by_pod_id, updated_at)
+         VALUES ($user, $ns, $path, NULL, 0, $mtime, $version, 1, $pod, $now)
+         ON CONFLICT(user_id, namespace, path) DO UPDATE SET
+           sha256 = NULL, size_bytes = 0, mtime_ms = excluded.mtime_ms,
+           version = excluded.version, deleted = 1, updated_by_pod_id = excluded.updated_by_pod_id, updated_at = excluded.updated_at`,
+      )
+      .run({
+        user: input.userId,
+        ns: input.namespace,
+        path: input.path,
+        mtime: Math.round(input.mtimeMs ?? Date.now()),
+        version: nextVersion,
+        pod: input.updatedByPodId ?? null,
+        now,
+      });
+    return this.getSyncFile(input.userId, input.namespace, input.path)!;
+  }
+
+  /** Whether any live file row across all users still references `sha256` (safe GC check). */
+  isBlobReferenced(sha256: string): boolean {
+    const row = this.db
+      .query("SELECT 1 AS hit FROM hub_sync_files WHERE sha256 = ? AND deleted = 0 LIMIT 1")
+      .get(sha256) as { hit: number } | null;
+    return row !== null;
+  }
+
+  // -- Multi-region Cloud Pod Hosts ----------------------------------------
+
+  createCloudHost(input: {
+    region: string;
+    label: string;
+    endpointUrl: string;
+    agentToken: string;
+    maxPods?: number;
+    enabled?: boolean;
+  }): StoredCloudHost {
+    const id = newHubId("chst");
+    const now = nowIso();
+    this.db
+      .query(
+        `INSERT INTO hub_cloud_hosts (id, region, label, endpoint_url, agent_token, max_pods, enabled, created_at, updated_at)
+         VALUES ($id, $region, $label, $url, $token, $maxPods, $enabled, $now, $now)`,
+      )
+      .run({
+        id,
+        region: input.region.trim().toLowerCase(),
+        label: input.label.trim(),
+        url: input.endpointUrl.trim().replace(/\/+$/, ""),
+        token: input.agentToken.trim(),
+        maxPods: input.maxPods ?? 40,
+        enabled: input.enabled === false ? 0 : 1,
+        now,
+      });
+    return this.getCloudHost(id)!;
+  }
+
+  getCloudHost(id: string): StoredCloudHost | null {
+    const row = this.db.query("SELECT * FROM hub_cloud_hosts WHERE id = ?").get(id) as CloudHostRow | null;
+    return row ? toCloudHost(row) : null;
+  }
+
+  listCloudHosts(opts: { enabledOnly?: boolean } = {}): StoredCloudHost[] {
+    const sql = opts.enabledOnly
+      ? "SELECT * FROM hub_cloud_hosts WHERE enabled = 1 ORDER BY region ASC, created_at ASC"
+      : "SELECT * FROM hub_cloud_hosts ORDER BY region ASC, created_at ASC";
+    return (this.db.query(sql).all() as CloudHostRow[]).map(toCloudHost);
+  }
+
+  updateCloudHost(
+    id: string,
+    patch: Partial<{ label: string; region: string; endpointUrl: string; agentToken: string; maxPods: number; enabled: boolean; lastHealthAt: string | null; lastHealthError: string | null }>,
+  ): StoredCloudHost | null {
+    const cur = this.getCloudHost(id);
+    if (!cur) return null;
+    this.db
+      .query(
+        `UPDATE hub_cloud_hosts
+         SET region = $region, label = $label, endpoint_url = $url, agent_token = $token, max_pods = $maxPods,
+             enabled = $enabled, last_health_at = $healthAt, last_health_error = $healthErr, updated_at = $now
+         WHERE id = $id`,
+      )
+      .run({
+        id,
+        region: patch.region !== undefined ? patch.region.trim().toLowerCase() : cur.region,
+        label: patch.label !== undefined ? patch.label.trim() : cur.label,
+        url: patch.endpointUrl !== undefined ? patch.endpointUrl.trim().replace(/\/+$/, "") : cur.endpointUrl,
+        token: patch.agentToken !== undefined ? patch.agentToken.trim() : cur.agentToken,
+        maxPods: patch.maxPods !== undefined ? patch.maxPods : cur.maxPods,
+        enabled: patch.enabled !== undefined ? (patch.enabled ? 1 : 0) : cur.enabled ? 1 : 0,
+        healthAt: patch.lastHealthAt !== undefined ? patch.lastHealthAt : cur.lastHealthAt,
+        healthErr: patch.lastHealthError !== undefined ? patch.lastHealthError : cur.lastHealthError,
+        now: nowIso(),
+      });
+    return this.getCloudHost(id);
+  }
+
+  deleteCloudHost(id: string): boolean {
+    return this.db.query("DELETE FROM hub_cloud_hosts WHERE id = ?").run(id).changes > 0;
+  }
+
+  countPodsByHost(): Map<string, number> {
+    const rows = this.db
+      .query("SELECT host_id, COUNT(*) AS cnt FROM hub_cloud_pods GROUP BY host_id")
+      .all() as { host_id: string; cnt: number }[];
+    const counts = new Map<string, number>();
+    for (const r of rows) counts.set(r.host_id, r.cnt);
+    return counts;
+  }
+
+  sanitizeCloudHost(host: StoredCloudHost, activePods?: number): HubCloudHost {
+    const count = activePods ?? (this.countPodsByHost().get(host.id) ?? 0);
+    return {
+      id: host.id,
+      region: host.region,
+      label: host.label,
+      endpointUrl: host.endpointUrl,
+      maxPods: host.maxPods,
+      activePods: count,
+      enabled: host.enabled,
+      lastHealthAt: host.lastHealthAt,
+      lastHealthError: host.lastHealthError,
+      createdAt: host.createdAt,
+      updatedAt: host.updatedAt,
+    };
+  }
+
+  listAvailableRegions(): HubCloudRegionInfo[] {
+    const hosts = this.listCloudHosts({ enabledOnly: true });
+    const counts = this.countPodsByHost();
+    const byRegion = new Map<string, HubCloudRegionInfo>();
+    for (const h of hosts) {
+      const used = counts.get(h.id) ?? 0;
+      const free = Math.max(0, h.maxPods - used);
+      const existing = byRegion.get(h.region);
+      if (existing) {
+        existing.availableSlots += free;
+        existing.hostCount += 1;
+      } else {
+        byRegion.set(h.region, { region: h.region, label: h.label, availableSlots: free, hostCount: 1 });
+      }
+    }
+    return [...byRegion.values()];
+  }
+
+  // -- Per-user Cloud Pods -------------------------------------------------
+
+  upsertCloudPod(input: {
+    userId: string;
+    hostId: string;
+    region: string;
+    containerName: string;
+    ownerToken: string;
+    status: HubCloudPodStatus;
+    lastError?: string | null;
+    lastSeenAt?: string | null;
+  }): StoredCloudPod {
+    const now = nowIso();
+    const existing = this.getCloudPodByUser(input.userId);
+    const id = existing?.id ?? newHubId("cpod");
+    this.db
+      .query(
+        `INSERT INTO hub_cloud_pods (id, user_id, host_id, region, container_name, owner_token, status, last_error, last_seen_at, created_at, updated_at)
+         VALUES ($id, $user, $host, $region, $container, $token, $status, $err, $seen, $now, $now)
+         ON CONFLICT(user_id) DO UPDATE SET
+           host_id = excluded.host_id, region = excluded.region, container_name = excluded.container_name,
+           owner_token = excluded.owner_token, status = excluded.status, last_error = excluded.last_error,
+           last_seen_at = COALESCE(excluded.last_seen_at, hub_cloud_pods.last_seen_at), updated_at = excluded.updated_at`,
+      )
+      .run({
+        id,
+        user: input.userId,
+        host: input.hostId,
+        region: input.region.trim().toLowerCase(),
+        container: input.containerName,
+        token: input.ownerToken,
+        status: input.status,
+        err: input.lastError ?? null,
+        seen: input.lastSeenAt ?? null,
+        now,
+      });
+    return this.getCloudPodByUser(input.userId)!;
+  }
+
+  getCloudPodByUser(userId: string): StoredCloudPod | null {
+    const row = this.db
+      .query(
+        `SELECT p.*, u.email AS user_email, u.name AS user_name
+         FROM hub_cloud_pods p LEFT JOIN hub_users u ON u.id = p.user_id
+         WHERE p.user_id = ?`,
+      )
+      .get(userId) as CloudPodRow | null;
+    return row ? toCloudPod(row) : null;
+  }
+
+  listCloudPods(): StoredCloudPod[] {
+    const rows = this.db
+      .query(
+        `SELECT p.*, u.email AS user_email, u.name AS user_name
+         FROM hub_cloud_pods p LEFT JOIN hub_users u ON u.id = p.user_id
+         ORDER BY p.created_at DESC`,
+      )
+      .all() as CloudPodRow[];
+    return rows.map(toCloudPod);
+  }
+
+  updateCloudPodStatus(userId: string, status: HubCloudPodStatus, opts: { lastError?: string | null; lastSeenAt?: string | null } = {}): StoredCloudPod | null {
+    const cur = this.getCloudPodByUser(userId);
+    if (!cur) return null;
+    this.db
+      .query(
+        `UPDATE hub_cloud_pods SET status = $status, last_error = $err, last_seen_at = $seen, updated_at = $now WHERE user_id = $user`,
+      )
+      .run({
+        user: userId,
+        status,
+        err: opts.lastError !== undefined ? opts.lastError : cur.lastError,
+        seen: opts.lastSeenAt !== undefined ? opts.lastSeenAt : cur.lastSeenAt,
+        now: nowIso(),
+      });
+    return this.getCloudPodByUser(userId);
+  }
+
+  deleteCloudPodByUser(userId: string): boolean {
+    return this.db.query("DELETE FROM hub_cloud_pods WHERE user_id = ?").run(userId).changes > 0;
+  }
+
+  sanitizeCloudPod(pod: StoredCloudPod, publicUrl: string): HubCloudPod {
+    return {
+      id: pod.id,
+      userId: pod.userId,
+      ...(pod.userEmail ? { userEmail: pod.userEmail } : {}),
+      ...(pod.userName ? { userName: pod.userName } : {}),
+      hostId: pod.hostId,
+      region: pod.region,
+      containerName: pod.containerName,
+      proxyUrl: `${publicUrl.replace(/\/+$/, "")}/pods/me`,
+      status: pod.status,
+      lastError: pod.lastError,
+      lastSeenAt: pod.lastSeenAt,
+      createdAt: pod.createdAt,
+      updatedAt: pod.updatedAt,
+    };
+  }
+}

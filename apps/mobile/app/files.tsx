@@ -1,0 +1,266 @@
+import { useCallback, useEffect, useState } from "react";
+import { Linking, Pressable, RefreshControl, ScrollView, Share, Text, View } from "react-native";
+import { SafeAreaView } from "react-native-safe-area-context";
+import type { WorkspaceFileEntry } from "@helm/protocol";
+import {
+  BackHeader, Banner, Button, Chip, Feedback, Field, ModalSheet, Panel, monoFont, useUi,
+} from "../src/components/ui";
+import { errorText, usePods } from "../src/lib/helm";
+import { useThemeColors } from "../src/lib/theme";
+
+function formatBytes(n: number): string {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+export default function CloudFilesScreen() {
+  const s = useUi();
+  const c = useThemeColors();
+  const { connection, pod } = usePods();
+  const online = connection.state === "online";
+
+  const [dir, setDir] = useState("");
+  const [entries, setEntries] = useState<WorkspaceFileEntry[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [refreshing, setRefreshing] = useState(false);
+  const [busy, setBusy] = useState<string>();
+  const [feedback, setFeedback] = useState<{ text: string; error?: boolean }>();
+  const [creating, setCreating] = useState<"file" | "folder" | null>(null);
+  const [nameInput, setNameInput] = useState("");
+  const [bodyInput, setBodyInput] = useState("");
+  const [confirmDelete, setConfirmDelete] = useState<string>();
+
+  const loadDir = useCallback(async (targetDir: string) => {
+    const settings = pod.getSettings();
+    if (!settings) return;
+    setLoading(true);
+    try {
+      const qs = targetDir ? `?path=${encodeURIComponent(targetDir)}` : "";
+      const res = await fetch(`${settings.url}/api/files/list${qs}`, {
+        headers: { authorization: `Bearer ${settings.token}` },
+      });
+      const json = (await res.json()) as { entries?: WorkspaceFileEntry[]; error?: string };
+      if (!res.ok) throw new Error(json.error ?? `HTTP ${res.status}`);
+      setEntries(Array.isArray(json.entries) ? json.entries : []);
+      setFeedback(undefined);
+    } catch (err) {
+      setFeedback({ text: errorText(err), error: true });
+    } finally {
+      setLoading(false);
+    }
+  }, [pod]);
+
+  useEffect(() => {
+    if (online) void loadDir(dir);
+  }, [dir, loadDir, online]);
+
+  async function refresh() {
+    setRefreshing(true);
+    try {
+      await loadDir(dir);
+    } finally {
+      setRefreshing(false);
+    }
+  }
+
+  async function syncNow() {
+    if (busy) return;
+    setBusy("sync");
+    try {
+      const res = await pod.callSystem("hub.files.syncNow", {});
+      await loadDir(dir);
+      setFeedback({ text: `Synced · ↑${res.files.uploaded} ↓${res.files.downloaded} files` });
+    } catch (err) {
+      setFeedback({ text: errorText(err), error: true });
+    } finally {
+      setBusy(undefined);
+    }
+  }
+
+  async function downloadEntry(entry: WorkspaceFileEntry) {
+    const settings = pod.getSettings();
+    if (!settings) return;
+    const url = `${settings.url}/api/files/content?path=${encodeURIComponent(entry.path)}&token=${encodeURIComponent(settings.token)}`;
+    try {
+      await Linking.openURL(url);
+    } catch (err) {
+      setFeedback({ text: errorText(err), error: true });
+    }
+  }
+
+  async function shareEntry(entry: WorkspaceFileEntry) {
+    const settings = pod.getSettings();
+    if (!settings) return;
+    setBusy(`share-${entry.path}`);
+    try {
+      const res = await fetch(`${settings.url}/api/files/content?path=${encodeURIComponent(entry.path)}`, {
+        headers: { authorization: `Bearer ${settings.token}` },
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const mime = res.headers.get("content-type") ?? "";
+      if (mime.startsWith("text/") || mime.includes("json")) {
+        const text = await res.text();
+        await Share.share({ title: entry.name, message: text });
+      } else {
+        await downloadEntry(entry);
+      }
+    } catch (err) {
+      setFeedback({ text: errorText(err), error: true });
+    } finally {
+      setBusy(undefined);
+    }
+  }
+
+  async function submitCreate() {
+    const settings = pod.getSettings();
+    const cleanName = nameInput.trim().replace(/^\/+|\/+$/g, "");
+    if (!settings || !cleanName || !creating) return;
+    const relPath = dir ? `${dir}/${cleanName}` : cleanName;
+    setBusy("create");
+    try {
+      if (creating === "folder") {
+        const res = await fetch(`${settings.url}/api/files/mkdir`, {
+          method: "POST",
+          headers: { authorization: `Bearer ${settings.token}`, "content-type": "application/json" },
+          body: JSON.stringify({ path: relPath }),
+        });
+        if (!res.ok) throw new Error(((await res.json()) as { error?: string }).error ?? `HTTP ${res.status}`);
+        setFeedback({ text: `Created folder ${cleanName}` });
+      } else {
+        const res = await fetch(`${settings.url}/api/files/content?path=${encodeURIComponent(relPath)}`, {
+          method: "PUT",
+          headers: { authorization: `Bearer ${settings.token}`, "content-type": "application/octet-stream" },
+          body: bodyInput,
+        });
+        if (!res.ok) throw new Error(((await res.json()) as { error?: string }).error ?? `HTTP ${res.status}`);
+        setFeedback({ text: `Uploaded ${cleanName} (syncing to ~/Helm/Cloud)` });
+      }
+      setCreating(null);
+      setNameInput("");
+      setBodyInput("");
+      await loadDir(dir);
+    } catch (err) {
+      setFeedback({ text: errorText(err), error: true });
+    } finally {
+      setBusy(undefined);
+    }
+  }
+
+  async function deleteEntry(entry: WorkspaceFileEntry) {
+    const settings = pod.getSettings();
+    if (!settings) return;
+    if (confirmDelete !== entry.path) {
+      setConfirmDelete(entry.path);
+      return;
+    }
+    setConfirmDelete(undefined);
+    setBusy(`del-${entry.path}`);
+    try {
+      const res = await fetch(`${settings.url}/api/files/entry?path=${encodeURIComponent(entry.path)}`, {
+        method: "DELETE",
+        headers: { authorization: `Bearer ${settings.token}` },
+      });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      setFeedback({ text: `Removed ${entry.name}` });
+      await loadDir(dir);
+    } catch (err) {
+      setFeedback({ text: errorText(err), error: true });
+    } finally {
+      setBusy(undefined);
+    }
+  }
+
+  const parts = dir ? dir.split("/") : [];
+
+  return (
+    <SafeAreaView style={s.safe} edges={["top", "left", "right"]}>
+      <BackHeader title="Cloud Files" subtitle={dir ? `~/Helm/Cloud/${dir}` : "~/Helm/Cloud (synced with laptop & Cloud Pod)"} />
+      <ScrollView
+        contentContainerStyle={s.page}
+        refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => void refresh()} tintColor={c.muted} colors={[c.accent]} />}
+      >
+        <Feedback {...feedback} />
+
+        {!online ? (
+          <Banner tone="gold" title="Pod offline" body="Connect your Cloud Pod (Pods & Hub → Connect Cloud Pod) to browse and transfer files." />
+        ) : (
+          <>
+            <Panel>
+              <View style={s.actions}>
+                <Button size="sm" tone="primary" label="+ New note/file" onPress={() => { setNameInput(""); setBodyInput(""); setCreating("file"); }} />
+                <Button size="sm" label="+ Folder" onPress={() => { setNameInput(""); setCreating("folder"); }} />
+                <Button size="sm" label="Sync now" loading={busy === "sync"} onPress={() => void syncNow()} />
+              </View>
+              {dir ? (
+                <View style={[s.row, s.divider, { flexWrap: "wrap", gap: 6 }]}>
+                  <Chip label="Cloud" onPress={() => setDir("")} />
+                  {parts.map((part, idx) => {
+                    const target = parts.slice(0, idx + 1).join("/");
+                    return <Chip key={target} label={part} selected={idx === parts.length - 1} onPress={() => setDir(target)} />;
+                  })}
+                </View>
+              ) : null}
+            </Panel>
+
+            <Panel>
+              <View style={s.spread}>
+                <Text style={s.subheading}>{dir ? parts.at(-1) : "Cloud root"}</Text>
+                <Text style={s.muted}>{loading ? "Loading…" : `${entries.length} item${entries.length === 1 ? "" : "s"}`}</Text>
+              </View>
+              {entries.length === 0 && !loading ? (
+                <Text style={s.muted}>No files in this folder yet. Drop files in ~/Helm/Cloud on your computer or tap + New note/file above.</Text>
+              ) : entries.map((entry) => (
+                <View key={entry.path} style={[s.stack, s.divider]}>
+                  <Pressable onPress={() => entry.kind === "dir" ? setDir(entry.path) : void downloadEntry(entry)}>
+                    <View style={s.spread}>
+                      <View style={{ flex: 1, gap: 2 }}>
+                        <Text style={s.label} numberOfLines={1}>{entry.kind === "dir" ? `📁 ${entry.name}` : `📄 ${entry.name}`}</Text>
+                        <Text style={[s.muted, { fontFamily: monoFont, fontSize: 11 }]}>
+                          {entry.kind === "dir" ? "Folder" : `${formatBytes(entry.sizeBytes)} · ${new Date(entry.mtimeMs).toLocaleDateString()}`}
+                        </Text>
+                      </View>
+                      {entry.kind === "dir" ? <Text style={{ color: c.muted, fontSize: 20 }}>›</Text> : null}
+                    </View>
+                  </Pressable>
+                  {entry.kind === "file" ? (
+                    <View style={s.actions}>
+                      <Button size="sm" tone="primary" label="Download" onPress={() => void downloadEntry(entry)} />
+                      <Button size="sm" label="Share" loading={busy === `share-${entry.path}`} onPress={() => void shareEntry(entry)} />
+                      <Button
+                        size="sm"
+                        tone={confirmDelete === entry.path ? "danger" : "ghost"}
+                        label={confirmDelete === entry.path ? "Confirm delete" : "Delete"}
+                        loading={busy === `del-${entry.path}`}
+                        onPress={() => void deleteEntry(entry)}
+                      />
+                    </View>
+                  ) : null}
+                </View>
+              ))}
+            </Panel>
+          </>
+        )}
+      </ScrollView>
+
+      <ModalSheet
+        visible={creating !== null}
+        onClose={() => setCreating(null)}
+        title={creating === "folder" ? "New folder" : "Upload text / note file"}
+        footer={(
+          <View style={[s.actions, { justifyContent: "flex-end" }]}>
+            <Button label="Cancel" onPress={() => setCreating(null)} />
+            <Button tone="primary" label={creating === "folder" ? "Create folder" : "Upload"} loading={busy === "create"}
+              disabled={!nameInput.trim()} onPress={() => void submitCreate()} />
+          </View>
+        )}
+      >
+        <Field label={creating === "folder" ? "Folder name" : "File name"} placeholder={creating === "folder" ? "reports" : "note.md"}
+          value={nameInput} onChangeText={setNameInput} autoCapitalize="none" autoCorrect={false} />
+        {creating === "file" ? (
+          <Field label="Content" placeholder="Write or paste content…" value={bodyInput} onChangeText={setBodyInput} multiline />
+        ) : null}
+      </ModalSheet>
+    </SafeAreaView>
+  );
+}

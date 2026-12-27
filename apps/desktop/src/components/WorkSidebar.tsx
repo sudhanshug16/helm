@@ -1,13 +1,13 @@
 import { useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from "react";
 import {
-  Clock, Columns2, Globe, MessageSquare, MessageSquarePlus, PanelLeft, PanelLeftClose, Pin, Plus, Sparkles, SquareKanban, X,
+  Clock, Columns2, FolderOpen, Globe, MessageSquare, MessageSquarePlus, PanelLeft, PanelLeftClose, Pin, Plus, Sparkles, SquareKanban, X,
 } from "lucide-react";
 import { isTerminalRunStatus, type PodBrowserTab, type Thread, type ThreadId } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { isWaiting, threadWaiting } from "../lib/attention";
 import { focusAddressBar, urlHost } from "../lib/browser";
 import { bulkActionApplies, chatLabel, earliestOwnerMessage } from "../lib/chat-list";
-import { desktopPlatform } from "../lib/desktop-bridge";
+import { desktopPlatform, getDesktopBridge } from "../lib/desktop-bridge";
 import { useIsDeveloperMode } from "../lib/dev-mode";
 import { resolvePlaceSlots } from "../lib/places";
 import {
@@ -957,27 +957,54 @@ export function WorkSidebarContent({
 
     {syncSlot}
 
-    {/* Anchored unified History footer (closed/auto-tidied tabs + chats) */}
-    <button
-      type="button"
-      data-no-drag
-      data-chat-history-trigger
-      onClick={() => {
-        onSelectItem?.();
-        state.toggleChatHistory();
-      }}
-      className="no-drag flex h-[44px] w-full shrink-0 items-center justify-between border-t border-line px-3 text-left transition-colors hover:bg-hover"
-    >
-      <span className="flex items-center gap-2 text-xs font-medium text-fg-2">
-        <Clock size={13} className="text-fg-3" />
-        <span>History</span>
-      </span>
-      {totalHistoryChats + state.browserClosedTabs.length > 0 && (
-        <span className="tnum font-mono text-[11px] text-fg-3">
-          {totalHistoryChats + state.browserClosedTabs.length}
+    {/* Anchored unified History + Cloud folder footer */}
+    <div className="no-drag flex h-[44px] w-full shrink-0 items-center border-t border-line">
+      <button
+        type="button"
+        data-no-drag
+        data-chat-history-trigger
+        onClick={() => {
+          onSelectItem?.();
+          state.toggleChatHistory();
+        }}
+        className="no-drag flex h-full min-w-0 flex-1 items-center justify-between px-3 text-left transition-colors hover:bg-hover"
+      >
+        <span className="flex items-center gap-2 text-xs font-medium text-fg-2">
+          <Clock size={13} className="text-fg-3" />
+          <span>History</span>
         </span>
+        {totalHistoryChats + state.browserClosedTabs.length > 0 && (
+          <span className="tnum font-mono text-[11px] text-fg-3">
+            {totalHistoryChats + state.browserClosedTabs.length}
+          </span>
+        )}
+      </button>
+      {getDesktopBridge()?.cloudFolder && (
+        <button
+          type="button"
+          data-no-drag
+          data-open-cloud-folder
+          title="Open synced Cloud folder in Finder / Explorer"
+          aria-label="Open synced Cloud folder"
+          onClick={() => {
+            onSelectItem?.();
+            void (async () => {
+              try {
+                const status = await useHelmStore.getState().callSystem("hub.files.status", {}).catch(() => null);
+                const res = await getDesktopBridge()?.cloudFolder?.open(status?.folderPath ? { path: status.folderPath } : undefined);
+                if (res && !res.ok) useHelmStore.getState().notify(res.error ?? "Could not open Cloud folder");
+              } catch (e) {
+                useHelmStore.getState().notify(errorText(e));
+              }
+            })();
+          }}
+          className="no-drag flex h-full shrink-0 items-center gap-1.5 border-l border-line px-2.5 text-xs font-medium text-fg-2 transition-colors hover:bg-hover hover:text-fg"
+        >
+          <FolderOpen size={13} className="text-fg-3" />
+          <span>Cloud</span>
+        </button>
       )}
-    </button>
+    </div>
 
     {tabMenu.menu}
     {chatMenu.menu}

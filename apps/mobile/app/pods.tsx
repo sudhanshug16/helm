@@ -54,6 +54,9 @@ export default function PodsScreen() {
   const [adding, setAdding] = useState(false);
   const [form, setForm] = useState({ url: "", token: "", name: "" });
   const [formError, setFormError] = useState<string>();
+  const [connectingCloud, setConnectingCloud] = useState(false);
+  const [cloudForm, setCloudForm] = useState({ hubUrl: "https://helm.noscrubs.dev", apiKey: "" });
+  const [cloudError, setCloudError] = useState<string>();
   const [confirmRemove, setConfirmRemove] = useState<string>();
 
   const [mesh, setMesh] = useState<MeshStatus>();
@@ -121,6 +124,34 @@ export default function PodsScreen() {
     }
   }
 
+  async function connectCloudPod() {
+    setCloudError(undefined);
+    setBusy("cloud-add");
+    try {
+      const base = cloudForm.hubUrl.trim().replace(/\/+$/, "");
+      const apiKey = cloudForm.apiKey.trim();
+      if (!base || !apiKey) throw new Error("Enter your Helm Hub URL and API key");
+      const tz = (() => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone; } catch { return undefined; } })();
+      const res = await fetch(`${base}/api/cloud/pod/ensure`, {
+        method: "POST",
+        headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
+        body: JSON.stringify(tz ? { timezone: tz } : {}),
+      });
+      const json = (await res.json()) as { pod?: { proxyUrl?: string; region?: string }; error?: string };
+      if (!res.ok || !json.pod?.proxyUrl) throw new Error(json.error ?? `Hub returned HTTP ${res.status}`);
+      const label = json.pod.region ? `Cloud Pod (${json.pod.region})` : "Cloud Pod";
+      await changePod(() => pod.addPod(json.pod!.proxyUrl!, apiKey, label, true));
+      setConnectingCloud(false);
+      setCloudForm((now) => ({ ...now, apiKey: "" }));
+      setFeedback({ text: `Connected to ${label}` });
+      void pod.probePods().catch(() => undefined);
+    } catch (error) {
+      setCloudError(errorText(error));
+    } finally {
+      setBusy(undefined);
+    }
+  }
+
   const podRow = (saved: SavedPod) => {
     const active = saved.url === activeUrl;
     const status: { tone: Tone; label: string } = active
@@ -174,7 +205,8 @@ export default function PodsScreen() {
             </View>
             {pods.length === 0 ? <Text style={s.muted}>No pods saved on this device yet. Add one with its Tailscale or LAN URL and access token.</Text> : pods.map(podRow)}
             <View style={[s.actions, s.divider]}>
-              <Button tone="primary" label="+ Add Pod" onPress={() => { setFormError(undefined); setAdding(true); }} />
+              <Button tone="primary" label="Connect Cloud Pod" onPress={() => { setCloudError(undefined); setConnectingCloud(true); }} />
+              <Button label="+ Add Pod" onPress={() => { setFormError(undefined); setAdding(true); }} />
               <Button label="Probe all" disabled={pods.length === 0} loading={busy === "probe"}
                 onPress={() => void act("probe", () => pod.probePods(), "Probed every saved pod")} />
               <Button label="Sync peers" disabled={!online} loading={busy === "peers"}
@@ -325,6 +357,19 @@ export default function PodsScreen() {
           secureTextEntry autoCapitalize="none" autoCorrect={false} />
         <Field label="Name (optional)" placeholder="e.g. Home Mac" value={form.name} onChangeText={(name) => setForm((now) => ({ ...now, name }))} maxLength={80} />
         <Feedback text={formError} error />
+      </ModalSheet>
+
+      <ModalSheet visible={connectingCloud} onClose={() => setConnectingCloud(false)} title="Connect via Helm Hub (Cloud Pod)"
+        footer={<View style={[s.actions, { justifyContent: "flex-end" }]}>
+          <Button label="Cancel" onPress={() => setConnectingCloud(false)} />
+          <Button tone="primary" label="Connect" loading={busy === "cloud-add"} disabled={!cloudForm.hubUrl.trim() || !cloudForm.apiKey.trim()} onPress={() => void connectCloudPod()} />
+        </View>}>
+        <Text style={s.muted}>Auto-provisions your nearest AWS Cloud Pod and connects directly over HTTPS — no Tailscale required.</Text>
+        <Field label="Helm Hub URL" placeholder="https://helm.noscrubs.dev" value={cloudForm.hubUrl}
+          onChangeText={(hubUrl) => setCloudForm((now) => ({ ...now, hubUrl }))} autoCapitalize="none" autoCorrect={false} keyboardType="url" />
+        <Field label="Hub API key" placeholder="hk_…" value={cloudForm.apiKey}
+          onChangeText={(apiKey) => setCloudForm((now) => ({ ...now, apiKey }))} secureTextEntry autoCapitalize="none" autoCorrect={false} />
+        <Feedback text={cloudError} error />
       </ModalSheet>
     </SafeAreaView>
   );

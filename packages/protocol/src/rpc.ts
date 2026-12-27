@@ -12,6 +12,9 @@ import {
 import { ClipId, ClipPublishToHubInput, ClipRecord, ClipTranscribeInput, ClipUpdateInput } from "./clips";
 import { ChatDebugInspectResultSchema, ChatDebugPublishResultSchema } from "./debug-chat";
 import {
+  HubCloudFolderStatusSchema,
+  HubCloudPodSchema,
+  HubCloudRegionInfoSchema,
   HubConfigPatchSchema,
   HubIdentitySchema,
   HubMasterTemplateSchema,
@@ -824,6 +827,54 @@ export const DaemonSystemMethods = {
     z.object({ id: HubWebhookSourceId }),
     z.object({ deleted: z.boolean() }),
     "Delete a Helm Hub webhook ingress source.",
+  ),
+  "hub.cloud.status": method(
+    Empty,
+    z.object({
+      pod: HubCloudPodSchema.nullable(),
+      regions: z.array(HubCloudRegionInfoSchema),
+      preferredRegion: z.string().nullable(),
+      error: z.string().optional(),
+    }),
+    "Read this user's AWS Cloud Pod status and available regions from Helm Hub.",
+  ),
+  "hub.cloud.ensure": method(
+    z.object({
+      region: z.string().trim().min(1).optional(),
+      timezone: z.string().trim().min(1).optional(),
+    }).default({}),
+    z.object({
+      pod: HubCloudPodSchema,
+      provisioned: z.boolean(),
+    }),
+    "Ensure this user has a running Cloud Pod on the nearest AWS region (auto-provisions on first call).",
+  ),
+  "hub.cloud.restart": method(
+    Empty,
+    z.object({ pod: HubCloudPodSchema }),
+    "Restart this user's Cloud Pod container via Helm Hub.",
+  ),
+  "hub.files.status": method(
+    Empty,
+    HubCloudFolderStatusSchema,
+    "Read the local ~/Helm/Cloud folder and Hub data sync relay status.",
+  ),
+  "hub.files.syncNow": method(
+    Empty,
+    z.object({
+      ok: z.literal(true),
+      opLog: z.object({ pulled: z.number().int().nonnegative(), pushed: z.number().int().nonnegative() }),
+      secrets: z.object({ merged: z.boolean(), applied: z.number().int().nonnegative(), deleted: z.number().int().nonnegative() }),
+      attachments: z.object({ uploaded: z.number().int().nonnegative(), downloaded: z.number().int().nonnegative() }),
+      files: z.object({
+        uploaded: z.number().int().nonnegative(),
+        downloaded: z.number().int().nonnegative(),
+        deleted: z.number().int().nonnegative(),
+        conflicts: z.number().int().nonnegative(),
+      }),
+      status: HubCloudFolderStatusSchema,
+    }),
+    "Run an immediate full Hub sync (OpLog, encrypted secrets, chat attachments, and ~/Helm/Cloud workspace files).",
   ),
   "issues.list": method(
     z.object({

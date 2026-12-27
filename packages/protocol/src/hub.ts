@@ -31,10 +31,18 @@ export const HubConfigSchema = z.object({
   maxEventsPerMinute: z.number().int().positive().default(30),
   /** Stable device id the hub uses for event claims; generated on first connect. */
   deviceId: z.string().trim().min(1).optional(),
+  /** Sync OpLog, encrypted secrets, and chat attachments via Helm Hub (defaults to true when omitted). */
+  syncData: z.boolean().optional(),
+  /** Auto-sync the local Cloud folder (`~/Helm/Cloud`) with Helm Hub / Cloud Pod (defaults to true when omitted). */
+  cloudFolderEnabled: z.boolean().optional(),
+  /** Optional override for the local synced Cloud folder path (defaults to `~/Helm/Cloud`). */
+  cloudFolderPath: z.string().trim().optional(),
+  /** Preferred AWS region for this user's Cloud Pod (blank = auto-pick nearest). */
+  preferredRegion: z.string().trim().optional(),
 });
 export type HubConfig = z.infer<typeof HubConfigSchema>;
 
-/** Partial update for `hub.configure`; `null` clears `deviceId`. */
+/** Partial update for `hub.configure`; `null` clears `deviceId` / `cloudFolderPath` / `preferredRegion`. */
 export const HubConfigPatchSchema = z.object({
   url: z.string().trim().optional(),
   apiKeyRef: z.string().trim().min(1).optional(),
@@ -46,17 +54,23 @@ export const HubConfigPatchSchema = z.object({
   maxEventsPerBatch: z.number().int().positive().optional(),
   maxEventsPerMinute: z.number().int().positive().optional(),
   deviceId: z.string().trim().min(1).nullish(),
+  syncData: z.boolean().optional(),
+  cloudFolderEnabled: z.boolean().optional(),
+  cloudFolderPath: z.string().trim().nullish(),
+  preferredRegion: z.string().trim().nullish(),
 });
 export type HubConfigPatch = z.infer<typeof HubConfigPatchSchema>;
 
-/** Apply a `HubConfigPatch` to the current config (`deviceId: null` clears it). */
+/** Apply a `HubConfigPatch` to the current config (`null` clears nullable fields). */
 export function mergeHubConfig(current: HubConfig, patch: HubConfigPatch): HubConfig {
-  const { deviceId, ...rest } = patch;
+  const { deviceId, cloudFolderPath, preferredRegion, ...rest } = patch;
   const defined = Object.fromEntries(Object.entries(rest).filter(([, v]) => v !== undefined));
   return HubConfigSchema.parse({
     ...current,
     ...defined,
     deviceId: deviceId === null ? undefined : (deviceId ?? current.deviceId),
+    cloudFolderPath: cloudFolderPath === null ? undefined : (cloudFolderPath ?? current.cloudFolderPath),
+    preferredRegion: preferredRegion === null ? undefined : (preferredRegion ?? current.preferredRegion),
   });
 }
 
@@ -82,6 +96,9 @@ export const HubIdentitySchema = z.object({
   limitWeeklyUsd: z.number().nonnegative().nullable().optional(),
   limitMonthlyUsd: z.number().nonnegative().nullable().optional(),
   budget: z.lazy(() => HubUserBudgetStatusSchema).optional(),
+  preferredRegion: z.string().nullable().optional(),
+  cloudPod: z.lazy(() => HubCloudPodSchema).nullable().optional(),
+  availableRegions: z.array(z.lazy(() => HubCloudRegionInfoSchema)).optional(),
   hubVersion: z.string().optional(),
 });
 export type HubIdentity = z.infer<typeof HubIdentitySchema>;
@@ -1021,3 +1038,105 @@ export const HubWebhookSourceUpdateInputSchema = z
   );
 export type HubWebhookSourceUpdateInput = z.input<typeof HubWebhookSourceUpdateInputSchema>;
 export const HubWebhookSourceUpdateInput = HubWebhookSourceUpdateInputSchema;
+
+/* -------------------------------------------------------------------------- */
+/* Hub Sync Relay (OpLog + Encrypted Secrets + Unified Files / Attachments)   */
+/* -------------------------------------------------------------------------- */
+
+export const HubSyncFileNamespaceSchema = z.enum(["workspace", "attachments"]);
+export type HubSyncFileNamespace = z.infer<typeof HubSyncFileNamespaceSchema>;
+
+/** One entry in the Hub file-sync manifest (canonical POSIX relative path). */
+export const HubSyncFileEntrySchema = z.object({
+  namespace: HubSyncFileNamespaceSchema,
+  path: z.string().min(1).max(1024),
+  sha256: z.string().regex(/^[0-9a-f]{64}$/).nullable(),
+  sizeBytes: z.number().int().nonnegative(),
+  mtimeMs: z.number().nonnegative(),
+  version: z.number().int().positive(),
+  deleted: z.boolean(),
+  updatedByPodId: z.string().nullable().optional(),
+  updatedAt: z.string(),
+});
+export type HubSyncFileEntry = z.infer<typeof HubSyncFileEntrySchema>;
+
+export const HubSyncManifestSchema = z.object({
+  namespace: HubSyncFileNamespaceSchema,
+  files: z.array(HubSyncFileEntrySchema),
+  serverTime: z.string(),
+});
+export type HubSyncManifest = z.infer<typeof HubSyncManifestSchema>;
+
+/** Entry returned by a pod's `/api/files/list` endpoint (used by Mobile & agents). */
+export const WorkspaceFileEntrySchema = z.object({
+  name: z.string().min(1),
+  /** POSIX relative path from the workspace root. */
+  path: z.string().min(1),
+  kind: z.enum(["file", "dir"]),
+  sizeBytes: z.number().int().nonnegative(),
+  mtimeMs: z.number().nonnegative(),
+  mimeType: z.string().optional(),
+});
+export type WorkspaceFileEntry = z.infer<typeof WorkspaceFileEntrySchema>;
+
+export const HubCloudFolderStatusSchema = z.object({
+  enabled: z.boolean(),
+  configured: z.boolean(),
+  folderPath: z.string(),
+  syncing: z.boolean(),
+  fileCount: z.number().int().nonnegative(),
+  attachmentCount: z.number().int().nonnegative(),
+  lastSyncedAt: z.string().nullable(),
+  lastOpSyncAt: z.string().nullable(),
+  lastSecretsSyncAt: z.string().nullable(),
+  lastError: z.string().nullable(),
+});
+export type HubCloudFolderStatus = z.infer<typeof HubCloudFolderStatusSchema>;
+
+/* -------------------------------------------------------------------------- */
+/* Multi-Region AWS Cloud Pods & Hosts                                        */
+/* -------------------------------------------------------------------------- */
+
+export const HubCloudPodStatusSchema = z.enum(["provisioning", "running", "stopped", "error"]);
+export type HubCloudPodStatus = z.infer<typeof HubCloudPodStatusSchema>;
+
+export const HubCloudHostSchema = z.object({
+  id: z.string().min(1),
+  region: z.string().min(1).max(64),
+  label: z.string().min(1).max(120),
+  endpointUrl: z.string().url(),
+  maxPods: z.number().int().positive(),
+  activePods: z.number().int().nonnegative().default(0),
+  enabled: z.boolean(),
+  lastHealthAt: z.string().nullable().optional(),
+  lastHealthError: z.string().nullable().optional(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type HubCloudHost = z.infer<typeof HubCloudHostSchema>;
+
+export const HubCloudRegionInfoSchema = z.object({
+  region: z.string().min(1),
+  label: z.string().min(1),
+  availableSlots: z.number().int().nonnegative(),
+  hostCount: z.number().int().nonnegative(),
+});
+export type HubCloudRegionInfo = z.infer<typeof HubCloudRegionInfoSchema>;
+
+export const HubCloudPodSchema = z.object({
+  id: z.string().min(1),
+  userId: z.string().min(1),
+  userEmail: z.string().optional(),
+  userName: z.string().optional(),
+  hostId: z.string().min(1),
+  region: z.string().min(1),
+  containerName: z.string().min(1),
+  /** Public Hub reverse-proxy base URL (`https://hub/pods/me`) for this user's pod. */
+  proxyUrl: z.string().min(1),
+  status: HubCloudPodStatusSchema,
+  lastError: z.string().nullable().optional(),
+  lastSeenAt: z.string().nullable().optional(),
+  createdAt: z.string(),
+  updatedAt: z.string(),
+});
+export type HubCloudPod = z.infer<typeof HubCloudPodSchema>;

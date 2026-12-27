@@ -1,6 +1,6 @@
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
-import type { Server } from "bun";
+import type { Server, ServerWebSocket } from "bun";
 import { Hono } from "hono";
 import { HubAuth, resolveAdminKey, resolveOrgHookToken, type HubEnv } from "./auth";
 import { HUB_VERSION, PROXY_PROVIDERS, type FetchLike, type HubContext, type ProxyProvider } from "./context";
@@ -8,14 +8,30 @@ import { renderDashboardHtml } from "./dashboard";
 import { HubStore } from "./db";
 import { adminRoutes } from "./routes/admin";
 import { clipRoutes, DEFAULT_MAX_CLIP_BYTES } from "./routes/clips";
+import {
+  CLOUD_AGENT_TOKEN_HEADER,
+  cloudRoutes,
+  ensureUserCloudPod,
+  extractProxyHubKey,
+  resolveProxyTarget,
+} from "./routes/cloud";
 import { debugRoutes } from "./routes/debug";
 import { eventRoutes } from "./routes/events";
 import { ensureBareRepo, gitRoutes, orgRepoPath } from "./routes/git";
 import { providerRoutes } from "./routes/providers";
 import { proxyRoutes, UPSTREAM_KEY_ENV } from "./routes/proxy";
+import { DEFAULT_MAX_SYNC_FILE_BYTES, syncRoutes } from "./routes/sync";
 import { telemetryRoutes } from "./routes/telemetry";
 import { templateRoutes } from "./routes/template";
 import { webhookRoutes } from "./routes/webhooks";
+
+interface ProxyWsData {
+  upstreamUrl: string;
+  agentToken: string;
+  ownerToken: string;
+  upstream?: WebSocket;
+  pending: (string | Uint8Array)[];
+}
 
 export interface HubServerOptions {
   /** Directory for the database, bootstrap secrets, and git repos. */
@@ -42,6 +58,8 @@ export interface HubServerOptions {
   maxWebhookBytes?: number;
   /** Max clip video upload in bytes (default 1 GiB, or `HELM_HUB_MAX_CLIP_BYTES`). */
   maxClipBytes?: number;
+  /** Max synced file upload in bytes (default 50 MiB, or `HELM_HUB_MAX_SYNC_FILE_BYTES`). */
+  maxSyncFileBytes?: number;
   log?: (message: string) => void;
   /** Report an unhandled route error (HTTP 500) to crash reporting (`observability.ts`). */
   reportError?: (error: unknown, context: { method: string; path: string }) => void;
@@ -58,7 +76,7 @@ export interface HubServer {
   adminKeyPath: string | null;
   orgHookToken: string;
   /** Start listening; `port: 0` picks a free port. Fills `publicUrl` from the bound address if it wasn't set. */
-  listen(port?: number, hostname?: string): Server<undefined>;
+  listen(port?: number, hostname?: string): Server<ProxyWsData>;
   close(): Promise<void>;
 }
 
@@ -95,6 +113,7 @@ export function createHubServer(opts: HubServerOptions): HubServer {
     orgRepoWritable: opts.orgRepoWritable ?? true,
     maxWebhookBytes: opts.maxWebhookBytes ?? 1024 * 1024,
     maxClipBytes: opts.maxClipBytes ?? (Number(env.HELM_HUB_MAX_CLIP_BYTES) > 0 ? Number(env.HELM_HUB_MAX_CLIP_BYTES) : DEFAULT_MAX_CLIP_BYTES),
+    maxSyncFileBytes: opts.maxSyncFileBytes ?? (Number(env.HELM_HUB_MAX_SYNC_FILE_BYTES) > 0 ? Number(env.HELM_HUB_MAX_SYNC_FILE_BYTES) : DEFAULT_MAX_SYNC_FILE_BYTES),
     log,
   };
 
@@ -131,13 +150,15 @@ export function createHubServer(opts: HubServerOptions): HubServer {
   app.route("/", webhookRoutes(ctx));
   app.route("/", providerRoutes(ctx));
   app.route("/", proxyRoutes(ctx));
+  app.route("/", syncRoutes(ctx));
+  app.route("/", cloudRoutes(ctx));
   app.route("/", telemetryRoutes(ctx));
   app.route("/", templateRoutes(ctx));
   app.route("/", gitRoutes(ctx));
   app.route("/", clipRoutes(ctx));
   app.route("/", debugRoutes(ctx));
 
-  let server: Server<undefined> | null = null;
+  let server: Server<ProxyWsData> | null = null;
 
   return {
     app,
@@ -150,7 +171,116 @@ export function createHubServer(opts: HubServerOptions): HubServer {
     orgHookToken: orgHook.value,
     listen(port = 4343, hostname = "127.0.0.1") {
       // Clip uploads are large multipart bodies; allow them (plus thumbnail/meta headroom) past Bun's 128 MiB default.
-      server = Bun.serve({ port, hostname, fetch: (req) => app.fetch(req), idleTimeout: 255, maxRequestBodySize: ctx.maxClipBytes + 16 * 1024 * 1024 });
+      server = Bun.serve<ProxyWsData>({
+        port,
+        hostname,
+        idleTimeout: 255,
+        maxRequestBodySize: ctx.maxClipBytes + 16 * 1024 * 1024,
+        async fetch(req, srv) {
+          if (req.headers.get("upgrade")?.toLowerCase() === "websocket") {
+            const reqUrl = new URL(req.url);
+            if (reqUrl.pathname === "/pods/me/ws" || reqUrl.pathname.startsWith("/pods/me/ws/")) {
+              const rawKey = extractProxyHubKey(req);
+              const principal = rawKey ? ctx.auth.resolve(rawKey) : null;
+              if (!principal || principal.kind !== "user") {
+                return new Response(JSON.stringify({ error: "unauthorized" }), { status: 401, headers: { "content-type": "application/json" } });
+              }
+              let target = resolveProxyTarget(ctx, principal.user.id);
+              if (!target) {
+                try {
+                  const ensured = await ensureUserCloudPod(ctx, principal.user, {
+                    timezone: req.headers.get("x-helm-timezone") ?? undefined,
+                    countryCode: req.headers.get("cf-ipcountry") ?? undefined,
+                  });
+                  target = { pod: ensured.pod, host: ensured.host };
+                } catch (err) {
+                  return new Response(JSON.stringify({ error: err instanceof Error ? err.message : "cloud pod unavailable" }), {
+                    status: 503,
+                    headers: { "content-type": "application/json" },
+                  });
+                }
+              }
+              const suffix = reqUrl.pathname.replace(/^\/pods\/me/, "") || "/ws";
+              const fwdSearch = new URLSearchParams(reqUrl.search);
+              fwdSearch.delete("token");
+              const qs = fwdSearch.toString();
+              const baseWs = target.host.endpointUrl.replace(/\/+$/, "").replace(/^http/, "ws");
+              const upstreamUrl = `${baseWs}/agent/proxy/${encodeURIComponent(principal.user.id)}${suffix}${qs ? `?${qs}` : ""}`;
+              const ok = srv.upgrade(req, {
+                data: {
+                  upstreamUrl,
+                  agentToken: target.host.agentToken,
+                  ownerToken: target.pod.ownerToken,
+                  pending: [],
+                },
+              });
+              if (ok) return undefined;
+              return new Response("websocket upgrade failed", { status: 400 });
+            }
+          }
+          return app.fetch(req);
+        },
+        websocket: {
+          open(ws: ServerWebSocket<ProxyWsData>) {
+            const data = ws.data;
+            const NativeWs = WebSocket as unknown as new (url: string, options?: { headers?: Record<string, string> }) => WebSocket;
+            const upstream = new NativeWs(data.upstreamUrl, {
+              headers: {
+                [CLOUD_AGENT_TOKEN_HEADER]: data.agentToken,
+                authorization: `Bearer ${data.ownerToken}`,
+              },
+            });
+            data.upstream = upstream;
+            upstream.binaryType = "arraybuffer";
+            upstream.addEventListener("open", () => {
+              while (data.pending.length > 0 && upstream.readyState === WebSocket.OPEN) {
+                const msg = data.pending.shift()!;
+                upstream.send(msg);
+              }
+            });
+            upstream.addEventListener("message", (ev) => {
+              try {
+                if (typeof ev.data === "string") ws.send(ev.data);
+                else if (ev.data instanceof ArrayBuffer) ws.send(new Uint8Array(ev.data));
+              } catch {
+                /* client already closed */
+              }
+            });
+            upstream.addEventListener("close", (ev) => {
+              try {
+                ws.close(ev.code || 1000, ev.reason || "");
+              } catch {
+                /* ignore */
+              }
+            });
+            upstream.addEventListener("error", () => {
+              try {
+                ws.close(1011, "cloud pod upstream error");
+              } catch {
+                /* ignore */
+              }
+            });
+          },
+          message(ws: ServerWebSocket<ProxyWsData>, message: string | Buffer) {
+            const data = ws.data;
+            const payload = typeof message === "string" ? message : new Uint8Array(message);
+            if (data.upstream && data.upstream.readyState === WebSocket.OPEN) {
+              data.upstream.send(payload);
+            } else if (data.pending.length < 256) {
+              data.pending.push(payload);
+            }
+          },
+          close(ws: ServerWebSocket<ProxyWsData>) {
+            try {
+              ws.data.upstream?.close();
+            } catch {
+              /* ignore */
+            }
+            ws.data.upstream = undefined;
+            ws.data.pending.length = 0;
+          },
+        },
+      });
       if (!publicUrlFixed) {
         const host = hostname === "0.0.0.0" || hostname === "::" ? "127.0.0.1" : hostname.includes(":") ? `[${hostname}]` : hostname;
         ctx.publicUrl = `http://${host}:${server.port}`;

@@ -3,6 +3,14 @@ import { registerAutomationAndHubTools } from "./agents/automation-tools";
 import { mcpServerInventory } from "./agents/mcp-access";
 import { HubClient, redactSecrets } from "./hub/client";
 import { HubEventRouter } from "./hub/event-router";
+import { HubSyncRelay } from "./hub/sync-relay";
+import {
+  DEFAULT_MAX_SYNC_FILE_BYTES,
+  listWorkspaceDirectory,
+  normalizeRelativePosixPath,
+  resolveSafeLocalPath,
+  writeFileAtomicSafe,
+} from "./files/cloud-folder-sync";
 import { applyHubMasterTemplate, evaluateTemplateChecklist, exportHubMasterTemplate, fetchHubTemplate, publishHubTemplate, readAppliedState, type HubTemplateDeps } from "./hub/template";
 import { AutomationCronRunner } from "./automations/cron";
 import { AutomationRunner } from "./automations/runner";
@@ -44,7 +52,7 @@ import {
 } from "@helm/protocol";
 import type { Server, ServerWebSocket } from "bun";
 import { Hono, type Context } from "hono";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { discoverAcpAgents } from "./acp/discover";
@@ -270,6 +278,8 @@ export class HelmDaemon {
   readonly studio: StudioService;
   /** Helm Hub client (identity, event queue, telemetry, proxies). Not to be confused with `hub` (the event stream). */
   readonly hubClient: HubClient;
+  /** Hub data sync relay (OpLog, AES-256-GCM encrypted secrets, chat attachments, and ~/Helm/Cloud). */
+  readonly hubSync: HubSyncRelay;
   /** Routes durable events pulled from Helm Hub (GitHub, Slack, generic webhook sources) into chats & EventBus. */
   readonly hubEventRouter: HubEventRouter;
   readonly rpcHandlers: RpcHandlers<RpcContext>;
@@ -414,6 +424,7 @@ export class HelmDaemon {
       enabled: this.config.enablePlaywright,
       logger: this.logger,
       loader: opts.playwrightLoader,
+      idleTimeoutMs: env.HELM_PLAYWRIGHT_IDLE_MS !== undefined ? Number(env.HELM_PLAYWRIGHT_IDLE_MS) : undefined,
     });
     this.webApps = new WebAppsStore(this.core);
     this.cdpBrowser = opts.cdpBrowser ?? new CdpBrowserPod({
@@ -596,6 +607,19 @@ export class HelmDaemon {
     });
     registerClipsTools(this.tools, this.clips);
     this.attachments = new AttachmentStore(persistent ? join(this.config.dataDir, "attachments") : join(tmpdir(), `helm-attachments-${crypto.randomUUID()}`));
+    // Zero-config Cloud Pod bootstrap (when HELM_HUB_URL + HELM_HUB_API_KEY are passed by the regional agent).
+    this.hubClient.bootstrapFromEnv(env, this.secrets);
+    this.hubSync = new HubSyncRelay({
+      core: this.core,
+      secrets: this.secrets,
+      hubClient: this.hubClient,
+      dataDir: this.config.dataDir,
+      attachmentsDir: this.attachments.dir,
+      env,
+      fetch: opts.fetch,
+      logger: this.logger,
+      onOpsApplied: () => this.reconcileMesh(),
+    });
     registerDebugTools(this.tools, this);
     registerCoreTools(this.tools, {
       core: this.core,
@@ -1225,6 +1249,7 @@ export class HelmDaemon {
       this.pruneAutomationRuns();
       this.retentionTimer = setInterval(() => this.pruneAutomationRuns(), 24 * 60 * 60_000);
       this.hubClient.start();
+      this.hubSync.start();
       this.githubPrWatcher.start();
       void this.slack.startSocketMode().catch((e) => this.logger.warn("slack startup failed", { error: errorMessage(e) }));
     }
@@ -1277,6 +1302,7 @@ export class HelmDaemon {
     this.cron.stop();
     this.automationCron.stop();
     this.hubClient.stop();
+    this.hubSync.stop();
     this.githubPrWatcher.stop();
     this.slack.stop();
     this.github.stop();
@@ -1540,6 +1566,7 @@ export class HelmDaemon {
     // Before every route, so none can read a body without a limit.
     app.use("*", limitBody((path) =>
       path === CLIP_UPLOAD_PATH ? Infinity // `receiveUpload` enforces its own
+      : path === "/api/files/content" ? DEFAULT_MAX_SYNC_FILE_BYTES
       : path.startsWith("/api/webhooks/") ? MAX_WEBHOOK_BODY_BYTES
       : DEFAULT_MAX_BODY_BYTES));
 
@@ -1626,11 +1653,95 @@ export class HelmDaemon {
     });
 
     // `<img>` tags cannot send headers, so remote pods accept `?token=` here.
-    app.get("/api/attachments/:id", (c) => {
+    app.get("/api/attachments/:id", async (c) => {
       if (!authenticateOwner(c.req.raw, c.env?.ip, cfg, { allowQueryToken: true })) return unauthorized(c);
-      const file = this.attachments.get(c.req.param("id"));
+      const id = c.req.param("id");
+      let file = this.attachments.get(id);
+      if (!file) {
+        await this.hubSync.pullAttachmentOnDemand(id);
+        file = this.attachments.get(id);
+      }
       if (!file) return c.json({ error: "attachment not found" }, 404);
       return new Response(Bun.file(file.path), { headers: attachmentHeaders(file) });
+    });
+
+    /* --------------------------- Workspace Files ---------------------------- */
+    // Used by Helm Mobile & agents to browse, upload, and download synced Cloud folder files.
+    app.get("/api/files/list", (c) => {
+      if (!owner(c)) return unauthorized(c);
+      const dir = c.req.query("path") ?? "";
+      const root = this.hubSync.getCloudFolderPath();
+      try {
+        const entries = listWorkspaceDirectory(root, dir);
+        return c.json({ dir: dir.replace(/^\/+|\/+$/g, ""), folderPath: root, entries });
+      } catch (e) {
+        return c.json({ error: errorMessage(e) }, 400);
+      }
+    });
+
+    app.get("/api/files/content", (c) => {
+      if (!authenticateOwner(c.req.raw, c.env?.ip, cfg, { allowQueryToken: true })) return unauthorized(c);
+      const rawPath = c.req.query("path");
+      const clean = rawPath ? normalizeRelativePosixPath(rawPath) : null;
+      if (!clean) return c.json({ error: "invalid file path" }, 400);
+      const abs = resolveSafeLocalPath(this.hubSync.getCloudFolderPath(), clean);
+      if (!abs) return c.json({ error: "invalid file path" }, 400);
+      try {
+        const st = statSync(abs);
+        if (!st.isFile()) return c.json({ error: "file not found" }, 404);
+        const name = clean.split("/").at(-1) ?? "file";
+        const mimeType = Bun.file(abs).type.split(";", 1)[0]?.trim() || "application/octet-stream";
+        return new Response(Bun.file(abs), {
+          status: 200,
+          headers: { ...attachmentHeaders({ name, mimeType }), "content-length": String(st.size) },
+        });
+      } catch {
+        return c.json({ error: "file not found" }, 404);
+      }
+    });
+
+    app.put("/api/files/content", async (c) => {
+      if (!owner(c)) return unauthorized(c);
+      const rawPath = c.req.query("path");
+      const clean = rawPath ? normalizeRelativePosixPath(rawPath) : null;
+      if (!clean) return c.json({ error: "invalid file path" }, 400);
+      const abs = resolveSafeLocalPath(this.hubSync.getCloudFolderPath(), clean);
+      if (!abs) return c.json({ error: "invalid file path" }, 400);
+      const buf = new Uint8Array(await c.req.arrayBuffer());
+      if (buf.byteLength > DEFAULT_MAX_SYNC_FILE_BYTES) {
+        return c.json({ error: `File exceeds ${Math.round(DEFAULT_MAX_SYNC_FILE_BYTES / (1024 * 1024))} MiB limit` }, 413);
+      }
+      await writeFileAtomicSafe(abs, buf, Date.now());
+      void this.hubSync.syncNow().catch(() => undefined);
+      return c.json({ ok: true, path: clean, sizeBytes: buf.byteLength }, 201);
+    });
+
+    app.post("/api/files/mkdir", async (c) => {
+      if (!owner(c)) return unauthorized(c);
+      let body: { path?: unknown };
+      try {
+        body = (await readJson(c.req.raw, c.env?.bodyArriving)) as { path?: unknown };
+      } catch {
+        return c.json({ error: "invalid JSON" }, 400);
+      }
+      const clean = typeof body?.path === "string" ? normalizeRelativePosixPath(body.path) : null;
+      if (!clean) return c.json({ error: "invalid folder path" }, 400);
+      const abs = resolveSafeLocalPath(this.hubSync.getCloudFolderPath(), clean);
+      if (!abs) return c.json({ error: "invalid folder path" }, 400);
+      mkdirSync(abs, { recursive: true });
+      return c.json({ ok: true, path: clean }, 201);
+    });
+
+    app.delete("/api/files/entry", (c) => {
+      if (!owner(c)) return unauthorized(c);
+      const rawPath = c.req.query("path");
+      const clean = rawPath ? normalizeRelativePosixPath(rawPath) : null;
+      if (!clean) return c.json({ error: "invalid path" }, 400);
+      const abs = resolveSafeLocalPath(this.hubSync.getCloudFolderPath(), clean);
+      if (!abs) return c.json({ error: "invalid path" }, 400);
+      rmSync(abs, { recursive: true, force: true });
+      void this.hubSync.syncNow().catch(() => undefined);
+      return c.json({ ok: true, path: clean });
     });
 
     app.get("/clips/:id", (c) => {

@@ -1,0 +1,383 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { OpLogEntry } from "@helm/protocol";
+import { createCloudAgentServer, type EnsureContainerInput, type PodContainerRuntime } from "../cloud-agent/server";
+import { CLOUD_AGENT_TOKEN_HEADER, selectBestCloudHost } from "../routes/cloud";
+import { createHubServer, type HubServer } from "../server";
+
+const dirs: string[] = [];
+const cleanups: (() => Promise<void>)[] = [];
+
+function tempDir(prefix: string): string {
+  const dir = mkdtempSync(join(tmpdir(), prefix));
+  dirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (cleanups.length) {
+    const fn = cleanups.pop()!;
+    await fn().catch(() => undefined);
+  }
+  while (dirs.length) {
+    rmSync(dirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+function sampleOp(podId: string, seq: number): OpLogEntry {
+  const h = "a".repeat(64);
+  const g = "0".repeat(64);
+  return {
+    seq,
+    podId: podId as OpLogEntry["podId"],
+    hlc: `173000000000${seq}.0000.${podId}` as OpLogEntry["hlc"],
+    opId: `op_01J0000000000000000000000${seq}` as OpLogEntry["opId"],
+    kind: "upsert",
+    entityId: `task_01J0000000000000000000000${seq}`,
+    payload: { title: `Task ${seq}` },
+    prevHash: g,
+    hash: h,
+  };
+}
+
+async function createUser(hub: HubServer, email: string, name = "Test User") {
+  const res = await hub.fetch(
+    new Request("http://hub.local/api/admin/users", {
+      method: "POST",
+      headers: { authorization: `Bearer ${hub.adminKey}`, "content-type": "application/json" },
+      body: JSON.stringify({ email, name }),
+    }),
+  );
+  expect(res.status).toBe(201);
+  return (await res.json()) as { user: { id: string; email: string }; apiKey: { key: string } };
+}
+
+describe("Hub Sync Relay (OpLog + encrypted secrets + workspace/attachment files)", () => {
+  test("OpLog push/pull is idempotent and scoped per user", async () => {
+    const hub = createHubServer({ dataDir: tempDir("helm-hub-sync-"), dbPath: ":memory:" });
+    cleanups.push(() => hub.close());
+
+    const alice = await createUser(hub, "alice@example.com", "Alice");
+    const bob = await createUser(hub, "bob@example.com", "Bob");
+
+    const podA = "pod_01J0000000000000000000000A";
+    const podB = "pod_01J0000000000000000000000B";
+
+    // Push two ops from Alice's laptop pod.
+    const pushRes = await hub.fetch(
+      new Request("http://hub.local/api/sync/ops", {
+        method: "POST",
+        headers: { authorization: `Bearer ${alice.apiKey.key}`, "content-type": "application/json" },
+        body: JSON.stringify({ ops: [sampleOp(podA, 1), sampleOp(podA, 2)] }),
+      }),
+    );
+    expect(pushRes.status).toBe(200);
+    const pushJson = (await pushRes.json()) as { stored: number; cursor: Record<string, number> };
+    expect(pushJson.stored).toBe(2);
+    expect(pushJson.cursor[podA]).toBe(2);
+
+    // Re-pushing the same ops stores 0 duplicates.
+    const dupRes = await hub.fetch(
+      new Request("http://hub.local/api/sync/ops", {
+        method: "POST",
+        headers: { authorization: `Bearer ${alice.apiKey.key}`, "content-type": "application/json" },
+        body: JSON.stringify({ ops: [sampleOp(podA, 1), sampleOp(podA, 2)] }),
+      }),
+    );
+    expect(((await dupRes.json()) as { stored: number }).stored).toBe(0);
+
+    // Pull with cursor { [podA]: 1 } returns only seq 2.
+    const pullRes = await hub.fetch(
+      new Request(`http://hub.local/api/sync/ops?cursor=${encodeURIComponent(JSON.stringify({ [podA]: 1 }))}`, {
+        headers: { authorization: `Bearer ${alice.apiKey.key}` },
+      }),
+    );
+    const pullJson = (await pullRes.json()) as { ops: OpLogEntry[]; hasMore: boolean };
+    expect(pullJson.ops.map((o) => o.seq)).toEqual([2]);
+    expect(pullJson.hasMore).toBe(false);
+
+    // Bob cannot see Alice's ops.
+    const bobPull = await hub.fetch(
+      new Request("http://hub.local/api/sync/ops", {
+        headers: { authorization: `Bearer ${bob.apiKey.key}` },
+      }),
+    );
+    expect(((await bobPull.json()) as { ops: OpLogEntry[] }).ops).toEqual([]);
+
+    // Alice pushes from podB; cursor tracks both pods.
+    await hub.fetch(
+      new Request("http://hub.local/api/sync/ops", {
+        method: "POST",
+        headers: { authorization: `Bearer ${alice.apiKey.key}`, "content-type": "application/json" },
+        body: JSON.stringify({ ops: [sampleOp(podB, 1)] }),
+      }),
+    );
+    const curRes = await hub.fetch(
+      new Request("http://hub.local/api/sync/cursor", { headers: { authorization: `Bearer ${alice.apiKey.key}` } }),
+    );
+    const curJson = (await curRes.json()) as { cursor: Record<string, number> };
+    expect(curJson.cursor).toEqual({ [podA]: 2, [podB]: 1 });
+  });
+
+  test("encrypted secrets relay enforces optimistic concurrency and issues stable per-user syncKey", async () => {
+    const hub = createHubServer({ dataDir: tempDir("helm-hub-sec-"), dbPath: ":memory:" });
+    cleanups.push(() => hub.close());
+    const alice = await createUser(hub, "alice@example.com", "Alice");
+
+    const k1 = (await (await hub.fetch(new Request("http://hub.local/api/sync/key", { headers: { authorization: `Bearer ${alice.apiKey.key}` } }))).json()) as { syncKey: string };
+    const k2 = (await (await hub.fetch(new Request("http://hub.local/api/sync/key", { headers: { authorization: `Bearer ${alice.apiKey.key}` } }))).json()) as { syncKey: string };
+    expect(k1.syncKey.startsWith("hsk_")).toBe(true);
+    expect(k1.syncKey).toBe(k2.syncKey);
+
+    const env1 = { v: 1 as const, iv: "aXYxMjM0NTY3ODkw", tag: "dGFnMTIzNDU2Nzg5MDEyMzQ1Ng==", ciphertext: "Y2lwaGVyMQ==" };
+    const r1 = await hub.fetch(
+      new Request("http://hub.local/api/sync/secrets", {
+        method: "POST",
+        headers: { authorization: `Bearer ${alice.apiKey.key}`, "content-type": "application/json" },
+        body: JSON.stringify({ expectedVersion: 0, encrypted: env1, podId: "pod_1" }),
+      }),
+    );
+    expect(r1.status).toBe(200);
+    expect(((await r1.json()) as { version: number }).version).toBe(1);
+
+    // Stale expectedVersion=0 returns 409 with latest envelope so caller can merge & retry.
+    const conflict = await hub.fetch(
+      new Request("http://hub.local/api/sync/secrets", {
+        method: "POST",
+        headers: { authorization: `Bearer ${alice.apiKey.key}`, "content-type": "application/json" },
+        body: JSON.stringify({ expectedVersion: 0, encrypted: env1, podId: "pod_2" }),
+      }),
+    );
+    expect(conflict.status).toBe(409);
+    const conflictBody = (await conflict.json()) as { current: { version: number; encrypted: typeof env1 } };
+    expect(conflictBody.current.version).toBe(1);
+    expect(conflictBody.current.encrypted.ciphertext).toBe("Y2lwaGVyMQ==");
+  });
+
+  test("unified workspace + attachment file sync stores content-addressed blobs, handles ETag & tombstones, rejects traversal", async () => {
+    const hub = createHubServer({ dataDir: tempDir("helm-hub-files-"), dbPath: ":memory:" });
+    cleanups.push(() => hub.close());
+    const alice = await createUser(hub, "alice@example.com", "Alice");
+
+    // Traversal must be rejected.
+    const bad = await hub.fetch(
+      new Request("http://hub.local/api/sync/files/content?namespace=workspace&path=../etc/passwd", {
+        method: "PUT",
+        headers: { authorization: `Bearer ${alice.apiKey.key}` },
+        body: "nope",
+      }),
+    );
+    expect(bad.status).toBe(400);
+
+    // Upload a workspace file and an attachment file.
+    const putWs = await hub.fetch(
+      new Request("http://hub.local/api/sync/files/content?namespace=workspace&path=reports/q4.md&mtimeMs=1700000000000", {
+        method: "PUT",
+        headers: { authorization: `Bearer ${alice.apiKey.key}` },
+        body: "# Q4 Summary\nAll green.",
+      }),
+    );
+    expect(putWs.status).toBe(200);
+    const wsEntry = ((await putWs.json()) as { entry: { sha256: string; version: number; path: string } }).entry;
+    expect(wsEntry.path).toBe("reports/q4.md");
+    expect(wsEntry.version).toBe(1);
+
+    const putAtt = await hub.fetch(
+      new Request("http://hub.local/api/sync/files/content?namespace=attachments&path=att_12345678.png", {
+        method: "PUT",
+        headers: { authorization: `Bearer ${alice.apiKey.key}` },
+        body: new Uint8Array([137, 80, 78, 71]),
+      }),
+    );
+    expect(putAtt.status).toBe(200);
+
+    // Manifest separates workspace and attachments namespaces.
+    const wsManifest = (await (
+      await hub.fetch(new Request("http://hub.local/api/sync/files/manifest?namespace=workspace", { headers: { authorization: `Bearer ${alice.apiKey.key}` } }))
+    ).json()) as { files: { path: string }[] };
+    expect(wsManifest.files.map((f) => f.path)).toEqual(["reports/q4.md"]);
+
+    // Download + 304 ETag check.
+    const dl = await hub.fetch(
+      new Request("http://hub.local/api/sync/files/content?namespace=workspace&path=reports/q4.md", {
+        headers: { authorization: `Bearer ${alice.apiKey.key}` },
+      }),
+    );
+    expect(dl.status).toBe(200);
+    expect(await dl.text()).toBe("# Q4 Summary\nAll green.");
+    const etag = dl.headers.get("etag")!;
+    const cached = await hub.fetch(
+      new Request("http://hub.local/api/sync/files/content?namespace=workspace&path=reports/q4.md", {
+        headers: { authorization: `Bearer ${alice.apiKey.key}`, "if-none-match": etag },
+      }),
+    );
+    expect(cached.status).toBe(304);
+
+    // Tombstone delete marks file deleted and returns 404 on content fetch.
+    const del = await hub.fetch(
+      new Request("http://hub.local/api/sync/files/entry?namespace=workspace&path=reports/q4.md", {
+        method: "DELETE",
+        headers: { authorization: `Bearer ${alice.apiKey.key}` },
+      }),
+    );
+    expect(del.status).toBe(200);
+    const afterDel = await hub.fetch(
+      new Request("http://hub.local/api/sync/files/content?namespace=workspace&path=reports/q4.md", {
+        headers: { authorization: `Bearer ${alice.apiKey.key}` },
+      }),
+    );
+    expect(afterDel.status).toBe(404);
+  });
+});
+
+describe("Multi-region Cloud Pods, nearest-region placement & Cloud Agent proxy", () => {
+  test("selectBestCloudHost picks nearest region from timezone/country and respects capacity", () => {
+    const now = new Date().toISOString();
+    const hosts = [
+      { id: "h_us", region: "us-east-1", label: "Virginia", endpointUrl: "https://us.example.com", agentToken: "tok1", maxPods: 40, enabled: true, lastHealthAt: null, lastHealthError: null, createdAt: now, updatedAt: now },
+      { id: "h_in", region: "ap-south-1", label: "Mumbai", endpointUrl: "https://in.example.com", agentToken: "tok2", maxPods: 40, enabled: true, lastHealthAt: null, lastHealthError: null, createdAt: now, updatedAt: now },
+      { id: "h_eu", region: "eu-west-1", label: "Ireland", endpointUrl: "https://eu.example.com", agentToken: "tok3", maxPods: 40, enabled: true, lastHealthAt: null, lastHealthError: null, createdAt: now, updatedAt: now },
+    ];
+    const counts = new Map<string, number>();
+
+    expect(selectBestCloudHost(hosts, counts, { timezone: "Asia/Kolkata" })?.region).toBe("ap-south-1");
+    expect(selectBestCloudHost(hosts, counts, { timezone: "America/New_York" })?.region).toBe("us-east-1");
+    expect(selectBestCloudHost(hosts, counts, { countryCode: "GB" })?.region).toBe("eu-west-1");
+    expect(selectBestCloudHost(hosts, counts, { requestedRegion: "us-east-1", timezone: "Asia/Kolkata" })?.region).toBe("us-east-1");
+
+    // When Mumbai is full, India user falls back to next nearest (Europe over US East).
+    counts.set("h_in", 40);
+    expect(selectBestCloudHost(hosts, counts, { timezone: "Asia/Kolkata" })?.region).toBe("eu-west-1");
+  });
+
+  test("end-to-end Hub -> regional Cloud Agent provisioning and /pods/me HTTP + WebSocket proxy", async () => {
+    // 1. Start a fake per-user helmd backend (HTTP + WS echo).
+    const fakePod = Bun.serve<{ auth: string | null }>({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req, srv) {
+        const url = new URL(req.url);
+        if (req.headers.get("upgrade")?.toLowerCase() === "websocket") {
+          if (srv.upgrade(req, { data: { auth: req.headers.get("authorization") } })) return undefined;
+        }
+        return Response.json({
+          ok: true,
+          path: url.pathname,
+          authHeader: req.headers.get("authorization"),
+        });
+      },
+      websocket: {
+        open(ws) {
+          ws.send(JSON.stringify({ kind: "hello", auth: ws.data.auth }));
+        },
+        message(ws, msg) {
+          ws.send(`echo:${String(msg)}`);
+        },
+      },
+    });
+    cleanups.push(async () => { await fakePod.stop(true); });
+
+    // 2. Start regional Cloud Pod Agent with mock container runtime pointing at fakePod's port.
+    const ensured: EnsureContainerInput[] = [];
+    const mockRuntime: PodContainerRuntime = {
+      async ensure(input) { ensured.push(input); },
+      async restart() {},
+      async stop() {},
+      async remove() {},
+      async inspectStatus() { return "running"; },
+    };
+    const agentToken = "hca_test_secret_token_123456";
+    const agent = createCloudAgentServer({
+      region: "ap-south-1",
+      agentToken,
+      stateDir: tempDir("helm-agent-state-"),
+      podsRootDir: tempDir("helm-agent-pods-"),
+      basePort: fakePod.port, // first allocated port hits fakePod!
+      runtime: mockRuntime,
+    });
+    const agentSrv = agent.listen(0, "127.0.0.1");
+    cleanups.push(() => agent.close());
+    const agentUrl = `http://127.0.0.1:${agentSrv.port}`;
+
+    // 3. Start Helm Hub and register the ap-south-1 regional host.
+    const hub = createHubServer({ dataDir: tempDir("helm-hub-cloud-"), dbPath: ":memory:" });
+    const hubSrv = hub.listen(0, "127.0.0.1");
+    cleanups.push(() => hub.close());
+    const hubUrl = `http://127.0.0.1:${hubSrv.port}`;
+
+    const regHost = await fetch(`${hubUrl}/api/admin/cloud/hosts`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${hub.adminKey}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        region: "ap-south-1",
+        label: "Mumbai EC2 #1",
+        endpointUrl: agentUrl,
+        agentToken,
+        maxPods: 40,
+      }),
+    });
+    expect(regHost.status).toBe(201);
+
+    // 4. Create a user and call POST /api/cloud/pod/ensure with Asia/Kolkata timezone.
+    const userRes = await fetch(`${hubUrl}/api/admin/users`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${hub.adminKey}`, "content-type": "application/json" },
+      body: JSON.stringify({ email: "sudhanshu@noscrubs.io", name: "Sudhanshu" }),
+    });
+    const { apiKey } = (await userRes.json()) as { apiKey: { key: string } };
+
+    const ensureRes = await fetch(`${hubUrl}/api/cloud/pod/ensure`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${apiKey.key}`, "content-type": "application/json" },
+      body: JSON.stringify({ timezone: "Asia/Kolkata" }),
+    });
+    expect(ensureRes.status).toBe(201);
+    const ensureJson = (await ensureRes.json()) as { pod: { region: string; proxyUrl: string; status: string }; provisioned: boolean };
+    expect(ensureJson.provisioned).toBe(true);
+    expect(ensureJson.pod.region).toBe("ap-south-1");
+    expect(ensureJson.pod.proxyUrl).toBe(`${hubUrl}/pods/me`);
+    expect(ensured.length).toBe(1);
+
+    // Verify generated pod.env includes Hub sync, workspace dir, and lazy Chromium 10m idle timeout.
+    const envContents = readFileSync(ensured[0]!.envFilePath, "utf8");
+    expect(envContents).toContain("HELM_CLOUD_WORKSPACE_DIR=/workspace");
+    expect(envContents).toContain("HELM_PLAYWRIGHT_IDLE_MS=600000");
+    expect(envContents).toContain(`HELM_HUB_URL=${hubUrl}`);
+
+    // 5. Proxy HTTP request through /pods/me/api/health using user's Hub API key.
+    const proxied = await fetch(`${hubUrl}/pods/me/api/health`, {
+      headers: { authorization: `Bearer ${apiKey.key}` },
+    });
+    expect(proxied.status).toBe(200);
+    const proxiedJson = (await proxied.json()) as { ok: boolean; path: string; authHeader: string };
+    expect(proxiedJson.path).toBe("/api/health");
+    expect(proxiedJson.authHeader).toBe(`Bearer ${ensured[0]!.ownerToken}`);
+
+    // 6. Proxy WebSocket through /pods/me/ws using ?token=<hubKey>.
+    const wsMessages: string[] = [];
+    await new Promise<void>((resolve, reject) => {
+      const ws = new WebSocket(`ws://127.0.0.1:${hubSrv.port}/pods/me/ws?token=${encodeURIComponent(apiKey.key)}`);
+      const timer = setTimeout(() => reject(new Error("ws timeout")), 5000);
+      ws.addEventListener("message", (ev) => {
+        wsMessages.push(String(ev.data));
+        if (wsMessages.length === 1) ws.send("ping-cloud");
+        if (wsMessages.length === 2) {
+          clearTimeout(timer);
+          ws.close();
+          resolve();
+        }
+      });
+      ws.addEventListener("error", () => { clearTimeout(timer); reject(new Error("ws error")); });
+    });
+    expect(JSON.parse(wsMessages[0]!)).toEqual({ kind: "hello", auth: `Bearer ${ensured[0]!.ownerToken}` });
+    expect(wsMessages[1]).toBe("echo:ping-cloud");
+
+    // 7. Reject unauthenticated agent request directly.
+    const unauthAgent = await fetch(`${agentUrl}/agent/health`, {
+      headers: { [CLOUD_AGENT_TOKEN_HEADER]: "wrong" },
+    });
+    expect(unauthAgent.status).toBe(401);
+  });
+});

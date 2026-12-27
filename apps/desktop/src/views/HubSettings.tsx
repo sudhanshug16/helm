@@ -1,16 +1,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
-  ArrowUpRight, Camera, Check, ChevronDown, Circle, ClipboardCheck, Cloud, Copy, Eye, EyeOff, Flag, GitBranch, KeyRound, LayoutTemplate, LogIn, Plus, PlugZap, RefreshCw, Route,
-  ShieldCheck, TriangleAlert, Upload, WandSparkles, Webhook,
+  ArrowUpRight, Camera, Check, ChevronDown, Circle, ClipboardCheck, Cloud, Copy, Eye, EyeOff, Flag, FolderOpen, GitBranch, Globe, KeyRound, LayoutTemplate, LogIn, Plus, PlugZap, RefreshCw, Route,
+  Server, ShieldCheck, TriangleAlert, Upload, WandSparkles, Webhook,
 } from "lucide-react";
 import type {
-  DaemonSystemOutput, HubConfigPatch, HubIdentity, HubMasterTemplate, HubStatus, HubTemplateApplyResult, HubTemplateChecklistItem, HubTemplateExportInclude,
+  DaemonSystemOutput, HubCloudFolderStatus, HubCloudPod, HubCloudRegionInfo, HubConfigPatch, HubIdentity, HubMasterTemplate, HubStatus, HubTemplateApplyResult, HubTemplateChecklistItem, HubTemplateExportInclude,
   HubTemplateExportResult, IssueReport, IssueStatus,
 } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { IssueReportModal } from "../components/IssueReportModal";
 import { useMcpOAuthSignIn } from "../components/McpOAuth";
 import { cx, EmptyState, openInHelm, Panel, Pill, Spinner, Toggle, useAction, useCopy, type Tone } from "../components/ui";
+import { getDesktopBridge } from "../lib/desktop-bridge";
 import { hubAutomationsApi, type HubAutomationsApi } from "../lib/helm-client";
 import { HUB_API_KEY_SECRET, normalizeHubUrl, saveHubSettings, storeHubApiKey } from "../lib/hub";
 import { formatDate, formatInt, issueKindLabel, severityTone } from "../lib/automations";
@@ -22,6 +23,9 @@ export interface HubDraft {
   enabled: boolean;
   proxyLlm: boolean;
   proxyDictation: boolean;
+  syncData?: boolean;
+  cloudFolderEnabled?: boolean;
+  preferredRegion?: string;
   maxEventsPerBatch: string;
   maxEventsPerMinute: string;
   syncIntervalSec: string;
@@ -35,6 +39,9 @@ export function hubDraft(status?: HubStatus): HubDraft {
     enabled: config?.enabled ?? false,
     proxyLlm: config?.proxyLlm ?? false,
     proxyDictation: config?.proxyDictation ?? false,
+    syncData: config?.syncData ?? true,
+    cloudFolderEnabled: config?.cloudFolderEnabled ?? true,
+    preferredRegion: config?.preferredRegion ?? "",
     maxEventsPerBatch: String(config?.maxEventsPerBatch ?? 10),
     maxEventsPerMinute: String(config?.maxEventsPerMinute ?? 30),
     syncIntervalSec: String(config?.syncIntervalSec ?? 30),
@@ -54,6 +61,9 @@ export function hubPatch(draft: HubDraft): HubConfigPatch {
     enabled: draft.enabled,
     proxyLlm: draft.proxyLlm,
     proxyDictation: draft.proxyDictation,
+    ...(draft.syncData !== undefined ? { syncData: draft.syncData } : {}),
+    ...(draft.cloudFolderEnabled !== undefined ? { cloudFolderEnabled: draft.cloudFolderEnabled } : {}),
+    ...(draft.preferredRegion !== undefined ? { preferredRegion: draft.preferredRegion.trim() ? draft.preferredRegion.trim() : null } : {}),
     maxEventsPerBatch: positiveInt(draft.maxEventsPerBatch, "Max events per batch"),
     maxEventsPerMinute: positiveInt(draft.maxEventsPerMinute, "Max events per minute"),
     syncIntervalSec: positiveInt(draft.syncIntervalSec, "Sync interval"),
@@ -527,11 +537,28 @@ export function HubSettings({ initial, api: apiOverride }: {
   const [test, setTest] = useState<TestResult>();
   const [reporting, setReporting] = useState(false);
   const [error, setError] = useState("");
+  const [cloudPod, setCloudPod] = useState<HubCloudPod | null>(null);
+  const [cloudRegions, setCloudRegions] = useState<HubCloudRegionInfo[]>([]);
+  const [filesStatus, setFilesStatus] = useState<HubCloudFolderStatus | null>(null);
   const save = useAction();
   const testing = useAction();
   const syncing = useAction();
+  const cloudAct = useAction();
+  const filesSyncAct = useAction();
   /** Bumped after "Publish to Hub" so the template panel reloads. */
   const [templateRev, setTemplateRev] = useState(0);
+
+  const loadCloudAndFiles = useCallback(async () => {
+    const [cloudRes, fStatus] = await Promise.all([
+      callSystem("hub.cloud.status", {}).catch(() => null),
+      callSystem("hub.files.status", {}).catch(() => null),
+    ]);
+    if (cloudRes) {
+      setCloudPod(cloudRes.pod);
+      setCloudRegions(cloudRes.regions);
+    }
+    if (fStatus) setFilesStatus(fStatus);
+  }, [callSystem]);
 
   const load = useCallback(async (signal?: AbortSignal) => {
     const [nextStatus, nextIssues] = await Promise.all([
@@ -545,15 +572,19 @@ export function HubSettings({ initial, api: apiOverride }: {
     setStatus(nextStatus);
     setIssues(nextIssues);
     setDraft((prev) => dirtyRef.current ? prev : hubDraft(nextStatus));
-  }, [api]);
+    void loadCloudAndFiles();
+  }, [api, loadCloudAndFiles]);
 
   const preloaded = !!initial;
   useEffect(() => {
-    if (preloaded) return;
+    if (preloaded) {
+      void loadCloudAndFiles();
+      return;
+    }
     const controller = new AbortController();
     void load(controller.signal).catch((reason) => { if (!controller.signal.aborted) setError(errorText(reason)); });
     return () => controller.abort();
-  }, [load, preloaded, session]);
+  }, [load, loadCloudAndFiles, preloaded, session]);
 
   const update = (patch: Partial<HubDraft>) => { setDraft((prev) => ({ ...prev, ...patch })); setDirty(true); };
   const badge = hubStatusBadge(status);
@@ -592,6 +623,51 @@ export function HubSettings({ initial, api: apiOverride }: {
     const result = await api.hubSyncNow();
     setStatus(result.status);
     notify(`Synced with Helm Hub · ${formatInt(result.eventsProcessed)} ${result.eventsProcessed === 1 ? "event" : "events"} processed`);
+    void loadCloudAndFiles();
+  }
+
+  async function ensureCloudPod() {
+    try {
+      const tz = (() => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone; } catch { return undefined; } })();
+      const res = await callSystem("hub.cloud.ensure", {
+        ...(draft.preferredRegion?.trim() ? { region: draft.preferredRegion.trim() } : {}),
+        ...(tz ? { timezone: tz } : {}),
+      });
+      setCloudPod(res.pod);
+      notify(res.provisioned ? `Cloud Pod provisioned in ${res.pod.region}` : `Cloud Pod running in ${res.pod.region}`);
+    } catch (reason) {
+      notify(errorText(reason));
+    }
+  }
+
+  async function restartCloudPod() {
+    try {
+      const res = await callSystem("hub.cloud.restart", {});
+      setCloudPod(res.pod);
+      notify(`Cloud Pod restarted (${res.pod.region})`);
+    } catch (reason) {
+      notify(errorText(reason));
+    }
+  }
+
+  async function syncFilesNow() {
+    try {
+      const res = await callSystem("hub.files.syncNow", {});
+      setFilesStatus(res.status);
+      notify(`Synced · ↑${res.files.uploaded} ↓${res.files.downloaded} files · ↑${res.opLog.pushed} ↓${res.opLog.pulled} ops`);
+    } catch (reason) {
+      notify(errorText(reason));
+    }
+  }
+
+  async function openLocalCloudFolder() {
+    const desktop = getDesktopBridge();
+    if (!desktop?.cloudFolder) {
+      notify(filesStatus?.folderPath ? `Synced folder: ${filesStatus.folderPath}` : "Open your local ~/Helm/Cloud folder in Finder / Explorer.");
+      return;
+    }
+    const res = await desktop.cloudFolder.open(filesStatus?.folderPath ? { path: filesStatus.folderPath } : undefined);
+    if (!res.ok) notify(res.error ?? "Could not open Cloud folder");
   }
 
   async function changeIssueStatus(issue: IssueReport, next: IssueStatus) {
@@ -650,6 +726,78 @@ export function HubSettings({ initial, api: apiOverride }: {
 
     {(status?.configured || initial?.snapshot) && <HubTemplateSnapshotPanel api={api} hubUrl={hubUrl} isAdmin={identity?.role === "admin"} connected={!!status?.connected}
       {...(initial?.snapshot ? { initial: initial.snapshot } : {})} onPublished={() => setTemplateRev((n) => n + 1)} />}
+
+    <Panel title="Cloud Pod & Synced Folder" icon={Server} actions={cloudPod
+      ? <Pill tone={cloudPod.status === "running" ? "ok" : cloudPod.status === "error" ? "bad" : "warn"}>{cloudPod.status} · {cloudPod.region}</Pill>
+      : <Pill tone="quiet">Not provisioned</Pill>}>
+      <div className="flex flex-col gap-4 p-4">
+        <p className="text-sm text-fg-2">
+          Your always-on AWS Cloud Pod keeps chats, tasks, encrypted secrets, attachments, and your local <span className="font-mono text-fg">~/Helm/Cloud</span> folder in sync through Helm Hub — so Helm works from your phone even when your laptop is closed.
+        </p>
+
+        <div className="flex flex-col gap-3 rounded-lg border border-line bg-field/40 p-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <Globe size={13} className="text-fg-3" />
+            <span className="text-xs font-medium text-fg">AWS Cloud Pod Region</span>
+            <select
+              aria-label="Preferred AWS region"
+              className="field ml-auto h-7 w-52 py-0 text-xs"
+              value={draft.preferredRegion ?? ""}
+              onChange={(e) => update({ preferredRegion: e.target.value })}
+            >
+              <option value="">Auto (nearest to me)</option>
+              {cloudRegions.map((r) => (
+                <option key={r.region} value={r.region}>{r.label} ({r.region} · {r.availableSlots} free)</option>
+              ))}
+            </select>
+          </div>
+
+          {cloudPod ? <>
+            <CopyField value={cloudPod.proxyUrl} label="Cloud Pod URL for Mobile" />
+            <div className="flex flex-wrap items-center gap-2 text-xs text-fg-3">
+              <span>Container <span className="font-mono text-fg-2">{cloudPod.containerName}</span></span>
+              <button type="button" className="btn ml-auto h-7 px-2.5 text-xs" disabled={cloudAct.busy} onClick={() => void cloudAct.run(restartCloudPod)}>
+                {cloudAct.busy ? <Spinner size={11} /> : <RefreshCw size={11} />} Restart Cloud Pod
+              </button>
+            </div>
+            {cloudPod.lastError && <p className="text-xs text-bad selectable">{cloudPod.lastError}</p>}
+          </> : (
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs text-fg-3">
+                {cloudRegions.length > 0
+                  ? `${cloudRegions.length} regional host${cloudRegions.length === 1 ? "" : "s"} available — auto-selects nearest region.`
+                  : "Register a regional AWS EC2 host in Hub Dashboard → Cloud Pods to enable auto-provisioning."}
+              </span>
+              <button type="button" className="btn btn-primary h-7 px-2.5 text-xs" disabled={cloudAct.busy || !status?.configured} onClick={() => void cloudAct.run(ensureCloudPod)}>
+                {cloudAct.busy ? <Spinner size={11} className="text-primary-ink" /> : <Server size={11} />} Provision Cloud Pod
+              </button>
+            </div>
+          )}
+        </div>
+
+        <Toggle name="syncData" checked={draft.syncData ?? true} onChange={(syncData) => update({ syncData })} label="Sync data & encrypted secrets via Hub"
+          description="Replicates chats, tasks, AES-256-GCM encrypted secrets, and chat attachments through Hub so devices stay in sync without Tailscale." />
+        <Toggle name="cloudFolderEnabled" checked={draft.cloudFolderEnabled ?? true} onChange={(cloudFolderEnabled) => update({ cloudFolderEnabled })} label="Auto-sync local Cloud folder"
+          description="Mirrors your Cloud Pod /workspace into your local synced folder (Finder / Windows Explorer / Linux file manager)." />
+
+        <div className="flex flex-wrap items-center gap-2 rounded-lg border border-line bg-field px-3 py-2">
+          <FolderOpen size={14} className="shrink-0 text-fg-3" />
+          <div className="min-w-0 flex-1">
+            <p className="truncate font-mono text-xs text-fg selectable" title={filesStatus?.folderPath ?? "~/Helm/Cloud"}>{filesStatus?.folderPath ?? "~/Helm/Cloud"}</p>
+            <p className="text-2xs text-fg-3">
+              {filesStatus ? `${formatInt(filesStatus.fileCount)} files · ${formatInt(filesStatus.attachmentCount)} attachments · ${filesStatus.lastSyncedAt ? `synced ${formatDate(filesStatus.lastSyncedAt)}` : "not synced yet"}` : "Ready to sync"}
+            </p>
+          </div>
+          <button type="button" className="btn h-7 px-2.5 text-xs" onClick={() => void openLocalCloudFolder()}>
+            <FolderOpen size={12} /> Open folder
+          </button>
+          <button type="button" className="btn h-7 px-2.5 text-xs" disabled={filesSyncAct.busy || !status?.configured} onClick={() => void filesSyncAct.run(syncFilesNow)}>
+            {filesSyncAct.busy ? <Spinner size={12} /> : <RefreshCw size={12} />} Sync now
+          </button>
+        </div>
+        {filesStatus?.lastError && <p className="text-xs text-bad selectable">{filesStatus.lastError}</p>}
+      </div>
+    </Panel>
 
     <Panel title="Universal Webhook URL" icon={Webhook}>
       <div className="flex flex-col gap-2.5 p-4">

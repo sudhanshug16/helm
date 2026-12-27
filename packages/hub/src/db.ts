@@ -26,6 +26,7 @@ import {
   hubProviderProtocol,
   ulid,
 } from "@helm/protocol";
+import { HubSyncCloudStore } from "./sync-cloud-store";
 
 /**
  * Hub storage: one SQLite file (WAL) holding users, hashed API keys, the
@@ -348,6 +349,85 @@ DROP TABLE hub_api_keys;
 ALTER TABLE hub_api_keys_new RENAME TO hub_api_keys;
 CREATE INDEX hub_api_keys_user ON hub_api_keys(user_id);
 CREATE UNIQUE INDEX hub_api_keys_active_hash ON hub_api_keys(key_hash) WHERE revoked_at IS NULL;
+`,
+  },
+  {
+    // Hub data sync relay (OpLog, AES-256-GCM encrypted secrets, unified workspace/attachment files)
+    // and multi-region AWS Cloud Pod hosts & per-user cloud pods.
+    version: 10,
+    sql: `
+ALTER TABLE hub_users ADD COLUMN sync_key TEXT;
+ALTER TABLE hub_users ADD COLUMN preferred_region TEXT;
+
+CREATE TABLE IF NOT EXISTS hub_sync_ops (
+  hub_seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id TEXT NOT NULL REFERENCES hub_users(id) ON DELETE CASCADE,
+  origin_pod_id TEXT NOT NULL,
+  seq INTEGER NOT NULL,
+  op_id TEXT NOT NULL,
+  hlc TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  entity_id TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  prev_hash TEXT NOT NULL,
+  hash TEXT NOT NULL,
+  received_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_hub_sync_ops_unique ON hub_sync_ops(user_id, origin_pod_id, seq);
+CREATE INDEX IF NOT EXISTS idx_hub_sync_ops_user_seq ON hub_sync_ops(user_id, hub_seq);
+
+CREATE TABLE IF NOT EXISTS hub_sync_secrets (
+  user_id TEXT PRIMARY KEY REFERENCES hub_users(id) ON DELETE CASCADE,
+  version INTEGER NOT NULL DEFAULT 1,
+  envelope_json TEXT NOT NULL,
+  updated_by_pod_id TEXT,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS hub_sync_files (
+  user_id TEXT NOT NULL REFERENCES hub_users(id) ON DELETE CASCADE,
+  namespace TEXT NOT NULL CHECK (namespace IN ('workspace', 'attachments')),
+  path TEXT NOT NULL,
+  sha256 TEXT,
+  size_bytes INTEGER NOT NULL DEFAULT 0,
+  mtime_ms INTEGER NOT NULL DEFAULT 0,
+  version INTEGER NOT NULL DEFAULT 1,
+  deleted INTEGER NOT NULL DEFAULT 0 CHECK (deleted IN (0, 1)),
+  updated_by_pod_id TEXT,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (user_id, namespace, path)
+);
+CREATE INDEX IF NOT EXISTS idx_hub_sync_files_user_ns ON hub_sync_files(user_id, namespace, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS hub_cloud_hosts (
+  id TEXT PRIMARY KEY,
+  region TEXT NOT NULL,
+  label TEXT NOT NULL,
+  endpoint_url TEXT NOT NULL UNIQUE,
+  agent_token TEXT NOT NULL,
+  max_pods INTEGER NOT NULL DEFAULT 40,
+  enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+  last_health_at TEXT,
+  last_health_error TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_hub_cloud_hosts_region ON hub_cloud_hosts(region, enabled);
+
+CREATE TABLE IF NOT EXISTS hub_cloud_pods (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL UNIQUE REFERENCES hub_users(id) ON DELETE CASCADE,
+  host_id TEXT NOT NULL REFERENCES hub_cloud_hosts(id) ON DELETE RESTRICT,
+  region TEXT NOT NULL,
+  container_name TEXT NOT NULL UNIQUE,
+  owner_token TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('provisioning', 'running', 'stopped', 'error')),
+  last_error TEXT,
+  last_seen_at TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_hub_cloud_pods_host ON hub_cloud_pods(host_id, status);
 `,
   },
 ];
@@ -1315,6 +1395,7 @@ const toTotals = (r: UsageAggRow | null | undefined): UsageTotals => {
 
 export class HubStore {
   readonly raw: Database;
+  readonly syncCloud: HubSyncCloudStore;
 
   constructor(readonly path: string) {
     this.raw = new Database(path, { create: true, strict: true });
@@ -1323,6 +1404,7 @@ export class HubStore {
     this.raw.exec("PRAGMA foreign_keys = ON");
     this.raw.exec("PRAGMA busy_timeout = 5000");
     this.migrate();
+    this.syncCloud = new HubSyncCloudStore(this.raw);
   }
 
   private migrate(): void {

@@ -50,6 +50,8 @@ export interface HubContext {
   maxWebhookBytes: number;
   /** Max accepted clip video upload (`POST /api/clips`), bytes. */
   maxClipBytes: number;
+  /** Max accepted sync file upload (`PUT /api/sync/files/content`), bytes. */
+  maxSyncFileBytes?: number;
   log: (message: string) => void;
   /** Pending admin OAuth sessions keyed by `sessionId`. Lazily created via `getOAuthSessions(ctx)`. */
   oauthSessions?: Map<string, HubOAuthSession>;

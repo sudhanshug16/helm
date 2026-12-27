@@ -1,7 +1,10 @@
 import { HelmError, type HelmCore } from "@helm/core";
 import {
+  DEFAULT_HUB_API_KEY_REF,
   HUB_SETTING_KEY,
   HubClipSchema,
+  HubCloudPodSchema,
+  HubCloudRegionInfoSchema,
   HubConfigSchema,
   HubEventClaimResponseSchema,
   HubIdentitySchema,
@@ -14,6 +17,8 @@ import {
   ulid,
   type HubClip,
   type HubClipUploadMeta,
+  type HubCloudPod,
+  type HubCloudRegionInfo,
   type HubConfig,
   type HubConfigPatch,
   type HubEventClaimResponse,
@@ -235,6 +240,37 @@ export class HubClient {
     if (!config.enabled || !config.url) return undefined;
     const apiKey = this.apiKey(config);
     return apiKey ? { url: normalizeUrl(config.url), apiKey } : undefined;
+  }
+
+  /** Active Hub URL + resolved API key (for HubSyncRelay & Cloud Pod operations). */
+  getActiveConnection(): { url: string; apiKey: string } | undefined {
+    return this.active();
+  }
+
+  /**
+   * Zero-config Cloud Pod bootstrap: when `HELM_HUB_URL` + `HELM_HUB_API_KEY` are supplied
+   * in the container environment and Hub is not yet configured, store the key and enable Hub sync.
+   */
+  bootstrapFromEnv(
+    env: Record<string, string | undefined>,
+    secretWriter: { set(name: string, value: string): unknown },
+  ): boolean {
+    const url = env.HELM_HUB_URL?.trim();
+    const apiKey = env.HELM_HUB_API_KEY?.trim();
+    if (!url || !apiKey) return false;
+    const cur = this.getConfig();
+    if (cur.url && cur.enabled && this.apiKey(cur)) return false;
+    const secretName = (cur.apiKeyRef || DEFAULT_HUB_API_KEY_REF).replace(/^secret:/, "") || "hub_api_key";
+    secretWriter.set(secretName, apiKey);
+    const next = mergeHubConfig(cur, {
+      url: normalizeUrl(url),
+      apiKeyRef: `secret:${secretName}`,
+      enabled: true,
+      syncData: env.HELM_HUB_SYNC !== "0",
+      cloudFolderEnabled: env.HELM_CLOUD_FOLDER_SYNC !== "0",
+    });
+    this.deps.core.settings.set(HUB_SETTING_KEY, next);
+    return true;
   }
 
   getStatus(): HubStatus {
@@ -770,6 +806,65 @@ export class HubClient {
       return { deleted: body.ok !== false };
     } catch (e) {
       if (e instanceof HubHttpError && e.status === 404) return { deleted: false };
+      throw this.toHelmError(e);
+    }
+  }
+
+  /* ---------------------------- Cloud Pods ---------------------------- */
+
+  async getCloudPodStatus(): Promise<{
+    pod: HubCloudPod | null;
+    regions: HubCloudRegionInfo[];
+    preferredRegion: string | null;
+    error?: string;
+  }> {
+    if (!this.active()) {
+      return { pod: null, regions: [], preferredRegion: this.getConfig().preferredRegion ?? null };
+    }
+    try {
+      const body = await this.requestJson<{ pod?: unknown; regions?: unknown[]; preferredRegion?: string | null }>("/api/cloud/pod");
+      return {
+        pod: body.pod ? HubCloudPodSchema.parse(body.pod) : null,
+        regions: Array.isArray(body.regions) ? body.regions.map((r) => HubCloudRegionInfoSchema.parse(r)) : [],
+        preferredRegion: body.preferredRegion ?? null,
+      };
+    } catch (e) {
+      return {
+        pod: null,
+        regions: [],
+        preferredRegion: this.getConfig().preferredRegion ?? null,
+        error: redactSecrets(errorMessage(e)),
+      };
+    }
+  }
+
+  async ensureCloudPod(input: { region?: string; timezone?: string } = {}): Promise<{ pod: HubCloudPod; provisioned: boolean }> {
+    const timezone = input.timezone ?? (() => {
+      try { return Intl.DateTimeFormat().resolvedOptions().timeZone; } catch { return undefined; }
+    })();
+    const region = input.region ?? this.getConfig().preferredRegion;
+    try {
+      const body = await this.requestJson<{ pod: unknown; provisioned?: boolean }>("/api/cloud/pod/ensure", {
+        method: "POST",
+        body: { ...(region ? { region } : {}), ...(timezone ? { timezone } : {}) },
+      });
+      return {
+        pod: HubCloudPodSchema.parse(body.pod),
+        provisioned: Boolean(body.provisioned),
+      };
+    } catch (e) {
+      throw this.toHelmError(e);
+    }
+  }
+
+  async restartCloudPod(): Promise<{ pod: HubCloudPod }> {
+    try {
+      const body = await this.requestJson<{ pod: unknown }>("/api/cloud/pod/restart", {
+        method: "POST",
+        body: {},
+      });
+      return { pod: HubCloudPodSchema.parse(body.pod) };
+    } catch (e) {
       throw this.toHelmError(e);
     }
   }

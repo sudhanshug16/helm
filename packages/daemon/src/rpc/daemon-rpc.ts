@@ -319,6 +319,11 @@ export const DaemonMethods = {
     return d.hubClient.updateWebhookSource(id, patch);
   }),
   "hub.webhooks.delete": system(DaemonSystemMethods["hub.webhooks.delete"], (p, d) => d.hubClient.deleteWebhookSource(p.id)),
+  "hub.cloud.status": system(DaemonSystemMethods["hub.cloud.status"], (_p, d) => d.hubClient.getCloudPodStatus()),
+  "hub.cloud.ensure": system(DaemonSystemMethods["hub.cloud.ensure"], (p, d) => d.hubClient.ensureCloudPod(p)),
+  "hub.cloud.restart": system(DaemonSystemMethods["hub.cloud.restart"], (_p, d) => d.hubClient.restartCloudPod()),
+  "hub.files.status": system(DaemonSystemMethods["hub.files.status"], (_p, d) => d.hubSync.getStatus()),
+  "hub.files.syncNow": system(DaemonSystemMethods["hub.files.syncNow"], (_p, d) => d.hubSync.syncNow()),
   "issues.list": system(DaemonSystemMethods["issues.list"], (p, d) => ({ items: d.core.issues.list(p) })),
   "issues.create": system(DaemonSystemMethods["issues.create"], async (p, d) => ({ issue: await d.hubClient.createIssue(p) })),
   "issues.updateStatus": system(DaemonSystemMethods["issues.updateStatus"], (p, d) => ({ issue: d.core.issues.updateStatus(p.id, p.status) })),

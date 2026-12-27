@@ -16,12 +16,14 @@ export function podSettings(value: string, secret: string): PodSettings {
   const input = value.trim();
   const token = secret.trim();
   const url = new URL(/^https?:\/\//i.test(input) ? input : `http://${input}`);
+  const cleanPath = url.pathname.replace(/\/+$/, "");
+  const allowedPath = cleanPath === "" || cleanPath === "/pods/me";
   if ((url.protocol !== "https:" && !(url.protocol === "http:" && privateHost(url.hostname))) ||
-      url.username || url.password || url.search || url.hash || url.pathname !== "/") {
-    throw new Error("Enter a pod origin using HTTPS or a private LAN/Tailscale IP");
+      url.username || url.password || url.search || url.hash || !allowedPath) {
+    throw new Error("Enter a pod origin using HTTPS (or /pods/me Hub Cloud Pod URL) or a private LAN/Tailscale IP");
   }
   if (!token || /\s/.test(token)) throw new Error("Enter a valid pod access token");
-  return { url: url.origin, token };
+  return { url: `${url.origin}${cleanPath}`, token };
 }
 
 export const podRoutes = {
