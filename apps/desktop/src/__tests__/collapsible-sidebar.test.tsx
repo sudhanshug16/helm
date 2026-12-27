@@ -148,6 +148,16 @@ describe("Top Places bar, full-width hidden sidebar, Tabs & chats drawer, and fr
     expect(useSidebarPrefs.getState().collapsed).toBe(false);
     expect(container.querySelector("[data-app-sidebar]")).toBeTruthy();
     expect(container.querySelector("[data-tabs-chats-drawer]")).toBeNull();
+
+    // Bottom-left footer renders the Settings icon right beside History and opens Settings on click.
+    const historyBtn = container.querySelector<HTMLButtonElement>("[data-chat-history-trigger]")!;
+    const settingsBtn = container.querySelector<HTMLButtonElement>("[data-sidebar-settings-trigger]")!;
+    expect(historyBtn).toBeTruthy();
+    expect(settingsBtn).toBeTruthy();
+    expect(historyBtn.parentElement).toBe(settingsBtn.parentElement);
+    await click(settingsBtn);
+    expect(useHelmStore.getState().section).toBe("settings");
+    expect(settingsBtn.getAttribute("aria-current")).toBe("page");
   });
 
   test("⌘\\ toggles persistent sidebar cleanly and cross-window storage events sync collapsed state", async () => {

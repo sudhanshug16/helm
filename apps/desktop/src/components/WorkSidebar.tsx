@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from "react";
 import {
-  Clock, Columns2, FolderOpen, Globe, MessageSquare, MessageSquarePlus, PanelLeft, PanelLeftClose, Pin, Plus, Sparkles, SquareKanban, X,
+  Clock, Columns2, FolderOpen, Globe, MessageSquare, MessageSquarePlus, PanelLeft, PanelLeftClose, Pin, Plus, Settings2, Sparkles, SquareKanban, X,
 } from "lucide-react";
 import { isTerminalRunStatus, type PodBrowserTab, type Thread, type ThreadId } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
@@ -150,6 +150,8 @@ export function WorkSidebarContent({
     closeChatDraft: s.closeChatDraft,
     bulkUpdateThreads: s.bulkUpdateThreads,
     toggleChatHistory: s.toggleChatHistory,
+    setChatHistoryOpen: s.setChatHistoryOpen,
+    openSettings: s.openSettings,
     notify: s.notify,
   })));
 
@@ -957,7 +959,7 @@ export function WorkSidebarContent({
 
     {syncSlot}
 
-    {/* Anchored unified History + Cloud folder footer */}
+    {/* Anchored unified History + Cloud folder + Settings footer */}
     <div className="no-drag flex h-[44px] w-full shrink-0 items-center border-t border-line">
       <button
         type="button"
@@ -998,12 +1000,30 @@ export function WorkSidebarContent({
               }
             })();
           }}
-          className="no-drag flex h-full shrink-0 items-center gap-1.5 border-l border-line px-2.5 text-xs font-medium text-fg-2 transition-colors hover:bg-hover hover:text-fg"
+          className="no-drag flex h-full w-[38px] shrink-0 items-center justify-center border-l border-line text-fg-3 transition-colors hover:bg-hover hover:text-fg"
         >
-          <FolderOpen size={13} className="text-fg-3" />
-          <span>Cloud</span>
+          <FolderOpen size={14} />
         </button>
       )}
+      <button
+        type="button"
+        data-no-drag
+        data-sidebar-settings-trigger
+        title={`Settings (${mac ? "⌘," : "Ctrl+,"})`}
+        aria-label="Settings"
+        aria-current={state.section === "settings" ? "page" : undefined}
+        onClick={() => {
+          onSelectItem?.();
+          state.setChatHistoryOpen(false);
+          state.openSettings();
+        }}
+        className={cx(
+          "no-drag flex h-full w-[38px] shrink-0 items-center justify-center border-l border-line transition-colors",
+          state.section === "settings" ? "bg-active text-fg" : "text-fg-3 hover:bg-hover hover:text-fg",
+        )}
+      >
+        <Settings2 size={14} />
+      </button>
     </div>
 
     {tabMenu.menu}
