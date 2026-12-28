@@ -489,6 +489,18 @@ export class OpLogEngine {
             (doc.task_id && !this.db.get("SELECT 1 FROM tasks WHERE id = ?", doc.task_id))) return false;
       }
       const known = this.columnsOf(table);
+      // Derive message origin pod locally from the op's HLC instead of putting `pod_id` in the op
+      // payload, so peers still on schema v17 accept message ops without rejecting an unknown column.
+      if ((table === "thread_messages" || table === "task_messages") && known.has("pod_id") && !doc.pod_id) {
+        const originHlc = clocks.created_at ?? clocks.content ?? Object.values(clocks)[0];
+        if (originHlc) {
+          try {
+            doc = { ...doc, pod_id: decodeHlc(originHlc as Hlc).podId };
+          } catch {
+            // Ignore malformed HLCs in test fixtures.
+          }
+        }
+      }
       const cols = Object.keys(doc).filter((c) => known.has(c));
       const values = cols.map((c) => doc[c] ?? null);
       const updates = cols.filter((c) => c !== pk).map((c) => `${c} = excluded.${c}`);

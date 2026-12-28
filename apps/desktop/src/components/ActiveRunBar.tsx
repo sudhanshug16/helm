@@ -3,6 +3,7 @@ import { ExternalLink, Pin, Square, Terminal } from "lucide-react";
 import { isTerminalRunStatus, type AgentRun, type T3CodeWatch, type TaskId, type ThreadId } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { useIsDeveloperMode } from "../lib/dev-mode";
+import { podMachineLabel } from "../lib/pod-config";
 import { runDuration, textLabel } from "../lib/presentation";
 import { isT3WatchLive, t3WatchesForThread, t3WatchPhase, t3WatchSummary } from "../lib/t3-watches";
 import { upsert, useHelmStore, type HelmState } from "../store/useHelmStore";
@@ -64,6 +65,7 @@ const EMPTY_WATCHES: readonly T3CodeWatch[] = [];
 export function ActiveRunBar({ threadId, taskId, docked = false }: { threadId: ThreadId; taskId?: TaskId; docked?: boolean }) {
   const developerMode = useIsDeveloperMode();
   const run = useHelmStore(selectLiveRun(threadId));
+  const machine = useHelmStore(useShallow((state) => podMachineLabel(run?.podId, state)));
   const secrets = useHelmStore(useShallow(selectThreadSecretRequests(threadId, taskId)));
   // A Helm run can finish while T3 Code keeps working: show those too (in Developer Mode), stacked under Helm's bar.
   const rawT3 = useHelmStore(useShallow(selectActiveT3Watches(threadId)));
@@ -103,6 +105,8 @@ export function ActiveRunBar({ threadId, taskId, docked = false }: { threadId: T
         <Dot tone={runTone[run.status] ?? "quiet"} pulse={run.status === "running"} />
         {run.status !== "running" && !!run.summary?.trim() && <span className="shrink-0 text-xs font-medium text-fg-2">{textLabel(run.status)}</span>}
         <span className="min-w-0 flex-1 truncate text-xs text-fg-2" title={run.summary}>{run.summary?.trim() || idleSummary[run.status] || "Working…"}</span>
+        {machine && <span data-run-machine={machine.isLocal ? "local" : "remote"} title={machine.title}
+          className="max-w-[140px] shrink-0 truncate text-2xs text-fg-3">{machine.label}</span>}
         <span className="shrink-0 text-2xs text-fg-3 tnum">{runDuration(run, now)}</span>
         <button type="button" disabled={stop.busy} title="Stop this run" aria-label="Stop this run"
           className="inline-flex h-6 shrink-0 items-center gap-1.5 rounded-md border border-line bg-surface/90 px-2 text-xs font-medium text-fg-2 transition-colors hover:border-[color-mix(in_srgb,var(--c-bad)_35%,transparent)] hover:bg-bad-soft hover:text-bad disabled:opacity-50"
@@ -121,6 +125,8 @@ export function ActiveRunBar({ threadId, taskId, docked = false }: { threadId: T
       <Dot tone={runTone[run.status] ?? "quiet"} pulse={run.status === "running"} />
       {run.status !== "running" && !!run.summary?.trim() && <span className="shrink-0 text-xs font-medium text-fg-2">{textLabel(run.status)}</span>}
       <span className="min-w-0 flex-1 truncate text-xs text-fg-2" title={run.summary}>{run.summary?.trim() || idleSummary[run.status] || "Working…"}</span>
+      {machine && <span data-run-machine={machine.isLocal ? "local" : "remote"} title={machine.title}
+        className="max-w-[140px] shrink-0 truncate text-2xs text-fg-3">{machine.label}</span>}
       <span className="shrink-0 text-2xs text-fg-3 tnum">{runDuration(run, now)}</span>
       <button type="button" disabled={stop.busy} title="Stop this run" aria-label="Stop this run"
         className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full border border-line bg-surface px-2.5 text-xs font-medium text-fg-2 transition-colors hover:border-[color-mix(in_srgb,var(--c-bad)_35%,transparent)] hover:bg-bad-soft hover:text-bad disabled:opacity-50"

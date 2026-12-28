@@ -1,8 +1,10 @@
 import { createHash } from "node:crypto";
 import {
+  HubMeshAnnounceRequestSchema,
   HubSyncFileNamespaceSchema,
   HubSyncTransferDirectionSchema,
   HubSyncTransferStateSchema,
+  normalizePodUrl,
   OpLogEntry,
   type HubActiveTransfer,
   type HubSyncFileNamespace,
@@ -98,6 +100,54 @@ export function syncRoutes(ctx: HubContext): Hono<HubEnv> {
   const maxFileBytes = ctx.maxSyncFileBytes ?? DEFAULT_MAX_SYNC_FILE_BYTES;
   const blobStore: HubBlobStore = ctx.blobStore ?? new LocalBlobStore(ctx.dataDir);
   if (!ctx.activeTransfers) ctx.activeTransfers = new Map();
+
+  // -- Account-scoped automatic pod mesh directory -------------------------
+
+  app.post("/api/mesh/announce", auth, async (c) => {
+    const user = requireUser(c);
+    if (user instanceof Response) return user;
+    c.header("Cache-Control", "no-store");
+    const body = await parseJsonBody(c, HubMeshAnnounceRequestSchema);
+    if (!body.ok) return body.response;
+    let advertiseUrl = "";
+    if (body.data.advertiseUrl) {
+      try {
+        advertiseUrl = normalizePodUrl(body.data.advertiseUrl);
+      } catch {
+        return c.json({ error: "invalid advertiseUrl" }, 400);
+      }
+    }
+    const meshToken = ctx.store.syncCloud.ensureUserMeshToken(user.id, body.data.currentMeshToken);
+    ctx.store.syncCloud.upsertMeshPeer(user.id, {
+      podId: body.data.podId,
+      podName: body.data.podName,
+      advertiseUrl,
+      tailscaleIp: body.data.tailscaleIp ?? null,
+      os: body.data.os ?? null,
+      arch: body.data.arch ?? null,
+      version: body.data.version ?? null,
+    });
+    const peers = ctx.store.syncCloud.listMeshPeers(user.id);
+    return c.json({ meshToken, peers });
+  });
+
+  app.get("/api/mesh/peers", auth, (c) => {
+    const user = requireUser(c);
+    if (user instanceof Response) return user;
+    c.header("Cache-Control", "no-store");
+    const meshToken = ctx.store.syncCloud.ensureUserMeshToken(user.id);
+    const peers = ctx.store.syncCloud.listMeshPeers(user.id);
+    return c.json({ meshToken, peers });
+  });
+
+  app.delete("/api/mesh/peers/:podId", auth, (c) => {
+    const user = requireUser(c);
+    if (user instanceof Response) return user;
+    const podId = c.req.param("podId")?.trim();
+    if (!podId) return c.json({ error: "podId required" }, 400);
+    const deleted = ctx.store.syncCloud.deleteMeshPeer(user.id, podId);
+    return c.json({ ok: true, deleted });
+  });
 
   // -- per-user sync key for encrypted secrets -----------------------------
 

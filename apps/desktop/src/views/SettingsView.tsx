@@ -230,7 +230,7 @@ export function PodsPanel() {
             </p>
             <p className="truncate font-mono text-2xs text-fg-3" title={peer?.lastError ?? peer?.baseUrl ?? pod?.baseUrl}>
               {address}{pod ? ` · ${pod.capabilities.os}/${pod.capabilities.arch}` : ""}
-              {peer?.source === "heartbeat" ? " · joined you" : ""}
+              {peer?.source === "hub" ? " · via Helm Hub" : peer?.source === "heartbeat" ? " · joined you" : ""}
               {peer?.lastError && peer.failures > 0 ? ` · ${peer.lastError}` : ""}
             </p>
             {progress && <PeerSyncLine progress={progress} now={now} />}

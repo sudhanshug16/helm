@@ -130,6 +130,8 @@ export const ChatDebugMessageSchema = z.object({
   authorName: z.string(),
   content: z.string(),
   runId: z.string().optional(),
+  podId: z.string().optional(),
+  podName: z.string().optional(),
   toolCalls: z.array(ChatDebugToolCallSchema).default([]),
   /** Studio turns: status / summary / error. */
   status: z.string().optional(),
@@ -141,6 +143,8 @@ export const ChatDebugRunSchema = z.object({
   id: z.string(),
   status: z.string(),
   model: z.string().optional(),
+  podId: z.string().optional(),
+  podName: z.string().optional(),
   startedAt: z.string().optional(),
   finishedAt: z.string().optional(),
   durationMs: z.number().nonnegative().optional(),
@@ -175,7 +179,7 @@ export const ChatDebugSnapshotSchema = z.object({
   target: ChatDebugTargetSchema,
   title: z.string(),
   generatedAt: z.string(),
-  helm: z.object({ version: z.string(), podId: z.string(), platform: z.string().optional() }),
+  helm: z.object({ version: z.string(), podId: z.string(), podName: z.string().optional(), platform: z.string().optional() }),
   /** Model / harness configuration of the agent behind the chat (credential references only, never keys). */
   model: z.object({
     roleId: z.string().optional(),
@@ -412,7 +416,8 @@ export function formatChatDebugMarkdown(snapshot: ChatDebugSnapshot): string {
   out.push(`- **Link:** \`${s.uri}\``);
   out.push(`- **Kind:** ${s.target.kind === "thread" ? "Agent thread" : "Studio App Editor chat"}`);
   out.push(`- **Captured:** ${s.generatedAt}`);
-  out.push(`- **Helm:** helmd ${s.helm.version} · pod \`${s.helm.podId}\`${s.helm.platform ? ` · ${s.helm.platform}` : ""}`);
+  const podTag = (podName?: string, podId?: string) => (podName && podId ? `${oneLine(podName, 80)} (\`${podId}\`)` : podName ? oneLine(podName, 80) : podId ? `\`${podId}\`` : undefined);
+  out.push(`- **Helm:** helmd ${s.helm.version} · pod ${podTag(s.helm.podName, s.helm.podId)}${s.helm.platform ? ` · ${s.helm.platform}` : ""}`);
   if (s.thread) {
     out.push(`- **Thread:** \`${s.thread.id}\` (${s.thread.kind}, ${s.thread.status})${s.thread.taskKey ? ` · task ${s.thread.taskKey}` : s.thread.taskId ? ` · task \`${s.thread.taskId}\`` : ""}`);
   }
@@ -431,7 +436,8 @@ export function formatChatDebugMarkdown(snapshot: ChatDebugSnapshot): string {
   out.push("");
   if (s.activeRun) {
     const a = s.activeRun;
-    out.push(`**Run \`${a.run.id}\` is ${a.run.status}** for ${fmtDuration(a.elapsedMs)}${a.harness ? ` via ${a.harness}` : ""}${a.session?.pid ? ` (pid ${a.session.pid})` : ""}.`);
+    const runPod = a.run.podName || a.run.podId;
+    out.push(`**Run \`${a.run.id}\` is ${a.run.status}** for ${fmtDuration(a.elapsedMs)}${runPod ? ` on ${oneLine(runPod, 80)}` : ""}${a.harness ? ` via ${a.harness}` : ""}${a.session?.pid ? ` (pid ${a.session.pid})` : ""}.`);
     if (a.summary) out.push(`Live summary: ${oneLine(a.summary)}`);
     if (a.lastEventAt) out.push(`Last streamed event: ${a.lastEventAt}`);
     const inflight = a.toolCalls.filter((c) => c.status === "running" || c.status === "pending" || c.status === "blocked");
@@ -469,7 +475,8 @@ export function formatChatDebugMarkdown(snapshot: ChatDebugSnapshot): string {
     if (l.phases.length) out.push(`Phases: ${l.phases.map((p) => `${p.phase} @ ${p.at.slice(11, 23)}`).join(" → ")}`);
   } else {
     const last = s.runs.at(-1);
-    out.push(last ? `Idle. Last run \`${last.id}\` ${last.status}${last.durationMs !== undefined ? ` after ${fmtDuration(last.durationMs)}` : ""}.` : "Idle. No runs recorded.");
+    const lastPod = last ? (last.podName || last.podId) : undefined;
+    out.push(last ? `Idle. Last run \`${last.id}\` ${last.status}${lastPod ? ` on ${oneLine(lastPod, 80)}` : ""}${last.durationMs !== undefined ? ` after ${fmtDuration(last.durationMs)}` : ""}.` : "Idle. No runs recorded.");
     if (last?.error) out.push(`Error: ${fence(clip(last.error))}`);
   }
   out.push("");
@@ -477,11 +484,12 @@ export function formatChatDebugMarkdown(snapshot: ChatDebugSnapshot): string {
   if (s.runs.length) {
     out.push("## Recent runs");
     out.push("");
-    out.push("| Run | Status | Started | Duration | Tokens in/out | Cost | Summary / error |");
-    out.push("| --- | --- | --- | --- | --- | --- | --- |");
+    out.push("| Run | Pod | Status | Started | Duration | Tokens in/out | Cost | Summary / error |");
+    out.push("| --- | --- | --- | --- | --- | --- | --- | --- |");
     for (const r of s.runs) {
+      const pod = oneLine(r.podName || r.podId || "", 60).replace(/\|/g, "\\|");
       const note = oneLine(r.error ? `⚠ ${r.error}` : r.summary, 160).replace(/\|/g, "\\|");
-      out.push(`| \`${r.id}\` | ${r.status} | ${r.startedAt ?? ""} | ${fmtDuration(r.durationMs)} | ${r.inputTokens ?? 0}/${r.outputTokens ?? 0}${r.cachedTokens ? ` (${r.cachedTokens} cached)` : ""} | ${r.costUsd !== undefined ? `$${r.costUsd.toFixed(4)}` : ""} | ${note} |`);
+      out.push(`| \`${r.id}\` | ${pod} | ${r.status} | ${r.startedAt ?? ""} | ${fmtDuration(r.durationMs)} | ${r.inputTokens ?? 0}/${r.outputTokens ?? 0}${r.cachedTokens ? ` (${r.cachedTokens} cached)` : ""} | ${r.costUsd !== undefined ? `$${r.costUsd.toFixed(4)}` : ""} | ${note} |`);
     }
     out.push("");
   }
@@ -500,7 +508,8 @@ export function formatChatDebugMarkdown(snapshot: ChatDebugSnapshot): string {
   out.push("");
   if (!s.messages.length) out.push("_No messages._");
   for (const m of s.messages) {
-    const head = [`### ${m.authorName || m.authorType} (${m.authorType})`, m.at, `\`${m.id}\``, m.runId && `run \`${m.runId}\``, m.status && `**${m.status}**`].filter(Boolean);
+    const msgPod = m.podName ? oneLine(m.podName, 80) : m.podId ? `\`${m.podId}\`` : undefined;
+    const head = [`### ${m.authorName || m.authorType} (${m.authorType})`, m.at, msgPod && `pod ${msgPod}`, `\`${m.id}\``, m.runId && `run \`${m.runId}\``, m.status && `**${m.status}**`].filter(Boolean);
     out.push(head.join(" · "));
     out.push("");
     if (m.content.trim()) out.push(clip(m.content));

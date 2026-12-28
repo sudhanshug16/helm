@@ -4,9 +4,11 @@ import type { HelmCore, SyncCursor } from "@helm/core";
 import {
   DEFAULT_USER_STORAGE_QUOTA_BYTES,
   HubFleetSyncStatusSchema,
+  HubMeshDirectoryResponseSchema,
   type HubActiveTransfer,
   type HubCloudFolderStatus,
   type HubFleetSyncStatus,
+  type HubMeshDirectoryResponse,
   type HubSyncFileEntry,
   type HubSyncFileNamespace,
   type OpLogEntry,
@@ -46,6 +48,19 @@ export interface HubSyncRunResult {
   status: HubCloudFolderStatus;
 }
 
+export interface HubMeshSyncHooks {
+  getSelfInfo: () => {
+    podName: string;
+    advertiseUrl: string;
+    tailscaleIp?: string;
+    os: string;
+    arch: string;
+    version: string;
+    currentMeshToken: string;
+  };
+  applyDirectory: (directory: HubMeshDirectoryResponse) => Promise<void> | void;
+}
+
 export interface HubSyncRelayDeps {
   core: HelmCore;
   secrets: SecretStore;
@@ -57,6 +72,8 @@ export interface HubSyncRelayDeps {
   fetch?: typeof fetch;
   logger?: Logger;
   onOpsApplied?: (count: number) => void;
+  /** Automatic account-scoped pod mesh discovery via Helm Hub. */
+  mesh?: HubMeshSyncHooks;
 }
 
 const SYNC_KEY_SECRET_NAME = "hub_sync_key";
@@ -72,6 +89,7 @@ export class HubSyncRelay {
   private initialTimer?: ReturnType<typeof setTimeout>;
   private running = false;
   private inflight?: Promise<HubSyncRunResult>;
+  private meshInflight?: Promise<HubMeshDirectoryResponse | null>;
   private syncKeyCache?: string;
 
   private lastSyncedAt: string | null = null;
@@ -129,7 +147,14 @@ export class HubSyncRelay {
     const kick = () => {
       if (!this.running) return;
       const cfg = this.deps.hubClient.getConfig();
-      if (!cfg.enabled || cfg.syncData === false || !this.deps.hubClient.getActiveConnection()) return;
+      if (!cfg.enabled || !this.deps.hubClient.getActiveConnection()) return;
+      if (cfg.syncData === false) {
+        // Auto-mesh still runs whenever Hub is connected, even if data/file sync is paused.
+        void this.announceMesh().catch((err) => {
+          this.deps.logger?.warn("hub auto-mesh announce failed", { error: errorMessage(err) });
+        });
+        return;
+      }
       void this.syncNow().catch((err) => {
         this.lastError = errorMessage(err);
         this.deps.logger?.warn("hub sync relay tick failed", { error: this.lastError });
@@ -165,6 +190,47 @@ export class HubSyncRelay {
     });
     this.inflight = run;
     return run;
+  }
+
+  /**
+   * Announce this pod to the user's Helm Hub account (`POST /api/mesh/announce`), adopt the
+   * account's canonical mesh token, and discover peer pods on the same account automatically.
+   * Silently returns `null` when Hub is unconfigured or runs an older Hub without `/api/mesh/announce`.
+   */
+  announceMesh(): Promise<HubMeshDirectoryResponse | null> {
+    if (!this.deps.mesh) return Promise.resolve(null);
+    if (this.meshInflight) return this.meshInflight;
+    const conn = this.deps.hubClient.getActiveConnection();
+    if (!conn) return Promise.resolve(null);
+    const task = this.runMeshAnnounce(conn).finally(() => {
+      if (this.meshInflight === task) this.meshInflight = undefined;
+    });
+    this.meshInflight = task;
+    return task;
+  }
+
+  private async runMeshAnnounce(conn: { url: string; apiKey: string }): Promise<HubMeshDirectoryResponse | null> {
+    const hooks = this.deps.mesh;
+    if (!hooks) return null;
+    const self = hooks.getSelfInfo();
+    const { status, data } = await this.hubJson<unknown>(conn, "/api/mesh/announce", {
+      method: "POST",
+      body: {
+        podId: this.deps.core.podId,
+        podName: self.podName,
+        advertiseUrl: self.advertiseUrl,
+        ...(self.tailscaleIp ? { tailscaleIp: self.tailscaleIp } : {}),
+        os: self.os,
+        arch: self.arch,
+        version: self.version,
+        ...(self.currentMeshToken.length >= 16 ? { currentMeshToken: self.currentMeshToken } : {}),
+      },
+      allowStatus: [404, 405],
+    });
+    if (status === 404 || status === 405) return null;
+    const parsed = HubMeshDirectoryResponseSchema.parse(data);
+    await hooks.applyDirectory(parsed);
+    return parsed;
   }
 
   /** Fetch live fleet-wide transfer state and 20 GB storage quota usage from Helm Hub. */
@@ -620,6 +686,12 @@ export class HubSyncRelay {
     }
     const cfg = this.deps.hubClient.getConfig();
     try {
+      // Account-scoped auto-mesh discovery (non-fatal so older Hub servers still sync data cleanly).
+      if (this.deps.mesh) {
+        await this.announceMesh().catch((err) => {
+          this.deps.logger?.warn("hub auto-mesh announce failed", { error: errorMessage(err) });
+        });
+      }
       const opLog = await this.syncOpLog(conn);
       const secrets = await this.syncSecrets(conn);
       const transport = this.fileTransport(conn);

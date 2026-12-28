@@ -39,6 +39,8 @@ export interface StreamSnapshot {
   /** Why the last chat list download failed (a new object per failure). */
   threadsError?: { message: string };
   badges: Badges;
+  /** Display names for known pods (`mesh.pods.list`), kept stable across ticks unless changed. */
+  podNamesById: Record<string, string>;
   summaryAt?: number;
 }
 
@@ -128,7 +130,7 @@ export class HelmStreamStore {
   private empty(revision: number): StreamSnapshot {
     return {
       revision, streamingByThread: {}, activeRunsByThread: {}, lastRunByThread: {},
-      pendingSecrets: [], threads: {}, badges: emptyBadges,
+      pendingSecrets: [], threads: {}, badges: emptyBadges, podNamesById: {},
     };
   }
 
@@ -483,9 +485,10 @@ export class HelmStreamStore {
     const pod = this.pod.getSnapshot();
     if (pod.state !== "online") return;
     const revision = pod.revision;
-    const [secrets, runs] = await Promise.allSettled([
+    const [secrets, runs, meshPods] = await Promise.allSettled([
       this.pod.callSystem("secrets.requests.list", { status: ["pending"] }),
       this.pod.rpc("runs.list", { status: [...ACTIVE_RUN_STATUSES], limit: 50 }),
+      this.pod.rpc("mesh.pods.list", {}),
     ]);
     if (this.pod.getSnapshot().revision !== revision || this.snapshot.revision !== revision) return;
     let state = this.snapshot;
@@ -506,6 +509,16 @@ export class HelmStreamStore {
         ...state, activeRunsByThread, streamingByThread,
         lastRunByThread: { ...state.lastRunByThread, ...activeRunsByThread },
       };
+    }
+    if (meshPods.status === "fulfilled") {
+      const nextNames: Record<string, string> = { ...(meshPods.value.podNames ?? {}) };
+      for (const entry of meshPods.value.pods) {
+        if (entry.name.trim()) nextNames[entry.id] = entry.name.trim();
+      }
+      const prev = state.podNamesById;
+      const keys = Object.keys(nextNames);
+      const unchanged = keys.length === Object.keys(prev).length && keys.every((k) => prev[k] === nextNames[k]);
+      if (!unchanged) state = { ...state, podNamesById: nextNames };
     }
     this.set(withBadges({ ...state, summaryAt: Date.now() }));
   }
@@ -595,4 +608,16 @@ export function usePendingSecrets(store: HelmStreamStore, threadId?: string): Se
 
 export function useBadges(store: HelmStreamStore): Badges {
   return useStreamSnapshot(store).badges;
+}
+
+/** Resolve a `podId` to a display name on Mobile (phones never run `helmd`, so always show the machine name). */
+export function resolveMobilePodLabel(
+  podId: string | undefined,
+  podNamesById: Record<string, string>,
+  savedPods: readonly { podId?: string; name?: string }[] = [],
+): string | undefined {
+  if (!podId) return undefined;
+  const name = podNamesById[podId]?.trim() || savedPods.find((p) => p.podId === podId && p.name?.trim())?.name?.trim();
+  if (name) return name;
+  return podId.length > 14 ? `${podId.slice(0, 12)}…` : podId;
 }

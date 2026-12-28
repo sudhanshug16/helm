@@ -437,6 +437,27 @@ CREATE INDEX IF NOT EXISTS idx_hub_cloud_pods_host ON hub_cloud_pods(host_id, st
 ALTER TABLE hub_users ADD COLUMN storage_quota_bytes INTEGER;
 `,
   },
+  {
+    // Automatic account-scoped pod mesh: one canonical mesh token per Hub user + peer directory.
+    version: 12,
+    sql: `
+ALTER TABLE hub_users ADD COLUMN mesh_token TEXT;
+
+CREATE TABLE IF NOT EXISTS hub_mesh_peers (
+  user_id TEXT NOT NULL REFERENCES hub_users(id) ON DELETE CASCADE,
+  pod_id TEXT NOT NULL,
+  pod_name TEXT NOT NULL DEFAULT '',
+  advertise_url TEXT NOT NULL DEFAULT '',
+  tailscale_ip TEXT,
+  os TEXT,
+  arch TEXT,
+  version TEXT,
+  last_seen_at TEXT NOT NULL,
+  PRIMARY KEY (user_id, pod_id)
+);
+CREATE INDEX IF NOT EXISTS idx_hub_mesh_peers_user ON hub_mesh_peers(user_id, last_seen_at DESC);
+`,
+  },
 ];
 
 export const nowIso = (): string => new Date().toISOString();

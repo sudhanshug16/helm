@@ -305,7 +305,13 @@ export const DaemonMethods = {
   "debug.inspectChat": system(DaemonSystemMethods["debug.inspectChat"], (p, d) => inspectChat(d, p.ref)),
   "debug.publishChat": system(DaemonSystemMethods["debug.publishChat"], (p, d) => publishChatDebug(d, p.ref)),
   "hub.status": system(DaemonSystemMethods["hub.status"], (_p, d) => d.hubClient.getStatus()),
-  "hub.configure": system(DaemonSystemMethods["hub.configure"], (p, d) => d.hubClient.configure(p.config)),
+  "hub.configure": system(DaemonSystemMethods["hub.configure"], async (p, d) => {
+    const status = await d.hubClient.configure(p.config);
+    if (status.configured && status.config.enabled) {
+      void d.hubSync.announceMesh().catch(() => undefined);
+    }
+    return status;
+  }),
   "hub.test": system(DaemonSystemMethods["hub.test"], (p, d) => d.hubClient.testConnection(p.config)),
   "hub.syncNow": system(DaemonSystemMethods["hub.syncNow"], (_p, d) => d.hubClient.syncNow()),
   "hub.template.get": system(DaemonSystemMethods["hub.template.get"], (_p, d) => d.hubTemplateGet()),

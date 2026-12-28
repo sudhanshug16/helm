@@ -240,6 +240,7 @@ export class SyncManager implements BrowserPeerDirectory {
     const existing = this.peers.get(url);
     if (!existing) this.peers.set(url, { baseUrl: url, failures: 0, cursor: {}, source });
     else if (source === "manual" && existing.source !== "config") existing.source = "manual";
+    else if (source === "hub" && existing.source === "heartbeat") existing.source = "hub";
     return true;
   }
 

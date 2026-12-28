@@ -288,8 +288,8 @@ export const MeshPeerState = z.object({
   lastOkAt: z.string().optional(),
   lastError: z.string().optional(),
   failures: z.number().int(),
-  /** config: HELM_PEERS / --peers · manual: added from the UI / `helmd join` · heartbeat: learned from a peer · tailscale: discovered. */
-  source: z.enum(["config", "manual", "heartbeat", "tailscale"]),
+  /** config: HELM_PEERS / --peers · manual: added from the UI / `helmd join` · heartbeat: learned from a peer · tailscale: discovered · hub: auto-paired via Helm Hub account. */
+  source: z.enum(["config", "manual", "heartbeat", "tailscale", "hub"]),
 });
 export type MeshPeerState = z.infer<typeof MeshPeerState>;
 export const MeshSyncStats = z.object({ pulled: z.number().int(), pushed: z.number().int() });
@@ -1464,7 +1464,15 @@ export const RpcMethods = {
   "connectors.delete": method(z.object({ id: ConnectorId }), Ok, "Delete a connector."),
 
   /* mesh */
-  "mesh.pods.list": method(Empty, z.object({ pods: z.array(PodNode) }), "List known pods."),
+  "mesh.pods.list": method(
+    Empty,
+    z.object({
+      pods: z.array(PodNode),
+      /** Display names for all known pods (live mesh peers + replicated `mesh.pod.*` identities). */
+      podNames: z.record(z.string(), z.string()).optional(),
+    }),
+    "List known pods.",
+  ),
 } as const;
 
 export type RpcMethodMap = typeof RpcMethods;

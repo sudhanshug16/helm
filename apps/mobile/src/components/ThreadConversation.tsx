@@ -5,8 +5,8 @@ import {
   ActiveRunBar, LiveMessageBubble, MessageBubble, RunFailedBanner, SecretRequestCard, VoiceComposer,
 } from "./ThreadPrimitives";
 import { Banner, Button, EmptyState, useUi } from "./ui";
-import { errorText, streamStore, useHelm, useThreadLive } from "../lib/helm";
-import type { LiveStream } from "../lib/stream-store";
+import { errorText, streamStore, useHelm, usePodNames, useThreadLive } from "../lib/helm";
+import { resolveMobilePodLabel, type LiveStream } from "../lib/stream-store";
 import { useThemeColors } from "../lib/theme";
 import { mergeMessages, messageDetails, messagePage } from "../lib/tool-preview";
 
@@ -28,7 +28,9 @@ export function ThreadConversation({ threadId, roleName, topContent, readOnly = 
 }) {
   const c = useThemeColors();
   const s = useUi();
-  const { pod, connection } = useHelm();
+  const { pod, connection, pods } = useHelm();
+  const podNamesById = usePodNames();
+  const machineLabelFor = useCallback((podId?: string) => resolveMobilePodLabel(podId, podNamesById, pods), [podNamesById, pods]);
   const live = connection.state === "online";
   const threadLive = useThreadLive(threadId);
   const initial = pod.cached("threads.messages", messagePage(threadId));
@@ -208,16 +210,17 @@ export function ThreadConversation({ threadId, roleName, topContent, readOnly = 
         }
         renderItem={({ item }) => item.kind === "live"
           ? <LiveMessageBubble live={item.live} roleName={roleName} />
-          : <MessageBubble message={item.message} roleName={item.message.authorType === "agent" ? roleName : undefined} onLoadDetails={loadDetails} />}
+          : <MessageBubble message={item.message} roleName={item.message.authorType === "agent" ? roleName : undefined}
+              machineLabel={machineLabelFor(item.message.podId)} onLoadDetails={loadDetails} />}
         initialNumToRender={16}
         windowSize={11}
       />
       <View style={{ paddingHorizontal: 12, gap: 8, paddingBottom: activeRun || failedRun || error || !live || readOnly ? 8 : 0 }}>
         {activeRun && (
-          <ActiveRunBar run={activeRun} activeToolName={threadLive.activeToolName} cancelling={cancelling} onCancel={() => void cancelRun()} />
+          <ActiveRunBar run={activeRun} activeToolName={threadLive.activeToolName} machineLabel={machineLabelFor(activeRun.podId)} cancelling={cancelling} onCancel={() => void cancelRun()} />
         )}
         {failedRun && (
-          <RunFailedBanner run={failedRun} retrying={retrying} onRetry={() => void retry()} onDismiss={() => setDismissedRunId(failedRun.id)} />
+          <RunFailedBanner run={failedRun} machineLabel={machineLabelFor(failedRun.podId)} retrying={retrying} onRetry={() => void retry()} onDismiss={() => setDismissedRunId(failedRun.id)} />
         )}
         {error && <Banner tone="red" title="Something went wrong" body={error} onDismiss={() => setError(undefined)} />}
         {!live && <Banner tone="gold" title="Pod offline" body={connection.state === "unpaired" ? "Pair a pod to chat." : "Your draft stays in the box. Send it once the pod reconnects."} />}

@@ -53,7 +53,7 @@ import {
 import type { Server, ServerWebSocket } from "bun";
 import { Hono, type Context } from "hono";
 import { mkdirSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { arch, platform, tmpdir } from "node:os";
 import { join } from "node:path";
 import { discoverAcpAgents } from "./acp/discover";
 import { AcpModelRegistry } from "./acp/models";
@@ -170,6 +170,8 @@ export interface HelmDaemonOptions {
   readGhToken?: () => Promise<string | undefined>;
   /** Report an unhandled HTTP handler error (5xx) to crash reporting (`observability.ts`). */
   reportError?: (error: unknown, context: { method: string; path: string }) => void;
+  /** Test-only: allow loopback `advertiseUrl`s in Hub automatic mesh discovery. */
+  allowLoopbackHubMesh?: boolean;
 }
 
 /** One bound `Bun.serve` listener. */
@@ -607,8 +609,10 @@ export class HelmDaemon {
     });
     registerClipsTools(this.tools, this.clips);
     this.attachments = new AttachmentStore(persistent ? join(this.config.dataDir, "attachments") : join(tmpdir(), `helm-attachments-${crypto.randomUUID()}`));
-    // Zero-config Cloud Pod bootstrap (when HELM_HUB_URL + HELM_HUB_API_KEY are passed by the regional agent).
-    this.hubClient.bootstrapFromEnv(env, this.secrets);
+    // Zero-config Cloud Pod bootstrap (HELM_HUB_URL + HELM_HUB_API_KEY) or prior `helm hub login` (`<dataDir>/hub-cli.json`).
+    if (!this.hubClient.bootstrapFromEnv(env, this.secrets) && persistent) {
+      this.hubClient.bootstrapFromCliCredentials(this.config.dataDir, this.secrets);
+    }
     this.hubSync = new HubSyncRelay({
       core: this.core,
       secrets: this.secrets,
@@ -620,6 +624,24 @@ export class HelmDaemon {
       fetch: opts.fetch,
       logger: this.logger,
       onOpsApplied: () => this.reconcileMesh(),
+      mesh: {
+        getSelfInfo: () => {
+          const advertised = this.advertisedUrl;
+          const allowLoopback = !!this.opts.allowLoopbackHubMesh;
+          const rawOs = platform();
+          const os = rawOs === "darwin" ? "macos" : rawOs === "win32" ? "windows" : "linux";
+          return {
+            podName: this.config.podName,
+            advertiseUrl: !allowLoopback && isLoopbackUrl(advertised) ? "" : advertised,
+            ...(this.tailscaleIp ? { tailscaleIp: this.tailscaleIp } : {}),
+            os,
+            arch: arch() === "arm64" ? "arm64" : "x64",
+            version: HELMD_VERSION,
+            currentMeshToken: this.config.meshToken,
+          };
+        },
+        applyDirectory: (directory) => this.applyHubMeshDirectory(directory),
+      },
     });
     registerDebugTools(this.tools, this);
     registerCoreTools(this.tools, {
@@ -857,9 +879,78 @@ export class HelmDaemon {
         this.logger.warn("could not re-register this pod after binding Tailscale", { error: errorMessage(e) });
       }
       this.syncSharedPods();
+      void this.hubSync.announceMesh().catch(() => undefined);
       return true;
     } finally {
       this.tailscaleChecking = false;
+    }
+  }
+
+  /**
+   * Apply the peer directory returned by Helm Hub (`POST /api/mesh/announce`):
+   * adopt the user's canonical mesh token and automatically wire up every reachable peer pod
+   * signed into the same Helm Hub account (respecting explicitly removed/forgotten peers).
+   */
+  private applyHubMeshDirectory(directory: {
+    meshToken: string;
+    peers: readonly { podId: string; podName: string; advertiseUrl: string }[];
+  }): void {
+    const allowLoopback = !!this.opts.allowLoopbackHubMesh;
+    let tokenChanged = false;
+    if (
+      !this.config.meshTokenPinned &&
+      directory.meshToken &&
+      directory.meshToken.length >= 8 &&
+      directory.meshToken !== this.config.meshToken
+    ) {
+      this.config.meshToken = directory.meshToken;
+      storeMeshToken(this.config.dataDir, directory.meshToken);
+      tokenChanged = true;
+      this.logger.info("adopted canonical mesh token from Helm Hub account");
+    }
+
+    const toSync: string[] = [];
+    let changed = tokenChanged;
+    for (const peer of directory.peers) {
+      if (peer.podId === this.core.podId) continue;
+      if (!peer.advertiseUrl) continue;
+      let url: string;
+      try {
+        url = normalizePodUrl(peer.advertiseUrl);
+      } catch {
+        continue;
+      }
+      if (!allowLoopback && isLoopbackUrl(url)) continue;
+      if (url === this.advertisedUrl || url === this.url) continue;
+      if (this.meshPeers.isForgotten(url, peer.podId)) continue;
+
+      // If this pod's Hub-advertised URL changed (e.g. Tailscale IP rotated), drop stale Hub URLs cleanly.
+      const stale = this.meshPeers.pruneStaleHubPeerUrls(peer.podId, url);
+      for (const oldUrl of stale) this.mesh.removePeer(oldUrl);
+      for (const existing of this.mesh.peerStates()) {
+        if (existing.source === "hub" && existing.podId === peer.podId && existing.baseUrl !== url) {
+          this.mesh.removePeer(existing.baseUrl);
+        }
+      }
+
+      const had = this.mesh.hasPeer(url);
+      if (!this.mesh.addPeer(url, "hub")) continue;
+      this.meshPeers.upsert({
+        url,
+        source: "hub",
+        podId: peer.podId,
+        ...(peer.podName ? { podName: peer.podName } : {}),
+      });
+      if (!had || tokenChanged) {
+        toSync.push(url);
+        changed = true;
+      }
+    }
+
+    if (changed) this.syncSharedPods();
+    for (const url of toSync) {
+      const run = this.mesh.startPeerSync(url);
+      run.done.catch((e) => this.logger.debug("hub auto-mesh peer sync deferred", { peer: url, error: errorMessage(e) }));
     }
   }
 

@@ -161,6 +161,8 @@ export const ThreadMessage = z.object({
   toolCalls: z.array(ToolCall).default([]),
   /** Run that produced this message, for agent-authored messages. */
   runId: RunId.optional(),
+  /** Pod on which this message originated (owner send or agent reply). */
+  podId: PodId.optional(),
   createdAt: Timestamp,
 });
 export type ThreadMessage = z.infer<typeof ThreadMessage>;

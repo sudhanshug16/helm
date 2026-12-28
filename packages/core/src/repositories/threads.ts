@@ -9,6 +9,7 @@ import {
   type AgentId,
   type AuthorType,
   MessageId,
+  type PodId,
   type ProjectId,
   type RunId,
   type TaskId,
@@ -58,6 +59,7 @@ interface ThreadMessageRow {
   attachments_json: string;
   tool_calls_json: string;
   run_id: string | null;
+  pod_id?: string | null;
   copied_from_message_id: string | null;
   created_at: string;
 }
@@ -74,6 +76,7 @@ export interface TaskMessageRow {
   attachments_json: string;
   tool_calls_json: string;
   run_id: string | null;
+  pod_id?: string | null;
   source_ref: string | null;
   created_at: string;
 }
@@ -108,21 +111,24 @@ const messageFromRow = (r: Omit<ThreadMessageRow, "copied_from_message_id">): Th
     attachments: parseJson<Attachment[]>(r.attachments_json, []),
     toolCalls: parseJson<ToolCall[]>(r.tool_calls_json, []),
     runId: opt(r.run_id) as RunId | undefined,
+    podId: opt(r.pod_id ?? null) as PodId | undefined,
     createdAt: r.created_at,
   });
 
-export const taskMessageFromRow = (r: TaskMessageRow): TaskThreadMessage => ({
-  id: r.id as MessageId,
-  taskId: r.task_id as TaskId,
-  threadId: r.thread_id as ThreadId,
-  authorType: r.author_type as AuthorType,
-  authorId: r.author_id,
-  authorName: r.author_name,
-  content: r.content,
-  attachments: parseJson<Attachment[]>(r.attachments_json, []),
-  toolCalls: parseJson<ToolCall[]>(r.tool_calls_json, []),
-  createdAt: r.created_at,
-});
+export const taskMessageFromRow = (r: TaskMessageRow): TaskThreadMessage =>
+  compact({
+    id: r.id as MessageId,
+    taskId: r.task_id as TaskId,
+    threadId: r.thread_id as ThreadId,
+    authorType: r.author_type as AuthorType,
+    authorId: r.author_id,
+    authorName: r.author_name,
+    content: r.content,
+    attachments: parseJson<Attachment[]>(r.attachments_json, []),
+    toolCalls: parseJson<ToolCall[]>(r.tool_calls_json, []),
+    podId: opt(r.pod_id ?? null) as PodId | undefined,
+    createdAt: r.created_at,
+  });
 
 /** The text of a message: what `transcriptAfter` returns. */
 export type TranscriptText = Pick<ThreadMessage, "id" | "authorType" | "authorId" | "authorName" | "content" | "createdAt">;
@@ -130,7 +136,7 @@ export type TranscriptText = Pick<ThreadMessage, "id" | "authorType" | "authorId
 /** A message as the agent prompt reads it. Tool calls are not loaded: read `transcript()` or `listMessages()` for those. */
 export type PromptMessage = Omit<ThreadMessage, "toolCalls">;
 
-const PROMPT_COLUMNS = "id, thread_id, author_type, author_id, author_name, content, attachments_json, run_id, created_at";
+const PROMPT_COLUMNS = "id, thread_id, author_type, author_id, author_name, content, attachments_json, run_id, pod_id, created_at";
 
 const promptMessageFromRow = (r: Omit<ThreadMessageRow, "tool_calls_json" | "copied_from_message_id">): PromptMessage =>
   compact({
@@ -142,6 +148,7 @@ const promptMessageFromRow = (r: Omit<ThreadMessageRow, "tool_calls_json" | "cop
     content: r.content,
     attachments: parseJson<Attachment[]>(r.attachments_json, []),
     runId: opt(r.run_id) as RunId | undefined,
+    podId: opt(r.pod_id ?? null) as PodId | undefined,
     createdAt: r.created_at,
   });
 

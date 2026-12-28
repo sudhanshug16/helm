@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
 import { REPLICATION_EVENT_LIMIT, type HelmStreamEvent, type Thread } from "@helm/protocol";
 import { messageFixture, now, runFixture, secretFixture, taskFixture, threadFixture, toolCallFixture } from "./helpers/fixtures";
-import { HelmStreamStore, selectThreadLive, threadLiveReader, type StreamPod } from "../lib/stream-store";
+import { HelmStreamStore, resolveMobilePodLabel, selectThreadLive, threadLiveReader, type StreamPod } from "../lib/stream-store";
 
 type Snapshot = ReturnType<StreamPod["getSnapshot"]>;
 
@@ -545,5 +545,27 @@ test("a failed list download is retried alone, and not at all when another is wa
   await sleep(80);
   expect(asked("active")).toBe(6);
   unwatch();
+  store.stop();
+});
+
+test("summary refresh learns pod names from mesh.pods.list and resolves machine labels on mobile", async () => {
+  const { pod } = fakePod({
+    "secrets.requests.list": () => ({ items: [] }),
+    "runs.list": () => ({ items: [] }),
+    "mesh.pods.list": () => ({
+      pods: [{ id: "pod_01MAC", name: "sudhanshu-mba.local" }],
+      podNames: { pod_01CLOUD: "cloud-pod" },
+    }),
+  });
+  const store = new HelmStreamStore(pod, 5);
+  store.start();
+  await waitFor(() => Boolean(store.getSnapshot().summaryAt));
+  const names = store.getSnapshot().podNamesById;
+  expect(names).toEqual({ pod_01MAC: "sudhanshu-mba.local", pod_01CLOUD: "cloud-pod" });
+  expect(resolveMobilePodLabel("pod_01MAC", names)).toBe("sudhanshu-mba.local");
+  expect(resolveMobilePodLabel("pod_01CLOUD", names)).toBe("cloud-pod");
+  expect(resolveMobilePodLabel("pod_01SAVED", names, [{ podId: "pod_01SAVED", name: "debian-vm" }])).toBe("debian-vm");
+  expect(resolveMobilePodLabel("pod_01UNKNOWN999999999", names)).toBe("pod_01UNKNOW…");
+  expect(resolveMobilePodLabel(undefined, names)).toBeUndefined();
   store.stop();
 });

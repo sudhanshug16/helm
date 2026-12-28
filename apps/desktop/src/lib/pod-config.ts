@@ -365,3 +365,55 @@ export function activePodName(state: { pods: { id: string; name: string }[]; con
     || podConfig.pods.find((item) => item.baseUrl === origin && item.name)?.name
     || "helmd";
 }
+
+export interface PodMachineLabel {
+  /** `"this machine"` for this computer's local pod, otherwise the pod's display name (or short id). */
+  label: string;
+  /** Detailed hover text (e.g. `This machine (sudhanshu-mba.local)` or `cloud-pod (pod_01...)`). */
+  title: string;
+  isLocal: boolean;
+}
+
+export interface PodLabelState {
+  origin: string;
+  connectedPodId?: string;
+  pods: readonly { id: string; name: string }[];
+  podNames?: Record<string, string>;
+  podConfig?: { pods: readonly { baseUrl: string; podId?: string; name?: string; isLocal?: boolean }[] };
+  podProbes?: Record<string, { podId?: string } | undefined>;
+}
+
+/** Pod id running on this computer, when known (connected via loopback or recorded as a local pod). */
+export function localPodId(state: Pick<PodLabelState, "origin" | "connectedPodId" | "podConfig" | "podProbes">): string | undefined {
+  if (state.connectedPodId && isLoopbackUrl(state.origin)) return state.connectedPodId;
+  for (const entry of state.podConfig?.pods ?? []) {
+    if (!entry.isLocal && !isLoopbackUrl(entry.baseUrl)) continue;
+    const id = entry.podId ?? state.podProbes?.[entry.baseUrl]?.podId;
+    if (id) return id;
+  }
+  return undefined;
+}
+
+/** Resolve any `podId` to its quiet machine label (`"this machine"` for the local computer, else pod name). */
+export function podMachineLabel(podId: string | undefined, state: PodLabelState): PodMachineLabel | undefined {
+  if (!podId) return undefined;
+  const rawName = (
+    state.pods.find((item) => item.id === podId)?.name
+    ?? state.podNames?.[podId]
+    ?? state.podConfig?.pods.find((item) => item.podId === podId && item.name)?.name
+  )?.trim();
+  const localId = localPodId(state);
+  if (localId && podId === localId) {
+    return {
+      label: "this machine",
+      title: rawName ? `This machine (${rawName})` : "This machine",
+      isLocal: true,
+    };
+  }
+  const shortId = podId.length > 14 ? `${podId.slice(0, 12)}…` : podId;
+  return {
+    label: rawName || shortId,
+    title: rawName ? `${rawName} (${podId})` : podId,
+    isLocal: false,
+  };
+}

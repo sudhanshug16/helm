@@ -208,6 +208,13 @@ export function useThreadLive(threadId: string | undefined): ThreadLive {
   return useStoreThreadLive(streamStore, threadId);
 }
 
+const getPodNames = () => streamStore.getSnapshot().podNamesById;
+
+/** Display names of all known pods (`podId -> name`), kept current by stream summary refreshes. */
+export function usePodNames(): Record<string, string> {
+  return useSyncExternalStore(streamStore.subscribe, getPodNames, getPodNames);
+}
+
 export function useBadges(): Badges {
   return useSyncExternalStore(streamStore.subscribe, getBadges, getBadges);
 }

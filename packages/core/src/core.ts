@@ -1094,12 +1094,22 @@ export class HelmCore {
   /* Pods & leases                                                            */
   /* ======================================================================== */
 
+  /** Replicated setting prefix storing each pod's display name (`mesh.pod.<podId>`). */
+  private static readonly POD_IDENTITY_PREFIX = "mesh.pod.";
+
   registerPod(input: RegisterPodInput): PodNode {
     // Heartbeats re-register every few seconds: only a status change is news. A pod whose heartbeat
     // went stale already reads as `offline` here, so its recovery is still announced.
     const before = this.mesh.getPod(input.id)?.status;
     const pod = this.mesh.registerPod(input);
     if (pod.status !== before) this.emit({ type: "pod.status", podId: pod.id, status: pod.status });
+    // Replicate our own pod name through synced settings so peers syncing via Hub (not only direct
+    // Tailscale mesh) and historical messages from offline pods still resolve to a readable name.
+    if (pod.id === this.podId && pod.name.trim()) {
+      const key = `${HelmCore.POD_IDENTITY_PREFIX}${pod.id}`;
+      const existing = this.settings.get<{ name?: unknown } | null>(key, null);
+      if (existing?.name !== pod.name.trim()) this.settings.set(key, { name: pod.name.trim() });
+    }
     return pod;
   }
 
@@ -1107,8 +1117,37 @@ export class HelmCore {
     return this.mesh.heartbeat(podId, status);
   }
 
-  listPods(): { pods: PodNode[] } {
-    return this.mesh.listPods();
+  /** Known pod display names across the live mesh registry and replicated `mesh.pod.*` / `mesh.tabs.*` settings. */
+  podNames(): Record<string, string> {
+    const out: Record<string, string> = {};
+    for (const [key, raw] of Object.entries(this.settings.list("mesh.tabs."))) {
+      const val = raw as { podId?: unknown; podName?: unknown } | null;
+      const id = typeof val?.podId === "string" && val.podId.trim() ? val.podId.trim() : key.slice("mesh.tabs.".length);
+      if (id && typeof val?.podName === "string" && val.podName.trim()) out[id] = val.podName.trim();
+    }
+    for (const [key, raw] of Object.entries(this.settings.list(HelmCore.POD_IDENTITY_PREFIX))) {
+      const val = raw as { name?: unknown } | null;
+      const id = key.slice(HelmCore.POD_IDENTITY_PREFIX.length);
+      if (id && typeof val?.name === "string" && val.name.trim()) out[id] = val.name.trim();
+    }
+    for (const pod of this.mesh.listPods().pods) {
+      if (pod.name.trim()) out[pod.id] = pod.name.trim();
+    }
+    return out;
+  }
+
+  podName(podId: string): string | undefined {
+    const direct = this.mesh.getPod(podId)?.name?.trim();
+    if (direct) return direct;
+    const identity = this.settings.get<{ name?: unknown } | null>(`${HelmCore.POD_IDENTITY_PREFIX}${podId}`, null);
+    if (typeof identity?.name === "string" && identity.name.trim()) return identity.name.trim();
+    const tabs = this.settings.get<{ podName?: unknown } | null>(`mesh.tabs.${podId}`, null);
+    if (typeof tabs?.podName === "string" && tabs.podName.trim()) return tabs.podName.trim();
+    return undefined;
+  }
+
+  listPods(): { pods: PodNode[]; podNames: Record<string, string> } {
+    return { pods: this.mesh.listPods().pods, podNames: this.podNames() };
   }
 
   /** Forget a peer pod from this pod's local registry (never this pod itself). */

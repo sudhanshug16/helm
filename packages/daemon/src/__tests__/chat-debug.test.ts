@@ -67,7 +67,8 @@ describe("chat debug: Agent threads", () => {
     expect(snap.model).toMatchObject({ roleSlug: "helm", provider: "anthropic", harness: "direct-api:anthropic" });
 
     // The live run: status, streamed text and the tool call that is hanging right now.
-    expect(snap.activeRun?.run).toMatchObject({ id: runId, status: "running" });
+    expect(snap.helm.podName).toBe(t.daemon.config.podName);
+    expect(snap.activeRun?.run).toMatchObject({ id: runId, status: "running", podId: t.daemon.core.podId, podName: t.daemon.config.podName });
     expect(snap.activeRun?.harness).toBe("direct-api:anthropic");
     expect(snap.activeRun?.text).toContain("Checking orders");
     const inflight = snap.activeRun?.toolCalls.find((c) => c.id === "toolu_hang");
@@ -75,9 +76,11 @@ describe("chat debug: Agent threads", () => {
     expect((inflight?.input as { apiKey: string }).apiKey).toMatch(/^\[redacted \d+ chars\]$/);
     expect(result.markdown).toContain("**In-flight tool call:**");
     expect(result.markdown).toContain("- ⏳ `test_debug_hang` · **running**");
+    expect(result.markdown).toContain(t.daemon.config.podName);
 
     // Transcript + logs.
-    expect(snap.messages.some((m) => m.authorType === "owner" && m.content.includes("Find orders"))).toBe(true);
+    const ownerMsg = snap.messages.find((m) => m.authorType === "owner" && m.content.includes("Find orders"));
+    expect(ownerMsg).toMatchObject({ podId: t.daemon.core.podId, podName: t.daemon.config.podName });
     expect(snap.logs.map((l) => l.msg)).toContain("tool call slow");
     expect(snap.logs.map((l) => l.msg)).not.toContain("unrelated line");
 

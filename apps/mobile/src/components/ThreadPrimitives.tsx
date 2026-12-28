@@ -161,8 +161,8 @@ export function runStatusLabel(run: Pick<AgentRun, "status">, activeToolName?: s
 }
 
 /** Active run status with a live elapsed timer and Stop (`runs.cancel`). */
-export function ActiveRunBar({ run, activeToolName, onCancel, cancelling = false }: {
-  run: AgentRun; activeToolName?: string; onCancel?: () => void; cancelling?: boolean;
+export function ActiveRunBar({ run, activeToolName, machineLabel, onCancel, cancelling = false }: {
+  run: AgentRun; activeToolName?: string; machineLabel?: string; onCancel?: () => void; cancelling?: boolean;
 }) {
   const c = useThemeColors();
   const [mountedAt] = useState(() => Date.now());
@@ -174,6 +174,7 @@ export function ActiveRunBar({ run, activeToolName, onCancel, cancelling = false
     <View accessibilityLiveRegion="polite" style={{ flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 8, paddingHorizontal: 12, borderRadius: 12, borderWidth: 1, borderColor: tone + "55", backgroundColor: c.panel }}>
       <StatusDot color={tone} pulse />
       <Text numberOfLines={1} style={{ flex: 1, color: c.text, fontSize: 13, fontWeight: "700" }}>{runStatusLabel(run, activeToolName)}</Text>
+      {machineLabel ? <Text numberOfLines={1} style={{ color: c.muted, fontSize: 11, maxWidth: 110 }}>{machineLabel}</Text> : null}
       <Text style={{ color: c.muted, fontSize: 12, fontVariant: ["tabular-nums"] }}>{formatElapsed(now - (Number.isFinite(started) ? started : mountedAt))}</Text>
       {onCancel && <Button label={cancelling ? "Stopping…" : "Stop"} size="sm" tone="danger" disabled={cancelling} onPress={onCancel} />}
     </View>
@@ -181,13 +182,13 @@ export function ActiveRunBar({ run, activeToolName, onCancel, cancelling = false
 }
 
 /** Shown after a failed run so the owner can re-wake the thread (`run.dispatch`). */
-export function RunFailedBanner({ run, onRetry, retrying = false, onDismiss }: {
-  run: AgentRun; onRetry: () => void; retrying?: boolean; onDismiss?: () => void;
+export function RunFailedBanner({ run, machineLabel, onRetry, retrying = false, onDismiss }: {
+  run: AgentRun; machineLabel?: string; onRetry: () => void; retrying?: boolean; onDismiss?: () => void;
 }) {
   return (
     <Banner
       tone="red"
-      title="The agent run failed"
+      title={machineLabel ? `Agent run failed · ${machineLabel}` : "The agent run failed"}
       body={run.error}
       onDismiss={onDismiss}
       action={<View style={{ flexDirection: "row" }}><Button label="Retry" size="sm" tone="danger" loading={retrying} onPress={onRetry} /></View>}
@@ -287,10 +288,12 @@ function TypingDots() {
 }
 
 /** One message bubble (owner right, agent left, system centered) with markdown, tool calls and attachments. */
-export const MessageBubble = memo(function MessageBubble({ message, streaming = false, roleName, onLoadDetails }: {
+export const MessageBubble = memo(function MessageBubble({ message, streaming = false, roleName, machineLabel, onLoadDetails }: {
   message: { id: string } & Pick<ThreadMessage, "authorType" | "authorName" | "content" | "createdAt"> & Partial<Pick<ThreadMessage, "attachments" | "toolCalls">>;
   streaming?: boolean;
   roleName?: string;
+  /** Human-facing name of the machine/pod where this message originated. */
+  machineLabel?: string;
   /** Loads tool values the message came without. Must be stable, or every bubble re-renders. */
   onLoadDetails?: (messageId: MessageId) => Promise<void>;
 }) {
@@ -346,10 +349,11 @@ export const MessageBubble = memo(function MessageBubble({ message, streaming = 
           </View>
         )}
       </Pressable>
-      <View style={{ flexDirection: "row", gap: 10, paddingHorizontal: 4, alignItems: "center" }}>
+      <View style={{ flexDirection: "row", gap: 6, paddingHorizontal: 4, alignItems: "center", flexWrap: "wrap" }}>
         {!streaming && <Text style={{ color: c.muted, fontSize: 11 }}>{formatTime(message.createdAt)}</Text>}
+        {!streaming && machineLabel ? <Text numberOfLines={1} style={{ color: c.muted, fontSize: 11, maxWidth: 160 }}>· {machineLabel}</Text> : null}
         {!streaming && message.content ? (
-          <Pressable accessibilityRole="button" accessibilityLabel="Copy message" hitSlop={8} onPress={copy}>
+          <Pressable accessibilityRole="button" accessibilityLabel="Copy message" hitSlop={8} onPress={copy} style={{ marginLeft: 4 }}>
             <Text style={{ color: copied ? c.green : c.muted, fontSize: 11, fontWeight: "700" }}>{copied ? "Copied" : "Copy"}</Text>
           </Pressable>
         ) : null}

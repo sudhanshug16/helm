@@ -6,6 +6,7 @@ import {
   type HubCloudPod,
   type HubCloudPodStatus,
   type HubCloudRegionInfo,
+  type HubMeshPeer,
   type HubSyncFileEntry,
   type HubSyncFileNamespace,
   type OpLogEntry,
@@ -110,6 +111,31 @@ interface CloudPodRow {
   updated_at: string;
 }
 
+interface MeshPeerRow {
+  user_id: string;
+  pod_id: string;
+  pod_name: string;
+  advertise_url: string;
+  tailscale_ip: string | null;
+  os: string | null;
+  arch: string | null;
+  version: string | null;
+  last_seen_at: string;
+}
+
+function toMeshPeer(r: MeshPeerRow): HubMeshPeer {
+  return {
+    podId: r.pod_id,
+    podName: r.pod_name,
+    advertiseUrl: r.advertise_url,
+    tailscaleIp: r.tailscale_ip,
+    os: r.os,
+    arch: r.arch,
+    version: r.version,
+    lastSeenAt: r.last_seen_at,
+  };
+}
+
 function toSyncFile(r: SyncFileRow): HubSyncFileEntry {
   return {
     namespace: r.namespace,
@@ -173,6 +199,80 @@ export class HubSyncCloudStore {
       .run({ id: userId, key, now: nowIso() });
     const reread = this.db.query("SELECT sync_key FROM hub_users WHERE id = ?").get(userId) as { sync_key: string | null } | null;
     return reread?.sync_key ?? key;
+  }
+
+  /**
+   * Return (or lazily initialize) the user's canonical mesh token so every pod signed into the
+   * same Helm Hub account joins one mesh automatically. When `preferredToken` is supplied by the
+   * first pod on an already-paired mesh, Hub adopts it so existing pairings stay intact.
+   */
+  ensureUserMeshToken(userId: string, preferredToken?: string): string {
+    const row = this.db.query("SELECT mesh_token FROM hub_users WHERE id = ?").get(userId) as { mesh_token: string | null } | null;
+    if (row?.mesh_token) return row.mesh_token;
+    const cleaned = preferredToken?.trim();
+    const candidate = cleaned && cleaned.length >= 16 && !/\s/.test(cleaned)
+      ? cleaned
+      : `hmt_${randomBytes(32).toString("base64url")}`;
+    this.db
+      .query("UPDATE hub_users SET mesh_token = $token, updated_at = $now WHERE id = $id AND (mesh_token IS NULL OR mesh_token = '')")
+      .run({ id: userId, token: candidate, now: nowIso() });
+    const reread = this.db.query("SELECT mesh_token FROM hub_users WHERE id = ?").get(userId) as { mesh_token: string | null } | null;
+    return reread?.mesh_token ?? candidate;
+  }
+
+  upsertMeshPeer(
+    userId: string,
+    peer: {
+      podId: string;
+      podName: string;
+      advertiseUrl: string;
+      tailscaleIp?: string | null;
+      os?: string | null;
+      arch?: string | null;
+      version?: string | null;
+    },
+  ): HubMeshPeer {
+    const now = nowIso();
+    this.db
+      .query(
+        `INSERT INTO hub_mesh_peers
+           (user_id, pod_id, pod_name, advertise_url, tailscale_ip, os, arch, version, last_seen_at)
+         VALUES ($user, $podId, $podName, $advertiseUrl, $tailscaleIp, $os, $arch, $version, $now)
+         ON CONFLICT(user_id, pod_id) DO UPDATE SET
+           pod_name = CASE WHEN excluded.pod_name <> '' THEN excluded.pod_name ELSE hub_mesh_peers.pod_name END,
+           advertise_url = excluded.advertise_url,
+           tailscale_ip = excluded.tailscale_ip,
+           os = COALESCE(excluded.os, hub_mesh_peers.os),
+           arch = COALESCE(excluded.arch, hub_mesh_peers.arch),
+           version = COALESCE(excluded.version, hub_mesh_peers.version),
+           last_seen_at = excluded.last_seen_at`,
+      )
+      .run({
+        user: userId,
+        podId: peer.podId,
+        podName: peer.podName,
+        advertiseUrl: peer.advertiseUrl,
+        tailscaleIp: peer.tailscaleIp ?? null,
+        os: peer.os ?? null,
+        arch: peer.arch ?? null,
+        version: peer.version ?? null,
+        now,
+      });
+    const row = this.db
+      .query("SELECT * FROM hub_mesh_peers WHERE user_id = ? AND pod_id = ?")
+      .get(userId, peer.podId) as MeshPeerRow;
+    return toMeshPeer(row);
+  }
+
+  listMeshPeers(userId: string): HubMeshPeer[] {
+    const rows = this.db
+      .query("SELECT * FROM hub_mesh_peers WHERE user_id = ? ORDER BY last_seen_at DESC, pod_id ASC")
+      .all(userId) as MeshPeerRow[];
+    return rows.map(toMeshPeer);
+  }
+
+  deleteMeshPeer(userId: string, podId: string): boolean {
+    return this.db.query("DELETE FROM hub_mesh_peers WHERE user_id = ? AND pod_id = ?").run(userId, podId).changes > 0;
   }
 
   getUserPreferredRegion(userId: string): string | null {

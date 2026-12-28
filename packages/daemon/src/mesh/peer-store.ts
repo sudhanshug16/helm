@@ -7,7 +7,7 @@ export const MESH_PEERS_FILE = "mesh-peers.json";
 
 const StoredPeer = z.object({
   url: z.string(),
-  source: z.enum(["manual", "heartbeat"]).default("manual"),
+  source: z.enum(["manual", "heartbeat", "hub"]).default("manual"),
   podId: z.string().optional(),
   podName: z.string().optional(),
   addedAt: z.string().optional(),
@@ -64,12 +64,28 @@ export class MeshPeerStore {
     const existing = this.data.peers.find((p) => p.url === url);
     if (existing) {
       if (peer.source === "manual") existing.source = "manual";
+      else if (peer.source === "hub" && existing.source === "heartbeat") existing.source = "hub";
       if (peer.podId) existing.podId = peer.podId;
       if (peer.podName) existing.podName = peer.podName;
     } else {
       this.data.peers.push({ ...peer, url, addedAt: peer.addedAt ?? new Date().toISOString() });
     }
     this.save();
+  }
+
+  /** Remove stale Hub-discovered URLs for `podId` when its advertised IP changes (without forgetting the pod). */
+  pruneStaleHubPeerUrls(podId: string, keepUrl: string): string[] {
+    const keep = trim(keepUrl);
+    const removed: string[] = [];
+    this.data.peers = this.data.peers.filter((p) => {
+      if (p.source === "hub" && p.podId === podId && p.url !== keep) {
+        removed.push(p.url);
+        return false;
+      }
+      return true;
+    });
+    if (removed.length) this.save();
+    return removed;
   }
 
   /** Remove matching peers and remember them as forgotten. Returns removed URLs. */

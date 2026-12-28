@@ -48,6 +48,8 @@ function downgradeToV1(path: string): void {
     ALTER TABLE memory_facts DROP COLUMN scope_project_id;
     ALTER TABLE memory_episodes DROP COLUMN project_id;
     ALTER TABLE task_messages DROP COLUMN tool_calls_json;
+    ALTER TABLE task_messages DROP COLUMN pod_id;
+    ALTER TABLE thread_messages DROP COLUMN pod_id;
     DROP TABLE IF EXISTS projects;
     DROP TABLE IF EXISTS allowance_uses;
     DROP TABLE IF EXISTS local_connector_status;
@@ -103,6 +105,7 @@ describe("migration v1 → latest", () => {
     const kept = migrated.getTask(task.id).task;
     expect(kept).toMatchObject({ title: "Imported checkout bug", domain: "ops" });
     expect(kept.projectId).toBeUndefined();
+    expect(migrated.listTaskMessages(task.id)[0]?.podId).toBe(podId);
     expect(kept.origin).toBeUndefined();
     expect(migrated.listDecisions().items[0]?.projectId).toBeUndefined();
     expect(migrated.memory.getCurrentFacts()[0]).toMatchObject({ entity: "acme", object: "enterprise" });

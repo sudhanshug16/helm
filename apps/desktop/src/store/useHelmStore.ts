@@ -132,6 +132,8 @@ interface Snapshot {
   /** Unified memory: Matters, most recently active first (archived ones included once seen). */
   matters: Matter[];
   pods: PodNode[];
+  /** Display names for all known pods (live peers + replicated `mesh.pod.*` identities). */
+  podNames: Record<string, string>;
   connectors: ConnectorConfig[];
   rules: EventRoutingRule[];
   events: InboundEvent[];
@@ -155,7 +157,7 @@ interface Snapshot {
 
 const emptySnapshot = (): Snapshot => ({
   projects: [], skills: [], tasks: [], threads: [], threadLinks: [], roles: [], defaultRoleId: undefined, runs: [], allRuns: false, habits: [], matters: [],
-  pods: [], connectors: [], rules: [], events: [], quiet: QuietTimeConfig.parse({}),
+  pods: [], podNames: {}, connectors: [], rules: [], events: [], quiet: QuietTimeConfig.parse({}),
   syncProgress: {}, updateStatus: null, mcpServers: [], secretRequests: [], t3Watches: [],
   webApps: [], browserTabs: [], browserEngine: undefined, browserError: undefined,
 });
@@ -897,7 +899,10 @@ export async function snapshotParts(
       return { secretRequests: items.filter((item) => item.status === "pending") };
     },
     // These may fail quietly: status that events or their own page bring up to date, or a log of recent activity.
-    pods: async () => ({ pods: (await call("mesh.pods.list", {})).pods }),
+    pods: async () => {
+      const res = await call("mesh.pods.list", {});
+      return { pods: res.pods, podNames: res.podNames ?? {} };
+    },
     events: async () => ({ events: (await call("events.list", { limit: 50 })).items }),
     syncProgress: async () => {
       const sync = await rpc.callSystem("mesh.sync_status", {}, signal);

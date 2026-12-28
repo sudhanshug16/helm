@@ -76,12 +76,20 @@ function toolCallOf(c: ToolCall): ChatDebugToolCall {
   };
 }
 
-function runOf(r: AgentRun): ChatDebugRun {
+function podNameOf(d: HelmDaemon, podId: string | undefined): string | undefined {
+  if (!podId) return undefined;
+  return d.core.podName(podId) ?? (podId === d.core.podId ? d.config.podName : undefined);
+}
+
+function runOf(d: HelmDaemon, r: AgentRun): ChatDebugRun {
   const durationMs = durationOf(r.startedAt, r.finishedAt);
+  const podName = podNameOf(d, r.podId);
   return {
     id: r.id,
     status: r.status,
     model: r.model,
+    podId: r.podId,
+    ...(podName ? { podName } : {}),
     ...(r.startedAt ? { startedAt: r.startedAt } : {}),
     ...(r.finishedAt ? { finishedAt: r.finishedAt } : {}),
     ...(durationMs !== undefined ? { durationMs } : {}),
@@ -125,13 +133,19 @@ export function matchingLogLines(entries: DiagLogEntry[], needles: string[], opt
 }
 
 function base(d: HelmDaemon, target: ChatDebugTarget, title: string): Pick<ChatDebugSnapshot, "version" | "uri" | "target" | "title" | "generatedAt" | "helm"> {
+  const podName = podNameOf(d, d.core.podId);
   return {
     version: 1,
     uri: formatChatDebugUri(target),
     target,
     title,
     generatedAt: new Date().toISOString(),
-    helm: { version: HELMD_VERSION, podId: d.core.podId, platform: `${process.platform}-${process.arch}` },
+    helm: {
+      version: HELMD_VERSION,
+      podId: d.core.podId,
+      ...(podName ? { podName } : {}),
+      platform: `${process.platform}-${process.arch}`,
+    },
   };
 }
 
@@ -148,18 +162,6 @@ function threadSnapshot(d: HelmDaemon, target: Extract<ChatDebugTarget, { kind: 
       notes.push(`Task ${thread.taskId} no longer exists.`);
     }
   }
-  const transcript = d.core.threads.transcript(thread.id);
-  if (transcript.length > CHAT_DEBUG_MAX_MESSAGES) notes.push(`Transcript truncated: showing the newest ${CHAT_DEBUG_MAX_MESSAGES} of ${transcript.length} messages.`);
-  const messages: ChatDebugMessage[] = transcript.slice(-CHAT_DEBUG_MAX_MESSAGES).map((m) => ({
-    id: m.id,
-    at: m.createdAt,
-    authorType: m.authorType,
-    authorName: m.authorName || m.authorId,
-    content: m.content,
-    ...(m.runId ? { runId: m.runId } : {}),
-    toolCalls: m.toolCalls.map(toolCallOf),
-  }));
-
   const runs = d.core.runs.list({ threadId: thread.id, limit: CHAT_DEBUG_MAX_RUNS }).items.reverse();
   if (target.runId && !runs.some((r) => r.id === target.runId)) {
     const focused = d.core.runs.get(target.runId);
@@ -168,10 +170,29 @@ function threadSnapshot(d: HelmDaemon, target: Extract<ChatDebugTarget, { kind: 
   }
   if (target.runId) notes.push(`Link focuses on run ${target.runId}.`);
   const runIds = new Set(runs.map((r) => r.id));
+  const runPodById = new Map<string, string>(runs.map((r) => [r.id, r.podId]));
+
+  const transcript = d.core.threads.transcript(thread.id);
+  if (transcript.length > CHAT_DEBUG_MAX_MESSAGES) notes.push(`Transcript truncated: showing the newest ${CHAT_DEBUG_MAX_MESSAGES} of ${transcript.length} messages.`);
+  const messages: ChatDebugMessage[] = transcript.slice(-CHAT_DEBUG_MAX_MESSAGES).map((m) => {
+    const podId = m.podId ?? (m.runId ? (runPodById.get(m.runId) ?? d.core.runs.get(m.runId)?.podId) : undefined);
+    const podName = podNameOf(d, podId);
+    return {
+      id: m.id,
+      at: m.createdAt,
+      authorType: m.authorType,
+      authorName: m.authorName || m.authorId,
+      content: m.content,
+      ...(m.runId ? { runId: m.runId } : {}),
+      ...(podId ? { podId } : {}),
+      ...(podName ? { podName } : {}),
+      toolCalls: m.toolCalls.map(toolCallOf),
+    };
+  });
 
   const live = d.runtime.liveRunSnapshot(thread.id);
   const activeRun: ChatDebugSnapshot["activeRun"] = live && {
-    run: runOf(live.run),
+    run: runOf(d, live.run),
     elapsedMs: Math.max(0, Date.now() - Date.parse(live.run.startedAt ?? new Date().toISOString())),
     text: live.text,
     toolCalls: live.toolCalls.map(toolCallOf),
@@ -206,7 +227,7 @@ function threadSnapshot(d: HelmDaemon, target: Extract<ChatDebugTarget, { kind: 
       updatedAt: thread.updatedAt,
     },
     ...(activeRun ? { activeRun } : {}),
-    runs: runs.map(runOf),
+    runs: runs.map((r) => runOf(d, r)),
     messages,
     decisions,
     secretRequests,

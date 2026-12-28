@@ -1030,6 +1030,29 @@ CREATE TABLE IF NOT EXISTS thread_link_watch_state (
 );
 `;
 
+/**
+ * v18 — track the originating pod (`pod_id`) on both `thread_messages` and `task_messages`.
+ * Derived locally during op projection from the op's HLC pod id (never put inside `op_log`
+ * payload fields, so peers still on v17 accept new message ops without schema errors), and
+ * backfilled for existing rows from `op_log.pod_id` (falling back to `agent_runs.pod_id`).
+ */
+const M018_MESSAGE_POD_ID = `
+ALTER TABLE thread_messages ADD COLUMN pod_id TEXT;
+ALTER TABLE task_messages ADD COLUMN pod_id TEXT;
+UPDATE thread_messages
+  SET pod_id = COALESCE(
+    (SELECT o.pod_id FROM op_log o WHERE o.entity_id = thread_messages.id ORDER BY o.seq ASC LIMIT 1),
+    (SELECT r.pod_id FROM agent_runs r WHERE r.id = thread_messages.run_id)
+  )
+WHERE pod_id IS NULL;
+UPDATE task_messages
+  SET pod_id = COALESCE(
+    (SELECT o.pod_id FROM op_log o WHERE o.entity_id = task_messages.id ORDER BY o.seq ASC LIMIT 1),
+    (SELECT r.pod_id FROM agent_runs r WHERE r.id = task_messages.run_id)
+  )
+WHERE pod_id IS NULL;
+`;
+
 export const MIGRATIONS: readonly Migration[] = [
   { version: 1, name: "core", sql: M001_CORE },
   { version: 2, name: "projects", sql: M002_PROJECTS },
@@ -1086,6 +1109,7 @@ export const MIGRATIONS: readonly Migration[] = [
   { version: 15, name: "pod-local T3 Code MCP run watches", sql: M015_T3_MCP_WATCHES },
   { version: 16, name: "T3 Code watch status and title", sql: M016_T3_WATCH_STATUS },
   { version: 17, name: "project context chats and generic thread links", sql: M017_PROJECTS_AND_THREAD_LINKS },
+  { version: 18, name: "message origin pod id", sql: M018_MESSAGE_POD_ID },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1]?.version ?? 0;

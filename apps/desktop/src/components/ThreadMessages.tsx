@@ -16,6 +16,7 @@ import {
   type MessageCitation,
 } from "../lib/composer-quotes";
 import { dateTime, formatTokenCount, isMac, latestRun, runTokenUsage, shortTime } from "../lib/presentation";
+import { podMachineLabel, type PodMachineLabel } from "../lib/pod-config";
 import { useIsDeveloperMode } from "../lib/dev-mode";
 import { parsePointContext } from "../lib/point-context";
 import {
@@ -599,25 +600,35 @@ function SettledT3Row({ watch, timestamp }: { watch: T3CodeWatch; timestamp: str
 }
 
 
-/** Quiet per-message actions (Copy, Branch, time, optional trailing token usage). Always laid out so revealing them on hover never shifts the transcript. */
-export function MessageActions({ copyText, createdAt, onFork, forking = false, align = "start", className, trailing }: {
-  copyText: string; createdAt: string; onFork?: () => void; forking?: boolean; align?: "start" | "end"; className?: string; trailing?: ReactNode;
+/** Quiet per-message actions (Copy, Branch, time, machine label, optional trailing token usage). Always laid out so revealing them on hover never shifts the transcript. */
+export function MessageActions({ copyText, createdAt, machine, onFork, forking = false, align = "start", className, trailing }: {
+  copyText: string; createdAt: string; machine?: PodMachineLabel; onFork?: () => void; forking?: boolean; align?: "start" | "end"; className?: string; trailing?: ReactNode;
 }) {
   const { copied, copy } = useCopy();
-  const time = <time className="px-1 text-2xs text-fg-3 tnum" dateTime={createdAt} title={dateTime(createdAt)}>{shortTime(createdAt)}</time>;
+  const meta = <span className="inline-flex min-w-0 items-center gap-1 px-1 text-2xs text-fg-3">
+    <time className="shrink-0 tnum" dateTime={createdAt} title={dateTime(createdAt)}>{shortTime(createdAt)}</time>
+    {machine && <>
+      <span aria-hidden className="text-fg-3/60">·</span>
+      <span data-message-machine={machine.isLocal ? "local" : "remote"} className="max-w-[160px] truncate" title={machine.title}>{machine.label}</span>
+    </>}
+  </span>;
   return <div data-message-actions
     className={cx("flex h-6 items-center gap-0.5 opacity-0 transition-opacity duration-150 group-hover/msg:opacity-100 group-focus-within/msg:opacity-100",
       align === "end" ? "justify-end" : "-ml-1.5", copied && "opacity-100", className)}>
-    {align === "end" && time}
+    {align === "end" && meta}
     {copyText.trim() && <button type="button" className={cx(actionButton, copied && "text-ok hover:text-ok")} aria-label={copied ? "Copied message" : "Copy message"}
       title="Copy message" onClick={() => copy(copyText)}>
       {copied ? <><Check size={12} strokeWidth={2.2} /><span>Copied</span></> : <Copy size={12} />}
     </button>}
     {onFork && <button type="button" className={actionButton} title="Branch a side chat from here" aria-label="Branch from this message"
       disabled={forking} onClick={onFork}>{forking ? <Spinner size={11} /> : <GitBranch size={12} />}</button>}
-    {align === "start" && time}
+    {align === "start" && meta}
     {trailing}
   </div>;
+}
+
+function usePodMachineLabel(podId?: string): PodMachineLabel | undefined {
+  return useHelmStore(useShallow((state) => podMachineLabel(podId, state)));
 }
 
 /** Quiet token readout for a finished run (`14.2k tok`); the tooltip breaks it down. Nothing for live or empty runs. */
@@ -727,8 +738,9 @@ export const MessageRow = memo(function MessageRow({ message, fallbackSlug, focu
 }) {
   const isAgent = message.authorType === "agent";
   const slug = useHelmStore((state) => isAgent ? state.roles.find((item) => item.id === message.authorId)?.slug ?? fallbackSlug : undefined);
-  const run = useHelmStore((state) => runToolCount !== undefined && message.runId ? state.runs.find((item) => item.id === message.runId) : undefined);
-  const usage = <RunUsage run={run} toolCount={runToolCount} />;
+  const run = useHelmStore((state) => message.runId ? state.runs.find((item) => item.id === message.runId) : undefined);
+  const machine = usePodMachineLabel(message.podId ?? run?.podId);
+  const usage = runToolCount !== undefined ? <RunUsage run={run} toolCount={runToolCount} /> : undefined;
   const owner = message.authorType === "owner" || message.authorType === "team_member";
   const action = useAction();
   const { tabRef, body, citations, viewContext, pointContext } = useMemo(() => {
@@ -780,7 +792,7 @@ export const MessageRow = memo(function MessageRow({ message, fallbackSlug, focu
         {attachments}
       </div>
       {toolCalls}
-      <MessageActions align="end" className="mt-1" copyText={copyText} createdAt={message.createdAt} onFork={fork} forking={action.busy} />
+      <MessageActions align="end" className="mt-1" copyText={copyText} createdAt={message.createdAt} machine={machine} onFork={fork} forking={action.busy} />
     </article>;
   }
 
@@ -791,7 +803,7 @@ export const MessageRow = memo(function MessageRow({ message, fallbackSlug, focu
     {toolCalls}
     {(body.trim() || !attachments) && <Markdown content={body} className="markdown-chat" cached />}
     {attachments}
-    <MessageActions className="mt-1" copyText={message.content} createdAt={message.createdAt} onFork={fork} forking={action.busy} trailing={usage} />
+    <MessageActions className="mt-1" copyText={message.content} createdAt={message.createdAt} machine={machine} onFork={fork} forking={action.busy} trailing={usage} />
   </article>;
 });
 
@@ -905,13 +917,18 @@ export function ChatWelcome({ slug, title, children, prompts, onPrompt, compact 
 /** Clean error banner + Retry when the thread's most recent run failed. */
 export function FailedRunBanner({ run }: { run: AgentRun }) {
   const retry = useHelmStore((state) => state.retryThread);
+  const machine = usePodMachineLabel(run.podId);
   const action = useAction();
   return <div role="alert" className="flex items-start gap-3 rounded-xl border border-[color-mix(in_srgb,var(--c-bad)_30%,transparent)] bg-bad-soft px-4 py-3 shadow-card">
     <AlertTriangle size={15} className="mt-0.5 shrink-0 text-bad" />
     <div className="min-w-0 flex-1">
       <p className="text-sm font-semibold text-fg">Agent run failed</p>
       <p className="mt-0.5 line-clamp-4 text-sm whitespace-pre-wrap text-fg-2 selectable" title={run.error}>{run.error?.trim() || "The run stopped without an error message."}</p>
-      {run.finishedAt && <p className="mt-1 text-2xs text-fg-3 tnum">{dateTime(run.finishedAt)}</p>}
+      {(run.finishedAt || machine) && <p className="mt-1 flex items-center gap-1.5 text-2xs text-fg-3 tnum">
+        {run.finishedAt && <span>{dateTime(run.finishedAt)}</span>}
+        {run.finishedAt && machine && <span aria-hidden className="text-fg-3/60">·</span>}
+        {machine && <span data-run-machine={machine.isLocal ? "local" : "remote"} title={machine.title}>{machine.label}</span>}
+      </p>}
     </div>
     <button type="button" className="btn h-7 shrink-0 px-2.5 text-xs" disabled={action.busy} onClick={() => void action.run(() => retry(run.threadId))}>
       {action.busy ? <Spinner size={11} /> : <RotateCcw size={12} />} Retry</button>

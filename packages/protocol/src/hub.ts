@@ -1180,3 +1180,38 @@ export const HubCloudPodSchema = z.object({
   updatedAt: z.string(),
 });
 export type HubCloudPod = z.infer<typeof HubCloudPodSchema>;
+
+/* -------------------------------------------------------------------------- */
+/* Account-Scoped Automatic Mesh Discovery                                    */
+/* -------------------------------------------------------------------------- */
+
+export const HubMeshPeerSchema = z.object({
+  podId: z.string().min(1),
+  podName: z.string().default(""),
+  advertiseUrl: z.string().default(""),
+  tailscaleIp: z.string().nullable().optional(),
+  os: z.string().nullable().optional(),
+  arch: z.string().nullable().optional(),
+  version: z.string().nullable().optional(),
+  lastSeenAt: z.string(),
+});
+export type HubMeshPeer = z.infer<typeof HubMeshPeerSchema>;
+
+export const HubMeshAnnounceRequestSchema = z.object({
+  podId: z.string().trim().min(1).max(120),
+  podName: z.string().trim().max(120).default(""),
+  advertiseUrl: z.string().trim().max(500).default(""),
+  tailscaleIp: z.string().trim().max(64).nullable().optional(),
+  os: z.string().trim().max(32).nullable().optional(),
+  arch: z.string().trim().max(32).nullable().optional(),
+  version: z.string().trim().max(64).nullable().optional(),
+  /** Optional current mesh token so the first pod on an existing mesh seeds Hub without disrupting already-paired peers. */
+  currentMeshToken: z.string().trim().min(16).max(256).optional(),
+});
+export type HubMeshAnnounceRequest = z.infer<typeof HubMeshAnnounceRequestSchema>;
+
+export const HubMeshDirectoryResponseSchema = z.object({
+  meshToken: z.string().min(8),
+  peers: z.array(HubMeshPeerSchema),
+});
+export type HubMeshDirectoryResponse = z.infer<typeof HubMeshDirectoryResponseSchema>;

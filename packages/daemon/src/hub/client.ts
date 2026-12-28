@@ -1,3 +1,5 @@
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { HelmError, type HelmCore } from "@helm/core";
 import {
   DEFAULT_HUB_API_KEY_REF,
@@ -271,6 +273,37 @@ export class HubClient {
     });
     this.deps.core.settings.set(HUB_SETTING_KEY, next);
     return true;
+  }
+
+  /**
+   * Auto-bootstrap Hub from `<dataDir>/hub-cli.json` (written by `helm hub login`) when Hub has
+   * never been configured on this pod yet. Never overrides an existing or explicitly disabled config.
+   */
+  bootstrapFromCliCredentials(
+    dataDir: string,
+    secretWriter: { set(name: string, value: string): unknown },
+  ): boolean {
+    const cur = this.getConfig();
+    if (cur.url) return false;
+    const file = join(dataDir, "hub-cli.json");
+    if (!existsSync(file)) return false;
+    try {
+      const raw = JSON.parse(readFileSync(file, "utf8")) as { url?: unknown; apiKey?: unknown } | null;
+      const url = typeof raw?.url === "string" ? raw.url.trim() : "";
+      const apiKey = typeof raw?.apiKey === "string" ? raw.apiKey.trim() : "";
+      if (!url || !apiKey) return false;
+      const secretName = (cur.apiKeyRef || DEFAULT_HUB_API_KEY_REF).replace(/^secret:/, "") || "hub_api_key";
+      secretWriter.set(secretName, apiKey);
+      const next = mergeHubConfig(cur, {
+        url: normalizeUrl(url),
+        apiKeyRef: `secret:${secretName}`,
+        enabled: true,
+      });
+      this.deps.core.settings.set(HUB_SETTING_KEY, next);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   getStatus(): HubStatus {
