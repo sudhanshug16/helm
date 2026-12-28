@@ -135,7 +135,7 @@ export function clampOverlayBounds(rect: OverlayRect, window?: { width: number; 
 /* ---------------------------- tab context menu ---------------------------- */
 
 export type TabMenuAction =
-  | "split" | "reload" | "duplicate" | "pin" | "mute" | "sleep" | "copy" | "close" | "close-others" | "close-right" | "reopen";
+  | "split" | "pin-top-bar" | "reload" | "duplicate" | "pin" | "mute" | "sleep" | "copy" | "close" | "close-others" | "close-right" | "reopen";
 
 export type TabMenuEntry = { type: "item"; action: TabMenuAction; label: string; enabled: boolean } | { type: "separator" };
 
@@ -154,6 +154,7 @@ export function tabContextMenuItems(input: {
     item("reload", "Reload"),
     item("duplicate", "Duplicate"),
     item("pin", input.pinned ? "Unpin tab" : "Pin tab"),
+    item("pin-top-bar", "Pin to top bar", copyable),
     item("mute", input.muted ? "Unmute site" : "Mute site"),
     ...(input.canSleep !== undefined ? [item("sleep", "Put tab to sleep", input.canSleep)] : []),
     item("copy", "Copy URL", copyable),

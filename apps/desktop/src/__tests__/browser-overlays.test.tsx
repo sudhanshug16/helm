@@ -334,8 +334,10 @@ describe("overlay actions and the tab menu model", () => {
   test("tab menu: every action, state-aware labels, disabled when not applicable", () => {
     const items = tabContextMenuItems({ pinned: true, muted: true, url: "about:blank", hasOthers: false, hasRight: false, canReopen: false });
     const byAction = Object.fromEntries(items.flatMap((item) => (item.type === "item" ? [[item.action, item]] : [])));
-    expect(Object.keys(byAction)).toEqual(["split", "reload", "duplicate", "pin", "mute", "copy", "close", "close-others", "close-right", "reopen"]);
+    expect(Object.keys(byAction)).toEqual(["split", "reload", "duplicate", "pin", "pin-top-bar", "mute", "copy", "close", "close-others", "close-right", "reopen"]);
     expect(byAction.pin!.label).toBe("Unpin tab");
+    expect(byAction["pin-top-bar"]!.label).toBe("Pin to top bar");
+    expect(byAction["pin-top-bar"]!.enabled).toBe(false);
     expect(byAction.mute!.label).toBe("Unmute site");
     expect(byAction.copy!.enabled).toBe(false);
     expect(byAction["close-others"]!.enabled).toBe(false);
@@ -541,7 +543,7 @@ describe("overlay IPC (main process)", () => {
     expect(options).toEqual({ window: self.win, x: 412, y: 30 });
     const labels = template.filter((item) => item.type !== "separator").map((item) => `${item.label}${item.enabled === false ? " (off)" : ""}`);
     expect(labels).toEqual([
-      "Open in split view", "Reload", "Duplicate", "Pin tab", "Unmute site", "Put tab to sleep (off)", "Copy URL", "Close tab", "Close other tabs", "Close tabs to the right", "Reopen closed tab (off)",
+      "Open in split view", "Reload", "Duplicate", "Pin tab", "Pin to top bar", "Unmute site", "Put tab to sleep (off)", "Copy URL", "Close tab", "Close other tabs", "Close tabs to the right", "Reopen closed tab (off)",
     ]);
     (template.find((item) => item.label === "Close tabs to the right")!.click as () => void)();
     expect(sent).toEqual([{ channel: "helm-browser-tab-context-action", payload: { tabId: 2, action: "close-right" } }]);

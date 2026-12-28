@@ -1,10 +1,10 @@
-import type { Project, WebApp } from "@helm/protocol";
-import { sortWebApps } from "./browser";
+import type { Project, Thread, ThreadId, WebApp } from "@helm/protocol";
+import { normalizeWebAppUrl, sortWebApps, urlHost, WEB_APP_PRESETS } from "./browser";
 import { activeProjects } from "./presentation";
 import type { SidebarItemKey } from "./sidebar-order";
 
 export type BuiltinPlaceId = "board" | "apps" | "clips" | "settings";
-export type PlaceKey = `app:${string}` | `section:${BuiltinPlaceId}` | `project:${string}`;
+export type PlaceKey = `app:${string}` | `section:${BuiltinPlaceId}` | `project:${string}` | `chat:${ThreadId}`;
 
 /** Slots that have a number shortcut (⌘1–⌘9). The bar itself holds any number of places. */
 export const NUMBERED_PLACE_SLOTS = 9;
@@ -52,6 +52,7 @@ export function isValidPlaceKey(value: unknown): value is PlaceKey {
   if (typeof value !== "string") return false;
   if (value.startsWith("app:") && value.length > 4) return true;
   if (value.startsWith("project:") && value.length > 8) return true;
+  if (value.startsWith("chat:") && value.length > 5) return true;
   return (BUILTIN_PLACE_KEYS as readonly string[]).includes(value);
 }
 
@@ -136,15 +137,21 @@ export function resolvePlaceSlots(
   webApps: readonly WebApp[],
   projects: readonly Project[],
   legacySidebarOrder: readonly SidebarItemKey[] = [],
+  threads?: readonly Pick<Thread, "id" | "status">[],
 ): PinnedPlaceSlots {
   const sortedApps = sortWebApps(webApps);
   const liveAppIds = new Set(sortedApps.map((app) => app.id));
   const liveProjects = activeProjects(projects);
   const liveProjectIds = new Set<string>(liveProjects.map((project) => project.id));
+  const checkThreads = !!threads && threads.length > 0;
+  const liveThreadIds = checkThreads
+    ? new Set<string>(threads.filter((t) => t.status !== "archived").map((t) => t.id))
+    : undefined;
 
   const exists = (key: PlaceKey): boolean => {
     if (key.startsWith("app:")) return liveAppIds.has(key.slice(4));
     if (key.startsWith("project:")) return liveProjectIds.has(key.slice(8));
+    if (key.startsWith("chat:")) return !liveThreadIds || liveThreadIds.has(key.slice(5));
     return true;
   };
 
@@ -343,6 +350,8 @@ export function activePlaceKeyOf(state: {
   if (state.section === "clips") return "section:clips";
   if (state.section === "settings") return "section:settings";
   if (state.section === "agents" && !state.chatDraft && state.threadId) {
+    const chatKey: PlaceKey = `chat:${state.threadId as ThreadId}`;
+    if (state.pinnedSlots?.includes(chatKey)) return chatKey;
     const thread = state.threads.find((item) => item.id === state.threadId);
     if (thread?.projectId) {
       const key: PlaceKey = `project:${thread.projectId}`;
@@ -350,4 +359,72 @@ export function activePlaceKeyOf(state: {
     }
   }
   return undefined;
+}
+
+const KNOWN_SITE_NAMES: readonly { host: RegExp; name: string; preloadOnStart?: boolean; silentNotifications?: boolean }[] = [
+  { host: /(^|\.)mail\.google\.com$/i, name: "Gmail", preloadOnStart: true },
+  { host: /(^|\.)calendar\.google\.com$/i, name: "Calendar" },
+  { host: /(^|\.)docs\.google\.com$/i, name: "Docs" },
+  { host: /(^|\.)drive\.google\.com$/i, name: "Drive" },
+  { host: /(^|\.)meet\.google\.com$/i, name: "Meet" },
+  { host: /(^|\.)slack\.com$/i, name: "Slack", preloadOnStart: true, silentNotifications: true },
+  { host: /(^|\.)web\.whatsapp\.com$/i, name: "WhatsApp", preloadOnStart: true },
+  { host: /(^|\.)linear\.app$/i, name: "Linear" },
+  { host: /(^|\.)github\.com$/i, name: "GitHub" },
+  { host: /(^|\.)figma\.com$/i, name: "Figma" },
+  { host: /(^|\.)notion\.so$/i, name: "Notion" },
+  { host: /(^|\.)youtube\.com$/i, name: "YouTube" },
+  { host: /^(www\.)?(x|twitter)\.com$/i, name: "X" },
+  { host: /(^|\.)vercel\.com$/i, name: "Vercel" },
+  { host: /(^|\.)planetscale\.com$/i, name: "PlanetScale" },
+  { host: /(^|\.)stripe\.com$/i, name: "Stripe" },
+  { host: /(^|\.)sentry\.io$/i, name: "Sentry" },
+  { host: /(^|\.)posthog\.com$/i, name: "PostHog" },
+];
+
+export interface SuggestedWebApp {
+  name: string;
+  url: string;
+  icon: string | null;
+  preloadOnStart: boolean;
+  silentNotifications: boolean;
+}
+
+/** Derive clean Web App defaults when promoting any open browser tab into a Top Bar app. */
+export function suggestWebAppFromTab(tab: { url: string; title?: string; favIconUrl?: string }): SuggestedWebApp | undefined {
+  const url = normalizeWebAppUrl(tab.url);
+  if (!url) return undefined;
+  let hostname = "";
+  try {
+    hostname = new URL(url).hostname.toLowerCase();
+  } catch {
+    return undefined;
+  }
+  const preset = WEB_APP_PRESETS.find((p) => {
+    try { return new URL(p.url).hostname.toLowerCase() === hostname; } catch { return false; }
+  });
+  const known = KNOWN_SITE_NAMES.find((entry) => entry.host.test(hostname));
+
+  let name = preset?.name ?? known?.name;
+  if (!name) {
+    const cleanTitle = (tab.title ?? "")
+      .replace(/^\(\d+\+?\)\s*/, "")
+      .replace(/\s+[|\-–—·]\s+.*$/, "")
+      .trim();
+    const fallbackHost = urlHost(url).replace(/^www\./i, "");
+    const candidate = cleanTitle || fallbackHost;
+    name = candidate.length > 26 ? `${candidate.slice(0, 25).trimEnd()}…` : candidate;
+  }
+
+  const icon = tab.favIconUrl && /^(https?:\/\/|data:image\/)/i.test(tab.favIconUrl) && tab.favIconUrl.length <= 300
+    ? tab.favIconUrl
+    : null;
+
+  return {
+    name: name.slice(0, 60),
+    url,
+    icon,
+    preloadOnStart: Boolean(preset?.preloadOnStart ?? known?.preloadOnStart),
+    silentNotifications: Boolean(preset?.silentNotifications ?? known?.silentNotifications),
+  };
 }

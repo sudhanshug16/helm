@@ -43,10 +43,11 @@ export function SidebarDrawerTrigger({ className }: { className?: string } = {})
   const sidebarHidden = collapsed || autoHidden;
   const { count, hasUnread } = useMemo(() => {
     if (!sidebarHidden || popoutTarget) return { count: 0, hasUnread: false };
-    const slots = resolvePlaceSlots(pinnedPlaces, webApps, projects, sidebarOrder);
-    const pinnedProjectIds = new Set(slots.filter((k): k is `project:${string}` => !!k && k.startsWith("project:")).map((k) => k.slice(8)));
+    const slots = resolvePlaceSlots(pinnedPlaces, webApps, projects, sidebarOrder, threads);
+    const pinnedProjectIds = new Set(slots.flatMap((k) => (k?.startsWith("project:") ? [k.slice(8)] : [])));
+    const pinnedChatIds = new Set(slots.flatMap((k) => (k?.startsWith("chat:") ? [k.slice(5)] : [])));
     const { items, hasUnread } = resolveSidebarWorkItems({
-      browserTabs, webApps, threads, openChatTabs, threadId, chatDraft, runs, secretRequests, attachedChats, splitGroups, sidebarWorkOrder, pinnedProjectIds,
+      browserTabs, webApps, threads, openChatTabs, threadId, chatDraft, runs, secretRequests, attachedChats, splitGroups, sidebarWorkOrder, pinnedProjectIds, pinnedChatIds,
     });
     return { count: items.length, hasUnread };
   }, [sidebarHidden, popoutTarget, pinnedPlaces, webApps, projects, sidebarOrder, sidebarWorkOrder, splitGroups, browserTabs, threads, openChatTabs, threadId, chatDraft, runs, secretRequests, attachedChats]);

@@ -32,7 +32,7 @@ import {
 import {
   isBrowserPopoutTarget, isTargetPoppedOut, parsePopoutKey, popoutKeyForApp, poppedOutAppIds, popoutTargetFromSearch, type PopoutKey, type PopoutTarget,
 } from "../lib/popout";
-import type { WebAppBadge } from "../lib/web-app-routing";
+import { matchWebAppForUrl, type WebAppBadge } from "../lib/web-app-routing";
 import { waitingThreadFor } from "../lib/attention";
 import { DeltaBuffer } from "../lib/delta-buffer";
 import { CHAT_SEARCH_DRAFT, clearDraft } from "../lib/drafts";
@@ -57,7 +57,7 @@ import {
   type NavDirection, type NavHistory, type NavLocation, type NavWorld,
 } from "../lib/nav-history";
 import {
-  formatUnpinNotice, movePlaceSlot, pinPlaceToSlot, readPinnedPlaces, resolvePlaceSlots, swapPlaceSlots, unpinPlace as unpinPlaceState, writePinnedPlaces,
+  formatUnpinNotice, movePlaceSlot, pinPlaceToSlot, readPinnedPlaces, resolvePlaceSlots, suggestWebAppFromTab, swapPlaceSlots, unpinPlace as unpinPlaceState, writePinnedPlaces,
   type PlaceKey, type PinnedPlacesState,
 } from "../lib/places";
 import {
@@ -564,6 +564,8 @@ interface HelmStore extends Snapshot {
   /** Fixed 9-slot Top Places bar configuration (`⌘1–9`), persisted in localStorage. */
   pinnedPlaces: PinnedPlacesState;
   pinPlace(key: PlaceKey, preferredSlot?: number): number;
+  /** Promote any open regular browser tab into a Top Bar Web App and pin it (adopting the live tab in-place with zero reload). */
+  pinTabToTopBar(tabId: number, preferredSlot?: number): Promise<WebApp | undefined>;
   unpinPlace(key: PlaceKey, label?: string): void;
   swapPlaces(fromSlot: number, toSlot: number): void;
   /** Slide-insert a place from `fromSlot` to boundary `insertIndex` (Chrome-tab shift, not swap). */
@@ -1456,10 +1458,16 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
   let tabCloses = { ids: new Set<number>(), pending: 0 };
   const openTabs = (tabs: PodBrowserTab[]) => tabCloses.ids.size ? tabs.filter((tab) => !tabCloses.ids.has(tab.tabId)) : tabs;
 
+  const pinnedSetsOf = (state: Pick<HelmState, "pinnedPlaces" | "webApps" | "projects" | "sidebarOrder" | "threads">) => {
+    const slots = resolvePlaceSlots(state.pinnedPlaces, state.webApps, state.projects, state.sidebarOrder, state.threads);
+    const pinnedProjectIds = new Set(slots.filter((k): k is `project:${string}` => !!k && k.startsWith("project:")).map((k) => k.slice(8)));
+    const pinnedChatIds = new Set(slots.filter((k): k is `chat:${ThreadId}` => !!k && k.startsWith("chat:")).map((k) => k.slice(5)));
+    return { slots, pinnedProjectIds, pinnedChatIds };
+  };
+
   /** Materialize current unified order and insert a newly opened/created key right after leading pinned tabs. */
   const computePrependWorkOrder = (state: HelmState, key: SidebarWorkItemKey): SidebarWorkItemKey[] => {
-    const slots = resolvePlaceSlots(state.pinnedPlaces, state.webApps, state.projects, state.sidebarOrder);
-    const pinnedProjectIds = new Set(slots.filter((k): k is `project:${string}` => !!k && k.startsWith("project:")).map((k) => k.slice(8)));
+    const { pinnedProjectIds, pinnedChatIds } = pinnedSetsOf(state);
     const currentKeys: SidebarWorkItemKey[] = resolveSidebarWorkItems({
       browserTabs: state.browserTabs,
       webApps: state.webApps,
@@ -1473,6 +1481,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       splitGroups: state.splitGroups,
       sidebarWorkOrder: state.sidebarWorkOrder,
       pinnedProjectIds,
+      pinnedChatIds,
     }).items.map(sidebarWorkItemKey).filter((k) => k !== "draft");
     if (currentKeys.includes(key)) return state.sidebarWorkOrder;
     const pinnedKeys = new Set<SidebarWorkItemKey>(
@@ -1500,8 +1509,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     setSidebarWorkFilter: (sidebarWorkFilter) => set({ sidebarWorkFilter }),
     reorderSidebarWork: (fromKey, insertIndex) => {
       const state = get();
-      const slots = resolvePlaceSlots(state.pinnedPlaces, state.webApps, state.projects, state.sidebarOrder);
-      const pinnedProjectIds = new Set(slots.filter((k): k is `project:${string}` => !!k && k.startsWith("project:")).map((k) => k.slice(8)));
+      const { pinnedProjectIds, pinnedChatIds } = pinnedSetsOf(state);
       const { items, visibleRows } = resolveSidebarWorkItems({
         browserTabs: state.browserTabs,
         webApps: state.webApps,
@@ -1515,6 +1523,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
         splitGroups: state.splitGroups,
         sidebarWorkOrder: state.sidebarWorkOrder,
         pinnedProjectIds,
+        pinnedChatIds,
       }, { filter: state.sidebarWorkFilter });
       const fullKeys = items.map(sidebarWorkItemKey);
       const filteredKeys = visibleRows.map(sidebarWorkItemKey);
@@ -1524,8 +1533,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     },
     moveSidebarWorkToTop: (key) => {
       const state = get();
-      const slots = resolvePlaceSlots(state.pinnedPlaces, state.webApps, state.projects, state.sidebarOrder);
-      const pinnedProjectIds = new Set(slots.filter((k): k is `project:${string}` => !!k && k.startsWith("project:")).map((k) => k.slice(8)));
+      const { pinnedProjectIds, pinnedChatIds } = pinnedSetsOf(state);
       const { items } = resolveSidebarWorkItems({
         browserTabs: state.browserTabs,
         webApps: state.webApps,
@@ -1539,6 +1547,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
         splitGroups: state.splitGroups,
         sidebarWorkOrder: state.sidebarWorkOrder,
         pinnedProjectIds,
+        pinnedChatIds,
       });
       const fullKeys = items.map(sidebarWorkItemKey);
       const nextOrder = [key, ...fullKeys.filter((item) => item !== key)];
@@ -1579,19 +1588,91 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     pinnedPlaces: readPinnedPlaces(),
     pinPlace: (key, preferredSlot) => {
       const state = get();
-      const resolved = resolvePlaceSlots(state.pinnedPlaces, state.webApps, state.projects, state.sidebarOrder);
+      const resolved = resolvePlaceSlots(state.pinnedPlaces, state.webApps, state.projects, state.sidebarOrder, state.threads);
       const { next, slot } = pinPlaceToSlot(state.pinnedPlaces, resolved, key, preferredSlot);
       writePinnedPlaces(next);
       set({ pinnedPlaces: next });
       return slot;
     },
+    pinTabToTopBar: async (tabId, preferredSlot) => {
+      const state = get();
+      const tab = state.browserTabs.find((item) => item.tabId === tabId && !item.appId);
+      if (!tab) return undefined;
+      const suggestion = suggestWebAppFromTab(tab);
+      if (!suggestion) {
+        state.notify("Open a webpage first to pin it to the top bar");
+        return undefined;
+      }
+
+      // If an existing Web App already owns this URL and is unpinned, re-pin and adopt this live tab cleanly.
+      const matched = matchWebAppForUrl(suggestion.url, state.webApps);
+      const existingApp = matched ? state.webApps.find((a) => a.id === matched.appId) : undefined;
+      const resolvedBefore = resolvePlaceSlots(state.pinnedPlaces, state.webApps, state.projects, state.sidebarOrder, state.threads);
+      const existingUnpinned = existingApp && !resolvedBefore.includes(`app:${existingApp.id}`);
+
+      const app = existingUnpinned
+        ? existingApp
+        : await get().upsertWebApp({
+          name: suggestion.name,
+          url: suggestion.url,
+          icon: suggestion.icon,
+          preloadOnStart: suggestion.preloadOnStart,
+          silentNotifications: suggestion.silentNotifications,
+        });
+
+      get().pinPlace(`app:${app.id}`, preferredSlot);
+
+      // Remove this tab from any sidebar work order or split group before adopting it into the Web App.
+      const tabWorkKey: SidebarWorkItemKey = `tab:${tabId}`;
+      set((current) => {
+        const splitRes = removePaneFromSplits(current.splitGroups, tabWorkKey);
+        const sidebarWorkOrder = removeWorkKey(current.sidebarWorkOrder, tabWorkKey);
+        if (splitRes.dissolved.length) writeSplitGroups(splitRes.groups);
+        if (sidebarWorkOrder !== current.sidebarWorkOrder) writeSidebarWorkOrder(sidebarWorkOrder);
+        return {
+          ...(splitRes.dissolved.length ? { splitGroups: splitRes.groups } : {}),
+          ...(sidebarWorkOrder !== current.sidebarWorkOrder ? { sidebarWorkOrder } : {}),
+        };
+      });
+
+      const native = get().nativeBrowser;
+      if (native) {
+        // Adopt the live Chromium WebContentsView in-place (zero reload, zero lost compose/scroll state!).
+        const { tabs } = await native.updateTab({ tabId, appId: app.id, homeUrl: app.url, active: true });
+        set((current) => ({
+          browserTabs: openTabs(tabs),
+          activeAppTabs: { ...current.activeAppTabs, [app.id]: tabId },
+        }));
+        get().openWebApp(app.id, tabId);
+      } else {
+        await get().closeBrowserTab(tabId).catch(() => {});
+        get().openWebApp(app.id);
+      }
+
+      get().notify(`Pinned ${app.name} to top bar`, {
+        label: "Edit",
+        onClick: () => {
+          get().openWebAppModal({ id: app.id });
+          get().dismissNotice();
+        },
+      });
+      return app;
+    },
     unpinPlace: (key, label) => {
       const state = get();
-      const resolved = resolvePlaceSlots(state.pinnedPlaces, state.webApps, state.projects, state.sidebarOrder);
+      const resolved = resolvePlaceSlots(state.pinnedPlaces, state.webApps, state.projects, state.sidebarOrder, state.threads);
       const { next, freedSlot, preservedRightSlots } = unpinPlaceState(state.pinnedPlaces, resolved, key);
       if (freedSlot === null) return;
       writePinnedPlaces(next);
-      set({ pinnedPlaces: next });
+      // When unpinning a chat from the top bar, restore it into openChatTabs so it moves back to the left sidebar smoothly.
+      if (key.startsWith("chat:")) {
+        const threadId = key.slice(5) as ThreadId;
+        const openChatTabs = addOpenChatTab(state.openChatTabs, threadId);
+        writeOpenChatTabs(openChatTabs);
+        set({ pinnedPlaces: next, openChatTabs });
+      } else {
+        set({ pinnedPlaces: next });
+      }
       const mac = desktopPlatform() === "mac" || (desktopPlatform() === "web" && typeof navigator !== "undefined" && /mac/i.test(navigator.platform));
       const text = formatUnpinNotice(label ?? "Place", preservedRightSlots, mac ? "⌘" : "Ctrl");
       get().notify(text, {
@@ -1604,14 +1685,14 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     },
     swapPlaces: (fromSlot, toSlot) => {
       const state = get();
-      const resolved = resolvePlaceSlots(state.pinnedPlaces, state.webApps, state.projects, state.sidebarOrder);
+      const resolved = resolvePlaceSlots(state.pinnedPlaces, state.webApps, state.projects, state.sidebarOrder, state.threads);
       const next = swapPlaceSlots(state.pinnedPlaces, resolved, fromSlot, toSlot);
       writePinnedPlaces(next);
       set({ pinnedPlaces: next });
     },
     movePlace: (fromSlot, insertIndex) => {
       const state = get();
-      const resolved = resolvePlaceSlots(state.pinnedPlaces, state.webApps, state.projects, state.sidebarOrder);
+      const resolved = resolvePlaceSlots(state.pinnedPlaces, state.webApps, state.projects, state.sidebarOrder, state.threads);
       const next = movePlaceSlot(state.pinnedPlaces, resolved, fromSlot, insertIndex);
       writePinnedPlaces(next);
       set({ pinnedPlaces: next });
@@ -1682,8 +1763,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
           const lk = sidebarKeyForPane(group.left);
           const rk = sidebarKeyForPane(group.right);
           // Seed from current resolved order if sidebarWorkOrder hasn't captured these items yet so position stays exact.
-          const slots = resolvePlaceSlots(current.pinnedPlaces, current.webApps, current.projects, current.sidebarOrder);
-          const pinnedProjectIds = new Set(slots.filter((k): k is `project:${string}` => !!k && k.startsWith("project:")).map((k) => k.slice(8)));
+          const { pinnedProjectIds, pinnedChatIds } = pinnedSetsOf(current);
           const baseKeys = resolveSidebarWorkItems({
             browserTabs: current.browserTabs,
             webApps: current.webApps,
@@ -1697,6 +1777,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
             splitGroups: current.splitGroups,
             sidebarWorkOrder: current.sidebarWorkOrder,
             pinnedProjectIds,
+            pinnedChatIds,
           }).items.map(sidebarWorkItemKey);
           const leftIdx = lk ? baseKeys.indexOf(lk) : -1;
           const rightIdx = rk ? baseKeys.indexOf(rk) : -1;
@@ -2457,6 +2538,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       if (state.popoutTarget || state.openChatTabs.length === 0) return { archived: 0, idle: 0 };
       const activeSplit = activeSplitGroupOf(state);
       const idleMs = Math.max(1, state.browserPrefs.autoTidyAfterMinutes ?? DEFAULT_BROWSER_PREFS.autoTidyAfterMinutes) * 60_000;
+      const { pinnedChatIds } = pinnedSetsOf(state);
       const { archivedIds, idleIds, removeIds } = selectChatsToTidy({
         openChatTabs: state.openChatTabs,
         threads: state.threads,
@@ -2471,6 +2553,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
         now,
         idleMs,
         enabled: state.browserPrefs.autoTidyTabs !== false,
+        pinnedChatIds,
       });
       if (removeIds.length === 0) return { archived: 0, idle: 0 };
       const removeSet = new Set(removeIds);

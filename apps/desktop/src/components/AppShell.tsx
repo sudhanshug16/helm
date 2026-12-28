@@ -294,8 +294,9 @@ function activateSidebarWorkItem(item: SidebarWorkItem, state: HelmState): void 
 }
 
 function getSidebarWorkRows(state: HelmState): SidebarWorkItem[] {
-  const slots = resolvePlaceSlots(state.pinnedPlaces, state.webApps, state.projects, state.sidebarOrder);
-  const pinnedProjectIds = new Set(slots.filter((k): k is `project:${string}` => !!k && k.startsWith("project:")).map((k) => k.slice(8)));
+  const slots = resolvePlaceSlots(state.pinnedPlaces, state.webApps, state.projects, state.sidebarOrder, state.threads);
+  const pinnedProjectIds = new Set(slots.flatMap((k) => (k?.startsWith("project:") ? [k.slice(8)] : [])));
+  const pinnedChatIds = new Set(slots.flatMap((k) => (k?.startsWith("chat:") ? [k.slice(5)] : [])));
   return resolveSidebarWorkItems({
     browserTabs: state.browserTabs,
     webApps: state.webApps,
@@ -310,6 +311,7 @@ function getSidebarWorkRows(state: HelmState): SidebarWorkItem[] {
     splitGroups: state.splitGroups,
     sidebarWorkOrder: state.sidebarWorkOrder,
     pinnedProjectIds,
+    pinnedChatIds,
   }, { filter: state.sidebarWorkFilter }).visibleRows;
 }
 
@@ -322,7 +324,7 @@ export function handleSectionNumberShortcut(key: string, state: HelmState): bool
   if (state.mode !== "live" || modalOpen()) return false;
   const index = Number(key) - 1;
   if (!Number.isInteger(index) || index < 0 || index > 8) return false;
-  const slots = resolvePlaceSlots(state.pinnedPlaces, state.webApps, state.projects, state.sidebarOrder);
+  const slots = resolvePlaceSlots(state.pinnedPlaces, state.webApps, state.projects, state.sidebarOrder, state.threads);
   const targetKey = slots[index];
   if (targetKey) {
     openPlaceKey(targetKey, state);

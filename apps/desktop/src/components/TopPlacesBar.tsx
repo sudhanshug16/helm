@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
 import {
-  AppWindow, Blocks, ChevronDown, Columns2, Download, ExternalLink, LayoutGrid, MessageSquare, MoonStar, Pin, Plus, RefreshCw, Search, Server, Settings2, Video, X,
+  AppWindow, Blocks, ChevronDown, Columns2, Download, ExternalLink, Globe, LayoutGrid, MessageSquare, MoonStar, Pin, Plus, RefreshCw, Search, Server, Settings2, SquareKanban, Video, X,
 } from "lucide-react";
-import { isCanonicalProjectThread, isQuietTime, isUpdateActive, type Project, type WebApp } from "@helm/protocol";
+import { isCanonicalProjectThread, isQuietTime, isTerminalRunStatus, isUpdateActive, type Project, type Thread, type ThreadId, type WebApp } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
-import { anyTaskWaiting } from "../lib/attention";
-import { sortWebApps } from "../lib/browser";
+import { anyTaskWaiting, isWaiting, threadWaiting } from "../lib/attention";
+import { sortTabs, sortWebApps, urlHost } from "../lib/browser";
 import { desktopPlatform } from "../lib/desktop-bridge";
 import { canUpdateClient } from "../lib/desktop-updates";
 import { useIsDeveloperMode } from "../lib/dev-mode";
@@ -15,18 +15,18 @@ import {
   type BuiltinPlaceId, type PlaceKey,
 } from "../lib/places";
 import { popoutKeyForApp, popoutKeyForSection, type PopoutKey } from "../lib/popout";
-import { isListedChat } from "../lib/chat-list";
+import { chatLabel, earliestOwnerMessage, isListedChat } from "../lib/chat-list";
 import { useContextMenu } from "./ContextMenu";
 import { activeProjects, activeSyncs, etaText, modKey as defaultModKey, syncPillText } from "../lib/presentation";
 import { attachedKeyForApp } from "../lib/attached-chats";
 import { findSplitForKey } from "../lib/split-tabs";
 import { DRAG_THRESHOLD_PX, findHorizontalInsertIndex, LONG_PRESS_MS, type HorizontalSlotRect } from "../lib/pointer-reorder";
-import { collectWaitingTargets } from "../lib/work-sidebar";
+import { collectWaitingTargets, resolveSidebarWorkItems } from "../lib/work-sidebar";
 import { formatBadgeCount } from "../lib/web-app-routing";
 import { canPopOut, errorText, partNames, shownElsewhere, useHelmStore, type HelmState } from "../store/useHelmStore";
 import { ProjectDot } from "./ProjectPicker";
 import { WebAppIcon } from "./WebAppIcon";
-import { cx, Dot } from "./ui";
+import { cx, Dot, Spinner } from "./ui";
 
 const isMacKeys = () => {
   const p = desktopPlatform();
@@ -44,7 +44,7 @@ const slotSuffix = (slot: number, mac: boolean) => (formatSlotKeycap(slot, mac) 
 export interface ResolvedPlaceMeta {
   key: PlaceKey;
   label: string;
-  group: "helm" | "webapp" | "project";
+  group: "helm" | "webapp" | "project" | "chat";
   icon: ReactNode;
   badgeCount?: number;
   hasDot?: boolean;
@@ -55,13 +55,14 @@ export interface ResolvedPlaceMeta {
   poppedOut?: boolean;
   webApp?: WebApp;
   project?: Project;
+  thread?: Thread;
   builtinId?: BuiltinPlaceId;
   shortcutHint?: string;
 }
 
 export function resolvePlaceMeta(
   key: PlaceKey,
-  state: Pick<HelmState, "webApps" | "projects" | "threads" | "appBadges" | "appUnread" | "secretRequests" | "tasks" | "attachedChats" | "popoutTarget" | "poppedOutTargets" | "poppedOutApps"> & Partial<Pick<HelmState, "splitGroups">>,
+  state: Pick<HelmState, "webApps" | "projects" | "threads" | "appBadges" | "appUnread" | "secretRequests" | "tasks" | "attachedChats" | "popoutTarget" | "poppedOutTargets" | "poppedOutApps"> & Partial<Pick<HelmState, "splitGroups" | "messages" | "runs">>,
   mac = isMacKeys(),
 ): ResolvedPlaceMeta | undefined {
   if (key.startsWith("app:")) {
@@ -99,6 +100,30 @@ export function resolvePlaceMeta(
       icon: <ProjectDot color={project.color} size={8} />,
       hasDot: state.threads.some((thread) => thread.unreadCount > 0 && isListedChat(thread) && thread.projectId === id && isCanonicalProjectThread(thread)),
       project,
+    };
+  }
+  if (key.startsWith("chat:")) {
+    const id = key.slice(5) as ThreadId;
+    const thread = state.threads.find((item) => item.id === id);
+    if (!thread || thread.status === "archived") return undefined;
+    const firstMsg = earliestOwnerMessage(state.messages?.[thread.id]);
+    const linkedTask = thread.taskId ? state.tasks.find((task) => task.id === thread.taskId) : undefined;
+    const { title } = chatLabel(thread, firstMsg, linkedTask);
+    const running = Boolean(state.runs?.some((run) => run.threadId === thread.id && !isTerminalRunStatus(run.status)));
+    const waiting = isWaiting(threadWaiting({ secretRequests: state.secretRequests }, thread));
+    const hasSplit = Boolean(state.splitGroups && findSplitForKey(state.splitGroups, `chat:${thread.id}`));
+    const Icon = thread.taskId ? SquareKanban : MessageSquare;
+    return {
+      key,
+      label: title,
+      group: "chat",
+      icon: running
+        ? <Spinner size={12} />
+        : <Icon size={13} strokeWidth={1.75} className="shrink-0 text-fg-2" />,
+      hasDot: thread.unreadCount > 0,
+      waiting,
+      hasSplit,
+      thread,
     };
   }
   if (key === "section:board") {
@@ -167,6 +192,10 @@ export function openPlaceKey(key: PlaceKey, state: HelmState = useHelmStore.getS
     void state.openProjectChat(key.slice(8) as Project["id"]).catch((err) => state.notify(errorText(err)));
     return;
   }
+  if (key.startsWith("chat:")) {
+    state.openThread(key.slice(5) as ThreadId, undefined, { forceStandalone: true });
+    return;
+  }
   if (key === "section:board") { state.navigate("board"); return; }
   if (key === "section:apps") { state.openApps(); return; }
   if (key === "section:clips") { state.navigate("clips"); return; }
@@ -189,6 +218,8 @@ export function TopPlacesBar({
     threadId: s.threadId,
     chatDraft: s.chatDraft,
     threads: s.threads,
+    messages: s.messages,
+    runs: s.runs,
     tasks: s.tasks,
     webApps: s.webApps,
     projects: s.projects,
@@ -239,8 +270,8 @@ export function TopPlacesBar({
   const mac = isMacKeys();
   const mod = mac ? "⌘" : defaultModKey;
   const resolvedSlots = useMemo(
-    () => resolvePlaceSlots(state.pinnedPlaces, state.webApps, state.projects, state.sidebarOrder),
-    [state.pinnedPlaces, state.webApps, state.projects, state.sidebarOrder],
+    () => resolvePlaceSlots(state.pinnedPlaces, state.webApps, state.projects, state.sidebarOrder, state.threads),
+    [state.pinnedPlaces, state.webApps, state.projects, state.sidebarOrder, state.threads],
   );
   const barSlots = useMemo(() => visiblePlaceBarSlots(resolvedSlots), [resolvedSlots]);
   // The Dock badge counts every Web App, so one without a tile still needs a sign here.
@@ -401,7 +432,7 @@ export function TopPlacesBar({
   };
 
   const openPlaceMenu = (meta: ResolvedPlaceMeta, slot: number, point: { x: number; y: number }) => {
-    const { webApp, project, popoutKey } = meta;
+    const { webApp, project, thread, popoutKey } = meta;
     const fail = (e: unknown) => state.notify(errorText(e));
     placeMenu.open(meta.label, [
       { action: "unpin", label: "Remove from top bar", onSelect: () => state.unpinPlace(meta.key, meta.label) },
@@ -415,6 +446,9 @@ export function TopPlacesBar({
           void state.upsertWebApp({ id: webApp.id, name: webApp.name, url: webApp.url, icon: webApp.icon, silentNotifications: !webApp.silentNotifications }).catch(fail);
         } },
         { action: "edit-app", label: "Edit web app…", onSelect: () => state.openWebAppModal({ id: webApp.id }) },
+      ] : []),
+      ...(thread ? [
+        { action: "split-view", label: "Split view…", onSelect: () => state.openSplitPicker({ kind: "chat", threadId: thread.id }) },
       ] : []),
       ...(project ? [{ action: "edit-project", label: "Edit project…", onSelect: () => state.openProjectModal({ mode: "edit", id: project.id }) }] : []),
       ...(state.hasPopout && popoutKey ? [{ action: "popout", label: meta.poppedOut ? "Dock back into Helm" : "Pop out window", onSelect: () => {
@@ -719,9 +753,18 @@ export function AllPlacesPopover({ showMacTrafficLights }: { showMacTrafficLight
     close: s.closeAllPlaces,
     pinnedPlaces: s.pinnedPlaces,
     threads: s.threads,
+    messages: s.messages,
+    runs: s.runs,
+    openChatTabs: s.openChatTabs,
+    section: s.section,
+    threadId: s.threadId,
+    chatDraft: s.chatDraft,
+    browserTabs: s.browserTabs,
     webApps: s.webApps,
     projects: s.projects,
     sidebarOrder: s.sidebarOrder,
+    sidebarWorkOrder: s.sidebarWorkOrder,
+    splitGroups: s.splitGroups,
     appBadges: s.appBadges,
     appUnread: s.appUnread,
     secretRequests: s.secretRequests,
@@ -731,7 +774,9 @@ export function AllPlacesPopover({ showMacTrafficLights }: { showMacTrafficLight
     poppedOutTargets: s.poppedOutTargets,
     poppedOutApps: s.poppedOutApps,
     pinPlace: s.pinPlace,
+    pinTabToTopBar: s.pinTabToTopBar,
     unpinPlace: s.unpinPlace,
+    openBrowser: s.openBrowser,
     openWebAppModal: s.openWebAppModal,
     openProjectModal: s.openProjectModal,
     openSettings: s.openSettings,
@@ -773,8 +818,8 @@ export function AllPlacesPopover({ showMacTrafficLights }: { showMacTrafficLight
   }, [state.open, state.close]);
 
   const resolvedSlots = useMemo(
-    () => resolvePlaceSlots(state.pinnedPlaces, state.webApps, state.projects, state.sidebarOrder),
-    [state.pinnedPlaces, state.webApps, state.projects, state.sidebarOrder],
+    () => resolvePlaceSlots(state.pinnedPlaces, state.webApps, state.projects, state.sidebarOrder, state.threads),
+    [state.pinnedPlaces, state.webApps, state.projects, state.sidebarOrder, state.threads],
   );
 
   const q = query.trim().toLowerCase();
@@ -801,6 +846,41 @@ export function AllPlacesPopover({ showMacTrafficLights }: { showMacTrafficLight
     .map((project) => resolvePlaceMeta(`project:${project.id}`, state, mac))
     .filter((m): m is ResolvedPlaceMeta => !!m && matches(m.label)),
   [state, mac, matches]);
+
+  const chatItems = useMemo(() => {
+    const pinnedChatKeys = resolvedSlots.filter((k): k is `chat:${ThreadId}` => !!k && k.startsWith("chat:"));
+    const pinnedChatIds = new Set(pinnedChatKeys.map((k) => k.slice(5)));
+    const pinnedProjectIds = new Set(resolvedSlots.filter((k): k is `project:${string}` => !!k && k.startsWith("project:")).map((k) => k.slice(8)));
+    const openChats = resolveSidebarWorkItems({
+      browserTabs: state.browserTabs,
+      webApps: state.webApps,
+      threads: state.threads,
+      openChatTabs: state.openChatTabs,
+      section: state.section,
+      threadId: state.threadId,
+      chatDraft: state.chatDraft,
+      runs: state.runs,
+      secretRequests: state.secretRequests,
+      attachedChats: state.attachedChats,
+      splitGroups: state.splitGroups,
+      sidebarWorkOrder: state.sidebarWorkOrder,
+      pinnedProjectIds,
+      pinnedChatIds,
+    }).chats;
+    const keys: PlaceKey[] = [
+      ...pinnedChatKeys,
+      ...openChats
+        .filter((t) => !pinnedChatIds.has(t.id) && !isCanonicalProjectThread(t))
+        .map((t): PlaceKey => `chat:${t.id}`),
+    ];
+    return keys
+      .map((key) => resolvePlaceMeta(key, state, mac))
+      .filter((m): m is ResolvedPlaceMeta => !!m && matches(m.label));
+  }, [state, resolvedSlots, mac, matches]);
+
+  const openRegularTabs = useMemo(() => sortTabs(state.browserTabs.filter((tab) => !tab.appId && /^https?:\/\//i.test(tab.url)))
+    .filter((tab) => matches(tab.title || urlHost(tab.url))),
+  [state.browserTabs, matches]);
 
   if (!state.open) return null;
 
@@ -883,12 +963,12 @@ export function AllPlacesPopover({ showMacTrafficLights }: { showMacTrafficLight
         value={query}
         onChange={(e) => setQuery(e.target.value)}
         placeholder={state.targetSlot !== undefined
-          ? `Choose a place for ${formatSlotKeycap(state.targetSlot, mac)}…`
-          : "Find an app, project, or tool…"}
+          ? `Choose a place, tab, or chat for ${formatSlotKeycap(state.targetSlot, mac)}…`
+          : "Find an app, project, tab, or chat…"}
         aria-label="Filter places"
         onKeyDown={(e) => {
           if (e.key === "Enter") {
-            const first = recentItems[0]?.meta ?? helmItems[0] ?? webAppItems[0] ?? projectItems[0];
+            const first = recentItems[0]?.meta ?? helmItems[0] ?? webAppItems[0] ?? projectItems[0] ?? chatItems[0];
             if (first) {
               if (state.targetSlot !== undefined) handlePin(first, state.targetSlot);
               else openPlaceKey(first.key);
@@ -970,7 +1050,60 @@ export function AllPlacesPopover({ showMacTrafficLights }: { showMacTrafficLight
         </section>
       )}
 
-      {!recentItems.length && !helmItems.length && !webAppItems.length && !projectItems.length && (
+      {chatItems.length > 0 && (
+        <section data-all-places-chats className="flex flex-col gap-0.5">
+          <h3 className="px-2 pb-0.5 text-[11px] font-medium text-fg-3">Chats</h3>
+          {chatItems.map((meta) => renderPlaceRow(meta))}
+        </section>
+      )}
+
+      {openRegularTabs.length > 0 && (
+        <section data-all-places-tabs className="flex flex-col gap-0.5">
+          <h3 className="px-2 pb-0.5 text-[11px] font-medium text-fg-3">Open tabs</h3>
+          {openRegularTabs.map((tab) => {
+            const label = tab.title?.trim() || urlHost(tab.url);
+            return <div
+              key={`open-tab:${tab.tabId}`}
+              data-all-places-tab-row={tab.tabId}
+              className="flex h-[34px] items-center gap-2 rounded-[7px] px-2 transition-colors hover:bg-hover"
+            >
+              <button
+                type="button"
+                onClick={() => { state.close(); state.openBrowser(tab.tabId); }}
+                className="flex min-w-0 flex-1 items-center gap-2.5 text-left"
+              >
+                <span className="inline-flex size-[18px] shrink-0 items-center justify-center">
+                  {tab.favIconUrl && /^(https?:|data:image\/)/.test(tab.favIconUrl)
+                    ? <img src={tab.favIconUrl} alt="" width={14} height={14} draggable={false} className="size-3.5 rounded-[2px]" />
+                    : <Globe size={13} className="text-fg-3" />}
+                </span>
+                <span className="min-w-0 flex-1 truncate text-[13px] text-fg-2">{label}</span>
+              </button>
+              <button
+                type="button"
+                data-all-places-pin-tab={tab.tabId}
+                onClick={() => {
+                  const targetSlot = state.targetSlot;
+                  state.close();
+                  void state.pinTabToTopBar(tab.tabId, targetSlot).catch((err) => state.notify(errorText(err)));
+                }}
+                className={cx(
+                  "inline-flex h-[22px] shrink-0 items-center gap-1 rounded-[5px] px-2 text-[11px] font-medium transition-colors",
+                  state.targetSlot !== undefined
+                    ? "bg-primary text-primary-ink hover:opacity-90"
+                    : "border border-line text-fg-3 hover:border-line-2 hover:bg-active hover:text-fg",
+                )}
+              >
+                {state.targetSlot !== undefined && formatSlotKeycap(state.targetSlot, mac)
+                  ? `Pin to ${formatSlotKeycap(state.targetSlot, mac)}`
+                  : <><Pin size={10} /> Pin</>}
+              </button>
+            </div>;
+          })}
+        </section>
+      )}
+
+      {!recentItems.length && !helmItems.length && !webAppItems.length && !projectItems.length && !chatItems.length && !openRegularTabs.length && (
         <p className="py-6 text-center text-xs text-fg-3">No matching places</p>
       )}
     </div>

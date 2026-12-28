@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
-import { Activity, Archive, ArchiveRestore, ArrowUpRight, Bell, Boxes, Brain, Check, CheckCheck, ChevronDown, ChevronUp, Columns2, FolderOpen, GitBranch, GitPullRequest, Link2, ListChecks, ListFilter, ListTodo, MessageSquare, Pencil, Plus, Search, Sparkles, SquareKanban, X } from "lucide-react";
+import { Activity, Archive, ArchiveRestore, ArrowUpRight, Bell, Boxes, Brain, Check, CheckCheck, ChevronDown, ChevronUp, Columns2, FolderOpen, GitBranch, GitPullRequest, Link2, ListChecks, ListFilter, ListTodo, MessageSquare, PanelTop, Pencil, PinOff, Plus, Search, Sparkles, SquareKanban, X } from "lucide-react";
 import { isCanonicalProjectThread, isPRReadyToShip, isTerminalRunStatus, type Attachment, type Project, type ThreadSearchHit, type AgentRole, type Task, type Thread, type ThreadBulkAction, type ThreadId, type ThreadMessage, type MessageDelivery, type MessageId } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { CopyDebugLinkButton } from "../components/CopyDebugLinkButton";
@@ -26,6 +26,7 @@ import {
 import { useIsDeveloperMode } from "../lib/dev-mode";
 import { CHAT_SEARCH_DRAFT, useDraft } from "../lib/drafts";
 import { resolveOpenChatTabs } from "../lib/open-chat-tabs";
+import { resolvePlaceSlots, slotIndexOfPlace, type PlaceKey } from "../lib/places";
 import { chatIdFor, postMessage } from "../lib/post-message";
 import { dateTime, isMac, shortTime, taskStatuses } from "../lib/presentation";
 import { MAIN_CHAT_DRAFT_ID } from "../lib/split-tabs";
@@ -195,6 +196,40 @@ export const projectStarterPrompts: readonly StarterPrompt[] = [
   { label: "Create a task", prompt: "Create a task in this project for ", icon: ListTodo },
   { label: "Remember a key detail", prompt: "Remember this for this project: ", icon: Sparkles },
 ];
+
+function PinChatTopBarButton({ thread, project, title }: { thread: Thread; project?: Project; title: string }) {
+  const { pinnedPlaces, webApps, projects, sidebarOrder, threads, pinPlace, unpinPlace, notify } = useHelmStore(useShallow((s) => ({
+    pinnedPlaces: s.pinnedPlaces,
+    webApps: s.webApps,
+    projects: s.projects,
+    sidebarOrder: s.sidebarOrder,
+    threads: s.threads,
+    pinPlace: s.pinPlace,
+    unpinPlace: s.unpinPlace,
+    notify: s.notify,
+  })));
+  const placeKey: PlaceKey = project && isCanonicalProjectThread(thread) ? `project:${project.id}` : `chat:${thread.id}`;
+  const label = project && isCanonicalProjectThread(thread) ? project.name : title;
+  const slots = resolvePlaceSlots(pinnedPlaces, webApps, projects, sidebarOrder, threads);
+  const pinned = slotIndexOfPlace(slots, placeKey) >= 0;
+  return <button
+    type="button"
+    data-chat-pin-top-bar={thread.id}
+    aria-pressed={pinned}
+    aria-label={pinned ? "Remove from top bar" : "Pin to top bar"}
+    title={pinned ? "Remove from top bar" : "Pin chat to top bar"}
+    onClick={() => {
+      if (pinned) unpinPlace(placeKey, label);
+      else {
+        pinPlace(placeKey);
+        notify(`Pinned ${label} to top bar`);
+      }
+    }}
+    className={cx("icon-btn size-7", pinned && "bg-active text-info")}
+  >
+    {pinned ? <PinOff size={13} /> : <PanelTop size={13} />}
+  </button>;
+}
 
 function ChatCanvas({ canvasRef, role, thread, project, projectMemoryCount = 0, projectContextExpanded = false, loadingProjectMemories = false, onToggleProjectContext, onEditProject, onOpenProjectTask, draft = false, onFork, onForkThread, onUnarchive, isMain, onNewChat, onStarted, onStartDraft, linkedTask, taskExpanded = false, taskPlacement = "top", canDockTaskRight = true, onToggleTask, onToggleTaskPlacement, onOpenTaskSheet, onOpenTaskBoard, activityFilter, onToggleActivityFilter, headerLeft, sessionButton }: {
   canvasRef?: (node: HTMLElement | null) => void;
@@ -382,6 +417,7 @@ function ChatCanvas({ canvasRef, role, thread, project, projectMemoryCount = 0, 
         {thread && !draft && !hasVisibleLinks && (
           <ThreadLinksBar threadId={thread.id} taskId={thread.taskId ?? undefined} compact align="right" className="ml-0.5" />
         )}
+        {thread && !draft && !archived && <PinChatTopBarButton thread={thread} project={project} title={title} />}
         {thread && <CopyDebugLinkButton target={{ kind: "thread", threadId: thread.id }} />}
         {sessionButton}
       </div>

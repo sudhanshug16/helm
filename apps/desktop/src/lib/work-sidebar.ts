@@ -134,6 +134,8 @@ export interface SidebarWorkState {
   sidebarWorkOrder?: readonly SidebarWorkItemKey[];
   /** Pinned top-bar project IDs (keeps canonical project threads from duplicating top-bar tiles unless open). */
   pinnedProjectIds?: ReadonlySet<string>;
+  /** Pinned top-bar chat thread IDs (keeps pinned chats from duplicating top-bar tiles in the sidebar). */
+  pinnedChatIds?: ReadonlySet<string>;
 }
 
 /** Replace one key in `order` with one or more replacement keys at the exact same slot (deduped). */
@@ -228,8 +230,10 @@ export function resolveSidebarWorkItems(
     .filter((rec) => rec.kind === "tab" && rec.tabId !== undefined && openTabIds.has(rec.tabId))
     .map((rec) => rec.threadId));
   for (const id of unreadIds) if (!onTabRow.has(id)) hiddenAttachedIds.delete(id);
-  // A pinned project's own chat is its top-bar tile, which shows the unread dot.
-  const onPinnedTile = (thread: Thread) => isCanonicalProjectThread(thread) && !!state.pinnedProjectIds?.has(thread.projectId!);
+  // A pinned project's or pinned chat's top-bar tile already shows the unread/running dot.
+  const onPinnedTile = (thread: Thread) =>
+    (isCanonicalProjectThread(thread) && !!state.pinnedProjectIds?.has(thread.projectId!))
+    || !!state.pinnedChatIds?.has(thread.id);
 
   // Filter eligible threads for standalone Chats (exclude attached & place-anchored split chats so nothing duplicates).
   const eligibleThreads = state.threads.filter((thread) => !hiddenAttachedIds.has(thread.id));
@@ -247,7 +251,7 @@ export function resolveSidebarWorkItems(
   );
   const chats = openIds
     .map((id) => byId.get(id))
-    .filter((thread): thread is Thread => !!thread && (!onPinnedTile(thread) || thread.id === activeStandaloneId));
+    .filter((thread): thread is Thread => !!thread && (!onPinnedTile(thread) || (thread.id === activeStandaloneId && !state.pinnedChatIds?.has(thread.id))));
 
   // Ensure any thread participating in a sidebar split group, or any live/waiting/unread standalone thread, surfaces cleanly.
   const listedIds = new Set(chats.map((chat) => chat.id));

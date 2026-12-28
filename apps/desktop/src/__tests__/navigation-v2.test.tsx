@@ -22,8 +22,10 @@ import {
 } from "../lib/attached-chats";
 import {
   activePlaceKeyOf, emptyPinnedPlacesState, formatUnpinNotice, pinPlaceToSlot, resolvePlaceSlots,
-  readPinnedPlaces, swapPlaceSlots, unpinPlace, visiblePlaceBarSlots, writePinnedPlaces,
+  readPinnedPlaces, suggestWebAppFromTab, swapPlaceSlots, unpinPlace, visiblePlaceBarSlots, writePinnedPlaces,
 } from "../lib/places";
+import { selectChatsToTidy } from "../lib/auto-tidy";
+import { tabContextMenuItems } from "../lib/browser-overlays";
 import { submitPointAsk } from "../lib/point-ask";
 import { findHorizontalSlot, findVerticalInsertIndex, LONG_PRESS_MS } from "../lib/pointer-reorder";
 import { useSidebarPrefs } from "../lib/sidebar-prefs";
@@ -752,5 +754,200 @@ describe("Interactive UI: All places, hidden sidebar drawer & AttachedAskPane", 
     expect(html).toContain("size-[28px]");
     // Never renders the old jarring 62px sync pill inside the sidebar!
     expect(html).not.toContain("h-[62px]");
+  });
+});
+
+/* ------------------------------------------------------------------------ */
+/* 5. Pin any Browser Tab or any Chat to the Top Bar                        */
+/* ------------------------------------------------------------------------ */
+
+describe("Pin any tab or chat to the Top Places bar", () => {
+  let dom: TestDom;
+  beforeAll(async () => { dom = await installDom(); });
+  afterAll(async () => { await dom.restore(); });
+  afterEach(async () => { await dom.cleanup(); resetNav(); });
+
+  test("suggestWebAppFromTab derives clean names & flags for Gmail, PlanetScale, custom pages, and rejects blank tabs", () => {
+    expect(suggestWebAppFromTab({ url: "about:blank", title: "" })).toBeUndefined();
+    expect(suggestWebAppFromTab({
+      url: "https://mail.google.com/mail/u/0/#inbox",
+      title: "Inbox - sudhanshu@noscrubs.io - NoScrubs Mail",
+      favIconUrl: "https://ssl.gstatic.com/ui/v1/icons/mail/rfr/gmail.ico",
+    })).toEqual({
+      name: "Gmail",
+      url: "https://mail.google.com/mail/u/0/#inbox",
+      icon: "https://ssl.gstatic.com/ui/v1/icons/mail/rfr/gmail.ico",
+      preloadOnStart: true,
+      silentNotifications: false,
+    });
+    expect(suggestWebAppFromTab({
+      url: "https://app.planetscale.com/org",
+      title: "Sign in - PlanetScale",
+    })).toMatchObject({ name: "PlanetScale", preloadOnStart: false });
+    expect(suggestWebAppFromTab({
+      url: "https://internal.company.dev/orders",
+      title: "(3) Orders Dashboard - Internal Tool",
+    })).toMatchObject({ name: "Orders Dashboard" });
+  });
+
+  test("pinTabToTopBar promotes any live browser tab into a Top Bar Web App and adopts it in-place without reload", async () => {
+    const gmailTab = makeTab({
+      tabId: 501,
+      url: "https://mail.google.com/mail/u/0/#inbox",
+      title: "Inbox - sudhanshu@noscrubs.io - NoScrubs Mail",
+      favIconUrl: "https://ssl.gstatic.com/ui/v1/icons/mail/rfr/gmail.ico",
+    });
+    const adoptedCalls: unknown[] = [];
+    const createdApps: WebApp[] = [];
+
+    renderState({
+      mode: "live",
+      section: "browser",
+      activeBrowserTabId: 501,
+      browserTabs: [gmailTab],
+      webApps: [slackApp],
+      roles: [role],
+      defaultRoleId: roleId,
+      pinnedPlaces: emptyPinnedPlacesState(),
+      sidebarWorkOrder: ["tab:501"],
+      upsertWebApp: (async (input: { name: string; url: string; icon?: string | null; preloadOnStart?: boolean }) => {
+        const app: WebApp = {
+          id: "app_gmail_new",
+          name: input.name,
+          url: input.url,
+          ...(input.icon ? { icon: input.icon } : {}),
+          preloadOnStart: input.preloadOnStart,
+          order: 1,
+          createdAt: nowIso(),
+        };
+        createdApps.push(app);
+        useHelmStore.setState((s) => ({ webApps: [...s.webApps, app] }));
+        return app;
+      }) as unknown as HelmState["upsertWebApp"],
+      nativeBrowser: {
+        updateTab: async (input: { tabId: number; appId?: string; homeUrl?: string; active?: boolean }) => {
+          adoptedCalls.push(input);
+          const updated: PodBrowserTab = { ...gmailTab, appId: input.appId, pinned: false, active: true };
+          return { tab: updated, tabs: [updated] };
+        },
+      } as unknown as HelmState["nativeBrowser"],
+    });
+
+    // BrowserView toolbar exposes the 1-click "Pin to top bar" button, and tab context menu includes it too.
+    const browserHtml = renderToStaticMarkup(<BrowserView />);
+    expect(browserHtml).toContain("data-pin-tab-top-bar");
+    expect(tabContextMenuItems({
+      pinned: false, muted: false, url: gmailTab.url, hasOthers: false, hasRight: false, canReopen: false,
+    }).some((e) => e.type === "item" && e.action === "pin-top-bar" && e.label === "Pin to top bar" && e.enabled)).toBe(true);
+
+    const app = await useHelmStore.getState().pinTabToTopBar(501);
+    expect(app?.name).toBe("Gmail");
+    expect(createdApps.length).toBe(1);
+    expect(adoptedCalls[0]).toEqual({ tabId: 501, appId: "app_gmail_new", homeUrl: gmailTab.url, active: true });
+
+    const next = useHelmStore.getState();
+    expect(next.section).toBe("app");
+    expect(next.activeAppId).toBe("app_gmail_new");
+    expect(next.activeAppTabs.app_gmail_new).toBe(501);
+    expect(next.sidebarWorkOrder).not.toContain("tab:501");
+    expect(resolvePlaceSlots(next.pinnedPlaces, next.webApps, next.projects, next.sidebarOrder, next.threads)).toContain("app:app_gmail_new");
+    expect(next.notices.at(-1)).toContain("Pinned Gmail to top bar");
+  });
+
+  test("any chat can be pinned to the Top Bar, jumped via ⌘1–9, hidden from sidebar, protected from auto-tidy, and unpinned back", async () => {
+    const c1 = makeThread("Deploy AWS Cloud Pods");
+    const c2 = makeThread("Investigate retry bug");
+    const tab = makeTab({ tabId: 601, url: "https://planetscale.com/docs", title: "PlanetScale Docs" });
+
+    renderState({
+      mode: "live",
+      section: "agents",
+      threadId: c1.id,
+      threads: [c1, c2],
+      openChatTabs: [c1.id, c2.id],
+      browserTabs: [tab],
+      webApps: [slackApp],
+      projects: [],
+      roles: [role],
+      defaultRoleId: roleId,
+      pinnedPlaces: emptyPinnedPlacesState(),
+      sidebarWorkOrder: [],
+    });
+
+    // Pin chat c1 directly to slot 2 (⌘2)
+    const slot = useHelmStore.getState().pinPlace(`chat:${c1.id}`, 1);
+    expect(slot).toBe(1);
+
+    const s1 = useHelmStore.getState();
+    const resolved = resolvePlaceSlots(s1.pinnedPlaces, s1.webApps, s1.projects, s1.sidebarOrder, s1.threads);
+    expect(resolved[1]).toBe(`chat:${c1.id}`);
+    expect(activePlaceKeyOf({ section: "agents", threadId: c1.id, threads: s1.threads, pinnedSlots: resolved })).toBe(`chat:${c1.id}`);
+
+    // TopPlacesBar renders the pinned chat tile live, and ⌘2 navigates straight to it!
+    const topBarMount = await dom.mount(
+      <TopPlacesBar showMacTrafficLights={false} onOpenPalette={() => {}} onJumpWaiting={() => {}} />,
+    );
+    expect(topBarMount.container.querySelector(`[data-place-tile="chat:${c1.id}"]`)).toBeTruthy();
+    expect(topBarMount.container.textContent).toContain("Deploy AWS Cloud Pods");
+    await topBarMount.unmount();
+
+    useHelmStore.getState().navigate("board");
+    expect(handleSectionNumberShortcut("2", useHelmStore.getState())).toBe(true);
+    expect(useHelmStore.getState()).toMatchObject({ section: "agents", threadId: c1.id });
+
+    // Pinned chat does NOT duplicate in the left sidebar (c2 stays, c1 is in the top bar)
+    const work = resolveSidebarWorkItems({
+      browserTabs: s1.browserTabs,
+      webApps: s1.webApps,
+      threads: s1.threads,
+      openChatTabs: s1.openChatTabs,
+      section: s1.section,
+      threadId: s1.threadId,
+      runs: [],
+      secretRequests: [],
+      attachedChats: {},
+      pinnedChatIds: new Set([c1.id]),
+    });
+    expect(work.chats.map((t) => t.id)).toEqual([c2.id]);
+
+    // Pinned chat is protected from idle auto-tidy even after 10 hours!
+    const oldAt = Date.parse("2026-12-28T00:00:00.000Z");
+    const oldC1 = { ...c1, updatedAt: "2026-12-28T00:00:00.000Z" };
+    const oldC2 = { ...c2, updatedAt: "2026-12-28T00:00:00.000Z" };
+    const tidy = selectChatsToTidy({
+      openChatTabs: [c1.id, c2.id],
+      threads: [oldC1, oldC2],
+      tasks: [],
+      runs: [],
+      secretRequests: [],
+      t3Watches: [],
+      section: "board",
+      chatLastActiveAt: { [c1.id]: oldAt, [c2.id]: oldAt },
+      now: oldAt + 10 * 3600_000,
+      idleMs: 3600_000,
+      enabled: true,
+      pinnedChatIds: new Set([c1.id]),
+    });
+    expect(tidy.idleIds).toEqual([c2.id]);
+
+    // AllPlacesPopover lists both Chats and Open tabs with Pin controls
+    useHelmStore.getState().openAllPlaces();
+    const popoverMount = await dom.mount(<AllPlacesPopover showMacTrafficLights={false} />);
+    expect(popoverMount.container.querySelector("[data-all-places-chats]")).toBeTruthy();
+    expect(popoverMount.container.querySelector(`[data-all-places-row="chat:${c1.id}"]`)).toBeTruthy();
+    expect(popoverMount.container.querySelector(`[data-all-places-row="chat:${c2.id}"]`)).toBeTruthy();
+    expect(popoverMount.container.querySelector('[data-all-places-pin-tab="601"]')).toBeTruthy();
+    await popoverMount.unmount();
+
+    // Unpinning c1 from the top bar returns it to openChatTabs
+    useHelmStore.getState().unpinPlace(`chat:${c1.id}`, "Deploy AWS Cloud Pods");
+    expect(useHelmStore.getState().openChatTabs).toContain(c1.id);
+    expect(resolvePlaceSlots(
+      useHelmStore.getState().pinnedPlaces,
+      useHelmStore.getState().webApps,
+      useHelmStore.getState().projects,
+      useHelmStore.getState().sidebarOrder,
+      useHelmStore.getState().threads,
+    )).not.toContain(`chat:${c1.id}`);
   });
 });

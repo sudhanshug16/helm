@@ -1609,6 +1609,18 @@ export class BrowserManager {
 
   updateTab(input: DesktopTabUpdateInput): { tab: PodBrowserTab; tabs: PodBrowserTab[] } {
     const tab = this.require(input.tabId);
+    if (input.appId !== undefined && input.appId !== tab.info.appId) {
+      const nextAppId = input.appId.trim() || undefined;
+      tab.info.appId = nextAppId;
+      if (nextAppId) {
+        tab.info.pinned = false;
+        tab.homeUrl = input.homeUrl ?? tab.info.url;
+        if (tab.info.favIconUrl) this.tray.setFavicon(nextAppId, tab.info.favIconUrl);
+      } else {
+        delete tab.homeUrl;
+      }
+      this.scheduleSaveSession();
+    }
     if (input.pinned !== undefined) {
       tab.info.pinned = input.pinned;
       if (input.pinned && tab.meta?.frozen) this.unfreezeTab(tab);

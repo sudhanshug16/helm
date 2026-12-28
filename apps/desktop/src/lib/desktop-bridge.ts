@@ -72,7 +72,16 @@ export interface DesktopUpdateProgress {
 export interface DesktopApplyUpdateInput { version: string; assetUrl: string; sha256SumsUrl: string; assetName: string }
 
 export interface DesktopTabOpenInput { url?: string; appId?: string; homeUrl?: string; newTab?: boolean; pinned?: boolean; activate?: boolean }
-export interface DesktopTabUpdateInput { tabId: number; pinned?: boolean; active?: boolean; paused?: boolean }
+export interface DesktopTabUpdateInput {
+  tabId: number;
+  pinned?: boolean;
+  active?: boolean;
+  paused?: boolean;
+  /** Adopt a live browser tab in-place into a Web App (zero reload). */
+  appId?: string;
+  /** Optional home URL to set when adopting a tab into a Web App. */
+  homeUrl?: string;
+}
 export interface DesktopTabNavigateInput { tabId: number; url?: string; action?: "back" | "forward" | "reload" | "hard-reload" | "stop" }
 /** Window-relative CSS px rect for a native tab view; `visible: false` hides that pane's (or every) tab view. */
 export interface DesktopTabBounds {

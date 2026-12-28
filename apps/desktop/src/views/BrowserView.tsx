@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent, type ReactNode, type RefObject } from "react";
 import {
-  ArrowLeft, ArrowRight, Bot, Clock, Columns2, Download, ExternalLink, Globe, Hand, House, Lock, PanelLeftClose, PictureInPicture2, Pin, PinOff, Play, Plus, Puzzle, RotateCw,
+  ArrowLeft, ArrowRight, Bot, Clock, Columns2, Download, ExternalLink, Globe, Hand, House, Lock, PanelLeftClose, PanelTop, PictureInPicture2, Pin, PinOff, Play, Plus, Puzzle, RotateCw,
   Search, ShieldAlert, Sparkles, SquareTerminal, Star, X,
 } from "lucide-react";
 import type { PodBrowserTab, WebApp } from "@helm/protocol";
@@ -603,6 +603,7 @@ function BrowserMode({
     openBrowserTab: store.openBrowserTab,
     updateBrowserTab: store.updateBrowserTab,
     navigateBrowserTab: store.navigateBrowserTab,
+    pinTabToTopBar: store.pinTabToTopBar,
     notify: store.notify,
     scope: effectiveNavScope(store),
     hasNative: canPopOut(store),
@@ -613,7 +614,7 @@ function BrowserMode({
   })));
   const {
     tabs: allTabs, activeBrowserTabId, webApps, podName,
-    openBrowser, openBrowserTab, updateBrowserTab, navigateBrowserTab, notify, scope, hasNative, elsewhere,
+    openBrowser, openBrowserTab, updateBrowserTab, navigateBrowserTab, pinTabToTopBar, notify, scope, hasNative, elsewhere,
     splitGroups, openAskSplitForTarget, openSplitPicker,
   } = state;
   const action = useAction();
@@ -666,6 +667,16 @@ function BrowserMode({
         {!inSplit && <MeshTabsPopover inPopout={isPopout} />}
         <ChromeButton label={active.pinned ? "Unpin tab" : "Pin tab"} active={active.pinned} onClick={() => pin(active)}>
           {active.pinned ? <PinOff size={13} /> : <Pin size={13} />}</ChromeButton>
+        {!isPopout && /^https?:\/\//i.test(active.url) && <button
+          type="button"
+          data-no-drag
+          data-pin-tab-top-bar
+          title="Pin to top bar (make top-nav app)"
+          aria-label="Pin to top bar"
+          disabled={action.busy}
+          onClick={() => void action.run(() => pinTabToTopBar(active.tabId))}
+          className="no-drag icon-btn relative size-7"
+        ><PanelTop size={13} /></button>}
         <InspectButton tab={active} />
         <ExternalButton tab={active} />
         {!inSplit && <TakeoverButton tab={active} />}

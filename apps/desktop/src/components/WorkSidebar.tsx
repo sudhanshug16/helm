@@ -125,6 +125,8 @@ export function WorkSidebarContent({
     reorderSidebarWork: s.reorderSidebarWork,
     moveSidebarWorkToTop: s.moveSidebarWorkToTop,
     pinnedPlaces: s.pinnedPlaces,
+    pinPlace: s.pinPlace,
+    unpinPlace: s.unpinPlace,
     threads: s.threads,
     tasks: s.tasks,
     openChatTabs: s.openChatTabs,
@@ -167,10 +169,13 @@ export function WorkSidebarContent({
 
   useEffect(() => () => { activeDragCleanupRef.current?.(); }, []);
 
-  const pinnedProjectIds = useMemo(() => {
-    const slots = resolvePlaceSlots(state.pinnedPlaces, state.webApps, state.projects, state.sidebarOrder);
-    return new Set(slots.filter((k): k is `project:${string}` => !!k && k.startsWith("project:")).map((k) => k.slice(8)));
-  }, [state.pinnedPlaces, state.webApps, state.projects, state.sidebarOrder]);
+  const { pinnedProjectIds, pinnedChatIds } = useMemo(() => {
+    const slots = resolvePlaceSlots(state.pinnedPlaces, state.webApps, state.projects, state.sidebarOrder, state.threads);
+    return {
+      pinnedProjectIds: new Set(slots.filter((k): k is `project:${string}` => !!k && k.startsWith("project:")).map((k) => k.slice(8))),
+      pinnedChatIds: new Set(slots.filter((k): k is `chat:${ThreadId}` => !!k && k.startsWith("chat:")).map((k) => k.slice(5))),
+    };
+  }, [state.pinnedPlaces, state.webApps, state.projects, state.sidebarOrder, state.threads]);
 
   const { tabs, chats, items, visibleRows } = useMemo(() => resolveSidebarWorkItems({
     browserTabs: state.browserTabs,
@@ -186,9 +191,10 @@ export function WorkSidebarContent({
     splitGroups: state.splitGroups,
     sidebarWorkOrder: state.sidebarWorkOrder,
     pinnedProjectIds,
+    pinnedChatIds,
   }, { filter: state.sidebarWorkFilter }), [
     state.browserTabs, state.webApps, state.threads, state.openChatTabs, state.section, state.threadId, state.chatDraft,
-    state.runs, state.secretRequests, state.attachedChats, state.splitGroups, state.sidebarWorkOrder, pinnedProjectIds, state.sidebarWorkFilter,
+    state.runs, state.secretRequests, state.attachedChats, state.splitGroups, state.sidebarWorkOrder, pinnedProjectIds, pinnedChatIds, state.sidebarWorkFilter,
   ]);
 
   const activeSplitGroup = useMemo(() => activeSplitGroupOf({
@@ -343,8 +349,20 @@ export function WorkSidebarContent({
   const openChatMenu = (thread: Thread, title: string, point: { x: number; y: number }) => {
     const { id } = thread;
     const fail = (err: unknown) => state.notify(errorText(err));
+    const isPinnedTop = pinnedChatIds.has(id);
     chatMenu.open(title, [
       { action: "split", label: "Open in split view", onSelect: () => { state.openInSplitView({ kind: "chat", threadId: id }); onSelectItem?.(); } },
+      {
+        action: "pin-top-bar",
+        label: isPinnedTop ? "Remove from top bar" : "Pin to top bar",
+        onSelect: () => {
+          if (isPinnedTop) state.unpinPlace(`chat:${id}`, title);
+          else {
+            state.pinPlace(`chat:${id}`);
+            state.notify(`Pinned ${title} to top bar`);
+          }
+        },
+      },
       { action: "top", label: "Move to top", onSelect: () => state.moveSidebarWorkToTop(`chat:${id}`) },
       ...(thread.unreadCount > 0 ? [{ action: "read", label: "Mark as read", onSelect: () => { void markThreadRead(id).catch(fail); } }] : []),
       ...(bulkActionApplies(thread, "archive") ? [{ action: "archive", label: "Archive chat", onSelect: () => { void state.bulkUpdateThreads([id], "archive").catch(fail); } }] : []),

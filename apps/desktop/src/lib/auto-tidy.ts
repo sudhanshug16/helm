@@ -58,6 +58,8 @@ export interface ChatAutoTidyInput {
   idleMs: number;
   /** Whether idle chat auto-tidy is enabled (archived / shipped task chats always leave the sidebar). */
   enabled: boolean;
+  /** Chats pinned to the Top Places Bar are protected from idle auto-tidy. */
+  pinnedChatIds?: ReadonlySet<string>;
 }
 
 export interface ChatAutoTidyResult {
@@ -140,8 +142,9 @@ export function selectChatsToTidy(input: ChatAutoTidyInput): ChatAutoTidyResult 
 
     if (!input.enabled) continue;
 
-    // Protected active / canonical / actioned chats are never auto-removed from the sidebar.
+    // Protected active / canonical / pinned / actioned chats are never auto-removed from the sidebar.
     if (thread.kind === "role_main" || isCanonicalProjectThread(thread)) continue;
+    if (input.pinnedChatIds?.has(id)) continue;
     if (thread.unreadCount > 0) continue;
     if (activeRunThreadIds.has(id) || liveT3ThreadIds.has(id)) continue;
     if (waitingThreadIds.has(id) || (thread.taskId && waitingTaskIds.has(thread.taskId))) continue;

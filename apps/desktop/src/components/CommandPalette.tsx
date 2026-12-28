@@ -251,7 +251,7 @@ export function buildPaletteItems(source: PaletteSource, remote: PaletteRemote, 
   const isMac = modKey === "⌘";
   const customShortcut = (key: string) => formatNavShortcut(source.navShortcuts?.[key], isMac);
   const resolvedPlaceSlots = source.pinnedPlaces
-    ? resolvePlaceSlots(source.pinnedPlaces, source.webApps, source.projects, source.sidebarOrder ?? [])
+    ? resolvePlaceSlots(source.pinnedPlaces, source.webApps, source.projects, source.sidebarOrder ?? [], source.threads)
     : [];
   const placeSlotMeta = (key: PlaceKey): string | undefined => {
     const idx = slotIndexOfPlace(resolvedPlaceSlots, key);
