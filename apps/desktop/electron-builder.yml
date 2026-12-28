@@ -25,10 +25,13 @@ extraResources:
     filter: ["**/*"]
 npmRebuild: false
 electronLanguages: [en-US]
-# `helm://chat/...` chat debug links (macOS CFBundleURLTypes, Linux .desktop MimeType, Windows registry).
+# `helm://chat/...` chat debug links + `http`/`https` so the OS allows setting Helm as the default web browser.
 protocols:
   - name: Helm
     schemes: [helm]
+  - name: Web URL
+    role: Viewer
+    schemes: [http, https]
 
 mac:
   category: public.app-category.productivity
@@ -60,7 +63,7 @@ dmg:
   writeUpdateInfo: false
 
 linux:
-  category: Utility
+  category: Network;WebBrowser;Utility
   icon: assets/icons/icon.png
   executableName: helm
   synopsis: Helm Desktop

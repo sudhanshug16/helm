@@ -72,6 +72,19 @@ export interface DesktopUpdateProgress {
 export interface DesktopApplyUpdateInput { version: string; assetUrl: string; sha256SumsUrl: string; assetName: string }
 
 export interface DesktopTabOpenInput { url?: string; appId?: string; homeUrl?: string; newTab?: boolean; pinned?: boolean; activate?: boolean }
+export interface DesktopDefaultBrowserStatus {
+  isDefault: boolean;
+  supported: boolean;
+  platform: string;
+  requiresOsSettings?: boolean;
+  reason?: string;
+}
+
+export interface DesktopSetDefaultBrowserResult extends DesktopDefaultBrowserStatus {
+  openedOsSettings?: boolean;
+  message?: string;
+}
+
 export interface DesktopTabUpdateInput {
   tabId: number;
   pinned?: boolean;
@@ -279,6 +292,12 @@ export interface DesktopBrowserApi {
   downloadAction?(input: { id?: string; action: "pause" | "resume" | "cancel" | "open" | "reveal" | "clear" }): Promise<BrowserDownloadItem[]>;
   getPrefs?(): Promise<BrowserPrefs>;
   setPrefs?(patch: Partial<BrowserPrefs>): Promise<BrowserPrefs>;
+  /** Check whether Helm Desktop is currently the OS default HTTP/HTTPS browser. */
+  getDefaultBrowserStatus?(): Promise<DesktopDefaultBrowserStatus>;
+  /** Request the OS to set Helm Desktop as the default HTTP/HTTPS browser. */
+  setAsDefaultBrowser?(): Promise<DesktopSetDefaultBrowserResult>;
+  /** Open the OS System Settings / Default Apps pane for default browser selection. */
+  openDefaultBrowserSettings?(): Promise<boolean>;
   listExtensions?(tabId?: number): Promise<BrowserExtensionInfo[]>;
   loadUnpackedExtension?(): Promise<{ added?: BrowserExtensionInfo; extensions: BrowserExtensionInfo[] }>;
   setExtensionEnabled?(input: { id: string; enabled: boolean }): Promise<BrowserExtensionInfo[]>;

@@ -8,6 +8,7 @@ import { flushMainSentry, initMainSentry } from "./sentry";
 import { popUpMenu } from "./native-menu";
 import type { DesktopMenuInput } from "../src/lib/desktop-bridge";
 import { BrowserWindow, Menu, app, dialog, ipcMain, screen, session, shell, webContents, type IpcMainInvokeEvent } from "electron";
+import { execFileSync } from "node:child_process";
 import { homedir, release } from "node:os";
 import { mkdirSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -19,6 +20,10 @@ import { scrubUserAgent } from "./browser-core";
 import { EVENTS, IPC } from "./channels";
 import { ClipsManager } from "./clips";
 import { DeepLinkQueue, deepLinkFromArgv, normalizeDeepLink, registerHelmProtocol } from "./deep-links";
+import {
+  IncomingWebUrlQueue, getDefaultBrowserStatus, normalizeIncomingWebUrl, openDefaultBrowserOsSettings, setAsDefaultBrowser, webUrlFromArgv,
+  type DefaultBrowserDeps,
+} from "./default-browser";
 import { buildDesktopDiagnostics, diag, diagnosticsLogDir, hostSummary, initDiagnostics, urlSummary } from "./diagnostics";
 import { collectProcessMemory, redactMemorySnapshot, type WebContentsProcessInfo } from "./process-memory";
 import { DictationManager } from "./dictation";
@@ -68,6 +73,32 @@ const deepLinks = new DeepLinkQueue((url) => {
   mainWindow.webContents.send(EVENTS.deepLink, { url });
   return true;
 });
+
+/** OS-delivered `http://` / `https://` URLs (when Helm is default browser), buffered until shell + BrowserManager are ready. */
+const incomingWebUrls = new IncomingWebUrlQueue((url) => {
+  if (!browserManager || !mainWindow || mainWindow.isDestroyed()) return false;
+  diag.info("browser", "opening OS web URL", { host: hostSummary(url) });
+  showMainWindow();
+  return browserManager.openUrl(url, { background: false });
+});
+
+function defaultBrowserDeps(): DefaultBrowserDeps {
+  return {
+    app,
+    platform: process.platform,
+    env: process.env,
+    execPath: process.execPath,
+    openExternal: (url) => shell.openExternal(url),
+    exec: (cmd, args) => {
+      try {
+        const stdout = execFileSync(cmd, [...args], { encoding: "utf8", timeout: 4_000, stdio: ["ignore", "pipe", "ignore"] });
+        return { ok: true, stdout };
+      } catch {
+        return { ok: false, stdout: "" };
+      }
+    },
+  };
+}
 
 function showMainWindow(): void {
   if (!mainWindow || mainWindow.isDestroyed()) return;
@@ -304,9 +335,10 @@ function createWindow(): BrowserWindow {
   win.on("unresponsive", () => diag.warn("app", "main window unresponsive"));
   win.on("responsive", () => diag.info("app", "main window responsive again"));
   // A reload or a crashed renderer drops its deep-link subscription: buffer until it asks again.
-  win.webContents.on("did-navigate", () => deepLinks.reset());
+  win.webContents.on("did-navigate", () => { deepLinks.reset(); incomingWebUrls.reset(); });
   win.webContents.on("render-process-gone", (_event, details) => {
     deepLinks.reset();
+    incomingWebUrls.reset();
     diag.error("renderer", "shell render process gone", { reason: details.reason, exitCode: details.exitCode });
   });
   win.webContents.on("did-fail-load", (_event, code, description, url, isMainFrame) => {
@@ -640,7 +672,13 @@ function registerIpc(): void {
   handle(IPC.clientInfo, () => getClientInfo(updaterHost()));
   handle(IPC.applyUpdate, (input: ApplyInput) => applySelfUpdate(updaterHost(), input));
 
-  handle(IPC.browserList, () => browser().list());
+  handleFrom(IPC.browserList, (sender) => {
+    const list = browser().list();
+    if (mainWindow && !mainWindow.isDestroyed() && sender === mainWindow.webContents) {
+      incomingWebUrls.flush();
+    }
+    return list;
+  });
   handle(IPC.browserOpen, (input: Parameters<BrowserManager["openTab"]>[0]) => browser().openTab(input ?? {}));
   handle(IPC.browserOpenUrl, async (url: unknown, opts?: unknown) => {
     const raw = typeof url === "string" ? url.trim() : "";
@@ -748,6 +786,13 @@ function registerIpc(): void {
   handle(IPC.browserDownloadsAction, (input: Parameters<BrowserManager["downloadAction"]>[0]) => browser().downloadAction(input));
   handle(IPC.browserPrefsGet, () => browser().getPrefs());
   handle(IPC.browserPrefsSet, (patch: Parameters<BrowserManager["setPrefs"]>[0]) => browser().setPrefs(patch));
+  handle(IPC.browserGetDefaultStatus, () => getDefaultBrowserStatus(defaultBrowserDeps()));
+  handle(IPC.browserSetDefault, async () => {
+    const res = await setAsDefaultBrowser(defaultBrowserDeps());
+    diag.info("app", "default browser request", { platform: res.platform, isDefault: res.isDefault, openedOsSettings: !!res.openedOsSettings });
+    return res;
+  });
+  handle(IPC.browserOpenDefaultSettings, () => openDefaultBrowserOsSettings(defaultBrowserDeps()));
   handle(IPC.browserExtensionsList, (tabId?: number) => browser().listExtensions(tabId));
   handleFrom(IPC.browserExtensionsLoadUnpacked, (sender) => browser().loadUnpackedExtension(sender));
   handle(IPC.browserExtensionsSetEnabled, (input: { id: string; enabled: boolean }) => browser().setExtensionEnabled(input));
@@ -894,16 +939,27 @@ if (!app.requestSingleInstanceLock()) {
   app.on("second-instance", (_event, argv) => {
     if (!mainWindow) return;
     showMainWindow();
-    openDeepLink(deepLinkFromArgv(argv), "second-instance");
+    if (!openDeepLink(deepLinkFromArgv(argv), "second-instance")) {
+      const webUrl = webUrlFromArgv(argv);
+      if (webUrl) incomingWebUrls.push(webUrl);
+    }
   });
 
-  // Cold start with a link on the command line (Linux / Windows `helm://...`).
-  openDeepLink(deepLinkFromArgv(process.argv), "argv");
+  // Cold start with a link on the command line (Linux / Windows `helm://...` or `https://...`).
+  if (!openDeepLink(deepLinkFromArgv(process.argv), "argv")) {
+    const webUrl = webUrlFromArgv(process.argv);
+    if (webUrl) incomingWebUrls.push(webUrl);
+  }
 
   app.on("open-url", (event, url) => {
     if (normalizeDeepLink(url)) {
       event.preventDefault();
       openDeepLink(url, "open-url");
+      return;
+    }
+    if (normalizeIncomingWebUrl(url)) {
+      event.preventDefault();
+      incomingWebUrls.push(url);
       return;
     }
     if (!/^slack:\/\//i.test(url)) return;

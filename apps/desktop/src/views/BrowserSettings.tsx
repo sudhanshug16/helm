@@ -1,8 +1,10 @@
-import { Clock, Cpu, Download, Globe, Moon, Plus, Puzzle, ShieldCheck, Sparkles } from "lucide-react";
+import { useCallback, useEffect, useState } from "react";
+import { Check, Clock, Compass, Cpu, Download, ExternalLink, Globe, Moon, Plus, Puzzle, ShieldCheck, Sparkles } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import { ExtensionCard } from "../components/BrowserChrome";
 import { Panel, Toggle, useAction } from "../components/ui";
 import { AUTO_TIDY_AFTER_OPTIONS, AUTO_TIDY_MIN_TABS_OPTIONS, FREEZE_AFTER_OPTIONS, SEARCH_ENGINES, SLEEP_AFTER_OPTIONS, type SearchEngineId } from "../lib/browser-features";
+import type { DesktopDefaultBrowserStatus } from "../lib/desktop-bridge";
 import { useIsDeveloperMode } from "../lib/dev-mode";
 import { useDraft } from "../lib/drafts";
 import { modKey } from "../lib/presentation";
@@ -23,10 +25,81 @@ export function BrowserSettings() {
     notify: state.notify,
   })));
   const [customUrl, setCustomUrl, clearCustomUrl] = useDraft("settings.browser.searchUrl", prefs.customSearchUrl ?? "");
+  const [defaultBrowser, setDefaultBrowser] = useState<DesktopDefaultBrowserStatus>();
+  const [defaultBrowserNote, setDefaultBrowserNote] = useState<string>();
   const developerMode = useIsDeveloperMode();
   const action = useAction();
 
+  const refreshDefaultBrowser = useCallback(() => {
+    if (!native?.getDefaultBrowserStatus) return;
+    void native.getDefaultBrowserStatus().then((status) => {
+      setDefaultBrowser(status);
+      if (status.isDefault) setDefaultBrowserNote(undefined);
+    }).catch(() => {});
+  }, [native]);
+
+  useEffect(() => {
+    refreshDefaultBrowser();
+    if (!native?.getDefaultBrowserStatus || typeof window === "undefined") return;
+    window.addEventListener("focus", refreshDefaultBrowser);
+    return () => window.removeEventListener("focus", refreshDefaultBrowser);
+  }, [native, refreshDefaultBrowser]);
+
   return <div className="flex flex-col gap-5">
+    {native?.getDefaultBrowserStatus && <Panel
+      title="Default Browser"
+      icon={Compass}
+      actions={defaultBrowser?.isDefault ? (
+        <span data-default-browser-badge="true" className="inline-flex h-7 items-center gap-1.5 rounded-md border border-ok/30 bg-ok/10 px-2.5 text-xs font-medium text-ok">
+          <Check size={12} /> Default browser
+        </span>
+      ) : (
+        <div className="flex items-center gap-1.5">
+          {native.openDefaultBrowserSettings && (defaultBrowser?.platform === "darwin" || defaultBrowser?.platform === "win32") && (
+            <button
+              type="button"
+              data-open-default-browser-settings
+              className="btn btn-ghost h-7 px-2.5 text-xs"
+              disabled={action.busy}
+              onClick={() => void action.run(async () => {
+                await native.openDefaultBrowserSettings?.();
+              })}
+            >
+              <ExternalLink size={12} /> System Settings
+            </button>
+          )}
+          <button
+            type="button"
+            data-set-default-browser
+            className="btn btn-primary h-7 px-2.5 text-xs"
+            disabled={action.busy || (defaultBrowser !== undefined && !defaultBrowser.supported)}
+            onClick={() => void action.run(async () => {
+              const res = await native.setAsDefaultBrowser?.();
+              if (!res) return;
+              setDefaultBrowser(res);
+              setDefaultBrowserNote(res.isDefault ? undefined : res.message);
+              if (res.message) notify(res.message);
+            })}
+          >
+            Set as default browser
+          </button>
+        </div>
+      )}
+    >
+      <p className="text-xs text-fg-3">
+        {defaultBrowser?.isDefault
+          ? "Links you click in other apps open directly in Helm — matching sites route straight to your top-bar Web Apps, and everything else opens as a Browser tab."
+          : defaultBrowser && !defaultBrowser.supported
+            ? defaultBrowser.reason ?? "Setting default browser requires the installed Helm Desktop app."
+            : "Open links clicked in other apps directly in Helm. Matching URLs route to your Web Apps (Slack, Gmail, Admin…) and other links open as Browser tabs."}
+      </p>
+      {defaultBrowserNote && (
+        <p data-default-browser-note className="mt-2 rounded-lg border border-line bg-surface px-3 py-2 text-xs text-fg-2">
+          {defaultBrowserNote}
+        </p>
+      )}
+    </Panel>}
+
     <Panel
       title="Ad Blocker & Chrome Extensions"
       icon={Puzzle}
