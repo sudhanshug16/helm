@@ -1,7 +1,8 @@
 # Regional Cloud Pod Agent image (runs on each regional AWS EC2 host).
 FROM oven/bun:1-debian
 
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl docker.io \
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl docker-cli \
+  && command -v docker \
   && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
