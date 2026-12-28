@@ -32,7 +32,7 @@ export interface WebContentsProcessInfo {
 export interface CollectProcessMemoryInput {
   metrics: readonly ProcessMetricLike[];
   webContents: readonly WebContentsProcessInfo[];
-  tabCounts: { live: number; sleeping: number };
+  tabCounts: { live: number; sleeping: number; frozen?: number };
 }
 
 const KIND_PRIORITY: Record<WebContentsProcessInfo["kind"], number> = {
@@ -155,6 +155,7 @@ export function collectProcessMemory(input: CollectProcessMemoryInput): DesktopM
     processCount: processes.length,
     rendererCount,
     liveTabCount: input.tabCounts.live,
+    ...(typeof input.tabCounts.frozen === "number" && input.tabCounts.frozen > 0 && { frozenTabCount: input.tabCounts.frozen }),
     sleepingTabCount: input.tabCounts.sleeping,
     processes,
   };

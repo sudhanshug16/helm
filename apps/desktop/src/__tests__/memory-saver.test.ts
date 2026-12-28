@@ -7,6 +7,14 @@ import { ChromeOverlays, type OverlayView } from "../../electron/chrome-overlay"
 import { ClipCameraBubble, type BubbleWindowLike } from "../../electron/clip-camera-bubble";
 import { collectProcessMemory, redactMemorySnapshot } from "../../electron/process-memory";
 import type { QuitHudWindow } from "../../electron/quit-guard";
+import {
+  applyWebLifecycleState,
+  buildCaptureTabStateScript,
+  buildRestoreTabStateScript,
+  normalizeSnapshotUrl,
+  parseTabStateSnapshot,
+  type TabLifecycleDebugger,
+} from "../../electron/tab-lifecycle";
 import { formatDiagnosticsBundle } from "../lib/diagnostics-bundle";
 import { DEFAULT_BROWSER_PREFS } from "../lib/browser-features";
 import { tabContextMenuItems } from "../lib/browser-overlays";
@@ -24,6 +32,11 @@ function makeFakeView(url = "https://example.com", title = "Example") {
   let destroyed = false;
   let muted = false;
   let zoom = 1;
+  let debuggerAttached = false;
+  const cdpCalls: Array<{ method: string; params?: Record<string, unknown> }> = [];
+  const executedScripts: string[] = [];
+  const listeners = new Map<string, Array<(...args: unknown[]) => void>>();
+  let capturePayload: unknown = null;
   const webContents = {
     id: Math.floor(Math.random() * 10_000) + 1,
     isDestroyed: () => destroyed,
@@ -37,7 +50,19 @@ function makeFakeView(url = "https://example.com", title = "Example") {
     getURL: () => url,
     getTitle: () => title,
     navigationHistory: { canGoBack: () => false, canGoForward: () => false, goBack: () => {}, goForward: () => {} },
-    debugger: { isAttached: () => false, detach: () => {} },
+    debugger: {
+      isAttached: () => debuggerAttached,
+      attach: () => { debuggerAttached = true; },
+      detach: () => { debuggerAttached = false; },
+      sendCommand: async (method: string, params?: Record<string, unknown>) => {
+        cdpCalls.push({ method, params });
+        return {};
+      },
+    },
+    executeJavaScript: async (script: string) => {
+      executedScripts.push(script);
+      return script.includes("SENSITIVE_RE") && script.includes("window.scrollX") ? capturePayload : true;
+    },
     loadURL: async (next: string) => { url = next; },
     reload: () => {},
     reloadIgnoringCache: () => {},
@@ -45,12 +70,22 @@ function makeFakeView(url = "https://example.com", title = "Example") {
     close: () => { destroyed = true; },
     focus: () => {},
     send: () => {},
-    on: () => {},
+    on: (event: string, fn: (...args: unknown[]) => void) => {
+      const list = listeners.get(event) ?? [];
+      list.push(fn);
+      listeners.set(event, list);
+    },
     once: () => {},
     setWindowOpenHandler: () => {},
   };
   return {
     webContents,
+    cdpCalls,
+    executedScripts,
+    setCapturePayload: (payload: unknown) => { capturePayload = payload; },
+    emit: (event: string, ...args: unknown[]) => {
+      for (const fn of listeners.get(event) ?? []) fn(...args);
+    },
     getVisible: () => visible,
     setVisible: (v: boolean) => { visible = v; },
     setBounds: () => {},
@@ -126,11 +161,13 @@ function makeBrowserManagerHarness(initialNow = 1_000_000) {
   mgr.materializeTab = function (tab: Record<string, unknown>) {
     if (tab.view && !(tab.view as ReturnType<typeof makeFakeView>).webContents.isDestroyed()) return tab.view;
     const info = tab.info as { url: string; title: string; loading: boolean };
-    const meta = tab.meta as { sleeping?: boolean; muted: boolean; zoomFactor: number };
+    const meta = tab.meta as { sleeping?: boolean; frozen?: boolean; muted: boolean; zoomFactor: number };
     const view = makeFakeView(info.url, info.title);
     createdViews.push(view);
     tab.view = view;
     meta.sleeping = false;
+    meta.frozen = false;
+    tab.lifecycleSeq = ((tab.lifecycleSeq as number | undefined) ?? 0) + 1;
     info.loading = true;
     tab.lastActiveAt = clock;
     mainWin.contentView.addChildView(view);
@@ -168,6 +205,9 @@ describe("Memory Saver: lazy session restore & idle tab sleeping", () => {
       ]);
       expect(reloaded.setPrefs({ sleepAfterMinutes: 0 }).sleepAfterMinutes).toBe(15);
       expect(reloaded.setPrefs({ sleepAfterMinutes: 30 }).sleepAfterMinutes).toBe(30);
+      expect(reloaded.setPrefs({ freezeAfterMinutes: -5 }).freezeAfterMinutes).toBe(5);
+      expect(reloaded.setPrefs({ freezeAfterMinutes: 0 }).freezeAfterMinutes).toBe(0);
+      expect(reloaded.setPrefs({ freezeAfterMinutes: 10 }).freezeAfterMinutes).toBe(10);
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -186,7 +226,7 @@ describe("Memory Saver: lazy session restore & idle tab sleeping", () => {
 
       // Zero WebContentsViews spawned at boot!
       expect(h.createdViews.length).toBe(0);
-      expect(h.mgr.tabCounts()).toEqual({ total: 3, live: 0, sleeping: 3 });
+      expect(h.mgr.tabCounts()).toEqual({ total: 3, live: 0, frozen: 0, sleeping: 3 });
 
       const list = h.mgr.list();
       expect(list.map((t: { title: string; active: boolean }) => [t.title, t.active])).toEqual([
@@ -201,7 +241,7 @@ describe("Memory Saver: lazy session restore & idle tab sleeping", () => {
       // Showing tab #2 via setBounds wakes ONLY tab #2.
       h.mgr.setBounds({ tabId: list[1].tabId, x: 0, y: 0, width: 1000, height: 700, visible: true });
       expect(h.createdViews.length).toBe(1);
-      expect(h.mgr.tabCounts()).toEqual({ total: 3, live: 1, sleeping: 2 });
+      expect(h.mgr.tabCounts()).toEqual({ total: 3, live: 1, frozen: 0, sleeping: 2 });
       expect(h.mgr.getTabMeta()[list[1].tabId].sleeping).toBe(false);
       expect(h.mgr.getTabMeta()[list[0].tabId].sleeping).toBe(true);
     } finally {
@@ -229,13 +269,22 @@ describe("Memory Saver: lazy session restore & idle tab sleeping", () => {
       h.mgr.setBounds({ tabId: visibleTab.tabId, x: 0, y: 0, width: 1000, height: 700, visible: true });
       (h.tabs.get(audibleTab.tabId)!.meta as { audible: boolean }).audible = true;
 
-      // Not idle enough yet (5 min < 15 min default).
+      // After 5 min idle: Stage 1 freezes eligible background tabs (not yet sleeping!).
       h.advance(5 * 60_000);
-      expect(h.mgr.sleepIdleTabs()).toEqual({ slept: 0 });
+      expect(h.mgr.sleepIdleTabs()).toEqual({ slept: 0, frozen: 3 });
+      expect(h.mgr.tabCounts()).toMatchObject({ total: 7, live: 7, frozen: 3, sleeping: 0 });
+      const frozenMeta = h.mgr.getTabMeta();
+      expect(frozenMeta[visibleTab.tabId].frozen).toBe(false);
+      expect(frozenMeta[pinnedTab.tabId].frozen).toBe(false);
+      expect(frozenMeta[audibleTab.tabId].frozen).toBe(false);
+      expect(frozenMeta[slackMain.tabId].frozen).toBe(false);
+      expect(frozenMeta[idleTab.tabId].frozen).toBe(true);
+      expect(frozenMeta[slackSub.tabId].frozen).toBe(true);
+      expect(frozenMeta[linearMain.tabId].frozen).toBe(true);
 
-      // After 20 min idle: idleTab, slackSub (secondary sub-tab), and linearMain (non-keep-alive app) sleep.
+      // After 20 min total idle: Stage 2 discards those frozen background tabs to reclaim RAM.
       h.advance(15 * 60_000);
-      expect(h.mgr.sleepIdleTabs()).toEqual({ slept: 3 });
+      expect(h.mgr.sleepIdleTabs()).toEqual({ slept: 3, frozen: 0 });
 
       const meta = h.mgr.getTabMeta();
       expect(meta[visibleTab.tabId].sleeping).toBe(false);
@@ -243,6 +292,7 @@ describe("Memory Saver: lazy session restore & idle tab sleeping", () => {
       expect(meta[audibleTab.tabId].sleeping).toBe(false);
       expect(meta[slackMain.tabId].sleeping).toBe(false);
       expect(meta[idleTab.tabId].sleeping).toBe(true);
+      expect(meta[idleTab.tabId].frozen).toBe(false);
       expect(meta[slackSub.tabId].sleeping).toBe(true);
       expect(meta[linearMain.tabId].sleeping).toBe(true);
 
@@ -290,6 +340,220 @@ describe("Memory Saver: lazy session restore & idle tab sleeping", () => {
     });
     const sleep = items.find((i) => i.type === "item" && i.action === "sleep");
     expect(sleep).toEqual({ type: "item", action: "sleep", label: "Put tab to sleep", enabled: true });
+  });
+
+  test("Stage 1 freeze sends CDP Page.setWebLifecycleState('frozen'), captures state, and resumes cleanly on show/pin/navigate", async () => {
+    const h = makeBrowserManagerHarness(2_000_000);
+    try {
+      const a = h.mgr.openTab({ url: "https://github.com/noscrubs/helm/pull/42", activate: true }).tab;
+      const b = h.mgr.openTab({ url: "https://linear.app/issue/ENG-1", activate: false }).tab;
+      const viewA = h.tabs.get(a.tabId)!.view as ReturnType<typeof makeFakeView>;
+      const viewB = h.tabs.get(b.tabId)!.view as ReturnType<typeof makeFakeView>;
+
+      viewA.setCapturePayload({
+        url: "https://github.com/noscrubs/helm/pull/42",
+        scrollX: 0,
+        scrollY: 1420,
+        scrollers: [{ selector: "main", index: 0, scrollTop: 300, scrollLeft: 0 }],
+        drafts: [{ tag: "textarea", id: "new_comment_field", index: 0, value: "LGTM, ship it!" }],
+      });
+
+      // Show A, then switch to B -> hiding A captures its scroll & draft immediately while live.
+      h.mgr.setBounds({ tabId: a.tabId, x: 0, y: 0, width: 1000, height: 700, visible: true });
+      h.mgr.setBounds({ tabId: b.tabId, x: 0, y: 0, width: 1000, height: 700, visible: true });
+      await Bun.sleep(10);
+      expect(h.tabs.get(a.tabId)!.savedState).toMatchObject({
+        url: "https://github.com/noscrubs/helm/pull/42",
+        scrollY: 1420,
+        drafts: [{ tag: "textarea", id: "new_comment_field", value: "LGTM, ship it!" }],
+      });
+
+      // Idle 6 min -> A freezes via CDP and detaches cleanly afterwards.
+      h.advance(6 * 60_000);
+      expect(h.mgr.sleepIdleTabs()).toEqual({ slept: 0, frozen: 1 });
+      await Bun.sleep(10);
+      expect(viewA.cdpCalls).toContainEqual({ method: "Page.setWebLifecycleState", params: { state: "frozen" } });
+      expect(viewA.webContents.debugger.isAttached()).toBe(false);
+
+      // Showing A again unfreezes instantly via CDP 'active' (no reload!).
+      h.mgr.setBounds({ tabId: a.tabId, x: 0, y: 0, width: 1000, height: 700, visible: true });
+      await Bun.sleep(10);
+      expect(h.mgr.getTabMeta()[a.tabId].frozen).toBe(false);
+      expect(viewA.cdpCalls).toContainEqual({ method: "Page.setWebLifecycleState", params: { state: "active" } });
+
+      // Switch back to B, freeze A, then pin A -> pinning unfreezes it immediately.
+      h.mgr.setBounds({ tabId: b.tabId, x: 0, y: 0, width: 1000, height: 700, visible: true });
+      h.advance(6 * 60_000);
+      expect(h.mgr.sleepIdleTabs()).toEqual({ slept: 0, frozen: 1 });
+      expect(h.mgr.getTabMeta()[a.tabId].frozen).toBe(true);
+      h.mgr.updateTab({ tabId: a.tabId, pinned: true });
+      expect(h.mgr.getTabMeta()[a.tabId].frozen).toBe(false);
+
+      // Unpin A, freeze A, then escalate to Stage 2 sleep -> savedState survives into sleep and restores on wake!
+      h.mgr.updateTab({ tabId: a.tabId, pinned: false });
+      h.advance(6 * 60_000);
+      expect(h.mgr.sleepIdleTabs()).toEqual({ slept: 0, frozen: 1 });
+      h.advance(10 * 60_000);
+      expect(h.mgr.sleepIdleTabs()).toEqual({ slept: 1, frozen: 0 });
+      expect(h.mgr.getTabMeta()[a.tabId].sleeping).toBe(true);
+      expect(h.tabs.get(a.tabId)!.savedState).toMatchObject({ scrollY: 1420 });
+
+      // Wake A and simulate did-finish-load -> restore script runs with saved scroll & draft, then consumes snapshot.
+      h.mgr.setBounds({ tabId: a.tabId, x: 0, y: 0, width: 1000, height: 700, visible: true });
+      const wokenView = h.tabs.get(a.tabId)!.view as ReturnType<typeof makeFakeView>;
+      (h.mgr as unknown as { restoreSavedTabState(tab: unknown): void }).restoreSavedTabState(h.tabs.get(a.tabId));
+      expect(wokenView.executedScripts.some((s) => s.includes("1420") && s.includes("LGTM, ship it!"))).toBe(true);
+      expect(h.tabs.get(a.tabId)!.savedState).toBeUndefined();
+
+      // Navigating a sleeping tab to a DIFFERENT URL drops any stale snapshot so it never restores onto the wrong page.
+      h.mgr.setBounds({ tabId: b.tabId, x: 0, y: 0, width: 1000, height: 700, visible: true });
+      viewB.setCapturePayload(null);
+      await h.mgr.sleepTabAsync(a.tabId, { force: true });
+      h.tabs.get(a.tabId)!.savedState = {
+        url: "https://github.com/noscrubs/helm/pull/42",
+        capturedAt: 2_000_000,
+        scrollX: 0,
+        scrollY: 999,
+        scrollers: [],
+        drafts: [],
+      };
+      await h.mgr.navigateTab({ tabId: a.tabId, url: "https://other.example/page" });
+      expect(h.tabs.get(a.tabId)!.savedState).toBeUndefined();
+    } finally {
+      h.cleanup();
+    }
+  });
+});
+
+describe("Tab lifecycle snapshot security & DOM restore", () => {
+  test("parseTabStateSnapshot excludes sensitive fields and enforces URL matching", () => {
+    expect(normalizeSnapshotUrl("https://github.com/a/b?x=1#diff")).toBe("https://github.com/a/b?x=1");
+    expect(normalizeSnapshotUrl("chrome-extension://abc/page.html")).toBe("");
+
+    const parsed = parseTabStateSnapshot({
+      url: "https://app.example.com/form#top",
+      scrollX: 12,
+      scrollY: 480,
+      scrollers: [{ selector: "#feed", index: 0, scrollTop: 220, scrollLeft: 0 }],
+      drafts: [
+        { tag: "input", inputType: "password", id: "pw", index: 0, value: "supersecret" },
+        { tag: "input", inputType: "text", name: "otp_code", index: 1, value: "123456" },
+        { tag: "input", inputType: "text", name: "card_number", index: 2, value: "4111" },
+        { tag: "input", inputType: "hidden", name: "csrf", index: 3, value: "tok" },
+        { tag: "textarea", id: "comment", index: 0, value: "Draft reply text" },
+      ],
+    }, "https://app.example.com/form");
+
+    expect(parsed).toEqual({
+      url: "https://app.example.com/form",
+      capturedAt: expect.any(Number),
+      scrollX: 12,
+      scrollY: 480,
+      scrollers: [{ selector: "#feed", index: 0, scrollTop: 220, scrollLeft: 0 }],
+      drafts: [{ tag: "textarea", id: "comment", index: 0, value: "Draft reply text" }],
+    });
+
+    // URL mismatch is rejected.
+    expect(parseTabStateSnapshot({ url: "https://other.example.com/", scrollY: 100 }, "https://app.example.com/")).toBeUndefined();
+  });
+
+  test("applyWebLifecycleState preserves pre-existing debugger attachments (e.g. Playwright)", async () => {
+    let attached = true;
+    let detached = false;
+    const cmds: Array<{ method: string; params?: Record<string, unknown> }> = [];
+    const dbg: TabLifecycleDebugger = {
+      isAttached: () => attached,
+      attach: () => { attached = true; },
+      detach: () => { attached = false; detached = true; },
+      sendCommand: async (method, params) => { cmds.push({ method, params }); return {}; },
+    };
+
+    expect(await applyWebLifecycleState(dbg, "frozen")).toBe(true);
+    expect(cmds).toEqual([{ method: "Page.setWebLifecycleState", params: { state: "frozen" } }]);
+    expect(detached).toBe(false);
+    expect(attached).toBe(true);
+
+    // When NOT pre-attached, attaches and detaches cleanly after sending.
+    attached = false;
+    expect(await applyWebLifecycleState(dbg, "active")).toBe(true);
+    expect(detached).toBe(true);
+    expect(attached).toBe(false);
+  });
+
+  test("capture & restore scripts round-trip dirty form drafts while skipping passwords and server-filled fields", async () => {
+    const { Window } = await import("happy-dom");
+    const win = new Window({ url: "https://example.com/pr/1" });
+    const origDoc = globalThis.document;
+    const origWin = globalThis.window;
+    const origLoc = globalThis.location;
+    const origCSS = (globalThis as unknown as { CSS?: unknown }).CSS;
+    const origInput = globalThis.HTMLInputElement;
+    const origTextarea = globalThis.HTMLTextAreaElement;
+    const origEvent = globalThis.Event;
+    Object.assign(globalThis, {
+      document: win.document,
+      window: win,
+      location: win.location,
+      CSS: { escape: (s: string) => s },
+      HTMLInputElement: win.HTMLInputElement,
+      HTMLTextAreaElement: win.HTMLTextAreaElement,
+      Event: win.Event,
+    });
+    try {
+      win.document.body.innerHTML = `
+        <input id="title" type="text" value="" />
+        <input id="pw" type="password" value="" />
+        <input id="otp" type="text" autocomplete="one-time-code" value="" />
+        <textarea id="body"></textarea>
+        <input id="agree" type="checkbox" />
+      `;
+      const title = win.document.getElementById("title") as unknown as HTMLInputElement;
+      const pw = win.document.getElementById("pw") as unknown as HTMLInputElement;
+      const otp = win.document.getElementById("otp") as unknown as HTMLInputElement;
+      const body = win.document.getElementById("body") as unknown as HTMLTextAreaElement;
+      const agree = win.document.getElementById("agree") as unknown as HTMLInputElement;
+
+      title.value = "Fix tab freeze";
+      pw.value = "never-capture-me";
+      otp.value = "999888";
+      body.value = "Detailed review notes";
+      agree.checked = true;
+
+      const raw = (0, eval)(buildCaptureTabStateScript()) as unknown;
+      const snap = parseTabStateSnapshot(raw, "https://example.com/pr/1");
+      expect(snap).toBeDefined();
+      expect(snap!.drafts.map((d) => d.id)).toEqual(["title", "body", "agree"]);
+
+      // Simulate fresh reload of the same page (with empty fields, except title pre-populated by server!).
+      win.document.body.innerHTML = `
+        <input id="title" type="text" value="" />
+        <input id="pw" type="password" value="" />
+        <textarea id="body"></textarea>
+        <input id="agree" type="checkbox" />
+      `;
+      const freshTitle = win.document.getElementById("title") as unknown as HTMLInputElement;
+      const freshBody = win.document.getElementById("body") as unknown as HTMLTextAreaElement;
+      const freshAgree = win.document.getElementById("agree") as unknown as HTMLInputElement;
+      let bodyInputs = 0;
+      freshBody.addEventListener("input", () => { bodyInputs++; });
+
+      expect((0, eval)(buildRestoreTabStateScript(snap!))).toBe(true);
+      expect(freshTitle.value).toBe("Fix tab freeze");
+      expect(freshBody.value).toBe("Detailed review notes");
+      expect(freshAgree.checked).toBe(true);
+      expect(bodyInputs).toBe(1);
+    } finally {
+      Object.assign(globalThis, {
+        document: origDoc,
+        window: origWin,
+        location: origLoc,
+        CSS: origCSS,
+        HTMLInputElement: origInput,
+        HTMLTextAreaElement: origTextarea,
+        Event: origEvent,
+      });
+      await win.close();
+    }
   });
 });
 
@@ -452,7 +716,7 @@ describe("Lightweight pop-out hydration", () => {
 describe("Process memory diagnostics", () => {
   test("collectProcessMemory maps OS PIDs to tabs, shells, GPU, extensions, and redacts for bundles", () => {
     const snap = collectProcessMemory({
-      tabCounts: { live: 2, sleeping: 8 },
+      tabCounts: { live: 2, frozen: 1, sleeping: 8 },
       metrics: [
         { pid: 100, type: "Browser", memory: { workingSetSize: 180 * 1024 } },
         { pid: 101, type: "GPU", memory: { workingSetSize: 320 * 1024 } },
@@ -474,6 +738,7 @@ describe("Process memory diagnostics", () => {
     expect(snap.rendererMB).toBe(490);
     expect(snap.rendererCount).toBe(3);
     expect(snap.liveTabCount).toBe(2);
+    expect(snap.frozenTabCount).toBe(1);
     expect(snap.sleepingTabCount).toBe(8);
     expect(snap.processes[0]).toMatchObject({ pid: 101, kind: "gpu", memoryMB: 320 });
     expect(snap.processes[1]).toMatchObject({ pid: 104, kind: "tab", label: "Secret Payroll Doc", redactedLabel: "docs.example.com" });
@@ -497,7 +762,7 @@ describe("Process memory diagnostics", () => {
       },
     });
     expect(text).toContain("memory: 1015 MB across 6 processes");
-    expect(text).toContain("2 live / 8 sleeping tabs");
+    expect(text).toContain("2 live (1 paused) / 8 sleeping tabs");
     expect(text).toContain("docs.example.com (240 MB)");
     expect(text).not.toContain("Secret Payroll Doc");
   });

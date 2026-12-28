@@ -114,6 +114,7 @@ export function WorkSidebarContent({
     popoutTarget: s.popoutTarget,
     poppedOutTargets: s.poppedOutTargets,
     browserTabs: s.browserTabs,
+    browserTabMeta: s.browserTabMeta,
     browserClosedTabs: s.browserClosedTabs,
     webApps: s.webApps,
     projects: s.projects,
@@ -705,6 +706,14 @@ export function WorkSidebarContent({
               const active = state.section === "browser" && state.activeBrowserTabId === tab.tabId && !activeSplitGroup;
               const pairedWithPlace = findSplitForKey(state.splitGroups, `tab:${tab.tabId}`);
               const label = tab.title?.trim() || urlHost(tab.url) || "New tab";
+              const tabMeta = state.browserTabMeta[tab.tabId];
+              const sleeping = !!tabMeta?.sleeping;
+              const frozen = !!tabMeta?.frozen && !sleeping;
+              const lifecycleHint = sleeping
+                ? "\nSleeping to save memory · Click to reload (scroll & drafts restored)"
+                : frozen
+                  ? "\nPaused to save CPU · Click to resume instantly"
+                  : "";
               const closeTab = () => {
                 void state.closeBrowserTab(tab.tabId).catch((err) => state.notify(errorText(err)));
               };
@@ -714,6 +723,8 @@ export function WorkSidebarContent({
                 <div
                   data-sidebar-work-key={key}
                   data-sidebar-tab-row={tab.tabId}
+                  data-sleeping={sleeping || undefined}
+                  data-frozen={frozen || undefined}
                   data-sidebar-row-dragging={isDragging ? "true" : undefined}
                   data-sidebar-split-drop-target={isSplitDropTarget ? "true" : undefined}
                   onPointerDown={startRowPointerReorder(key, idx)}
@@ -736,14 +747,14 @@ export function WorkSidebarContent({
                   <button
                     type="button"
                     aria-current={active ? "page" : undefined}
-                    title={`${label}\n${tab.url}\nHold & drag to reorder or drop onto another row to split · ${mac ? "⌥" : "Alt"}+click to split · Middle-click to close`}
+                    title={`${label}\n${tab.url}${lifecycleHint}\nHold & drag to reorder or drop onto another row to split · ${mac ? "⌥" : "Alt"}+click to split · Middle-click to close`}
                     onClick={(e) => selectTab(tab, e.altKey)}
                     className="flex h-full min-w-0 flex-1 items-center gap-2 pr-1 pl-3 text-left"
                   >
-                    <span className="inline-flex size-4 shrink-0 items-center justify-center">
+                    <span className={cx("inline-flex size-4 shrink-0 items-center justify-center", !active && (sleeping ? "opacity-50" : frozen && "opacity-70"))}>
                       <TabFavicon tab={tab} />
                     </span>
-                    <span className={cx("min-w-0 flex-1 truncate text-[13px]", active ? "font-medium text-fg" : "font-normal")}>
+                    <span className={cx("min-w-0 flex-1 truncate text-[13px]", active ? "font-medium text-fg" : "font-normal", !active && (sleeping ? "opacity-70" : frozen && "opacity-85"))}>
                       {label}
                     </span>
                   </button>

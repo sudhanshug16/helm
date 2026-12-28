@@ -361,6 +361,9 @@ export class BrowserStorage {
 
   setPrefs(patch: Partial<BrowserPrefs>): BrowserPrefs {
     const next = { ...this.prefs, ...patch };
+    if (typeof next.freezeAfterMinutes !== "number" || !Number.isFinite(next.freezeAfterMinutes) || next.freezeAfterMinutes < 0) {
+      next.freezeAfterMinutes = DEFAULT_BROWSER_PREFS.freezeAfterMinutes;
+    }
     if (typeof next.sleepAfterMinutes !== "number" || !Number.isFinite(next.sleepAfterMinutes) || next.sleepAfterMinutes < 1) {
       next.sleepAfterMinutes = DEFAULT_BROWSER_PREFS.sleepAfterMinutes;
     }

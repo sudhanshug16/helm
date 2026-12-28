@@ -63,6 +63,15 @@ import type { RelayDebugger } from "./cdp-relay";
 import { loadPlaywrightCore, playwrightCandidates } from "./playwright-loader";
 import { TrayManager } from "./tray-manager";
 import { interceptQuitShortcut, type QuitAcceleratorEvent } from "./quit-guard";
+import {
+  applyWebLifecycleState,
+  buildCaptureTabStateScript,
+  buildRestoreTabStateScript,
+  normalizeSnapshotUrl,
+  parseTabStateSnapshot,
+  type TabLifecycleDebugger,
+  type TabStateSnapshot,
+} from "./tab-lifecycle";
 import { diag, hostSummary, urlSummary } from "./diagnostics";
 import { FocusController } from "./focus-controller";
 import { TabFocusTracker, type TabFocusInputs } from "./tab-focus-state";
@@ -193,6 +202,10 @@ interface Tab {
   /** Bumped on takeover / stop-all so an in-flight agent action aborts. */
   generation: number;
   meta: BrowserTabMeta;
+  /** Monotonic lifecycle token so async freeze/capture work never overrides a newer wake/unfreeze. */
+  lifecycleSeq?: number;
+  /** In-memory scroll & non-sensitive form draft snapshot restored after waking a sleeping tab. */
+  savedState?: TabStateSnapshot;
   /** Cancels the agent action running on this tab right away (Take Over, Stop all, tab closed). */
   abortAction?: (error: Error) => void;
   /** Work of a timed-out / aborted action that has not settled yet; the next action waits for it. */
@@ -688,7 +701,7 @@ export class BrowserManager {
     const sweepMs = opts.sleepSweepIntervalMs ?? DEFAULT_SLEEP_SWEEP_MS;
     if (sweepMs > 0) {
       this.sleepTimer = setInterval(() => {
-        this.sleepIdleTabs();
+        void this.sleepIdleTabsAsync().catch(() => {});
         this.wrangleIdleTabs();
       }, sweepMs);
       this.sleepTimer.unref?.();
@@ -1146,7 +1159,7 @@ export class BrowserManager {
       generation: 0,
       lastActiveAt: this.now(),
       homeUrl: input.homeUrl ?? app?.url ?? (input.appId && url !== "about:blank" ? url : undefined),
-      meta: { zoomFactor: 1, audible: false, muted: false, sleeping: lazy },
+      meta: { zoomFactor: 1, audible: false, muted: false, sleeping: lazy, frozen: false },
       info: {
         tabId, url, title: input.title ?? "", ...(input.favIconUrl && { favIconUrl: input.favIconUrl }),
         pinned: !!input.pinned, active: false, loading: !lazy, canGoBack: false, canGoForward: false,
@@ -1183,6 +1196,8 @@ export class BrowserManager {
     view.setBounds(this.initialTabBounds(host));
     tab.view = view;
     tab.meta.sleeping = false;
+    tab.meta.frozen = false;
+    tab.lifecycleSeq = (tab.lifecycleSeq ?? 0) + 1;
     tab.info.loading = true;
     tab.lastActiveAt = this.now();
     const contents = view.webContents;
@@ -1243,20 +1258,144 @@ export class BrowserManager {
     return first?.info.tabId === tab.info.tabId;
   }
 
-  /** Whether a live tab is eligible for automatic Memory Saver sleeping. */
-  private canAutoSleepTab(tab: Tab): boolean {
-    if (!tab.view || tab.meta.sleeping) return false;
+  /** Whether a live tab is eligible for automatic Stage-1 Page Lifecycle freezing. */
+  private canAutoFreezeTab(tab: Tab): boolean {
+    if (!tab.view || tab.meta?.sleeping || tab.meta?.frozen) return false;
     if (this.isTabVisible(tab)) return false;
     if (tab.info.agentActive || tab.orphan) return false;
-    if (tab.info.pinned || tab.meta.audible) return false;
+    if (tab.info.pinned || tab.meta?.audible) return false;
     if (this.extensions.isLoadedExtensionUrl(tab.info.url)) return false;
     if (this.isKeepAliveWebAppTab(tab)) return false;
     return true;
   }
 
+  /** Whether a live tab is eligible for automatic Memory Saver sleeping. */
+  private canAutoSleepTab(tab: Tab): boolean {
+    if (!tab.view || tab.meta?.sleeping) return false;
+    if (this.isTabVisible(tab)) return false;
+    if (tab.info.agentActive || tab.orphan) return false;
+    if (tab.info.pinned || tab.meta?.audible) return false;
+    if (this.extensions.isLoadedExtensionUrl(tab.info.url)) return false;
+    if (this.isKeepAliveWebAppTab(tab)) return false;
+    return true;
+  }
+
+  /** Capture scroll positions and unsaved non-sensitive form drafts into RAM (never persisted to disk). */
+  async captureTabState(tab: Tab, timeoutMs = 400, opts: { ignoreFrozenFlag?: boolean } = {}): Promise<TabStateSnapshot | undefined> {
+    if (this.disposed || !tab.view || tab.meta?.sleeping || (!opts.ignoreFrozenFlag && tab.meta?.frozen)) return tab.savedState;
+    const contents = tab.view.webContents;
+    if (contents.isDestroyed() || typeof contents.executeJavaScript !== "function") return tab.savedState;
+    const url = contents.getURL() || tab.info.url;
+    const normUrl = normalizeSnapshotUrl(url);
+    if (!normUrl) return undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const raw: unknown = await Promise.race([
+        contents.executeJavaScript(buildCaptureTabStateScript(), false),
+        new Promise((resolve) => { timer = setTimeout(() => resolve(undefined), timeoutMs); }),
+      ]);
+      if (this.disposed || contents.isDestroyed()) return tab.savedState;
+      const currentUrl = normalizeSnapshotUrl(contents.getURL() || tab.info.url);
+      if (currentUrl && currentUrl !== normUrl) return undefined;
+      const parsed = parseTabStateSnapshot(raw, url, this.now());
+      if (parsed) tab.savedState = parsed;
+      else if (tab.savedState && tab.savedState.url === normUrl) tab.savedState = undefined;
+      return tab.savedState;
+    } catch {
+      return tab.savedState;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /** Restore any captured scroll & form draft state once a woken tab finishes loading the same URL. */
+  private restoreSavedTabState(tab: Tab): void {
+    const saved = tab.savedState;
+    if (!saved || this.disposed || !tab.view) return;
+    const contents = tab.view.webContents;
+    if (contents.isDestroyed() || typeof contents.executeJavaScript !== "function") return;
+    const currentUrl = normalizeSnapshotUrl(contents.getURL() || tab.info.url);
+    if (!currentUrl || currentUrl !== saved.url) {
+      if (currentUrl) tab.savedState = undefined;
+      return;
+    }
+    tab.savedState = undefined;
+    void contents.executeJavaScript(buildRestoreTabStateScript(saved), false).catch(() => {});
+  }
+
   /**
-   * Discard a tab's Chromium renderer and GPU surfaces while preserving its tab entry (URL, title, favicon,
-   * pinned state, zoom, mute). Re-selecting or navigating the tab wakes it transparently.
+   * Stage 1 pause: freeze a hidden background tab via Chromium Page Lifecycle (`frozen`).
+   * Stops JS timers, animations, and background polling (~0% CPU) while keeping DOM/scroll/form state
+   * intact for instant resume. Captures scroll/draft snapshot before freezing so Stage 2 sleep can
+   * discard the renderer later without waking it.
+   */
+  freezeTab(tabId: number, opts: { force?: boolean } = {}): boolean {
+    const tab = this.tabs.get(tabId);
+    if (!tab || !tab.view || tab.meta.sleeping || tab.meta.frozen) return false;
+    if (this.isTabVisible(tab) || tab.info.agentActive || tab.orphan) return false;
+    if (!opts.force && !this.canAutoFreezeTab(tab)) return false;
+    const contents = tab.view.webContents;
+    if (contents.isDestroyed()) return false;
+    const seq = (tab.lifecycleSeq ?? 0) + 1;
+    tab.lifecycleSeq = seq;
+    tab.meta.frozen = true;
+    diag.info("browser", "tab frozen", { tabId, appId: tab.info.appId, host: hostSummary(tab.info.url) });
+    this.emitTabMeta();
+    void this.applyFreezeAsync(tab, seq);
+    return true;
+  }
+
+  private async applyFreezeAsync(tab: Tab, seq: number): Promise<void> {
+    if (this.disposed || tab.lifecycleSeq !== seq || !tab.view || !tab.meta.frozen) return;
+    const contents = tab.view.webContents;
+    if (contents.isDestroyed()) return;
+    const normUrl = normalizeSnapshotUrl(contents.getURL() || tab.info.url);
+    const hasFreshSnapshot = !!tab.savedState && tab.savedState.url === normUrl && (this.now() - tab.savedState.capturedAt) <= 5_000;
+    if (!hasFreshSnapshot && normUrl && typeof contents.executeJavaScript === "function") {
+      // Read state BEFORE sending CDP freeze (so JS is still live), keeping `tab.meta.frozen` true so
+      // any concurrent `unfreezeTab()` still bumps `lifecycleSeq` and cancels the pending freeze.
+      await this.captureTabState(tab, 400, { ignoreFrozenFlag: true });
+    }
+    if (this.disposed || tab.lifecycleSeq !== seq || !tab.meta.frozen || !tab.view || contents.isDestroyed()) return;
+    if (this.isTabVisible(tab) || tab.info.agentActive) {
+      tab.meta.frozen = false;
+      this.emitTabMeta();
+      return;
+    }
+    await applyWebLifecycleState(contents.debugger as unknown as TabLifecycleDebugger, "frozen");
+  }
+
+  /** Resume a frozen tab synchronously in state and fire CDP `active` (for UI switching). */
+  unfreezeTab(tab: Tab): boolean {
+    if (!tab.meta?.frozen) return false;
+    tab.lifecycleSeq = (tab.lifecycleSeq ?? 0) + 1;
+    tab.meta.frozen = false;
+    tab.lastActiveAt = this.now();
+    this.emitTabMeta();
+    const contents = tab.view?.webContents;
+    if (contents && !contents.isDestroyed()) {
+      void applyWebLifecycleState(contents.debugger as unknown as TabLifecycleDebugger, "active");
+    }
+    return true;
+  }
+
+  /** Resume a frozen tab and await CDP `active` so JS execution is ready before agent automation runs. */
+  private async unfreezeTabAsync(tab: Tab): Promise<void> {
+    if (!tab.meta?.frozen) return;
+    tab.lifecycleSeq = (tab.lifecycleSeq ?? 0) + 1;
+    tab.meta.frozen = false;
+    tab.lastActiveAt = this.now();
+    this.emitTabMeta();
+    const contents = tab.view?.webContents;
+    if (contents && !contents.isDestroyed()) {
+      await applyWebLifecycleState(contents.debugger as unknown as TabLifecycleDebugger, "active");
+    }
+  }
+
+  /**
+   * Stage 2 sleep: discard a tab's Chromium renderer and GPU surfaces while preserving its tab entry
+   * (URL, title, favicon, pinned state, zoom, mute) and any in-memory scroll/form-draft snapshot.
+   * Re-selecting or navigating the tab wakes it transparently.
    */
   sleepTab(tabId: number, opts: { force?: boolean } = {}): boolean {
     const tab = this.tabs.get(tabId);
@@ -1272,6 +1411,10 @@ export class BrowserManager {
       const liveTitle = contents.getTitle();
       if (liveTitle && liveTitle !== liveUrl) tab.info.title = liveTitle;
     }
+    if (tab.savedState && tab.savedState.url !== normalizeSnapshotUrl(tab.info.url)) {
+      tab.savedState = undefined;
+    }
+    tab.lifecycleSeq = (tab.lifecycleSeq ?? 0) + 1;
     tab.view = undefined;
     this.tabFocus.forget(tabId);
     try { if (!host.window.isDestroyed()) host.window.contentView.removeChildView(view); } catch { /* ignore */ }
@@ -1283,6 +1426,7 @@ export class BrowserManager {
     tab.info.canGoBack = false;
     tab.info.canGoForward = false;
     tab.meta.sleeping = true;
+    tab.meta.frozen = false;
     tab.meta.audible = false;
     diag.info("browser", "tab slept", { tabId, appId: tab.info.appId, host: hostSummary(tab.info.url) });
     this.changed();
@@ -1290,19 +1434,58 @@ export class BrowserManager {
     return true;
   }
 
-  /** Sleep eligible idle background tabs (or all eligible background tabs when `forceAllEligible` is set). */
-  sleepIdleTabs(opts: { forceAllEligible?: boolean } = {}): { slept: number } {
-    if (this.disposed) return { slept: 0 };
+  /** Capture live scroll/draft state (if not already frozen) and then put a tab to sleep. */
+  async sleepTabAsync(tabId: number, opts: { force?: boolean } = {}): Promise<boolean> {
+    const tab = this.tabs.get(tabId);
+    if (!tab || !tab.view) return false;
+    if (this.isTabVisible(tab) || tab.info.agentActive || tab.orphan) return false;
+    if (!opts.force && !this.canAutoSleepTab(tab)) return false;
+    if (!tab.meta.frozen) {
+      await this.captureTabState(tab, 400);
+    }
+    return this.sleepTab(tabId, opts);
+  }
+
+  /**
+   * Two-stage Memory Saver sweep:
+   *  - Stage 2: discard background tabs idle >= `sleepAfterMinutes` (or all eligible when `forceAllEligible`).
+   *  - Stage 1: freeze remaining live background tabs idle >= `freezeAfterMinutes` (when > 0).
+   */
+  sleepIdleTabs(opts: { forceAllEligible?: boolean } = {}): { slept: number; frozen: number } {
+    if (this.disposed) return { slept: 0, frozen: 0 };
     const prefs = this.storage.getPrefs();
-    if (!opts.forceAllEligible && !prefs.memorySaver) return { slept: 0 };
-    const cutoff = this.now() - Math.max(1, prefs.sleepAfterMinutes) * 60_000;
+    if (!opts.forceAllEligible && !prefs.memorySaver) return { slept: 0, frozen: 0 };
+    const sleepCutoff = this.now() - Math.max(1, prefs.sleepAfterMinutes) * 60_000;
+    const freezeMinutes = prefs.freezeAfterMinutes ?? DEFAULT_BROWSER_PREFS.freezeAfterMinutes;
+    const freezeCutoff = freezeMinutes > 0 ? this.now() - freezeMinutes * 60_000 : undefined;
     let slept = 0;
+    let frozen = 0;
     for (const tab of [...this.tabs.values()]) {
       if (!this.canAutoSleepTab(tab)) continue;
-      if (!opts.forceAllEligible && tab.lastActiveAt > cutoff) continue;
-      if (this.sleepTab(tab.info.tabId)) slept++;
+      if (opts.forceAllEligible || tab.lastActiveAt <= sleepCutoff) {
+        if (this.sleepTab(tab.info.tabId)) slept++;
+      } else if (freezeCutoff !== undefined && tab.lastActiveAt <= freezeCutoff && this.canAutoFreezeTab(tab)) {
+        if (this.freezeTab(tab.info.tabId)) frozen++;
+      }
     }
-    return { slept };
+    return { slept, frozen };
+  }
+
+  /** Async Memory Saver sweep that captures scroll/form drafts before discarding non-frozen tabs. */
+  async sleepIdleTabsAsync(opts: { forceAllEligible?: boolean } = {}): Promise<{ slept: number; frozen: number }> {
+    if (this.disposed) return { slept: 0, frozen: 0 };
+    const prefs = this.storage.getPrefs();
+    if (!opts.forceAllEligible && !prefs.memorySaver) return { slept: 0, frozen: 0 };
+    const sleepCutoff = this.now() - Math.max(1, prefs.sleepAfterMinutes) * 60_000;
+    const toCapture: Tab[] = [];
+    for (const tab of this.tabs.values()) {
+      if (!this.canAutoSleepTab(tab) || tab.meta.frozen) continue;
+      if (opts.forceAllEligible || tab.lastActiveAt <= sleepCutoff) toCapture.push(tab);
+    }
+    if (toCapture.length > 0) {
+      await Promise.all(toCapture.map((tab) => this.captureTabState(tab, 400)));
+    }
+    return this.sleepIdleTabs(opts);
   }
 
   /** Whether a regular browser tab is eligible for automatic inactivity closing (Tab Wrangler). */
@@ -1426,7 +1609,10 @@ export class BrowserManager {
 
   updateTab(input: DesktopTabUpdateInput): { tab: PodBrowserTab; tabs: PodBrowserTab[] } {
     const tab = this.require(input.tabId);
-    if (input.pinned !== undefined) tab.info.pinned = input.pinned;
+    if (input.pinned !== undefined) {
+      tab.info.pinned = input.pinned;
+      if (input.pinned && tab.meta?.frozen) this.unfreezeTab(tab);
+    }
     if (input.active) {
       this.activate(input.tabId);
       // Activating the visible Web App (incl. re-clicking it in the sidebar) hands it keyboard focus.
@@ -1452,23 +1638,28 @@ export class BrowserManager {
       if (input.url !== undefined) {
         const url = this.resolveNavigableUrl(input.url);
         if (!url) throw new Error("Only http(s) URLs without credentials can be opened");
+        if (tab.savedState && tab.savedState.url !== normalizeSnapshotUrl(url)) tab.savedState = undefined;
         tab.info.url = url;
-      } else if (input.action !== "reload" && input.action !== "hard-reload") {
+      } else if (input.action === "hard-reload") {
+        tab.savedState = undefined;
+      } else if (input.action !== "reload") {
         throw new Error("A URL or navigation action is required");
       }
       this.wakeTab(tab);
       return { tab: { ...tab.info } };
     }
+    if (tab.meta?.frozen) this.unfreezeTab(tab);
     const contents = tab.view.webContents;
     const history = contents.navigationHistory;
     if (input.action === "back") { if (history.canGoBack()) history.goBack(); }
     else if (input.action === "forward") { if (history.canGoForward()) history.goForward(); }
     else if (input.action === "reload") contents.reload();
-    else if (input.action === "hard-reload") contents.reloadIgnoringCache();
+    else if (input.action === "hard-reload") { tab.savedState = undefined; contents.reloadIgnoringCache(); }
     else if (input.action === "stop") contents.stop();
     else if (input.url !== undefined) {
       const url = this.resolveNavigableUrl(input.url);
       if (!url) throw new Error("Only http(s) URLs without credentials can be opened");
+      if (tab.savedState && tab.savedState.url !== normalizeSnapshotUrl(url)) tab.savedState = undefined;
       tab.info.url = url;
       void contents.loadURL(url, { userAgent: userAgentForUrl(url, this.identity) }).catch(() => { /* navigation errors surface as page state */ });
     } else {
@@ -1483,6 +1674,7 @@ export class BrowserManager {
   findInPage(input: { tabId: number; text: string; forward?: boolean; findNext?: boolean; matchCase?: boolean }): void {
     const tab = this.tabs.get(input.tabId);
     if (!tab?.view || tab.view.webContents.isDestroyed()) return;
+    if (tab.meta?.frozen) this.unfreezeTab(tab);
     const text = input.text ?? "";
     if (!text) {
       tab.view.webContents.stopFindInPage("clearSelection");
@@ -1885,12 +2077,19 @@ export class BrowserManager {
       if (!owned(tab) || !tab.view) continue;
       const paneRect = visibleByTabId.get(tabId);
       const visible = !!paneRect;
+      const wasVisible = tab.view.getVisible();
       if (paneRect) {
+        if (tab.meta?.frozen) this.unfreezeTab(tab);
         tab.view.setBounds(paneRect);
         host.lastStageBounds = paneRect;
         tab.lastActiveAt = this.now();
       }
-      if (tab.view.getVisible() !== visible) tab.view.setVisible(visible);
+      if (wasVisible !== visible) {
+        tab.view.setVisible(visible);
+        if (wasVisible && !visible && !tab.meta?.frozen && !tab.meta?.sleeping) {
+          void this.captureTabState(tab, 400);
+        }
+      }
     }
 
     let next: number | undefined;
@@ -2060,7 +2259,7 @@ export class BrowserManager {
         {
           label: "Put Tab to Sleep",
           enabled: !!tab.view && !this.isTabVisible(tab) && !tab.info.agentActive,
-          click: () => { this.sleepTab(input.tabId, { force: true }); },
+          click: () => { void this.sleepTabAsync(input.tabId, { force: true }); },
         },
         {
           label: "Copy URL",
@@ -2424,6 +2623,7 @@ export class BrowserManager {
     tab.lastActiveAt = this.now();
     const wasSleeping = !tab.view;
     const view = this.wakeTab(tab);
+    if (tab.meta?.frozen) await this.unfreezeTabAsync(tab);
     this.changed();
     const contents = view.webContents;
     let throttled = false;
@@ -2518,6 +2718,7 @@ export class BrowserManager {
     if (!target) return;
     target.lastActiveAt = this.now();
     if (!target.view) this.wakeTab(target);
+    else if (target.meta?.frozen) this.unfreezeTab(target);
     if (!target.info.active) {
       for (const tab of this.tabs.values()) {
         if (tab.info.appId === target.info.appId) tab.info.active = tab.info.tabId === tabId;
@@ -2577,6 +2778,7 @@ export class BrowserManager {
     if (!cookieD) return null;
     const lists = [];
     for (const tab of this.tabs.values()) {
+      if (tab.meta?.frozen) continue;
       const contents = tab.view?.webContents;
       if (!contents || contents.isDestroyed() || !isSlackUrl(contents.getURL())) continue;
       try {
@@ -2624,10 +2826,16 @@ export class BrowserManager {
     contents.on("did-navigate", () => {
       delete tab.info.favIconUrl;
       refresh();
+      if (tab.savedState && tab.savedState.url !== normalizeSnapshotUrl(tab.info.url)) {
+        tab.savedState = undefined;
+      }
       if (!tab.info.appId) this.storage.recordVisit({ url: tab.info.url, title: tab.info.title });
       this.scheduleSaveSession();
     });
-    contents.on("did-finish-load", () => this.scheduleSlackSessionCheck(contents.getURL()));
+    contents.on("did-finish-load", () => {
+      this.scheduleSlackSessionCheck(contents.getURL());
+      this.restoreSavedTabState(tab);
+    });
     contents.on("did-navigate-in-page", () => {
       this.scheduleSlackSessionCheck(contents.getURL());
       refresh();
@@ -3432,15 +3640,20 @@ export class BrowserManager {
     return host.visibleId !== undefined ? this.tabs.get(host.visibleId)?.view?.webContents : undefined;
   }
 
-  /** Counts of live vs sleeping tabs for Diagnostics / Memory Saver reporting. */
-  tabCounts(): { total: number; live: number; sleeping: number } {
+  /** Counts of live (including frozen) vs sleeping tabs for Diagnostics / Memory Saver reporting. */
+  tabCounts(): { total: number; live: number; frozen: number; sleeping: number } {
     let live = 0;
+    let frozen = 0;
     let sleeping = 0;
     for (const tab of this.tabs.values()) {
-      if (tab.view && !tab.view.webContents.isDestroyed()) live++;
-      else sleeping++;
+      if (tab.view && !tab.view.webContents.isDestroyed()) {
+        live++;
+        if (tab.meta?.frozen) frozen++;
+      } else {
+        sleeping++;
+      }
     }
-    return { total: this.tabs.size, live, sleeping };
+    return { total: this.tabs.size, live, frozen, sleeping };
   }
 
   /** Identify a live `WebContents` owned by BrowserManager (tab or floating overlay) for memory diagnostics. */

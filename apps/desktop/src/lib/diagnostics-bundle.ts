@@ -117,7 +117,7 @@ export function formatDiagnosticsBundle(parts: DiagnosticsBundleParts): string {
     }
     if (d.memory) {
       const m = d.memory;
-      out.push(`memory: ${m.totalMB} MB across ${m.processCount} processes (main ${m.mainMB} MB · GPU ${m.gpuMB} MB · ${m.rendererCount} renderers ${m.rendererMB} MB · ${m.liveTabCount} live / ${m.sleepingTabCount} sleeping tabs)`);
+      out.push(`memory: ${m.totalMB} MB across ${m.processCount} processes (main ${m.mainMB} MB · GPU ${m.gpuMB} MB · ${m.rendererCount} renderers ${m.rendererMB} MB · ${m.liveTabCount} live${m.frozenTabCount ? ` (${m.frozenTabCount} paused)` : ""} / ${m.sleepingTabCount} sleeping tabs)`);
       const top = m.processes.slice(0, 8).map((p) => `${p.redactedLabel} (${p.memoryMB} MB)`).join(", ");
       if (top) out.push(`top processes: ${top}`);
     }

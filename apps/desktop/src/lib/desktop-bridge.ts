@@ -246,7 +246,7 @@ export interface DesktopBrowserApi {
   /** Discard a single background tab's renderer & GPU memory (reloads on click). */
   sleepTab?(tabId: number): Promise<{ slept: boolean }>;
   /** Sleep all eligible background tabs immediately to reclaim RAM. */
-  sleepIdleTabs?(): Promise<{ slept: number }>;
+  sleepIdleTabs?(): Promise<{ slept: number; frozen?: number }>;
   /** Auto-tidy idle regular browser tabs past the inactivity timeout (respecting min-tabs floor and pinned/audible/agent/visible protections). */
   wrangleIdleTabs?(): Promise<{ wrangled: number; tabs: PodBrowserTab[] }>;
   /** List recently closed and auto-tidied browser tabs persisted on disk. */
@@ -440,6 +440,7 @@ export interface DesktopMemorySnapshot {
   processCount: number;
   rendererCount: number;
   liveTabCount: number;
+  frozenTabCount?: number;
   sleepingTabCount: number;
   processes: DesktopProcessMemoryEntry[];
 }

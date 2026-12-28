@@ -25,7 +25,9 @@ export interface BrowserPrefs {
   restoreSession: boolean;
   /** Put inactive background tabs to sleep to free renderer & GPU memory (default true). */
   memorySaver: boolean;
-  /** Idle minutes before a background tab is put to sleep (default 15). */
+  /** Idle minutes before a hidden tab is frozen via Chromium Page Lifecycle (0 = off, default 5). */
+  freezeAfterMinutes: number;
+  /** Idle minutes before a background tab is discarded/put to sleep (default 15). */
   sleepAfterMinutes: number;
   /** Automatically close idle regular browser tabs and tidy idle sidebar chats (default true). */
   autoTidyTabs: boolean;
@@ -35,6 +37,7 @@ export interface BrowserPrefs {
   autoTidyMinTabs: number;
 }
 
+export const FREEZE_AFTER_OPTIONS = [0, 3, 5, 10, 15] as const;
 export const SLEEP_AFTER_OPTIONS = [5, 15, 30, 60] as const;
 export const AUTO_TIDY_AFTER_OPTIONS = [30, 60, 120, 240, 480] as const;
 export const AUTO_TIDY_MIN_TABS_OPTIONS = [0, 2, 4, 6, 8, 10] as const;
@@ -44,6 +47,7 @@ export const DEFAULT_BROWSER_PREFS: BrowserPrefs = {
   showBookmarksBar: true,
   restoreSession: true,
   memorySaver: true,
+  freezeAfterMinutes: 5,
   sleepAfterMinutes: 15,
   autoTidyTabs: true,
   autoTidyAfterMinutes: 60,
@@ -97,6 +101,8 @@ export interface BrowserTabMeta {
   muted: boolean;
   /** True when the tab's Chromium renderer has been discarded (or not yet loaded on lazy session restore). */
   sleeping?: boolean;
+  /** True when the tab is paused via Chromium Page Lifecycle (`frozen`): 0% CPU, instant exact-state resume. */
+  frozen?: boolean;
 }
 
 export interface BrowserFindResult {

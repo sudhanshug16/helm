@@ -104,7 +104,7 @@ export function DiagnosticsSection({ bridge: bridgeOverride }: { bridge?: HelmDe
         <div className="min-w-0 flex-1">
           <div className="text-sm text-fg-2">Memory &amp; processes</div>
           {memory && <div className="tnum text-2xs text-fg-3">
-            {formatMB(memory.totalMB)} total · GPU {formatMB(memory.gpuMB)} · {memory.rendererCount} renderer{memory.rendererCount === 1 ? "" : "s"} · {memory.liveTabCount} live / {memory.sleepingTabCount} sleeping tabs
+            {formatMB(memory.totalMB)} total · GPU {formatMB(memory.gpuMB)} · {memory.rendererCount} renderer{memory.rendererCount === 1 ? "" : "s"} · {memory.liveTabCount} live{memory.frozenTabCount ? ` (${memory.frozenTabCount} paused)` : ""} / {memory.sleepingTabCount} sleeping tabs
           </div>}
         </div>
         {bridge.browser?.sleepIdleTabs && <button type="button" className="btn btn-ghost h-7 px-2.5 text-xs" disabled={!!busy} onClick={() => void sleepIdle()}>

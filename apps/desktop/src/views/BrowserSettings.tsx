@@ -2,7 +2,7 @@ import { Clock, Cpu, Download, Globe, Moon, Plus, Puzzle, ShieldCheck, Sparkles 
 import { useShallow } from "zustand/react/shallow";
 import { ExtensionCard } from "../components/BrowserChrome";
 import { Panel, Toggle, useAction } from "../components/ui";
-import { AUTO_TIDY_AFTER_OPTIONS, AUTO_TIDY_MIN_TABS_OPTIONS, SEARCH_ENGINES, SLEEP_AFTER_OPTIONS, type SearchEngineId } from "../lib/browser-features";
+import { AUTO_TIDY_AFTER_OPTIONS, AUTO_TIDY_MIN_TABS_OPTIONS, FREEZE_AFTER_OPTIONS, SEARCH_ENGINES, SLEEP_AFTER_OPTIONS, type SearchEngineId } from "../lib/browser-features";
 import { useIsDeveloperMode } from "../lib/dev-mode";
 import { useDraft } from "../lib/drafts";
 import { modKey } from "../lib/presentation";
@@ -116,22 +116,33 @@ export function BrowserSettings() {
       </button>}
     >
       <p className="mb-3 text-xs text-fg-3">
-        Automatically discards inactive background tabs to free Chromium renderer and GPU memory. Pinned tabs, playing audio, and startup Web Apps (like Slack or Gmail) stay awake.
+        Two-stage background saver: pauses hidden tabs first (0% CPU, instant exact-state resume), then discards long-idle tabs to free RAM while restoring scroll position and unsaved form drafts on wake. Pinned tabs, playing audio, and startup Web Apps stay awake.
       </p>
       <div className="flex flex-col gap-3 rounded-lg border border-line bg-surface px-3.5 py-3">
         <Toggle
           checked={prefs.memorySaver}
           onChange={(memorySaver) => void setBrowserPrefs({ memorySaver })}
-          label="Sleep inactive background tabs"
-          description="Discards hidden tabs after they sit idle and reloads them when you switch back."
+          label="Pause &amp; sleep inactive background tabs"
+          description="Freezes idle hidden tabs first for instant resume, then discards them to reclaim RAM and restores scroll &amp; drafts on reload."
         />
-        {prefs.memorySaver && <label className="label">Sleep after inactivity
-          <select aria-label="Sleep after inactivity" className="field h-8 text-xs"
-            value={prefs.sleepAfterMinutes}
-            onChange={(event) => void setBrowserPrefs({ sleepAfterMinutes: Number(event.target.value) })}>
-            {SLEEP_AFTER_OPTIONS.map((minutes) => <option key={minutes} value={minutes}>{minutes} minutes</option>)}
-          </select>
-        </label>}
+        {prefs.memorySaver && <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+          <label className="label">Pause (freeze) after inactivity
+            <select aria-label="Pause (freeze) after inactivity" className="field h-8 text-xs"
+              value={prefs.freezeAfterMinutes ?? 5}
+              onChange={(event) => void setBrowserPrefs({ freezeAfterMinutes: Number(event.target.value) })}>
+              {FREEZE_AFTER_OPTIONS.map((minutes) => (
+                <option key={minutes} value={minutes}>{minutes === 0 ? "Off" : `${minutes} minutes`}</option>
+              ))}
+            </select>
+          </label>
+          <label className="label">Sleep (discard) after inactivity
+            <select aria-label="Sleep after inactivity" className="field h-8 text-xs"
+              value={prefs.sleepAfterMinutes}
+              onChange={(event) => void setBrowserPrefs({ sleepAfterMinutes: Number(event.target.value) })}>
+              {SLEEP_AFTER_OPTIONS.map((minutes) => <option key={minutes} value={minutes}>{minutes} minutes</option>)}
+            </select>
+          </label>
+        </div>}
       </div>
       {webApps.length > 0 && <div className="mt-3 flex flex-col gap-2">
         <p className="text-2xs font-medium text-fg-3">Sites kept live in background (preload on startup)</p>

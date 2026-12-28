@@ -394,6 +394,7 @@ export function PrimaryNav({ boardWaiting, collapsed = false }: { boardWaiting: 
                 badgeIndex={!collapsed && itemBadges && locked && canonicalIndex >= 0 ? canonicalIndex : undefined}
                 audible={!!browserTabMeta[tab.tabId]?.audible} muted={!!browserTabMeta[tab.tabId]?.muted}
                 sleeping={!!browserTabMeta[tab.tabId]?.sleeping}
+                frozen={!!browserTabMeta[tab.tabId]?.frozen && !browserTabMeta[tab.tabId]?.sleeping}
                 onSelect={() => selectBrowserTab(tab.tabId)}
                 onClose={() => void closeBrowserTab(tab.tabId).catch(fail)}
                 onToggleMute={() => void toggleTabMute(tab.tabId).catch(fail)}
@@ -608,7 +609,7 @@ export function PrimaryNav({ boardWaiting, collapsed = false }: { boardWaiting: 
  * as a Web App sub-tab: favicon / spinner, title, pin / agent / audio indicators, hover close, middle-click
  * close, and a right-click menu (native OS menu in Helm Desktop, fixed popover otherwise — zero layout shift).
  */
-export function BrowserTabRow({ tab, active, collapsed = false, badgeIndex, audible, muted, sleeping, onSelect, onClose, onToggleMute, onContext }: {
+export function BrowserTabRow({ tab, active, collapsed = false, badgeIndex, audible, muted, sleeping, frozen, onSelect, onClose, onToggleMute, onContext }: {
   tab: PodBrowserTab;
   active: boolean;
   collapsed?: boolean;
@@ -618,6 +619,8 @@ export function BrowserTabRow({ tab, active, collapsed = false, badgeIndex, audi
   muted?: boolean;
   /** True when the tab's renderer is discarded / lazily restored (Memory Saver). */
   sleeping?: boolean;
+  /** True when the tab is paused via Chromium Page Lifecycle (`frozen`). */
+  frozen?: boolean;
   onSelect: () => void;
   onClose: () => void;
   onToggleMute: () => void;
@@ -626,7 +629,12 @@ export function BrowserTabRow({ tab, active, collapsed = false, badgeIndex, audi
 }) {
   const label = tab.title || urlHost(tab.url) || "New tab";
   const showAudio = audible || muted;
-  return <div data-browser-tab={tab.tabId} data-pinned={tab.pinned || undefined} data-sleeping={sleeping || undefined}
+  const lifecycleHint = sleeping
+    ? "\nSleeping to save memory · Click to reload (scroll & drafts restored)"
+    : frozen
+      ? "\nPaused to save CPU · Click to resume instantly"
+      : "";
+  return <div data-browser-tab={tab.tabId} data-pinned={tab.pinned || undefined} data-sleeping={sleeping || undefined} data-frozen={frozen || undefined}
     onContextMenu={(event) => {
       event.preventDefault();
       const rect = event.currentTarget.getBoundingClientRect();
@@ -638,14 +646,14 @@ export function BrowserTabRow({ tab, active, collapsed = false, badgeIndex, audi
     className={cx("group/sub relative flex items-center rounded-md", active ? "bg-active" : "hover:bg-hover")}>
     <button type="button" data-no-drag aria-current={active ? "page" : undefined}
       onClick={(event) => { event.currentTarget.blur(); onSelect(); }}
-      title={`${label}\n${tab.url}${sleeping ? "\nSleeping to save memory · Click to reload" : ""}${tab.pinned ? "\nPinned · Right-click to unpin or manage tab" : "\nRight-click for tab options"}`}
+      title={`${label}\n${tab.url}${lifecycleHint}${tab.pinned ? "\nPinned · Right-click to unpin or manage tab" : "\nRight-click for tab options"}`}
       className={cx("no-drag flex h-[26px] w-full items-center gap-2 overflow-hidden rounded-md text-left text-xs whitespace-nowrap transition-[padding-left,background-color,color] duration-200 ease-[cubic-bezier(0.22,1,0.36,1)] motion-reduce:transition-none",
         collapsed ? "pl-[var(--sidebar-sub-pl,11px)] pr-2" : cx("pl-1.5", badgeIndex !== undefined ? "pr-2" : showAudio ? "pr-11" : "pr-2 group-hover/sub:pr-6"),
         active ? "text-fg" : "text-fg-3 group-hover/sub:text-fg-2")}>
-      <span className={cx("relative inline-flex size-3.5 shrink-0 items-center justify-center", sleeping && !active && "opacity-50")}>
+      <span className={cx("relative inline-flex size-3.5 shrink-0 items-center justify-center", !active && (sleeping ? "opacity-50" : frozen && "opacity-70"))}>
         <SubTabFavicon tab={tab} />
       </span>
-      <span className={cx("min-w-0 flex-1 truncate transition-opacity duration-150", sleeping && !active && "opacity-75", collapsed && "pointer-events-none opacity-0")}>{label}</span>
+      <span className={cx("min-w-0 flex-1 truncate transition-opacity duration-150", !active && (sleeping ? "opacity-75" : frozen && "opacity-85"), collapsed && "pointer-events-none opacity-0")}>{label}</span>
       {!collapsed && tab.pinned && <Pin size={9} className="shrink-0 text-fg-3" aria-label="Pinned" />}
       {!collapsed && tab.agentActive && <Bot size={10} className="shrink-0 text-info" aria-label="Agent active" />}
       {!collapsed && badgeIndex !== undefined && <ScopeBadge index={badgeIndex} />}

@@ -125,9 +125,15 @@ export function HorizontalTabBar({ target, app, docked = false }: { target: Popo
         const audible = !!meta[tab.tabId]?.audible;
         const muted = !!meta[tab.tabId]?.muted;
         const sleeping = !!meta[tab.tabId]?.sleeping;
+        const frozen = !!meta[tab.tabId]?.frozen && !sleeping;
+        const lifecycleHint = sleeping
+          ? "\nSleeping to save memory · Click to reload (scroll & drafts restored)"
+          : frozen
+            ? "\nPaused to save CPU · Click to resume instantly"
+            : "";
         return <div key={tab.tabId} role="tab" aria-selected={selected} tabIndex={selected ? 0 : -1} data-no-drag data-horizontal-tab={tab.tabId}
-          data-pinned={pinned || undefined} data-sleeping={sleeping || undefined}
-          title={`${label}\n${tab.url}${sleeping ? "\nSleeping to save memory · Click to reload" : ""}`}
+          data-pinned={pinned || undefined} data-sleeping={sleeping || undefined} data-frozen={frozen || undefined}
+          title={`${label}\n${tab.url}${lifecycleHint}`}
           onClick={() => select(tab)}
           onKeyDown={(event) => { if (event.key === "Enter" || event.key === " ") { event.preventDefault(); select(tab); } }}
           onContextMenu={(event) => onContext(event, tab)}
@@ -140,8 +146,8 @@ export function HorizontalTabBar({ target, app, docked = false }: { target: Popo
           {showShortcutBadges && pinned ? (
             <ScopeBadge index={tabIndex} />
           ) : <>
-            <span className={cx("inline-flex shrink-0", sleeping && !selected && "opacity-50")}><TabFavicon tab={tab} app={isApp ? app : undefined} /></span>
-            {!pinned && <span className={cx("min-w-0 flex-1 truncate", sleeping && !selected && "opacity-75")}>{label}</span>}
+            <span className={cx("inline-flex shrink-0", !selected && (sleeping ? "opacity-50" : frozen && "opacity-70"))}><TabFavicon tab={tab} app={isApp ? app : undefined} /></span>
+            {!pinned && <span className={cx("min-w-0 flex-1 truncate", !selected && (sleeping ? "opacity-75" : frozen && "opacity-85"))}>{label}</span>}
             {pinned && <Pin size={10} className="shrink-0 text-fg-3" aria-label="Pinned" />}
             {tab.paused
               ? <Hand size={12} className="shrink-0 text-warn" aria-label="Human takeover active" />

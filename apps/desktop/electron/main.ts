@@ -584,7 +584,7 @@ function captureMemorySnapshot() {
   return collectProcessMemory({
     metrics: app.getAppMetrics(),
     webContents: descriptors,
-    tabCounts: browserManager?.tabCounts() ?? { live: 0, sleeping: 0 },
+    tabCounts: browserManager?.tabCounts() ?? { live: 0, frozen: 0, sleeping: 0 },
   });
 }
 
@@ -727,8 +727,8 @@ function registerIpc(): void {
   handle(IPC.browserReopenTab, () => browser().reopenClosedTab());
   handle(IPC.browserCloseOthers, (tabId: number) => browser().closeOtherTabs(Number(tabId)));
   handle(IPC.browserCloseRight, (tabId: number) => browser().closeTabsToRight(Number(tabId)));
-  handle(IPC.browserSleepTab, (tabId: number) => ({ slept: browser().sleepTab(Number(tabId), { force: true }) }));
-  handle(IPC.browserSleepIdleTabs, () => browser().sleepIdleTabs({ forceAllEligible: true }));
+  handle(IPC.browserSleepTab, async (tabId: number) => ({ slept: await browser().sleepTabAsync(Number(tabId), { force: true }) }));
+  handle(IPC.browserSleepIdleTabs, () => browser().sleepIdleTabsAsync({ forceAllEligible: true }));
   handle(IPC.browserWrangleIdleTabs, () => browser().wrangleIdleTabs());
   handle(IPC.browserClosedTabsList, (input?: { query?: string; limit?: number }) => browser().listClosedTabs(input));
   handle(IPC.browserClosedTabsRestore, (id: string) => browser().restoreClosedTab(String(id)));
