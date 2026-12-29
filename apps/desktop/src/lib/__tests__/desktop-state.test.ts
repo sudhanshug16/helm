@@ -65,6 +65,7 @@ function mockPod({ token, seedDefaults = false }: { token?: string; seedDefaults
       return { thread };
     },
     "threads.list": () => page(threads),
+    "threads.messages": ({ threadId }: { threadId: Thread["id"] }) => page(messages.filter((item) => item.threadId === threadId).reverse()),
     "threads.links.list": () => ({ items: threadLinks.filter((item) => !item.removedAt) }),
     "threads.links.attach": (input: { threadId: Thread["id"]; kind: string; externalId: string; title?: string; url?: string; status?: string; watchEnabled?: boolean }) => {
       const now = nowIso();
@@ -295,6 +296,25 @@ test("an unreachable pod stays offline with an actionable issue, then goes live 
   } finally {
     pod.stop();
   }
+});
+
+test("a chat's browser tab has its messages the moment it goes live, and loads them once", async () => {
+  const pod = mockPod(), threadId = newId("thread"), before = globalThis.window;
+  const say = (content: string): ThreadMessage => ({
+    id: newId("message"), threadId, content, createdAt: nowIso(), authorId: "builder", authorName: "Builder", authorType: "agent", attachments: [], toolCalls: [],
+  });
+  pod.messages.push(say("one"), say("two"));
+  globalThis.window = { ...before, location: { search: "?popout=section:agents&bare=1", hash: `#thread=${threadId}` } } as unknown as typeof globalThis.window;
+  try {
+    useHelmStore.getState().connect(pod.origin);
+    const live = await waitFor(() => useHelmStore.getState().mode === "live" && useHelmStore.getState(), "live");
+    expect(live.messages[threadId]?.map(({ content }) => content)).toEqual(["one", "two"]);
+    await live.loadMessages(threadId);
+    expect(pod.calls.filter((method) => method === "threads.messages")).toHaveLength(1);
+    // Later loads, such as after a reconnect, ask again.
+    await live.loadMessages(threadId);
+    expect(pod.calls.filter((method) => method === "threads.messages")).toHaveLength(2);
+  } finally { globalThis.window = before; pod.stop(); }
 });
 
 test("a token-protected pod reports unauthorized without retry loops and connects with the pairing token", async () => {

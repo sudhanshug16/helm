@@ -1304,6 +1304,8 @@ if (!app.requestSingleInstanceLock()) {
     mainWindow = createWindow();
     if (ardiaMode()) hideMainWindow();
     applyArdiaMode();
+    // Ardia was deleted while Helm was closed: without the window only the menu bar item would show.
+    if (ardiaMode() && !findArdiaApp(homedir())) showMainWindow();
     startAppLink();
     rewriteShellOrigin();
     permissionsManager = new PermissionsManager(app.getPath("userData"), () => mainWindow, {

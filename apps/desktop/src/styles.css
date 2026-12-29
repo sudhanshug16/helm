@@ -175,6 +175,7 @@
 
   --animate-pulse-dot: pulse-dot 2.4s ease-in-out infinite;
   --animate-fade-in: fade-in 140ms ease-out;
+  --animate-late: fade-in 140ms ease-out 600ms backwards;
   --animate-pop-in: pop-in 160ms cubic-bezier(0.16, 1, 0.3, 1);
   --animate-slide-in: slide-in 220ms cubic-bezier(0.16, 1, 0.3, 1);
   --animate-shimmer: shimmer 1.8s ease-in-out infinite;

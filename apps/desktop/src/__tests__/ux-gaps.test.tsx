@@ -51,6 +51,16 @@ describe("failed agent runs", () => {
     expect(state.runs.filter((item) => item.id === failed.id)).toHaveLength(1);
   });
 
+  test("a browser tab only toasts a failure of its own chat, and never that a reply is ready", () => {
+    const threadId = newId("thread"), before = globalThis.window;
+    const base = { ...useHelmStore.getInitialState(), section: "agents" as const, threadId };
+    globalThis.window = { ...before, location: { search: "?popout=section:agents&bare=1", hash: "" } } as unknown as typeof globalThis.window;
+    try {
+      expect(receive(base, { type: "run.finished", run: run({ status: "failed", error: "no" }) }).notices).toEqual([]);
+      expect(receive(base, { type: "run.finished", run: run({ status: "failed", error: "no", threadId }) }).notices).toEqual(["Agent run failed: no"]);
+    } finally { globalThis.window = before; }
+  });
+
   test("completed runs stay quiet and long errors are trimmed in the toast", () => {
     const state = receive(useHelmStore.getInitialState(), { type: "run.finished", run: run({ status: "completed" }) });
     expect(state.notices ?? []).toEqual([]);

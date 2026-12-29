@@ -101,6 +101,7 @@ export class Model {
 const CHAT = "app/?popout=section:agents&bare=1";
 export const chatUrl = (base: string, id: string) => `${base}/${CHAT}#thread=${id}`;
 export const newChatUrl = (base: string) => `${base}/${CHAT}#new`;
+export const askUrl = (base: string, key: string) => `${newChatUrl(base)}&key=${key}&ask={query}`;
 export const boardUrl = (base: string) => `${base}/app/?popout=section:board&bare=1`;
 export const settingsUrl = (base: string) => `${base}/app/?popout=section:settings&bare=1`;
 /** The chat a tab shows, "new" for a chat not started yet, or undefined for any other page. */

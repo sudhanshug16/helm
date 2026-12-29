@@ -117,7 +117,7 @@ export async function savePodConfig(config: SharedPodConfig): Promise<void> {
 export function isLoopbackUrl(url: string): boolean {
   try {
     const host = new URL(url).hostname;
-    return host === "localhost" || host === "[::1]" || host === "::1" || /^127(?:\.\d{1,3}){3}$/.test(host);
+    return host === "localhost" || host.endsWith(".localhost") || host === "[::1]" || host === "::1" || /^127(?:\.\d{1,3}){3}$/.test(host);
   } catch { return false; }
 }
 

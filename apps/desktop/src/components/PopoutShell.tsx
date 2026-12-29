@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState, type ComponentType } from "react";
 import { createPortal } from "react-dom";
 import { PanelLeftClose } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
@@ -33,6 +33,16 @@ const AgentsView = lazy(() => import("../views/AgentsView").then((module) => ({ 
 const ClipsView = lazy(() => import("../views/ClipsView").then((module) => ({ default: module.ClipsView })));
 const MemoryView = lazy(() => import("../views/MemoryView").then((module) => ({ default: module.MemoryView })));
 const SettingsView = lazy(() => import("../views/SettingsView").then((module) => ({ default: module.SettingsView })));
+
+/**
+ * A browser tab loads its section before the first render: showing a spinner first makes React hold the section back
+ * for another 300 ms.
+ */
+const early: { Agents?: ComponentType; Settings?: ComponentType } = {};
+export async function loadSection(target: PopoutTarget): Promise<void> {
+  if (target.key === "section:agents") early.Agents = (await import("../views/AgentsView")).AgentsView;
+  else if (target.key === "section:settings") early.Settings = (await import("../views/SettingsView")).SettingsView;
+}
 
 const platform = desktopPlatform();
 const wcPad = platform === "desktop" ? "100px" : "0px";
@@ -193,7 +203,8 @@ function Connecting({ target }: { target: PopoutTarget }) {
   const { mode, podName } = useHelmStore(useShallow((state) => ({ mode: state.mode, podName: activePodName(state) })));
   if (mode === "offline") return <div className="relative flex min-h-0 flex-1 flex-col overflow-y-auto"><ConnectPodScreen /></div>;
   return <div className="grid min-h-0 flex-1 place-items-center" data-popout-connecting={target.key}>
-    <div className="flex items-center gap-2 text-sm text-fg-3"><Spinner /> Connecting to {podName}…</div>
+    {/* A browser tab connects in a blink; the words would only flash. */}
+    <div className={cx("flex items-center gap-2 text-sm text-fg-3", isBrowserTab() && "animate-late")}><Spinner /> Connecting to {podName}…</div>
   </div>;
 }
 
@@ -307,12 +318,13 @@ export function PopoutShell({ target }: { target: PopoutTarget }) {
   }
 
   const section = target.kind === "section" ? target.section : undefined;
+  const Agents = early.Agents ?? AgentsView, Settings = early.Settings ?? SettingsView;
   const view = section === "board" ? <BoardView addFocus={boardFocus} />
     : section === "apps" ? <AppsView />
-        : section === "agents" ? <AgentsView />
+        : section === "agents" ? <Agents />
           : section === "clips" ? <ClipsView />
             : section === "memory" ? <MemoryView />
-              : <SettingsView />;
+              : <Settings />;
   return <div className="flex h-full min-h-0 flex-col bg-canvas" style={{ ["--wc-pad" as string]: wcPad }} data-popout-shell={target.key}>
     {!bare && <PopoutTitleBar target={target} />}
     {mode === "live"

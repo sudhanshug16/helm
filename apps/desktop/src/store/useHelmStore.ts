@@ -1,4 +1,4 @@
-import { isBrowserTab } from "../lib/browser-tab-flag";
+import { isBrowserTab, tabThread } from "../lib/browser-tab-flag";
 import {
   DEFAULT_MAIN_AGENT_ID, isQuietTime, isNewerVersion, nowIso, ProjectId, projectThreadId, QuietTimeConfig, type AgentId, type Attachment, type AgentRole, type AgentRun, AgentRunStatus, type Breadcrumb,
   type ClientUpdateRegistration, type ConnectorConfig, type EventRoutingRule, type HelmStreamEvent, type InboundEvent, type LiveMessage,
@@ -960,12 +960,14 @@ export function chatNotice(state: HelmState, run: AgentRun): string | undefined 
   if (previous && isTerminalRunStatus(previous.status)) return;
   const thread = state.threads.find(t => t.id === run.threadId);
   if (thread?.handoff || run.triggerEventId || run.status === "cancelled") return;
-  if (run.status === "failed") return failedRunNotice(run);
+  if (run.status === "failed") return isBrowserTab() && state.threadId !== run.threadId ? undefined : failedRunNotice(run);
   if (!previous || run.status !== "completed" || !thread || state.threads.some(t => t.handoff?.originRunId === run.id)) return;
   return completionNotice(state, thread, run);
 }
 
 function completionNotice(state: HelmState, thread: Thread, run: AgentRun) {
+  // Every open chat tab would show it, and the browser's sidebar already marks the chat.
+  if (isBrowserTab()) return;
   const viewingMain = !state.threadId && thread.kind === "role_main";
   if (state.section === "agents" && (state.threadId === thread.id || viewingMain) ||
       state.section === "board" && thread.taskId && state.taskId === thread.taskId) return;
@@ -987,7 +989,7 @@ function handoffAnswered(state: HelmState, message: ThreadMessage) {
 
 function handoffNotice(state: HelmState, answered: NonNullable<ReturnType<typeof handoffAnswered>>) {
   const origin = state.runs.find((run) => run.id === answered.originRunId);
-  if (!origin || origin.triggerEventId) return;
+  if (!origin || origin.triggerEventId || isBrowserTab() && state.threadId !== answered.parent.id) return;
   return answered.run.status === "failed" ? "Background work needs attention in Chat" : completionNotice(state, answered.parent, origin);
 }
 
@@ -1310,6 +1312,8 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
   /** `threads.message` requests on their way, so a row open in two places loads once. */
   const loadingTools = new Map<string, Promise<void>>();
   let refreshLive: (() => Promise<void>) | undefined;
+  /** The chat whose messages the connection just loaded, so opening it doesn't load them again. */
+  let loadedWithLists: ThreadId | undefined;
   const withLiveClient = async <T>(request: (source: HelmClient) => Promise<T>): Promise<T> => {
     const source = client;
     if (!source || get().mode !== "live") throw new Error("Connect to a Helm pod first.");
@@ -3726,14 +3730,20 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
             },
           });
           const applyUpdateStatus = requestUpdateStatus();
+          // A chat tab shows one chat: its messages load beside the lists instead of after them.
+          const chat = tabThread() as ThreadId | undefined;
+          const chatPage = chat && live.call("threads.messages", { threadId: chat, ...messagePage(origin) }, signal).catch(() => undefined);
           const { data, missing } = await snapshot(live, signal, get().nativeBrowser, { syncWebApps: isMainWindow(), lightweight: isLightweightPopout() });
+          const page = await chatPage;
           if (epoch !== current) return;
+          loadedWithLists = page && chat;
           refreshLive = async () => {
             await refreshing;
             if (epoch === current) await refreshOnce();
           };
           set({ ...emptySnapshot(), ...data, notLoaded: missing, mode: "live", probing: false, issue: undefined, issueCode: undefined,
-            session: get().session + 1, ...clearedView(), ...popoutView(get().popoutTarget) });
+            session: get().session + 1, ...clearedView(), ...popoutView(get().popoutTarget),
+            ...(chat && page && { messages: { [chat]: page.items.reduce(upsert, [] as ThreadMessage[]) }, messageCursors: { [chat]: page.nextCursor } }) });
           useDeveloperMode.getState().setDetectedT3(hasDetectedT3(get()));
           retryProbe = undefined;
           rememberPods(health.podId, data.pods);
@@ -3781,6 +3791,9 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       return;
     },
     loadMessages: async (threadId) => {
+      const loaded = loadedWithLists === threadId;
+      loadedWithLists = undefined;
+      if (loaded) { await loadChatRuns(threadId); return; }
       const session = get().session;
       const { items, nextCursor } = await get().call("threads.messages", { threadId, ...messagePage(get().origin) });
       if (session !== get().session) return;

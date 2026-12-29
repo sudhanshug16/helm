@@ -31,6 +31,11 @@
         "slot": "sidebar.footer",
         "mode": "append",
         "view": "src/footer.tsx"
+      },
+      {
+        "slot": "newTab.root",
+        "mode": "wrap",
+        "view": "src/newtab.tsx"
       }
     ],
     "commands": [

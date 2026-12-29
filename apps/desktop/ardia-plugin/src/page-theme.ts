@@ -15,15 +15,17 @@ const SCRIPT = `(() => {
   addEventListener("message", (event) => {
     if (event.source !== window || event.origin !== location.origin) return;
     if (event.data === "helm-theme?") ask();
+    if (event.data === "helm-ask-key?") bridge.request("ask-key", null).then((payload) => window.postMessage({ helmAskKey: payload?.key ?? "" }, location.origin), () => {});
     if (event.data === "helm-app-key?") bridge.request("app-key", null).then((payload) => window.postMessage({ helmAppKey: payload?.key ?? "" }, location.origin), () => {});
   });
   ask();
 })();`;
 
 /** Runs on Helm's own pages only: tells them the theme, and hands them the key for the Helm app when they ask. */
-export function themePages(base: string, appKey: () => string) {
+export function themePages(base: string, appKey: () => string, askKey: Promise<string>) {
   message.on((event: { client: number; topic: string; requestId: number | null }) => {
     if (event.topic === "app-key" && event.requestId !== null) reply(event.client, event.requestId, { key: appKey() });
+    if (event.topic === "ask-key" && event.requestId !== null) void askKey.then((key) => reply(event.client, event.requestId!, { key }));
     if (event.topic === "theme" && event.requestId !== null) reply(event.client, event.requestId, { dark: isDark() });
   });
   changed.on(() => { broadcast("theme", { dark: isDark() }); });

@@ -8,6 +8,7 @@ import { handOver, startAgents, stopAgents } from "./agents";
 import { chatIcon } from "./icons";
 import { boardUrl, chatOf, chatUrl, newChatUrl, settingsUrl, type Closed } from "./model";
 import { restoreLook, showBookmarks, useLook } from "./look";
+import { offerAsk } from "./ask";
 import { themePages } from "./page-theme";
 import { helm } from "./store";
 
@@ -21,7 +22,22 @@ let first = true;
 /** Tabs this plugin closes itself, so they don't count as the person's own close. */
 const ours = new Set<string>();
 
+/** Helm's own pages say "Helm" in the address bar. */
+const addresses = new Map<string, Promise<number>>();
+function nameAddress(tab: Tab) {
+  const ours = !!helm.link.base && tab.url.startsWith(`${helm.link.base}/app/`);
+  if (ours === addresses.has(tab.id)) return;
+  if (ours) addresses.set(tab.id, registerSlot({ slot: "toolbar.omnibox", key: tab.id, mode: "wrap", view: "src/address.tsx", props: {} }));
+  else dropAddress(tab.id);
+}
+function dropAddress(id: string) {
+  const slot = addresses.get(id);
+  addresses.delete(id);
+  slot?.then((handle) => unregister(handle)).catch((error) => console.warn("[helm] address", String(error)));
+}
+
 function track(tab: Tab) {
+  nameAddress(tab);
   const chat = tab.private ? undefined : chatOf(helm.link.base, tab.url);
   const thread = chat ? helm.link.model.threads.get(chat) : undefined;
   if (thread && tab.title === helm.link.model.title(thread) && helm.named[thread.id] !== tab.title) {
@@ -158,6 +174,7 @@ async function start() {
   tabClosed.on(({ id }: { id: string }) => {
     const chat = chats.get(id);
     drop(id);
+    dropAddress(id);
     if (ours.delete(id) || !chat || chat === "new" || [...chats.values()].includes(chat)) return;
     const thread = helm.link.model.threads.get(chat);
     if (!thread) return;
@@ -166,7 +183,10 @@ async function start() {
     if (thread.unreadCount > 0) helm.link.rpc("threads.markRead", { threadId: chat }).catch(() => {});
   });
   await helm.link.start();
-  if (helm.link.base) themePages(helm.link.base, () => helm.link.appKey);
+  if (helm.link.base) {
+    const ask = offerAsk(helm.link.base).catch((error) => { console.warn("[helm] Ask Helm in the address bar", String(error)); return ""; });
+    themePages(helm.link.base, () => helm.link.appKey, ask);
+  }
   for (const tab of list()) track(tab);
   void sync();
   startAgents();
