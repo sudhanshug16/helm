@@ -246,6 +246,7 @@ interface HarnessOptions {
   helperAvailable?: boolean;
   screenGranted?: boolean;
   frontmost?: () => Promise<{ appName?: string; windowTitle?: string }>;
+  showThread?: (threadId: string) => boolean;
 }
 
 const managers: Array<{ dispose(): void }> = [];
@@ -294,6 +295,7 @@ function harness(opts: HarnessOptions = {}) {
     mainWindow: () => main as never, preloadPath: "/x/preload.cjs", platform: opts.platform ?? "darwin", helper: helper as never, screenshotDir: dir,
     isShellWindow: (win) => win === popout as never,
     surfaces: () => (opts.tab ? [{ window: main as never, contents: tab as never, viewBounds: { x: 200, y: 40, width: 1000, height: 760 }, tabId: 7, appId: "app_admin", appName: "Admin", title: "Orders", url: "https://admin.test/orders" }] : []),
+    ...(opts.showThread && { showThread: opts.showThread }),
     frontmostWindow: opts.frontmost ?? (async () => ({})),
   });
   managers.push(manager);
@@ -338,6 +340,31 @@ describe("⌘J attaches what is on screen", () => {
     });
     expect(new Uint8Array(sent!.screenshot!.bytes!)).toEqual(PNG);
     expect(sent!.screenshot).not.toHaveProperty("thumbDataUrl");
+  });
+
+  test("a composer opened for a web page reads nothing on screen", async () => {
+    const h = harness({ focused: "main", tab: true, page: () => ({ contextText: "private" }), front: async () => slackFront });
+    expect(await h.manager.start({ readScreen: false })).toEqual({ ok: true });
+    await Bun.sleep(30);
+    expect(h.state()).toMatchObject({ kind: "plain", capturing: false });
+    expect([h.tab.scripts, h.tab.captures, h.main.webContents.scripts, h.helperCalls, sourceCalls, shots()]).toEqual([[], [], [], [], 0, []]);
+    await h.invoke("send", { text: "Hello" });
+    expect(h.submits()[0]!.target).toBeUndefined();
+  });
+
+  test("with Ardia as the interface, the chat goes on there once the question is in it", async () => {
+    const shown: string[] = [];
+    const h = harness({ showThread: (id) => { shown.push(id); return true; } });
+    await h.manager.start();
+    await h.settled();
+    await h.invoke("send", { text: "Hello" });
+    const { sessionId } = h.submits()[0]!;
+    const chat = (phase: string) => h.manager.handleUpdate({ sessionId, chat: { sessionId, threadId: "thr_1", phase, messages: [{ id: "m", role: "owner", text: "Hello" }], ...(phase === "error" && { error: "No model" }) } });
+    chat("sending"); chat("error");
+    expect(shown).toEqual([]);
+    chat("working");
+    expect(shown).toEqual(["thr_1"]);
+    expect(h.popover.isDestroyed()).toBe(true);
   });
 
   test("Helm's own page, in the main window and in a pop-out", async () => {

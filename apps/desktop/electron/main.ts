@@ -211,7 +211,7 @@ const appCalls: AppCallHandlers = {
     if (input.shortcut && !hasModifier(input.shortcut)) throw new Error("Use a key combination with Cmd, Ctrl or Option.");
     return askShell("pointAsk.set", input);
   },
-  "pointAsk.start": () => pointAsk().start(),
+  "pointAsk.start": () => pointAsk().start({ readScreen: false }),
   "cli.status": () => getCliInstallStatus({ binaryPath: cliBinaryPath() }),
   "cli.install": () => installCliInPath({ binaryPath: cliBinaryPath() }),
   "logs.open": async () => { const dir = diagnosticsLogDir(); return !!dir && !(await shell.openPath(dir)); },

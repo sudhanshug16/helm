@@ -405,8 +405,11 @@ export class ScreenPointManager {
 
   /* ------------------------------ session ------------------------------- */
 
-  /** Open Ask at once; what was on screen is read and attached behind it ({@link beginAutoCapture}). */
-  async start(): Promise<{ ok: boolean; error?: string }> {
+  /**
+   * Open Ask at once; what was on screen is read and attached behind it ({@link beginAutoCapture}). `readScreen: false`
+   * opens it empty: used when a web page asked, because only the person may have their screen read.
+   */
+  async start(opts: { readScreen?: boolean } = {}): Promise<{ ok: boolean; error?: string }> {
     if (this.disposed) return { ok: false, error: "Point & Ask is shutting down." };
     const existing = this.session;
     if (existing?.overlay && !existing.overlay.isDestroyed() && !existing.selected) {
@@ -440,14 +443,14 @@ export class ScreenPointManager {
       phase: "compose", theme: this.config.theme, isMac: this.isMac,
       kind: "plain", appLabel: "Ask Helm", summary: "", snippet: "",
       agents: this.config.agents, agentRoleId: this.config.agentRoleId,
-      dictationAvailable: this.config.dictationAvailable, capturing: true,
+      dictationAvailable: this.config.dictationAvailable, capturing: opts.readScreen !== false,
     };
     session.popover = this.createPointWindow(session, {
       ...COMPOSE_SIZE, x: Math.round(area.x + (area.width - COMPOSE_SIZE.width) / 2),
       y: Math.round(area.y + (area.height - COMPOSE_SIZE.height) / 3),
     }, "popover");
     this.pushPopover(session);
-    this.beginAutoCapture(session);
+    if (opts.readScreen !== false) this.beginAutoCapture(session);
     return { ok: true };
   }
 
