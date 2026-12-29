@@ -179,11 +179,11 @@ export class ClipsManager {
   constructor(
     userDataDir: string,
     private readonly getMainWindow: () => BrowserWindow | undefined,
-    private readonly opts: { appRoot?: string; getClipsWindow?: () => BrowserWindow | undefined; focusClipsWindow?: () => BrowserWindow | undefined } = {},
+    private readonly opts: { appRoot?: string; getClipsWindow?: () => BrowserWindow | undefined; focusClipsWindow?: () => BrowserWindow | undefined; /** Off: no recording, only what is on disk. */ records?: boolean } = {},
   ) {
     this.spoolsDir = join(userDataDir, "clips", "spools");
     mkdirSync(this.spoolsDir, { recursive: true });
-    this.registerDefaultShortcut();
+    if (opts.records !== false) this.registerDefaultShortcut();
     this.cameraBubble = new ClipCameraBubble({
       createWindow: () => new BrowserWindow({
         width: 160,
@@ -501,6 +501,18 @@ export class ClipsManager {
     if (!existsSync(dir)) return false;
     rmSync(dir, { recursive: true, force: true });
     return true;
+  }
+
+  /**
+   * Recordings that never reached helmd. There is no list of them any more, so they are sent by themselves and turn up
+   * among the clips. The files stay here until enough newer ones have been sent.
+   */
+  async sendLeftovers(origin: string, token: string | undefined): Promise<number> {
+    let sent = 0;
+    for (const spool of this.listSpools().filter((item) => item.status !== "uploaded")) {
+      try { await this.uploadSpoolToPod({ id: spool.id, origin, ...(token && { token }) }); sent++; } catch (error) { diag.warn("clips", "could not send a saved recording", { error }); }
+    }
+    return sent;
   }
 
   /** Export a recorded clip (from pod URL or local spool) as `.webm` or `.mp4` (with optional trim when ffmpeg is available). */

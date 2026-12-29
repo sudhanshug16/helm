@@ -126,14 +126,24 @@ export class AppLinkClient {
   }
 
   /** Ask the browser plugin to show a chat. True once it has. */
-  showChat(threadId: string, timeoutMs = 1500): Promise<boolean> {
+  showChat(threadId: string, timeoutMs?: number): Promise<boolean> {
+    return this.show({ type: "show_chat", threadId: threadId as Extract<DesktopLinkUp, { type: "show_chat" }>["threadId"] }, timeoutMs);
+  }
+
+  /** The same for any of Helm's pages (`url`: from `placeUrl`). */
+  showPage(url: string, timeoutMs?: number): Promise<boolean> {
+    const { pathname, search, hash } = new URL(url);
+    return this.show({ type: "show_page", path: pathname + search + hash }, timeoutMs);
+  }
+
+  private show(what: { type: "show_chat"; threadId: Extract<DesktopLinkUp, { type: "show_chat" }>["threadId"] } | { type: "show_page"; path: string }, timeoutMs = 1500): Promise<boolean> {
     if (!this.ready) return Promise.resolve(false);
     const id = `show_${++this.counter}`;
     return new Promise((resolve) => {
       const done = (shown: boolean) => { clearTimeout(timer); this.showing.delete(id); resolve(shown); };
       const timer = setTimeout(() => done(false), timeoutMs);
       this.showing.set(id, () => done(true));
-      this.send({ type: "show_chat", id, threadId: threadId as Extract<DesktopLinkUp, { type: "show_chat" }>["threadId"] });
+      this.send({ ...what, id });
     });
   }
 }

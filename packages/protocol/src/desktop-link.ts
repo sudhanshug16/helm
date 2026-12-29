@@ -53,6 +53,8 @@ export const DesktopLinkUp = z.discriminatedUnion("type", [
   z.object({ type: z.literal("hello"), token: z.string().min(1), version: z.string().max(64), platform: z.string().max(32) }),
   z.object({ type: z.literal("result"), id: z.string(), ok: z.boolean(), result: z.unknown().optional(), error: z.string().max(2000).optional() }),
   z.object({ type: z.literal("show_chat"), id: z.string().min(1).max(64), threadId: ThreadId }),
+  /** One of Helm's own pages: the part of its address after the host (`placeUrl` in the app). */
+  z.object({ type: z.literal("show_page"), id: z.string().min(1).max(64), path: z.string().max(500).regex(/^\/app\/\?popout=section:[a-z]+&bare=1(#\S*)?$/) }),
 ]);
 export type DesktopLinkUp = z.infer<typeof DesktopLinkUp>;
 

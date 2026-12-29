@@ -22,6 +22,7 @@ import { EVENTS, IPC } from "./channels";
 import { AppLinkClient, type AppCallHandlers } from "./app-link";
 import { ArdiaSetup, ardiaRuns, findArdiaApp, hasArdia, openArdiaCommand, runOpenCommand } from "./ardia-setup";
 import { ArdiaTray } from "./ardia-tray";
+import { ClipsManager } from "./clips";
 import { deepLinkFromArgv, normalizeDeepLink, registerHelmProtocol } from "./deep-links";
 import { normalizeIncomingWebUrl, webUrlFromArgv } from "./default-browser";
 import { buildDesktopDiagnostics, diag, diagnosticsLogDir, initDiagnostics, urlSummary } from "./diagnostics";
@@ -110,6 +111,8 @@ async function openInArdia(url: string): Promise<void> {
     // Helm may have been started by this very link: its pages answer only once helmd is up.
     for (let i = 0; i < 100 && engine.facts.state === "starting"; i++) await wait(200);
     if (engine.facts.state === "failed") { wanted = url; await setup?.refresh(); setup?.show(true); return; }
+    // The plugin goes to the tab that shows it already, or opens one in the window the person uses.
+    if (ardia?.connected && await appLink?.showPage(url) && await openArdia()) return;
   }
   if (await openArdia(url)) return;
   wanted = url;
@@ -520,8 +523,8 @@ if (!app.requestSingleInstanceLock()) {
       },
       requestPermission: (kind) => permissions().requestOsPermission(kind),
       createWindow: createSetupWindow, openWeb,
-      openArdia: (url) => { const next = url === setupHome ? wanted ?? url : url; if (next === wanted) wanted = undefined; return openArdia(next); },
-      homeUrl: setupHome,
+      openArdia,
+      openHome: () => { const url = wanted ?? setupHome; wanted = undefined; return openInArdia(url); },
       onDone: () => {
         // Chats in Ardia need helmd, so a Mac that restarts brings it back. Set once; from then on it is the person's switch.
         if (canOpenAtLogin() && !ardia!.loginSet) { app.setLoginItemSettings({ openAtLogin: true }); ardia!.remember("loginSet"); }
@@ -557,6 +560,10 @@ if (!app.requestSingleInstanceLock()) {
     const quiet = linked || process.argv.includes(QUIET_START) || (process.platform === "darwin" && app.getLoginItemSettings().wasOpenedAtLogin);
     await setup.openHelm(quiet);
     started = true;
+    if (engine.facts.state === "ready" && existsSync(join(app.getPath("userData"), "clips", "spools"))) {
+      const sent = await new ClipsManager(app.getPath("userData"), () => undefined, { records: false }).sendLeftovers(localUrl(), readOwnerToken());
+      if (sent) notice(sent === 1 ? "A recording that was only saved on this computer is now in Clips." : `${sent} recordings that were only saved on this computer are now in Clips.`);
+    }
     diag.info("app", "started", { ready: setup.view?.done, byLink: linked });
   });
 }

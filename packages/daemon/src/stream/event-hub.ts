@@ -1,7 +1,7 @@
 import { streamTopicOf, type HelmServerFrame, type HelmStreamEvent } from "@helm/protocol";
 
 /** Live-only frames: sequenced and fanned out, never kept for replay. */
-const EPHEMERAL: ReadonlySet<HelmStreamEvent["type"]> = new Set(["message.delta", "message.tool_call", "system.update.client_command", "desktop.show_chat"]);
+const EPHEMERAL: ReadonlySet<HelmStreamEvent["type"]> = new Set(["message.delta", "message.tool_call", "system.update.client_command", "desktop.show_chat", "desktop.show_page"]);
 
 const RING_CAPACITY = 5000;
 
@@ -66,7 +66,7 @@ export class EventHub {
 
 export function matchesTopics(event: HelmStreamEvent, topics?: ReadonlySet<string>): boolean {
   // Older clients that take every topic do not know this one.
-  if (event.type === "desktop.show_chat") return !!topics?.has("desktop");
+  if (event.type === "desktop.show_chat" || event.type === "desktop.show_page") return !!topics?.has("desktop");
   if (!topics || topics.size === 0 || event.type === "heartbeat") return true;
   return topics.has(streamTopicOf(event)) || topics.has(event.type);
 }

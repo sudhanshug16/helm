@@ -99,7 +99,7 @@ function controller(start: { found?: boolean; runs?: boolean; permissions?: Setu
   const engine = { facts: ready, again: async () => {}, restart: async () => {} };
   const setup = new SetupController({
     platform: "darwin", ardia, engine, ardiaFound: async () => world.found, ardiaRuns: async () => world.runs, permissions: () => world.permissions,
-    requestPermission: async () => {}, openWeb: (url) => { world.web.push(url); }, homeUrl: "home", onDone: () => { world.done++; }, graceMs: 0, pollMs: 10,
+    requestPermission: async () => {}, openWeb: (url) => { world.web.push(url); }, openHome: async () => { world.opened.push("home"); }, onDone: () => { world.done++; }, graceMs: 0, pollMs: 10,
     openArdia: async (url) => { world.opened.push(url); return world.opens; },
     createWindow: () => {
       world.windows++;

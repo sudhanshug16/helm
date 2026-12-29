@@ -178,6 +178,7 @@ async function beside(show: () => Promise<void>) {
   }
 }
 helm.link.onShow = showChat;
+helm.link.onPage = (url) => helm.show(url);
 
 command.on((event: { command: string }) => {
   const run = { "helm.newChat": newChat, "helm.settings": helm.settings, "helm.board": showBoard, "helm.apps": () => openPlace("apps"),

@@ -21,7 +21,8 @@ export interface SetupOptions {
   /** Opens a web page although Ardia may not be there yet. */
   openWeb: (url: string) => void;
   openArdia: (url?: string) => Promise<boolean>;
-  homeUrl: string;
+  /** Ardia on Helm, or on what the person wanted when setup came up. */
+  openHome: () => Promise<void>;
   /** Setup has just been completed. */
   onDone: () => void;
   onChange?: (view: SetupView) => void;
@@ -98,7 +99,7 @@ export class SetupController {
     setTimeout(() => {
       this.window?.close();
       this.opts.onDone();
-      void this.opts.openArdia(this.opts.homeUrl);
+      void this.opts.openHome();
     }, 900);
   }
 
@@ -134,7 +135,7 @@ export class SetupController {
       case "getArdia": openWeb(GET_ARDIA_URL); break;
       case "addPlugin": this.add(); if (this.pluginError) throw new Error(this.pluginError); break;
       case "openPlugins": if (!(this.opts.platform === "darwin" && await openArdia(PLUGIN_SETTINGS_URL)) && !(await openArdia())) throw new Error("Ardia didn't open. Open it yourself."); break;
-      case "openArdia": if (!(await openArdia(this.opts.homeUrl))) throw new Error("Ardia didn't open. Open it yourself."); this.window?.close(); break;
+      case "openArdia": this.window?.close(); await this.opts.openHome(); break;
       case "permission": await requestPermission(action.kind); break;
       case "skipPermissions": ardia.remember("permissionsSeen"); break;
       case "tryAgain": await engine.again(); break;

@@ -24,6 +24,8 @@ export class Connection {
   appKey = "";
   /** The Helm app wants a chat on screen (Ask Helm). */
   onShow: (thread: string) => Promise<void> = async () => {};
+  /** The same for any of Helm's pages. */
+  onPage: (url: string) => Promise<void> = async () => {};
 
   /** Every address Helm's own pages answer at from here. */
   get addresses(): string[] { return [this.base, this.api].filter(Boolean); }
@@ -94,19 +96,19 @@ export class Connection {
   private hear(data: string) {
     const frame = JSON.parse(data);
     if (frame.kind === "hello") void this.load(frame.seq);
-    else if (frame.kind === "event" && frame.event?.type === "desktop.show_chat") void this.show(frame.event);
+    else if (frame.kind === "event" && (frame.event?.type === "desktop.show_chat" || frame.event?.type === "desktop.show_page")) void this.show(frame.event);
     else if (frame.kind === "event") {
       if (this.queue) this.queue.push(frame.event);
       else if (this.model.apply(frame.event)) this.changed();
     }
   }
 
-  private async show(event: { threadId: string; requestId: string }) {
+  private async show(event: { threadId?: string; path?: string; requestId: string }) {
     try {
-      await this.onShow(event.threadId);
+      await (event.threadId ? this.onShow(event.threadId) : this.onPage(`${this.base}${event.path}`));
       // Without this answer the app opens the chat's address itself.
       await fetch(`${this.api}/api/desktop/shown`, { method: "POST", headers: this.headers(), timeoutMs: 5000, body: JSON.stringify({ requestId: event.requestId }) });
-    } catch (error) { console.warn("[helm] couldn't show the chat", String(error)); }
+    } catch (error) { console.warn("[helm] couldn't show it", String(error)); }
   }
 
   private async load(seq: number) {

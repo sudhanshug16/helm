@@ -66,7 +66,8 @@ export class AppLink {
     const requestId = crypto.randomUUID();
     const timer = setTimeout(() => this.showing.delete(requestId), SHOW_MS);
     this.showing.set(requestId, { id: frame.id, socket, timer });
-    this.opts.publish({ type: "desktop.show_chat", requestId, threadId: frame.threadId });
+    this.opts.publish(frame.type === "show_chat" ? { type: "desktop.show_chat", requestId, threadId: frame.threadId }
+      : { type: "desktop.show_page", requestId, path: frame.path });
   }
 
   close(socket: LinkSocket): void {

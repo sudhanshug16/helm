@@ -1613,6 +1613,7 @@ export const HelmStreamEvent = z.discriminatedUnion("type", [
   ThreadLinkRemovedEvent,
   /** Ask a browser plugin to put a chat on screen (Ask Helm). Sent only to clients that subscribed to `desktop`. */
   z.object({ type: z.literal("desktop.show_chat"), requestId: z.string(), threadId: ThreadId }),
+  z.object({ type: z.literal("desktop.show_page"), requestId: z.string(), path: z.string() }),
   z.object({ type: z.literal("heartbeat") }),
 ]);
 export type HelmStreamEvent = z.infer<typeof HelmStreamEvent>;

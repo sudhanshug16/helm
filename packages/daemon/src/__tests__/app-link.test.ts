@@ -122,5 +122,11 @@ test("a chat to show reaches only clients that asked for it, and the app hears i
   expect(await shown()).toEqual({ ok: false });
   await wait(() => app.got.some((frame) => frame.type === "shown" && frame.id === "s1"));
   expect(app.got).toContainEqual({ type: "browser", connected: true });
-  expect(older.some((item) => item.type === "desktop.show_chat")).toBe(false);
+  app.socket.send(JSON.stringify({ type: "show_page", id: "p1", path: "/app/?popout=section:apps&bare=1#app=a1" }));
+  await wait(() => plugin.some((item) => item.type === "desktop.show_page" && item.path.endsWith("#app=a1")));
+  expect(older.some((item) => item.type.startsWith("desktop."))).toBe(false);
+  // Nothing but Helm's own pages: anything else ends the link.
+  app.socket.send(JSON.stringify({ type: "show_page", id: "p2", path: "//evil.example/app/" }));
+  await new Promise((done) => { app.socket.onclose = done; });
+  expect(plugin.filter((item) => item.type === "desktop.show_page")).toHaveLength(1);
 });
