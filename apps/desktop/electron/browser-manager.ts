@@ -195,6 +195,8 @@ interface Tab {
   info: PodBrowserTab;
   /** Live Chromium view; `undefined` while the tab is sleeping or lazily restored (zero renderer/GPU RAM). */
   view?: WebContentsView;
+  /** Host window whose `contentView` currently has `view` attached (`undefined` whenever hidden). */
+  attachedWindow?: BrowserWindow;
   /** Last timestamp this tab was visible, activated, interacted with, or driven by an agent. */
   lastActiveAt: number;
   /** Configured home URL for Web App tabs, so Revert can return here anytime. */
@@ -350,6 +352,8 @@ export class BrowserManager {
   private readonly overlays: ChromeOverlays;
   /** A foreground Browser tab opened from a link: give its page keyboard focus once it is on screen. */
   private linkTabFocus?: { tabId: number; until: number };
+  /** Tab id currently being attached via `addChildView` (suppresses synthetic focus events during attach). */
+  private attachingTabId?: number;
   private emitTimer?: ReturnType<typeof setTimeout>;
   private metaTimer?: ReturnType<typeof setTimeout>;
   private sessionTimer?: ReturnType<typeof setTimeout>;
@@ -974,6 +978,47 @@ export class BrowserManager {
   }
 
   /**
+   * Attach a visible tab's `WebContentsView` to `host.window.contentView` (idempotent if already attached there).
+   * Only on-screen tabs are attached; hidden tabs stay detached so macOS's `AXUIElement` tree never exposes
+   * background page contents (and hidden loads can never steal focus).
+   */
+  private attachTabView(host: WindowHost, tab: Tab): boolean {
+    if (!tab.view || host.window.isDestroyed()) return false;
+    if (tab.attachedWindow === host.window) return false;
+    if (tab.attachedWindow && !tab.attachedWindow.isDestroyed()) {
+      try { tab.attachedWindow.contentView?.removeChildView(tab.view); } catch { /* not attached */ }
+    }
+    this.attachingTabId = tab.info.tabId;
+    try {
+      host.window.contentView?.addChildView(tab.view);
+    } finally {
+      this.attachingTabId = undefined;
+    }
+    tab.attachedWindow = host.window;
+    return true;
+  }
+
+  /**
+   * Detach a hidden, sleeping, moved, or closed tab's `WebContentsView` from its window's `contentView`.
+   * The underlying `WebContents` stays alive in the background (notifications, audio, extensions, CDP)
+   * while its native view and accessibility subtree are completely absent from the window.
+   */
+  private detachTabView(host: WindowHost, tab: Tab): void {
+    if (!tab.view) {
+      tab.attachedWindow = undefined;
+      return;
+    }
+    const attached = tab.attachedWindow;
+    if (attached && attached !== host.window && !attached.isDestroyed()) {
+      try { attached.contentView?.removeChildView(tab.view); } catch { /* not attached */ }
+    }
+    if (!host.window.isDestroyed()) {
+      try { host.window.contentView?.removeChildView(tab.view); } catch { /* not attached */ }
+    }
+    tab.attachedWindow = undefined;
+  }
+
+  /**
    * A pop-out window is closing (closed by the user, docked, or a Web App's last tab closed): its tabs move
    * back to the main window, hidden until the main shell shows them. Idempotent.
    */
@@ -985,9 +1030,8 @@ export class BrowserManager {
     const dock = !this.disposed && !this.win.isDestroyed();
     for (const tab of tabs) {
       if (dock) this.moveTabView(tab, host, this.mainHost);
-      else if (tab.view) try { if (!host.window.isDestroyed()) host.window.contentView.removeChildView(tab.view); } catch { /* window gone */ }
+      else this.detachTabView(host, tab);
     }
-    if (dock && tabs.length) this.overlays.raise();
     host.visibleId = undefined;
     host.visiblePanes?.clear();
     host.dispose();
@@ -998,30 +1042,37 @@ export class BrowserManager {
     this.syncTabFocus();
   }
 
-  /** Re-parent a tab's view into another host window (hidden; that host's shell shows it). */
+  /** Re-parent a tab's view into another host window (hidden & detached; that host's shell attaches & shows it). */
   private moveTabView(tab: Tab, from: WindowHost, to: WindowHost): void {
     if (!tab.view) return;
-    try { if (!from.window.isDestroyed()) from.window.contentView.removeChildView(tab.view); } catch { /* not attached */ }
-    if (to.window.isDestroyed()) return;
     tab.view.setVisible(false);
+    this.detachTabView(from, tab);
+    if (to.window.isDestroyed()) return;
     tab.view.setBounds(this.initialTabBounds(to));
-    to.window.contentView.addChildView(tab.view);
     if (!tab.view.webContents.isDestroyed()) this.extensions.moveTabToWindow(tab.view.webContents, to.window);
   }
 
-  /** A bare pop-out (no shell UI): its shown tab fills the window. */
+  /** A bare pop-out (no shell UI): its shown tab fills the window; every other tab stays detached. */
   private layoutBarePopout(host: PopoutHost, focusPage = false): void {
     if (this.disposed || host.window.isDestroyed()) return;
     const tabs = this.tabsForTarget(host.target);
     const tab = tabs.find((item) => item.info.tabId === host.visibleId) ?? tabs.find((item) => item.info.active) ?? tabs[0];
     const { width, height } = host.window.getContentBounds();
     if (tab && !tab.view) this.wakeTab(tab);
+    let anyAttached = false;
     for (const item of tabs) {
       if (!item.view) continue;
-      const visible = item === tab;
-      if (visible) item.view.setBounds({ x: 0, y: 0, width: Math.max(1, width), height: Math.max(1, height) });
-      if (item.view.getVisible() !== visible) item.view.setVisible(visible);
+      if (item === tab) {
+        if (item.meta?.frozen) this.unfreezeTab(item);
+        item.view.setBounds({ x: 0, y: 0, width: Math.max(1, width), height: Math.max(1, height) });
+        if (this.attachTabView(host, item)) anyAttached = true;
+        if (!item.view.getVisible()) item.view.setVisible(true);
+      } else {
+        if (item.view.getVisible()) item.view.setVisible(false);
+        this.detachTabView(host, item);
+      }
     }
+    if (anyAttached) host.overlays?.raise();
     host.visibleId = tab?.info.tabId;
     const panes = this.panesOf(host);
     panes.clear();
@@ -1176,7 +1227,7 @@ export class BrowserManager {
     return { tab: { ...tab.info }, tabs: this.list() };
   }
 
-  /** Create and attach a Chromium `WebContentsView` for a new or sleeping tab and start loading its URL. */
+  /** Create a detached Chromium `WebContentsView` for a new or sleeping tab and start loading its URL. */
   private materializeTab(tab: Tab, emit = true, hostOverride?: WindowHost): WebContentsView {
     if (tab.view && !tab.view.webContents.isDestroyed()) return tab.view;
     const host = hostOverride ?? this.hostForTab(tab);
@@ -1192,9 +1243,10 @@ export class BrowserManager {
     });
     view.setBackgroundColor("#ffffff");
     view.setVisible(false);
-    // Preloaded / background tabs never get stage bounds until shown; give them a desktop viewport now.
+    // Preloaded / background tabs stay detached from `contentView` until shown; give them a desktop viewport now.
     view.setBounds(this.initialTabBounds(host));
     tab.view = view;
+    tab.attachedWindow = undefined;
     tab.meta.sleeping = false;
     tab.meta.frozen = false;
     tab.lifecycleSeq = (tab.lifecycleSeq ?? 0) + 1;
@@ -1210,9 +1262,6 @@ export class BrowserManager {
       title: () => (contents.isDestroyed() ? "" : contents.getTitle()),
     });
     if (!host.window.isDestroyed()) {
-      host.window.contentView.addChildView(view);
-      // A new child view stacks on top: keep the floating chrome overlays above it.
-      host.overlays.raise();
       this.extensions.addTab(contents, host.window);
     }
     this.wire(tab);
@@ -1415,9 +1464,9 @@ export class BrowserManager {
       tab.savedState = undefined;
     }
     tab.lifecycleSeq = (tab.lifecycleSeq ?? 0) + 1;
+    this.detachTabView(host, tab);
     tab.view = undefined;
     this.tabFocus.forget(tabId);
-    try { if (!host.window.isDestroyed()) host.window.contentView.removeChildView(view); } catch { /* ignore */ }
     this.extensions.removeTab(contents);
     this.driver.removeTab(tabId);
     try { if (contents.debugger.isAttached()) contents.debugger.detach(); } catch { /* already gone */ }
@@ -1570,8 +1619,8 @@ export class BrowserManager {
     const wasActive = host.visibleId === tabId;
     const hostFocused = !this.disposed && !host.window.isDestroyed() && host.window.isFocused();
     if (tab.view) {
-      try { if (!host.window.isDestroyed()) host.window.contentView.removeChildView(tab.view); } catch { /* ignore */ }
       const contents = tab.view.webContents;
+      this.detachTabView(host, tab);
       this.extensions.removeTab(contents);
       this.driver.removeTab(tabId);
       try { if (contents.debugger.isAttached()) contents.debugger.detach(); } catch { /* already gone */ }
@@ -2085,24 +2134,47 @@ export class BrowserManager {
       visibleByTabId.set(entry.tabId, entry.rect);
     }
 
+    const win = host.window;
+    // Snapshot focus ownership BEFORE attaching/detaching native views: Electron can transiently focus a
+    // view inside `addChildView`, which must not masquerade as user intent or steal focus from the shell / active pane.
+    const preFocusedTabIds = new Set<number>();
     for (const [tabId, tab] of this.tabs) {
       if (!owned(tab) || !tab.view) continue;
-      const paneRect = visibleByTabId.get(tabId);
-      const visible = !!paneRect;
+      if (!tab.view.webContents.isDestroyed() && tab.view.webContents.isFocused()) preFocusedTabIds.add(tabId);
+    }
+    const shellFocused = () => !win.isDestroyed() && !win.webContents?.isDestroyed?.() && !!win.webContents?.isFocused?.();
+    const shellWasFocused = shellFocused();
+
+    // Pass 1: attach and show every visible pane first (zero blank flash on tab switches).
+    let anyAttached = false;
+    for (const [tabId, paneRect] of visibleByTabId) {
+      const tab = this.tabs.get(tabId);
+      if (!tab?.view) continue;
+      if (tab.meta?.frozen) this.unfreezeTab(tab);
+      tab.view.setBounds(paneRect);
+      host.lastStageBounds = paneRect;
+      tab.lastActiveAt = this.now();
+      if (this.attachTabView(host, tab)) anyAttached = true;
+      if (!tab.view.getVisible()) tab.view.setVisible(true);
+    }
+
+    // Pass 2: hide and detach every other tab owned by this host so its AXWebArea leaves the window tree.
+    let detachedFocusedTab = false;
+    for (const [tabId, tab] of this.tabs) {
+      if (!owned(tab) || !tab.view || visibleByTabId.has(tabId)) continue;
       const wasVisible = tab.view.getVisible();
-      if (paneRect) {
-        if (tab.meta?.frozen) this.unfreezeTab(tab);
-        tab.view.setBounds(paneRect);
-        host.lastStageBounds = paneRect;
-        tab.lastActiveAt = this.now();
+      if (wasVisible) tab.view.setVisible(false);
+      if (wasVisible || tab.attachedWindow === win) {
+        if (preFocusedTabIds.has(tabId)) detachedFocusedTab = true;
+        this.detachTabView(host, tab);
       }
-      if (wasVisible !== visible) {
-        tab.view.setVisible(visible);
-        if (wasVisible && !visible && !tab.meta?.frozen && !tab.meta?.sleeping) {
-          void this.captureTabState(tab, 400);
-        }
+      if (wasVisible && !tab.meta?.frozen && !tab.meta?.sleeping) {
+        void this.captureTabState(tab, 400);
       }
     }
+
+    // Newly attached tab views stack on top of contentView: keep floating chrome overlays above them.
+    if (anyAttached) host.overlays?.raise();
 
     let next: number | undefined;
     if (visibleByTabId.size === 0) {
@@ -2120,7 +2192,6 @@ export class BrowserManager {
       next = visibleByTabId.keys().next().value;
     }
 
-    const win = host.window;
     if (next !== host.visibleId) {
       const prev = host.visibleId !== undefined ? this.tabs.get(host.visibleId) : undefined;
       if (prev) {
@@ -2149,7 +2220,7 @@ export class BrowserManager {
           // Web Apps take keyboard focus when shown (no address bar to type into), and so does a
           // page the user just opened from a link (blank ⌘T tabs keep the address bar focused).
           host.focus.focusTab();
-        } else if (allowAutoFocus && (!shown?.view || shown.view.webContents.isDestroyed() || !shown.view.webContents.isFocused())) {
+        } else if (allowAutoFocus && (!shown?.view || shown.view.webContents.isDestroyed() || !preFocusedTabIds.has(next))) {
           // Browser tabs keep the shell's focus (address bar on a fresh tab) until the page is clicked.
           handToShell();
         }
@@ -2158,6 +2229,19 @@ export class BrowserManager {
         // hides the focused WebContentsView; hand keyboard focus explicitly back to the shell so
         // ⌘1–9, ⌘P, C, / etc. keep working immediately without requiring a click.
         handToShell();
+      }
+    } else if ((anyAttached || detachedFocusedTab) && !this.disposed && !win.isDestroyed() && win.isFocused()) {
+      // Mounting or unmounting an inactive split pane must not steal focus from the active pane or shell.
+      const activeTab = next !== undefined ? this.tabs.get(next) : undefined;
+      if (next !== undefined && preFocusedTabIds.has(next)) {
+        if (!activeTab?.view || activeTab.view.webContents.isDestroyed() || !activeTab.view.webContents.isFocused()) {
+          host.focus.focusTab();
+        }
+      } else if (shellWasFocused && !shellFocused()) {
+        this.focusShell(host);
+      } else if (detachedFocusedTab && !shellFocused()) {
+        if (activeTab?.info.appId) host.focus.focusTab();
+        else this.focusShell(host);
       }
     }
     // A tab hidden here (another app / tab / shell view on screen) must stop observing focus.
@@ -2535,7 +2619,7 @@ export class BrowserManager {
       if (host.window.isDestroyed()) continue;
       // Detach the tabs first: they close below like every other tab.
       for (const tab of this.tabsForTarget(host.target)) {
-        if (tab.view) try { host.window.contentView.removeChildView(tab.view); } catch { /* not attached */ }
+        this.detachTabView(host, tab);
       }
       try { host.window.destroy(); } catch { /* ignore */ }
     }
@@ -3006,6 +3090,8 @@ export class BrowserManager {
    */
   private onTabFocus(tab: Tab): void {
     if (this.disposed) return;
+    // Ignore synchronous focus notifications fired by Electron while attaching a view via `addChildView`.
+    if (this.attachingTabId === tab.info.tabId) return;
     const host = this.hostForTab(tab);
     if (this.isTabVisibleInHost(host, tab.info.tabId)) {
       tab.lastActiveAt = this.now();

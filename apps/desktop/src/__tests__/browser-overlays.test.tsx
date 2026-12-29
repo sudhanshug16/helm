@@ -477,12 +477,16 @@ describe("ChromeOverlays (overlay WebContentsView controller)", () => {
     expect(h.log).toContain("close:find");
   });
 
-  test("BrowserManager raises overlays whenever it stacks a tab view, and locks down the overlay view", () => {
+  test("BrowserManager keeps background tabs detached, raises overlays whenever it attaches a visible tab view, and locks down the overlay view", () => {
     const manager = readFileSync(join(import.meta.dir, "../../electron/browser-manager.ts"), "utf8");
-    const open = manager.slice(manager.indexOf("  openTab(input"), manager.indexOf("  closeTab("));
-    // A tab opens in the window hosting its group (main or pop-out), below that window's overlays.
-    expect(open.indexOf("host.window.contentView.addChildView(view);")).toBeGreaterThan(-1);
-    expect(open.indexOf("host.window.contentView.addChildView(view);")).toBeLessThan(open.indexOf("host.overlays.raise();"));
+    const materialize = manager.slice(manager.indexOf("  private materializeTab("), manager.indexOf("  private wakeTab("));
+    expect(materialize).not.toContain("addChildView");
+    const setBounds = manager.slice(manager.indexOf("  setBounds(bounds:"), manager.indexOf("  focusTab("));
+    expect(setBounds.indexOf("this.attachTabView(host, tab)")).toBeGreaterThan(-1);
+    expect(setBounds.indexOf("this.attachTabView(host, tab)")).toBeLessThan(setBounds.indexOf("host.overlays?.raise();"));
+    const bare = manager.slice(manager.indexOf("  private layoutBarePopout("), manager.indexOf("  private reloadApp("));
+    expect(bare.indexOf("this.attachTabView(host, item)")).toBeGreaterThan(-1);
+    expect(bare.indexOf("this.attachTabView(host, item)")).toBeLessThan(bare.indexOf("host.overlays?.raise();"));
     const create = manager.slice(manager.indexOf("  private createOverlays("), manager.indexOf("  private returnFocusFromOverlay("));
     expect(create).toContain("sandbox: true");
     expect(create).toContain('contents.on("will-navigate", (event) => event.preventDefault());');

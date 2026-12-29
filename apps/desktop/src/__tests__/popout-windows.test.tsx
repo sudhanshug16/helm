@@ -230,7 +230,8 @@ describe("BrowserManager pop-out windows", () => {
     expect(h.self.popOutTarget("app:app_slack")).toEqual({ poppedOut: ["app:app_slack"] });
     expect(h.created.map((item) => [item.key, item.title])).toEqual([["app:app_slack", "Slack"]]);
     const pop = h.created[0]!.win;
-    expect(pop.children).toEqual([h.tab(1).view, h.tab(2).view]);
+    // Hidden tabs stay detached from contentView until that window's shell shows one via `setBounds`.
+    expect(pop.children).toEqual([]);
     expect(h.main.children).toEqual([h.tab(3).view, h.tab(4).view]);
     // Hidden until the pop-out's own shell lays one out through `setBounds`.
     expect(h.tab(1).view.getVisible()).toBe(false);
@@ -282,7 +283,7 @@ describe("BrowserManager pop-out windows", () => {
     h.self.popOutTarget("app:app_slack");
     h.self.popOutTarget("section:browser");
     const [slack, browser] = h.created.map((item) => item.win);
-    expect(browser!.children).toEqual([h.tab(5).view, h.tab(6).view]);
+    expect(browser!.children).toEqual([]);
     h.main.sent.length = 0;
 
     h.self.emitAppRoute("app_slack", 1);
@@ -308,14 +309,19 @@ describe("BrowserManager pop-out windows", () => {
     h.self.popOutTarget("app:app_slack");
     const pop = h.created[0]!.win;
     h.self.setBounds({ tabId: 1, x: 0, y: 40, width: 1200, height: 780, visible: true }, pop.webContents);
+    expect(pop.children).toEqual([h.tab(1).view]);
     h.main.sent.length = 0;
     pop.close();
     expect(h.self.listPopouts()).toEqual([]);
     expect(pop.children).toEqual([]);
-    expect(h.main.children).toEqual([h.tab(1).view, h.tab(2).view]);
+    // Returned tabs stay hidden & detached until the main shell shows one via `setBounds`.
+    expect(h.main.children).toEqual([]);
     expect(h.tab(1).view.getVisible()).toBe(false);
-    expect(h.calls).toContain("main:raise");
     expect(h.calls).toContain("pop:overlays-dispose");
+    // Showing a returned tab in the main window attaches ONLY that tab and raises main overlays above it.
+    h.self.setBounds({ tabId: 1, x: 228, y: 40, width: 900, height: 700, visible: true });
+    expect(h.main.children).toEqual([h.tab(1).view]);
+    expect(h.calls).toContain("main:raise");
     expect(h.main.sent).toContainEqual({ channel: "helm-popouts-changed", payload: [] });
     expect(h.main.sent).toContainEqual({ channel: "helm-browser-app-popout", payload: [] });
     expect(h.extensionMoves.at(-1)).toEqual([h.tab(2).view.webContents, h.main]);
@@ -348,6 +354,8 @@ describe("BrowserManager pop-out windows", () => {
     h.self.popOutTarget("app:app_slack");
     h.self.popOutTarget("section:browser");
     const [slack, browser] = h.created.map((item) => item.win);
+    h.self.setBounds({ tabId: 1, x: 0, y: 40, width: 1200, height: 780, visible: true }, slack!.webContents);
+    expect(slack!.children).toEqual([h.tab(1).view]);
     h.self.closeTab(2);
     expect(slack!.state.closeCalls).toBe(0);
     expect(slack!.children).toEqual([h.tab(1).view]);

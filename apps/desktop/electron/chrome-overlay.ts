@@ -100,6 +100,8 @@ export class ChromeOverlays {
       entry.visible = false;
       const focused = !entry.view.webContents.isDestroyed() && entry.view.webContents.isFocused();
       entry.view.setVisible(false);
+      // Detach immediately so hidden overlay views never linger in the window's accessibility tree.
+      try { this.ports.detach(entry.view); } catch { /* window closing */ }
       // A later show with the same token (e.g. re-opening Find) must focus again.
       entry.focusToken = undefined;
       if (focused) this.ports.onFocusedHide?.(slot, entry.view);
