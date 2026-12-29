@@ -27,6 +27,7 @@ import {
 import {
   findModifierHotkeyBinary, ModifierHotkeyMonitor, modifierKeyCodeFor, type ModifierHotkeyAction,
 } from "./modifier-hotkey";
+import { dataDir } from "./pods";
 
 const MAX_COMPLETED_SPOOLS = 30;
 
@@ -237,7 +238,7 @@ export class DictationManager {
   private shortcutGeneration = 0;
 
   constructor(private readonly win: BrowserWindow, private readonly opts: DictationManagerOptions = {}) {
-    this.spoolDir = opts.spoolDir ?? join(homedir(), ".helm", "dictation", "recordings");
+    this.spoolDir = opts.spoolDir ?? join(dataDir() ?? join(homedir(), ".helm"), "dictation", "recordings");
     this.positionPath = join(this.spoolDir, ".hud-position");
     try { this.hudPosition = JSON.parse(readFileSync(this.positionPath, "utf8")); } catch { /* First use. */ }
     this.platform = opts.platform ?? process.platform;

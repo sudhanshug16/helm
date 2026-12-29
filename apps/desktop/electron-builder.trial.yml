@@ -1,0 +1,14 @@
+# The trial app "Helm for Ardia" (electron/trial.ts), to run beside the installed Helm. Unsigned: sign it afterwards.
+extends: electron-builder.yml
+appId: dev.helm.desktop.ardia
+productName: Helm for Ardia
+extraMetadata:
+  name: helm-for-ardia
+  main: dist-electron/trial.cjs
+directories:
+  output: release-trial
+mac:
+  icon: assets/trial/icon.icns
+  identity: null
+  hardenedRuntime: false
+  target: dir

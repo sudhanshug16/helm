@@ -1,3 +1,4 @@
+import { DEFAULT_DAEMON } from "../lib/helm-client";
 import { useCallback, useEffect, useState, type CSSProperties } from "react";
 import {
   Activity, ArrowUpRight, BookOpen, Bot, Brain, Check, Chrome, Cloud, Copy, Cpu, Download, Globe, KeyRound, Keyboard, Laptop, Lock, Mic, MoonStar, Play, Plug, Plus, RefreshCw, Repeat, RotateCcw, Server, Settings2, SlidersHorizontal, Square, Terminal, X,
@@ -303,7 +304,7 @@ export function LocalEngineCard({ pod, starting, stopping, autoStart, onStart, o
     <div className="flex flex-col gap-4 p-4">
       <div className="flex items-start gap-3">
         <div className="min-w-0 flex-1">
-          <p className="text-sm text-fg-2">Helm runs <span className="font-mono">helmd</span> right here at <span className="font-mono text-fg-3">{urlHost(pod?.url ?? "http://127.0.0.1:4242")}</span> for instant, local-first work. Paired remote pods stay optional and sync in the background.</p>
+          <p className="text-sm text-fg-2">Helm runs <span className="font-mono">helmd</span> right here at <span className="font-mono text-fg-3">{urlHost(pod?.url ?? DEFAULT_DAEMON)}</span> for instant, local-first work. Paired remote pods stay optional and sync in the background.</p>
           {pod?.running && !pod.managed && <p className="mt-1 text-xs text-fg-3">Another helmd is already serving this computer, so Helm uses it and leaves it running.</p>}
           {pod && !pod.bundled && <p className="mt-1 text-xs text-fg-3">No bundled helmd was found. Install Helm Desktop from a release, or run <span className="font-mono">helmd</span> yourself.</p>}
           {unresponsive && <p className="mt-1 text-xs text-fg-3">Something is holding port 4242 but not answering{blocker ? ` (${blocker})` : ""}. Force restart stops a hung helmd and starts a fresh one; it never stops other apps.</p>}

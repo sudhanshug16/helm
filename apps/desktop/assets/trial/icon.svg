@@ -1,0 +1,23 @@
+<svg xmlns:xlink="http://www.w3.org/1999/xlink" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+<title>Helm — Flare</title>
+<defs>
+<linearGradient id="rim" x2="0.25" y2="1"><stop stop-color="#b5dcff"/><stop offset=".3" stop-color="#3b8df0"/><stop offset="1" stop-color="#1d49b8"/></linearGradient>
+<radialGradient id="base" cx=".32" cy="-.15" r="1.15"><stop stop-color="#5fb4ff"/><stop offset=".5" stop-color="#2670e6"/><stop offset="1" stop-color="#1636a0"/></radialGradient>
+<linearGradient id="silver" x1="0" y1="0" x2=".32" y2="1"><stop stop-color="white"/><stop offset=".24" stop-color="#ebf5ff"/><stop offset=".58" stop-color="#a2b4d5"/><stop offset=".74" stop-color="#f9fdff"/><stop offset="1" stop-color="#bacde9"/></linearGradient>
+<linearGradient id="edge" x2=".1" y2="1"><stop stop-color="#cfe2ff"/><stop offset=".48" stop-color="#6f93d2"/><stop offset=".68" stop-color="#a3bdea"/><stop offset="1" stop-color="#4f73b8"/></linearGradient>
+<linearGradient id="fire" x1="0" y1=".66" x2="1" y2=".32"><stop stop-color="#e81c53"/><stop offset=".36" stop-color="#ff3930"/><stop offset=".7" stop-color="#ff8115"/><stop offset=".92" stop-color="#ffcf45"/><stop offset="1" stop-color="#fff7bf"/></linearGradient>
+<filter id="blur" x="-60%" y="-100%" width="220%" height="300%"><feGaussianBlur stdDeviation="38"/></filter>
+<path id="tile" d="M512 42C716 42 818 42 900 124S982 308 982 512 982 818 900 900 716 982 512 982 206 982 124 900 42 716 42 512 42 206 124 124 308 42 512 42Z"/>
+<path id="swoop" d="M145 666Q356 450 716 412Q777 393 808 287Q797 402 905 421Q788 435 756 551Q766 464 719 466Q439 521 145 666Z"/>
+</defs>
+<use xlink:href="#tile" fill="url(#rim)"/>
+<use xlink:href="#tile" transform="translate(6 7) scale(.988)" fill="url(#base)"/>
+<g transform="translate(0 -6)">
+<path d="M310 315L465 231 420 471 271 558Z M589 291L745 216 703 448 552 480Z M262 637L414 563 378 758 224 835 262 637Z M546 530L695 486 647 754 490 830Z" fill="url(#edge)"/>
+<path d="M310 315L465 231 384 460 271 558Z M589 291L745 216 661 421 552 480Z M262 637L414 563 342 746 224 835Z M546 530L695 486 609 739 490 830Z" fill="url(#silver)"/>
+<path d="M310 315L465 231 320 325 271 558Z M589 291L745 216 600 300 552 480Z M224 835L342 746 378 758Z M490 830L609 739 647 754Z" fill="#fff" opacity=".8"/>
+<use xlink:href="#swoop" fill="#ff4a0f" opacity=".5" filter="url(#blur)"/>
+<use xlink:href="#swoop" fill="url(#fire)"/>
+<path d="M145 666Q356 450 716 412Q777 393 808 287Q787 397 720 427Q393 462 145 666Z" fill="#fff4a1" opacity=".7"/>
+<path d="M145 666Q475 479 719 466Q733 466 742 484Q467 532 145 666Z" fill="#ff481b"/>
+</g></svg>

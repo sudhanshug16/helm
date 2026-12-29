@@ -50,6 +50,7 @@ import { detectFrontmostWindow, type FrontmostWindowInfo } from "./dictation";
 import { preventPanelActivation } from "./mac-panel";
 import { buildDomHitScript, buildDomScreenContextScript, POINT_OVERLAY_HTML, POINT_POPOVER_HTML } from "./screen-point-html";
 import { normalizeBounds, ScreenPointHelper, ScreenPointHelperError, findScreenPointBinary, type ScreenPointElementHit } from "./screen-point-helper";
+import { dataDir } from "./pods";
 
 /** Isolated JS world for DOM hit-tests inside web pages (page scripts cannot see or spoof it). */
 const POINT_WORLD_ID = 1999;
@@ -326,7 +327,7 @@ export class ScreenPointManager {
       findBinary: () => findScreenPointBinary(opts.appRoot),
       onLog: (message, fields) => diag.warn("app", `point & ask: ${message}`, fields),
     });
-    this.screenshotDir = opts.screenshotDir ?? join(homedir(), ".helm", "point", "screenshots");
+    this.screenshotDir = opts.screenshotDir ?? join(dataDir() ?? join(homedir(), ".helm"), "point", "screenshots");
   }
 
   private get isMac(): boolean {
