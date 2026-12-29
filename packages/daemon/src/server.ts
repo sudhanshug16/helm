@@ -120,6 +120,7 @@ import { ClipsService, ClipUploadError, registerClipsTools } from "./clips/servi
 import { inspectChat, registerDebugTools } from "./debug/chat-debug";
 import { gzipJson, isCompressible, isLocalCaller } from "./util/rpc-gzip";
 import { sseFrame } from "./util/sse";
+import { webFile } from "./util/web-files";
 import { UpdateInstaller, type InstallerHooks } from "./updates/installer";
 import { ReleaseClient } from "./updates/release-client";
 import { UpdateManager } from "./updates/update-manager";
@@ -1894,6 +1895,11 @@ export class HelmDaemon {
         "x-content-type-options": "nosniff",
       });
     });
+
+    /* ---------------------------- Helm's interface --------------------------- */
+    // Static files only: the page signs in like any other client.
+    app.get("/app", (c) => cfg.webDir ? c.redirect("/app/") : c.text("Not found", 404));
+    app.get("/app/*", (c) => webFile(cfg.webDir, new URL(c.req.url).pathname.slice("/app/".length)));
 
     /* --------------------------------- RPC -------------------------------- */
     app.post("/api/rpc", async (c) => {

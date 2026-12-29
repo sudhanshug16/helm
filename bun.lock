@@ -24,6 +24,7 @@
       "version": "0.1.0",
       "dependencies": {
         "@helm/protocol": "workspace:*",
+        "@hugeicons/core-free-icons": "4.5.0",
         "@sentry/browser": "11.16.0",
         "@sentry/electron": "8.5.0",
         "electron-chrome-extensions": "^4.10.0",
@@ -467,6 +468,8 @@
     "@helm/mobile": ["@helm/mobile@workspace:apps/mobile"],
 
     "@helm/protocol": ["@helm/protocol@workspace:packages/protocol"],
+
+    "@hugeicons/core-free-icons": ["@hugeicons/core-free-icons@4.5.0", "", {}, "sha512-rtYzoqplxsB+pY9FRMkSb3CC8wCQkI8yNcBv4b1323SyYbQHpghK4hn4Mg7RxvA8hPtDka0aPXnyz/iZRzCn9w=="],
 
     "@isaacs/fs-minipass": ["@isaacs/fs-minipass@4.0.1", "", { "dependencies": { "minipass": "^7.0.4" } }, "sha512-wgm9Ehl2jpeqP3zw/7mo3kRHFp5MEDhqAdwy1fTGkHAwnkGOVsgpvQhL8B5n1qlb01jV3n/bI0ZfZp5lWA1k4w=="],
 

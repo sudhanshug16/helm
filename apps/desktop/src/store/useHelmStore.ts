@@ -1,3 +1,4 @@
+import { isBrowserTab } from "../lib/browser-tab-flag";
 import {
   DEFAULT_MAIN_AGENT_ID, isQuietTime, isNewerVersion, nowIso, ProjectId, projectThreadId, QuietTimeConfig, type AgentId, type Attachment, type AgentRole, type AgentRun, AgentRunStatus, type Breadcrumb,
   type ClientUpdateRegistration, type ConnectorConfig, type EventRoutingRule, type HelmStreamEvent, type InboundEvent, type LiveMessage,
@@ -3463,6 +3464,12 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       const begin = epoch;
       const config = await loadPodConfig();
       if (epoch !== begin) return;
+      if (isBrowserTab()) {
+        // This page came from a pod: that pod is the one to talk to, never another it finds nearby.
+        set({ podConfig: config, podMode: config.mode });
+        get().connect(window.location.origin);
+        return;
+      }
       set({ podConfig: config, podMode: config.mode });
       // Local engine first, so a fresh install (or auto mode next to a remote pod) finds 127.0.0.1:4242 on the first probe.
       // A pod pinned to a remote URL stays pinned: nothing local starts.

@@ -6,6 +6,7 @@ import { CopyDebugLinkButton } from "../components/CopyDebugLinkButton";
 import { AgentForm } from "../components/AgentForm";
 import { ChatPane } from "../components/ChatPane";
 import { ChatTabBar } from "../components/ChatTabBar";
+import { isBrowserTab } from "../lib/browser-tab-flag";
 import { countLiveSessionItems, LiveSessionRail } from "../components/LiveSessionRail";
 import { mattersForProject, ProjectContextPanel, useProjectMatters } from "../components/ProjectContextPanel";
 import { ReadOnlyComposerBar } from "../components/ReadOnlyComposerBar";
@@ -926,7 +927,7 @@ export function AgentsView({ initialAllChatsOpen = false }: { initialAllChatsOpe
         Connect a model to start chatting.
       </EmptyState>
     </> : <div className="flex min-h-0 flex-1 flex-col">
-      {popoutTarget && (
+      {popoutTarget && !isBrowserTab() && (
         <ChatTabBar
           tabs={openTabs}
           activeThreadId={current?.id}

@@ -4,6 +4,8 @@ import { PanelLeftClose } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import type { ThreadId } from "@helm/protocol";
 import { currentTab, isCopyUrlShortcut } from "../lib/browser";
+import { useBrowserTab } from "../lib/browser-tab";
+import { isBrowserTab } from "../lib/browser-tab-flag";
 import { routeDeepLink } from "../lib/deep-links";
 import { desktopPlatform, getDesktopBridge, type HelmDesktopBridge } from "../lib/desktop-bridge";
 import { useAutocorrectPreference } from "../lib/input-prefs";
@@ -208,6 +210,8 @@ export function PopoutShell({ target }: { target: PopoutTarget }) {
   })));
   const [boardFocus, setBoardFocus] = useState(0);
   const browserish = isBrowserPopoutTarget(target);
+  const bare = isBrowserTab();
+  useBrowserTab(target);
   useThemeEffect();
   useDeveloperModeEffect();
   useAutocorrectPreference();
@@ -215,7 +219,8 @@ export function PopoutShell({ target }: { target: PopoutTarget }) {
   useEffect(() => {
     const keydown = (event: KeyboardEvent) => {
       const state = useHelmStore.getState();
-      if (handlePopoutShortcut(event, state, target)) {
+      // In a browser tab, tab keys belong to the browser.
+      if (!isBrowserTab() && handlePopoutShortcut(event, state, target)) {
         event.preventDefault();
         return;
       }
@@ -309,13 +314,13 @@ export function PopoutShell({ target }: { target: PopoutTarget }) {
             : section === "memory" ? <MemoryView />
               : <SettingsView />;
   return <div className="flex h-full min-h-0 flex-col bg-canvas" style={{ ["--wc-pad" as string]: wcPad }} data-popout-shell={target.key}>
-    <PopoutTitleBar target={target} />
+    {!bare && <PopoutTitleBar target={target} />}
     {mode === "live"
       ? <main className="relative flex min-h-0 min-w-0 flex-1 flex-col" style={{ ["--wc-pad" as string]: "0px" }} key={session}>
         <Suspense fallback={fallback}>{view}</Suspense>
       </main>
       : <Connecting target={target} />}
-    <WindowControls height={40} />
+    {!bare && <WindowControls height={40} />}
     <ProjectModal />
     <WebAppModal />
     {toast}

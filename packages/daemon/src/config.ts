@@ -63,6 +63,8 @@ export interface DaemonConfig {
   enablePlaywright: boolean;
   playwrightHeadless: boolean;
   logLevel: LogLevel;
+  /** Built Helm interface served at `/app/` (`HELM_WEB_DIR`); off when unset. */
+  webDir?: string;
   /** Slack connector (secrets are `env:` / `secret:` references or raw env values read at startup). */
   slack: {
     signingSecret?: string;
@@ -173,6 +175,7 @@ export function resolveConfig(input: DaemonConfigInput = {}, env: Record<string,
     enablePlaywright: input.enablePlaywright ?? bool(env.HELM_PLAYWRIGHT, true),
     playwrightHeadless: input.playwrightHeadless ?? bool(env.HELM_PLAYWRIGHT_HEADLESS, true),
     logLevel: input.logLevel ?? ((env.HELM_LOG_LEVEL as LogLevel | undefined) ?? "info"),
+    webDir: input.webDir ?? (env.HELM_WEB_DIR?.trim() || undefined),
     slack: {
       signingSecret: input.slack?.signingSecret ?? env.SLACK_SIGNING_SECRET,
       botToken: input.slack?.botToken ?? env.SLACK_BOT_TOKEN,
