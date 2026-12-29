@@ -3,7 +3,7 @@ import { Connection } from "./connection";
 /** Shared by main.ts and every view: they run in one VM but may load this module more than once. */
 type Store = {
   link: Connection; views: Set<() => void>; changed(): void; redrawBookmarks?: () => void;
-  newChat(): Promise<void>; settings(): Promise<void>; named: Record<string, string>; asks: boolean;
+  newChat(): Promise<void>; settings(): Promise<void>; named: Record<string, string>; asks: string;
 };
 const place = globalThis as unknown as { __helm?: Store };
 export const helm: Store = place.__helm ??= {
@@ -12,8 +12,8 @@ export const helm: Store = place.__helm ??= {
   changed() { for (const redraw of this.views) redraw(); },
   newChat: async () => {},
   settings: async () => {},
-  /** "h" and a space in the address bar asks Helm. */
-  asks: false,
+  /** This and a space in the address bar asks Helm. */
+  asks: "",
   /** The title each chat's tab was last seen with. */
   named: {},
 };

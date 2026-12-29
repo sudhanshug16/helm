@@ -1,7 +1,6 @@
 import type { ViewContext } from "ardia/ui";
 import { NativeSlot } from "ardia/widgets";
 import { helm } from "./store";
-import { KEYWORD } from "./ask";
 
 /** Ardia's New Tab page, with one quiet line that says how to ask Helm from its search field. */
 export default function NewTabPage(_props: {}, cx: ViewContext<{}>) {
@@ -13,7 +12,7 @@ export default function NewTabPage(_props: {}, cx: ViewContext<{}>) {
       {helm.asks ? (
         <div class="absolute left-0 right-0 bottom-6 flex flex-row items-center justify-center gap-1.5 text-xs text-muted">
           <div>Type</div>
-          <div class="px-1.5 rounded bg-foreground/5 text-foreground/80">{KEYWORD}</div>
+          <div class="px-1.5 rounded bg-foreground/5 text-foreground/80">{helm.asks}</div>
           <div>and a space to ask Helm</div>
         </div>
       ) : null}

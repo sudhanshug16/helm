@@ -5,7 +5,7 @@ import { errorText, useHelmStore } from "../store/useHelmStore";
 import { isBrowserTab, parseChatHash } from "./browser-tab-flag";
 import { chatIconSvg, preferredChatIcon } from "./chat-icons";
 import { chatLabel } from "./chat-list";
-import { getDraft, sendIdFor, setDraft } from "./drafts";
+import { clearSendId, getDraft, sendIdFor, setDraft } from "./drafts";
 import { popoutLabel, type PopoutTarget } from "./popout";
 
 /**
@@ -44,9 +44,13 @@ async function askHelm(text: string, key: string | undefined) {
   const { call, startNewChat, session } = useHelmStore.getState();
   startNewChat();
   if (!key || key !== await askKey()) { prefill(text); return; }
+  // Kept like the New Chat field keeps its own: sending the same words again after a lost reply finds the same chat.
+  const free = !getDraft(DRAFT);
+  const id = sendIdFor(free ? DRAFT : undefined, "message", [text, [], false]);
   try {
     const { startDraftChat } = await import("../views/AgentsView");
-    const thread = await startDraftChat(call, text, text, [], sendIdFor(undefined, "message", [text]));
+    const thread = await startDraftChat(call, text, text, [], id);
+    clearSendId(DRAFT, id);
     const now = useHelmStore.getState();
     if (now.session === session && now.chatDraft) now.openThread(thread.id, undefined, { forceStandalone: true });
   } catch (error) {

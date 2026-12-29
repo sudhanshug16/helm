@@ -1312,8 +1312,6 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
   /** `threads.message` requests on their way, so a row open in two places loads once. */
   const loadingTools = new Map<string, Promise<void>>();
   let refreshLive: (() => Promise<void>) | undefined;
-  /** The chat whose messages the connection just loaded, so opening it doesn't load them again. */
-  let loadedWithLists: ThreadId | undefined;
   const withLiveClient = async <T>(request: (source: HelmClient) => Promise<T>): Promise<T> => {
     const source = client;
     if (!source || get().mode !== "live") throw new Error("Connect to a Helm pod first.");
@@ -3730,13 +3728,13 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
             },
           });
           const applyUpdateStatus = requestUpdateStatus();
-          // A chat tab shows one chat: its messages load beside the lists instead of after them.
+          // A chat tab shows one chat: its messages show with the lists instead of after them.
+          // Opening it loads them once more, for what arrived before the event stream was up.
           const chat = tabThread() as ThreadId | undefined;
           const chatPage = chat && live.call("threads.messages", { threadId: chat, ...messagePage(origin) }, signal).catch(() => undefined);
           const { data, missing } = await snapshot(live, signal, get().nativeBrowser, { syncWebApps: isMainWindow(), lightweight: isLightweightPopout() });
           const page = await chatPage;
           if (epoch !== current) return;
-          loadedWithLists = page && chat;
           refreshLive = async () => {
             await refreshing;
             if (epoch === current) await refreshOnce();
@@ -3791,9 +3789,6 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       return;
     },
     loadMessages: async (threadId) => {
-      const loaded = loadedWithLists === threadId;
-      loadedWithLists = undefined;
-      if (loaded) { await loadChatRuns(threadId); return; }
       const session = get().session;
       const { items, nextCursor } = await get().call("threads.messages", { threadId, ...messagePage(get().origin) });
       if (session !== get().session) return;

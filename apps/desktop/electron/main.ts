@@ -20,7 +20,7 @@ import { NAV_COMMAND_SOURCES, navAppCommand, navSwipe, type NavCommandSource } f
 import { scrubUserAgent } from "./browser-core";
 import { EVENTS, IPC } from "./channels";
 import { AppLinkClient, type AppCallHandlers } from "./app-link";
-import { ArdiaSetup, findArdiaApp, openArdiaCommand, runOpenCommand } from "./ardia-setup";
+import { ArdiaSetup, findArdiaApp, hasArdia, openArdiaCommand, runOpenCommand } from "./ardia-setup";
 import { ArdiaTray } from "./ardia-tray";
 import { ClipsManager } from "./clips";
 import { DeepLinkQueue, deepLinkFromArgv, normalizeDeepLink, registerHelmProtocol } from "./deep-links";
@@ -1305,7 +1305,7 @@ if (!app.requestSingleInstanceLock()) {
     if (ardiaMode()) hideMainWindow();
     applyArdiaMode();
     // Ardia was deleted while Helm was closed: without the window only the menu bar item would show.
-    if (ardiaMode() && !findArdiaApp(homedir())) showMainWindow();
+    void hasArdia(homedir()).then((found) => { if (!found && ardiaMode()) showMainWindow(); });
     startAppLink();
     rewriteShellOrigin();
     permissionsManager = new PermissionsManager(app.getPath("userData"), () => mainWindow, {

@@ -8,7 +8,7 @@ import { handOver, startAgents, stopAgents } from "./agents";
 import { chatIcon } from "./icons";
 import { boardUrl, chatOf, chatUrl, newChatUrl, settingsUrl, type Closed } from "./model";
 import { restoreLook, showBookmarks, useLook } from "./look";
-import { offerAsk } from "./ask";
+import { offerAsk, refreshAsk } from "./ask";
 import { themePages } from "./page-theme";
 import { helm } from "./store";
 
@@ -160,6 +160,7 @@ async function start() {
   // Helm's sidebar always stays.
   await bindAction("toggleSidebar", "helm.keepSidebar", "replace").catch((error: unknown) => console.warn("[helm]", String(error)));
   changed.on((event) => {
+    if (event.settingsChanged) void refreshAsk().catch(() => {});
     if (event.changedWindows.length) void keepSidebar(event.changedWindows).catch(() => {});
     if (event.settingsChanged || event.changedTabs.length || event.removedTabs.length || event.changedWindows.length) helm.redrawBookmarks?.();
   });

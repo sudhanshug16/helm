@@ -57,6 +57,14 @@ export function findArdiaApp(home: string, env: NodeJS.ProcessEnv = process.env,
   return places.find((path) => existsSync(path));
 }
 
+/** Whether Ardia is on this computer at all. On a Mac it may also sit outside the usual folders, where macOS still opens it. */
+export async function hasArdia(home: string): Promise<boolean> {
+  if (findArdiaApp(home)) return true;
+  if (process.platform !== "darwin" || process.env.HELM_ARDIA_APP) return false;
+  return new Promise((resolve) => execFile("/usr/bin/mdfind", [`kMDItemCFBundleIdentifier == '${ARDIA_BUNDLE_ID}'`], { timeout: 5000 },
+    (error, stdout) => resolve(!error && !!stdout.trim())));
+}
+
 /** Every file below `root` with its content hash; undefined when there is no folder. Links are never followed. */
 export function fingerprint(root: string): Record<string, string> | undefined {
   try { if (!lstatSync(root).isDirectory()) return undefined; } catch { return undefined; }
