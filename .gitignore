@@ -32,6 +32,7 @@ logs/
 apps/desktop/dist-electron/
 apps/desktop/release/
 apps/desktop/resources/bin/
+apps/desktop/resources/web/
 apps/desktop/.native-cache/
 .expo/
 .expo-shared/
@@ -50,3 +51,4 @@ apps/mobile/ios/
 !.vscode/extensions.json
 *.swp
 coverage/
+apps/desktop/release-trial/
