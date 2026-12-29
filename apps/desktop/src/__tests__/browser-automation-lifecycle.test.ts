@@ -420,7 +420,7 @@ describe("PodBridge open_tab / close_tab", () => {
     hub.shutdown();
   });
 
-  test("the hub only asks Helm Desktop sessions to open tabs", async () => {
+  test("the hub never asks a plain Chrome extension to open tabs", async () => {
     const hub = new ExtensionHub({ podId: newId("pod"), tokens: () => ["owner-token"], logger: createLogger("silent"), keepaliveMs: 60_000 });
     await expect(hub.openTab({ url: "https://example.com" })).rejects.toMatchObject({ code: "no_session" });
     const sent: string[] = [];
@@ -431,7 +431,7 @@ describe("PodBridge open_tab / close_tab", () => {
     expect(hub.connected).toBe(true);
     expect(hub.desktopConnected).toBe(false);
     await expect(hub.openTab({ url: "https://example.com" })).rejects.toMatchObject({ code: "no_session" });
-    await expect(hub.closeTab(3)).rejects.toThrow("Only tabs agents opened in Helm Desktop");
+    await expect(hub.closeTab(3)).rejects.toThrow("Only tabs agents opened in Ardia or Helm Desktop");
     expect(sent.map((data) => JSON.parse(data).type)).toEqual(["auth_ok"]);
     hub.shutdown();
   });
