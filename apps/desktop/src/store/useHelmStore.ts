@@ -1171,6 +1171,8 @@ export function applyEvent(state: HelmStore, event: HelmStreamEvent): Partial<He
       return { t3Watches: upsert(state.t3Watches, event.watch) };
     }
     case "system.update.client_command":
+    // For Helm's browser plugin.
+    case "desktop.show_chat":
     case "heartbeat":
       return {};
   }

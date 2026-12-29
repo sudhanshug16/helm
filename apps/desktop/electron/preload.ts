@@ -188,6 +188,16 @@ const bridge: HelmDesktopBridge = {
     get: () => invoke(IPC.telemetryGet),
     set: (enabled) => invoke(IPC.telemetrySet, enabled),
   },
+  ardia: {
+    status: () => invoke(IPC.ardiaStatus),
+    add: () => invoke(IPC.ardiaAdd),
+    remove: () => invoke(IPC.ardiaRemove),
+    setMode: (on) => invoke(IPC.ardiaSetMode, on),
+    open: () => invoke(IPC.ardiaOpen),
+    onChanged: (listener) => subscribe(EVENTS.ardiaChanged, listener),
+    onCall: (listener) => subscribe(EVENTS.ardiaCall, listener),
+    answer: (input) => ipcRenderer.send(IPC.ardiaAnswer, input),
+  },
   pointAsk: {
     configure: (input) => invoke(IPC.pointAskConfigure, input),
     start: () => invoke(IPC.pointAskStart),

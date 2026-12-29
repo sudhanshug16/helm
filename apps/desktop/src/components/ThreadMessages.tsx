@@ -30,7 +30,7 @@ import {
 import { parseTalkToAgentContext, type ParsedTalkContext } from "../lib/talk-context";
 import { t3WatchesForThread, t3WatchPhase, t3WatchShortLabel, type T3WatchPhase } from "../lib/t3-watches";
 import { formatToolCall, type ToolFormatKind } from "../lib/tool-format";
-import { isBrowserTab } from "../lib/browser-tab-flag";
+import { whenOnScreen } from "../lib/on-screen";
 import { errorText, markThreadRead, toolDetailsKey, useHelmStore, type HelmState, type StreamingMessage } from "../store/useHelmStore";
 import { MessageAttachments } from "./Attachments";
 import { openT3Link, t3WatchTitle } from "./T3Status";
@@ -48,10 +48,7 @@ export function useThreadRead(id?: ThreadId) {
     if (!id || !unreadCount) return;
     const read = () => void markThreadRead(id).catch((error: Error) => notify(error.message));
     // A chat in a background browser tab stays loaded, so it is only read once its tab is on screen.
-    if (!isBrowserTab() || document.visibilityState === "visible") { read(); return; }
-    const shown = () => { if (document.visibilityState === "visible") read(); };
-    document.addEventListener("visibilitychange", shown);
-    return () => document.removeEventListener("visibilitychange", shown);
+    return whenOnScreen(read);
   }, [id, unreadCount, notify]);
 }
 

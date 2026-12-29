@@ -9,6 +9,7 @@ const root = join(dir, "web");
 mkdirSync(join(root, "assets"), { recursive: true });
 writeFileSync(join(root, "index.html"), "<title>Helm</title>");
 writeFileSync(join(root, "assets", "a.js"), "1");
+writeFileSync(join(root, "app-sandbox.html"), "x");
 writeFileSync(join(dir, "secret"), "token");
 symlinkSync(join(dir, "secret"), join(root, "link"));
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
@@ -21,6 +22,8 @@ test("helmd serves its built interface and nothing beside it", async () => {
     expect(await page.text()).toContain("Helm");
     expect(page.headers.get("x-frame-options")).toBe("DENY");
     expect((await fetch(`${daemon.url}/app/assets/a.js`)).headers.get("cache-control")).toContain("immutable");
+    // Code from an App never runs as Helm, even when this page is opened on its own.
+    expect((await fetch(`${daemon.url}/app/app-sandbox.html`)).headers.get("content-security-policy")).toBe("sandbox allow-scripts; frame-ancestors 'self'");
     for (const path of ["..%2fsecret", "%2e%2e%2fsecret", "link", "assets", "nope", "%00", "%E0%A4%A"]) {
       expect((await fetch(`${daemon.url}/app/${path}`)).status).toBe(404);
     }

@@ -1,6 +1,9 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { Check, Gauge, Globe, Laptop, LogOut, Monitor, Moon, Pin, Plug, ShieldCheck, Sun, X } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
+import { ArdiaPanel } from "../components/ArdiaPanel";
+import { HelmAppPanel } from "../components/HelmAppPanel";
+import { isBrowserTab } from "../lib/browser-tab-flag";
 import { DiagnosticsSection } from "../components/DiagnosticsSection";
 import { Dot, Pill, Segmented, Toggle } from "../components/ui";
 import type { DesktopTelemetryStatus } from "../lib/desktop-bridge";
@@ -199,7 +202,10 @@ function DeveloperSettings() {
 /** Settings → General: appearance, typing, pod connection, developer mode, diagnostics, privacy. */
 export function GeneralSettings() {
   const developerMode = useIsDeveloperMode();
+  // In Ardia the browser sets the look, and the page always talks to the pod that served it.
+  if (isBrowserTab()) return <div className="flex flex-col gap-8"><HelmAppPanel /><TypingSettings /><DeveloperSettings /></div>;
   return <div className="flex flex-col gap-8">
+    <ArdiaPanel />
     <AppearanceSettings />
     <TypingSettings />
     <PodConnectionSettings />

@@ -139,6 +139,13 @@ export const IPC = {
   telemetryGet: "helm:telemetry:get",
   telemetrySet: "helm:telemetry:set",
   /** Shell → main: register / update the Point & Ask hotkey, agents and theme. */
+  ardiaStatus: "helm:ardia:status",
+  ardiaAdd: "helm:ardia:add",
+  ardiaRemove: "helm:ardia:remove",
+  ardiaSetMode: "helm:ardia:set-mode",
+  ardiaOpen: "helm:ardia:open",
+  /** Shell → main: the answer to `EVENTS.ardiaCall`. */
+  ardiaAnswer: "helm:ardia:answer",
   pointAskConfigure: "helm:point-ask:configure",
   /** Shell → main: start pointing (Command Palette). */
   pointAskStart: "helm:point-ask:start",
@@ -202,6 +209,8 @@ export const EVENTS = {
   /** Main → shell: step the app-wide navigation stack (`{ direction }`); never a tab's page history. */
   navHistory: "helm-nav-history",
   /** Main → shell: send a Point & Ask question (the shell owns the pod connection). */
+  ardiaChanged: "helm-ardia-changed",
+  ardiaCall: "helm-ardia-call",
   pointAskSubmit: "helm-point-ask-submit",
   /** Main → shell: open a Point & Ask thread in Helm. */
   pointAskOpenThread: "helm-point-ask-open-thread",

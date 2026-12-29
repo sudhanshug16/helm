@@ -14,7 +14,8 @@ import { diag } from "./diagnostics";
 import { dataDir } from "./pods";
 import type { DesktopLocalPodStatus } from "../src/lib/desktop-bridge";
 
-export const LOCAL_PORT = 4242;
+/** Another port only for running a scratch copy beside the real one (`HELM_LOCAL_PORT`). */
+export const LOCAL_PORT = /^\d{4,5}$/.test(process.env.HELM_LOCAL_PORT ?? "") ? Number(process.env.HELM_LOCAL_PORT) : 4242;
 const START_TIMEOUT_MS = 10_000;
 const POLL_INTERVAL_MS = 120;
 const STOP_GRACE_MS = 2500;

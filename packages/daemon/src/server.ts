@@ -38,6 +38,7 @@ import {
   type PodNode,
   HelmClientFrame,
   MAX_CLIP_UPLOAD_BYTES,
+  APP_KEY_HEADER,
   PROTOCOL_VERSION,
   type HelmServerFrame,
   type HelmStreamEvent,
@@ -63,7 +64,7 @@ import { ToolRegistry } from "./agents/tool-registry";
 import { registerCoreTools } from "./agents/tools";
 import { MemoryWriter } from "./memory/writer";
 import { AndroidCommandQueue } from "./android/command-queue";
-import { authenticateMesh, authenticateOwner, isAllowedOrigin } from "./auth";
+import { authenticateMesh, authenticateOwner, isAllowedOrigin, isLoopbackAddress, isLoopbackHost } from "./auth";
 import { CdpBrowserPod, type BrowserStreamViewer, type CdpTransport } from "./browser/cdp-browser";
 import { WebAppsStore } from "./browser/web-apps";
 import { ExtensionHub, type HubSocket } from "./browser/extension-hub";
@@ -119,6 +120,7 @@ import { AttachmentStore, attachmentHeaders, AttachmentTooLargeError, MAX_ATTACH
 import { ClipsService, ClipUploadError, registerClipsTools } from "./clips/service";
 import { inspectChat, registerDebugTools } from "./debug/chat-debug";
 import { gzipJson, isCompressible, isLocalCaller } from "./util/rpc-gzip";
+import { AppLink, AppLinkError, isOwnPage, type LinkSocket } from "./desktop/app-link";
 import { sseFrame } from "./util/sse";
 import { webFile } from "./util/web-files";
 import { UpdateInstaller, type InstallerHooks } from "./updates/installer";
@@ -187,6 +189,7 @@ export interface DaemonListener {
 type WsData =
   | { kind: "events"; topics?: Set<string>; unsub?: () => void; client?: ClientUpdateRegistration; backlog?: EventBacklog }
   | { kind: "chrome" }
+  | { kind: "desktop" }
   | { kind: "browser_stream"; tabId?: number; viewer?: BrowserStreamViewer; backpressured?: boolean }
   | { kind: "dictation_stream"; session?: DictationStreamSession };
 
@@ -261,6 +264,7 @@ export class HelmDaemon {
   /** `<dataDir>/pods.json`, shared with Desktop on this machine. */
   readonly sharedPods: SharedPodConfigStore;
   readonly extHub: ExtensionHub;
+  readonly appLink: AppLink;
   readonly playwright: PlaywrightPod;
   readonly webApps: WebAppsStore;
   readonly cdpBrowser: CdpBrowserPod;
@@ -421,6 +425,7 @@ export class HelmDaemon {
       tokens: () => [this.config.chromeToken, this.config.ownerToken, ...(this.config.meshToken ? [this.config.meshToken] : [])],
       logger: this.logger,
     });
+    this.appLink = new AppLink({ ownerToken: () => this.config.ownerToken, publish: (event) => this.hub.publish(event) });
     this.playwright = new PlaywrightPod({
       profileDir: join(this.config.dataDir, "browser-profile"),
       headless: this.config.playwrightHeadless,
@@ -1407,6 +1412,7 @@ export class HelmDaemon {
     this.memoryWriter.stop();
     this.chatTitler.stop();
     this.extHub.shutdown();
+    this.appLink.shutdown();
     this.studio.jobs.stop();
     await this.t3McpWatcher.stop();
     this.mcpClients.close();
@@ -1451,6 +1457,12 @@ export class HelmDaemon {
       if (!isAllowedOrigin(req.headers.get("origin"), this.config, { chromeExtension: true })) return new Response("Forbidden origin", { status: 403 });
       // Authentication happens in the `hello` frame (pairing token).
       if (server.upgrade(req, { data: { kind: "chrome" } })) return undefined;
+      return new Response("Expected WebSocket upgrade", { status: 426 });
+    }
+    if (url.pathname === "/ws/desktop") {
+      // The Helm app on this computer only, never a page: browsers always send an Origin here. It signs in with `hello`.
+      if (req.headers.get("origin") || !isLoopbackAddress(ip) || !isLoopbackHost(req.headers.get("host"))) return new Response("Forbidden", { status: 403 });
+      if (server.upgrade(req, { data: { kind: "desktop" } })) return undefined;
       return new Response("Expected WebSocket upgrade", { status: 426 });
     }
     return this.app.fetch(req, { ip, allowSecretWait: () => server.timeout(req, 0), bodyArriving: () => server.timeout(req, HTTP_IDLE_SEC) });
@@ -1506,6 +1518,10 @@ export class HelmDaemon {
       this.extHub.open(ws as unknown as HubSocket);
       return;
     }
+    if (ws.data.kind === "desktop") {
+      this.appLink.open(ws as unknown as LinkSocket);
+      return;
+    }
     if (ws.data.kind === "browser_stream") return;
     if (ws.data.kind === "dictation_stream") {
       ws.data.session = new DictationStreamSession(ws, this.dictation, this.logger);
@@ -1518,6 +1534,10 @@ export class HelmDaemon {
     const data = ws.data;
     if (data.kind === "chrome") {
       this.extHub.message(ws as unknown as HubSocket, message);
+      return;
+    }
+    if (data.kind === "desktop") {
+      this.appLink.message(ws as unknown as LinkSocket, message);
       return;
     }
     if (data.kind === "browser_stream") {
@@ -1545,6 +1565,7 @@ export class HelmDaemon {
     if (frame.kind === "subscribe") {
       data.unsub?.();
       data.topics = new Set(frame.topics);
+      this.appLink.plugin(ws, data.topics.has("desktop"));
       const missed = frame.sinceSeq === undefined ? [] : this.hub.replay(frame.sinceSeq, data.topics);
       const live: HelmStreamEvent = { type: "message.live", messages: this.runtime.liveMessages() };
       if (matchesTopics(live, data.topics)) missed.push({ kind: "event", seq: this.hub.lastSeq, at: new Date().toISOString(), event: live });
@@ -1619,6 +1640,7 @@ export class HelmDaemon {
   private wsClose(ws: ServerWebSocket<WsData>): void {
     const data = ws.data;
     if (data.kind === "chrome") this.extHub.close(ws as unknown as HubSocket);
+    else if (data.kind === "desktop") this.appLink.close(ws as unknown as LinkSocket);
     else if (data.kind === "browser_stream") {
       if (data.tabId !== undefined && data.viewer) this.cdpBrowser.detachViewer(data.tabId, data.viewer);
       data.viewer = undefined;
@@ -1628,6 +1650,7 @@ export class HelmDaemon {
       data.session = undefined;
     } else {
       data.unsub?.();
+      this.appLink.plugin(ws, false);
       data.backlog = undefined;
       if (data.client) this.updates.unregisterClient(data.client.clientId, ws);
     }
@@ -1900,6 +1923,27 @@ export class HelmDaemon {
     // Static files only: the page signs in like any other client.
     app.get("/app", (c) => cfg.webDir ? c.redirect("/app/") : c.text("Not found", 404));
     app.get("/app/*", (c) => webFile(cfg.webDir, new URL(c.req.url).pathname.slice("/app/".length)));
+
+    /* ------------------------------ the Helm app ----------------------------- */
+    app.get("/api/desktop/status", (c) => owner(c) ? c.json(this.appLink.status()) : unauthorized(c));
+    // Stricter than the owner check, which lets in any page on this computer: only a page this helmd served itself, from
+    // this computer, with the key the app gave the browser (checked by the app).
+    app.post("/api/desktop/call", async (c) => {
+      if (!owner(c)) return unauthorized(c);
+      const host = c.req.header("host") ?? null;
+      if (!isLoopbackAddress(c.env?.ip) || !isLoopbackHost(host) || !isOwnPage(c.req.header("origin") ?? null, host)) return c.json({ error: "Only a Helm page can do this." }, 403);
+      const body = await c.req.json().catch(() => undefined) as { method?: unknown; params?: unknown } | undefined;
+      try {
+        return c.json({ result: await this.appLink.call(body?.method, body?.params, c.req.header(APP_KEY_HEADER) ?? "") });
+      } catch (error) {
+        return c.json({ error: errorMessage(error) }, error instanceof AppLinkError ? error.status : 500);
+      }
+    });
+    app.post("/api/desktop/shown", async (c) => {
+      if (!owner(c)) return unauthorized(c);
+      const body = await c.req.json().catch(() => undefined) as { requestId?: unknown } | undefined;
+      return c.json({ ok: this.appLink.shown(body?.requestId) });
+    });
 
     /* --------------------------------- RPC -------------------------------- */
     app.post("/api/rpc", async (c) => {

@@ -264,6 +264,10 @@ const SINGLE_MODIFIER_BY_CODE = new Map<string, SingleModifierShortcutInfo>(
   SINGLE_MODIFIER_SHORTCUTS.flatMap((m) => m.codes.map((code) => [code, m] as const)),
 );
 
+/** Whether an accelerator holds Cmd, Ctrl or Alt / Option, so plain typing can never set it off. */
+export const hasModifier = (shortcut: string): boolean =>
+  shortcut.split("+").slice(0, -1).some((part) => /^(cmd|command|ctrl|control|cmdorctrl|commandorcontrol|alt|option|altgr|super|meta)$/i.test(part.trim()));
+
 export function isSingleModifierShortcut(shortcut: string): shortcut is SingleModifierShortcut {
   return SINGLE_MODIFIER_BY_ID.has(shortcut.trim());
 }

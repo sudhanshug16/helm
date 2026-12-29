@@ -24,7 +24,9 @@ import {
 import { useShallow } from "zustand/react/shallow";
 import { EmptyState, Panel, Pill, Segmented, useAction, type Tone } from "../components/ui";
 import { urlHost } from "../lib/browser";
+import { isBrowserTab } from "../lib/browser-tab-flag";
 import { getDesktopBridge } from "../lib/desktop-bridge";
+import { appPermissions, useHelmApp } from "../lib/helm-app";
 import { useDraft } from "../lib/drafts";
 import {
   CAPABILITY_LABELS,
@@ -81,7 +83,9 @@ export function PermissionsSettings() {
     webApps: s.webApps,
     notify: s.notify,
   })));
-  const api = getDesktopBridge()?.permissions;
+  const full = getDesktopBridge()?.permissions;
+  const appReady = useHelmApp((state) => state.state === "ready");
+  const api = full ?? (isBrowserTab() && appReady ? appPermissions : undefined);
   const action = useAction();
 
   const [snapshot, setSnapshot] = useState<PermissionsSnapshot | null>(null);
@@ -100,9 +104,8 @@ export function PermissionsSettings() {
 
   useEffect(() => {
     void refresh();
-    if (!api?.onChanged) return;
-    return api.onChanged((next) => setSnapshot(next));
-  }, [api, refresh]);
+    return full?.onChanged?.((next) => setSnapshot(next));
+  }, [full, refresh]);
 
   // Combine persisted site origins + configured Helm Web App origins so Slack/Gmail/etc. are always visible and configurable!
   const allSiteRows = useMemo(() => {
@@ -131,8 +134,8 @@ export function PermissionsSettings() {
   if (!api) {
     return (
       <Panel title="Permissions" icon={ShieldCheck}>
-        <EmptyState icon={ShieldCheck} title="Desktop app required">
-          OS and per-site browser permissions are managed inside Helm Desktop.
+        <EmptyState icon={ShieldCheck} title={isBrowserTab() ? "Helm app not connected" : "Desktop app required"}>
+          {isBrowserTab() ? "Open the Helm app on this computer to see and change its permissions." : "OS and per-site browser permissions are managed inside Helm Desktop."}
         </EmptyState>
       </Panel>
     );
@@ -197,7 +200,7 @@ export function PermissionsSettings() {
 
   const handleSetRule = (origin: string, capability: SiteCapability, decision: SitePermissionDecision) => {
     void action.run(async () => {
-      const next = await api.setSiteRule({ origin, capability, decision });
+      const next = await full!.setSiteRule({ origin, capability, decision });
       setSnapshot(next);
     });
   };
@@ -209,7 +212,7 @@ export function PermissionsSettings() {
       return;
     }
     void action.run(async () => {
-      const next = await api.setSiteRule({ origin: norm, capability: "microphone", decision: "allow" });
+      const next = await full!.setSiteRule({ origin: norm, capability: "microphone", decision: "allow" });
       setSnapshot(next);
       clearNewOrigin();
       notify(`Added ${urlHost(norm)}`);
@@ -279,6 +282,7 @@ export function PermissionsSettings() {
         </div>
       </Panel>
 
+      {full && <>
       <Panel
         title="Site & Web App Permissions"
         icon={Globe}
@@ -297,7 +301,7 @@ export function PermissionsSettings() {
                 className="btn btn-sm"
                 disabled={action.busy}
                 onClick={() => void action.run(async () => {
-                  const next = await api.clearAllSites();
+                  const next = await full!.clearAllSites();
                   setSnapshot(next);
                   notify("Reset all site permissions to defaults");
                 })}
@@ -349,7 +353,7 @@ export function PermissionsSettings() {
                         className="btn btn-sm"
                         disabled={action.busy}
                         onClick={() => void action.run(async () => {
-                          const next = await api.resetSite(row.origin);
+                          const next = await full!.resetSite(row.origin);
                           setSnapshot(next);
                         })}
                       >
@@ -399,7 +403,7 @@ export function PermissionsSettings() {
               className="btn btn-sm"
               disabled={action.busy}
               onClick={() => void action.run(async () => {
-                const next = await api.clearActivity();
+                const next = await full!.clearActivity();
                 setSnapshot(next);
               })}
             >
@@ -457,6 +461,7 @@ export function PermissionsSettings() {
           </div>
         )}
       </Panel>
+      </>}
     </div>
   );
 }

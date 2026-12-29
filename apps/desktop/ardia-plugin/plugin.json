@@ -1,0 +1,106 @@
+{
+  "manifest": 3,
+  "id": "helm",
+  "name": "Helm",
+  "version": "0.0.1",
+  "description": "Your agents' chats beside your tabs.",
+  "main": "src/main.ts",
+  "capabilities": {
+    "net": true,
+    "fs": true,
+    "tabs": true,
+    "browser": true,
+    "secrets": true,
+    "shortcuts": true,
+    "chrome": true,
+    "uiOverrides": true,
+    "theme": true,
+    "storage": true,
+    "scripts": true,
+    "extensions": true
+  },
+  "contributes": {
+    "slots": [
+      {
+        "slot": "sidebar.tabs",
+        "mode": "append",
+        "view": "src/new.tsx"
+      },
+      {
+        "slot": "sidebar.footer",
+        "mode": "append",
+        "view": "src/footer.tsx"
+      }
+    ],
+    "commands": [
+      {
+        "id": "helm.newChat",
+        "title": "New Chat"
+      },
+      {
+        "id": "helm.settings",
+        "title": "Helm Settings"
+      },
+      {
+        "id": "helm.keepSidebar",
+        "title": "Keep Sidebar"
+      },
+      {
+        "id": "helm.look",
+        "title": "Use Helm's Look"
+      },
+      {
+        "id": "helm.lookBack",
+        "title": "Restore My Look"
+      }
+    ],
+    "shortcuts": [
+      {
+        "command": "helm.newChat",
+        "keys": "mod-alt-n"
+      }
+    ],
+    "themes": [
+      {
+        "id": "light",
+        "name": "Helm",
+        "mode": "light",
+        "layout": {
+          "hide": [
+            "newTab",
+            "sidebarButton"
+          ]
+        },
+        "tokens": {
+          "tabSelected": "#ffffff",
+          "tabSelectedBorder": [
+            "#00000000",
+            "#00000000"
+          ],
+          "tabSelectedShadow": "#1c2a3a2e",
+          "tabSelectedText": "#10151c"
+        }
+      },
+      {
+        "id": "dark",
+        "name": "Helm",
+        "mode": "dark",
+        "layout": {
+          "hide": [
+            "newTab",
+            "sidebarButton"
+          ]
+        },
+        "tokens": {
+          "tabSelected": "#515b6e",
+          "tabSelectedBorder": [
+            "#00000000",
+            "#00000000"
+          ],
+          "tabSelectedShadow": "#00000059",
+          "tabSelectedText": "#ffffff"
+        }
+      }
+    ]
+  }
+}

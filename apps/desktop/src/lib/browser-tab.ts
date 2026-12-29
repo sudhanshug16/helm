@@ -41,6 +41,7 @@ export function useBrowserTab(target: PopoutTarget) {
       if (!chat) {
         document.title = popoutLabel(target, state.webApps);
         if (target.key === "section:board") setFavicon(iconHref("board", "kanban"));
+        else if (target.key === "section:settings") setFavicon(iconHref("settings", "settings"));
         return;
       }
       if (state.mode !== "live") return;

@@ -11,6 +11,8 @@ import { SecretRequestsStrip } from "../components/SecretRequestCard";
 import { cx, Dot, EmptyState, Modal, Panel, Pill, ProgressBar, Segmented, Spinner, Toggle, useAction, ViewHeader, type Tone } from "../components/ui";
 import { urlHost } from "../lib/browser";
 import { useIsDeveloperMode } from "../lib/dev-mode";
+import { isBrowserTab } from "../lib/browser-tab-flag";
+import { useHelmAppLink } from "../lib/helm-app";
 import { getDesktopBridge, isDesktop, type DesktopCliInstallStatus } from "../lib/desktop-bridge";
 import type { LocalPodStatus } from "../lib/local-pod";
 import { age, compact, recentRuns, runDuration, shortTime, syncedText, syncStatsText, textLabel, usd } from "../lib/presentation";
@@ -540,6 +542,13 @@ export const SETTINGS_TABS = [
   { id: "updates", label: "Updates", icon: Download, description: "Helm releases for every pod and connected client." },
 ] as const satisfies readonly { id: SettingsTab; label: string; icon: LucideIcon; description: string }[];
 
+/** Pages that show less in Ardia say so. */
+const IN_ARDIA: Partial<Record<SettingsTab, string>> = {
+  general: "The Helm app on this computer, typing, and developer options.",
+  permissions: "What macOS lets the Helm app use: microphone, camera, screen and Accessibility.",
+  dictation: "System-wide voice-to-text, smart cleanup and personal dictionary. The Helm app does the listening.",
+};
+
 /** Only the active sub-page mounts, so inactive pages never fetch or poll. */
 function SettingsPage({ tab }: { tab: SettingsTab }) {
   switch (tab) {
@@ -569,7 +578,9 @@ export function SettingsView() {
 
 export function SettingsLayout({ tab, onSelect }: { tab: SettingsTab; onSelect: (tab: SettingsTab) => void }) {
   const developerMode = useIsDeveloperMode();
-  const visibleTabs = developerMode ? SETTINGS_TABS : SETTINGS_TABS.filter((item) => item.id !== "harnesses");
+  useHelmAppLink();
+  // Helm's own browser and window shortcuts mean nothing in Ardia.
+  const visibleTabs = SETTINGS_TABS.filter((item) => (developerMode || item.id !== "harnesses") && !(isBrowserTab() && (item.id === "browser" || item.id === "shortcuts")));
   useEffect(() => {
     if (!developerMode && tab === "harnesses") onSelect("general");
   }, [developerMode, tab, onSelect]);
@@ -578,7 +589,8 @@ export function SettingsLayout({ tab, onSelect }: { tab: SettingsTab; onSelect: 
     ? "Event connectors, routing rules, Helm Hub webhooks, and Slack workspaces."
     : current.id === "secrets" && !developerMode
       ? "Pending secret requests and write-only pod secrets."
-      : current.description;
+      : isBrowserTab() ? IN_ARDIA[current.id] ?? current.description
+        : current.description;
   const navPane = useResizablePane("settings-nav", { defaultSize: 204, min: 156, max: 320 });
   return <div className="flex min-h-0 flex-1 flex-col">
     <ViewHeader title="Settings" icon={Settings2} />

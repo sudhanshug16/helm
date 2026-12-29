@@ -39,6 +39,8 @@ import {
 import { useShallow } from "zustand/react/shallow";
 import { EmptyState, Panel, Pill, Segmented, Spinner, Toggle, useAction } from "../components/ui";
 import { clearActivityHistory, setActivitySharingEnabled, useActivitySharing } from "../lib/activity-sharing";
+import { isBrowserTab } from "../lib/browser-tab-flag";
+import { appDictationSync } from "../lib/helm-app";
 import { getDesktopBridge, type DesktopDictationSpool } from "../lib/desktop-bridge";
 import { classifyDictationIssue } from "../lib/dictation-issues";
 import { getDraft, useDraft } from "../lib/drafts";
@@ -372,6 +374,8 @@ export function DictationSettings() {
   const [baseUrlDraft, setBaseUrlDraft, clearBaseUrl] = useDraft("settings.dictation.baseUrl", config.baseUrl ?? "");
 
   const desktopDict = getDesktopBridge()?.dictation;
+  /** In Ardia: the settings are for the Helm app, which holds the microphone and the hotkey. */
+  const remote = isBrowserTab();
 
   const loadConfig = useCallback(async () => {
     const res = await callSystem("dictation.get", {});
@@ -437,19 +441,19 @@ export function DictationSettings() {
     setStatus(res.status);
     setCachedDictationConfig(res.config);
     if (patch.shortcut !== undefined || patch.enabled !== undefined) {
-      const reg = await syncDictationShortcut(res.config);
+      const reg = remote ? await appDictationSync() : await syncDictationShortcut(res.config);
       setShortcutNotice(reg && !reg.registered && res.config.enabled ? (reg.error ?? `Could not register ${formatAcceleratorLabel(res.config.shortcut, isMac)}`) : undefined);
       setShortcutNeedsPermission(reg?.errorCode === "permission_denied");
       void syncPointAsk();
     }
     if (toast) notify(toast);
-  }, [callSystem, notify, isMac]);
+  }, [callSystem, notify, isMac, remote]);
 
   // While a hotkey field is recording, pause the global hotkeys so the combo being pressed can't start a recording.
   const pauseHotkeys = useCallback((recording: boolean) => {
     if (recording) void desktopDict?.configureShortcut({ enabled: false, shortcut: "" }).catch(() => {});
-    else void syncDictationShortcut(config);
-  }, [desktopDict, config]);
+    else if (!remote) void syncDictationShortcut(config);
+  }, [desktopDict, config, remote]);
 
   const commitShortcut = (shortcut: string) => {
     void action.run(() => savePatch({ shortcut }, `Hotkey set to ${formatAcceleratorLabel(shortcut, isMac)}`));
@@ -634,7 +638,7 @@ export function DictationSettings() {
         actions={
           <div className="flex items-center gap-2">
             <Toggle checked={config.enabled} onChange={(enabled) => void action.run(() => savePatch({ enabled }))} label="Enable dictation" />
-            <button
+            {!remote && <button
               type="button"
               className={live.phase === "listening" ? "btn btn-danger btn-sm" : "btn btn-primary btn-sm"}
               onClick={() => void toggleDictation({ appName: "Helm Settings" })}
@@ -646,7 +650,7 @@ export function DictationSettings() {
               ) : (
                 <><Mic size={12} /> Test Dictation</>
               )}
-            </button>
+            </button>}
           </div>
         }
       >
@@ -655,11 +659,11 @@ export function DictationSettings() {
             <Pill tone={status?.ready ? "ok" : "warn"}>
               {loading ? "Checking engines…" : status?.ready ? `Ready · ${providerStatusById.get(status.activeProvider!)?.label ?? status.activeProvider}` : "No API key configured"}
             </Pill>
-            <Pill tone={resolvedMic.missingPreferred ? "bad" : "quiet"}>
+            {!remote && <Pill tone={resolvedMic.missingPreferred ? "bad" : "quiet"}>
               {resolvedMic.missingPreferred
                 ? `Mic missing: ${resolvedMic.preferred?.micLabel ?? "saved profile"}`
                 : `Mic: ${resolvedMic.device?.label ?? "System default"} (${resolvedMic.mode === "manual" ? resolvedMic.profileName : "Auto"})`}
-            </Pill>
+            </Pill>}
             {status?.polishAvailable && config.polish && <Pill tone="info">Polish · {status.polishDetail}</Pill>}
             <button type="button" className="ml-auto text-xs text-fg-3 hover:text-fg" onClick={() => openSettings("permissions")}>
               OS & Mic Permissions →
@@ -1135,7 +1139,7 @@ export function DictationSettings() {
         </div>
       </Panel>
 
-      <Panel
+      {remote ? <p className="px-1 text-xs text-fg-3">Pick the microphone in the pill that appears while you dictate.</p> : <Panel
         title="Microphones & Desk Setups"
         icon={Laptop}
         actions={
@@ -1299,7 +1303,7 @@ export function DictationSettings() {
             </div>
           )}
         </div>
-      </Panel>
+      </Panel>}
 
       <Panel
         title="Recent Dictations & Recovery"

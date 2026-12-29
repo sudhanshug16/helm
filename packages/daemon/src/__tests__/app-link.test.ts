@@ -1,0 +1,125 @@
+import { afterEach, expect, test } from "bun:test";
+import { DESKTOP_CALLS, type DesktopLinkDown } from "@helm/protocol";
+import { OWNER_TOKEN, startDaemon, CHROME_TOKEN, type TestDaemon } from "./helpers";
+
+let daemon: TestDaemon | undefined;
+const sockets: WebSocket[] = [];
+afterEach(async () => { for (const socket of sockets.splice(0)) socket.close(); await daemon?.stop(); daemon = undefined; });
+
+const wait = async (check: () => unknown) => { for (let i = 0; i < 200; i++) { if (check()) return; await Bun.sleep(10); } throw new Error("never happened"); };
+
+async function dial(token: string) {
+  const socket = new WebSocket(`${daemon!.url.replace("http", "ws")}/ws/desktop`);
+  sockets.push(socket);
+  const got: DesktopLinkDown[] = [];
+  let code: number | undefined;
+  socket.onmessage = (event) => got.push(JSON.parse(String(event.data)));
+  socket.onclose = (event) => { code = event.code; };
+  await new Promise((done, bad) => { socket.onopen = done; socket.onerror = bad; });
+  socket.send(JSON.stringify({ type: "hello", token, version: "1.2.3", platform: "darwin" }));
+  return { socket, got, code: () => code, answer: (result: unknown) => {
+    const call = got.findLast((frame) => frame.type === "call") as Extract<DesktopLinkDown, { type: "call" }>;
+    socket.send(JSON.stringify({ type: "result", id: call.id, ok: true, result }));
+  } };
+}
+
+const call = (body: unknown, headers: Record<string, string> = {}) => fetch(`${daemon!.url}/api/desktop/call`, {
+  method: "POST", body: JSON.stringify(body), headers: { "content-type": "application/json", origin: daemon!.url, "x-helm-app-key": "k", ...headers },
+});
+
+test("a Helm page reaches the app, with its key passed on for the app to check", async () => {
+  daemon = await startDaemon();
+  expect((await call({ method: "app.status" })).status).toBe(503);
+  const app = await dial(OWNER_TOKEN);
+  await wait(() => app.got.some((frame) => frame.type === "ready"));
+  expect(await (await fetch(`${daemon.url}/api/desktop/status`)).json()).toEqual({ connected: true, version: "1.2.3", platform: "darwin" });
+  const answer = call({ method: "pointAsk.set", params: { enabled: true, shortcut: "Command+J" } });
+  await wait(() => app.got.some((frame) => frame.type === "call"));
+  expect(app.got.at(-1)).toMatchObject({ method: "pointAsk.set", params: { enabled: true, shortcut: "Command+J" }, key: "k" });
+  app.answer({ ok: true });
+  expect(await (await answer).json()).toEqual({ result: { ok: true } });
+});
+
+test("other pages on this computer, and callers without an address or key, are refused", async () => {
+  daemon = await startDaemon();
+  const app = await dial(OWNER_TOKEN);
+  await wait(() => app.got.length);
+  const port = new URL(daemon.url).port;
+  for (const origin of ["http://localhost:3000", "http://127.0.0.1:1", `http://localhost:${port}`, `https://127.0.0.1:${port}`, "https://evil.test", "null"]) {
+    const status = (await call({ method: "app.status" }, { origin })).status;
+    expect([401, 403]).toContain(status);
+  }
+  const bare = await fetch(`${daemon.url}/api/desktop/call`, { method: "POST", body: JSON.stringify({ method: "app.status" }), headers: { "x-helm-app-key": "k", authorization: `Bearer ${OWNER_TOKEN}` } });
+  expect(bare.status).toBe(403);
+  expect((await call({ method: "app.status" }, { "x-helm-app-key": "" })).status).toBe(403);
+  expect(app.got.some((frame) => frame.type === "call")).toBe(false);
+});
+
+test("only listed calls with the right details are relayed, and none of them captures anything", async () => {
+  daemon = await startDaemon();
+  const app = await dial(OWNER_TOKEN);
+  await wait(() => app.got.length);
+  for (const body of [{ method: "dictation.start" }, { method: "toString" }, { method: "clips.start" }, { method: "app.setMode", params: {} },
+    { method: "permissions.request", params: { kind: "disk" } }, { method: "app.status", params: { extra: 1 } }, {}]) {
+    expect((await call(body)).status).toBe(400);
+  }
+  expect(app.got.some((frame) => frame.type === "call")).toBe(false);
+  // Adding to this list needs a look at docs/app-link.md in helm-for-ardia: no call may start a capture.
+  expect(Object.keys(DESKTOP_CALLS).sort()).toEqual(["app.setMode", "app.status", "cli.install", "cli.status", "dictation.sync", "logs.open",
+    "permissions.get", "permissions.openSettings", "permissions.request", "pointAsk.get", "pointAsk.set", "pointAsk.start"]);
+});
+
+test("only the app itself can sign in, and never a page", async () => {
+  daemon = await startDaemon();
+  for (const token of ["wrong", CHROME_TOKEN]) {
+    const other = await dial(token);
+    await wait(() => other.code() !== undefined);
+    expect(other.code()).toBe(4004);
+  }
+  const page = await fetch(`${daemon.url}/ws/desktop`, { headers: { origin: daemon.url, upgrade: "websocket", connection: "upgrade", "sec-websocket-key": "dGhlIHNhbXBsZSBub25jZQ==", "sec-websocket-version": "13" } });
+  expect(page.status).toBe(403);
+  expect((await call({ method: "app.status" })).status).toBe(503);
+});
+
+test("the app leaving fails its open calls, and a newer app takes over", async () => {
+  daemon = await startDaemon();
+  const first = await dial(OWNER_TOKEN);
+  await wait(() => first.got.length);
+  const open = call({ method: "permissions.request", params: { kind: "microphone" } });
+  await wait(() => first.got.some((frame) => frame.type === "call"));
+  const second = await dial(OWNER_TOKEN);
+  await wait(() => second.got.length);
+  expect((await open).status).toBe(503);
+  await wait(() => first.code() === 4006);
+  const next = call({ method: "app.status" });
+  await wait(() => second.got.some((frame) => frame.type === "call"));
+  second.answer("second");
+  expect(await (await next).json()).toEqual({ result: "second" });
+});
+
+test("a chat to show reaches only clients that asked for it, and the app hears it was shown", async () => {
+  daemon = await startDaemon();
+  const thread = daemon.daemon.core.createThread({ title: "Ask", kind: "side_chat" });
+  const listen = async (topics: string[]) => {
+    const socket = new WebSocket(`${daemon!.url.replace("http", "ws")}/ws`);
+    sockets.push(socket);
+    const events: any[] = [];
+    socket.onmessage = (event) => { const frame = JSON.parse(String(event.data)); if (frame.kind === "event") events.push(frame.event); };
+    await new Promise((done) => { socket.onopen = done; });
+    socket.send(JSON.stringify({ kind: "subscribe", topics }));
+    return events;
+  };
+  const plugin = await listen(["thread", "desktop"]), older = await listen([]);
+  const app = await dial(OWNER_TOKEN);
+  await wait(() => app.got.length && older.length);
+  app.socket.send(JSON.stringify({ type: "show_chat", id: "s1", threadId: thread.id }));
+  await wait(() => plugin.some((event) => event.type === "desktop.show_chat"));
+  const event = plugin.find((item) => item.type === "desktop.show_chat");
+  expect(event.threadId).toBe(thread.id);
+  const shown = () => fetch(`${daemon!.url}/api/desktop/shown`, { method: "POST", body: JSON.stringify({ requestId: event.requestId }) }).then((res) => res.json());
+  expect(await shown()).toEqual({ ok: true });
+  expect(await shown()).toEqual({ ok: false });
+  await wait(() => app.got.some((frame) => frame.type === "shown" && frame.id === "s1"));
+  expect(app.got).toContainEqual({ type: "browser", connected: true });
+  expect(older.some((item) => item.type === "desktop.show_chat")).toBe(false);
+});

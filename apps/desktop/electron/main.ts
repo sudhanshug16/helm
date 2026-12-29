@@ -6,11 +6,12 @@
  */
 import { flushMainSentry, initMainSentry } from "./sentry";
 import { popUpMenu } from "./native-menu";
-import type { DesktopMenuInput } from "../src/lib/desktop-bridge";
+import type { DesktopArdiaStatus, DesktopMenuInput } from "../src/lib/desktop-bridge";
+import { hasModifier } from "../src/lib/shortcut-recorder";
 import { BrowserWindow, Menu, app, dialog, ipcMain, screen, session, shell, webContents, type IpcMainInvokeEvent } from "electron";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { homedir, release } from "node:os";
-import { mkdirSync } from "node:fs";
+import { existsSync, mkdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { BrowserManager, type PopoutWindowRequest } from "./browser-manager";
 import { convertSlackDeepLink, externalAppUrl } from "../src/lib/web-app-routing";
@@ -18,6 +19,9 @@ import { parsePopoutKey, POPOUT_QUERY_PARAM, type PopoutSectionId } from "../src
 import { NAV_COMMAND_SOURCES, navAppCommand, navSwipe, type NavCommandSource } from "../src/lib/nav-history";
 import { scrubUserAgent } from "./browser-core";
 import { EVENTS, IPC } from "./channels";
+import { AppLinkClient, type AppCallHandlers } from "./app-link";
+import { ArdiaSetup, findArdiaApp, openArdiaCommand } from "./ardia-setup";
+import { ArdiaTray } from "./ardia-tray";
 import { ClipsManager } from "./clips";
 import { DeepLinkQueue, deepLinkFromArgv, normalizeDeepLink, registerHelmProtocol } from "./deep-links";
 import {
@@ -31,7 +35,7 @@ import { PermissionsManager } from "./permissions-manager";
 import { createQuitGuard, interceptQuitShortcut, type QuitGuardController } from "./quit-guard";
 import { readOwnerToken, readSharedPodConfig, writeSharedPodConfig } from "./pods";
 import { ensureCliInPathAuto, getCliInstallStatus, installCliInPath } from "./cli-install";
-import { Sidecar, findBundledHelmdBinary, findHelmdBinary } from "./sidecar";
+import { LOCAL_PORT, Sidecar, findBundledHelmdBinary, findHelmdBinary, localUrl, type LocalPodStatus } from "./sidecar";
 import { ScreenPointManager } from "./screen-point";
 import { registerTelemetryIpc } from "./telemetry";
 import { applySelfUpdate, createQuitHold, getClientInfo, type ApplyInput } from "./updater";
@@ -78,6 +82,7 @@ const deepLinks = new DeepLinkQueue((url) => {
 const incomingWebUrls = new IncomingWebUrlQueue((url) => {
   if (!browserManager || !mainWindow || mainWindow.isDestroyed()) return false;
   diag.info("browser", "opening OS web URL", { host: hostSummary(url) });
+  if (ardiaMode() && openArdia(url)) return true;
   showMainWindow();
   return browserManager.openUrl(url, { background: false });
 });
@@ -100,11 +105,143 @@ function defaultBrowserDeps(): DefaultBrowserDeps {
   };
 }
 
+/** Helm in the Ardia browser; created once the app's data folder is known. */
+let ardia: ArdiaSetup | undefined;
+let ardiaTray: ArdiaTray | undefined;
+let appLink: AppLinkClient | undefined;
+let helmdRunning: boolean | undefined;
+const ardiaMode = () => ardia?.mode ?? false;
+const pageUrl = `http://helm.localhost:${LOCAL_PORT}`;
+
+const ardiaStatus = (): DesktopArdiaStatus => ({
+  ...(ardia?.status() ?? { supported: false, installed: false, added: false, changed: false, current: false, connected: false, mode: false }),
+  windowShown: !!mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible(),
+});
+
+function ardiaChanged(): void {
+  broadcastToShells(EVENTS.ardiaChanged, ardiaStatus());
+  ardiaTray?.refresh();
+}
+
+/** Bring Ardia to the front, on an address when given. */
+function openArdia(url?: string): boolean {
+  const open = openArdiaCommand(findArdiaApp(homedir()), url);
+  if (!open) return false;
+  execFile(open.command, open.args, (error) => { if (error) diag.warn("app", "could not open Ardia", { error: error.message }); });
+  return true;
+}
+
+/** The plugin opens the chat's tab; without it Ardia opens the address. Either way Ardia comes to the front. */
+async function showChatInArdia(threadId: string): Promise<void> {
+  const shown = await appLink?.showChat(threadId) ?? false;
+  diag.info("app", "chat opened in Ardia", { byPlugin: shown });
+  openArdia(shown ? undefined : `${pageUrl}/app/?popout=section:agents&bare=1#thread=${encodeURIComponent(threadId)}`);
+}
+
+/** Ardia mode has no window and no Dock icon, only the menu bar item. Without it the app is as it always was. */
+function applyArdiaMode(): void {
+  const on = ardiaMode();
+  if (on && !ardiaTray) {
+    ardiaTray = new ArdiaTray({
+      appRoot: appRoot(),
+      helmdRunning: () => helmdRunning,
+      browserConnected: () => ardia?.connected ?? false,
+      opensAtLogin: () => (app.isPackaged && process.platform === "darwin" ? app.getLoginItemSettings().openAtLogin : undefined),
+      setOpensAtLogin: (value) => { app.setLoginItemSettings({ openAtLogin: value }); ardiaTray?.refresh(); },
+      openArdia: () => { openArdia(); },
+      openSettings: () => { openArdia(`${pageUrl}/app/?popout=section:settings&bare=1`); },
+      askHelm: () => { void screenPointManager?.start(); },
+      openWindow: () => { showMainWindow(); },
+      quit: () => app.quit(),
+    });
+  } else if (!on) {
+    ardiaTray?.destroy();
+    ardiaTray = undefined;
+  }
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.setBackgroundThrottling(!on);
+}
+
+function setArdiaMode(on: boolean): void {
+  if (!ardia) return;
+  const before = ardia.mode;
+  ardia.setMode(on);
+  if (before === on) return;
+  // Chats in Ardia need helmd, so a Mac that restarts should bring it back. Said in the panel, and switchable in the menu.
+  if (app.isPackaged && process.platform === "darwin") app.setLoginItemSettings({ openAtLogin: on });
+  applyArdiaMode();
+  diag.info("app", "ardia mode", { on });
+  if (on) { hideMainWindow(); openArdia(); } else showMainWindow();
+  ardiaChanged();
+}
+
+function hideMainWindow(): void {
+  if (mainWindow && !mainWindow.isDestroyed()) mainWindow.hide();
+  if (ardiaMode() && process.platform === "darwin") app.dock?.hide();
+}
+
+/** Calls only the shell page can answer (dictation and Ask Helm live there). */
+const shellCalls = new Map<string, (answer: { ok: boolean; result?: unknown; error?: string }) => void>();
+let shellCallCounter = 0;
+function askShell(method: string, params: unknown): Promise<unknown> {
+  const win = mainWindow;
+  if (!win || win.isDestroyed()) return Promise.reject(new Error("Helm is still starting."));
+  const id = `call_${++shellCallCounter}`;
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => { shellCalls.delete(id); reject(new Error("Helm did not answer.")); }, 10_000);
+    shellCalls.set(id, (answer) => {
+      clearTimeout(timer);
+      shellCalls.delete(id);
+      if (answer.ok) resolve(answer.result ?? null);
+      else reject(new Error(answer.error || "Helm could not do that."));
+    });
+    win.webContents.send(EVENTS.ardiaCall, { id, method, params });
+  });
+}
+
+/** What Helm's pages in Ardia may ask for: see `DESKTOP_CALLS`. Nothing here starts a microphone or a capture. */
+const appCalls: AppCallHandlers = {
+  "app.status": () => ({ version: app.getVersion(), platform: process.platform, ...ardiaStatus() }),
+  "app.setMode": ({ ardia: on }: { ardia: boolean }) => { setArdiaMode(on); return ardiaStatus(); },
+  "permissions.get": () => permissions().getOsPermissions(),
+  "permissions.request": ({ kind }) => permissions().requestOsPermission(kind),
+  "permissions.openSettings": ({ kind }) => permissions().openOsPermissionSettings(kind),
+  "dictation.sync": () => askShell("dictation.sync", {}),
+  "pointAsk.get": () => askShell("pointAsk.get", {}),
+  "pointAsk.set": (input: { enabled: boolean; shortcut: string }) => {
+    if (input.shortcut && !hasModifier(input.shortcut)) throw new Error("Use a key combination with Cmd, Ctrl or Option.");
+    return askShell("pointAsk.set", input);
+  },
+  "pointAsk.start": () => pointAsk().start(),
+  "cli.status": () => getCliInstallStatus({ binaryPath: cliBinaryPath() }),
+  "cli.install": () => installCliInPath({ binaryPath: cliBinaryPath() }),
+  "logs.open": async () => { const dir = diagnosticsLogDir(); return !!dir && !(await shell.openPath(dir)); },
+};
+
+/** The link runs only while Helm is in Ardia. */
+function startAppLink(): void {
+  appLink?.stop();
+  appLink = undefined;
+  if (!ardia?.added) return;
+  appLink = new AppLinkClient({
+    url: localUrl(), version: app.getVersion(), platform: process.platform, token: () => readOwnerToken(), key: () => ardia?.key,
+    handlers: appCalls,
+    onBrowser: (connected) => { if (ardia && ardia.connected !== connected) { ardia.connected = connected; ardiaChanged(); } },
+  });
+  appLink.start();
+}
+
+/** Helm's pages need a helmd that serves them; one started outside the app may not. */
+async function pagesServed(): Promise<boolean> {
+  try { return (await fetch(`${localUrl()}/app/`, { signal: AbortSignal.timeout(3000) })).ok; } catch { return false; }
+}
+
 function showMainWindow(): void {
   if (!mainWindow || mainWindow.isDestroyed()) return;
   if (mainWindow.isMinimized()) mainWindow.restore();
+  if (ardiaMode() && process.platform === "darwin") void app.dock?.show();
   mainWindow.show();
   mainWindow.focus();
+  if (ardiaMode()) ardiaChanged();
 }
 
 /** Send an app-wide status event to the main shell and every live pop-out shell (e.g. popped-out Settings). */
@@ -127,6 +264,8 @@ function openDeepLink(raw: unknown, source: string): boolean {
   const normalized = normalizeDeepLink(raw);
   if (!normalized) return false;
   const section = deepLinkSection(normalized);
+  const thread = ardiaMode() ? /^helm:\/\/chat\/thread\/([\w-]+)/i.exec(normalized)?.[1] : undefined;
+  if (thread) { void showChatInArdia(thread); return true; }
   const popped = section && browserManager ? browserManager.windowForSection(section) : undefined;
   if (popped && popped !== mainWindow && !popped.isDestroyed()) {
     diag.info("app", "deep link received", { source, kind: normalized.split("?")[0]?.split("/").slice(0, 4).join("/"), popout: section });
@@ -142,7 +281,14 @@ function openDeepLink(raw: unknown, source: string): boolean {
   return accepted;
 }
 
-const sidecar = new Sidecar({ findBinary: () => findHelmdBinary(appRoot()), env: () => telemetry.sidecarEnv() });
+/** Helm's interface as plain files, for its helmd to serve at `/app/` (a packaged app's own copy is inside an archive). */
+const webDirEnv = (): Record<string, string> => {
+  const dir = app.isPackaged ? join(process.resourcesPath, "web") : join(appRoot(), "dist");
+  return existsSync(join(dir, "index.html")) ? { HELM_WEB_DIR: dir } : {};
+};
+const pluginSource = () => app.isPackaged ? join(process.resourcesPath, "ardia-plugin") : join(appRoot(), "ardia-plugin");
+
+const sidecar = new Sidecar({ findBinary: () => findHelmdBinary(appRoot()), env: () => ({ ...telemetry.sidecarEnv(), ...webDirEnv() }) });
 
 /** `http:` / `https:` URL with a host and no embedded credentials. */
 export function validExternalUrl(raw: unknown): string {
@@ -320,6 +466,7 @@ function createWindow(): BrowserWindow {
   registerShellContents(win);
   attachFullScreenSync(win, WORKSPACE_TOPBAR_HEIGHT);
   win.once("ready-to-show", () => {
+    if (ardiaMode()) return;
     // Maximize before the first paint (it also shows the window on Windows/Linux); macOS only enters fullscreen once visible.
     if (resolved.isMaximized) win.maximize();
     win.show();
@@ -655,8 +802,13 @@ function registerIpc(): void {
     writeSharedPodConfig(configJson);
   });
 
-  handle(IPC.localPodStatus, () => sidecar.status());
-  handle(IPC.localPodEnsure, () => sidecar.ensure());
+  const seen = async (status: Promise<LocalPodStatus>) => {
+    const now = await status;
+    if (helmdRunning !== now.running) { helmdRunning = now.running; ardiaTray?.refresh(); }
+    return now;
+  };
+  handle(IPC.localPodStatus, () => seen(sidecar.status()));
+  handle(IPC.localPodEnsure, () => seen(sidecar.ensure()));
   handle(IPC.localPodStop, () => sidecar.stop());
   handle(IPC.localPodForceRestart, () => sidecar.forceRestart());
 
@@ -893,6 +1045,30 @@ function registerIpc(): void {
     if (fromShell(event)) clipsManager?.hideCameraBubble();
   });
 
+  handle(IPC.ardiaStatus, () => ardiaStatus());
+  handle(IPC.ardiaAdd, async () => {
+    if (!ardia) throw new Error("Helm is still starting.");
+    if (!(await pagesServed())) throw new Error("Helm's engine on this computer can't show Helm in a browser yet. Quit and open Helm again. If you run helmd yourself, update it.");
+    ardia.add();
+    diag.info("app", "helm added to Ardia");
+    startAppLink();
+    ardiaChanged();
+    return ardiaStatus();
+  });
+  handle(IPC.ardiaRemove, () => {
+    setArdiaMode(false);
+    ardia?.remove();
+    startAppLink();
+    ardiaChanged();
+    return ardiaStatus();
+  });
+  handle(IPC.ardiaSetMode, (on: unknown) => { setArdiaMode(on === true); return ardiaStatus(); });
+  handle(IPC.ardiaOpen, () => openArdia());
+  ipcMain.on(IPC.ardiaAnswer, (event, answer: { id?: unknown; ok?: unknown; result?: unknown; error?: unknown }) => {
+    if (!isMainShell(event) || !answer || typeof answer.id !== "string") return;
+    shellCalls.get(answer.id)?.({ ok: answer.ok === true, result: answer.result, ...(typeof answer.error === "string" && { error: answer.error }) });
+  });
+
   handleMain(IPC.pointAskConfigure, (input: Parameters<ScreenPointManager["configure"]>[0]) => pointAsk().configure(input));
   handle(IPC.pointAskStart, () => pointAsk().start());
   ipcMain.on(IPC.pointAskUpdate, (event, input) => {
@@ -907,6 +1083,10 @@ const updateQuitHold = createQuitHold({ quitting: () => quitting, quit: () => ap
 let shutdownPromise: Promise<void> | undefined;
 
 function disposeManagers(): void {
+  appLink?.stop();
+  appLink = undefined;
+  ardiaTray?.destroy();
+  ardiaTray = undefined;
   screenPointManager?.dispose();
   screenPointManager = undefined;
   clipsManager?.dispose();
@@ -938,10 +1118,11 @@ if (!app.requestSingleInstanceLock()) {
 } else {
   app.on("second-instance", (_event, argv) => {
     if (!mainWindow) return;
-    showMainWindow();
+    if (!ardiaMode()) showMainWindow();
     if (!openDeepLink(deepLinkFromArgv(argv), "second-instance")) {
       const webUrl = webUrlFromArgv(argv);
       if (webUrl) incomingWebUrls.push(webUrl);
+      else if (ardiaMode() && !openArdia()) showMainWindow();
     }
   });
 
@@ -974,6 +1155,7 @@ if (!app.requestSingleInstanceLock()) {
   app.on("activate", () => {
     if (browserManager?.reassertPendingPopoutFocus()) return;
     if (!mainWindow || mainWindow.isDestroyed()) return;
+    if (ardiaMode() && !mainWindow.isVisible() && openArdia()) return;
     if (mainWindow.isMinimized()) mainWindow.restore();
     mainWindow.show();
     mainWindow.focus();
@@ -1040,7 +1222,17 @@ if (!app.requestSingleInstanceLock()) {
     } catch (error) {
       diag.warn("app", "could not register helm:// protocol handler", { error: error instanceof Error ? error.message : String(error) });
     }
+    try {
+      ardia = new ArdiaSetup({ userData: app.getPath("userData"), pluginSource: pluginSource(), pageUrl, home: homedir() });
+      const kept = ardia.keepCurrent();
+      if (kept !== "off") diag.info("app", "ardia plugin", { state: kept, mode: ardia.mode });
+    } catch (error) {
+      diag.warn("app", "could not check Helm in Ardia", { error: error instanceof Error ? error.message : String(error) });
+    }
     mainWindow = createWindow();
+    if (ardiaMode()) hideMainWindow();
+    applyArdiaMode();
+    startAppLink();
     rewriteShellOrigin();
     permissionsManager = new PermissionsManager(app.getPath("userData"), () => mainWindow, {
       onChanged: (snapshot) => broadcastToShells(EVENTS.permissionsChanged, snapshot),
@@ -1083,6 +1275,7 @@ if (!app.requestSingleInstanceLock()) {
     screenPointManager = new ScreenPointManager({
       mainWindow: () => mainWindow,
       focusAgentsWindow: () => browserManager?.focusSectionWindow("agents"),
+      showThread: (threadId) => { if (!ardiaMode()) return false; void showChatInArdia(threadId); return true; },
       surfaces: () => browserManager?.pointSurfaces() ?? [],
       isShellWindow: (win) => shellWindows.has(win),
       preloadPath: join(appRoot(), "dist-electron/screen-point-preload.cjs"),
@@ -1107,9 +1300,10 @@ if (!app.requestSingleInstanceLock()) {
     });
     win.on("close", (event) => {
       // macOS: closing the window hides it (Dock reopens it); ⌘Q / Quit still shuts helmd down via before-quit.
-      if (process.platform === "darwin" && !quitting) {
+      // In Ardia mode the window is only a visitor on every platform.
+      if ((process.platform === "darwin" || ardiaMode()) && !quitting) {
         event.preventDefault();
-        win.hide();
+        if (ardiaMode()) { hideMainWindow(); ardiaChanged(); } else win.hide();
         return;
       }
       disposeManagers();

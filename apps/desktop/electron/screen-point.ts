@@ -280,6 +280,8 @@ export interface ScreenPointManagerOptions {
   mainWindow: () => BrowserWindow | undefined;
   /** Focus and return the popped-out Chat (`section:agents`) window when popped out. */
   focusAgentsWindow?: () => BrowserWindow | undefined;
+  /** Ardia is the interface: show the chat there. False when it is not. */
+  showThread?: (threadId: string) => boolean;
   /** Visible Helm tab views (`BrowserManager.pointSurfaces`). */
   surfaces?: () => Array<{
     window: BrowserWindow; contents: WebContents; viewBounds: PointRect;
@@ -681,6 +683,8 @@ export class ScreenPointManager {
       session.popoverState.insert = { id: ++session.insertId, text: input.insertText.trim().slice(0, 8000) };
     }
     this.pushPopover(session);
+    // With Ardia as the interface the chat goes on there, once the question is in it.
+    if (session.threadId && session.popoverState.chat && !["sending", "error"].includes(session.popoverState.chat.phase) && this.opts.showThread?.(session.threadId)) this.closeSession("opened");
   }
 
   private async hover(session: PointSession, x: number, y: number): Promise<PointHoverResult> {
@@ -1108,6 +1112,10 @@ export class ScreenPointManager {
   private openThread(session: PointSession): { ok: boolean } {
     const main = this.opts.mainWindow();
     if (!session.threadId) return { ok: false };
+    if (this.opts.showThread?.(session.threadId)) {
+      this.closeSession("opened");
+      return { ok: true };
+    }
     const poppedAgents = this.opts.focusAgentsWindow?.();
     if (poppedAgents && poppedAgents !== main && !poppedAgents.isDestroyed()) {
       poppedAgents.webContents.send(EVENTS.pointAskOpenThread, { threadId: session.threadId });

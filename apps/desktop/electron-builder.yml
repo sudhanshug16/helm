@@ -20,6 +20,12 @@ extraResources:
     to: bin
     # helmd embeds its own source map; the copy written beside it is never read.
     filter: ["**/*", "!**/*.map"]
+  # Helm in the Ardia browser: the interface helmd serves at /app/, and the plugin "Add to Ardia" installs.
+  - from: dist
+    to: web
+    filter: ["**/*", "!**/*.map"]
+  - from: ardia-plugin
+    to: ardia-plugin
   - from: resources/extensions
     to: extensions
     filter: ["**/*"]

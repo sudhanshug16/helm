@@ -11,6 +11,7 @@ import { startMeshTabsPublishing } from "../lib/mesh-tabs-publisher";
 import { cancelDictation, handleDictationHotkey, refreshDictationMics, switchDictationMic, syncDictationShortcut } from "../lib/dictation-recorder";
 import { installPointAskBridge, syncPointAsk } from "../lib/point-ask";
 import { subscribePointAskStorage, type PointAskConfig } from "../lib/point-context";
+import { installArdiaApp } from "../lib/ardia-app";
 import { installDeepLinkBridge } from "../lib/deep-links";
 import { startSlackSessionSync } from "../lib/slack-session";
 import { applyPendingHubOnboarding, pendingHubOnboarding } from "../lib/hub";
@@ -997,6 +998,8 @@ export function AppShell() {
   }, [mode, session]);
 
   useEffect(() => installDeepLinkBridge(), []);
+
+  useEffect(() => installArdiaApp(), []);
 
   useEffect(() => {
     if (!getDesktopBridge()?.pointAsk) return;
