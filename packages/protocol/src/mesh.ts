@@ -313,6 +313,9 @@ export const CHROME_EXT_PROTOCOL_VERSION = 1;
 /** `hello.browser` of Helm Desktop's pod bridge (its tabs are `WebContentsView`s sharing the owner's logins). */
 export const HELM_DESKTOP_BROWSER = "helm-electron";
 
+/** `hello.browser` of Helm's plugin in the Ardia browser. It shares only tabs agents opened or the owner handed over. */
+export const HELM_ARDIA_BROWSER = "helm-ardia";
+
 /** Every frame on the helmd <-> extension socket. Comments mark which side sends each frame. */
 export const ChromeExtMessage = z.discriminatedUnion("type", [
   // ext -> helmd

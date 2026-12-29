@@ -424,6 +424,7 @@ export class HelmDaemon {
       podId: this.core.podId,
       tokens: () => [this.config.chromeToken, this.config.ownerToken, ...(this.config.meshToken ? [this.config.meshToken] : [])],
       logger: this.logger,
+      appUrl: (appId) => this.webApps.listApps().find((app) => app.id === appId)?.url,
     });
     this.appLink = new AppLink({ ownerToken: () => this.config.ownerToken, publish: (event) => this.hub.publish(event) });
     this.playwright = new PlaywrightPod({

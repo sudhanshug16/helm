@@ -25,6 +25,10 @@ export class Connection {
   /** The Helm app wants a chat on screen (Ask Helm). */
   onShow: (thread: string) => Promise<void> = async () => {};
 
+  /** Every address Helm's own pages answer at from here. */
+  get addresses(): string[] { return [this.base, this.api].filter(Boolean); }
+  socketUrl(path: string): string { return `${this.api.replace(/^http/, "ws")}${path}`; }
+
   onChange(listener: Listener) { this.listeners.add(listener); }
   private changed() { for (const listener of this.listeners) listener(); }
 

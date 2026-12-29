@@ -982,8 +982,8 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
     title: "Open browser tab",
     description:
       "Open a URL, or open a sidebar Web App by appId. mode: managed-pod (isolated pod Chromium, no owner logins; focuses the tab), " +
-      "user-chrome (a tab in the owner's Helm Desktop, signed in with their sessions; opens in the BACKGROUND and never steals the " +
-      "owner's focus unless activate: true), auto (user-chrome when newTab is set and Helm Desktop is connected, else managed-pod). " +
+      "user-chrome (a tab in the owner's own browser, Ardia or Helm Desktop, signed in with their sessions; opens in the BACKGROUND and never steals the " +
+      "owner's focus unless activate: true), auto (user-chrome when newTab is set and that browser is connected, else managed-pod). " +
       'To work in a logged-in Web App without disturbing the owner\'s own tab, open a background sub-tab: { mode: "user-chrome", appId: "slack", newTab: true }, ' +
       "act on the returned tab.tabId with helm_browser_action (mode: user-chrome), then close it with helm_browser_close.",
     input: DaemonSystemMethods["browser.tabs.open"].input.unwrap().extend({
@@ -1010,15 +1010,15 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
     name: "helm_browser_close",
     title: "Close browser tab",
     description:
-      "Close a browser tab by tabId. mode: managed-pod (pod Chromium tab), user-chrome (a Helm Desktop tab an agent opened; the owner's own tabs " +
-      "are refused), auto (user-chrome when tabId is a delegated Helm Desktop tab, else managed-pod).",
+      "Close a browser tab by tabId. mode: managed-pod (pod Chromium tab), user-chrome (a tab an agent opened in Ardia or Helm Desktop; the owner's own tabs " +
+      "are refused), auto (user-chrome when tabId is a delegated tab there, else managed-pod).",
     input: DaemonSystemMethods["browser.tabs.close"].input.extend({ mode: BrowserMode.default("auto") }),
     run: async (i) => {
       let userChrome = i.mode === "user-chrome";
       if (i.mode === "auto" && s.extHub.tabs().some(({ tabId }) => tabId === i.tabId)) {
         // Pod and Helm Desktop tab ids are separate spaces: never guess between two live tabs.
         if ((await s.cdpBrowser.listTabs()).some(({ tabId }) => tabId === i.tabId)) {
-          throw new Error(`tab ${i.tabId} exists both in the pod browser and in Helm Desktop; pass mode "managed-pod" or "user-chrome"`);
+          throw new Error(`tab ${i.tabId} exists both in the pod browser and in the owner's browser; pass mode "managed-pod" or "user-chrome"`);
         }
         userChrome = true;
       }

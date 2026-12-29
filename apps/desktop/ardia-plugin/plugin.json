@@ -17,7 +17,8 @@
     "theme": true,
     "storage": true,
     "scripts": true,
-    "extensions": true
+    "extensions": true,
+    "cdp": true
   },
   "contributes": {
     "slots": [
@@ -40,6 +41,14 @@
       {
         "id": "helm.settings",
         "title": "Helm Settings"
+      },
+      {
+        "id": "helm.handOver",
+        "title": "Let Helm Use This Tab"
+      },
+      {
+        "id": "helm.stopAgents",
+        "title": "Stop Agents in Tabs"
       },
       {
         "id": "helm.keepSidebar",

@@ -2,6 +2,7 @@ import {
   BrowserActionRequest,
   CHROME_EXT_PROTOCOL_VERSION,
   ChromeExtMessage,
+  HELM_ARDIA_BROWSER,
   HELM_DESKTOP_BROWSER,
   newId,
   type BrowserActionResult,
@@ -88,6 +89,8 @@ export class ExtensionHub {
       /** Accepted pairing tokens (Chrome token; owner token also accepted). */
       tokens: () => string[];
       logger: Logger;
+      /** A Web App's address, for a browser that has no Web Apps of its own. */
+      appUrl?: (appId: string) => string | undefined;
       keepaliveMs?: number;
     },
   ) {}
@@ -331,16 +334,18 @@ export class ExtensionHub {
     });
   }
 
-  /** Whether a Helm Desktop (whose tabs share the owner's logged-in sessions) is connected. */
+  /** Whether a browser that opens tabs signed in as the owner is connected: Ardia with Helm's plugin, or Helm Desktop. */
   get desktopConnected(): boolean {
-    return this.desktopSession() !== undefined;
+    return this.ownerSession() !== undefined;
   }
 
-  /** The most recently connected Helm Desktop session. */
-  private desktopSession(): Session | undefined {
-    return [...this.sessions.values()]
-      .filter((s) => s.authed && s.browser === HELM_DESKTOP_BROWSER)
-      .at(-1);
+  /**
+   * Where an agent's tab opens. Ardia first: Helm Desktop stays connected without a window while Ardia is the interface,
+   * and a tab there would be one nobody can see.
+   */
+  private ownerSession(): Session | undefined {
+    const authed = [...this.sessions.values()].filter((s) => s.authed);
+    return authed.filter((s) => s.browser === HELM_ARDIA_BROWSER).at(-1) ?? authed.filter((s) => s.browser === HELM_DESKTOP_BROWSER).at(-1);
   }
 
   private tabRequest<T extends TabOpResult["type"]>(
@@ -364,20 +369,25 @@ export class ExtensionHub {
   }
 
   /**
-   * Open a tab in the owner's Helm Desktop for an agent: in the background (unless `activate`), signed in
+   * Open a tab in the owner's own browser (Ardia or Helm Desktop) for an agent: in the background (unless `activate`), signed in
    * with the owner's sessions. `appId` + `newTab` gives a fresh sub-tab of that Web App without touching
    * the owner's own app tab. The new tab is delegated right away.
    */
   async openTab(input: OpenUserTabInput): Promise<DelegatedTab> {
-    const session = this.desktopSession();
-    if (!session) throw new BrowserError("No Helm Desktop is connected to open a user-chrome tab", "no_session");
+    const session = this.ownerSession();
+    if (!session) throw new BrowserError("Neither Ardia nor Helm Desktop is connected to open a user-chrome tab", "no_session");
+    if (session.browser === HELM_ARDIA_BROWSER && input.appId) {
+      const url = input.url ?? this.opts.appUrl?.(input.appId);
+      if (!url) throw new BrowserError(`Unknown Web App ${input.appId}`);
+      input = { url, activate: input.activate };
+    }
     const requestId = crypto.randomUUID();
     const result = await this.tabRequest(session, {
       type: "open_tab", requestId,
       ...(input.url && { url: input.url }), ...(input.appId && { appId: input.appId }), ...(input.newTab && { newTab: true }),
       activate: input.activate === true,
     }, "open_tab_result");
-    if (!result.ok || !result.tab) throw new BrowserError(result.error ?? "Helm Desktop could not open the tab");
+    if (!result.ok || !result.tab) throw new BrowserError(result.error ?? "The browser could not open the tab");
     const tab: DelegatedTab = {
       ...result.tab, delegated: true, sessionId: session.id, paused: session.tabs.get(result.tab.tabId)?.paused ?? false,
     };
@@ -385,15 +395,15 @@ export class ExtensionHub {
     return { ...tab };
   }
 
-  /** Close a Helm Desktop tab an agent opened (Helm Desktop refuses the owner's own tabs). */
+  /** Close a tab an agent opened (the browser refuses the owner's own tabs). */
   async closeTab(tabId: number): Promise<{ ok: true; tabId: number }> {
     const session = this.sessionForTab(tabId);
     if (!session) throw new BrowserError(`tab ${tabId} is not delegated to Helm`, "no_tab");
-    if (session.browser !== HELM_DESKTOP_BROWSER) {
-      throw new BrowserError("Only tabs agents opened in Helm Desktop can be closed via user-chrome", "unavailable");
+    if (session.browser !== HELM_DESKTOP_BROWSER && session.browser !== HELM_ARDIA_BROWSER) {
+      throw new BrowserError("Only tabs agents opened in Ardia or Helm Desktop can be closed via user-chrome", "unavailable");
     }
     const result = await this.tabRequest(session, { type: "close_tab", requestId: crypto.randomUUID(), tabId }, "close_tab_result");
-    if (!result.ok) throw new BrowserError(result.error ?? "Helm Desktop could not close the tab");
+    if (!result.ok) throw new BrowserError(result.error ?? "The browser could not close the tab");
     if (session.tabs.delete(tabId)) {
       this.rejectActions(session.id, new BrowserError("Tab was closed"), tabId);
     }

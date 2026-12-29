@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, expect, test } from "bun:test";
-import { CHROME_EXT_PROTOCOL_VERSION, ChromeExtMessage, HELM_DESKTOP_BROWSER, type BrowserTabInfo, helmAgentTemplate } from "@helm/protocol";
+import { CHROME_EXT_PROTOCOL_VERSION, ChromeExtMessage, HELM_ARDIA_BROWSER, HELM_DESKTOP_BROWSER, type BrowserTabInfo, helmAgentTemplate } from "@helm/protocol";
 import { CHROME_TOKEN, cleanupDirs, startDaemon, until, type TestDaemon } from "./helpers";
 
 const HELM_ROLE = helmAgentTemplate();
@@ -19,13 +19,13 @@ afterAll(async () => {
 const call = (name: string, args: Record<string, unknown> = {}) => t.rpc("tools.call", { name, arguments: args, asRole: role });
 
 /** A fake Helm Desktop pod bridge: one owner Slack tab; opens / closes agent tabs like BrowserManager. */
-async function fakeDesktop() {
+async function fakeDesktop(browser = HELM_DESKTOP_BROWSER, firstId = 50) {
   const received: ChromeExtMessage[] = [];
   const ws = new WebSocket(`${t.url.replace(/^http/, "ws")}/ws/chrome-ext`);
   const send = (m: ChromeExtMessage) => ws.send(JSON.stringify(ChromeExtMessage.parse(m)));
-  const ownerTab: BrowserTabInfo = { tabId: 1, windowId: 1, url: "https://app.slack.com/client", title: "Slack", active: true, delegated: true };
+  const ownerTab: BrowserTabInfo = { tabId: browser === HELM_DESKTOP_BROWSER ? 1 : 2, windowId: 1, url: "https://app.slack.com/client", title: "Slack", active: true, delegated: true };
   const agentTabs = new Set<number>();
-  let nextId = 50;
+  let nextId = firstId;
   ws.onmessage = (ev) => {
     const msg = ChromeExtMessage.parse(JSON.parse(String(ev.data)));
     received.push(msg);
@@ -50,15 +50,15 @@ async function fakeDesktop() {
     ws.onopen = () => resolve();
     ws.onerror = reject;
   });
-  send({ type: "hello", protocolVersion: CHROME_EXT_PROTOCOL_VERSION, extensionVersion: "1.0.0", browser: HELM_DESKTOP_BROWSER, token: CHROME_TOKEN });
-  await until(() => t.daemon.extHub.desktopConnected && t.daemon.extHub.tabs().length === 1);
+  send({ type: "hello", protocolVersion: CHROME_EXT_PROTOCOL_VERSION, extensionVersion: "1.0.0", browser, token: CHROME_TOKEN });
+  await until(() => t.daemon.extHub.desktopConnected && t.daemon.extHub.tabs().some(({ tabId }) => tabId === ownerTab.tabId));
   return { received, close: () => ws.close() };
 }
 
 test("helm_browser_open / helm_browser_close route to Helm Desktop in user-chrome mode, in the background by default", async () => {
   // No desktop yet: user-chrome fails clearly.
   expect(await call("helm_browser_open", { mode: "user-chrome", appId: "slack", newTab: true })).toMatchObject({
-    status: "error", error: expect.stringContaining("No Helm Desktop is connected"),
+    status: "error", error: expect.stringContaining("Neither Ardia nor Helm Desktop is connected"),
   });
 
   const desktop = await fakeDesktop();
@@ -83,5 +83,25 @@ test("helm_browser_open / helm_browser_close route to Helm Desktop in user-chrom
   } finally {
     desktop.close();
   }
+  await until(() => !t.daemon.extHub.connected);
+});
+
+test("with Ardia connected agents' tabs open there, and Web Apps open by their address", async () => {
+  const desktop = await fakeDesktop();
+  const ardia = await fakeDesktop(HELM_ARDIA_BROWSER, 900);
+  try {
+    const { app } = t.daemon.webApps.upsertApp({ name: "Notes", url: "https://notes.example.test/home" });
+    expect(await call("helm_browser_open", { mode: "user-chrome", appId: app.id, newTab: true })).toMatchObject({ status: "ok", output: { tab: { tabId: 900 } } });
+    const asked = ardia.received.find((m) => m.type === "open_tab")!;
+    expect(asked).toMatchObject({ url: app.url, activate: false });
+    expect(asked).not.toHaveProperty("appId");
+    expect(desktop.received.some((m) => m.type === "open_tab")).toBe(false);
+    expect(await call("helm_browser_open", { mode: "user-chrome", appId: "no-such-app" })).toMatchObject({ status: "error", error: expect.stringContaining("Unknown Web App") });
+    expect(await call("helm_browser_close", { tabId: 900 })).toMatchObject({ status: "ok", output: { mode: "user-chrome" } });
+  } finally { ardia.close(); }
+  await until(() => t.daemon.extHub.status().sessions.length === 1);
+  // Ardia gone: Helm's own window again.
+  try { expect(await call("helm_browser_open", { mode: "user-chrome", url: "https://a.test" })).toMatchObject({ status: "ok", output: { tab: { tabId: 50 } } }); }
+  finally { desktop.close(); }
   await until(() => !t.daemon.extHub.connected);
 });

@@ -4,6 +4,7 @@ import { call } from "ardia/browser";
 import { changed } from "ardia/state";
 import { changed as themeChanged } from "ardia/theme";
 import { get, set } from "ardia/storage";
+import { handOver, startAgents, stopAgents } from "./agents";
 import { chatIcon } from "./icons";
 import { boardUrl, chatOf, chatUrl, newChatUrl, settingsUrl, type Closed } from "./model";
 import { restoreLook, showBookmarks, useLook } from "./look";
@@ -127,7 +128,7 @@ async function showChat(chat: string) {
 helm.link.onShow = showChat;
 
 command.on((event: { command: string }) => {
-  const run = { "helm.newChat": newChat, "helm.settings": helm.settings, "helm.look": useLook, "helm.lookBack": restoreLook }[event.command];
+  const run = { "helm.newChat": newChat, "helm.settings": helm.settings, "helm.handOver": handOver, "helm.stopAgents": stopAgents, "helm.look": useLook, "helm.lookBack": restoreLook }[event.command];
   run?.().catch((error) => console.warn(`[helm] ${event.command}`, String(error)));
 });
 
@@ -168,6 +169,7 @@ async function start() {
   if (helm.link.base) themePages(helm.link.base, () => helm.link.appKey);
   for (const tab of list()) track(tab);
   void sync();
+  startAgents();
   console.log("[helm] ready");
 }
 void start().catch((error) => console.error("[helm] didn't start", String(error)));
