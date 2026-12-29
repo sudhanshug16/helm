@@ -5,7 +5,8 @@ type Store = {
   link: Connection; views: Set<() => void>; changed(): void; redrawBookmarks?: () => void;
   newChat(): Promise<void>; settings(): Promise<void>;
   /** Puts one of Helm's own addresses on screen: in the tab that has it, else in `tabId`, else in a new tab. */
-  show(url: string, tabId?: string): Promise<void>;
+  /** `outside`: asked for by the app, not by a click in Ardia. */
+  show(url: string, tabId?: string, outside?: boolean): Promise<void>;
   /** The Ask Helm shortcut as people write it, and whether the pod has clips. See places.ts. */
   shortcut: string; clips: boolean; asked: number;
   named: Record<string, string>; asks: string;

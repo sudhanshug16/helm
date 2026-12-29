@@ -259,7 +259,7 @@ describe("store actions", () => {
 describe("sidebar layout", () => {
   const live = (patch: Partial<HelmState> = {}) => renderState({ mode: "live", roles: [builder, temp, orchestrator], defaultRoleId: orchestrator.id, ...patch });
 
-  test("Top Places bar leads with Web Apps, Board and Apps; left sidebar unifies Tabs & Chats above Chat history (no Memory or pod footer)", () => {
+  test("Top Places bar leads with Web Apps, Work and Apps; left sidebar unifies Tabs & Chats above Chat history (no Memory or pod footer)", () => {
     live({ webApps: [app({ name: "Slack" }), app({ name: "Admin", url: "https://admin.example.com/", order: 1 })], sidebarOrder: [] });
     useSidebarPrefs.setState({ collapsed: false });
     try {
@@ -269,7 +269,7 @@ describe("sidebar layout", () => {
         expect({ needle, found: index >= 0 }).toEqual({ needle, found: true });
         return index;
       };
-      const order = ["data-all-places-trigger", ">Slack<", ">Admin<", ">Board<", ">Apps<", "data-sidebar-work-toolbar", "data-sidebar-work-list", "data-chat-history-trigger"].map(at);
+      const order = ["data-all-places-trigger", ">Slack<", ">Admin<", ">Work<", ">Apps<", "data-sidebar-work-toolbar", "data-sidebar-work-list", "data-chat-history-trigger"].map(at);
       expect(order).toEqual([...order].sort((a, b) => a - b));
       expect(html).not.toContain(">Memory<");
       expect(html).not.toContain("Open pod connection settings.");

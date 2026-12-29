@@ -420,7 +420,7 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
   t({
     name: "helm_task_list",
     title: "List tasks",
-    description: "List tasks on the Task Board. Defaults to active statuses (not shipped/archived) across every project.",
+    description: "List tasks in Work (the owner may call it the board). Defaults to active statuses (not shipped/archived) across every project.",
     input: z.object({
       status: z.array(TaskStatus).optional(),
       query: z.string().optional().describe("Full-text filter"),
@@ -450,7 +450,7 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
   t({
     name: "helm_task_create",
     title: "Create task",
-    description: "Create a task on the Task Board. Global unless `project` is given.",
+    description: "Create a task in Work (the task board). Global unless `project` is given.",
     input: z.object({
       title: z.string().min(1).max(300),
       description: z.string().optional(),
@@ -541,7 +541,7 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
     description:
       "Move a task straight to the status it is really in; no intermediate steps. needs_decision = the owner must choose something (this is what puts it in front of them, from any active status, including a PR waiting for their call). " +
       "shipped = finished and in effect: for code, merged with the main branch's checks green after the merge, not merely merged. Until then leave it in_review. " +
-      "Shipping or archiving auto-archives linked side chats; pass `result` to post the outcome to the task board.",
+      "Shipping or archiving auto-archives linked side chats; pass `result` to post the outcome to Work (the task board).",
     input: z.object({ task: TaskRef, status: TaskStatus, note: z.string().optional(), result: z.string().optional() }),
     run: async (i, ctx) => {
       const r = core.moveTaskStatus(i.task, i.status, actorOf(ctx), i.note);
@@ -1069,11 +1069,11 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
     title: "User's current view & recent Helm activity",
     description:
       "Only has data when the user works in Helm's own interface; Helm records nothing about what they look at in Ardia. An empty result means there is no data, and an old agoSec means it is not what they see now: then ask them. " +
-      "What the user was last looking at in Helm (active Web App, Browser tab, Board task, Agent thread, App or Automation, Clip, or frontmost OS app) and their recent navigation history across all of Helm — not just web pages, including every Helm section, task, thread, app, automation, and clip they visited. Use it when the user says \"what I'm looking at\", \"this page/order/task\", or \"the thing I checked a minute ago\". Entries are newest first with `agoSec`; follow up with helm_browser_action(tabId), helm_thread_read(entityId), or helm_task_get(entityId).",
+      "What the user was last looking at in Helm (active Web App, Browser tab, task in Work, Agent thread, App or Automation, Clip, or frontmost OS app) and their recent navigation history across all of Helm — not just web pages, including every Helm section, task, thread, app, automation, and clip they visited. Use it when the user says \"what I'm looking at\", \"this page/order/task\", or \"the thing I checked a minute ago\". Entries are newest first with `agoSec`; follow up with helm_browser_action(tabId), helm_thread_read(entityId), or helm_task_get(entityId).",
     input: z.object({
       limit: z.number().int().min(1).max(ACTIVITY_LIST_MAX_LIMIT).default(USER_ACTIVITY_TOOL_LIMIT).describe(`Max history entries (default ${USER_ACTIVITY_TOOL_LIMIT}, max ${ACTIVITY_LIST_MAX_LIMIT})`),
       sinceMinutes: z.number().positive().max(20_160).optional().describe("Only visits from the last N minutes"),
-      kind: ActivityKindFilter.default("all").describe("all | web (Web Apps + Browser tabs) | helm (Helm sections) | one kind: web_app, browser_tab, board, task, agent, thread, inbox, app, clip, memory, settings, os_app"),
+      kind: ActivityKindFilter.default("all").describe("all | web (Web Apps + Browser tabs) | helm (Helm sections) | one kind: web_app, browser_tab, board (Work), task, agent, thread, inbox, app, clip, memory, settings, os_app"),
       query: z.string().trim().max(200).optional().describe("Case-insensitive match on title, URL, app name, or entity id"),
     }),
     readOnly: true,

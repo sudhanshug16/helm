@@ -52,6 +52,7 @@ test("another chat gets its own tab; a hand-off and a fresh chat stay", () => {
   expect(own("a", "a")).toBe(false);
   expect(own("a", "inner")).toBe(false);
   expect(own("inner", "a")).toBe(false);
+  expect(own("inner", "b")).toBe(true);
   expect(own("a", "b", true)).toBe(false);
   expect(own(undefined, "b")).toBe(false);
 });
@@ -73,7 +74,7 @@ const page = (section: string, bare = true, more: Partial<HelmState> = {}) => {
     open: (url: string) => { opened.push(url); return {}; },
   };
   (globalThis as { window: unknown }).window = window;
-  useHelmStore.setState({ threads, popoutTarget: parsePopoutKey(`section:${section}`), section: section as HelmState["section"], mode: "live", threadId: undefined, taskId: undefined, chatDraft: false, chatHistoryOpen: false, ...more });
+  useHelmStore.setState({ threads, popoutTarget: parsePopoutKey(`section:${section}`), section: section as HelmState["section"], mode: "live", threadId: undefined, taskId: undefined, chatDraft: false, chatHistoryOpen: false, notices: [], noticeActions: [], ...more });
 };
 beforeEach(() => { asked = []; opened = []; plugin = true; });
 afterEach(() => { (globalThis as { window: unknown }).window = real.window; useHelmStore.setState(real.initial, true); });

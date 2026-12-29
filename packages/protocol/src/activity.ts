@@ -223,7 +223,7 @@ export function formatActivityAge(agoSec: number): string {
 
 const quoted = (text: string) => `"${text.replace(/\s+/g, " ").trim()}"`;
 
-/** One readable line for a visit: `Admin — "Order #4821"`, `Board task "Fix refund webhook" (T-12)`. */
+/** One readable line for a visit: `Admin — "Order #4821"`, `Task in Work "Fix refund webhook" (T-12)`. */
 export function activityLabel(
   entry: Pick<UserActivityInput, "kind" | "title" | "subtitle" | "appName">,
 ): string {
@@ -235,9 +235,9 @@ export function activityLabel(
     case "browser_tab":
       return `Browser${title ? ` — ${quoted(title)}` : ""}`;
     case "task":
-      return `Board task ${quoted(title || "Untitled")}${sub ? ` (${sub})` : ""}`;
+      return `Task in Work ${quoted(title || "Untitled")}${sub ? ` (${sub})` : ""}`;
     case "board":
-      return `Board${sub ? ` · ${sub}` : ""}`;
+      return `Work${sub ? ` · ${sub}` : ""}`;
     case "thread":
       return `Agent thread ${quoted(title || "Chat")}${sub ? ` with ${sub}` : ""}`;
     case "agent":

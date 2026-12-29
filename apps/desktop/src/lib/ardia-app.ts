@@ -3,6 +3,7 @@
  * already checked them) about what lives here: dictation, its saved recordings and microphones, and Ask Helm.
  */
 import type { SavedRecording } from "@helm/protocol";
+import { useHelmStore } from "../store/useHelmStore";
 import { getDesktopBridge } from "./desktop-bridge";
 import { getCachedDictationConfig, isSpoolInUse, retryLocalSpool, setTemporaryMic, syncDictationShortcut } from "./dictation-recorder";
 import { enumerateLiveAudioInputs, forgetMicForCurrentSetup, micChoice, rememberMicForCurrentSetup } from "./mic-profiles";
@@ -81,6 +82,8 @@ async function setMicrophone(deviceId: string | null) {
 export async function answerAppCall(method: string, params: unknown): Promise<unknown> {
   switch (method) {
     case "dictation.sync": return inTurn(syncHotkeys);
+    /** From the app itself, never from a page: it is not in `DESKTOP_CALLS`. */
+    case "engine.ready": useHelmStore.getState().retryNow(); return null;
     case "hotkeys.pause": return inTurn((params as { on: boolean }).on ? pauseHotkeys : syncHotkeys);
     case "recordings.list": return savedRecordings();
     case "recordings.retry": return retryRecording((params as { id: string }).id);

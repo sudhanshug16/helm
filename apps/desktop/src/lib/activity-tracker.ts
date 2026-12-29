@@ -88,7 +88,7 @@ export function deriveActivityView(s: ActivitySnapshot): ActivityView | undefine
       return view({ kind: "browser_tab", section: "browser", title: tab.title || tab.url, tabId: tab.tabId, url: sanitizeActivityUrl(tab.url) });
     }
     case "board":
-      return view({ kind: "board", section: "board", title: "Board" });
+      return view({ kind: "board", section: "board", title: "Work" });
     case "agents": {
       const thread = s.threadId ? s.threads.find((t) => t.id === s.threadId) : undefined;
       const role = s.roles.find((r) => r.id === DEFAULT_MAIN_AGENT_ID) ?? s.roles[0];

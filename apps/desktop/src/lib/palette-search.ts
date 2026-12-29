@@ -257,7 +257,7 @@ export const SETTINGS_DIRECTORY: readonly SettingsEntry[] = [
   { id: "pod-connection", tab: "general", title: "Pod connection", keywords: ["connect to another pod", "pod selection", "server url"] },
   { id: "spellcheck", tab: "general", title: "Autocorrect & spellcheck", keywords: ["typing", "spelling", "autocorrect"] },
   { id: "crash-reporting", tab: "general", title: "Crash & error reporting", keywords: ["sentry", "crash logs", "telemetry", "diagnostics"] },
-  { id: "nav-shortcuts", tab: "shortcuts", title: "App & screen keyboard shortcuts", keywords: ["shortcuts", "hotkeys", "keybindings", "board", "browser", "chat", "slack", "remap"] },
+  { id: "nav-shortcuts", tab: "shortcuts", title: "App & screen keyboard shortcuts", keywords: ["shortcuts", "hotkeys", "keybindings", "work", "board", "browser", "chat", "slack", "remap"] },
   { id: "internal-model", tab: "harnesses", title: "Internal model", keywords: ["background model", "codex", "gpt-6-luna", "memory writer", "judge", "studio", "acp", "cloud"], devOnly: true },
   { id: "habit-new", tab: "habits", title: "Add a standing habit", keywords: ["always ask", "don't ask", "approval", "allow without asking"] },
   { id: "os-permissions", tab: "permissions", title: "Microphone, Camera & Screen Recording", keywords: ["permissions", "mic", "camera", "screen recording", "screen capture", "privacy", "os access"] },

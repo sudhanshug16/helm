@@ -230,7 +230,11 @@ function createPage(): BrowserWindow {
     diag.error("renderer", "hidden page failed", { reason, failures: ++pageFailures });
     setTimeout(() => { if (!win.isDestroyed() && !quitting) load(); }, Math.min(60_000, 500 * 2 ** Math.min(pageFailures, 7)));
   };
-  win.webContents.on("render-process-gone", (_event, { reason }) => { if (reason !== "clean-exit") again(reason); });
+  win.webContents.on("render-process-gone", (_event, { reason }) => {
+    // A recording ends with the page: give Escape and the display's sleep back, and take the pill away.
+    dictationManager?.updateHud({ phase: "idle", level: 0, durationMs: 0 });
+    if (reason !== "clean-exit") again(reason);
+  });
   win.webContents.on("did-fail-load", (_event, code, description, _url, isMainFrame) => { if (isMainFrame && code !== -3) again(description); });
   win.on("unresponsive", () => { diag.error("renderer", "hidden page hangs"); win.webContents.forcefullyCrashRenderer(); });
   win.webContents.on("did-finish-load", () => { setTimeout(() => { pageFailures = 0; }, 60_000).unref(); });
@@ -524,7 +528,7 @@ if (!app.requestSingleInstanceLock()) {
       requestPermission: (kind) => permissions().requestOsPermission(kind),
       createWindow: createSetupWindow, openWeb,
       openArdia,
-      openHome: () => { const url = wanted ?? setupHome; wanted = undefined; return openInArdia(url); },
+      openHome: async (home = true) => { const url = wanted ?? (home ? setupHome : undefined); wanted = undefined; if (url) await openInArdia(url); },
       onDone: () => {
         // Chats in Ardia need helmd, so a Mac that restarts brings it back. Set once; from then on it is the person's switch.
         if (canOpenAtLogin() && !ardia!.loginSet) { app.setLoginItemSettings({ openAtLogin: true }); ardia!.remember("loginSet"); }
@@ -538,13 +542,17 @@ if (!app.requestSingleInstanceLock()) {
       opensAtLogin: () => (canOpenAtLogin() ? app.getLoginItemSettings().openAtLogin : undefined),
       setOpensAtLogin: (value) => { app.setLoginItemSettings({ openAtLogin: value }); ardia?.remember("loginSet"); tray?.refresh(); },
       openArdia: () => { void openArdia().then(async (opened) => { if (!opened) { await setup?.refresh(); setup?.show(true); } }); },
-      setUp: () => { void setup?.refresh().then(() => setup?.show(false)); },
+      setUp: () => { void setup?.refresh().then(() => setup?.show(true)); },
       quit: () => app.quit(),
     });
     appLink = new AppLinkClient({
       url: localUrl(), version: app.getVersion(), platform: process.platform, token: () => readOwnerToken(), key: () => ardia?.key,
       handlers: appCalls(),
-      onLink: (up) => engine.link(up),
+      onLink: (up) => {
+        engine.link(up);
+        // The hidden page may be waiting up to half a minute before it looks for helmd again.
+        if (up) void askPage("engine.ready", {}).catch(() => {});
+      },
       onBrowser: (connected) => {
         if (!ardia || ardia.connected === connected) return;
         ardia.connected = connected;

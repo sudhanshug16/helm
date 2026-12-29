@@ -85,6 +85,14 @@ describe("user_activity storage", () => {
     expect(core.activity.list({ query: "refund-lookup" }).map((e) => e.kind)).toEqual(["app"]);
     expect(core.activity.list({ query: "refund_lookup" })).toEqual([]);
     expect(core.activity.list({ limit: 2 })).toHaveLength(2);
+    // Work was called the Board: either name finds visits stored under the other.
+    core.activity.record([
+      { ts: at(3560), kind: "board", section: "board", title: "Board" },
+      { ts: at(3570), kind: "settings", section: "settings", title: "Settings" },
+      { ts: at(3580), kind: "board", section: "board", title: "Work" },
+    ]);
+    for (const query of ["board", "Work", "the board"]) expect(core.activity.list({ query }).filter((e) => e.kind === "board").map((e) => e.title)).toEqual(["Work", "Board"]);
+    expect(core.activity.list({ query: "the board" })).toHaveLength(2);
   });
 
   test("retention keeps the newest N entries and drops entries past the age limit", () => {

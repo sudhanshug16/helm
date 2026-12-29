@@ -222,7 +222,7 @@ export function navKeyScope(kind: NavKeyKind): NavScope {
 }
 
 const SECTION_LABELS: Record<NavSection, string> = {
-  app: "Web App", browser: "Browser", board: "Board", agents: "Chat", apps: "Apps", clips: "Clips", memory: "Memory", settings: "Settings",
+  app: "Web App", browser: "Browser", board: "Work", agents: "Chat", apps: "Apps", clips: "Clips", memory: "Memory", settings: "Settings",
 };
 
 const SETTINGS_LABELS: Record<string, string> = {
@@ -230,7 +230,7 @@ const SETTINGS_LABELS: Record<string, string> = {
   hub: "Helm Hub", integrations: "Integrations", skills: "Skills", harnesses: "Harnesses", secrets: "Secrets", updates: "Updates",
 };
 
-/** Human name of a location for the sidebar's ‹ › tooltips (`Slack`, `Board`, `Settings → Updates`…). */
+/** Human name of a location for the sidebar's ‹ › tooltips (`Slack`, `Work`, `Settings → Updates`…). */
 export function navLocationLabel(location: NavLocation, world: NavWorld): string {
   switch (location.section) {
     case "app":

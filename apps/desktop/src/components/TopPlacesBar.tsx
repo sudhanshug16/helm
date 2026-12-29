@@ -130,7 +130,7 @@ export function resolvePlaceMeta(
     const popoutKey = popoutKeyForSection("board");
     return {
       key,
-      label: "Board",
+      label: "Work",
       group: "helm",
       icon: <LayoutGrid size={14} strokeWidth={1.75} className="shrink-0 text-fg-2" />,
       waiting: anyTaskWaiting(state, state.tasks),
@@ -472,7 +472,7 @@ export function TopPlacesBar({
         data-all-places-trigger
         aria-expanded={state.allPlacesOpen}
         aria-haspopup="dialog"
-        title="All places — apps, projects, Board, Clips & Settings"
+        title="All places — apps, projects, Work, Clips & Settings"
         onClick={state.toggleAllPlaces}
         className={cx(
           "no-drag inline-flex h-[30px] shrink-0 items-center gap-1.5 rounded-[7px] border px-2.5 text-xs font-medium transition-colors",
@@ -825,17 +825,20 @@ export function AllPlacesPopover({ showMacTrafficLights }: { showMacTrafficLight
   const q = query.trim().toLowerCase();
   const matches = useCallback((label: string) => !q || label.toLowerCase().includes(q), [q]);
 
+  /** Work was called the Board, so typing "board" still finds it. */
+  const matchesPlace = useCallback((meta: ResolvedPlaceMeta) => matches(meta.label) || (meta.key === "section:board" && matches("Board")), [matches]);
+
   const recentItems = useMemo(() => state.pinnedPlaces.recentlyUnpinned
     .filter((entry) => slotIndexOfPlace(resolvedSlots, entry.key) === -1)
     .map((entry) => ({ entry, meta: resolvePlaceMeta(entry.key, state, mac) }))
-    .filter((item): item is { entry: typeof state.pinnedPlaces.recentlyUnpinned[number]; meta: ResolvedPlaceMeta } => !!item.meta && matches(item.meta.label)),
-  [state, resolvedSlots, mac, matches]);
+    .filter((item): item is { entry: typeof state.pinnedPlaces.recentlyUnpinned[number]; meta: ResolvedPlaceMeta } => !!item.meta && matchesPlace(item.meta)),
+  [state, resolvedSlots, mac, matchesPlace]);
 
   const helmKeys: PlaceKey[] = ["section:board", "section:apps", "section:clips", "section:settings"];
   const helmItems = useMemo(() => helmKeys
     .map((key) => resolvePlaceMeta(key, state, mac))
-    .filter((m): m is ResolvedPlaceMeta => !!m && matches(m.label)),
-  [state, mac, matches]);
+    .filter((m): m is ResolvedPlaceMeta => !!m && matchesPlace(m)),
+  [state, mac, matchesPlace]);
 
   const webAppItems = useMemo(() => sortWebApps(state.webApps)
     .map((app) => resolvePlaceMeta(`app:${app.id}`, state, mac))

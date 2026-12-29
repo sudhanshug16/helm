@@ -21,8 +21,8 @@ export interface SetupOptions {
   /** Opens a web page although Ardia may not be there yet. */
   openWeb: (url: string) => void;
   openArdia: (url?: string) => Promise<boolean>;
-  /** Ardia on Helm, or on what the person wanted when setup came up. */
-  openHome: () => Promise<void>;
+  /** Ardia on what the person wanted when setup came up, or on Helm (`home`). */
+  openHome: (home?: boolean) => Promise<void>;
   /** Setup has just been completed. */
   onDone: () => void;
   onChange?: (view: SetupView) => void;
@@ -43,6 +43,8 @@ export class SetupController {
   private pluginError?: string;
   /** Opened because something was missing: then it also closes by itself. */
   private closesItself = false;
+  /** Something was set up in this window, not only waited out. */
+  private hadSteps = false;
   private quietSince = Date.now();
 
   constructor(private readonly opts: SetupOptions) {}
@@ -63,7 +65,10 @@ export class SetupController {
     const { ardia, engine } = this.opts;
     const ardiaFound = await this.opts.ardiaFound();
     // The first time Helm puts itself into Ardia. Taken out by the person, it comes back only when they say so.
-    if (ardiaFound && !ardia.added && !this.pluginError) this.add();
+    if (ardiaFound && !ardia.added && !this.pluginError) {
+      if (ardia.takenByAnother) this.pluginError = "Another Helm on this computer is in Ardia. Add this one to use it instead.";
+      else this.add();
+    }
     const quietLongEnough = Date.now() - this.quietSince > (this.opts.graceMs ?? 40_000) || !ardia.turnedOn;
     const running = !ardia.connected && quietLongEnough && await this.opts.ardiaRuns();
     const permissions = this.opts.permissions();
@@ -78,6 +83,7 @@ export class SetupController {
       if (this.open) this.window!.webContents.send(EVENTS.setupChanged, view);
       this.opts.onChange?.(view);
     }
+    if (view.done && !before?.done) this.opts.onDone();
     if (view.done && this.open && this.closesItself) this.finish();
     return view;
   }
@@ -98,8 +104,9 @@ export class SetupController {
     // Long enough to see the last tick.
     setTimeout(() => {
       this.window?.close();
-      this.opts.onDone();
-      void this.opts.openHome();
+      // After a passing problem the person goes back to what they were doing.
+      void this.opts.openHome(this.hadSteps);
+      this.hadSteps = false;
     }, 900);
   }
 
@@ -109,7 +116,6 @@ export class SetupController {
     for (let i = 0; i < 75 && this.opts.engine.facts.state === "starting"; i++) await new Promise((done) => setTimeout(done, 200));
     const view = await this.refresh();
     if (!view.done) { this.show(true); return; }
-    this.opts.onDone();
     if (!quiet && !(await this.opts.openArdia())) { await this.refresh(); this.show(true); }
   }
 
@@ -120,6 +126,7 @@ export class SetupController {
       diag.info("app", "setup window opened", { step: this.view?.steps.find((step) => step.state === "now")?.id, problem: this.view?.problem?.title });
     } else { this.window!.show(); this.window!.focus(); }
     this.closesItself = closesItself && !this.view?.done;
+    this.hadSteps ||= !this.view?.problem && !this.view?.done;
     this.poll();
   }
 

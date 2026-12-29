@@ -357,7 +357,7 @@ describe("Shortcuts UI (Settings, Recorder, Modal, WebAppModal, CommandPalette)"
         [navShortcutKeyForProject(project.id)]: "Alt+O",
       },
       webAppModal: { id: "app_slack" },
-      navShortcutModal: { target: navShortcutKeyForSection("board"), label: "Board" },
+      navShortcutModal: { target: navShortcutKeyForSection("board"), label: "Work" },
     });
 
     const recorderHtml = renderToStaticMarkup(
@@ -366,7 +366,7 @@ describe("Shortcuts UI (Settings, Recorder, Modal, WebAppModal, CommandPalette)"
     expect(recorderHtml).toContain(formatNavShortcut("Alt+S", true)!);
 
     const modalHtml = renderToStaticMarkup(<NavShortcutModal />);
-    expect(modalHtml).toContain("Shortcut for Board");
+    expect(modalHtml).toContain("Shortcut for Work");
 
     const webAppHtml = renderToStaticMarkup(<WebAppModal />);
     expect(webAppHtml).toContain("Keyboard shortcut");

@@ -2,7 +2,7 @@
 
 export type Thread = {
   id: string; title: string; kind: string; status: string; unreadCount: number; updatedAt: string; createdAt: string;
-  taskId?: string; firstQuestion?: string; handoff?: unknown;
+  taskId?: string; firstQuestion?: string; handoff?: unknown; parentThreadId?: string;
 };
 export type Run = { id: string; threadId?: string; status: string };
 export type Ask = { id: string; threadId?: string; taskId?: string; status: string };
@@ -64,7 +64,7 @@ export class Model {
     return false;
   }
 
-  /** What the Board counts as "Waiting": tasks on it with something to answer (`selectWaitingTaskIds` in Helm). */
+  /** What Work counts as "Waiting": tasks on it with something to answer (`selectWaitingTaskIds` in Helm). */
   waitingTasks(): number {
     let count = 0;
     for (const task of this.tasks.values()) {
@@ -93,6 +93,9 @@ export class Model {
    * recent chats come along; later only a chat that is running, waiting or unread brings itself back.
    */
   missing(open: Set<string>, closed: Record<string, Closed>, first: boolean): Thread[] {
+    // A tab that shows a hand-off is still the tab of the chat it belongs to.
+    open = new Set(open);
+    for (const id of open) { const inner = this.threads.get(id); if (inner?.handoff && inner.parentThreadId) open.add(inner.parentThreadId); }
     const newest = [...this.threads.values()].filter((thread) => this.listed(thread))
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || b.id.localeCompare(a.id));
     const recent = new Set(first ? newest.filter((thread) => thread.kind !== "role_main").slice(0, RECENT).map((thread) => thread.id) : []);

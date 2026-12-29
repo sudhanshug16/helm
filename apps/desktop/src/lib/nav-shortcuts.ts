@@ -24,7 +24,7 @@ export const NAV_SHORTCUTS_STORAGE_KEY = "helm.navShortcuts";
 
 export const NAV_SHORTCUT_SECTION_LABELS: Record<NavShortcutSectionId, string> = {
   browser: "Browser",
-  board: "Board",
+  board: "Work",
   apps: "Apps",
   agents: "Chat",
   clips: "Clips",

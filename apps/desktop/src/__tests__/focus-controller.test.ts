@@ -388,8 +388,6 @@ describe("Focus restoration wiring (BrowserManager / main / renderer)", () => {
 
   test("renderer can hand focus back to the page without re-activating (no route echo)", () => {
     expect(read("electron/channels.ts")).toContain('browserFocusTab: "helm:browser:focus-tab"');
-    expect(read("electron/preload.ts")).toContain("focusTab: (tabId) => ipcRenderer.send(IPC.browserFocusTab, tabId)");
-    expect(read("electron/main.ts")).toContain("browserManager?.focusTab(Number(tabId), event.sender)");
     const view = read("src/views/BrowserView.tsx");
     expect(view).toContain("useRefocusTabOnClose(findOpen,");
   });

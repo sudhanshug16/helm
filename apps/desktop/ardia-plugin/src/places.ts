@@ -16,7 +16,7 @@ export function places(): Place[] {
   void refreshPlaces();
   const count = helm.link.model.waitingTasks();
   return [
-    { id: "board", name: "Board", icon: "rectangle.split.3x1", ...(count > 0 && { count }) },
+    { id: "board", name: "Work", icon: "rectangle.split.3x1", ...(count > 0 && { count }) },
     { id: "apps", name: "Apps", icon: "square.grid.2x2" },
     { id: "chats", name: "All chats", icon: "clock" },
     ...(helm.clips ? [{ id: "clips", name: "Clips", icon: "video" } as const] : []),

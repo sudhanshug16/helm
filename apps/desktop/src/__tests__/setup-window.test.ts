@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ArdiaSetup } from "../../electron/ardia-setup";
@@ -83,6 +83,28 @@ test("a crashed engine is started again by itself, and a lost link is looked at 
   engine.stop(); const last = starts; await Bun.sleep(40); expect(starts).toBe(last);
 });
 
+test("one slow answer is not a failure, three are, and a helmd that keeps dying is", async () => {
+  let pages = true, pid = 1; const seen: string[] = [];
+  const engine = new Engine({ sidecar: { ensure: async () => pod({ pid }), forceRestart: async () => pod({ pid }) }, port: 4242, servesPages: async () => pages, onChange: ({ state, reason }) => { seen.push(reason ?? state); }, watchMs: 5, retryMs: 5 });
+  await engine.start(); engine.link(true);
+  engine.stop(); expect(seen).toEqual(["ready"]);
+  const slow = new Engine({ sidecar: { ensure: async () => pod(), forceRestart: async () => pod() }, port: 4242, servesPages: async () => pages, onChange: ({ state, reason }) => { seen.push(reason ?? state); }, watchMs: 100_000, retryMs: 100_000 });
+  seen.length = 0; await slow.start(); slow.link(true); pages = false;
+  await slow.start(); await slow.start(); expect(seen).toEqual(["ready"]);
+  await slow.start(); expect(seen).toEqual(["ready", "noPages"]); slow.stop();
+  pages = true; seen.length = 0;
+  const dying = new Engine({ sidecar: { ensure: async () => pod({ pid: ++pid }), forceRestart: async () => pod() }, port: 4242, servesPages: async () => true, onChange: ({ state, reason }) => { seen.push(reason ?? state); }, watchMs: 100_000, retryMs: 100_000 });
+  for (let i = 0; i < 4; i++) await dying.start();
+  expect(seen).toEqual(["ready", "stopped"]); dying.stop();
+});
+
+test("Restart is not lost in a check that is just running", async () => {
+  let restarts = 0;
+  const engine = new Engine({ sidecar: { ensure: async () => { await Bun.sleep(30); return pod({ running: false, unresponsive: true }); }, forceRestart: async () => { restarts++; return pod(); } }, port: 4242, servesPages: async () => true, onChange: () => {} });
+  void engine.start(); await engine.restart();
+  expect([restarts, engine.facts.state]).toEqual([1, "ready"]); engine.stop();
+});
+
 test("an engine that serves no pages, or won't take this app, is a failure", async () => {
   const make = (servesPages: boolean, linkMs: number) => new Engine({ sidecar: { ensure: async () => pod(), forceRestart: async () => pod() }, port: 4242, servesPages: async () => servesPages, onChange: () => {}, linkMs });
   const a = make(false, 10_000); await a.start(); expect(a.facts.reason).toBe("noPages"); a.stop();
@@ -99,7 +121,7 @@ function controller(start: { found?: boolean; runs?: boolean; permissions?: Setu
   const engine = { facts: ready, again: async () => {}, restart: async () => {} };
   const setup = new SetupController({
     platform: "darwin", ardia, engine, ardiaFound: async () => world.found, ardiaRuns: async () => world.runs, permissions: () => world.permissions,
-    requestPermission: async () => {}, openWeb: (url) => { world.web.push(url); }, openHome: async () => { world.opened.push("home"); }, onDone: () => { world.done++; }, graceMs: 0, pollMs: 10,
+    requestPermission: async () => {}, openWeb: (url) => { world.web.push(url); }, openHome: async (home = true) => { world.opened.push(home ? "home" : "back"); }, onDone: () => { world.done++; }, graceMs: 0, pollMs: 10,
     openArdia: async (url) => { world.opened.push(url); return world.opens; },
     createWindow: () => {
       world.windows++;
@@ -148,6 +170,28 @@ test("opened from the menu when all is well, the window stays until it is closed
   setup.dispose();
 });
 
+test("another Helm in Ardia is not pushed out without a click", async () => {
+  const other = new ArdiaSetup({ userData: join(dir, "other"), pluginSource: join(dir, "source"), pageUrl: "http://helm.localhost:4244", home: dir, env: { HELM_ARDIA_CONFIG: join(dir, "config") } });
+  other.add();
+  const { ardia, setup } = controller();
+  await setup.refresh();
+  expect([ardia.added, other.inPlace]).toEqual([false, true]);
+  expect(setup.view!.steps[1]).toMatchObject({ state: "now", button: { action: { type: "addPlugin" } } });
+  await setup.act({ type: "addPlugin" });
+  expect([ardia.inPlace, other.inPlace]).toEqual([true, false]);
+  setup.dispose();
+});
+
+test("a passing problem closes the window without opening anything", async () => {
+  const { world, ardia, engine, setup } = controller();
+  await setup.refresh(); ardia.connected = true; setup.connected(true); await setup.refresh();
+  expect(world.done).toBe(1);
+  engine.facts = { state: "failed", reason: "portTaken", port: 4242 }; await setup.refresh(); setup.show(true);
+  engine.facts = ready; await setup.refresh(); await Bun.sleep(1000);
+  expect([world.closed, world.opened]).toEqual([1, ["back"]]);
+  setup.dispose();
+});
+
 test("an Ardia that doesn't open is said in the window", async () => {
   const { world, setup } = controller(); world.opens = false;
   await setup.openHelm();
@@ -161,4 +205,14 @@ test("the menu bar item has five things and no way to a window of Helm's", () =>
   expect(trayStatus({ state: "failed", port: 4242 }, true)).toBe("Helm isn't running");
   expect(trayStatus(ready, false)).toBe("Helm isn't set up yet");
   expect(trayStatus(ready, false, setupView(facts({ connected: false })))).toBe("Helm is running");
+});
+
+test("the app has two pages, and neither is Helm's interface", () => {
+  const read = (path: string) => readFileSync(join(import.meta.dir, "../..", path), "utf8");
+  const main = read("electron/main.ts");
+  expect([...main.matchAll(/loadPage\(win, "([^"]+)"/g)].map((found) => found[1]).sort()).toEqual(["background.html", "setup.html"]);
+  expect(main.match(/new BrowserWindow\(/g)).toHaveLength(2);
+  expect(main).not.toMatch(/index\.html"\)\s*,\s*\{ query|BrowserManager|page\??\.(show|focus|restore)\(/);
+  expect(read("src/background.ts")).not.toMatch(/AppShell|PopoutShell|react-dom/);
+  expect(read("src/setup.tsx") + read("src/components/SetupWindow.tsx")).not.toMatch(/useHelmStore|helmDesktop/);
 });

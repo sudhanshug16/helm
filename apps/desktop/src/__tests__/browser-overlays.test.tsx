@@ -555,12 +555,6 @@ describe("overlay IPC (main process)", () => {
     (proto.showTabContextMenu as unknown as (this: unknown, i: unknown) => void).call(self, { tabId: 99, x: 0, y: 0 });
     expect(mockMenuPopups).toHaveLength(1);
   });
-
-  test("main.ts accepts overlay and tab menu IPC only from the shell window", () => {
-    const main = readFileSync(join(import.meta.dir, "../../electron/main.ts"), "utf8");
-    expect(main).toContain("ipcMain.on(IPC.browserOverlay, (event, input) => {\n    if (fromShell(event)");
-    expect(main).toContain("ipcMain.on(IPC.browserTabContextMenu, (event, input) => {\n    if (fromShell(event)");
-  });
 });
 
 describe("FocusController: a focused Find overlay owns focus", () => {

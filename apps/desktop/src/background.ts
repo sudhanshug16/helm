@@ -4,7 +4,8 @@
  */
 import { installArdiaApp } from "./lib/ardia-app";
 import { getDesktopBridge } from "./lib/desktop-bridge";
-import { cancelDictation, handleDictationHotkey, refreshDictationMics, switchDictationMic, syncDictationShortcut } from "./lib/dictation-recorder";
+import { cancelDictation, handleDictationHotkey, isDictationRecording, refreshDictationMics, switchDictationMic, syncDictationShortcut } from "./lib/dictation-recorder";
+import { probePod } from "./lib/pod-config";
 import { installPointAskBridge, syncPointAsk } from "./lib/point-ask";
 import { installRendererDiagnostics } from "./lib/renderer-diagnostics";
 import { initRendererSentry } from "./lib/sentry";
@@ -22,9 +23,17 @@ installArdiaApp();
 installPointAskBridge();
 
 const dictation = getDesktopBridge()?.dictation;
-dictation?.onToggle(({ appName, action }) => {
+/** The event stream can take half a minute to come back, so a quiet one is not proof that helmd is gone. */
+const engineAnswers = async () => {
+  const { mode, streamOnline, origin } = useHelmStore.getState();
+  return mode === "live" && (streamOnline || (await probePod(origin, undefined, 400)).ok);
+};
+dictation?.onToggle(async ({ appName, action }) => {
   // Without helmd nothing can be transcribed. Said at once, not after someone has talked for a minute.
-  if (useHelmStore.getState().mode !== "live" && action !== "stop") { useHelmStore.getState().notify("Dictation needs Helm's engine, which isn't running."); return; }
+  if (action !== "stop" && !isDictationRecording() && !(await engineAnswers())) {
+    useHelmStore.getState().notify("Dictation needs Helm's engine, which isn't running.");
+    return;
+  }
   void handleDictationHotkey(action, { appName });
 });
 dictation?.onCancel(() => { void cancelDictation(); });

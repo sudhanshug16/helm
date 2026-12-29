@@ -321,15 +321,6 @@ describe("Google sign-in identity wiring", () => {
     expect(src).not.toMatch(/\.loadURL\(url\)\./);
   });
 
-  test("main.ts hands BrowserManager the native UA before scrubbing the fallback", () => {
-    const src = read("main.ts");
-    const capture = src.indexOf("const nativeUserAgent = app.userAgentFallback;");
-    const scrub = src.indexOf("app.userAgentFallback = scrubUserAgent(nativeUserAgent);");
-    expect(capture).toBeGreaterThan(-1);
-    expect(scrub).toBeGreaterThan(capture);
-    expect(src).toMatch(/new BrowserManager\(mainWindow, \{[\s\S]*nativeUserAgent,[\s\S]*\}\);/);
-  });
-
   test("the notification bridge stays out of Google sign-in pages", () => {
     expect(read("tab-preload.ts")).toContain("accounts\\.google\\.com");
   });

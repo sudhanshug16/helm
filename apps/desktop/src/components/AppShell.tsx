@@ -69,7 +69,7 @@ const ClipsView = lazy(() => import("../views/ClipsView").then((module) => ({ de
 /** Core workspace sections metadata (kept exported for existing tests & palette). */
 export const sections = [
   { id: "browser", label: "Browser", icon: Globe },
-  { id: "board", label: "Board", icon: LayoutGrid },
+  { id: "board", label: "Work", icon: LayoutGrid },
   { id: "apps", label: "Apps", icon: Blocks },
 ] as const satisfies readonly { id: Section; label: string; icon: LucideIcon }[];
 

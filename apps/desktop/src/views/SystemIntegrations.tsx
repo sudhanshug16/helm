@@ -20,7 +20,7 @@ import { SlackWorkspacePanel } from "../components/SlackWorkspacePanel";
 import { T3CodeIntegrationPanel } from "../components/T3CodeIntegrationPanel";
 import { cx, EmptyState, Modal, Panel, Pill, Segmented, Spinner, Toggle, useAction, type Tone } from "../components/ui";
 import { useIsDeveloperMode } from "../lib/dev-mode";
-import { activeProjects, projectById, shortTime, textLabel } from "../lib/presentation";
+import { activeProjects, connectorLabel, placeLabel, projectById, shortTime, textLabel } from "../lib/presentation";
 import { joinArgs, splitArgs } from "../lib/shell-args";
 import { defaultRoleOf, errorText, upsert, useHelmStore } from "../store/useHelmStore";
 
@@ -163,7 +163,7 @@ function MuseImportDialog({ close }: { close: () => void }) {
   const { callSystem, refreshLive } = useHelmStore(useShallow((state) => ({ callSystem: state.callSystem, refreshLive: state.refreshLive })));
   const [summary, setSummary] = useState<MuseSummary>();
   const action = useAction();
-  return <Modal title="Import Muse bundle" description="Task board, living guides (MEMORY.md, AGENTS.md, skills) and memory notes. Re-imports are idempotent; secret-looking files are refused." onClose={close} width={520}>
+  return <Modal title="Import Muse bundle" description="Tasks, living guides (MEMORY.md, AGENTS.md, skills) and memory notes. Re-imports are idempotent; secret-looking files are refused." onClose={close} width={520}>
     {summary ? <div className="flex flex-col gap-4">
       <div className="grid grid-cols-3 gap-2">{([
         ["Tasks", summary.tasksImported], ["Messages", summary.messagesImported], ["Breadcrumbs", summary.breadcrumbsImported],
@@ -307,7 +307,7 @@ function BrowserControlPanel() {
 }
 
 /** Label for a routing rule's source (`"all"` → "All sources"). */
-export const routingSourceLabel = (source: RoutingSource) => source === "all" ? "All sources" : textLabel(source);
+export const routingSourceLabel = (source: RoutingSource) => source === "all" ? "All sources" : placeLabel(source);
 
 /** Label for a routing rule's action. */
 export const routingActionLabel = (action: RoutingAction) => action === "create_task_and_wake" ? "Create task & wake" : textLabel(action);
@@ -321,7 +321,7 @@ type RuleDraft = Partial<Pick<EventRoutingRule, "name" | "source" | "matchPatter
 export function ruleDraftForEvent(event: Pick<InboundEvent, "source" | "channelOrRepo">): RuleDraft {
   const where = event.channelOrRepo.trim();
   return {
-    name: where ? `${textLabel(event.source)} ${where}` : `All ${textLabel(event.source)} events`,
+    name: where ? `${placeLabel(event.source)} ${where}` : `All ${placeLabel(event.source)} events`,
     source: event.source,
     matchPattern: where ? `${where}:**` : "**",
   };
@@ -367,7 +367,7 @@ function RoutingEditor({ rule, draft, close }: { rule?: EventRoutingRule; draft?
         </select></label>
         <label className="label">Priority<input className="field tnum" name="priority" type="number" step={1} defaultValue={rule?.priority ?? 0} /></label>
       </div>
-      {source === "all" && <p className="-mt-2 text-2xs text-fg-3">Matches external &amp; Board events. Internal lifecycle events require an explicit Internal rule to prevent wake loops.</p>}
+      {source === "all" && <p className="-mt-2 text-2xs text-fg-3">Matches external &amp; Work events. Internal lifecycle events require an explicit Internal rule to prevent wake loops.</p>}
       {source === "board" && <p className="-mt-2 text-2xs text-fg-3">Matches <span className="font-mono">&lt;project-slug-or-global&gt;:&lt;task-title&gt;</span> (e.g. <span className="font-mono">ops:**</span> or <span className="font-mono">**</span>).</p>}
       {source === "internal" && <p className="-mt-2 text-2xs text-fg-3">Matches <span className="font-mono">run.failed:**</span>, <span className="font-mono">task.overdue:**</span>, <span className="font-mono">task.status.*:**</span>, or <span className="font-mono">pod.offline:**</span>.</p>}
       <Toggle checked={enabled} onChange={setEnabled} label="Enabled" />
@@ -517,7 +517,7 @@ export function IntegrationsSettings() {
       <Panel title="Event connectors" icon={Cable} actions={<button className="btn h-6 px-2 text-xs" onClick={() => setEditConnector("new")}><Plus size={12} /> Add</button>}>
         {connectors.length ? connectors.map((item) => {
           const Icon = connectorIcons[item.kind];
-          return <Row key={item.id} icon={Icon} title={item.name} detail={`${textLabel(item.kind)}${item.lastEventAt ? ` · last event ${shortTime(item.lastEventAt)}` : ""}${item.statusMessage ? ` · ${item.statusMessage}` : ""}`}>
+          return <Row key={item.id} icon={Icon} title={connectorLabel(item)} detail={`${placeLabel(item.kind)}${item.lastEventAt ? ` · last event ${shortTime(item.lastEventAt)}` : ""}${item.statusMessage ? ` · ${item.statusMessage}` : ""}`}>
             <Pill tone={connectorTone(item)}><CircleDot size={9} />{item.enabled ? textLabel(item.status) : "Disabled"}</Pill>
             <button className="btn btn-ghost h-6 px-2 text-xs" onClick={() => setEditConnector(item)}>Edit</button></Row>;
         }) : <EmptyState compact icon={Cable} title="No connectors" action={<button className="btn h-7" onClick={() => setEditConnector("new")}><Plus size={12} /> Add connector</button>}>
@@ -545,7 +545,7 @@ export function IntegrationsSettings() {
 
     {developerMode && <Panel title="Recent events" icon={CircleDot} actions={pending > 0 && <Pill tone="warn">{pending} pending</Pill>} bodyClassName="max-h-[320px] overflow-y-auto">
       {events.length ? events.slice(0, 12).map((event) => <Row key={event.id} icon={connectorIcons[event.source as ConnectorKind] ?? Webhook}
-        title={event.summary} detail={`${textLabel(event.source)} · ${event.channelOrRepo}`}>
+        title={event.summary} detail={`${placeLabel(event.source)} · ${event.channelOrRepo}`}>
         {event.status === "pending" && roles.length > 0 && <button className="btn btn-ghost h-6 px-2 text-xs" title="Create a routing rule for events like this"
           onClick={() => setEditRule({ draft: ruleDraftForEvent(event) })}>Route…</button>}
         <Pill tone={event.status === "routed" ? "ok" : event.status === "failed" ? "bad" : "quiet"}>{textLabel(event.status)}</Pill>

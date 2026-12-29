@@ -193,7 +193,7 @@ describe("app stack vs. tab history", () => {
     // Page history inside the tab is not an app-stack step.
     expect(store().navHistory.entries).toEqual([board, browser7]);
     // The sidebar reflects only the app stack.
-    expect(navButtonState(store())).toEqual({ canBack: true, canForward: false, backLabel: "Board" });
+    expect(navButtonState(store())).toEqual({ canBack: true, canForward: false, backLabel: "Work" });
 
     expect(runNavHistory("back", store())).toBe(true);
     expect(store().section).toBe("board");
@@ -284,7 +284,7 @@ describe("app stack vs. tab history", () => {
     store().openBrowser(7);
     store().navigate("memory");
     useHelmStore.setState({ browserTabs: [tab({ tabId: 1, appId: "app_slack" })], webApps: [] });
-    expect(navButtonState(store())).toMatchObject({ canBack: true, backLabel: "Board" });
+    expect(navButtonState(store())).toMatchObject({ canBack: true, backLabel: "Work" });
     useHelmStore.setState({ overlayModalCount: 1 });
     expect(runNavHistory("back", store())).toBe(false);
     useHelmStore.setState({ overlayModalCount: 0 });
@@ -679,7 +679,7 @@ describe("sidebar header", () => {
     const html = renderToStaticMarkup(<NavHistoryButtons />);
     expect(html).not.toContain(`disabled=""`);
     expect(html).toMatch(/title="Previous view: Slack \((⌘\[|Ctrl\+\[)\)"/);
-    expect(html).toMatch(/title="Next view: Board \((⌘\]|Ctrl\+\])\)"/);
+    expect(html).toMatch(/title="Next view: Work \((⌘\]|Ctrl\+\])\)"/);
     // A Browser page that can go back / forward does not enable the sidebar on a fresh stack.
     renderState({
       section: "browser", browserTabs: [tab({ tabId: 7, canGoBack: true, canGoForward: true })], activeBrowserTabId: 7,
@@ -692,7 +692,7 @@ describe("sidebar header", () => {
 
   test("tooltip wording: scope, destination and per-OS app-stack shortcut", () => {
     const base = { canBack: true, canForward: true };
-    expect(navButtonTitle("back", { ...base, backLabel: "Board" }, true)).toBe("Previous view: Board (⌘[)");
+    expect(navButtonTitle("back", { ...base, backLabel: "Work" }, true)).toBe("Previous view: Work (⌘[)");
     expect(navButtonTitle("forward", { ...base, forwardLabel: "Slack" }, true)).toBe("Next view: Slack (⌘])");
     expect(navButtonTitle("back", { ...base, canBack: false }, false)).toBe("Previous view (Ctrl+[)");
     expect(navButtonTitle("forward", { ...base, canForward: false }, false)).toBe("Next view (Ctrl+])");

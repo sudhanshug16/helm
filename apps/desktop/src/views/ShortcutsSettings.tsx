@@ -24,7 +24,7 @@ const isMacPlatform = () => {
 
 const CORE_META: Record<NavShortcutSectionId, { label: string; icon: LucideIcon; defaultHint?: string; subtitle?: string }> = {
   browser: { label: "Browser", icon: Globe },
-  board: { label: "Board", icon: LayoutGrid },
+  board: { label: "Work", icon: LayoutGrid },
   apps: { label: "Apps", icon: Blocks },
   agents: { label: "Chat", icon: MessageSquare },
   clips: { label: "Clips", icon: Video, defaultHint: `⇧${modKey}2` },

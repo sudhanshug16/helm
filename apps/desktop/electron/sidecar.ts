@@ -387,6 +387,8 @@ export interface SidecarOptions {
 }
 
 export class Sidecar {
+  /** The app is quitting: nothing is started any more. */
+  private closing = false;
   private managed?: Managed;
   private queue: Promise<unknown> = Promise.resolve();
   private readonly port: number;
@@ -491,6 +493,7 @@ export class Sidecar {
       return status;
     }
     // Our child is alive but not healthy yet (still booting): wait for it instead of spawning again.
+    if (this.closing) return this.statusFor(false);
     if (!this.managed) {
       const binary = this.findBinary();
       if (!binary) return { bundled: false, running: false, managed: false, url: localUrl(this.port), error: "Bundled helmd binary not found." };
@@ -503,6 +506,7 @@ export class Sidecar {
     }
     const deadline = Date.now() + this.startTimeoutMs;
     for (;;) {
+      if (this.closing) return this.statusFor(false);
       const current = await this.probe(this.port);
       if (current === "healthy") return this.statusFor(true);
       const managed = this.managed;
@@ -624,9 +628,12 @@ export class Sidecar {
 
   /** App exit: stop our child, if any (never an external helmd). */
   async shutdownManaged(): Promise<void> {
+    this.closing = true;
     const managed = this.managed;
     this.managed = undefined;
     if (managed && !managed.exited) await terminate(managed, this.stopGraceMs);
+    // A restart in progress still has to finish stopping the old helmd.
+    await Promise.race([this.serial(async () => {}), sleep(this.stopGraceMs + 1500)]);
   }
 
   private spawn(binary: string): Managed {

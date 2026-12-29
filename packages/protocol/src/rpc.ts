@@ -367,7 +367,7 @@ export const DaemonSystemMethods = {
       threadId: ThreadId.optional(),
       runId: RunId.optional(),
     }),
-    "Route a task from the board.",
+    "Route a task from Work (the task board).",
   ),
   "system.update_status": method(Empty, MeshUpdateStatus, "Read installed versions and update status across the mesh."),
   "system.update_check": method(Empty, MeshUpdateStatus, "Check GitHub Releases and refresh pod update status."),
@@ -1039,7 +1039,7 @@ export const DaemonSystemMethods = {
   "activity.list": method(
     ActivityListInput.default({ limit: 25, kind: "all" }),
     ActivityListResult,
-    "What the owner is looking at now plus their recent navigation across Helm (Web Apps, Browser tabs, Board tasks, threads, Automations, Clips, …), newest first.",
+    "What the owner is looking at now plus their recent navigation across Helm (Web Apps, Browser tabs, tasks in Work, threads, Automations, Clips, …), newest first.",
   ),
   "activity.clear": method(
     z.object({}).default({}),
@@ -1132,7 +1132,7 @@ export const RpcMethods = {
       query: z.string().optional(),
     }),
     pageOut(Task).extend({ counts: z.record(TaskStatus, z.number().int().nonnegative()).optional() }),
-    "List tasks with optional filters and board-wide status counts.",
+    "List tasks with optional filters and status counts across Work.",
   ),
   "tasks.get": method(
     z.union([z.object({ id: TaskId }), z.object({ key: TaskKey })]),

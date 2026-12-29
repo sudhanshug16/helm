@@ -89,7 +89,7 @@ describe("deriveActivityView", () => {
       .toEqual({ kind: "browser_tab", section: "browser", title: "PR #12", tabId: 9, url: "https://github.com/acme/helm/pull/12" });
     expect(deriveActivityView(snapshot({ section: "browser", activeBrowserTabId: 10 }))).toBeUndefined();
     expect(deriveActivityView(snapshot({ section: "board" })))
-      .toEqual({ kind: "board", section: "board", title: "Board" });
+      .toEqual({ kind: "board", section: "board", title: "Work" });
     expect(deriveActivityView(snapshot({ section: "board", taskId: "task_01" as never }))).toEqual({
       kind: "task", section: "board", title: "Fix refund webhook", subtitle: "T-12", entityId: "task_01", projectId: "prj_core",
     });

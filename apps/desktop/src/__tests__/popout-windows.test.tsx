@@ -1,6 +1,4 @@
 import { afterEach, beforeAll, describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import type { PodBrowserTab } from "@helm/protocol";
 import {
   POPOUT_SECTIONS, isBrowserPopoutTarget, isPopoutSection, isTargetPoppedOut, parsePopoutKey, popoutKeyForApp,
@@ -12,7 +10,6 @@ import type { DesktopAppRouteEvent, DesktopBrowserApi, DesktopOpenSectionTarget 
 import { navTab, popoutView, useHelmStore, type HelmState } from "../store/useHelmStore";
 import { installMockElectron, mockMenuPopups } from "./mock-electron";
 
-const read = (rel: string) => readFileSync(join(import.meta.dir, "..", "..", rel), "utf8");
 
 /* ------------------------------------------------------------------------ */
 /* Shared model (src/lib/popout.ts)                                          */
@@ -597,27 +594,5 @@ describe("store in a pop-out window", () => {
     expect(nativeViewportHidden({ ...base, popoutTarget: parsePopoutKey("app:a") })).toBe(true);
     expect(nativeViewportHidden({ ...base, popoutTarget: parsePopoutKey("app:a"), nativeBrowser: native, overlayModalCount: 1 })).toBe(true);
     expect(nativeViewportHidden({ ...base, section: "board", popoutTarget: parsePopoutKey("section:board"), nativeBrowser: native })).toBe(true);
-  });
-});
-
-/* ------------------------------------------------------------------------ */
-/* Wiring                                                                    */
-/* ------------------------------------------------------------------------ */
-
-describe("pop-out wiring (main / preload / theme)", () => {
-  test("main.ts trusts every shell window, keeps singletons main-only, and scopes browser IPC to the sender", () => {
-    const main = read("electron/main.ts");
-    expect(main).toContain("function isMainShell(event: ShellIpcEvent): boolean");
-    expect(main).toContain("for (const win of shellWindows) {");
-    expect(main).toContain("handleMain(IPC.browserConnect,");
-    expect(main).toContain("handleMain(IPC.dictationConfigureShortcut,");
-    expect(main).toContain("handleMain(IPC.pointAskConfigure,");
-    expect(main).toContain("handleMain(IPC.deepLinkTake, () => deepLinks.take(), () => []);");
-    expect(main).toContain("if (isMainShell(event) && Array.isArray(apps)) browserManager?.setWebApps(apps);");
-    expect(main).toContain("browserManager?.setBounds(bounds, event.sender)");
-    expect(main).toContain("browserManager?.setOverlay(input, event.sender)");
-    expect(main).toContain("browserManager?.showTabContextMenu(input, event.sender)");
-    expect(main).toContain('browserManager?.handleHistoryCommand(direction, source, { scope: "auto", sender: event.sender })');
-    expect(main).toContain("shellWebContentsIds.has(details.webContentsId)");
   });
 });

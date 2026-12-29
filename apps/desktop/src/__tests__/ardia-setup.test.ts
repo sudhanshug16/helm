@@ -86,6 +86,15 @@ test("what the person did once is remembered, and adding again asks for the swit
   expect([setup().turnedOn, setup().permissionsSeen, setup().loginSet]).toEqual([false, true, true]);
 });
 
+test("someone who used Helm in Ardia before keeps what they chose", () => {
+  setup().add();
+  const file = join(dir, "user/ardia.json"), saved = JSON.parse(readFileSync(file, "utf8"));
+  writeFileSync(file, JSON.stringify({ ...saved, mode: true, login: false }));
+  expect([setup().turnedOn, setup().loginSet, setup().inPlace]).toEqual([true, true, true]);
+  writeFileSync(file, JSON.stringify({ ...saved, mode: false }));
+  expect([setup().turnedOn, setup().loginSet]).toEqual([false, false]);
+});
+
 test("finds Ardia and its config folder where Ardia looks", () => {
   expect(ardiaConfigDir("/h", {})).toBe("/h/.config/ardia");
   expect(ardiaConfigDir("/h", { XDG_CONFIG_HOME: "/x" })).toBe("/x/ardia");

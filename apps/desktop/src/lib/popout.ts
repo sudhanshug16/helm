@@ -20,7 +20,7 @@ export type PopoutTarget =
 export const POPOUT_QUERY_PARAM = "popout";
 
 const SECTION_LABELS: Record<PopoutSectionId, string> = {
-  browser: "Browser", board: "Board", apps: "Apps", agents: "Chat", clips: "Clips", memory: "Memory", settings: "Settings",
+  browser: "Browser", board: "Work", apps: "Apps", agents: "Chat", clips: "Clips", memory: "Memory", settings: "Settings",
 };
 
 export const popoutKeyForApp = (appId: string): PopoutKey => `app:${appId}`;

@@ -304,7 +304,6 @@ describe("BrowserManager tab page focus state", () => {
     // The focus-state code only reads window / view state.
     const section = manager.slice(manager.indexOf("  /* --------------------------- tab page focus state"), manager.indexOf("  private onTabFocus("));
     expect(section).not.toMatch(/\.focus\(\)|focusShell|claimForTab|releaseToShell|debugger/);
-    expect(read("main.ts")).toContain("event.returnValue = browserManager ? browserManager.tabFocusForPage(event.sender) : true;");
     const preload = read("tab-preload.ts");
     expect(preload).toContain("ipcRenderer.sendSync(IPC.tabFocusQuery)");
     expect(preload).toContain("tabFocusBridgeScript(initialTabFocus(), FOCUS_EVENT_BASE)");

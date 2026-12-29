@@ -32,13 +32,24 @@ export class Engine {
   private stopped = false;
   private linked = false;
   private linkLostAt = Date.now();
+  private misses = 0;
+  private running = false;
+  private pid?: number;
+  /** When a new helmd was seen, in the last minute. */
+  private starts: number[] = [];
 
   constructor(private readonly opts: EngineOptions) { this.facts = { state: "starting", port: opts.port }; }
 
   start(): Promise<void> { return this.look(() => this.opts.sidecar.ensure()); }
   /** The person asked: from the start, without the wait that repeated failures built up. */
-  again(): Promise<void> { this.failures = 0; return this.start(); }
-  restart(): Promise<void> { this.failures = 0; return this.look(() => this.opts.sidecar.forceRestart()); }
+  again(): Promise<void> { this.failures = 0; this.starts = []; return this.start(); }
+  async restart(): Promise<void> {
+    this.failures = 0;
+    this.starts = [];
+    // Never lost in a check that is just running.
+    while (this.busy) await this.busy;
+    return this.look(() => this.opts.sidecar.forceRestart());
+  }
   stop(): void { this.stopped = true; clearTimeout(this.timer); }
 
   /** The app's own link to helmd came up or went down. Down is the first sign of a crash, so look at once. */
@@ -46,7 +57,8 @@ export class Engine {
     if (up === this.linked) return;
     this.linked = up;
     if (!up) this.linkLostAt = Date.now();
-    if (!this.busy) this.next(up ? 0 : 200);
+    // While it keeps failing, the longer waits stand.
+    if (!this.busy && (up || this.facts.state === "ready")) this.next(up ? 0 : 200);
   }
 
   private look(run: () => Promise<LocalPodStatus>): Promise<void> {
@@ -62,8 +74,11 @@ export class Engine {
       }
       this.busy = undefined;
       if (this.stopped) return;
-      this.set(next);
       const { watchMs = 5000, retryMs = 2000, maxRetryMs = 60_000 } = this.opts;
+      // A helmd that is busy for a moment is not a broken one. Only the third silence in a row counts.
+      if (this.facts.state === "ready" && (next.reason === "noPages" || next.reason === "stuck") && ++this.misses < 3) { this.next(retryMs); return; }
+      this.misses = 0;
+      this.set(next);
       this.failures = next.state === "failed" ? this.failures + 1 : 0;
       // A crashing helmd is started again, each time after a longer wait. Someone else's port is only looked at.
       this.next(next.state === "failed" ? Math.min(retryMs * 2 ** (this.failures - 1), next.reason === "stopped" ? maxRetryMs : 10_000) : watchMs);
@@ -72,7 +87,14 @@ export class Engine {
 
   private async judge(status: LocalPodStatus): Promise<EngineFacts> {
     const { port, linkMs = 20_000 } = this.opts;
+    if (!status.running) this.running = false;
     if (!status.running) return { state: "failed", reason: engineReason(status), port, ...(status.blockingCommand && { holder: status.blockingCommand }) };
+    // The link has its time from when helmd is there.
+    if (!this.running) { this.running = true; if (!this.linked) this.linkLostAt = Date.now(); }
+    if (status.pid !== undefined && status.pid !== this.pid) { this.pid = status.pid; this.starts.push(Date.now()); }
+    this.starts = this.starts.filter((at) => Date.now() - at < 60_000);
+    // It comes up and dies, again and again.
+    if (this.starts.length > 3) return { state: "failed", reason: "stopped", port };
     if (!(await this.opts.servesPages())) return { state: "failed", reason: "noPages", port };
     if (!this.linked && Date.now() - this.linkLostAt > linkMs) return { state: "failed", reason: "refused", port };
     return { state: "ready", port };

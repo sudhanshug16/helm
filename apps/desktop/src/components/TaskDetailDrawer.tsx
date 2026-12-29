@@ -421,7 +421,7 @@ export function TaskDetailDrawer({ id, initial, onClose, onNavigate, canPrev, ca
       className="absolute inset-y-0 -left-[4px] z-30"
     />
     <header className="flex h-[52px] shrink-0 items-center gap-2 border-b border-line pr-[calc(0.75rem+var(--wc-pad,0px))] pl-5">
-      <span className="text-sm text-fg-3">Board</span><ChevronRight size={13} className="text-fg-3" />
+      <span className="text-sm text-fg-3">Work</span><ChevronRight size={13} className="text-fg-3" />
       {task && <TaskStatusMenu task={task} size={13} onChanged={editor.syncTask} />}
       <CopyKey taskKey={task?.key} />
       <TaskT3HeaderPill taskId={id} />
@@ -575,7 +575,7 @@ export function TaskTopPanel({
         </button>
       )}
       {onOpenSheet && <button type="button" className="icon-btn size-7" aria-label="Open full sheet" title="Open full sheet" onClick={onOpenSheet}><Maximize2 size={13} /></button>}
-      {onOpenBoard && <button type="button" className="icon-btn size-7" aria-label="Open in Board" title="Open in Board" onClick={onOpenBoard}><ArrowUpRight size={14} /></button>}
+      {onOpenBoard && <button type="button" className="icon-btn size-7" aria-label="Open in Work" title="Open in Work" onClick={onOpenBoard}><ArrowUpRight size={14} /></button>}
       {sideChat && <>
         <TaskLinkPicker threadId={sideChat.id} currentTaskId={id} label="Change task" className="icon-btn size-7"><Replace size={13} /></TaskLinkPicker>
         <button type="button" className="icon-btn size-7" aria-label="Unlink task" title="Unlink task" data-unlink-task disabled={unlinking.busy}

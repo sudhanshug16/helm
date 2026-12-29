@@ -116,10 +116,11 @@ export class ArdiaSetup {
     this.configDir = ardiaConfigDir(opts.home, opts.env);
     this.saved = { added: false };
     try {
-      const raw = JSON.parse(readFileSync(this.file, "utf8")) as Partial<Saved>;
+      const raw = JSON.parse(readFileSync(this.file, "utf8")) as Partial<Saved> & { mode?: unknown; login?: unknown };
       this.saved = {
         added: raw.added === true,
-        ...(raw.turnedOn === true && { turnedOn: true }), ...(raw.permissionsSeen === true && { permissionsSeen: true }), ...(raw.loginSet === true && { loginSet: true }),
+        // `mode` and `login` come from the version that still had a window: Helm was in use in Ardia then.
+        ...((raw.turnedOn === true || (raw.added === true && raw.mode === true)) && { turnedOn: true }), ...(raw.permissionsSeen === true && { permissionsSeen: true }), ...((raw.loginSet === true || (raw.mode === true && raw.login === false)) && { loginSet: true }),
         ...(typeof raw.key === "string" && { key: raw.key }), ...(raw.files && typeof raw.files === "object" && { files: raw.files }),
       };
     } catch { /* never added */ }
@@ -143,6 +144,15 @@ export class ArdiaSetup {
 
   /** Ardia still has what this app put there: the plugin, and the file that says where this app's helmd is. */
   get inPlace(): boolean { return this.saved.added && this.copy() !== "none" && this.addressIsOurs(); }
+
+  /** Another Helm on this computer (another port) is in Ardia. */
+  get takenByAnother(): boolean {
+    if (this.copy() === "none") return false;
+    try {
+      const { url } = JSON.parse(readFileSync(this.addressFile, "utf8")) as { url?: unknown };
+      return typeof url === "string" && url !== this.opts.pageUrl;
+    } catch { return false; }
+  }
 
   private addressIsOurs(): boolean {
     try {

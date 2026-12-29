@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { ChevronDown, Eye, EyeOff, KeyRound, Trash2 } from "lucide-react";
 import { ConnectorKind, type ConnectorConfig } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
-import { textLabel } from "../lib/presentation";
+import { connectorLabel, placeLabel, storedConnectorName } from "../lib/presentation";
 import { upsert, useHelmStore } from "../store/useHelmStore";
 import { cx, Modal, Pill, Segmented, Spinner, Toggle, useAction } from "./ui";
 
@@ -155,7 +155,7 @@ export function ConnectorEditor({ connector, close }: { connector?: ConnectorCon
     call: state.call, callSystem: state.callSystem, origin: state.origin, notify: state.notify,
   })));
   const initial = (connector?.config ?? {}) as Record<string, unknown>;
-  const [name, setName] = useState(connector?.name ?? "");
+  const [name, setName] = useState(connector ? connectorLabel(connector) : "");
   const [kind, setKind] = useState<ConnectorKind>(connector?.kind ?? "slack");
   const [enabled, setEnabled] = useState(connector?.enabled ?? true);
   const [secrets, setSecrets] = useState<string[]>([]);
@@ -209,7 +209,7 @@ export function ConnectorEditor({ connector, close }: { connector?: ConnectorCon
   }
 
   return <Modal
-    title={connector ? `Edit ${connector.name}` : "Add connector"}
+    title={connector ? `Edit ${connectorLabel(connector)}` : "Add connector"}
     description="Connect Slack, GitHub, webhooks, cron, or Android to Helm's zero-LLM event bus."
     onClose={close}
     width={560}
@@ -234,9 +234,9 @@ export function ConnectorEditor({ connector, close }: { connector?: ConnectorCon
             webhook: { secret: whSecret },
           });
         }
-        const trimmedName = name.trim() || textLabel(kind);
+        const trimmedName = name.trim() || placeLabel(kind);
         const result = await call("connectors.upsert", {
-          connector: { id: connector?.id, kind, name: trimmedName, enabled, config },
+          connector: { id: connector?.id, kind, name: storedConnectorName(kind, trimmedName), enabled, config },
         });
         useHelmStore.setState((state) => ({ connectors: upsert(state.connectors, result.connector) }));
         notify(`${trimmedName} saved`);
@@ -245,15 +245,15 @@ export function ConnectorEditor({ connector, close }: { connector?: ConnectorCon
     }}>
       <div className="grid grid-cols-2 gap-3">
         <label className="label">Name
-          <input className="field" autoFocus required value={name} onChange={(e) => setName(e.target.value)} placeholder={`Team ${textLabel(kind)}`} />
+          <input className="field" autoFocus required value={name} onChange={(e) => setName(e.target.value)} placeholder={`Team ${placeLabel(kind)}`} />
         </label>
         <label className="label">Kind
           <select className="field" value={kind} disabled={!!connector} onChange={(e) => {
             const nextKind = ConnectorKind.parse(e.target.value);
             setKind(nextKind);
-            if (!name.trim()) setName(textLabel(nextKind));
+            if (!name.trim()) setName(placeLabel(nextKind));
           }}>
-            {ConnectorKind.options.map((item) => <option key={item} value={item}>{textLabel(item)}</option>)}
+            {ConnectorKind.options.map((item) => <option key={item} value={item}>{placeLabel(item)}</option>)}
           </select>
         </label>
       </div>
@@ -427,7 +427,7 @@ export function ConnectorEditor({ connector, close }: { connector?: ConnectorCon
           ? <button type="button" className="btn btn-danger" disabled={action.busy} onClick={() => void action.run(async () => {
             await call("connectors.delete", { id: connector.id });
             useHelmStore.setState((state) => ({ connectors: state.connectors.filter((c) => c.id !== connector.id) }));
-            notify(`Deleted ${connector.name}`);
+            notify(`Deleted ${connectorLabel(connector)}`);
             close();
           })}><Trash2 size={13} /> Confirm delete</button>
           : <button type="button" className="btn btn-ghost text-fg-3 hover:text-bad" onClick={() => setConfirmDelete(true)}><Trash2 size={13} /> Delete</button>)}

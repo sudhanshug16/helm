@@ -251,7 +251,7 @@ export function BoardView({ addFocus }: { addFocus: number }) {
 
   // `relative`: the task sheet docks inside the Board, so the sidebar and every other section stay usable.
   return <div className="relative flex min-h-0 flex-1 flex-col">
-    <ViewHeader title="Board" icon={LayoutGrid}>
+    <ViewHeader title="Work" icon={LayoutGrid}>
       <label className="relative block">
         <Search size={13} className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-fg-3" />
         <input id="board-filter" aria-label="Filter tasks" className="field h-7 w-32 pr-7 pl-7 text-sm transition-[width] focus:w-52 md:w-52" placeholder="Filter tasks" value={filter}
@@ -260,7 +260,7 @@ export function BoardView({ addFocus }: { addFocus: number }) {
           : <span className="pointer-events-none absolute top-1/2 right-1.5 -translate-y-1/2"><Kbd>/</Kbd></span>}
       </label>
       <Segmented label="Layout" value={view} onChange={(next) => { remember(); setView(next); }} options={[
-        { value: "board", label: <Columns3 size={13} />, title: "Board" },
+        { value: "board", label: <Columns3 size={13} />, title: "Columns" },
         { value: "list", label: <Rows3 size={13} />, title: "List" },
       ]} />
       <button className="btn btn-primary" onClick={() => startAdd("dispatch")} title="New task (C)"><Plus size={13} strokeWidth={2.2} /> New task <span className="ml-0.5 rounded-[3px] bg-primary-ink/10 px-1 text-2xs opacity-70">C</span></button>

@@ -316,7 +316,7 @@ describe("Right-edge TimelineMinimap", () => {
       attachments: [],
     })).toBe("Ship v2 now");
     expect(minimapExcerpt({
-      content: "Check this view\n\n<helm_view_context>\nViewing in Helm: Board\n</helm_view_context>",
+      content: "Check this view\n\n<helm_view_context>\nViewing in Helm: Work\n</helm_view_context>",
       attachments: [],
     })).toBe("Check this view");
     // Citation-only message (sent via Send ⌘↵ from comment editor) shows comment/text, never raw JSON.

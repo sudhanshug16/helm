@@ -315,6 +315,26 @@ test("a chat's browser tab has its messages the moment it goes live, and picks u
   } finally { globalThis.window = before; pod.stop(); }
 });
 
+test("the app's hidden page connects to its own helmd and writes nobody's saved token or choice away", async () => {
+  const pod = mockPod(), before = globalThis.window, written: string[] = [];
+  const saved = { version: 1, mode: "pinned", pinnedUrl: "http://studio.example:4242", meshToken: "mesh", pods: [{ podId: "pod_far", name: "Studio", baseUrl: "http://studio.example:4242", token: "by-hand" }] };
+  globalThis.window = {
+    ...before, location: { pathname: "/dist/background.html", search: `?helmd=${encodeURIComponent(pod.origin)}`, hash: "" },
+    helmDesktop: { platform: "darwin", pods: { read: async () => structuredClone(saved), write: async (text: string) => { written.push(text); } } },
+  } as unknown as typeof globalThis.window;
+  try {
+    await useHelmStore.getState().start();
+    const live = await waitFor(() => useHelmStore.getState().mode === "live" && useHelmStore.getState(), "live");
+    expect(live.origin).toBe(pod.origin);
+    await waitFor(() => written.length > 0, "saved");
+    for (const text of written) {
+      const now = JSON.parse(text);
+      expect(now).toMatchObject({ mode: "pinned", pinnedUrl: saved.pinnedUrl, meshToken: "mesh" });
+      expect(now.pods.find((item: { podId: string }) => item.podId === "pod_far")).toMatchObject({ token: "by-hand" });
+    }
+  } finally { useHelmStore.getState().stop(); globalThis.window = before; pod.stop(); }
+});
+
 test("a token-protected pod reports unauthorized without retry loops and connects with the pairing token", async () => {
   const pod = mockPod({ token: "pair-123" });
   try {

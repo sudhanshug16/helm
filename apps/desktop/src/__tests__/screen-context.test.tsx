@@ -65,7 +65,7 @@ describe("<helm_point_context> for a whole screen", () => {
     expect(pointSummary(os({ appName: "Slack", windowTitle: "slack", snippet: "ship it" }))).toBe('Slack · "ship it"');
     expect(pointSummary(os({ appName: "Finder" }))).toBe("Finder");
     expect(pointSummary(os({ appName: "Notes", windowTitle: "Why I left Notes" }))).toBe('Notes · "Why I left Notes"');
-    expect(pointSummary({ kind: "screen", source: "helm-shell", bounds: osScreen.bounds, appName: "Helm", windowTitle: "Board" })).toBe("Helm · Board");
+    expect(pointSummary({ kind: "screen", source: "helm-shell", bounds: osScreen.bounds, appName: "Helm", windowTitle: "Work" })).toBe("Helm · Work");
     expect(pointSummary(os({}))).toBe("Screen");
     expect(pointContextLabel(os({}))).toBe("Screen");
     expect(pointIconKind(os({}))).toBe("region");
@@ -116,8 +116,8 @@ describe("helper `front` command", () => {
     const rect = { x: 10, y: 20, width: 300, height: 200 };
     expect(targetFromDomScreen(null, { kind: "tab", rect, tabId: 3, title: "Orders", url: "https://www.shop.test/a" }))
       .toEqual({ kind: "screen", source: "helm-tab", bounds: rect, appName: "shop.test", windowTitle: "Orders", tabId: 3, url: "https://www.shop.test/a" });
-    expect(targetFromDomScreen({ title: "Helm", heading: "Board", url: "file:///x" }, { kind: "shell", rect }))
-      .toEqual({ kind: "screen", source: "helm-shell", bounds: rect, appName: "Helm", windowTitle: "Board" });
+    expect(targetFromDomScreen({ title: "Helm", heading: "Work", url: "file:///x" }, { kind: "shell", rect }))
+      .toEqual({ kind: "screen", source: "helm-shell", bounds: rect, appName: "Helm", windowTitle: "Work" });
     expect(targetFromFrontWindow({}, rect)).toEqual({ kind: "screen", source: "os", bounds: rect });
   });
 });
@@ -154,11 +154,11 @@ describe("buildDomScreenContextScript", () => {
 
   test("reads what is on screen: dialogs, then main, then the rest", () => {
     const result = read(`
-      <nav><a aria-current="page" title="Board  ⌘2">Board 3</a></nav>
+      <nav><a aria-current="page" title="Work  ⌘2">Work 3</a></nav>
       <main><h1>Orders</h1><p>Order   #4821\n refunded</p><p data-y="900" data-h="40">Below the fold</p></main>
       <div role="dialog"><p>Delete this order?</p></div>`);
-    expect(result).toMatchObject({ title: "Orders", url: "https://shop.test/orders", heading: "Board", selection: "" });
-    expect(result.contextText.split("\n")).toEqual(["Delete this order?", "Orders", "Order #4821 refunded", "Board 3"]);
+    expect(result).toMatchObject({ title: "Orders", url: "https://shop.test/orders", heading: "Work", selection: "" });
+    expect(result.contextText.split("\n")).toEqual(["Delete this order?", "Orders", "Order #4821 refunded", "Work 3"]);
   });
 
   test("leaves out scripts, hidden and aria-hidden content, and secrets", () => {
@@ -369,10 +369,10 @@ describe("⌘J attaches what is on screen", () => {
 
   test("Helm's own page, in the main window and in a pop-out", async () => {
     for (const focused of ["main", "popout"] as const) {
-      const h = harness({ focused, page: () => ({ title: "Helm", heading: "Board", contextText: "To do 4" }) });
+      const h = harness({ focused, page: () => ({ title: "Helm", heading: "Work", contextText: "To do 4" }) });
       await h.manager.start();
       await h.settled();
-      expect(h.state()).toMatchObject({ kind: "screen", appLabel: "Helm", summary: "Helm · Board", icon: "helm" });
+      expect(h.state()).toMatchObject({ kind: "screen", appLabel: "Helm", summary: "Helm · Work", icon: "helm" });
       const page = h[focused].webContents;
       expect(page.scripts[0]).toStartWith("main:");
       expect(page.captures).toHaveLength(1);

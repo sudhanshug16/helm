@@ -560,7 +560,7 @@ export function GithubIntegrationPanel({
           disabled={busy}
           onChange={(autoShipOnMerge) => patchBehavior({ autoShipOnMerge })}
           label="Auto-ship linked task on PR merge"
-          description="Move the linked Board task to Shipped automatically when its PR merges."
+          description="Move the linked task to Shipped automatically when its PR merges."
         />
         <Toggle
           name="github-wake-on-merge"

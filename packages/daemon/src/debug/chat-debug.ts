@@ -311,7 +311,7 @@ export function registerDebugTools(registry: ToolRegistry, d: HelmDaemon): void 
     name: "helm_debug_chat",
     title: "Inspect a Helm chat (debug link)",
     description:
-      "Inspect exactly what happened in one Helm chat from its debug link: helm://chat/thread/<threadId> (Agent thread / Board task) or helm://chat/studio/<appId> (Studio App Editor chat); a raw thread id, run id or App id also works. Returns a redacted report: agent model / harness, the active run with streamed text and the tool call currently in flight (or Studio's live phase, elapsed time and underlying error), recent runs, the transcript with tool inputs / outputs / errors / durations, pending decisions and secret cards, and matching helmd log lines. Read-only.",
+      "Inspect exactly what happened in one Helm chat from its debug link: helm://chat/thread/<threadId> (Agent thread / task in Work) or helm://chat/studio/<appId> (Studio App Editor chat); a raw thread id, run id or App id also works. Returns a redacted report: agent model / harness, the active run with streamed text and the tool call currently in flight (or Studio's live phase, elapsed time and underlying error), recent runs, the transcript with tool inputs / outputs / errors / durations, pending decisions and secret cards, and matching helmd log lines. Read-only.",
     input: z.object({
       ref: z.string().trim().min(1).max(512).describe("helm://chat/... link, thread id, run id, or Studio App id"),
       format: z.enum(["markdown", "json"]).default("markdown").describe("markdown (default, best for reading) or json (the structured snapshot)"),

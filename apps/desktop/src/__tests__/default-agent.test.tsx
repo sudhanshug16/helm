@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { DEFAULT_MAIN_AGENT_ID, helmAgentTemplate, newId, nowIso, type AgentId, type AgentRole, type AgentRoleTemplate } from "@helm/protocol";
 import { applyEvent, defaultRoleOf, snapshot, useHelmStore } from "../store/useHelmStore";
+import { connectorLabel, storedConnectorName } from "../lib/presentation";
 import { routingSourceLabel, ruleDraftForEvent } from "../views/SystemIntegrations";
 
 const HELM_ROLE = helmAgentTemplate();
@@ -53,10 +54,16 @@ describe("routing UI helpers", () => {
   test("'all' renders as All sources", () => {
     expect(routingSourceLabel("all")).toBe("All sources");
     expect(routingSourceLabel("slack")).toBe("Slack");
+    expect(routingSourceLabel("board")).toBe("Work");
   });
 
   test("Route… pre-fills source and a channel glob from a Pending event", () => {
     expect(ruleDraftForEvent({ source: "slack", channelOrRepo: "#support" })).toEqual({ name: "Slack #support", source: "slack", matchPattern: "#support:**" });
+    expect(ruleDraftForEvent({ source: "board", channelOrRepo: "global" })).toEqual({ name: "Work global", source: "board", matchPattern: "global:**" });
+    // helmd finds its own connector by the stored name.
+    expect(connectorLabel({ kind: "board", name: "Board" })).toBe("Work");
+    expect(storedConnectorName("board", "Work")).toBe("Board");
+    expect([connectorLabel({ kind: "slack", name: "Board" }), storedConnectorName("slack", "Work")]).toEqual(["Board", "Work"]);
     expect(ruleDraftForEvent({ source: "cron", channelOrRepo: "" })).toEqual({ name: "All Cron events", source: "cron", matchPattern: "**" });
   });
 });

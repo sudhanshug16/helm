@@ -254,7 +254,7 @@ describe("TaskTopPanel", () => {
     expect(html).toContain("Pull request &amp; gates");
     expect(html).toContain(">#812</span>");
     expect(html).toContain("abcdef123456");
-    for (const label of ['aria-label="Open in Board"', 'aria-label="Open full sheet"', 'aria-label="Collapse task details"', 'aria-label="Copy T-499"']) expect(html).toContain(label);
+    for (const label of ['aria-label="Open in Work"', 'aria-label="Open full sheet"', 'aria-label="Collapse task details"', 'aria-label="Copy T-499"']) expect(html).toContain(label);
   });
 
   test("a PR without a head SHA still renders its gates", () => {

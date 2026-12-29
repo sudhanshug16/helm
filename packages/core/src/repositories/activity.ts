@@ -209,6 +209,8 @@ export class UserActivityRepository {
           OR lower(COALESCE(app_name, '')) LIKE ? ESCAPE '\\' OR lower(COALESCE(entity_id, '')) LIKE ? ESCAPE '\\')`,
       );
       params.push(like, like, like, like, like);
+      // Work was called the Board: either name finds visits stored under the other.
+      if (/^(?:the )?(?:task )?(?:board|work)$/i.test(query)) where.push(`(${where.pop()} OR kind = 'board')`);
     }
     const limit = Math.min(Math.max(1, Math.floor(q.limit ?? ACTIVITY_LIST_DEFAULT_LIMIT)), ACTIVITY_LIST_MAX_LIMIT);
     const rows = this.ctx.db.all<ActivityRow>(

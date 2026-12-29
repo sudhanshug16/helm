@@ -238,7 +238,7 @@ export function NavScopeFrame({ children, collapsed = false }: { children: React
 
 const SECTION_META = {
   browser: { label: "Browser", icon: Globe },
-  board: { label: "Board", icon: LayoutGrid },
+  board: { label: "Work", icon: LayoutGrid },
   apps: { label: "Apps", icon: Blocks },
 } as const;
 

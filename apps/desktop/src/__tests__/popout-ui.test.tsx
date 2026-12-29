@@ -282,16 +282,16 @@ describe("top bar & ViewHeader pop-out controls", () => {
   test("without a pop-out bridge: no pop-out marks or header buttons", () => {
     renderState({ mode: "live", webApps: [slackApp], sidebarOrder: [] });
     expect(canPopOut(useHelmStore.getState())).toBe(false);
-    expect(html(<ViewHeader title="Board" />)).not.toContain("data-header-popout");
+    expect(html(<ViewHeader title="Work" />)).not.toContain("data-header-popout");
   });
 
   test("ViewHeader pops its section out from the main window only", () => {
     renderState({ mode: "live", section: "board", nativeBrowser: fakeNative });
-    expect(html(<ViewHeader title="Board" />)).toContain('data-header-popout="section:board"');
+    expect(html(<ViewHeader title="Work" />)).toContain('data-header-popout="section:board"');
     renderState({ section: "agents" });
     expect(html(<ViewHeader title="Chat" />)).not.toContain("data-header-popout");
     renderState({ section: "board", popoutTarget: target("section:board") });
-    expect(html(<ViewHeader title="Board" />)).not.toContain("data-header-popout");
+    expect(html(<ViewHeader title="Work" />)).not.toContain("data-header-popout");
   });
 });
 
@@ -383,7 +383,7 @@ describe("PopoutShell", () => {
     renderState({ mode: "live", section: "board", popoutTarget: board, streamOnline: true });
     const live = html(<PopoutShell target={board} />);
     expect(live).toMatch(/data-popout-titlebar="section:board" class="[^"]*h-\[40px\]/);
-    expect(live).toContain(">Board</span>");
+    expect(live).toContain(">Work</span>");
     expect(live).toContain("Live");
     expect(live).toContain("Dock back into Helm");
     expect(live).not.toContain("data-popped-out");

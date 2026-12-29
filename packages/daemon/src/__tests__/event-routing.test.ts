@@ -28,7 +28,7 @@ test("board.dispatch routes the same card, applies projects, reuses its thread, 
     });
     expect(core.getThread(dispatch.threadId)).toMatchObject({ taskId: task.id, kind: "task_thread", roleId: agent.id });
     expect(core.runs.get(dispatch.runId)).toMatchObject({ agentId: agent.id, taskId: task.id, threadId: dispatch.threadId, triggerEventId: dispatch.event.id });
-    expect(core.listThreadMessages(dispatch.threadId).items.map((m) => m.content)).toContain("[board global] Please investigate");
+    expect(core.listThreadMessages(dispatch.threadId).items.map((m) => m.content)).toContain("[work global] Please investigate");
 
     const otherProject = core.createProject({ name: "Other" });
     core.upsertRoutingRule({ rule: { ...rule, action: "wake_role", projectId: otherProject.id, matchPattern: "support:**" } });
@@ -40,7 +40,7 @@ test("board.dispatch routes the same card, applies projects, reuses its thread, 
     });
     expect(again.runId).toBeDefined();
     expect(again.event.dedupeKey).not.toBe(dispatch.event.dedupeKey);
-    expect(core.listThreadMessages(dispatch.threadId).items.map((m) => m.content)).toContain("[board support] Details");
+    expect(core.listThreadMessages(dispatch.threadId).items.map((m) => m.content)).toContain("[work support] Details");
 
     core.upsertRoutingRule({ rule: { ...rule, action: "ignore" } });
     const ignored = await t.rpc("board.dispatch", { taskId: task.id });

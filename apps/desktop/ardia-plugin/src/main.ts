@@ -1,5 +1,5 @@
 import { bindAction, command, registerSlot, unregister } from "ardia/chrome";
-import { activate, active, activeChanged, closed as tabClosed, close, list, open, opened, restoreLayout, updated } from "ardia/tabs";
+import { activate, active, activeChanged, closed as tabClosed, close, layout, list, open, opened, restoreLayout, updated } from "ardia/tabs";
 import { call } from "ardia/browser";
 import { changed } from "ardia/state";
 import { changed as themeChanged } from "ardia/theme";
@@ -13,7 +13,8 @@ import { offerAsk, refreshAsk } from "./ask";
 import { themePages } from "./page-theme";
 import { helm } from "./store";
 
-type Tab = { id: string; url: string; title: string; private: boolean; windowId: string; profile: string };
+type Tab = { id: string; url: string; title: string; private: boolean; windowId: string; profile: string; pinKind: "tile" | "row" | null; asleep: boolean; unloaded: boolean };
+type Saved = { id: string; title: string; customTitle: string | null; pinKind: "tile" | "row" | null; folderId: string | null; favicon: string | null; homeUrl: string | null };
 
 /** tab id -> chat id, for every open chat tab. */
 const chats = new Map<string, string>();
@@ -53,7 +54,8 @@ function track(tab: Tab) {
   if (chat === undefined) return;
   chats.set(tab.id, chat);
   if (chat === "new") return;
-  if (thread?.status === "archived") kept.add(chat);
+  // Only active chats are loaded, so an unknown one may be archived too. Known as active, sync() forgets it here.
+  if (thread?.status !== "active") kept.add(chat);
   if (closedChats[chat]) { delete closedChats[chat]; void set("closed", closedChats); }
   rows.set(tab.id, registerSlot({ slot: "sidebar.tabRow", key: tab.id, mode: "wrap", view: "src/row.tsx", props: { tabId: tab.id, chat } }));
 }
@@ -63,6 +65,31 @@ function drop(id: string) {
   const row = rows.get(id);
   rows.delete(id);
   row?.then((handle) => unregister(handle)).catch(() => {});
+}
+
+/** Tiles already given the new name, so one that can't take it isn't tried again and again. */
+const renamed = new Set<string>();
+/** Whether `restoreLayout` puts a tile back just as it is: it would drop another kind of icon and give a missing home. */
+const keeps = ({ favicon, homeUrl }: Saved) => !!homeUrl && (!favicon || (/^(https?:|data:image\/)/.test(favicon) && favicon.length <= 64 * 1024));
+/**
+ * Work was called "Board". Its page names a tab only while loaded, so a sleeping tile from then gets the new name here.
+ * A name the person gave the tile is its `customTitle`, and stays.
+ */
+async function renameBoard(base: string) {
+  for (const tab of list() as Tab[]) {
+    if (tab.title !== "Board" || tab.pinKind !== "tile" || tab.private || renamed.has(tab.id) || pageOf(base, tab.url)?.kind !== "board") continue;
+    if (!tab.asleep && !tab.unloaded) continue;
+    const at = { windowId: tab.windowId, profile: tab.profile };
+    const { tabs, folders, splits } = layout(at) as { tabs: Saved[]; folders: { id: string }[]; splits: unknown[] };
+    const tiles = tabs.filter((item) => item.pinKind === "tile"), from = tiles.findIndex((item) => item.id === tab.id), tile = tiles[from];
+    if (!tile || tile.title !== "Board" || tile.customTitle) continue;
+    // Tiles put back become the last ones, so those after it go with it to keep the order. Any of them in a split would leave it.
+    const back = tiles.slice(from), split = JSON.stringify(splits);
+    if (!back.every((item) => keeps(item) && !split.includes(`"${item.id}"`))) continue;
+    renamed.add(tab.id);
+    await restoreLayout({ ...at, tabs: back.map((item) => ({ ...item, active: false, ...(item === tile && { title: "Work" }) })),
+      folders: folders.filter(({ id }) => back.some((item) => item.folderId === id)) });
+  }
 }
 
 const SETTLE = 4000;
@@ -103,10 +130,11 @@ async function sync() {
     if (first) {
       first = false;
       if (!list().some((tab: Tab) => tab.url === boardUrl(base))) {
-        await restoreLayout({ tabs: [{ url: boardUrl(base), title: "Board", favicon: chatIcon("board", "kanban"), pinKind: "tile", homeUrl: boardUrl(base) }] });
+        await restoreLayout({ tabs: [{ url: boardUrl(base), title: "Work", favicon: chatIcon("board", "kanban"), pinKind: "tile", homeUrl: boardUrl(base) }] });
       }
       await set("seeded", true);
     }
+    await renameBoard(base);
   } catch (error) {
     console.warn("[helm] couldn't add chats", String(error));
   } finally {
@@ -142,10 +170,12 @@ async function showIn(url: string, from?: Tab | null, tabId?: string, pin?: "til
   else await open(url, pin ? { pin } : from ? { after: from.id, windowId: from.windowId, profile: from.profile } : {});
 }
 
-helm.show = async (url, tabId) => {
+helm.show = async (url, tabId, outside = false) => {
   const page = pageOf(helm.link.base, url);
   if (!page) throw new Error("not one of Helm's places");
-  const from = (list() as Tab[]).find((tab) => tab.id === tabId) ?? active() as Tab | null;
+  const tabs = list() as Tab[], here = tabs.find((tab) => tab.id === tabId) ?? active() as Tab | null;
+  // The app doesn't know which window is in front: what it asks for never belongs in a private one.
+  const from = outside && here?.private ? tabs.find((tab) => !tab.private) ?? null : here;
   if (page.kind === "new" && !from?.private) await newChat();
   else if (page.kind === "chat") await beside(() => showIn(url, from, tabId));
   else await showIn(url, from, tabId);
@@ -159,7 +189,7 @@ function openPage(url: unknown): boolean {
   return true;
 }
 
-/** The Board is a bookmark: one that was closed comes back as one. */
+/** Work is a bookmark: one that was closed comes back as one. */
 const showBoard = async () => { if (helm.link.base) await showIn(boardUrl(helm.link.base), undefined, undefined, "tile"); };
 
 /** Put a chat on screen, in the tab it already has when there is one. */
@@ -178,7 +208,7 @@ async function beside(show: () => Promise<void>) {
   }
 }
 helm.link.onShow = showChat;
-helm.link.onPage = (url) => helm.show(url);
+helm.link.onPage = (url) => helm.show(url, undefined, true);
 
 command.on((event: { command: string }) => {
   const run = { "helm.newChat": newChat, "helm.settings": helm.settings, "helm.board": showBoard, "helm.apps": () => openPlace("apps"),

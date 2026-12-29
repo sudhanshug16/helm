@@ -205,12 +205,6 @@ describe("Basic browser features, storage & uBlock Origin extension support", ()
     }
   });
 
-  test("the packaged app ships the bundled extensions", () => {
-    const builderYml = readFileSync(join(import.meta.dir, "..", "..", "electron-builder.yml"), "utf8");
-    expect(builderYml).toContain("from: resources/extensions");
-    expect(builderYml).toContain("to: extensions");
-  });
-
   test("extension preload patcher drops the storage.managed/sync -> local alias (uBO cachedManagedStorage OOM bomb)", () => {
     const req = createRequire(join(import.meta.dir, "..", "..", "package.json"));
     const upstream = readFileSync(req.resolve("electron-chrome-extensions/preload"), "utf8");

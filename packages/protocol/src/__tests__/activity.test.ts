@@ -100,7 +100,8 @@ describe("activity helpers", () => {
     expect(formatActivityAge(3 * 3600)).toBe("3h ago");
     expect(formatActivityAge(72 * 3600)).toBe("3d ago");
     expect(activityLabel({ kind: "web_app", appName: "Admin", title: "Order #4821" })).toBe('Admin — "Order #4821"');
-    expect(activityLabel({ kind: "task", title: "Fix refund webhook", subtitle: "T-12" })).toBe('Board task "Fix refund webhook" (T-12)');
+    expect(activityLabel({ kind: "task", title: "Fix refund webhook", subtitle: "T-12" })).toBe('Task in Work "Fix refund webhook" (T-12)');
+    expect(activityLabel({ kind: "board", title: "Board" })).toBe("Work");
     expect(activityLabel({ kind: "thread", title: "Deploy plan", subtitle: "@builder" })).toBe('Agent thread "Deploy plan" with @builder');
     expect(activityLabel({ kind: "os_app", appName: "Google Chrome", title: "PR #123" })).toBe('Google Chrome — "PR #123"');
     expect(activityLabel({ kind: "settings", title: "Settings", subtitle: "Dictation" })).toBe("Settings · Dictation");

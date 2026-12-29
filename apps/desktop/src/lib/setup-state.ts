@@ -91,7 +91,7 @@ export function setupView(facts: SetupFacts): SetupView {
   const rows: SetupView["permissions"] = !permissions ? [] : [
     { kind: "accessibility", title: "Accessibility", text: "Type what you dictate into any app", granted: permissions.accessibility },
     { kind: "microphone", title: "Microphone", text: "Hear you when you dictate", granted: permissions.microphone },
-    { kind: "screen", title: "Screen Recording", text: "Let ⌘J see what you point at", granted: permissions.screen },
+    { kind: "screen", title: "Screen Recording", text: permissions.screen ? "Let ⌘J see what you point at" : "For what you point at. Allowed? Reopen Helm.", granted: permissions.screen },
   ];
   const added = plugin === "added" || connected;
   const enabled = connected || (added && turnedOn && !ardiaRunning);

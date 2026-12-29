@@ -117,7 +117,7 @@ describe("Top Places model", () => {
     expect(next.slots[3]).toBe("section:apps");
     expect(next.slots[4]).toBe(`project:${coreProject.id}`);
     expect(next.recentlyUnpinned[0]).toMatchObject({ key: "section:board", slot: 2 });
-    expect(formatUnpinNotice("Board", preservedRightSlots, "⌘")).toBe("Board moved to All places · ⌘4–⌘5 stayed put");
+    expect(formatUnpinNotice("Work", preservedRightSlots, "⌘")).toBe("Work moved to All places · ⌘4–⌘5 stayed put");
 
     // Interior gap stays visible in the top bar (no trailing empty slots past the last occupied item).
     expect(visiblePlaceBarSlots(next.slots)).toEqual([
@@ -328,7 +328,7 @@ describe("Attached Ask Helm chats & Point & Ask routing", () => {
     useHelmStore.setState({ section: "board", viewDetail: undefined });
     await submitPointAsk({
       sessionId: "s_board", text: "Prioritize my backlog",
-      target: { kind: "screen", source: "helm-shell", bounds: { x: 0, y: 0, width: 800, height: 600 }, appName: "Helm", windowTitle: "Board" },
+      target: { kind: "screen", source: "helm-shell", bounds: { x: 0, y: 0, width: 800, height: 600 }, appName: "Helm", windowTitle: "Work" },
     });
     const boardThread = createdThreads.at(-1)!;
     expect(useHelmStore.getState().openChatTabs).toContain(boardThread.id);
@@ -523,7 +523,7 @@ describe("Interactive UI: All places, hidden sidebar drawer & AttachedAskPane", 
     dom.restore();
   });
 
-  test("unpinning Board via All places shows dashed + ⌘3 slot, Undo toast, and Recently unpinned Pin to ⌘3", async () => {
+  test("unpinning Work via All places shows dashed + ⌘3 slot, Undo toast, and Recently unpinned Pin to ⌘3", async () => {
     useHelmStore.setState({
       mode: "live", section: "board", webApps: [slackApp, gmailApp], projects: [coreProject],
       roles: [role], defaultRoleId: roleId, pinnedPlaces: emptyPinnedPlacesState(),
@@ -538,12 +538,25 @@ describe("Interactive UI: All places, hidden sidebar drawer & AttachedAskPane", 
     await click(container.querySelector<HTMLButtonElement>("[data-all-places-trigger]")!);
     expect(container.querySelector("[data-all-places-popover]")).toBeTruthy();
 
-    // Unpin Board (⌘3)
+    // Its earlier name still finds it.
+    const field = container.querySelector<HTMLInputElement>('[aria-label="Filter places"]')!;
+    const found = async (text: string) => {
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(Object.getPrototypeOf(field), "value")!.set!.call(field, text);
+        field.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      return [...container.querySelectorAll("[data-all-places-row]")].map((row) => row.getAttribute("data-all-places-row"));
+    };
+    expect(await found("board")).toEqual(["section:board"]);
+    expect(await found("work")).toEqual(["section:board"]);
+    expect(await found("")).toContain("section:apps");
+
+    // Unpin Work (⌘3)
     await click(container.querySelector<HTMLButtonElement>('[data-all-places-unpin="section:board"]')!);
     expect(container.querySelector('[data-place-empty-slot="3"]')).toBeTruthy();
     expect(container.querySelector('[data-place-tile="section:apps"]')?.getAttribute("data-place-slot")).toBe("4");
     expect(container.querySelector("[data-all-places-recent]")).toBeTruthy();
-    expect(useHelmStore.getState().notices.at(-1)).toContain("Board moved to All places");
+    expect(useHelmStore.getState().notices.at(-1)).toContain("Work moved to All places");
     expect(useHelmStore.getState().noticeActions.at(-1)?.label).toBe("Undo");
 
     // Click Undo action → restores Board right back to slot 3!

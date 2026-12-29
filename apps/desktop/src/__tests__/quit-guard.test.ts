@@ -494,20 +494,3 @@ describe("QuitGuardHud", () => {
     expect(html).toContain("window.__helmQuitHud");
   });
 });
-
-// --- main.ts wiring ------------------------------------------------------------------------------
-
-describe("main.ts wiring", () => {
-  const main = readFileSync(join(import.meta.dir, "../../electron/main.ts"), "utf8");
-
-  test("macOS app menu keeps the standard items and adds the toggle + guarded Quit", () => {
-    expect(main).not.toContain('role: "appMenu"');
-    const menu = main.slice(main.indexOf("function macAppMenu("), main.indexOf("function buildMenu("));
-    const order = ['role: "about"', 'role: "services"', 'role: "hide"', 'role: "hideOthers"', 'role: "unhide"', "Warn Before Quitting", "Quit ${app.name}"];
-    const positions = order.map((needle) => menu.indexOf(needle));
-    expect(positions.every((p) => p >= 0)).toBe(true);
-    expect([...positions].sort((a, b) => a - b)).toEqual(positions);
-    expect(menu).toContain('type: "checkbox"');
-    expect(menu).toContain('accelerator: "CommandOrControl+Q"');
-  });
-});

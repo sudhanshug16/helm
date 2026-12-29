@@ -96,7 +96,7 @@ export function popoutView(target: PopoutTarget | undefined): Partial<Pick<HelmS
 export function opensOwnTab(state: Pick<HelmState, "threads" | "threadId" | "chatDraft">, id: ThreadId): boolean {
   const thread = (wanted?: ThreadId) => state.threads.find((item) => item.id === wanted);
   const here = thread(state.threadId), there = thread(id);
-  return !state.chatDraft && !!here && !!there && here.id !== there.id && !here.handoff && !there.handoff;
+  return !state.chatDraft && !!here && !!there && here.id !== there.id && !there.handoff && !(here.handoff && here.parentThreadId === there.id);
 }
 
 /** `poppedOutTargets` and the legacy `poppedOutApps` list, always in sync. */
@@ -3503,15 +3503,11 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       const begin = epoch;
       const config = await loadPodConfig();
       if (epoch !== begin) return;
-      const own = backgroundOrigin();
-      if (own) { get().connect(own); return; }
-      if (isBrowserTab()) {
-        // This page came from a pod: that pod is the one to talk to, never another it finds nearby.
-        set({ podConfig: config, podMode: config.mode });
-        get().connect(window.location.origin);
-        return;
-      }
+      // Before anything else: connecting writes the pod list back, and the cached copy it starts with has no tokens in it.
       set({ podConfig: config, podMode: config.mode });
+      // This page came from a pod, or belongs to one: that pod is the one to talk to, never another it finds nearby.
+      const own = backgroundOrigin() ?? (isBrowserTab() ? window.location.origin : undefined);
+      if (own) { get().connect(own); return; }
       // Local engine first, so a fresh install (or auto mode next to a remote pod) finds 127.0.0.1:4242 on the first probe.
       // A pod pinned to a remote URL stays pinned: nothing local starts.
       const { localPodRuntime, localPodAutoStart, origin } = get();

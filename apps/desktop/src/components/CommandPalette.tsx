@@ -12,7 +12,7 @@ import {
 import { useShallow } from "zustand/react/shallow";
 import { findAttachedRecordForThread } from "../lib/attached-chats";
 import { NUMBERED_PLACE_SLOTS, resolvePlaceSlots, slotIndexOfPlace, type PlaceKey } from "../lib/places";
-import { activeProjects, modKey, taskStatuses, textLabel } from "../lib/presentation";
+import { activeProjects, modKey, taskStatuses, placeLabel } from "../lib/presentation";
 import { copyableTabUrl, currentTab, sortTabs, urlHost } from "../lib/browser";
 import type { BrowserBookmark, BrowserHistoryEntry } from "../lib/browser-features";
 import { copyChatDebugLink } from "../lib/chat-debug-link";
@@ -81,9 +81,9 @@ export interface PaletteThreadLink {
   removedAt?: string;
 }
 
-/** Mirrors the sidebar: Browser ⌘1, Board ⌘2, Apps ⌘3 (id `apps`); Chat and Clips have no number shortcut; Memory lives in Settings. */
+/** Mirrors the sidebar: Browser ⌘1, Work ⌘2 (id `board`), Apps ⌘3 (id `apps`); Chat and Clips have no number shortcut; Memory lives in Settings. */
 const sectionItems: { id: Section; label: string; icon: LucideIcon; shortcut?: number }[] = [
-  { id: "browser", label: "Browser", icon: Globe, shortcut: 1 }, { id: "board", label: "Board", icon: LayoutGrid, shortcut: 2 },
+  { id: "browser", label: "Browser", icon: Globe, shortcut: 1 }, { id: "board", label: "Work", icon: LayoutGrid, shortcut: 2 },
   { id: "apps", label: "Apps", icon: Blocks, shortcut: 3 }, { id: "agents", label: "Chat", icon: MessagesSquare },
   { id: "clips", label: "Clips", icon: Video },
 ];
@@ -505,10 +505,10 @@ export function buildPaletteItems(source: PaletteSource, remote: PaletteRemote, 
           : location.section === "browser" ? "Tab"
             : location.section === "app" ? "Site"
               : location.section === "settings" ? "Setting"
-                : textLabel(location.section === "apps" ? "Apps" : location.section);
+                : placeLabel(location.section);
     push({
       key: `nav:${JSON.stringify(location)}`, category: "history", group: "Recently visited", title: label,
-      subtitle: location.section === "app" ? "Web App" : textLabel(location.section === "apps" ? "Apps" : location.section), meta: index === 0 ? "Previous" : undefined,
+      subtitle: location.section === "app" ? "Web App" : placeLabel(location.section), meta: index === 0 ? "Previous" : undefined,
       typeLabel: navTypeLabel, chips: [{ label: navTypeLabel, kind: "type" }],
       keywords: ["recent", "visited", "back"], boost: -3,
       icon: app ? <WebAppIcon app={app} /> : <Icon size={15} />,
@@ -680,7 +680,8 @@ export function buildPaletteItems(source: PaletteSource, remote: PaletteRemote, 
       return {
         key: `go-${id}`, group: "Navigate", title: `Go to ${label}`,
         meta: customShortcut(navShortcutKeyForSection(id as NavShortcutSectionId)) ?? (placeKey ? placeSlotMeta(placeKey) : undefined) ?? (placeKey ? undefined : sectionMeta(shortcut)),
-        quick: true, icon: <Icon size={15} />, run: () => navigate(id),
+        // Work was called the Board: typing "board" still finds it.
+        keywords: id === "board" ? ["board"] : undefined, quick: true, icon: <Icon size={15} />, run: () => navigate(id),
       };
     }),
     // Parts of the Apps section that have no sidebar row of their own.

@@ -111,7 +111,8 @@ export class EventBus {
           authorType: ev.isOwner ? "owner" : ev.source === "cron" || ev.source === "internal" ? "system" : "team_member",
           authorId: ev.actorId || ev.source,
           authorName: ev.actorName || ev.actorId || ev.source,
-          content: `[${ev.source}${where}] ${body ?? ev.summary}`.trim(),
+          // The board is called Work wherever people read it.
+          content: `[${ev.source === "board" ? "work" : ev.source}${where}] ${body ?? ev.summary}`.trim(),
           delivery: "followup",
           triggerEventId: ev.id,
         }).runId;

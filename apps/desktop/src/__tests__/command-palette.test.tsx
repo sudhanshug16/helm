@@ -53,7 +53,7 @@ describe("palette-search: fuzzy scoring", () => {
     const prefix = matchToken("Slack huddles", "slack");
     const whole = matchToken("Open Slack", "slack");
     const word = matchToken("Open Slackbot", "slack");
-    const initials = matchToken("Go to Board", "gtb");
+    const initials = matchToken("Go to Work", "gtw");
     const substring = matchToken("Backslash", "slash");
     const fuzzy = matchToken("Slack", "slk");
     expect(exact).toBeGreaterThan(prefix);
@@ -141,6 +141,10 @@ describe("palette-search: deep Settings directory & Developer Mode filter", () =
     const entries = [...SETTINGS_TABS, ...SETTINGS_DIRECTORY].map((entry) => searchable(entry.title, { key: entry.id, keywords: ["settings", ...entry.keywords] }));
     return rankPaletteItems(entries, query)[0]?.item.key;
   };
+
+  test("Work is found by its name and by its earlier one, Board", () => {
+    for (const query of ["board shortcut", "work shortcut"]) expect(best(query)).toBe("nav-shortcuts");
+  });
 
   test("deep keywords find the right page", () => {
     expect(["os-permissions", "dictation-mics"]).toContain(best("set mic")!);
@@ -283,6 +287,17 @@ const search = (
 const flat = (sections: ReturnType<typeof search>) => sections.flatMap((section) => section.items);
 const keys = (sections: ReturnType<typeof search>) => flat(sections).map((item) => item.key);
 const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+
+describe("CommandPalette: Work", () => {
+  test("goes by its name, and typing its earlier name still finds it", () => {
+    expect(find(build(), "go-board").title).toBe("Go to Work");
+    for (const query of ["work", "board", "go to board"]) expect(keys(search(query, "commands"))[0]).toBe("go-board");
+    useHelmStore.setState({ section: "settings", navHistory: { entries: [{ section: "board" }, { section: "settings" }], index: 1 } });
+    const visited = build().find((item) => item.key === 'nav:{"section":"board"}');
+    expect(visited).toMatchObject({ title: "Work", subtitle: "Work", typeLabel: "Work" });
+    expect(keys(search("board"))).toContain("go-board");
+  });
+});
 
 describe("CommandPalette: tabs, apps, chats", () => {
   test("every open Browser tab and Web App sub-tab is listed; activating switches to that exact tab", async () => {
