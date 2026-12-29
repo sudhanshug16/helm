@@ -205,20 +205,25 @@ export function preferredChatIcon(id: string, title: string) {
   return (topic ?? Math.floor(seed / tints.length) % topics.length) * tints.length + seed % tints.length;
 }
 
-/** Mid tones: a browser shows the same tab icon on its light and its dark sidebar. */
+/** The default is shared with sleeping tabs. A loaded page can raise contrast on dark selections. */
 const faviconTints: Record<string, string> = {
   blue: "#5b86d8", mint: "#2f9c84", peach: "#cf7448", lilac: "#8f78d2", gold: "#ac8424", rose: "#c96a90", cyan: "#3a94b3", sage: "#74973f",
+};
+
+const darkFaviconTints: Record<string, string> = {
+  blue: "#a8ceff", mint: "#86dfc6", peach: "#ffbe97", lilac: "#cdbbff", gold: "#f3d286", rose: "#ffb4cf", cyan: "#96dcf6", sage: "#bddd95",
 };
 
 const kebab = (name: string) => name.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`);
 
 /** The chat's glyph as a standalone SVG, for a browser tab's icon. */
-export function chatIconSvg(slot: number): string {
+export function chatIconSvg(slot: number, dark = false): string {
   const { nodes, tint } = chatArtwork(slot);
+  const color = (dark ? darkFaviconTints : faviconTints)[tint]!;
   const body = nodes.map(([tag, attrs]) => `<${tag} ${Object.entries(attrs)
     .filter(([name]) => name !== "key").map(([name, value]) => `${kebab(name)}="${name === "strokeWidth" ? 2 : value}"`).join(" ")}/>`).join("");
-  return `<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24" fill="none" color="${faviconTints[tint]}">${body}</svg>`
-    .replaceAll("currentColor", faviconTints[tint]!);
+  return `<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 24 24" fill="none" color="${color}">${body}</svg>`
+    .replaceAll("currentColor", color);
 }
 
 export const chatIconTopics = () => topics;

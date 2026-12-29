@@ -20,7 +20,10 @@ export function parseChatHash(hash: string): ChatHash {
   return value.has("new") ? { kind: "new" } : undefined;
 }
 
-const iconHref = (id: string, title: string) => `data:image/svg+xml,${encodeURIComponent(chatIconSvg(preferredChatIcon(id, title)))}`;
+function iconHref(id: string, title: string) {
+  const dark = document.documentElement.dataset.theme === "dark";
+  return `data:image/svg+xml,${encodeURIComponent(chatIconSvg(preferredChatIcon(id, title), dark))}`;
+}
 
 function setFavicon(href: string) {
   let link = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
@@ -52,7 +55,11 @@ export function useBrowserTab(target: PopoutTarget) {
         else if (want?.kind === "new") state.startNewChat();
         return;
       }
-      if (state.chatDraft) { document.title = "New Chat"; return; }
+      if (state.chatDraft) {
+        document.title = "New Chat";
+        setFavicon(iconHref("new", "chat"));
+        return;
+      }
       const thread = state.threads.find((item) => item.id === state.threadId);
       if (!thread) return;
       const hash = `#thread=${thread.id}`;
@@ -64,7 +71,9 @@ export function useBrowserTab(target: PopoutTarget) {
     const moved = () => { opened = -1; sync(); };
     sync();
     const off = useHelmStore.subscribe(sync);
+    const theme = new MutationObserver(sync);
+    theme.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
     window.addEventListener("hashchange", moved);
-    return () => { off(); window.removeEventListener("hashchange", moved); };
+    return () => { theme.disconnect(); off(); window.removeEventListener("hashchange", moved); };
   }, [target]);
 }

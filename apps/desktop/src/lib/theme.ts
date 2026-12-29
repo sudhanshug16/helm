@@ -47,13 +47,20 @@ export function useThemeEffect() {
     return () => window.removeEventListener("storage", onStorage);
   }, []);
   useEffect(() => {
+    const bare = isBrowserTab();
     const apply = () => {
       const resolved = resolveTheme(theme);
-      document.documentElement.dataset.theme = resolved;
-      document.querySelector('meta[name="theme-color"]')?.setAttribute("content", resolved === "dark" ? "#090a0d" : "#fafafb");
+      const root = document.documentElement;
+      root.dataset.theme = resolved;
+      if (bare) root.dataset.browserTab = "";
+      const canvas = bare ? getComputedStyle(root).getPropertyValue("--c-canvas").trim()
+        : resolved === "dark" ? "#090a0d" : "#fafafb";
+      document.querySelector('meta[name="theme-color"]')?.setAttribute("content", canvas);
     };
     apply();
-    try { localStorage.setItem(THEME_KEY, theme); } catch { /* storage may be disabled */ }
+    if (!bare) {
+      try { localStorage.setItem(THEME_KEY, theme); } catch { /* storage may be disabled */ }
+    }
     if (theme !== "system") return;
     const media = window.matchMedia("(prefers-color-scheme: light)");
     media.addEventListener("change", apply);
@@ -63,7 +70,7 @@ export function useThemeEffect() {
       browserTheme = next;
       apply();
     };
-    if (isBrowserTab()) {
+    if (bare) {
       window.addEventListener("message", told);
       window.postMessage("helm-theme?", window.location.origin);
     }
