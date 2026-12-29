@@ -143,7 +143,7 @@ export function evaluateTemplateChecklist(template: HubMasterTemplate, deps: Hub
       case "web_app": {
         const app = ref ? apps.find((a) => a.id === ref) : undefined;
         status = ref
-          ? { done: !!app, detail: app ? `${app.name} is in your sidebar` : "Apply the template to add it to your sidebar" }
+          ? { done: !!app, detail: app ? `Added. If you haven't yet, open ${app.url} in your browser and sign in` : "Apply the template to add it" }
           : { done: false, detail: "Manual step" };
         break;
       }
@@ -803,7 +803,7 @@ export function exportHubMasterTemplate(deps: HubTemplateExportDeps, opts: HubTe
     const ids = new Set<string>();
     const steps: HubTemplateOnboardingStep[] = [];
     for (const app of webApps) {
-      steps.push({ id: uniqueId(`web-app-${slugify(app.id, "app", 100)}`, ids), title: truncate(`Sign in to ${app.name}`, 160), description: `Open ${app.name} in Helm's sidebar and sign in.`, kind: "web_app", refId: app.id });
+      steps.push({ id: uniqueId(`web-app-${slugify(app.id, "app", 100)}`, ids), title: truncate(`Sign in to ${app.name}`, 160), description: truncate(`Open ${app.url} in your browser and sign in.`, 1000), kind: "web_app", refId: app.id });
     }
     const seenSecrets = new Set<string>();
     for (const server of mcpServers) {

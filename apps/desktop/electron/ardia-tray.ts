@@ -1,40 +1,35 @@
-/** Helm's menu bar item in Ardia mode, when the app itself has no window. */
+/** Helm's menu bar item: all there is to see of the app once it is set up. */
 import { Menu, Tray, nativeImage, type MenuItemConstructorOptions } from "electron";
 import { join } from "node:path";
+import type { EngineFacts, SetupView } from "../src/lib/setup-state";
 
 export interface ArdiaTrayHost {
   appRoot: string;
-  helmdRunning: () => boolean | undefined;
-  browserConnected: () => boolean;
+  view: () => SetupView | undefined;
+  engine: () => EngineFacts;
+  connected: () => boolean;
   opensAtLogin: () => boolean | undefined;
   setOpensAtLogin: (on: boolean) => void;
   openArdia: () => void;
-  openSettings: () => void;
-  askHelm: () => void;
-  openWindow: () => void;
-  leaveMode: () => void;
+  setUp: () => void;
   quit: () => void;
 }
 
 /** One plain line that says whether anything needs the person. */
-export function trayStatus(running: boolean | undefined, connected: boolean): string {
-  if (connected) return "Helm is running";
-  if (running === false) return "Helm isn't running";
-  if (running === undefined) return "Helm is starting…";
-  return "Turn Helm on in Ardia: Settings › Plugins";
+export function trayStatus(engine: EngineFacts, connected: boolean, view?: SetupView): string {
+  if (engine.state === "failed") return view?.problem?.title ?? "Helm isn't running";
+  if (engine.state === "starting") return "Helm is starting…";
+  if (connected || view?.done) return "Helm is running";
+  return "Helm isn't set up yet";
 }
 
 export function trayTemplate(host: ArdiaTrayHost): MenuItemConstructorOptions[] {
   const login = host.opensAtLogin();
   return [
-    { label: trayStatus(host.helmdRunning(), host.browserConnected()), enabled: false },
+    { label: trayStatus(host.engine(), host.connected(), host.view()), enabled: false },
     { type: "separator" },
     { label: "Open Ardia", click: host.openArdia },
-    { label: "Ask Helm…", click: host.askHelm },
-    { label: "Settings…", click: host.openSettings },
-    { type: "separator" },
-    { label: "Open Helm's Window", click: host.openWindow },
-    { label: "Use Helm's Window Instead of Ardia", click: host.leaveMode },
+    { label: "Set Up…", click: host.setUp },
     ...(login === undefined ? [] : [{ label: "Open at Login", type: "checkbox" as const, checked: login, click: () => host.setOpensAtLogin(!login) }]),
     { type: "separator" },
     { label: "Quit Helm", click: host.quit },
@@ -49,6 +44,6 @@ export class ArdiaTray {
     this.tray.setToolTip("Helm");
     this.refresh();
   }
-  refresh(): void { this.tray.setContextMenu(Menu.buildFromTemplate(trayTemplate(this.host))); }
+  refresh(): void { if (!this.tray.isDestroyed()) this.tray.setContextMenu(Menu.buildFromTemplate(trayTemplate(this.host))); }
   destroy(): void { this.tray.destroy(); }
 }

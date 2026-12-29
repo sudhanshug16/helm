@@ -1,47 +1,115 @@
 /**
- * The Helm app's page when Ardia is the interface: answers the calls Helm's pages in Ardia make through helmd
- * (`electron/app-link.ts` has already checked them), and knows whether this window is really on screen.
+ * The Helm app's hidden page: answers the calls Helm's pages in Ardia make through helmd (`electron/app-link.ts` has
+ * already checked them) about what lives here: dictation, its saved recordings and microphones, and Ask Helm.
  */
-import { create } from "zustand";
-import { getDesktopBridge, type DesktopArdiaStatus } from "./desktop-bridge";
-import { syncDictationShortcut } from "./dictation-recorder";
+import type { SavedRecording } from "@helm/protocol";
+import { getDesktopBridge } from "./desktop-bridge";
+import { getCachedDictationConfig, isSpoolInUse, retryLocalSpool, setTemporaryMic, syncDictationShortcut } from "./dictation-recorder";
+import { enumerateLiveAudioInputs, forgetMicForCurrentSetup, micChoice, rememberMicForCurrentSetup } from "./mic-profiles";
 import { getLastPointAskRegistration, syncPointAsk } from "./point-ask";
 import { usePointAskPref } from "./point-context";
 import { setAppWindowShown } from "./on-screen";
 
-export const useArdia = create<{ status?: DesktopArdiaStatus }>(() => ({}));
+/** A page that keeps recording a hotkey asks again well before this. */
+export const HOTKEY_PAUSE_MS = 8000;
+let pauseEnds: ReturnType<typeof setTimeout> | undefined;
+/** One hotkey change at a time: an older answer from helmd must not undo a newer choice. */
+let turn: Promise<unknown> = Promise.resolve();
+function inTurn<T>(work: () => Promise<T>): Promise<T> {
+  const run = turn.then(work);
+  turn = run.catch(() => {});
+  return run;
+}
+
+async function syncHotkeys() {
+  clearTimeout(pauseEnds);
+  const known = getCachedDictationConfig();
+  // Without helmd the last known key must still come back after a pause.
+  const registration = await syncDictationShortcut() ?? (known && await syncDictationShortcut(known));
+  await syncPointAsk();
+  return registration ?? null;
+}
+
+async function pauseHotkeys() {
+  clearTimeout(pauseEnds);
+  pauseEnds = setTimeout(() => { void inTurn(syncHotkeys).catch(() => {}); }, HOTKEY_PAUSE_MS);
+  await getDesktopBridge()?.dictation?.configureShortcut({ enabled: false, shortcut: "" });
+  await syncPointAsk({ ...usePointAskPref.getState().config, enabled: false });
+  return null;
+}
+
+const retrying = new Set<string>();
+function spoolApi() {
+  const api = getDesktopBridge()?.dictation;
+  if (!api) throw new Error("Dictation is not available on this computer.");
+  return api;
+}
+
+async function savedRecordings(): Promise<SavedRecording[]> {
+  return (await spoolApi().listSpools()).filter((spool) => spool.status !== "completed" && !isSpoolInUse(spool.id))
+    .map(({ id, createdAt, durationMs, status, error }) => ({ id, createdAt, durationMs, status, ...(error && { error: error.slice(0, 300) }), ...(retrying.has(id) && { busy: true }) }));
+}
+
+async function idleRecording(id: string): Promise<void> {
+  const saved = (await savedRecordings()).find((item) => item.id === id);
+  if (!saved) throw new Error("That recording is no longer here.");
+  if (saved.busy || retrying.has(id)) throw new Error("Helm is already transcribing that recording.");
+}
+
+/** Transcribing can outlast the call, so the list tells how it went. The words reach the page only through helmd's history. */
+async function retryRecording(id: string) {
+  await idleRecording(id);
+  if (retrying.has(id)) return { ok: true };
+  retrying.add(id);
+  void retryLocalSpool(id)
+    .catch((error: unknown) => spoolApi().markSpool({ id, status: "failed", error: error instanceof Error ? error.message : String(error) }))
+    .catch(() => {})
+    .finally(() => retrying.delete(id));
+  return { ok: true };
+}
+
+async function setMicrophone(deviceId: string | null) {
+  const devices = await enumerateLiveAudioInputs();
+  const mic = devices.find((device) => device.deviceId === deviceId);
+  if (deviceId && !mic) throw new Error("That microphone is no longer connected.");
+  const profiles = mic ? rememberMicForCurrentSetup(devices, mic) : forgetMicForCurrentSetup(devices);
+  // One picked in the pill "for now" would hide this choice.
+  setTemporaryMic(null);
+  return micChoice(devices, profiles);
+}
 
 export async function answerAppCall(method: string, params: unknown): Promise<unknown> {
-  if (method === "dictation.sync") {
-    const registration = await syncDictationShortcut();
-    await syncPointAsk();
-    return registration ?? null;
+  switch (method) {
+    case "dictation.sync": return inTurn(syncHotkeys);
+    case "hotkeys.pause": return inTurn((params as { on: boolean }).on ? pauseHotkeys : syncHotkeys);
+    case "recordings.list": return savedRecordings();
+    case "recordings.retry": return retryRecording((params as { id: string }).id);
+    case "recordings.delete": {
+      const { id } = params as { id: string };
+      await idleRecording(id);
+      return spoolApi().deleteSpool(id);
+    }
+    case "microphone.get": return micChoice(await enumerateLiveAudioInputs());
+    case "microphone.set": return setMicrophone((params as { deviceId: string | null }).deviceId);
+    case "pointAsk.get": return { config: usePointAskPref.getState().config, registration: getLastPointAskRegistration() ?? null };
+    case "pointAsk.set": return inTurn(async () => {
+      const { enabled, shortcut } = params as { enabled: boolean; shortcut: string };
+      const config = { ...usePointAskPref.getState().config, enabled, shortcut };
+      usePointAskPref.getState().setConfig(config);
+      return { config, registration: (await syncPointAsk(config)) ?? null };
+    });
+    default: throw new Error("Unknown call.");
   }
-  if (method === "pointAsk.get") return { config: usePointAskPref.getState().config, registration: getLastPointAskRegistration() ?? null };
-  if (method === "pointAsk.set") {
-    const { enabled, shortcut } = params as { enabled: boolean; shortcut: string };
-    const config = { ...usePointAskPref.getState().config, enabled, shortcut };
-    usePointAskPref.getState().setConfig(config);
-    return { config, registration: (await syncPointAsk(config)) ?? null };
-  }
-  throw new Error("Unknown call.");
 }
 
 export function installArdiaApp(): () => void {
   const api = getDesktopBridge()?.ardia;
   if (!api) return () => {};
-  const take = (status: DesktopArdiaStatus) => {
-    useArdia.setState({ status });
-    setAppWindowShown(!status.mode || status.windowShown);
-  };
-  void api.status().then(take).catch(() => {});
-  const offs = [
-    api.onChanged(take),
-    api.onCall(({ id, method, params }) => {
-      void answerAppCall(method, params).then(
-        (result) => api.answer({ id, ok: true, result }),
-        (error: unknown) => api.answer({ id, ok: false, error: error instanceof Error ? error.message : String(error) }));
-    }),
-  ];
-  return () => { for (const off of offs) off(); };
+  // Nobody sees this page, so nothing in it may count as read.
+  setAppWindowShown(false);
+  return api.onCall(({ id, method, params }) => {
+    void answerAppCall(method, params).then(
+      (result) => api.answer({ id, ok: true, result }),
+      (error: unknown) => api.answer({ id, ok: false, error: error instanceof Error ? error.message : String(error) }));
+  });
 }

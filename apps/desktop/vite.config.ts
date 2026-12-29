@@ -36,6 +36,8 @@ export default defineConfig({
     target: ["es2022", "chrome120"],
     sourcemap,
     rollupOptions: {
+      // `index.html` is Helm's interface, served by helmd. The Helm app itself shows only `setup.html` and keeps `background.html` hidden.
+      input: ["index.html", "setup.html", "background.html"],
       output: {
         manualChunks(id) {
           if (id.includes("/node_modules/zod/")) return "schema";

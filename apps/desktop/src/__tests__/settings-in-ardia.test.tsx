@@ -1,0 +1,111 @@
+import { afterAll, afterEach, beforeAll, beforeEach, expect, test } from "bun:test";
+import { act } from "react";
+import { DictationConfig } from "@helm/protocol";
+import { SlackWorkspacePanel } from "../components/SlackWorkspacePanel";
+import { useDeveloperMode } from "../lib/dev-mode";
+import { useHelmApp } from "../lib/helm-app";
+import { useHelmStore } from "../store/useHelmStore";
+import { ClipsView } from "../views/ClipsView";
+import { DictationSettings } from "../views/DictationSettings";
+import { GeneralSettings } from "../views/SettingsGeneral";
+import { installDom, type TestDom } from "./helpers/dom";
+
+let dom: TestDom, asked: [string, any][], answers: Record<string, unknown>, rpc: [string, any][];
+const original = useHelmStore.getState().callSystem, realFetch = globalThis.fetch;
+beforeAll(async () => {
+  dom = await installDom();
+  (window as any).happyDOM.setURL("http://localhost/app/?popout=section:settings&bare=1");
+  // The plugin's part: it hands the page the key.
+  window.addEventListener("message", (event) => { if (event.data === "helm-app-key?") window.dispatchEvent(new (window as any).MessageEvent("message", { data: { helmAppKey: "k" }, origin: window.location.origin, source: window })); });
+});
+beforeEach(() => {
+  asked = []; rpc = [];
+  answers = { "recordings.list": [], "microphone.get": { devices: [] }, "dictation.sync": null, "hotkeys.pause": null,
+    "pointAsk.get": { config: { enabled: true, shortcut: "Command+J" }, registration: null }, "telemetry.get": { configured: true, enabled: true, active: true } };
+  globalThis.fetch = (async (_url: string, init: { body: string }) => {
+    const { method, params } = JSON.parse(init.body);
+    asked.push([method, params]);
+    return method in answers ? Response.json({ result: answers[method] }) : Response.json({ error: "Unknown call." }, { status: 400 });
+  }) as never;
+  useHelmApp.setState({ state: "ready", status: { version: "1", platform: "darwin" } });
+  const config = DictationConfig.parse({ enabled: true, shortcut: "Alt+Space" });
+  useHelmStore.setState({ notices: [], callSystem: (async (method: string, params: any) => {
+    rpc.push([method, params]);
+    if (method === "dictation.get") return { config, status: null, history: [] };
+    if (method === "dictation.set") return { config: { ...config, ...params.config }, status: null };
+    if (method === "slack.session.status") return { connected: true, source: "browser", cookiePresent: true, workspaces: [{ teamId: "T1", name: "Acme" }] };
+    if (method === "clips.list") return { clips: [] };
+    return {};
+  }) as never });
+});
+afterEach(async () => { await dom.cleanup(); useHelmApp.setState({ state: "checking", status: undefined }); useDeveloperMode.getState().setDeveloperMode(false); });
+afterAll(async () => { useHelmStore.setState({ callSystem: original }); globalThis.fetch = realFetch; await dom.restore(); });
+
+const settle = () => act(async () => { await Bun.sleep(30); });
+const names = () => asked.map(([method]) => method);
+const button = (root: ParentNode, text: string) => [...root.querySelectorAll("button")].find((node) => node.textContent?.includes(text));
+const click = (node: Element | undefined | null) => act(async () => { (node as HTMLElement).click(); await Bun.sleep(30); });
+
+test("dictation: every change reaches the app, a recorded hotkey pauses the live ones, and nothing false is offered", async () => {
+  const { container, unmount } = await dom.mount(<DictationSettings />);
+  await settle();
+  expect(container.textContent).not.toContain("Share navigation context");
+  expect(container.textContent).not.toContain("Test Dictation");
+  asked = [];
+  await click([...container.querySelectorAll("label")].find((node) => node.textContent?.includes("Restore clipboard"))?.querySelector("input") ?? undefined);
+  expect(rpc.some(([method]) => method === "dictation.set")).toBe(true);
+  expect(names()).toEqual(["dictation.sync"]);
+  asked = [];
+  await click(container.querySelector("[data-shortcut-capture]"));
+  expect(asked).toEqual([["hotkeys.pause", { on: true }]]);
+  await unmount(); await settle();
+  expect(asked.at(-1)).toEqual(["hotkeys.pause", { on: false }]);
+});
+
+test("failed recordings and the microphone come from the app", async () => {
+  answers["recordings.list"] = [{ id: "r1", createdAt: new Date().toISOString(), durationMs: 4000, status: "failed", error: "No network" }];
+  answers["microphone.get"] = { devices: [{ deviceId: "a", label: "Desk Mic" }], chosen: { label: "Headset" } };
+  answers["microphone.set"] = { devices: [{ deviceId: "a", label: "Desk Mic" }], chosen: { label: "Desk Mic", deviceId: "a" } };
+  answers["recordings.retry"] = { ok: true };
+  const { container } = await dom.mount(<DictationSettings />);
+  await settle();
+  expect(container.textContent).toContain("No network");
+  const select = container.querySelector<HTMLSelectElement>('[aria-label="Microphone for dictation"]')!;
+  expect(select.textContent).toContain("Headset (not connected)");
+  answers["recordings.list"] = [{ ...(answers["recordings.list"] as object[])[0], busy: true }];
+  await click(button(container, "Retry"));
+  expect(asked).toContainEqual(["recordings.retry", { id: "r1" }]);
+  expect(container.textContent).toContain("Transcribing…");
+});
+
+test("general: no window switch; crash reporting and diagnostics work through the app", async () => {
+  useDeveloperMode.getState().setDeveloperMode(true);
+  answers["telemetry.set"] = { configured: true, enabled: false, active: false };
+  const { container } = await dom.mount(<GeneralSettings />);
+  await settle();
+  expect(container.textContent).not.toMatch(/Helm's window|instead of/);
+  expect(container.textContent).toContain("Copy diagnostics");
+  expect(container.textContent).not.toContain("Open logs folder");
+  await click(container.querySelector('input[name="crash-reporting"]'));
+  expect(asked).toContainEqual(["telemetry.set", { enabled: false }]);
+});
+
+test("Slack: disconnecting warns first, and there is no button to sign in", async () => {
+  const { container } = await dom.mount(<SlackWorkspacePanel />);
+  await settle();
+  expect(container.textContent).toContain("can't sign in again");
+  expect(button(container, "Sync")).toBeUndefined();
+  await click(button(container, "Disconnect"));
+  expect(rpc.map(([method]) => method)).not.toContain("slack.session.clear");
+  expect(container.textContent).toContain("can't be undone");
+  await click(button(container, "Disconnect for good"));
+  expect(rpc.map(([method]) => method)).toContain("slack.session.clear");
+});
+
+test("Clips: one line instead of the recorder", async () => {
+  const { container } = await dom.mount(<ClipsView />);
+  await settle();
+  expect(container.textContent).toContain("Recording isn't available");
+  expect(button(container, "New Clip")).toBeUndefined();
+  expect(button(container, "Record")).toBeUndefined();
+});

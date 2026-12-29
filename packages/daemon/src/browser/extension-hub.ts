@@ -377,7 +377,7 @@ export class ExtensionHub {
    */
   async openTab(input: OpenUserTabInput): Promise<DelegatedTab> {
     const session = this.ownerSession();
-    if (!session) throw new BrowserError("Neither Ardia nor Helm Desktop is connected to open a user-chrome tab", "no_session");
+    if (!session) throw new BrowserError("Ardia is not connected, so no user-chrome tab can be opened. The owner has to open Ardia with Helm turned on in its Settings › Plugins", "no_session");
     if (session.browser === HELM_ARDIA_BROWSER && input.appId) {
       const url = input.url ?? this.opts.appUrl?.(input.appId);
       if (!url) throw new BrowserError(`Unknown Web App ${input.appId}`);
@@ -405,7 +405,7 @@ export class ExtensionHub {
     const session = this.sessionForTab(tabId);
     if (!session) throw new BrowserError(`tab ${tabId} is not delegated to Helm`, "no_tab");
     if (session.browser !== HELM_DESKTOP_BROWSER && session.browser !== HELM_ARDIA_BROWSER) {
-      throw new BrowserError("Only tabs agents opened in Ardia or Helm Desktop can be closed via user-chrome", "unavailable");
+      throw new BrowserError("Only tabs agents opened in Ardia can be closed via user-chrome", "unavailable");
     }
     const result = await this.tabRequest(session, { type: "close_tab", requestId: crypto.randomUUID(), tabId }, "close_tab_result");
     if (!result.ok) throw new BrowserError(result.error ?? "The browser could not close the tab");

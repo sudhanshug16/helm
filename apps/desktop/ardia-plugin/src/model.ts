@@ -6,12 +6,13 @@ export type Thread = {
 };
 export type Run = { id: string; threadId?: string; status: string };
 export type Ask = { id: string; threadId?: string; taskId?: string; status: string };
-export type Task = { id: string; key: string; title: string; threadId?: string };
+export type Task = { id: string; key: string; title: string; status?: string; threadId?: string };
 export type Mark = "waiting" | "running" | "unread" | null;
 /** A chat whose tab the person closed: it stays away until something new happens in it. */
 export type Closed = { at: string; waiting: boolean };
 
 const DONE = new Set(["completed", "failed", "cancelled"]);
+const LANDED = new Set(["shipped", "archived"]);
 const RECENT = 4;
 
 export class Model {
@@ -63,6 +64,18 @@ export class Model {
     return false;
   }
 
+  /** What the Board counts as "Waiting": tasks on it with something to answer (`selectWaitingTaskIds` in Helm). */
+  waitingTasks(): number {
+    let count = 0;
+    for (const task of this.tasks.values()) {
+      if (LANDED.has(task.status ?? "")) continue;
+      for (const ask of this.asks.values()) {
+        if (ask.taskId === task.id || (task.threadId && ask.threadId === task.threadId)) { count++; break; }
+      }
+    }
+    return count;
+  }
+
   running(thread: Thread): boolean {
     for (const run of this.runs.values()) if (run.threadId === thread.id) return true;
     return false;
@@ -104,9 +117,66 @@ export const newChatUrl = (base: string) => `${base}/${CHAT}#new`;
 export const askUrl = (base: string, key: string) => `${newChatUrl(base)}&key=${key}&ask={query}`;
 export const boardUrl = (base: string) => `${base}/app/?popout=section:board&bare=1`;
 export const settingsUrl = (base: string) => `${base}/app/?popout=section:settings&bare=1`;
+export const historyUrl = (base: string) => `${base}/${CHAT}#history`;
+export const appsUrl = (base: string) => `${base}/app/?popout=section:apps&bare=1`;
+export const clipsUrl = (base: string) => `${base}/app/?popout=section:clips&bare=1`;
 /** The chat a tab shows, "new" for a chat not started yet, or undefined for any other page. */
 export function chatOf(base: string, url: string): string | undefined {
   if (!url.startsWith(`${base}/app/?`)) return undefined;
   if (url.endsWith("#new")) return "new";
-  return /#thread=([\w-]+)$/.exec(url)?.[1];
+  return /#thread=([\w-]+)(?:&message=[\w-]+)?$/.exec(url)?.[1];
+}
+
+/** Helm's pages by section, with what may follow the `#`. The same addresses as Helm's `src/lib/places-url.ts`. */
+const PAGES: Record<string, RegExp> = {
+  agents: /^(?:new|history|thread=[\w-]{1,128}(?:&message=[\w-]{1,128})?)$/,
+  board: /^(?:task=[\w-]{1,128})?$/,
+  apps: /^(?:(?:automations|scripted)(?:=[\w.-]{1,128})?|app=[\w-]{1,128}(?:&page=[\w-]{1,128})?)?$/,
+  clips: /^(?:clip=[\w-]{1,128})?$/,
+  memory: /^(?:matter=[\w-]{1,128})?$/,
+  settings: /^(?:tab=[a-z]{1,32})?$/,
+};
+export type PageKind = "chat" | "new" | "chats" | "board" | "apps" | "automations" | "clips" | "memory" | "settings";
+export type Page = { kind: PageKind; hash: string };
+
+/** The place of Helm an address shows. Undefined for anything that isn't exactly one of Helm's own pages. */
+export function pageOf(base: string, url: string): Page | undefined {
+  const start = `${base}/app/?popout=section:`;
+  if (!base || !url.startsWith(start)) return undefined;
+  const [, section, hash = ""] = /^([a-z]+)&bare=1(?:#(.*))?$/.exec(url.slice(start.length)) ?? [];
+  if (!section || !Object.hasOwn(PAGES, section) || !PAGES[section]!.test(hash)) return undefined;
+  const kind = section === "agents" ? hash === "new" ? "new" : hash === "history" ? "chats" : "chat"
+    : section === "apps" && /^(automations|scripted)/.test(hash) ? "automations" : section as PageKind;
+  return { kind, hash };
+}
+
+/**
+ * Which open tab shows `url`: `go` when it only has to come to the front, else it takes the address too. An App keeps
+ * its tab while it is open there, and another App gets one of its own.
+ */
+export function tabFor<T extends { url: string }>(base: string, url: string, tabs: T[]): { tab: T; go: boolean } | undefined {
+  const want = pageOf(base, url);
+  if (!want) return undefined;
+  const there = tabs.flatMap((tab) => { const page = pageOf(base, tab.url); return page?.kind === want.kind ? [{ tab, page }] : []; });
+  const exact = there.find(({ page }) => page.hash === want.hash);
+  if (exact) return { tab: exact.tab, go: true };
+  if (want.kind === "chat") {
+    const same = tabs.find((tab) => chatOf(base, tab.url) === chatOf(base, url));
+    return same && { tab: same, go: !/&message=/.test(want.hash) };
+  }
+  // Without an item it is the place itself, whatever its tab shows now.
+  const plain = !want.hash;
+  const other = want.kind === "apps" && !plain ? there.find(({ page }) => !page.hash) : there[0];
+  return other && { tab: other.tab, go: plain };
+}
+
+const MAC: Record<string, string> = { commandorcontrol: "⌘", cmdorctrl: "⌘", command: "⌘", cmd: "⌘", meta: "⌘", super: "⌘", control: "⌃", ctrl: "⌃", alt: "⌥", option: "⌥", shift: "⇧" };
+const OTHER: Record<string, string> = { commandorcontrol: "Ctrl", cmdorctrl: "Ctrl", control: "Ctrl", ctrl: "Ctrl", alt: "Alt", option: "Alt", shift: "Shift", command: "Super", cmd: "Super", meta: "Super", super: "Super" };
+/** An Electron accelerator as people write it: "⌘J" on a Mac, "Ctrl+J" elsewhere. */
+export function keysText(accelerator: string, mac: boolean): string {
+  const names = mac ? MAC : OTHER;
+  const parts = accelerator.split("+").filter(Boolean).map((part) => names[part.toLowerCase()] ?? (part.length === 1 ? part.toUpperCase() : part));
+  // Apple's order of the signs.
+  if (mac) parts.sort((a, b) => ("⌃⌥⇧⌘".indexOf(a) + 1 || 9) - ("⌃⌥⇧⌘".indexOf(b) + 1 || 9));
+  return parts.join(mac ? "" : "+");
 }

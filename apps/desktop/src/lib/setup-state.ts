@@ -71,9 +71,9 @@ function problemOf({ state, reason, port, holder }: EngineFacts): SetupView["pro
   const again: SetupButton = { label: "Try Again", action: { type: "tryAgain" } };
   switch (reason) {
     case "portTaken":
-      return { title: "Another app is in the way", text: `${holder ?? "Another app"} is using port ${port}, which Helm needs. Quit it, then try again.`, button: again };
+      return { title: "Helm can’t start", text: `${holder ?? "Another app"} is using port ${port}. Quit it, then try again.`, button: again };
     case "stuck":
-      return { title: "Helm is stuck", text: "Helm's engine is still running but doesn't answer.", button: { label: "Restart It", action: { type: "restartEngine" } } };
+      return { title: "Helm isn’t responding", text: "Restart Helm’s engine to try again.", button: { label: "Restart Engine", action: { type: "restartEngine" } } };
     case "missing":
       return { title: "Helm is incomplete", text: "A part of the app is missing. Install Helm again, then try again.", button: again };
     case "refused":
@@ -96,12 +96,12 @@ export function setupView(facts: SetupFacts): SetupView {
   const added = plugin === "added" || connected;
   const enabled = connected || (added && turnedOn && !ardiaRunning);
   const list: (Omit<SetupStep, "state"> & { ok: boolean })[] = [
-    { id: "ardia", title: "Get Ardia", ok: ardiaFound || connected, text: "The browser Helm lives in.", button: { label: "Get Ardia", action: { type: "getArdia" } } },
+    { id: "ardia", title: "Install Ardia", ok: ardiaFound || connected, text: "Helm runs inside the Ardia browser.", button: { label: "Get Ardia", action: { type: "getArdia" } } },
     { id: "add", title: "Add Helm to Ardia", ok: added,
-      text: facts.pluginError ?? (plugin === "removed" ? "Helm was taken out of Ardia." : "One moment…"),
+      text: facts.pluginError ?? (plugin === "removed" ? "Helm was taken out of Ardia." : "Helm is installing the plugin…"),
       ...((facts.pluginError || plugin === "removed") && { button: { label: "Add Helm", action: { type: "addPlugin" } } }) },
     { id: "enable", title: "Turn Helm on", ok: enabled,
-      text: "In Ardia: Settings › Plugins › Helm. Not listed? Quit Ardia and open it again.", button: { label: "Open Ardia", action: { type: "openPlugins" } } },
+      text: "In Ardia, open Settings › Plugins. If you don’t see Helm, quit and reopen Ardia.", button: { label: "Open Ardia", action: { type: "openPlugins" } } },
     ...(rows.length ? [{ id: "permissions" as const, title: "Allow ⌘J and dictation", ok: permissionsSkipped || rows.every((row) => row.granted) }] : []),
   ];
   const now = list.findIndex((step) => !step.ok);

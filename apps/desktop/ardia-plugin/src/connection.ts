@@ -65,6 +65,14 @@ export class Connection {
     return body.result;
   }
 
+  /** Asks the Helm app on this computer. helmd takes this only from its own pages, so it goes out as one. */
+  async app(method: string): Promise<any> {
+    const answer = await fetch(`${this.api}/api/desktop/call`, { method: "POST", timeoutMs: 4000,
+      headers: { ...this.headers(), origin: this.api, "x-helm-app-key": this.appKey }, body: JSON.stringify({ method }) });
+    if (answer.status !== 200) throw new Error(`${method}: ${answer.status}`);
+    return JSON.parse(answer.body ?? "{}").result;
+  }
+
   private async connect() {
     this.early = [];
     this.socket = 0;

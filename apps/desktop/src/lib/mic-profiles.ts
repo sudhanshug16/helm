@@ -6,6 +6,8 @@
  *  - Flags a missing preferred mic clearly rather than silently switching to the wrong input.
  */
 
+import type { MicrophoneChoice } from "@helm/protocol";
+
 export const MIC_PROFILES_STORAGE_KEY = "helm.dictation.micProfiles.v1";
 
 export interface AudioInputDevice {
@@ -189,6 +191,21 @@ export function rememberMicForCurrentSetup(
     },
   };
   return writeMicProfiles(next);
+}
+
+/** Back to Helm's own pick for the hardware connected now. */
+export function forgetMicForCurrentSetup(devices: readonly AudioInputDevice[]): MicProfilesState {
+  selectMicProfileMode(null);
+  return deleteSavedMicSetup(computeHardwareSetup(devices).setupId);
+}
+
+/** The choice as Settings in Ardia shows it. */
+export function micChoice(devices: readonly AudioInputDevice[], state: MicProfilesState = readMicProfiles()): MicrophoneChoice {
+  const { preferred, device, mode, profileName } = resolveActiveMic(devices, state);
+  return {
+    devices: realAudioInputs(devices),
+    ...(preferred && { chosen: { label: preferred.micLabel, ...(device && { deviceId: device.deviceId }), ...(mode === "manual" && profileName && { profile: profileName }) } }),
+  };
 }
 
 export function saveManualMicProfile(name: string, mic: AudioInputDevice, activate = true): { state: MicProfilesState } {

@@ -59,7 +59,7 @@ export interface ToolServices {
   cli: CliRunner;
   android: AndroidCommandQueue;
   slack: () => SlackConnector | undefined;
-  /** Helm-native Slack tools over the owner's Helm browser session (or the bot token); registers `slack_*`. */
+  /** Helm-native Slack tools over the owner's saved Slack sign-in (or the bot token); registers `slack_*`. */
   slackWorkspace?: SlackWorkspaceClient;
   /** Watches T3 Code MCP runs started via `mcp_call` and wakes the calling thread when they settle. */
   t3McpWatcher?: T3McpWatcher;
@@ -318,7 +318,7 @@ export function userActivityView(core: HelmCore, q: { limit?: number; sinceMinut
     } : {}),
     entries,
     ...(!current && !entries.length
-      ? { note: "No activity recorded yet (the user may have turned off sharing navigation context in Helm Settings → Dictation)." }
+      ? { note: "No activity recorded: Helm does not see what the user looks at in Ardia, so there is no data here. Ask the user which page, task or chat they mean." }
       : {}),
   };
 }
@@ -967,7 +967,7 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
   t({
     name: "helm_browser_tabs",
     title: "List browser tabs and Web Apps",
-    description: "Find configured sidebar Web Apps, pod browser tabs, and delegated Chrome tabs.",
+    description: "Find the owner's saved Web Apps, pod browser tabs, and delegated tabs in the owner's browser.",
     input: z.object({}),
     readOnly: true,
     run: async () => ({
@@ -981,8 +981,8 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
     name: "helm_browser_open",
     title: "Open browser tab",
     description:
-      "Open a URL, or open a sidebar Web App by appId. mode: managed-pod (isolated pod Chromium, no owner logins; focuses the tab), " +
-      "user-chrome (a tab in the owner's own browser, Ardia or Helm Desktop, signed in with their sessions; opens in the BACKGROUND and never steals the " +
+      "Open a URL, or open a saved Web App by appId. mode: managed-pod (isolated pod Chromium, no owner logins; focuses the tab), " +
+      "user-chrome (a tab in the owner's own browser, Ardia, signed in with their sessions; opens in the BACKGROUND and never steals the " +
       "owner's focus unless activate: true), auto (user-chrome when newTab is set and that browser is connected, else managed-pod). " +
       'To work in a logged-in Web App without disturbing the owner\'s own tab, open a background sub-tab: { mode: "user-chrome", appId: "slack", newTab: true }, ' +
       "act on the returned tab.tabId with helm_browser_action (mode: user-chrome), then close it with helm_browser_close.",
@@ -1010,7 +1010,7 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
     name: "helm_browser_close",
     title: "Close browser tab",
     description:
-      "Close a browser tab by tabId. mode: managed-pod (pod Chromium tab), user-chrome (a tab an agent opened in Ardia or Helm Desktop; the owner's own tabs " +
+      "Close a browser tab by tabId. mode: managed-pod (pod Chromium tab), user-chrome (a tab an agent opened in Ardia; the owner's own tabs " +
       "are refused), auto (user-chrome when tabId is a delegated tab there, else managed-pod).",
     input: DaemonSystemMethods["browser.tabs.close"].input.extend({ mode: BrowserMode.default("auto") }),
     run: async (i) => {
@@ -1068,7 +1068,8 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
     name: "helm_user_activity",
     title: "User's current view & recent Helm activity",
     description:
-      "Inspect what the user is currently looking at in Helm (active Web App, Browser tab, Board task, Agent thread, App or Automation, Clip, or frontmost OS app) and their recent navigation history across all of Helm — not just web pages, including every Helm section, task, thread, app, automation, and clip they visited. Use it when the user says \"what I'm looking at\", \"this page/order/task\", or \"the thing I checked a minute ago\". Entries are newest first with `agoSec`; follow up with helm_browser_action(tabId), helm_thread_read(entityId), or helm_task_get(entityId).",
+      "Only has data when the user works in Helm's own interface; Helm records nothing about what they look at in Ardia. An empty result means there is no data, and an old agoSec means it is not what they see now: then ask them. " +
+      "What the user was last looking at in Helm (active Web App, Browser tab, Board task, Agent thread, App or Automation, Clip, or frontmost OS app) and their recent navigation history across all of Helm — not just web pages, including every Helm section, task, thread, app, automation, and clip they visited. Use it when the user says \"what I'm looking at\", \"this page/order/task\", or \"the thing I checked a minute ago\". Entries are newest first with `agoSec`; follow up with helm_browser_action(tabId), helm_thread_read(entityId), or helm_task_get(entityId).",
     input: z.object({
       limit: z.number().int().min(1).max(ACTIVITY_LIST_MAX_LIMIT).default(USER_ACTIVITY_TOOL_LIMIT).describe(`Max history entries (default ${USER_ACTIVITY_TOOL_LIMIT}, max ${ACTIVITY_LIST_MAX_LIMIT})`),
       sinceMinutes: z.number().positive().max(20_160).optional().describe("Only visits from the last N minutes"),
@@ -1201,7 +1202,7 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
     run: async (i) => {
       const slack = s.slack();
       if (slack) return slack.postMessage(i);
-      // No bot token: post as the owner through the synced Helm browser session.
+      // No bot token: post as the owner through the saved Slack sign-in.
       if (s.slackWorkspace?.session.hasSession) {
         const sent = await s.slackWorkspace.sendMessage({ target: i.channel, text: i.text, ...(i.threadTs ? { threadTs: i.threadTs } : {}) });
         return { ok: true, channel: sent.channel, ...("ts" in sent && sent.ts ? { ts: sent.ts } : {}) };

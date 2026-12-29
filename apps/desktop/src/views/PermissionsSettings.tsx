@@ -144,7 +144,9 @@ export function PermissionsSettings() {
   const os = snapshot?.os;
   const isMac = (os?.platform ?? "") === "darwin";
 
-  const osRows: Array<{
+  // In Ardia only the app's own features use these; web pages ask Ardia.
+  const inArdia = isBrowserTab();
+  const allRows: Array<{
     key: OsPermissionKey;
     label: string;
     icon: LucideIcon;
@@ -158,7 +160,7 @@ export function PermissionsSettings() {
       label: "Microphone",
       icon: Mic,
       status: os?.microphone ?? "unknown",
-      detail: "Used by Dictation, Clips voiceover, Slack Huddles, and web calls.",
+      detail: inArdia ? "Used by Dictation." : "Used by Dictation, Clips voiceover, Slack Huddles, and web calls.",
       canRequest: isMac && os?.microphone !== "granted",
     },
     {
@@ -174,7 +176,7 @@ export function PermissionsSettings() {
       label: "Screen Recording",
       icon: Monitor,
       status: os?.screen ?? "unknown",
-      detail: "Used by Clips screen capture and screen sharing in web apps. macOS requires relaunching Helm after enabling.",
+      detail: `${inArdia ? "Used by Ask Helm when you point at your screen." : "Used by Clips screen capture and screen sharing in web apps."} macOS requires relaunching Helm after enabling.`,
       canRequest: isMac && os?.screen !== "granted",
     },
     {
@@ -182,7 +184,7 @@ export function PermissionsSettings() {
       label: "Accessibility",
       icon: KeyRound,
       status: os?.accessibility ?? "unsupported",
-      detail: "Used by system-wide Dictation to paste into other macOS apps.",
+      detail: `Used by system-wide Dictation to paste into other macOS apps${inArdia ? ", and by Ask Helm to find what you point at" : ""}.`,
       canRequest: isMac && os?.accessibility !== true,
     },
     {
@@ -190,13 +192,15 @@ export function PermissionsSettings() {
       label: "Desktop Notifications",
       icon: Bell,
       status: os?.notifications ?? "unknown",
-      detail: isMac && os?.notifications !== "granted"
+      detail: inArdia ? "Short notices from the Helm app." : isMac && os?.notifications !== "granted"
         ? "Not registered in macOS Notification Center (unsigned build) — Helm automatically delivers clickable top-right desktop banners for Slack & Web Apps."
         : "Alerts from Slack, Gmail, Calendar, and Helm agents.",
       canRequest: true,
       requestLabel: "Test alert",
     },
   ];
+  // Only recording clips and web pages in Helm used the camera.
+  const osRows = allRows.filter((row) => !inArdia || row.key !== "camera");
 
   const handleSetRule = (origin: string, capability: SiteCapability, decision: SitePermissionDecision) => {
     void action.run(async () => {
@@ -234,7 +238,7 @@ export function PermissionsSettings() {
       >
         <div className="divide-y divide-line">
           <div className="px-4 py-2.5 text-xs text-fg-3">
-            These are enforced by {isMac ? "macOS Privacy & Security" : "your operating system"} before any web page or Helm feature can access hardware. If an OS permission is denied, web apps like Slack Huddles will fail even when allowed below.
+            These are enforced by {isMac ? "macOS Privacy & Security" : "your operating system"} before any web page or Helm feature can access hardware. {inArdia ? "" : "If an OS permission is denied, web apps like Slack Huddles will fail even when allowed below."}
           </div>
           {osRows.map((row) => {
             const badge = osStatusTone(row.status);

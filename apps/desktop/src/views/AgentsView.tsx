@@ -538,7 +538,7 @@ export function ChatMassActionBar({ filter, count, canMarkRead, canArchive, busy
 export function AgentsView({ initialAllChatsOpen = false }: { initialAllChatsOpen?: boolean } = {}) {
   const { role, threads, threadId, openThread, openTask, openChat, call, tasks, projects, matters, openProjectModal, session, secretRequests, runs, t3Watches,
     filter, setFilter, chatListNonce, bulkUpdateThreads, unarchiveThread, notify, draft, startNewChat,
-    openChatTabs, closeChatTab, closeChatDraft, setOpenChatTabs, navModHeld, popoutTarget, openSplitPicker } = useHelmStore(useShallow((state) => ({
+    openChatTabs, closeChatTab, closeChatDraft, setOpenChatTabs, navModHeld, popoutTarget, openSplitPicker, chatHistoryOpen } = useHelmStore(useShallow((state) => ({
     role: defaultRoleOf(state), threads: state.threads, threadId: state.threadId,
     openThread: state.openThread, openTask: state.openTask, openChat: state.openChat, call: state.call,
     tasks: state.tasks, projects: state.projects, matters: state.matters, openProjectModal: state.openProjectModal, session: state.session,
@@ -548,9 +548,14 @@ export function AgentsView({ initialAllChatsOpen = false }: { initialAllChatsOpe
     draft: state.chatDraft, startNewChat: state.startNewChat,
     openChatTabs: state.openChatTabs, closeChatTab: state.closeChatTab, closeChatDraft: state.closeChatDraft, setOpenChatTabs: state.setOpenChatTabs,
     navModHeld: state.navModHeld, popoutTarget: state.popoutTarget, openSplitPicker: state.openSplitPicker,
+    chatHistoryOpen: state.chatHistoryOpen,
   })));
   const developerMode = useIsDeveloperMode();
-  const [allChatsOpen, setAllChatsOpen] = useState(initialAllChatsOpen);
+  const bare = isBrowserTab();
+  /** `#history` in a browser tab: the All chats list is the whole page. */
+  const listPage = bare && chatHistoryOpen;
+  const [allChatsPopped, setAllChatsOpen] = useState(initialAllChatsOpen);
+  const allChatsOpen = listPage || allChatsPopped;
   const [projectContextOverride, setProjectContextOverride] = useState<{ threadId: ThreadId; expanded: boolean }>();
   const [showSession, setShowSession] = useState(false);
   const sessionPane = useResizablePane("chat-session-rail", { defaultSize: 280, min: 220, max: 460 });
@@ -593,7 +598,7 @@ export function AgentsView({ initialAllChatsOpen = false }: { initialAllChatsOpe
   useEffect(() => {
     if (!allChatsOpen) return;
     const onMouseDown = (event: globalThis.MouseEvent) => {
-      if (selecting) return;
+      if (selecting || listPage) return;
       const target = event.target as Node | null;
       if (target && (popoverRef.current?.contains(target) || allChatsTriggerRef.current?.contains(target))) return;
       setAllChatsOpen(false);
@@ -619,7 +624,7 @@ export function AgentsView({ initialAllChatsOpen = false }: { initialAllChatsOpe
       document.removeEventListener("mousedown", onMouseDown);
       window.removeEventListener("keydown", onKeyDown);
     };
-  }, [allChatsOpen, selecting, search, setSearch]);
+  }, [allChatsOpen, listPage, selecting, search, setSearch]);
   // `openChatList` (e.g. an unread jump) opens the All chats popover once and consumes the request.
   useEffect(() => {
     if (!chatListNonce) return;
@@ -798,7 +803,7 @@ export function AgentsView({ initialAllChatsOpen = false }: { initialAllChatsOpe
   const sideItem = (thread: Thread) => {
     const task = thread.taskId && taskById.get(thread.taskId);
     const threadProject = thread.projectId ? projectByIdMap.get(thread.projectId) : undefined;
-    const active = current?.id === thread.id;
+    const active = !listPage && current?.id === thread.id;
     const checked = selected.ids.has(thread.id);
     const waiting = threadWaiting(pending, thread);
     const blocked = isWaiting(waiting);
@@ -853,7 +858,7 @@ export function AgentsView({ initialAllChatsOpen = false }: { initialAllChatsOpe
         {archived
           ? <button title="Unarchive chat" aria-label="Unarchive chat" className="icon-btn size-6" disabled={action.busy} onClick={() => void action.run(() => unarchive(thread))}><ArchiveRestore size={13} /></button>
           : thread.unreadCount > 0 && <button title="Mark read" aria-label="Mark read" className="icon-btn size-6" disabled={action.busy} onClick={() => void action.run(() => markThreadRead(thread.id))}><Check size={13} /></button>}
-        {thread.taskId && <button title="Open task" aria-label="Open task" className="icon-btn size-6" onClick={() => { selectFromPopover(thread); setTaskExpanded(thread, true); }}><ArrowUpRight size={13} /></button>}
+        {thread.taskId && <button title="Open task" aria-label="Open task" className="icon-btn size-6" onClick={() => { if (listPage) { openTask(thread.taskId); return; } selectFromPopover(thread); setTaskExpanded(thread, true); }}><ArrowUpRight size={13} /></button>}
         <button title="Fork chat" aria-label="Fork chat" className="icon-btn size-6" disabled={action.busy} onClick={() => void action.run(() => createSide(`Branch · ${title}`, thread))}><GitBranch size={13} /></button>
         {!archived && thread.kind !== "role_main" && !isCanonicalProjectThread(thread) && <button title="Archive chat" aria-label="Archive chat" className="icon-btn size-6" disabled={action.busy} onClick={() => void action.run(() => bulkUpdateThreads([thread.id], "archive"))}><Archive size={13} /></button>}
       </div>}
@@ -862,15 +867,36 @@ export function AgentsView({ initialAllChatsOpen = false }: { initialAllChatsOpe
   const selectedUnread = selectedThreads.some(t => t.unreadCount > 0);
   const archivable = selectedThreads.filter(t => t.kind !== "role_main" && !isCanonicalProjectThread(t) && t.status !== "archived").map(t => t.id);
   const liveSessionCount = countLiveSessionItems({ threads, runs, t3Watches }, { includeT3: developerMode });
+  // This chat's own run already shows in the chat; it is no reason to open the session rail.
+  const ownRun = !!current && !current.handoff && liveHelmThreads.has(current.id);
+  const sessionHasNews = liveSessionCount > Number(ownRun) || (!!current && (threads.some((t) => t.handoff && t.parentThreadId === current.id)
+    || (developerMode && t3WatchesForThread({ t3Watches }, current.id).length > 0)));
+  const sessionToggle = <button
+    type="button"
+    data-session-toggle
+    aria-expanded={showSession}
+    aria-pressed={showSession}
+    onClick={() => setShowSession((prev) => !prev)}
+    title={showSession ? "Hide live session rail" : "Show live session rail"}
+    className={cx("btn btn-ghost ml-0.5 h-7 gap-1.5 px-2 text-xs", showSession ? "bg-active text-fg" : "text-fg-2")}
+  >
+    {liveSessionCount > 0 && <span aria-hidden data-session-live-dot className="size-1.5 rounded-full bg-ok animate-pulse-dot" />}
+    <span>Session</span>
+    {liveSessionCount > 0 && <span data-session-live-count className="tnum text-2xs text-fg-3">{liveSessionCount}</span>}
+  </button>;
 
   const allChatsPopover = (
     <div
       ref={popoverRef}
-      data-all-chats-popover
+      data-all-chats-popover={listPage ? undefined : true}
+      data-all-chats-page={listPage || undefined}
       aria-label="All chats"
-      className="no-drag absolute top-[calc(100%+6px)] left-0 z-40 flex max-h-[min(620px,calc(100vh-110px))] w-[340px] max-w-[calc(100vw-32px)] flex-col overflow-hidden rounded-xl border border-line-2 bg-rail shadow-pop animate-pop-in"
+      className={listPage ? "mx-auto flex min-h-0 w-full max-w-[680px] flex-1 flex-col pt-6"
+        : "no-drag absolute top-[calc(100%+6px)] left-0 z-40 flex max-h-[min(620px,calc(100vh-110px))] w-[340px] max-w-[calc(100vw-32px)] flex-col overflow-hidden rounded-xl border border-line-2 bg-rail shadow-pop animate-pop-in"}
     >
       <div className="flex shrink-0 flex-col gap-2 px-2.5 pt-3 pb-1">
+        {listPage && <button type="button" data-new-project className="btn btn-ghost -mb-1 h-6 self-end px-1.5 text-xs text-fg-3"
+          onClick={() => openProjectModal({ mode: "create" })}><Plus size={12} /> New project</button>}
         <div className="relative">
           <Search size={14} className="pointer-events-none absolute left-2.5 top-2 text-fg-3" />
           <input aria-label="Search chats and messages" className="field h-[30px] w-full px-8 text-xs" placeholder="Search chats and messages" maxLength={200}
@@ -885,7 +911,7 @@ export function AgentsView({ initialAllChatsOpen = false }: { initialAllChatsOpe
           const blocked = isWaiting(waiting);
           return <button type="button" onClick={() => selectFromPopover(main)} data-waiting={blocked || undefined} className={cx("flex items-center gap-2 rounded-lg border px-3 py-2 text-left text-[13px] font-medium",
             blocked ? "border-warn/50" : "border-transparent",
-            current?.id === main.id ? "bg-active text-fg" : cx("text-fg-2 hover:bg-hover", blocked && "bg-warn/5"))}><RoleAvatar slug={role?.slug} size="sm" />Main thread
+            !listPage && current?.id === main.id ? "bg-active text-fg" : cx("text-fg-2 hover:bg-hover", blocked && "bg-warn/5"))}><RoleAvatar slug={role?.slug} size="sm" />Main thread
             <span className="ml-auto flex items-center gap-1.5">
               <WaitingPill waiting={waiting} label="Secret" className="h-4 px-1.5 text-2xs" />
               {main.unreadCount > 0 && <span className="size-1.5 rounded-full bg-info" />}
@@ -919,6 +945,8 @@ export function AgentsView({ initialAllChatsOpen = false }: { initialAllChatsOpe
     </div>
   );
 
+  if (listPage) return <div className="flex min-h-0 flex-1 flex-col">{allChatsPopover}</div>;
+
   // `relative`: "Open full sheet" docks the task sheet inside Chat, never over the sidebar.
   return <div className="relative flex min-h-0 flex-1 flex-col">
     {!role ? <>
@@ -928,7 +956,7 @@ export function AgentsView({ initialAllChatsOpen = false }: { initialAllChatsOpe
         Connect a model to start chatting.
       </EmptyState>
     </> : <div className="flex min-h-0 flex-1 flex-col">
-      {popoutTarget && !isBrowserTab() && (
+      {popoutTarget && !bare && (
         <ChatTabBar
           tabs={openTabs}
           activeThreadId={current?.id}
@@ -1020,21 +1048,9 @@ export function AgentsView({ initialAllChatsOpen = false }: { initialAllChatsOpe
                 <Plus size={12} />
                 <span>New chat</span>
               </button>
-              <button
-                type="button"
-                data-session-toggle
-                aria-expanded={showSession}
-                aria-pressed={showSession}
-                onClick={() => setShowSession((prev) => !prev)}
-                title={showSession ? "Hide live session rail" : "Show live session rail"}
-                className={cx("btn btn-ghost ml-0.5 h-7 gap-1.5 px-2 text-xs", showSession ? "bg-active text-fg" : "text-fg-2")}
-              >
-                {liveSessionCount > 0 && <span aria-hidden data-session-live-dot className="size-1.5 rounded-full bg-ok animate-pulse-dot" />}
-                <span>Session</span>
-                {liveSessionCount > 0 && <span data-session-live-count className="tnum text-2xs text-fg-3">{liveSessionCount}</span>}
-              </button>
+              {sessionToggle}
             </>
-          ) : undefined}
+          ) : bare && (sessionHasNews || showSession) ? sessionToggle : undefined}
           onNewChat={startNewChat} onStarted={(id) => openThread(id)} />
         {showSession && <>
           <ResizeHandle

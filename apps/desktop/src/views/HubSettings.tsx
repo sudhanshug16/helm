@@ -11,7 +11,9 @@ import { useShallow } from "zustand/react/shallow";
 import { IssueReportModal } from "../components/IssueReportModal";
 import { useMcpOAuthSignIn } from "../components/McpOAuth";
 import { cx, EmptyState, openInHelm, Panel, Pill, Spinner, Toggle, useAction, useCopy, type Tone } from "../components/ui";
+import { isBrowserTab } from "../lib/browser-tab-flag";
 import { getDesktopBridge } from "../lib/desktop-bridge";
+import { openAppCloudFolder } from "../lib/helm-app";
 import { hubAutomationsApi, type HubAutomationsApi } from "../lib/helm-client";
 import { HUB_API_KEY_SECRET, normalizeHubUrl, saveHubSettings, storeHubApiKey } from "../lib/hub";
 import { formatDate, formatInt, issueKindLabel, severityTone } from "../lib/automations";
@@ -664,6 +666,10 @@ export function HubSettings({ initial, api: apiOverride }: {
   }
 
   async function openLocalCloudFolder() {
+    if (isBrowserTab()) {
+      try { await openAppCloudFolder(); } catch (reason) { notify(errorText(reason)); }
+      return;
+    }
     const desktop = getDesktopBridge();
     if (!desktop?.cloudFolder) {
       notify(filesStatus?.folderPath ? `Synced folder: ${filesStatus.folderPath}` : "Open your local ~/Helm/Cloud folder in Finder / Explorer.");

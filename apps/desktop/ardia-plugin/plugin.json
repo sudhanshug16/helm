@@ -48,6 +48,22 @@
         "title": "Helm Settings"
       },
       {
+        "id": "helm.board",
+        "title": "Helm Board"
+      },
+      {
+        "id": "helm.apps",
+        "title": "Helm Apps"
+      },
+      {
+        "id": "helm.chats",
+        "title": "All Helm Chats"
+      },
+      {
+        "id": "helm.clips",
+        "title": "Helm Clips"
+      },
+      {
         "id": "helm.handOver",
         "title": "Let Helm Use This Tab"
       },

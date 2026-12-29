@@ -214,8 +214,8 @@ function Connecting({ target }: { target: PopoutTarget }) {
  * hotkey, Point & Ask, deep links, Slack session sync, Dock badge, app-stack history) — those stay in the main window.
  */
 export function PopoutShell({ target }: { target: PopoutTarget }) {
-  const { mode, start, stop, session, notices, dismissNotice, hasNative, browserTabs, placementState } = useHelmStore(useShallow((state) => ({
-    mode: state.mode, start: state.start, stop: state.stop, session: state.session, notices: state.notices, dismissNotice: state.dismissNotice,
+  const { mode, start, stop, session, notices, noticeActions, dismissNotice, hasNative, browserTabs, placementState } = useHelmStore(useShallow((state) => ({
+    mode: state.mode, start: state.start, stop: state.stop, session: state.session, notices: state.notices, noticeActions: state.noticeActions, dismissNotice: state.dismissNotice,
     hasNative: !!state.nativeBrowser, browserTabs: state.browserTabs,
     placementState: popoutToastPlacement(state, target, false),
   })));
@@ -299,7 +299,7 @@ export function PopoutShell({ target }: { target: PopoutTarget }) {
   const dialog = notices.length > 0 && typeof document !== "undefined" ? [...document.querySelectorAll("dialog[open]")].at(-1) : undefined;
   const placement: ToastPlacement = dialog ? "center" : placementState;
   const toast = notices.length > 0 && typeof document !== "undefined" && createPortal(
-    <Toast text={notices[0]!} placement={placement} onDismiss={dismissNotice} />, dialog ?? document.body);
+    <Toast text={notices[0]!} action={bare ? noticeActions[0] : undefined} placement={placement} onDismiss={dismissNotice} />, dialog ?? document.body);
   const fallback = <div className="grid flex-1 place-items-center"><Spinner /></div>;
 
   if (browserish) {

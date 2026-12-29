@@ -1,5 +1,5 @@
 /**
- * "Add to Ardia": puts Helm's plugin into the Ardia browser on this computer, keeps it current, and takes it out again.
+ * Puts Helm's plugin into the Ardia browser on this computer and keeps it current.
  *
  * Ardia reads plugins from `<config>/plugins/<id>` and never runs one until the person switches it on in Ardia's
  * Settings › Plugins, which Helm neither can nor should do for them.
@@ -8,12 +8,9 @@ import { execFile, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative } from "node:path";
-import type { DesktopArdiaStatus as FullStatus } from "../src/lib/desktop-bridge";
 
 export const ARDIA_BUNDLE_ID = "dev.ardia.browser";
 const PLUGIN_ID = "helm";
-
-type DesktopArdiaStatus = Omit<FullStatus, "windowShown">;
 
 /** Kept in the app's own data folder (0600). */
 interface Saved {
@@ -23,10 +20,12 @@ interface Saved {
   key?: string;
   /** What the app wrote, so a copy someone changed is recognised. */
   files?: Record<string, string>;
-  /** No main window: Ardia is the interface. */
-  mode: boolean;
-  /** Ardia mode, not the person, made Helm open at login. */
-  login?: boolean;
+  /** The plugin has reached helmd since it was put there, so the person switched it on. */
+  turnedOn?: boolean;
+  /** The permissions step was finished or skipped once. */
+  permissionsSeen?: boolean;
+  /** Helm was set to open at login when setup finished. From then on that is the person's switch. */
+  loginSet?: boolean;
 }
 
 export interface ArdiaSetupOptions {
@@ -40,7 +39,6 @@ export interface ArdiaSetupOptions {
   env?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;
   /** Where Ardia is, or undefined (tests replace it). */
-  findApp?: () => string | undefined;
 }
 
 export function ardiaConfigDir(home: string, env: NodeJS.ProcessEnv = process.env): string {
@@ -63,6 +61,17 @@ export async function hasArdia(home: string): Promise<boolean> {
   if (process.platform !== "darwin" || process.env.HELM_ARDIA_APP) return false;
   return new Promise((resolve) => execFile("/usr/bin/mdfind", [`kMDItemCFBundleIdentifier == '${ARDIA_BUNDLE_ID}'`], { timeout: 5000 },
     (error, stdout) => resolve(!error && !!stdout.trim())));
+}
+
+/**
+ * Whether Ardia runs right now. A plugin that is quiet means "switched off" only then.
+ * HELM_ARDIA_PROCESS names another process to look for (scratch copies).
+ */
+export function ardiaRuns(platform: NodeJS.Platform = process.platform, env: NodeJS.ProcessEnv = process.env): Promise<boolean> {
+  const wanted = env.HELM_ARDIA_PROCESS ? ["-f", env.HELM_ARDIA_PROCESS]
+    : platform === "darwin" ? ["-f", "/Ardia\\.app/Contents/MacOS/"] : platform === "linux" ? ["-x", "ardia"] : undefined;
+  if (!wanted) return Promise.resolve(false);
+  return new Promise((resolve) => execFile("/usr/bin/pgrep", wanted, { timeout: 3000 }, (error) => resolve(!error)));
 }
 
 /** Every file below `root` with its content hash; undefined when there is no folder. Links are never followed. */
@@ -105,11 +114,12 @@ export class ArdiaSetup {
   constructor(private readonly opts: ArdiaSetupOptions) {
     this.file = join(opts.userData, "ardia.json");
     this.configDir = ardiaConfigDir(opts.home, opts.env);
-    this.saved = { added: false, mode: false };
+    this.saved = { added: false };
     try {
       const raw = JSON.parse(readFileSync(this.file, "utf8")) as Partial<Saved>;
       this.saved = {
-        added: raw.added === true, mode: raw.added === true && raw.mode === true, ...(raw.login === true && { login: true }),
+        added: raw.added === true,
+        ...(raw.turnedOn === true && { turnedOn: true }), ...(raw.permissionsSeen === true && { permissionsSeen: true }), ...(raw.loginSet === true && { loginSet: true }),
         ...(typeof raw.key === "string" && { key: raw.key }), ...(raw.files && typeof raw.files === "object" && { files: raw.files }),
       };
     } catch { /* never added */ }
@@ -117,12 +127,12 @@ export class ArdiaSetup {
 
   private get pluginDir() { return join(this.configDir, "plugins", PLUGIN_ID); }
   private get addressFile() { return join(this.configDir, "helm.json"); }
-  private app() { return (this.opts.findApp ?? (() => findArdiaApp(this.opts.home, this.opts.env, this.opts.platform)))(); }
 
   get added(): boolean { return this.saved.added; }
-  get mode(): boolean { return this.saved.mode; }
-  get setsLogin(): boolean { return this.saved.login === true; }
-  setLogin(login: boolean): void { this.save({ ...this.saved, login }); }
+  get turnedOn(): boolean { return this.saved.turnedOn === true; }
+  get permissionsSeen(): boolean { return this.saved.permissionsSeen === true; }
+  get loginSet(): boolean { return this.saved.loginSet === true; }
+  remember(what: "turnedOn" | "permissionsSeen" | "loginSet"): void { if (!this.saved[what]) this.save({ ...this.saved, [what]: true }); }
   get key(): string | undefined { return this.saved.added ? this.saved.key : undefined; }
 
   /** `ours`: exactly what this app wrote. `changed`: someone edited it, or put another copy (or a link) there. */
@@ -131,24 +141,24 @@ export class ArdiaSetup {
     return same(fingerprint(this.pluginDir), this.saved.files) ? "ours" : "changed";
   }
 
-  status(): DesktopArdiaStatus {
-    const copy = this.copy();
-    return {
-      supported: (this.opts.platform ?? process.platform) !== "win32",
-      installed: !!this.app(), added: this.saved.added && copy !== "none", missing: this.saved.added && copy === "none", changed: copy === "changed", connected: this.connected, mode: this.saved.mode,
-      current: copy === "ours" && same(this.saved.files, fingerprint(this.opts.pluginSource)),
-    };
+  /** Ardia still has what this app put there: the plugin, and the file that says where this app's helmd is. */
+  get inPlace(): boolean { return this.saved.added && this.copy() !== "none" && this.addressIsOurs(); }
+
+  private addressIsOurs(): boolean {
+    try {
+      const { url, key } = JSON.parse(readFileSync(this.addressFile, "utf8")) as { url?: unknown; key?: unknown };
+      return url === this.opts.pageUrl && key === this.saved.key;
+    } catch { return false; }
   }
 
-  /** The person clicked Add (or Add again). A copy that is not ours is kept beside Ardia's plugins, never deleted. */
-  add(): DesktopArdiaStatus {
-    if (!this.app()) throw new Error("Ardia isn't installed on this computer. Get it from ardia.dev, then try again.");
+  /** Puts Helm into Ardia, or back. A copy that is not ours is kept beside Ardia's plugins, never deleted. */
+  add(): void {
     if (this.copy() === "changed") this.setAside();
     const key = randomBytes(32).toString("base64url");
     const files = this.place();
     writePrivate(this.addressFile, { url: this.opts.pageUrl, key });
-    this.save({ ...this.saved, added: true, key, files });
-    return this.status();
+    const { turnedOn: _before, ...rest } = this.saved;
+    this.save({ ...rest, added: true, key, files });
   }
 
   /** On launch: after a Helm update, replace the copy we wrote. One that was changed or removed is left alone. */
@@ -160,24 +170,6 @@ export class ArdiaSetup {
     if (same(this.saved.files, fingerprint(this.opts.pluginSource))) return "current";
     this.save({ ...this.saved, files: this.place() });
     return "updated";
-  }
-
-  remove(): DesktopArdiaStatus {
-    const copy = this.copy();
-    if (copy === "changed") this.setAside();
-    else if (copy === "ours") rmSync(this.pluginDir, { recursive: true, force: true });
-    try {
-      const address = JSON.parse(readFileSync(this.addressFile, "utf8")) as { key?: unknown };
-      if (address.key === this.saved.key) rmSync(this.addressFile, { force: true });
-    } catch { /* gone, or not ours */ }
-    this.connected = false;
-    this.save({ added: false, mode: false });
-    return this.status();
-  }
-
-  setMode(mode: boolean): void {
-    if (mode && !this.saved.added) throw new Error("Add Helm to Ardia first.");
-    this.save({ ...this.saved, mode });
   }
 
   private place(): Record<string, string> {

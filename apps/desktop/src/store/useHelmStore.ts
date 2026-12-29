@@ -1,4 +1,6 @@
-import { isBrowserTab, tabThread } from "../lib/browser-tab-flag";
+import { backgroundOrigin } from "../lib/background-page";
+import { isBrowserTab, openPlaceTab, tabThread } from "../lib/browser-tab-flag";
+import { placeSection, type HelmPlace } from "../lib/places-url";
 import {
   DEFAULT_MAIN_AGENT_ID, isQuietTime, isNewerVersion, nowIso, ProjectId, projectThreadId, QuietTimeConfig, type AgentId, type Attachment, type AgentRole, type AgentRun, AgentRunStatus, type Breadcrumb,
   type ClientUpdateRegistration, type ConnectorConfig, type EventRoutingRule, type HelmStreamEvent, type InboundEvent, type LiveMessage,
@@ -85,6 +87,16 @@ const initialPopoutTarget = (): PopoutTarget | undefined =>
 export function popoutView(target: PopoutTarget | undefined): Partial<Pick<HelmState, "section" | "activeAppId">> {
   if (!target) return {};
   return target.kind === "app" ? { section: "app", activeAppId: target.appId } : { section: target.section, activeAppId: undefined };
+}
+
+/**
+ * In a browser tab every chat has its own tab. A chat a draft just became, and a hand-off (the work inside this chat,
+ * with its own way back), stay in the tab they were opened from.
+ */
+export function opensOwnTab(state: Pick<HelmState, "threads" | "threadId" | "chatDraft">, id: ThreadId): boolean {
+  const thread = (wanted?: ThreadId) => state.threads.find((item) => item.id === wanted);
+  const here = thread(state.threadId), there = thread(id);
+  return !state.chatDraft && !!here && !!there && here.id !== there.id && !here.handoff && !there.handoff;
 }
 
 /** `poppedOutTargets` and the legacy `poppedOutApps` list, always in sync. */
@@ -1208,6 +1220,16 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
   const popoutTarget = initialPopoutTarget();
   /** App-wide singletons (pod bridge, Web App sync, local pod, client self-update) run in the main window only. */
   const isMainWindow = () => !get().popoutTarget;
+  const showTab = (target: HelmPlace) => {
+    void openPlaceTab(target).then((shown) => { if (!shown) get().notify("Your browser blocked the new tab. Allow pop-ups for Helm."); });
+    return true;
+  };
+  /** A browser tab shows one place. Going to another one opens that place's tab: true when it did, and this page stays as it is. */
+  const leave = (target: HelmPlace): boolean => {
+    const { popoutTarget: shown, chatHistoryOpen } = get();
+    if (!isBrowserTab() || shown?.kind !== "section" || (shown.section === placeSection(target) && !chatHistoryOpen)) return false;
+    return showTab(target);
+  };
   /** Sync the configured Web Apps into the main process (link routing, preloading, tray): main window only. */
   const syncNativeWebApps = (native: DesktopBrowserApi | undefined, apps: readonly WebApp[]) => {
     if (isMainWindow()) native?.setWebApps?.(apps);
@@ -1373,7 +1395,8 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
   let failingOver = false;
   const failover = async (from: string, current: number): Promise<boolean> => {
     const { podMode, podConfig } = get();
-    if (podMode !== "auto" || failingOver) return false;
+    // A page that belongs to one pod waits for it instead.
+    if (podMode !== "auto" || failingOver || isBrowserTab() || backgroundOrigin()) return false;
     const urls = podConfig.pods.map((pod) => pod.baseUrl).filter((url) => url !== from);
     if (!urls.length) return false;
     failingOver = true;
@@ -2676,6 +2699,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     // `taskId` is the Board's open task: it only shows while `section === "board"`, so leaving the Board keeps it and
     // coming back restores the task exactly as it was. Only `openTask()` (close) or a Back / Forward step clears it.
     navigate: (section) => {
+      if (section !== "browser" && section !== "app" && leave({ place: section === "agents" ? "new-chat" : section })) return;
       const leaving = get();
       const chatStamp = leaving.section === "agents" && section !== "agents" && leaving.threadId && !leaving.chatDraft
         ? (() => {
@@ -2810,7 +2834,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
         ...settleNavScope("item"),
       });
     },
-    startNewChat: () => set({ section: "agents", chatDraft: true, messageId: undefined, sidebarFocused: false, sidebarPeekOpen: false, ...settleNavScope("item") }),
+    startNewChat: () => void (leave({ place: "new-chat" }) || set({ section: "agents", chatDraft: true, messageId: undefined, sidebarFocused: false, sidebarPeekOpen: false, ...settleNavScope("item") })),
     setOpenChatTabs: (tabs) => {
       const next = [...new Set(tabs)];
       writeOpenChatTabs(next);
@@ -3257,10 +3281,15 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       accept({ type: archived ? "project.archived" : "project.updated", project });
       return project;
     },
-    openTask: (taskId) => set(taskId ? { taskId, section: "board", sidebarFocused: false, sidebarPeekOpen: false } : { taskId }),
+    openTask: (taskId) => void (taskId && leave({ place: "board", id: taskId })
+      || set(taskId ? { taskId, section: "board", sidebarFocused: false, sidebarPeekOpen: false } : { taskId })),
     openThread: (threadId, messageId, opts) => {
       const state = get();
-      if (!opts?.forceStandalone) {
+      const place: HelmPlace = { place: "chat", id: threadId, ...(messageId && { messageId }) };
+      // `forceStandalone` in a browser tab: this page itself shows the chat.
+      if (isBrowserTab() && !opts?.forceStandalone && (leave(place) || (opensOwnTab(state, threadId) && showTab(place)))) return;
+      // Split view and chats attached to a tab belong to Helm's own window.
+      if (!opts?.forceStandalone && !isBrowserTab()) {
         const splitHit = findSplitForKey(state.splitGroups, `chat:${threadId}`);
         if (splitHit) {
           const chatSide = splitSideOfKey(splitHit, `chat:${threadId}`);
@@ -3395,23 +3424,24 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       const { link } = await get().call("threads.links.remove", { id });
       accept({ type: "thread.link.removed", linkId: id, threadId: link.threadId });
     },
-    openStudioApp: (appId, pageId) => set({
+    openStudioApp: (appId, pageId) => void (leave({ place: "apps", id: appId, pageId }) || set({
       section: "apps", appsMode: "apps", sidebarFocused: false, sidebarPeekOpen: false, ...settleNavScope("global"),
       studioLink: { appId, ...(pageId ? { pageId } : {}), nonce: Date.now() + Math.random() },
-    }),
+    })),
     clearStudioLink: (nonce) => { if (get().studioLink?.nonce === nonce) set({ studioLink: undefined }); },
     clearEntityLink: (nonce) => { if (get().entityLink?.nonce === nonce) set({ entityLink: undefined }); },
-    openAutomation: (id, kind) => set({
+    openAutomation: (id, kind) => void (leave({ place: kind === "ui" ? "scripted" : "automations", id }) || set({
       section: "apps", appsMode: kind === "ui" ? "scripted" : "automations", sidebarFocused: false, sidebarPeekOpen: false, ...settleNavScope("global"),
       entityLink: { kind: "automation", id, nonce: Date.now() + Math.random() },
-    }),
-    openClip: (id) => set({
+    })),
+    openClip: (id) => void (leave({ place: "clips", id }) || set({
       section: "clips", sidebarFocused: false, sidebarPeekOpen: false, ...settleNavScope("global"), entityLink: { kind: "clip", id, nonce: Date.now() + Math.random() },
-    }),
-    openMatter: (id) => set({
+    })),
+    // Settings has a Memory page of its own.
+    openMatter: (id) => void (get().popoutTarget?.key !== "section:settings" && leave({ place: "memory", id }) || set({
       section: "settings", settingsTab: "memory", memoryEntity: id, sidebarFocused: false, sidebarPeekOpen: false, ...settleNavScope("global"),
       entityLink: { kind: "matter", id, nonce: Date.now() + Math.random() },
-    }),
+    })),
     openDeepLink: (url) => {
       const target = parseChatDebugUri(url);
       if (!target) return false;
@@ -3421,6 +3451,10 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
         return true;
       }
       const thread = state.threads.find((item) => item.id === target.threadId);
+      if (!thread && state.mode === "live" && isBrowserTab()) {
+        state.notify("That chat isn’t in Helm on this computer.");
+        return true;
+      }
       if (thread?.kind === "task_thread" && thread.taskId) state.openTask(thread.taskId);
       else state.openThread(target.threadId as ThreadId);
       if (!thread && state.mode === "live") state.notify("That chat isn’t on the connected pod. Switch to the pod that owns it, or ask for its Hub debug link.");
@@ -3432,10 +3466,10 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       set({ viewDetail });
     },
     setAppsMode: (appsMode) => set({ appsMode }),
-    openApps: (mode) => set((state) => ({ section: "apps", appsMode: mode ?? state.appsMode, sidebarFocused: false, sidebarPeekOpen: false, ...settleNavScope("global") })),
-    openSettings: (tab) => set((state) => ({ section: "settings", settingsTab: tab ?? state.settingsTab, sidebarFocused: false, sidebarPeekOpen: false, ...settleNavScope("global") })),
-    openPods: () => set({ section: "settings", settingsTab: "pods", sidebarFocused: false, sidebarPeekOpen: false, ...settleNavScope("global") }),
-    openUpdates: () => set({ section: "settings", settingsTab: "updates", sidebarFocused: false, sidebarPeekOpen: false, ...settleNavScope("global") }),
+    openApps: (mode) => void (leave({ place: mode ?? "apps" }) || set((state) => ({ section: "apps", appsMode: mode ?? state.appsMode, sidebarFocused: false, sidebarPeekOpen: false, ...settleNavScope("global") }))),
+    openSettings: (tab) => void (leave({ place: "settings", tab }) || set((state) => ({ section: "settings", settingsTab: tab ?? state.settingsTab, sidebarFocused: false, sidebarPeekOpen: false, ...settleNavScope("global") }))),
+    openPods: () => void (leave({ place: "settings", tab: "pods" }) || set({ section: "settings", settingsTab: "pods", sidebarFocused: false, sidebarPeekOpen: false, ...settleNavScope("global") })),
+    openUpdates: () => void (leave({ place: "settings", tab: "updates" }) || set({ section: "settings", settingsTab: "updates", sidebarFocused: false, sidebarPeekOpen: false, ...settleNavScope("global") })),
     notify: (text, action) => set((state) => ({
       notices: [...state.notices.slice(-2), text],
       noticeActions: [...state.noticeActions.slice(-2), action],
@@ -3468,6 +3502,8 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       const begin = epoch;
       const config = await loadPodConfig();
       if (epoch !== begin) return;
+      const own = backgroundOrigin();
+      if (own) { get().connect(own); return; }
       if (isBrowserTab()) {
         // This page came from a pod: that pod is the one to talk to, never another it finds nearby.
         set({ podConfig: config, podMode: config.mode });

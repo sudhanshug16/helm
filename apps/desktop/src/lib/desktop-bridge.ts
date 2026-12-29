@@ -571,34 +571,16 @@ export interface DesktopPointAskApi {
   onClosed(listener: (payload: { sessionId: string }) => void): () => void;
 }
 
-/** Helm inside the Ardia browser on this computer (`electron/ardia-setup.ts`). */
+/** What Helm's pages in Ardia learn about it from the app. */
 export interface DesktopArdiaStatus {
-  supported: boolean;
   /** Ardia is on this computer. */
   installed: boolean;
-  /** Helm's plugin is in Ardia. */
-  added: boolean;
-  /** It was added, but its copy in Ardia is gone. */
-  missing: boolean;
-  /** The copy in Ardia was edited or replaced, so the app leaves it alone. */
-  changed: boolean;
-  /** The copy in Ardia is the one this version ships. */
-  current: boolean;
-  /** Switched on in Ardia and talking to Helm. */
+  /** Helm's plugin is switched on in Ardia and talking to Helm. */
   connected: boolean;
-  /** Ardia is the interface: the app has no window, only a menu bar item. */
-  mode: boolean;
-  windowShown: boolean;
 }
 
 export interface DesktopArdiaApi {
-  status(): Promise<DesktopArdiaStatus>;
-  add(): Promise<DesktopArdiaStatus>;
-  remove(): Promise<DesktopArdiaStatus>;
-  setMode(on: boolean): Promise<DesktopArdiaStatus>;
-  open(): Promise<boolean>;
-  onChanged(listener: (status: DesktopArdiaStatus) => void): () => void;
-  /** A call from a Helm page in Ardia that only the shell can answer. */
+  /** A call from a Helm page in Ardia that only the hidden page can answer. */
   onCall(listener: (call: { id: string; method: string; params: unknown }) => void): () => void;
   answer(input: { id: string; ok: boolean; result?: unknown; error?: string }): void;
 }
@@ -642,6 +624,8 @@ export interface HelmDesktopBridge {
   telemetry?: DesktopTelemetryApi;
   /** Helm inside the Ardia browser. */
   ardia?: DesktopArdiaApi;
+  /** A line for the person, as a system notification: the hidden page has nowhere else to say it. */
+  notice?(text: string): void;
   /** Point & Ask: point at anything on screen and ask an agent about it. */
   pointAsk?: DesktopPointAskApi;
   /** Helm shortcuts (⌘P, ⌘J, ⌘1…) pressed while a native tab had keyboard focus. */
@@ -709,3 +693,7 @@ export function desktopPlatform(): "mac" | "desktop" | "web" {
   if (!bridge) return "web";
   return bridge.platform === "darwin" ? "mac" : "desktop";
 }
+
+/** The parts the hidden page has (`electron/preload.ts`). The others belonged to the window Helm had before Ardia. */
+export type HiddenPageBridge = Pick<HelmDesktopBridge, "platform" | "pods" | "updates" | "dictation" | "telemetry" | "ardia" | "pointAsk" | "notice">
+  & { permissions: Pick<DesktopPermissionsApi, "getSnapshot" | "requestOs" | "openOsSettings"> };

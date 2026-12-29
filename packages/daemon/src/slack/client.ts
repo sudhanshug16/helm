@@ -97,7 +97,7 @@ export function parsePostAt(value: string | number, nowMs: number): number {
 
 /**
  * Native Slack Web API client for Helm's Slack tools. Works with the owner's
- * Helm Desktop browser session (`xoxc-` token + `d` cookie, posted to the
+ * saved personal session (`xoxc-` token + `d` cookie, posted to the
  * workspace host like Slack's own web client) or a bot/user token. Zero
  * dependencies: injectable `fetch`, one 429 retry, short-TTL user / channel
  * caches for name resolution, and credential-safe downloads.
@@ -187,7 +187,7 @@ export class SlackWorkspaceClient {
     if (AUTH_ERRORS.has(code)) {
       const hint = creds.source === "bot"
         ? "Slack rejected the bot token — check the Slack connector in Settings → Integrations"
-        : "Slack session expired — open Slack in Helm to refresh it";
+        : "Slack has ended Helm's saved sign-in, and this version of Helm can't sign in to Slack again. If a Slack bot token is set, disconnecting Slack in Settings → Integrations switches these tools to it";
       return new SlackApiError(method, code, `${hint} (${method}: ${code})`);
     }
     if (code === "missing_scope") {
@@ -649,7 +649,7 @@ export class SlackWorkspaceClient {
     const mimeType = str(file.mimetype);
     const { bytes, contentType } = await this.fetchAuthed(creds, url);
     if (/text\/html/i.test(contentType ?? "") && !/html/i.test(mimeType ?? "") && !/\.html?$/i.test(name)) {
-      throw new Error("Slack returned a sign-in page instead of the file — open Slack in Helm to refresh the session");
+      throw new Error("Slack returned a sign-in page instead of the file: it may have ended Helm's saved sign-in, and this version of Helm can't sign in again");
     }
     const dir = resolve(this.opts.filesDir, safeFileSegment(creds.teamId, 40));
     mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -797,7 +797,7 @@ export class SlackWorkspaceClient {
 
   async manageDraft(input: { workspace?: string; action: "create" | "update" | "delete"; target?: string; threadTs?: string; draftId?: string; text?: string }) {
     const creds = this.creds(input.workspace);
-    if (!creds.token.startsWith("xoxc-")) throw new Error("Slack drafts need the Helm browser session (sign in to Slack in Helm)");
+    if (!creds.token.startsWith("xoxc-")) throw new Error("Slack drafts need the owner's personal Slack sign-in. This one is a bot or app token, and this version of Helm can't sign in to Slack");
     const pad = (ts: string) => (ts.includes(".") ? `${ts.split(".")[0]}.${ts.split(".")[1]!.padEnd(7, "0")}` : ts);
     const find = async (id: string) => {
       const draft = (await this.rawDrafts(creds, false)).filter((d) => d.id === id).sort((a, b) => Number(!!b.last_updated_ts) - Number(!!a.last_updated_ts))[0];

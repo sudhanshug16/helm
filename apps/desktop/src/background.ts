@@ -1,0 +1,46 @@
+/**
+ * The Helm app's hidden page. Nobody sees it. It exists because recording a microphone needs a page, and because
+ * dictation, Ask Helm and the app's updates talk to helmd through the store.
+ */
+import { installArdiaApp } from "./lib/ardia-app";
+import { getDesktopBridge } from "./lib/desktop-bridge";
+import { cancelDictation, handleDictationHotkey, refreshDictationMics, switchDictationMic, syncDictationShortcut } from "./lib/dictation-recorder";
+import { installPointAskBridge, syncPointAsk } from "./lib/point-ask";
+import { installRendererDiagnostics } from "./lib/renderer-diagnostics";
+import { initRendererSentry } from "./lib/sentry";
+import { useThemePref } from "./lib/theme";
+import { useHelmStore } from "./store/useHelmStore";
+
+installRendererDiagnostics(window);
+void initRendererSentry();
+
+// Ask Helm over the screen follows the system: there is no window left to choose another theme in.
+useThemePref.getState().setTheme("system");
+window.matchMedia("(prefers-color-scheme: light)").addEventListener("change", () => { void syncPointAsk(); });
+
+installArdiaApp();
+installPointAskBridge();
+
+const dictation = getDesktopBridge()?.dictation;
+dictation?.onToggle(({ appName, action }) => {
+  // Without helmd nothing can be transcribed. Said at once, not after someone has talked for a minute.
+  if (useHelmStore.getState().mode !== "live" && action !== "stop") { useHelmStore.getState().notify("Dictation needs Helm's engine, which isn't running."); return; }
+  void handleDictationHotkey(action, { appName });
+});
+dictation?.onCancel(() => { void cancelDictation(); });
+dictation?.onSelectMic?.(({ deviceId }) => { void switchDictationMic(deviceId); });
+dictation?.onRequestMics?.(() => { void refreshDictationMics(); });
+
+let session = -1;
+useHelmStore.subscribe((state, before) => {
+  if (state.mode === "live" && state.session !== session) {
+    session = state.session;
+    void syncDictationShortcut().finally(() => { void syncPointAsk(); });
+  } else if (state.roles !== before.roles || state.defaultRoleId !== before.defaultRoleId) void syncPointAsk();
+  if (state.notices.length) {
+    for (const text of state.notices) getDesktopBridge()?.notice?.(text);
+    useHelmStore.setState({ notices: [], noticeActions: [] });
+  }
+});
+void syncPointAsk();
+void useHelmStore.getState().start();

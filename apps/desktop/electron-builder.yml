@@ -26,9 +26,6 @@ extraResources:
     to: web
   - from: ardia-plugin
     to: ardia-plugin
-  - from: resources/extensions
-    to: extensions
-    filter: ["**/*"]
 npmRebuild: false
 electronLanguages: [en-US]
 # `helm://chat/...` chat debug links + `http`/`https` so the OS allows setting Helm as the default web browser.
@@ -57,8 +54,9 @@ mac:
     - /Contents/Resources/extensions/
     - "\\.(png|ico|icns|jpg|jpeg|gif|webp|woff2?|ttf|otf|wasm|pak|dat|bin|asar)$"
   extendInfo:
-    NSMicrophoneUsageDescription: Web apps in Helm's browser can ask to use your microphone.
-    NSCameraUsageDescription: Web apps in Helm's browser can ask to use your camera.
+    # Only a menu bar item: no Dock icon, except while the setup window is open.
+    LSUIElement: true
+    NSMicrophoneUsageDescription: Helm listens only while you dictate.
     NSAppleEventsUsageDescription: Helm Dictation uses Apple Events to paste dictated text into your active app.
     NSUserNotificationAlertStyle: alert
 dmg:

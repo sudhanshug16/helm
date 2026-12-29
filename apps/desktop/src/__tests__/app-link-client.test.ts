@@ -24,7 +24,7 @@ test("signs in, runs listed calls with the right key, and refuses everything els
   app.send({ type: "call", id: "1", method: "permissions.request", params: { kind: "microphone" }, key: "right" });
   app.send({ type: "call", id: "2", method: "app.status", params: {}, key: "wrong" });
   app.send({ type: "call", id: "3", method: "dictation.start", params: {}, key: "right" });
-  app.send({ type: "call", id: "4", method: "app.setMode", params: { ardia: "yes" }, key: "right" });
+  app.send({ type: "call", id: "4", method: "app.setMode", params: { ardia: true }, key: "right" });
   await wait(() => app.results().length === 4);
   expect(app.results().map((frame) => [frame.id, frame.ok]).sort()).toEqual([["1", true], ["2", false], ["3", false], ["4", false]]);
   expect(app.ran).toEqual(["permissions.request"]);

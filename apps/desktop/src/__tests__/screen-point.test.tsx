@@ -382,7 +382,7 @@ describe("Point targets + mini-chat state", () => {
     expect(POINT_OVERLAY_HTML).toContain("border: 1.5px solid var(--hl)");
     expect(POINT_OVERLAY_HTML).toContain("cubic-bezier(0.22, 1, 0.36, 1)");
     expect(POINT_POPOVER_HTML).toContain("Ask anything about this&#x2026;");
-    expect(POINT_POPOVER_HTML).toContain("Open in Helm");
+    expect(POINT_POPOVER_HTML).toContain("Open in Ardia");
     expect(POINT_POPOVER_HTML).toContain("border-radius: 18px");
   });
 
@@ -586,7 +586,7 @@ describe("Point & Ask hotkey", () => {
   });
   const make = (platform: NodeJS.Platform = "darwin") => {
     const helper = new ScreenPointHelper({ findBinary: () => undefined });
-    const manager = new ScreenPointManager({ mainWindow: () => undefined, preloadPath: "/x/preload.cjs", platform, helper, screenshotDir: "/tmp/helm-point-test" });
+    const manager = new ScreenPointManager({ mainWindow: () => undefined, showThread: () => {}, preloadPath: "/x/preload.cjs", platform, helper, screenshotDir: "/tmp/helm-point-test" });
     managers.push(manager);
     return manager;
   };

@@ -295,7 +295,7 @@ function harness(opts: HarnessOptions = {}) {
     mainWindow: () => main as never, preloadPath: "/x/preload.cjs", platform: opts.platform ?? "darwin", helper: helper as never, screenshotDir: dir,
     isShellWindow: (win) => win === popout as never,
     surfaces: () => (opts.tab ? [{ window: main as never, contents: tab as never, viewBounds: { x: 200, y: 40, width: 1000, height: 760 }, tabId: 7, appId: "app_admin", appName: "Admin", title: "Orders", url: "https://admin.test/orders" }] : []),
-    ...(opts.showThread && { showThread: opts.showThread }),
+    showThread: opts.showThread ?? (() => {}),
     frontmostWindow: opts.frontmost ?? (async () => ({})),
   });
   managers.push(manager);

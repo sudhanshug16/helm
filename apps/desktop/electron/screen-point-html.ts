@@ -646,7 +646,7 @@ export const POINT_POPOVER_HTML = String.raw`<!doctype html>
     <span class="emblem">${icon("helm", 14, 2)}</span>
     <div class="who"><div class="name"><span id="agentName">Helm</span><span class="dot" id="liveDot"></span></div></div>
     <button type="button" class="hbtn" id="copy" title="Copy the last answer"><span class="ic-copy">${icon("copy", 13)}</span><span class="ic-done">${icon("check", 13, 2.4)}</span><span id="copyLabel">Copy</span></button>
-    <button type="button" class="hbtn icon" id="open" title="Open in Helm" aria-label="Open in Helm">${icon("external", 15)}</button>
+    <button type="button" class="hbtn icon" id="open" title="Open in Ardia" aria-label="Open in Ardia">${icon("external", 15)}</button>
     <button type="button" class="hbtn icon" id="close" title="Close (Esc)" aria-label="Close">${icon("x", 15)}</button>
   </header>
   <div id="ctx"><button class="hbtn" type="button" id="point" title="Select an element or draw a region" aria-label="Point at screen">${icon("pointer", 14)}<span class="lbl">Point at screen</span></button><span class="ctx" id="ctxPill"></span><span class="spacer"></span>
@@ -807,7 +807,7 @@ ${POINT_MARKDOWN_JS}
       row.querySelector(".txt").textContent = kind === "err" ? (chat.error || "Something went wrong") : (chat.status || "Thinking\u2026");
       var act = row.querySelector(".act");
       if (kind === "wait" && chat.threadId && !act) {
-        act = document.createElement("button"); act.type = "button"; act.className = "act"; act.textContent = "Open in Helm";
+        act = document.createElement("button"); act.type = "button"; act.className = "act"; act.textContent = "Open in Ardia";
         act.addEventListener("click", function () { api.invoke("open-thread", {}); });
         row.appendChild(act);
       } else if (kind !== "wait" && act) row.removeChild(act);

@@ -58,7 +58,7 @@ async function fakeDesktop(browser = HELM_DESKTOP_BROWSER, firstId = 50) {
 test("helm_browser_open / helm_browser_close route to Helm Desktop in user-chrome mode, in the background by default", async () => {
   // No desktop yet: user-chrome fails clearly.
   expect(await call("helm_browser_open", { mode: "user-chrome", appId: "slack", newTab: true })).toMatchObject({
-    status: "error", error: expect.stringContaining("Neither Ardia nor Helm Desktop is connected"),
+    status: "error", error: expect.stringContaining("Ardia is not connected"),
   });
 
   const desktop = await fakeDesktop();

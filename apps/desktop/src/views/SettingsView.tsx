@@ -545,9 +545,9 @@ export const SETTINGS_TABS = [
 
 /** Pages that show less in Ardia say so. */
 const IN_ARDIA: Partial<Record<SettingsTab, string>> = {
-  general: "The Helm app on this computer, typing, and developer options.",
+  general: "The Helm app on this computer, typing, developer options, and crash reports.",
   permissions: "What macOS lets the Helm app use: microphone, camera, screen and Accessibility.",
-  dictation: "System-wide voice-to-text, smart cleanup and personal dictionary. The Helm app does the listening.",
+  dictation: "System-wide voice-to-text, smart cleanup, personal dictionary, and recordings to try again. The Helm app does the listening.",
 };
 
 /** Only the active sub-page mounts, so inactive pages never fetch or poll. */
@@ -580,7 +580,7 @@ export function SettingsView() {
 export function SettingsLayout({ tab, onSelect }: { tab: SettingsTab; onSelect: (tab: SettingsTab) => void }) {
   const developerMode = useIsDeveloperMode();
   useHelmAppLink();
-  // Helm's own browser and window shortcuts mean nothing in Ardia.
+  // Helm's own browser and its shortcuts mean nothing in Ardia.
   const visibleTabs = SETTINGS_TABS.filter((item) => (developerMode || item.id !== "harnesses") && !(isBrowserTab() && (item.id === "browser" || item.id === "shortcuts")));
   useEffect(() => {
     if (!developerMode && tab === "harnesses") onSelect("general");

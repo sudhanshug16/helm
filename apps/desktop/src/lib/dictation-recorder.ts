@@ -738,7 +738,7 @@ async function openSession(options: DictationStartOptions, aborted: () => boolea
       temporaryMic = choice.override;
       const resolved = choice.resolved;
       if (!choice.isTemporary && resolved.missingPreferred && resolved.preferred) {
-        return failStart("Preferred mic disconnected", `Preferred microphone "${resolved.preferred.micLabel}" (${resolved.profileName ?? "saved setup"}) is disconnected. Pick a microphone in Settings → Dictation → Microphones or switch to Automatic.`);
+        return failStart("Preferred mic disconnected", `Preferred microphone "${resolved.preferred.micLabel}" (${resolved.profileName ?? "saved setup"}) is disconnected. Pick another one, or Automatic, in Settings → Dictation.`);
       }
       chosenDeviceId = choice.device?.deviceId;
       chosenMicLabel = choice.device?.label;
@@ -918,7 +918,16 @@ export async function stopDictation(options: { tailDrainMs?: number } = {}): Pro
   const session = active;
   if (!session || session.stopping) return;
   session.stopping = true;
+  finishing.add(session.id);
+  try { await finishDictation(session, options); } finally { finishing.delete(session.id); }
+}
 
+/** Recordings between Stop and their transcript. */
+const finishing = new Set<string>();
+/** This recording is being made or transcribed right now, so it is not one to retry or delete. */
+export const isSpoolInUse = (id: string): boolean => active?.id === id || finishing.has(id);
+
+async function finishDictation(session: ActiveSession, options: { tailDrainMs?: number }): Promise<void> {
   const initialDurationMs = Math.max(0, Date.now() - session.startedAt);
   emit({ phase: "transcribing", level: 0, durationMs: initialDurationMs, detail: "Finishing…" });
 
@@ -1007,7 +1016,7 @@ export async function stopDictation(options: { tailDrainMs?: number } = {}): Pro
         emit({ phase: "done", durationMs, level: 0, detail: "Pasted", lastError: undefined });
       } else if (inserted.needsAccessibility) {
         emit({ phase: "done", durationMs, level: 0, detail: "Copied · Enable Accessibility to paste", lastError: undefined });
-        useHelmStore.getState().notify("Transcript copied. Enable Accessibility in Settings → Dictation for auto-paste.");
+        useHelmStore.getState().notify("Transcript copied. Allow Accessibility in Settings → Permissions for auto-paste.");
       } else {
         emit({ phase: "done", durationMs, level: 0, detail: "Copied to clipboard", lastError: undefined });
       }

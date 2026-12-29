@@ -1,9 +1,9 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { Check, Gauge, Globe, Laptop, LogOut, Monitor, Moon, Pin, Plug, ShieldCheck, Sun, X } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
-import { ArdiaPanel } from "../components/ArdiaPanel";
 import { HelmAppPanel } from "../components/HelmAppPanel";
 import { isBrowserTab } from "../lib/browser-tab-flag";
+import { appDiagnostics, appTelemetry, useHelmApp } from "../lib/helm-app";
 import { DiagnosticsSection } from "../components/DiagnosticsSection";
 import { Dot, Pill, Segmented, Toggle } from "../components/ui";
 import type { DesktopTelemetryStatus } from "../lib/desktop-bridge";
@@ -59,12 +59,24 @@ export function telemetryBadge(status: DesktopTelemetryStatus | undefined): { la
   return status.enabled ? { label: "Active", tone: "ok" } : { label: "Off", tone: "quiet" };
 }
 
+/** In Ardia one switch covers the app and Helm's pages, which report on their own. Off in the app means off here too. */
+async function readTelemetry(): Promise<DesktopTelemetryStatus> {
+  if (!isBrowserTab()) return getTelemetryStatus();
+  const [app, page] = await Promise.all([appTelemetry.get(), getTelemetryStatus()]);
+  if (page.enabled && !app.enabled) await setTelemetryEnabled(false);
+  return app;
+}
+async function saveTelemetry(enabled: boolean): Promise<DesktopTelemetryStatus> {
+  const page = await setTelemetryEnabled(enabled);
+  return isBrowserTab() ? appTelemetry.set(enabled) : page;
+}
+
 export function CrashReportingSettings({ initialStatus }: { initialStatus?: DesktopTelemetryStatus } = {}) {
   const [status, setStatus] = useState<DesktopTelemetryStatus | undefined>(initialStatus);
   const [error, setError] = useState("");
   useEffect(() => {
     let live = true;
-    void getTelemetryStatus().then((next) => { if (live) setStatus(next); }).catch(() => {});
+    void readTelemetry().then((next) => { if (live) setStatus(next); }).catch(() => {});
     return () => { live = false; };
   }, []);
   const badge = telemetryBadge(status);
@@ -73,10 +85,10 @@ export function CrashReportingSettings({ initialStatus }: { initialStatus?: Desk
     setError("");
     setStatus((current) => current && { ...current, enabled, active: current.configured && enabled });
     try {
-      setStatus(await setTelemetryEnabled(enabled));
+      setStatus(await saveTelemetry(enabled));
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : String(reason));
-      void getTelemetryStatus().then(setStatus).catch(() => {});
+      void readTelemetry().then(setStatus).catch(() => {});
     }
   }
 
@@ -193,7 +205,7 @@ function DeveloperSettings() {
         onChange={setDeveloperMode}
         name="developer-mode"
         label="Enable Developer Mode"
-        description="Reveals T3 Code integration, GitHub PR & CI gates on tasks, chat debug links, diagnostics, MCP/CLI/harness settings, and unpacked browser extensions."
+        description={`Reveals T3 Code integration, GitHub PR & CI gates on tasks, chat debug links, diagnostics${isBrowserTab() ? " and MCP/CLI/harness settings." : ", MCP/CLI/harness settings, and unpacked browser extensions."}`}
       />
     </div>
   </SettingsGroup>;
@@ -202,10 +214,16 @@ function DeveloperSettings() {
 /** Settings → General: appearance, typing, pod connection, developer mode, diagnostics, privacy. */
 export function GeneralSettings() {
   const developerMode = useIsDeveloperMode();
+  const appReady = useHelmApp((state) => state.state === "ready");
   // In Ardia the browser sets the look, and the page always talks to the pod that served it.
-  if (isBrowserTab()) return <div className="flex flex-col gap-8"><HelmAppPanel /><TypingSettings /><DeveloperSettings /></div>;
+  if (isBrowserTab()) return <div className="flex flex-col gap-8">
+    <HelmAppPanel />
+    <TypingSettings />
+    <DeveloperSettings />
+    {developerMode && <DiagnosticsSection bridge={appDiagnostics} />}
+    {appReady && <CrashReportingSettings />}
+  </div>;
   return <div className="flex flex-col gap-8">
-    <ArdiaPanel />
     <AppearanceSettings />
     <TypingSettings />
     <PodConnectionSettings />

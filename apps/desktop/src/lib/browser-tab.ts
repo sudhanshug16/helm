@@ -1,18 +1,20 @@
 import { useEffect } from "react";
-import type { ThreadId } from "@helm/protocol";
+import type { MessageId, TaskId, ThreadId } from "@helm/protocol";
 import { composerDraftKey } from "../components/ChatPane";
-import { errorText, useHelmStore } from "../store/useHelmStore";
+import { errorText, useHelmStore, type HelmState, type SettingsTab } from "../store/useHelmStore";
 import { isBrowserTab, parseChatHash } from "./browser-tab-flag";
 import { chatIconSvg, preferredChatIcon } from "./chat-icons";
 import { chatLabel } from "./chat-list";
 import { clearSendId, getDraft, sendIdFor, setDraft } from "./drafts";
+import { parsePlaceHash, placeHash, type HelmPlace } from "./places-url";
 import { popoutLabel, type PopoutTarget } from "./popout";
 
 /**
  * Helm served by helmd and opened as an ordinary browser tab: `/app/?popout=section:<name>&bare=1`.
  * The browser already draws the tab, its title and its close button, so the page leaves its own out.
  * A chat tab names its chat in the hash: `#thread=<id>`, or `#new` until the first message creates one
- * (`#new&ask=<words>`: the words to start it with).
+ * (`#new&ask=<words>`: the words to start it with), or `#history` for the list of all chats. The other places name
+ * the item they show, see `places-url.ts`.
  */
 
 const ASK_WAIT_MS = 1500;
@@ -73,17 +75,73 @@ function setFavicon(href: string) {
   link.href = href;
 }
 
+type Shown = Pick<HelmState, "taskId" | "appsMode" | "viewDetail" | "settingsTab">;
+/** What a page other than a chat shows right now. */
+export function shownPlace(section: string, state: Shown): HelmPlace | undefined {
+  const item = state.viewDetail?.section === section ? { id: state.viewDetail.entityId } : {};
+  switch (section) {
+    case "board": return { place: "board", ...(state.taskId && { id: state.taskId }) };
+    // The first automation is always selected, so only an App names itself.
+    case "apps": return state.appsMode === "apps" ? { place: "apps", ...item } : { place: state.appsMode };
+    case "clips": return { place: "clips", ...item };
+    case "settings": return { place: "settings", ...(state.settingsTab !== "general" && { tab: state.settingsTab }) };
+    case "memory": return { place: "memory" };
+    default: return undefined;
+  }
+}
+
+/** Shows what the address asks for. */
+function goTo(want: HelmPlace) {
+  const state = useHelmStore.getState();
+  if (want.place === "board") state.openTask(want.id as TaskId | undefined);
+  // An empty id closes the App or clip on screen.
+  else if (want.place === "apps") {
+    if (want.id || state.viewDetail) state.openStudioApp(want.id ?? "", want.pageId);
+    else state.setAppsMode("apps");
+  } else if (want.place === "clips") { if (want.id || state.viewDetail) state.openClip(want.id ?? ""); }
+  else if (want.place === "scripted" || want.place === "automations") {
+    if (want.id) state.openAutomation(want.id, want.place === "scripted" ? "ui" : "headless");
+    else state.setAppsMode(want.place);
+  } else if (want.place === "memory") { if (want.id) state.openMatter(want.id); }
+  else if (want.place === "settings") state.openSettings((want.tab ?? "general") as SettingsTab);
+}
+
+/** Icons by the words of a chat's title, as its tab would have. */
+const PLACE_ICONS: Partial<Record<HelmPlace["place"], [id: string, word: string]>> = {
+  board: ["board", "kanban"], settings: ["settings", "settings"], apps: ["apps", "grid"], scripted: ["apps", "grid"],
+  automations: ["automations", "automation"], clips: ["clips", "video"], memory: ["memory", "idea"], chats: ["chats", "timer"],
+};
+
 export function useBrowserTab(target: PopoutTarget) {
   useEffect(() => {
     if (!isBrowserTab()) return;
     const chat = target.key === "section:agents";
-    let opened = -1;
+    const section = target.kind === "section" ? target.section : "";
+    let opened = -1, last = "";
+    const name = (title: string, place: HelmPlace["place"]) => {
+      if (document.title !== title) document.title = title;
+      const icon = PLACE_ICONS[place];
+      if (icon) setFavicon(iconHref(...icon));
+    };
     const sync = () => {
       const state = useHelmStore.getState();
       if (!chat) {
-        document.title = popoutLabel(target, state.webApps);
-        if (target.key === "section:board") setFavicon(iconHref("board", "kanban"));
-        else if (target.key === "section:settings") setFavicon(iconHref("settings", "settings"));
+        if (state.mode === "live" && opened !== state.session) {
+          opened = state.session;
+          const before = shownPlace(section, state);
+          last = before ? placeHash(before) : "";
+          const want = parsePlaceHash(section, window.location.hash);
+          if (want) goTo(want);
+        }
+        const now = useHelmStore.getState(), shown = shownPlace(section, now);
+        const detail = shown && "id" in shown && shown.id && section !== "board" ? now.viewDetail?.title : undefined;
+        name(detail || (shown?.place === "automations" ? "Automations" : popoutLabel(target, now.webApps)), shown?.place ?? "board");
+        if (!shown || now.mode !== "live") return;
+        // Written only when the page moves by itself: an App or clip from the address takes a moment to open.
+        const hash = placeHash(shown);
+        if (hash === last) return;
+        last = hash;
+        if (window.location.hash !== (hash && `#${hash}`)) window.history.replaceState(null, "", hash ? `#${hash}` : window.location.pathname + window.location.search);
         return;
       }
       if (state.mode !== "live") return;
@@ -91,7 +149,8 @@ export function useBrowserTab(target: PopoutTarget) {
         // Connecting clears the chat on screen, so it is opened again for every session.
         opened = state.session;
         const want = parseChatHash(window.location.hash);
-        if (want?.kind === "thread") state.openThread(want.id as ThreadId, undefined, { forceStandalone: true });
+        if (state.chatHistoryOpen !== (want?.kind === "history")) state.setChatHistoryOpen(want?.kind === "history");
+        if (want?.kind === "thread") state.openThread(want.id as ThreadId, want.messageId as MessageId | undefined, { forceStandalone: true });
         else if (want?.kind === "new" && want.ask) {
           // Taken out of the address at once, so a reload or going back never asks twice.
           window.history.replaceState(null, "", "#new");
@@ -99,6 +158,7 @@ export function useBrowserTab(target: PopoutTarget) {
         } else if (want?.kind === "new") state.startNewChat();
         return;
       }
+      if (state.chatHistoryOpen) { name("All chats", "chats"); return; }
       if (state.chatDraft) {
         document.title = "New Chat";
         setFavicon(iconHref("new", "chat"));

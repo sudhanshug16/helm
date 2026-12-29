@@ -34,14 +34,16 @@ import {
   type DictationProvider,
   type DictationStatus,
   type GeminiTranscribeMode,
+  type MicrophoneChoice,
   type SarvamOutputMode,
+  type SavedRecording,
 } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { EmptyState, Panel, Pill, Segmented, Spinner, Toggle, useAction } from "../components/ui";
 import { clearActivityHistory, setActivitySharingEnabled, useActivitySharing } from "../lib/activity-sharing";
 import { isBrowserTab } from "../lib/browser-tab-flag";
-import { appDictationSync } from "../lib/helm-app";
-import { getDesktopBridge, type DesktopDictationSpool } from "../lib/desktop-bridge";
+import { appDictationSync, appMicrophone, appRecordings, holdAppHotkeys, useHelmApp } from "../lib/helm-app";
+import { getDesktopBridge } from "../lib/desktop-bridge";
 import { classifyDictationIssue } from "../lib/dictation-issues";
 import { getDraft, useDraft } from "../lib/drafts";
 import {
@@ -173,6 +175,47 @@ function fmtDuration(ms: number): string {
   return m > 0 ? `${m}m ${s % 60}s` : `${s}s`;
 }
 
+/** Runs now and whenever the person comes back to this page. */
+function useWhenLooking(active: boolean, look: () => void) {
+  useEffect(() => {
+    if (!active) return;
+    const check = () => { if (document.visibilityState === "visible") look(); };
+    check();
+    window.addEventListener("focus", check);
+    document.addEventListener("visibilitychange", check);
+    return () => { window.removeEventListener("focus", check); document.removeEventListener("visibilitychange", check); };
+  }, [active, look]);
+}
+
+/** In Ardia: which microphone the Helm app listens with. */
+function AppMicrophone() {
+  const notify = useHelmStore((s) => s.notify);
+  const ready = useHelmApp((state) => state.state === "ready");
+  const [choice, setChoice] = useState<MicrophoneChoice>();
+  const action = useAction();
+  const load = useCallback(() => { void appMicrophone.get().then(setChoice, () => {}); }, []);
+  useWhenLooking(ready, load);
+  if (!ready || !choice) return null;
+  const { devices, chosen } = choice;
+  const gone = chosen && !chosen.deviceId;
+  return <Panel title="Microphone" icon={Mic}>
+    <div className="flex flex-col gap-2 p-4 text-xs" data-app-microphone>
+      {devices.length === 0 && !chosen ? <p className="text-fg-3">Allow the microphone for Helm in Permissions to choose one here.</p> : <>
+        <select aria-label="Microphone for dictation" className="field h-8 text-xs" disabled={action.busy} value={gone ? "gone" : chosen?.deviceId ?? ""}
+          onChange={(e) => void action.run(async () => {
+            try { setChoice(await appMicrophone.set(e.target.value || null)); } catch (error) { notify(errorText(error)); load(); }
+          })}>
+          <option value="">Automatic</option>
+          {gone && <option value="gone" disabled>{chosen.label} (not connected)</option>}
+          {devices.map((mic) => <option key={mic.deviceId} value={mic.deviceId}>{mic.label}</option>)}
+        </select>
+        <p className="text-fg-3">{chosen?.profile ? `Set by your profile “${chosen.profile}”. Another choice ends that.`
+          : "Remembered for the devices connected now. To switch only for the moment, use the pill that appears while you dictate."}</p>
+      </>}
+    </div>
+  </Panel>;
+}
+
 /**
  * Global hotkey recorder shared by Dictate & Paste and Ask Helm: captures any modifier+key combo
  * on keydown, or a bare modifier (e.g. Right Option) on keyup, plus one-click presets.
@@ -196,6 +239,12 @@ export function HotkeyField({
   const [recordingShortcut, setRecordingShortcut] = useState(false);
   const [shortcutRecorder] = useState(() => createShortcutRecorder(isMac));
   const shortcutCaptureRef = useRef<HTMLButtonElement | null>(null);
+
+  // In Ardia the live hotkeys are the Helm app's: they rest while this records, however it ends.
+  const appReady = useHelmApp((state) => state.state === "ready");
+  useEffect(() => {
+    if (recordingShortcut && appReady && isBrowserTab()) return holdAppHotkeys();
+  }, [recordingShortcut, appReady]);
 
   const beginShortcutRecording = () => {
     if (recordingShortcut) {
@@ -333,7 +382,7 @@ export function DictationSettings() {
   const [config, setConfig] = useState<DictationConfig>(() => DictationConfig.parse({}));
   const [status, setStatus] = useState<DictationStatus | null>(null);
   const [history, setHistory] = useState<DictationHistoryEntry[]>([]);
-  const [spools, setSpools] = useState<DesktopDictationSpool[]>([]);
+  const [spools, setSpools] = useState<SavedRecording[]>([]);
   const [live, setLive] = useState<DictationLiveState>(() => getDictationState());
   const [loading, setLoading] = useState(true);
   /** `config` holds the pod's settings, not the built-in defaults it starts with. */
@@ -376,6 +425,7 @@ export function DictationSettings() {
   const desktopDict = getDesktopBridge()?.dictation;
   /** In Ardia: the settings are for the Helm app, which holds the microphone and the hotkey. */
   const remote = isBrowserTab();
+  const appReady = useHelmApp((state) => state.state === "ready");
 
   const loadConfig = useCallback(async () => {
     const res = await callSystem("dictation.get", {});
@@ -387,6 +437,17 @@ export function DictationSettings() {
     return res.config;
   }, [callSystem]);
 
+  const loadSpools = useCallback(async () => {
+    if (remote) { setSpools(await appRecordings.list().catch(() => [])); return; }
+    if (!desktopDict) return;
+    try {
+      setSpools(await desktopDict.listSpools());
+    } catch (e) {
+      notify(`Couldn’t list saved recordings: ${errorText(e)}`);
+    }
+  }, [remote, desktopDict, notify]);
+  useWhenLooking(remote && appReady, loadSpools);
+
   const refresh = useCallback(async () => {
     try {
       await loadConfig();
@@ -395,14 +456,16 @@ export function DictationSettings() {
     } finally {
       setLoading(false);
     }
-    if (desktopDict) {
-      try {
-        setSpools(await desktopDict.listSpools());
-      } catch (e) {
-        notify(`Couldn’t list saved recordings: ${errorText(e)}`);
-      }
-    }
-  }, [loadConfig, desktopDict, notify]);
+    if (!remote) await loadSpools();
+  }, [loadConfig, loadSpools, remote, notify]);
+
+  // The Helm app transcribes on its own time; look until it is done, then show the words from the history.
+  const retryingSpool = spools.some((spool) => spool.busy);
+  useEffect(() => {
+    if (!retryingSpool) return;
+    const timer = setInterval(() => void loadSpools(), 2000);
+    return () => { clearInterval(timer); void loadConfig().catch(() => {}); };
+  }, [retryingSpool, loadSpools, loadConfig]);
 
   const refreshMics = useCallback(async () => {
     try {
@@ -440,8 +503,15 @@ export function DictationSettings() {
     setConfigLoaded(true);
     setStatus(res.status);
     setCachedDictationConfig(res.config);
-    if (patch.shortcut !== undefined || patch.enabled !== undefined) {
-      const reg = remote ? await appDictationSync() : await syncDictationShortcut(res.config);
+    // The Helm app keeps its own copy of these settings, so it hears about every change.
+    if (remote || patch.shortcut !== undefined || patch.enabled !== undefined) {
+      let reg;
+      try {
+        reg = remote ? await appDictationSync() : await syncDictationShortcut(res.config);
+      } catch (error) {
+        notify(`Saved, but the Helm app has not taken it yet: ${errorText(error)}`);
+        return;
+      }
       setShortcutNotice(reg && !reg.registered && res.config.enabled ? (reg.error ?? `Could not register ${formatAcceleratorLabel(res.config.shortcut, isMac)}`) : undefined);
       setShortcutNeedsPermission(reg?.errorCode === "permission_denied");
       void syncPointAsk();
@@ -454,6 +524,16 @@ export function DictationSettings() {
     if (recording) void desktopDict?.configureShortcut({ enabled: false, shortcut: "" }).catch(() => {});
     else if (!remote) void syncDictationShortcut(config);
   }, [desktopDict, config, remote]);
+  const retrySpool = async (id: string) => {
+    if (!remote) { await retryLocalSpool(id); await refresh(); return; }
+    try { await appRecordings.retry(id); } catch (error) { notify(errorText(error)); }
+    await loadSpools();
+  };
+  const deleteSpool = async (id: string) => {
+    if (!remote) { await desktopDict?.deleteSpool(id); await refresh(); return; }
+    try { await appRecordings.remove(id); } catch (error) { notify(errorText(error)); }
+    await loadSpools();
+  };
 
   const commitShortcut = (shortcut: string) => {
     void action.run(() => savePatch({ shortcut }, `Hotkey set to ${formatAcceleratorLabel(shortcut, isMac)}`));
@@ -741,7 +821,8 @@ export function DictationSettings() {
         </div>
       </Panel>
 
-      <Panel title="Activity context" icon={Bot}>
+      {/* Only Helm's own interface records what is on screen; in Ardia this switch would control nothing. */}
+      {!remote && <Panel title="Activity context" icon={Bot}>
         <div className="p-4">
           <div className="flex flex-col gap-3 rounded-lg border border-line bg-field/40 px-3 py-2.5" data-activity-sharing>
             <Toggle
@@ -771,7 +852,7 @@ export function DictationSettings() {
             </div>
           </div>
         </div>
-      </Panel>
+      </Panel>}
 
       <PointAskSettings dictation={config} isMac={isMac} />
 
@@ -1139,7 +1220,7 @@ export function DictationSettings() {
         </div>
       </Panel>
 
-      {remote ? <p className="px-1 text-xs text-fg-3">Pick the microphone in the pill that appears while you dictate.</p> : <Panel
+      {remote ? <AppMicrophone /> : <Panel
         title="Microphones & Desk Setups"
         icon={Laptop}
         actions={
@@ -1329,7 +1410,7 @@ export function DictationSettings() {
             <div key={sp.id} className="flex flex-wrap items-center justify-between gap-2 bg-warn-soft/20 px-4 py-2.5 text-xs">
               <div className="min-w-0 flex-1">
                 <div className="flex items-center gap-2 font-medium text-fg">
-                  <Pill tone="warn">Local spool · {sp.status}</Pill>
+                  <Pill tone="warn">{remote ? "Not transcribed" : `Local spool · ${sp.status}`}</Pill>
                   <span>{fmtDuration(sp.durationMs)}</span>
                   <span className="text-fg-3">{age(sp.createdAt)}</span>
                 </div>
@@ -1339,22 +1420,17 @@ export function DictationSettings() {
                 <button
                   type="button"
                   className="btn btn-primary btn-sm"
-                  disabled={action.busy}
-                  onClick={() => void action.run(async () => {
-                    await retryLocalSpool(sp.id);
-                    await refresh();
-                  })}
+                  disabled={action.busy || sp.busy}
+                  onClick={() => void action.run(() => retrySpool(sp.id))}
                 >
-                  <RefreshCw size={11} /> Retry
+                  {sp.busy ? <><Spinner size={11} /> Transcribing…</> : <><RefreshCw size={11} /> Retry</>}
                 </button>
                 <button
                   type="button"
                   className="btn btn-sm"
-                  disabled={action.busy}
-                  onClick={() => void action.run(async () => {
-                    await desktopDict?.deleteSpool(sp.id);
-                    await refresh();
-                  })}
+                  aria-label="Delete recording"
+                  disabled={action.busy || sp.busy}
+                  onClick={() => void action.run(() => deleteSpool(sp.id))}
                 >
                   <Trash2 size={11} />
                 </button>
@@ -1364,7 +1440,7 @@ export function DictationSettings() {
 
           {history.length === 0 && failedSpools.length === 0 ? (
             <EmptyState compact icon={Mic} title="No dictations yet">
-              Press <span className="font-mono">{formatAcceleratorLabel(config.shortcut, isMac)}</span> from any app or click Test Dictation. Every recording streams safely to disk so nothing is ever lost.
+              Press <span className="font-mono">{formatAcceleratorLabel(config.shortcut, isMac)}</span> from any app{remote ? "" : " or click Test Dictation"}. Every recording streams safely to disk so nothing is ever lost.
             </EmptyState>
           ) : (
             history.slice(0, 20).map((entry) => (

@@ -15,6 +15,9 @@ import { pipeline } from "node:stream/promises";
 import { compareSemver, downloadBytes, isNewerVersion, parseSemver, RELEASE_DOWNLOAD, type DownloadLimits } from "@helm/protocol";
 import { withUpdateLock } from "@helm/protocol/update-lock-node";
 
+/** Helm starts again after an update without bringing Ardia to the front. */
+export const QUIET_START = "--helm-quiet";
+
 export const SHA256_SUMS = "SHA256SUMS.txt";
 
 export interface UpdateProgress {
@@ -311,7 +314,7 @@ async function installMac(target: string, asset: string, stage: string, installe
     try { await run(child, "/usr/bin/hdiutil", ["detach", "-force", mount]); } catch { /* best effort */ }
   }
   if (failure) throw failure;
-  deps.relaunch("/usr/bin/open", ["-n", "-a", "/Applications/Helm.app"]);
+  deps.relaunch("/usr/bin/open", ["-n", "-a", "/Applications/Helm.app", "--args", QUIET_START]);
 }
 
 const WINDOWS_SCRIPT = `

@@ -279,7 +279,7 @@ describe("SlackWorkspaceClient", () => {
     expect((await c.authTest()).teamId).toBe("T0ACME");
     expect(sleeps).toEqual([5000]);
     const expired = client({ "auth.test": () => Response.json({ ok: false, error: "invalid_auth" }) });
-    await expect(expired.client.authTest()).rejects.toThrow("Slack session expired — open Slack in Helm to refresh it");
+    await expect(expired.client.authTest()).rejects.toThrow("Slack has ended Helm's saved sign-in, and this version of Helm can't sign in to Slack again");
   });
 
   test("readMessages: single message, message with thread, thread URL, channel history, DM, #name", async () => {

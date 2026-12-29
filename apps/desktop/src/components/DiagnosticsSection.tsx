@@ -3,6 +3,7 @@ import { useShallow } from "zustand/react/shallow";
 import { ChevronDown, ChevronRight, Copy, Cpu, Flag, FolderOpen, Moon, RefreshCw, Stethoscope } from "lucide-react";
 import { DIAG_LOG_CAP_NOTE } from "@helm/protocol";
 import { getDesktopBridge, type DesktopMemorySnapshot, type HelmDesktopBridge } from "../lib/desktop-bridge";
+import { isBrowserTab } from "../lib/browser-tab-flag";
 import { buildDiagnosticsReport } from "../lib/diagnostics-bundle";
 import type { IssueContext } from "../lib/automations";
 import { errorText, useHelmStore } from "../store/useHelmStore";
@@ -92,7 +93,8 @@ export function DiagnosticsSection({ bridge: bridgeOverride }: { bridge?: HelmDe
           {busy === "copy" ? <Spinner size={11} /> : <Copy size={12} />} Copy diagnostics</button>
         <button type="button" className="btn h-7 px-2.5 text-xs" disabled={!!busy} onClick={() => void report()}>
           {busy === "report" ? <Spinner size={11} /> : <Flag size={12} />} Report issue…</button>
-        {bridge?.diagnostics && <button type="button" className="btn btn-ghost h-7 px-2.5 text-xs" disabled={!!busy} onClick={() => void openLogs()}>
+        {/* In Ardia the Helm app panel above has this button. */}
+        {bridge?.diagnostics && !isBrowserTab() && <button type="button" className="btn btn-ghost h-7 px-2.5 text-xs" disabled={!!busy} onClick={() => void openLogs()}>
           {busy === "logs" ? <Spinner size={11} /> : <FolderOpen size={12} />} Open logs folder</button>}
       </div>
       <p className="text-2xs text-fg-3">{DIAG_LOG_CAP_NOTE}</p>

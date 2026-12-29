@@ -7,24 +7,41 @@ import { ThreadId } from "./ids";
  *
  * Never add a call that starts or stops the microphone, a screen capture or a recording, returns captured data, types
  * into another app, or opens an address, file or update the caller names. Those start only from the app itself (a hotkey,
- * its menu, its own windows), so that a page or program that gets this far cannot borrow the app's macOS permissions.
+ * its menu), so that a page or program that gets this far cannot borrow the app's macOS permissions.
  */
 const None = z.object({}).strict();
 const Os = z.object({ kind: z.enum(["microphone", "camera", "screen", "accessibility", "notifications"]) }).strict();
+const Recording = z.object({ id: z.string().regex(/^[a-zA-Z0-9_-]{1,80}$/) }).strict();
 export const DESKTOP_CALLS = {
   "app.status": None,
-  "app.setMode": z.object({ ardia: z.boolean() }).strict(),
   "permissions.get": None,
   "permissions.request": Os,
   "permissions.openSettings": Os,
   "dictation.sync": None,
+  /** While a page records a new hotkey. Ends by itself after a few seconds. */
+  "hotkeys.pause": z.object({ on: z.boolean() }).strict(),
+  /** Dictations kept on this computer because they could not be transcribed: time, length and reason, never sound or words. */
+  "recordings.list": None,
+  "recordings.retry": Recording,
+  "recordings.delete": Recording,
+  /** Which microphone dictation should prefer. Only names; nothing listens. */
+  "microphone.get": None,
+  "microphone.set": z.object({ deviceId: z.string().min(1).max(256).nullable() }).strict(),
   "pointAsk.get": None,
   "pointAsk.set": z.object({ enabled: z.boolean(), shortcut: z.string().max(64) }).strict(),
   "pointAsk.start": None,
   "cli.status": None,
   "cli.install": None,
   "logs.open": None,
+  "telemetry.get": None,
+  "telemetry.set": z.object({ enabled: z.boolean() }).strict(),
+  "diagnostics.get": None,
+  "cloudFolder.open": None,
 } as const;
+/** Answer to `recordings.list`. */
+export interface SavedRecording { id: string; createdAt: string; durationMs: number; status: "recording" | "pending" | "completed" | "failed"; error?: string; busy?: boolean }
+/** Answer to `microphone.get` and `.set`. No `chosen`: Helm picks. `profile`: chosen by a named profile made in an older version. */
+export interface MicrophoneChoice { devices: { deviceId: string; label: string }[]; chosen?: { label: string; deviceId?: string; profile?: string } }
 export type DesktopCall = keyof typeof DESKTOP_CALLS;
 export const isDesktopCall = (name: unknown): name is DesktopCall => typeof name === "string" && Object.hasOwn(DESKTOP_CALLS, name);
 

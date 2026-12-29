@@ -58,6 +58,7 @@ import {
   saveClipHubUploadPref,
   type ClipHubUploadPref,
 } from "../lib/clip-hub";
+import { isBrowserTab } from "../lib/browser-tab-flag";
 import { getDesktopBridge, type DesktopClipSource, type DesktopClipSpool } from "../lib/desktop-bridge";
 import { clearSentDraft, useDraft } from "../lib/drafts";
 import { formatBytes } from "../lib/browser-features";
@@ -90,6 +91,8 @@ export function ClipsView() {
 
   const clipsBridge = getDesktopBridge()?.clips;
   const permsBridge = getDesktopBridge()?.permissions;
+  /** Only the app itself records, so a browser tab offers no button for it. */
+  const canRecord = !isBrowserTab() || !!clipsBridge;
   const action = useAction();
 
   const [clips, setClips] = useState<ClipRecord[]>([]);
@@ -313,14 +316,14 @@ export function ClipsView() {
         onCopyLink={() => void copyWatchLink(selectedClip)}
         hubConnected={hubConnected}
         onSendToAgent={() => {
-          navigate("agents");
           const snippet = [
             `Clip: ${selectedClip.title} (${fullWatchUrl(selectedClip)})`,
             selectedClip.summary ? `Summary: ${selectedClip.summary}` : "",
             selectedClip.transcript ? `Transcript:\n${selectedClip.transcript}` : "",
           ].filter(Boolean).join("\n\n");
           void navigator.clipboard.writeText(snippet).then(
-            () => notify("Opened Chat & copied clip context to clipboard"),
+            // Copied first: a page that is no longer on screen may not write to the clipboard.
+            () => { notify("Opened Chat & copied clip context to clipboard"); navigate("agents"); },
             (e: unknown) => notify(errorText(e)),
           );
         }}
@@ -344,7 +347,7 @@ export function ClipsView() {
             <button type="button" className="btn btn-danger btn-sm" onClick={stopClipRecording}>
               <Square size={12} fill="currentColor" /> Stop ({fmtClock(recState.durationMs)})
             </button>
-          ) : (
+          ) : !canRecord ? <span className="text-xs text-fg-3">Recording isn't available in this version of Helm.</span> : (
             <button
               type="button"
               className="btn btn-primary btn-sm"
@@ -657,13 +660,14 @@ export function ClipsView() {
             <EmptyState
               icon={Film}
               title="No clips recorded yet"
-              action={
+              action={canRecord &&
                 <button type="button" className="btn btn-primary" onClick={() => setStudioOpen(true)}>
                   <Circle size={11} className="text-bad" fill="currentColor" /> Record your first clip
                 </button>
               }
             >
-              Record your screen, webcam bubble, and voice with crash-safe local storage, instant pod watch links, auto-transcripts, trimming, and WebM/MP4 export.
+              {canRecord ? "Record your screen, webcam bubble, and voice with crash-safe local storage, instant pod watch links, auto-transcripts, trimming, and WebM/MP4 export."
+                : "Recorded clips appear here."}
             </EmptyState>
           ) : (
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3" data-clips-grid>
@@ -915,10 +919,10 @@ function ClipDetailView({
           >
             <ExternalLink size={12} /> Watch Page
           </button>
-          <button type="button" className="btn btn-sm" disabled={action.busy} onClick={() => exportFile("webm")}>
-            <Download size={12} /> WebM
+          <button type="button" className="btn btn-sm" disabled={action.busy} title={clipsBridge ? undefined : "Opens the whole recording, without the trim"} onClick={() => exportFile("webm")}>
+            <Download size={12} /> {isBrowserTab() ? "Full video" : "WebM"}
           </button>
-          <button
+          {!(isBrowserTab() && !clipsBridge) && <button
             type="button"
             className="btn btn-sm"
             disabled={action.busy}
@@ -926,7 +930,7 @@ function ClipDetailView({
             onClick={() => exportFile("mp4")}
           >
             <Download size={12} /> MP4
-          </button>
+          </button>}
           <button type="button" className="btn btn-sm" onClick={() => setTrimOpen((v) => !v)}>
             <Scissors size={12} /> Trim
           </button>

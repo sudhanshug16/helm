@@ -2,7 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AppIdSchema, type AppId, type PageId, type StudioAppSummary } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { SplitDivider, SplitPaneBody, useAutoHideSidebarForSplit } from "../../components/SplitStage";
-import { cx, Spinner } from "../../components/ui";
+import { cx, openInHelm, Spinner } from "../../components/ui";
+import { isBrowserTab } from "../../lib/browser-tab-flag";
 import { findSplitForKey, otherSplitSide, splitPaneKey, splitSideOfKey } from "../../lib/split-tabs";
 import { errorText, useHelmStore } from "../../store/useHelmStore";
 import { type StudioApi, studioApi, type StudioGetResult } from "./api";
@@ -94,6 +95,7 @@ export function StudioWorkspace({ onFocusModeChange, api: apiProp, initial }: St
   useEffect(() => {
     if (!studioLink) return;
     clearStudioLink(studioLink.nonce);
+    if (!studioLink.appId) { setOpen(undefined); refresh(); return; }
     const appId = AppIdSchema.safeParse(studioLink.appId);
     if (!appId.success) {
       setOpenError("Couldn’t open that App: the link is not a Studio App.");
@@ -182,8 +184,10 @@ export function StudioWorkspace({ onFocusModeChange, api: apiProp, initial }: St
             setApps((list) => list?.map((a) => (a.id === summary.id ? summary : a)));
           }}
           openSite={(siteId) => {
-            if (!webApps.some((w) => w.id === siteId)) return false;
-            openWebApp(siteId);
+            const site = webApps.find((w) => w.id === siteId);
+            if (!site) return false;
+            if (isBrowserTab()) void openInHelm(site.url).catch((error) => useHelmStore.getState().notify(errorText(error)));
+            else openWebApp(siteId);
             return true;
           }}
           openIntegrations={() => openSettings("integrations")}

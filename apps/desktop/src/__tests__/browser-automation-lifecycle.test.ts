@@ -431,7 +431,7 @@ describe("PodBridge open_tab / close_tab", () => {
     expect(hub.connected).toBe(true);
     expect(hub.desktopConnected).toBe(false);
     await expect(hub.openTab({ url: "https://example.com" })).rejects.toMatchObject({ code: "no_session" });
-    await expect(hub.closeTab(3)).rejects.toThrow("Only tabs agents opened in Ardia or Helm Desktop");
+    await expect(hub.closeTab(3)).rejects.toThrow("Only tabs agents opened in Ardia");
     expect(sent.map((data) => JSON.parse(data).type)).toEqual(["auth_ok"]);
     hub.shutdown();
   });

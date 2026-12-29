@@ -1,24 +1,27 @@
 import { bindAction, command, registerSlot, unregister } from "ardia/chrome";
-import { activate, closed as tabClosed, close, list, open, opened, restoreLayout, updated } from "ardia/tabs";
+import { activate, active, activeChanged, closed as tabClosed, close, list, open, opened, restoreLayout, updated } from "ardia/tabs";
 import { call } from "ardia/browser";
 import { changed } from "ardia/state";
 import { changed as themeChanged } from "ardia/theme";
 import { get, set } from "ardia/storage";
 import { handOver, startAgents, stopAgents } from "./agents";
 import { chatIcon } from "./icons";
-import { boardUrl, chatOf, chatUrl, newChatUrl, settingsUrl, type Closed } from "./model";
+import { boardUrl, chatOf, chatUrl, newChatUrl, pageOf, tabFor, type Closed } from "./model";
+import { openPlace, refreshPlaces } from "./places";
 import { restoreLook, showBookmarks, useLook } from "./look";
 import { offerAsk, refreshAsk } from "./ask";
 import { themePages } from "./page-theme";
 import { helm } from "./store";
 
-type Tab = { id: string; url: string; title: string; private: boolean };
+type Tab = { id: string; url: string; title: string; private: boolean; windowId: string; profile: string };
 
 /** tab id -> chat id, for every open chat tab. */
 const chats = new Map<string, string>();
 const rows = new Map<string, Promise<number>>();
 let closedChats: Record<string, Closed> = {};
 let first = true;
+/** Archived chats the person opened again on purpose: their tabs stay. */
+const kept = new Set<string>();
 /** Tabs this plugin closes itself, so they don't count as the person's own close. */
 const ours = new Set<string>();
 
@@ -50,6 +53,7 @@ function track(tab: Tab) {
   if (chat === undefined) return;
   chats.set(tab.id, chat);
   if (chat === "new") return;
+  if (thread?.status === "archived") kept.add(chat);
   if (closedChats[chat]) { delete closedChats[chat]; void set("closed", closedChats); }
   rows.set(tab.id, registerSlot({ slot: "sidebar.tabRow", key: tab.id, mode: "wrap", view: "src/row.tsx", props: { tabId: tab.id, chat } }));
 }
@@ -73,7 +77,9 @@ async function sync() {
     const { model, base } = helm.link;
     for (const tab of list()) track(tab);
     const have = new Set(chats.values());
+    for (const id of kept) if (!have.has(id) || model.threads.get(id)?.status === "active") kept.delete(id);
     for (const chat of model.gone(have)) {
+      if (kept.has(chat)) continue;
       for (const [tab, id] of chats) if (id === chat) { ours.add(tab); await close(tab); }
     }
     for (const [id, was] of Object.entries(closedChats)) {
@@ -116,26 +122,56 @@ export async function newChat() {
 }
 helm.newChat = newChat;
 
-helm.settings = async () => {
-  if (!helm.link.base) return;
-  const url = settingsUrl(helm.link.base);
-  const there = list().find((tab: Tab) => tab.url.split("#")[0] === url);
-  if (there) await activate(there.id);
-  else await open(url);
+helm.settings = () => openPlace("settings");
+
+/** `navigate` in ardia/tabs leaves a loaded page where it is when only what follows the # changes. */
+const go = (tab: string, url: string) => call("tabs.navigate", { tab, url });
+
+/** The tab to go to for an address, or where a new one belongs: beside `from`, in its window and profile. */
+async function showIn(url: string, from?: Tab | null, tabId?: string, pin?: "tile") {
+  const there = tabFor(helm.link.base, url, (list() as Tab[]).filter((tab) => tab.id !== tabId && tab.private === !!from?.private));
+  if (there) {
+    const { id } = there.tab;
+    if (!there.go) {
+      await go(id, url);
+      // A tab that comes on screen in the same moment can keep its old address.
+      for (let i = 0; i < 15 && (list() as Tab[]).find((tab) => tab.id === id)?.url !== url; i++) await new Promise((done) => setTimeout(done, 10));
+    }
+    await activate(id);
+  } else if (tabId) await go(tabId, url);
+  else await open(url, pin ? { pin } : from ? { after: from.id, windowId: from.windowId, profile: from.profile } : {});
+}
+
+helm.show = async (url, tabId) => {
+  const page = pageOf(helm.link.base, url);
+  if (!page) throw new Error("not one of Helm's places");
+  const from = (list() as Tab[]).find((tab) => tab.id === tabId) ?? active() as Tab | null;
+  if (page.kind === "new" && !from?.private) await newChat();
+  else if (page.kind === "chat") await beside(() => showIn(url, from, tabId));
+  else await showIn(url, from, tabId);
 };
 
-/** Put a chat on screen, in the tab it already has when there is one. Never beside a pass that may be adding it. */
-async function showChat(chat: string) {
+/** One of Helm's pages asks for another place. Only the page on screen can: the others have nobody pressing anything. */
+function openPage(url: unknown): boolean {
+  const from = active() as Tab | null;
+  if (typeof url !== "string" || !pageOf(helm.link.base, url) || !from?.url.startsWith(`${helm.link.base}/app/`)) return false;
+  helm.show(url).catch((error) => console.warn("[helm] couldn't go there", String(error)));
+  return true;
+}
+
+/** The Board is a bookmark: one that was closed comes back as one. */
+const showBoard = async () => { if (helm.link.base) await showIn(boardUrl(helm.link.base), undefined, undefined, "tile"); };
+
+/** Put a chat on screen, in the tab it already has when there is one. */
+const showChat = (chat: string) => beside(() => showIn(chatUrl(helm.link.base, chat)));
+
+/** Never opens a chat beside a pass that may be adding it. */
+async function beside(show: () => Promise<void>) {
   while (working) await new Promise((done) => setTimeout(done, 20));
   working = true;
   try {
+    await show();
     for (const tab of list()) track(tab);
-    const tab = [...chats].find(([, id]) => id === chat)?.[0];
-    if (tab) await activate(tab);
-    else {
-      await open(chatUrl(helm.link.base, chat));
-      for (const item of list()) track(item);
-    }
   } finally {
     working = false;
     if (again) { again = false; void sync(); }
@@ -144,7 +180,8 @@ async function showChat(chat: string) {
 helm.link.onShow = showChat;
 
 command.on((event: { command: string }) => {
-  const run = { "helm.newChat": newChat, "helm.settings": helm.settings, "helm.handOver": handOver, "helm.stopAgents": stopAgents, "helm.look": useLook, "helm.lookBack": restoreLook }[event.command];
+  const run = { "helm.newChat": newChat, "helm.settings": helm.settings, "helm.board": showBoard, "helm.apps": () => openPlace("apps"),
+    "helm.chats": () => openPlace("chats"), "helm.clips": () => openPlace("clips"), "helm.handOver": handOver, "helm.stopAgents": stopAgents, "helm.look": useLook, "helm.lookBack": restoreLook }[event.command];
   run?.().catch((error) => console.warn(`[helm] ${event.command}`, String(error)));
 });
 
@@ -170,6 +207,7 @@ async function start() {
   helm.named = ((await get("named")) as Record<string, string> | null) ?? {};
   first = !(await get("seeded"));
   helm.link.onChange(() => { helm.changed(); void sync(); });
+  activeChanged.on(() => { if (/^(ardia:\/\/newtab\/?)?$/.test((active() as Tab | null)?.url ?? "-")) void refreshPlaces(); });
   opened.on(track);
   updated.on(track);
   tabClosed.on(({ id }: { id: string }) => {
@@ -186,7 +224,7 @@ async function start() {
   await helm.link.start();
   if (helm.link.base) {
     const ask = offerAsk(helm.link.base).catch((error) => { console.warn("[helm] Ask Helm in the address bar", String(error)); return ""; });
-    themePages(helm.link.base, () => helm.link.appKey, ask);
+    themePages(helm.link.base, () => helm.link.appKey, ask, openPage);
   }
   for (const tab of list()) track(tab);
   void sync();

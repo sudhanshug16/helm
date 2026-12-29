@@ -16,14 +16,21 @@ const SCRIPT = `(() => {
     if (event.source !== window || event.origin !== location.origin) return;
     if (event.data === "helm-theme?") ask();
     if (event.data === "helm-ask-key?") bridge.request("ask-key", null).then((payload) => window.postMessage({ helmAskKey: payload?.key ?? "" }, location.origin), () => {});
+    // Going from one of Helm's places to another. The plugin checks the address.
+    if (typeof event.data?.helmOpen === "string") {
+      const url = event.data.helmOpen, tell = (ok) => window.postMessage({ helmOpened: url, ok }, location.origin);
+      bridge.request("open", { url }).then((payload) => tell(payload?.ok === true), () => tell(false));
+    }
     if (event.data === "helm-app-key?") bridge.request("app-key", null).then((payload) => window.postMessage({ helmAppKey: payload?.key ?? "" }, location.origin), () => {});
   });
   ask();
 })();`;
 
-/** Runs on Helm's own pages only: tells them the theme, and hands them the key for the Helm app when they ask. */
-export function themePages(base: string, appKey: () => string, askKey: Promise<string>) {
-  message.on((event: { client: number; topic: string; requestId: number | null }) => {
+/** Runs on Helm's own pages only: tells them the theme, hands them the key for the Helm app and opens Helm's other places when they ask. */
+export function themePages(base: string, appKey: () => string, askKey: Promise<string>, openPage: (url: unknown) => boolean) {
+  message.on((event: { client: number; topic: string; payload: any; requestId: number | null }) => {
+    // Answered before the tab is there: the page waits only a moment, then opens one itself.
+    if (event.topic === "open" && event.requestId !== null) reply(event.client, event.requestId, { ok: openPage(event.payload?.url) });
     if (event.topic === "app-key" && event.requestId !== null) reply(event.client, event.requestId, { key: appKey() });
     if (event.topic === "ask-key" && event.requestId !== null) void askKey.then((key) => reply(event.client, event.requestId!, { key }));
     if (event.topic === "theme" && event.requestId !== null) reply(event.client, event.requestId, { dark: isDark() });

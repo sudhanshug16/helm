@@ -329,12 +329,9 @@ describe("floating panels prevent activation before showing", () => {
     before(fn, "preventPanelActivation(win", "void win.loadURL(");
   });
 
-  test("Point & Ask only raises Helm's main window on Open in Helm or when Helm was focused at start", () => {
+  test("Ask Helm shows no window of Helm's, and gives focus back to the one it started from", () => {
     const src = read("electron/screen-point.ts");
-    expect(src.match(/main\.show\(\)/g)).toHaveLength(1);
-    expect(src.match(/main\.focus\(\)/g)).toHaveLength(1);
-    const openThread = src.slice(src.indexOf("private openThread("), src.indexOf("private async openAccessibilitySettings("));
-    expect(openThread).toContain("main.show();");
+    expect(src).not.toMatch(/main\.(show|focus|restore)\(\)/);
     const close = src.slice(src.indexOf("closeSession(reason: string)"), src.indexOf("/* --------------------------- overlay / popover IPC"));
     expect(close).toContain("const helmWin = session.helmWindowAtStart;");
     expect(close).toContain("helmWin.focus()");
@@ -365,7 +362,7 @@ function fakePanel(log: Ev[], name: string) {
 function pointHarness(platform: NodeJS.Platform) {
   const helper = { available: false, stop: () => {}, dispose: () => {}, permission: async () => true };
   const manager = new ScreenPointManager({
-    mainWindow: () => undefined, preloadPath: "/x/preload.cjs", platform, helper: helper as never, screenshotDir: "/tmp/helm-point-test",
+    mainWindow: () => undefined, showThread: () => {}, preloadPath: "/x/preload.cjs", platform, helper: helper as never, screenshotDir: "/tmp/helm-point-test",
   });
   const log: Ev[] = [];
   const popover = fakePanel(log, "popover");

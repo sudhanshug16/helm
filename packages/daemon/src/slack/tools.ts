@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { HelmTool, ToolRegistry } from "../agents/tool-registry";
 import type { SlackWorkspaceClient } from "./client";
+import { SLACK_NOT_CONNECTED } from "./session";
 
 const Workspace = z.string().trim().min(1).optional()
   .describe("Slack workspace: team id, domain (acme), URL, or name. Default: the most recently active workspace.");
@@ -8,14 +9,14 @@ const Target = z.string().trim().min(1)
   .describe("Slack message/thread URL, channel (#general or C…), DM (@handle, email, U…)");
 
 /**
- * Helm-native Slack tools backed by the owner's signed-in Helm Desktop Slack
+ * Helm-native Slack tools backed by the owner's saved Slack
  * session (or the Events connector's bot token). Registered in the canonical
  * tool registry, so every Helm agent and the `/mcp` server get the same
  * surface. Calls run directly, without asking for approval.
  */
 export function registerSlackTools(reg: ToolRegistry, client: SlackWorkspaceClient): void {
   const enabled = () => client.session.available;
-  const disabledMessage = "Slack is not connected. Sign in to Slack in Helm (Settings → Integrations → Slack Workspace Tools) to use Slack tools.";
+  const disabledMessage = SLACK_NOT_CONNECTED;
   const read = <I>(tool: Omit<HelmTool<I>, "readOnly" | "enabled">) =>
     reg.register<I>({
       ...tool,
@@ -29,7 +30,7 @@ export function registerSlackTools(reg: ToolRegistry, client: SlackWorkspaceClie
   read({
     name: "slack_workspaces",
     title: "Slack workspaces",
-    description: "List the Slack workspaces Helm can act in (from the owner's Helm browser session) and who you are in each. Pass test: true to verify each session with auth.test.",
+    description: "List the Slack workspaces Helm can act in (from the owner's saved Slack sign-in, or the bot token) and who you are in each. Pass test: true to verify each session with auth.test.",
     input: z.object({ test: z.boolean().default(false) }),
     run: async (i) => {
       const status = client.session.status();

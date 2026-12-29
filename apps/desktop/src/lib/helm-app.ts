@@ -3,14 +3,16 @@
  * Only settings and a few visible actions, never a capture: see `DESKTOP_CALLS` in `@helm/protocol`.
  */
 import { useEffect } from "react";
-import { APP_KEY_HEADER, type DesktopCall } from "@helm/protocol";
+import { APP_KEY_HEADER, type DesktopCall, type MicrophoneChoice, type SavedRecording } from "@helm/protocol";
 import { create } from "zustand";
 import { isBrowserTab } from "./browser-tab-flag";
-import type { DesktopArdiaStatus, DesktopPermissionsApi, DesktopPointAskRegistration, DesktopShortcutRegistration } from "./desktop-bridge";
+import type {
+  DesktopDiagnosticsBundle, DesktopPermissionsApi, DesktopPointAskRegistration, DesktopShortcutRegistration, DesktopTelemetryStatus, HelmDesktopBridge,
+} from "./desktop-bridge";
 import type { OsPermissionsSnapshot } from "./permissions";
 import type { PointAskConfig } from "./point-context";
 
-export interface HelmAppStatus extends DesktopArdiaStatus { version: string; platform: string }
+export interface HelmAppStatus { version: string; platform: string }
 interface HelmAppState { state: "checking" | "ready" | "offline"; status?: HelmAppStatus; problem?: string }
 export const useHelmApp = create<HelmAppState>(() => ({ state: "checking" }));
 
@@ -67,7 +69,7 @@ export function useHelmAppLink(): void {
 }
 
 const os = async () => callApp<OsPermissionsSnapshot>("permissions.get");
-/** The app's macOS permissions. Per-site rules belong to Helm's own browser, so they stay in its window. */
+/** The app's macOS permissions. Per-site rules belonged to Helm's own browser; in Ardia, Ardia has them. */
 export const appPermissions: Pick<DesktopPermissionsApi, "getSnapshot" | "requestOs" | "openOsSettings"> = {
   getSnapshot: async () => ({ os: await os(), sites: [], activity: [] }) as unknown as Awaited<ReturnType<DesktopPermissionsApi["getSnapshot"]>>,
   requestOs: (kind) => callApp("permissions.request", { kind }),
@@ -80,3 +82,33 @@ export const appPointAsk = {
   set: (config: PointAskConfig) => callApp<AppPointAsk>("pointAsk.set", { enabled: config.enabled, shortcut: config.shortcut }),
   start: () => callApp<{ ok: boolean; error?: string }>("pointAsk.start"),
 };
+
+/** Keep the app's hotkeys quiet while a new one is pressed in this page. Returns the way to end it; a closed tab ends it too. */
+export function holdAppHotkeys(): () => void {
+  const say = (on: boolean) => callApp("hotkeys.pause", { on }).catch(() => {});
+  let last = say(true);
+  const timer = setInterval(() => { last = say(true); }, 4000);
+  return () => { clearInterval(timer); void last.then(() => say(false)); };
+}
+export const appRecordings = {
+  list: () => callApp<SavedRecording[]>("recordings.list"),
+  /** Returns at once; the list says `busy` until it is done. */
+  retry: (id: string) => callApp<{ ok: true }>("recordings.retry", { id }),
+  remove: (id: string) => callApp<{ ok: true }>("recordings.delete", { id }),
+};
+export const appMicrophone = {
+  get: () => callApp<MicrophoneChoice>("microphone.get"),
+  set: (deviceId: string | null) => callApp<MicrophoneChoice>("microphone.set", { deviceId }),
+};
+export const appTelemetry = {
+  get: () => callApp<DesktopTelemetryStatus>("telemetry.get"),
+  set: (enabled: boolean) => callApp<DesktopTelemetryStatus>("telemetry.set", { enabled }),
+};
+/** The app's part of the diagnostics bundle, in the shape the bundle builder takes. */
+export const appDiagnostics = {
+  diagnostics: {
+    bundle: () => callApp<DesktopDiagnosticsBundle>("diagnostics.get"),
+    openLogs: async () => ({ ok: await callApp<boolean>("logs.open") }),
+  },
+} as unknown as HelmDesktopBridge;
+export const openAppCloudFolder = () => callApp<{ ok: true }>("cloudFolder.open");

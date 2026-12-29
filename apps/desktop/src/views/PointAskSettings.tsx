@@ -73,7 +73,7 @@ export function PointAskSettings({ dictation, isMac }: { dictation: DictationCon
         <div className="flex flex-col gap-2.5">
           <p className="text-xs leading-relaxed text-fg-2">
             Type or dictate a question. Choose Point at screen to attach an element or region before sending.
-            Also in the Command Palette and the menu bar.
+            {remote ? "Also in Helm's menu bar item." : "Also in the Command Palette and the menu bar."}
           </p>
           <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-2xs text-fg-3">
             <span className="inline-flex items-center gap-1.5"><MousePointerClick size={12} className="text-fg-2" /> Click to snap to an element</span>
@@ -128,8 +128,8 @@ export function PointAskSettings({ dictation, isMac }: { dictation: DictationCon
           <div className="flex flex-wrap items-center gap-3 rounded-lg border border-line bg-field px-3 py-2.5 text-2xs leading-relaxed text-fg-3">
             <ShieldCheck size={14} className="shrink-0 text-fg-3" />
             <span className="min-w-0 flex-1">
-              Snapping to elements in other apps uses macOS Accessibility. Without it you can still drag to select a region,
-              and snapping inside Helm's own tabs always works. Region screenshots need Screen Recording.
+              Snapping to elements in other apps uses macOS Accessibility. Without it you can still drag to select a region
+              {remote ? "." : ", and snapping inside Helm's own tabs always works."} Region screenshots need Screen Recording.
             </span>
             <button type="button" className="btn btn-ghost btn-sm" onClick={() => openSettings("permissions")}>
               Open Permissions

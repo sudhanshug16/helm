@@ -62,9 +62,12 @@ const summary = (w: StoredWorkspace | SlackCredentials): SlackWorkspaceSummary =
   tokenType: tokenType(w.token),
 });
 
+/** Nothing can sign in any more: that was done in the browser Helm used to have. */
+export const SLACK_NOT_CONNECTED = "Slack is not connected, and this version of Helm can't sign in to Slack. A Slack bot token, if the owner sets one, gives these tools what that bot may do.";
+
 /**
  * The owner's Slack credentials for Helm's native Slack tools: the signed-in
- * Helm Desktop browser session (`xoxc-` tokens + the `d` cookie) synced into
+ * session (`xoxc-` tokens + the `d` cookie) an older Helm Desktop saved into
  * the pod-local {@link SecretStore} (`secrets.json`, mode 0600, never
  * replicated), falling back to the Events connector's bot token. Only
  * {@link status} — which carries no secret — ever crosses the RPC boundary.
@@ -181,7 +184,7 @@ export class SlackSessionStore {
     if (!session) {
       const bot = this.opts.botToken?.();
       if (bot) return { teamId: "bot", name: "Slack bot", token: bot, source: "bot" };
-      throw new SlackSessionError("Slack is not connected. Sign in to Slack in Helm (or sync it from Settings → Integrations) to use Slack tools.");
+      throw new SlackSessionError(SLACK_NOT_CONNECTED);
     }
     const pick = workspace?.trim() ? findWorkspace(session.workspaces, workspace.trim()) : session.workspaces[0];
     if (!pick) {
