@@ -380,6 +380,27 @@ describe("AgentsView: Activity filter, Session rail tab, centered welcome, and a
     expect(container.textContent).toContain("Indexing workspace");
   });
 
+  test("only bare browser tabs omit the draft header and the desktop pin action", () => {
+    const side = makeThread("Weekly notes");
+    const renderChat = (chatDraft: boolean) => {
+      renderState({ roles: [role], defaultRoleId: roleId, threads: [side], chatDraft, threadId: chatDraft ? undefined : side.id });
+      return renderToStaticMarkup(<AgentsView />);
+    };
+    const initial = window.location.href;
+    try {
+      window.history.replaceState(null, "", "/app/?popout=section:agents&bare=1");
+      const draft = renderChat(true);
+      expect(draft).toContain("data-draft-chat");
+      expect(draft).not.toContain("data-activity-filter");
+      expect(renderChat(false)).not.toContain("data-chat-pin-top-bar");
+      window.history.replaceState(null, "", "/");
+      expect(renderChat(true)).toContain("data-activity-filter");
+      expect(renderChat(false)).toContain("data-chat-pin-top-bar");
+    } finally {
+      window.history.replaceState(null, "", initial);
+    }
+  });
+
   test("blank + New chat draft renders centered welcome dock; archived chat renders ReadOnlyComposerBar", () => {
     const main = makeThread("Main", { kind: "role_main" });
     const archived = makeThread("Old chat", { status: "archived" });

@@ -291,6 +291,7 @@ function ChatCanvas({ canvasRef, role, thread, project, projectMemoryCount = 0, 
   const taskId = draft ? undefined : thread?.taskId;
   const archived = thread?.status === "archived";
   const isPrimaryTaskChat = Boolean(linkedTask && thread && (thread.kind === "task_thread" || linkedTask.threadId === thread.id));
+  const bare = isBrowserTab();
   const rawTitle = draft ? "New chat" : project ? project.name : isMain || !thread ? "Chat"
     : isPrimaryTaskChat && linkedTask ? linkedTask.title
     : chatLabel(thread, firstMessage, linkedTask).title;
@@ -315,7 +316,7 @@ function ChatCanvas({ canvasRef, role, thread, project, projectMemoryCount = 0, 
       {project.description || "Ask anything about this project, remember key details, or spin off tracked tasks."}
     </ChatWelcome>
     : <ChatWelcome slug={role.slug} title="How can I help?"
-      prompts={thread?.status === "archived" ? undefined : agentStarterPrompts} onPrompt={(text) => setSeed({ text, nonce: Date.now() })}
+      prompts={thread?.status === "archived" ? undefined : bare ? agentStarterPrompts.slice(0, 3) : agentStarterPrompts} onPrompt={(text) => setSeed({ text, nonce: Date.now() })}
       footer={!thread && !draft && <button type="button" className="btn btn-ghost h-7 px-2.5 text-xs text-fg-3" onClick={onNewChat}><Plus size={12} /> New chat</button>}>
       Ask a question, pick up a project or start something new.
     </ChatWelcome>);
@@ -349,7 +350,7 @@ function ChatCanvas({ canvasRef, role, thread, project, projectMemoryCount = 0, 
       <EmptyState icon={MessageSquare} title="Chat">Connect Helm to start chatting.</EmptyState>
     </div>;
   return <section ref={canvasRef} data-chat-canvas className="flex min-h-0 min-w-0 flex-1 flex-col">
-    <header className={cx("flex h-[44px] shrink-0 items-center gap-2 px-4", (hasVisibleLinks || (!taskDockedTop && !showProjectPanel)) && "border-b border-line")}>
+    {!(bare && draft) && <header className={cx("flex h-[44px] shrink-0 items-center gap-2 px-4", (hasVisibleLinks || (!taskDockedTop && !showProjectPanel)) && "border-b border-line")}>
       <SidebarDrawerTrigger />
       {headerLeft}
       {project
@@ -418,11 +419,11 @@ function ChatCanvas({ canvasRef, role, thread, project, projectMemoryCount = 0, 
         {thread && !draft && !hasVisibleLinks && (
           <ThreadLinksBar threadId={thread.id} taskId={thread.taskId ?? undefined} compact align="right" className="ml-0.5" />
         )}
-        {thread && !draft && !archived && <PinChatTopBarButton thread={thread} project={project} title={title} />}
+        {!bare && thread && !draft && !archived && <PinChatTopBarButton thread={thread} project={project} title={title} />}
         {thread && <CopyDebugLinkButton target={{ kind: "thread", threadId: thread.id }} />}
         {sessionButton}
       </div>
-    </header>
+    </header>}
     {thread && !draft && hasVisibleLinks && (
       <div
         data-chat-links-bar

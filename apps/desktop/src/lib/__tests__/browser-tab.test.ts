@@ -15,3 +15,12 @@ test("a chat's tab icon is a complete, coloured SVG", () => {
   expect(svg).not.toContain("currentColor");
   expect(svg).not.toContain("undefined");
 });
+
+test("dark browser tabs keep the same chat glyph in a brighter tint", () => {
+  const slot = preferredChatIcon("thr_1", "Fix the login bug");
+  const light = chatIconSvg(slot);
+  const dark = chatIconSvg(slot, true);
+  expect(dark).not.toBe(light);
+  const withoutTint = (svg: string) => svg.replaceAll(/#[a-f0-9]{6}/g, "");
+  expect(withoutTint(dark)).toBe(withoutTint(light));
+});
