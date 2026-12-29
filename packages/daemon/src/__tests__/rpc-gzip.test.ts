@@ -117,7 +117,7 @@ describe("POST /api/rpc", () => {
     const plain = await raw(...messages(), {});
     const browser = await raw(...messages(), { "accept-encoding": "gzip, deflate, br, zstd" });
     expect(browser).toEqual(plain);
-    expect(plain.headers).toEqual({ "content-type": "application/json", "content-length": String(plain.body.length) });
+    expect(plain.headers).toEqual({ "content-type": "application/json", "content-length": String(plain.body.length), "x-frame-options": "DENY" });
   });
 
   test("a remote caller through a local proxy gets gzip that decodes to the same bytes", async () => {
