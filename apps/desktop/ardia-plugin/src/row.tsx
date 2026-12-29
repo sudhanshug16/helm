@@ -8,7 +8,7 @@ import { svgImage } from "./svg";
 type Props = { tabId: string; chat: string };
 
 const arc = (turn: number) => svgImage(
-  `<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="#7d8490" stroke-width="3.4" stroke-linecap="round"><path d="M12 3a9 9 0 0 1 9 9" transform="rotate(${turn} 12 12)"/></svg>`);
+  `<svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="#8293a6" stroke-width="3.6" stroke-linecap="round"><circle cx="12" cy="12" r="9" opacity=".34"/><path d="M12 3a9 9 0 0 1 9 9" transform="rotate(${turn} 12 12)"/></svg>`);
 const TURNS = Array.from({ length: 12 }, (_, step) => arc(step * 30));
 
 /** Ardia's own tab row, with Helm's one mark at its end. */
@@ -38,9 +38,9 @@ export default function ChatRow(props: Props, cx: ViewContext<Props>) {
           </div>
         : <NativeSlot class="w-full h-auto" />}
       {mark && !hovered ? (
-        <div class="absolute right-3 top-0 bottom-0 flex items-center">
+        <div class="absolute right-3 top-0 bottom-0 w-3 flex items-center justify-center">
           {mark === "running" ? <img src={TURNS[step]} class="size-3" />
-            : <div class={mark === "waiting" ? "size-2 rounded-full bg-[#e39a2d]" : "size-2 rounded-full bg-[#4c82e6]"} />}
+            : <div class={mark === "waiting" ? "size-2 rounded-sm bg-[#dc9024]" : "size-2 rounded-full bg-[#4984df]"} />}
         </div>
       ) : null}
     </div>

@@ -77,8 +77,12 @@
             "#00000000",
             "#00000000"
           ],
-          "tabSelectedShadow": "#1c2a3a2e",
-          "tabSelectedText": "#10151c"
+          "tabSelectedShadow": "#1c2a3a10",
+          "tabSelectedText": "#182434",
+          "pinnedSelectedFill": "#ffffff",
+          "pinnedResting": "#375c841a",
+          "pinnedRestingStroke": "#00000000",
+          "tabSelectedShadowRadius": 5
         }
       },
       {
@@ -92,13 +96,17 @@
           ]
         },
         "tokens": {
-          "tabSelected": "#515b6e",
+          "tabSelected": "#535d70",
           "tabSelectedBorder": [
             "#00000000",
             "#00000000"
           ],
-          "tabSelectedShadow": "#00000059",
-          "tabSelectedText": "#ffffff"
+          "tabSelectedShadow": "#00000018",
+          "tabSelectedText": "#ffffff",
+          "pinnedSelectedFill": "#535d70",
+          "pinnedResting": "#ffffff17",
+          "pinnedRestingStroke": "#00000000",
+          "tabSelectedShadowRadius": 5
         }
       }
     ]

@@ -2,10 +2,11 @@ import { bindAction, command, registerSlot, unregister } from "ardia/chrome";
 import { activate, closed as tabClosed, close, list, open, opened, restoreLayout, updated } from "ardia/tabs";
 import { call } from "ardia/browser";
 import { changed } from "ardia/state";
+import { changed as themeChanged } from "ardia/theme";
 import { get, set } from "ardia/storage";
 import { chatIcon } from "./icons";
 import { boardUrl, chatOf, chatUrl, newChatUrl, settingsUrl, type Closed } from "./model";
-import { restoreLook, useLook } from "./look";
+import { restoreLook, showBookmarks, useLook } from "./look";
 import { themePages } from "./page-theme";
 import { helm } from "./store";
 
@@ -141,7 +142,12 @@ async function keepSidebar(ids: string[]) {
 async function start() {
   // Helm's sidebar always stays.
   await bindAction("toggleSidebar", "helm.keepSidebar", "replace").catch((error: unknown) => console.warn("[helm]", String(error)));
-  changed.on((event: { changedWindows: string[] }) => { if (event.changedWindows.length) void keepSidebar(event.changedWindows).catch(() => {}); });
+  changed.on((event) => {
+    if (event.changedWindows.length) void keepSidebar(event.changedWindows).catch(() => {});
+    if (event.settingsChanged || event.changedTabs.length || event.removedTabs.length || event.changedWindows.length) helm.redrawBookmarks?.();
+  });
+  themeChanged.on(() => helm.redrawBookmarks?.());
+  await showBookmarks().catch((error) => console.warn("[helm] bookmark selection", String(error)));
   closedChats = ((await get("closed")) as Record<string, Closed> | null) ?? {};
   helm.named = ((await get("named")) as Record<string, string> | null) ?? {};
   first = !(await get("seeded"));

@@ -18,8 +18,8 @@ const press = (name: string, work: Promise<unknown>) => { work.catch((error) => 
 function Button(props: { icon: string; label: string; onClick: () => void }) {
   return (
     <div class="flex flex-1 min-w-0 flex-row items-center justify-center gap-1.5 h-[34px] rounded-lg bg-foreground/5 hover:bg-foreground/10 cursor-pointer" onClick={props.onClick}>
-      <Icon name={props.icon} size={12} color="muted" />
-      <div class="text-xs text-muted truncate">{props.label}</div>
+      <Icon name={props.icon} size={13} color="foreground" />
+      <div class="text-xs text-foreground/80 truncate">{props.label}</div>
     </div>
   );
 }
@@ -28,7 +28,7 @@ export default function NewRow(_props: {}, cx: ViewContext<{}>) {
   const wired = cx.useRef(false);
   if (!wired.current) { wired.current = true; helm.views.add(() => cx.notify()); }
   return (
-    <div class="flex flex-col w-full pt-1">
+    <div class="flex flex-col w-full pt-2">
       <div class="flex flex-row w-full gap-1.5">
         <Button icon="plus" label="New Tab" onClick={() => press("New Tab", newTab())} />
         {helm.link.state === "unset" ? null : <Button icon="bubble.left" label="New Chat" onClick={() => press("New Chat", helm.newChat())} />}

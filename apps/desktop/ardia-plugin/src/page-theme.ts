@@ -1,4 +1,6 @@
-import { broadcast, message, reply } from "ardia/extensions";
+import { call } from "ardia/browser";
+import { broadcast, changed as extensionsChanged, message, reply } from "ardia/extensions";
+import { snapshot } from "ardia/state";
 import { registerScript } from "ardia/scripts";
 import { changed, isDark } from "ardia/theme";
 
@@ -25,5 +27,21 @@ export function themePages(base: string, appKey: () => string) {
     if (event.topic === "theme" && event.requestId !== null) reply(event.client, event.requestId, { dark: isDark() });
   });
   changed.on(() => { broadcast("theme", { dark: isDark() }); });
+  extensionsChanged.on(hideScriptButton);
   registerScript({ id: "theme", matches: [`${base}/*`], code: SCRIPT, runAt: "document_start", world: "ISOLATED" });
+}
+
+// Wait for script installation. The startup extension list can include profiles
+// that haven't loaded yet. Only touch the bridge owned by this plugin.
+function hideScriptButton({ extensions }: { extensions: { name: string; id: string; profile: string }[] }) {
+  const profiles = snapshot({ include: ["profiles"] }).profiles as Record<string, { id: string; dataId?: string }>;
+  for (const { name, id, profile } of extensions) {
+    if (name !== "_ardia_scripts") continue;
+    // The extension reports a Chromium folder, while setPinned takes an Ardia profile id.
+    const dataId = profile === "Default" ? "default" : profile.replace(/^Profile /, "");
+    const owner = Object.values(profiles).find((item) => (item.dataId ?? item.id) === dataId);
+    if (!owner) continue;
+    void call("extensions.setPinned", { id, profile: owner.id, pinned: false })
+      .catch((error) => console.warn("[helm] couldn't hide script button", String(error)));
+  }
 }
