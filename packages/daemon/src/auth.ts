@@ -6,12 +6,15 @@ export function isLoopbackAddress(ip: string | undefined | null): boolean {
   return ip === "::1" || ip.startsWith("127.") || ip.startsWith("::ffff:127.");
 }
 
-/** Host header names a loopback interface (blocks DNS-rebinding against the no-auth loopback path). */
+/**
+ * Host header names a loopback interface (blocks DNS-rebinding against the no-auth loopback path).
+ * `helm.localhost` is one too: browsers resolve `.localhost` themselves and never ask DNS for it.
+ */
 export function isLoopbackHost(host: string | null): boolean {
-  return !!host && /^(localhost|\[::1\]|127(?:\.\d{1,3}){3})(:\d{1,5})?$/i.test(host);
+  return !!host && /^((?:helm\.)?localhost|\[::1\]|127(?:\.\d{1,3}){3})(:\d{1,5})?$/i.test(host);
 }
 
-const LOCAL_ORIGIN = /^(https?:\/\/(localhost|127\.\d+\.\d+\.\d+|\[::1\]|tauri\.localhost)(:\d+)?|tauri:\/\/localhost)$/i;
+const LOCAL_ORIGIN = /^(https?:\/\/(localhost|127\.\d+\.\d+\.\d+|\[::1\]|(?:tauri|helm)\.localhost)(:\d+)?|tauri:\/\/localhost)$/i;
 
 /** Browser origins allowed for CORS and WebSocket upgrades. */
 export function isAllowedOrigin(origin: string | null, config: Pick<DaemonConfig, "allowedOrigins">, opts: { chromeExtension?: boolean } = {}): boolean {

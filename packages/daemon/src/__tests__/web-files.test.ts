@@ -34,3 +34,17 @@ test("the interface is off unless a folder is set", async () => {
     expect((await fetch(`${daemon.url}/app/`)).status).toBe(404);
   } finally { await daemon.stop(); }
 });
+
+test("helm.localhost is this computer, and no other name is", async () => {
+  const daemon = await startDaemon({ config: { webDir: root } });
+  const { port } = new URL(daemon.url);
+  const ask = async (host: string, origin?: string) => (await fetch(`${daemon.url}/api/rpc`, { method: "POST",
+    headers: { "content-type": "application/json", host: `${host}:${port}`, ...(origin && { origin }) },
+    body: JSON.stringify({ id: "1", method: "threads.list", params: {} }) })).status;
+  try {
+    expect(await ask("helm.localhost", `http://helm.localhost:${port}`)).toBe(200);
+    expect(await ask("helm.localhost.evil.test")).toBe(401);
+    expect(await ask("evil.localhost")).toBe(401);
+    expect(await ask("helm.localhost", "http://evil.test")).not.toBe(200);
+  } finally { await daemon.stop(); }
+});
