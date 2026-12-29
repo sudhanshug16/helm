@@ -307,7 +307,9 @@ export class ExtensionHub {
 
   /** Pick a delegated, non-paused tab (explicit `tabId` or the first available). */
   pickTab(tabId?: number): DelegatedTab | undefined {
-    const tabs = this.tabs();
+    // The same browser new tabs open in, so a step without a tab id lands where the agent just was.
+    const ardia = [...this.sessions.values()].filter((s) => s.authed && s.browser === HELM_ARDIA_BROWSER);
+    const tabs = ardia.length ? ardia.flatMap((s) => [...s.tabs.values()]) : this.tabs();
     if (tabId !== undefined) return this.sessionForTab(tabId)?.tabs.get(tabId);
     return tabs.find((t) => !t.paused && t.active) ?? tabs.find((t) => !t.paused);
   }
@@ -381,6 +383,9 @@ export class ExtensionHub {
       if (!url) throw new BrowserError(`Unknown Web App ${input.appId}`);
       input = { url, activate: input.activate };
     }
+    // Helm Desktop completes an address itself; Ardia's plugin takes only whole ones.
+    const bare = input.url?.trim();
+    if (session.browser === HELM_ARDIA_BROWSER && bare && !/^[a-z][a-z0-9+.-]*:(?!\d+(?:[/?#]|$))/i.test(bare)) input = { ...input, url: `${/^(localhost|127\.|\[)/i.test(bare) ? "http" : "https"}://${bare}` };
     const requestId = crypto.randomUUID();
     const result = await this.tabRequest(session, {
       type: "open_tab", requestId,

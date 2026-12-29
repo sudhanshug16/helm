@@ -1,15 +1,15 @@
 // Agents in Ardia's tabs: this plugin's end of helmd's `/ws/chrome-ext`. See docs/agents-bridge.md for which tabs and why.
 import { attach, detach, detached, event as cdpEvent, send as cdpSend } from "ardia/cdp";
-import { call } from "ardia/browser";
+import { call, windows as ardiaWindows } from "ardia/browser";
 import { notify, registerSlot, unregister } from "ardia/chrome";
 import { closed as socketClosed, close as closeSocket, message, send, websocket } from "ardia/net";
-import { activate, active, close, closed, list, open } from "ardia/tabs";
+import { activate, active, activeChanged, close, closed, list, navigate, open, updated } from "ardia/tabs";
 import { checkAddress, runStep, type Dialog, type Step } from "./agent-actions";
 import { helm } from "./store";
 
 type Tab = { id: string; url: string; title: string; favicon: string | null; active: boolean; private: boolean; loading: boolean; asleep: boolean; discarded: boolean; unloaded: boolean };
 /** A tab agents may use. `opened`: an agent opened it, so an agent may close it. */
-type Held = { number: number; opened: boolean; at: string; paused: boolean; busy: boolean; row?: Promise<number> };
+type Held = { number: number; opened: boolean; at: string; paused: boolean; busy: boolean; row?: Promise<number>; told?: string };
 type Session = { id: number; idle?: ReturnType<typeof setTimeout>; dialog?: Dialog; onDialog?: (dialog: Dialog) => void };
 
 const IDLE_MS = 30_000;
@@ -28,6 +28,8 @@ const say = (frame: Record<string, unknown>) => { if (ready) send(socket, JSON.s
 const allowed = (url: string) => { if (url !== "about:blank") checkAddress(url, helm.link.addresses); };
 
 function info(tab: Tab, item: Held) {
+  // The person may have gone somewhere agents may not see: then neither the address nor the title is theirs to know.
+  try { allowed(tab.url || "about:blank"); } catch { return { tabId: item.number, windowId: 1, url: "about:blank", title: "", active: tab.active, delegated: true, delegatedAt: item.at }; }
   return { tabId: item.number, windowId: 1, url: tab.url || "about:blank", title: tab.title, ...(tab.favicon && tab.favicon.length < 2000 ? { favIconUrl: tab.favicon } : {}), active: tab.active, delegated: true, delegatedAt: item.at };
 }
 
@@ -65,16 +67,32 @@ async function endSession(id: string) {
   await detach(session.id).catch(() => {});
 }
 
-async function sessionFor(id: string): Promise<Session> {
+/** One tab at a time, so that opening several at once still sees how many there are. */
+let opening: Promise<unknown> = Promise.resolve();
+function sessionFor(id: string): Promise<Session> {
+  const turn = opening.then(() => openSession(id));
+  opening = turn.catch(() => {});
+  return turn;
+}
+
+function rest(id: string, session: Session) {
+  clearTimeout(session.idle);
+  // A page waiting on a dialog must keep the session that saw it: a new one could not answer.
+  if (sessions.get(id) === session && !session.dialog) session.idle = setTimeout(() => { if (sessions.get(id) === session && !held.get(id)?.busy) void endSession(id); }, IDLE_MS);
+}
+
+async function openSession(id: string): Promise<Session> {
   const there = sessions.get(id);
   if (there) { clearTimeout(there.idle); return there; }
   const tab = usable(id);
   if (tab.asleep || tab.discarded || tab.unloaded) {
-    await call("tabs.reload", { tab: id });
+    // A tab without a page has nothing to reload, so it is sent to its own address, as Ardia wakes one itself.
+    if (tab.discarded) await call("tabs.reload", { tab: id }).catch(() => navigate(id, tab.url));
+    else await navigate(id, tab.url);
     for (let i = 0; i < 100 && (find(id)?.asleep || find(id)?.unloaded || find(id)?.loading); i++) await pause(100);
   }
   // Ardia allows a plugin eight sessions: end the longest unused one first.
-  if (sessions.size >= 7) { const spare = [...sessions.keys()].find((key) => !held.get(key)?.busy); if (spare) await endSession(spare); }
+  if (sessions.size >= 7) { const spare = [...sessions.keys()].find((key) => !held.get(key)?.busy && !sessions.get(key)?.dialog); if (spare) await endSession(spare); }
   let made: { session: number } | undefined;
   for (let i = 0; !made; i++) {
     try { made = await attach(id); } catch (error) {
@@ -96,13 +114,16 @@ async function act(request: { id: string; tabId: number; action: Step; timeoutMs
   if (item.busy) return { ...result, error: "Another agent action is active on this tab" };
   item.busy = true; helm.changed();
   let timer: ReturnType<typeof setTimeout> | undefined, over = false, session: Session | undefined;
+  // From the moment it was asked: helmd gives up on time too, and a step done after that would be done twice.
+  const late = new Promise<never>((_, fail) => { timer = setTimeout(() => { over = true; fail(new Error("Browser action timed out")); }, request.timeoutMs ?? 15_000); });
+  late.catch(() => {});
   try {
     usable(id);
-    session = await sessionFor(id);
+    session = await Promise.race([sessionFor(id), late]);
     const live = session;
     if (live.dialog && request.action.kind !== "dialog") return { ...result, dialog: live.dialog, error: "A dialog is open on this page. Answer it first." };
     // Half a page reads like a whole one, so a page that is still loading gets a moment. Some never finish.
-    if (request.action.kind !== "dialog") for (let i = 0; i < 30 && usable(id).loading && !live.dialog; i++) await pause(100);
+    if (request.action.kind !== "dialog") for (let i = 0; i < 30 && !over && usable(id).loading && !live.dialog; i++) await pause(100);
     const cdp = async (method: string, params: Record<string, unknown> = {}) => {
       if (over) throw new Error("Browser action timed out");
       usable(id);
@@ -115,8 +136,8 @@ async function act(request: { id: string; tabId: number; action: Step; timeoutMs
       catch (error) { if (/over the most|ask for less|too (large|big)/i.test(String(error))) return undefined; throw error; }
     };
     const opened = new Promise<{ dialog: Dialog }>((done) => { live.onDialog = (dialog) => done({ dialog }); });
-    const late = new Promise<never>((_, fail) => { timer = setTimeout(() => { over = true; fail(new Error("Browser action timed out")); }, request.timeoutMs ?? 15_000); });
-    const step = runStep(request.action, { cdp, picture, pause, now: Date.now, allowed });
+    const undo = async (method: string, params: Record<string, unknown> = {}) => ((await cdpSend(live.id, method, params, null)) as { result: any }).result;
+    const step = runStep(request.action, { cdp, undo, picture, pause, now: Date.now, allowed });
     step.catch(() => {});
     const done = await Promise.race([step, opened, late]);
     if (request.action.kind === "dialog") live.dialog = undefined;
@@ -127,7 +148,7 @@ async function act(request: { id: string; tabId: number; action: Step; timeoutMs
   } finally {
     clearTimeout(timer);
     item.busy = false; helm.changed();
-    if (session) { session.onDialog = undefined; session.idle = setTimeout(() => void endSession(id), IDLE_MS); }
+    if (session) { session.onDialog = undefined; rest(id, session); }
   }
 }
 
@@ -136,7 +157,11 @@ async function hear(raw: string) {
   switch (frame.type) {
     case "auth_ok":
       ready = true; wait = 1000;
-      for (const [id, item] of held) { const tab = find(id); if (tab) say({ type: "delegate_tab", tab: info(tab, item) }); }
+      for (const [id, item] of held) {
+        item.told = undefined;
+        tell(id);
+        if (item.paused) say({ type: "human_takeover", tabId: item.number, initiatedBy: "agent", reason: "Waiting for the person", active: true });
+      }
       break;
     case "auth_failed": closeSocket(socket); break;
     case "ping": say({ type: "pong", nonce: frame.nonce }); break;
@@ -149,9 +174,11 @@ async function hear(raw: string) {
       try {
         const url: string = frame.url ?? "about:blank";
         allowed(url);
-        const id = await open(url, { background: frame.activate !== true });
+        const windowId = await mainWindow();
+        const id = await open(url, { background: frame.activate !== true, windowId });
         const tab = id ? find(id) : undefined;
-        if (!tab) throw new Error("Ardia didn't open the tab.");
+        if (!id || !tab) throw new Error("Ardia didn't open the tab.");
+        try { allowed(tab.url || "about:blank"); } catch (error) { await close(id); throw error; }
         say({ ...answer, ok: true, tab: info(tab, hold(tab, true)) });
       } catch (error) { say({ ...answer, ok: false, error: String(error instanceof Error ? error.message : error) }); }
       break;
@@ -169,7 +196,7 @@ async function hear(raw: string) {
       if (!id || !item || frame.active !== true) break;
       item.paused = true; helm.changed();
       await endSession(id);
-      await activate(id);
+      await bringForward(id);
       await notify("Helm needs you in this tab", `${String(frame.reason).replace(/[.\s]*$/, "")}. When you're done, choose Let Helm Use This Tab.`);
       break;
     }
@@ -196,17 +223,45 @@ async function connect() {
   } finally { connecting = false; }
 }
 
+/** The last ordinary window: Little Ardia has no sidebar, so a tab there would be one nobody sees. */
+async function mainWindow(): Promise<string> {
+  const all = (ardiaWindows() as { id: string; focused: boolean; private: boolean }[]).filter((window) => !window.private);
+  for (const { id } of all.sort((a, b) => Number(b.focused) - Number(a.focused))) {
+    const { kind } = (await call("windows.get", { window: id })) as { kind: string };
+    if (kind === "normal") return id;
+  }
+  throw new Error("Open an Ardia window first.");
+}
+
+/** `activate` alone only changes the tab inside its own window, which may be behind another. */
+async function bringForward(id: string) { await call("tabs.focus", { tab: id }).catch(() => activate(id)); }
+
+/** Keep helmd's picture of a shared tab current: agents look for a tab by its address and title. */
+function tell(id: string) {
+  const item = held.get(id), tab = item && find(id);
+  if (!item || !tab || !ready) return;
+  const now = info(tab, item), key = JSON.stringify(now);
+  if (key === item.told) return;
+  item.told = key;
+  say({ type: "delegate_tab", tab: now });
+}
+
 /** Hand the tab in front to agents, take it back, or let them go on after they asked for help. */
 export async function handOver() {
   const tab = active() as Tab | null;
   if (!tab) return;
   const item = held.get(tab.id);
   if (item?.paused) { item.paused = false; say({ type: "human_takeover", tabId: item.number, initiatedBy: "human", reason: "Done", active: false }); }
-  else if (item) letGo(tab.id, "The person took this tab back");
+  else if (item === undefined && [...held.values()].some((one) => one.paused)) {
+    // The person is answering a request for help, but another tab is in front. Handing that one over would be a surprise.
+    await bringForward([...held].find(([, one]) => one.paused)![0]);
+    await notify("Helm is waiting in this tab", "Choose Let Helm Use This Tab here when you're done.");
+  } else if (item) letGo(tab.id, "The person took this tab back");
   else {
     if (tab.private) throw new Error("Private tabs can't be shared with Helm.");
     checkAddress(tab.url, helm.link.addresses);
-    say({ type: "delegate_tab", tab: info(tab, hold(tab, false)) });
+    hold(tab, false);
+    tell(tab.id);
   }
   helm.changed();
 }
@@ -235,10 +290,16 @@ export function startAgents() {
     if (item.method === "Page.javascriptDialogOpening") {
       session.dialog = { type: item.params.type, message: item.params.message, ...(item.params.defaultPrompt ? { defaultValue: item.params.defaultPrompt } : {}) };
       session.onDialog?.(session.dialog);
-    } else if (item.method === "Page.javascriptDialogClosed") session.dialog = undefined;
+    } else if (item.method === "Page.javascriptDialogClosed") {
+      session.dialog = undefined;
+      const id = [...sessions].find(([, one]) => one === session)?.[0];
+      if (id && !held.get(id)?.busy) rest(id, session);
+    }
   });
   detached.on(({ session }: { session: number }) => { for (const [id, one] of sessions) if (one.id === session) { clearTimeout(one.idle); sessions.delete(id); } });
   closed.on(({ id }: { id: string }) => letGo(id, "Tab was closed"));
+  updated.on((tab: Tab) => tell(tab.id));
+  activeChanged.on(() => { for (const id of held.keys()) tell(id); });
   helm.link.onChange(() => void connect());
   void connect();
 }

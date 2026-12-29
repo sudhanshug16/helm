@@ -12,14 +12,16 @@ export interface ArdiaTrayHost {
   openSettings: () => void;
   askHelm: () => void;
   openWindow: () => void;
+  leaveMode: () => void;
   quit: () => void;
 }
 
 /** One plain line that says whether anything needs the person. */
 export function trayStatus(running: boolean | undefined, connected: boolean): string {
+  if (connected) return "Helm is running";
   if (running === false) return "Helm isn't running";
   if (running === undefined) return "Helm is starting…";
-  return connected ? "Helm is running" : "Turn Helm on in Ardia: Settings › Plugins";
+  return "Turn Helm on in Ardia: Settings › Plugins";
 }
 
 export function trayTemplate(host: ArdiaTrayHost): MenuItemConstructorOptions[] {
@@ -32,6 +34,7 @@ export function trayTemplate(host: ArdiaTrayHost): MenuItemConstructorOptions[] 
     { label: "Settings…", click: host.openSettings },
     { type: "separator" },
     { label: "Open Helm's Window", click: host.openWindow },
+    { label: "Use Helm's Window Instead of Ardia", click: host.leaveMode },
     ...(login === undefined ? [] : [{ label: "Open at Login", type: "checkbox" as const, checked: login, click: () => host.setOpensAtLogin(!login) }]),
     { type: "separator" },
     { label: "Quit Helm", click: host.quit },

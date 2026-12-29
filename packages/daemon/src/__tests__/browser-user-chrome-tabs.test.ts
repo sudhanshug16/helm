@@ -96,6 +96,13 @@ test("with Ardia connected agents' tabs open there, and Web Apps open by their a
     expect(asked).toMatchObject({ url: app.url, activate: false });
     expect(asked).not.toHaveProperty("appId");
     expect(desktop.received.some((m) => m.type === "open_tab")).toBe(false);
+    // Helm Desktop's own tab is in front there, but a step without a tab id goes where the agent just was.
+    expect(t.daemon.extHub.pickTab()?.tabId).toBe(2);
+    expect(t.daemon.extHub.pickTab(1)?.tabId).toBe(1);
+    for (const [url, sent] of [["github.com/a", "https://github.com/a"], ["localhost:3000", "http://localhost:3000"], ["http://a.test", "http://a.test"]]) {
+      await call("helm_browser_open", { mode: "user-chrome", url });
+      expect(ardia.received.findLast((m) => m.type === "open_tab")).toMatchObject({ url: sent });
+    }
     expect(await call("helm_browser_open", { mode: "user-chrome", appId: "no-such-app" })).toMatchObject({ status: "error", error: expect.stringContaining("Unknown Web App") });
     expect(await call("helm_browser_close", { tabId: 900 })).toMatchObject({ status: "ok", output: { mode: "user-chrome" } });
   } finally { ardia.close(); }

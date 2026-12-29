@@ -330,6 +330,9 @@ export class ScreenPointManager {
     this.screenshotDir = opts.screenshotDir ?? join(dataDir() ?? join(homedir(), ".helm"), "point", "screenshots");
   }
 
+  /** The hotkey as last asked for. */
+  get shortcut(): string | undefined { return this.lastRegistration?.shortcut; }
+
   private get isMac(): boolean {
     return this.platform === "darwin";
   }

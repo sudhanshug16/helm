@@ -7,6 +7,7 @@ import { Panel, Pill, Toggle, useAction, type Tone } from "./ui";
 /** What the person should know or do next, in one line. */
 export function ardiaState(status: DesktopArdiaStatus): { label: string; tone: Tone; next: string } {
   if (!status.installed) return { label: "Ardia not found", tone: "quiet", next: "Install Ardia from ardia.dev to use Helm inside it." };
+  if (status.missing) return { label: "Taken out", tone: "warn", next: "Helm's plugin is no longer in Ardia. Add it again, or remove what is left." };
   if (!status.added) return { label: "Not added", tone: "quiet", next: "Your chats and Board appear beside your tabs in Ardia. Helm's own window stays until you turn it off." };
   if (!status.connected) return { label: "One step left", tone: "warn", next: "In Ardia, open Settings › Plugins and turn Helm on. It needs this once. If Helm isn't listed, quit Ardia and open it again. A plugin that is on has full access to your account." };
   if (status.changed) return { label: "Changed copy", tone: "info", next: "The plugin in Ardia was edited, so Helm leaves it as it is. Add it again to use this version; your copy is kept beside it." };
@@ -36,9 +37,11 @@ export function ArdiaPanel() {
             <button type="button" className="btn btn-sm" disabled={action.busy} onClick={() => void api.open()}>Open Ardia</button>
             <button type="button" className="btn btn-ghost btn-sm" disabled={action.busy} onClick={() => run(() => api.remove(), "Removed from Ardia. Your chats are still in Helm.")}>Remove</button>
           </div>
-          : <button type="button" className="btn btn-primary btn-sm shrink-0" disabled={action.busy || !status.installed} onClick={() => run(() => api.add(), "Added. Now turn Helm on in Ardia.")}>Add to Ardia</button>}
+          : <div className="flex shrink-0 gap-1.5">
+            {status.missing && <button type="button" className="btn btn-ghost btn-sm" disabled={action.busy} onClick={() => run(() => api.remove(), "Removed.")}>Remove</button>}
+            <button type="button" className="btn btn-primary btn-sm" disabled={action.busy || !status.installed} onClick={() => run(() => api.add(), "Added. Now turn Helm on in Ardia.")}>Add to Ardia</button></div>}
       </div>
-      {status.added && <Toggle name="ardia-mode" checked={status.mode} disabled={action.busy || (!status.mode && !status.connected)}
+      {(status.added || status.mode) && <Toggle name="ardia-mode" checked={status.mode} disabled={action.busy || (!status.mode && !status.connected)}
         onChange={(on) => run(() => api.setMode(on))} label="Use Ardia instead of this window"
         description="Helm stays in the menu bar, opens at login, and keeps your chats running. You can bring this window back from there." />}
     </div>

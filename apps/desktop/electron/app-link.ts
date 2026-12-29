@@ -18,6 +18,8 @@ export interface AppLinkClientOptions {
   key: () => string | undefined;
   handlers: AppCallHandlers;
   onBrowser?: (connected: boolean) => void;
+  /** The link to helmd came up or went down. */
+  onLink?: (up: boolean) => void;
   retryMs?: number;
 }
 
@@ -61,6 +63,7 @@ export class AppLinkClient {
   private lost(): void {
     this.ready = false;
     this.opts.onBrowser?.(false);
+    if (!this.stopped) this.opts.onLink?.(false);
   }
 
   private connect(): void {
@@ -94,7 +97,7 @@ export class AppLinkClient {
   private async hear(raw: string): Promise<void> {
     let frame: DesktopLinkDown;
     try { frame = JSON.parse(raw) as DesktopLinkDown; } catch { return; }
-    if (frame.type === "ready") { this.ready = true; this.retry = this.opts.retryMs ?? 1000; }
+    if (frame.type === "ready") { this.ready = true; this.opts.onLink?.(true); this.retry = this.opts.retryMs ?? 1000; }
     else if (frame.type === "browser") this.opts.onBrowser?.(frame.connected);
     else if (frame.type === "shown") this.showing.get(frame.id)?.();
     else if (frame.type === "call") {

@@ -4,6 +4,7 @@
  * Ardia reads plugins from `<config>/plugins/<id>` and never runs one until the person switches it on in Ardia's
  * Settings › Plugins, which Helm neither can nor should do for them.
  */
+import { execFile, spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { cpSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative } from "node:path";
@@ -24,6 +25,8 @@ interface Saved {
   files?: Record<string, string>;
   /** No main window: Ardia is the interface. */
   mode: boolean;
+  /** Ardia mode, not the person, made Helm open at login. */
+  login?: boolean;
 }
 
 export interface ArdiaSetupOptions {
@@ -98,7 +101,7 @@ export class ArdiaSetup {
     try {
       const raw = JSON.parse(readFileSync(this.file, "utf8")) as Partial<Saved>;
       this.saved = {
-        added: raw.added === true, mode: raw.added === true && raw.mode === true,
+        added: raw.added === true, mode: raw.added === true && raw.mode === true, ...(raw.login === true && { login: true }),
         ...(typeof raw.key === "string" && { key: raw.key }), ...(raw.files && typeof raw.files === "object" && { files: raw.files }),
       };
     } catch { /* never added */ }
@@ -110,6 +113,8 @@ export class ArdiaSetup {
 
   get added(): boolean { return this.saved.added; }
   get mode(): boolean { return this.saved.mode; }
+  get setsLogin(): boolean { return this.saved.login === true; }
+  setLogin(login: boolean): void { this.save({ ...this.saved, login }); }
   get key(): string | undefined { return this.saved.added ? this.saved.key : undefined; }
 
   /** `ours`: exactly what this app wrote. `changed`: someone edited it, or put another copy (or a link) there. */
@@ -122,7 +127,7 @@ export class ArdiaSetup {
     const copy = this.copy();
     return {
       supported: (this.opts.platform ?? process.platform) !== "win32",
-      installed: !!this.app(), added: this.saved.added && copy !== "none", changed: copy === "changed", connected: this.connected, mode: this.saved.mode,
+      installed: !!this.app(), added: this.saved.added && copy !== "none", missing: this.saved.added && copy === "none", changed: copy === "changed", connected: this.connected, mode: this.saved.mode,
       current: copy === "ours" && same(this.saved.files, fingerprint(this.opts.pluginSource)),
     };
   }
@@ -195,8 +200,21 @@ export class ArdiaSetup {
 }
 
 /** Command that brings Ardia to the front, with an address when given. */
-export function openArdiaCommand(app: string | undefined, url: string | undefined, platform: NodeJS.Platform = process.platform): { command: string; args: string[] } | undefined {
+export interface OpenCommand { command: string; args: string[]; /** The program is Ardia itself, not a helper that ends at once. */ stays?: boolean }
+export function openArdiaCommand(app: string | undefined, url: string | undefined, platform: NodeJS.Platform = process.platform): OpenCommand | undefined {
   const args = url ? [url] : [];
   if (platform === "darwin") return { command: "/usr/bin/open", args: app ? ["-a", app, ...args] : ["-b", ARDIA_BUNDLE_ID, ...args] };
-  return app && statSync(app, { throwIfNoEntry: false })?.isFile() ? { command: app, args } : undefined;
+  return app && statSync(app, { throwIfNoEntry: false })?.isFile() ? { command: app, args, stays: true } : undefined;
+}
+
+/** True once Ardia was asked to open. Ardia started here must outlive Helm and never fill a pipe Helm holds. */
+export function runOpenCommand(open: OpenCommand | undefined): Promise<boolean> {
+  if (!open) return Promise.resolve(false);
+  return new Promise((resolve) => {
+    if (open.stays) {
+      const child = spawn(open.command, open.args, { detached: true, stdio: "ignore" });
+      child.once("error", () => resolve(false));
+      child.once("spawn", () => { child.unref(); resolve(true); });
+    } else execFile(open.command, open.args, { timeout: 10_000 }, (error) => resolve(!error));
+  });
 }

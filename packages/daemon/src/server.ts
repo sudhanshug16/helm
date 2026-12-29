@@ -1685,6 +1685,12 @@ export class HelmDaemon {
       }
     });
 
+    // No page may show what helmd answers in a frame: a picture of that page would show it too.
+    app.use("*", async (c, next) => {
+      await next();
+      if (!c.res.headers.has("x-frame-options") && !c.res.headers.get("content-security-policy")?.includes("frame-ancestors")) c.res.headers.set("x-frame-options", "DENY");
+    });
+
     // Before every route, so none can read a body without a limit.
     app.use("*", limitBody((path) =>
       path === CLIP_UPLOAD_PATH ? Infinity // `receiveUpload` enforces its own

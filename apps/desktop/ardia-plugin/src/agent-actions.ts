@@ -10,6 +10,8 @@ export type Step = { kind: string; ref?: string; text?: string; submit?: boolean
 export type Done = { ariaSnapshot?: string; screenshot?: { mimeType: string; base64: string } };
 export type Page = { cdp: Cdp; pause(ms: number): Promise<void>; now(): number; allowed(url: string): void;
   /** A JPEG of the tab as base64, or undefined when it came out too large to hand over. */
+  /** DevTools without the checks, only to undo what a step set up. */
+  undo: Cdp;
   picture(options: { quality: number; maxEdge: number }): Promise<string | undefined>;
 };
 
@@ -17,14 +19,25 @@ export type Page = { cdp: Cdp; pause(ms: number): Promise<void>; now(): number; 
 export const LARGEST_PICTURE = 480_000;
 
 const SENSITIVE = `(() => {
-  const secret = (el) => el instanceof HTMLInputElement && (el.type === 'password' || el.type === 'file' || /(^|\\s)(current-password|new-password|one-time-code|cc-[a-z-]+)(\\s|$)/i.test(el.autocomplete || ''));
+  const secret = (el) => !!el && el.localName === 'input' && (el.type === 'password' || el.type === 'file' || /(^|\\s)(current-password|new-password|one-time-code|cc-[a-z-]+)(\\s|$)/i.test(el.autocomplete || ''));
   return secret;
 })()`;
 /** Refuses fields a person should fill in, for the element a step names or, for keys without one, the focused element. */
 const guard = (ref: string | undefined) => ref === undefined
   ? `(() => { let el = document.activeElement; while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement; if (el?.tagName === 'IFRAME') throw new Error('Pass the ref of the field to type into, from a fresh ARIA snapshot.'); if (${SENSITIVE}(el)) throw new Error('This element requires human takeover'); })()`
   : findRef(ref, `if (${SENSITIVE}(el) || el.hasAttribute('download')) throw new Error('This element requires human takeover');`);
-const SHOWS_SECRET = `[...document.querySelectorAll('input')].some((el) => el.type !== 'file' && ${SENSITIVE}(el) && el.getClientRects().length > 0)`;
+/** Whether a secret field is on screen, also inside open shadow roots and frames of the same site. */
+const SHOWS_SECRET = `(() => {
+  const secret = ${SENSITIVE};
+  const look = (root) => [...root.querySelectorAll('*')].some((el) => {
+    if (el.localName === 'input' && el.type !== 'file' && secret(el) && el.getClientRects().length > 0) return true;
+    if (el.shadowRoot && look(el.shadowRoot)) return true;
+    if (el.localName !== 'iframe' && el.localName !== 'frame') return false;
+    let inner; try { inner = el.contentDocument; } catch {}
+    return !!inner && look(inner);
+  });
+  return look(document);
+})()`;
 
 /** Runs a script and hands back its value only if the page it ran in is one agents may read: the page itself says where it is. */
 export async function evaluate({ cdp, allowed }: Page, expression: string): Promise<any> {
@@ -56,9 +69,17 @@ async function screenshot(page: Page, fullPage: boolean): Promise<Done> {
       if (data && data.length <= LARGEST_PICTURE) return { screenshot: { mimeType: "image/jpeg", base64: data } };
     }
   } finally {
-    if (tall) await cdp("Emulation.clearDeviceMetricsOverride").catch(() => {});
+    if (tall) await page.undo("Emulation.clearDeviceMetricsOverride").catch(() => {});
   }
   throw new Error("The page is too detailed for a screenshot. Use a snapshot instead.");
+}
+
+/** Copy, cut and paste would hand the person's clipboard to an agent, or replace it. */
+export function isClipboardChord(chord: string, modifiers = 0): boolean {
+  const parts = chord === "+" ? [chord] : chord.split("+"), key = (parts.pop() || "+").toLowerCase();
+  const names = new Set(parts.map((part) => part.toLowerCase()));
+  const command = names.has("control") || names.has("ctrl") || names.has("meta") || !!(modifiers & 6), shift = names.has("shift") || !!(modifiers & 8);
+  return ["copy", "cut", "paste"].includes(key) || (command && ["c", "x", "v", "insert"].includes(key)) || (shift && ["insert", "delete"].includes(key));
 }
 
 export async function runStep(step: Step, page: Page): Promise<Done> {
@@ -94,7 +115,11 @@ export async function runStep(step: Step, page: Page): Promise<Done> {
     case "select": await evaluate(page, findRef(step.ref!, domSelectBody(step.value!))); return {};
     case "press":
       await evaluate(page, guard(step.ref));
-      if (step.ref) await evaluate(page, findRef(step.ref, FOCUS_REF_BODY));
+      if (isClipboardChord(step.key!, step.modifiers)) throw new Error("Agents can't use the clipboard. Type the text instead.");
+      if (step.ref) {
+        await evaluate(page, findRef(step.ref, FOCUS_REF_BODY));
+        await evaluate(page, guard(undefined)); // a custom element can pass focus on to a field inside it
+      }
       await press(step.key!, step.modifiers);
       return {};
     case "scroll": {
@@ -128,15 +153,38 @@ export async function runStep(step: Step, page: Page): Promise<Done> {
   }
 }
 
+type Address = { host: string; port: string; local: boolean };
+const LOCAL_V6 = /^(0:){7}[01]$|^(0:){5}(0|ffff):/;
+
+/** An address exactly as a browser would write it, or undefined. Anything a browser would first rewrite is not accepted: it could name Helm in disguise. */
+function parseAddress(url: string): Address | undefined {
+  const match = /^(https?):\/\/([^/?#@:[\]]+|\[[0-9a-f:.]+\])(?::([1-9]\d{0,4}))?(?=[/?#]|$)/i.exec(url);
+  if (!match || /[\s\\\u0000-\u001f\u007f]/.test(url)) return undefined;
+  const host = match[2]!.toLowerCase().replace(/\.$/, ""), port = match[3] ?? (match[1]!.toLowerCase() === "https" ? "443" : "80");
+  if (host.startsWith("[")) {
+    const text = host.slice(1, -1), halves = text.split("::");
+    if (text.includes(".") || halves.length > 2) return undefined;
+    const groups = halves.map((half) => half ? half.split(":").map((group) => group.replace(/^0+(?=.)/, "")) : []);
+    const gap = halves.length === 2 ? 8 - groups[0]!.length - groups[1]!.length : 0;
+    if (gap < 0) return undefined;
+    const whole = [...groups[0]!, ...Array<string>(gap).fill("0"), ...(groups[1] ?? [])];
+    return whole.length === 8 ? { host: whole.join(":"), port, local: LOCAL_V6.test(whole.join(":")) } : undefined;
+  }
+  if (!host || host.includes("%") || host.normalize("NFKC") !== host) return undefined;
+  if (/(^|\.)(\d+|0x[0-9a-f]*)$/.test(host)) {
+    const parts = host.split(".");
+    if (parts.length !== 4 || !parts.every((part) => /^(0|[1-9]\d{0,2})$/.test(part) && Number(part) < 256)) return undefined;
+    return { host, port, local: parts[0] === "127" || parts[0] === "0" };
+  }
+  return { host, port, local: host === "localhost" || host.endsWith(".localhost") };
+}
+
 /** Only ordinary web pages, and never Helm's own: those can change the Helm app's settings. `helm` lists its addresses. */
 export function checkAddress(url: string, helm: readonly string[]): void {
-  const match = /^(https?):\/\/(?:([^/?#@]*)@)?([^/?#@:]+|\[[^\]]+\])(?::(\d+))?(?=[/?#]|$)/i.exec(url);
-  if (!match || match[2] !== undefined) throw new Error("Only ordinary web pages can be used by an agent.");
-  const host = match[3]!.toLowerCase().replace(/\.$/, ""), port = match[4] ?? (match[1]!.toLowerCase() === "https" ? "443" : "80");
-  const local = host === "localhost" || host.endsWith(".localhost") || /^127\./.test(host) || host === "[::1]" || host === "0.0.0.0" || /^\d+$|^0x/i.test(host) || /^\[::ffff:/i.test(host);
+  const page = parseAddress(url);
+  if (!page) throw new Error("Only ordinary web pages can be used by an agent.");
   for (const own of helm) {
-    const [, ownHost = "", ownPort = "80"] = /^https?:\/\/([^/:]+)(?::(\d+))?/i.exec(own) ?? [];
-    const ownLocal = ownHost === "localhost" || ownHost.endsWith(".localhost") || ownHost.startsWith("127.");
-    if (port === ownPort && (host === ownHost.toLowerCase() || (local && ownLocal))) throw new Error("Helm's own pages can't be used by an agent.");
+    const mine = parseAddress(own);
+    if (!mine || (page.port === mine.port && (page.host === mine.host || (page.local && mine.local)))) throw new Error("Helm's own pages can't be used by an agent.");
   }
 }

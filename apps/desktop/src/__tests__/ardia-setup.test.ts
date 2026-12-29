@@ -2,9 +2,13 @@ import { afterEach, beforeEach, expect, test } from "bun:test";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { ArdiaSetup, ardiaConfigDir, findArdiaApp, fingerprint, openArdiaCommand } from "../../electron/ardia-setup";
+import { ArdiaSetup, ardiaConfigDir, findArdiaApp, fingerprint, openArdiaCommand, runOpenCommand } from "../../electron/ardia-setup";
 import { hasModifier } from "../lib/shortcut-recorder";
+import { installMockElectron } from "./mock-electron";
 import { ardiaState } from "../components/ArdiaPanel";
+
+installMockElectron();
+const { trayStatus } = await import("../../electron/ardia-tray");
 
 let dir: string, source: string, config: string;
 const setup = (findApp: () => string | undefined = () => "/Applications/Ardia.app") => new ArdiaSetup({
@@ -55,6 +59,7 @@ test("a Helm update replaces our copy, and leaves one that was edited or taken o
   expect(setup().status()).toMatchObject({ added: true, changed: true });
   rmSync(join(config, "plugins/helm"), { recursive: true });
   expect(setup().keepCurrent()).toBe("removed");
+  expect(setup().status()).toMatchObject({ added: false, missing: true });
   expect(existsSync(plugin())).toBe(false);
 });
 
@@ -106,9 +111,35 @@ test("a hotkey needs Cmd, Ctrl or Option", () => {
 });
 
 test("the panel always says the one next step", () => {
-  const base = { supported: true, installed: true, added: true, changed: false, current: true, connected: true, mode: false, windowShown: true };
+  const base = { supported: true, installed: true, added: true, missing: false, changed: false, current: true, connected: true, mode: false, windowShown: true };
   expect(ardiaState({ ...base, installed: false, added: false }).next).toContain("Install Ardia");
+  expect(ardiaState({ ...base, added: false, missing: true, mode: true })).toMatchObject({ label: "Taken out" });
   expect(ardiaState({ ...base, connected: false }).next).toContain("Settings › Plugins");
   expect(ardiaState({ ...base, changed: true }).label).toBe("Changed copy");
   expect(ardiaState(base).label).toBe("Connected");
+});
+
+test("Ardia started by Helm keeps running however much it prints, and a failure is known", async () => {
+  const log = join(dir, "log"), program = join(dir, "ardia");
+  // Far past the 1 MB at which Node ends a program whose output it collects.
+  writeFileSync(program, `#!/bin/sh\nhead -c 3000000 /dev/zero\nhead -c 3000000 /dev/zero >&2\necho "done $1" > "${log}"\n`, { mode: 0o755 });
+  expect(await runOpenCommand(openArdiaCommand(program, "http://a", "linux"))).toBe(true);
+  for (let i = 0; i < 100 && !existsSync(log); i++) await Bun.sleep(20);
+  expect(readFileSync(log, "utf8").trim()).toBe("done http://a");
+  expect(await runOpenCommand(undefined)).toBe(false);
+  expect(await runOpenCommand({ command: "/bin/false", args: [] })).toBe(false);
+  expect(await runOpenCommand({ command: join(dir, "gone"), args: [], stays: true })).toBe(false);
+});
+
+test("the menu says what is true: a connected plugin means Helm runs", () => {
+  expect(trayStatus(undefined, true)).toBe("Helm is running");
+  expect(trayStatus(false, false)).toBe("Helm isn't running");
+  expect(trayStatus(true, false)).toContain("Settings › Plugins");
+});
+
+test("only a login item this app set is remembered as its own", () => {
+  const ardia = setup(); ardia.add();
+  expect(ardia.setsLogin).toBe(false);
+  ardia.setLogin(true);
+  expect(setup().setsLogin).toBe(true);
 });

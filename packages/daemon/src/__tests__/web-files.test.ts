@@ -22,8 +22,10 @@ test("helmd serves its built interface and nothing beside it", async () => {
     expect(await page.text()).toContain("Helm");
     expect(page.headers.get("x-frame-options")).toBe("DENY");
     expect((await fetch(`${daemon.url}/app/assets/a.js`)).headers.get("cache-control")).toContain("immutable");
+    for (const path of ["/api/health", "/api/files/list", "/api/desktop/status", "/nope"]) expect((await fetch(`${daemon.url}${path}`)).headers.get("x-frame-options")).toBe("DENY");
     // Code from an App never runs as Helm, even when this page is opened on its own.
     expect((await fetch(`${daemon.url}/app/app-sandbox.html`)).headers.get("content-security-policy")).toBe("sandbox allow-scripts; frame-ancestors 'self'");
+    expect((await fetch(`${daemon.url}/app/app-sandbox.html`)).headers.has("x-frame-options")).toBe(false);
     for (const path of ["..%2fsecret", "%2e%2e%2fsecret", "link", "assets", "nope", "%00", "%E0%A4%A"]) {
       expect((await fetch(`${daemon.url}/app/${path}`)).status).toBe(404);
     }

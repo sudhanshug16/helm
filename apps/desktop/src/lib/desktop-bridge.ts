@@ -578,6 +578,8 @@ export interface DesktopArdiaStatus {
   installed: boolean;
   /** Helm's plugin is in Ardia. */
   added: boolean;
+  /** It was added, but its copy in Ardia is gone. */
+  missing: boolean;
   /** The copy in Ardia was edited or replaced, so the app leaves it alone. */
   changed: boolean;
   /** The copy in Ardia is the one this version ships. */
