@@ -141,7 +141,7 @@ import {
   ThreadLinkUpdatedEvent,
   ThreadLinkUpdateInput,
 } from "./thread-links";
-import { DeviceTabSnapshot, PodBrowserTab, PodTabsSnapshot, WebApp, WebAppUpsertInput } from "./browser-workspace";
+import { PodBrowserTab, WebApp, WebAppUpsertInput } from "./browser-workspace";
 import { Breadcrumb, Task, TaskCreateInput, TaskDomain, TaskStatus, TaskUpdateInput } from "./work-graph";
 
 /**
@@ -393,7 +393,7 @@ export const DaemonSystemMethods = {
     managed: z.object({ available: z.boolean(), running: z.boolean() }),
     peers: z.array(z.object({ podId: z.string(), baseUrl: z.string(), browsers: z.array(BrowserCapability) })),
   }), "Browser capabilities and delegated tabs."),
-  "browser.stop_all": method(z.object({ reason: z.string().optional() }).default({}), Ok, "Emergency stop: revoke all delegations."),
+  "browser.stop_all": method(z.object({ reason: z.string().optional() }).default({}), Ok, "Emergency stop: ends running browser steps, revokes all delegations and closes the pod browser's tabs."),
   "browser.pairing": method(Empty, z.object({ token: z.string(), endpoint: z.string() }), "Chrome companion pairing token and endpoint (owner only)."),
   "browser.apps.list": method(Empty, z.object({ apps: z.array(WebApp) }), "List pinned sidebar Web Apps (synced across pods)."),
   "browser.apps.upsert": method(
@@ -417,50 +417,6 @@ export const DaemonSystemMethods = {
       error: z.string().optional(),
     }),
     "List live tabs in the pod-hosted Chromium browser.",
-  ),
-  "browser.tabs.open": method(
-    z.object({
-      url: optionalText,
-      appId: optionalText,
-      pinned: z.boolean().optional(),
-      activate: z.boolean().default(true),
-    }).default({ activate: true }),
-    z.object({ tab: PodBrowserTab, tabs: z.array(PodBrowserTab) }),
-    "Open a new tab (or open/focus a configured Web App's tab) in the pod-hosted Chromium browser.",
-  ),
-  "browser.tabs.close": method(
-    z.object({ tabId: z.number().int().nonnegative() }),
-    z.object({ ok: z.boolean(), tabs: z.array(PodBrowserTab) }),
-    "Close a tab in the pod-hosted Chromium browser.",
-  ),
-  "browser.tabs.update": method(
-    z.object({
-      tabId: z.number().int().nonnegative(),
-      pinned: z.boolean().optional(),
-      active: z.boolean().optional(),
-      paused: z.boolean().optional(),
-    }),
-    z.object({ tab: PodBrowserTab, tabs: z.array(PodBrowserTab) }),
-    "Update tab state (pin/unpin, activate, or pause/resume agent takeover).",
-  ),
-  "browser.tabs.navigate": method(
-    z.object({
-      tabId: z.number().int().nonnegative(),
-      url: optionalText,
-      action: z.enum(["back", "forward", "reload"]).optional(),
-    }),
-    z.object({ tab: PodBrowserTab }),
-    "Navigate a pod browser tab to a URL or trigger back/forward/reload.",
-  ),
-  "browser.mesh_tabs.publish": method(
-    z.object({ tabs: z.array(DeviceTabSnapshot).max(200) }),
-    z.object({ ok: z.literal(true), snapshot: PodTabsSnapshot }),
-    "Publish this pod's current open browser/site tab URLs to the mesh (URL-only, no cookies or sessions).",
-  ),
-  "browser.mesh_tabs.list": method(
-    z.object({ includeSelf: z.boolean().default(false) }).default({ includeSelf: false }),
-    z.object({ selfPodId: PodId, pods: z.array(PodTabsSnapshot) }),
-    "List recent open tab URLs published by pods in the mesh.",
   ),
   "mcp.servers.list": method(Empty, z.object({ servers: z.array(McpServerConfig) }), "Registered MCP servers."),
   "mcp.servers.register": method(McpServerConfig, z.object({ server: McpServerConfig }), "Register a stdio or HTTP MCP server."),

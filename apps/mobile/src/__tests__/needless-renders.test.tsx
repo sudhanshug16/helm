@@ -2,14 +2,12 @@
 import { afterAll, afterEach, beforeAll, beforeEach, expect, setSystemTime, test } from "bun:test";
 import { resetNative } from "./helpers/native-mocks";
 import { Profiler, act, createElement, useState, type ComponentType } from "react";
-import { newId } from "@helm/protocol";
 import { installDom } from "./helpers/dom";
 import { FakeSocket, healthFixture, installRpc, messageFixture, runFixture, secretFixture, threadFixture, toolCallFixture } from "./helpers/fixtures";
 
 const { pod, streamStore, useHelm, useThreadLive, useToday } = await import("../lib/helm");
 const screen = async (path: string) => (await import(`../../app/${path}.tsx`)).default as ComponentType;
 const [Chat, Device, Pods, Apps] = await Promise.all(["(tabs)/chat", "(tabs)/device", "pods", "(tabs)/apps"].map(screen)) as [ComponentType, ComponentType, ComponentType, ComponentType];
-const { SitesAndTabs } = await import("../components/sites-tabs");
 
 const START = Date.parse("2026-12-07T12:00:00.000Z");
 const originalSocket = globalThis.WebSocket;
@@ -97,20 +95,15 @@ test("the pod's uptime keeps counting, and only where it is shown", async () => 
 });
 
 test("relative times keep aging", async () => {
-  const updatedAt = new Date(START).toISOString();
-  const tabs = [{ id: "t", url: "https://example.com", title: "Example", updatedAt }];
-  const Sites = () => <SitesAndTabs pods={[{ podId: newId("pod"), podName: "Laptop", updatedAt, tabs }] as never} onOpen={() => undefined} />;
-  const [chat, pods, apps, sites] = await mount(Chat, Pods, Apps, Sites);
+  const [chat, pods, apps] = await mount(Chat, Pods, Apps);
   expect(chat.text()).toMatch(/Trip.*now/);
   expect(pods.text()).toContain("OK just now");
   expect(apps.text()).toContain("Updated just now");
-  expect(sites.text()).toContain("1 tab · just now");
   setSystemTime(START + 5 * 60_000);
   await poll();
   expect(chat.text()).toContain("5m");
   expect(pods.text()).toContain("OK 5m ago");
   expect(apps.text()).toContain("Updated 5m ago");
-  expect(sites.text()).toContain("1 tab · 5m ago");
 });
 
 test("times shown without a date on the same day notice midnight", async () => {

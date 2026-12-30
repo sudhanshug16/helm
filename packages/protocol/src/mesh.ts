@@ -310,9 +310,6 @@ export type BrowserActionResult = z.infer<typeof BrowserActionResult>;
 
 export const CHROME_EXT_PROTOCOL_VERSION = 1;
 
-/** `hello.browser` of Helm Desktop's pod bridge (its tabs are `WebContentsView`s sharing the owner's logins). */
-export const HELM_DESKTOP_BROWSER = "helm-electron";
-
 /** `hello.browser` of Helm's plugin in the Ardia browser. It shares only tabs agents opened or the owner handed over. */
 export const HELM_ARDIA_BROWSER = "helm-ardia";
 
@@ -357,14 +354,11 @@ export const ChromeExtMessage = z.discriminatedUnion("type", [
   // both: emergency stop — cancel in-flight actions and revoke all delegations
   z.object({ type: z.literal("stop_all"), reason: z.string().optional() }),
   z.object({ type: z.literal("error"), message: z.string(), requestId: z.string().optional() }),
-  // helmd -> ext: open a tab for an agent (Helm Desktop only). Background unless `activate`;
-  // `appId` + `newTab` opens a fresh sub-tab of that Web App, sharing its logged-in session.
+  // helmd -> ext: open a tab for an agent (Ardia only). Background unless `activate`.
   z.object({
     type: z.literal("open_tab"),
     requestId: z.string(),
     url: z.string().optional(),
-    appId: z.string().optional(),
-    newTab: z.boolean().optional(),
     activate: z.boolean().optional(),
   }),
   // ext -> helmd

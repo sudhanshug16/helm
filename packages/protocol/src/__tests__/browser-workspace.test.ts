@@ -2,13 +2,12 @@ import { describe, expect, test } from "bun:test";
 import {
   BrowserAction,
   BrowserActionResult,
-  BrowserStreamClientMessage,
-  BrowserStreamServerMessage,
   DaemonSystemMethods,
   PodBrowserTab,
   WEB_APPS_SETTING_KEY,
   WebApp,
   WebAppUpsertInput,
+  safeWebUrl,
 } from "../index";
 
 describe("browser workspace protocol contract", () => {
@@ -23,7 +22,6 @@ describe("browser workspace protocol contract", () => {
     expect(app.order).toBe(0);
     const tab = PodBrowserTab.parse({ tabId: 1, url: "https://app.slack.com", title: "Slack", appId: "slack" });
     expect(tab.pinned).toBe(false);
-    expect(tab.paused).toBe(false);
     expect(tab.agentActive).toBe(false);
   });
 
@@ -66,25 +64,17 @@ describe("browser workspace protocol contract", () => {
     expect(BrowserActionResult.safeParse({ requestId: "brw_01M9HA7M0PKJ2VJKVFGHVDCXJK", ok: true, dialog: { type: "alert" } }).success).toBe(false);
   });
 
-  test("validates browser stream client and server frames", () => {
-    const sub = BrowserStreamClientMessage.parse({ type: "subscribe", tabId: 1, width: 1280, height: 800 });
-    expect(sub.type).toBe("subscribe");
-    if (sub.type === "subscribe") {
-      expect(sub.dpr).toBe(1);
-      expect(sub.quality).toBe(78);
+  test("safeWebUrl allows only credential-free http(s)", () => {
+    expect(safeWebUrl("https://example.com/a?b=1#c")).toBe("https://example.com/a?b=1#c");
+    expect(safeWebUrl("http://example.com")).toBe("http://example.com/");
+    for (const url of ["file:///etc/passwd", "javascript:alert(1)", "chrome://settings", "https://user:pass@example.com/", "https://user@example.com/", "not a url"]) {
+      expect(safeWebUrl(url)).toBeNull();
     }
-    const meta = BrowserStreamServerMessage.parse({
-      type: "meta",
-      tab: { tabId: 1, url: "https://example.com", title: "Example" },
-    });
-    expect(meta.type).toBe("meta");
   });
 
-  test("DaemonSystemMethods includes browser.apps.* and browser.tabs.*", () => {
+  test("DaemonSystemMethods includes browser.apps.* and browser.tabs.list", () => {
     expect(DaemonSystemMethods["browser.apps.list"].input.parse(undefined)).toEqual({});
     expect(DaemonSystemMethods["browser.apps.upsert"].input.parse({ app: { name: "Admin", url: "https://admin.example.com" } }).app.name).toBe("Admin");
-    expect(DaemonSystemMethods["browser.tabs.open"].input.parse(undefined)).toEqual({ activate: true });
-    expect(DaemonSystemMethods["browser.tabs.update"].input.parse({ tabId: 2, pinned: true }).pinned).toBe(true);
-    expect(DaemonSystemMethods["browser.tabs.navigate"].input.parse({ tabId: 2, action: "reload" }).action).toBe("reload");
+    expect(DaemonSystemMethods["browser.tabs.list"].input.parse(undefined)).toEqual({});
   });
 });

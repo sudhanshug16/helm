@@ -14,15 +14,11 @@ export interface ScreenshotMetrics {
   cssVisualViewport: { pageX: number; pageY: number; clientWidth: number; clientHeight: number; scale?: number; zoom?: number };
 }
 
-/**
- * `emulatedDeviceScale`: the `deviceScaleFactor` of an active `Emulation.setDeviceMetricsOverride`,
- * which the metrics do not reflect.
- */
-export function agentScreenshotParams(metrics: ScreenshotMetrics, fullPage: boolean, emulatedDeviceScale?: number) {
+export function agentScreenshotParams(metrics: ScreenshotMetrics, fullPage: boolean) {
   const { contentSize, cssContentSize, cssVisualViewport: view } = metrics;
   const zoom = view.zoom ?? 1;
   // Device pixels per CSS pixel. Below 1 (a zoomed-out page) the capture keeps its own size.
-  const density = emulatedDeviceScale ? emulatedDeviceScale * zoom : contentSize.width / cssContentSize.width;
+  const density = contentSize.width / cssContentSize.width;
   const scale = density > 1 ? 1 / density : 1;
   const params = { format: AGENT_SCREENSHOT.format, quality: AGENT_SCREENSHOT.quality, captureBeyondViewport: fullPage };
   // Nothing to shrink: without a clip Chromium returns the same view, and does so faster.

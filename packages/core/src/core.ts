@@ -7,7 +7,6 @@ import {
   isIdOf,
   isTerminalRunStatus,
   helmAgentTemplate,
-  MESH_TABS_SETTING_PREFIX,
   RETIRED_INSTRUCTION_HASHES,
   newId,
   projectThreadId,
@@ -154,9 +153,12 @@ export const SYNCED_TABLE_REFRESH: Record<SyncedTable, "events" | "reload"> = {
   user_habits: "reload",
 };
 
-/** Settings no client reload reads: shared tabs and dictation history are fetched when their UI opens. */
+/** Open tabs shared by older versions, which still write and sync them. Read only for the name of a pod that left before `mesh.pod.*` existed. */
+const SHARED_TABS_PREFIX = "mesh.tabs.";
+
+/** Settings no client reload reads: nothing shows shared tabs any more, and dictation history is fetched when its UI opens. */
 const isUnloadedSetting = (entityId: string): boolean =>
-  entityId.startsWith(settingEntityId(MESH_TABS_SETTING_PREFIX)) ||
+  entityId.startsWith(settingEntityId(SHARED_TABS_PREFIX)) ||
   entityId === settingEntityId(DICTATION_HISTORY_SETTING_KEY) ||
   entityId.startsWith(settingEntityId(`${DICTATION_HISTORY_SETTING_KEY}.`)); // one key per saved dictation
 
@@ -1120,9 +1122,9 @@ export class HelmCore {
   /** Known pod display names across the live mesh registry and replicated `mesh.pod.*` / `mesh.tabs.*` settings. */
   podNames(): Record<string, string> {
     const out: Record<string, string> = {};
-    for (const [key, raw] of Object.entries(this.settings.list("mesh.tabs."))) {
+    for (const [key, raw] of Object.entries(this.settings.list(SHARED_TABS_PREFIX))) {
       const val = raw as { podId?: unknown; podName?: unknown } | null;
-      const id = typeof val?.podId === "string" && val.podId.trim() ? val.podId.trim() : key.slice("mesh.tabs.".length);
+      const id = typeof val?.podId === "string" && val.podId.trim() ? val.podId.trim() : key.slice(SHARED_TABS_PREFIX.length);
       if (id && typeof val?.podName === "string" && val.podName.trim()) out[id] = val.podName.trim();
     }
     for (const [key, raw] of Object.entries(this.settings.list(HelmCore.POD_IDENTITY_PREFIX))) {
@@ -1141,7 +1143,7 @@ export class HelmCore {
     if (direct) return direct;
     const identity = this.settings.get<{ name?: unknown } | null>(`${HelmCore.POD_IDENTITY_PREFIX}${podId}`, null);
     if (typeof identity?.name === "string" && identity.name.trim()) return identity.name.trim();
-    const tabs = this.settings.get<{ podName?: unknown } | null>(`mesh.tabs.${podId}`, null);
+    const tabs = this.settings.get<{ podName?: unknown } | null>(`${SHARED_TABS_PREFIX}${podId}`, null);
     if (typeof tabs?.podName === "string" && tabs.podName.trim()) return tabs.podName.trim();
     return undefined;
   }

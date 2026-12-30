@@ -221,7 +221,7 @@ describe("routeChat effort", () => {
 describe("compact tool outputs", () => {
   test("browser tabs drop favicons and default flags and bound long URLs", () => {
     const url = `https://app.slack.com/client/T1/C1?${"q=1&".repeat(80)}`;
-    const tab = compactTab({ tabId: 3, url, title: "Slack", favIconUrl: "data:image/png;base64,AAAA", pinned: false, active: true, loading: false, agentActive: false, paused: false });
+    const tab = compactTab({ tabId: 3, url, title: "Slack", favIconUrl: "data:image/png;base64,AAAA", pinned: false, active: true, loading: false, agentActive: false });
     expect(tab).toEqual({ tabId: 3, url: "https://app.slack.com/client/T1/C1?…", title: "Slack", active: true });
     expect(clipUrl(`https://x.dev/${"a".repeat(300)}`, 160).length).toBe(160);
     const app = { id: "slack", name: "Slack", url: "https://app.slack.com", icon: `data:image/png;base64,${"A".repeat(400)}`, order: 0, createdAt: "2026-01-01T00:00:00.000Z" };

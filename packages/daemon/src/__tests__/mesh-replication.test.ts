@@ -1,5 +1,4 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { DaemonSystemMethods, MESH_TABS_SETTING_PREFIX, sanitizeMeshTabUrl } from "@helm/protocol";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -289,58 +288,5 @@ describe("encrypted pod secrets", () => {
     });
     const out = await manager.syncNow();
     expect(out[a.url]).not.toHaveProperty("error");
-  });
-});
-
-describe("Mesh Open Tabs (URL-only)", () => {
-  test("sanitizeMeshTabUrl allows only credential-free http(s)", () => {
-    expect(sanitizeMeshTabUrl("https://example.com/a?b=1#c")).toBe("https://example.com/a?b=1#c");
-    expect(sanitizeMeshTabUrl("http://example.com")).toBe("http://example.com/");
-    expect(sanitizeMeshTabUrl("file:///etc/passwd")).toBeNull();
-    expect(sanitizeMeshTabUrl("javascript:alert(1)")).toBeNull();
-    expect(sanitizeMeshTabUrl("chrome://settings")).toBeNull();
-    expect(sanitizeMeshTabUrl("https://user:pass@example.com/")).toBeNull();
-    expect(sanitizeMeshTabUrl("https://user@example.com/")).toBeNull();
-    expect(sanitizeMeshTabUrl("not a url")).toBeNull();
-  });
-
-  test("publish sanitizes, replicates over the op log, and list excludes self unless asked", async () => {
-    const { a, b } = await pair();
-    const published = DaemonSystemMethods["browser.mesh_tabs.publish"].output.parse(await a.rpc("browser.mesh_tabs.publish", {
-      tabs: [
-        { id: "t1", url: "https://mail.example.com/inbox", title: "Inbox", appId: "gmail", pinned: true, active: true },
-        { id: "t2", url: "file:///Users/me/secret.txt", title: "File" },
-        { id: "t3", url: "javascript:alert(1)", title: "JS" },
-        { id: "t4", url: "https://user:pass@intranet.example.com/", title: "Creds" },
-        { id: "t5", url: "http://docs.example.com/page", title: "Docs" },
-        { id: "t1", url: "https://dup.example.com/", title: "Duplicate id" },
-      ],
-    }));
-    expect(published.snapshot.tabs.map((t) => t.url)).toEqual(["https://mail.example.com/inbox", "http://docs.example.com/page"]);
-    expect(published.snapshot).toMatchObject({ podId: a.daemon.core.podId, podName: "alpha" });
-
-    // Identical republish does not churn the op log.
-    const before = a.daemon.core.countOpsSince({});
-    await a.rpc("browser.mesh_tabs.publish", { tabs: [
-      { id: "t1", url: "https://mail.example.com/inbox", title: "Inbox", appId: "gmail", pinned: true, active: true },
-      { id: "t5", url: "http://docs.example.com/page", title: "Docs" },
-    ] });
-    expect(a.daemon.core.countOpsSince({})).toBe(before);
-
-    await b.rpc("browser.mesh_tabs.publish", { tabs: [{ id: "x", url: "https://b.example.com/", title: "B" }] });
-    await sync(b);
-    const listed = DaemonSystemMethods["browser.mesh_tabs.list"].output.parse(await b.rpc("browser.mesh_tabs.list", {}));
-    expect(listed.selfPodId).toBe(b.daemon.core.podId);
-    expect(listed.pods.map((p) => p.podId)).toEqual([a.daemon.core.podId]);
-    expect(listed.pods[0]!.tabs.map((t) => t.title)).toEqual(["Inbox", "Docs"]);
-    const withSelf = DaemonSystemMethods["browser.mesh_tabs.list"].output.parse(await b.rpc("browser.mesh_tabs.list", { includeSelf: true }));
-    expect(withSelf.pods.map((p) => p.podId).sort()).toEqual([a.daemon.core.podId, b.daemon.core.podId].sort());
-    // Nothing but URL metadata is stored.
-    expect(Object.keys(b.daemon.core.settings.list(MESH_TABS_SETTING_PREFIX))).toHaveLength(2);
-
-    // A pod publishing an empty list drops out of the listing.
-    await a.rpc("browser.mesh_tabs.publish", { tabs: [] });
-    await sync(b);
-    expect((await b.rpc("browser.mesh_tabs.list")).pods).toEqual([]);
   });
 });

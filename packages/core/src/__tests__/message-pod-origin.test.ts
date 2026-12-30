@@ -139,4 +139,16 @@ describe("message origin pod tracking & pod name replication", () => {
     expect(b.podName(podA)).toBe("sudhanshu-mba.local");
     expect(b.listPods().podNames[podA]).toBe("sudhanshu-mba.local");
   });
+
+  test("a pod that left before names were synced keeps the name stored with its shared tabs", () => {
+    const podOld = newId("pod");
+    const core = new HelmCore({ path: ":memory:" });
+    core.settings.set(`mesh.tabs.${podOld}`, { podId: podOld, podName: "old-laptop", tabs: [] });
+    expect(core.podName(podOld)).toBe("old-laptop");
+    expect(core.listPods().podNames[podOld]).toBe("old-laptop");
+    core.settings.set(`mesh.pod.${podOld}`, { name: "renamed-laptop" });
+    expect(core.podName(podOld)).toBe("renamed-laptop");
+    expect(core.listPods().podNames[podOld]).toBe("renamed-laptop");
+    core.close();
+  });
 });

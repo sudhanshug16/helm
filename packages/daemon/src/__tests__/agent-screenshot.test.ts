@@ -34,10 +34,9 @@ describe("agentScreenshotParams", () => {
     expect(clip(metrics(3, 1.5), false)).toEqual({ x: 15, y: 1350, width: 1500, height: 1050, scale: 1 / 3 });
   });
 
-  test("pinch zoom keeps the size of the view, and an emulated device scale counts", () => {
+  test("pinch zoom keeps the size of the view", () => {
     expect(clip(metrics(2, 1, 2), false)?.scale).toBe(1);
     expect(clip(metrics(2, 1, 2), true)?.scale).toBe(0.5);
-    expect(clip(metrics(1), false, 2)?.scale).toBe(0.5);
   });
 });
 

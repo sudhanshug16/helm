@@ -1,7 +1,10 @@
 import { afterEach, expect, test } from "bun:test";
 import { CHROME_EXT_PROTOCOL_VERSION, ChromeExtMessage, HELM_ARDIA_BROWSER, newId, type BrowserTabInfo } from "@helm/protocol";
 import { ExtensionHub, type HubSocket } from "../browser/extension-hub";
+import type { PlaywrightPod } from "../browser/playwright-pod";
+import { BrowserRouter } from "../browser/router";
 import { createLogger } from "../util/log";
+import { until } from "./helpers";
 
 const hubs: ExtensionHub[] = [];
 afterEach(() => { for (const hub of hubs.splice(0)) hub.shutdown(); });
@@ -24,7 +27,7 @@ const snapshot = (tabId: number) => ({ tabId, action: { kind: "snapshot_aria", i
 test("the hub never asks a plain Chrome extension to open tabs", async () => {
   const { hub, sent } = connect("chrome", [tab(3)]);
   expect(hub.connected).toBe(true);
-  expect(hub.desktopConnected).toBe(false);
+  expect(hub.ardiaConnected).toBe(false);
   await expect(hub.openTab({ url: "https://example.com" })).rejects.toMatchObject({ code: "no_session" });
   await expect(hub.closeTab(3)).rejects.toThrow("Only tabs agents opened in Ardia");
   expect(sent.map(({ type }) => type)).toEqual(["auth_ok"]);
@@ -61,4 +64,42 @@ test("Stop all ends every step, takes every tab back and tells the browser", asy
   expect(sent.at(-1)).toMatchObject({ type: "stop_all", reason: "Emergency stop from Helm" });
   expect(hub.tabs()).toHaveLength(0);
   await expect(hub.action(snapshot(1))).rejects.toThrow("tab 1 is not delegated to Helm");
+});
+
+for (const [who, stop] of [
+  ["Helm", ({ hub }) => hub.stopAll("Stopped")],
+  ["the person in Ardia", ({ say }) => say({ type: "stop_all", reason: "Stopped" })],
+] as [string, (browser: ReturnType<typeof connect>) => void][]) test(`a step stopped by ${who} is not done in another browser instead`, async () => {
+  const browser = connect(HELM_ARDIA_BROWSER, [tab(1)]);
+  const elsewhere: string[] = [];
+  const router = new BrowserRouter({
+    podId: newId("pod"), hub: browser.hub, logger: createLogger("silent"),
+    playwright: { hasTab: () => false, available: true, detect: async () => { elsewhere.push("managed"); return false; } } as unknown as PlaywrightPod,
+    peers: () => ({ browserPeers: () => { elsewhere.push("peer"); return []; }, postToPeer: async () => new Response() }),
+  });
+  const running = router.route({ action: { kind: "snapshot_aria" } });
+  await until(() => browser.sent.some(({ type }) => type === "action"));
+  stop(browser);
+  await expect(running).rejects.toThrow("Stopped");
+  expect(elsewhere).toEqual([]);
+});
+
+test("a step stopped on another computer is not handed to the next one", async () => {
+  const { hub } = connect(HELM_ARDIA_BROWSER, []);
+  const asked: string[] = [];
+  let answer = { error: "Stopped", code: "stopped" };
+  const router = new BrowserRouter({
+    podId: newId("pod"), hub, logger: createLogger("silent"),
+    playwright: { hasTab: () => false, available: false, detect: async () => false } as unknown as PlaywrightPod,
+    peers: () => ({
+      browserPeers: () => ["b", "c"].map((podId) => ({ podId, baseUrl: `http://${podId}.example`, browsers: ["chrome_extension"] })),
+      postToPeer: async (baseUrl) => { asked.push(baseUrl); return Response.json(answer, { status: 503 }); },
+    }),
+  });
+  const step = () => router.route({ action: { kind: "snapshot_aria" } });
+  await expect(step()).rejects.toMatchObject({ code: "stopped", message: "Stopped" });
+  expect(asked).toEqual(["http://b.example"]);
+  answer = { error: "no tab", code: "unavailable" };
+  await expect(step()).rejects.toThrow("no browser available");
+  expect(asked).toEqual(["http://b.example", "http://b.example", "http://c.example"]);
 });

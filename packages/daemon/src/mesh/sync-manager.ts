@@ -149,7 +149,7 @@ export const isLoopbackUrl = (url: string): boolean => {
   }
 };
 
-export function localOs(): PodCapabilities["os"] {
+function localOs(): PodCapabilities["os"] {
   const p = platform();
   return p === "darwin" ? "macos" : p === "win32" ? "windows" : p === "android" ? "android" : "linux";
 }

@@ -280,12 +280,12 @@ function BrowserControlPanelBody() {
         })}>{copied ? <Check size={13} className="text-ok" /> : <Copy size={13} />} {copied ? "Copied" : "Copy pairing token"}</button>
       </div>
       <div className="flex flex-col gap-2 border-t border-line pt-4">
-        <p className="text-sm text-fg-3">Revoke every delegated tab and stop all browser automation now.</p>
+        <p className="text-sm text-fg-3">Stop all browser automation now: takes back every tab agents may use and closes the tabs of Helm’s own browser.</p>
         {confirmStop
           ? <div className="flex gap-2"><button className="btn btn-danger" autoFocus disabled={action.busy} onClick={() => void action.run(async () => {
               await callSystem("browser.stop_all", { reason: "Emergency stop from Helm desktop" });
               setConfirmStop(false);
-              notify("Stopped all browser delegations");
+              notify("Stopped all browser automation");
             })}><OctagonX size={13} /> Stop everything</button>
             <button className="btn btn-ghost" onClick={() => setConfirmStop(false)}>Cancel</button></div>
           : <button className="btn btn-danger self-start" onClick={() => setConfirmStop(true)}><OctagonX size={13} /> Stop all</button>}

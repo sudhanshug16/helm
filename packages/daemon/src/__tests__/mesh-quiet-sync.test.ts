@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { REPLICATION_EVENT_LIMIT, SYNCED_TABLE_REFRESH, SYNCED_TABLES } from "@helm/core";
-import { DICTATION_HISTORY_SETTING_KEY, DICTATION_SETTING_KEY, MESH_TABS_SETTING_PREFIX, newId, type HelmStreamEvent, type PeerSyncProgress } from "@helm/protocol";
+import { DICTATION_HISTORY_SETTING_KEY, DICTATION_SETTING_KEY, newId, type HelmStreamEvent, type PeerSyncProgress } from "@helm/protocol";
 import { cleanupDirs, seedDecision, startDaemon, until, type TestDaemon } from "./helpers";
 
 const started: TestDaemon[] = [];
@@ -74,7 +74,7 @@ const reply = (f: Fixture, threadId: string, authorType: "agent" | "owner") =>
 
 /** Batches whose events cover the change, with an event that must reach clients. */
 const QUIET: Record<string, { write: (f: Fixture) => void; event?: HelmStreamEvent["type"] }> = {
-  "shared tabs": { write: (f) => f.core.settings.set(`${MESH_TABS_SETTING_PREFIX}${f.core.podId}`, { tabs: [] }) },
+  "shared tabs, which older versions still write": { write: (f) => f.core.settings.set(`mesh.tabs.${f.core.podId}`, { tabs: [] }) },
   "dictation history": { write: (f) => f.core.settings.set(DICTATION_HISTORY_SETTING_KEY, [{ text: "synthetic" }]) },
   "one saved dictation": { write: (f) => f.core.settings.set(`${DICTATION_HISTORY_SETTING_KEY}.${f.core.podId}.0`, { text: "synthetic" }) },
   "task patch": { write: (f) => f.commit("tasks", f.task.id, "patch", { title: "Renamed" }), event: "task.updated" },

@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useState } from "react";
 import { Pressable, Switch, Text, View } from "react-native";
 import { useFocusEffect, useRouter, type Href } from "expo-router";
-import type { AutomationSummary, AutomationTrigger, PodTabsSnapshot, StudioAppSummary, WebApp } from "@helm/protocol";
+import type { AutomationSummary, AutomationTrigger, StudioAppSummary, WebApp } from "@helm/protocol";
 import {
   Banner, Button, Chip, ConnectPodCard, EmptyState, Feedback, Screen, SegmentedControl, StatusDot, useUi, type Tone,
 } from "../../src/components/ui";
-import { SitesAndTabs, openOnPhone } from "../../src/components/sites-tabs";
+import { SitesList, openOnPhone } from "../../src/components/sites-list";
 import { errorText, useHelm, usePolled } from "../../src/lib/helm";
 import { useThemeColors } from "../../src/lib/theme";
 
@@ -13,7 +13,7 @@ type Tab = "studio" | "automations" | "sites";
 type KindFilter = "all" | "ui" | "headless";
 
 const TABS = [
-  { value: "studio", label: "Studio" }, { value: "automations", label: "Automations" }, { value: "sites", label: "Sites & Tabs" },
+  { value: "studio", label: "Studio" }, { value: "automations", label: "Automations" }, { value: "sites", label: "Sites" },
 ] as const;
 const KIND_FILTERS: { value: KindFilter; label: string }[] = [
   { value: "all", label: "All" }, { value: "ui", label: "UI Apps" }, { value: "headless", label: "Headless" },
@@ -53,7 +53,6 @@ export default function AppsScreen() {
   const [kind, setKind] = useState<KindFilter>("all");
   const [apps, setApps] = useState<StudioAppSummary[]>();
   const [automations, setAutomations] = useState<AutomationSummary[]>();
-  const [meshTabs, setMeshTabs] = useState<{ selfPodId: string; pods: PodTabsSnapshot[] }>();
   const [webApps, setWebApps] = useState<WebApp[]>();
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState<string>();
@@ -67,22 +66,7 @@ export default function AppsScreen() {
     try {
       if (which === "studio") setApps((await pod.callSystem("studio.list", {})).items);
       else if (which === "automations") setAutomations((await pod.callSystem("automations.list", {})).items);
-      else {
-        // includeSelf: the connected pod is one of the owner's machines too, so its tabs belong in the list.
-        const [tabs, sites] = await Promise.allSettled([
-          pod.callSystem("browser.mesh_tabs.list", { includeSelf: true }),
-          pod.callSystem("browser.apps.list", {}),
-        ]);
-        if (tabs.status === "fulfilled") setMeshTabs(tabs.value);
-        if (sites.status === "fulfilled") setWebApps(sites.value.apps);
-        // Show whichever half loaded; an older pod may not serve one of the two methods yet.
-        if (tabs.status === "rejected" && sites.status === "rejected") throw tabs.reason;
-        if (tabs.status === "rejected") setMeshTabs({ selfPodId: "", pods: [] });
-        if (sites.status === "rejected") setWebApps([]);
-        const failed = tabs.status === "rejected" ? tabs.reason : sites.status === "rejected" ? sites.reason : undefined;
-        setError(failed ? errorText(failed) : undefined);
-        return;
-      }
+      else setWebApps((await pod.callSystem("browser.apps.list", {})).apps);
       setError(undefined);
     } catch (cause) {
       setError(errorText(cause));
@@ -92,7 +76,6 @@ export default function AppsScreen() {
   useEffect(() => {
     setApps(undefined);
     setAutomations(undefined);
-    setMeshTabs(undefined);
     setWebApps(undefined);
   }, [connection.revision]);
 
@@ -147,7 +130,7 @@ export default function AppsScreen() {
 
   return (
     <Screen
-      title="Apps" subtitle="Studio Apps, Automations, Sites & open tabs"
+      title="Apps" subtitle="Studio Apps, Automations & Sites"
       refreshing={refreshing} onRefresh={connection.url ? () => void refresh() : undefined}
     >
       {!connection.url ? <ConnectPodCard /> : (
@@ -158,9 +141,7 @@ export default function AppsScreen() {
           <Feedback {...feedback} />
 
           {tab === "sites" ? (
-            meshTabs === undefined && webApps === undefined && !online ? null : (
-              <SitesAndTabs selfPodId={meshTabs?.selfPodId} pods={meshTabs?.pods} apps={webApps} onOpen={openUrl} />
-            )
+            webApps === undefined && (!online || error) ? null : <SitesList apps={webApps} onOpen={openUrl} />
           ) : tab === "studio" ? (
             apps === undefined ? (online && !error ? <Text style={s.muted}>Loading Studio Apps…</Text> : null)
               : apps.length === 0 ? (

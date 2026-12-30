@@ -144,6 +144,12 @@ describe("two live helmd pods", () => {
     const pinned = await a.rpc("browser.action", { mode: "user-chrome", affinityPodId: b.daemon.core.podId, action: { kind: "snapshot_aria" } });
     expect(pinned.podId).toBe(b.daemon.core.podId);
 
+    // Stop pressed at B ends A's step as stopped, not as a browser that is missing.
+    ext.ws.onmessage = () => ext.send({ type: "stop_all", reason: "Stopped at B" });
+    const stopped = await a.rpc("tools.call", { name: "helm_browser_action", arguments: { mode: "user-chrome", action: { kind: "snapshot_aria" } } });
+    expect(stopped.error).not.toContain("no browser available");
+    expect(stopped).toMatchObject({ status: "error", error: expect.stringContaining("Stopped at B") });
+
     // When B's extension goes away, A has nowhere to go.
     ext.close();
     await until(() => !b.daemon.extHub.connected);

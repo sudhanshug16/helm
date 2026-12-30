@@ -1,12 +1,10 @@
 import { afterEach, expect, test } from "bun:test";
 import { HelmCore } from "@helm/core";
-import { BrowserAction, BrowserStreamClientMessage, newId, WEB_APPS_SETTING_KEY, type WebApp, helmAgentTemplate } from "@helm/protocol";
+import { BrowserAction, newId, WEB_APPS_SETTING_KEY, type WebApp, helmAgentTemplate } from "@helm/protocol";
 import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { networkInterfaces, tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-  CdpBrowserPod, chromiumArgs, detectChromiumBinary, type BrowserStreamViewer, type CdpEvent, type CdpTransport,
-} from "../browser/cdp-browser";
+import { CdpBrowserPod, chromiumArgs, detectChromiumBinary, type CdpEvent, type CdpTransport } from "../browser/cdp-browser";
 import { CLICK_POINT_BODY } from "../../../../apps/desktop/ardia-plugin/src/shared/action-scripts";
 import { SNAPSHOT_SCRIPT } from "../../../../apps/desktop/ardia-plugin/src/shared/aria-snapshot";
 import { PlaywrightPod } from "../browser/playwright-pod";
@@ -21,7 +19,6 @@ class MockCdp implements CdpTransport {
   private nextTarget = 0;
   private listener?: (event: CdpEvent) => void;
   private closed?: () => void;
-  private readonly jpeg = "/9j/2Q==";
 
   async send<T>(method: string, params: Record<string, unknown> = {}, sessionId?: string): Promise<T> {
     this.calls.push({ method, params, sessionId });
@@ -62,7 +59,6 @@ class MockCdp implements CdpTransport {
         return reply({ result: { value } });
       }
       case "Page.getLayoutMetrics":
-        // As Chromium reports it: an emulated device scale does not show up in `contentSize`.
         return reply({
           contentSize: { width: 800, height: 1200 }, cssContentSize: { width: 800, height: 1200 },
           cssVisualViewport: { pageX: 0, pageY: 300, clientWidth: 800, clientHeight: 600, scale: 1, zoom: 1 },
@@ -79,7 +75,6 @@ class MockCdp implements CdpTransport {
   emit(method: string, params: Record<string, unknown> = {}, sessionId = "session-1") {
     this.listener?.({ method, params, sessionId: method.startsWith("Target.") ? undefined : sessionId });
   }
-  frame() { this.emit("Page.screencastFrame", { data: this.jpeg, sessionId: 98 }); }
   commands(method: string) { return this.calls.filter((call) => call.method === method); }
 }
 
@@ -106,16 +101,6 @@ function fixture() {
   });
   browsers.push(browser);
   return { browser, transport };
-}
-
-function viewer() {
-  const messages: Parameters<BrowserStreamViewer["sendJson"]>[0][] = [];
-  const frames: Uint8Array[] = [];
-  const stream: BrowserStreamViewer = {
-    sendJson: (message) => { messages.push(message); },
-    sendBinary: (jpeg) => { frames.push(jpeg); },
-  };
-  return { stream, messages, frames };
 }
 
 test("Web Apps validate, sort, persist, and converge through synced settings", () => {
@@ -205,39 +190,37 @@ test("app tabs deduplicate concurrently, pin, navigate, and prune closed targets
   const other = await browser.openTab({ url: "example.net", pinned: true });
   expect(other.tabs.map((tab) => tab.tabId)).toEqual([other.tab.tabId, tabId]);
   expect((await browser.updateTab({ tabId: other.tab.tabId, pinned: false })).tabs[0]?.tabId).toBe(tabId);
-  expect(await browser.navigateTab({ tabId, url: "example.org" })).toMatchObject({ url: "https://example.org/", canGoBack: true });
-  expect(await browser.navigateTab({ tabId, action: "back" })).toMatchObject({ url: "https://example.com/slack", canGoForward: true });
-  expect(await browser.navigateTab({ tabId, action: "forward" })).toMatchObject({ url: "https://example.org/", canGoForward: false });
-  await browser.navigateTab({ tabId, action: "reload" });
+  const go = async (action: BrowserAction) => {
+    expect(await browser.action({ requestId: newId("browserAction"), tabId, action })).toMatchObject({ ok: true });
+    return (await browser.listTabs()).find((tab) => tab.tabId === tabId);
+  };
+  expect(await go({ kind: "navigate", url: "https://example.org" })).toMatchObject({ url: "https://example.org/", canGoBack: true });
+  expect(await go({ kind: "go_back" })).toMatchObject({ url: "https://example.com/slack", canGoForward: true });
+  expect(await go({ kind: "go_forward" })).toMatchObject({ url: "https://example.org/", canGoForward: false });
+  await go({ kind: "reload" });
   expect(transport.commands("Page.reload")).toHaveLength(1);
   for (const url of ["file:///tmp/no", "javascript:alert(1)", "data:text/plain,hi"]) {
     await expect(browser.openTab({ url })).rejects.toThrow("HTTP or HTTPS");
   }
   transport.targets.delete("2");
   expect(await browser.listTabs()).toHaveLength(1);
-  const live = viewer();
-  await browser.attachViewer(tabId, live.stream);
   expect(await browser.closeTab(tabId)).toEqual({ ok: true, tabs: [] });
-  expect(live.messages.at(-1)).toEqual({ type: "closed", tabId });
   expect((await browser.openTab({ appId: "slack" })).tab.tabId).not.toBe(tabId);
 });
 
-test("CDP actions use refs, dispatch input, honor takeover and deadlines, and report activity", async () => {
+test("CDP actions use refs, dispatch input, honor deadlines and Stop all, and report activity", async () => {
   const { browser, transport } = fixture();
   const { tab: { tabId } } = await browser.openTab({ url: "example.com" });
-  const live = viewer();
-  await browser.attachViewer(tabId, live.stream);
   const action = (input: Parameters<typeof BrowserAction.parse>[0], timeoutMs?: number) => browser.action({
     requestId: newId("browserAction"), tabId, action: BrowserAction.parse(input), timeoutMs,
   });
   expect(await action({ kind: "snapshot_aria" })).toMatchObject({
     ok: true, ariaSnapshot: '- button "Continue" [ref=e1]', url: "https://example.com/", title: "Example",
   });
-  expect(live.messages).toContainEqual(expect.objectContaining({ tab: expect.objectContaining({ agentActive: true }) }));
-  expect(live.messages.at(-1)).toMatchObject({ tab: { agentActive: false } });
+  expect(await browser.listTabs()).toMatchObject([{ agentActive: false }]);
   for (const input of [
     { kind: "click", ref: "e1" }, { kind: "type", ref: "e1", text: "hello", submit: true },
-    { kind: "press", key: "Control+a" }, { kind: "press", key: "Meta+c" },
+    { kind: "press", key: "Control+a" }, { kind: "press", key: "Shift+A" }, { kind: "press", key: "Meta+c" },
     { kind: "scroll", direction: "up", amount: 100 }, { kind: "wait", text: "Continue" },
     { kind: "wait", ms: 50 }, { kind: "navigate", url: "https://example.net" },
     { kind: "go_back" }, { kind: "go_forward" }, { kind: "reload" },
@@ -249,6 +232,7 @@ test("CDP actions use refs, dispatch input, honor takeover and deadlines, and re
   expect(transport.commands("Input.insertText")[0]?.params).toEqual({ text: "hello" });
   const keys = transport.commands("Input.dispatchKeyEvent").map(({ params }) => params);
   expect(keys).toContainEqual(expect.objectContaining({ type: "rawKeyDown", key: "a", modifiers: 2, windowsVirtualKeyCode: 65 }));
+  expect(keys).toContainEqual(expect.objectContaining({ type: "keyDown", key: "A", code: "KeyA", text: "A", modifiers: 8 }));
   expect(keys).toContainEqual(expect.objectContaining({ type: "keyUp", key: "c", modifiers: 4 }));
   expect(await action({ kind: "screenshot", fullPage: true })).toMatchObject({
     ok: true, screenshot: { mimeType: "image/jpeg", base64: "/9j/2Q==" },
@@ -257,96 +241,127 @@ test("CDP actions use refs, dispatch input, honor takeover and deadlines, and re
     format: "jpeg", quality: 80, captureBeyondViewport: true, clip: { x: 0, y: 0, width: 800, height: 1200, scale: 1 },
   });
   const pending = action({ kind: "wait", ms: 50 });
+  expect(await browser.listTabs()).toMatchObject([{ agentActive: true }]);
   expect(await action({ kind: "click", ref: "e1" })).toMatchObject({ ok: false, error: "Another agent action is active on this tab" });
   expect(await pending).toMatchObject({ ok: true });
   expect(await action({ kind: "wait", text: "Absent" }, 25)).toMatchObject({ ok: false, error: "Browser action timed out" });
-  await browser.stopAll();
-  expect(live.messages.at(-1)).toMatchObject({ tab: { paused: true } });
-  await expect(action({ kind: "click", ref: "e1" })).rejects.toMatchObject({ code: "human_takeover" });
+  const running = action({ kind: "wait", ms: 10_000 });
+  await browser.stopAll("Emergency stop from Helm");
+  expect(await running).toMatchObject({ ok: false, error: "Emergency stop from Helm" });
+  expect(await browser.listTabs()).toEqual([]);
+  expect(transport.targets.size).toBe(0);
+  await expect(action({ kind: "click", ref: "e1" })).rejects.toMatchObject({ code: "no_tab" });
 });
 
-test("screencast fans out JPEGs, syncs metadata and inputs, and stops after the last viewer leaves", async () => {
+/** Holds back the first answer to `method` until `release`. */
+function hold(transport: MockCdp, method: string) {
+  const send = transport.send.bind(transport);
+  const reached = Promise.withResolvers<void>();
+  const gate = Promise.withResolvers<void>();
+  transport.send = async <T>(name: string, params?: Record<string, unknown>, sessionId?: string) => {
+    const answer = await send<T>(name, params, sessionId);
+    if (name === method) {
+      reached.resolve();
+      await gate.promise;
+    }
+    return answer;
+  };
+  return { reached: reached.promise, release: () => gate.resolve() };
+}
+
+for (const method of ["Browser.getVersion", "Target.createTarget", "Target.attachToTarget", "Page.enable"]) {
+  test(`Stop all also ends a step whose tab is still opening (at ${method})`, async () => {
+    const { browser, transport } = fixture();
+    const gate = hold(transport, method);
+    const step = browser.action({ requestId: newId("browserAction"), action: BrowserAction.parse({ kind: "navigate", url: "https://example.com" }) });
+    const queued = browser.openTab({ url: "https://example.org" });
+    const ended = Promise.allSettled([step, queued]);
+    await gate.reached;
+    await browser.stopAll("Emergency stop");
+    gate.release();
+    for (const result of await ended) expect(result).toMatchObject({ status: "rejected", reason: { code: "stopped", message: "Emergency stop" } });
+    expect(await browser.listTabs()).toEqual([]);
+    expect(transport.targets.size).toBe(0);
+    expect(transport.commands("Page.navigate")).toEqual([]);
+    // A step taken after the stop works again.
+    expect((await browser.openTab({ url: "https://example.net" })).tab).toMatchObject({ url: "https://example.net/" });
+  });
+}
+
+test("Stop all succeeds when a tab is already gone, and reports one that stays open", async () => {
   const { browser, transport } = fixture();
-  const { tab: { tabId } } = await browser.openTab();
-  const a = viewer();
-  const b = viewer();
-  await browser.attachViewer(tabId, a.stream);
-  await browser.attachViewer(tabId, b.stream);
-  expect(a.messages[0]).toMatchObject({ type: "meta", tab: { tabId } });
-  expect(transport.commands("Page.startScreencast")).toHaveLength(1);
-  transport.frame();
-  expect(transport.commands("Page.screencastFrameAck")[0]).toMatchObject({ sessionId: "session-1", params: { sessionId: 98 } });
-  for (const viewer of [a, b]) expect(Array.from(viewer.frames[0]!)).toEqual([255, 216, 255, 217]);
+  await browser.openTab();
+  await browser.openTab();
+  const send = transport.send.bind(transport);
+  transport.send = async <T>(method: string, params?: Record<string, unknown>, sessionId?: string) => {
+    if (method === "Target.closeTarget" && !transport.targets.has(String(params?.targetId))) throw new Error("No target with given id found");
+    return send<T>(method, params, sessionId);
+  };
+  transport.targets.delete("1");
+  await browser.stopAll();
+  expect(await browser.listTabs()).toEqual([]);
+  expect(transport.targets.size).toBe(0);
 
-  const send = (msg: unknown) => browser.handleClientMessage(tabId, a.stream, BrowserStreamClientMessage.parse(msg));
-  await send({ type: "mouse", action: "wheel", x: 1, y: 2, deltaY: 30 });
-  await send({ type: "key", action: "down", key: "A", code: "KeyA", keyCode: 65, modifiers: 8 });
-  await send({ type: "paste", text: "from clipboard" });
-  await send({ type: "resize", width: 620, height: 480, dpr: 1 });
-  await send({ type: "resize", width: 640, height: 480, dpr: 2 });
-  await until(() => transport.commands("Page.startScreencast")[1]);
-  expect(transport.commands("Page.startScreencast")[1]?.params).toMatchObject({ maxWidth: 1280, maxHeight: 960 });
-  expect(transport.commands("Emulation.setDeviceMetricsOverride")[1]?.params).toMatchObject({ width: 640, deviceScaleFactor: 2 });
-  expect(transport.commands("Input.dispatchMouseEvent")[0]?.params).toMatchObject({ type: "mouseWheel", x: 1, deltaX: 0, deltaY: 30 });
-  expect(transport.commands("Input.dispatchKeyEvent")[0]?.params).toMatchObject({ type: "keyDown", key: "A", code: "KeyA", text: "A", modifiers: 8 });
-  expect(transport.commands("Input.insertText")[0]?.params).toEqual({ text: "from clipboard" });
-  await send({ type: "navigate", url: "example.org" });
-  expect(a.messages.at(-1)).toMatchObject({ tab: { url: "https://example.org/" } });
-  await send({ type: "nav_action", action: "back" });
-  transport.emit("Page.frameStartedLoading");
-  expect(a.messages.at(-1)).toMatchObject({ tab: { loading: true } });
-  transport.emit("Page.frameStoppedLoading");
-  expect(a.messages.at(-1)).toMatchObject({ tab: { loading: false } });
-  await send({ type: "takeover", paused: true });
-  expect(b.messages.at(-1)).toMatchObject({ tab: { paused: true } });
-  browser.detachViewer(tabId, a.stream);
-  expect(transport.commands("Page.stopScreencast")).toHaveLength(1);
-  browser.detachViewer(tabId, b.stream);
-  await until(() => transport.commands("Page.stopScreencast").length === 2);
-  transport.frame();
-  expect(a.frames).toHaveLength(1);
-  expect(b.frames).toHaveLength(1);
+  const { tab: { tabId } } = await browser.openTab();
+  transport.send = async <T>(method: string, params?: Record<string, unknown>, sessionId?: string) =>
+    method === "Target.closeTarget" ? { success: false } as T : send<T>(method, params, sessionId);
+  await expect(browser.stopAll()).rejects.toThrow("1 browser tab did not close");
+  await expect(browser.action({ requestId: newId("browserAction"), tabId, action: BrowserAction.parse({ kind: "reload" }) })).rejects.toMatchObject({ code: "no_tab" });
 });
 
-test("daemon RPCs and owner-authenticated WebSocket carry browser state, input, and JPEG frames", async () => {
+test("a step stopped while Chromium starts is not done in Playwright instead", async () => {
+  const transport = new MockCdp();
+  const gate = hold(transport, "Browser.getVersion");
+  let launched = 0;
+  const t = await start({
+    cdpTransport: transport,
+    playwrightLoader: async () => ({ chromium: { launchPersistentContext: async () => { launched++; throw new Error("unexpected"); } } }),
+  });
+  const step = t.rpc("tools.call", { name: "helm_browser_action", arguments: { mode: "managed-pod", action: { kind: "snapshot_aria" } } });
+  await gate.reached;
+  await t.rpc("browser.stop_all", { reason: "Emergency stop" });
+  gate.release();
+  expect(await step).toMatchObject({ status: "error", error: expect.stringContaining("Emergency stop") });
+  expect(launched).toBe(0);
+});
+
+test("a tab's address, title and loading state follow the page", async () => {
+  const { browser, transport } = fixture();
+  const { tab: { tabId } } = await browser.openTab({ url: "example.com" });
+  const now = async () => (await browser.listTabs())[0];
+  transport.emit("Page.frameNavigated", { frame: { id: "main", url: "https://example.com/" } });
+  transport.emit("Page.frameStartedLoading", { frameId: "main" });
+  expect(await now()).toMatchObject({ tabId, loading: true });
+  transport.emit("Page.frameStoppedLoading", { frameId: "an iframe" });
+  expect(await now()).toMatchObject({ loading: true });
+  transport.emit("Page.frameStoppedLoading", { frameId: "main" });
+  expect(await now()).toMatchObject({ loading: false });
+  transport.emit("Target.targetInfoChanged", { targetInfo: { targetId: "1", title: "Renamed", url: "https://example.com/new" } });
+  expect(await now()).toMatchObject({ title: "Renamed", url: "https://example.com/new" });
+  transport.emit("Target.targetDestroyed", { targetId: "1" });
+  expect(await now()).toBeUndefined();
+});
+
+test("daemon RPCs carry browser state to the owner only, and Stop all closes the pod's tabs", async () => {
   const transport = new MockCdp();
   const t = await start({ cdpTransport: transport, config: { host: "0.0.0.0", allowLoopbackNoAuth: false } });
   const auth = { authorization: `Bearer ${OWNER_TOKEN}` };
   const { app } = await t.rpc("browser.apps.upsert", { app: { name: "Admin", url: "https://example.org" } }, auth);
   expect(await t.rpc("browser.apps.list", {}, auth)).toEqual({ apps: [app] });
   expect(await t.rpc("browser.tabs.list", {}, auth)).toMatchObject({ available: true, running: false, tabs: [] });
-  const { tab } = await t.rpc("browser.tabs.open", { appId: app.id }, auth);
-  expect(await t.rpc("browser.tabs.update", { tabId: tab.tabId, pinned: true }, auth)).toMatchObject({ tab: { pinned: true } });
-  expect(await t.rpc("browser.tabs.navigate", { tabId: tab.tabId, action: "reload" }, auth)).toMatchObject({ tab: { tabId: tab.tabId } });
+  const { tab } = await t.daemon.cdpBrowser.openTab({ appId: app.id, pinned: true });
+  expect(await t.rpc("browser.tabs.list", {}, auth)).toMatchObject({ running: true, tabs: [{ tabId: tab.tabId, appId: app.id, url: "https://example.org/", pinned: true }] });
   expect(await t.rpc("browser.status", {}, auth)).toMatchObject({ managed: { available: true, running: true } });
 
-  const path = "/api/browser/stream";
+  const path = "/ws/events";
   const nonLoopback = Object.values(networkInterfaces()).flat().find((address) => address?.family === "IPv4" && !address.internal)?.address;
   const url = nonLoopback ? new URL(t.url) : undefined;
   if (url && nonLoopback) url.hostname = nonLoopback;
   expect((await fetch(`${url?.origin ?? t.url}${path}`)).status).toBe(401);
   expect((await fetch(`${t.url}${path}?token=wrong`)).status).toBe(401);
   expect((await fetch(`${t.url}${path}?token=${OWNER_TOKEN}`, { headers: { origin: "https://untrusted.example" } })).status).toBe(403);
-  const ws = new WebSocket(`${t.url.replace(/^http/, "ws")}${path}?token=${OWNER_TOKEN}`);
-  const messages: unknown[] = [];
-  ws.binaryType = "arraybuffer";
-  ws.onmessage = ({ data }) => messages.push(typeof data === "string" ? JSON.parse(data) : Array.from(new Uint8Array(data)));
-  await new Promise<void>((resolve, reject) => { ws.onopen = () => resolve(); ws.onerror = reject; });
-  try {
-    ws.send(JSON.stringify({ type: "subscribe", tabId: tab.tabId, width: 800, height: 600 }));
-    await until(() => transport.commands("Page.startScreencast").length);
-    transport.frame();
-    ws.send(JSON.stringify({ type: "paste", text: "hello" }));
-    await until(() => messages.length >= 2 && transport.commands("Input.insertText").length);
-    expect(messages[0]).toMatchObject({ type: "meta", tab: { pinned: true } });
-    expect(messages).toContainEqual([255, 216, 255, 217]);
-    await t.rpc("browser.stop_all", {}, auth);
-    await until(() => messages.some((frame) => (frame as { tab?: { paused: boolean } }).tab?.paused));
-  } finally {
-    ws.close();
-  }
-  await until(() => transport.commands("Page.stopScreencast").length);
-  expect(await t.rpc("browser.tabs.close", { tabId: tab.tabId }, auth)).toEqual({ ok: true, tabs: [] });
+  expect(await t.rpc("browser.stop_all", {}, auth)).toEqual({ ok: true });
+  expect(await t.rpc("browser.tabs.list", {}, auth)).toMatchObject({ tabs: [] });
   expect(await t.rpc("browser.apps.delete", { id: app.id }, auth)).toEqual({ ok: true, apps: [] });
 });
 
@@ -371,10 +386,9 @@ test("agent browser tools work for an Orchestrator and runtime supplies structur
   expect(await call("helm_browser_action", { tabId, mode: "auto", action: { kind: "snapshot_aria" } })).toMatchObject({
     status: "ok", output: { via: "managed_playwright", ok: true, tabId },
   });
-  expect(await call("helm_browser_takeover", { tabId, reason: "Sign in" })).toMatchObject({ status: "ok", output: { paused: true } });
-  expect(await call("helm_browser_action", { tabId, action: { kind: "snapshot_aria" } })).toMatchObject({
-    output: { ok: false, humanTakeover: true },
-  });
+  // Nobody sees this browser, so nobody could take over or hand back: refused, and the tab stays usable.
+  expect(await call("helm_browser_takeover", { tabId, reason: "Sign in" })).toMatchObject({ status: "error", error: expect.stringContaining("user-chrome") });
+  expect(await call("helm_browser_action", { tabId, action: { kind: "click", ref: "e1" } })).toMatchObject({ status: "ok", output: { ok: true, tabId } });
   expect(await call("helm_browser_close", { tabId })).toMatchObject({ status: "ok", output: { ok: true, tabs: [] } });
   expect(t.daemon.tools.list().filter(({ name }) => /^helm_browser_.*(?:cookie|storage)/.test(name))).toEqual([]);
   const { runId } = await t.rpc("run.dispatch", { agent: role.slug, message: "Check Slack" });
@@ -382,23 +396,6 @@ test("agent browser tools work for an Orchestrator and runtime supplies structur
   expect(prompt).toContain("Prefer structured tools (registered MCP servers");
   expect(prompt).toContain("Never attempt to read cookies or credentials");
   expect(offered).toContain("helm_browser_action");
-});
-
-test("loopback browser streams can subscribe without a token when configured", async () => {
-  const t = await start({ cdpTransport: new MockCdp(), config: { allowLoopbackNoAuth: true } });
-  const { tab } = await t.rpc("browser.tabs.open");
-  const ws = new WebSocket(`${t.url.replace(/^http/, "ws")}/api/browser/stream`);
-  try {
-    const frames: unknown[] = [];
-    ws.onmessage = ({ data }) => frames.push(JSON.parse(String(data)));
-    await new Promise<void>((resolve, reject) => { ws.onopen = () => resolve(); ws.onerror = reject; });
-    ws.send(JSON.stringify({ type: "subscribe", tabId: tab.tabId, width: 800, height: 600 }));
-    expect(await until(() => frames[0])).toMatchObject({ type: "meta", tab: { tabId: tab.tabId } });
-    await t.rpc("browser.tabs.close", { tabId: tab.tabId });
-    expect(await until(() => frames.find((f) => (f as { type: string }).type === "closed"))).toEqual({ type: "closed", tabId: tab.tabId });
-  } finally {
-    ws.close();
-  }
 });
 
 test("managed routing falls back to Playwright on Chromium startup failure and recognizes its existing tab IDs", async () => {
@@ -433,6 +430,9 @@ test("managed routing falls back to Playwright on Chromium startup failure and r
   expect(first).toMatchObject({ via: "managed_playwright", ok: true, ariaSnapshot: "Playwright" });
   expect(await t.rpc("browser.action", { mode: "auto", tabId: first.tabId, action })).toMatchObject({ tabId: first.tabId, ok: true });
   expect(started).toBe(1);
+  expect((await t.rpcRaw("browser.takeover", { tabId: first.tabId, reason: "Sign in" })).body.error.message).toContain("user-chrome");
+  await t.rpc("browser.stop_all", {});
+  expect((await t.rpcRaw("browser.action", { mode: "auto", tabId: first.tabId, action })).body.ok).toBe(false);
 });
 
 test("press with a ref focuses that element before dispatching the key", async () => {
@@ -668,6 +668,35 @@ test("Playwright hover uses locator.hover; dialog answers the page's pending dia
   rmSync(profileDir, { recursive: true, force: true });
 });
 
+test("closing Playwright while it starts ends the waiting step and closes that browser before the next one starts", async () => {
+  const log: string[] = [];
+  const launches: (() => void)[] = [];
+  const page = { url: () => "about:blank", title: async () => "", isClosed: () => false, evaluate: async () => "- main" };
+  const profileDir = mkdtempSync(join(tmpdir(), "helm-pw-"));
+  const pod = new PlaywrightPod({
+    profileDir, headless: true, enabled: true, logger: { debug() {}, info() {}, warn() {}, error() {} },
+    loader: async () => ({ chromium: { launchPersistentContext: async () => {
+      log.push("launch");
+      await new Promise<void>((resolve) => launches.push(resolve));
+      return { newPage: async () => { log.push("page"); return page; }, close: async () => { log.push("close"); } };
+    } } }),
+  });
+  const step = () => pod.action({ requestId: newId("browserAction"), action: BrowserAction.parse({ kind: "snapshot_aria" }) });
+  const stopped = Promise.allSettled([step()]);
+  await until(() => launches.length === 1);
+  await pod.close("Emergency stop");
+  const next = step();
+  launches[0]!();
+  expect(await stopped).toMatchObject([{ status: "rejected", reason: { code: "stopped", message: "Emergency stop" } }]);
+  await until(() => launches.length === 2);
+  expect(log).toEqual(["launch", "close", "launch"]);
+  launches[1]!();
+  expect(await next).toMatchObject({ ok: true, ariaSnapshot: "- main" });
+  await pod.close();
+  expect(log).toEqual(["launch", "close", "launch", "page", "close"]);
+  rmSync(profileDir, { recursive: true, force: true });
+});
+
 test("Playwright press targets a ref via locator.press, or the page keyboard without one", async () => {
   const pressed: string[] = [];
   const page = {
@@ -691,16 +720,4 @@ test("Playwright press targets a ref via locator.press, or the page keyboard wit
   expect(pressed).toEqual(['[data-helm-ref="e4"]:Enter', "page:Control+a"]);
   await pod.close();
   rmSync(profileDir, { recursive: true, force: true });
-});
-
-test("agent screenshots stay at CSS size after a Retina viewer raised the device scale", async () => {
-  const { browser, transport } = fixture();
-  const { tab: { tabId } } = await browser.openTab();
-  const live = viewer();
-  await browser.attachViewer(tabId, live.stream, { width: 800, height: 600, dpr: 2, quality: 78 });
-  browser.detachViewer(tabId, live.stream);
-  await browser.action({ requestId: "shot", tabId, action: { kind: "screenshot", fullPage: false }, timeoutMs: 1000 });
-  expect(transport.commands("Page.captureScreenshot")[0]?.params).toEqual({
-    format: "jpeg", quality: 80, captureBeyondViewport: false, clip: { x: 0, y: 300, width: 800, height: 600, scale: 0.5 },
-  });
 });

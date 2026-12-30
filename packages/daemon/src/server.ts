@@ -27,7 +27,6 @@ import {
 import {
   type AcpAgentInfo,
   AndroidControlEvent,
-  BrowserStreamClientMessage,
   ClientId,
   ClientUpdateRegistration,
   PeerUpdateRequest,
@@ -65,9 +64,9 @@ import { registerCoreTools } from "./agents/tools";
 import { MemoryWriter } from "./memory/writer";
 import { AndroidCommandQueue } from "./android/command-queue";
 import { authenticateMesh, authenticateOwner, isAllowedOrigin, isLoopbackAddress, isLoopbackHost } from "./auth";
-import { CdpBrowserPod, type BrowserStreamViewer, type CdpTransport } from "./browser/cdp-browser";
+import { CdpBrowserPod, type CdpTransport } from "./browser/cdp-browser";
 import { WebAppsStore } from "./browser/web-apps";
-import { ExtensionHub, type HubSocket } from "./browser/extension-hub";
+import { BrowserError, ExtensionHub, type HubSocket } from "./browser/extension-hub";
 import { PlaywrightPod } from "./browser/playwright-pod";
 import { BrowserRouteRequest, BrowserRouter } from "./browser/router";
 import { HELMD_VERSION, httpUrl, isAutoHost, localConnectHost, resolveConfig, storeMeshToken, type DaemonConfig, type DaemonConfigInput } from "./config";
@@ -188,8 +187,7 @@ export interface DaemonListener {
 type WsData =
   | { kind: "events"; topics?: Set<string>; unsub?: () => void; client?: ClientUpdateRegistration; backlog?: EventBacklog }
   | { kind: "chrome" }
-  | { kind: "desktop" }
-  | { kind: "browser_stream"; tabId?: number; viewer?: BrowserStreamViewer; backpressured?: boolean };
+  | { kind: "desktop" };
 
 /** Events a socket still has to be sent before live ones: a replay goes out only as fast as the client reads it. */
 interface EventBacklog {
@@ -1176,8 +1174,7 @@ export class HelmDaemon {
           daemon.wsMessage(ws, message);
         },
         drain(ws) {
-          if (ws.data.kind === "browser_stream") ws.data.backpressured = false;
-          else if (ws.data.kind === "events") daemon.flushBacklog(ws, ws.data);
+          if (ws.data.kind === "events") daemon.flushBacklog(ws, ws.data);
         },
         close(ws) {
           daemon.wsClose(ws);
@@ -1439,12 +1436,6 @@ export class HelmDaemon {
       if (server.upgrade(req, { data: { kind: "events", client: metadata.success ? metadata.data : undefined } })) return undefined;
       return new Response("Expected WebSocket upgrade", { status: 426 });
     }
-    if (url.pathname === "/api/browser/stream") {
-      if (!isAllowedOrigin(req.headers.get("origin"), this.config)) return new Response("Forbidden origin", { status: 403 });
-      if (!authenticateOwner(req, ip, this.config, { allowQueryToken: true })) return new Response("Unauthorized", { status: 401 });
-      if (server.upgrade(req, { data: { kind: "browser_stream" } })) return undefined;
-      return new Response("Expected WebSocket upgrade", { status: 426 });
-    }
     if (url.pathname === "/ws/chrome-ext") {
       if (!isAllowedOrigin(req.headers.get("origin"), this.config, { chromeExtension: true })) return new Response("Forbidden origin", { status: 403 });
       // Authentication happens in the `hello` frame (pairing token).
@@ -1514,7 +1505,6 @@ export class HelmDaemon {
       this.appLink.open(ws as unknown as LinkSocket);
       return;
     }
-    if (ws.data.kind === "browser_stream") return;
     this.sendFrame(ws, { kind: "hello", podId: this.core.podId, serverVersion: HELMD_VERSION, protocolVersion: PROTOCOL_VERSION, streamId: this.streamId, seq: this.hub.lastSeq });
   }
 
@@ -1526,10 +1516,6 @@ export class HelmDaemon {
     }
     if (data.kind === "desktop") {
       this.appLink.message(ws as unknown as LinkSocket, message);
-      return;
-    }
-    if (data.kind === "browser_stream") {
-      void this.browserStreamMessage(ws, data, message);
       return;
     }
     let frame: HelmClientFrame;
@@ -1579,57 +1565,11 @@ export class HelmDaemon {
     }
   }
 
-  private async browserStreamMessage(
-    ws: ServerWebSocket<WsData>, data: Extract<WsData, { kind: "browser_stream" }>, message: string | Buffer,
-  ): Promise<void> {
-    let subscription: BrowserStreamViewer | undefined;
-    try {
-      const msg = BrowserStreamClientMessage.parse(JSON.parse(String(message)));
-      if (msg.type === "subscribe") {
-        if (data.tabId !== undefined && data.viewer) this.cdpBrowser.detachViewer(data.tabId, data.viewer);
-        const viewer: BrowserStreamViewer = {
-          sendJson: (frame) => {
-            if (data.viewer !== viewer) return;
-            ws.send(JSON.stringify(frame));
-            if (frame.type === "closed") {
-              data.tabId = undefined;
-              data.viewer = undefined;
-            }
-          },
-          sendBinary: (jpeg) => {
-            if (data.viewer === viewer && !data.backpressured && ws.send(jpeg) === -1) data.backpressured = true;
-          },
-        };
-        subscription = viewer;
-        data.tabId = msg.tabId;
-        data.viewer = viewer;
-        await this.cdpBrowser.attachViewer(msg.tabId, viewer, {
-          width: msg.width, height: msg.height, dpr: msg.dpr, quality: msg.quality,
-        });
-      } else {
-        if (data.tabId === undefined || !data.viewer) throw new Error("Subscribe to a browser tab first");
-        await this.cdpBrowser.handleClientMessage(data.tabId, data.viewer, msg);
-      }
-    } catch (error) {
-      if (subscription) {
-        if (data.viewer !== subscription) return;
-        if (data.tabId !== undefined) this.cdpBrowser.detachViewer(data.tabId, subscription);
-        data.tabId = undefined;
-        data.viewer = undefined;
-      }
-      ws.send(JSON.stringify({ type: "error", message: errorMessage(error) }));
-    }
-  }
-
   private wsClose(ws: ServerWebSocket<WsData>): void {
     const data = ws.data;
     if (data.kind === "chrome") this.extHub.close(ws as unknown as HubSocket);
     else if (data.kind === "desktop") this.appLink.close(ws as unknown as LinkSocket);
-    else if (data.kind === "browser_stream") {
-      if (data.tabId !== undefined && data.viewer) this.cdpBrowser.detachViewer(data.tabId, data.viewer);
-      data.viewer = undefined;
-      data.tabId = undefined;
-    } else {
+    else {
       data.unsub?.();
       this.appLink.plugin(ws, false);
       data.backlog = undefined;
@@ -2244,7 +2184,7 @@ export class HelmDaemon {
         const result = await this.browser.route({ ...parsed.data, noForward: true });
         return signedJson(c, result);
       } catch (e) {
-        return c.json({ error: errorMessage(e) }, 503);
+        return c.json({ error: errorMessage(e), ...(e instanceof BrowserError && { code: e.code }) }, 503);
       }
     });
 

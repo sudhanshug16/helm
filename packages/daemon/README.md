@@ -92,7 +92,7 @@ Daemon RPC methods:
 
 - ACP: `acp.discover`
 - Agents and tools: `run.dispatch`, `runs.get`, `runs.stats`, `tasks.move`, `tools.list`, `tools.call`
-- Browser: `browser.status`, `browser.tabs`, `browser.action`, `browser.takeover`, `browser.revoke`, `browser.stop_all`, `browser.pairing`
+- Browser: `browser.status`, `browser.tabs.list`, `browser.tabs`, `browser.action`, `browser.takeover`, `browser.revoke`, `browser.stop_all`, `browser.pairing`
 - MCP and CLIs: `mcp.servers.list`, `mcp.servers.register`, `mcp.servers.remove`, `mcp.tools.list`, `mcp.tools.call`, `cli.list`, `cli.register`, `cli.run`
 - Import: `importer.helm_v1`
 - Android: `android.commands.enqueue`, `android.commands.list`
@@ -115,7 +115,7 @@ Daemon RPC methods:
   - **Pairing, live.** `mesh.join_info` returns a one-line join code (`helm-mesh:<base64url({url, meshToken, podName})>`). `mesh.add_peer({ joinCode })` (or `{ url, meshToken }`) on another pod adopts that mesh token, heartbeats, and syncs both ways immediately; on any failure the token and peer list roll back. The pod being joined learns the joiner from its signed heartbeat, so one add links both pods. Desktop: Settings → Pods & Mesh → Copy join code / Add pod. CLI: `helm join <helm-mesh:...|url> [--token T]` (alias: `helmd join ...`; uses the running local daemon, else writes the files below for the next start).
   - **Persistence.** Added and heartbeat-learned peers live in `<data>/mesh-peers.json` (0600) and merge with `HELM_PEERS` at startup; an adopted mesh token is written to `<data>/credentials.json` (0600). `mesh.remove_peer` forgets a peer, and heartbeats from it do not re-add it until you add it again.
   - **Advertised URL.** Without `HELM_ADVERTISE_URL`, a pod advertises `http://<tailscale-ip>:<port>` whenever it listens there: by default when Tailscale is up, or with `HELM_HOST=0.0.0.0`. A loopback-only pod (no Tailscale, or `HELM_HOST=127.0.0.1`) still pairs outward, but its join code is flagged unreachable with a hint.
-- **Browser** (`src/browser`) supports three modes: `user-chrome` uses the extension hub, `managed-pod` uses Playwright (only when it is installed), and `auto` tries both. When neither is available locally, the request fails over to a peer advertising the needed capability. During a human takeover the router returns `humanTakeover: true` and does not fail over.
+- **Browser** (`src/browser`) supports three modes: `user-chrome` uses the extension hub, `managed-pod` uses Playwright (only when it is installed), and `auto` tries both. When neither is available locally, the request fails over to a peer advertising the needed capability. During a human takeover the router returns `humanTakeover: true` and does not fail over. A step that somebody stopped does not fail over either, also when it ran on a peer. Agents can ask for one only in the browser the person uses (Ardia, or Chrome with the extension). `browser.stop_all` ends running steps, takes back every shared tab and closes the managed browser's tabs.
 
 ## Client contract notes
 

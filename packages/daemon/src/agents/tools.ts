@@ -6,7 +6,6 @@ import {
   AgentId,
   BrowserAction,
   CiStatus,
-  DaemonSystemMethods,
   DeployStatus,
   MATTER_SEARCH_EVENT_CHARS,
   MATTER_SEARCH_HEAD_EVENTS,
@@ -986,16 +985,19 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
       "owner's focus unless activate: true), auto (user-chrome when newTab is set and that browser is connected, else managed-pod). " +
       'To work in a logged-in Web App without disturbing the owner\'s own tab, open a background sub-tab: { mode: "user-chrome", appId: "slack", newTab: true }, ' +
       "act on the returned tab.tabId with helm_browser_action (mode: user-chrome), then close it with helm_browser_close.",
-    input: DaemonSystemMethods["browser.tabs.open"].input.unwrap().extend({
+    input: z.object({
+      url: z.string().trim().min(1).optional(),
+      appId: z.string().trim().min(1).optional(),
+      pinned: z.boolean().optional(),
       activate: z.boolean().optional().describe("Bring the tab to the front. Default: true for managed-pod, false for user-chrome."),
       mode: BrowserMode.default("auto"),
-      newTab: z.boolean().optional().describe("With appId: open a fresh sub-tab of the Web App instead of reusing its tab."),
+      newTab: z.boolean().optional().describe("In user-chrome every tab is a new one; with mode auto this picks user-chrome when that browser is connected."),
     }).default({ mode: "auto" }),
     run: async (i) => {
-      const userChrome = i.mode === "user-chrome" || (i.mode === "auto" && i.newTab === true && s.extHub.desktopConnected);
+      const userChrome = i.mode === "user-chrome" || (i.mode === "auto" && i.newTab === true && s.extHub.ardiaConnected);
       if (userChrome) {
         const tab = await s.extHub.openTab({
-          ...(i.url && { url: i.url }), ...(i.appId && { appId: i.appId }), ...(i.newTab && { newTab: true }), activate: i.activate ?? false,
+          ...(i.url && { url: i.url }), ...(i.appId && { appId: i.appId }), activate: i.activate ?? false,
         });
         return { tab, via: "chrome_extension", mode: "user-chrome" };
       }
@@ -1012,11 +1014,11 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
     description:
       "Close a browser tab by tabId. mode: managed-pod (pod Chromium tab), user-chrome (a tab an agent opened in Ardia; the owner's own tabs " +
       "are refused), auto (user-chrome when tabId is a delegated tab there, else managed-pod).",
-    input: DaemonSystemMethods["browser.tabs.close"].input.extend({ mode: BrowserMode.default("auto") }),
+    input: z.object({ tabId: z.number().int().nonnegative(), mode: BrowserMode.default("auto") }),
     run: async (i) => {
       let userChrome = i.mode === "user-chrome";
       if (i.mode === "auto" && s.extHub.tabs().some(({ tabId }) => tabId === i.tabId)) {
-        // Pod and Helm Desktop tab ids are separate spaces: never guess between two live tabs.
+        // The pod's tabs and the owner's are numbered separately: never guess between two live tabs.
         if ((await s.cdpBrowser.listTabs()).some(({ tabId }) => tabId === i.tabId)) {
           throw new Error(`tab ${i.tabId} exists both in the pod browser and in the owner's browser; pass mode "managed-pod" or "user-chrome"`);
         }
@@ -1054,7 +1056,9 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
   t({
     name: "helm_browser_takeover",
     title: "Request human takeover",
-    description: "Ask the human to take over a pod browser or delegated Chrome tab. Automation pauses until they resume.",
+    description:
+      "Ask the human to take over a tab in their own browser (one opened with mode user-chrome, or one they shared), for example to sign in. Automation in it pauses until they resume. " +
+      "Not for the pod's own browser: nobody sees it, so open the page with mode user-chrome first.",
     input: z.object({ tabId: z.number().int(), reason: z.string().min(1) }),
     run: async (i) => {
       s.browser.requestTakeover(i.tabId, i.reason);

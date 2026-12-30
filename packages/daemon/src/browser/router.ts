@@ -44,6 +44,9 @@ export interface BrowserPeerDirectory {
   postToPeer(baseUrl: string, path: string, body: unknown, timeoutMs: number): Promise<Response>;
 }
 
+/** Someone pressed Stop: another browser must not do the step instead. */
+const isStopped = (error: unknown): boolean => error instanceof BrowserError && error.code === "stopped";
+
 /**
  * Declarative browser requests routed across the mesh: local preferred
  * capability first (user's delegated Chrome tab or managed Playwright), then
@@ -70,9 +73,13 @@ export class BrowserRouter {
     return caps;
   }
 
+  /** Only for the browser the person uses: nobody sees the pod's own. */
   requestTakeover(tabId: number, reason: string): void {
-    if (this.opts.cdpBrowser?.hasTab(tabId)) this.opts.cdpBrowser.requestTakeover(tabId, reason);
-    else this.opts.hub.requestTakeover(tabId, reason);
+    const { hub, cdpBrowser, playwright } = this.opts;
+    if (!hub.tabs().some((tab) => tab.tabId === tabId) && (cdpBrowser?.hasTab(tabId) || playwright.hasTab(tabId))) {
+      throw new BrowserError(`Tab ${tabId} is in the pod's own browser, which the person can't see. Open the page with mode "user-chrome" and ask for help there.`, "unavailable");
+    }
+    hub.requestTakeover(tabId, reason);
   }
 
   private wanted(mode: BrowserMode): BrowserCapability[] {
@@ -112,6 +119,7 @@ export class BrowserRouter {
             humanTakeover: true,
           };
         }
+        if (isStopped(e)) throw e;
         attempts.push({ podId: selfId, via: cap, error: (e as Error).message });
       }
     }
@@ -124,6 +132,7 @@ export class BrowserRouter {
         try {
           return await this.forward(peer, req, attempts);
         } catch (e) {
+          if (isStopped(e)) throw e;
           attempts.push({ podId: peer.podId, error: (e as Error).message });
         }
       }
@@ -154,7 +163,7 @@ export class BrowserRouter {
         const result = await cdpBrowser.action(input);
         return { ...result, podId: this.opts.podId, via: "managed_playwright" };
       } catch (error) {
-        if (req.tabId !== undefined || cdpBrowser.running || (error instanceof BrowserError && error.code === "human_takeover")) throw error;
+        if (req.tabId !== undefined || cdpBrowser.running || isStopped(error)) throw error;
         cdpFailure = error;
       }
     }
@@ -170,8 +179,8 @@ export class BrowserRouter {
     const dir = this.opts.peers();
     if (!dir) throw new BrowserError("mesh is not running", "unavailable");
     const res = await dir.postToPeer(peer.baseUrl, "/api/mesh/browser/action", { ...req, noForward: true, affinityPodId: undefined }, req.timeoutMs + 10_000);
-    const body = (await res.json().catch(() => ({}))) as Partial<BrowserRouteResult> & { error?: string };
-    if (!res.ok) throw new BrowserError(body.error ?? `peer HTTP ${res.status}`, "unavailable");
+    const body = (await res.json().catch(() => ({}))) as Partial<BrowserRouteResult> & { error?: string; code?: string };
+    if (!res.ok) throw new BrowserError(body.error ?? `peer HTTP ${res.status}`, body.code === "stopped" ? "stopped" : "unavailable");
     this.opts.logger.info("browser action served by peer", { peer: peer.podId, via: body.via });
     return { ...(body as BrowserRouteResult), attempts: [...attempts, ...(body.attempts ?? [])] };
   }

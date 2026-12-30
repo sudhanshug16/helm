@@ -62,6 +62,11 @@ export class PlaywrightPod {
   private mod?: PwModule | null;
   private context?: PwContext;
   private launching?: Promise<PwContext>;
+  /** A launch that `close` came too early for: it closes its own browser, and the next launch waits for that. */
+  private abandoned?: Promise<unknown>;
+  /** How often `close` was called: what began before the last call must not go on. */
+  private closes = 0;
+  private closeReason = "";
   private readonly pages = new Map<number, PwPage>();
   /** Open JavaScript dialog per tab, answered by `{ kind: "dialog" }`. */
   private readonly dialogs = new Map<number, PwDialog>();
@@ -124,25 +129,36 @@ export class PlaywrightPod {
     return !!this.context;
   }
 
-  private async ensureContext(): Promise<PwContext> {
+  private checkClosed(closes: number): void {
+    if (this.closes !== closes) throw new BrowserError(this.closeReason, "stopped");
+  }
+
+  private async ensureContext(closes: number): Promise<PwContext> {
     if (this.context) return this.context;
     if (this.launching) return this.launching;
     if (!(await this.detect())) throw new BrowserError("Playwright is not installed on this pod", "unavailable");
-    this.launching = (async () => {
+    this.checkClosed(closes);
+    const { abandoned } = this;
+    const launching = (async () => {
+      await abandoned;
+      this.checkClosed(closes);
       mkdirSync(this.opts.profileDir, { recursive: true, mode: 0o700 });
       const ctx = await this.mod!.chromium.launchPersistentContext(this.opts.profileDir, {
         headless: this.opts.headless,
         viewport: { width: 1280, height: 800 },
         args: this.opts.headless ? [] : ["--start-minimized", "--no-first-run", "--no-default-browser-check", "--disable-features=CalculateNativeWinOcclusion"],
       });
+      if (this.closes !== closes) await ctx.close().catch(() => undefined);
+      this.checkClosed(closes);
       this.context = ctx;
       this.opts.logger.info("managed browser launched", { headless: this.opts.headless });
       this.touchIdleTimer();
       return ctx;
     })().finally(() => {
-      this.launching = undefined;
+      if (this.launching === launching) this.launching = undefined;
     });
-    return this.launching;
+    this.launching = launching;
+    return launching;
   }
 
   hasTab(tabId: number): boolean {
@@ -150,16 +166,21 @@ export class PlaywrightPod {
   }
 
   async openTab(url?: string): Promise<number> {
+    const { closes } = this;
     this.inFlight += 1;
     try {
-      const ctx = await this.ensureContext();
+      const ctx = await this.ensureContext(closes);
       const page = await ctx.newPage();
+      this.checkClosed(closes);
       const tabId = this.nextTabId++;
       this.pages.set(tabId, page);
       // A page with a `dialog` listener keeps its dialogs open until the agent answers them.
       page.on?.("dialog", (dialog) => this.dialogs.set(tabId, dialog));
       if (url) await page.goto(url, { waitUntil: "domcontentloaded", timeout: 30_000 });
       return tabId;
+    } catch (error) {
+      this.checkClosed(closes); // Whatever failed because of a close is reported as stopped.
+      throw error;
     } finally {
       this.inFlight -= 1;
       this.touchIdleTimer();
@@ -252,7 +273,12 @@ export class PlaywrightPod {
     }
   }
 
-  async close(): Promise<void> {
+  /** Closes the browser, also one that is still starting. */
+  async close(reason = "Browser actions stopped"): Promise<void> {
+    this.closes++;
+    this.closeReason = reason;
+    if (this.launching) this.abandoned = this.launching.catch(() => undefined);
+    this.launching = undefined;
     if (this.idleTimer) {
       clearTimeout(this.idleTimer);
       this.idleTimer = undefined;

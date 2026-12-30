@@ -29,7 +29,7 @@ const reply = (threadId: ThreadId, content: string) => ({
 }) as unknown as ThreadMessage;
 const tab: PodBrowserTab = {
   tabId: 7, url: "https://example.com/docs", title: "Example Docs", pinned: false, active: true, loading: false,
-  canGoBack: false, canGoForward: false, paused: false, agentActive: false,
+  canGoBack: false, canGoForward: false, agentActive: false,
 };
 
 function seed() {
