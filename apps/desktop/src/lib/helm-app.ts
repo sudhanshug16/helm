@@ -7,7 +7,7 @@ import { APP_KEY_HEADER, type DesktopCall, type DictationHotkey, type Microphone
 import { create } from "zustand";
 import { isBrowserTab } from "./browser-tab-flag";
 import type {
-  DesktopDiagnosticsBundle, DesktopPermissionsApi, DesktopPointAskRegistration, DesktopShortcutRegistration, DesktopTelemetryStatus, HelmDesktopBridge,
+  DesktopDiagnosticsBundle, DesktopPermissionsApi, DesktopPointAskRegistration, DesktopShortcutRegistration, DesktopTelemetryStatus,
 } from "./desktop-bridge";
 import type { OsPermissionsSnapshot } from "./permissions";
 import type { PointAskConfig } from "./point-context";
@@ -112,11 +112,6 @@ export const appTelemetry = {
   get: () => callApp<DesktopTelemetryStatus>("telemetry.get"),
   set: (enabled: boolean) => callApp<DesktopTelemetryStatus>("telemetry.set", { enabled }),
 };
-/** The app's part of the diagnostics bundle, in the shape the bundle builder takes. */
-export const appDiagnostics = {
-  diagnostics: {
-    bundle: () => callApp<DesktopDiagnosticsBundle>("diagnostics.get"),
-    openLogs: async () => ({ ok: await callApp<boolean>("logs.open") }),
-  },
-} as unknown as HelmDesktopBridge;
+/** The app's part of the diagnostics bundle. */
+export const appDiagnostics = () => callApp<DesktopDiagnosticsBundle>("diagnostics.get");
 export const openAppCloudFolder = () => callApp<{ ok: true }>("cloudFolder.open");

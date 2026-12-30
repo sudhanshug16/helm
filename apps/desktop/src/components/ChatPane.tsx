@@ -19,36 +19,32 @@ import { selectThreadSecretRequests } from "./SecretRequestCard";
 import { ThreadMessages } from "./ThreadMessages";
 import { Composer, cx, useDismiss, type ComposerSeed } from "./ui";
 
-/**
- * Which tab a message references: `undefined` follows the pane's auto-attached tab (if any), `null` is
- * detached, a number pins a picked tab.
- */
-export type TabContextChoice = number | null | undefined;
+/** The tab a message references, if any. */
+export type TabContextChoice = number | undefined;
 
 /**
  * Where a chat's unsent text is kept. By thread whenever there is one, so every surface showing that thread
- * (Board task sheet, Chat, ⌘J) shares the draft; before that, by the surface's own `composerKey`.
+ * (Board task sheet, Chat) shares the draft; before that, by the surface's own `composerKey`.
  */
 export function composerDraftKey(threadId?: ThreadId, composerKey?: string): string | undefined {
   return threadId ? `composer:thread:${threadId}` : composerKey ? `composer:${composerKey}` : undefined;
 }
 
 /** Resolve the attached tab (and its Web App) from a chip choice. */
-export function resolveTabContext(choice: TabContextChoice, fallbackTabId: number | undefined, tabs: readonly PodBrowserTab[], apps: readonly WebApp[]) {
-  const id = choice === null ? undefined : choice ?? fallbackTabId;
-  const tab = id === undefined ? undefined : tabs.find((item) => item.tabId === id);
+export function resolveTabContext(choice: TabContextChoice, tabs: readonly PodBrowserTab[], apps: readonly WebApp[]) {
+  const tab = choice === undefined ? undefined : tabs.find((item) => item.tabId === choice);
   const app = tab?.appId ? apps.find((item) => item.id === tab.appId) : undefined;
   return { tab, app };
 }
 
-/** Composer chip: shows the attached tab, `×` detaches, clicking picks any open Web App / Browser tab. */
-export function TabContextChip({ choice, onChange, fallbackTabId }: {
-  choice: TabContextChoice; onChange: (choice: TabContextChoice) => void; fallbackTabId?: number;
+/** Composer chip: shows the attached tab, `×` detaches, clicking picks an open tab. */
+export function TabContextChip({ choice, onChange }: {
+  choice: TabContextChoice; onChange: (choice: TabContextChoice) => void;
 }) {
   const { browserTabs, webApps } = useHelmStore(useShallow((state) => ({ browserTabs: state.browserTabs, webApps: state.webApps })));
   const [open, setOpen] = useState(false);
   const root = useRef<HTMLSpanElement>(null);
-  const { tab, app } = resolveTabContext(choice, fallbackTabId, browserTabs, webApps);
+  const { tab, app } = resolveTabContext(choice, browserTabs, webApps);
   useDismiss(root, open, setOpen);
   if (!browserTabs.length) return null;
   const appFor = (item: PodBrowserTab) => item.appId ? webApps.find((candidate) => candidate.id === item.appId) : undefined;
@@ -59,7 +55,7 @@ export function TabContextChip({ choice, onChange, fallbackTabId }: {
         <Link2 size={11} className="shrink-0" />
         <span className="max-w-[200px] truncate">{tab ? tabContextLabel(tab, app) : "Attach tab"}</span>
       </button>
-      {tab && <button type="button" aria-label="Detach tab" title="Detach tab" onClick={() => onChange(null)} className="grid h-full place-items-center pr-1 pl-0.5 hover:text-fg">
+      {tab && <button type="button" aria-label="Detach tab" title="Detach tab" onClick={() => onChange(undefined)} className="grid h-full place-items-center pr-1 pl-0.5 hover:text-fg">
         <X size={11} /></button>}
     </span>
     {open && <span role="menu" aria-label="Open tabs"
@@ -74,7 +70,7 @@ export function TabContextChip({ choice, onChange, fallbackTabId }: {
           <span className="max-w-[90px] shrink-0 truncate text-2xs text-fg-3">{urlHost(item.url)}</span>
         </button>;
       })}
-      {tab && <button type="button" onClick={() => { onChange(null); setOpen(false); }}
+      {tab && <button type="button" onClick={() => { onChange(undefined); setOpen(false); }}
         className="mt-1 flex h-8 items-center gap-2 rounded-md border-t border-line px-2 pt-1 text-left text-xs text-fg-3 hover:text-fg-2">
         <X size={12} /> Don’t reference a tab</button>}
     </span>}
@@ -100,8 +96,8 @@ const uploadFile: UploadFile = (file, signal) => useHelmStore.getState().uploadA
  */
 export function ChatPane({
   threadId, taskId, role, running = false, archived = false, placeholder = "Message Helm…", autoFocus = false, seed, emptyState,
-  onFork, focusMessageId, docked = false, autoAttachTabId, transcriptKey, body, send, composerKey, composerDataAttrs,
-  hideRoutineTools, showMinimap, readOnlyBar, centeredWelcome = false, belowWelcome,
+  onFork, focusMessageId, docked = false, transcriptKey, body, send, composerKey, composerDataAttrs,
+  hideRoutineTools, readOnlyBar, centeredWelcome = false, belowWelcome,
 }: {
   threadId?: ThreadId;
   taskId?: TaskId;
@@ -113,14 +109,12 @@ export function ChatPane({
   placeholder?: string;
   autoFocus?: boolean;
   seed?: ComposerSeed;
-  /** Shown when there's no thread yet, or the thread has no messages. A function gets whether a tab is attached. */
-  emptyState?: ReactNode | ((context: { attached: boolean }) => ReactNode);
+  /** Shown when there's no thread yet, or the thread has no messages. */
+  emptyState?: ReactNode;
   onFork?: (message: ThreadMessage) => Promise<unknown>;
   focusMessageId?: ThreadMessage["id"];
   /** A pinned header sits right above the transcript: extra top room + a soft top fade. */
   docked?: boolean;
-  /** Follow this tab by default (⌘J: the tab on screen); without it the pane starts detached ("Attach tab"). */
-  autoAttachTabId?: number;
   /** Changing it remounts the transcript (pinned to the bottom, following the reply). */
   transcriptKey?: string;
   /** Replaces the transcript region (e.g. the task sheet's Activity pane) while keeping the composer. */
@@ -132,8 +126,6 @@ export function ChatPane({
   composerDataAttrs?: Record<string, string | undefined>;
   /** Hide routine completed tool-call groups in the transcript while keeping active, failed, and waiting items visible. */
   hideRoutineTools?: boolean;
-  /** Whether to show the right-edge timeline minimap on long threads. */
-  showMinimap?: boolean;
   /** Replaces the interactive composer (e.g. for archived threads) while keeping live run status visible when present. */
   readOnlyBar?: ReactNode;
   /** Center `emptyState` and the real Composer (with a subtle breathing halo) together in the canvas when `!threadId`. */
@@ -152,10 +144,8 @@ export function ChatPane({
     ),
   ));
   const [choice, setChoice] = useState<TabContextChoice>(undefined);
-  // An attached tab belongs to one conversation and one on-screen tab: a new one starts over.
-  useEffect(() => { setChoice(undefined); }, [autoAttachTabId, composerKey]);
-  const attached = useHelmStore((state) => !!resolveTabContext(choice, autoAttachTabId, state.browserTabs, state.webApps).tab);
-  const empty = typeof emptyState === "function" ? emptyState({ attached }) : emptyState;
+  // An attached tab belongs to one conversation: a new one starts over.
+  useEffect(() => { setChoice(undefined); }, [composerKey]);
 
   const draftKey = composerDraftKey(threadId, composerKey);
   const [activeCitationEdit, setActiveCitationEdit] = useState<ActiveCitationEdit | null>(null);
@@ -165,7 +155,7 @@ export function ChatPane({
 
   const deliver = async (text: string, opts?: { delivery?: MessageDelivery; attachments?: Attachment[] }) => {
     const { browserTabs, webApps } = useHelmStore.getState();
-    const { tab, app } = resolveTabContext(choice, autoAttachTabId, browserTabs, webApps);
+    const { tab, app } = resolveTabContext(choice, browserTabs, webApps);
     const content = formatMessageWithTabContext(text, tab, app);
     // Only Follow-up counts as an option. Steer is what a plain send becomes once its own run is going.
     const messageId = sendIdFor(draftKey, "message", [content, opts?.attachments ?? [], opts?.delivery === "followup"]);
@@ -240,7 +230,7 @@ export function ChatPane({
     </>
     : <Composer key={composerKey} draftKey={draftKey} autoFocus={autoFocus} seed={seed} running={running} disabled={archived}
       placeholder={placeholder}
-      hint={hasTabs ? <TabContextChip choice={choice} onChange={setChoice} fallbackTabId={autoAttachTabId} /> : undefined}
+      hint={hasTabs ? <TabContextChip choice={choice} onChange={setChoice} /> : undefined}
       actions={role && <ModelSwitcher role={role} compact disabled={archived} />}
       bannerStack={bannerStack}
       onJumpToCitation={jumpToCitation}
@@ -254,7 +244,7 @@ export function ChatPane({
     {isCenteredWelcome ? (
       <div data-centered-welcome data-browser-welcome={!!belowWelcome || undefined} className="flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto px-3 pt-4 pb-10 sm:px-4">
         <div className="flex w-full max-w-[740px] flex-col items-center">
-          {empty}
+          {emptyState}
           <div {...composerDataAttrs} data-chat-pane-footer className="-mt-4 w-full shrink-0">
             {composerSlot}
           </div>
@@ -263,13 +253,13 @@ export function ChatPane({
       </div>
     ) : <>
       {body ?? (threadId
-        ? <ThreadMessages key={transcriptKey ?? threadId} threadId={threadId} onFork={onFork} focusMessageId={focusMessageId} emptyState={empty} docked={docked}
-          hideRoutineTools={hideRoutineTools} showMinimap={showMinimap} onJumpToCitation={jumpToCitation}
+        ? <ThreadMessages key={transcriptKey ?? threadId} threadId={threadId} onFork={onFork} focusMessageId={focusMessageId} emptyState={emptyState} docked={docked}
+          hideRoutineTools={hideRoutineTools} onJumpToCitation={jumpToCitation}
           onQuote={readOnly || !draftKey ? undefined : (quote, sourceAnchor) => {
             const created = addQuoteDraft(draftKey, quote);
             if (created) setActiveCitationEdit({ quoteId: created.id, isNew: true, sourceAnchor });
           }} />
-        : <div className="grid min-h-0 flex-1 place-items-center overflow-y-auto">{empty}</div>)}
+        : <div className="grid min-h-0 flex-1 place-items-center overflow-y-auto">{emptyState}</div>)}
       <div {...composerDataAttrs} data-chat-pane-footer className="shrink-0 px-3 pb-3 sm:px-4">
         <div className="mx-auto flex w-full max-w-[740px] flex-col">
           {composerSlot}

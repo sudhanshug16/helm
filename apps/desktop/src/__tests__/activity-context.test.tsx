@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import type { PodBrowserTab, ThreadMessage, UserActivityInput, UserViewContext } from "@helm/protocol";
-import { ActivityTracker, deriveActivityView, type ActivitySnapshot } from "../lib/activity-tracker";
+import type { ThreadMessage, UserActivityInput, UserViewContext } from "@helm/protocol";
+import { ActivityTracker, deriveActivityView, type ActivitySnapshot, type ActivityView } from "../lib/activity-tracker";
 import { parseTalkToAgentContext } from "../lib/talk-context";
 import { MessageRow } from "../components/ThreadMessages";
 
@@ -9,21 +9,14 @@ import { MessageRow } from "../components/ThreadMessages";
 
 const T0 = Date.parse("2026-12-12T10:00:00.000Z");
 
-const tab = (tabId: number, url: string, title: string, appId?: string) =>
-  ({ tabId, url, title, ...(appId && { appId }), pinned: false, active: false }) as unknown as PodBrowserTab;
+/** A web page as a view: Helm's own pages come from `deriveActivityView`. */
+const slackPage: ActivityView = { kind: "web_app", section: "app", title: "#ops | Slack", appId: "app_slack", appName: "Slack", tabId: 3, url: "https://app.slack.com/client/T1/C1" };
+const adminPage: ActivityView = { kind: "web_app", section: "app", title: "Order #4821", appId: "app_admin", appName: "Admin", tabId: 7, url: "https://manage.example.com/admin/orders/4821?tab=refunds" };
+const pullRequest: ActivityView = { kind: "browser_tab", section: "browser", title: "PR #12", tabId: 9, url: "https://github.com/acme/helm/pull/12" };
 
 function snapshot(patch: Partial<ActivitySnapshot> = {}): ActivitySnapshot {
   return {
     section: "board",
-    browserTabs: [
-      tab(3, "https://app.slack.com/client/T1/C1", "#ops | Slack", "app_slack"),
-      tab(7, "https://manage.example.com/admin/orders/4821?token=s3cr3t&tab=refunds", "Order #4821", "app_admin"),
-      tab(8, "https://manage.example.com/admin/customers", "Customers", "app_admin"),
-      tab(9, "https://github.com/acme/helm/pull/12", "PR #12", undefined),
-      tab(10, "about:blank", "", undefined),
-    ],
-    webApps: [{ id: "app_slack", name: "Slack" }, { id: "app_admin", name: "Admin" }],
-    activeAppTabs: { app_admin: 7 },
     tasks: [{ id: "task_01" as never, key: "T-12" as never, title: "Fix refund webhook", projectId: "prj_core" as never }],
     projects: [{ id: "prj_core" as never, name: "Core" }],
     threads: [
@@ -70,24 +63,18 @@ function harness(opts: { enabled?: () => boolean; online?: () => boolean; fail?:
     now = target;
     await new Promise((r) => setTimeout(r, 0));
   };
-  const go = async (patch: Partial<ActivitySnapshot>, settleMs = 1000) => {
-    tracker.observe(deriveActivityView(snapshot(patch)));
+  const see = async (view: ActivityView, settleMs = 1000) => {
+    tracker.observe(view);
     await advance(settleMs);
   };
-  return { tracker, sent, advance, go, now: () => now };
+  const go = (patch: Partial<ActivitySnapshot>, settleMs?: number) => see(deriveActivityView(snapshot(patch))!, settleMs);
+  return { tracker, sent, advance, see, go, now: () => now };
 }
 
 /* ------------------------------ derive views ------------------------------- */
 
 describe("deriveActivityView", () => {
   test("maps every Helm section to a kind with readable titles and handles", () => {
-    expect(deriveActivityView(snapshot({ section: "app", activeAppId: "app_admin" }))).toEqual({
-      kind: "web_app", section: "app", title: "Order #4821", appId: "app_admin", appName: "Admin", tabId: 7,
-      url: "https://manage.example.com/admin/orders/4821?tab=refunds",
-    });
-    expect(deriveActivityView(snapshot({ section: "browser", activeBrowserTabId: 9 })))
-      .toEqual({ kind: "browser_tab", section: "browser", title: "PR #12", tabId: 9, url: "https://github.com/acme/helm/pull/12" });
-    expect(deriveActivityView(snapshot({ section: "browser", activeBrowserTabId: 10 }))).toBeUndefined();
     expect(deriveActivityView(snapshot({ section: "board" })))
       .toEqual({ kind: "board", section: "board", title: "Work" });
     expect(deriveActivityView(snapshot({ section: "board", taskId: "task_01" as never }))).toEqual({
@@ -119,9 +106,9 @@ describe("deriveActivityView", () => {
 describe("ActivityTracker", () => {
   test("records visits across Web Apps, Browser, Board/Task, threads, Automations, Clips and Settings with dwell times", async () => {
     const h = harness();
-    await h.go({ section: "app", activeAppId: "app_slack" }, 5_000);
-    await h.go({ section: "app", activeAppId: "app_admin" }, 10_000);
-    await h.go({ section: "browser", activeBrowserTabId: 9 }, 2_000);
+    await h.see(slackPage, 5_000);
+    await h.see(adminPage, 10_000);
+    await h.see(pullRequest, 2_000);
     await h.go({ section: "board", taskId: "task_01" as never }, 3_000);
     await h.go({ section: "agents", threadId: "thr_01" as never }, 4_000);
     await h.go({ section: "apps", viewDetail: { section: "apps", entityId: "refund-lookup", title: "Refund lookup" } }, 1_000);
@@ -143,20 +130,19 @@ describe("ActivityTracker", () => {
 
   test("debounces SPA redirects / flicker and refreshes titles of the open visit in place", async () => {
     const h = harness();
-    const app = (url: string, title: string) =>
-      snapshot({ section: "app", activeAppId: "app_admin", browserTabs: [tab(7, url, title, "app_admin")] });
-    h.tracker.observe(deriveActivityView(app("https://manage.example.com/login?next=/orders", "Redirecting…")));
+    const app = (url: string, title: string): ActivityView => ({ ...adminPage, url, title });
+    h.tracker.observe(app("https://manage.example.com/login?next=/orders", "Redirecting…"));
     await h.advance(200);
-    h.tracker.observe(deriveActivityView(app("https://manage.example.com/sso/callback?code=abc", "")));
+    h.tracker.observe(app("https://manage.example.com/sso/callback?code=abc", ""));
     await h.advance(300);
-    h.tracker.observe(deriveActivityView(app("https://manage.example.com/admin/orders/4821", "Loading…")));
+    h.tracker.observe(app("https://manage.example.com/admin/orders/4821", "Loading…"));
     await h.advance(1_000);
     let recent = h.tracker.getRecentActivity();
     expect(recent).toHaveLength(1);
     expect(recent[0]).toMatchObject({ url: "https://manage.example.com/admin/orders/4821", title: "Loading…" });
 
     // Same URL, real title arrives: same visit, title updated.
-    h.tracker.observe(deriveActivityView(app("https://manage.example.com/admin/orders/4821", "Order #4821")));
+    h.tracker.observe(app("https://manage.example.com/admin/orders/4821", "Order #4821"));
     await h.advance(2_000);
     recent = h.tracker.getRecentActivity();
     expect(recent).toHaveLength(1);
@@ -166,11 +152,11 @@ describe("ActivityTracker", () => {
     // A quick A → B → A within the debounce never records B.
     h.tracker.observe(deriveActivityView(snapshot({ section: "board" })));
     await h.advance(300);
-    h.tracker.observe(deriveActivityView(app("https://manage.example.com/admin/orders/4821", "Order #4821")));
+    h.tracker.observe(app("https://manage.example.com/admin/orders/4821", "Order #4821"));
     await h.advance(2_000);
     expect(h.tracker.getRecentActivity().map((e) => e.kind)).toEqual(["web_app"]);
-    // Blank tabs are skipped entirely.
-    h.tracker.observe(deriveActivityView(snapshot({ section: "browser", activeBrowserTabId: 10 })));
+    // A page not worth recording is skipped entirely.
+    h.tracker.observe(undefined);
     await h.advance(2_000);
     expect(h.tracker.getRecentActivity()).toHaveLength(1);
   });
@@ -178,7 +164,7 @@ describe("ActivityTracker", () => {
   test("current view is available instantly, even while still settling, and carries OS focus", async () => {
     const h = harness();
     await h.go({ section: "board", taskId: "task_01" as never });
-    h.tracker.observe(deriveActivityView(snapshot({ section: "app", activeAppId: "app_admin" })));
+    h.tracker.observe(adminPage);
     await h.advance(100);
     expect(h.tracker.getCurrentViewContext()).toMatchObject({
       helmFocused: true, section: "app", appName: "Admin", tabId: 7, title: "Order #4821", url: "https://manage.example.com/admin/orders/4821?tab=refunds",
@@ -197,13 +183,13 @@ describe("ActivityTracker", () => {
     enabled = false;
     await h.advance(2_000);
     expect(h.sent).toHaveLength(0);
-    await h.go({ section: "app", activeAppId: "app_slack" }, 5_000);
+    await h.see(slackPage, 5_000);
     expect(h.tracker.getRecentActivity()).toEqual([]);
     expect(h.tracker.getCurrentViewContext()).toBeUndefined();
     expect(h.sent).toHaveLength(0);
 
     enabled = true;
-    await h.go({ section: "app", activeAppId: "app_slack" }, 3_000);
+    await h.see(slackPage, 3_000);
     // Nothing from before the opt-out comes back.
     expect(h.tracker.getRecentActivity().map((e) => e.kind)).toEqual(["web_app"]);
     expect(h.sent.flatMap((b) => b.entries).map((e) => e.kind)).toEqual(["web_app"]);
@@ -309,8 +295,7 @@ describe("activity sharing wiring", () => {
       sharing.tracker.clear();
       useHelmStore.setState({
         section: original.section, taskId: original.taskId, tasks: original.tasks, threads: original.threads, roles: original.roles,
-        projects: original.projects, browserTabs: original.browserTabs, webApps: original.webApps, activeAppTabs: original.activeAppTabs,
-        settingsTab: original.settingsTab,
+        projects: original.projects, settingsTab: original.settingsTab,
       });
     }
   });

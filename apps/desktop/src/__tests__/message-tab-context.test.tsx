@@ -1,14 +1,18 @@
 import { describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { newId, nowIso, PodBrowserTab, type ThreadId, type ThreadMessage, type WebApp } from "@helm/protocol";
-import { currentTab, formatMessageWithTabContext, parseMessageTabContext } from "../lib/browser";
+import { newId, nowIso, PodBrowserTab, type ThreadId, type ThreadMessage } from "@helm/protocol";
+import { formatMessageWithTabContext, parseMessageTabContext } from "../lib/browser";
 import { MessageRow } from "../components/ThreadMessages";
 import { storeHarness } from "./helpers/store";
 
-const { renderState } = storeHarness();
+storeHarness();
 
 const tab = (overrides: Partial<PodBrowserTab> & { tabId: number }): PodBrowserTab => PodBrowserTab.parse({ url: "https://example.com/", title: "Example", ...overrides });
-const slackApp: WebApp = { id: "app_slack", name: "Slack", url: "https://noscrubsgroup.slack.com/", order: 0, createdAt: nowIso() };
+
+const message = (content: string): ThreadMessage => ({
+  id: newId("message") as ThreadMessage["id"], threadId: newId("thread") as ThreadId, authorType: "owner", authorId: "owner", authorName: "Sam",
+  content, attachments: [], toolCalls: [], createdAt: nowIso(),
+});
 
 describe("message tab context", () => {
   test("parseMessageTabContext round-trips formatMessageWithTabContext with an app name", () => {
@@ -33,28 +37,20 @@ describe("message tab context", () => {
   });
 
   test("MessageRow renders a tab pill and the clean body, never the raw bracketed prefix", () => {
-    renderState({ browserTabs: [tab({ tabId: 7, url: "https://app.slack.com/client", appId: "app_slack" })], webApps: [slackApp] });
     const content = formatMessageWithTabContext("Summarize **this** channel", tab({ tabId: 7, title: "Slack", url: "https://app.slack.com/client" }), { name: "Slack" });
-    const message: ThreadMessage = {
-      id: newId("message") as ThreadMessage["id"], threadId: newId("thread") as ThreadId, authorType: "owner", authorId: "owner", authorName: "Sam",
-      content, attachments: [], toolCalls: [], createdAt: nowIso(),
-    };
-    const html = renderToStaticMarkup(<MessageRow message={message} focused={false} />);
+    const html = renderToStaticMarkup(<MessageRow message={message(content)} focused={false} />);
     expect(html).not.toContain("[Browser Tab #");
-    expect(html).toContain('data-tab-ref="7"');
+    expect(html).toMatch(/data-tab-ref="7"><a href="https:\/\/app\.slack\.com\/client" target="_blank" rel="noreferrer"/); // opens the address
     expect(html).toContain(">Slack</span>");
     expect(html).toContain("app.slack.com");
     expect(html).toContain("<strong>this</strong>");
-    expect(html).not.toMatch(/<button[^>]*disabled=""[^>]*data-tab-ref="7"/); // the tab is open, so the chip is clickable
   });
-});
 
-describe("tab helpers", () => {
-  test("currentTab follows the Web App in app mode and the active non-app tab in Browser", () => {
-    const browserTabs = [tab({ tabId: 1 }), tab({ tabId: 2, pinned: true }), tab({ tabId: 3, appId: "app_slack" })];
-    expect(currentTab({ section: "browser", browserTabs, activeBrowserTabId: 1 })?.tabId).toBe(1);
-    expect(currentTab({ section: "browser", browserTabs, activeBrowserTabId: 3 })?.tabId).toBe(2); // app tabs never lead the Browser
-    expect(currentTab({ section: "app", browserTabs, activeAppId: "app_slack" })?.tabId).toBe(3);
-    expect(currentTab({ section: "board", browserTabs, activeBrowserTabId: 1 })).toBeUndefined();
+  test("a tab whose address is no web page is not a link", () => {
+    for (const url of ["about:blank", "javascript:alert(1)", "file:///etc/passwd"]) {
+      const html = renderToStaticMarkup(<MessageRow message={message(formatMessageWithTabContext("Look", tab({ tabId: 7, title: "Odd", url })))} focused={false} />);
+      expect(html).toContain('data-tab-ref="7"');
+      expect(html).not.toContain("href=");
+    }
   });
 });

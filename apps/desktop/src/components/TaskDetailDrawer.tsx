@@ -344,8 +344,8 @@ const fromField = (target: EventTarget | null) => target instanceof HTMLElement 
 
 /**
  * The Board's task sheet: a non-modal panel docked inside its parent view (the Board, or Chat's "Open full
- * sheet") — it never covers the sidebar or the rest of the app, so the user can go elsewhere and come back
- * to it as it was (`taskId` survives section changes). The parent must be `relative`.
+ * sheet") — it covers only that view, so the user can go elsewhere and come back to it as it was (`taskId`
+ * survives section changes). The parent must be `relative`.
  *
  * Left column works like regular Chat: a compact elevated header (title, collapsible description,
  * Thread | Activity) over an independently scrolling transcript that opens at the latest reply, with the

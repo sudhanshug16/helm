@@ -95,7 +95,7 @@ describe("SecretRequestCard", () => {
 
 describe("TaskDetailDrawer", () => {
   const code = src("components/TaskDetailDrawer.tsx");
-  test("is docked inside the Board, not a window-wide modal (the sidebar and other sections stay usable)", () => {
+  test("is docked inside the Board, not a window-wide modal", () => {
     expect(code).not.toContain("useOverlayModal();");
     expect(code).not.toContain("showModal()");
   });
@@ -162,6 +162,6 @@ describe("AgentsView keyboard affordances", () => {
     expect(agents).toContain("Fork to new chat");
     // The attached tab resets per conversation: ChatPane keys it on the composer key (thread / draft / role).
     expect(agents).toContain('composerKey={thread?.id ?? (draft ? "draft" : role.id)}');
-    expect(src("components/ChatPane.tsx")).toContain("useEffect(() => { setChoice(undefined); }, [autoAttachTabId, composerKey]);");
+    expect(src("components/ChatPane.tsx")).toContain("useEffect(() => { setChoice(undefined); }, [composerKey]);");
   });
 });

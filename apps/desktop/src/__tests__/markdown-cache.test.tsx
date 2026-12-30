@@ -70,25 +70,14 @@ describe("Markdown cache", () => {
     expect(b.container.querySelector("[aria-label='Copied code']")).toBeNull();
   });
 
-  test("a cached link reads the desktop bridge when clicked, not when it was parsed", async () => {
+  test("a click on a cached link is left to the browser", async () => {
     const view = await dom.mount(<Markdown content="[issue](linear://issue/1)" cached />);
     const link = view.container.querySelector("a")!;
-    link.target = ""; // Keep happy-dom from opening a window for the click Helm leaves alone.
-    const opened: string[] = [];
-    let prevented = false;
-    const clickLink = () => act(async () => {
-      const event = new MouseEvent("click", { bubbles: true, cancelable: true });
-      link.dispatchEvent(event);
-      prevented = event.defaultPrevented;
-    });
-    await clickLink();
-    expect(prevented).toBe(false);
-    Object.assign(window, { helmDesktop: { browser: { openUrl: async (url: string) => { opened.push(url); } } } });
-    try {
-      await clickLink();
-      expect(prevented).toBe(true);
-      expect(opened).toEqual(["linear://issue/1"]);
-    } finally { delete (window as { helmDesktop?: unknown }).helmDesktop; }
+    expect(link.getAttribute("href")).toBe("linear://issue/1");
+    link.target = ""; // Keep happy-dom from opening a window.
+    const event = new MouseEvent("click", { bubbles: true, cancelable: true });
+    await act(async () => { link.dispatchEvent(event); });
+    expect(event.defaultPrevented).toBe(false);
   });
 });
 

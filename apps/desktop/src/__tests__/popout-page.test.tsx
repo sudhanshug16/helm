@@ -20,7 +20,7 @@ describe("which page an address opens", () => {
     for (const section of POPOUT_SECTIONS) expect(parsePopoutKey(`section:${section}`)).toEqual({ section, key: `section:${section}` });
     expect(popoutLabel(target("agents"))).toBe("Chat");
     expect(popoutLabel(target("memory"))).toBe("Memory");
-    expect(popoutView(target("board"))).toEqual({ section: "board", activeAppId: undefined });
+    expect(popoutView(target("board"))).toEqual({ section: "board" });
     expect(popoutView(undefined)).toEqual({});
   });
 
@@ -80,17 +80,14 @@ describe("PopoutShell", () => {
     expect(started).toBe(1);
   });
 
-  test("a notice shows at the bottom of the page with its action, or inside an open dialog", async () => {
+  test("a notice shows at the bottom of the page, or inside an open dialog", async () => {
     const start = (async () => {}) as HelmState["start"], stop = () => {};
-    let pressed = 0;
     useHelmStore.setState({ mode: "live", section: "board", start, stop, call: (async () => ({ items: [] })) as never });
     await dom.mount(<PopoutShell target={target("board")} />);
-    await act(async () => useHelmStore.getState().notify("Task archived", { label: "Undo", onClick: () => { pressed++; } }));
+    await act(async () => useHelmStore.getState().notify("Task archived"));
     const toast = document.querySelector<HTMLElement>("[data-toast]")!;
     expect(toast.parentElement).toBe(document.body);
     expect(toast.textContent).toContain("Task archived");
-    await act(async () => { toast.querySelector<HTMLElement>("[data-toast-action]")!.click(); });
-    expect(pressed).toBe(1);
     await act(async () => { toast.querySelector<HTMLElement>('[aria-label="Dismiss notification"]')!.click(); });
     expect(document.querySelector("[data-toast]")).toBeNull();
 

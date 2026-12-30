@@ -2,7 +2,6 @@ import {
   isCanonicalProjectThread, isTerminalRunStatus,
   type AgentRun, type SecretRequest, type T3CodeWatch, type Task, type Thread, type ThreadId,
 } from "@helm/protocol";
-import type { SplitGroup } from "./split-tabs";
 import { isT3WatchLive, t3WatchPhase } from "./t3-watches";
 
 export const CHAT_LAST_ACTIVE_KEY = "helm.chatLastActive.v1";
@@ -42,6 +41,9 @@ export function touchChatActivity(
   return { ...map, [threadId]: now };
 }
 
+/** How long an idle non-task chat stays on the list of open chats. */
+export const IDLE_CHAT_MS = 60 * 60_000;
+
 export interface ChatAutoTidyInput {
   openChatTabs: readonly ThreadId[];
   threads: readonly Thread[];
@@ -49,45 +51,32 @@ export interface ChatAutoTidyInput {
   runs: readonly Pick<AgentRun, "threadId" | "status">[];
   secretRequests: readonly Pick<SecretRequest, "threadId" | "taskId" | "status">[];
   t3Watches: readonly T3CodeWatch[];
-  activeSplitGroup?: SplitGroup;
   section: string;
   activeThreadId?: ThreadId;
   chatLastActiveAt: Readonly<Record<string, number>>;
   now: number;
-  /** Inactivity threshold in milliseconds before an idle non-task chat leaves the sidebar (default 60m). */
-  idleMs: number;
-  /** Whether idle chat auto-tidy is enabled (archived / shipped task chats always leave the sidebar). */
-  enabled: boolean;
-  /** Chats pinned to the Top Places Bar are protected from idle auto-tidy. */
-  pinnedChatIds?: ReadonlySet<string>;
 }
 
 export interface ChatAutoTidyResult {
-  /** Thread IDs whose status is archived or whose task shipped/archived — always removed from sidebar. */
+  /** Thread IDs whose status is archived or whose task shipped/archived — always removed. */
   archivedIds: ThreadId[];
-  /** Non-task idle thread IDs removed from sidebar (kept `status: "active"` in History). */
+  /** Non-task idle thread IDs that are removed (kept `status: "active"` in History). */
   idleIds: ThreadId[];
   /** Union of `archivedIds` and `idleIds` in deterministic order. */
   removeIds: ThreadId[];
 }
 
 /**
- * Determine which sidebar chats should be removed automatically (Tab Wrangler for chats):
- * 1. Archived chats and shipped/archived task chats always drop out of the sidebar (unless actively
- *    on screen right now) and remain restorable/revivable from History.
- * 2. When `enabled` is true, unactioned idle chats (no active run, no live/waiting T3 watch, no
- *    pending secret request, no unread messages, not active on screen or in the active Split Tab,
- *    not Main thread or canonical Project chat, and not linked to an active working/needs_decision task)
- *    leave the sidebar after `idleMs` while staying `active` in History.
+ * Which open chats should leave the list by themselves:
+ * 1. Archived chats and shipped/archived task chats, unless on screen right now. History still has them.
+ * 2. Idle chats, after `IDLE_CHAT_MS`: no active run, no live/waiting T3 watch, no pending secret request, no unread
+ *    messages, not on screen, not the main thread or a project's own chat, and not linked to a task being worked on
+ *    or waiting for a decision. They stay `active` in History.
  */
 export function selectChatsToTidy(input: ChatAutoTidyInput): ChatAutoTidyResult {
   const visibleIds = new Set<ThreadId>();
   if (input.section === "agents" && input.activeThreadId) {
     visibleIds.add(input.activeThreadId);
-  }
-  if (input.activeSplitGroup) {
-    if (input.activeSplitGroup.left.kind === "chat") visibleIds.add(input.activeSplitGroup.left.threadId);
-    if (input.activeSplitGroup.right.kind === "chat") visibleIds.add(input.activeSplitGroup.right.threadId);
   }
 
   const threadById = new Map(input.threads.map((t) => [t.id, t]));
@@ -140,11 +129,8 @@ export function selectChatsToTidy(input: ChatAutoTidyInput): ChatAutoTidyResult 
       continue;
     }
 
-    if (!input.enabled) continue;
-
-    // Protected active / canonical / pinned / actioned chats are never auto-removed from the sidebar.
+    // Active, canonical and actioned chats are never removed.
     if (thread.kind === "role_main" || isCanonicalProjectThread(thread)) continue;
-    if (input.pinnedChatIds?.has(id)) continue;
     if (thread.unreadCount > 0) continue;
     if (activeRunThreadIds.has(id) || liveT3ThreadIds.has(id)) continue;
     if (waitingThreadIds.has(id) || (thread.taskId && waitingTaskIds.has(thread.taskId))) continue;
@@ -153,7 +139,7 @@ export function selectChatsToTidy(input: ChatAutoTidyInput): ChatAutoTidyResult 
     const updatedMs = Date.parse(thread.updatedAt);
     const viewedMs = input.chatLastActiveAt[id] ?? 0;
     const lastActivity = Math.max(Number.isFinite(updatedMs) ? updatedMs : 0, viewedMs);
-    if (lastActivity > 0 && input.now - lastActivity >= input.idleMs) {
+    if (lastActivity > 0 && input.now - lastActivity >= IDLE_CHAT_MS) {
       idleIds.push(id);
     }
   }

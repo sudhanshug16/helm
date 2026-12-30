@@ -41,8 +41,8 @@ function Connecting({ target }: { target: PopoutTarget }) {
 
 /** One of Helm's pages in a browser tab (`?popout=section:<name>&bare=1`, see `lib/browser-tab.ts`). */
 export function PopoutShell({ target }: { target: PopoutTarget }) {
-  const { mode, start, stop, session, notices, noticeActions, dismissNotice } = useHelmStore(useShallow((state) => ({
-    mode: state.mode, start: state.start, stop: state.stop, session: state.session, notices: state.notices, noticeActions: state.noticeActions, dismissNotice: state.dismissNotice,
+  const { mode, start, stop, session, notices, dismissNotice } = useHelmStore(useShallow((state) => ({
+    mode: state.mode, start: state.start, stop: state.stop, session: state.session, notices: state.notices, dismissNotice: state.dismissNotice,
   })));
   const [boardFocus, setBoardFocus] = useState(0);
   const { section } = target;
@@ -72,7 +72,7 @@ export function PopoutShell({ target }: { target: PopoutTarget }) {
   }, [notices, dismissNotice]);
 
   const toast = notices.length > 0 && typeof document !== "undefined" && createPortal(
-    <Toast text={notices[0]!} action={noticeActions[0]} onDismiss={dismissNotice} />, [...document.querySelectorAll("dialog[open]")].at(-1) ?? document.body);
+    <Toast text={notices[0]!} onDismiss={dismissNotice} />, [...document.querySelectorAll("dialog[open]")].at(-1) ?? document.body);
 
   const Agents = early.Agents ?? AgentsView, Settings = early.Settings ?? SettingsView;
   const view = section === "board" ? <BoardView addFocus={boardFocus} />

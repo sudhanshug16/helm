@@ -14,10 +14,9 @@ import {
   applyComposerFormat, continueMarkdownOnNewline, indentComposerLines, pasteUrlAsLink, type ComposerTextState, type FormatAction,
 } from "../lib/composer-format";
 import { clearQuoteDrafts, formatQuotesForMessage, getQuoteDrafts, removeQuoteDraft, updateQuoteComment, useQuoteDrafts, type MessageCitation } from "../lib/composer-quotes";
-import { getDesktopBridge, isDesktop } from "../lib/desktop-bridge";
 import { clearSentDraft, useDraft } from "../lib/drafts";
 import { getDictationState, subscribeDictationState, toggleDictation } from "../lib/dictation-recorder";
-import { errorText, useHelmStore, type NoticeAction } from "../store/useHelmStore";
+import { errorText, useHelmStore } from "../store/useHelmStore";
 import { isMac, roleIcons } from "../lib/presentation";
 import { createTextCache } from "../lib/text-cache";
 import { DropOverlay, PendingAttachments } from "./Attachments";
@@ -111,20 +110,10 @@ export function useDismiss(ref: RefObject<HTMLElement | null>, open: boolean, cl
   }, [ref, open, close]);
 }
 
-export function Toast({ text, action, onDismiss }: { text: string; action?: NoticeAction; onDismiss: () => void }) {
+export function Toast({ text, onDismiss }: { text: string; onDismiss: () => void }) {
   return <div role="status" data-toast
     className="fixed bottom-5 left-1/2 z-[100] flex max-w-[min(540px,calc(100vw-32px))] -translate-x-1/2 items-center gap-2.5 rounded-[10px] border border-line-2 bg-raised py-2 pr-2 pl-3.5 text-[13px] text-fg shadow-pop animate-pop-in">
     <span className="min-w-0 flex-1">{text}</span>
-    {action && (
-      <button
-        type="button"
-        data-toast-action
-        onClick={action.onClick}
-        className="inline-flex h-6 shrink-0 items-center rounded-md border border-line-2 bg-active px-2.5 text-xs font-medium text-fg transition-colors hover:bg-hover"
-      >
-        {action.label}
-      </button>
-    )}
     <button className="icon-btn size-6 shrink-0" aria-label="Dismiss notification" onClick={onDismiss}><X size={13} /></button>
   </div>;
 }
@@ -196,20 +185,9 @@ export function Modal({ title, description, children, onClose, width = 520, bare
   </dialog>;
 }
 
-function ExternalLink({ url, children, className, title }: { url: string; children: ReactNode; className?: string; title?: string }) {
-  return <a href={url} target="_blank" rel="noreferrer" className={className} title={title}
-    onClick={(e) => {
-      if (isDesktop()) {
-        e.preventDefault();
-        void openInHelm(url, { background: e.metaKey || e.ctrlKey }).catch((error) => useHelmStore.getState().notify(errorText(error)));
-      }
-    }}
-    onAuxClick={(e) => {
-      if (isDesktop() && e.button === 1) {
-        e.preventDefault();
-        void openInHelm(url, { background: true }).catch((error) => useHelmStore.getState().notify(errorText(error)));
-      }
-    }}>{children}</a>;
+/** `url` must have passed `validWebUrl` or `externalAppUrl`. */
+export function ExternalLink({ url, children, className, title }: { url: string; children: ReactNode; className?: string; title?: string }) {
+  return <a href={url} target="_blank" rel="noreferrer" className={className} title={title}>{children}</a>;
 }
 
 /** Inline `data:image/*` URIs render as previews; anything else stays a link (the app CSP never loads remote images). */
@@ -315,39 +293,19 @@ export function validWebUrl(value: string) {
   }
 }
 
+/** Open a web address in a new browser tab. */
 export async function openExternal(value: string) {
   const url = validWebUrl(value);
   if (!url) throw new Error("This link is not an HTTP or HTTPS URL.");
-  const bridge = getDesktopBridge();
-  if (bridge) await bridge.externalUrl(url, true);
-  else window.open(url, "_blank", "noopener,noreferrer");
+  window.open(url, "_blank", "noopener,noreferrer");
 }
 
-/**
- * Open a link inside Helm: routes into a matching Web App (via its `urlPatterns`, Slack rules, or
- * domain) or opens a tab in Helm's built-in Browser — never launching the external OS browser.
- */
-export async function openInHelm(value: string, opts: { background?: boolean } = {}) {
+/** Open a link of any kind: a web address, a `slack://` link as its web page, or another app's own link. */
+export async function openInHelm(value: string) {
   const raw = value.trim();
   const ext = externalAppUrl(raw);
-  if (ext) {
-    const bridge = getDesktopBridge();
-    if (bridge?.browser.openUrl) {
-      await bridge.browser.openUrl(ext.url, opts);
-      return;
-    }
-    window.open(ext.url, "_blank", "noopener,noreferrer");
-    return;
-  }
-  const converted = convertSlackDeepLink(raw);
-  const url = converted ? validWebUrl(converted) : validWebUrl(raw);
-  if (!url) throw new Error("This link is not an HTTP or HTTPS URL.");
-  const bridge = getDesktopBridge();
-  if (bridge?.browser.openUrl) {
-    await bridge.browser.openUrl(converted ? raw : url, opts);
-    return;
-  }
-  window.open(url, "_blank", "noopener,noreferrer");
+  if (ext) window.open(ext.url, "_blank", "noopener,noreferrer");
+  else await openExternal(convertSlackDeepLink(raw) ?? raw);
 }
 
 export function RoleAvatar({ slug, size = "md", live = false }: { slug?: string; size?: "sm" | "md" | "lg"; live?: boolean }) {

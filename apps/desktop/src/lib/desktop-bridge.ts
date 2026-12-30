@@ -1,17 +1,4 @@
-import type { DiagLogEntry, PodBrowserTab, WebApp } from "@helm/protocol";
-import type {
-  BrowserBookmark,
-  BrowserDownloadItem,
-  BrowserExtensionInfo,
-  BrowserFindResult,
-  BrowserHistoryEntry,
-  BrowserPrefs,
-  BrowserTabMeta,
-  ClosedTabEntry,
-} from "./browser-features";
-import type { DesktopOverlayActionEvent, DesktopOverlayInput, TabMenuAction } from "./browser-overlays";
-import type { DesktopWebNotification, WebAppBadge } from "./web-app-routing";
-import type { NavCommandSource, NavDirection } from "./nav-history";
+import type { DiagLogEntry } from "@helm/protocol";
 import type { PointAgentOption, PointChatSnapshot, PointScreenshot, PointTarget } from "./point-context";
 import type {
   OsPermissionKey,
@@ -53,13 +40,6 @@ export interface DesktopCliInstallStatus {
   detail?: string;
 }
 
-/** A right-click menu for the OS to draw, at a point in the window. */
-export interface DesktopMenuInput {
-  items: ({ id: string; label: string; enabled?: boolean } | { type: "separator" })[];
-  x: number;
-  y: number;
-}
-
 export interface DesktopClientInfo { version: string; os: string; arch: string; canSelfUpdate: boolean }
 
 export interface DesktopUpdateProgress {
@@ -69,67 +49,6 @@ export interface DesktopUpdateProgress {
 }
 
 export interface DesktopApplyUpdateInput { version: string; assetUrl: string; sha256SumsUrl: string; assetName: string }
-
-export interface DesktopTabOpenInput { url?: string; appId?: string; homeUrl?: string; newTab?: boolean; pinned?: boolean; activate?: boolean }
-export interface DesktopDefaultBrowserStatus {
-  isDefault: boolean;
-  supported: boolean;
-  platform: string;
-  requiresOsSettings?: boolean;
-  reason?: string;
-}
-
-export interface DesktopSetDefaultBrowserResult extends DesktopDefaultBrowserStatus {
-  openedOsSettings?: boolean;
-  message?: string;
-}
-
-export interface DesktopTabUpdateInput {
-  tabId: number;
-  pinned?: boolean;
-  active?: boolean;
-  paused?: boolean;
-  /** Adopt a live browser tab in-place into a Web App (zero reload). */
-  appId?: string;
-  /** Optional home URL to set when adopting a tab into a Web App. */
-  homeUrl?: string;
-}
-export interface DesktopTabNavigateInput { tabId: number; url?: string; action?: "back" | "forward" | "reload" | "hard-reload" | "stop" }
-/** Window-relative CSS px rect for a native tab view; `visible: false` hides that pane's (or every) tab view. */
-export interface DesktopTabBounds {
-  tabId?: number;
-  x: number;
-  y: number;
-  width: number;
-  height: number;
-  visible: boolean;
-  /** Optional split-pane slot (`"main"` default, or `"left"` / `"right"` in Split Tabs so two native tabs stay visible side by side). */
-  paneId?: string;
-  /** When true in a multi-pane layout, marks this pane's tab as the host's active/focused tab. */
-  active?: boolean;
-}
-export interface DesktopAppRouteEvent { appId: string; tabId?: number }
-export interface DesktopAppBadgeEvent extends WebAppBadge { appId: string }
-
-export type DesktopBridgeStatus = {
-  state: "idle" | "connecting" | "connected" | "auth_failed" | "disconnected";
-  origin?: string;
-  error?: string;
-};
-
-export interface DesktopShortcut {
-  key: string;
-  /** Physical DOM `KeyboardEvent.code` (e.g. `"KeyS"`), preserved so macOS Option+<key> custom shortcuts match cleanly. */
-  code?: string;
-  metaKey: boolean; ctrlKey: boolean; altKey: boolean; shiftKey: boolean;
-  /** `"keyup"` for a released ⌘ / Ctrl forwarded from a native tab; absent = `"keydown"`. */
-  kind?: "keydown" | "keyup";
-  /**
-   * Only on a forwarded ⌘ / Ctrl `"keyup"`: that modifier hold was used with another key (⌘C, ⌘A… that the tab keeps)
-   * or a click, or the window blurred. The shell must not count it as a bare tap toward double-tap ⌘ / Ctrl.
-   */
-  chorded?: boolean;
-}
 
 export interface DesktopDictationHudState {
   phase: "idle" | "listening" | "transcribing" | "polishing" | "done" | "error";
@@ -212,133 +131,6 @@ export interface DesktopDictationApi {
   onSelectMic?(listener: (payload: { deviceId: string | null }) => void): () => void;
   /** The pill's mic list opened: re-enumerate inputs and push a fresh `mic` state. */
   onRequestMics?(listener: () => void): () => void;
-}
-
-export interface DesktopBrowserApi {
-  listTabs(): Promise<PodBrowserTab[]>;
-  openTab(input: DesktopTabOpenInput): Promise<{ tab: PodBrowserTab; tabs: PodBrowserTab[] }>;
-  /** Route an HTTP(S) or `slack://` URL into a matching Web App (via `urlPatterns` / domain) or Helm's built-in Browser. */
-  openUrl?(url: string, opts?: { background?: boolean }): Promise<void>;
-  closeTab(tabId: number): Promise<{ tabs: PodBrowserTab[] }>;
-  updateTab(input: DesktopTabUpdateInput): Promise<{ tab: PodBrowserTab; tabs: PodBrowserTab[] }>;
-  navigateTab(input: DesktopTabNavigateInput): Promise<{ tab: PodBrowserTab }>;
-  setBounds(bounds: DesktopTabBounds): void;
-  /** Capture a JPEG data URL freeze-frame of the visible native tab so shell overlays float over it without reflowing the page. */
-  captureSnapshot?(tabId: number): Promise<string | null>;
-  /** Give the on-screen tab keyboard focus (e.g. re-clicking the active Web App). No-op for hidden tabs; never re-routes. */
-  focusTab?(tabId: number): void;
-  /** Give the calling shell window's renderer keyboard focus (e.g. ⌘⌘ focusing the sidebar from a native tab). */
-  focusShell?(): void;
-  openDevTools(tabId: number): Promise<void>;
-  /** Sync the user's configured Web Apps so link clicks and background preloading stay up to date. */
-  setWebApps?(apps: readonly WebApp[]): void;
-  /** Hand every native tab to the pod's agents (`/ws/chrome-ext`). Without a token, a loopback pod uses its owner token. */
-  connectPodBridge(input: { origin: string; token?: string }): Promise<DesktopBridgeStatus>;
-  disconnectPodBridge(): Promise<void>;
-  onTabsChanged(listener: (tabs: PodBrowserTab[]) => void): () => void;
-  /** Emitted when a clicked link, deep link, or OS notification switches to a Web App tab. */
-  onAppRoute?(listener: (route: DesktopAppRouteEvent) => void): () => void;
-  /** Emitted when an embedded Web App fires a notification parsed by Helm. */
-  onNotification?(listener: (notification: DesktopWebNotification) => void): () => void;
-  /** Emitted when a Web App's live unread badge (from Badging API or title) changes. */
-  onAppBadge?(listener: (badge: DesktopAppBadgeEvent) => void): () => void;
-  /** Emitted after ⇧⌘C / Ctrl+Shift+C in a focused main-window tab copied its URL (the main process owns the clipboard write). */
-  onUrlCopied?(listener: (event: { url: string }) => void): () => void;
-  /** Emitted when the user chooses "Hide from status bar" from a menu bar icon's right-click menu. */
-  onTrayDisabled?(listener: (appId: string) => void): () => void;
-
-  /* --- basic browser controls (Find, Zoom, Audio, Tabs, Bookmarks, History, Downloads, Prefs, Extensions) --- */
-  findInPage?(input: { tabId: number; text: string; forward?: boolean; findNext?: boolean; matchCase?: boolean }): Promise<void>;
-  stopFindInPage?(tabId: number): Promise<void>;
-  setZoom?(input: { tabId: number; action: "in" | "out" | "reset" | number }): Promise<{ zoomFactor: number }>;
-  toggleMute?(tabId: number): Promise<{ muted: boolean }>;
-  duplicateTab?(tabId: number): Promise<{ tab: PodBrowserTab; tabs: PodBrowserTab[] }>;
-  reopenClosedTab?(): Promise<{ tab?: PodBrowserTab; tabs: PodBrowserTab[] }>;
-  closeOtherTabs?(tabId: number): Promise<{ tabs: PodBrowserTab[] }>;
-  closeTabsToRight?(tabId: number): Promise<{ tabs: PodBrowserTab[] }>;
-  /** Discard a single background tab's renderer & GPU memory (reloads on click). */
-  sleepTab?(tabId: number): Promise<{ slept: boolean }>;
-  /** Sleep all eligible background tabs immediately to reclaim RAM. */
-  sleepIdleTabs?(): Promise<{ slept: number; frozen?: number }>;
-  /** Auto-tidy idle regular browser tabs past the inactivity timeout (respecting min-tabs floor and pinned/audible/agent/visible protections). */
-  wrangleIdleTabs?(): Promise<{ wrangled: number; tabs: PodBrowserTab[] }>;
-  /** List recently closed and auto-tidied browser tabs persisted on disk. */
-  listClosedTabs?(input?: { query?: string; limit?: number }): Promise<ClosedTabEntry[]>;
-  /** Restore a specific closed/wrangled tab by ID and remove it from the closed-tabs list. */
-  restoreClosedTab?(id: string): Promise<{ tab?: PodBrowserTab; tabs: PodBrowserTab[]; closedTabs: ClosedTabEntry[] }>;
-  /** Dismiss one entry from the closed-tabs list. */
-  removeClosedTab?(id: string): Promise<ClosedTabEntry[]>;
-  /** Clear all closed/wrangled tab entries. */
-  clearClosedTabs?(): Promise<ClosedTabEntry[]>;
-  printTab?(tabId: number): Promise<void>;
-  getTabMeta?(): Promise<Record<number, BrowserTabMeta>>;
-  listBookmarks?(): Promise<BrowserBookmark[]>;
-  toggleBookmark?(input: { url: string; title?: string; favIconUrl?: string }): Promise<{ bookmarked: boolean; bookmarks: BrowserBookmark[] }>;
-  updateBookmark?(input: { id: string; title?: string; url?: string }): Promise<BrowserBookmark[]>;
-  removeBookmark?(idOrUrl: string): Promise<BrowserBookmark[]>;
-  listHistory?(input?: { query?: string; limit?: number }): Promise<BrowserHistoryEntry[]>;
-  deleteHistory?(url: string): Promise<BrowserHistoryEntry[]>;
-  clearHistory?(): Promise<BrowserHistoryEntry[]>;
-  listDownloads?(): Promise<BrowserDownloadItem[]>;
-  downloadAction?(input: { id?: string; action: "pause" | "resume" | "cancel" | "open" | "reveal" | "clear" }): Promise<BrowserDownloadItem[]>;
-  getPrefs?(): Promise<BrowserPrefs>;
-  setPrefs?(patch: Partial<BrowserPrefs>): Promise<BrowserPrefs>;
-  /** Check whether Helm Desktop is currently the OS default HTTP/HTTPS browser. */
-  getDefaultBrowserStatus?(): Promise<DesktopDefaultBrowserStatus>;
-  /** Request the OS to set Helm Desktop as the default HTTP/HTTPS browser. */
-  setAsDefaultBrowser?(): Promise<DesktopSetDefaultBrowserResult>;
-  /** Open the OS System Settings / Default Apps pane for default browser selection. */
-  openDefaultBrowserSettings?(): Promise<boolean>;
-  listExtensions?(tabId?: number): Promise<BrowserExtensionInfo[]>;
-  loadUnpackedExtension?(): Promise<{ added?: BrowserExtensionInfo; extensions: BrowserExtensionInfo[] }>;
-  setExtensionEnabled?(input: { id: string; enabled: boolean }): Promise<BrowserExtensionInfo[]>;
-  removeExtension?(id: string): Promise<BrowserExtensionInfo[]>;
-  openExtensionPopup?(input: { id: string; tabId?: number; anchorRect: { x: number; y: number; width: number; height: number } }): Promise<void>;
-  openExtensionOptions?(input: { id: string; page?: string }): Promise<void>;
-  openExtensionMenu?(input: { id: string; anchorRect: { x: number; y: number; width: number; height: number } }): Promise<void>;
-  onFindResult?(listener: (result: BrowserFindResult) => void): () => void;
-  onTabMetaChanged?(listener: (meta: Record<number, BrowserTabMeta>) => void): () => void;
-  onBookmarksChanged?(listener: (bookmarks: BrowserBookmark[]) => void): () => void;
-  onDownloadsChanged?(listener: (downloads: BrowserDownloadItem[]) => void): () => void;
-  onClosedTabsChanged?(listener: (closedTabs: ClosedTabEntry[]) => void): () => void;
-  onPrefsChanged?(listener: (prefs: BrowserPrefs) => void): () => void;
-  onExtensionsChanged?(listener: (extensions: BrowserExtensionInfo[]) => void): () => void;
-  onTargetUrl?(listener: (payload: { tabId: number; url: string }) => void): () => void;
-
-  /* --- floating chrome overlays over the native viewport (zero layout shift; see `lib/browser-overlays.ts`) --- */
-  /** Show / move / update / hide a floating Omnibox / Find / status overlay `WebContentsView` above the tabs. */
-  setOverlay?(input: DesktopOverlayInput): void;
-  /** A user action inside an overlay (pick a suggestion, type in Find, Take over…). */
-  onOverlayAction?(listener: (event: DesktopOverlayActionEvent) => void): () => void;
-  /* --- Slack workspace session (for Helm's native Slack tools) --- */
-  /** Read the signed-in Slack session (d cookie + xoxc workspace tokens) from open Slack tabs; null when not signed in. */
-  extractSlackSession?(): Promise<DesktopSlackSession | null>;
-  /** Emitted when a Slack tab's session appears or changes (new login, workspace added, token rotated). */
-  onSlackSession?(listener: (session: DesktopSlackSession) => void): () => void;
-
-  /** Emitted when a user clicks/focuses one of the visible native tabs (syncs active split-pane highlight in the shell). */
-  onTabFocused?(listener: (payload: { tabId: number }) => void): () => void;
-  /** Emitted when the user picks "Open Link in Split Tab" from a webpage context menu. */
-  onOpenSplit?(listener: (payload: { sourceTabId: number; sourceAppId?: string; targetTabId: number }) => void): () => void;
-  /** Pop up the native tab right-click menu at window coordinates. */
-  showTabContextMenu?(input: { tabId: number; x: number; y: number }): void;
-  /** An item chosen from the native tab right-click menu. */
-  onTabContextAction?(listener: (event: { tabId: number; action: TabMenuAction }) => void): () => void;
-}
-
-/** One Slack workspace signed in inside Helm's browser. `token` is a secret (`xoxc-…`). */
-export interface DesktopSlackWorkspace {
-  teamId: string;
-  name?: string;
-  domain?: string;
-  url?: string;
-  token: string;
-}
-
-/** The owner's Slack web session: the `d` cookie (`xoxd-…`, secret) and every signed-in workspace. */
-export interface DesktopSlackSession {
-  cookieD: string;
-  workspaces: DesktopSlackWorkspace[];
 }
 
 export interface DesktopPermissionsApi {
@@ -431,16 +223,16 @@ export interface DesktopClipsApi {
   onHudCommand(listener: (cmd: { action: string }) => void): () => void;
 }
 
-export type DesktopProcessKind = "main" | "gpu" | "network" | "shell" | "tab" | "extension" | "overlay" | "hud" | "renderer" | "utility";
+export type DesktopProcessKind = "main" | "gpu" | "network" | "shell" | "hud" | "renderer" | "utility";
 
 export interface DesktopProcessMemoryEntry {
   pid: number;
   kind: DesktopProcessKind;
   /** Chromium process type (`Browser`, `GPU`, `Tab`, `Utility`, …). */
   type: string;
-  /** Human-readable label (Web App name, host, shell window, overlay, extension, …). */
+  /** Human-readable label ("Helm in the background", "Setup window", …). */
   label: string;
-  /** Redacted hostname(s) only, safe for exported diagnostics bundles. */
+  /** Safe for exported diagnostics bundles. */
   redactedLabel: string;
   /** Working set memory in MB (rounded to 1 decimal place). */
   memoryMB: number;
@@ -458,9 +250,6 @@ export interface DesktopMemorySnapshot {
   rendererMB: number;
   processCount: number;
   rendererCount: number;
-  liveTabCount: number;
-  frozenTabCount?: number;
-  sleepingTabCount: number;
   processes: DesktopProcessMemoryEntry[];
 }
 
@@ -480,19 +269,6 @@ export interface DesktopDiagnosticsBundle {
   logDir: string | null;
   /** Newest lines of `main.jsonl` (+ `.prev`), oldest first. */
   mainEntries: DiagLogEntry[];
-}
-
-export interface DesktopDiagnosticsApi {
-  bundle(): Promise<DesktopDiagnosticsBundle>;
-  /** Reveal `<userData>/logs` in Finder / Explorer / the file manager. */
-  openLogs(): Promise<{ ok: boolean; error?: string }>;
-  /** Live process & memory breakdown for Helm Desktop. */
-  memory?(): Promise<DesktopMemorySnapshot>;
-}
-
-export interface DesktopCloudFolderApi {
-  /** Create (if missing) and open the local synced Cloud folder in Finder / Windows Explorer / file manager. */
-  open(input?: { path?: string }): Promise<{ ok: boolean; path: string; error?: string }>;
 }
 
 /** Crash & error reporting state (`electron/telemetry.ts`). */
@@ -578,21 +354,10 @@ export interface DesktopArdiaApi {
 
 export interface HelmDesktopBridge {
   platform: string;
-  window: {
-    minimize(): Promise<void>;
-    toggleMaximize(): Promise<void>;
-    close(): Promise<void>;
-    isFullScreen?(): Promise<boolean>;
-    onFullScreenChange?(listener: (fullScreen: boolean) => void): () => void;
-  };
   /** A newer Helm this app can install by itself, for the menu bar item. */
-  setUpdate?(update: AppUpdate | undefined): void;
+  setUpdate(update: AppUpdate | undefined): void;
   /** How many chats have something new; shown on the menu bar item. */
-  setAppBadge?(count: number): void;
-  /** Validate (and optionally open in the system browser) an http(s) URL without credentials. */
-  externalUrl(url: string, open: boolean): Promise<void>;
-  /** Pop up an OS menu; resolves to the picked item's id, or `null` when dismissed. */
-  showMenu?(input: DesktopMenuInput): Promise<string | null>;
+  setAppBadge(count: number): void;
   pods: { read(): Promise<unknown>; write(configJson: string): Promise<void> };
   localPod: { status(): Promise<DesktopLocalPodStatus>; ensure(): Promise<DesktopLocalPodStatus>; stop(): Promise<DesktopLocalPodStatus>; forceRestart(): Promise<DesktopLocalPodStatus> };
   /** Link the bundled `helm` CLI into `/usr/local/bin` and `~/.local/bin`. */
@@ -602,17 +367,12 @@ export interface HelmDesktopBridge {
     apply(input: DesktopApplyUpdateInput): Promise<void>;
     onProgress(listener: (progress: DesktopUpdateProgress) => void): () => void;
   };
-  browser: DesktopBrowserApi;
   /** System-wide voice-to-text dictation (global hotkey, floating HUD, crash-safe audio spool, OS paste). */
   dictation?: DesktopDictationApi;
   /** OS & per-site browser permissions manager (with live OS-vs-Site diagnostic log). */
   permissions?: DesktopPermissionsApi;
   /** Crash-safe local-first screen & camera Clip recorder (Loom alternative). */
   clips?: DesktopClipsApi;
-  /** Local rotating diagnostic logs + redacted Diagnostics bundle. */
-  diagnostics?: DesktopDiagnosticsApi;
-  /** Open the locally synced `~/Helm/Cloud` folder in Finder / Windows Explorer / file manager. */
-  cloudFolder?: DesktopCloudFolderApi;
   /** Crash & error reporting opt-in / opt-out. */
   telemetry?: DesktopTelemetryApi;
   /** Helm inside the Ardia browser. */
@@ -621,28 +381,6 @@ export interface HelmDesktopBridge {
   notice?(text: string): void;
   /** Point & Ask: point at anything on screen and ask an agent about it. */
   pointAsk?: DesktopPointAskApi;
-  /** Helm shortcuts (⌘P, ⌘J, ⌘1…) pressed while a native tab had keyboard focus. */
-  onShortcut(listener: (shortcut: DesktopShortcut) => void): () => void;
-  /** Register user-configured in-app navigation accelerators so focused native browser tabs & overlays forward them to the shell. */
-  setNavShortcuts?(accelerators: readonly string[]): void;
-  /** Back / Forward routing between the app stack and tab page history (see `lib/nav-history.ts`). */
-  navHistory?: DesktopNavHistoryApi;
-}
-
-/** Main → shell: step the app stack (never a tab's page history; main steps those itself). */
-export interface DesktopNavHistoryCommand {
-  direction: NavDirection;
-}
-
-export interface DesktopNavHistoryApi {
-  /**
-   * A mouse Back / Forward button or BrowserBack / BrowserForward key on the shell (contextual scope). Goes through
-   * the main process, which drops the window's matching `app-command` twin, then steps the page on screen's own
-   * history (no-op at its end) or, with no page on screen, sends `onCommand` back for the app stack.
-   */
-  input(direction: NavDirection, source: NavCommandSource): void;
-  /** Main → shell: step the app stack (⌘[ / ⌘] in a page, or a contextual input with no page on screen). */
-  onCommand(listener: (command: DesktopNavHistoryCommand) => void): () => void;
 }
 
 declare global {
@@ -660,15 +398,8 @@ export function isDesktop(): boolean {
   return !!getDesktopBridge();
 }
 
-/** `mac` (traffic lights), `desktop` (custom window controls), or `web`. */
-export function desktopPlatform(): "mac" | "desktop" | "web" {
-  const bridge = getDesktopBridge();
-  if (!bridge) return "web";
-  return bridge.platform === "darwin" ? "mac" : "desktop";
-}
-
 export interface AppUpdate { version: string; installing: boolean }
 
-/** The parts the hidden page has (`electron/preload.ts`). The others belonged to the window Helm had before Ardia. */
-export type HiddenPageBridge = Pick<HelmDesktopBridge, "platform" | "pods" | "updates" | "dictation" | "clips" | "telemetry" | "ardia" | "pointAsk" | "notice" | "setAppBadge" | "setUpdate">
+/** What `electron/preload.ts` gives the hidden page: no part of `localPod` and `cli`, nor the site rules of `permissions`. */
+export type HiddenPageBridge = Omit<HelmDesktopBridge, "localPod" | "cli" | "permissions">
   & { permissions: Pick<DesktopPermissionsApi, "getSnapshot" | "requestOs" | "openOsSettings"> };

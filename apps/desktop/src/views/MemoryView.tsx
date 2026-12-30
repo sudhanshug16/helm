@@ -162,7 +162,7 @@ export function MemoryView({ embedded = false }: { embedded?: boolean } = {}) {
 
   // Opening Memory refreshes the list from the pod.
   useEffect(() => { void loadMatters().catch(() => {}); }, [loadMatters]);
-  // ⌘P asked for a specific Matter: open it.
+  // Another surface asked for a specific Matter: open it.
   useEffect(() => {
     if (entityLink?.kind !== "matter") return;
     useHelmStore.getState().clearEntityLink(entityLink.nonce);

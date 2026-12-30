@@ -35,7 +35,7 @@ import { errorText, markThreadRead, toolDetailsKey, useHelmStore, type HelmState
 import { MessageAttachments } from "./Attachments";
 import { openT3Link, t3WatchTitle } from "./T3Status";
 import { MINIMAP_MIN_TURNS, TimelineMinimap } from "./TimelineMinimap";
-import { cx, Dot, Markdown, openInHelm, Pill, RoleAvatar, Spinner, useAction, useCopy, type Tone } from "./ui";
+import { cx, Dot, ExternalLink as LinkOut, Markdown, openInHelm, Pill, RoleAvatar, Spinner, useAction, useCopy, validWebUrl, type Tone } from "./ui";
 
 export function useThreadRead(id?: ThreadId) {
   const unreadCount = useHelmStore((state) => id ? state.threads.find((item) => item.id === id)?.unreadCount ?? 0 : 0);
@@ -430,25 +430,18 @@ function ContextChip({ kind, context }: { kind: "view" | "point"; context: Requi
   </div>;
 }
 
-/** The `[Browser Tab #…]` reference an owner message was sent with, as a chip that jumps to the tab when it is still open. */
+/** The `[Browser Tab #…]` reference an owner message was sent with, as a chip that opens the tab's address. */
 export function TabRefChip({ tabRef, className = "mb-1.5" }: { tabRef: MessageTabRef; className?: string }) {
-  const { appId, open } = useHelmStore(useShallow((state) => {
-    const tab = state.browserTabs.find((item) => item.tabId === tabRef.tabId);
-    return { open: !!tab, appId: tab?.appId };
-  }));
-  const go = () => {
-    const state = useHelmStore.getState();
-    if (appId) return state.openWebApp(appId);
-    state.openBrowser(tabRef.tabId);
-    void state.updateBrowserTab({ tabId: tabRef.tabId, active: true }).catch(() => {});
-  };
-  return <button type="button" disabled={!open} onClick={go} data-tab-ref={tabRef.tabId}
-    title={`${tabRef.url}${open ? "\nOpen this tab" : "\nThis tab is no longer open"}`}
-    className={cx("inline-flex h-6 max-w-full items-center gap-1.5 rounded-full border border-line bg-surface px-2 text-2xs text-fg-2 transition-colors enabled:hover:border-line-2 enabled:hover:text-fg disabled:opacity-60", className)}>
+  const url = validWebUrl(tabRef.url);
+  const chip = cx("inline-flex h-6 max-w-full items-center gap-1.5 rounded-full border border-line bg-surface px-2 text-2xs text-fg-2", className);
+  const label = <>
     <Globe size={11} className="shrink-0 text-fg-3" />
     <span className="min-w-0 truncate font-medium">{tabRef.label}</span>
     <span className="max-w-[140px] shrink-0 truncate text-fg-3">{urlHost(tabRef.url)}</span>
-  </button>;
+  </>;
+  return <span className="contents" data-tab-ref={tabRef.tabId}>{url
+    ? <LinkOut url={url} title={url} className={cx(chip, "transition-colors hover:border-line-2 hover:text-fg")}>{label}</LinkOut>
+    : <span className={chip}>{label}</span>}</span>;
 }
 
 const actionButton = "inline-flex h-6 min-w-6 items-center justify-center gap-1 rounded-md px-1.5 text-2xs font-medium text-fg-3 transition-colors duration-100 hover:bg-hover hover:text-fg disabled:opacity-40";
@@ -727,7 +720,7 @@ function CitationResponseCard({
 }
 
 /**
- * One transcript message in Helm's single chat layout (the same everywhere: ⌘J, Chat, Board task sheet,
+ * One transcript message in Helm's single chat layout (the same everywhere: Chat, Board task sheet,
  * background work): owner turns as right-aligned soft bubbles, agent / system turns as editorial prose.
  */
 export const MessageRow = memo(function MessageRow({ message, fallbackSlug, focused, onFork, onJumpToCitation, hideToolCalls = false, continued = false, runToolCount }: {
@@ -1242,7 +1235,7 @@ function isRoutineEventMessage(message: ThreadMessage): boolean {
 }
 
 /**
- * Thread transcript: Helm's one chat layout (modeled on the ⌘J drawer), used by every chat surface
+ * Thread transcript: Helm's one chat layout, used by every chat surface
  * through {@link ChatPane}. Owner bubbles on the right, agent prose full-width (never in bubbles),
  * compact tool groups, a tight centered column that reads the same at drawer and full-page widths.
  */

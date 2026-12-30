@@ -40,8 +40,7 @@ export const tracker = new ActivityTracker({
 });
 
 const TRACKED_KEYS = [
-  "section", "activeAppId", "activeAppTabs", "activeBrowserTabId", "browserTabs", "webApps", "taskId", "tasks", "projects",
-  "threadId", "threads", "roles", "settingsTab", "memoryEntity", "viewDetail",
+  "section", "taskId", "tasks", "projects", "threadId", "threads", "roles", "settingsTab", "memoryEntity", "viewDetail",
 ] as const satisfies readonly (keyof HelmState)[];
 
 let last: Partial<Record<(typeof TRACKED_KEYS)[number], unknown>> = {};
@@ -53,7 +52,7 @@ function observeStore(state: HelmState, force = false): void {
   tracker.observe(deriveActivityView(state));
 }
 
-/** Start following Helm navigation (call once from the shell). Returns a stop function. */
+/** Start following Helm navigation (call once). Returns a stop function. */
 export function startActivityTracking(): () => void {
   observeStore(useHelmStore.getState(), true);
   const unsubscribe = useHelmStore.subscribe((state) => observeStore(state));

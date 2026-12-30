@@ -471,6 +471,18 @@ test("hover moves the mouse to the ref without pressing; dialog answers via Page
   expect(transport.commands("Page.handleJavaScriptDialog").map((call) => call.params)).toEqual([{ accept: false, promptText: "x" }]);
 });
 
+test("answering a dialog when none is open says so", async () => {
+  const { browser, transport } = fixture();
+  const { tab: { tabId } } = await browser.openTab({ url: "example.com" });
+  const send = transport.send.bind(transport);
+  transport.send = async <T>(method: string, params?: Record<string, unknown>, sessionId?: string) => {
+    if (method === "Page.handleJavaScriptDialog") throw new Error("No dialog is showing");
+    return send<T>(method, params, sessionId);
+  };
+  expect(await browser.action({ requestId: newId("browserAction"), tabId, action: BrowserAction.parse({ kind: "dialog", accept: true }) }))
+    .toMatchObject({ ok: false, error: "No JavaScript dialog is open on this tab (No dialog is showing)" });
+});
+
 /* In-page scripts, run against a tiny fake DOM. */
 
 type FakeRect = { left: number; top: number; width: number; height: number };

@@ -65,4 +65,12 @@ describe("agents in Ardia's tabs", () => {
     await runStep({ kind: "navigate", url: "https://example.com/" }, page);
     expect(sent.at(-1)).toBe("Page.navigate");
   });
+
+  test("answering a dialog when none is open says so", async () => {
+    const page: Page = {
+      cdp: async () => { throw new Error("No dialog is showing"); },
+      undo: async () => ({}), picture: async () => undefined, pause: async () => {}, now: () => 0, allowed: () => {},
+    };
+    await expect(runStep({ kind: "dialog", accept: false }, page)).rejects.toThrow("No JavaScript dialog is open on this tab");
+  });
 });

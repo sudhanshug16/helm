@@ -74,7 +74,7 @@ const page = (section: string, bare = true, more: Partial<HelmState> = {}) => {
     open: (url: string) => { opened.push(url); return {}; },
   };
   (globalThis as { window: unknown }).window = window;
-  useHelmStore.setState({ threads, popoutTarget: parsePopoutKey(`section:${section}`), section: section as HelmState["section"], mode: "live", threadId: undefined, taskId: undefined, chatDraft: false, chatHistoryOpen: false, notices: [], noticeActions: [], ...more });
+  useHelmStore.setState({ threads, popoutTarget: parsePopoutKey(`section:${section}`), section: section as HelmState["section"], mode: "live", threadId: undefined, taskId: undefined, chatDraft: false, chatHistoryOpen: false, notices: [], ...more });
 };
 beforeEach(() => { asked = []; opened = []; plugin = true; });
 afterEach(() => { (globalThis as { window: unknown }).window = real.window; useHelmStore.setState(real.initial, true); });
@@ -126,6 +126,29 @@ test("the list of all chats keeps its page when a chat is opened from it", () =>
   store().openThread("a" as ThreadId);
   expect(asked).toEqual([`${at}agents&bare=1#thread=a`]);
   expect(store().chatHistoryOpen).toBe(true);
+});
+
+test("a message found by the search opens its chat at that message", () => {
+  page("agents", true, { chatHistoryOpen: true });
+  store().openThread("b" as ThreadId, "msg_1" as HelmState["messageId"]);
+  expect(asked).toEqual([`${at}agents&bare=1#thread=b&message=msg_1`]);
+  // The tab that opened there shows the chat itself.
+  page("agents");
+  store().openThread("b" as ThreadId, "msg_1" as HelmState["messageId"], { forceStandalone: true });
+  expect(asked).toHaveLength(1);
+  expect(store()).toMatchObject({ threadId: "b", messageId: "msg_1" });
+});
+
+test("an Automation, a Scripted App and a clip open on the page that lists them", () => {
+  page("apps");
+  store().openAutomation("deploy-dashboard", "ui");
+  expect(store()).toMatchObject({ section: "apps", appsMode: "scripted", entityLink: { kind: "automation", id: "deploy-dashboard" } });
+  store().openAutomation("nightly-digest", "headless");
+  expect(store()).toMatchObject({ section: "apps", appsMode: "automations", entityLink: { kind: "automation", id: "nightly-digest" } });
+  page("clips");
+  store().openClip("clp_1");
+  expect(store()).toMatchObject({ section: "clips", entityLink: { kind: "clip", id: "clp_1" } });
+  expect(asked).toEqual([]);
 });
 
 test("a window that is not a browser tab moves inside itself as before", () => {

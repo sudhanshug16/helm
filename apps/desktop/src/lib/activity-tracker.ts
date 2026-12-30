@@ -1,19 +1,15 @@
 import {
   activityTargetKey,
   DEFAULT_MAIN_AGENT_ID,
-  sanitizeActivityUrl,
   type ActivityKind,
   type AgentRole,
-  type PodBrowserTab,
   type Project,
   type Task,
   type Thread,
   type UserActivityEntry,
   type UserActivityInput,
   type UserViewContext,
-  type WebApp,
 } from "@helm/protocol";
-import { currentTab } from "./browser";
 
 /**
  * Unified Helm navigation tracker. Pure logic (no React / Zustand / IPC):
@@ -26,11 +22,6 @@ import { currentTab } from "./browser";
 /** The store fields the tracker reads (a structural subset of `HelmState`). */
 export interface ActivitySnapshot {
   section: string;
-  activeAppId?: string;
-  activeAppTabs?: Readonly<Record<string, number>>;
-  activeBrowserTabId?: number;
-  browserTabs: readonly PodBrowserTab[];
-  webApps: readonly Pick<WebApp, "id" | "name">[];
   taskId?: string;
   tasks: readonly Pick<Task, "id" | "key" | "title" | "projectId">[];
   projects: readonly Pick<Project, "id" | "name">[];
@@ -47,11 +38,9 @@ export interface ActivitySnapshot {
 export type ActivityView = Omit<UserActivityInput, "id" | "ts" | "dwellMs" | "source">;
 
 const SETTINGS_LABELS: Record<string, string> = {
-  general: "General", habits: "Habits", memory: "Memory", shortcuts: "Shortcuts", quiet: "Quiet Time", permissions: "Permissions", dictation: "Dictation", browser: "Browser",
+  general: "General", habits: "Habits", memory: "Memory", quiet: "Quiet Time", permissions: "Permissions", dictation: "Dictation",
   pods: "Pods & Mesh", hub: "Helm Hub", integrations: "Integrations", skills: "Skills", harnesses: "Harnesses", secrets: "Secrets", updates: "Updates",
 };
-
-const isBlankUrl = (url?: string) => !url || url === "about:blank" || url.startsWith("about:blank");
 
 function compact<T extends object>(obj: T): T {
   const record = obj as Record<string, unknown>;
@@ -62,7 +51,7 @@ function compact<T extends object>(obj: T): T {
 /** Typed builder so literal `kind`s narrow to `ActivityKind`. */
 const view = (v: ActivityView): ActivityView => compact(v);
 
-/** Where the owner is in Helm right now, or `undefined` for views not worth recording (blank tabs). */
+/** Where the owner is in Helm right now, or `undefined` for a page not worth recording. */
 export function deriveActivityView(s: ActivitySnapshot): ActivityView | undefined {
   if (s.taskId && s.section === "board") {
     const task = s.tasks.find((t) => t.id === s.taskId || t.key === s.taskId);
@@ -72,21 +61,6 @@ export function deriveActivityView(s: ActivitySnapshot): ActivityView | undefine
     });
   }
   switch (s.section) {
-    case "app": {
-      if (!s.activeAppId) return undefined;
-      const app = s.webApps.find((a) => a.id === s.activeAppId);
-      const tab = currentTab({ ...s, section: "app" });
-      if (tab && isBlankUrl(tab.url)) return undefined;
-      return view({
-        kind: "web_app", section: "app", title: tab?.title || app?.name || "Web App", appId: s.activeAppId, appName: app?.name,
-        tabId: tab?.tabId, url: tab?.url ? sanitizeActivityUrl(tab.url) : undefined,
-      });
-    }
-    case "browser": {
-      const tab = currentTab({ ...s, section: "browser" });
-      if (!tab || isBlankUrl(tab.url)) return undefined;
-      return view({ kind: "browser_tab", section: "browser", title: tab.title || tab.url, tabId: tab.tabId, url: sanitizeActivityUrl(tab.url) });
-    }
     case "board":
       return view({ kind: "board", section: "board", title: "Work" });
     case "agents": {
@@ -202,7 +176,7 @@ export class ActivityTracker {
       return;
     }
     if (!view) {
-      // Blank tab / unrecorded view: drop a still-settling view; the open visit stays "current".
+      // A view not worth recording: drop a still-settling view; the open visit stays "current".
       this.cancelSettle();
       this.latest = undefined;
       return;

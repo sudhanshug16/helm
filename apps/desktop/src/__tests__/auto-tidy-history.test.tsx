@@ -4,11 +4,8 @@ import {
   type AgentId, type AgentRole, type AgentRun, type SecretRequest, type T3CodeWatch, type Task, type TaskId, type Thread, type ThreadId,
 } from "@helm/protocol";
 import { CHAT_LAST_ACTIVE_KEY, selectChatsToTidy } from "../lib/auto-tidy";
-import { DEFAULT_BROWSER_PREFS } from "../lib/browser-features";
 import { chatLabel } from "../lib/chat-list";
 import { OPEN_CHAT_TABS_KEY } from "../lib/open-chat-tabs";
-import { SPLIT_TABS_STORAGE_KEY } from "../lib/split-tabs";
-import { SIDEBAR_WORK_ORDER_KEY } from "../lib/work-sidebar";
 import { applyEvent, useHelmStore } from "../store/useHelmStore";
 import { storeHarness } from "./helpers/store";
 
@@ -47,22 +44,15 @@ const makeTask = (key: string, title: string, status: Task["status"], overrides:
 const resetStore = () => {
   try {
     localStorage.removeItem(OPEN_CHAT_TABS_KEY);
-    localStorage.removeItem(SIDEBAR_WORK_ORDER_KEY);
-    localStorage.removeItem(SPLIT_TABS_STORAGE_KEY);
     localStorage.removeItem(CHAT_LAST_ACTIVE_KEY);
   } catch { /* ignore */ }
   useHelmStore.setState({
     ...initial,
     roles: [role],
     defaultRoleId: roleId,
-    browserClosedTabs: [],
-    browserPrefs: DEFAULT_BROWSER_PREFS,
     chatLastActiveAt: {},
-    splitGroups: [],
     openChatTabs: [],
-    sidebarWorkOrder: [],
     notices: [],
-    noticeActions: [],
   }, true);
 };
 
@@ -117,8 +107,6 @@ describe("Chat auto-tidy & primary task chat title display", () => {
       activeThreadId: activeVisible.id,
       chatLastActiveAt: {},
       now,
-      idleMs: HOUR_MS,
-      enabled: true,
     });
 
     expect(res.archivedIds.sort()).toEqual([archivedShipped.id, shippedTaskChat.id].sort());
@@ -134,7 +122,7 @@ describe("Chat auto-tidy & primary task chat title display", () => {
     expect(res.removeIds).not.toContain(workingTaskChat.id);
   });
 
-  test("live thread.updated archive event removes shipped chat from sidebar without losing it from threads", () => {
+  test("live thread.updated archive event removes a shipped chat from the open chats without losing it from threads", () => {
     const c1 = makeThread("T-551: Shipped task", { kind: "task_thread" });
     const c2 = makeThread("Other chat");
     useHelmStore.setState({
@@ -143,12 +131,10 @@ describe("Chat auto-tidy & primary task chat title display", () => {
       threadId: c1.id,
       threads: [c1, c2],
       openChatTabs: [c1.id, c2.id],
-      sidebarWorkOrder: [`chat:${c1.id}`, `chat:${c2.id}`],
     });
     const patch = applyEvent(useHelmStore.getState(), { type: "thread.updated", thread: { ...c1, status: "archived" } });
     useHelmStore.setState(patch);
     expect(useHelmStore.getState().openChatTabs).toEqual([c2.id]);
-    expect(useHelmStore.getState().sidebarWorkOrder).toEqual([`chat:${c2.id}`]);
     expect(useHelmStore.getState().threads.find((t) => t.id === c1.id)?.status).toBe("archived");
   });
 
@@ -175,8 +161,6 @@ describe("tidyIdleChats", () => {
       section: "board",
       threads: [idleChat],
       openChatTabs: [idleChat.id],
-      sidebarWorkOrder: [`chat:${idleChat.id}`],
-      browserTabs: [],
     });
     const tidied = useHelmStore.getState().tidyIdleChats();
     expect(tidied).toEqual({ archived: 0, idle: 1 });

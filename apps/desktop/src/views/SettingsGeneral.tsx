@@ -220,7 +220,7 @@ export function GeneralSettings() {
     <HelmAppPanel />
     <TypingSettings />
     <DeveloperSettings />
-    {developerMode && <DiagnosticsSection bridge={appDiagnostics} />}
+    {developerMode && <DiagnosticsSection desktop={appDiagnostics} />}
     {appReady && <CrashReportingSettings />}
   </div>;
   return <div className="flex flex-col gap-8">

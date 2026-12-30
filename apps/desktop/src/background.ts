@@ -68,13 +68,13 @@ useHelmStore.subscribe((state, before) => {
     const more = unread > shownUnread;
     wantedUnread = unread;
     clearTimeout(unreadTimer);
-    unreadTimer = setTimeout(() => { if (unread !== shownUnread) { shownUnread = unread; getDesktopBridge()?.setAppBadge?.(unread); } }, more ? 1500 : 0);
+    unreadTimer = setTimeout(() => { if (unread !== shownUnread) { shownUnread = unread; getDesktopBridge()?.setAppBadge(unread); } }, more ? 1500 : 0);
   }
   const update = state.mode === "live" ? appUpdate(state) : undefined;
-  if (JSON.stringify(update) !== JSON.stringify(shownUpdate)) { shownUpdate = update; getDesktopBridge()?.setUpdate?.(update); }
+  if (JSON.stringify(update) !== JSON.stringify(shownUpdate)) { shownUpdate = update; getDesktopBridge()?.setUpdate(update); }
   if (state.notices.length) {
     for (const text of state.notices) getDesktopBridge()?.notice?.(text);
-    useHelmStore.setState({ notices: [], noticeActions: [] });
+    useHelmStore.setState({ notices: [] });
   }
 });
 void syncPointAsk();

@@ -116,16 +116,12 @@ describe("Apps section frame", () => {
     expect(studio).toContain('aria-label="Loading Apps"');
   });
 
-  test("openApps lands on a given part and keeps it across leaving and returning", () => {
+  test("the part on screen stays across leaving and returning", () => {
     const store = useHelmStore.getState();
-    store.openApps("automations");
-    expect(useHelmStore.getState()).toMatchObject({ section: "apps", appsMode: "automations" });
+    store.setAppsMode("automations");
     store.navigate("board");
     store.navigate("apps");
     expect(useHelmStore.getState()).toMatchObject({ section: "apps", appsMode: "automations" });
-    store.setAppsMode("apps");
-    store.openApps();
-    expect(useHelmStore.getState().appsMode).toBe("apps");
   });
 
   test("view context: the section reads as Apps; a selected script keeps its id for Talk to Agent", () => {

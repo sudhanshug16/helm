@@ -6,7 +6,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { DIAG_LOG_CAP_NOTE, type DiagLogEntry, type PodDiagnosticsBundle } from "@helm/protocol";
 import { IssueReportModal } from "../components/IssueReportModal";
 import { DiagnosticsSection, diagnosticsIssueContext } from "../components/DiagnosticsSection";
-import type { DesktopDiagnosticsBundle, HelmDesktopBridge } from "../lib/desktop-bridge";
+import type { DesktopDiagnosticsBundle } from "../lib/desktop-bridge";
 import { buildDiagnosticsReport, collectDiagnosticsBundle, formatDiagnosticsBundle, type DiagnosticsBundleParts } from "../lib/diagnostics-bundle";
 import { useDeveloperMode } from "../lib/dev-mode";
 import type { CallSystemFn } from "../lib/helm-client";
@@ -107,13 +107,11 @@ describe("formatDiagnosticsBundle", () => {
 });
 
 describe("collectDiagnosticsBundle", () => {
-  const bridge = (bundle: () => Promise<DesktopDiagnosticsBundle>) => ({ platform: "darwin", diagnostics: { bundle, openLogs: async () => ({ ok: true }) } }) as unknown as HelmDesktopBridge;
-
   test("gathers desktop + renderer + pod parts", async () => {
     const calls: string[] = [];
     const callSystem = (async (method: string, params: unknown) => { calls.push(`${method}:${JSON.stringify(params)}`); return podBundle; }) as unknown as CallSystemFn;
     noteDiagnostic("clips", "camera bubble failed", { error: "denied" }, "warn");
-    const parts = await collectDiagnosticsBundle({ bridge: bridge(async () => desktopBundle), callSystem, podConnected: true, origin: "http://127.0.0.1:4242", now: () => new Date("2026-12-12T00:00:00Z") });
+    const parts = await collectDiagnosticsBundle({ desktop: async () => desktopBundle, callSystem, podConnected: true, origin: "http://127.0.0.1:4242", now: () => new Date("2026-12-12T00:00:00Z") });
     expect(calls).toEqual(['system.diagnostics_bundle:{"limit":200}']);
     expect(parts.generatedAt).toBe("2026-12-12T00:00:00.000Z");
     expect(parts.desktop).toEqual(desktopBundle);
@@ -122,9 +120,9 @@ describe("collectDiagnosticsBundle", () => {
     expect(parts.client).toEqual({ desktop: true, origin: "http://127.0.0.1:4242" });
   });
 
-  test("an offline / older pod or a failing bridge never blocks the bundle", async () => {
+  test("an offline / older pod or a failing Helm app never blocks the bundle", async () => {
     const failing = (async () => { throw new Error("method_not_found: system.diagnostics_bundle"); }) as unknown as CallSystemFn;
-    const older = await buildDiagnosticsReport({ bridge: bridge(async () => { throw new Error("IPC down"); }), callSystem: failing, podConnected: true });
+    const older = await buildDiagnosticsReport({ desktop: async () => { throw new Error("IPC down"); }, callSystem: failing, podConnected: true });
     expect(older.parts.pod).toBeNull();
     expect(older.parts.podError).toBe("method_not_found: system.diagnostics_bundle");
     expect(older.parts.desktop).toBeNull();
@@ -223,18 +221,12 @@ describe("IssueReportModal diagnostics attachment", () => {
 });
 
 describe("Settings → Diagnostics card", () => {
-  test("renders Copy / Report / Open logs with the log-cap note", () => {
-    const desktop = { platform: "darwin", diagnostics: { bundle: async () => desktopBundle, openLogs: async () => ({ ok: true }) } } as unknown as HelmDesktopBridge;
-    const html = renderToStaticMarkup(<DiagnosticsSection bridge={desktop} />);
+  test("renders Copy / Report with the log-cap note, in Developer Mode only", () => {
+    const html = renderToStaticMarkup(<DiagnosticsSection />);
     expect(html).toContain("Diagnostics");
     expect(html).toContain("Copy diagnostics");
     expect(html).toContain("Report issue…");
-    expect(html).toContain("Open logs folder");
     expect(html).toContain("Local rotating logs · capped at 10 MB · tokens, prompts &amp; transcripts redacted");
-
-    const web = renderToStaticMarkup(<DiagnosticsSection bridge={null} />);
-    expect(web).toContain("Copy diagnostics");
-    expect(web).not.toContain("Open logs folder");
 
     expect(renderToStaticMarkup(<GeneralSettings />)).not.toContain('aria-label="Diagnostics"');
     useDeveloperMode.getState().setDeveloperMode(true);

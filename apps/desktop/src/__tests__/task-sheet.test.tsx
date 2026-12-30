@@ -21,13 +21,11 @@ const reply = { id: newId("message"), threadId: thread.id, authorType: "agent", 
 
 describe("Board task survives leaving the Board", () => {
   const leaveAndReturn: [string, () => void][] = [
-    ["a Web App", () => useHelmStore.getState().openWebApp("app_slack")],
-    ["the Browser", () => useHelmStore.getState().openBrowser()],
     ["Chat", () => useHelmStore.getState().openChat()],
     ["a thread", () => useHelmStore.getState().openThread(thread.id)],
     ["a new chat", () => useHelmStore.getState().startNewChat()],
     ["Settings", () => useHelmStore.getState().openSettings("general")],
-    ["Apps", () => useHelmStore.getState().openApps()],
+    ["Apps", () => useHelmStore.getState().navigate("apps")],
     ["Memory", () => useHelmStore.getState().navigate("memory")],
   ];
   for (const [name, leave] of leaveAndReturn) {
@@ -47,22 +45,6 @@ describe("Board task survives leaving the Board", () => {
     useHelmStore.getState().openTask(taskId);
     useHelmStore.getState().openTask();
     expect(useHelmStore.getState()).toMatchObject({ section: "board", taskId: undefined });
-  });
-
-  test("Back / Forward restore the Board exactly: closed vs. with its task", () => {
-    useHelmStore.setState({ tasks: [task] });
-    useHelmStore.getState().openTask(taskId);
-    useHelmStore.getState().openNavLocation({ section: "board" });
-    expect(useHelmStore.getState()).toMatchObject({ section: "board", taskId: undefined });
-    useHelmStore.getState().openNavLocation({ section: "settings", settingsTab: "general" });
-    useHelmStore.getState().openNavLocation({ section: "board", taskId });
-    expect(useHelmStore.getState()).toMatchObject({ section: "board", taskId });
-  });
-
-  test("a Web App re-select is not blocked by a task left open on the Board", () => {
-    useHelmStore.setState({ section: "app", activeAppId: "app_slack", taskId, activeAppTabs: {}, appUnread: {} });
-    useHelmStore.getState().openWebApp("app_slack");
-    expect(useHelmStore.getState()).toMatchObject({ section: "app", activeAppId: "app_slack", taskId });
   });
 });
 

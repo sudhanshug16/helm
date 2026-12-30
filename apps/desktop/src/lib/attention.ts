@@ -6,8 +6,6 @@ export interface Waiting {
   secrets: number;
 }
 
-export const NOT_WAITING: Waiting = { secrets: 0 };
-
 export const isWaiting = (waiting: Waiting) => waiting.secrets > 0;
 
 /** "Needs input" / "N waiting" — the one label every list uses. */

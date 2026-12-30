@@ -111,13 +111,6 @@ describe("settings navigation", () => {
     useHelmStore.getState().openSettings();
     expect(useHelmStore.getState()).toMatchObject({ section: "settings", settingsTab: "integrations" });
   });
-
-  test("openPods / openUpdates land on their sub-pages", () => {
-    useHelmStore.getState().openPods();
-    expect(useHelmStore.getState()).toMatchObject({ section: "settings", settingsTab: "pods" });
-    useHelmStore.getState().openUpdates();
-    expect(useHelmStore.getState()).toMatchObject({ section: "settings", settingsTab: "updates" });
-  });
 });
 
 describe("SettingsView", () => {

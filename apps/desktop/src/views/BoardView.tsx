@@ -249,7 +249,7 @@ export function BoardView({ addFocus }: { addFocus: number }) {
   const clearFilters = () => { setFilter(""); setWaitingOnly(false); };
   const loadingHistory = collection !== "active" && !history[collection];
 
-  // `relative`: the task sheet docks inside the Board, so the sidebar and every other section stay usable.
+  // `relative`: the task sheet docks inside the Board.
   return <div className="relative flex min-h-0 flex-1 flex-col">
     <ViewHeader title="Work" icon={LayoutGrid}>
       <label className="relative block">

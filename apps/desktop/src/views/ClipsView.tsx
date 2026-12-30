@@ -27,7 +27,6 @@ import { cx, EmptyState, openExternal, Panel, Pill, Segmented, Spinner, Toggle, 
 import { isHubConnected, publishClipToHub } from "../lib/clip-hub";
 import { appClips } from "../lib/helm-app";
 import { clearSentDraft, useDraft } from "../lib/drafts";
-import { formatBytes } from "../lib/browser-features";
 import { age, shortTime } from "../lib/presentation";
 import { errorText, useHelmStore } from "../store/useHelmStore";
 
@@ -87,7 +86,7 @@ export function ClipsView() {
     void loadHubStatus();
   }, [loadHubStatus]);
 
-  // ⌘P (or another surface) asked for a specific clip: open it.
+  // Another surface asked for a specific clip: open it.
   const entityLink = useHelmStore((s) => s.entityLink);
   useEffect(() => {
     if (entityLink?.kind !== "clip") return;
@@ -688,6 +687,15 @@ function ClipDetailView({
 }
 
 /* =============================== Hub sharing ================================ */
+
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  const units = ["B", "KB", "MB", "GB"];
+  let val = bytes;
+  let idx = 0;
+  while (val >= 1024 && idx < units.length - 1) { val /= 1024; idx++; }
+  return `${val >= 10 || idx === 0 ? Math.round(val) : val.toFixed(1)} ${units[idx]}`;
+}
 
 /** Hub status for a finished clip: link + copy when uploaded, progress, or a clear Retry on failure. */
 export function ClipHubShareBar({ clip, hubConnected, onUpdated }: { clip: ClipRecord; hubConnected: boolean; onUpdated: (next: ClipRecord) => void }) {

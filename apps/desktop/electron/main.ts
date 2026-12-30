@@ -379,7 +379,7 @@ function captureMemorySnapshot() {
       return [{ pid: contents.getOSProcessId(), kind: isPage(contents.id) || setup?.owns(contents) ? "shell" as const : "hud" as const, label, redactedLabel: label }];
     } catch { return []; }
   });
-  return collectProcessMemory({ metrics: app.getAppMetrics(), webContents: known, tabCounts: { live: 0, frozen: 0, sleeping: 0 } });
+  return collectProcessMemory({ metrics: app.getAppMetrics(), webContents: known });
 }
 const diagnostics = () => buildDesktopDiagnostics({
   appVersion: app.getVersion(), electronVersion: process.versions.electron ?? "unknown", chromeVersion: process.versions.chrome,

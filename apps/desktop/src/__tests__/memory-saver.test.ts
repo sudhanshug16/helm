@@ -46,9 +46,8 @@ describe("Idle camera bubble reclamation", () => {
 });
 
 describe("Process memory diagnostics", () => {
-  test("collectProcessMemory maps OS PIDs to tabs, shells, GPU, extensions, and redacts for bundles", () => {
+  test("collectProcessMemory maps OS PIDs to the hidden page, panels and GPU, and redacts for bundles", () => {
     const snap = collectProcessMemory({
-      tabCounts: { live: 2, frozen: 1, sleeping: 8 },
       metrics: [
         { pid: 100, type: "Browser", memory: { workingSetSize: 180 * 1024 } },
         { pid: 101, type: "GPU", memory: { workingSetSize: 320 * 1024 } },
@@ -58,9 +57,9 @@ describe("Process memory diagnostics", () => {
         { pid: 105, type: "Tab", memory: { workingSetSize: 90 * 1024 } },
       ],
       webContents: [
-        { pid: 103, kind: "shell", label: "Helm shell (main)", redactedLabel: "Helm shell (main)" },
-        { pid: 104, kind: "tab", label: "Secret Payroll Doc", redactedLabel: "docs.example.com" },
-        { pid: 105, kind: "extension", label: "Extension (uBlock Origin)", redactedLabel: "Extension (uBlock Origin)" },
+        { pid: 103, kind: "shell", label: "Helm in the background", redactedLabel: "Helm in the background" },
+        { pid: 104, kind: "hud", label: "Secret Payroll Doc", redactedLabel: "Floating panel" },
+        { pid: 105, kind: "hud", label: "Floating panel", redactedLabel: "Floating panel" },
       ],
     });
 
@@ -69,14 +68,11 @@ describe("Process memory diagnostics", () => {
     expect(snap.gpuMB).toBe(320);
     expect(snap.rendererMB).toBe(490);
     expect(snap.rendererCount).toBe(3);
-    expect(snap.liveTabCount).toBe(2);
-    expect(snap.frozenTabCount).toBe(1);
-    expect(snap.sleepingTabCount).toBe(8);
     expect(snap.processes[0]).toMatchObject({ pid: 101, kind: "gpu", memoryMB: 320 });
-    expect(snap.processes[1]).toMatchObject({ pid: 104, kind: "tab", label: "Secret Payroll Doc", redactedLabel: "docs.example.com" });
+    expect(snap.processes[1]).toMatchObject({ pid: 104, kind: "hud", label: "Secret Payroll Doc", redactedLabel: "Floating panel" });
 
     const redacted = redactMemorySnapshot(snap);
-    expect(redacted.processes[1]!.label).toBe("docs.example.com");
+    expect(redacted.processes[1]!.label).toBe("Floating panel");
 
     const text = formatDiagnosticsBundle({
       generatedAt: "2026-12-18T00:00:00.000Z",
@@ -94,8 +90,7 @@ describe("Process memory diagnostics", () => {
       },
     });
     expect(text).toContain("memory: 1015 MB across 6 processes");
-    expect(text).toContain("2 live (1 paused) / 8 sleeping tabs");
-    expect(text).toContain("docs.example.com (240 MB)");
+    expect(text).toContain("Floating panel (240 MB)");
     expect(text).not.toContain("Secret Payroll Doc");
   });
 });

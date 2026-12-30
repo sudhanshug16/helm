@@ -9,7 +9,6 @@ import { TaskDetailDrawer, TaskTopPanel } from "../components/TaskDetailDrawer";
 import { useDeveloperMode } from "../lib/dev-mode";
 import {
   isT3WatchLive, liveT3ThreadIds, primaryT3Watch, t3WatchesForTask, t3WatchesForThread, t3WatchPhase, t3WatchShortLabel, t3WatchTone,
-  waitingT3ThreadIds,
 } from "../lib/t3-watches";
 import { applyEvent, snapshot, useHelmStore, type HelmState } from "../store/useHelmStore";
 import { AgentsView } from "../views/AgentsView";
@@ -124,10 +123,9 @@ describe("t3-watches helpers", () => {
     expect(t3WatchesForTask(relinked, linked.id)).toEqual([liveA]);
 
     expect([...liveT3ThreadIds(state)].sort()).toEqual([taskThread.id, unrelated.id].sort());
-    expect([...waitingT3ThreadIds(state)]).toEqual([side.id]);
     // A newer settled row on the same T3 thread clears an older "needs input".
     const answered = { ...sideInput, id: "t3w_9999", t3Status: "completed", updatedAt: "2026-12-22T11:00:00.000Z" };
-    expect(waitingT3ThreadIds({ t3Watches: [sideInput, answered] }).size).toBe(0);
+    expect(t3WatchesForThread({ t3Watches: [sideInput, answered] }, side.id)).toEqual([answered]);
   });
 });
 

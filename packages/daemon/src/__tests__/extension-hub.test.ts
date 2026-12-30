@@ -30,6 +30,15 @@ test("the hub never asks a plain Chrome extension to open tabs", async () => {
   expect(sent.map(({ type }) => type)).toEqual(["auth_ok"]);
 });
 
+test("a tab the browser refuses to open gives the agent the browser's own reason", async () => {
+  const { hub, sent, say } = connect(HELM_ARDIA_BROWSER, [tab(1)]);
+  const opening = hub.openTab({ url: "https://a.example/" });
+  const { requestId } = sent.at(-1) as Extract<ChromeExtMessage, { type: "open_tab" }>;
+  say({ type: "open_tab_result", requestId, ok: false, error: "Only ordinary web pages can be opened." });
+  await expect(opening).rejects.toThrow("Only ordinary web pages can be opened.");
+  expect(hub.tabs().map(({ tabId }) => tabId)).toEqual([1]);
+});
+
 test("Take over ends the step that is running and refuses the next one until the person resumes", async () => {
   const { hub, sent, say } = connect(HELM_ARDIA_BROWSER, [tab(1), tab(2)]);
   const running = hub.action(snapshot(2));

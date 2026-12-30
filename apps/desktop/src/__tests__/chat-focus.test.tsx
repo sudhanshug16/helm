@@ -1,9 +1,8 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { act, type ReactNode } from "react";
-import type { PodBrowserTab, T3CodeWatch } from "@helm/protocol";
+import type { T3CodeWatch } from "@helm/protocol";
 import { ChatPane } from "../components/ChatPane";
 import { T3ThreadList } from "../components/T3Status";
-import { currentTab } from "../lib/browser";
 import { chatPaneForTyping } from "../lib/chat-focus";
 import { useDeveloperMode } from "../lib/dev-mode";
 import { clearAllDrafts } from "../lib/drafts";
@@ -17,7 +16,6 @@ afterEach(async () => {
   await dom.cleanup();
   clearAllDrafts();
   useDeveloperMode.getState().resetForTests();
-  useHelmStore.getState().bindNativeBrowser(undefined);
   useHelmStore.setState(initial, true);
 });
 afterAll(() => dom.restore());
@@ -175,114 +173,6 @@ describe("chat type-to-focus", () => {
     const visible = await dom.mount(<>{pane("Shown")}<div hidden>{pane("Hidden")}</div></>);
     await key(document.body, "h");
     expect(focused()).toBe(field(visible.container, "Shown"));
-  });
-});
-
-describe("closing Browser tabs quickly", () => {
-  const tab = (tabId: number, appId?: string) => ({ tabId, url: `https://site${tabId}.test/`, title: `Site ${tabId}`, active: false, pinned: false, loading: false,
-    ...(appId && { appId }) }) as unknown as PodBrowserTab;
-
-  /** A native browser whose closes finish only when the test says so. Snapshots are taken at settle time or passed in. */
-  function native(ids: number[], appId?: string) {
-    let open = ids.map((id) => tab(id, appId));
-    const calls: number[] = [];
-    const pending = new Map<number, { settle: (tabs?: PodBrowserTab[]) => void; fail: (error: Error) => void }>();
-    let push: (tabs: PodBrowserTab[]) => void = () => {};
-    const api = {
-      onTabsChanged: (listener: typeof push) => { push = listener; return () => {}; },
-      listTabs: async () => open,
-      closeTab: (tabId: number) => {
-        calls.push(tabId);
-        return new Promise((resolve, reject) => pending.set(tabId, {
-          settle: (tabs) => { open = open.filter((item) => item.tabId !== tabId); resolve({ tabs: tabs ?? open }); }, fail: reject,
-        }));
-      },
-      updateTab: async ({ tabId }: { tabId: number }) => ({ tab: open.find((item) => item.tabId === tabId), tabs: open }),
-    };
-    useHelmStore.setState({ mode: "live", section: appId ? "app" : "browser", browserTabs: open, activeBrowserTabId: appId ? undefined : ids[0],
-      ...(appId && { activeAppId: appId, activeAppTabs: { [appId]: ids[0]! } }), nativeBrowser: api as unknown as HelmState["nativeBrowser"] });
-    return { api, calls, pending, push: (tabs: PodBrowserTab[]) => push(tabs) };
-  }
-  const shown = () => useHelmStore.getState().browserTabs.map((item) => item.tabId);
-  const closeShown = () => { void useHelmStore.getState().closeBrowserTab(currentTab(useHelmStore.getState())!.tabId); };
-  const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
-
-  test("ten closes in a row close ten different tabs without waiting for the browser", async () => {
-    const ids = Array.from({ length: 10 }, (_, i) => i + 1);
-    const n = native(ids);
-    for (const id of ids) {
-      expect(useHelmStore.getState().activeBrowserTabId).toBe(id);
-      closeShown();
-    }
-    expect(n.calls).toEqual(ids);
-    expect(shown()).toEqual([]);
-    expect(useHelmStore.getState().activeBrowserTabId).toBeUndefined();
-    for (const id of ids) {
-      n.pending.get(id)!.settle(); // each snapshot still lists the tabs closing after it
-      await flush();
-      expect(shown()).toEqual([]);
-    }
-  });
-
-  test("closing the same tab twice sends one close", async () => {
-    const n = native([1, 2]);
-    const first = useHelmStore.getState().closeBrowserTab(1);
-    await useHelmStore.getState().closeBrowserTab(1);
-    expect(n.calls).toEqual([1]);
-    n.pending.get(1)!.settle();
-    await first;
-    expect(shown()).toEqual([2]);
-  });
-
-  test("late snapshots, pushes and updates never bring back a closing tab", async () => {
-    const n = native([1, 2, 3]);
-    useHelmStore.getState().bindNativeBrowser(n.api as never);
-    await flush();
-    const { closeBrowserTab, updateBrowserTab, receiveBrowserTab } = useHelmStore.getState();
-    const closes = [closeBrowserTab(1), closeBrowserTab(2)];
-    n.push([tab(1), tab(2), tab(3)]);
-    expect(shown()).toEqual([3]);
-    await updateBrowserTab({ tabId: 3, active: true });
-    receiveBrowserTab(tab(2));
-    expect(shown()).toEqual([3]);
-    // Replies out of order: tab 1's older snapshot arrives last and still lists tab 2.
-    n.pending.get(2)!.settle([tab(1), tab(3)]);
-    await flush();
-    n.pending.get(1)!.settle([tab(2), tab(3)]);
-    await Promise.all(closes);
-    expect(shown()).toEqual([3]);
-    // Nothing is closing any more: snapshots are taken as they are.
-    n.push([tab(3), tab(4)]);
-    expect(shown()).toEqual([3, 4]);
-  });
-
-  test("a failed close puts the tab back, on screen only if the user stayed", async () => {
-    const n = native([1, 2, 3]);
-    useHelmStore.setState({ activeBrowserTabId: 2 });
-    const failing = useHelmStore.getState().closeBrowserTab(2);
-    expect(useHelmStore.getState().activeBrowserTabId).toBe(3);
-    n.pending.get(2)!.fail(new Error("nope"));
-    await expect(failing).rejects.toThrow("nope");
-    expect(shown()).toEqual([1, 2, 3]);
-    expect(useHelmStore.getState().activeBrowserTabId).toBe(2);
-
-    const again = useHelmStore.getState().closeBrowserTab(2);
-    useHelmStore.setState({ activeBrowserTabId: 1 });
-    n.pending.get(2)!.fail(new Error("nope"));
-    await expect(again).rejects.toThrow("nope");
-    expect(shown()).toEqual([1, 2, 3]);
-    expect(useHelmStore.getState().activeBrowserTabId).toBe(1);
-  });
-
-  test("a Web App's sub-tabs advance right away too", async () => {
-    const n = native([1, 2, 3], "app_slack");
-    closeShown();
-    closeShown();
-    expect(n.calls).toEqual([1, 2]);
-    expect(useHelmStore.getState().activeAppTabs).toEqual({ app_slack: 3 });
-    expect(shown()).toEqual([3]);
-    for (const id of [1, 2]) n.pending.get(id)!.settle();
-    await flush();
   });
 });
 

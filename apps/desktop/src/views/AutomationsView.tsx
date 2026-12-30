@@ -647,7 +647,7 @@ export function AutomationsWorkspace({ initial, api: apiOverride, kind }: { init
     if (activeTab === "runs" && !runs && !runsLoading) void loadRuns();
   }, [activeTab, loadRuns, runs, runsLoading]);
 
-  // ⌘P (or another surface) asked for a specific automation: select it once this workspace shows.
+  // Another surface asked for a specific automation: select it once this workspace shows.
   const entityLink = useHelmStore((state) => state.entityLink);
   useEffect(() => {
     if (entityLink?.kind !== "automation") return;

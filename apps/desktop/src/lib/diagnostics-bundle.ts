@@ -2,7 +2,7 @@ import {
   DIAG_LOG_CAP_NOTE, formatDiagEntry, redactDiagEntry, redactDiagText,
   type DiagLogEntry, type PodDiagnosticsBundle,
 } from "@helm/protocol";
-import type { DesktopDiagnosticsBundle, HelmDesktopBridge } from "./desktop-bridge";
+import type { DesktopDiagnosticsBundle } from "./desktop-bridge";
 import type { CallSystemFn } from "./helm-client";
 import { rendererDiagnosticEntries } from "./renderer-diagnostics";
 
@@ -26,7 +26,8 @@ export interface DiagnosticsBundleParts {
 }
 
 export interface CollectDiagnosticsDeps {
-  bridge?: HelmDesktopBridge;
+  /** Asks the Helm app for its part. */
+  desktop?: () => Promise<DesktopDiagnosticsBundle>;
   callSystem?: CallSystemFn;
   /** Whether a pod is connected; when false the pod part is skipped without a request. */
   podConnected?: boolean;
@@ -54,11 +55,11 @@ export async function collectDiagnosticsBundle(deps: CollectDiagnosticsDeps = {}
   const timeoutMs = deps.timeoutMs ?? 4_000;
   const parts: DiagnosticsBundleParts = {
     generatedAt: (deps.now?.() ?? new Date()).toISOString(),
-    client: { desktop: !!deps.bridge, ...(deps.userAgent ? { userAgent: deps.userAgent } : {}), ...(deps.origin ? { origin: deps.origin } : {}) },
+    client: { desktop: !!deps.desktop, ...(deps.userAgent ? { userAgent: deps.userAgent } : {}), ...(deps.origin ? { origin: deps.origin } : {}) },
     renderer: (deps.rendererEntries ?? rendererDiagnosticEntries)(),
   };
-  const desktop = deps.bridge?.diagnostics
-    ? withTimeout(() => deps.bridge!.diagnostics!.bundle(), timeoutMs).then(
+  const desktop = deps.desktop
+    ? withTimeout(() => deps.desktop!(), timeoutMs).then(
       (bundle) => { parts.desktop = bundle; },
       (error) => { parts.desktop = null; parts.desktopError = errorText(error); })
     : Promise.resolve();
@@ -117,7 +118,7 @@ export function formatDiagnosticsBundle(parts: DiagnosticsBundleParts): string {
     }
     if (d.memory) {
       const m = d.memory;
-      out.push(`memory: ${m.totalMB} MB across ${m.processCount} processes (main ${m.mainMB} MB · GPU ${m.gpuMB} MB · ${m.rendererCount} renderers ${m.rendererMB} MB · ${m.liveTabCount} live${m.frozenTabCount ? ` (${m.frozenTabCount} paused)` : ""} / ${m.sleepingTabCount} sleeping tabs)`);
+      out.push(`memory: ${m.totalMB} MB across ${m.processCount} processes (main ${m.mainMB} MB · GPU ${m.gpuMB} MB · ${m.rendererCount} renderers ${m.rendererMB} MB)`);
       const top = m.processes.slice(0, 8).map((p) => `${p.redactedLabel} (${p.memoryMB} MB)`).join(", ");
       if (top) out.push(`top processes: ${top}`);
     }

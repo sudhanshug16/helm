@@ -1,6 +1,5 @@
 import { Component, type ErrorInfo, type ReactNode } from "react";
 import { RotateCw, TriangleAlert } from "lucide-react";
-import { getDesktopBridge } from "../lib/desktop-bridge";
 import { captureRendererException } from "../lib/sentry";
 
 /** One-line, locally displayed summary (never sent anywhere). */
@@ -41,8 +40,6 @@ export class ErrorBoundary extends Component<Props, { error: unknown; failed: bo
 
   override componentDidCatch(error: unknown, info: ErrorInfo) {
     (this.props.onError ?? captureRendererException)(error, info.componentStack ?? undefined);
-    // Native browser tab views sit above the DOM; hide them so the recovery screen is visible.
-    try { getDesktopBridge()?.browser.setBounds({ x: 0, y: 0, width: 0, height: 0, visible: false }); } catch { /* bridge unavailable */ }
   }
 
   private reload = () => {

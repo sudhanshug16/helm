@@ -718,9 +718,7 @@ export function DictationSettings() {
                 type="button"
                 className="btn btn-sm"
                 onClick={() => {
-                  const b = getDesktopBridge();
-                  if (b) void b.externalUrl(classifiedError.action.kind === "sarvam_dashboard" ? classifiedError.action.url : "", true);
-                  else window.open("https://indus.sarvam.ai/", "_blank", "noopener");
+                  if (classifiedError.action.kind === "sarvam_dashboard") window.open(classifiedError.action.url, "_blank", "noopener");
                 }}
               >
                 <ExternalLink size={11} /> {classifiedError.action.label}

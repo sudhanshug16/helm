@@ -3,8 +3,7 @@
  * `webContents.getAllWebContents()` mapped by OS PID).
  *
  * Pure data builder so it can be unit-tested without Electron. Every entry carries
- * both a local `label` (for the Settings → Diagnostics UI) and a `redactedLabel`
- * (hostnames / generic categories only, for the exported Diagnostics bundle).
+ * both a `label` and a `redactedLabel` (generic categories only, for the exported Diagnostics bundle).
  */
 import type { DesktopMemorySnapshot, DesktopProcessKind, DesktopProcessMemoryEntry } from "../src/lib/desktop-bridge";
 
@@ -24,7 +23,7 @@ export interface ProcessMetricLike {
 
 export interface WebContentsProcessInfo {
   pid: number;
-  kind: Exclude<DesktopProcessKind, "main" | "gpu" | "network" | "utility">;
+  kind: "shell" | "hud";
   label: string;
   redactedLabel: string;
 }
@@ -32,16 +31,11 @@ export interface WebContentsProcessInfo {
 export interface CollectProcessMemoryInput {
   metrics: readonly ProcessMetricLike[];
   webContents: readonly WebContentsProcessInfo[];
-  tabCounts: { live: number; sleeping: number; frozen?: number };
 }
 
 const KIND_PRIORITY: Record<WebContentsProcessInfo["kind"], number> = {
-  shell: 6,
-  tab: 5,
-  extension: 4,
-  overlay: 3,
-  hud: 2,
-  renderer: 1,
+  shell: 2,
+  hud: 1,
 };
 
 const round1 = (value: number) => Math.round(value * 10) / 10;
@@ -154,14 +148,11 @@ export function collectProcessMemory(input: CollectProcessMemoryInput): DesktopM
     rendererMB: round1(rendererMB),
     processCount: processes.length,
     rendererCount,
-    liveTabCount: input.tabCounts.live,
-    ...(typeof input.tabCounts.frozen === "number" && input.tabCounts.frozen > 0 && { frozenTabCount: input.tabCounts.frozen }),
-    sleepingTabCount: input.tabCounts.sleeping,
     processes,
   };
 }
 
-/** Redact process labels (hostnames / generic categories only) before attaching to an exported Diagnostics bundle. */
+/** Redact process labels (generic categories only) before attaching to an exported Diagnostics bundle. */
 export function redactMemorySnapshot(snapshot: DesktopMemorySnapshot): DesktopMemorySnapshot {
   return {
     ...snapshot,

@@ -115,18 +115,3 @@ export function liveT3ThreadIds(state: WatchState): Set<ThreadId> {
   for (const watch of state.t3Watches) if (isT3WatchLive(watch)) ids.add(watch.helmThreadId as ThreadId);
   return ids;
 }
-
-/** Helm threads whose latest linked T3 thread is waiting for input (and none is running). */
-export function waitingT3ThreadIds(state: WatchState): Set<ThreadId> {
-  const byThread = new Map<string, T3CodeWatch[]>();
-  for (const watch of state.t3Watches) {
-    const list = byThread.get(watch.helmThreadId);
-    if (list) list.push(watch); else byThread.set(watch.helmThreadId, [watch]);
-  }
-  const ids = new Set<ThreadId>();
-  for (const [threadId, watches] of byThread) {
-    const latest = latestPerT3Thread(watches);
-    if (!latest.some(isT3WatchLive) && latest.some((w) => t3WatchPhase(w) === "waiting_input")) ids.add(threadId as ThreadId);
-  }
-  return ids;
-}
