@@ -72,6 +72,14 @@
         "title": "Stop Agents in Tabs"
       },
       {
+        "id": "helm.silence",
+        "title": "Silence This Site's Notifications"
+      },
+      {
+        "id": "helm.sound",
+        "title": "Let This Site's Notifications Sound"
+      },
+      {
         "id": "helm.keepSidebar",
         "title": "Keep Sidebar"
       },

@@ -10,6 +10,7 @@ import { anew, boardUrl, chatOf, chatUrl, newChatUrl, pageOf, tabFor, type Close
 import { isNewTab, NEW_TAB, openNewTab, openPlace, refreshPlaces } from "./places";
 import { restoreLook, showBookmarks, useLook } from "./look";
 import { offerAsk } from "./ask";
+import { silence, startSilent } from "./silent";
 import { connectSlack } from "./slack";
 import { themePages } from "./page-theme";
 import { helm } from "./store";
@@ -227,7 +228,7 @@ helm.link.onPage = (url) => helm.show(url, undefined, true);
 
 command.on((event: { command: string }) => {
   const run = { "helm.newChat": newChat, "helm.settings": helm.settings, "helm.board": showBoard, "helm.apps": () => openPlace("apps"),
-    "helm.chats": () => openPlace("chats"), "helm.clips": () => openPlace("clips"), "helm.handOver": handOver, "helm.stopAgents": stopAgents, "helm.look": useLook, "helm.lookBack": restoreLook }[event.command];
+    "helm.chats": () => openPlace("chats"), "helm.clips": () => openPlace("clips"), "helm.handOver": handOver, "helm.stopAgents": stopAgents, "helm.silence": () => silence(true), "helm.sound": () => silence(false), "helm.look": useLook, "helm.lookBack": restoreLook }[event.command];
   run?.().catch((error) => console.warn(`[helm] ${event.command}`, String(error)));
 });
 
@@ -272,6 +273,7 @@ async function start() {
     void set("closed", closedChats);
     if (thread.unreadCount > 0) helm.link.rpc("threads.markRead", { threadId: chat }).catch(() => {});
   });
+  await startSilent().catch((error) => console.warn("[helm] silent notifications", String(error)));
   await helm.link.start();
   if (helm.link.base) {
     const ask = offerAsk(helm.link.base).catch((error) => { console.warn("[helm] Ask Helm in the address bar", String(error)); return ""; });
