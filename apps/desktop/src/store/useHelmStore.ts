@@ -236,7 +236,8 @@ function toolPersisted(messages: readonly ThreadMessage[] | undefined, call: Too
  * The one pod a page talks to: the helmd it came from or, for the app's hidden page, belongs to.
  * Vite's dev page came from Vite.
  */
-const ownPod = () => backgroundOrigin() ?? (isBrowserTab() && !import.meta.env.DEV ? window.location.origin : DEFAULT_DAEMON);
+const ownPod = () => backgroundOrigin() ?? (servedByHelmd() ? window.location.origin : DEFAULT_DAEMON);
+const servedByHelmd = () => typeof window !== "undefined" && /^https?:/.test(window.location?.origin ?? "") && !import.meta.env.DEV;
 
 interface HelmStore extends Snapshot {
   origin: string;

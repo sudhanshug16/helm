@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { spawn } from "node:child_process";
-import { appendFileSync, chmodSync, existsSync, fstatSync, closeSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, chmodSync, existsSync, fstatSync, closeSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,6 +8,37 @@ import {
   Sidecar, inspectPortHolder, isHelmdCommand, logTail, openLog, parseLsof, parseNetstat, parseSs, parseTasklist, probeLocalHealthState,
   type CommandRunner, type LocalHealthState, type PortHolder,
 } from "../../electron/sidecar";
+
+test("a scratch copy beside the installed Helm looks for its own helmd, never the one on 4242", () => {
+  const main = readFileSync(join(import.meta.dir, "../../electron/main.ts"), "utf8");
+  const read = (port?: string) => {
+    const { HELM_LOCAL_PORT: _, ...env } = process.env;
+    const code = `const m = await import(${JSON.stringify(join(import.meta.dir, "../../electron/sidecar.ts"))}); console.log(m.localUrl(), m.sidecarEnv(m.LOCAL_PORT, {}).HELM_PORT);`;
+    return Bun.spawnSync([process.execPath, "-e", code], { env: { ...env, ...(port && { HELM_LOCAL_PORT: port }) } }).stdout.toString().trim();
+  };
+  expect(read("47242")).toBe("http://127.0.0.1:47242 47242");
+  expect(read()).toBe("http://127.0.0.1:4242 4242");
+  // Everything the app starts, opens or tells its hidden page comes from that port.
+  expect(main).toContain('loadPage(win, "background.html", { helmd: localUrl() })');
+  expect(main).toContain("const pageUrl = `http://helm.localhost:${LOCAL_PORT}`;");
+  expect(main).not.toMatch(/\b4242\b/);
+});
+
+test("each of Helm's pages looks for the helmd it came from, never the one on 4242", () => {
+  const store = JSON.stringify(join(import.meta.dir, "../store/useHelmStore.ts"));
+  // In a process of its own, as the store reads the address when it loads. Nothing connects.
+  const origin = (address: string, env: Record<string, string> = {}) => {
+    const code = `const { href, origin, pathname, search, hash } = new URL(${JSON.stringify(address)});
+      globalThis.window = { location: { href, origin, pathname, search, hash }, addEventListener() {} };
+      const { useHelmStore } = await import(${store}); console.log(useHelmStore.getState().origin); process.exit();`;
+    return Bun.spawnSync([process.execPath, "-e", code], { env: { ...process.env, ...env } }).stdout.toString().trim();
+  };
+  const own = "http://127.0.0.1:47242";
+  expect(origin(`${own}/app/?popout=section:agents&bare=1`)).toBe(own);
+  expect(origin(`${own}/app/background.html`)).toBe(own);
+  expect(origin(`file:///opt/Helm/dist/background.html?helmd=${encodeURIComponent(own)}`)).toBe(own);
+  expect(origin("http://127.0.0.1:1420/?popout=section:agents&bare=1", { DEV: "1" })).toBe("http://127.0.0.1:4242");
+});
 
 const temps: string[] = [];
 const tempDir = () => {

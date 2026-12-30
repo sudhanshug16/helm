@@ -53,4 +53,3 @@ __pycache__/
 !.vscode/extensions.json
 *.swp
 coverage/
-apps/desktop/release-trial/

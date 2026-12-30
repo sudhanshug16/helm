@@ -5,8 +5,8 @@ import {
   type ClientUpdateRegistration, type HelmStreamEvent, type RpcErrorCode, type RpcInput, type RpcMethod, type RpcOutput,
 } from "@helm/protocol";
 
-/** The helmd on this computer. A copy built to run beside the installed Helm has a port of its own (scripts/package-trial.sh). */
-export const DEFAULT_DAEMON = `http://127.0.0.1:${import.meta.env?.VITE_HELM_PORT || 4242}`;
+/** The helmd Vite's dev page talks to. Built pages are told theirs, see `ownPod` in the store. */
+export const DEFAULT_DAEMON = "http://127.0.0.1:4242";
 
 export const normalizeDaemonUrl = normalizePodUrl;
 

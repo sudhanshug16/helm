@@ -414,7 +414,7 @@ function registerIpc(): void {
   ipcMain.on(IPC.appNotice, (event, text) => { if (fromPage(event) && typeof text === "string") notice(text); });
 
   const updaterHost = () => ({
-    version: app.getVersion(), isPackaged: app.isPackaged && !process.env.HELM_TRIAL, execPath: process.execPath,
+    version: app.getVersion(), isPackaged: app.isPackaged, execPath: process.execPath,
     emit: (progress: unknown) => { if (page && !page.isDestroyed()) page.webContents.send(EVENTS.updateProgress, progress); },
     exit: () => { quitting = true; void shutdown().finally(() => app.exit(0)); },
     holdQuit: () => updateQuitHold.hold(),
@@ -560,8 +560,7 @@ if (!app.requestSingleInstanceLock()) {
     });
     buildMenu();
     registerIpc();
-    // A trial copy (electron/trial.ts) leaves the `helm` command to the installed app.
-    if (app.isPackaged && !process.env.HELM_TRIAL) {
+    if (app.isPackaged) {
       try {
         const { installed, inSystemPath, linkedPaths, conflictPath } = ensureCliInPathAuto({ binaryPath: findBundledHelmdBinary(appRoot()) });
         diag.info("app", "auto-linked bundled cli", { installed, inSystemPath, linkedPaths, conflictPath });
