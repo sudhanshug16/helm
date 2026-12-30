@@ -179,11 +179,9 @@ function endSession(sessionId: string): void {
   sessions.delete(sessionId);
 }
 
-/** `file://` URL for a local screenshot path (POSIX or Windows). */
+/** `file://` URL for a local screenshot path. */
 export function fileUrl(path: string): string {
-  const normalized = path.replace(/\\/g, "/");
-  const encoded = normalized.split("/").map((part, index) => (index === 0 && /^[A-Za-z]:$/.test(part) ? part : encodeURIComponent(part))).join("/");
-  return `file://${normalized.startsWith("/") ? "" : "/"}${encoded}`;
+  return `file://${path.split("/").map(encodeURIComponent).join("/")}`;
 }
 
 /** How long the question waits for its screenshot to reach the pod before going out with the local file instead. */

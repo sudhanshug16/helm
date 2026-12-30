@@ -372,8 +372,7 @@ export class UpdateManager {
 
     let supportedDesktop = pod.availableComponents?.includes("desktop") ?? false;
     if (platform && desktopKind) {
-      const suffixes = desktopKind === "app" ? [".dmg"] : desktopKind === "appimage" ? [".AppImage"] :
-        desktopKind === "windows" ? [".exe", ".msi"] : [];
+      const suffixes = desktopKind === "app" ? [".dmg"] : desktopKind === "appimage" ? [".AppImage"] : [];
       supportedDesktop = desktopAssets(release, platform).some(({ name }) => suffixes.some((suffix) => name.endsWith(suffix)));
     }
     if (desktop && supportedDesktop && pod.desktopInstalled && (!pod.desktopVersion || isNewerVersion(release.version, pod.desktopVersion)) &&

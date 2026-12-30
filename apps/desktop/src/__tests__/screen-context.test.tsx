@@ -282,7 +282,7 @@ describe("⌘J attaches what is on screen", () => {
       { focused: true, helperAvailable: false, frontmost: named },
       { focused: true, front: async () => { throw new ScreenPointHelperError("timeout", "Slow."); }, frontmost: named },
       { focused: true, platform: "linux", helperAvailable: false, frontmost: named },
-      { focused: true, platform: "win32", helperAvailable: false },
+      { focused: true, platform: "linux", helperAvailable: false }, // the system names no window
       // In front without Electron calling it focused.
       { front: async () => ({ helm: true }) },
       { helperAvailable: false, frontmost: named },

@@ -69,9 +69,7 @@ describe("macPanelAddonPlan", () => {
 
   test("skipped for non-macOS targets and non-macOS hosts", () => {
     expect(macPanelAddonPlan("linux-x64", "darwin", "/d")).toBeUndefined();
-    expect(macPanelAddonPlan("windows-x64", "darwin", "/d")).toBeUndefined();
     expect(macPanelAddonPlan("darwin-arm64", "linux", "/d")).toBeUndefined();
-    expect(macPanelAddonPlan("darwin-x64", "win32", "/d")).toBeUndefined();
   });
 
   test("prepare-sidecar builds it right after the Swift helpers, and it ships signed in Resources/bin", () => {
@@ -183,9 +181,7 @@ describe("findMacPanelAddon", () => {
 describe("preventPanelActivation", () => {
   test("no-op off macOS (never loads the addon)", () => {
     let loads = 0;
-    for (const platform of ["linux", "win32"] as const) {
-      expect(preventPanelActivation(fakeWindow(), { platform, loadAddon: () => { loads++; return fakeAddon().addon; } })).toBe(false);
-    }
+    expect(preventPanelActivation(fakeWindow(), { platform: "linux", loadAddon: () => { loads++; return fakeAddon().addon; } })).toBe(false);
     expect(loads).toBe(0);
   });
 
@@ -258,7 +254,6 @@ describe("frontmostAppName", () => {
     let loads = 0;
     const loadAddon = () => { loads++; return withName(() => " Slack\n"); };
     expect(frontmostAppName({ platform: "linux", loadAddon })).toBeUndefined();
-    expect(frontmostAppName({ platform: "win32", loadAddon })).toBeUndefined();
     expect(loads).toBe(0);
     expect(frontmostAppName({ platform: "darwin", loadAddon })).toBe("Slack");
     expect(frontmostAppName({ platform: "darwin", loadAddon })).toBe("Slack");

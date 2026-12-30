@@ -1,6 +1,6 @@
 # Helm Desktop installers. Artifact names must match `desktopAssets` in
 # packages/daemon/src/updates/release-client.ts so installed apps self-update:
-#   Helm_<version>_aarch64.dmg · Helm_<version>_amd64.AppImage · Helm_<version>_amd64.deb · Helm_<version>_x64-setup.exe
+#   Helm_<version>_aarch64.dmg · Helm_<version>_amd64.AppImage · Helm_<version>_amd64.deb
 # The release workflow sets the version with `-c.extraMetadata.version=$VERSION`.
 appId: dev.helm.desktop
 productName: Helm
@@ -84,11 +84,3 @@ deb:
   artifactName: Helm_${version}_amd64.${ext}
   # gz compresses in ~5s vs ~85s for xz and is supported by every dpkg/apt version.
   compression: gz
-
-win:
-  icon: assets/icons/icon.ico
-  target:
-    - target: nsis
-      arch: [x64]
-nsis:
-  artifactName: Helm_${version}_x64-setup.${ext}

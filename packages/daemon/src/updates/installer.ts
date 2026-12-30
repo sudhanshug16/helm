@@ -18,7 +18,7 @@ type Detached = (command: string, args: string[], options?: SpawnOptions) => Pro
 export interface DesktopInstallation {
   path: string;
   version?: string;
-  kind: "app" | "appimage" | "deb" | "windows";
+  kind: "app" | "appimage" | "deb";
 }
 
 export interface InstallerHooks {
@@ -118,19 +118,10 @@ export class UpdateInstaller {
         if (status === "installed" && version) return { path: "/usr/share/applications/Helm.desktop", version, kind: "deb" };
       }
     }
-    if (this.os === "win32") {
-      const script = [
-        "$roots = 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*','HKLM:\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\*'",
-        "Get-ItemProperty $roots -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName -eq 'Helm' } | Select-Object -First 1 -ExpandProperty DisplayVersion",
-      ].join("\n");
-      const version = await this.run("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", script]).catch(() => "");
-      if (version) return { path: "Helm", version: version.replace(/^(\d+\.\d+\.\d+)\.0$/, "$1"), kind: "windows" };
-    }
   }
 
   desktopAsset(release: Release, desktop: DesktopInstallation): ReleaseAsset | undefined {
-    const suffixes = desktop.kind === "app" ? [".dmg"] : desktop.kind === "appimage" ? [".AppImage"] :
-      desktop.kind === "windows" ? [".exe", ".msi"] : [];
+    const suffixes = desktop.kind === "app" ? [".dmg"] : desktop.kind === "appimage" ? [".AppImage"] : [];
     return desktopAssets(release, this.platform).find(({ name }) => suffixes.some((suffix) => name.endsWith(suffix)));
   }
 
@@ -213,9 +204,6 @@ export class UpdateInstaller {
         await this.installMacApp(release, desktop.path, stage, download, !!options.force);
       } else if (desktop.kind === "appimage") {
         await this.installAppImage(release, desktop.path, download, !!options.force);
-      } else if (desktop.kind === "windows") {
-        const isMsi = asset.name.endsWith(".msi");
-        await this.run(isMsi ? "msiexec.exe" : download, isMsi ? ["/i", download, "/quiet", "/norestart"] : ["/S"]);
       } else {
         throw new Error("Use apt to update the installed Helm Desktop package");
       }

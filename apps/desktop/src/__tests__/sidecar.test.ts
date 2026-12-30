@@ -5,7 +5,7 @@ import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  Sidecar, inspectPortHolder, isHelmdCommand, logTail, openLog, parseLsof, parseNetstat, parseSs, parseTasklist, probeLocalHealthState,
+  Sidecar, inspectPortHolder, isHelmdCommand, logTail, openLog, parseLsof, parseSs, probeLocalHealthState,
   type CommandRunner, type LocalHealthState, type PortHolder,
 } from "../../electron/sidecar";
 
@@ -143,11 +143,7 @@ describe("inspectPortHolder", () => {
     expect(parseLsof("")).toBeUndefined();
     expect(parseSs('LISTEN 0 512 127.0.0.1:4242 0.0.0.0:* users:(("helmd",pid=999,fd=9))', 4242)).toEqual({ pid: 999, command: "helmd" });
     expect(parseSs('LISTEN 0 512 127.0.0.1:42420 0.0.0.0:* users:(("x",pid=1,fd=9))', 4242)).toBeUndefined();
-    expect(parseNetstat("  TCP    127.0.0.1:4242    0.0.0.0:0    LISTENING    5150\r\n  TCP 0.0.0.0:80 0.0.0.0:0 LISTENING 4\r\n", 4242)).toBe(5150);
-    expect(parseNetstat("  TCP    127.0.0.1:42420    0.0.0.0:0    LISTENING    5150", 4242)).toBeUndefined();
-    expect(parseTasklist('"helmd.exe","5150","Console","1","40,000 K"')).toBe("helmd.exe");
     expect(isHelmdCommand("/Applications/Helm.app/Contents/Resources/bin/helmd")).toBe(true);
-    expect(isHelmdCommand("C:\\Program Files\\Helm\\resources\\bin\\helmd.exe")).toBe(true);
     expect(isHelmdCommand("node")).toBe(false);
     expect(isHelmdCommand("helmd-proxy")).toBe(false);
     expect(isHelmdCommand(undefined)).toBe(false);
@@ -171,14 +167,8 @@ describe("inspectPortHolder", () => {
     expect(run.calls).toEqual(["lsof", "ss"]);
   });
 
-  test("Windows: netstat + tasklist", async () => {
-    const run = runner({ netstat: "  TCP    127.0.0.1:4242    0.0.0.0:0    LISTENING    5150", tasklist: '"helmd.exe","5150","Console","1","40,000 K"' });
-    expect(await inspectPortHolder(4242, run, "win32")).toEqual({ pid: 5150, command: "helmd.exe", isHelmd: true });
-  });
-
   test("missing tools or a throwing runner → undefined, never throws", async () => {
     expect(await inspectPortHolder(4242, runner({}), "linux")).toBeUndefined();
-    expect(await inspectPortHolder(4242, runner({}), "win32")).toBeUndefined();
     expect(await inspectPortHolder(4242, async () => { throw new Error("boom"); }, "darwin")).toBeUndefined();
   });
 
@@ -224,7 +214,6 @@ describe("Sidecar: blocked port", () => {
 
 describe("Sidecar.forceRestart", () => {
   test("kills a verified hung helmd and starts a fresh one", async () => {
-    if (process.platform === "win32") return;
     useDataDir();
     const hung = spawn("sleep", ["30"], { stdio: "ignore" });
     const hungPid = hung.pid!;
@@ -254,7 +243,6 @@ describe("Sidecar.forceRestart", () => {
   });
 
   test("escalates to SIGKILL when SIGTERM is ignored", async () => {
-    if (process.platform === "win32") return;
     useDataDir();
     const stubborn = spawn("sh", ["-c", "trap '' TERM; while true; do sleep 0.05; done"], { stdio: "ignore" });
     const pid = stubborn.pid!;
@@ -303,7 +291,6 @@ describe("Sidecar.forceRestart", () => {
   });
 
   test("restarts our own hung managed child even when the OS tools are unavailable", async () => {
-    if (process.platform === "win32") return;
     useDataDir();
     const runs = tempDir();
     const binary = script(`n=$(ls "${runs}" | wc -l | tr -d ' ')\ntouch "${runs}/run-$n"\nexec sleep 30`);
@@ -358,7 +345,6 @@ describe("logTail: only the failed spawn's output", () => {
   });
 
   test("a failed spawn reports only its own output, never earlier runs", async () => {
-    if (process.platform === "win32") return;
     const dir = useDataDir();
     const log = join(dir, "logs", "helmd-desktop.log");
     mkdirSync(join(log, ".."), { recursive: true });
@@ -373,7 +359,6 @@ describe("logTail: only the failed spawn's output", () => {
   });
 
   test("a failed spawn after openLog truncated a huge log reports only its own output", async () => {
-    if (process.platform === "win32") return;
     const dir = useDataDir();
     const log = join(dir, "logs", "helmd-desktop.log");
     mkdirSync(join(log, ".."), { recursive: true });

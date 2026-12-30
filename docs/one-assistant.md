@@ -4,7 +4,7 @@
 
 Every chat is a tab in the [Ardia](ardia/README.md) browser; **New** in its sidebar starts one. Keep a chat of its own for work you want to revisit, like invoicing or offer letters, and name it so you find it again. Its history stays with that conversation. A name never changes permissions or selects a model. **All chats** on the New Tab page lists every chat, also the archived ones.
 
-**Ask Helm** is a floating composer over any app: press **Cmd+J** on a Mac or **Ctrl+J** on Windows and Linux. The Helm app has to run for it. Change the shortcut under **Settings → Dictation** if another app uses it. Dictate & Paste still types into another app.
+**Ask Helm** is a floating composer over any app: press **Cmd+J** on a Mac or **Ctrl+J** on Linux. The Helm app has to run for it. Change the shortcut under **Settings → Dictation** if another app uses it. Dictate & Paste still types into another app.
 
 Type or dictate in the composer. It opens with what you were looking at attached: the name of the app or page, the text on screen and a screenshot. Click **×** on that context to ask without it, or **Point at screen** to attach one region or supported screen element instead. Escape during selection brings back the draft and the earlier context. Nothing is sent until you press Enter, and closing the composer deletes the screenshot. The question starts a chat, the composer closes, and the chat opens in Ardia, where you carry on.
 

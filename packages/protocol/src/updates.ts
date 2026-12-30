@@ -118,6 +118,7 @@ export const PeerUpdateStatus = z.object({
   platform: z.string().optional(),
   repo: UpdateRepo.optional(),
   autoCoordinator: z.boolean().optional(),
+  /** "windows" comes from an older helmd on a computer that still has the Windows app, which gets no more updates. */
   desktopKind: z.enum(["app", "appimage", "deb", "windows"]).optional(),
   peers: z.array(z.object({
     baseUrl: PeerUpdateOrigin, podId: z.string().optional(), podName: z.string().optional(), version: z.string().optional(),

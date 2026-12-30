@@ -29,9 +29,9 @@ function clientId(): string {
   return id;
 }
 
-/** `darwin-arm64`, `linux-x64`, `win32-x64` (Node names; Rust-style names from older builds map too). */
+/** `darwin-arm64`, `linux-x64` (Node names; Rust-style names from older builds map too). */
 export function platform(info: Pick<DesktopInfo, "os" | "arch">): string {
-  const os = info.os === "macos" ? "darwin" : info.os === "windows" ? "win32" : info.os;
+  const os = info.os === "macos" ? "darwin" : info.os;
   const arch = info.arch === "aarch64" ? "arm64" : info.arch === "x86_64" ? "x64" : info.arch;
   return `${os}-${arch}`;
 }

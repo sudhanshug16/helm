@@ -6,7 +6,7 @@
  * other apps), no extra permission prompt, and the bubble always shows the exact selected camera.
  *
  * No double bubble in the saved video:
- *  - `setContentProtection(true)` keeps the window out of OS screen capture on macOS / Windows;
+ *  - `setContentProtection(true)` keeps the window out of OS screen capture on macOS;
  *  - the window is also sized slightly *inside* the recorder's composited circle (shared
  *    `clip-bubble-geometry.ts`), so where protection is unsupported (Linux) or ignored, the
  *    composite paints over the captured window — the video still shows exactly one bubble.
@@ -28,7 +28,7 @@ export interface CameraBubbleShowInput {
 
 export interface CameraBubbleShowResult {
   ok: boolean;
-  /** Whether the OS excludes the bubble window from screen capture (macOS / Windows). */
+  /** Whether the OS excludes the bubble window from screen capture (macOS). */
   contentProtected: boolean;
   /** Whether the bubble is on screen right now. */
   visible: boolean;
@@ -79,8 +79,6 @@ const DEFAULT_BUBBLE_IDLE_DESTROY_MS = 15_000;
 /** Largest frame accepted from the renderer (240×240 JPEGs are ~10–20 KB). */
 const MAX_FRAME_BYTES = 512 * 1024;
 const CORNERS: readonly CameraBubbleCorner[] = ["bottom-left", "bottom-right", "top-left", "top-right"];
-
-export const contentProtectionSupported = (platform: string): boolean => platform === "darwin" || platform === "win32";
 
 export const CAMERA_BUBBLE_HTML = `<!doctype html>
 <html>
@@ -136,8 +134,8 @@ export class ClipCameraBubble {
     // Before the first `showInactive()`: on macOS 26+ an Electron 45 panel activates Helm when clicked
     // unless the window prevents activation natively (`mac-panel.ts`, electron/electron#53889).
     if (this.deps.platform === "darwin") preventPanelActivation(win, { appRoot: this.deps.appRoot, platform: "darwin" });
-    // Keep the live preview out of the recording where the OS supports it (macOS NSWindowSharingNone,
-    // Windows WDA_EXCLUDEFROMCAPTURE); elsewhere the composite covers it (see FLOATING_BUBBLE_INSET).
+    // Keep the live preview out of the recording where the OS supports it (macOS NSWindowSharingNone);
+    // elsewhere the composite covers it (see FLOATING_BUBBLE_INSET).
     try { win.setContentProtection(true); } catch { /* unsupported */ }
     try {
       win.setAlwaysOnTop(true, "screen-saver");
@@ -164,7 +162,7 @@ export class ClipCameraBubble {
 
   /** Show (or move) the bubble for a recording session. Safe to call again with new options. */
   show(raw: CameraBubbleShowInput): CameraBubbleShowResult {
-    const contentProtected = contentProtectionSupported(this.deps.platform);
+    const contentProtected = this.deps.platform === "darwin";
     if (!raw || (raw.mode !== "screen-cam" && raw.mode !== "camera")) {
       return { ok: false, contentProtected, visible: false };
     }

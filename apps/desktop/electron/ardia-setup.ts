@@ -50,8 +50,7 @@ export function ardiaConfigDir(home: string, env: NodeJS.ProcessEnv = process.en
 export function findArdiaApp(home: string, env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): string | undefined {
   if (env.HELM_ARDIA_APP) return existsSync(env.HELM_ARDIA_APP) ? env.HELM_ARDIA_APP : undefined;
   const places = platform === "darwin" ? ["/Applications/Ardia.app", join(home, "Applications/Ardia.app")]
-    : platform === "win32" ? []
-      : [...(env.PATH ?? "").split(":").filter(Boolean).map((dir) => join(dir, "ardia")), "/usr/bin/ardia"];
+    : [...(env.PATH ?? "").split(":").filter(Boolean).map((dir) => join(dir, "ardia")), "/usr/bin/ardia"];
   return places.find((path) => existsSync(path));
 }
 

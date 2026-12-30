@@ -14,9 +14,9 @@ describe("Incoming OS web URL handling", () => {
     expect(normalizeIncomingWebUrl(`https://example.com/${"a".repeat(9000)}`)).toBeUndefined();
   });
 
-  test("webUrlFromArgv extracts URL from Linux/Windows argv while skipping flags", () => {
+  test("webUrlFromArgv extracts URL from Linux argv while skipping flags", () => {
     expect(webUrlFromArgv(["/usr/bin/helm", "--new-window", "https://linear.app/issue/1"])).toBe("https://linear.app/issue/1");
-    expect(webUrlFromArgv(["helm.exe", "--", "https://mail.google.com/mail/u/0/#inbox"])).toBe("https://mail.google.com/mail/u/0/#inbox");
+    expect(webUrlFromArgv(["helm", "--", "https://mail.google.com/mail/u/0/#inbox"])).toBe("https://mail.google.com/mail/u/0/#inbox");
     expect(webUrlFromArgv(["/usr/bin/helm", "--flag=https://ignored.example"])).toBeUndefined();
     expect(webUrlFromArgv(["/usr/bin/helm", "helm://chat/thread/thr_1"])).toBeUndefined();
   });

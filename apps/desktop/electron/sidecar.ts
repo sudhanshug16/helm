@@ -22,7 +22,7 @@ const PORT_FREE_TIMEOUT_MS = 3000;
 const LOG_LIMIT_BYTES = 5 * 1024 * 1024;
 const LOG_TAIL_BYTES = 2048;
 
-export const BINARY_NAME = process.platform === "win32" ? "helmd.exe" : "helmd";
+export const BINARY_NAME = "helmd";
 export const localUrl = (port = LOCAL_PORT) => `http://127.0.0.1:${port}`;
 
 export interface LocalPodStatus {
@@ -69,7 +69,7 @@ function isExecutableFile(path: string): boolean {
   try {
     const stat = statSync(path);
     if (!stat.isFile() || stat.size === 0) return false;
-    if (process.platform !== "win32") accessSync(path, constants.X_OK);
+    accessSync(path, constants.X_OK);
     return true;
   } catch {
     return false;
@@ -92,7 +92,7 @@ export function findBundledHelmdBinary(appDir?: string): string | undefined {
  */
 export function findHelmdBinary(appDir?: string): string | undefined {
   return findBundledHelmdBinary(appDir)
-    ?? firstExecutable(fallbackCandidates(process.env.HOME || process.env.USERPROFILE, process.env.PATH));
+    ?? firstExecutable(fallbackCandidates(process.env.HOME, process.env.PATH));
 }
 
 /* ------------------------------------------------------------------------ */
@@ -108,10 +108,9 @@ const SYSTEM_DIRS = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
  * stripped `/usr/bin:/bin:/usr/sbin:/sbin`, so helmd and everything it spawns
  * (ACP harnesses via `npx`, git, gh, node, whisper-cli) would miss Homebrew and
  * user-installed tools. Keeps the inherited order and appends standard
- * package-manager / user bin dirs that are missing. Windows is left untouched.
+ * package-manager / user bin dirs that are missing.
  */
-export function sidecarPath(basePath: string | undefined, home: string | undefined, platform: NodeJS.Platform = process.platform): string {
-  if (platform === "win32") return basePath ?? "";
+export function sidecarPath(basePath: string | undefined, home: string | undefined): string {
   const dirs: string[] = [];
   const add = (dir: string) => { if (dir && !dirs.includes(dir)) dirs.push(dir); };
   for (const dir of (basePath ?? "").split(":")) add(dir);
@@ -122,10 +121,8 @@ export function sidecarPath(basePath: string | undefined, home: string | undefin
 }
 
 /** Environment for the helmd child: inherited env, enriched PATH, loopback port. */
-export function sidecarEnv(port: number, env: NodeJS.ProcessEnv = process.env, platform: NodeJS.Platform = process.platform): NodeJS.ProcessEnv {
-  const out: NodeJS.ProcessEnv = { ...env, HELM_PORT: String(port), HELM_HOST: "auto" };
-  if (platform !== "win32") out.PATH = sidecarPath(env.PATH, env.HOME, platform);
-  return out;
+export function sidecarEnv(port: number, env: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  return { ...env, HELM_PORT: String(port), HELM_HOST: "auto", PATH: sidecarPath(env.PATH, env.HOME) };
 }
 
 /* ------------------------------------------------------------------------ */
@@ -211,7 +208,7 @@ export type CommandRunner = (command: string, args: readonly string[]) => Promis
 
 export const runCommand: CommandRunner = (command, args) => new Promise((resolve) => {
   try {
-    execFile(command, [...args], { timeout: 2000, windowsHide: true, maxBuffer: 1024 * 1024 }, (error, stdout) => {
+    execFile(command, [...args], { timeout: 2000, maxBuffer: 1024 * 1024 }, (error, stdout) => {
       // lsof exits 1 with partial output when some fds are unreadable: keep what it printed.
       const out = typeof stdout === "string" ? stdout : "";
       resolve(out.trim() ? out : error ? undefined : out);
@@ -221,11 +218,9 @@ export const runCommand: CommandRunner = (command, args) => new Promise((resolve
   }
 });
 
-/** `helmd`, `helmd.exe`, `/Applications/Helm.app/.../helmd` → helmd. */
+/** `helmd`, `/Applications/Helm.app/.../helmd` → helmd. */
 export function isHelmdCommand(command: string | undefined): boolean {
-  if (!command) return false;
-  const name = basename(command.trim().replace(/\\/g, "/")).toLowerCase();
-  return name === "helmd" || name === "helmd.exe";
+  return !!command && basename(command.trim()).toLowerCase() === "helmd";
 }
 
 /** `lsof -Fpc` output: `p<pid>` / `c<command>` field lines. */
@@ -254,51 +249,22 @@ export function parseSs(output: string, port: number): { pid: number; command?: 
   return undefined;
 }
 
-/** `netstat -ano -p TCP` output: `TCP  127.0.0.1:4242  0.0.0.0:0  LISTENING  1234`. */
-export function parseNetstat(output: string, port: number): number | undefined {
-  for (const line of output.split(/\r?\n/)) {
-    const cols = line.trim().split(/\s+/);
-    if (cols.length < 5 || !/^TCP$/i.test(cols[0]!) || !/LISTEN/i.test(cols[3]!)) continue;
-    if (!cols[1]!.endsWith(`:${port}`)) continue;
-    const pid = Number(cols[4]);
-    if (Number.isInteger(pid) && pid > 0) return pid;
-  }
-  return undefined;
-}
-
-/** `tasklist /FO CSV /NH` output: `"helmd.exe","1234",...`. */
-export function parseTasklist(output: string): string | undefined {
-  const match = /^"([^"]+)"/m.exec(output.trim());
-  return match?.[1];
-}
-
 /**
- * Best-effort: which process listens on `port`? Uses `lsof` (macOS/Linux), then
- * `ss` (Linux), or `netstat` + `tasklist` (Windows). Returns undefined when the
- * tools are missing or nothing is found; never throws.
+ * Best-effort: which process listens on `port`? Uses `lsof`, then `ss` on Linux.
+ * Returns undefined when the tools are missing or nothing is found; never throws.
  */
 export async function inspectPortHolder(port = LOCAL_PORT, run: CommandRunner = runCommand, platform: NodeJS.Platform = process.platform): Promise<PortHolder | undefined> {
   try {
-    let found: { pid: number; command?: string } | undefined;
-    if (platform === "win32") {
-      const netstat = await run("netstat", ["-ano", "-p", "TCP"]);
-      const pid = netstat ? parseNetstat(netstat, port) : undefined;
-      if (pid === undefined) return undefined;
-      const tasks = await run("tasklist", ["/FI", `PID eq ${pid}`, "/FO", "CSV", "/NH"]);
-      const command = tasks ? parseTasklist(tasks) : undefined;
-      found = { pid, ...(command && { command }) };
-    } else {
-      const lsof = await run("lsof", ["-nP", `-iTCP:${port}`, "-sTCP:LISTEN", "-Fpc"]);
-      found = lsof ? parseLsof(lsof) : undefined;
-      if (!found && platform === "linux") {
-        const ss = await run("ss", ["-ltnpH", `sport = :${port}`]);
-        found = ss ? parseSs(ss, port) : undefined;
-      }
-      if (found && !isHelmdCommand(found.command)) {
-        // lsof truncates names (and ss may omit them): ask ps for the full executable name.
-        const comm = (await run("ps", ["-o", "comm=", "-p", String(found.pid)]))?.trim();
-        if (comm) found = { ...found, command: isHelmdCommand(comm) ? comm : found.command ?? comm };
-      }
+    const lsof = await run("lsof", ["-nP", `-iTCP:${port}`, "-sTCP:LISTEN", "-Fpc"]);
+    let found = lsof ? parseLsof(lsof) : undefined;
+    if (!found && platform === "linux") {
+      const ss = await run("ss", ["-ltnpH", `sport = :${port}`]);
+      found = ss ? parseSs(ss, port) : undefined;
+    }
+    if (found && !isHelmdCommand(found.command)) {
+      // lsof truncates names (and ss may omit them): ask ps for the full executable name.
+      const comm = (await run("ps", ["-o", "comm=", "-p", String(found.pid)]))?.trim();
+      if (comm) found = { ...found, command: isHelmdCommand(comm) ? comm : found.command ?? comm };
     }
     if (!found) return undefined;
     return { pid: found.pid, ...(found.command && { command: found.command }), isHelmd: isHelmdCommand(found.command) };
@@ -638,7 +604,6 @@ export class Sidecar {
       child = spawn(binary, [], {
         env: { ...sidecarEnv(this.port), ...this.extraEnv() },
         stdio: ["ignore", fd ?? "ignore", fd ?? "ignore"],
-        windowsHide: true,
         detached: false,
       });
     } catch (error) {
@@ -670,7 +635,7 @@ async function terminate(managed: Managed, graceMs = STOP_GRACE_MS): Promise<voi
   const exited = new Promise<void>((resolve) => {
     managed.child.once("exit", () => resolve());
   });
-  managed.child.kill(process.platform === "win32" ? undefined : "SIGTERM");
+  managed.child.kill("SIGTERM");
   const graceful = await Promise.race([exited.then(() => true), sleep(graceMs).then(() => false)]);
   if (graceful) return;
   managed.child.kill("SIGKILL");

@@ -9,7 +9,7 @@ Helm ships as an app for your computer (which bundles the `helm` / `helmd` binar
 | **macOS Apple Silicon (`darwin-arm64`)** | Yes (signed & notarized `.dmg`) | Yes (`helmd-<ver>-darwin-arm64.tar.gz`) | `curl -fsSL .../install.sh \| bash` |
 | **Linux `x86_64` (`linux-x64`)** | Yes (`.AppImage` & `.deb`) | Yes (`helmd-<ver>-linux-x64.tar.gz`) | `curl -fsSL .../install.sh \| bash` (or `--cli-only` / `--deb`) |
 | **Linux `arm64` (`linux-arm64`)** | — | Yes (`helmd-<ver>-linux-arm64.tar.gz`) | `curl -fsSL .../install.sh \| bash -s -- --cli-only` |
-| **Windows `x64` (`windows-x64`)** | Yes, [with limits](#windows-x64) (`-setup.exe`) | Yes (`helmd-<ver>-windows-x64.zip`) | [GitHub Releases](https://github.com/sudhanshug16/helm/releases/latest) |
+| **Windows `x64` (`windows-x64`)** | — | Yes, [by hand](#windows-x64) (`helmd-<ver>-windows-x64.zip`) | [GitHub Releases](https://github.com/sudhanshug16/helm/releases/latest) |
 | **Android** | Sideload `.apk` | — | [GitHub Releases](https://github.com/sudhanshug16/helm/releases/latest) |
 | **Chrome** | Unpacked extension `.zip` | — | `--with-chrome-ext` or [GitHub Releases](https://github.com/sudhanshug16/helm/releases/latest) |
 
@@ -52,12 +52,6 @@ The Helm app bundles the compiled daemon/CLI binary inside the app bundle (on ma
 - **One-click `/usr/local/bin` install on macOS:** If `/usr/local/bin` requires administrator privileges and `~/.local/bin` isn't in your shell `$PATH`, open **Settings → General** and click **Set up the helm command** under **Helm app**.
 - **Stays in sync with updates:** Because the symlink points into `/Applications/Helm.app/Contents/Resources/bin/helmd`, app updates upgrade the shell `helm` command automatically with no extra steps.
 
-### Windows (`x64`)
-
-Download `Helm_<version>_x64-setup.exe` (and optionally `helmd-<version>-windows-x64.zip`) from the [latest release](https://github.com/sudhanshug16/helm/releases/latest).
-
-The app does not look for Ardia on Windows, so its setup stops at **Install Ardia**. The daemon it starts works, and Helm's pages open in any browser at `http://127.0.0.1:4242/app/`.
-
 ---
 
 ## CLI / daemon-only & headless Linux
@@ -70,6 +64,12 @@ curl -fsSL https://raw.githubusercontent.com/sudhanshug16/helm/master/scripts/in
 ```
 
 (`--daemon-only` is an exact alias for `--cli-only`.)
+
+### Windows (`x64`)
+
+There is no Helm app for Windows, only the CLI & daemon. Unpack `helmd-<version>-windows-x64.zip` from the [latest release](https://github.com/sudhanshug16/helm/releases/latest) and run `helmd.exe`: alone it starts the daemon, with a command (`helmd hub login`, `helmd join ...`, `helmd update`) it is the CLI.
+
+Older versions had a Windows app too. An installed one keeps running and Helm still updates the daemon inside it, but the app itself gets no more updates. To switch, remove it under **Settings → Apps** in Windows and run `helmd.exe`, which uses the same data (`.helm` in your user folder).
 
 ### Common headless options
 

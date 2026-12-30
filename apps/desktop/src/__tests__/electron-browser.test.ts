@@ -52,10 +52,8 @@ describe("electron/pods", () => {
     writeConfig(dir, JSON.stringify({ version: 1, mode: "auto", pods: [{ name: "A", baseUrl: "http://a:4242" }] }));
     const path = join(dir, "pods.json");
     expect(JSON.parse(readFileSync(path, "utf8")).pods[0].name).toBe("A");
-    if (process.platform !== "win32") {
-      expect(statSync(path).mode & 0o777).toBe(0o600);
-      expect(statSync(dir).mode & 0o777).toBe(0o700);
-    }
+    expect(statSync(path).mode & 0o777).toBe(0o600);
+    expect(statSync(dir).mode & 0o777).toBe(0o700);
     expect(() => writeConfig(dir, "{\"pods\":3}")).toThrow("expected an object with a pods array");
     expect(() => writeConfig(dir, "not json")).toThrow("Invalid pod config");
   });
@@ -109,24 +107,20 @@ describe("electron/sidecar", () => {
     expect(firstExecutable(fallbacks)).toBe(join(home, ".local", "bin", "helmd"));
     exec(join(resources, "bin", "helmd"));
     expect(firstExecutable(bundledCandidates(resources, "/nowhere", "helmd"))).toBe(join(resources, "bin", "helmd"));
-    if (process.platform !== "win32") {
-      writeFileSync(join(pathDir, "plain"), "data");
-      expect(firstExecutable([join(pathDir, "plain")])).toBeUndefined();
-    }
+    writeFileSync(join(pathDir, "plain"), "data");
+    expect(firstExecutable([join(pathDir, "plain")])).toBeUndefined();
   });
 
   test("enriches a Finder/Dock-stripped PATH for helmd with Homebrew and user tool dirs", () => {
-    const path = sidecarPath("/usr/bin:/bin:/usr/sbin:/sbin", "/Users/t", "darwin").split(":");
+    const path = sidecarPath("/usr/bin:/bin:/usr/sbin:/sbin", "/Users/t").split(":");
     expect(path.slice(0, 4)).toEqual(["/usr/bin", "/bin", "/usr/sbin", "/sbin"]);
     for (const dir of ["/opt/homebrew/bin", "/opt/homebrew/sbin", "/usr/local/bin", "/Users/t/.local/bin", "/Users/t/.bun/bin", "/Users/t/.volta/bin", "/Users/t/.mise/shims", "/Users/t/.asdf/shims"]) {
       expect(path).toContain(dir);
     }
     expect(new Set(path).size).toBe(path.length);
-    expect(sidecarPath("/opt/homebrew/bin:/custom", undefined, "darwin").split(":").slice(0, 2)).toEqual(["/opt/homebrew/bin", "/custom"]);
-    expect(sidecarPath(undefined, undefined, "linux").split(":")).not.toContain("");
-    expect(sidecarPath("C:\\Windows", "C:\\Users\\t", "win32")).toBe("C:\\Windows");
-    expect(sidecarEnv(4242, { PATH: "/usr/bin", HOME: "/Users/t" }, "darwin")).toMatchObject({ HELM_PORT: "4242", HELM_HOST: "auto", PATH: expect.stringContaining("/opt/homebrew/bin") });
-    expect(sidecarEnv(4242, { Path: "C:\\Windows" }, "win32")).toEqual({ Path: "C:\\Windows", HELM_PORT: "4242", HELM_HOST: "auto" });
+    expect(sidecarPath("/opt/homebrew/bin:/custom", undefined).split(":").slice(0, 2)).toEqual(["/opt/homebrew/bin", "/custom"]);
+    expect(sidecarPath(undefined, undefined).split(":")).not.toContain("");
+    expect(sidecarEnv(4242, { PATH: "/usr/bin", HOME: "/Users/t" })).toMatchObject({ HELM_PORT: "4242", HELM_HOST: "auto", PATH: expect.stringContaining("/opt/homebrew/bin") });
   });
 
   test("reuses an external helmd and never stops it", async () => {
@@ -144,7 +138,6 @@ describe("electron/sidecar", () => {
   });
 
   test("starts the managed child, waits for health, and stops only it", async () => {
-    if (process.platform === "win32") return;
     const dir = tempDir();
     const binary = join(dir, "helmd");
     writeFileSync(binary, "#!/bin/sh\nexec sleep 30\n");
@@ -176,13 +169,12 @@ describe("electron/updater", () => {
   test("installer names match release-client's desktop asset suffixes", () => {
     expect(assetNames("1.2.3", "darwin", "arm64")).toEqual(["Helm_1.2.3_aarch64.dmg"]);
     expect(assetNames("1.2.3", "linux", "x64")).toEqual(["Helm_1.2.3_amd64.AppImage"]);
-    expect(assetNames("1.2.3", "win32", "x64")).toEqual(["Helm_1.2.3_x64-setup.exe"]);
     expect(assetNames("1.2.3", "freebsd", "x64")).toEqual([]);
   });
 
   test("electron-builder emits exactly those artifact names", () => {
     const yml = readFileSync(join(import.meta.dir, "../../electron-builder.yml"), "utf8");
-    for (const name of ["Helm_${version}_aarch64.${ext}", "Helm_${version}_amd64.${ext}", "Helm_${version}_x64-setup.${ext}"]) expect(yml).toContain(name);
+    for (const name of ["Helm_${version}_aarch64.${ext}", "Helm_${version}_amd64.${ext}"]) expect(yml).toContain(name);
   });
 
   test("installers ship the helmd folder without source maps", () => {
@@ -217,10 +209,8 @@ describe("electron/updater", () => {
 
   test("prepare:sidecar writes resources/bin/helmd for each target", () => {
     expect(sidecarPlan("linux-x64", "/app").outfile).toBe(join("/app", "resources", "bin", "helmd"));
-    expect(sidecarPlan("windows-x64", "/app")).toMatchObject({ bunTarget: "bun-windows-x64", outfile: join("/app", "resources", "bin", "helmd.exe") });
     expect(resolveTarget("plan9-x64")).toBeUndefined();
     expect(hostTarget("darwin", "arm64")).toBe("darwin-arm64");
-    expect(hostTarget("win32", "x64")).toBe("windows-x64");
   });
 
   test("a staged Helm.app is only published when its signature verifies (unsigned dev builds pass)", async () => {

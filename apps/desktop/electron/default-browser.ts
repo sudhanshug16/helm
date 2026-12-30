@@ -22,7 +22,7 @@ export function normalizeIncomingWebUrl(raw: unknown): string | undefined {
 
 /**
  * Extract the first valid `http://` or `https://` URL passed on the process command line
- * (Linux / Windows default-browser launches and `second-instance` activations).
+ * (Linux default-browser launches and `second-instance` activations).
  * Skips executable path (`argv[0]`) and option flags (`--...`).
  */
 export function webUrlFromArgv(argv: readonly string[]): string | undefined {

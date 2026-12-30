@@ -99,7 +99,10 @@ test("finds Ardia and its config folder where Ardia looks", () => {
   expect(ardiaConfigDir("/h", {})).toBe("/h/.config/ardia");
   expect(ardiaConfigDir("/h", { XDG_CONFIG_HOME: "/x" })).toBe("/x/ardia");
   expect(ardiaConfigDir("/h", { XDG_CONFIG_HOME: "relative" })).toBe("/h/.config/ardia");
-  expect(findArdiaApp(dir, { PATH: "" }, "win32")).toBeUndefined();
+  mkdirSync(join(dir, "bin"));
+  writeFileSync(join(dir, "bin/ardia"), "");
+  expect(findArdiaApp(dir, { PATH: `/nowhere:${join(dir, "bin")}` }, "linux")).toBe(join(dir, "bin/ardia"));
+  expect(findArdiaApp(dir, { HELM_ARDIA_APP: join(dir, "missing") }, "linux")).toBeUndefined();
   expect(openArdiaCommand("/Applications/Ardia.app", "http://a", "darwin")).toEqual({ command: "/usr/bin/open", args: ["-a", "/Applications/Ardia.app", "http://a"] });
   expect(openArdiaCommand(undefined, undefined, "linux")).toBeUndefined();
 });

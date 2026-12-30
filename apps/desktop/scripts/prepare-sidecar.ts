@@ -1,9 +1,9 @@
 /**
  * Compiles the `helmd` sidecar Helm Desktop bundles.
  *
- *   bun scripts/prepare-sidecar.ts [--target darwin-arm64|darwin-x64|linux-x64|windows-x64]
+ *   bun scripts/prepare-sidecar.ts [--target darwin-arm64|darwin-x64|linux-x64]
  *
- * Writes `resources/bin/helmd` (`helmd.exe` on Windows); electron-builder ships that directory as
+ * Writes `resources/bin/helmd`; electron-builder ships that directory as
  * `<app resources>/bin` (`extraResources` in electron-builder.yml), where `electron/sidecar.ts`
  * finds it. Without `--target` the host platform is used. The release version is
  * forwarded through HELM_BUILD_VERSION to `packages/daemon/scripts/build-binary.ts`.
@@ -22,7 +22,6 @@ export const SIDECAR_TARGETS = {
   "darwin-arm64": "bun-darwin-arm64",
   "darwin-x64": "bun-darwin-x64",
   "linux-x64": "bun-linux-x64",
-  "windows-x64": "bun-windows-x64",
 } as const;
 
 export type SidecarTarget = keyof typeof SIDECAR_TARGETS;
@@ -41,7 +40,7 @@ export function resolveTarget(value: string): SidecarTarget | undefined {
 
 /** Target for the machine running this script. */
 export function hostTarget(platform: string = process.platform, arch: string = process.arch): SidecarTarget {
-  const target = resolveTarget(`${platform === "win32" ? "windows" : platform}-${arch}`);
+  const target = resolveTarget(`${platform}-${arch}`);
   if (!target) throw new Error(`No helmd sidecar target for host ${platform}/${arch}. Supported: ${Object.keys(SIDECAR_TARGETS).join(", ")}`);
   return target;
 }
@@ -52,7 +51,7 @@ export function parseTargetArg(argv: string[]): string | undefined {
     const arg = argv[i]!;
     if (arg === "--target") {
       const value = argv[i + 1];
-      if (!value || value.startsWith("--")) throw new Error("--target needs a value (darwin-arm64, linux-x64, windows-x64, …)");
+      if (!value || value.startsWith("--")) throw new Error("--target needs a value (darwin-arm64, linux-x64, …)");
       return value;
     }
     if (arg.startsWith("--target=")) return arg.slice("--target=".length);
@@ -61,11 +60,10 @@ export function parseTargetArg(argv: string[]): string | undefined {
 }
 
 export function sidecarPlan(target: SidecarTarget, desktopDir = DESKTOP_DIR) {
-  const exe = target.startsWith("windows") ? ".exe" : "";
   return {
     target,
     bunTarget: SIDECAR_TARGETS[target],
-    outfile: join(desktopDir, "resources", "bin", `helmd${exe}`),
+    outfile: join(desktopDir, "resources", "bin", "helmd"),
   };
 }
 
@@ -188,7 +186,7 @@ if (import.meta.main) {
     console.error(`helmd build produced no binary at ${plan.outfile}`);
     process.exit(1);
   }
-  if (process.platform !== "win32") chmodSync(plan.outfile, 0o755);
+  chmodSync(plan.outfile, 0o755);
   console.log(`helmd sidecar ready: ${(statSync(plan.outfile).size / 1024 / 1024).toFixed(1)} MB`);
 
   for (const name of MAC_SWIFT_HELPERS) buildMacBinary(name, swiftHelperPlan(name, target), target);

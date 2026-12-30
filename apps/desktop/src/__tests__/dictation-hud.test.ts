@@ -352,7 +352,6 @@ describe("Dictation Pill geometry & drag", () => {
     expect(dictationHudCanDrag(40, 20, undefined)).toBe(false);
 
     expect(dictationHudDragMode("darwin", { waylandDisplay: "wayland-0" })).toBe("pointer");
-    expect(dictationHudDragMode("win32", {})).toBe("pointer");
     expect(dictationHudDragMode("linux", {})).toBe("pointer");
     expect(dictationHudDragMode("linux", { waylandDisplay: "wayland-0", ozonePlatform: "x11" })).toBe("pointer");
     expect(dictationHudDragMode("linux", { waylandDisplay: "wayland-0" })).toBe("native");
@@ -632,12 +631,14 @@ describe("DictationManager pill: never focuses Helm, drags itself, mic list in-p
     manager.dispose();
   });
 
-  test("Windows / Linux X11 builds a plain non-focusable window with pointer drag", async () => {
+  test("Linux X11 builds a plain non-focusable window with pointer drag", async () => {
     const { DictationManager } = await import("../../electron/dictation");
     const hud = fakeHud();
     const main = fakeMain();
-    const manager = new DictationManager(main.win as never, { platform: "win32", spoolDir: "/nonexistent", screen: screenApi as never, createHudWindow: hud.create });
-    manager.updateHud(listening);
+    const manager = new DictationManager(main.win as never, { platform: "linux", spoolDir: "/nonexistent", screen: screenApi as never, createHudWindow: hud.create });
+    const wayland = process.env.WAYLAND_DISPLAY;
+    delete process.env.WAYLAND_DISPLAY;
+    try { manager.updateHud(listening); } finally { if (wayland !== undefined) process.env.WAYLAND_DISPLAY = wayland; }
     expect(hud.options()).toMatchObject({ focusable: false, acceptFirstMouse: true });
     expect(hud.options()!.type).toBeUndefined();
     expect(hud.options()!.webPreferences!.preload).toBeUndefined();

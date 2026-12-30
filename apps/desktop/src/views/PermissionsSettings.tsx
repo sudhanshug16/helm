@@ -136,7 +136,7 @@ export function PermissionsSettings() {
                       {row.requestLabel ?? (row.status === "not-determined" ? "Request access" : "Fix in System Settings")}
                     </button>
                   )}
-                  {(isMac || os?.platform === "win32") && (
+                  {isMac && (
                     <button
                       type="button"
                       className="btn btn-sm"

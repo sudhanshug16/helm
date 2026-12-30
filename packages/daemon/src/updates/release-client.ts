@@ -34,7 +34,6 @@ const desktopSuffixes: Record<string, readonly string[]> = {
   "darwin-x64": ["x64.dmg"],
   "linux-x64": ["amd64.AppImage", "amd64.deb"],
   "linux-arm64": ["aarch64.AppImage", "arm64.deb"],
-  "win32-x64": ["x64-setup.exe", "x64_en-US.msi"],
 };
 export function desktopAssets(release: Release, platform: string): ReleaseAsset[] {
   return (desktopSuffixes[platform] ?? []).flatMap((suffix) => {
@@ -45,7 +44,7 @@ export function desktopAssets(release: Release, platform: string): ReleaseAsset[
 export function desktopCommandAssets(release: Release) {
   return Object.keys(desktopSuffixes).flatMap((platform) =>
     desktopAssets(release, platform)
-      .filter(({ name }) => /\.(?:dmg|AppImage|exe|msi)$/.test(name))
+      .filter(({ name }) => /\.(?:dmg|AppImage)$/.test(name))
       .map(({ name, url }) => ({ platform, name, url })),
   );
 }

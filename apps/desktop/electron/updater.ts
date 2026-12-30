@@ -3,7 +3,7 @@
  * against the release's `SHA256SUMS.txt`, install it in place, and relaunch.
  *
  * Installer names match `desktopAssets` in packages/daemon/src/updates/release-client.ts
- * (`Helm_<version>_aarch64.dmg`, `Helm_<version>_amd64.AppImage`, `Helm_<version>_x64-setup.exe`, …).
+ * (`Helm_<version>_aarch64.dmg`, `Helm_<version>_amd64.AppImage`, …).
  */
 import { execFile, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -104,7 +104,6 @@ const SUFFIXES: Record<string, string[]> = {
   "darwin-x64": ["x64.dmg"],
   "linux-x64": ["amd64.AppImage"],
   "linux-arm64": ["aarch64.AppImage"],
-  "win32-x64": ["x64-setup.exe"],
 };
 
 export function assetNames(version: string, platform = process.platform, arch = process.arch): string[] {
@@ -122,11 +121,6 @@ export function installation(host: Pick<UpdaterHost, "isPackaged" | "execPath">,
     const path = env.APPIMAGE;
     if (!path || !isAbsolute(path) || !path.endsWith(".AppImage")) return undefined;
     try { return statSync(path).isFile() ? realpathSync(path) : undefined; } catch { return undefined; }
-  }
-  if (platform === "win32") {
-    const roots = [env.ProgramFiles, env["ProgramFiles(x86)"], env.LOCALAPPDATA].filter((value): value is string => !!value);
-    const exe = host.execPath.toLowerCase();
-    return roots.some((root) => exe.startsWith(root.toLowerCase())) ? host.execPath : undefined;
   }
   return undefined;
 }
@@ -319,26 +313,6 @@ async function installMac(target: string, asset: string, stage: string, installe
   deps.relaunch("/usr/bin/open", ["-n", "-a", "/Applications/Helm.app", "--args", QUIET_START]);
 }
 
-const WINDOWS_SCRIPT = `
-$ErrorActionPreference = 'Stop'
-try {
-  Wait-Process -Id ([int]$env:HELM_UPDATE_PID) -Timeout 45 -ErrorAction SilentlyContinue
-  if (Get-Process -Id ([int]$env:HELM_UPDATE_PID) -ErrorAction SilentlyContinue) { exit 1 }
-  $installer = Start-Process -FilePath $env:HELM_UPDATE_ASSET -ArgumentList '/S' -Wait -PassThru
-  if ($installer.ExitCode -notin 0,3010) { throw "Installer returned $($installer.ExitCode)" }
-} finally {
-  Remove-Item -LiteralPath $env:HELM_UPDATE_STAGE -Recurse -Force -ErrorAction SilentlyContinue
-  Start-Process -FilePath $env:HELM_UPDATE_TARGET
-}
-`;
-
-function installWindows(target: string, asset: string, stage: string): void {
-  spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", WINDOWS_SCRIPT], {
-    env: { ...process.env, HELM_UPDATE_PID: String(process.pid), HELM_UPDATE_TARGET: target, HELM_UPDATE_ASSET: asset, HELM_UPDATE_STAGE: stage },
-    detached: true, stdio: "ignore", windowsHide: true,
-  }).unref();
-}
-
 let updating = false;
 
 const defaultDeps: UpdaterDeps = { platform: process.platform, arch: process.arch, installation: (host) => installation(host), child: runChild, relaunch, limits: RELEASE_DOWNLOAD };
@@ -356,7 +330,6 @@ export async function applySelfUpdate(host: UpdaterHost, input: ApplyInput, over
   if (updating) throw new Error("A Helm Desktop update is already in progress.");
   updating = true;
   const stage = join(tmpdir(), `.helm-desktop-download-${process.pid}-${Date.now()}`);
-  let keepStage = false;
   let releaseQuit: (() => void) | undefined;
   try {
     mkdirSync(stage, { mode: 0o700 });
@@ -379,7 +352,6 @@ export async function applySelfUpdate(host: UpdaterHost, input: ApplyInput, over
     const installedAtLeast = (installed: string) => !!parseSemver(installed) && compareSemver(installed, version) >= 0;
     if (deps.platform === "linux") await installLinux(target, asset, version, installedAtLeast, deps);
     else if (deps.platform === "darwin") await installMac(target, asset, stage, installedAtLeast, deps);
-    else if (deps.platform === "win32") { installWindows(target, asset, stage); keepStage = true; }
     else throw new Error("Desktop updates are unavailable on this platform.");
     host.emit({ phase: "restarting", progressPercent: 100, detail: "Relaunching Helm…" });
     host.exit();
@@ -388,7 +360,7 @@ export async function applySelfUpdate(host: UpdaterHost, input: ApplyInput, over
     throw error;
   } finally {
     try {
-      if (!keepStage && existsSync(stage)) rmSync(stage, { recursive: true, force: true });
+      if (existsSync(stage)) rmSync(stage, { recursive: true, force: true });
     } finally {
       releaseQuit?.();
     }

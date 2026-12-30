@@ -14,14 +14,6 @@ const MAC_PRIVACY_URLS: Record<OsPermissionKey, string> = {
   notifications: "x-apple.systempreferences:com.apple.preference.notifications",
 };
 
-const WIN_PRIVACY_URLS: Record<OsPermissionKey, string> = {
-  microphone: "ms-settings:privacy-microphone",
-  camera: "ms-settings:privacy-webcam",
-  screen: "ms-settings:privacy-broadfilesystemaccess",
-  accessibility: "ms-settings:easeofaccess",
-  notifications: "ms-settings:notifications",
-};
-
 export interface PermissionsManagerHooks {
   onSendTestNotification: () => void;
 }
@@ -162,14 +154,9 @@ export class PermissionsManager {
   }
 
   async openOsPermissionSettings(kind: OsPermissionKey): Promise<boolean> {
-    const url = process.platform === "darwin"
-      ? MAC_PRIVACY_URLS[kind]
-      : process.platform === "win32"
-        ? WIN_PRIVACY_URLS[kind]
-        : undefined;
-    if (!url) return false;
+    if (process.platform !== "darwin") return false;
     try {
-      await shell.openExternal(url);
+      await shell.openExternal(MAC_PRIVACY_URLS[kind]);
       diag.info("permissions", "opened OS privacy settings", { kind });
       return true;
     } catch (error) {

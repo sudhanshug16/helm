@@ -1,7 +1,7 @@
 /**
  * `helm://` deep links (chat debug links: `helm://chat/thread/<id>`, `helm://chat/studio/<appId>`).
  *
- * They arrive as macOS `open-url`, as a `second-instance` argv (Linux / Windows), or in this
+ * They arrive as macOS `open-url`, as a `second-instance` argv (Linux), or in this
  * process's own argv on a cold start.
  */
 import { parseChatDebugUri } from "@helm/protocol";

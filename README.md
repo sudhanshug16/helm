@@ -12,8 +12,8 @@ A local-first, flagship-model-first AI agent platform and team LLM proxy for ind
 
 | Setup | Platforms | What you get | Start here |
 | --- | --- | --- | --- |
-| **Desktop + local daemon** | macOS (Apple Silicon), Linux (`x86_64` AppImage / `.deb`), Windows (`x64`, [with limits](docs/installation.md#windows-x64)) | The Helm app with its bundled `helmd`, Helm in the Ardia browser + shell `helm` CLI | [Install Desktop](#install-macos--linux) · [Installation guide](docs/installation.md#desktop--local-daemon) |
-| **CLI / daemon-only & headless Linux** | Linux (`x86_64` & `arm64`), macOS (Apple Silicon) | Single `helm` / `helmd` binary, zero GUI deps — use `helm hub ...` standalone or run headless `helm d` | [Headless / CLI-only](#cli-only--headless-linux) · [Installation guide](docs/installation.md#cli--daemon-only--headless-linux) |
+| **Desktop + local daemon** | macOS (Apple Silicon), Linux (`x86_64` AppImage / `.deb`) | The Helm app with its bundled `helmd`, Helm in the Ardia browser + shell `helm` CLI | [Install Desktop](#install-macos--linux) · [Installation guide](docs/installation.md#desktop--local-daemon) |
+| **CLI / daemon-only & headless Linux** | Linux (`x86_64` & `arm64`), macOS (Apple Silicon), Windows ([`x64`](docs/installation.md#windows-x64)) | Single `helm` / `helmd` binary, zero GUI deps — use `helm hub ...` standalone or run headless `helm d` | [Headless / CLI-only](#cli-only--headless-linux) · [Installation guide](docs/installation.md#cli--daemon-only--headless-linux) |
 | **Helm Hub client (coding CLIs)** | Any machine with `helm` CLI | Route `claude`, `codex`, `agy` (Antigravity), and OpenAI-compatible / OpenCode CLIs through `/p/<slug>` with live model discovery & budget tracking | [Helm Hub guide](docs/helm-hub.md) |
 | **Multi-machine Mesh & companions** | macOS, Linux, Windows, Android APK, Chrome extension | Sync tasks, threads, memory, and browser automation across pods over Tailscale | [Mesh & Pods guide](docs/mesh-and-pods.md) |
 | **Self-hosting Helm Hub** | Docker (Linux / cloud VM) | Team gateway with built-in OAuth providers, 5h/weekly USD limits, quota stats & web dashboard | [Hub deployment guide](deploy/hub/README.md) |
@@ -42,7 +42,7 @@ Common flags:
 - `--desktop-only`, `--deb` (Debian/Ubuntu `.deb`), `--with-chrome-ext` — customize Desktop installs
 - Private forks/mirrors: pass `GH_TOKEN` / `GITHUB_TOKEN` or sign in with `gh auth login`.
 
-Windows installers, Android sideload APKs, standalone `helmd` archives, and the Chrome extension ZIP are published on the [latest GitHub Release](https://github.com/sudhanshug16/helm/releases/latest).
+Android sideload APKs, standalone `helmd` archives (also for Windows), and the Chrome extension ZIP are published on the [latest GitHub Release](https://github.com/sudhanshug16/helm/releases/latest).
 
 See [docs/installation.md](docs/installation.md) for the complete platform matrix, systemd setup, Kubernetes `helm` collision handling, updates, and uninstall instructions.
 

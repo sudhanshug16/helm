@@ -46,15 +46,13 @@ const isEphemeralMount = (filePath: string, env: NodeJS.ProcessEnv): boolean => 
 
 /**
  * Returns `binaryPath` only when it is a stable executable safe to symlink from a
- * persistent PATH directory (skips Windows and ephemeral Linux AppImage mounts).
+ * persistent PATH directory (skips ephemeral Linux AppImage mounts).
  */
 export function stableCliBinary(
   binaryPath: string | undefined,
-  opts: { platform?: NodeJS.Platform; env?: NodeJS.ProcessEnv } = {},
+  env: NodeJS.ProcessEnv = process.env,
 ): string | undefined {
-  const platform = opts.platform ?? process.platform;
-  if (platform === "win32" || !binaryPath || !isAbsolute(binaryPath)) return undefined;
-  const env = opts.env ?? process.env;
+  if (!binaryPath || !isAbsolute(binaryPath)) return undefined;
   if (isEphemeralMount(binaryPath, env)) return undefined;
   try {
     const info = statSync(binaryPath);
@@ -156,19 +154,8 @@ function resolveDirs(opts: CliInstallOptions): { platform: NodeJS.Platform; syst
 
 /** Inspect whether `helm` is already linked to the bundled CLI in `/usr/local/bin` and/or `~/.local/bin`. */
 export function getCliInstallStatus(opts: CliInstallOptions = {}): DesktopCliInstallStatus {
-  const { platform, systemBinDir, userBinDir } = resolveDirs(opts);
-  const env = opts.env ?? process.env;
-  if (platform === "win32") {
-    return {
-      supported: false,
-      installed: false,
-      linkedPaths: [],
-      inSystemPath: false,
-      detail: "Automatic PATH symlinking is supported on macOS and Linux.",
-    };
-  }
-
-  const binary = stableCliBinary(opts.binaryPath, { platform, env });
+  const { systemBinDir, userBinDir } = resolveDirs(opts);
+  const binary = stableCliBinary(opts.binaryPath, opts.env);
   const systemLink = join(systemBinDir, "helm");
   const userLink = join(userBinDir, "helm");
   const systemState = inspectCliLink(systemLink, binary);
@@ -228,9 +215,8 @@ export function getCliInstallStatus(opts: CliInstallOptions = {}): DesktopCliIns
  * - Never prompts for admin privileges and never overwrites foreign binaries.
  */
 export function ensureCliInPathAuto(opts: CliInstallOptions = {}): DesktopCliInstallStatus {
-  const { platform, systemBinDir, userBinDir } = resolveDirs(opts);
-  const env = opts.env ?? process.env;
-  const binary = stableCliBinary(opts.binaryPath, { platform, env });
+  const { systemBinDir, userBinDir } = resolveDirs(opts);
+  const binary = stableCliBinary(opts.binaryPath, opts.env);
   if (!binary) return getCliInstallStatus(opts);
 
   // 1. User-writable `~/.local/bin`
@@ -262,8 +248,7 @@ const appleScriptString = (value: string): string => `"${value.replace(/\\/g, "\
  */
 export async function installCliInPath(opts: CliInstallOptions = {}): Promise<DesktopCliInstallStatus> {
   const { platform, systemBinDir } = resolveDirs(opts);
-  const env = opts.env ?? process.env;
-  const binary = stableCliBinary(opts.binaryPath, { platform, env });
+  const binary = stableCliBinary(opts.binaryPath, opts.env);
   if (!binary) return getCliInstallStatus(opts);
 
   // First ensure every writable location silently (`~/.local/bin` + writable `/usr/local/bin`).

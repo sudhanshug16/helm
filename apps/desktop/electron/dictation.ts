@@ -1012,9 +1012,6 @@ export class DictationManager {
         const wt = await runCommand("wtype", ["-M", "ctrl", "v", "-m", "ctrl"], 2000);
         pasted = wt.ok;
       }
-    } else if (process.platform === "win32") {
-      const ps = await runCommand("powershell", ["-NoProfile", "-Command", "Add-Type -AssemblyName System.Windows.Forms; [System.Windows.Forms.SendKeys]::SendWait('^v')"], 3000);
-      pasted = ps.ok;
     }
 
     if (pasted && input.restoreClipboard && previous !== undefined) {

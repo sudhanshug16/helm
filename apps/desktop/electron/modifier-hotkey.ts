@@ -168,5 +168,5 @@ export class ModifierHotkeyMonitor {
 }
 
 function defaultSpawn(binary: string, args: string[]): ChildProcess {
-  return spawn(binary, args, { stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
+  return spawn(binary, args, { stdio: ["pipe", "pipe", "pipe"] });
 }

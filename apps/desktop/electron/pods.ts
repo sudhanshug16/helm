@@ -14,8 +14,7 @@ type Json = Record<string, unknown>;
 /** `HELM_DATA_DIR`, else `~/.helm` (same rule as helmd's `resolveConfig`). */
 export function dataDir(env: NodeJS.ProcessEnv = process.env): string | undefined {
   if (env.HELM_DATA_DIR) return env.HELM_DATA_DIR;
-  const home = env.HOME || env.USERPROFILE;
-  return home ? join(home, ".helm") : undefined;
+  return env.HOME ? join(env.HOME, ".helm") : undefined;
 }
 
 function readJson(path: string): unknown {
@@ -97,7 +96,7 @@ export function writeConfig(dir: string, configJson: string): void {
     } finally {
       closeSync(fd);
     }
-    if (process.platform !== "win32") chmodSync(tmp, 0o600);
+    chmodSync(tmp, 0o600);
     renameSync(tmp, target);
   } catch (error) {
     rmSync(tmp, { force: true });

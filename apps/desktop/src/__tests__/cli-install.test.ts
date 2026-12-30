@@ -32,14 +32,12 @@ function makeFixture() {
 }
 
 describe("cli-install", () => {
-  test("stableCliBinary accepts real executables and rejects Windows and ephemeral AppImage mounts", () => {
+  test("stableCliBinary accepts real executables and rejects ephemeral AppImage mounts", () => {
     const { binary, root } = makeFixture();
-    expect(stableCliBinary(binary, { platform: "darwin", env: {} })).toBe(binary);
-    expect(stableCliBinary(binary, { platform: "linux", env: {} })).toBe(binary);
-    expect(stableCliBinary(binary, { platform: "win32", env: {} })).toBeUndefined();
-    expect(stableCliBinary("/tmp/.mount_HelmAbc/resources/bin/helmd", { platform: "linux", env: {} })).toBeUndefined();
-    expect(stableCliBinary(binary, { platform: "linux", env: { APPDIR: join(root, "Applications", "Helm.app") } })).toBeUndefined();
-    expect(stableCliBinary(join(root, "missing"), { platform: "darwin", env: {} })).toBeUndefined();
+    expect(stableCliBinary(binary, {})).toBe(binary);
+    expect(stableCliBinary("/tmp/.mount_HelmAbc/resources/bin/helmd", {})).toBeUndefined();
+    expect(stableCliBinary(binary, { APPDIR: join(root, "Applications", "Helm.app") })).toBeUndefined();
+    expect(stableCliBinary(join(root, "missing"), {})).toBeUndefined();
   });
 
   test("inspectCliLink distinguishes missing, same, stale Helm symlinks, and foreign binaries", () => {
@@ -177,6 +175,6 @@ describe("cli-install", () => {
     expect(canceledStatus.installed).toBe(true);
     expect(canceledStatus.inSystemPath).toBe(false);
     expect(canceledStatus.detail).toContain("Canceled");
-    expect(getCliInstallStatus({ binaryPath: binary, platform: "win32", home }).supported).toBe(false);
+    expect(getCliInstallStatus({ binaryPath: join(root, "missing"), home, systemBinDir: missingSys }).supported).toBe(false);
   });
 });

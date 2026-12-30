@@ -292,5 +292,5 @@ export class ScreenPointHelper {
 }
 
 function defaultSpawn(binary: string): ChildProcess {
-  return spawn(binary, [], { stdio: ["pipe", "pipe", "pipe"], windowsHide: true });
+  return spawn(binary, [], { stdio: ["pipe", "pipe", "pipe"] });
 }

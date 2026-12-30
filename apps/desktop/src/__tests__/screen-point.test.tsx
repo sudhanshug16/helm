@@ -42,7 +42,6 @@ describe("helm-screen-point Swift helper", () => {
   test("is compiled next to helm-modifier-key for macOS targets only", () => {
     expect(MAC_SWIFT_HELPERS).toEqual(["helm-modifier-key", "helm-screen-point"]);
     expect(swiftHelperPlan("helm-screen-point", "linux-x64", "linux")).toBeUndefined();
-    expect(swiftHelperPlan("helm-screen-point", "windows-x64", "darwin")).toBeUndefined();
     expect(swiftHelperPlan("helm-screen-point", "darwin-arm64", "linux")).toBeUndefined();
     expect(swiftHelperPlan("helm-screen-point", "darwin-arm64", "darwin", "/app")?.command).toEqual([
       "swiftc", "-O", "-target", "arm64-apple-macos13.0", "-o", "/app/resources/bin/helm-screen-point", "/app/scripts/helm-screen-point.swift",
@@ -476,7 +475,6 @@ describe("Point targets + mini-chat state", () => {
     expect(parseMediaSourceWindowId("window:1234:0")).toBe(1234);
     expect(parseMediaSourceWindowId("screen:1:0")).toBeUndefined();
     expect(fileUrl("/Users/me/.helm/point/a b.png")).toBe("file:///Users/me/.helm/point/a%20b.png");
-    expect(fileUrl("C:\\Users\\me\\a.png")).toBe("file:///C:/Users/me/a.png");
   });
 });
 
@@ -536,7 +534,7 @@ describe("Point & Ask hotkey", () => {
     expect(manager.configure({ enabled: true, shortcut: "" })).toEqual({ ok: true, registered: false, shortcut: "" });
   });
 
-  test("on Linux / Windows CommandOrControl collides with Control", () => {
+  test("on Linux CommandOrControl collides with Control", () => {
     const manager = make("linux");
     expect(manager.configure({ enabled: true, shortcut: "Control+Shift+Space", reserved: [{ label: "Dictate & Paste", shortcut: "CommandOrControl+Shift+Space" }] }))
       .toMatchObject({ ok: false, errorCode: "conflict" });

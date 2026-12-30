@@ -576,7 +576,7 @@ describe("DictationManager hotkey (electron mocked)", () => {
     h.manager.dispose();
   });
 
-  test("Linux still waits for xdotool on every toggle and Windows still sends no name", async () => {
+  test("Linux still waits for xdotool on every toggle", async () => {
     const linux = await frontAppHarness("linux", () => "Slack");
     const live = linux.manager as unknown as { hudState?: { phase: string; level: number; durationMs: number } };
     for (const phase of ["idle", "listening"]) {
@@ -591,13 +591,6 @@ describe("DictationManager hotkey (electron mocked)", () => {
     expect(linux.sent.map((s) => s.payload.appName)).toEqual(["Terminal", "Terminal"]);
     expect([linux.lookups(), linux.commands.length]).toEqual([0, 2]);
     linux.manager.dispose();
-
-    const windows = await frontAppHarness("win32", () => "Slack");
-    windows.press();
-    await flush();
-    expect(windows.sent.map((s) => s.payload)).toEqual([{ appName: undefined, helmFocused: false, action: "toggle" }]);
-    expect([windows.lookups(), windows.commands.length]).toEqual([0, 0]);
-    windows.manager.dispose();
   });
 
   test("the floating HUD window stays movable and clickable", () => {

@@ -216,6 +216,40 @@ test("an older target cannot downgrade the daemon or any Desktop client", async 
   expect(operations).toEqual([]);
 });
 
+test("a computer that still has the old Windows app is offered helmd.exe only, without an error", async () => {
+  const names = [...ASSETS, `helmd-${VERSION}-windows-x64.zip`];
+  const sent: PeerUpdateRequest[] = [];
+  const windowsApp: ClientUpdateRegistration = { ...desktop, clientId: "windows-app", platform: "win32-x64" };
+  // As a helmd from before that reports itself.
+  const peer: PeerUpdateStatus = {
+    pod: {
+      podId: "pod_w", podName: "Windows", baseUrl: "http://windows:4242", daemonVersion: "0.1.0", desktopInstalled: true, desktopVersion: "0.1.0",
+      updateAvailable: true, phase: "available", availableComponents: ["daemon", "desktop"],
+    },
+    clients: [{ ...windowsApp, connectedPodId: "pod_w", connectedAt: nowIso() }], platform: "win32-x64", desktopKind: "windows",
+  };
+  const { manager, events } = fixture({
+    releases: { release: async () => ({ ...release, assets: new Map(names.map((name) => [name, { name, url: urls(name) }])) }), checksums: async () => new Map() },
+    peers: () => [{ baseUrl: "http://windows:4242", podId: "pod_w" }],
+    readPeer: async () => peer,
+    sendPeer: async (_url, request) => {
+      sent.push(request);
+      return { accepted: true, started: true, targetVersion: VERSION, targets: [], clientCommandsSent: 0 };
+    },
+  });
+  manager.registerClient(windowsApp, {});
+  const status = await manager.check();
+  expect(status.desktopPlatforms).toEqual(["linux-x64"]);
+  expect(status.pods.find(({ podId }) => podId === "pod_w")).toMatchObject({ phase: "available", availableComponents: ["daemon"], desktopVersion: "0.1.0" });
+  expect(await manager.apply({ scope: "client" }, windowsApp.clientId)).toMatchObject({ started: false, clientCommandsSent: 0 });
+  await manager.apply({ scope: "pod", podIds: ["pod_w"] });
+  expect(sent).toMatchObject([{ daemon: true, desktop: false, clients: false }]);
+
+  peer.pod.daemonVersion = VERSION;
+  expect((await manager.check()).pods.find(({ podId }) => podId === "pod_w")).toMatchObject({ phase: "up_to_date", updateAvailable: false });
+  expect(events.some((event) => event.type === "system.update.client_command")).toBe(false);
+});
+
 test("mesh endpoints require authentication and signed writes, and target only eligible Desktop sockets", async () => {
   const mockedFetch = (async (url, init) => {
     if (String(url).startsWith("https://api.github.com/")) return Response.json(metadata);
