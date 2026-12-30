@@ -13,6 +13,7 @@ import { offerAsk } from "./ask";
 import { silence, startSilent } from "./silent";
 import { connectSlack } from "./slack";
 import { themePages } from "./page-theme";
+import { keepBookmarks } from "./keep";
 import { helm } from "./store";
 
 type Tab = { id: string; url: string; title: string; private: boolean; windowId: string; profile: string; pinKind: "tile" | "row" | null; asleep: boolean; unloaded: boolean; splitId?: string | null };
@@ -292,6 +293,7 @@ async function start() {
   }
   for (const tab of list()) track(tab);
   void sync();
+  keepBookmarks();
   startAgents();
   console.log("[helm] ready");
 }

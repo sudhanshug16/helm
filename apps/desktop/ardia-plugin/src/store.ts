@@ -14,6 +14,8 @@ type Store = {
   sidebar: number;
   /** A private window is in front. */
   inPrivate: boolean;
+  /** Names of bookmarks that were just put back: keep.ts. */
+  kept: string[];
 };
 const place = globalThis as unknown as { __helm?: Store };
 export const helm: Store = place.__helm ??= {
@@ -27,5 +29,5 @@ export const helm: Store = place.__helm ??= {
   shortcut: "", clips: false, asked: 0,
   /** The title each chat's tab was last seen with. */
   named: {},
-  sidebar: 240, inPrivate: false,
+  sidebar: 240, inPrivate: false, kept: [],
 };
