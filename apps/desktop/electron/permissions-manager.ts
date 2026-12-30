@@ -1,62 +1,10 @@
-/**
- * Persistent OS + Per-Origin Site Permissions Manager for Helm Desktop.
- *
- * Fixes three real-world Electron permission failure modes (including Slack Huddles):
- *  1. Persists Allow / Block decisions per origin & capability in `<userData>/permissions.json`
- *     and answers BOTH `setPermissionCheckHandler` (synchronous `navigator.permissions.query`)
- *     AND `setPermissionRequestHandler` from the same store. "Ask" never reads as "denied" to pages,
- *     so Huddles / Meet proceed to `getUserMedia()` and reach Helm's Allow/Block prompt.
- *  2. Checks macOS OS-level permissions (`systemPreferences.getMediaAccessStatus` / `askForMediaAccess`)
- *     BEFORE prompting for site permission so OS denials never trigger an infinite in-app dialog loop.
- *  3. Coalesces concurrent permission requests per `(origin, capabilities)` and applies a cooldown
- *     on "Not now" dismissals so multi-stream calls (audio + video + enumerateDevices) never stack prompts.
- *  4. Keeps a diagnostic ring buffer of recent permission decisions showing BOTH OS status and Site rule.
- */
+/** What the operating system lets Helm use: its permissions, asking for one, and the way to its settings. */
 import { execFileSync } from "node:child_process";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import {
-  BrowserWindow,
-  Notification,
-  desktopCapturer,
-  dialog,
-  shell,
-  systemPreferences,
-  type DisplayMediaRequestHandlerHandlerRequest,
-  type Session,
-  type Streams,
-  type WebContents,
-} from "electron";
-import {
-  CAPABILITY_LABELS,
-  mapElectronPermission,
-  normalizePermissionOrigin,
-  osGateForCapability,
-  type OsPermissionKey,
-  type OsPermissionStatus,
-  type OsPermissionsSnapshot,
-  type PermissionActivityEntry,
-  type PermissionOutcome,
-  type PermissionsSnapshot,
-  type SiteCapability,
-  type SitePermissionDecision,
-} from "../src/lib/permissions";
-import { urlHost } from "../src/lib/browser";
-import { diag, hostSummary } from "./diagnostics";
-import { PermissionsStore } from "./permissions-store";
-
-/**
- * After "Not now", silently deny repeat requests for this long. Short enough that a deliberate fresh click
- * (e.g. re-pressing Huddle) prompts again, long enough to swallow an app's immediate automatic retry burst.
- */
-const DISMISS_COOLDOWN_MS = 2_500;
-
-/**
- * Capabilities whose actual grant always flows through `setPermissionRequestHandler` /
- * `setDisplayMediaRequestHandler`, so the synchronous check handler may report them as available
- * while the site rule is still "ask" (see `handlePermissionCheck`).
- */
-const REQUEST_GATED_CAPABILITIES: ReadonlySet<SiteCapability> = new Set(["microphone", "camera", "screen", "location"]);
+import { Notification, desktopCapturer, shell, systemPreferences } from "electron";
+import type { OsPermissionKey, OsPermissionStatus, OsPermissionsSnapshot } from "../src/lib/permissions";
+import { diag } from "./diagnostics";
 
 const MAC_PRIVACY_URLS: Record<OsPermissionKey, string> = {
   microphone: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone",
@@ -75,11 +23,7 @@ const WIN_PRIVACY_URLS: Record<OsPermissionKey, string> = {
 };
 
 export interface PermissionsManagerHooks {
-  onChanged?: (snapshot: PermissionsSnapshot) => void;
-  onOsBlocked?: (entry: PermissionActivityEntry) => void;
-  onSendTestNotification?: () => void;
-  /** Resolve the window hosting a tab's `WebContentsView` (pop-out or main) so permission sheets attach there. */
-  resolveWindowForContents?: (contents: WebContents) => BrowserWindow | undefined;
+  onSendTestNotification: () => void;
 }
 
 const HELM_MAC_BUNDLE_ID = "dev.helm.desktop";
@@ -111,10 +55,10 @@ export function parseMacNotificationCenterStatus(ncprefsJson: string, bundleId =
 const MAC_NOTIF_CACHE_TTL_MS = 5_000;
 let macNotifCache: { status: OsPermissionStatus; checkedAt: number } | undefined;
 
-function readMacNotificationStatus(forceRefresh = false): OsPermissionStatus {
+function readMacNotificationStatus(): OsPermissionStatus {
   if (!Notification.isSupported()) return "unsupported";
   const now = Date.now();
-  if (!forceRefresh && macNotifCache && now - macNotifCache.checkedAt < MAC_NOTIF_CACHE_TTL_MS) {
+  if (macNotifCache && now - macNotifCache.checkedAt < MAC_NOTIF_CACHE_TTL_MS) {
     return macNotifCache.status;
   }
   try {
@@ -134,43 +78,9 @@ function readMacNotificationStatus(forceRefresh = false): OsPermissionStatus {
 }
 
 export class PermissionsManager {
-  readonly store: PermissionsStore;
-  private readonly inflightPrompts = new Map<string, Promise<boolean>>();
   private readonly inflightOsAsks = new Map<string, Promise<boolean>>();
-  private readonly dismissCooldown = new Map<string, number>();
-  private readonly lastOsToast = new Map<string, number>();
-  private nativeNotificationFailed = false;
-  private nativeNotificationError?: string;
 
-  constructor(
-    userDataDir: string,
-    private readonly getMainWindow: () => BrowserWindow | undefined,
-    private readonly hooks: PermissionsManagerHooks = {},
-  ) {
-    this.store = new PermissionsStore(userDataDir);
-  }
-
-  /* ------------------------------- OS layer ------------------------------- */
-
-  reportNativeNotificationResult(ok: boolean, error?: string): void {
-    macNotifCache = undefined;
-    const changed = this.nativeNotificationFailed !== !ok || this.nativeNotificationError !== error;
-    this.nativeNotificationFailed = !ok;
-    this.nativeNotificationError = ok ? undefined : error;
-    if (!ok && changed) {
-      this.record(
-        "https://helm.local",
-        "notifications",
-        "notifications",
-        "denied",
-        "allow",
-        "blocked_by_os",
-        `macOS Notification Center rejected native notification (${error || "unsigned app"}) — using Helm desktop banners instead`,
-      );
-    } else if (changed) {
-      this.hooks.onChanged?.(this.snapshot());
-    }
-  }
+  constructor(private readonly hooks: PermissionsManagerHooks) {}
 
   getOsPermissions(): OsPermissionsSnapshot {
     const checkedAt = new Date().toISOString();
@@ -189,16 +99,13 @@ export class PermissionsManager {
       } catch {
         accessibility = "unsupported";
       }
-      const notifications: OsPermissionStatus = this.nativeNotificationFailed
-        ? "denied"
-        : readMacNotificationStatus();
       return {
         platform,
         microphone: readMedia("microphone"),
         camera: readMedia("camera"),
         screen: readMedia("screen"),
         accessibility,
-        notifications,
+        notifications: readMacNotificationStatus(),
         checkedAt,
       };
     }
@@ -241,22 +148,17 @@ export class PermissionsManager {
         }
         await this.openOsPermissionSettings("accessibility");
       } else if (kind === "notifications") {
-        // Trigger a real test notification (which registers with macOS if signed, or falls back to Helm's floating banner).
-        if (this.hooks.onSendTestNotification) {
-          this.hooks.onSendTestNotification();
-        } else {
-          await this.openOsPermissionSettings("notifications");
-        }
+        // A real notification also registers Helm in macOS Notification Center.
+        this.hooks.onSendTestNotification();
       }
-    } else if (kind === "notifications" && this.hooks.onSendTestNotification) {
+    } else if (kind === "notifications") {
       this.hooks.onSendTestNotification();
     } else {
       await this.openOsPermissionSettings(kind);
     }
-    const snap = this.snapshot();
-    diag.info("permissions", "OS permission requested", { kind, status: snap.os[kind] });
-    this.hooks.onChanged?.(snap);
-    return snap.os;
+    const os = this.getOsPermissions();
+    diag.info("permissions", "OS permission requested", { kind, status: os[kind] });
+    return os;
   }
 
   async openOsPermissionSettings(kind: OsPermissionKey): Promise<boolean> {
@@ -284,337 +186,5 @@ export class PermissionsManager {
     });
     this.inflightOsAsks.set(kind, p);
     return p;
-  }
-
-  private async ensureOsAccess(capability: SiteCapability): Promise<{ ok: boolean; status: OsPermissionStatus }> {
-    const gate = osGateForCapability(capability);
-    if (!gate) return { ok: true, status: "granted" };
-    if (process.platform !== "darwin") return { ok: true, status: "granted" };
-
-    let status = this.getOsPermissions()[gate];
-    if (status === "granted") return { ok: true, status };
-    if ((gate === "microphone" || gate === "camera") && status === "not-determined") {
-      const granted = await this.coalescedOsMediaAsk(gate);
-      status = granted ? "granted" : this.getOsPermissions()[gate];
-      return { ok: status === "granted", status };
-    }
-    return { ok: false, status };
-  }
-
-  /* ------------------------------ snapshot -------------------------------- */
-
-  snapshot(): PermissionsSnapshot {
-    return {
-      os: this.getOsPermissions(),
-      sites: this.store.listSites(),
-      activity: this.store.listActivity(),
-    };
-  }
-
-  setSiteRule(origin: string, capability: SiteCapability, decision: SitePermissionDecision): PermissionsSnapshot {
-    this.store.setRule(origin, capability, decision);
-    const snap = this.snapshot();
-    this.hooks.onChanged?.(snap);
-    return snap;
-  }
-
-  resetSite(origin: string): PermissionsSnapshot {
-    this.store.resetSite(origin);
-    const snap = this.snapshot();
-    this.hooks.onChanged?.(snap);
-    return snap;
-  }
-
-  clearAllSites(): PermissionsSnapshot {
-    this.store.clearAllSites();
-    const snap = this.snapshot();
-    this.hooks.onChanged?.(snap);
-    return snap;
-  }
-
-  clearActivity(): PermissionsSnapshot {
-    this.store.clearActivity();
-    const snap = this.snapshot();
-    this.hooks.onChanged?.(snap);
-    return snap;
-  }
-
-  /* --------------------------- session wiring ----------------------------- */
-
-  attachToSession(ses: Session): void {
-    ses.setPermissionCheckHandler((contents, permission, requestingOrigin, details) => {
-      return this.handlePermissionCheck(contents, permission, requestingOrigin, details);
-    });
-
-    ses.setPermissionRequestHandler((contents, permission, callback, details) => {
-      void this.handlePermissionRequest(contents, permission, details)
-        .then((allowed) => callback(allowed))
-        .catch(() => callback(false));
-    });
-
-    ses.setDisplayMediaRequestHandler((request, callback) => {
-      void this.handleDisplayMediaRequest(request, callback);
-    });
-  }
-
-  /**
-   * Synchronous `setPermissionCheckHandler` answer (drives `navigator.permissions.query`,
-   * `enumerateDevices` labels, and Chromium's pre-flight status checks).
-   *
-   * Electron's check handler is boolean-only — there is no "prompt" state — so `false` surfaces to the
-   * page as `"denied"`. Apps like Slack Huddles / Google Meet read that and bail out with "enable your
-   * microphone in the address bar" WITHOUT ever calling `getUserMedia()`, so Helm's Allow/Block prompt
-   * and OS-blocked banner never got a chance to run.
-   *
-   * Request-gated capabilities (mic, camera, screen, location) therefore report `true` unless the site is
-   * explicitly blocked: the real grant still always goes through `handlePermissionRequest` /
-   * `handleDisplayMediaRequest`, which enforce the OS gate (`ensureOsAccess`), the saved rule, and the
-   * interactive prompt before any stream is handed out. OS denial is deliberately NOT short-circuited here
-   * so the request path can record `blocked_by_os` and show the "open System Settings" banner.
-   *
-   * Notifications and clipboard are answered strictly (`allow` only): parts of their Chromium paths
-   * consult this check handler alone, with no request-handler round-trip.
-   */
-  handlePermissionCheck(
-    contents: WebContents | null,
-    permission: string,
-    requestingOrigin: string,
-    details?: { mediaType?: string },
-  ): boolean {
-    const mapped = mapElectronPermission(
-      permission,
-      details?.mediaType ? { mediaTypes: [details.mediaType] } : undefined,
-    );
-    if (mapped === "auto-allow") return true;
-    if (mapped === "deny") return false;
-
-    const origin = normalizePermissionOrigin(requestingOrigin || contents?.getURL() || "");
-    if (!origin) return false;
-
-    for (const cap of mapped) {
-      const rule = this.store.getRule(origin, cap);
-      if (rule === "block") return false;
-      if (rule !== "allow" && !REQUEST_GATED_CAPABILITIES.has(cap)) return false;
-    }
-    return true;
-  }
-
-  async handlePermissionRequest(
-    contents: WebContents,
-    permission: string,
-    details?: { requestingUrl?: string; mediaTypes?: string[] },
-  ): Promise<boolean> {
-    const mapped = mapElectronPermission(permission, details);
-    if (mapped === "auto-allow") return true;
-    if (mapped === "deny") return false;
-
-    const rawUrl = details?.requestingUrl || contents.getURL();
-    const origin = normalizePermissionOrigin(rawUrl);
-    if (!origin) return false;
-
-    // 1. Verify OS-level permission FIRST so macOS denials never trigger a looping in-app prompt.
-    for (const cap of mapped) {
-      const osCheck = await this.ensureOsAccess(cap);
-      if (!osCheck.ok) {
-        const label = CAPABILITY_LABELS[cap];
-        const entry = this.record(
-          origin,
-          cap,
-          permission,
-          osCheck.status,
-          this.store.getRule(origin, cap),
-          "blocked_by_os",
-          `${process.platform === "darwin" ? "macOS" : "OS"} ${osCheck.status} ${label} access — enable Helm in Settings → Permissions`,
-        );
-        this.notifyOsBlocked(entry);
-        return false;
-      }
-    }
-
-    // 2. Check persisted per-origin site rules.
-    const rules = mapped.map((cap) => ({ cap, rule: this.store.getRule(origin, cap) }));
-    const blocked = rules.find((item) => item.rule === "block");
-    if (blocked) {
-      this.record(origin, blocked.cap, permission, "granted", "block", "blocked_by_site", `Blocked by site rule for ${urlHost(origin)}`);
-      return false;
-    }
-
-    const needsAsk = rules.filter((item) => item.rule === "ask");
-    if (needsAsk.length === 0) {
-      for (const { cap } of rules) {
-        this.record(origin, cap, permission, "granted", "allow", "allowed", `Allowed by saved rule for ${urlHost(origin)}`);
-      }
-      return true;
-    }
-
-    // 3. Coalesce concurrent prompts for the same (origin, capabilities) and honor short cooldown after "Not now".
-    const promptKey = `${origin}|${needsAsk.map((i) => i.cap).sort().join(",")}`;
-    const cooldownUntil = this.dismissCooldown.get(promptKey);
-    if (cooldownUntil && Date.now() < cooldownUntil) {
-      return false;
-    }
-    const inflight = this.inflightPrompts.get(promptKey);
-    if (inflight) return inflight;
-
-    const promptPromise = this.promptUserForSite(contents, origin, needsAsk.map((i) => i.cap), permission)
-      .finally(() => {
-        this.inflightPrompts.delete(promptKey);
-      });
-    this.inflightPrompts.set(promptKey, promptPromise);
-    return promptPromise;
-  }
-
-  private async promptUserForSite(
-    contents: WebContents | undefined,
-    origin: string,
-    capabilities: SiteCapability[],
-    rawPermission: string,
-  ): Promise<boolean> {
-    let owner: BrowserWindow | null | undefined;
-    try {
-      // `WebContentsView` contents (Web App tabs) may not resolve via `fromWebContents` — ask the browser manager first.
-      owner = contents && !contents.isDestroyed()
-        ? (this.hooks.resolveWindowForContents?.(contents) ?? BrowserWindow.fromWebContents(contents))
-        : null;
-    } catch {
-      owner = null;
-    }
-    owner ??= this.getMainWindow();
-    if (owner && !owner.isDestroyed()) {
-      // A sheet attached to a hidden/minimized window would be invisible and hang the request forever.
-      try {
-        if (owner.isMinimized()) owner.restore();
-        if (!owner.isVisible()) owner.show();
-      } catch {
-        /* ignore */
-      }
-    }
-    const host = urlHost(origin);
-    const labelList = capabilities.map((c) => CAPABILITY_LABELS[c]).join(" & ");
-
-    const opts: Electron.MessageBoxOptions = {
-      type: "question",
-      buttons: [`Allow for ${host}`, "Block", "Not now"],
-      defaultId: 0,
-      cancelId: 2,
-      title: "Site Permission",
-      message: `${host} wants to use your ${labelList}`,
-      detail: "Your choice is saved for this site and can be changed anytime in Settings → Permissions.",
-    };
-
-    let response = 2;
-    try {
-      const result = owner && !owner.isDestroyed()
-        ? await dialog.showMessageBox(owner, opts)
-        : await dialog.showMessageBox(opts);
-      response = result.response;
-    } catch {
-      response = 2;
-    }
-
-    const promptKey = `${origin}|${[...capabilities].sort().join(",")}`;
-    if (response === 0) {
-      for (const cap of capabilities) {
-        this.store.setRule(origin, cap, "allow");
-        this.record(origin, cap, rawPermission, "granted", "allow", "prompted_allow", `Allowed and saved for ${host}`);
-      }
-      return true;
-    }
-    if (response === 1) {
-      for (const cap of capabilities) {
-        this.store.setRule(origin, cap, "block");
-        this.record(origin, cap, rawPermission, "granted", "block", "prompted_block", `Blocked and saved for ${host}`);
-      }
-      return false;
-    }
-
-    // "Not now" — deny without saving; a brief cooldown swallows automatic retry bursts so dialogs never stack.
-    this.dismissCooldown.set(promptKey, Date.now() + DISMISS_COOLDOWN_MS);
-    for (const cap of capabilities) {
-      this.record(origin, cap, rawPermission, "granted", "ask", "prompted_dismiss", `Dismissed for ${host} (not saved)`);
-    }
-    return false;
-  }
-
-  private async handleDisplayMediaRequest(
-    request: DisplayMediaRequestHandlerHandlerRequest,
-    callback: (streams: Streams) => void,
-  ): Promise<void> {
-    const origin = normalizePermissionOrigin(request.securityOrigin || request.frame?.url || "");
-    if (!origin) {
-      callback({});
-      return;
-    }
-    const osCheck = await this.ensureOsAccess("screen");
-    if (!osCheck.ok) {
-      const entry = this.record(
-        origin,
-        "screen",
-        "display-capture",
-        osCheck.status,
-        this.store.getRule(origin, "screen"),
-        "blocked_by_os",
-        `${process.platform === "darwin" ? "macOS" : "OS"} ${osCheck.status} Screen Recording — enable Helm in Settings → Permissions`,
-      );
-      this.notifyOsBlocked(entry);
-      callback({});
-      return;
-    }
-
-    const rule = this.store.getRule(origin, "screen");
-    if (rule === "block") {
-      this.record(origin, "screen", "display-capture", "granted", "block", "blocked_by_site", `Screen Share blocked for ${urlHost(origin)}`);
-      callback({});
-      return;
-    }
-    if (rule === "ask") {
-      const allowed = await this.promptUserForSite(this.getMainWindow()?.webContents, origin, ["screen"], "display-capture");
-      if (!allowed) {
-        callback({});
-        return;
-      }
-    } else {
-      this.record(origin, "screen", "display-capture", "granted", "allow", "allowed", `Screen Share allowed for ${urlHost(origin)}`);
-    }
-
-    try {
-      const sources = await desktopCapturer.getSources({ types: ["screen", "window"], thumbnailSize: { width: 1, height: 1 } });
-      const chosen = sources.find((s) => s.id.startsWith("screen:")) ?? sources[0];
-      if (!chosen) {
-        callback({});
-        return;
-      }
-      callback({
-        video: chosen,
-        ...(request.audioRequested && process.platform === "win32" ? { audio: "loopback" } : {}),
-      });
-    } catch {
-      callback({});
-    }
-  }
-
-  private record(
-    origin: string,
-    capability: SiteCapability,
-    rawPermission: string,
-    osStatus: OsPermissionStatus,
-    siteRule: SitePermissionDecision,
-    outcome: PermissionOutcome,
-    reason: string,
-  ): PermissionActivityEntry {
-    const entry = this.store.recordActivity({ origin, capability, rawPermission, osStatus, siteRule, outcome, reason });
-    diag[outcome === "allowed" || outcome === "prompted_allow" ? "info" : "warn"]("permissions", "web permission decision", {
-      host: hostSummary(origin), capability, permission: rawPermission, osStatus, siteRule, outcome,
-    });
-    this.hooks.onChanged?.(this.snapshot());
-    return entry;
-  }
-
-  private notifyOsBlocked(entry: PermissionActivityEntry): void {
-    const key = `${entry.origin}|${entry.capability}`;
-    const last = this.lastOsToast.get(key) ?? 0;
-    if (Date.now() - last < 8_000) return;
-    this.lastOsToast.set(key, Date.now());
-    this.hooks.onOsBlocked?.(entry);
   }
 }

@@ -4,18 +4,18 @@
  * - Crash-safe incremental audio spooling to `~/.helm/dictation/recordings/` (2s chunks appended directly to disk so 10m+ recordings are never lost)
  * - Non-focus-stealing draggable floating HUD (Dictation Pill) that remembers its last position, with an
  *   in-pill microphone switcher (temporary override, switchable mid-recording)
- * - System-wide auto-paste into ANY OS app (with clipboard restore) + direct paste into Helm & embedded Web Apps
+ * - System-wide auto-paste into ANY OS app (with clipboard restore) + direct paste into Helm's own window
  */
 import { execFile } from "node:child_process";
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import {
-  app, BrowserWindow, clipboard, globalShortcut, powerSaveBlocker, screen, shell, systemPreferences, type WebContents,
+  app, BrowserWindow, clipboard, globalShortcut, powerSaveBlocker, screen, systemPreferences, type WebContents,
 } from "electron";
 import type { DictationHotkey } from "@helm/protocol";
 import type {
-  DesktopDictationHudState, DesktopDictationPermissions, DesktopDictationSpool,
+  DesktopDictationHudState, DesktopDictationSpool,
 } from "../src/lib/desktop-bridge";
 import { formatAcceleratorLabel, isSingleModifierShortcut } from "../src/lib/shortcut-recorder";
 import { EVENTS } from "./channels";
@@ -129,8 +129,6 @@ export async function detectFrontmostWindow(platform: NodeJS.Platform): Promise<
 export interface DictationManagerOptions {
   /** Directory for crash-safe local audio spools (defaults to `~/.helm/dictation/recordings`). */
   spoolDir?: string;
-  /** Returns the currently visible native browser tab webContents (if any), for direct paste inside Web Apps. */
-  activeBrowserContents?: () => WebContents | undefined;
   /** `app.getAppPath()`, used to find a dev-built `resources/bin/helm-modifier-key`. */
   appRoot?: string;
   /** Override for tests. */
@@ -967,7 +965,7 @@ export class DictationManager {
     }
   }
 
-  /* --------------------- OS-wide paste & permissions -------------------- */
+  /* ---------------------------- OS-wide paste --------------------------- */
 
   async insertText(input: { text: string; autoPaste: boolean; restoreClipboard: boolean }): Promise<{ mode: "pasted" | "copied"; needsAccessibility?: boolean }> {
     const text = input.text;
@@ -977,14 +975,12 @@ export class DictationManager {
 
     if (!input.autoPaste) return { mode: "copied" };
 
-    // Inside Helm (main shell, popped-out shell, OR embedded Web App / Browser tab): paste directly without needing OS Accessibility!
+    // Inside Helm's own window: paste directly, without needing OS Accessibility.
     const focusedHelm = this.focusedHelmWindow();
     if (focusedHelm) {
-      const browserWc = this.opts.activeBrowserContents?.();
-      const targetWc = browserWc && !browserWc.isDestroyed() && browserWc.isFocused() ? browserWc : focusedHelm.webContents;
       try {
-        targetWc.paste();
-        diag.info("dictation", "insert text", { mode: "pasted", target: targetWc === focusedHelm.webContents ? "shell" : "browser-tab", chars: text.length });
+        focusedHelm.webContents.paste();
+        diag.info("dictation", "insert text", { mode: "pasted", target: "shell", chars: text.length });
         if (input.restoreClipboard && previous !== undefined) {
           setTimeout(() => {
             void Promise.resolve(clipboard.readText()).then((cur) => { if (cur === text) clipboard.writeText(previous); }, () => {});
@@ -1027,28 +1023,6 @@ export class DictationManager {
       mode: pasted ? "pasted" : "copied", target: "os", platform: process.platform, chars: text.length, needsAccessibility,
     });
     return pasted ? { mode: "pasted" } : { mode: "copied", ...(needsAccessibility && { needsAccessibility: true }) };
-  }
-
-  getPermissions(): DesktopDictationPermissions {
-    if (process.platform === "darwin") {
-      const mic = systemPreferences.getMediaAccessStatus("microphone");
-      const accessibility = systemPreferences.isTrustedAccessibilityClient(false);
-      return { platform: process.platform, microphone: mic, accessibility };
-    }
-    return { platform: process.platform, microphone: "granted", accessibility: true };
-  }
-
-  async requestPermission(kind: "microphone" | "accessibility"): Promise<DesktopDictationPermissions> {
-    diag.info("dictation", "permission requested", { kind });
-    if (process.platform === "darwin") {
-      if (kind === "microphone") {
-        await systemPreferences.askForMediaAccess("microphone").catch(() => false);
-      } else {
-        systemPreferences.isTrustedAccessibilityClient(true);
-        void shell.openExternal("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility").catch(() => {});
-      }
-    }
-    return this.getPermissions();
   }
 
   dispose(): void {

@@ -5,7 +5,7 @@ import { createServer, type Server, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  Sidecar, inspectPortHolder, isHelmdCommand, logTail, openLog, parseLsof, parseNetstat, parseSs, parseTasklist, probeLocalHealth, probeLocalHealthState,
+  Sidecar, inspectPortHolder, isHelmdCommand, logTail, openLog, parseLsof, parseNetstat, parseSs, parseTasklist, probeLocalHealthState,
   type CommandRunner, type LocalHealthState, type PortHolder,
 } from "../../electron/sidecar";
 
@@ -60,7 +60,6 @@ describe("probeLocalHealthState", () => {
   test("ECONNREFUSED → stopped", async () => {
     const port = await freePort();
     expect(await probeLocalHealthState(port, 300)).toBe("stopped");
-    expect(await probeLocalHealth(port, 300)).toBe(false);
   });
 
   test("a TCP server that never answers → unresponsive", async () => {
@@ -69,7 +68,6 @@ describe("probeLocalHealthState", () => {
       const started = Date.now();
       expect(await probeLocalHealthState(hung.port, 250)).toBe("unresponsive");
       expect(Date.now() - started).toBeLessThan(2000);
-      expect(await probeLocalHealth(hung.port, 250)).toBe(false);
     } finally {
       await hung.close();
     }
@@ -95,7 +93,6 @@ describe("probeLocalHealthState", () => {
     const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => Response.json({ ok: true, service: "helmd", podId: "pod_1" }) });
     try {
       expect(await probeLocalHealthState(server.port!, 500)).toBe("healthy");
-      expect(await probeLocalHealth(server.port!, 500)).toBe(true);
     } finally {
       server.stop(true);
     }
@@ -173,7 +170,7 @@ describe("Sidecar: blocked port", () => {
     expect(status.error).toBe("An unresponsive helmd process (PID 1234) is holding port 4242.");
     await Bun.sleep(100);
     expect(existsSync(marker)).toBe(false);
-    expect(await sidecar.status()).toMatchObject({ unresponsive: true, blockingPid: 1234 });
+    expect(await sidecar.ensure()).toMatchObject({ unresponsive: true, blockingPid: 1234 });
   });
 
   test("ensure() next to another service reports the process and does not spawn", async () => {

@@ -7,9 +7,9 @@ import { APP_KEY_HEADER, type DesktopCall, type DictationHotkey, type Microphone
 import { create } from "zustand";
 import { isBrowserTab } from "./browser-tab-flag";
 import type {
-  DesktopDiagnosticsBundle, DesktopPermissionsApi, DesktopPointAskRegistration, DesktopShortcutRegistration, DesktopTelemetryStatus,
+  DesktopDiagnosticsBundle, DesktopPointAskRegistration, DesktopShortcutRegistration, DesktopTelemetryStatus,
 } from "./desktop-bridge";
-import type { OsPermissionsSnapshot } from "./permissions";
+import type { OsPermissionKey, OsPermissionsSnapshot } from "./permissions";
 import type { PointAskConfig } from "./point-context";
 
 export interface HelmAppStatus { version: string; platform: string }
@@ -68,12 +68,11 @@ export function useHelmAppLink(): void {
   }, []);
 }
 
-const os = async () => callApp<OsPermissionsSnapshot>("permissions.get");
-/** The app's macOS permissions. Per-site rules belonged to Helm's own browser; in Ardia, Ardia has them. */
-export const appPermissions: Pick<DesktopPermissionsApi, "getSnapshot" | "requestOs" | "openOsSettings"> = {
-  getSnapshot: async () => ({ os: await os(), sites: [], activity: [] }) as unknown as Awaited<ReturnType<DesktopPermissionsApi["getSnapshot"]>>,
-  requestOs: (kind) => callApp("permissions.request", { kind }),
-  openOsSettings: (kind) => callApp("permissions.openSettings", { kind }),
+/** The app's macOS permissions. Web pages ask Ardia for theirs. */
+export const appPermissions = {
+  get: () => callApp<OsPermissionsSnapshot>("permissions.get"),
+  request: (kind: OsPermissionKey) => callApp<OsPermissionsSnapshot>("permissions.request", { kind }),
+  openSettings: (kind: OsPermissionKey) => callApp<boolean>("permissions.openSettings", { kind }),
 };
 export const appDictationHotkey = () => callApp<DictationHotkey>("dictation.hotkey");
 export const appDictationSync = () => callApp<DesktopShortcutRegistration | null>("dictation.sync").then((value) => value ?? undefined);

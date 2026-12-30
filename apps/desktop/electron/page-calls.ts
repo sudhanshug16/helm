@@ -13,7 +13,7 @@ export interface PageCallDeps {
   /** Asks the hidden page, which answers in `src/lib/ardia-app.ts`. */
   askShell: (method: string, params: unknown) => Promise<unknown>;
   telemetry: Pick<TelemetryController, "status" | "setEnabled">;
-  /** The redacted bundle, as the `diagnosticsBundle` IPC builds it. */
+  /** The redacted bundle behind `diagnostics.get`. */
   diagnostics: () => DesktopDiagnosticsBundle;
   /** Where helmd keeps the synced folder: {@link helmdCloudFolder}. */
   cloudFolder: () => Promise<string>;

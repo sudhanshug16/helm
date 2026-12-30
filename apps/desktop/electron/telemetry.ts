@@ -10,7 +10,6 @@
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { DesktopTelemetryStatus as TelemetryStatus } from "../src/lib/desktop-bridge";
-import { IPC } from "./channels";
 
 export const TELEMETRY_FILE = "telemetry.json";
 
@@ -78,15 +77,4 @@ export class TelemetryController {
     const dsn = this.opts.sidecarDsn || this.opts.dsn;
     return this.active && dsn ? { HELM_SENTRY_DSN: dsn, HELM_TELEMETRY: "1" } : { HELM_TELEMETRY: "0" };
   }
-}
-
-type Handle = (channel: string, fn: (...args: unknown[]) => unknown) => void;
-
-/** `helm:telemetry:get` / `helm:telemetry:set` (shell-only; `handle` enforces the sender). */
-export function registerTelemetryIpc(handle: Handle, controller: TelemetryController): void {
-  handle(IPC.telemetryGet, () => controller.status());
-  handle(IPC.telemetrySet, (enabled: unknown) => {
-    if (typeof enabled !== "boolean") throw new Error("Invalid telemetry preference.");
-    return controller.setEnabled(enabled);
-  });
 }

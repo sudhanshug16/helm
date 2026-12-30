@@ -55,11 +55,6 @@ export function urlSummary(raw: unknown): string {
   }
 }
 
-/** Host of an origin / URL for diagnostics (`"(invalid url)"` when unparsable). */
-export function hostSummary(raw: unknown): string {
-  try { return new URL(String(raw)).host || "(none)"; } catch { return "(invalid url)"; }
-}
-
 export interface DesktopDiagnosticsInput {
   appVersion: string;
   electronVersion: string;

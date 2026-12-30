@@ -4,8 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
 import { REDACTED, createEventRateLimiter } from "@helm/protocol";
-import { IPC } from "../../electron/channels";
-import { TELEMETRY_FILE, TelemetryController, readTelemetryPref, registerTelemetryIpc, writeTelemetryPref } from "../../electron/telemetry";
+import { TELEMETRY_FILE, TelemetryController, readTelemetryPref, writeTelemetryPref } from "../../electron/telemetry";
 import { ErrorBoundary, ErrorRecoveryScreen, errorSummary } from "../components/ErrorBoundary";
 import type { DesktopTelemetryStatus } from "../lib/desktop-bridge";
 import { rendererSentryOptions } from "../lib/sentry";
@@ -64,16 +63,6 @@ describe("telemetry preference (userData/telemetry.json)", () => {
     ctrl.setEnabled(false);
     expect(ctrl.sidecarEnv()).toEqual({ HELM_TELEMETRY: "0" });
     expect(controller(tempDir(), "").sidecarEnv()).toEqual({ HELM_TELEMETRY: "0" });
-  });
-
-  test("IPC: helm:telemetry:get / helm:telemetry:set (boolean only)", async () => {
-    const handlers = new Map<string, (...args: unknown[]) => unknown>();
-    const dir = tempDir();
-    registerTelemetryIpc((channel, fn) => { handlers.set(channel, fn); }, controller(dir));
-    expect(await handlers.get(IPC.telemetryGet)!()).toMatchObject({ enabled: true, active: true });
-    expect(await handlers.get(IPC.telemetrySet)!(false)).toMatchObject({ enabled: false, active: false });
-    expect(() => handlers.get(IPC.telemetrySet)!("no")).toThrow("Invalid telemetry preference.");
-    expect(readTelemetryPref(dir)).toBe(false);
   });
 
   test("main starts Sentry before the app is ready", () => {

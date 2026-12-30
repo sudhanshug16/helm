@@ -40,6 +40,15 @@ test("without a key of its own the app refuses every call", async () => {
   expect(sameKey("abc", "abcd")).toBe(false);
 });
 
+test("crash reporting is switched only by a plain yes or no", async () => {
+  const app = link();
+  await wait(() => app.got.length);
+  for (const [id, params] of [["1", { enabled: "no" }], ["2", {}], ["3", { enabled: false }]] as const) app.send({ type: "call", id, method: "telemetry.set", params, key: "right" });
+  await wait(() => app.results().length === 3);
+  expect(app.results().map((frame) => [frame.id, frame.ok]).sort()).toEqual([["1", false], ["2", false], ["3", true]]);
+  expect(app.ran).toEqual(["telemetry.set"]);
+});
+
 test("a flood of calls is cut off", async () => {
   const app = link();
   await wait(() => app.got.length);

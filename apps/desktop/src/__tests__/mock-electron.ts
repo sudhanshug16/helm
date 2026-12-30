@@ -2,13 +2,9 @@ import { mock } from "bun:test";
 
 export const mockGlobalShortcuts = new Map<string, () => void>();
 
-/** Mutable stand-ins so tests can script dialog answers and macOS TCC status. */
-export const mockDialog: {
-  showMessageBox: (...args: unknown[]) => Promise<{ response: number; checkboxChecked?: boolean }>;
-} = {
-  showMessageBox: async () => ({ response: 2 }),
-};
+/** A mutable stand-in so tests can script macOS TCC status. */
 export const mockSystemPreferences: Record<string, unknown> = {};
+export const mockShell: { openExternal?: (url: string) => Promise<void> } = {};
 
 let installed = false;
 
@@ -27,9 +23,7 @@ export function installMockElectron(): void {
       static isSupported() { return false; }
     },
     desktopCapturer: { getSources: async () => [] },
-    dialog: {
-      showMessageBox: (...args: unknown[]) => mockDialog.showMessageBox(...args),
-    },
+    dialog: {},
     clipboard: { readText: () => "", writeText: () => {} },
     globalShortcut: {
       register: (accel: string, cb: () => void) => {
@@ -48,7 +42,7 @@ export function installMockElectron(): void {
     session: { fromPartition: () => ({}) },
     ipcMain: { handle: () => {}, on: () => {} },
     webContents: { fromId: () => undefined },
-    shell: {},
+    shell: mockShell,
     systemPreferences: mockSystemPreferences,
     nativeImage: {},
   }));

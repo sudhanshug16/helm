@@ -1,299 +1,109 @@
-import { afterEach, beforeEach, describe, expect, setSystemTime, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { act } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import { PermissionsStore } from "../../electron/permissions-store";
-import {
-  defaultSiteDecision,
-  mapElectronPermission,
-  normalizePermissionOrigin,
-} from "../lib/permissions";
-import { useHelmStore } from "../store/useHelmStore";
+import { useHelmApp } from "../lib/helm-app";
+import type { OsPermissionStatus } from "../lib/permissions";
 import { ClipsView } from "../views/ClipsView";
 import { PermissionsSettings } from "../views/PermissionsSettings";
-import { SettingsLayout } from "../views/SettingsView";
-import { installMockElectron, mockDialog, mockSystemPreferences } from "./mock-electron";
-import { restoreServerState } from "./helpers/store";
+import { installDom, type TestDom } from "./helpers/dom";
+import { storeHarness } from "./helpers/store";
+import { installMockElectron, mockShell, mockSystemPreferences } from "./mock-electron";
 
 installMockElectron();
+const { renderState } = storeHarness();
 
-const initialSnapshot = { ...useHelmStore.getInitialState() };
-function renderState(patch: Partial<ReturnType<typeof useHelmStore.getState>>) {
-  useHelmStore.setState(patch);
-  Object.assign(useHelmStore.getInitialState(), patch);
-}
-
-afterEach(() => {
-  useHelmStore.setState(initialSnapshot, true);
-  restoreServerState(useHelmStore.getInitialState(), initialSnapshot);
-  delete (globalThis as { window?: unknown }).window;
+test("ClipsView renders local-first Loom workspace cleanly", () => {
+  renderState({ mode: "live", section: "clips" });
+  const html = renderToStaticMarkup(<ClipsView />);
+  expect(html).toContain("data-clips-view");
+  expect(html).toContain("data-record-clip");
+  // Recording is the app's own panel: nothing here chooses or starts one.
+  expect(html).not.toMatch(/Start Recording|data-clip-studio/);
+  expect(html).toContain("Clips");
 });
 
-describe("Permissions Manager & Settings → Permissions", () => {
-  test("mapElectronPermission distinguishes mic vs camera vs screen share and normalizes origins", () => {
-    expect(mapElectronPermission("media", { mediaTypes: ["audio"] })).toEqual(["microphone"]);
-    expect(mapElectronPermission("media", { mediaTypes: ["video"] })).toEqual(["camera"]);
-    expect(mapElectronPermission("media", { mediaTypes: ["audio", "video"] })).toEqual(["microphone", "camera"]);
-    expect(mapElectronPermission("audioCapture")).toEqual(["microphone"]);
-    expect(mapElectronPermission("videoCapture")).toEqual(["camera"]);
-    expect(mapElectronPermission("display-capture")).toEqual(["screen"]);
-    expect(mapElectronPermission("notifications")).toEqual(["notifications"]);
-    expect(mapElectronPermission("fullscreen")).toBe("auto-allow");
-    expect(mapElectronPermission("unknown-thing")).toBe("deny");
+describe("Settings → Permissions", () => {
+  let dom: TestDom, asked: [string, unknown][];
+  const realFetch = globalThis.fetch;
+  beforeAll(async () => {
+    dom = await installDom();
+    window.addEventListener("message", (event) => { if (event.data === "helm-app-key?") window.dispatchEvent(new (window as any).MessageEvent("message", { data: { helmAppKey: "k" }, origin: window.location.origin, source: window })); });
+  });
+  afterEach(async () => { await dom.cleanup(); useHelmApp.setState({ state: "checking", status: undefined }); });
+  afterAll(async () => { globalThis.fetch = realFetch; await dom.restore(); });
+  const os = (microphone: OsPermissionStatus) =>
+    ({ platform: "darwin", microphone, camera: "denied", screen: "granted", accessibility: false, notifications: "granted", checkedAt: "2026-12-30T10:00:00.000Z" });
 
-    expect(normalizePermissionOrigin("https://app.slack.com/client/T123/C456")).toBe("https://app.slack.com");
-    expect(normalizePermissionOrigin("meet.google.com")).toBe("https://meet.google.com");
-    expect(normalizePermissionOrigin("javascript:alert(1)")).toBeUndefined();
-
-    expect(defaultSiteDecision("notifications")).toBe("allow");
-    expect(defaultSiteDecision("microphone")).toBe("ask");
+  test("shows what macOS lets the app use, and asks through the app", async () => {
+    asked = [];
+    globalThis.fetch = (async (_url: string, init: { body: string }) => {
+      const { method, params } = JSON.parse(init.body);
+      asked.push([method, params]);
+      return Response.json({ result: method === "permissions.openSettings" ? true : os(method === "permissions.request" ? "granted" : "not-determined") });
+    }) as never;
+    useHelmApp.setState({ state: "ready", status: { version: "1", platform: "darwin" } });
+    const { container } = await dom.mount(<PermissionsSettings />);
+    const settle = () => act(async () => { await Bun.sleep(30); });
+    await settle();
+    const row = (key: string) => container.querySelector(`[data-os-permission="${key}"]`)!;
+    const press = async (key: string, text: string) => { [...row(key).querySelectorAll("button")].find((node) => node.textContent?.includes(text))!.click(); await settle(); };
+    expect(container.querySelectorAll("[data-os-permission]")).toHaveLength(5);
+    expect(row("microphone").textContent).toContain("Not asked yet");
+    expect(row("camera").textContent).toContain("Denied by OS");
+    expect(row("screen").textContent).toContain("Granted");
+    expect(container.textContent).not.toMatch(/Site|Web App|Slack/);
+    await press("microphone", "Request access");
+    expect(row("microphone").textContent).toContain("Granted");
+    await press("camera", "Open Settings");
+    expect(asked).toEqual([["permissions.get", {}], ["permissions.request", { kind: "microphone" }], ["permissions.openSettings", { kind: "camera" }]]);
   });
 
-  test("PermissionsSettings renders OS layer, Web App / Site rules, and OS-vs-Site activity log", () => {
-    (globalThis as unknown as { window: unknown }).window = {
-      helmDesktop: {
-        platform: "darwin",
-        permissions: {},
-      },
-    };
-
-    renderState({
-      mode: "live",
-      webApps: [{ id: "app_slack", name: "Slack", url: "https://app.slack.com/client/T1", order: 0, createdAt: "2026-12-10T18:00:00Z" }],
-    });
-
-    const html = renderToStaticMarkup(<PermissionsSettings />);
-    expect(html).toContain("System / OS Permissions");
-    expect(html).toContain("Site &amp; Web App Permissions");
-    expect(html).toContain("Slack (app.slack.com)");
-    expect(html).toContain("Recent Permission Activity");
-    expect(html).toContain("Microphone");
-    expect(html).toContain("Screen Recording");
-
-    const layoutHtml = renderToStaticMarkup(<SettingsLayout tab="permissions" onSelect={() => {}} />);
-    expect(layoutHtml).toContain("Permissions");
-    expect(layoutHtml).toContain("System / OS Permissions");
-  });
-
-  test("ClipsView renders local-first Loom workspace cleanly", () => {
-    renderState({ mode: "live", section: "clips" });
-    const html = renderToStaticMarkup(<ClipsView />);
-    expect(html).toContain("data-clips-view");
-    expect(html).toContain("data-record-clip");
-    // Recording is the app's own panel: nothing here chooses or starts one.
-    expect(html).not.toMatch(/Start Recording|data-clip-studio/);
-    expect(html).toContain("Clips");
-  });
-
-  test("PermissionsStore persists per-origin rules across restarts and logs OS-vs-Site activity", () => {
-    const dir = mkdtempSync(join(tmpdir(), "helm-perms-store-"));
-    try {
-      const store1 = new PermissionsStore(dir);
-      expect(store1.getRule("https://app.slack.com/client/T1", "microphone")).toBe("ask");
-      store1.setRule("https://app.slack.com/client/T1", "microphone", "allow");
-      store1.setRule("https://app.slack.com", "camera", "block");
-      store1.recordActivity({
-        origin: "https://app.slack.com",
-        capability: "microphone",
-        rawPermission: "media",
-        osStatus: "denied",
-        siteRule: "allow",
-        outcome: "blocked_by_os",
-        reason: "macOS denied Microphone access",
-      });
-      expect(store1.listActivity()).toHaveLength(1);
-
-      const store2 = new PermissionsStore(dir);
-      expect(store2.getRule("https://app.slack.com", "microphone")).toBe("allow");
-      expect(store2.getRule("https://app.slack.com", "camera")).toBe("block");
-      expect(store2.resetSite("https://app.slack.com")).toEqual([]);
-      expect(store2.getRule("https://app.slack.com", "microphone")).toBe("ask");
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
+  test("without the app it says so", async () => {
+    const { container } = await dom.mount(<PermissionsSettings />);
+    expect(container.textContent).toContain("Helm app not connected");
   });
 });
 
-/* ------------------------------------------------------------------------ */
-/* Check vs Request handlers (Slack Huddle "Permission denied" regression)   */
-/* ------------------------------------------------------------------------ */
-
-const SLACK = "https://app.slack.com";
-const slackContents = { getURL: () => `${SLACK}/client/T1/C2`, isDestroyed: () => false } as never;
-const realPlatform = Object.getOwnPropertyDescriptor(process, "platform")!;
-
-function setPlatform(platform: NodeJS.Platform) {
-  Object.defineProperty(process, "platform", { ...realPlatform, value: platform });
-}
-
-describe("PermissionsManager check/request handlers", () => {
-  let dir: string;
-  let dialogCalls: Array<{ message?: string; buttons?: string[] }>;
-  let osBlocked: Array<{ capability: string; outcome: string }>;
-
-  async function makeManager() {
+describe("PermissionsManager on macOS", () => {
+  const realPlatform = Object.getOwnPropertyDescriptor(process, "platform")!;
+  let opened: string[], status: string, tests: number;
+  const make = async () => {
     const { PermissionsManager } = await import("../../electron/permissions-manager");
-    return new PermissionsManager(dir, () => undefined, {
-      onOsBlocked: (entry) => osBlocked.push({ capability: entry.capability, outcome: entry.outcome }),
-    });
-  }
-
-  function answerDialog(...responses: number[]) {
-    mockDialog.showMessageBox = async (...args: unknown[]) => {
-      const opts = (args.length > 1 ? args[1] : args[0]) as { message?: string; buttons?: string[] };
-      dialogCalls.push(opts);
-      return { response: responses.length > 1 ? responses.shift()! : responses[0] ?? 2 };
-    };
-  }
-
+    return new PermissionsManager({ onSendTestNotification: () => { tests++; } });
+  };
   beforeEach(() => {
-    dir = mkdtempSync(join(tmpdir(), "helm-perms-mgr-"));
-    dialogCalls = [];
-    osBlocked = [];
-    answerDialog(2);
-    for (const key of Object.keys(mockSystemPreferences)) delete mockSystemPreferences[key];
+    opened = []; status = "not-determined"; tests = 0;
+    Object.defineProperty(process, "platform", { ...realPlatform, value: "darwin" });
+    mockSystemPreferences.getMediaAccessStatus = () => status;
+    mockSystemPreferences.isTrustedAccessibilityClient = () => false;
+    mockShell.openExternal = async (url) => { opened.push(url); };
   });
-
   afterEach(() => {
     Object.defineProperty(process, "platform", realPlatform);
-    setSystemTime();
-    rmSync(dir, { recursive: true, force: true });
+    for (const key of Object.keys(mockSystemPreferences)) delete mockSystemPreferences[key];
+    delete mockShell.openExternal;
   });
 
-  test("check handler reports mic / camera / screen / location as available while the site rule is \"ask\"", async () => {
-    const pm = await makeManager();
-    // Electron's check handler is boolean-only: `false` reads as "denied" in navigator.permissions.query,
-    // so Slack Huddles / Meet never called getUserMedia() and Helm's prompt never appeared.
-    expect(pm.store.getRule(SLACK, "microphone")).toBe("ask");
-    expect(pm.handlePermissionCheck(slackContents, "media", SLACK, { mediaType: "audio" })).toBe(true);
-    expect(pm.handlePermissionCheck(slackContents, "media", SLACK, { mediaType: "video" })).toBe(true);
-    expect(pm.handlePermissionCheck(slackContents, "media", SLACK)).toBe(true);
-    expect(pm.handlePermissionCheck(slackContents, "display-capture", SLACK)).toBe(true);
-    expect(pm.handlePermissionCheck(slackContents, "geolocation", SLACK)).toBe(true);
-    // Falls back to the tab URL when Chromium omits requestingOrigin.
-    expect(pm.handlePermissionCheck(slackContents, "media", "", { mediaType: "audio" })).toBe(true);
+  test("macOS is asked once for the microphone, and a refusal is passed on", async () => {
+    let asks = 0;
+    mockSystemPreferences.askForMediaAccess = async () => { asks++; await Bun.sleep(5); status = "denied"; return false; };
+    const manager = await make();
+    const [a, b] = await Promise.all([manager.requestOsPermission("microphone"), manager.requestOsPermission("microphone")]);
+    expect([a.microphone, b.microphone]).toEqual(["denied", "denied"]);
+    expect(asks).toBe(1);
+    expect(opened).toEqual([]);
   });
 
-  test("check handler returns false only when the site is explicitly blocked", async () => {
-    const pm = await makeManager();
-    pm.setSiteRule(SLACK, "microphone", "block");
-    pm.setSiteRule(SLACK, "screen", "block");
-    expect(pm.handlePermissionCheck(slackContents, "media", SLACK, { mediaType: "audio" })).toBe(false);
-    expect(pm.handlePermissionCheck(slackContents, "media", SLACK)).toBe(false); // mic + camera pair, mic blocked
-    expect(pm.handlePermissionCheck(slackContents, "display-capture", SLACK)).toBe(false);
-    expect(pm.handlePermissionCheck(slackContents, "media", SLACK, { mediaType: "video" })).toBe(true);
-    pm.setSiteRule(SLACK, "camera", "allow");
-    expect(pm.handlePermissionCheck(slackContents, "media", SLACK, { mediaType: "video" })).toBe(true);
-    expect(pm.handlePermissionCheck(slackContents, "unknown-thing", SLACK)).toBe(false);
-    expect(pm.handlePermissionCheck(slackContents, "media", "javascript:alert(1)", { mediaType: "audio" })).toBe(false);
+  test("macOS asks only once ever: after a refusal its settings open instead", async () => {
+    status = "denied";
+    mockSystemPreferences.askForMediaAccess = async () => { throw new Error("must not ask"); };
+    expect((await (await make()).requestOsPermission("camera")).camera).toBe("denied");
+    expect(opened).toEqual(["x-apple.systempreferences:com.apple.preference.security?Privacy_Camera"]);
   });
 
-  test("check handler stays strict for notifications & clipboard (paths without a request round-trip)", async () => {
-    const pm = await makeManager();
-    // Defaults are "allow" for both.
-    expect(pm.handlePermissionCheck(slackContents, "notifications", SLACK)).toBe(true);
-    expect(pm.handlePermissionCheck(slackContents, "clipboard-read", SLACK)).toBe(true);
-    pm.setSiteRule(SLACK, "notifications", "ask");
-    pm.setSiteRule(SLACK, "clipboard", "ask");
-    expect(pm.handlePermissionCheck(slackContents, "notifications", SLACK)).toBe(false);
-    expect(pm.handlePermissionCheck(slackContents, "clipboard-read", SLACK)).toBe(false);
-    expect(pm.handlePermissionCheck(slackContents, "clipboard-sanitized-write", SLACK)).toBe(false);
-  });
-
-  test("check handler defers macOS OS denial to the request path (so the System Settings banner can fire)", async () => {
-    setPlatform("darwin");
-    mockSystemPreferences.getMediaAccessStatus = () => "denied";
-    const pm = await makeManager();
-    pm.setSiteRule(SLACK, "microphone", "allow");
-    expect(pm.handlePermissionCheck(slackContents, "media", SLACK, { mediaType: "audio" })).toBe(true);
-  });
-
-  test("request on \"ask\" shows a host-labelled Allow/Block/Not now prompt and persists Allow", async () => {
-    const pm = await makeManager();
-    answerDialog(0);
-    const allowed = await pm.handlePermissionRequest(slackContents, "media", { requestingUrl: `${SLACK}/huddle`, mediaTypes: ["audio"] });
-    expect(allowed).toBe(true);
-    expect(dialogCalls).toHaveLength(1);
-    expect(dialogCalls[0]!.buttons).toEqual(["Allow for app.slack.com", "Block", "Not now"]);
-    expect(dialogCalls[0]!.message).toContain("app.slack.com wants to use your Microphone");
-    expect(pm.store.getRule(SLACK, "microphone")).toBe("allow");
-
-    // Saved Allow → no second prompt.
-    expect(await pm.handlePermissionRequest(slackContents, "media", { mediaTypes: ["audio"] })).toBe(true);
-    expect(dialogCalls).toHaveLength(1);
-    expect(pm.store.listActivity().map((a) => a.outcome)).toEqual(expect.arrayContaining(["prompted_allow", "allowed"]));
-  });
-
-  test("request on \"ask\" persists Block and never grants afterwards, without re-prompting", async () => {
-    const pm = await makeManager();
-    answerDialog(1);
-    expect(await pm.handlePermissionRequest(slackContents, "media", { mediaTypes: ["audio", "video"] })).toBe(false);
-    expect(pm.store.getRule(SLACK, "microphone")).toBe("block");
-    expect(pm.store.getRule(SLACK, "camera")).toBe("block");
-    expect(dialogCalls[0]!.message).toContain("Microphone & Camera");
-
-    answerDialog(0);
-    expect(await pm.handlePermissionRequest(slackContents, "media", { mediaTypes: ["audio"] })).toBe(false);
-    expect(dialogCalls).toHaveLength(1);
-    expect(pm.handlePermissionCheck(slackContents, "media", SLACK, { mediaType: "audio" })).toBe(false);
-  });
-
-  test("\"Not now\" denies without saving, coalesces concurrent asks, and re-prompts on a fresh click", async () => {
-    const pm = await makeManager();
-    setSystemTime(new Date("2026-12-11T10:00:00Z"));
-    answerDialog(2);
-    const [a, b] = await Promise.all([
-      pm.handlePermissionRequest(slackContents, "media", { mediaTypes: ["audio"] }),
-      pm.handlePermissionRequest(slackContents, "audioCapture"),
-    ]);
-    expect([a, b]).toEqual([false, false]);
-    expect(dialogCalls).toHaveLength(1);
-    expect(pm.store.getRule(SLACK, "microphone")).toBe("ask");
-
-    // Immediate automatic retry burst is swallowed…
-    expect(await pm.handlePermissionRequest(slackContents, "media", { mediaTypes: ["audio"] })).toBe(false);
-    expect(dialogCalls).toHaveLength(1);
-
-    // …but a deliberate click a few seconds later prompts again.
-    setSystemTime(new Date("2026-12-11T10:00:03Z"));
-    answerDialog(0);
-    expect(await pm.handlePermissionRequest(slackContents, "media", { mediaTypes: ["audio"] })).toBe(true);
-    expect(dialogCalls).toHaveLength(2);
-  });
-
-  test("request enforces macOS OS denial first: no prompt, no grant (even with a saved Allow), banner fires", async () => {
-    setPlatform("darwin");
-    mockSystemPreferences.getMediaAccessStatus = () => "denied";
-    const pm = await makeManager();
-    pm.setSiteRule(SLACK, "microphone", "allow");
-    answerDialog(0);
-    expect(await pm.handlePermissionRequest(slackContents, "media", { mediaTypes: ["audio"] })).toBe(false);
-    expect(dialogCalls).toHaveLength(0);
-    expect(osBlocked).toEqual([{ capability: "microphone", outcome: "blocked_by_os" }]);
-    expect(pm.store.listActivity()[0]?.outcome).toBe("blocked_by_os");
-  });
-
-  test("request asks macOS for media access when not-determined and denies cleanly if refused", async () => {
-    setPlatform("darwin");
-    let osAsks = 0;
-    mockSystemPreferences.getMediaAccessStatus = () => "not-determined";
-    mockSystemPreferences.askForMediaAccess = async () => {
-      osAsks += 1;
-      return false;
-    };
-    const pm = await makeManager();
-    answerDialog(0);
-    expect(await pm.handlePermissionRequest(slackContents, "media", { mediaTypes: ["audio"] })).toBe(false);
-    expect(osAsks).toBe(1);
-    expect(dialogCalls).toHaveLength(0);
-
-    mockSystemPreferences.askForMediaAccess = async () => {
-      osAsks += 1;
-      return true;
-    };
-    expect(await pm.handlePermissionRequest(slackContents, "media", { mediaTypes: ["audio"] })).toBe(true);
-    expect(osAsks).toBe(2);
-    expect(dialogCalls).toHaveLength(1);
+  test("notifications are tried with a real one", async () => {
+    await (await make()).requestOsPermission("notifications");
+    expect(tests).toBe(1);
+    expect(opened).toEqual([]);
   });
 });

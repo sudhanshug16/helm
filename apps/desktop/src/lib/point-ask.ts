@@ -64,14 +64,6 @@ export async function syncPointAsk(config: PointAskConfig = readPointAskConfig()
   return lastRegistration;
 }
 
-/** Settings: open the pointing overlay. */
-export async function startPointAsk(): Promise<void> {
-  const api = getDesktopBridge()?.pointAsk;
-  if (!api) throw new Error("Point & Ask needs Helm Desktop.");
-  const res = await api.start();
-  if (!res.ok) throw new Error(res.error ?? "Could not start Point & Ask.");
-}
-
 /* ------------------------------ live snapshot ----------------------------- */
 
 const ACTIVE_RUN = new Set(["queued", "running"]);
@@ -298,9 +290,6 @@ export function installPointAskBridge(): () => void {
   if (!api) return () => {};
   const offs = [
     api.onSubmit((payload) => { void submitPointAsk(payload); }),
-    api.onOpenThread(({ threadId }) => {
-      if (typeof threadId === "string" && threadId) useHelmStore.getState().openThread(threadId as ThreadId);
-    }),
     api.onDictate(({ sessionId }) => {
       void toggleDictation({
         appName: "Point & Ask",

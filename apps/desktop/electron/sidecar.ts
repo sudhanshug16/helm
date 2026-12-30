@@ -195,11 +195,6 @@ export function probeLocalHealthState(port = LOCAL_PORT, timeoutMs = 2000): Prom
   });
 }
 
-/** `GET /health` on loopback with tight timeouts: true only for a healthy helmd. */
-export async function probeLocalHealth(port = LOCAL_PORT, timeoutMs = 2000): Promise<boolean> {
-  return (await probeLocalHealthState(port, timeoutMs)) === "healthy";
-}
-
 /* ------------------------------------------------------------------------ */
 /* Port holder                                                              */
 /* ------------------------------------------------------------------------ */
@@ -486,15 +481,6 @@ export class Sidecar {
     };
   }
 
-  status(): Promise<LocalPodStatus> {
-    return this.serial(async () => {
-      this.reap();
-      const state = await this.probe(this.port);
-      if (state === "unresponsive" || state === "other_service") return this.blockedStatus(state);
-      return this.statusFor(state === "healthy");
-    });
-  }
-
   ensure(): Promise<LocalPodStatus> {
     return this.serial(() => this.ensureNow());
   }
@@ -546,22 +532,6 @@ export class Sidecar {
       }
       await sleep(POLL_INTERVAL_MS);
     }
-  }
-
-  /** Stop the helmd this app started; an external helmd is left alone. */
-  stop(): Promise<LocalPodStatus> {
-    return this.serial(async () => {
-      this.reap();
-      const managed = this.managed;
-      this.managed = undefined;
-      if (managed) {
-        diag.info("sidecar", "stopping helmd", { pid: managed.child.pid });
-        await terminate(managed, this.stopGraceMs);
-      }
-      const state = await this.probe(this.port);
-      if (state === "unresponsive" || state === "other_service") return this.blockedStatus(state);
-      return this.statusFor(state === "healthy");
-    });
   }
 
   /**

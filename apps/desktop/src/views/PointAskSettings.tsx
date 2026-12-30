@@ -3,11 +3,8 @@ import { Crosshair, MousePointerClick, ShieldCheck, SquareDashedMousePointer, X 
 import type { DictationConfig } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { Kbd, Panel, Toggle, useAction } from "../components/ui";
-import { isBrowserTab } from "../lib/browser-tab-flag";
 import { appPointAsk, useHelmApp } from "../lib/helm-app";
-import { getDesktopBridge } from "../lib/desktop-bridge";
-
-import { getLastPointAskRegistration, reservedHotkeys, startPointAsk, syncPointAsk } from "../lib/point-ask";
+import { reservedHotkeys } from "../lib/point-ask";
 import { subscribePointAskStorage, usePointAskPref, type PointAskConfig } from "../lib/point-context";
 import { formatAcceleratorLabel, shortcutsCollide } from "../lib/shortcut-recorder";
 import { useHelmStore } from "../store/useHelmStore";
@@ -21,36 +18,28 @@ const POINT_SHORTCUT_PRESETS = [
   { label: "⌘ / Ctrl + Shift + P", value: "CommandOrControl+Shift+P" },
 ] as const;
 
-/**
- * Device-local Ask shortcut. Dictate & Paste keeps its own shortcut.
- */
+/** The Helm app's Ask shortcut on this computer. Dictate & Paste keeps its own. */
 export function PointAskSettings({ dictation, isMac }: { dictation: DictationConfig; isMac: boolean }) {
   const { notify, openSettings } = useHelmStore(useShallow((s) => ({ notify: s.notify, openSettings: s.openSettings })));
 
   const action = useAction();
-  const desktop = getDesktopBridge()?.pointAsk;
-  const remote = isBrowserTab();
   const appReady = useHelmApp((state) => state.state === "ready");
   const { config, setConfig } = usePointAskPref(useShallow((s) => ({ config: s.config, setConfig: s.setConfig })));
-  const [notice, setNotice] = useState<string | undefined>(() => {
-    const last = getLastPointAskRegistration();
-    return last && !last.ok ? last.error : undefined;
-  });
+  const [notice, setNotice] = useState<string>();
   useEffect(() => subscribePointAskStorage(), []);
   // In Ardia the setting is the Helm app's, not this page's.
   useEffect(() => {
-    if (!remote || !appReady) return;
+    if (!appReady) return;
     void appPointAsk.get().then(({ config: current, registration }) => { setConfig(current); setNotice(registration && !registration.ok ? registration.error : undefined); }).catch(() => {});
-  }, [remote, appReady, setConfig]);
+  }, [appReady, setConfig]);
   const reserved = reservedHotkeys(dictation, isMac ? "darwin" : "other");
-
-
   const hotkeyLabel = config.enabled && config.shortcut ? formatAcceleratorLabel(config.shortcut, isMac) : undefined;
 
   const commit = async (patch: Partial<PointAskConfig>, toast?: string) => {
     const next = { ...config, ...patch };
     if (!next.agentRoleId) delete next.agentRoleId;
-    const reg = remote ? await appPointAsk.set(next).then((answer) => { setConfig(answer.config); return answer.registration ?? undefined; }) : (setConfig(next), await syncPointAsk(next));
+    const { config: saved, registration: reg } = await appPointAsk.set(next);
+    setConfig(saved);
     setNotice(reg && !reg.ok ? reg.error : undefined);
     if (toast && (!reg || reg.ok)) notify(toast);
   };
@@ -61,9 +50,9 @@ export function PointAskSettings({ dictation, isMac }: { dictation: DictationCon
       icon={Crosshair}
       actions={<>
         {hotkeyLabel && <span className="hidden sm:inline-flex" data-point-ask-hotkey-badge title="Ask Helm shortcut"><Kbd>{hotkeyLabel}</Kbd></span>}
-        {(desktop || (remote && appReady)) && (
+        {appReady && (
           <button type="button" className="btn btn-sm" data-point-ask-try
-            onClick={() => void action.run(async () => { if (remote) await appPointAsk.start(); else await startPointAsk(); })}>
+            onClick={() => void action.run(appPointAsk.start)}>
             <Crosshair size={12} /> Try it
           </button>
         )}
@@ -80,7 +69,7 @@ export function PointAskSettings({ dictation, isMac }: { dictation: DictationCon
             <span className="inline-flex items-center gap-1.5"><Kbd>esc</Kbd> cancels</span>
           </div>
         </div>
-        {!desktop && !(remote && appReady) && <p className="text-2xs text-fg-3">{remote ? "Open the Helm app on this computer to change this." : "Available in Helm Desktop."}</p>}
+        {!appReady && <p className="text-2xs text-fg-3">Open the Helm app on this computer to change this.</p>}
         <Toggle
           name="point-ask-enabled"
           checked={config.enabled}
@@ -100,11 +89,6 @@ export function PointAskSettings({ dictation, isMac }: { dictation: DictationCon
               { shortcut },
               shortcut ? `Ask Helm shortcut set to ${formatAcceleratorLabel(shortcut, isMac)}` : "Ask Helm shortcut cleared",
             ))}
-            onRecordingChange={(recording) => {
-              // Pause the live hotkey while recording so pressing it doesn't open the overlay.
-              if (recording) void desktop?.configure({ enabled: false, shortcut: "" }).catch(() => {});
-              else if (!remote) void syncPointAsk(config);
-            }}
             onNotice={setNotice}
             presetBlockedReason={(value) => {
               const clash = reserved.find((entry) => shortcutsCollide(entry.shortcut, value, isMac));
@@ -127,8 +111,7 @@ export function PointAskSettings({ dictation, isMac }: { dictation: DictationCon
           <div className="flex flex-wrap items-center gap-3 rounded-lg border border-line bg-field px-3 py-2.5 text-2xs leading-relaxed text-fg-3">
             <ShieldCheck size={14} className="shrink-0 text-fg-3" />
             <span className="min-w-0 flex-1">
-              Snapping to elements in other apps uses macOS Accessibility. Without it you can still drag to select a region
-              {remote ? "." : ", and snapping inside Helm's own tabs always works."} Region screenshots need Screen Recording.
+              Snapping to elements in other apps uses macOS Accessibility. Without it you can still drag to select a region. Region screenshots need Screen Recording.
             </span>
             <button type="button" className="btn btn-ghost btn-sm" onClick={() => openSettings("permissions")}>
               Open Permissions

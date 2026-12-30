@@ -1,13 +1,6 @@
 import type { DiagLogEntry } from "@helm/protocol";
 import type { PointAgentOption, PointChatSnapshot, PointScreenshot, PointTarget } from "./point-context";
-import type {
-  OsPermissionKey,
-  OsPermissionsSnapshot,
-  PermissionActivityEntry,
-  PermissionsSnapshot,
-  SiteCapability,
-  SitePermissionDecision,
-} from "./permissions";
+import type { OsPermissionsSnapshot } from "./permissions";
 
 /**
  * The typed API Helm Desktop's Electron preload exposes as `window.helmDesktop`
@@ -80,12 +73,6 @@ export interface DesktopDictationSpool {
   updatedAt: string;
 }
 
-export interface DesktopDictationPermissions {
-  platform: string;
-  microphone: string;
-  accessibility: boolean;
-}
-
 export interface DesktopShortcutRegistration {
   registered: boolean;
   shortcut: string;
@@ -108,8 +95,6 @@ export interface DesktopDictationApi {
   readSpoolAudio(id: string): Promise<{ spool: DesktopDictationSpool; audioBase64: string }>;
   deleteSpool(id: string): Promise<{ ok: true }>;
   insertText(input: { text: string; autoPaste: boolean; restoreClipboard: boolean }): Promise<{ mode: "pasted" | "copied"; needsAccessibility?: boolean }>;
-  getPermissions(): Promise<DesktopDictationPermissions>;
-  requestPermission(kind: "microphone" | "accessibility"): Promise<DesktopDictationPermissions>;
   /** `action`: `toggle` (default), or `start` / `stop` for push-to-talk holds of a single-modifier hotkey. */
   onToggle(listener: (payload: { appName?: string; helmFocused: boolean; action?: "toggle" | "start" | "stop" }) => void): () => void;
   onCancel(listener: () => void): () => void;
@@ -117,18 +102,6 @@ export interface DesktopDictationApi {
   onSelectMic?(listener: (payload: { deviceId: string | null }) => void): () => void;
   /** The pill's mic list opened: re-enumerate inputs and push a fresh `mic` state. */
   onRequestMics?(listener: () => void): () => void;
-}
-
-export interface DesktopPermissionsApi {
-  getSnapshot(): Promise<PermissionsSnapshot>;
-  requestOs(kind: OsPermissionKey): Promise<OsPermissionsSnapshot>;
-  openOsSettings(kind: OsPermissionKey): Promise<boolean>;
-  setSiteRule(input: { origin: string; capability: SiteCapability; decision: SitePermissionDecision }): Promise<PermissionsSnapshot>;
-  resetSite(origin: string): Promise<PermissionsSnapshot>;
-  clearAllSites(): Promise<PermissionsSnapshot>;
-  clearActivity(): Promise<PermissionsSnapshot>;
-  onChanged?(listener: (snapshot: PermissionsSnapshot) => void): () => void;
-  onOsBlocked?(listener: (entry: PermissionActivityEntry) => void): () => void;
 }
 
 export interface DesktopClipSource {
@@ -239,7 +212,7 @@ export interface DesktopMemorySnapshot {
   processes: DesktopProcessMemoryEntry[];
 }
 
-/** `helm:diagnostics:bundle`: the Electron main half of the 1-click Diagnostics bundle (already redacted). */
+/** `diagnostics.get`: the Electron main half of the 1-click Diagnostics bundle (already redacted). */
 export interface DesktopDiagnosticsBundle {
   generatedAt: string;
   appVersion: string;
@@ -271,7 +244,6 @@ export interface DesktopTelemetryStatus {
 
 export interface DesktopTelemetryApi {
   get(): Promise<DesktopTelemetryStatus>;
-  set(enabled: boolean): Promise<DesktopTelemetryStatus>;
 }
 
 /** A hotkey another Helm feature already owns (collision check). */
@@ -314,12 +286,9 @@ export interface DesktopPointAskSubmit {
 
 export interface DesktopPointAskApi {
   configure(input: DesktopPointAskConfigureInput): Promise<DesktopPointAskRegistration>;
-  /** Open the floating composer on the display under the cursor and attach what is on screen. */
-  start(): Promise<{ ok: boolean; error?: string }>;
   /** Push the live mini-chat state (or dictated text) to the open popover. */
   update(input: { sessionId: string; chat?: PointChatSnapshot; insertText?: string }): void;
   onSubmit(listener: (payload: DesktopPointAskSubmit) => void): () => void;
-  onOpenThread(listener: (payload: { threadId: string }) => void): () => void;
   onDictate(listener: (payload: { sessionId: string }) => void): () => void;
   onClosed(listener: (payload: { sessionId: string }) => void): () => void;
 }
@@ -352,11 +321,9 @@ export interface HelmDesktopBridge {
   };
   /** System-wide voice-to-text dictation (global hotkey, floating HUD, crash-safe audio spool, OS paste). */
   dictation?: DesktopDictationApi;
-  /** OS & per-site browser permissions manager (with live OS-vs-Site diagnostic log). */
-  permissions?: DesktopPermissionsApi;
   /** Crash-safe local-first screen & camera Clip recorder (Loom alternative). */
   clips?: DesktopClipsApi;
-  /** Crash & error reporting opt-in / opt-out. */
+  /** Whether crash & error reporting is on. */
   telemetry?: DesktopTelemetryApi;
   /** Helm inside the Ardia browser. */
   ardia?: DesktopArdiaApi;
@@ -378,7 +345,3 @@ export function getDesktopBridge(): HelmDesktopBridge | undefined {
 }
 
 export interface AppUpdate { version: string; installing: boolean }
-
-/** What `electron/preload.ts` gives the hidden page: not the site rules of `permissions`. */
-export type HiddenPageBridge = Omit<HelmDesktopBridge, "permissions">
-  & { permissions: Pick<DesktopPermissionsApi, "getSnapshot" | "requestOs" | "openOsSettings"> };

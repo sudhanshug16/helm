@@ -38,7 +38,6 @@ import { chatsAtWork, quitQuestion } from "./quit-check";
 import { SetupController } from "./setup";
 import { LOCAL_PORT, Sidecar, findBundledHelmdBinary, findHelmdBinary, localUrl } from "./sidecar";
 import { ScreenPointManager } from "./screen-point";
-import { registerTelemetryIpc } from "./telemetry";
 import { QUIET_START, applySelfUpdate, createQuitHold, getClientInfo, type ApplyInput } from "./updater";
 
 // Crash & error reporting first, before anything else can throw (no-op without a DSN or when the user opted out).
@@ -396,7 +395,7 @@ function registerIpc(): void {
     try { await setup.act(action); return undefined; } catch (error) { return error instanceof Error ? error.message : String(error); }
   });
 
-  registerTelemetryIpc(handle, telemetry);
+  handle(IPC.telemetryGet, () => telemetry.status());
   ipcMain.on(IPC.updateState, (event, next: AppUpdate | undefined) => {
     if (!fromPage(event)) return;
     update = next && typeof next.version === "string" ? { version: next.version.slice(0, 40), installing: next.installing === true } : undefined;
@@ -437,8 +436,6 @@ function registerIpc(): void {
   handle(IPC.dictationReadSpool, (id: string) => dictation().readSpoolAudio(String(id)));
   handle(IPC.dictationDeleteSpool, (id: string) => dictation().deleteSpool(String(id)));
   handle(IPC.dictationInsertText, (input: Parameters<DictationManager["insertText"]>[0]) => dictation().insertText(input));
-  handle(IPC.dictationPermissions, () => dictation().getPermissions());
-  handle(IPC.dictationRequestPermission, (kind: "microphone" | "accessibility") => dictation().requestPermission(kind));
   // Sent by the Dictation Pill page (not the hidden page): DictationManager only accepts it from its own HUD window.
   ipcMain.on(IPC.dictationHudAction, (event, action) => {
     dictationManager?.handleHudAction(event.sender, action);
@@ -459,17 +456,12 @@ function registerIpc(): void {
   ipcMain.on(IPC.clipsUpdateHud, (event, state) => { if (fromPage(event) && state && typeof state === "object") clipsManager?.updateHud(state); });
   ipcMain.on(IPC.clipsOpen, (event, id) => { if (fromPage(event) && typeof id === "string" && !quitting) void openInArdia(placeUrl(pageUrl, { place: "clips", id })); });
 
-  handle(IPC.permissionsSnapshot, () => permissions().snapshot());
-  handle(IPC.permissionsRequestOs, (kind: Parameters<PermissionsManager["requestOsPermission"]>[0]) => permissions().requestOsPermission(kind));
-  handle(IPC.permissionsOpenOsSettings, (kind: Parameters<PermissionsManager["openOsPermissionSettings"]>[0]) => permissions().openOsPermissionSettings(kind));
-
   ipcMain.on(IPC.ardiaAnswer, (event, answer: { id?: unknown; ok?: unknown; result?: unknown; error?: unknown }) => {
     if (!fromPage(event) || !answer || typeof answer.id !== "string") return;
     pageAnswers.get(answer.id)?.({ ok: answer.ok === true, result: answer.result, ...(typeof answer.error === "string" && { error: answer.error }) });
   });
 
   handle(IPC.pointAskConfigure, (input: Parameters<ScreenPointManager["configure"]>[0]) => pointAsk().configure(input));
-  handle(IPC.pointAskStart, () => pointAsk().start());
   ipcMain.on(IPC.pointAskUpdate, (event, input) => { if (fromPage(event)) screenPointManager?.handleUpdate(input); });
   // Sent by the Point overlay / popover pages (not the hidden page): the manager only accepts its own windows.
   ipcMain.handle(IPC.screenPointInvoke, (event, payload) => screenPointManager?.handleInvoke(event.sender, payload));
@@ -590,8 +582,7 @@ if (!app.requestSingleInstanceLock()) {
       diag.warn("app", "could not update Helm in Ardia", { error: error instanceof Error ? error.message : String(error) });
     }
 
-    permissionsManager = new PermissionsManager(app.getPath("userData"), () => undefined, {
-      onOsBlocked: (entry) => notice(entry.reason),
+    permissionsManager = new PermissionsManager({
       onSendTestNotification: () => notice("Notifications from Helm look like this."),
     });
     // The hidden page records dictation and clips (subject to the macOS permissions); nothing else gets anything.

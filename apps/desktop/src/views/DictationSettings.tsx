@@ -247,7 +247,7 @@ export function HotkeyField({
   recordingPrompt: string;
   onCommit: (shortcut: string) => void;
   /** Recording pauses the live global hotkeys (true) and restores them when cancelled (false). */
-  onRecordingChange: (recording: boolean) => void;
+  onRecordingChange?: (recording: boolean) => void;
   onNotice: (notice: string | undefined) => void;
   presetBlockedReason?: (value: string) => string | undefined;
   children?: React.ReactNode;
@@ -265,21 +265,21 @@ export function HotkeyField({
   const beginShortcutRecording = () => {
     if (recordingShortcut) {
       setRecordingShortcut(false);
-      onRecordingChange(false);
+      onRecordingChange?.(false);
       return;
     }
     onNotice(undefined);
     shortcutRecorder.reset();
     setRecordingShortcut(true);
     // Temporarily unregister the active global hotkeys so pressing a similar combo won't trigger dictation mid-capture.
-    onRecordingChange(true);
+    onRecordingChange?.(true);
     setTimeout(() => shortcutCaptureRef.current?.focus(), 0);
   };
 
   const cancelShortcutRecording = () => {
     if (!recordingShortcut) return;
     setRecordingShortcut(false);
-    onRecordingChange(false);
+    onRecordingChange?.(false);
   };
 
   const commitShortcut = (shortcut: string) => {

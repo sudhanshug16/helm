@@ -153,24 +153,17 @@ export function initRendererSentry(): Promise<boolean> {
   return initializing;
 }
 
-/** Read the current reporting status (Desktop: from the main process). */
+/** This page's own reporting status. */
 export async function getTelemetryStatus(): Promise<DesktopTelemetryStatus> {
-  const bridge = getDesktopBridge();
-  if (bridge?.telemetry) return bridge.telemetry.get();
   const configured = !!RENDERER_SENTRY_DSN;
   const pref = readWebTelemetryPref();
   return { configured, enabled: pref, active: configured && pref, environment: import.meta.env?.PROD ? "production" : "development", release: "web" };
 }
 
-/** Turn reporting on / off. Takes effect immediately for every queued and future event. */
+/** Turn this page's reporting on / off. Takes effect immediately for every queued and future event. */
 export async function setTelemetryEnabled(value: boolean): Promise<DesktopTelemetryStatus> {
-  const bridge = getDesktopBridge();
-  let status: DesktopTelemetryStatus;
-  if (bridge?.telemetry) status = await bridge.telemetry.set(value);
-  else {
-    writeWebTelemetryPref(value);
-    status = await getTelemetryStatus();
-  }
+  writeWebTelemetryPref(value);
+  const status = await getTelemetryStatus();
   enabled = status.active;
   if (status.active) void initRendererSentry();
   return status;

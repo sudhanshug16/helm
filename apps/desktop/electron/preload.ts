@@ -8,7 +8,7 @@ import { contextBridge, ipcRenderer, type IpcRendererEvent } from "electron";
 // scrubbed events to the main process. Shell frame only; inert unless the
 // renderer initializes Sentry.
 import "@sentry/electron/preload";
-import type { HiddenPageBridge } from "../src/lib/desktop-bridge";
+import type { HelmDesktopBridge } from "../src/lib/desktop-bridge";
 import { EVENTS, IPC } from "./channels";
 
 function subscribe<T>(channel: string, listener: (payload: T) => void): () => void {
@@ -19,7 +19,7 @@ function subscribe<T>(channel: string, listener: (payload: T) => void): () => vo
 
 const invoke = <T>(channel: string, ...args: unknown[]) => ipcRenderer.invoke(channel, ...args) as Promise<T>;
 
-const bridge: HiddenPageBridge = {
+const bridge: HelmDesktopBridge = {
   platform: process.platform,
   pods: {
     read: () => invoke(IPC.podsRead),
@@ -41,8 +41,6 @@ const bridge: HiddenPageBridge = {
     readSpoolAudio: (id) => invoke(IPC.dictationReadSpool, id),
     deleteSpool: (id) => invoke(IPC.dictationDeleteSpool, id),
     insertText: (input) => invoke(IPC.dictationInsertText, input),
-    getPermissions: () => invoke(IPC.dictationPermissions),
-    requestPermission: (kind) => invoke(IPC.dictationRequestPermission, kind),
     onToggle: (listener) => subscribe(EVENTS.dictationToggle, listener),
     onCancel: (listener) => subscribe(EVENTS.dictationCancel, listener),
     onSelectMic: (listener) => subscribe(EVENTS.dictationSelectMic, listener),
@@ -65,14 +63,8 @@ const bridge: HiddenPageBridge = {
     hideCameraBubble: () => ipcRenderer.send(IPC.clipsHideBubble),
     onHudCommand: (listener) => subscribe(EVENTS.clipHudCommand, listener),
   },
-  permissions: {
-    getSnapshot: () => invoke(IPC.permissionsSnapshot),
-    requestOs: (kind) => invoke(IPC.permissionsRequestOs, kind),
-    openOsSettings: (kind) => invoke(IPC.permissionsOpenOsSettings, kind),
-  },
   telemetry: {
     get: () => invoke(IPC.telemetryGet),
-    set: (enabled) => invoke(IPC.telemetrySet, enabled),
   },
   ardia: {
     onCall: (listener) => subscribe(EVENTS.ardiaCall, listener),
@@ -80,10 +72,8 @@ const bridge: HiddenPageBridge = {
   },
   pointAsk: {
     configure: (input) => invoke(IPC.pointAskConfigure, input),
-    start: () => invoke(IPC.pointAskStart),
     update: (input) => ipcRenderer.send(IPC.pointAskUpdate, input),
     onSubmit: (listener) => subscribe(EVENTS.pointAskSubmit, listener),
-    onOpenThread: (listener) => subscribe(EVENTS.pointAskOpenThread, listener),
     onDictate: (listener) => subscribe(EVENTS.pointAskDictate, listener),
     onClosed: (listener) => subscribe(EVENTS.pointAskClosed, listener),
   },

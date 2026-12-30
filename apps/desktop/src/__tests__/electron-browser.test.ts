@@ -3,7 +3,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writ
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { dataDir, readConfig, readOwnerToken, writeConfig } from "../../electron/pods";
-import { Sidecar, bundledCandidates, fallbackCandidates, firstExecutable, isHelmHealthResponse, probeLocalHealth, sidecarEnv, sidecarPath } from "../../electron/sidecar";
+import { Sidecar, bundledCandidates, fallbackCandidates, firstExecutable, isHelmHealthResponse, probeLocalHealthState, sidecarEnv, sidecarPath } from "../../electron/sidecar";
 import { assetNames, checksumFor, githubReleasePath, installation, verifyMacSignature, type RunChild } from "../../electron/updater";
 import { hostTarget, resolveTarget, sidecarPlan } from "../../scripts/prepare-sidecar";
 
@@ -82,18 +82,18 @@ describe("electron/sidecar", () => {
   test("probes a live helmd and fails fast when nothing listens", async () => {
     const server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => Response.json({ ok: true, service: "helmd" }) });
     try {
-      expect(await probeLocalHealth(server.port!)).toBe(true);
+      expect(await probeLocalHealthState(server.port!)).toBe("healthy");
     } finally {
       server.stop(true);
     }
     const other = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => Response.json({ service: "nginx" }) });
     const port = other.port!;
     try {
-      expect(await probeLocalHealth(port)).toBe(false);
+      expect(await probeLocalHealthState(port)).toBe("other_service");
     } finally {
       other.stop(true);
     }
-    expect(await probeLocalHealth(port, 300)).toBe(false);
+    expect(await probeLocalHealthState(port, 300)).toBe("stopped");
   });
 
   test("resolves the bundled binary, then ~/.local/bin, then PATH", () => {
@@ -130,10 +130,12 @@ describe("electron/sidecar", () => {
   });
 
   test("reuses an external helmd and never stops it", async () => {
-    const sidecar = new Sidecar({ port: 1, probeState: async () => "healthy", findBinary: () => "/opt/helmd" });
+    const signals: number[] = [];
+    const sidecar = new Sidecar({ port: 1, probeState: async () => "healthy", findBinary: () => "/opt/helmd", kill: (pid) => { signals.push(pid); } });
     expect(await sidecar.ensure()).toMatchObject({ running: true, managed: false, bundled: true, url: "http://127.0.0.1:1" });
-    expect(await sidecar.stop()).toMatchObject({ running: true, managed: false });
+    expect(sidecar.owns).toBe(false);
     await sidecar.shutdownManaged();
+    expect(signals).toEqual([]);
   });
 
   test("reports a missing binary instead of spawning", async () => {
@@ -156,9 +158,9 @@ describe("electron/sidecar", () => {
       const started = await sidecar.ensure();
       expect(started).toMatchObject({ running: true, managed: true, binaryPath: binary });
       expect(typeof started.pid).toBe("number");
-      healthy = false;
-      const stopped = await sidecar.stop();
-      expect(stopped).toMatchObject({ running: false, managed: false });
+      expect(sidecar.owns).toBe(true);
+      await sidecar.shutdownManaged();
+      expect(sidecar.owns).toBe(false);
       expect(() => process.kill(started.pid!, 0)).toThrow();
     } finally {
       if (previous === undefined) delete process.env.HELM_DATA_DIR; else process.env.HELM_DATA_DIR = previous;
