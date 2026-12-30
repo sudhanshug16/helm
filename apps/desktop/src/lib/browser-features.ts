@@ -274,7 +274,3 @@ export function formatBytes(bytes: number): string {
 export function formatZoomPercent(factor: number): string {
   return `${Math.round((Number.isFinite(factor) && factor > 0 ? factor : 1) * 100)}%`;
 }
-
-export function isTrackableUrl(url: string): boolean {
-  return /^https?:\/\//i.test(url);
-}

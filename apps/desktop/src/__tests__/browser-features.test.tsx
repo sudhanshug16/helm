@@ -1,14 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { createRequire } from "node:module";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { PodBrowserTab } from "@helm/protocol";
-import { BrowserStorage } from "../../electron/browser-storage";
-import { UBLOCK_BUNDLED_KEY } from "../../electron/extension-manifest";
-import { fileContainsBytes, purgePoisonedExtensionStorage } from "../../electron/extension-storage-rescue";
-import { patchExtensionPreloadSource } from "../../scripts/prepare-extension-preload";
 import { handleBrowserShortcut } from "../components/AppShell";
 import { PrimaryNav } from "../components/SidebarNav";
 import {
@@ -43,7 +35,7 @@ const baseTab: PodBrowserTab = {
 
 const fakeUboExt: BrowserExtensionInfo = {
   id: "paobpdmabknhkamipnmmdkcjhieodhil",
-  key: UBLOCK_BUNDLED_KEY,
+  key: "bundled:ublock-origin",
   name: "uBlock Origin",
   version: "1.77.4",
   description: "Finally, an efficient wide-spectrum content blocker.",
@@ -77,7 +69,7 @@ afterEach(() => {
   restoreServerState(useHelmStore.getInitialState(), initialStoreSnapshot);
 });
 
-describe("Basic browser features, storage & uBlock Origin extension support", () => {
+describe("Basic browser features & uBlock Origin extension support", () => {
   test("buildSearchUrl & normalizeAddressWithPrefs honor configured search engines and direct URLs", () => {
     expect(buildSearchUrl("helm browser", { searchEngine: "duckduckgo" })).toBe("https://duckduckgo.com/?q=helm%20browser");
     expect(buildSearchUrl("react 19", { searchEngine: "kagi" })).toBe("https://kagi.com/search?q=react%2019");
@@ -103,189 +95,6 @@ describe("Basic browser features, storage & uBlock Origin extension support", ()
     expect(items.some((i) => i.kind === "tab" && i.tabId === 7)).toBe(true);
     expect(items.some((i) => i.kind === "bookmark" && i.url === "https://example.org")).toBe(true);
     expect(items.some((i) => i.kind === "history" && i.url === "https://news.example.net")).toBe(true);
-  });
-
-  test("history bursts are written once, clearing is immediate, and an unchanged session is not rewritten", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "helm-browser-store-"));
-    const history = join(dir, "browser-history.json");
-    const session = join(dir, "browser-session.json");
-    try {
-      const store = new BrowserStorage(dir);
-      store.recordVisit({ url: "https://example.com", title: "One" });
-      for (let i = 0; i < 50; i++) store.updateVisitMeta("https://example.com", { title: `Title ${i}` });
-      expect(existsSync(history)).toBe(false);
-      await Bun.sleep(2_200);
-      expect(JSON.parse(readFileSync(history, "utf8"))).toMatchObject([{ url: "https://example.com", title: "Title 49" }]);
-
-      // Clearing must not wait, and must cancel the pending write that still holds the old entries.
-      store.recordVisit({ url: "https://private.example", title: "Private" });
-      store.clearHistory();
-      expect(JSON.parse(readFileSync(history, "utf8"))).toEqual([]);
-      store.recordVisit({ url: "https://private.example", title: "Private" });
-      store.deleteHistory("https://private.example");
-      store.flush();
-      expect(readFileSync(history, "utf8")).not.toContain("private");
-
-      const tabs = [{ url: "https://example.com", pinned: false, active: true }];
-      store.saveSession(tabs);
-      writeFileSync(session, "[]"); // a rewrite would replace this marker
-      store.saveSession(tabs);
-      expect(readFileSync(session, "utf8")).toBe("[]");
-      store.saveSession([{ ...tabs[0]!, pinned: true }]);
-      expect(store.readSession()).toMatchObject([{ url: "https://example.com", pinned: true }]);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  test("BrowserStorage persists bookmarks, history, downloads, session tabs, prefs, and extensions across restarts", () => {
-    const dir = mkdtempSync(join(tmpdir(), "helm-browser-store-"));
-    try {
-      const store1 = new BrowserStorage(dir);
-
-      // Bookmarks
-      const added = store1.toggleBookmark({ url: "https://github.com/gorhill/uBlock", title: "uBlock Origin" });
-      expect(added.bookmarked).toBe(true);
-      expect(added.bookmarks).toHaveLength(1);
-      store1.updateBookmark(added.bookmarks[0]!.id, { title: "uBO Repo" });
-
-      // History (dedupes URLs, ignores about:blank & chrome-extension://)
-      store1.recordVisit({ url: "about:blank", title: "Blank" });
-      store1.recordVisit({ url: "chrome-extension://abc/dashboard.html", title: "Dashboard" });
-      store1.recordVisit({ url: "https://example.com", title: "Example" });
-      store1.recordVisit({ url: "https://example.com", title: "Example" });
-      store1.updateVisitMeta("https://example.com", { title: "Example Updated", favIconUrl: "https://example.com/favicon.ico" });
-
-      // Downloads (in-progress download becomes interrupted after restart)
-      store1.upsertDownload({
-        id: "dl_1",
-        filename: "archive.zip",
-        url: "https://example.com/archive.zip",
-        savePath: "/tmp/archive.zip",
-        receivedBytes: 512,
-        totalBytes: 1024,
-        state: "progressing",
-        paused: false,
-        startedAt: "2026-12-10T00:00:00Z",
-      });
-
-      // Session tabs, prefs, extension registry
-      store1.saveSession([
-        { url: "https://example.com", pinned: true, active: true },
-        { url: "about:blank", pinned: false, active: false },
-      ]);
-      store1.setPrefs({ searchEngine: "kagi", showBookmarksBar: false });
-      store1.setBundledExtensionEnabled(UBLOCK_BUNDLED_KEY, false);
-      store1.upsertCustomExtension("/tmp/my-ext", true);
-
-      // History is written in the background; quitting flushes it.
-      expect(existsSync(join(dir, "browser-history.json"))).toBe(false);
-      store1.flush();
-
-      // Reload fresh instance from disk
-      const store2 = new BrowserStorage(dir);
-      expect(store2.listBookmarks()[0]?.title).toBe("uBO Repo");
-      expect(store2.listHistory()).toHaveLength(1);
-      expect(store2.listHistory()[0]).toMatchObject({ url: "https://example.com", title: "Example Updated", visitCount: 2 });
-      expect(store2.listDownloads()[0]?.state).toBe("interrupted");
-      expect(store2.readSession()).toEqual([{ url: "https://example.com", pinned: true, active: true }]);
-      expect(store2.getPrefs()).toMatchObject({ searchEngine: "kagi", showBookmarksBar: false, restoreSession: true });
-      expect(store2.getExtensionRegistry()).toEqual({
-        bundledEnabled: { [UBLOCK_BUNDLED_KEY]: false },
-        custom: [{ path: "/tmp/my-ext", enabled: true }],
-      });
-
-      // Cleanup mutations
-      expect(store2.toggleBookmark({ url: "https://github.com/gorhill/uBlock" }).bookmarked).toBe(false);
-      expect(store2.clearHistory()).toEqual([]);
-      expect(store2.clearFinishedDownloads()).toEqual([]);
-      expect(store2.removeCustomExtension("/tmp/my-ext").custom).toEqual([]);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  test("extension preload patcher drops the storage.managed/sync -> local alias (uBO cachedManagedStorage OOM bomb)", () => {
-    const req = createRequire(join(import.meta.dir, "..", "..", "package.json"));
-    const upstream = readFileSync(req.resolve("electron-chrome-extensions/preload"), "utf8");
-    expect(upstream).toContain("managed: local");
-
-    const patched = patchExtensionPreloadSource(upstream);
-    expect(patched).toContain('Object.defineProperty(globalThis, "chrome"');
-    expect(patched).not.toContain("console.log(fnName, args)");
-
-    // Patched storage factory: no managed/sync, one-time eviction of the leftover key.
-    const factorySrc = /storage: \{\s*factory: (\(base\) => \{[\s\S]*?return \{ \.\.\.base \};\s*\})/.exec(patched)?.[1];
-    expect(factorySrc).toBeDefined();
-    const removed: string[] = [];
-    const local = { get: () => {}, remove: (key: string) => { removed.push(key); return Promise.resolve(); } };
-    const g = globalThis as { __helmCachedManagedStorageEvicted?: boolean };
-    delete g.__helmCachedManagedStorageEvicted;
-    try {
-      const factory = new Function(`return ${factorySrc}`)() as (base: unknown) => Record<string, unknown>;
-      const api = factory({ local, onChanged: {} });
-      factory({ local });
-      expect(api.local).toBe(local);
-      expect(api.managed).toBeUndefined();
-      expect(api.sync).toBeUndefined();
-      expect(removed).toEqual(["cachedManagedStorage"]);
-    } finally {
-      delete g.__helmCachedManagedStorageEvicted;
-    }
-
-    const contextGuardOnly = `    if (!process.contextIsolated) {
-      console.warn(\`injectExtensionAPIs: context isolation disabled in \${location.href}\`);
-      mainWorldScript();
-      return;
-    }`;
-    expect(() => patchExtensionPreloadSource(contextGuardOnly)).toThrow(/storage factory/);
-  });
-
-  test("purgePoisonedExtensionStorage removes cachedManagedStorage / oversized LevelDB dirs and keeps clean ones", () => {
-    const userData = mkdtempSync(join(tmpdir(), "helm-ext-rescue-"));
-    try {
-      const partRoot = join(userData, "Partitions", "helm-browser", "Local Extension Settings");
-      const rootLevel = join(userData, "Local Extension Settings");
-      const mk = (root: string, id: string, files: Record<string, string | Buffer>) => {
-        const dir = join(root, id);
-        mkdirSync(dir, { recursive: true });
-        for (const [name, body] of Object.entries(files)) writeFileSync(join(dir, name), body);
-        return dir;
-      };
-      const poisonedLog = mk(partRoot, "ubo-log", { "000003.log": `\x00\x01{"cachedManagedStorage":{"x":1}}`, CURRENT: "MANIFEST-000001\n" });
-      // Marker straddling the 256 KB scan-chunk boundary must still be found.
-      const ldbBody = Buffer.concat([Buffer.alloc(256 * 1024 - 7, 0x61), Buffer.from("cachedManagedStorage"), Buffer.alloc(100, 0x62)]);
-      const poisonedLdb = mk(rootLevel, "ubo-ldb", { "000005.ldb": ldbBody });
-      const oversized = mk(partRoot, "big-ext", { "000007.ldb": Buffer.alloc(4096, 0x63) });
-      const clean = mk(partRoot, "clean-ext", { "000009.log": "user-filters ||ads.example^", LOCK: "" });
-      // Marker in a non-LevelDB file is ignored.
-      const cleanOther = mk(partRoot, "clean-other", { "notes.txt": "cachedManagedStorage" });
-
-      expect(fileContainsBytes(join(poisonedLdb, "000005.ldb"), Buffer.from("cachedManagedStorage"), 64 * 1024)).toBe(true);
-
-      const purged = purgePoisonedExtensionStorage(userData, { maxBytes: 2048 });
-      expect(purged.map((p) => [p.dir, p.reason]).sort()).toEqual([
-        [oversized, "size"],
-        [poisonedLog, "marker"],
-        [poisonedLdb, "size"],
-      ].sort());
-      expect(existsSync(poisonedLog)).toBe(false);
-      expect(existsSync(poisonedLdb)).toBe(false);
-      expect(existsSync(oversized)).toBe(false);
-      expect(existsSync(join(clean, "000009.log"))).toBe(true);
-      expect(existsSync(join(cleanOther, "notes.txt"))).toBe(true);
-
-      // With the default 128 MB cap the chunk-straddling .ldb is caught by the marker scan.
-      const poisonedLdb2 = mk(rootLevel, "ubo-ldb2", { "000005.ldb": ldbBody });
-      expect(purgePoisonedExtensionStorage(userData)).toEqual([{ dir: poisonedLdb2, reason: "marker", bytes: ldbBody.length }]);
-      expect(existsSync(poisonedLdb2)).toBe(false);
-      expect(existsSync(clean)).toBe(true);
-
-      // Missing roots are a no-op.
-      expect(purgePoisonedExtensionStorage(join(userData, "does-not-exist"))).toEqual([]);
-    } finally {
-      rmSync(userData, { recursive: true, force: true });
-    }
   });
 
   test("BrowserView renders uBlock Origin toolbar controls, Bookmarks bar, Find bar, Zoom pill, Audio indicator, Side panel & Target URL", () => {

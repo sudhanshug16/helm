@@ -281,7 +281,7 @@ export interface ScreenPointManagerOptions {
   mainWindow: () => BrowserWindow | undefined;
   /** Show the chat in Ardia. */
   showThread: (threadId: string) => void;
-  /** Visible Helm tab views (`BrowserManager.pointSurfaces`). */
+  /** Visible Helm tab views. */
   surfaces?: () => Array<{
     window: BrowserWindow; contents: WebContents; viewBounds: PointRect;
     tabId: number; appId?: string; appName?: string; title: string; url: string;

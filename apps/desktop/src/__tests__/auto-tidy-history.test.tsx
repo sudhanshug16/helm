@@ -1,16 +1,9 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { act } from "react";
 import {
-  helmAgentTemplate, newId, nowIso, PodBrowserTab,
+  helmAgentTemplate, newId, nowIso,
   type AgentId, type AgentRole, type AgentRun, type SecretRequest, type T3CodeWatch, type Task, type TaskId, type Thread, type ThreadId,
 } from "@helm/protocol";
-import { installMockElectron } from "./mock-electron";
-
-installMockElectron();
-import { BrowserStorage } from "../../electron/browser-storage";
 import { ChatHistoryModal } from "../components/ChatHistoryModal";
 import { WorkSidebarContent } from "../components/WorkSidebar";
 import { CHAT_LAST_ACTIVE_KEY, selectChatsToTidy } from "../lib/auto-tidy";
@@ -28,9 +21,6 @@ const { initial } = storeHarness();
 const roleId = newId("agent") as AgentId;
 const role: AgentRole = { ...helmAgentTemplate(), id: roleId, createdAt: nowIso(), updatedAt: nowIso() };
 const HOUR_MS = 60 * 60 * 1000;
-
-const makeTab = (overrides: Partial<PodBrowserTab> & { tabId: number }): PodBrowserTab =>
-  PodBrowserTab.parse({ url: `https://example.com/page/${overrides.tabId}`, title: `Page ${overrides.tabId}`, ...overrides });
 
 const makeThread = (title: string, overrides: Partial<Thread> = {}): Thread => ({
   id: newId("thread") as ThreadId,
@@ -82,100 +72,7 @@ const resetStore = () => {
 };
 
 /* ------------------------------------------------------------------------ */
-/* 1. Tab Wrangler + Persistent Tab Corral (Electron BrowserManager/Storage) */
-/* ------------------------------------------------------------------------ */
-
-describe("Tab Wrangler & persistent closed-tab corral", () => {
-  test("wrangleIdleTabs closes oldest idle unpinned regular tabs past 1h, preserves min 4 floor & protected tabs, and persists to disk", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "helm-tab-wrangler-"));
-    try {
-      const storage = new BrowserStorage(dir);
-      const { BrowserManager } = await import("../../electron/browser-manager");
-      let clock = Date.parse("2026-12-26T12:00:00.000Z");
-
-      const tabs = new Map<number, Record<string, unknown>>();
-      const addFakeTab = (tabId: number, lastActiveAt: number, opts: {
-        pinned?: boolean; audible?: boolean; agentActive?: boolean; appId?: string; visible?: boolean;
-      } = {}) => {
-        const info = makeTab({
-          tabId,
-          url: `https://example.com/t/${tabId}`,
-          title: `Tab ${tabId}`,
-          pinned: Boolean(opts.pinned),
-          agentActive: Boolean(opts.agentActive),
-          ...(opts.appId ? { appId: opts.appId } : {}),
-        });
-        tabs.set(tabId, {
-          info,
-          lastActiveAt,
-          generation: 0,
-          meta: { zoomFactor: 1, audible: Boolean(opts.audible), muted: false },
-        });
-      };
-
-      // 7 regular tabs + 1 Slack Web App tab (must never be touched or counted against regular floor):
-      // - tab 1: 3h idle (wrangle!)
-      // - tab 2: 2h idle (wrangle!)
-      // - tab 3: 90m idle, PINNED (locked — protect!)
-      // - tab 4: 80m idle, AUDIBLE (protect!)
-      // - tab 5: 75m idle, AGENT ACTIVE (protect!)
-      // - tab 6: 70m idle (wrangle — brings regular tabs from 7 -> 4, hitting minTabs floor!)
-      // - tab 7: 65m idle (would be > 1h, but spared by the min 4 open tabs floor!)
-      // - tab 99: Slack Web App, 5h idle (protect!)
-      addFakeTab(1, clock - 3 * HOUR_MS);
-      addFakeTab(2, clock - 2 * HOUR_MS);
-      addFakeTab(3, clock - 90 * 60_000, { pinned: true });
-      addFakeTab(4, clock - 80 * 60_000, { audible: true });
-      addFakeTab(5, clock - 75 * 60_000, { agentActive: true });
-      addFakeTab(6, clock - 70 * 60_000);
-      addFakeTab(7, clock - 65 * 60_000);
-      addFakeTab(99, clock - 5 * HOUR_MS, { appId: "app_slack" });
-
-      const broadcasts: { channel: string; payload: unknown }[] = [];
-      const win = { isDestroyed: () => false, isFocused: () => false, webContents: { isDestroyed: () => false, send: () => {} } };
-      const mgr = Object.assign(Object.create(BrowserManager.prototype), {
-        disposed: false,
-        win,
-        tabs,
-        closedTabs: [],
-        agentOpenedTabs: new Set<number>(),
-        popouts: new Map(),
-        storage,
-        tabFocus: { forget: () => {} },
-        extensions: { removeTab: () => {}, isLoadedExtensionUrl: () => false },
-        driver: { removeTab: () => {} },
-        changed: () => {},
-        emitTabMeta: () => {},
-        broadcast: (channel: string, payload: unknown) => broadcasts.push({ channel, payload }),
-        now: () => clock,
-      }) as InstanceType<typeof BrowserManager>;
-
-      const res = mgr.wrangleIdleTabs();
-      expect(res.wrangled).toBe(3);
-      // Tabs 1, 2, 6 were wrangled; 3 (pinned), 4 (audible), 5 (agent), 7 (min-4 floor), 99 (Slack) survived!
-      expect([...tabs.keys()].sort((a, b) => a - b)).toEqual([3, 4, 5, 7, 99]);
-
-      // Persisted across restarts in BrowserStorage with reason="wrangled"!
-      const reloaded = new BrowserStorage(dir);
-      const closed = reloaded.listClosedTabs();
-      expect(closed.map((c) => c.url)).toEqual([
-        "https://example.com/t/6",
-        "https://example.com/t/2",
-        "https://example.com/t/1",
-      ]);
-      expect(closed.every((c) => c.reason === "wrangled")).toBe(true);
-      expect(broadcasts.some((b) => b.channel === "helm-browser-closed-tabs-changed")).toBe(true);
-
-      // Re-running wrangleIdleTabs does nothing now that only 4 regular tabs remain
-      expect(mgr.wrangleIdleTabs().wrangled).toBe(0);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-});
-
-/* ------------------------------------------------------------------------ */
-/* 2. Chat Auto-Tidy + Shipped Task Removal + Primary Task Chat Title       */
+/* 1. Chat Auto-Tidy + Shipped Task Removal + Primary Task Chat Title       */
 /* ------------------------------------------------------------------------ */
 
 describe("Chat auto-tidy & primary task chat title display", () => {
@@ -273,7 +170,7 @@ describe("Chat auto-tidy & primary task chat title display", () => {
 });
 
 /* ------------------------------------------------------------------------ */
-/* 3. Unified History UI (Tabs + Chats + Revive) & Browser Settings         */
+/* 2. Unified History UI (Tabs + Chats + Revive) & Browser Settings         */
 /* ------------------------------------------------------------------------ */
 
 describe("Unified History UI & Auto-tidy settings", () => {

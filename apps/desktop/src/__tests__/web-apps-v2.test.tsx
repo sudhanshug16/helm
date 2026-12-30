@@ -1,13 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
 import { newId, nowIso, PodBrowserTab, type AgentId, type AgentRole, type AgentRoleTemplate, type WebApp, helmAgentTemplate } from "@helm/protocol";
 import { AppShell, handleSectionNumberShortcut } from "../components/AppShell";
 import { PrimaryNav } from "../components/SidebarNav";
 import { SILENT_HINT_DEFAULT, SILENT_HINT_SLACK, WebAppModal } from "../components/WebAppModal";
 import { currentTab } from "../lib/browser";
-import { nativeNotificationOptions } from "../../electron/desktop-notifications";
+import { originFaviconUrl } from "../lib/notification-icons";
 import { useSidebarPrefs } from "../lib/sidebar-prefs";
 import {
   convertSlackDeepLink, formatBadgeCount, isAwayFromHome, matchWebAppForUrl, parseBadgeFromTitle, parseWebNotification,
@@ -301,6 +299,11 @@ describe("Per-Web-App OS Status Bar, Live Unread Badges & Pop-Out Windows", () =
   });
 });
 
+test("a Web App's fallback icon comes from its site, and only for web addresses", () => {
+  expect(originFaviconUrl("https://app.slack.com/client/T1")).toBe("https://app.slack.com/favicon.ico");
+  expect(originFaviconUrl("chrome://settings")).toBeUndefined();
+});
+
 describe("Silent desktop notifications & Slack template defaults", () => {
   const silentToggle = /<input[^>]*name="silentNotifications"[^>]*>/;
 
@@ -323,14 +326,5 @@ describe("Silent desktop notifications & Slack template defaults", () => {
     const adminHtml = renderToStaticMarkup(<WebAppModal />);
     expect(adminHtml).toContain(SILENT_HINT_DEFAULT);
     expect(adminHtml.match(silentToggle)?.[0]).not.toContain("checked");
-  });
-
-  test("browser-manager silences desktop notifications for apps with silentNotifications and passes silent to Electron", () => {
-    const manager = readFileSync(join(import.meta.dir, "..", "..", "electron/browser-manager.ts"), "utf8");
-    expect(manager).toContain("const silent = !!raw.silent || !!app?.silentNotifications;");
-    const handler = manager.slice(manager.indexOf("handleTabNotification("));
-    expect(handler.slice(0, handler.indexOf("onClick:"))).toMatch(/showDesktopNotification\(\{[\s\S]*\n\s+silent,\n/);
-    expect(nativeNotificationOptions({ title: "Jane in #ops", silent: true }).silent).toBe(true);
-    expect(nativeNotificationOptions({ title: "Jane in #ops" }).silent).toBe(false);
   });
 });

@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, test } from "bun:test";
 import { act } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { helmAgentTemplate, newId, nowIso, PodBrowserTab, type AgentId, type AgentRole, type Project, type ProjectId, type Thread, type WebApp } from "@helm/protocol";
@@ -28,7 +28,6 @@ import { useHelmStore } from "../store/useHelmStore";
 import { ShortcutsSettings } from "../views/ShortcutsSettings";
 import { click, installDom, type TestDom } from "./helpers/dom";
 import { storeHarness } from "./helpers/store";
-import { installMockElectron } from "./mock-electron";
 
 const HELM_ROLE = helmAgentTemplate();
 const { serverState, initial, renderState } = storeHarness();
@@ -156,59 +155,6 @@ describe("handleCustomNavShortcut dispatch", () => {
     expect(handleCustomNavShortcut({ key: "ß", code: "KeyS", altKey: true }, useHelmStore.getState(), true)).toBe(false);
     expect(useHelmStore.getState().section).toBe("settings");
     setNavShortcutRecording(false);
-  });
-});
-
-describe("BrowserManager custom shortcut forwarding", () => {
-  installMockElectron();
-  type Handler = (this: unknown, tab: unknown, event: { preventDefault(): void }, input: Record<string, unknown>) => void;
-  type OverlayHandler = (this: unknown, event: { preventDefault(): void }, input: Record<string, unknown>) => void;
-  let proto: Record<string, unknown>;
-  let handleInput: Handler;
-  let forwardOverlayShortcut: OverlayHandler;
-  const realPlatform = process.platform;
-
-  beforeAll(async () => {
-    proto = (await import("../../electron/browser-manager")).BrowserManager.prototype as unknown as Record<string, unknown>;
-    handleInput = proto.handleInput as Handler;
-    forwardOverlayShortcut = proto.forwardOverlayShortcut as OverlayHandler;
-  });
-  afterAll(() => { Object.defineProperty(process, "platform", { value: realPlatform }); });
-
-  test("forwards macOS Option+S (including physical code) from native tabs & overlays to the main shell", () => {
-    Object.defineProperty(process, "platform", { value: "darwin" });
-    const sent: { channel: string; payload: unknown }[] = [];
-    const page = {
-      info: { tabId: 7, url: "https://app.slack.com/" },
-      view: { webContents: { isDestroyed: () => false, getURL: () => "https://app.slack.com/", isLoading: () => false } },
-    };
-    const self = Object.assign(Object.create(proto), {
-      disposed: false,
-      visibleId: 7,
-      popouts: new Map(),
-      win: { isDestroyed: () => false, focus: () => {}, webContents: { send: (channel: string, payload: unknown) => sent.push({ channel, payload }) } },
-      focusShell: () => {},
-    });
-    (self as { setCustomNavShortcuts(accels: readonly string[]): void }).setCustomNavShortcuts(["Alt+S", "F2"]);
-
-    let prevented = false;
-    handleInput.call(self, page, { preventDefault: () => { prevented = true; } }, {
-      type: "keyDown", key: "ß", code: "KeyS", meta: false, control: false, alt: true, shift: false, isAutoRepeat: false,
-    });
-    expect(prevented).toBe(true);
-    expect(sent).toEqual([{
-      channel: "helm-shell-shortcut",
-      payload: { key: "ß", code: "KeyS", metaKey: false, ctrlKey: false, altKey: true, shiftKey: false },
-    }]);
-
-    // Also works from Find overlay with standalone Function key
-    let overlayPrevented = false;
-    forwardOverlayShortcut.call(self, { preventDefault: () => { overlayPrevented = true; } }, {
-      type: "keyDown", key: "F2", code: "F2", meta: false, control: false, alt: false, shift: false, isAutoRepeat: false,
-    });
-    expect(overlayPrevented).toBe(true);
-    expect(sent).toHaveLength(2);
-    expect(sent[1]!.payload).toMatchObject({ key: "F2", code: "F2" });
   });
 });
 

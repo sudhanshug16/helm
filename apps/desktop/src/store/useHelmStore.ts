@@ -668,7 +668,7 @@ interface HelmStore extends Snapshot {
   popOutTarget(key: PopoutKey): Promise<void>;
   /** Close a target's pop-out window and show it in the main window again. */
   dockTarget(key: PopoutKey): Promise<void>;
-  /** Basic browser features (persisted via Electron BrowserStorage & ExtensionManager). */
+  /** Basic browser features (persisted by the native browser). */
   browserBookmarks: BrowserBookmark[];
   browserDownloads: BrowserDownloadItem[];
   /** Recently closed & auto-tidied regular browser tabs persisted on disk (drives unified History). */

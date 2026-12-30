@@ -17,7 +17,6 @@ import { execFile } from "node:child_process";
 import { homedir, release } from "node:os";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { scrubUserAgent } from "./browser-core";
 import { EVENTS, IPC } from "./channels";
 import { AppLinkClient, type AppCallHandlers } from "./app-link";
 import { ArdiaSetup, ardiaRuns, findArdiaApp, hasArdia, openArdiaCommand, runOpenCommand } from "./ardia-setup";
@@ -562,7 +561,6 @@ if (!app.requestSingleInstanceLock()) {
   });
 
   void app.whenReady().then(async () => {
-    app.userAgentFallback = scrubUserAgent(app.userAgentFallback);
     try { initDiagnostics(app.getPath("userData")); } catch { /* memory-only diagnostics */ }
     diag.info("app", "Helm Desktop launched", {
       version: app.getVersion(), packaged: app.isPackaged, platform: process.platform, arch: process.arch, osRelease: release(),

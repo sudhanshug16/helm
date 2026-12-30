@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { HubConfigSchema, newId, nowIso, type AgentId, type AgentRole, type HubStatus, type Task, type TaskId, type Thread, type ThreadId, helmAgentTemplate } from "@helm/protocol";
 import { TaskDetailDrawer } from "../components/TaskDetailDrawer";
-import { DeepLinkQueue, deepLinkFromArgv, normalizeDeepLink, registerHelmProtocol } from "../../electron/deep-links";
+import { deepLinkFromArgv, normalizeDeepLink, registerHelmProtocol } from "../../electron/deep-links";
 import { CopyDebugLinkButton } from "../components/CopyDebugLinkButton";
 import { copyChatDebugLink, hubUsable } from "../lib/chat-debug-link";
 import { installDeepLinkBridge, routeDeepLink } from "../lib/deep-links";
@@ -215,23 +215,12 @@ describe("helm://chat deep links", () => {
     expect(listener).toBeUndefined();
   });
 
-  test("Electron main: argv parsing, buffering until the shell is ready, and protocol registration policy", () => {
+  test("Electron main: argv parsing and protocol registration policy", () => {
     expect(deepLinkFromArgv(["/opt/Helm/helm", "--no-sandbox", `helm://chat/thread/${THREAD}`])).toBe(`helm://chat/thread/${THREAD}`);
     expect(deepLinkFromArgv(["helm", "helm://evil/x", "https://x"])).toBeUndefined();
+    expect(normalizeDeepLink("helm://chat/studio/app_1")).toBe("helm://chat/studio/app_1");
+    expect(normalizeDeepLink("javascript:alert(1)")).toBeUndefined();
     expect(normalizeDeepLink(`helm://chat/thread/${"a".repeat(2000)}`)).toBeUndefined();
-
-    const sent: string[] = [];
-    const queue = new DeepLinkQueue((url) => { sent.push(url); return true; });
-    expect(queue.push("helm://chat/studio/app_1")).toBe(true);
-    expect(queue.push("javascript:alert(1)")).toBe(false);
-    expect(sent).toEqual([]);
-    expect(queue.take()).toEqual(["helm://chat/studio/app_1"]);
-    queue.push(`helm://chat/thread/${THREAD}`);
-    expect(sent).toEqual([`helm://chat/thread/${THREAD}`]);
-    queue.reset();
-    queue.push("helm://chat/studio/app_2");
-    expect(sent).toHaveLength(1);
-    expect(queue.take()).toEqual(["helm://chat/studio/app_2"]);
 
     const registered: unknown[][] = [];
     const app = (isPackaged: boolean) => ({ isPackaged, setAsDefaultProtocolClient: (...args: unknown[]) => { registered.push(args); return true; } });

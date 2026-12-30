@@ -1,6 +1,5 @@
 /**
- * Pop-out windows: one shared, Electron-free model for Electron main (`BrowserManager`, `main.ts`) and the
- * React renderer. A pop-out is keyed by what it shows:
+ * Pop-out windows: the model behind them. A pop-out is keyed by what it shows:
  *
  * - `app:<appId>`: a Web App with every one of its tabs.
  * - `section:<section>`: a Helm section (`section:browser` owns every regular Browser tab; the others carry no tabs).

@@ -35,7 +35,6 @@ import { SettingsLayout, SETTINGS_TABS } from "../views/SettingsView";
 import { ShortcutsSettings } from "../views/ShortcutsSettings";
 import { click, installDom, type TestDom } from "./helpers/dom";
 import { storeHarness } from "./helpers/store";
-import { installMockElectron } from "./mock-electron";
 
 const { serverState, initial, renderState } = storeHarness();
 const role: AgentRole = { ...helmAgentTemplate(), id: newId("agent") as AgentId, createdAt: nowIso(), updatedAt: nowIso() };
@@ -287,84 +286,10 @@ describe("Memory moved into Settings", () => {
   });
 });
 
-describe("Electron shortcut forwarding (⌘\\, ⌃1–9, ⌥⌘↑↓, ⌘N, ⇧⌘U) & captureTabSnapshot", () => {
-  installMockElectron();
-
-  test("BrowserManager forwards navigation chords and captures tab snapshots cleanly", async () => {
+describe("⌘\\ from the streamed browser", () => {
+  test("isShellShortcut keeps the sidebar toggle for Helm", () => {
     expect(isShellShortcut({ key: "\\", metaKey: true, ctrlKey: false, altKey: false })).toBe(true);
     expect(isShellShortcut({ key: "\\", metaKey: false, ctrlKey: true, altKey: false })).toBe(true);
-
-    const { BrowserManager } = await import("../../electron/browser-manager");
-    const proto = BrowserManager.prototype as unknown as Record<string, (...args: unknown[]) => unknown>;
-    const realPlatform = process.platform;
-    Object.defineProperty(process, "platform", { value: "darwin" });
-    try {
-      const sent: { channel: string; payload: unknown }[] = [];
-      let shellFocused = 0;
-      const page = {
-        info: { tabId: 3, url: "https://example.com/" },
-        view: { webContents: { isDestroyed: () => false, getURL: () => "https://example.com/", isLoading: () => false } },
-      };
-      const self = Object.assign(Object.create(proto), {
-        disposed: false,
-        visibleId: 3,
-        popouts: new Map(),
-        win: {
-          isDestroyed: () => false,
-          webContents: {
-            isDestroyed: () => false,
-            focus: () => { shellFocused++; },
-            send: (channel: string, payload: unknown) => sent.push({ channel, payload }),
-          },
-        },
-        focus: { focusShell: () => { shellFocused++; } },
-      });
-
-      const sendKey = (input: Record<string, unknown>) => {
-        let prevented = false;
-        proto.handleInput!.call(self, page, { preventDefault: () => { prevented = true; } }, {
-          type: "keyDown", meta: false, control: false, alt: false, shift: false, isAutoRepeat: false, ...input,
-        });
-        return prevented;
-      };
-
-      expect(sendKey({ key: "\\", meta: true })).toBe(true);
-      expect(sendKey({ key: "2", control: true })).toBe(true); // ⌃2 sidebar jump
-      expect(sendKey({ key: "ArrowDown", meta: true, alt: true })).toBe(true); // ⌥⌘↓ step
-      expect(sendKey({ key: "]", meta: true, shift: true })).toBe(true); // ⇧⌘] step
-      expect(sendKey({ key: "n", meta: true })).toBe(true); // ⌘N new chat
-      expect(sendKey({ key: "u", meta: true, shift: true })).toBe(true); // ⇧⌘U next waiting
-      expect(sent.map((m) => (m.payload as { key: string }).key)).toEqual(["\\", "2", "ArrowDown", "]", "n", "u"]);
-      expect(shellFocused).toBeGreaterThanOrEqual(2);
-
-      // captureTabSnapshot captures a visible tab as a JPEG data URL and returns null when hidden or unknown.
-      let visible = true;
-      const fakeTab = {
-        info: { tabId: 9, url: "https://app.slack.com/" },
-        view: {
-          getVisible: () => visible,
-          webContents: {
-            isDestroyed: () => false,
-            capturePage: async () => ({ isEmpty: () => false, toJPEG: () => Buffer.from("fake-jpeg") }),
-          },
-        },
-      };
-      const captureHost = Object.assign(Object.create(proto), {
-        disposed: false,
-        tabs: new Map([[9, fakeTab]]),
-        popouts: new Map(),
-        win: { isDestroyed: () => false, webContents: {} },
-      });
-      captureHost.hostForSender = () => captureHost;
-      captureHost.hostForTab = () => captureHost;
-      const snap = await (proto.captureTabSnapshot!.call(captureHost, 9, undefined) as Promise<string | null>);
-      expect(snap).toBe(`data:image/jpeg;base64,${Buffer.from("fake-jpeg").toString("base64")}`);
-      visible = false;
-      expect(await (proto.captureTabSnapshot!.call(captureHost, 9, undefined) as Promise<string | null>)).toBeNull();
-      expect(await (proto.captureTabSnapshot!.call(captureHost, 999, undefined) as Promise<string | null>)).toBeNull();
-    } finally {
-      Object.defineProperty(process, "platform", { value: realPlatform });
-    }
   });
 });
 

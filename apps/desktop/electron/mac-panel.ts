@@ -1,6 +1,6 @@
 /**
- * Keeps Helm's floating macOS panels (Point & Ask, the Dictation Pill, notification banners, the
- * Clips camera bubble) from activating Helm when clicked.
+ * Keeps Helm's floating macOS panels (Point & Ask, the Dictation Pill, the Clips
+ * camera bubble) from activating Helm when clicked.
  *
  * Electron 45's `BrowserWindow({ type: "panel" })` is an `ElectronNSPanel`: an `NSWindow` subclass
  * (not `NSPanel`) that only fakes `NSWindowStyleMaskNonactivatingPanel` in `-styleMask`. On macOS 26+

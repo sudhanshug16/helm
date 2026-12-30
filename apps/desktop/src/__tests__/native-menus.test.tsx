@@ -1,6 +1,5 @@
 import { afterAll, afterEach, beforeAll, beforeEach, expect, test } from "bun:test";
 import { newId, nowIso, type AgentId, type Thread, type ThreadId, type WebApp } from "@helm/protocol";
-import type { BrowserWindow } from "electron";
 import { act } from "react";
 import { TopPlacesBar } from "../components/TopPlacesBar";
 import { WorkSidebarContent } from "../components/WorkSidebar";
@@ -8,9 +7,6 @@ import type { DesktopMenuInput } from "../lib/desktop-bridge";
 import { emptyPinnedPlacesState } from "../lib/places";
 import { useHelmStore } from "../store/useHelmStore";
 import { installDom, type TestDom } from "./helpers/dom";
-import { installMockElectron, mockMenuPopups } from "./mock-electron";
-
-installMockElectron();
 
 let dom: TestDom;
 let shown: DesktopMenuInput[];
@@ -54,20 +50,4 @@ test("right-clicking a chat row opens the OS menu with the actions that apply", 
   const { container } = await dom.mount(<WorkSidebarContent mode="docked" />);
   await rightClick(container.querySelector(`[data-sidebar-chat-row="${thread.id}"]`)!);
   expect(labels()).toEqual(["Open in split view", "Pin to top bar", "Move to top", "Mark as read", "Archive chat", "Remove from sidebar"]);
-});
-
-test("the OS menu answers with the picked item even when macOS reports the close first, else null", async () => {
-  const { popUpMenu } = await import("../../electron/native-menu");
-  const show = () => {
-    const answer = popUpMenu({} as BrowserWindow, { items: [{ id: "a", label: "A" }, { type: "separator" }], x: 1.4, y: 2.6 });
-    return { answer, popup: mockMenuPopups.at(-1)! };
-  };
-  const picked = show();
-  expect(picked.popup.options).toMatchObject({ x: 1, y: 3 });
-  (picked.popup.options!.callback as () => void)();
-  (picked.popup.template[0]!.click as () => void)();
-  expect(await picked.answer).toBe("a");
-  const dismissed = show();
-  (dismissed.popup.options!.callback as () => void)();
-  expect(await dismissed.answer).toBeNull();
 });

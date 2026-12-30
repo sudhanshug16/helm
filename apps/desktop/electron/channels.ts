@@ -94,7 +94,7 @@ export const IPC = {
   /** Shell → main: user-configured in-app navigation accelerators that native browser tabs & overlays must forward back to the shell. */
   navShortcutsSet: "helm:nav-shortcuts:set",
   tabBadge: "helm:tab:badge",
-  /** Tab preload → main (sync): Helm's focus state for the page that is starting (see tab-focus-state.ts). */
+  /** Tab preload → main (sync): Helm's focus state for the page that is starting. */
   tabFocusQuery: "helm:tab:focus-query",
   appBadge: "helm:app:badge",
   dictationConfigureShortcut: "helm:dictation:configure-shortcut",

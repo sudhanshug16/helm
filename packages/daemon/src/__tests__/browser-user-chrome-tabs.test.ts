@@ -18,7 +18,7 @@ afterAll(async () => {
 
 const call = (name: string, args: Record<string, unknown> = {}) => t.rpc("tools.call", { name, arguments: args, asRole: role });
 
-/** A fake Helm Desktop pod bridge: one owner Slack tab; opens / closes agent tabs like BrowserManager. */
+/** A fake Helm Desktop pod bridge: one owner Slack tab; opens / closes agent tabs. */
 async function fakeDesktop(browser = HELM_DESKTOP_BROWSER, firstId = 50) {
   const received: ChromeExtMessage[] = [];
   const ws = new WebSocket(`${t.url.replace(/^http/, "ws")}/ws/chrome-ext`);

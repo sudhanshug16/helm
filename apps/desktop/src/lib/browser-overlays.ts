@@ -1,21 +1,16 @@
 /**
- * Floating browser chrome over Helm Desktop's native tab viewport (Electron-free; shared by the
- * shell renderer and the main process).
+ * Floating browser chrome over Helm Desktop's native tab viewport.
  *
  * A native `WebContentsView` always paints above the shell's DOM, so shell popovers laid over the
  * page (Omnibox suggestions, Find, the agent status pill) would be hidden behind it. Laying them out
  * in-flow instead shifted the page every time one appeared. In Helm Desktop they are rendered
- * into small transparent overlay `WebContentsView`s stacked above every tab (see
- * `electron/chrome-overlay.ts`), positioned from the shell's layout. The shell keeps owning the
+ * into small transparent overlay `WebContentsView`s stacked above every tab, positioned from the shell's layout. The shell keeps owning the
  * state and logic; an overlay is a remote rendering surface that reports user actions back.
  * Without a native overlay API, the same components render as `position: absolute` DOM popovers.
  * Either way, nothing is ever laid out in-flow above the page: zero layout shift.
  */
 
 export type OverlaySlot = "omnibox" | "find" | "status";
-export const OVERLAY_SLOTS: readonly OverlaySlot[] = ["omnibox", "find", "status"];
-/** Slots that take real keyboard focus (Find has its own input). The others never keep focus. */
-export const FOCUSABLE_OVERLAY_SLOTS: ReadonlySet<OverlaySlot> = new Set<OverlaySlot>(["find"]);
 
 export interface OverlayRect { x: number; y: number; width: number; height: number }
 
@@ -55,9 +50,6 @@ export type StatusOverlayAction = { type: "toggle" };
 export type OverlayAction = OmniboxOverlayAction | FindOverlayAction | StatusOverlayAction;
 /** Main → shell: a user action inside an overlay. */
 export interface DesktopOverlayActionEvent { slot: OverlaySlot; action: OverlayAction }
-
-export const isOverlaySlot = (value: unknown): value is OverlaySlot =>
-  typeof value === "string" && (OVERLAY_SLOTS as readonly string[]).includes(value);
 
 const MAX_QUERY = 1000;
 const MAX_ITEMS = 20;

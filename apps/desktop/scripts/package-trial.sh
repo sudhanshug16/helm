@@ -12,7 +12,7 @@ git diff --quiet "v$version" HEAD -- scripts/helm-mac-panel.mm scripts/helm-modi
   || { echo "The Swift helpers changed since v$version; use a newer Helm.app." >&2; exit 1; }
 export HELM_BUILD_VERSION=$version TMPDIR=$cache/helm-ardia/macapp/tmp; mkdir -p "$TMPDIR"  # /tmp is too small for Electron
 export VITE_HELM_PORT=4244
-bun scripts/prepare-extensions.ts; bun run build >/dev/null 2>&1
+bun run build >/dev/null 2>&1
 bun build electron/trial.ts --target=node --external=electron --outfile=dist-electron/trial.cjs --format=cjs >/dev/null
 # The window must never reach the installed Helm: it would show and change the real data.
 if grep -rqE 'https?://(127\.0\.0\.1|localhost):4242' dist dist-electron/main.cjs || ! grep -rq 4244 dist/assets; then

@@ -48,10 +48,8 @@ mac:
   entitlementsInherit: assets/entitlements.mac.plist
   notarize: false
   # @electron/osx-sign checks `isBinaryFile()` rather than Mach-O headers, which would otherwise
-  # invoke `codesign --timestamp` sequentially on hundreds of static assets (e.g. uBlock Origin's
-  # 270+ PNGs/WOFF2s/WASMs). They are still integrity-sealed by Helm.app's CodeResources.
+  # invoke `codesign --timestamp` sequentially on every static asset. They are still integrity-sealed by Helm.app's CodeResources.
   signIgnore:
-    - /Contents/Resources/extensions/
     - "\\.(png|ico|icns|jpg|jpeg|gif|webp|woff2?|ttf|otf|wasm|pak|dat|bin|asar)$"
   extendInfo:
     # Only a menu bar item: no Dock icon, except while the setup window is open.

@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { newId, nowIso, PodBrowserTab, type AgentId, type AgentRole, type WebApp, helmAgentTemplate } from "@helm/protocol";
 import {
@@ -20,7 +20,6 @@ import { emptyPinnedPlacesState } from "../lib/places";
 import { navScopeLock, useHelmStore, type HelmState } from "../store/useHelmStore";
 import { BrowserView } from "../views/BrowserView";
 import { storeHarness } from "./helpers/store";
-import { installMockElectron } from "./mock-electron";
 
 const HELM_ROLE = helmAgentTemplate();
 const { serverState, initial, renderState } = storeHarness();
@@ -155,84 +154,10 @@ describe("Flat unambiguous ⌘1–9 (Places) vs ⌃1–9 (Sidebar Tabs & Chats)"
   });
 });
 
-describe("Electron BrowserManager.handleInput shortcut & modifier forwarding", () => {
-  installMockElectron();
-  let proto: Record<string, (...args: unknown[]) => unknown>;
-  const realPlatform = process.platform;
-  beforeAll(async () => {
-    const { BrowserManager } = await import("../../electron/browser-manager");
-    proto = BrowserManager.prototype as unknown as Record<string, (...args: unknown[]) => unknown>;
-  });
-  afterAll(() => { Object.defineProperty(process, "platform", { value: realPlatform }); });
-
-  function harness(platform: "darwin" | "linux") {
-    Object.defineProperty(process, "platform", { value: platform });
-    const sent: { channel: string; payload: unknown }[] = [];
-    let shellFocused = 0;
-    let stopped = 0;
-    const page = {
-      info: { tabId: 7, url: "https://example.com/" },
-      view: { webContents: { isDestroyed: () => false, getURL: () => "https://example.com/", isLoading: () => true, stop: () => { stopped++; } } },
-    };
-    const self = Object.assign(Object.create(proto), {
-      disposed: false,
-      visibleId: 7,
-      popouts: new Map(),
-      win: {
-        isDestroyed: () => false,
-        webContents: {
-          isDestroyed: () => false,
-          focus: () => { shellFocused++; },
-          send: (channel: string, payload: unknown) => sent.push({ channel, payload }),
-        },
-      },
-      focus: { focusShell: () => { shellFocused++; } },
-    });
-    const press = (input: Record<string, unknown>) => {
-      let prevented = false;
-      proto.handleInput!.call(self, page, { preventDefault: () => { prevented = true; } }, {
-        type: "keyDown", meta: false, control: false, alt: false, shift: false, isAutoRepeat: false, ...input,
-      });
-      return prevented;
-    };
-    return { self, sent, press, shellFocused: () => shellFocused, stopped: () => stopped };
-  }
-
-  test("macOS: bare ⌘ and bare ⌃ keyDown/keyUp are both mirrored cleanly to the shell, never prevented", () => {
-    const h = harness("darwin");
-    expect(h.press({ key: "Meta", meta: true })).toBe(false);
-    expect(h.press({ key: "Meta", meta: true, isAutoRepeat: true })).toBe(false);
-    expect(h.press({ type: "keyUp", key: "Meta", meta: false })).toBe(false);
-    expect(h.press({ key: "Control", control: true })).toBe(false);
-    expect(h.press({ type: "keyUp", key: "Control", control: false })).toBe(false);
-    expect(h.sent).toEqual([
-      { channel: "helm-shell-shortcut", payload: { key: "Meta", metaKey: true, ctrlKey: false, altKey: false, shiftKey: false, kind: "keydown" } },
-      { channel: "helm-shell-shortcut", payload: { key: "Meta", metaKey: false, ctrlKey: false, altKey: false, shiftKey: false, kind: "keyup" } },
-      { channel: "helm-shell-shortcut", payload: { key: "Control", metaKey: false, ctrlKey: true, altKey: false, shiftKey: false, kind: "keydown" } },
-      { channel: "helm-shell-shortcut", payload: { key: "Control", metaKey: false, ctrlKey: false, altKey: false, shiftKey: false, kind: "keyup" } },
-    ]);
-    expect(h.shellFocused()).toBe(0);
-  });
-
-  test("Linux: bare Ctrl keyDown/keyUp is mirrored; Meta is ignored", () => {
-    const h = harness("linux");
-    expect(h.press({ key: "Control", control: true })).toBe(false);
-    expect(h.press({ key: "Control", control: true, isAutoRepeat: true })).toBe(false);
-    expect(h.press({ type: "keyUp", key: "Control", control: false })).toBe(false);
-    expect(h.press({ key: "Meta", meta: true })).toBe(false);
-    expect(h.sent).toEqual([
-      { channel: "helm-shell-shortcut", payload: { key: "Control", metaKey: false, ctrlKey: true, altKey: false, shiftKey: false, kind: "keydown" } },
-      { channel: "helm-shell-shortcut", payload: { key: "Control", metaKey: false, ctrlKey: false, altKey: false, shiftKey: false, kind: "keyup" } },
-    ]);
-  });
-
-  test("plain Escape stays with the page; ⌘Escape is forwarded", () => {
-    const h = harness("darwin");
-    expect(h.press({ key: "Escape" })).toBe(false);
-    expect(h.stopped()).toBe(1);
+describe("shortcut & modifier handling in the shell", () => {
+  test("plain Escape does not step up; ⌘Escape does", () => {
     const { get } = liveShell({ section: "browser" });
-    expect(handleScopeStepUpShortcut(h.sent[0]!.payload as typeof plainEsc, get(), true)).toBe(false);
-    expect(h.press({ key: "Escape", meta: true })).toBe(true);
+    expect(handleScopeStepUpShortcut(plainEsc, get(), true)).toBe(false);
     expect(handleScopeStepUpShortcut(cmdEsc, get(), true)).toBe(true);
   });
 

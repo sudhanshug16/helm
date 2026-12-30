@@ -1,6 +1,4 @@
 import { describe, expect, test } from "bun:test";
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
 import { newId, nowIso, PodBrowserTab, type ThreadId, type ThreadMessage, type WebApp } from "@helm/protocol";
 import { currentTab, formatMessageWithTabContext, isShellShortcut, parseMessageTabContext } from "../lib/browser";
@@ -60,9 +58,6 @@ describe("browser shortcuts and tab helpers", () => {
   test("⌘T / ⌘W / ⌘L reach the shell from the page, but not with Shift", () => {
     for (const key of ["t", "w", "l", "T"]) expect(isShellShortcut({ key, metaKey: true, ctrlKey: false, altKey: false })).toBe(true);
     expect(isShellShortcut({ key: "t", metaKey: true, ctrlKey: false, altKey: false, shiftKey: true })).toBe(false);
-    const manager = readFileSync(join(import.meta.dir, "..", "..", "electron/browser-manager.ts"), "utf8");
-    expect(manager).toContain("const BROWSER_SHELL_SHORTCUT = /^[twlfdgy]$/i;");
-    expect(manager).toContain("BROWSER_SHELL_SHORTCUT.test(input.key)");
   });
 
   test("currentTab follows the Web App in app mode and the active non-app tab in Browser", () => {

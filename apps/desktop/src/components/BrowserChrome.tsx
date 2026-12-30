@@ -165,7 +165,7 @@ export function FindBar({ tabId, stageRef }: { tabId?: number; stageRef: RefObje
   return null;
 }
 
-/** Floating bottom-left hover-link URL preview pill (absolute overlay — zero layout shift; native tabs also paint a fixed Shadow DOM pill inside `tab-preload.ts`). */
+/** Floating bottom-left hover-link URL preview pill (absolute overlay — zero layout shift). */
 export function TargetUrlBar() {
   const targetUrl = useHelmStore((state) => state.browserTargetUrl);
   if (!targetUrl) return null;

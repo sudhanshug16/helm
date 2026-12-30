@@ -213,7 +213,7 @@ export class PlaywrightPod {
             break;
           }
           case "select":
-            // Same in-page matcher as the CDP / Electron runners (exact value, exact label, then
+            // Same in-page matcher as the CDP browser and the Ardia plugin (exact value, exact label, then
             // case-insensitive) with an options-listing error; `locator.selectOption` would instead
             // wait out the whole timeout on a near-miss like "Cancelled" vs "Canceled".
             await page.evaluate(findRef(a.ref, domSelectBody(a.value)));

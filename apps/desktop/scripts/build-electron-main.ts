@@ -1,8 +1,7 @@
 /**
  * Bundles the Electron main process (`electron/main.ts` → `dist-electron/main.cjs`).
  *
- * Same output as `bun build --target=node --format=cjs --external=electron
- * --external=playwright-core`, plus:
+ * Same output as `bun build --target=node --format=cjs --external=electron`, plus:
  * - `__HELM_SENTRY_DSN__` is replaced with `HELM_SENTRY_DSN` from the build
  *   environment (the release workflow passes `secrets.SENTRY_DSN`; empty for
  *   local builds, which keeps crash reporting off unless set at runtime).
@@ -38,7 +37,7 @@ if (import.meta.main) {
     naming: "main.cjs",
     target: "node",
     format: "cjs",
-    external: ["electron", "playwright-core"],
+    external: ["electron"],
     define: mainBuildDefines(),
     sourcemap: withMaps ? "external" : "none",
   });

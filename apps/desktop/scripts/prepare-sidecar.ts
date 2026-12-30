@@ -17,7 +17,6 @@
 import { createHash } from "node:crypto";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, statSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
-import { prepareBundledExtensions } from "./prepare-extensions";
 
 export const SIDECAR_TARGETS = {
   "darwin-arm64": "bun-darwin-arm64",
@@ -194,7 +193,4 @@ if (import.meta.main) {
 
   for (const name of MAC_SWIFT_HELPERS) buildMacBinary(name, swiftHelperPlan(name, target), target);
   buildMacBinary(MAC_PANEL_ADDON, macPanelAddonPlan(target), target);
-
-  // Bundle pre-installed browser extensions (uBlock Origin) into resources/extensions/ for extraResources.
-  await prepareBundledExtensions(DESKTOP_DIR);
 }
