@@ -465,4 +465,18 @@ describe("starting while the microphone is still opening", () => {
     expect(rec.isDictationRecording()).toBe(true);
     await rec.cancelDictation();
   });
+
+  test("a recording that begins says so at once, with its microphone: an older phase would tell the field that it ended", async () => {
+    const rec = await import("../lib/dictation-recorder");
+    micGate = Promise.resolve();
+    await rec.startDictation();
+    await rec.cancelDictation();
+    const seen: [string, boolean][] = [];
+    const off = rec.subscribeDictationState((next) => { seen.push([next.phase, !!next.mic]); });
+    seen.length = 0;
+    await rec.startDictation();
+    off();
+    await rec.cancelDictation();
+    expect(seen[0]).toEqual(["listening", true]);
+  });
 });

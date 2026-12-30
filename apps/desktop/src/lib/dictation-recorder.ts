@@ -816,7 +816,6 @@ async function openSession(options: DictationStartOptions, aborted: () => boolea
   };
   active = session;
   if (graph) session.pcmTap = attachPcmTap(graph, (pcm) => onPcmFrame(session, pcm));
-  emitMic();
 
   // Vaani safety rule: if the microphone disconnects mid-recording, switch back to the setup default when
   // the graph allows it, else stop cleanly and preserve spooled audio + text.
@@ -867,7 +866,8 @@ async function openSession(options: DictationStartOptions, aborted: () => boolea
   };
 
   recorder.start(2000);
-  emit({ phase: "listening", level: 0.1, durationMs: 0, detail: "Listening", lastError: undefined });
+  // With the mic in one step: the phase before this one tells a field that its dictation ended.
+  emit({ phase: "listening", level: 0.1, durationMs: 0, detail: "Listening", lastError: undefined, mic: buildMicState() });
 }
 
 export async function cancelDictation(): Promise<void> {
