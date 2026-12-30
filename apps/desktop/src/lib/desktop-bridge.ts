@@ -596,7 +596,7 @@ export interface HelmDesktopBridge {
     isFullScreen?(): Promise<boolean>;
     onFullScreenChange?(listener: (fullScreen: boolean) => void): () => void;
   };
-  /** Set Helm's own OS Dock / app badge count (kept strictly for Helm's own attention count, never mixed with Web Apps). */
+  /** How many chats have something new; shown on the menu bar item. */
   setAppBadge?(count: number): void;
   /** Validate (and optionally open in the system browser) an http(s) URL without credentials. */
   externalUrl(url: string, open: boolean): Promise<void>;
@@ -697,5 +697,5 @@ export function desktopPlatform(): "mac" | "desktop" | "web" {
 }
 
 /** The parts the hidden page has (`electron/preload.ts`). The others belonged to the window Helm had before Ardia. */
-export type HiddenPageBridge = Pick<HelmDesktopBridge, "platform" | "pods" | "updates" | "dictation" | "clips" | "telemetry" | "ardia" | "pointAsk" | "notice">
+export type HiddenPageBridge = Pick<HelmDesktopBridge, "platform" | "pods" | "updates" | "dictation" | "clips" | "telemetry" | "ardia" | "pointAsk" | "notice" | "setAppBadge">
   & { permissions: Pick<DesktopPermissionsApi, "getSnapshot" | "requestOs" | "openOsSettings"> };

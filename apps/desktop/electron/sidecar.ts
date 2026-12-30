@@ -390,6 +390,8 @@ export class Sidecar {
   /** The app is quitting: nothing is started any more. */
   private closing = false;
   private managed?: Managed;
+  /** This app started the helmd that runs, and stops it when it quits. */
+  get owns(): boolean { return !!this.managed && !this.managed.exited; }
   private queue: Promise<unknown> = Promise.resolve();
   private readonly port: number;
   private readonly findBinary: () => string | undefined;

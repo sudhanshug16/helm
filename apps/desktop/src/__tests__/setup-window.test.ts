@@ -202,7 +202,7 @@ test("an Ardia that doesn't open is said in the window", async () => {
 });
 
 test("the menu bar item has six things and no way to a window of Helm's", () => {
-  const host = { appRoot: "", view: () => undefined, engine: () => ready, connected: () => true, opensAtLogin: () => true, setOpensAtLogin() {}, openArdia() {}, setUp() {}, quit() {},
+  const host = { appRoot: "", view: () => undefined, engine: () => ready, connected: () => true, opensAtLogin: () => true, setOpensAtLogin() {}, openArdia() {}, setUp() {}, quit() {}, unread: () => 0,
     clip: () => undefined, recordClip() {}, clipCommand() {}, unsentClips: () => 0, showUnsentClips() {},
     hotkey: () => ({ shortcut: "RightOption", state: "on" as const }), fixHotkey() {} };
   expect(trayTemplate(host).flatMap((item) => item.label ?? [])).toEqual(["Helm is running", "Record a Clip…", "Open Ardia", "Set Up…", "Open at Login", "Quit Helm"]);
@@ -213,7 +213,7 @@ test("the menu bar item has six things and no way to a window of Helm's", () => 
 
 test("a dictation key that doesn't work is said in the menu bar item, in one line that helps", () => {
   let pressed = 0;
-  const host = { appRoot: "", view: () => undefined, engine: () => ready, connected: () => true, opensAtLogin: () => undefined, setOpensAtLogin() {}, openArdia() {}, setUp() {}, quit() {}, fixHotkey: () => { pressed++; },
+  const host = { appRoot: "", view: () => undefined, engine: () => ready, connected: () => true, opensAtLogin: () => undefined, setOpensAtLogin() {}, openArdia() {}, setUp() {}, quit() {}, unread: () => 0, fixHotkey: () => { pressed++; },
     clip: () => undefined, recordClip() {}, clipCommand() {}, unsentClips: () => 0, showUnsentClips() {} };
   const lines = (hotkey: DictationHotkey) => trayTemplate({ ...host, hotkey: () => hotkey }).flatMap((item) => item.label ?? []);
   const key = process.platform === "darwin" ? "Right Option" : "Right Alt";
@@ -230,7 +230,7 @@ test("a dictation key that doesn't work is said in the menu bar item, in one lin
 
 test("the menu bar item shows a recording, with Stop at the top, and recordings that were not sent", () => {
   const pressed: string[] = [];
-  const host = { appRoot: "", view: () => undefined, engine: () => ready, connected: () => true, opensAtLogin: () => undefined, setOpensAtLogin() {}, openArdia() {}, setUp() {}, quit() {},
+  const host = { appRoot: "", view: () => undefined, engine: () => ready, connected: () => true, opensAtLogin: () => undefined, setOpensAtLogin() {}, openArdia() {}, setUp() {}, quit() {}, unread: () => 0,
     recordClip() {}, clipCommand: (action: string) => { pressed.push(action); }, unsentClips: () => 0, showUnsentClips() {}, hotkey: () => ({ shortcut: "RightOption", state: "on" as const }), fixHotkey() {} };
   const labels = (clip: DesktopClipHudState) => trayTemplate({ ...host, clip: () => clip }).flatMap((item) => item.label ?? []);
   expect(labels({ phase: "recording", durationMs: 1000 })).toEqual(["Recording a clip", "Stop Recording", "Pause", "Discard Recording", "Open Ardia", "Set Up…", "Quit Helm"]);
@@ -238,7 +238,9 @@ test("the menu bar item shows a recording, with Stop at the top, and recordings 
   for (const phase of ["starting", "countdown"] as const) expect(labels({ phase })).toEqual(["Recording a clip", "Stop Recording", "Discard Recording", "Open Ardia", "Set Up…", "Quit Helm"]);
   for (const item of trayTemplate({ ...host, clip: () => ({ phase: "recording" }) }).slice(2, 5)) (item.click as () => void)();
   expect(pressed).toEqual(["stop", "toggle-pause", "cancel"]);
-  expect([undefined, { phase: "countdown", countdown: 2 }, { phase: "recording", durationMs: 65_400 }, { phase: "paused", durationMs: 3000 }].map((clip) => trayTitle(clip as never))).toEqual(["", "2…", "● 1:05", "Paused 0:03"]);
+  expect([undefined, { phase: "countdown", countdown: 2 }, { phase: "recording", durationMs: 65_400 }, { phase: "paused", durationMs: 3000 }].map((clip) => trayTitle(clip as never, 4))).toEqual(["4", "2…", "● 1:05", "Paused 0:03"]);
+  // Otherwise only how many chats have something new, if any.
+  expect([trayTitle(undefined, 0), trayTitle(undefined, 250)]).toEqual(["", "99+"]);
   expect(trayTemplate({ ...host, clip: () => undefined, unsentClips: () => 2 }).flatMap((item) => item.label ?? [])).toContain("Show 2 Recordings Not in Clips Yet");
 });
 

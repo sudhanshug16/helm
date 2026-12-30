@@ -12,7 +12,7 @@ import type { SetupAction } from "../src/lib/setup-state";
 import { hasModifier, isSingleModifierShortcut } from "../src/lib/shortcut-recorder";
 import { convertSlackDeepLink } from "../src/lib/web-app-routing";
 import { parseChatDebugUri } from "@helm/protocol";
-import { BrowserWindow, Menu, Notification, app, clipboard, ipcMain, nativeTheme, session, shell, webContents } from "electron";
+import { BrowserWindow, Menu, Notification, app, clipboard, dialog, ipcMain, nativeTheme, session, shell, webContents } from "electron";
 import { execFile } from "node:child_process";
 import { homedir, release } from "node:os";
 import { existsSync } from "node:fs";
@@ -35,6 +35,7 @@ import { helmdCloudFolder, pageCalls } from "./page-calls";
 import { PermissionsManager } from "./permissions-manager";
 import { readOwnerToken, readSharedPodConfig, writeSharedPodConfig } from "./pods";
 import { ensureCliInPathAuto, getCliInstallStatus, installCliInPath } from "./cli-install";
+import { chatsAtWork, quitQuestion } from "./quit-check";
 import { SetupController } from "./setup";
 import { LOCAL_PORT, Sidecar, findBundledHelmdBinary, findHelmdBinary, localUrl } from "./sidecar";
 import { ScreenPointManager } from "./screen-point";
@@ -61,6 +62,8 @@ let tray: ArdiaTray | undefined;
 let appLink: AppLinkClient | undefined;
 let setup: SetupController | undefined;
 let quitting = false;
+/** Chats with something new, and questions for a secret. */
+let unread = 0;
 /** An update is being installed: no new recording until the restart. */
 let updating = false;
 
@@ -242,6 +245,7 @@ function createPage(): BrowserWindow {
     // A recording ends with the page: give Escape and the display's sleep back, and take the pill away.
     dictationManager?.updateHud({ phase: "idle", level: 0, durationMs: 0 });
     clipsManager?.updateHud({ phase: "idle" });
+    unread = 0;
     for (const answer of pageAnswers.values()) answer({ ok: false, error: "Helm had to start its recorder again. Try once more." });
     if (reason !== "clean-exit") again(reason);
   });
@@ -390,6 +394,11 @@ function registerIpc(): void {
   });
 
   registerTelemetryIpc(handle, telemetry);
+  ipcMain.on(IPC.appBadge, (event, count) => {
+    if (!fromPage(event) || !Number.isSafeInteger(count) || count === unread) return;
+    unread = Math.max(0, count);
+    tray?.refresh();
+  });
   handle(IPC.podsRead, () => readSharedPodConfig());
   handle(IPC.podsWrite, (configJson: unknown) => {
     if (typeof configJson !== "string") throw new Error("Invalid pod config.");
@@ -458,6 +467,22 @@ function registerIpc(): void {
   ipcMain.handle(IPC.screenPointInvoke, (event, payload) => screenPointManager?.handleInvoke(event.sender, payload));
 }
 
+let askingToQuit = false;
+/** Quit, chosen by the person. A logout or an update doesn't come through here and is never held up. */
+async function quitFromMenu(): Promise<void> {
+  if (askingToQuit) return;
+  askingToQuit = true;
+  try {
+    const chats = sidecar.owns ? await chatsAtWork(localUrl(), readOwnerToken()) : 0;
+    if (chats) {
+      app.focus({ steal: true });
+      const { response } = await dialog.showMessageBox({ type: "none", buttons: ["Quit", "Cancel"], defaultId: 1, cancelId: 1, ...quitQuestion(chats) });
+      if (response !== 0) return;
+    }
+    app.quit();
+  } finally { askingToQuit = false; }
+}
+
 /* --------------------------------- lifecycle -------------------------------- */
 
 const updateQuitHold = createQuitHold({ quitting: () => quitting, quit: () => app.quit() });
@@ -486,7 +511,7 @@ const canOpenAtLogin = () => app.isPackaged && process.platform === "darwin";
 /** The menus only matter while the setup window is in front: copy, paste, close, quit. */
 function buildMenu(): void {
   Menu.setApplicationMenu(process.platform !== "darwin" ? null : Menu.buildFromTemplate([
-    { label: app.name, submenu: [{ role: "about" }, { type: "separator" }, { role: "hide" }, { role: "hideOthers" }, { type: "separator" }, { role: "quit" }] },
+    { label: app.name, submenu: [{ role: "about" }, { type: "separator" }, { role: "hide" }, { role: "hideOthers" }, { type: "separator" }, { label: "Quit Helm", accelerator: "Command+Q", click: () => { void quitFromMenu(); } }] },
     { role: "editMenu" },
     { label: "Window", submenu: [{ role: "close" }, { role: "minimize" }] },
   ]));
@@ -624,7 +649,8 @@ if (!app.requestSingleInstanceLock()) {
       recordClip: openRecorder, clipCommand: (action) => clipsManager?.command(action),
       showUnsentClips: () => { if (clipsManager) void shell.openPath(clipsManager.spoolsDir); },
       setUp: () => { void setup?.refresh().then(() => setup?.show(true)); },
-      quit: () => app.quit(),
+      quit: () => { void quitFromMenu(); },
+      unread: () => unread,
     });
     appLink = new AppLinkClient({
       url: localUrl(), version: app.getVersion(), platform: process.platform, token: () => readOwnerToken(), key: () => ardia?.key,

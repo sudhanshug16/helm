@@ -2,6 +2,7 @@
  * The Helm app's hidden page. Nobody sees it. It exists because recording a microphone needs a page, and because
  * dictation, Ask Helm and the app's updates talk to helmd through the store.
  */
+import { dockBadgeCount } from "./lib/attention";
 import { installArdiaApp } from "./lib/ardia-app";
 import { getDesktopBridge } from "./lib/desktop-bridge";
 import { clipCommand, recoverClips } from "./lib/clip-recorder";
@@ -48,6 +49,7 @@ const helmdHere = ({ mode, streamOnline }: Pick<ReturnType<typeof useHelmStore.g
 setInterval(() => { if (helmdHere(useHelmStore.getState())) void recoverClips(); }, 5 * 60_000);
 
 let session = -1;
+let shownUnread = 0;
 useHelmStore.subscribe((state, before) => {
   if (state.mode === "live" && state.session !== session) {
     session = state.session;
@@ -55,6 +57,9 @@ useHelmStore.subscribe((state, before) => {
   } else if (state.roles !== before.roles || state.defaultRoleId !== before.defaultRoleId) void syncPointAsk();
   // helmd is here: at the start, and each time it comes back.
   if (helmdHere(state) && !helmdHere(before)) void recoverClips();
+  // Quiet on the menu bar item, as the app has no Dock icon to put it on.
+  const unread = state.mode === "live" ? dockBadgeCount({ ...state, webApps: [] }) : 0;
+  if (unread !== shownUnread) { shownUnread = unread; getDesktopBridge()?.setAppBadge?.(unread); }
   if (state.notices.length) {
     for (const text of state.notices) getDesktopBridge()?.notice?.(text);
     useHelmStore.setState({ notices: [], noticeActions: [] });

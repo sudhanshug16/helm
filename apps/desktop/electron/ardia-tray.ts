@@ -27,12 +27,14 @@ export interface ArdiaTrayHost {
   unsentClips: () => number;
   showUnsentClips: () => void;
   quit: () => void;
+  /** Chats with something new. */
+  unread: () => number;
 }
 
 const clock = (ms = 0) => `${Math.floor(ms / 60_000)}:${String(Math.floor(ms / 1000) % 60).padStart(2, "0")}`;
-/** Beside the menu bar item while a clip is recorded, so that it is always plain to see. */
-export function trayTitle(clip: DesktopClipHudState | undefined): string {
-  if (!clip) return "";
+/** Beside the menu bar item: a clip being recorded, so that it is always plain to see, or how many chats have something new. */
+export function trayTitle(clip: DesktopClipHudState | undefined, unread: number): string {
+  if (!clip) return unread > 99 ? "99+" : unread ? String(unread) : "";
   if (clip.phase === "starting") return "…";
   if (clip.phase === "countdown") return `${clip.countdown ?? ""}…`;
   return clip.phase === "paused" ? `Paused ${clock(clip.durationMs)}` : `● ${clock(clip.durationMs)}`;
@@ -89,9 +91,9 @@ export class ArdiaTray {
   }
   refresh(): void {
     if (this.tray.isDestroyed()) return;
-    const title = trayTitle(this.host.clip());
-    this.tray.setTitle(title, { fontType: "monospacedDigit" });
-    this.tray.setToolTip(title ? `Helm: ${title}` : "Helm");
+    const clip = this.host.clip(), title = trayTitle(clip, this.host.unread());
+    this.tray.setTitle(title && ` ${title}`, { fontType: "monospacedDigit" });
+    this.tray.setToolTip(!title ? "Helm" : clip ? `Helm: ${title}` : `Helm: ${title} new`);
     // Only when an item changed: a new menu closes the one the person has open, and the time changes every second.
     const template = trayTemplate(this.host), shown = JSON.stringify(template);
     if (shown !== this.shown) { this.shown = shown; this.tray.setContextMenu(Menu.buildFromTemplate(template)); }
