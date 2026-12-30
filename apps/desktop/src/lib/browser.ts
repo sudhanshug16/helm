@@ -1,20 +1,5 @@
 import type { PodBrowserTab, WebApp } from "@helm/protocol";
 
-/** `http(s)://pod:port` → `ws(s)://pod:port/api/dictation/stream[?token=…]`. */
-export function buildDictationStreamUrl(origin: string, token?: string): string {
-  return buildPodWsUrl(origin, "/api/dictation/stream", token);
-}
-
-function buildPodWsUrl(origin: string, path: string, token?: string): string {
-  const url = new URL(origin);
-  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
-  url.pathname = `${url.pathname.replace(/\/+$/, "")}${path}`;
-  url.search = "";
-  url.hash = "";
-  const base = url.toString();
-  return token ? `${base}?token=${encodeURIComponent(token)}` : base;
-}
-
 /** Hostname for compact pills (`https://app.slack.com/client` → `app.slack.com`). */
 export function urlHost(value: string): string {
   try {

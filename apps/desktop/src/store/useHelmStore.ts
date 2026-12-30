@@ -17,7 +17,6 @@ import {
   candidateUrls, hostOf, isLoopbackUrl, latencyText, loadPodConfig, mergePodsIntoConfig, probePod, probePods, readCachedPodConfig,
   probeUntilFastest, savePodConfig, selectFastest, tokenForPod, type PodMode, type PodProbe, type SharedPodConfig,
 } from "../lib/pod-config";
-import { buildDictationStreamUrl } from "../lib/browser";
 import { desktopLocalPod, LOCAL_POD_URL, readLocalPodAutoStart, saveLocalPodAutoStart, type LocalPodRuntime, type LocalPodStatus } from "../lib/local-pod";
 import { popoutTargetFromSearch, type PopoutTarget } from "../lib/popout";
 import { waitingThreadFor } from "../lib/attention";
@@ -126,11 +125,6 @@ const clearedView = () => ({
 });
 
 export type ProjectModalState = { mode: "create" } | { mode: "edit"; id: ProjectId };
-
-/** WebSocket URL for the connected pod's live dictation stream (token appended when the pod needs one). */
-export function dictationStreamUrl(state: Pick<HelmState, "origin" | "podConfig">): string {
-  return buildDictationStreamUrl(state.origin, tokenForPod(state.podConfig, state.origin));
-}
 
 /** Page size for `threads.messages` (newest first). */
 export const MESSAGE_PAGE = 100;

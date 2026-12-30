@@ -1039,7 +1039,7 @@ export function DictationSettings() {
               checked={config.recognitionHints !== false}
               onChange={(recognitionHints) => void action.run(() => savePatch({ recognitionHints }))}
               label="Vocabulary recognition hints"
-              description="Feed Personal Dictionary to Gemini customVocabulary & Sarvam keyterms"
+              description="Feed Personal Dictionary to Gemini customVocabulary"
             />
             <div className="flex items-center gap-1.5">
               <input
@@ -1177,7 +1177,7 @@ export function DictationSettings() {
           <div className="flex flex-col gap-2">
             <div className="flex items-center justify-between">
               <h4 className="text-xs font-semibold text-fg">Personal Dictionary</h4>
-              <span className="text-2xs text-fg-3">Used by Gemini customVocabulary, Sarvam keyterms, Polish &amp; agents (<span className="font-mono">helm_dictation_dictionary_add</span>)</span>
+              <span className="text-2xs text-fg-3">Used by Gemini customVocabulary, Polish &amp; agents (<span className="font-mono">helm_dictation_dictionary_add</span>)</span>
             </div>
             <div className="flex gap-2">
               <input

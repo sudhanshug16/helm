@@ -4,9 +4,8 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
 import { Composer } from "../components/ui";
-import { buildDictationStreamUrl } from "../lib/browser";
 import { classifyDictationIssue, SARVAM_DASHBOARD_URL } from "../lib/dictation-issues";
-import { downsampleToPcm16, getDictationState, STOP_TAIL_DRAIN_MS, toggleDictation } from "../lib/dictation-recorder";
+import { getDictationState, STOP_TAIL_DRAIN_MS, toggleDictation } from "../lib/dictation-recorder";
 import {
   createShortcutRecorder,
   formatAccelerator,
@@ -236,18 +235,6 @@ describe("Helm Dictation UI & crash-safe Electron guards", () => {
     expect(source).toContain("Press any shortcut or tap Right Option (⌥) — Esc to cancel");
     expect(source).toContain("onKeyUp={handleShortcutKeyUp}");
     expect(source).toContain('errorCode === "permission_denied"');
-  });
-
-  test("downsampleToPcm16 converts 48kHz Float32 mic samples to 16kHz signed 16-bit PCM and buildDictationStreamUrl preserves token", () => {
-    const input = new Float32Array(480); // 10ms @ 48kHz → 160 samples @ 16kHz
-    input.fill(0.5);
-    const pcm = downsampleToPcm16(input, 48_000, 16_000);
-    expect(pcm.length).toBe(160);
-    expect(pcm[0]).toBeGreaterThan(16_000);
-    expect(pcm[0]).toBeLessThan(16_500);
-
-    expect(buildDictationStreamUrl("https://pod.tail.ts.net:4242", "tok+1")).toBe("wss://pod.tail.ts.net:4242/api/dictation/stream?token=tok%2B1");
-    expect(buildDictationStreamUrl("http://127.0.0.1:4242")).toBe("ws://127.0.0.1:4242/api/dictation/stream");
   });
 
   test("Composer includes an inline voice dictation mic button", () => {

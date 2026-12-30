@@ -59,10 +59,8 @@ export const DictationConfig = z.object({
   sarvamMode: SarvamOutputMode.default("translit"),
   /** Gemini Transcribe 1 mode (`SMART` removes disfluencies & self-corrections; `VERBATIM` keeps exact words). */
   geminiMode: GeminiTranscribeMode.default("SMART"),
-  /** Feed Personal Dictionary terms as ASR vocabulary / keyterm hints (Gemini Transcribe & Sarvam v4). */
+  /** Feed Personal Dictionary terms as ASR vocabulary hints (Gemini Transcribe). */
   recognitionHints: z.boolean().default(true),
-  /** Stream live audio while speaking on providers that support real-time WebSocket STT (deprecated in UI; defaults off for higher accuracy). */
-  streaming: z.boolean().default(false),
   /** Capture raw 16kHz mono audio without browser AGC/noise suppression (Vaani default — avoids Hinglish regressions). */
   rawCapture: z.boolean().default(true),
   /** Clean filler words, resolve self-corrections, and format punctuation/casing. */
@@ -102,7 +100,6 @@ export const DictationConfigPatch = z.object({
   sarvamMode: SarvamOutputMode.optional(),
   geminiMode: GeminiTranscribeMode.optional(),
   recognitionHints: z.boolean().optional(),
-  streaming: z.boolean().optional(),
   rawCapture: z.boolean().optional(),
   polish: z.boolean().optional(),
   polishProvider: DictationPolishProvider.optional(),
@@ -125,8 +122,6 @@ export const DictationProviderStatus = z.object({
   detail: z.string(),
   /** Write-only secret key name in Helm's Secrets Vault (for 1-click inline setup on the Dictation page). */
   secretName: z.string().optional(),
-  /** True when this engine supports live WebSocket audio streaming for low-latency dictation. */
-  supportsStreaming: z.boolean().optional(),
 });
 export type DictationProviderStatus = z.infer<typeof DictationProviderStatus>;
 
@@ -178,7 +173,7 @@ export const DictationTranscribeInput = z.object({
 });
 export type DictationTranscribeInput = z.infer<typeof DictationTranscribeInput>;
 
-/** Finalize a transcript produced outside a single `dictation.transcribe` (streamed or pre-transcribed chunks). */
+/** Finalize a transcript produced outside a single `dictation.transcribe` (pre-transcribed chunks). */
 export const DictationFinalizeInput = z.object({
   entryId: z.string().min(1).max(64).optional(),
   rawText: z.string().max(200_000),

@@ -84,32 +84,6 @@ function makeSpoolId(): string {
   return `dct_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
 }
 
-/** Downsample Float32 mono audio from `inputRate` (typically 48kHz) to 16kHz signed 16-bit PCM. */
-export function downsampleToPcm16(input: Float32Array, inputRate: number, targetRate = 16_000): Int16Array {
-  if (inputRate <= 0 || input.length === 0) return new Int16Array(0);
-  if (Math.abs(inputRate - targetRate) < 1) {
-    const out = new Int16Array(input.length);
-    for (let i = 0; i < input.length; i++) {
-      const clamped = Math.max(-1, Math.min(1, input[i]!));
-      out[i] = clamped < 0 ? Math.round(clamped * 32768) : Math.round(clamped * 32767);
-    }
-    return out;
-  }
-  const ratio = inputRate / targetRate;
-  const length = Math.max(1, Math.floor(input.length / ratio));
-  const out = new Int16Array(length);
-  for (let i = 0; i < length; i++) {
-    const start = Math.floor(i * ratio);
-    const end = Math.min(input.length, Math.max(start + 1, Math.floor((i + 1) * ratio)));
-    let sum = 0;
-    for (let j = start; j < end; j++) sum += input[j]!;
-    const avg = sum / (end - start);
-    const clamped = Math.max(-1, Math.min(1, avg));
-    out[i] = clamped < 0 ? Math.round(clamped * 32768) : Math.round(clamped * 32767);
-  }
-  return out;
-}
-
 /** Tail window kept open after pressing Stop so trailing words & OS mic buffers are never clipped. */
 export const STOP_TAIL_DRAIN_MS = 380;
 /** Shorter tail drain when the meter shows the speaker already went quiet (nothing left in flight). */

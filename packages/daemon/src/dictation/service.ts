@@ -48,30 +48,6 @@ const DEFAULT_STT_MODEL: Record<"sarvam" | "groq" | "openai" | "gemini" | "local
   "local-http": "whisper-1",
 };
 
-const OPENAI_STREAM_MODEL = "gpt-live-transcribe";
-
-/** Linearly resample mono signed-16-bit little-endian PCM bytes (e.g. 16kHz -> 24kHz for OpenAI Realtime). */
-export function resamplePcm16(pcmBytes: Uint8Array, fromRate: number, toRate: number): Uint8Array {
-  if (fromRate === toRate || pcmBytes.byteLength < 2) return pcmBytes;
-  const inSamples = Math.floor(pcmBytes.byteLength / 2);
-  if (inSamples === 0) return new Uint8Array(0);
-  const inView = new DataView(pcmBytes.buffer, pcmBytes.byteOffset, inSamples * 2);
-  const outSamples = Math.max(1, Math.round((inSamples * toRate) / fromRate));
-  const out = new Uint8Array(outSamples * 2);
-  const outView = new DataView(out.buffer);
-  const ratio = (inSamples - 1) / Math.max(1, outSamples - 1);
-  for (let i = 0; i < outSamples; i++) {
-    const pos = i * ratio;
-    const idx = Math.floor(pos);
-    const frac = pos - idx;
-    const s0 = inView.getInt16(idx * 2, true);
-    const s1 = idx + 1 < inSamples ? inView.getInt16((idx + 1) * 2, true) : s0;
-    const sample = Math.max(-32768, Math.min(32767, Math.round(s0 + (s1 - s0) * frac)));
-    outView.setInt16(i * 2, sample, true);
-  }
-  return out;
-}
-
 /** Normalize short language codes to Sarvam's BCP-47 format (defaults to Indian English `en-IN`). */
 export function normalizeSarvamLanguage(language?: string): string {
   const raw = language?.trim();
@@ -374,17 +350,15 @@ export class DictationService {
         label: "Sarvam AI",
         available: !!sarvamKey,
         secretName: "sarvam_api_key",
-        supportsStreaming: true,
         detail: sarvamKey
           ? `Ready via ${sarvamKey.source} (${config.provider === "sarvam" && config.model ? config.model : DEFAULT_STT_MODEL.sarvam} · ${config.sarvamMode} · ${normalizeSarvamLanguage(config.language)})`
-          : "Indian languages & Romanized Hinglish (Vaani setup) · live WebSocket or batch",
+          : "Indian languages & Romanized Hinglish (Vaani setup)",
       },
       {
         id: "groq",
         label: "Groq Whisper",
         available: !!groqKey,
         secretName: "groq_api_key",
-        supportsStreaming: false,
         detail: groqKey ? `Ready via ${groqKey.source} (${config.provider === "groq" && config.model ? config.model : DEFAULT_STT_MODEL.groq})` : "Ultra-fast Whisper (~200ms latency)",
       },
       {
@@ -392,17 +366,15 @@ export class DictationService {
         label: "OpenAI Transcribe",
         available: !!openaiKey,
         secretName: "openai_api_key",
-        supportsStreaming: true,
         detail: openaiKey
-          ? `Ready via ${openaiKey.source} (${config.provider === "openai" && config.model ? config.model : DEFAULT_STT_MODEL.openai} · live ${OPENAI_STREAM_MODEL})`
-          : "gpt-transcribe + live WebSocket streaming (gpt-live-transcribe)",
+          ? `Ready via ${openaiKey.source} (${config.provider === "openai" && config.model ? config.model : DEFAULT_STT_MODEL.openai})`
+          : "OpenAI file transcription (gpt-transcribe)",
       },
       {
         id: "gemini",
         label: "Gemini Transcribe 1",
         available: !!geminiKey,
         secretName: "gemini_api_key",
-        supportsStreaming: false,
         detail: geminiKey
           ? `Ready via ${geminiKey.source} (${config.provider === "gemini" && config.model ? config.model : DEFAULT_STT_MODEL.gemini} · ${config.geminiMode})`
           : "Google Gemini Transcribe 1 (gemini-transcribe-1 · 93 languages · custom vocab · up to 8h)",
@@ -411,14 +383,12 @@ export class DictationService {
         id: "local-http",
         label: "Local Whisper Server",
         available: !!config.baseUrl,
-        supportsStreaming: false,
         detail: config.baseUrl ? `Configured at ${config.baseUrl}` : "Local OpenAI-compatible server (whisper.cpp, faster-whisper, MLX)",
       },
       {
         id: "local-cli",
         label: "Local Whisper CLI",
         available: !!localCli,
-        supportsStreaming: false,
         detail: localCli ? `Detected ${localCli}` : "Offline $0 transcription via whisper-cli or mlx_whisper",
       },
     ];
@@ -667,67 +637,7 @@ export class DictationService {
     };
   }
 
-  /** Resolve active live-streaming target (Sarvam AI Realtime WS or OpenAI Realtime Transcription WS). */
-  getStreamingTarget():
-    | { provider: "sarvam"; wsUrl: string; apiKey: string; model: string; languageCode: string }
-    | { provider: "openai"; wsUrl: string; apiKey: string; model: string; language?: string; prompt?: string }
-    | undefined {
-    const config = this.getConfig();
-    if (!config.streaming) return undefined;
-    const status = this.getStatus(config);
-    // Live streaming talks to provider WebSockets directly; with the Helm Hub dictation proxy on,
-    // fall back to batch transcription so every request goes through the hub.
-    if ((status.activeProvider === "sarvam" || status.activeProvider === "openai") && this.hubProxy(status.activeProvider)) return undefined;
-
-    if (status.activeProvider === "sarvam") {
-      const key = this.resolveKey("sarvam_api_key", ["SARVAM_API_KEY"]);
-      if (!key) return undefined;
-      const keyterms = config.recognitionHints
-        ? config.dictionary.map((t) => t.trim()).filter((t) => t.length > 0 && t.length <= 64).slice(0, 50)
-        : [];
-      // Match Vaani's SarvamProtocol: upgrade to saaras:v4 when recognition hints are active, use balanced stream & configured mode.
-      const model = keyterms.length > 0 ? "saaras:v4" : (config.model ?? DEFAULT_STT_MODEL.sarvam);
-      const rawLang = config.language?.trim().toLowerCase();
-      const languageCode = rawLang === "auto" || rawLang === "unknown" ? "auto" : normalizeSarvamLanguage(config.language);
-      const params = new URLSearchParams({
-        model,
-        language_code: languageCode,
-        mode: config.sarvamMode,
-        stream_type: "balanced",
-        encoding: "linear16",
-        sample_rate: "16000",
-        endpointing: "vad",
-      });
-      if (keyterms.length > 0) params.set("keyterms", JSON.stringify(keyterms));
-      return {
-        provider: "sarvam",
-        wsUrl: `wss://api.sarvam.ai/speech-to-text-realtime/ws?${params.toString()}`,
-        apiKey: key.value,
-        model,
-        languageCode,
-      };
-    }
-
-    if (status.activeProvider === "openai") {
-      const key = this.resolveKey("openai_api_key", ["OPENAI_API_KEY"]);
-      if (!key) return undefined;
-      // File-only overrides like "gpt-transcribe" still use gpt-live-transcribe for live streaming unless user picks a live/realtime model.
-      const model = config.model && /live|realtime/i.test(config.model) ? config.model : OPENAI_STREAM_MODEL;
-      const prompt = config.dictionary.length > 0 ? `Vocabulary: ${config.dictionary.join(", ")}` : undefined;
-      return {
-        provider: "openai",
-        wsUrl: "wss://api.openai.com/v1/realtime?intent=transcription",
-        apiKey: key.value,
-        model,
-        ...(config.language?.trim() && { language: config.language.trim() }),
-        ...(prompt && { prompt }),
-      };
-    }
-
-    return undefined;
-  }
-
-  /** Run snippets + Smart Polish + history recording on a transcript produced via live streaming. */
+  /** Run snippets + Smart Polish + history recording on a transcript joined from pre-transcribed chunks. */
   async finalizeStreamedTranscript(input: {
     entryId?: string;
     rawText: string;

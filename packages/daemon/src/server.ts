@@ -115,7 +115,6 @@ import { T3CodeIntegration } from "./integrations/t3-code";
 import { T3McpWatcher } from "./integrations/t3-mcp-watcher";
 import { GithubPrWatcher } from "./integrations/github-pr-watcher";
 import { DictationService, registerDictationTools } from "./dictation/service";
-import { DictationStreamSession } from "./dictation/stream";
 import { AttachmentStore, attachmentHeaders, AttachmentTooLargeError, MAX_ATTACHMENT_BYTES } from "./attachments/store";
 import { ClipsService, ClipUploadError, registerClipsTools } from "./clips/service";
 import { inspectChat, registerDebugTools } from "./debug/chat-debug";
@@ -190,8 +189,7 @@ type WsData =
   | { kind: "events"; topics?: Set<string>; unsub?: () => void; client?: ClientUpdateRegistration; backlog?: EventBacklog }
   | { kind: "chrome" }
   | { kind: "desktop" }
-  | { kind: "browser_stream"; tabId?: number; viewer?: BrowserStreamViewer; backpressured?: boolean }
-  | { kind: "dictation_stream"; session?: DictationStreamSession };
+  | { kind: "browser_stream"; tabId?: number; viewer?: BrowserStreamViewer; backpressured?: boolean };
 
 /** Events a socket still has to be sent before live ones: a replay goes out only as fast as the client reads it. */
 interface EventBacklog {
@@ -1447,12 +1445,6 @@ export class HelmDaemon {
       if (server.upgrade(req, { data: { kind: "browser_stream" } })) return undefined;
       return new Response("Expected WebSocket upgrade", { status: 426 });
     }
-    if (url.pathname === "/api/dictation/stream") {
-      if (!isAllowedOrigin(req.headers.get("origin"), this.config)) return new Response("Forbidden origin", { status: 403 });
-      if (!authenticateOwner(req, ip, this.config, { allowQueryToken: true })) return new Response("Unauthorized", { status: 401 });
-      if (server.upgrade(req, { data: { kind: "dictation_stream" } })) return undefined;
-      return new Response("Expected WebSocket upgrade", { status: 426 });
-    }
     if (url.pathname === "/ws/chrome-ext") {
       if (!isAllowedOrigin(req.headers.get("origin"), this.config, { chromeExtension: true })) return new Response("Forbidden origin", { status: 403 });
       // Authentication happens in the `hello` frame (pairing token).
@@ -1523,10 +1515,6 @@ export class HelmDaemon {
       return;
     }
     if (ws.data.kind === "browser_stream") return;
-    if (ws.data.kind === "dictation_stream") {
-      ws.data.session = new DictationStreamSession(ws, this.dictation, this.logger);
-      return;
-    }
     this.sendFrame(ws, { kind: "hello", podId: this.core.podId, serverVersion: HELMD_VERSION, protocolVersion: PROTOCOL_VERSION, streamId: this.streamId, seq: this.hub.lastSeq });
   }
 
@@ -1542,10 +1530,6 @@ export class HelmDaemon {
     }
     if (data.kind === "browser_stream") {
       void this.browserStreamMessage(ws, data, message);
-      return;
-    }
-    if (data.kind === "dictation_stream") {
-      void data.session?.handleMessage(message);
       return;
     }
     let frame: HelmClientFrame;
@@ -1645,9 +1629,6 @@ export class HelmDaemon {
       if (data.tabId !== undefined && data.viewer) this.cdpBrowser.detachViewer(data.tabId, data.viewer);
       data.viewer = undefined;
       data.tabId = undefined;
-    } else if (data.kind === "dictation_stream") {
-      data.session?.dispose();
-      data.session = undefined;
     } else {
       data.unsub?.();
       this.appLink.plugin(ws, false);
