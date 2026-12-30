@@ -41,8 +41,10 @@ function Connecting({ target }: { target: PopoutTarget }) {
 
 /** One of Helm's pages in a browser tab (`?popout=section:<name>&bare=1`, see `lib/browser-tab.ts`). */
 export function PopoutShell({ target }: { target: PopoutTarget }) {
-  const { mode, start, stop, session, notices, dismissNotice } = useHelmStore(useShallow((state) => ({
-    mode: state.mode, start: state.start, stop: state.stop, session: state.session, notices: state.notices, dismissNotice: state.dismissNotice,
+  const { mode, start, stop, notices, dismissNotice, newChat } = useHelmStore(useShallow((state) => ({
+    mode: state.mode, start: state.start, stop: state.stop, notices: state.notices, dismissNotice: state.dismissNotice,
+    // Its field is there before helmd answers. A page that has to sign in first asks for that instead.
+    newChat: target.section === "agents" && state.chatDraft && state.issueCode !== "unauthorized" && state.issueCode !== "forbidden",
   })));
   const [boardFocus, setBoardFocus] = useState(0);
   const { section } = target;
@@ -82,8 +84,8 @@ export function PopoutShell({ target }: { target: PopoutTarget }) {
           : section === "memory" ? <MemoryView />
             : <Settings />;
   return <div className="flex h-full min-h-0 flex-col bg-canvas" data-popout-shell={target.key}>
-    {mode === "live"
-      ? <main className="relative flex min-h-0 min-w-0 flex-1 flex-col" key={session}>
+    {mode === "live" || newChat
+      ? <main className="relative flex min-h-0 min-w-0 flex-1 flex-col">
         <Suspense fallback={<div className="grid flex-1 place-items-center"><Spinner /></div>}>{view}</Suspense>
       </main>
       : <Connecting target={target} />}

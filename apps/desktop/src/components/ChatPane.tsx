@@ -2,19 +2,21 @@ import { useCallback, useEffect, useRef, useState, type ReactNode } from "react"
 import { Globe, Link2, X } from "lucide-react";
 import type { AgentRole, Attachment, MessageDelivery, MessageId, PodBrowserTab, TaskId, ThreadId, ThreadMessage, WebApp } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
-import { movePendingAttachments, useBlockStrayFileDrops, useFileDrop, type UploadFile } from "../lib/attachments";
+import { movePendingAttachments, useBlockStrayFileDrops, useFileDrop } from "../lib/attachments";
 import { pulseCitationHighlight } from "../lib/citation-highlight";
 import { addQuoteDraft, moveQuoteDrafts, type MessageCitation } from "../lib/composer-quotes";
 import { chatPaneForTyping, clickFocusesComposer } from "../lib/chat-focus";
 import { formatMessageWithTabContext, sortTabs, tabContextLabel, urlHost } from "../lib/browser";
 import { useIsDeveloperMode } from "../lib/dev-mode";
 import { clearSendId, moveDraft, sendIdFor } from "../lib/drafts";
+import { uploadWhenLive } from "../lib/when-live";
 import { useHelmStore } from "../store/useHelmStore";
 import { ActiveRunBar, selectActiveT3Watches, selectLiveRun } from "./ActiveRunBar";
 import { DropOverlay } from "./Attachments";
 import { BackgroundWork, selectActiveHandoffs } from "./BackgroundWork";
 import type { ActiveCitationEdit } from "./ComposerQuotes";
 import { ModelSwitcher } from "./ModelSwitcher";
+import { useNewChatLine } from "./NewChatLine";
 import { selectThreadSecretRequests } from "./SecretRequestCard";
 import { ThreadMessages } from "./ThreadMessages";
 import { Composer, cx, useDismiss, type ComposerSeed } from "./ui";
@@ -87,8 +89,6 @@ export type ChatPaneSendOptions = {
   messageId: MessageId;
 };
 
-const uploadFile: UploadFile = (file, signal) => useHelmStore.getState().uploadAttachment(file, signal);
-
 /**
  * Helm's one chat body, shared by every chat surface (Chat and the Board task sheet): the unified {@link ThreadMessages} transcript (or an empty state before a thread exists), then
  * background work, the active run bar and the Composer with the same toolbar everywhere — tab context
@@ -119,7 +119,7 @@ export function ChatPane({
   transcriptKey?: string;
   /** Replaces the transcript region (e.g. the task sheet's Activity pane) while keeping the composer. */
   body?: ReactNode;
-  /** Deliver a message; `content` already carries any attached tab context. */
+  /** Deliver a message; `content` already carries any attached tab context. `false`: it wasn’t sent and stays in the field. */
   send: (content: string, opts: ChatPaneSendOptions) => Promise<unknown>;
   /** Remounts the composer — and resets the attached tab — when the conversation changes. Also keys its draft until there is a thread. */
   composerKey?: string;
@@ -134,7 +134,7 @@ export function ChatPane({
   belowWelcome?: ReactNode;
 }) {
   const developerMode = useIsDeveloperMode();
-  const { hasTabs } = useHelmStore(useShallow((state) => ({ hasTabs: state.browserTabs.length > 0 })));
+  const { hasTabs, live } = useHelmStore(useShallow((state) => ({ hasTabs: state.browserTabs.length > 0, live: state.mode === "live" })));
   const hasDockedBanner = useHelmStore((state) => Boolean(
     threadId && !readOnlyBar && (
       selectActiveHandoffs(threadId)(state).length > 0
@@ -160,10 +160,11 @@ export function ChatPane({
     // Only Follow-up counts as an option. Steer is what a plain send becomes once its own run is going.
     const messageId = sendIdFor(draftKey, "message", [content, opts?.attachments ?? [], opts?.delivery === "followup"]);
     try {
-      await send(content, {
+      const sent = await send(content, {
         ...(opts?.delivery ? { delivery: opts.delivery } : {}), ...(opts?.attachments?.length ? { attachments: opts.attachments } : {}), raw: text, messageId,
       });
       clearSendId(draftKey, messageId);
+      return sent;
     } catch (error) {
       // The thread was created but its first message wasn't sent: the unsent text, quotes and files belong to that thread now.
       const now = latest.current;
@@ -215,6 +216,7 @@ export function ChatPane({
   }, [readOnly]);
 
   const isCenteredWelcome = Boolean(centeredWelcome && !threadId && !body);
+  const { text: status, line } = useNewChatLine(isCenteredWelcome);
   const bannerStack = threadId && !readOnlyBar && hasDockedBanner
     ? <>
       <BackgroundWork parent={threadId} docked />
@@ -230,14 +232,14 @@ export function ChatPane({
     </>
     : <Composer key={composerKey} draftKey={draftKey} autoFocus={autoFocus} seed={seed} running={running} disabled={archived}
       placeholder={placeholder}
-      hint={hasTabs ? <TabContextChip choice={choice} onChange={setChoice} /> : undefined}
+      hint={line ?? (hasTabs ? <TabContextChip choice={choice} onChange={setChoice} /> : undefined)}
       actions={role && <ModelSwitcher role={role} compact disabled={archived} />}
       bannerStack={bannerStack}
       onJumpToCitation={jumpToCitation}
       activeCitationEdit={activeCitationEdit}
       onActiveCitationEditChange={setActiveCitationEdit}
       welcomeHalo={isCenteredWelcome}
-      inputRef={composerInput} uploadFile={uploadFile} attachRef={attachFiles} send={deliver} />;
+      inputRef={composerInput} canDictate={live} uploadFile={uploadWhenLive} attachRef={attachFiles} send={deliver} />;
 
   return <div ref={pane} data-chat-pane data-chat-readonly={readOnly || undefined} className="relative flex min-h-0 min-w-0 flex-1 flex-col" {...drop.handlers}
     onClick={(event) => { if (clickFocusesComposer(event)) focusComposer(); }}>
@@ -266,6 +268,7 @@ export function ChatPane({
         </div>
       </div>
     </>}
+    {isCenteredWelcome && <span role="status" className="sr-only">{status}</span>}
     {drop.dragging && <DropOverlay />}
   </div>;
 }

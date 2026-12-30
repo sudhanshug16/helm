@@ -50,7 +50,7 @@ beforeEach(() => {
   useHelmStore.setState({
     call: call as unknown as HelmState["call"], callSystem: call as unknown as HelmState["callSystem"],
     uploadAttachment: async (file: File) => { uploads.push(file); return onUpload(file); },
-    origin: "http://pod.test:4242", roles: [role], threads: [thread], messages: { [thread.id]: [] },
+    mode: "live", origin: "http://pod.test:4242", roles: [role], threads: [thread], messages: { [thread.id]: [] },
   });
 });
 afterEach(async () => {

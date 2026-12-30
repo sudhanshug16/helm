@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# New Chat while Helm isn't running, with a real keyboard: what is typed stays, what is sent goes out once (e2e/e2e-newchat.mjs). Under a minute.
+set -uo pipefail
+. "$(dirname -- "$0")/../tools/env.sh"; cd -- "$tests"
+ready
+ardia-scratch stop $a; helmd-scratch stop; rm -rf "${run:?}/${a:?}/data"
+helmd-scratch start | tail -1; ardia-scratch start $a
+WEB=$web timeout 100 node e2e/e2e-newchat.mjs; bad=$?
+plugin_quiet $a || bad=1
+exit $bad

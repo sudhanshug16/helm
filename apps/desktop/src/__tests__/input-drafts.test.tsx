@@ -364,7 +364,7 @@ describe("views", () => {
       "threads.create": () => ({ thread: created }),
       "threads.send": ({ threadId, content }) => ({ message: { id: newId("message"), threadId, authorType: "user", authorId: "owner", content, toolCalls: [], attachments: [], createdAt: nowIso() } }),
     });
-    useHelmStore.setState({ roles: [role], threads: [], section: "agents", chatDraft: true, call });
+    useHelmStore.setState({ mode: "live", roles: [role], threads: [], section: "agents", chatDraft: true, call });
     const view = await dom.mount(<AgentsView />);
     await type(field(view.container, "Message Helm…"), "Plan the offsite");
     expect(getDraft("composer:draft")).toBe("Plan the offsite");

@@ -27,6 +27,7 @@ import { CHAT_SEARCH_DRAFT, useDraft } from "../lib/drafts";
 import { chatIdFor, postMessage } from "../lib/post-message";
 import { dateTime, shortTime, taskStatuses } from "../lib/presentation";
 import { isT3WatchLive, liveT3ThreadIds, primaryT3Watch, t3WatchesForThread, t3WatchPhase, t3WatchShortLabel } from "../lib/t3-watches";
+import { readyToSend } from "../lib/when-live";
 import { linksForTask, linksForThread, visibleThreadLinks } from "../lib/thread-links";
 import {
   autoTaskPanelPlacement,
@@ -224,7 +225,7 @@ function ChatCanvas({ canvasRef, role, thread, project, projectMemoryCount = 0, 
   /** A blank `+ New chat` draft: no thread yet; the first message creates and opens the side chat. */
   draft?: boolean;
   /** Send the draft's first message (`content` as typed, `message` with any attached tab context). */
-  onStartDraft?: (content: string, message: string, attachments: Attachment[] | undefined, messageId: MessageId) => Promise<unknown>;
+  onStartDraft?: (content: string, message: string, attachments: Attachment[] | undefined, messageId: MessageId) => Promise<boolean>;
   activityFilter: ChatActivityFilter;
   onToggleActivityFilter: () => void;
   sessionButton?: ReactNode;
@@ -268,12 +269,13 @@ function ChatCanvas({ canvasRef, role, thread, project, projectMemoryCount = 0, 
     useHelmStore.setState((state) => ({ threads: items.reduce(upsert, state.threads) }));
     onStarted(threadId as ThreadId);
   };
-  const welcome = role && (project
-    ? <ChatWelcome slug={role.slug} title={project.name}
+  // A new chat is there before the agent is known, and looks the same after.
+  const welcome = (role || draft) && (project
+    ? <ChatWelcome slug={role?.slug} title={project.name}
       prompts={thread?.status === "archived" ? undefined : projectStarterPrompts} onPrompt={(text) => setSeed({ text, nonce: Date.now() })}>
       {project.description || "Ask anything about this project, remember key details, or spin off tracked tasks."}
     </ChatWelcome>
-    : <ChatWelcome slug={role.slug} title="How can I help?"
+    : <ChatWelcome slug={role?.slug} title="How can I help?"
       prompts={thread?.status === "archived" ? undefined : agentStarterPrompts} onPrompt={(text) => setSeed({ text, nonce: Date.now() })}
       footer={!thread && !draft && <button type="button" className="btn btn-ghost h-7 px-2.5 text-xs text-fg-3" onClick={onNewChat}><Plus size={12} /> New chat</button>}>
       Ask a question, pick up a project or start something new.
@@ -292,7 +294,7 @@ function ChatCanvas({ canvasRef, role, thread, project, projectMemoryCount = 0, 
       linkedThread={thread}
     />
   ) : null;
-  const chatBody = role ? <ChatPane threadId={thread?.id} taskId={thread?.taskId} role={role} running={running} archived={archived}
+  const chatBody = role || draft ? <ChatPane threadId={thread?.id} taskId={thread?.taskId} role={role} running={running} archived={archived}
     autoFocus seed={seed} onFork={thread ? onFork : undefined} focusMessageId={messageId} emptyState={welcome}
     docked={taskDockedTop || showProjectPanel}
     hideRoutineTools={activityFilter === "clean"}
@@ -301,7 +303,7 @@ function ChatCanvas({ canvasRef, role, thread, project, projectMemoryCount = 0, 
     readOnlyBar={archived && thread ? <ReadOnlyComposerBar kind="archived" forkLabel="Fork to new chat"
       onFork={() => onForkThread(thread)} onUnarchive={() => onUnarchive(thread)} /> : undefined}
     placeholder={archived ? "This thread is archived" : project ? `Message ${project.name}…` : "Message Helm…"}
-    composerKey={thread?.id ?? (draft ? "draft" : role.id)}
+    composerKey={thread?.id ?? (draft ? "draft" : role?.id)}
     composerDataAttrs={thread ? undefined : { "data-start-chat": draft ? undefined : "", "data-draft-chat": draft ? "" : undefined }}
     send={(content, opts) => thread ? sendChatMessage(call, thread.id, content, opts)
       : draft && onStartDraft ? onStartDraft(opts.raw, content, opts.attachments, opts.messageId) : startChat(content, opts.attachments, opts.messageId)} />
@@ -493,7 +495,7 @@ export function ChatMassActionBar({ filter, count, canMarkRead, canArchive, busy
 
 export function AgentsView() {
   const { role, threads, threadId, openThread, openTask, openChat, call, tasks, projects, matters, openProjectModal, session, secretRequests, runs, t3Watches,
-    filter, setFilter, bulkUpdateThreads, unarchiveThread, notify, draft, startNewChat,
+    filter, setFilter, bulkUpdateThreads, unarchiveThread, notify, draft, startNewChat, connecting,
     listPage } = useHelmStore(useShallow((state) => ({
     role: defaultRoleOf(state), threads: state.threads, threadId: state.threadId,
     openThread: state.openThread, openTask: state.openTask, openChat: state.openChat, call: state.call,
@@ -502,6 +504,8 @@ export function AgentsView() {
     filter: state.chatListFilter, setFilter: state.setChatListFilter,
     bulkUpdateThreads: state.bulkUpdateThreads, unarchiveThread: state.unarchiveThread, notify: state.notify,
     draft: state.chatDraft, startNewChat: state.startNewChat,
+    /** Only New Chat shows then, without what helmd knows. */
+    connecting: state.mode !== "live",
     /** `#history`: the All chats list is the whole page. */
     listPage: state.chatHistoryOpen,
   })));
@@ -682,10 +686,11 @@ export function AgentsView() {
     useHelmStore.setState((s) => ({ threads: upsert(s.threads, thread) }));
     showCreated(thread);
   };
-  /** First message from a blank `+ New chat` draft: create the side chat titled from it, send it, open it. */
+  /** First message from a blank `+ New chat` draft: create the side chat titled from it, send it, open it. False: it stays in the field. */
   const startDraft = async (content: string, message: string, attachments: Attachment[] | undefined, messageId: MessageId) => {
-    const thread = await startDraftChat(call, content, message, attachments, messageId);
-    showCreated(thread);
+    if (!await readyToSend()) return false;
+    showCreated(await startDraftChat(call, content, message, attachments, messageId));
+    return true;
   };
   const unarchive = async (thread: Thread) => {
     await unarchiveThread(thread.id);
@@ -837,7 +842,7 @@ export function AgentsView() {
 
   // `relative`: "Open full sheet" docks the task sheet inside Chat.
   return <div className="relative flex min-h-0 flex-1 flex-col">
-    {!role ? <>
+    {!role && !(draft && connecting) ? <>
       <ViewHeader title="Chat" icon={MessageSquare} />
       <EmptyState icon={Boxes} title="Set up Helm"
         action={<button className="btn btn-primary" onClick={() => setModal(true)}><Plus size={13} /> Connect a model</button>}>
@@ -845,7 +850,7 @@ export function AgentsView() {
       </EmptyState>
     </> : <div className="flex min-h-0 flex-1 flex-col">
       <div className="flex min-h-0 flex-1">
-        <ChatCanvas key={session} canvasRef={canvasRef} role={role} thread={current} isMain={current?.id === main?.id}
+        <ChatCanvas canvasRef={canvasRef} role={role} thread={current} isMain={current?.id === main?.id}
           project={activeProject}
           projectMemoryCount={projectMemoryCount}
           projectContextExpanded={projectContextExpanded}

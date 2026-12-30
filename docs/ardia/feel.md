@@ -15,6 +15,19 @@ person removed the entry, nothing is added.
 The entry opens `#new&key=<key>&ask=<words>`. Any website can link to that page, so Helm sends the words only when the
 key is the plugin's own; otherwise they wait in the field. The words leave the address as soon as the page has read them.
 
+## New Chat before Helm answers
+
+A page of Helm's asks helmd for some twenty lists and shows itself when all are in. An empty New Chat needs none of them, so its
+field is there as soon as the page's own scripts run, and stays the same field when the lists arrive: nothing typed is lost.
+
+- **Enter before that** waits for the connection: "Waiting for Helm… Keep this page open. Take back". The words stay in the field
+  until helmd has them, so a reload or a closed tab leaves them unsent, as with any draft.
+- **Files** go up once Helm is there; Send waits for them. The model picker and dictation come then, too.
+- **With helmd away** the field stays, with "Helm isn't running. Retry". A page that has to sign in asks for the token instead.
+- Chats that exist already gain nothing from this: their messages show about 0.2 seconds after helmd has answered.
+
+`run/newchat` does this with a real keyboard.
+
 ## Browse / Chat
 
 For those who don't like to type "h": the same small pair on Ardia's New Tab and on Helm's empty New Chat page. Either

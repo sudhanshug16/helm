@@ -45,6 +45,7 @@ tools/app-scratch build      # first: Helm's interface and the app
 run/all                      # chats as tabs, keys and the look
 run/feel                     # real mouse and keyboard: address, gear, asking from a New Tab
 run/browse                   # Browse / Chat: one tab between the New Tab and an empty chat
+run/newchat                  # New Chat while Helm isn't running yet
 run/places                   # going between chats, Work, apps, history and settings
 run/keep; run/keep ways      # bookmarks unpinned by accident
 run/tidy                     # Ardia closing unused chats, and private windows

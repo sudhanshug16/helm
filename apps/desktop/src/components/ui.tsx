@@ -405,7 +405,7 @@ type FailedSendAttempt = {
  */
 export function Composer({
   placeholder, send, disabled = false, hint, actions, autoFocus = false, seed, running = false, draftKey, inputRef, uploadFile, attachRef,
-  onJumpToCitation, activeCitationEdit, onActiveCitationEditChange, bannerStack, welcomeHalo = false,
+  onJumpToCitation, activeCitationEdit, onActiveCitationEditChange, bannerStack, welcomeHalo = false, canDictate = true,
 }: {
   placeholder: string; send: (text: string, opts?: { delivery?: ComposerDelivery; attachments?: Attachment[] }) => Promise<unknown>; disabled?: boolean; hint?: ReactNode; actions?: ReactNode; autoFocus?: boolean;
   /** Prefill (and focus) the field, e.g. from a starter prompt chip. */
@@ -429,6 +429,8 @@ export function Composer({
   bannerStack?: ReactNode;
   /** Subtle breathing focus halo used on the centered welcome dock. */
   welcomeHalo?: boolean;
+  /** The pod is there to write down what is said. */
+  canDictate?: boolean;
 }) {
   const [value, setValue] = useDraft(draftKey);
   const [followup, setFollowup] = useState(false);
@@ -496,6 +498,7 @@ export function Composer({
   useEffect(() => {
     if (!seed || seed.nonce === seenSeed.current) return;
     seenSeed.current = seed.nonce;
+    if (action.busy) return;
     setValue(seed.text);
     requestAnimationFrame(() => {
       const node = area.current;
@@ -537,7 +540,11 @@ export function Composer({
     setFailedSend(null);
     void action.run(async () => {
       try {
-        await (attempt.opts.delivery || attempt.opts.attachments?.length ? send(attempt.text, attempt.opts) : send(attempt.text));
+        // Not sent, and nothing went wrong: it stays in the field.
+        if (await (attempt.opts.delivery || attempt.opts.attachments?.length ? send(attempt.text, attempt.opts) : send(attempt.text)) === false) {
+          requestAnimationFrame(() => area.current?.focus({ preventScroll: true }));
+          return;
+        }
         setFailedSend(null);
         removePendingAttachments(pending.key, attempt.attachmentIds);
         clearQuoteDrafts(quotes.key, attempt.quoteIds);
@@ -683,8 +690,8 @@ export function Composer({
             onClick={() => picker.current?.click()} className="icon-btn size-8 rounded-full"><Paperclip size={15} /></button>
         </>}
         <button type="button" aria-label={listeningHere ? "Stop dictation" : "Dictate message"}
-          aria-pressed={listeningHere} disabled={disabled || action.busy || transcribingHere}
-          title={listeningHere ? "Stop dictating" : "Dictate with voice"}
+          aria-pressed={listeningHere} disabled={disabled || action.busy || transcribingHere || !(canDictate || listeningHere)}
+          title={listeningHere ? "Stop dictating" : canDictate ? "Dictate with voice" : "Dictating needs Helm, which isn’t connected yet"}
           onClick={onMicClick}
           className={cx("icon-btn size-8 rounded-full", listeningHere && "bg-bad-soft text-bad hover:bg-bad-soft hover:text-bad")}>
           {transcribingHere ? <LoaderCircle size={14} className="animate-spin" />

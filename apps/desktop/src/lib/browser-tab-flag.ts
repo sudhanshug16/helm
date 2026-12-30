@@ -24,6 +24,12 @@ export function tabThread(): string | undefined {
   return want?.kind === "thread" ? want.id : undefined;
 }
 
+/** Opened as an empty New Chat page. One with words from the address bar sends them itself once it is live. */
+export function tabIsNewChat(): boolean {
+  const want = isBrowserTab() ? parseChatHash(window.location.hash) : undefined;
+  return want?.kind === "new" && !want.ask;
+}
+
 const OPEN_WAIT_MS = 400;
 /** Asks Helm's plugin in Ardia to show an address: in the tab that has it, else in a new one beside this. */
 function askPlugin(url: string): Promise<boolean> {

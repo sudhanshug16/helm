@@ -1,5 +1,5 @@
 import { backgroundOrigin } from "../lib/background-page";
-import { isBrowserTab, openPlaceTab, tabThread } from "../lib/browser-tab-flag";
+import { isBrowserTab, openPlaceTab, tabIsNewChat, tabThread } from "../lib/browser-tab-flag";
 import { placeSection, type HelmPlace } from "../lib/places-url";
 import {
   DEFAULT_MAIN_AGENT_ID, isQuietTime, isNewerVersion, nowIso, ProjectId, projectThreadId, QuietTimeConfig, type AgentId, type Attachment, type AgentRole, type AgentRun, AgentRunStatus, type Breadcrumb,
@@ -910,7 +910,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     podConfig: readCachedPodConfig(), origin: ownPod(), mode: "idle", probing: false, hasToken: false, session: 0, streamOnline: false, notLoaded: [], section: "board",
     popoutTarget, ...popoutView(popoutTarget),
     breadcrumbs: {}, messages: {}, messageCursors: {}, runCursors: {}, toolDetails: {}, streaming: {}, history: { shipped: undefined, archived: undefined }, counts: {}, notices: [], settingsTab: "general", appsMode: "apps",
-    chatListFilter: "active", chatDraft: false,
+    chatListFilter: "active", chatDraft: popoutTarget?.section === "agents" && tabIsNewChat(),
     openChatTabs: readOpenChatTabs(),
     overlayModalCount: 0,
     chatHistoryOpen: false,

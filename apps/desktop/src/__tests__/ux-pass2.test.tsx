@@ -161,7 +161,7 @@ describe("AgentsView keyboard affordances", () => {
     expect(agents).toContain("group-hover:opacity-100 group-focus-within:opacity-100");
     expect(agents).toContain("Fork to new chat");
     // The attached tab resets per conversation: ChatPane keys it on the composer key (thread / draft / role).
-    expect(agents).toContain('composerKey={thread?.id ?? (draft ? "draft" : role.id)}');
+    expect(agents).toContain('composerKey={thread?.id ?? (draft ? "draft" : role?.id)}');
     expect(src("components/ChatPane.tsx")).toContain("useEffect(() => { setChoice(undefined); }, [composerKey]);");
   });
 });

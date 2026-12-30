@@ -2,7 +2,7 @@ import { useEffect } from "react";
 import type { MessageId, TaskId, ThreadId } from "@helm/protocol";
 import { composerDraftKey } from "../components/ChatPane";
 import { errorText, useHelmStore, type HelmState, type SettingsTab } from "../store/useHelmStore";
-import { isBrowserTab, parseChatHash } from "./browser-tab-flag";
+import { isBrowserTab, parseChatHash, tabIsNewChat } from "./browser-tab-flag";
 import { chatIconSvg, preferredChatIcon } from "./chat-icons";
 import { chatLabel } from "./chat-list";
 import { clearSendId, getDraft, sendIdFor, setDraft } from "./drafts";
@@ -108,7 +108,7 @@ function goTo(want: HelmPlace) {
 
 /** Icons by the words of a chat's title, as its tab would have. */
 const PLACE_ICONS: Partial<Record<HelmPlace["place"], [id: string, word: string]>> = {
-  board: ["board", "kanban"], settings: ["settings", "settings"], apps: ["apps", "grid"], scripted: ["apps", "grid"],
+  "new-chat": ["new", "chat"], board: ["board", "kanban"], settings: ["settings", "settings"], apps: ["apps", "grid"], scripted: ["apps", "grid"],
   automations: ["automations", "automation"], clips: ["clips", "video"], memory: ["memory", "idea"], chats: ["chats", "timer"],
 };
 
@@ -146,7 +146,13 @@ export function useBrowserTab(target: PopoutTarget) {
         if (window.location.hash !== (hash && `#${hash}`)) window.history.replaceState(null, "", hash ? `#${hash}` : window.location.pathname + window.location.search);
         return;
       }
-      if (state.mode !== "live") return;
+      if (state.mode !== "live") {
+        // New Chat's field needs nothing from helmd.
+        const draft = tabIsNewChat();
+        if (state.chatDraft !== draft) useHelmStore.setState({ chatDraft: draft });
+        if (draft) name("New Chat", "new-chat");
+        return;
+      }
       if (opened !== state.session) {
         // Connecting clears the chat on screen, so it is opened again for every session.
         opened = state.session;
@@ -162,8 +168,7 @@ export function useBrowserTab(target: PopoutTarget) {
       }
       if (state.chatHistoryOpen) { name("All chats", "chats"); return; }
       if (state.chatDraft) {
-        document.title = "New Chat";
-        setFavicon(iconHref("new", "chat"));
+        name("New Chat", "new-chat");
         return;
       }
       const thread = state.threads.find((item) => item.id === state.threadId);
