@@ -23,7 +23,9 @@ if (part === "before") {
 }]]);
 else await suite([
   ["Slack is silent as soon as the plugin runs, also in a tab from before", async () => {
-    const old = (await app.tabs()).find((tab) => tab.url === SLACK); assert.ok(old, "the tab came back"); await app.call("activate_tab", { tab: old.id }); await sleep(1500);
+    const old = (await app.tabs()).find((tab) => tab.url === SLACK); assert.ok(old, "the tab came back"); await app.call("activate_tab", { tab: old.id });
+    // The first page after Ardia starts can take many seconds.
+    await until("its page", () => page(app, old.id, `!!window.first && location.href === ${JSON.stringify(SLACK)}`), 30000); await sleep(1500);
     assert.deepEqual(await both(old.id), [true, true]); assert.deepEqual(await both(await open(SLACK)), [true, true]);
   }],
   ["everything else about a notification is as before", async () => {
