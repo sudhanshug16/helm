@@ -152,7 +152,7 @@ export default function Device() {
 
       {!connection.url ? (
         <Panel title="Pair your pod">
-          <Text style={s.muted}>Connect to Helm on your computer over Tailscale or your LAN. Find the URL and token in Helm Desktop → Settings → Mobile.</Text>
+          <Text style={s.muted}>Connect to Helm on your computer over Tailscale or your LAN. The URL is its address with port 4242, and `helm d --print-token` shows the owner token there.</Text>
           {pairForm}
           <Feedback text={connection.error} error />
         </Panel>

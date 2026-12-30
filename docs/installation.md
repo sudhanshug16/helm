@@ -1,6 +1,6 @@
 # Installing Helm
 
-Helm ships as a desktop app (which bundles the `helm` / `helmd` binary) and as a standalone single-file CLI & daemon binary with zero GUI dependencies. Pick whichever matches your machine.
+Helm ships as an app for your computer (which bundles the `helm` / `helmd` binary and shows Helm in the [Ardia](https://ardia.dev) browser) and as a standalone single-file CLI & daemon binary with zero GUI dependencies. Pick whichever matches your machine.
 
 ## Platform support matrix
 
@@ -9,7 +9,7 @@ Helm ships as a desktop app (which bundles the `helm` / `helmd` binary) and as a
 | **macOS Apple Silicon (`darwin-arm64`)** | Yes (signed & notarized `.dmg`) | Yes (`helmd-<ver>-darwin-arm64.tar.gz`) | `curl -fsSL .../install.sh \| bash` |
 | **Linux `x86_64` (`linux-x64`)** | Yes (`.AppImage` & `.deb`) | Yes (`helmd-<ver>-linux-x64.tar.gz`) | `curl -fsSL .../install.sh \| bash` (or `--cli-only` / `--deb`) |
 | **Linux `arm64` (`linux-arm64`)** | — | Yes (`helmd-<ver>-linux-arm64.tar.gz`) | `curl -fsSL .../install.sh \| bash -s -- --cli-only` |
-| **Windows `x64` (`windows-x64`)** | Yes (`-setup.exe`) | Yes (`helmd-<ver>-windows-x64.zip`) | [GitHub Releases](https://github.com/sudhanshug16/helm/releases/latest) |
+| **Windows `x64` (`windows-x64`)** | Yes, [with limits](#windows-x64) (`-setup.exe`) | Yes (`helmd-<ver>-windows-x64.zip`) | [GitHub Releases](https://github.com/sudhanshug16/helm/releases/latest) |
 | **Android** | Sideload `.apk` | — | [GitHub Releases](https://github.com/sudhanshug16/helm/releases/latest) |
 | **Chrome** | Unpacked extension `.zip` | — | `--with-chrome-ext` or [GitHub Releases](https://github.com/sudhanshug16/helm/releases/latest) |
 
@@ -19,7 +19,16 @@ Helm ships as a desktop app (which bundles the `helm` / `helmd` binary) and as a
 
 ## Desktop + local daemon
 
-Best for laptops and workstations where you want the full Helm UI (Chat, Board, built-in Browser, Web Apps, Voice Dictation, Clips, Studio Apps) plus a managed local daemon.
+Best for laptops and workstations. The Helm app starts and updates the local daemon, and Helm's pages (chats, Work, Apps, Clips, Memory, Settings) are tabs in the Ardia browser. Dictation, Ask Helm and the clip recorder are part of the app.
+
+The app has no main window. The first time it opens, a small setup window gets you from nothing to a new chat:
+
+1. **Install Ardia**, from [ardia.dev](https://ardia.dev).
+2. **Add Helm to Ardia.** The app does this by itself.
+3. **Turn Helm on** in Ardia, under **Settings › Plugins**.
+4. On a Mac, allow what ⌘J and dictation need. You can skip this.
+
+After that the app is a menu bar item (**Set Up…** opens the window again). More in [docs/ardia](ardia/helm-app.md).
 
 ### macOS (Apple Silicon) & Linux (`x86_64`)
 
@@ -35,17 +44,19 @@ Options:
 - **User-local macOS app dir:** `... | bash -s -- --app-dir "$HOME/Applications"`
 - **Include Chrome extension:** `... | bash -s -- --with-chrome-ext`
 
-### How Helm Desktop exposes `helm` in your shell (`v0.1.123+`)
+### How the Helm app exposes `helm` in your shell
 
-Helm Desktop bundles the compiled daemon/CLI binary inside the app bundle (on macOS: `/Applications/Helm.app/Contents/Resources/bin/helmd`).
+The Helm app bundles the compiled daemon/CLI binary inside the app bundle (on macOS: `/Applications/Helm.app/Contents/Resources/bin/helmd`).
 
-- **Automatic on launch:** Whenever packaged Helm Desktop opens, it automatically links `~/.local/bin/helm` (and `/usr/local/bin/helm` if `/usr/local/bin` is already user-writable) to the bundled binary.
+- **Automatic on launch:** Whenever the installed app opens, it links `~/.local/bin/helm` (and `/usr/local/bin/helm` if `/usr/local/bin` is already user-writable) to the bundled binary.
 - **One-click `/usr/local/bin` install on macOS:** If `/usr/local/bin` requires administrator privileges and `~/.local/bin` isn't in your shell `$PATH`, open **Settings → General** and click **Set up the helm command** under **Helm app**.
-- **Stays in sync with updates:** Because the symlink points into `/Applications/Helm.app/Contents/Resources/bin/helmd`, future in-app Desktop updates upgrade the shell `helm` command automatically with no extra steps.
+- **Stays in sync with updates:** Because the symlink points into `/Applications/Helm.app/Contents/Resources/bin/helmd`, app updates upgrade the shell `helm` command automatically with no extra steps.
 
 ### Windows (`x64`)
 
 Download `Helm_<version>_x64-setup.exe` (and optionally `helmd-<version>-windows-x64.zip`) from the [latest release](https://github.com/sudhanshug16/helm/releases/latest).
+
+The app does not look for Ardia on Windows, so its setup stops at **Install Ardia**. The daemon it starts works, and Helm's pages open in any browser at `http://127.0.0.1:4242/app/`.
 
 ---
 
@@ -83,7 +94,7 @@ helm --version
 You do **not** need to run `helm d` just to use Helm Hub with local coding CLIs:
 
 - **Hub CLI only (no daemon needed):** `helm hub login`, `helm hub status`, `helm hub providers`, `helm hub auth`, `helm hub setup`, `helm hub unsetup` store credentials in `~/.helm/hub-cli.json` and talk directly to your Hub server.
-- **Headless pod daemon (`helm d`):** Run `helm d` when you want this machine to act as a Helm pod (agents, task graph, webhooks, cron, Tailscale mesh). Pair it to your main pod with `helm join <code|url>`.
+- **Headless pod daemon (`helm d`):** Run `helm d` when you want this machine to act as a Helm pod (agents, task graph, webhooks, cron, Tailscale mesh). Pair it to your main pod with `helm join <code|url>`. The standalone binary has no pages of its own: you see its work in Helm on a paired computer, or on the phone.
 
 ### Headless OAuth login
 
@@ -127,7 +138,7 @@ journalctl --user -u helm -f
 
 If you already have Kubernetes `helm` installed at `/usr/local/bin/helm` or `~/.local/bin/helm`:
 
-- **`install.sh`**, **Helm Desktop's PATH linker**, and **standalone `helmd` self-updates** all inspect existing files/symlinks before writing and **never overwrite a foreign `helm` binary**.
+- **`install.sh`**, **the Helm app's PATH linker**, and **standalone `helmd` self-updates** all inspect existing files/symlinks before writing and **never overwrite a foreign `helm` binary**.
 - `helmd` is always installed alongside it and accepts every `helm` subcommand (`helmd hub ...`, `helmd join ...`, `helmd --version`, or plain `helmd` to start the daemon).
 - Alternatively, install to a separate directory (`--bin-dir "$HOME/.helm/bin"`) or create an alias such as `alias helm-ai="$HOME/.local/bin/helmd"`.
 
@@ -149,7 +160,7 @@ The official repository `sudhanshug16/helm` is public and requires no GitHub tok
   - `helm update --version v0.1.126` — pin or roll back to a specific tag (`--force` reinstalls the current version)
   - On macOS when `helm` is symlinked into `/Applications/Helm.app`, `helm update` updates the full signed `Helm.app` bundle rather than modifying files inside it, keeping macOS code signing intact.
   - Standalone updates preserve the sibling `helm -> helmd` symlink without touching a foreign Kubernetes `helm` binary, and remind you if a running local `helmd` needs a restart.
-- **In-app updates:** Open **Settings → Updates** in Helm Desktop to see every pod and client version across your mesh, update one device or all of them, or enable synced **Auto-update**. All downloads are verified against `SHA256SUMS.txt` before replacing files.
+- **Updates from Helm:** When a newer version is there, the menu bar item offers it. Open **Settings → Updates** in Helm to see every pod and client version across your mesh, update one device or all of them, or enable synced **Auto-update**. All downloads are verified against `SHA256SUMS.txt` before replacing files.
 - **Linux `.deb`:** Update via `apt` or re-run `install.sh --deb`.
 - **Crash & error reporting:** Release builds report scrubbed errors to Sentry when `SENTRY_DSN` is configured at build time (tokens, prompts, transcripts, request bodies, IPs, and usernames are stripped; Session Replay is never enabled). Turn it off in **Settings → General → Privacy** or set `HELM_TELEMETRY=0` / `DO_NOT_TRACK=1`.
 
@@ -173,6 +184,7 @@ ln -sf helmd "$HOME/.local/bin/helm"
 ## Uninstall
 
 - **CLI / daemon-only:** Remove `~/.local/bin/helm`, `~/.local/bin/helmd` (and `/usr/local/bin/helm` if linked there). Local pod data and credentials live in `~/.helm/` — delete that directory only if you want to remove local tasks, history, and Hub CLI login state.
-- **macOS Desktop:** Quit Helm, move `/Applications/Helm.app` to Trash, and remove any symlink at `/usr/local/bin/helm` or `~/.local/bin/helm`.
-- **Linux Desktop:** Remove `~/.local/bin/Helm.AppImage` (or `sudo apt remove helm` for `.deb`).
+- **macOS app:** Quit Helm from its menu bar item, move `/Applications/Helm.app` to Trash, and remove any symlink at `/usr/local/bin/helm` or `~/.local/bin/helm`.
+- **Linux app:** Remove `~/.local/bin/Helm.AppImage` (or `sudo apt remove helm` for `.deb`).
+- **Helm in Ardia:** Remove the folder `plugins/helm` and the file `helm.json` from Ardia's config folder (`~/.config/ardia`).
 - **Revert coding CLI configs first:** Run `helm hub unsetup all` before uninstalling to cleanly restore `~/.claude/settings.json`, `~/.codex/config.toml`, `~/.gemini/antigravity-cli/settings.json`, and shell profile blocks.

@@ -342,7 +342,7 @@ export default function PodsScreen() {
               </Panel>
             </>
           )}
-          {!connection.url && pods.length === 0 ? <Banner tone="accent" title="Pair your first pod" body="Find the URL and access token in Helm Desktop → Settings → Mobile." /> : null}
+          {!connection.url && pods.length === 0 ? <Banner tone="accent" title="Pair your first pod" body="The URL is your computer's Tailscale address with port 4242, and `helm d --print-token` shows the owner token there." /> : null}
         </ScrollView>
       </KeyboardAvoidingView>
 

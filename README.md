@@ -4,14 +4,15 @@
 
 A local-first, flagship-model-first AI agent platform and team LLM proxy for individuals and small teams.
 
-- **Helm Desktop & `helm d` (daemon):** runs your agents against a shared task graph, browser tabs, memory, and inbound events (Slack, GitHub, webhooks, Android) with zero cloud dependency; extra machines join as pods over Tailscale.
+- **The Helm app & `helm d` (daemon):** runs your agents against a shared task graph, browser tabs, memory, and inbound events (Slack, GitHub, webhooks, Android) with zero cloud dependency; extra machines join as pods over Tailscale.
+- **Helm in Ardia:** chats, Work (the task board), Apps, Clips and settings are tabs in the [Ardia](https://ardia.dev) browser. The Helm app has no main window: it runs the daemon, adds Helm to Ardia, and keeps dictation, Ask Helm (⌘J) and clip recording behind a menu bar item. See [docs/ardia](docs/ardia/README.md).
 - **`helm` CLI & Helm Hub:** self-hosted team gateway with built-in OAuth subscription routing (Claude, Codex, Antigravity) and OpenAI-compatible API providers at explicit `/p/<slug>` URLs, per-user 5-hour and weekly USD budgets, live subscription quota stats, and one-command local CLI setup (`helm hub setup`).
 
 ## Choose your setup
 
 | Setup | Platforms | What you get | Start here |
 | --- | --- | --- | --- |
-| **Desktop + local daemon** | macOS (Apple Silicon), Linux (`x86_64` AppImage / `.deb`), Windows (`x64`) | Full Helm Desktop app with bundled `helmd` sidecar + shell `helm` CLI | [Install Desktop](#install-macos--linux) · [Installation guide](docs/installation.md#desktop--local-daemon) |
+| **Desktop + local daemon** | macOS (Apple Silicon), Linux (`x86_64` AppImage / `.deb`), Windows (`x64`, [with limits](docs/installation.md#windows-x64)) | The Helm app with its bundled `helmd`, Helm in the Ardia browser + shell `helm` CLI | [Install Desktop](#install-macos--linux) · [Installation guide](docs/installation.md#desktop--local-daemon) |
 | **CLI / daemon-only & headless Linux** | Linux (`x86_64` & `arm64`), macOS (Apple Silicon) | Single `helm` / `helmd` binary, zero GUI deps — use `helm hub ...` standalone or run headless `helm d` | [Headless / CLI-only](#cli-only--headless-linux) · [Installation guide](docs/installation.md#cli--daemon-only--headless-linux) |
 | **Helm Hub client (coding CLIs)** | Any machine with `helm` CLI | Route `claude`, `codex`, `agy` (Antigravity), and OpenAI-compatible / OpenCode CLIs through `/p/<slug>` with live model discovery & budget tracking | [Helm Hub guide](docs/helm-hub.md) |
 | **Multi-machine Mesh & companions** | macOS, Linux, Windows, Android APK, Chrome extension | Sync tasks, threads, memory, and browser automation across pods over Tailscale | [Mesh & Pods guide](docs/mesh-and-pods.md) |
@@ -19,13 +20,13 @@ A local-first, flagship-model-first AI agent platform and team LLM proxy for ind
 
 ## Install (macOS & Linux)
 
-Install or update Helm Desktop and the `helm` / `helmd` CLI (Apple Silicon macOS or `x86_64` Linux):
+Install or update the Helm app and the `helm` / `helmd` CLI (Apple Silicon macOS or `x86_64` Linux):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/sudhanshug16/helm/master/scripts/install.sh | bash
 ```
 
-> **Desktop auto-linking (`v0.1.123+`):** Packaged Helm Desktop automatically links `~/.local/bin/helm` (and `/usr/local/bin/helm` when writable) to its bundled binary on launch, and **Settings → General → Helm app → Set up the helm command** links it when that wasn't possible. Neither the Desktop app nor `install.sh` will ever overwrite an existing non-Helm `helm` binary (such as Kubernetes Helm).
+> **The `helm` command:** The installed Helm app automatically links `~/.local/bin/helm` (and `/usr/local/bin/helm` when writable) to its bundled binary on launch, and **Settings → General → Helm app → Set up the helm command** links it when that wasn't possible. Neither the app nor `install.sh` will ever overwrite an existing non-Helm `helm` binary (such as Kubernetes Helm).
 
 ### CLI-only & headless Linux
 
@@ -72,8 +73,10 @@ See [docs/helm-hub.md](docs/helm-hub.md) for every provider (`/p/<slug>`), codin
 
 | Guide | Covers |
 | --- | --- |
+| [docs/ardia/README.md](docs/ardia/README.md) | Helm in the Ardia browser: what the app does, the plugin, agents in Ardia's tabs, tests |
+| [docs/one-assistant.md](docs/one-assistant.md) | Chats, Ask Helm, projects and background work |
 | [docs/installation.md](docs/installation.md) | All platforms, Desktop vs CLI-only / headless Linux (`x86_64` & `arm64`), PATH & Kubernetes `helm` safety, systemd, updates & telemetry |
-| [docs/helm-hub.md](docs/helm-hub.md) | Built-in CLIProxyAPI providers (`/p/<slug>`), Claude / Codex / Antigravity (`agy`) / OpenAI-compatible (OpenCode) setup, headless OAuth, live model discovery & 5h/weekly USD budgets |
+| [docs/helm-hub.md](docs/helm-hub.md) | Built-in providers (`/p/<slug>`), Claude / Codex / Antigravity (`agy`) / OpenAI-compatible (OpenCode) setup, headless OAuth, live model discovery & 5h/weekly USD budgets |
 | [docs/mesh-and-pods.md](docs/mesh-and-pods.md) | Tailscale mesh, `helm join`, headless pods, Android sideload APK, and Chrome Companion |
 | [deploy/hub/README.md](deploy/hub/README.md) | Self-hosting Helm Hub with Docker Compose, admin dashboard, and backups |
 | [packages/daemon/README.md](packages/daemon/README.md) | Daemon internals, ACP harnesses, RPC / MCP / webhook endpoints, and environment variables |
@@ -93,7 +96,7 @@ gemini --acp                    # Gemini CLI          → preset "gemini-acp"
 agy acp                         # Antigravity CLI     → preset "antigravity-acp"
 ```
 
-Open **Settings → Harnesses & Runs** in Helm Desktop (or call `acp.discover`) to detect installed harnesses. Direct API providers (`anthropic`, `openai`, `gemini`, `openrouter`, `openai-compatible`) remain available via `env:VAR` or `secret:name` references.
+Open **Settings → Harnesses & Runs** in Helm (or call `acp.discover`) to detect installed harnesses. Direct API providers (`anthropic`, `openai`, `gemini`, `openrouter`, `openai-compatible`) remain available via `env:VAR` or `secret:name` references.
 
 ## Development quickstart
 
@@ -108,7 +111,7 @@ bun run dev:daemon    # start helm d (@helm/daemon) on http://127.0.0.1:4242 (+ 
 | --- | --- |
 | `bun run dev` | Run every workspace's `dev` script |
 | `bun run dev:daemon` | Run `@helm/daemon` (`helm` / `helmd`) in watch mode |
-| `bun run dev:desktop` | Run the desktop UI in Vite (`electron:dev` in `apps/desktop` runs Electron) |
+| `bun run dev:desktop` | Run Helm's pages in Vite on http://127.0.0.1:1420, against the helmd on port 4242 (`electron:dev` in `apps/desktop` runs the app as well) |
 | `bun run build` | Build every workspace that defines `build` |
 | `bun run check` | Typecheck all workspaces, then run all tests (logs in `node_modules/.cache/check/`) |
 | `bun run check:changed` | Typecheck all workspaces, then run only tests affected by your changes |
@@ -123,12 +126,12 @@ packages/
   hub/              @helm/hub      — Helm Hub team server, /p/<slug> proxy, OAuth, dashboard
   android-control/  @helm/android-control — Android companion protocol helpers
 apps/
-  desktop/          Electron + React desktop app (bundles `helmd` sidecar)
+  desktop/          The Helm app (Electron, bundles `helmd`), Helm's pages (React) and the Ardia plugin
   mobile/           Expo / React Native Android sideload app
   chrome-extension/ Chrome Companion extension
 deploy/
   hub/              Docker Compose deployment for self-hosted Helm Hub
-docs/               Installation, Helm Hub, Mesh, and Studio guides
+docs/               Installation, Ardia, Helm Hub, Mesh, and Studio guides
 ```
 
 ## Conventions

@@ -1,7 +1,7 @@
 /**
  * The addresses of Helm's places as browser tabs: `<base>/app/?popout=section:<name>&bare=1#<item>`.
  * Free of DOM and store imports: the Helm app's main process builds the same addresses. The Helm plugin for Ardia
- * keeps its own copy (`plugin/helm/src/model.ts` there) and opens nothing that doesn't look like one of these.
+ * keeps its own copy (`ardia-plugin/src/model.ts`) and opens nothing that doesn't look like one of these.
  */
 export type HelmPlace =
   | { place: "chat"; id: string; messageId?: string }

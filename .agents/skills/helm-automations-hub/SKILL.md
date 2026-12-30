@@ -17,9 +17,9 @@ Use this skill whenever you are creating or editing **Helm Apps & Automations** 
 
 - **Contracts & RPCs:** `packages/protocol/src/hub.ts`, `packages/protocol/src/automations.ts`, `packages/protocol/src/rpc.ts`
 - **Pod SQLite storage:** `packages/core/src/repositories/automations.ts`, `packages/core/src/repositories/issues.ts`
-- **Helm Hub server:** `packages/hub/src/` (`server.ts`, `routes/{admin,events,proxy,git,telemetry,template}.ts`, `cliproxy.ts`, `dashboard.ts`), Docker deploy in `deploy/hub/`
+- **Helm Hub server:** `packages/hub/src/` (`server.ts`, `routes/{admin,events,providers,proxy,git,telemetry,template,webhooks}.ts`, `dashboard.ts`), Docker deploy in `deploy/hub/`
 - **Daemon Automations & Hub client:** `packages/daemon/src/automations/{store,runner,lint,compile,cron}.ts`, `packages/daemon/src/hub/{client,template}.ts`, `packages/daemon/src/agents/automation-tools.ts`
-- **Desktop UI:** `apps/desktop/src/views/{AutomationsView,HubSettings}.tsx`, `apps/desktop/src/components/{AppUiRenderer,AppSandboxFrame,IssueReportModal}.tsx`
+- **Helm's pages (tabs in the Ardia browser):** `apps/desktop/src/views/{AutomationsView,HubSettings}.tsx`, `apps/desktop/src/components/{AppUiRenderer,AppSandboxFrame,IssueReportModal}.tsx`
 
 ## Writing Apps & Automations
 
@@ -83,7 +83,7 @@ Automations live in `<dataDir>/workspace/automations/{personal,shared}/<id>/` (`
    ```
 3. **Sandboxed App** (`kind: "ui"`, `uiMode: "sandbox"`, `uiEntryFile: "ui.html"`):
    - `render(ctx)` returns `{ initialData }`.
-   - `ui.html` runs inside `<iframe sandbox="allow-scripts">` (loaded via `public/app-sandbox.html` so packaged Electron CSP never blocks scripts) and talks to `helmd` strictly through `window.helmApp` (`initialData`, `callAction(name, payload)`, `refresh(params)`, `toast(msg, tone)`, `flagIssue(draft)`).
+   - `ui.html` runs inside `<iframe sandbox="allow-scripts">` (loaded via `public/app-sandbox.html` so the page's own CSP never blocks its scripts) and talks to `helmd` strictly through `window.helmApp` (`initialData`, `callAction(name, payload)`, `refresh(params)`, `toast(msg, tone)`, `flagIssue(draft)`).
 
 ## Anti-N+1 & Budget Rules (Mandatory)
 
@@ -105,7 +105,7 @@ Automations live in `<dataDir>/workspace/automations/{personal,shared}/<id>/` (`
 ## Helm Hub Master Template & Proxy
 
 - Org onboarding templates live on Helm Hub (`GET /api/template`, `PUT /api/admin/template`) and apply **idempotently & non-destructively** via `hub.template.apply` (Web Apps, Routing Rules, MCP Servers with `${secret:key}` header/env interpolation, Seed Memory, Dictation dictionary words/snippets, Harness & Onboarding Checklist).
-- LLM proxy routes (`/proxy/llm/{anthropic,openai,gemini,openrouter}/*`) support optional **CLIProxyAPI** upstream delegation (`HELM_HUB_CLIPROXY_URL` + `HELM_HUB_CLIPROXY_KEY`) via `deploy/hub/docker-compose.yml`; dictation routes (`/proxy/dictation/{sarvam,gemini,groq,openai}/*`) use direct vendor keys.
+- LLM proxy routes (`/proxy/llm/{anthropic,openai,gemini,openrouter}/*`) and dictation routes (`/proxy/dictation/{sarvam,gemini,groq,openai}/*`) use the Hub's direct vendor keys (`deploy/hub/docker-compose.yml`). Subscription accounts and other OpenAI-compatible providers are at `/p/<slug>` (`routes/providers.ts`).
 
 ## Evolving the System (Checklist)
 
@@ -114,6 +114,5 @@ Automations live in `<dataDir>/workspace/automations/{personal,shared}/<id>/` (`
 3. Keep `HubClient` proxy URL suffixes aligned with daemon provider adapters (`openai`/`openrouter`/`groq` → `/v1`, `gemini` LLM → `/v1beta`, `anthropic`/`sarvam`/`gemini` dictation → root).
 4. Always run before pushing:
    ```bash
-   bun run --filter '*' typecheck
-   bun test packages/protocol packages/core packages/hub packages/daemon apps/desktop
+   bun run check
    ```

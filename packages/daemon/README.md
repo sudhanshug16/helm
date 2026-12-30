@@ -20,7 +20,7 @@ Plain `helm d` (or `helmd`) listens on `127.0.0.1:4242`, and, when Tailscale is 
 helmd 0.1.3 listening on http://127.0.0.1:4242 and http://100.75.158.99:4242 (tailnet)
 ```
 
-- Other pods, your phone, and remote desktops on your tailnet reach the pod with no `HELM_HOST`, and its join code advertises `http://<tailscale-ip>:4242` (`mesh.join_info` reports `reachable: true`).
+- Other pods, your phone, and browsers on your other computers reach the pod with no `HELM_HOST`, and its join code advertises `http://<tailscale-ip>:4242` (`mesh.join_info` reports `reachable: true`).
 - It never binds LAN or public interfaces, so port 4242 stays closed on coffee-shop Wi-Fi. Requests over the tailnet always need the owner token. Tokenless access is only for loopback.
 - The Tailscale address comes from the network interfaces (`tailscale0` on Linux, `utun*` on macOS, `Tailscale` on Windows), falling back to `tailscale ip -4`. Without Tailscale, helmd serves `127.0.0.1` only. If the Tailscale address can't be bound, helmd logs a warning and keeps serving loopback.
 - `HELM_TAILSCALE=0` turns this off. Setting `HELM_HOST` (or `--host`) binds exactly that one address instead: `127.0.0.1` for loopback-only, `0.0.0.0` for every interface (pair with `HELM_ADVERTISE_URL` if peers need a specific URL).
@@ -44,7 +44,7 @@ Helm drives local coding agents over the [Agent Client Protocol](https://agentcl
 { "provider": "acp", "model": "default", "acpCommand": "/opt/bin/my-agent", "acpArgs": ["--stdio"] }
 ```
 
-`acp.discover` (and **Settings → Harnesses & Runs** in the desktop app) lists what is installed on the pod, what can run through `npx`, and versions. In the desktop **Set up Helm** dialog, *ACP (Local Agent Harness)* is the default provider and needs no credential. Direct API providers (`anthropic`, `openai`, `gemini`, `openrouter`, `openai-compatible`) keep working side by side.
+`acp.discover` (and **Settings → Harnesses & Runs** in Helm) lists what is installed on the pod, what can run through `npx`, and versions. In the **Set up Helm** dialog, *ACP (Local Agent Harness)* is the default provider and needs no credential. Direct API providers (`anthropic`, `openai`, `gemini`, `openrouter`, `openai-compatible`) keep working side by side.
 
 How an ACP run works (`src/acp`):
 
@@ -65,6 +65,7 @@ How an ACP run works (`src/acp`):
 | `HELM_ALLOW_LOOPBACK_NOAUTH`, `HELM_ALLOWED_ORIGINS` | tokenless access from local Host and Origin is enabled. Additional browser origins require an owner token. |
 | `SLACK_SIGNING_SECRET`, `SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN` (Socket Mode), `HELM_SLACK_OWNER_ID` | Slack off |
 | `GITHUB_WEBHOOK_SECRET`, `HELM_GITHUB_REVIEWER_LOGIN` | GitHub off. Set the reviewer's GitHub login to let its authenticated comments update the automated review gate. |
+| `HELM_WEB_DIR` | no pages. The Helm app sets it to the folder with Helm's built interface, which helmd serves at `/app/`. |
 | `HELM_MODEL_PRICING` | JSON overrides for the USD/MTok table |
 
 ACP roles need no model credentials. For direct API roles, model credentials are never stored in the replicated data. Each role's `modelConfig.apiKeyEnvOrRef` points at `env:VAR` or at `secret:name`. Named secrets live in `<data>/secrets.json` (mode 0600) and are set through the `secrets.set` RPC.
@@ -75,7 +76,8 @@ ACP roles need no model credentials. For direct API roles, model credentials are
 |---|---|---|
 | `GET /health`, `GET /api/health` | public subset; full details with owner auth | pod, version, uptime, active runs, browser, peers, anchor |
 | `POST /api/rpc` | owner | `RpcRequest` → `RpcResponse` for all protocol `RpcMethods`, plus the daemon methods below. Large lists and pages are gzipped for callers on other machines that accept it (`src/util/rpc-gzip.ts`). |
-| `GET /ws/events` (desktop), `GET /ws` (mobile) | owner (loopback, bearer header, or `?token=`) | `HelmServerFrame` hello, then `subscribe {topics, sinceSeq}` with replay; `rpc` frames; heartbeat every 25 s |
+| `GET /app/` | none; the page signs in like any other client | Helm's interface, when `HELM_WEB_DIR` is set |
+| `GET /ws/events` (Helm's pages and the Ardia plugin), `GET /ws` (phone) | owner (loopback, bearer header, or `?token=`) | `HelmServerFrame` hello, then `subscribe {topics, sinceSeq}` with replay; `rpc` frames; heartbeat every 25 s |
 | `POST/GET/DELETE /mcp` | owner; optional `X-Helm-Thread` acts as Helm in that thread (attributed to the thread's run) | MCP Streamable HTTP (JSON responses), `helm_*` tools |
 | `POST /api/events/android` | bearer + `X-Helm-Scope: owner` | `AndroidControlEvent`. `Idempotency-Key` dedupes. Returns 202 when new, 200 for a duplicate, 409 for an unknown command result. |
 | `GET /api/events/android/commands` | bearer + `X-Helm-Scope: owner` | one `AndroidCommand`, or 204 when none is queued |
@@ -84,7 +86,8 @@ ACP roles need no model credentials. For direct API roles, model credentials are
 | `POST /api/webhooks/github` | `X-Hub-Signature-256` | `X-GitHub-Delivery` dedupe; updates PR, CI and Codex review state on linked tasks |
 | `POST /api/webhooks/:connectorId` | per-connector HMAC (`X-Helm-Signature: sha256=`) or bearer | requires `Idempotency-Key` |
 | `GET/POST /api/mesh/ops`, `POST /api/mesh/heartbeat`, `POST /api/mesh/browser/action` | mesh token + HMAC-signed bodies | op-log pull and push, pod registry, browser failover |
-| `WS /ws/chrome-ext` | pairing token in `hello` | the Chrome companion relay protocol (`ChromeExtMessage`) |
+| `WS /ws/chrome-ext` | pairing token in `hello` | the relay protocol of the Chrome companion and the Ardia plugin (`ChromeExtMessage`) |
+| `WS /ws/desktop`, `POST /api/desktop/call` | see [app-link.md](../../docs/ardia/app-link.md) | the link between Helm's pages and the Helm app |
 
 Daemon RPC methods:
 
@@ -109,14 +112,14 @@ Daemon RPC methods:
 
   It also includes a `MockLlmProvider` for tests.
 - **Mesh** (`src/mesh`). In standalone mode a pod needs nothing else. In mesh mode, pods heartbeat each other, pull and push HLC op-logs, and elect the lowest online pod id as anchor. That pod holds a fenced lease, and when it goes offline the next pod takes over.
-  - **Pairing, live.** `mesh.join_info` returns a one-line join code (`helm-mesh:<base64url({url, meshToken, podName})>`). `mesh.add_peer({ joinCode })` (or `{ url, meshToken }`) on another pod adopts that mesh token, heartbeats, and syncs both ways immediately; on any failure the token and peer list roll back. The pod being joined learns the joiner from its signed heartbeat, so one add links both pods. Desktop: Settings → Pods & Mesh → Copy join code / Add pod. CLI: `helm join <helm-mesh:...|url> [--token T]` (alias: `helmd join ...`; uses the running local daemon, else writes the files below for the next start).
+  - **Pairing, live.** `mesh.join_info` returns a one-line join code (`helm-mesh:<base64url({url, meshToken, podName})>`). `mesh.add_peer({ joinCode })` (or `{ url, meshToken }`) on another pod adopts that mesh token, heartbeats, and syncs both ways immediately; on any failure the token and peer list roll back. The pod being joined learns the joiner from its signed heartbeat, so one add links both pods. In Helm: Settings → Pods & Mesh → Copy join code / Add pod. CLI: `helm join <helm-mesh:...|url> [--token T]` (alias: `helmd join ...`; uses the running local daemon, else writes the files below for the next start).
   - **Persistence.** Added and heartbeat-learned peers live in `<data>/mesh-peers.json` (0600) and merge with `HELM_PEERS` at startup; an adopted mesh token is written to `<data>/credentials.json` (0600). `mesh.remove_peer` forgets a peer, and heartbeats from it do not re-add it until you add it again.
   - **Advertised URL.** Without `HELM_ADVERTISE_URL`, a pod advertises `http://<tailscale-ip>:<port>` whenever it listens there: by default when Tailscale is up, or with `HELM_HOST=0.0.0.0`. A loopback-only pod (no Tailscale, or `HELM_HOST=127.0.0.1`) still pairs outward, but its join code is flagged unreachable with a hint.
-- **Browser** (`src/browser`) supports three modes: `user-chrome` uses the extension hub, `managed-pod` uses Playwright (only when it is installed), and `auto` tries both. When neither is available locally, the request fails over to a peer advertising the needed capability. During a human takeover the router returns `humanTakeover: true` and does not fail over. A step that somebody stopped does not fail over either, also when it ran on a peer. Agents can ask for one only in the browser the person uses (Ardia, or Chrome with the extension). `browser.stop_all` ends running steps, takes back every shared tab and closes the managed browser's tabs.
+- **Browser** (`src/browser`) supports three modes: `user-chrome` uses the person's own browser (Ardia through Helm's plugin, or Chrome with the extension), `managed-pod` uses Playwright (only when it is installed), and `auto` tries both. When neither is available locally, the request fails over to a peer advertising the needed capability. During a human takeover the router returns `humanTakeover: true` and does not fail over. A step that somebody stopped does not fail over either, also when it ran on a peer. Agents can ask for one only in the browser the person uses (Ardia, or Chrome with the extension). `browser.stop_all` ends running steps, takes back every shared tab and closes the managed browser's tabs.
 
 ## Client contract notes
 
 - A Helm page opened from another computer asks for the owner token and uses it for RPC and `/ws/events`. Local Host and Origin can use tokenless loopback access when enabled.
 - Mobile web cannot send headers on a WebSocket, so `/ws` also accepts `?token=`.
-- `message.delta.messageId` matches the `id` of the final `message.created`, which is what the desktop store needs to close the streaming bubble.
+- `message.delta.messageId` matches the `id` of the final `message.created`, which is what the pages' store needs to close the streaming bubble.
 - Agent CLI subprocesses inherit the daemon user's file and credential access.

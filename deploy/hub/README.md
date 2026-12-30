@@ -3,7 +3,7 @@
 Helm Hub is a self-hosted team server providing:
 - **Built-in native providers (`/p/<slug>`):** OAuth pools for **Claude**, **Codex**, and **Antigravity** plus **OpenAI-compatible** API providers (OpenRouter, Groq, vLLM, etc.), with multi-account 429 failover, live quota stats, and zero-cache live model discovery.
 - **Per-user budgets & bird's-eye usage:** rolling 5-hour and weekly (7-day) USD spend limits (HTTP `429` + `Retry-After`), optional monthly limits, and team usage analytics (no prompt/response payload logging).
-- **Helm Desktop integration:** user & API key management (auto-generated `hk_…` or custom exact API keys), direct dictation & LLM proxy (Sarvam / Groq / OpenAI / Anthropic / Gemini / OpenRouter), Clips sharing, each user's own signed webhooks, shared automations Git smart-HTTP server, Master Template onboarding, and `/dashboard`.
+- **Helm integration:** user & API key management (auto-generated `hk_…` or custom exact API keys), direct dictation & LLM proxy (Sarvam / Groq / OpenAI / Anthropic / Gemini / OpenRouter), Clips sharing, each user's own signed webhooks, shared automations Git smart-HTTP server, Master Template onboarding, and `/dashboard`.
 
 ## Service
 
@@ -48,7 +48,7 @@ docker compose exec helm-hub cat /data/admin-key.txt   # bootstrap admin key
 ## 4. Connect clients
 
 - **Coding CLIs (`claude`, `codex`, `agy`, OpenCode / OpenAI SDKs):** See [docs/helm-hub.md](../../docs/helm-hub.md) (`helm hub login` + `helm hub setup`).
-- **Helm Desktop:** Open **Settings → Helm Hub**, paste `${HELM_HUB_PUBLIC_URL}` and the user's API key, and enable LLM / dictation proxying as desired.
+- **Helm:** Open **Settings → Helm Hub**, paste `${HELM_HUB_PUBLIC_URL}` and the user's API key, and enable LLM / dictation proxying as desired.
 
 ## Operations
 

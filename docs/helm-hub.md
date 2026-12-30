@@ -13,7 +13,7 @@ Every provider you add in Helm Hub gets its own explicit URL so there is never a
 | `antigravity` | `https://<hub>/p/<slug>` | Gemini REST (`/v1beta/models/...`, `/v1beta/models`) | Antigravity CLI (`agy`), Gemini CLI / SDKs |
 | `openai_compatible` | `https://<hub>/p/<slug>/v1` | OpenAI Chat / Responses (`/v1/*`) | OpenCode (`opencode`), OpenRouter / Groq / vLLM / any OpenAI-compatible tool |
 
-> Legacy `/proxy/llm/<provider>/*` and `/proxy/dictation/<provider>/*` routes remain live for Helm Desktop's built-in LLM & dictation proxy and enforce the same per-user USD budgets.
+> Legacy `/proxy/llm/<provider>/*` and `/proxy/dictation/<provider>/*` routes remain live for Helm's own LLM & dictation proxy and enforce the same per-user USD budgets.
 
 ---
 
