@@ -25,7 +25,7 @@ Install or update Helm Desktop and the `helm` / `helmd` CLI (Apple Silicon macOS
 curl -fsSL https://raw.githubusercontent.com/sudhanshug16/helm/master/scripts/install.sh | bash
 ```
 
-> **Desktop auto-linking (`v0.1.123+`):** Packaged Helm Desktop automatically links `~/.local/bin/helm` (and `/usr/local/bin/helm` when writable) to its bundled binary on launch, and adds **Helm → Install 'helm' Command in PATH…** in the macOS menu bar and **Settings → Pods & Mesh → Local engine**. Neither the Desktop app nor `install.sh` will ever overwrite an existing non-Helm `helm` binary (such as Kubernetes Helm).
+> **Desktop auto-linking (`v0.1.123+`):** Packaged Helm Desktop automatically links `~/.local/bin/helm` (and `/usr/local/bin/helm` when writable) to its bundled binary on launch, and **Settings → General → Helm app → Set up the helm command** links it when that wasn't possible. Neither the Desktop app nor `install.sh` will ever overwrite an existing non-Helm `helm` binary (such as Kubernetes Helm).
 
 ### CLI-only & headless Linux
 

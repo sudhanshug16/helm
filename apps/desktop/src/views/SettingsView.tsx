@@ -1,7 +1,6 @@
-import { DEFAULT_DAEMON } from "../lib/helm-client";
 import { useCallback, useEffect, useState, type CSSProperties } from "react";
 import {
-  Activity, ArrowUpRight, BookOpen, Bot, Brain, Check, Chrome, Cloud, Copy, Cpu, Download, Globe, KeyRound, Laptop, Lock, Mic, MoonStar, Play, Plug, Plus, RefreshCw, Repeat, RotateCcw, Server, Settings2, SlidersHorizontal, Square, Terminal, X,
+  Activity, ArrowUpRight, BookOpen, Bot, Brain, Check, Chrome, Cloud, Copy, Cpu, Download, Globe, KeyRound, Laptop, Lock, Mic, MoonStar, Plug, Plus, RefreshCw, Repeat, Server, Settings2, SlidersHorizontal, Square, X,
   type LucideIcon,
 } from "lucide-react";
 import { isSyncActive, isTerminalRunStatus, type AgentRun, type DaemonSystemOutput, type MeshPeerState, type PeerSyncProgress, type PodNode } from "@helm/protocol";
@@ -9,12 +8,10 @@ import { useShallow } from "zustand/react/shallow";
 import { AddPodModal } from "../components/AddPodModal";
 import { ResizeHandle, useResizablePane } from "../components/ResizeHandle";
 import { SecretRequestsStrip } from "../components/SecretRequestCard";
-import { cx, Dot, EmptyState, Modal, Panel, Pill, ProgressBar, Segmented, Spinner, Toggle, useAction, ViewHeader, type Tone } from "../components/ui";
+import { cx, Dot, EmptyState, Modal, Panel, Pill, ProgressBar, Segmented, Spinner, useAction, ViewHeader, type Tone } from "../components/ui";
 import { urlHost } from "../lib/browser";
 import { useIsDeveloperMode } from "../lib/dev-mode";
 import { useHelmAppLink } from "../lib/helm-app";
-import { getDesktopBridge, isDesktop, type DesktopCliInstallStatus } from "../lib/desktop-bridge";
-import type { LocalPodStatus } from "../lib/local-pod";
 import { age, compact, recentRuns, runDuration, shortTime, syncedText, syncStatsText, textLabel, usd } from "../lib/presentation";
 import { DictationSettings } from "./DictationSettings";
 import { HabitsSettings } from "./HabitsSettings";
@@ -278,124 +275,6 @@ export function PodsPanel() {
   </Panel>;
 }
 
-export function localEngineState(pod: LocalPodStatus | null): { label: string; tone: Tone } {
-  if (pod?.running) return pod.managed ? { label: "Running · managed by Helm", tone: "ok" } : { label: "Running externally", tone: "info" };
-  if (pod?.unresponsive) return { label: "Unresponsive", tone: "bad" };
-  if (pod?.otherService) return { label: "Port in use", tone: "warn" };
-  return { label: "Stopped", tone: "quiet" };
-}
-
-/** Presentational Local engine card (exported for tests). */
-export function LocalEngineCard({ pod, starting, stopping, autoStart, onStart, onStop, onAutoStart, onForceRestart, cli, installingCli, onInstallCli }: {
-  pod: LocalPodStatus | null; starting: boolean; stopping: boolean; autoStart: boolean;
-  onStart: () => void; onStop: () => void; onAutoStart: (enabled: boolean) => void; onForceRestart?: () => void;
-  cli?: DesktopCliInstallStatus | null; installingCli?: boolean; onInstallCli?: () => void;
-}) {
-  const developerMode = useIsDeveloperMode();
-  const state = localEngineState(pod);
-  const canStart = !pod || pod.bundled;
-  const unresponsive = !pod?.running && !!pod?.unresponsive;
-  const portInUse = !pod?.running && !unresponsive && !!pod?.otherService;
-  const blocker = pod?.blockingPid !== undefined ? `${pod.blockingCommand ?? "process"}, PID ${pod.blockingPid}` : undefined;
-  return <Panel title="Local engine (this computer)" icon={Laptop} actions={<Pill tone={state.tone}>{starting ? "Starting…" : state.label}</Pill>}>
-    <div className="flex flex-col gap-4 p-4">
-      <div className="flex items-start gap-3">
-        <div className="min-w-0 flex-1">
-          <p className="text-sm text-fg-2">Helm runs <span className="font-mono">helmd</span> right here at <span className="font-mono text-fg-3">{urlHost(pod?.url ?? DEFAULT_DAEMON)}</span> for instant, local-first work. Paired remote pods stay optional and sync in the background.</p>
-          {pod?.running && !pod.managed && <p className="mt-1 text-xs text-fg-3">Another helmd is already serving this computer, so Helm uses it and leaves it running.</p>}
-          {pod && !pod.bundled && <p className="mt-1 text-xs text-fg-3">No bundled helmd was found. Install Helm Desktop from a release, or run <span className="font-mono">helmd</span> yourself.</p>}
-          {unresponsive && <p className="mt-1 text-xs text-fg-3">Something is holding port 4242 but not answering{blocker ? ` (${blocker})` : ""}. Force restart stops a hung helmd and starts a fresh one; it never stops other apps.</p>}
-          {portInUse && <p className="mt-1 text-xs text-fg-3">Another app{blocker ? ` (${blocker})` : ""} is using port 4242, so Helm cannot start its engine there. Quit that app or free the port, then start again.</p>}
-          {pod?.error && !pod.running && (pod.bundled || unresponsive || portInUse) && <p role="alert" className="mt-1 line-clamp-3 text-xs text-bad selectable" title={pod.error}>{pod.error}</p>}
-        </div>
-        {pod?.running && pod.managed
-          ? <button className="btn h-7 shrink-0 px-2.5 text-xs" disabled={stopping} onClick={onStop}>
-              {stopping ? <Spinner size={12} /> : <Square size={9} fill="currentColor" />} Stop</button>
-          : unresponsive
-            ? <button className="btn btn-primary h-7 shrink-0 px-2.5 text-xs" disabled={starting || !onForceRestart} onClick={onForceRestart}>
-                {starting ? <Spinner size={12} /> : <RotateCcw size={11} />} Force restart</button>
-            : portInUse
-              ? <button className="btn h-7 shrink-0 px-2.5 text-xs" disabled={starting || !canStart} onClick={onStart} title="Check again">
-                  {starting ? <Spinner size={12} /> : <Play size={11} />} Retry</button>
-              : !pod?.running && <button className="btn btn-primary h-7 shrink-0 px-2.5 text-xs" disabled={starting || !canStart} onClick={onStart}>
-                  {starting ? <Spinner size={12} /> : <Play size={11} />} Start</button>}
-      </div>
-      <Toggle checked={autoStart} onChange={onAutoStart} name="localPodAutoStart" label="Start automatically when Helm opens"
-        description="In auto mode (or when this computer's pod is pinned) Helm starts its local engine at launch. A remote pinned pod is never overridden." />
-      {developerMode && cli?.supported && (
-        <div className="flex items-start gap-3 border-t border-line pt-3.5">
-          <div className="min-w-0 flex-1">
-            <div className="flex items-center gap-2">
-              <span className="text-sm font-medium text-fg">Shell command (<span className="font-mono">helm</span>)</span>
-              {cli.inSystemPath
-                ? <Pill tone="ok">Installed</Pill>
-                : cli.installed
-                  ? <Pill tone="info">User PATH</Pill>
-                  : cli.conflictPath
-                    ? <Pill tone="warn">Conflict</Pill>
-                    : <Pill tone="quiet">Not in PATH</Pill>}
-            </div>
-            <p className="mt-1 text-xs text-fg-3">
-              {cli.detail ?? "Link the bundled helm CLI into your shell PATH for commands like helm hub login and helm d."}
-            </p>
-          </div>
-          {!cli.inSystemPath && onInstallCli && (
-            <button type="button" className="btn h-7 shrink-0 px-2.5 text-xs" disabled={installingCli} onClick={onInstallCli}>
-              {installingCli ? <Spinner size={12} /> : <Terminal size={11} />}
-              {cli.installed ? "Install in /usr/local/bin" : "Install helm CLI"}
-            </button>
-          )}
-        </div>
-      )}
-    </div>
-  </Panel>;
-}
-
-/** Settings → Pods & Mesh: the helmd Helm Desktop manages on this computer. */
-export function LocalEnginePanel() {
-  const { localPod, startingLocalPod, localPodAutoStart, startLocalPod, stopLocalPod, forceRestartLocalPod, refreshLocalPodStatus, setLocalPodAutoStart, notify } = useHelmStore(useShallow((state) => ({
-    localPod: state.localPod, startingLocalPod: state.startingLocalPod, localPodAutoStart: state.localPodAutoStart, startLocalPod: state.startLocalPod,
-    stopLocalPod: state.stopLocalPod, forceRestartLocalPod: state.forceRestartLocalPod, refreshLocalPodStatus: state.refreshLocalPodStatus, setLocalPodAutoStart: state.setLocalPodAutoStart, notify: state.notify,
-  })));
-  const [stopping, setStopping] = useState(false);
-  const [cli, setCli] = useState<DesktopCliInstallStatus | null>(null);
-  const [installingCli, setInstallingCli] = useState(false);
-  useEffect(() => {
-    const refresh = () => void refreshLocalPodStatus().catch(() => {});
-    refresh();
-    const timer = setInterval(refresh, 10_000);
-    return () => clearInterval(timer);
-  }, [refreshLocalPodStatus]);
-  useEffect(() => {
-    const api = getDesktopBridge()?.cli;
-    if (!api) return;
-    let alive = true;
-    void api.status().then((status) => { if (alive) setCli(status); }).catch(() => {});
-    return () => { alive = false; };
-  }, []);
-  if (!localPod && !isDesktop()) return null;
-  const installCli = () => {
-    const api = getDesktopBridge()?.cli;
-    if (!api) return;
-    setInstallingCli(true);
-    void api.install()
-      .then((status) => {
-        setCli(status);
-        if (status.inSystemPath) notify(`Installed helm CLI at ${status.installedPath}`);
-        else if (status.detail) notify(status.detail);
-      })
-      .catch((error) => notify(errorText(error)))
-      .finally(() => setInstallingCli(false));
-  };
-  return <LocalEngineCard pod={localPod} starting={startingLocalPod} stopping={stopping} autoStart={localPodAutoStart}
-    onStart={() => void startLocalPod()} onAutoStart={setLocalPodAutoStart} onForceRestart={() => void forceRestartLocalPod()}
-    cli={cli} installingCli={installingCli} onInstallCli={installCli}
-    onStop={() => {
-      setStopping(true);
-      void stopLocalPod().catch((error) => notify(errorText(error))).finally(() => setStopping(false));
-    }} />;
-}
-
 const finishedTone: Partial<Record<AgentRun["status"], Tone>> = { completed: "ok", failed: "bad", cancelled: "quiet" };
 
 function RecentRunRow({ run, task, pod, openThread }: {
@@ -547,7 +426,7 @@ function SettingsPage({ tab }: { tab: SettingsTab }) {
     case "memory": return <MemoryView embedded />;
     case "permissions": return <PermissionsSettings />;
     case "dictation": return <DictationSettings />;
-    case "pods": return <><LocalEnginePanel /><PodsPanel /><BrowserControlPanel /></>;
+    case "pods": return <><PodsPanel /><BrowserControlPanel /></>;
     case "hub": return <HubSettings />;
     case "integrations": return <IntegrationsSettings />;
     case "skills": return <SkillsSettings />;

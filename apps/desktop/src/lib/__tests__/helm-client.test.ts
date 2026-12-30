@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { encodeMeshJoinCode, newId, nowIso, parseMeshJoinCode, PROTOCOL_VERSION, type HelmClientFrame } from "@helm/protocol";
 import {
-  DEFAULT_DAEMON, HelmClient, HelmRpcError, normalizeDaemonUrl, PodUnreachableError, readPodBookmarks,
+  HelmClient, HelmRpcError, normalizeDaemonUrl, PodUnreachableError,
 } from "../helm-client";
 
 describe("daemon RPC", () => {
@@ -254,27 +254,5 @@ describe("mesh pairing RPC", () => {
     await expect(client.callSystem("mesh.add_peer", { url: "http://100.75.158.99:4242" })).rejects.toMatchObject({
       code: "forbidden", message: expect.stringContaining("rejected this pod's mesh token"),
     });
-  });
-});
-
-describe("pod bookmarks", () => {
-  test("keep the local pod first, dedupe, and never drop it", () => {
-    const store = new Map<string, string>();
-    const originalDescriptor = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
-    Object.defineProperty(globalThis, "localStorage", {
-      configurable: true,
-      writable: true,
-      value: { getItem: (k: string) => store.get(k) ?? null, setItem: (k: string, v: string) => void store.set(k, v), removeItem: (k: string) => void store.delete(k) },
-    });
-    try {
-      expect(readPodBookmarks()).toEqual([{ origin: DEFAULT_DAEMON, name: "Local pod" }]);
-      store.set("helm.daemon.bookmarks", JSON.stringify([{ origin: "100.75.158.99", name: "jalebi" }, { origin: "http://100.75.158.99:4242/" }]));
-      expect(readPodBookmarks()).toEqual([{ origin: DEFAULT_DAEMON, name: "Local pod" }, { origin: "http://100.75.158.99:4242", name: "jalebi" }]);
-      store.set("helm.daemon.bookmarks", "{corrupt");
-      expect(readPodBookmarks()).toEqual([{ origin: DEFAULT_DAEMON, name: "Local pod" }]);
-    } finally {
-      if (originalDescriptor) Object.defineProperty(globalThis, "localStorage", originalDescriptor);
-      else Reflect.deleteProperty(globalThis, "localStorage");
-    }
   });
 });

@@ -27,9 +27,9 @@ Set `HELM_HOST=127.0.0.1` to stay loopback-only, or `HELM_TAILSCALE=0` to disabl
 
 `helm join` adopts the mesh token, heartbeats the peer, and syncs the task graph, threads, memory, and settings live both ways (if `helm d` isn't running yet, it writes `~/.helm/mesh-peers.json` and `~/.helm/credentials.json` so the next `helm d` connects automatically).
 
-## Connecting Helm Desktop to a remote pod
+## Opening Helm on another computer's pod
 
-In Helm Desktop, click the pod switcher in the bottom-left (or **Settings → General → Pod connection**) to switch between your local engine (`127.0.0.1:4242`) and any paired remote pod over Tailscale (`http://100.x.y.z:4242` + owner token from `helm d --print-token`).
+Each of Helm's pages talks to the pod it came from, and waits for that one when it is down. To use a remote pod, open its own pages over Tailscale (`http://100.x.y.z:4242/app/`) and enter the owner token from `helm d --print-token` when it asks.
 
 ## Companion apps
 

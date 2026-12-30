@@ -127,9 +127,6 @@ describe("SettingsView", () => {
     const toggle = html.match(/<input type="checkbox"[^>]*name="autocorrect"[^>]*>/)?.[0];
     expect(toggle).toBeDefined();
     expect(toggle).not.toContain("checked");
-    expect(html).toContain("Pod connection");
-    expect(html).toContain("Auto (fastest)");
-    expect(html).toContain("Connect to another pod");
   });
 
   test("Habits sits right after General in the rail", () => {
@@ -144,7 +141,7 @@ describe("SettingsView", () => {
     const html = renderToStaticMarkup(<SettingsLayout tab="harnesses" onSelect={() => {}} />);
     expect(html).not.toContain("Harnesses &amp; Runs");
     expect(html).not.toContain("ACP harnesses");
-    expect(html).toContain("Appearance");
+    expect(html).toContain("Enable autocorrect");
     expect(html).toMatch(/aria-current="page"[^>]*>.*?General/);
 
     // Integrations & Secrets descriptions omit dev-only terms when Developer Mode is off.
@@ -158,7 +155,7 @@ describe("SettingsView", () => {
   test("renders every sub-page, one at a time (including Harnesses & Runs in Developer Mode)", () => {
     useDeveloperMode.getState().setDeveloperMode(true);
     const pages: Record<string, string> = {
-      general: "Appearance", habits: "added directly to every Helm agent&#x27;s context", memory: "Search what Helm remembers", quiet: "Let urgent requests break through", permissions: "OS and per-site browser permissions", dictation: "Voice Dictation (System-Wide)", pods: "Pods &amp; browser routing", hub: "API Proxy", integrations: "Routing rules", skills: "New skill", harnesses: "ACP harnesses", secrets: "Import history", updates: "Check now",
+      general: "Enable autocorrect", habits: "added directly to every Helm agent&#x27;s context", memory: "Search what Helm remembers", quiet: "Let urgent requests break through", permissions: "OS and per-site browser permissions", dictation: "Voice Dictation (System-Wide)", pods: "Pods &amp; browser routing", hub: "API Proxy", integrations: "Routing rules", skills: "New skill", harnesses: "ACP harnesses", secrets: "Import history", updates: "Check now",
     };
     expect(SETTINGS_TABS.map((tab) => tab.id)).toEqual(["general", "habits", "memory", "quiet", "permissions", "dictation", "pods", "hub", "integrations", "skills", "harnesses", "secrets", "updates"]);
     for (const tab of SETTINGS_TABS) {

@@ -26,7 +26,7 @@ import {
 import { addOpenChatTab, writeOpenChatTabs } from "./open-chat-tabs";
 import { chatIdFor, postMessage } from "./post-message";
 import { noteDiagnostic } from "./renderer-diagnostics";
-import { resolveTheme, useThemePref } from "./theme";
+import { resolveTheme } from "./theme";
 
 /* ------------------------------ configuration ----------------------------- */
 
@@ -56,7 +56,7 @@ export async function syncPointAsk(config: PointAskConfig = readPointAskConfig()
       agents: preferred ? [{ id: preferred.id, name: "Helm" }] : [],
       ...(preferred && { agentRoleId: preferred.id }),
       dictationAvailable: dictation?.enabled === true,
-      theme: resolveTheme(useThemePref.getState().theme),
+      theme: resolveTheme(),
     });
   } catch (error) {
     lastRegistration = { ok: false, registered: false, shortcut: config.shortcut, error: errorText(error) };

@@ -19,16 +19,13 @@ export type SharedPodEntry = z.infer<typeof SharedPodEntry>;
 
 export const SharedPodConfig = z.object({
   version: z.literal(1).default(1),
-  /** Desktop: `auto` connects to the fastest reachable pod and fails over; `pinned` stays on `pinnedUrl`. */
-  mode: z.enum(["auto", "pinned"]).default("auto"),
-  pinnedUrl: z.string().optional(),
   /** The owner's mesh token: owner credential on every paired pod (see `isOwnerToken`). */
   meshToken: z.string().optional(),
   pods: z.array(SharedPodEntry).default([]),
 });
 export type SharedPodConfig = z.infer<typeof SharedPodConfig>;
 
-export const emptySharedPodConfig = (): SharedPodConfig => ({ version: 1, mode: "auto", pods: [] });
+export const emptySharedPodConfig = (): SharedPodConfig => ({ version: 1, pods: [] });
 
 const trimUrl = (url: string) => url.trim().replace(/\/+$/, "");
 
@@ -53,7 +50,7 @@ export interface SharedPodUpdate {
 
 /**
  * Pure merge: refresh / add the given pods, drop removed ones, keep everything
- * else Desktop recorded (mode, pin, hand-entered tokens, custom pods).
+ * else Desktop recorded (hand-entered tokens, custom pods).
  */
 export function mergeSharedPodConfig(existing: SharedPodConfig, update: SharedPodUpdate): SharedPodConfig {
   const removeUrls = new Set((update.remove ?? []).flatMap((r) => (r.url ? [trimUrl(r.url)] : [])));
@@ -96,8 +93,6 @@ export function mergeSharedPodConfig(existing: SharedPodConfig, update: SharedPo
   }
   return {
     version: 1,
-    mode: existing.mode,
-    ...(existing.pinnedUrl ? { pinnedUrl: existing.pinnedUrl } : {}),
     ...((update.meshToken ?? existing.meshToken) ? { meshToken: update.meshToken ?? existing.meshToken } : {}),
     pods,
   };
@@ -109,9 +104,8 @@ function compactEntry(entry: SharedPodEntry): SharedPodEntry {
 
 /**
  * `<dataDir>/pods.json` (0600): the pod list helmd and Desktop share on one
- * machine, so Desktop can find (and authenticate to) every paired pod even
- * when the local helmd is stopped. helmd records itself, its peers and the
- * mesh token; Desktop records the selection mode and hand-entered pods.
+ * machine, so Helm's app knows every paired pod's name. helmd records itself, its peers and the
+ * mesh token; Helm's app records the pods it sees.
  */
 export class SharedPodConfigStore {
   constructor(readonly file: string) {}

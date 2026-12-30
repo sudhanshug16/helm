@@ -1,9 +1,8 @@
 /**
  * `~/.helm/pods.json`: the pod list Desktop shares with helmd on this machine.
  *
- * helmd keeps it current (itself, paired peers, the mesh token). Desktop reads
- * it at launch so it can reach the mesh even while the local helmd is stopped,
- * and writes back its selection mode and hand-entered pods.
+ * helmd keeps it current (itself, paired peers, the mesh token). The hidden page
+ * reads it for the pods' names and tokens and writes back the pods it sees.
  */
 import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, writeSync, chmodSync } from "node:fs";
 import { join } from "node:path";
@@ -45,7 +44,7 @@ export function readOwnerToken(dir = dataDir()): string | undefined {
  */
 export function readConfig(dir: string): Json {
   const file = readJson(join(dir, POD_CONFIG_FILE));
-  const config: Json = isObject(file) ? { ...file } : { version: 1, mode: "auto", pods: [] };
+  const config: Json = isObject(file) ? { ...file } : { version: 1, pods: [] };
   if (!Array.isArray(config.pods)) config.pods = [];
 
   const creds = readJson(join(dir, "credentials.json"));
@@ -108,7 +107,7 @@ export function writeConfig(dir: string, configJson: string): void {
 
 export function readSharedPodConfig(): Json {
   const dir = dataDir();
-  return dir ? readConfig(dir) : { version: 1, mode: "auto", pods: [] };
+  return dir ? readConfig(dir) : { version: 1, pods: [] };
 }
 
 export function writeSharedPodConfig(configJson: string): void {

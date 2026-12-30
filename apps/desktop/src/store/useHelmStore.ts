@@ -12,12 +12,8 @@ import {
 import { create } from "zustand";
 import { hasDetectedT3, useDeveloperMode } from "../lib/dev-mode";
 import { desktopUpdates, mergePodUpdate, type ClientUpdateProgress, type DesktopUpdateRuntime } from "../lib/desktop-updates";
-import { HelmClient, HelmRpcError, normalizeDaemonUrl, PodUnreachableError, readDaemonUrl, saveDaemonUrl, type HelmTransport } from "../lib/helm-client";
-import {
-  candidateUrls, hostOf, isLoopbackUrl, latencyText, loadPodConfig, mergePodsIntoConfig, probePod, probePods, readCachedPodConfig,
-  probeUntilFastest, savePodConfig, selectFastest, tokenForPod, type PodMode, type PodProbe, type SharedPodConfig,
-} from "../lib/pod-config";
-import { desktopLocalPod, LOCAL_POD_URL, readLocalPodAutoStart, saveLocalPodAutoStart, type LocalPodRuntime, type LocalPodStatus } from "../lib/local-pod";
+import { DEFAULT_DAEMON, HelmClient, HelmRpcError, normalizeDaemonUrl, PodUnreachableError, type HelmTransport } from "../lib/helm-client";
+import { isLoopbackUrl, loadPodConfig, mergePodsIntoConfig, readCachedPodConfig, savePodConfig, tokenForPod, type SharedPodConfig } from "../lib/pod-config";
 import { popoutTargetFromSearch, type PopoutTarget } from "../lib/popout";
 import { waitingThreadFor } from "../lib/attention";
 import { DeltaBuffer } from "../lib/delta-buffer";
@@ -236,42 +232,24 @@ function toolPersisted(messages: readonly ThreadMessage[] | undefined, call: Too
   return !!messages?.some((message) => message.toolCalls?.some((item) => item.id === call.id));
 }
 
+/**
+ * The one pod a page talks to: the helmd it came from or, for the app's hidden page, belongs to.
+ * Vite's dev page came from Vite.
+ */
+const ownPod = () => backgroundOrigin() ?? (isBrowserTab() && !import.meta.env.DEV ? window.location.origin : DEFAULT_DAEMON);
+
 interface HelmStore extends Snapshot {
   origin: string;
-  /** auto: connect to the fastest reachable pod and fail over · pinned: stay on the chosen pod. */
-  podMode: PodMode;
-  /** Shared pod config (`~/.helm/pods.json` in Helm Desktop, localStorage otherwise). */
+  /** Shared pod config (`~/.helm/pods.json` in the app's hidden page, localStorage otherwise). */
   podConfig: SharedPodConfig;
   /** podId of the connected pod (from its health check). */
   connectedPodId?: string;
-  /** Last `GET /health` RTT per pod URL (ms). */
-  podLatencies: Record<string, number>;
-  /** Last probe per pod URL. */
-  podProbes: Record<string, PodProbe>;
   /**
    * The `system.update_status` request in flight. `pods` are the per-pod events to replay onto its reply; `base` is
    * the `updateStatus` those events left behind, so any other value means something newer landed and the reply is stale.
    */
   updateStatusWait?: { request: Promise<MeshUpdateStatus | undefined>; base: MeshUpdateStatus | null; pods: PodUpdateState[] };
-  /** Probing every known pod to pick one. */
-  findingPod: boolean;
-  /** Local engine (the helmd Desktop bundles) on this computer; null until first checked or outside Helm Desktop. */
-  localPod: LocalPodStatus | null;
-  /** Waiting for the local engine to boot. */
-  startingLocalPod: boolean;
-  /** Start the local engine when Helm opens (auto mode or a loopback pod; persisted, default on). */
-  localPodAutoStart: boolean;
-  /** Electron bridge for the local engine (injectable for tests). */
-  localPodRuntime: LocalPodRuntime;
-  refreshLocalPodStatus(): Promise<LocalPodStatus | null>;
-  /** Start (or reuse) helmd on this computer and connect to it once it answers. */
-  startLocalPod(): Promise<LocalPodStatus | null>;
-  /** Stop the helmd this app started (an external helmd keeps running). */
-  stopLocalPod(): Promise<LocalPodStatus | null>;
-  /** Stop a hung helmd holding the local port (never a non-helmd process), start a fresh one and connect. */
-  forceRestartLocalPod(): Promise<LocalPodStatus | null>;
-  setLocalPodAutoStart(enabled: boolean): void;
-  /** idle: never tried / disconnected · connecting: first attempt · offline: retrying in the background · live: connected. */
+  /** idle: not started · connecting: first attempt · offline: retrying in the background · live: connected. */
   mode: ConnectionMode;
   probing: boolean;
   nextRetryAt?: number;
@@ -371,21 +349,12 @@ interface HelmStore extends Snapshot {
   uploadAttachment(file: File, signal?: AbortSignal): Promise<Attachment>;
   refreshLive(): Promise<void>;
   /** Connect to one pod. Without a token, a non-loopback pod gets its saved token or the shared mesh token. */
-  connect(url: string, token?: string, opts?: DesktopUpdateRuntime | { notice?: string; updateRuntime?: DesktopUpdateRuntime }): void;
-  /** Load the shared pod config, then connect: pinned pod, or the fastest reachable pod in auto mode. */
+  connect(url: string, token?: string, updateRuntime?: DesktopUpdateRuntime): void;
+  /** Load the shared pod config, then connect to the pod this page came from. */
   start(): Promise<void>;
-  /** Probe every known pod in parallel and connect to the fastest healthy one. Returns it, if any. */
-  probeAndSelectFastestPod(): Promise<PodProbe | undefined>;
-  /** Refresh reachability / latency of every known pod without switching. */
-  probeKnownPods(): Promise<void>;
-  setPodMode(mode: PodMode): void;
-  /** Pin and connect to a pod (optionally remembering a hand-entered token). */
-  pinPod(baseUrl: string, token?: string, name?: string): void;
-  updatePodConfig(update: (config: SharedPodConfig) => SharedPodConfig): void;
   /** Reload Matters (Memory view open / after a sync). */
   loadMatters(): Promise<void>;
   retryNow(): void;
-  disconnect(): void;
   stop(): void;
   navigate(section: Section): void;
   /** Open a project's canonical context chat (ensuring it exists on the pod if not already loaded). */
@@ -936,78 +905,13 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
   /** Persist the shared pod config (Helm Desktop file + localStorage); never throws. */
   const persistPods = (config: SharedPodConfig) => {
     const before = get().podConfig;
-    set({ podConfig: config, podMode: config.mode });
+    set({ podConfig: config });
     if (JSON.stringify(before) === JSON.stringify(config)) return;
     void savePodConfig(config).catch((error) => get().notify(`Could not save the pod list: ${errorText(error)}`));
   };
-  const recordProbes = (probes: PodProbe[]) => set((state) => ({
-    podProbes: { ...state.podProbes, ...Object.fromEntries(probes.map((probe) => [probe.baseUrl, probe])) },
-    podLatencies: { ...state.podLatencies, ...Object.fromEntries(probes.flatMap((probe) => probe.ok && probe.latencyMs !== undefined ? [[probe.baseUrl, probe.latencyMs]] : [])) },
-  }));
-  /** Start (`ensure`) or force-restart helmd on this computer, then connect once it answers. */
-  const bootLocalPod = async (action: "ensure" | "forceRestart"): Promise<LocalPodStatus | null> => {
-    const runtime = get().localPodRuntime;
-    if (!isMainWindow() || !runtime.available() || get().startingLocalPod) return get().localPod;
-    set({ startingLocalPod: true });
-    const verb = action === "forceRestart" ? "restart" : "start";
-    try {
-      const localPod = await runtime[action]();
-      set({ localPod });
-      if (!localPod.running) {
-        get().notify(`Could not ${verb} Helm on this computer${localPod.error ? `: ${localPod.error.split("\n")[0]}` : "."}`);
-        return localPod;
-      }
-      const { mode, origin, podMode, podConfig } = get();
-      const pinnedRemote = podMode === "pinned" && !!podConfig.pinnedUrl && !isLoopbackUrl(podConfig.pinnedUrl) && mode === "live";
-      if (!pinnedRemote && !(mode === "live" && origin === LOCAL_POD_URL)) {
-        get().connect(LOCAL_POD_URL, undefined, mode === "live" ? { notice: "Connected to this computer" } : undefined);
-      }
-      return localPod;
-    } catch (error) {
-      get().notify(`Could not ${verb} Helm on this computer: ${errorText(error)}`);
-      return get().localPod;
-    } finally {
-      set({ startingLocalPod: false });
-    }
-  };
-  const podName = (baseUrl: string, podId?: string) => {
-    const { podConfig, pods } = get();
-    return (podId && pods.find((pod) => pod.id === podId)?.name)
-      || podConfig.pods.find((pod) => pod.baseUrl === baseUrl && pod.name)?.name
-      || (podId && podConfig.pods.find((pod) => pod.podId === podId && pod.name)?.name)
-      || (isLoopbackUrl(baseUrl) ? "Local pod" : hostOf(baseUrl));
-  };
-
-  /**
-   * Auto mode: the connected pod stopped answering. Probe every other known
-   * pod and move to the fastest healthy one, with a short notice. Only pods in
-   * the shared config are candidates (helmd records its own loopback URL there).
-   */
-  let failingOver = false;
-  const failover = async (from: string, current: number): Promise<boolean> => {
-    const { podMode, podConfig } = get();
-    // A page that belongs to one pod waits for it instead.
-    if (podMode !== "auto" || failingOver || isBrowserTab() || backgroundOrigin()) return false;
-    const urls = podConfig.pods.map((pod) => pod.baseUrl).filter((url) => url !== from);
-    if (!urls.length) return false;
-    failingOver = true;
-    try {
-      const probes = await probeUntilFastest(urls, { onProbe: (probe) => recordProbes([probe]) });
-      if (epoch !== current) return false;
-      const best = selectFastest(probes);
-      if (!best) return false;
-      get().connect(best.baseUrl, undefined, { notice: `Connected to ${podName(best.baseUrl, best.podId)} · ${latencyText(best.latencyMs)}` });
-      return true;
-    } finally {
-      failingOver = false;
-    }
-  };
-
   return {
     ...emptySnapshot(),
-    podMode: readCachedPodConfig().mode, podConfig: readCachedPodConfig(), podLatencies: {}, podProbes: {}, findingPod: false,
-    localPod: null, startingLocalPod: false, localPodAutoStart: readLocalPodAutoStart(), localPodRuntime: desktopLocalPod,
-    origin: readDaemonUrl(), mode: "idle", probing: false, hasToken: false, session: 0, streamOnline: false, notLoaded: [], section: "board",
+    podConfig: readCachedPodConfig(), origin: ownPod(), mode: "idle", probing: false, hasToken: false, session: 0, streamOnline: false, notLoaded: [], section: "board",
     popoutTarget, ...popoutView(popoutTarget),
     breadcrumbs: {}, messages: {}, messageCursors: {}, runCursors: {}, toolDetails: {}, streaming: {}, history: { shipped: undefined, archived: undefined }, counts: {}, notices: [], settingsTab: "general", appsMode: "apps",
     chatListFilter: "active", chatDraft: false,
@@ -1315,104 +1219,15 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       refreshLive = undefined;
       set({ updateStatusWait: undefined, notLoaded: [] });
     },
-    disconnect: () => {
-      get().stop();
-      set({ ...emptySnapshot(), mode: "idle", probing: false, findingPod: false, nextRetryAt: undefined, streamOnline: false, issue: undefined,
-        issueCode: undefined, hasToken: false, connectedPodId: undefined, updateClient: undefined, session: get().session + 1, ...clearedView(),
-        ...popoutView(get().popoutTarget) });
-    },
     start: async () => {
       get().stop();
       const begin = epoch;
       const config = await loadPodConfig();
       if (epoch !== begin) return;
       // Before anything else: connecting writes the pod list back, and the cached copy it starts with has no tokens in it.
-      set({ podConfig: config, podMode: config.mode });
-      // This page came from a pod, or belongs to one: that pod is the one to talk to, never another it finds nearby.
-      // Vite's dev page came from Vite.
-      const own = backgroundOrigin() ?? (isBrowserTab() && !import.meta.env.DEV ? window.location.origin : undefined);
-      if (own) { get().connect(own); return; }
-      // Local engine first, so a fresh install (or auto mode next to a remote pod) finds 127.0.0.1:4242 on the first probe.
-      // A pod pinned to a remote URL stays pinned: nothing local starts.
-      const { localPodRuntime, localPodAutoStart, origin } = get();
-      const target = config.mode === "pinned" ? config.pinnedUrl ?? origin : origin;
-      // The hidden page owns the local engine: a browser tab just connects to whatever is running.
-      if (isMainWindow() && localPodRuntime.available() && localPodAutoStart && (config.mode === "auto" || isLoopbackUrl(target))) {
-        set({ startingLocalPod: true });
-        try {
-          const localPod = await localPodRuntime.ensure();
-          if (epoch === begin) set({ localPod });
-        } catch { /* fall through to the usual probe */ } finally {
-          set({ startingLocalPod: false });
-        }
-        if (epoch !== begin) return;
-      }
-      if (config.mode === "pinned" && config.pinnedUrl) {
-        get().connect(config.pinnedUrl);
-        return;
-      }
-      const best = await get().probeAndSelectFastestPod();
-      // Nothing answered: keep retrying the last pod (auto mode still fails over on each retry).
-      if (!best && epoch === begin) get().connect(get().origin);
+      set({ podConfig: config });
+      get().connect(ownPod());
     },
-    probeAndSelectFastestPod: async () => {
-      const begin = epoch;
-      set({ findingPod: true, ...(get().mode !== "live" && { mode: "connecting", probing: true, issue: undefined, issueCode: undefined }) });
-      try {
-        const probes = await probeUntilFastest(candidateUrls(get().podConfig), { onProbe: (probe) => recordProbes([probe]) });
-        if (epoch !== begin) return undefined;
-        const best = selectFastest(probes);
-        if (!best) {
-          if (get().mode === "connecting") set({ mode: "offline", probing: false, issue: "No pod answered. Start helmd here or check your tailnet." });
-          return undefined;
-        }
-        const state = get();
-        if (!(state.mode === "live" && state.origin === best.baseUrl)) {
-          get().connect(best.baseUrl, undefined, state.mode === "live" ? { notice: `Connected to ${podName(best.baseUrl, best.podId)} · ${latencyText(best.latencyMs)}` } : undefined);
-        }
-        return best;
-      } finally {
-        set({ findingPod: false });
-      }
-    },
-    refreshLocalPodStatus: async () => {
-      const runtime = get().localPodRuntime;
-      if (!runtime.available()) return null;
-      const localPod = await runtime.status();
-      set({ localPod });
-      return localPod;
-    },
-    startLocalPod: () => bootLocalPod("ensure"),
-    forceRestartLocalPod: () => bootLocalPod("forceRestart"),
-    stopLocalPod: async () => {
-      const runtime = get().localPodRuntime;
-      if (!runtime.available()) return null;
-      const localPod = await runtime.stop();
-      set({ localPod });
-      return localPod;
-    },
-    setLocalPodAutoStart: (localPodAutoStart) => {
-      saveLocalPodAutoStart(localPodAutoStart);
-      set({ localPodAutoStart });
-    },
-    probeKnownPods: async () => {
-      recordProbes(await probePods(candidateUrls(get().podConfig)));
-    },
-    setPodMode: (podMode) => {
-      const { podConfig, origin } = get();
-      persistPods({ ...podConfig, mode: podMode, ...(podMode === "pinned" ? { pinnedUrl: origin } : { pinnedUrl: undefined }) });
-      if (podMode === "auto") void get().probeAndSelectFastestPod();
-    },
-    pinPod: (baseUrl, token, name) => {
-      const origin = normalizeDaemonUrl(baseUrl);
-      let config: SharedPodConfig = { ...get().podConfig, mode: "pinned", pinnedUrl: origin };
-      if (token || !config.pods.some((pod) => pod.baseUrl === origin)) {
-        config = mergePodsIntoConfig(config, [{ baseUrl: origin, ...(name && { name }), ...(token && { token }) }]);
-      }
-      persistPods(config);
-      get().connect(origin, token);
-    },
-    updatePodConfig: (update) => persistPods(update(get().podConfig)),
     loadMatters: async () => {
       const session = get().session;
       const { items } = await get().call("memory.matters.list", { limit: 200, includeArchived: true });
@@ -1420,12 +1235,9 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
       set({ matters: items });
     },
     retryNow: () => { retryProbe?.(); },
-    connect: (url, explicitToken, optsOrRuntime) => {
-      const opts = optsOrRuntime && "describe" in optsOrRuntime ? { updateRuntime: optsOrRuntime } : (optsOrRuntime ?? {});
-      const updateRuntime = opts.updateRuntime ?? desktopUpdates;
+    connect: (url, explicitToken, updateRuntime = desktopUpdates) => {
       const origin = normalizeDaemonUrl(url);
       const token = explicitToken ?? tokenForPod(get().podConfig, origin);
-      saveDaemonUrl(origin);
       get().stop();
       const current = epoch;
       const controller = new AbortController();
@@ -1466,18 +1278,6 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
           { podId, baseUrl: origin, lastSeenAt: nowIso(), ...(self && { name: self.name }), ...(isLoopbackUrl(origin) && { isLocal: true }),
             ...(explicitToken && !isLoopbackUrl(origin) && explicitToken !== get().podConfig.meshToken && { token: explicitToken }) },
         ]));
-      };
-      /** Stream dropped while live: if the pod itself is gone, fail over (auto mode). */
-      let checking = false;
-      const checkPod = async () => {
-        if (checking || get().podMode !== "auto" || !get().podConfig.pods.length) return;
-        checking = true;
-        try {
-          const probe = await probePod(origin);
-          if (epoch === current && !probe.ok) await failover(origin, current);
-        } finally {
-          checking = false;
-        }
       };
       /**
        * Start `system.update_status` without holding anything up: one sleeping paired pod delays it by seconds. Call the
@@ -1563,19 +1363,14 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
             client = live;
             set({ updateClient: registration });
           }
-          const started = performance.now();
           const health = await live.health(signal);
           if (epoch !== current) return;
-          const latency = Math.max(0, Math.round(performance.now() - started));
-          set((state) => ({ connectedPodId: health.podId, podLatencies: { ...state.podLatencies, [origin]: latency } }));
+          set({ connectedPodId: health.podId });
           pendingEvents = [];
           live.connect({
             event: receive,
             online: () => set({ streamOnline: true }),
-            offline: () => {
-              set({ streamOnline: false });
-              if (get().mode === "live") void checkPod();
-            },
+            offline: () => set({ streamOnline: false }),
             reconnect: () => {
               deltas.flush();
               set(({ streaming }) => ({ streaming: Object.fromEntries(Object.entries(streaming).map(([id, item]) => [id, { ...item, cut: true }])) }));
@@ -1600,7 +1395,6 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
           useDeveloperMode.getState().setDetectedT3(hasDetectedT3(get()));
           retryProbe = undefined;
           rememberPods(health.podId, data.pods);
-          if (opts.notice) get().notify(opts.notice);
           if (missing.length) get().notify(`Could not load ${partNames(missing)} from this pod. Trying again…`);
           retryLater(missing);
           const events = pendingEvents;
@@ -1617,8 +1411,6 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
           set({ mode: "offline", probing: false, issue: errorText(error), issueCode: code,
             nextRetryAt: delay === undefined ? undefined : Date.now() + delay });
           if (delay !== undefined) probeTimer = setTimeout(() => { void probe(); }, delay);
-          // Auto mode: an unreachable pod hands over to another healthy pod instead of waiting.
-          if (delay !== undefined) void failover(origin, current);
         } finally {
           probing = false;
         }

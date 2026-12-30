@@ -12,14 +12,12 @@ import { probePod } from "./lib/pod-config";
 import { installPointAskBridge, syncPointAsk } from "./lib/point-ask";
 import { installRendererDiagnostics } from "./lib/renderer-diagnostics";
 import { initRendererSentry } from "./lib/sentry";
-import { useThemePref } from "./lib/theme";
 import { useHelmStore } from "./store/useHelmStore";
 
 installRendererDiagnostics(window);
 void initRendererSentry();
 
-// Ask Helm over the screen follows the system: there is no window left to choose another theme in.
-useThemePref.getState().setTheme("system");
+// Ask Helm over the screen follows the system.
 window.matchMedia("(prefers-color-scheme: light)").addEventListener("change", () => { void syncPointAsk(); });
 
 installArdiaApp();

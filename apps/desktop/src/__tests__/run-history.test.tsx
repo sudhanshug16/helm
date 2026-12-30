@@ -3,7 +3,6 @@ import { act } from "react";
 import { isTerminalRunStatus, newId, nowIso, PROTOCOL_VERSION, type AgentRun, type HelmStreamEvent, type Thread, type ThreadMessage } from "@helm/protocol";
 import type { ServerWebSocket } from "bun";
 import { useDeveloperMode } from "../lib/dev-mode";
-import { emptyPodConfig } from "../lib/pod-config";
 import { buildPointChatSnapshot } from "../lib/point-ask";
 import { latestRun } from "../lib/presentation";
 import { mergeRuns, RECENT_RUNS, useHelmStore } from "../store/useHelmStore";
@@ -139,8 +138,8 @@ async function reconnect(pod: Pod) {
 let pods: Pod[] = [];
 const startPod = () => { const pod = historyPod(); pods.push(pod); return pod; };
 afterEach(() => {
-  store().disconnect();
-  useHelmStore.setState({ podConfig: emptyPodConfig(), podMode: "auto", notices: [], section: "board" });
+  store().stop();
+  useHelmStore.setState(useHelmStore.getInitialState(), true);
   for (const pod of pods) pod.stop();
   pods = [];
 });

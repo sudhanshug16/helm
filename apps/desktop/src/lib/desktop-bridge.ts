@@ -15,20 +15,6 @@ import type {
  * every caller falls back to web behaviour.
  */
 
-export interface DesktopLocalPodStatus {
-  bundled: boolean;
-  running: boolean;
-  managed: boolean;
-  url: string;
-  pid?: number;
-  binaryPath?: string;
-  error?: string;
-  unresponsive?: boolean;
-  otherService?: boolean;
-  blockingPid?: number;
-  blockingCommand?: string;
-}
-
 export interface DesktopCliInstallStatus {
   supported: boolean;
   installed: boolean;
@@ -359,9 +345,6 @@ export interface HelmDesktopBridge {
   /** How many chats have something new; shown on the menu bar item. */
   setAppBadge(count: number): void;
   pods: { read(): Promise<unknown>; write(configJson: string): Promise<void> };
-  localPod: { status(): Promise<DesktopLocalPodStatus>; ensure(): Promise<DesktopLocalPodStatus>; stop(): Promise<DesktopLocalPodStatus>; forceRestart(): Promise<DesktopLocalPodStatus> };
-  /** Link the bundled `helm` CLI into `/usr/local/bin` and `~/.local/bin`. */
-  cli?: { status(): Promise<DesktopCliInstallStatus>; install(): Promise<DesktopCliInstallStatus> };
   updates: {
     clientInfo(): Promise<DesktopClientInfo>;
     apply(input: DesktopApplyUpdateInput): Promise<void>;
@@ -394,12 +377,8 @@ export function getDesktopBridge(): HelmDesktopBridge | undefined {
   return typeof window !== "undefined" ? window.helmDesktop : undefined;
 }
 
-export function isDesktop(): boolean {
-  return !!getDesktopBridge();
-}
-
 export interface AppUpdate { version: string; installing: boolean }
 
-/** What `electron/preload.ts` gives the hidden page: no part of `localPod` and `cli`, nor the site rules of `permissions`. */
-export type HiddenPageBridge = Omit<HelmDesktopBridge, "localPod" | "cli" | "permissions">
+/** What `electron/preload.ts` gives the hidden page: not the site rules of `permissions`. */
+export type HiddenPageBridge = Omit<HelmDesktopBridge, "permissions">
   & { permissions: Pick<DesktopPermissionsApi, "getSnapshot" | "requestOs" | "openOsSettings"> };

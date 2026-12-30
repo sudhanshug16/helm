@@ -962,8 +962,8 @@ export class HelmDaemon {
 
   /**
    * Refresh `<dataDir>/pods.json` with this pod (loopback + advertised URL),
-   * every peer and known mesh pod, and the current mesh token, so Desktop on
-   * this machine can reach the mesh even while this helmd is stopped.
+   * every peer and known mesh pod, and the current mesh token. The
+   * hidden page of Desktop on this machine reads the pods' names and tokens there.
    */
   syncSharedPods(remove?: { url?: string; podId?: string }[]): void {
     try {

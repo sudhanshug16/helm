@@ -40,7 +40,7 @@ Options:
 Helm Desktop bundles the compiled daemon/CLI binary inside the app bundle (on macOS: `/Applications/Helm.app/Contents/Resources/bin/helmd`).
 
 - **Automatic on launch:** Whenever packaged Helm Desktop opens, it automatically links `~/.local/bin/helm` (and `/usr/local/bin/helm` if `/usr/local/bin` is already user-writable) to the bundled binary.
-- **One-click `/usr/local/bin` install on macOS:** If `/usr/local/bin` requires administrator privileges and `~/.local/bin` isn't in your shell `$PATH`, click **Helm → Install 'helm' Command in PATH…** in the macOS menu bar, or open **Settings → Pods & Mesh → Local engine** and click **Install in /usr/local/bin**.
+- **One-click `/usr/local/bin` install on macOS:** If `/usr/local/bin` requires administrator privileges and `~/.local/bin` isn't in your shell `$PATH`, open **Settings → General** and click **Set up the helm command** under **Helm app**.
 - **Stays in sync with updates:** Because the symlink points into `/Applications/Helm.app/Contents/Resources/bin/helmd`, future in-app Desktop updates upgrade the shell `helm` command automatically with no extra steps.
 
 ### Windows (`x64`)

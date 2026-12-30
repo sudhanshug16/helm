@@ -124,6 +124,27 @@ test("general: no window switch; crash reporting and diagnostics work through th
   expect(asked).toContainEqual(["telemetry.set", { enabled: false }]);
 });
 
+test("general: the helm command is set up by the app, unless every shell already finds it", async () => {
+  answers["cli.status"] = { supported: true, installed: true, inSystemPath: true, installedPath: "/usr/local/bin/helm", linkedPaths: [] };
+  const { container } = await dom.mount(<GeneralSettings />);
+  await settle();
+  await click(button(container, "Set up the helm command"));
+  expect(container.textContent).toContain("Ready at /usr/local/bin/helm");
+  expect(names()).not.toContain("cli.install");
+  answers["cli.status"] = { supported: true, installed: false, inSystemPath: false, linkedPaths: [] };
+  answers["cli.install"] = { supported: true, installed: true, inSystemPath: false, linkedPaths: [], detail: "Linked at ~/.local/bin/helm." };
+  await click(button(container, "Set up the helm command"));
+  expect(names()).toContain("cli.install");
+  expect(container.textContent).toContain("Linked at ~/.local/bin/helm.");
+  // The app links ~/.local/bin by itself at every launch; the button is for /usr/local/bin.
+  asked.length = 0;
+  answers["cli.status"] = answers["cli.install"];
+  answers["cli.install"] = { supported: true, installed: true, inSystemPath: true, installedPath: "/usr/local/bin/helm", linkedPaths: [] };
+  await click(button(container, "Set up the helm command"));
+  expect(names()).toContain("cli.install");
+  expect(container.textContent).toContain("Ready at /usr/local/bin/helm");
+});
+
 test("Slack: the page only waits for the plugin's answer, and Disconnect needs no warning", async () => {
   const posted: unknown[] = [], real = window.postMessage;
   window.postMessage = ((data: unknown) => { posted.push(data); }) as typeof window.postMessage;

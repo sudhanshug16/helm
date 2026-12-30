@@ -7,49 +7,8 @@ import {
 
 /** The helmd on this computer. A copy built to run beside the installed Helm has a port of its own (scripts/package-trial.sh). */
 export const DEFAULT_DAEMON = `http://127.0.0.1:${import.meta.env?.VITE_HELM_PORT || 4242}`;
-const DAEMON_KEY = "helm.daemon";
 
 export const normalizeDaemonUrl = normalizePodUrl;
-
-export function saveDaemonUrl(origin: string) {
-  try { localStorage.setItem(DAEMON_KEY, origin); } catch { /* storage may be disabled */ }
-}
-
-export function readDaemonUrl(): string {
-  try {
-    return normalizeDaemonUrl(localStorage.getItem(DAEMON_KEY) ?? DEFAULT_DAEMON);
-  } catch {
-    return DEFAULT_DAEMON;
-  }
-}
-
-const BOOKMARKS_KEY = "helm.daemon.bookmarks";
-
-/** A pod address the owner saved for quick switching (tokens are never stored). */
-export interface PodBookmark {
-  origin: string;
-  name?: string;
-}
-
-/** Saved pods, with the local pod (`http://127.0.0.1:4242`) always first. */
-export function readPodBookmarks(): PodBookmark[] {
-  let saved: PodBookmark[] = [];
-  try {
-    const raw: unknown = JSON.parse(localStorage.getItem(BOOKMARKS_KEY) ?? "[]");
-    if (Array.isArray(raw)) {
-      saved = raw.flatMap((item) => {
-        if (!item || typeof item !== "object" || typeof (item as PodBookmark).origin !== "string") return [];
-        try {
-          const name = (item as PodBookmark).name;
-          return [{ origin: normalizeDaemonUrl((item as PodBookmark).origin), ...(typeof name === "string" && name ? { name } : {}) }];
-        } catch { return []; }
-      });
-    }
-  } catch { /* storage may be disabled or corrupt */ }
-  const local = saved.find((item) => item.origin === DEFAULT_DAEMON);
-  const rest = saved.filter((item, index) => item.origin !== DEFAULT_DAEMON && saved.findIndex((other) => other.origin === item.origin) === index);
-  return [{ origin: DEFAULT_DAEMON, name: local?.name ?? "Local pod" }, ...rest];
-}
 
 /** Anything that can reach daemon system methods (`HelmClient.callSystem` or the store's live-client wrapper). */
 export type CallSystemFn = <M extends DaemonSystemMethod>(

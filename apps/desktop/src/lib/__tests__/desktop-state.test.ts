@@ -240,8 +240,8 @@ function mockPod({ token, seedDefaults = false }: { token?: string; seedDefaults
   };
 }
 
-// Connections remember pods in the shared config; start each test without paired pods (no auto failover targets).
-afterEach(() => { useHelmStore.getState().stop(); useHelmStore.setState({ podConfig: emptyPodConfig(), podMode: "auto" }); });
+// Connections remember pods in the shared config; start each test without any.
+afterEach(() => { useHelmStore.getState().stop(); useHelmStore.setState({ podConfig: emptyPodConfig() }); });
 
 test("presentation helpers search keys, titles and PR numbers and respect the domain lens", () => {
   const now = nowIso();
@@ -315,9 +315,9 @@ test("a chat's browser tab has its messages the moment it goes live, and picks u
   } finally { globalThis.window = before; pod.stop(); }
 });
 
-test("the app's hidden page connects to its own helmd and writes nobody's saved token or choice away", async () => {
+test("the app's hidden page connects to its own helmd and writes nobody's saved token away", async () => {
   const pod = mockPod(), before = globalThis.window, written: string[] = [];
-  const saved = { version: 1, mode: "pinned", pinnedUrl: "http://studio.example:4242", meshToken: "mesh", pods: [{ podId: "pod_far", name: "Studio", baseUrl: "http://studio.example:4242", token: "by-hand" }] };
+  const saved = { version: 1, meshToken: "mesh", pods: [{ podId: "pod_far", name: "Studio", baseUrl: "http://studio.example:4242", token: "by-hand" }] };
   globalThis.window = {
     ...before, location: { pathname: "/dist/background.html", search: `?helmd=${encodeURIComponent(pod.origin)}`, hash: "" },
     helmDesktop: { platform: "darwin", pods: { read: async () => structuredClone(saved), write: async (text: string) => { written.push(text); } } },
@@ -329,7 +329,7 @@ test("the app's hidden page connects to its own helmd and writes nobody's saved 
     await waitFor(() => written.length > 0, "saved");
     for (const text of written) {
       const now = JSON.parse(text);
-      expect(now).toMatchObject({ mode: "pinned", pinnedUrl: saved.pinnedUrl, meshToken: "mesh" });
+      expect(now).toMatchObject({ meshToken: "mesh" });
       expect(now.pods.find((item: { podId: string }) => item.podId === "pod_far")).toMatchObject({ token: "by-hand" });
     }
   } finally { useHelmStore.getState().stop(); globalThis.window = before; pod.stop(); }
@@ -402,7 +402,7 @@ test("streamed text is merged into few store updates, stays ordered against tool
 
     delta("late");
     await Bun.sleep(5);
-    useHelmStore.getState().disconnect();
+    useHelmStore.getState().connect("http://127.0.0.1:9");
     await Bun.sleep(150);
     expect(useHelmStore.getState().streaming).toEqual({});
   } finally {
@@ -462,7 +462,7 @@ test("opening the app in the middle of a reply shows its beginning, in the hidde
       await waitFor(() => useHelmStore.getState().mode === "live" && useHelmStore.getState().streaming[messageId], "the reply so far");
       pod.emit({ type: "message.delta", threadId, runId, messageId, delta: "the rest" });
       await waitFor(() => useHelmStore.getState().streaming[messageId]?.text === "The beginning, the rest", "the whole reply");
-      useHelmStore.getState().disconnect();
+      useHelmStore.getState().stop();
     }
   } finally {
     useHelmStore.setState({ popoutTarget: null as never });
@@ -501,14 +501,15 @@ test("live text that arrives after the stored reply was loaded is not shown twic
   expect(applyEvent(state, live).streaming![messageId]).toMatchObject({ text: "", segments: [{ kind: "tool", toolCallId: "b" }] });
 });
 
-test("disconnect returns to idle and clears the workspace", async () => {
+test("connecting starts from an empty workspace", async () => {
   const pod = mockPod();
   try {
     useHelmStore.getState().connect(pod.origin);
     await waitFor(() => useHelmStore.getState().mode === "live", "live");
-    useHelmStore.getState().disconnect();
+    useHelmStore.setState({ roles: [{ id: "agt_old" } as never] });
+    useHelmStore.getState().connect("http://127.0.0.1:9");
     const state = useHelmStore.getState();
-    expect(state.mode).toBe("idle");
+    expect(state.mode).toBe("connecting");
     expect(state.roles).toEqual([]);
     expect(state.streamOnline).toBe(false);
   } finally {

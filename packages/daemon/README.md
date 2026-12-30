@@ -119,7 +119,7 @@ Daemon RPC methods:
 
 ## Client contract notes
 
-- Desktop accepts an owner token in the Pod connection dialog and uses it for RPC and `/ws/events`. Local Host and Origin can use tokenless loopback access when enabled.
+- A Helm page opened from another computer asks for the owner token and uses it for RPC and `/ws/events`. Local Host and Origin can use tokenless loopback access when enabled.
 - Mobile web cannot send headers on a WebSocket, so `/ws` also accepts `?token=`.
 - `message.delta.messageId` matches the `id` of the final `message.created`, which is what the desktop store needs to close the streaming bubble.
 - Agent CLI subprocesses inherit the daemon user's file and credential access.

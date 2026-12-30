@@ -257,8 +257,7 @@ const shQuote = (value: string): string => `'${value.replace(/'/g, "'\\''")}'`;
 const appleScriptString = (value: string): string => `"${value.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
 
 /**
- * Interactive install triggered by the macOS "Install 'helm' Command in PATH…" menu item
- * or Settings → Pods & Mesh → Local engine. On macOS, requests native Touch ID / admin
+ * Interactive install, from Settings → General → Set up the helm command. On macOS, requests native Touch ID / admin
  * privileges via `osascript` if `/usr/local/bin` is root-owned (unless a foreign binary occupies it).
  */
 export async function installCliInPath(opts: CliInstallOptions = {}): Promise<DesktopCliInstallStatus> {

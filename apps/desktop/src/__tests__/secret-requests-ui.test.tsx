@@ -95,10 +95,11 @@ describe("secret request store wiring", () => {
     expect(state.secretRequests).toEqual([]);
   });
 
-  test("disconnect clears pending secret requests", () => {
+  test("connecting clears the secret requests of before", () => {
     useHelmStore.setState({ secretRequests: [secretRequest()] });
-    useHelmStore.getState().disconnect();
+    useHelmStore.getState().connect("http://127.0.0.1:9");
     expect(useHelmStore.getState().secretRequests).toEqual([]);
+    useHelmStore.getState().stop();
   });
 
   test("thread selector matches the thread or its task, oldest first", () => {

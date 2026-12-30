@@ -23,7 +23,7 @@ export function HelmAppPanel() {
         <button type="button" className="btn btn-sm" disabled={action.busy} onClick={() => run(() => callApp("logs.open"))}>Show logs</button>
         <button type="button" className="btn btn-sm" disabled={action.busy} onClick={() => run(async () => {
           const next = await callApp<DesktopCliInstallStatus>("cli.status");
-          setCli(next.installed ? next : await callApp<DesktopCliInstallStatus>("cli.install"));
+          setCli(next.inSystemPath ? next : await callApp<DesktopCliInstallStatus>("cli.install"));
         })}>Set up the helm command</button>
         {cli && <span className="text-xs text-fg-3">{cli.inSystemPath ? `Ready at ${cli.installedPath}` : cli.detail ?? "Could not be set up."}</span>}
       </div>}

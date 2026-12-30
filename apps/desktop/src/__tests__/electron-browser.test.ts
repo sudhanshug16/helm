@@ -22,7 +22,7 @@ afterEach(() => { for (const dir of temps.splice(0)) rmSync(dir, { recursive: tr
 describe("electron/pods", () => {
   test("merges mesh-peers.json and the mesh token into pods.json", () => {
     const dir = tempDir();
-    writeFileSync(join(dir, "pods.json"), JSON.stringify({ version: 1, mode: "pinned", pinnedUrl: "http://100.1.1.1:4242",
+    writeFileSync(join(dir, "pods.json"), JSON.stringify({ version: 1, note: "kept",
       pods: [{ name: "", baseUrl: "http://100.1.1.1:4242/", token: "own" }] }));
     writeFileSync(join(dir, "mesh-peers.json"), JSON.stringify({ peers: [
       { url: "http://100.1.1.1:4242", podId: "pod_a", podName: "Studio" },
@@ -30,8 +30,8 @@ describe("electron/pods", () => {
       { url: "ftp://nope", podId: "pod_c" },
     ] }));
     writeFileSync(join(dir, "credentials.json"), JSON.stringify({ meshToken: "mesh-123", ownerToken: "owner-456" }));
-    const config = readConfig(dir) as { mode: string; meshToken: string; pods: Record<string, unknown>[] };
-    expect(config.mode).toBe("pinned");
+    const config = readConfig(dir) as { note: string; meshToken: string; pods: Record<string, unknown>[] };
+    expect(config.note).toBe("kept");
     expect(config.meshToken).toBe("mesh-123");
     expect(config.pods).toEqual([
       { name: "Studio", baseUrl: "http://100.1.1.1:4242/", token: "own", podId: "pod_a" },
@@ -43,7 +43,7 @@ describe("electron/pods", () => {
   test("missing / corrupt files read as the empty default", () => {
     const dir = tempDir();
     writeFileSync(join(dir, "pods.json"), "{nope");
-    expect(readConfig(dir)).toEqual({ version: 1, mode: "auto", pods: [] });
+    expect(readConfig(dir)).toEqual({ version: 1, pods: [] });
     expect(readOwnerToken(dir)).toBeUndefined();
   });
 

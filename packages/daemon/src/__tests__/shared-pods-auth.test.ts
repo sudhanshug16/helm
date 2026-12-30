@@ -62,9 +62,9 @@ describe("shared pod config (pods.json)", () => {
     expect(readSharedPodConfig(join(dir, "pods.json"))).toEqual(emptySharedPodConfig());
   });
 
-  test("merge keeps Desktop's mode, pin, tokens and custom pods while refreshing helmd's entries", () => {
+  test("merge keeps hand-entered tokens and custom pods while refreshing helmd's entries", () => {
     const existing = {
-      version: 1 as const, mode: "pinned" as const, pinnedUrl: "http://100.75.158.99:4242", meshToken: "old-mesh",
+      version: 1 as const, meshToken: "old-mesh",
       pods: [
         { name: "custom", baseUrl: "https://pod.example/", token: "hand-entered" },
         { podId: "pod_jalebi", name: "old-name", baseUrl: "http://100.75.158.99:4242", lastSeenAt: "2026-12-01T00:00:00.000Z" },
@@ -77,8 +77,6 @@ describe("shared pod config (pods.json)", () => {
       remove: [{ podId: "pod_gone" }],
       meshToken: "new-mesh",
     });
-    expect(merged.mode).toBe("pinned");
-    expect(merged.pinnedUrl).toBe("http://100.75.158.99:4242");
     expect(merged.meshToken).toBe("new-mesh");
     expect(merged.pods).toEqual([
       { name: "custom", baseUrl: "https://pod.example", token: "hand-entered" },

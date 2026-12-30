@@ -1,7 +1,6 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { newId, nowIso, PodBrowserTab, PROTOCOL_VERSION, type HelmStreamEvent, type Thread } from "@helm/protocol";
 import type { ServerWebSocket } from "bun";
-import { emptyPodConfig } from "../lib/pod-config";
 import { useHelmStore } from "../store/useHelmStore";
 
 const makeThread = (title: string): Thread => ({
@@ -88,8 +87,8 @@ async function connect(setup: (pod: ReturnType<typeof flakyPod>) => void = () =>
   await waitFor(() => store().mode === "live" && store().streamOnline, "live");
 }
 afterEach(() => {
-  store().disconnect();
-  useHelmStore.setState({ podConfig: emptyPodConfig(), podMode: "auto", notices: [], section: "board" });
+  store().stop();
+  useHelmStore.setState(useHelmStore.getInitialState(), true);
   pod.stop();
 });
 
