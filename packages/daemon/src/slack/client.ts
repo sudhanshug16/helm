@@ -187,7 +187,7 @@ export class SlackWorkspaceClient {
     if (AUTH_ERRORS.has(code)) {
       const hint = creds.source === "bot"
         ? "Slack rejected the bot token — check the Slack connector in Settings → Integrations"
-        : "Slack has ended Helm's saved sign-in, and this version of Helm can't sign in to Slack again. If a Slack bot token is set, disconnecting Slack in Settings → Integrations switches these tools to it";
+        : "Slack has ended the saved sign-in — the owner can connect Slack again in Settings → Integrations, or disconnect it there to fall back to a Slack bot token if one is set";
       return new SlackApiError(method, code, `${hint} (${method}: ${code})`);
     }
     if (code === "missing_scope") {
@@ -649,7 +649,7 @@ export class SlackWorkspaceClient {
     const mimeType = str(file.mimetype);
     const { bytes, contentType } = await this.fetchAuthed(creds, url);
     if (/text\/html/i.test(contentType ?? "") && !/html/i.test(mimeType ?? "") && !/\.html?$/i.test(name)) {
-      throw new Error("Slack returned a sign-in page instead of the file: it may have ended Helm's saved sign-in, and this version of Helm can't sign in again");
+      throw new Error("Slack returned a sign-in page instead of the file: it may have ended the saved sign-in. The owner can connect Slack again in Settings → Integrations");
     }
     const dir = resolve(this.opts.filesDir, safeFileSegment(creds.teamId, 40));
     mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -797,7 +797,7 @@ export class SlackWorkspaceClient {
 
   async manageDraft(input: { workspace?: string; action: "create" | "update" | "delete"; target?: string; threadTs?: string; draftId?: string; text?: string }) {
     const creds = this.creds(input.workspace);
-    if (!creds.token.startsWith("xoxc-")) throw new Error("Slack drafts need the owner's personal Slack sign-in. This one is a bot or app token, and this version of Helm can't sign in to Slack");
+    if (!creds.token.startsWith("xoxc-")) throw new Error("Slack drafts need the owner's personal Slack sign-in, not a bot or app token. The owner can connect Slack in Settings → Integrations");
     const pad = (ts: string) => (ts.includes(".") ? `${ts.split(".")[0]}.${ts.split(".")[1]!.padEnd(7, "0")}` : ts);
     const find = async (id: string) => {
       const draft = (await this.rawDrafts(creds, false)).filter((d) => d.id === id).sort((a, b) => Number(!!b.last_updated_ts) - Number(!!a.last_updated_ts))[0];

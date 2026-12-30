@@ -62,19 +62,14 @@ const summary = (w: StoredWorkspace | SlackCredentials): SlackWorkspaceSummary =
   tokenType: tokenType(w.token),
 });
 
-/** Nothing can sign in any more: that was done in the browser Helm used to have. */
-export const SLACK_NOT_CONNECTED = "Slack is not connected, and this version of Helm can't sign in to Slack. A Slack bot token, if the owner sets one, gives these tools what that bot may do.";
+export const SLACK_NOT_CONNECTED = "Slack is not connected. The owner can connect it in Settings → Integrations (or set a Slack bot token there).";
 
 /**
- * The owner's Slack credentials for Helm's native Slack tools: the signed-in
- * session (`xoxc-` tokens + the `d` cookie) an older Helm Desktop saved into
- * the pod-local {@link SecretStore} (`secrets.json`, mode 0600, never
- * replicated), falling back to the Events connector's bot token. Only
- * {@link status} — which carries no secret — ever crosses the RPC boundary.
+ * The owner's Slack credentials for Helm's native Slack tools: the session the Helm plugin read from their Slack tab when
+ * they pressed Connect Slack (`xoxc-` tokens and the `d` cookie), kept in the {@link SecretStore} of this computer alone,
+ * else the Events connector's bot token. Only {@link status}, which carries no secret, ever crosses the RPC boundary.
  */
 export class SlackSessionStore {
-  private cached?: StoredSession | null;
-
   constructor(
     private readonly secrets: SecretStore,
     private readonly opts: { botToken?: () => string | undefined; clock?: () => Date } = {},
@@ -84,20 +79,16 @@ export class SlackSessionStore {
     return (this.opts.clock?.() ?? new Date()).toISOString();
   }
 
+  /** Read each time: a deleted or replaced sign-in must stop working at once. The secret store keeps it in memory. */
   private load(): StoredSession | undefined {
-    if (this.cached !== undefined) return this.cached ?? undefined;
-    const raw = this.secrets.resolveRef(`secret:${SLACK_SESSION_SECRET}`);
-    let parsed: StoredSession | null = null;
-    if (raw) {
-      try {
-        const value = JSON.parse(raw) as StoredSession;
-        if (value?.version === 1 && Array.isArray(value.workspaces) && value.workspaces.length) parsed = value;
-      } catch {
-        parsed = null;
-      }
+    const raw = this.secrets.readLocalOnly(SLACK_SESSION_SECRET);
+    if (!raw) return undefined;
+    try {
+      const value = JSON.parse(raw) as StoredSession;
+      return value?.version === 1 && Array.isArray(value.workspaces) && value.workspaces.length ? value : undefined;
+    } catch {
+      return undefined;
     }
-    this.cached = parsed;
-    return parsed ?? undefined;
   }
 
   /** Validate and store a session. Throws {@link SlackSessionError} on malformed credentials (never echoing them). */
@@ -129,14 +120,12 @@ export class SlackSessionStore {
       workspaces,
       updatedAt: this.now(),
     };
-    this.secrets.set(SLACK_SESSION_SECRET, JSON.stringify(session));
-    this.cached = session;
+    this.secrets.setLocalOnly(SLACK_SESSION_SECRET, JSON.stringify(session));
     return { workspaces: workspaces.map(summary), updatedAt: session.updatedAt };
   }
 
   clear(): void {
     if (this.secrets.has(SLACK_SESSION_SECRET)) this.secrets.delete(SLACK_SESSION_SECRET);
-    this.cached = null;
   }
 
   /** True when a browser session is synced (not counting the bot fallback). */

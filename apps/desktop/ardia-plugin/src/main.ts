@@ -10,6 +10,7 @@ import { boardUrl, chatOf, chatUrl, newChatUrl, pageOf, tabFor, type Closed } fr
 import { openPlace, refreshPlaces } from "./places";
 import { restoreLook, showBookmarks, useLook } from "./look";
 import { offerAsk, refreshAsk } from "./ask";
+import { connectSlack } from "./slack";
 import { themePages } from "./page-theme";
 import { helm } from "./store";
 
@@ -255,7 +256,7 @@ async function start() {
   await helm.link.start();
   if (helm.link.base) {
     const ask = offerAsk(helm.link.base).catch((error) => { console.warn("[helm] Ask Helm in the address bar", String(error)); return ""; });
-    themePages(helm.link.base, () => helm.link.appKey, ask, openPage);
+    themePages(helm.link.base, () => helm.link.appKey, ask, openPage, connectSlack);
   }
   for (const tab of list()) track(tab);
   void sync();

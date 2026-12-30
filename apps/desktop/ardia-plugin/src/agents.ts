@@ -21,6 +21,9 @@ let next = 1_000_000_000 + (Math.floor(Date.now() / 1000) % 1_000_000) * 1000;
 let socket = 0, ready = false, connecting = false, wait = 1000;
 let early: { id: number; data: string }[] = [];
 
+/** Whether agents may use this tab. */
+export const agentsHold = (id: string) => held.has(id);
+
 const pause = (ms: number) => new Promise<void>((done) => { setTimeout(done, ms); });
 const find = (id: string) => (list() as Tab[]).find((tab) => tab.id === id);
 const byNumber = (number: number) => [...held].find(([, item]) => item.number === number)?.[0];

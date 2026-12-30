@@ -90,16 +90,23 @@ test("general: no window switch; crash reporting and diagnostics work through th
   expect(asked).toContainEqual(["telemetry.set", { enabled: false }]);
 });
 
-test("Slack: disconnecting warns first, and there is no button to sign in", async () => {
-  const { container } = await dom.mount(<SlackWorkspacePanel />);
-  await settle();
-  expect(container.textContent).toContain("can't sign in again");
-  expect(button(container, "Sync")).toBeUndefined();
-  await click(button(container, "Disconnect"));
-  expect(rpc.map(([method]) => method)).not.toContain("slack.session.clear");
-  expect(container.textContent).toContain("can't be undone");
-  await click(button(container, "Disconnect for good"));
-  expect(rpc.map(([method]) => method)).toContain("slack.session.clear");
+test("Slack: the page only waits for the plugin's answer, and Disconnect needs no warning", async () => {
+  const posted: unknown[] = [], real = window.postMessage;
+  window.postMessage = ((data: unknown) => { posted.push(data); }) as typeof window.postMessage;
+  try {
+    const { container } = await dom.mount(<SlackWorkspacePanel />);
+    await settle();
+    expect(container.textContent).not.toMatch(/can't sign in|can't be undone/);
+    const connect = container.querySelector("[data-helm-slack-connect]");
+    expect(connect?.textContent).toContain("Reconnect Slack");
+    await click(connect);
+    // A page that could start it by itself could be made to.
+    expect(posted).toEqual([]);
+    await act(async () => { window.dispatchEvent(new (window as any).MessageEvent("message", { data: { helmSlack: { workspaces: [{ teamId: "T1", name: "Acme" }] } }, origin: window.location.origin, source: window })); await Bun.sleep(20); });
+    expect(useHelmStore.getState().notices.at(-1)).toBe("Connected to Acme.");
+    await click(button(container, "Disconnect"));
+    expect(rpc.map(([method]) => method)).toContain("slack.session.clear");
+  } finally { window.postMessage = real; }
 });
 
 test("Clips: one line instead of the recorder", async () => {

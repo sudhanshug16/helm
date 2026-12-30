@@ -225,6 +225,23 @@ describe("encrypted pod secrets", () => {
     }
   });
 
+  test("the owner's Slack session stays on the computer where they connected it", async () => {
+    const { a, b } = await pair();
+    const workspaces = [{ teamId: "T0ACME", name: "Acme", token: `xoxc-${"a".repeat(24)}` }], cookieD = `xoxd-${"f".repeat(24)}`;
+    await a.rpc("slack.session.sync", { cookieD, workspaces });
+    await a.rpc("secrets.set", { name: "OTHER", value: "goes along" });
+    await sync(b); await sync(a);
+    expect(b.daemon.secrets.resolveRef("secret:OTHER")).toBe("goes along");
+    expect((await b.rpc("slack.session.status")).connected).toBe(false);
+    expect(b.daemon.secrets.names()).not.toContain("slack.browser_session");
+    expect(JSON.stringify(a.daemon.secrets.exportSyncState())).not.toMatch(/slack\.browser_session|xox[cd]-/);
+    // An older or hostile peer can neither replace nor remove it.
+    const later = Date.now() + 60_000;
+    a.daemon.secrets.mergeSyncState({ "slack.browser_session": { value: "{}", updatedAt: later } });
+    a.daemon.secrets.mergeSyncState({ "slack.browser_session": { deleted: true, updatedAt: later + 1 } });
+    expect((await a.rpc("slack.session.status")).workspaces[0].name).toBe("Acme");
+  });
+
   test("/api/mesh/secrets requires mesh auth + signature, and a 404 peer never fails sync", async () => {
     const a = await pod("guarded");
     const body = JSON.stringify({ encrypted: encryptSecretsPayload(MESH_TOKEN, {}) });

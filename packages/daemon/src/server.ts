@@ -1962,6 +1962,10 @@ export class HelmDaemon {
         return c.json({ id: "", ok: false, error: { code: "bad_request", message: "invalid JSON" } }, 400);
       }
       const call = body as { method?: unknown; params?: { name?: unknown } } | null;
+      // Helm's plugin sends it, and is no web page. Another page on this computer could plant somebody else's account.
+      if (call?.method === "slack.session.sync" && c.req.header("origin")) {
+        return c.json({ id: "", ok: false, error: { code: "forbidden", message: "Not from a web page." } }, 403);
+      }
       if (
         (call?.method === "tools.call" && call.params?.name === "helm_request_secret")
         || call?.method === "dictation.transcribe"

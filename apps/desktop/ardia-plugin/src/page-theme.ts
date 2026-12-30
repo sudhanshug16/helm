@@ -23,16 +23,32 @@ const SCRIPT = `(() => {
     }
     if (event.data === "helm-app-key?") bridge.request("app-key", null).then((payload) => window.postMessage({ helmAppKey: payload?.key ?? "" }, location.origin), () => {});
   });
+  // Connect Slack hands over the person's whole Slack account, so no message starts it: only a real click on that button,
+  // seen here, where the page's own code can't reach. A click made by script is not trusted. Top page only, never a frame.
+  // A site could open this page under a pointer that is just clicking twice, so a click counts once the page has been there.
+  let shown = performance.now();
+  const seen = () => { shown = performance.now(); };
+  document.addEventListener("visibilitychange", seen); addEventListener("focus", (event) => { if (event.target === window) seen(); });
+  addEventListener("click", (event) => {
+    if (!event.isTrusted || window !== window.top || new URLSearchParams(location.search).get("popout") !== "section:settings") return;
+    const button = event.target instanceof Element && event.target.closest("[data-helm-slack-connect]");
+    if (!button || button.disabled) return;
+    const tell = (helmSlack) => window.postMessage({ helmSlack }, location.origin);
+    if (performance.now() - shown < 600) return tell({ error: "Press the button once more." });
+    bridge.request("slack-connect", null).then(tell, () => tell({ error: "Couldn't connect Slack. Try again." }));
+  }, true);
   ask();
 })();`;
 
 /** Runs on Helm's own pages only: tells them the theme, hands them the key for the Helm app and opens Helm's other places when they ask. */
-export function themePages(base: string, appKey: () => string, askKey: Promise<string>, openPage: (url: unknown) => boolean) {
+export function themePages(base: string, appKey: () => string, askKey: Promise<string>, openPage: (url: unknown) => boolean, connectSlack: () => Promise<unknown>) {
   message.on((event: { client: number; topic: string; payload: any; requestId: number | null }) => {
     // Answered before the tab is there: the page waits only a moment, then opens one itself.
     if (event.topic === "open" && event.requestId !== null) reply(event.client, event.requestId, { ok: openPage(event.payload?.url) });
     if (event.topic === "app-key" && event.requestId !== null) reply(event.client, event.requestId, { key: appKey() });
     if (event.topic === "ask-key" && event.requestId !== null) void askKey.then((key) => reply(event.client, event.requestId!, { key }));
+    // The answer has workspace names only.
+    if (event.topic === "slack-connect" && event.requestId !== null) void connectSlack().then((result) => reply(event.client, event.requestId!, result), () => reply(event.client, event.requestId!, { error: "Couldn't connect Slack." }));
     if (event.topic === "theme" && event.requestId !== null) reply(event.client, event.requestId, { dark: isDark() });
   });
   changed.on(() => { broadcast("theme", { dark: isDark() }); });

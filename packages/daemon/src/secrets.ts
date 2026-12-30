@@ -7,6 +7,13 @@ const REF = /^(env|secret):([\w./-]+)$/;
 const EMBEDDED_REF = /\$\{((?:env|secret):[\w./-]+)\}/g;
 const NAME = /^[\w./-]+$/;
 
+/**
+ * Values that belong to this computer alone: the owner's whole Slack account (`slack/session.ts`). They are never sent to
+ * or taken from other computers or Helm Hub, and no reference reaches them: a reference may come from an agent, which
+ * could name a server of its own for the value to go to. Only the `LocalOnly` methods of {@link SecretStore} read or write them.
+ */
+const LOCAL_ONLY: ReadonlySet<string> = new Set(["slack.browser_session"]);
+
 /** Per-key last-writer-wins metadata (`<file>.meta.json`); `deleted` marks a tombstone. */
 export interface SecretMeta {
   updatedAt: number;
@@ -151,8 +158,18 @@ export class SecretStore {
 
   setMany(entries: readonly (readonly [string, string])[]): void {
     for (const [name] of entries) {
-      if (!NAME.test(name)) throw new Error("invalid secret name");
+      if (!NAME.test(name) || LOCAL_ONLY.has(name)) throw new Error("invalid secret name");
     }
+    this.write(entries);
+  }
+
+  /** Stores one of the {@link LOCAL_ONLY} values, for the code that owns it. */
+  setLocalOnly(name: string, value: string): void {
+    if (!LOCAL_ONLY.has(name)) throw new Error("invalid secret name");
+    this.write([[name, value]]);
+  }
+
+  private write(entries: readonly (readonly [string, string])[]): void {
     const all = { ...this.loadForWrite(), ...Object.fromEntries(entries) };
     const meta = { ...this.meta() };
     const now = Date.now();
@@ -177,6 +194,7 @@ export class SecretStore {
     const all = this.load();
     const out: SecretSyncState = {};
     for (const [name, m] of Object.entries(this.meta())) {
+      if (LOCAL_ONLY.has(name)) continue;
       if (m.deleted) out[name] = { updatedAt: m.updatedAt, deleted: true };
       else if (Object.hasOwn(all, name)) out[name] = { value: all[name], updatedAt: m.updatedAt };
     }
@@ -196,7 +214,7 @@ export class SecretStore {
     let deleted = 0;
     let changed = false;
     for (const [name, raw] of Object.entries(incoming as Record<string, unknown>)) {
-      if (!NAME.test(name) || !raw || typeof raw !== "object") continue;
+      if (!NAME.test(name) || LOCAL_ONLY.has(name) || !raw || typeof raw !== "object") continue;
       const entry = raw as Partial<SecretSyncEntry>;
       if (typeof entry.updatedAt !== "number" || !Number.isFinite(entry.updatedAt) || entry.updatedAt <= 0) continue;
       const isDelete = entry.deleted === true;
@@ -239,7 +257,14 @@ export class SecretStore {
     const m = REF.exec(ref);
     if (!m) throw new Error("credentials must be referenced as env:VAR or secret:name");
     const [, kind, name] = m as unknown as [string, "env" | "secret", string];
+    if (kind === "secret" && LOCAL_ONLY.has(name)) return undefined;
     return kind === "env" ? this.env[name] || undefined : (Object.hasOwn(this.load(), name) ? this.load()[name] : undefined);
+  }
+
+  /** One of the {@link LOCAL_ONLY} values, for the code that owns it. Never pass a name that came from anywhere else. */
+  readLocalOnly(name: string): string | undefined {
+    const all = this.load();
+    return LOCAL_ONLY.has(name) && Object.hasOwn(all, name) ? all[name] : undefined;
   }
 
   /** True when `value` embeds at least one `${secret:name}` / `${env:VAR}` placeholder. */

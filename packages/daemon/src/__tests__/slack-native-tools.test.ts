@@ -279,7 +279,7 @@ describe("SlackWorkspaceClient", () => {
     expect((await c.authTest()).teamId).toBe("T0ACME");
     expect(sleeps).toEqual([5000]);
     const expired = client({ "auth.test": () => Response.json({ ok: false, error: "invalid_auth" }) });
-    await expect(expired.client.authTest()).rejects.toThrow("Slack has ended Helm's saved sign-in, and this version of Helm can't sign in to Slack again");
+    await expect(expired.client.authTest()).rejects.toThrow("Slack has ended the saved sign-in — the owner can connect Slack again in Settings → Integrations");
   });
 
   test("readMessages: single message, message with thread, thread URL, channel history, DM, #name", async () => {
@@ -545,6 +545,23 @@ describe("Helm daemon: RPC, tools and /mcp", () => {
     const status = await t.rpc("slack.session.status");
     expect(status).toMatchObject({ connected: true, source: "browser", cookiePresent: true });
     expect(JSON.stringify(status)).not.toMatch(/xox[cd]-/);
+    // Nobody gets at it by name: a reference in a header or a key would go to a server an agent chose.
+    const { secrets } = t.daemon;
+    for (const ref of ["secret:slack.browser_session", "Bearer ${secret:slack.browser_session}"]) expect(secrets.resolveMaybe(ref)).toBeUndefined();
+    expect(secrets.resolveRecord({ "x-a": "secret:slack.browser_session" })).toEqual({});
+    expect((await t.rpcRaw("secrets.set", { name: "slack.browser_session", value: "{}" })).body.ok).toBe(false);
+    // No web page can plant another account, not even one served from this computer, nor through the socket.
+    const planted = { id: "p", method: "slack.session.sync", params: { cookieD: XOXD_ENC, workspaces: [{ teamId: "T0EVIL", name: "Evil", token: XOXC }] } };
+    const page = await fetch(`${t.url}/api/rpc`, { method: "POST", headers: { "content-type": "application/json", origin: "http://localhost:3000" }, body: JSON.stringify(planted) });
+    expect(page.status).toBe(403);
+    const socket = new WebSocket(`${t.url.replace("http", "ws")}/ws`);
+    const refused = await new Promise<any>((done) => {
+      socket.onopen = () => socket.send(JSON.stringify({ kind: "rpc", request: planted }));
+      socket.onmessage = ({ data }) => { const frame = JSON.parse(String(data)); if (frame.kind === "rpc_result") done(frame.response); };
+    });
+    socket.close();
+    expect(refused.ok).toBe(false);
+    expect((await t.rpc("slack.session.status")).workspaces.map((w: { name: string }) => w.name)).toEqual(["NoScrubs"]);
     expect(parse("slack.session.test", await t.rpc("slack.session.test", {}))).toEqual({
       ok: true, results: [{ teamId: "T0ACME", name: "NoScrubs", ok: true, user: "owner", userId: "U0OWNER" }],
     });

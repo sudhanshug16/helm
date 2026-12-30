@@ -1,39 +1,40 @@
 import { useCallback, useEffect, useState } from "react";
 import { FlaskConical, Slack, Unplug } from "lucide-react";
 import type { DaemonSystemOutput } from "@helm/protocol";
+import { isBrowserTab } from "../lib/browser-tab-flag";
+import { slackAnswer } from "../lib/slack-connect";
 import { shortTime } from "../lib/presentation";
 import { errorText, useHelmStore } from "../store/useHelmStore";
 import { Panel, Pill, Spinner, useAction } from "./ui";
 
 type Status = DaemonSystemOutput<"slack.session.status">;
 
-/** What Slack access there is, and what can still be done about it. */
+/** What Slack access there is, and how to get it. */
 export function slackStatusLine(status: Status | undefined): string {
-  if (!status?.connected) return "Not connected. This version of Helm can't sign in to Slack. A Slack bot token still lets agents do what that bot may.";
-  if (status.source === "bot") return "Using the Slack bot token. Search, unreads, drafts and canvases need a personal sign-in, which this version of Helm can't do.";
+  if (!status?.connected) return "Connect Slack to let agents search, read unreads, draft and post as you. Helm uses the Slack tab you're signed in to in Ardia.";
+  if (status.source === "bot") return "Using the Slack bot token. Connect Slack to also search, read unreads, draft and post as you.";
   const names = status.workspaces.map((w) => w.name ?? w.domain ?? w.teamId).join(", ");
-  return `Signed in to ${names}. It works until Slack ends the sign-in; this version of Helm can't sign in again.`;
+  return `Connected to ${names}. If Slack signs you out, open Slack in Ardia and press Connect again.`;
 }
 
 /**
- * Settings → Integrations: Helm's native Slack tools (`slack_*`). They use a sign-in saved by an older version of Helm,
- * whose browser is gone, or the bot token. Tokens never reach this view, only workspace names.
+ * Settings → Integrations: Helm's native Slack tools (`slack_*`). "Connect Slack" has the Helm plugin read the owner's
+ * signed-in Slack session out of an open Slack tab in Ardia and hand it to this computer's helmd; tokens never reach
+ * this view, only workspace names.
  */
 export function SlackWorkspacePanel() {
   const callSystem = useHelmStore((state) => state.callSystem);
   const notify = useHelmStore((state) => state.notify);
   const [status, setStatus] = useState<Status>();
   const [error, setError] = useState<string>();
-  const [asking, setAsking] = useState(false);
+  /** Slack is on screen now, so this has to be here when the person comes back. */
+  const [signin, setSignin] = useState(false);
   const action = useAction();
 
   const reload = useCallback(async (signal?: AbortSignal) => {
     try {
       const next = await callSystem("slack.session.status", {}, signal);
-      if (!signal?.aborted) {
-        setStatus(next);
-        setError(undefined);
-      }
+      if (!signal?.aborted) { setStatus(next); setError(undefined); }
     } catch (e) {
       if (!signal?.aborted) setError(errorText(e));
     }
@@ -45,6 +46,16 @@ export function SlackWorkspacePanel() {
     return () => controller.abort();
   }, [reload]);
 
+  const connect = () => void action.run(async () => {
+    const result = await slackAnswer();
+    setSignin("needSignin" in result);
+    if ("error" in result) { notify(result.error); return; }
+    if ("needSignin" in result) return;
+    const names = result.workspaces.map((w) => w.name ?? w.domain ?? w.teamId).join(", ");
+    notify(names ? `Connected to ${names}.` : "Connected to Slack.");
+    await reload();
+  });
+
   const personal = !!status?.connected && status.source !== "bot";
   return <Panel title="Slack Workspace Tools" icon={Slack}
     actions={status?.connected ? <Pill tone="ok">{status.workspaces.length || 1} {status.workspaces.length > 1 ? "workspaces" : "workspace"}</Pill> : <Pill>Not connected</Pill>}>
@@ -54,25 +65,24 @@ export function SlackWorkspacePanel() {
         Agents read Slack on their own; before sending, editing, deleting or reacting, Helm asks you in chat unless a habit allows it.
         {status.updatedAt ? ` Sign-in saved ${shortTime(status.updatedAt)}.` : ""}
       </p>}
-      {asking && personal ? <div className="flex flex-wrap items-center gap-1.5" role="alert">
-        <p className="mr-1 text-xs text-fg-2">This can't be undone: this version of Helm can't sign in to Slack again.</p>
-        <button type="button" className="btn btn-danger h-7 px-2.5 text-xs" disabled={action.busy} onClick={() => void action.run(async () => {
-          await callSystem("slack.session.clear", {});
-          setAsking(false);
-          notify("Disconnected from Slack.");
-          await reload();
-        })}>Disconnect for good</button>
-        <button type="button" className="btn btn-ghost h-7 px-2.5 text-xs" onClick={() => setAsking(false)}>Keep</button>
-      </div> : status?.connected && <div className="flex flex-wrap items-center gap-1.5">
-        <button type="button" className="btn btn-ghost h-7 px-2.5 text-xs" disabled={action.busy} onClick={() => void action.run(async () => {
+      {signin && <p className="text-sm text-fg" role="status">Slack is open in its tab. Sign in there, then come back and press the button again.</p>}
+      <div className="flex flex-wrap items-center gap-1.5">
+        {isBrowserTab() && <button type="button" className="btn btn-sm" disabled={action.busy} onClick={connect} data-helm-slack-connect>
+          <Slack size={12} /> {personal ? "Reconnect Slack" : "Connect Slack"}
+        </button>}
+        {status?.connected && <button type="button" className="btn btn-ghost h-7 px-2.5 text-xs" disabled={action.busy} onClick={() => void action.run(async () => {
           const result = await callSystem("slack.session.test", {});
           const failed = result.results.filter((r) => !r.ok);
           notify(!result.results.length ? "Slack is not connected."
             : failed.length ? `Slack test failed: ${failed.map((r) => `${r.name ?? r.teamId}: ${r.error ?? "error"}`).join("; ")}`
               : `Slack OK · ${result.results.map((r) => `${r.name ?? r.teamId} as ${r.user ?? r.userId ?? "?"}`).join(", ")}`);
-        })}><FlaskConical size={12} /> Test</button>
-        {personal && <button type="button" className="btn btn-ghost h-7 px-2.5 text-xs hover:text-bad" disabled={action.busy} onClick={() => setAsking(true)}><Unplug size={12} /> Disconnect</button>}
-      </div>}
+        })}><FlaskConical size={12} /> Test</button>}
+        {personal && <button type="button" className="btn btn-ghost h-7 px-2.5 text-xs hover:text-bad" disabled={action.busy} onClick={() => void action.run(async () => {
+          await callSystem("slack.session.clear", {});
+          notify("Disconnected from Slack.");
+          await reload();
+        })}><Unplug size={12} /> Disconnect</button>}
+      </div>
     </div>
   </Panel>;
 }
