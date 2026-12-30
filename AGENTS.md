@@ -1,5 +1,15 @@
 # Helm Engineering Rules
 
+## 0. One User Until 1.0.0
+
+Helm has exactly one user today: Sudhanshu, its owner. Nobody else runs it, and he is fine with things breaking. Until version 1.0.0:
+- **No backwards compatibility.** No support for older Helm apps, pods, Hubs, APIs, settings, file formats or names, and no fallbacks, aliases, deprecation periods or migrations for them. Change the thing and every caller at once, and delete the old one.
+- **Keep the code simple.** Delete code nothing uses. Prefer removing a feature's old path to keeping two. Don't build rollouts, feature flags or options for users who don't exist yet.
+- **Still build for many users where that is the feature.** Accounts, permissions, and whose data goes where must be right from the start; keeping old versions working is what is not needed.
+- **Code may break; his data may not vanish silently.** Before a change drops stored chats, tasks, notes, clips or secrets, tell him and let him choose.
+
+Where a rule below asks for more (such as repairing existing rows on every pod), this section wins.
+
 ## 1. One Canonical Way to Run Agents (No Side-Door Runners)
 
 Every AI/agent feature across Helm (Agents, Board tasks, Side chats, Point & Ask, Talk to Agent, App Editor / Studio, Automations, Inbox triage, or any future feature) **MUST** execute through Helm's single canonical agent runtime (`AgentRuntime` in `packages/daemon/src/agents/runtime.ts`) backed by a `Thread` and `AgentRun`.
