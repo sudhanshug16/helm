@@ -13,24 +13,22 @@ const { renderState } = storeHarness();
 const at = "2026-12-01T00:00:00.000Z";
 const later = "2026-12-02T00:00:00.000Z";
 const habit = (over: Partial<UserHabit>): UserHabit => ({
-  id: newId("habit"), actionKey: "context", targetPattern: "*", contextSummary: "", stance: "allow",
-  evidenceCount: 0, evidenceRefs: [], createdAt: at, updatedAt: at, ...over,
+  id: newId("habit"), contextSummary: "", createdAt: at, updatedAt: at, ...over,
 });
 const prs = habit({ contextSummary: "Always open PRs without merging and include test output" });
 const slack = habit({ contextSummary: "Ask me in chat before posting to #general on Slack", createdAt: later });
-const legacy = habit({ actionKey: "git.force_push", targetPattern: "feat/*", stance: "allow", evidenceCount: 5, lastConfirmedAt: at, createdAt: "2026-11-01T00:00:00.000Z" });
+const oldest = habit({ contextSummary: "You don't need to ask before git force push on feat/*.", createdAt: "2026-11-01T00:00:00.000Z" });
 const pending = (async () => new Promise(() => {})) as unknown as HelmState["call"];
 
 describe("Settings → Habits", () => {
   test("lists plain-English habits (oldest first) with Edit and Delete, and no tool-permission UI", () => {
-    expect(sortHabits([slack, prs, legacy]).map((h) => h.id)).toEqual([legacy.id, prs.id, slack.id]);
+    expect(sortHabits([slack, prs, oldest]).map((h) => h.id)).toEqual([oldest.id, prs.id, slack.id]);
     expect(sortHabits([{ ...slack, archivedAt: at }])).toEqual([]);
-    renderState({ habits: [slack, prs, legacy], call: pending });
+    renderState({ habits: [slack, prs, oldest], call: pending });
     const html = renderToStaticMarkup(<HabitsSettings />);
     expect(html).toContain("New habit");
     expect(html).toContain("Always open PRs without merging and include test output");
     expect(html).toContain("Ask me in chat before posting to #general on Slack");
-    // Legacy structured habits still read as a sentence.
     expect(html).toContain("You don&#x27;t need to ask before git force push on feat/*.");
     expect(html.indexOf(`data-habit="${prs.id}"`)).toBeLessThan(html.indexOf(`data-habit="${slack.id}"`));
     expect(html).toContain(`aria-label="Edit habit: Always open PRs without merging and include test output"`);
@@ -65,14 +63,10 @@ describe("Settings → Habits", () => {
     expect(state.habits).toEqual([{ ...prs, contextSummary: "Edited" }]);
     apply({ type: "habit.deleted", habitId: prs.id });
     expect(state.habits).toEqual([]);
-    // Retired approval events from older pods change nothing.
-    const before = state;
-    apply({ type: "decision.requested", decision: { id: newId("decision") } as never });
-    expect(state).toEqual(before);
   });
 });
 
-describe("approval-card chrome is gone; secure input stays", () => {
+describe("secure input", () => {
   const request = (over: Partial<SecretRequest> = {}): SecretRequest => ({
     id: "sreq_1", roleId: newId("agent"), title: "Connect Linear", reason: "Need a key.", delivery: "secretRef", status: "pending", createdAt: at,
     fields: [{ name: "api_key", label: "API key", secret: true, required: true }], ...over,

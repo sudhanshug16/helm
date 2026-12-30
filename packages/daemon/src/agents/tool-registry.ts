@@ -4,12 +4,17 @@ import {
   type Thread,
   type AgentId,
   type AgentRole,
-  type RequesterType,
   type RunId,
   type TaskId,
   type ThreadId,
 } from "@helm/protocol";
 import { z } from "zod";
+
+export interface Requester {
+  type: "owner" | "team_member" | "agent";
+  id: string;
+  name: string;
+}
 
 /** Who is invoking a tool: an agent role (owner-only tools refused) or the owner (UI / MCP without a role). */
 export interface ToolContext {
@@ -19,7 +24,7 @@ export interface ToolContext {
   threadId?: ThreadId;
   taskId?: TaskId;
   /** The human on whose behalf the action happens. */
-  requester: { type: RequesterType; id: string; name: string };
+  requester: Requester;
   signal?: AbortSignal;
 }
 

@@ -59,8 +59,7 @@ const EMPTY_WATCHES: readonly T3CodeWatch[] = [];
  * Live run strip shown above a composer (or docked flush into the composer's top banner stack):
  * status, the agent's running summary (`Thinking…`, `⚙ tool`, `Plan 2/5`) and a Stop button.
  * Pending secret requests render here too — even before (or after) any live run row — so the agent
- * can be unblocked. High-impact actions have no approval card: the agent asks in plain chat and the
- * reply is the go-ahead.
+ * can be unblocked.
  */
 export function ActiveRunBar({ threadId, taskId, docked = false }: { threadId: ThreadId; taskId?: TaskId; docked?: boolean }) {
   const developerMode = useIsDeveloperMode();

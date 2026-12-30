@@ -29,7 +29,7 @@ export interface StreamSnapshot {
   /** Pod revision this state belongs to. */
   revision: number;
   streamingByThread: Record<string, LiveStream>;
-  /** Non-terminal runs (`queued`, `running`, `waiting_decision`, `waiting_input`) by thread. */
+  /** Non-terminal runs (`queued`, `running`, `waiting_input`) by thread. */
   activeRunsByThread: Record<string, AgentRun>;
   /** Most recent run seen per thread (terminal or not), so the UI can offer Retry after a failure. */
   lastRunByThread: Record<string, AgentRun>;
@@ -48,12 +48,12 @@ export interface ThreadLive {
   live?: LiveStream;
   activeRun?: AgentRun;
   lastRun?: AgentRun;
-  /** Name of the newest running/blocked tool call, for `Running <tool>…` labels. */
+  /** Name of the newest running or pending tool call, for `Running <tool>…` labels. */
   activeToolName?: string;
   pendingSecrets: SecretRequest[];
 }
 
-export const ACTIVE_RUN_STATUSES = ["queued", "running", "waiting_decision", "waiting_input"] as const;
+export const ACTIVE_RUN_STATUSES = ["queued", "running", "waiting_input"] as const;
 const TERMINAL = new Set<AgentRun["status"]>(["completed", "failed", "cancelled"]);
 export const isActiveRun = (run: Pick<AgentRun, "status">) => !TERMINAL.has(run.status);
 const SUMMARY_DEBOUNCE_MS = 300;
@@ -561,7 +561,7 @@ const reason = (error: unknown) => error instanceof Error ? error.message : "Sum
 
 export function selectThreadLive(snapshot: StreamSnapshot, threadId: string): ThreadLive {
   const live = snapshot.streamingByThread[threadId];
-  const activeTool = live && [...live.toolCalls].reverse().find((call) => call.status === "running" || call.status === "pending" || call.status === "blocked");
+  const activeTool = live && [...live.toolCalls].reverse().find((call) => call.status === "running" || call.status === "pending");
   return {
     live,
     activeRun: snapshot.activeRunsByThread[threadId],

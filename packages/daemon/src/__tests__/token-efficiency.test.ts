@@ -169,7 +169,6 @@ describe("skill_list / skill_read", () => {
       expect(read.output).toMatchObject({ slug: "s2b-vendor-payments", title: "Vendor payments", description: "Pay vendors through the S2B portal", builtin: false });
       expect(read.output.body).toContain("GUIDE_BODY_SECRET_STEP");
       expect((await call("skill_read", { id: read.output.id })).output.slug).toBe("s2b-vendor-payments");
-      expect(t.daemon.core.listDecisions({}).items).toHaveLength(0);
 
       const missing = await call("skill_read", { slug: "nope" });
       expect(missing.status).toBe("error");

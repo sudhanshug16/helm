@@ -274,8 +274,6 @@ describe("selector stability (useShallow regressions)", () => {
     const before = selectLiveRun(threadId)(state);
     state = receive(state, { type: "mesh.sync.progress", progress: progress() });
     expect(selectLiveRun(threadId)(state)).toBe(before);
-    // Legacy decision events from older pods are ignored (no approval cards).
-    expect(receive(state, { type: "decision.resolved", decision: { id: newId("decision") } as never })).toEqual(state);
   });
 
   test("high-traffic views never subscribe to the whole store", () => {

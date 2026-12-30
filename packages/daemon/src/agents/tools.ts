@@ -12,7 +12,6 @@ import {
   MATTER_SEARCH_TAIL_EVENTS,
   MatterId,
   HabitId,
-  habitDisplayText,
   MessageId,
   PROJECT_COLORS,
   ProjectColor,
@@ -897,7 +896,7 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
       "List the owner's Habits & Preferences: plain-English standing preferences already included in your context. Use it to find a habit's id before editing or deleting it.",
     input: z.object({}),
     readOnly: true,
-    run: async () => ({ habits: core.habits.list().map((h) => ({ id: h.id, text: habitDisplayText(h) })) }),
+    run: async () => ({ habits: core.habits.list().map((h) => ({ id: h.id, text: h.contextSummary })) }),
   });
 
   t({
@@ -914,7 +913,7 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
     readOnly: false,
     run: async (i) => {
       const habit = core.habits.upsert({ ...(i.id ? { id: i.id } : {}), contextSummary: i.text });
-      return { habit: { id: habit.id, text: habitDisplayText(habit) }, created: !i.id };
+      return { habit: { id: habit.id, text: habit.contextSummary }, created: !i.id };
     },
   });
 
@@ -927,7 +926,7 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
     run: async (i) => {
       const habit = core.habits.require(i.id);
       core.habits.delete(habit.id);
-      return { ok: true, deleted: { id: habit.id, text: habitDisplayText(habit) } };
+      return { ok: true, deleted: { id: habit.id, text: habit.contextSummary } };
     },
   });
 

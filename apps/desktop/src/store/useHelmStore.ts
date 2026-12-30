@@ -82,7 +82,7 @@ interface Snapshot {
   runs: AgentRun[];
   /** Whether `runs` holds every run, which totals need (see `loadAllRuns`). */
   allRuns: boolean;
-  /** User Habits (allow / always ask), loaded by Settings → Habits and kept live by `habit.updated` / `habit.deleted`. */
+  /** User Habits, loaded by Settings → Habits and kept live by `habit.updated` / `habit.deleted`. */
   habits: UserHabit[];
   /** Unified memory: Matters, most recently active first (archived ones included once seen). */
   matters: Matter[];
@@ -745,11 +745,6 @@ export function applyEvent(state: HelmStore, event: HelmStreamEvent): Partial<He
         ...(notice && { notices: [...state.notices.slice(-2), notice] }),
       };
     }
-    // Retired click-to-approve chrome: older pods may still emit these; nothing renders them.
-    case "decision.requested":
-    case "decision.resolved":
-    case "allowance.changed":
-      return {};
     case "habit.updated":
       return { habits: upsert(state.habits, event.habit) };
     case "habit.deleted":

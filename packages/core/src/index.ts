@@ -1,7 +1,7 @@
 /**
  * @helm/core — Helm's embedded engine: bun:sqlite work graph, three-tier
- * agentic memory, HLC op-log replication, code-enforced policy, and the
- * Helm v1 importer. Types and wire contracts come from @helm/protocol.
+ * agentic memory, HLC op-log replication, and the Helm v1
+ * importer. Types and wire contracts come from @helm/protocol.
  */
 export * from "./core";
 export * from "./rpc";
@@ -13,7 +13,6 @@ export * from "./memory/memory-engine";
 export * from "./memory/matters";
 export * from "./skills/skill-store";
 export * from "./habits/habit-store";
-export * from "./policy/policy-engine";
 export * from "./repositories/context";
 export * from "./repositories/settings";
 export * from "./repositories/roles";

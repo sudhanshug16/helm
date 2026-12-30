@@ -14,8 +14,6 @@ export const ID_PREFIXES = {
   message: "msg",
   agent: "agt",
   run: "run",
-  decision: "dec",
-  allowance: "alw",
   event: "evt",
   memory: "mem",
   block: "blk",
@@ -32,7 +30,6 @@ export const ID_PREFIXES = {
   matterEdge: "medg",
   skill: "skl",
   habit: "hab",
-  authzVerdict: "azv",
   threadLink: "lnk",
   hubWebhook: "whs",
 } as const;
@@ -139,8 +136,6 @@ export const ThreadId = idSchema("thr");
 export const MessageId = idSchema("msg");
 export const AgentId = idSchema("agt");
 export const RunId = idSchema("run");
-export const DecisionId = idSchema("dec");
-export const AllowanceId = idSchema("alw");
 export const EventId = idSchema("evt");
 export const MemoryId = idSchema("mem");
 export const BlockId = idSchema("blk");
@@ -163,8 +158,6 @@ export type ThreadId = z.infer<typeof ThreadId>;
 export type MessageId = z.infer<typeof MessageId>;
 export type AgentId = z.infer<typeof AgentId>;
 export type RunId = z.infer<typeof RunId>;
-export type DecisionId = z.infer<typeof DecisionId>;
-export type AllowanceId = z.infer<typeof AllowanceId>;
 export type EventId = z.infer<typeof EventId>;
 export type MemoryId = z.infer<typeof MemoryId>;
 export type BlockId = z.infer<typeof BlockId>;

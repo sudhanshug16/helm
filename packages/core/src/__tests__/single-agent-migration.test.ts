@@ -3,7 +3,7 @@ import { Database } from "bun:sqlite";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DEFAULT_AGENT_SETTING_KEY, DEFAULT_MAIN_AGENT_ID, encodeHlc, GENESIS_HASH, newId, type OpLogEntry } from "@helm/protocol";
+import { DEFAULT_AGENT_SETTING_KEY, DEFAULT_MAIN_AGENT_ID, encodeHlc, GENESIS_HASH, newId, ulid, type OpLogEntry } from "@helm/protocol";
 import { HelmCore } from "../core";
 import { LATEST_SCHEMA_VERSION, MIGRATIONS } from "../db/schema";
 import { hashOpEntry, SYNCED_TABLES } from "../oplog/sync";
@@ -30,8 +30,8 @@ const ids = {
   taskB: newId("task"),
   run: newId("run"),
   rule: newId("rule"),
-  decision: newId("decision"),
-  allowance: newId("allowance"),
+  decision: `dec_${ulid()}`,
+  allowance: `alw_${ulid()}`,
   episode: newId("memory"),
   fact: newId("memory"),
   blockMain: newId("block"),

@@ -7,7 +7,7 @@ import {
   type AgentKind,
   type AgentRole,
   type ModelConfig,
-  type PolicyProfile,
+  type JsonObject,
   type TaskDomain,
 } from "@helm/protocol";
 import { notFound } from "../util/errors";
@@ -52,13 +52,31 @@ const roleFromRow = (r: RoleRow): AgentRole => {
     podOverrides,
     allowedTools: parseJson<string[]>(r.allowed_tools_json, []),
     allowedMcpServers: parseJson<string[]>(r.allowed_mcp_servers_json, []),
-    policyProfile: parseJson<PolicyProfile>(r.policy_profile_json, {} as PolicyProfile),
+    policyProfile: parseJson<JsonObject>(r.policy_profile_json, {}),
     autoArchiveSideChats: r.auto_archive_side_chats === 1,
     isDefaultPack: r.is_default_pack === 1,
     createdAt: r.created_at,
     updatedAt: r.updated_at,
   });
 };
+
+/**
+ * What a new role stores in its required `policy_profile_json`. Only Helm before v0.1.75 acts on it, and must stay as
+ * strict as it was there. A role that exists keeps what it has.
+ */
+const POLICY_PROFILE_JSON = toJson({
+  name: "standard",
+  defaults: {
+    read: "allow",
+    low_write: "allow",
+    external_comms: "needs_approval",
+    code_merge: "needs_approval",
+    ux_change: "needs_approval",
+    payments_auth_secrets: "deny",
+    device_private: "needs_approval",
+  },
+  rules: [],
+});
 
 const roleFields = (role: AgentRoleTemplate) => ({
   slug: role.slug,
@@ -70,7 +88,6 @@ const roleFields = (role: AgentRoleTemplate) => ({
   model_config_json: toJson({ ...role.modelConfig, preferredPodId: role.preferredPodId, podOverrides: role.podOverrides }),
   allowed_tools_json: toJson(role.allowedTools),
   allowed_mcp_servers_json: toJson(role.allowedMcpServers),
-  policy_profile_json: toJson(role.policyProfile),
   auto_archive_side_chats: role.autoArchiveSideChats ? 1 : 0,
   is_default_pack: role.isDefaultPack ? 1 : 0,
 });
@@ -120,6 +137,7 @@ export class RoleRepository {
         this.ctx.oplog.commit("agent_roles", DEFAULT_MAIN_AGENT_ID, "upsert", {
           id: DEFAULT_MAIN_AGENT_ID,
           ...roleFields(role),
+          policy_profile_json: POLICY_PROFILE_JSON,
           created_at: now,
           updated_at: now,
           deleted_at: null,
@@ -146,6 +164,7 @@ export class RoleRepository {
     this.ctx.oplog.commit("agent_roles", id, "upsert", {
       id,
       ...roleFields(role),
+      policy_profile_json: POLICY_PROFILE_JSON,
       created_at: now,
       updated_at: now,
       deleted_at: null,

@@ -47,11 +47,11 @@ describe("useHelmStore: live tool calls", () => {
 
     state = receive(state, tool(call("c2", { tool: "browser_snapshot" })));
     state = receive(state, tool(call("c1", { status: "succeeded", output: { ok: true }, finishedAt: "2026-12-12T10:00:01.000Z" })));
-    state = receive(state, tool(call("c2", { tool: "browser_snapshot", status: "blocked", decisionId: "dec_1" })));
+    state = receive(state, tool(call("c2", { tool: "browser_snapshot", status: "blocked", error: "owner-only" })));
     const stream = state.streaming[messageId]!;
     expect(stream.segments).toEqual([{ kind: "tool", toolCallId: "c1" }, { kind: "tool", toolCallId: "c2" }]);
     expect(stream.toolCalls.c1).toMatchObject({ status: "succeeded", output: { ok: true } });
-    expect(stream.toolCalls.c2).toMatchObject({ status: "blocked", decisionId: "dec_1" });
+    expect(stream.toolCalls.c2).toMatchObject({ status: "blocked", error: "owner-only" });
   });
 
   test("text and tools interleave in order; text stays concatenated for existing consumers", () => {
@@ -101,7 +101,7 @@ describe("useHelmStore: live tool calls", () => {
     const otherRun = "run_01OTHERRUN0000000000000000000" as RunId;
     let state = receive(initial, tool(call("c1")));
     state = receive(state, { type: "message.tool_call", threadId, runId: otherRun, messageId: "msg_other" as MessageId, toolCall: call("c9") });
-    state = receive(state, { type: "run.updated", run: run("waiting_decision") });
+    state = receive(state, { type: "run.updated", run: run("waiting_input") });
     expect(Object.keys(state.streaming)).toHaveLength(2);
     state = receive(state, { type: "run.updated", run: run("cancelled") });
     expect(Object.keys(state.streaming)).toEqual(["msg_other"]);
@@ -182,11 +182,10 @@ describe("ThreadMessages: live tool feed while streaming", () => {
     // All tools settled and no text yet: a subtle Thinking… follows the feed.
     expect(done).toContain("data-thinking");
 
-    const blocked = renderStream(streamOf([tool(call("c1", { status: "blocked", decisionId: "dec_1" }))]));
+    const blocked = renderStream(streamOf([tool(call("c1", { status: "blocked", error: "owner-only", finishedAt: nowIso() }))]));
     expect(blocked).toContain('data-tool-call="blocked"');
-    expect(blocked).toContain("needs decision");
+    expect(blocked).toContain("not allowed");
     expect(blocked).toContain("bg-warn");
-    expect(blocked).not.toContain("data-thinking");
 
     const failed = renderStream(streamOf([tool(call("c1", { status: "failed", error: "selector not found", finishedAt: "2026-12-12T10:00:00.400Z" }))]));
     expect(failed).toContain('data-tool-call="failed"');
@@ -229,8 +228,7 @@ describe("ThreadMessages: live tool feed while streaming", () => {
     expect(renderToStaticMarkup(<LiveToolFeed calls={[]} />)).toBe("");
     expect(toolCallUnsettled(call("a"))).toBe(true);
     expect(toolCallUnsettled(call("a", { status: "pending" }))).toBe(true);
-    expect(toolCallUnsettled(call("a", { status: "blocked", decisionId: "d" }))).toBe(true);
-    expect(toolCallUnsettled(call("a", { status: "blocked", error: "DENIED by policy", finishedAt: nowIso() }))).toBe(false);
+    expect(toolCallUnsettled(call("a", { status: "blocked", error: "owner-only", finishedAt: nowIso() }))).toBe(false);
     expect(toolCallUnsettled(call("a", { status: "succeeded" }))).toBe(false);
     expect(formatToolDuration(850)).toBe("850ms");
     expect(formatToolDuration(4200)).toBe("4s");

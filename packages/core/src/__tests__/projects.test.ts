@@ -7,7 +7,7 @@ import { isCanonicalProjectThread, newId, projectThreadId, type HelmStreamEvent,
 import { HelmCore } from "../core";
 import { createRpcHandlers, dispatchRpc } from "../rpc";
 import { LATEST_SCHEMA_VERSION, MIGRATIONS } from "../db/schema";
-import { replicatedSnapshot, seedDecision, syncPair } from "./helpers";
+import { commitApproval, replicatedSnapshot, syncPair } from "./helpers";
 
 const cores: HelmCore[] = [];
 const dirs: string[] = [];
@@ -85,7 +85,7 @@ describe("migration v1 → latest", () => {
     v1.memory.recordEpisode({ content: "checkout flakes on staging", taskId: task.id });
     v1.memory.upsertFact({ entity: "acme", predicate: "plan", object: "enterprise" });
     v1.memory.ensureWorkingBlock({ scope: "global", scopeId: "global", label: "Conventions", content: "Small PRs" });
-    seedDecision(v1, { roleId: newId("agent"), actionTool: "github.merge_pr", summary: "Merge", taskId: task.id });
+    commitApproval(v1, { roleId: newId("agent"), summary: "Merge", taskId: task.id });
     const podId = v1.podId;
     const opsBefore = v1.oplog.count();
     v1.close();
@@ -107,7 +107,7 @@ describe("migration v1 → latest", () => {
     expect(kept.projectId).toBeUndefined();
     expect(migrated.listTaskMessages(task.id)[0]?.podId).toBe(podId);
     expect(kept.origin).toBeUndefined();
-    expect(migrated.listDecisions().items[0]?.projectId).toBeUndefined();
+    expect(migrated.db.all("SELECT summary, project_id FROM decisions")).toEqual([{ summary: "Merge", project_id: null }]);
     expect(migrated.memory.getCurrentFacts()[0]).toMatchObject({ entity: "acme", object: "enterprise" });
     expect(migrated.memory.getCurrentFacts()[0]?.scopeProjectId).toBeUndefined();
     expect(migrated.memory.listWorkingBlocks().blocks.map((b) => b.label)).toEqual(["Conventions"]);
@@ -206,28 +206,6 @@ describe("project-scoped work", () => {
     expect(c.getTask(back.id).breadcrumbs.at(-1)?.label).toBe("Project Ops → Global");
   });
 
-  test("decisions filter by their project and by their task's project", () => {
-    const c = core();
-    const p = c.createProject({ name: "Core" });
-    const other = c.createProject({ name: "Support" });
-    const task = c.createTask({ title: "Merge PR", projectId: p.id });
-    const role = newId("agent");
-    const base = { roleId: role, summary: "Approve" };
-    const inherited = seedDecision(c, { ...base, actionTool: "github.merge_pr", taskId: task.id });
-    const explicit = seedDecision(c, { ...base, actionTool: "slack.post", projectId: other.id });
-    const global = seedDecision(c, { ...base, actionTool: "email.send" });
-    expect(c.listDecisions({ projectId: p.id }).items.map((d) => d.id)).toEqual([inherited.id]);
-    expect(c.listDecisions({ projectId: other.id }).items.map((d) => d.id)).toEqual([explicit.id]);
-    expect(c.listDecisions({ projectId: null }).items.map((d) => d.id)).toEqual([global.id]);
-    expect(c.listDecisions().items).toHaveLength(3);
-
-    // A Global decision on a task that later joins a project follows the task.
-    const later = c.createTask({ title: "Later" });
-    const linked = seedDecision(c, { ...base, actionTool: "github.deploy", taskId: later.id });
-    c.updateTask(later.id, { projectId: other.id });
-    expect(c.listDecisions({ projectId: other.id }).items.map((d) => d.id).sort()).toEqual([explicit.id, linked.id].sort());
-    expect(c.listDecisions({ projectId: null }).items.map((d) => d.id)).toEqual([global.id]);
-  });
 });
 
 describe("project-scoped memory", () => {

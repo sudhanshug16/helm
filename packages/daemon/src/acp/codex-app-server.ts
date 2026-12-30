@@ -568,7 +568,7 @@ export interface CodexInternalRequest extends InternalCompletionRequest {
 
 const HELM_TOOLS_NOTE = [
   "## Helm tools",
-  "Helm's tools (tasks, threads, agents, memory, decisions, browser pod, MCP servers, CLIs, Android) are available through the `helm` MCP server attached to this thread. Use them for anything that touches the owner's workspace.",
+  "Helm's tools (tasks, threads, agents, memory, browser pod, MCP servers, CLIs, Android) are available through the `helm` MCP server attached to this thread. Use them for anything that touches the owner's workspace.",
   "High-impact actions (external sends, force-pushes, deletes outside the workspace) need the owner's go-ahead in chat; a rejected action must not be retried or routed around until they say yes.",
 ].join("\n");
 
@@ -876,8 +876,7 @@ export class CodexAppServerRunner {
     const messageId = newId("message") as MessageId;
     const cancelled = (toolCalls: ToolCall[] = []): AcpTurnResult => ({ text: "", messageId, toolCalls, stopReason: "cancelled" });
     const current = core.runs.get(input.run.id);
-    if (!current || current.podId !== core.podId ||
-        (current.status !== "queued" && !(current.status === "waiting_decision" && input.note))) return cancelled();
+    if (!current || current.podId !== core.podId || current.status !== "queued") return cancelled();
     core.updateRunStatus(current.id, "running");
 
     const session = await this.ensureSession(input);

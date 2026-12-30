@@ -73,7 +73,6 @@ import {
   AgentId,
   BlockId,
   ConnectorId,
-  DecisionId,
   HubWebhookId,
   MatterEdgeId,
   MatterId,
@@ -120,8 +119,8 @@ import {
 import { Project, ProjectCreateInput, ProjectUpdateInput } from "./projects";
 import { Skill, SkillId, SkillSlug, SkillUpsertInput } from "./skills";
 import { BrowserCapability, BrowserTabInfo, PeerSyncProgress, PodNode, PodStatus } from "./mesh";
-import { Allowance, DecisionRequest, DecisionResolution, DecisionStatus, QuietTimeConfig } from "./policy";
-import { HabitId, HabitStance, HabitUpsertInput, UserHabit } from "./habits";
+import { QuietTimeConfig } from "./quiet-time";
+import { HabitId, HabitUpsertInput, UserHabit } from "./habits";
 import { InternalModelConfig, InternalModelConfigPatch, InternalModelMode } from "./internal-model";
 import { T3CodeConfig, T3CodeConfigPatch, T3CodeConnectInput, T3CodeStatus, T3CodeWatch } from "./t3-code";
 import {
@@ -1047,11 +1046,6 @@ export const RpcMethods = {
     "List the owner's habits: plain-English standing preferences added to every Helm agent's context.",
   ),
   "habits.upsert": method(HabitUpsertInput, z.object({ habit: UserHabit }), "Create a habit, or update one by id. `contextSummary` is the plain-English habit text."),
-  "habits.setStance": method(
-    z.object({ id: HabitId, stance: HabitStance }),
-    z.object({ habit: UserHabit }),
-    "Legacy: switch a structured habit's stance (allow / always ask). Kept for older clients.",
-  ),
   "habits.delete": method(z.object({ id: HabitId }), z.object({ ok: z.literal(true) }), "Delete a habit."),
 
   /* projects */
@@ -1248,29 +1242,15 @@ export const RpcMethods = {
     Page.extend({
       threadId: ThreadId.optional(),
       taskId: TaskId.optional(),
-      status: z.array(AgentRunStatus).optional(),
+      /** A status this version does not know matches no run: the apps of older releases still ask for "waiting_decision". */
+      status: z.array(AgentRunStatus.optional().catch(undefined)).transform((all) => all.filter((status) => status !== undefined)).optional(),
     }),
     pageOut(AgentRun),
     "List agent runs.",
   ),
   "runs.cancel": method(z.object({ runId: RunId }), z.object({ run: AgentRun }), "Cancel a run."),
 
-  /* decisions replicated from pods before v0.1.75 */
-  "decisions.list": method(
-    Page.extend({
-      status: z.array(DecisionStatus).optional(),
-      taskId: TaskId.optional(),
-      /** Decisions in this project (directly or via their task); `null` = only Global. Omit for all. */
-      projectId: ProjectId.nullable().optional(),
-    }),
-    pageOut(DecisionRequest),
-    "List decision requests (the approval inbox).",
-  ),
-  "decisions.resolve": method(
-    z.object({ id: DecisionId, resolution: DecisionResolution }),
-    z.object({ decision: DecisionRequest, allowance: Allowance.optional() }),
-    "Approve once, approve and grant a standing allowance, or deny.",
-  ),
+  /* quiet time */
   "quietTime.get": method(Empty, z.object({ config: QuietTimeConfig }), "Read quiet-time settings."),
   "quietTime.set": method(z.object({ config: QuietTimeConfig }), z.object({ config: QuietTimeConfig }), "Update."),
 
@@ -1456,7 +1436,6 @@ export const RpcErrorCode = z.enum([
   "not_found",
   "conflict",
   "precondition_failed",
-  "needs_approval",
   "rate_limited",
   "internal",
   "unavailable",
@@ -1516,7 +1495,7 @@ export const HelmStreamEvent = z.discriminatedUnion("type", [
     delta: z.string(),
   }),
   /**
-   * Live tool call state while a run streams (created, input updated, blocked on a decision,
+   * Live tool call state while a run streams (created, input updated,
    * finished). Upserted by `toolCall.id` under the same `messageId` as `message.delta`;
    * finalized by `message.created` (or the run reaching a terminal status).
    */
@@ -1544,9 +1523,6 @@ export const HelmStreamEvent = z.discriminatedUnion("type", [
   z.object({ type: z.literal("run.started"), run: AgentRun }),
   z.object({ type: z.literal("run.updated"), run: AgentRun }),
   z.object({ type: z.literal("run.finished"), run: AgentRun }),
-  z.object({ type: z.literal("decision.requested"), decision: DecisionRequest }),
-  z.object({ type: z.literal("decision.resolved"), decision: DecisionRequest }),
-  z.object({ type: z.literal("allowance.changed"), allowance: Allowance }),
   z.object({ type: z.literal("memory.fact.added"), fact: MemoryFact }),
   z.object({ type: z.literal("memory.block.updated"), block: WorkingMemoryBlock }),
   z.object({ type: z.literal("memory.matter.updated"), matter: Matter }),
@@ -1570,7 +1546,7 @@ export const HelmStreamEvent = z.discriminatedUnion("type", [
 ]);
 export type HelmStreamEvent = z.infer<typeof HelmStreamEvent>;
 
-/** Topic = prefix before the first dot (`task`, `run`, `decision`, ...). */
+/** Topic = prefix before the first dot (`task`, `run`, `message`, ...). */
 export const streamTopicOf = (e: Pick<HelmStreamEvent, "type">): string => e.type.split(".")[0] ?? e.type;
 
 export const HelmClientFrame = z.discriminatedUnion("kind", [

@@ -1,9 +1,8 @@
 import { z } from "zod";
 import { SkillEffort, SkillSlug } from "./skills";
-import { Attachment, AuthorType, Timestamp, ToolCall } from "./common";
+import { Attachment, AuthorType, JsonObject, Timestamp, ToolCall } from "./common";
 import { AcpPreset } from "./acp";
 import { AgentId, EventId, ProjectId, MessageId, PodId, RunId, TaskId, ThreadId } from "./ids";
-import { PolicyProfile } from "./policy";
 import { TaskDomain } from "./work-graph";
 
 /** Direct API providers plus `acp`: a local ACP agent harness (no API key; it brings its own login). */
@@ -78,7 +77,8 @@ export const AgentRole = z.object({
   /** Glob patterns over tool names. Empty = no tools. */
   allowedTools: z.array(z.string()).default([]),
   allowedMcpServers: z.array(z.string()).default([]),
-  policyProfile: PolicyProfile,
+  /** What the role row stores for older Helm versions. Phones up to v0.2.6 reject a role without it; nothing evaluates it. */
+  policyProfile: JsonObject.optional(),
   /** Archive side chats spawned by this role once their task lands. */
   autoArchiveSideChats: z.boolean().default(true),
   isDefaultPack: z.boolean().default(false),
@@ -170,7 +170,6 @@ export type ThreadMessage = z.infer<typeof ThreadMessage>;
 export const AgentRunStatus = z.enum([
   "queued",
   "running",
-  "waiting_decision",
   "waiting_input",
   "completed",
   "failed",

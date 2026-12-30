@@ -135,7 +135,7 @@ export function targetFromOsHit(hit: ScreenPointElementHit): PointTarget | undef
 export function sanitizeChatSnapshot(raw: unknown, sessionId: string): PointChatSnapshot | undefined {
   if (!raw || typeof raw !== "object") return undefined;
   const value = raw as Record<string, unknown>;
-  const phases = ["sending", "working", "waiting", "done", "error"] as const;
+  const phases = ["sending", "working", "done", "error"] as const;
   const phase = phases.find((item) => item === value.phase) ?? "working";
   const messages = Array.isArray(value.messages) ? value.messages.slice(-40).flatMap((item): PointChatMessage[] => {
     if (!item || typeof item !== "object") return [];

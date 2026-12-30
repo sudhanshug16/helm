@@ -4,7 +4,7 @@ import { newId, parseRpcParams, previewToolCall, ToolCall, toolInputLine, toolRo
 const call = (patch: Partial<ToolCall>): ToolCall => ({ id: "c1", tool: "bash", input: {}, status: "succeeded", ...patch });
 
 test("previewToolCall leaves short values and every other field alone", () => {
-  const short = call({ input: { a: [1, null] }, output: "x".repeat(20), decisionId: "d1", startedAt: "2026-01-01T00:00:00.000Z" });
+  const short = call({ input: { a: [1, null] }, output: "x".repeat(20), startedAt: "2026-01-01T00:00:00.000Z" });
   expect(previewToolCall(short, 40)).toEqual(short);
   for (const output of [null, 0, false, ""]) expect(previewToolCall(call({ output }), 20).output).toBe(output);
   expect(Object.keys(previewToolCall(call({}), 5))).toEqual(Object.keys(call({})));
@@ -25,8 +25,8 @@ test("toolValueBudget passes values until they no longer fit and names the ones 
   const fit = toolValueBudget(100);
   const first = call({ input: "i".repeat(40), output: "o".repeat(40) });
   expect(fit(first)).toBe(first);
-  const second = fit(call({ input: "i".repeat(15), output: "o".repeat(30), error: "e".repeat(5), status: "failed", decisionId: "d", startedAt: "2026-12-25T06:00:00.000Z" }));
-  const { output: _, ...rest } = call({ input: "i".repeat(15), error: "e".repeat(5), status: "failed", decisionId: "d", startedAt: "2026-12-25T06:00:00.000Z" });
+  const second = fit(call({ input: "i".repeat(15), output: "o".repeat(30), error: "e".repeat(5), status: "failed", startedAt: "2026-12-25T06:00:00.000Z" }));
+  const { output: _, ...rest } = call({ input: "i".repeat(15), error: "e".repeat(5), status: "failed", startedAt: "2026-12-25T06:00:00.000Z" });
   expect(second).toEqual({ ...rest, omitted: ["output"] });
   // Spent: everything with text goes, and what has none is not called missing.
   const none = fit(call({ input: { command: "ls" }, output: "" }));

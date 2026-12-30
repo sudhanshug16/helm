@@ -370,7 +370,7 @@ function RunsOverview() {
                 {task && <span className="shrink-0 font-mono text-2xs text-fg-3">{task.key}</span>}
                 <span className="truncate text-fg-2">{task?.title ?? run.summary ?? "Thread run"}</span><ArrowUpRight size={11} className="shrink-0 text-fg-3" /></button></td>
               <td className="px-4 py-2.5 text-fg-2">{pods.find((pod) => pod.id === run.podId)?.name ?? "—"}</td>
-              <td className="px-4 py-2.5"><Pill tone={run.status === "running" ? "info" : run.status === "waiting_decision" ? "warn" : "quiet"}>{textLabel(run.status)}</Pill>
+              <td className="px-4 py-2.5"><Pill tone={run.status === "running" ? "info" : "quiet"}>{textLabel(run.status)}</Pill>
                 {run.startedAt && <span className="ml-2 text-2xs text-fg-3 tnum">{age(run.startedAt)}</span>}</td>
               <td className="px-4 py-2.5 text-right text-fg-2 tnum">{compact.format(run.inputTokens + run.outputTokens)}</td>
               <td className="px-4 py-2.5 text-right"><button className="btn btn-danger h-6 px-2 text-xs opacity-60 group-hover:opacity-100 focus-visible:opacity-100" disabled={action.busy} onClick={() => void action.run(async () => {

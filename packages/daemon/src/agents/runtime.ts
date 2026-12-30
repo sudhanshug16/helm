@@ -23,7 +23,6 @@ import {
   type LiveMessage,
   type MessageId,
   type PodId,
-  type RequesterType,
   type RunId,
   type Thread,
   type ThreadId,
@@ -31,7 +30,6 @@ import {
   type ToolCall,
   type Skill,
   type UserHabit,
-  habitDisplayText,
   BROWSER_SKILL_PATTERN,
   BUILTIN_SKILLS,
   skillToolMatch,
@@ -58,7 +56,7 @@ import { postAgentMessage } from "./messages";
 import { finalizeCancelledToolCalls, publishToolCall } from "./tool-call-stream";
 import { appsAndAutomationsPromptSection } from "./automation-tools";
 import type { McpServerAccessInfo } from "./mcp-access";
-import { toolJsonSchema, workerToolScope, type ToolContext, type ToolInvocation, type ToolRegistry } from "./tool-registry";
+import { toolJsonSchema, workerToolScope, type Requester, type ToolContext, type ToolInvocation, type ToolRegistry } from "./tool-registry";
 
 type ToolUse = Extract<LlmBlock, { type: "tool_use" }>;
 type ToolResult = Extract<LlmBlock, { type: "tool_result" }>;
@@ -203,7 +201,7 @@ export function recentMemoriesSection(matters: readonly Pick<Matter, "id" | "tit
 export function habitsPromptSection(habits: readonly UserHabit[]): string | undefined {
   const lines = habits
     .filter((h) => !h.archivedAt)
-    .map((h) => habitDisplayText(h).replace(/\s+/g, " ").trim())
+    .map((h) => h.contextSummary.replace(/\s+/g, " ").trim())
     .filter(Boolean);
   if (!lines.length) return undefined;
   return [
@@ -272,7 +270,7 @@ export interface LiveRunSnapshot {
   session?: { sessionId: string; pid: number };
   /** Streamed text of the current turn so far (tail-bounded). */
   text: string;
-  /** Tool calls streamed during this run, oldest first; the in-flight one has status `running` / `pending` / `blocked`. */
+  /** Tool calls streamed during this run, oldest first; the in-flight one has status `running` / `pending`. */
   toolCalls: ToolCall[];
   /** The run's live summary (`⚙ Bash: git status`). */
   summary?: string;
@@ -344,14 +342,12 @@ export class AgentRuntime {
     this.unsubscribeLive = this.deps.hub.subscribe((frame) => this.onLiveEvent(frame.event));
     core.setSteerHandler(({ thread, message, activeRuns }) => this.steer(thread.id, message, activeRuns));
     this.acp?.start();
-    // Restore local work from the persisted run and decision state.
+    // Restore local work from the persisted runs.
     for (const run of core.listActiveRuns()) {
       if (run.podId !== core.podId) continue;
       if (run.status === "waiting_input") core.updateRunStatus(run.id, "failed", { error: "daemon restarted while waiting for secret input" });
       else if (run.status === "running") core.updateRunStatus(run.id, "failed", { error: "daemon restarted during the run" });
       else if (run.status === "queued") this.defer(() => this.execute(run.id));
-      // Click-to-approve decisions are retired: a run parked on one before the upgrade cannot resume.
-      else if (run.status === "waiting_decision") core.updateRunStatus(run.id, "failed", { error: "approval cards were retired; ask again in chat" });
     }
   }
 
@@ -1106,7 +1102,7 @@ export class AgentRuntime {
       [
         "## Helm runtime",
         `You are Helm, running on pod ${core.podId}.`,
-        "UI = Agent: your tools are the same surface the owner's apps use (tasks, threads, memory, skills, decisions, browser, MCP servers, CLIs).",
+        "UI = Agent: your tools are the same surface the owner's apps use (tasks, threads, memory, skills, browser, MCP servers, CLIs).",
         "Follow the owner's Habits & Preferences (listed in your context) contextually. Before irreversible or high-stakes external actions (force-pushes, deletes, merges, payments, sending messages or email on the owner's behalf), check in with the owner in plain chat first when a habit or the context warrants it. Tool calls are not paused for approval, so this judgement is yours; never try to route around an explicit refusal. When the owner states a standing preference (\"always…\", \"never…\", \"check with me before…\") or asks you to remember how they like things done, save it with helm_habit_save.",
         "Messages in history are prefixed with [message id] author (type).",
         `Slack and GitHub activity reaches you as messages like "[slack C…] …", most of it people talking to each other. When such a message is not addressed to you, and nothing in it needs you or the owner to act, reply with exactly ${NO_REPLY} and nothing else: no lookups, no task, no note that you ignored it. Never use it for a message the owner typed to you in Helm.`,
@@ -1460,10 +1456,10 @@ export class AgentRuntime {
 
 /* -------------------------------------------------------------------------- */
 
-function requesterOf(history: PromptMessage[]): { type: RequesterType; id: string; name: string } {
+function requesterOf(history: PromptMessage[]): Requester {
   const last = [...history].reverse().find((m) => m.authorType === "owner" || m.authorType === "team_member");
   if (!last) return { type: "owner", id: "owner", name: "Owner" };
-  return { type: last.authorType as RequesterType, id: last.authorId, name: last.authorName || last.authorId };
+  return { type: last.authorType as Requester["type"], id: last.authorId, name: last.authorName || last.authorId };
 }
 
 /** The message's attachments that go to a direct-API model inline. */

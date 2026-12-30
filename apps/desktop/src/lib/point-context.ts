@@ -358,8 +358,8 @@ export interface PointChatSnapshot {
   sessionId: string;
   threadId?: string;
   agentName?: string;
-  phase: "sending" | "working" | "waiting" | "done" | "error";
-  /** `Running browser_click…`, `Thinking…`, `Needs your decision in Helm`. */
+  phase: "sending" | "working" | "done" | "error";
+  /** `Running browser_click…`, `Thinking…`. */
   status?: string;
   messages: PointChatMessage[];
   error?: string;

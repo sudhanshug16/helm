@@ -1,4 +1,4 @@
-import { newId, type DecisionRequest } from "@helm/protocol";
+import { ulid } from "@helm/protocol";
 import type { HelmCore } from "../core";
 import { SYNCED_TABLES } from "../oplog/sync";
 
@@ -40,16 +40,26 @@ export function syncPair(a: HelmCore, b: HelmCore): void {
   }
 }
 
-/** Store a pending decision the way a pod before v0.1.75 did, including its effect on the linked task. */
-export function seedDecision(core: HelmCore, input: { roleId: string; summary: string; actionTool?: string; taskId?: string; projectId?: string; runId?: string; urgent?: boolean; expiresAt?: string }): DecisionRequest {
-  const id = newId("decision");
+/** An op for an approval, as Helm before v0.1.75 wrote it. */
+export function commitApproval(core: HelmCore, input: { roleId: string; summary: string; taskId?: string; runId?: string }): string {
+  const id = `dec_${ulid()}`;
   core.oplog.commit("decisions", id, "upsert", {
-    id, task_id: input.taskId ?? null, project_id: input.projectId ?? null, thread_id: null, run_id: input.runId ?? null,
-    role_id: input.roleId, requester_type: "owner", requester_name: "Owner", action_tool: input.actionTool ?? "test", action_target: "",
+    id, task_id: input.taskId ?? null, project_id: null, thread_id: null, run_id: input.runId ?? null,
+    role_id: input.roleId, requester_type: "owner", requester_name: "Owner", action_tool: "review", action_target: "",
     action_digest: `digest-${id}`, risk_class: "low_write", summary: input.summary, preview_payload_json: "{}",
-    urgent_bypass: input.urgent ? 1 : 0, status: "pending", created_at: core.clock().toISOString(), expires_at: input.expiresAt ?? null,
+    urgent_bypass: 0, status: "pending", created_at: core.clock().toISOString(), expires_at: null,
     resolved_at: null, resolved_by: null, resolution_note: null, allowance_id: null, consumed_at: null,
   });
-  if (input.taskId && core.tasks.get(input.taskId)?.status === "working") core.moveTaskStatus(input.taskId, "needs_decision", input.roleId);
-  return core.decisions.getDecision(id) as DecisionRequest;
+  return id;
+}
+
+/** An op for a standing permission, as Helm before v0.1.75 wrote it. */
+export function commitAllowance(core: HelmCore, toolPattern: string): string {
+  const id = `alw_${ulid()}`;
+  core.oplog.commit("allowances", id, "upsert", {
+    id, granted_by: "owner", requester_match_json: "{}", role_id: null, tool_pattern: toolPattern, target_pattern: "**", arg_constraints_json: null,
+    max_uses_per_day: null, uses_today: 0, uses_day: null, expires_at: null, revoked_at: null, source_decision_id: null,
+    created_at: core.clock().toISOString(), note: "",
+  });
+  return id;
 }

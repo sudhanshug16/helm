@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { ACP_DEFAULT_ALLOWED_TOOLS, DEFAULT_RISK_VERDICTS, type AgentRole, type AgentRoleTemplate, type HelmStreamEvent, type ModelConfig, helmAgentTemplate } from "@helm/protocol";
+import { ACP_DEFAULT_ALLOWED_TOOLS, type AgentRole, type AgentRoleTemplate, type HelmStreamEvent, type ModelConfig, helmAgentTemplate } from "@helm/protocol";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -72,7 +72,6 @@ const template = (modelConfig: Partial<ModelConfig>): AgentRoleTemplate => ({
   modelConfig: { provider: "acp", model: "default", acpCwd: work, ...modelConfig } as ModelConfig,
   allowedTools: [...ACP_DEFAULT_ALLOWED_TOOLS],
   allowedMcpServers: [],
-  policyProfile: { name: "steer", defaults: { ...DEFAULT_RISK_VERDICTS }, rules: [] },
   autoArchiveSideChats: true,
   isDefaultPack: false,
 });

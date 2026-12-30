@@ -1,6 +1,5 @@
 import { describe, expect, test } from "bun:test";
 import {
-  DecisionRequest,
   defaultProjectColor,
   HelmStreamEvent,
   isCanonicalProjectThread,
@@ -77,14 +76,8 @@ describe("project-scoped entities", () => {
     expect(task.projectId).toBeUndefined();
   });
 
-  test("decisions, facts, episodes and blocks accept a project", () => {
+  test("facts, episodes and blocks accept a project", () => {
     const projectId = newId("project");
-    const decision = DecisionRequest.parse({
-      id: newId("decision"), projectId, roleId: newId("agent"), requesterType: "agent", requesterName: "b", actionTool: "github.merge_pr",
-      actionTarget: "acme/api#1", actionDigest: "abcdef0123", riskClass: "code_merge", summary: "Merge", createdAt: now,
-    });
-    expect(decision.projectId).toBe(projectId);
-
     const fact = MemoryFact.parse({
       id: newId("memory"), entity: "acme", predicate: "tier", object: "gold", factType: "entity", confidence: 1, validFrom: now, ingestedAt: now,
       scopeProjectId: projectId,
@@ -113,7 +106,6 @@ describe("projects rpc & stream", () => {
     const projectId = newId("project");
     expect(parseRpcParams("tasks.list", { projectId }).projectId).toBe(projectId);
     expect(parseRpcParams("tasks.list", { projectId: null }).projectId).toBeNull();
-    expect(parseRpcParams("decisions.list", { projectId }).projectId).toBe(projectId);
     expect(parseRpcParams("memory.search", { query: "q", projectId, includeAllProjects: true })).toMatchObject({ projectId, includeAllProjects: true });
     expect(parseRpcParams("memory.blocks.list", { projectId, includeGlobal: false })).toMatchObject({ projectId, includeGlobal: false });
     expect(parseRpcParams("memory.blocks.create", { label: "Brief" })).toEqual({ label: "Brief", content: "" });

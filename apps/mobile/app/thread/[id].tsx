@@ -71,7 +71,7 @@ export default function ThreadScreen() {
         subtitle={subtitle || undefined}
         right={
           <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
-            {run ? <StatusDot tone={run.status === "waiting_decision" || run.status === "waiting_input" ? "gold" : "green"} pulse /> : null}
+            {run ? <StatusDot tone={run.status === "waiting_input" ? "gold" : "green"} pulse /> : null}
             <Pressable
               accessibilityRole="button" accessibilityLabel="Thread actions" hitSlop={8} onPress={() => setMenu(true)}
               style={({ pressed }) => ({ minWidth: 40, minHeight: 40, alignItems: "center", justifyContent: "center", opacity: pressed ? 0.6 : 1 })}

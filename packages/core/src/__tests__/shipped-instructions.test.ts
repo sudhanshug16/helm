@@ -41,6 +41,15 @@ test("a pod still on a retired shipped text gets the current one, once, and keep
   core.close();
 });
 
+test("a pod on the text of v0.2.6, which named policies and allowances, gets the current one", () => {
+  const rule = "the owner's habits and what the owner says in chat decide what you may do on the owner's behalf";
+  expect(CURRENT).toContain(rule);
+  const core = podWith(CURRENT.replace(rule, "the owner's policies and allowances decide what you may do on their behalf"));
+  expect(core.refreshShippedInstructions()).toBe(true);
+  expect(core.getRole(DEFAULT_MAIN_AGENT_ID)!.systemInstructions).toBe(CURRENT);
+  core.close();
+});
+
 test("instructions the owner edited are never replaced", () => {
   const edited = `${ORCHESTRATOR}\n- Always answer in Hinglish.`;
   const core = podWith(edited);

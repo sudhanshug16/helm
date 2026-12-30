@@ -5,7 +5,7 @@ import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MESH_TOKEN_HEADER, SIGNATURE_HEADER, signBody } from "../mesh/sync-manager";
-import { cleanupDirs, MESH_TOKEN, openStream, seedDecision, startDaemon, until, type TestDaemon } from "./helpers";
+import { cleanupDirs, MESH_TOKEN, openStream, startDaemon, until, type TestDaemon } from "./helpers";
 
 const HELM_ROLE = helmAgentTemplate();
 
@@ -92,16 +92,18 @@ test("replicated cancellation aborts an in-flight model even when its running up
   expect(owner.llm.callCount).toBe(0);
 });
 
-test("runtime startup fails a run left parked on a retired approval card (asks again in chat)", async () => {
+test("startup fails a run left parked on a retired approval card (asks again in chat)", async () => {
   const dir = mkdtempSync(join(tmpdir(), "helm-offline-run-"));
   const path = join(dir, "helm.db");
-  const local = HelmCore.open(path);
+  let local = HelmCore.open(path);
   try {
     const { role } = local.upsertRole({ role: HELM_ROLE });
     const thread = local.ensureRoleMainThread(role.id);
     const run = local.startRun({ agentId: role.id, threadId: thread.id });
-    seedDecision(local, { roleId: role.id, threadId: thread.id, runId: run.id, summary: "Review changes" });
-    local.updateRunStatus(run.id, "waiting_decision");
+    local.oplog.commit("agent_runs", run.id, "patch", { status: "waiting_decision", started_at: run.startedAt ?? new Date().toISOString() });
+    local.db.run("UPDATE agent_runs SET status = 'waiting_decision', error = NULL, finished_at = NULL"); // the row as an older version stored it
+    local.close();
+    local = HelmCore.open(path);
     const daemon = await startDaemon({ core: local, script: [{ text: "Recovered" }] });
     try {
       const after = await daemon.daemon.runtime.waitForRun(run.id);

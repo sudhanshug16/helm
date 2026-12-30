@@ -66,7 +66,7 @@ export function toolCallsSummary(calls: readonly ToolCall[]): string {
   const failed = calls.filter((call) => call.status === "failed").length;
   const notes: string[] = [];
   if (running) notes.push(count === 1 ? "running" : `${running} running`);
-  if (blocked) notes.push(count === 1 ? "needs decision" : `${blocked} needs decision`);
+  if (blocked) notes.push(count === 1 ? "not allowed" : `${blocked} not allowed`);
   if (failed) notes.push(count === 1 ? "failed" : `${failed} failed`);
   return notes.length ? `${base} · ${notes.join(" · ")}` : base;
 }
@@ -79,7 +79,7 @@ const toolDotClass: Record<ToolCall["status"], string> = {
   failed: "bg-bad",
 };
 const toolStatusTone: Record<ToolCall["status"], Tone> = { pending: "quiet", running: "info", succeeded: "quiet", blocked: "warn", failed: "bad" };
-const toolStatusLabel: Record<ToolCall["status"], string> = { pending: "pending", running: "running", succeeded: "done", blocked: "needs decision", failed: "failed" };
+const toolStatusLabel: Record<ToolCall["status"], string> = { pending: "pending", running: "running", succeeded: "done", blocked: "not allowed", failed: "failed" };
 
 function ToolStatusMark({ status }: { status: ToolCall["status"] }) {
   // Fixed-size slot so a spinner swapping to a dot never shifts the tool name.
@@ -838,9 +838,9 @@ export type StreamBlock =
   | { kind: "text"; key: string; text: string }
   | { kind: "tools"; key: string; calls: ToolCall[] };
 
-/** A tool call the run is still working on (or parked on an open decision), as opposed to a settled one. */
+/** A tool call the run is still working on as opposed to a settled one. */
 export function toolCallUnsettled(call: ToolCall): boolean {
-  return call.status === "running" || call.status === "pending" || (call.status === "blocked" && !call.error && !call.finishedAt);
+  return call.status === "running" || call.status === "pending";
 }
 
 /** Streaming segments → render blocks: text runs, and consecutive tool calls merged into one live feed. */

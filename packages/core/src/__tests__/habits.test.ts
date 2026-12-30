@@ -10,7 +10,8 @@ describe("contextual habits", () => {
     const a = core.habits.upsert({ contextSummary: "Always open PRs without merging and include test output" });
     const b = core.habits.upsert({ contextSummary: "Ask me in chat before posting to #general on Slack" });
     expect(a.id).not.toBe(b.id);
-    expect(a).toMatchObject({ actionKey: "context", targetPattern: "*", stance: "allow" });
+    // Older versions read a habit with these values as plain text.
+    expect(core.db.all("SELECT DISTINCT action_key, target_pattern, stance FROM user_habits")).toEqual([{ action_key: "context", target_pattern: "*", stance: "allow" }]);
     expect(core.habits.list().map((h) => h.contextSummary)).toEqual([
       "Always open PRs without merging and include test output",
       "Ask me in chat before posting to #general on Slack",
@@ -31,14 +32,6 @@ describe("contextual habits", () => {
     expect(() => core.habits.upsert({ id: h.id, contextSummary: "gone" })).toThrow();
   });
 
-  test("legacy dotted keys still upsert by (actionKey, targetPattern)", () => {
-    const core = new HelmCore();
-    const a = core.habits.upsert({ actionKey: "git.force_push", targetPattern: "feat/*", contextSummary: "Force-push feature branches" });
-    const b = core.habits.upsert({ actionKey: "git.force_push", targetPattern: "feat/*", contextSummary: "Force-push feature branches freely" });
-    expect(b.id).toBe(a.id);
-    expect(core.habits.list()).toHaveLength(1);
-  });
-
   test("habit changes bump memoryRev so harness sessions re-send the volatile prompt", () => {
     const core = new HelmCore();
     const rev = core.memory.memoryRev;
@@ -51,7 +44,7 @@ describe("contextual habits", () => {
 });
 
 describe("habit store events, replication and RPC", () => {
-  test("upsert / setStance / delete emit events and replicate across pods (bumping the remote memoryRev)", () => {
+  test("upsert / delete emit events and replicate across pods (bumping the remote memoryRev)", () => {
     const a = new HelmCore();
     const b = new HelmCore();
     const events: HelmStreamEvent[] = [];
@@ -63,9 +56,8 @@ describe("habit store events, replication and RPC", () => {
     expect(b.memory.memoryRev).toBeGreaterThan(rev);
     expect(events.some((e) => e.type === "habit.updated" && e.habit.id === h.id)).toBe(true);
     a.habits.upsert({ id: h.id, contextSummary: "Email Acme from my personal account" });
-    a.habits.setStance(h.id, "always_ask");
     syncPair(a, b);
-    expect(b.habits.get(h.id)).toMatchObject({ contextSummary: "Email Acme from my personal account", stance: "always_ask" });
+    expect(b.habits.get(h.id)).toMatchObject({ contextSummary: "Email Acme from my personal account" });
     a.habits.delete(h.id);
     syncPair(a, b);
     expect(b.habits.get(h.id)).toBeUndefined();
@@ -77,14 +69,12 @@ describe("habit store events, replication and RPC", () => {
     const core = new HelmCore();
     const handlers = createRpcHandlers(core);
     const call = (method: string, params: unknown) => dispatchRpc(handlers, { id: 1, method, params } as never, {});
-    const up = (await call("habits.upsert", { contextSummary: "Always include test output in PRs" })) as { result: { habit: { id: string; actionKey: string } } };
-    expect(up.result.habit.actionKey).toBe("context");
+    const up = (await call("habits.upsert", { contextSummary: "Always include test output in PRs" })) as { result: { habit: { id: string } } };
     const id = up.result.habit.id;
     await call("habits.upsert", { contextSummary: "Check with me before merging" });
     expect(((await call("habits.list", {})) as { result: { habits: unknown[] } }).result.habits).toHaveLength(2);
     const edited = (await call("habits.upsert", { id, contextSummary: "Always include test output and screenshots in PRs" })) as { result: { habit: { id: string; contextSummary: string } } };
     expect(edited.result.habit).toMatchObject({ id, contextSummary: "Always include test output and screenshots in PRs" });
-    expect(((await call("habits.setStance", { id, stance: "always_ask" })) as { result: { habit: { stance: string } } }).result.habit.stance).toBe("always_ask");
     expect(((await call("habits.delete", { id })) as { result: { ok: boolean } }).result.ok).toBe(true);
     expect(core.habits.list()).toHaveLength(1);
     const bad = (await call("habits.upsert", { contextSummary: "   " })) as { error?: unknown };

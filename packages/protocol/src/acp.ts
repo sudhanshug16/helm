@@ -1,5 +1,4 @@
 import { z } from "zod";
-import type { PolicyRule } from "./policy";
 
 /**
  * ACP (Agent Client Protocol) harnesses: local coding agents (OpenCode,
@@ -60,14 +59,6 @@ export const ACP_DEFAULT_MODEL = "default";
 
 /** Tool globs a new ACP role starts with: Helm's tools (via `/mcp`) plus the agent's own tool kinds. */
 export const ACP_DEFAULT_ALLOWED_TOOLS: readonly string[] = ["helm.*", "memory.*", "acp.*"];
-
-/**
- * Starter rules for ACP roles. Permission requests from the harness are
- * evaluated as `acp.<kind>` (`acp.read`, `acp.edit`, `acp.execute`, `acp.fetch`, …).
- * Empty by default (legacy role config; agents follow the owner's Habits & Preferences
- * from their prompt and check in via chat, not these rules).
- */
-export const ACP_DEFAULT_POLICY_RULES: readonly PolicyRule[] = [];
 
 export const AcpAgentSource = z.enum(["path", "known_location", "npx", "custom"]);
 export type AcpAgentSource = z.infer<typeof AcpAgentSource>;

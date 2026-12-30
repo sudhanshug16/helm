@@ -384,7 +384,6 @@ describe("Point targets + mini-chat state", () => {
     expect(streaming.messages.at(-1)).toEqual({ id: "m3", role: "agent", text: "The refund", streaming: true });
     expect(streaming.status).toBeUndefined();
 
-    expect(buildPointChatSnapshot({ state: { ...base, runs: [run("waiting_decision")] }, sessionId: "pt_1", threadId: "thr_1" }).phase).toBe("waiting");
     expect(buildPointChatSnapshot({ state: { ...base, runs: [run("failed", "boom")] }, sessionId: "pt_1", threadId: "thr_1" })).toMatchObject({ phase: "error", error: "boom" });
     expect(buildPointChatSnapshot({ state: { ...base, runs: [run("completed")] }, sessionId: "pt_1", threadId: "thr_1" }).phase).toBe("done");
     const sending = buildPointChatSnapshot({ state: { messages: {}, streaming: {}, runs: [] }, sessionId: "pt_1", sending: true, optimistic: ["Hi"] });

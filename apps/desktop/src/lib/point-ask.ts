@@ -111,11 +111,7 @@ export function buildPointChatSnapshot(input: {
   const liveTools = streams.flatMap(([, item]) => Object.values(item.toolCalls ?? {}));
   const runningTool = [...liveTools].reverse().find((call) => call.status === "running")
     ?? [...thread].reverse().flatMap((message) => message.toolCalls).find((call) => call.status === "running");
-  const blockedTool = [...thread].reverse().flatMap((message) => message.toolCalls).find((call) => call.status === "blocked");
   const lastIsOwner = messages.at(-1)?.role === "owner";
-  if (latest?.status === "waiting_decision" || (blockedTool && latest && !ACTIVE_RUN.has(latest.status) && latest.status !== "completed")) {
-    return { ...base, phase: "waiting", status: "Needs your decision in Helm", messages };
-  }
   if (latest?.status === "failed") return { ...base, phase: "error", error: latest.error ?? "The agent run failed.", messages };
   if (latest && ACTIVE_RUN.has(latest.status)) {
     const status = runningTool ? pointToolStatus(runningTool.tool) : streams.some(([, item]) => item.text.trim()) ? undefined : "Thinking…";

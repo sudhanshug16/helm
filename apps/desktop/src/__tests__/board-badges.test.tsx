@@ -48,7 +48,7 @@ function random(seed: number) {
 }
 type Random = ReturnType<typeof random>;
 
-const runStatuses: AgentRun["status"][] = ["queued", "running", "waiting_decision", "waiting_input", "completed", "failed", "cancelled"];
+const runStatuses: AgentRun["status"][] = ["queued", "running", "waiting_input", "completed", "failed", "cancelled"];
 const watchStates = [["watching", "running"], ["watching", "waiting_for_children"], ["completed", "waiting_for_input"], ["completed", "completed"],
   ["failed", "failed"], ["cancelled", "stopped"], ["timed_out", undefined]] as const;
 

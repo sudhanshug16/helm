@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { ACP_DEFAULT_ALLOWED_TOOLS, ACP_DEFAULT_MODEL, ACP_DEFAULT_POLICY_RULES, newId, nowIso, type AgentId, type AgentRole, type ModelConfig, helmAgentTemplate } from "@helm/protocol";
+import { ACP_DEFAULT_ALLOWED_TOOLS, ACP_DEFAULT_MODEL, newId, nowIso, type AgentId, type AgentRole, type ModelConfig, helmAgentTemplate } from "@helm/protocol";
 import { primeAcpModels } from "../components/ModelPicker";
 import { buildSwitchedRoleTemplate, ModelSwitcher, modelTriggerLabel } from "../components/ModelSwitcher";
 import { storeHarness } from "./helpers/store";
@@ -49,14 +49,13 @@ describe("buildSwitchedRoleTemplate", () => {
     expect(switchedHarness.podOverrides).toEqual({ pod_a: { acpCwd: "/srv/pod-a" } });
   });
 
-  test("adds ACP default tools and policy rules when moving an API agent onto an ACP harness", () => {
+  test("adds ACP default tools when moving an API agent onto an ACP harness", () => {
     const apiRole = makeRole(
       { provider: "anthropic", model: "claude-sonnet-4-6" },
-      { allowedTools: ["helm.*", "memory.*"], policyProfile: { name: "custom", defaults: HELM_ROLE.policyProfile.defaults, rules: [] } },
+      { allowedTools: ["helm.*", "memory.*"] },
     );
     const next = buildSwitchedRoleTemplate(apiRole, { provider: "acp", model: "sonnet", acpPreset: "claude-acp" });
     for (const tool of ACP_DEFAULT_ALLOWED_TOOLS) expect(next.allowedTools).toContain(tool);
-    for (const rule of ACP_DEFAULT_POLICY_RULES) expect(next.policyProfile.rules.some((r) => r.id === rule.id)).toBe(true);
     expect(next.modelConfig).toEqual({ provider: "acp", model: "sonnet", acpPreset: "claude-acp" });
   });
 

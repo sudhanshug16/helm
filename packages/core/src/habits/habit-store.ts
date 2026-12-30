@@ -1,111 +1,32 @@
-import {
-  AuthzVerdictRecord,
-  CONTEXT_HABIT_ACTION_KEY,
-  HabitUpsertInput,
-  newId,
-  type HabitId,
-  type HabitStance,
-  type UserHabit,
-} from "@helm/protocol";
+import { HabitUpsertInput, newId, type HabitId, type UserHabit } from "@helm/protocol";
 import type { CoreContext } from "../repositories/context";
 import { nowOf } from "../repositories/context";
 import { notFound } from "../util/errors";
-import { compact, opt, parseJson } from "../util/rows";
+import { compact, opt } from "../util/rows";
 
 interface HabitRow {
   id: string;
-  action_key: string;
-  target_pattern: string;
   context_summary: string;
-  stance: string;
-  evidence_count: number;
-  evidence_refs_json: string;
-  last_confirmed_at: string | null;
   archived_at: string | null;
   created_at: string;
   updated_at: string;
 }
 
-interface VerdictRow {
-  id: string;
-  run_id: string | null;
-  thread_id: string | null;
-  tool_name: string;
-  action_key: string;
-  target: string;
-  impact_tier: string;
-  verdict: string;
-  source: string;
-  reason: string;
-  habit_id: string | null;
-  created_at: string;
-}
-
-const MAX_REFS = 50;
-
-export const habitFromRow = (r: HabitRow): UserHabit =>
+const habitFromRow = (r: HabitRow): UserHabit =>
   compact({
     id: r.id as HabitId,
-    actionKey: r.action_key,
-    targetPattern: r.target_pattern,
     contextSummary: r.context_summary,
-    stance: r.stance as HabitStance,
-    evidenceCount: r.evidence_count,
-    evidenceRefs: parseJson<string[]>(r.evidence_refs_json, []),
-    lastConfirmedAt: opt(r.last_confirmed_at),
     archivedAt: opt(r.archived_at),
     createdAt: r.created_at,
     updatedAt: r.updated_at,
   });
 
-const verdictFromRow = (r: VerdictRow): AuthzVerdictRecord =>
-  AuthzVerdictRecord.parse(
-    compact({
-      id: r.id,
-      runId: opt(r.run_id),
-      threadId: opt(r.thread_id),
-      toolName: r.tool_name,
-      actionKey: r.action_key,
-      target: r.target,
-      impactTier: r.impact_tier,
-      verdict: r.verdict,
-      source: r.source,
-      reason: r.reason,
-      habitId: opt(r.habit_id),
-      createdAt: r.created_at,
-    }),
-  );
-
-const mergeRefs = (prev: readonly string[], add: readonly string[] = []): string[] => {
-  const out = [...prev];
-  for (const r of add) if (r && !out.includes(r)) out.push(r);
-  return out.slice(-MAX_REFS);
-};
-
-/** Legacy pod-local audit of the retired authorization judge (`authz_verdicts`, never replicated); read-only. */
-export class AuthzAuditStore {
-  constructor(private readonly ctx: CoreContext) {}
-
-  /** Newest first. */
-  list(opts: { threadId?: string; runId?: string; limit?: number } = {}): AuthzVerdictRecord[] {
-    const where: string[] = [];
-    const args: string[] = [];
-    if (opts.threadId) (where.push("thread_id = ?"), args.push(opts.threadId));
-    if (opts.runId) (where.push("run_id = ?"), args.push(opts.runId));
-    return this.ctx.db
-      .all<VerdictRow>(
-        `SELECT * FROM authz_verdicts ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY created_at DESC, id DESC LIMIT ?`,
-        ...args,
-        Math.min(500, Math.max(1, opts.limit ?? 100)),
-      )
-      .map(verdictFromRow);
-  }
-}
+/** Required columns only older versions read: they take a habit with these values as plain text, not as a rule about one action. */
+const PLAIN_TEXT = { action_key: "context", target_pattern: "*", stance: "allow" } as const;
 
 /**
  * Replicated User Habits (`user_habits`): the owner's plain-English standing preferences, added to
- * every agent's system prompt. The table keeps its legacy structured columns so rows replicate with
- * older pods; new habits are `actionKey: "context"`, `targetPattern: "*"`, `stance: "allow"`.
+ * every agent's system prompt.
  */
 export class HabitStore {
   constructor(
@@ -133,69 +54,16 @@ export class HabitStore {
     return h;
   }
 
-  findExact(actionKey: string, targetPattern: string): UserHabit | undefined {
-    const r = this.ctx.db.get<HabitRow>(
-      "SELECT * FROM user_habits WHERE action_key = ? AND target_pattern = ? AND archived_at IS NULL ORDER BY created_at, id LIMIT 1",
-      actionKey.trim().toLowerCase(),
-      targetPattern.trim(),
-    );
-    return r ? habitFromRow(r) : undefined;
-  }
-
-  /**
-   * Create or update a habit. With `id`, updates that row in place. Without it, a plain contextual
-   * habit (`actionKey: "context"`) is always a new row; a legacy dotted key updates its
-   * `(actionKey, targetPattern)` row. Restores an archived habit.
-   */
+  /** Create a habit, or with `id` update that one in place, which restores an archived habit. */
   upsert(input: HabitUpsertInput): UserHabit {
     const p = HabitUpsertInput.parse(input);
     const habit = this.ctx.db.tx(() => {
-      const before = p.id
-        ? this.require(p.id)
-        : p.actionKey === CONTEXT_HABIT_ACTION_KEY
-          ? undefined
-          : this.findExact(p.actionKey, p.targetPattern);
+      const id = p.id ? this.require(p.id).id : newId("habit");
       const now = nowOf(this.ctx);
-      if (!before) {
-        const id = p.id ?? newId("habit");
-        this.ctx.oplog.commit("user_habits", id, "upsert", {
-          id,
-          action_key: p.actionKey,
-          target_pattern: p.targetPattern,
-          context_summary: p.contextSummary,
-          stance: p.stance,
-          evidence_count: 0,
-          evidence_refs_json: JSON.stringify(mergeRefs([], p.evidenceRefs)),
-          last_confirmed_at: null,
-          archived_at: null,
-          created_at: now,
-          updated_at: now,
-        });
-        return this.get(id) as UserHabit;
-      }
-      this.ctx.oplog.commit("user_habits", before.id, "patch", {
-        action_key: p.actionKey,
-        target_pattern: p.targetPattern,
-        context_summary: p.contextSummary,
-        stance: p.stance,
-        evidence_count: before.evidenceCount,
-        evidence_refs_json: JSON.stringify(mergeRefs(before.evidenceRefs, p.evidenceRefs)),
-        archived_at: null,
-        updated_at: now,
-      });
-      return this.get(before.id) as UserHabit;
-    });
-    this.changed(habit);
-    return habit;
-  }
-
-  setStance(id: string, stance: HabitStance): UserHabit {
-    const habit = this.ctx.db.tx(() => {
-      const before = this.require(id);
-      if (before.stance === stance) return before;
-      const now = nowOf(this.ctx);
-      this.ctx.oplog.commit("user_habits", before.id, "patch", { stance, last_confirmed_at: now, updated_at: now });
-      return this.get(before.id) as UserHabit;
+      const fields = { ...PLAIN_TEXT, context_summary: p.contextSummary, archived_at: null, updated_at: now };
+      if (p.id) this.ctx.oplog.commit("user_habits", id, "patch", fields);
+      else this.ctx.oplog.commit("user_habits", id, "upsert", { id, ...fields, evidence_count: 0, evidence_refs_json: "[]", last_confirmed_at: null, created_at: now });
+      return this.require(id);
     });
     this.changed(habit);
     return habit;

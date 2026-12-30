@@ -69,7 +69,6 @@ describe("helm_user_activity tool", () => {
       await seed(t);
       const asAgent = await t.rpc("tools.call", { name: "helm_user_activity", arguments: {}, asRole: DEFAULT_MAIN_AGENT_ID });
       expect(asAgent.status).toBe("ok");
-      expect(t.daemon.core.listDecisions({}).items).toHaveLength(0);
       const out = asAgent.output;
       expect(out.current).toMatchObject({ appName: "Admin", tabId: 7, helmFocused: true });
       expect(out.current.agoSec).toBeGreaterThanOrEqual(4);

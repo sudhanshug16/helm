@@ -132,6 +132,21 @@ test("message.tool_call upserts by id and message.created finalizes the stream",
   store.stop();
 });
 
+test("a refused tool call is not the one in progress", () => {
+  const { pod, emit } = fakePod();
+  const store = new HelmStreamStore(pod, 10_000);
+  store.start();
+  const { threadId, id: runId } = runFixture();
+  const messageId = messageFixture().id;
+  const active = () => selectThreadLive(store.getSnapshot(), threadId).activeToolName;
+  emit({ type: "message.tool_call", threadId, runId, messageId, toolCall: toolCallFixture({ tool: "web" }) });
+  emit({ type: "message.tool_call", threadId, runId, messageId, toolCall: toolCallFixture({ id: "call-2", tool: "github", status: "blocked", error: "owner-only", finishedAt: now() }) });
+  expect(active()).toBe("web");
+  emit({ type: "message.tool_call", threadId, runId, messageId, toolCall: toolCallFixture({ tool: "web", status: "succeeded", finishedAt: now() }) });
+  expect(active()).toBeUndefined();
+  store.stop();
+});
+
 test("runs move from active to last run, and terminal runs clear streaming", () => {
   const { pod, emit } = fakePod();
   const store = new HelmStreamStore(pod, 10_000);
@@ -139,7 +154,7 @@ test("runs move from active to last run, and terminal runs clear streaming", () 
   const run = runFixture({ status: "queued" });
   emit({ type: "run.started", run });
   expect(store.getSnapshot().activeRunsByThread[run.threadId]?.status).toBe("queued");
-  emit({ type: "run.updated", run: { ...run, status: "waiting_decision" } });
+  emit({ type: "run.updated", run: { ...run, status: "waiting_input" } });
   expect(store.getSnapshot().badges.activeRuns).toBe(1);
   emit({ type: "message.delta", threadId: run.threadId, runId: run.id, messageId: messageFixture().id, delta: "partial" });
 
@@ -181,7 +196,7 @@ test("refreshSummary hydrates secrets, active runs and unread threads", async ()
   expect(pendingSecrets).toHaveLength(1);
   expect(activeRunsByThread[active.threadId]?.id).toBe(active.id);
   expect(calls.find((call) => call.method === "secrets.requests.list")!.params).toEqual({ status: ["pending"] });
-  expect(calls.find((call) => call.method === "runs.list")!.params).toEqual({ status: ["queued", "running", "waiting_decision", "waiting_input"], limit: 50 });
+  expect(calls.find((call) => call.method === "runs.list")!.params).toEqual({ status: ["queued", "running", "waiting_input"], limit: 50 });
   expect(calls.find((call) => call.method === "threads.list")!.params).toEqual({ status: "active", limit: 100 });
 });
 
@@ -475,7 +490,7 @@ test("a thread's live view is the same object until that thread changes", async 
     { type: "message.delta", threadId, runId: run.id, messageId, delta: "lo" },
     { type: "message.tool_call", threadId, runId: run.id, messageId, toolCall: toolCallFixture() },
     { type: "message.tool_call", threadId, runId: run.id, messageId, toolCall: toolCallFixture({ status: "succeeded", output: "ok" }) },
-    { type: "run.updated", run: { ...run, status: "waiting_decision" } },
+    { type: "run.updated", run: { ...run, status: "waiting_input" } },
     { type: "run.updated", run: { ...run, status: "running", summary: "Step 2" } },
     { type: "secret_request.created", request },
     { type: "secret_request.resolved", request: { ...request, status: "submitted" } },

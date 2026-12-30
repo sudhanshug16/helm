@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { ACP_DEFAULT_ALLOWED_TOOLS, DEFAULT_RISK_VERDICTS, type AgentRole, type AgentRoleTemplate, type HelmStreamEvent, type RunId, type ThreadId, type ThreadMessage, helmAgentTemplate } from "@helm/protocol";
+import { ACP_DEFAULT_ALLOWED_TOOLS, type AgentRole, type AgentRoleTemplate, type HelmStreamEvent, type RunId, type ThreadId, type ThreadMessage, helmAgentTemplate } from "@helm/protocol";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -33,7 +33,6 @@ const acpTemplate: AgentRoleTemplate = {
   modelConfig: { provider: "acp", model: "mock-large", acpCommand: process.execPath, acpArgs: [MOCK_AGENT], acpCwd: work, acpPreset: "custom" },
   allowedTools: [...ACP_DEFAULT_ALLOWED_TOOLS],
   allowedMcpServers: [],
-  policyProfile: { name: "steer", defaults: { ...DEFAULT_RISK_VERDICTS }, rules: [] },
   autoArchiveSideChats: true,
   isDefaultPack: false,
 };
@@ -148,7 +147,7 @@ describe("prompt helpers", () => {
       { id: "a", tool: "x", input: {}, status: "succeeded", startedAt: "t0", finishedAt: "t1" },
       { id: "b", tool: "x", input: {}, status: "running", startedAt: "t0" },
       { id: "c", tool: "x", input: {}, status: "pending", startedAt: "t0" },
-      { id: "d", tool: "x", input: {}, status: "blocked", startedAt: "t0", decisionId: "dec_1" },
+      { id: "d", tool: "x", input: {}, status: "blocked", startedAt: "t0" },
     ], "t9");
     expect(out.map((c) => c.status)).toEqual(["succeeded", "failed", "failed", "blocked"]);
     expect(out[1]).toMatchObject({ error: CANCELLED_TOOL_CALL_ERROR, finishedAt: "t9" });

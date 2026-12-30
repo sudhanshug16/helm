@@ -65,8 +65,7 @@ const IGNORED_SUBTYPES = new Set([
 
 /**
  * Slack connector — collaborative by default: teammates DM / mention Helm and
- * their requests flow through the deterministic bus (and, for side effects,
- * the policy engine). Supports both Socket Mode (outbound WebSocket via
+ * their requests flow through the deterministic bus. Supports both Socket Mode (outbound WebSocket via
  * `apps.connections.open`; no public URL) and the Events API webhook with
  * `X-Slack-Signature` v0 HMAC verification, `url_verification`, retry
  * dedupe, and self-bot suppression.

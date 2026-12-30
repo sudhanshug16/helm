@@ -60,7 +60,7 @@ const BASE_CSS = String.raw`
     --sheen: rgba(255, 255, 255, 0.07); --line: rgba(255, 255, 255, 0.08); --line-2: rgba(255, 255, 255, 0.13);
     --fill: rgba(255, 255, 255, 0.05); --fill-2: rgba(255, 255, 255, 0.085); --bubble: rgba(255, 255, 255, 0.075);
     --fg: #f3f4f6; --fg2: #a4aab6; --fg3: #6f7685; --primary: #f3f4f6; --primary-ink: #0b0c10;
-    --accent: #3b82f6; --accent-fg: #6ea8ff; --link: #7cb1ff; --ok: #34d399; --warn: #fbbf24; --bad: #fb7185;
+    --accent: #3b82f6; --accent-fg: #6ea8ff; --link: #7cb1ff; --ok: #34d399; --bad: #fb7185;
     --bad-soft: rgba(251, 113, 133, 0.1); --code-bg: rgba(0, 0, 0, 0.26);
     --shadow: 0 0 0 0.5px rgba(0, 0, 0, 0.55), 0 10px 24px -10px rgba(0, 0, 0, 0.7), 0 3px 10px -3px rgba(0, 0, 0, 0.45);
     --mono: "JetBrains Mono", "SF Mono", ui-monospace, Menlo, Consolas, monospace;
@@ -71,7 +71,7 @@ const BASE_CSS = String.raw`
     --sheen: rgba(255, 255, 255, 0.95); --line: rgba(15, 17, 22, 0.085); --line-2: rgba(15, 17, 22, 0.14);
     --fill: rgba(15, 17, 22, 0.04); --fill-2: rgba(15, 17, 22, 0.07); --bubble: rgba(15, 17, 22, 0.055);
     --fg: #0e1015; --fg2: #4b5160; --fg3: #868c99; --primary: #15171d; --primary-ink: #f5f6f8;
-    --accent: #2563eb; --accent-fg: #2563eb; --link: #1d5fd6; --ok: #059669; --warn: #b45309; --bad: #e11d48;
+    --accent: #2563eb; --accent-fg: #2563eb; --link: #1d5fd6; --ok: #059669; --bad: #e11d48;
     --bad-soft: rgba(225, 29, 72, 0.08); --code-bg: rgba(15, 17, 22, 0.035);
     --shadow: 0 0 0 0.5px rgba(15, 17, 22, 0.12), 0 10px 24px -10px rgba(15, 17, 22, 0.3), 0 3px 10px -3px rgba(15, 17, 22, 0.12);
     --k-chat: #7048e8; --k-mail: #1c64f2; --k-calendar: #e03131; --k-terminal: #495366; --k-code: #0c8a62; --k-sheet: #1f9d55;
@@ -493,7 +493,6 @@ export const POINT_POPOVER_HTML = String.raw`<!doctype html>
   .dot { width: 7px; height: 7px; border-radius: 50%; flex-shrink: 0; display: none; position: relative; }
   .dot.live { display: inline-block; background: var(--ok); }
   .dot.live::after { content: ""; position: absolute; inset: 0; border-radius: 50%; background: var(--ok); animation: ping 1.6s cubic-bezier(0, 0, 0.2, 1) infinite; }
-  .dot.wait { display: inline-block; background: var(--warn); }
   .dot.err { display: inline-block; background: var(--bad); }
   @keyframes ping { 0% { transform: scale(1); opacity: 0.6; } 80%, 100% { transform: scale(2.6); opacity: 0; } }
   #copy .ic-done { display: none; }
@@ -584,7 +583,7 @@ export const POINT_POPOVER_HTML = String.raw`<!doctype html>
     opacity: 0.85; animation: caret 1.05s ease-in-out infinite; }
   @keyframes caret { 0%, 100% { opacity: 0.85; } 50% { opacity: 0.15; } }
 
-  /* Live activity row (thinking / tool calls / waiting / errors). */
+  /* Live activity row (thinking / tool calls / errors). */
   .activity { display: flex; align-items: center; gap: 9px; min-height: 20px; font-size: 12.5px; color: var(--fg2); animation: fadeUp 220ms var(--spring) both; }
   .activity .orb { width: 14px; height: 14px; flex-shrink: 0; position: relative; display: inline-flex; align-items: center; justify-content: center; }
   .activity .orb i { position: absolute; width: 4px; height: 4px; border-radius: 50%; background: var(--accent-fg); animation: orbit 1.2s var(--spring) infinite; }
@@ -594,14 +593,10 @@ export const POINT_POPOVER_HTML = String.raw`<!doctype html>
   .activity .txt { background: linear-gradient(90deg, var(--fg3) 0%, var(--fg) 45%, var(--fg3) 90%); background-size: 220% 100%;
     -webkit-background-clip: text; background-clip: text; color: transparent; animation: shimmer 1.8s linear infinite; }
   @keyframes shimmer { from { background-position: 110% 0; } to { background-position: -110% 0; } }
-  .activity.wait .orb i, .activity.err .orb i { display: none; }
-  .activity.wait .orb::before { content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--warn); }
-  .activity.wait .txt, .activity.err .txt { animation: none; background: none; color: var(--fg2); }
+  .activity.err .orb i { display: none; }
+  .activity.err .txt { animation: none; background: none; color: var(--fg2); }
   .activity.err { color: var(--bad); }
   .activity.err .txt { color: var(--bad); }
-  .activity .act { margin-left: 2px; height: 22px; padding: 0 9px; border-radius: 999px; border: 0; cursor: pointer; font-size: 11.5px; font-weight: 600;
-    background: var(--fill-2); color: var(--fg); }
-  .activity .act:hover { background: var(--line-2); }
 
   #err { display: none; margin: 0 12px 4px; padding: 7px 10px; border-radius: 10px; background: var(--bad-soft); color: var(--bad); font-size: 12px;
     align-items: center; gap: 7px; flex-shrink: 0; }
@@ -765,7 +760,7 @@ ${POINT_MARKDOWN_JS}
   function renderChat(chat) {
     var busy = chat.phase === "sending" || chat.phase === "working";
     $("agentName").textContent = chat.agentName || "Helm";
-    $("liveDot").className = "dot" + (busy ? " live" : chat.phase === "waiting" ? " wait" : chat.phase === "error" ? " err" : "");
+    $("liveDot").className = "dot" + (busy ? " live" : chat.phase === "error" ? " err" : "");
     if (!ctxLine) { ctxLine = document.createElement("div"); ctxLine.className = "ctxline"; var pill = document.createElement("span"); pill.className = "ctx"; fillCtx(pill, state); ctxLine.appendChild(pill); }
     ctxLine.style.display = state.kind === "plain" ? "none" : "";
     if (log.firstChild !== ctxLine) log.insertBefore(ctxLine, log.firstChild);
@@ -795,20 +790,14 @@ ${POINT_MARKDOWN_JS}
       delete rows[k];
     });
     var row = activityRow();
-    var kind = chat.phase === "error" ? "err" : chat.phase === "waiting" ? "wait" : busy && (chat.status || !streamingNow) ? "busy" : "";
+    var kind = chat.phase === "error" ? "err" : busy && (chat.status || !streamingNow) ? "busy" : "";
     if (kind) {
       if (row.getAttribute("data-kind") !== kind) {
         row.setAttribute("data-kind", kind);
-        row.querySelector(".orb").innerHTML = kind === "err" ? svg("alert", 14, 2.2) : kind === "wait" ? "" : "<i></i><i></i><i></i>";
+        row.querySelector(".orb").innerHTML = kind === "err" ? svg("alert", 14, 2.2) : "<i></i><i></i><i></i>";
       }
       row.className = "activity " + kind;
       row.querySelector(".txt").textContent = kind === "err" ? (chat.error || "Something went wrong") : (chat.status || "Thinking\u2026");
-      var act = row.querySelector(".act");
-      if (kind === "wait" && chat.threadId && !act) {
-        act = document.createElement("button"); act.type = "button"; act.className = "act"; act.textContent = "Open in Ardia";
-        act.addEventListener("click", function () { api.invoke("open-thread", {}); });
-        row.appendChild(act);
-      } else if (kind !== "wait" && act) row.removeChild(act);
       if (after.nextSibling !== row) log.insertBefore(row, after.nextSibling);
     } else if (row.parentNode) row.parentNode.removeChild(row);
     if (stick) log.scrollTop = log.scrollHeight;

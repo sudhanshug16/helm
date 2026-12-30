@@ -129,15 +129,11 @@ export function AgentForm({ role, close, onSaved }: { role?: AgentRole; close: (
             provider, model: get("model"), baseUrl: get("baseUrl") || undefined, effort, apiKeyEnvOrRef: get("credential") || undefined,
             temperature: apiConfig?.temperature, maxTokens: apiConfig?.maxTokens,
           };
-        // Tool access is decided per call by the authorization judge and Habits, not by role globs:
-        // the stored tool / policy fields are carried over untouched.
-        const { allowedTools, policyProfile } = starter;
         const next: AgentRoleTemplate = {
           name: starter.name, slug: starter.slug, description: get("description"),
           kind: AgentKind.parse(get("kind")), defaultDomain: starter.defaultDomain, systemInstructions: get("instructions"),
           modelConfig,
-          allowedTools, policyProfile,
-          allowedMcpServers: mcp, autoArchiveSideChats: starter.autoArchiveSideChats, isDefaultPack: starter.isDefaultPack,
+          allowedTools: starter.allowedTools, allowedMcpServers: mcp, autoArchiveSideChats: starter.autoArchiveSideChats, isDefaultPack: starter.isDefaultPack,
         };
         const result = await call("agents.upsert", { id: role?.id, role: next });
         useHelmStore.setState((state) => {

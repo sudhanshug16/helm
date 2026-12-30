@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { ACP_DEFAULT_ALLOWED_TOOLS, DEFAULT_RISK_VERDICTS, helmAgentTemplate, type AgentRoleTemplate, type Attachment, type ModelConfig } from "@helm/protocol";
+import { ACP_DEFAULT_ALLOWED_TOOLS, helmAgentTemplate, type AgentRoleTemplate, type Attachment, type ModelConfig } from "@helm/protocol";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -298,7 +298,6 @@ describe("delivery to every harness", () => {
     ...helmAgentTemplate(),
     modelConfig: { provider: "acp", model: "default", acpCwd: work, ...modelConfig } as ModelConfig,
     allowedTools: [...ACP_DEFAULT_ALLOWED_TOOLS],
-    policyProfile: { name: "attachments", defaults: { ...DEFAULT_RISK_VERDICTS }, rules: [] },
   });
   const use = (tpl: AgentRoleTemplate, harness: string) => expect(t.daemon.runtime.harnessFor(t.daemon.core.upsertRole({ role: tpl }).role)).toBe(harness);
   const newChat = () => t.daemon.core.createThread({ kind: "side_chat", title: "shot.png" });

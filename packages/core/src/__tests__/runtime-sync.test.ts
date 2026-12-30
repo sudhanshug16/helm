@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { HelmCore } from "../core";
 import { LATEST_SCHEMA_VERSION, MIGRATIONS } from "../db/schema";
-import { seedDecision, testClock } from "./helpers";
+import { commitAllowance, commitApproval, testClock } from "./helpers";
 
 const roleTemplate = helmAgentTemplate();
 
@@ -24,26 +24,6 @@ test("Helm upsert creates and emits its main thread once", () => {
     core.upsertRole({ id: role.id, role: { ...role, systemInstructions: "Renamed" } });
     expect(core.listThreads({ kind: "role_main" }).items.map((thread) => thread.id)).toEqual([main.id]);
     expect(created).toEqual([main.id]);
-  } finally {
-    core.close();
-  }
-});
-
-test("task stays in needs_decision until the last approval and stays there on a final denial", () => {
-  const core = new HelmCore();
-  try {
-    const { role } = core.upsertRole({ role: roleTemplate });
-    const task = core.createTask({ title: "Decision-driven task", status: "working" });
-    const request = (actionTool: string) => seedDecision(core, { taskId: task.id, roleId: role.id, actionTool, summary: actionTool });
-    const first = request("review");
-    const second = request("publish");
-    expect(core.getTask(task.id).task.status).toBe("needs_decision");
-    core.resolveDecision(first.id, { kind: "approve_once" });
-    expect(core.getTask(task.id).task.status).toBe("needs_decision");
-    core.resolveDecision(second.id, { kind: "approve_once" });
-    expect(core.getTask(task.id).task.status).toBe("working");
-    core.resolveDecision(request("release").id, { kind: "deny" });
-    expect(core.getTask(task.id).task.status).toBe("needs_decision");
   } finally {
     core.close();
   }
@@ -109,19 +89,21 @@ test("remote stream events follow the committed projection and coalesce replayed
     const main = a.ensureRoleMainThread(role.id);
     a.replyToThread(main.id, { content: "Review", authorType: "owner", authorId: "owner" });
     const run = a.startRun({ agentId: role.id, threadId: main.id, taskId: task.id });
-    const allowance = a.policy.createAllowance({ grantedBy: "owner", toolPattern: "review" });
-    const decision = seedDecision(a, { roleId: role.id, taskId: task.id, runId: run.id, actionTool: "review", summary: "Review changes" });
+    // Rows of the retired approvals still arrive, silently.
+    const allowance = commitAllowance(a, "review");
+    const approval = commitApproval(a, { roleId: role.id, taskId: task.id, runId: run.id, summary: "Review changes" });
+    a.moveTaskStatus(task.id, "needs_decision");
     const events: HelmStreamEvent[] = [];
-    const statesAtDecision: unknown[] = [];
+    const statesAtRunUpdate: unknown[] = [];
     b.subscribe((event) => {
       events.push(event);
-      if (event.type === "decision.resolved") statesAtDecision.push(b.getTask(task.id).task.status);
+      if (event.type === "run.updated") statesAtRunUpdate.push(b.getTask(task.id).task.status);
     });
 
     expect(b.pullFrom(a).rejected).toEqual([]);
     // Helm arriving on b makes it b's agent (`agent.default_changed`).
     expect(events.map((event) => event.type).sort()).toEqual([
-      "agent.default_changed", "allowance.changed", "decision.requested", "message.created", "run.started", "task.created", "thread.created",
+      "agent.default_changed", "message.created", "run.started", "task.created", "thread.created",
     ]);
     expect(events).toContainEqual({ type: "task.created", task: b.getTask(task.id).task });
     expect(b.getTask(task.id).task).toMatchObject({ title: "Final", status: "needs_decision" });
@@ -132,14 +114,15 @@ test("remote stream events follow the committed projection and coalesce replayed
     events.length = 0;
     clock.advance(1);
     a.updateTask(task.id, { title: "Approved revision" });
-    a.resolveDecision(decision.id, { kind: "approve_once" });
+    a.oplog.commit("decisions", approval, "patch", { status: "approved_once" });
+    a.moveTaskStatus(task.id, "working");
     a.updateRunStatus(run.id, "running");
-    a.oplog.commit("allowances", allowance.id, "patch", { revoked_at: clock.iso() });
+    a.oplog.commit("allowances", allowance, "patch", { revoked_at: clock.iso() });
     expect(b.pullFrom(a).rejected).toEqual([]);
-    expect(statesAtDecision).toEqual(["working"]);
-    expect(events.map((event) => event.type).sort()).toEqual([
-      "allowance.changed", "decision.resolved", "run.updated", "task.updated",
-    ]);
+    expect(statesAtRunUpdate).toEqual(["working"]);
+    expect(b.db.all("SELECT status FROM decisions")).toEqual([{ status: "approved_once" }]);
+    expect(b.db.all("SELECT revoked_at FROM allowances")).toEqual([{ revoked_at: clock.iso() }]);
+    expect(events.map((event) => event.type).sort()).toEqual(["run.updated", "task.updated"]);
     expect(events).toContainEqual({
       type: "task.updated", task: b.getTask(task.id).task, changed: ["title", "status", "updatedAt"],
     });
@@ -162,9 +145,7 @@ test("bulk backfill keeps execution events and publishes a refresh edge", () => 
     const thread = source.ensureRoleMainThread(role.id);
     const waiting = source.startRun({ agentId: role.id, threadId: thread.id });
     peer.pullFrom(source);
-    source.updateRunStatus(waiting.id, "waiting_decision");
-    const decision = seedDecision(source, { roleId: role.id, runId: waiting.id, summary: "Test" });
-    source.resolveDecision(decision.id, { kind: "approve_once" });
+    source.updateRunStatus(waiting.id, "waiting_input");
     const queued = source.startRun({ agentId: role.id, threadId: thread.id, targetPodId: peer.podId });
     const cancelled = source.startRun({ agentId: role.id, threadId: thread.id });
     source.cancelRun(cancelled.id);
@@ -173,7 +154,7 @@ test("bulk backfill keeps execution events and publishes a refresh edge", () => 
     peer.subscribe((event) => events.push(event));
     expect(peer.pullFrom(source).rejected).toEqual([]);
     expect(events.map((event) => event.type)).toEqual([
-      "run.updated", "decision.resolved", "run.started", "run.finished", "mesh.sync.progress", "mesh.sync.progress",
+      "run.updated", "run.started", "run.finished", "mesh.sync.progress", "mesh.sync.progress",
     ]);
     expect(events).toContainEqual({ type: "run.started", run: queued });
     expect(events.at(-1)).toMatchObject({ progress: { phase: "idle", appliedOps: expect.any(Number) } });

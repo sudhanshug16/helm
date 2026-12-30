@@ -16,12 +16,7 @@ afterAll(async () => {
 
 const habit = (over: Partial<UserHabit>): UserHabit => ({
   id: "hab_00000000000000000000000001" as UserHabit["id"],
-  actionKey: "context",
-  targetPattern: "*",
   contextSummary: "",
-  stance: "allow",
-  evidenceCount: 0,
-  evidenceRefs: [],
   createdAt: "2026-01-01T00:00:00.000Z",
   updatedAt: "2026-01-01T00:00:00.000Z",
   ...over,
@@ -35,7 +30,7 @@ describe("habitsPromptSection", () => {
         habit({ contextSummary: "Always open PRs without merging\nand include test output" }),
         habit({ contextSummary: "Old one", archivedAt: "2026-02-01T00:00:00.000Z" }),
         habit({ contextSummary: "" }),
-        habit({ actionKey: "git.force_push", targetPattern: "main", stance: "always_ask" }),
+        habit({ contextSummary: "Always ask me in chat before git force push on main." }),
       ]),
     ).toBe(
       [

@@ -1,6 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { HelmCore } from "@helm/core";
-import { ACP_DEFAULT_ALLOWED_TOOLS, DEFAULT_RISK_VERDICTS, type AgentRole, type AgentRoleTemplate, type ModelConfig, type Thread } from "@helm/protocol";
+import { ACP_DEFAULT_ALLOWED_TOOLS, type AgentRole, type AgentRoleTemplate, type ModelConfig, type Thread } from "@helm/protocol";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -192,7 +192,6 @@ const roleTemplate = (slug: string, modelConfig: ModelConfig): AgentRoleTemplate
   modelConfig,
   allowedTools: [...ACP_DEFAULT_ALLOWED_TOOLS],
   allowedMcpServers: [],
-  policyProfile: { name: slug, defaults: { ...DEFAULT_RISK_VERDICTS }, rules: [] },
   autoArchiveSideChats: true,
   isDefaultPack: false,
 });

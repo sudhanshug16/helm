@@ -11,16 +11,13 @@ import {
   newId,
   projectThreadId,
   PROTOCOL_VERSION,
+  QuietTimeConfig,
   REPLICATION_EVENT_LIMIT,
   type AgentId,
   type AgentRole,
   type AgentRun,
   type AgentRunStatus,
-  type Allowance,
   type Breadcrumb,
-  type DecisionRequest,
-  type DecisionResolution,
-  type DecisionStatus,
   type EventRoutingRule,
   type HelmStreamEvent,
   type InboundEvent,
@@ -34,7 +31,6 @@ import {
   type Project,
   type ProjectCreateInput,
   type ProjectUpdateInput,
-  type QuietTimeConfig,
   type Task,
   type TaskCreateInput,
   type TaskStatus,
@@ -52,8 +48,10 @@ import { HelmDatabase } from "./db/database";
 import { HashEmbedder, type Embedder } from "./memory/embedder";
 import { MatterStore } from "./memory/matters";
 import { MemoryEngine } from "./memory/memory-engine";
-import { OpLogEngine, settingEntityId, SYNCED_TABLES, type ApplyResult, type FieldValue, type SyncCursor, type SyncedTable } from "./oplog/sync";
-import { DecisionInbox, PolicyEngine } from "./policy/policy-engine";
+import {
+  APPROVALS_GONE, OpLogEngine, settingEntityId, SYNCED_TABLES, withoutApprovals,
+  type ApplyResult, type FieldValue, type SyncCursor, type SyncedTable,
+} from "./oplog/sync";
 import type { CoreContext } from "./repositories/context";
 import { EventRepository, type IngestEventInput, type IngestEventResult } from "./repositories/events";
 import { UserActivityRepository } from "./repositories/activity";
@@ -62,7 +60,7 @@ import { AutomationKvRepository, AutomationRunsRepository } from "./repositories
 import { MeshRepository, type Lease, type LeaseResult, type RegisterPodInput } from "./repositories/mesh";
 import { ProjectRepository } from "./repositories/projects";
 import { SkillStore } from "./skills/skill-store";
-import { AuthzAuditStore, HabitStore } from "./habits/habit-store";
+import { HabitStore } from "./habits/habit-store";
 import { RoleRepository } from "./repositories/roles";
 import { RunRepository, type StartRunInput, type TokenUsageDelta } from "./repositories/runs";
 import { getLocalMeta, setLocalMeta, SettingsRepository } from "./repositories/settings";
@@ -77,8 +75,8 @@ import {
 } from "./repositories/tasks";
 import { ThreadRepository, type CreateThreadInput, type PostMessageInput, type PostTaskMessageInput } from "./repositories/threads";
 import { ThreadLinkRepository } from "./repositories/thread-links";
-import { systemClock, utcDay, type Clock } from "./util/clock";
-import { conflict, HelmError, notFound } from "./util/errors";
+import { systemClock, type Clock } from "./util/clock";
+import { badRequest, conflict, HelmError, notFound } from "./util/errors";
 
 export const HELM_CORE_VERSION = "0.1.0";
 
@@ -113,11 +111,12 @@ export interface HelmCoreOptions {
 }
 
 const POD_ID_META = "pod_id";
+const QUIET_TIME_SETTING = "quiet_time";
 const SEEDED_META = "seeded_default_roles";
 const ARCHIVED_LANDED_TASK_THREADS_META = "archived_landed_task_threads_v1";
 export { REPLICATION_EVENT_LIMIT };
-const LIVE_REPLICATION_TABLES = new Set<SyncedTable>(["agent_runs", "agent_roles", "decisions", "connectors", "projects", "skills", "user_habits"]);
-const DETAIL_REPLICATION_TABLES = new Set<SyncedTable>(["tasks", "threads", "thread_messages", "thread_links", "task_messages", "allowances", "allowance_uses", "matters"]);
+const LIVE_REPLICATION_TABLES = new Set<SyncedTable>(["agent_runs", "agent_roles", "connectors", "projects", "skills", "user_habits"]);
+const DETAIL_REPLICATION_TABLES = new Set<SyncedTable>(["tasks", "threads", "thread_messages", "thread_links", "task_messages", "matters"]);
 
 /**
  * How connected clients learn about a small synced change to each table: `events` when the events from
@@ -130,13 +129,14 @@ export const SYNCED_TABLE_REFRESH: Record<SyncedTable, "events" | "reload"> = {
   thread_links: "events",
   task_messages: "events",
   agent_runs: "events",
-  decisions: "events",
   projects: "events",
   skills: "events",
   // Only the keys in `isUnloadedSetting` skip the reload.
   settings: "reload",
   agent_roles: "reload",
   task_breadcrumbs: "reload",
+  // Nothing shows these three any more; older versions may still sync a row.
+  decisions: "reload",
   allowances: "reload",
   allowance_uses: "reload",
   memory_episodes: "reload",
@@ -180,7 +180,7 @@ type ProjectedRow = Record<string, FieldValue>;
 
 /**
  * Helm's embedded core: one SQLite file holding the work graph, agent roles
- * and runs, the decision inbox, three-tier memory, and the replicated op log.
+ * and runs, three-tier memory, and the replicated op log.
  * Every capability the UI has is a method here; `createRpcHandlers` maps the
  * protocol's `RpcMethods` onto it.
  */
@@ -211,12 +211,8 @@ export class HelmCore {
   readonly matters: MatterStore;
   /** First-class skills: on-demand runbooks (built-in worker skills + imported / owner-authored ones). */
   readonly skills: SkillStore;
-  /** User Habits: narrowly scoped standing preferences (allow / always ask) about high-impact actions. */
+  /** User Habits: the owner's standing preferences in plain English. */
   readonly habits: HabitStore;
-  /** Pod-local audit of high-impact authorization verdicts. */
-  readonly authzAudit: AuthzAuditStore;
-  readonly policy: PolicyEngine;
-  readonly decisions: DecisionInbox;
 
   private readonly startedAt: number;
   private readonly listeners = new Set<(e: HelmStreamEvent, remote: boolean) => void>();
@@ -251,8 +247,6 @@ export class HelmCore {
     this.issues = new IssueReportsRepository(ctx);
     this.activity = new UserActivityRepository(ctx);
     this.memory = new MemoryEngine(this.db, this.oplog, this.clock, opts.embedder ?? new HashEmbedder(), (event) => this.emit(event));
-    this.policy = new PolicyEngine(this.db, this.oplog, this.clock);
-    this.decisions = new DecisionInbox(this.db, this.oplog, this.clock, this.policy);
     this.events = new EventRepository(ctx, {
       routeTask: (event, rule) => this.routeTask(event, rule),
     });
@@ -266,13 +260,13 @@ export class HelmCore {
       this.memory.bumpMemoryRev();
       this.emit({ type: "skill.updated", skill });
     });
-    this.authzAudit = new AuthzAuditStore(ctx);
     this.habits = new HabitStore(ctx, (change) => {
       // Habits live in every agent's volatile prompt: harness sessions re-send it when memoryRev moves.
       this.memory.bumpMemoryRev();
       if ("deleted" in change) this.emit({ type: "habit.deleted", habitId: change.deleted });
       else this.emit({ type: "habit.updated", habit: change });
     });
+    this.retireApprovals();
     // Legacy guide:* blocks → skills (no-op on a fresh pod). Built-in skills are seeded at daemon boot
     // (`HelmDaemon`) or with `seedDefaults`, so a bare core still starts with an empty op log.
     this.skills.migrateLegacyGuides();
@@ -294,6 +288,29 @@ export class HelmCore {
       }
       setLocalMeta(ctx, SEEDED_META, this.clock().toISOString());
     }
+  }
+
+  /** Rewrite the rows older versions left (see `withoutApprovals`). Nothing is left to do after the first start. */
+  private retireApprovals(): void {
+    this.db.tx(() => {
+      // Only the pod a run belongs to ends it for the others, so older versions there stop showing it as active.
+      for (const { id } of this.db.all<{ id: string }>("SELECT id FROM agent_runs WHERE status = 'waiting_decision' AND pod_id = ?", this.podId)) {
+        try {
+          this.oplog.commit("agent_runs", id, "patch", { status: "failed", finished_at: this.clock().toISOString(), error: APPROVALS_GONE });
+        } catch {
+          // Its chat or task is not here, so it cannot be written as an op. The update below still ends it on this pod.
+        }
+      }
+      const rows = [
+        ...this.db.all<ProjectedRow>("SELECT * FROM agent_runs WHERE status = 'waiting_decision'").map((row) => ["agent_runs", row] as const),
+        ...this.db.all<ProjectedRow>("SELECT * FROM user_habits").map((row) => ["user_habits", row] as const),
+      ];
+      for (const [table, row] of rows) {
+        const change = Object.entries(withoutApprovals(table, row));
+        if (!change.length) continue;
+        this.db.run(`UPDATE ${table} SET ${change.map(([column]) => `${column} = ?`).join(", ")} WHERE id = ?`, ...change.map(([, value]) => value), row.id ?? null);
+      }
+    });
   }
 
   /** Open (or create) a database file. */
@@ -902,52 +919,21 @@ export class HelmCore {
   }
 
   /* ======================================================================== */
-  /* Policy, decisions & allowances                                           */
+  /* Quiet time                                                               */
   /* ======================================================================== */
 
-  listDecisions(q: { status?: DecisionStatus[]; taskId?: string; projectId?: string | null; limit?: number; cursor?: string } = {}) {
-    return this.decisions.listDecisions(q);
-  }
-
-  resolveDecision(
-    id: string,
-    resolution: DecisionResolution,
-    resolvedBy = "owner",
-  ): { decision: DecisionRequest; allowance?: Allowance } {
-    let breadcrumb: Breadcrumb | undefined;
-    let transition: MoveStatusResult | undefined;
-    const r = this.db.tx(() => {
-      const r = this.decisions.resolveDecision(id, resolution, resolvedBy);
-      const taskId = r.decision.taskId;
-      if (taskId) {
-        breadcrumb = this.tasks.addBreadcrumb({
-          taskId,
-          kind: "decision_resolved",
-          label: `${r.decision.summary} → ${r.decision.status}`,
-          actorId: resolvedBy,
-          payload: { decisionId: r.decision.id, status: r.decision.status, allowanceId: r.allowance?.id ?? null },
-        });
-        const approved = r.decision.status === "approved_once" || r.decision.status === "approved_allowance";
-        if (approved && this.tasks.get(taskId)?.status === "needs_decision" &&
-            this.decisions.listDecisions({ status: ["pending"], taskId, limit: 1 }).items.length === 0) {
-          transition = this.tasks.moveStatus(taskId, "working", resolvedBy);
-        }
-      }
-      return r;
-    });
-    if (breadcrumb) this.emit({ type: "breadcrumb.added", breadcrumb });
-    if (transition) this.emitTaskTransition(transition);
-    this.emit({ type: "decision.resolved", decision: r.decision });
-    if (r.allowance) this.emit({ type: "allowance.changed", allowance: r.allowance });
-    return r;
-  }
-
   getQuietTime(): QuietTimeConfig {
-    return this.policy.getQuietTime();
+    return QuietTimeConfig.parse(this.settings.get(QUIET_TIME_SETTING, {}));
   }
 
   setQuietTime(config: unknown): QuietTimeConfig {
-    const c = this.policy.setQuietTime(config);
+    const c = QuietTimeConfig.parse(config);
+    try {
+      new Intl.DateTimeFormat("en-US", { timeZone: c.timezone });
+    } catch {
+      throw badRequest("quiet time requires a valid timezone");
+    }
+    this.settings.set(QUIET_TIME_SETTING, c);
     this.emit({ type: "quiet_time.changed", config: c });
     return c;
   }
@@ -1216,7 +1202,6 @@ export class HelmCore {
 
     if (memoryChanged) this.memory.bumpMemoryRev();
     const events: HelmStreamEvent[] = [];
-    const allowances = new Set<string>();
     let connectorChanged = false;
     for (const [id, { table, before }] of changes) {
       const after = read(table, id);
@@ -1237,13 +1222,6 @@ export class HelmCore {
           else events.push({ type: "run.updated", run });
           // Events about internal runs never reach clients, but `runs.list` returns them.
           if (this.threads.get(run.threadId)?.kind === "system_internal") needsReload = true;
-          break;
-        }
-        case "decisions": {
-          const decision = this.decisions.getDecision(id);
-          if (!decision || decision.status === before?.status) break;
-          if (decision.status !== "pending") events.push({ type: "decision.resolved", decision });
-          else if (!bulk) events.push({ type: "decision.requested", decision });
           break;
         }
         case "tasks": {
@@ -1285,17 +1263,9 @@ export class HelmCore {
           }
           break;
         }
-        case "allowances":
-          allowances.add(id);
-          break;
         case "matters": {
           const matter = this.matters.getMatter(id);
           if (matter) events.push({ type: "memory.matter.updated", matter });
-          break;
-        }
-        case "allowance_uses": {
-          const usage = after ?? before;
-          if (usage?.used_day === utcDay(this.clock()) && typeof usage.allowance_id === "string") allowances.add(usage.allowance_id);
           break;
         }
         case "connectors":
@@ -1329,10 +1299,6 @@ export class HelmCore {
         }
       }
       if (events.length === eventsBefore || SYNCED_TABLE_REFRESH[table] !== "events") needsReload = true;
-    }
-    for (const id of allowances) {
-      const allowance = this.policy.getAllowance(id);
-      if (allowance) events.push({ type: "allowance.changed", allowance });
     }
     for (const event of events) this.emit(event, true);
     if (result.applied > 0) this.emitDefaultChange(defaultBefore);

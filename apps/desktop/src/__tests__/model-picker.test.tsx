@@ -116,7 +116,6 @@ describe("AgentForm", () => {
   const role = (modelConfig: AgentRole["modelConfig"]): AgentRole => ({
     id: "agt_01JTESTAGENT00000000000001" as AgentRole["id"], slug: "coder", name: "Coder", description: "", kind: "permanent", defaultDomain: "engineering",
     systemInstructions: "Code.", modelConfig, allowedTools: ["helm.*"], allowedMcpServers: [],
-    policyProfile: { name: "coder", defaults: {} as AgentRole["policyProfile"]["defaults"], rules: [] },
     autoArchiveSideChats: true, isDefaultPack: false, createdAt: nowIso(), updatedAt: nowIso(),
   });
 

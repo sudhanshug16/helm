@@ -199,7 +199,7 @@ export class RunRepository {
     const params: SqlParam[] = [];
     if (q.threadId) (where.push("thread_id = ?"), params.push(q.threadId));
     if (q.taskId) (where.push("task_id = ?"), params.push(q.taskId));
-    if (q.status?.length) (where.push(`status IN (${placeholders(q.status.length)})`), params.push(...q.status));
+    if (q.status) (where.push(`status IN (${placeholders(q.status.length)})`), params.push(...q.status));
     const rows = this.ctx.db.all<RunRow>(
       `SELECT * FROM agent_runs ${where.length ? `WHERE ${where.join(" AND ")}` : ""}
        ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`,
@@ -232,7 +232,7 @@ export class RunRepository {
     return row && { run: runFromRow(row), steered: active.length > 0 };
   }
 
-  /** Every non-terminal run (queued, running, waiting on a decision or input), oldest first; ties in insertion order. */
+  /** Every non-terminal run (queued, running, waiting for input), oldest first; ties in insertion order. */
   listActive(): AgentRun[] {
     return this.ctx.db
       .all<RunRow>(`SELECT * FROM agent_runs WHERE ${ACTIVE_RUN_FILTER} ORDER BY created_at, rowid`, ...ACTIVE_RUN_PARAMS)

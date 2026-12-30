@@ -4,7 +4,6 @@ import {
   canTransitionTask,
   ChromeExtMessage,
   compareHlc,
-  DecisionRequest,
   decodeHlc,
   encodeHlc,
   EventRoutingRule,
@@ -157,23 +156,6 @@ describe("policy", () => {
     expect(globMatch("x.y", "xzy")).toBe(false);
   });
 
-  test("decision request defaults", () => {
-    const d = DecisionRequest.parse({
-      id: newId("decision"),
-      roleId: newId("agent"),
-      requesterType: "team_member",
-      requesterName: "Sam",
-      actionTool: "slack.post_message",
-      actionTarget: "#general",
-      actionDigest: "deadbeefcafe",
-      riskClass: "external_comms",
-      summary: "Post release note",
-      createdAt: NOW,
-    });
-    expect(d.status).toBe("pending");
-    expect(d.urgentBypass).toBe(false);
-  });
-
   test("quiet time wraps midnight in the configured timezone", () => {
     const cfg = QuietTimeConfig.parse({ enabled: true, timezone: "UTC", startHour: 22, endHour: 8 });
     expect(isQuietTime(cfg, new Date("2026-12-07T23:30:00Z"))).toBe(true);
@@ -289,7 +271,7 @@ describe("rpc & stream", () => {
   });
 
   test("responses and stream frames", () => {
-    expect(RpcResponse.parse({ id: "1", ok: false, error: { code: "needs_approval", message: "gated" } }).ok).toBe(false);
+    expect(RpcResponse.parse({ id: "1", ok: false, error: { code: "forbidden", message: "no" } }).ok).toBe(false);
     const ev = HelmStreamEvent.parse({
       type: "message.delta",
       threadId: newId("thread"),

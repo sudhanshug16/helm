@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { HelmCore } from "@helm/core";
-import { ACP_DEFAULT_ALLOWED_TOOLS, DEFAULT_RISK_VERDICTS, type HelmStreamEvent } from "@helm/protocol";
+import { ACP_DEFAULT_ALLOWED_TOOLS, type HelmStreamEvent } from "@helm/protocol";
 import { ClaudeCliRunner } from "../acp/claude-cli";
 import { CodexAppServerRunner } from "../acp/codex-app-server";
 import { AcpRunner, type AcpRunnerOptions } from "../acp/runner";
@@ -44,7 +44,6 @@ describe.each(harnesses)("run summary writes (%s)", (_name, Runner, toolStart) =
         modelConfig: { provider: "acp", model: "mock", acpPreset: "codex-acp" },
         allowedTools: [...ACP_DEFAULT_ALLOWED_TOOLS],
         allowedMcpServers: [],
-        policyProfile: { name: "coder", defaults: { ...DEFAULT_RISK_VERDICTS }, rules: [] },
         autoArchiveSideChats: true,
         isDefaultPack: false,
       },

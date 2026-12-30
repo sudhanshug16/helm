@@ -112,7 +112,6 @@ function snapshot(over: Partial<ChatDebugSnapshot> = {}): ChatDebugSnapshot {
       { id: "msg_0", at: "2026-12-12T09:00:00.000Z", authorType: "agent", authorName: "Builder", content: "Earlier", runId: "run_old",
         toolCalls: [{ id: "x", tool: "helm_task_get", status: "failed", error: "boom", durationMs: 2_500 }] },
     ],
-    decisions: [{ id: "dec_1", status: "pending", summary: "Push to main", actionTool: "git.push", actionTarget: "origin/main" }],
     secretRequests: [{ id: "sr_1", status: "pending", title: "GitHub token" }],
     logs: [{ ts: "2026-12-12T10:00:01.000Z", level: "warn", area: "harness", msg: "codex slow", data: { threadId: THREAD } }],
     ...over,
@@ -120,7 +119,7 @@ function snapshot(over: Partial<ChatDebugSnapshot> = {}): ChatDebugSnapshot {
 }
 
 describe("formatChatDebugMarkdown", () => {
-  test("renders the header, live run with the in-flight tool call, runs, decisions, transcript and logs", () => {
+  test("renders the header, live run with the in-flight tool call, runs, secret cards, transcript and logs", () => {
     const md = formatChatDebugMarkdown(snapshot());
     expect(md).toStartWith("# Helm chat debug: Fix the build");
     expect(md).toContain(`- **Link:** \`helm://chat/thread/${THREAD}\``);
@@ -133,7 +132,6 @@ describe("formatChatDebugMarkdown", () => {
     expect(md).toContain("````json");
     expect(md).toContain("Running the tests now");
     expect(md).toContain("a \\| b");
-    expect(md).toContain("⏸ Decision `dec_1` **pending**: Push to main (`git.push` on origin/main)");
     expect(md).toContain("Secret card `sr_1` **pending**: GitHub token");
     expect(md).toContain("## Transcript (2 messages, oldest first)");
     expect(md).toContain("`helm_task_get` · **failed** · 2.5s");

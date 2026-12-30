@@ -86,6 +86,40 @@ export function canonicalizeRoleRefs(table: SyncedTable, doc: Record<string, Fie
   return out;
 }
 
+/**
+ * Approval cards are gone. What they left in synced rows, here or in an op an older Helm still sends, is shown in
+ * today's terms: a run waiting for one has failed, and a habit stored as an action rule reads as a sentence. This
+ * changes only this pod's own row, never the op log, so pods do not send each other corrections.
+ * Returns the columns to change.
+ */
+export function withoutApprovals(table: SyncedTable, doc: Record<string, FieldValue>): Record<string, FieldValue> {
+  if (table === "agent_runs" && doc.status === "waiting_decision") {
+    return {
+      status: "failed",
+      error: doc.error ?? APPROVALS_GONE,
+      finished_at: doc.finished_at ?? doc.started_at ?? doc.created_at ?? null,
+    };
+  }
+  if (table === "user_habits" && !String(doc.context_summary ?? "").trim()) {
+    const text = actionRuleText(doc);
+    if (text) return { context_summary: text };
+  }
+  return {};
+}
+
+export const APPROVALS_GONE = "approval cards were retired; ask again in chat";
+
+const words = (s: string): string => s.replace(/[._-]+/g, " ").replace(/\s+/g, " ").trim();
+
+function actionRuleText(habit: Record<string, FieldValue>): string {
+  const key = String(habit.action_key ?? "").trim();
+  const action = key === "context" ? "" : key === "*" ? "any action" : key.endsWith(".*") ? `${words(key.slice(0, -2))} actions` : words(key);
+  if (!action) return "";
+  const target = String(habit.target_pattern ?? "*").trim();
+  const what = `${action}${target === "*" ? "" : ` on ${target}`}`;
+  return habit.stance === "always_ask" ? `Always ask me in chat before ${what}.` : `You don't need to ask before ${what}.`;
+}
+
 type BeforeProjection = (table: SyncedTable, entityId: string) => void;
 
 const runStatusRank = (status: FieldValue | undefined): number =>
@@ -482,6 +516,7 @@ export class OpLogEngine {
         return true;
       }
       doc = canonicalizeRoleRefs(table, doc);
+      doc = { ...doc, ...withoutApprovals(table, doc) };
       if (table === "agent_runs") {
         // Run and dependency ops can arrive through different pod chains.
         if (!this.db.get("SELECT 1 FROM agent_roles WHERE id = ?", doc.agent_id ?? null) ||

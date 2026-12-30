@@ -1,8 +1,6 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import {
   ACP_DEFAULT_ALLOWED_TOOLS,
-  ACP_DEFAULT_POLICY_RULES,
-  DEFAULT_RISK_VERDICTS,
   DaemonSystemMethods,
   type AgentRole,
   type AgentRoleTemplate,
@@ -39,7 +37,7 @@ let t: TestDaemon;
 let role: AgentRole;
 let stream: Awaited<ReturnType<typeof openStream>>;
 
-const roleTemplate = (slug: string, extraRules: AgentRoleTemplate["policyProfile"]["rules"] = []): AgentRoleTemplate => ({
+const roleTemplate = (slug: string): AgentRoleTemplate => ({
   slug,
   name: "Coder",
   description: "Local ACP harness",
@@ -49,7 +47,6 @@ const roleTemplate = (slug: string, extraRules: AgentRoleTemplate["policyProfile
   modelConfig: { provider: "acp", model: "mock-large", acpCommand: process.execPath, acpArgs: [MOCK_AGENT], acpCwd: work, acpPreset: "custom" },
   allowedTools: [...ACP_DEFAULT_ALLOWED_TOOLS],
   allowedMcpServers: [],
-  policyProfile: { name: slug, defaults: { ...DEFAULT_RISK_VERDICTS }, rules: [...ACP_DEFAULT_POLICY_RULES, ...extraRules] },
   autoArchiveSideChats: true,
   isDefaultPack: false,
 });
@@ -80,7 +77,7 @@ beforeAll(async () => {
   chmodSync(join(BIN, "opencode"), 0o755);
   chmodSync(join(BIN, "npx"), 0o755);
   t = await startDaemon({ env: { PATH: BIN, HOME, MOCK_ACP_LOG: LOG, HELM_TOKEN: "must-not-leak" } });
-  role = t.daemon.core.upsertRole({ role: roleTemplate("coder", [{ id: "no-moves", description: "never move files", toolPattern: "acp.move", verdict: "deny" }]) }).role;
+  role = t.daemon.core.upsertRole({ role: roleTemplate("coder") }).role;
   stream = await openStream(t.url);
   stream.send({ kind: "subscribe", topics: [] });
 });
@@ -288,8 +285,6 @@ describe("ACP agent runs inside Helm", () => {
     expect((await t.daemon.runtime.waitForRun(runId)).status).toBe("completed");
     expect(lastAgentMessage(thread.id)?.content).toBe("permission:allow_once");
     expect(lastAgentMessage(thread.id)?.toolCalls[0]).toMatchObject({ tool: "acp.execute", status: "succeeded" });
-    expect((await t.rpc("decisions.list", {})).items).toEqual([]);
-    expect(t.daemon.core.authzAudit.list({ runId })).toEqual([]);
   });
 
   test("commentary separated by a tool_call starts a new paragraph in deltas and the final message", async () => {

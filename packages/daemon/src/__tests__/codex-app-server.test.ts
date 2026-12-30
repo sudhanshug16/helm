@@ -2,7 +2,6 @@ import { afterAll, beforeAll, describe, expect, spyOn, test } from "bun:test";
 import { HelmCore } from "@helm/core";
 import {
   ACP_DEFAULT_ALLOWED_TOOLS,
-  DEFAULT_RISK_VERDICTS,
   type AgentRole,
   type AgentRoleTemplate,
   type HelmStreamEvent,
@@ -57,11 +56,6 @@ const roleTemplate = (slug: string): AgentRoleTemplate => ({
   modelConfig: { provider: "acp", model: "mock-large", acpPreset: "codex-acp", acpCwd: work },
   allowedTools: [...ACP_DEFAULT_ALLOWED_TOOLS],
   allowedMcpServers: [],
-  policyProfile: {
-    name: slug,
-    defaults: { ...DEFAULT_RISK_VERDICTS },
-    rules: [{ id: "codex-exec-ask", description: "Shell commands need approval.", toolPattern: "acp.execute", verdict: "needs_approval" }],
-  },
   autoArchiveSideChats: true,
   isDefaultPack: false,
 });
@@ -229,14 +223,13 @@ describe("CodexAppServerRunner", () => {
     expect(res.toolCalls[0]).toMatchObject({ tool: "acp.execute", status: "succeeded" });
   });
 
-  test("a high-impact command (force-push) is accepted without an approval pause (no decision, never parked)", async () => {
+  test("a high-impact command (force-push) is accepted without an approval pause (never parked)", async () => {
     const { runId, done } = startTurn(newThread(), "APPROVE_FORCE please");
     const res = await done;
     expect(res.text).toBe('approval: "accept"');
     expect(res.toolCalls[0]).toMatchObject({ tool: "acp.execute", status: "succeeded" });
-    expect(core.listDecisions({}).items).toHaveLength(0);
-    expect(events.some((e) => e.type === "run.updated" && e.run.id === runId && e.run.status === "waiting_decision")).toBe(false);
-    expect(core.authzAudit.list({ runId })).toEqual([]);
+    const statuses = events.flatMap((e) => e.type === "run.updated" && e.run.id === runId ? [e.run.status] : []);
+    expect(new Set(statuses)).toEqual(new Set(["running"]));
   });
 
   test("tool items stream live as message.tool_call under the turn's message id (running → succeeded)", async () => {

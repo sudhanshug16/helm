@@ -58,7 +58,7 @@ function toolColor(c: ThemeColors, status: ToolCall["status"]) {
 }
 
 const toolStatusLabel: Record<ToolCall["status"], string> = {
-  pending: "Starting", running: "Running", succeeded: "Done", failed: "Failed", blocked: "Waiting for approval",
+  pending: "Starting", running: "Running", succeeded: "Done", failed: "Failed", blocked: "Not allowed",
 };
 
 function ToolCallRow({ call, onLoadDetails }: { call: ToolCall; onLoadDetails?: () => Promise<void> }) {
@@ -152,7 +152,6 @@ export function runStatusLabel(run: Pick<AgentRun, "status">, activeToolName?: s
   switch (run.status) {
     case "queued": return "Queued";
     case "running": return activeToolName ? `Running ${activeToolName}…` : "Thinking…";
-    case "waiting_decision": return "Waiting for approval";
     case "waiting_input": return "Waiting for input";
     case "completed": return "Completed";
     case "failed": return "Failed";
@@ -168,7 +167,7 @@ export function ActiveRunBar({ run, activeToolName, machineLabel, onCancel, canc
   const [mountedAt] = useState(() => Date.now());
   const now = useNow(true);
   const started = run.startedAt ? Date.parse(run.startedAt) : mountedAt;
-  const waiting = run.status === "waiting_decision" || run.status === "waiting_input";
+  const waiting = run.status === "waiting_input";
   const tone = waiting ? c.gold : run.status === "queued" ? c.muted : c.accent;
   return (
     <View accessibilityLiveRegion="polite" style={{ flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 8, paddingHorizontal: 12, borderRadius: 12, borderWidth: 1, borderColor: tone + "55", backgroundColor: c.panel }}>

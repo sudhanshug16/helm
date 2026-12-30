@@ -425,8 +425,7 @@ export class ClaudeCliRunner {
     const messageId = newId("message") as MessageId;
     const cancelled = (toolCalls: ToolCall[] = []): AcpTurnResult => ({ text: "", messageId, toolCalls, stopReason: "cancelled" });
     const current = core.runs.get(input.run.id);
-    if (!current || current.podId !== core.podId ||
-        (current.status !== "queued" && !(current.status === "waiting_decision" && input.note))) return cancelled();
+    if (!current || current.podId !== core.podId || current.status !== "queued") return cancelled();
     core.updateRunStatus(current.id, "running");
 
     const env = this.env();
@@ -714,7 +713,7 @@ export function helmSystemPrompt(system: string): string {
     system,
     "",
     "## Helm tools",
-    "Helm's tools (tasks, threads, agents, memory, decisions, browser pod, MCP servers, CLIs, Android) are available through the `helm` MCP server attached to this session (tools named `mcp__helm__*`). Use them for anything that touches the owner's workspace.",
+    "Helm's tools (tasks, threads, agents, memory, browser pod, MCP servers, CLIs, Android) are available through the `helm` MCP server attached to this session (tools named `mcp__helm__*`). Use them for anything that touches the owner's workspace.",
     "Only the text after your last tool call is kept as your reply. Finish every tool call first, task updates included, then write the complete answer once.",
     "</helm-context>",
   ].join("\n");
@@ -725,7 +724,7 @@ export function helmSystemPrompt(system: string): string {
  * this thread's own prior replies (same-role messages sent from other threads are always delivered).
  */
 export function buildClaudePrompt(
-  input: Pick<AcpTurnInput, "history" | "note" | "role" | "thread">,
+  input: Pick<AcpTurnInput, "history" | "role" | "thread">,
   cursor: { lastMessageId?: string; interrupted?: boolean },
   core: PromptCore,
   resolveAttachment?: AttachmentResolver,

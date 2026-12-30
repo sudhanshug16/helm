@@ -27,7 +27,7 @@ import { builderRole } from "../studio/suggest";
  * Chat debug links (`helm://chat/...`): assemble a redacted, self-contained
  * snapshot of one chat — Agent thread or Studio App Editor chat — with its live
  * run (streamed text, the exact in-flight tool call) or Studio phase, recent
- * runs, transcript with tool calls, pending decisions / secret cards and the
+ * runs, transcript with tool calls, pending secret cards and the
  * matching lines of helmd's local diagnostic ring buffer. Served by RPC
  * (`debug.inspectChat` / `debug.publishChat`), `GET /v1/debug/chat`, and the
  * read-only `helm_debug_chat` tool (MCP and agents).
@@ -69,7 +69,6 @@ function toolCallOf(c: ToolCall): ChatDebugToolCall {
     ...(c.input !== undefined ? { input: c.input } : {}),
     ...(c.output !== undefined ? { output: c.output } : {}),
     ...(c.error ? { error: c.error } : {}),
-    ...(c.decisionId ? { decisionId: c.decisionId } : {}),
     ...(c.startedAt ? { startedAt: c.startedAt } : {}),
     ...(c.finishedAt ? { finishedAt: c.finishedAt } : {}),
     ...(durationMs !== undefined ? { durationMs } : {}),
@@ -203,11 +202,6 @@ function threadSnapshot(d: HelmDaemon, target: Extract<ChatDebugTarget, { kind: 
   };
   if (live) runIds.add(live.run.id);
 
-  const decisions = d.core.listDecisions({ limit: 300 }).items
-    .filter((x) => x.threadId === thread.id || (x.runId && runIds.has(x.runId)))
-    .slice(0, 20)
-    .reverse()
-    .map((x) => ({ id: x.id, status: x.status, summary: x.summary, actionTool: x.actionTool, actionTarget: x.actionTarget, createdAt: x.createdAt }));
   const secretRequests = d.secretRequests.list({ threadId: thread.id }).slice(-20)
     .map((r) => ({ id: r.id, status: r.status, title: r.title, createdAt: r.createdAt }));
 
@@ -229,7 +223,6 @@ function threadSnapshot(d: HelmDaemon, target: Extract<ChatDebugTarget, { kind: 
     ...(activeRun ? { activeRun } : {}),
     runs: runs.map((r) => runOf(d, r)),
     messages,
-    decisions,
     secretRequests,
     logs,
     notes,
@@ -282,7 +275,6 @@ function studioSnapshot(d: HelmDaemon, target: Extract<ChatDebugTarget, { kind: 
     },
     runs: [],
     messages,
-    decisions: [],
     secretRequests: [],
     logs,
     notes,
@@ -311,7 +303,7 @@ export function registerDebugTools(registry: ToolRegistry, d: HelmDaemon): void 
     name: "helm_debug_chat",
     title: "Inspect a Helm chat (debug link)",
     description:
-      "Inspect exactly what happened in one Helm chat from its debug link: helm://chat/thread/<threadId> (Agent thread / task in Work) or helm://chat/studio/<appId> (Studio App Editor chat); a raw thread id, run id or App id also works. Returns a redacted report: agent model / harness, the active run with streamed text and the tool call currently in flight (or Studio's live phase, elapsed time and underlying error), recent runs, the transcript with tool inputs / outputs / errors / durations, pending decisions and secret cards, and matching helmd log lines. Read-only.",
+      "Inspect exactly what happened in one Helm chat from its debug link: helm://chat/thread/<threadId> (Agent thread / task in Work) or helm://chat/studio/<appId> (Studio App Editor chat); a raw thread id, run id or App id also works. Returns a redacted report: agent model / harness, the active run with streamed text and the tool call currently in flight (or Studio's live phase, elapsed time and underlying error), recent runs, the transcript with tool inputs / outputs / errors / durations, pending secret cards, and matching helmd log lines. Read-only.",
     input: z.object({
       ref: z.string().trim().min(1).max(512).describe("helm://chat/... link, thread id, run id, or Studio App id"),
       format: z.enum(["markdown", "json"]).default("markdown").describe("markdown (default, best for reading) or json (the structured snapshot)"),

@@ -116,7 +116,6 @@ export const ChatDebugToolCallSchema = z.object({
   input: z.unknown().optional(),
   output: z.unknown().optional(),
   error: z.string().optional(),
-  decisionId: z.string().optional(),
   startedAt: z.string().optional(),
   finishedAt: z.string().optional(),
   durationMs: z.number().nonnegative().optional(),
@@ -213,14 +212,6 @@ export const ChatDebugSnapshotSchema = z.object({
   activeRun: ChatDebugLiveRunSchema.optional(),
   runs: z.array(ChatDebugRunSchema).default([]),
   messages: z.array(ChatDebugMessageSchema).default([]),
-  decisions: z.array(z.object({
-    id: z.string(),
-    status: z.string(),
-    summary: z.string(),
-    actionTool: z.string().optional(),
-    actionTarget: z.string().optional(),
-    createdAt: z.string().optional(),
-  })).default([]),
   secretRequests: z.array(z.object({ id: z.string(), status: z.string(), title: z.string(), createdAt: z.string().optional() })).default([]),
   logs: z.array(DiagLogEntry).default([]),
   /** Truncation and other notes for the reader. */
@@ -390,7 +381,6 @@ function toolCallMarkdown(call: ChatDebugToolCall, live = false): string {
   const bits = [`\`${call.tool}\``, `**${call.status}**`];
   if (call.durationMs !== undefined) bits.push(fmtDuration(call.durationMs));
   else if (call.startedAt && !call.finishedAt) bits.push(`started ${call.startedAt}`);
-  if (call.decisionId) bits.push(`decision \`${call.decisionId}\``);
   const lines = [`- ${live && (call.status === "running" || call.status === "pending") ? "⏳ " : ""}${bits.join(" · ")} (id \`${call.id}\`)`];
   const input = asText(call.input);
   if (input && input !== "{}") lines.push(indent(`Input:\n${fence(clip(input), "json")}`));
@@ -405,7 +395,7 @@ const indent = (text: string, pad = "  ") => text.split("\n").map((l) => (l ? pa
 /**
  * A concise Markdown report another coding agent can read top to bottom: what the chat is, how its
  * agent is configured, what is running right now (and the exact tool call or Studio phase it is
- * stuck in), the chronological transcript with tool calls, open decisions / secret cards, and the
+ * stuck in), the chronological transcript with tool calls, secret cards, and the
  * matching redacted helmd log lines.
  */
 export function formatChatDebugMarkdown(snapshot: ChatDebugSnapshot): string {
@@ -440,7 +430,7 @@ export function formatChatDebugMarkdown(snapshot: ChatDebugSnapshot): string {
     out.push(`**Run \`${a.run.id}\` is ${a.run.status}** for ${fmtDuration(a.elapsedMs)}${runPod ? ` on ${oneLine(runPod, 80)}` : ""}${a.harness ? ` via ${a.harness}` : ""}${a.session?.pid ? ` (pid ${a.session.pid})` : ""}.`);
     if (a.summary) out.push(`Live summary: ${oneLine(a.summary)}`);
     if (a.lastEventAt) out.push(`Last streamed event: ${a.lastEventAt}`);
-    const inflight = a.toolCalls.filter((c) => c.status === "running" || c.status === "pending" || c.status === "blocked");
+    const inflight = a.toolCalls.filter((c) => c.status === "running" || c.status === "pending");
     if (inflight.length) {
       out.push("");
       out.push(`**In-flight tool call${inflight.length > 1 ? "s" : ""}:**`);
@@ -494,13 +484,10 @@ export function formatChatDebugMarkdown(snapshot: ChatDebugSnapshot): string {
     out.push("");
   }
 
-  const pendingDecisions = s.decisions.filter((d) => d.status === "pending");
-  if (s.decisions.length || s.secretRequests.length) {
-    out.push("## Decisions & secret requests");
+  if (s.secretRequests.length) {
+    out.push("## Secret requests");
     out.push("");
-    for (const d of s.decisions) out.push(`- ${d.status === "pending" ? "⏸ " : ""}Decision \`${d.id}\` **${d.status}**: ${oneLine(d.summary)}${d.actionTool ? ` (\`${d.actionTool}\`${d.actionTarget ? ` on ${oneLine(d.actionTarget, 120)}` : ""})` : ""}`);
     for (const r of s.secretRequests) out.push(`- Secret card \`${r.id}\` **${r.status}**: ${oneLine(r.title)}`);
-    if (pendingDecisions.length) out.push("", `${pendingDecisions.length} decision(s) pending: the run waits until the owner resolves them.`);
     out.push("");
   }
 

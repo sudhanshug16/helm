@@ -1,6 +1,6 @@
 import { useEffect, useState, type KeyboardEvent } from "react";
 import { Pencil, Plus, Repeat, Trash2 } from "lucide-react";
-import { habitDisplayText, HabitUpsertInput, type HabitId, type UserHabit } from "@helm/protocol";
+import { HabitUpsertInput, type HabitId, type UserHabit } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { cx, EmptyState, Panel, Spinner, useAction } from "../components/ui";
 import { clearSentDraft, getDraft, useDraft } from "../lib/drafts";
@@ -19,8 +19,7 @@ export function sortHabits(habits: readonly UserHabit[]): UserHabit[] {
 export function habitFormInput(text: string, id?: HabitId): { input?: HabitUpsertInput; error?: string } {
   const parsed = HabitUpsertInput.safeParse({ ...(id ? { id } : {}), contextSummary: text });
   if (!parsed.success) return { error: text.trim() ? "Keep a habit under 1000 characters" : "Write the habit in a sentence or two" };
-  // Only send what the owner wrote: the daemon fills the contextual defaults.
-  return { input: { ...(id ? { id } : {}), contextSummary: parsed.data.contextSummary } };
+  return { input: parsed.data };
 }
 
 /** ⌘↵ / Ctrl+↵ submits the surrounding form. */
@@ -72,7 +71,7 @@ export function HabitRow({ habit, busy, editing, onEdit, onDoneEditing, onDelete
   onDoneEditing: () => void;
   onDelete: () => void;
 }) {
-  const text = habitDisplayText(habit);
+  const text = habit.contextSummary;
   if (editing) {
     return <li data-habit={habit.id} className="px-4 py-3">
       <HabitForm id={habit.id} initial={text} submitLabel="Save" onDone={onDoneEditing} />

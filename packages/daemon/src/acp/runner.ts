@@ -70,7 +70,6 @@ export interface AcpTurnInput {
   volatile?: string;
   /** `MemoryEngine.memoryRev` when this turn's `volatile` was built. */
   memoryRev?: number;
-  note?: string;
   requester: ToolContext["requester"];
 }
 
@@ -366,8 +365,7 @@ export class AcpRunner {
     const messageId = newId("message") as MessageId;
     const cancelled = (): AcpTurnResult => ({ text: "", messageId, toolCalls: [], stopReason: "cancelled" });
     const current = core.runs.get(input.run.id);
-    if (!current || current.podId !== core.podId ||
-        (current.status !== "queued" && !(current.status === "waiting_decision" && input.note))) return cancelled();
+    if (!current || current.podId !== core.podId || current.status !== "queued") return cancelled();
     core.updateRunStatus(current.id, "running");
 
     const session = await this.ensureSession(input);
@@ -445,7 +443,7 @@ export class AcpRunner {
           input.system,
           "",
           "## Helm tools",
-          "Helm's tools (tasks, threads, agents, memory, decisions, browser pod, MCP servers, CLIs, Android) are available through the `helm` MCP server attached to this session. Use them for anything that touches the owner's workspace.",
+          "Helm's tools (tasks, threads, agents, memory, browser pod, MCP servers, CLIs, Android) are available through the `helm` MCP server attached to this session. Use them for anything that touches the owner's workspace.",
           "</helm-context>",
         ].join("\n"),
       });

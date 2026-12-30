@@ -40,7 +40,7 @@ describe("toolCallsSummary", () => {
     expect(toolCallsSummary([call(1), call(2), call(3)])).toBe("3 tool calls");
     expect(toolCallsSummary([call(1, { status: "failed" })])).toBe("1 tool call · failed");
     expect(toolCallsSummary([call(1, { status: "running" })])).toBe("1 tool call · running");
-    expect(toolCallsSummary([call(1, { status: "blocked" })])).toBe("1 tool call · needs decision");
+    expect(toolCallsSummary([call(1, { status: "blocked" })])).toBe("1 tool call · not allowed");
     expect(toolCallsSummary([
       call(1, { status: "succeeded" }),
       call(2, { status: "failed" }),
@@ -50,7 +50,7 @@ describe("toolCallsSummary", () => {
       call(1, { status: "running" }),
       call(2, { status: "blocked" }),
       call(3, { status: "failed" }),
-    ])).toBe("3 tool calls · 1 running · 1 needs decision · 1 failed");
+    ])).toBe("3 tool calls · 1 running · 1 not allowed · 1 failed");
   });
 });
 

@@ -630,7 +630,7 @@ export function AgentsView() {
     const text = [t.title, label(t).title, task?.key, task?.title].join(" ").toLowerCase();
     return terms.every(term => text.includes(term));
   }).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-  // A pending decision must stay reachable even when it is older than the first page.
+  // A chat that waits for the owner must stay reachable even when it is older than the first page.
   const waiting = new Set(results.filter(t => isWaiting(threadWaiting(pending, t))).map(t => t.id));
   if (waiting.size) results.sort((a, b) => Number(waiting.has(b.id)) - Number(waiting.has(a.id)));
   const groups = new Map<string, Thread[]>();

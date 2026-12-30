@@ -117,7 +117,6 @@ export function promptLines(input: PromptInput, cursor: PromptCursor, core: Prom
 
 export interface PromptInput {
   history: PromptMessage[];
-  note?: string;
   role: Pick<AgentRole, "id">;
   thread: Pick<Thread, "id">;
 }
@@ -154,8 +153,7 @@ export function promptTurn(
     lines.push("[system] Your previous turn was stopped before it finished. Read the messages below and follow the newest instructions.");
   }
   lines.push(...msgs.map(fmt));
-  if (input.note) lines.push(`[system] ${input.note}`);
-  if (!msgs.length && !input.note) {
+  if (!msgs.length) {
     lines.push(cursor.fresh ? "[system] You were started without a message. Check your tasks and continue." : "[system] Continue.");
   }
   return { lines, messages: msgs };

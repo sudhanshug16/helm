@@ -24,7 +24,7 @@ type AndroidCommandInput = AndroidCommand extends infer C ? (C extends unknown ?
 
 /**
  * Owner-authorized outbound command queue for the Android Control Bridge.
- * Agents enqueue through the policy gate (`device_private`); the phone picks
+ * Agents enqueue through their tools; the phone picks
  * up one command per poll on `GET /api/events/android/commands` and reports
  * `command_result` / `accessibility_snapshot` on `POST /api/events/android`.
  */

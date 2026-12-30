@@ -65,7 +65,7 @@ export function RegisterMcpDialog({ server, close, onSaved }: { server?: McpServ
   const [oauth, setOAuth] = useState(!!server?.oauth?.enabled);
   const editing = !!server;
   const action = useAction();
-  return <Modal title={editing ? `Edit ${server.name || server.id}` : "Register MCP server"} description="Expose an MCP server's tools to Helm. Every call still passes through policy." onClose={close} width={520}>
+  return <Modal title={editing ? `Edit ${server.name || server.id}` : "Register MCP server"} description="Expose an MCP server's tools to Helm." onClose={close} width={520}>
     <form className="flex flex-col gap-4" onSubmit={(event) => {
       event.preventDefault();
       const form = new FormData(event.currentTarget);

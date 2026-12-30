@@ -606,7 +606,6 @@ describe("Helm daemon: RPC, tools and /mcp", () => {
     const agentSend = await t.rpc("tools.call", { name: "slack_send", arguments: { target: "C0ABC123", text: "hi" }, asRole: role.slug });
     expect(agentSend.status).toBe("ok");
     expect(mock.of("chat.postMessage").length).toBe(sendsBefore + 1);
-    expect(t.daemon.core.listDecisions({}).items).toEqual([]);
 
     // slack_post_message falls back to the browser session without a bot token.
     const posted = await t.rpc("tools.call", { name: "slack_post_message", arguments: { channel: "C0ABC123", text: "from helm" } });

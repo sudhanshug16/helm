@@ -118,7 +118,7 @@ export class Connection {
       await send(socket, JSON.stringify({ kind: "subscribe", topics: TOPICS, sinceSeq: seq }));
       const [threads, runs, asks, tasks] = await Promise.all([
         this.rpc("threads.list", { limit: 500, status: "active" }),
-        this.rpc("runs.list", { limit: 200, status: ["queued", "running", "waiting_decision", "waiting_input"] }),
+        this.rpc("runs.list", { limit: 200, status: ["queued", "running", "waiting_input"] }),
         this.rpc("secrets.requests.list", { status: ["pending"] }),
         this.rpc("tasks.list", { limit: 200 }).catch(() => ({ items: [] })),
       ]);

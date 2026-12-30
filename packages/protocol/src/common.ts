@@ -39,8 +39,6 @@ export const ToolCall = z.object({
   input: z.unknown(),
   output: z.unknown().optional(),
   status: ToolCallStatus,
-  /** Set when the call was gated by policy and parked on a decision. */
-  decisionId: z.string().optional(),
   error: z.string().optional(),
   startedAt: Timestamp.optional(),
   finishedAt: Timestamp.optional(),

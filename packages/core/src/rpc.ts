@@ -16,7 +16,7 @@ import { HelmError, notFound } from "./util/errors";
 
 /** Context passed by transports: who is calling. */
 export interface RpcContext {
-  /** Actor id recorded on breadcrumbs / decisions (owner id, team member id, or agent role id). */
+  /** Actor id recorded on breadcrumbs (owner id, team member id, or agent role id). */
   actorId?: string;
   actorType?: "owner" | "team_member" | "agent";
   actorName?: string;
@@ -41,7 +41,6 @@ export function createRpcHandlers(core: HelmCore): RpcHandlers<RpcContext> {
     "skills.archive": async (p) => ({ skill: core.skills.archive(p.id, p.archived) }),
     "habits.list": async (p) => ({ habits: core.habits.list(p) }),
     "habits.upsert": async (p) => ({ habit: core.habits.upsert(p) }),
-    "habits.setStance": async (p) => ({ habit: core.habits.setStance(p.id, p.stance) }),
     "habits.delete": async (p) => {
       core.habits.delete(p.id);
       return { ok: true as const };
@@ -137,8 +136,6 @@ export function createRpcHandlers(core: HelmCore): RpcHandlers<RpcContext> {
     "runs.list": async (p) => core.listRuns(p),
     "runs.cancel": async (p) => ({ run: core.cancelRun(p.runId) }),
 
-    "decisions.list": async (p) => core.listDecisions(p),
-    "decisions.resolve": async (p, ctx) => core.resolveDecision(p.id, p.resolution, actor(ctx)),
     "quietTime.get": async () => ({ config: core.getQuietTime() }),
     "quietTime.set": async (p) => ({ config: core.setQuietTime(p.config) }),
 

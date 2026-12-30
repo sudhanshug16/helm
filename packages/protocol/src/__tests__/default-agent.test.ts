@@ -7,7 +7,6 @@ import {
   DEFAULT_CATCH_ALL_RULE_ID,
   DEFAULT_FLAGSHIP_MODEL,
   DEFAULT_MAIN_AGENT_ID,
-  DEFAULT_RISK_VERDICTS,
   EventRoutingRule,
   EventSource,
   globMatch,
@@ -101,13 +100,11 @@ describe("Canonical Helm agent template", () => {
     // Every registered MCP server works in chat immediately (owner narrows it in Edit Agent).
     expect(main.allowedMcpServers).toEqual([ALL_MCP_SERVERS]);
     expect(ALL_MCP_SERVERS).toBe("*");
-    expect(main.policyProfile).toEqual({ name: "standard", defaults: { ...DEFAULT_RISK_VERDICTS }, rules: [] });
   });
 
-  test("ACP model adds harness tool kinds and no forced approval rules (open by default)", () => {
+  test("ACP model adds harness tool kinds", () => {
     const main = helmAgentTemplate({ provider: "acp", model: ACP_DEFAULT_MODEL, acpPreset: "claude-acp" });
     expect(main.allowedTools).toContain("acp.*");
-    expect(main.policyProfile.rules).toEqual([]);
   });
 });
 

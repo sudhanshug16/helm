@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Check, ChevronDown, KeyRound, RefreshCw, Terminal } from "lucide-react";
 import {
-  ACP_DEFAULT_ALLOWED_TOOLS, ACP_DEFAULT_MODEL, ACP_DEFAULT_POLICY_RULES, ACP_PRESETS, DIRECT_PROVIDER_MODELS,
+  ACP_DEFAULT_ALLOWED_TOOLS, ACP_DEFAULT_MODEL, ACP_PRESETS, DIRECT_PROVIDER_MODELS,
   ModelConfig, ModelProvider, type AcpPreset, type AgentRole, type AgentRoleTemplate, type ReasoningEffort,
 } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
@@ -30,7 +30,7 @@ export function modelTriggerLabel(config: ModelConfig): string {
 /**
  * Build the updated `AgentRoleTemplate` when switching an agent's model, harness, provider, or effort.
  * Keeps working directory on ACP switches, drops stale custom launch overrides when changing harnesses,
- * and adds ACP default tool/policy entries when moving an API agent onto an ACP harness.
+ * and adds ACP default tools when moving an API agent onto an ACP harness.
  */
 export function buildSwitchedRoleTemplate(role: AgentRole, nextModel: ModelConfig): AgentRoleTemplate {
   const { id: _id, createdAt: _createdAt, updatedAt: _updatedAt, ...rest } = role;
@@ -48,13 +48,8 @@ export function buildSwitchedRoleTemplate(role: AgentRole, nextModel: ModelConfi
   }
 
   let allowedTools = rest.allowedTools;
-  let policyProfile = rest.policyProfile;
   if (parsed.provider === "acp" && current.provider !== "acp") {
     allowedTools = [...rest.allowedTools, ...ACP_DEFAULT_ALLOWED_TOOLS.filter((item) => !rest.allowedTools.includes(item))];
-    policyProfile = {
-      ...rest.policyProfile,
-      rules: [...rest.policyProfile.rules, ...ACP_DEFAULT_POLICY_RULES.filter((rule) => !rest.policyProfile.rules.some(({ id }) => id === rule.id))],
-    };
   }
 
   return {
@@ -62,7 +57,6 @@ export function buildSwitchedRoleTemplate(role: AgentRole, nextModel: ModelConfi
     modelConfig: parsed,
     podOverrides,
     allowedTools,
-    policyProfile,
   };
 }
 

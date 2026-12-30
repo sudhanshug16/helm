@@ -294,7 +294,7 @@ export function validateReadOnlySql(sql: string, allowlist: ReadonlySet<string> 
 
 const DAY_MS = 86_400_000;
 
-type MemoryStreamEvent = Extract<HelmStreamEvent, { type: `memory.${string}` | "allowance.changed" }>;
+type MemoryStreamEvent = Extract<HelmStreamEvent, { type: `memory.${string}` }>;
 
 export class MemoryEngine {
   private rev = 0;

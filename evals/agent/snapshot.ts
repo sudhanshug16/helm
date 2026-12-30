@@ -16,7 +16,7 @@ const drop = (o: Record<string, unknown>) => Object.fromEntries(Object.entries(o
 
 const role = db.query("SELECT name, description, system_instructions AS systemInstructions FROM agent_roles WHERE deleted_at IS NULL ORDER BY created_at LIMIT 1").get();
 const skills = db.query("SELECT slug, title, description, body, default_effort AS defaultEffort FROM skills WHERE archived_at IS NULL AND builtin = 0").all() as Record<string, unknown>[];
-const habits = db.query("SELECT action_key AS actionKey, target_pattern AS targetPattern, context_summary AS contextSummary, stance FROM user_habits WHERE archived_at IS NULL").all() as Record<string, unknown>[];
+const habits = db.query("SELECT context_summary AS contextSummary FROM user_habits WHERE archived_at IS NULL").all() as Record<string, unknown>[];
 save("role.json", role);
 save("skills.json", skills.map(drop));
 save("habits.json", habits.map(drop));

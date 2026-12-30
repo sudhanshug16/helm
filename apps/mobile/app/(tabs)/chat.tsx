@@ -276,7 +276,7 @@ export default function Chat() {
                 onLongPress={() => setActionThread(thread)}
                 right={
                   <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
-                    {run ? <StatusDot tone={run.status === "waiting_decision" || run.status === "waiting_input" ? "gold" : "green"} pulse /> : null}
+                    {run ? <StatusDot tone={run.status === "waiting_input" ? "gold" : "green"} pulse /> : null}
                     <Badge count={thread.unreadCount} tone="accent" />
                     <Pressable accessibilityRole="button" accessibilityLabel={`Actions for ${title}`} hitSlop={10} onPress={() => setActionThread(thread)}>
                       <Text style={{ color: c.muted, fontSize: 16, fontWeight: "800", letterSpacing: 1 }}>···</Text>

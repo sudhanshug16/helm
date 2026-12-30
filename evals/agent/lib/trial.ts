@@ -98,7 +98,7 @@ const thread = core.getThread(seeded.threadId as any)!;
 const prompt = daemon.runtime.systemPrompt(role, thread);
 
 const before = new Set(core.threads.transcript(seeded.threadId as any).map((m) => m.id));
-const done = (id: string) => ["completed", "failed", "cancelled", "waiting_decision", "waiting_input"].includes(core.runs.get(id as any)?.status ?? "failed");
+const done = (id: string) => ["completed", "failed", "cancelled", "waiting_input"].includes(core.runs.get(id as any)?.status ?? "failed");
 const started = Date.now();
 const deadline = started + (c.timeoutMs ?? 240_000);
 const runs: AgentRun[] = [];
