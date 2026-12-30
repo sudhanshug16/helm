@@ -1,10 +1,10 @@
 # @helm/daemon — `helm` / `helmd`
 
-One Bun process per pod (and the unified `helm` CLI). It serves the canonical "UI = Agent" API on top of the embedded `@helm/core`: RPC, a live event stream, an MCP server, the Android and Chrome companions, webhooks, the agent runtime, the pod mesh, and the standalone `helm hub` CLI.
+One Bun process per pod (and the unified `helm` CLI). It serves the canonical "UI = Agent" API on top of the embedded `@helm/core`: RPC, a live event stream, an MCP server, the Android companion, Helm's plugin in Ardia, webhooks, the agent runtime, the pod mesh, and the standalone `helm hub` CLI.
 
 ```sh
 bun run --filter @helm/daemon dev      # or: bun packages/daemon/src/cli.ts d
-helm d --print-token                    # owner + Chrome pairing tokens (alias: helmd --print-token)
+helm d --print-token                    # owner and Ardia plugin tokens (alias: helmd --print-token)
 helm hub status                         # standalone Helm Hub CLI (no daemon required)
 helm join <helm-mesh:...|url>           # pair with another pod's mesh
 helm update [--check]                   # self-update helm / helmd from GitHub Releases
@@ -60,7 +60,7 @@ How an ACP run works (`src/acp`):
 |---|---|
 | `HELM_PORT` / `HELM_HOST` | `4242` / `auto`: `127.0.0.1` plus the Tailscale IPv4 when Tailscale is up. Any other value binds only that address. |
 | `HELM_DATA_DIR` / `HELM_DB_PATH` | `~/.helm` / `<data>/helm.db` |
-| `HELM_TOKEN`, `HELM_CHROME_TOKEN`, `HELM_MESH_TOKEN` | independent tokens generated and stored in `<data>/credentials.json` (mode 0600). Pods share a mesh token; pairing (below) adopts it live, so you rarely set `HELM_MESH_TOKEN` by hand. |
+| `HELM_TOKEN`, `HELM_CHROME_TOKEN`, `HELM_MESH_TOKEN` | independent tokens (owner, Ardia plugin, mesh) generated and stored in `<data>/credentials.json` (mode 0600). Pods share a mesh token; pairing (below) adopts it live, so you rarely set `HELM_MESH_TOKEN` by hand. |
 | `HELM_PEERS`, `HELM_TAILSCALE`, `HELM_ADVERTISE_URL`, `HELM_POD_NAME` | no explicit peers. `HELM_TAILSCALE=1` listens and advertises on the Tailscale address, and discovery considers peers tagged `tag:helm` when the CLI exists. |
 | `HELM_ALLOW_LOOPBACK_NOAUTH`, `HELM_ALLOWED_ORIGINS` | tokenless access from local Host and Origin is enabled. Additional browser origins require an owner token. |
 | `SLACK_SIGNING_SECRET`, `SLACK_BOT_TOKEN`, `SLACK_APP_TOKEN` (Socket Mode), `HELM_SLACK_OWNER_ID` | Slack off |
@@ -86,7 +86,7 @@ ACP roles need no model credentials. For direct API roles, model credentials are
 | `POST /api/webhooks/github` | `X-Hub-Signature-256` | `X-GitHub-Delivery` dedupe; updates PR, CI and Codex review state on linked tasks |
 | `POST /api/webhooks/:connectorId` | per-connector HMAC (`X-Helm-Signature: sha256=`) or bearer | requires `Idempotency-Key` |
 | `GET/POST /api/mesh/ops`, `POST /api/mesh/heartbeat`, `POST /api/mesh/browser/action` | mesh token + HMAC-signed bodies | op-log pull and push, pod registry, browser failover |
-| `WS /ws/chrome-ext` | pairing token in `hello` | the relay protocol of the Chrome companion and the Ardia plugin (`ChromeExtMessage`) |
+| `WS /ws/chrome-ext` | token from `browser.pairing` in `hello` | Helm's plugin in Ardia (`ArdiaMessage`), see [agents-bridge.md](../../docs/ardia/agents-bridge.md) |
 | `WS /ws/desktop`, `POST /api/desktop/call` | see [app-link.md](../../docs/ardia/app-link.md) | the link between Helm's pages and the Helm app |
 
 Daemon RPC methods:
@@ -115,7 +115,7 @@ Daemon RPC methods:
   - **Pairing, live.** `mesh.join_info` returns a one-line join code (`helm-mesh:<base64url({url, meshToken, podName})>`). `mesh.add_peer({ joinCode })` (or `{ url, meshToken }`) on another pod adopts that mesh token, heartbeats, and syncs both ways immediately; on any failure the token and peer list roll back. The pod being joined learns the joiner from its signed heartbeat, so one add links both pods. In Helm: Settings → Pods & Mesh → Copy join code / Add pod. CLI: `helm join <helm-mesh:...|url> [--token T]` (alias: `helmd join ...`; uses the running local daemon, else writes the files below for the next start).
   - **Persistence.** Added and heartbeat-learned peers live in `<data>/mesh-peers.json` (0600) and merge with `HELM_PEERS` at startup; an adopted mesh token is written to `<data>/credentials.json` (0600). `mesh.remove_peer` forgets a peer, and heartbeats from it do not re-add it until you add it again.
   - **Advertised URL.** Without `HELM_ADVERTISE_URL`, a pod advertises `http://<tailscale-ip>:<port>` whenever it listens there: by default when Tailscale is up, or with `HELM_HOST=0.0.0.0`. A loopback-only pod (no Tailscale, or `HELM_HOST=127.0.0.1`) still pairs outward, but its join code is flagged unreachable with a hint.
-- **Browser** (`src/browser`) supports three modes: `user-chrome` uses the person's own browser (Ardia through Helm's plugin, or Chrome with the extension), `managed-pod` uses Playwright (only when it is installed), and `auto` tries both. When neither is available locally, the request fails over to a peer advertising the needed capability. During a human takeover the router returns `humanTakeover: true` and does not fail over. A step that somebody stopped does not fail over either, also when it ran on a peer. Agents can ask for one only in the browser the person uses (Ardia, or Chrome with the extension). `browser.stop_all` ends running steps, takes back every shared tab and closes the managed browser's tabs.
+- **Browser** (`src/browser`) supports three modes: `user-chrome` uses the person's own browser (Ardia, through Helm's plugin), `managed-pod` uses Playwright (only when it is installed), and `auto` tries both. When neither is available locally, the request fails over to a peer advertising the needed capability. During a human takeover the router returns `humanTakeover: true` and does not fail over. A step that somebody stopped does not fail over either, also when it ran on a peer. Agents can ask for one only in Ardia. `browser.stop_all` ends running steps, takes back every shared tab and closes the managed browser's tabs.
 
 ## Client contract notes
 

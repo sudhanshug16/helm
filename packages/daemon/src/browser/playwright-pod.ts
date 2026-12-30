@@ -3,7 +3,7 @@ import type { BrowserAction, BrowserActionResult } from "@helm/protocol";
 import type { Logger } from "../util/log";
 import { domSelectBody, findRef } from "../../../../apps/desktop/ardia-plugin/src/shared/action-scripts";
 import { SNAPSHOT_SCRIPT } from "../../../../apps/desktop/ardia-plugin/src/shared/aria-snapshot";
-import { BrowserError } from "./extension-hub";
+import { BrowserError } from "./ardia-hub";
 
 /* Minimal structural types for the parts of Playwright we use (it is an optional peer dependency). */
 interface PwLocator {
@@ -50,7 +50,7 @@ function withModifiers(key: string, modifiers: number): string {
 }
 
 /**
- * Managed Chromium worker for pods without a user Chrome: loads `playwright`
+ * Managed Chromium worker for pods without Ardia: loads `playwright`
  * dynamically when installed (capability detection otherwise), uses an
  * isolated persistent profile, launches headless (or minimized, unfocused when
  * headed), and adapts Helm's ARIA snapshot / ref actions onto real pages.

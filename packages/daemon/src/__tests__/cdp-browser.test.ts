@@ -382,7 +382,7 @@ test("agent browser tools work for an Orchestrator and runtime supplies structur
   const opened = await call("helm_browser_open", { appId: app.id });
   expect(opened).toMatchObject({ status: "ok", output: { tab: { appId: app.id } } });
   const { tabId } = opened.output.tab;
-  expect(await call("helm_browser_tabs")).toMatchObject({ status: "ok", output: { apps: [app], tabs: [{ tabId }], chromeTabs: [] } });
+  expect(await call("helm_browser_tabs")).toMatchObject({ status: "ok", output: { apps: [app], tabs: [{ tabId }], ardiaTabs: [] } });
   expect(await call("helm_browser_action", { tabId, mode: "auto", action: { kind: "snapshot_aria" } })).toMatchObject({
     status: "ok", output: { via: "managed_playwright", ok: true, tabId },
   });
@@ -605,6 +605,11 @@ test("ARIA snapshot lists a <select>'s current value and its enabled options, ca
   expect(lines[1]).toBe(`- combobox "Time zone" [ref=e2] [value="UTC+0"] [options=${JSON.stringify(`${shown}, … (+10 more)`)}]`);
   expect(lines[2]).toBe('- combobox "Empty" [ref=e3]');
   expect(snapshot).not.toContain("Archived");
+});
+
+test("the snapshot leaves out what was chosen in a card's or a code's dropdown", () => {
+  const month = { tagName: "SELECT", attrs: { "aria-label": "Month", autocomplete: "billing cc-exp-month" }, options: [{ value: "1", text: "01" }, { value: "7", text: "07", selected: true }] };
+  expect(runSnapshot([month])).toBe('- combobox "Month" [ref=e1] [options="01, 07"]');
 });
 
 test("ARIA snapshot caps a <select>'s options list at about 280 characters", () => {

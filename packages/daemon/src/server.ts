@@ -27,6 +27,7 @@ import {
 import {
   type AcpAgentInfo,
   AndroidControlEvent,
+  type ArdiaMessage,
   ClientId,
   ClientUpdateRegistration,
   PeerUpdateRequest,
@@ -66,7 +67,7 @@ import { AndroidCommandQueue } from "./android/command-queue";
 import { authenticateMesh, authenticateOwner, isAllowedOrigin, isLoopbackAddress, isLoopbackHost } from "./auth";
 import { CdpBrowserPod, type CdpTransport } from "./browser/cdp-browser";
 import { WebAppsStore } from "./browser/web-apps";
-import { BrowserError, ExtensionHub, type HubSocket } from "./browser/extension-hub";
+import { ArdiaHub, BrowserError, RETIRED_EXTENSION, type HubSocket } from "./browser/ardia-hub";
 import { PlaywrightPod } from "./browser/playwright-pod";
 import { BrowserRouteRequest, BrowserRouter } from "./browser/router";
 import { HELMD_VERSION, httpUrl, isAutoHost, localConnectHost, resolveConfig, storeMeshToken, type DaemonConfig, type DaemonConfigInput } from "./config";
@@ -185,7 +186,9 @@ export interface DaemonListener {
 
 type WsData =
   | { kind: "events"; topics?: Set<string>; unsub?: () => void; client?: ClientUpdateRegistration; backlog?: EventBacklog }
-  | { kind: "chrome" }
+  | { kind: "ardia" }
+  /** Helm's former Chrome extension. */
+  | { kind: "retired" }
   | { kind: "desktop" };
 
 /** Events a socket still has to be sent before live ones: a replay goes out only as fast as the client reads it. */
@@ -216,7 +219,7 @@ const AUTOMATION_RUNS_KEPT = 50;
 
 /**
  * helmd: one Bun process per pod serving the canonical RPC API, live event
- * stream (WebSocket), MCP server, Android / Chrome companions, webhooks,
+ * stream (WebSocket), MCP server, Android companion, Ardia plugin, webhooks,
  * and the mesh, on top of the embedded `@helm/core`.
  */
 export class HelmDaemon {
@@ -258,7 +261,7 @@ export class HelmDaemon {
   readonly meshPeers: MeshPeerStore;
   /** `<dataDir>/pods.json`, shared with Desktop on this machine. */
   readonly sharedPods: SharedPodConfigStore;
-  readonly extHub: ExtensionHub;
+  readonly ardiaHub: ArdiaHub;
   readonly appLink: AppLink;
   readonly playwright: PlaywrightPod;
   readonly webApps: WebAppsStore;
@@ -415,7 +418,7 @@ export class HelmDaemon {
     this.cli = new CliRunner(persistent ? join(this.config.dataDir, "clis.json") : undefined);
     this.android = new AndroidCommandQueue(() => this.core.clock());
 
-    this.extHub = new ExtensionHub({
+    this.ardiaHub = new ArdiaHub({
       podId: this.core.podId,
       tokens: () => [this.config.chromeToken, this.config.ownerToken, ...(this.config.meshToken ? [this.config.meshToken] : [])],
       logger: this.logger,
@@ -441,7 +444,7 @@ export class HelmDaemon {
     });
     this.browser = new BrowserRouter({
       podId: this.core.podId,
-      hub: this.extHub,
+      hub: this.ardiaHub,
       playwright: this.playwright,
       cdpBrowser: this.cdpBrowser,
       peers: () => this.mesh,
@@ -650,7 +653,7 @@ export class HelmDaemon {
       browser: this.browser,
       cdpBrowser: this.cdpBrowser,
       webApps: this.webApps,
-      extHub: this.extHub,
+      ardiaHub: this.ardiaHub,
       mcp: this.mcpClients,
       cli: this.cli,
       android: this.android,
@@ -1405,7 +1408,7 @@ export class HelmDaemon {
     this.github.stop();
     this.memoryWriter.stop();
     this.chatTitler.stop();
-    this.extHub.shutdown();
+    this.ardiaHub.shutdown();
     this.appLink.shutdown();
     this.studio.jobs.stop();
     await this.t3McpWatcher.stop();
@@ -1436,9 +1439,13 @@ export class HelmDaemon {
       return new Response("Expected WebSocket upgrade", { status: 426 });
     }
     if (url.pathname === "/ws/chrome-ext") {
-      if (!isAllowedOrigin(req.headers.get("origin"), this.config, { chromeExtension: true })) return new Response("Forbidden origin", { status: 403 });
-      // Authentication happens in the `hello` frame (pairing token).
-      if (server.upgrade(req, { data: { kind: "chrome" } })) return undefined;
+      // The plugin of Helm in Ardia. The address keeps its old name: an Ardia that was open during an update still runs the plugin that dials it.
+      const origin = req.headers.get("origin");
+      // Helm's Chrome extension is gone. One that is still installed, when told no (wsOpen), stops dialling until Chrome starts its worker again; after a 403 it would keep retrying.
+      const retired = !!origin?.startsWith("chrome-extension://");
+      if (!retired && !isAllowedOrigin(origin, this.config)) return new Response("Forbidden origin", { status: 403 });
+      // Authentication happens in the `hello` frame.
+      if (server.upgrade(req, { data: { kind: retired ? "retired" : "ardia" } })) return undefined;
       return new Response("Expected WebSocket upgrade", { status: 426 });
     }
     if (url.pathname === "/ws/desktop") {
@@ -1496,8 +1503,13 @@ export class HelmDaemon {
   }
 
   private wsOpen(ws: ServerWebSocket<WsData>): void {
-    if (ws.data.kind === "chrome") {
-      this.extHub.open(ws as unknown as HubSocket);
+    if (ws.data.kind === "retired") {
+      ws.send(JSON.stringify({ type: "auth_failed", reason: RETIRED_EXTENSION } satisfies ArdiaMessage));
+      ws.close(4004, "auth");
+      return;
+    }
+    if (ws.data.kind === "ardia") {
+      this.ardiaHub.open(ws as unknown as HubSocket);
       return;
     }
     if (ws.data.kind === "desktop") {
@@ -1509,8 +1521,9 @@ export class HelmDaemon {
 
   private wsMessage(ws: ServerWebSocket<WsData>, message: string | Buffer): void {
     const data = ws.data;
-    if (data.kind === "chrome") {
-      this.extHub.message(ws as unknown as HubSocket, message);
+    if (data.kind === "retired") return;
+    if (data.kind === "ardia") {
+      this.ardiaHub.message(ws as unknown as HubSocket, message);
       return;
     }
     if (data.kind === "desktop") {
@@ -1566,7 +1579,8 @@ export class HelmDaemon {
 
   private wsClose(ws: ServerWebSocket<WsData>): void {
     const data = ws.data;
-    if (data.kind === "chrome") this.extHub.close(ws as unknown as HubSocket);
+    if (data.kind === "retired") return;
+    if (data.kind === "ardia") this.ardiaHub.close(ws as unknown as HubSocket);
     else if (data.kind === "desktop") this.appLink.close(ws as unknown as LinkSocket);
     else {
       data.unsub?.();
@@ -1645,7 +1659,7 @@ export class HelmDaemon {
         runs: active.map((r) => ({ id: r.id, agentId: r.agentId, status: r.status, costUsd: r.estimatedCostUsd })),
         browser: {
           capabilities: this.browser.localCapabilities(),
-          chromeExtension: this.extHub.status(),
+          ardia: this.ardiaHub.status(),
           managedPlaywright: { available: this.cdpBrowser.available || this.playwright.available, running: this.cdpBrowser.running || this.playwright.running },
         },
         peers: this.mesh.peerStates(),

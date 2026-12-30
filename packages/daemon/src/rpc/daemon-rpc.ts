@@ -100,14 +100,14 @@ export const DaemonMethods = {
     return {
       podId: d.core.podId,
       capabilities: d.browser.localCapabilities(),
-      chrome: d.extHub.status(),
-      tabs: d.extHub.tabs(),
+      ardia: d.ardiaHub.status(),
+      tabs: d.ardiaHub.tabs(),
       managed: { available: cdp.available || playwright, running: d.cdpBrowser.running || d.playwright.running },
       peers: d.mesh.browserPeers(),
     };
   }),
   "browser.stop_all": system(DaemonSystemMethods["browser.stop_all"], async (p, d) => {
-    d.extHub.stopAll(p.reason);
+    d.ardiaHub.stopAll(p.reason);
     await Promise.all([d.cdpBrowser.stopAll(p.reason), d.playwright.close(p.reason)]);
     return { ok: true as const };
   }),
@@ -117,10 +117,7 @@ export const DaemonMethods = {
   "browser.tabs.list": system(DaemonSystemMethods["browser.tabs.list"], async (_p, d) => ({
     ...await d.cdpBrowser.detect(), tabs: await d.cdpBrowser.listTabs(), running: d.cdpBrowser.running,
   })),
-  "browser.pairing": system(DaemonSystemMethods["browser.pairing"], (_p, d) => ({
-    token: d.config.chromeToken,
-    endpoint: `${d.url.replace(/^http/, "ws")}/ws/chrome-ext`,
-  })),
+  "browser.pairing": system(DaemonSystemMethods["browser.pairing"], (_p, d) => ({ token: d.config.chromeToken })),
 
   "mcp.servers.list": system(DaemonSystemMethods["mcp.servers.list"], (_p, d) => ({ servers: d.mcpClients.list() })),
   "mcp.servers.register": system(DaemonSystemMethods["mcp.servers.register"], (p, d) => ({ server: d.mcpClients.register(p) })),

@@ -1,7 +1,6 @@
 /**
- * `Page.captureScreenshot` parameters for the images agents look at, shared by helmd's CDP
- * browser and the Chrome extension. Models shrink large images anyway, so a
- * capture is a JPEG with one image pixel per CSS pixel instead of a full Retina PNG.
+ * `Page.captureScreenshot` parameters for the images agents look at in helmd's own browser.
+ * Models shrink large images anyway, so a capture is a JPEG with one image pixel per CSS pixel instead of a full Retina PNG.
  */
 export const AGENT_SCREENSHOT = { mimeType: "image/jpeg", format: "jpeg", quality: 80 } as const;
 

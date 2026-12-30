@@ -15,7 +15,7 @@ A local-first, flagship-model-first AI agent platform and team LLM proxy for ind
 | **Desktop + local daemon** | macOS (Apple Silicon), Linux (`x86_64` AppImage / `.deb`) | The Helm app with its bundled `helmd`, Helm in the Ardia browser + shell `helm` CLI | [Install Desktop](#install-macos--linux) · [Installation guide](docs/installation.md#desktop--local-daemon) |
 | **CLI / daemon-only & headless Linux** | Linux (`x86_64` & `arm64`), macOS (Apple Silicon), Windows ([`x64`](docs/installation.md#windows-x64)) | Single `helm` / `helmd` binary, zero GUI deps — use `helm hub ...` standalone or run headless `helm d` | [Headless / CLI-only](#cli-only--headless-linux) · [Installation guide](docs/installation.md#cli--daemon-only--headless-linux) |
 | **Helm Hub client (coding CLIs)** | Any machine with `helm` CLI | Route `claude`, `codex`, `agy` (Antigravity), and OpenAI-compatible / OpenCode CLIs through `/p/<slug>` with live model discovery & budget tracking | [Helm Hub guide](docs/helm-hub.md) |
-| **Multi-machine Mesh & companions** | macOS, Linux, Windows, Android APK, Chrome extension | Sync tasks, threads, memory, and browser automation across pods over Tailscale | [Mesh & Pods guide](docs/mesh-and-pods.md) |
+| **Multi-machine Mesh & companions** | macOS, Linux, Windows, Android APK | Sync tasks, threads, memory, and browser automation across pods over Tailscale | [Mesh & Pods guide](docs/mesh-and-pods.md) |
 | **Self-hosting Helm Hub** | Docker (Linux / cloud VM) | Team gateway with built-in OAuth providers, 5h/weekly USD limits, quota stats & web dashboard | [Hub deployment guide](deploy/hub/README.md) |
 
 ## Install (macOS & Linux)
@@ -39,10 +39,10 @@ curl -fsSL https://raw.githubusercontent.com/sudhanshug16/helm/master/scripts/in
 Common flags:
 - `--bin-dir /usr/local/bin` — install system-wide (default is `~/.local/bin`; add `export PATH="$HOME/.local/bin:$PATH"` if needed)
 - `--version v0.1.125` — pin an exact release
-- `--desktop-only`, `--deb` (Debian/Ubuntu `.deb`), `--with-chrome-ext` — customize Desktop installs
+- `--desktop-only`, `--deb` (Debian/Ubuntu `.deb`) — customize Desktop installs
 - Private forks/mirrors: pass `GH_TOKEN` / `GITHUB_TOKEN` or sign in with `gh auth login`.
 
-Android sideload APKs, standalone `helmd` archives (also for Windows), and the Chrome extension ZIP are published on the [latest GitHub Release](https://github.com/sudhanshug16/helm/releases/latest).
+Android sideload APKs and standalone `helmd` archives (also for Windows) are published on the [latest GitHub Release](https://github.com/sudhanshug16/helm/releases/latest).
 
 See [docs/installation.md](docs/installation.md) for the complete platform matrix, systemd setup, Kubernetes `helm` collision handling, updates, and uninstall instructions.
 
@@ -77,12 +77,11 @@ See [docs/helm-hub.md](docs/helm-hub.md) for every provider (`/p/<slug>`), codin
 | [docs/one-assistant.md](docs/one-assistant.md) | Chats, Ask Helm, projects and background work |
 | [docs/installation.md](docs/installation.md) | All platforms, Desktop vs CLI-only / headless Linux (`x86_64` & `arm64`), PATH & Kubernetes `helm` safety, systemd, updates & telemetry |
 | [docs/helm-hub.md](docs/helm-hub.md) | Built-in providers (`/p/<slug>`), Claude / Codex / Antigravity (`agy`) / OpenAI-compatible (OpenCode) setup, headless OAuth, live model discovery & 5h/weekly USD budgets |
-| [docs/mesh-and-pods.md](docs/mesh-and-pods.md) | Tailscale mesh, `helm join`, headless pods, Android sideload APK, and Chrome Companion |
+| [docs/mesh-and-pods.md](docs/mesh-and-pods.md) | Tailscale mesh, `helm join`, headless pods, and Android sideload APK |
 | [deploy/hub/README.md](deploy/hub/README.md) | Self-hosting Helm Hub with Docker Compose, admin dashboard, and backups |
 | [packages/daemon/README.md](packages/daemon/README.md) | Daemon internals, ACP harnesses, RPC / MCP / webhook endpoints, and environment variables |
 | [docs/studio/first-slice.md](docs/studio/first-slice.md) | Helm Apps (Studio) builder guide |
 | [apps/mobile/README.md](apps/mobile/README.md) | Helm Mobile & Android Control Bridge |
-| [apps/chrome-extension/README.md](apps/chrome-extension/README.md) | Chrome Companion extension |
 
 ## ACP harnesses: zero API keys
 
@@ -128,7 +127,6 @@ packages/
 apps/
   desktop/          The Helm app (Electron, bundles `helmd`), Helm's pages (React) and the Ardia plugin
   mobile/           Expo / React Native Android sideload app
-  chrome-extension/ Chrome Companion extension
 deploy/
   hub/              Docker Compose deployment for self-hosted Helm Hub
 docs/               Installation, Ardia, Helm Hub, Mesh, and Studio guides

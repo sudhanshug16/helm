@@ -23,7 +23,7 @@ const opened = () => { try { return readFileSync(`${runDir}/opened`, "utf8").tri
 const composer = (item) => item.url.startsWith("data:text/html");
 const link = async () => (await fetch(`${HELM}/api/desktop/status`)).json();
 /** The plugin talks to helmd. */
-const pluginIn = async () => (await rpc("browser.status")).chrome.sessions.some((item) => item.browser === "helm-ardia");
+const pluginIn = async () => (await rpc("browser.status")).ardia.connected;
 const settingsTab = async () => (await app.tabs()).find((tab) => tab.url.includes("section:settings"));
 
 await suite([
@@ -72,8 +72,7 @@ await suite([
     assert.ok(answer >= 400, String(answer)); assert.deepEqual(await windows(), ["background.html"]);
   }],
   ["agents only get Ardia's tabs, never one of the app's", async () => {
-    const browsers = (await rpc("browser.status")).chrome.sessions.map((item) => item.browser);
-    assert.ok(browsers.includes("helm-ardia")); assert.ok(!browsers.includes("helm-electron"));
+    assert.equal((await rpc("browser.status")).ardia.sessions.length, 1);
   }],
   ["a chat's new message stays unread while only the app's hidden page runs", async () => {
     await seed({ op: "say", id: ids.budget, text: "One more thing." }); await sleep(1200); assert.ok(await unread(ids.budget) > 0);

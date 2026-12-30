@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState, type CSSProperties } from "react";
 import {
-  Activity, ArrowUpRight, BookOpen, Bot, Brain, Check, Chrome, Cloud, Copy, Cpu, Download, Globe, KeyRound, Laptop, Lock, Mic, MoonStar, Plug, Plus, RefreshCw, Repeat, Server, Settings2, SlidersHorizontal, Square, X,
+  Activity, AppWindow, ArrowUpRight, BookOpen, Bot, Brain, Check, Cloud, Copy, Cpu, Download, Globe, KeyRound, Laptop, Lock, Mic, MoonStar, Plug, Plus, RefreshCw, Repeat, Server, Settings2, SlidersHorizontal, Square, X,
   type LucideIcon,
 } from "lucide-react";
 import { isSyncActive, isTerminalRunStatus, type AgentRun, type DaemonSystemOutput, type MeshPeerState, type PeerSyncProgress, type PodNode } from "@helm/protocol";
@@ -39,7 +39,7 @@ function Kpi({ label, value, detail, tone }: { label: string; value: string; det
 type MeshStatus = DaemonSystemOutput<"mesh.status">;
 type JoinInfo = DaemonSystemOutput<"mesh.join_info">;
 
-const browserLabel = { chrome_extension: "Chrome", managed_playwright: "Playwright" } as const;
+const browserLabel = { chrome_extension: "Ardia", managed_playwright: "Playwright" } as const;
 const podTone = (status?: PodNode["status"]): Tone => status === "online" ? "ok" : status === "degraded" ? "warn" : "quiet";
 
 interface PodRow {
@@ -247,14 +247,14 @@ export function PodsPanel() {
       })}
         {rows.length <= 1 && <div className="flex flex-col items-start gap-2 px-4 py-4">
           <p className="text-sm text-fg-2">Running solo.</p>
-          <p className="text-xs text-fg-3">Add another pod (a laptop, a server on Tailscale) to share tasks, agents and memory, and to fail browser work over to its Chrome.</p>
+          <p className="text-xs text-fg-3">Add another pod (a laptop, a server on Tailscale) to share tasks, agents and memory, and to fail browser work over to its Ardia.</p>
           <button className="btn mt-1 h-7 px-2.5 text-xs" onClick={() => setAdding(true)}><Plus size={12} /> Add pod</button>
         </div>}
       </div>
       <div className="flex flex-col gap-3 p-4">
         {browserStatus ? <>
-          <div className="flex items-center gap-3"><Chrome size={15} className="text-fg-3" /><span className="flex-1 text-sm">Chrome extension</span>
-            <Pill tone={browserStatus.chrome.connected ? "ok" : "quiet"}>{browserStatus.chrome.connected ? `Connected · ${browserStatus.chrome.delegatedTabs} delegated` : "Not connected"}</Pill></div>
+          <div className="flex items-center gap-3"><AppWindow size={15} className="text-fg-3" /><span className="flex-1 text-sm">Ardia</span>
+            <Pill tone={browserStatus.ardia.connected ? "ok" : "quiet"}>{browserStatus.ardia.connected ? `Connected · ${browserStatus.ardia.delegatedTabs} ${browserStatus.ardia.delegatedTabs === 1 ? "tab" : "tabs"} open to agents` : "Not connected"}</Pill></div>
           <div className="flex items-center gap-3"><Cpu size={15} className="text-fg-3" /><span className="flex-1 text-sm">Managed Playwright</span>
             <Pill tone={browserStatus.managed.running ? "ok" : browserStatus.managed.available ? "info" : "quiet"}>{browserStatus.managed.running ? "Running" : browserStatus.managed.available ? "Available" : "Unavailable"}</Pill></div>
           {browserStatus.peers.length > 0 && <div className="flex items-center gap-3"><Globe size={15} className="text-fg-3" /><span className="flex-1 text-sm">Peer browsers</span>

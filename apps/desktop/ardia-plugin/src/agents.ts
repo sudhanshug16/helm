@@ -157,6 +157,8 @@ async function act(request: { id: string; tabId: number; action: Step; timeoutMs
 
 async function hear(raw: string) {
   const frame = JSON.parse(raw);
+  // Nothing is done for helmd before it took the token.
+  if (!ready && !String(frame.type).startsWith("auth_")) return;
   switch (frame.type) {
     case "auth_ok":
       ready = true; wait = 1000;

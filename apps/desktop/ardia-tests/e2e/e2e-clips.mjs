@@ -71,7 +71,7 @@ async function record() {
 let first, clipsTab;
 /** Ardia sometimes needs a restart to see a plugin that was just added (e2e-app.mjs has more on that). */
 async function pluginIn() {
-  const there = async () => (await rpc("browser.status")).chrome.sessions.some((item) => item.browser === "helm-ardia");
+  const there = async () => (await rpc("browser.status")).ardia.connected;
   await until("added by the app", () => existsSync(`${app.dir}/data/config/plugins/helm/plugin.json`), 15000);
   try { await until("plugin", there, 4000); } catch {
     run("ardia-scratch", ["stop", app.name], { KEEPX: "1" }); run("ardia-scratch", ["start", app.name], { BARE: "1" });

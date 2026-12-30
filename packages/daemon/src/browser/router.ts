@@ -1,7 +1,7 @@
 import { z } from "zod";
 import { BrowserAction, newId, type BrowserActionResult, type BrowserCapability, type PodId } from "@helm/protocol";
 import type { Logger } from "../util/log";
-import { BrowserError, type ExtensionHub } from "./extension-hub";
+import { BrowserError, type ArdiaHub } from "./ardia-hub";
 import type { CdpBrowserPod } from "./cdp-browser";
 import type { PlaywrightPod } from "./playwright-pod";
 
@@ -49,7 +49,7 @@ const isStopped = (error: unknown): boolean => error instanceof BrowserError && 
 
 /**
  * Declarative browser requests routed across the mesh: local preferred
- * capability first (user's delegated Chrome tab or managed Playwright), then
+ * capability first (a tab agents may use in Ardia, or the managed browser), then
  * any healthy peer advertising the needed capability. Human takeover is a
  * terminal, non-failover outcome — the human is driving that tab.
  */
@@ -57,7 +57,7 @@ export class BrowserRouter {
   constructor(
     private readonly opts: {
       podId: PodId;
-      hub: ExtensionHub;
+      hub: ArdiaHub;
       playwright: PlaywrightPod;
       cdpBrowser?: CdpBrowserPod;
       peers: () => BrowserPeerDirectory | undefined;
@@ -126,7 +126,7 @@ export class BrowserRouter {
 
     if (!req.noForward && !req.affinityPodId && req.tabId === undefined) {
       const peers = (this.opts.peers()?.browserPeers() ?? []).filter((p) => p.browsers.some((b) => wanted.includes(b)));
-      // Prefer peers with the user's real Chrome when the mode allows it.
+      // Prefer peers where Ardia is connected when the mode allows it.
       peers.sort((a, b) => Number(b.browsers.includes("chrome_extension")) - Number(a.browsers.includes("chrome_extension")));
       for (const peer of peers) {
         try {
@@ -143,9 +143,9 @@ export class BrowserRouter {
 
   private async runLocal(cap: BrowserCapability, req: z.output<typeof BrowserRouteRequest>): Promise<Omit<BrowserRouteResult, "attempts">> {
     if (cap === "chrome_extension") {
-      if (!this.opts.hub.connected) throw new BrowserError("no Chrome extension connected", "no_session");
+      this.opts.hub.assertConnected();
       const tab = this.opts.hub.pickTab(req.tabId);
-      if (!tab) throw new BrowserError(req.tabId !== undefined ? `tab ${req.tabId} is not delegated` : "no delegated Chrome tab", "no_tab");
+      if (!tab) throw new BrowserError(req.tabId !== undefined ? `tab ${req.tabId} is not delegated` : "no tab in Ardia is open to agents: open one with helm_browser_open, mode user-chrome", "no_tab");
       if (tab.paused) throw new BrowserError("Human takeover is active on this tab", "human_takeover");
       const result = await this.opts.hub.action({
         tabId: tab.tabId,

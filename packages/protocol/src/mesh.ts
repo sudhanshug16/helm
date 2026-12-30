@@ -6,6 +6,10 @@ import { BrowserActionId, CommandId, OpId, PodId, RunId } from "./ids";
 /* Pods                                                                     */
 /* ------------------------------------------------------------------------ */
 
+/**
+ * `chrome_extension` is the browser the person uses, Ardia. Computers tell each other these names and refuse ones they
+ * don't know, so the name stays from when that was Chrome with an extension.
+ */
 export const BrowserCapability = z.enum(["chrome_extension", "managed_playwright"]);
 export type BrowserCapability = z.infer<typeof BrowserCapability>;
 
@@ -223,7 +227,7 @@ export type OpLogEntry = z.infer<typeof OpLogEntry>;
 export const GENESIS_HASH = "0".repeat(64);
 
 /* ------------------------------------------------------------------------ */
-/* Browser control (helmd <-> apps/chrome-extension over WebSocket)         */
+/* Browser control (helmd <-> Helm's plugin in Ardia over WebSocket)        */
 /* ------------------------------------------------------------------------ */
 
 export const BrowserTabInfo = z.object({
@@ -308,36 +312,36 @@ export const BrowserActionResult = z.object({
 });
 export type BrowserActionResult = z.infer<typeof BrowserActionResult>;
 
-export const CHROME_EXT_PROTOCOL_VERSION = 1;
+export const ARDIA_PROTOCOL_VERSION = 1;
 
 /** `hello.browser` of Helm's plugin in the Ardia browser. It shares only tabs agents opened or the owner handed over. */
 export const HELM_ARDIA_BROWSER = "helm-ardia";
 
-/** Every frame on the helmd <-> extension socket. Comments mark which side sends each frame. */
-export const ChromeExtMessage = z.discriminatedUnion("type", [
-  // ext -> helmd
+/** Every frame on the socket between helmd and Helm's plugin in Ardia. Comments mark which side sends each frame. */
+export const ArdiaMessage = z.discriminatedUnion("type", [
+  // plugin -> helmd
   z.object({
     type: z.literal("hello"),
     protocolVersion: z.number().int(),
+    /** The plugin's version. The name is older than the plugin. */
     extensionVersion: z.string(),
     browser: z.string(),
-    profileLabel: z.string().optional(),
-    /** Pairing token issued by helmd (shown in the desktop app). */
+    /** From `browser.pairing`. */
     token: z.string().min(1),
   }),
-  // helmd -> ext
+  // helmd -> plugin
   z.object({ type: z.literal("auth_ok"), podId: PodId, sessionId: z.string() }),
   z.object({ type: z.literal("auth_failed"), reason: z.string() }),
   // both directions
   z.object({ type: z.literal("ping"), nonce: z.string() }),
   z.object({ type: z.literal("pong"), nonce: z.string() }),
-  // ext -> helmd (user delegated a tab from the extension UI)
+  // plugin -> helmd: agents may use this tab, or something about it changed
   z.object({ type: z.literal("delegate_tab"), tab: BrowserTabInfo }),
-  // ext -> helmd: the user took the tab back, or it closed
+  // plugin -> helmd: the user took the tab back, or it closed
   z.object({ type: z.literal("revoke_tab"), tabId: z.number().int(), reason: z.string().optional() }),
-  // helmd -> ext
+  // helmd -> plugin
   z.object({ type: z.literal("action"), request: BrowserActionRequest }),
-  // ext -> helmd
+  // plugin -> helmd
   z.object({ type: z.literal("action_result"), result: BrowserActionResult }),
   // both: agent asks human to take over (captcha / login), or human grabbed control
   z.object({
@@ -350,14 +354,14 @@ export const ChromeExtMessage = z.discriminatedUnion("type", [
   // both: emergency stop — cancel in-flight actions and revoke all delegations
   z.object({ type: z.literal("stop_all"), reason: z.string().optional() }),
   z.object({ type: z.literal("error"), message: z.string(), requestId: z.string().optional() }),
-  // helmd -> ext: open a tab for an agent (Ardia only). Background unless `activate`.
+  // helmd -> plugin: open a tab for an agent. Background unless `activate`.
   z.object({
     type: z.literal("open_tab"),
     requestId: z.string(),
     url: z.string().optional(),
     activate: z.boolean().optional(),
   }),
-  // ext -> helmd
+  // plugin -> helmd
   z.object({
     type: z.literal("open_tab_result"),
     requestId: z.string(),
@@ -365,12 +369,12 @@ export const ChromeExtMessage = z.discriminatedUnion("type", [
     tab: BrowserTabInfo.optional(),
     error: z.string().optional(),
   }),
-  // helmd -> ext: close a tab an agent opened (the owner's own tabs are refused)
+  // helmd -> plugin: close a tab an agent opened (the owner's own tabs are refused)
   z.object({ type: z.literal("close_tab"), requestId: z.string(), tabId: z.number().int() }),
-  // ext -> helmd
+  // plugin -> helmd
   z.object({ type: z.literal("close_tab_result"), requestId: z.string(), ok: z.boolean(), error: z.string().optional() }),
 ]);
-export type ChromeExtMessage = z.infer<typeof ChromeExtMessage>;
+export type ArdiaMessage = z.infer<typeof ArdiaMessage>;
 
 /* ------------------------------------------------------------------------ */
 /* Android control (helmd <-> packages/android-control)                     */

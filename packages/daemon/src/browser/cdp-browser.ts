@@ -4,7 +4,7 @@ import { AGENT_SCREENSHOT, agentScreenshotParams, type ScreenshotMetrics } from 
 import { SNAPSHOT_SCRIPT } from "../../../../apps/desktop/ardia-plugin/src/shared/aria-snapshot";
 import { keyChord } from "../../../../apps/desktop/ardia-plugin/src/shared/cdp-input";
 import { detectChromiumBinary, launchChromium, type CdpEvent, type CdpTransport } from "./cdp-transport";
-import { BrowserError } from "./extension-hub";
+import { BrowserError } from "./ardia-hub";
 import type { WebAppsStore } from "./web-apps";
 
 export { chromiumArgs, detectChromiumBinary, type CdpTransport, type CdpEvent } from "./cdp-transport";
@@ -38,7 +38,7 @@ function navigationUrl(raw: string): string {
 
 export class CdpBrowserPod {
   private readonly tabs = new Map<number, Tab>();
-  // Keep pod tab IDs separate from ordinary Chrome extension and Playwright tab IDs.
+  // Keep pod tab IDs separate from Playwright tab IDs.
   private nextTabId = 1_000_000_000;
   private detection?: Detection;
   private transport?: CdpTransport;

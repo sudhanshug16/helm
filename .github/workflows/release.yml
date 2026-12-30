@@ -54,7 +54,6 @@ jobs:
       should_release: ${{ steps.meta.outputs.should_release }}
       sha: ${{ steps.meta.outputs.sha }}
       version: ${{ steps.meta.outputs.version }}
-      numeric: ${{ steps.meta.outputs.numeric }}
       tag: ${{ steps.meta.outputs.tag }}
       prerelease: ${{ steps.meta.outputs.prerelease }}
       publish: ${{ steps.meta.outputs.publish }}
@@ -121,7 +120,6 @@ jobs:
           {
             echo "should_release=true"
             echo "version=$version"
-            echo "numeric=${version%%-*}"
             echo "tag=v$version"
             echo "prerelease=$prerelease"
             echo "publish=$publish"
@@ -251,64 +249,6 @@ jobs:
         run: |
           unzip -q "archives/helmd-$VERSION-windows-x64.zip" -d helmd
           scripts/release/smoke-helmd.sh helmd/helmd.exe "$VERSION"
-
-  release-chrome-extension:
-    name: Chrome extension
-    needs: prepare
-    if: needs.prepare.outputs.should_release == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    env:
-      VERSION: ${{ needs.prepare.outputs.version }}
-      NUMERIC_VERSION: ${{ needs.prepare.outputs.numeric }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          ref: ${{ needs.prepare.outputs.sha }}
-
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: ${{ env.BUN_VERSION }}
-
-      - name: Cache Bun install cache
-        uses: actions/cache@v6
-        with:
-          path: ~/.bun/install/cache
-          key: bun-${{ runner.os }}-${{ env.BUN_VERSION }}-${{ hashFiles('bun.lock') }}
-          restore-keys: bun-${{ runner.os }}-${{ env.BUN_VERSION }}-
-
-      - name: Install dependencies
-        run: bun install --frozen-lockfile
-
-      - name: Build
-        run: bun run --cwd apps/chrome-extension build
-
-      # Chrome requires a purely numeric `version`; the full semver goes in `version_name`.
-      - name: Stamp manifest version
-        working-directory: apps/chrome-extension/dist
-        run: |
-          bun -e '
-            const path = "manifest.json";
-            const manifest = await Bun.file(path).json();
-            manifest.version = process.env.NUMERIC_VERSION;
-            manifest.version_name = process.env.VERSION;
-            await Bun.write(path, JSON.stringify(manifest, null, 2) + "\n");
-          '
-          cat manifest.json
-
-      - name: Package
-        run: |
-          mkdir -p release-assets
-          zip_path="$PWD/release-assets/helm-chrome-extension-$VERSION.zip"
-          (cd apps/chrome-extension/dist && zip -r -X "$zip_path" .)
-          unzip -l "$zip_path"
-          (cd release-assets && sha256sum "helm-chrome-extension-$VERSION.zip" > "helm-chrome-extension-$VERSION.zip.sha256" && cat ./*.sha256)
-
-      - uses: actions/upload-artifact@v7
-        with:
-          name: release-chrome-extension
-          path: release-assets/*
-          if-no-files-found: error
 
   # Desktop (linux-x64) runs on ubuntu-22.04. Desktop (darwin-arm64) uses macos-15-intel to avoid
   # GitHub's macOS arm64 runner queue congestion (signIgnore + ULFO keep builds ~3m; swiftc + bun
@@ -717,7 +657,7 @@ jobs:
 
   publish-release:
     name: Publish GitHub Release
-    needs: [prepare, release-daemon, verify-windows, release-chrome-extension, release-desktop, release-android]
+    needs: [prepare, release-daemon, verify-windows, release-desktop, release-android]
     # `verify-macos` is not in `needs`: GitHub can take 15 minutes to give up on finding an Apple Silicon runner, and a
     # newer push cancels a release that is still waiting. The first step waits for it, but not for a runner.
     if: needs.prepare.outputs.should_release == 'true' && needs.prepare.outputs.publish == 'true'

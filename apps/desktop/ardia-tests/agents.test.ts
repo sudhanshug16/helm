@@ -1,4 +1,5 @@
 import { expect, test } from "bun:test";
+import { Window } from "happy-dom";
 import { LARGEST_PICTURE, checkAddress, isClipboardChord, runStep, type Page } from "../ardia-plugin/src/agent-actions";
 
 const HELM = ["http://helm.localhost:4242", "http://127.0.0.1:4242"];
@@ -107,4 +108,81 @@ test("going back to a file is refused before the page moves", async () => {
 test("answering a dialog when none is open says so", async () => {
   const none = page(() => { throw new Error("No dialog is showing"); });
   await expect(runStep({ kind: "dialog", accept: false }, none.made)).rejects.toThrow("No JavaScript dialog is open on this tab");
+});
+
+/** A page made of real elements, where the scripts of a step really run. */
+function realPage(html: string) {
+  const window = new Window({ url: "https://a.test/" }), { document } = window;
+  document.body.innerHTML = html;
+  (window.Element.prototype as any).getClientRects = () => [{}];
+  const made = page((method, { expression }) => {
+    if (method === "Page.getLayoutMetrics") return metrics();
+    if (method !== "Runtime.evaluate") return {};
+    // Only the element's own place on screen is made up.
+    if (expression.includes("return point")) return value({ x: 5, y: 6 });
+    try { return { result: { value: new Function("document", "location", "CSS", "HTMLSelectElement", "HTMLInputElement", "HTMLTextAreaElement", "Element", "Event", `return ${expression}`)(document, window.location, { escape: (text: string) => text.replace(/[^\w-]/g, "\\$&") }, window.HTMLSelectElement, window.HTMLInputElement, window.HTMLTextAreaElement, window.Element, window.Event) } }; }
+    catch (error) { return { exceptionDetails: { text: "Uncaught", exception: { description: String(error) } } }; }
+  });
+  return { ...made, document };
+}
+const SECRET_INPUTS = ['type="password"', 'type="PASSWORD"', 'type="text" autocomplete="current-password"', 'autocomplete="new-password"', 'autocomplete="one-time-code"', 'autocomplete="cc-number"', 'autocomplete="billing cc-csc"'].map((attributes) => `<input data-helm-ref="e1" ${attributes}>`);
+const SECRET_SELECT = '<select data-helm-ref="e1" autocomplete="cc-exp-month"><option>1</option><option>2</option></select>';
+const SECRET_FIELDS = [...SECRET_INPUTS, SECRET_SELECT, ...["one-time-code", "cc-number"].map((name) => `<textarea data-helm-ref="e1" autocomplete="${name}"></textarea>`)];
+
+test("password, one-time-code, card and file fields and download links are the person's, and nothing is sent to them", async () => {
+  for (const field of [...SECRET_FIELDS, '<input data-helm-ref="e1" type="file">', '<a data-helm-ref="e1" href="/x" download>Get</a>'])
+    for (const step of [{ kind: "type", ref: "e1", text: "x" }, { kind: "click", ref: "e1" }, { kind: "hover", ref: "e1" }, { kind: "press", key: "a", ref: "e1" }]) {
+      const one = realPage(field);
+      await expect(runStep(step, one.made)).rejects.toThrow("This element requires human takeover");
+      expect(one.names()).toEqual(["Runtime.evaluate"]);
+    }
+  const plain = realPage('<input data-helm-ref="e1" autocomplete="email">');
+  await runStep({ kind: "type", ref: "e1", text: "me@a.test", submit: true }, plain.made);
+  expect(plain.calls.find(([method]) => method === "Input.insertText")![1]).toEqual({ text: "me@a.test" });
+});
+
+test("a choice in a card field is the person's and stays as it is; any other choice is made", async () => {
+  const card = realPage(SECRET_SELECT), choice = () => (card.document.querySelector("select") as any).value;
+  await expect(runStep({ kind: "select", ref: "e1", value: "2" }, card.made)).rejects.toThrow("This element requires human takeover");
+  expect(choice()).toBe("1");
+  const plain = realPage(SECRET_SELECT.replace("cc-exp-month", "country"));
+  await runStep({ kind: "select", ref: "e1", value: "2" }, plain.made);
+  expect((plain.document.querySelector("select") as any).value).toBe("2");
+});
+
+test("no picture is taken of a page that shows a password, code or card field", async () => {
+  for (const field of SECRET_FIELDS) await expect(runStep({ kind: "screenshot" }, realPage(`<form>${field}</form>`).made)).rejects.toThrow("This page requires human takeover");
+  expect(await runStep({ kind: "screenshot" }, realPage('<input autocomplete="email">').made)).toMatchObject({ screenshot: { base64: "x" } });
+});
+
+test("an agent can't send DevTools commands or scripts of its own", async () => {
+  for (const kind of ["cdp", "evaluate", "Network.getCookies", "upload"]) {
+    const raw = page();
+    await expect(runStep({ kind, method: "Network.getCookies", expression: "1" } as any, raw.made)).rejects.toThrow("is not supported in Ardia");
+    expect(raw.calls).toEqual([]);
+  }
+  // What it writes stays text inside the page scripts.
+  const escape = `x') + (globalThis.__ran = true) + ('"\\`;
+  const one = realPage('<select data-helm-ref="e1"><option>A</option></select>');
+  await expect(runStep({ kind: "click", ref: escape }, one.made)).rejects.toThrow();
+  await expect(runStep({ kind: "select", ref: "e1", value: escape }, one.made)).rejects.toThrow("No enabled option");
+  expect(new Set(one.names())).toEqual(new Set(["Runtime.evaluate"]));
+  expect((globalThis as any).__ran).toBeUndefined();
+});
+
+test("hovering only moves the mouse", async () => {
+  const one = realPage('<button data-helm-ref="e1">Go</button>');
+  await runStep({ kind: "hover", ref: "e1" }, one.made);
+  expect(one.calls.filter(([method]) => method.startsWith("Input."))).toEqual([["Input.dispatchMouseEvent", { x: 5, y: 6, type: "mouseMoved", button: "none", buttons: 0 }]]);
+  await expect(runStep({ kind: "hover", ref: "e9" }, one.made)).rejects.toThrow("Unknown ref. Take a fresh ARIA snapshot.");
+});
+
+test("a key goes down and up like a real one, and submitting presses Enter", async () => {
+  const keys = async (step: Parameters<typeof runStep>[0]) => { const one = page(() => value(undefined)); await runStep(step, one.made); return one.calls.filter(([method]) => method === "Input.dispatchKeyEvent").map(([, params]) => params); };
+  const enter = [{ type: "keyDown", key: "Enter", text: "\r", windowsVirtualKeyCode: 13 }, { type: "keyUp", key: "Enter", windowsVirtualKeyCode: 13 }];
+  expect(await keys({ kind: "press", key: "Enter" })).toMatchObject(enter);
+  expect(await keys({ kind: "type", ref: "e1", text: "hi", submit: true })).toMatchObject(enter);
+  expect(await keys({ kind: "press", key: "Backspace" })).toMatchObject([{ type: "rawKeyDown", windowsVirtualKeyCode: 8 }, { type: "keyUp" }]);
+  expect(await keys({ kind: "press", key: "a", ref: "e1" })).toMatchObject([{ type: "keyDown", text: "a", code: "KeyA", windowsVirtualKeyCode: 65 }, { type: "keyUp" }]);
+  expect(await keys({ kind: "press", key: "Control+a" })).toMatchObject([{ type: "rawKeyDown", key: "a", modifiers: 2 }, { type: "keyUp", modifiers: 2 }]);
 });

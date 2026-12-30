@@ -8,7 +8,20 @@ An agent that needs the browser the person is signed in to gets a tab in Ardia.
 agent --helm_browser_open / _action / _close--> helmd --/ws/chrome-ext--> Helm's plugin --ardia/cdp--> the tab
 ```
 
-The plugin speaks the protocol helmd has for its Chrome extension.
+The messages are `ArdiaMessage` in `packages/protocol/src/mesh.ts`, helmd's end is `ArdiaHub`. Helm once had a Chrome extension
+on the same address. The address, the mode name `user-chrome` and the capability name `chrome_extension` are from then. The address
+stays because an Ardia that is open while Helm updates runs the old plugin until it restarts, and the capability because
+computers tell each other that name and refuse one they don't know. An extension that is still installed is told no as soon as
+it connects, whatever token it has. It then stops trying until Chrome starts it again (with the browser, or on a tab change
+after a quiet time), so it still asks now and then until it is removed from Chrome.
+
+## When Ardia isn't connected
+
+- `helm_browser_open` with mode `user-chrome` fails with "Ardia is not connected", who has to do what, and that pages without
+  a login work in `managed-pod`. Nothing is opened somewhere else instead.
+- With mode `auto` it opens the page in helmd's own Chromium, signed out.
+- `helm_browser_action` without a tab, mode `user-chrome`: another of the person's computers whose Ardia is connected does it.
+  When there is none it fails the same way. In `auto`, helmd's own Chromium does it, before any other computer.
 
 ## Which tabs
 
@@ -49,7 +62,7 @@ is used on it again.
 ## What an agent can do
 
 Everything the protocol lists: read the page, click, hover, type, choose, press, scroll, wait, navigate, back, forward,
-reload, screenshot, and answer a dialog. Refused, as in Helm's Chrome extension: typing into or clicking password,
+reload, screenshot, and answer a dialog. Refused: typing into, clicking or choosing in password,
 one-time-code and card fields, and screenshots of a page that shows one, also inside web components and frames of the same
 site. Copy, cut and paste keys are refused: the clipboard is the person's. The page scripts are the ones helmd uses
 for its own browser, so both behave alike.

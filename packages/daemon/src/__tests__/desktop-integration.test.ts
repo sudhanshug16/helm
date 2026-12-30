@@ -32,7 +32,7 @@ test("Desktop HelmClient uses live system RPCs and both clients receive memory e
     await mobile.waitFor((frame) => frame.kind === "hello");
     mobile.send({ kind: "subscribe", topics: ["memory"] });
 
-    expect(await desktop.callSystem("browser.status", {})).toMatchObject({ chrome: { connected: false, delegatedTabs: 0 } });
+    expect(await desktop.callSystem("browser.status", {})).toMatchObject({ ardia: { connected: false, delegatedTabs: 0 } });
     expect(await desktop.callSystem("mcp.servers.list", {})).toEqual({ servers: [] });
     const registration = await desktop.callSystem("mcp.servers.register", {
       id: "fixture", transport: "stdio", command: "unused-test-command",

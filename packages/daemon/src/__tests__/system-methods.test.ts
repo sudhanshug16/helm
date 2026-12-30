@@ -32,6 +32,5 @@ test("MCP server removal and browser controls answer with their typed outputs", 
 
   expect(parse("browser.stop_all", await t.rpc("browser.stop_all", {}))).toEqual({ ok: true });
   const pairing = parse("browser.pairing", await t.rpc("browser.pairing"));
-  expect(pairing.endpoint).toMatch(/^ws:\/\/.+\/ws\/chrome-ext$/);
   expect(typeof pairing.token).toBe("string");
 });

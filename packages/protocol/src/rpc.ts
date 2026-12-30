@@ -375,13 +375,10 @@ export const DaemonSystemMethods = {
   "browser.status": method(Empty, z.object({
     podId: PodId,
     capabilities: z.array(BrowserCapability),
-    chrome: z.object({
+    ardia: z.object({
       connected: z.boolean(),
       sessions: z.array(z.object({
         id: z.string(),
-        browser: z.string().optional(),
-        extensionVersion: z.string().optional(),
-        profileLabel: z.string().optional(),
         tabs: z.number().int(),
       })),
       delegatedTabs: z.number().int(),
@@ -389,9 +386,9 @@ export const DaemonSystemMethods = {
     tabs: z.array(BrowserTabInfo.extend({ sessionId: z.string(), paused: z.boolean() })),
     managed: z.object({ available: z.boolean(), running: z.boolean() }),
     peers: z.array(z.object({ podId: z.string(), baseUrl: z.string(), browsers: z.array(BrowserCapability) })),
-  }), "Browser capabilities and delegated tabs."),
+  }), "Browser capabilities, whether Ardia is connected, and the tabs agents may use there."),
   "browser.stop_all": method(z.object({ reason: z.string().optional() }).default({}), Ok, "Emergency stop: ends running browser steps, revokes all delegations and closes the pod browser's tabs."),
-  "browser.pairing": method(Empty, z.object({ token: z.string(), endpoint: z.string() }), "Chrome companion pairing token and endpoint (owner only)."),
+  "browser.pairing": method(Empty, z.object({ token: z.string() }), "The token Helm's plugin in Ardia signs in to `/ws/chrome-ext` with (owner only)."),
   "browser.apps.list": method(Empty, z.object({ apps: z.array(WebApp) }), "List pinned sidebar Web Apps (synced across pods)."),
   "browser.apps.upsert": method(
     z.object({ app: WebAppUpsertInput }),

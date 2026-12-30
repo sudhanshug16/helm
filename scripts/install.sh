@@ -11,7 +11,6 @@ Install or update Helm on Apple Silicon macOS or Linux (x86_64 desktop + CLI; ar
   --cli-only         Install the helm / helmd CLI & daemon only (alias: --daemon-only)
   --daemon-only      Install the helm / helmd CLI & daemon only
   --desktop-only     Install the desktop app only
-  --with-chrome-ext  Also install the unpacked Chrome extension
   --deb              Install the Linux desktop app with apt-get
   --bin-dir <dir>    Binary directory (default: ~/.local/bin)
   --app-dir <dir>    macOS application directory (default: /Applications)
@@ -260,7 +259,7 @@ install_desktop() {
 }
 
 main() {
-  local version='' tag='' repo=sudhanshug16/helm app_dir='' bin_dir='' mode=both with_chrome=false deb=false
+  local version='' tag='' repo=sudhanshug16/helm app_dir='' bin_dir='' mode=both deb=false
   while (( $# )); do
     case "$1" in
       --version|--bin-dir|--app-dir|--repo)
@@ -283,7 +282,6 @@ main() {
         mode=desktop-only
         shift
         ;;
-      --with-chrome-ext) with_chrome=true; shift ;;
       --deb) deb=true; shift ;;
       -h|--help) usage; return ;;
       *) die "Unknown option: $1. See --help." ;;
@@ -331,7 +329,6 @@ main() {
     fi
     desktop_suffix=amd64.deb
   fi
-  [[ $with_chrome == false ]] || require unzip
 
   # EXIT also runs after a signal, and keeps the disk image mounted only during installation.
   work_dir='' binary_stage='' directory_stage='' directory_target='' mounted_at='' marker_stage=''
@@ -344,7 +341,7 @@ main() {
   [[ -z $version ]] || tag="v$version"
   resolve_release
 
-  local daemon_asset='' desktop_asset='' chrome_asset='' asset
+  local daemon_asset='' desktop_asset='' asset
   local assets=(SHA256SUMS.txt)
   if [[ $mode != desktop-only ]]; then
     daemon_asset="helmd-$version-$platform.tar.gz"
@@ -353,10 +350,6 @@ main() {
   if [[ $mode != daemon-only ]]; then
     desktop_asset="Helm_${version}_$desktop_suffix"
     assets+=("$desktop_asset")
-  fi
-  if [[ $with_chrome == true ]]; then
-    chrome_asset="helm-chrome-extension-$version.zip"
-    assets+=("$chrome_asset")
   fi
   download_assets "${assets[@]}"
   [[ -f "$work_dir/SHA256SUMS.txt" ]] || die "Release $tag is missing SHA256SUMS.txt."
@@ -371,15 +364,6 @@ main() {
     install_symlink helmd helm
   fi
   [[ -z $desktop_asset ]] || install_desktop "$desktop_asset"
-  if [[ -n $chrome_asset ]]; then
-    local chrome_dir="$HOME/.local/share/helm/chrome-extension"
-    stage_directory "$chrome_dir"
-    mkdir -- "$directory_stage/new"
-    unzip -q "$work_dir/$chrome_asset" -d "$directory_stage/new"
-    [[ -f "$directory_stage/new/manifest.json" ]] || die "Chrome extension manifest.json is missing."
-    publish_directory
-    printf 'In chrome://extensions, enable Developer mode and choose Load unpacked. Select %s\n' "$chrome_dir"
-  fi
 
   if [[ -n $binary_stage ]]; then
     case ":${PATH:-}:" in

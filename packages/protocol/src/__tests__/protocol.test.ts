@@ -2,7 +2,7 @@ import { describe, expect, test } from "bun:test";
 import {
   AndroidCommand,
   canTransitionTask,
-  ChromeExtMessage,
+  ArdiaMessage,
   compareHlc,
   decodeHlc,
   encodeHlc,
@@ -221,15 +221,15 @@ describe("mesh", () => {
     expect(tickHlc(local, 4000, { wallMs: 5000, counter: 9, podId: newId("pod") })).toEqual({ wallMs: 5000, counter: 10, podId });
   });
 
-  test("chrome extension frames", () => {
-    expect(ChromeExtMessage.parse({ type: "ping", nonce: "1" }).type).toBe("ping");
-    const action = ChromeExtMessage.parse({
+  test("Ardia plugin frames", () => {
+    expect(ArdiaMessage.parse({ type: "ping", nonce: "1" }).type).toBe("ping");
+    const action = ArdiaMessage.parse({
       type: "action",
       request: { id: newId("browserAction"), tabId: 3, action: { kind: "type", ref: "e12", text: "hello" } },
     });
     expect(action.type === "action" && action.request.action.kind === "type" && action.request.action.submit).toBe(false);
-    expect(ChromeExtMessage.safeParse({ type: "action", request: { id: newId("browserAction"), tabId: 3, action: { kind: "rm_rf" } } }).success).toBe(false);
-    expect(ChromeExtMessage.safeParse({ type: "stop_all" }).success).toBe(true);
+    expect(ArdiaMessage.safeParse({ type: "action", request: { id: newId("browserAction"), tabId: 3, action: { kind: "rm_rf" } } }).success).toBe(false);
+    expect(ArdiaMessage.safeParse({ type: "stop_all" }).success).toBe(true);
   });
 
   test("android commands", () => {

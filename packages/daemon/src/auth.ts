@@ -17,10 +17,9 @@ export function isLoopbackHost(host: string | null): boolean {
 const LOCAL_ORIGIN = /^(https?:\/\/(localhost|127\.\d+\.\d+\.\d+|\[::1\]|(?:tauri|helm)\.localhost)(:\d+)?|tauri:\/\/localhost)$/i;
 
 /** Browser origins allowed for CORS and WebSocket upgrades. */
-export function isAllowedOrigin(origin: string | null, config: Pick<DaemonConfig, "allowedOrigins">, opts: { chromeExtension?: boolean } = {}): boolean {
+export function isAllowedOrigin(origin: string | null, config: Pick<DaemonConfig, "allowedOrigins">): boolean {
   if (!origin) return true;
   if (LOCAL_ORIGIN.test(origin)) return true;
-  if (opts.chromeExtension && origin.startsWith("chrome-extension://")) return true;
   return config.allowedOrigins.includes(origin);
 }
 

@@ -40,7 +40,7 @@ export interface DaemonConfig {
   dbPath: string;
   /** Owner bearer token for remote clients (mobile, remote desktop, MCP). */
   ownerToken: string;
-  /** Pairing token for the Chrome companion's `hello` frame. */
+  /** Token for the `hello` frame of Helm's plugin in Ardia. Its name is the one in credentials.json. */
   chromeToken: string;
   /** Shared secret for pod-to-pod mesh calls (replaced live when this pod joins another mesh). */
   meshToken: string;

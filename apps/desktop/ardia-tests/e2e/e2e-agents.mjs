@@ -16,7 +16,7 @@ const shared = async () => (await rpc("browser.status")).tabs;
 let tab, before;
 await suite([
   ["the plugin joins as the owner's browser and shares nothing by itself", async () => {
-    await until("joined", async () => (await rpc("browser.status")).chrome.sessions.some((item) => item.browser === "helm-ardia"), 15000);
+    await until("joined", async () => (await rpc("browser.status")).ardia.connected, 15000);
     assert.deepEqual(await shared(), []); before = (await app.active()).id;
   }],
   ["an agent opens a tab in the background and reads it", async () => {

@@ -1,6 +1,6 @@
 /**
  * @helm/protocol — the canonical contract shared by every Helm subsystem
- * (core, daemon, desktop, mobile, chrome-extension, android-control).
+ * (core, daemon, desktop, mobile, android-control).
  *
  * Loaded by browsers and React Native too: nothing exported here may import
  * `node:` modules (`diag-log-node.ts` is left out for that reason).

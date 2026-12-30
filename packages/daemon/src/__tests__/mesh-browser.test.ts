@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { BrowserActionResult, CHROME_EXT_PROTOCOL_VERSION, ChromeExtMessage, type BrowserTabInfo } from "@helm/protocol";
+import { ARDIA_PROTOCOL_VERSION, ArdiaMessage, BrowserActionResult, HELM_ARDIA_BROWSER, type BrowserTabInfo } from "@helm/protocol";
 import { CHROME_TOKEN, cleanupDirs, startDaemon, until, type TestDaemon } from "./helpers";
 
 let a: TestDaemon;
@@ -15,14 +15,14 @@ afterAll(async () => {
   cleanupDirs();
 });
 
-/** A fake Chrome companion speaking the relay protocol of apps/chrome-extension. */
-async function fakeExtension(url: string, token = CHROME_TOKEN) {
-  const received: ChromeExtMessage[] = [];
+/** A fake Helm plugin in Ardia. */
+async function fakeArdia(url: string, token = CHROME_TOKEN) {
+  const received: ArdiaMessage[] = [];
   const ws = new WebSocket(`${url.replace(/^http/, "ws")}/ws/chrome-ext`);
-  const send = (m: ChromeExtMessage) => ws.send(JSON.stringify(ChromeExtMessage.parse(m)));
+  const send = (m: ArdiaMessage) => ws.send(JSON.stringify(ArdiaMessage.parse(m)));
   let paused = false;
   ws.onmessage = (ev) => {
-    const msg = ChromeExtMessage.parse(JSON.parse(String(ev.data)));
+    const msg = ArdiaMessage.parse(JSON.parse(String(ev.data)));
     received.push(msg);
     if (msg.type === "ping") send({ type: "pong", nonce: msg.nonce });
     if (msg.type === "human_takeover" && msg.initiatedBy === "agent") paused = msg.active;
@@ -42,8 +42,8 @@ async function fakeExtension(url: string, token = CHROME_TOKEN) {
     ws.onerror = reject;
   });
   const tab: BrowserTabInfo = { tabId: 7, windowId: 1, url: "https://example.com/", title: "Example Domain", active: true, delegated: true, delegatedAt: new Date().toISOString() };
-  send({ type: "hello", protocolVersion: CHROME_EXT_PROTOCOL_VERSION, extensionVersion: "0.1.0", browser: "chrome", token });
-  const waitFor = (type: ChromeExtMessage["type"]) => until(() => received.find((m) => m.type === type));
+  send({ type: "hello", protocolVersion: ARDIA_PROTOCOL_VERSION, extensionVersion: "0.1.0", browser: HELM_ARDIA_BROWSER, token });
+  const waitFor = (type: ArdiaMessage["type"]) => until(() => received.find((m) => m.type === type));
   return { ws, received, send, tab, waitFor, close: () => ws.close() };
 }
 
@@ -55,23 +55,23 @@ const act = async (pod: TestDaemon, step: Record<string, unknown>) => {
   return answer.output;
 };
 
-describe("Chrome extension relay hub", () => {
-  test("rejects a bad pairing token", async () => {
-    const ext = await fakeExtension(b.url, "wrong");
-    await ext.waitFor("auth_failed");
-    ext.close();
+describe("Helm's plugin in Ardia on /ws/chrome-ext", () => {
+  test("rejects a wrong token", async () => {
+    const ardia = await fakeArdia(b.url, "wrong");
+    await ardia.waitFor("auth_failed");
+    ardia.close();
   });
 
   test("hello/auth_ok, tab delegation, ARIA snapshot action, human takeover, stop_all", async () => {
-    const ext = await fakeExtension(b.url);
-    const ok = await ext.waitFor("auth_ok");
+    const ardia = await fakeArdia(b.url);
+    const ok = await ardia.waitFor("auth_ok");
     expect(ok).toMatchObject({ type: "auth_ok", podId: b.daemon.core.podId });
-    ext.send({ type: "delegate_tab", tab: ext.tab });
-    await until(() => b.daemon.extHub.tabs().length === 1);
+    ardia.send({ type: "delegate_tab", tab: ardia.tab });
+    await until(() => b.daemon.ardiaHub.tabs().length === 1);
 
     const status = await b.rpc("browser.status");
     expect(status.capabilities).toContain("chrome_extension");
-    expect(status.chrome.delegatedTabs).toBe(1);
+    expect(status.ardia.delegatedTabs).toBe(1);
 
     const r = await act(b, { mode: "user-chrome", action: { kind: "snapshot_aria" } });
     expect(r).toMatchObject({ ok: true, via: "chrome_extension", podId: b.daemon.core.podId, tabId: 7 });
@@ -79,26 +79,26 @@ describe("Chrome extension relay hub", () => {
 
     // Agent asks the human to take over → the tab pauses; routing reports humanTakeover instead of failing over.
     expect(await b.rpc("tools.call", { name: "helm_browser_takeover", arguments: { tabId: 7, reason: "captcha" } })).toMatchObject({ status: "ok", output: { paused: true } });
-    const take = await ext.waitFor("human_takeover");
+    const take = await ardia.waitFor("human_takeover");
     expect(take).toMatchObject({ initiatedBy: "agent", active: true, tabId: 7 });
     const paused = await act(b, { mode: "user-chrome", tabId: 7, action: { kind: "click", ref: "e1" } });
     expect(paused.humanTakeover).toBe(true);
-    // Human resumes from the popup.
-    ext.send({ type: "human_takeover", tabId: 7, initiatedBy: "human", reason: "Human resumed automation", active: false });
-    await until(() => b.daemon.extHub.tabs()[0]?.paused === false);
+    // The person lets agents go on.
+    ardia.send({ type: "human_takeover", tabId: 7, initiatedBy: "human", reason: "Human resumed automation", active: false });
+    await until(() => b.daemon.ardiaHub.tabs()[0]?.paused === false);
 
-    ext.close();
-    await until(() => !b.daemon.extHub.connected);
+    ardia.close();
+    await until(() => !b.daemon.ardiaHub.connected);
   });
 
   test("requires an unambiguous tab for an explicit browser action", async () => {
-    const first = await fakeExtension(b.url);
-    const second = await fakeExtension(b.url);
+    const first = await fakeArdia(b.url);
+    const second = await fakeArdia(b.url);
     try {
       await Promise.all([first.waitFor("auth_ok"), second.waitFor("auth_ok")]);
       first.send({ type: "delegate_tab", tab: first.tab });
       second.send({ type: "delegate_tab", tab: second.tab });
-      await until(() => b.daemon.extHub.tabs().length === 2);
+      await until(() => b.daemon.ardiaHub.tabs().length === 2);
       expect((await browserAction(b, { mode: "auto", tabId: first.tab.tabId, action: { kind: "snapshot_aria" } })).status).toBe("error");
 
       const implicit = await act(b, { mode: "user-chrome", action: { kind: "snapshot_aria" } });
@@ -107,7 +107,7 @@ describe("Chrome extension relay hub", () => {
     } finally {
       first.close();
       second.close();
-      await until(() => !b.daemon.extHub.connected);
+      await until(() => !b.daemon.ardiaHub.connected);
     }
   });
 });
@@ -131,11 +131,11 @@ describe("two live helmd pods", () => {
     }
   });
 
-  test("browser router fails over to a peer pod advertising the user's Chrome", async () => {
-    const ext = await fakeExtension(b.url);
-    await ext.waitFor("auth_ok");
-    ext.send({ type: "delegate_tab", tab: ext.tab });
-    await until(() => b.daemon.extHub.tabs().length === 1);
+  test("browser router fails over to a peer pod where Ardia is connected", async () => {
+    const ardia = await fakeArdia(b.url);
+    await ardia.waitFor("auth_ok");
+    ardia.send({ type: "delegate_tab", tab: ardia.tab });
+    await until(() => b.daemon.ardiaHub.tabs().length === 1);
     await a.rpc("mesh.sync"); // A learns B's browser capability via heartbeat
 
     expect((await a.rpc("browser.status")).capabilities).toEqual([]);
@@ -151,14 +151,14 @@ describe("two live helmd pods", () => {
     expect(pinned.podId).toBe(b.daemon.core.podId);
 
     // Stop pressed at B ends A's step as stopped, not as a browser that is missing.
-    ext.ws.onmessage = () => ext.send({ type: "stop_all", reason: "Stopped at B" });
+    ardia.ws.onmessage = () => ardia.send({ type: "stop_all", reason: "Stopped at B" });
     const stopped = await a.rpc("tools.call", { name: "helm_browser_action", arguments: { mode: "user-chrome", action: { kind: "snapshot_aria" } } });
     expect(stopped.error).not.toContain("no browser available");
     expect(stopped).toMatchObject({ status: "error", error: expect.stringContaining("Stopped at B") });
 
-    // When B's extension goes away, A has nowhere to go.
-    ext.close();
-    await until(() => !b.daemon.extHub.connected);
-    expect(await browserAction(a, { mode: "user-chrome", action: { kind: "snapshot_aria" } })).toMatchObject({ status: "error", error: expect.stringContaining("no browser available") });
+    // When B's Ardia goes away, A has nowhere to go.
+    ardia.close();
+    await until(() => !b.daemon.ardiaHub.connected);
+    expect(await browserAction(a, { mode: "user-chrome", action: { kind: "snapshot_aria" } })).toMatchObject({ status: "error", error: expect.stringMatching(/no browser available.*Ardia is not connected/) });
   });
 });

@@ -1,7 +1,7 @@
 import {
   BrowserActionRequest,
-  CHROME_EXT_PROTOCOL_VERSION,
-  ChromeExtMessage,
+  ARDIA_PROTOCOL_VERSION,
+  ArdiaMessage,
   HELM_ARDIA_BROWSER,
   newId,
   type BrowserActionResult,
@@ -26,9 +26,6 @@ interface Session {
   id: string;
   socket: HubSocket;
   authed: boolean;
-  extensionVersion?: string;
-  browser?: string;
-  profileLabel?: string;
   tabs: Map<number, DelegatedTab>;
   pendingPing?: string;
   pingTimer?: ReturnType<typeof setInterval>;
@@ -46,7 +43,12 @@ export interface OpenUserTabInput {
   activate?: boolean;
 }
 
-type TabOpResult = Extract<ChromeExtMessage, { type: "open_tab_result" | "close_tab_result" }>;
+/** The extension shows this in its popup. */
+export const RETIRED_EXTENSION = "Helm no longer has a Chrome extension. Remove it: agents use the tabs of the Ardia browser.";
+/** For agents: why "user-chrome" fails, and what is left. */
+const NOT_CONNECTED = "Ardia is not connected, so there is no browser signed in as the owner. The owner has to open Ardia with Helm turned on in its Settings › Plugins. Pages that need no login work with mode managed-pod.";
+
+type TabOpResult = Extract<ArdiaMessage, { type: "open_tab_result" | "close_tab_result" }>;
 
 export class BrowserError extends Error {
   constructor(
@@ -59,12 +61,11 @@ export class BrowserError extends Error {
 }
 
 /**
- * helmd side of `/ws/chrome-ext` (see apps/chrome-extension relay): token
- * `hello` handshake, 20s ping/pong keepalive, delegated-tab tracking,
- * action dispatch with result correlation, human takeover, and stop-all.
- * Agents can only act on tabs the user explicitly delegated.
+ * helmd's end of `/ws/chrome-ext`, where Helm's plugin in Ardia connects (apps/desktop/ardia-plugin/src/agents.ts):
+ * token `hello` handshake, 20s ping/pong keepalive, delegated-tab tracking, action dispatch with result correlation,
+ * human takeover, and stop-all. Agents can only act on tabs they opened or the person handed over.
  */
-export class ExtensionHub {
+export class ArdiaHub {
   private readonly sessions = new Map<HubSocket, Session>();
   private readonly pendingActions = new Map<string, {
     sessionId: string;
@@ -83,7 +84,7 @@ export class ExtensionHub {
   constructor(
     private readonly opts: {
       podId: PodId;
-      /** Accepted pairing tokens (Chrome token; owner token also accepted). */
+      /** Accepted tokens: the plugin's own, and the owner's. */
       tokens: () => string[];
       logger: Logger;
       /** A Web App's address. */
@@ -92,11 +93,11 @@ export class ExtensionHub {
     },
   ) {}
 
-  private send(session: Session, message: ChromeExtMessage): void {
+  private send(session: Session, message: ArdiaMessage): void {
     try {
-      session.socket.send(JSON.stringify(ChromeExtMessage.parse(message)));
+      session.socket.send(JSON.stringify(ArdiaMessage.parse(message)));
     } catch (e) {
-      this.opts.logger.warn("chrome-ext send failed", { error: (e as Error).message });
+      this.opts.logger.warn("ardia plugin send failed", { error: (e as Error).message });
     }
   }
 
@@ -114,11 +115,11 @@ export class ExtensionHub {
     this.sessions.delete(socket);
     clearInterval(session.pingTimer);
     clearTimeout(session.helloTimer);
-    this.rejectActions(session.id, new BrowserError("Chrome extension disconnected", "unavailable"));
+    this.rejectActions(session.id, new BrowserError("Ardia disconnected", "unavailable"));
     for (const [id, pending] of this.pendingTabOps) {
       if (pending.sessionId !== session.id) continue;
       this.pendingTabOps.delete(id);
-      pending.reject(new BrowserError("Chrome extension disconnected", "unavailable"));
+      pending.reject(new BrowserError("Ardia disconnected", "unavailable"));
     }
   }
 
@@ -127,9 +128,9 @@ export class ExtensionHub {
     if (!session) return;
     const text = typeof raw === "string" ? raw : raw.toString("utf8");
     if (text.length > 8_000_000) return;
-    let msg: ChromeExtMessage;
+    let msg: ArdiaMessage;
     try {
-      msg = ChromeExtMessage.parse(JSON.parse(text));
+      msg = ArdiaMessage.parse(JSON.parse(text));
     } catch {
       if (session.authed) this.send(session, { type: "error", message: "invalid frame" });
       return;
@@ -139,21 +140,23 @@ export class ExtensionHub {
         socket.close(4002, "hello required");
         return;
       }
-      if (msg.protocolVersion !== CHROME_EXT_PROTOCOL_VERSION) {
+      if (msg.protocolVersion !== ARDIA_PROTOCOL_VERSION) {
         this.send(session, { type: "auth_failed", reason: `unsupported protocol ${msg.protocolVersion}` });
         socket.close(4003, "protocol");
         return;
       }
+      if (msg.browser !== HELM_ARDIA_BROWSER) {
+        this.send(session, { type: "auth_failed", reason: RETIRED_EXTENSION });
+        socket.close(4004, "auth");
+        return;
+      }
       if (!this.opts.tokens().some((t) => safeEqual(t, msg.token))) {
-        this.send(session, { type: "auth_failed", reason: "invalid pairing token" });
+        this.send(session, { type: "auth_failed", reason: "invalid token" });
         socket.close(4004, "auth");
         return;
       }
       clearTimeout(session.helloTimer);
       session.authed = true;
-      session.extensionVersion = msg.extensionVersion;
-      session.browser = msg.browser;
-      session.profileLabel = msg.profileLabel;
       this.send(session, { type: "auth_ok", podId: this.opts.podId, sessionId: session.id });
       session.pingTimer = setInterval(() => {
         if (session.pendingPing) {
@@ -225,7 +228,7 @@ export class ExtensionHub {
             op.reject(new BrowserError(msg.message));
           }
         }
-        this.opts.logger.warn("chrome-ext error", { message: msg.message });
+        this.opts.logger.warn("ardia plugin error", { message: msg.message });
         break;
       default:
         break;
@@ -243,14 +246,15 @@ export class ExtensionHub {
 
   /* ------------------------------ queries ------------------------------- */
 
+  /** Whether Ardia is connected, so that tabs signed in as the owner can be opened. */
   get connected(): boolean {
     return [...this.sessions.values()].some((s) => s.authed);
   }
 
-  status(): { connected: boolean; sessions: { id: string; browser?: string; extensionVersion?: string; profileLabel?: string; tabs: number }[]; delegatedTabs: number } {
+  status(): { connected: boolean; sessions: { id: string; tabs: number }[]; delegatedTabs: number } {
     const sessions = [...this.sessions.values()]
       .filter((s) => s.authed)
-      .map((s) => ({ id: s.id, browser: s.browser, extensionVersion: s.extensionVersion, profileLabel: s.profileLabel, tabs: s.tabs.size }));
+      .map((s) => ({ id: s.id, tabs: s.tabs.size }));
     return { connected: sessions.length > 0, sessions, delegatedTabs: sessions.reduce((n, s) => n + s.tabs, 0) };
   }
 
@@ -263,11 +267,13 @@ export class ExtensionHub {
     return matches.length === 1 ? matches[0] : undefined;
   }
 
+  assertConnected(): void {
+    if (!this.connected) throw new BrowserError(NOT_CONNECTED, "no_session");
+  }
+
   /** Pick a delegated, non-paused tab (explicit `tabId` or the first available). */
   pickTab(tabId?: number): DelegatedTab | undefined {
-    // The same browser new tabs open in, so a step without a tab id lands where the agent just was.
-    const ardia = [...this.sessions.values()].filter((s) => s.authed && s.browser === HELM_ARDIA_BROWSER);
-    const tabs = ardia.length ? ardia.flatMap((s) => [...s.tabs.values()]) : this.tabs();
+    const tabs = this.tabs();
     if (tabId !== undefined) return this.sessionForTab(tabId)?.tabs.get(tabId);
     return tabs.find((t) => !t.paused && t.active) ?? tabs.find((t) => !t.paused);
   }
@@ -294,18 +300,9 @@ export class ExtensionHub {
     });
   }
 
-  /** Whether Ardia is connected through Helm's plugin, so that tabs signed in as the owner can be opened. */
-  get ardiaConnected(): boolean {
-    return this.ardiaSession() !== undefined;
-  }
-
-  private ardiaSession(): Session | undefined {
-    return [...this.sessions.values()].filter((s) => s.authed && s.browser === HELM_ARDIA_BROWSER).at(-1);
-  }
-
   private tabRequest<T extends TabOpResult["type"]>(
     session: Session,
-    message: Extract<ChromeExtMessage, { type: "open_tab" | "close_tab" }>,
+    message: Extract<ArdiaMessage, { type: "open_tab" | "close_tab" }>,
     type: T,
   ): Promise<Extract<TabOpResult, { type: T }>> {
     return new Promise((resolve, reject) => {
@@ -328,8 +325,8 @@ export class ExtensionHub {
    * with the owner's sessions. The new tab is delegated right away.
    */
   async openTab(input: OpenUserTabInput): Promise<DelegatedTab> {
-    const session = this.ardiaSession();
-    if (!session) throw new BrowserError("Ardia is not connected, so no user-chrome tab can be opened. The owner has to open Ardia with Helm turned on in its Settings › Plugins", "no_session");
+    this.assertConnected();
+    const session = [...this.sessions.values()].filter((s) => s.authed).at(-1)!;
     let url = input.url?.trim() || (input.appId && this.opts.appUrl?.(input.appId));
     if (input.appId && !url) throw new BrowserError(`Unknown Web App ${input.appId}`);
     // The plugin takes only whole addresses.
@@ -350,9 +347,6 @@ export class ExtensionHub {
   async closeTab(tabId: number): Promise<{ ok: true; tabId: number }> {
     const session = this.sessionForTab(tabId);
     if (!session) throw new BrowserError(`tab ${tabId} is not delegated to Helm`, "no_tab");
-    if (session.browser !== HELM_ARDIA_BROWSER) {
-      throw new BrowserError("Only tabs agents opened in Ardia can be closed via user-chrome", "unavailable");
-    }
     const result = await this.tabRequest(session, { type: "close_tab", requestId: crypto.randomUUID(), tabId }, "close_tab_result");
     if (!result.ok) throw new BrowserError(result.error ?? "The browser could not close the tab");
     if (session.tabs.delete(tabId)) {

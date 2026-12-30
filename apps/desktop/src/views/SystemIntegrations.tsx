@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
-  Activity, ArrowDownToLine, Bot, Braces, Cable, Check, Chrome, CircleDot, Copy, Database, FolderInput, GitFork, Github, KeyRound, LayoutGrid, OctagonX, Plus, RefreshCw, Slack,
+  Activity, AppWindow, ArrowDownToLine, Bot, Braces, Cable, CircleDot, Copy, Database, FolderInput, GitFork, Github, KeyRound, LayoutGrid, OctagonX, Plus, RefreshCw, Slack,
   Smartphone, Terminal, Timer, Trash2, Webhook,
 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
@@ -27,7 +27,6 @@ import { defaultRoleOf, errorText, upsert, useHelmStore } from "../store/useHelm
 type ImportReport = DaemonSystemOutput<"importer.helm_v1">["report"];
 type Cli = DaemonSystemOutput<"cli.list">["clis"][number];
 type MuseSummary = DaemonSystemOutput<"importer.muse_bundle">;
-type Pairing = DaemonSystemOutput<"browser.pairing">;
 
 const connectorIcons: Record<ConnectorKind, typeof Slack> = {
   slack: Slack, github: Github, webhook: Webhook, cron: Timer, android: Smartphone, board: LayoutGrid, internal: Activity,
@@ -256,47 +255,23 @@ function SecretsPanel() {
   </Panel>;
 }
 
-/** Emergency stop for delegated tabs + the Chrome companion's pairing token (Developer Mode only). */
+/** Emergency stop for everything agents do in a browser (Developer Mode only). */
 function BrowserControlPanelBody() {
   const { callSystem, notify } = useHelmStore(useShallow((state) => ({ callSystem: state.callSystem, notify: state.notify })));
   const [confirmStop, setConfirmStop] = useState(false);
-  const [pairing, setPairing] = useState<Pairing>();
-  const [copied, setCopied] = useState(false);
   const action = useAction();
-  return <Panel title="Browser control" icon={Chrome}>
-    <div className="flex flex-col gap-4 p-4">
-      <div className="flex flex-col gap-2">
-        <p className="text-sm text-fg-3">Pair the Helm Chrome extension with this pod. The token grants browser delegation — treat it like a password.</p>
-        <button className="btn self-start" disabled={action.busy} onClick={() => void action.run(async () => {
-          const info = await callSystem("browser.pairing", {});
-          try {
-            await navigator.clipboard.writeText(info.token);
-            setCopied(true);
-            setTimeout(() => setCopied(false), 1800);
-            notify("Pairing token copied");
-          } catch {
-            setPairing(info);
-          }
-        })}>{copied ? <Check size={13} className="text-ok" /> : <Copy size={13} />} {copied ? "Copied" : "Copy pairing token"}</button>
-      </div>
-      <div className="flex flex-col gap-2 border-t border-line pt-4">
-        <p className="text-sm text-fg-3">Stop all browser automation now: takes back every tab agents may use and closes the tabs of Helm’s own browser.</p>
-        {confirmStop
-          ? <div className="flex gap-2"><button className="btn btn-danger" autoFocus disabled={action.busy} onClick={() => void action.run(async () => {
-              await callSystem("browser.stop_all", { reason: "Emergency stop from Helm desktop" });
-              setConfirmStop(false);
-              notify("Stopped all browser automation");
-            })}><OctagonX size={13} /> Stop everything</button>
-            <button className="btn btn-ghost" onClick={() => setConfirmStop(false)}>Cancel</button></div>
-          : <button className="btn btn-danger self-start" onClick={() => setConfirmStop(true)}><OctagonX size={13} /> Stop all</button>}
-      </div>
+  return <Panel title="Browser control" icon={AppWindow}>
+    <div className="flex flex-col gap-2 p-4">
+      <p className="text-sm text-fg-3">Stop all browser automation now: takes back every tab agents may use and closes the tabs of Helm’s own browser.</p>
+      {confirmStop
+        ? <div className="flex gap-2"><button className="btn btn-danger" autoFocus disabled={action.busy} onClick={() => void action.run(async () => {
+            await callSystem("browser.stop_all", { reason: "Emergency stop from Helm desktop" });
+            setConfirmStop(false);
+            notify("Stopped all browser automation");
+          })}><OctagonX size={13} /> Stop everything</button>
+          <button className="btn btn-ghost" onClick={() => setConfirmStop(false)}>Cancel</button></div>
+        : <button className="btn btn-danger self-start" onClick={() => setConfirmStop(true)}><OctagonX size={13} /> Stop all</button>}
     </div>
-    {pairing && <Modal title="Chrome pairing token" description="Clipboard access was blocked. Copy the token into the Helm extension's settings." onClose={() => setPairing(undefined)} width={480}>
-      <div className="flex flex-col gap-3">
-        <input className="field font-mono text-xs" readOnly value={pairing.token} onFocus={(e) => e.currentTarget.select()} autoFocus aria-label="Pairing token" />
-        <p className="text-xs text-fg-3">Endpoint <span className="font-mono text-fg-2 selectable">{pairing.endpoint}</span></p>
-      </div>
-    </Modal>}
   </Panel>;
 }
 

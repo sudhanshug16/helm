@@ -14,7 +14,6 @@ const macDaemon = "helmd-0.1.0-darwin-arm64.tar.gz";
 const appImage = "Helm_0.1.0_amd64.AppImage";
 const deb = "Helm_0.1.0_amd64.deb";
 const dmg = "Helm_0.1.0_aarch64.dmg";
-const extension = "helm-chrome-extension-0.1.0.zip";
 const sums = "SHA256SUMS.txt";
 const executable = "#!/bin/sh\nprintf 'mock helmd\\n'\n";
 const cleanups: (() => Promise<unknown>)[] = [];
@@ -33,7 +32,7 @@ function releaseFixture() {
   for (const dir of [home, temp, tools]) mkdirSync(dir);
   const commands = [
     "awk", "bash", "cat", "cp", "gzip", "install", "jq", "ln", "mkdir", "mktemp", "mv",
-    "perl", "python3", "readlink", "rm", "sha256sum", "shasum", "tar", "unzip",
+    "perl", "python3", "readlink", "rm", "sha256sum", "shasum", "tar",
   ];
   for (const name of commands) {
     const path = Bun.which(name);
@@ -144,7 +143,7 @@ function checkedCommand(args: string[]) {
 describe("Helm installer", () => {
   test("prints help and rejects invalid flags before requesting a release", async () => {
     const fixture = releaseFixture();
-    expect(await fixture.run(["--help"])).toMatchObject({ exitCode: 0, stdout: expect.stringContaining("--with-chrome-ext") });
+    expect(await fixture.run(["--help"])).toMatchObject({ exitCode: 0, stdout: expect.stringContaining("--desktop-only") });
     for (const [flags, message] of [
       [["--unknown"], "Unknown option"],
       [["--version", "--daemon-only"], "Missing value for --version"],
@@ -172,28 +171,19 @@ describe("Helm installer", () => {
     ]);
   });
 
-  test("replaces AppImage and Chrome extension for a pinned desktop-only install", async () => {
+  test("replaces the AppImage for a pinned desktop-only install", async () => {
     const fixture = releaseFixture();
-    const chrome = join(fixture.home, ".local/share/helm/chrome-extension");
-    mkdirSync(chrome, { recursive: true });
     mkdirSync(fixture.bin);
-    writeFileSync(join(chrome, "old.js"), "old");
     writeFileSync(join(fixture.bin, "Helm.AppImage"), "old app");
-    const manifest = join(fixture.root, "manifest.json");
-    const zip = join(fixture.root, extension);
-    writeFileSync(manifest, "{}\n");
-    checkedCommand(["zip", "-j", zip, manifest]);
-    fixture.assets.set(extension, readFileSync(zip));
     fixture.assets.set(appImage, Buffer.from(executable));
     fixture.publish();
 
-    const result = await fixture.run(["--version", tag, "--desktop-only", "--with-chrome-ext"]);
-    expect(result).toMatchObject({ exitCode: 0, stderr: "", stdout: expect.stringContaining(chrome) });
+    const result = await fixture.run(["--version", tag, "--desktop-only"]);
+    expect(result).toMatchObject({ exitCode: 0, stderr: "", stdout: expect.stringContaining("Helm.AppImage") });
     expect(checkedCommand([join(fixture.bin, "Helm.AppImage")])).toBe("mock helmd\n");
     expect(readdirSync(fixture.bin)).toEqual(["Helm.AppImage"]);
-    expect(readdirSync(chrome)).toEqual(["manifest.json"]);
     expect(fixture.requests.map(({ path }) => path)).toEqual(
-      [sums, appImage, extension].map((name) => fixture.downloadDir + "/" + name),
+      [sums, appImage].map((name) => fixture.downloadDir + "/" + name),
     );
   });
 

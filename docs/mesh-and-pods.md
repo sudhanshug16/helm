@@ -36,5 +36,4 @@ Only a pod started by the Helm app has pages. A headless `helm d` answers 404 th
 ## Companion apps
 
 - **Android sideload app:** Download the APK from [GitHub Releases](https://github.com/sudhanshug16/helm/releases/latest) and pair it with your pod's Tailscale URL and owner token. Supports tasks and chats plus the Android Control Bridge (SMS & Accessibility). Details: [apps/mobile/README.md](../apps/mobile/README.md).
-- **Chrome Companion extension:** Install via `install.sh --with-chrome-ext` or download the ZIP from [GitHub Releases](https://github.com/sudhanshug16/helm/releases/latest), load unpacked in `chrome://extensions`, and pair with the Chrome token from `helm d --print-token`. Details: [apps/chrome-extension/README.md](../apps/chrome-extension/README.md).
 - **Headless Linux pods:** See [docs/installation.md](installation.md#cli--daemon-only--headless-linux) for `--cli-only` installation and a `systemd` unit file.

@@ -18,8 +18,9 @@ export type Page = { cdp: Cdp; pause(ms: number): Promise<void>; now(): number; 
 /** Room for the frame around the picture in the plugin's largest message, 512 KB. */
 export const LARGEST_PICTURE = 480_000;
 
+// Any element can carry the autocomplete name. It is read through the prototype: in a form, a field named getAttribute hides the form's own.
 const SENSITIVE = `(() => {
-  const secret = (el) => !!el && el.localName === 'input' && (el.type === 'password' || el.type === 'file' || /(^|\\s)(current-password|new-password|one-time-code|cc-[a-z-]+)(\\s|$)/i.test(el.autocomplete || ''));
+  const secret = (el) => !!el && ((el.localName === 'input' && (el.type === 'password' || el.type === 'file')) || /(^|\\s)(current-password|new-password|one-time-code|cc-[a-z-]+)(\\s|$)/i.test(Element.prototype.getAttribute.call(el, 'autocomplete') || ''));
   return secret;
 })()`;
 /** Refuses fields a person should fill in, for the element a step names or, for keys without one, the focused element. */
@@ -30,7 +31,7 @@ const guard = (ref: string | undefined) => ref === undefined
 const SHOWS_SECRET = `(() => {
   const secret = ${SENSITIVE};
   const look = (root) => [...root.querySelectorAll('*')].some((el) => {
-    if (el.localName === 'input' && el.type !== 'file' && secret(el) && el.getClientRects().length > 0) return true;
+    if (el.type !== 'file' && secret(el) && el.getClientRects().length > 0) return true;
     if (el.shadowRoot && look(el.shadowRoot)) return true;
     if (el.localName !== 'iframe' && el.localName !== 'frame') return false;
     let inner; try { inner = el.contentDocument; } catch {}
@@ -112,7 +113,10 @@ export async function runStep(step: Step, page: Page): Promise<Done> {
       else await press("Backspace");
       if (step.submit) await press("Enter");
       return {};
-    case "select": await evaluate(page, findRef(step.ref!, domSelectBody(step.value!))); return {};
+    case "select":
+      await evaluate(page, guard(step.ref!));
+      await evaluate(page, findRef(step.ref!, domSelectBody(step.value!)));
+      return {};
     case "press":
       await evaluate(page, guard(step.ref));
       if (isClipboardChord(step.key!, step.modifiers)) throw new Error("Agents can't use the clipboard. Type the text instead.");

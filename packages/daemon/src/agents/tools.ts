@@ -35,7 +35,7 @@ import { z } from "zod";
 import type { AndroidCommandQueue } from "../android/command-queue";
 import type { CdpBrowserPod } from "../browser/cdp-browser";
 import type { WebAppsStore } from "../browser/web-apps";
-import type { ExtensionHub } from "../browser/extension-hub";
+import type { ArdiaHub } from "../browser/ardia-hub";
 import { BrowserMode, type BrowserRouter } from "../browser/router";
 import type { SlackConnector } from "../events/connectors/slack";
 import type { SlackWorkspaceClient } from "../slack/client";
@@ -52,7 +52,7 @@ export interface ToolServices {
   browser: BrowserRouter;
   cdpBrowser: CdpBrowserPod;
   webApps: WebAppsStore;
-  extHub: ExtensionHub;
+  ardiaHub: ArdiaHub;
   mcp: McpClientManager;
   cli: CliRunner;
   android: AndroidCommandQueue;
@@ -965,13 +965,13 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
   t({
     name: "helm_browser_tabs",
     title: "List browser tabs and Web Apps",
-    description: "Find the owner's saved Web Apps, pod browser tabs, and delegated tabs in the owner's browser.",
+    description: "Find the owner's saved Web Apps, pod browser tabs, and the tabs agents may use in the owner's browser, Ardia (`ardiaTabs`).",
     input: z.object({}),
     readOnly: true,
     run: async () => ({
       apps: s.webApps.listApps().map(compactWebApp),
       tabs: (await s.cdpBrowser.listTabs()).map(compactTab),
-      chromeTabs: s.extHub.tabs().map(compactTab),
+      ardiaTabs: s.ardiaHub.tabs().map(compactTab),
     }),
   });
 
@@ -981,7 +981,9 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
     description:
       "Open a URL, or open a saved Web App by appId. mode: managed-pod (isolated pod Chromium, no owner logins; focuses the tab), " +
       "user-chrome (a tab in the owner's own browser, Ardia, signed in with their sessions; opens in the BACKGROUND and never steals the " +
-      "owner's focus unless activate: true), auto (user-chrome when newTab is set and that browser is connected, else managed-pod). " +
+      "owner's focus unless activate: true), auto (user-chrome when newTab is set and Ardia is connected, else managed-pod). " +
+      "user-chrome fails with \"Ardia is not connected\" when the owner's Ardia isn't open on this computer: use managed-pod for pages that need no login, " +
+      "and ask the owner to open Ardia for the rest. auto then opens the page in managed-pod, signed out. " +
       'To work in a logged-in Web App without disturbing the owner\'s own tab, open a background sub-tab: { mode: "user-chrome", appId: "slack", newTab: true }, ' +
       "act on the returned tab.tabId with helm_browser_action (mode: user-chrome), then close it with helm_browser_close.",
     input: z.object({
@@ -990,12 +992,12 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
       pinned: z.boolean().optional(),
       activate: z.boolean().optional().describe("Bring the tab to the front. Default: true for managed-pod, false for user-chrome."),
       mode: BrowserMode.default("auto"),
-      newTab: z.boolean().optional().describe("In user-chrome every tab is a new one; with mode auto this picks user-chrome when that browser is connected."),
+      newTab: z.boolean().optional().describe("In user-chrome every tab is a new one; with mode auto this picks user-chrome when Ardia is connected."),
     }).default({ mode: "auto" }),
     run: async (i) => {
-      const userChrome = i.mode === "user-chrome" || (i.mode === "auto" && i.newTab === true && s.extHub.ardiaConnected);
+      const userChrome = i.mode === "user-chrome" || (i.mode === "auto" && i.newTab === true && s.ardiaHub.connected);
       if (userChrome) {
-        const tab = await s.extHub.openTab({
+        const tab = await s.ardiaHub.openTab({
           ...(i.url && { url: i.url }), ...(i.appId && { appId: i.appId }), activate: i.activate ?? false,
         });
         return { tab, via: "chrome_extension", mode: "user-chrome" };
@@ -1016,14 +1018,14 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
     input: z.object({ tabId: z.number().int().nonnegative(), mode: BrowserMode.default("auto") }),
     run: async (i) => {
       let userChrome = i.mode === "user-chrome";
-      if (i.mode === "auto" && s.extHub.tabs().some(({ tabId }) => tabId === i.tabId)) {
+      if (i.mode === "auto" && s.ardiaHub.tabs().some(({ tabId }) => tabId === i.tabId)) {
         // The pod's tabs and the owner's are numbered separately: never guess between two live tabs.
         if ((await s.cdpBrowser.listTabs()).some(({ tabId }) => tabId === i.tabId)) {
           throw new Error(`tab ${i.tabId} exists both in the pod browser and in the owner's browser; pass mode "managed-pod" or "user-chrome"`);
         }
         userChrome = true;
       }
-      if (userChrome) return { ...(await s.extHub.closeTab(i.tabId)), via: "chrome_extension", mode: "user-chrome" };
+      if (userChrome) return { ...(await s.ardiaHub.closeTab(i.tabId)), via: "chrome_extension", mode: "user-chrome" };
       return s.cdpBrowser.closeTab(i.tabId);
     },
   });
@@ -1031,17 +1033,17 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
   t({
     name: "helm_browser_status",
     title: "Browser status",
-    description: "Browser capabilities across the mesh: delegated Chrome tabs and managed browsers.",
+    description: "What browsers this computer has: whether the owner's Ardia is connected (`ardia.connected`, needed for mode user-chrome), the tabs agents may use there, and the pod's managed browser.",
     input: z.object({}),
     readOnly: true,
-    run: async () => ({ local: s.browser.localCapabilities(), chrome: s.extHub.status(), tabs: s.extHub.tabs() }),
+    run: async () => ({ local: s.browser.localCapabilities(), ardia: s.ardiaHub.status(), tabs: s.ardiaHub.tabs() }),
   });
 
   t({
     name: "helm_browser_action",
     title: "Browser action",
     description:
-      "Act in a browser: snapshot_aria (returns [ref=...] handles; <select>s list their options), click/hover/type/press by ref, select (pick a native <select> option by value or label — use instead of click/type on dropdowns), navigate, screenshot, dialog (accept/dismiss an open alert/confirm/prompt; a result carrying `dialog` means one is open and the page waits for it). mode: user-chrome (owner's delegated tabs), managed-pod (isolated Chromium), auto. Fails over to peer pods.",
+      "Act in a browser: snapshot_aria (returns [ref=...] handles; <select>s list their options), click/hover/type/press by ref, select (pick a native <select> option by value or label — use instead of click/type on dropdowns), navigate, screenshot, dialog (accept/dismiss an open alert/confirm/prompt; a result carrying `dialog` means one is open and the page waits for it). mode: user-chrome (the tabs agents may use in the owner's Ardia), managed-pod (isolated Chromium), auto (the first, else the second). Without a tabId it fails over to other computers of the owner; when none has Ardia connected, user-chrome fails with \"Ardia is not connected\".",
     input: z.object({
       mode: BrowserMode.default("auto"),
       affinityPodId: z.string().optional(),
@@ -1056,7 +1058,7 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
     name: "helm_browser_takeover",
     title: "Request human takeover",
     description:
-      "Ask the human to take over a tab in their own browser (one opened with mode user-chrome, or one they shared), for example to sign in. Automation in it pauses until they resume. " +
+      "Ask the human to take over a tab in their own browser (one opened with mode user-chrome, or one they handed over), for example to sign in. Automation in it pauses until they resume. " +
       "Not for the pod's own browser: nobody sees it, so open the page with mode user-chrome first.",
     input: z.object({ tabId: z.number().int(), reason: z.string().min(1) }),
     run: async (i) => {

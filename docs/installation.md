@@ -11,7 +11,6 @@ Helm ships as an app for your computer (which bundles the `helm` / `helmd` binar
 | **Linux `arm64` (`linux-arm64`)** | — | Yes (`helmd-<ver>-linux-arm64.tar.gz`) | `curl -fsSL .../install.sh \| bash -s -- --cli-only` |
 | **Windows `x64` (`windows-x64`)** | — | Yes, [by hand](#windows-x64) (`helmd-<ver>-windows-x64.zip`) | [GitHub Releases](https://github.com/sudhanshug16/helm/releases/latest) |
 | **Android** | Sideload `.apk` | — | [GitHub Releases](https://github.com/sudhanshug16/helm/releases/latest) |
-| **Chrome** | Unpacked extension `.zip` | — | `--with-chrome-ext` or [GitHub Releases](https://github.com/sudhanshug16/helm/releases/latest) |
 
 > **macOS Intel (`darwin-x64`) or other architectures:** Build from source with Bun (see [Building from source](#building-from-source)).
 
@@ -42,7 +41,10 @@ Options:
 - **Debian / Ubuntu `.deb`:** `... | bash -s -- --deb`
 - **Desktop app only:** `... | bash -s -- --desktop-only`
 - **User-local macOS app dir:** `... | bash -s -- --app-dir "$HOME/Applications"`
-- **Include Chrome extension:** `... | bash -s -- --with-chrome-ext`
+
+### If you have Helm's Chrome extension
+
+Helm has none any more: agents use Ardia's tabs and helmd's own Chromium. An installed one no longer connects and its popup says so. Remove it in `chrome://extensions`, then delete `~/.local/share/helm/chrome-extension` if the installer put it there.
 
 ### How the Helm app exposes `helm` in your shell
 

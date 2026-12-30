@@ -6,7 +6,7 @@
  * closed `<dialog>`s, transparent elements, and fixed-position UI (slide-out
  * drawers) translated fully outside the viewport. Links carry a compact
  * `[href=...]` (relative for same-origin). Native `<select>`s carry their
- * current `[value=...]` and a capped `[options=...]` list for the `select` action.
+ * current `[value=...]` (never of a card or code field) and a capped `[options=...]` list for the `select` action.
  */
 export const SNAPSHOT_SCRIPT = `(() => {
   const interactive = 'a[href],button,input,select,textarea,summary,[role=button],[role=link],[role=checkbox],[role=radio],[role=tab],[role=menuitem],[role=switch],[role=combobox],[role=textbox],[contenteditable=true]';
@@ -35,7 +35,8 @@ export const SNAPSHOT_SCRIPT = `(() => {
     let out = '';
     const all = Array.from(el.options || []);
     const current = all.find((o) => o.selected);
-    if (current) { const v = optionText(current) || current.value; if (v) out += ' [value=' + JSON.stringify(v.slice(0, 120)) + ']'; }
+    const card = /(^|\\s)(one-time-code|cc-[a-z-]+)(\\s|$)/i.test(el.getAttribute('autocomplete') || '');
+    if (current && !card) { const v = optionText(current) || current.value; if (v) out += ' [value=' + JSON.stringify(v.slice(0, 120)) + ']'; }
     const seen = new Set(), names = [];
     for (const o of all) { if (o.disabled) continue; const t = (optionText(o) || o.value || '').slice(0, 80); if (t && !seen.has(t)) { seen.add(t); names.push(t); } }
     if (!names.length) return out;
