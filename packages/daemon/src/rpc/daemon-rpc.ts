@@ -7,15 +7,13 @@ import {
   importMuseBundleFromDir,
   type RpcContext,
 } from "@helm/core";
-import { DaemonSystemMethods, RpcMethods, TaskStatus, type RpcResponse } from "@helm/protocol";
+import { DaemonSystemMethods, RpcMethods, type RpcResponse } from "@helm/protocol";
 import { z } from "zod";
 import type { HelmDaemon } from "../server";
-import { BrowserRouteRequest } from "../browser/router";
 import { toolJsonSchema } from "../agents/tool-registry";
 import { automationSummary } from "../agents/automation-tools";
 import { MeshPeerError } from "../mesh/sync-manager";
 import { McpOAuthError } from "../tools/mcp-oauth";
-import { suggestStudioEdit } from "../studio/suggest";
 import { inspectChat, publishChatDebug } from "../debug/chat-debug";
 import { SlackSessionError } from "../slack/session";
 
@@ -54,8 +52,8 @@ const system = <I extends z.ZodType, O extends z.ZodType>(
 
 /**
  * Daemon-level RPC methods (beyond the protocol's `RpcMethods`): agent
- * dispatch, browser routing, MCP / CLI management, importer, Android
- * command queue, mesh and cron control. Same envelope as protocol methods.
+ * dispatch, browser status and Sites, MCP / CLI management, importer, mesh
+ * and cron control. Same envelope as protocol methods.
  */
 export const DaemonMethods = {
   "board.dispatch": system(DaemonSystemMethods["board.dispatch"], (p, d) => d.bus.dispatchBoardTask(p.taskId, p.body, p.requestId)),
@@ -72,10 +70,6 @@ export const DaemonMethods = {
     if (!run) throw new HelmError("not_found", `run not found: ${p.runId}`);
     return { run };
   }),
-  "runs.stats": m(z.object({ since: z.string().optional(), until: z.string().optional() }).default({}), "Token / cost accounting.", (p, d) => d.core.getRunStats(p)),
-  "tasks.move": m(z.object({ id: z.string(), status: TaskStatus, note: z.string().optional() }), "Validated status transition.", (p, d, ctx) =>
-    d.core.moveTaskStatus(p.id, p.status, ctx.actorId ?? "owner", p.note),
-  ),
 
   "tools.list": m(Empty, "Canonical Helm tool surface (same as /mcp and agents).", (_p, d) => ({
     tools: d.tools.list().map((t) => ({
@@ -112,18 +106,6 @@ export const DaemonMethods = {
       peers: d.mesh.browserPeers(),
     };
   }),
-  "browser.tabs": m(z.object({ refresh: z.boolean().default(false) }).default({ refresh: false }), "Delegated Chrome tabs.", async (p, d) => ({
-    tabs: p.refresh ? await d.extHub.refreshTabs() : d.extHub.tabs(),
-  })),
-  "browser.action": m(BrowserRouteRequest, "Route a browser action (local first, then mesh failover).", (p, d) => d.browser.route(p)),
-  "browser.takeover": m(z.object({ tabId: z.number().int(), reason: z.string().default("Agent requested help") }), "Ask the human to take over a tab.", (p, d) => {
-    d.browser.requestTakeover(p.tabId, p.reason);
-    return { ok: true };
-  }),
-  "browser.revoke": m(z.object({ tabId: z.number().int(), reason: z.string().optional() }), "Release a delegated tab.", (p, d) => {
-    d.extHub.revoke(p.tabId, p.reason);
-    return { ok: true };
-  }),
   "browser.stop_all": system(DaemonSystemMethods["browser.stop_all"], async (p, d) => {
     d.extHub.stopAll(p.reason);
     await Promise.all([d.cdpBrowser.stopAll(p.reason), d.playwright.close(p.reason)]);
@@ -156,14 +138,6 @@ export const DaemonMethods = {
     await d.mcpOAuth.disconnect(p.serverId);
     return { ok: true as const };
   })),
-  "mcp.tools.list": m(z.object({ server: z.string(), refresh: z.boolean().default(false) }), "Discover an MCP server's tools.", async (p, d) => ({
-    tools: await d.mcpClients.discoverTools(p.server, { refresh: p.refresh }),
-  })),
-  "mcp.tools.call": m(
-    z.object({ server: z.string(), tool: z.string(), arguments: z.record(z.string(), z.unknown()).default({}) }),
-    "Call an MCP tool as the owner.",
-    (p, d) => d.mcpClients.callTool(p.server, p.tool, p.arguments),
-  ),
 
   "cli.list": system(DaemonSystemMethods["cli.list"], (_p, d) => ({ clis: d.cli.discover() })),
   "cli.register": m(z.object({ name: z.string(), path: z.string().optional(), description: z.string().optional() }), "Register a custom CLI.", (p, d) => ({
@@ -192,11 +166,6 @@ export const DaemonMethods = {
   "acp.discover": system(DaemonSystemMethods["acp.discover"], async (p, d) => ({ agents: await d.discoverAcp(p.refresh) })),
   "acp.models": system(DaemonSystemMethods["acp.models"], (p, d) => d.acpModels.get(p)),
 
-  "android.commands.enqueue": m(z.object({ command: z.record(z.string(), z.unknown()) }), "Queue a command for the owner's phone.", (p, d) => ({
-    record: d.android.enqueue(p.command as never, "owner"),
-  })),
-  "android.commands.list": m(Empty, "Android command queue.", (_p, d) => ({ commands: d.android.list() })),
-
   "mesh.status": system(DaemonSystemMethods["mesh.status"], (_p, d) => ({
     podId: d.core.podId,
     podName: d.config.podName,
@@ -212,11 +181,6 @@ export const DaemonMethods = {
   "mesh.join_info": system(DaemonSystemMethods["mesh.join_info"], (_p, d) => d.meshJoinInfo()),
   "mesh.add_peer": system(DaemonSystemMethods["mesh.add_peer"], (p, d) => d.addMeshPeer(p)),
   "mesh.remove_peer": system(DaemonSystemMethods["mesh.remove_peer"], (p, d) => d.removeMeshPeer(p)),
-  /** @deprecated use `mesh.add_peer` (kept for older clients). */
-  "mesh.peers.add": m(z.object({ baseUrl: z.url() }), "Add a peer pod URL (pairs live, like mesh.add_peer).", async (p, d) => {
-    await d.addMeshPeer({ url: p.baseUrl });
-    return { peers: d.mesh.peerStates() };
-  }),
 
   "cron.jobs.list": m(Empty, "Scheduled jobs.", (_p, d) => ({ jobs: d.cron.list() })),
   "cron.jobs.upsert": m(z.record(z.string(), z.unknown()), "Create / update a cron job.", (p, d) => ({ job: d.cron.upsert(p) })),
@@ -353,9 +317,6 @@ export const DaemonMethods = {
   "studio.live.action": system(DaemonSystemMethods["studio.live.action"], (p, d, ctx) => d.studio.liveAction(p, ctx.signal)),
   "studio.ask": system(DaemonSystemMethods["studio.ask"], (p, d) => ({ turn: d.studio.jobs.ask(p) })),
   "studio.chat": system(DaemonSystemMethods["studio.chat"], (p, d) => d.studio.jobs.chat(p)),
-  "studio.suggest": system(DaemonSystemMethods["studio.suggest"], async (p, d, ctx) => ({
-    proposal: await suggestStudioEdit(d, d.studio.draft(p.appId), p, ctx.signal),
-  })),
   "activity.record": system(DaemonSystemMethods["activity.record"], (p, d) => ({
     ok: true as const,
     ...d.core.activity.record(p.entries, p.current),

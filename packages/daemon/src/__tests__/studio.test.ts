@@ -473,9 +473,9 @@ describe("studio drafts, history and persistence", () => {
     // Unknown keys never reach the document.
     expect((await rpcError(t, "studio.save", { appId, baseRevision: 2, ops: [{ op: "setApp", name: "x", script: "alert(1)" }] })).code).toBe("bad_request");
     expect((await rpcError(t, "studio.get", { appId: "app_missing00" })).code).toBe("not_found");
-    // studio.suggest resolves the saved draft first (the assistant itself is tested with its module).
-    const suggest = await rpcError(t, "studio.suggest", { appId: "app_missing00", baseRevision: 0, anchor: { kind: "app" }, prompt: "add a table" });
-    expect(suggest.code).toBe("not_found");
+    // studio.ask resolves the saved draft first (the assistant itself is tested with its module).
+    const ask = await rpcError(t, "studio.ask", { appId: "app_missing00", baseRevision: 0, anchor: { kind: "app" }, prompt: "add a table" });
+    expect(ask.code).toBe("not_found");
   });
 
   test("restore is undo: an earlier revision becomes a new draft revision; stale restores are rejected", async () => {

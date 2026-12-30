@@ -54,7 +54,7 @@ describe("pod message routing", () => {
       "not-json",
       JSON.stringify({ type: "delegate_tab", tab: { tabId: 4, windowId: 1, url: "", title: "", active: true, delegated: true } }),
       JSON.stringify({ type: "action", request: { id: newId("browserAction"), tabId: 4, action: { kind: "cdp", method: "Network.getCookies" } } }),
-      JSON.stringify({ type: "revoke_tab", tabId: "4" }),
+      JSON.stringify({ type: "human_takeover", tabId: "4", initiatedBy: "agent", reason: "Sign in", active: true }),
     ]) expect(readPodMessage(value, true)).toBeUndefined();
     expect(readPodMessage('{"type":"stop_all"}', true)?.type).toBe("stop_all");
   });

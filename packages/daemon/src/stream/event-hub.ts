@@ -11,7 +11,7 @@ export type EventFrame = Extract<HelmServerFrame, { kind: "event" }>;
 export type EventListener = (frame: EventFrame, json: () => string) => void;
 
 /**
- * Sequenced fan-out of `HelmStreamEvent`s to WebSocket / SSE subscribers with
+ * Sequenced fan-out of `HelmStreamEvent`s to WebSocket subscribers with
  * a bounded replay ring, so reconnecting clients resume from `sinceSeq`.
  *
  * - Durable events get the next sequence number and are retained for replay.

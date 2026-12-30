@@ -101,11 +101,6 @@ export class AndroidCommandQueue {
     return this.records.get(commandId);
   }
 
-  list(): AndroidCommandRecord[] {
-    this.expire(this.clock().getTime());
-    return [...this.records.values()].sort((a, b) => b.command.commandId.localeCompare(a.command.commandId));
-  }
-
   /** Resolve once the command reaches a terminal state (or `timeoutMs` passes). */
   waitFor(commandId: string, timeoutMs = 30_000): Promise<AndroidCommandRecord | undefined> {
     const rec = this.records.get(commandId);

@@ -162,11 +162,6 @@ describe("POST /api/rpc", () => {
 
   test("other routes are untouched for a remote caller that accepts gzip", async () => {
     const headers = { ...proxied, "accept-encoding": "gzip" };
-    const stop = new AbortController();
-    const sse = await fetch(`${d.url}/api/events/stream`, { headers, signal: stop.signal });
-    expect(sse.headers.get("content-type")).toBe("text/event-stream");
-    expect(sse.headers.get("content-encoding")).toBeNull();
-    stop.abort();
     const { attachment } = await (async () => {
       const form = new FormData();
       form.append("file", new File(["text ".repeat(2000)], "notes.txt", { type: "text/plain" }));

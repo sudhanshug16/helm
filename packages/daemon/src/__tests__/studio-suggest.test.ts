@@ -213,7 +213,7 @@ beforeEach(() => {
   mcpCalls = 0;
 });
 
-describe("studio.suggest engine", () => {
+describe("App Builder proposals", () => {
   test("component anchor: one tool-less request, scoped context, checked proposal, nothing saved", async () => {
     const doc = orientationsApp();
     const before = structuredClone(doc);

@@ -551,7 +551,7 @@ describe("assistant proposals", () => {
 });
 
 describe("studio.* RPC contracts", () => {
-  test("save, live action and suggest inputs enforce their invariants", () => {
+  test("save, live action and ask inputs enforce their invariants", () => {
     expect(DaemonSystemMethods["studio.save"].input.parse({ appId: APP, baseRevision: 0, ops: [{ op: "setApp", name: "X" }] }).ops).toHaveLength(1);
     expect(DaemonSystemMethods["studio.save"].input.safeParse({ appId: APP, baseRevision: 0, ops: [] }).success).toBe(false);
 
@@ -561,9 +561,9 @@ describe("studio.* RPC contracts", () => {
     expect(DaemonSystemMethods["studio.live.action"].input.safeParse({ ...action, selectedIds: Array.from({ length: 101 }, (_, i) => i) }).success).toBe(false);
     expect(DaemonSystemMethods["studio.live.action"].input.safeParse({ ...action, tool: "anything" }).data).not.toHaveProperty("tool");
 
-    const suggest = { appId: APP, baseRevision: 1, anchor: { kind: "component", componentId: C.roster }, prompt: "Add a region column" };
-    expect(DaemonSystemMethods["studio.suggest"].input.safeParse(suggest).success).toBe(true);
-    expect(DaemonSystemMethods["studio.suggest"].input.safeParse({ ...suggest, rows: [{ id: 1 }] }).success).toBe(false);
+    const ask = { appId: APP, baseRevision: 1, anchor: { kind: "component", componentId: C.roster }, prompt: "Add a region column" };
+    expect(DaemonSystemMethods["studio.ask"].input.safeParse(ask).success).toBe(true);
+    expect(DaemonSystemMethods["studio.ask"].input.safeParse({ ...ask, rows: [{ id: 1 }] }).success).toBe(false);
 
     expect(DaemonSystemMethods["studio.live.page"].input.parse({ appId: APP, pageId: HOME })).toEqual({ appId: APP, pageId: HOME, params: {}, state: {} });
     expect(DaemonSystemMethods["studio.metadata"].input.parse({ connection: "backend" }).refresh).toBe(false);

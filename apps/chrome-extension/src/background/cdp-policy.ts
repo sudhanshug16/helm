@@ -55,7 +55,7 @@ export function assertCdpMethod(method: string, params: Record<string, unknown> 
 }
 
 const inboundTypes = [
-  "auth_ok", "auth_failed", "ping", "pong", "list_tabs", "revoke_tab", "action", "human_takeover", "stop_all", "error",
+  "auth_ok", "auth_failed", "ping", "pong", "action", "human_takeover", "stop_all", "error",
 ] as const;
 
 type PodMessage = Extract<ChromeExtMessage, { type: (typeof inboundTypes)[number] }>;

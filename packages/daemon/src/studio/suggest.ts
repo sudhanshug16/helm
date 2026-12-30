@@ -42,7 +42,7 @@ import { namedConnections, SAMPLE_CONNECTION } from "./connections";
 import { currentStudioTrace } from "./live";
 
 /**
- * App Builder proposals for Helm Studio (`studio.suggest` and `studio.ask`).
+ * App Builder proposals for Helm Studio (`studio.ask`).
  *
  * One bounded request to the owner's configured model (the default agent's)
  * through `AgentRuntime.complete()`

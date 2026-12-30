@@ -185,7 +185,7 @@ export type StudioAskTurn = z.infer<typeof StudioAskTurnSchema>;
 export const StudioChatInputSchema = z.strictObject({ appId: AppIdSchema, anchor: StudioSuggestAnchorSchema.optional() });
 export type StudioChatInput = z.input<typeof StudioChatInputSchema>;
 
-/** Legacy `studio.suggest` returns a proposal. Background Ask jobs validate and save one automatically. */
+/** An edit the assistant proposes. Ask jobs validate and save it automatically. */
 export const StudioProposalSchema = z.object({
   baseRevision: z.number().int().nonnegative(),
   anchor: StudioSuggestAnchorSchema,

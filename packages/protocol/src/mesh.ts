@@ -331,13 +331,9 @@ export const ChromeExtMessage = z.discriminatedUnion("type", [
   // both directions
   z.object({ type: z.literal("ping"), nonce: z.string() }),
   z.object({ type: z.literal("pong"), nonce: z.string() }),
-  // helmd -> ext
-  z.object({ type: z.literal("list_tabs"), requestId: z.string() }),
-  // ext -> helmd
-  z.object({ type: z.literal("tabs"), requestId: z.string(), tabs: z.array(BrowserTabInfo) }),
   // ext -> helmd (user delegated a tab from the extension UI)
   z.object({ type: z.literal("delegate_tab"), tab: BrowserTabInfo }),
-  // both: user revoked in UI, or helmd releases the tab
+  // ext -> helmd: the user took the tab back, or it closed
   z.object({ type: z.literal("revoke_tab"), tabId: z.number().int(), reason: z.string().optional() }),
   // helmd -> ext
   z.object({ type: z.literal("action"), request: BrowserActionRequest }),

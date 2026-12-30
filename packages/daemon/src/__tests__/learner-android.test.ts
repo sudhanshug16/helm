@@ -22,6 +22,12 @@ describe("Android ingress + command pickup (apps/mobile contract)", () => {
       headers: { Authorization: `Bearer ${OWNER_TOKEN}`, "X-Helm-Scope": "owner", ...(init.body ? { "Content-Type": "application/json" } : {}), ...(init.headers as Record<string, string>) },
     });
 
+  const enqueue = async (command: Record<string, unknown>) => {
+    const { status, output } = await t.rpc("tools.call", { name: "android_command", arguments: { command } });
+    expect(status).toBe("ok");
+    return output as Pick<AndroidCommand, "commandId">;
+  };
+
   test("notification + SMS ingress is owner-authorized and deduped by Idempotency-Key", async () => {
     const notif = { type: "notification_received", notificationKey: "0|com.slack|1", packageName: "com.Slack", appName: "Slack", title: "Dana", text: "Can you review?", canInlineReply: true, postedAt: new Date().toISOString() };
     expect((await fetch(`${t.url}${podRoutes.androidEvents}`, { method: "POST", body: JSON.stringify(notif) })).status).toBe(401);
@@ -44,27 +50,25 @@ describe("Android ingress + command pickup (apps/mobile contract)", () => {
 
   test("command queue: 204 when empty, one AndroidCommand per pickup, results acknowledged", async () => {
     expect((await device("/api/events/android/commands")).status).toBe(204);
-    const { record } = await t.rpc("android.commands.enqueue", { command: { type: "sms_send", to: "+15551234567", body: "On my way" } });
+    const { commandId } = await enqueue({ type: "sms_send", to: "+15551234567", body: "On my way" });
     const r = await device(podRoutes.androidCommands);
     expect(r.status).toBe(200);
     const cmd = AndroidCommand.parse(await r.json());
-    expect(cmd).toMatchObject({ type: "sms_send", commandId: record.command.commandId, to: "+15551234567" });
+    expect(cmd).toMatchObject({ type: "sms_send", commandId, to: "+15551234567" });
     expect((await device("/api/events/android/commands")).status).toBe(204);
 
     const result = { type: "command_result", commandId: cmd.commandId, ok: true };
     const ack = await device("/api/events/android", { method: "POST", body: JSON.stringify(result), headers: { "Idempotency-Key": `${cmd.commandId}:command_result` } });
     expect(ack.status).toBe(200);
-    const { commands } = await t.rpc("android.commands.list");
-    expect(commands.find((c: any) => c.command.commandId === cmd.commandId).status).toBe("succeeded");
+    expect(((await ack.json()) as any).record).toMatchObject({ command: { commandId }, status: "succeeded" });
 
     // Accessibility snapshot reports attach to the command.
-    const { record: snap } = await t.rpc("android.commands.enqueue", { command: { type: "accessibility_snapshot" } });
+    const snap = await enqueue({ type: "accessibility_snapshot" });
     const picked = AndroidCommand.parse(await (await device("/api/events/android/commands")).json());
-    expect(picked.commandId).toBe(snap.command.commandId);
+    expect(picked.commandId).toBe(snap.commandId);
     await device("/api/events/android", { method: "POST", body: JSON.stringify({ type: "accessibility_snapshot", commandId: picked.commandId, packageName: "com.example", tree: "{}" }) });
-    await device("/api/events/android", { method: "POST", body: JSON.stringify({ type: "command_result", commandId: picked.commandId, ok: true }) });
-    const rec = (await (await device(`/api/events/android/commands/${picked.commandId}`)).json()) as any;
-    expect(rec.snapshot).toEqual({ packageName: "com.example", tree: "{}" });
+    const done = await device("/api/events/android", { method: "POST", body: JSON.stringify({ type: "command_result", commandId: picked.commandId, ok: true }) });
+    expect(((await done.json()) as any).record.snapshot).toEqual({ packageName: "com.example", tree: "{}" });
 
     // Unknown command results are accepted as 409 (the device treats them as delivered).
     const unknown = await device("/api/events/android", { method: "POST", body: JSON.stringify({ type: "command_result", commandId: newId("command"), ok: false }) });

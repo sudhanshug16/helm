@@ -140,8 +140,7 @@ const SLOW_RPC_TIMEOUT_MS: Partial<Record<DaemonSystemMethod, number>> = {
   // helmd bounds the upload to the Hub at ten minutes.
   "clips.publishToHub": 660_000,
   "debug.publishChat": 300_000,
-  // Studio: the App Builder model request is bounded at 120s in helmd; discovery and Live reach MCP servers.
-  "studio.suggest": 130_000,
+  // Studio: discovery and Live reach MCP servers.
   // Two parallel 15s eligibility reads, then a 60s write, plus transport and tool discovery.
   "studio.live.action": 100_000,
   "studio.metadata": 45_000, "studio.live.page": 45_000, "studio.publish": 45_000,

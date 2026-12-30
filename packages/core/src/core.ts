@@ -64,7 +64,7 @@ import { ProjectRepository } from "./repositories/projects";
 import { SkillStore } from "./skills/skill-store";
 import { AuthzAuditStore, HabitStore } from "./habits/habit-store";
 import { RoleRepository } from "./repositories/roles";
-import { RunRepository, type RunStats, type StartRunInput, type TokenUsageDelta } from "./repositories/runs";
+import { RunRepository, type StartRunInput, type TokenUsageDelta } from "./repositories/runs";
 import { getLocalMeta, setLocalMeta, SettingsRepository } from "./repositories/settings";
 import {
   TaskRepository,
@@ -899,10 +899,6 @@ export class HelmCore {
 
   listActiveRuns(): AgentRun[] {
     return this.runs.listActive();
-  }
-
-  getRunStats(q: { since?: string; until?: string } = {}): RunStats {
-    return this.runs.stats(q);
   }
 
   /* ======================================================================== */

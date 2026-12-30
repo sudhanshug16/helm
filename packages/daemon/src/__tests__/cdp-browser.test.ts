@@ -426,13 +426,14 @@ test("managed routing falls back to Playwright on Chromium startup failure and r
     }),
   });
   const action = { kind: "snapshot_aria" };
-  const first = await t.rpc("browser.action", { mode: "managed-pod", action });
+  const act = (step: Record<string, unknown>) => t.rpc("tools.call", { name: "helm_browser_action", arguments: { ...step, action } });
+  const { output: first } = await act({ mode: "managed-pod" });
   expect(first).toMatchObject({ via: "managed_playwright", ok: true, ariaSnapshot: "Playwright" });
-  expect(await t.rpc("browser.action", { mode: "auto", tabId: first.tabId, action })).toMatchObject({ tabId: first.tabId, ok: true });
+  expect(await act({ mode: "auto", tabId: first.tabId })).toMatchObject({ status: "ok", output: { tabId: first.tabId, ok: true } });
   expect(started).toBe(1);
-  expect((await t.rpcRaw("browser.takeover", { tabId: first.tabId, reason: "Sign in" })).body.error.message).toContain("user-chrome");
+  expect(await t.rpc("tools.call", { name: "helm_browser_takeover", arguments: { tabId: first.tabId, reason: "Sign in" } })).toMatchObject({ status: "error", error: expect.stringContaining("user-chrome") });
   await t.rpc("browser.stop_all", {});
-  expect((await t.rpcRaw("browser.action", { mode: "auto", tabId: first.tabId, action })).body.ok).toBe(false);
+  expect((await act({ mode: "auto", tabId: first.tabId })).status).toBe("error");
 });
 
 test("press with a ref focuses that element before dispatching the key", async () => {

@@ -58,11 +58,9 @@ import {
   StudioLivePageResultSchema,
   StudioMetadataInputSchema,
   StudioMetadataResultSchema,
-  StudioProposalSchema,
   StudioPublishResultSchema,
   StudioSaveInputSchema,
   StudioSaveResultSchema,
-  StudioSuggestInputSchema,
 } from "./studio";
 import { ActivityListInput, ActivityListResult, ActivityRecordInput } from "./activity";
 import { DiagnosticsResult } from "./diagnostics";
@@ -985,11 +983,6 @@ export const DaemonSystemMethods = {
     z.object({ items: z.array(StudioAskTurnSchema), revision: z.number().int().nonnegative() }),
     "Read saved Ask turns in order, optionally for one anchor, and the current draft revision.",
   ),
-  "studio.suggest": method(
-    StudioSuggestInputSchema,
-    z.object({ proposal: StudioProposalSchema }),
-    "Ask the optional assistant for an edit proposal scoped to an App, page or component. Returns ops and a summary; nothing applies until the author saves them.",
-  ),
   "activity.record": method(
     ActivityRecordInput,
     z.object({ ok: z.literal(true), recorded: z.number().int().nonnegative() }),
@@ -1489,7 +1482,7 @@ export function parseRpcParams<M extends RpcMethod>(m: M, params: unknown): RpcP
 }
 
 /* ------------------------------------------------------------------------ */
-/* Live stream (WebSocket frames / SSE `data:` payloads)                    */
+/* Live stream (WebSocket frames)                                           */
 /* ------------------------------------------------------------------------ */
 
 /** A watched / observed T3 Code thread changed status, title, link, or run. Topic `t3`. */

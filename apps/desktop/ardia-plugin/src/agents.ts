@@ -168,9 +168,6 @@ async function hear(raw: string) {
       break;
     case "auth_failed": closeSocket(socket); break;
     case "ping": say({ type: "pong", nonce: frame.nonce }); break;
-    case "list_tabs":
-      say({ type: "tabs", requestId: frame.requestId, tabs: [...held].flatMap(([id, item]) => { const tab = find(id); return tab ? [info(tab, item)] : []; }) });
-      break;
     case "action": say({ type: "action_result", result: await act(frame.request) }); break;
     case "open_tab": {
       const answer = { type: "open_tab_result", requestId: frame.requestId };
@@ -203,7 +200,6 @@ async function hear(raw: string) {
       await notify("Helm needs you in this tab", `${String(frame.reason).replace(/[.\s]*$/, "")}. When you're done, choose Let Helm Use This Tab.`);
       break;
     }
-    case "revoke_tab": { const id = byNumber(frame.tabId); if (id) letGo(id); break; }
     case "stop_all": for (const id of [...held.keys()]) letGo(id); break;
   }
   helm.changed();

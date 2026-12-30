@@ -12,7 +12,7 @@ const refused = async (tabId, action) => { const answer = await tool("helm_brows
 const size = (base64) => { const b = Buffer.from(base64, "base64"); for (let i = 2; i < b.length;) { const kind = b[i + 1]; if (kind >= 0xc0 && kind <= 0xc3) return [b.readUInt16BE(i + 7), b.readUInt16BE(i + 5)]; i += 2 + b.readUInt16BE(i + 2); } };
 const refOf = (snapshot, name) => { const ref = new RegExp(`${name}[^\\n]*\\[ref=(e\\d+)\\]`).exec(snapshot)?.[1]; assert.ok(ref, `no ${name} in ${snapshot}`); return ref; };
 const read = async (tabId) => (await act(tabId, { kind: "snapshot_aria" })).ariaSnapshot;
-const shared = async () => (await rpc("browser.tabs", { refresh: true })).tabs;
+const shared = async () => (await rpc("browser.status")).tabs;
 let tab, before;
 await suite([
   ["the plugin joins as the owner's browser and shares nothing by itself", async () => {

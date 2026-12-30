@@ -233,26 +233,11 @@ describe("wire format", () => {
     expect(texts).toEqual(Array(3).fill(JSON.stringify(frame)));
   });
 
-  test("WebSocket and SSE clients receive exactly the serialised frame", async () => {
-    const ctrl = new AbortController();
-    const res = await fetch(`${t.url}/api/events/stream`, { signal: ctrl.signal });
-    const reader = res.body!.getReader();
-    let sse = "";
-    void (async () => {
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) return;
-        sse += new TextDecoder().decode(value);
-      }
-    })().catch(() => {});
+  test("WebSocket clients receive exactly the serialised frame", async () => {
     const client = await RawClient.subscribed();
-    await until(() => sse.includes("event: hello"));
     const frames = [hub().publish(liveOnly("é\u2028🙂\n")), hub().publish(durable(1, 3)), hub().publish({ type: "heartbeat" } as HelmStreamEvent)];
-    const block = (f: EventFrame) => `${f.event.type === "heartbeat" ? "" : `id: ${f.seq}\n`}event: ${f.event.type}\ndata: ${JSON.stringify(f)}\n\n`;
-    await until(() => client.texts.length >= 4 && sse.includes("event: heartbeat"));
+    await until(() => client.texts.length >= 4);
     expect(client.texts.slice(-3)).toEqual(frames.map((f) => JSON.stringify(f)));
-    expect(sse.endsWith(frames.map(block).join(""))).toBe(true);
-    ctrl.abort();
   });
 });
 

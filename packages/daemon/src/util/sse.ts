@@ -54,12 +54,3 @@ export async function* parseSse(body: ReadableStream<Uint8Array> | null): AsyncG
     reader.releaseLock();
   }
 }
-
-/** Encode one SSE frame. */
-export function sseFrame(data: string, opts: { event?: string; id?: string | number } = {}): string {
-  let out = "";
-  if (opts.id !== undefined) out += `id: ${opts.id}\n`;
-  if (opts.event) out += `event: ${opts.event}\n`;
-  for (const line of data.split("\n")) out += `data: ${line}\n`;
-  return `${out}\n`;
-}

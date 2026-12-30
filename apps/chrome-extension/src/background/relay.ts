@@ -160,12 +160,6 @@ export class ChromeRelay {
       case "pong":
         if (message.nonce === this.pendingPing) this.pendingPing = undefined;
         break;
-      case "list_tabs":
-        this.send({ type: "tabs", requestId: message.requestId, tabs: await this.delegatedTabs() }, socket);
-        break;
-      case "revoke_tab":
-        await this.revoke(message.tabId, message.reason);
-        break;
       case "action":
         await this.execute(message.request, socket);
         break;
@@ -235,11 +229,11 @@ export class ChromeRelay {
     await this.delegate(tab.id, groupId, generation);
   }
 
-  private async revoke(tabId: number, reason = "Delegation revoked", notify = false) {
+  private async revoke(tabId: number, reason = "Delegation revoked") {
     if (!this.grants.delete(tabId)) return;
     this.revisions.delete(tabId);
     this.paused.delete(tabId);
-    if (notify && this.state === "connected") this.send({ type: "revoke_tab", tabId, reason });
+    if (this.state === "connected") this.send({ type: "revoke_tab", tabId, reason });
     await Promise.all([this.disconnectTab(tabId, reason), this.persist()]);
   }
 
@@ -369,21 +363,21 @@ export class ChromeRelay {
       this.revisions.set(tabId, (this.revisions.get(tabId) ?? 0) + 1);
     }
     if (grant.managedGroupId !== undefined && change.groupId !== undefined && change.groupId !== grant.managedGroupId) {
-      await this.revoke(tabId, "Tab left the Helm group", true);
+      await this.revoke(tabId, "Tab left the Helm group");
       return;
     }
     if (change.url) {
       try {
         webUrl(change.url);
       } catch {
-        await this.revoke(tabId, "Tab left the web", true);
+        await this.revoke(tabId, "Tab left the web");
       }
     }
   }
 
   async tabRemoved(tabId: number) {
     await this.ready;
-    await this.revoke(tabId, "Tab closed", true);
+    await this.revoke(tabId, "Tab closed");
   }
 
   async debuggerDetached(tabId: number, reason: string) {
@@ -392,7 +386,7 @@ export class ChromeRelay {
     this.refs.delete(tabId);
     this.active.get(tabId)?.abort(new Error("Chrome debugger detached"));
     if (reason === "canceled_by_user" && !this.detaching.has(tabId)) {
-      await this.revoke(tabId, "Debugger stopped in Chrome", true);
+      await this.revoke(tabId, "Debugger stopped in Chrome");
     }
   }
 
@@ -438,7 +432,7 @@ export class ChromeRelay {
       case "pair": await this.pair(request.settings); break;
       case "delegate": await this.delegate(request.tabId); break;
       case "managed_tab": await this.createManagedTab(request.windowId); break;
-      case "revoke": await this.revoke(request.tabId, undefined, true); break;
+      case "revoke": await this.revoke(request.tabId); break;
       case "takeover": await this.takeover(request.tabId, request.active, true); break;
       case "stop_all": await this.stop("Emergency stop from Chrome", true); break;
       default: return { ok: false, error: "Unknown popup command" };

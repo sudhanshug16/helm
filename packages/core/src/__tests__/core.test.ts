@@ -345,7 +345,7 @@ describe("agent runs", () => {
     core.cancelRun(r2.id);
     expect(core.listActiveRuns()).toHaveLength(0);
 
-    const stats = core.getRunStats();
+    const stats = core.runs.stats();
     expect(stats.totals.runs).toBe(2);
     expect(stats.totals.costUsd).toBeCloseTo(22.25, 6);
     expect(stats.byRole).toEqual([expect.objectContaining({ roleId: DEFAULT_MAIN_AGENT_ID, slug: "helm", runs: 2, inputTokens: 1_500_010 })]);

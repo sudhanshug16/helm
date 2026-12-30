@@ -174,26 +174,15 @@ describe("live event stream", () => {
     s.close();
   });
 
-  test("SSE /api/events/stream delivers HelmServerFrame events", async () => {
-    const ctrl = new AbortController();
-    const res = await fetch(`${t.url}/api/events/stream?topics=task`, { signal: ctrl.signal });
-    expect(res.headers.get("content-type")).toContain("text/event-stream");
-    const reader = res.body!.getReader();
-    await t.rpc("tasks.create", { title: "Over SSE" });
-    let text = "";
-    const dec = new TextDecoder();
-    const end = Date.now() + 3000;
-    while (!text.includes("Over SSE") && Date.now() < end) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      text += dec.decode(value);
-    }
-    ctrl.abort();
-    expect(text).toContain("event: task.created");
-    const line = text.split("\n").find((l) => l.startsWith("data: ") && l.includes("Over SSE"))!;
-    const frame = JSON.parse(line.slice(6));
-    expect(frame.kind).toBe("event");
-    expect(frame.event.task.title).toBe("Over SSE");
+  test("/ws/events delivers live events of the subscribed topics only", async () => {
+    const s = await openStream(t.url);
+    s.send({ kind: "subscribe", topics: ["task"] });
+    await Bun.sleep(20);
+    t.daemon.hub.publish({ type: "pod.status", podId: t.daemon.core.podId, status: "online" });
+    await t.rpc("tasks.create", { title: "Over the socket" });
+    await s.waitEvent("task.created", (e) => e.task.title === "Over the socket");
+    expect(s.frames.some((f) => f.kind === "event" && f.event.type === "pod.status")).toBe(false);
+    s.close();
   });
 });
 

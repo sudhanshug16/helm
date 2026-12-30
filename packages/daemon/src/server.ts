@@ -119,7 +119,6 @@ import { ClipsService, ClipUploadError, registerClipsTools } from "./clips/servi
 import { inspectChat, registerDebugTools } from "./debug/chat-debug";
 import { gzipJson, isCompressible, isLocalCaller } from "./util/rpc-gzip";
 import { AppLink, AppLinkError, isOwnPage, type LinkSocket } from "./desktop/app-link";
-import { sseFrame } from "./util/sse";
 import { webFile } from "./util/web-files";
 import { UpdateInstaller, type InstallerHooks } from "./updates/installer";
 import { ReleaseClient } from "./updates/release-client";
@@ -217,7 +216,7 @@ const AUTOMATION_RUNS_KEPT = 50;
 
 /**
  * helmd: one Bun process per pod serving the canonical RPC API, live event
- * stream (WebSocket + SSE), MCP server, Android / Chrome companions, webhooks,
+ * stream (WebSocket), MCP server, Android / Chrome companions, webhooks,
  * and the mesh, on top of the embedded `@helm/core`.
  */
 export class HelmDaemon {
@@ -1926,52 +1925,6 @@ export class HelmDaemon {
       }
     });
 
-    /* --------------------------------- SSE -------------------------------- */
-    app.get("/api/events/stream", (c) => {
-      if (!owner(c)) return unauthorized(c);
-      const q = c.req.query();
-      const topics = new Set((q.topics ?? "").split(",").map((s) => s.trim()).filter(Boolean));
-      const lastId = c.req.header("last-event-id") ?? q.sinceSeq;
-      const since = lastId !== undefined && /^\d+$/.test(lastId) ? Number(lastId) : undefined;
-      const hub = this.hub;
-      const podId = this.core.podId;
-      let unsub: (() => void) | undefined;
-      const enc = new TextEncoder();
-      const stream = new ReadableStream<Uint8Array>({
-        start(controller) {
-          const send = (f: EventFrame, json: () => string) => {
-            try {
-              controller.enqueue(enc.encode(sseFrame(json(), { event: f.event.type, ...(f.event.type === "heartbeat" ? {} : { id: f.seq }) })));
-            } catch {
-              unsub?.();
-            }
-          };
-          controller.enqueue(enc.encode(`retry: 3000\n\n`));
-          controller.enqueue(
-            enc.encode(sseFrame(JSON.stringify({ kind: "hello", podId, serverVersion: HELMD_VERSION, protocolVersion: PROTOCOL_VERSION }), { event: "hello" })),
-          );
-          if (since !== undefined) for (const f of hub.replay(since, topics)) send(f, () => JSON.stringify(f));
-          unsub = hub.subscribe((f, json) => {
-            if (f.event.type !== "system.update.client_command" && matchesTopics(f.event, topics)) send(f, json);
-          });
-          c.req.raw.signal.addEventListener("abort", () => {
-            unsub?.();
-            try {
-              controller.close();
-            } catch {
-              // already closed
-            }
-          });
-        },
-        cancel() {
-          unsub?.();
-        },
-      });
-      return new Response(stream, {
-        headers: { "content-type": "text/event-stream", "cache-control": "no-cache, no-transform", connection: "keep-alive", "x-accel-buffering": "no" },
-      });
-    });
-
     /* --------------------------------- MCP -------------------------------- */
     app.all("/mcp", async (c) => {
       if (!owner(c)) return unauthorized(c);
@@ -2031,21 +1984,6 @@ export class HelmDaemon {
       if (!command) return c.body(null, 204);
       return c.json(command);
     });
-    app.get("/api/events/android/commands/:commandId", (c) => {
-      if (!owner(c)) return unauthorized(c);
-      const rec = this.android.get(c.req.param("commandId"));
-      return rec ? c.json(rec) : c.json({ error: "not found" }, 404);
-    });
-    app.post("/api/android/commands", async (c) => {
-      if (!owner(c)) return unauthorized(c);
-      try {
-        const body = (await c.req.json()) as { command?: unknown };
-        return c.json({ record: this.android.enqueue((body.command ?? body) as never, "owner") }, 201);
-      } catch (e) {
-        return c.json({ error: errorMessage(e) }, 400);
-      }
-    });
-    app.get("/api/android/commands", (c) => (owner(c) ? c.json({ commands: this.android.list() }) : unauthorized(c)));
 
     /* ------------------------------ Importer ------------------------------ */
     app.post("/api/import/helm-v1", async (c) => {

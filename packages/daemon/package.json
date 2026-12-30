@@ -2,7 +2,7 @@
   "name": "@helm/daemon",
   "version": "0.1.0",
   "private": true,
-  "description": "helmd — Helm's local-first Bun daemon: RPC/WS/SSE API, MCP server, agent runtime, event bus, mesh sync, and browser pod router.",
+  "description": "helmd — Helm's local-first Bun daemon: RPC/WS API, MCP server, agent runtime, event bus, mesh sync, and browser pod router.",
   "type": "module",
   "main": "./src/index.ts",
   "types": "./src/index.ts",

@@ -25,7 +25,6 @@ async function fakeExtension(url: string, token = CHROME_TOKEN) {
     const msg = ChromeExtMessage.parse(JSON.parse(String(ev.data)));
     received.push(msg);
     if (msg.type === "ping") send({ type: "pong", nonce: msg.nonce });
-    if (msg.type === "list_tabs") send({ type: "tabs", requestId: msg.requestId, tabs: [tab] });
     if (msg.type === "human_takeover" && msg.initiatedBy === "agent") paused = msg.active;
     if (msg.type === "action") {
       const { request } = msg;
@@ -48,6 +47,14 @@ async function fakeExtension(url: string, token = CHROME_TOKEN) {
   return { ws, received, send, tab, waitFor, close: () => ws.close() };
 }
 
+/** A step as an agent takes it. */
+const browserAction = (pod: TestDaemon, step: Record<string, unknown>) => pod.rpc("tools.call", { name: "helm_browser_action", arguments: step });
+const act = async (pod: TestDaemon, step: Record<string, unknown>) => {
+  const answer = await browserAction(pod, step);
+  expect(answer.status).toBe("ok");
+  return answer.output;
+};
+
 describe("Chrome extension relay hub", () => {
   test("rejects a bad pairing token", async () => {
     const ext = await fakeExtension(b.url, "wrong");
@@ -66,15 +73,15 @@ describe("Chrome extension relay hub", () => {
     expect(status.capabilities).toContain("chrome_extension");
     expect(status.chrome.delegatedTabs).toBe(1);
 
-    const r = await b.rpc("browser.action", { mode: "user-chrome", action: { kind: "snapshot_aria" } });
+    const r = await act(b, { mode: "user-chrome", action: { kind: "snapshot_aria" } });
     expect(r).toMatchObject({ ok: true, via: "chrome_extension", podId: b.daemon.core.podId, tabId: 7 });
     expect(r.ariaSnapshot).toContain("[ref=e1]");
 
     // Agent asks the human to take over → the tab pauses; routing reports humanTakeover instead of failing over.
-    await b.rpc("browser.takeover", { tabId: 7, reason: "captcha" });
+    expect(await b.rpc("tools.call", { name: "helm_browser_takeover", arguments: { tabId: 7, reason: "captcha" } })).toMatchObject({ status: "ok", output: { paused: true } });
     const take = await ext.waitFor("human_takeover");
     expect(take).toMatchObject({ initiatedBy: "agent", active: true, tabId: 7 });
-    const paused = await b.rpc("browser.action", { mode: "user-chrome", tabId: 7, action: { kind: "click", ref: "e1" } });
+    const paused = await act(b, { mode: "user-chrome", tabId: 7, action: { kind: "click", ref: "e1" } });
     expect(paused.humanTakeover).toBe(true);
     // Human resumes from the popup.
     ext.send({ type: "human_takeover", tabId: 7, initiatedBy: "human", reason: "Human resumed automation", active: false });
@@ -92,10 +99,9 @@ describe("Chrome extension relay hub", () => {
       first.send({ type: "delegate_tab", tab: first.tab });
       second.send({ type: "delegate_tab", tab: second.tab });
       await until(() => b.daemon.extHub.tabs().length === 2);
-      const explicit = await b.rpcRaw("browser.action", { mode: "auto", tabId: first.tab.tabId, action: { kind: "snapshot_aria" } });
-      expect(explicit.body.ok).toBe(false);
+      expect((await browserAction(b, { mode: "auto", tabId: first.tab.tabId, action: { kind: "snapshot_aria" } })).status).toBe("error");
 
-      const implicit = await b.rpc("browser.action", { mode: "user-chrome", action: { kind: "snapshot_aria" } });
+      const implicit = await act(b, { mode: "user-chrome", action: { kind: "snapshot_aria" } });
       expect(implicit).toMatchObject({ ok: true, tabId: first.tab.tabId });
       expect([...first.received, ...second.received].filter((frame) => frame.type === "action")).toHaveLength(1);
     } finally {
@@ -133,7 +139,7 @@ describe("two live helmd pods", () => {
     await a.rpc("mesh.sync"); // A learns B's browser capability via heartbeat
 
     expect((await a.rpc("browser.status")).capabilities).toEqual([]);
-    const r = await a.rpc("browser.action", { mode: "auto", action: { kind: "navigate", url: "https://example.org/" } });
+    const r = await act(a, { mode: "auto", action: { kind: "navigate", url: "https://example.org/" } });
     expect(r.ok).toBe(true);
     expect(r.podId).toBe(b.daemon.core.podId);
     expect(r.via).toBe("chrome_extension");
@@ -141,7 +147,7 @@ describe("two live helmd pods", () => {
     expect(r.attempts.map((x: { podId: string }) => x.podId)).toContain(a.daemon.core.podId);
 
     // Affinity routes straight to the named pod.
-    const pinned = await a.rpc("browser.action", { mode: "user-chrome", affinityPodId: b.daemon.core.podId, action: { kind: "snapshot_aria" } });
+    const pinned = await act(a, { mode: "user-chrome", affinityPodId: b.daemon.core.podId, action: { kind: "snapshot_aria" } });
     expect(pinned.podId).toBe(b.daemon.core.podId);
 
     // Stop pressed at B ends A's step as stopped, not as a browser that is missing.
@@ -153,8 +159,6 @@ describe("two live helmd pods", () => {
     // When B's extension goes away, A has nowhere to go.
     ext.close();
     await until(() => !b.daemon.extHub.connected);
-    const { body } = await a.rpcRaw("browser.action", { mode: "user-chrome", action: { kind: "snapshot_aria" } });
-    expect(body.ok).toBe(false);
-    expect(body.error.message).toContain("no browser available");
+    expect(await browserAction(a, { mode: "user-chrome", action: { kind: "snapshot_aria" } })).toMatchObject({ status: "error", error: expect.stringContaining("no browser available") });
   });
 });
