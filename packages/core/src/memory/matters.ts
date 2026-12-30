@@ -1,5 +1,4 @@
 import {
-  deterministicId,
   MATTER_SEARCH_EVENT_CHARS,
   MATTER_SEARCH_HEAD_EVENTS,
   MATTER_SEARCH_TAIL_EVENTS,
@@ -19,6 +18,7 @@ import {
 import type { HelmDatabase, SqlParam } from "../db/database";
 import type { OpLogEngine } from "../oplog/sync";
 import type { Clock } from "../util/clock";
+import { sourceId } from "../util/canonical";
 import { badRequest, conflict, notFound } from "../util/errors";
 import { compact, decodeCursor, opt, pageResult, parseJson, placeholders, toJson } from "../util/rows";
 import { cosineSimilarity, ensureEmbeddings, ftsQuery, MIN_VECTOR_SIMILARITY, RANK_WEIGHTS, RECENCY_HALF_LIFE_DAYS, type Embedder } from "./embedder";
@@ -145,7 +145,7 @@ export interface CreateMatterInput {
   summary?: string;
   evidence: MatterEvidenceInput;
   associations?: MatterAssociationSpec[];
-  /** Deterministic id (migration); default a fresh ULID. */
+  /** An id made from what the Matter comes from; default a fresh ULID. */
   id?: string;
 }
 
@@ -169,10 +169,16 @@ const DAY_MS = 86_400_000;
 const TITLE_MAX = 200;
 const SUMMARY_MAX = 500;
 
+/** One line of at most `max` characters, never cut in the middle of an emoji. */
 const oneLine = (text: string, max: number): string => {
   const flat = text.replace(/\s+/g, " ").trim();
-  return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat;
+  return flat.length > max ? `${flat.slice(0, max - 1).replace(/[\uD800-\uDBFF]$/, "")}…` : flat;
 };
+
+/** `seed`: the rows are a copy of something every pod has. Their ids come from it, so each pod makes the same ones, and any real edit wins over them. */
+interface SeedOptions {
+  seed?: boolean;
+}
 
 /**
  * Unified memory: Matters with immutable evidence. Every write goes through the op log (so Matters
@@ -285,6 +291,22 @@ export class MatterStore {
        FROM matter_event_links l JOIN matter_events e ON e.id = l.event_id
        WHERE l.matter_id = ? ORDER BY e.occurred_at, l.created_at, e.id`,
       matterId,
+    );
+  }
+
+  /** Whether any Matter has evidence from this source. */
+  hasSource(sourceKey: string): boolean {
+    return !!this.db.get("SELECT 1 FROM matter_events WHERE source_kind = 'migration' AND source_key = ?", sourceKey);
+  }
+
+  /** Evidence whose source key starts with `prefix`, as it was stored, of Matters that are not archived. `key` is the rest of it. */
+  fromSource(prefix: string): { key: string; body: string; title: string }[] {
+    return this.db.all(
+      `SELECT substr(e.source_key, ?1 + 1) AS key, e.body, COALESCE(json_extract(e.metadata_json, '$.title'), '') AS title
+       FROM matter_events e JOIN matter_event_links l ON l.event_id = e.id JOIN matters m ON m.id = l.matter_id
+       WHERE e.source_kind = 'migration' AND substr(e.source_key, 1, ?1) = ?2 AND m.archived_at IS NULL ORDER BY e.source_key, m.id`,
+      prefix.length,
+      prefix,
     );
   }
 
@@ -402,7 +424,6 @@ export class MatterStore {
       this.db,
       this.embedder,
       () => this.now(),
-      "matter",
       rows.map((r) => ({ id: r.id, hash: `rev:${r.search_revision}:${r.lock_version}`, text: () => this.embeddingText(r) })),
     );
     const [qv] = await this.embedder.embed([query]);
@@ -477,7 +498,7 @@ export class MatterStore {
   }
 
   /** Create a Matter with its first piece of evidence (and optional associations). */
-  create(input: CreateMatterInput, opts: { seed?: boolean } = {}): MatterDetail {
+  create(input: CreateMatterInput, opts: SeedOptions = {}): MatterDetail {
     const title = oneLine(input.title, TITLE_MAX);
     if (!title) throw badRequest("matter title is required");
     const summary = oneLine(input.summary ?? "", SUMMARY_MAX);
@@ -627,7 +648,7 @@ export class MatterStore {
   }
 
   /** Add an association unless an identical active one exists; a confirmed one upgrades a tentative one. */
-  associate(matterId: string, spec: MatterAssociationSpec, opts: { seed?: boolean } = {}): MatterAssociation | undefined {
+  associate(matterId: string, spec: MatterAssociationSpec, opts: SeedOptions = {}): MatterAssociation | undefined {
     const entityType = spec.entityType.trim();
     const entityId = spec.entityId.trim();
     if (!entityType || !entityId) throw badRequest("association entityType and entityId are required");
@@ -642,7 +663,7 @@ export class MatterStore {
       );
       if (active && (active.state === state || active.state === "confirmed")) return associationFromRow(active);
       if (active) this.endAssociation(active.id, "upgraded to confirmed");
-      const id = opts.seed ? deterministicId("matterEdge", `assoc:${matterId}:${entityType}:${entityId}`) : newId("matterEdge");
+      const id = opts.seed ? sourceId("matterEdge", `assoc:${matterId}:${entityType}:${entityId}`) : newId("matterEdge");
       this.oplog.commit(
         "matter_associations",
         id,
@@ -710,14 +731,14 @@ export class MatterStore {
   }
 
   /** Insert one immutable evidence row and its immutable link to `matterId`. */
-  private attachEvidence(matterId: string, e: MatterEvidenceInput, action: "create" | "append", opts: { seed?: boolean } = {}): void {
+  private attachEvidence(matterId: string, e: MatterEvidenceInput, action: "create" | "append", opts: SeedOptions = {}): void {
     const body = e.body.trim();
     if (!body) throw badRequest("matter evidence body is required");
     const at = e.occurredAt ?? this.now();
     const now = this.now();
     const key = e.sourceKey ?? "";
-    const eventId = opts.seed ? deterministicId("matterEvent", `event:${e.sourceKind}:${key}:${matterId}`) : newId("matterEvent");
-    const linkId = opts.seed ? deterministicId("matterEdge", `elink:${matterId}:${eventId}`) : newId("matterEdge");
+    const eventId = opts.seed ? sourceId("matterEvent", `event:${e.sourceKind}:${key}:${matterId}`) : newId("matterEvent");
+    const linkId = opts.seed ? sourceId("matterEdge", `elink:${matterId}:${eventId}`) : newId("matterEdge");
     this.oplog.commit(
       "matter_events",
       eventId,
@@ -750,86 +771,5 @@ export class MatterStore {
       opts,
     );
     this.touch(matterId);
-  }
-
-  /* ------------------------------ migration ------------------------------- */
-
-  /**
-   * One-time import of legacy memory into Matters: current non-guide facts (one Matter per entity)
-   * and non-empty non-guide working-memory blocks (one Matter each). `guide:*` blocks and guide
-   * description facts stay where they are (`SkillStore.migrateLegacyGuides` turns them into skills). Rows get deterministic ids
-   * and seed HLCs, so pods that migrate independently converge, and re-running (on every start)
-   * only adds Matters for sources not migrated yet.
-   */
-  migrateLegacy(): { matters: number } {
-    let created = 0;
-    const now = this.now();
-    this.batch(() => {
-      const facts = this.db.all<{
-        id: string;
-        entity: string;
-        predicate: string;
-        object: string;
-        fact_type: string;
-        scope_role_id: string | null;
-        scope_project_id: string | null;
-        valid_from: string;
-      }>(
-        `SELECT id, entity, predicate, object, fact_type, scope_role_id, scope_project_id, valid_from FROM memory_facts
-         WHERE superseded_by IS NULL AND (valid_until IS NULL OR valid_until > ?) AND entity NOT LIKE 'guide:%'
-         ORDER BY entity, valid_from, id`,
-        now,
-      );
-      const byEntity = new Map<string, typeof facts>();
-      for (const f of facts) (byEntity.get(f.entity) ?? byEntity.set(f.entity, []).get(f.entity))?.push(f);
-      for (const [entity, group] of byEntity) {
-        const id = deterministicId("matter", `migration:entity:${entity}`, Date.parse(group[0]?.valid_from ?? now) || 0);
-        if (this.row(id)) continue;
-        const line = (f: (typeof group)[number]) => `${f.predicate.replace(/_/g, " ")}: ${f.object}`;
-        const [first, ...rest] = group;
-        if (!first) continue;
-        this.create(
-          {
-            id,
-            title: entity,
-            summary: group.map(line).join("; "),
-            evidence: { sourceKind: "migration", sourceKey: `fact:${first.id}`, body: `${entity} ${line(first)}`, occurredAt: first.valid_from, metadata: { factType: first.fact_type } },
-            associations: [
-              ...new Set(group.flatMap((f) => [f.scope_project_id ? `project\u0000${f.scope_project_id}` : "", f.scope_role_id ? `role\u0000${f.scope_role_id}` : ""]).filter(Boolean)),
-            ].map((k) => {
-              const [entityType, entityId] = k.split("\u0000") as [string, string];
-              return { entityType, entityId, state: "confirmed" as const, origin: "source_fact" as const };
-            }),
-          },
-          { seed: true },
-        );
-        for (const f of rest) {
-          this.attachEvidence(id, { sourceKind: "migration", sourceKey: `fact:${f.id}`, body: `${entity} ${line(f)}`, occurredAt: f.valid_from, metadata: { factType: f.fact_type } }, "append", { seed: true });
-          const r = this.row(id) as MatterRow;
-          if (f.valid_from > r.last_occurred_at) this.oplog.commit("matters", id, "patch", { last_occurred_at: f.valid_from }, { seed: true });
-        }
-        created++;
-      }
-      const blocks = this.db.all<{ id: string; scope: string; scope_id: string; label: string; content: string; updated_at: string }>(
-        "SELECT id, scope, scope_id, label, content, updated_at FROM working_memory_blocks WHERE label NOT LIKE 'guide:%' AND trim(content) <> '' ORDER BY scope, scope_id, label, id",
-      );
-      for (const b of blocks) {
-        const id = deterministicId("matter", `migration:block:${b.id}`, Date.parse(b.updated_at) || 0);
-        if (this.row(id)) continue;
-        const firstLine = b.content.split("\n").map((l) => l.replace(/^#+\s*/, "").trim()).find(Boolean) ?? "";
-        this.create(
-          {
-            id,
-            title: b.label,
-            summary: firstLine,
-            evidence: { sourceKind: "migration", sourceKey: `block:${b.id}`, body: b.content, occurredAt: b.updated_at, metadata: { scope: b.scope, scopeId: b.scope_id } },
-            associations: b.scope === "global" ? [] : [{ entityType: b.scope, entityId: b.scope_id, state: "confirmed", origin: "source_fact" }],
-          },
-          { seed: true },
-        );
-        created++;
-      }
-    });
-    return { matters: created };
   }
 }

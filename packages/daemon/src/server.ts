@@ -62,6 +62,7 @@ import { chooseMainAgentModel } from "./agents/default-agent";
 import { AgentRuntime, isSystemInternalEvent } from "./agents/runtime";
 import { ToolRegistry } from "./agents/tool-registry";
 import { registerCoreTools } from "./agents/tools";
+import { OldMemoryKeeper } from "./memory/old-memory";
 import { MemoryWriter } from "./memory/writer";
 import { AndroidCommandQueue } from "./android/command-queue";
 import { authenticateMesh, authenticateOwner, isAllowedOrigin, isLoopbackAddress, isLoopbackHost } from "./auth";
@@ -140,6 +141,8 @@ export interface HelmDaemonOptions {
   playwrightLoader?: () => Promise<unknown>;
   /** Memory Writer settle debounce per thread (default 30s). */
   memoryWriterSettleMs?: number;
+  /** Wait after the last synced row of old memory before it is copied (default 5s). */
+  oldMemorySettleMs?: number;
   slackWebSocket?: typeof WebSocket;
   logger?: Logger;
   /** Start background loops (mesh sync, cron, Slack socket mode). Default true. */
@@ -244,6 +247,8 @@ export class HelmDaemon {
   readonly acpModels: AcpModelRegistry;
   /** Background Memory Writer: distills finished conversations and inbound events into Matters. */
   readonly memoryWriter: MemoryWriter;
+  /** Copies what older versions remembered, also when another computer still sends some. */
+  readonly oldMemory: OldMemoryKeeper;
   /** Summarizes new side chats' placeholder titles after the first owner message (`chat_title`). */
   readonly chatTitler: ChatTitler;
   readonly bus: EventBus;
@@ -319,6 +324,9 @@ export class HelmDaemon {
     this.logger = teeDiagLogger(opts.logger ?? createLogger(this.config.logLevel), this.diag);
     this.ownsCore = !opts.core;
     this.core = opts.core ?? new HelmCore({ ...opts.coreOptions, path: this.config.dbPath });
+    this.oldMemory = new OldMemoryKeeper({
+      core: this.core, dataDir: persistent ? this.config.dataDir : undefined, logger: this.logger, settleMs: opts.oldMemorySettleMs,
+    });
     // The built-in worker skills (general, builder, browser) every pod ships with: idempotent seed ops.
     this.core.skills.seedBuiltins();
     this.hub = new EventHub();
@@ -1249,6 +1257,7 @@ export class HelmDaemon {
       secrets: this.secrets,
       mcpServers: () => this.mcpClients.list(),
       t3Code: this.t3Code,
+      memoryProblems: this.oldMemory.problems,
     });
   }
 
@@ -1407,6 +1416,7 @@ export class HelmDaemon {
     this.slack.stop();
     this.github.stop();
     this.memoryWriter.stop();
+    this.oldMemory.stop();
     this.chatTitler.stop();
     this.ardiaHub.shutdown();
     this.appLink.shutdown();

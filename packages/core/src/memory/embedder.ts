@@ -150,7 +150,6 @@ export async function ensureEmbeddings(
   db: HelmDatabase,
   embedder: Embedder,
   now: () => string,
-  kind: "episode" | "fact" | "matter",
   candidates: { id: string; hash: string; text: () => string }[],
 ): Promise<Map<string, Float32Array>> {
   const vectors = new Map<string, Float32Array>();
@@ -181,11 +180,10 @@ export async function ensureEmbeddings(
         vectors.set(m.id, v);
         db.run(
           `INSERT INTO memory_embeddings (entity_id, kind, model, dims, vector, text_hash, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?)
+           VALUES (?, 'matter', ?, ?, ?, ?, ?)
            ON CONFLICT(entity_id, model) DO UPDATE SET vector = excluded.vector, dims = excluded.dims,
              text_hash = excluded.text_hash, updated_at = excluded.updated_at`,
           m.id,
-          kind,
           embedder.id,
           v.length,
           vectorToBlob(v),

@@ -185,7 +185,7 @@ export default function Device() {
         </View>
       </HubCard>
 
-      <HubCard icon="◈" title="Memory" subtitle="Matters, working blocks, episodes & facts" onPress={() => router.push("/memory" as Href)} />
+      <HubCard icon="◈" title="Memory" subtitle="What Helm remembers" onPress={() => router.push("/memory" as Href)} />
 
       <HubCard icon="▤" title="Cloud Files" subtitle="Browse, download & send files synced with ~/Helm/Cloud" onPress={() => router.push("/files" as Href)} />
 

@@ -135,6 +135,46 @@ export class SkillStore {
     return skill;
   }
 
+  /** Whether this text is in the skill, or was until somebody edited it. Not one that lost to another text for the same slug. */
+  covers(slug: string, field: "body" | "description", text: string): boolean {
+    const skill = this.getBySlug(slug);
+    if (!skill) return false;
+    const history = this.ctx.oplog.history(skill.id, field);
+    // A skill made by hand never held what a guide elsewhere was seeded with.
+    const byHand = history.some((h) => !h.seed && h.kind === "upsert");
+    const seeded = byHand ? undefined : history.filter((h) => h.seed).at(-1);
+    return [skill[field], seeded?.value, ...history.filter((h) => !h.seed).map((h) => h.value)].some((t) => typeof t === "string" && t.trim() === text.trim());
+  }
+
+  /** Make a skill of a guide. Any real edit, on any pod, wins over it. */
+  createFromGuide(guide: { slug: string; body: string }): void {
+    this.changed(this.seedGuide({ ...guide, at: nowOf(this.ctx) }));
+  }
+
+  private seedGuide(guide: { slug: string; description?: string; body: string; at: string }): Skill {
+    const id = skillIdForSlug(guide.slug);
+    this.ctx.oplog.commit(
+      "skills",
+      id,
+      "upsert",
+      {
+        id,
+        slug: guide.slug,
+        title: (skillTitleOf(guide.body) ?? guide.slug).slice(0, 120),
+        description: (guide.description ?? "").trim().slice(0, 500),
+        body: guide.body,
+        builtin: 0,
+        scope_tools_json: null,
+        default_effort: null,
+        archived_at: null,
+        created_at: guide.at,
+        updated_at: guide.at,
+      },
+      { seed: true },
+    );
+    return this.get(id) as Skill;
+  }
+
   /** Archive (hidden from the agent's index; data kept) or restore. Built-in worker skills cannot be archived. */
   archive(id: string, archived = true): Skill {
     const skill = this.ctx.db.tx(() => {
@@ -192,7 +232,7 @@ export class SkillStore {
    * only adds skills for slugs that do not exist yet. Legacy rows are kept.
    */
   migrateLegacyGuides(): { skills: number } {
-    let created = 0;
+    const created: Skill[] = [];
     this.ctx.db.tx(() => {
       const blocks = this.ctx.db.all<{ id: string; scope: string; label: string; content: string; updated_at: string }>(
         `SELECT id, scope, label, content, updated_at FROM working_memory_blocks
@@ -221,28 +261,10 @@ export class SkillStore {
            ORDER BY scope_role_id IS NOT NULL, scope_project_id IS NOT NULL, valid_from DESC, id DESC LIMIT 1`,
           b.label,
         )?.object;
-        this.ctx.oplog.commit(
-          "skills",
-          id,
-          "upsert",
-          {
-            id,
-            slug,
-            title: (skillTitleOf(b.content) ?? slug).slice(0, 120),
-            description: (description ?? "").trim().slice(0, 500),
-            body: b.content,
-            builtin: 0,
-            scope_tools_json: null,
-            default_effort: null,
-            archived_at: null,
-            created_at: b.updated_at,
-            updated_at: b.updated_at,
-          },
-          { seed: true },
-        );
-        created++;
+        created.push(this.seedGuide({ slug, description, body: b.content, at: b.updated_at }));
       }
     });
-    return { skills: created };
+    for (const skill of created) this.changed(skill);
+    return { skills: created.length };
   }
 }

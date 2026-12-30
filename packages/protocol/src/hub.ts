@@ -575,10 +575,10 @@ export const HubTemplateMemorySchema = z.object({
   workingBlocks: z.array(z.object({
     id: itemId("Stable block id.", "team-glossary"),
     title: z.string().trim().min(1).max(120).meta(ui("Title", undefined, { placeholder: "Team glossary" })),
-    content: z.string().max(20_000).meta(ui("Content", "Pinned into every agent's context.", { widget: "textarea" })),
-  }).meta(ui("Working Block", undefined, { itemLabel: "Working Block", summaryFields: ["title"] }))).default([])
-    .meta(ui("Working memory blocks", "Global notes pinned into every agent's context.", { itemLabel: "Working Block", summaryFields: ["title"] })),
-}).meta(ui("Memory", "Shared facts and pinned working memory every pod starts with."));
+    content: z.string().max(20_000).meta(ui("Content", undefined, { widget: "textarea" })),
+  }).meta(ui("Note", undefined, { itemLabel: "Note", summaryFields: ["title"] }))).default([])
+    .meta(ui("Notes", "Longer texts added to every pod's memory.", { itemLabel: "Note", summaryFields: ["title"] })),
+}).meta(ui("Memory", "Shared facts and notes every pod starts with."));
 export type HubTemplateMemory = z.infer<typeof HubTemplateMemorySchema>;
 
 export const HubTemplateDictationSchema = z.object({

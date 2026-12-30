@@ -1,6 +1,6 @@
 import { useEffect, useState, type KeyboardEvent } from "react";
 import { Archive, ArchiveRestore, Brain, ChevronDown, ChevronRight, Pencil, Plus, Search, X } from "lucide-react";
-import type { Matter, MatterAssociation, MatterDetail, MatterEvent } from "@helm/protocol";
+import type { DiagnosticIssue, Matter, MatterAssociation, MatterDetail, MatterEvent } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { cx, EmptyState, Modal, Pill, Spinner, useAction, ViewHeader } from "../components/ui";
 import { useDraft } from "../lib/drafts";
@@ -147,6 +147,14 @@ function MatterModal({ matter, close, onSaved }: { matter?: MatterDetail; close:
   </Modal>;
 }
 
+/** Older memory that Helm could not copy into this list (see `system.diagnostics`). */
+export function CopyProblem({ issue }: { issue: DiagnosticIssue }) {
+  return <div role="alert" className="card border-warn/50 bg-warn/10 px-4 py-3 text-sm">
+    <p className="text-fg">{issue.message}</p>
+    {issue.cause && <p className="mt-1 text-xs text-fg-3">{issue.cause}</p>}
+  </div>;
+}
+
 /** Memory: every Matter Helm remembers — search, read the evidence timeline, create, edit, archive. */
 export function MemoryView({ embedded = false }: { embedded?: boolean } = {}) {
   const { matters, call, loadMatters, notify } = useHelmStore(useShallow((state) => ({
@@ -160,8 +168,18 @@ export function MemoryView({ embedded = false }: { embedded?: boolean } = {}) {
   const [openId, setOpenId] = useState<string>();
   const [editing, setEditing] = useState<MatterDetail | "new">();
 
+  const callSystem = useHelmStore((state) => state.callSystem);
+  const [problems, setProblems] = useState<DiagnosticIssue[]>([]);
+
   // Opening Memory refreshes the list from the pod.
   useEffect(() => { void loadMatters().catch(() => {}); }, [loadMatters]);
+  useEffect(() => {
+    const controller = new AbortController();
+    callSystem("system.diagnostics", {}, controller.signal)
+      .then(({ issues }) => { if (!controller.signal.aborted) setProblems(issues.filter((issue) => issue.kind === "memory_copy_failed")); })
+      .catch(() => {});
+    return () => controller.abort();
+  }, [callSystem]);
   // Another surface asked for a specific Matter: open it.
   useEffect(() => {
     if (entityLink?.kind !== "matter") return;
@@ -199,6 +217,7 @@ export function MemoryView({ embedded = false }: { embedded?: boolean } = {}) {
 
   const body = <>
     {embedded && <div className="flex flex-wrap items-center justify-end gap-2">{controls}</div>}
+    {problems.map((issue) => <CopyProblem key={issue.cause ?? issue.message} issue={issue} />)}
     <label className="flex h-11 items-center gap-3 rounded-xl border border-line-2 bg-surface px-4 shadow-card">
       <Search size={16} className="text-fg-3" />
       <input autoFocus aria-label="Search memory" value={query} onChange={(event) => setQuery(event.target.value)} onKeyDown={clearOnEscape(() => setQuery(""))}

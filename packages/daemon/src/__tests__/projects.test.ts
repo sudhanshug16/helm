@@ -65,9 +65,6 @@ describe("projects over the daemon", () => {
     expect(summaries(await tool("memory_search", { query: "ci budget" }))).toEqual(["core caps CI at 10 minutes", "global CI budget is shared", "growth has no CI"]);
     const scoped = await tool("memory_search", { entityType: "project", entityId: growth.id });
     expect(scoped.matters).toMatchObject([{ title: "CI budget (growth)", associations: [`project:${growth.id}`] }]);
-
-    const created = await t.rpc("memory.blocks.create", { label: "Roadmap", projectId: growth.id, content: "Q1 funnels" });
-    expect(created).toMatchObject({ created: true, block: { scope: "project", scopeId: growth.id } });
   });
 
   test("project context chats load volatile project description + project Matters without changing stable prompt", async () => {

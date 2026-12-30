@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { oldEpisode } from "../../../core/src/__tests__/old-memory";
 import { cleanupDirs, startDaemon, until, type TestDaemon } from "./helpers";
 
 const started: TestDaemon[] = [];
@@ -16,7 +17,7 @@ async function pod(name: string) {
 /** Background rounds only: `tick()` is what the 5s timer runs. */
 const tick = (d: TestDaemon) => d.daemon.mesh.tick();
 const cursor = (d: TestDaemon) => d.daemon.core.getSyncCursor();
-const write = (d: TestDaemon, content: string) => d.daemon.core.memory.recordEpisode({ content, kind: "note" });
+const write = (d: TestDaemon, content: string) => oldEpisode(d.daemon.core, content);
 const has = (d: TestDaemon, content: string) => !!d.daemon.core.db.get("SELECT 1 FROM memory_episodes WHERE content = ?", content);
 
 /** Tick `from` until both pods hold the same ops. */

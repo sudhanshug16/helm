@@ -1,7 +1,7 @@
 import { z } from "zod";
 
 export const DiagnosticIssue = z.object({
-  kind: z.enum(["connector_unavailable", "pending_event", "failed_run", "missing_secret", "missing_default_agent", "missing_catch_all"]),
+  kind: z.enum(["connector_unavailable", "pending_event", "failed_run", "missing_secret", "missing_default_agent", "missing_catch_all", "memory_copy_failed"]),
   target: z.string(),
   message: z.string(),
   cause: z.string().optional(),

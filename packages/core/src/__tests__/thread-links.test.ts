@@ -219,9 +219,5 @@ describe("ThreadLinkRepository & RPCs", () => {
     expect(eventsOnB).toEqual([{ type: "thread.link.removed", linkId: link.id, threadId: thread.id }]);
     expect(b.getThreadLink(link.id)).toBeUndefined();
     expect(replicatedSnapshot(a)).toEqual(replicatedSnapshot(b));
-
-    // Read-only SQL allowlist includes thread_links.
-    const sqlRes = a.memory.queryReadOnlySql("SELECT id, kind, external_id FROM thread_links");
-    expect(sqlRes.rows).toEqual([{ id: link.id, kind: "github_pr", external_id: "acme/api#7" }]);
   });
 });

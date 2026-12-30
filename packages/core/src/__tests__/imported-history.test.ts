@@ -49,24 +49,21 @@ test("tasks imported from Helm v1 keep their keys, dates, links, labels, chat an
   core.close();
 });
 
-test("documents imported from Muse stay searchable, with their facts, memory blocks and skills", async () => {
+test("facts, memory blocks, documents and skills imported from Muse are kept, and what is still true becomes Matters", async () => {
   const core = seeded();
-  const m = core.memory;
-  const guides = m.listEpisodes({ query: "AGENTS.md" }).episodes;
-  expect(guides.map((e) => e.metadata.version)).toEqual([2, 1]);
-  const [rule] = m.getCurrentFacts({ entity: "operating-rules", predicate: "rule:safety" });
-  expect(guides[0]?.metadata.provenance).toEqual([{ factId: rule!.id, section: "AGENTS.md#safety", line: 4 }]);
-  expect(m.listEpisodes({ query: "staging" }).episodes.map((e) => e.metadata.path)).toEqual(["MEMORY.md"]);
-  expect(m.listEpisodes({ kind: "daily_note" }).episodes[0]?.occurredAt).toBe("2025-10-05T00:00:00.000Z");
-  expect((await m.searchEpisodes("staging")).length).toBeGreaterThan(0);
-
+  expect(core.db.all("SELECT 1 FROM memory_facts")).toHaveLength(6);
+  core.carryOverMemory();
+  const rules = core.matters.list().items.filter((m) => m.title === "operating-rules").map((m) => core.matters.require(m.id));
   // A rule that a later version dropped is history, not a current fact.
-  expect(m.getCurrentFacts({ entity: "operating-rules" }).map((f) => f.object)).toEqual(["Never deploy on Fridays"]);
-  expect(m.getFactHistory({ entity: "operating-rules" }).facts.map((f) => f.object).sort()).toEqual(["Always ask before sending money", "Never deploy on Fridays"]);
-  expect(m.getSourceOfRecord("code review")?.object).toBe("GitHub");
-  expect(m.getCurrentFacts({ entity: "Priya Shah", predicate: "role" })[0]?.object).toBe("Head of Support");
-  expect(m.getWorkingBlock({ scope: "global", scopeId: "global", label: "operating-rules" })).toMatchObject({ version: 1, content: expect.stringContaining("Never deploy on Fridays") });
+  expect(rules.map((m) => m.summary).sort()).toEqual(["Rules", "rule:safety: Never deploy on Fridays"]);
+  expect(rules.flatMap((m) => m.events.map((e) => e.body)).join()).not.toContain("sending money");
+  expect((await core.matters.search({ query: "source of record for code review" })).map((m) => m.title)).toContain("code review");
+  expect((await core.matters.search({ query: "Priya Head of Support" }))[0]).toMatchObject({ title: "Priya Shah", summary: "role: Head of Support" });
   expect(core.skills.getBySlug("deploys")).toMatchObject({ title: "Deploys", description: "How to deploy", builtin: false, body: expect.stringContaining("Always run migrations first") });
+  const documents: [string, string][] = [];
+  core.oldMemory.eachEpisode((e) => documents.push([e.occurred_at.slice(0, 10), JSON.parse(e.metadata_json).path]));
+  expect(documents[0]).toEqual(["2025-10-05", "memory/2025-10-05.md"]);
+  expect(documents.map(([, path]) => path).filter((path) => path === "AGENTS.md")).toHaveLength(2);
   core.close();
 });
 
@@ -79,9 +76,11 @@ test("the next start makes Matters of imported facts and blocks once, and anothe
     before.close();
 
     const core = new HelmCore({ path, clock });
-    const titles = ["Priya Shah", "code review", "daily:2025-10-05", "long-term-memory", "operating-rules", "operating-rules"];
+    const titles = ["Priya Shah", "Priya Shah", "code review", "daily:2025-10-05", "long-term-memory", "operating-rules", "operating-rules"];
     expect(core.matters.list().items.map((x) => x.title).sort()).toEqual(titles);
-    expect(core.matters.migrateLegacy()).toEqual({ matters: 0 });
+    const ops = core.oplog.count();
+    core.carryOverMemory();
+    expect(core.oplog.count()).toBe(ops);
 
     const other = new HelmCore({ clock });
     syncPair(core, other);

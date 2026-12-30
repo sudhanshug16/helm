@@ -1,12 +1,14 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { HelmCore } from "@helm/core";
 import { DEFAULT_FLAGSHIP_MODEL, HUB_TEMPLATE_APPLIED_KEY, HubConfigSchema, HubMasterTemplateSchema, McpServerConfig, type HubMasterTemplateInput } from "@helm/protocol";
+import { editBlock, oldBlock, oldFact } from "../../../core/src/__tests__/old-memory";
 import { WebAppsStore } from "../browser/web-apps";
 import { DictationService } from "../dictation/service";
 import {
   applyHubMasterTemplate, evaluateTemplateChecklist, exportHubMasterTemplate, exportMcpServer, fetchHubTemplate, normalizeTemplateUrl, publishHubTemplate, templateSecretRef,
   type HubTemplateDeps,
 } from "../hub/template";
+import { applyMemoryPlan } from "../memory/writer";
 import { SecretStore } from "../secrets";
 import { McpClientManager } from "../tools/mcp-client";
 
@@ -134,10 +136,13 @@ function seedAuthorPod() {
     McpServerConfig.parse({ id: "notion", name: "Notion", transport: "http", url: "https://mcp.notion.example/mcp", oauth: { enabled: true, scopes: ["read"] } }),
     McpServerConfig.parse({ id: "off", name: "Disabled", transport: "http", url: "https://off.example.com", enabled: false }),
   ];
-  core.memory.upsertFact({ entity: "acme-api", predicate: "deploys_on", object: "Tuesdays and Thursdays", factType: "rule" });
-  core.memory.upsertFact({ entity: "owner", predicate: "likes", object: "tea", factType: "preference" });
-  core.memory.createWorkingBlock({ label: "Acme glossary", content: "ACV = annual contract value" });
-  core.memory.createWorkingBlock({ label: "Empty", content: "   " });
+  // Rules and notes from an older Helm, and memories of the owner's own.
+  oldFact(core, "acme-api", "deploys_on", "Tuesdays and Thursdays", { fact_type: "rule" });
+  oldFact(core, "owner", "likes", "tea", { fact_type: "preference" });
+  oldBlock(core, "Acme glossary", "ACV = annual contract value");
+  oldBlock(core, "Empty", "   ");
+  core.carryOverMemory();
+  core.matters.create({ title: "Salary talk", summary: "In March", evidence: { sourceKind: "user_ui", body: "In March" } });
   deps.dictation.setConfig({ provider: "groq", polishProvider: "anthropic", polishModel: "claude-haiku-5-5", dictionary: ["Helm", "Kubernetes"], snippets: [{ trigger: "my standup", replacement: "Yesterday / Today" }] });
   const hub = { getConfig: () => HubConfigSchema.parse({ proxyLlm: true, proxyDictation: true }) };
   return { core, secrets, deps, exportDeps: { core, webApps: deps.webApps, mcp: { list: () => mcpServers }, dictation: deps.dictation, hub } };
@@ -223,6 +228,112 @@ describe("Hub Master Template export (snapshot this pod)", () => {
     // Applying the same template again adds nothing.
     const again = await applyHubMasterTemplate(template, fresh.deps);
     expect(again).toMatchObject({ addedWebApps: 0, addedRoutingRules: 0, addedMcpServers: 0 });
+    // What came from a template goes into the next one, until the owner archives it.
+    const next = () => exportHubMasterTemplate({ ...exportDeps, core: fresh.core }).template.memory;
+    expect(next()).toEqual({
+      facts: [{ id: "acme-api-deploys-on", content: "acme-api deploys on Tuesdays and Thursdays" }],
+      workingBlocks: [{ id: "acme-glossary", title: "Acme glossary", content: "ACV = annual contract value" }],
+    });
+    fresh.core.matters.archive({ id: fresh.core.matters.list().items.find((m) => m.title === "Acme glossary")!.id });
+    expect(next().workingBlocks).toEqual([]);
+  });
+
+  test("one person's computers add a template's facts and notes once, also what an older Helm added", async () => {
+    const memory = { facts: [{ id: "a", content: "Reviews first." }, { id: "b", content: "Deploys on Tuesdays." }], workingBlocks: [{ id: "g", title: "Glossary", content: "ACV" }] };
+    const titles = (core: HelmCore) => core.matters.list().items.map((m) => `${m.title}: ${m.summary}`).sort();
+    const [a, b, c] = [setup(), setup(), setup()];
+    await applyHubMasterTemplate(tpl({ memory }), a.deps);
+    await applyHubMasterTemplate(tpl({ memory }), b.deps);
+    a.core.pullFrom(b.core);
+    b.core.pullFrom(a.core);
+    expect(titles(a.core)).toEqual(["Glossary: ACV", "Team knowledge: Deploys on Tuesdays.", "Team knowledge: Reviews first."]);
+    expect(titles(b.core)).toEqual(titles(a.core));
+
+    oldFact(c.core, "workspace", "template.a", "Reviews first.", { fact_type: "rule" });
+    oldBlock(c.core, "Glossary", "ACV");
+    c.core.carryOverMemory();
+    expect(await applyHubMasterTemplate(tpl({ memory }), c.deps)).toMatchObject({ addedMemoryItems: 1 });
+    expect(titles(c.core)).toEqual(["Glossary: ACV", "Team knowledge: Deploys on Tuesdays.", "workspace: template.a: Reviews first."]);
+  });
+
+  test("a guide in a template is a skill, and the next template has the skill's text", async () => {
+    const guide = { id: "pay", title: "guide:payments", content: "# Payments\nStep 1" };
+    const memory = { workingBlocks: [guide, { id: "own", title: "guide:own", content: "From the team" }] };
+    const { core, deps } = setup();
+    core.skills.upsert({ slug: "own", body: "Mine" });
+    const exported = () => exportHubMasterTemplate({ core, webApps: deps.webApps, mcp: { list: () => [] }, dictation: deps.dictation }).template.memory.workingBlocks;
+    expect(await applyHubMasterTemplate(tpl({ memory }), deps)).toMatchObject({ addedMemoryItems: 2 });
+    expect(core.skills.getBySlug("payments")).toMatchObject({ title: "Payments", body: guide.content });
+    expect(core.skills.getBySlug("own")?.body).toBe("Mine");
+    expect(core.matters.list().items.map((m) => `${m.title}: ${m.summary}`)).toEqual(["guide:own: From the team"]);
+    expect(await applyHubMasterTemplate(tpl({ memory }), deps)).toMatchObject({ addedMemoryItems: 0 });
+    expect(exported()).toEqual([{ id: "own", title: "guide:own", content: "From the team" }, { id: "guide-payments", title: "guide:payments", content: guide.content }]);
+
+    // One an older Helm stored, and edited since.
+    const old = setup();
+    oldBlock(old.core, "guide:payments", guide.content);
+    old.core.carryOverMemory();
+    old.core.skills.upsert({ slug: "payments", body: "# Payments\nStep 1 and 2" });
+    const again = () => exportHubMasterTemplate({ core: old.core, webApps: old.deps.webApps, mcp: { list: () => [] }, dictation: old.deps.dictation }).template.memory.workingBlocks;
+    expect(again()).toEqual([{ id: "guide-payments", title: "guide:payments", content: "# Payments\nStep 1 and 2" }]);
+    old.core.skills.archive(old.core.skills.getBySlug("payments")!.id);
+    expect(again()).toEqual([]);
+  });
+
+  test("one person's computers that applied different versions of a template have each fact once", async () => {
+    const facts = [{ id: "a", content: "Reviews." }, { id: "b", content: "Deploys Tuesday." }, { id: "c", content: "Third." }];
+    const [a, b] = [setup(), setup()];
+    await applyHubMasterTemplate(tpl({ memory: { facts: facts.slice(0, 2) } }), a.deps);
+    await applyHubMasterTemplate(tpl({ memory: { facts } }), b.deps);
+    a.core.pullFrom(b.core);
+    b.core.pullFrom(a.core);
+    for (const { core, deps } of [a, b]) {
+      expect(core.matters.list().items.map((m) => `${m.title}: ${m.summary}`).sort()).toEqual(["Team knowledge: Deploys Tuesday.", "Team knowledge: Reviews.", "Team knowledge: Third."]);
+      expect(exportHubMasterTemplate({ core, webApps: deps.webApps, mcp: { list: () => [] }, dictation: deps.dictation }).template.memory.facts).toEqual(facts);
+    }
+  });
+
+  test("a template has the texts that were stored, never what the Memory Writer or a person made of their Matters", async () => {
+    const { core, deps } = setup();
+    oldFact(core, "deploys", "day", "Thursday", { fact_type: "rule" });
+    oldFact(core, "travel", "class", "economy", { fact_type: "rule" });
+    const glossary = oldBlock(core, "Glossary", "# ACV\n= annual contract value");
+    core.carryOverMemory();
+    await applyHubMasterTemplate(tpl({ memory: { facts: [{ id: "f", content: "Reviews first." }], workingBlocks: [{ id: "n", title: "Hours", content: "9 to 5" }] } }), deps);
+    const memory = () => exportHubMasterTemplate({ core, webApps: deps.webApps, mcp: { list: () => [] }, dictation: deps.dictation }).template.memory;
+    const stored = memory();
+    expect(stored).toEqual({
+      facts: [
+        { id: "deploys-day", content: "deploys day Thursday", tags: ["deploys"] },
+        { id: "travel-class", content: "travel class economy", tags: ["travel"] },
+        { id: "f", content: "Reviews first." },
+      ],
+      workingBlocks: [{ id: "glossary", title: "Glossary", content: "# ACV\n= annual contract value" }, { id: "n", title: "Hours", content: "9 to 5" }],
+    });
+
+    const all = core.matters.list().items;
+    applyMemoryPlan(core, {
+      decision: "remember", reason: "",
+      operations: all.map((m) => ({ action: "append" as const, matterId: m.id, title: `Private ${m.title}`, summary: "private: in hospital", items: [1], justification: "said so", associations: [], links: [] })),
+    }, new Map(all.map((m) => [m.id as string, { lockVersion: m.lockVersion, matter: m }])), {
+      items: [{ kind: "thread_message", id: "msg_1", author: "Owner", authorType: "owner", text: "private: I am in hospital on Thursday", occurredAt: "2026-12-01T00:00:00.000Z" }],
+      sourceFacts: [],
+    });
+    const matter = (title: string) => core.matters.list().items.find((m) => m.title === `Private ${title}`)!;
+    expect(matter("Hours").summary).toBe("private: in hospital");
+    const hours = matter("Hours");
+    core.matters.update({ id: hours.id, expectedLockVersion: hours.lockVersion, summary: "private too", note: { sourceKind: "user_ui", body: "private note" } });
+    expect(memory()).toEqual(stored);
+
+    // Archiving takes one out. A text an older Helm edited since counts, until that one is archived.
+    core.matters.archive({ id: matter("travel").id });
+    core.matters.archive({ id: matter("Team knowledge").id });
+    expect(memory().facts).toEqual([stored.facts[0]!]);
+    editBlock(core, glossary, "Edited there");
+    core.carryOverMemory();
+    expect(memory().workingBlocks[0]?.content).toBe("Edited there");
+    core.matters.archive({ id: core.matters.list().items.find((m) => m.summary === "Edited there")!.id });
+    expect(memory().workingBlocks.map((b) => b.id)).toEqual(["n"]);
   });
 
   test("exportMcpServer drops servers without a usable endpoint", () => {

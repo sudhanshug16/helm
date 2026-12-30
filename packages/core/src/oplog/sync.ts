@@ -250,6 +250,16 @@ export class OpLogEngine {
     });
   }
 
+  /** Every value a field was given, on any pod, by HLC. The last one is what the row has. */
+  history(entityId: string, field: string): { value: FieldValue; kind: OpKind; seed: boolean }[] {
+    return this.db
+      .all<{ hlc: string; kind: OpKind; payload_json: string }>("SELECT hlc, kind, payload_json FROM op_log WHERE entity_id = ? ORDER BY hlc", entityId)
+      .flatMap((r) => {
+        const { fields } = JSON.parse(r.payload_json) as OpPayload;
+        return Object.hasOwn(fields, field) ? [{ value: fields[field]!, kind: r.kind, seed: decodeHlc(r.hlc as Hlc).wallMs === 0 }] : [];
+      });
+  }
+
   /* ---------------------------------------------------------------------- */
   /* Sync                                                                   */
   /* ---------------------------------------------------------------------- */

@@ -93,7 +93,7 @@ describe("planner call + apply", () => {
       const th = h.thread("Deploy chat", { taskId: task.id });
       const m1 = h.say(th.id, "Never deploy on Fridays, the on-call team is thin.");
       h.say(th.id, "Noted.", "agent");
-      const rev = h.core.memory.memoryRev;
+      const rev = h.core.memoryRev;
       const out = await h.writer.flushThread(th.id);
       expect(out.status).toBe("applied");
       expect(h.calls).toHaveLength(1);
@@ -115,7 +115,7 @@ describe("planner call + apply", () => {
       const detail = h.core.matters.require(matter!.id);
       expect(detail.events[0]).toMatchObject({ sourceKind: "thread_message", sourceKey: m1.id });
       expect(detail.events[0]?.body).toContain("Never deploy on Fridays");
-      expect(h.core.memory.memoryRev).toBe(rev + 1);
+      expect(h.core.memoryRev).toBe(rev + 1);
       // Cursor moved past the whole batch (noise included).
       expect(await h.writer.flushThread(th.id)).toEqual({ status: "empty" });
     } finally {
@@ -458,11 +458,11 @@ describe("memory_search / memory_remember tools", () => {
     const t = await startDaemon();
     try {
       const call = (name: string, args: Record<string, unknown>) => t.rpc("tools.call", { name, arguments: args, asRole: DEFAULT_MAIN_AGENT_ID });
-      const rev = t.daemon.core.memory.memoryRev;
+      const rev = t.daemon.core.memoryRev;
       const made = await call("memory_remember", { text: "I prefer window seats on flights", title: "Seat preference", summary: "Prefers window seats" });
       expect(made.error ?? made.status).toBe("ok");
       expect(made.output.matter).toMatchObject({ title: "Seat preference", summary: "Prefers window seats", created: true });
-      expect(t.daemon.core.memory.memoryRev).toBeGreaterThan(rev);
+      expect(t.daemon.core.memoryRev).toBeGreaterThan(rev);
       const id = made.output.matter.id;
       const appended = await call("memory_remember", { text: "Except on overnight flights: aisle", matterId: id });
       expect(appended.output.matter).toMatchObject({ id, created: false, lockVersion: 1 });

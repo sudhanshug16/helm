@@ -59,7 +59,7 @@ export type SettingsTab = "general" | "habits" | "memory" | "quiet" | "permissio
 export type ConnectionMode = "idle" | "connecting" | "offline" | "live";
 /**
  * A specific item another surface asked a section view to show: the Apps section selects the automation,
- * Clips opens the clip, Memory selects the working block or opens the episode. The view consumes and clears it.
+ * Clips opens the clip, Memory opens the Matter. The view consumes and clears it.
  */
 export type EntityLink =
   | { kind: "automation"; id: string; nonce: number }
@@ -750,9 +750,6 @@ export function applyEvent(state: HelmStore, event: HelmStreamEvent): Partial<He
       return { habits: upsert(state.habits, event.habit) };
     case "habit.deleted":
       return { habits: state.habits.filter((habit) => habit.id !== event.habitId) };
-    case "memory.fact.added":
-    case "memory.block.updated":
-      return {};
     case "memory.matter.updated":
       return { matters: upsert(state.matters, event.matter) };
     case "event.received":

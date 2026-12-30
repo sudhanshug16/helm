@@ -64,11 +64,11 @@ export interface AcpTurnInput {
   /** Helm's stable role system prompt (instructions, chat rules, runtime); part of the harness session key. */
   system: string;
   /**
-   * Volatile part of the system prompt (working memory, guides, context, inventories). Sent on a fresh
+   * Volatile part of the system prompt (memory, skills, context, inventories). Sent on a fresh
    * session and re-sent before a later turn only when `memoryRev` changed, without resetting the session.
    */
   volatile?: string;
-  /** `MemoryEngine.memoryRev` when this turn's `volatile` was built. */
+  /** `HelmCore.memoryRev` when this turn's `volatile` was built. */
   memoryRev?: number;
   requester: ToolContext["requester"];
 }

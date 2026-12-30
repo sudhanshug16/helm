@@ -71,7 +71,6 @@ import { SecretRequestCreatedEvent, SecretRequestResolvedEvent, UpdateClientComm
 import { Attachment, Timestamp, ToolCall } from "./common";
 import {
   AgentId,
-  BlockId,
   ConnectorId,
   HubWebhookId,
   MatterEdgeId,
@@ -107,14 +106,6 @@ import {
   MatterEntityType,
   MatterAssociationInput,
   MatterSearchInput,
-  MemoryEntityCount,
-  MemoryEpisode,
-  MemoryFact,
-  MemoryProjectScope,
-  MemoryScope,
-  MemorySearchHit,
-  MemorySearchInput,
-  WorkingMemoryBlock,
 } from "./memory";
 import { Project, ProjectCreateInput, ProjectUpdateInput } from "./projects";
 import { Skill, SkillId, SkillSlug, SkillUpsertInput } from "./skills";
@@ -1194,73 +1185,6 @@ export const RpcMethods = {
   "quietTime.set": method(z.object({ config: QuietTimeConfig }), z.object({ config: QuietTimeConfig }), "Update."),
 
   /* memory */
-  "memory.search": method(
-    MemorySearchInput,
-    z.object({
-      hits: z.array(MemorySearchHit),
-      /** Episodic memories matching the query (FTS5 over content, plus title / path metadata); previews only. */
-      episodes: z.array(MemoryEpisode).optional(),
-    }),
-    "Hybrid (FTS + vector + graph) search over current facts, plus full-text matches among episodic memories. With projectId: that project + Global; without: every project + Global.",
-  ),
-  "memory.episodes.list": method(
-    z.object({
-      limit: z.number().int().min(1).max(200).default(50),
-      /** Exact episode kind (`note`, `message`, `run`, ...). */
-      kind: z.string().trim().min(1).optional(),
-      /** Full-text filter (FTS5 over content, LIKE over metadata); results then rank by relevance. */
-      query: z.string().trim().min(1).optional(),
-      /** Content preview size per episode (full text via `memory.episodes.get`). */
-      maxContentChars: z.number().int().min(0).max(1_000_000).default(4000),
-    }).default({ limit: 50, maxContentChars: 4000 }),
-    z.object({ episodes: z.array(MemoryEpisode), total: z.number().int().nonnegative() }),
-    "Browse episodic memories (newest first) with optional kind / full-text filters.",
-  ),
-  "memory.episodes.get": method(
-    z.object({ id: z.string().min(1) }),
-    z.object({ episode: MemoryEpisode }),
-    "Fetch one episodic memory with its full content.",
-  ),
-  "memory.facts.list": method(
-    z.object({
-      entity: z.string().trim().min(1).optional(),
-      /** Only facts true now (not superseded / expired). */
-      onlyCurrent: z.boolean().default(true),
-      limit: z.number().int().min(1).max(500).default(100),
-    }).default({ onlyCurrent: true, limit: 100 }),
-    z.object({
-      facts: z.array(MemoryFact),
-      /** Distinct entities with fact counts (most facts first, top 200). */
-      entities: z.array(MemoryEntityCount),
-      total: z.number().int().nonnegative(),
-    }),
-    "Browse knowledge-graph facts (most recently learned first) and the known entities.",
-  ),
-  "memory.facts.history": method(
-    z.object({ entity: z.string().min(1), predicate: z.string().optional() }),
-    z.object({ facts: z.array(MemoryFact) }),
-    "Full bi-temporal history for an entity.",
-  ),
-  "memory.blocks.list": method(
-    MemoryProjectScope.extend({ scope: MemoryScope.optional(), scopeId: z.string().optional() }),
-    z.object({ blocks: z.array(WorkingMemoryBlock) }),
-    "List working-memory blocks. With projectId: that project's blocks (+ Global and role/task blocks unless includeGlobal=false).",
-  ),
-  "memory.blocks.create": method(
-    z.object({
-      label: z.string().trim().min(1).max(120),
-      content: z.string().default(""),
-      /** Omit for a Global block. */
-      projectId: ProjectId.optional(),
-    }),
-    z.object({ block: WorkingMemoryBlock, created: z.boolean() }),
-    "Create a working-memory block scoped to Global or a project (returns the existing one if the label is taken).",
-  ),
-  "memory.blocks.update": method(
-    z.object({ id: BlockId, content: z.string(), expectedVersion: z.number().int().nonnegative() }),
-    z.object({ block: WorkingMemoryBlock }),
-    "Update a block with optimistic concurrency (fails on version mismatch).",
-  ),
   "memory.matters.list": method(
     Page.extend({
       includeArchived: z.boolean().default(false),
@@ -1462,8 +1386,6 @@ export const HelmStreamEvent = z.discriminatedUnion("type", [
   z.object({ type: z.literal("run.started"), run: AgentRun }),
   z.object({ type: z.literal("run.updated"), run: AgentRun }),
   z.object({ type: z.literal("run.finished"), run: AgentRun }),
-  z.object({ type: z.literal("memory.fact.added"), fact: MemoryFact }),
-  z.object({ type: z.literal("memory.block.updated"), block: WorkingMemoryBlock }),
   z.object({ type: z.literal("memory.matter.updated"), matter: Matter }),
   z.object({ type: z.literal("event.received"), event: InboundEvent }),
   z.object({ type: z.literal("connector.status"), connectorId: ConnectorId, status: ConnectorStatus }),

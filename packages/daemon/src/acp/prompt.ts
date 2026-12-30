@@ -176,14 +176,14 @@ export function nextCursor(
 
 /** What a harness session remembers about the volatile (memory / context) prompt it last received. */
 export interface VolatileCursor {
-  /** `MemoryEngine.memoryRev` when the session last received the volatile block. */
+  /** `HelmCore.memoryRev` when the session last received the volatile block. */
   lastMemoryRev?: number;
   /** Hash of the volatile text last sent (skips re-sending an unchanged block after an unrelated memory write). */
   lastVolatileHash?: string;
 }
 
 /**
- * The volatile part of Helm's system prompt (working memory, guides, context) to prepend to this harness
+ * The volatile part of Helm's system prompt (memory, skills, context) to prepend to this harness
  * turn, or `undefined`. A fresh session always gets it; a live session gets it again only when memory
  * changed since (`memoryRev !== lastMemoryRev`) and the text actually differs. Advances `cursor` when it
  * returns a block. The harness session itself (Codex thread, Claude session, ACP session) is never reset.

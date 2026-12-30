@@ -47,7 +47,7 @@ import {
 import { HelmDatabase } from "./db/database";
 import { HashEmbedder, type Embedder } from "./memory/embedder";
 import { MatterStore } from "./memory/matters";
-import { MemoryEngine } from "./memory/memory-engine";
+import { OldMemory } from "./memory/old-memory";
 import {
   APPROVALS_GONE, OpLogEngine, settingEntityId, SYNCED_TABLES, withoutApprovals,
   type ApplyResult, type FieldValue, type SyncCursor, type SyncedTable,
@@ -135,7 +135,7 @@ export const SYNCED_TABLE_REFRESH: Record<SyncedTable, "events" | "reload"> = {
   settings: "reload",
   agent_roles: "reload",
   task_breadcrumbs: "reload",
-  // Nothing shows these three any more; older versions may still sync a row.
+  // Nothing shows these six any more; older versions may still sync a row.
   decisions: "reload",
   allowances: "reload",
   allowance_uses: "reload",
@@ -180,7 +180,7 @@ type ProjectedRow = Record<string, FieldValue>;
 
 /**
  * Helm's embedded core: one SQLite file holding the work graph, agent roles
- * and runs, three-tier memory, and the replicated op log.
+ * and runs, memory, and the replicated op log.
  * Every capability the UI has is a method here; `createRpcHandlers` maps the
  * protocol's `RpcMethods` onto it.
  */
@@ -206,9 +206,12 @@ export class HelmCore {
   readonly issues: IssueReportsRepository;
   /** Pod-local Helm navigation history + current view (`helm_user_activity`). */
   readonly activity: UserActivityRepository;
-  readonly memory: MemoryEngine;
   /** Unified memory: Matters with immutable evidence (written by the Memory Writer, `memory_remember` and the Memory view). */
   readonly matters: MatterStore;
+  /** Facts, memory blocks and episodes from before Matters. */
+  readonly oldMemory: OldMemory;
+  /** Why the last copy of old memory into Matters failed. Nothing is lost then, and the next one copies it. */
+  memoryProblem?: string;
   /** First-class skills: on-demand runbooks (built-in worker skills + imported / owner-authored ones). */
   readonly skills: SkillStore;
   /** User Habits: the owner's standing preferences in plain English. */
@@ -246,30 +249,29 @@ export class HelmCore {
     this.automationKv = new AutomationKvRepository(ctx);
     this.issues = new IssueReportsRepository(ctx);
     this.activity = new UserActivityRepository(ctx);
-    this.memory = new MemoryEngine(this.db, this.oplog, this.clock, opts.embedder ?? new HashEmbedder(), (event) => this.emit(event));
     this.events = new EventRepository(ctx, {
       routeTask: (event, rule) => this.routeTask(event, rule),
     });
-    this.matters = new MatterStore(this.db, this.oplog, this.clock, this.memory.embedder, {
-      bump: () => this.memory.bumpMemoryRev(),
+    this.matters = new MatterStore(this.db, this.oplog, this.clock, opts.embedder ?? new HashEmbedder(), {
+      bump: () => this.bumpMemoryRev(),
       changed: (matter) => this.emit({ type: "memory.matter.updated", matter }),
     });
     const fresh = this.oplog.isEmpty();
-    this.matters.migrateLegacy();
     this.skills = new SkillStore(ctx, (skill) => {
-      this.memory.bumpMemoryRev();
+      this.bumpMemoryRev();
       this.emit({ type: "skill.updated", skill });
     });
+    this.oldMemory = new OldMemory(ctx, this.matters, this.skills);
     this.habits = new HabitStore(ctx, (change) => {
       // Habits live in every agent's volatile prompt: harness sessions re-send it when memoryRev moves.
-      this.memory.bumpMemoryRev();
+      this.bumpMemoryRev();
       if ("deleted" in change) this.emit({ type: "habit.deleted", habitId: change.deleted });
       else this.emit({ type: "habit.updated", habit: change });
     });
     this.retireApprovals();
-    // Legacy guide:* blocks → skills (no-op on a fresh pod). Built-in skills are seeded at daemon boot
-    // (`HelmDaemon`) or with `seedDefaults`, so a bare core still starts with an empty op log.
-    this.skills.migrateLegacyGuides();
+    // No-op on a fresh pod. Built-in skills are seeded at daemon boot (`HelmDaemon`) or with `seedDefaults`,
+    // so a bare core still starts with an empty op log.
+    this.carryOverMemory();
     // Order matters: link any orphan primary chats first, then sync canonical `T-<n>: <title>` across
     // both dedicated `task_thread`s and primary `side_chat`s (`tasks.thread_id`), with zero oplog writes once synced.
     this.threads.linkOrphanTaskChats();
@@ -287,6 +289,31 @@ export class HelmCore {
         this.skills.seedBuiltins();
       }
       setLocalMeta(ctx, SEEDED_META, this.clock().toISOString());
+    }
+  }
+
+  private rev = 0;
+
+  /**
+   * Moves whenever something in an agent's changing context does: Matters, skills, habits, projects. Harness sessions
+   * compare it with the one they last saw to decide when to send that part of the system prompt again.
+   */
+  get memoryRev(): number {
+    return this.rev;
+  }
+
+  private bumpMemoryRev(): void {
+    this.rev++;
+  }
+
+  /** Make skills of old `guide:*` blocks and Matters of the other old memory. Runs at each start, and after a sync that brought some. */
+  carryOverMemory(): void {
+    try {
+      this.skills.migrateLegacyGuides();
+      this.oldMemory.carryOver();
+      this.memoryProblem = undefined;
+    } catch (e) {
+      this.memoryProblem = (e as Error).message;
     }
   }
 
@@ -396,7 +423,7 @@ export class HelmCore {
     const before = this.projects.require(input.id);
     const project = this.projects.update(input);
     if (project.name !== before.name || project.description !== before.description) {
-      this.memory.bumpMemoryRev();
+      this.bumpMemoryRev();
     }
     this.emit({ type: "project.updated", project });
     if (project.name !== before.name) {
@@ -1191,7 +1218,7 @@ export class HelmCore {
       this.db.get<ProjectedRow>(`SELECT * FROM ${table} WHERE ${SYNCED_TABLES[table]} = ?`, id);
     let memoryChanged = false;
     const result = this.oplog.applyRemoteOps(ops, (table, id) => {
-      if (!memoryChanged && (table.startsWith("memory_") || table.startsWith("matter") || table === "working_memory_blocks" || table === "user_habits")) memoryChanged = true;
+      if (!memoryChanged && (table.startsWith("matter") || table === "user_habits")) memoryChanged = true;
       if (changes.has(id)) return;
       // Once a reload is due, only tables with events matter. Until then watch every table: an op that
       // waited for its dependencies can land with this batch.
@@ -1200,7 +1227,7 @@ export class HelmCore {
       }
     });
 
-    if (memoryChanged) this.memory.bumpMemoryRev();
+    if (memoryChanged) this.bumpMemoryRev();
     const events: HelmStreamEvent[] = [];
     let connectorChanged = false;
     for (const [id, { table, before }] of changes) {
@@ -1274,7 +1301,7 @@ export class HelmCore {
         case "skills": {
           const skill = this.skills.get(id);
           if (skill) {
-            this.memory.bumpMemoryRev();
+            this.bumpMemoryRev();
             events.push({ type: "skill.updated", skill });
           }
           break;
@@ -1289,7 +1316,7 @@ export class HelmCore {
           const project = this.projects.get(id);
           if (!project) break;
           if (!before || before.name !== project.name || before.description !== project.description) {
-            this.memory.bumpMemoryRev();
+            this.bumpMemoryRev();
           }
           events.push({
             type: !before ? "project.created" : project.archivedAt && !before.archived_at ? "project.archived" : "project.updated",

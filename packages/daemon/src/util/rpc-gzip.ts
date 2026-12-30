@@ -19,8 +19,7 @@ export const MIN_GZIP_BYTES = 1400;
 const COMPRESSIBLE: ReadonlySet<string> = new Set<RpcMethod | DaemonSystemMethod>([
   "tasks.list", "tasks.get", "threads.list", "threads.messages", "threads.message", "threads.search",
   "runs.list", "agents.list", "projects.list", "skills.list", "skills.get", "activity.list",
-  "memory.blocks.list", "memory.episodes.list", "memory.episodes.get", "memory.facts.list", "memory.facts.history",
-  "memory.matters.list", "memory.matters.get", "memory.matters.search", "memory.search",
+  "memory.matters.list", "memory.matters.get", "memory.matters.search",
   "studio.list", "studio.get", "studio.history", "studio.live.page",
 ]);
 

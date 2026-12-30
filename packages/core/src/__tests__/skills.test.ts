@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BUILTIN_SKILL_SLUGS, skillIdForSlug, type HelmStreamEvent } from "@helm/protocol";
 import { HelmCore } from "../core";
+import { oldBlock, oldFact } from "./old-memory";
 import { createRpcHandlers, dispatchRpc } from "../rpc";
 import { replicatedSnapshot, syncPair } from "./helpers";
 
@@ -55,11 +56,11 @@ describe("skill store CRUD", () => {
     const core = new HelmCore();
     const events: HelmStreamEvent[] = [];
     core.subscribe((e) => events.push(e));
-    const rev = core.memory.memoryRev;
+    const rev = core.memoryRev;
 
     const created = core.skills.upsert({ slug: "vendor-payments", body: "# Vendor payments\n\n- Use S2B", description: "Pay vendors", scopeTools: ["helm_browser_*"], defaultEffort: "medium" });
     expect(created).toMatchObject({ id: skillIdForSlug("vendor-payments"), slug: "vendor-payments", title: "Vendor payments", builtin: false, scopeTools: ["helm_browser_*"], defaultEffort: "medium" });
-    expect(core.memory.memoryRev).toBeGreaterThan(rev);
+    expect(core.memoryRev).toBeGreaterThan(rev);
     expect(events.filter((e) => e.type === "skill.updated")).toHaveLength(1);
 
     const updated = core.skills.upsert({ slug: "vendor-payments", title: "S2B payments", scopeTools: null, defaultEffort: null });
@@ -106,12 +107,12 @@ describe("legacy guide:* migration", () => {
   const legacyPod = () => {
     const core = new HelmCore();
     const project = core.createProject({ name: "Ops" });
-    core.memory.createWorkingBlock({ label: "guide:vendor-payments", content: "# Vendor payments\n\nGlobal copy" });
-    core.memory.createWorkingBlock({ label: "guide:vendor-payments", content: "# Vendor payments\n\nProject copy", projectId: project.id });
-    core.memory.createWorkingBlock({ label: "guide:slack-login", content: "# Slack browser login\n\nOpen Slack and use SSO.", projectId: project.id });
-    core.memory.createWorkingBlock({ label: "guide:empty", content: "   " });
-    core.memory.createWorkingBlock({ label: "owner-prefs", content: "terse" });
-    core.memory.upsertFact({ entity: "guide:vendor-payments", predicate: "description", object: "Pay vendors through the S2B portal" });
+    oldBlock(core, "guide:vendor-payments", "# Vendor payments\n\nGlobal copy");
+    oldBlock(core, "guide:vendor-payments", "# Vendor payments\n\nProject copy", { scope: "project", scope_id: project.id });
+    oldBlock(core, "guide:slack-login", "# Slack browser login\n\nOpen Slack and use SSO.", { scope: "project", scope_id: project.id });
+    oldBlock(core, "guide:empty", "   ");
+    oldBlock(core, "owner-prefs", "terse");
+    oldFact(core, "guide:vendor-payments", "description", "Pay vendors through the S2B portal");
     return core;
   };
 
@@ -150,7 +151,7 @@ describe("legacy guide:* migration", () => {
     try {
       const path = join(dir, "helm.db");
       const first = HelmCore.open(path);
-      first.memory.createWorkingBlock({ label: "guide:refunds", content: "# Refunds\n- Stripe" });
+      oldBlock(first, "guide:refunds", "# Refunds\n- Stripe");
       expect(first.skills.getBySlug("refunds")).toBeUndefined();
       first.close();
       const reopened = HelmCore.open(path);

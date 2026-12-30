@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { oldEpisode } from "../../../core/src/__tests__/old-memory";
 import { REPLICATION_EVENT_LIMIT, SYNCED_TABLE_REFRESH, SYNCED_TABLES } from "@helm/core";
 import { DICTATION_HISTORY_SETTING_KEY, DICTATION_SETTING_KEY, newId, type HelmStreamEvent, type PeerSyncProgress } from "@helm/protocol";
 import { cleanupDirs, startDaemon, until, type TestDaemon } from "./helpers";
@@ -98,7 +99,7 @@ const RELOAD: Record<string, (f: Fixture) => void> = {
   "a key that only starts like dictation history": (f) => f.core.settings.set(`${DICTATION_HISTORY_SETTING_KEY}Other`, []),
   "agent role": (f) => f.commit("agent_roles", f.role.id, "patch", { updated_at: "2026-12-02T00:00:00.000Z" }),
   breadcrumb: (f) => void f.core.tasks.comment(f.task.id, "note"),
-  memory: (f) => void f.core.memory.recordEpisode({ content: "note", kind: "note" }),
+  memory: (f) => void oldEpisode(f.core, "note"),
   "a new task (it brings a breadcrumb)": (f) => void f.core.createTask({ title: "Another task" }),
   "a task that arrives finished": (f) => void f.core.tasks.insertRaw({
     title: "Finished elsewhere", status: "shipped", domain: "engineering", priority: "normal", createdBy: "owner",

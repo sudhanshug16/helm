@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, setSystemTime, test } from "bun:test";
 import type { SyncCursor } from "@helm/core";
+import { oldEpisode } from "../../../core/src/__tests__/old-memory";
 import { DICTATION_HISTORY_SETTING_KEY, type PeerSyncProgress } from "@helm/protocol";
 import { PULL_GAP_MS } from "../mesh/sync-manager";
 import { cleanupDirs, MESH_TOKEN, startDaemon, until, type TestDaemon } from "./helpers";
@@ -38,7 +39,7 @@ async function pod(name: string, fetchImpl?: Fetch) {
 
 const tick = (d: TestDaemon) => d.daemon.mesh.tick();
 const cursor = (d: TestDaemon) => d.daemon.core.getSyncCursor();
-const write = (d: TestDaemon, content: string) => d.daemon.core.memory.recordEpisode({ content, kind: "note" });
+const write = (d: TestDaemon, content: string) => oldEpisode(d.daemon.core, content);
 const has = (d: TestDaemon, content: string) => !!d.daemon.core.db.get("SELECT 1 FROM memory_episodes WHERE content = ?", content);
 const holdsAllOf = (d: TestDaemon, source: TestDaemon) => source.daemon.core.countOpsSince(cursor(d)) === 0;
 const seed = (d: TestDaemon, n = 300) => d.daemon.core.db.tx(() => {

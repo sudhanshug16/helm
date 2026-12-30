@@ -34,12 +34,12 @@ describe("contextual habits", () => {
 
   test("habit changes bump memoryRev so harness sessions re-send the volatile prompt", () => {
     const core = new HelmCore();
-    const rev = core.memory.memoryRev;
+    const rev = core.memoryRev;
     const h = core.habits.upsert({ contextSummary: "Prefer concise answers" });
-    expect(core.memory.memoryRev).toBeGreaterThan(rev);
-    const rev2 = core.memory.memoryRev;
+    expect(core.memoryRev).toBeGreaterThan(rev);
+    const rev2 = core.memoryRev;
     core.habits.delete(h.id);
-    expect(core.memory.memoryRev).toBeGreaterThan(rev2);
+    expect(core.memoryRev).toBeGreaterThan(rev2);
   });
 });
 
@@ -50,10 +50,10 @@ describe("habit store events, replication and RPC", () => {
     const events: HelmStreamEvent[] = [];
     b.subscribe((e) => events.push(e));
     const h = a.habits.upsert({ contextSummary: "Email Acme from my work account" });
-    const rev = b.memory.memoryRev;
+    const rev = b.memoryRev;
     syncPair(a, b);
     expect(b.habits.get(h.id)?.contextSummary).toBe("Email Acme from my work account");
-    expect(b.memory.memoryRev).toBeGreaterThan(rev);
+    expect(b.memoryRev).toBeGreaterThan(rev);
     expect(events.some((e) => e.type === "habit.updated" && e.habit.id === h.id)).toBe(true);
     a.habits.upsert({ id: h.id, contextSummary: "Email Acme from my personal account" });
     syncPair(a, b);

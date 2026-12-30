@@ -5,7 +5,6 @@ import { join } from "node:path";
 import type { HubMasterTemplateInput, HubTemplateChecklistItem } from "@helm/protocol";
 // A real Helm Hub, imported by path so the daemon keeps no package dependency on @helm/hub.
 import { createHubServer, type HubServer } from "../../../hub/src/server";
-import { TEMPLATE_FACT_ENTITY } from "../hub/template";
 import { cleanupDirs, startDaemon, until, type TestDaemon } from "./helpers";
 
 const dirs: string[] = [];
@@ -150,10 +149,11 @@ describe("Helm Hub ↔ daemon (live end-to-end)", () => {
       expect(tracker).toMatchObject({ headers: { Authorization: "Bearer ${secret:tracker_token}" }, registeredBy: "hub-template" });
       expect(servers.find((s) => s.id === "local-db")).toMatchObject({ env: { DB_PASSWORD: "secret:db_password" }, args: ["--readonly"] });
 
-      expect(core.memory.getCurrentFacts({ entity: TEMPLATE_FACT_ENTITY }).map((f) => f.object).sort()).toEqual([
+      const remembered = () => core.matters.list().items.map((m) => core.matters.require(m.id));
+      expect(remembered().filter((m) => m.title === "Team knowledge").map((m) => m.events[0]?.body).sort()).toEqual([
         "Deploys happen Tuesdays and Thursdays.", "Every PR needs one approving review.",
       ]);
-      expect(core.memory.getWorkingBlock({ scope: "global", scopeId: "global", label: "Acme glossary" })?.content).toBe("ACV = annual contract value");
+      expect(remembered().find((m) => m.title === "Acme glossary")?.events[0]?.body).toBe("ACV = annual contract value");
 
       const dict = (await d.rpc("dictation.get")).config;
       expect(dict.dictionary).toEqual(["kubernetes", "Helm", "Terraform"]);
@@ -178,7 +178,7 @@ describe("Helm Hub ↔ daemon (live end-to-end)", () => {
       expect((await d.rpc("mcp.servers.list")).servers.map((s: { id: string }) => s.id)).toEqual(["tracker"]);
       expect((await d.rpc("hub.status")).config).toMatchObject({ proxyDictation: false, proxyLlm: false });
       expect(core.listRoutingRules().rules.filter((r) => r.name === "GitHub PRs")).toHaveLength(1);
-      expect(core.memory.getCurrentFacts({ entity: TEMPLATE_FACT_ENTITY })).toHaveLength(2);
+      expect(remembered()).toHaveLength(3);
 
       // -- Live checklist turns green as the user stores secrets (the raw value never leaves the secret store).
       await d.rpc("secrets.set", { name: "tracker_token", value: "trk_live_value" });

@@ -9,10 +9,15 @@ interface DiagnosticsServices {
   secrets: SecretStore;
   mcpServers: () => McpServerConfig[];
   t3Code?: T3CodeIntegration;
+  memoryProblems?: readonly string[];
 }
 
-export async function diagnostics({ core, secrets, mcpServers, t3Code }: DiagnosticsServices): Promise<DiagnosticsResult> {
-  const issues: DiagnosticIssue[] = [];
+export async function diagnostics({ core, secrets, mcpServers, t3Code, memoryProblems = [] }: DiagnosticsServices): Promise<DiagnosticsResult> {
+  const issues: DiagnosticIssue[] = memoryProblems.map((cause) => ({
+    kind: "memory_copy_failed", target: "Memory",
+    message: "Helm could not copy everything it remembered in an older version. Nothing is lost: the older data is unchanged, and Helm tries again at the next start.",
+    cause: redactTokens(cause),
+  }));
   if (t3Code?.isEnabled()) {
     const status = await t3Code.status();
     if (!status.connected) {

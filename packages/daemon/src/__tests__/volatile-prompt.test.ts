@@ -31,52 +31,20 @@ describe("volatileBlock", () => {
   test("fresh sessions always get it; live sessions only after memoryRev moved and the text changed", () => {
     const cursor: VolatileCursor = {};
     expect(volatileBlock({ volatile: "", memoryRev: 1 }, cursor, true)).toBeUndefined();
-    const first = volatileBlock({ volatile: "## Working memory\nA", memoryRev: 1 }, cursor, true);
+    const first = volatileBlock({ volatile: "## Recent memories\nA", memoryRev: 1 }, cursor, true);
     expect(first).toContain("<helm-context-volatile>");
     expect(first).toContain("A");
     expect(cursor.lastMemoryRev).toBe(1);
     // Same revision: nothing.
-    expect(volatileBlock({ volatile: "## Working memory\nA", memoryRev: 1 }, cursor, false)).toBeUndefined();
-    // New revision, same text (e.g. an episode was recorded): nothing, cursor advances.
-    expect(volatileBlock({ volatile: "## Working memory\nA", memoryRev: 2 }, cursor, false)).toBeUndefined();
+    expect(volatileBlock({ volatile: "## Recent memories\nA", memoryRev: 1 }, cursor, false)).toBeUndefined();
+    // New revision, same text (e.g. a Matter only a search finds): nothing, cursor advances.
+    expect(volatileBlock({ volatile: "## Recent memories\nA", memoryRev: 2 }, cursor, false)).toBeUndefined();
     expect(cursor.lastMemoryRev).toBe(2);
     // New revision, new text: an update block.
-    const update = volatileBlock({ volatile: "## Working memory\nB", memoryRev: 3 }, cursor, false);
+    const update = volatileBlock({ volatile: "## Recent memories\nB", memoryRev: 3 }, cursor, false);
     expect(update).toContain("<helm-context-update>");
     expect(update).toContain("B");
     expect(cursor.lastMemoryRev).toBe(3);
-  });
-});
-
-describe("MemoryEngine.memoryRev", () => {
-  test("increments on block, fact and episode changes; no-op writes leave it", () => {
-    const core = new HelmCore();
-    try {
-      const m = core.memory;
-      let rev = m.memoryRev;
-      const step = () => {
-        const next = m.memoryRev;
-        const moved = next > rev;
-        rev = next;
-        return moved;
-      };
-      const { block } = m.createWorkingBlock({ label: "prefs", content: "x" });
-      expect(step()).toBe(true);
-      m.createWorkingBlock({ label: "prefs" }); // existing → no change
-      expect(step()).toBe(false);
-      m.updateWorkingBlock({ id: block.id, content: "y", expectedVersion: block.version });
-      expect(step()).toBe(true);
-      const { fact } = m.upsertFact({ entity: "owner", predicate: "likes", object: "tea" });
-      expect(step()).toBe(true);
-      m.upsertFact({ entity: "owner", predicate: "likes", object: "tea" }); // same value, same provenance
-      expect(step()).toBe(false);
-      m.retractFact(fact.id);
-      expect(step()).toBe(true);
-      m.recordEpisode({ content: "something happened" });
-      expect(step()).toBe(true);
-    } finally {
-      core.close();
-    }
   });
 });
 
@@ -85,14 +53,11 @@ describe("AgentRuntime.systemPrompt split", () => {
     const t = await startDaemon();
     try {
       const { core, runtime } = t.daemon;
-      core.memory.createWorkingBlock({ label: "owner-prefs", content: "Owner prefers tabs." });
       const role = core.getRole(core.getDefaultRoleId()!)!;
       const thread = core.ensureRoleMainThread(role.id);
       const empty = runtime.systemPrompt(role, thread);
       expect(empty.stable).toContain("## Helm runtime");
       expect(empty.stable).toContain("Memory is past evidence; live records win. Use `memory_search` for full details or older history, and `memory_remember` only when the user explicitly asks you to remember something.");
-      // Legacy non-guide working blocks are never injected any more.
-      expect(empty.volatile).not.toContain("Owner prefers tabs.");
       expect(empty.volatile).not.toContain("<helm-memory>");
 
       const base = Date.parse("2026-01-01T00:00:00.000Z");
@@ -129,9 +94,9 @@ describe("AgentRuntime.systemPrompt split", () => {
   test("memoryRev bumps on every Matter create / append / update / archive (once per batch)", () => {
     const core = new HelmCore();
     try {
-      let rev = core.memory.memoryRev;
+      let rev = core.memoryRev;
       const moved = () => {
-        const next = core.memory.memoryRev;
+        const next = core.memoryRev;
         const d = next - rev;
         rev = next;
         return d;
@@ -159,21 +124,21 @@ describe("AgentRuntime.systemPrompt split", () => {
       const project = core.createProject({ name: "Search", description: "Initial scope" });
       const thread = core.ensureProjectThread(project.id);
 
-      const rev0 = core.memory.memoryRev;
+      const rev0 = core.memoryRev;
       const prompt0 = runtime.systemPrompt(role, thread);
       expect(prompt0.volatile).toContain("## Active Project: Search");
       expect(prompt0.volatile).toContain("Initial scope");
 
       core.updateProject({ id: project.id, description: "Expanded semantic search scope" });
-      expect(core.memory.memoryRev).toBeGreaterThan(rev0);
-      const rev1 = core.memory.memoryRev;
+      expect(core.memoryRev).toBeGreaterThan(rev0);
+      const rev1 = core.memoryRev;
       const prompt1 = runtime.systemPrompt(role, core.getThread(thread.id)!);
       expect(prompt1.stable).toBe(prompt0.stable);
       expect(prompt1.volatile).toContain("Expanded semantic search scope");
 
       // Color-only edit does not bump memoryRev.
       core.updateProject({ id: project.id, color: "#22c55e" });
-      expect(core.memory.memoryRev).toBe(rev1);
+      expect(core.memoryRev).toBe(rev1);
     } finally {
       await t.stop();
     }
@@ -231,17 +196,17 @@ describe("memoryRev injection across multi-turn harness sessions (no session res
     const thread = core.createThread({ roleId: role.id, title: "vol" });
     const text = () => (inbound(CODEX_LOG, "turn/start").at(-1)?.m.params.input ?? []).map((i: { text: string }) => i.text).join("\n");
 
-    await codex.runTurn(turnFor(core, role, thread, "PLAIN:one", "## Working memory\nV1", 1));
+    await codex.runTurn(turnFor(core, role, thread, "PLAIN:one", "## Recent memories\nV1", 1));
     expect(inbound(CODEX_LOG, "thread/start")).toHaveLength(1);
     expect(inbound(CODEX_LOG, "thread/start")[0]!.m.params.developerInstructions).toContain("STABLE SYSTEM");
     expect(inbound(CODEX_LOG, "thread/start")[0]!.m.params.developerInstructions).not.toContain("V1");
     expect(text()).toContain("<helm-context-volatile>");
     expect(text()).toContain("V1");
 
-    await codex.runTurn(turnFor(core, role, thread, "PLAIN:two", "## Working memory\nV1", 1));
+    await codex.runTurn(turnFor(core, role, thread, "PLAIN:two", "## Recent memories\nV1", 1));
     expect(text()).not.toContain("helm-context");
 
-    await codex.runTurn(turnFor(core, role, thread, "PLAIN:three", "## Working memory\nV2", 2));
+    await codex.runTurn(turnFor(core, role, thread, "PLAIN:three", "## Recent memories\nV2", 2));
     expect(text()).toContain("<helm-context-update>");
     expect(text()).toContain("V2");
     // Same Codex thread throughout: no reset.
@@ -249,7 +214,7 @@ describe("memoryRev injection across multi-turn harness sessions (no session res
     expect(new Set(inbound(CODEX_LOG, "turn/start").map((f) => f.m.params.threadId)).size).toBe(1);
 
     // A different stable prompt is a different session key (fresh thread).
-    const changed = turnFor(core, role, thread, "PLAIN:four", "## Working memory\nV2", 2);
+    const changed = turnFor(core, role, thread, "PLAIN:four", "## Recent memories\nV2", 2);
     await codex.runTurn({ ...changed, system: "ANOTHER STABLE SYSTEM" });
     expect(inbound(CODEX_LOG, "thread/start")).toHaveLength(2);
   });
@@ -259,15 +224,15 @@ describe("memoryRev injection across multi-turn harness sessions (no session res
     const thread = core.createThread({ roleId: role.id, title: "vol-acp" });
     const promptText = () => (inbound(ACP_LOG, "session/prompt").at(-1)?.m.params.prompt ?? []).map((b: { text: string }) => b.text).join("\n");
 
-    await acpRunner.runTurn(turnFor(core, role, thread, "hello", "## Working memory\nA1", 5));
+    await acpRunner.runTurn(turnFor(core, role, thread, "hello", "## Recent memories\nA1", 5));
     expect(promptText()).toContain("STABLE SYSTEM");
     expect(promptText()).toContain("<helm-context-volatile>");
     expect(promptText()).toContain("A1");
 
-    await acpRunner.runTurn(turnFor(core, role, thread, "again", "## Working memory\nA1", 5));
+    await acpRunner.runTurn(turnFor(core, role, thread, "again", "## Recent memories\nA1", 5));
     expect(promptText()).not.toContain("helm-context");
 
-    await acpRunner.runTurn(turnFor(core, role, thread, "and again", "## Working memory\nA2", 6));
+    await acpRunner.runTurn(turnFor(core, role, thread, "and again", "## Recent memories\nA2", 6));
     expect(promptText()).toContain("<helm-context-update>");
     expect(promptText()).toContain("A2");
     expect(promptText()).not.toContain("STABLE SYSTEM");

@@ -1,4 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
+import { oldEpisode } from "../../../core/src/__tests__/old-memory";
 import { DaemonSystemMethods, HelmStreamEvent, type PeerSyncProgress } from "@helm/protocol";
 import { cleanupDirs, MESH_TOKEN, startDaemon, until, type TestDaemon } from "./helpers";
 
@@ -26,7 +27,7 @@ async function pod(name: string, extra: { addPeerWaitMs?: number } = {}) {
 /** `n` single-op writes (Tier 1 episodes) on a pod. */
 function seedOps(d: TestDaemon, n: number, label: string) {
   d.daemon.core.db.tx(() => {
-    for (let i = 0; i < n; i++) d.daemon.core.memory.recordEpisode({ content: `${label} historical note ${i}`, kind: "note" });
+    for (let i = 0; i < n; i++) oldEpisode(d.daemon.core, `${label} historical note ${i}`);
   });
 }
 

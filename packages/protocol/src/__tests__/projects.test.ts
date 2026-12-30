@@ -4,9 +4,6 @@ import {
   HelmStreamEvent,
   isCanonicalProjectThread,
   isIdOf,
-  MemoryEpisode,
-  MemoryFact,
-  MemorySearchInput,
   newId,
   parseRpcParams,
   Project,
@@ -75,23 +72,6 @@ describe("project-scoped entities", () => {
     });
     expect(task.projectId).toBeUndefined();
   });
-
-  test("facts, episodes and blocks accept a project", () => {
-    const projectId = newId("project");
-    const fact = MemoryFact.parse({
-      id: newId("memory"), entity: "acme", predicate: "tier", object: "gold", factType: "entity", confidence: 1, validFrom: now, ingestedAt: now,
-      scopeProjectId: projectId,
-    });
-    expect(fact.scopeProjectId).toBe(projectId);
-
-    expect(MemoryEpisode.parse({ id: newId("memory"), kind: "note", actor: "", content: "x", occurredAt: now, createdAt: now }).projectId).toBeUndefined();
-  });
-
-  test("memory search defaults: Global included, not all projects", () => {
-    const parsed = MemorySearchInput.parse({ query: "acme" });
-    expect(parsed).toMatchObject({ includeGlobal: true, includeAllProjects: false, limit: 20 });
-    expect(parsed.projectId).toBeUndefined();
-  });
 });
 
 describe("projects rpc & stream", () => {
@@ -106,9 +86,7 @@ describe("projects rpc & stream", () => {
     const projectId = newId("project");
     expect(parseRpcParams("tasks.list", { projectId }).projectId).toBe(projectId);
     expect(parseRpcParams("tasks.list", { projectId: null }).projectId).toBeNull();
-    expect(parseRpcParams("memory.search", { query: "q", projectId, includeAllProjects: true })).toMatchObject({ projectId, includeAllProjects: true });
-    expect(parseRpcParams("memory.blocks.list", { projectId, includeGlobal: false })).toMatchObject({ projectId, includeGlobal: false });
-    expect(parseRpcParams("memory.blocks.create", { label: "Brief" })).toEqual({ label: "Brief", content: "" });
+    expect(parseRpcParams("memory.matters.search", { query: "q", projectId })).toMatchObject({ projectId, includeArchived: false, limit: 10 });
   });
 
   test("project stream events", () => {

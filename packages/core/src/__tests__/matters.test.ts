@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { RpcMethods, type HelmStreamEvent } from "@helm/protocol";
 import { HelmCore } from "../core";
+import { cosineSimilarity, HashEmbedder, type Embedder } from "../memory/embedder";
 import { createRpcHandlers, dispatchRpc } from "../rpc";
 
 const at = (min: number) => new Date(Date.parse("2026-03-01T00:00:00.000Z") + min * 60_000).toISOString();
@@ -71,7 +72,7 @@ describe("MatterStore CRUD", () => {
       expect(core.matters.require(b.id).links).toHaveLength(1);
       expect(() => core.matters.link({ fromMatterId: a.id, toMatterId: a.id, kind: "related" })).toThrow();
 
-      const rev = core.memory.memoryRev;
+      const rev = core.memoryRev;
       const before = core.oplog.count();
       expect(() =>
         core.matters.batch(() => {
@@ -80,14 +81,14 @@ describe("MatterStore CRUD", () => {
         }),
       ).toThrow("lockVersion");
       expect(core.oplog.count()).toBe(before);
-      expect(core.memory.memoryRev).toBe(rev);
+      expect(core.memoryRev).toBe(rev);
       expect(core.matters.list().items.map((m) => m.title).sort()).toEqual(["A", "B"]);
 
       core.matters.batch(() => {
         core.matters.create({ title: "C", evidence: ev("c") });
         core.matters.create({ title: "D", evidence: ev("d") });
       });
-      expect(core.memory.memoryRev).toBe(rev + 1);
+      expect(core.memoryRev).toBe(rev + 1);
     } finally {
       core.close();
     }
@@ -155,61 +156,29 @@ describe("MatterStore hybrid search", () => {
   });
 });
 
-describe("legacy migration", () => {
-  test("facts (by entity) and non-guide blocks become Matters; guide blocks + guide facts stay put", () => {
-    const seed = new HelmCore();
-    const project = seed.createProject({ name: "Ops" });
-    seed.memory.upsertFact({ entity: "acme", predicate: "plan", object: "enterprise", scopeProjectId: project.id });
-    seed.memory.upsertFact({ entity: "acme", predicate: "renewal_date", object: "2026-09-01" });
-    seed.memory.upsertFact({ entity: "acme", predicate: "plan", object: "starter-old" }); // global, different scope: separate current fact
-    const retired = seed.memory.upsertFact({ entity: "gone", predicate: "x", object: "y" });
-    seed.memory.retractFact(retired.fact.id);
-    seed.memory.upsertFact({ entity: "guide:payments", predicate: "description", object: "Pay vendors" });
-    seed.memory.createWorkingBlock({ label: "owner-prefs", content: "# Prefers terse replies\nAnd tabs." });
-    seed.memory.createWorkingBlock({ label: "Brief", content: "Ops brief", projectId: project.id });
-    seed.memory.createWorkingBlock({ label: "guide:payments", content: "# Payments\nStep 1" });
-    seed.memory.createWorkingBlock({ label: "empty", content: "  " });
-
-    const first = seed.matters.migrateLegacy();
-    expect(first.matters).toBe(3);
-    const titles = seed.matters.list().items.map((m) => m.title).sort();
-    expect(titles).toEqual(["Brief", "acme", "owner-prefs"]);
-    const acme = seed.matters.list().items.find((m) => m.title === "acme")!;
-    const detail = seed.matters.require(acme.id);
-    expect(detail.events).toHaveLength(3);
-    expect(detail.events.every((e) => e.sourceKind === "migration" && e.sourceKey.startsWith("fact:"))).toBe(true);
-    expect(detail.summary).toContain("plan: enterprise");
-    expect(detail.summary).toContain("renewal date: 2026-09-01");
-    expect(detail.associations).toMatchObject([{ entityType: "project", entityId: project.id, state: "confirmed", origin: "source_fact" }]);
-    const prefs = seed.matters.list().items.find((m) => m.title === "owner-prefs")!;
-    expect(prefs.summary).toBe("Prefers terse replies");
-    expect(seed.matters.require(prefs.id).events[0]?.body).toBe("# Prefers terse replies\nAnd tabs.");
-    expect(seed.matters.list().items.find((m) => m.title === "Brief")?.associations).toMatchObject([{ entityType: "project", entityId: project.id }]);
-
-    // Guides are untouched and still readable as working-memory blocks.
-    expect(seed.memory.getWorkingBlock({ scope: "global", scopeId: "global", label: "guide:payments" })?.content).toContain("Step 1");
-    expect(seed.memory.getCurrentFacts({ entity: "guide:payments" })).toHaveLength(1);
-
-    // Idempotent; deterministic ids so a second pod migrating the same rows converges.
-    const ops = seed.oplog.count();
-    expect(seed.matters.migrateLegacy().matters).toBe(0);
-    expect(seed.oplog.count()).toBe(ops);
-
-    const peer = new HelmCore();
+describe("embeddings", () => {
+  test("a pluggable embedder sees each Matter once; later searches only embed the query", async () => {
+    let calls = 0;
+    const base = new HashEmbedder(128);
+    const counting: Embedder = { id: "counting-128", dims: 128, embed: (texts) => (calls += texts.length, base.embed(texts)) };
+    const core = new HelmCore({ embedder: counting });
     try {
-      peer.applyRemoteOps(seed.exportOpsSince({}));
-      expect(peer.matters.list().items.map((m) => m.id).sort()).toEqual(seed.matters.list().items.map((m) => m.id).sort());
-      const peerOps = peer.oplog.count();
-      expect(peer.matters.migrateLegacy().matters).toBe(0);
-      expect(peer.oplog.count()).toBe(peerOps);
-      // A live edit beats the seed ops on replication.
-      const edited = peer.matters.update({ id: acme.id, expectedLockVersion: acme.lockVersion, title: "ACME Corp" });
-      seed.applyRemoteOps(peer.exportOpsSince(seed.oplog.getCursor()));
-      expect(seed.matters.getMatter(acme.id)?.title).toBe(edited.title);
+      core.matters.create({ title: "Acme Corp", summary: "Enterprise plan, renews 2027-01-15", evidence: ev("plan") });
+      core.matters.create({ title: "Globex", summary: "Starter plan", evidence: ev("plan") });
+      expect((await core.matters.search({ query: "When does Acme Corp renew?" }))[0]?.title).toBe("Acme Corp");
+      expect(calls).toBe(3);
+      await core.matters.search({ query: "Globex csm" });
+      expect(calls).toBe(4);
     } finally {
-      peer.close();
-      seed.close();
+      core.close();
     }
+  });
+
+  test("hash embedder is deterministic and similarity-preserving", () => {
+    const e = new HashEmbedder();
+    const [a, b, c] = e.embed(["deploy the billing service", "deploying billing services", "favorite pizza toppings"]);
+    expect(cosineSimilarity(a as Float32Array, e.embedOne("deploy the billing service"))).toBeCloseTo(1, 5);
+    expect(cosineSimilarity(a as Float32Array, b as Float32Array)).toBeGreaterThan(cosineSimilarity(a as Float32Array, c as Float32Array));
   });
 });
 

@@ -3,7 +3,7 @@ import { renderToStaticMarkup } from "react-dom/server";
 import type { Matter, Project } from "@helm/protocol";
 import { deriveActivityView } from "../lib/activity-tracker";
 import { applyEvent, useHelmStore, type HelmState } from "../store/useHelmStore";
-import { MemoryView, visibleMatters } from "../views/MemoryView";
+import { CopyProblem, MemoryView, visibleMatters } from "../views/MemoryView";
 import { storeHarness } from "./helpers/store";
 
 const { renderState } = storeHarness();
@@ -52,6 +52,13 @@ describe("MemoryView (Matters)", () => {
     const html = renderToStaticMarkup(<MemoryView />);
     expect(html).toContain("Nothing remembered yet");
     expect(html).toContain("remember this");
+  });
+
+  test("says when older memory could not be copied, and why", () => {
+    const html = renderToStaticMarkup(<CopyProblem issue={{ kind: "memory_copy_failed", target: "Memory", message: "Helm could not copy everything.", cause: "disk full" }} />);
+    expect(html).toContain('role="alert"');
+    expect(html).toContain("Helm could not copy everything.");
+    expect(html).toContain("disk full");
   });
 
   test("memory.matter.updated stream events upsert into the store", () => {

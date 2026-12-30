@@ -1,5 +1,6 @@
 import { afterAll, describe, expect, test } from "bun:test";
 import { DEFAULT_MAIN_AGENT_ID, type AgentRole, type McpServerConfig, type Thread, type ThreadMessage } from "@helm/protocol";
+import { oldBlock, oldFact } from "../../../core/src/__tests__/old-memory";
 import { chatInstructions, isDeepPrompt, routeChat } from "../agents/chat-routing";
 import { appsAndAutomationsPromptSection } from "../agents/automation-tools";
 import { mcpServerInventory } from "../agents/mcp-access";
@@ -16,15 +17,11 @@ const GUIDE_BODY = "Step 7: open the S2B portal and approve the batch. GUIDE_BOD
 const BROWSER_GUIDE_BODY = "# Slack browser login\n\nOpen the Slack web app and sign in with SSO.\n\nBROWSER_GUIDE_BODY_MARKER";
 
 function seedMemory(t: TestDaemon) {
-  const { memory, skills } = t.daemon.core;
-  const write = (label: string, content: string) => {
-    const block = memory.ensureWorkingBlock({ scope: "global", scopeId: "global", label, updatedBy: "owner" });
-    return memory.updateWorkingBlock({ id: block.id, content, expectedVersion: block.version, updatedBy: "owner" });
-  };
-  write("owner-prefs", "Prefers terse replies. PINNED_MARKER");
+  const { core } = t.daemon;
+  const { skills } = core;
   // A legacy guide:* runbook (+ its description fact) migrates into a skill; another is authored directly.
-  write("guide:s2b-vendor-payments", `# Vendor payments\n\n${GUIDE_BODY}`);
-  memory.upsertFact({ entity: "guide:s2b-vendor-payments", predicate: "description", object: "Pay vendors through the S2B portal" });
+  oldBlock(core, "guide:s2b-vendor-payments", `# Vendor payments\n\n${GUIDE_BODY}`);
+  oldFact(core, "guide:s2b-vendor-payments", "description", "Pay vendors through the S2B portal");
   skills.migrateLegacyGuides();
   skills.upsert({ slug: "slack-browser-login", body: BROWSER_GUIDE_BODY });
   skills.upsert({ slug: "old-runbook", body: "# Old\nARCHIVED_SKILL_MARKER", description: "Retired runbook" });
@@ -37,7 +34,7 @@ function seedMemory(t: TestDaemon) {
 }
 
 describe("system prompt progressive disclosure", () => {
-  test("injects recent Matter summaries (not evidence or legacy blocks), indexes skills in one line each, and pre-injects connector status", async () => {
+  test("injects recent Matter summaries (not evidence), indexes skills in one line each, and pre-injects connector status", async () => {
     const t = await startDaemon();
     try {
       const matter = seedMemory(t);
@@ -49,7 +46,6 @@ describe("system prompt progressive disclosure", () => {
       expect(system).toContain(`- [${matter.id}] Owner prefs: Prefers terse replies MATTER_MARKER`);
       expect(system).toContain("Memory is past evidence; live records win.");
       expect(system).not.toContain("EVIDENCE_BODY_MARKER");
-      expect(system).not.toContain("PINNED_MARKER");
       // One agent: Helm, no @slug persona line.
       expect(system).toContain("You are Helm, running on pod");
       expect(system).toContain("## Available skills (on demand)");
@@ -178,7 +174,6 @@ describe("skill_list / skill_read", () => {
       // Not a back door into memory blocks.
       const plain = await call("skill_read", { slug: "owner-prefs" });
       expect(plain.status).toBe("error");
-      expect(JSON.stringify(plain)).not.toContain("PINNED_MARKER");
     } finally {
       await t.stop();
     }

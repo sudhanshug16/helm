@@ -93,7 +93,7 @@ test("preassigned message IDs persist and stream once in both thread stores", ()
       expect(core.getThread(thread.id)?.unreadCount).toBe(1);
       expect(events.filter((event) => event.type === "message.created" && event.message.id === input.id)).toHaveLength(1);
       // Chat messages are not raw episodes; the Memory Writer distills Matters.
-      expect(core.memory.getTimeline({ threadId: thread.id })).toHaveLength(0);
+      expect(core.db.all("SELECT 1 FROM memory_episodes")).toHaveLength(0);
     }
   } finally {
     core.close();
@@ -176,7 +176,7 @@ describe("tasks", () => {
     expect(core.searchTasks("T-1")[0]?.id).toBe(t.id);
     expect(core.listTasks({ query: "checkout" }).items).toHaveLength(0); // archived isn't in the default list
     // Chat messages are not raw episodes; the Memory Writer distills Matters.
-    expect(core.memory.getTimeline({ taskId: t.id })).toHaveLength(0);
+    expect(core.db.all("SELECT 1 FROM memory_episodes")).toHaveLength(0);
     core.close();
   });
 });
@@ -606,7 +606,7 @@ describe("rpc surface", () => {
     const qt = await dispatchRpc(handlers, { id: "6", method: "quietTime.set", params: { config: { enabled: true, startHour: 21, endHour: 7 } } });
     expect(qt.ok).toBe(true);
     expect(core.getQuietTime().startHour).toBe(21);
-    for (const method of ["agents.list", "routing.rules.list", "connectors.list", "mesh.pods.list", "memory.blocks.list", "events.list", "runs.list", "threads.list", "memory.matters.list"]) {
+    for (const method of ["agents.list", "routing.rules.list", "connectors.list", "mesh.pods.list", "memory.matters.list", "events.list", "runs.list", "threads.list", "memory.matters.list"]) {
       const r = await dispatchRpc(handlers, { id: method, method, params: {} });
       expect(r.ok).toBe(true);
     }

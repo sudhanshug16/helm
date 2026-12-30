@@ -1,4 +1,4 @@
-import type { HelmCore } from "@helm/core";
+import { guideSlug, sourceId, type HelmCore } from "@helm/core";
 import {
   DEFAULT_CATCH_ALL_RULE_ID,
   DEFAULT_MAIN_AGENT_ID,
@@ -39,17 +39,21 @@ import type { Logger } from "../util/log";
  * created when missing, never updated.
  */
 
-/** Memory facts created from the template live under this entity, one predicate per template fact id. */
-export const TEMPLATE_FACT_ENTITY = "workspace";
-const templateFactPredicate = (id: string) => `template.${id}`;
-/** Recorded on MCP servers (and as the author of memory blocks) created from the template. */
+/** Source of the evidence a template fact or note became. */
+const templateSource = (kind: "fact" | "block", id: string) => `hub-template:${kind}:${id}`;
+/** An older Helm stored template facts under this entity, one predicate per fact. */
+const OLD_TEMPLATE_ENTITY = "workspace";
+const OLD_TEMPLATE_PREFIX = "template.";
+/** Recorded with the applied ids for each skill made of a template's `guide:<slug>` note, so the next template has it again. */
+const APPLIED_SKILL = "skill:";
+/** Recorded on MCP servers and memories created from the template. */
 export const TEMPLATE_AUTHOR = "hub-template";
 
 const MAX_DICTIONARY = 200;
 const MAX_SNIPPETS = 100;
 
 export interface HubTemplateDeps {
-  core: Pick<HelmCore, "settings" | "roles" | "memory" | "clock" | "listRoutingRules" | "upsertRoutingRule" | "getDefaultRoleId">;
+  core: Pick<HelmCore, "settings" | "roles" | "matters" | "skills" | "oldMemory" | "clock" | "listRoutingRules" | "upsertRoutingRule" | "getDefaultRoleId">;
   webApps: { listApps(): WebApp[]; upsertApp(input: WebAppUpsertInput): unknown };
   mcp: { get(id: string): McpServerConfig | undefined; register(input: unknown): McpServerConfig };
   /** OAuth sign-in state per MCP server, for servers the template marks `oauth`. */
@@ -381,28 +385,45 @@ export async function applyHubMasterTemplate(
     if (ok) counts.addedMcpServers++;
   }
 
-  /* memory */
+  /* memory: each fact and note is one Matter, and a note `guide:<name>` is a skill. Ids come from the template, so two pods of one person get the same. */
   for (const fact of template.memory.facts) {
     const key = `fact:${fact.id}`;
-    const predicate = templateFactPredicate(fact.id);
-    if (applied.has(key) || core.memory.getCurrentFacts({ entity: TEMPLATE_FACT_ENTITY, predicate }).length) {
+    const source = templateSource("fact", fact.id);
+    if (applied.has(key) || core.matters.hasSource(source) || core.oldMemory.hasFact(OLD_TEMPLATE_ENTITY, `${OLD_TEMPLATE_PREFIX}${fact.id}`)) {
       skip(key);
       continue;
     }
-    if (attempt(key, `memory fact ${fact.id}`, () => {
+    if (attempt(key, `shared fact ${fact.id}`, () => {
       if (dryRun) return;
-      core.memory.upsertFact({ entity: TEMPLATE_FACT_ENTITY, predicate, object: fact.content, factType: "rule" });
+      core.matters.create({
+        id: sourceId("matter", source), title: "Team knowledge", summary: fact.content,
+        evidence: { sourceKind: "migration", sourceKey: source, body: fact.content, metadata: { by: TEMPLATE_AUTHOR, tags: fact.tags ?? [] } },
+      }, { seed: true });
     })) counts.addedMemoryItems++;
   }
   for (const block of template.memory.workingBlocks) {
     const key = `block:${block.id}`;
-    if (applied.has(key) || core.memory.getWorkingBlock({ scope: "global", scopeId: "global", label: block.title })) {
+    const source = templateSource("block", block.id);
+    const slug = block.content.trim() ? guideSlug(block.title) : undefined;
+    const isSkill = !!slug && core.skills.covers(slug, "body", block.content);
+    if (applied.has(key) || isSkill || core.matters.hasSource(source) || core.oldMemory.hasGlobalBlock(block.title)) {
+      if (isSkill) applied.add(`${APPLIED_SKILL}${slug}`);
       skip(key);
       continue;
     }
-    if (attempt(key, `memory block ${block.title}`, () => {
+    if (attempt(key, `note ${block.title}`, () => {
       if (dryRun) return;
-      core.memory.createWorkingBlock({ label: block.title, content: block.content, updatedBy: TEMPLATE_AUTHOR });
+      // A skill of that name with another text stays as it is, and the note becomes a Matter.
+      if (slug && !core.skills.getBySlug(slug)) {
+        core.skills.createFromGuide({ slug, body: block.content });
+        applied.add(`${APPLIED_SKILL}${slug}`);
+        return;
+      }
+      const body = block.content.trim() || block.title;
+      core.matters.create({
+        id: sourceId("matter", source), title: block.title, summary: body,
+        evidence: { sourceKind: "migration", sourceKey: source, body, metadata: { by: TEMPLATE_AUTHOR, title: block.title } },
+      }, { seed: true });
     })) counts.addedMemoryItems++;
   }
 
@@ -524,7 +545,7 @@ export async function applyHubMasterTemplate(
 
 /** What `exportHubMasterTemplate` reads (nothing is written). */
 export interface HubTemplateExportDeps {
-  core: Pick<HelmCore, "memory" | "listRoutingRules">;
+  core: Pick<HelmCore, "settings" | "matters" | "skills" | "oldMemory" | "listRoutingRules">;
   webApps: { listApps(): WebApp[] };
   mcp: { list(): McpServerConfig[] };
   dictation: { getConfig(): DictationConfig };
@@ -533,8 +554,6 @@ export interface HubTemplateExportDeps {
 
 const EXPORT_SECTIONS = ["webApps", "routingRules", "mcpServers", "memory", "dictation", "proxyLlm", "proxyDictation", "onboardingSteps"] as const;
 const MAX_EXPORT_FACTS = 200;
-/** Fact types that describe how the team works (not the owner's personal graph). */
-const EXPORT_FACT_TYPES = new Set(["rule", "source_of_record"]);
 
 /** Header names whose values are credentials. */
 const SENSITIVE_HEADER = /^(authorization|proxy-authorization|cookie|x-api-key|api-key|apikey|x-auth-token|x-access-token|private-token)$|(token|secret|password|passwd|api[-_]?key|auth)/i;
@@ -759,26 +778,43 @@ export function exportHubMasterTemplate(deps: HubTemplateExportDeps, opts: HubTe
     input.mcpServers = mcpServers;
   }
 
-  /* memory: global team rules + non-empty global working blocks */
+  /* memory: what came from a template, and the Global rules and notes an older Helm stored, unless archived since. Always the text
+     that was stored: titles, summaries and evidence of a Matter can hold what the Memory Writer took from private chats. */
   if (include.memory) {
+    const { matters, skills, oldMemory } = deps.core;
+    const old = oldMemory.teamKnowledge();
     const factIds = new Set<string>();
-    const facts = deps.core.memory.getCurrentFacts({})
-      .filter((f) => !f.scopeRoleId && !f.scopeProjectId && EXPORT_FACT_TYPES.has(f.factType) && f.object.trim())
-      .slice(0, MAX_EXPORT_FACTS)
-      .map((f) => {
-        const fromTemplate = f.entity === TEMPLATE_FACT_ENTITY && f.predicate.startsWith("template.");
-        const content = fromTemplate ? f.object.trim() : `${f.entity} ${f.predicate.replace(/[_.]+/g, " ")} ${f.object}`.trim();
-        return {
-          id: uniqueId(fromTemplate ? f.predicate.slice("template.".length) : slugify(`${f.entity}-${f.predicate}`, "fact", 100), factIds),
-          content: truncate(content, 4000),
-          ...(fromTemplate || f.entity === TEMPLATE_FACT_ENTITY ? {} : { tags: [truncate(f.entity, 60)] }),
-        };
-      });
+    const facts: { id: string; content: string; tags?: string[] }[] = [];
+    const addFact = (id: string, content: string, tags?: string[]) =>
+      facts.push({ id: uniqueId(id, factIds), content: truncate(content, 4000), ...(tags ? { tags } : {}) });
+    for (const f of old.facts) {
+      if (f.entity === OLD_TEMPLATE_ENTITY && f.predicate.startsWith(OLD_TEMPLATE_PREFIX)) addFact(f.predicate.slice(OLD_TEMPLATE_PREFIX.length), f.object.trim());
+      else addFact(
+        slugify(`${f.entity}-${f.predicate}`, "fact", 100),
+        `${f.entity} ${f.predicate.replace(/[_.]+/g, " ")} ${f.object}`.trim(),
+        f.entity === OLD_TEMPLATE_ENTITY ? undefined : [truncate(f.entity, 60)],
+      );
+    }
+    for (const e of matters.fromSource(templateSource("fact", ""))) addFact(e.key, e.body);
+
     const blockIds = new Set<string>();
-    const workingBlocks = deps.core.memory.listWorkingBlocks({ scope: "global" }).blocks
-      .filter((b) => b.content.trim())
-      .map((b) => ({ id: uniqueId(slugify(b.label, "block", 100), blockIds), title: truncate(b.label, 120), content: b.content.slice(0, 20_000) }));
-    input.memory = { facts, workingBlocks };
+    const workingBlocks: { id: string; title: string; content: string }[] = [];
+    const addNote = (id: string, title: string, content: string) =>
+      workingBlocks.push({ id: uniqueId(id, blockIds), title: truncate(title, 120), content: content.slice(0, 20_000) });
+    const guides = new Set<string>();
+    /** Only people edit skills, so a guide goes in as its skill is now. */
+    const addSkill = (slug: string, title: string) => {
+      const skill = guides.has(slug) ? undefined : skills.getBySlug(slug);
+      guides.add(slug);
+      if (skill && !skill.archivedAt) addNote(slugify(title, "block", 100), title, skill.body);
+    };
+    for (const b of old.blocks) {
+      if (b.skill) addSkill(b.skill, b.label);
+      else addNote(slugify(b.label, "block", 100), b.label, b.content);
+    }
+    for (const e of matters.fromSource(templateSource("block", ""))) addNote(e.key, e.title, e.body);
+    for (const id of readAppliedState(deps.core)?.appliedIds ?? []) if (id.startsWith(APPLIED_SKILL)) addSkill(id.slice(APPLIED_SKILL.length), `guide:${id.slice(APPLIED_SKILL.length)}`);
+    input.memory = { facts: facts.slice(0, MAX_EXPORT_FACTS), workingBlocks };
   }
 
   /* dictation + Hub proxy flags */

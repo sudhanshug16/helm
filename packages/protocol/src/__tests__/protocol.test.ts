@@ -11,12 +11,10 @@ import {
   globMatch,
   HelmServerFrame,
   HelmStreamEvent,
-  isFactCurrent,
   isIdOf,
   isPRReadyToShip,
   isQuietTime,
   matchRoutingRule,
-  MemoryFact,
   ModelConfig,
   newId,
   parseRpcParams,
@@ -165,27 +163,6 @@ describe("policy", () => {
     expect(isQuietTime(ny, new Date("2026-12-07T12:00:00Z"))).toBe(true); // 07:00 in NY
     expect(isQuietTime({ ...cfg, enabled: false }, new Date("2026-12-07T23:30:00Z"))).toBe(false);
     expect(QuietTimeConfig.safeParse({ enabled: true, startHour: 5, endHour: 5 }).success).toBe(false);
-  });
-});
-
-describe("memory", () => {
-  const fact = MemoryFact.parse({
-    id: newId("memory"),
-    entity: "billing",
-    predicate: "source_of_record",
-    object: "the finance spreadsheet",
-    factType: "source_of_record",
-    confidence: 0.9,
-    validFrom: "2026-01-01T00:00:00.000Z",
-    ingestedAt: NOW,
-  });
-
-  test("bi-temporal currency", () => {
-    expect(isFactCurrent(fact, new Date(NOW))).toBe(true);
-    expect(isFactCurrent(fact, new Date("2025-06-01T00:00:00Z"))).toBe(false);
-    expect(isFactCurrent({ ...fact, supersededBy: newId("memory") }, new Date(NOW))).toBe(false);
-    expect(isFactCurrent({ ...fact, validUntil: "2026-06-01T00:00:00.000Z" }, new Date(NOW))).toBe(false);
-    expect(MemoryFact.safeParse({ ...fact, validUntil: "2025-01-01T00:00:00.000Z" }).success).toBe(false);
   });
 });
 

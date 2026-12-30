@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { oldEpisode } from "../../../core/src/__tests__/old-memory";
 import { HelmStreamEvent, type PeerSyncProgress } from "@helm/protocol";
 import type { SyncTuning } from "../mesh/sync-manager";
 import { SIGNATURE_HEADER, signBody, verifyBody } from "../mesh/sync-manager";
@@ -28,7 +29,7 @@ async function pod(name: string, sync: Partial<SyncTuning> = {}, fetchImpl?: Fet
 
 /** Small notes, notes that fill a page after a few, and one far above the page size. */
 function seed(d: TestDaemon, label: string) {
-  for (let i = 0; i < 120; i++) d.daemon.core.memory.recordEpisode({ content: `${label} ${i} ${"y".repeat(i === 60 ? PAGE_BYTES * 5 : i % 4 ? 30 : 9_000)}`, kind: "note" });
+  for (let i = 0; i < 120; i++) oldEpisode(d.daemon.core, `${label} ${i} ${"y".repeat(i === 60 ? PAGE_BYTES * 5 : i % 4 ? 30 : 9_000)}`);
 }
 
 /** Every op by origin pod, whatever order it arrived in. */
@@ -230,7 +231,7 @@ describe("timeouts on a slow link", () => {
     const holds = (d: TestDaemon) => d.daemon.core.countOpsSince(b.daemon.core.getSyncCursor()) === 0;
     const first = b.daemon.mesh.tick();
     await until(async () => holds(fast), 10_000);
-    fast.daemon.core.memory.recordEpisode({ content: "written later", kind: "note" });
+    oldEpisode(fast.daemon.core, "written later");
     await until(async () => {
       await b.daemon.mesh.tick();
       return holds(fast);

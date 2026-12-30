@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { HelmCore } from "../core";
+import { oldEpisode } from "./old-memory";
 import type { SyncCursor } from "../oplog/sync";
 
 const CAP = 20_000;
@@ -18,7 +19,7 @@ function newCore(path = ":memory:") {
   open.push(core);
   return core;
 }
-const note = (core: HelmCore, content: string) => core.memory.recordEpisode({ content, kind: "note" });
+const note = (core: HelmCore, content: string) => oldEpisode(core, content);
 
 /** One pod holding interleaved ops of three pods: mostly small, some near the cap, some far above it. */
 function mixedLog() {

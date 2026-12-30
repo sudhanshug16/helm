@@ -104,7 +104,6 @@ function mockPod({ token, seedDefaults = false }: { token?: string; seedDefaults
     "runs.list": () => page([]),
     "mesh.pods.list": () => ({ pods: [] }),
     "quietTime.get": () => ({ config: QuietTimeConfig.parse({}) }),
-    "memory.blocks.list": () => ({ blocks: [] }),
     "routing.rules.list": () => ({ rules: [] }),
     "connectors.list": () => ({ connectors: [] }),
     "memory.matters.list": () => page([]),

@@ -1030,7 +1030,7 @@ export class AgentRuntime {
       history,
       system: prompt.stable,
       volatile: prompt.volatile,
-      memoryRev: core.memory.memoryRev,
+      memoryRev: core.memoryRev,
       requester: requesterOf(history),
     });
     const now = core.runs.get(run.id);
@@ -1077,7 +1077,7 @@ export class AgentRuntime {
    * chat rules, project, runtime rules) only changes with the role / thread and is part of harness
    * session keys. `volatile` (recent Matter summaries, owner habits, guides, context, MCP / automation inventory,
    * integrations) follows memory and pod state: direct API runs send `stable + volatile` every turn; harness
-   * sessions get it on their first turn and again when `MemoryEngine.memoryRev` moved (habit edits bump it too).
+   * sessions get it on their first turn and again when `HelmCore.memoryRev` moved (habit edits bump it too).
    */
   systemPrompt(role: AgentRole, thread: Thread): SystemPrompt {
     const { core } = this.deps;
@@ -1143,8 +1143,8 @@ export class AgentRuntime {
       }
       parts.push(projLines.join("\n"));
     }
-    // Unified memory: only one-line summaries of the most recent Matters (never evidence text or
-    // legacy non-guide working-memory blocks); `memory_search` fetches details on demand.
+    // Unified memory: only one-line summaries of the most recent Matters (never evidence
+    // text); `memory_search` fetches details on demand.
     if (!browserWorker) {
       const recentMatters = projectMatterIds.size
         ? core.matters.recent(RECENT_MATTERS_IN_CONTEXT).filter((m) => !projectMatterIds.has(m.id))

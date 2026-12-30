@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { isCanonicalProjectThread, newId, projectThreadId, type HelmStreamEvent, type ProjectId } from "@helm/protocol";
 import { HelmCore } from "../core";
+import { oldBlock, oldEpisode, oldFact } from "./old-memory";
 import { createRpcHandlers, dispatchRpc } from "../rpc";
 import { LATEST_SCHEMA_VERSION, MIGRATIONS } from "../db/schema";
 import { commitApproval, replicatedSnapshot, syncPair } from "./helpers";
@@ -82,9 +83,9 @@ describe("migration v1 → latest", () => {
     const v1 = new HelmCore({ path });
     const task = v1.createTask({ title: "Imported checkout bug", description: "legacy row", domain: "ops" });
     v1.postTaskMessage(task.id, { authorType: "owner", authorId: "owner", authorName: "Owner", content: "checkout flakes on staging" });
-    v1.memory.recordEpisode({ content: "checkout flakes on staging", taskId: task.id });
-    v1.memory.upsertFact({ entity: "acme", predicate: "plan", object: "enterprise" });
-    v1.memory.ensureWorkingBlock({ scope: "global", scopeId: "global", label: "Conventions", content: "Small PRs" });
+    oldEpisode(v1, "checkout flakes on staging", { task_id: task.id });
+    oldFact(v1, "acme", "plan", "enterprise");
+    oldBlock(v1, "Conventions", "Small PRs");
     commitApproval(v1, { roleId: newId("agent"), summary: "Merge", taskId: task.id });
     const podId = v1.podId;
     const opsBefore = v1.oplog.count();
@@ -108,21 +109,16 @@ describe("migration v1 → latest", () => {
     expect(migrated.listTaskMessages(task.id)[0]?.podId).toBe(podId);
     expect(kept.origin).toBeUndefined();
     expect(migrated.db.all("SELECT summary, project_id FROM decisions")).toEqual([{ summary: "Merge", project_id: null }]);
-    expect(migrated.memory.getCurrentFacts()[0]).toMatchObject({ entity: "acme", object: "enterprise" });
-    expect(migrated.memory.getCurrentFacts()[0]?.scopeProjectId).toBeUndefined();
-    expect(migrated.memory.listWorkingBlocks().blocks.map((b) => b.label)).toEqual(["Conventions"]);
+    expect(migrated.db.all("SELECT entity, object, scope_project_id FROM memory_facts")).toEqual([{ entity: "acme", object: "enterprise", scope_project_id: null }]);
+    expect(migrated.db.all("SELECT label, content FROM working_memory_blocks")).toEqual([{ label: "Conventions", content: "Small PRs" }]);
+    expect(migrated.db.all("SELECT content, task_id, project_id FROM memory_episodes")).toEqual([{ content: "checkout flakes on staging", task_id: task.id, project_id: null }]);
 
-    // FTS triggers and views still work on old and new rows.
-    const old = await migrated.memory.searchEpisodes("checkout");
-    expect(old.map((h) => h.episode.content)).toContain("checkout flakes on staging");
+    // Views work on old and new rows.
     const p = migrated.createProject({ name: "Core" });
     migrated.updateTask(task.id, { projectId: p.id });
-    migrated.memory.recordEpisode({ content: "checkout fixed in core", taskId: task.id });
-    const scoped = await migrated.memory.searchEpisodes("checkout", { projectId: p.id, includeGlobal: false });
-    expect(scoped.map((h) => h.episode.content)).toEqual(["checkout fixed in core"]);
-    const rows = migrated.memory.queryReadOnlySql("SELECT key, project_id FROM v_tasks").rows;
+    const rows = migrated.db.all("SELECT key, project_id FROM v_tasks");
     expect(rows).toEqual([{ key: kept.key, project_id: p.id }]);
-    expect(migrated.memory.queryReadOnlySql("SELECT name FROM v_projects").rows).toEqual([{ name: "Core" }]);
+    expect(migrated.db.all("SELECT name FROM v_projects")).toEqual([{ name: "Core" }]);
 
     // Re-opening is idempotent.
     migrated.close();
@@ -208,88 +204,6 @@ describe("project-scoped work", () => {
 
 });
 
-describe("project-scoped memory", () => {
-  function seeded() {
-    const c = core();
-    const a = c.createProject({ name: "Alpha" });
-    const b = c.createProject({ name: "Beta" });
-    c.memory.upsertFact({ entity: "deploy policy", predicate: "rule", object: "deploy on tuesdays globally" });
-    c.memory.upsertFact({ entity: "deploy policy", predicate: "rule", object: "alpha deploys continuously", scopeProjectId: a.id });
-    c.memory.upsertFact({ entity: "deploy policy", predicate: "rule", object: "beta deploys monthly", scopeProjectId: b.id });
-    return { c, a, b };
-  }
-  const objects = (hits: { fact: { object: string } }[]) => hits.map((h) => h.fact.object).sort();
-
-  test("facts are Global by default and project facts never supersede Global ones", () => {
-    const { c, a } = seeded();
-    const current = c.memory.getCurrentFacts({ entity: "deploy policy" });
-    expect(current).toHaveLength(3);
-    expect(current.filter((f) => !f.scopeProjectId)).toHaveLength(1);
-    // Superseding within a project stays within that project.
-    const r = c.memory.upsertFact({ entity: "deploy policy", predicate: "rule", object: "alpha deploys hourly", scopeProjectId: a.id });
-    expect(r.superseded?.object).toBe("alpha deploys continuously");
-    expect(objects(c.memory.getCurrentFacts({ entity: "deploy policy" }).map((fact) => ({ fact })))).toEqual([
-      "alpha deploys hourly", "beta deploys monthly", "deploy on tuesdays globally",
-    ]);
-  });
-
-  test("search: project + Global by default, project-only, and cross-project for tools", async () => {
-    const { c, a } = seeded();
-    const q = "deploy policy";
-    expect(objects((await c.memory.searchMemory({ query: q, projectId: a.id })).hits)).toEqual([
-      "alpha deploys continuously", "deploy on tuesdays globally",
-    ]);
-    expect(objects((await c.memory.searchMemory({ query: q, projectId: a.id, includeGlobal: false })).hits)).toEqual(["alpha deploys continuously"]);
-    const everything = ["alpha deploys continuously", "beta deploys monthly", "deploy on tuesdays globally"];
-    expect(objects((await c.memory.searchMemory({ query: q })).hits)).toEqual(everything);
-    expect(objects((await c.memory.searchMemory({ query: q, projectId: a.id, includeAllProjects: true })).hits)).toEqual(everything);
-
-    // Same contract over RPC (defaults applied by the protocol schema).
-    const handlers = createRpcHandlers(c);
-    const res = await dispatchRpc(handlers, { id: "s", method: "memory.search", params: { query: q, projectId: a.id } });
-    expect(objects((res as { result: { hits: { fact: { object: string } }[] } }).result.hits)).toEqual([
-      "alpha deploys continuously", "deploy on tuesdays globally",
-    ]);
-  });
-
-  test("episodes inherit the task's project", async () => {
-    const { c, a } = seeded();
-    const task = c.createTask({ title: "Alpha launch", projectId: a.id });
-    c.memory.recordEpisode({ content: "launch checklist ready", taskId: task.id });
-    c.memory.recordEpisode({ content: "launch retro for everyone" });
-    const [episode] = c.memory.getTimeline({ taskId: task.id });
-    expect(episode?.projectId).toBe(a.id);
-    const scoped = await c.memory.searchEpisodes("launch", { projectId: a.id, includeGlobal: false });
-    expect(scoped.map((h) => h.episode.content)).toEqual(["launch checklist ready"]);
-    const withGlobal = await c.memory.searchEpisodes("launch", { projectId: a.id });
-    expect(withGlobal.map((h) => h.episode.content).sort()).toEqual(["launch checklist ready", "launch retro for everyone"]);
-  });
-
-  test("working blocks: create Global or project blocks, scoped listing, context pinning", () => {
-    const { c, a, b } = seeded();
-    const global = c.memory.createWorkingBlock({ label: "Conventions", content: "Small PRs" });
-    const alpha = c.memory.createWorkingBlock({ label: "Brief", content: "Alpha brief", projectId: a.id });
-    c.memory.createWorkingBlock({ label: "Brief", content: "Beta brief", projectId: b.id });
-    c.memory.ensureWorkingBlock({ scope: "role", scopeId: "agt_x", label: "Persona" });
-    expect(global.block.scope).toBe("global");
-    expect(alpha.block).toMatchObject({ scope: "project", scopeId: a.id, label: "Brief" });
-    expect(c.memory.createWorkingBlock({ label: "Brief", projectId: a.id })).toMatchObject({ created: false, block: { id: alpha.block.id } });
-    expect(() => c.memory.createWorkingBlock({ label: "X", projectId: newId("project") })).toThrow(/project not found/);
-
-    const labels = (blocks: { label: string; content: string; scope: string }[]) => blocks.map((x) => `${x.scope}:${x.label}:${x.content}`).sort();
-    expect(c.memory.listWorkingBlocks().blocks).toHaveLength(4);
-    expect(labels(c.memory.listWorkingBlocks({ projectId: a.id }).blocks)).toEqual([
-      "global:Conventions:Small PRs", "project:Brief:Alpha brief", "role:Persona:",
-    ]);
-    expect(labels(c.memory.listWorkingBlocks({ projectId: a.id, includeGlobal: false }).blocks)).toEqual(["project:Brief:Alpha brief"]);
-    expect(c.memory.listWorkingBlocks({ projectId: a.id, includeAllProjects: true }).blocks).toHaveLength(4);
-
-    const task = c.createTask({ title: "Alpha work", projectId: a.id });
-    expect(labels(c.memory.getContextBlocks({ taskId: task.id }))).toEqual(["global:Conventions:Small PRs", "project:Brief:Alpha brief"]);
-    expect(labels(c.memory.getContextBlocks({}))).toEqual(["global:Conventions:Small PRs"]);
-  });
-});
-
 describe("replication", () => {
   test("projects and project assignments converge across two pods", () => {
     const a = core();
@@ -299,14 +213,12 @@ describe("replication", () => {
 
     const p = a.createProject({ name: "Core", color: "#7c8cff" });
     const task = a.createTask({ title: "Replicated task", projectId: p.id });
-    a.memory.upsertFact({ entity: "core", predicate: "owner", object: "sam", scopeProjectId: p.id });
-    a.memory.createWorkingBlock({ label: "Brief", content: "Core brief", projectId: p.id });
+    a.matters.create({ title: "Core owner", summary: "Sam", evidence: { sourceKind: "user_ui", body: "Sam owns it" }, associations: [{ entityType: "project", entityId: p.id }] });
     syncPair(a, b);
 
     expect(b.listProjects()).toEqual(a.listProjects());
     expect(b.getTask(task.id).task.projectId).toBe(p.id);
-    expect(b.memory.getCurrentFacts({ projectId: p.id, includeGlobal: false })[0]?.object).toBe("sam");
-    expect(b.memory.listWorkingBlocks({ projectId: p.id, includeGlobal: false }).blocks[0]?.content).toBe("Core brief");
+    expect(b.matters.list({ entityType: "project", entityId: p.id }).items.map((m) => m.summary)).toEqual(["Sam"]);
     expect(seenOnB.filter((e) => e.type.startsWith("project.")).map((e) => e.type)).toEqual(["project.created"]);
 
     // Edits on B flow back; concurrent field edits resolve by HLC (last writer wins).
@@ -378,15 +290,15 @@ describe("project context chats, matters associations & task label/PR search", (
     expect(hits.find((h) => h.threadId === thread.id)?.projectId).toBe(project.id);
 
     // updateProject bumps memoryRev on name/description changes and retitles canonical project thread.
-    const revBefore = c.memory.memoryRev;
+    const revBefore = c.memoryRev;
     c.updateProject({ id: project.id, color: "#4cb782" });
-    expect(c.memory.memoryRev).toBe(revBefore);
+    expect(c.memoryRev).toBe(revBefore);
     c.updateProject({ id: project.id, description: "Updated scope" });
-    expect(c.memory.memoryRev).toBeGreaterThan(revBefore);
-    const revAfterDesc = c.memory.memoryRev;
+    expect(c.memoryRev).toBeGreaterThan(revBefore);
+    const revAfterDesc = c.memoryRev;
     events.length = 0;
     c.updateProject({ id: project.id, name: "Core Platform" });
-    expect(c.memory.memoryRev).toBeGreaterThan(revAfterDesc);
+    expect(c.memoryRev).toBeGreaterThan(revAfterDesc);
     expect(c.getThread(thread.id)?.title).toBe("Core Platform");
     expect(events.some((e) => e.type === "thread.updated" && e.thread.id === thread.id && e.thread.title === "Core Platform")).toBe(true);
   });
@@ -407,10 +319,10 @@ describe("project context chats, matters associations & task label/PR search", (
     expect(a.listThreadMessages(ta.id).items.map((m) => m.content).sort()).toEqual(["from A", "from B"]);
     expect(b.listThreadMessages(tb.id).items.map((m) => m.content).sort()).toEqual(["from A", "from B"]);
 
-    const revBefore = b.memory.memoryRev;
+    const revBefore = b.memoryRev;
     a.updateProject({ id: p.id, description: "v2" });
     syncPair(a, b);
-    expect(b.memory.memoryRev).toBeGreaterThan(revBefore);
+    expect(b.memoryRev).toBeGreaterThan(revBefore);
     expect(replicatedSnapshot(a)).toEqual(replicatedSnapshot(b));
   });
 

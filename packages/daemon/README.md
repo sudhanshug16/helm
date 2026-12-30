@@ -68,6 +68,8 @@ How an ACP run works (`src/acp`):
 | `HELM_WEB_DIR` | no pages. The Helm app sets it to the folder with Helm's built interface, which helmd serves at `/app/`. |
 | `HELM_MODEL_PRICING` | JSON overrides for the USD/MTok table |
 
+What Helm remembered before Matters (facts, memory blocks, episodes) stays in `helm.db`, but nothing shows it any more. At each start, and after a sync from an older Helm, `helmd` copies facts and blocks it does not have yet into Matters and episodes into `<data>/old-memory-episodes.md` (mode 0600). Of the blocks named `guide:<name>`, the best one for each name is a skill. Each fact, and each text of a block, becomes one Matter of its own, written once: what you edit or archive there stays so, and several facts about one thing are several small Matters. A fact that ends later, on another computer, stays as it was copied. A computer that still runs an older Helm, or whose Matters from then were not synced yet, can have a Matter of the same fact, which then shows twice. When a sync stops in the middle of one copied Matter, that Matter has only its title and first line until the rest arrives; the whole text stays in the old rows. A copy that fails shows on the Memory page and in `system.diagnostics`.
+
 ACP roles need no model credentials. For direct API roles, model credentials are never stored in the replicated data. Each role's `modelConfig.apiKeyEnvOrRef` points at `env:VAR` or at `secret:name`. Named secrets live in `<data>/secrets.json` (mode 0600) and are set through the `secrets.set` RPC.
 
 ## Endpoints
@@ -101,7 +103,7 @@ Daemon RPC methods:
 ## Architecture
 
 - **Event bus** (`src/events`). Every connector normalizes its input into `core.ingestEvent`, which dedupes events and routes them with deterministic rules. No model call happens unless a rule asks for one: `wake_role` starts a run, `create_task` files a task, and anything else stays in the inbox. The Cron connector fires only on the mesh anchor, with one lease per tick.
-- **Agent runtime** (`src/agents`). Each run loads the role's instructions, its working memory (global, role and task blocks), and the thread history. Agents use the same tool surface that `/mcp` exposes. Tool calls run without asking for approval: the agent checks in with the owner in chat when its instructions or the owner's habits call for it. Token use and cost are recorded on every turn. Side chats of ephemeral agents archive themselves and post their result to the task. Agent-to-agent chains stop after 6 hops; a T3 Code result, a schedule or another event starts the count again.
+- **Agent runtime** (`src/agents`). Each run loads the role's instructions, the summaries of recent memories (Matters), and the thread history. Agents use the same tool surface that `/mcp` exposes. Tool calls run without asking for approval: the agent checks in with the owner in chat when its instructions or the owner's habits call for it. Token use and cost are recorded on every turn. Side chats of ephemeral agents archive themselves and post their result to the task. Agent-to-agent chains stop after 6 hops; a T3 Code result, a schedule or another event starts the count again.
 - **LLM router** (`src/llm`) uses native `fetch` and streaming for every provider:
   - Anthropic Messages: adaptive thinking, `output_config.effort`, prompt caching on the system prompt and tools, eager tool-input streaming, thinking-block replay, and `fallbacks: "default"` on the first-party API for models that support it
   - OpenAI Responses: reasoning effort and encrypted reasoning replay
