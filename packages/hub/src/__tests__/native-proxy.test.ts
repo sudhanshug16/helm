@@ -51,8 +51,8 @@ describe("native CLIProxyAPI: provider CRUD, discovery, and OAuth flows", () => 
       "codex_rt_1",
       "agy_at_1",
       "agy_rt_1",
-      "imported_at_secret",
-      "imported_rt_secret",
+      "second_at_secret",
+      "second_rt_secret",
     ];
     let onboardPolls = 0;
 
@@ -361,19 +361,15 @@ describe("native CLIProxyAPI: provider CRUD, discovery, and OAuth flows", () => 
     });
     expect(agyAcct.quota?.windows[0]).toMatchObject({ name: "gemini-2.5-pro", remainingPercent: 75, usedPercent: 25 });
 
-    // 6. Account import, patch, and delete.
-    const imported = await call(hub, "POST", "/api/admin/providers/claude-team/accounts/import", {
-      key: hub.adminKey,
-      body: {
-        label: "Imported Seat",
-        email: "imported@example.com",
-        accessToken: "imported_at_secret",
-        refreshToken: "imported_rt_secret",
-      },
-    });
-    expect(imported.status).toBe(201);
-    const impId = imported.json.account.id as string;
-    const patchedAcc = await call(hub, "PATCH", `/api/admin/providers/claude-team/accounts/${impId}`, {
+    // 6. Account patch and delete.
+    const seatId = hub.store.createProviderAccount({
+      providerId: hub.store.getProviderBySlug("claude-team")!.id,
+      label: "Second Seat",
+      email: "second@example.com",
+      accessToken: "second_at_secret",
+      refreshToken: "second_rt_secret",
+    }).id;
+    const patchedAcc = await call(hub, "PATCH", `/api/admin/providers/claude-team/accounts/${seatId}`, {
       key: hub.adminKey,
       body: { label: "Renamed Seat", disabled: true },
     });
@@ -401,7 +397,7 @@ describe("native CLIProxyAPI: provider CRUD, discovery, and OAuth flows", () => 
       cDone: cDone.json,
       xDone: xDone.json,
       aDone: aDone.json,
-      imported: imported.json,
+      patchedAcc: patchedAcc.json,
       allAdminProviders: allAdminProviders.json,
       allStats: allStats.json,
       singleRefresh: singleRefresh.json,
@@ -411,7 +407,7 @@ describe("native CLIProxyAPI: provider CRUD, discovery, and OAuth flows", () => 
       expect(combined).not.toContain(secret);
     }
 
-    expect((await call(hub, "DELETE", `/api/admin/providers/claude-team/accounts/${impId}`, { key: hub.adminKey })).status).toBe(200);
+    expect((await call(hub, "DELETE", `/api/admin/providers/claude-team/accounts/${seatId}`, { key: hub.adminKey })).status).toBe(200);
     expect((await call(hub, "DELETE", "/api/admin/providers/or-compat", { key: hub.adminKey })).status).toBe(200);
     expect(hub.store.getProviderBySlug("or-compat")).toBeNull();
   });
@@ -927,7 +923,7 @@ describe("rolling 5h & weekly USD budget enforcement across /p/:slug/* and /prox
     expect(blockedWeekly.headers.get("x-helm-ratelimit-window")).toBe("7d");
     expect(blockedWeekly.json.error.window).toBe("7d");
 
-    // 5. `/api/me` and `/api/me/limits` expose live budget status cleanly.
+    // 5. `/api/me` exposes live budget status cleanly.
     const me = await call(hub, "GET", "/api/me", { key: user.key });
     expect(me.status).toBe(200);
     HubIdentitySchema.parse(me.json);
@@ -936,9 +932,7 @@ describe("rolling 5h & weekly USD budget enforcement across /p/:slug/* and /prox
       limitUsd: 0.05,
       remainingUsd: 0,
     });
-    const limitsRes = await call(hub, "GET", "/api/me/limits", { key: user.key });
-    expect(limitsRes.status).toBe(200);
-    expect(limitsRes.json.limits.window5h.limitUsd).toBe(5.0);
+    expect(me.json.limits.window5h.limitUsd).toBe(5.0);
 
     // 6. `/api/admin/usage/overview` returns all users (including 0-usage user) and live budgets!
     const overview = await call(hub, "GET", "/api/admin/usage/overview?days=30", { key: hub.adminKey });

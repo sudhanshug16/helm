@@ -2268,12 +2268,6 @@ export class HubStore {
     ).map(toProviderAccount);
   }
 
-  listAllProviderAccounts(): HubProviderAccount[] {
-    return (this.raw.query("SELECT * FROM hub_provider_accounts ORDER BY provider_id ASC, created_at ASC, id ASC").all() as ProviderAccountRow[]).map(
-      toProviderAccount,
-    );
-  }
-
   /** Enabled, non-cooled-down accounts for a provider ordered least-recently-used first. */
   selectAvailableProviderAccounts(providerId: string, now: Date = new Date()): HubProviderAccount[] {
     const nowMs = now.getTime();

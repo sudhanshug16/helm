@@ -4,25 +4,7 @@ export * from "./codex";
 export * from "./antigravity";
 export * from "./openai-compat";
 
-import { PROVIDER_TYPES, type ProviderProtocol, type ProviderType } from "./types";
-
-export function isProviderType(value: string): value is ProviderType {
-  return (PROVIDER_TYPES as readonly string[]).includes(value);
-}
-
-/** Map a Hub provider type to the wire protocol its `/p/<slug>` endpoint speaks. */
-export function providerProtocol(type: ProviderType): ProviderProtocol {
-  switch (type) {
-    case "claude":
-      return "anthropic";
-    case "codex":
-      return "openai-responses";
-    case "antigravity":
-      return "gemini";
-    case "openai_compatible":
-      return "openai";
-  }
-}
+import type { ProviderType } from "./types";
 
 /** True for OAuth subscription providers (Claude, Codex, Antigravity) vs API-key OpenAI-compatible providers. */
 export function isSubscriptionProvider(type: ProviderType): boolean {

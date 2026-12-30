@@ -184,10 +184,6 @@ const EnsurePodSchema = z.object({
   timezone: z.string().trim().min(1).max(100).optional(),
 });
 
-const PreferencesSchema = z.object({
-  preferredRegion: z.string().trim().min(2).max(64).nullable(),
-});
-
 /** Strip hop-by-hop headers before proxying HTTP requests/responses. */
 const HOP_HEADERS = new Set([
   "connection",
@@ -496,15 +492,6 @@ export function cloudRoutes(ctx: HubContext): Hono<HubEnv> {
       regions: ctx.store.syncCloud.listAvailableRegions(),
       preferredRegion: ctx.store.syncCloud.getUserPreferredRegion(user.id),
     });
-  });
-
-  app.patch("/api/cloud/preferences", auth, async (c) => {
-    const user = requireUser(c);
-    if (user instanceof Response) return user;
-    const body = await parseJsonBody(c, PreferencesSchema);
-    if (!body.ok) return body.response;
-    ctx.store.syncCloud.setUserPreferredRegion(user.id, body.data.preferredRegion);
-    return c.json({ ok: true, preferredRegion: ctx.store.syncCloud.getUserPreferredRegion(user.id) });
   });
 
   app.post("/api/cloud/pod/ensure", auth, async (c) => {

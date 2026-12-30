@@ -8,7 +8,6 @@ const {
 } = await import("../lib/pod-client");
 
 const ORIGIN_KEY = "helm.pod.origin";
-const LEGACY_KEY = "helm.pod.secret";
 let restoreFetch: (() => void) | undefined;
 const clients: InstanceType<typeof PodClient>[] = [];
 const client = () => {
@@ -80,23 +79,13 @@ test("per-pod SecureStore keys are deterministic and use only safe characters", 
   expect(podTokenKey("http://100.64.0.10:4242")).toMatch(/^helm\.pod\.token\.[A-Za-z0-9._-]+$/);
 });
 
-test("restore migrates the legacy single-pod secret into the multi-pod layout", async () => {
-  storage.set(ORIGIN_KEY, "https://helm.example");
-  secure.set(LEGACY_KEY, JSON.stringify({ url: "https://helm.example", token: "legacy-token" }));
-  const pod = client();
-  await pod.restore();
-
-  expect(pod.getPods()).toEqual([{ url: "https://helm.example" }]);
-  expect(pod.getSettings()).toEqual({ url: "https://helm.example", token: "legacy-token" });
-  expect(secure.get(podTokenKey("https://helm.example"))).toBe("legacy-token");
-  expect(secure.has(LEGACY_KEY)).toBe(false);
-  expect(JSON.parse(storage.get(PODS_LIST_KEY)!)).toEqual([{ url: "https://helm.example" }]);
-  noTokenInStorage("legacy-token");
-
-  // A second launch restores from the new layout.
+test("restore loads the saved pods and the active pod's token", async () => {
+  await client().addPod("https://helm.example", "saved-token");
+  noTokenInStorage("saved-token");
   const next = client();
   await next.restore();
-  expect(next.getSettings()?.token).toBe("legacy-token");
+  expect(next.getPods()).toEqual([{ url: "https://helm.example" }]);
+  expect(next.getSettings()).toEqual({ url: "https://helm.example", token: "saved-token" });
 });
 
 test("adds, selects and removes saved pods without leaking tokens", async () => {

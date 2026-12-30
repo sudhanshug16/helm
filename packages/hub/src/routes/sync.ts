@@ -131,24 +131,6 @@ export function syncRoutes(ctx: HubContext): Hono<HubEnv> {
     return c.json({ meshToken, peers });
   });
 
-  app.get("/api/mesh/peers", auth, (c) => {
-    const user = requireUser(c);
-    if (user instanceof Response) return user;
-    c.header("Cache-Control", "no-store");
-    const meshToken = ctx.store.syncCloud.ensureUserMeshToken(user.id);
-    const peers = ctx.store.syncCloud.listMeshPeers(user.id);
-    return c.json({ meshToken, peers });
-  });
-
-  app.delete("/api/mesh/peers/:podId", auth, (c) => {
-    const user = requireUser(c);
-    if (user instanceof Response) return user;
-    const podId = c.req.param("podId")?.trim();
-    if (!podId) return c.json({ error: "podId required" }, 400);
-    const deleted = ctx.store.syncCloud.deleteMeshPeer(user.id, podId);
-    return c.json({ ok: true, deleted });
-  });
-
   // -- per-user sync key for encrypted secrets -----------------------------
 
   app.get("/api/sync/key", auth, (c) => {

@@ -427,45 +427,6 @@ describe("usage dashboard: bird's-eye team budgets, quota health & member USD ba
     expect(html.toLowerCase()).not.toContain("response body");
   });
 
-  test("birdseyeCard also supports flat legacy/alias user budget fields", () => {
-    const flatOverview = {
-      generatedAt: new Date(NOW).toISOString(),
-      totals: { costUsd: 12, spent5hUsd: 4, spentWeeklyUsd: 12, totalTokens: 50_000, activeUsers: 1, users: 1 },
-      users: [
-        {
-          userId: "usr_flat",
-          name: "Flat User",
-          email: "flat@company.com",
-          role: "member",
-          disabled: false,
-          limit5hUsd: 10,
-          spent5hUsd: 4,
-          reset5hAt: new Date(NOW + 3_600_000).toISOString(),
-          limitWeeklyUsd: 50,
-          spentWeeklyUsd: 12,
-          resetWeeklyAt: new Date(NOW + 5 * 86_400_000).toISOString(),
-          tokensTotal: 50_000,
-          inputTokens: 40_000,
-          outputTokens: 10_000,
-          cacheReadTokens: 20_000,
-          costUsd: 12,
-          requests: 5,
-          byProvider: [{ provider: "claude", totalTokens: 50_000, costUsd: 12 }],
-        },
-      ],
-    };
-
-    const html = U.birdseyeCard(flatOverview, { isAdmin: true, now: NOW });
-    expect(html).toContain("Flat User");
-    expect(html).toContain("50K");
-    expect(html).toContain("$4.00");
-    expect(html).toContain("/ $10.00");
-    expect(html).toContain("resets in 1h");
-    expect(html).toContain("$12.00");
-    expect(html).toContain("/ $50.00");
-    expect(html).toContain("resets in 5d");
-  });
-
   test("renders personal 5h & 7d USD budget bars for non-admin members (both me.budget and me.limits)", () => {
     const meWithLimits = {
       userId: "usr_mem",

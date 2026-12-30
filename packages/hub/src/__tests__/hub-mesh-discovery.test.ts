@@ -100,16 +100,10 @@ describe("Helm Hub automatic account-scoped mesh directory", () => {
     });
     expect(bad.status).toBe(400);
 
-    // GET /api/mesh/peers and DELETE /api/mesh/peers/:podId stay scoped to Alice.
-    const del = await fetch(`${hubUrl}/api/mesh/peers/pod_01ALICEMAC`, {
-      method: "DELETE",
-      headers: { authorization: `Bearer ${keyAlice}` },
-    });
-    expect(del.status).toBe(200);
-    const listed = await fetch(`${hubUrl}/api/mesh/peers`, {
-      headers: { authorization: `Bearer ${keyAlice}` },
-    });
-    const dList = HubMeshDirectoryResponseSchema.parse(await listed.json());
-    expect(dList.peers.map((p) => p.podId)).toEqual(["pod_01JALEBI"]);
+    // After Bob joined, Alice still gets only her own peers and her own token, and the rejected pod was not saved.
+    const again = await announce(keyAlice, { podId: "pod_01ALICEMAC", podName: "alice-mba.local", advertiseUrl: "http://100.64.0.10:4242" });
+    const dAgain = HubMeshDirectoryResponseSchema.parse(await again.json());
+    expect(dAgain.meshToken).toBe("existing-alice-mesh-token-1234");
+    expect(dAgain.peers.map((p) => p.podId).sort()).toEqual(["pod_01ALICEMAC", "pod_01JALEBI"]);
   });
 });

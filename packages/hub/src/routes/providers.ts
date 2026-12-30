@@ -42,7 +42,6 @@ import {
   parseAntigravityActionModel,
   parseCallbackInput,
   parseClaudeRateLimitHeaders,
-  parseCodexIdTokenJwt,
   parseCodexRateLimitHeaders,
   ProviderHttpError,
   refreshAntigravityToken,
@@ -111,19 +110,6 @@ const OAuthCompleteBodySchema = z.object({
   code: z.string().trim().optional(),
   state: z.string().trim().optional(),
   label: z.string().trim().max(120).optional(),
-});
-
-const ImportAccountBodySchema = z.object({
-  accessToken: z.string().trim().min(1),
-  refreshToken: z.string().trim().nullable().optional(),
-  idToken: z.string().trim().nullable().optional(),
-  expiresAt: z.string().trim().nullable().optional(),
-  email: z.string().trim().nullable().optional(),
-  accountId: z.string().trim().nullable().optional(),
-  projectId: z.string().trim().nullable().optional(),
-  planType: z.string().trim().nullable().optional(),
-  label: z.string().trim().max(120).optional(),
-  metadata: z.record(z.string(), z.unknown()).optional(),
 });
 
 const PatchAccountBodySchema = z.object({
@@ -1154,43 +1140,6 @@ export function providerRoutes(ctx: HubContext): Hono<HubEnv> {
 
     c.header("Cache-Control", "no-store");
     return c.json({ account: sanitizeProviderAccount(finalAccount) }, 201);
-  });
-
-  app.post("/api/admin/providers/:id/accounts/import", admin, async (c) => {
-    const provider = ctx.store.getProvider(c.req.param("id"));
-    if (!provider) return c.json({ error: "provider not found" }, 404);
-    const body = await parseJsonBody(c, ImportAccountBodySchema);
-    if (!body.ok) return body.response;
-    const input = body.data;
-
-    let email = input.email ?? null;
-    let accountId = input.accountId ?? null;
-    let planType = input.planType ?? null;
-    if (provider.type === "codex") {
-      const claims = parseCodexIdTokenJwt(input.idToken) ?? parseCodexIdTokenJwt(input.accessToken);
-      if (claims) {
-        email = email ?? claims.email ?? null;
-        accountId = accountId ?? claims.accountId ?? null;
-        planType = planType ?? claims.planType ?? null;
-      }
-    }
-
-    const stored = ctx.store.upsertProviderAccount({
-      providerId: provider.id,
-      label: input.label || email || provider.slug,
-      email,
-      accountId,
-      projectId: input.projectId ?? null,
-      planType,
-      accessToken: input.accessToken,
-      refreshToken: input.refreshToken ?? null,
-      idToken: input.idToken ?? null,
-      expiresAt: input.expiresAt ?? null,
-      metadata: input.metadata,
-    });
-
-    c.header("Cache-Control", "no-store");
-    return c.json({ account: sanitizeProviderAccount(stored) }, 201);
   });
 
   app.post("/api/admin/providers/:id/accounts/:accountId/refresh", admin, async (c) => {

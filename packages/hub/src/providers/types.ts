@@ -1,9 +1,6 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 
-export const PROVIDER_TYPES = ["claude", "codex", "antigravity", "openai_compatible"] as const;
-export type ProviderType = (typeof PROVIDER_TYPES)[number];
-
-export type ProviderProtocol = "anthropic" | "openai-responses" | "gemini" | "openai";
+export type ProviderType = "claude" | "codex" | "antigravity" | "openai_compatible";
 
 export type FetchLike = (input: Request) => Promise<Response>;
 
@@ -287,10 +284,6 @@ export class SingleflightRefreshLock {
 
     this.inflight.set(accountKey, promise);
     return promise;
-  }
-
-  isInflight(accountKey: string): boolean {
-    return this.inflight.has(accountKey);
   }
 
   get size(): number {

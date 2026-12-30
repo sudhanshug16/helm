@@ -21,7 +21,6 @@ let sends: { messageId?: string; content: string }[];
 let stored: Map<string, ReturnType<typeof messageFixture>>;
 /** "all": the reply and every later request are lost too. */
 let lose: "request" | "reply" | "all" | undefined;
-let old = false;
 let settled = 0;
 const { sendMessage } = pod;
 
@@ -30,7 +29,7 @@ beforeEach(async () => {
   resetNative();
   FakeSocket.instances = [];
   globalThis.WebSocket = FakeSocket as unknown as typeof WebSocket;
-  [sends, stored, lose, old] = [[], new Map(), undefined, false];
+  [sends, stored, lose] = [[], new Map(), undefined];
   rpc = installRpc({
     "system.health": () => healthFixture(),
     "threads.messages": () => ({ items: [] }),
@@ -39,7 +38,7 @@ beforeEach(async () => {
       const input = params as { messageId?: MessageId; content: string };
       sends.push(input);
       if (lose === "request") throw new Error("lost");
-      const id = !old && input.messageId || newId("message");
+      const id = input.messageId ?? newId("message");
       if (!stored.has(id)) stored.set(id, messageFixture({ id, threadId, content: input.content, authorType: "owner" }));
       if (lose) throw new Error("lost");
       return { message: stored.get(id) };
@@ -156,10 +155,11 @@ test("other text, or the same words after clearing the field, is a new message",
   expect(new Set(sends.map((send) => send.messageId)).size).toBe(3);
 });
 
-test("an older pod does not know the id: the failure is reported as before", async () => {
-  [lose, old] = ["reply", true];
+test("the pod never got the message: the failure is reported", async () => {
+  lose = "request";
   await expect(pod.sendMessage({ threadId, messageId: newId("message"), content: "hello" })).rejects.toThrow("Network request failed");
   expect(sends).toHaveLength(1);
+  expect(rpc.calls.map((call) => call.method)).toContain("threads.message");
   lose = undefined;
   expect((await pod.sendMessage({ threadId, messageId: newId("message"), content: "hello" })).content).toBe("hello");
 });

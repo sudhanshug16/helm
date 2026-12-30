@@ -133,13 +133,6 @@ export function adminRoutes(ctx: HubContext): Hono<HubEnv> {
     });
   });
 
-  app.get("/api/me/limits", ctx.auth.requireAuth(), (c) => {
-    const user = requireUser(c);
-    if (user instanceof Response) return user;
-    c.header("Cache-Control", "no-store");
-    return c.json({ limits: ctx.store.userBudgetStatus(user) });
-  });
-
   // -- self-service user API keys ---------------------------------------------
 
   app.get("/api/me/keys", ctx.auth.requireAuth(), (c) => {

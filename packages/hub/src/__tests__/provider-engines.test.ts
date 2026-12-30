@@ -63,7 +63,6 @@ import {
   fetchCodexUsageStats,
   generatePkcePair,
   generateState,
-  isProviderType,
   isSubscriptionProvider,
   isTokenExpiringSoon,
   joinOpenAiCompatUrl,
@@ -73,7 +72,6 @@ import {
   parseClaudeRateLimitHeaders,
   parseCodexIdTokenJwt,
   parseCodexRateLimitHeaders,
-  providerProtocol,
   refreshAntigravityToken,
   refreshClaudeToken,
   refreshCodexToken,
@@ -244,7 +242,6 @@ describe("providers/types and index helpers", () => {
       return "token-b";
     });
 
-    expect(lock.isInflight("acct-a")).toBe(true);
     expect(lock.size).toBe(2);
 
     releaseA("rotated-token-a");
@@ -254,7 +251,6 @@ describe("providers/types and index helpers", () => {
     expect(r3).toBe("token-b");
     expect(callsA).toBe(1);
     expect(callsB).toBe(1);
-    expect(lock.isInflight("acct-a")).toBe(false);
     expect(lock.size).toBe(0);
 
     // Failed call cleans up lock so subsequent call can execute.
@@ -263,7 +259,7 @@ describe("providers/types and index helpers", () => {
         throw new Error("boom");
       }),
     ).rejects.toThrow("boom");
-    expect(lock.isInflight("acct-a")).toBe(false);
+    expect(lock.size).toBe(0);
 
     const next = await lock.run("acct-a", async () => {
       callsA += 1;
@@ -273,15 +269,7 @@ describe("providers/types and index helpers", () => {
     expect(callsA).toBe(2);
   });
 
-  it("maps provider protocols, subscription flags, and token expiry skew", () => {
-    expect(isProviderType("claude")).toBe(true);
-    expect(isProviderType("unknown")).toBe(false);
-
-    expect(providerProtocol("claude")).toBe("anthropic");
-    expect(providerProtocol("codex")).toBe("openai-responses");
-    expect(providerProtocol("antigravity")).toBe("gemini");
-    expect(providerProtocol("openai_compatible")).toBe("openai");
-
+  it("maps subscription flags and token expiry skew", () => {
     expect(isSubscriptionProvider("claude")).toBe(true);
     expect(isSubscriptionProvider("codex")).toBe(true);
     expect(isSubscriptionProvider("antigravity")).toBe(true);

@@ -13,8 +13,6 @@ export type FetchLike = (input: Request) => Promise<Response>;
 export const PROXY_PROVIDERS = ["anthropic", "openai", "gemini", "openrouter", "sarvam", "groq"] as const;
 export type ProxyProvider = (typeof PROXY_PROVIDERS)[number];
 
-export const isProxyProvider = (value: string): value is ProxyProvider => (PROXY_PROVIDERS as readonly string[]).includes(value);
-
 /** In-memory pending admin OAuth login session for connecting a native provider account. */
 export interface HubOAuthSession {
   sessionId: string;

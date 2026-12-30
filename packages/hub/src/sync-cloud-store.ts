@@ -271,19 +271,15 @@ export class HubSyncCloudStore {
     return rows.map(toMeshPeer);
   }
 
-  deleteMeshPeer(userId: string, podId: string): boolean {
-    return this.db.query("DELETE FROM hub_mesh_peers WHERE user_id = ? AND pod_id = ?").run(userId, podId).changes > 0;
-  }
-
   getUserPreferredRegion(userId: string): string | null {
     const row = this.db.query("SELECT preferred_region FROM hub_users WHERE id = ?").get(userId) as { preferred_region: string | null } | null;
     return row?.preferred_region ?? null;
   }
 
-  setUserPreferredRegion(userId: string, region: string | null): void {
+  setUserPreferredRegion(userId: string, region: string): void {
     this.db
       .query("UPDATE hub_users SET preferred_region = $region, updated_at = $now WHERE id = $id")
-      .run({ id: userId, region: region?.trim() || null, now: nowIso() });
+      .run({ id: userId, region, now: nowIso() });
   }
 
   /** Effective per-user synced storage quota in bytes (default 20 GiB when NULL). */

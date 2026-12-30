@@ -565,28 +565,6 @@ var HelmUsage = (function () {
 
   /* ---- bird's-eye budgets & subscription quota health --------------------- */
 
-  function normBudgetWindow(win, spentFallback, limitFallback, resetFallback) {
-    if (win && typeof win === "object") {
-      return {
-        spentUsd: Number(win.spentUsd || 0),
-        limitUsd: win.limitUsd == null ? null : Number(win.limitUsd),
-        remainingUsd: win.remainingUsd == null ? null : Number(win.remainingUsd),
-        utilizationPercent: win.utilizationPercent == null ? null : Number(win.utilizationPercent),
-        resetAt: win.resetAt || null
-      };
-    }
-    var spent = Number(spentFallback || 0);
-    var limit = limitFallback == null ? null : Number(limitFallback);
-    var util = limit == null ? null : (limit > 0 ? (spent / limit) * 100 : (spent > 0 ? 100 : 0));
-    return {
-      spentUsd: spent,
-      limitUsd: limit,
-      remainingUsd: limit == null ? null : Math.max(0, limit - spent),
-      utilizationPercent: util,
-      resetAt: resetFallback || null
-    };
-  }
-
   function budgetBarHtml(win, now) {
     var reset = resetIn(win.resetAt, now);
     if (win.limitUsd == null) {
@@ -607,11 +585,8 @@ var HelmUsage = (function () {
   function providerChipsHtml(list) {
     if (!list || !list.length) return '<span class="muted">' + DASH + "</span>";
     var items = list.slice(0, 4).map(function (p) {
-      if (typeof p === "string") return '<span class="chip u-mini">' + esc(p) + "</span>";
-      var tok = p.totalTokens != null ? p.totalTokens : tokensOf(p);
-      var cost = p.costUsd != null ? p.costUsd : p.estimatedCostUsd;
-      var tip = (p.provider || "provider") + DOT + compact(tok) + " tokens" + (cost != null ? DOT + usd(cost) : "");
-      return '<span class="chip u-mini" title="' + esc(tip) + '">' + esc(p.provider || "?") + (cost != null && cost > 0 ? " " + usd(cost) : "") + "</span>";
+      var tip = (p.provider || "provider") + DOT + compact(p.totalTokens) + " tokens" + DOT + usd(p.costUsd);
+      return '<span class="chip u-mini" title="' + esc(tip) + '">' + esc(p.provider || "?") + (p.costUsd > 0 ? " " + usd(p.costUsd) : "") + "</span>";
     });
     if (list.length > 4) items.push('<span class="muted u-small">+' + (list.length - 4) + "</span>");
     return '<div class="u-provchips">' + items.join("") + "</div>";
@@ -631,20 +606,16 @@ var HelmUsage = (function () {
       '<div class="u-be-stat"><span class="muted u-small">Active users</span><b>' + int(totals.activeUsers || 0) + " / " + int(totals.users != null ? totals.users : users.length) + "</b></div>" +
       "</div>";
     var rows = users.map(function (u) {
-      var name = u.userName || u.name || u.email || u.userId;
-      var totTok = u.totalTokens != null ? u.totalTokens : (u.tokensTotal != null ? u.tokensTotal : tokensOf(u));
-      var w5 = normBudgetWindow(u.budget && u.budget.window5h, u.spent5hUsd, u.limit5hUsd, u.reset5hAt);
-      var w7 = normBudgetWindow(u.budget && u.budget.windowWeekly, u.spentWeeklyUsd, u.limitWeeklyUsd, u.resetWeeklyAt);
-      var cost = u.costUsd != null ? u.costUsd : (u.estimatedCostUsd || 0);
+      var name = u.userName || u.email || u.userId;
       var tokBreak = compact(u.inputTokens || 0) + " in" + DOT + compact(u.outputTokens || 0) + " out" +
         (u.cacheReadTokens ? DOT + compact(u.cacheReadTokens) + " cached" : "");
       return "<tr" + (ui && ui.isAdmin ? xf({ userId: u.userId }) : "") + ">" +
         '<td><div class="u-strong">' + esc(name) + (u.role === "admin" ? " " + badge("admin", "accent") : "") + (u.disabled ? " " + badge("disabled", "danger") : "") + "</div>" +
         '<div class="muted u-small">' + esc(u.email || u.userId) + "</div></td>" +
-        '<td class="num"><div class="u-strong">' + compact(totTok) + '</div><div class="muted u-small">' + esc(tokBreak) + "</div></td>" +
-        "<td>" + budgetBarHtml(w5, now) + "</td>" +
-        "<td>" + budgetBarHtml(w7, now) + "</td>" +
-        '<td class="num u-strong">' + usd(cost) + "</td>" +
+        '<td class="num"><div class="u-strong">' + compact(u.totalTokens) + '</div><div class="muted u-small">' + esc(tokBreak) + "</div></td>" +
+        "<td>" + budgetBarHtml(u.budget.window5h, now) + "</td>" +
+        "<td>" + budgetBarHtml(u.budget.windowWeekly, now) + "</td>" +
+        '<td class="num u-strong">' + usd(u.costUsd) + "</td>" +
         '<td class="num">' + int(u.requests || 0) + (u.errors ? ' <span class="u-err" title="errors">' + int(u.errors) + "\u2717</span>" : "") + "</td>" +
         "<td>" + providerChipsHtml(u.byProvider) + "</td></tr>";
     });
@@ -721,25 +692,15 @@ var HelmUsage = (function () {
   }
 
   function memberBudgetBanner(me, now) {
-    if (!me) return "";
-    var src = me.budget || me.limits || null;
-    var has5 = (src && src.window5h) || me.limit5hUsd != null;
-    var has7 = (src && src.windowWeekly) || me.limitWeeklyUsd != null;
-    var hasMo = (src && src.windowMonthlyUsd && src.windowMonthlyUsd.limitUsd != null) || me.limitMonthlyUsd != null;
-    if (!has5 && !has7 && !hasMo) return "";
+    var budget = me && (me.budget || me.limits);
+    if (!budget) return "";
     var nowMs = now == null ? Date.now() : now;
-    var items = [];
-    if (has5) {
-      var w5 = normBudgetWindow(src && src.window5h, 0, me.limit5hUsd, null);
-      items.push('<div class="u-mb-box"><div class="u-mb-lbl">5-Hour Rolling Budget</div>' + budgetBarHtml(w5, nowMs) + "</div>");
-    }
-    if (has7) {
-      var w7 = normBudgetWindow(src && src.windowWeekly, 0, me.limitWeeklyUsd, null);
-      items.push('<div class="u-mb-box"><div class="u-mb-lbl">7-Day Weekly Budget</div>' + budgetBarHtml(w7, nowMs) + "</div>");
-    }
-    if (hasMo) {
-      var wm = normBudgetWindow(src && src.windowMonthlyUsd, 0, me.limitMonthlyUsd, null);
-      items.push('<div class="u-mb-box"><div class="u-mb-lbl">Monthly USD Budget</div>' + budgetBarHtml(wm, nowMs) + "</div>");
+    var items = [
+      '<div class="u-mb-box"><div class="u-mb-lbl">5-Hour Rolling Budget</div>' + budgetBarHtml(budget.window5h, nowMs) + "</div>",
+      '<div class="u-mb-box"><div class="u-mb-lbl">7-Day Weekly Budget</div>' + budgetBarHtml(budget.windowWeekly, nowMs) + "</div>"
+    ];
+    if (budget.windowMonthlyUsd && budget.windowMonthlyUsd.limitUsd != null) {
+      items.push('<div class="u-mb-box"><div class="u-mb-lbl">Monthly USD Budget</div>' + budgetBarHtml(budget.windowMonthlyUsd, nowMs) + "</div>");
     }
     return '<div class="u-member-budgets">' + card("Your USD Budgets", null, '<div class="u-mb-grid">' + items.join("") + "</div>") + "</div>";
   }

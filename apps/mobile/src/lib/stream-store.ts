@@ -601,11 +601,6 @@ export function useThreadLive(store: HelmStreamStore, threadId: string | undefin
   return useSyncExternalStore(store.subscribe, read, read);
 }
 
-export function usePendingSecrets(store: HelmStreamStore, threadId?: string): SecretRequest[] {
-  const secrets = useStreamSnapshot(store).pendingSecrets;
-  return useMemo(() => threadId ? secrets.filter((request) => request.threadId === threadId) : secrets, [secrets, threadId]);
-}
-
 export function useBadges(store: HelmStreamStore): Badges {
   return useStreamSnapshot(store).badges;
 }

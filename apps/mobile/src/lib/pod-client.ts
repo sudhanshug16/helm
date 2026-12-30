@@ -10,8 +10,6 @@ import { podRoutes, podSettings, streamUrl, type PodSettings } from "./pod-addre
 
 /** Active pod origin (non-secret). */
 const ORIGIN_KEY = "helm.pod.origin";
-/** Legacy single-pod secret (`{ url, token }` JSON). Migrated into per-pod token keys on restore. */
-const TOKEN_KEY = "helm.pod.secret";
 /** Non-secret saved pod metadata (`SavedPod[]` JSON). Tokens never live here. */
 export const PODS_LIST_KEY = "helm.pods.list";
 const TOKEN_KEY_PREFIX = "helm.pod.token.";
@@ -284,18 +282,13 @@ export class PodClient {
 
   async restore() {
     const signal = this.session.signal;
-    let [pods, origin, failover] = await Promise.all([
+    const [pods, origin, failover] = await Promise.all([
       this.readPods(), AsyncStorage.getItem(ORIGIN_KEY), AsyncStorage.getItem(AUTO_FAILOVER_KEY),
     ]);
     if (signal.aborted) return;
     if (failover === "false" || failover === "true") {
       this.autoFailover = failover === "true";
       this.podListeners.forEach((listener) => listener());
-    }
-    if (pods.length === 0) {
-      const migrated = await this.migrateLegacy(origin);
-      if (signal.aborted) return;
-      if (migrated) pods = [migrated];
     }
     this.setPods(pods);
     const active = pods.find((pod) => pod.url === origin) ?? (origin ? undefined : pods[0]);
@@ -308,22 +301,6 @@ export class PodClient {
     } catch {
       // A stored origin that no longer validates stays listed so the owner can remove it.
     }
-  }
-
-  /** Moves the pre-multi-pod `{ url, token }` secret into the per-pod layout. */
-  private async migrateLegacy(origin: string | null): Promise<SavedPod | undefined> {
-    const raw = await readSecure(TOKEN_KEY);
-    if (!origin || !raw) return undefined;
-    let secret: Partial<PodSettings>;
-    try { secret = JSON.parse(raw) as Partial<PodSettings>; } catch { return undefined; }
-    if (secret.url !== origin || typeof secret.token !== "string") return undefined;
-    let settings: PodSettings;
-    try { settings = podSettings(origin, secret.token); } catch { return undefined; }
-    const pod: SavedPod = { url: settings.url };
-    await writeSecure(podTokenKey(settings.url), settings.token);
-    await AsyncStorage.setItem(PODS_LIST_KEY, JSON.stringify([pod]));
-    await writeSecure(TOKEN_KEY, null);
-    return pod;
   }
 
   async addPod(value: string, token: string, name?: string, activate = true): Promise<SavedPod> {
@@ -529,7 +506,6 @@ export class PodClient {
       await this.removePod(active);
       return;
     }
-    await writeSecure(TOKEN_KEY, null);
     await AsyncStorage.removeItem(ORIGIN_KEY);
     this.use(undefined);
   }
@@ -754,8 +730,8 @@ export class PodClient {
   }
 
   /**
-   * `threads.send`. When it is unclear whether the message arrived, asks the pod before failing. A pod that predates
-   * `messageId` never finds it, and the failure stands.
+   * `threads.send`. When it is unclear whether the message arrived, asks the pod before failing. If the pod
+   * does not have it, the failure stands.
    */
   async sendMessage(input: RpcInput<"threads.send">): Promise<RpcOutput<"threads.send">["message"]> {
     try {
