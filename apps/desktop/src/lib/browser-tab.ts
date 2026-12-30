@@ -115,6 +115,8 @@ const PLACE_ICONS: Partial<Record<HelmPlace["place"], [id: string, word: string]
 export function useBrowserTab(target: PopoutTarget) {
   useEffect(() => {
     if (!isBrowserTab()) return;
+    // The plugin's mark for "load this page anew, even if the tab is still on it".
+    if (/&again=1(?=&|$)/.test(window.location.search)) window.history.replaceState(null, "", window.location.pathname + window.location.search.replace(/&again=1(?=&|$)/, "") + window.location.hash);
     const chat = target.key === "section:agents";
     const section = target.kind === "section" ? target.section : "";
     let opened = -1, last = "";

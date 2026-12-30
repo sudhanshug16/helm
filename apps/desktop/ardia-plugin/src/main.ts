@@ -1,20 +1,20 @@
 import { bindAction, command, registerSlot, unregister } from "ardia/chrome";
 import { activate, active, activeChanged, closed as tabClosed, close, layout, list, open, opened, restoreLayout, updated } from "ardia/tabs";
 import { call } from "ardia/browser";
-import { changed } from "ardia/state";
+import { changed, snapshot } from "ardia/state";
 import { changed as themeChanged } from "ardia/theme";
 import { get, set } from "ardia/storage";
 import { handOver, startAgents, stopAgents } from "./agents";
 import { chatIcon } from "./icons";
-import { boardUrl, chatOf, chatUrl, newChatUrl, pageOf, tabFor, type Closed } from "./model";
-import { openPlace, refreshPlaces } from "./places";
+import { anew, boardUrl, chatOf, chatUrl, newChatUrl, pageOf, tabFor, type Closed } from "./model";
+import { isNewTab, NEW_TAB, openNewTab, openPlace, refreshPlaces } from "./places";
 import { restoreLook, showBookmarks, useLook } from "./look";
-import { offerAsk, refreshAsk } from "./ask";
+import { offerAsk } from "./ask";
 import { connectSlack } from "./slack";
 import { themePages } from "./page-theme";
 import { helm } from "./store";
 
-type Tab = { id: string; url: string; title: string; private: boolean; windowId: string; profile: string; pinKind: "tile" | "row" | null; asleep: boolean; unloaded: boolean };
+type Tab = { id: string; url: string; title: string; private: boolean; windowId: string; profile: string; pinKind: "tile" | "row" | null; asleep: boolean; unloaded: boolean; splitId?: string | null };
 type Saved = { id: string; title: string; customTitle: string | null; pinKind: "tile" | "row" | null; folderId: string | null; favicon: string | null; homeUrl: string | null };
 
 /** tab id -> chat id, for every open chat tab. */
@@ -167,7 +167,7 @@ async function showIn(url: string, from?: Tab | null, tabId?: string, pin?: "til
       for (let i = 0; i < 15 && (list() as Tab[]).find((tab) => tab.id === id)?.url !== url; i++) await new Promise((done) => setTimeout(done, 10));
     }
     await activate(id);
-  } else if (tabId) await go(tabId, url);
+  } else if (tabId) await go(tabId, isNewTab((list() as Tab[]).find((tab) => tab.id === tabId)?.url ?? "-") ? anew(url) : url);
   else await open(url, pin ? { pin } : from ? { after: from.id, windowId: from.windowId, profile: from.profile } : {});
 }
 
@@ -187,6 +187,20 @@ function openPage(url: unknown): boolean {
   const from = active() as Tab | null;
   if (typeof url !== "string" || !pageOf(helm.link.base, url) || !from?.url.startsWith(`${helm.link.base}/app/`)) return false;
   helm.show(url).catch((error) => console.warn("[helm] couldn't go there", String(error)));
+  return true;
+}
+
+/** The two sides of Browse / Chat. Both stay in the tab they are pressed in, whatever other tabs are open. */
+helm.chatHere = async () => {
+  const from = active() as Tab | null;
+  if (!from || !isNewTab(from.url) || helm.link.state !== "live") return;
+  await go(from.id, newChatUrl(helm.link.base));
+};
+/** `beside`: the page holds something that would go with it, so it stays and the New Tab gets a tab of its own. In a split Ardia shows no New Tab page. */
+function browse(beside: boolean): boolean {
+  const from = active() as Tab | null;
+  if (!from || chatOf(helm.link.base, from.url) !== "new") return false;
+  (beside || from.splitId ? openNewTab() : go(from.id, NEW_TAB)).catch((error) => console.warn("[helm] Browse", String(error)));
   return true;
 }
 
@@ -228,18 +242,23 @@ async function keepSidebar(ids: string[]) {
 async function start() {
   // Helm's sidebar always stays.
   await bindAction("toggleSidebar", "helm.keepSidebar", "replace").catch((error: unknown) => console.warn("[helm]", String(error)));
+  const measure = () => {
+    const { sidebarWidth } = (snapshot({ include: ["settings"] }) as { settings: { sidebarWidth: number } }).settings;
+    if (sidebarWidth !== helm.sidebar) { helm.sidebar = sidebarWidth; helm.changed(); }
+  };
+  measure();
   changed.on((event) => {
-    if (event.settingsChanged) void refreshAsk().catch(() => {});
+    if (event.settingsChanged) measure();
     if (event.changedWindows.length) void keepSidebar(event.changedWindows).catch(() => {});
     if (event.settingsChanged || event.changedTabs.length || event.removedTabs.length || event.changedWindows.length) helm.redrawBookmarks?.();
   });
-  themeChanged.on(() => helm.redrawBookmarks?.());
+  themeChanged.on(() => { helm.redrawBookmarks?.(); helm.changed(); });
   await showBookmarks().catch((error) => console.warn("[helm] bookmark selection", String(error)));
   closedChats = ((await get("closed")) as Record<string, Closed> | null) ?? {};
   helm.named = ((await get("named")) as Record<string, string> | null) ?? {};
   first = !(await get("seeded"));
   helm.link.onChange(() => { helm.changed(); void sync(); });
-  activeChanged.on(() => { if (/^(ardia:\/\/newtab\/?)?$/.test((active() as Tab | null)?.url ?? "-")) void refreshPlaces(); });
+  activeChanged.on(() => { if (isNewTab((active() as Tab | null)?.url ?? "-")) void refreshPlaces(); });
   opened.on(track);
   updated.on(track);
   tabClosed.on(({ id }: { id: string }) => {
@@ -256,7 +275,7 @@ async function start() {
   await helm.link.start();
   if (helm.link.base) {
     const ask = offerAsk(helm.link.base).catch((error) => { console.warn("[helm] Ask Helm in the address bar", String(error)); return ""; });
-    themePages(helm.link.base, () => helm.link.appKey, ask, openPage, connectSlack);
+    themePages(helm.link.base, () => helm.link.appKey, ask, openPage, connectSlack, browse);
   }
   for (const tab of list()) track(tab);
   void sync();

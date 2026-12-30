@@ -103,7 +103,7 @@ const uploadFile: UploadFile = (file, signal) => useHelmStore.getState().uploadA
 export function ChatPane({
   threadId, taskId, role, running = false, archived = false, placeholder = "Message Helm…", autoFocus = false, seed, emptyState,
   onFork, focusMessageId, docked = false, autoAttachTabId, transcriptKey, body, send, composerKey, composerDataAttrs,
-  hideRoutineTools, showMinimap, readOnlyBar, centeredWelcome = false,
+  hideRoutineTools, showMinimap, readOnlyBar, centeredWelcome = false, belowWelcome,
 }: {
   threadId?: ThreadId;
   taskId?: TaskId;
@@ -140,6 +140,8 @@ export function ChatPane({
   readOnlyBar?: ReactNode;
   /** Center `emptyState` and the real Composer (with a subtle breathing halo) together in the canvas when `!threadId`. */
   centeredWelcome?: boolean;
+  /** Under the Composer of that centered welcome. */
+  belowWelcome?: ReactNode;
 }) {
   const developerMode = useIsDeveloperMode();
   const { hasTabs } = useHelmStore(useShallow((state) => ({ hasTabs: state.browserTabs.length > 0 })));
@@ -252,12 +254,13 @@ export function ChatPane({
   return <div ref={pane} data-chat-pane data-chat-readonly={readOnly || undefined} className="relative flex min-h-0 min-w-0 flex-1 flex-col" {...drop.handlers}
     onClick={(event) => { if (clickFocusesComposer(event)) focusComposer(); }}>
     {isCenteredWelcome ? (
-      <div data-centered-welcome className="flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto px-3 pt-4 pb-10 sm:px-4">
+      <div data-centered-welcome data-browser-welcome={!!belowWelcome || undefined} className="flex min-h-0 flex-1 flex-col items-center justify-center overflow-y-auto px-3 pt-4 pb-10 sm:px-4">
         <div className="flex w-full max-w-[740px] flex-col items-center">
           {empty}
           <div {...composerDataAttrs} data-chat-pane-footer className="-mt-4 w-full shrink-0">
             {composerSlot}
           </div>
+          {belowWelcome}
         </div>
       </div>
     ) : <>

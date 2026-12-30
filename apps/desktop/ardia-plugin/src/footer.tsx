@@ -1,5 +1,6 @@
 import type { ViewContext } from "ardia/ui";
 import { isDark } from "ardia/theme";
+import KeepsPress from "./press";
 import { helm } from "./store";
 import { svgImage } from "./svg";
 
@@ -16,9 +17,12 @@ export default function Footer(_props: {}, cx: ViewContext<{}>) {
   if (helm.link.state === "unset") return <div />;
   return (
     <div class="flex flex-row w-full px-2">
-      <div class="flex items-center justify-center size-8 rounded-lg hover:bg-foreground/10 cursor-pointer"
-        onClick={() => { helm.settings().catch((error) => console.warn("[helm] Settings", String(error))); }}>
-        <img src={isDark() ? DARK : LIGHT} class="w-[19px] h-[18px]" />
+      <div class="relative">
+        <KeepsPress label="Helm settings" />
+        <div class="flex items-center justify-center size-8 rounded-lg hover:bg-foreground/10 cursor-pointer"
+          onClick={() => { helm.settings().catch((error) => console.warn("[helm] Settings", String(error))); }}>
+          <img src={isDark() ? DARK : LIGHT} class="w-[19px] h-[18px]" />
+        </div>
       </div>
     </div>
   );

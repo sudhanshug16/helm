@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import { placeUrl, type HelmPlace } from "./places-url";
 
 /** Helm opened as an ordinary browser tab (`&bare=1`), see `browser-tab.ts`. */
@@ -35,6 +36,29 @@ function askPlugin(url: string): Promise<boolean> {
     window.addEventListener("message", hear);
     window.postMessage({ helmOpen: url }, window.location.origin);
   });
+}
+
+/**
+ * Whether Helm's plugin in Ardia can put its New Tab here. Only Ardia has one: in another browser, or with an older
+ * plugin, nothing answers and it stays false.
+ */
+export function useCanBrowse(wanted: boolean): boolean {
+  const [can, setCan] = useState(false);
+  useEffect(() => {
+    if (!wanted) return;
+    const hear = (event: MessageEvent) => {
+      if (event.source === window && event.origin === window.location.origin && event.data?.helmCanBrowse === true) setCan(true);
+    };
+    window.addEventListener("message", hear);
+    window.postMessage("helm-browse?", window.location.origin);
+    return () => window.removeEventListener("message", hear);
+  }, [wanted]);
+  return wanted && can;
+}
+
+/** Ardia's New Tab in place of this New Chat page. `keep`: beside it, as something here would be lost with the page. */
+export function browse(keep: boolean) {
+  window.postMessage({ helmBrowse: keep ? "beside" : "here" }, window.location.origin);
 }
 
 /** Shows another place of Helm in its own tab. False when the browser didn't allow one. */

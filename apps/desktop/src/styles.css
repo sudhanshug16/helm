@@ -122,6 +122,33 @@
   border-color: color-mix(in srgb, var(--c-fg) 22%, transparent);
 }
 
+/* Ardia's 652 × 112 field starts 120px above the middle of the tab. */
+:root[data-browser-tab] [data-browser-welcome] {
+  justify-content: flex-start;
+  padding-top: 0;
+
+  & > div {
+    max-width: 652px;
+    flex-shrink: 0;
+  }
+  & [data-chat-welcome] {
+    min-height: calc(max(50vh, 258px) - 120px);
+    gap: 10px;
+    justify-content: flex-end;
+    padding-block: 16px 24px;
+  }
+  & [data-draft-chat] {
+    margin-top: 0;
+  }
+  & [data-composer] {
+    border-radius: 24px;
+  }
+  & [data-composer] textarea {
+    min-height: 66px;
+    padding: 16px 20px 4px;
+  }
+}
+
 @property --helm-citation-highlight-opacity {
   syntax: "<number>";
   inherits: true;

@@ -4,7 +4,8 @@ import { isCanonicalProjectThread, isPRReadyToShip, isTerminalRunStatus, type At
 import { useShallow } from "zustand/react/shallow";
 import { CopyDebugLinkButton } from "../components/CopyDebugLinkButton";
 import { AgentForm } from "../components/AgentForm";
-import { ChatPane } from "../components/ChatPane";
+import { BrowseChat } from "../components/BrowseChat";
+import { ChatPane, composerDraftKey } from "../components/ChatPane";
 import { ChatTabBar } from "../components/ChatTabBar";
 import { isBrowserTab } from "../lib/browser-tab-flag";
 import { countLiveSessionItems, LiveSessionRail } from "../components/LiveSessionRail";
@@ -339,6 +340,7 @@ function ChatCanvas({ canvasRef, role, thread, project, projectMemoryCount = 0, 
     docked={taskDockedTop || showProjectPanel}
     hideRoutineTools={activityFilter === "clean"}
     centeredWelcome={draft}
+    belowWelcome={bare && draft ? <BrowseChat draftKey={composerDraftKey(undefined, "draft")!} /> : undefined}
     readOnlyBar={archived && thread ? <ReadOnlyComposerBar kind="archived" forkLabel="Fork to new chat"
       onFork={() => onForkThread(thread)} onUnarchive={() => onUnarchive(thread)} /> : undefined}
     placeholder={archived ? "This thread is archived" : project ? `Message ${project.name}…` : "Message Helm…"}

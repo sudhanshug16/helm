@@ -1,4 +1,5 @@
 import { paths } from "ardia/fs";
+import { activate, active, list, open } from "ardia/tabs";
 import { appsUrl, boardUrl, clipsUrl, historyUrl, keysText, settingsUrl } from "./model";
 import { helm } from "./store";
 
@@ -53,4 +54,15 @@ export async function refreshPlaces(): Promise<void> {
   if (shortcut === helm.shortcut && clips === helm.clips) return;
   helm.shortcut = shortcut; helm.clips = clips;
   helm.changed();
+}
+
+export const NEW_TAB = "ardia://newtab";
+export const isNewTab = (url: string) => /^(ardia:\/\/newtab\/?)?$/.test(url);
+/** Ardia's New Tab page. One that is already open and unused in this window is shown instead of adding another. */
+export async function openNewTab() {
+  const here = active();
+  const unused = list().find((tab: { url: string; windowId: string; profile: string; pinned: boolean; splitId?: string | null }) =>
+    isNewTab(tab.url) && !tab.pinned && !tab.splitId && tab.windowId === here?.windowId && tab.profile === here?.profile);
+  if (unused) await activate(unused.id);
+  else await open(NEW_TAB);
 }

@@ -141,6 +141,9 @@ export function clearSendId(key: string | undefined, id: string): void {
   if (key !== undefined && getDraft(key + SEND_ID)?.startsWith(`${id} `)) clearDraft(key + SEND_ID);
 }
 
+/** The draft under `key` was sent and hasn't been answered, or the sending failed. */
+export const isSending = (key: string): boolean => getDraft(key + SEND_ID) !== undefined;
+
 export function clearAllDrafts(): void {
   restore();
   for (const key of [...drafts.keys()]) remove(key);

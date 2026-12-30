@@ -117,7 +117,12 @@ export class Model {
 const CHAT = "app/?popout=section:agents&bare=1";
 export const chatUrl = (base: string, id: string) => `${base}/${CHAT}#thread=${id}`;
 export const newChatUrl = (base: string) => `${base}/${CHAT}#new`;
-export const askUrl = (base: string, key: string) => `${newChatUrl(base)}&key=${key}&ask={query}`;
+/**
+ * `again=1`: load the page anew. Behind a New Tab the tab may still be on another page of Helm's. When only what follows the
+ * `#` differs, Ardia shows that one again and goes nowhere. The page takes the mark out again.
+ */
+export const anew = (url: string) => url.includes("#") ? url.replace("#", "&again=1#") : url;
+export const askUrl = (base: string, key: string) => `${anew(newChatUrl(base))}&key=${key}&ask={query}`;
 export const boardUrl = (base: string) => `${base}/app/?popout=section:board&bare=1`;
 export const settingsUrl = (base: string) => `${base}/app/?popout=section:settings&bare=1`;
 export const historyUrl = (base: string) => `${base}/${CHAT}#history`;

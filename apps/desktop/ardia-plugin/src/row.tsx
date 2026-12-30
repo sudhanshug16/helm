@@ -2,6 +2,7 @@ import type { ViewContext } from "ardia/ui";
 import { NativeSlot, TabRow } from "ardia/widgets";
 import { activate, list, navigate } from "ardia/tabs";
 import { chatIcon } from "./icons";
+import KeepsPress from "./press";
 import { helm } from "./store";
 import { svgImage } from "./svg";
 
@@ -54,6 +55,7 @@ export default function ChatRow(props: Props, cx: ViewContext<Props>) {
   const stale = !!tab && !!title && !tab.active && tab.title !== title && tab.title === helm.named[props.chat];
   return (
     <div class="relative w-full" onHover={hover}>
+      <KeepsPress label={title ?? tab?.title ?? "Chat"} width={helm.sidebar} />
       {stale
         ? <div class="w-full cursor-pointer" onClick={() => { void activate(props.tabId); }}>
             <TabRow {...tab} title={title} favicon={chatIcon(props.chat, title)} hoverable />
