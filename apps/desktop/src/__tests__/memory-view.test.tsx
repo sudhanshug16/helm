@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { Matter, Project } from "@helm/protocol";
+import { deriveActivityView } from "../lib/activity-tracker";
 import { applyEvent, useHelmStore, type HelmState } from "../store/useHelmStore";
 import { MemoryView, visibleMatters } from "../views/MemoryView";
 import { storeHarness } from "./helpers/store";
@@ -84,5 +85,6 @@ describe("MemoryView (Matters)", () => {
     useHelmStore.getState().navigate("board");
     useHelmStore.getState().navigate("memory");
     expect(useHelmStore.getState()).toMatchObject({ section: "settings", settingsTab: "memory" });
+    expect(deriveActivityView(useHelmStore.getState())).toMatchObject({ kind: "settings", section: "settings", title: "Settings", subtitle: "Memory" });
   });
 });

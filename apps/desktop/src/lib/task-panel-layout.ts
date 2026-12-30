@@ -17,7 +17,7 @@ export type TaskPanelPlacement = "top" | "right";
 
 export const TASK_PANEL_DOCK_KEY = "helm.chat.taskPanelDock";
 
-/** Canvas height (below the 44px ChatTabBar) from which auto-layout stacks the task panel on top. */
+/** Canvas height (below the 44px chat header) from which auto-layout stacks the task panel on top. */
 export const TASK_PANEL_TOP_MIN_HEIGHT = 940;
 
 /** Minimum canvas width for auto-layout to dock the task panel as a right sidebar. */

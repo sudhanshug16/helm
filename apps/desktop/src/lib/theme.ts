@@ -24,7 +24,6 @@ export function resolveTheme(pref: ThemePref): "dark" | "light" {
   return typeof window !== "undefined" && window.matchMedia?.("(prefers-color-scheme: light)").matches ? "light" : "dark";
 }
 
-/** Shared by the sidebar quick toggle and Settings → General. */
 export const useThemePref = create<{ theme: ThemePref; setTheme(theme: ThemePref): void }>((set) => ({
   theme: savedTheme(),
   setTheme: (theme) => set({ theme }),
@@ -32,7 +31,7 @@ export const useThemePref = create<{ theme: ThemePref; setTheme(theme: ThemePref
 
 /**
  * Mount once at the app root: applies + persists the theme, following the OS when set to System, and follows a
- * theme change made in another Helm window (the main window and its pop-outs share `localStorage`).
+ * theme change made in another Helm tab (they share `localStorage`).
  */
 export function useThemeEffect() {
   const theme = useThemePref((state) => state.theme);

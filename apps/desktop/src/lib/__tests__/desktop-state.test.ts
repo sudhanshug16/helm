@@ -7,8 +7,8 @@ import { useDeveloperMode } from "../dev-mode";
 import { applyEvent, useHelmStore } from "../../store/useHelmStore";
 import { emptyPodConfig } from "../pod-config";
 import {
-  activeProjects, activeSyncs,
-  syncedText, syncPillText, syncStatsText, taskSearch,
+  activeProjects,
+  syncedText, syncStatsText, taskSearch,
 } from "../presentation";
 
 /** A minimal in-memory Helm pod speaking the real RPC + WebSocket protocol. */
@@ -451,12 +451,12 @@ test("a dropped connection leaves no hole in a streaming reply: the pod sends it
   }
 });
 
-test("opening the app in the middle of a reply shows its beginning, and a pop-out does the same", async () => {
+test("opening the app in the middle of a reply shows its beginning, in the hidden page and in a tab", async () => {
   const pod = mockPod();
   try {
     const [threadId, runId, messageId] = [newId("thread"), newId("run"), newId("message")];
     pod.live = [{ threadId, runId, messageId, text: "The beginning, ", tools: [] }];
-    for (const popoutTarget of [null, { kind: "section", section: "agents" }] as const) {
+    for (const popoutTarget of [null, { section: "agents", key: "section:agents" }] as const) {
       useHelmStore.setState({ popoutTarget: popoutTarget as never });
       useHelmStore.getState().connect(pod.origin);
       await waitFor(() => useHelmStore.getState().mode === "live" && useHelmStore.getState().streaming[messageId], "the reply so far");
@@ -530,7 +530,6 @@ test("mesh.sync.progress events update per-peer sync state and ignore stale fram
   const first = progress({ pulledOps: 500, appliedOps: 500, percent: 17.8, updatedAt: "2026-12-08T10:00:01.000Z" });
   receive({ type: "mesh.sync.progress", progress: first });
   expect(state.syncProgress[first.peerUrl]).toEqual(first);
-  expect(activeSyncs(state.syncProgress)).toEqual([first]);
 
   const second = progress({ updatedAt: "2026-12-08T10:00:02.000Z" });
   receive({ type: "mesh.sync.progress", progress: second });
@@ -547,15 +546,14 @@ test("mesh.sync.progress events update per-peer sync state and ignore stale fram
   const done = progress({ phase: "idle", pulledOps: 2800, appliedOps: 2800, percent: 100, etaSec: 0, updatedAt: "2026-12-08T10:00:06.000Z",
     lastSyncedAt: "2026-12-08T10:00:06.000Z" });
   receive({ type: "mesh.sync.progress", progress: done });
-  expect(activeSyncs(state.syncProgress).map((p) => p.peerName)).toEqual(["laptop"]);
+  expect(state.syncProgress[first.peerUrl]?.phase).toBe("idle");
 });
 
-test("sync progress copy reads like the sidebar pill and pod rows", () => {
+test("sync progress copy reads like the pod rows", () => {
   const live = progress();
-  expect(syncPillText(live)).toBe("Syncing from jalebi · 1,420 / 2,800 ops · 50%");
   expect(syncStatsText(live)).toBe("Pulling 1,420 / 2,800 ops · 480 ops/s · ~3s left");
   expect(syncStatsText(progress({ phase: "pushing", pushedOps: 200, totalPushOps: 600, etaSec: 90 }))).toBe("Pushing 200 / 600 ops · 480 ops/s · ~2m left");
-  expect(syncPillText(progress({ phase: "connecting", percent: undefined }))).toBe("Connecting to jalebi…");
+  expect(syncStatsText(progress({ phase: "connecting", percent: undefined }))).toBe("Connecting…");
   const now = Date.parse("2026-12-08T10:00:18.000Z");
   expect(syncedText(progress({ phase: "idle", pulledOps: 2800, appliedOps: 2800, lastSyncedAt: "2026-12-08T10:00:06.000Z" }), now)).toBe("Synced · 2,800 ops · 12s ago");
   expect(syncedText(progress({ phase: "idle", pulledOps: 0, appliedOps: 0, lastSyncedAt: "2026-12-08T10:00:17.000Z" }), now)).toBe("Synced · up to date · just now");
@@ -583,7 +581,6 @@ test("connecting hydrates sync progress from mesh.sync_status, then streams live
       updatedAt: "2026-12-08T10:00:06.000Z", lastSyncedAt: "2026-12-08T10:00:06.000Z" }) });
     await waitFor(() => useHelmStore.getState().syncProgress[peerUrl]?.phase === "idle", "idle progress");
     await waitFor(() => pod.calls.filter((call) => call === "tasks.list").length > listed && useHelmStore.getState().tasks.some((task) => task.key === "T-99"), "refresh after sync");
-    expect(activeSyncs(useHelmStore.getState().syncProgress)).toEqual([]);
   } finally {
     pod.stop();
   }

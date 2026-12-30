@@ -8,7 +8,6 @@ import {
   projectThreadId,
   type AgentId,
   type AgentRole,
-  type AgentRun,
   type Matter,
   type MatterEdgeId,
   type MatterId,
@@ -17,13 +16,9 @@ import {
   type Task,
   type TaskId,
   type Thread,
-  type ThreadId,
   type ThreadMessage,
 } from "@helm/protocol";
-import { ChatTabBar } from "../components/ChatTabBar";
 import { ProjectContextPanel, mattersForProject } from "../components/ProjectContextPanel";
-import { AgentsNav } from "../components/SidebarNav";
-import { sidebarRecentChats } from "../lib/chat-list";
 import { useDeveloperMode } from "../lib/dev-mode";
 import { useHelmStore, type HelmState } from "../store/useHelmStore";
 import { AgentsView } from "../views/AgentsView";
@@ -32,7 +27,7 @@ import { SettingsLayout } from "../views/SettingsView";
 import { click, installDom, type, type TestDom } from "./helpers/dom";
 import { storeHarness } from "./helpers/store";
 
-const { renderState } = storeHarness();
+storeHarness();
 const role: AgentRole = { ...helmAgentTemplate(), id: newId("agent") as AgentId, createdAt: nowIso(), updatedAt: nowIso() };
 const at = "2026-12-26T10:00:00.000Z";
 
@@ -94,7 +89,7 @@ function makeTask(overrides: Partial<Task> = {}): Task {
   } as Task;
 }
 
-describe("Project Context Chats: Sidebar, chat-list, ChatTabBar, AgentsView & ProjectContextPanel", () => {
+describe("Project Context Chats: AgentsView & ProjectContextPanel", () => {
   let dom: TestDom;
   const initial: HelmState = { ...useHelmStore.getInitialState() };
 
@@ -106,164 +101,6 @@ describe("Project Context Chats: Sidebar, chat-list, ChatTabBar, AgentsView & Pr
     useHelmStore.setState(initial, true);
   });
   afterAll(() => dom.restore());
-
-  test("sidebarRecentChats excludes canonical project threads while keeping side chats and main unread count", () => {
-    const project = makeProject();
-    const canonical: Thread = {
-      id: projectThreadId(project.id),
-      roleId: role.id,
-      projectId: project.id,
-      title: project.name,
-      kind: "side_chat",
-      status: "active",
-      autoArchiveOnTaskLand: false,
-      unreadCount: 1,
-      createdAt: at,
-      updatedAt: "2026-12-26T10:05:00.000Z",
-    };
-    const side: Thread = {
-      id: newId("thread") as ThreadId,
-      roleId: role.id,
-      title: "Regular chat",
-      kind: "side_chat",
-      status: "active",
-      autoArchiveOnTaskLand: false,
-      unreadCount: 0,
-      createdAt: at,
-      updatedAt: "2026-12-26T10:04:00.000Z",
-    };
-    const recent = sidebarRecentChats([canonical, side]);
-    expect(recent.items.map((t) => t.id)).toEqual([side.id]);
-    expect(recent.items.some((t) => t.id === canonical.id)).toBe(false);
-  });
-
-  test("Sidebar Projects opens project chat on click, highlights active project chat, shows running/unread/memory indicators, and has Edit/Shortcut/Archive context menu", async () => {
-    const project = makeProject();
-    const other = makeProject({ name: "Billing", slug: "billing", color: "#4cb782" });
-    const projThread: Thread = {
-      id: projectThreadId(project.id),
-      roleId: role.id,
-      projectId: project.id,
-      title: project.name,
-      kind: "side_chat",
-      status: "active",
-      autoArchiveOnTaskLand: false,
-      unreadCount: 0,
-      createdAt: at,
-      updatedAt: at,
-    };
-    const otherThread: Thread = {
-      id: projectThreadId(other.id),
-      roleId: role.id,
-      projectId: other.id,
-      title: other.name,
-      kind: "side_chat",
-      status: "active",
-      autoArchiveOnTaskLand: false,
-      unreadCount: 2,
-      createdAt: at,
-      updatedAt: at,
-    };
-    const matter = makeMatter(project.id);
-    const archivedCalls: string[] = [];
-
-    useHelmStore.setState({
-      mode: "live",
-      section: "board",
-      roles: [role],
-      defaultRoleId: role.id,
-      projects: [project, other],
-      threads: [projThread, otherThread],
-      matters: [matter],
-      runs: [],
-      archiveProject: (async (id: ProjectId) => {
-        archivedCalls.push(id);
-        return { ...project, archivedAt: nowIso() };
-      }) as HelmState["archiveProject"],
-    });
-
-    const { container } = await dom.mount(<AgentsNav />);
-    const projBtn = container.querySelector<HTMLButtonElement>(`[data-sidebar-project="${project.id}"]`)!;
-    expect(projBtn).toBeTruthy();
-    // Memory count shown when idle and read
-    expect(projBtn.textContent).toContain("1");
-    // Other project shows unread indicator
-    const otherBtn = container.querySelector<HTMLButtonElement>(`[data-sidebar-project="${other.id}"]`)!;
-    expect(otherBtn.querySelector('[aria-label="Unread"]')).toBeTruthy();
-
-    // Clicking project opens its canonical project chat in Agents view and highlights the sidebar row
-    await click(projBtn);
-    expect(useHelmStore.getState()).toMatchObject({ section: "agents", threadId: projThread.id });
-    expect(container.querySelector(`[data-sidebar-project="${project.id}"]`)?.getAttribute("aria-current")).toBe("page");
-
-    // Running state replaces memory count with live spinner
-    await act(async () => {
-      useHelmStore.setState({
-        runs: [{ id: newId("run"), threadId: projThread.id, agentId: role.id, status: "running", startedAt: at } as unknown as AgentRun],
-      });
-    });
-    expect(container.querySelector(`[data-sidebar-project="${project.id}"] .animate-spin`)).toBeTruthy();
-
-    // Right-click menu exposes Edit project, Set shortcut…, and Archive project
-    await act(async () => {
-      projBtn.parentElement!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
-    });
-    const menu = container.querySelector("[data-sidebar-menu]")!;
-    expect(menu.textContent).toContain("Edit project");
-    expect(menu.textContent).toContain("Set shortcut");
-    expect(menu.textContent).toContain("Archive project");
-
-    const editBtn = [...menu.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes("Edit project"))!;
-    await click(editBtn);
-    expect(useHelmStore.getState().projectModal).toEqual({ mode: "edit", id: project.id });
-
-    // Reopen context menu and click Archive project
-    await act(async () => {
-      projBtn.parentElement!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
-    });
-    const archiveBtn = [...container.querySelectorAll<HTMLButtonElement>("[data-sidebar-menu] button")].find((b) => b.textContent?.includes("Archive project"))!;
-    await click(archiveBtn);
-    expect(archivedCalls).toEqual([project.id]);
-  });
-
-  test("ChatTabBar renders ProjectDot for idle project chat tabs", () => {
-    const project = makeProject({ color: "#eb5757" });
-    const projThread: Thread = {
-      id: projectThreadId(project.id),
-      roleId: role.id,
-      projectId: project.id,
-      title: project.name,
-      kind: "side_chat",
-      status: "active",
-      autoArchiveOnTaskLand: false,
-      unreadCount: 0,
-      createdAt: at,
-      updatedAt: at,
-    };
-    renderState({ projects: [project] });
-    const html = renderToStaticMarkup(
-      <ChatTabBar
-        tabs={[projThread]}
-        activeThreadId={projThread.id}
-        draft={false}
-        totalChats={1}
-        unreadCount={0}
-        allChatsOpen={false}
-        onToggleAllChats={() => {}}
-        titleOf={(t) => t.title}
-        liveThreadIds={new Set()}
-        t3LiveThreadIds={new Set()}
-        waitingThreadIds={new Set()}
-        onSelectTab={() => {}}
-        onCloseTab={() => {}}
-        onNewChat={() => {}}
-        showSession={false}
-        onToggleSession={() => {}}
-        liveSessionCount={0}
-      />,
-    );
-    expect(html).toContain("#eb5757");
-  });
 
   test("AgentsView renders Project Context Chat header (no Link task), auto-expands ProjectContextPanel at 0 messages, collapses when messages exist, and supports memory CRUD + active tasks", async () => {
     const project = makeProject();

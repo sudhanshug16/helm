@@ -165,9 +165,9 @@ describe("SettingsView", () => {
   test("renders every sub-page, one at a time (including Harnesses & Runs in Developer Mode)", () => {
     useDeveloperMode.getState().setDeveloperMode(true);
     const pages: Record<string, string> = {
-      general: "Appearance", habits: "added directly to every Helm agent&#x27;s context", memory: "Search what Helm remembers", shortcuts: "Workspace &amp; sites", quiet: "Let urgent requests break through", permissions: "OS and per-site browser permissions", dictation: "Voice Dictation (System-Wide)", browser: "Ad Blocker &amp; Chrome Extensions", pods: "Pods &amp; browser routing", hub: "API Proxy", integrations: "Routing rules", skills: "New skill", harnesses: "ACP harnesses", secrets: "Import history", updates: "Check now",
+      general: "Appearance", habits: "added directly to every Helm agent&#x27;s context", memory: "Search what Helm remembers", quiet: "Let urgent requests break through", permissions: "OS and per-site browser permissions", dictation: "Voice Dictation (System-Wide)", pods: "Pods &amp; browser routing", hub: "API Proxy", integrations: "Routing rules", skills: "New skill", harnesses: "ACP harnesses", secrets: "Import history", updates: "Check now",
     };
-    expect(SETTINGS_TABS.map((tab) => tab.id)).toEqual(["general", "habits", "memory", "shortcuts", "quiet", "permissions", "dictation", "browser", "pods", "hub", "integrations", "skills", "harnesses", "secrets", "updates"]);
+    expect(SETTINGS_TABS.map((tab) => tab.id)).toEqual(["general", "habits", "memory", "quiet", "permissions", "dictation", "pods", "hub", "integrations", "skills", "harnesses", "secrets", "updates"]);
     for (const tab of SETTINGS_TABS) {
       const html = renderToStaticMarkup(<SettingsLayout tab={tab.id} onSelect={() => {}} />);
       expect(html).toContain(pages[tab.id]!);

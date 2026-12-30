@@ -23,7 +23,6 @@ import {
   type PointChatMessage,
   type PointChatSnapshot,
 } from "./point-context";
-import { ASK_SPLIT_RATIO } from "./split-tabs";
 import { addOpenChatTab, writeOpenChatTabs } from "./open-chat-tabs";
 import { chatIdFor, postMessage } from "./post-message";
 import { noteDiagnostic } from "./renderer-diagnostics";
@@ -65,7 +64,7 @@ export async function syncPointAsk(config: PointAskConfig = readPointAskConfig()
   return lastRegistration;
 }
 
-/** Command Palette / Settings: open the pointing overlay. */
+/** Settings: open the pointing overlay. */
 export async function startPointAsk(): Promise<void> {
   const api = getDesktopBridge()?.pointAsk;
   if (!api) throw new Error("Point & Ask needs Helm Desktop.");
@@ -255,44 +254,11 @@ export async function submitPointAsk(payload: DesktopPointAskSubmit): Promise<vo
       const { thread } = await store.call("threads.create", { id: chatIdFor(messageId), kind: "side_chat", title });
       useHelmStore.setState((current) => ({ threads: upsert(current.threads, thread) }));
       session.threadId = thread.id;
-      // Pair conversations started on a Helm Browser tab, Web App, or Studio App right beside the page/app
-      // in a first-class Split Tab (separable, swappable, resizable, splittable with anything else).
-      // Questions asked on Helm internal pages (Board, Settings, Clips…) or outside Helm remain standalone chats.
-      if (target?.source === "helm-tab") {
-        if (target.appId) {
-          store.splitWith(
-            { kind: "app", appId: target.appId },
-            { kind: "chat", threadId: thread.id },
-            { ratio: ASK_SPLIT_RATIO, activeSide: "right", activate: true },
-          );
-        } else if (target.tabId !== undefined) {
-          store.splitWith(
-            { kind: "tab", tabId: target.tabId },
-            { kind: "chat", threadId: thread.id },
-            { ratio: ASK_SPLIT_RATIO, activeSide: "right", activate: true },
-          );
-        }
-      } else if (
-        target?.source === "helm-shell"
-        && store.section === "apps"
-        && store.appsMode === "apps"
-        && store.viewDetail?.section === "apps"
-        && store.viewDetail.entityId.startsWith("app_")
-      ) {
-        store.splitWith(
-          { kind: "studio", studioAppId: store.viewDetail.entityId, ...(store.viewDetail.title ? { title: store.viewDetail.title } : {}) },
-          { kind: "chat", threadId: thread.id },
-          { ratio: ASK_SPLIT_RATIO, activeSide: "right", activate: true },
-        );
-      } else {
-        // Standalone chat (Board, Settings, Clips, Chat, or external OS app): put right at the top of the sidebar.
-        store.prependNewSidebarWork(`chat:${thread.id}`);
-        useHelmStore.setState((current) => {
-          const openChatTabs = addOpenChatTab(current.openChatTabs, thread.id);
-          if (openChatTabs !== current.openChatTabs) writeOpenChatTabs(openChatTabs);
-          return { openChatTabs };
-        });
-      }
+      useHelmStore.setState((current) => {
+        const openChatTabs = addOpenChatTab(current.openChatTabs, thread.id);
+        writeOpenChatTabs(openChatTabs);
+        return { openChatTabs };
+      });
     }
     const stored = await uploading;
     const attachments: Attachment[] = stored ? [stored] : screenshot ? [{

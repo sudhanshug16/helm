@@ -1,10 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { AppIdSchema, type AppId, type PageId, type StudioAppSummary } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
-import { SplitDivider, SplitPaneBody, useAutoHideSidebarForSplit } from "../../components/SplitStage";
-import { cx, openInHelm, Spinner } from "../../components/ui";
-import { isBrowserTab } from "../../lib/browser-tab-flag";
-import { findSplitForKey, otherSplitSide, splitPaneKey, splitSideOfKey } from "../../lib/split-tabs";
+import { openInHelm, Spinner } from "../../components/ui";
 import { errorText, useHelmStore } from "../../store/useHelmStore";
 import { type StudioApi, studioApi, type StudioGetResult } from "./api";
 import { clearAskDrafts } from "./ask";
@@ -35,14 +32,11 @@ export interface StudioWorkspaceProps {
  * Apps section.
  */
 export function StudioWorkspace({ onFocusModeChange, api: apiProp, initial }: StudioWorkspaceProps = {}) {
-  const { callSystem, pod, servers, webApps, setViewDetail, openWebApp, openSettings, studioLink, clearStudioLink, splitGroups, focusSplitSide, setSplitGroupRatio, popoutTarget } = useHelmStore(useShallow((s) => ({
+  const { callSystem, pod, servers, webApps, setViewDetail, openSettings, studioLink, clearStudioLink } = useHelmStore(useShallow((s) => ({
     callSystem: s.callSystem, pod: s.origin, servers: s.mcpServers, webApps: s.webApps,
-    setViewDetail: s.setViewDetail, openWebApp: s.openWebApp, openSettings: s.openSettings,
+    setViewDetail: s.setViewDetail, openSettings: s.openSettings,
     studioLink: s.studioLink, clearStudioLink: s.clearStudioLink,
-    splitGroups: s.splitGroups, focusSplitSide: s.focusSplitSide, setSplitGroupRatio: s.setSplitGroupRatio,
-    popoutTarget: s.popoutTarget,
   })));
-  const splitContainerRef = useRef<HTMLDivElement>(null);
   const api = useMemo(() => apiProp ?? studioApi(callSystem), [apiProp, callSystem]);
   const [apps, setApps] = useState<StudioAppSummary[] | undefined>(initial?.apps);
   const [listError, setListError] = useState<string>();
@@ -143,85 +137,25 @@ export function StudioWorkspace({ onFocusModeChange, api: apiProp, initial }: St
     refresh();
   };
 
-  const studioSplit = useMemo(
-    () => (open && !popoutTarget ? findSplitForKey(splitGroups, `studio:${open.draft.id}`) : undefined),
-    [open, popoutTarget, splitGroups],
-  );
-  useAutoHideSidebarForSplit(Boolean(studioSplit));
-
-  if (open) {
-    const studioSide = studioSplit ? (splitSideOfKey(studioSplit, `studio:${open.draft.id}`) ?? "left") : "left";
-    const peerSide = otherSplitSide(studioSide);
-    const peerPane = studioSplit ? studioSplit[peerSide] : undefined;
-    const studioActive = studioSplit ? studioSplit.activeSide === studioSide : false;
-    const peerActive = studioSplit ? studioSplit.activeSide === peerSide : false;
-    const studioFraction = studioSplit ? (studioSide === "left" ? studioSplit.ratio : 1 - studioSplit.ratio) : 1;
-    const peerFraction = 1 - studioFraction;
-
-    return <div
-      ref={splitContainerRef}
-      data-split-stage={studioSplit?.id}
-      className={cx("flex min-h-0 min-w-0 flex-1 overflow-hidden", studioSplit && studioSide === "right" ? "flex-row-reverse" : "flex-row")}
-    >
-      <section
-        data-split-pane={studioSplit ? studioSide : undefined}
-        data-split-pane-key={studioSplit ? `studio:${open.draft.id}` : undefined}
-        data-split-active={studioSplit && studioActive ? "true" : undefined}
-        style={studioSplit ? { flexBasis: `${(studioFraction * 100).toFixed(2)}%` } : undefined}
-        onMouseDownCapture={studioSplit && !studioActive ? () => focusSplitSide(studioSplit.id, studioSide) : undefined}
-        className={cx(
-          "relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden",
-          studioSplit && "min-w-[260px]",
-          studioSplit && studioActive && "shadow-[inset_0_2px_0_var(--c-info)]",
-        )}
-      >
-        <StudioEditor key={open.draft.id} api={api} pod={pod} initial={open} apps={apps ?? []} servers={servers}
-          sites={webApps.map((w) => ({ id: w.id, name: w.name }))}
-          onBack={() => { setOpen(undefined); refresh(); }}
-          onDeleted={() => { clearAskDrafts(pod, open.draft.id); setOpen(undefined); refresh(); }}
-          onChanged={(summary) => {
-            setTitle(summary.name);
-            setApps((list) => list?.map((a) => (a.id === summary.id ? summary : a)));
-          }}
-          openSite={(siteId) => {
-            const site = webApps.find((w) => w.id === siteId);
-            if (!site) return false;
-            if (isBrowserTab()) void openInHelm(site.url).catch((error) => useHelmStore.getState().notify(errorText(error)));
-            else openWebApp(siteId);
-            return true;
-          }}
-          openIntegrations={() => openSettings("integrations")}
-          editorInitial={{
-            ...initial?.editor, ...(edit ? { mode: "edit" as const } : {}), ...(initial?.now ? { now: initial.now } : {}),
-            ...(linkPage?.appId === open.draft.id && open.draft.pages[linkPage.pageId] ? { pageId: linkPage.pageId } : {}),
-          }} />
-      </section>
-      {studioSplit && peerPane && (
-        <>
-          <SplitDivider
-            containerRef={splitContainerRef}
-            ratio={studioSplit.ratio}
-            inverted={studioSide === "right"}
-            onChangeRatio={(next) => setSplitGroupRatio(studioSplit.id, next)}
-          />
-          <section
-            key={splitPaneKey(peerPane)}
-            data-split-pane={peerSide}
-            data-split-pane-key={splitPaneKey(peerPane)}
-            data-split-active={peerActive ? "true" : undefined}
-            style={{ flexBasis: `${(peerFraction * 100).toFixed(2)}%` }}
-            onMouseDownCapture={!peerActive ? () => focusSplitSide(studioSplit.id, peerSide) : undefined}
-            className={cx(
-              "relative flex min-h-0 min-w-[260px] flex-1 flex-col overflow-hidden",
-              peerActive && "shadow-[inset_0_2px_0_var(--c-info)]",
-            )}
-          >
-            <SplitPaneBody group={studioSplit} side={peerSide} pane={peerPane} isActive={peerActive} />
-          </section>
-        </>
-      )}
-    </div>;
-  }
+  if (open) return <StudioEditor key={open.draft.id} api={api} pod={pod} initial={open} apps={apps ?? []} servers={servers}
+    sites={webApps.map((w) => ({ id: w.id, name: w.name }))}
+    onBack={() => { setOpen(undefined); refresh(); }}
+    onDeleted={() => { clearAskDrafts(pod, open.draft.id); setOpen(undefined); refresh(); }}
+    onChanged={(summary) => {
+      setTitle(summary.name);
+      setApps((list) => list?.map((a) => (a.id === summary.id ? summary : a)));
+    }}
+    openSite={(siteId) => {
+      const site = webApps.find((w) => w.id === siteId);
+      if (!site) return false;
+      void openInHelm(site.url).catch((error) => useHelmStore.getState().notify(errorText(error)));
+      return true;
+    }}
+    openIntegrations={() => openSettings("integrations")}
+    editorInitial={{
+      ...initial?.editor, ...(edit ? { mode: "edit" as const } : {}), ...(initial?.now ? { now: initial.now } : {}),
+      ...(linkPage?.appId === open.draft.id && open.draft.pages[linkPage.pageId] ? { pageId: linkPage.pageId } : {}),
+    }} />;
 
   return <div className="relative flex min-h-0 flex-1 flex-col">
     {openError && <p className="mx-auto mt-4 w-full max-w-[880px] px-6 text-sm text-bad" role="alert">{openError}</p>}

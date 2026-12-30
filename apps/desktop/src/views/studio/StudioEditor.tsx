@@ -1,9 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore, type DragEvent, type ReactNode } from "react";
 import {
-  ArrowDown, ArrowUp, Columns2, Copy, Check, ChevronDown, ChevronLeft, ChevronRight, CloudOff, Database, Ellipsis, Eye, FileText, GripVertical, History, House, Pencil, Plus, Radio,
+  ArrowDown, ArrowUp, Copy, Check, ChevronDown, ChevronLeft, ChevronRight, CloudOff, Database, Ellipsis, Eye, FileText, GripVertical, History, House, Pencil, Plus, Radio,
   Rocket, Sparkles, Trash2, TriangleAlert, Undo2,
 } from "lucide-react";
-import { useShallow } from "zustand/react/shallow";
 import {
   type AppDoc,
   type AppId,
@@ -21,9 +20,6 @@ import {
   validateApp,
 } from "@helm/protocol";
 import { cx, Modal, Spinner } from "../../components/ui";
-import { SidebarDrawerTrigger } from "../../components/WorkSidebar";
-import { isMac } from "../../lib/presentation";
-import { findSplitForKey, otherSplitSide, splitSideOfKey } from "../../lib/split-tabs";
 import { useHelmStore } from "../../store/useHelmStore";
 import type { StudioApi, StudioGetResult } from "./api";
 import { type Anchor, anchorKey, attachmentTarget, pageChat, useAsk, working } from "./ask";
@@ -465,31 +461,9 @@ export function StudioEditor(props: EditorProps) {
   appNames[activeDoc.id] = activeDoc.name;
   const siteNames = Object.fromEntries(props.sites.map((s) => [s.id, s.name]));
 
-  const { studioAskOpen, studioSplitKind, isPopout } = useHelmStore(useShallow((s) => {
-    if (s.popoutTarget) return { studioAskOpen: false, studioSplitKind: undefined, isPopout: true };
-    const hit = findSplitForKey(s.splitGroups, `studio:${draft.id}`);
-    if (!hit) return { studioAskOpen: false, studioSplitKind: undefined, isPopout: false };
-    const side = splitSideOfKey(hit, `studio:${draft.id}`);
-    if (!side) return { studioAskOpen: false, studioSplitKind: undefined, isPopout: false };
-    const peer = hit[otherSplitSide(side)];
-    return {
-      studioAskOpen: peer.kind === "chat" || peer.kind === "draft",
-      studioSplitKind: peer.kind,
-      isPopout: false,
-    };
-  }));
-  const studioPickerOpen = studioSplitKind === "picker";
-  const toggleStudioAsk = () => {
-    useHelmStore.getState().openAskSplitForTarget({ kind: "studio", studioAppId: draft.id, title: draft.name });
-  };
-  const toggleStudioSplit = () => {
-    useHelmStore.getState().openSplitPicker({ kind: "studio", studioAppId: draft.id, title: draft.name });
-  };
-
   return <div ref={rootRef} onKeyDown={onKeyDown} className="@container/studio relative flex min-h-0 flex-1 flex-col bg-canvas" data-studio-editor data-studio-mode={mode}>
-    <header data-drag-region className="flex h-[44px] shrink-0 items-center gap-1.5 border-b border-line px-3 @max-[560px]/studio:px-2">
-      <SidebarDrawerTrigger />
-      <button type="button" data-no-drag className="no-drag btn btn-ghost h-7 gap-0.5 pr-2 pl-1 text-fg-2" onClick={async () => {
+    <header className="flex h-[44px] shrink-0 items-center gap-1.5 border-b border-line px-3 @max-[560px]/studio:px-2">
+      <button type="button" className="btn btn-ghost h-7 gap-0.5 pr-2 pl-1 text-fg-2" onClick={async () => {
         await controller.settled();
         if (controller.getSnapshot().offline) switchMode("edit");
         else props.onBack();
@@ -497,7 +471,7 @@ export function StudioEditor(props: EditorProps) {
         <ChevronLeft size={15} /><span className="@max-[720px]/studio:hidden">Apps</span>
       </button>
       <span aria-hidden className="mx-0.5 h-4 w-px bg-line @max-[560px]/studio:hidden" />
-      <div data-drag-region className="flex min-w-0 flex-1 items-center gap-1.5">
+      <div className="flex min-w-0 flex-1 items-center gap-1.5">
       <AppName doc={activeDoc} onRename={mode === "edit" ? (name) => apply([{ op: "setApp", name }], `Rename App to “${name}”`) : undefined} />
       <ChevronRight size={14} className="shrink-0 text-fg-3 @max-[720px]/studio:hidden" aria-hidden />
       <PagePicker doc={activeDoc} current={currentPageId} mode={mode} unreachable={mode === "edit" ? unreachable : []}
@@ -508,7 +482,7 @@ export function StudioEditor(props: EditorProps) {
         }}
         onSettings={setManagePage} />
       </div>
-      <div data-drag-region className="ml-auto flex shrink-0 items-center gap-1.5">
+      <div className="ml-auto flex shrink-0 items-center gap-1.5">
         {mode === "edit" && <SaveStatus state={state} onRetry={() => controller.retry()} />}
         {sampleMode
           ? <span role="note" className="pill pill-warn h-[22px] gap-1 rounded-full px-2" title="Edit and Preview use sample rows. Actions are simulated.">
@@ -527,40 +501,9 @@ export function StudioEditor(props: EditorProps) {
         </div>
         {mode === "edit" && <button type="button" className="icon-btn @max-[560px]/studio:hidden" aria-label={state.undo.length ? `Undo: ${state.undo.at(-1)?.label}` : "Nothing to undo"} title={state.undo.length ? `Undo: ${state.undo.at(-1)?.label} (⌘Z)` : "Nothing to undo"}
           disabled={!state.undo.length} onClick={() => void controller.undo()}><Undo2 size={15} /></button>}
-        {!isPopout && (!studioSplitKind || studioPickerOpen) && (
-          <button
-            type="button"
-            data-no-drag
-            data-toolbar-split-view
-            aria-pressed={studioPickerOpen}
-            title={studioPickerOpen ? "Cancel split view" : `Open in split view (${isMac ? "⇧⌘\\" : "Ctrl+Shift+\\"})`}
-            onClick={toggleStudioSplit}
-            className={cx(
-              "no-drag inline-flex h-[26px] shrink-0 items-center gap-1 rounded-[6px] border px-2 text-xs font-medium transition-colors",
-              studioPickerOpen
-                ? "border-[color-mix(in_srgb,var(--c-info)_42%,transparent)] bg-[color-mix(in_srgb,var(--c-info)_14%,transparent)] text-info"
-                : "border-line-2 bg-surface text-fg-2 hover:bg-hover hover:text-fg",
-            )}
-          >
-            <Columns2 size={12} className={studioPickerOpen ? "text-info" : "text-fg-3"} />
-            <span className="@max-[720px]/studio:hidden">Split</span>
-          </button>
-        )}
-        <button
-          type="button"
-          data-no-drag
-          data-studio-ask-helm
-          aria-pressed={studioAskOpen}
-          title={studioAskOpen ? "Hide Ask Helm" : "Ask Helm about this app"}
-          onClick={toggleStudioAsk}
-          className={cx(
-            "no-drag inline-flex h-[26px] shrink-0 items-center gap-1 rounded-[6px] border px-2 text-xs font-medium transition-colors",
-            studioAskOpen
-              ? "border-[color-mix(in_srgb,var(--c-info)_42%,transparent)] bg-[color-mix(in_srgb,var(--c-info)_14%,transparent)] text-info"
-              : "border-line-2 bg-surface text-fg-2 hover:bg-hover hover:text-fg",
-          )}
-        >
-          <Sparkles size={12} className={studioAskOpen ? "text-info" : "text-fg-3"} />
+        <button type="button" data-studio-ask-helm title="Ask Helm in a new chat" onClick={() => useHelmStore.getState().startNewChat()}
+          className="inline-flex h-[26px] shrink-0 items-center gap-1 rounded-[6px] border border-line-2 bg-surface px-2 text-xs font-medium text-fg-2 transition-colors hover:bg-hover hover:text-fg">
+          <Sparkles size={12} className="text-fg-3" />
           <span className="@max-[720px]/studio:hidden">Ask Helm</span>
         </button>
         {sampleMode && !linkedApp && <button type="button" className={cx("btn h-7 @max-[480px]/studio:hidden", state.summary.hasUnpublishedChanges || state.summary.publishedRevision === null ? "btn-primary" : "")}

@@ -1,13 +1,11 @@
 import { useCallback, useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
-import { Activity, Archive, ArchiveRestore, ArrowUpRight, Bell, Boxes, Brain, Check, CheckCheck, ChevronDown, ChevronUp, Columns2, FolderOpen, GitBranch, GitPullRequest, Link2, ListChecks, ListFilter, ListTodo, MessageSquare, PanelTop, Pencil, PinOff, Plus, Search, Sparkles, SquareKanban, X } from "lucide-react";
+import { Activity, Archive, ArchiveRestore, ArrowUpRight, Bell, Boxes, Brain, Check, CheckCheck, ChevronDown, ChevronUp, FolderOpen, GitBranch, GitPullRequest, Link2, ListChecks, ListFilter, ListTodo, MessageSquare, Pencil, Plus, Search, Sparkles, SquareKanban, X } from "lucide-react";
 import { isCanonicalProjectThread, isPRReadyToShip, isTerminalRunStatus, type Attachment, type Project, type ThreadSearchHit, type AgentRole, type Task, type Thread, type ThreadBulkAction, type ThreadId, type ThreadMessage, type MessageDelivery, type MessageId } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { CopyDebugLinkButton } from "../components/CopyDebugLinkButton";
 import { AgentForm } from "../components/AgentForm";
 import { BrowseChat } from "../components/BrowseChat";
 import { ChatPane, composerDraftKey } from "../components/ChatPane";
-import { ChatTabBar } from "../components/ChatTabBar";
-import { isBrowserTab } from "../lib/browser-tab-flag";
 import { countLiveSessionItems, LiveSessionRail } from "../components/LiveSessionRail";
 import { mattersForProject, ProjectContextPanel, useProjectMatters } from "../components/ProjectContextPanel";
 import { ReadOnlyComposerBar } from "../components/ReadOnlyComposerBar";
@@ -17,7 +15,6 @@ import { TaskLinkPicker } from "../components/TaskLinkPicker";
 import { TaskStatusMenu } from "../components/TaskStatusMenu";
 import { ThreadLinksBar } from "../components/ThreadLinksBar";
 import { ChatWelcome, useThreadRead, type StarterPrompt } from "../components/ThreadMessages";
-import { SidebarDrawerTrigger } from "../components/WorkSidebar";
 import { cx, EmptyState, Pill, RoleAvatar, Segmented, Spinner, useAction, ViewHeader, type ComposerSeed } from "../components/ui";
 import { T3StatusPill } from "../components/T3Status";
 import { WaitingPill } from "../components/WaitingPill";
@@ -27,12 +24,9 @@ import {
 } from "../lib/chat-list";
 import { useIsDeveloperMode } from "../lib/dev-mode";
 import { CHAT_SEARCH_DRAFT, useDraft } from "../lib/drafts";
-import { resolveOpenChatTabs } from "../lib/open-chat-tabs";
-import { resolvePlaceSlots, slotIndexOfPlace, type PlaceKey } from "../lib/places";
 import { chatIdFor, postMessage } from "../lib/post-message";
-import { dateTime, isMac, shortTime, taskStatuses } from "../lib/presentation";
-import { MAIN_CHAT_DRAFT_ID } from "../lib/split-tabs";
-import { isT3WatchLive, liveT3ThreadIds, primaryT3Watch, t3WatchesForThread, t3WatchPhase, t3WatchShortLabel, waitingT3ThreadIds } from "../lib/t3-watches";
+import { dateTime, shortTime, taskStatuses } from "../lib/presentation";
+import { isT3WatchLive, liveT3ThreadIds, primaryT3Watch, t3WatchesForThread, t3WatchPhase, t3WatchShortLabel } from "../lib/t3-watches";
 import { linksForTask, linksForThread, visibleThreadLinks } from "../lib/thread-links";
 import {
   autoTaskPanelPlacement,
@@ -99,13 +93,13 @@ export function saveActivityFilter(value: ChatActivityFilter): void {
 }
 
 /** Width & height of an element, tracked with ResizeObserver (SSR / before layout: sensible viewport defaults). */
-function useElementSize<T extends HTMLElement>(isPopout = false) {
+function useElementSize<T extends HTMLElement>() {
   // A callback ref: the measured element may mount after this view does (e.g. once Helm is set up).
   const [node, setNode] = useState<T | null>(null);
   const [size, setSize] = useState(() =>
     typeof window === "undefined"
       ? { width: 1280, height: 1040 }
-      : { width: Math.max(0, window.innerWidth - (isPopout ? 0 : 220)), height: Math.max(0, window.innerHeight - 44) },
+      : { width: window.innerWidth, height: Math.max(0, window.innerHeight - 44) },
   );
   useEffect(() => {
     if (!node) return;
@@ -119,7 +113,7 @@ function useElementSize<T extends HTMLElement>(isPopout = false) {
       const onResize = () => {
         const next = node.getBoundingClientRect();
         if (next.width > 0 || next.height > 0) sync(next.width, next.height);
-        else sync(Math.max(0, window.innerWidth - (isPopout ? 0 : 220)), Math.max(0, window.innerHeight - 44));
+        else sync(window.innerWidth, Math.max(0, window.innerHeight - 44));
       };
       window.addEventListener("resize", onResize);
       return () => window.removeEventListener("resize", onResize);
@@ -129,7 +123,7 @@ function useElementSize<T extends HTMLElement>(isPopout = false) {
     });
     observer.observe(node);
     return () => observer.disconnect();
-  }, [node, isPopout]);
+  }, [node]);
   return [setNode, size] as const;
 }
 
@@ -189,7 +183,6 @@ export const agentStarterPrompts: readonly StarterPrompt[] = [
   { label: "What needs my attention?", icon: Bell },
   { label: "Give me a status update", prompt: "Give me a quick status update on what you’re working on.", icon: Activity },
   { label: "Review my open tasks", prompt: "Review my open tasks and suggest what to tackle next.", icon: ListTodo },
-  { label: "What can you help me with?", icon: Sparkles },
 ];
 
 /** Starter chips for a Project Context Chat with no messages yet. */
@@ -199,41 +192,7 @@ export const projectStarterPrompts: readonly StarterPrompt[] = [
   { label: "Remember a key detail", prompt: "Remember this for this project: ", icon: Sparkles },
 ];
 
-function PinChatTopBarButton({ thread, project, title }: { thread: Thread; project?: Project; title: string }) {
-  const { pinnedPlaces, webApps, projects, sidebarOrder, threads, pinPlace, unpinPlace, notify } = useHelmStore(useShallow((s) => ({
-    pinnedPlaces: s.pinnedPlaces,
-    webApps: s.webApps,
-    projects: s.projects,
-    sidebarOrder: s.sidebarOrder,
-    threads: s.threads,
-    pinPlace: s.pinPlace,
-    unpinPlace: s.unpinPlace,
-    notify: s.notify,
-  })));
-  const placeKey: PlaceKey = project && isCanonicalProjectThread(thread) ? `project:${project.id}` : `chat:${thread.id}`;
-  const label = project && isCanonicalProjectThread(thread) ? project.name : title;
-  const slots = resolvePlaceSlots(pinnedPlaces, webApps, projects, sidebarOrder, threads);
-  const pinned = slotIndexOfPlace(slots, placeKey) >= 0;
-  return <button
-    type="button"
-    data-chat-pin-top-bar={thread.id}
-    aria-pressed={pinned}
-    aria-label={pinned ? "Remove from top bar" : "Pin to top bar"}
-    title={pinned ? "Remove from top bar" : "Pin chat to top bar"}
-    onClick={() => {
-      if (pinned) unpinPlace(placeKey, label);
-      else {
-        pinPlace(placeKey);
-        notify(`Pinned ${label} to top bar`);
-      }
-    }}
-    className={cx("icon-btn size-7", pinned && "bg-active text-info")}
-  >
-    {pinned ? <PinOff size={13} /> : <PanelTop size={13} />}
-  </button>;
-}
-
-function ChatCanvas({ canvasRef, role, thread, project, projectMemoryCount = 0, projectContextExpanded = false, loadingProjectMemories = false, onToggleProjectContext, onEditProject, onOpenProjectTask, draft = false, onFork, onForkThread, onUnarchive, isMain, onNewChat, onStarted, onStartDraft, linkedTask, taskExpanded = false, taskPlacement = "top", canDockTaskRight = true, onToggleTask, onToggleTaskPlacement, onOpenTaskSheet, onOpenTaskBoard, activityFilter, onToggleActivityFilter, headerLeft, sessionButton }: {
+function ChatCanvas({ canvasRef, role, thread, project, projectMemoryCount = 0, projectContextExpanded = false, loadingProjectMemories = false, onToggleProjectContext, onEditProject, onOpenProjectTask, draft = false, onFork, onForkThread, onUnarchive, isMain, onNewChat, onStarted, onStartDraft, linkedTask, taskExpanded = false, taskPlacement = "top", canDockTaskRight = true, onToggleTask, onToggleTaskPlacement, onOpenTaskSheet, onOpenTaskBoard, activityFilter, onToggleActivityFilter, sessionButton }: {
   canvasRef?: (node: HTMLElement | null) => void;
   role?: AgentRole; thread?: Thread; onFork: (message: ThreadMessage) => Promise<unknown>;
   /** The open project when viewing a Project Context Chat (`thread.projectId`). */
@@ -268,7 +227,6 @@ function ChatCanvas({ canvasRef, role, thread, project, projectMemoryCount = 0, 
   onStartDraft?: (content: string, message: string, attachments: Attachment[] | undefined, messageId: MessageId) => Promise<unknown>;
   activityFilter: ChatActivityFilter;
   onToggleActivityFilter: () => void;
-  headerLeft?: ReactNode;
   sessionButton?: ReactNode;
 }) {
   const { call, callSystem, messageId } = useHelmStore(useShallow((state) => ({
@@ -292,7 +250,6 @@ function ChatCanvas({ canvasRef, role, thread, project, projectMemoryCount = 0, 
   const taskId = draft ? undefined : thread?.taskId;
   const archived = thread?.status === "archived";
   const isPrimaryTaskChat = Boolean(linkedTask && thread && (thread.kind === "task_thread" || linkedTask.threadId === thread.id));
-  const bare = isBrowserTab();
   const rawTitle = draft ? "New chat" : project ? project.name : isMain || !thread ? "Chat"
     : isPrimaryTaskChat && linkedTask ? linkedTask.title
     : chatLabel(thread, firstMessage, linkedTask).title;
@@ -317,7 +274,7 @@ function ChatCanvas({ canvasRef, role, thread, project, projectMemoryCount = 0, 
       {project.description || "Ask anything about this project, remember key details, or spin off tracked tasks."}
     </ChatWelcome>
     : <ChatWelcome slug={role.slug} title="How can I help?"
-      prompts={thread?.status === "archived" ? undefined : bare ? agentStarterPrompts.slice(0, 3) : agentStarterPrompts} onPrompt={(text) => setSeed({ text, nonce: Date.now() })}
+      prompts={thread?.status === "archived" ? undefined : agentStarterPrompts} onPrompt={(text) => setSeed({ text, nonce: Date.now() })}
       footer={!thread && !draft && <button type="button" className="btn btn-ghost h-7 px-2.5 text-xs text-fg-3" onClick={onNewChat}><Plus size={12} /> New chat</button>}>
       Ask a question, pick up a project or start something new.
     </ChatWelcome>);
@@ -340,7 +297,7 @@ function ChatCanvas({ canvasRef, role, thread, project, projectMemoryCount = 0, 
     docked={taskDockedTop || showProjectPanel}
     hideRoutineTools={activityFilter === "clean"}
     centeredWelcome={draft}
-    belowWelcome={bare && draft ? <BrowseChat draftKey={composerDraftKey(undefined, "draft")!} /> : undefined}
+    belowWelcome={draft ? <BrowseChat draftKey={composerDraftKey(undefined, "draft")!} /> : undefined}
     readOnlyBar={archived && thread ? <ReadOnlyComposerBar kind="archived" forkLabel="Fork to new chat"
       onFork={() => onForkThread(thread)} onUnarchive={() => onUnarchive(thread)} /> : undefined}
     placeholder={archived ? "This thread is archived" : project ? `Message ${project.name}…` : "Message Helm…"}
@@ -352,9 +309,7 @@ function ChatCanvas({ canvasRef, role, thread, project, projectMemoryCount = 0, 
       <EmptyState icon={MessageSquare} title="Chat">Connect Helm to start chatting.</EmptyState>
     </div>;
   return <section ref={canvasRef} data-chat-canvas className="flex min-h-0 min-w-0 flex-1 flex-col">
-    {!(bare && draft) && <header className={cx("flex h-[44px] shrink-0 items-center gap-2 px-4", (hasVisibleLinks || (!taskDockedTop && !showProjectPanel)) && "border-b border-line")}>
-      <SidebarDrawerTrigger />
-      {headerLeft}
+    {!draft && <header className={cx("flex h-[44px] shrink-0 items-center gap-2 px-4", (hasVisibleLinks || (!taskDockedTop && !showProjectPanel)) && "border-b border-line")}>
       {project
         ? <FolderOpen size={15} strokeWidth={1.9} className="shrink-0" style={{ color: project.color }} aria-hidden />
         : <RoleAvatar slug={role?.slug} live={running || t3Live} />}
@@ -418,10 +373,9 @@ function ChatCanvas({ canvasRef, role, thread, project, projectMemoryCount = 0, 
         </button>
         {thread?.kind === "side_chat" && !thread.taskId && !thread.projectId && !archived && <TaskLinkPicker threadId={thread.id} label="Link task"
           className="btn btn-ghost h-7 gap-1 px-2 text-xs text-fg-2"><Link2 size={12} /> Link task</TaskLinkPicker>}
-        {thread && !draft && !hasVisibleLinks && (
+        {thread && !hasVisibleLinks && (
           <ThreadLinksBar threadId={thread.id} taskId={thread.taskId ?? undefined} compact align="right" className="ml-0.5" />
         )}
-        {!bare && thread && !draft && !archived && <PinChatTopBarButton thread={thread} project={project} title={title} />}
         {thread && <CopyDebugLinkButton target={{ kind: "thread", threadId: thread.id }} />}
         {sessionButton}
       </div>
@@ -516,7 +470,7 @@ export function ChatListToolbar({ selecting, total, selectedCount, unread, busy,
   </div>;
 }
 
-/** Pinned to the bottom of the All chats popover while chats are selected: Mark read + Archive, or Unarchive in `Archived`. */
+/** Pinned to the bottom of the All chats page while chats are selected: Mark read + Archive, or Unarchive in `Archived`. */
 export function ChatMassActionBar({ filter, count, canMarkRead, canArchive, busy, running, onAction }: {
   filter: ChatListFilter; count: number; canMarkRead: boolean; canArchive: boolean; busy: boolean; running?: ThreadBulkAction;
   onAction: (action: ThreadBulkAction) => void;
@@ -537,27 +491,21 @@ export function ChatMassActionBar({ filter, count, canMarkRead, canArchive, busy
   </div>;
 }
 
-export function AgentsView({ initialAllChatsOpen = false }: { initialAllChatsOpen?: boolean } = {}) {
+export function AgentsView() {
   const { role, threads, threadId, openThread, openTask, openChat, call, tasks, projects, matters, openProjectModal, session, secretRequests, runs, t3Watches,
-    filter, setFilter, chatListNonce, bulkUpdateThreads, unarchiveThread, notify, draft, startNewChat,
-    openChatTabs, closeChatTab, closeChatDraft, setOpenChatTabs, navModHeld, popoutTarget, openSplitPicker, chatHistoryOpen } = useHelmStore(useShallow((state) => ({
+    filter, setFilter, bulkUpdateThreads, unarchiveThread, notify, draft, startNewChat,
+    listPage } = useHelmStore(useShallow((state) => ({
     role: defaultRoleOf(state), threads: state.threads, threadId: state.threadId,
     openThread: state.openThread, openTask: state.openTask, openChat: state.openChat, call: state.call,
     tasks: state.tasks, projects: state.projects, matters: state.matters, openProjectModal: state.openProjectModal, session: state.session,
     secretRequests: state.secretRequests, runs: state.runs, t3Watches: state.t3Watches,
-    filter: state.chatListFilter, setFilter: state.setChatListFilter, chatListNonce: state.chatListNonce,
+    filter: state.chatListFilter, setFilter: state.setChatListFilter,
     bulkUpdateThreads: state.bulkUpdateThreads, unarchiveThread: state.unarchiveThread, notify: state.notify,
     draft: state.chatDraft, startNewChat: state.startNewChat,
-    openChatTabs: state.openChatTabs, closeChatTab: state.closeChatTab, closeChatDraft: state.closeChatDraft, setOpenChatTabs: state.setOpenChatTabs,
-    navModHeld: state.navModHeld, popoutTarget: state.popoutTarget, openSplitPicker: state.openSplitPicker,
-    chatHistoryOpen: state.chatHistoryOpen,
+    /** `#history`: the All chats list is the whole page. */
+    listPage: state.chatHistoryOpen,
   })));
   const developerMode = useIsDeveloperMode();
-  const bare = isBrowserTab();
-  /** `#history` in a browser tab: the All chats list is the whole page. */
-  const listPage = bare && chatHistoryOpen;
-  const [allChatsPopped, setAllChatsOpen] = useState(initialAllChatsOpen);
-  const allChatsOpen = listPage || allChatsPopped;
   const [projectContextOverride, setProjectContextOverride] = useState<{ threadId: ThreadId; expanded: boolean }>();
   const [showSession, setShowSession] = useState(false);
   const sessionPane = useResizablePane("chat-session-rail", { defaultSize: 280, min: 220, max: 460 });
@@ -575,19 +523,17 @@ export function AgentsView({ initialAllChatsOpen = false }: { initialAllChatsOpe
   const [taskDockPref, setTaskDockPref] = useState<TaskPanelDockPreference>(readTaskPanelDock);
   /** The chat whose linked task is open as the full Board sheet. */
   const [sheetFor, setSheetFor] = useState<ThreadId>();
-  const [canvasRef, canvasSize] = useElementSize<HTMLElement>(Boolean(popoutTarget));
+  const [canvasRef, canvasSize] = useElementSize<HTMLElement>();
   const [modal, setModal] = useState(false);
   const [search, setSearch] = useDraft(CHAT_SEARCH_DRAFT);
   const query = search.trim().toLowerCase();
   const [matches, setMatches] = useState<{ query: string; hits: ThreadSearchHit[]; failed?: boolean }>();
   const [limit, setLimit] = useState(60);
-  // Multi-select inside AllChatsPopover: `selecting` shows checkboxes on every row; rows toggle instead of opening.
+  // Multi-select: `selecting` shows checkboxes on every row; rows toggle instead of opening.
   const [selecting, setSelecting] = useState(false);
   const [selection, setSelection] = useState<ChatSelection>(emptyChatSelection);
   const [running, setRunning] = useState<ThreadBulkAction>();
   const list = useRef<HTMLDivElement>(null);
-  const allChatsTriggerRef = useRef<HTMLButtonElement>(null);
-  const popoverRef = useRef<HTMLDivElement>(null);
   const messages = useHelmStore(s => s.messages);
   const exitSelection = () => { setSelecting(false); setSelection(emptyChatSelection); };
   useEffect(() => {
@@ -596,46 +542,21 @@ export function AgentsView({ initialAllChatsOpen = false }: { initialAllChatsOpe
   }, [query, filter]);
   // A selection belongs to one view: switching Recent / Unread / Archived starts over.
   useEffect(() => exitSelection(), [filter]);
-  // Dismiss AllChatsPopover on outside click or Escape unless selecting / clearing a search filter.
+  // Escape leaves the selection, then clears the search.
   useEffect(() => {
-    if (!allChatsOpen) return;
-    const onMouseDown = (event: globalThis.MouseEvent) => {
-      if (selecting || listPage) return;
-      const target = event.target as Node | null;
-      if (target && (popoverRef.current?.contains(target) || allChatsTriggerRef.current?.contains(target))) return;
-      setAllChatsOpen(false);
-    };
+    if (!listPage) return;
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || event.defaultPrevented) return;
-      if (selecting) {
-        event.preventDefault();
-        exitSelection();
-        return;
-      }
-      if (search) {
-        event.preventDefault();
-        setSearch("");
-        return;
-      }
+      if (event.key !== "Escape" || event.defaultPrevented || !(selecting || search)) return;
       event.preventDefault();
-      setAllChatsOpen(false);
+      if (selecting) exitSelection();
+      else setSearch("");
     };
-    document.addEventListener("mousedown", onMouseDown);
     window.addEventListener("keydown", onKeyDown);
-    return () => {
-      document.removeEventListener("mousedown", onMouseDown);
-      window.removeEventListener("keydown", onKeyDown);
-    };
-  }, [allChatsOpen, listPage, selecting, search, setSearch]);
-  // `openChatList` (e.g. an unread jump) opens the All chats popover once and consumes the request.
-  useEffect(() => {
-    if (!chatListNonce) return;
-    setAllChatsOpen(true);
-    useHelmStore.setState({ chatListNonce: 0 });
-  }, [chatListNonce]);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [listPage, selecting, search, setSearch]);
   useEffect(() => {
     setMatches(undefined);
-    if (!query || !allChatsOpen) return;
+    if (!query || !listPage) return;
     let ignore = false;
     const timer = setTimeout(() => {
       void call("threads.search", { query, limit: 30 }).then(({ items }) => {
@@ -643,7 +564,7 @@ export function AgentsView({ initialAllChatsOpen = false }: { initialAllChatsOpe
       }).catch(() => { if (!ignore) setMatches({ query, hits: [], failed: true }); });
     }, 250);
     return () => { ignore = true; clearTimeout(timer); };
-  }, [query, call, session, allChatsOpen]);
+  }, [query, call, session, listPage]);
   const action = useAction();
   const bulk = useAction();
   // Helm is the one agent: every chat (main, side, task, legacy) is Helm's, so selection never filters by role.
@@ -691,19 +612,13 @@ export function AgentsView({ initialAllChatsOpen = false }: { initialAllChatsOpe
   const toggleTask = () => { if (current) setTaskExpanded(current, !taskExpanded); };
   const taskById = new Map(tasks.map(task => [task.id, task]));
   const projectByIdMap = new Map(projects.map(project => [project.id, project]));
-  const threadById = new Map(threads.map(t => [t.id, t]));
   const liveHelmThreads = new Set<string>(runs.filter((run) => !isTerminalRunStatus(run.status)).map((run) => run.threadId));
   const t3LiveSet = developerMode ? liveT3ThreadIds({ t3Watches }) : new Set<string>();
-  const t3WaitingSet = developerMode ? waitingT3ThreadIds({ t3Watches }) : new Set<string>();
   const liveThreads = new Set<string>(liveHelmThreads);
   for (const id of t3LiveSet) liveThreads.add(id);
   const hits = new Map((matches?.query === query ? matches.hits : []).map(hit => [hit.threadId, hit]));
   const label = (t: Thread) => chatLabel(t, earliestOwnerMessage(messages[t.id]), t.taskId ? taskById.get(t.taskId) : undefined);
-  const tabTitle = (t: Thread) => t.kind === "role_main" ? "Main" : label(t).title;
   const terms = query.split(/\s+/);
-  const allActiveChats = threads.filter(t => t.status !== "archived" && !t.handoff && t.kind !== "system_internal");
-  const activeChatsTotal = allActiveChats.length;
-  const allUnreadTotal = allActiveChats.filter(t => t.unreadCount > 0).length;
   const listed = threads.filter(t => !t.handoff && t.id !== main?.id);
   const unreadTotal = listed.filter(t => t.status !== "archived" && t.unreadCount > 0).length;
   const archivedTotal = listed.filter(t => t.status === "archived").length;
@@ -725,21 +640,6 @@ export function AgentsView({ initialAllChatsOpen = false }: { initialAllChatsOpe
     if (!groups.has(group)) groups.set(group, []);
     groups.get(group)!.push(t);
   }
-  const waitingTabIds = new Set<string>();
-  for (const t of threads) {
-    if (isWaiting(threadWaiting(pending, t)) || (!t3LiveSet.has(t.id) && t3WaitingSet.has(t.id))) {
-      waitingTabIds.add(t.id);
-    }
-  }
-  // Open horizontal chat tabs (auto-seeded on first open if empty and not drafting).
-  const openTabIds = resolveOpenChatTabs(openChatTabs, threads, current?.id, draft);
-  const openTabs = openTabIds.map((id) => threadById.get(id)).filter((t): t is Thread => Boolean(t));
-  const openTabSeedKey = openTabIds.join(",");
-  useEffect(() => {
-    if (openChatTabs.length === 0 && !draft && openTabIds.length > 0) {
-      setOpenChatTabs(openTabIds);
-    }
-  }, [openChatTabs.length, draft, openTabSeedKey, setOpenChatTabs]);
 
   // Selection only ever covers rows in this view (search narrowing or an archive drops the rest).
   const order = results.map(t => t.id);
@@ -757,10 +657,6 @@ export function AgentsView({ initialAllChatsOpen = false }: { initialAllChatsOpe
     if (thread) openThread(thread.id, thread.id === main?.id ? undefined : hits.get(thread.id)?.messageId);
     else openChat();
   };
-  const selectFromPopover = (thread?: Thread) => {
-    select(thread);
-    setAllChatsOpen(false);
-  };
   const runBulk = (ids: readonly ThreadId[], kind: ThreadBulkAction) => void bulk.run(async () => {
     setRunning(kind);
     try {
@@ -771,12 +667,12 @@ export function AgentsView({ initialAllChatsOpen = false }: { initialAllChatsOpe
       setRunning(undefined);
     }
   });
-  /** Show a freshly created chat as an open tab and close the popover (this also leaves any draft). */
+  /** Show a freshly created chat (this also leaves any draft). */
   const showCreated = (thread: Thread) => {
     setSearch("");
     setFilter("active");
     if (list.current) list.current.scrollTop = 0;
-    selectFromPopover(thread);
+    select(thread);
   };
   const createSide = async (title: string, source?: Thread, message?: ThreadMessage) => {
     if (!role) return;
@@ -805,7 +701,6 @@ export function AgentsView({ initialAllChatsOpen = false }: { initialAllChatsOpe
   const sideItem = (thread: Thread) => {
     const task = thread.taskId && taskById.get(thread.taskId);
     const threadProject = thread.projectId ? projectByIdMap.get(thread.projectId) : undefined;
-    const active = !listPage && current?.id === thread.id;
     const checked = selected.ids.has(thread.id);
     const waiting = threadWaiting(pending, thread);
     const blocked = isWaiting(waiting);
@@ -820,16 +715,16 @@ export function AgentsView({ initialAllChatsOpen = false }: { initialAllChatsOpe
     // Shift+click extends a range; keep the browser from also selecting text.
     const noTextSelect = (event: MouseEvent) => { if (event.shiftKey) event.preventDefault(); };
     return <div key={thread.id} data-chat-row={thread.id} data-selected={checked || undefined} data-waiting={blocked || undefined} className={cx("group relative rounded-lg",
-      checked ? "bg-info-soft" : active && !selecting ? "bg-active" : "hover:bg-hover focus-within:bg-hover", blocked && !checked && "bg-warn/5")}>
-      <button type="button" aria-current={active ? "page" : undefined} title={title} className="flex w-full items-start gap-2 rounded-lg px-2.5 py-2 text-left"
-        onMouseDown={selecting ? noTextSelect : undefined} onClick={(event) => selecting ? toggle(thread.id, event.shiftKey) : selectFromPopover(thread)}>
+      checked ? "bg-info-soft" : "hover:bg-hover focus-within:bg-hover", blocked && !checked && "bg-warn/5")}>
+      <button type="button" title={title} className="flex w-full items-start gap-2 rounded-lg px-2.5 py-2 text-left"
+        onMouseDown={selecting ? noTextSelect : undefined} onClick={(event) => selecting ? toggle(thread.id, event.shiftKey) : select(thread)}>
         {live
           ? <span data-chat-row-live className={cx("mt-0.5 grid size-[14px] shrink-0 place-items-center transition-opacity",
             selecting || checked ? "opacity-0" : "group-hover:opacity-0 group-focus-within:opacity-0")}><Spinner size={13} /></span>
-          : <Icon size={14} style={threadProject ? { color: threadProject.color } : undefined} className={cx("mt-0.5 shrink-0 transition-opacity", !threadProject && (active ? "text-info" : "text-fg-3"),
+          : <Icon size={14} style={threadProject ? { color: threadProject.color } : undefined} className={cx("mt-0.5 shrink-0 transition-opacity", !threadProject && "text-fg-3",
             selecting || checked ? "opacity-0" : "group-hover:opacity-0 group-focus-within:opacity-0")} />}
         <span className="min-w-0 flex-1">
-          <span className={cx("block truncate text-[13px] leading-[18px]", active || thread.unreadCount ? "font-semibold text-fg" : "text-fg-2")}>{title}</span>
+          <span className={cx("block truncate text-[13px] leading-[18px]", thread.unreadCount ? "font-semibold text-fg" : "text-fg-2")}>{title}</span>
           {(blocked || secondary || t3) && <span className="mt-0.5 flex items-center gap-1.5 text-2xs text-fg-3">
             <WaitingPill waiting={waiting} label="Secret" className="h-4 px-1.5 text-2xs" />
             {developerMode && t3 && t3Phase && <span data-t3-status={t3Phase} title={`T3 Code · ${t3.title ?? t3.t3ThreadId}\n${t3WatchShortLabel(t3)}`}
@@ -856,11 +751,11 @@ export function AgentsView({ initialAllChatsOpen = false }: { initialAllChatsOpe
           selecting || checked ? "opacity-100" : "opacity-0 group-hover:opacity-100 focus-visible:opacity-100")}>
         <SelectBox checked={checked} />
       </button>
-      {!selecting && <div data-chat-row-actions className={cx("pointer-events-none absolute right-1 top-1 flex rounded-md opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 group-hover:pointer-events-auto group-focus-within:pointer-events-auto", active ? "bg-active" : "bg-hover")}>
+      {!selecting && <div data-chat-row-actions className={cx("pointer-events-none absolute right-1 top-1 flex rounded-md opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 group-hover:pointer-events-auto group-focus-within:pointer-events-auto bg-hover")}>
         {archived
           ? <button title="Unarchive chat" aria-label="Unarchive chat" className="icon-btn size-6" disabled={action.busy} onClick={() => void action.run(() => unarchive(thread))}><ArchiveRestore size={13} /></button>
           : thread.unreadCount > 0 && <button title="Mark read" aria-label="Mark read" className="icon-btn size-6" disabled={action.busy} onClick={() => void action.run(() => markThreadRead(thread.id))}><Check size={13} /></button>}
-        {thread.taskId && <button title="Open task" aria-label="Open task" className="icon-btn size-6" onClick={() => { if (listPage) { openTask(thread.taskId); return; } selectFromPopover(thread); setTaskExpanded(thread, true); }}><ArrowUpRight size={13} /></button>}
+        {thread.taskId && <button title="Open task" aria-label="Open task" className="icon-btn size-6" onClick={() => openTask(thread.taskId)}><ArrowUpRight size={13} /></button>}
         <button title="Fork chat" aria-label="Fork chat" className="icon-btn size-6" disabled={action.busy} onClick={() => void action.run(() => createSide(`Branch · ${title}`, thread))}><GitBranch size={13} /></button>
         {!archived && thread.kind !== "role_main" && !isCanonicalProjectThread(thread) && <button title="Archive chat" aria-label="Archive chat" className="icon-btn size-6" disabled={action.busy} onClick={() => void action.run(() => bulkUpdateThreads([thread.id], "archive"))}><Archive size={13} /></button>}
       </div>}
@@ -887,33 +782,26 @@ export function AgentsView({ initialAllChatsOpen = false }: { initialAllChatsOpe
     {liveSessionCount > 0 && <span data-session-live-count className="tnum text-2xs text-fg-3">{liveSessionCount}</span>}
   </button>;
 
-  const allChatsPopover = (
-    <div
-      ref={popoverRef}
-      data-all-chats-popover={listPage ? undefined : true}
-      data-all-chats-page={listPage || undefined}
-      aria-label="All chats"
-      className={listPage ? "mx-auto flex min-h-0 w-full max-w-[680px] flex-1 flex-col pt-6"
-        : "no-drag absolute top-[calc(100%+6px)] left-0 z-40 flex max-h-[min(620px,calc(100vh-110px))] w-[340px] max-w-[calc(100vw-32px)] flex-col overflow-hidden rounded-xl border border-line-2 bg-rail shadow-pop animate-pop-in"}
-    >
+  if (listPage) return <div className="flex min-h-0 flex-1 flex-col">
+    <div data-all-chats-page aria-label="All chats" className="mx-auto flex min-h-0 w-full max-w-[680px] flex-1 flex-col pt-6">
       <div className="flex shrink-0 flex-col gap-2 px-2.5 pt-3 pb-1">
-        {listPage && <button type="button" data-new-project className="btn btn-ghost -mb-1 h-6 self-end px-1.5 text-xs text-fg-3"
-          onClick={() => openProjectModal({ mode: "create" })}><Plus size={12} /> New project</button>}
+        <button type="button" data-new-project className="btn btn-ghost -mb-1 h-6 self-end px-1.5 text-xs text-fg-3"
+          onClick={() => openProjectModal({ mode: "create" })}><Plus size={12} /> New project</button>
         <div className="relative">
           <Search size={14} className="pointer-events-none absolute left-2.5 top-2 text-fg-3" />
           <input aria-label="Search chats and messages" className="field h-[30px] w-full px-8 text-xs" placeholder="Search chats and messages" maxLength={200}
             value={search} onChange={e => setSearch(e.target.value)} onKeyDown={e => {
               if (e.key === "Escape" && search) { e.stopPropagation(); setSearch(""); }
-              if (e.key === "Enter" && results[0] && !selecting) selectFromPopover(results[0]);
+              if (e.key === "Enter" && results[0] && !selecting) select(results[0]);
             }} />
           {search && <button type="button" className="icon-btn absolute right-1 top-1 size-[22px]" aria-label="Clear search" onClick={() => setSearch("")}><X size={12} /></button>}
         </div>
         {main && (() => {
           const waiting = threadWaiting(pending, main);
           const blocked = isWaiting(waiting);
-          return <button type="button" onClick={() => selectFromPopover(main)} data-waiting={blocked || undefined} className={cx("flex items-center gap-2 rounded-lg border px-3 py-2 text-left text-[13px] font-medium",
+          return <button type="button" onClick={() => select(main)} data-waiting={blocked || undefined} className={cx("flex items-center gap-2 rounded-lg border px-3 py-2 text-left text-[13px] font-medium",
             blocked ? "border-warn/50" : "border-transparent",
-            !listPage && current?.id === main.id ? "bg-active text-fg" : cx("text-fg-2 hover:bg-hover", blocked && "bg-warn/5"))}><RoleAvatar slug={role?.slug} size="sm" />Main thread
+            "text-fg-2 hover:bg-hover", blocked && "bg-warn/5")}><RoleAvatar slug={role?.slug} size="sm" />Main thread
             <span className="ml-auto flex items-center gap-1.5">
               <WaitingPill waiting={waiting} label="Secret" className="h-4 px-1.5 text-2xs" />
               {main.unreadCount > 0 && <span className="size-1.5 rounded-full bg-info" />}
@@ -945,11 +833,9 @@ export function AgentsView({ initialAllChatsOpen = false }: { initialAllChatsOpe
       {selected.ids.size > 0 && <ChatMassActionBar filter={filter} count={selected.ids.size} canMarkRead={selectedUnread} canArchive={archivable.length > 0}
         busy={bulk.busy} running={running} onAction={(kind) => runBulk(kind === "archive" ? archivable : [...selected.ids], kind)} />}
     </div>
-  );
+  </div>;
 
-  if (listPage) return <div className="flex min-h-0 flex-1 flex-col">{allChatsPopover}</div>;
-
-  // `relative`: "Open full sheet" docks the task sheet inside Chat, never over the sidebar.
+  // `relative`: "Open full sheet" docks the task sheet inside Chat.
   return <div className="relative flex min-h-0 flex-1 flex-col">
     {!role ? <>
       <ViewHeader title="Chat" icon={MessageSquare} />
@@ -958,31 +844,6 @@ export function AgentsView({ initialAllChatsOpen = false }: { initialAllChatsOpe
         Connect a model to start chatting.
       </EmptyState>
     </> : <div className="flex min-h-0 flex-1 flex-col">
-      {popoutTarget && !bare && (
-        <ChatTabBar
-          tabs={openTabs}
-          activeThreadId={current?.id}
-          draft={draft}
-          totalChats={activeChatsTotal}
-          unreadCount={allUnreadTotal}
-          allChatsOpen={allChatsOpen}
-          onToggleAllChats={() => setAllChatsOpen((open) => !open)}
-          allChatsTriggerRef={allChatsTriggerRef}
-          popover={allChatsPopover}
-          titleOf={tabTitle}
-          liveThreadIds={liveHelmThreads}
-          t3LiveThreadIds={t3LiveSet}
-          waitingThreadIds={waitingTabIds}
-          onSelectTab={(id) => openThread(id)}
-          onCloseTab={(id) => closeChatTab(id)}
-          onCloseDraft={() => closeChatDraft()}
-          onNewChat={startNewChat}
-          showSession={showSession}
-          onToggleSession={() => setShowSession((prev) => !prev)}
-          liveSessionCount={liveSessionCount}
-          showShortcutBadges={navModHeld && openTabs.length + (draft ? 1 : 0) >= 2}
-        />
-      )}
       <div className="flex min-h-0 flex-1">
         <ChatCanvas key={session} canvasRef={canvasRef} role={role} thread={current} isMain={current?.id === main?.id}
           project={activeProject}
@@ -999,60 +860,7 @@ export function AgentsView({ initialAllChatsOpen = false }: { initialAllChatsOpe
           onFork={fork} onForkThread={(source) => createSide(`Branch · ${source.title || role?.name || "Side chat"}`, source)} onUnarchive={unarchive}
           draft={draft} onStartDraft={startDraft}
           activityFilter={activityFilter} onToggleActivityFilter={toggleActivityFilter}
-          headerLeft={!popoutTarget ? (
-            <div className="relative flex shrink-0 items-center">
-              <button
-                ref={allChatsTriggerRef}
-                type="button"
-                data-no-drag
-                data-all-chats-trigger
-                aria-expanded={allChatsOpen}
-                aria-haspopup="dialog"
-                onClick={() => setAllChatsOpen((open) => !open)}
-                className={cx(
-                  "no-drag inline-flex h-[26px] items-center gap-1.5 rounded-md border px-2 text-xs font-medium transition-colors",
-                  allChatsOpen ? "border-line-2 bg-active text-fg" : "border-line bg-surface text-fg-2 hover:border-line-2 hover:bg-hover hover:text-fg",
-                )}
-              >
-                <span>All chats</span>
-                <span className="tnum font-mono text-2xs text-fg-3">{activeChatsTotal}</span>
-                {allUnreadTotal > 0 && <span className="size-1.5 rounded-full bg-info" />}
-                <ChevronDown size={11} className="text-fg-3" />
-              </button>
-              {allChatsOpen && allChatsPopover}
-            </div>
-          ) : undefined}
-          sessionButton={!popoutTarget ? (
-            <>
-              {(draft || current) && (
-                <button
-                  type="button"
-                  data-no-drag
-                  data-toolbar-split-view
-                  aria-label="Open in split view"
-                  title={`Open in split view (${isMac ? "⇧⌘\\" : "Ctrl+Shift+\\"})`}
-                  onClick={() => openSplitPicker(draft ? { kind: "draft", draftId: MAIN_CHAT_DRAFT_ID } : current ? { kind: "chat", threadId: current.id } : undefined)}
-                  className="no-drag btn btn-ghost ml-0.5 h-7 gap-1 px-2 text-xs text-fg-2 hover:text-fg"
-                >
-                  <Columns2 size={12} />
-                  <span>Split</span>
-                </button>
-              )}
-              <button
-                type="button"
-                data-no-drag
-                data-new-chat
-                aria-label="New chat"
-                title="New chat (⌘N)"
-                onClick={startNewChat}
-                className="no-drag btn btn-ghost ml-0.5 h-7 gap-1 px-2 text-xs text-fg-2 hover:text-fg"
-              >
-                <Plus size={12} />
-                <span>New chat</span>
-              </button>
-              {sessionToggle}
-            </>
-          ) : bare && (sessionHasNews || showSession) ? sessionToggle : undefined}
+          sessionButton={sessionHasNews || showSession ? sessionToggle : undefined}
           onNewChat={startNewChat} onStarted={(id) => openThread(id)} />
         {showSession && <>
           <ResizeHandle

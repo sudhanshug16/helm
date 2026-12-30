@@ -379,7 +379,7 @@ export function TaskDetailDrawer({ id, initial, onClose, onNavigate, canPrev, ca
   useEffect(() => {
     const handle = (event: KeyboardEvent) => {
       if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
-      // A real modal (Command Palette, a dialog) above the Board owns the keyboard.
+      // A dialog above the Board owns the keyboard.
       if (useHelmStore.getState().overlayModalCount > 0 || document.querySelector("dialog[open]")) return;
       const options = actions.current;
       if (fromField(event.target)) {
@@ -399,8 +399,8 @@ export function TaskDetailDrawer({ id, initial, onClose, onNavigate, canPrev, ca
     return () => window.removeEventListener("keydown", handle);
   }, []);
 
-  // Docked inside the parent view (never a top-layer <dialog>): the sidebar, app nav, ⌘P and every other
-  // section stay usable while a task is open. The scrim only covers the Board itself.
+  // Docked inside the parent view (never a top-layer <dialog>): the rest of the page stays
+  // usable while a task is open. The scrim only covers the Board itself.
   return <div data-task-sheet={id} className="absolute inset-0 z-20 overflow-hidden">
     <button type="button" tabIndex={-1} aria-label="Close task" data-task-sheet-scrim onClick={onClose}
       className="absolute inset-0 block size-full cursor-default bg-scrim/60 animate-fade-in" />
@@ -420,7 +420,7 @@ export function TaskDetailDrawer({ id, initial, onClose, onNavigate, canPrev, ca
       label="Resize task sheet"
       className="absolute inset-y-0 -left-[4px] z-30"
     />
-    <header className="flex h-[52px] shrink-0 items-center gap-2 border-b border-line pr-[calc(0.75rem+var(--wc-pad,0px))] pl-5">
+    <header className="flex h-[52px] shrink-0 items-center gap-2 border-b border-line pr-3 pl-5">
       <span className="text-sm text-fg-3">Work</span><ChevronRight size={13} className="text-fg-3" />
       {task && <TaskStatusMenu task={task} size={13} onChanged={editor.syncTask} />}
       <CopyKey taskKey={task?.key} />

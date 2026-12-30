@@ -8,7 +8,6 @@ import { parseAcpArgsDraft } from "../lib/provider-credentials";
 import { SecretRequestCard, secretFieldId, submitSecretValues } from "../components/SecretRequestCard";
 import { isTitleEditKey } from "../components/TaskDetailDrawer";
 import { BoardView, selectWaitingTaskIds } from "../views/BoardView";
-import { sectionMeta } from "../components/CommandPalette";
 import { storeHarness } from "./helpers/store";
 
 const src = (path: string) => readFileSync(join(import.meta.dir, "..", path), "utf8");
@@ -156,26 +155,8 @@ describe("BoardView", () => {
   });
 });
 
-describe("CommandPalette", () => {
-  const code = src("components/CommandPalette.tsx");
-  test("Single Ask command and stable hover", () => {
-    expect(code).toContain('title: "Ask Helm"');
-    expect(code).toContain("onMouseEnter={() => setSelected(i)}");
-    expect(code).not.toContain("onMouseMove");
-  });
-  test("section meta is just the number shortcut", () => {
-    expect(sectionMeta(3, "⌘")).toBe("⌘3");
-    expect(sectionMeta(2, "⌘")).toBe("⌘2");
-    expect(sectionMeta(undefined, "⌘")).toBeUndefined();
-  });
-});
-
-describe("SidebarNav + AgentsView keyboard affordances", () => {
+describe("AgentsView keyboard affordances", () => {
   test("hover-only controls also show on keyboard focus", () => {
-    const nav = src("components/SidebarNav.tsx");
-    expect(nav).toContain("group-hover/header:opacity-100 focus-visible:opacity-100");
-    expect(nav).toContain("opacity-0 focus-visible:opacity-100");
-    expect(nav).toContain("group-hover:opacity-0 group-focus-within:opacity-0");
     const agents = src("views/AgentsView.tsx");
     expect(agents).toContain("group-hover:opacity-100 group-focus-within:opacity-100");
     expect(agents).toContain("Fork to new chat");

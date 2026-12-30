@@ -5,7 +5,6 @@ import { TaskDetailDrawer } from "../components/TaskDetailDrawer";
 import { deepLinkFromArgv, normalizeDeepLink, registerHelmProtocol } from "../../electron/deep-links";
 import { CopyDebugLinkButton } from "../components/CopyDebugLinkButton";
 import { copyChatDebugLink, hubUsable } from "../lib/chat-debug-link";
-import { installDeepLinkBridge, routeDeepLink } from "../lib/deep-links";
 import { useDeveloperMode } from "../lib/dev-mode";
 import type { CallSystemFn } from "../lib/helm-client";
 import { useHelmStore } from "../store/useHelmStore";
@@ -190,29 +189,6 @@ describe("helm://chat deep links", () => {
     useHelmStore.setState({ mode: "live", threads: [], notices: [] });
     useHelmStore.getState().openDeepLink(`helm://chat/thread/${THREAD}`);
     expect(useHelmStore.getState().notices.at(-1)).toContain("isn’t on the connected pod");
-  });
-
-  test("links that arrive before the pod is live wait for it", () => {
-    useHelmStore.setState({ mode: "connecting", section: "board" });
-    routeDeepLink(`helm://chat/thread/${THREAD}`);
-    expect(useHelmStore.getState().section).toBe("board");
-    useHelmStore.setState({ mode: "live", threads: [thread({})] });
-    expect(useHelmStore.getState()).toMatchObject({ section: "agents", threadId: THREAD });
-  });
-
-  test("the bridge drains buffered links, then follows live ones", async () => {
-    useHelmStore.setState({ mode: "live", threads: [thread({})] });
-    let listener: ((p: { url: string }) => void) | undefined;
-    const uninstall = installDeepLinkBridge({
-      take: async () => ["helm://chat/studio/app_cold"],
-      onLink: (fn) => { listener = fn; return () => { listener = undefined; }; },
-    });
-    await Bun.sleep(0);
-    expect(useHelmStore.getState().studioLink?.appId).toBe("app_cold");
-    listener?.({ url: `helm://chat/thread/${THREAD}` });
-    expect(useHelmStore.getState().threadId).toBe(THREAD);
-    uninstall();
-    expect(listener).toBeUndefined();
   });
 
   test("Electron main: argv parsing and protocol registration policy", () => {

@@ -831,13 +831,13 @@ describe("Studio rendering", () => {
     expect(html).toContain("Live r3 · up to date");
   });
 
-  test("editor: own Back and drag region, Sample marked, sample rows, row buttons, nothing preselected", async () => {
+  test("editor: own Back, Sample marked, sample rows, row buttons, nothing preselected", async () => {
     const fake = fakeStudio({ now: NOW });
     const doc = await createStarter(fake);
     const open = await fake.api.get(doc.id);
     const html = renderToStaticMarkup(<StudioWorkspace api={fake.api} initial={{ apps: [], open, now: NOW, editor: { now: NOW } }} />);
     expect(html).toContain('aria-label="Back to Apps library"');
-    expect(html).toMatch(/<header data-drag-region="true" class="[^"]*h-\[44px\][^"]*px-3\b/);
+    expect(html).toMatch(/<header class="[^"]*h-\[44px\][^"]*px-3\b/);
     expect(html).toContain('data-studio-ask-helm="true"');
     expect(html).toContain('role="group" aria-label="Mode"');
     expect(html).toContain(">Sample data<");

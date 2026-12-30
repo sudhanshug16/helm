@@ -587,6 +587,14 @@ describe("submitPointAsk stores the screenshot on the pod", () => {
     expect(calls[0]).toMatchObject({ method: "threads.create", params: { title: "Ask · Google Chrome" } });
   });
 
+  test("a question gets a chat of its own, listed as open, and moves nothing else", async () => {
+    useHelmStore.setState({ section: "apps", appsMode: "apps", viewDetail: { section: "apps", entityId: "app_crm", title: "Customer CRM" }, threads: [], threadId: undefined, openChatTabs: [] });
+    await submit();
+    expect(useHelmStore.getState().threads.map((thread) => String(thread.id))).toEqual(["thr_new"]);
+    expect(useHelmStore.getState()).toMatchObject({ section: "apps", openChatTabs: ["thr_new"] });
+    expect(useHelmStore.getState().threadId).toBeUndefined();
+  });
+
   test("falls back to the local file on a pod without uploads, or when the bytes are missing", async () => {
     upload = async () => { throw new Error("This pod can’t store attachments yet."); };
     await submit();

@@ -2,7 +2,7 @@
  * The Helm app's hidden page. Nobody sees it. It exists because recording a microphone needs a page, and because
  * dictation, Ask Helm and the app's updates talk to helmd through the store.
  */
-import { dockBadgeCount } from "./lib/attention";
+import { newsCount } from "./lib/attention";
 import { installArdiaApp } from "./lib/ardia-app";
 import { getDesktopBridge } from "./lib/desktop-bridge";
 import { appUpdate } from "./lib/desktop-updates";
@@ -62,7 +62,7 @@ useHelmStore.subscribe((state, before) => {
   // helmd is here: at the start, and each time it comes back.
   if (helmdHere(state) && !helmdHere(before)) void recoverClips();
   // Quiet on the menu bar item, as the app has no Dock icon to put it on.
-  const unread = state.mode === "live" ? dockBadgeCount({ ...state, webApps: [] }) : 0;
+  const unread = state.mode === "live" ? newsCount(state) : 0;
   if (unread !== wantedUnread) {
     // A reply in the chat being read counts for a moment, until its page says it was read.
     const more = unread > shownUnread;

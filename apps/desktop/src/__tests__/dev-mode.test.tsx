@@ -7,13 +7,10 @@ import {
 import { ChatPane } from "../components/ChatPane";
 import { T3RunBar, T3StatusPill, T3ThreadList } from "../components/T3Status";
 import { PRPills } from "../components/TaskGlyphs";
-import { DEFAULT_BROWSER_PREFS, type BrowserExtensionInfo } from "../lib/browser-features";
-import type { DesktopBrowserApi } from "../lib/desktop-bridge";
 import {
   DEVELOPER_MODE_KEY, hasDetectedT3, installDeveloperModeStorageSync, parseDeveloperMode, resolveDeveloperMode,
   saveDeveloperMode, savedDeveloperMode, useDeveloperMode, useDeveloperModeEffect,
 } from "../lib/dev-mode";
-import { BrowserSettings } from "../views/BrowserSettings";
 import { GeneralSettings } from "../views/SettingsGeneral";
 import { click, installDom, type TestDom } from "./helpers/dom";
 import { storeHarness } from "./helpers/store";
@@ -183,39 +180,6 @@ describe("Developer Mode UI gating", () => {
     expect(checkbox.checked).toBe(false);
     expect(localStorage.getItem(DEVELOPER_MODE_KEY)).toBe("off");
     expect(container.querySelector('[aria-label="Diagnostics"]')).toBeNull();
-  });
-
-  test("BrowserSettings gates Load unpacked extension behind Developer Mode while keeping uBlock visible", () => {
-    const stubNative = { loadUnpackedExtension: async () => ({ extensions: [] }) } as unknown as DesktopBrowserApi;
-    const uboExt: BrowserExtensionInfo = {
-      key: "bundled:ublock-origin",
-      id: "cjpalhdlnbpafiamejdnhcphjbkeiagm",
-      name: "uBlock Origin",
-      version: "1.61.0",
-      description: "Efficient content blocker.",
-      enabled: true,
-      bundled: true,
-      loaded: true,
-      path: "/ext/ubo",
-    };
-    renderState({
-      mode: "live",
-      nativeBrowser: stubNative,
-      browserExtensions: [uboExt],
-      browserPrefs: { ...DEFAULT_BROWSER_PREFS },
-      browserBookmarks: [],
-      browserDownloads: [],
-    });
-
-    const offHtml = renderToStaticMarkup(<BrowserSettings />);
-    expect(offHtml).toContain("uBlock Origin");
-    expect(offHtml).toContain("Default search engine");
-    expect(offHtml).not.toContain("Load unpacked extension");
-
-    useDeveloperMode.getState().setDeveloperMode(true);
-    const onHtml = renderToStaticMarkup(<BrowserSettings />);
-    expect(onHtml).toContain("uBlock Origin");
-    expect(onHtml).toContain("Load unpacked extension");
   });
 
   test("PRPills, T3Status components, and ChatPane docked T3 banner respect Developer Mode", () => {

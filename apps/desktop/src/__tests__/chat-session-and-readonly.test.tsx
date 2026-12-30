@@ -352,7 +352,7 @@ describe("AgentsView: Activity filter, Session rail tab, centered welcome, and a
     expect(localStorage.getItem(ACTIVITY_FILTER_KEY)).toBe("clean");
   });
 
-  test("Dedicated right Session drawer starts closed, shows live dot + count in ChatTabBar, and opens on toggle", async () => {
+  test("Dedicated right Session drawer starts closed, shows live dot + count in the chat header, and opens on toggle", async () => {
     const main = makeThread("Main", { kind: "role_main" });
     const side = makeThread("Active side chat");
     renderState({
@@ -380,25 +380,14 @@ describe("AgentsView: Activity filter, Session rail tab, centered welcome, and a
     expect(container.textContent).toContain("Indexing workspace");
   });
 
-  test("only bare browser tabs omit the draft header and the desktop pin action", () => {
+  test("a new chat has no header; an open one does", () => {
     const side = makeThread("Weekly notes");
-    const renderChat = (chatDraft: boolean) => {
-      renderState({ roles: [role], defaultRoleId: roleId, threads: [side], chatDraft, threadId: chatDraft ? undefined : side.id });
-      return renderToStaticMarkup(<AgentsView />);
-    };
-    const initial = window.location.href;
-    try {
-      window.history.replaceState(null, "", "/app/?popout=section:agents&bare=1");
-      const draft = renderChat(true);
-      expect(draft).toContain("data-draft-chat");
-      expect(draft).not.toContain("data-activity-filter");
-      expect(renderChat(false)).not.toContain("data-chat-pin-top-bar");
-      window.history.replaceState(null, "", "/");
-      expect(renderChat(true)).toContain("data-activity-filter");
-      expect(renderChat(false)).toContain("data-chat-pin-top-bar");
-    } finally {
-      window.history.replaceState(null, "", initial);
-    }
+    renderState({ roles: [role], defaultRoleId: roleId, threads: [side], chatDraft: true, threadId: undefined });
+    const draft = renderToStaticMarkup(<AgentsView />);
+    expect(draft).toContain("data-draft-chat");
+    expect(draft).not.toContain("data-activity-filter");
+    renderState({ chatDraft: false, threadId: side.id });
+    expect(renderToStaticMarkup(<AgentsView />)).toContain("data-activity-filter");
   });
 
   test("blank + New chat draft renders centered welcome dock; archived chat renders ReadOnlyComposerBar", () => {

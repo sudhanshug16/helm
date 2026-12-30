@@ -4,7 +4,6 @@ import { newId, nowIso, type Task } from "@helm/protocol";
 import { draftTaskFromPrompt } from "../lib/presentation";
 import { useHelmStore } from "../store/useHelmStore";
 import { BoardView } from "../views/BoardView";
-import { dockBadgeCount } from "../lib/attention";
 import { SettingsLayout } from "../views/SettingsView";
 import { fakeTransport, storeHarness } from "./helpers/store";
 
@@ -104,31 +103,6 @@ describe("Board Quick Add", () => {
     expect(html).toMatch(/<textarea[^>]*aria-label="New task"/);
     expect(html).toContain("Describe what you want done — Helm titles it, writes the brief, and starts working…");
     expect(html).not.toMatch(/<textarea[^>]*maxlength/i);
-  });
-});
-
-describe("tasks that need you (OS Dock badge)", () => {
-  test("the Dock badge counts unread chats, Web App unreads, and pending secret requests — never Board needs_decision tasks", () => {
-    const now = "2026-12-08T10:00:00.000Z";
-    const activeUnread = { id: "thr_1", kind: "side_chat", status: "active", title: "Chat", unreadCount: 2, autoArchiveOnTaskLand: false, createdAt: now, updatedAt: now } as unknown as import("@helm/protocol").Thread;
-    const archivedUnread = { id: "thr_2", kind: "side_chat", status: "archived", title: "Old", unreadCount: 5, autoArchiveOnTaskLand: false, createdAt: now, updatedAt: now } as unknown as import("@helm/protocol").Thread;
-    expect(dockBadgeCount({
-      threads: [activeUnread, archivedUnread],
-      webApps: [{ id: "app_slack" }, { id: "app_admin" }],
-      appUnread: { app_slack: 2, app_admin: 0 },
-      appBadges: { app_slack: { count: 4, hasDot: true } },
-      secretRequests: [
-        { status: "pending" } as unknown as import("@helm/protocol").SecretRequest,
-        { status: "submitted" } as unknown as import("@helm/protocol").SecretRequest,
-      ],
-    })).toBe(1 + 4 + 1);
-    expect(dockBadgeCount({
-      threads: [],
-      webApps: [{ id: "app_slack" }],
-      appUnread: {},
-      appBadges: { app_slack: { count: 0, hasDot: true } },
-      secretRequests: [],
-    })).toBe(0);
   });
 });
 

@@ -117,8 +117,8 @@ export function useBrowserTab(target: PopoutTarget) {
     if (!isBrowserTab()) return;
     // The plugin's mark for "load this page anew, even if the tab is still on it".
     if (/&again=1(?=&|$)/.test(window.location.search)) window.history.replaceState(null, "", window.location.pathname + window.location.search.replace(/&again=1(?=&|$)/, "") + window.location.hash);
-    const chat = target.key === "section:agents";
-    const section = target.kind === "section" ? target.section : "";
+    const { section } = target;
+    const chat = section === "agents";
     let opened = -1, last = "";
     const name = (title: string, place: HelmPlace["place"]) => {
       if (document.title !== title) document.title = title;
@@ -137,7 +137,7 @@ export function useBrowserTab(target: PopoutTarget) {
         }
         const now = useHelmStore.getState(), shown = shownPlace(section, now);
         const detail = shown && "id" in shown && shown.id && section !== "board" ? now.viewDetail?.title : undefined;
-        name(detail || (shown?.place === "automations" ? "Automations" : popoutLabel(target, now.webApps)), shown?.place ?? "board");
+        name(detail || (shown?.place === "automations" ? "Automations" : popoutLabel(target)), shown?.place ?? "board");
         if (!shown || now.mode !== "live") return;
         // Written only when the page moves by itself: an App or clip from the address takes a moment to open.
         const hash = placeHash(shown);

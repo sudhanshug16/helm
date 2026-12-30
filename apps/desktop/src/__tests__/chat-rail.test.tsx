@@ -25,11 +25,10 @@ test("large chat histories start with 60 recent chats and hide archived and auto
   const threads = Array.from({ length: 323 }, (_, i) => chat("Point & Ask · Slack", { firstQuestion: `Question number ${i}?` }));
   try {
     Object.assign(state, { roles: [{ id: roleId, name: "Builder", slug: "builder", kind: "permanent", modelConfig: { provider: "acp", model: "codex-5" } } as AgentRole], defaultRoleId: roleId,
-      threads: [main, chat("Archived work", { status: "archived" }), chat("Hidden work", { handoff: { originRunId: newId("run"), skill: "general", effort: "high" } }), ...threads] });
-    const html = renderToStaticMarkup(<AgentsView initialAllChatsOpen />);
+      threads: [main, chat("Archived work", { status: "archived" }), chat("Hidden work", { handoff: { originRunId: newId("run"), skill: "general", effort: "high" } }), ...threads], chatHistoryOpen: true });
+    const html = renderToStaticMarkup(<AgentsView />);
     for (const text of ["Search chats and messages", "Main thread", "Unread", "Archived", "Question number 0?", "Show more chats"]) expect(html).toContain(text);
-    const popover = html.slice(html.indexOf("data-all-chats-popover"));
-    expect(popover.match(/data-chat-row="/g)).toHaveLength(60);
+    expect(html.match(/data-chat-row="/g)).toHaveLength(60);
     for (const text of ["Hidden work", "Archived work", "Question number 60?", "Point &amp; Ask · Slack"]) expect(html).not.toContain(text);
   } finally { Object.assign(state, original); }
 });
@@ -48,9 +47,8 @@ test("opening a task thread without a matching roleId selects that thread instea
         threadId: target.id,
         threads: [main, unownedTask, legacyRoleTask],
       });
-      const html = renderToStaticMarkup(<AgentsView initialAllChatsOpen />);
+      const html = renderToStaticMarkup(<AgentsView />);
       expect(html).toContain(`<span class="truncate">${target.title}</span>`);
-      expect(html).toContain(`aria-current="page" title="${target.title}"`);
     }
   } finally { Object.assign(state, original); }
 });
@@ -64,7 +62,6 @@ test("+ New chat opens a blank draft with the composer ready, never a title moda
     Object.assign(state, { roles: [{ id: roleId, name: "Helm", slug: "helm", kind: "permanent", modelConfig: { provider: "acp", model: "codex-5" } } as AgentRole], defaultRoleId: roleId,
       threads: [main, existing], threadId: existing.id, openChatTabs: [existing.id], chatDraft: false });
     const before = renderToStaticMarkup(<AgentsView />);
-    expect(before).toContain("data-new-chat");
     expect(before).toContain(`<span class="truncate">Payroll</span>`);
 
     // `+ New chat` flips the store into a blank draft.
@@ -73,7 +70,6 @@ test("+ New chat opens a blank draft with the composer ready, never a title moda
     Object.assign(state, { chatDraft: true, section: "agents" });
     const html = renderToStaticMarkup(<AgentsView />);
     expect(html).toContain("data-draft-chat");
-    expect(html).toContain(`<span class="truncate">New chat</span>`);
     expect(html).toContain("Message Helm…");
     for (const text of ["Linked task", "role=\"dialog\"", "<dialog"]) expect(html).not.toContain(text);
 

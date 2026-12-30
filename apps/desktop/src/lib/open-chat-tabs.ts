@@ -1,60 +1,11 @@
-import type { PodBrowserTab, Thread, ThreadId } from "@helm/protocol";
-import { sortTabs } from "./browser";
+import type { Thread, ThreadId } from "@helm/protocol";
 import { activeChatIdsByRecency } from "./chat-list";
-
-/** Maximum number of regular Browser tabs shown nested under `Browser` in the left sidebar. */
-export const SIDEBAR_BROWSER_TAB_LIMIT = 4;
 
 /** Maximum number of recent chats auto-seeded into the horizontal tab strip on first open. */
 export const SEED_CHAT_TAB_LIMIT = 4;
 
 /** localStorage key for persisted open working chat tab ids. */
 export const OPEN_CHAT_TABS_KEY = "helm.chat.openTabs";
-
-/**
- * Pick at most `limit` regular (`!tab.appId`) browser tabs for the left sidebar:
- * - Always includes `activeId` if it is a regular tab.
- * - Fills remaining slots with pinned tabs first, then most-recently-used tabs (by `lastUsed` timestamp,
- *   tie-breaking by canonical tab order).
- * - Returns the chosen tabs in canonical strip order (pinned first, then open order) so sidebar rows stay
- *   spatially stable and match the horizontal tab bar and `⌘1–9` numbering.
- * - `overflow` is the number of remaining regular tabs living in the horizontal tab bar.
- */
-export function selectSidebarBrowserTabs(
-  tabs: readonly PodBrowserTab[],
-  activeId: number | undefined,
-  lastUsed: Readonly<Record<number, number>> = {},
-  limit = SIDEBAR_BROWSER_TAB_LIMIT,
-): { items: PodBrowserTab[]; overflow: number } {
-  const regular = sortTabs(tabs.filter((tab) => !tab.appId));
-  if (limit <= 0) return { items: [], overflow: regular.length };
-  if (regular.length <= limit) return { items: regular, overflow: 0 };
-
-  const indexById = new Map<number, number>();
-  regular.forEach((tab, index) => indexById.set(tab.tabId, index));
-
-  const chosen = new Set<number>();
-  if (activeId !== undefined && indexById.has(activeId)) {
-    chosen.add(activeId);
-  }
-
-  const remaining = regular
-    .filter((tab) => !chosen.has(tab.tabId))
-    .sort((a, b) => {
-      if (Boolean(a.pinned) !== Boolean(b.pinned)) return a.pinned ? -1 : 1;
-      const usedDiff = (lastUsed[b.tabId] ?? 0) - (lastUsed[a.tabId] ?? 0);
-      if (usedDiff !== 0) return usedDiff;
-      return (indexById.get(a.tabId) ?? 0) - (indexById.get(b.tabId) ?? 0);
-    });
-
-  for (const tab of remaining) {
-    if (chosen.size >= limit) break;
-    chosen.add(tab.tabId);
-  }
-
-  const items = regular.filter((tab) => chosen.has(tab.tabId));
-  return { items, overflow: Math.max(0, regular.length - items.length) };
-}
 
 /** Append `id` to the working chat tab list if not already present, preserving existing order. */
 export function addOpenChatTab(open: readonly ThreadId[], id: ThreadId): ThreadId[] {

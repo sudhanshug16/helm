@@ -1,10 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { AutomationManifestSchema, AutomationSourceSchema, type AutomationSummary } from "@helm/protocol";
-import { sections } from "../components/AppShell";
-import { PrimaryNav } from "../components/SidebarNav";
 import { deriveActivityView } from "../lib/activity-tracker";
-import { readSidebarOrder, resolveSidebarItems, SIDEBAR_ORDER_STORAGE_KEY, type SidebarItemKey } from "../lib/sidebar-order";
 import { useHelmStore } from "../store/useHelmStore";
 import { APPS_MODES, AppsFrame, AppsView, appsModeKind } from "../views/AppsView";
 import { automationNoun, NewAutomationModal } from "../views/AutomationsView";
@@ -30,37 +27,6 @@ const tabState = (html: string, label: string) => html.split('role="tab" ').slic
 const switchButton = (html: string, label: string) => html.match(new RegExp(`<button[^>]*aria-pressed="(true|false)"[^>]*>${label}</button>`))?.[1];
 
 describe("Apps section frame", () => {
-  test("a legacy `section:inbox` left in localStorage is silently dropped", () => {
-    // Another suite may already have installed a (read-only) localStorage; reuse it, else install a temporary one.
-    const store = new Map<string, string>();
-    const installed = typeof localStorage === "undefined";
-    if (installed) Object.defineProperty(globalThis, "localStorage", { configurable: true, value: {
-      getItem: (key: string) => store.get(key) ?? null, setItem: (key: string, value: string) => { store.set(key, value); }, removeItem: (key: string) => { store.delete(key); },
-    } });
-    const previous = localStorage.getItem(SIDEBAR_ORDER_STORAGE_KEY);
-    try {
-      localStorage.setItem(SIDEBAR_ORDER_STORAGE_KEY, JSON.stringify(["section:apps", "section:inbox", "section:board", "app:app_x"]));
-      expect(readSidebarOrder()).toEqual(["section:apps", "section:board", "app:app_x"]);
-    } finally {
-      if (installed) delete (globalThis as { localStorage?: unknown }).localStorage;
-      else if (previous === null) localStorage.removeItem(SIDEBAR_ORDER_STORAGE_KEY);
-      else localStorage.setItem(SIDEBAR_ORDER_STORAGE_KEY, previous);
-    }
-    const legacy = ["section:apps", "section:inbox", "section:board"] as unknown as SidebarItemKey[];
-    expect(resolveSidebarItems([], legacy).map((item) => item.key)).toEqual(["section:apps", "section:board", "section:browser"]);
-  });
-
-  test("Apps is the `apps` nav section, keeping its order and ⌘3", () => {
-    expect(sections.at(-1)).toMatchObject({ id: "apps", label: "Apps" });
-    expect(resolveSidebarItems([], []).map((item) => item.key)).toEqual(["section:browser", "section:board", "section:apps"]);
-    const nav = renderToStaticMarkup(<PrimaryNav boardWaiting={false} />);
-    const row = nav.slice(nav.indexOf('data-sidebar-key="section:apps"'));
-    expect(row).toMatch(/title="Apps[^"]*3/);
-    expect(row).toContain(">Apps</span>");
-    // Sites (Slack, Gmail…) are a separate sidebar group, not "Apps".
-    expect(nav).toContain('aria-label="Add site"');
-  });
-
   test("defaults to Apps (Studio) with one quiet switcher for Scripted and Automations", () => {
     expect(useHelmStore.getState().appsMode).toBe("apps");
     const html = renderToStaticMarkup(<AppsView />);
@@ -150,7 +116,7 @@ describe("Apps section frame", () => {
     expect(studio).toContain('aria-label="Loading Apps"');
   });
 
-  test("openApps lands on a given part and keeps it across leaving and returning (⌘4 / navigate)", () => {
+  test("openApps lands on a given part and keeps it across leaving and returning", () => {
     const store = useHelmStore.getState();
     store.openApps("automations");
     expect(useHelmStore.getState()).toMatchObject({ section: "apps", appsMode: "automations" });

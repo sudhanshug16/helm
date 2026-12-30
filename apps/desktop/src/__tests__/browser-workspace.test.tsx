@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
-import { helmAgentTemplate, newId, nowIso, PodBrowserTab, type AgentId, type AgentRole, type AgentRoleTemplate, type Project, type ProjectId, type Thread, type WebApp } from "@helm/protocol";
+import { helmAgentTemplate, newId, nowIso, PodBrowserTab, type AgentId, type AgentRole, type Project, type ProjectId, type Thread, type WebApp } from "@helm/protocol";
 import {
   browserStreamUrl, snapshot, useHelmStore, type HelmState,
 } from "../store/useHelmStore";
@@ -8,23 +8,13 @@ import {
   buildBrowserStreamUrl, formatMessageWithTabContext, isShellShortcut, modifierMask, normalizeWebAppUrl, sortTabs,
   tabContextLabel, toViewport,
 } from "../lib/browser";
-import { AppShell } from "../components/AppShell";
-import { AgentsNav, BrowserTabRow, PrimaryNav } from "../components/SidebarNav";
-import { useSidebarPrefs } from "../lib/sidebar-prefs";
 import { resolveTabContext } from "../components/ChatPane";
-import { BrowserView } from "../views/BrowserView";
 import { BoardView } from "../views/BoardView";
 import { fakeTransport, storeHarness } from "./helpers/store";
 
-const HELM_ROLE = helmAgentTemplate();
-
 const { initial, renderState } = storeHarness();
 
-const roleOf = (template: AgentRoleTemplate, overrides: Partial<AgentRole> = {}): AgentRole =>
-  ({ ...template, id: newId("agent") as AgentId, createdAt: nowIso(), updatedAt: nowIso(), ...overrides });
-const orchestrator = roleOf(HELM_ROLE);
-const builder = roleOf(HELM_ROLE);
-const temp = roleOf(helmAgentTemplate(), { name: "Scratch helper", slug: "scratch", kind: "ephemeral" } as Partial<AgentRole>);
+const helm: AgentRole = { ...helmAgentTemplate(), id: newId("agent") as AgentId, createdAt: nowIso(), updatedAt: nowIso() };
 
 const app = (overrides: Partial<WebApp> = {}): WebApp => ({
   id: `app_${Math.random().toString(36).slice(2, 8)}`, name: "Slack", url: "https://app.slack.com/", order: 0, createdAt: nowIso(), ...overrides,
@@ -229,10 +219,10 @@ describe("store actions", () => {
 
   test("openChat selects Helm's waiting thread, else the main thread, and shows Chat", () => {
     const main: Thread = {
-      id: newId("thread"), roleId: builder.id, kind: "role_main", title: "Helm", status: "active", unreadCount: 0,
+      id: newId("thread"), roleId: helm.id, kind: "role_main", title: "Helm", status: "active", unreadCount: 0,
       createdAt: nowIso(), updatedAt: nowIso(),
     } as unknown as Thread;
-    useHelmStore.setState({ roles: [builder], threads: [main], section: "browser" });
+    useHelmStore.setState({ roles: [helm], threads: [main], section: "browser" });
     useHelmStore.getState().openChat();
     expect(useHelmStore.getState()).toMatchObject({ section: "agents", threadId: main.id });
     useHelmStore.setState({ threads: [], section: "browser" });
@@ -256,54 +246,6 @@ describe("store actions", () => {
   });
 });
 
-describe("sidebar layout", () => {
-  const live = (patch: Partial<HelmState> = {}) => renderState({ mode: "live", roles: [builder, temp, orchestrator], defaultRoleId: orchestrator.id, ...patch });
-
-  test("Top Places bar leads with Web Apps, Work and Apps; left sidebar unifies Tabs & Chats above Chat history (no Memory or pod footer)", () => {
-    live({ webApps: [app({ name: "Slack" }), app({ name: "Admin", url: "https://admin.example.com/", order: 1 })], sidebarOrder: [] });
-    useSidebarPrefs.setState({ collapsed: false });
-    try {
-      const html = renderToStaticMarkup(<AppShell />);
-      const at = (needle: string) => {
-        const index = html.indexOf(needle);
-        expect({ needle, found: index >= 0 }).toEqual({ needle, found: true });
-        return index;
-      };
-      const order = ["data-all-places-trigger", ">Slack<", ">Admin<", ">Work<", ">Apps<", "data-sidebar-work-toolbar", "data-sidebar-work-list", "data-chat-history-trigger"].map(at);
-      expect(order).toEqual([...order].sort((a, b) => a - b));
-      expect(html).not.toContain(">Memory<");
-      expect(html).not.toContain("Open pod connection settings.");
-      // Board header is simplified (no Project filter dropdown).
-      expect(html).not.toContain('aria-label="Project filter"');
-    } finally {
-      useSidebarPrefs.setState({ collapsed: false });
-    }
-  });
-
-  test("Chat hides permanent and temporary roles", () => {
-    live();
-    const html = renderToStaticMarkup(<AgentsNav onCreate={() => {}} />);
-    expect(html).toContain(">Chat<");
-    for (const role of [builder, temp, orchestrator]) expect(html).not.toContain(`>${role.name}<`);
-  });
-
-  test("Sites section shows sites (blue dot only when an agent is active), or a one-line add action when empty", () => {
-    live();
-    expect(renderToStaticMarkup(<PrimaryNav boardWaiting={false} />)).toContain("Add site (Slack, Admin, Gmail…)");
-    const slack = app({ id: "app_slack" });
-    live({ webApps: [slack], browserTabs: [tab({ tabId: 1, appId: "app_slack" })], section: "app", activeAppId: "app_slack" });
-    const idleHtml = renderToStaticMarkup(<PrimaryNav boardWaiting={false} />);
-    expect(idleHtml).toContain(">Slack<");
-    expect(idleHtml).toContain('aria-current="page"');
-    expect(idleHtml).not.toContain("bg-ok");
-    expect(idleHtml).toContain('aria-label="New tab in Slack"');
-    expect(idleHtml).not.toContain("Add site (Slack");
-
-    live({ webApps: [slack], browserTabs: [tab({ tabId: 1, appId: "app_slack", agentActive: true })], section: "app", activeAppId: "app_slack" });
-    expect(renderToStaticMarkup(<PrimaryNav boardWaiting={false} />)).toContain('aria-label="An agent is using this site"');
-  });
-});
-
 describe("Board header simplification", () => {
   test("omits ProjectPicker and project filter controls from Board header while keeping task project badges", () => {
     const project = { id: "prj_core" as ProjectId, name: "Core", slug: "core", color: "#4f8cff", createdAt: nowIso(), updatedAt: nowIso() } as unknown as Project;
@@ -316,69 +258,3 @@ describe("Board header simplification", () => {
     expect(html).toContain('aria-label="Filter tasks"');
   });
 });
-
-describe("BrowserView", () => {
-  test("Browser chrome: flat address bar, Ask Helm toggle, takeover, and tabs in sidebar", () => {
-    renderState({
-      mode: "live", section: "browser", activeBrowserTabId: 3,
-      browserTabs: [tab({ tabId: 3, title: "Docs" }), tab({ tabId: 5, title: "Pinned mail", pinned: true }), tab({ tabId: 8, title: "Slack", appId: "app_slack" })],
-    });
-    const html = renderToStaticMarkup(<BrowserView />);
-    expect(html).not.toContain('role="tablist"');
-    expect(html).toContain('<header data-drag-region="true" data-browser-chrome="true"');
-    expect(html).toContain('aria-label="Address"');
-    expect(html).toContain('data-toolbar-ask-helm="true"');
-    expect(html).toContain("Take over");
-
-    // Pinned first, then regular tabs, nested under Browser in the sidebar; Web App tabs stay under their app.
-    const nav = renderToStaticMarkup(<PrimaryNav boardWaiting={false} />);
-    const browserGroup = nav.slice(nav.indexOf('aria-label="Browser tabs"'));
-    expect(browserGroup.indexOf('data-browser-tab="5"')).toBeGreaterThan(-1);
-    expect(browserGroup.indexOf('data-browser-tab="5"')).toBeLessThan(browserGroup.indexOf('data-browser-tab="3"'));
-    expect(nav).not.toContain('data-browser-tab="8"');
-    expect(html).not.toContain('aria-label="Agent drawer"');
-    expect(html).toContain("data-browser-canvas");
-  });
-
-  test("empty Browser shows the start page with Web App quick links", () => {
-    renderState({ mode: "live", section: "browser", webApps: [app({ name: "Gmail", url: "https://mail.google.com/" })] });
-    const html = renderToStaticMarkup(<BrowserView />);
-    expect(html).toContain("Open a tab on");
-    expect(html).toContain("Gmail"); // quick link
-    expect(html).toContain('aria-label="Open URL"');
-  });
-
-  test("Web App mode has browser chrome (Address Bar, no title header)", () => {
-    const slack = app({ id: "app_slack" });
-    renderState({
-      mode: "live", section: "app", activeAppId: "app_slack", webApps: [slack], roles: [orchestrator], defaultRoleId: orchestrator.id,
-      browserTabs: [tab({ tabId: 8, title: "Slack | #ops", url: "https://app.slack.com/client", appId: "app_slack", agentActive: true })],
-    });
-    const html = renderToStaticMarkup(<BrowserView />);
-    expect(html).toContain('data-webapp-mode="app_slack"');
-    expect(html).toContain('data-webapp-chrome="app_slack"');
-    expect(html).toContain('aria-label="Address"');
-    expect(html).not.toContain('role="tablist"');
-    expect(html).toContain("Agent is controlling this tab");
-  });
-
-  test("paused tabs offer Resume agent", () => {
-    renderState({ mode: "live", section: "browser", browserTabs: [tab({ tabId: 1, paused: true, agentActive: true })] });
-    const html = renderToStaticMarkup(<BrowserView />);
-    expect(html).toContain("Paused for human control — sign in or click freely");
-    expect(html).toContain("Resume agent");
-  });
-
-  test("sidebar Browser tab rows: pinned indicator, hover close on regular tabs only", () => {
-    const regular = renderToStaticMarkup(<BrowserTabRow tab={tab({ tabId: 1, title: "One" })} active
-      onSelect={() => {}} onClose={() => {}} onToggleMute={() => {}} onContext={() => {}} />);
-    expect(regular).toContain('aria-label="Close One"');
-    expect(regular).toContain('aria-current="page"');
-    const pinned = renderToStaticMarkup(<BrowserTabRow tab={tab({ tabId: 2, title: "Two", pinned: true })} active={false}
-      onSelect={() => {}} onClose={() => {}} onToggleMute={() => {}} onContext={() => {}} />);
-    expect(pinned).toContain('aria-label="Pinned"');
-    expect(pinned).toContain('data-pinned="true"');
-    expect(pinned).not.toContain('aria-label="Close Two"');
-  });
-});
-

@@ -15,7 +15,6 @@ import {
   type Thread,
   type ThreadId,
 } from "@helm/protocol";
-import { BrowserSidePanel } from "../components/BrowserChrome";
 import { clampPaneSize, ResizeHandle, useResizablePane } from "../components/ResizeHandle";
 import { TaskDetailDrawer, TaskTopPanel } from "../components/TaskDetailDrawer";
 import type { HubAutomationsApi } from "../lib/helm-client";
@@ -553,7 +552,7 @@ describe("ResizeHandle mounted across desktop surfaces", () => {
     expect(localStorage.getItem("helm.pane.settings-nav")).toBe("252");
   });
 
-  test("AutomationsWorkspace and BrowserSidePanel mount vertical ResizeHandles and resize cleanly", async () => {
+  test("AutomationsWorkspace mounts a vertical ResizeHandle and resizes cleanly", async () => {
     const manifest = AutomationManifestSchema.parse({ id: "nightly", name: "Nightly check", kind: "headless" });
     const summary: AutomationSummary = { manifest, lastRunAt: null, lastRunStatus: null, recentNPlusOneCount: 0, recentErrorCount: 0 };
     const source = AutomationSourceSchema.parse({ manifest, code: "export default {}" });
@@ -576,21 +575,5 @@ describe("ResizeHandle mounted across desktop surfaces", () => {
     });
     expect(autoList.style.getPropertyValue("--pane-w")).toBe("340px");
     expect(localStorage.getItem("helm.pane.automations-list")).toBe("340");
-
-    const patch: Partial<HelmState> = { browserPanel: "history", browserDownloads: [], browserExtensions: [] };
-    useHelmStore.setState(patch);
-    Object.assign(useHelmStore.getInitialState(), patch);
-    const browserView = await dom.mount(<BrowserSidePanel onOpenUrl={() => {}} />);
-    const panel = browserView.container.querySelector<HTMLElement>('[data-browser-panel="history"]')!;
-    const panelHandle = browserView.container.querySelector<HTMLElement>('[role="separator"][data-resize-handle="vertical"]')!;
-    expect(panelHandle.getAttribute("aria-label")).toBe("Resize browser side panel");
-    expect(panel.style.width).toBe("320px");
-    await act(async () => {
-      panelHandle.dispatchEvent(pointerEvt("pointerdown", { clientX: 900, pointerId: 14 }));
-      window.dispatchEvent(pointerEvt("pointermove", { clientX: 820, pointerId: 14 }));
-      window.dispatchEvent(pointerEvt("pointerup", { clientX: 820, pointerId: 14 }));
-    });
-    expect(panel.style.width).toBe("400px");
-    expect(localStorage.getItem("helm.pane.browser-side-panel")).toBe("400");
   });
 });

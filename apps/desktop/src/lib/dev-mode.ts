@@ -114,7 +114,7 @@ export function useIsDeveloperMode(): boolean {
 }
 
 /**
- * Listen for cross-window `localStorage` changes on `helm.developerMode` (main window ↔ pop-outs).
+ * Listen for `localStorage` changes on `helm.developerMode` made in another Helm tab.
  * Returns a cleanup callback.
  */
 export function installDeveloperModeStorageSync(
@@ -133,8 +133,8 @@ export function installDeveloperModeStorageSync(
 }
 
 /**
- * Mount once at the app root (main window and pop-outs): follows Developer Mode changes made in
- * another Helm window via `localStorage` `storage` events.
+ * Mount once at the app root: follows Developer Mode changes made in
+ * another Helm tab via `localStorage` `storage` events.
  */
 export function useDeveloperModeEffect(): void {
   useEffect(() => installDeveloperModeStorageSync(window), []);

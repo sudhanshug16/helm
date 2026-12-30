@@ -1,13 +1,10 @@
 import { describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { newId, type AgentId, type AgentRole, type AgentRun, type Thread, type ThreadId } from "@helm/protocol";
-import { dockBadgeCount } from "../lib/attention";
 import { HelmRpcError } from "../lib/helm-client";
-import { navScopeDisplay } from "../lib/nav-scope";
 import {
-  applyThreadBulk, bulkSummary, emptyChatSelection, pruneChatSelection, selectAllChats, sidebarRecentChats, toggleChatSelection,
+  activeChatIdsByRecency, applyThreadBulk, bulkSummary, emptyChatSelection, pruneChatSelection, selectAllChats, toggleChatSelection,
 } from "../lib/chat-list";
-import { AgentsNav } from "../components/SidebarNav";
 import { AgentsView, ChatListToolbar, ChatMassActionBar } from "../views/AgentsView";
 import { useHelmStore, type HelmState } from "../store/useHelmStore";
 import { storeHarness } from "./helpers/store";
@@ -25,52 +22,26 @@ const chat = (title: string, overrides: Partial<Thread> = {}): Thread => {
     unreadCount: 0, createdAt: at, updatedAt: at, ...overrides,
   };
 };
-const ids = (threads: readonly Thread[]) => threads.map((thread) => thread.id);
 
-describe("sidebarRecentChats", () => {
-  test("unread chats first (newest first), then the most recent read chats, capped at 4", () => {
-    const read = Array.from({ length: 4 }, (_, i) => chat(`Read ${i}`));
-    const unread = [chat("Unread A", { unreadCount: 2 }), chat("Unread B", { unreadCount: 1 })];
-    const { items, totalUnread, overflowUnread } = sidebarRecentChats([...read, ...unread]);
-    expect(items.map((t) => t.title)).toEqual(["Unread B", "Unread A", "Read 3", "Read 2"]);
-    expect(totalUnread).toBe(2);
-    expect(overflowUnread).toBe(0);
-  });
-
-  test("more than 4 unread: only unread rows show, the rest is overflow", () => {
-    const unread = Array.from({ length: 8 }, (_, i) => chat(`U${i}`, { unreadCount: 1 }));
-    const { items, totalUnread, overflowUnread } = sidebarRecentChats([chat("Read"), ...unread]);
-    expect(items.map((t) => t.title)).toEqual(["U7", "U6", "U5", "U4"]);
-    expect(totalUnread).toBe(8);
-    expect(overflowUnread).toBe(4);
-  });
-
-  test("excludes archived, background handoffs and main threads (main still counts toward the badge)", () => {
-    const main = chat("Main", { kind: "role_main", unreadCount: 3 });
-    const archived = chat("Archived", { status: "archived", unreadCount: 4 });
-    const handoff = chat("Handoff", { unreadCount: 1, handoff: { originRunId: newId("run") as AgentRun["id"], skill: "general", effort: "high" } });
-    const task = chat("Task chat", { kind: "task_thread", taskId: newId("task") as Thread["taskId"], unreadCount: 1 });
+describe("activeChatIdsByRecency", () => {
+  test("newest first, without archived chats and background handoffs", () => {
+    const main = chat("Main", { kind: "role_main" });
+    const archived = chat("Archived", { status: "archived" });
+    const handoff = chat("Handoff", { handoff: { originRunId: newId("run") as AgentRun["id"], skill: "general", effort: "high" } });
+    const internal = chat("Internal", { kind: "system_internal" });
+    const task = chat("Task chat", { kind: "task_thread", taskId: newId("task") as Thread["taskId"] });
     const side = chat("Side");
-    const result = sidebarRecentChats([main, archived, handoff, task, side]);
-    expect(ids(result.items)).toEqual([task.id, side.id]);
-    expect(result.totalUnread).toBe(2); // main + task chat, never archived / handoff
-    expect(sidebarRecentChats([])).toEqual({ items: [], totalUnread: 0, overflowUnread: 0 });
+    expect(activeChatIdsByRecency([main, archived, handoff, internal, task, side])).toEqual([side.id, task.id, main.id]);
+    expect(activeChatIdsByRecency([])).toEqual([]);
   });
 
-  test("the badge, number keys and sidebar share one sort per list, and a changed list is sorted again", () => {
+  test("one sort per list, and a changed list is sorted again", () => {
     let reads = 0;
     const counted = (thread: Thread) => Object.defineProperty({ ...thread }, "status", { enumerable: true, get: () => { reads++; return thread.status; } });
-    const threads = [counted(chat("Read")), counted(chat("Unread", { unreadCount: 1 }))];
-    const state = { ...useHelmStore.getInitialState(), section: "agents" as const, navScope: "item" as const, threads };
-    for (let write = 0; write < 5; write++) {
-      expect(dockBadgeCount(state)).toBe(1);
-      expect(navScopeDisplay(state)).toBe("item");
-      expect(sidebarRecentChats(threads).items.map((t) => t.title)).toEqual(["Unread", "Read"]);
-    }
+    const threads = [counted(chat("Old")), counted(chat("New"))];
+    for (let write = 0; write < 5; write++) expect(activeChatIdsByRecency(threads)).toEqual([threads[1]!.id, threads[0]!.id]);
     expect(reads).toBe(threads.length);
-    const read = applyThreadBulk(threads, [threads[1]!.id], "mark_read", threads[1]!.updatedAt);
-    expect(dockBadgeCount({ ...state, threads: read })).toBe(0);
-    expect(dockBadgeCount(state)).toBe(1);
+    expect(activeChatIdsByRecency(applyThreadBulk(threads, [threads[1]!.id], "archive", ""))).toEqual([threads[0]!.id]);
   });
 });
 
@@ -179,7 +150,7 @@ describe("bulkUpdateThreads", () => {
     expect(useHelmStore.getState().threads[0]?.unreadCount).toBe(1);
   });
 
-  test("unarchiveThread restores the chat; openChatList opens Chat on a rail filter", async () => {
+  test("unarchiveThread restores the chat", async () => {
     const archived = chat("Old", { status: "archived", firstQuestion: "Where is it?" });
     useHelmStore.setState({
       roles: [role], defaultRoleId: roleId, threads: [archived], section: "board",
@@ -187,58 +158,16 @@ describe("bulkUpdateThreads", () => {
     });
     await useHelmStore.getState().unarchiveThread(archived.id);
     expect(useHelmStore.getState().threads[0]).toMatchObject({ status: "active", firstQuestion: "Where is it?" });
-    const nonce = useHelmStore.getState().chatListNonce;
-    useHelmStore.getState().openChatList("unread");
-    expect(useHelmStore.getState()).toMatchObject({ section: "agents", chatListFilter: "unread", chatListNonce: nonce + 1 });
   });
 });
 
-describe("sidebar: recent chats nested under Chat", () => {
-  test("Arc-style tree rows with unread dot, live spinner, active highlight and quick actions; +N more unread", () => {
-    const main = chat("Main", { kind: "role_main", unreadCount: 1 });
-    const unread = Array.from({ length: 7 }, (_, i) => chat(`Unread ${i}`, { unreadCount: 1 }));
-    const live = unread[6]!;
-    const run = { id: newId("run"), threadId: live.id, agentId: roleId, status: "running" } as unknown as AgentRun;
-    renderState({ roles: [role], defaultRoleId: roleId, threads: [main, chat("Read"), ...unread], runs: [run], section: "agents", threadId: unread[5]!.id });
-    const html = renderToStaticMarkup(<AgentsNav />);
-    expect(html.match(/data-sidebar-chat="/g)).toHaveLength(4);
-    expect(html).not.toContain(">Read<");
-    expect(html).not.toContain(">Main<");
-    expect(html).toContain('data-sidebar-new-chat="true"');
-    expect(html).toMatch(new RegExp(`data-sidebar-chat="${unread[5]!.id}"[^>]*class="[^"]*bg-active`));
-    // The open nested chat carries the highlight, not the Chat row (like Browser tabs).
-    expect(html.match(/aria-current="page"/g)).toHaveLength(1);
-    expect(html).toMatch(new RegExp(`data-sidebar-chat="${unread[5]!.id}"[^>]*><button type="button" aria-current="page"`));
-    expect(html).toMatch(new RegExp(`data-sidebar-chat="${live.id}".*?animate-spin`));
-    expect(html.match(/aria-label="Unread"/g)).toHaveLength(4);
-    expect(html).toContain(`aria-label="Mark Unread 6 read"`);
-    expect(html).toContain("+3 more unread");
-    // Chat badge counts unread chats, main included.
-    expect(html).toContain('aria-label="8 unread chats"');
-    // Alignment rules from the nav-scope suite still hold (no permanent pr-7 gutter at rest).
-    expect(html).not.toMatch(/(?:^|\s)pr-7\b/);
-  });
-
-  test("read chats offer Archive instead of Mark read; no nested list without chats", () => {
-    const side = chat("Deploy notes");
-    renderState({ roles: [role], defaultRoleId: roleId, threads: [side], section: "board" });
-    const html = renderToStaticMarkup(<AgentsNav />);
-    expect(html).toContain('aria-label="Archive Deploy notes"');
-    expect(html).not.toContain("Mark Deploy notes read");
-    expect(html).not.toContain("more unread");
-    expect(html).not.toContain('aria-current="page"');
-    renderState({ threads: [chat("Main", { kind: "role_main" })] });
-    expect(renderToStaticMarkup(<AgentsNav />)).not.toContain("data-sidebar-chats");
-  });
-});
-
-describe("All chats popover: counts, Mark all read, selection and Archived", () => {
+describe("All chats page: counts, Mark all read, selection and Archived", () => {
   test("Unread / Archived counts, Select and Mark all read; per-row checkbox and Mark read", () => {
     const main = chat("Main", { kind: "role_main" });
     const threads = [main, chat("One", { unreadCount: 2 }), chat("Two", { unreadCount: 1 }), chat("Three"), chat("Gone", { status: "archived" })];
-    renderState({ roles: [role], defaultRoleId: roleId, threads, section: "agents" });
-    const html = renderToStaticMarkup(<AgentsView initialAllChatsOpen />);
-    expect(html).toContain("data-all-chats-popover");
+    renderState({ roles: [role], defaultRoleId: roleId, threads, section: "agents", chatHistoryOpen: true });
+    const html = renderToStaticMarkup(<AgentsView />);
+    expect(html).toContain("data-all-chats-page");
     expect(html).toMatch(/aria-label="2 unread chats"[^>]*>Unread<span[^>]*>2<\/span>/);
     expect(html).toMatch(/aria-label="1 archived chat"[^>]*>Archived<span[^>]*>1<\/span>/);
     expect(html).toContain('data-mark-all-read="true"');
@@ -253,12 +182,13 @@ describe("All chats popover: counts, Mark all read, selection and Archived", () 
   test("Archived view rows offer Unarchive; an archived chat's footer offers Unarchive beside Fork", () => {
     const main = chat("Main", { kind: "role_main" });
     const gone = chat("Gone", { status: "archived" });
-    renderState({ roles: [role], defaultRoleId: roleId, threads: [main, gone], section: "agents", threadId: gone.id, chatListFilter: "archived" });
-    const html = renderToStaticMarkup(<AgentsView initialAllChatsOpen />);
+    renderState({ roles: [role], defaultRoleId: roleId, threads: [main, gone], section: "agents", threadId: gone.id, chatListFilter: "archived", chatHistoryOpen: true });
+    const html = renderToStaticMarkup(<AgentsView />);
     expect(html).toContain('aria-label="Unarchive chat"');
     expect(html).not.toContain('aria-label="Archive chat"');
     expect(html).not.toContain("data-mark-all-read");
-    expect(html).toMatch(/Fork to new chat<\/button><button[^>]*data-unarchive-thread[^>]*>.*?Unarchive<\/button>/);
+    renderState({ chatHistoryOpen: false });
+    expect(renderToStaticMarkup(<AgentsView />)).toMatch(/Fork to new chat<\/button><button[^>]*data-unarchive-thread[^>]*>.*?Unarchive<\/button>/);
   });
 
   test("selection toolbar and pinned mass action bar", () => {

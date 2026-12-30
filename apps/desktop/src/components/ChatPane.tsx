@@ -13,12 +13,11 @@ import { useHelmStore } from "../store/useHelmStore";
 import { ActiveRunBar, selectActiveT3Watches, selectLiveRun } from "./ActiveRunBar";
 import { DropOverlay } from "./Attachments";
 import { BackgroundWork, selectActiveHandoffs } from "./BackgroundWork";
-import { useDismiss } from "./BrowserTabMenu";
 import type { ActiveCitationEdit } from "./ComposerQuotes";
 import { ModelSwitcher } from "./ModelSwitcher";
 import { selectThreadSecretRequests } from "./SecretRequestCard";
 import { ThreadMessages } from "./ThreadMessages";
-import { Composer, cx, type ComposerSeed } from "./ui";
+import { Composer, cx, useDismiss, type ComposerSeed } from "./ui";
 
 /**
  * Which tab a message references: `undefined` follows the pane's auto-attached tab (if any), `null` is
@@ -95,8 +94,7 @@ export type ChatPaneSendOptions = {
 const uploadFile: UploadFile = (file, signal) => useHelmStore.getState().uploadAttachment(file, signal);
 
 /**
- * Helm's one chat body, shared by every chat surface (⌘J Ask Helm, Chat and its pop-out, the Board task
- * sheet): the unified {@link ThreadMessages} transcript (or an empty state before a thread exists), then
+ * Helm's one chat body, shared by every chat surface (Chat and the Board task sheet): the unified {@link ThreadMessages} transcript (or an empty state before a thread exists), then
  * background work, the active run bar and the Composer with the same toolbar everywhere — tab context
  * chip, model switcher, Follow-up, attachments (also pasted, or dropped anywhere on the pane), dictation and Send / Steer. Callers own only their header and chrome.
  */

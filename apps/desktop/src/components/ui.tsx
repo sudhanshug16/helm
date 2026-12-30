@@ -1,7 +1,7 @@
 import { memo, useEffect, useLayoutEffect, useRef, useState, type ClipboardEvent, type ComponentProps, type FormEvent, type KeyboardEvent, type ReactNode, type RefObject } from "react";
 import {
   AlertCircle, ArrowUp, Check, Code2, Copy, Headphones, ImageIcon, Layers3, LoaderCircle, Mic, Orbit, Paperclip,
-  PictureInPicture2, RotateCcw, Square, TrendingUp, X, type LucideIcon,
+  RotateCcw, Square, TrendingUp, X, type LucideIcon,
 } from "lucide-react";
 import ReactMarkdown, { defaultUrlTransform, type Components, type ExtraProps, type UrlTransform } from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -17,15 +17,12 @@ import { clearQuoteDrafts, formatQuotesForMessage, getQuoteDrafts, removeQuoteDr
 import { getDesktopBridge, isDesktop } from "../lib/desktop-bridge";
 import { clearSentDraft, useDraft } from "../lib/drafts";
 import { getDictationState, subscribeDictationState, toggleDictation } from "../lib/dictation-recorder";
-import { navDoubleTap } from "../lib/nav-scope";
-import { canPopOut, errorText, useHelmStore } from "../store/useHelmStore";
-import { isPopoutSection, popoutKeyForSection, type PopoutKey } from "../lib/popout";
+import { errorText, useHelmStore, type NoticeAction } from "../store/useHelmStore";
 import { isMac, roleIcons } from "../lib/presentation";
 import { createTextCache } from "../lib/text-cache";
 import { DropOverlay, PendingAttachments } from "./Attachments";
 import { ComposerQuotes, type ActiveCitationEdit } from "./ComposerQuotes";
 import { ComposerSendSplit } from "./ComposerSendSplit";
-import { SidebarDrawerTrigger } from "./SidebarDrawerTrigger";
 import { convertSlackDeepLink, externalAppUrl } from "../lib/web-app-routing";
 
 export const cx = (...parts: (string | false | null | undefined)[]) => parts.filter(Boolean).join(" ");
@@ -102,38 +99,44 @@ export function EmptyState({ icon: Icon, title, children, action, compact = fals
   </div>;
 }
 
-/**
- * The section on screen's pop-out key when its `ViewHeader` should offer "Pop out": in the main window only, with a desktop
- * pop-out bridge. Chat has its own headers (and its sidebar row / menu to pop it out), so it stays clean.
- */
-function useHeaderPopoutKey(): PopoutKey | undefined {
-  return useHelmStore((state) => !state.popoutTarget && canPopOut(state) && isPopoutSection(state.section) && state.section !== "agents" && state.section !== "browser"
-    ? popoutKeyForSection(state.section) : undefined);
+/** While `open`, close a popover on a press outside `ref` or on Escape. Pass a stable `close`. */
+export function useDismiss(ref: RefObject<HTMLElement | null>, open: boolean, close: (open: false) => void): void {
+  useEffect(() => {
+    if (!open) return;
+    const away = (event: MouseEvent) => { if (!ref.current?.contains(event.target as Node)) close(false); };
+    const escape = (event: globalThis.KeyboardEvent) => { if (event.key === "Escape") { event.stopPropagation(); close(false); } };
+    document.addEventListener("mousedown", away);
+    window.addEventListener("keydown", escape, true);
+    return () => { document.removeEventListener("mousedown", away); window.removeEventListener("keydown", escape, true); };
+  }, [ref, open, close]);
 }
 
-/** View header; in pop-outs doubles as the 52px window drag region, in the main window sits cleanly below the 48px Top Places bar. */
+export function Toast({ text, action, onDismiss }: { text: string; action?: NoticeAction; onDismiss: () => void }) {
+  return <div role="status" data-toast
+    className="fixed bottom-5 left-1/2 z-[100] flex max-w-[min(540px,calc(100vw-32px))] -translate-x-1/2 items-center gap-2.5 rounded-[10px] border border-line-2 bg-raised py-2 pr-2 pl-3.5 text-[13px] text-fg shadow-pop animate-pop-in">
+    <span className="min-w-0 flex-1">{text}</span>
+    {action && (
+      <button
+        type="button"
+        data-toast-action
+        onClick={action.onClick}
+        className="inline-flex h-6 shrink-0 items-center rounded-md border border-line-2 bg-active px-2.5 text-xs font-medium text-fg transition-colors hover:bg-hover"
+      >
+        {action.label}
+      </button>
+    )}
+    <button className="icon-btn size-6 shrink-0" aria-label="Dismiss notification" onClick={onDismiss}><X size={13} /></button>
+  </div>;
+}
+
 export function ViewHeader({ title, icon: Icon, children, meta }: { title: string; icon?: LucideIcon; children?: ReactNode; meta?: ReactNode }) {
-  const popoutKey = useHeaderPopoutKey();
-  const isPopout = useHelmStore((state) => !!state.popoutTarget);
-  const popOutTarget = useHelmStore((state) => state.popOutTarget);
-  return <header data-drag-region className={cx(
-    "flex shrink-0 items-center gap-3 border-b border-line",
-    isPopout ? "h-[52px] pr-[calc(1.25rem+var(--wc-pad,0px))] pl-5" : "h-[44px] px-4",
-  )}>
-    <SidebarDrawerTrigger />
-    <div data-drag-region className="flex min-w-0 items-center gap-2">
+  return <header className="flex h-[52px] shrink-0 items-center gap-3 border-b border-line px-5">
+    <div className="flex min-w-0 items-center gap-2">
       {Icon && <Icon size={15} strokeWidth={1.8} className="text-fg-3" />}
-      <h1 data-drag-region className="truncate text-base font-semibold tracking-[-0.01em] text-fg">{title}</h1>
+      <h1 className="truncate text-base font-semibold tracking-[-0.01em] text-fg">{title}</h1>
       {meta}
     </div>
-    <div data-drag-region className="ml-auto flex items-center gap-2">
-      {children}
-      {popoutKey && <button type="button" data-no-drag className="no-drag icon-btn size-7 text-fg-3" data-header-popout={popoutKey}
-        title="Pop out into separate window" aria-label="Pop out into separate window"
-        onClick={() => void popOutTarget(popoutKey).catch((error) => useHelmStore.getState().notify(errorText(error)))}>
-        <PictureInPicture2 size={14} />
-      </button>}
-    </div>
+    <div className="ml-auto flex items-center gap-2">{children}</div>
   </header>;
 }
 
@@ -155,28 +158,12 @@ export function Segmented<T extends string>({ label, value, options, onChange, s
   </div>;
 }
 
-/**
- * While mounted, hide native browser tab views (Helm Desktop's `WebContentsView`s
- * always paint above the page, so a dialog would otherwise sit underneath them).
- */
+/** While mounted, counts as an open dialog (`overlayModalCount`): typing stays out of the chat behind it. */
 export function useOverlayModal(active = true) {
   useEffect(() => {
     if (!active) return;
     useHelmStore.getState().pushOverlayModal();
     return () => useHelmStore.getState().popOverlayModal();
-  }, [active]);
-}
-
-/**
- * While mounted, engage AppShell's freeze-frame backdrop over any live native `WebContentsView`
- * so floating context menus and dropdowns render cleanly above web pages without black flashes
- * or native z-index occlusion.
- */
-export function useFloatingOverlay(active = true) {
-  useEffect(() => {
-    if (!active) return;
-    useHelmStore.getState().pushFloatingOverlay();
-    return () => useHelmStore.getState().popFloatingOverlay();
   }, [active]);
 }
 
@@ -531,9 +518,7 @@ export function Composer({
   const onShortcut = (e: KeyboardEvent<HTMLTextAreaElement>): boolean => {
     const format = composerFormatShortcut(e);
     if (format) {
-      // The shell won't see this key: ⌘B ⌘I in quick succession must not look like a double-tapped ⌘.
       e.stopPropagation();
-      navDoubleTap.markChorded();
       if (!e.repeat) editText((state) => applyComposerFormat(state, format));
       return true;
     }

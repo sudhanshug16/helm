@@ -1,6 +1,6 @@
 import type { PodBrowserTab, Thread, ThreadId, WebApp } from "@helm/protocol";
 import { currentTab } from "./browser";
-import { popoutKeyForApp, popoutKeyForSection, type PopoutKey, type PopoutTarget } from "./popout";
+import type { PopoutTarget } from "./popout";
 
 export type SplitSide = "left" | "right";
 
@@ -374,7 +374,6 @@ export interface SplitViewState {
   webApps: readonly Pick<WebApp, "id">[];
   splitGroups: readonly SplitGroup[];
   popoutTarget?: PopoutTarget;
-  poppedOutTargets?: readonly PopoutKey[];
 }
 
 export function isSplitPaneAlive(
@@ -435,15 +434,12 @@ export function activeSplitGroupOf(state: SplitViewState): SplitGroup | undefine
 /** Resolve the native browser tab ID represented by a single split pane (if it's a live Browser tab or Web App). */
 export function nativeTabIdForPane(
   pane: SplitPaneTarget,
-  state: Pick<SplitViewState, "browserTabs" | "activeAppTabs" | "poppedOutTargets">,
+  state: Pick<SplitViewState, "browserTabs" | "activeAppTabs">,
 ): number | undefined {
-  const popped = state.poppedOutTargets ?? [];
   if (pane.kind === "tab") {
-    if (popped.includes(popoutKeyForSection("browser"))) return undefined;
     return state.browserTabs.find((t) => t.tabId === pane.tabId && !t.appId)?.tabId;
   }
   if (pane.kind === "app") {
-    if (popped.includes(popoutKeyForApp(pane.appId))) return undefined;
     return currentTab({ section: "app", browserTabs: state.browserTabs, activeAppId: pane.appId, activeAppTabs: state.activeAppTabs })?.tabId;
   }
   return undefined;
@@ -456,7 +452,6 @@ export function nativeTabIdForPane(
  */
 export function visibleNativeTabIdsOf(state: SplitViewState): number[] {
   if (state.popoutTarget) return [];
-  const popped = state.poppedOutTargets ?? [];
   const activeSplit = activeSplitGroupOf(state);
   if (activeSplit) {
     const ids: number[] = [];
@@ -466,11 +461,11 @@ export function visibleNativeTabIdsOf(state: SplitViewState): number[] {
     }
     return ids;
   }
-  if (state.section === "browser" && !popped.includes(popoutKeyForSection("browser"))) {
+  if (state.section === "browser") {
     const tab = currentTab({ section: "browser", browserTabs: state.browserTabs, activeBrowserTabId: state.activeBrowserTabId });
     return tab && !tab.appId ? [tab.tabId] : [];
   }
-  if (state.section === "app" && state.activeAppId && !popped.includes(popoutKeyForApp(state.activeAppId))) {
+  if (state.section === "app" && state.activeAppId) {
     const tab = currentTab({ section: "app", browserTabs: state.browserTabs, activeAppId: state.activeAppId, activeAppTabs: state.activeAppTabs });
     return tab ? [tab.tabId] : [];
   }

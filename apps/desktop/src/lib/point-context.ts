@@ -268,7 +268,7 @@ export const POINT_ASK_DEFAULT_SHORTCUT = "CommandOrControl+J";
 
 export interface PointAskConfig {
   enabled: boolean;
-  /** Electron accelerator; empty = no hotkey (Command Palette / menu still work). */
+  /** Electron accelerator; empty = no hotkey. */
   shortcut: string;
   /** Agent to ask; empty = Talk to Agent target, else the default agent. */
   agentRoleId?: string;

@@ -5,7 +5,6 @@ import {
   type Thread, type ThreadId,
 } from "@helm/protocol";
 import { ActiveRunBar } from "../components/ActiveRunBar";
-import { AgentsNav } from "../components/SidebarNav";
 import { TaskDetailDrawer, TaskTopPanel } from "../components/TaskDetailDrawer";
 import { useDeveloperMode } from "../lib/dev-mode";
 import {
@@ -162,33 +161,7 @@ describe("T3 status in Desktop UI", () => {
     expect(renderToStaticMarkup(<ActiveRunBar threadId={side.id} />)).toBe("");
   });
 
-  test("sidebar chat rows spin with a T3 tag while T3 runs, and show the amber dot when T3 needs input (Developer Mode only)", () => {
-    const main = thread("role_main");
-    const running = thread("side_chat", { title: "Delegated build", updatedAt: "2026-12-22T09:05:00.000Z" });
-    const waiting = thread("side_chat", { title: "Asked a question", updatedAt: "2026-12-22T09:04:00.000Z" });
-    const idle = thread("side_chat", { title: "Quiet chat", updatedAt: "2026-12-22T09:03:00.000Z" });
-    renderState({
-      roles: [role], threads: [main, running, waiting, idle],
-      t3Watches: [watch(running.id), watch(waiting.id, { status: "completed", t3Status: "waiting_input" })],
-    });
-    // Developer Mode off: T3 tags, spinners, and T3 waiting dots stay hidden.
-    const offHtml = renderToStaticMarkup(<AgentsNav />);
-    expect(offHtml).not.toContain("data-sidebar-t3");
-    expect(offHtml).not.toContain('title="T3 waiting for input"');
-
-    useDeveloperMode.getState().setDeveloperMode(true);
-    const html = renderToStaticMarkup(<AgentsNav />);
-    const rowOf = (id: ThreadId) => html.match(new RegExp(`data-sidebar-chat="${id}"(?:(?!data-sidebar-chat=)[^])*`))?.[0] ?? "";
-    expect(rowOf(running.id)).toContain("animate-spin");
-    expect(rowOf(running.id)).toContain('data-sidebar-t3="running"');
-    expect(rowOf(waiting.id)).not.toContain("animate-spin");
-    expect(rowOf(waiting.id)).toContain('title="T3 waiting for input"');
-    expect(rowOf(waiting.id)).toContain("bg-warn");
-    expect(rowOf(idle.id)).not.toContain("animate-spin");
-    expect(rowOf(idle.id)).not.toContain("data-sidebar-t3");
-  });
-
-  test("chat header shows T3 status (Composer stays in normal mode) and the Chats rail spins / badges T3 threads", () => {
+  test("chat header shows T3 status (Composer stays in normal mode) and the All chats page spins / badges T3 threads", () => {
     useDeveloperMode.getState().setDeveloperMode(true);
     const main = thread("role_main");
     const open = thread("side_chat", { title: "Delegated build", updatedAt: "2026-12-22T09:05:00.000Z" });
@@ -202,12 +175,13 @@ describe("T3 status in Desktop UI", () => {
         watch(asked.id, { status: "completed", t3Status: "waiting_input" }),
       ],
     });
-    const html = renderToStaticMarkup(<AgentsView initialAllChatsOpen />);
-    const header = html.match(/<header[^]*?<\/header>/)?.[0] ?? "";
+    const header = renderToStaticMarkup(<AgentsView />).match(/<header[^]*?<\/header>/)?.[0] ?? "";
     expect(header).toContain('data-chat-t3-status="running"');
     expect(header).toContain("T3 running");
     // Only Helm's own run puts the header in "Working" / steer mode.
     expect(header).not.toContain(">Working<");
+    renderState({ chatHistoryOpen: true });
+    const html = renderToStaticMarkup(<AgentsView />);
     const rowOf = (id: ThreadId) => html.match(new RegExp(`data-chat-row="${id}"(?:(?!data-chat-row=)[^])*`))?.[0] ?? "";
     expect(rowOf(open.id)).toContain("data-chat-row-live");
     expect(rowOf(open.id)).toContain('data-t3-status="running"');
@@ -217,7 +191,7 @@ describe("T3 status in Desktop UI", () => {
     expect(rowOf(asked.id)).toContain('data-t3-status="waiting_input"');
     expect(rowOf(asked.id)).toContain("T3 needs input");
 
-    renderState({ threadId: asked.id });
+    renderState({ threadId: asked.id, chatHistoryOpen: false });
     const askedHtml = renderToStaticMarkup(<AgentsView />);
     expect(askedHtml.match(/<header[^]*?<\/header>/)?.[0] ?? "").toContain('data-chat-t3-status="waiting_input"');
   });

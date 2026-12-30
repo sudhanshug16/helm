@@ -96,6 +96,13 @@ test("what belongs to another place opens there, and this page stays", async () 
   expect(store().taskId).toBe("tsk_1" as TaskId);
 });
 
+test("a new chat asked for in an App opens beside it", () => {
+  page("apps");
+  store().startNewChat();
+  expect(asked).toEqual([`${at}agents&bare=1#new`]);
+  expect(store()).toMatchObject({ section: "apps", chatDraft: false });
+});
+
 test("without the plugin the browser opens the address", async () => {
   plugin = false;
   page("settings");

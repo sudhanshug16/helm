@@ -18,7 +18,6 @@ import {
   removeQuoteDraft,
 } from "../lib/composer-quotes";
 import { clearAllDrafts, getDraft } from "../lib/drafts";
-import { navDoubleTap } from "../lib/nav-scope";
 import { isMac } from "../lib/presentation";
 import { useHelmStore, type HelmState } from "../store/useHelmStore";
 import { sendChatMessage } from "../views/AgentsView";
@@ -65,7 +64,6 @@ afterEach(async () => {
   clearAllDrafts();
   sessionStorage.clear();
   localStorage.clear();
-  navDoubleTap.useClock();
   useHelmStore.setState(initial, true);
 });
 afterAll(() => dom.restore());
@@ -459,17 +457,6 @@ describe("composer formatting", () => {
     for (const extra of [{ altKey: true }, { shiftKey: true }, { key: "c", shiftKey: true }, { key: "p" }, { key: "j" }, { key: "7", code: "Digit7" }, { key: "Enter", shiftKey: true }]) {
       expect(composerFormatShortcut({ ...base, metaKey: true, ...extra }, true)).toBeUndefined();
     }
-  });
-
-  test("⌘B then ⌘I quickly isn't a double-tapped ⌘", async () => {
-    const { container } = await dom.mount(pane());
-    const mod = isMac ? "Meta" : "Control";
-    const bare = (kind: string) => ({ type: kind, key: mod, metaKey: false, ctrlKey: false });
-    navDoubleTap.useClock(() => 0);
-    navDoubleTap.handle(bare("keydown"), isMac);
-    await combo(input(container), "b");
-    navDoubleTap.handle(bare("keyup"), isMac);
-    expect(navDoubleTap.handle(bare("keydown"), isMac)).toBe(false);
   });
 
   test("Shift+Enter continues lists, Tab indents them; plain text keeps both keys", async () => {

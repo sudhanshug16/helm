@@ -70,7 +70,7 @@ export function TaskLinkPicker({ threadId, currentTaskId, children, label, class
       {children}
     </button>
     {open && <div role="dialog" aria-label={label} data-task-link-popover
-      className={cx("no-drag absolute top-[calc(100%+6px)] z-40 flex w-[340px] max-w-[calc(100vw-24px)] flex-col overflow-hidden rounded-[10px] border border-line-2 bg-raised text-fg shadow-pop animate-pop-in",
+      className={cx("absolute top-[calc(100%+6px)] z-40 flex w-[340px] max-w-[calc(100vw-24px)] flex-col overflow-hidden rounded-[10px] border border-line-2 bg-raised text-fg shadow-pop animate-pop-in",
         align === "right" ? "right-0" : "left-0")}>
       <label className="flex h-9 items-center gap-2 border-b border-line px-3">
         <Search size={13} className="shrink-0 text-fg-3" />

@@ -1,5 +1,5 @@
-import { isTerminalRunStatus, type AgentRun, type SecretRequest, type Task, type Thread, type WebApp } from "@helm/protocol";
-import { sidebarRecentChats } from "./chat-list";
+import { isTerminalRunStatus, type AgentRun, type SecretRequest, type Task, type Thread } from "@helm/protocol";
+import { isListedChat } from "./chat-list";
 
 /** What a role / thread / task is waiting on from the owner: secure-input requests. */
 export interface Waiting {
@@ -16,11 +16,6 @@ export function waitingLabel(waiting: Waiting): string {
 }
 
 type Pending = { secretRequests: readonly SecretRequest[] };
-
-/** Pending secret requests anywhere (Helm is the one agent). */
-export function helmWaiting({ secretRequests }: Pending): Waiting {
-  return { secrets: secretRequests.filter((item) => item.status === "pending").length };
-}
 
 /** Pending items raised in this thread, or on the task the thread is linked to. */
 export function threadWaiting({ secretRequests }: Pending, thread: Pick<Thread, "id" | "taskId">): Waiting {
@@ -50,38 +45,6 @@ export function waitingThreadFor({ secretRequests }: Pending, threads: readonly 
   return undefined;
 }
 
-/** Sidebar dots: does any agent / any task have something waiting? */
-export function anyAgentWaiting({ secretRequests }: Pending): boolean {
-  return secretRequests.some((item) => item.status === "pending");
-}
-
-export function anyTaskWaiting({ secretRequests }: Pending, tasks: readonly Pick<Task, "id" | "threadId">[]): boolean {
-  const pending = secretRequests.filter((item) => item.status === "pending" && (item.taskId || item.threadId));
-  if (!pending.length) return false;
-  return tasks.some((task) => pending.some((item) => item.taskId === task.id || (!!task.threadId && item.threadId === task.threadId)));
-}
-
-/**
- * OS Dock badge count: matches the numeric unread counts shown in Helm's sidebar
- * (unread active chats + Web App unread counts like Slack) plus pending secret requests.
- * Board "Needs decision" tasks have no sidebar badge and never inflate the Dock count.
- */
-export function dockBadgeCount(state: {
-  threads: readonly Thread[];
-  webApps: readonly Pick<WebApp, "id">[];
-  appUnread: Readonly<Record<string, number>>;
-  appBadges: Readonly<Record<string, { count: number; hasDot: boolean }>>;
-  secretRequests: readonly SecretRequest[];
-}): number {
-  const unreadChats = sidebarRecentChats(state.threads).totalUnread;
-  const webAppUnread = state.webApps.reduce(
-    (sum, app) => sum + Math.max(state.appBadges[app.id]?.count ?? 0, state.appUnread[app.id] ?? 0),
-    0,
-  );
-  const pendingSecrets = state.secretRequests.filter((request) => request.status === "pending").length;
-  return unreadChats + webAppUnread + pendingSecrets;
-}
-
 /**
  * Whether a child handoff/subagent thread is still active (running or waiting on owner input).
  * Only active handoffs stay pinned above the composer; completed/settled ones belong chronologically in chat history.
@@ -93,4 +56,9 @@ export function isHandoffActive(
 ): boolean {
   return runs.some((run) => run.threadId === thread.id && !isTerminalRunStatus(run.status))
     || secretRequests.some((req) => req.status === "pending" && req.threadId === thread.id);
+}
+
+/** The number beside the menu bar item: chats with something new, and secrets asked for. */
+export function newsCount({ threads, secretRequests }: { threads: readonly Thread[]; secretRequests: readonly SecretRequest[] }): number {
+  return threads.filter((thread) => isListedChat(thread) && thread.unreadCount > 0).length + secretRequests.filter((request) => request.status === "pending").length;
 }

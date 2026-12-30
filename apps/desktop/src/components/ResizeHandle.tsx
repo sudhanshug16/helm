@@ -317,7 +317,7 @@ export function ResizeHandle(props: ResizeHandleProps): ReactElement {
         onKeyDown={handleKeyDown}
         onDragStart={(event) => event.preventDefault()}
         className={cx(
-          "group/resize no-drag z-20 shrink-0 touch-none select-none outline-none focus-visible:outline-none",
+          "group/resize z-20 shrink-0 touch-none select-none outline-none focus-visible:outline-none",
           vertical ? "w-[9px] cursor-col-resize" : "h-[9px] cursor-row-resize",
           !positioned && "relative",
           !positioned && vertical && (edge === "end" ? "self-stretch -ml-[5px] -mr-[4px]" : "self-stretch -ml-[4px] -mr-[5px]"),

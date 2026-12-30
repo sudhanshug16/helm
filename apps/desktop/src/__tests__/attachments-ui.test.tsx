@@ -305,7 +305,7 @@ describe("every chat surface forwards attachments", () => {
 
   test("a new chat starts from a dropped file", async () => {
     const view = await dom.mount(<AgentsView />);
-    await click(button(view.container, "New chat"));
+    await act(async () => useHelmStore.getState().startNewChat());
     await fire(view.container.querySelector("[data-chat-pane]")!, "drop", dragged([png()]));
     await click(sendButton(view.container));
     expect(calls.find((c) => c.method === "threads.create")!.params).toEqual({ id: expect.stringMatching(/^thr_/), kind: "side_chat", title: "shot.png" });

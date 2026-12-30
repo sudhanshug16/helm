@@ -7,7 +7,7 @@ import { activeProjects, projectById } from "../lib/presentation";
 import { useHelmStore } from "../store/useHelmStore";
 import { cx, Modal, useAction } from "./ui";
 
-export function ProjectDot({ color, size = 8, className }: { color?: string; size?: number; className?: string }) {
+function ProjectDot({ color, size = 8, className }: { color?: string; size?: number; className?: string }) {
   return <span aria-hidden className={cx("inline-block shrink-0 rounded-full", !color && "border border-fg-3", className)}
     style={{ width: size, height: size, ...(color && { background: color, boxShadow: `0 0 0 2px color-mix(in srgb, ${color} 22%, transparent)` }) }} />;
 }

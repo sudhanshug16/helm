@@ -95,7 +95,7 @@ export function AddPodModal({ close, onPaired }: { close: () => void; onPaired: 
   }
 
   if (paired) {
-    return <Modal title="Add pod" description="Paired. History keeps syncing in chunks; you can close this and watch it in the sidebar." onClose={close} width={500}>
+    return <Modal title="Add pod" description="Paired. History keeps syncing in chunks; you can close this and watch it under Pods & Mesh." onClose={close} width={500}>
       <div className="flex flex-col gap-4">
         <BackfillStatus progress={progress} paired name={name} />
         {error && <p role="alert" className="text-xs text-warn">{error}</p>}

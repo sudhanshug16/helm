@@ -12,9 +12,8 @@ import {
 import { ActiveRunBar } from "../components/ActiveRunBar";
 import { askAgentToFix, diagnosticsPrompt, DiagnosticsView, HEALTHY_DIAGNOSTICS_TEXT } from "../components/DiagnosticsPanel";
 import { AgentsView } from "../views/AgentsView";
-import { AgentsNav } from "../components/SidebarNav";
 import { BoardView } from "../views/BoardView";
-import { anyAgentWaiting, anyTaskWaiting, helmWaiting, taskWaiting, threadWaiting, waitingLabel, waitingThreadFor } from "../lib/attention";
+import { taskWaiting, threadWaiting, waitingLabel, waitingThreadFor } from "../lib/attention";
 import { useDeveloperMode } from "../lib/dev-mode";
 import type { Task, TaskId } from "@helm/protocol";
 import { textLabel } from "../lib/presentation";
@@ -288,14 +287,12 @@ describe("waiting-on-you visibility", () => {
     ownerRoleId: roleId, createdAt: "2026-12-08T09:00:00.000Z", updatedAt: "2026-12-08T09:00:00.000Z", ...overrides,
   } as unknown as Task);
 
-  test("helpers count pending items per role, thread and task, and label them", () => {
+  test("helpers count pending items per thread and task, and label them", () => {
     const main = thread("role_main");
     const side = thread("task_thread", { taskId: newId("task") as TaskId });
     const pending = {
       secretRequests: [secretRequest({ taskId: side.taskId }), secretRequest({ status: "submitted" }), secretRequest({ roleId: otherRoleId, threadId: main.id })],
     };
-    // Helm is the one agent: every pending request counts, whatever legacy role id it carries.
-    expect(helmWaiting(pending)).toEqual({ secrets: 2 });
     expect(threadWaiting(pending, side)).toEqual({ secrets: 1 });
     expect(threadWaiting(pending, main)).toEqual({ secrets: 1 });
     expect(threadWaiting({ secretRequests: [] }, main)).toEqual({ secrets: 0 });
@@ -305,39 +302,34 @@ describe("waiting-on-you visibility", () => {
     // Clicking a waiting agent prefers the thread holding the card over its main thread.
     expect(waitingThreadFor(pending, [main, side])?.id).toBe(side.id);
     expect(waitingThreadFor({ secretRequests: [] }, [main, side])).toBeUndefined();
-    expect(anyAgentWaiting(pending)).toBe(true);
-    expect(anyAgentWaiting({ secretRequests: [] })).toBe(false);
-    expect(anyTaskWaiting(pending, [{ id: side.taskId! }])).toBe(true);
-    expect(anyTaskWaiting(pending, [{ id: newId("task") as TaskId }])).toBe(false);
   });
 
-  test("sidebar Chat flags everything Helm waits on; AgentsView flags the waiting threads in All chats", () => {
-    useDeveloperMode.getState().setDeveloperMode(true);
+  test("the All chats page flags the waiting threads, the main one too", () => {
     const main = thread("role_main");
     const side = thread("side_chat", { title: "Deploy notes" });
-    renderState({ roles: [builder, otherRole], threads: [main, side], secretRequests: [secretRequest({ threadId: main.id }), secretRequest({ roleId: otherRoleId })] });
-    const html = renderToStaticMarkup(<><AgentsNav onCreate={() => {}} /><AgentsView initialAllChatsOpen /></>);
-    // Both requests count for Helm, whatever legacy role id one carries.
-    expect(html).toContain('aria-label="2 waiting"');
+    renderState({ roles: [builder, otherRole], threads: [main, side], chatHistoryOpen: true, secretRequests: [secretRequest({ threadId: main.id }), secretRequest({ roleId: otherRoleId })] });
+    const html = renderToStaticMarkup(<AgentsView />);
     expect(html).toContain("border-warn/50");
-    expect(html.match(/data-waiting="true"/g)?.length).toBeGreaterThanOrEqual(2); // unified Chat + the main thread row
     expect(html).toMatch(/Main thread.*?>Secret</);
-    // Scoped to the All chats popover: the sidebar also lists "Deploy notes" (nested under Chat) before the view's Main thread row.
-    expect(renderToStaticMarkup(<AgentsView initialAllChatsOpen />)).not.toMatch(/Deploy notes.*?>(Approval|Secret)</);
-    expect(renderToStaticMarkup(<AgentsNav />)).toMatch(new RegExp(`data-sidebar-chat="${side.id}"(?:(?!data-sidebar-chat=).)*?>Deploy notes<`));
-    expect(renderToStaticMarkup(<AgentsNav />)).not.toMatch(new RegExp(`data-sidebar-chat="${side.id}"(?:(?!data-sidebar-chat=).)*bg-warn`));
+    expect(html).toContain("Deploy notes");
+    expect(html).not.toMatch(/Deploy notes.*?>(Approval|Secret)</);
     expect(html).not.toMatch(/animate-(ping|pulse)[^"]*bg-warn/);
-    // The thread header offers a chat debug link for the open thread.
-    expect(html).toContain(`data-copy-debug-link="helm://chat/thread/${main.id}"`);
   });
 
-  test("sidebar + AgentsView mark side chats / task threads holding a secret request", () => {
+  test("the thread header offers a chat debug link for the open thread", () => {
+    useDeveloperMode.getState().setDeveloperMode(true);
+    const main = thread("role_main");
+    renderState({ roles: [builder], threads: [main] });
+    expect(renderToStaticMarkup(<AgentsView />)).toContain(`data-copy-debug-link="helm://chat/thread/${main.id}"`);
+  });
+
+  test("the All chats page marks a task thread whose task holds a secret request", () => {
     const main = thread("role_main");
     const linked = task();
     const side = thread("task_thread", { taskId: linked.id, title: "T-1 thread" });
-    renderState({ roles: [builder], threads: [main, side], tasks: [linked], secretRequests: [secretRequest({ taskId: linked.id })] });
-    const html = renderToStaticMarkup(<><AgentsNav onCreate={() => {}} /><AgentsView initialAllChatsOpen /></>);
-    expect(html).toContain("Needs input");
+    renderState({ roles: [builder], threads: [main, side], tasks: [linked], chatHistoryOpen: true, secretRequests: [secretRequest({ taskId: linked.id })] });
+    const html = renderToStaticMarkup(<AgentsView />);
+    expect(html).toContain("Needs you");
     expect(html).toMatch(/T-1: Ship the login fix.*?>Secret</);
   });
 

@@ -46,7 +46,7 @@ If you stop before that, say which run is still open.
 ## 4. Fix the Class, Not the Report
 
 Several bugs came back three or more times (focus landing in the wrong place, stale chat titles, overlays pushing the page down) because only the reported path was fixed. For a bug report:
-- Name the underlying rule that was broken, then search for every surface and caller that depends on it (desktop chat, sidebar, Board, palette, pop-outs, mobile; every write path in core). Fix or rule out each one, and say which you checked.
+- Name the underlying rule that was broken, then search for every surface and caller that depends on it (chat, All chats, Board, the sidebar in Ardia, mobile; every write path in core). Fix or rule out each one, and say which you checked.
 - When bad data was already stored, repair existing rows too, on every pod.
 - Add a test that fails without the fix.
 

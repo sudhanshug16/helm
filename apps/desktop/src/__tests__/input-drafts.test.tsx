@@ -339,24 +339,23 @@ describe("views", () => {
     const [a, b] = [chat("Alpha"), chat("Beta")];
     useHelmStore.setState({ roles: [role], threads: [a, b], threadId: a.id, section: "agents", ...fakeCall() });
     let view = await dom.mount(<AgentsView />);
-    await click(view.container.querySelector<HTMLElement>("[data-all-chats-trigger]")!);
+    const showList = (chatHistoryOpen: boolean) => act(async () => useHelmStore.setState({ chatHistoryOpen }));
+    await showList(true);
     await type(field(view.container, "Search chats and messages"), "a");
+    await showList(false);
     await type(field(view.container, "Message Helm…"), "to Alpha");
     await act(async () => useHelmStore.getState().openThread(b.id));
     expect(field(view.container, "Message Helm…").value).toBe("");
     await type(field(view.container, "Message Helm…"), "to Beta");
     await view.unmount();
     view = await dom.mount(<AgentsView />);
-    await click(view.container.querySelector<HTMLElement>("[data-all-chats-trigger]")!);
+    await showList(true);
     expect(field(view.container, "Search chats and messages").value).toBe("a");
+    await showList(false);
     expect(field(view.container, "Message Helm…").value).toBe("to Beta");
     await act(async () => useHelmStore.getState().openThread(a.id));
     expect(field(view.container, "Message Helm…").value).toBe("to Alpha");
     await view.unmount();
-    // Asked for the unread list from another section: an old search must not hide it.
-    useHelmStore.setState({ section: "board" });
-    useHelmStore.getState().openChatList("unread");
-    expect(getDraft("chats.search")).toBeUndefined();
   });
 
   test("Chat: starting a new chat clears its blank draft for the next one", async () => {

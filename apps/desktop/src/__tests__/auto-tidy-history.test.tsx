@@ -1,20 +1,15 @@
-import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
-import { act } from "react";
+import { afterEach, describe, expect, test } from "bun:test";
 import {
   helmAgentTemplate, newId, nowIso,
   type AgentId, type AgentRole, type AgentRun, type SecretRequest, type T3CodeWatch, type Task, type TaskId, type Thread, type ThreadId,
 } from "@helm/protocol";
-import { ChatHistoryModal } from "../components/ChatHistoryModal";
-import { WorkSidebarContent } from "../components/WorkSidebar";
 import { CHAT_LAST_ACTIVE_KEY, selectChatsToTidy } from "../lib/auto-tidy";
-import { DEFAULT_BROWSER_PREFS, type ClosedTabEntry } from "../lib/browser-features";
+import { DEFAULT_BROWSER_PREFS } from "../lib/browser-features";
 import { chatLabel } from "../lib/chat-list";
 import { OPEN_CHAT_TABS_KEY } from "../lib/open-chat-tabs";
 import { SPLIT_TABS_STORAGE_KEY } from "../lib/split-tabs";
 import { SIDEBAR_WORK_ORDER_KEY } from "../lib/work-sidebar";
-import { applyEvent, useHelmStore, type HelmState } from "../store/useHelmStore";
-import { BrowserSettings } from "../views/BrowserSettings";
-import { click, installDom, type TestDom } from "./helpers/dom";
+import { applyEvent, useHelmStore } from "../store/useHelmStore";
 import { storeHarness } from "./helpers/store";
 
 const { initial } = storeHarness();
@@ -169,85 +164,10 @@ describe("Chat auto-tidy & primary task chat title display", () => {
   });
 });
 
-/* ------------------------------------------------------------------------ */
-/* 2. Unified History UI (Tabs + Chats + Revive) & Browser Settings         */
-/* ------------------------------------------------------------------------ */
+describe("tidyIdleChats", () => {
+  afterEach(resetStore);
 
-describe("Unified History UI & Auto-tidy settings", () => {
-  let dom: TestDom;
-  beforeAll(async () => { dom = await installDom(); });
-  afterAll(async () => { await dom.restore(); });
-  afterEach(async () => { await dom.cleanup(); resetStore(); });
-
-  test("History modal shows auto-tidied tabs and chats, restores tabs in 1 click, and revives archived shipped chats", async () => {
-    const shippedTaskId = newId("task") as TaskId;
-    const shippedTask = makeTask("T-551", "ActiveAdmin pickup slot red highlight", "shipped", { id: shippedTaskId });
-    const shippedChat = makeThread("Build the proposed project", {
-      kind: "side_chat",
-      taskId: shippedTaskId,
-      status: "archived",
-      updatedAt: nowIso(),
-    });
-    shippedTask.threadId = shippedChat.id;
-    const idleChat = makeThread("Idle brainstorm", { status: "active", updatedAt: nowIso() });
-    const closedTab: ClosedTabEntry = {
-      id: "ct_1",
-      url: "https://github.com/noscrubs/pull/5437",
-      title: "PR #5437",
-      closedAt: nowIso(),
-      reason: "wrangled",
-    };
-
-    const restoredTabs: string[] = [];
-    const unarchivedIds: string[] = [];
-    useHelmStore.setState({
-      mode: "live",
-      section: "board",
-      chatHistoryOpen: true,
-      threads: [shippedChat, idleChat],
-      tasks: [],
-      history: { shipped: [shippedTask], archived: [] },
-      browserClosedTabs: [closedTab],
-      restoreClosedTab: (async (id: string) => {
-        restoredTabs.push(id);
-        useHelmStore.setState((s) => ({ browserClosedTabs: s.browserClosedTabs.filter((c) => c.id !== id) }));
-      }) as unknown as HelmState["restoreClosedTab"],
-      unarchiveThread: (async (id: ThreadId) => {
-        unarchivedIds.push(id);
-        useHelmStore.setState((s) => ({
-          threads: s.threads.map((t) => (t.id === id ? { ...t, status: "active" } : t)),
-        }));
-      }) as unknown as HelmState["unarchiveThread"],
-    });
-
-    const { container } = await dom.mount(<ChatHistoryModal />);
-    expect(container.textContent).toContain("History");
-    expect(container.querySelector('[data-history-tab-row="ct_1"]')).toBeTruthy();
-    expect(container.textContent).toContain("Auto-tidied");
-    expect(container.querySelector(`[data-history-chat-row="${idleChat.id}"]`)).toBeTruthy();
-
-    // Switch to Archived filter → shipped task chat renders its canonical task title and 1-click Revive button!
-    const archivedTab = [...container.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes("Archived"))!;
-    await click(archivedTab);
-    expect(container.textContent).toContain("T-551: ActiveAdmin pickup slot red highlight");
-    expect(container.textContent).toContain("Shipped");
-    const reviveBtn = container.querySelector<HTMLButtonElement>(`[data-revive-chat="${shippedChat.id}"]`)!;
-    expect(reviveBtn).toBeTruthy();
-    await click(reviveBtn);
-    expect(unarchivedIds).toEqual([shippedChat.id]);
-    expect(useHelmStore.getState().chatHistoryOpen).toBe(false);
-
-    // Reopen History on Tabs filter and restore the auto-tidied tab in 1 click!
-    await act(async () => { useHelmStore.setState({ chatHistoryOpen: true }); });
-    const tabsFilter = [...container.querySelectorAll<HTMLButtonElement>("button")].find((b) => b.textContent?.includes("Tabs"))!;
-    await click(tabsFilter);
-    const restoreRowBtn = container.querySelector<HTMLButtonElement>('[data-history-tab-row="ct_1"] button')!;
-    await click(restoreRowBtn);
-    expect(restoredTabs).toEqual(["ct_1"]);
-    expect(useHelmStore.getState().chatHistoryOpen).toBe(false);
-  });
-
-  test("WorkSidebar renders 'History' footer and stays empty after auto-tidy clears all idle chats", async () => {
+  test("idle chats leave the open list", () => {
     const oldIso = new Date(Date.now() - 3 * HOUR_MS).toISOString();
     const idleChat = makeThread("Old question", { updatedAt: oldIso });
     useHelmStore.setState({
@@ -261,25 +181,5 @@ describe("Unified History UI & Auto-tidy settings", () => {
     const tidied = useHelmStore.getState().tidyIdleChats();
     expect(tidied).toEqual({ archived: 0, idle: 1 });
     expect(useHelmStore.getState().openChatTabs).toEqual([]);
-
-    // WorkSidebar must NOT resurrect the tidied chat back into the sidebar!
-    const { container } = await dom.mount(<WorkSidebarContent mode="docked" />);
-    expect(container.querySelector(`[data-sidebar-chat-row="${idleChat.id}"]`)).toBeNull();
-    expect(container.querySelector("[data-chat-history-trigger]")?.textContent).toContain("History");
-  });
-
-  test("BrowserSettings exposes minimal Auto-tidy Tabs & Chats controls with 1h / 4-tab defaults", async () => {
-    let tidied = false;
-    useHelmStore.setState({
-      mode: "live",
-      browserPrefs: DEFAULT_BROWSER_PREFS,
-      wrangleIdleNow: (async () => { tidied = true; return { tabs: 2, chats: 1 }; }) as unknown as HelmState["wrangleIdleNow"],
-    });
-    const { container } = await dom.mount(<BrowserSettings />);
-    expect(container.textContent).toContain("Auto-tidy Tabs & Chats");
-    expect(container.querySelector<HTMLSelectElement>('select[aria-label="Tidy after inactivity"]')?.value).toBe("60");
-    expect(container.querySelector<HTMLSelectElement>('select[aria-label="Keep at least open tabs"]')?.value).toBe("4");
-    await click(container.querySelector<HTMLButtonElement>("[data-auto-tidy-now]")!);
-    expect(tidied).toBe(true);
   });
 });

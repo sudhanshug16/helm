@@ -24,23 +24,3 @@ export async function saveHubSettings(callSystem: CallSystemFn, patch: HubConfig
   const apiKeyRef = apiKey?.trim() ? await storeHubApiKey(callSystem, apiKey) : undefined;
   return hubAutomationsApi(callSystem).hubConfigure({ ...patch, ...(apiKeyRef && { apiKeyRef }) });
 }
-
-/* --------------------------- onboarding (Connect screen) --------------------------- */
-
-export interface HubOnboarding { url: string; apiKey: string }
-
-/** Held in memory only (never localStorage) until the first pod connection applies it. */
-let pending: HubOnboarding | undefined;
-
-export function setPendingHubOnboarding(value: HubOnboarding | undefined) {
-  pending = value && value.url.trim() && value.apiKey.trim() ? { url: normalizeHubUrl(value.url), apiKey: value.apiKey.trim() } : undefined;
-}
-export const pendingHubOnboarding = () => pending;
-
-/** Apply Hub URL + key entered on the Connect screen once a pod is live. Resolves `undefined` when nothing is pending. */
-export async function applyPendingHubOnboarding(callSystem: CallSystemFn): Promise<HubStatus | undefined> {
-  const next = pending;
-  if (!next) return undefined;
-  pending = undefined;
-  return saveHubSettings(callSystem, { url: next.url, enabled: true }, next.apiKey);
-}

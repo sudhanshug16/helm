@@ -1,7 +1,7 @@
 import { DEFAULT_DAEMON } from "../lib/helm-client";
 import { useCallback, useEffect, useState, type CSSProperties } from "react";
 import {
-  Activity, ArrowUpRight, BookOpen, Bot, Brain, Check, Chrome, Cloud, Copy, Cpu, Download, Globe, KeyRound, Keyboard, Laptop, Lock, Mic, MoonStar, Play, Plug, Plus, RefreshCw, Repeat, RotateCcw, Server, Settings2, SlidersHorizontal, Square, Terminal, X,
+  Activity, ArrowUpRight, BookOpen, Bot, Brain, Check, Chrome, Cloud, Copy, Cpu, Download, Globe, KeyRound, Laptop, Lock, Mic, MoonStar, Play, Plug, Plus, RefreshCw, Repeat, RotateCcw, Server, Settings2, SlidersHorizontal, Square, Terminal, X,
   type LucideIcon,
 } from "lucide-react";
 import { isSyncActive, isTerminalRunStatus, type AgentRun, type DaemonSystemOutput, type MeshPeerState, type PeerSyncProgress, type PodNode } from "@helm/protocol";
@@ -12,12 +12,10 @@ import { SecretRequestsStrip } from "../components/SecretRequestCard";
 import { cx, Dot, EmptyState, Modal, Panel, Pill, ProgressBar, Segmented, Spinner, Toggle, useAction, ViewHeader, type Tone } from "../components/ui";
 import { urlHost } from "../lib/browser";
 import { useIsDeveloperMode } from "../lib/dev-mode";
-import { isBrowserTab } from "../lib/browser-tab-flag";
 import { useHelmAppLink } from "../lib/helm-app";
 import { getDesktopBridge, isDesktop, type DesktopCliInstallStatus } from "../lib/desktop-bridge";
 import type { LocalPodStatus } from "../lib/local-pod";
 import { age, compact, recentRuns, runDuration, shortTime, syncedText, syncStatsText, textLabel, usd } from "../lib/presentation";
-import { BrowserSettings } from "./BrowserSettings";
 import { DictationSettings } from "./DictationSettings";
 import { HabitsSettings } from "./HabitsSettings";
 import { MemoryView } from "./MemoryView";
@@ -26,7 +24,6 @@ import { QuietTimeSettings } from "./QuietTimeSettings";
 import { HubSettings } from "./HubSettings";
 import { InternalModelSettings } from "./InternalModelSettings";
 import { GeneralSettings } from "./SettingsGeneral";
-import { ShortcutsSettings } from "./ShortcutsSettings";
 import { SkillsSettings } from "./SkillsSettings";
 import { BrowserControlPanel, CliPanel, HarnessesPanel, ImportersPanel, IntegrationsSettings, SecretsPanel } from "./SystemIntegrations";
 import { SystemUpdates } from "./SystemUpdates";
@@ -526,14 +523,12 @@ function RunsOverview() {
 }
 
 export const SETTINGS_TABS = [
-  { id: "general", label: "General", icon: SlidersHorizontal, description: "Appearance, typing, and which pod this window talks to." },
+  { id: "general", label: "General", icon: SlidersHorizontal, description: "The Helm app on this computer, typing, developer options, and crash reports." },
   { id: "habits", label: "Habits", icon: Repeat, description: "Plain-English standing preferences added to every Helm agent's context, so Helm adapts to how you work." },
   { id: "memory", label: "Memory", icon: Brain, description: "Decisions, preferences, and people Helm remembers across your conversations." },
-  { id: "shortcuts", label: "Shortcuts", icon: Keyboard, description: "Assign direct keyboard shortcuts to any Web App, screen, or project." },
   { id: "quiet", label: "Quiet Time", icon: MoonStar, description: "Hold non-urgent interruptions during set hours. Agents keep working." },
-  { id: "permissions", label: "Permissions", icon: Lock, description: "OS hardware access (mic, camera, screen), per-site allow/block rules, and live OS-vs-site activity log." },
-  { id: "dictation", label: "Dictation", icon: Mic, description: "System-wide voice-to-text, smart cleanup, personal dictionary, and crash-safe recording recovery." },
-  { id: "browser", label: "Browser", icon: Globe, description: "Pre-installed uBlock Origin, Chrome extensions, search engine, bookmarks, and browsing data." },
+  { id: "permissions", label: "Permissions", icon: Lock, description: "What macOS lets the Helm app use: microphone, camera, screen and Accessibility." },
+  { id: "dictation", label: "Dictation", icon: Mic, description: "System-wide voice-to-text, smart cleanup, personal dictionary, and recordings to try again. The Helm app does the listening." },
   { id: "pods", label: "Pods & Mesh", icon: Server, description: "Paired pods, mesh sync, and browser routing." },
   { id: "hub", label: "Helm Hub", icon: Cloud, description: "Team server: API key, LLM / dictation proxy, shared scripts, and issue reports." },
   { id: "integrations", label: "Integrations", icon: Plug, description: "Event connectors, routing rules, pending events, and MCP servers." },
@@ -543,24 +538,15 @@ export const SETTINGS_TABS = [
   { id: "updates", label: "Updates", icon: Download, description: "Helm releases for every pod and connected client." },
 ] as const satisfies readonly { id: SettingsTab; label: string; icon: LucideIcon; description: string }[];
 
-/** Pages that show less in Ardia say so. */
-const IN_ARDIA: Partial<Record<SettingsTab, string>> = {
-  general: "The Helm app on this computer, typing, developer options, and crash reports.",
-  permissions: "What macOS lets the Helm app use: microphone, camera, screen and Accessibility.",
-  dictation: "System-wide voice-to-text, smart cleanup, personal dictionary, and recordings to try again. The Helm app does the listening.",
-};
-
 /** Only the active sub-page mounts, so inactive pages never fetch or poll. */
 function SettingsPage({ tab }: { tab: SettingsTab }) {
   switch (tab) {
     case "general": return <GeneralSettings />;
-    case "shortcuts": return <ShortcutsSettings />;
     case "quiet": return <QuietTimeSettings />;
     case "habits": return <HabitsSettings />;
     case "memory": return <MemoryView embedded />;
     case "permissions": return <PermissionsSettings />;
     case "dictation": return <DictationSettings />;
-    case "browser": return <BrowserSettings />;
     case "pods": return <><LocalEnginePanel /><PodsPanel /><BrowserControlPanel /></>;
     case "hub": return <HubSettings />;
     case "integrations": return <IntegrationsSettings />;
@@ -580,8 +566,7 @@ export function SettingsView() {
 export function SettingsLayout({ tab, onSelect }: { tab: SettingsTab; onSelect: (tab: SettingsTab) => void }) {
   const developerMode = useIsDeveloperMode();
   useHelmAppLink();
-  // Helm's own browser and its shortcuts mean nothing in Ardia.
-  const visibleTabs = SETTINGS_TABS.filter((item) => (developerMode || item.id !== "harnesses") && !(isBrowserTab() && (item.id === "browser" || item.id === "shortcuts")));
+  const visibleTabs = SETTINGS_TABS.filter((item) => developerMode || item.id !== "harnesses");
   useEffect(() => {
     if (!developerMode && tab === "harnesses") onSelect("general");
   }, [developerMode, tab, onSelect]);
@@ -590,8 +575,7 @@ export function SettingsLayout({ tab, onSelect }: { tab: SettingsTab; onSelect: 
     ? "Event connectors, routing rules, webhooks, and Slack workspaces."
     : current.id === "secrets" && !developerMode
       ? "Pending secret requests and write-only pod secrets."
-      : isBrowserTab() ? IN_ARDIA[current.id] ?? current.description
-        : current.description;
+      : current.description;
   const navPane = useResizablePane("settings-nav", { defaultSize: 204, min: 156, max: 320 });
   return <div className="flex min-h-0 flex-1 flex-col">
     <ViewHeader title="Settings" icon={Settings2} />

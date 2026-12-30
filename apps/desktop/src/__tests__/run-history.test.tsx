@@ -172,20 +172,6 @@ describe("connecting", () => {
   });
 });
 
-test("a Web App pop-out loads no runs", async () => {
-  const pod = startPod();
-  const live = makeRun(1, { status: "running", finishedAt: undefined });
-  pod.runs.push(live);
-  fillHistory(pod);
-  useHelmStore.setState({ popoutTarget: { kind: "app", appId: "synthetic-app", key: "app:synthetic-app" } });
-  try {
-    await connect(pod);
-    expect(pod.runCalls()).toEqual([]);
-  } finally {
-    useHelmStore.setState({ popoutTarget: undefined });
-  }
-});
-
 describe("reconnecting", () => {
   test("keeps older runs loaded since, ends live runs that finished meanwhile and drops ones the pod no longer has", async () => {
     const pod = startPod();

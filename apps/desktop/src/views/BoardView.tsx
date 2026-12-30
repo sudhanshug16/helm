@@ -200,14 +200,14 @@ export function BoardView({ addFocus }: { addFocus: number }) {
   useEffect(() => {
     const keydown = (event: KeyboardEvent) => {
       if (isEditing(event.target) || event.metaKey || event.ctrlKey || event.altKey || useHelmStore.getState().taskId || document.querySelector("dialog[open]")) return;
-      // `C` (new task) is global — see AppShell.
+      // `C` (new task) is in `PopoutShell`.
       if (event.key === "/") { event.preventDefault(); document.getElementById("board-filter")?.focus(); }
     };
     window.addEventListener("keydown", keydown);
     return () => window.removeEventListener("keydown", keydown);
   }, []);
 
-  // Keeps "5m ago" current while nothing else renders the Board (a pop-out window has no clock of its own).
+  // Keeps "5m ago" current while nothing else renders the Board.
   const [, tick] = useState(0);
   useEffect(() => {
     const timer = setInterval(() => tick((count) => count + 1), 30_000);

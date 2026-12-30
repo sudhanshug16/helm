@@ -12,7 +12,6 @@ import type {
 import type { DesktopOverlayActionEvent, DesktopOverlayInput, TabMenuAction } from "./browser-overlays";
 import type { DesktopWebNotification, WebAppBadge } from "./web-app-routing";
 import type { NavCommandSource, NavDirection } from "./nav-history";
-import type { PopoutKey, PopoutSectionId } from "./popout";
 import type { PointAgentOption, PointChatSnapshot, PointScreenshot, PointTarget } from "./point-context";
 import type {
   OsPermissionKey,
@@ -110,8 +109,6 @@ export interface DesktopTabBounds {
   active?: boolean;
 }
 export interface DesktopAppRouteEvent { appId: string; tabId?: number }
-/** Main → shell: switch to a section (`tabId` selects a Browser tab). */
-export interface DesktopOpenSectionTarget { section: PopoutSectionId | "settings-browser" | "settings-permissions"; tabId?: number }
 export interface DesktopAppBadgeEvent extends WebAppBadge { appId: string }
 
 export type DesktopBridgeStatus = {
@@ -235,10 +232,6 @@ export interface DesktopBrowserApi {
   openDevTools(tabId: number): Promise<void>;
   /** Sync the user's configured Web Apps so link clicks and background preloading stay up to date. */
   setWebApps?(apps: readonly WebApp[]): void;
-  /** Pop a Web App out into its own standalone OS window (or focus it if already popped out). */
-  popOutApp?(appId: string): Promise<{ poppedOut: string[] }>;
-  /** Dock a popped-out Web App window back inside Helm's main window. */
-  dockApp?(appId: string): Promise<{ poppedOut: string[] }>;
   /** Hand every native tab to the pod's agents (`/ws/chrome-ext`). Without a token, a loopback pod uses its owner token. */
   connectPodBridge(input: { origin: string; token?: string }): Promise<DesktopBridgeStatus>;
   disconnectPodBridge(): Promise<void>;
@@ -249,8 +242,6 @@ export interface DesktopBrowserApi {
   onNotification?(listener: (notification: DesktopWebNotification) => void): () => void;
   /** Emitted when a Web App's live unread badge (from Badging API or title) changes. */
   onAppBadge?(listener: (badge: DesktopAppBadgeEvent) => void): () => void;
-  /** Emitted when Web Apps are popped out into standalone windows or docked back. */
-  onPopoutChanged?(listener: (appIds: string[]) => void): () => void;
   /** Emitted after ⇧⌘C / Ctrl+Shift+C in a focused main-window tab copied its URL (the main process owns the clipboard write). */
   onUrlCopied?(listener: (event: { url: string }) => void): () => void;
   /** Emitted when the user chooses "Hide from status bar" from a menu bar icon's right-click menu. */
@@ -313,8 +304,6 @@ export interface DesktopBrowserApi {
   onPrefsChanged?(listener: (prefs: BrowserPrefs) => void): () => void;
   onExtensionsChanged?(listener: (extensions: BrowserExtensionInfo[]) => void): () => void;
   onTargetUrl?(listener: (payload: { tabId: number; url: string }) => void): () => void;
-  /** Show a section (a Browser tab, Settings → Browser / Permissions, or a section docked back from a pop-out). */
-  onOpenSection?(listener: (target: DesktopOpenSectionTarget) => void): () => void;
 
   /* --- floating chrome overlays over the native viewport (zero layout shift; see `lib/browser-overlays.ts`) --- */
   /** Show / move / update / hide a floating Omnibox / Find / status overlay `WebContentsView` above the tabs. */
@@ -638,26 +627,6 @@ export interface HelmDesktopBridge {
   setNavShortcuts?(accelerators: readonly string[]): void;
   /** Back / Forward routing between the app stack and tab page history (see `lib/nav-history.ts`). */
   navHistory?: DesktopNavHistoryApi;
-  /** Pop-out windows for Web Apps and Helm sections (see `lib/popout.ts`). Older builds lack it. */
-  popout?: DesktopPopoutApi;
-  /** `helm://chat/...` deep links opened from the OS (macOS `open-url`, Linux / Windows argv). */
-  deepLinks?: DesktopDeepLinkApi;
-}
-
-export interface DesktopPopoutApi {
-  /** Pop a target out into its own window (or bring its existing window to the front). */
-  open(key: PopoutKey): Promise<{ poppedOut: PopoutKey[] }>;
-  /** Close a target's pop-out window and show it in the main window again. */
-  dock(key: PopoutKey): Promise<{ poppedOut: PopoutKey[] }>;
-  list(): Promise<PopoutKey[]>;
-  /** Every shell window hears about every pop-out opening or closing. */
-  onChanged(listener: (keys: PopoutKey[]) => void): () => void;
-}
-
-export interface DesktopDeepLinkApi {
-  /** Call once subscribed: returns links that arrived before the shell was ready (cold start). */
-  take(): Promise<string[]>;
-  onLink(listener: (payload: { url: string }) => void): () => void;
 }
 
 /** Main → shell: step the app stack (never a tab's page history; main steps those itself). */

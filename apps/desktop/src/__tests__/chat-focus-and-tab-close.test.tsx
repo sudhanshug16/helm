@@ -1,9 +1,9 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { act, type ReactNode } from "react";
 import type { PodBrowserTab, T3CodeWatch } from "@helm/protocol";
-import { handleBrowserShortcut } from "../components/AppShell";
 import { ChatPane } from "../components/ChatPane";
 import { T3ThreadList } from "../components/T3Status";
+import { currentTab } from "../lib/browser";
 import { chatPaneForTyping } from "../lib/chat-focus";
 import { useDeveloperMode } from "../lib/dev-mode";
 import { clearAllDrafts } from "../lib/drafts";
@@ -204,14 +204,15 @@ describe("closing Browser tabs quickly", () => {
     return { api, calls, pending, push: (tabs: PodBrowserTab[]) => push(tabs) };
   }
   const shown = () => useHelmStore.getState().browserTabs.map((item) => item.tabId);
+  const closeShown = () => { void useHelmStore.getState().closeBrowserTab(currentTab(useHelmStore.getState())!.tabId); };
   const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
 
-  test("ten ⌘W in a row close ten different tabs without waiting for the browser", async () => {
+  test("ten closes in a row close ten different tabs without waiting for the browser", async () => {
     const ids = Array.from({ length: 10 }, (_, i) => i + 1);
     const n = native(ids);
     for (const id of ids) {
       expect(useHelmStore.getState().activeBrowserTabId).toBe(id);
-      expect(handleBrowserShortcut("w", useHelmStore.getState())).toBe(true);
+      closeShown();
     }
     expect(n.calls).toEqual(ids);
     expect(shown()).toEqual([]);
@@ -275,8 +276,8 @@ describe("closing Browser tabs quickly", () => {
 
   test("a Web App's sub-tabs advance right away too", async () => {
     const n = native([1, 2, 3], "app_slack");
-    handleBrowserShortcut("w", useHelmStore.getState());
-    handleBrowserShortcut("w", useHelmStore.getState());
+    closeShown();
+    closeShown();
     expect(n.calls).toEqual([1, 2]);
     expect(useHelmStore.getState().activeAppTabs).toEqual({ app_slack: 3 });
     expect(shown()).toEqual([3]);

@@ -52,7 +52,7 @@ export function isSidebarVisible(collapsed: boolean, peekOpen: boolean, hoverOpe
   return !collapsed || peekOpen || hoverOpen;
 }
 
-/** Cross-window `storage` sync for the collapsed sidebar preference. Mount once in `AppShell`. */
+/** Cross-window `storage` sync for the collapsed sidebar preference. */
 export function useSidebarPrefsEffect(): void {
   useEffect(() => {
     const onStorage = (event: StorageEvent) => {

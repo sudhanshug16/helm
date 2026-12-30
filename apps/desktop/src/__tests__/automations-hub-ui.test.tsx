@@ -15,7 +15,7 @@ import {
   grantMcpServerTemplate, grantMcpServerToHelm, setAllMcpServers, toggleMcpServer,
 } from "../lib/mcp-access";
 import { useDeveloperMode } from "../lib/dev-mode";
-import { applyPendingHubOnboarding, HUB_API_KEY_SECRET, normalizeHubUrl, pendingHubOnboarding, saveHubSettings, setPendingHubOnboarding } from "../lib/hub";
+import { HUB_API_KEY_SECRET, normalizeHubUrl, saveHubSettings } from "../lib/hub";
 import {
   attachmentCandidates, buildIssueInput, dispatchUiAction, filterAutomations, lintAutomationCode, AUTOMATION_TEMPLATES, nPlusOneIssueDraft, pageInfo, rowActionPayload,
   runIssueContext, sortRows, telemetrySummary,
@@ -27,8 +27,6 @@ import {
 } from "../views/HubSettings";
 import { AutomationsWorkspace } from "../views/AutomationsView";
 import { SETTINGS_TABS } from "../views/SettingsView";
-import { resolveSidebarItems } from "../lib/sidebar-order";
-import { sections } from "../components/AppShell";
 import { storeHarness } from "./helpers/store";
 
 const HELM_ROLE = helmAgentTemplate();
@@ -36,7 +34,6 @@ const instantiateHelm = (template: AgentRoleTemplate): AgentRole => ({ ...templa
 
 const { serverState } = storeHarness();
 afterEach(() => {
-  setPendingHubOnboarding(undefined);
   useDeveloperMode.getState().resetForTests();
 });
 
@@ -322,19 +319,6 @@ describe("HubSettings", () => {
     expect(() => hubPatch({ url: "https://hub.team.dev", apiKey: "", enabled: true, proxyLlm: false, proxyDictation: false, maxEventsPerBatch: "0", maxEventsPerMinute: "1", syncIntervalSec: "1" }))
       .toThrow("Max events per batch");
     expect(() => normalizeHubUrl("ftp://x")).toThrow();
-  });
-
-  test("Connect-screen onboarding is held in memory and applied once a pod is live", async () => {
-    setPendingHubOnboarding({ url: "hub.team.dev", apiKey: "k_123" });
-    expect(pendingHubOnboarding()).toEqual({ url: "https://hub.team.dev", apiKey: "k_123" });
-    const { calls, callSystem } = fakeCallSystem((method) => method === "secrets.set" ? { ref: "secret:hub_api_key" } : hubStatus);
-    expect(await applyPendingHubOnboarding(callSystem)).toEqual(hubStatus);
-    expect(calls.map((call) => call.method)).toEqual(["secrets.set", "hub.configure"]);
-    expect(calls[1]!.input).toEqual({ config: { url: "https://hub.team.dev", enabled: true, apiKeyRef: "secret:hub_api_key" } });
-    expect(pendingHubOnboarding()).toBeUndefined();
-    expect(await applyPendingHubOnboarding(callSystem)).toBeUndefined();
-    const { ConnectPodScreen } = await import("../components/ConnectPodScreen");
-    expect(renderToStaticMarkup(<ConnectPodScreen />)).toContain("Connect Helm Hub (Team API Key)");
   });
 });
 
@@ -644,11 +628,6 @@ describe("AutomationsWorkspace", () => {
     expect(AUTOMATION_TEMPLATES.map((item) => item.name)).toEqual([
       "Structured screen", "Webhook alert", "Scheduled report", "Sandboxed custom UI",
     ]);
-  });
-
-  test("Apps sits in the workspace nav under the stable `automations` id (sidebar order + ⌘ shortcuts)", () => {
-    expect(sections.map((item) => [item.id, item.label])).toEqual([["browser", "Browser"], ["board", "Work"], ["apps", "Apps"]]);
-    expect(resolveSidebarItems([], []).map((item) => item.key)).toEqual(["section:browser", "section:board", "section:apps"]);
   });
 });
 

@@ -55,52 +55,14 @@ export function draftChatTitle(content: string, max = 60, attachments: readonly 
   return `${(word > max / 2 ? cut.slice(0, word) : cut).trimEnd()}…`;
 }
 
-/** Most chats nested under `Chat` in the left sidebar. */
-export const SIDEBAR_CHAT_LIMIT = 4;
-
-export interface SidebarRecentChats {
-  /** At most `SIDEBAR_CHAT_LIMIT` chats: unread first (newest first), then the most recent read ones. */
-  items: readonly Thread[];
-  /** Unread active chats, main threads included (the `Chat` badge). */
-  totalUnread: number;
-  /** Unread chats that didn't fit in `items` (main threads excluded: `Chat` itself opens main). */
-  overflowUnread: number;
-}
-
 const newestFirst = (a: Thread, b: Thread) => b.updatedAt.localeCompare(a.updatedAt) || b.id.localeCompare(a.id);
 
 /** A chat the owner can see and triage: active, not a background handoff or an internal request. */
 export const isListedChat = (thread: Thread) => thread.status === "active" && !thread.handoff && thread.kind !== "system_internal";
 
-/**
- * The chats nested under `Chat` in the left sidebar (Arc-style). Unread chats win the slots, then the most
- * recently active read chats fill the rest, so the sidebar never grows past `SIDEBAR_CHAT_LIMIT` rows. Main threads
- * are left out (the `Chat` row opens main) but still count toward `totalUnread`. Several selectors read this on every
- * store write, so they share one result per `threads` array.
- */
-const recencyCache = new WeakMap<readonly Thread[], readonly ThreadId[]>();
-
-export const sidebarRecentChats = perArray((threads: readonly Thread[]): SidebarRecentChats => {
-  const listed = threads.filter(isListedChat);
-  const totalUnread = listed.filter((thread) => thread.unreadCount > 0).length;
-  recencyCache.set(
-    threads,
-    [...listed]
-      .sort(newestFirst)
-      .map((thread) => thread.id),
-  );
-  const chats = listed.filter((thread) => thread.kind !== "role_main" && !isCanonicalProjectThread(thread));
-  const unread = chats.filter((thread) => thread.unreadCount > 0).sort(newestFirst);
-  const read = chats.filter((thread) => thread.unreadCount <= 0).sort(newestFirst);
-  const items = [...unread.slice(0, SIDEBAR_CHAT_LIMIT), ...read.slice(0, Math.max(0, SIDEBAR_CHAT_LIMIT - unread.length))];
-  return { items, totalUnread, overflowUnread: Math.max(0, unread.length - SIDEBAR_CHAT_LIMIT) };
-});
-
-/** Active non-handoff non-internal thread ids sorted newest-first, sharing `sidebarRecentChats`'s single pass per `threads` array. */
-export function activeChatIdsByRecency(threads: readonly Thread[]): readonly ThreadId[] {
-  sidebarRecentChats(threads);
-  return recencyCache.get(threads) ?? [];
-}
+/** Active chats' ids, newest first. Several selectors read this on every store write, so they share one sort per `threads` array. */
+export const activeChatIdsByRecency = perArray((threads: readonly Thread[]): readonly ThreadId[] =>
+  threads.filter(isListedChat).sort(newestFirst).map((thread) => thread.id));
 
 /* ------------------------------ multi-select ------------------------------ */
 

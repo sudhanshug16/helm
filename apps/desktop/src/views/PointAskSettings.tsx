@@ -73,7 +73,6 @@ export function PointAskSettings({ dictation, isMac }: { dictation: DictationCon
         <div className="flex flex-col gap-2.5">
           <p className="text-xs leading-relaxed text-fg-2">
             Type or dictate a question. Choose Point at screen to attach an element or region before sending.
-            {remote ? "Also in Helm's menu bar item." : "Also in the Command Palette and the menu bar."}
           </p>
           <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-2xs text-fg-3">
             <span className="inline-flex items-center gap-1.5"><MousePointerClick size={12} className="text-fg-2" /> Click to snap to an element</span>

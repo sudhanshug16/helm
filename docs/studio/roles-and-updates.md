@@ -66,7 +66,6 @@ The admin keeps the Past sessions page in their copy. Studio still alerts on it 
 |---|---|---|
 | Hub Git | One personal and one org repo per Hub (`packages/hub/src/routes/git.ts:10`). Org push follows `orgRepoWritable` (`git.ts:163`) | Add per-item upstreams under the same push rule and per-user fork backups |
 | Pod sync | Pull merges with `-X ours` (`packages/daemon/src/automations/store.ts:442`) | Automations keep it. Items fetch only and merge per property in the daemon |
-| Sidebar | Web Apps setting (`packages/protocol/src/browser-workspace.ts:5`) in `apps/desktop/src/components/SidebarNav.tsx:520` | Shows Sites and Apps as separate groups |
 | Models | Luna and Terra in the catalog (`packages/protocol/src/models.ts:51`) | Add a speed setting beside effort |
 
 ## Sequence after the first slice
