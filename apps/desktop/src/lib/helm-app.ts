@@ -91,6 +91,11 @@ export function holdAppHotkeys(): () => void {
   const timer = setInterval(() => { last = say(true); }, 4000);
   return () => { clearInterval(timer); void last.then(() => say(false)); };
 }
+export const appClips = {
+  /** Only opens the app's recorder panel; the person starts the recording there. */
+  openRecorder: () => callApp<{ recording: boolean }>("recorder.open"),
+  export: (input: { id: string; format: "webm" | "mp4"; trimStartMs?: number; trimEndMs?: number }) => callApp<{ ok: true }>("clips.export", input),
+};
 export const appRecordings = {
   list: () => callApp<SavedRecording[]>("recordings.list"),
   /** Returns at once; the list says `busy` until it is done. */

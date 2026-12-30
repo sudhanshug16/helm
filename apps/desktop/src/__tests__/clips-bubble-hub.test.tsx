@@ -10,12 +10,10 @@ import {
   type BubbleWindowLike,
   type CameraBubbleDeps,
   type DisplayLike,
-  type MainWindowLike,
 } from "../../electron/clip-camera-bubble";
 import { bubbleCircle, floatingBubbleBounds, type CameraBubbleCorner } from "../lib/clip-bubble-geometry";
 import {
   CLIP_HUB_UPLOAD_PREF_KEY,
-  hubHostLabel,
   isHubConnected,
   publishClipToHub,
   readClipHubUploadPref,
@@ -29,11 +27,11 @@ import {
 import type { DesktopClipSpool } from "../lib/desktop-bridge";
 import type { CallSystemFn } from "../lib/helm-client";
 import { ClipHubShareBar } from "../views/ClipsView";
-import { installMockElectron } from "./mock-electron";
+import { installMockElectron, mockGlobalShortcuts } from "./mock-electron";
 
 installMockElectron();
 // Imported after the shared `electron` mock is installed (static imports would load the real module first).
-const { ClipsManager } = await import("../../electron/clips");
+const { ClipsManager, exportArgs, fileName } = await import("../../electron/clips");
 
 /* ------------------------------ fakes ------------------------------ */
 
@@ -77,28 +75,10 @@ class FakeBubbleWindow implements BubbleWindowLike {
   flushScripts() { for (const r of this.pendingScripts.splice(0)) r(); }
 }
 
-class FakeMainWindow implements MainWindowLike {
-  focused = true;
-  shown = true;
-  minimized = false;
-  listeners = new Map<string, Set<Listener>>();
-  isDestroyed() { return false; }
-  isFocused() { return this.focused; }
-  isVisible() { return this.shown; }
-  isMinimized() { return this.minimized; }
-  on(event: string, listener: Listener) {
-    if (!this.listeners.has(event)) this.listeners.set(event, new Set());
-    this.listeners.get(event)!.add(listener);
-  }
-  removeListener(event: string, listener: Listener) { this.listeners.get(event)?.delete(listener); }
-  emit(event: string) { for (const l of this.listeners.get(event) ?? []) l(); }
-  listenerCount() { let n = 0; for (const s of this.listeners.values()) n += s.size; return n; }
-}
-
 const PRIMARY: DisplayLike = { id: 1, bounds: { x: 0, y: 0, width: 1440, height: 900 }, workArea: { x: 0, y: 25, width: 1440, height: 850 } };
 const SECOND: DisplayLike = { id: 2, bounds: { x: 1440, y: 0, width: 2560, height: 1440 }, workArea: { x: 1440, y: 0, width: 2560, height: 1400 } };
 
-function makeBubble(opts: { platform?: string; main?: FakeMainWindow } = {}) {
+function makeBubble(opts: { platform?: string } = {}) {
   const windows: FakeBubbleWindow[] = [];
   const deps: CameraBubbleDeps = {
     createWindow: () => {
@@ -111,7 +91,6 @@ function makeBubble(opts: { platform?: string; main?: FakeMainWindow } = {}) {
       getDisplayNearestPoint: () => PRIMARY,
       getCursorScreenPoint: () => ({ x: 10, y: 10 }),
     },
-    getMainWindow: () => opts.main,
     platform: opts.platform ?? "darwin",
   };
   return { bubble: new ClipCameraBubble(deps), windows };
@@ -225,38 +204,12 @@ describe("Clips: live floating webcam bubble", () => {
     expect(bubble.isVisible).toBe(false);
   });
 
-  test("camera-only: hidden while Helm is focused, floats when the user leaves / minimizes Helm, listeners removed on hide", () => {
-    const main = new FakeMainWindow();
-    const { bubble, windows } = makeBubble({ main });
-    const res = bubble.show({ mode: "camera", corner: "bottom-left" });
-    const win = windows[0]!;
-    expect(res.visible).toBe(false);
-    expect(win.visible).toBe(false);
-
-    main.focused = false;
-    main.emit("blur");
-    expect(win.visible).toBe(true);
-
-    main.focused = true;
-    main.emit("focus");
-    expect(win.visible).toBe(false);
-
-    main.minimized = true;
-    main.emit("minimize");
-    expect(win.visible).toBe(true);
-
-    expect(main.listenerCount()).toBeGreaterThan(0);
-    bubble.hide();
-    expect(main.listenerCount()).toBe(0);
-    expect(win.visible).toBe(false);
-  });
-
-  test("screen+camera ignores Helm focus (always visible) and does not hook the main window", () => {
-    const main = new FakeMainWindow();
-    const { bubble, windows } = makeBubble({ main });
-    bubble.show({ mode: "screen-cam", corner: "bottom-left" });
+  test("camera-only: the bubble stays on screen for the whole recording, as nothing else shows the person", () => {
+    const { bubble, windows } = makeBubble();
+    expect(bubble.show({ mode: "camera", corner: "bottom-left" }).visible).toBe(true);
     expect(windows[0]!.visible).toBe(true);
-    expect(main.listenerCount()).toBe(0);
+    bubble.hide();
+    expect(windows[0]!.visible).toBe(false);
   });
 
   test("bubble page is self-contained (no remote resources) and mirrors the feed", () => {
@@ -271,32 +224,41 @@ describe("ClipsManager wiring of the bubble", () => {
   function makeManager() {
     const dir = mkdtempSync(join(tmpdir(), "helm-clips-mgr-"));
     dirs.push(dir);
-    const throttling: boolean[] = [];
-    const mainWin = {
-      isDestroyed: () => false,
-      webContents: { on: () => {}, send: () => {}, setBackgroundThrottling: (v: boolean) => throttling.push(v) },
-    };
-    const manager = new ClipsManager(dir, () => mainWin as never);
+    const sent: unknown[] = [];
+    const page = { isDestroyed: () => false, webContents: { send: (...args: unknown[]) => sent.push(args) } };
+    const opened: string[] = [];
+    const manager = new ClipsManager(dir, { page: () => page as never, origin: "http://127.0.0.1:1", token: () => undefined, openPanel: () => { opened.push("panel"); } });
     const calls: string[] = [];
     const bubble = manager.cameraBubble as unknown as Record<string, unknown>;
     bubble.show = (input: unknown) => { calls.push(`show:${JSON.stringify(input)}`); return { ok: true, contentProtected: true, visible: true }; };
     bubble.pushFrame = () => { calls.push("frame"); return true; };
     bubble.hide = () => { calls.push("hide"); };
     bubble.dispose = () => { calls.push("dispose"); };
-    return { manager, calls, throttling };
+    return { manager, calls, sent, opened };
   }
 
-  test("show keeps the recorder renderer unthrottled; HUD idle (stop / cancel / error) hides the bubble and restores throttling", () => {
-    const { manager, calls, throttling } = makeManager();
+  test("HUD idle (stop / cancel / error) hides the bubble", () => {
+    const { manager, calls } = makeManager();
     expect(manager.showCameraBubble({ mode: "screen-cam", corner: "bottom-left" })).toMatchObject({ ok: true });
-    expect(throttling).toEqual([false]);
     manager.pushCameraBubbleFrame(JPEG);
     manager.updateHud({ phase: "idle" });
     expect(calls).toEqual([`show:${JSON.stringify({ mode: "screen-cam", corner: "bottom-left" })}`, "frame", "hide"]);
-    expect(throttling).toEqual([false, true]);
     manager.dispose();
     expect(calls.at(-2)).toBe("hide");
     expect(calls.at(-1)).toBe("dispose");
+  });
+
+  test("the hotkey opens the panel, and stops a recording under way; it never starts one", () => {
+    const { manager, sent, opened } = makeManager();
+    const press = mockGlobalShortcuts.get("CommandOrControl+Shift+2")!;
+    press();
+    expect([opened, sent]).toEqual([["panel"], []]);
+    // As if the controls were up.
+    (manager as unknown as { pendingHud: unknown }).pendingHud = { phase: "recording" };
+    press();
+    expect([opened, sent]).toEqual([["panel"], [["helm-clip-hud-command", { action: "stop" }]]]);
+    manager.dispose();
+    expect(mockGlobalShortcuts.has("CommandOrControl+Shift+2")).toBe(false);
   });
 
   test("dispose (app quit) tears the bubble down and refuses new sessions", () => {
@@ -340,16 +302,28 @@ function clipRecord(patch: Partial<ClipRecord> = {}): ClipRecord {
 }
 
 describe("Clip export", () => {
+  test("a title becomes a file name that stays in the folder the person picked", () => {
+    expect(fileName("Entire screen · Dec 30, 12:31 PM")).toBe("Entire screen · Dec 30, 12.31 PM");
+    expect(fileName("../../.ssh/config")).toBe("-..-.ssh-config");
+    expect([fileName("  .hidden"), fileName("..."), fileName("हेल्म")]).toEqual(["hidden", "Clip", "हेल्म"]);
+  });
+
+  test("a trim is cut at the time shown, and MP4 gets the even size H.264 needs", () => {
+    const webm = exportArgs("/in.webm", "/out.webm", "webm", 1000, 3000), mp4 = exportArgs("/in.webm", "/out.mp4", "mp4");
+    expect([webm[webm.indexOf("-ss") + 1], webm[webm.indexOf("-t") + 1]]).toEqual(["1", "2"]);
+    expect(webm).not.toContain("copy");
+    expect(mp4).toContain("scale=trunc(iw/2)*2:trunc(ih/2)*2");
+    expect(mp4).not.toContain("-ss");
+  });
+
   test("a trimmed WebM without ffmpeg fails with a clear message instead of saving the untrimmed recording", async () => {
     const dir = mkdtempSync(join(tmpdir(), "helm-clips-export-"));
-    const path = process.env.PATH;
-    const manager = new ClipsManager(dir, () => undefined);
+    const manager = new ClipsManager(dir, { page: () => undefined, origin: "http://127.0.0.1:1", token: () => undefined, openPanel: () => {}, ffmpeg: join(dir, "none") });
     try {
-      process.env.PATH = dir;
-      await expect(manager.exportClip({ title: "Demo", format: "webm", spoolId: "s1", trimStartMs: 1000 })).rejects.toThrow("trimmed clip requires ffmpeg");
-      await expect(manager.exportClip({ title: "Demo", format: "webm", spoolId: "s1", trimEndMs: 1000 })).rejects.toThrow("trimmed clip requires ffmpeg");
+      await expect(manager.exportClip({ id: "clp_1", format: "webm", trimStartMs: 1000 })).rejects.toThrow("needs ffmpeg");
+      await expect(manager.exportClip({ id: "clp_1", format: "webm", trimEndMs: 1000 })).rejects.toThrow("needs ffmpeg");
+      await expect(manager.exportClip({ id: "clp_1", format: "mp4" })).rejects.toThrow("needs ffmpeg");
     } finally {
-      process.env.PATH = path;
       manager.dispose();
       rmSync(dir, { recursive: true, force: true });
     }
@@ -371,8 +345,8 @@ describe("Clip recorder: cancelling before capture starts", () => {
   function install() {
     live = 0;
     opened = 0;
-    g.window = { helmDesktop: { clips: { updateHud: () => {} } } };
-    g.document = { createElement: () => ({ play: async () => {} }) };
+    g.window = { helmDesktop: { clips: { updateHud: () => {}, showCameraBubble: async () => {}, pushCameraBubbleFrame: () => {}, hideCameraBubble: () => {} } } };
+    g.document = { createElement: () => ({ play: async () => {}, getContext: () => null }) };
     Object.defineProperty(globalThis, "navigator", { configurable: true, value: { mediaDevices: { getUserMedia: async () => {
       live++;
       opened++;
@@ -399,7 +373,6 @@ describe("Clip recorder: cancelling before capture starts", () => {
       expect(live).toBe(0);
       expect(opened).toBe(3);
       expect(getClipRecorderState()).toMatchObject({ phase: "idle", countdown: 0 });
-      expect(getClipRecorderState().error).toBeUndefined();
     }
   });
 
@@ -408,9 +381,31 @@ describe("Clip recorder: cancelling before capture starts", () => {
     const run = startClipRecording(OPTIONS);
     cancelClipRecording();
     await run;
+    await until(() => live === 0);
     expect(live).toBe(0);
     expect(opened).toBe(1);
     expect(getClipRecorderState().phase).toBe("idle");
+  });
+
+  test("a camera that never answers can be cancelled, and doesn't stand in the way of the next try", async () => {
+    install();
+    const media = (navigator as unknown as { mediaDevices: { getUserMedia: (want: { audio: unknown }) => Promise<unknown> } }).mediaDevices, open = media.getUserMedia;
+    let late: (() => void) | undefined, calls = 0;
+    media.getUserMedia = (want) => ++calls === 2 ? new Promise((done) => { late = () => { void open(want).then(done); }; }) : open(want);
+    const stuck = startClipRecording(OPTIONS);
+    await until(() => !!late);
+    stopClipRecording();
+    await stuck;
+    expect(live).toBe(0);
+    const next = startClipRecording(OPTIONS);
+    await until(() => getClipRecorderState().phase === "countdown");
+    late!();
+    await Bun.sleep(5);
+    // The old one let its camera go again and left the new one alone.
+    expect([live, getClipRecorderState().phase]).toEqual([3, "countdown"]);
+    cancelClipRecording();
+    await next;
+    expect(live).toBe(0);
   });
 
   test("the recording in progress is not offered as a recoverable spool", () => {
@@ -418,6 +413,8 @@ describe("Clip recorder: cancelling before capture starts", () => {
     const spools = [spool("now", "recording"), spool("crashed", "recording"), spool("failed", "error"), spool("done", "uploaded")];
     expect(recoverableSpools(spools, "now").map((s) => s.id)).toEqual(["crashed", "failed"]);
     expect(recoverableSpools(spools, undefined).map((s) => s.id)).toEqual(["now", "crashed", "failed"]);
+    // Sent, but a quit came before its transcript.
+    expect(recoverableSpools([{ ...spool("half", "uploaded"), autoTranscribe: true }]).map((s) => s.id)).toEqual(["half"]);
   });
 });
 
@@ -431,7 +428,6 @@ describe("Clips: default upload to Helm Hub", () => {
     expect(isHubConnected({ connected: true })).toBe(true);
     expect(isHubConnected({ connected: false })).toBe(false);
     expect(isHubConnected(null)).toBe(false);
-    expect(hubHostLabel("https://hub.acme.dev/")).toBe("hub.acme.dev");
   });
 
   test("only an explicit toggle is persisted; garbage values read as unset", () => {

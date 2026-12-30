@@ -1,27 +1,31 @@
 /**
  * Crash-safe local Clip recorder support in Electron main process (Helm's local-first Loom):
- *  - Enumerates screens & windows with live thumbnails via `desktopCapturer.getSources`
  *  - Streams video chunks (`raw.webm`) + parallel 16kHz mono PCM (`audio.pcm` -> `audio.wav`) straight to disk
  *    so even an app crash mid-10-minute recording leaves a recoverable video on disk
  *  - Floating non-intrusive Recording Controls HUD pill (Pause / Resume / Restart / Stop / Cancel) with
  *    `type: "panel"` + `skipTransformProcessType: true` + `setContentProtection(true)`
  *  - Native Save-As Export (`.webm` instant copy; `.mp4` and trimmed exports via `ffmpeg` when installed)
- *  - Global shortcut (`CommandOrControl+Shift+2`) to start/stop recording from anywhere
+ *  - Global shortcut (`CommandOrControl+Shift+2`): opens the recorder panel (`clip-panel.ts`), or stops the recording
  *  - Live floating webcam bubble while recording (`ClipCameraBubble`, excluded from capture)
  */
 import { execFile } from "node:child_process";
-import { appendFileSync, closeSync, copyFileSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
+import { appendFileSync, closeSync, copyFileSync, createWriteStream, existsSync, mkdirSync, openSync, readdirSync, readFileSync, readSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { BrowserWindow, desktopCapturer, dialog, globalShortcut, screen, shell } from "electron";
-import { MAX_CLIP_UPLOAD_BYTES } from "@helm/protocol";
-import type { DesktopClipHudState, DesktopClipsApi, DesktopClipSource, DesktopClipSpool } from "../src/lib/desktop-bridge";
+import { BrowserWindow, app, dialog, globalShortcut, powerSaveBlocker, screen, shell } from "electron";
+import { MAX_CLIP_UPLOAD_BYTES, ulid, type ClipRecord } from "@helm/protocol";
+import type { DesktopClipHudState, DesktopClipsApi, DesktopClipSpool, DesktopClipSpoolStart } from "../src/lib/desktop-bridge";
 import { EVENTS } from "./channels";
+import { CLIP_HUD_HTML, CLIP_HUD_SIZE } from "./clip-hud-html";
 import { diag, urlSummary } from "./diagnostics";
 import { postMultipart, type UploadPart } from "./multipart-upload";
+import { preventPanelActivation } from "./mac-panel";
+import { sidecarPath } from "./sidecar";
 import { ClipCameraBubble, type CameraBubbleShowInput, type CameraBubbleShowResult } from "./clip-camera-bubble";
 
 const MAX_SAVED_SPOOLS = 30;
-const DEFAULT_CLIP_SHORTCUT = "CommandOrControl+Shift+2";
+export const CLIP_SHORTCUT = "CommandOrControl+Shift+2";
 
 const inMb = (bytes: number): string => `${Math.ceil(bytes / (1024 * 1024))} MB`;
 
@@ -66,104 +70,53 @@ function podUploadError(status: number, body: string, bytes: number): string {
   return `Pod upload failed (${status})${body ? `: ${body.slice(0, 300)}` : ""}`;
 }
 
-function runFfmpeg(args: string[]): Promise<{ ok: boolean; stderr: string }> {
+/** An app opened from Finder doesn't have Homebrew on its PATH. */
+const ffmpegEnv = () => ({ ...process.env, PATH: sidecarPath(process.env.PATH, process.env.HOME) });
+
+function runFfmpeg(ffmpeg: string, args: string[]): Promise<{ ok: boolean; stderr: string }> {
   return new Promise((resolve) => {
-    execFile("ffmpeg", args, { timeout: 10 * 60 * 1000 }, (error, _stdout, stderr) => {
+    execFile(ffmpeg, args, { timeout: 60 * 60 * 1000, env: ffmpegEnv(), maxBuffer: 64 * 1024 * 1024 }, (error, _stdout, stderr) => {
       resolve({ ok: !error, stderr: String(stderr ?? "").trim() });
     });
   });
 }
 
-function probeFfmpeg(): Promise<boolean> {
+function probeFfmpeg(ffmpeg: string): Promise<boolean> {
   return new Promise((resolve) => {
-    execFile("ffmpeg", ["-version"], { timeout: 2500 }, (error) => resolve(!error));
+    execFile(ffmpeg, ["-version"], { timeout: 2500, env: ffmpegEnv() }, (error) => resolve(!error));
   });
 }
 
-const CLIP_HUD_HTML = `<!doctype html>
-<html>
-<head>
-<meta charset="utf-8" />
-<style>
-  * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; }
-  html, body { width: 100%; height: 100%; background: transparent; overflow: hidden; font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Inter", system-ui, sans-serif; }
-  body { display: flex; align-items: center; justify-content: center; }
-  #pill {
-    display: inline-flex; align-items: center; gap: 8px;
-    height: 44px; padding: 0 12px 0 14px; border-radius: 999px;
-    background: rgba(15, 17, 23, 0.95);
-    border: 1px solid rgba(255, 255, 255, 0.16);
-    box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5), 0 1px 0 rgba(255, 255, 255, 0.08) inset;
-    color: #f4f5f7; font-size: 12px; font-weight: 500;
-    -webkit-app-region: drag;
-  }
-  .dot { width: 9px; height: 9px; border-radius: 50%; background: #ef4444; flex-shrink: 0; animation: pulse 1.2s ease-in-out infinite; }
-  .dot.paused { background: #f59e0b; animation: none; }
-  .dot.countdown { background: #60a5fa; animation: none; }
-  @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
-  .timer { font-variant-numeric: tabular-nums; font-size: 13px; font-weight: 600; min-width: 42px; color: #f9fafb; }
-  .meter { width: 28px; height: 6px; border-radius: 999px; background: rgba(255,255,255,0.12); overflow: hidden; }
-  .meter-fill { height: 100%; width: 12%; background: #22c55e; border-radius: 999px; transition: width 70ms ease-out; }
-  .sep { width: 1px; height: 18px; background: rgba(255,255,255,0.14); margin: 0 2px; }
-  button {
-    -webkit-app-region: no-drag;
-    border: 0; background: rgba(255,255,255,0.08); color: #f3f4f6;
-    height: 28px; padding: 0 10px; border-radius: 999px;
-    font-size: 11px; font-weight: 600; cursor: pointer; display: inline-flex; align-items: center; gap: 4px;
-  }
-  button:hover { background: rgba(255,255,255,0.18); }
-  #btn-stop { background: #ef4444; color: #fff; }
-  #btn-stop:hover { background: #dc2626; }
-  #btn-cancel { color: #fca5a5; }
-</style>
-</head>
-<body>
-  <div id="pill">
-    <span id="dot" class="dot"></span>
-    <span id="timer" class="timer">0:00</span>
-    <span class="meter"><span id="meter-fill" class="meter-fill"></span></span>
-    <span class="sep"></span>
-    <button id="btn-pause" type="button" title="Pause / Resume">Pause</button>
-    <button id="btn-restart" type="button" title="Restart">Restart</button>
-    <button id="btn-stop" type="button" title="Finish & save">Stop</button>
-    <button id="btn-cancel" type="button" title="Discard">✕</button>
-  </div>
-  <script>
-    const dot = document.getElementById("dot");
-    const timer = document.getElementById("timer");
-    const fill = document.getElementById("meter-fill");
-    const btnPause = document.getElementById("btn-pause");
-    function fmt(ms) {
-      const s = Math.max(0, Math.floor((ms || 0) / 1000));
-      const m = Math.floor(s / 60);
-      return m + ":" + String(s % 60).padStart(2, "0");
-    }
-    function send(action) {
-      document.title = "HELM_CLIP_CMD:" + action + ":" + Date.now();
-    }
-    btnPause.addEventListener("click", () => send("toggle-pause"));
-    document.getElementById("btn-restart").addEventListener("click", () => send("restart"));
-    document.getElementById("btn-stop").addEventListener("click", () => send("stop"));
-    document.getElementById("btn-cancel").addEventListener("click", () => send("cancel"));
-    window.__helmClipHudUpdate = function(state) {
-      const phase = state.phase || "idle";
-      if (phase === "countdown") {
-        dot.className = "dot countdown";
-        timer.textContent = String(state.countdown || 3) + "…";
-        fill.style.width = "0%";
-        btnPause.style.display = "none";
-        return;
-      }
-      btnPause.style.display = "inline-flex";
-      dot.className = phase === "paused" ? "dot paused" : "dot";
-      btnPause.textContent = phase === "paused" ? "Resume" : "Pause";
-      timer.textContent = fmt(state.durationMs);
-      const pct = Math.max(6, Math.min(100, Math.round((state.level || 0) * 100)));
-      fill.style.width = pct + "%";
-    };
-  </script>
-</body>
-</html>`;
+/** A clip's title as a file name: only what a file system refuses is changed. */
+export const fileName = (title: string): string => title.replace(/:/g, ".").replace(/[\\/*?"<>|\u0000-\u001f]+/g, "-").replace(/^[.\s]+/, "").trim().slice(0, 120) || "Clip";
+
+/** How an export is put on disk. A trimmed WebM is encoded again: a plain copy can only begin at a key frame, seconds off. */
+export function exportArgs(source: string, target: string, format: "webm" | "mp4", trimStartMs = 0, trimEndMs?: number): string[] {
+  const args = ["-y", "-nostdin", "-loglevel", "error"];
+  if (trimStartMs > 0) args.push("-ss", String(trimStartMs / 1000));
+  args.push("-i", source);
+  if (trimEndMs !== undefined && trimEndMs > trimStartMs) args.push("-t", String((trimEndMs - trimStartMs) / 1000));
+  // H.264 takes even sizes only, and a window can have any.
+  if (format === "mp4") args.push("-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2", "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-movflags", "+faststart");
+  else args.push("-c:v", "libvpx", "-deadline", "realtime", "-cpu-used", "5", "-crf", "10", "-b:v", "6M", "-c:a", "libopus");
+  return [...args, target];
+}
+
+export interface ClipsManagerOptions {
+  /** The app's hidden page, which records. */
+  page: () => BrowserWindow | undefined;
+  /** This computer's helmd. */
+  origin: string;
+  token: () => string | undefined;
+  /** The hotkey while nothing is recorded. */
+  openPanel: () => void;
+  /** Something the menu bar item shows has changed. */
+  onChange?: () => void;
+  notice?: (text: string) => void;
+  appRoot?: string;
+  /** Another command, for tests. */
+  ffmpeg?: string;
+}
 
 export class ClipsManager {
   readonly spoolsDir: string;
@@ -173,17 +126,16 @@ export class ClipsManager {
   private pendingHud?: DesktopClipHudState;
   private shortcutRegistered = false;
   private disposed = false;
-  private throttlingDisabled = false;
+  private exporting = false;
+  private saving = false;
+  private readonly uploads = new Map<string, Promise<{ clip: unknown }>>();
+  private awake?: number;
   readonly cameraBubble: ClipCameraBubble;
 
-  constructor(
-    userDataDir: string,
-    private readonly getMainWindow: () => BrowserWindow | undefined,
-    private readonly opts: { appRoot?: string; getClipsWindow?: () => BrowserWindow | undefined; focusClipsWindow?: () => BrowserWindow | undefined; /** Off: no recording, only what is on disk. */ records?: boolean } = {},
-  ) {
+  constructor(userDataDir: string, private readonly opts: ClipsManagerOptions) {
     this.spoolsDir = join(userDataDir, "clips", "spools");
     mkdirSync(this.spoolsDir, { recursive: true });
-    if (opts.records !== false) this.registerDefaultShortcut();
+    this.registerShortcut();
     this.cameraBubble = new ClipCameraBubble({
       createWindow: () => new BrowserWindow({
         width: 160,
@@ -205,23 +157,32 @@ export class ClipsManager {
         webPreferences: { contextIsolation: true, nodeIntegration: false, sandbox: true, backgroundThrottling: false },
       }),
       screen,
-      getMainWindow: () => this.opts.getClipsWindow?.() ?? this.getMainWindow(),
       platform: process.platform,
       appRoot: this.opts.appRoot,
     });
-    // A crashed shell renderer can't finish the session; don't leave its face bubble floating.
-    const main = this.getMainWindow();
-    main?.webContents.on("render-process-gone", () => {
-      this.cameraBubble.hide();
-      this.setRecordingThrottling(false);
-    });
   }
+
+  private get ffmpeg(): string { return this.opts.ffmpeg ?? "ffmpeg"; }
+
+  /** What the controls show: nothing while idle. */
+  get recording(): DesktopClipHudState | undefined { return this.pendingHud; }
+
+  /** From the press on Record until the clip is saved. */
+  get busy(): boolean { return !!this.pendingHud || this.saving; }
+
+  /** A press outside the page that records: its controls, the menu bar item, the hotkey. */
+  command(action: "toggle-pause" | "stop" | "cancel" | "restart"): void {
+    const page = this.opts.page();
+    if (page && !page.isDestroyed()) page.webContents.send(EVENTS.clipHudCommand, { action });
+  }
+
+  /** Recordings that are not in Clips yet. */
+  get unsent(): number { return this.busy ? 0 : this.listSpools().filter((spool) => spool.status !== "uploaded").length; }
 
   /* ------------------------ live webcam bubble ------------------------- */
 
   showCameraBubble(input: CameraBubbleShowInput): CameraBubbleShowResult {
     if (this.disposed) return { ok: false, contentProtected: false, visible: false };
-    this.setRecordingThrottling(true);
     try {
       const result = this.cameraBubble.show(input);
       diag[result.ok ? "info" : "warn"]("clips", "camera bubble shown", { ok: result.ok, visible: result.visible, contentProtected: result.contentProtected });
@@ -241,57 +202,13 @@ export class ClipsManager {
     this.cameraBubble.hide();
   }
 
-  /**
-   * While a Clip records, the shell renderer drives the canvas composite, MediaRecorder chunks, and
-   * bubble frames from timers; keep them at full rate even when Helm is minimized or occluded.
-   */
-  private setRecordingThrottling(recording: boolean): void {
-    if (recording === this.throttlingDisabled) return;
-    const win = this.getMainWindow();
-    if (!win || win.isDestroyed()) return;
+  private registerShortcut(): void {
     try {
-      win.webContents.setBackgroundThrottling(!recording);
-      this.throttlingDisabled = recording;
-    } catch { /* ignore */ }
-  }
-
-  private registerDefaultShortcut(): void {
-    try {
-      const ok = globalShortcut.register(DEFAULT_CLIP_SHORTCUT, () => {
-        const win = this.opts.focusClipsWindow?.() ?? this.opts.getClipsWindow?.() ?? this.getMainWindow();
-        if (win && !win.isDestroyed()) {
-          win.webContents.send(EVENTS.clipHudCommand, { action: "shortcut-toggle" });
-        }
-      });
-      this.shortcutRegistered = ok;
-      if (!ok) diag.warn("clips", "clip shortcut already claimed", { shortcut: DEFAULT_CLIP_SHORTCUT });
+      this.shortcutRegistered = globalShortcut.register(CLIP_SHORTCUT, () => { if (this.pendingHud) this.command("stop"); else this.opts.openPanel(); });
+      if (!this.shortcutRegistered) diag.warn("clips", "clip shortcut already claimed", { shortcut: CLIP_SHORTCUT });
     } catch (error) {
-      this.shortcutRegistered = false;
-      diag.warn("clips", "clip shortcut registration failed", { shortcut: DEFAULT_CLIP_SHORTCUT, error });
+      diag.warn("clips", "clip shortcut registration failed", { shortcut: CLIP_SHORTCUT, error });
     }
-  }
-
-  /* --------------------------- source discovery --------------------------- */
-
-  async listSources(): Promise<{ sources: DesktopClipSource[]; ffmpegAvailable: boolean }> {
-    const [rawSources, ffmpegAvailable] = await Promise.all([
-      desktopCapturer.getSources({
-        types: ["screen", "window"],
-        thumbnailSize: { width: 320, height: 180 },
-        fetchWindowIcons: false,
-      }),
-      probeFfmpeg(),
-    ]);
-    const sources: DesktopClipSource[] = rawSources
-      .filter((s) => s.name && !s.name.startsWith("HELM_CLIP_CMD:"))
-      .map((s) => ({
-        id: s.id,
-        name: s.name,
-        kind: s.id.startsWith("screen:") ? "screen" : "window",
-        thumbnailDataUrl: s.thumbnail.isEmpty() ? "" : s.thumbnail.toDataURL(),
-        displayId: s.display_id || undefined,
-      }));
-    return { sources, ffmpegAvailable };
   }
 
   /* -------------------------- crash-safe spooling ------------------------- */
@@ -325,7 +242,7 @@ export class ClipsManager {
     }
   }
 
-  startSpool(input: { id: string; title: string; mimeType: string; sourceName?: string; hasCamera?: boolean; hasAudio?: boolean }): DesktopClipSpool {
+  startSpool(input: DesktopClipSpoolStart): DesktopClipSpool {
     const dir = this.spoolDir(input.id);
     mkdirSync(dir, { recursive: true });
     const videoPath = join(dir, "raw.webm");
@@ -346,6 +263,10 @@ export class ClipsManager {
       hasAudio: Boolean(input.hasAudio),
       hasThumbnail: false,
       videoPath,
+      // Made here and not by helmd, so that sending it twice makes one clip.
+      clipId: `clp_${ulid()}`,
+      autoTranscribe: !!input.autoTranscribe,
+      uploadToHub: !!input.uploadToHub,
     };
     this.writeSpoolMeta(meta);
     diag.info("clips", "recording started", { spoolId: input.id, mimeType: meta.mimeType, hasCamera: meta.hasCamera, hasAudio: meta.hasAudio });
@@ -409,14 +330,16 @@ export class ClipsManager {
     return meta;
   }
 
-  markSpool(input: { id: string; status: DesktopClipSpool["status"]; clipId?: string; error?: string }): DesktopClipSpool | undefined {
+  markSpool(input: Parameters<DesktopClipsApi["markSpool"]>[0]): DesktopClipSpool | undefined {
     const meta = this.readSpoolMeta(input.id);
     if (!meta) return undefined;
-    meta.status = input.status;
-    if (input.clipId) meta.clipId = input.clipId;
+    if (input.status) meta.status = input.status;
+    if (input.autoTranscribe === false) meta.autoTranscribe = false;
+    if (input.uploadToHub === false) meta.uploadToHub = false;
     if (input.error !== undefined) meta.error = input.error;
     this.writeSpoolMeta(meta);
-    diag[input.error ? "warn" : "info"]("clips", "clip status", { spoolId: input.id, status: input.status, ...(input.error && { error: input.error }) });
+    this.opts.onChange?.();
+    diag[input.error ? "warn" : "info"]("clips", "clip status", { spoolId: input.id, status: meta.status, ...(input.error && { error: input.error }) });
     return meta;
   }
 
@@ -434,11 +357,21 @@ export class ClipsManager {
     return list.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   }
 
-  /** Upload a finished local spool directly from disk to the connected Helm pod (`POST /api/clips/upload`) without inflating renderer RAM. */
-  async uploadSpoolToPod(input: { id: string; origin: string; token?: string; title?: string }): Promise<{ clip: unknown }> {
-    const meta = this.readSpoolMeta(input.id);
-    if (!meta) throw new Error(`Clip spool not found: ${input.id}`);
-    const dir = this.spoolDir(input.id);
+  /** Upload a finished local spool directly from disk to this computer's helmd (`POST /api/clips/upload`) without inflating renderer RAM. */
+  uploadSpool(id: string): Promise<{ clip: unknown }> {
+    // The page that asked may have crashed and ask again: one upload at a time.
+    const running = this.uploads.get(id);
+    if (running) return running;
+    const upload = this.sendSpool(id).finally(() => this.uploads.delete(id));
+    this.uploads.set(id, upload);
+    return upload;
+  }
+
+  private async sendSpool(id: string): Promise<{ clip: unknown }> {
+    const origin = this.opts.origin, token = this.opts.token();
+    const meta = this.readSpoolMeta(id);
+    if (!meta) throw new Error(`Clip spool not found: ${id}`);
+    const dir = this.spoolDir(id);
     const videoPath = join(dir, "raw.webm");
     if (!existsSync(videoPath) || statSync(videoPath).size === 0) {
       throw new Error("Recorded video file is empty");
@@ -464,8 +397,10 @@ export class ClipsManager {
     if (uploadBytes > MAX_CLIP_UPLOAD_BYTES) {
       throw new Error(`This clip is too large for a pod (${inMb(uploadBytes)}, the most is ${inMb(MAX_CLIP_UPLOAD_BYTES)}). It is still saved on this computer.`);
     }
+    if (!meta.clipId) { meta.clipId = `clp_${ulid()}`; this.writeSpoolMeta(meta); }
     const details = JSON.stringify({
-      title: input.title || meta.title,
+      id: meta.clipId,
+      title: meta.title,
       durationMs: meta.durationMs,
       width: meta.width,
       height: meta.height,
@@ -474,25 +409,25 @@ export class ClipsManager {
       sourceName: meta.sourceName,
     });
 
-    const uploadUrl = `${input.origin.replace(/\/+$/, "")}/api/clips/upload`;
+    const uploadUrl = `${origin}/api/clips/upload`;
     const headers: Record<string, string> = {};
-    if (input.token) headers.authorization = `Bearer ${input.token}`;
+    if (token) headers.authorization = `Bearer ${token}`;
     const startedAt = Date.now();
     let res: Awaited<ReturnType<typeof postMultipart>>;
     try {
       res = await postMultipart(uploadUrl, headers, [{ name: "meta", text: details }, ...files]);
     } catch (error) {
-      diag.error("clips", "pod upload failed", { spoolId: input.id, pod: urlSummary(input.origin), error });
+      diag.error("clips", "pod upload failed", { spoolId: id, pod: urlSummary(origin), error });
       throw error;
     }
     if (res.status < 200 || res.status >= 300) {
       const text = res.body;
-      diag.error("clips", "pod upload failed", { spoolId: input.id, pod: urlSummary(input.origin), status: res.status, error: text.slice(0, 300) });
+      diag.error("clips", "pod upload failed", { spoolId: id, pod: urlSummary(origin), status: res.status, error: text.slice(0, 300) });
       throw new Error(podUploadError(res.status, text, uploadBytes));
     }
     const data = JSON.parse(res.body) as { clip: { id?: string } };
-    diag.info("clips", "pod upload succeeded", { spoolId: input.id, pod: urlSummary(input.origin), clipId: data.clip?.id, latencyMs: Date.now() - startedAt, videoBytes: meta.bytes });
-    this.markSpool({ id: input.id, status: "uploaded", clipId: data.clip?.id });
+    diag.info("clips", "pod upload succeeded", { spoolId: id, pod: urlSummary(origin), clipId: data.clip?.id, latencyMs: Date.now() - startedAt, videoBytes: meta.bytes });
+    this.markSpool({ id, status: "uploaded" });
     return data;
   }
 
@@ -503,88 +438,68 @@ export class ClipsManager {
     return true;
   }
 
-  /**
-   * Recordings that never reached helmd. There is no list of them any more, so they are sent by themselves and turn up
-   * among the clips. The files stay here until enough newer ones have been sent.
-   */
-  async sendLeftovers(origin: string, token: string | undefined): Promise<number> {
-    let sent = 0;
-    for (const spool of this.listSpools().filter((item) => item.status !== "uploaded")) {
-      try { await this.uploadSpoolToPod({ id: spool.id, origin, ...(token && { token }) }); sent++; } catch (error) { diag.warn("clips", "could not send a saved recording", { error }); }
-    }
-    return sent;
+  /** One of helmd's clips, asked by id: what a page says about it is not trusted. */
+  private async clip(id: string): Promise<{ clip: ClipRecord; headers: Record<string, string> }> {
+    const token = this.opts.token();
+    const headers: Record<string, string> = token ? { authorization: `Bearer ${token}` } : {};
+    const res = await fetch(`${this.opts.origin}/api/rpc`, {
+      method: "POST", redirect: "error", signal: AbortSignal.timeout(10_000), headers: { ...headers, "content-type": "application/json" },
+      body: JSON.stringify({ id: "clip", method: "clips.get", params: { id } }),
+    });
+    const answer = await res.json() as { result?: { clip?: ClipRecord } };
+    if (!answer.result?.clip) throw new Error("That clip is no longer there.");
+    return { clip: answer.result.clip, headers };
   }
 
-  /** Export a recorded clip (from pod URL or local spool) as `.webm` or `.mp4` (with optional trim when ffmpeg is available). */
-  async exportClip(input: Parameters<DesktopClipsApi["exportClip"]>[0]): ReturnType<DesktopClipsApi["exportClip"]> {
-    const win = this.getMainWindow();
-    const safeName = (input.title || "helm-clip").replace(/[^a-zA-Z0-9._ -]+/g, "_").trim() || "helm-clip";
-    const wantMp4 = input.format === "mp4";
-    const hasFfmpeg = await probeFfmpeg();
-    if (wantMp4 && !hasFfmpeg) {
-      throw new Error("MP4 export requires ffmpeg on PATH (install via `brew install ffmpeg` or export as WebM instead).");
-    }
-    const hasTrim = (input.trimStartMs ?? 0) > 0 || (input.trimEndMs !== undefined && input.trimEndMs > 0);
-    if (hasTrim && !hasFfmpeg) {
-      throw new Error("Exporting a trimmed clip requires ffmpeg on PATH (install via `brew install ffmpeg`, or reset the trim to export the full WebM).");
-    }
-
-    const options = {
-      title: "Export Clip",
-      defaultPath: `${safeName}.${input.format}`,
-      filters: wantMp4
-        ? [{ name: "MP4 Video", extensions: ["mp4"] }]
-        : [{ name: "WebM Video", extensions: ["webm"] }],
-    };
-    const picked = await (win ? dialog.showSaveDialog(win, options) : dialog.showSaveDialog(options));
-    if (picked.canceled || !picked.filePath) return { canceled: true };
-
-    let sourcePath: string | undefined;
-    let tempDownload: string | undefined;
+  /**
+   * Export a clip as `.webm` or `.mp4`, with the trim the page shows. Returns once it can be done: the person picks the
+   * file in the app's own dialog, which can take longer than a page waits.
+   */
+  async exportClip(input: { id: string; format: "webm" | "mp4"; trimStartMs?: number; trimEndMs?: number }): Promise<{ ok: true }> {
+    if (this.exporting) throw new Error("Helm is still saving another file.");
+    this.exporting = true;
     try {
-      if (input.spoolId) {
-        const candidate = join(this.spoolDir(input.spoolId), "raw.webm");
-        if (existsSync(candidate)) sourcePath = candidate;
+      const encode = input.format === "mp4" || (input.trimStartMs ?? 0) > 0 || input.trimEndMs !== undefined;
+      if (encode && !(await probeFfmpeg(this.ffmpeg))) {
+        throw new Error(process.platform === "darwin" ? "This needs ffmpeg: brew install ffmpeg. The whole WebM works without it." : "This needs ffmpeg. The whole WebM works without it.");
       }
-      if (!sourcePath && input.videoUrl) {
-        const headers: Record<string, string> = {};
-        if (input.token) headers.authorization = `Bearer ${input.token}`;
-        const res = await fetch(input.videoUrl, { headers });
-        if (!res.ok) throw new Error(`Could not fetch clip video (${res.status})`);
-        tempDownload = join(this.spoolsDir, `.export-${Date.now()}.webm`);
-        writeFileSync(tempDownload, Buffer.from(await res.arrayBuffer()));
-        sourcePath = tempDownload;
-      }
-      if (!sourcePath) throw new Error("No video source found for export.");
+      const { clip, headers } = await this.clip(input.id);
+      void this.saveExport(input, clip, headers, encode)
+        .catch((error: unknown) => { diag.error("clips", "export failed", { error }); this.opts.notice?.(`Could not save the video: ${error instanceof Error ? error.message : String(error)}`); })
+        .finally(() => { this.exporting = false; });
+      return { ok: true };
+    } catch (error) {
+      this.exporting = false;
+      throw error;
+    }
+  }
 
-      if (!wantMp4 && !hasTrim) {
-        copyFileSync(sourcePath, picked.filePath);
-        shell.showItemInFolder(picked.filePath);
-        return { savedPath: picked.filePath, usedFfmpeg: false };
-      }
-
-      const args: string[] = ["-y"];
-      if ((input.trimStartMs ?? 0) > 0) args.push("-ss", String((input.trimStartMs ?? 0) / 1000));
-      args.push("-i", sourcePath);
-      if (input.trimEndMs !== undefined && input.trimEndMs > (input.trimStartMs ?? 0)) {
-        args.push("-t", String((input.trimEndMs - (input.trimStartMs ?? 0)) / 1000));
-      }
-      if (wantMp4) {
-        args.push("-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-movflags", "+faststart", picked.filePath);
-      } else {
-        args.push("-c", "copy", picked.filePath);
-      }
-      const res = await runFfmpeg(args);
-      if (!res.ok) throw new Error(`ffmpeg export failed: ${res.stderr.slice(-300)}`);
+  private async saveExport(input: { id: string; format: "webm" | "mp4"; trimStartMs?: number; trimEndMs?: number }, clip: ClipRecord, headers: Record<string, string>, encode: boolean): Promise<void> {
+    const name = fileName(clip.title);
+    // The app has no window to put the dialog on, so it would open behind Ardia.
+    app.focus({ steal: true });
+    const picked = await dialog.showSaveDialog({
+      title: "Save Clip", defaultPath: `${name}.${input.format}`,
+      filters: [input.format === "mp4" ? { name: "MP4 Video", extensions: ["mp4"] } : { name: "WebM Video", extensions: ["webm"] }],
+    });
+    if (picked.canceled || !picked.filePath) return;
+    const download = join(this.spoolsDir, `.export-${Date.now()}.webm`);
+    try {
+      const res = await fetch(`${this.opts.origin}/clips/${input.id}/video`, { headers, redirect: "error" });
+      if (!res.ok || !res.body) throw new Error(`the clip could not be read (${res.status})`);
+      await pipeline(Readable.fromWeb(res.body as never), createWriteStream(download));
+      if (encode) {
+        const done = await runFfmpeg(this.ffmpeg, exportArgs(download, picked.filePath, input.format, input.trimStartMs, input.trimEndMs));
+        if (!done.ok) throw new Error(done.stderr.slice(-300) || "ffmpeg stopped");
+      } else copyFileSync(download, picked.filePath);
       shell.showItemInFolder(picked.filePath);
-      return { savedPath: picked.filePath, usedFfmpeg: true };
     } finally {
-      if (tempDownload) try { rmSync(tempDownload, { force: true }); } catch { /* ignore */ }
+      rmSync(download, { force: true });
     }
   }
 
   private pruneOldSpools(): void {
-    const all = this.listSpools().filter((s) => s.status === "uploaded");
+    const all = this.listSpools().filter((s) => s.status === "uploaded" && !s.autoTranscribe && !s.uploadToHub);
     for (const stale of all.slice(MAX_SAVED_SPOOLS)) {
       this.deleteSpool(stale.id);
     }
@@ -596,8 +511,7 @@ export class ClipsManager {
     if (this.hudWin && !this.hudWin.isDestroyed()) return this.hudWin;
     this.hudReady = false;
     const win = new BrowserWindow({
-      width: 340,
-      height: 60,
+      ...CLIP_HUD_SIZE,
       show: false,
       frame: false,
       transparent: true,
@@ -608,7 +522,9 @@ export class ClipsManager {
       fullscreenable: false,
       skipTaskbar: true,
       alwaysOnTop: true,
-      focusable: true,
+      // As the dictation pill: one press works while another app is in front, and that app keeps the keyboard.
+      focusable: process.platform !== "darwin",
+      acceptFirstMouse: true,
       hasShadow: false,
       ...(process.platform === "darwin" ? { type: "panel" as const } : {}),
       webPreferences: {
@@ -617,6 +533,8 @@ export class ClipsManager {
         sandbox: true,
       },
     });
+    // Pressing Pause must not bring Helm forward over what is being recorded.
+    if (process.platform === "darwin") preventPanelActivation(win, { appRoot: this.opts.appRoot });
     // Keep the HUD controls out of recorded screen frames where supported by the OS.
     try { win.setContentProtection(true); } catch { /* unsupported */ }
     try {
@@ -627,12 +545,15 @@ export class ClipsManager {
     win.on("page-title-updated", (_event, title) => {
       if (!title.startsWith("HELM_CLIP_CMD:")) return;
       const action = title.split(":")[1];
-      const targetWin = this.opts.getClipsWindow?.() ?? this.getMainWindow();
-      if (action && targetWin && !targetWin.isDestroyed()) {
-        targetWin.webContents.send(EVENTS.clipHudCommand, { action });
-      }
+      if (action === "toggle-pause" || action === "restart" || action === "stop" || action === "cancel") this.command(action);
     });
 
+    // A pill that crashed would stay as an empty window. The next state, a moment later, makes a new one.
+    win.webContents.on("render-process-gone", () => {
+      diag.error("clips", "recording controls crashed");
+      if (this.hudWin === win) { this.hudWin = undefined; this.hudReady = false; }
+      setImmediate(() => { if (!win.isDestroyed()) win.destroy(); });
+    });
     win.webContents.once("did-finish-load", () => {
       this.hudReady = true;
       if (this.pendingHud) this.pushHudState(this.pendingHud);
@@ -646,7 +567,7 @@ export class ClipsManager {
     const cursor = screen.getCursorScreenPoint();
     const display = screen.getDisplayNearestPoint(cursor);
     const { x, y, width, height } = display.workArea;
-    const [w = 340, h = 60] = win.getSize();
+    const { width: w, height: h } = CLIP_HUD_SIZE;
     win.setPosition(Math.round(x + (width - w) / 2), Math.round(y + height - h - 22), false);
   }
 
@@ -657,8 +578,13 @@ export class ClipsManager {
 
   updateHud(state: DesktopClipHudState): void {
     if (this.disposed) return;
-    if (state.phase === "idle") {
-      this.pendingHud = undefined;
+    const changed = state.phase !== (this.pendingHud?.phase ?? "idle") || Math.floor((state.durationMs ?? 0) / 1000) !== Math.floor((this.pendingHud?.durationMs ?? 0) / 1000);
+    const over = state.phase === "idle" || state.phase === "saving";
+    if ((state.phase === "saving") !== this.saving) { this.saving = state.phase === "saving"; this.opts.onChange?.(); }
+    this.pendingHud = over ? undefined : state;
+    if (changed) this.opts.onChange?.();
+    this.keepAwake(!over);
+    if (over) {
       if (this.hudWin && !this.hudWin.isDestroyed()) {
         this.hudWin.hide();
         if (this.hudIdleTimer) clearTimeout(this.hudIdleTimer);
@@ -676,33 +602,39 @@ export class ClipsManager {
       }
       // Session over (stop / cancel / error): the face bubble goes with the HUD.
       this.cameraBubble.hide();
-      this.setRecordingThrottling(false);
       return;
     }
     if (this.hudIdleTimer) {
       clearTimeout(this.hudIdleTimer);
       this.hudIdleTimer = undefined;
     }
-    this.setRecordingThrottling(true);
     const win = this.ensureHudWindow();
-    this.pendingHud = state;
     if (!win.isVisible()) {
       this.positionHud(win);
       win.showInactive();
+      // Some Linux window managers choose a place of their own for a window that was hidden.
+      if (process.platform === "linux") this.positionHud(win);
     }
     this.pushHudState(state);
   }
 
+  /** The display must not go dark while someone talks to the camera. */
+  private keepAwake(on: boolean): void {
+    if (on === (this.awake !== undefined)) return;
+    if (on) this.awake = powerSaveBlocker.start("prevent-display-sleep");
+    else { powerSaveBlocker.stop(this.awake!); this.awake = undefined; }
+  }
+
   dispose(): void {
     this.disposed = true;
+    this.keepAwake(false);
     if (this.hudIdleTimer) {
       clearTimeout(this.hudIdleTimer);
       this.hudIdleTimer = undefined;
     }
     this.cameraBubble.dispose();
-    this.setRecordingThrottling(false);
     if (this.shortcutRegistered) {
-      try { globalShortcut.unregister(DEFAULT_CLIP_SHORTCUT); } catch { /* ignore */ }
+      try { globalShortcut.unregister(CLIP_SHORTCUT); } catch { /* ignore */ }
       this.shortcutRegistered = false;
     }
     if (this.hudWin && !this.hudWin.isDestroyed()) {

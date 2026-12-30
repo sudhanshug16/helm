@@ -1,12 +1,12 @@
 /**
- * Renderer-side Clip Recorder (Helm's local-first Loom alternative):
+ * Clip recorder in the app's hidden page, started from the recorder panel (`electron/clip-panel.ts`):
  *  - Captures Screen / Window (Electron desktopCapturer source) + optional circular Webcam bubble
  *    composited onto a 30fps canvas, or Camera-only mode
  *  - Mixes Microphone + optional System Audio into the recorded video stream
  *  - Simultaneously taps 16kHz mono PCM audio alongside 2-second WebM video chunks streamed straight
  *    to disk via `window.helmDesktop.clips.appendChunk` (zero lost recordings on crash!)
  *  - Drives the floating always-on-top Recording Controls HUD (Pause / Resume / Restart / Stop / Cancel)
- *  - Uploads directly from disk to the connected Helm pod (`POST /api/clips/upload`) and triggers auto-transcription
+ *  - Uploads directly from disk to this computer's helmd (`POST /api/clips/upload`) and triggers auto-transcription
  *  - Feeds a live floating webcam bubble (frames from the already-open camera, no second camera lock)
  *  - Then, by default when a Helm Hub is connected, publishes the saved clip to Hub for a shareable link
  */
@@ -15,7 +15,7 @@ import { bubbleCircle, type CameraBubbleCorner } from "./clip-bubble-geometry";
 import { publishClipToHub } from "./clip-hub";
 import { downsampleTo16k } from "./dictation-audio";
 import { getDesktopBridge, type DesktopCameraBubbleInput, type DesktopClipHudState, type DesktopClipSpool } from "./desktop-bridge";
-import { tokenForPod } from "./pod-config";
+import { probePod } from "./pod-config";
 import { useHelmStore } from "../store/useHelmStore";
 
 export type ClipCaptureMode = "screen-cam" | "screen" | "camera";
@@ -45,44 +45,30 @@ export interface ClipRecorderState {
   countdown: number;
   durationMs: number;
   level: number;
-  bytesSpool: number;
   /** Disk spool of the recording in progress (until its upload settles). */
   spoolId?: string;
-  error?: string;
-  options?: ClipRecordOptions;
 }
 
-/** Local spools left to recover: not uploaded yet, and not the recording still in progress. */
+/** Local spools left to recover: not uploaded yet or not done with, and not the recording still in progress. */
 export function recoverableSpools(spools: readonly DesktopClipSpool[], activeSpoolId = state.spoolId): DesktopClipSpool[] {
-  return spools.filter((s) => s.status !== "uploaded" && s.id !== activeSpoolId);
+  return spools.filter((s) => (s.status !== "uploaded" || s.autoTranscribe || s.uploadToHub) && s.id !== activeSpoolId);
 }
 
-type Listener = (state: ClipRecorderState) => void;
-
-const listeners = new Set<Listener>();
 const IDLE = {
   phase: "idle",
   countdown: 0,
   durationMs: 0,
   level: 0,
-  bytesSpool: 0,
   spoolId: undefined,
 } satisfies ClipRecorderState;
 let state: ClipRecorderState = IDLE;
 
 function setState(patch: Partial<ClipRecorderState>): void {
   state = { ...state, ...patch };
-  for (const fn of listeners) fn(state);
 }
 
 export function getClipRecorderState(): ClipRecorderState {
   return state;
-}
-
-export function subscribeClipRecorder(fn: Listener): () => void {
-  listeners.add(fn);
-  fn(state);
-  return () => { listeners.delete(fn); };
 }
 
 function bytesToBase64(bytes: Uint8Array): string {
@@ -140,7 +126,7 @@ interface BubbleFeed {
  */
 function startBubbleFeed(camVideo: HTMLVideoElement, request: DesktopCameraBubbleInput): BubbleFeed | undefined {
   const clips = getDesktopBridge()?.clips;
-  if (!clips?.showCameraBubble || !clips.pushCameraBubbleFrame) return undefined;
+  if (!clips) return undefined;
   const push = clips.pushCameraBubbleFrame.bind(clips);
   const canvas = document.createElement("canvas");
   canvas.width = BUBBLE_FRAME_PX;
@@ -172,15 +158,9 @@ function startBubbleFeed(camVideo: HTMLVideoElement, request: DesktopCameraBubbl
       if (stopped) return;
       stopped = true;
       clearInterval(timer);
-      try { clips.hideCameraBubble?.(); } catch { /* ignore */ }
+      try { clips.hideCameraBubble(); } catch { /* ignore */ }
     },
   };
-}
-
-/** The live camera stream of the current session (for the in-app preview), if any. */
-let previewStream: MediaStream | undefined;
-export function getClipPreviewStream(): MediaStream | undefined {
-  return previewStream;
 }
 
 interface ActiveSession {
@@ -193,13 +173,16 @@ interface ActiveSession {
   pcmProcessor?: ScriptProcessorNode;
   canvasTimer?: ReturnType<typeof setInterval>;
   hudTimer?: ReturnType<typeof setInterval>;
+  /** Set by Stop, so the time it takes to save is not counted. */
+  stopped?: boolean;
   pcmQueue: Uint8Array[];
+  /** On the clock that stands still while the computer sleeps. */
   startedAt: number;
   accumulatedMs: number;
   width: number;
   height: number;
   pendingWrites: Promise<void>;
-  /** First failed chunk write; later chunks are still written, so the clip is missing a part. */
+  /** The first chunk that could not be written ends the recording. Nothing is added after the gap. */
   writeError?: string;
   discarded: boolean;
   restarting: boolean;
@@ -211,8 +194,10 @@ let active: ActiveSession | undefined;
 /** A start that has no session yet (opening devices, counting down, creating the spool). */
 interface PendingStart {
   cancelled: boolean;
-  /** Ends a running countdown early. */
-  endCountdown?: () => void;
+  /** Lets go of what was opened so far. */
+  release?: () => void;
+  /** Ends the wait at once, also for a device that doesn't answer. */
+  end: () => void;
 }
 
 let starting: PendingStart | undefined;
@@ -230,8 +215,8 @@ function stopStreams(streams: MediaStream[]): void {
 }
 
 function currentElapsedMs(sess: ActiveSession): number {
-  if (state.phase === "paused") return sess.accumulatedMs;
-  return sess.accumulatedMs + Math.max(0, Date.now() - sess.startedAt);
+  if (sess.stopped || state.phase === "paused") return sess.accumulatedMs;
+  return sess.accumulatedMs + Math.max(0, performance.now() - sess.startedAt);
 }
 
 function flushPcmQueue(sess: ActiveSession): Uint8Array | undefined {
@@ -248,47 +233,49 @@ function flushPcmQueue(sess: ActiveSession): Uint8Array | undefined {
   return merged;
 }
 
-export async function startClipRecording(
-  options: ClipRecordOptions,
-  onClipReady?: (clip: ClipRecord) => void,
-): Promise<void> {
-  if (state.phase !== "idle" || starting) return;
+/** Resolves once it records, or was cancelled before that. Rejects when it could not start. */
+export async function startClipRecording(options: ClipRecordOptions): Promise<void> {
+  if (state.phase !== "idle" || starting) throw new Error(state.phase === "finishing" ? "The last clip is still being saved." : "A clip is already being recorded.");
   const bridge = getDesktopBridge()?.clips;
-  if (!bridge) {
-    setState({ error: "Screen recording is only available in Helm Desktop." });
-    return;
-  }
+  if (!bridge) throw new Error("Only the Helm app records clips.");
 
-  setState({ error: undefined, options });
-  const start: PendingStart = { cancelled: false };
+  let end = () => {};
+  const cancelled = new Promise<void>((done) => { end = done; });
+  const start: PendingStart = { cancelled: false, end };
   starting = start;
+  syncHud({ phase: "starting" });
   try {
-    await runClipRecording(start, options, bridge, onClipReady);
+    await Promise.race([runClipRecording(start, options, bridge), cancelled]);
+  } catch (error) {
+    setState(IDLE);
+    syncHud({ phase: "idle" });
+    throw error;
   } finally {
-    starting = undefined;
+    if (starting === start) starting = undefined;
   }
 }
 
 type ClipsBridge = NonNullable<NonNullable<ReturnType<typeof getDesktopBridge>>["clips"]>;
 
-async function runClipRecording(start: PendingStart, options: ClipRecordOptions, bridge: ClipsBridge, onClipReady?: (clip: ClipRecord) => void): Promise<void> {
+async function runClipRecording(start: PendingStart, options: ClipRecordOptions, bridge: ClipsBridge): Promise<void> {
   const streams: MediaStream[] = [];
   let bubbleFeed: BubbleFeed | undefined;
   let canvasTimer: ReturnType<typeof setInterval> | undefined;
   let audioCtx: AudioContext | undefined;
   let spoolId: string | undefined;
-  /** Undo everything opened before the session exists (cancelled countdown, device / setup errors). */
-  const cleanupStart = () => {
+  /** Undo everything opened before the session exists (cancelled, device or setup errors). */
+  const release = () => {
     bubbleFeed?.stop();
     bubbleFeed = undefined;
     if (canvasTimer) clearInterval(canvasTimer);
     void audioCtx?.close().catch(() => {});
-    stopStreams(streams);
-    previewStream = undefined;
-    active = undefined;
+    audioCtx = undefined;
+    // Each once: this runs again when something opens after a cancel.
+    stopStreams(streams.splice(0));
     if (spoolId) void bridge.deleteSpool(spoolId).catch(() => {});
-    syncHud({ phase: "idle" });
+    spoolId = undefined;
   };
+  start.release = release;
   /** Call after every await: the user may have cancelled while it was pending. */
   const throwIfCancelled = () => {
     if (start.cancelled) throw new Error("Clip recording cancelled");
@@ -336,6 +323,13 @@ async function runClipRecording(start: PendingStart, options: ClipRecordOptions,
       }
       streams.push(screenStream);
       throwIfCancelled();
+      if (options.includeSystemAudio) {
+        const sound = screenStream.getAudioTracks()[0];
+        const none = () => useHelmStore.getState().notify("This clip has no computer sound: the system doesn't let Helm record it.");
+        if (!sound) none();
+        // Stopping it ourselves doesn't raise this.
+        else sound.addEventListener("ended", none, { once: true });
+      }
     }
 
     if (options.mode === "camera" || options.mode === "screen-cam") {
@@ -369,7 +363,6 @@ async function runClipRecording(start: PendingStart, options: ClipRecordOptions,
     // The camera <video> feeds both the composite and the live floating bubble (one camera open, total).
     let camVideo: HTMLVideoElement | undefined;
     if (camStream) {
-      previewStream = camStream;
       camVideo = document.createElement("video");
       camVideo.srcObject = camStream;
       camVideo.muted = true;
@@ -385,7 +378,7 @@ async function runClipRecording(start: PendingStart, options: ClipRecordOptions,
     // Optional 3-2-1 countdown before capture starts
     if (options.countdownSec > 0) {
       let remaining = Math.min(5, Math.max(1, Math.round(options.countdownSec)));
-      setState({ phase: "countdown", countdown: remaining, durationMs: 0, level: 0, bytesSpool: 0 });
+      setState({ phase: "countdown", countdown: remaining, durationMs: 0, level: 0 });
       syncHud({ phase: "countdown", countdown: remaining });
       await new Promise<void>((resolve) => {
         const timer = setInterval(() => {
@@ -394,16 +387,18 @@ async function runClipRecording(start: PendingStart, options: ClipRecordOptions,
             finish();
             return;
           }
+          if (start.cancelled) return;
           setState({ countdown: remaining });
           syncHud({ phase: "countdown", countdown: remaining });
         }, 1000);
         const finish = () => {
           clearInterval(timer);
-          start.endCountdown = undefined;
           resolve();
         };
-        start.endCountdown = finish;
+        const letGo = release;
+        start.release = () => { finish(); letGo(); };
       });
+      start.release = release;
       throwIfCancelled();
     }
 
@@ -544,6 +539,8 @@ async function runClipRecording(start: PendingStart, options: ClipRecordOptions,
       sourceName: options.sourceName,
       hasCamera: options.mode === "camera" || options.mode === "screen-cam",
       hasAudio: micAudioTracks.length > 0,
+      autoTranscribe: options.autoTranscribe,
+      uploadToHub: !!options.uploadToHub,
     });
     throwIfCancelled();
 
@@ -563,7 +560,7 @@ async function runClipRecording(start: PendingStart, options: ClipRecordOptions,
       pcmProcessor,
       canvasTimer,
       pcmQueue,
-      startedAt: Date.now(),
+      startedAt: performance.now(),
       accumulatedMs: 0,
       width,
       height,
@@ -582,15 +579,16 @@ async function runClipRecording(start: PendingStart, options: ClipRecordOptions,
       const elapsed = currentElapsedMs(session);
       session.pendingWrites = session.pendingWrites.then(async () => {
         const videoBytes = new Uint8Array(await blob.arrayBuffer());
-        const res = await bridge.appendChunk({
+        if (session.writeError) return;
+        await bridge.appendChunk({
           id: session.spoolId,
           videoBase64: bytesToBase64(videoBytes),
           ...(pcmChunk && pcmChunk.byteLength > 0 ? { audioPcmBase64: bytesToBase64(pcmChunk) } : {}),
           durationMs: elapsed,
         });
-        setState({ bytesSpool: res.bytes });
       }).catch((error) => {
         session.writeError ??= error instanceof Error ? error.message : String(error);
+        if (active === session) stopClipRecording();
       });
 
       if (!session.thumbSaved && captureThumbCanvas) {
@@ -603,21 +601,20 @@ async function runClipRecording(start: PendingStart, options: ClipRecordOptions,
     };
 
     recorder.onstop = () => {
-      void finalizeSession(session, onClipReady);
+      finishing = finalizeSession(session);
     };
 
-    // Stop cleanly if the user stops sharing the window/screen externally.
-    for (const track of outputVideoStream.getVideoTracks()) {
-      track.addEventListener("ended", () => {
-        if (active === session && (state.phase === "recording" || state.phase === "paused")) {
-          stopClipRecording();
-        }
-      });
-    }
+    // Stop when the window closes, the display goes, or the person ends the sharing in the system. It is heard on the
+    // source: the canvas drawn from it goes on with the last picture.
+    const source = (options.mode === "camera" ? camStream : screenStream)!.getVideoTracks();
+    const gone = () => { if (active === session) stopClipRecording(); };
+    for (const track of source) track.addEventListener("ended", gone);
 
     recorder.start(2000);
-    setState({ phase: "recording", countdown: 0, durationMs: 0, level: 0, bytesSpool: 0 });
+    setState({ phase: "recording", countdown: 0, durationMs: 0, level: 0 });
     syncHud({ phase: "recording", durationMs: 0, level: 0 });
+    // It may have ended while it was counting down.
+    if (source.some((track) => track.readyState === "ended")) gone();
 
     const levelBuf = analyser ? new Uint8Array(analyser.fftSize) : undefined;
     session.hudTimer = setInterval(() => {
@@ -637,26 +634,24 @@ async function runClipRecording(start: PendingStart, options: ClipRecordOptions,
       syncHud({ phase: state.phase === "paused" ? "paused" : "recording", durationMs, level });
     }, 150);
   } catch (error) {
-    cleanupStart();
-    if (start.cancelled) {
-      setState(IDLE);
-      return;
-    }
-    const msg = error instanceof Error ? error.message : String(error);
-    setState({ ...IDLE, error: msg });
-    useHelmStore.getState().notify(`Could not start clip recording: ${msg}`);
+    if (spoolId && active?.spoolId === spoolId) active = undefined;
+    release();
+    // Whoever cancelled has moved on; another recording may be under way by now.
+    if (!start.cancelled) throw error;
   }
 }
 
-async function finalizeSession(session: ActiveSession, onClipReady?: (clip: ClipRecord) => void): Promise<void> {
+/** The recording being saved, for a quit to wait for. */
+let finishing: Promise<void> | undefined;
+
+async function finalizeSession(session: ActiveSession): Promise<void> {
   if (session.hudTimer) clearInterval(session.hudTimer);
   if (session.canvasTimer) clearInterval(session.canvasTimer);
   try { session.pcmProcessor?.disconnect(); } catch { /* ignore */ }
   try { await session.audioCtx?.close(); } catch { /* ignore */ }
   session.bubbleFeed?.stop();
   stopStreams(session.streams);
-  if (previewStream && session.streams.includes(previewStream)) previewStream = undefined;
-  syncHud({ phase: "idle" });
+  syncHud({ phase: session.restarting ? "starting" : session.discarded ? "idle" : "saving" });
 
   const bridge = getDesktopBridge()?.clips;
   if (active === session) active = undefined;
@@ -666,9 +661,7 @@ async function finalizeSession(session: ActiveSession, onClipReady?: (clip: Clip
     const shouldRestart = session.restarting;
     const prevOpts = session.options;
     setState(IDLE);
-    if (shouldRestart) {
-      void startClipRecording(prevOpts, onClipReady);
-    }
+    if (shouldRestart) void startClipRecording(prevOpts).catch(sayNotStarted);
     return;
   }
 
@@ -684,43 +677,91 @@ async function finalizeSession(session: ActiveSession, onClipReady?: (clip: Clip
       height: session.height,
     });
 
-    const store = useHelmStore.getState();
-    const token = tokenForPod(store.podConfig, store.origin);
-    const uploaded = await bridge.uploadSpoolToPod({
-      id: session.spoolId,
-      origin: store.origin,
-      token,
-    }) as { clip: ClipRecord };
-
-    let clip = uploaded.clip;
-    setState(IDLE);
-    onClipReady?.(clip);
-    store.notify(session.writeError
-      ? `Saved clip "${clip.title}", but part of the recording could not be written to disk: ${session.writeError}`
-      : `Saved clip "${clip.title}"`);
-
-    // Auto-transcribe in the background when mic audio was captured
-    if (session.options.autoTranscribe && clip.hasAudio) {
-      void store.callSystem("clips.transcribe", { id: clip.id }).then((res) => {
-        onClipReady?.(res.clip);
-      }).catch(() => {
-        /* user can retry transcription anytime from the clip view */
-      });
-    }
-
-    // Publish to Helm Hub (default when connected). The pod copy above is already durable; a Hub
-    // failure only marks `hubShare.status = "error"` so the clip view can offer Retry.
-    if (session.options.uploadToHub) {
-      void publishClipToHub(clip, { callSystem: store.callSystem, notify: store.notify }).then((res) => {
-        if (res.clip) onClipReady?.(res.clip);
-      });
-    }
+    await sendClip(session.spoolId, true);
   } catch (error) {
     const msg = error instanceof Error ? error.message : String(error);
     if (bridge) await bridge.markSpool({ id: session.spoolId, status: "error", error: msg }).catch(() => {});
-    setState({ phase: "idle", spoolId: undefined, error: msg });
-    useHelmStore.getState().notify(`Clip saved locally on disk (upload failed: ${msg})`);
+    if (!session.writeError) {
+      const helmd = (await probePod(useHelmStore.getState().origin, undefined, 1000)).ok;
+      useHelmStore.getState().notify(helmd ? `The clip is saved on this computer, but not in Clips yet: ${msg}`
+        : "The clip is saved on this computer. It goes to Clips as soon as Helm's engine runs again.");
+    }
   }
+  if (session.writeError) useHelmStore.getState().notify(`The recording ended early, as it could not be written to this computer: ${session.writeError}`);
+  setState(IDLE);
+  syncHud({ phase: "idle" });
+}
+
+const sayNotStarted = (error: unknown) => useHelmStore.getState().notify(`Could not record: ${error instanceof Error ? error.message : String(error)}`);
+
+/** Sends a recording to Clips. helmd's copy is safe before the transcript and the Hub follow, and those wait for nobody. */
+async function sendClip(spoolId: string, fresh: boolean): Promise<void> {
+  const bridge = getDesktopBridge()!.clips!;
+  const { clip } = await bridge.uploadSpool(spoolId) as { clip: ClipRecord };
+  void followUp(spoolId, clip, fresh);
+  if (fresh) bridge.openClip(clip.id);
+}
+
+const following = new Set<string>();
+/** Runs what is left to do for a saved clip. A step counts as done once helmd has answered, also with a no: the clip's page says why and can try again. */
+async function followUp(spoolId: string, clip: Pick<ClipRecord, "id" | "title" | "hasAudio">, fresh: boolean): Promise<void> {
+  if (following.has(spoolId)) return;
+  following.add(spoolId);
+  const bridge = getDesktopBridge()!.clips!;
+  const { callSystem, notify, origin } = useHelmStore.getState();
+  const spool = (await bridge.listSpools().catch(() => [])).find((item) => item.id === spoolId);
+  const step = async (name: "autoTranscribe" | "uploadToHub", run: () => Promise<unknown>) => {
+    if (!spool?.[name]) return;
+    const answered = await run().then((done) => (done as { ok?: boolean }).ok !== false, () => false) || (await probePod(origin, undefined, 1000)).ok;
+    if (answered) await bridge.markSpool({ id: spoolId, [name]: false });
+  };
+  await Promise.all([
+    step("autoTranscribe", async () => clip.hasAudio ? callSystem("clips.transcribe", { id: clip.id }) : {}),
+    step("uploadToHub", () => publishClipToHub(clip, { callSystem, notify, copyLink: fresh, copy: (url) => bridge.copyLink(url) })),
+  ]).catch(() => { /* asked again when helmd is back */ }).finally(() => following.delete(spoolId));
+}
+
+let recovering: Promise<void> | undefined;
+/** Recordings a crash, a quit or a stopped helmd left on this computer. Called whenever helmd is there again. */
+export function recoverClips(): Promise<void> {
+  recovering ??= (async () => {
+    const bridge = getDesktopBridge()?.clips;
+    if (!bridge) return;
+    let sent = 0;
+    for (const spool of recoverableSpools(await bridge.listSpools())) {
+      if (following.has(spool.id)) continue;
+      try {
+        if (spool.status === "uploaded") {
+          const { clip } = await useHelmStore.getState().callSystem("clips.get", { id: spool.clipId! as ClipRecord["id"] });
+          await followUp(spool.id, clip, false);
+          continue;
+        }
+        await sendClip(spool.id, false);
+        sent++;
+      } catch (error) {
+        // A clip deleted since needs nothing more. (Its files stay until enough newer ones came.)
+        const deleted = spool.status === "uploaded" && (await probePod(useHelmStore.getState().origin, undefined, 1000)).ok;
+        await bridge.markSpool({ id: spool.id, ...(spool.status === "uploaded" ? deleted && { autoTranscribe: false as const, uploadToHub: false as const } : { status: "error" as const, error: error instanceof Error ? error.message : String(error) }) }).catch(() => {});
+      }
+    }
+    if (sent) useHelmStore.getState().notify(sent === 1 ? "A recording that was only saved on this computer is now in Clips." : `${sent} recordings that were only saved on this computer are now in Clips.`);
+  })().catch(() => {}).finally(() => { recovering = undefined; });
+  return recovering;
+}
+
+/** Before Helm quits: stop, and wait until the clip is saved. */
+export async function finishClipRecording(): Promise<void> {
+  stopClipRecording();
+  while (active) await new Promise((done) => setTimeout(done, 20));
+  await finishing;
+}
+
+/** A press in the recording controls, the menu bar item or the hotkey. */
+export function clipCommand(action: string): void {
+  if (action === "toggle-pause") togglePauseClipRecording();
+  else if (action === "stop") stopClipRecording();
+  else if (action === "cancel") cancelClipRecording();
+  else if (action === "restart") restartClipRecording();
 }
 
 export function togglePauseClipRecording(): void {
@@ -731,7 +772,7 @@ export function togglePauseClipRecording(): void {
     setState({ phase: "paused", durationMs: active.accumulatedMs, level: 0 });
     syncHud({ phase: "paused", durationMs: active.accumulatedMs, level: 0 });
   } else if (state.phase === "paused" && active.recorder.state === "paused") {
-    active.startedAt = Date.now();
+    active.startedAt = performance.now();
     active.recorder.resume();
     setState({ phase: "recording" });
     syncHud({ phase: "recording", durationMs: active.accumulatedMs, level: 0 });
@@ -739,28 +780,34 @@ export function togglePauseClipRecording(): void {
 }
 
 export function stopClipRecording(): void {
-  if (state.phase === "countdown") {
-    cancelClipRecording();
+  if (!active) {
+    // Nothing is recorded yet: devices are being opened, or it counts down.
+    if (starting) cancelClipRecording();
     return;
   }
-  if (!active) return;
+  if (active.stopped) return;
   active.accumulatedMs = currentElapsedMs(active);
+  active.stopped = true;
   if (active.recorder.state !== "inactive") {
     active.recorder.stop();
   }
 }
 
 export function cancelClipRecording(): void {
-  syncHud({ phase: "idle" });
   if (!active) {
-    if (starting) {
-      starting.cancelled = true;
-      starting.endCountdown?.();
-    }
-    // While finishing, the spool is still uploading: keep `spoolId` so it is not offered for deletion.
-    setState(state.phase === "finishing" ? { ...IDLE, spoolId: state.spoolId } : IDLE);
+    if (!starting) return;
+    const start = starting;
+    starting = undefined;
+    start.cancelled = true;
+    start.release?.();
+    start.end();
+    setState(IDLE);
+    syncHud({ phase: "idle" });
     return;
   }
+  // Stop came first: the clip is being saved.
+  if (active.stopped) return;
+  syncHud({ phase: "idle" });
   active.discarded = true;
   if (active.recorder.state !== "inactive") {
     active.recorder.stop();
@@ -768,7 +815,7 @@ export function cancelClipRecording(): void {
 }
 
 export function restartClipRecording(): void {
-  if (!active) return;
+  if (!active || active.stopped || active.discarded) return;
   active.discarded = true;
   active.restarting = true;
   if (active.recorder.state !== "inactive") {

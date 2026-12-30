@@ -2,8 +2,8 @@
  * Helm Desktop (Electron main process). Helm's interface lives in the Ardia browser; this app keeps what a web page
  * can't do: it runs `helmd`, holds the hotkeys (dictation, Ask Helm), and answers Helm's pages in Ardia.
  *
- * It has a menu bar item and one small window, the setup window, which opens while something is missing. A page that is
- * never shown (`src/background.ts`) records the microphone and talks to helmd for the hotkeys.
+ * It has a menu bar item, the setup window, which opens while something is missing, and a panel to record a clip. A page
+ * that is never shown (`src/background.ts`) records and talks to helmd for the hotkeys.
  */
 import { flushMainSentry, initMainSentry } from "./sentry";
 import type { DesktopArdiaStatus } from "../src/lib/desktop-bridge";
@@ -12,7 +12,7 @@ import type { SetupAction } from "../src/lib/setup-state";
 import { hasModifier, isSingleModifierShortcut } from "../src/lib/shortcut-recorder";
 import { convertSlackDeepLink } from "../src/lib/web-app-routing";
 import { parseChatDebugUri } from "@helm/protocol";
-import { BrowserWindow, Menu, Notification, app, ipcMain, nativeTheme, session, shell, webContents } from "electron";
+import { BrowserWindow, Menu, Notification, app, clipboard, ipcMain, nativeTheme, session, shell, webContents } from "electron";
 import { execFile } from "node:child_process";
 import { homedir, release } from "node:os";
 import { existsSync } from "node:fs";
@@ -22,6 +22,7 @@ import { EVENTS, IPC } from "./channels";
 import { AppLinkClient, type AppCallHandlers } from "./app-link";
 import { ArdiaSetup, ardiaRuns, findArdiaApp, hasArdia, openArdiaCommand, runOpenCommand } from "./ardia-setup";
 import { ArdiaTray } from "./ardia-tray";
+import { ClipPanel } from "./clip-panel";
 import { ClipsManager } from "./clips";
 import { deepLinkFromArgv, normalizeDeepLink, registerHelmProtocol } from "./deep-links";
 import { normalizeIncomingWebUrl, webUrlFromArgv } from "./default-browser";
@@ -29,6 +30,7 @@ import { buildDesktopDiagnostics, diag, diagnosticsLogDir, initDiagnostics, urlS
 import { collectProcessMemory, redactMemorySnapshot } from "./process-memory";
 import { DictationManager } from "./dictation";
 import { Engine } from "./engine";
+import { preventPanelActivation } from "./mac-panel";
 import { helmdCloudFolder, pageCalls } from "./page-calls";
 import { PermissionsManager } from "./permissions-manager";
 import { readOwnerToken, readSharedPodConfig, writeSharedPodConfig } from "./pods";
@@ -49,6 +51,8 @@ const pageUrl = `http://helm.localhost:${LOCAL_PORT}`;
 
 /** The page behind the hotkeys. Never shown: see {@link createPage}. */
 let page: BrowserWindow | undefined;
+let clipsManager: ClipsManager | undefined;
+let clipPanel: ClipPanel | undefined;
 let dictationManager: DictationManager | undefined;
 let permissionsManager: PermissionsManager | undefined;
 let screenPointManager: ScreenPointManager | undefined;
@@ -57,6 +61,8 @@ let tray: ArdiaTray | undefined;
 let appLink: AppLinkClient | undefined;
 let setup: SetupController | undefined;
 let quitting = false;
+/** An update is being installed: no new recording until the restart. */
+let updating = false;
 
 /**
  * App root: `apps/desktop` in development, `resources/app.asar` when packaged.
@@ -179,7 +185,7 @@ function askPage(method: string, params: unknown, timeoutMs = 10_000): Promise<u
 
 const cliBinaryPath = () => (app.isPackaged ? findBundledHelmdBinary(appRoot()) : undefined);
 
-/** What Helm's pages in Ardia may ask for: see `DESKTOP_CALLS`. Nothing here starts a microphone or a capture. */
+/** What Helm's pages in Ardia may ask for: see `DESKTOP_CALLS`. Nothing here starts a microphone or a capture: `recorder.open` only shows a panel. */
 const appCalls = (): AppCallHandlers => ({
   "app.status": async () => ({ version: app.getVersion(), platform: process.platform, ...await ardiaStatus() }),
   "permissions.get": () => permissions().getOsPermissions(),
@@ -198,6 +204,7 @@ const appCalls = (): AppCallHandlers => ({
   "cli.install": () => installCliInPath({ binaryPath: cliBinaryPath() }),
   "logs.open": async () => { const dir = diagnosticsLogDir(); return !!dir && !(await shell.openPath(dir)); },
   ...pageCalls({
+    openRecorder: () => need(clipPanel, "The recorder").show(), exportClip: (input) => clips().exportClip(input),
     askShell: askPage, telemetry, diagnostics, cloudFolder: () => helmdCloudFolder(localUrl(), readOwnerToken()),
     openPath: (path) => shell.openPath(path), reveal: (path) => shell.showItemInFolder(path),
   }),
@@ -234,6 +241,8 @@ function createPage(): BrowserWindow {
   win.webContents.on("render-process-gone", (_event, { reason }) => {
     // A recording ends with the page: give Escape and the display's sleep back, and take the pill away.
     dictationManager?.updateHud({ phase: "idle", level: 0, durationMs: 0 });
+    clipsManager?.updateHud({ phase: "idle" });
+    for (const answer of pageAnswers.values()) answer({ ok: false, error: "Helm had to start its recorder again. Try once more." });
     if (reason !== "clean-exit") again(reason);
   });
   win.webContents.on("did-fail-load", (_event, code, description, _url, isMainFrame) => { if (isMainFrame && code !== -3) again(description); });
@@ -263,6 +272,32 @@ function createSetupWindow(): BrowserWindow {
   win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   win.webContents.on("will-navigate", (event) => event.preventDefault());
   void loadPage(win, "setup.html").catch((error: unknown) => diag.error("renderer", "setup window failed to load", { error }));
+  return win;
+}
+
+function openRecorder(): void {
+  try { clipPanel?.show(); } catch (error) { notice(error instanceof Error ? error.message : String(error)); }
+}
+
+/** Above every window and space like the dictation pill, without a Dock icon, and never in a picture. */
+function createRecorderPanel(): BrowserWindow {
+  const mac = process.platform === "darwin";
+  const win = new BrowserWindow({
+    title: "Record a Clip", width: 440, height: 560, useContentSize: true, show: false, center: true, frame: false,
+    resizable: false, minimizable: false, maximizable: false, fullscreenable: false, skipTaskbar: true, alwaysOnTop: true,
+    backgroundColor: nativeTheme.shouldUseDarkColors ? "#1c2024" : "#f6f8fa",
+    ...(mac && { type: "panel" as const }),
+    webPreferences: { ...pagePreferences("recorder-preload.cjs"), sandbox: true },
+  });
+  if (mac) preventPanelActivation(win, { appRoot: appRoot() });
+  try {
+    win.setContentProtection(true);
+    win.setAlwaysOnTop(true, "floating");
+    if (mac) win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true });
+  } catch { /* unsupported */ }
+  win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  win.webContents.on("will-navigate", (event) => event.preventDefault());
+  void loadPage(win, "recorder.html").catch((error: unknown) => diag.error("renderer", "recorder panel failed to load", { error }));
   return win;
 }
 const SETUP_SIZE = { width: 440, height: 420 };
@@ -318,6 +353,7 @@ const need = <T>(value: T | undefined, name: string): T => {
 };
 const dictation = () => need(dictationManager, "Dictation");
 const permissions = () => need(permissionsManager, "Permissions");
+const clips = () => need(clipsManager, "Clips");
 const pointAsk = () => need(screenPointManager, "Ask Helm");
 
 function notice(text: string): void {
@@ -366,9 +402,11 @@ function registerIpc(): void {
     emit: (progress: unknown) => { if (page && !page.isDestroyed()) page.webContents.send(EVENTS.updateProgress, progress); },
     exit: () => { quitting = true; void shutdown().finally(() => app.exit(0)); },
     holdQuit: () => updateQuitHold.hold(),
+    // What follows ends in a restart, which must not cut a recording short.
+    beforeInstall: async () => { while (clipsManager?.busy) await wait(500); updating = true; },
   });
   handle(IPC.clientInfo, () => getClientInfo(updaterHost()));
-  handle(IPC.applyUpdate, (input: ApplyInput) => applySelfUpdate(updaterHost(), input));
+  handle(IPC.applyUpdate, (input: ApplyInput) => applySelfUpdate(updaterHost(), input).finally(() => { updating = false; }));
 
   handle(IPC.dictationConfigureShortcut, (input: Parameters<DictationManager["configureShortcut"]>[0]) => dictation().configureShortcut(input));
   ipcMain.on(IPC.dictationUpdateHud, (event, state) => {
@@ -388,6 +426,21 @@ function registerIpc(): void {
   ipcMain.on(IPC.dictationHudAction, (event, action) => {
     dictationManager?.handleHudAction(event.sender, action);
   });
+
+  handle(IPC.clipsStartSpool, (input: Parameters<ClipsManager["startSpool"]>[0]) => clips().startSpool(input));
+  handle(IPC.clipsAppendChunk, (input: Parameters<ClipsManager["appendChunk"]>[0]) => clips().appendChunk(input));
+  handle(IPC.clipsSaveThumbnail, (input: Parameters<ClipsManager["saveThumbnail"]>[0]) => clips().saveThumbnail(input));
+  handle(IPC.clipsFinishSpool, (input: Parameters<ClipsManager["finishSpool"]>[0]) => clips().finishSpool(input));
+  handle(IPC.clipsMarkSpool, (input: Parameters<ClipsManager["markSpool"]>[0]) => clips().markSpool(input));
+  handle(IPC.clipsListSpools, () => clips().listSpools());
+  handle(IPC.clipsUploadSpool, (id: string) => clips().uploadSpool(String(id)));
+  handle(IPC.clipsDeleteSpool, (id: string) => clips().deleteSpool(String(id)));
+  handle(IPC.clipsShowBubble, (input: Parameters<ClipsManager["showCameraBubble"]>[0]) => clips().showCameraBubble(input));
+  handle(IPC.clipsCopyLink, (url: string) => clipboard.writeText(String(url)));
+  ipcMain.on(IPC.clipsBubbleFrame, (event, frame) => { if (fromPage(event)) clipsManager?.pushCameraBubbleFrame(frame); });
+  ipcMain.on(IPC.clipsHideBubble, (event) => { if (fromPage(event)) clipsManager?.hideCameraBubble(); });
+  ipcMain.on(IPC.clipsUpdateHud, (event, state) => { if (fromPage(event) && state && typeof state === "object") clipsManager?.updateHud(state); });
+  ipcMain.on(IPC.clipsOpen, (event, id) => { if (fromPage(event) && typeof id === "string" && !quitting) void openInArdia(placeUrl(pageUrl, { place: "clips", id })); });
 
   handle(IPC.permissionsSnapshot, () => permissions().snapshot());
   handle(IPC.permissionsRequestOs, (kind: Parameters<PermissionsManager["requestOsPermission"]>[0]) => permissions().requestOsPermission(kind));
@@ -412,6 +465,10 @@ let shutdownPromise: Promise<void> | undefined;
 /** Stop the app-managed helmd (never an external one). */
 function shutdown(): Promise<void> {
   shutdownPromise ??= (async () => {
+    clipPanel?.close();
+    // A recording is stopped and saved first, while helmd is still there. If that takes too long it is sent at the next start.
+    if (clipsManager?.busy) await askPage("clips.finish", {}, 20_000).catch(() => {});
+    clipsManager?.dispose();
     engine.stop();
     appLink?.stop();
     setup?.dispose();
@@ -501,8 +558,8 @@ if (!app.requestSingleInstanceLock()) {
       onOsBlocked: (entry) => notice(entry.reason),
       onSendTestNotification: () => notice("Notifications from Helm look like this."),
     });
-    // The hidden page records dictation (subject to the macOS permission); nothing else gets anything.
-    session.defaultSession.setPermissionRequestHandler((contents, permission, callback) => callback(isPage(contents.id) && permission === "media"));
+    // The hidden page records dictation and clips (subject to the macOS permissions); nothing else gets anything.
+    session.defaultSession.setPermissionRequestHandler((contents, permission, callback) => callback(isPage(contents.id) && (permission === "media" || permission === "display-capture")));
     rewritePageOrigin();
     page = createPage();
     dictationManager = new DictationManager(page, {
@@ -517,6 +574,17 @@ if (!app.requestSingleInstanceLock()) {
       showThread: (threadId) => { void showChatInArdia(threadId); },
       preloadPath: join(appRoot(), "dist-electron/screen-point-preload.cjs"),
       appRoot: appRoot(),
+    });
+
+    clipPanel = new ClipPanel({
+      platform: process.platform, createWindow: createRecorderPanel, ask: askPage,
+      permissions: () => permissions().getOsPermissions(), requestPermission: (kind) => permissions().requestOsPermission(kind),
+      ownSources: () => BrowserWindow.getAllWindows().map((win) => win.getMediaSourceId()),
+      recording: () => !!clipsManager?.recording, cancel: () => clipsManager?.command("cancel"), updating: () => updating,
+    });
+    clipPanel.registerIpc(ipcMain);
+    clipsManager = new ClipsManager(app.getPath("userData"), {
+      page: () => page, origin: localUrl(), token: () => readOwnerToken(), openPanel: openRecorder, onChange: () => tray?.refresh(), notice, appRoot: appRoot(),
     });
 
     setup = new SetupController({
@@ -552,6 +620,9 @@ if (!app.requestSingleInstanceLock()) {
         else if (state === "failed" && isSingleModifierShortcut(shortcut)) void dictation().retryHotkey();
         else void openInArdia(placeUrl(pageUrl, { place: "settings", tab: "dictation" }));
       },
+      clip: () => clipsManager?.recording, unsentClips: () => clipsManager?.unsent ?? 0,
+      recordClip: openRecorder, clipCommand: (action) => clipsManager?.command(action),
+      showUnsentClips: () => { if (clipsManager) void shell.openPath(clipsManager.spoolsDir); },
       setUp: () => { void setup?.refresh().then(() => setup?.show(true)); },
       quit: () => app.quit(),
     });
@@ -578,10 +649,6 @@ if (!app.requestSingleInstanceLock()) {
     const quiet = linked || process.argv.includes(QUIET_START) || (process.platform === "darwin" && app.getLoginItemSettings().wasOpenedAtLogin);
     await setup.openHelm(quiet);
     started = true;
-    if (engine.facts.state === "ready" && existsSync(join(app.getPath("userData"), "clips", "spools"))) {
-      const sent = await new ClipsManager(app.getPath("userData"), () => undefined, { records: false }).sendLeftovers(localUrl(), readOwnerToken());
-      if (sent) notice(sent === 1 ? "A recording that was only saved on this computer is now in Clips." : `${sent} recordings that were only saved on this computer are now in Clips.`);
-    }
     diag.info("app", "started", { ready: setup.view?.done, byLink: linked });
   });
 }

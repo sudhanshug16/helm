@@ -38,12 +38,6 @@ export function resolveClipHubUpload(input: { hubConnected: boolean; pref: ClipH
   return input.hubConnected && input.pref !== "off";
 }
 
-/** Short host label for the Hub (`hub.acme.dev`), for status text. */
-export function hubHostLabel(url: string | undefined): string {
-  if (!url) return "Helm Hub";
-  try { return new URL(url).host || url; } catch { return url; }
-}
-
 export interface PublishClipDeps {
   callSystem: CallSystemFn;
   notify: (message: string) => void;

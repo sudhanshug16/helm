@@ -118,7 +118,6 @@ export const IPC = {
   permissionsResetSite: "helm:permissions:reset-site",
   permissionsClearAllSites: "helm:permissions:clear-all-sites",
   permissionsClearActivity: "helm:permissions:clear-activity",
-  clipsListSources: "helm:clips:list-sources",
   clipsStartSpool: "helm:clips:start-spool",
   clipsAppendChunk: "helm:clips:append-chunk",
   clipsSaveThumbnail: "helm:clips:save-thumbnail",
@@ -127,7 +126,8 @@ export const IPC = {
   clipsListSpools: "helm:clips:list-spools",
   clipsUploadSpool: "helm:clips:upload-spool",
   clipsDeleteSpool: "helm:clips:delete-spool",
-  clipsExport: "helm:clips:export",
+  clipsOpen: "helm:clips:open",
+  clipsCopyLink: "helm:clips:copy-link",
   clipsUpdateHud: "helm:clips:update-hud",
   clipsShowBubble: "helm:clips:show-bubble",
   clipsBubbleFrame: "helm:clips:bubble-frame",
@@ -142,6 +142,12 @@ export const IPC = {
   /** The setup window (electron/setup-preload.ts). */
   setupGet: "helm:setup:get",
   setupAct: "helm:setup:act",
+  /** The recorder panel (electron/recorder-preload.ts). */
+  recorderGet: "helm:recorder:get",
+  recorderSources: "helm:recorder:sources",
+  recorderStart: "helm:recorder:start",
+  recorderPermission: "helm:recorder:permission",
+  recorderClose: "helm:recorder:close",
   /** Hidden page → main: a line for the person, shown as a notification. */
   appNotice: "helm:app:notice",
   /** Hidden page → main: the answer to `EVENTS.ardiaCall`. */
@@ -210,6 +216,8 @@ export const EVENTS = {
   navHistory: "helm-nav-history",
   /** Main → shell: send a Point & Ask question (the shell owns the pod connection). */
   setupChanged: "helm-setup-changed",
+  /** The recorder panel came on screen or was brought forward. */
+  recorderShown: "helm-recorder-shown",
   ardiaCall: "helm-ardia-call",
   pointAskSubmit: "helm-point-ask-submit",
   /** Main → shell: open a Point & Ask thread in Helm. */

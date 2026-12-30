@@ -80,7 +80,9 @@ describe("Permissions Manager & Settings → Permissions", () => {
     renderState({ mode: "live", section: "clips" });
     const html = renderToStaticMarkup(<ClipsView />);
     expect(html).toContain("data-clips-view");
-    expect(html).toContain("New Clip");
+    expect(html).toContain("data-record-clip");
+    // Recording is the app's own panel: nothing here chooses or starts one.
+    expect(html).not.toMatch(/Start Recording|data-clip-studio/);
     expect(html).toContain("Clips");
   });
 

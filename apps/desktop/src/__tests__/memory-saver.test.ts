@@ -645,7 +645,6 @@ describe("Idle overlay & HUD renderer reclamation", () => {
     const bubble = new ClipCameraBubble({
       platform: "darwin",
       idleDestroyMs: 20,
-      getMainWindow: () => undefined,
       screen: {
         getAllDisplays: () => [{ id: 1, bounds: { x: 0, y: 0, width: 1200, height: 800 }, workArea: { x: 0, y: 0, width: 1200, height: 800 } }],
         getDisplayNearestPoint: () => ({ id: 1, bounds: { x: 0, y: 0, width: 1200, height: 800 }, workArea: { x: 0, y: 0, width: 1200, height: 800 } }),

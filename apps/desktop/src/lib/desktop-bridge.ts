@@ -387,12 +387,16 @@ export interface DesktopClipSpool {
   hasAudio: boolean;
   hasThumbnail: boolean;
   videoPath: string;
+  /** Still to be done once the clip is saved, as the person chose. Each goes away when it is done, so a quit or crash in between loses neither. */
+  autoTranscribe?: boolean;
+  uploadToHub?: boolean;
   clipId?: string;
   error?: string;
 }
 
 export interface DesktopClipHudState {
-  phase: "idle" | "countdown" | "recording" | "paused";
+  /** `starting`: devices are being opened. `saving`: nothing is recorded any more and no controls are shown. */
+  phase: "idle" | "starting" | "countdown" | "recording" | "paused" | "saving";
   countdown?: number;
   durationMs?: number;
   level?: number;
@@ -412,31 +416,29 @@ export interface DesktopCameraBubbleResult {
   bounds?: { x: number; y: number; width: number; height: number };
 }
 
+export interface DesktopClipSpoolStart {
+  id: string; title: string; mimeType: string; sourceName?: string; hasCamera?: boolean; hasAudio?: boolean; autoTranscribe?: boolean; uploadToHub?: boolean;
+}
+
 export interface DesktopClipsApi {
-  listSources(): Promise<{ sources: DesktopClipSource[]; ffmpegAvailable: boolean }>;
-  startSpool(input: { id: string; title: string; mimeType: string; sourceName?: string; hasCamera?: boolean; hasAudio?: boolean }): Promise<DesktopClipSpool>;
+  startSpool(input: DesktopClipSpoolStart): Promise<DesktopClipSpool>;
   appendChunk(input: { id: string; videoBase64?: string; audioPcmBase64?: string; durationMs?: number }): Promise<{ bytes: number }>;
   saveThumbnail(input: { id: string; pngBase64: string }): Promise<{ ok: true }>;
   finishSpool(input: { id: string; durationMs: number; width?: number; height?: number }): Promise<DesktopClipSpool>;
-  markSpool(input: { id: string; status: DesktopClipSpool["status"]; clipId?: string; error?: string }): Promise<DesktopClipSpool | undefined>;
+  markSpool(input: { id: string; status?: DesktopClipSpool["status"]; error?: string; autoTranscribe?: false; uploadToHub?: false }): Promise<DesktopClipSpool | undefined>;
   listSpools(): Promise<DesktopClipSpool[]>;
-  uploadSpoolToPod(input: { id: string; origin: string; token?: string; title?: string }): Promise<{ clip: unknown }>;
+  /** To this computer's own helmd. */
+  uploadSpool(id: string): Promise<{ clip: unknown }>;
   deleteSpool(id: string): Promise<boolean>;
-  exportClip(input: {
-    title: string;
-    format: "webm" | "mp4";
-    videoUrl?: string;
-    token?: string;
-    spoolId?: string;
-    trimStartMs?: number;
-    trimEndMs?: number;
-  }): Promise<{ savedPath?: string; canceled?: boolean; usedFfmpeg?: boolean }>;
+  /** Shows a saved clip in Ardia. */
+  openClip(id: string): void;
+  copyLink(url: string): Promise<void>;
   updateHud(state: DesktopClipHudState): void;
   /** Show the live floating webcam bubble (excluded from screen capture) for this recording session. */
-  showCameraBubble?(input: DesktopCameraBubbleInput): Promise<DesktopCameraBubbleResult>;
+  showCameraBubble(input: DesktopCameraBubbleInput): Promise<DesktopCameraBubbleResult>;
   /** One small JPEG preview frame (from the recorder's open camera stream) for the floating bubble. */
-  pushCameraBubbleFrame?(frame: Uint8Array): void;
-  hideCameraBubble?(): void;
+  pushCameraBubbleFrame(frame: Uint8Array): void;
+  hideCameraBubble(): void;
   onHudCommand(listener: (cmd: { action: string }) => void): () => void;
 }
 
@@ -695,5 +697,5 @@ export function desktopPlatform(): "mac" | "desktop" | "web" {
 }
 
 /** The parts the hidden page has (`electron/preload.ts`). The others belonged to the window Helm had before Ardia. */
-export type HiddenPageBridge = Pick<HelmDesktopBridge, "platform" | "pods" | "updates" | "dictation" | "telemetry" | "ardia" | "pointAsk" | "notice">
+export type HiddenPageBridge = Pick<HelmDesktopBridge, "platform" | "pods" | "updates" | "dictation" | "clips" | "telemetry" | "ardia" | "pointAsk" | "notice">
   & { permissions: Pick<DesktopPermissionsApi, "getSnapshot" | "requestOs" | "openOsSettings"> };

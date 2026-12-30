@@ -9,8 +9,10 @@ beforeEach(() => { dir = realpathSync(mkdtempSync(join(tmpdir(), "helm-pages-"))
 afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
 function calls(folder: string, fails = "") {
-  const opened: string[] = [], shown: string[] = [], asked: unknown[] = [];
+  const opened: string[] = [], shown: string[] = [], asked: unknown[] = [], app: unknown[] = [];
   const handlers = pageCalls({
+    openRecorder: () => { app.push("panel"); return { recording: false }; },
+    exportClip: async (input) => { app.push(input); return { ok: true }; },
     askShell: async (method, params) => { asked.push([method, params]); return "answer"; },
     telemetry: { status: () => ({ enabled: true }) as never, setEnabled: (enabled) => ({ enabled }) as never },
     diagnostics: () => ({ appVersion: "1" }) as never,
@@ -18,7 +20,7 @@ function calls(folder: string, fails = "") {
     openPath: async (path) => { opened.push(path); return fails; },
     reveal: (path) => { shown.push(path); },
   });
-  return { handlers, opened, shown, asked };
+  return { handlers, opened, shown, asked, app };
 }
 
 test("the Cloud folder is made and opened; an app in its place is only shown, never started", async () => {
@@ -61,4 +63,11 @@ test("helmd says where the folder is, and only a whole path is taken", async () 
     await expect(helmdCloudFolder(url, undefined)).rejects.toThrow("could not tell");
   } finally { server.stop(true); }
   await expect(helmdCloudFolder("http://127.0.0.1:1", undefined)).rejects.toThrow("could not tell");
+});
+
+test("a page can open the recorder panel, and that is all: nothing reaches the page that records", async () => {
+  const { handlers, asked, app } = calls(dir);
+  expect(await handlers["recorder.open"]({})).toEqual({ recording: false });
+  await handlers["clips.export"]({ id: "clp_1", format: "mp4" });
+  expect([asked, app]).toEqual([[], ["panel", { id: "clp_1", format: "mp4" }]]);
 });

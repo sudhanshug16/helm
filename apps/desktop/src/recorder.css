@@ -1,0 +1,179 @@
+@import "tailwindcss" source(none);
+
+:root { --ink: #192431; --secondary: #526376; --page: #f6f8fa; --card: #fff; --control: #e9eff4; --record: #c93636; --shadow: rgb(25 36 49 / 9%); }
+:root[data-theme="dark"] { --ink: #f3f4f6; --secondary: #b2becb; --page: #1c2024; --card: #2b3138; --control: #404953; --record: #ce3e3e; --shadow: rgb(0 0 0 / 26%); }
+body { color: var(--ink); background: var(--page); font: 13px/18px system-ui, sans-serif; user-select: none; }
+
+main {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  height: 100vh;
+  padding: 18px 20px 20px;
+}
+
+header, footer, .row, .row > span, .caption, button {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+header { padding-left: 6px; -webkit-app-region: drag; }
+h1 { font-size: 19px; line-height: 26px; font-weight: 600; letter-spacing: -0.025em; outline: none; }
+button {
+  -webkit-app-region: no-drag;
+  flex: none;
+  justify-content: center;
+  height: 32px;
+  padding: 0 13px;
+  border-radius: 10px;
+  font-weight: 500;
+  color: var(--secondary);
+  cursor: pointer;
+}
+.close { margin-left: auto; width: 32px; padding: 0; }
+
+.modes { display: grid; grid-template-columns: 1.55fr 1fr 1fr; gap: 4px; }
+.modes button { height: 36px; }
+button:hover, select:hover, input[type="text"]:hover, .blocked button { background: var(--control); color: var(--ink); }
+button[aria-checked="true"] {
+  background: var(--card);
+  box-shadow: 0 2px 5px var(--shadow), 0 8px 24px -12px var(--shadow);
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.sources, .camera, .blocked { flex: 1; min-height: 0; }
+.sources {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  align-content: start;
+  gap: 14px 4px;
+  margin-inline: -6px;
+  padding: 6px;
+  scroll-padding: 6px;
+  overflow-y: auto;
+  scrollbar-width: thin;
+}
+.sources button {
+  flex-direction: column;
+  gap: 6px;
+  height: auto;
+  padding: 8px;
+  border-radius: 15px;
+  font-size: 12px;
+  line-height: 16px;
+}
+.picture {
+  color: var(--secondary);
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 8px;
+  overflow: hidden;
+  background: var(--control);
+}
+.picture img { max-width: 100%; max-height: 100%; }
+.caption { gap: 4px; max-width: 100%; }
+.caption svg { flex: none; }
+.name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+.compact { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 3px 6px; }
+.compact button { align-items: start; padding: 8px 10px; border-radius: 10px; }
+.compact .caption { gap: 8px; }
+
+.camera, .blocked, .sources p {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  align-items: center;
+  gap: 14px;
+  color: var(--secondary);
+  text-align: center;
+  text-wrap: balance;
+}
+.blocked p { max-width: 290px; }
+.blocked button:hover { background: var(--card); }
+.sources:has(p) { align-content: center; }
+.sources p { grid-column: 1 / -1; }
+p[role="alert"] {
+  max-height: 54px;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  padding-inline: 8px;
+  user-select: text;
+}
+
+.row { position: relative; height: 41px; padding-inline: 8px; }
+.row > span { flex: none; font-weight: 500; }
+.row svg { width: 16px; height: 16px; color: var(--secondary); }
+.row > svg { position: absolute; right: 8px; width: 14px; pointer-events: none; }
+select, input {
+  margin-left: auto;
+  min-width: 0;
+  height: 28px;
+  border-radius: 8px;
+  color: var(--secondary);
+  text-align: right;
+  text-overflow: ellipsis;
+  appearance: none;
+}
+select { cursor: pointer; text-align-last: right; padding: 0 27px 0 8px; margin-right: -6px; }
+option { color: var(--ink); background: var(--card); }
+input[type="text"] { flex: 1; padding-inline: 7px; margin-right: -7px; color: var(--ink); }
+input::placeholder { color: var(--secondary); }
+input[type="checkbox"] {
+  width: 32px;
+  height: 19px;
+  padding: 2px;
+  background: color-mix(in srgb, var(--secondary) 32%, var(--page));
+  border-radius: 12px;
+  cursor: pointer;
+}
+input[type="checkbox"]::before {
+  content: "";
+  display: block;
+  width: 15px;
+  height: 15px;
+  background: white;
+  box-shadow: 0 1px 3px var(--shadow);
+  border-radius: 50%;
+}
+input:checked { background: var(--ink); }
+input:checked::before { transform: translateX(13px); background: var(--page); }
+main:has(.expanded) { gap: 9px; }
+.expanded .row { height: 33px; }
+main:has([role="alert"]) { gap: 8px; }
+main:has([role="alert"]) .compact button { padding-block: 4px; }
+.row > span:not(:has(svg)) { padding-left: 26px; }
+
+footer { justify-content: space-between; }
+.more { gap: 5px; padding-inline: 8px; }
+.more[aria-expanded="true"] svg { transform: rotate(180deg); }
+.record {
+  width: 116px;
+  height: 38px;
+  background: var(--record);
+  color: white;
+  font-size: 14px;
+  font-weight: 600;
+  gap: 8px;
+}
+.record::before { content: ""; width: 10px; height: 10px; border-radius: 50%; background: currentColor; }
+.record:hover { background: color-mix(in srgb, var(--record) 90%, black); color: white; }
+.record:disabled { background: var(--control); color: var(--secondary); cursor: default; }
+.record[aria-busy="true"] { cursor: progress; }
+
+button:enabled:is(:active, :focus-visible), select:focus-visible, input[type="text"]:focus-visible {
+  outline: none;
+  background: var(--ink);
+  color: var(--card);
+}
+select:focus-visible + svg, input:focus-visible::placeholder { color: var(--card); }
+.row:has(input[type="checkbox"]:focus-visible) { background: var(--control); border-radius: 9px; }
+input[type="checkbox"]:focus-visible { outline: none; }
+@media (prefers-reduced-motion: no-preference) {
+  input[type="checkbox"]::before { transition: transform 120ms ease-out; }
+}

@@ -4,6 +4,8 @@ import { join } from "node:path";
 import type { DictationHotkey } from "@helm/protocol";
 import type { EngineFacts, SetupView } from "../src/lib/setup-state";
 import { formatAcceleratorLabel, isSingleModifierShortcut } from "../src/lib/shortcut-recorder";
+import type { DesktopClipHudState } from "../src/lib/desktop-bridge";
+import { CLIP_SHORTCUT } from "./clips";
 
 export interface ArdiaTrayHost {
   appRoot: string;
@@ -17,7 +19,23 @@ export interface ArdiaTrayHost {
   hotkey: () => DictationHotkey;
   /** Does what {@link hotkeyProblem} says. */
   fixHotkey: () => void;
+  /** The recording under way, if any. */
+  clip: () => DesktopClipHudState | undefined;
+  recordClip: () => void;
+  clipCommand: (action: "toggle-pause" | "stop" | "cancel") => void;
+  /** Recordings that could not be sent to Clips yet. */
+  unsentClips: () => number;
+  showUnsentClips: () => void;
   quit: () => void;
+}
+
+const clock = (ms = 0) => `${Math.floor(ms / 60_000)}:${String(Math.floor(ms / 1000) % 60).padStart(2, "0")}`;
+/** Beside the menu bar item while a clip is recorded, so that it is always plain to see. */
+export function trayTitle(clip: DesktopClipHudState | undefined): string {
+  if (!clip) return "";
+  if (clip.phase === "starting") return "…";
+  if (clip.phase === "countdown") return `${clip.countdown ?? ""}…`;
+  return clip.phase === "paused" ? `Paused ${clock(clip.durationMs)}` : `● ${clock(clip.durationMs)}`;
 }
 
 /** One plain line that says whether anything needs the person. */
@@ -40,10 +58,18 @@ export function hotkeyProblem({ shortcut, state }: DictationHotkey): string | un
 
 export function trayTemplate(host: ArdiaTrayHost): MenuItemConstructorOptions[] {
   const login = host.opensAtLogin(), problem = hotkeyProblem(host.hotkey());
+  const clip = host.clip(), unsent = host.unsentClips();
   return [
-    { label: trayStatus(host.engine(), host.connected(), host.view()), enabled: false },
+    { label: clip ? clip.phase === "paused" ? "Recording is paused" : "Recording a clip" : trayStatus(host.engine(), host.connected(), host.view()), enabled: false },
     ...(problem ? [{ label: problem, click: host.fixHotkey }] : []),
     { type: "separator" },
+    ...(clip ? [
+      { label: "Stop Recording", click: () => host.clipCommand("stop") },
+      ...(clip.phase === "countdown" || clip.phase === "starting" ? [] : [{ label: clip.phase === "paused" ? "Resume" : "Pause", click: () => host.clipCommand("toggle-pause") }]),
+      { label: "Discard Recording", click: () => host.clipCommand("cancel") },
+      { type: "separator" as const },
+    ] : [{ label: "Record a Clip…", accelerator: CLIP_SHORTCUT, registerAccelerator: false, click: host.recordClip }]),
+    ...(unsent ? [{ label: unsent === 1 ? "Show Recording Not in Clips Yet" : `Show ${unsent} Recordings Not in Clips Yet`, click: host.showUnsentClips }] : []),
     { label: "Open Ardia", click: host.openArdia },
     { label: "Set Up…", click: host.setUp },
     ...(login === undefined ? [] : [{ label: "Open at Login", type: "checkbox" as const, checked: login, click: () => host.setOpensAtLogin(!login) }]),
@@ -54,12 +80,21 @@ export function trayTemplate(host: ArdiaTrayHost): MenuItemConstructorOptions[] 
 
 export class ArdiaTray {
   private readonly tray: Tray;
+  private shown = "";
   constructor(private readonly host: ArdiaTrayHost) {
     const image = nativeImage.createFromPath(join(host.appRoot, "assets/icons/icon.png"));
     this.tray = new Tray(image.isEmpty() ? nativeImage.createEmpty() : image.resize({ width: 18, height: 18 }));
     this.tray.setToolTip("Helm");
     this.refresh();
   }
-  refresh(): void { if (!this.tray.isDestroyed()) this.tray.setContextMenu(Menu.buildFromTemplate(trayTemplate(this.host))); }
+  refresh(): void {
+    if (this.tray.isDestroyed()) return;
+    const title = trayTitle(this.host.clip());
+    this.tray.setTitle(title, { fontType: "monospacedDigit" });
+    this.tray.setToolTip(title ? `Helm: ${title}` : "Helm");
+    // Only when an item changed: a new menu closes the one the person has open, and the time changes every second.
+    const template = trayTemplate(this.host), shown = JSON.stringify(template);
+    if (shown !== this.shown) { this.shown = shown; this.tray.setContextMenu(Menu.buildFromTemplate(template)); }
+  }
   destroy(): void { this.tray.destroy(); }
 }

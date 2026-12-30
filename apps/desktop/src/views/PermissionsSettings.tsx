@@ -146,7 +146,7 @@ export function PermissionsSettings() {
 
   // In Ardia only the app's own features use these; web pages ask Ardia.
   const inArdia = isBrowserTab();
-  const allRows: Array<{
+  const osRows: Array<{
     key: OsPermissionKey;
     label: string;
     icon: LucideIcon;
@@ -199,8 +199,6 @@ export function PermissionsSettings() {
       requestLabel: "Test alert",
     },
   ];
-  // Only recording clips and web pages in Helm used the camera.
-  const osRows = allRows.filter((row) => !inArdia || row.key !== "camera");
 
   const handleSetRule = (origin: string, capability: SiteCapability, decision: SitePermissionDecision) => {
     void action.run(async () => {

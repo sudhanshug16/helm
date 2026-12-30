@@ -56,7 +56,9 @@ mac:
   extendInfo:
     # Only a menu bar item: no Dock icon, except while the setup window is open.
     LSUIElement: true
-    NSMicrophoneUsageDescription: Helm listens only while you dictate.
+    NSMicrophoneUsageDescription: Helm listens only while you dictate or record a clip.
+    NSCameraUsageDescription: Helm shows you in a clip when you record with the camera.
+    NSAudioCaptureUsageDescription: Helm records this Mac's sound in a clip when you turn it on.
     NSAppleEventsUsageDescription: Helm Dictation uses Apple Events to paste dictated text into your active app.
     NSUserNotificationAlertStyle: alert
 dmg:

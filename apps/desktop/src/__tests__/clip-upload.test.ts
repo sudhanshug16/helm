@@ -9,10 +9,12 @@ import { installMockElectron } from "./mock-electron";
 
 const dir = mkdtempSync(join(tmpdir(), "helm-clip-spools-"));
 let clips: ClipsManager;
+/** Where helmd is, for the next upload. */
+let helmd = "";
 beforeAll(async () => {
   installMockElectron();
   const { ClipsManager } = await import("../../electron/clips");
-  clips = new ClipsManager(dir, () => undefined);
+  clips = new ClipsManager(dir, { page: () => undefined, get origin() { return helmd; }, token: () => "owner-token", openPanel: () => {} });
 });
 afterAll(() => {
   clips.dispose();
@@ -33,6 +35,7 @@ async function against(answer: (req: Request) => Response | Promise<Response>, r
     await pod.stop(true);
   }
 }
+const upload = (id: string, origin: string) => { helmd = origin; return clips.uploadSpool(id); };
 const status = (id: string) => clips.listSpools().find((s) => s.id === id)?.status;
 
 describe("uploading a recorded clip to the pod", () => {
@@ -43,26 +46,42 @@ describe("uploading a recorded clip to the pod", () => {
     record("good", video, pcm);
     await against(async (req) => {
       expect(status("good")).toBe("saved");
+      expect(req.headers.get("authorization")).toBe("Bearer owner-token");
       const form = await req.formData();
-      expect(JSON.parse(String(form.get("meta")))).toMatchObject({ title: "good", durationMs: 1000, mimeType: "video/webm" });
+      expect(JSON.parse(String(form.get("meta")))).toMatchObject({ id: clips.listSpools().find((s) => s.id === "good")!.clipId, title: "good", durationMs: 1000, mimeType: "video/webm" });
       expect(Buffer.from(await (form.get("video") as Blob).arrayBuffer()).equals(Buffer.from(video))).toBe(true);
       const wav = Buffer.from(await (form.get("audio") as Blob).arrayBuffer());
       expect([wav.toString("latin1", 0, 4), wav.readUInt32LE(4), wav.readUInt32LE(24), wav.readUInt32LE(40)]).toEqual(["RIFF", 36 + pcm.length, 16000, pcm.length]);
       expect(wav.subarray(44).equals(Buffer.from(pcm))).toBe(true);
       return Response.json({ clip: { id: "clp_x" } }, { status: 201 });
-    }, async (origin) => { await clips.uploadSpoolToPod({ id: "good", origin }); });
+    }, async (origin) => { await upload("good", origin); });
     expect(status("good")).toBe("uploaded");
+  });
+
+  test("asked twice, as by a page that crashed in between, it is sent once, and always under the same id", async () => {
+    record("twice", new Uint8Array(100), new Uint8Array(0));
+    const ids: unknown[] = [];
+    await against(async (req) => {
+      ids.push(JSON.parse(String((await req.formData()).get("meta"))).id);
+      await Bun.sleep(30);
+      return ids.length === 1 ? new Response("", { status: 500 }) : Response.json({ clip: { id: ids[1] } }, { status: 201 });
+    }, async (origin) => {
+      const both = await Promise.allSettled([upload("twice", origin), upload("twice", origin)]);
+      expect([both.map((one) => one.status), ids.length]).toEqual([["rejected", "rejected"], 1]);
+      await upload("twice", origin);
+    });
+    expect(ids[0]).toMatch(/^clp_/);
+    expect(ids[1]).toBe(ids[0]);
   });
 
   test("a refused upload explains itself and keeps the local copy", async () => {
     record("refused", new Uint8Array(100), new Uint8Array(0));
-    const upload = (origin: string) => clips.uploadSpoolToPod({ id: "refused", origin });
     // Bun's own answer, from a pod that does not stream uploads yet.
     await against(() => new Response("", { status: 413 }), async (origin) => {
-      await expect(upload(origin)).rejects.toThrow("Update the pod, then retry");
+      await expect(upload("refused", origin)).rejects.toThrow("Update the pod, then retry");
     });
     await against(() => Response.json({ error: "This pod's disk is almost full" }, { status: 507 }), async (origin) => {
-      await expect(upload(origin)).rejects.toThrow("Pod upload failed (507): This pod's disk is almost full");
+      await expect(upload("refused", origin)).rejects.toThrow("Pod upload failed (507): This pod's disk is almost full");
     });
     expect(status("refused")).toBe("saved");
     expect(existsSync(join(clips.spoolsDir, "refused", "raw.webm"))).toBe(true);
@@ -73,7 +92,7 @@ describe("uploading a recorded clip to the pod", () => {
     truncateSync(join(clips.spoolsDir, "huge", "raw.webm"), MAX_CLIP_UPLOAD_BYTES + 1); // sparse: takes no disk space
     let requests = 0;
     await against(() => { requests++; return new Response(); }, async (origin) => {
-      await expect(clips.uploadSpoolToPod({ id: "huge", origin })).rejects.toThrow("too large for a pod (2049 MB, the most is 2048 MB)");
+      await expect(upload("huge", origin)).rejects.toThrow("too large for a pod (2049 MB, the most is 2048 MB)");
     });
     expect(requests).toBe(0);
     expect(status("huge")).toBe("saved");
@@ -93,7 +112,7 @@ describe("uploading a recorded clip to the pod", () => {
     await new Promise<void>((resolve) => pod.listen(0, "127.0.0.1", resolve));
     try {
       const { port } = pod.address() as AddressInfo;
-      await expect(clips.uploadSpoolToPod({ id: "large", origin: `http://127.0.0.1:${port}` })).rejects.toThrow("this clip is 300 MB");
+      await expect(upload("large", `http://127.0.0.1:${port}`)).rejects.toThrow("this clip is 300 MB");
       expect(received).toBeLessThan(64 * 1024);
     } finally {
       pod.close();
@@ -107,7 +126,7 @@ describe("uploading a recorded clip to the pod", () => {
     await new Promise<void>((resolve) => pod.listen(0, "127.0.0.1", resolve));
     try {
       const { port } = pod.address() as AddressInfo;
-      await expect(clips.uploadSpoolToPod({ id: "cut", origin: `http://127.0.0.1:${port}` })).rejects.toThrow();
+      await expect(upload("cut", `http://127.0.0.1:${port}`)).rejects.toThrow();
       expect(status("cut")).toBe("saved");
     } finally {
       pod.close();

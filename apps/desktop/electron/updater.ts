@@ -38,6 +38,8 @@ export interface UpdaterHost {
   exit(): void;
   /** Keep the app from quitting until the returned function is called. Throws when it is already quitting. */
   holdQuit(): () => void;
+  /** Waits until the app may be replaced and restarted. */
+  beforeInstall(): Promise<void>;
 }
 
 /**
@@ -220,7 +222,7 @@ function withLock<T>(target: string, deps: UpdaterDeps, fn: (dir: string) => Pro
   }, fn);
 }
 
-/** Detached relaunch once this process exits (up to ~10s); strips AppImage runtime variables. */
+/** Detached relaunch once this process exits (up to a minute: it may still save a clip and stop helmd); strips AppImage runtime variables. */
 function relaunch(program: string, args: string[]): void {
   const env = { ...process.env };
   const appDir = env.APPDIR;
@@ -232,7 +234,7 @@ function relaunch(program: string, args: string[]): void {
   }
   for (const key of ["APPIMAGE", "APPDIR", "ARGV0", "OWD"]) delete env[key];
   // Wait for this process (and its helmd sidecar shutdown) instead of a blind sleep.
-  const script = 'i=0; while kill -0 "$HELM_UPDATE_PID" 2>/dev/null && [ "$i" -lt 100 ]; do sleep 0.1; i=$((i+1)); done; exec "$@"';
+  const script = 'i=0; while kill -0 "$HELM_UPDATE_PID" 2>/dev/null && [ "$i" -lt 600 ]; do sleep 0.1; i=$((i+1)); done; exec "$@"';
   spawn("/bin/sh", ["-c", script, "helm-update", program, ...args], {
     env: { ...env, HELM_UPDATE_PID: String(process.pid) }, detached: true, stdio: "ignore",
   }).unref();
@@ -370,6 +372,7 @@ export async function applySelfUpdate(host: UpdaterHost, input: ApplyInput, over
     }));
     host.emit({ phase: "verifying", detail: "Verifying SHA-256 checksum…" });
     if ((await sha256File(asset)) !== expected) throw new Error("Helm Desktop asset failed SHA-256 verification.");
+    await host.beforeInstall();
     // From before the disk image is attached until the lock is released and the image detached.
     releaseQuit = host.holdQuit();
     host.emit({ phase: "installing", detail: `Installing Helm v${version}…` });

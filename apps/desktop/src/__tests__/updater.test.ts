@@ -70,8 +70,9 @@ async function simulate(
     if (step === "ditto") { mkdirSync(args[1]!); writeFileSync(join(args[1]!, "version"), "new"); }
     return ok;
   };
+  let waits = Promise.resolve(), asked = false;
   const apply = () => applySelfUpdate({
-    version: "1.0.0", isPackaged: true, execPath: "", emit: () => {}, holdQuit: hold.hold,
+    version: "1.0.0", isPackaged: true, execPath: "", emit: () => {}, holdQuit: hold.hold, beforeInstall: () => { asked = true; return waits; },
     exit: () => { quitting = true; events.push("exit"); },
   }, { version: VERSION, assetName: ASSET, assetUrl: url(ASSET), sha256SumsUrl: url("SHA256SUMS.txt") }, {
     platform: "darwin", arch: "arm64", installation: () => target, child, relaunch: () => { events.push("relaunch"); },
@@ -79,6 +80,8 @@ async function simulate(
   });
   return {
     root, target, lock, steps, events, quit, apply,
+    waitFor: (busy: Promise<void>) => { waits = busy; },
+    asked: () => asked,
     installed: () => readFileSync(join(target, "version"), "utf8"),
     stageGone: () => !!stage && !existsSync(stage),
   };
@@ -95,6 +98,19 @@ describe("macOS self-update", () => {
     expect(mac.events).toEqual(["relaunch", "exit"]);
     expect(readdirSync(mac.root)).toEqual(["Helm.app"]);
     expect(mac.stageGone()).toBe(true);
+  });
+
+  test("a clip under way holds the install back: the app stays in place until it is saved", async () => {
+    const mac = await simulate();
+    let saved = () => {};
+    mac.waitFor(new Promise((done) => { saved = done; }));
+    const update = mac.apply();
+    for (let i = 0; i < 200 && !mac.asked(); i++) await Bun.sleep(5);
+    await Bun.sleep(20);
+    expect([mac.installed(), mac.events, mac.steps]).toEqual(["old", [], ["gh", "gh"]]);
+    saved();
+    await update;
+    expect(mac.installed()).toBe("new");
   });
 
   for (const [how, result] of [["fails", FAILED], ["crashes", CRASHED], ["times out", TIMED_OUT]] as const) {

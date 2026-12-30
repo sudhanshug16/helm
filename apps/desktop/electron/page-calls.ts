@@ -17,6 +17,9 @@ export interface PageCallDeps {
   diagnostics: () => DesktopDiagnosticsBundle;
   /** Where helmd keeps the synced folder: {@link helmdCloudFolder}. */
   cloudFolder: () => Promise<string>;
+  /** Opens the recorder panel. It records nothing: that takes a press in the panel. */
+  openRecorder: () => { recording: boolean };
+  exportClip: (input: { id: string; format: "webm" | "mp4"; trimStartMs?: number; trimEndMs?: number }) => Promise<{ ok: true }>;
   /** `shell.openPath`: resolves to an error text, empty when it worked. */
   openPath: (path: string) => Promise<string>;
   /** `shell.showItemInFolder`. */
@@ -24,7 +27,7 @@ export interface PageCallDeps {
 }
 
 export type PageCall = "hotkeys.pause" | "recordings.list" | "recordings.retry" | "recordings.delete" | "microphone.get" | "microphone.set"
-  | "telemetry.get" | "telemetry.set" | "diagnostics.get" | "cloudFolder.open";
+  | "recorder.open" | "clips.export" | "telemetry.get" | "telemetry.set" | "diagnostics.get" | "cloudFolder.open";
 
 export function pageCalls(deps: PageCallDeps): Pick<AppCallHandlers, PageCall> {
   const ask = (method: PageCall) => (params: unknown) => deps.askShell(method, params);
@@ -35,6 +38,8 @@ export function pageCalls(deps: PageCallDeps): Pick<AppCallHandlers, PageCall> {
     "recordings.delete": ask("recordings.delete"),
     "microphone.get": ask("microphone.get"),
     "microphone.set": ask("microphone.set"),
+    "recorder.open": () => deps.openRecorder(),
+    "clips.export": (input: Parameters<PageCallDeps["exportClip"]>[0]) => deps.exportClip(input),
     "telemetry.get": () => deps.telemetry.status(),
     "telemetry.set": ({ enabled }: { enabled: boolean }) => deps.telemetry.setEnabled(enabled),
     "diagnostics.get": () => deps.diagnostics(),

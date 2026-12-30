@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { ClipId } from "./clips";
 import { ThreadId } from "./ids";
 
 /**
@@ -32,6 +33,12 @@ export const DESKTOP_CALLS = {
   "pointAsk.get": None,
   "pointAsk.set": z.object({ enabled: z.boolean(), shortcut: z.string().max(64) }).strict(),
   "pointAsk.start": None,
+  /** Opens the app's own recorder panel, or brings it forward. Recording starts only with a press inside that panel. */
+  "recorder.open": None,
+  /** Saves a clip the page shows as a file. The app asks where in a dialog of its own and reads the clip from its own helmd. */
+  "clips.export": z.object({
+    id: ClipId, format: z.enum(["webm", "mp4"]), trimStartMs: z.number().int().nonnegative().optional(), trimEndMs: z.number().int().positive().optional(),
+  }).strict(),
   "cli.status": None,
   "cli.install": None,
   "logs.open": None,

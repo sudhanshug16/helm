@@ -126,10 +126,42 @@ test("Slack: the page only waits for the plugin's answer, and Disconnect needs n
   } finally { window.postMessage = real; }
 });
 
-test("Clips: one line instead of the recorder", async () => {
+test("Clips: Record only opens the app's panel, and says so when the app isn't there", async () => {
+  answers["recorder.open"] = { recording: false };
   const { container } = await dom.mount(<ClipsView />);
   await settle();
-  expect(container.textContent).toContain("Recording isn't available");
-  expect(button(container, "New Clip")).toBeUndefined();
-  expect(button(container, "Record")).toBeUndefined();
+  expect(asked).toEqual([]);
+  await click(container.querySelector("[data-record-clip]"));
+  expect(asked).toEqual([["recorder.open", {}]]);
+  expect(useHelmStore.getState().notices).toEqual([]);
+  answers["recorder.open"] = { recording: true };
+  await click(container.querySelector("[data-record-clip]"));
+  expect(useHelmStore.getState().notices.at(-1)).toBe("A clip is already being recorded.");
+  globalThis.fetch = (async () => Response.json({ error: "The Helm app is not running." }, { status: 503 })) as never;
+  await click(container.querySelector("[data-record-clip]"));
+  expect(useHelmStore.getState().notices.at(-1)).toBe("The Helm app is not running.");
+});
+
+test("Clips: a clip that opens as soon as it is recorded shows up, and so does its transcript; files are saved by the app with the trim", async () => {
+  const clip = (patch: object) => ({ id: "clp_1", title: "Demo", createdAt: new Date().toISOString(), updatedAt: "", durationMs: 8000, mimeType: "video/webm", sizeBytes: 9, hasAudio: true, hasCamera: false, hasThumbnail: false, trimStartMs: 1000, trimEndMs: 5000, transcriptStatus: "transcribing", actionItems: [], chapters: [], ...patch });
+  let clips: object[] = [];
+  useHelmStore.setState({ callSystem: (async (method: string) => method === "clips.list" ? { clips } : {}) as never });
+  answers["clips.export"] = { ok: true };
+  const { container } = await dom.mount(<ClipsView />);
+  await settle();
+  clips = [clip({})];
+  await act(async () => { useHelmStore.setState({ entityLink: { kind: "clip", id: "clp_1", nonce: 1 } }); await Bun.sleep(30); });
+  expect(container.querySelector("[data-clip-detail=clp_1]")).not.toBeNull();
+  expect(container.textContent).toContain("Transcribing audio…");
+  clips = [clip({ transcriptStatus: "ready", transcript: "Here is the bug." })];
+  await act(async () => { await Bun.sleep(2100); });
+  expect(container.textContent).toContain("Here is the bug.");
+  // A trim being set stays when the list is read again, as on coming back to the tab.
+  await click(button(container, "Trim"));
+  const start = container.querySelector<HTMLInputElement>("[data-trim-panel] input[type=range], input[type=range]")!;
+  await act(async () => { Object.getOwnPropertyDescriptor((window as any).HTMLInputElement.prototype, "value")!.set!.call(start, "2000"); start.dispatchEvent(new (window as any).Event("input", { bubbles: true })); await Bun.sleep(10); });
+  clips = [clip({ transcriptStatus: "ready", transcript: "Here is the bug." })];
+  await act(async () => { document.dispatchEvent(new (window as any).Event("visibilitychange")); await Bun.sleep(30); });
+  await click(button(container, "MP4"));
+  expect(asked).toEqual([["clips.export", { id: "clp_1", format: "mp4", trimStartMs: 2000, trimEndMs: 5000 }]]);
 });

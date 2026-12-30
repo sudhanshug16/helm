@@ -1,5 +1,8 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { summarizeTranscriptHeuristically } from "../clips/service";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { ClipsService, summarizeTranscriptHeuristically } from "../clips/service";
 import { cleanupDirs, startDaemon } from "./helpers";
 
 afterAll(cleanupDirs);
@@ -95,4 +98,18 @@ describe("Helm Clips (local-first Loom) daemon service & HTTP watch page", () =>
     expect(out.summary.length).toBeGreaterThan(20);
     expect(out.actionItems).toHaveLength(2);
   });
+});
+
+test("what a stopped helmd was doing to a clip is over at the next start, so the page offers another try", () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "helm-clips-cut-")), dir = join(dataDir, "clips", "clp_01JAAAAAAAAAAAAAAAAAAAAAAA");
+  mkdirSync(dir, { recursive: true });
+  const now = "2026-12-11T10:00:00.000Z";
+  writeFileSync(join(dir, "meta.json"), JSON.stringify({
+    id: "clp_01JAAAAAAAAAAAAAAAAAAAAAAA", title: "Demo", createdAt: now, updatedAt: now, durationMs: 1, mimeType: "video/webm", sizeBytes: 1, hasAudio: true, hasCamera: false, hasThumbnail: false,
+    trimStartMs: 0, transcriptStatus: "transcribing", actionItems: [], chapters: [], hubShare: { status: "uploading", updatedAt: now },
+  }));
+  try {
+    const clip = new ClipsService({ dataDir, dictation: {} as never, logger: {} as never }).list()[0]!;
+    expect([clip.title, clip.transcriptStatus, clip.hubShare?.status, clip.transcriptError]).toEqual(["Demo", "error", "error", "Helm stopped before this was done."]);
+  } finally { rmSync(dataDir, { recursive: true, force: true }); }
 });

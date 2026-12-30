@@ -4,6 +4,7 @@
  */
 import { installArdiaApp } from "./lib/ardia-app";
 import { getDesktopBridge } from "./lib/desktop-bridge";
+import { clipCommand, recoverClips } from "./lib/clip-recorder";
 import { cancelDictation, handleDictationHotkey, isDictationRecording, refreshDictationMics, switchDictationMic, syncDictationShortcut } from "./lib/dictation-recorder";
 import { probePod } from "./lib/pod-config";
 import { installPointAskBridge, syncPointAsk } from "./lib/point-ask";
@@ -40,12 +41,20 @@ dictation?.onCancel(() => { void cancelDictation(); });
 dictation?.onSelectMic?.(({ deviceId }) => { void switchDictationMic(deviceId); });
 dictation?.onRequestMics?.(() => { void refreshDictationMics(); });
 
+getDesktopBridge()?.clips?.onHudCommand(({ action }) => clipCommand(action));
+
+const helmdHere = ({ mode, streamOnline }: Pick<ReturnType<typeof useHelmStore.getState>, "mode" | "streamOnline">) => mode === "live" && streamOnline;
+// One helmd refused, such as for a full disk, is tried again.
+setInterval(() => { if (helmdHere(useHelmStore.getState())) void recoverClips(); }, 5 * 60_000);
+
 let session = -1;
 useHelmStore.subscribe((state, before) => {
   if (state.mode === "live" && state.session !== session) {
     session = state.session;
     void syncDictationShortcut().finally(() => { void syncPointAsk(); });
   } else if (state.roles !== before.roles || state.defaultRoleId !== before.defaultRoleId) void syncPointAsk();
+  // helmd is here: at the start, and each time it comes back.
+  if (helmdHere(state) && !helmdHere(before)) void recoverClips();
   if (state.notices.length) {
     for (const text of state.notices) getDesktopBridge()?.notice?.(text);
     useHelmStore.setState({ notices: [], noticeActions: [] });

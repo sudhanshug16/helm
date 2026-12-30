@@ -153,6 +153,12 @@ export class ClipsService {
     // Whatever is here was cut off by a crash or a restart.
     rmSync(join(this.rootDir, UPLOADS_DIR), { recursive: true, force: true });
     mkdirSync(this.rootDir, { recursive: true });
+    // Whatever was under way when helmd stopped is not any more, and has to offer another try.
+    for (const clip of this.list()) {
+      const cut = "Helm stopped before this was done.";
+      if (clip.transcriptStatus === "transcribing") this.writeMeta({ ...clip, transcriptStatus: "error", transcriptError: cut });
+      if (clip.hubShare?.status === "uploading") this.writeMeta({ ...this.get(clip.id), hubShare: { ...clip.hubShare, status: "error", error: cut } });
+    }
   }
 
   private clipDir(id: string): string {

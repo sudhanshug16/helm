@@ -1019,14 +1019,6 @@ export function AppShell() {
   }, []);
 
   useEffect(() => {
-    const clips = getDesktopBridge()?.clips;
-    if (!clips?.onHudCommand || mode !== "live") return;
-    return clips.onHudCommand(({ action }) => {
-      if (action === "shortcut-toggle") useHelmStore.getState().navigate("clips");
-    });
-  }, [mode]);
-
-  useEffect(() => {
     if (mode !== "live" || !pendingHubOnboarding()) return;
     const { callSystem, notify } = useHelmStore.getState();
     void applyPendingHubOnboarding(callSystem).then((status) => {

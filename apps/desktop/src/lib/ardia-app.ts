@@ -4,12 +4,14 @@
  */
 import type { SavedRecording } from "@helm/protocol";
 import { useHelmStore } from "../store/useHelmStore";
+import { finishClipRecording, startClipRecording, type ClipRecordOptions } from "./clip-recorder";
 import { getDesktopBridge } from "./desktop-bridge";
 import { getCachedDictationConfig, isSpoolInUse, retryLocalSpool, setTemporaryMic, syncDictationShortcut } from "./dictation-recorder";
 import { enumerateLiveAudioInputs, forgetMicForCurrentSetup, micChoice, rememberMicForCurrentSetup } from "./mic-profiles";
 import { getLastPointAskRegistration, syncPointAsk } from "./point-ask";
 import { usePointAskPref } from "./point-context";
 import { setAppWindowShown } from "./on-screen";
+import type { RecorderDevices } from "./recorder-state";
 
 /** A page that keeps recording a hotkey asks again well before this. */
 export const HOTKEY_PAUSE_MS = 8000;
@@ -79,11 +81,26 @@ async function setMicrophone(deviceId: string | null) {
   return micChoice(devices, profiles);
 }
 
+/** What the recorder panel offers. Names only: nothing is opened. */
+async function clipDevices(): Promise<RecorderDevices> {
+  const [devices, hub] = await Promise.all([
+    navigator.mediaDevices.enumerateDevices().catch(() => []),
+    useHelmStore.getState().callSystem("hub.status", {}).catch(() => undefined),
+  ]);
+  const named = (kind: MediaDeviceKind) => devices.filter((device) => device.kind === kind && device.deviceId && device.deviceId !== "default")
+    .map(({ deviceId, label }) => ({ deviceId, label }));
+  return { microphones: named("audioinput"), cameras: named("videoinput"), hub: !!hub?.connected };
+}
+
 export async function answerAppCall(method: string, params: unknown): Promise<unknown> {
   switch (method) {
     case "dictation.sync": return inTurn(syncHotkeys);
     /** From the app itself, never from a page: it is not in `DESKTOP_CALLS`. */
     case "engine.ready": useHelmStore.getState().retryNow(); return null;
+    /** These three too come only from the app: its recorder panel, and a quit while it records. */
+    case "clips.devices": return clipDevices();
+    case "clips.start": await startClipRecording(params as ClipRecordOptions); return null;
+    case "clips.finish": await finishClipRecording(); return null;
     case "hotkeys.pause": return inTurn((params as { on: boolean }).on ? pauseHotkeys : syncHotkeys);
     case "recordings.list": return savedRecordings();
     case "recordings.retry": return retryRecording((params as { id: string }).id);
