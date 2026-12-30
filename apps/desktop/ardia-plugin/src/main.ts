@@ -269,6 +269,9 @@ async function start() {
     if (ours.delete(id) || !chat || chat === "new" || [...chats.values()].includes(chat)) return;
     const thread = helm.link.model.threads.get(chat);
     if (!thread) return;
+    // Ardia's own clean-up of unused tabs, not the person: what still wants them stays unread and comes back.
+    const { closed } = snapshot({ include: ["closed"] }) as { closed?: { cleanedTabs?: { tabId?: string }[] } };
+    if (helm.link.model.mark(chat) && closed?.cleanedTabs?.some((item) => item.tabId === id)) { void sync(); return; }
     closedChats[chat] = { at: thread.updatedAt, waiting: helm.link.model.waiting(thread) };
     void set("closed", closedChats);
     if (thread.unreadCount > 0) helm.link.rpc("threads.markRead", { threadId: chat }).catch(() => {});

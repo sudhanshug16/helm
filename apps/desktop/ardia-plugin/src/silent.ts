@@ -5,7 +5,7 @@ import { get, set } from "ardia/storage";
 import { active, closed, list, opened, updated } from "ardia/tabs";
 import { LOUD_PAGE, SILENT_PAGE } from "./silent-page";
 
-type Tab = { id: string; url: string; loading: boolean; asleep: boolean; unloaded: boolean; discarded?: boolean };
+type Tab = { id: string; url: string; private?: boolean; loading: boolean; asleep: boolean; unloaded: boolean; discarded?: boolean };
 /** Sites whose notifications come without the system's sound. Slack's page makes a sound of its own. */
 const DEFAULTS: Record<string, boolean> = { "app.slack.com": true };
 /** What the person chose, by site. */
@@ -67,8 +67,9 @@ export async function startSilent() {
 
 /** For the site of the tab on screen: its open tabs at once, and every page of it from now on. */
 export async function silence(on: boolean) {
-  const site = siteOf((active() as Tab | null)?.url ?? "");
-  if (!site) return;
+  const tab = active() as Tab | null, site = siteOf(tab?.url ?? "");
+  // The choice is kept, and nothing of a private window may be.
+  if (!site || tab?.private) return;
   if (isSilent(site) !== on) {
     chosen = { ...chosen, [site]: on };
     await set("silentSites", chosen);

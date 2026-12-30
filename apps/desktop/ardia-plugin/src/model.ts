@@ -60,6 +60,8 @@ export class Model {
   waiting(thread: Thread): boolean {
     for (const ask of this.asks.values()) {
       if (ask.threadId === thread.id || (ask.taskId && ask.taskId === thread.taskId)) return true;
+      // A chat it handed work to has no row of its own.
+      if (ask.threadId && this.threads.get(ask.threadId)?.parentThreadId === thread.id) return true;
     }
     return false;
   }
