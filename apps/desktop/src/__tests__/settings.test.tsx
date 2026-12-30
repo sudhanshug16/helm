@@ -144,18 +144,16 @@ describe("SettingsView", () => {
     expect(html).toContain("Enable autocorrect");
     expect(html).toMatch(/aria-current="page"[^>]*>.*?General/);
 
-    // Integrations & Secrets descriptions omit dev-only terms when Developer Mode is off.
+    // The Integrations description omits dev-only terms when Developer Mode is off.
     const integrationsOff = renderToStaticMarkup(<SettingsLayout tab="integrations" onSelect={() => {}} />);
     expect(integrationsOff).not.toContain("MCP servers");
     expect(integrationsOff).not.toContain("pending events");
-    const secretsOff = renderToStaticMarkup(<SettingsLayout tab="secrets" onSelect={() => {}} />);
-    expect(secretsOff).not.toContain("history imports");
   });
 
   test("renders every sub-page, one at a time (including Harnesses & Runs in Developer Mode)", () => {
     useDeveloperMode.getState().setDeveloperMode(true);
     const pages: Record<string, string> = {
-      general: "Enable autocorrect", habits: "added directly to every Helm agent&#x27;s context", memory: "Search what Helm remembers", quiet: "Let urgent requests break through", permissions: "see and change its permissions", dictation: "Voice Dictation (System-Wide)", pods: "Pods &amp; browser routing", hub: "API Proxy", integrations: "Routing rules", skills: "New skill", harnesses: "ACP harnesses", secrets: "Import history", updates: "Check now",
+      general: "Enable autocorrect", habits: "added directly to every Helm agent&#x27;s context", memory: "Search what Helm remembers", quiet: "Let urgent requests break through", permissions: "see and change its permissions", dictation: "Voice Dictation (System-Wide)", pods: "Pods &amp; browser routing", hub: "API Proxy", integrations: "Routing rules", skills: "New skill", harnesses: "ACP harnesses", secrets: "Write-only · never shown again", updates: "Check now",
     };
     expect(SETTINGS_TABS.map((tab) => tab.id)).toEqual(["general", "habits", "memory", "quiet", "permissions", "dictation", "pods", "hub", "integrations", "skills", "harnesses", "secrets", "updates"]);
     for (const tab of SETTINGS_TABS) {

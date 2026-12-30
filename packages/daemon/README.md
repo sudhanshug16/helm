@@ -81,7 +81,6 @@ ACP roles need no model credentials. For direct API roles, model credentials are
 | `POST/GET/DELETE /mcp` | owner; optional `X-Helm-Thread` acts as Helm in that thread (attributed to the thread's run) | MCP Streamable HTTP (JSON responses), `helm_*` tools |
 | `POST /api/events/android` | bearer + `X-Helm-Scope: owner` | `AndroidControlEvent`. `Idempotency-Key` dedupes. Returns 202 when new, 200 for a duplicate, 409 for an unknown command result. |
 | `GET /api/events/android/commands` | bearer + `X-Helm-Scope: owner` | one `AndroidCommand`, or 204 when none is queued |
-| `POST /api/import/helm-v1` | owner | JSON `{path}`, `{data}` or a raw export, or raw SQLite bytes |
 | `POST /api/webhooks/slack` | `X-Slack-Signature` v0 | Events API, `url_verification`, self-bot suppression |
 | `POST /api/webhooks/github` | `X-Hub-Signature-256` | `X-GitHub-Delivery` dedupe; updates PR, CI and Codex review state on linked tasks |
 | `POST /api/webhooks/:connectorId` | per-connector HMAC (`X-Helm-Signature: sha256=`) or bearer | requires `Idempotency-Key` |
@@ -95,7 +94,6 @@ Daemon RPC methods:
 - Agents and tools: `run.dispatch`, `runs.get`, `tools.list`, `tools.call`
 - Browser: `browser.status`, `browser.tabs.list`, `browser.stop_all`, `browser.pairing`
 - MCP and CLIs: `mcp.servers.list`, `mcp.servers.register`, `mcp.servers.remove`, `cli.list`, `cli.register`, `cli.run`
-- Import: `importer.helm_v1`
 - Mesh: `mesh.status`, `mesh.sync`, `mesh.join_info`, `mesh.add_peer`, `mesh.remove_peer`
 - Cron: `cron.jobs.list`, `cron.jobs.upsert`, `cron.jobs.remove`, `cron.tick`
 - Secrets: `secrets.set`, `secrets.list`

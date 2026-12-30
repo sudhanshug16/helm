@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import {
-  Activity, AppWindow, ArrowDownToLine, Bot, Braces, Cable, CircleDot, Copy, Database, FolderInput, GitFork, Github, KeyRound, LayoutGrid, OctagonX, Plus, RefreshCw, Slack,
+  Activity, AppWindow, Bot, Braces, Cable, CircleDot, Copy, GitFork, Github, KeyRound, LayoutGrid, OctagonX, Plus, RefreshCw, Slack,
   Smartphone, Terminal, Timer, Trash2, Webhook,
 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import {
   EventSource, McpServerConfig, RoutingAction, RoutingSource,
-  type ConnectorConfig, type ConnectorKind, type DaemonSystemInput, type DaemonSystemOutput, type EventRoutingRule, type InboundEvent, type McpOAuthStatus, type ProjectId,
+  type ConnectorConfig, type ConnectorKind, type DaemonSystemOutput, type EventRoutingRule, type InboundEvent, type McpOAuthStatus, type ProjectId,
 } from "@helm/protocol";
 import { McpOAuthControls, parseScopes, showsMcpOAuth, useMcpOAuthSignIn } from "../components/McpOAuth";
 import { mcpOAuthApi } from "../lib/helm-client";
@@ -24,9 +24,7 @@ import { activeProjects, connectorLabel, placeLabel, projectById, shortTime, tex
 import { joinArgs, splitArgs } from "../lib/shell-args";
 import { defaultRoleOf, errorText, upsert, useHelmStore } from "../store/useHelmStore";
 
-type ImportReport = DaemonSystemOutput<"importer.helm_v1">["report"];
 type Cli = DaemonSystemOutput<"cli.list">["clis"][number];
-type MuseSummary = DaemonSystemOutput<"importer.muse_bundle">;
 
 const connectorIcons: Record<ConnectorKind, typeof Slack> = {
   slack: Slack, github: Github, webhook: Webhook, cron: Timer, android: Smartphone, board: LayoutGrid, internal: Activity,
@@ -113,84 +111,6 @@ export function RegisterMcpDialog({ server, close, onSaved }: { server?: McpServ
       <div className="flex justify-end gap-2 border-t border-line pt-4"><button type="button" className="btn btn-ghost" onClick={close}>Cancel</button>
         <button className="btn btn-primary" disabled={action.busy}>{editing ? "Save server" : "Register server"}</button></div>
     </form>
-  </Modal>;
-}
-
-function ImportDialog({ close }: { close: () => void }) {
-  const { callSystem, refreshLive } = useHelmStore(useShallow((state) => ({ callSystem: state.callSystem, refreshLive: state.refreshLive })));
-  const [format, setFormat] = useState<"json" | "sqlite">("json");
-  const [report, setReport] = useState<ImportReport>();
-  const action = useAction();
-  return <Modal title="Import Helm v1 workspace" description="Bring tasks, threads, and breadcrumbs across. Existing keys are remapped, never overwritten." onClose={close} width={480}>
-    {report ? <div className="flex flex-col gap-4">
-      <div className="grid grid-cols-3 gap-2">{([["Tasks", report.tasks.imported], ["Messages", report.messages.imported], ["Breadcrumbs", report.breadcrumbs.imported]] as const).map(([label, value]) =>
-        <div key={label} className="rounded-lg border border-line bg-field p-3"><p className="text-2xs text-fg-3">{label}</p><p className="text-lg font-semibold tnum">{value}</p></div>)}</div>
-      <p className="text-sm text-fg-3 tnum">Skipped {report.tasks.skipped} tasks, {report.messages.skipped} messages, {report.breadcrumbs.skipped} breadcrumbs · {report.messages.orphaned + report.breadcrumbs.orphaned} orphaned
-        {report.tasks.remappedKeys.length > 0 && ` · ${report.tasks.remappedKeys.length} keys remapped`}.</p>
-      <div className="flex justify-end"><button className="btn btn-primary" onClick={close}>Done</button></div>
-    </div> : <form className="flex flex-col gap-4" onSubmit={(event) => {
-      event.preventDefault();
-      const fields = new FormData(event.currentTarget);
-      void action.run(async () => {
-        let input: DaemonSystemInput<"importer.helm_v1">;
-        if (format === "sqlite") {
-          input = { path: String(fields.get("path")).trim() };
-        } else {
-          const file = fields.get("export");
-          if (!(file instanceof File) || !file.size) throw new Error("Choose a Helm v1 JSON export.");
-          const data: unknown = JSON.parse(await file.text());
-          if (!data || typeof data !== "object" || Array.isArray(data) || !("tasks" in data)) throw new Error("A Helm v1 JSON export must contain a tasks table.");
-          input = { data: data as Record<string, unknown> };
-        }
-        const result = await callSystem("importer.helm_v1", input);
-        setReport(result.report);
-        await refreshLive();
-      });
-    }}>
-      <Segmented label="Format" value={format} onChange={setFormat} options={[{ value: "json", label: "JSON export" }, { value: "sqlite", label: "SQLite on pod" }]} />
-      {format === "sqlite"
-        ? <label className="label">Database path on the pod<input className="field font-mono text-sm" name="path" required placeholder="/path/to/helm-v1.sqlite" /></label>
-        : <label className="label">Export file<input className="field pt-1.5 text-sm file:mr-3 file:rounded file:border-0 file:bg-active file:px-2 file:text-fg" type="file" name="export" accept=".json,application/json" required /></label>}
-      <div className="flex justify-end gap-2 border-t border-line pt-4"><button type="button" className="btn btn-ghost" onClick={close}>Cancel</button>
-        <button className="btn btn-primary" disabled={action.busy}>{action.busy ? <Spinner size={12} className="text-primary-ink" /> : <ArrowDownToLine size={13} />} Import</button></div>
-    </form>}
-  </Modal>;
-}
-
-/** Import a Muse / Helm v1 pod directory (task board, guides, memory notes) that lives on the pod. */
-function MuseImportDialog({ close }: { close: () => void }) {
-  const { callSystem, refreshLive } = useHelmStore(useShallow((state) => ({ callSystem: state.callSystem, refreshLive: state.refreshLive })));
-  const [summary, setSummary] = useState<MuseSummary>();
-  const action = useAction();
-  return <Modal title="Import Muse bundle" description="Tasks, living guides (MEMORY.md, AGENTS.md, skills) and memory notes. Re-imports are idempotent; secret-looking files are refused." onClose={close} width={520}>
-    {summary ? <div className="flex flex-col gap-4">
-      <div className="grid grid-cols-3 gap-2">{([
-        ["Tasks", summary.tasksImported], ["Messages", summary.messagesImported], ["Breadcrumbs", summary.breadcrumbsImported],
-        ["Episodes", summary.episodesImported], ["Facts", summary.factsImported], ["Memory blocks", summary.workingBlocksUpdated],
-      ] as const).map(([label, value]) =>
-        <div key={label} className="rounded-lg border border-line bg-field p-3"><p className="text-2xs text-fg-3">{label}</p><p className="text-lg font-semibold tnum">{value}</p></div>)}</div>
-      <p className="text-sm text-fg-3 tnum">Scanned {summary.filesScanned} files · {summary.tasksSkipped} tasks skipped · {summary.documentsUnchanged} documents unchanged
-        {summary.factsRetracted > 0 && ` · ${summary.factsRetracted} facts retracted`}.</p>
-      {summary.skippedSecretFiles.length > 0 && <div className="rounded-lg border border-line bg-field p-3">
-        <p className="text-xs font-medium text-warn">Refused {summary.skippedSecretFiles.length} secret-looking {summary.skippedSecretFiles.length === 1 ? "file" : "files"}</p>
-        <ul className="mt-1 max-h-24 overflow-y-auto font-mono text-2xs text-fg-3">{summary.skippedSecretFiles.map((path) => <li key={path} className="truncate">{path}</li>)}</ul></div>}
-      {summary.warnings.length > 0 && <ul className="flex flex-col gap-1 text-xs text-warn">{summary.warnings.map((warning) => <li key={warning}>{warning}</li>)}</ul>}
-      <div className="flex justify-end"><button className="btn btn-primary" onClick={close}>Done</button></div>
-    </div> : <form className="flex flex-col gap-4" onSubmit={(event) => {
-      event.preventDefault();
-      const dirPath = String(new FormData(event.currentTarget).get("dirPath") ?? "").trim();
-      void action.run(async () => {
-        if (!dirPath) throw new Error("Enter the pod directory to import.");
-        setSummary(await callSystem("importer.muse_bundle", { dirPath }));
-        await refreshLive();
-      });
-    }}>
-      <label className="label">Pod directory on this pod<input className="field font-mono text-sm" name="dirPath" required autoFocus spellCheck={false}
-        placeholder="/Users/me/muse-pod" /></label>
-      <p className="-mt-2 text-xs text-fg-3">The daemon reads the directory directly — the path must exist on the connected pod, not this computer.</p>
-      <div className="flex justify-end gap-2 border-t border-line pt-4"><button type="button" className="btn btn-ghost" onClick={close}>Cancel</button>
-        <button className="btn btn-primary" disabled={action.busy}>{action.busy ? <Spinner size={12} className="text-primary-ink" /> : <FolderInput size={13} />} Import</button></div>
-    </form>}
   </Modal>;
 }
 
@@ -413,27 +333,6 @@ export function CliPanel() {
   const developerMode = useIsDeveloperMode();
   if (!developerMode) return null;
   return <CliPanelBody />;
-}
-
-/** Helm v1 workspace + Muse bundle importers (Developer Mode only). */
-function ImportersPanelBody() {
-  const [importing, setImporting] = useState(false);
-  const [museImporting, setMuseImporting] = useState(false);
-  return <Panel title="Import history" icon={Database}>
-    <div className="flex flex-col gap-3 p-4"><p className="text-sm text-fg-3">Migrate tasks and threads from a Helm v1 JSON export or SQLite file, or a whole Muse pod directory with its guides and memory.</p>
-      <div className="flex flex-wrap gap-2">
-        <button className="btn" onClick={() => setImporting(true)}><ArrowDownToLine size={13} /> Import Helm v1 workspace</button>
-        <button className="btn" onClick={() => setMuseImporting(true)}><FolderInput size={13} /> Import Muse bundle</button>
-      </div></div>
-    {importing && <ImportDialog close={() => setImporting(false)} />}
-    {museImporting && <MuseImportDialog close={() => setMuseImporting(false)} />}
-  </Panel>;
-}
-
-export function ImportersPanel() {
-  const developerMode = useIsDeveloperMode();
-  if (!developerMode) return null;
-  return <ImportersPanelBody />;
 }
 
 export { BrowserControlPanel, SecretsPanel };

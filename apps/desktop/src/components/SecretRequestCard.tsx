@@ -136,7 +136,7 @@ export function SecretRequestCard({ request, compact = false, showThreadLink = f
 
 /**
  * Every pending secure-input request (Slack, cron, background runs — even ones without a chat thread),
- * completable right here. Lives at the top of Settings → Secrets & Data; in-thread cards render in `ActiveRunBar`.
+ * completable right here. Lives at the top of Settings → Secrets; in-thread cards render in `ActiveRunBar`.
  */
 export function SecretRequestsStrip() {
   const requests = useHelmStore(useShallow((state) => state.secretRequests.filter((item) => item.status === "pending")));

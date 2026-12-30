@@ -11,7 +11,6 @@ import {
   BrowserControlPanel,
   CliPanel,
   HarnessesPanel,
-  ImportersPanel,
   IntegrationsSettings,
 } from "../views/SystemIntegrations";
 import { button, click, field, installDom, type, type TestDom } from "./helpers/dom";
@@ -169,7 +168,7 @@ describe("webhooks on screen", () => {
 });
 
 describe("SystemIntegrations Developer Mode gating", () => {
-  test("gates Diagnostics, GitHub PRs, T3 Code, Recent events, MCP servers, Harnesses, CLI, Importers, and Browser control behind Developer Mode", () => {
+  test("gates Diagnostics, GitHub PRs, T3 Code, Recent events, MCP servers, Harnesses, CLI, and Browser control behind Developer Mode", () => {
     const mcp = {
       id: "linear",
       name: "Linear MCP",
@@ -200,7 +199,6 @@ describe("SystemIntegrations Developer Mode gating", () => {
 
     expect(renderToStaticMarkup(<HarnessesPanel />)).toBe("");
     expect(renderToStaticMarkup(<CliPanel />)).toBe("");
-    expect(renderToStaticMarkup(<ImportersPanel />)).toBe("");
     expect(renderToStaticMarkup(<BrowserControlPanel />)).toBe("");
 
     // Developer Mode ON: all dev panels appear.
@@ -216,7 +214,6 @@ describe("SystemIntegrations Developer Mode gating", () => {
 
     expect(renderToStaticMarkup(<HarnessesPanel />)).toContain("ACP harnesses");
     expect(renderToStaticMarkup(<CliPanel />)).toContain("Discovered CLIs");
-    expect(renderToStaticMarkup(<ImportersPanel />)).toContain("Import history");
     expect(renderToStaticMarkup(<BrowserControlPanel />)).toContain("Browser control");
   });
 });

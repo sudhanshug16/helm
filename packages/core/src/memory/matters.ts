@@ -758,8 +758,8 @@ export class MatterStore {
    * One-time import of legacy memory into Matters: current non-guide facts (one Matter per entity)
    * and non-empty non-guide working-memory blocks (one Matter each). `guide:*` blocks and guide
    * description facts stay where they are (`SkillStore.migrateLegacyGuides` turns them into skills). Rows get deterministic ids
-   * and seed HLCs, so pods that migrate independently converge, and re-running (on every start and
-   * after a legacy import) only adds Matters for sources not migrated yet.
+   * and seed HLCs, so pods that migrate independently converge, and re-running (on every start)
+   * only adds Matters for sources not migrated yet.
    */
   migrateLegacy(): { matters: number } {
     let created = 0;

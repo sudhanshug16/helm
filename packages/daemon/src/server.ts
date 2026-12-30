@@ -21,7 +21,7 @@ import { AutoCorrector } from "./events/auto-correct";
 import { diagnostics } from "./events/diagnostics";
 import { SecretRequestManager } from "./secrets/secret-requests";
 import {
-  createRpcHandlers, HELM_CORE_VERSION, HelmCore, HelmError, importHelmV1FromJson, importHelmV1FromSqlite,
+  createRpcHandlers, HELM_CORE_VERSION, HelmCore, HelmError,
   type HelmCoreOptions, type RpcContext,
 } from "@helm/core";
 import {
@@ -53,7 +53,7 @@ import {
 } from "@helm/protocol";
 import type { Server, ServerWebSocket } from "bun";
 import { Hono, type Context } from "hono";
-import { mkdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { mkdirSync, rmSync, statSync } from "node:fs";
 import { arch, platform, tmpdir } from "node:os";
 import { join } from "node:path";
 import { discoverAcpAgents } from "./acp/discover";
@@ -1997,33 +1997,6 @@ export class HelmDaemon {
       const command = this.android.pickup();
       if (!command) return c.body(null, 204);
       return c.json(command);
-    });
-
-    /* ------------------------------ Importer ------------------------------ */
-    app.post("/api/import/helm-v1", async (c) => {
-      if (!owner(c)) return unauthorized(c);
-      const type = c.req.header("content-type") ?? "";
-      try {
-        if (type.includes("json")) {
-          const body = (await c.req.json()) as Record<string, unknown>;
-          if (typeof body.path === "string") return c.json({ ok: true, report: importHelmV1FromSqlite(this.core, body.path) });
-          const data = (body.data ?? body) as Record<string, unknown>;
-          return c.json({ ok: true, report: importHelmV1FromJson(this.core, data) });
-        }
-        const bytes = new Uint8Array(await c.req.arrayBuffer());
-        if (!bytes.length) return c.json({ error: "empty body" }, 400);
-        const dir = join(cfg.dataDir, "tmp");
-        mkdirSync(dir, { recursive: true, mode: 0o700 });
-        const file = join(dir, `helm-v1-${crypto.randomUUID()}.sqlite`);
-        writeFileSync(file, bytes, { mode: 0o600 });
-        try {
-          return c.json({ ok: true, report: importHelmV1FromSqlite(this.core, file) });
-        } finally {
-          rmSync(file, { force: true });
-        }
-      } catch (e) {
-        return c.json({ ok: false, error: errorMessage(e) }, 400);
-      }
     });
 
     /* ------------------------------ Webhooks ------------------------------ */

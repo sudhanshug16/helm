@@ -72,7 +72,7 @@ describe("secure input", () => {
     fields: [{ name: "api_key", label: "API key", secret: true, required: true }], ...over,
   } as unknown as SecretRequest);
 
-  test("Settings → Secrets & Data lists pending secure-input requests", () => {
+  test("Settings → Secrets lists pending secure-input requests", () => {
     renderState({ mode: "live", secretRequests: [request()] });
     const html = renderToStaticMarkup(<SettingsLayout tab="secrets" onSelect={() => {}} />);
     expect(html).toContain("Secret requests");

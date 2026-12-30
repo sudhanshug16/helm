@@ -6,7 +6,6 @@ import {
   parseTaskKey,
   TASK_KEY_REGEX,
   TaskCreateInput,
-  TaskPRInfo,
   TaskStatus as TaskStatusSchema,
   TaskUpdateInput,
   type AgentId,
@@ -18,13 +17,14 @@ import {
   type Task,
   type TaskId,
   type TaskOrigin,
+  type TaskPRInfo,
   type TaskPriority,
   type TaskStatus,
   type TaskThreadMessage,
   type ThreadId,
 } from "@helm/protocol";
 import type { SqlParam } from "../db/database";
-import { badRequest, conflict, notFound } from "../util/errors";
+import { badRequest, notFound } from "../util/errors";
 import { compact, decodeCursor, opt, pageResult, parseJson, placeholders, toJson } from "../util/rows";
 import { nowOf, type CoreContext } from "./context";
 import { getLocalMeta, setLocalMeta } from "./settings";
@@ -146,10 +146,9 @@ export interface CreateTaskOptions {
   reporter?: string;
 }
 
-/** Low-level insert used by importers: preserves keys, statuses and timestamps. */
+/** Low-level insert: status and timestamps as given. */
 export interface InsertTaskRaw {
   id?: TaskId;
-  keyNum?: number;
   title: string;
   description?: string;
   status: TaskStatus;
@@ -159,17 +158,12 @@ export interface InsertTaskRaw {
   origin?: TaskOrigin;
   ownerRoleId?: string;
   labels?: string[];
-  pr?: TaskPRInfo;
   createdBy: string;
   source?: string;
   sourceRef?: string;
   reporter?: string;
-  unreadCount?: number;
-  needsAttention?: boolean;
   createdAt: string;
   updatedAt: string;
-  shippedAt?: string;
-  archivedAt?: string;
 }
 
 export interface AddBreadcrumbInput {
@@ -327,11 +321,6 @@ export class TaskRepository {
     return rows.map(taskFromRow);
   }
 
-  findBySourceRef(sourceRef: string): Task | undefined {
-    const r = this.ctx.db.get<TaskRow>("SELECT * FROM tasks WHERE source_ref = ? LIMIT 1", sourceRef);
-    return r ? taskFromRow(r) : undefined;
-  }
-
   listMessages(idOrKey: string): TaskThreadMessage[] {
     const t = this.require(idOrKey);
     return this.ctx.db
@@ -350,12 +339,6 @@ export class TaskRepository {
       setLocalMeta(this.ctx, TASK_KEY_SEQ, String(next));
       return next;
     });
-  }
-
-  /** Ensure future allocations never reuse `keyNum` (used when preserving imported keys). */
-  private reserveKeyNum(keyNum: number): void {
-    const seq = Number(getLocalMeta(this.ctx, TASK_KEY_SEQ) ?? 0);
-    if (keyNum > seq) setLocalMeta(this.ctx, TASK_KEY_SEQ, String(keyNum));
   }
 
   /** `tasks.create`. */
@@ -394,20 +377,13 @@ export class TaskRepository {
     });
   }
 
-  /** Insert a task row verbatim (keys, status and timestamps preserved). No breadcrumbs. */
+  /** Insert a task row under the next key, with status and timestamps as given. No breadcrumbs. */
   insertRaw(raw: InsertTaskRaw): Task {
     return this.ctx.db.tx(() => {
-      let keyNum = raw.keyNum;
-      if (keyNum !== undefined) {
-        if (this.ctx.db.get("SELECT 1 FROM tasks WHERE key_num = ?", keyNum)) throw conflict(`task key T-${keyNum} is taken`);
-        this.reserveKeyNum(keyNum);
-      } else {
-        keyNum = this.allocateKeyNum();
-      }
       const id = raw.id ?? newId("task");
       this.ctx.oplog.commit("tasks", id, "upsert", {
         id,
-        key_num: keyNum,
+        key_num: this.allocateKeyNum(),
         title: raw.title,
         description: raw.description ?? "",
         status: raw.status,
@@ -424,14 +400,14 @@ export class TaskRepository {
         thread_id: null,
         parent_task_id: null,
         labels_json: toJson(raw.labels ?? []),
-        pr_json: raw.pr ? toJson(TaskPRInfo.parse(raw.pr)) : null,
+        pr_json: null,
         due_at: null,
-        unread_count: raw.unreadCount ?? 0,
-        needs_attention: raw.needsAttention ? 1 : 0,
+        unread_count: 0,
+        needs_attention: 0,
         created_at: raw.createdAt,
         updated_at: raw.updatedAt,
-        shipped_at: raw.shippedAt ?? null,
-        archived_at: raw.archivedAt ?? null,
+        shipped_at: null,
+        archived_at: null,
       });
       return this.get(id) as Task;
     });

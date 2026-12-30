@@ -187,7 +187,7 @@ describe("SecretRequestCard", () => {
     expect(renderToStaticMarkup(<ActiveRunBar threadId={newId("thread") as ThreadId} />)).toBe("");
   });
 
-  test("Settings → Secrets & Data strip lists pending requests with a jump-to-thread link", () => {
+  test("Settings → Secrets strip lists pending requests with a jump-to-thread link", () => {
     expect(renderToStaticMarkup(<SecretRequestsStrip />)).toBe("");
     renderState({ roles: [role], secretRequests: [secretRequest({ threadId: newId("thread") as ThreadId }), secretRequest({ title: "Connect Stripe" })] });
     const html = renderToStaticMarkup(<SecretRequestsStrip />);

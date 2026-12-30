@@ -22,7 +22,7 @@ import { HubSettings } from "./HubSettings";
 import { InternalModelSettings } from "./InternalModelSettings";
 import { GeneralSettings } from "./SettingsGeneral";
 import { SkillsSettings } from "./SkillsSettings";
-import { BrowserControlPanel, CliPanel, HarnessesPanel, ImportersPanel, IntegrationsSettings, SecretsPanel } from "./SystemIntegrations";
+import { BrowserControlPanel, CliPanel, HarnessesPanel, IntegrationsSettings, SecretsPanel } from "./SystemIntegrations";
 import { SystemUpdates } from "./SystemUpdates";
 import { errorText, upsert, useHelmStore, type SettingsTab } from "../store/useHelmStore";
 
@@ -413,7 +413,7 @@ export const SETTINGS_TABS = [
   { id: "integrations", label: "Integrations", icon: Plug, description: "Event connectors, routing rules, pending events, and MCP servers." },
   { id: "skills", label: "Skills", icon: BookOpen, description: "On-demand runbooks Helm reads when a task matches, including the built-in browser, builder and general worker skills." },
   { id: "harnesses", label: "Harnesses & Runs", icon: Bot, description: "Helm's internal model, local ACP harnesses, run registry, and token spend." },
-  { id: "secrets", label: "Secrets & Data", icon: KeyRound, description: "Pending secret requests, write-only pod secrets, and history imports." },
+  { id: "secrets", label: "Secrets", icon: KeyRound, description: "Pending secret requests and write-only pod secrets." },
   { id: "updates", label: "Updates", icon: Download, description: "Helm releases for every pod and connected client." },
 ] as const satisfies readonly { id: SettingsTab; label: string; icon: LucideIcon; description: string }[];
 
@@ -431,7 +431,7 @@ function SettingsPage({ tab }: { tab: SettingsTab }) {
     case "integrations": return <IntegrationsSettings />;
     case "skills": return <SkillsSettings />;
     case "harnesses": return <><InternalModelSettings /><HarnessesPanel /><RunsOverview /><CliPanel /></>;
-    case "secrets": return <><SecretRequestsStrip /><SecretsPanel /><ImportersPanel /></>;
+    case "secrets": return <><SecretRequestsStrip /><SecretsPanel /></>;
     case "updates": return <SystemUpdates />;
   }
 }
@@ -452,9 +452,7 @@ export function SettingsLayout({ tab, onSelect }: { tab: SettingsTab; onSelect: 
   const current = visibleTabs.find((item) => item.id === tab) ?? visibleTabs[0]!;
   const currentDescription = current.id === "integrations" && !developerMode
     ? "Event connectors, routing rules, webhooks, and Slack workspaces."
-    : current.id === "secrets" && !developerMode
-      ? "Pending secret requests and write-only pod secrets."
-      : current.description;
+    : current.description;
   const navPane = useResizablePane("settings-nav", { defaultSize: 204, min: 156, max: 320 });
   return <div className="flex min-h-0 flex-1 flex-col">
     <ViewHeader title="Settings" icon={Settings2} />

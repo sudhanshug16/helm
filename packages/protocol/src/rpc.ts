@@ -241,45 +241,6 @@ export const McpOAuthStatusSchema = z.object({
 });
 export type McpOAuthStatus = z.infer<typeof McpOAuthStatusSchema>;
 
-const ImportCount = z.object({ imported: z.number().int(), skipped: z.number().int() });
-const ImportReport = z.object({
-  tasks: ImportCount.extend({ remappedKeys: z.array(z.object({ from: z.string(), to: z.string() })) }),
-  messages: ImportCount.extend({ orphaned: z.number().int() }),
-  breadcrumbs: ImportCount.extend({ orphaned: z.number().int() }),
-  preferences: z.number().int(),
-  statuses: z.partialRecord(TaskStatus, z.number().int()),
-  maxKey: z.string().optional(),
-});
-
-/** Summary of a Muse / Helm v1 historical import (`importer.muse_bundle`). */
-export const MuseImportSummary = z.object({
-  tasksImported: z.number().int(),
-  tasksSkipped: z.number().int(),
-  messagesImported: z.number().int(),
-  breadcrumbsImported: z.number().int(),
-  /** Tier 1 episodes written (one per new or changed document). */
-  episodesImported: z.number().int(),
-  /** Tier 2 facts created (unchanged facts are not counted). */
-  factsImported: z.number().int(),
-  /** Tier 3 working-memory blocks created or changed. */
-  workingBlocksUpdated: z.number().int(),
-  /** Skills created or changed from `custom-skills/<name>/SKILL.md`. */
-  skillsUpserted: z.number().int().default(0),
-  /** Paths refused by the secret-file filter (contents never read). */
-  skippedSecretFiles: z.array(z.string()),
-  /** Documents already imported with identical content. */
-  documentsUnchanged: z.number().int(),
-  /** Facts retracted because a re-imported document no longer states them. */
-  factsRetracted: z.number().int(),
-  filesScanned: z.number().int(),
-  /** Non-fatal problems (e.g. a `.sqlite` file that is not a Helm v1 board). */
-  warnings: z.array(z.string()).default([]),
-});
-export type MuseImportSummary = z.infer<typeof MuseImportSummary>;
-
-export const MuseBundleFile = z.object({ path: z.string().min(1), content: z.string() });
-export type MuseBundleFile = z.infer<typeof MuseBundleFile>;
-
 export const MeshPeerState = z.object({
   baseUrl: z.string(),
   podId: z.string().optional(),
@@ -461,25 +422,6 @@ export const DaemonSystemMethods = {
   "cli.list": method(Empty, z.object({
     clis: z.array(z.object({ name: z.string(), path: z.string(), description: z.string(), custom: z.boolean() })),
   }), "Discovered and registered CLIs."),
-  "importer.helm_v1": method(
-    z.union([z.object({ path: z.string().min(1) }), z.object({ data: z.record(z.string(), z.unknown()) })]),
-    z.object({ report: ImportReport }),
-    "Import a Helm v1 export from JSON or a daemon-local SQLite path.",
-  ),
-  "importer.muse_bundle": method(
-    z.union([
-      z.object({ dirPath: z.string().min(1) }),
-      z.object({
-        bundle: z.object({
-          files: z.array(MuseBundleFile).default([]),
-          /** A Helm v1 / Muse task-board export (`{ tasks, messages, events, users }`). */
-          tasks: z.record(z.string(), z.unknown()).optional(),
-        }),
-      }),
-    ]),
-    MuseImportSummary,
-    "Import Muse / Helm v1 history idempotently: task board, living guides (MEMORY.md, AGENTS.md, custom-skills/*/SKILL.md, ...) and memory/ notes into all three memory tiers. Secret-looking files are refused.",
-  ),
   "acp.discover": method(z.object({ refresh: z.boolean().default(false) }).default({ refresh: false }),
     z.object({ agents: z.array(AcpAgentInfo) }), "ACP agent harnesses detected on this pod (PATH, known locations, npx)."),
   "acp.models": method(

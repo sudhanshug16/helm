@@ -131,7 +131,7 @@ export function SkillsSettings() {
         : sorted.length ? <ul className="divide-y divide-line">{sorted.map((skill) =>
           <SkillRow key={skill.id} skill={skill} busy={action.busy} onEdit={() => setEditing(skill)}
             onArchive={(archived) => void action.run(() => archiveSkill(skill.id, archived))} />)}</ul>
-        : <EmptyState compact icon={BookOpen} title="No skills yet">Create a skill, or import custom-skills/*/SKILL.md from Secrets &amp; Data.</EmptyState>}
+        : <EmptyState compact icon={BookOpen} title="No skills yet">Create one for Helm to read when a task matches it.</EmptyState>}
     </Panel>
     {editing && <SkillForm skill={editing === "new" ? undefined : editing} close={() => setEditing(undefined)} />}
   </>;

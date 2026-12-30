@@ -1,6 +1,4 @@
 import { afterAll, expect, test } from "bun:test";
-import { Database } from "bun:sqlite";
-import { join } from "node:path";
 import type { HelmStreamEvent } from "@helm/protocol";
 import { HelmClient } from "../../../../apps/desktop/src/lib/helm-client";
 import { podRoutes, podSettings } from "../../../../apps/mobile/src/lib/pod-address";
@@ -41,19 +39,9 @@ test("Desktop HelmClient uses live system RPCs and both clients receive memory e
     expect((await desktop.callSystem("mcp.servers.list", {})).servers).toEqual([registration.server]);
     expect((await desktop.callSystem("cli.list", {})).clis.some((cli) => cli.name === "bun")).toBe(true);
 
-    const json = await desktop.callSystem("importer.helm_v1", { data: { tasks: [{ id: 1, display_id: "T-1", title: "JSON task" }] } });
-    expect(json.report.tasks.imported).toBe(1);
-    const path = join(t.daemon.config.dataDir, "v1.sqlite");
-    const sqlite = new Database(path);
-    try {
-      sqlite.exec("CREATE TABLE tasks (id INTEGER PRIMARY KEY, display_id TEXT, title TEXT)");
-      sqlite.run("INSERT INTO tasks VALUES (2, 'T-2', 'SQLite task')");
-    } finally {
-      sqlite.close();
-    }
-    expect((await desktop.callSystem("importer.helm_v1", { path })).report.tasks.imported).toBe(1);
+    for (const title of ["First task", "Second task"]) await desktop.call("tasks.create", { title });
     const { items } = await desktop.call("tasks.list", {});
-    expect(items.map((task) => task.title).sort()).toEqual(["JSON task", "SQLite task"]);
+    expect(items.map((task) => task.title).sort()).toEqual(["First task", "Second task"]);
 
     const { roles } = await desktop.call("agents.list", {});
     const roleId = roles[0]!.id; // Helm, the one agent

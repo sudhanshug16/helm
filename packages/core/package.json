@@ -2,7 +2,7 @@
   "name": "@helm/core",
   "version": "0.1.0",
   "private": true,
-  "description": "Embedded bun:sqlite work graph, 3-tier agentic memory, HLC op-log sync engine, and Helm v1 importer.",
+  "description": "Embedded bun:sqlite work graph, 3-tier agentic memory, and HLC op-log sync engine.",
   "type": "module",
   "main": "./src/index.ts",
   "types": "./src/index.ts",

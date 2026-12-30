@@ -124,7 +124,6 @@ function watchRequest(silenceMs: number, message: string, signal?: AbortSignal) 
 
 /** Methods that wait on a model, a network service or a child process, so their reply may start after `RPC_TIMEOUT_MS`. */
 const SLOW_RPC_TIMEOUT_MS: Partial<Record<DaemonSystemMethod, number>> = {
-  "importer.helm_v1": 120_000, "importer.muse_bundle": 120_000,
   "mesh.add_peer": 60_000, "mesh.sync": 60_000,
   "acp.models": 30_000, "acp.discover": 30_000,
   "automations.run": 90_000, "automations.renderUi": 90_000, "automations.runUiAction": 90_000, "automations.publish": 90_000,

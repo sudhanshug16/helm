@@ -1,12 +1,4 @@
-import {
-  dispatchRpc,
-  HelmError,
-  importHelmV1FromJson,
-  importHelmV1FromSqlite,
-  importMuseBundle,
-  importMuseBundleFromDir,
-  type RpcContext,
-} from "@helm/core";
+import { dispatchRpc, HelmError, type RpcContext } from "@helm/core";
 import { DaemonSystemMethods, RpcMethods, type RpcResponse } from "@helm/protocol";
 import { z } from "zod";
 import type { HelmDaemon } from "../server";
@@ -52,7 +44,7 @@ const system = <I extends z.ZodType, O extends z.ZodType>(
 
 /**
  * Daemon-level RPC methods (beyond the protocol's `RpcMethods`): agent
- * dispatch, browser status and Sites, MCP / CLI management, importer, mesh
+ * dispatch, browser status and Sites, MCP / CLI management, mesh
  * and cron control. Same envelope as protocol methods.
  */
 export const DaemonMethods = {
@@ -144,20 +136,6 @@ export const DaemonMethods = {
     z.object({ cli: z.string(), args: z.array(z.string()).default([]), cwd: z.string().optional(), timeoutMs: z.number().int().positive().optional() }),
     "Run a CLI as the owner.",
     (p, d) => d.cli.run(p),
-  ),
-
-  "importer.helm_v1": system(DaemonSystemMethods["importer.helm_v1"],
-    (p, d) => ({ report: "path" in p ? importHelmV1FromSqlite(d.core, p.path) : importHelmV1FromJson(d.core, p.data) }),
-  ),
-
-  "importer.muse_bundle": system(DaemonSystemMethods["importer.muse_bundle"],
-    async (p, d) => {
-      const summary = await ("dirPath" in p ? importMuseBundleFromDir(d.core, p.dirPath) : importMuseBundle(d.core, p.bundle));
-      // Imported facts / blocks become Matters; any legacy guide:* blocks become skills (SKILL.md files already import as skills).
-      d.core.matters.migrateLegacy();
-      d.core.skills.migrateLegacyGuides();
-      return summary;
-    },
   ),
 
   "acp.discover": system(DaemonSystemMethods["acp.discover"], async (p, d) => ({ agents: await d.discoverAcp(p.refresh) })),

@@ -194,7 +194,7 @@ describe("every other route keeps a body limit", () => {
     const routes = [...new Map(app.routes
       .filter((r) => ["POST", "PUT", "PATCH", "DELETE", "ALL"].includes(r.method) && !r.path.includes("*"))
       .map((r) => [r.path, r.method === "ALL" ? "POST" : r.method])).entries()];
-    expect(routes.map(([path]) => path)).toEqual(expect.arrayContaining(["/api/rpc", "/mcp", "/api/webhooks/slack", "/api/webhooks/github", "/api/mesh/ops", "/api/attachments/upload", "/api/import/helm-v1"]));
+    expect(routes.map(([path]) => path)).toEqual(expect.arrayContaining(["/api/rpc", "/mcp", "/api/webhooks/slack", "/api/webhooks/github", "/api/mesh/ops", "/api/attachments/upload"]));
     for (const [path, method] of routes) {
       if (path === "/api/clips/upload") continue;
       expect([path, await headOnly(t.url, method, path.replace(/:\w+/g, "x"), `Content-Length: ${129 * MB}`)]).toEqual([path, "HTTP/1.1 413 Payload Too Large"]);

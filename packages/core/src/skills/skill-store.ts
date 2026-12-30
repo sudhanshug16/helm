@@ -188,8 +188,8 @@ export class SkillStore {
    * Deterministically migrate legacy `guide:<slug>` working-memory blocks (and their
    * `guide:<slug>.description` facts) into skills. Per slug the global block wins, then project,
    * role, task; ties go to the newest. Rows are seed ops under the slug-derived id with the source
-   * block's timestamps, so pods that migrate independently converge and re-running (every start and
-   * after a legacy import) only adds skills for slugs that do not exist yet. Legacy rows are kept.
+   * block's timestamps, so pods that migrate independently converge and re-running (every start)
+   * only adds skills for slugs that do not exist yet. Legacy rows are kept.
    */
   migrateLegacyGuides(): { skills: number } {
     let created = 0;
