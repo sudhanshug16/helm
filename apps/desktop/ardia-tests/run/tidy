@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Ardia's own clean-up of unused tabs, and private windows (e2e/e2e-tidy.mjs). About 20 seconds.
+set -uo pipefail
+. "$(dirname -- "$0")/../tools/env.sh"; cd -- "$tests"
+ready
+ardia-scratch stop $a; helmd-scratch stop; rm -rf "${run:?}/${a:?}/data"
+helmd-scratch start | tail -1; ardia-scratch start $a
+timeout 60 node e2e/e2e-tidy.mjs; bad=$?
+ardia-scratch stop $a; helmd-scratch stop; exit $bad

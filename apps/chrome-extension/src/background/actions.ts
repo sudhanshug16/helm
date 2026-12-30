@@ -1,6 +1,6 @@
 import type { BrowserAction, BrowserActionResult } from "@helm/protocol/mesh";
-import { AGENT_SCREENSHOT, agentScreenshotParams, type ScreenshotMetrics } from "../../../../packages/daemon/src/browser/agent-screenshot";
-import { keyChord } from "../../../../packages/daemon/src/browser/cdp-input";
+import { AGENT_SCREENSHOT, agentScreenshotParams, type ScreenshotMetrics } from "../../../../apps/desktop/ardia-plugin/src/shared/agent-screenshot";
+import { keyChord } from "../../../../apps/desktop/ardia-plugin/src/shared/cdp-input";
 import type { CdpMethod } from "./cdp-policy";
 
 interface AxNode {

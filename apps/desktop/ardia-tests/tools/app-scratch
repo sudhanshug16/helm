@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Runs the Helm app (Electron) of this checkout beside a scratch Ardia, on the same private display.
+# It uses the throwaway helmd of this slot, never the real one:   app-scratch build|start|again|quit|crash|stop|status [ARDIA NAME]
+set -euo pipefail
+. "$(dirname -- "$0")/env.sh"
+app=$repo/apps/desktop
+name=${2:-$a}; all=$run; run=$own; port=$((47242 + 10 * slot)); debug=$((47248 + 10 * slot))
+alive() { [[ -s $run/pid ]] && kill -0 "$(cat "$run/pid")" 2>/dev/null; }
+case ${1:?build, start, again, quit, crash, stop or status} in
+build)
+  bun=$(real_bun); export PATH=$(dirname "$bun"):$PATH; cd "$app"
+  (bunx --bun vite build --logLevel error) & a=$!; (bun run build:electron >/dev/null) & b=$!; wait $a; wait $b
+  rm -rf "${cache:?}/helm-web${SLOT:-}"; cp -R dist "$cache/helm-web${SLOT:-}" ;;
+start)
+  alive && { echo "already running"; exit 0; }
+  electron=$(electron_bin)
+  # OWN=1: no helmd is running; the app starts its own, from source, with a data folder of its own.
+  mkdir -p "$run/home/.local/bin" "$run/rt" "$run/tmp"; chmod 700 "$run" "$run/home" "$run/rt"
+  if [[ -n ${OWN:-} ]]; then
+    data=$run/own; mkdir -p "$data/helm"; bun=$(real_bun)
+    printf '#!/bin/bash\nexport HELM_HOST=127.0.0.1 HELM_TAILSCALE=0 HELM_PLAYWRIGHT=0 HELM_UPDATE_CHECK_MS=0 HELM_SLACK_SOCKET_MODE=0 HELM_CLOUD_WORKSPACE_DIR=%s/cloud HELM_POD_NAME=throwaway\n[[ ! -e %s/broken ]] || { echo "error: broken on purpose"; exit 3; }\nexec -a helmd %s %s/packages/daemon/src/cli.ts d\n' "$data" "$run" "$bun" "$repo" >"$run/home/.local/bin/helmd"; chmod +x "$run/home/.local/bin/helmd"
+  else data=$(cat "$helmd/data"); rm -f "$run/home/.local/bin/helmd"; fi
+  # Pinned to the throwaway helmd, so the app never looks for the real one on 4242.
+  echo "{\"version\":1,\"mode\":\"pinned\",\"pinnedUrl\":\"http://127.0.0.1:$port\",\"pods\":[]}" >"$data/helm/pods.json"
+  # Stands in for /usr/bin/open: brings the scratch Ardia forward and opens the address in it.
+  printf '#!/bin/bash\necho "open ${1:-}" >>"%s/opened"\n[[ -z ${1:-} ]] || NAME=%s SLOT=%s HELM_ARDIA_CACHE=%s /usr/bin/python3 "%s/ardia-ctl" open_url "{\\"url\\":\\"$1\\"}" >/dev/null\n' "$run" "$name" "${SLOT:-}" "$cache" "$tests/tools" >"$run/ardia"; chmod +x "$run/ardia"
+  # NO_ARDIA=1: Ardia was deleted.
+  [[ -z ${NO_ARDIA:-} ]] || mv "$run/ardia" "$run/ardia-gone"
+  setsid env -i HOME="$run/home" USER=scratch PATH=/usr/bin:/bin TMPDIR="$run/tmp" LANG=C.UTF-8 DISPLAY=":$(cat "$all/$name/display")" XDG_SESSION_TYPE=x11 \
+    XDG_RUNTIME_DIR="$run/rt" XDG_CONFIG_HOME="$run/home/.config" HELM_REGISTER_PROTOCOL=0 HELM_DATA_DIR="$data/helm" HELM_LOCAL_PORT=$port HELM_TELEMETRY=0 DO_NOT_TRACK=1 \
+    HELM_ARDIA_CONFIG="$all/$name/data/config" HELM_ARDIA_APP="$run/ardia" HELM_ARDIA_PROCESS="helm-scratch=$name( |\$)" \
+    dbus-run-session -- "$electron" "$app" --ozone-platform=x11 --password-store=basic --remote-debugging-port=$debug ${APP_FLAGS:-} ${LINK:-} ${QUIET:+--helm-quiet} >"$run/log" 2>&1 &
+  echo $! >"$run/pid"
+  for _ in $(seq 100); do curl -s -m1 -o /dev/null "http://127.0.0.1:$debug/json" && break; sleep .1; done; echo "app started for $name" ;;
+again) # what opening Helm a second time does
+  electron=$(electron_bin); data=$(cat "$helmd/data"); env -i HOME="$run/home" PATH=/usr/bin:/bin DISPLAY=":$(cat "$all/$name/display")" XDG_RUNTIME_DIR="$run/rt" XDG_CONFIG_HOME="$run/home/.config" HELM_REGISTER_PROTOCOL=0 HELM_DATA_DIR="$data/helm" HELM_LOCAL_PORT=$port HELM_TELEMETRY=0 HELM_ARDIA_CONFIG="$all/$name/data/config" HELM_ARDIA_APP="$run/ardia" timeout 10 "$electron" "$app" --ozone-platform=x11 ${LINK:-} >/dev/null 2>&1 || true ;;
+crash) # it dies without a goodbye
+  kill -KILL -- "-$(cat "$run/pid")" 2>/dev/null || true; sleep .3; rm -f "$run/pid" ;;
+quit) # what Quit in the menu does
+  kill -TERM "$(pgrep -g "$(cat "$run/pid")" -o electron)"; for _ in $(seq 300); do alive || break; sleep .1; done
+  ! alive || { echo "still running"; exit 1; }; rm -f "$run/pid" ;;
+stop) if alive; then pid=$(cat "$run/pid"); kill -TERM -- "-$pid" 2>/dev/null || true; for _ in $(seq 40); do kill -0 -- "-$pid" 2>/dev/null || break; sleep .1; done; kill -KILL -- "-$pid" 2>/dev/null || true; fi; rm -f "$run/pid" ;;
+status) alive && echo "app up" || echo "app down" ;;
+esac

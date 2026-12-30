@@ -1,0 +1,83 @@
+#!/usr/bin/env bash
+# Runs the Ardia release on a private virtual display with a throwaway data folder.
+# Never reaches the live desktop: clean environment, its own HOME, runtime folder and D-Bus.
+#   ardia-scratch start|stop|status|shot FILE [NAME]
+set -euo pipefail
+. "$(dirname -- "$0")/env.sh"
+cmd=${1:?start, stop, status or shot}; shift || true
+shotfile=; if [[ $cmd == shot ]]; then shotfile=${1:?file}; shift; fi
+name=${1:-$a}
+all=$run; run=$run/$name; data=$run/data; home=$run/home; rt=$run/rt
+size=${SCREEN:-1440x900}
+alive() { [[ -s $run/$1.pid ]] && kill -0 "$(cat "$run/$1.pid")" 2>/dev/null; }
+case $cmd in
+start)
+  need Ardia "$ardia" "Unpack its Linux release in $cache/app, or set HELM_ARDIA_BIN."; need Xvfb "$xvfb" "Install it, or set XVFB."
+  if alive app; then echo "already running"; exit 0; fi
+  mkdir -p "$data" "$home/.config/ardia/plugins" "$home/.local/share" "$home/.cache" "$home/.local/state" "$rt"
+  chmod 700 "$run" "$data" "$home" "$rt"
+  [[ -e $data/onboarding.json ]] || echo '{"version":1,"completedAt":1}' >"$data/onboarding.json"
+  [[ -e $data/telemetry.json ]] || echo '{"sharing":false,"installId":null,"decidedAt":1,"askDoneAt":1}' >"$data/telemetry.json"
+  # A scratch data folder reads development plugins from data/config/plugins. The grant below stands in
+  # for the On switch in Settings > Plugins; it is only ever written into this throwaway folder.
+  mkdir -p "$data/config/plugins" "$data/PluginsV3"
+  # BARE=1 leaves Helm out, as Ardia is before "Add to Ardia".
+  [[ -n ${BARE:-} ]] || ln -sfn "$repo/apps/desktop/ardia-plugin" "$data/config/plugins/helm"
+  [[ -e $data/PluginsV3/grants.json ]] || echo '{"version":1,"plugins":{"helm":{"approved":"scratch","enabled":true,"privateWindows":true,"subprocesses":true,"ardiaData":true,"engine":true,"uiOverrides":true,"windowRoot":true,"tabViewport":true,"webviewOrigins":true,"extensions":true,"scripts":true}}}' >"$data/PluginsV3/grants.json"
+  [[ -n ${BARE:-} || -e $data/config/helm.json ]] || echo '{"url":"http://127.0.0.1:'$((47242 + 10 * slot))'"}' >"$data/config/helm.json"
+  # Drawing without a graphics card: Mesa's lavapipe, unpacked in the cache folder or installed.
+  lvp=$cache/lavapipe/pkg; driver=$(ls "$lvp"/usr/share/vulkan/icd.d/lvp_icd*.json /usr/share/vulkan/icd.d/lvp_icd*.json 2>/dev/null | head -1 || true)
+  need "Mesa's software Vulkan driver (lavapipe)" "$driver" "Install it, or unpack its package in $lvp."
+  if [[ $driver == "$lvp"/* ]]; then sed "s#\"libvulkan_lvp.so\"#\"$lvp/usr/lib/libvulkan_lvp.so\"#" "$driver" >"$run/lvp.json"; else cp "$driver" "$run/lvp.json"; fi
+  if ! alive xvfb; then
+    rm -f "$run/display"
+    # Never -displayfd: Xvfb can then take :0 and replace the live desktop's socket file.
+    num=${DISPLAY_NUM:-}
+    # Two slots that start at once must not take the same number.
+    exec 9>"$all/display.lock"; flock 9
+    if [[ -z $num ]]; then
+      for n in $(seq 200 299); do
+        [[ -e /tmp/.X$n-lock || -e /tmp/.X11-unix/X$n ]] || { num=$n; break; }
+      done
+    fi
+    [[ $num =~ ^[0-9]+$ && $num -ge 200 && ! -e /tmp/.X11-unix/X$num ]] || { echo "no free private display" >&2; exit 1; }
+    setsid "$xvfb" ":$num" -screen 0 "${size}x24" -nolisten tcp >"$run/xvfb.log" 2>&1 9>&- &
+    echo $! >"$run/xvfb.pid"
+    for _ in $(seq 50); do [[ -S /tmp/.X11-unix/X$num ]] && break; sleep .1; done
+    exec 9>&-
+    echo "$num" >"$run/display"
+    # A window manager, as every desktop has one: without it no window ever really gets the keyboard, and what a
+    # page does when it should take it can't be told. NO_WM=1 leaves it out.
+    wm=$cache/wm/pkg
+    if [[ -z ${NO_WM:-} && -x $wm/usr/bin/openbox ]]; then
+      sed -e '/<keyboard>/,/<\/keyboard>/d' -e 's#<applications>#&<application type="normal"><decor>no</decor><position force="yes"><x>80</x><y>40</y></position></application>#' \
+        "$wm/etc/xdg/openbox/rc.xml" >"$run/openbox.xml"
+      setsid env -i HOME="$home" PATH=/usr/bin:/bin LANG=C.UTF-8 DISPLAY=":$num" LD_LIBRARY_PATH="$wm/usr/lib" XDG_DATA_DIRS="$wm/usr/share:/usr/share" XDG_RUNTIME_DIR="$rt" \
+        "$wm/usr/bin/openbox" --config-file "$run/openbox.xml" >"$run/wm.log" 2>&1 &
+      echo $! >"$run/wm.pid"; sleep .3
+    fi
+  fi
+  envs=(HOME="$home" USER=scratch PATH=/usr/bin:/bin LANG=C.UTF-8 DISPLAY=":$(cat "$run/display")"
+    XDG_SESSION_TYPE=x11 XDG_RUNTIME_DIR="$rt" XDG_CONFIG_HOME="$home/.config" XDG_DATA_HOME="$home/.local/share"
+    XDG_CACHE_HOME="$home/.cache" XDG_STATE_HOME="$home/.local/state"
+    ARDIA_DATA_DIR="$data" ARDIA_TEST_INPUT=1
+    VK_DRIVER_FILES="$run/lvp.json" VK_ICD_FILENAMES="$run/lvp.json" LIBGL_ALWAYS_SOFTWARE=1)
+  # ARDIA_FLAGS: extra switches, one per line, because a switch may hold spaces.
+  flags=(); [[ -z ${ARDIA_FLAGS:-} ]] || mapfile -t flags <<<"$ARDIA_FLAGS"
+  # NOTIFY=1: something on its D-Bus that takes the notifications it sends, one line each in notify.log.
+  first=(); if [[ -n ${NOTIFY:-} ]]; then : >"$run/notify.log"; first=(sh -c '/usr/bin/python3 -I "$0" "$1" & shift; sleep .7; exec "$@"' "$tests/e2e/notifyd.py" "$run/notify.log"); fi
+  setsid env -i "${envs[@]}" dbus-run-session -- "${first[@]}" "$ardia" --no-onboarding \
+    --helm-scratch="$name" --ozone-platform=x11 --password-store=basic --disable-features=MediaRouter ${CDP_PORT:+--remote-debugging-port "$CDP_PORT"} "${flags[@]}" >"$run/app.log" 2>&1 &
+  echo $! >"$run/app.pid"
+  echo "started $name on :$(cat "$run/display")" ;;
+stop)
+  # KEEPX=1 leaves the display up for another app on it.
+  for p in app ${KEEPX:+-} wm xvfb; do
+    [[ $p == - ]] && break
+    if alive $p; then pid=$(cat "$run/$p.pid"); kill -TERM -- "-$pid" 2>/dev/null || true
+      for _ in $(seq 50); do kill -0 -- "-$pid" 2>/dev/null || break; sleep .1; done
+      kill -KILL -- "-$pid" 2>/dev/null || true; fi
+    rm -f "$run/$p.pid"; done ;;
+status) alive app && echo "app up" || echo "app down"; alive xvfb && echo "display :$(cat "$run/display")" || echo "no display" ;;
+shot) ffmpeg -v error -y -f x11grab -draw_mouse 0 -video_size "$size" -i ":$(cat "$run/display")" -frames:v 1 "$shotfile" ;;
+esac

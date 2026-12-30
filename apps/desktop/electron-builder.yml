@@ -26,6 +26,7 @@ extraResources:
     to: web
   - from: ardia-plugin
     to: ardia-plugin
+    filter: ["plugin.json", "NOTICE", "src/**/*"]
 npmRebuild: false
 electronLanguages: [en-US]
 # `helm://chat/...` chat debug links + `http`/`https` so the OS allows setting Helm as the default web browser.

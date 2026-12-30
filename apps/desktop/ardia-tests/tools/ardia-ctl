@@ -1,0 +1,19 @@
+#!/usr/bin/env python3
+"""One control-socket call to the scratch Ardia: ardia-ctl METHOD [JSON] (NAME env: instance, default d1)"""
+import json, os, socket, sys
+def call(method, params=None, name=None, timeout=20):
+    s = socket.socket(socket.AF_UNIX); s.settimeout(timeout)
+    cache = os.environ.get("HELM_ARDIA_CACHE") or os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "helm-ardia")
+    s.connect(f"{cache}/run/{name or os.environ.get('NAME', 'd1' + ('s' + os.environ['SLOT'] if os.environ.get('SLOT') else ''))}/data/ArdiaControl.sock")
+    s.sendall((json.dumps({"id": 1, "method": method, "params": params or {}}) + "\n").encode())
+    buf = b""
+    while not buf.endswith(b"\n"):
+        part = s.recv(1 << 20)
+        if not part: break
+        buf += part
+    s.close()
+    return json.loads(buf)
+if __name__ == "__main__":
+    out = call(sys.argv[1], json.loads(sys.argv[2]) if len(sys.argv) > 2 else None)
+    print(json.dumps(out.get("result", out), indent=1, ensure_ascii=False))
+    sys.exit("error" in out)

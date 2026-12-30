@@ -16,7 +16,8 @@ import { join } from "node:path";
 const MAX_LINES = 40;
 
 export function testArgs(args: string[]): string[] {
-  const out = ["test"];
+  // Every file on its own: what one of them mocks (`mock.module`) would otherwise stay for the next.
+  const out = ["test", "--isolate"];
   for (const arg of args) {
     if (arg === "--changed") out.push("--changed");
     else if (arg.startsWith("--since=") && arg.length > "--since=".length) out.push(`--changed=${arg.slice("--since=".length)}`);

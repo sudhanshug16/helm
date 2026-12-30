@@ -7,8 +7,8 @@ import { join } from "node:path";
 import {
   CdpBrowserPod, chromiumArgs, detectChromiumBinary, type BrowserStreamViewer, type CdpEvent, type CdpTransport,
 } from "../browser/cdp-browser";
-import { CLICK_POINT_BODY } from "../browser/action-scripts";
-import { SNAPSHOT_SCRIPT } from "../browser/aria-snapshot";
+import { CLICK_POINT_BODY } from "../../../../apps/desktop/ardia-plugin/src/shared/action-scripts";
+import { SNAPSHOT_SCRIPT } from "../../../../apps/desktop/ardia-plugin/src/shared/aria-snapshot";
 import { PlaywrightPod } from "../browser/playwright-pod";
 import { WebAppsStore } from "../browser/web-apps";
 import { cleanupDirs, OWNER_TOKEN, startDaemon, until, type TestDaemon } from "./helpers";

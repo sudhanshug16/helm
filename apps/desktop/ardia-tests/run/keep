@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Bookmarks that are unpinned by accident come back (e2e/e2e-keep.mjs). Two parts of under a minute that can run beside each other in slots of
+# their own: run/keep   run/keep ways
+set -uo pipefail
+. "$(dirname -- "$0")/../tools/env.sh"; cd -- "$tests"
+ready
+ardia-scratch stop $a; helmd-scratch stop; rm -rf "${run:?}/${a:?}/data"
+pages
+helmd-scratch start | tail -1; ardia-scratch start $a
+PART=${1:-} timeout 80 node e2e/e2e-keep.mjs; bad=$?
+plugin_quiet $a || bad=1
+ardia-scratch stop $a; helmd-scratch stop; exit $bad

@@ -1,4 +1,4 @@
-// Agents in Ardia's tabs: this plugin's end of helmd's `/ws/chrome-ext`. See docs/agents-bridge.md for which tabs and why.
+// Agents in Ardia's tabs: this plugin's end of helmd's `/ws/chrome-ext`. See docs/ardia/agents-bridge.md for which tabs and why.
 import { attach, detach, detached, event as cdpEvent, send as cdpSend } from "ardia/cdp";
 import { call, windows as ardiaWindows } from "ardia/browser";
 import { notify, registerSlot, unregister } from "ardia/chrome";

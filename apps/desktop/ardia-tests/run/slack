@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Connect Slack with a real click on a real Ardia (e2e/e2e-slack.mjs). Every web address leads to a stand-in on this
+# computer, so neither Slack nor anything else is reached. About half a minute.
+set -uo pipefail
+. "$(dirname -- "$0")/../tools/env.sh"; cd -- "$tests"
+ready openssl
+port=$((47249 + 10 * slot)); certificate
+ardia-scratch stop $a; helmd-scratch stop; rm -rf "${run:?}/${a:?}/data"
+node e2e/slackserver.mjs $port "$cert" & web=$!
+helmd-scratch start | tail -1
+ARDIA_FLAGS="--host-resolver-rules=MAP * 127.0.0.1:$port, EXCLUDE 127.0.0.1, EXCLUDE *.localhost
+--ignore-certificate-errors" ardia-scratch start $a
+timeout 90 node e2e/e2e-slack.mjs; bad=$?
+kill $web; ardia-scratch stop $a; helmd-scratch stop
+plugin_quiet $a || bad=1
+# The values must be in no log and nowhere in the plugin's own storage.
+grep -rlaE 'xox[cd]-[abf]{8}' "$run/$a/app.log" "$helmd/log" "$run/$a/data/PluginStorage" "$run/$a/data/PluginsV3" 2>/dev/null && { echo "FAIL a Slack value was written where it must not be"; bad=1; }
+exit $bad

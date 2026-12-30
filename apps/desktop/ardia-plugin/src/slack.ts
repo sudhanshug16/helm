@@ -3,8 +3,7 @@
  * hand it to this computer's helmd. The `d` cookie and the xoxc- tokens are the person's whole Slack account: they go
  * only to helmd, never to a page, an agent, a log or an error. Nothing here runs on its own.
  *
- * Ardia would let a plugin read any site's cookies this way. What keeps it to Slack is this file: the address and the
- * cookie's name are fixed, and nothing from outside reaches them.
+ * The address and the cookie's name are fixed below, and nothing from outside reaches them.
  */
 import { attach, detach, send } from "ardia/cdp";
 import { activate, active, list, navigate, open } from "ardia/tabs";

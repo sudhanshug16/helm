@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Browse / Chat on the New Tab and the New Chat page, with a real mouse and keyboard (e2e/e2e-browse.mjs). About 40 seconds.
+set -uo pipefail
+. "$(dirname -- "$0")/../tools/env.sh"; cd -- "$tests"
+ready
+ardia-scratch stop $a; helmd-scratch stop; rm -rf "${run:?}/${a:?}/data"
+helmd-scratch start | tail -1; ardia-scratch start $a
+timeout 80 node e2e/e2e-browse.mjs; bad=$?
+plugin_quiet $a || bad=1
+exit $bad

@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# SLOT=1..9 is a second, separate set (its own port, folder and Ardia instances), so two people can test at once.
+# A throwaway helmd on 47242 with made-up chats and its own data folder. Never the real Helm.
+#   helmd-scratch start|stop|do JSON   (KEEP=1 start: the same data again)
+set -euo pipefail
+. "$(dirname -- "$0")/env.sh"
+run=$helmd; port=$((47242 + 10 * slot)) control=$((47243 + 10 * slot))
+case ${1:?start, stop or do} in
+start)
+  if [[ -s $run/pid ]] && kill -0 "$(cat "$run/pid")" 2>/dev/null; then echo "already running"; exit 0; fi
+  mkdir -p "$run"; chmod 700 "$run"; data=${KEEP:+$(cat "$run/data" 2>/dev/null)}; data=${data:-$(mktemp -d "$run/d.XXXX")}; echo "$data" >"$run/data"; mkdir -p "$data/home" "$data/bin"
+  bun=$(real_bun)
+  setsid env -i HOME="$data/home" PATH="$data/bin" TMPDIR="$data" SEED_CONTROL_PORT=$control SEED_IDS="$data/ids.json" SEED_HEAVY="${SEED_HEAVY:-}" \
+    HELM_DATA_DIR="$data/helm" HELM_HOST=127.0.0.1 HELM_PORT=$port HELM_WEB_DIR="$web" HELM_POD_NAME=throwaway \
+    HELM_TAILSCALE=0 HELM_PLAYWRIGHT=0 HELM_UPDATE_CHECK_MS=0 HELM_TELEMETRY=0 DO_NOT_TRACK=1 \
+    HELM_SLACK_SOCKET_MODE=0 HELM_CLOUD_WORKSPACE_DIR="$data/cloud" MOCK_KEY=x \
+    "$bun" "$tests/tools/seed-helmd.ts" >"$run/log" 2>&1 &
+  echo $! >"$run/pid"
+  for _ in $(seq 80); do grep -q ^ready "$run/log" && break; sleep .1; done; tail -3 "$run/log" ;;
+stop) if [[ -s $run/pid ]]; then pid=$(cat "$run/pid"); kill "$pid" 2>/dev/null || true
+    for _ in $(seq 50); do kill -0 "$pid" 2>/dev/null || break; sleep .1; done; rm -f "$run/pid"; fi ;;
+do) curl -sS --max-time 5 -d "$2" http://127.0.0.1:$control/; echo ;;
+esac

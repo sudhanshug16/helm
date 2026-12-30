@@ -1,10 +1,10 @@
 import type {
   BrowserAction, BrowserActionResult, BrowserStreamClientMessage, BrowserStreamServerMessage, PodBrowserTab,
 } from "@helm/protocol";
-import { CLICK_POINT_BODY, FOCUS_REF_BODY, TYPE_PREPARE_BODY, domSelectBody, findRef } from "./action-scripts";
-import { AGENT_SCREENSHOT, agentScreenshotParams, type ScreenshotMetrics } from "./agent-screenshot";
-import { SNAPSHOT_SCRIPT } from "./aria-snapshot";
-import { keyChord, keyEvent } from "./cdp-input";
+import { CLICK_POINT_BODY, FOCUS_REF_BODY, TYPE_PREPARE_BODY, domSelectBody, findRef } from "../../../../apps/desktop/ardia-plugin/src/shared/action-scripts";
+import { AGENT_SCREENSHOT, agentScreenshotParams, type ScreenshotMetrics } from "../../../../apps/desktop/ardia-plugin/src/shared/agent-screenshot";
+import { SNAPSHOT_SCRIPT } from "../../../../apps/desktop/ardia-plugin/src/shared/aria-snapshot";
+import { keyChord, keyEvent } from "../../../../apps/desktop/ardia-plugin/src/shared/cdp-input";
 import { detectChromiumBinary, launchChromium, type CdpEvent, type CdpTransport } from "./cdp-transport";
 import { BrowserError } from "./extension-hub";
 import type { WebAppsStore } from "./web-apps";

@@ -12,10 +12,12 @@
     "build": "vite build && bun scripts/prepare-web.ts && bun run build:electron",
     "build:electron": "bun scripts/build-electron-main.ts && bun build electron/preload.ts --target=node --external=electron --outfile=dist-electron/preload.cjs --format=cjs && bun build electron/setup-preload.ts --target=node --external=electron --outfile=dist-electron/setup-preload.cjs --format=cjs && bun build electron/recorder-preload.ts --target=node --external=electron --outfile=dist-electron/recorder-preload.cjs --format=cjs && bun build electron/screen-point-preload.ts --target=node --external=electron --outfile=dist-electron/screen-point-preload.cjs --format=cjs && bun build electron/dictation-hud-preload.ts --target=node --external=electron --outfile=dist-electron/dictation-hud-preload.cjs --format=cjs",
     "electron:dev": "bun scripts/electron-dev.ts",
-    "typecheck": "tsc --noEmit && tsc --noEmit -p electron/tsconfig.json",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p electron/tsconfig.json && tsc --noEmit -p ardia-tests/tsconfig.json",
+    "build:ardia-icons": "bun scripts/build-ardia-icons.ts",
     "prepare:sidecar": "bun scripts/prepare-sidecar.ts",
     "package": "electron-builder",
-    "test": "bun test"
+    "test": "bun test --isolate",
+    "test:ardia": "ardia-tests/run/all"
   },
   "dependencies": {
     "@helm/protocol": "workspace:*",

@@ -1,8 +1,8 @@
 import { mkdirSync } from "node:fs";
 import type { BrowserAction, BrowserActionResult } from "@helm/protocol";
 import type { Logger } from "../util/log";
-import { domSelectBody, findRef } from "./action-scripts";
-import { SNAPSHOT_SCRIPT } from "./aria-snapshot";
+import { domSelectBody, findRef } from "../../../../apps/desktop/ardia-plugin/src/shared/action-scripts";
+import { SNAPSHOT_SCRIPT } from "../../../../apps/desktop/ardia-plugin/src/shared/aria-snapshot";
 import { BrowserError } from "./extension-hub";
 
 /* Minimal structural types for the parts of Playwright we use (it is an optional peer dependency). */

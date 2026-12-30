@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { TYPE_PREPARE_BODY, domSelectBody } from "../browser/action-scripts";
+import { TYPE_PREPARE_BODY, domSelectBody } from "../../../../apps/desktop/ardia-plugin/src/shared/action-scripts";
 
 describe("in-page select script", () => {
   class FakeEvent { constructor(readonly type: string, readonly init: { bubbles?: boolean }) {} }

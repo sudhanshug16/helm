@@ -1,0 +1,19 @@
+#!/usr/bin/env bash
+# Notifications without the system's sound, as they reach the desktop from a real Ardia (e2e/e2e-silent.mjs). Every web
+# address leads to a stand-in on this computer. About half a minute.
+set -uo pipefail
+. "$(dirname -- "$0")/../tools/env.sh"; cd -- "$tests"
+ready openssl
+port=$((47249 + 10 * slot)); certificate
+ardia-scratch stop $a; helmd-scratch stop; rm -rf "${run:?}/${a:?}/data"
+node e2e/notifyserver.mjs $port "$cert" & web=$!
+helmd-scratch start | tail -1
+export NOTIFY=1 ARDIA_FLAGS="--host-resolver-rules=MAP * 127.0.0.1:$port, EXCLUDE 127.0.0.1, EXCLUDE *.localhost
+--ignore-certificate-errors"
+# Once without the plugin, so that Slack is open before it starts.
+BARE=1 ardia-scratch start $a; timeout 40 node e2e/e2e-silent.mjs before; bad=$?
+ardia-scratch stop $a; ardia-scratch start $a; timeout 60 node e2e/e2e-silent.mjs || bad=1
+ardia-scratch stop $a; ardia-scratch start $a; timeout 40 node e2e/e2e-silent.mjs after || bad=1
+kill $web; ardia-scratch stop $a; helmd-scratch stop
+plugin_quiet $a || bad=1
+exit $bad

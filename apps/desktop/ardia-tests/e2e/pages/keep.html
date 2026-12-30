@@ -1,0 +1,6 @@
+<!doctype html><title>Keep me</title><h1>Keep me</h1><input id="f"><canvas id="c" width="64" height="64"></canvas><video id="v" muted loop playsinline></video>
+<script>
+  // A video without a file: the canvas, played.
+  const g = c.getContext("2d"); let n = 0; window.drawn = 0; setInterval(() => { g.fillStyle = `hsl(${n += 9} 80% 50%)`; g.fillRect(0, 0, 64, 64); drawn++; }, 40);
+  v.srcObject = c.captureStream(25); v.play(); window.born = Math.random(); addEventListener("pagehide", () => { window.left = 1; }); window.hid = 0; document.addEventListener("visibilitychange", () => { hid++; });
+</script>

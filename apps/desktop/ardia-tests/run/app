@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# The Helm app beside a fresh Ardia, start to end (e2e/e2e-app.mjs). Build the app first: app-scratch build
+set -uo pipefail
+. "$(dirname -- "$0")/../tools/env.sh"; cd -- "$tests"
+ready
+app-scratch stop; ardia-scratch stop $a; helmd-scratch stop
+rm -rf "${run:?}/${a:?}/data" "${own:?}/home" "$own/opened"
+pages
+helmd-scratch start | tail -1; BARE=1 ardia-scratch start $a; app-scratch start $a
+timeout 100 node e2e/e2e-app.mjs; bad=$?
+app-scratch stop; exit $bad

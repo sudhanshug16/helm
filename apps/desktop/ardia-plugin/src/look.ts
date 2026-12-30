@@ -4,7 +4,7 @@ import { snapshot } from "ardia/state";
 import { get, remove, set } from "ardia/storage";
 import { helm } from "./store";
 
-// Ardia's own settings for the look Helm's owner chose. They are the person's settings, so nothing here
+// Ardia's own settings for Helm's look. They are the person's settings, so nothing here
 // runs by itself: "Use Helm's Look" sets them and "Restore My Look" puts the earlier ones back.
 const LOOK = {
   tabLayout: "sidebar", autoHideTabs: false, sidebarWidth: 222, balancedTopApps: false,

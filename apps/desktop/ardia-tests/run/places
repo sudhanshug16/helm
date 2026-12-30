@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Going between Helm's places on a fresh Ardia (e2e/e2e-places.mjs). About 40 seconds.
+set -uo pipefail
+. "$(dirname -- "$0")/../tools/env.sh"; cd -- "$tests"
+ready
+ardia-scratch stop $a; helmd-scratch stop; rm -rf "${run:?}/${a:?}/data"
+helmd-scratch start | tail -1
+# With the key the Helm app leaves there, so the plugin may ask it for the shortcut.
+mkdir -p "$run/$a/data/config"; echo '{"url":"http://127.0.0.1:'$((47242 + 10 * slot))'","key":"scratch-key"}' >"$run/$a/data/config/helm.json"
+ardia-scratch start $a
+HELMD_DATA=$(cat "$helmd/data") timeout 90 node e2e/e2e-places.mjs; bad=$?
+plugin_quiet $a || bad=1
+exit $bad

@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Real mouse and keyboard on a fresh Ardia with Helm's look (e2e/e2e-feel.mjs). About half a minute.
+set -uo pipefail
+. "$(dirname -- "$0")/../tools/env.sh"; cd -- "$tests"
+ready
+ardia-scratch stop $a; helmd-scratch stop; rm -rf "${run:?}/${a:?}/data"
+helmd-scratch start | tail -1; ardia-scratch start $a
+timeout 60 node e2e/e2e-feel.mjs; bad=$?
+plugin_quiet $a || bad=1
+exit $bad

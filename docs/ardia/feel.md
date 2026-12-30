@@ -1,0 +1,116 @@
+# Making it feel good
+
+## The address says Helm
+
+`toolbar.omnibox` is wrapped for Helm's own tabs (`src/address.tsx`). The label shows while the pointer is elsewhere.
+Ardia's own field stays under it, unseen until the pointer rests there, so the real address, dragging, the menu and site controls all still work.
+A small Ardia window (Little Ardia) keeps the plain address: it has no such slot.
+
+## Asking from a New Tab
+
+"h", a space and a question, then Enter, starts that chat. Anything else is a search, as before.
+It is an entry in Ardia's own `omniboxProviders` setting (`src/ask.ts`). Other entries stay. If "h" is taken, or the
+person removed the entry, nothing is added.
+
+The entry opens `#new&key=<key>&ask=<words>`. Any website can link to that page, so Helm sends the words only when the
+key is the plugin's own; otherwise they wait in the field. The words leave the address as soon as the page has read them.
+
+## Browse / Chat
+
+For those who don't like to type "h": the same small pair on Ardia's New Tab and on Helm's empty New Chat page. Either
+side opens the other page in the same tab, with the cursor in its field. It is not Ardia's field changing its job: a
+plugin can't read or redirect that field, so Chat is Helm's real New Chat page.
+
+- The page shows the pair only when the plugin answers it, so never in another browser, and only until the first message.
+- Typed words stay with the tab. A file that was added would go with the page once the tab moves on, so then the chat
+  page stays where it is and Browse shows a New Tab beside it. The same in a split, where Ardia shows no New Tab page.
+- Ardia keeps the chat page alive behind the New Tab, so coming back is instant. Going from there to another
+  address of the same page, as "h" or All chats do, needs it loaded anew (`again=1` in the address), or nothing happens.
+- Words typed while the page still loads wait for its field. But Ardia hands the keyboard over in the moment the page
+  changes, and keys typed then go nowhere: some 0.2 s, in the first half second after the press here, later on a slow or hot
+  computer. Coming back to a chat page that is still alive has no such gap.
+- While Helm isn't running, the New Tab shows neither the pair nor the links: they would open a dead page.
+- The Tab key doesn't go from Ardia's field to the pair, with or without the plugin. On the chat page it reaches Browse.
+
+`run/browse` does this with a real mouse and keyboard.
+
+## Who gets the keyboard after a click
+
+A press anywhere in a plugin's view moves Ardia's keyboard focus to that view, and nothing lets a plugin give it back:
+after a click on a chat in the sidebar, on New, on Helm's mark or on a link in the New Tab, the page came up and typing
+went nowhere. Only Ardia's own buttons keep a press to themselves, so one lies unseen under each of ours (`src/press.tsx`).
+It has a name, so a screen reader should find New, each chat and Helm's settings as buttons, which our own views can't be.
+Not tried with one.
+
+- Not solved: a click on an empty part of the New Tab takes the cursor out of Ardia's field, which it doesn't without the
+  plugin. One click in the field brings it back.
+- On Linux every second click between loaded tabs leaves the page without the keyboard in plain Ardia as well.
+- None of this showed on the test screen until it had a window manager. `tools/ardia-scratch` starts Openbox when it is
+  unpacked in `wm/pkg` of the cache folder. How a Mac behaved before and behaves now is not known.
+
+## Notifications without the second sound
+
+Slack's page plays a sound of its own, and the system plays one for the notification. Muting the tab takes both. The plugin
+has the site ask for a silent notification instead (`src/silent.ts`, `src/silent-page.ts`): it still shows, and Slack's own
+sounds stay, calls included. On for `app.slack.com`, off for every other site. "Silence This Site's Notifications" and "Let
+This Site's Notifications Sound" switch the site of the tab on screen, and are kept.
+
+- The script runs in the page's own world and gets no way to the plugin. It sets `silent` and leaves out `vibrate`, which a
+  browser refuses together with it. It reads no title or text and sends nothing.
+- On a Mac Ardia puts its own `Notification` in the page, by its source always before a plugin's script. `ardia-tests/silent.test.ts`
+  runs that part of Ardia's own script in both orders. On Linux it doesn't, so the real run here shows the browser's own.
+- A notification raised inside a site's service worker keeps its sound: no page script reaches there. Whether Slack raises
+  any that way is not known.
+- A tab that was open before the plugin started is told as well, without a reload.
+- The list of sites for the script is fixed when the plugin starts. Changing it later makes Ardia start all page scripts of
+  the plugin again, and Helm's open pages lose their link. So until the next start, a page of a site that was just switched
+  is told when it has loaded, not before.
+- A switched site's own frames are told only from the next start too.
+- The commands don't see private windows. Used from one, they switch the site of the last normal window, which the message names.
+- The tab's right-click menu has no line for it. Ardia puts a plugin's line below the menu, outside its panel, and leaves
+  the menu open after a click.
+
+`run/silent` reads what reaches the desktop, the silent hint included. The Mac's sound, and tabs that use the Safari
+engine, were not tried.
+
+## Speed
+
+Time from opening a chat's page to its messages on screen, middle of several runs, on Linux with software drawing.
+Old and new pages took turns, with 300 chats in the data:
+
+| | Before | Now |
+| --- | --- | --- |
+| Short chat | 515 ms | 239 ms |
+| Long chat (320 messages) | 609 ms | 363 ms |
+
+- React holds a late part of a page back for 300 ms once a spinner has shown. The chat view now loads before the first render.
+- A chat's messages load beside the lists instead of after them, and once more behind the scenes for anything new.
+- Resting the pointer on a sleeping chat for 130 ms loads it, so the click shows it at once. Passing over loads nothing.
+- The running mark redrew the window 11 times a second, once more for every running chat. All marks now turn on one beat, 7 times a second.
+
+`SEED_HEAVY=1 tools/helmd-scratch start`, then `node e2e/speed.mjs`. `SLOTS=4,5` compares two helmds in turns.
+Compare only numbers taken in turns, with pauses: a hot computer takes up to three times as long.
+
+`run/feel` does all of this with a real mouse and keyboard.
+
+## Not known yet
+
+- None of it ran on a Mac. The timings there will differ.
+- Loading on hover adds memory until Ardia puts the tab back to sleep by itself.
+- One view of a plugin is drawn in every window and isn't told in which. In a private window Helm's links on the New Tab are
+  left out, and New is light, as those windows are always dark: decided by the window in front.
+
+## Bookmarks that come back
+
+A bookmark tile that is unpinned, dragged out of the grid or into a tab group goes back once, to its place, folder, name and
+home address, with its page still running (`keep.ts`). It takes about a quarter of a second and looks like the tile slipping
+back. A line at the foot of the sidebar says so. Unpinned again within a minute, it goes.
+
+- There is no "Unpin Anyway": Ardia lets a plugin make a tile (`pins.createFolder`), but has no call for it that unpins one.
+- Ardia tells of an unpin only afterwards, and never who did it. A script's unpin is therefore put back once, too.
+- With Ardia's sync on nothing is put back: it might undo, here, what was meant on another computer. Nor without a sidebar, in
+  a private window, for a tab moved to another window or profile, or for one put into a split. With two windows open on the
+  same bookmarks it stands as well: the tile is another tab in each, and Ardia would make two of it.
+- One drag can come as several changes of the same tab. Whatever stands has to be forgotten at once.
+- With a pinned group below the tiles the selected bookmark keeps Ardia's own coloured face: ours is placed from the bottom of
+  that part of the sidebar.

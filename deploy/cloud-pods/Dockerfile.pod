@@ -20,6 +20,8 @@ COPY package.json bun.lock tsconfig.base.json ./
 COPY packages/protocol packages/protocol
 COPY packages/core packages/core
 COPY packages/daemon packages/daemon
+# The page scripts helmd shares with Ardia's plugin.
+COPY apps/desktop/ardia-plugin/src/shared apps/desktop/ardia-plugin/src/shared
 
 RUN bun install --frozen-lockfile --ignore-scripts
 

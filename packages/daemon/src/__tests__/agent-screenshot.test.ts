@@ -2,7 +2,7 @@ import { afterAll, beforeAll, describe, expect, setDefaultTimeout, test } from "
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { agentScreenshotParams } from "../browser/agent-screenshot";
+import { agentScreenshotParams } from "../../../../apps/desktop/ardia-plugin/src/shared/agent-screenshot";
 import { CdpBrowserPod, detectChromiumBinary, type CdpTransport } from "../browser/cdp-browser";
 import { launchChromium } from "../browser/cdp-transport";
 

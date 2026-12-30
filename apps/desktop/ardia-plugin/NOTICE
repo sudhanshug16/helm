@@ -1,4 +1,4 @@
-plugin/helm/src/icon-data.ts contains glyphs from Hugeicons core free icons 4.5.0 (@hugeicons/core-free-icons), MIT licence.
+src/icon-data.ts contains glyphs from Hugeicons core free icons 4.5.0 (@hugeicons/core-free-icons), MIT licence.
 
 No Ardia source is copied into this repository. The plugin is written against Ardia's published plugin documents.
 Ardia's own files are Apache-2.0; its shipped app and engine are GPL-3.0.

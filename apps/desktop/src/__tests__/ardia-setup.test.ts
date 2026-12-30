@@ -109,6 +109,8 @@ test("the plugin this app ships is a whole manifest 3 plugin", () => {
   const manifest = JSON.parse(readFileSync(resolve(import.meta.dir, "../../ardia-plugin/plugin.json"), "utf8"));
   expect(manifest).toMatchObject({ manifest: 3, id: "helm" });
   for (const path of [manifest.main, ...manifest.contributes.slots.map((slot: { view: string }) => slot.view)]) expect(files[path]).toBeDefined();
+  // All of the folder goes into Ardia, so nothing else may lie in it.
+  expect(Object.keys(files).filter((path) => !/^(plugin\.json|NOTICE|src\/[\w/-]+\.tsx?)$/.test(path))).toEqual([]);
 });
 
 test("a hotkey needs Cmd, Ctrl or Option", () => {

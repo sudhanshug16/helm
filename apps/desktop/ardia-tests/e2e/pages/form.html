@@ -1,0 +1,3 @@
+<!doctype html><title>Form</title><h1>Order</h1><button onclick="document.querySelector('#out').textContent='pressed '+(++window.n)">Count</button>
+<label>Name <input id=name></label><label>Size <select id=size><option value=s>Small<option value=l>Large</select></label>
+<button onclick="document.querySelector('#out').textContent=confirm('Send it?')?'sent':'kept'">Send</button><a href="login.html">Sign in</a><p id=out>nothing</p><script>window.n=0</script>

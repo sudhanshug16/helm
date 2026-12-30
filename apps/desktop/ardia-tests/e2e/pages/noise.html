@@ -1,0 +1,1 @@
+<!doctype html><title>Noise</title><canvas width=1400 height=900></canvas><script>const c=document.querySelector('canvas'),x=c.getContext('2d'),d=x.createImageData(1400,900);for(let i=0;i<d.data.length;i+=65536)crypto.getRandomValues(new Uint8Array(d.data.buffer,i,Math.min(65536,d.data.length-i)));for(let i=3;i<d.data.length;i+=4)d.data[i]=255;x.putImageData(d,0,0)</script>

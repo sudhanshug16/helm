@@ -1,0 +1,114 @@
+// The real Helm app beside a real Ardia: settings from a page, Ask Helm by hotkey, and links. (Setup: e2e-setup.mjs)
+import assert from "node:assert/strict";
+import { existsSync, readFileSync, renameSync, statSync } from "node:fs";
+import { ardia, cache, HELM, named, page, rpc, run, seed, sleep, suite, unread, until } from "./lib.mjs";
+const slot = Number(process.env.SLOT ?? 0), app = ardia(process.env.NAME ?? named("d1")), DEBUG = `http://127.0.0.1:${47248 + 10 * slot}`;
+const base = `${cache}/run`, runDir = `${base}/app${slot || ""}`, config = `${app.dir}/data/config`, PAGE = HELM.replace("127.0.0.1", "helm.localhost");
+const ids = await seed({ op: "ids" });
+
+/** Runs an expression in one of the app's own windows. */
+async function shell(expression, match = (item) => item.url.includes("/dist/background.html")) {
+  const target = (await (await fetch(`${DEBUG}/json`)).json()).find((item) => item.type === "page" && match(item));
+  if (!target) throw new Error("no such window");
+  const socket = new WebSocket(target.webSocketDebuggerUrl); await new Promise((done, bad) => { socket.onopen = done; socket.onerror = bad; });
+  const answer = await new Promise((done) => { socket.onmessage = (event) => done(JSON.parse(event.data)); socket.send(JSON.stringify({ id: 1, method: "Runtime.evaluate", params: { expression, returnByValue: true, awaitPromise: true } })); });
+  socket.close();
+  if (answer.result.exceptionDetails) throw new Error(answer.result.exceptionDetails.exception?.description ?? "failed");
+  return answer.result.result.value;
+}
+const click = (text) => `(() => { const b = [...document.querySelectorAll("button")].find((x) => x.textContent.trim() === ${JSON.stringify(text)} && !x.disabled); if (!b) return false; b.click(); return true; })()`;
+/** The app's own pages. Helm's interface must never be one of them. */
+const windows = async () => (await (await fetch(`${DEBUG}/json`)).json()).filter((item) => item.type === "page").map((item) => item.url.replace(/.*\/dist\//, "").replace(/[?#].*/, ""));
+const opened = () => { try { return readFileSync(`${runDir}/opened`, "utf8").trim().split("\n"); } catch { return []; } };
+const composer = (item) => item.url.startsWith("data:text/html");
+const link = async () => (await fetch(`${HELM}/api/desktop/status`)).json();
+/** The plugin talks to helmd. */
+const pluginIn = async () => (await rpc("browser.status")).chrome.sessions.some((item) => item.browser === "helm-ardia");
+const settingsTab = async () => (await app.tabs()).find((tab) => tab.url.includes("section:settings"));
+
+await suite([
+  ["the app starts without a window of Helm's, and adds Helm to Ardia by itself", async () => {
+    await until("added", () => existsSync(`${config}/plugins/helm/plugin.json`), 15000);
+    assert.equal(JSON.parse(readFileSync(`${config}/helm.json`, "utf8")).url, PAGE);
+    assert.ok((await windows()).every((page) => ["background.html", "setup.html"].includes(page)), String(await windows()));
+  }],
+  ["Ardia picks it up", async () => {
+    let live = false;
+    try { await until("without a restart", async () => (await pluginIn()), 4000); live = true; } catch { run("ardia-scratch", ["stop", app.name], { KEEPX: "1" }); run("ardia-scratch", ["start", app.name], { BARE: "1" }); await until("after a restart", async () => (await pluginIn()), 20000); }
+    await until("chats", async () => (await app.tabs()).filter((tab) => /#thread=/.test(tab.url)).length >= 4, 15000);
+    return live ? "without a restart" : "after restarting Ardia";
+  }],
+  ["Helm Settings opens as a page, and reads the app through the link", async () => {
+    await app.command("helm.settings"); const tab = await until("tab", settingsTab);
+    await until("connected", () => page(app, tab.id, "document.querySelector('[data-helm-app-panel]')?.dataset.helmAppPanel === 'ready'"), 15000); app.shot(`${app.dir}/f-settings.png`);
+  }],
+  ["its other pages work: permissions and dictation", async () => {
+    const tab = await settingsTab();
+    await page(app, tab.id, click("Permissions")); await until("permissions", () => page(app, tab.id, "document.querySelectorAll('[data-os-permission]').length === 5"));
+    assert.ok(!(await page(app, tab.id, "document.body.innerText")).includes("Site & Web App Permissions")); app.shot(`${app.dir}/f-permissions.png`);
+    await page(app, tab.id, click("Dictation")); await until("dictation", () => page(app, tab.id, "!!document.querySelector('[data-point-ask-settings]')")); await sleep(300); app.shot(`${app.dir}/f-dictation.png`);
+  }],
+  ["a page elsewhere on this computer cannot reach the app, nor can a Helm page without the key", async () => {
+    await app.call("new_tab", { url: "http://127.0.0.1:4391/mail.html" }); const other = await until("page", async () => (await app.tabs()).find((tab) => tab.title === "Mail"));
+    for (const url of [HELM, PAGE]) {
+      const answer = await page(app, other.id, `fetch(${JSON.stringify(`${url}/api/desktop/call`)}, { method: "POST", headers: { "x-helm-app-key": "x" }, body: '{"method":"pointAsk.start"}' }).then((r) => String(r.status), () => "blocked")`);
+      assert.ok(["blocked", "401", "403"].includes(answer), answer);
+    }
+    assert.equal(await page(app, other.id, "new Promise((done) => { addEventListener('message', (e) => e.data?.helmAppKey !== undefined && done('leaked')); postMessage('helm-app-key?', '*'); setTimeout(() => done('nothing'), 600); })"), "nothing");
+    const wrong = await page(app, (await settingsTab()).id, `fetch("/api/desktop/call", { method: "POST", headers: { "x-helm-app-key": "x" }, body: '{"method":"app.status"}' }).then(async (r) => r.status + (await r.json()).error)`);
+    assert.match(wrong, /^502.*Add Helm to Ardia again/); await app.call("close_tab", { tab: other.id });
+  }],
+  ["the Ask Helm hotkey is set from the page, and one without a modifier is refused", async () => {
+    const tab = (await settingsTab()).id;
+    const set = (shortcut) => page(app, tab, `(async () => { const key = await new Promise((done) => { addEventListener("message", (e) => e.data?.helmAppKey && done(e.data.helmAppKey)); postMessage("helm-app-key?", location.origin); }); const r = await fetch("/api/desktop/call", { method: "POST", headers: { "x-helm-app-key": key }, body: JSON.stringify({ method: "pointAsk.set", params: { enabled: true, shortcut: ${JSON.stringify(shortcut)} } }) }); return JSON.stringify(await r.json()); })()`);
+    assert.match(await set("E"), /key combination/); assert.match(await set("Shift+E"), /key combination/);
+    const answer = JSON.parse(await set("Control+J")); assert.equal(answer.result.registration.registered, true);
+  }],
+  ["the app's page in Ardia has no switch back to a window", async () => {
+    const tab = (await settingsTab()).id; await page(app, tab, click("General")); await sleep(300);
+    const text = await page(app, tab, "document.body.innerText"); assert.doesNotMatch(text, /Helm's (own )?window|instead of/i); app.shot(`${app.dir}/f-general.png`);
+    const key = `new Promise((done) => { addEventListener("message", (e) => e.data?.helmAppKey && done(e.data.helmAppKey)); postMessage("helm-app-key?", location.origin); })`;
+    const answer = await page(app, tab, `(async () => { const key = await ${key}; const r = await fetch("/api/desktop/call", { method: "POST", headers: { "x-helm-app-key": key }, body: '{"method":"app.setMode","params":{"ardia":false}}' }); return r.status; })()`);
+    assert.ok(answer >= 400, String(answer)); assert.deepEqual(await windows(), ["background.html"]);
+  }],
+  ["agents only get Ardia's tabs, never one of the app's", async () => {
+    const browsers = (await rpc("browser.status")).chrome.sessions.map((item) => item.browser);
+    assert.ok(browsers.includes("helm-ardia")); assert.ok(!browsers.includes("helm-electron"));
+  }],
+  ["a chat's new message stays unread while only the app's hidden page runs", async () => {
+    await seed({ op: "say", id: ids.budget, text: "One more thing." }); await sleep(1200); assert.ok(await unread(ids.budget) > 0);
+  }],
+  ["the hotkey asks over any app, and the chat opens in Ardia", async () => {
+    const before = new Set((await rpc("threads.list", { limit: 50, status: "active" })).items.map((item) => item.id));
+    const count = opened().length;
+    app.keys("ctrl", "j"); await until("composer", () => shell("!!document.querySelector('textarea, [contenteditable]')", composer)); await sleep(500); app.shot(`${app.dir}/f-ask.png`);
+    await shell("document.querySelector('textarea, [contenteditable]').focus()", composer); app.keys("h"); app.keys("i"); app.keys("Return");
+    const made = await until("chat", async () => (await rpc("threads.list", { limit: 50, status: "active" })).items.find((item) => !before.has(item.id)), 10000);
+    await until("on screen in Ardia", async () => (await app.active()).url.endsWith(`#thread=${made.id}`), 10000);
+    await until("composer gone", async () => { try { await shell("1", composer); return false; } catch { return true; } });
+    await until("Ardia brought forward", async () => opened().length > count); await sleep(1500); app.shot(`${app.dir}/f-asked.png`);
+    assert.equal((await app.chat(made.id)).length, 1); return `opened by ${opened().at(-1) === "open" ? "the plugin" : "its address"}`;
+  }],
+  ["opening Helm again, or starting it, goes to Ardia", async () => {
+    let count = opened().length; run("app-scratch", ["again"]); await until("Ardia", () => opened().length > count);
+    run("app-scratch", ["stop"]); await until("link gone", async () => !(await link()).connected); count = opened().length;
+    run("app-scratch", ["start", app.name]); await until("back", async () => (await link()).connected, 15000); await until("Ardia again", () => opened().length > count, 15000);
+    assert.deepEqual(await windows(), ["background.html"]);
+  }],
+  ["a chat link that starts Helm opens in Ardia", async () => {
+    run("app-scratch", ["stop"]); await app.call("activate_tab", { tab: (await app.tabs())[0].id }); run("app-scratch", ["start", app.name], { LINK: `helm://chat/thread/${ids.login}` });
+    await until("in Ardia", async () => (await app.active()).url.endsWith(`#thread=${ids.login}`), 15000); assert.equal((await app.chat(ids.login)).length, 1); assert.deepEqual(await until("windows", windows), ["background.html"]);
+  }],
+  ["links to an app of Helm's, a web page and Slack all go to Ardia", async () => {
+    const send = (url) => run("app-scratch", ["again"], { LINK: url });
+    send("helm://chat/studio/app_1"); await until("the app's tab", async () => /section:apps&bare=1#app=app_1$/.test((await app.active()).url));
+    for (const [url, expected] of [["https://example.com/a", /^open https:\/\/example\.com\/a$/]]) {
+      const count = opened().length; send(url); await until(url, () => opened().length > count); assert.match(opened().at(-1), expected);
+    }
+    assert.deepEqual(await windows(), ["background.html"]);
+  }],
+  ["with Ardia deleted, only the setup window opens", async () => {
+    run("app-scratch", ["stop"]); run("app-scratch", ["start", app.name], { NO_ARDIA: "1" });
+    await until("window", async () => (await windows()).includes("setup.html"), 20000); assert.deepEqual((await windows()).sort(), ["background.html", "setup.html"]);
+  }],
+], true);

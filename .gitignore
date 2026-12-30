@@ -44,6 +44,8 @@ apps/mobile/ios/
 *.apk
 *.aab
 
+__pycache__/
+
 # editors & OS
 .DS_Store
 .idea/

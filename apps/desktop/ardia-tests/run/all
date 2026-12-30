@@ -1,0 +1,20 @@
+#!/usr/bin/env bash
+# Fresh throwaway profiles, then every suite side by side. About half a minute.
+set -uo pipefail
+. "$(dirname -- "$0")/../tools/env.sh"; cd -- "$tests"
+ready
+b=d2${SLOT:+s$SLOT}
+for name in $a $b; do ardia-scratch stop $name & done; helmd-scratch stop; wait
+rm -rf "${run:?}/${a:?}/data" "${run:?}/${b:?}/data"
+pages
+helmd-scratch start | tail -1; ardia-scratch start $a; ardia-scratch start $b
+out=$(mktemp -d); trap 'rm -rf "$out"' EXIT
+pids=(); names=()
+go() { names+=("$1"); shift; "$@" >"$out/${#names[@]}" 2>&1 & pids+=($!); }
+go chats timeout 60 node e2e/e2e-chats.mjs
+go keys timeout 60 node e2e/e2e-keys.mjs
+bad=0; for i in "${!pids[@]}"; do wait "${pids[$i]}" || bad=1; echo "== ${names[$i]}"; cat "$out/$((i + 1))"; done
+plugin_quiet $a $b || bad=1
+# Left running, it would join the next test's helmd and be taken for that test's own Ardia.
+ardia-scratch stop $b
+exit $bad
