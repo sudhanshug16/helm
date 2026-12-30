@@ -7,11 +7,7 @@ import {
   GithubIntegrationConfigPatch,
   GithubIntegrationStatus,
   HelmStreamEvent,
-  HubWebhookSource,
-  HubWebhookSourceCreateInput,
-  HubWebhookSourceId,
-  HubWebhookSourceKind,
-  HubWebhookSourceUpdateInput,
+  HubWebhookId,
   isIdOf,
   mergeGithubIntegrationConfig,
   newId,
@@ -34,15 +30,15 @@ const NOW = "2026-12-26T12:00:00.000Z";
 describe("ThreadLink protocol contract", () => {
   test("ids use lnk_ and whs_ prefixes", () => {
     const lnk = newId("threadLink");
-    const whs = newId("hubWebhookSource");
+    const whs = newId("hubWebhook");
     expect(lnk.startsWith("lnk_")).toBe(true);
     expect(whs.startsWith("whs_")).toBe(true);
     expect(ThreadLinkId.safeParse(lnk).success).toBe(true);
-    expect(HubWebhookSourceId.safeParse(whs).success).toBe(true);
+    expect(HubWebhookId.safeParse(whs).success).toBe(true);
     expect(isIdOf("threadLink", lnk)).toBe(true);
-    expect(isIdOf("hubWebhookSource", whs)).toBe(true);
+    expect(isIdOf("hubWebhook", whs)).toBe(true);
     expect(ThreadLinkId.safeParse(whs).success).toBe(false);
-    expect(HubWebhookSourceId.safeParse(lnk).success).toBe(false);
+    expect(HubWebhookId.safeParse(lnk).success).toBe(false);
   });
 
   test("ThreadLinkKind accepts well-known kinds and custom snake_case / colon / dash kinds", () => {
@@ -166,14 +162,11 @@ describe("GitHub integration protocol contract", () => {
         enabled: true,
         authMode: "pat",
         tokenRef: "secret:github_pat",
-        hubWebhookSlug: "github-org",
         ignoreLogins: ["dependabot[bot]"],
       }),
     );
-    expect(patched.hubWebhookSlug).toBe("github-org");
     expect(patched.ignoreLogins).toEqual(["dependabot[bot]"]);
-    const cleared = mergeGithubIntegrationConfig(patched, { hubWebhookSlug: null, tokenRef: null });
-    expect(cleared.hubWebhookSlug).toBeUndefined();
+    const cleared = mergeGithubIntegrationConfig(patched, { tokenRef: null });
     expect(cleared.tokenRef).toBeUndefined();
 
     const status = GithubIntegrationStatus.parse({ configured: true, enabled: true, authSource: "gh", login: "octocat", watchedPrCount: 3 });
@@ -193,40 +186,14 @@ describe("GitHub integration protocol contract", () => {
   });
 });
 
-describe("HubWebhookSource protocol contract", () => {
-  test("source schema, create/update inputs, and hub.webhooks.* DaemonSystemMethods", () => {
-    expect(HubWebhookSourceKind.options).toEqual(["github", "slack", "generic"]);
-    const id = newId("hubWebhookSource");
-    const source = HubWebhookSource.parse({
-      id,
-      slug: "github-main",
-      name: "GitHub Main",
-      kind: "github",
-      scope: "shared",
-      userId: null,
-      hasSecret: true,
-      signatureHeader: null,
-      defaultTopic: "github",
-      linkKind: "github_pr",
-      externalIdPath: null,
-      enabled: true,
-      webhookUrl: "https://hub.example.com/webhooks/github-main",
-      createdAt: NOW,
-      updatedAt: NOW,
-    });
-    expect(source.hasSecret).toBe(true);
-    expect(source.kind).toBe("github");
-
-    expect(HubWebhookSourceCreateInput.parse({ name: "Linear", kind: "generic", linkKind: "linear_issue", externalIdPath: "data.identifier" }))
-      .toMatchObject({ name: "Linear", kind: "generic", scope: "personal", enabled: true });
-    expect(HubWebhookSourceCreateInput.safeParse({ name: "Bad", slug: "Bad Slug", kind: "generic" }).success).toBe(false);
-    expect(HubWebhookSourceUpdateInput.safeParse({ id }).success).toBe(false);
-    expect(HubWebhookSourceUpdateInput.parse({ id, enabled: false, secret: null })).toEqual({ id, enabled: false, secret: null });
-
-    expect(DaemonSystemMethods["hub.webhooks.list"].output.parse({ sources: [source] }).sources).toHaveLength(1);
-    expect(DaemonSystemMethods["hub.webhooks.create"].output.parse({ source, secret: "whsec_once" }).secret).toBe("whsec_once");
-    expect(DaemonSystemMethods["hub.webhooks.update"].output.parse({ source }).source.id).toBe(id);
-    expect(DaemonSystemMethods["hub.webhooks.delete"].input.parse({ id })).toEqual({ id });
-    expect(DaemonSystemMethods["hub.webhooks.delete"].output.parse({ deleted: true })).toEqual({ deleted: true });
+describe("Hub webhooks", () => {
+  test("nobody chooses an address, a scope or a secret; only Slack brings its own", () => {
+    const id = newId("hubWebhook"), create = (input: object) => DaemonSystemMethods["hub.webhooks.create"].input.safeParse(input);
+    expect(create({ name: "PRs", kind: "github", slug: "mine", scope: "shared", secret: "mine" }).data).toEqual({ name: "PRs", kind: "github" });
+    expect([{ name: "S", kind: "slack" }, { name: "S", kind: "github", slackSecret: "from-slack" }, { name: "", kind: "github" }].map((input) => create(input).success)).toEqual([false, false, false]);
+    expect(create({ name: "S", kind: "slack", slackSecret: "from-slack" }).success).toBe(true);
+    expect(DaemonSystemMethods["hub.webhooks.update"].input.safeParse({ id }).success).toBe(false);
+    const webhook = { id, name: "PRs", kind: "github", url: "https://hub.example.com/webhooks/x", enabled: true, defaultTopic: "", createdAt: NOW, updatedAt: NOW };
+    expect(DaemonSystemMethods["hub.webhooks.list"].output.parse({ webhooks: [{ ...webhook, secret: "leaked" }] })).toEqual({ webhooks: [webhook] } as never);
   });
 });

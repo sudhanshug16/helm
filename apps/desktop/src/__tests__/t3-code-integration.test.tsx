@@ -227,7 +227,7 @@ describe("Settings → Integrations", () => {
     const offHtml = renderToStaticMarkup(<IntegrationsSettings />);
     expect(offHtml).toContain("Event connectors");
     expect(offHtml).toContain("Routing rules");
-    expect(offHtml).toContain("Helm Hub webhooks");
+    expect(offHtml).toContain(">Webhooks<");
     expect(offHtml).not.toContain(">T3 Code<");
     expect(offHtml).not.toContain(">GitHub PRs<");
     expect(offHtml).not.toContain("Recent events");

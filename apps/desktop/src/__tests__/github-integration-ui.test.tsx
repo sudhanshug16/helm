@@ -6,13 +6,11 @@ import {
   GithubIntegrationStatus,
   newId,
   type ConnectorConfig,
-  type HubWebhookSource,
-  type HubWebhookSourceId,
+  type HubWebhook,
 } from "@helm/protocol";
 import { ConnectorEditor } from "../components/ConnectorForm";
 import {
   buildGithubPollingPatch,
-  findGithubWebhookSource,
   formatIgnoreLogins,
   GithubIntegrationPanel,
   githubStatusBadge,
@@ -33,19 +31,7 @@ const baseStatus = GithubIntegrationStatus.parse({
   watchedPrCount: 0,
 });
 
-const existingGithubWebhook: HubWebhookSource = {
-  id: newId("hubWebhookSource") as HubWebhookSourceId,
-  slug: "github-prs",
-  name: "GitHub PRs",
-  kind: "github",
-  scope: "shared",
-  hasSecret: true,
-  defaultTopic: "github",
-  enabled: true,
-  webhookUrl: "https://hub.example.com/webhooks/github-prs",
-  createdAt: "2026-12-26T08:00:00.000Z",
-  updatedAt: "2026-12-26T08:00:00.000Z",
-};
+const githubWebhook = { id: newId("hubWebhook"), name: "GitHub PRs", kind: "github", url: "https://hub.example.com/webhooks/x", enabled: true, defaultTopic: "", createdAt: "2026-12-26T08:00:00.000Z", updatedAt: "2026-12-26T08:00:00.000Z" } as HubWebhook;
 
 describe("GithubIntegrationPanel pure helpers", () => {
   test("parseIgnoreLogins & formatIgnoreLogins normalize and deduplicate logins", () => {
@@ -57,20 +43,13 @@ describe("GithubIntegrationPanel pure helpers", () => {
     expect(formatIgnoreLogins(["dependabot[bot]", "renovate[bot]"])).toBe("dependabot[bot], renovate[bot]");
   });
 
-  test("findGithubWebhookSource matches configured slug first then falls back to first github source", () => {
-    const slack: HubWebhookSource = { ...existingGithubWebhook, id: newId("hubWebhookSource") as HubWebhookSourceId, slug: "slack", kind: "slack" };
-    const otherGh: HubWebhookSource = { ...existingGithubWebhook, id: newId("hubWebhookSource") as HubWebhookSourceId, slug: "gh-alt", kind: "github" };
-    expect(findGithubWebhookSource([slack, otherGh, existingGithubWebhook], "github-prs")?.slug).toBe("github-prs");
-    expect(findGithubWebhookSource([slack, otherGh, existingGithubWebhook], "missing")?.slug).toBe("gh-alt");
-    expect(findGithubWebhookSource([slack])).toBeUndefined();
-  });
-
   test("githubStatusBadge summarizes webhook, polling, disabled, and error states", () => {
     expect(githubStatusBadge({ config: baseConfig, status: baseStatus })).toEqual({ label: "Not configured", tone: "quiet" });
-    expect(githubStatusBadge({ config: { ...baseConfig, enabled: true }, status: baseStatus }, existingGithubWebhook)).toEqual({
+    expect(githubStatusBadge({ config: { ...baseConfig, enabled: true }, status: baseStatus }, [githubWebhook])).toEqual({
       label: "Hub webhook",
       tone: "ok",
     });
+    expect(githubStatusBadge({ config: { ...baseConfig, enabled: true }, status: baseStatus }, [{ ...githubWebhook, enabled: false }, { ...githubWebhook, kind: "slack" }]).label).toBe("Enabled");
     expect(
       githubStatusBadge({
         config: { ...baseConfig, enabled: true },
@@ -96,33 +75,10 @@ describe("GithubIntegrationPanel pure helpers", () => {
 });
 
 describe("GithubIntegrationPanel SSR rendering", () => {
-  test("Hub-first layout shows 1-click Create GitHub Webhook button when none exists and copyable URL when configured", () => {
-    const emptyHtml = renderToStaticMarkup(
-      <GithubIntegrationPanel initial={{ config: baseConfig, status: baseStatus }} initialWebhooks={[]} />,
-    );
-    expect(emptyHtml).toContain("Helm Hub Durable Webhook");
-    expect(emptyHtml).toContain("Create GitHub Webhook on Helm Hub");
-    expect(emptyHtml).toContain("Enable GitHub PR watching");
-    expect(emptyHtml).toContain("Wake agent on PR comments &amp; reviews");
-    expect(emptyHtml).toContain("Auto-ship linked task on PR merge");
-    expect(emptyHtml).toContain("Wake agent on PR merge");
-    expect(emptyHtml).toContain("Fallback API Polling");
-    expect(emptyHtml).toMatch(/aria-expanded="false"[^>]*>.*Fallback API Polling/);
-
-    const withHookHtml = renderToStaticMarkup(
-      <GithubIntegrationPanel
-        initial={{
-          config: { ...baseConfig, enabled: true, hubWebhookSlug: "github-prs" },
-          status: { ...baseStatus, enabled: true, configured: true, watchedPrCount: 3 },
-        }}
-        initialWebhooks={[existingGithubWebhook]}
-      />,
-    );
-    expect(withHookHtml).toContain("https://hub.example.com/webhooks/github-prs");
-    expect(withHookHtml).toContain("Hub webhook");
-    expect(withHookHtml).toContain("HMAC signed");
-    expect(withHookHtml).toContain("3 watched PRs");
-    expect(withHookHtml).not.toContain("Create GitHub Webhook on Helm Hub");
+  test("shows what it does and what it watches", () => {
+    const html = renderToStaticMarkup(<GithubIntegrationPanel initial={{ config: baseConfig, status: { ...baseStatus, watchedPrCount: 3 } }} />);
+    for (const text of ["Enable GitHub PR watching", "Wake agent on PR comments &amp; reviews", "Auto-ship linked task on PR merge", "Wake agent on PR merge", "Fallback API Polling", "3 watched PRs", "application/json"]) expect(html).toContain(text);
+    expect(html).toMatch(/aria-expanded="false"[^>]*>.*Fallback API Polling/);
   });
 
   test("load errors on older pods render a calm optional fallback", () => {
@@ -141,50 +97,6 @@ describe("GithubIntegrationPanel DOM interactions", () => {
     await dom.cleanup();
   });
   afterAll(() => dom.restore());
-
-  test("1-click Create GitHub Webhook creates Hub source, binds config, and displays one-time HMAC secret", async () => {
-    const calls: { method: string; input: unknown }[] = [];
-    let currentConfig = { ...baseConfig };
-
-    renderState({
-      callSystem: (async (method: string, input: unknown) => {
-        calls.push({ method, input });
-        if (method === "hub.webhooks.create") {
-          return { source: existingGithubWebhook, secret: "whsec_github_once_123" };
-        }
-        if (method === "integrations.github.set") {
-          const { config } = input as { config: Partial<GithubIntegrationConfig> };
-          currentConfig = { ...currentConfig, ...config };
-          return {
-            config: currentConfig,
-            status: { ...baseStatus, enabled: currentConfig.enabled, configured: true, hubWebhookUrl: existingGithubWebhook.webhookUrl },
-          };
-        }
-        throw new Error(`unexpected ${method}`);
-      }) as unknown as HelmState["callSystem"],
-    });
-
-    const view = await dom.mount(
-      <GithubIntegrationPanel initial={{ config: baseConfig, status: baseStatus }} initialWebhooks={[]} />,
-    );
-
-    await click(button(view.container, "Create GitHub Webhook on Helm Hub"));
-    await act(async () => {
-      await Promise.resolve();
-    });
-
-    expect(calls[0]).toEqual({
-      method: "hub.webhooks.create",
-      input: { kind: "github", name: "GitHub PRs", scope: "shared", generateSecret: true },
-    });
-    expect(calls[1]).toEqual({
-      method: "integrations.github.set",
-      input: { config: { enabled: true, hubWebhookSlug: "github-prs" } },
-    });
-    expect(view.container.textContent).toContain("https://hub.example.com/webhooks/github-prs");
-    expect(view.container.textContent).toContain("whsec_github_once_123");
-    expect(view.container.querySelector('[aria-label="One-time webhook secret"]')).not.toBeNull();
-  });
 
   test("persists behavior toggles, ignored logins, and fallback API polling (save, test, poll)", async () => {
     const calls: { method: string; input: unknown }[] = [];
@@ -217,12 +129,13 @@ describe("GithubIntegrationPanel DOM interactions", () => {
         if (method === "integrations.github.poll") {
           return { checked: 4, delivered: 2, status: { ...snapshot.status, watchedPrCount: 4 } };
         }
+        if (method === "hub.webhooks.list") { calls.pop(); return { webhooks: [] }; }
         throw new Error(`unexpected ${method}`);
       }) as unknown as HelmState["callSystem"],
     });
 
     const view = await dom.mount(
-      <GithubIntegrationPanel initial={snapshot} initialWebhooks={[existingGithubWebhook]} defaultShowPolling />,
+      <GithubIntegrationPanel initial={snapshot} defaultShowPolling />,
     );
 
     // Toggle auto-ship off
@@ -277,7 +190,7 @@ describe("GithubIntegrationPanel DOM interactions", () => {
 });
 
 describe("ConnectorForm GitHub webhook URL fix", () => {
-  test("displays /api/webhooks/github (not /api/events/github) and recommends Helm Hub /webhooks/<slug>", () => {
+  test("displays /api/webhooks/github (not /api/events/github) and recommends a webhook on Helm Hub", () => {
     renderState({ origin: "http://127.0.0.1:4242" });
     const connector = {
       id: newId("connector"),
@@ -293,6 +206,6 @@ describe("ConnectorForm GitHub webhook URL fix", () => {
     const html = renderToStaticMarkup(<ConnectorEditor connector={connector} close={() => {}} />);
     expect(html).toContain("http://127.0.0.1:4242/api/webhooks/github");
     expect(html).not.toContain("/api/events/github");
-    expect(html).toContain("/webhooks/&lt;slug&gt;");
+    expect(html).toContain("Settings › Integrations › Webhooks");
   });
 });

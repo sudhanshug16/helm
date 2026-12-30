@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   ArrowUpRight, Camera, Check, ChevronDown, Circle, ClipboardCheck, Cloud, Copy, Eye, EyeOff, Flag, FolderOpen, GitBranch, Globe, KeyRound, LayoutTemplate, LogIn, Plus, PlugZap, RefreshCw, Route,
-  Server, ShieldCheck, TriangleAlert, Upload, WandSparkles, Webhook,
+  Server, ShieldCheck, TriangleAlert, Upload, WandSparkles,
 } from "lucide-react";
 import type {
   DaemonSystemOutput, HubCloudFolderStatus, HubCloudPod, HubCloudRegionInfo, HubConfigPatch, HubFleetSyncStatus, HubIdentity, HubMasterTemplate, HubStatus, HubTemplateApplyResult, HubTemplateChecklistItem, HubTemplateExportInclude,
@@ -522,7 +522,7 @@ export function HubTemplateSnapshotPanel({ api, hubUrl, isAdmin, connected, init
   </Panel>;
 }
 
-/** Settings → Helm Hub: connection, webhook URL, proxying, sync throttling, and issue reports. */
+/** Settings → Helm Hub: connection, proxying, sync throttling, and issue reports. */
 export function HubSettings({ initial, api: apiOverride }: {
   initial?: { status?: HubStatus; issues?: IssueReport[]; template?: HubTemplateState; templateApply?: HubTemplateApplyResult; snapshot?: SnapshotPanelInitial };
   api?: HubAutomationsApi;
@@ -839,15 +839,6 @@ export function HubSettings({ initial, api: apiOverride }: {
           </div>
         )}
         {filesStatus?.lastError && <p className="text-xs text-bad selectable">{filesStatus.lastError}</p>}
-      </div>
-    </Panel>
-
-    <Panel title="Universal Webhook URL" icon={Webhook}>
-      <div className="flex flex-col gap-2.5 p-4">
-        {identity?.webhookBaseUrl ? <>
-          <CopyField value={identity.webhookBaseUrl} label="webhook URL" />
-          <p className="text-xs text-fg-3">Append any path like <span className="font-mono text-fg-2">/noscrubs/scrubber.deactivated</span> to route events to your Automations. The path becomes the event topic (<span className="font-mono">noscrubs.scrubber.deactivated</span>) that webhook triggers match.</p>
-        </> : <p className="text-sm text-fg-3">Connect to Helm Hub to get your personal webhook URL. Any service can POST to it to wake your Automations.</p>}
       </div>
     </Panel>
 

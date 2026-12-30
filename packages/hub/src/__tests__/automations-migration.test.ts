@@ -26,7 +26,6 @@ describe("hub migration v6 (Apps & Automations naming)", () => {
   test("a fresh hub database uses automation names only", () => {
     const store = open(":memory:");
     expect(columns(store.raw, "hub_automation_runs")).toEqual(expect.arrayContaining(["automation_id", "automation_name"]));
-    expect(columns(store.raw, "hub_event_claims")).toContain("automation_id");
     expect(columns(store.raw, "hub_issues")).toContain("automation_id");
   });
 
@@ -71,10 +70,6 @@ describe("hub migration v6 (Apps & Automations naming)", () => {
     expect(store.listRuns({ automationId: "pr-triage", limit: 10 }).map((r) => [r.runId, r.automationId, r.automationName])).toEqual([
       ["run-old", "pr-triage", "PR triage"],
     ]);
-    // The existing claim still wins: another device cannot claim the same (automation, event).
-    expect(store.claimEvent({ automationId: "pr-triage", eventId: "evt-1", userId: "usr-2", deviceId: "dev-2" })).toMatchObject({
-      claimed: false, claimedByDeviceId: "dev-1",
-    });
     expect(store.getIssue("iss-old")).toMatchObject({ kind: "automation_bug", automationId: "pr-triage" });
     expect(store.getSetting<Record<string, unknown>>(MASTER_TEMPLATE_SETTING_KEY)?.value).toEqual({
       version: 1, pinnedSharedAutomations: ["pr-triage", "deploy-alert"],

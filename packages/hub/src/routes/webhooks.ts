@@ -1,26 +1,21 @@
 import { createHmac, randomBytes } from "node:crypto";
+import { HubWebhookCreateInputSchema, HubWebhookNewSecretInputSchema, HubWebhookUpdateInputSchema, type HubWebhookWithSecret } from "@helm/protocol";
 import { Hono, type Context } from "hono";
 import { z } from "zod";
-import { constantTimeEquals, isAdmin, type HubEnv, type Principal } from "../auth";
+import { constantTimeEquals, isAdmin, requireUser, type HubEnv } from "../auth";
 import { parseJsonBody, type HubContext } from "../context";
-import {
-  HUB_WEBHOOK_SLUG_RE,
-  toPublicWebhookSource,
-  type HubWebhookSourceRecord,
-} from "../db";
+import { toPublicWebhook, type HubWebhookRecord } from "../db";
 
 /**
- * Durable named webhook sources & public ingress:
+ * Each webhook belongs to one user, who alone sees and manages it (an admin may delete one):
+ *   GET    /api/webhooks
+ *   POST   /api/webhooks
+ *   PATCH  /api/webhooks/:id
+ *   POST   /api/webhooks/:id/secret
+ *   DELETE /api/webhooks/:id        (an admin may also give the address)
  *
- * Authenticated CRUD:
- *   GET    /api/webhook-sources
- *   POST   /api/webhook-sources
- *   PATCH  /api/webhook-sources/:id
- *   DELETE /api/webhook-sources/:id
- *
- * Public Durable Ingress (verified on Hub, queued in `hub_events` until pods claim):
- *   POST   /webhooks/:slug
- *   POST   /webhooks/:slug/*
+ * What a sender posts is checked against the webhook's secret and queued for that user's computers:
+ *   POST   /webhooks/<address>[/<topic/path>]
  */
 
 const SLACK_MAX_TIMESTAMP_SKEW_SEC = 300;
@@ -28,70 +23,24 @@ const TOPIC_SEGMENT_RE = /^[A-Za-z0-9._:@-]+$/;
 const HEADER_NAME_RE = /^[A-Za-z0-9-]+$/;
 const FORBIDDEN_PATH_SEGMENTS = new Set(["__proto__", "constructor", "prototype"]);
 
-/** Headers that must never be persisted into `hub_events.headers_json`. */
+/** Never kept with an event: credentials, plumbing, and our own `x-helm-*`, which only the Hub may set. */
 const DROPPED_HEADERS = new Set([
-  "authorization",
-  "cookie",
-  "proxy-authorization",
-  "x-api-key",
-  "x-goog-api-key",
-  "api-subscription-key",
-  "x-webhook-secret",
-  "host",
-  "connection",
-  "content-length",
-  "transfer-encoding",
-  "keep-alive",
+  "authorization", "cookie", "proxy-authorization", "x-api-key", "x-goog-api-key", "api-subscription-key", "x-webhook-secret",
+  "host", "connection", "content-length", "transfer-encoding", "keep-alive",
 ]);
 
-const WebhookKindSchema = z.enum(["github", "slack", "generic"]);
-const WebhookScopeSchema = z.enum(["personal", "shared"]);
+const CreateBodySchema = z.strictObject(HubWebhookCreateInputSchema.shape)
+  .superRefine((v, c) => { for (const issue of HubWebhookCreateInputSchema.safeParse(v).error?.issues ?? []) c.addIssue({ code: "custom", message: issue.message, path: issue.path as (string | number)[] }); })
+  .refine((v) => !v.externalIdPath || isSafeExternalIdPath(v.externalIdPath), "externalIdPath contains an invalid or forbidden segment")
+  .refine((v) => !v.signatureHeader || HEADER_NAME_RE.test(v.signatureHeader), "signatureHeader must be a valid HTTP header name")
+  .refine((v) => v.kind === "generic" || !(v.defaultTopic || v.linkKind || v.externalIdPath || v.signatureHeader), "only a generic webhook takes a topic, link or signature header");
+const UpdateBodySchema = z.strictObject(HubWebhookUpdateInputSchema.shape).omit({ id: true });
+const NewSecretBodySchema = z.strictObject(HubWebhookNewSecretInputSchema.shape).omit({ id: true });
 
-const OptionalTrimmedSlug = z.preprocess(
-  (v) => (typeof v === "string" && v.trim() === "" ? undefined : v),
-  z
-    .string()
-    .trim()
-    .toLowerCase()
-    .regex(HUB_WEBHOOK_SLUG_RE, "slug must match /^[a-z0-9][a-z0-9_-]{1,63}$/")
-    .optional(),
-);
+const makeSecret = (): string => `whsec_${randomBytes(24).toString("base64url")}`;
 
-const SafeExternalIdPathSchema = z
-  .string()
-  .trim()
-  .max(200)
-  .refine((p) => p === "" || isSafeExternalIdPath(p), "externalIdPath contains an invalid or forbidden segment");
-
-const SafeSignatureHeaderSchema = z
-  .string()
-  .trim()
-  .max(120)
-  .refine((h) => h === "" || HEADER_NAME_RE.test(h), "signatureHeader must be a valid HTTP header name");
-
-const CreateWebhookSourceBodySchema = z.object({
-  name: z.string().trim().min(1).max(120),
-  slug: OptionalTrimmedSlug,
-  kind: WebhookKindSchema,
-  scope: WebhookScopeSchema.optional(),
-  secret: z.string().max(512).optional(),
-  generateSecret: z.boolean().optional(),
-  signatureHeader: SafeSignatureHeaderSchema.optional(),
-  defaultTopic: z.string().trim().max(200).optional(),
-  linkKind: z.string().trim().max(64).optional(),
-  externalIdPath: SafeExternalIdPathSchema.optional(),
-  enabled: z.boolean().default(true),
-});
-
-const PatchWebhookSourceBodySchema = z.object({
-  name: z.string().trim().min(1).max(120).optional(),
-  enabled: z.boolean().optional(),
-  secret: z.string().max(512).nullable().optional(),
-  signatureHeader: SafeSignatureHeaderSchema.nullable().optional(),
-  defaultTopic: z.string().trim().max(200).optional(),
-  linkKind: z.string().trim().max(64).nullable().optional(),
-  externalIdPath: SafeExternalIdPathSchema.nullable().optional(),
-});
+/** The topic of a generic webhook that was given none. It stays when the webhook is renamed. */
+const topicOf = (name: string): string => `webhook.${name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "") || "event"}`;
 
 /** Check whether a dot-path is non-empty and free of prototype-pollution segments. */
 export function isSafeExternalIdPath(path: string): boolean {
@@ -104,27 +53,6 @@ export function isSafeExternalIdPath(path: string): boolean {
   }
   return true;
 }
-
-/** Auto-generate a valid webhook slug (`HUB_WEBHOOK_SLUG_RE`) from a human name. */
-export function slugifyWebhookName(name: string): string {
-  let base = name
-    .trim()
-    .toLowerCase()
-    .replace(/[^a-z0-9_-]+/g, "-")
-    .replace(/^[-_]+|[-_]+$/g, "")
-    .replace(/-{2,}/g, "-");
-  if (!base || !/^[a-z0-9]/.test(base)) {
-    base = `wh-${base.replace(/^[-_]+/, "")}`;
-  }
-  base = base.slice(0, 64).replace(/[-_]+$/g, "");
-  if (base.length < 2) {
-    base = `${base || "w"}-${randomBytes(3).toString("hex")}`;
-  }
-  return base;
-}
-
-/** Generate a cryptographically strong signing secret for a webhook source. */
-export const generateWebhookSecret = (): string => `whsec_${randomBytes(24).toString("base64url")}`;
 
 function hmacSha256Hex(secret: string, data: Uint8Array | string): string {
   return createHmac("sha256", secret).update(data).digest("hex");
@@ -251,7 +179,7 @@ function captureSafeHeaders(headers: Headers): Record<string, string> {
   const out: Record<string, string> = {};
   headers.forEach((value, name) => {
     const key = name.toLowerCase();
-    if (!DROPPED_HEADERS.has(key)) out[key] = value;
+    if (!DROPPED_HEADERS.has(key) && !key.startsWith("x-helm-")) out[key] = value;
   });
   return out;
 }
@@ -300,15 +228,14 @@ function parseGenericPayload(rawText: string, contentType: string): Record<strin
   }
 }
 
-function verifyBearerSecret(authHeader: string | null, secret: string): boolean {
-  if (!authHeader) return false;
-  const trimmed = authHeader.trim();
-  const spaceIdx = trimmed.search(/\s/);
-  if (spaceIdx <= 0) return false;
-  const scheme = trimmed.slice(0, spaceIdx).toLowerCase();
-  const token = trimmed.slice(spaceIdx).trim();
-  if (scheme !== "bearer" || !token) return false;
-  return constantTimeEquals(token, secret);
+/** The secret as a bearer token, or as the password of `https://any:<secret>@hub/...`. */
+function hasSecret(authorization: string | null, secret: string): boolean {
+  const [scheme, value] = (authorization ?? "").trim().split(/\s+/, 2);
+  if (!scheme || !value) return false;
+  if (scheme.toLowerCase() === "bearer") return constantTimeEquals(value, secret);
+  if (scheme.toLowerCase() !== "basic") return false;
+  const pair = Buffer.from(value, "base64").toString("utf8");
+  return constantTimeEquals(pair.slice(pair.indexOf(":") + 1), secret);
 }
 
 function verifyHmacHeader(headerValue: string | null, secret: string, rawBytes: Uint8Array, requireSha256Prefix: boolean): boolean {
@@ -332,304 +259,138 @@ function verifySlackSignature(headers: Headers, secret: string, rawBytes: Uint8A
   return constantTimeEquals(sigHeader.toLowerCase(), `v0=${digest.toLowerCase()}`);
 }
 
-function canManageSource(principal: Principal, source: HubWebhookSourceRecord): boolean {
-  if (isAdmin(principal)) return true;
-  return source.scope === "personal" && principal.kind === "user" && source.userId === principal.user.id;
+/** What one delivery means: an answer to give right away, or an event to queue. */
+type Taken = Response | { topic: string; source: string; linkKind: string; externalId: string | null; dedupeKey: string | null; payload: Record<string, unknown>; status: 200 | 202; /** The dedupe key of the same thing under another topic. */ otherCopy?: string };
+
+function takeGithub(c: Context, webhook: HubWebhookRecord, body: Uint8Array): Taken {
+  if (!verifyHmacHeader(c.req.header("x-hub-signature-256") ?? null, webhook.secret, body, true)) return c.json({ error: "invalid github webhook signature" }, 401);
+  const name = (c.req.header("x-github-event") ?? "").trim().toLowerCase() || "event";
+  if (name === "ping") return c.json({ ok: true, pong: true });
+  const payload = parseStrictJsonObject(new TextDecoder().decode(body), c.req.header("content-type") ?? "");
+  if (!payload) return c.json({ error: "invalid JSON payload" }, 400);
+  const action = typeof payload.action === "string" ? payload.action.trim().toLowerCase() : "";
+  const merged = name === "pull_request" && action === "closed" && asRecord(payload.pull_request)?.merged === true;
+  return {
+    topic: ["github", name, merged ? "merged" : action].filter(Boolean).join("."), source: "github", linkKind: "github_pr",
+    externalId: extractGithubPrExternalId(payload), dedupeKey: c.req.header("x-github-delivery") ?? null, payload, status: 202,
+  };
+}
+
+function takeSlack(c: Context, webhook: HubWebhookRecord, body: Uint8Array): Taken {
+  if (!verifySlackSignature(c.req.raw.headers, webhook.secret, body)) return c.json({ error: "invalid slack webhook signature" }, 401);
+  const payload = parseStrictJsonObject(new TextDecoder().decode(body), c.req.header("content-type") ?? "");
+  if (!payload) return c.json({ error: "invalid JSON payload" }, 400);
+  if (payload.type === "url_verification" && typeof payload.challenge === "string") return c.json({ challenge: payload.challenge });
+  const message = asRecord(payload.event);
+  const type = [message?.type, payload.type].find((v): v is string => typeof v === "string" && !!v.trim())?.trim() ?? "event";
+  // Slack sends a mention twice, as `message` and as `app_mention`, each with an id of its own. Both have their topic, and
+  // the second one names the first, so that one computer answers the two.
+  const twice = (type === "message" || type === "app_mention") && !message?.subtype && typeof message?.channel === "string" && typeof message.ts === "string";
+  const key = (of: string) => `${of}:${message!.channel}:${message!.ts}`;
+  return {
+    topic: `slack.${type}`, source: "slack", linkKind: "slack_thread", externalId: extractSlackExternalId(payload),
+    dedupeKey: twice ? key(type) : typeof payload.event_id === "string" ? payload.event_id : null, payload, status: 200,
+    ...(twice && { otherCopy: key(type === "message" ? "app_mention" : "message") }),
+  };
+}
+
+function takeGeneric(c: Context, webhook: HubWebhookRecord, body: Uint8Array): Taken {
+  const signature = c.req.header(webhook.signatureHeader ?? "x-helm-signature") ?? null;
+  if (!hasSecret(c.req.header("authorization") ?? null, webhook.secret) && !verifyHmacHeader(signature, webhook.secret, body, false)) {
+    return c.json({ error: "invalid webhook signature or authorization" }, 401);
+  }
+  const payload = parseGenericPayload(new TextDecoder().decode(body), c.req.header("content-type") ?? "");
+  const tail = new URL(c.req.url).pathname.split("/").slice(3).map((s) => { try { return decodeURIComponent(s); } catch { return s; } }).filter((s) => TOPIC_SEGMENT_RE.test(s));
+  const dedupeKey = ["idempotency-key", "x-delivery-id", "x-webhook-dedupe-key", "x-event-dedupe-key", "x-helm-dedupe-key"].map((name) => c.req.header(name)).find(Boolean) ?? null;
+  return {
+    topic: [webhook.defaultTopic, ...tail].join("."), source: "webhook", linkKind: webhook.linkKind ?? "webhook",
+    externalId: extractDotPath(payload, webhook.externalIdPath), dedupeKey, payload, status: 202,
+  };
 }
 
 export function webhookRoutes(ctx: HubContext): Hono<HubEnv> {
   const app = new Hono<HubEnv>();
+  const missing = (c: Context) => c.json({ error: "webhook not found" }, 404);
+  const reveal = (webhook: HubWebhookRecord): HubWebhookWithSecret =>
+    ({ webhook: toPublicWebhook(webhook, ctx.publicUrl), ...(webhook.kind !== "slack" && { secret: webhook.secret }) });
 
-  // -- authenticated CRUD ---------------------------------------------------
+  app.use("/api/webhooks/*", async (c, next) => { await next(); c.header("Cache-Control", "no-store"); });
 
-  app.get("/api/webhook-sources", ctx.auth.requireAuth(), (c) => {
-    const principal = c.get("principal");
-    const rows = isAdmin(principal)
-      ? ctx.store.listWebhookSources({ includeAll: true })
-      : ctx.store.listWebhookSources({ userId: principal.kind === "user" ? principal.user.id : null });
-    return c.json({ sources: rows.map((s) => toPublicWebhookSource(s, ctx.publicUrl)) });
+  app.get("/api/webhooks", ctx.auth.requireAuth(), (c) => {
+    const user = requireUser(c);
+    if (user instanceof Response) return user;
+    return c.json({ webhooks: ctx.store.listWebhooks(user.id).map((w) => toPublicWebhook(w, ctx.publicUrl)) });
   });
 
-  app.post("/api/webhook-sources", ctx.auth.requireAuth(), async (c) => {
-    const principal = c.get("principal");
-    const body = await parseJsonBody(c, CreateWebhookSourceBodySchema);
+  app.post("/api/webhooks", ctx.auth.requireAuth(), async (c) => {
+    const user = requireUser(c);
+    if (user instanceof Response) return user;
+    const body = await parseJsonBody(c, CreateBodySchema);
     if (!body.ok) return body.response;
-    const input = body.data;
-
-    const scope = input.scope ?? (principal.kind === "admin" ? "shared" : "personal");
-    if (scope === "shared" && !isAdmin(principal)) {
-      return c.json({ error: "admin access required for shared webhook sources" }, 403);
-    }
-    if (scope === "personal" && principal.kind === "admin") {
-      return c.json({ error: "personal webhook sources require a user API key (use scope 'shared' for the bootstrap admin key)" }, 403);
-    }
-
-    let slug: string;
-    if (input.slug) {
-      slug = input.slug;
-      if (ctx.store.getWebhookSourceBySlug(slug)) {
-        return c.json({ error: `a webhook source with slug '${slug}' already exists` }, 409);
-      }
-    } else {
-      const base = slugifyWebhookName(input.name);
-      slug = base;
-      if (ctx.store.getWebhookSourceBySlug(slug)) {
-        const suffix = randomBytes(3).toString("hex");
-        const trimmedBase = base.slice(0, Math.max(2, 64 - suffix.length - 1)).replace(/[-_]+$/g, "");
-        slug = `${trimmedBase || "wh"}-${suffix}`;
-      }
-    }
-
-    const rawSecret =
-      input.secret && input.secret.length > 0
-        ? input.secret
-        : input.generateSecret
-          ? generateWebhookSecret()
-          : null;
-
-    const created = ctx.store.createWebhookSource({
-      slug,
-      name: input.name,
-      kind: input.kind,
-      scope,
-      userId: scope === "personal" && principal.kind === "user" ? principal.user.id : null,
-      secret: rawSecret,
-      signatureHeader: input.signatureHeader || null,
-      defaultTopic: input.defaultTopic ?? "",
-      linkKind: input.linkKind || null,
-      externalIdPath: input.externalIdPath || null,
-      enabled: input.enabled,
-    });
-
-    return c.json(
-      {
-        source: toPublicWebhookSource(created, ctx.publicUrl),
-        ...(rawSecret ? { secret: rawSecret } : {}),
-      },
-      201,
-    );
+    const { slackSecret, ...input } = body.data;
+    return c.json(reveal(ctx.store.createWebhook({
+      ...input, userId: user.id, secret: slackSecret ?? makeSecret(),
+      signatureHeader: input.signatureHeader?.toLowerCase(),
+      ...(input.kind === "generic" && { defaultTopic: input.defaultTopic || topicOf(input.name) }),
+    })), 201);
   });
 
-  app.patch("/api/webhook-sources/:id", ctx.auth.requireAuth(), async (c) => {
-    const principal = c.get("principal");
-    const existing = ctx.store.getWebhookSourceById(c.req.param("id"));
-    if (!existing) return c.json({ error: "webhook source not found" }, 404);
-    if (!canManageSource(principal, existing)) return c.json({ error: "forbidden" }, 403);
-
-    const body = await parseJsonBody(c, PatchWebhookSourceBodySchema);
+  app.patch("/api/webhooks/:id", ctx.auth.requireAuth(), async (c) => {
+    const user = requireUser(c);
+    if (user instanceof Response) return user;
+    const body = await parseJsonBody(c, UpdateBodySchema);
     if (!body.ok) return body.response;
-    const patch = body.data;
-
-    const updated = ctx.store.updateWebhookSource(existing.id, {
-      name: patch.name,
-      enabled: patch.enabled,
-      secret: patch.secret,
-      signatureHeader: patch.signatureHeader,
-      defaultTopic: patch.defaultTopic,
-      linkKind: patch.linkKind,
-      externalIdPath: patch.externalIdPath,
-    });
-    return c.json({ source: updated ? toPublicWebhookSource(updated, ctx.publicUrl) : null });
+    const webhook = ctx.store.updateWebhook(user.id, c.req.param("id"), body.data);
+    return webhook ? c.json({ webhook: toPublicWebhook(webhook, ctx.publicUrl) }) : missing(c);
   });
 
-  app.delete("/api/webhook-sources/:id", ctx.auth.requireAuth(), (c) => {
+  app.post("/api/webhooks/:id/secret", ctx.auth.requireAuth(), async (c) => {
+    const user = requireUser(c);
+    if (user instanceof Response) return user;
+    const body = await parseJsonBody(c, NewSecretBodySchema);
+    if (!body.ok) return body.response;
+    const current = ctx.store.getWebhook(user.id, c.req.param("id"));
+    if (!current) return missing(c);
+    if ((current.kind === "slack") !== (body.data.slackSecret !== undefined)) return c.json({ error: "a Slack webhook, and only that, takes Slack's signing secret" }, 400);
+    return c.json(reveal(ctx.store.updateWebhook(user.id, current.id, { secret: body.data.slackSecret ?? makeSecret() })!));
+  });
+
+  app.delete("/api/webhooks/:id", ctx.auth.requireAuth(), (c) => {
     const principal = c.get("principal");
-    const existing = ctx.store.getWebhookSourceById(c.req.param("id"));
-    if (!existing) return c.json({ error: "webhook source not found" }, 404);
-    if (!canManageSource(principal, existing)) return c.json({ error: "forbidden" }, 403);
-
-    ctx.store.deleteWebhookSource(existing.id);
-    return c.json({ ok: true });
+    const id = c.req.param("id");
+    const deleted = isAdmin(principal) || principal.kind === "admin" ? ctx.store.deleteAnyWebhook(id) : ctx.store.deleteWebhook(principal.user.id, id);
+    return deleted ? c.json({ ok: true }) : missing(c);
   });
 
-  // -- public durable ingress -----------------------------------------------
-
-  async function handleIngress(c: Context<HubEnv>) {
-    const rawSlugParam = c.req.param("slug") ?? "";
-    const slug = rawSlugParam.trim().toLowerCase();
-    const source = slug ? ctx.store.getWebhookSourceBySlug(slug) : null;
-    if (!source || !source.enabled) {
-      return c.json({ error: "unknown webhook" }, 404);
-    }
-
-    if (source.scope === "personal") {
-      const owner = source.userId ? ctx.store.getUser(source.userId) : null;
-      if (!owner || owner.disabled) {
-        return c.json({ error: "unknown webhook" }, 404);
-      }
-    }
-
-    const rawBytes = await readRawBody(c.req.raw, ctx.maxWebhookBytes);
-    if (rawBytes === "too_large") {
-      return c.json({ error: `payload exceeds ${ctx.maxWebhookBytes} bytes` }, 413);
-    }
-    const rawText = new TextDecoder().decode(rawBytes);
-    const contentType = c.req.header("content-type") ?? "";
-    const targetUserId = source.scope === "shared" ? null : source.userId;
-
-    // 1. GitHub
-    if (source.kind === "github") {
-      if (source.secret && !verifyHmacHeader(c.req.header("x-hub-signature-256") ?? null, source.secret, rawBytes, true)) {
-        return c.json({ error: "invalid github webhook signature" }, 401);
-      }
-
-      const ghEvent = (c.req.header("x-github-event") ?? "").trim().toLowerCase();
-      const ghDelivery = (c.req.header("x-github-delivery") ?? "").trim();
-
-      if (ghEvent === "ping") {
-        return c.json({ ok: true, pong: true }, 200);
-      }
-
-      const payload = parseStrictJsonObject(rawText, contentType);
-      if (!payload) {
-        return c.json({ error: "invalid JSON payload" }, 400);
-      }
-
-      const action = typeof payload.action === "string" ? payload.action.trim().toLowerCase() : "";
-      const pr = asRecord(payload.pull_request);
-      const eventName = ghEvent || "event";
-      const topic =
-        eventName === "pull_request" && action === "closed" && pr?.merged === true
-          ? "github.pull_request.merged"
-          : action
-            ? `github.${eventName}.${action}`
-            : `github.${eventName}`;
-
-      const externalId = extractGithubPrExternalId(payload);
-      const headers = captureSafeHeaders(c.req.raw.headers);
-      headers["x-helm-webhook-slug"] = source.slug;
-      headers["x-helm-webhook-kind"] = "github";
-      headers["x-helm-link-kind"] = source.linkKind || "github_pr";
-      if (externalId) headers["x-helm-external-id"] = externalId;
-      if (ghEvent) headers["x-github-event"] = ghEvent;
-      if (ghDelivery) headers["x-github-delivery"] = ghDelivery;
-
-      const { event, duplicate } = ctx.store.enqueueEvent({
-        userId: targetUserId,
-        scope: source.scope,
-        topic: topic.slice(0, 200),
-        source: "github",
-        sourceId: source.id,
-        payload,
-        headers,
-        dedupeKey: ghDelivery ? ghDelivery.slice(0, 200) : null,
-      });
-
-      return c.json({ ok: true, queued: true, deduped: duplicate, eventId: event.id, seq: event.seq, topic: event.topic }, 202);
-    }
-
-    // 2. Slack Events API
-    if (source.kind === "slack") {
-      if (source.secret && !verifySlackSignature(c.req.raw.headers, source.secret, rawBytes)) {
-        return c.json({ error: "invalid slack webhook signature" }, 401);
-      }
-
-      const payload = parseStrictJsonObject(rawText, contentType);
-      if (!payload) {
-        return c.json({ error: "invalid JSON payload" }, 400);
-      }
-
-      if (payload.type === "url_verification" && typeof payload.challenge === "string") {
-        return c.json({ challenge: payload.challenge }, 200);
-      }
-
-      const evObj = asRecord(payload.event);
-      const eventType =
-        typeof evObj?.type === "string" && evObj.type.trim()
-          ? evObj.type.trim()
-          : typeof payload.type === "string" && payload.type.trim()
-            ? payload.type.trim()
-            : "event";
-      const topic = `slack.${eventType}`.slice(0, 200);
-      const externalId = extractSlackExternalId(payload);
-
-      const headers = captureSafeHeaders(c.req.raw.headers);
-      headers["x-helm-webhook-slug"] = source.slug;
-      headers["x-helm-webhook-kind"] = "slack";
-      headers["x-helm-link-kind"] = source.linkKind || "slack_thread";
-      if (externalId) headers["x-helm-external-id"] = externalId;
-
-      const dedupeKey =
-        typeof payload.event_id === "string" && payload.event_id.trim()
-          ? payload.event_id.trim().slice(0, 200)
-          : null;
-
-      const { event, duplicate } = ctx.store.enqueueEvent({
-        userId: targetUserId,
-        scope: source.scope,
-        topic,
-        source: "slack",
-        sourceId: source.id,
-        payload,
-        headers,
-        dedupeKey,
-      });
-
-      return c.json({ ok: true, queued: true, deduped: duplicate, eventId: event.id, seq: event.seq, topic: event.topic }, 200);
-    }
-
-    // 3. Generic Webhook Source
-    if (source.secret) {
-      const sigHeader = source.signatureHeader || "x-helm-signature";
-      const bearerOk = verifyBearerSecret(c.req.header("authorization") ?? null, source.secret);
-      const hmacOk = verifyHmacHeader(c.req.header(sigHeader) ?? null, source.secret, rawBytes, false);
-      if (!bearerOk && !hmacOk) {
-        return c.json({ error: "invalid webhook signature or authorization" }, 401);
-      }
-    }
-
-    const payload = parseGenericPayload(rawText, contentType);
-
-    const url = new URL(c.req.url);
-    const segmentsAfterWebhooks = url.pathname.replace(/^\/webhooks\//, "").split("/");
-    const subSegments = segmentsAfterWebhooks
-      .slice(1)
-      .map((s) => {
-        try {
-          return decodeURIComponent(s);
-        } catch {
-          return s;
-        }
-      })
-      .filter((s) => s.length > 0 && TOPIC_SEGMENT_RE.test(s));
-
-    const baseTopic = source.defaultTopic || `webhook.${source.slug}`;
-    const topic = (subSegments.length > 0 ? `${baseTopic}.${subSegments.join(".")}` : baseTopic).slice(0, 200);
-
-    const extracted = extractDotPath(payload, source.externalIdPath);
-    const headers = captureSafeHeaders(c.req.raw.headers);
-    headers["x-helm-webhook-slug"] = source.slug;
-    headers["x-helm-webhook-kind"] = "generic";
-    headers["x-helm-link-kind"] = source.linkKind || "webhook";
-    headers["x-helm-external-id"] = extracted || source.slug;
-
-    const dedupeKey =
-      (
-        c.req.header("idempotency-key") ??
-        c.req.header("x-delivery-id") ??
-        c.req.header("x-webhook-dedupe-key") ??
-        c.req.header("x-event-dedupe-key") ??
-        c.req.header("x-helm-dedupe-key")
-      )
-        ?.trim()
-        .slice(0, 200) || null;
-
+  const receive = async (c: Context<HubEnv>) => {
+    const webhook = ctx.store.getWebhookByAddress(c.req.param("address") ?? "");
+    if (!webhook) return c.json({ error: "unknown webhook" }, 404);
+    const body = await readRawBody(c.req.raw, ctx.maxWebhookBytes);
+    if (body === "too_large") return c.json({ error: `payload exceeds ${ctx.maxWebhookBytes} bytes` }, 413);
+    const taken = { github: takeGithub, slack: takeSlack, generic: takeGeneric }[webhook.kind](c, webhook, body);
+    if (taken instanceof Response) return taken;
+    const other = taken.otherCopy && ctx.store.findEvent(webhook.id, taken.otherCopy);
     const { event, duplicate } = ctx.store.enqueueEvent({
-      userId: targetUserId,
-      scope: source.scope,
-      topic,
-      source: source.slug,
-      sourceId: source.id,
-      payload,
-      headers,
-      dedupeKey,
+      userId: webhook.userId,
+      webhookId: webhook.id,
+      topic: taken.topic.slice(0, 200),
+      source: taken.source,
+      payload: taken.payload,
+      headers: {
+        ...captureSafeHeaders(c.req.raw.headers),
+        "x-helm-webhook-id": webhook.id,
+        "x-helm-webhook-name": webhook.name,
+        "x-helm-webhook-kind": webhook.kind,
+        "x-helm-link-kind": taken.linkKind,
+        ...(taken.externalId && { "x-helm-external-id": taken.externalId }),
+        ...(other && { "x-helm-same-as": other.id }),
+      },
+      dedupeKey: taken.dedupeKey?.trim().slice(0, 200) || null,
     });
-
-    return c.json({ ok: true, queued: true, deduped: duplicate, eventId: event.id, seq: event.seq, topic: event.topic }, 202);
-  }
-
-  app.post("/webhooks/:slug", handleIngress);
-  app.post("/webhooks/:slug/*", handleIngress);
+    return c.json({ ok: true, deduped: duplicate, eventId: event.id, topic: event.topic }, taken.status);
+  };
+  app.post("/webhooks/:address", receive);
+  app.post("/webhooks/:address/*", receive);
 
   return app;
 }

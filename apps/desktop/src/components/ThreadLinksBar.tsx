@@ -16,7 +16,7 @@ import {
 import { useShallow } from "zustand/react/shallow";
 import {
   THREAD_LINK_KIND_REGEX,
-  type HubWebhookSource,
+  type HubWebhook,
   type TaskId,
   type ThreadId,
   type ThreadLink,
@@ -86,7 +86,7 @@ export interface ThreadLinksBarProps {
   align?: "left" | "right";
   className?: string;
   /** Optional preloaded Hub webhook sources (used in tests). */
-  initialHubSources?: HubWebhookSource[];
+  initialHubSources?: HubWebhook[];
   /** Open the attach popover on initial render (used in tests). */
   defaultOpen?: boolean;
 }
@@ -420,9 +420,9 @@ export function ThreadLinksBar({
   const [quickInput, setQuickInput] = useState("");
   const [quickTitle, setQuickTitle] = useState("");
 
-  const [hubSources, setHubSources] = useState<HubWebhookSource[] | undefined>(initialHubSources);
+  const [hubSources, setHubSources] = useState<HubWebhook[] | undefined>(initialHubSources);
   const [hubLoading, setHubLoading] = useState(false);
-  const [hubUnavailable, setHubUnavailable] = useState(false);
+  const [hubError, setHubError] = useState<string>();
   const [selectedWebhookId, setSelectedWebhookId] = useState("");
   const [webhookExternalId, setWebhookExternalId] = useState("");
   const [webhookTitle, setWebhookTitle] = useState("");
@@ -496,18 +496,18 @@ export function ThreadLinksBar({
     if (!open || tab !== "webhook" || initialHubSources !== undefined) return;
     const controller = new AbortController();
     setHubLoading(true);
-    setHubUnavailable(false);
+    setHubError(undefined);
     void callSystem("hub.webhooks.list", {}, controller.signal)
       .then((res) => {
         if (controller.signal.aborted) return;
-        const list = Array.isArray(res?.sources) ? res.sources : [];
+        const list = res.webhooks;
         setHubSources(list);
-        setHubUnavailable(false);
+        setHubError(undefined);
       })
-      .catch(() => {
+      .catch((reason: unknown) => {
         if (controller.signal.aborted) return;
         setHubSources([]);
-        setHubUnavailable(true);
+        setHubError(errorText(reason));
       })
       .finally(() => {
         if (!controller.signal.aborted) setHubLoading(false);
@@ -586,36 +586,23 @@ export function ThreadLinksBar({
   const handleWebhookSubmit = (event: React.FormEvent) => {
     event.preventDefault();
     const ext = webhookExternalId.trim();
-    if (selectedSource) {
-      const kind = selectedSource.linkKind ?? (selectedSource.kind === "slack" ? "slack_thread" : selectedSource.kind === "github" ? "github_pr" : "webhook");
-      if (!developerMode && isDeveloperOnlyLinkKind(kind)) {
-        setFormError("Enable Developer Mode to attach GitHub PR links.");
-        return;
-      }
-      const externalId = ext || selectedSource.slug;
-      const title = webhookTitle.trim() || (ext ? `${selectedSource.name} · ${ext}` : selectedSource.name);
-      setFormError(undefined);
-      attachLink({
-        threadId,
-        kind,
-        externalId,
-        title,
-        url: selectedSource.webhookUrl,
-        watchEnabled: true,
-        meta: { hubWebhookSlug: selectedSource.slug, hubWebhookSourceId: selectedSource.id },
-      });
+    if (!selectedSource) return;
+    const about = selectedSource.linkKind ?? (selectedSource.kind === "slack" ? "slack_thread" : selectedSource.kind === "github" ? "github_pr" : undefined);
+    // Without an id the chat gets everything this webhook takes in, which only one of any other sender can be asked for.
+    if (!ext && selectedSource.kind !== "generic") {
+      setFormError(selectedSource.kind === "github" ? "Enter the pull request, such as owner/repo#123." : "Enter the Slack thread, such as C0123:1700000100.000200.");
       return;
     }
-    if (!ext) {
-      setFormError("Select a Hub webhook source or enter a webhook slug / external ID.");
+    if (ext && selectedSource.kind === "generic" && !(selectedSource.linkKind && selectedSource.externalIdPath)) {
+      setFormError("This webhook doesn’t say what its events are about. Leave the id empty to get all of them.");
       return;
     }
     setFormError(undefined);
     attachLink({
       threadId,
-      kind: "webhook",
-      externalId: ext,
-      ...(webhookTitle.trim() ? { title: webhookTitle.trim() } : {}),
+      kind: ext ? about! : "webhook",
+      externalId: ext || selectedSource.id,
+      title: webhookTitle.trim() || (ext ? `${selectedSource.name} · ${ext}` : selectedSource.name),
       watchEnabled: true,
     });
   };
@@ -788,9 +775,9 @@ export function ThreadLinksBar({
                 </div>
               ) : selectableHubSources.length > 0 ? (
                 <label className="label">
-                  Helm Hub webhook source
+                  Webhook
                   <select
-                    aria-label="Helm Hub webhook source"
+                    aria-label="Webhook"
                     className="field text-xs"
                     value={selectedWebhookId}
                     onChange={(e) => {
@@ -798,26 +785,23 @@ export function ThreadLinksBar({
                       setFormError(undefined);
                     }}
                   >
-                    <option value="">Choose a Hub webhook…</option>
+                    <option value="">Choose a webhook…</option>
                     {selectableHubSources.map((src) => (
                       <option key={src.id} value={src.id}>
-                        {src.name} (/webhooks/{src.slug}
-                        {src.linkKind ? ` → ${src.linkKind}` : ""})
+                        {src.name}{src.linkKind ? ` (${src.linkKind})` : ""}
                       </option>
                     ))}
                   </select>
                 </label>
               ) : (
                 <p className="text-2xs text-fg-3">
-                  {hubUnavailable
-                    ? "Helm Hub isn’t connected — enter a webhook slug or external ID manually."
-                    : "No enabled Hub webhooks yet. Create one in Settings → Integrations, or enter a slug below."}
+                  {hubError ?? "No webhooks yet. Add one in Settings › Integrations."}
                 </p>
               )}
               <label className="label">
-                {selectedSource?.externalIdPath ? "Object / external ID" : "Webhook slug or external ID"}
+                <span>Only about this id{selectedSource?.kind === "generic" ? <span className="text-2xs font-normal text-fg-3"> optional</span> : null}</span>
                 <input
-                  aria-label="Webhook slug or external ID"
+                  aria-label="Only about this id"
                   className="field font-mono text-xs"
                   spellCheck={false}
                   value={webhookExternalId}
@@ -825,7 +809,7 @@ export function ThreadLinksBar({
                     setWebhookExternalId(e.target.value);
                     setFormError(undefined);
                   }}
-                  placeholder={selectedSource ? selectedSource.slug : "billing-events"}
+                  placeholder={selectedSource?.kind === "github" ? "owner/repo#123" : selectedSource?.kind === "slack" ? "C0123:1700000100.000200" : "ENG-42"}
                 />
               </label>
               <label className="label">
@@ -850,7 +834,7 @@ export function ThreadLinksBar({
                 <button
                   type="submit"
                   className="btn btn-primary h-7 px-2.5 text-xs"
-                  disabled={action.busy || (!selectedSource && !webhookExternalId.trim())}
+                  disabled={action.busy || !selectedSource}
                 >
                   {action.busy && <Spinner size={11} className="text-primary-ink" />} Attach webhook
                 </button>

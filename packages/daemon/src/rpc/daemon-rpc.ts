@@ -318,13 +318,11 @@ export const DaemonMethods = {
   "hub.template.apply": system(DaemonSystemMethods["hub.template.apply"], async (p, d) => ({ result: await d.hubTemplateApply(p) })),
   "hub.template.export": system(DaemonSystemMethods["hub.template.export"], (p, d) => d.hubTemplateExport(p)),
   "hub.template.publish": system(DaemonSystemMethods["hub.template.publish"], async (p, d) => ({ template: await d.hubTemplatePublish(p.template) })),
-  "hub.webhooks.list": system(DaemonSystemMethods["hub.webhooks.list"], (_p, d) => d.hubClient.listWebhookSources()),
-  "hub.webhooks.create": system(DaemonSystemMethods["hub.webhooks.create"], (p, d) => d.hubClient.createWebhookSource(p)),
-  "hub.webhooks.update": system(DaemonSystemMethods["hub.webhooks.update"], (p, d) => {
-    const { id, ...patch } = p;
-    return d.hubClient.updateWebhookSource(id, patch);
-  }),
-  "hub.webhooks.delete": system(DaemonSystemMethods["hub.webhooks.delete"], (p, d) => d.hubClient.deleteWebhookSource(p.id)),
+  "hub.webhooks.list": system(DaemonSystemMethods["hub.webhooks.list"], (_p, d) => d.hubClient.listWebhooks()),
+  "hub.webhooks.create": system(DaemonSystemMethods["hub.webhooks.create"], (p, d) => d.hubClient.createWebhook(p)),
+  "hub.webhooks.update": system(DaemonSystemMethods["hub.webhooks.update"], (p, d) => d.hubClient.updateWebhook(p)),
+  "hub.webhooks.newSecret": system(DaemonSystemMethods["hub.webhooks.newSecret"], (p, d) => d.hubClient.newWebhookSecret(p)),
+  "hub.webhooks.delete": system(DaemonSystemMethods["hub.webhooks.delete"], (p, d) => d.hubClient.deleteWebhook(p.id)),
   "hub.cloud.status": system(DaemonSystemMethods["hub.cloud.status"], (_p, d) => d.hubClient.getCloudPodStatus()),
   "hub.cloud.ensure": system(DaemonSystemMethods["hub.cloud.ensure"], (p, d) => d.hubClient.ensureCloudPod(p)),
   "hub.cloud.restart": system(DaemonSystemMethods["hub.cloud.restart"], (_p, d) => d.hubClient.restartCloudPod()),

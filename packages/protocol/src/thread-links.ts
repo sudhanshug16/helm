@@ -31,7 +31,7 @@ export const ThreadLink = z.object({
   id: ThreadLinkId,
   threadId: ThreadId,
   kind: ThreadLinkKind,
-  /** Canonical external key, e.g. `owner/repo#5307`, `<srv>:<t3Id>`, `<channel>:<ts>`, webhook slug, or URL. */
+  /** Canonical external key, e.g. `owner/repo#5307`, `<srv>:<t3Id>`, `<channel>:<ts>`, a Hub webhook's id, or URL. */
   externalId: z.string().trim().min(1).max(512),
   url: z.string().trim().min(1).max(2048).optional(),
   title: z.string().max(500).default(""),

@@ -21,16 +21,12 @@ export type AutomationScope = z.infer<typeof AutomationScopeSchema>;
 export const AutomationUiModeSchema = z.enum(["structured", "sandbox"]);
 export type AutomationUiMode = z.infer<typeof AutomationUiModeSchema>;
 
-export const AutomationWebhookDedupeSchema = z.enum(["per_user", "once_globally"]);
-export type AutomationWebhookDedupe = z.infer<typeof AutomationWebhookDedupeSchema>;
-
 export const AutomationTriggerSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("manual") }),
   z.object({
     kind: z.literal("webhook"),
-    /** Glob over hub event topics (e.g. `github.pull_request.*`). */
+    /** Glob over the topics of the user's own Hub events (e.g. `github.pull_request.*`). Runs once per event. */
     topicPattern: z.string().min(1),
-    dedupe: AutomationWebhookDedupeSchema.default("per_user"),
   }),
   z.object({
     kind: z.literal("cron"),

@@ -535,7 +535,7 @@ export const SETTINGS_TABS = [
   { id: "dictation", label: "Dictation", icon: Mic, description: "System-wide voice-to-text, smart cleanup, personal dictionary, and crash-safe recording recovery." },
   { id: "browser", label: "Browser", icon: Globe, description: "Pre-installed uBlock Origin, Chrome extensions, search engine, bookmarks, and browsing data." },
   { id: "pods", label: "Pods & Mesh", icon: Server, description: "Paired pods, mesh sync, and browser routing." },
-  { id: "hub", label: "Helm Hub", icon: Cloud, description: "Team server: API key, universal webhooks, LLM / dictation proxy, shared scripts, and issue reports." },
+  { id: "hub", label: "Helm Hub", icon: Cloud, description: "Team server: API key, LLM / dictation proxy, shared scripts, and issue reports." },
   { id: "integrations", label: "Integrations", icon: Plug, description: "Event connectors, routing rules, pending events, and MCP servers." },
   { id: "skills", label: "Skills", icon: BookOpen, description: "On-demand runbooks Helm reads when a task matches, including the built-in browser, builder and general worker skills." },
   { id: "harnesses", label: "Harnesses & Runs", icon: Bot, description: "Helm's internal model, local ACP harnesses, run registry, and token spend." },
@@ -587,7 +587,7 @@ export function SettingsLayout({ tab, onSelect }: { tab: SettingsTab; onSelect: 
   }, [developerMode, tab, onSelect]);
   const current = visibleTabs.find((item) => item.id === tab) ?? visibleTabs[0]!;
   const currentDescription = current.id === "integrations" && !developerMode
-    ? "Event connectors, routing rules, Helm Hub webhooks, and Slack workspaces."
+    ? "Event connectors, routing rules, webhooks, and Slack workspaces."
     : current.id === "secrets" && !developerMode
       ? "Pending secret requests and write-only pod secrets."
       : isBrowserTab() ? IN_ARDIA[current.id] ?? current.description

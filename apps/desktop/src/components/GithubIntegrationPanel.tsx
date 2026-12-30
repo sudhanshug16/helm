@@ -1,16 +1,11 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useState } from "react";
 import {
   Check,
   ChevronDown,
-  Copy,
   FlaskConical,
   Github,
-  KeyRound,
-  Plus,
   RefreshCw,
   RotateCcw,
-  Webhook,
-  X,
 } from "lucide-react";
 import { useShallow } from "zustand/react/shallow";
 import {
@@ -20,11 +15,13 @@ import {
   type GithubIntegrationConfig,
   type GithubIntegrationConfigPatch,
   type GithubIntegrationStatus,
-  type HubWebhookSource,
+  type HubWebhook,
 } from "@helm/protocol";
 import { shortTime } from "../lib/presentation";
+import { loadHubWebhooks, useHubWebhooks } from "../lib/hub-webhooks";
 import { errorText, useHelmStore, type HelmState } from "../store/useHelmStore";
-import { cx, Panel, Pill, Spinner, Toggle, useAction, useCopy, type Tone } from "./ui";
+import { HubWebhookList } from "./HubWebhooksPanel";
+import { cx, Panel, Pill, Spinner, Toggle, useAction, type Tone } from "./ui";
 
 /* ------------------------------- pure helpers ------------------------------ */
 
@@ -54,18 +51,6 @@ export function formatIgnoreLogins(logins: readonly string[]): string {
   return logins.join(", ");
 }
 
-/** Find the best matching Hub `github` webhook source (configured slug first, else first GitHub source). */
-export function findGithubWebhookSource(
-  sources: readonly HubWebhookSource[],
-  configuredSlug?: string,
-): HubWebhookSource | undefined {
-  if (configuredSlug) {
-    const exact = sources.find((s) => s.kind === "github" && s.slug === configuredSlug);
-    if (exact) return exact;
-  }
-  return sources.find((s) => s.kind === "github");
-}
-
 /** Human-readable label for a GitHub API auth source. */
 export function githubAuthSourceLabel(source: GithubAuthSource): string {
   switch (source) {
@@ -82,16 +67,13 @@ export function githubAuthSourceLabel(source: GithubAuthSource): string {
 
 /** Header badge summarizing Hub webhook + API polling health. */
 export function githubStatusBadge(
-  snapshot: GithubIntegrationSnapshot,
-  hubWebhook?: HubWebhookSource,
+  { config, status }: GithubIntegrationSnapshot,
+  webhooks: readonly HubWebhook[] = [],
 ): { label: string; tone: Tone } {
-  const { config, status } = snapshot;
+  const own = webhooks.filter((w) => w.kind === "github");
   if (status.lastError) return { label: "Error", tone: "bad" };
-  if (!config.enabled) {
-    if (hubWebhook || status.hubWebhookUrl || status.configured) return { label: "Disabled", tone: "quiet" };
-    return { label: "Not configured", tone: "quiet" };
-  }
-  if (hubWebhook?.enabled || status.hubWebhookUrl) return { label: "Hub webhook", tone: "ok" };
+  if (!config.enabled) return { label: own.length || status.configured ? "Disabled" : "Not configured", tone: "quiet" };
+  if (own.some((w) => w.enabled)) return { label: "Hub webhook", tone: "ok" };
   if (status.authSource !== "none") return { label: "Connected", tone: "ok" };
   return { label: "Enabled", tone: "warn" };
 }
@@ -147,48 +129,16 @@ export const pollGithubIntegration = (callSystem: CallSystem) =>
 
 /* ----------------------------------- view ---------------------------------- */
 
-function CopyBox({ value, label, tone }: { value: string; label: string; tone?: "warn" }) {
-  const { copied, copy } = useCopy();
-  return (
-    <div
-      className={cx(
-        "flex min-w-0 items-center gap-2 rounded-lg border px-3 py-1.5",
-        tone === "warn"
-          ? "border-[color-mix(in_srgb,var(--c-warn)_40%,transparent)] bg-warn-soft/50"
-          : "border-line bg-field",
-      )}
-    >
-      <code className="min-w-0 flex-1 truncate font-mono text-xs text-fg selectable" title={value}>
-        {value}
-      </code>
-      <button
-        type="button"
-        className="btn h-6 shrink-0 px-2 text-xs"
-        aria-label={`Copy ${label}`}
-        onClick={() => copy(value)}
-      >
-        {copied ? <Check size={11} className="text-ok" /> : <Copy size={11} />}
-        {copied ? "Copied" : "Copy"}
-      </button>
-    </div>
-  );
-}
-
 /**
  * Settings → Integrations card for the first-party GitHub PR integration (Developer Mode only).
- * Helm Hub-first: creates & displays a durable Hub GitHub webhook (`/webhooks/<slug>`),
- * persists PR watch/wake/auto-ship behavior, and offers collapsible fallback API polling (PAT / `gh` CLI).
+ * Shows the person's own GitHub webhooks on Helm Hub, in the same list as everywhere, persists PR watch/wake/auto-ship behavior, and offers collapsible fallback API polling (PAT / `gh` CLI).
  */
 export function GithubIntegrationPanel({
   initial,
-  initialWebhooks,
-  initialHubError,
   initialError,
   defaultShowPolling = false,
 }: {
   initial?: GithubIntegrationSnapshot;
-  initialWebhooks?: HubWebhookSource[];
-  initialHubError?: string;
   initialError?: string;
   defaultShowPolling?: boolean;
 }) {
@@ -197,9 +147,7 @@ export function GithubIntegrationPanel({
   );
   const [snapshot, setSnapshot] = useState<GithubIntegrationSnapshot | undefined>(initial);
   const [loadError, setLoadError] = useState<string | undefined>(initialError);
-  const [hubSources, setHubSources] = useState<HubWebhookSource[] | undefined>(initialWebhooks);
-  const [hubError, setHubError] = useState<string | undefined>(initialHubError);
-  const [createdSecret, setCreatedSecret] = useState<{ slug: string; webhookUrl: string; secret: string }>();
+  const { webhooks } = useHubWebhooks();
 
   const [ignoreDraft, setIgnoreDraft] = useState(() =>
     initial ? formatIgnoreLogins(initial.config.ignoreLogins) : "",
@@ -217,7 +165,6 @@ export function GithubIntegrationPanel({
 
   const toggleAction = useAction();
   const refreshAction = useAction();
-  const createWebhookAction = useAction();
   const saveIgnoreAction = useAction();
   const savePollingAction = useAction();
   const testAction = useAction();
@@ -230,49 +177,26 @@ export function GithubIntegrationPanel({
   };
 
   useEffect(() => {
-    const skipConfig = !!initial || initialError !== undefined;
-    const skipWebhooks = initialWebhooks !== undefined || initialHubError !== undefined;
-    if (skipConfig && skipWebhooks) return;
+    if (initial || initialError !== undefined) return;
     const controller = new AbortController();
-    const loadConfig = skipConfig
-      ? Promise.resolve()
-      : loadGithubIntegration(callSystem, false, controller.signal).then(
-          (result) => {
-            if (controller.signal.aborted) return;
-            applySnapshot(result);
-            setLoadError(undefined);
-          },
-          (reason: unknown) => {
-            if (!controller.signal.aborted) setLoadError(errorText(reason));
-          },
-        );
-    const loadWebhooks = skipWebhooks
-      ? Promise.resolve()
-      : callSystem("hub.webhooks.list", {}, controller.signal).then(
-          (res) => {
-            if (controller.signal.aborted) return;
-            setHubSources(Array.isArray(res?.sources) ? res.sources : []);
-            setHubError(undefined);
-          },
-          (reason: unknown) => {
-            if (!controller.signal.aborted) setHubError(errorText(reason));
-          },
-        );
-    void Promise.all([loadConfig, loadWebhooks]);
+    void loadGithubIntegration(callSystem, false, controller.signal).then(
+      (result) => {
+        if (controller.signal.aborted) return;
+        applySnapshot(result);
+        setLoadError(undefined);
+      },
+      (reason: unknown) => {
+        if (!controller.signal.aborted) setLoadError(errorText(reason));
+      },
+    );
     return () => controller.abort();
-  }, [callSystem, initial, initialError, initialWebhooks, initialHubError]);
+  }, [callSystem, initial, initialError]);
 
   const config = snapshot?.config;
   const status = snapshot?.status;
-  const hubWebhook = useMemo(
-    () => findGithubWebhookSource(hubSources ?? [], config?.hubWebhookSlug),
-    [hubSources, config?.hubWebhookSlug],
-  );
-  const webhookUrl = hubWebhook?.webhookUrl ?? status?.hubWebhookUrl;
 
   const busy =
     toggleAction.busy ||
-    createWebhookAction.busy ||
     saveIgnoreAction.busy ||
     savePollingAction.busy ||
     testAction.busy ||
@@ -288,56 +212,17 @@ export function GithubIntegrationPanel({
 
   const onRefresh = () => {
     void refreshAction.run(async () => {
-      const [ghResult, whResult] = await Promise.allSettled([
-        loadGithubIntegration(callSystem, true),
-        callSystem("hub.webhooks.list", {}),
-      ]);
-      if (ghResult.status === "fulfilled") {
-        applySnapshot(ghResult.value);
+      const [result] = await Promise.allSettled([loadGithubIntegration(callSystem, true), loadHubWebhooks()]);
+      if (result.status === "fulfilled") {
+        applySnapshot(result.value);
         setLoadError(undefined);
       } else {
-        setLoadError(errorText(ghResult.reason));
-      }
-      if (whResult.status === "fulfilled") {
-        setHubSources(Array.isArray(whResult.value.sources) ? whResult.value.sources : []);
-        setHubError(undefined);
-      } else {
-        setHubError(errorText(whResult.reason));
+        setLoadError(errorText(result.reason));
       }
     });
   };
 
-  const onCreateHubWebhook = () => {
-    void createWebhookAction.run(async () => {
-      const created = await callSystem("hub.webhooks.create", {
-        kind: "github",
-        name: "GitHub PRs",
-        scope: "shared",
-        generateSecret: true,
-      });
-      setHubSources((prev) => [created.source, ...(prev ?? []).filter((s) => s.id !== created.source.id)]);
-      setHubError(undefined);
-      if (created.secret) {
-        setCreatedSecret({
-          slug: created.source.slug,
-          webhookUrl: created.source.webhookUrl,
-          secret: created.secret,
-        });
-      }
-      try {
-        const updated = await saveGithubIntegration(callSystem, {
-          enabled: true,
-          hubWebhookSlug: created.source.slug,
-        });
-        setSnapshot(updated);
-      } catch {
-        /* Webhook was still created on Hub even if pod config update fails. */
-      }
-      notify("Created durable GitHub webhook on Helm Hub");
-    });
-  };
-
-  const badge = snapshot ? githubStatusBadge(snapshot, hubWebhook) : undefined;
+  const badge = snapshot ? githubStatusBadge(snapshot, webhooks) : undefined;
   const actions = (
     <>
       {badge && <Pill tone={badge.tone}>{badge.label}</Pill>}
@@ -433,82 +318,13 @@ export function GithubIntegrationPanel({
         </p>
       </div>
 
-      {/* Primary Section: Helm Hub Durable Webhook */}
-      <div className="flex flex-col gap-2.5 border-t border-line px-4 py-3" aria-label="Helm Hub Durable Webhook">
-        <div className="flex items-center gap-2">
-          <Webhook size={13} className="text-fg-3" aria-hidden />
-          <span className="text-xs font-medium text-fg">Helm Hub Durable Webhook</span>
-          <Pill tone="info" className="text-[10px]">Recommended</Pill>
-        </div>
-        <p className="text-2xs leading-4 text-fg-3">
-          Helm Hub receives GitHub webhooks and holds events durably while pods sleep, delivering each event once to the first online pod.
+      <div className="border-t border-line" aria-label="GitHub webhooks">
+        <p className="px-4 pt-3 text-xs text-fg-3">
+          In GitHub › Settings › Webhooks, paste the address and the secret, and set Content type to <span className="font-mono text-fg-2">application/json</span>. Events come only to your own Helm, and wait on the Hub while it is off.
         </p>
-
-        {webhookUrl ? (
-          <div className="flex flex-col gap-2">
-            <CopyBox value={webhookUrl} label="GitHub webhook URL" />
-            <div className="flex flex-wrap items-center gap-2 text-2xs text-fg-3">
-              {hubWebhook && (
-                <>
-                  <Pill tone={hubWebhook.enabled ? "ok" : "quiet"}>
-                    {hubWebhook.enabled ? "Active" : "Paused"}
-                  </Pill>
-                  <Pill>{hubWebhook.scope === "shared" ? "Shared" : "Personal"}</Pill>
-                  {hubWebhook.hasSecret && <Pill tone="ok">HMAC signed</Pill>}
-                </>
-              )}
-              <span>
-                In GitHub → Repo/Org Settings → Webhooks, set Content type to <span className="font-mono text-fg-2">application/json</span>.
-              </span>
-            </div>
-          </div>
-        ) : (
-          <div className="flex flex-wrap items-center gap-2">
-            <button
-              type="button"
-              className="btn btn-primary h-7 px-2.5 text-xs"
-              disabled={busy}
-              onClick={onCreateHubWebhook}
-            >
-              {createWebhookAction.busy ? (
-                <Spinner size={11} className="text-primary-ink" />
-              ) : (
-                <Plus size={12} />
-              )}
-              Create GitHub Webhook on Helm Hub
-            </button>
-            {hubError && (
-              <span className="text-2xs text-fg-3" title={hubError}>
-                Connect Helm Hub in Settings → Helm Hub to create a durable webhook.
-              </span>
-            )}
-          </div>
-        )}
-
-        {createdSecret && (
-          <div
-            role="status"
-            aria-label="One-time webhook secret"
-            className="flex flex-col gap-2 rounded-lg border border-[color-mix(in_srgb,var(--c-warn)_40%,transparent)] bg-warn-soft/30 p-3"
-          >
-            <div className="flex items-center gap-2">
-              <KeyRound size={12} className="text-warn" aria-hidden />
-              <span className="text-xs font-medium text-fg">One-time HMAC webhook secret</span>
-              <button
-                type="button"
-                className="icon-btn ml-auto size-5"
-                aria-label="Dismiss webhook secret"
-                onClick={() => setCreatedSecret(undefined)}
-              >
-                <X size={11} />
-              </button>
-            </div>
-            <CopyBox value={createdSecret.secret} label="GitHub webhook secret" tone="warn" />
-            <p className="text-2xs text-fg-3">
-              Shown once — paste into GitHub → Settings → Webhooks → Secret alongside the URL above.
-            </p>
-          </div>
-        )}
+        <HubWebhookList kind="github" empty={null} onCreated={async () => {
+          if (!config.enabled) setSnapshot(await saveGithubIntegration(callSystem, { enabled: true }));
+        }} />
       </div>
 
       {/* Behavior toggles */}

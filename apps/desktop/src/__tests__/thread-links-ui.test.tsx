@@ -7,8 +7,8 @@ import {
   nowIso,
   type AgentId,
   type AgentRole,
-  type HubWebhookSource,
-  type HubWebhookSourceId,
+  type HubWebhook,
+  type HubWebhookId,
   type Task,
   type TaskId,
   type Thread,
@@ -114,18 +114,15 @@ const customLinearLink = makeLink({
   updatedAt: "2026-12-26T08:30:00.000Z",
 });
 
-const hubSource: HubWebhookSource = {
-  id: newId("hubWebhookSource") as HubWebhookSourceId,
-  slug: "linear-events",
+const hubSource: HubWebhook = {
+  id: newId("hubWebhook") as HubWebhookId,
   name: "Linear Issues",
   kind: "generic",
-  scope: "shared",
-  hasSecret: true,
   defaultTopic: "linear.issue",
   linkKind: "linear_issue",
   externalIdPath: "data.identifier",
   enabled: true,
-  webhookUrl: "https://hub.example.com/webhooks/linear-events",
+  url: "https://hub.example.com/webhooks/linear-events",
   createdAt: "2026-12-26T07:00:00.000Z",
   updatedAt: "2026-12-26T07:00:00.000Z",
 };
@@ -365,7 +362,7 @@ describe("ThreadLinksBar interactive DOM flows", () => {
         throw new Error(`unexpected ${method}`);
       }) as unknown as HelmState["call"],
       callSystem: (async (method: string) => {
-        if (method === "hub.webhooks.list") return { sources: [hubSource] };
+        if (method === "hub.webhooks.list") return { webhooks: [hubSource] };
         throw new Error(`unexpected ${method}`);
       }) as unknown as HelmState["callSystem"],
     });
@@ -420,14 +417,13 @@ describe("ThreadLinksBar interactive DOM flows", () => {
     expect(useHelmStore.getState().threadLinks.map((l) => l.id)).toEqual([attachedPr.id]);
   });
 
-  test("Webhook tab lists Hub webhook sources and attaches a Hub webhook link", async () => {
+  test("Webhook tab lists the person's Hub webhooks, and links one by an id or as a whole", async () => {
     const calls: { method: string; params: unknown }[] = [];
     const createdLink = makeLink({
       id: newId("threadLink") as ThreadLinkId,
       kind: "linear_issue",
       externalId: "ENG-900",
       title: "Linear Issues · ENG-900",
-      url: hubSource.webhookUrl,
       watchEnabled: true,
     });
 
@@ -439,7 +435,7 @@ describe("ThreadLinksBar interactive DOM flows", () => {
         return { items: [] };
       }) as unknown as HelmState["call"],
       callSystem: (async (method: string) => {
-        if (method === "hub.webhooks.list") return { sources: [hubSource] };
+        if (method === "hub.webhooks.list") return { webhooks: [hubSource] };
         throw new Error(`unexpected ${method}`);
       }) as unknown as HelmState["callSystem"],
     });
@@ -451,7 +447,7 @@ describe("ThreadLinksBar interactive DOM flows", () => {
       await Promise.resolve();
     });
 
-    const select = document.body.querySelector<HTMLSelectElement>('select[aria-label="Helm Hub webhook source"]')!;
+    const select = document.body.querySelector<HTMLSelectElement>('select[aria-label="Webhook"]')!;
     expect(select).toBeTruthy();
     expect(select.textContent).toContain("Linear Issues");
 
@@ -459,7 +455,7 @@ describe("ThreadLinksBar interactive DOM flows", () => {
       select.value = hubSource.id;
       select.dispatchEvent(new Event("change", { bubbles: true }));
     });
-    await type(field(document.body, "Webhook slug or external ID"), "ENG-900");
+    await type(field(document.body, "Only about this id"), "ENG-900");
     await click(button(document.body, "Attach webhook"));
     await act(async () => {
       await Promise.resolve();
@@ -470,9 +466,7 @@ describe("ThreadLinksBar interactive DOM flows", () => {
       threadId: threadA,
       kind: "linear_issue",
       externalId: "ENG-900",
-      url: hubSource.webhookUrl,
       watchEnabled: true,
-      meta: { hubWebhookSlug: "linear-events", hubWebhookSourceId: hubSource.id },
     });
   });
 

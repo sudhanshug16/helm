@@ -318,8 +318,7 @@ export class AgentRuntime {
       promptAugment?: (role: AgentRole, thread: Thread) => string | undefined;
       /** Well-known CLIs this pod does not have, so agents do not probe for them. */
       clis?: () => { missing: string[] };
-      /** Helm Hub universal webhook URL template (`<webhookBaseUrl>/<topic>`) when connected. */
-      hubWebhookUrl?: () => string | undefined;
+      hubConnected?: () => boolean;
       /** Enabled MCP servers with OAuth status and whether `role` may call each one (prompt inventory). */
       mcpInventory?: (role: AgentRole) => McpServerAccessInfo[];
       /** One compact line of connector status (`Connectors: slack (connected), github (not configured)`), saving a discovery round-trip. */
@@ -1198,7 +1197,7 @@ export class AgentRuntime {
     } catch {
       mcpServers = [];
     }
-    parts.push(appsAndAutomationsPromptSection({ webhookUrlTemplate: this.deps.hubWebhookUrl?.(), mcpServers }));
+    parts.push(appsAndAutomationsPromptSection({ hubConnected: this.deps.hubConnected?.(), mcpServers }));
     const cloudWs = this.deps.cloudWorkspace?.promptSection()?.trim();
     if (cloudWs) parts.push(cloudWs);
     const augmentation = this.deps.promptAugment?.(role, thread)?.trim();

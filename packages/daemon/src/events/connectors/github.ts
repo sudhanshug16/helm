@@ -1,5 +1,5 @@
 import type { HelmCore } from "@helm/core";
-import { canTransitionTask, TASK_KEY_REGEX, type CiStatus, type ConnectorConfig, type Task, type TaskPRInfo, type TaskStatus } from "@helm/protocol";
+import { TASK_KEY_REGEX, type CiStatus, type ConnectorConfig, type Task, type TaskPRInfo, type TaskStatus } from "@helm/protocol";
 import { hmacSha256Hex, safeEqual } from "../../util/crypto";
 import type { SecretStore } from "../../secrets";
 import type { Logger } from "../../util/log";
@@ -7,6 +7,8 @@ import {
   deliverGithubPrEvents,
   extractGithubPrEventsFromWebhook,
   getGithubIntegrationConfig,
+  shipTaskOnMerge,
+  type DeliverGithubPrEventsOptions,
   type DeliverGithubPrEventsResult,
 } from "../../integrations/github-pr-watcher";
 import type { BusIngestResult, EventBus } from "../bus";
@@ -110,7 +112,7 @@ export class GithubConnector {
       webhookSecret?: string;
       reviewerLogin?: string;
       /** Optional shared PR event delivery pipeline (wired to `GithubPrWatcher.deliverWebhook`). */
-      deliverPrWebhook?: (eventName: string, payload: Raw, delivery: string) => DeliverGithubPrEventsResult;
+      deliverPrWebhook?: (eventName: string, payload: Raw, delivery: string, opts: Pick<DeliverGithubPrEventsOptions, "only" | "quiet">) => DeliverGithubPrEventsResult;
     },
   ) {
     if (!opts.core.events.hasConnectorKind("github")) {
@@ -180,8 +182,11 @@ export class GithubConnector {
    * Canonical GitHub event processing shared by direct pod webhooks (`POST /api/webhooks/github`)
    * and Helm Hub durable webhook relay (`HubEventRouter`). Does not require a local webhook secret
    * (Hub verifies signatures at ingress).
+   *
+   * `quiet`: this computer only brings its tasks and links up to date. Another one of this person's tells the chats and
+   * runs the routing rules.
    */
-  handleParsedEvent(kind: string, delivery: string, payload: Raw): GithubWebhookResult {
+  handleParsedEvent(kind: string, delivery: string, payload: Raw, opts: Pick<DeliverGithubPrEventsOptions, "only" | "quiet"> = {}): GithubWebhookResult {
     const eventName = kind.trim().toLowerCase() || "unknown";
     if (eventName === "ping") return { status: 200, body: { ok: true, pong: true } };
 
@@ -192,7 +197,7 @@ export class GithubConnector {
     const prNumber = (payload.pull_request as Raw | undefined)?.number;
     const issueNumber = (payload.issue as Raw | undefined)?.number;
     const dedupeKey = delivery || `${eventName}:${repo}:${String(prNumber ?? issueNumber ?? "")}:${crypto.randomUUID()}`;
-    const result: BusIngestResult = this.opts.bus.ingest({
+    const result: BusIngestResult | undefined = opts.quiet ? undefined : this.opts.bus.ingest({
       source: "github",
       connectorId: connector.id,
       dedupeKey,
@@ -203,7 +208,7 @@ export class GithubConnector {
       summary,
       payload: { event: eventName, action: payload.action, delivery: dedupeKey, number: prNumber ?? issueNumber, prNumber, issueNumber },
     });
-    if (result.duplicate) return { status: 200, body: { ok: true, duplicate: true, eventId: result.event.id } };
+    if (result?.duplicate) return { status: 200, body: { ok: true, duplicate: true, eventId: result.event.id } };
 
     const reviewer = (configString(connector, "reviewerLogin") ?? this.opts.reviewerLogin)?.trim().toLowerCase();
     const isPrMerged =
@@ -213,7 +218,7 @@ export class GithubConnector {
 
     const deliverPr = (): DeliverGithubPrEventsResult => {
       if (this.opts.deliverPrWebhook) {
-        return this.opts.deliverPrWebhook(eventName, payload, dedupeKey);
+        return this.opts.deliverPrWebhook(eventName, payload, dedupeKey, opts);
       }
       const events = extractGithubPrEventsFromWebhook(eventName, payload, dedupeKey);
       if (!events.length) {
@@ -224,6 +229,7 @@ export class GithubConnector {
         events,
         reviewerLogin: reviewer,
         logger: this.opts.logger,
+        ...opts,
       });
     };
 
@@ -244,9 +250,9 @@ export class GithubConnector {
       body: {
         ok: true,
         duplicate: false,
-        eventId: result.event.id,
-        routed: result.event.status,
-        runId: result.runId,
+        eventId: result?.event.id,
+        routed: result?.event.status,
+        runId: result?.runId,
         updatedTasks: mergedUpdatedTasks,
         ...(prDelivery.delivered ? { delivered: prDelivery.delivered } : {}),
       },
@@ -357,13 +363,7 @@ export class GithubConnector {
             touched.add(task.id);
           }
           if (p.action === "closed" && pr.merged === true && getGithubIntegrationConfig(core).autoShipOnMerge) {
-            const fresh = core.getTask(task.id).task;
-            if (fresh.status !== "shipped" && canTransitionTask(fresh.status, "shipped")) {
-              core.moveTaskStatus(task.id, "shipped", "github", `PR #${number} merged`);
-            } else if (fresh.status === "working") {
-              core.moveTaskStatus(task.id, "ready", "github", `PR #${number} merged`);
-              core.moveTaskStatus(task.id, "shipped", "github", `PR #${number} merged`);
-            }
+            shipTaskOnMerge(core, task.id, number, typeof pr.merged_at === "string" ? pr.merged_at : undefined);
             touched.add(task.id);
           }
         }

@@ -16,6 +16,7 @@ import {
   AutomationUiRenderResultSchema,
   AutomationUiSpecSchema,
   mergeHubConfig,
+  newId,
 } from "../index";
 
 const identity = {
@@ -23,8 +24,6 @@ const identity = {
   email: "dev@example.com",
   name: "Dev",
   role: "member" as const,
-  webhookToken: "tok",
-  webhookBaseUrl: "https://hub.example.com/hooks",
   gitUserRepoUrl: "https://hub.example.com/git/u_1.git",
   gitOrgRepoUrl: "https://hub.example.com/git/org.git",
   allowedProviders: ["anthropic"],
@@ -74,7 +73,7 @@ describe("Hub contracts", () => {
       id: "evt-1",
       topic: "github.pull_request.opened",
       source: "github",
-      scope: "shared",
+      webhookId: newId("hubWebhook"),
       payload: { number: 1 },
       headers: { "x-github-event": "pull_request" },
       receivedAt: "2026-12-11T00:00:00.000Z",
@@ -154,11 +153,10 @@ describe("Automation contracts", () => {
     expect(AutomationManifestSchema.parse({ id: "ok_id-2", name: "n", kind: "headless" }).id).toBe("ok_id-2");
   });
 
-  test("triggers are a discriminated union with webhook dedupe default", () => {
+  test("triggers are a discriminated union ", () => {
     expect(AutomationTriggerSchema.parse({ kind: "webhook", topicPattern: "github.*" })).toEqual({
       kind: "webhook",
       topicPattern: "github.*",
-      dedupe: "per_user",
     });
     expect(AutomationTriggerSchema.parse({ kind: "cron", expression: "0 9 * * 1" })).toEqual({ kind: "cron", expression: "0 9 * * 1" });
     expect(() => AutomationTriggerSchema.parse({ kind: "webhook" })).toThrow();

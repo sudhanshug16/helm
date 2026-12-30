@@ -1,6 +1,6 @@
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import { HelmCore } from "@helm/core";
-import { DEFAULT_FLAGSHIP_MODEL, HUB_SETTING_KEY, McpServerConfig, helmAgentTemplate, type HubIdentity, type HubQueuedEvent, type AutomationManifestInput } from "@helm/protocol";
+import { DEFAULT_FLAGSHIP_MODEL, HUB_SETTING_KEY, McpServerConfig, helmAgentTemplate, newId, type HubIdentity, type HubQueuedEvent, type HubWebhookId, type AutomationManifestInput } from "@helm/protocol";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -276,8 +276,7 @@ describe("AutomationStore", () => {
     const store = new AutomationStore({ dataDir: dir, configSnapshot: () => ({ podName: "test" }) });
     store.save({ manifest: manifest(), code: "export async function run() { return 1 }" });
     const identity = {
-      userId: "usr_1", email: "a@b.c", name: "A", role: "member", webhookToken: "tok", webhookBaseUrl: "https://hub/hooks/tok",
-      gitUserRepoUrl: `file://${userRepo}`, gitOrgRepoUrl: `file://${orgRepo}`, allowedProviders: [],
+      userId: "usr_1", email: "a@b.c", name: "A", role: "member", gitUserRepoUrl: `file://${userRepo}`, gitOrgRepoUrl: `file://${orgRepo}`, allowedProviders: [],
     } satisfies HubIdentity;
     const config = { url: "https://hub", apiKeyRef: "secret:hub_api_key", enabled: true, proxyLlm: false, proxyDictation: false,
       syncIntervalSec: 30, eventPollIntervalSec: 10, maxEventsPerBatch: 10, maxEventsPerMinute: 30 };
@@ -315,8 +314,7 @@ describe("AutomationStore", () => {
     const store = new AutomationStore({ dataDir: tmp(), gitAsync: slowRemote });
     store.save({ manifest: manifest(), code: "export async function run() { return 1 }" });
     const identity = {
-      userId: "usr_1", email: "a@b.c", name: "A", role: "member", webhookToken: "tok", webhookBaseUrl: "https://hub/hooks/tok",
-      gitUserRepoUrl: "https://hub/git/user.git", gitOrgRepoUrl: "https://hub/git/org.git", allowedProviders: [],
+      userId: "usr_1", email: "a@b.c", name: "A", role: "member", gitUserRepoUrl: "https://hub/git/user.git", gitOrgRepoUrl: "https://hub/git/org.git", allowedProviders: [],
     } satisfies HubIdentity;
     const config = { url: "https://hub", apiKeyRef: "secret:hub_api_key", enabled: true, proxyLlm: false, proxyDictation: false,
       syncIntervalSec: 30, eventPollIntervalSec: 10, maxEventsPerBatch: 10, maxEventsPerMinute: 30 };
@@ -705,12 +703,11 @@ describe("cron automation with a missing required MCP server", () => {
 
 const IDENTITY: HubIdentity = {
   userId: "usr_1", email: "dev@example.com", name: "Dev", role: "member",
-  webhookToken: "wh_tok", webhookBaseUrl: "https://hub.test/hooks/wh_tok",
   gitUserRepoUrl: "", gitOrgRepoUrl: "", allowedProviders: ["anthropic", "openai"],
 };
 
 function queued(seq: number, topic: string): HubQueuedEvent {
-  return { seq, id: `evt_${seq}`, topic, source: "github", scope: "personal", payload: { n: seq }, headers: {}, receivedAt: "2026-12-11T00:00:00Z" };
+  return { seq, id: `evt_${seq}`, topic, source: "github", webhookId: newId("hubWebhook") as HubWebhookId, payload: { n: seq }, headers: {}, receivedAt: "2026-12-11T00:00:00Z" };
 }
 
 function fakeHub(events: HubQueuedEvent[], claims: Record<string, boolean> = {}) {
@@ -722,13 +719,14 @@ function fakeHub(events: HubQueuedEvent[], claims: Record<string, boolean> = {})
     requests.push({ method: init?.method ?? "GET", path: url.pathname + url.search, body, auth });
     if (auth !== "Bearer hk_test_key_123") return new Response("nope", { status: 401 });
     if (url.pathname === "/api/me") return Response.json(IDENTITY);
+    if (url.pathname === "/api/webhooks") return Response.json({ webhooks: [{ id: newId("hubWebhook"), name: "CI", kind: "generic", url: "https://hub.test/webhooks/x", enabled: true, defaultTopic: "ci", createdAt: "2026-12-11T00:00:00Z", updatedAt: "2026-12-11T00:00:00Z" }] });
     if (url.pathname === "/api/events/poll") {
       const after = Number(url.searchParams.get("afterSeq"));
       const limit = Number(url.searchParams.get("limit"));
       return Response.json({ events: events.filter((e) => e.seq > after).slice(0, limit) });
     }
     const claim = /^\/api\/events\/([^/]+)\/claim$/.exec(url.pathname);
-    if (claim) return Response.json({ claimed: claims[claim[1]!] ?? true, claimedBy: claims[claim[1]!] === false ? "dev_other" : null });
+    if (claim) return Response.json({ claimed: claims[`${claim[1]} ${body.handler}`] ?? true });
     return Response.json({ ok: true });
   }) as typeof fetch;
   return { requests, fetchImpl };
@@ -753,9 +751,9 @@ function hubSetup(events: HubQueuedEvent[] = [], opts: { claims?: Record<string,
   return { core, client, hub, ran, advance: (ms: number) => (now += ms) };
 }
 
-function manifestOut(id: string, topicPattern: string, dedupe: "per_user" | "once_globally" = "per_user") {
-  return { id, name: id, description: "", kind: "headless" as const, scope: "personal" as const, version: "1.0.0", enabled: true,
-    triggers: [{ kind: "webhook" as const, topicPattern, dedupe }], requiredMcps: [],
+function manifestOut(id: string, topicPattern: string, updatedAt?: string) {
+  return { ...(updatedAt && { updatedAt }), id, name: id, description: "", kind: "headless" as const, scope: "personal" as const, version: "1.0.0", enabled: true,
+    triggers: [{ kind: "webhook" as const, topicPattern }], requiredMcps: [],
     budget: { maxMcpCalls: 20, maxCallsPerTool: 5, maxDurationMs: 30_000, maxRowsReturned: 5_000, blockOnNPlusOne: false },
     entryFile: "index.ts", tags: [] };
 }
@@ -797,7 +795,7 @@ describe("HubClient", () => {
     expect(good.latencyMs).toBeGreaterThanOrEqual(0);
   });
 
-  test("event poll: glob match, once_globally claims, ack, and per-minute throttling", async () => {
+  test("event poll: glob match, each automation once per event, ack, and per-minute throttling", async () => {
     const events = [
       queued(1, "github.pull_request.opened"),
       queued(2, "stripe.charge.failed"),
@@ -806,20 +804,21 @@ describe("HubClient", () => {
       queued(5, "github.pull_request.opened"),
     ];
     const { client, hub, ran, advance, core } = hubSetup(events, {
-      claims: { evt_3: false },
-      automations: [manifestOut("pr", "github.pull_request.*", "once_globally"), manifestOut("all-gh", "github.**")],
+      claims: { "evt_3 pr": false },
+      automations: [manifestOut("pr", "github.pull_request.*"), manifestOut("all-gh", "github.**"), manifestOut("made-later", "github.**", "2026-12-12T00:00:00Z")],
     });
     await client.configure({ url: "https://hub.test", apiKeyRef: "env:HUB_KEY", enabled: true, maxEventsPerMinute: 3, maxEventsPerBatch: 10 });
 
     expect(await client.pollEvents()).toBe(3);
-    // evt_1 → pr (claimed) + all-gh; evt_2 → nothing; evt_3 → pr claim lost, all-gh runs.
+    // made-later is newer than every event, so it runs on none.
+    // evt_1 → pr (claimed) + all-gh; evt_2 → nothing; evt_3 → another computer has pr, all-gh runs.
     expect(ran).toEqual([
       { automationId: "pr", eventId: "evt_1" },
       { automationId: "all-gh", eventId: "evt_1" },
       { automationId: "all-gh", eventId: "evt_3" },
     ]);
     expect(hub.requests.find((r) => r.path.startsWith("/api/events/poll"))?.path).toContain("limit=3");
-    expect(hub.requests.filter((r) => r.path.endsWith("/claim")).map((r) => r.path)).toEqual(["/api/events/evt_1/claim", "/api/events/evt_3/claim"]);
+    expect(hub.requests.filter((r) => r.path.endsWith("/claim")).map((r) => `${r.path.split("/")[3]} ${r.body.handler}`)).toEqual(["evt_1 pr", "evt_1 all-gh", "evt_3 pr", "evt_3 all-gh"]);
     expect(hub.requests.find((r) => r.path === "/api/events/ack")?.body).toMatchObject({ lastSeq: 3, deviceId: client.deviceId() });
     expect(core.settings.get("local.hub.lastEventSeq", 0)).toBe(3);
 
@@ -973,13 +972,13 @@ describe("daemon RPC", () => {
       expect(await t.rpc("hub.syncNow")).toMatchObject({ eventsProcessed: 0 });
 
       const info = await t.rpc("tools.call", { name: "helm_hub_info", arguments: {} });
-      expect(info.output).toMatchObject({ connected: false, webhookUrlTemplate: null, mcpServers: [] });
+      expect(info.output).toMatchObject({ connected: false, webhooks: [], mcpServers: [] });
     } finally {
       await t.stop();
     }
   });
 
-  test("hub connection injects the webhook URL into the agent system prompt", async () => {
+  test("a connected Hub tells the agent about the owner's webhooks", async () => {
     const hub = fakeHub([]);
     const passthrough = globalThis.fetch;
     const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) =>
@@ -989,14 +988,14 @@ describe("daemon RPC", () => {
       await t.rpc("hub.configure", { config: { url: "https://hub.test", apiKeyRef: "env:HUB_KEY", enabled: true } });
       expect((await t.rpc("hub.status")).connected).toBe(true);
       const info = await t.rpc("tools.call", { name: "helm_hub_info", arguments: {} });
-      expect(info.output.webhookUrlTemplate).toBe("https://hub.test/hooks/wh_tok/<topic>");
+      expect(info.output.webhooks).toEqual([{ name: "CI", kind: "generic", url: "https://hub.test/webhooks/x", enabled: true, topic: "ci" }]);
       const thread = t.daemon.core.ensureRoleMainThread(t.daemon.core.getDefaultRoleId()!);
       t.daemon.core.replyToThread(thread.id, { authorType: "owner", authorId: "owner", authorName: "Owner", content: "hi" });
       t.daemon.core.startRun({ agentId: t.daemon.core.getDefaultRoleId()!, threadId: thread.id });
       for (let i = 0; i < 100 && t.llm.requests.length === 0; i++) await Bun.sleep(10);
       const system = t.llm.requests[0]?.system ?? "";
       expect(system).toContain("## Apps & Automations (Anti-N+1 Guidelines)");
-      expect(system).toContain("https://hub.test/hooks/wh_tok/<topic>");
+      expect(system).toContain("the owner's own webhooks");
     } finally {
       await t.stop();
     }

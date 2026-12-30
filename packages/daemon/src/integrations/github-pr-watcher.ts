@@ -102,8 +102,10 @@ export interface DeliverGithubPrEventsOptions {
   selfLogin?: string;
   reviewerLogin?: string;
   logger?: Logger;
-  /** Restrict delivery to one specific `thread_links.id` (used when polling a single link). */
-  linkId?: string;
+  /** The chat links this is for, when not all of them. */
+  only?: (link: ThreadLink) => boolean;
+  /** Keep links and tasks up to date, but post nothing: another computer of this person does. */
+  quiet?: boolean;
 }
 
 export interface DeliverGithubPrEventsResult {
@@ -136,8 +138,6 @@ export interface GithubPrWatcherOptions {
   isAnchor?: () => boolean;
   /** Reviewer login used to detect automated `codex-review-state:v1` markers. */
   reviewerLogin?: () => string | undefined;
-  /** Compute a Hub webhook URL for `config.hubWebhookSlug`, when connected/configured. */
-  hubWebhookUrl?: (slug: string) => string | undefined;
   /** Override GitHub REST API base URL (tests). */
   apiBaseUrl?: string;
   /** Injectable `gh auth token` reader (tests; clean CI never relies on host `gh` login). */
@@ -350,9 +350,11 @@ function patchTaskPr(core: HelmCore, task: Task, patch: Partial<TaskPRInfo>, lab
   }
 }
 
-function shipTaskOnMerge(core: HelmCore, taskId: string, prNumber: number): boolean {
+export function shipTaskOnMerge(core: HelmCore, taskId: string, prNumber: number, mergedAt: string | undefined): boolean {
   const fresh = core.tasks.get(taskId);
   if (!fresh || fresh.status === "shipped" || fresh.status === "archived") return false;
+  // Shipped by this merge once and opened again since. A computer that catches up must not close it again.
+  if (fresh.shippedAt && mergedAt && Date.parse(fresh.shippedAt) >= Date.parse(mergedAt)) return false;
   const note = `PR #${prNumber} merged`;
   if (canTransitionTask(fresh.status, "shipped")) {
     core.moveTaskStatus(fresh.id, "shipped", "github", note);
@@ -391,7 +393,7 @@ export function deliverGithubPrEvents(opts: DeliverGithubPrEventsOptions): Deliv
   let merged = 0;
 
   const filterScope = (links: ThreadLink[]): ThreadLink[] =>
-    opts.linkId ? links.filter((l) => l.id === opts.linkId) : links;
+    opts.only ? links.filter(opts.only) : links;
 
   for (const ev of opts.events) {
     const externalId = `${ev.repo}#${ev.prNumber}`;
@@ -467,7 +469,7 @@ export function deliverGithubPrEvents(opts: DeliverGithubPrEventsOptions): Deliv
       // Notify active watched linked threads BEFORE `moveTaskStatus(..., "shipped")` can
       // auto-archive side chats (`threads.reply` rejects archived threads).
       for (const { link, wasWatched, wasActiveThread } of snapshots) {
-        if (!wasWatched || !wasActiveThread) continue;
+        if (opts.quiet || !wasWatched || !wasActiveThread) continue;
         if (core.threadLinks.hasSeen(link.id, ev.key)) continue;
         try {
           const wake = Boolean(config.wakeOnMerge && core.getDefaultRoleId());
@@ -503,7 +505,7 @@ export function deliverGithubPrEvents(opts: DeliverGithubPrEventsOptions): Deliv
         }
         for (const taskId of candidateTaskIds) {
           try {
-            if (shipTaskOnMerge(core, taskId, ev.prNumber)) {
+            if (shipTaskOnMerge(core, taskId, ev.prNumber, ev.mergedAt)) {
               shippedTaskIds.add(taskId);
             }
           } catch (e) {
@@ -546,7 +548,7 @@ export function deliverGithubPrEvents(opts: DeliverGithubPrEventsOptions): Deliv
     }
 
     const watchedLinks = filterScope(core.threadLinks.findWatchedByKind("github_pr", externalId));
-    if (!watchedLinks.length) continue;
+    if (opts.quiet || !watchedLinks.length) continue;
 
     const isSelfOrIgnored =
       Boolean(selfLoginLower && authorLower === selfLoginLower) ||
@@ -784,7 +786,6 @@ export class GithubPrWatcher {
   async status(refresh = false): Promise<GithubIntegrationStatus> {
     const config = this.getConfig();
     const watchedPrCount = this.deps.core.threadLinks.findWatchedByKind("github_pr").length;
-    const hubWebhookUrl = config.hubWebhookSlug ? this.deps.hubWebhookUrl?.(config.hubWebhookSlug) : undefined;
     const auth = await this.resolveAuth();
     let authSource: GithubAuthSource = auth.authSource;
     let login = auth.token ? this.cachedLogin : undefined;
@@ -794,19 +795,18 @@ export class GithubPrWatcher {
       login = tested.login;
     }
     return {
-      configured: Boolean(auth.token || hubWebhookUrl),
+      configured: Boolean(auth.token),
       enabled: config.enabled,
       authSource,
       ...(login ? { login } : {}),
       ...(this.lastPollAt ? { lastPollAt: this.lastPollAt } : {}),
       ...(this.lastError ? { lastError: this.lastError } : {}),
       watchedPrCount,
-      ...(hubWebhookUrl ? { hubWebhookUrl } : {}),
     };
   }
 
   /** Deliver a parsed webhook payload through the shared `deliverGithubPrEvents` pipeline. */
-  deliverWebhook(eventName: string, payload: Raw, delivery?: string): DeliverGithubPrEventsResult {
+  deliverWebhook(eventName: string, payload: Raw, delivery?: string, opts: Pick<DeliverGithubPrEventsOptions, "only" | "quiet"> = {}): DeliverGithubPrEventsResult {
     const events = extractGithubPrEventsFromWebhook(eventName, payload, delivery);
     if (!events.length) {
       return { delivered: 0, merged: 0, shippedTaskIds: [], updatedLinkIds: [], notifiedThreadIds: [], runIds: [] };
@@ -818,6 +818,7 @@ export class GithubPrWatcher {
       selfLogin: this.cachedLogin,
       reviewerLogin: this.deps.reviewerLogin?.(),
       logger: this.deps.logger,
+      ...opts,
     });
   }
 
@@ -996,7 +997,7 @@ export class GithubPrWatcher {
           selfLogin: this.cachedLogin,
           reviewerLogin: this.deps.reviewerLogin?.(),
           logger: this.deps.logger,
-          linkId: link.id,
+          only: (l) => l.id === link.id,
         });
         delivered += res.delivered;
         this.deps.core.threadLinks.markSeen(link.id, [], {

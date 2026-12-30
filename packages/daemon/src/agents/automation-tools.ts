@@ -50,8 +50,8 @@ export function serverGuardFor(core: Pick<HelmCore, "getRole">, ctx: ToolContext
 }
 
 export interface AutomationPromptOptions {
-  /** Helm Hub universal webhook URL template, when the hub is connected. */
-  webhookUrlTemplate?: string;
+  /** The person's Hub webhooks can start automations. */
+  hubConnected?: boolean;
   /** Enabled MCP servers with auth status and this agent's access (see `mcpServerInventory`). */
   mcpServers?: McpServerAccessInfo[];
 }
@@ -62,7 +62,7 @@ function accessLabel(s: McpServerAccessInfo): string {
 
 /** System-prompt section: Scripted Apps for dashboards, headless Automations, MCP server inventory, anti-N+1 rules, hub webhook URL. */
 export function appsAndAutomationsPromptSection(opts: AutomationPromptOptions = {}): string {
-  const { webhookUrlTemplate, mcpServers = [] } = opts;
+  const { hubConnected, mcpServers = [] } = opts;
   const lines = [
     "## Apps & Automations (Anti-N+1 Guidelines)",
     "- Helm has two kinds of scripts, both saved with helm_automation_save: Apps (manifest kind \"ui\": interactive internal tools with a UI, listed under Apps → Scripted) and Automations (manifest kind \"headless\": background scripts with no UI, run manually, on cron, or on webhooks, listed under Apps → Automations).",
@@ -72,8 +72,8 @@ export function appsAndAutomationsPromptSection(opts: AutomationPromptOptions = 
     "- Never call ctx.mcp.call inside a loop over rows (N+1). Use one batch/aggregate/filter tool call; Apps & Automations are capped by budget.maxMcpCalls and maxCallsPerTool.",
     "- If a backend MCP tool itself causes N+1 queries (_meta.helm warnings), is slow, or lacks a batch capability, file it with helm_report_issue (kind backend_n_plus_one / slow_tool / missing_capability) instead of working around it.",
   ];
-  if (webhookUrlTemplate) {
-    lines.push(`- Helm Hub is connected. External systems can send events to ${webhookUrlTemplate}; an automation subscribes with a webhook trigger whose topicPattern matches <topic> (\`*\` = one segment, \`**\` = many). helm_hub_info has details.`);
+  if (hubConnected) {
+    lines.push("- Helm Hub is connected. Events that reach the owner's own webhooks there can start an automation: give it a webhook trigger whose topicPattern matches the topic (`*` = one segment, `**` = many), such as `github.pull_request.*`. helm_hub_info lists the webhooks; the owner adds one in Settings → Integrations.");
   }
   lines.push("", "### Registered MCP servers");
   if (!mcpServers.length) {
@@ -201,7 +201,7 @@ export function registerAutomationAndHubTools(reg: ToolRegistry, deps: Automatio
   reg.register({
     name: "helm_hub_info",
     title: "Helm Hub info",
-    description: "Helm Hub connection status, the universal webhook URL (<webhookBaseUrl>/<topic>) for event-triggered automations, proxy settings, and enabled MCP servers with OAuth status and whether you may call each one.",
+    description: "Helm Hub connection status, the owner's webhooks whose events can start automations, proxy settings, and enabled MCP servers with OAuth status and whether you may call each one.",
     input: z.object({}),
     readOnly: true,
     run: async (_i, ctx) => {
@@ -214,10 +214,8 @@ export function registerAutomationAndHubTools(reg: ToolRegistry, deps: Automatio
         url: status.url,
         error: status.error,
         user: identity ? { userId: identity.userId, name: identity.name, email: identity.email, role: identity.role } : null,
-        webhookUrlTemplate: hub.webhookUrlTemplate() ?? null,
-        webhookHelp: hub.webhookUrlTemplate()
-          ? "POST JSON to the URL with your topic (e.g. github.pull_request.opened). Add an automation trigger { kind: 'webhook', topicPattern: 'github.pull_request.*' }; use dedupe 'once_globally' for org-wide side effects."
-          : "Connect Helm Hub in Settings to get a webhook URL.",
+        webhooks: status.connected ? (await hub.listWebhooks().catch(() => ({ webhooks: [] }))).webhooks.map(({ name, kind, url, enabled, defaultTopic }) => ({ name, kind, url, enabled, ...(defaultTopic && { topic: defaultTopic }) })) : [],
+        webhookHelp: "GitHub events have topics like github.pull_request.opened, Slack ones like slack.message. Any other sender's have the webhook's topic, plus what follows its address (/build/failed adds .build.failed). Trigger: { kind: 'webhook', topicPattern: 'github.pull_request.*' }; it runs once per event.",
         proxy: { llm: status.config.proxyLlm, dictation: status.config.proxyDictation },
         allowedProviders: identity?.allowedProviders ?? [],
         mcpServers: mcpServerInventory(deps.mcpClients.list(), deps.mcpOAuthStatus, ctx.roleId ? role ?? { allowedMcpServers: [] } : undefined),

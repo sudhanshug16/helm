@@ -2,7 +2,7 @@ import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import type { Server, ServerWebSocket } from "bun";
 import { Hono } from "hono";
-import { HubAuth, resolveAdminKey, resolveOrgHookToken, type HubEnv } from "./auth";
+import { HubAuth, resolveAdminKey, type HubEnv } from "./auth";
 import { resolveBlobStore, type HubBlobStore } from "./blob-store";
 import { HUB_VERSION, PROXY_PROVIDERS, type FetchLike, type HubContext, type ProxyProvider } from "./context";
 import { renderDashboardHtml } from "./dashboard";
@@ -43,8 +43,6 @@ export interface HubServerOptions {
   publicUrl?: string;
   /** Bootstrap admin key; otherwise read from / generated into `<dataDir>/admin-key.txt`. */
   adminKey?: string;
-  /** Org-wide webhook token; otherwise read from / generated into `<dataDir>/org-hook-token.txt`. */
-  orgHookToken?: string;
   /** Upstream provider secrets; falls back to `env` (`ANTHROPIC_API_KEY`, …) for any not given. */
   upstreamKeys?: Partial<Record<ProxyProvider, string>>;
   /** Override upstream base URLs (tests point these at a fake). */
@@ -77,7 +75,6 @@ export interface HubServer {
   /** True when this boot generated the admin key (written to `adminKeyPath`). */
   adminKeyGenerated: boolean;
   adminKeyPath: string | null;
-  orgHookToken: string;
   /** Start listening; `port: 0` picks a free port. Fills `publicUrl` from the bound address if it wasn't set. */
   listen(port?: number, hostname?: string): Server<ProxyWsData>;
   close(): Promise<void>;
@@ -98,7 +95,6 @@ export function createHubServer(opts: HubServerOptions): HubServer {
 
   const store = new HubStore(opts.dbPath ?? join(dataDir, "hub.db"));
   const admin = resolveAdminKey(opts.adminKey, dataDir);
-  const orgHook = resolveOrgHookToken(opts.orgHookToken, dataDir);
   const auth = new HubAuth(store, admin.value);
   const log = opts.log ?? ((m: string) => console.error(`[helm-hub] ${m}`));
   const publicUrlFixed = opts.publicUrl !== undefined && opts.publicUrl.trim() !== "";
@@ -109,7 +105,6 @@ export function createHubServer(opts: HubServerOptions): HubServer {
     dataDir,
     reposDir,
     publicUrl: (opts.publicUrl ?? "http://127.0.0.1:4343").replace(/\/+$/, ""),
-    orgHookToken: orgHook.value,
     upstreamKeys,
     upstreamBases: opts.upstreamBases ?? {},
     fetch: opts.fetch ?? ((req) => fetch(req)),
@@ -130,7 +125,8 @@ export function createHubServer(opts: HubServerOptions): HubServer {
 
   const app = new Hono<HubEnv>();
   app.onError((err, c) => {
-    const path = new URL(c.req.url).pathname;
+    // A webhook's address is for its owner and its sender only.
+    const path = new URL(c.req.url).pathname.replace(/^\/webhooks\/.*/, "/webhooks/…");
     ctx.log(`unhandled error on ${c.req.method} ${path}: ${err.stack ?? err.message}`);
     try { opts.reportError?.(err, { method: c.req.method, path }); } catch { /* reporting must never fail a request */ }
     return c.json({ error: "internal error" }, 500);
@@ -173,7 +169,6 @@ export function createHubServer(opts: HubServerOptions): HubServer {
     adminKey: admin.value,
     adminKeyGenerated: admin.generated,
     adminKeyPath: admin.path,
-    orgHookToken: orgHook.value,
     listen(port = 4343, hostname = "127.0.0.1") {
       // Clip uploads are large multipart bodies; allow them (plus thumbnail/meta headroom) past Bun's 128 MiB default.
       server = Bun.serve<ProxyWsData>({

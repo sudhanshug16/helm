@@ -5,10 +5,8 @@ import { join } from "node:path";
 import { z } from "zod";
 import {
   getHubMasterTemplateJsonSchema,
-  HubEventClaimResponseSchema,
   HubIdentitySchema,
   HubMasterTemplateSchema,
-  HubQueuedEventSchema,
   IssueReportSchema,
   type HubAutomationRunReport,
 } from "@helm/protocol";
@@ -36,22 +34,19 @@ function makeHub(opts: Partial<HubServerOptions> = {}): { hub: HubServer; dir: s
 }
 
 describe("bootstrap + users + keys", () => {
-  test("generates a 0600 admin key and org hook token on first boot and reuses them", async () => {
+  test("generates a 0600 admin key on first boot and reuses them", async () => {
     const { hub, dir } = makeHub();
     expect(hub.adminKeyGenerated).toBe(true);
     const path = join(dir, "admin-key.txt");
     expect(readFileSync(path, "utf8").trim()).toBe(hub.adminKey);
     expect(statSync(path).mode & 0o777).toBe(0o600);
-    expect(statSync(join(dir, "org-hook-token.txt")).mode & 0o777).toBe(0o600);
     expect(existsSync(join(dir, "repos", "org", "shared.git", "HEAD"))).toBe(true);
     const adminKey = hub.adminKey;
-    const orgToken = hub.orgHookToken;
     await hub.close();
     const again = createHubServer({ dataDir: dir, env: {}, log: () => {} });
     cleanups.push(() => again.close());
     expect(again.adminKeyGenerated).toBe(false);
     expect(again.adminKey).toBe(adminKey);
-    expect(again.orgHookToken).toBe(orgToken);
   });
 
   test("explicit admin key is used and never written to disk", () => {
@@ -69,7 +64,6 @@ describe("bootstrap + users + keys", () => {
     const alice = await createUser(hub, "Alice@Example.com", { name: "Alice", allowedProviders: ["anthropic"], monthlyTokenLimit: 5000 });
     expect(alice.key.startsWith("hk_")).toBe(true);
     expect(alice.userId.startsWith("usr_")).toBe(true);
-    expect(alice.res.json.webhookBaseUrl).toBe(`https://hub.test/hooks/${alice.webhookToken}`);
     expect(alice.res.json.gitUserRepoUrl).toBe(`https://hub.test/git/users/${alice.userId}.git`);
     expect(existsSync(join(dir, "repos", "users", `${alice.userId}.git`, "HEAD"))).toBe(true);
 
@@ -92,7 +86,6 @@ describe("bootstrap + users + keys", () => {
       email: "alice@example.com",
       name: "Alice",
       role: "member",
-      webhookBaseUrl: `https://hub.test/hooks/${alice.webhookToken}`,
       gitUserRepoUrl: `https://hub.test/git/users/${alice.userId}.git`,
       gitOrgRepoUrl: "https://hub.test/git/org/shared.git",
       allowedProviders: ["anthropic"],
@@ -319,112 +312,6 @@ describe("bootstrap + users + keys", () => {
     expect(store.findActiveKeyByHash(hash)?.id).toBe(fresh.id);
     // Inserting a second active key with the same hash still fails at the DB layer.
     expect(() => store.insertApiKey({ userId: "usr_1", label: "Dup", prefix: "reusable", hash })).toThrow();
-  });
-});
-
-describe("webhook ingress + durable event queue", () => {
-  test("personal + shared events, dedupe, poll, ack, and atomic claims across devices", async () => {
-    const { hub } = makeHub();
-    const alice = await createUser(hub, "alice@example.com");
-    const bob = await createUser(hub, "bob@example.com");
-
-    const hook = await call(hub, "POST", `/hooks/${alice.webhookToken}/noscrubs/scrubber.deactivated`, {
-      body: { scrubberId: "scr_1", reason: "idle" },
-      headers: { "x-helm-dedupe-key": "delivery-1", "x-github-event": "ping", authorization: "Bearer should-not-be-stored" },
-    });
-    expect(hook.status).toBe(202);
-    expect(hook.json).toMatchObject({ ok: true, topic: "noscrubs.scrubber.deactivated", scope: "personal", duplicate: false });
-
-    // Duplicate delivery collapses.
-    const dup = await call(hub, "POST", `/hooks/${alice.webhookToken}/noscrubs/scrubber.deactivated`, {
-      body: { scrubberId: "scr_1" },
-      headers: { "x-helm-dedupe-key": "delivery-1" },
-    });
-    expect(dup.status).toBe(200);
-    expect(dup.json).toMatchObject({ duplicate: true, id: hook.json.id });
-
-    // Topic via ?topic= and default.
-    expect((await call(hub, "POST", `/hooks/${alice.webhookToken}?topic=github.push`, { body: { a: 1 } })).json.topic).toBe("github.push");
-    expect((await call(hub, "POST", `/hooks/${bob.webhookToken}`, { body: "plain text", headers: { "content-type": "text/plain" } })).json.topic).toBe(
-      "default",
-    );
-
-    // Org-wide event.
-    const org = await call(hub, "POST", `/hooks/org/${hub.orgHookToken}/github/pull_request.opened`, { body: { number: 7 } });
-    expect(org.status).toBe(202);
-    expect(org.json).toMatchObject({ scope: "shared", topic: "github.pull_request.opened" });
-    expect((await call(hub, "POST", "/hooks/org/wrong-token/x", { body: {} })).status).toBe(404);
-    expect((await call(hub, "POST", "/hooks/wh_unknown/x", { body: {} })).status).toBe(404);
-
-    // Poll requires a user key + deviceId.
-    expect((await call(hub, "GET", "/api/events/poll?deviceId=d1")).status).toBe(401);
-    expect((await call(hub, "GET", "/api/events/poll", { key: alice.key })).status).toBe(400);
-
-    const pollA = await call(hub, "GET", "/api/events/poll?deviceId=alice-laptop&afterSeq=0&limit=2", { key: alice.key });
-    expect(pollA.status).toBe(200);
-    const eventsA = pollA.json.events.map((e: unknown) => HubQueuedEventSchema.parse(e));
-    expect(eventsA.map((e: { topic: string }) => e.topic)).toEqual(["noscrubs.scrubber.deactivated", "github.push"]);
-    expect(eventsA[0].payload).toEqual({ scrubberId: "scr_1", reason: "idle" });
-    expect(eventsA[0].headers["x-github-event"]).toBe("ping");
-    expect(eventsA[0].headers.authorization).toBeUndefined();
-    expect(eventsA[0].dedupeKey).toBe("delivery-1");
-    expect(pollA.json.remainingCount).toBe(1); // the shared org event (bob's personal one is invisible)
-    expect(pollA.json.nextSeq).toBe(eventsA[1].seq);
-
-    const pollA2 = await call(hub, "GET", `/api/events/poll?deviceId=alice-laptop&afterSeq=${pollA.json.nextSeq}`, { key: alice.key });
-    expect(pollA2.json.events.map((e: { topic: string }) => e.topic)).toEqual(["github.pull_request.opened"]);
-    expect(pollA2.json.remainingCount).toBe(0);
-
-    // Ack advances the cursor: a poll with afterSeq=0 now resumes after it.
-    const ack = await call(hub, "POST", "/api/events/ack", { key: alice.key, body: { deviceId: "alice-laptop", lastSeq: pollA2.json.nextSeq } });
-    expect(ack.json).toMatchObject({ ok: true, lastAckSeq: pollA2.json.nextSeq });
-    expect((await call(hub, "GET", "/api/events/poll?deviceId=alice-laptop&afterSeq=0", { key: alice.key })).json.events).toHaveLength(0);
-    // Ack never rewinds.
-    await call(hub, "POST", "/api/events/ack", { key: alice.key, body: { deviceId: "alice-laptop", lastSeq: 1 } });
-    expect((await call(hub, "GET", "/api/events/poll?deviceId=alice-laptop", { key: alice.key })).json.cursor).toBe(pollA2.json.nextSeq);
-    // A different device has its own cursor.
-    expect((await call(hub, "GET", "/api/events/poll?deviceId=alice-desktop", { key: alice.key })).json.events).toHaveLength(3);
-
-    // Bob sees his personal + the shared event, never Alice's.
-    const pollB = await call(hub, "GET", "/api/events/poll?deviceId=bob-laptop", { key: bob.key });
-    expect(pollB.json.events.map((e: { topic: string }) => e.topic)).toEqual(["default", "github.pull_request.opened"]);
-    expect(pollB.json.events[0].payload).toEqual({ raw: "plain text" });
-
-    // Limit is capped at 100.
-    expect((await call(hub, "GET", "/api/events/poll?deviceId=x&limit=5000", { key: bob.key })).status).toBe(200);
-
-    // Atomic claim: two devices race for the same shared event + automation; exactly one wins.
-    const sharedId = org.json.id as string;
-    const [c1, c2] = await Promise.all([
-      call(hub, "POST", `/api/events/${sharedId}/claim`, { key: alice.key, body: { automationId: "pr-triage", deviceId: "alice-laptop" } }),
-      call(hub, "POST", `/api/events/${sharedId}/claim`, { key: bob.key, body: { automationId: "pr-triage", deviceId: "bob-laptop" } }),
-    ]);
-    const r1 = HubEventClaimResponseSchema.parse(c1.json);
-    const r2 = HubEventClaimResponseSchema.parse(c2.json);
-    expect([r1.claimed, r2.claimed].filter(Boolean)).toHaveLength(1);
-    const winner = r1.claimed ? "alice-laptop" : "bob-laptop";
-    expect(r1.claimedBy).toBe(winner);
-    expect(r2.claimedBy).toBe(winner);
-    // Re-claim by the winner is idempotent; a different automation can claim independently.
-    const again = await call(hub, "POST", `/api/events/${sharedId}/claim`, {
-      key: winner === "alice-laptop" ? alice.key : bob.key,
-      body: { automationId: "pr-triage", deviceId: winner },
-    });
-    expect(again.json.claimed).toBe(true);
-    expect(
-      (await call(hub, "POST", `/api/events/${sharedId}/claim`, { key: bob.key, body: { automationId: "other-automation", deviceId: "bob-laptop" } })).json.claimed,
-    ).toBe(true);
-    // Bob cannot claim Alice's personal event.
-    expect((await call(hub, "POST", `/api/events/${hook.json.id}/claim`, { key: bob.key, body: { automationId: "m1", deviceId: "b" } })).status).toBe(404);
-
-    const recent = await call(hub, "GET", "/api/events/recent", { key: hub.adminKey });
-    expect(recent.json.events).toHaveLength(4);
-  });
-
-  test("oversized webhook bodies are rejected", async () => {
-    const { hub } = makeHub({ maxWebhookBytes: 64 });
-    const alice = await createUser(hub, "alice@example.com");
-    expect((await call(hub, "POST", `/hooks/${alice.webhookToken}/x`, { body: { big: "x".repeat(200) } })).status).toBe(413);
   });
 });
 

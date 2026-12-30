@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { HubWebhookSourceId } from "./ids";
+import { HubWebhookId } from "./ids";
 import { ThreadLinkKind } from "./thread-links";
 
 /**
@@ -83,9 +83,6 @@ export const HubIdentitySchema = z.object({
   email: z.string(),
   name: z.string(),
   role: HubRoleSchema,
-  /** Per-user token embedded in personal webhook URLs. */
-  webhookToken: z.string(),
-  webhookBaseUrl: z.string(),
   /** Git remote for the user's personal automations repo. */
   gitUserRepoUrl: z.string(),
   /** Git remote for the org's shared automations repo. */
@@ -154,10 +151,7 @@ export const HubClipUploadMetaSchema = z.object({
 });
 export type HubClipUploadMeta = z.infer<typeof HubClipUploadMetaSchema>;
 
-export const HubEventScopeSchema = z.enum(["personal", "shared"]);
-export type HubEventScope = z.infer<typeof HubEventScopeSchema>;
-
-/** A webhook (or other) event the hub queued for this user / org. */
+/** An event one of this user's webhooks received. Only their own Helm gets it. */
 export const HubQueuedEventSchema = z.object({
   /** Monotonic hub-side sequence; pods poll with `after=<seq>`. */
   seq: z.number().int(),
@@ -165,9 +159,8 @@ export const HubQueuedEventSchema = z.object({
   /** Dotted topic (e.g. `github.pull_request.opened`) matched by automation webhook triggers. */
   topic: z.string().min(1),
   source: z.string(),
-  /** Optional `hub_webhook_sources.id` that accepted this event. */
-  sourceId: z.string().nullable().optional(),
-  scope: HubEventScopeSchema,
+  /** The webhook that took it in. */
+  webhookId: HubWebhookId,
   payload: z.record(z.string(), z.unknown()),
   headers: z.record(z.string(), z.string()),
   dedupeKey: z.string().nullable().optional(),
@@ -175,11 +168,17 @@ export const HubQueuedEventSchema = z.object({
 });
 export type HubQueuedEvent = z.infer<typeof HubQueuedEventSchema>;
 
-/** Claim a shared event for one automation so `once_globally` automations run on exactly one device. */
+/** One of a user's computers takes an event, for an automation or for one way of handling it, so that it happens once. */
 export const HubEventClaimRequestSchema = z.object({
-  automationId: z.string().min(1),
+  /** An automation's id, or one of `HUB_EVENT_HANDLERS`. */
+  handler: z.string().min(1),
   deviceId: z.string().min(1),
 });
+/**
+ * `linked`: a computer with a chat linked to what the event is about. `unlinked`: one without. The Hub gives an event to
+ * `unlinked` only while no computer has it as `linked`, and always to the first `linked`.
+ */
+export const HUB_EVENT_HANDLERS = { linked: "hub:linked", unlinked: "hub:unlinked" } as const;
 export type HubEventClaimRequest = z.infer<typeof HubEventClaimRequestSchema>;
 
 export const HubEventClaimResponseSchema = z.object({
@@ -960,84 +959,65 @@ export const HubBirdseyeUsageOverviewSchema = z.object({
 export type HubBirdseyeUsageOverview = z.infer<typeof HubBirdseyeUsageOverviewSchema>;
 
 /* -------------------------------------------------------------------------- */
-/* Named Hub Webhook Sources (`POST /webhooks/:slug`, `/api/webhook-sources`) */
+/* Hub webhooks (`POST /webhooks/<address>`, `/api/webhooks`)                  */
 /* -------------------------------------------------------------------------- */
 
-export const HubWebhookSourceKindSchema = z.enum(["github", "slack", "generic"]);
-export type HubWebhookSourceKind = z.infer<typeof HubWebhookSourceKindSchema>;
-export const HubWebhookSourceKind = HubWebhookSourceKindSchema;
+export const HubWebhookKindSchema = z.enum(["github", "slack", "generic"]);
+export type HubWebhookKind = z.infer<typeof HubWebhookKindSchema>;
 
-export const HubWebhookSourceSlugSchema = z
-  .string()
-  .trim()
-  .regex(/^[a-z0-9][a-z0-9_-]{1,63}$/, "slug must be 2–64 lowercase letters, digits, - or _");
-export type HubWebhookSourceSlug = z.infer<typeof HubWebhookSourceSlugSchema>;
+const HubWebhookOptions = {
+  /** Generic only. Events get this topic, plus whatever follows the address (`/a/b` adds `.a.b`). */
+  defaultTopic: z.string().trim().max(200),
+  /** Generic only. The kind of chat link its events look for, by the id found at `externalIdPath`. */
+  linkKind: ThreadLinkKind,
+  externalIdPath: z.string().trim().min(1).max(200),
+  /** Generic only. Where the sender puts its signature, when not in `x-helm-signature`. */
+  signatureHeader: z.string().trim().min(1).max(120),
+};
 
-/** A named, signature-verified webhook ingress source hosted on Helm Hub. Never carries the raw signing secret. */
-export const HubWebhookSourceSchema = z.object({
-  id: HubWebhookSourceId,
-  slug: HubWebhookSourceSlugSchema,
+/** One user's webhook. The Hub made its address, and only that user sees it. Never carries the secret. */
+export const HubWebhookSchema = z.object({
+  id: HubWebhookId,
   name: z.string().trim().min(1).max(120),
-  kind: HubWebhookSourceKindSchema,
-  scope: HubEventScopeSchema,
-  userId: z.string().min(1).nullable().optional(),
-  hasSecret: z.boolean(),
-  signatureHeader: z.string().trim().min(1).max(120).nullable().optional(),
-  defaultTopic: z.string().max(200).default(""),
-  linkKind: ThreadLinkKind.nullable().optional(),
-  externalIdPath: z.string().trim().min(1).max(200).nullable().optional(),
-  enabled: z.boolean().default(true),
-  webhookUrl: z.string().min(1),
+  kind: HubWebhookKindSchema,
+  url: z.string().min(1),
+  enabled: z.boolean(),
+  defaultTopic: HubWebhookOptions.defaultTopic,
+  linkKind: HubWebhookOptions.linkKind.optional(),
+  externalIdPath: HubWebhookOptions.externalIdPath.optional(),
+  signatureHeader: HubWebhookOptions.signatureHeader.optional(),
   createdAt: z.string(),
   updatedAt: z.string(),
 });
-export type HubWebhookSource = z.infer<typeof HubWebhookSourceSchema>;
-export const HubWebhookSource = HubWebhookSourceSchema;
+export type HubWebhook = z.infer<typeof HubWebhookSchema>;
 
-export const HubWebhookSourceCreateInputSchema = z.object({
+/** Slack makes its own signing secret, so the person pastes that one. The Hub makes all others. */
+const SlackSigningSecret = z.string().trim().min(8).max(512).optional();
+
+export const HubWebhookCreateInputSchema = z.object({
   name: z.string().trim().min(1).max(120),
-  /** Auto-slugified from `name` on the Hub when omitted. */
-  slug: HubWebhookSourceSlugSchema.optional(),
-  kind: HubWebhookSourceKindSchema,
-  scope: HubEventScopeSchema.default("personal"),
-  /** Optional signing secret (stored write-only on the Hub; never returned by list/get). */
-  secret: z.string().min(1).max(512).optional(),
-  /** Ask the Hub to generate a strong random secret and return it once on creation. */
-  generateSecret: z.boolean().optional(),
-  signatureHeader: z.string().trim().min(1).max(120).optional(),
-  defaultTopic: z.string().trim().max(200).optional(),
-  linkKind: ThreadLinkKind.optional(),
-  externalIdPath: z.string().trim().min(1).max(200).optional(),
-  enabled: z.boolean().default(true),
-});
-export type HubWebhookSourceCreateInput = z.input<typeof HubWebhookSourceCreateInputSchema>;
-export const HubWebhookSourceCreateInput = HubWebhookSourceCreateInputSchema;
+  kind: HubWebhookKindSchema,
+  slackSecret: SlackSigningSecret,
+  defaultTopic: HubWebhookOptions.defaultTopic.optional(),
+  linkKind: HubWebhookOptions.linkKind.optional(),
+  externalIdPath: HubWebhookOptions.externalIdPath.optional(),
+  signatureHeader: HubWebhookOptions.signatureHeader.optional(),
+}).refine((v) => (v.kind === "slack") === (v.slackSecret !== undefined), { message: "a Slack webhook, and only that, needs Slack's signing secret" });
+export type HubWebhookCreateInput = z.input<typeof HubWebhookCreateInputSchema>;
 
-export const HubWebhookSourceUpdateInputSchema = z
-  .object({
-    id: HubWebhookSourceId,
-    name: z.string().trim().min(1).max(120).optional(),
-    enabled: z.boolean().optional(),
-    /** Provide a new secret to rotate it, or `null` to clear secret verification. */
-    secret: z.string().min(1).max(512).nullish(),
-    signatureHeader: z.string().trim().min(1).max(120).nullish(),
-    defaultTopic: z.string().trim().max(200).optional(),
-    linkKind: ThreadLinkKind.nullish(),
-    externalIdPath: z.string().trim().min(1).max(200).nullish(),
-  })
-  .refine(
-    (v) =>
-      v.name !== undefined ||
-      v.enabled !== undefined ||
-      v.secret !== undefined ||
-      v.signatureHeader !== undefined ||
-      v.defaultTopic !== undefined ||
-      v.linkKind !== undefined ||
-      v.externalIdPath !== undefined,
-    { message: "update must change at least one field" },
-  );
-export type HubWebhookSourceUpdateInput = z.input<typeof HubWebhookSourceUpdateInputSchema>;
-export const HubWebhookSourceUpdateInput = HubWebhookSourceUpdateInputSchema;
+export const HubWebhookUpdateInputSchema = z.object({
+  id: HubWebhookId,
+  name: z.string().trim().min(1).max(120).optional(),
+  enabled: z.boolean().optional(),
+}).refine((v) => v.name !== undefined || v.enabled !== undefined, { message: "update must change at least one field" });
+export type HubWebhookUpdateInput = z.input<typeof HubWebhookUpdateInputSchema>;
+
+export const HubWebhookNewSecretInputSchema = z.object({ id: HubWebhookId, slackSecret: SlackSigningSecret });
+export type HubWebhookNewSecretInput = z.input<typeof HubWebhookNewSecretInputSchema>;
+
+/** `secret` is there once, when the Hub made it. It can't be read again. */
+export const HubWebhookWithSecretSchema = z.object({ webhook: HubWebhookSchema, secret: z.string().optional() });
+export type HubWebhookWithSecret = z.infer<typeof HubWebhookWithSecretSchema>;
 
 /* -------------------------------------------------------------------------- */
 /* Hub Sync Relay (OpLog + Encrypted Secrets + Unified Files / Attachments)   */

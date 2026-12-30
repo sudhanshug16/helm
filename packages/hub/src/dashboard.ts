@@ -188,7 +188,7 @@ const SCRIPT = `
 (function () {
   "use strict";
   var KEY_STORE = "helm-hub-key";
-  var state = { key: null, session: null, tab: "overview", issueFilter: "open", reveal: null, webhookReveal: null, templateMsg: null };
+  var state = { key: null, session: null, tab: "overview", issueFilter: "open", reveal: null, webhookSecret: null, webhookDeleted: null, templateMsg: null };
   // Master Template editor: draft object (Form) and text (Raw JSON) kept in sync on mode switch.
   var tpl = { saved: null, draft: null, mode: "form", jsonText: "", jsonError: "", errors: {}, sections: {}, stash: {} };
   var openItems = typeof WeakMap === "function" ? new WeakMap() : null;
@@ -199,8 +199,8 @@ const SCRIPT = `
   var prov = { items: null, statsById: {}, oauth: {}, editOpen: {}, loadingStats: {}, loadingAllStats: false, addType: "claude", addSlug: "" };
   // Users & personal API keys inline forms state.
   var usrKeys = { users: null, meKeys: null, addOpen: {}, renameOpen: {}, addErr: {}, meAddOpen: false, meAddErr: "" };
-  // Webhook source creation form state.
-  var wh = { addKind: "github", addSlug: "" };
+  // What the form for a new webhook starts with.
+  var wh = { kind: "github", name: "" }, webhooks = [];
   // Usage tab: range preset, dimension filters, chart metric, recent-requests page, bird's-eye + quota stats.
   var usage = { range: "30d", filters: {}, metric: "tokens", offset: 0, pageSize: 25, data: null, logs: null, overview: null, providerStats: null, me: null, seq: 0 };
   var root = document.getElementById("app");
@@ -211,8 +211,12 @@ const SCRIPT = `
     t.textContent = msg; t.classList.add("on");
     clearTimeout(toast._t); toast._t = setTimeout(function () { t.classList.remove("on"); }, 1800);
   }
+  /** Whether the secret on screen may go: copied, or the person says so. */
+  function mayDropSecret() {
+    return !state.webhookSecret || state.webhookSecretCopied || confirm("You have not copied the secret of " + state.webhookSecret.webhook.name + ". It can’t be shown again. Go on without it?");
+  }
   function copy(text) {
-    if (navigator.clipboard) navigator.clipboard.writeText(text).then(function () { toast("Copied"); }, function () { toast("Copy failed"); });
+    if (navigator.clipboard) navigator.clipboard.writeText(text).then(function () { if (state.webhookSecret && text === state.webhookSecret.secret) state.webhookSecretCopied = true; toast("Copied"); }, function () { toast("Copy failed"); });
   }
   function loadKey() { try { return sessionStorage.getItem(KEY_STORE); } catch (e) { return null; } }
   function saveKey(k) { try { if (k) sessionStorage.setItem(KEY_STORE, k); else sessionStorage.removeItem(KEY_STORE); } catch (e) {} }
@@ -281,11 +285,10 @@ const SCRIPT = `
     if (!events.length) return '<div class="empty">No webhook events yet</div>';
     return '<div class="feed">' + events.map(function (e) {
       return '<div class="item"><div class="row1"><span class="mono">#' + esc(e.seq) + "</span><strong>" + esc(e.topic) + "</strong>" +
-        '<span class="badge ' + (e.scope === "shared" ? "accent" : "") + '">' + esc(e.scope) + "</span>" +
         '<span class="muted">' + esc(e.source) + "</span>" +
-        (e.claims ? '<span class="badge ok">claimed ×' + esc(e.claims) + "</span>" : '<span class="badge warn">waiting for pod</span>') +
+        (e.claims ? '<span class="badge ok">claimed ×' + esc(e.claims) + "</span>" : '<span class="badge warn">waiting for Helm</span>') +
         (e.dedupeKey ? '<span class="muted mono">dedupe ' + esc(e.dedupeKey) + "</span>" : "") +
-        '<span class="spacer"></span><span class="muted">' + (e.userId ? esc(e.userId) + " · " : "") + ago(e.receivedAt) + "</span></div>" +
+        '<span class="spacer"></span><span class="muted">' + ago(e.receivedAt) + "</span></div>" +
         "<details><summary>Payload</summary><pre>" + esc(JSON.stringify(e.payload, null, 2)) + "</pre></details></div>";
     }).join("") + "</div>";
   }
@@ -302,7 +305,6 @@ const SCRIPT = `
       (r.email ? copyLine("User", r.email) : "") +
       (r.label ? copyLine("Key name", r.label) : "") +
       copyLine("API key", r.key) +
-      (r.webhookBaseUrl ? copyLine("Webhook URL", r.webhookBaseUrl + "/<topic>") : "") +
       (r.gitUserRepoUrl ? copyLine("Automations repo", r.gitUserRepoUrl) : "") +
       '<div style="margin-top:8px"><button type="button" class="btn small" data-act="dismiss-reveal">I saved it</button></div></div>';
   }
@@ -371,8 +373,8 @@ const SCRIPT = `
         card("Spend by provider", null, table([{ label: "Provider" }, { label: "Requests", num: true }, { label: "Tokens", num: true }, { label: "Est. cost", num: true }],
           o.usage.byProvider.map(function (r) { return "<tr><td>" + esc(r.provider) + '</td><td class="num">' + num(r.requests) + '</td><td class="num">' + num(r.inputTokens + r.outputTokens) + '</td><td class="num">' + usd(r.estimatedCostUsd) + "</td></tr>"; }), "No usage yet")) +
         "</div><div style=\\"height:14px\\"></div>";
-      html += '<div class="grid two">' + card("Recent runs", o.runs.recent.length, runsTable(o.runs.recent.slice(0, 8))) + card("Recent webhook events", o.events.recent.length, eventsFeed(o.events.recent.slice(0, 8))) + "</div>";
-      html += '<div style="height:14px"></div>' + card("Org endpoints", null, '<div class="body">' + copyLine("Org webhook URL", o.orgWebhookBaseUrl + "/<topic>") + copyLine("Shared automations repo", o.gitOrgRepoUrl) + "</div>");
+      html += '<div class="grid">' + card("Recent runs", o.runs.recent.length, runsTable(o.runs.recent.slice(0, 8))) + "</div>";
+      html += '<div style="height:14px"></div>' + card("Org endpoints", null, '<div class="body">' + copyLine("Shared automations repo", o.gitOrgRepoUrl) + "</div>");
       return html;
     }
     var meRes = await Promise.all([
@@ -407,7 +409,7 @@ const SCRIPT = `
       kpi("Providers", me.allowedProviders.length ? esc(me.allowedProviders.join(", ")) : "all", "allowed") +
       "</div>" +
       '<div id="me-keys-root">' + renderMeKeysCard(myKeys, state.session && state.session.user) + '</div><div style="height:14px"></div>' +
-      card("Your endpoints", null, '<div class="body">' + copyLine("Webhook base URL", me.webhookBaseUrl + "/<topic>") + copyLine("Personal automations repo", me.gitUserRepoUrl) + copyLine("Shared automations repo", me.gitOrgRepoUrl) + "</div>") +
+      card("Your endpoints", null, '<div class="body">' + copyLine("Personal automations repo", me.gitUserRepoUrl) + copyLine("Shared automations repo", me.gitOrgRepoUrl) + "</div>") +
       '<div style="height:14px"></div>' + card("Recent runs", runs.runs.length, runsTable(runs.runs));
   }
 
@@ -729,8 +731,7 @@ const SCRIPT = `
             '<label class="usr-lim-field" style="margin-top:5px"><span>Allowed providers</span><input class="field" data-providers-for="' + esc(u.id) + '" value="' + esc((u.allowedProviders || []).join(", ")) + '" placeholder="all (comma-separated slugs)"></label>' +
             '<div class="usr-limits-foot"><button type="button" class="btn small" data-act="save-limit" data-user="' + esc(u.id) + '">Save limits</button></div></td>' +
           '<td class="num">' + num(tokens) + '</td><td class="num">' + usd(u.usage.estimatedCostUsd) + "</td>" +
-          '<td style="white-space:nowrap"><button type="button" class="btn small" data-copy="' + esc(u.webhookBaseUrl + "/") + '">Webhook URL</button> ' +
-          '<button type="button" class="btn small ' + (u.disabled ? "" : "danger") + '" data-act="toggle-user" data-user="' + esc(u.id) + '" data-disabled="' + (u.disabled ? "1" : "0") + '">' + (u.disabled ? "Enable" : "Disable") + "</button></td></tr>";
+          '<td style="white-space:nowrap"><button type="button" class="btn small ' + (u.disabled ? "" : "danger") + '" data-act="toggle-user" data-user="' + esc(u.id) + '" data-disabled="' + (u.disabled ? "1" : "0") + '">' + (u.disabled ? "Enable" : "Disable") + "</button></td></tr>";
       }),
       "No users yet — create the first one above"
     ));
@@ -879,94 +880,65 @@ const SCRIPT = `
     return '<span class="badge ' + tone + '">' + esc(kind) + "</span>";
   }
 
-  function canManageWebhook(src) {
-    if (!state.session) return false;
-    if (state.session.isAdmin) return true;
-    return src.scope === "personal" && state.session.user && src.userId === state.session.user.id;
-  }
-
-  function webhookRevealHtml() {
-    var r = state.webhookReveal;
+  /** Stays, on every tab, until it is put away: the Hub can't show the secret again. */
+  function webhookSecretHtml() {
+    var r = state.webhookSecret;
     if (!r) return "";
-    return '<div class="reveal" id="webhook-secret-reveal"><h4>Webhook source created: ' + esc(r.name) + " (" + esc(r.kind) + ")</h4>" +
-      copyLine("Webhook URL", r.webhookUrl) +
-      (r.secret
-        ? '<p class="dim" style="margin:6px 0 4px;font-size:12.5px">Save this signing secret now — it is shown only once.</p>' + copyLine("Signing secret", r.secret)
-        : '<p class="dim" style="margin:6px 0 4px;font-size:12.5px">No signing secret configured (unsigned webhook).</p>') +
-      '<div style="margin-top:8px"><button class="btn small" data-act="dismiss-wh-reveal">Dismiss</button></div></div>';
+    return '<div class="reveal" id="webhook-secret-reveal"><h4>' + esc(r.webhook.name) + "</h4>" + copyLine("Address", r.webhook.url) +
+      '<p class="dim" style="margin:6px 0 4px;font-size:12.5px">The secret is shown only now. Paste it where the sender asks for it.</p>' + copyLine("Secret", r.secret) +
+      '<div style="margin-top:8px"><button class="btn small" data-act="wh-secret-done">Done</button></div></div>';
   }
 
-  function webhookSourcesTable(sources) {
+  function webhooksTable(list) {
     return table(
-      [{ label: "Source" }, { label: "Kind / Scope" }, { label: "Webhook URL" }, { label: "Routing & Auth" }, { label: "Status" }, { label: "" }],
-      sources.map(function (src) {
-        var meta = [];
-        meta.push(src.hasSecret ? '<span class="badge ok">signed</span>' : '<span class="badge warn">unsigned</span>');
-        if (src.signatureHeader) meta.push('<span class="mono muted">hdr: ' + esc(src.signatureHeader) + "</span>");
-        if (src.defaultTopic) meta.push('<span class="mono muted">topic: ' + esc(src.defaultTopic) + "</span>");
-        if (src.linkKind) meta.push('<span class="mono muted">link: ' + esc(src.linkKind) + "</span>");
-        if (src.externalIdPath) meta.push('<span class="mono muted">extId: ' + esc(src.externalIdPath) + "</span>");
-        var actions = canManageWebhook(src)
-          ? '<div class="form-row">' +
-            '<button class="btn small" data-act="wh-toggle" data-wh="' + esc(src.id) + '" data-enabled="' + (src.enabled ? "1" : "0") + '">' + (src.enabled ? "Disable" : "Enable") + "</button>" +
-            '<button class="btn small danger" data-act="wh-delete" data-wh="' + esc(src.id) + '" data-slug="' + esc(src.slug) + '">Delete</button>' +
-            "</div>"
-          : '<span class="muted">read-only</span>';
-        return "<tr><td><div><strong>" + esc(src.name) + '</strong></div><div class="mono muted">' + esc(src.slug) + "</div></td>" +
-          "<td>" + webhookKindBadge(src.kind) + ' <span class="badge ' + (src.scope === "shared" ? "accent" : "") + '">' + esc(src.scope) + "</span></td>" +
-          '<td><div class="copyline" style="margin:0"><code>' + esc(src.webhookUrl) + '</code><button class="btn small" data-copy="' + esc(src.webhookUrl) + '">Copy</button></div></td>' +
-          '<td><div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center">' + meta.join(" ") + "</div></td>" +
-          "<td>" + (src.enabled ? '<span class="badge ok">enabled</span>' : '<span class="badge danger">disabled</span>') + "</td>" +
-          "<td>" + actions + "</td></tr>";
+      [{ label: "Webhook" }, { label: "Address" }, { label: "Events" }, { label: "Status" }, { label: "" }],
+      list.map(function (w) {
+        var meta = [w.defaultTopic, w.linkKind && "link: " + w.linkKind, w.externalIdPath && "id: " + w.externalIdPath, w.signatureHeader && "header: " + w.signatureHeader].filter(Boolean);
+        var data = '" data-wh="' + esc(w.id) + '" data-kind="' + esc(w.kind) + '" data-name="' + esc(w.name) + '"';
+        return "<tr><td><strong>" + esc(w.name) + "</strong> " + webhookKindBadge(w.kind) + "</td>" +
+          '<td><div class="copyline" style="margin:0"><code>' + esc(w.url) + '</code><button class="btn small" data-copy="' + esc(w.url) + '">Copy</button></div></td>' +
+          '<td><span class="mono muted">' + esc(meta.join(" · ")) + "</span></td>" +
+          "<td>" + (w.enabled ? '<span class="badge ok">on</span>' : '<span class="badge warn">paused</span>') + "</td>" +
+          '<td><div class="form-row"><button class="btn small" data-act="wh-toggle' + data + ' data-enabled="' + (w.enabled ? "1" : "0") + '">' + (w.enabled ? "Pause" : "Resume") + "</button>" +
+          '<button class="btn small" data-act="wh-secret' + data + '>New secret</button>' +
+          '<button class="btn small danger" data-act="wh-delete' + data + '>Delete</button></div></td></tr>';
       }),
-      "No webhook sources configured yet"
+      "No webhooks yet"
     );
   }
 
-  function webhookCreateForm() {
-    var s = state.session;
-    var kind = wh.addKind || "github";
-    var previewSlug = (wh.addSlug || "").trim().toLowerCase() || (kind === "github" ? "github-prs" : kind === "slack" ? "slack-events" : "linear-issues");
-    var scopeOpts = s.isAdmin && s.user
-      ? '<option value="shared">Org shared</option><option value="personal">Personal</option>'
-      : s.isAdmin
-        ? '<option value="shared">Org shared</option>'
-        : '<option value="personal">Personal</option>';
-    return '<form id="create-webhook-source" class="prov-form">' +
-      '<div class="form-row">' +
-      '<select class="field" name="kind" data-wh-kind-select="1">' +
-      '<option value="github"' + (kind === "github" ? " selected" : "") + ">GitHub</option>" +
-      '<option value="slack"' + (kind === "slack" ? " selected" : "") + ">Slack Events API</option>" +
-      '<option value="generic"' + (kind === "generic" ? " selected" : "") + ">Generic Webhook</option>" +
-      "</select>" +
-      '<input class="field" name="name" placeholder="Name (e.g. GitHub PRs)" required>' +
-      '<input class="field" name="slug" value="' + esc(wh.addSlug) + '" data-wh-slug-input="1" placeholder="Slug (optional, auto from name)">' +
-      '<select class="field" name="scope">' + scopeOpts + "</select>" +
-      "</div>" +
-      '<div class="prov-preview"><span>Ingress URL:</span><code id="wh-slug-preview">' + esc(provOrigin() + "/webhooks/" + previewSlug) + "</code></div>" +
-      '<div class="form-row">' +
-      '<input class="field" name="secret" type="password" autocomplete="off" placeholder="Signing secret (optional; leave blank to auto-generate)">' +
-      '<label class="dim" style="display:inline-flex;align-items:center;gap:6px;font-size:12.5px;white-space:nowrap"><input type="checkbox" name="generateSecret" checked> Auto-generate secret if blank</label>' +
-      "</div>" +
-      '<div class="prov-cond' + (kind === "generic" ? "" : " hidden") + '" data-wh-cond="generic">' +
-      '<input class="field" name="signatureHeader" placeholder="Signature header (default: x-helm-signature)">' +
-      '<input class="field" name="defaultTopic" placeholder="Default topic (default: webhook.<slug>)">' +
-      '<input class="field" name="linkKind" placeholder="Link kind (e.g. linear_issue, webhook)">' +
-      '<input class="field" name="externalIdPath" placeholder="External ID JSON path (e.g. data.identifier)">' +
-      "</div>" +
-      '<div class="form-row"><span class="muted" style="font-size:12px">Deliveries are verified on Hub and durably queued in hub_events until an online pod claims them.</span><span class="spacer"></span><button class="btn primary" type="submit">Create webhook source</button></div>' +
-      "</form>";
+  function webhookForm() {
+    var kinds = [["github", "GitHub"], ["slack", "Slack"], ["generic", "Any other sender"]];
+    return '<form id="create-webhook" class="prov-form"><div class="form-row">' +
+      '<select class="field" name="kind" data-wh-kind-select="1">' + kinds.map(function (k) { return '<option value="' + k[0] + '"' + (wh.kind === k[0] ? " selected" : "") + ">" + k[1] + "</option>"; }).join("") + "</select>" +
+      '<input class="field" name="name" value="' + esc(wh.name) + '" placeholder="Name" required>' +
+      '<button class="btn primary" type="submit">Create</button></div>' +
+      '<div class="prov-cond' + (wh.kind === "slack" ? "" : " hidden") + '" data-wh-cond="slack"><input class="field" name="slackSecret" type="password" autocomplete="off" placeholder="Slack’s signing secret, from Basic Information of your Slack app"></div>' +
+      '<div class="prov-cond' + (wh.kind === "generic" ? "" : " hidden") + '" data-wh-cond="generic">' +
+      '<input class="field" name="defaultTopic" value="' + esc(wh.defaultTopic || "") + '" placeholder="Topic (optional, e.g. linear.issue)">' +
+      '<input class="field" name="linkKind" value="' + esc(wh.linkKind || "") + '" placeholder="Link kind (optional, e.g. linear_issue)">' +
+      '<input class="field" name="externalIdPath" value="' + esc(wh.externalIdPath || "") + '" placeholder="Where the id is (optional, e.g. data.id)">' +
+      '<input class="field" name="signatureHeader" value="' + esc(wh.signatureHeader || "") + '" placeholder="Signature header (optional, x-helm-signature)"></div>' +
+      '<div class="muted" style="font-size:12px">The Hub makes the address, and the secret except for Slack. What arrives goes only to your own Helm, and waits while it is off.</div></form>';
   }
 
   async function viewEvents() {
-    var results = await Promise.all([api("GET", "/api/webhook-sources"), api("GET", "/api/events/recent?limit=100")]);
-    var sources = results[0].sources || [];
-    var events = results[1].events || [];
-    var html = webhookRevealHtml();
-    html += card("Add webhook source", null, '<div class="body">' + webhookCreateForm() + "</div>") + '<div style="height:14px"></div>';
-    html += card("Webhook sources", sources.length, webhookSourcesTable(sources)) + '<div style="height:14px"></div>';
-    html += card("Queued & recent webhook events", events.length, eventsFeed(events));
+    var gap = '<div style="height:14px"></div>', html = webhookSecretHtml(), gone = state.webhookDeleted;
+    if (state.session.user) {
+      var results = await Promise.all([api("GET", "/api/webhooks"), api("GET", "/api/events/recent?limit=100")]);
+      webhooks = results[0].webhooks;
+      if (gone) html += '<div class="reveal"><p style="margin:0 0 8px">' + esc(gone.name) + ' is deleted. Its address will not work again.</p><button class="btn small" data-act="wh-again">Create again</button> <button class="btn small ghost" data-act="wh-again-no">Dismiss</button></div>';
+      html += card("New webhook", null, '<div class="body">' + webhookForm() + "</div>") + gap + card("Your webhooks", results[0].webhooks.length, webhooksTable(results[0].webhooks)) + gap +
+        card("Recent events", results[1].events.length, eventsFeed(results[1].events)) + gap;
+    } else html += card("Your webhooks", null, '<div class="empty">Webhooks belong to a person. Sign in with your own key to see yours.</div>') + gap;
+    if (state.session.isAdmin) html += card("Delete someone’s webhook", null, '<div class="body"><form id="delete-any-webhook" class="form-row"><input class="field" name="address" placeholder="Its address" required><button class="btn small danger" type="submit">Delete</button></form></div>');
     return html;
+  }
+
+  /** Shows the secret the Hub just made. Slack has none to show. */
+  function gotWebhook(res) {
+    if (res.secret) { state.webhookSecret = res; state.webhookSecretCopied = false; }
+    render();
   }
 
   function attachmentView(a) {
@@ -1436,7 +1408,7 @@ const SCRIPT = `
       if (form.key && form.key.value.trim()) body.key = form.key.value.trim();
       try {
         var res = await api("POST", "/api/admin/users", body);
-        state.reveal = { email: res.user.email, label: res.apiKey.label, key: res.apiKey.key, webhookBaseUrl: res.webhookBaseUrl, gitUserRepoUrl: res.gitUserRepoUrl };
+        state.reveal = { email: res.user.email, label: res.apiKey.label, key: res.apiKey.key, gitUserRepoUrl: res.gitUserRepoUrl };
         toast("User created");
         render();
       } catch (e) { toast(e.message); }
@@ -1518,33 +1490,25 @@ const SCRIPT = `
         toast("Provider updated");
         render();
       } catch (e) { toast(e.message); }
-    } else if (form.id === "create-webhook-source") {
+    } else if (form.id === "create-webhook") {
       ev.preventDefault();
-      var wBody = {
-        kind: form.kind.value,
-        name: form.name.value.trim(),
-        scope: form.scope.value,
-        enabled: true,
-      };
-      if (form.slug && form.slug.value.trim()) wBody.slug = form.slug.value.trim().toLowerCase();
-      var secretVal = form.secret ? form.secret.value : "";
-      if (secretVal) wBody.secret = secretVal;
-      else if (form.generateSecret && form.generateSecret.checked) wBody.generateSecret = true;
-      if (form.signatureHeader && form.signatureHeader.value.trim()) wBody.signatureHeader = form.signatureHeader.value.trim();
-      if (form.defaultTopic && form.defaultTopic.value.trim()) wBody.defaultTopic = form.defaultTopic.value.trim();
-      if (form.linkKind && form.linkKind.value.trim()) wBody.linkKind = form.linkKind.value.trim();
-      if (form.externalIdPath && form.externalIdPath.value.trim()) wBody.externalIdPath = form.externalIdPath.value.trim();
+      if (!mayDropSecret()) return;
+      var wBody = { kind: form.kind.value, name: form.name.value.trim() };
+      (wBody.kind === "slack" ? ["slackSecret"] : wBody.kind === "generic" ? ["defaultTopic", "linkKind", "externalIdPath", "signatureHeader"] : []).forEach(function (field) {
+        if (form[field].value.trim()) wBody[field] = form[field].value.trim();
+      });
       try {
-        var wRes = await api("POST", "/api/webhook-sources", wBody);
-        state.webhookReveal = {
-          name: wRes.source.name,
-          slug: wRes.source.slug,
-          kind: wRes.source.kind,
-          webhookUrl: wRes.source.webhookUrl,
-          secret: wRes.secret || null,
-        };
-        wh.addSlug = "";
-        toast("Webhook source /webhooks/" + wRes.source.slug + " created");
+        var made = await api("POST", "/api/webhooks", wBody);
+        wh = { kind: wBody.kind, name: "" }; state.webhookDeleted = null;
+        toast(made.webhook.name + " created");
+        gotWebhook(made);
+      } catch (e) { toast(e.message); }
+    } else if (form.id === "delete-any-webhook") {
+      ev.preventDefault();
+      if (!confirm("Delete this webhook? Its owner stops getting events, and the address never works again.")) return;
+      try {
+        await api("DELETE", "/api/webhooks/" + encodeURIComponent(form.address.value.trim().replace(/^.*\\/webhooks\\//, "").split("/")[0]));
+        toast("Webhook deleted");
         render();
       } catch (e) { toast(e.message); }
     } else if (form.id === "create-cloud-host") {
@@ -1587,15 +1551,6 @@ const SCRIPT = `
       }
       return;
     }
-    if (t.dataset && t.dataset.whSlugInput) {
-      wh.addSlug = t.value;
-      var whPreview = document.getElementById("wh-slug-preview");
-      if (whPreview) {
-        var ws = t.value.trim().toLowerCase() || (wh.addKind === "github" ? "github-prs" : wh.addKind === "slack" ? "slack-events" : "linear-issues");
-        whPreview.textContent = provOrigin() + "/webhooks/" + ws;
-      }
-      return;
-    }
     if (t.dataset && t.dataset.oauthCallback && prov.oauth[t.dataset.oauthCallback]) {
       prov.oauth[t.dataset.oauthCallback].callbackInput = t.value;
       return;
@@ -1625,18 +1580,9 @@ const SCRIPT = `
       return;
     }
     if (t.dataset && t.dataset.whKindSelect) {
-      wh.addKind = t.value;
-      var wForm = document.getElementById("create-webhook-source");
-      if (wForm) {
-        wForm.querySelectorAll("[data-wh-cond]").forEach(function (el) {
-          el.classList.toggle("hidden", el.dataset.whCond !== wh.addKind);
-        });
-        var wp = document.getElementById("wh-slug-preview");
-        if (wp) {
-          var fallbackSlug = wh.addKind === "github" ? "github-prs" : wh.addKind === "slack" ? "slack-events" : "linear-issues";
-          wp.textContent = provOrigin() + "/webhooks/" + ((wForm.slug && wForm.slug.value.trim().toLowerCase()) || fallbackSlug);
-        }
-      }
+      wh.kind = t.value;
+      var wForm = document.getElementById("create-webhook");
+      if (wForm) wForm.querySelectorAll("[data-wh-cond]").forEach(function (el) { el.classList.toggle("hidden", el.dataset.whCond !== wh.kind); });
       return;
     }
     if (t.dataset && t.dataset.uFilter) {
@@ -1776,11 +1722,12 @@ const SCRIPT = `
     var act = el.dataset.act;
     try {
       if (act === "logout") {
-        saveKey(null); state.key = null; state.session = null; state.reveal = null; state.webhookReveal = null;
+        if (!mayDropSecret()) return;
+        saveKey(null); state.key = null; state.session = null; state.reveal = null; state.webhookSecret = null; state.webhookDeleted = null;
         tpl.draft = null; tpl.saved = null; tpl.errors = {};
         prov.items = null; prov.statsById = {}; prov.oauth = {}; prov.editOpen = {}; prov.loadingStats = {}; prov.loadingAllStats = false;
         usrKeys.users = null; usrKeys.meKeys = null; usrKeys.addOpen = {}; usrKeys.renameOpen = {}; usrKeys.addErr = {}; usrKeys.meAddOpen = false; usrKeys.meAddErr = "";
-        wh.addSlug = "";
+        wh = { kind: "github", name: "" }; webhooks = [];
         usage.data = null; usage.logs = null; usage.overview = null; usage.providerStats = null; usage.me = null; usage.offset = 0;
         return renderLogin();
       }
@@ -1891,18 +1838,32 @@ const SCRIPT = `
         return render();
       }
       if (act === "dismiss-reveal") { state.reveal = null; return render(); }
-      if (act === "dismiss-wh-reveal") { state.webhookReveal = null; return render(); }
+      if (act === "wh-secret-done") { if (mayDropSecret()) { state.webhookSecret = null; render(); } return; }
       if (act === "wh-toggle") {
-        await api("PATCH", "/api/webhook-sources/" + encodeURIComponent(el.dataset.wh), { enabled: el.dataset.enabled !== "1" });
-        toast(el.dataset.enabled === "1" ? "Webhook source disabled" : "Webhook source enabled");
+        await api("PATCH", "/api/webhooks/" + encodeURIComponent(el.dataset.wh), { enabled: el.dataset.enabled !== "1" });
+        toast(el.dataset.enabled === "1" ? "Paused" : "Resumed");
         return render();
+      }
+      if (act === "wh-secret") {
+        if (!mayDropSecret()) return;
+        var slackSecret;
+        if (el.dataset.kind === "slack") {
+          slackSecret = prompt("Slack’s new signing secret. The old one stops working at once.");
+          if (!slackSecret) return;
+        } else if (!confirm("Make a new secret for " + el.dataset.name + "? The old one stops working at once, until you give the sender the new one.")) return;
+        var renewed = await api("POST", "/api/webhooks/" + encodeURIComponent(el.dataset.wh) + "/secret", slackSecret ? { slackSecret: slackSecret } : {});
+        toast("The old secret no longer works");
+        return gotWebhook(renewed);
       }
       if (act === "wh-delete") {
-        if (!confirm("Delete webhook source /webhooks/" + (el.dataset.slug || el.dataset.wh) + "?")) return;
-        await api("DELETE", "/api/webhook-sources/" + encodeURIComponent(el.dataset.wh));
-        toast("Webhook source deleted");
+        if (!confirm("Delete " + el.dataset.name + "? Its address never works again.")) return;
+        await api("DELETE", "/api/webhooks/" + encodeURIComponent(el.dataset.wh));
+        if (state.webhookSecret && state.webhookSecret.webhook.id === el.dataset.wh) state.webhookSecret = null;
+        state.webhookDeleted = webhooks.find(function (w) { return w.id === el.dataset.wh; }) || null;
         return render();
       }
+      if (act === "wh-again") { wh = state.webhookDeleted; state.webhookDeleted = null; return render(); }
+      if (act === "wh-again-no") { state.webhookDeleted = null; return render(); }
       if (act === "issue-filter") { state.issueFilter = el.dataset.status; return render(); }
       if (act === "template-mode") return switchMode(el.dataset.mode);
       if (act === "template-import") { var picker = document.getElementById("template-import-file"); if (picker) picker.click(); return; }
@@ -2031,6 +1992,8 @@ const SCRIPT = `
   }
   state.tab = tabFromHash() || state.tab;
   usageFromHash();
+  // Closing the page with a secret nobody copied: the browser asks.
+  window.addEventListener("beforeunload", function (ev) { if (state.webhookSecret && !state.webhookSecretCopied) ev.preventDefault(); });
   window.addEventListener("hashchange", function () {
     var t = tabFromHash();
     var usageChanged = usageFromHash();

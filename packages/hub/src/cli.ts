@@ -13,7 +13,6 @@ Environment:
   HELM_HUB_PORT (4343)  HELM_HUB_HOST (127.0.0.1)  HELM_HUB_DATA_DIR (~/.helm-hub)
   HELM_HUB_PUBLIC_URL (default http://<host>:<port>; set this when behind a proxy / TLS)
   HELM_HUB_ADMIN_KEY (otherwise generated into <data>/admin-key.txt, mode 0600)
-  HELM_HUB_ORG_HOOK_TOKEN (otherwise generated into <data>/org-hook-token.txt)
   HELM_HUB_MAX_CLIP_BYTES (max shared clip upload, default 1073741824 = 1 GiB)
   ANTHROPIC_API_KEY OPENAI_API_KEY GEMINI_API_KEY OPENROUTER_API_KEY SARVAM_API_KEY GROQ_API_KEY (direct /proxy/* upstreams)
 
@@ -59,7 +58,6 @@ const hub = createHubServer({
   } } : {}),
   ...(publicUrl ? { publicUrl } : {}),
   ...(process.env.HELM_HUB_ADMIN_KEY ? { adminKey: process.env.HELM_HUB_ADMIN_KEY } : {}),
-  ...(process.env.HELM_HUB_ORG_HOOK_TOKEN ? { orgHookToken: process.env.HELM_HUB_ORG_HOOK_TOKEN } : {}),
 });
 const server = hub.listen(port, host);
 

@@ -4,8 +4,7 @@ import { Timestamp } from "./common";
 /**
  * First-party GitHub PR integration settings (synced setting `integration.github`).
  *
- * Disabled by default (Developer Mode). Supports both Hub-relayed durable webhooks
- * (`hubWebhookSlug`) and optional pod-side REST polling via a PAT or local `gh` CLI.
+ * Disabled by default (Developer Mode). Events come from the user's own Hub webhooks, and from optional pod-side REST polling via a PAT or local `gh` CLI.
  * Raw tokens never travel in this synced setting; they live in the pod's secret store.
  */
 export const GITHUB_INTEGRATION_SETTING_KEY = "integration.github";
@@ -40,12 +39,10 @@ export const GithubIntegrationConfig = z.object({
   ignoreLogins: z.array(z.string().trim().min(1)).default([]),
   /** Ignore comments/reviews authored by the authenticated GitHub user to avoid self-echo loops. */
   ignoreSelf: z.boolean().default(true),
-  /** Optional Helm Hub webhook source slug (e.g. `github`) backing durable webhook delivery. */
-  hubWebhookSlug: z.string().trim().min(1).max(64).optional(),
 });
 export type GithubIntegrationConfig = z.infer<typeof GithubIntegrationConfig>;
 
-/** Partial patch for `integrations.github.set`; `null` clears optional overrides (`tokenRef`, `hubWebhookSlug`). */
+/** Partial patch for `integrations.github.set`; `null` clears the optional override (`tokenRef`). */
 export const GithubIntegrationConfigPatch = z.object({
   enabled: z.boolean().optional(),
   authMode: GithubAuthMode.optional(),
@@ -59,7 +56,6 @@ export const GithubIntegrationConfigPatch = z.object({
   watchReviews: z.boolean().optional(),
   ignoreLogins: z.array(z.string().trim().min(1)).optional(),
   ignoreSelf: z.boolean().optional(),
-  hubWebhookSlug: z.string().trim().min(1).max(64).nullish(),
 });
 export type GithubIntegrationConfigPatch = z.infer<typeof GithubIntegrationConfigPatch>;
 
@@ -86,6 +82,5 @@ export const GithubIntegrationStatus = z.object({
   lastPollAt: Timestamp.optional(),
   lastError: z.string().optional(),
   watchedPrCount: z.number().int().nonnegative().default(0),
-  hubWebhookUrl: z.string().optional(),
 });
 export type GithubIntegrationStatus = z.infer<typeof GithubIntegrationStatus>;

@@ -479,7 +479,7 @@ export async function onAction(action, payload, ctx) {
 }
 `;
 
-const WEBHOOK_CODE = `// Runs when Helm Hub receives a matching webhook (e.g. POST <webhook URL>/noscrubs/scrubber.deactivated).
+const WEBHOOK_CODE = `// Runs when Helm Hub receives a matching webhook (e.g. a webhook with the topic noscrubs, and a POST to its address plus /scrubber.deactivated).
 export async function run(ctx) {
   const event = ctx.event; // { topic, payload, headers }
   ctx.log.info(\`Received \${event?.topic}\`);
@@ -560,7 +560,7 @@ export const AUTOMATION_TEMPLATES: AutomationTemplate[] = [
     description: "Runs headless when a Hub webhook topic matches, enriches the event, and posts an alert.",
     build: (id, name) => ({
       manifest: { ...manifestBase(id, name), description: "Alert on matching webhook events.", kind: "headless",
-        triggers: [{ kind: "webhook", topicPattern: "noscrubs.scrubber.*", dedupe: "once_globally" }], requiredMcps: ["backend", "slack"] },
+        triggers: [{ kind: "webhook", topicPattern: "noscrubs.scrubber.*" }], requiredMcps: ["backend", "slack"] },
       code: WEBHOOK_CODE,
     }),
   },

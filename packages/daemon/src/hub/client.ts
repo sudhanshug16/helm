@@ -11,9 +11,11 @@ import {
   HubEventClaimResponseSchema,
   HubIdentitySchema,
   HubQueuedEventSchema,
-  HubWebhookSourceCreateInputSchema,
-  HubWebhookSourceSchema,
-  HubWebhookSourceUpdateInputSchema,
+  HubWebhookCreateInputSchema,
+  HubWebhookNewSecretInputSchema,
+  HubWebhookSchema,
+  HubWebhookUpdateInputSchema,
+  HubWebhookWithSecretSchema,
   IssueReportInputSchema,
   mergeHubConfig,
   ulid,
@@ -28,9 +30,11 @@ import {
   type HubAutomationRunReport,
   type HubQueuedEvent,
   type HubStatus,
-  type HubWebhookSource,
-  type HubWebhookSourceCreateInput,
-  type HubWebhookSourceUpdateInput,
+  type HubWebhook,
+  type HubWebhookCreateInput,
+  type HubWebhookNewSecretInput,
+  type HubWebhookUpdateInput,
+  type HubWebhookWithSecret,
   type IssueReport,
   type AutomationManifest,
   HubDebugSnapshotCreatedSchema,
@@ -530,21 +534,19 @@ export class HubClient {
     let count = 0;
     for (const event of events) {
       if (!this.bucket.take()) break;
-      if (this.deps.onEvent) {
-        try {
-          await this.deps.onEvent(event);
-        } catch (e) {
-          this.deps.logger?.warn("hub event handler failed; stopping cursor advance so event retries", {
-            area: "hub",
-            eventId: event.id,
-            seq: event.seq,
-            topic: event.topic,
-            error: redactSecrets(errorMessage(e)),
-          });
-          break;
-        }
+      try {
+        await this.deps.onEvent?.(event);
+        await this.dispatchEvent(event);
+      } catch (e) {
+        this.deps.logger?.warn("hub event handler failed; stopping cursor advance so event retries", {
+          area: "hub",
+          eventId: event.id,
+          seq: event.seq,
+          topic: event.topic,
+          error: redactSecrets(errorMessage(e)),
+        });
+        break;
       }
-      await this.dispatchEvent(event, base, deviceId);
       lastSeq = event.seq;
       count++;
     }
@@ -561,34 +563,21 @@ export class HubClient {
   }
 
   /** Automations whose enabled webhook triggers match a topic. */
-  matchingAutomations(topic: string): { manifest: AutomationManifest; dedupe: "per_user" | "once_globally" }[] {
-    const out: { manifest: AutomationManifest; dedupe: "per_user" | "once_globally" }[] = [];
-    for (const manifest of this.deps.listAutomations?.() ?? []) {
-      if (!manifest.enabled) continue;
-      const trigger = manifest.triggers.find((t) => t.kind === "webhook" && topicMatches(t.topicPattern, topic));
-      if (trigger?.kind === "webhook") out.push({ manifest, dedupe: trigger.dedupe });
-    }
-    return out;
+  matchingAutomations(topic: string): AutomationManifest[] {
+    return (this.deps.listAutomations?.() ?? []).filter((m) => m.enabled && m.triggers.some((t) => t.kind === "webhook" && topicMatches(t.topicPattern, topic)));
   }
 
-  private async dispatchEvent(event: HubQueuedEvent, base: { url: string; apiKey: string }, deviceId: string): Promise<void> {
-    for (const { manifest, dedupe } of this.matchingAutomations(event.topic)) {
-      if (dedupe === "once_globally") {
-        try {
-          const body = await this.request<unknown>(base, `/api/events/${encodeURIComponent(event.id)}/claim`, {
-            method: "POST",
-            body: { automationId: manifest.id, deviceId },
-          });
-          const claim = HubEventClaimResponseSchema.parse(body);
-          if (!claim.claimed) {
-            this.deps.logger?.debug("hub event claimed elsewhere", { eventId: event.id, automationId: manifest.id, claimedBy: claim.claimedBy });
-            continue;
-          }
-        } catch (e) {
-          this.deps.logger?.warn("hub event claim failed; skipping once_globally automation", { eventId: event.id, automationId: manifest.id, error: redactSecrets(errorMessage(e)) });
-          continue;
-        }
-      }
+  /** Runs each automation once per event, on one of the person's computers. */
+  private async dispatchEvent(event: HubQueuedEvent): Promise<void> {
+    const mine: AutomationManifest[] = [];
+    // All claims before any run: when the Hub doesn't answer, the event is tried again, and nothing ran twice.
+    for (const manifest of this.matchingAutomations(event.topic)) {
+      // Made, changed or switched on since: a computer that catches up must not run it on old events.
+      const since = manifest.updatedAt ?? manifest.createdAt;
+      if (since && Date.parse(event.receivedAt) < Date.parse(since)) continue;
+      if ((await this.claimEvent(event.id, manifest.id)).claimed) mine.push(manifest);
+    }
+    for (const manifest of mine) {
       try {
         await this.deps.runWebhookAutomation?.(manifest, event);
       } catch (e) {
@@ -722,18 +711,6 @@ export class HubClient {
     return { baseUrl: `${base.url}/proxy/dictation/${provider}${suffix}`, apiKey: base.apiKey };
   }
 
-  /** Universal webhook URL template (`<webhookBaseUrl>/<topic>`), when connected. */
-  webhookUrlTemplate(): string | undefined {
-    const base = this.identityCache?.webhookBaseUrl;
-    return base ? `${normalizeUrl(base)}/<topic>` : undefined;
-  }
-
-  /** Named Hub webhook ingress URL (`<hubUrl>/webhooks/<slug>`), when Hub URL is configured. */
-  webhookSourceUrl(slug: string): string | undefined {
-    const url = this.getConfig().url;
-    return url && slug.trim() ? `${normalizeUrl(url)}/webhooks/${slug.trim()}` : undefined;
-  }
-
   /* ----------------------- event claims & webhooks ----------------------- */
 
   private toHelmError(e: unknown): HelmError {
@@ -754,20 +731,23 @@ export class HubClient {
     return new HelmError("unavailable", redactSecrets(errorMessage(e)));
   }
 
-  /** Atomically claim a shared Hub event under an arbitrary claim key (e.g. `hub:github`). */
-  async claimEvent(eventId: string, automationId: string): Promise<HubEventClaimResponse> {
+  /** Take an event for one handler, so that no other computer of this person does. */
+  async claimEvent(eventId: string, handler: string): Promise<HubEventClaimResponse> {
     const base = this.active();
     if (!base) throw new HelmError("unavailable", "Helm Hub is not connected");
-    const deviceId = this.getConfig().deviceId as string;
-    const body = await this.request<unknown>(base, `/api/events/${encodeURIComponent(eventId)}/claim`, {
-      method: "POST",
-      body: { automationId, deviceId },
-    });
-    return HubEventClaimResponseSchema.parse(body);
+    try {
+      return HubEventClaimResponseSchema.parse(await this.request<unknown>(base, `/api/events/${encodeURIComponent(eventId)}/claim`, {
+        method: "POST", body: { handler, deviceId: this.getConfig().deviceId as string },
+      }));
+    } catch (e) {
+      // Gone from the Hub. Asking again would hold up everything behind it.
+      if (e instanceof HubHttpError && e.status === 404) return { claimed: false };
+      throw e;
+    }
   }
 
   /** Release a previously acquired claim on a Hub event (e.g. after a transient processing failure). */
-  async releaseEventClaim(eventId: string, automationId: string): Promise<{ ok: boolean; released: boolean }> {
+  async releaseEventClaim(eventId: string, handler: string): Promise<{ ok: boolean; released: boolean }> {
     const base = this.active();
     if (!base) throw new HelmError("unavailable", "Helm Hub is not connected");
     const deviceId = this.getConfig().deviceId as string;
@@ -776,67 +756,45 @@ export class HubClient {
       `/api/events/${encodeURIComponent(eventId)}/release`,
       {
         method: "POST",
-        body: { automationId, deviceId },
+        body: { handler, deviceId },
       },
     );
     return { ok: body.ok !== false, released: Boolean(body.released) };
   }
 
-  /** List configured named webhook ingress sources on Helm Hub (`GET /api/webhook-sources`). */
-  async listWebhookSources(): Promise<{ sources: HubWebhookSource[] }> {
+  private async webhooks<T>(run: () => Promise<T>): Promise<T> {
     try {
-      const body = await this.requestJson<{ sources?: unknown[] }>("/api/webhook-sources");
-      const sources = (body.sources ?? []).map((s) => HubWebhookSourceSchema.parse(s));
-      return { sources };
+      return await run();
     } catch (e) {
       throw this.toHelmError(e);
     }
   }
 
-  /** Create a durable GitHub, Slack, or generic webhook ingress source (`POST /api/webhook-sources`). */
-  async createWebhookSource(
-    input: HubWebhookSourceCreateInput,
-  ): Promise<{ source: HubWebhookSource; secret?: string }> {
-    const parsed = HubWebhookSourceCreateInputSchema.parse(input);
-    try {
-      const body = await this.requestJson<{ source: unknown; secret?: string }>("/api/webhook-sources", {
-        method: "POST",
-        body: parsed,
-      });
-      return {
-        source: HubWebhookSourceSchema.parse(body.source),
-        ...(typeof body.secret === "string" && body.secret ? { secret: body.secret } : {}),
-      };
-    } catch (e) {
-      throw this.toHelmError(e);
-    }
+  /** The signed-in user's own webhooks. */
+  listWebhooks(): Promise<{ webhooks: HubWebhook[] }> {
+    return this.webhooks(async () => ({ webhooks: HubWebhookSchema.array().parse((await this.requestJson<{ webhooks: unknown }>("/api/webhooks")).webhooks) }));
   }
 
-  /** Update a Hub webhook ingress source (`PATCH /api/webhook-sources/:id`). */
-  async updateWebhookSource(
-    id: string,
-    patch: Omit<HubWebhookSourceUpdateInput, "id">,
-  ): Promise<{ source: HubWebhookSource }> {
-    const { id: validId, ...validPatch } = HubWebhookSourceUpdateInputSchema.parse({ ...patch, id });
-    try {
-      const body = await this.requestJson<{ source: unknown }>(
-        `/api/webhook-sources/${encodeURIComponent(validId)}`,
-        { method: "PATCH", body: validPatch },
-      );
-      return { source: HubWebhookSourceSchema.parse(body.source) };
-    } catch (e) {
-      throw this.toHelmError(e);
-    }
+  createWebhook(input: HubWebhookCreateInput): Promise<HubWebhookWithSecret> {
+    const body = HubWebhookCreateInputSchema.parse(input);
+    return this.webhooks(async () => HubWebhookWithSecretSchema.parse(await this.requestJson("/api/webhooks", { method: "POST", body })));
   }
 
-  /** Delete a Hub webhook ingress source (`DELETE /api/webhook-sources/:id`). */
-  async deleteWebhookSource(id: string): Promise<{ deleted: boolean }> {
+  updateWebhook(input: HubWebhookUpdateInput): Promise<{ webhook: HubWebhook }> {
+    const { id, ...body } = HubWebhookUpdateInputSchema.parse(input);
+    return this.webhooks(async () => ({ webhook: HubWebhookSchema.parse((await this.requestJson<{ webhook: unknown }>(`/api/webhooks/${id}`, { method: "PATCH", body })).webhook) }));
+  }
+
+  /** A new secret at the same address. The old one stops at once. */
+  newWebhookSecret(input: HubWebhookNewSecretInput): Promise<HubWebhookWithSecret> {
+    const { id, ...body } = HubWebhookNewSecretInputSchema.parse(input);
+    return this.webhooks(async () => HubWebhookWithSecretSchema.parse(await this.requestJson(`/api/webhooks/${id}/secret`, { method: "POST", body })));
+  }
+
+  async deleteWebhook(id: string): Promise<{ deleted: boolean }> {
     try {
-      const body = await this.requestJson<{ ok?: boolean }>(
-        `/api/webhook-sources/${encodeURIComponent(id)}`,
-        { method: "DELETE" },
-      );
-      return { deleted: body.ok !== false };
+      await this.requestJson(`/api/webhooks/${encodeURIComponent(id)}`, { method: "DELETE" });
+      return { deleted: true };
     } catch (e) {
       if (e instanceof HubHttpError && e.status === 404) return { deleted: false };
       throw this.toHelmError(e);

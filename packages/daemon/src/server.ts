@@ -559,7 +559,6 @@ export class HelmDaemon {
       logger: this.logger,
       isAnchor: () => this.mesh.isAnchor(),
       reviewerLogin: () => this.github.reviewerLogin,
-      hubWebhookUrl: (slug) => this.hubClient.webhookSourceUrl(slug),
       apiBaseUrl: opts.githubApiBaseUrl,
       readGhToken: opts.readGhToken,
     });
@@ -570,7 +569,7 @@ export class HelmDaemon {
       secrets: this.secrets,
       webhookSecret: this.config.github.webhookSecret,
       reviewerLogin: this.config.github.reviewerLogin,
-      deliverPrWebhook: (eventName, payload, delivery) => this.githubPrWatcher.deliverWebhook(eventName, payload, delivery),
+      deliverPrWebhook: (eventName, payload, delivery, opts) => this.githubPrWatcher.deliverWebhook(eventName, payload, delivery, opts),
     });
     this.hubEventRouter = new HubEventRouter({
       core: this.core,
@@ -695,7 +694,7 @@ export class HelmDaemon {
       },
       promptAugment: (role, thread) => this.t3Code.promptSection(role, thread),
       clis: () => ({ missing: this.cli.missingKnown() }),
-      hubWebhookUrl: () => (this.hubClient.isConnected ? this.hubClient.webhookUrlTemplate() : undefined),
+      hubConnected: () => this.hubClient.isConnected,
       connectorSummary: () => {
         const slack = this.slack.configured;
         const slackState = slack.socketMode ? `${this.slack.connectionStatus}${slack.canPost ? "" : ", no bot token"}`

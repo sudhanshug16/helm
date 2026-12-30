@@ -1,10 +1,10 @@
 import { Database } from "bun:sqlite";
+import { randomBytes } from "node:crypto";
 import {
   type HubAutomationRunReport,
   type HubBirdseyeProviderBreakdown,
   type HubBirdseyeUsageOverview,
   type HubBirdseyeUserRow,
-  type HubEventScope,
   type HubNPlusOneWarning,
   type HubProviderAccountSummary,
   type HubProviderConfig,
@@ -17,12 +17,17 @@ import {
   type HubUsageSummaryRow,
   type HubUserBudgetStatus,
   type HubUserBudgetWindow,
+  type HubWebhook,
+  type HubWebhookId,
+  type HubWebhookKind,
   type IssueAttachment,
   type IssueReport,
   type IssueStatus,
   type ProviderQuotaSnapshot,
+  HUB_EVENT_HANDLERS,
   HubProviderSlugSchema,
   HubProviderTypeSchema,
+  HubWebhookSchema,
   hubProviderProtocol,
   ulid,
 } from "@helm/protocol";
@@ -30,7 +35,7 @@ import { HubSyncCloudStore } from "./sync-cloud-store";
 
 /**
  * Hub storage: one SQLite file (WAL) holding users, hashed API keys, the
- * durable webhook event queue + per-device cursors + atomic automation claims,
+ * durable webhook event queue + per-device cursors + claims between a user's computers,
  * automation run telemetry, issue reports, and proxy usage logs.
  */
 
@@ -458,6 +463,63 @@ CREATE TABLE IF NOT EXISTS hub_mesh_peers (
 CREATE INDEX IF NOT EXISTS idx_hub_mesh_peers_user ON hub_mesh_peers(user_id, last_seen_at DESC);
 `,
   },
+  {
+    // Every webhook and every event belongs to one user. The old webhooks, what was queued and its claims are dropped.
+    // Events go on counting where they were: each computer asks for what came after the last number it had.
+    version: 13,
+    sql: `
+UPDATE hub_users SET webhook_token = id;
+DROP TABLE hub_webhook_sources;
+DROP TABLE hub_event_claims;
+DROP INDEX hub_events_user_seq;
+DROP INDEX hub_events_scope_seq;
+DROP INDEX hub_events_dedupe;
+DROP INDEX idx_hub_events_source_id;
+ALTER TABLE hub_events RENAME TO old_hub_events;
+
+CREATE TABLE hub_webhooks (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES hub_users(id) ON DELETE CASCADE,
+  address TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  kind TEXT NOT NULL CHECK (kind IN ('github', 'slack', 'generic')),
+  secret TEXT NOT NULL,
+  signature_header TEXT,
+  default_topic TEXT NOT NULL DEFAULT '',
+  link_kind TEXT,
+  external_id_path TEXT,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE INDEX hub_webhooks_user ON hub_webhooks(user_id, created_at DESC);
+
+CREATE TABLE hub_events (
+  seq INTEGER PRIMARY KEY AUTOINCREMENT,
+  id TEXT NOT NULL UNIQUE,
+  user_id TEXT NOT NULL REFERENCES hub_users(id) ON DELETE CASCADE,
+  webhook_id TEXT NOT NULL,
+  topic TEXT NOT NULL,
+  source TEXT NOT NULL,
+  payload_json TEXT NOT NULL,
+  headers_json TEXT NOT NULL,
+  dedupe_key TEXT,
+  received_at TEXT NOT NULL
+);
+CREATE INDEX hub_events_user_seq ON hub_events(user_id, seq);
+CREATE UNIQUE INDEX hub_events_dedupe ON hub_events(webhook_id, dedupe_key) WHERE dedupe_key IS NOT NULL;
+INSERT INTO sqlite_sequence (name, seq) SELECT 'hub_events', seq FROM sqlite_sequence WHERE name = 'old_hub_events';
+DROP TABLE old_hub_events;
+
+CREATE TABLE hub_event_claims (
+  event_id TEXT NOT NULL REFERENCES hub_events(id) ON DELETE CASCADE,
+  handler TEXT NOT NULL,
+  device_id TEXT NOT NULL,
+  claimed_at TEXT NOT NULL,
+  PRIMARY KEY (event_id, handler)
+);
+`,
+  },
 ];
 
 export const nowIso = (): string => new Date().toISOString();
@@ -472,7 +534,6 @@ export interface HubUser {
   email: string;
   name: string;
   role: HubRole;
-  webhookToken: string;
   allowedProviders: string[];
   monthlyTokenLimit: number | null;
   limit5hUsd: number | null;
@@ -701,7 +762,6 @@ interface UserRow {
   email: string;
   name: string;
   role: string;
-  webhook_token: string;
   allowed_providers_json: string;
   monthly_token_limit: number | null;
   limit_5h_usd: number | null;
@@ -757,19 +817,15 @@ interface KeyRow {
   created_at: string;
 }
 
-export const HUB_WEBHOOK_SLUG_RE = /^[a-z0-9][a-z0-9_-]{1,63}$/;
-
-export type HubWebhookSourceKind = "github" | "slack" | "generic";
-
-/** Internal webhook source row (includes signing secret — never expose directly in API responses). */
-export interface HubWebhookSourceRecord {
+/** A webhook as stored, with its secret: never answer with this one. */
+export interface HubWebhookRecord {
   id: string;
-  slug: string;
+  userId: string;
+  /** The unguessable end of its URL. */
+  address: string;
   name: string;
-  kind: HubWebhookSourceKind;
-  scope: HubEventScope;
-  userId: string | null;
-  secret: string | null;
+  kind: HubWebhookKind;
+  secret: string;
   signatureHeader: string | null;
   defaultTopic: string;
   linkKind: string | null;
@@ -779,79 +835,28 @@ export interface HubWebhookSourceRecord {
   updatedAt: string;
 }
 
-/** Public webhook source DTO (never returns raw `secret`; exposes `hasSecret` + computed `webhookUrl`). */
-export interface HubWebhookSourcePublic {
+/** What its owner gets to see: no secret. */
+export const toPublicWebhook = (w: HubWebhookRecord, publicUrl: string): HubWebhook => HubWebhookSchema.parse({
+  id: w.id,
+  name: w.name,
+  kind: w.kind,
+  url: `${publicUrl.replace(/\/+$/, "")}/webhooks/${w.address}`,
+  enabled: w.enabled,
+  defaultTopic: w.defaultTopic,
+  linkKind: w.linkKind ?? undefined,
+  externalIdPath: w.externalIdPath ?? undefined,
+  signatureHeader: w.signatureHeader ?? undefined,
+  createdAt: w.createdAt,
+  updatedAt: w.updatedAt,
+});
+
+interface WebhookRow {
   id: string;
-  slug: string;
+  user_id: string;
+  address: string;
   name: string;
-  kind: HubWebhookSourceKind;
-  scope: HubEventScope;
-  userId?: string;
-  hasSecret: boolean;
-  signatureHeader?: string;
-  defaultTopic: string;
-  linkKind?: string;
-  externalIdPath?: string;
-  enabled: boolean;
-  webhookUrl: string;
-  createdAt: string;
-  updatedAt: string;
-}
-
-export interface CreateWebhookSourceInput {
-  slug: string;
-  name: string;
-  kind: HubWebhookSourceKind;
-  scope: HubEventScope;
-  userId?: string | null | undefined;
-  secret?: string | null | undefined;
-  signatureHeader?: string | null | undefined;
-  defaultTopic?: string | undefined;
-  linkKind?: string | null | undefined;
-  externalIdPath?: string | null | undefined;
-  enabled?: boolean | undefined;
-}
-
-export interface UpdateWebhookSourcePatch {
-  name?: string | undefined;
-  enabled?: boolean | undefined;
-  secret?: string | null | undefined;
-  signatureHeader?: string | null | undefined;
-  defaultTopic?: string | undefined;
-  linkKind?: string | null | undefined;
-  externalIdPath?: string | null | undefined;
-}
-
-/** Convert an internal webhook source row into a secret-free public DTO. */
-export function toPublicWebhookSource(source: HubWebhookSourceRecord, publicUrl: string): HubWebhookSourcePublic {
-  const base = publicUrl.replace(/\/+$/, "");
-  return {
-    id: source.id,
-    slug: source.slug,
-    name: source.name,
-    kind: source.kind,
-    scope: source.scope,
-    ...(source.userId ? { userId: source.userId } : {}),
-    hasSecret: Boolean(source.secret && source.secret.length > 0),
-    ...(source.signatureHeader ? { signatureHeader: source.signatureHeader } : {}),
-    defaultTopic: source.defaultTopic,
-    ...(source.linkKind ? { linkKind: source.linkKind } : {}),
-    ...(source.externalIdPath ? { externalIdPath: source.externalIdPath } : {}),
-    enabled: source.enabled,
-    webhookUrl: `${base}/webhooks/${source.slug}`,
-    createdAt: source.createdAt,
-    updatedAt: source.updatedAt,
-  };
-}
-
-interface WebhookSourceRow {
-  id: string;
-  slug: string;
-  name: string;
-  kind: string;
-  scope: string;
-  user_id: string | null;
-  secret: string | null;
+  kind: HubWebhookKind;
+  secret: string;
   signature_header: string | null;
   default_topic: string;
   link_kind: string | null;
@@ -861,13 +866,12 @@ interface WebhookSourceRow {
   updated_at: string;
 }
 
-const toWebhookSource = (r: WebhookSourceRow): HubWebhookSourceRecord => ({
+const toWebhook = (r: WebhookRow): HubWebhookRecord => ({
   id: r.id,
-  slug: r.slug,
-  name: r.name,
-  kind: r.kind === "github" || r.kind === "slack" ? r.kind : "generic",
-  scope: r.scope === "shared" ? "shared" : "personal",
   userId: r.user_id,
+  address: r.address,
+  name: r.name,
+  kind: r.kind,
   secret: r.secret,
   signatureHeader: r.signature_header,
   defaultTopic: r.default_topic,
@@ -881,11 +885,10 @@ const toWebhookSource = (r: WebhookSourceRow): HubWebhookSourceRecord => ({
 interface EventRow {
   seq: number;
   id: string;
-  user_id: string | null;
-  scope: string;
+  user_id: string;
+  webhook_id: string;
   topic: string;
   source: string;
-  source_id: string | null;
   payload_json: string;
   headers_json: string;
   dedupe_key: string | null;
@@ -941,7 +944,6 @@ const toUser = (r: UserRow): HubUser => ({
   email: r.email,
   name: r.name,
   role: r.role === "admin" ? "admin" : "member",
-  webhookToken: r.webhook_token,
   allowedProviders: parseJson<string[]>(r.allowed_providers_json, []),
   monthlyTokenLimit: r.monthly_token_limit,
   limit5hUsd: r.limit_5h_usd ?? null,
@@ -1035,8 +1037,7 @@ const toKey = (r: KeyRow): HubApiKey => ({
 });
 
 export interface StoredHubEvent extends HubQueuedEvent {
-  userId: string | null;
-  sourceId: string | null;
+  userId: string;
 }
 
 const toEvent = (r: EventRow): StoredHubEvent => ({
@@ -1045,8 +1046,7 @@ const toEvent = (r: EventRow): StoredHubEvent => ({
   userId: r.user_id,
   topic: r.topic,
   source: r.source,
-  sourceId: r.source_id ?? null,
-  scope: r.scope === "shared" ? "shared" : "personal",
+  webhookId: r.webhook_id as HubWebhookId,
   payload: parseJson<Record<string, unknown>>(r.payload_json, {}),
   headers: parseJson<Record<string, string>>(r.headers_json, {}),
   dedupeKey: r.dedupe_key,
@@ -1585,7 +1585,6 @@ export class HubStore {
     email: string;
     name: string;
     role: HubRole;
-    webhookToken: string;
     allowedProviders: string[];
     monthlyTokenLimit: number | null;
     limit5hUsd?: number | null;
@@ -1594,18 +1593,18 @@ export class HubStore {
   }): HubUser {
     const now = nowIso();
     const id = newHubId("usr");
+    // `webhook_token` is a leftover SQLite can't drop without rebuilding this table. Nothing reads it.
     this.raw
       .query(
         `INSERT INTO hub_users (id, email, name, role, webhook_token, allowed_providers_json, monthly_token_limit,
            limit_5h_usd, limit_weekly_usd, limit_monthly_usd, disabled, created_at, updated_at)
-         VALUES ($id, $email, $name, $role, $token, $providers, $limit, $limit5h, $limitWeekly, $limitMonthly, 0, $now, $now)`,
+         VALUES ($id, $email, $name, $role, $id, $providers, $limit, $limit5h, $limitWeekly, $limitMonthly, 0, $now, $now)`,
       )
       .run({
         id,
         email: input.email,
         name: input.name,
         role: input.role,
-        token: input.webhookToken,
         providers: JSON.stringify(input.allowedProviders),
         limit: input.monthlyTokenLimit,
         limit5h: input.limit5hUsd ?? null,
@@ -1626,11 +1625,6 @@ export class HubStore {
     return row ? toUser(row) : null;
   }
 
-  getUserByWebhookToken(token: string): HubUser | null {
-    const row = this.raw.query("SELECT * FROM hub_users WHERE webhook_token = ?").get(token) as UserRow | null;
-    return row ? toUser(row) : null;
-  }
-
   listUsers(): HubUser[] {
     return (this.raw.query("SELECT * FROM hub_users ORDER BY created_at").all() as UserRow[]).map(toUser);
   }
@@ -1640,7 +1634,7 @@ export class HubStore {
     patch: Partial<
       Pick<
         HubUser,
-        "name" | "role" | "allowedProviders" | "monthlyTokenLimit" | "limit5hUsd" | "limitWeeklyUsd" | "limitMonthlyUsd" | "disabled" | "webhookToken"
+        "name" | "role" | "allowedProviders" | "monthlyTokenLimit" | "limit5hUsd" | "limitWeeklyUsd" | "limitMonthlyUsd" | "disabled"
       >
     >,
   ): HubUser | null {
@@ -1652,7 +1646,7 @@ export class HubStore {
       .query(
         `UPDATE hub_users SET name = $name, role = $role, allowed_providers_json = $providers,
            monthly_token_limit = $limit, limit_5h_usd = $limit5h, limit_weekly_usd = $limitWeekly,
-           limit_monthly_usd = $limitMonthly, disabled = $disabled, webhook_token = $token, updated_at = $now WHERE id = $id`,
+           limit_monthly_usd = $limitMonthly, disabled = $disabled, updated_at = $now WHERE id = $id`,
       )
       .run({
         id,
@@ -1664,7 +1658,6 @@ export class HubStore {
         limitWeekly: next.limitWeeklyUsd,
         limitMonthly: next.limitMonthlyUsd,
         disabled: next.disabled ? 1 : 0,
-        token: next.webhookToken,
         now: nowIso(),
       });
     return this.getUser(id);
@@ -1719,13 +1712,12 @@ export class HubStore {
 
   // -- events --------------------------------------------------------------
 
-  /** Enqueue an event; returns the existing row with `duplicate: true` when the dedupe key was already seen. */
+  /** Enqueue an event; returns the existing row with `duplicate: true` when this webhook already had the dedupe key. */
   enqueueEvent(input: {
-    userId: string | null;
-    scope: HubEventScope;
+    userId: string;
+    webhookId: string;
     topic: string;
     source: string;
-    sourceId?: string | null | undefined;
     payload: Record<string, unknown>;
     headers: Record<string, string>;
     dedupeKey: string | null;
@@ -1733,59 +1725,53 @@ export class HubStore {
     const id = newHubId("evt");
     const result = this.raw
       .query(
-        `INSERT OR IGNORE INTO hub_events (id, user_id, scope, topic, source, source_id, payload_json, headers_json, dedupe_key, received_at)
-         VALUES ($id, $user, $scope, $topic, $source, $sourceId, $payload, $headers, $dedupe, $now)`,
+        `INSERT OR IGNORE INTO hub_events (id, user_id, webhook_id, topic, source, payload_json, headers_json, dedupe_key, received_at)
+         VALUES ($id, $user, $webhook, $topic, $source, $payload, $headers, $dedupe, $now)`,
       )
       .run({
         id,
         user: input.userId,
-        scope: input.scope,
+        webhook: input.webhookId,
         topic: input.topic,
         source: input.source,
-        sourceId: input.sourceId ?? null,
         payload: JSON.stringify(input.payload),
         headers: JSON.stringify(input.headers),
         dedupe: input.dedupeKey,
         now: nowIso(),
       });
     if (result.changes === 0 && input.dedupeKey !== null) {
-      const existing = this.raw
-        .query("SELECT * FROM hub_events WHERE scope = ? AND IFNULL(user_id, '') = ? AND dedupe_key = ?")
-        .get(input.scope, input.userId ?? "", input.dedupeKey) as EventRow | null;
-      if (existing) return { event: toEvent(existing), duplicate: true };
+      const existing = this.findEvent(input.webhookId, input.dedupeKey);
+      if (existing) return { event: existing, duplicate: true };
     }
     return { event: toEvent(this.raw.query("SELECT * FROM hub_events WHERE id = ?").get(id) as EventRow), duplicate: false };
   }
 
-  getEvent(id: string): StoredHubEvent | null {
-    const row = this.raw.query("SELECT * FROM hub_events WHERE id = ?").get(id) as EventRow | null;
+  findEvent(webhookId: string, dedupeKey: string): StoredHubEvent | null {
+    const row = this.raw.query("SELECT * FROM hub_events WHERE webhook_id = ? AND dedupe_key = ?").get(webhookId, dedupeKey) as EventRow | null;
     return row ? toEvent(row) : null;
   }
 
-  /** Events visible to `userId` (theirs + shared) with `seq > afterSeq`, oldest first. */
+  /** One of this user's events; another user's is as good as missing. */
+  getEvent(userId: string, id: string): StoredHubEvent | null {
+    const row = this.raw.query("SELECT * FROM hub_events WHERE id = ? AND user_id = ?").get(id, userId) as EventRow | null;
+    return row ? toEvent(row) : null;
+  }
+
+  /** This user's events with `seq > afterSeq`, oldest first. */
   pollEvents(userId: string, afterSeq: number, limit: number): { events: StoredHubEvent[]; remainingCount: number } {
     const rows = this.raw
-      .query(
-        `SELECT * FROM hub_events WHERE seq > $after AND (scope = 'shared' OR user_id = $user)
-         ORDER BY seq ASC LIMIT $limit`,
-      )
+      .query("SELECT * FROM hub_events WHERE seq > $after AND user_id = $user ORDER BY seq ASC LIMIT $limit")
       .all({ after: afterSeq, user: userId, limit }) as EventRow[];
     const last = rows.at(-1)?.seq ?? afterSeq;
     const remaining = this.raw
-      .query(`SELECT COUNT(*) AS n FROM hub_events WHERE seq > $after AND (scope = 'shared' OR user_id = $user)`)
+      .query("SELECT COUNT(*) AS n FROM hub_events WHERE seq > $after AND user_id = $user")
       .get({ after: last, user: userId }) as { n: number };
     return { events: rows.map(toEvent), remainingCount: remaining.n };
   }
 
-  /** Most recent events, newest first; all events when `userId` is null (admin). */
-  recentEvents(userId: string | null, limit: number): (StoredHubEvent & { claims: number })[] {
-    const rows = (
-      userId === null
-        ? this.raw.query("SELECT * FROM hub_events ORDER BY seq DESC LIMIT ?").all(limit)
-        : this.raw
-            .query("SELECT * FROM hub_events WHERE scope = 'shared' OR user_id = ? ORDER BY seq DESC LIMIT ?")
-            .all(userId, limit)
-    ) as EventRow[];
+  /** This user's most recent events, newest first. */
+  recentEvents(userId: string, limit: number): (StoredHubEvent & { claims: number })[] {
+    const rows = this.raw.query("SELECT * FROM hub_events WHERE user_id = ? ORDER BY seq DESC LIMIT ?").all(userId, limit) as EventRow[];
     const claimCount = this.raw.query("SELECT COUNT(*) AS n FROM hub_event_claims WHERE event_id = ?");
     return rows.map((r) => ({ ...toEvent(r), claims: (claimCount.get(r.id) as { n: number }).n }));
   }
@@ -1810,167 +1796,91 @@ export class HubStore {
     return this.getCursor(userId, deviceId);
   }
 
-  /** Atomic first-writer-wins claim of (automation, event). */
-  claimEvent(input: { automationId: string; eventId: string; userId: string; deviceId: string }): {
-    claimed: boolean;
-    claimedByUserId: string;
-    claimedByDeviceId: string;
-  } {
-    this.raw
-      .query(
-        `INSERT OR IGNORE INTO hub_event_claims (automation_id, event_id, claimed_by_user_id, claimed_by_device_id, claimed_at)
-         VALUES ($automation, $event, $user, $device, $now)`,
-      )
-      .run({ automation: input.automationId, event: input.eventId, user: input.userId, device: input.deviceId, now: nowIso() });
-    const row = this.raw
-      .query("SELECT claimed_by_user_id, claimed_by_device_id FROM hub_event_claims WHERE automation_id = ? AND event_id = ?")
-      .get(input.automationId, input.eventId) as { claimed_by_user_id: string; claimed_by_device_id: string };
-    return {
-      claimed: row.claimed_by_user_id === input.userId && row.claimed_by_device_id === input.deviceId,
-      claimedByUserId: row.claimed_by_user_id,
-      claimedByDeviceId: row.claimed_by_device_id,
-    };
+  /**
+   * The first of a user's computers to ask gets the event for this handler; asking again is fine. `unlinked` gets none
+   * that a computer already has as `linked`.
+   */
+  claimEvent(input: { eventId: string; handler: string; deviceId: string }): { claimed: boolean; claimedBy: string } {
+    const holder = (handler: string) => (this.raw
+      .query("SELECT device_id FROM hub_event_claims WHERE event_id = ? AND handler = ?")
+      .get(input.eventId, handler) as { device_id: string } | null)?.device_id;
+    return this.raw.transaction(() => {
+      const linked = input.handler === HUB_EVENT_HANDLERS.unlinked ? holder(HUB_EVENT_HANDLERS.linked) : undefined;
+      if (linked !== undefined) return { claimed: false, claimedBy: linked };
+      this.raw
+        .query("INSERT OR IGNORE INTO hub_event_claims (event_id, handler, device_id, claimed_at) VALUES (?, ?, ?, ?)")
+        .run(input.eventId, input.handler, input.deviceId, nowIso());
+      const claimedBy = holder(input.handler)!;
+      return { claimed: claimedBy === input.deviceId, claimedBy };
+    })();
   }
 
-  /** Release a claim held by `(userId, deviceId)` so another pod can process the event after a transient error. */
-  releaseClaim(automationId: string, eventId: string, userId: string, deviceId: string): boolean {
-    const result = this.raw
-      .query(
-        `DELETE FROM hub_event_claims
-         WHERE automation_id = $automation
-           AND event_id = $event
-           AND claimed_by_user_id = $user
-           AND claimed_by_device_id = $device`,
-      )
-      .run({ automation: automationId, event: eventId, user: userId, device: deviceId });
-    return result.changes > 0;
+  /** Lets go of a claim after a failure, so that this or another computer can take the event again. */
+  releaseClaim(input: { eventId: string; handler: string; deviceId: string }): boolean {
+    return this.raw
+      .query("DELETE FROM hub_event_claims WHERE event_id = ? AND handler = ? AND device_id = ?")
+      .run(input.eventId, input.handler, input.deviceId).changes > 0;
   }
 
   countEvents(): number {
     return (this.raw.query("SELECT COUNT(*) AS n FROM hub_events").get() as { n: number }).n;
   }
 
-  // -- webhook sources -----------------------------------------------------
+  // -- webhooks --------------------------------------------------------------
 
-  /** List webhook sources visible to `userId` (`shared` + own `personal`), or all sources when `includeAll` / `userId == null`. */
-  listWebhookSources(filter?: { userId?: string | null | undefined; includeAll?: boolean | undefined }): HubWebhookSourceRecord[] {
-    const rows =
-      !filter || filter.includeAll || filter.userId == null
-        ? (this.raw.query("SELECT * FROM hub_webhook_sources ORDER BY created_at DESC, slug ASC").all() as WebhookSourceRow[])
-        : (this.raw
-            .query("SELECT * FROM hub_webhook_sources WHERE scope = 'shared' OR user_id = ? ORDER BY created_at DESC, slug ASC")
-            .all(filter.userId) as WebhookSourceRow[]);
-    return rows.map(toWebhookSource);
+  listWebhooks(userId: string): HubWebhookRecord[] {
+    return (this.raw.query("SELECT * FROM hub_webhooks WHERE user_id = ? ORDER BY created_at DESC, id DESC").all(userId) as WebhookRow[]).map(toWebhook);
   }
 
-  getWebhookSourceById(id: string): HubWebhookSourceRecord | null {
-    const row = this.raw.query("SELECT * FROM hub_webhook_sources WHERE id = ?").get(id) as WebhookSourceRow | null;
-    return row ? toWebhookSource(row) : null;
+  /** One of this user's webhooks; another user's is as good as missing. */
+  getWebhook(userId: string, id: string): HubWebhookRecord | null {
+    const row = this.raw.query("SELECT * FROM hub_webhooks WHERE id = ? AND user_id = ?").get(id, userId) as WebhookRow | null;
+    return row ? toWebhook(row) : null;
   }
 
-  getWebhookSourceBySlug(slug: string): HubWebhookSourceRecord | null {
-    const row = this.raw.query("SELECT * FROM hub_webhook_sources WHERE slug = ?").get(slug.trim().toLowerCase()) as WebhookSourceRow | null;
-    return row ? toWebhookSource(row) : null;
+  /** The webhook a delivery is for, while it is on and its owner is not disabled. */
+  getWebhookByAddress(address: string): HubWebhookRecord | null {
+    const row = this.raw
+      .query(`SELECT w.* FROM hub_webhooks w JOIN hub_users u ON u.id = w.user_id WHERE w.address = ? AND w.enabled = 1 AND u.disabled = 0`)
+      .get(address) as WebhookRow | null;
+    return row ? toWebhook(row) : null;
   }
 
-  createWebhookSource(input: CreateWebhookSourceInput): HubWebhookSourceRecord {
-    const slug = input.slug.trim().toLowerCase();
-    if (!HUB_WEBHOOK_SLUG_RE.test(slug)) {
-      throw new Error("webhook slug must match /^[a-z0-9][a-z0-9_-]{1,63}$/");
-    }
-    const name = input.name.trim();
-    if (!name) throw new Error("webhook source name must not be empty");
-    const id = newHubId("whs");
-    const now = nowIso();
-    const userId = input.scope === "shared" ? null : (input.userId ?? null);
-    const secret = input.secret && input.secret.length > 0 ? input.secret : null;
-    const signatureHeader = input.signatureHeader?.trim() ? input.signatureHeader.trim().toLowerCase() : null;
-    const defaultTopic = (input.defaultTopic ?? "").trim();
-    const linkKind = input.linkKind?.trim() ? input.linkKind.trim() : null;
-    const externalIdPath = input.externalIdPath?.trim() ? input.externalIdPath.trim() : null;
+  createWebhook(input: {
+    userId: string; name: string; kind: HubWebhookKind; secret: string;
+    signatureHeader?: string | undefined; defaultTopic?: string | undefined; linkKind?: string | undefined; externalIdPath?: string | undefined;
+  }): HubWebhookRecord {
+    const id = newHubId("whs"), now = nowIso();
     this.raw
       .query(
-        `INSERT INTO hub_webhook_sources (
-           id, slug, name, kind, scope, user_id, secret, signature_header,
-           default_topic, link_kind, external_id_path, enabled, created_at, updated_at
-         )
-         VALUES (
-           $id, $slug, $name, $kind, $scope, $userId, $secret, $signatureHeader,
-           $defaultTopic, $linkKind, $externalIdPath, $enabled, $now, $now
-         )`,
+        `INSERT INTO hub_webhooks (id, user_id, address, name, kind, secret, signature_header, default_topic, link_kind, external_id_path, created_at, updated_at)
+         VALUES ($id, $userId, $address, $name, $kind, $secret, $signatureHeader, $defaultTopic, $linkKind, $externalIdPath, $now, $now)`,
       )
       .run({
-        id,
-        slug,
-        name,
-        kind: input.kind,
-        scope: input.scope,
-        userId,
-        secret,
-        signatureHeader,
-        defaultTopic,
-        linkKind,
-        externalIdPath,
-        enabled: input.enabled === false ? 0 : 1,
-        now,
+        id, now, userId: input.userId, name: input.name, kind: input.kind, secret: input.secret,
+        address: randomBytes(24).toString("base64url"),
+        signatureHeader: input.signatureHeader ?? null, defaultTopic: input.defaultTopic ?? "", linkKind: input.linkKind ?? null, externalIdPath: input.externalIdPath ?? null,
       });
-    return this.getWebhookSourceById(id) as HubWebhookSourceRecord;
+    return this.getWebhook(input.userId, id)!;
   }
 
-  updateWebhookSource(id: string, patch: UpdateWebhookSourcePatch): HubWebhookSourceRecord | null {
-    const current = this.getWebhookSourceById(id);
+  updateWebhook(userId: string, id: string, patch: { name?: string | undefined; enabled?: boolean | undefined; secret?: string | undefined }): HubWebhookRecord | null {
+    const current = this.getWebhook(userId, id);
     if (!current) return null;
-    const name = patch.name !== undefined ? patch.name.trim() : current.name;
-    if (!name) throw new Error("webhook source name must not be empty");
-    const enabled = patch.enabled !== undefined ? patch.enabled : current.enabled;
-    const secret =
-      patch.secret === undefined
-        ? current.secret
-        : patch.secret && patch.secret.length > 0
-          ? patch.secret
-          : null;
-    const signatureHeader =
-      patch.signatureHeader === undefined
-        ? current.signatureHeader
-        : patch.signatureHeader?.trim()
-          ? patch.signatureHeader.trim().toLowerCase()
-          : null;
-    const defaultTopic = patch.defaultTopic !== undefined ? patch.defaultTopic.trim() : current.defaultTopic;
-    const linkKind =
-      patch.linkKind === undefined
-        ? current.linkKind
-        : patch.linkKind?.trim()
-          ? patch.linkKind.trim()
-          : null;
-    const externalIdPath =
-      patch.externalIdPath === undefined
-        ? current.externalIdPath
-        : patch.externalIdPath?.trim()
-          ? patch.externalIdPath.trim()
-          : null;
+    const next = { name: patch.name ?? current.name, enabled: patch.enabled ?? current.enabled, secret: patch.secret ?? current.secret };
     this.raw
-      .query(
-        `UPDATE hub_webhook_sources
-         SET name = $name, enabled = $enabled, secret = $secret, signature_header = $signatureHeader,
-             default_topic = $defaultTopic, link_kind = $linkKind, external_id_path = $externalIdPath, updated_at = $now
-         WHERE id = $id`,
-      )
-      .run({
-        id: current.id,
-        name,
-        enabled: enabled ? 1 : 0,
-        secret,
-        signatureHeader,
-        defaultTopic,
-        linkKind,
-        externalIdPath,
-        now: nowIso(),
-      });
-    return this.getWebhookSourceById(current.id);
+      .query("UPDATE hub_webhooks SET name = ?, enabled = ?, secret = ?, updated_at = ? WHERE id = ? AND user_id = ?")
+      .run(next.name, next.enabled ? 1 : 0, next.secret, nowIso(), id, userId);
+    return this.getWebhook(userId, id);
   }
 
-  deleteWebhookSource(id: string): boolean {
-    return this.raw.query("DELETE FROM hub_webhook_sources WHERE id = ?").run(id).changes > 0;
+  deleteWebhook(userId: string, id: string): boolean {
+    return this.raw.query("DELETE FROM hub_webhooks WHERE id = ? AND user_id = ?").run(id, userId).changes > 0;
+  }
+
+  /** For an admin, who sees nobody's webhooks but may come across an address, for example in a repository's settings. */
+  deleteAnyWebhook(idOrAddress: string): boolean {
+    return this.raw.query("DELETE FROM hub_webhooks WHERE id = $it OR address = $it").run({ it: idOrAddress }).changes > 0;
   }
 
   // -- automation runs ----------------------------------------------------------

@@ -344,7 +344,7 @@ export function ConnectorEditor({ connector, close }: { connector?: ConnectorCon
 
       {!showRaw && kind === "github" && <div className="flex flex-col gap-3">
         <p className="text-xs text-fg-3">
-          For an internet-exposed, durable endpoint that queues events while pods sleep, use a Helm Hub webhook (<span className="font-mono text-fg-2">/webhooks/&lt;slug&gt;</span>, recommended — configure under Settings → Integrations → GitHub PRs or Helm Hub webhooks).
+          For an internet-exposed, durable endpoint that queues events while pods sleep, use a webhook on Helm Hub: Settings › Integrations › Webhooks.
         </p>
         <p className="text-xs text-fg-3">
           For direct pod delivery instead, point your GitHub repository or organization webhook to <span className="font-mono text-fg-2 selectable">{origin}/api/webhooks/github</span> (Content type: <span className="font-mono">application/json</span>). Tracks PRs by <span className="font-mono">T-N</span> keys, CI status, and automated reviews with zero LLM calls.

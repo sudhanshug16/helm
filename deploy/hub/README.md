@@ -3,7 +3,7 @@
 Helm Hub is a self-hosted team server providing:
 - **Built-in native providers (`/p/<slug>`):** OAuth pools for **Claude**, **Codex**, and **Antigravity** plus **OpenAI-compatible** API providers (OpenRouter, Groq, vLLM, etc.), with multi-account 429 failover, live quota stats, and zero-cache live model discovery.
 - **Per-user budgets & bird's-eye usage:** rolling 5-hour and weekly (7-day) USD spend limits (HTTP `429` + `Retry-After`), optional monthly limits, and team usage analytics (no prompt/response payload logging).
-- **Helm Desktop integration:** user & API key management (auto-generated `hk_…` or custom exact API keys), direct dictation & LLM proxy (Sarvam / Groq / OpenAI / Anthropic / Gemini / OpenRouter), Clips sharing, universal & signed webhooks, shared automations Git smart-HTTP server, Master Template onboarding, and `/dashboard`.
+- **Helm Desktop integration:** user & API key management (auto-generated `hk_…` or custom exact API keys), direct dictation & LLM proxy (Sarvam / Groq / OpenAI / Anthropic / Gemini / OpenRouter), Clips sharing, each user's own signed webhooks, shared automations Git smart-HTTP server, Master Template onboarding, and `/dashboard`.
 
 ## Service
 
@@ -52,9 +52,10 @@ docker compose exec helm-hub cat /data/admin-key.txt   # bootstrap admin key
 
 ## Operations
 
-- **Data volume:** `helm-hub-data` (`/data`) holds `hub.db`, `admin-key.txt`, `org-hook-token.txt`, Clips, and automation Git repos. Back it up before upgrades:
+- **Data volume:** `helm-hub-data` (`/data`) holds `hub.db`, `admin-key.txt`, Clips, and automation Git repos. Back it up before upgrades:
   ```sh
   docker run --rm -v helm-hub_helm-hub-data:/data -v /tmp:/backup alpine tar czf /backup/helm-hub-data.tgz -C /data .
   ```
 - **Upgrade:** `git pull && docker compose up -d --build helm-hub`
+- **To database version 13 (webhooks of one user each):** back up first; there is no way back but the backup. On its first start the Hub drops the old webhooks with their secrets, the events still queued, and who had taken them. Users, keys, clips, providers, usage, repos and synced data stay. The addresses `/webhooks/<name>`, `/hooks/<token>` and `/hooks/org/<token>` answer 404 from then on, and `HELM_HUB_ORG_HOOK_TOKEN` is no longer read. Helm apps from before this version call the Hub not connected and get no events until they are updated.
 - **Logs:** `docker compose logs -f --tail=100 helm-hub`

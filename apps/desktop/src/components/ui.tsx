@@ -54,10 +54,11 @@ export function useCopy(resetMs = 1600) {
   const [copied, setCopied] = useState(false);
   const timer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
   useEffect(() => () => clearTimeout(timer.current), []);
-  const copy = (text: string) => {
+  const copy = (text: string, done?: () => void) => {
     void Promise.resolve()
       .then(() => navigator.clipboard.writeText(text))
       .then(() => {
+        done?.();
         setCopied(true);
         clearTimeout(timer.current);
         timer.current = setTimeout(() => setCopied(false), resetMs);

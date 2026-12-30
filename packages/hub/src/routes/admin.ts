@@ -4,7 +4,6 @@ import { z } from "zod";
 import {
   ApiKeyError,
   DUPLICATE_API_KEY_ERROR,
-  generateWebhookToken,
   isAdmin,
   issueApiKey,
   isUniqueKeyHashError,
@@ -19,13 +18,10 @@ import {
   gitUserRepoUrl,
   HUB_VERSION,
   intParam,
-  orgWebhookBaseUrl,
   parseJsonBody,
   PROXY_PROVIDERS,
-  webhookBaseUrl,
   type HubContext,
 } from "../context";
-import { toQueuedEvent } from "./events";
 import { ensureUserCloudPod } from "./cloud";
 import { ensureBareRepo, userRepoPath } from "./git";
 
@@ -58,8 +54,6 @@ const PatchUserSchema = z.object({
   limitMonthlyUsd: UsdLimitSchema.optional(),
   storageQuotaBytes: z.number().int().positive().nullable().optional(),
   disabled: z.boolean().optional(),
-  /** Issue a new webhook token (invalidates the old webhook URL). */
-  rotateWebhookToken: z.boolean().optional(),
 });
 
 const IssueKeySchema = z.object({
@@ -86,7 +80,6 @@ export function adminRoutes(ctx: HubContext): Hono<HubEnv> {
 
   const userView = (u: HubUser) => ({
     ...u,
-    webhookBaseUrl: webhookBaseUrl(ctx, u),
     gitUserRepoUrl: gitUserRepoUrl(ctx, u.id),
     storageQuotaBytes: ctx.store.syncCloud.getUserStorageQuotaBytes(u.id),
     storageUsedBytes: ctx.store.syncCloud.getUserStorageUsedBytes(u.id),
@@ -120,8 +113,6 @@ export function adminRoutes(ctx: HubContext): Hono<HubEnv> {
       email: user.email,
       name: user.name,
       role: user.role,
-      webhookToken: user.webhookToken,
-      webhookBaseUrl: webhookBaseUrl(ctx, user),
       gitUserRepoUrl: gitUserRepoUrl(ctx, user.id),
       gitOrgRepoUrl: gitOrgRepoUrl(ctx),
       allowedProviders: user.allowedProviders,
@@ -210,7 +201,6 @@ export function adminRoutes(ctx: HubContext): Hono<HubEnv> {
       isAdmin: isAdmin(p),
       user: p.kind === "user" ? userView(p.user) : null,
       hubVersion: HUB_VERSION,
-      orgWebhookBaseUrl: isAdmin(p) ? orgWebhookBaseUrl(ctx) : undefined,
       gitOrgRepoUrl: gitOrgRepoUrl(ctx),
     });
   });
@@ -237,7 +227,6 @@ export function adminRoutes(ctx: HubContext): Hono<HubEnv> {
           email: input.email,
           name: input.name || (input.email.split("@")[0] ?? input.email),
           role: input.role,
-          webhookToken: generateWebhookToken(),
           allowedProviders: input.allowedProviders,
           monthlyTokenLimit: input.monthlyTokenLimit,
           limit5hUsd: input.limit5hUsd,
@@ -268,7 +257,6 @@ export function adminRoutes(ctx: HubContext): Hono<HubEnv> {
       {
         user: userView(user),
         apiKey: { ...publicKey(record), key },
-        webhookBaseUrl: webhookBaseUrl(ctx, user),
         gitUserRepoUrl: gitUserRepoUrl(ctx, user.id),
         gitOrgRepoUrl: gitOrgRepoUrl(ctx),
       },
@@ -292,9 +280,8 @@ export function adminRoutes(ctx: HubContext): Hono<HubEnv> {
     if (!ctx.store.getUser(id)) return c.json({ error: "user not found" }, 404);
     const body = await parseJsonBody(c, PatchUserSchema);
     if (!body.ok) return body.response;
-    const { rotateWebhookToken, storageQuotaBytes, ...rest } = body.data;
+    const { storageQuotaBytes, ...rest } = body.data;
     const patch = Object.fromEntries(Object.entries(rest).filter(([, v]) => v !== undefined)) as Partial<HubUser>;
-    if (rotateWebhookToken) patch.webhookToken = generateWebhookToken();
     if (storageQuotaBytes !== undefined) ctx.store.syncCloud.setUserStorageQuotaBytes(id, storageQuotaBytes);
     const user = ctx.store.updateUser(id, patch);
     return c.json({ user: user ? userView(user) : null });
@@ -378,11 +365,7 @@ export function adminRoutes(ctx: HubContext): Hono<HubEnv> {
         byUser: ctx.store.usageBy("user_id", month).map((r) => ({ ...r, userId: r.key, userName: names.get(r.key) ?? r.key })),
         byProvider: ctx.store.usageBy("provider", month).map((r) => ({ ...r, provider: r.key })),
       },
-      events: {
-        total: ctx.store.countEvents(),
-        recent: ctx.store.recentEvents(null, recentLimit).map((e) => ({ ...toQueuedEvent(e), userId: e.userId, claims: e.claims })),
-      },
-      orgWebhookBaseUrl: orgWebhookBaseUrl(ctx),
+      events: { total: ctx.store.countEvents() },
       gitOrgRepoUrl: gitOrgRepoUrl(ctx),
       /** Providers with a direct vendor key configured for `/proxy/llm/*` and `/proxy/dictation/*`. */
       directProviders: PROXY_PROVIDERS.filter((p) => ctx.upstreamKeys[p] !== undefined),

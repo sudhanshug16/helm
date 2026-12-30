@@ -40,7 +40,7 @@ ENV NODE_ENV=production \
     HELM_HUB_PORT=4343 \
     HELM_HUB_DATA_DIR=/data
 
-# Database, admin key, org hook token, and git repos live in /data.
+# Database, admin key, and git repos live in /data.
 RUN mkdir -p /data && chown bun:bun /data && chmod 700 /data
 USER bun
 VOLUME ["/data"]

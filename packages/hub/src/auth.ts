@@ -59,8 +59,6 @@ export const sha256Hex = (value: string): string => createHash("sha256").update(
 const randomToken = (bytes = 24): string => randomBytes(bytes).toString("base64url");
 
 export const generateApiKey = (): string => `${API_KEY_PREFIX}${randomToken(32)}`;
-export const generateWebhookToken = (): string => `wh_${randomToken(24)}`;
-export const generateOrgHookToken = (): string => `whorg_${randomToken(24)}`;
 
 /**
  * Readable prefix stored for list views without ever leaking the full key.
@@ -166,9 +164,6 @@ export function resolveBootstrapSecret(explicit: string | undefined, path: strin
 
 export const resolveAdminKey = (explicit: string | undefined, dataDir: string): BootstrapSecret =>
   resolveBootstrapSecret(explicit, join(dataDir, "admin-key.txt"), () => `${ADMIN_KEY_PREFIX}${randomToken(32)}`);
-
-export const resolveOrgHookToken = (explicit: string | undefined, dataDir: string): BootstrapSecret =>
-  resolveBootstrapSecret(explicit, join(dataDir, "org-hook-token.txt"), generateOrgHookToken);
 
 /** Pull a presented key out of a request's headers (first match wins). */
 export function extractPresentedKey(req: Request): string | null {

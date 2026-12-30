@@ -1,21 +1,12 @@
-import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { act } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
-import {
-  newId,
-  type HubWebhookSource,
-  type HubWebhookSourceId,
-  type McpServerConfig,
-} from "@helm/protocol";
-import {
-  availableHubWebhookKinds,
-  buildHubWebhookCreateInput,
-  emptyHubWebhookForm,
-  HubWebhooksPanel,
-  slugifyWebhookName,
-} from "../components/HubWebhooksPanel";
+import { newId, nowIso, type HubWebhook, type HubWebhookCreateInput, type HubWebhookId, type McpServerConfig } from "@helm/protocol";
+import { GithubIntegrationPanel } from "../components/GithubIntegrationPanel";
+import { HubWebhooksPanel, hubWebhookInput, type HubWebhookForm } from "../components/HubWebhooksPanel";
 import { useDeveloperMode } from "../lib/dev-mode";
-import { type HelmState } from "../store/useHelmStore";
+import { resetHubWebhooksForTests, secretAtRisk } from "../lib/hub-webhooks";
+import { useHelmStore, type HelmState } from "../store/useHelmStore";
 import {
   BrowserControlPanel,
   CliPanel,
@@ -30,237 +21,150 @@ const { renderState } = storeHarness();
 
 afterEach(() => {
   useDeveloperMode.getState().resetForTests();
+  resetHubWebhooksForTests();
 });
 
-const slackSource: HubWebhookSource = {
-  id: newId("hubWebhookSource") as HubWebhookSourceId,
-  slug: "team-slack",
-  name: "Team Slack",
-  kind: "slack",
-  scope: "shared",
-  hasSecret: true,
-  defaultTopic: "slack",
-  enabled: true,
-  webhookUrl: "https://hub.example.com/webhooks/team-slack",
-  createdAt: "2026-12-26T08:00:00.000Z",
-  updatedAt: "2026-12-26T08:00:00.000Z",
-};
-
-const linearSource: HubWebhookSource = {
-  id: newId("hubWebhookSource") as HubWebhookSourceId,
-  slug: "linear-issues",
-  name: "Linear Issues",
-  kind: "generic",
-  scope: "shared",
-  hasSecret: true,
-  defaultTopic: "linear.issue",
-  linkKind: "linear_issue",
-  externalIdPath: "data.id",
-  enabled: true,
-  webhookUrl: "https://hub.example.com/webhooks/linear-issues",
-  createdAt: "2026-12-26T08:10:00.000Z",
-  updatedAt: "2026-12-26T08:10:00.000Z",
-};
-
-const githubSource: HubWebhookSource = {
-  id: newId("hubWebhookSource") as HubWebhookSourceId,
-  slug: "github-prs",
-  name: "GitHub PRs",
-  kind: "github",
-  scope: "shared",
-  hasSecret: true,
-  defaultTopic: "github",
-  enabled: true,
-  webhookUrl: "https://hub.example.com/webhooks/github-prs",
-  createdAt: "2026-12-26T08:20:00.000Z",
-  updatedAt: "2026-12-26T08:20:00.000Z",
-};
-
-describe("HubWebhooksPanel pure helpers", () => {
-  test("slugifyWebhookName produces URL-safe lowercase slugs", () => {
-    expect(slugifyWebhookName("Linear Issues!")).toBe("linear-issues");
-    expect(slugifyWebhookName("  Stripe_Billing  ")).toBe("stripe_billing");
-  });
-
-  test("availableHubWebhookKinds gates GitHub behind Developer Mode", () => {
-    expect(availableHubWebhookKinds(false)).toEqual(["slack", "generic"]);
-    expect(availableHubWebhookKinds(true)).toEqual(["slack", "generic", "github"]);
-  });
-
-  test("buildHubWebhookCreateInput validates fields and shapes hub.webhooks.create payload", () => {
-    expect(buildHubWebhookCreateInput(emptyHubWebhookForm(), false).error).toContain("name");
-
-    expect(
-      buildHubWebhookCreateInput(
-        {
-          ...emptyHubWebhookForm(),
-          name: "Linear",
-          slug: "Bad Slug!",
-        },
-        false,
-      ).error,
-    ).toContain("Slug");
-
-    expect(
-      buildHubWebhookCreateInput(
-        {
-          ...emptyHubWebhookForm(),
-          name: "Linear",
-          kind: "generic",
-          linkKind: "INVALID KIND",
-        },
-        false,
-      ).error,
-    ).toContain("Link kind");
-
-    expect(
-      buildHubWebhookCreateInput(
-        {
-          ...emptyHubWebhookForm(),
-          name: "Linear Issues",
-          slug: "linear-issues",
-          kind: "generic",
-          scope: "shared",
-          linkKind: "linear_issue",
-          externalIdPath: "data.id",
-          defaultTopic: "linear.issue",
-          generateSecret: true,
-        },
-        false,
-      ),
-    ).toEqual({
-      input: {
-        name: "Linear Issues",
-        slug: "linear-issues",
-        kind: "generic",
-        scope: "shared",
-        enabled: true,
-        generateSecret: true,
-        linkKind: "linear_issue",
-        externalIdPath: "data.id",
-        defaultTopic: "linear.issue",
-      },
-    });
-  });
+test("what a new webhook asks the Hub for", () => {
+  const form = (patch: Partial<HubWebhookForm>): HubWebhookForm => ({ kind: "generic", name: "X", slackSecret: "", defaultTopic: "", linkKind: "", externalIdPath: "", signatureHeader: "", ...patch });
+  expect(hubWebhookInput(form({ kind: "github", name: " PRs ", linkKind: "ignored" })).input).toEqual({ kind: "github", name: "PRs" });
+  expect(hubWebhookInput(form({ kind: "slack", slackSecret: " signing-secret " })).input).toEqual({ kind: "slack", name: "X", slackSecret: "signing-secret" });
+  expect(hubWebhookInput(form({ linkKind: "linear_issue", externalIdPath: "data.id" })).input).toEqual({ kind: "generic", name: "X", linkKind: "linear_issue", externalIdPath: "data.id" });
+  for (const wrong of [{ name: " " }, { kind: "slack" as const }, { linkKind: "Not Ok" }, { externalIdPath: "a..b" }, { signatureHeader: "a b" }]) expect(hubWebhookInput(form(wrong)).error).toBeTruthy();
 });
 
-describe("HubWebhooksPanel SSR & DOM flows", () => {
-  let dom: TestDom;
-  beforeAll(async () => {
-    dom = await installDom();
-  });
-  afterEach(async () => {
-    await dom.cleanup();
-    useDeveloperMode.getState().resetForTests();
-  });
+describe("webhooks on screen", () => {
+  let dom: TestDom, copied: string[], hub: HubWebhook[], calls: string[], notices: string[], made: number;
+  beforeAll(async () => { dom = await installDom(); });
+  afterEach(() => dom.cleanup());
   afterAll(() => dom.restore());
-
-  test("lists configured sources and offers GitHub in create form only when Developer Mode is enabled", () => {
-    const offHtml = renderToStaticMarkup(
-      <HubWebhooksPanel initialSources={[slackSource, linearSource, githubSource]} defaultShowCreate />,
-    );
-    expect(offHtml).toContain("Team Slack");
-    expect(offHtml).toContain("Linear Issues");
-    expect(offHtml).toContain("https://hub.example.com/webhooks/linear-issues");
-    expect(offHtml).toContain("linear_issue");
-    expect(offHtml).toContain("data.id");
-    // Create form options exclude GitHub when Developer Mode is off
-    const offSelect = offHtml.match(/<select[^>]*aria-label="Webhook kind"[^>]*>.*?<\/select>/)?.[0] ?? "";
-    expect(offSelect).toContain("Slack");
-    expect(offSelect).toContain("Generic event source");
-    expect(offSelect).not.toContain('value="github"');
-
-    useDeveloperMode.getState().setDeveloperMode(true);
-    const onHtml = renderToStaticMarkup(
-      <HubWebhooksPanel initialSources={[slackSource]} defaultShowCreate />,
-    );
-    const onSelect = onHtml.match(/<select[^>]*aria-label="Webhook kind"[^>]*>.*?<\/select>/)?.[0] ?? "";
-    expect(onSelect).toContain('value="github"');
-  });
-
-  test("creates a generic Hub webhook with one-time secret reveal, toggles enabled, and deletes", async () => {
-    const calls: { method: string; input: unknown }[] = [];
-    const created: HubWebhookSource = {
-      ...linearSource,
-      id: newId("hubWebhookSource") as HubWebhookSourceId,
-      slug: "stripe-events",
-      name: "Stripe Events",
-      linkKind: "stripe_event",
-      externalIdPath: "data.object.id",
-      webhookUrl: "https://hub.example.com/webhooks/stripe-events",
-    };
-
-    renderState({
-      callSystem: (async (method: string, input: unknown) => {
-        calls.push({ method, input });
-        if (method === "hub.webhooks.create") return { source: created, secret: "whsec_stripe_once" };
-        if (method === "hub.webhooks.update") {
-          const { id, enabled } = input as { id: HubWebhookSourceId; enabled: boolean };
-          const target = id === created.id ? created : slackSource;
-          return { source: { ...target, enabled } };
-        }
-        if (method === "hub.webhooks.delete") return { deleted: true };
-        throw new Error(`unexpected ${method}`);
-      }) as unknown as HelmState["callSystem"],
-    });
-
-    const view = await dom.mount(<HubWebhooksPanel initialSources={[slackSource]} defaultShowCreate />);
-
-    await type(field(view.container, "Webhook name"), "Stripe Events");
-    await type(field(view.container, "Webhook slug"), "stripe-events");
-    await type(field(view.container, "Webhook link kind"), "stripe_event");
-    await type(field(view.container, "External ID JSON path"), "data.object.id");
-    await click(button(view.container, "Create webhook"));
-    await act(async () => {
-      await Promise.resolve();
-    });
-
-    expect(calls[0]).toEqual({
-      method: "hub.webhooks.create",
-      input: {
-        name: "Stripe Events",
-        slug: "stripe-events",
-        kind: "generic",
-        scope: "shared",
-        enabled: true,
-        generateSecret: true,
-        linkKind: "stripe_event",
-        externalIdPath: "data.object.id",
+  beforeEach(() => {
+    [copied, hub, calls, notices, made] = [[], [], [], [], 0];
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async (text: string) => { copied.push(text); } } });
+    const find = (id: string) => hub.find((w) => w.id === id)!;
+    const methods: Record<string, (input: any) => unknown> = {
+      "hub.webhooks.list": () => ({ webhooks: [...hub] }),
+      "hub.webhooks.create": ({ slackSecret, ...input }: HubWebhookCreateInput) => {
+        const webhook = { id: newId("hubWebhook") as HubWebhookId, defaultTopic: "", enabled: true, url: `https://hub.example.com/webhooks/address-${++made}`, createdAt: nowIso(), updatedAt: nowIso(), ...input } as HubWebhook;
+        hub.unshift(webhook);
+        return { webhook, ...(!slackSecret && { secret: `whsec_${made}` }) };
       },
+      "hub.webhooks.update": ({ id, ...patch }) => ({ webhook: Object.assign(find(id), patch) && { ...find(id) } }),
+      "hub.webhooks.newSecret": ({ id }) => ({ webhook: { ...find(id) }, secret: `whsec_${++made}` }),
+      "hub.webhooks.delete": ({ id }) => { hub = hub.filter((w) => w.id !== id); return { deleted: true }; },
+    };
+    renderState({
+      notify: ((text: string) => { notices.push(text); }) as unknown as HelmState["notify"],
+      callSystem: (async (method: string, input: unknown) => { calls.push(method); if (!methods[method]) throw new Error(`unexpected ${method}`); return methods[method](input); }) as unknown as HelmState["callSystem"],
     });
+  });
+  const settle = () => act(async () => { for (let i = 0; i < 6; i++) await Promise.resolve(); });
+  const open = async () => { const view = await dom.mount(<HubWebhooksPanel />); await settle(); return view; };
+  const press = async (root: ParentNode, name: string) => { await click(button(root, name)); await settle(); };
+  const create = async (root: ParentNode, name: string) => { await press(root, "New webhook"); await act(async () => { const kind = root.querySelector<HTMLSelectElement>("select")!; kind.value = "generic"; kind.dispatchEvent(new Event("change", { bubbles: true })); }); await type(field(root, "Webhook name"), name); await press(root, "Create"); };
+  const leave = () => { const event = new Event("beforeunload", { cancelable: true }); window.dispatchEvent(event); return event.defaultPrevented; };
 
-    // One-time secret + URL banner appears
-    const banner = view.container.querySelector('[aria-label="New Hub webhook credentials"]');
-    expect(banner?.textContent).toContain("https://hub.example.com/webhooks/stripe-events");
-    expect(banner?.textContent).toContain("whsec_stripe_once");
-    expect(view.container.querySelector(`[data-hub-webhook="${created.id}"]`)).not.toBeNull();
+  test("a new one shows its address and, once, its secret; closing it uncopied asks, and leaving says where it is", async () => {
+    const { container, unmount } = await open();
+    expect(container.textContent).toContain("No webhooks yet");
+    await create(container, "Linear issues");
+    expect(container.textContent).toContain("https://hub.example.com/webhooks/address-1");
+    expect(container.textContent).toContain("whsec_1");
+    expect(leave()).toBe(true);
+    await press(container, "Done");
+    expect(container.textContent).toContain("You haven’t copied the secret");
+    await press(container, "Keep it here");
 
-    // Pause Slack webhook
-    await click(button(view.container, "Pause Team Slack"));
-    await act(async () => {
-      await Promise.resolve();
-    });
-    expect(calls.at(-1)).toEqual({
-      method: "hub.webhooks.update",
-      input: { id: slackSource.id, enabled: false },
-    });
+    // Another one would push it out.
+    await create(container, "Second");
+    expect([hub.length, notices.at(-1)]).toEqual([1, "Copy the secret of Linear issues first. It can’t be shown again."]);
 
-    // Two-step delete
-    await click(button(view.container, "Delete Team Slack"));
-    await click(button(view.container, "Delete?"));
-    await act(async () => {
-      await Promise.resolve();
-    });
-    expect(calls.at(-1)).toEqual({
-      method: "hub.webhooks.delete",
-      input: { id: slackSource.id },
-    });
-    expect(view.container.querySelector(`[data-hub-webhook="${slackSource.id}"]`)).toBeNull();
+    // Leaving the page keeps it, and says so. Coming back it is still there.
+    await unmount(); await settle();
+    expect(notices.at(-1)).toContain("The secret of Linear issues isn’t copied yet");
+    const back = await open();
+    expect(back.container.textContent).toContain("whsec_1");
+    await press(back.container, "Copy secret of Linear issues");
+    expect([copied, leave()]).toEqual([["whsec_1"], false]);
+    await press(back.container, "Done");
+    expect([back.container.textContent!.includes("whsec_1"), secretAtRisk()]).toEqual([false, undefined]);
   });
 
-  test("renders calm note when Helm Hub is not connected", () => {
-    const html = renderToStaticMarkup(<HubWebhooksPanel initialError="Helm Hub is not configured." />);
-    expect(html).toContain("Connect Helm Hub in Settings → Helm Hub");
+  test("a new secret says first that the old one stops, and keeps the address", async () => {
+    const { container } = await open();
+    await create(container, "CI"); await press(container, "Copy secret of CI"); await press(container, "Done");
+    await press(container, "New secret for CI");
+    expect(container.textContent).toContain("The old one stops working at once");
+    expect(calls).not.toContain("hub.webhooks.newSecret");
+    await press(container, "Make a new secret");
+    expect(container.textContent).toContain("whsec_2");
+    expect(container.textContent).toContain("address-1");
+  });
+
+  test("Slack's own secret is asked for, sent, and never shown", async () => {
+    const { container } = await open();
+    await press(container, "New webhook");
+    await type(field(container, "Webhook name"), "Team"); await press(container, "Create");
+    expect(container.querySelector("[role=alert]")?.textContent).toContain("Signing Secret");
+    await type(field(container, "Slack’s signing secret"), "from-slack-app"); await press(container, "Create");
+    expect(hub.map((w) => w.kind)).toEqual(["slack"]);
+    expect(container.innerHTML).not.toContain("from-slack-app");
+  });
+
+  test("the GitHub panel and the Webhooks panel show one list; a deleted one is gone from both, and can be made again", async () => {
+    useDeveloperMode.getState().setDeveloperMode(true);
+    const config = { enabled: true, authMode: "auto", pollIntervalSec: 45, autoWake: true, autoShipOnMerge: true, wakeOnMerge: true, watchIssueComments: true, watchReviewComments: true, watchReviews: true, ignoreLogins: [], ignoreSelf: true } as const;
+    const { container } = await dom.mount(<>
+      <section id="hub"><HubWebhooksPanel /></section>
+      <section id="github"><GithubIntegrationPanel initial={{ config: { ...config, ignoreLogins: [] }, status: { configured: false, enabled: true, authSource: "none", watchedPrCount: 0 } }} /></section>
+    </>);
+    await settle();
+    const all = container.querySelector("#hub")!, github = container.querySelector("#github")!;
+    await press(github, "New webhook"); await type(field(github, "Webhook name"), "PRs"); await press(github, "Create");
+    for (const panel of [all, github]) { expect(panel.textContent).toContain("address-1"); expect(panel.textContent).toContain("whsec_1"); }
+    expect(github.textContent).toContain("Hub webhook");
+    await press(all, "Copy secret of PRs");
+    await press(all, "Delete PRs"); await press(all, "Delete");
+    for (const panel of [all, github]) { expect(panel.textContent).not.toContain("address-1"); expect(panel.textContent).toContain("PRs is deleted."); }
+    expect(github.textContent).not.toContain("Hub webhook");
+    await press(github, "Create again"); await press(github, "Create");
+    expect(all.textContent).toContain("address-2");
+    expect(all.textContent).not.toContain("is deleted");
+  });
+
+  test("pausing, and what another pod's owner sees", async () => {
+    const { container } = await open();
+    await create(container, "CI"); await press(container, "Copy secret of CI"); await press(container, "Pause CI");
+    expect([hub[0]!.enabled, container.textContent!.includes("Paused")]).toEqual([false, true]);
+    const mine = hub, home = useHelmStore.getState().origin;
+    await press(container, "New secret for CI"); await press(container, "Make a new secret");
+    hub = [];
+    await act(async () => { useHelmStore.setState({ origin: "http://other.pod:4242" }); }); await settle();
+    expect(container.textContent).not.toContain("address-1");
+    expect(container.textContent).not.toContain("whsec_2");
+    // Nobody copied it: it is said, and it is there on going back.
+    expect(notices.at(-1)).toContain("The secret of CI isn’t copied yet");
+    hub = mine;
+    await act(async () => { useHelmStore.setState({ origin: home }); }); await settle();
+    expect(container.textContent).toContain("whsec_2");
+  });
+
+  test("a list that was asked for before something changed doesn't undo it", async () => {
+    const { container } = await open(), answer = useHelmStore.getState().callSystem as unknown as (method: string, input: unknown) => Promise<unknown>;
+    let release: () => void = () => {}, slow = true;
+    renderState({ callSystem: (async (method: string, input: unknown) => {
+      const result = await answer(method, input);
+      if (method === "hub.webhooks.list" && slow) { slow = false; await new Promise<void>((done) => { release = done; }); }
+      return result;
+    }) as unknown as HelmState["callSystem"] });
+    await click(button(container, "Refresh webhooks"));
+    await create(container, "CI");
+    release(); await settle();
+    expect(container.textContent).toContain("whsec_1");
+  });
+
+  test("without a Hub it says where to connect one", async () => {
+    renderState({ callSystem: (async () => { throw new Error("Helm Hub is not connected"); }) as unknown as HelmState["callSystem"] });
+    expect((await open()).container.textContent).toContain("Helm Hub is not connected. Connect it in Settings");
   });
 });
 
@@ -285,7 +189,7 @@ describe("SystemIntegrations Developer Mode gating", () => {
     const offHtml = renderToStaticMarkup(<IntegrationsSettings />);
     expect(offHtml).toContain("Event connectors");
     expect(offHtml).toContain("Routing rules");
-    expect(offHtml).toContain("Helm Hub webhooks");
+    expect(offHtml).toContain(">Webhooks<");
     expect(offHtml).toContain("Slack Workspace Tools");
     expect(offHtml).not.toContain("Checking pod health");
     expect(offHtml).not.toContain(">GitHub PRs<");
@@ -308,7 +212,7 @@ describe("SystemIntegrations Developer Mode gating", () => {
     expect(onHtml).toContain(">Recent events<");
     expect(onHtml).toContain(">MCP servers<");
     expect(onHtml).toContain("Linear MCP");
-    expect(onHtml).toContain("Helm Hub webhooks");
+    expect(onHtml).toContain(">Webhooks<");
 
     expect(renderToStaticMarkup(<HarnessesPanel />)).toContain("ACP harnesses");
     expect(renderToStaticMarkup(<CliPanel />)).toContain("Discovered CLIs");

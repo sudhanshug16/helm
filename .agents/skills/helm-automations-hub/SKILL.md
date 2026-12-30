@@ -95,11 +95,12 @@ Automations live in `<dataDir>/workspace/automations/{personal,shared}/<id>/` (`
   - Webhook ingress accepts standard `X-Webhook-Dedupe-Key`, `X-Event-Dedupe-Key`, `Idempotency-Key`, or `X-Helm-Dedupe-Key`.
 - **When a backend tool itself has an N+1 or missing capability:** Do NOT work around it with client-side loops — call `helm_report_issue` (redacts secrets automatically; user reviews attachments) so the backend team sees the exact tool, automation, and SQL trace on Helm Hub.
 
-## Webhooks & Shared-Event Deduplication
+## Webhooks
 
-- Every Hub user has a universal webhook URL: `<hubUrl>/hooks/<userToken>/<topic/path>` (and org-wide `<hubUrl>/hooks/org/<orgToken>/<topic/path>`).
-- Trailing `/` segments normalize to `.` (`noscrubs/scrubber.deactivated` ↔ `noscrubs.scrubber.deactivated`); `topicMatches` accepts both styles plus `*` and `**` globs.
-- For **shared channel alerts** (e.g. posting to `#ops` in Slack), set `dedupe: "once_globally"` on the webhook trigger so Helm Hub's atomic `/api/events/:id/claim` guarantees only one laptop executes it even when 5 teammates subscribe.
+- Every webhook belongs to one Hub user, who alone sees and manages it (Settings › Integrations › Webhooks, or the Hub's dashboard). The Hub makes its address, `<hubUrl>/webhooks/<random>`, and its secret; for Slack the user pastes Slack's own.
+- GitHub events have topics like `github.pull_request.opened`, Slack ones like `slack.message`. Any other sender's have the webhook's topic, plus what follows its address: `/build/failed` adds `.build.failed`. `topicMatches` accepts `*` (one segment) and `**` (many).
+- Such a sender proves itself with an HMAC signature, `Authorization: Bearer <secret>`, or `https://any:<secret>@hub/webhooks/...`.
+- An event goes to its owner's computers only. An automation runs once per event, whichever of them polls first. A chat linked to what the event is about gets it even when another computer was first (`HUB_EVENT_HANDLERS` in `packages/protocol/src/hub.ts`).
 
 ## Helm Hub Master Template & Proxy
 

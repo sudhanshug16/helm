@@ -757,7 +757,7 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
     input: z.object({
       threadId: ThreadId.optional().describe("Chat thread id (defaults to the current thread)"),
       kind: ThreadLinkKind.describe("Link kind: github_pr, t3_thread, slack_thread, webhook, url, or a custom snake_case identifier"),
-      externalId: z.string().trim().min(1).max(512).describe("Canonical external key (e.g. owner/repo#5307 or full PR URL for github_pr, channel:ts for slack_thread, webhook slug, or URL)"),
+      externalId: z.string().trim().min(1).max(512).describe("Canonical external key (e.g. owner/repo#5307 or full PR URL for github_pr, channel:ts for slack_thread, a Hub webhook's id, or URL)"),
       url: z.string().trim().min(1).max(2048).optional(),
       title: z.string().max(500).optional(),
       status: z.string().trim().min(1).max(64).optional(),

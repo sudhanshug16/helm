@@ -5,790 +5,310 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import vm from "node:vm";
-import { HubQueuedEventSchema } from "@helm/protocol";
+import { HUB_EVENT_HANDLERS, HubQueuedEventSchema, HubWebhookSchema, HubWebhookWithSecretSchema, type HubWebhook } from "@helm/protocol";
 import { renderDashboardHtml } from "../dashboard";
-import { HUB_MIGRATIONS, HubStore, toPublicWebhookSource } from "../db";
-import { extractDotPath, slugifyWebhookName } from "../routes/webhooks";
+import { HUB_MIGRATIONS, HubStore } from "../db";
+import { extractDotPath } from "../routes/webhooks";
 import { createHubServer, type HubServer } from "../server";
-import { call, createUser } from "./helpers";
+import { call, createUser, type Json } from "./helpers";
 
 const cleanups: (() => Promise<void> | void)[] = [];
 afterEach(async () => {
   while (cleanups.length) await cleanups.pop()?.();
 });
 
+function tempDir(): string {
+  const dir = mkdtempSync(join(tmpdir(), "helm-hub-webhooks-"));
+  cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
 function makeHub(opts: Partial<Parameters<typeof createHubServer>[0]> = {}): HubServer {
-  const dataDir = mkdtempSync(join(tmpdir(), "helm-hub-webhooks-"));
-  cleanups.push(() => rmSync(dataDir, { recursive: true, force: true }));
-  const hub = createHubServer({
-    dataDir,
-    publicUrl: "https://hub.example.test",
-    env: {},
-    log: () => {},
-    ...opts,
-  });
+  const hub = createHubServer({ dataDir: tempDir(), publicUrl: "https://hub.example.test", env: {}, log: () => {}, ...opts });
   cleanups.push(() => hub.close());
   return hub;
 }
 
-const hmacHex = (secret: string, body: string) => createHmac("sha256", secret).update(body).digest("hex");
+type User = Awaited<ReturnType<typeof createUser>>;
+const SLACK_SECRET = "slack-signing-secret";
+const sign = (secret: string, body: string) => createHmac("sha256", secret).update(body).digest("hex");
+const path = (webhook: { url: string }) => new URL(webhook.url).pathname;
 
-const githubSig = (secret: string, body: string) => `sha256=${hmacHex(secret, body)}`;
+async function create(hub: HubServer, user: User, body: Json) {
+  const res = await call(hub, "POST", "/api/webhooks", { key: user.key, body });
+  expect(res.status).toBe(201);
+  return HubWebhookWithSecretSchema.parse(res.json) as { webhook: HubWebhook; secret: string };
+}
+const list = async (hub: HubServer, user: User) => (await call(hub, "GET", "/api/webhooks", { key: user.key })).json.webhooks as HubWebhook[];
+const poll = async (hub: HubServer, user: User, deviceId = "laptop") =>
+  ((await call(hub, "GET", `/api/events/poll?deviceId=${deviceId}`, { key: user.key })).json.events as unknown[]).map((e) => HubQueuedEventSchema.parse(e));
 
-const slackSig = (secret: string, ts: number, body: string) =>
-  `v0=${createHmac("sha256", secret).update(`v0:${ts}:${body}`).digest("hex")}`;
+const pull = (number = 7, extra: Json = {}) => ({ action: "opened", repository: { full_name: "acme/app" }, pull_request: { number }, ...extra });
+function github(hub: HubServer, target: { webhook: HubWebhook; secret: string }, body: Json, opts: { event?: string; delivery?: string; secret?: string; signature?: string } = {}) {
+  const raw = JSON.stringify(body);
+  return call(hub, "POST", path(target.webhook), {
+    body: raw,
+    headers: {
+      "content-type": "application/json", "x-github-event": opts.event ?? "pull_request", "x-github-delivery": opts.delivery ?? crypto.randomUUID(),
+      "x-hub-signature-256": opts.signature ?? `sha256=${sign(opts.secret ?? target.secret, raw)}`,
+    },
+  });
+}
 
-describe("hub migration v7 -> v8 (webhook sources + event source_id)", () => {
-  test("upgrades an existing v7 database cleanly while preserving prior events", () => {
-    const dir = mkdtempSync(join(tmpdir(), "helm-hub-v8-mig-"));
-    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
-    const dbPath = join(dir, "hub.db");
-
-    const raw = new Database(dbPath, { create: true });
-    raw.exec("PRAGMA synchronous = OFF");
-    for (const m of HUB_MIGRATIONS.filter((m) => m.version <= 7)) raw.exec(m.sql);
-    raw.exec("PRAGMA user_version = 7");
-
-    const ts = "2026-12-25T10:00:00.000Z";
-    raw.run(
-      `INSERT INTO hub_users (id, email, name, role, webhook_token, allowed_providers_json, disabled, created_at, updated_at)
-       VALUES ('usr_v7', 'v7@example.com', 'V7 User', 'member', 'wh_v7', '[]', 0, ?, ?)`,
-      [ts, ts],
-    );
-    raw.run(
-      `INSERT INTO hub_events (id, user_id, scope, topic, source, payload_json, headers_json, received_at)
-       VALUES ('evt_v7', 'usr_v7', 'personal', 'legacy.topic', 'webhook', '{"ok":true}', '{}', ?)`,
-      [ts],
-    );
+describe("starting on the database of an earlier Hub", () => {
+  test("keeps users, keys, clips and each device's place; the old webhooks and what was queued go", () => {
+    const file = join(tempDir(), "hub.db"), raw = new Database(file, { create: true }), at = "2026-12-25T10:00:00.000Z";
+    raw.exec("PRAGMA foreign_keys = ON");
+    for (const m of HUB_MIGRATIONS.filter((m) => m.version <= 12)) raw.exec(m.sql);
+    raw.exec("PRAGMA user_version = 12");
+    raw.run(`INSERT INTO hub_users (id, email, name, role, webhook_token, created_at, updated_at) VALUES ('usr_1', 'a@b.test', 'A', 'admin', 'wh_1', ?, ?)`, [at, at]);
+    raw.run(`INSERT INTO hub_api_keys (id, user_id, label, key_prefix, key_hash, created_at) VALUES ('key_1', 'usr_1', 'K', 'hk_', 'hash', ?)`, [at]);
+    const columns = (raw.query("PRAGMA table_info(hub_clips)").all() as { name: string; type: string; notnull: number; dflt_value: string | null }[]).filter((c) => c.notnull && c.dflt_value === null || c.name === "id");
+    raw.run(`INSERT INTO hub_clips (${columns.map((c) => c.name).join(", ")}) VALUES (${columns.map((c) => c.name === "user_id" ? "'usr_1'" : c.type === "TEXT" ? `'${c.name}'` : "1").join(", ")})`);
+    raw.run(`INSERT INTO hub_webhook_sources (id, slug, name, kind, scope, secret, created_at, updated_at) VALUES ('whs_1', 'github-prs', 'GitHub PRs', 'github', 'shared', 's', ?, ?)`, [at, at]);
+    for (let n = 1; n <= 3; n++) raw.run(`INSERT INTO hub_events (id, user_id, scope, topic, source, payload_json, headers_json, received_at) VALUES (?, ?, ?, 't', 's', '{}', '{}', ?)`, [`evt_${n}`, n === 1 ? "usr_1" : null, n === 1 ? "personal" : "shared", at]);
+    raw.run(`INSERT INTO hub_event_claims (automation_id, event_id, claimed_by_user_id, claimed_by_device_id, claimed_at) VALUES ('hub:github', 'evt_2', 'usr_1', 'laptop', ?)`, [at]);
+    raw.run(`INSERT INTO hub_event_cursors (user_id, device_id, last_ack_seq, updated_at) VALUES ('usr_1', 'laptop', 3, ?)`, [at]);
     raw.close();
 
-    const store = new HubStore(dbPath);
+    const store = new HubStore(file);
     cleanups.push(() => store.close());
-
-    const version = (store.raw.query("PRAGMA user_version").get() as { user_version: number }).user_version;
-    expect(version).toBe(HUB_MIGRATIONS.at(-1)!.version);
-
-    const whCols = (store.raw.query("PRAGMA table_info(hub_webhook_sources)").all() as { name: string }[]).map((c) => c.name);
-    expect(whCols).toEqual(
-      expect.arrayContaining([
-        "id",
-        "slug",
-        "name",
-        "kind",
-        "scope",
-        "user_id",
-        "secret",
-        "signature_header",
-        "default_topic",
-        "link_kind",
-        "external_id_path",
-        "enabled",
-        "created_at",
-        "updated_at",
-      ]),
-    );
-
-    const evCols = (store.raw.query("PRAGMA table_info(hub_events)").all() as { name: string }[]).map((c) => c.name);
-    expect(evCols).toContain("source_id");
-
-    const prior = store.getEvent("evt_v7");
-    expect(prior).toMatchObject({ id: "evt_v7", topic: "legacy.topic", sourceId: null });
+    const count = (table: string) => (store.raw.query(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n;
+    expect(store.getUser("usr_1")?.email).toBe("a@b.test");
+    expect([count("hub_users"), count("hub_api_keys"), count("hub_clips"), count("hub_events"), count("hub_event_claims"), count("hub_webhooks")]).toEqual([1, 1, 1, 0, 0, 0]);
+    expect(store.raw.query("SELECT name FROM sqlite_master WHERE name = 'hub_webhook_sources'").get()).toBeNull();
+    // A computer asks for what came after the last event it had, so numbers go on from there.
+    expect(store.getCursor("usr_1", "laptop")).toBe(3);
+    const webhook = store.createWebhook({ userId: "usr_1", name: "New", kind: "github", secret: "s" });
+    const { event } = store.enqueueEvent({ userId: "usr_1", webhookId: webhook.id, topic: "t", source: "github", payload: {}, headers: {}, dedupeKey: null });
+    expect(event.seq).toBe(4);
+    expect(store.pollEvents("usr_1", 3, 10).events).toHaveLength(1);
+    expect(store.raw.query("PRAGMA foreign_key_check").all()).toEqual([]);
   });
 });
 
-describe("webhook source helpers & HubStore CRUD", () => {
-  test("slugifyWebhookName produces valid slugs and extractDotPath blocks prototype traversal", () => {
-    expect(slugifyWebhookName("GitHub Repo PRs!")).toBe("github-repo-prs");
-    expect(slugifyWebhookName("  My_Slack--Events  ")).toBe("my_slack-events");
-    expect(slugifyWebhookName("!!!")).toBe("wh");
-    expect(slugifyWebhookName("a")).toMatch(/^a-[a-f0-9]{6}$/);
-
-    const sample = { issue: { identifier: "ENG-42", count: 7 }, data: { id: "abc_123" } };
-    expect(extractDotPath(sample, "issue.identifier")).toBe("ENG-42");
-    expect(extractDotPath(sample, "issue.count")).toBe("7");
-    expect(extractDotPath(sample, "data.id")).toBe("abc_123");
-    expect(extractDotPath(sample, "missing.path")).toBeNull();
-    expect(extractDotPath(sample, "__proto__.toString")).toBeNull();
-    expect(extractDotPath(sample, "issue.constructor.name")).toBeNull();
-    expect(extractDotPath(sample, "prototype.polluted")).toBeNull();
-    expect(extractDotPath(sample, "toString")).toBeNull();
+describe("a webhook belongs to one user", () => {
+  test("the Hub makes the address and the secret, and shows the secret once", async () => {
+    const hub = makeHub(), alice = await createUser(hub, "alice@example.com");
+    const made = await create(hub, alice, { name: "GitHub PRs", kind: "github" }), again = await create(hub, alice, { name: "GitHub PRs", kind: "github" });
+    expect(made.webhook.url).toMatch(/^https:\/\/hub\.example\.test\/webhooks\/[A-Za-z0-9_-]{32}$/);
+    expect(made.secret).toMatch(/^whsec_[A-Za-z0-9_-]{32}$/);
+    expect([again.webhook.url === made.webhook.url, again.secret === made.secret]).toEqual([false, false]);
+    expect(JSON.stringify(await list(hub, alice))).not.toContain("whsec_");
+    // Nobody chooses an address or a secret, and nothing is shared.
+    for (const extra of [{ slug: "mine" }, { url: "https://x" }, { address: "mine" }, { scope: "shared" }, { secret: "mine" }, { userId: "usr_x" }]) {
+      expect((await call(hub, "POST", "/api/webhooks", { key: alice.key, body: { name: "X", kind: "github", ...extra } })).status).toBe(400);
+    }
+    // Slack makes its own secret: it has to be given, is never shown, and only Slack takes one.
+    expect((await call(hub, "POST", "/api/webhooks", { key: alice.key, body: { name: "S", kind: "slack" } })).status).toBe(400);
+    expect((await call(hub, "POST", "/api/webhooks", { key: alice.key, body: { name: "S", kind: "github", slackSecret: SLACK_SECRET } })).status).toBe(400);
+    const slack = await call(hub, "POST", "/api/webhooks", { key: alice.key, body: { name: "S", kind: "slack", slackSecret: SLACK_SECRET } });
+    expect([slack.status, slack.json.secret, slack.text.includes(SLACK_SECRET)]).toEqual([201, undefined, false]);
   });
 
-  test("toPublicWebhookSource never exposes raw secret", () => {
-    const hub = makeHub();
-    const src = hub.store.createWebhookSource({
-      slug: "gh-main",
-      name: "GitHub Main",
-      kind: "github",
-      scope: "shared",
-      secret: "super-secret-value",
-    });
-    const dto = toPublicWebhookSource(src, "https://hub.example.test/");
-    expect(dto.hasSecret).toBe(true);
-    expect(dto.webhookUrl).toBe("https://hub.example.test/webhooks/gh-main");
-    expect("secret" in dto).toBe(false);
-    expect(JSON.stringify(dto)).not.toContain("super-secret-value");
+  test("everyone manages their own; nobody lists, reads or changes another's, not even an admin, who may only delete", async () => {
+    const hub = makeHub(), alice = await createUser(hub, "alice@example.com"), bob = await createUser(hub, "bob@example.com"), boss = await createUser(hub, "boss@example.com", { role: "admin" });
+    const { webhook } = await create(hub, alice, { name: "Mine", kind: "github" });
+    for (const key of [bob.key, boss.key, hub.adminKey]) {
+      const others = await call(hub, "GET", "/api/webhooks", { key });
+      expect(others.text).not.toContain(webhook.id);
+      // The same answer as for one that isn't there, so nobody learns that it is.
+      for (const [method, suffix, body] of [["PATCH", "", { enabled: false }], ["PATCH", "", { name: "Bob's" }], ["POST", "/secret", {}]] as const) {
+        const real = await call(hub, method, `/api/webhooks/${webhook.id}${suffix}`, { key, body }), none = await call(hub, method, `/api/webhooks/whk_none${suffix}`, { key, body });
+        expect([real.status, real.text]).toEqual([none.status, none.text]);
+        expect(real.status).toBeOneOf([403, 404]);
+      }
+    }
+    expect((await call(hub, "DELETE", `/api/webhooks/${webhook.id}`, { key: bob.key })).status).toBe(404);
+    expect(await list(hub, alice)).toEqual([webhook]);
+    for (const [method, target] of [["GET", ""], ["POST", ""], ["PATCH", `/${webhook.id}`], ["POST", `/${webhook.id}/secret`], ["DELETE", `/${webhook.id}`]] as const) {
+      expect((await call(hub, method, `/api/webhooks${target}`, method === "GET" ? {} : { body: {} })).status).toBe(401);
+    }
+    expect((await call(hub, "DELETE", `/api/webhooks/${webhook.id}`, { key: boss.key })).json).toEqual({ ok: true });
+    expect(await list(hub, alice)).toEqual([]);
   });
-});
 
-describe("webhook sources CRUD API (/api/webhook-sources)", () => {
-  test("creates, lists, updates, deletes with scoping, admin checks, and one-time secret reveal", async () => {
-    const hub = makeHub();
-    const alice = await createUser(hub, "alice@example.com", { role: "member" });
-    const bob = await createUser(hub, "bob@example.com", { role: "member" });
-    const carolAdmin = await createUser(hub, "carol@example.com", { role: "admin" });
+  test("two users with a webhook on the same repo each get their own event and never the other's", async () => {
+    const hub = makeHub(), alice = await createUser(hub, "alice@example.com"), bob = await createUser(hub, "bob@example.com"), boss = await createUser(hub, "boss@example.com", { role: "admin" });
+    const a = await create(hub, alice, { name: "PRs", kind: "github" }), b = await create(hub, bob, { name: "PRs", kind: "github" });
+    // Even with one delivery id.
+    expect((await github(hub, a, pull(7, { sender: { login: "for-alice" } }), { delivery: "same" })).status).toBe(202);
+    expect((await github(hub, b, pull(7, { sender: { login: "for-bob" } }), { delivery: "same" })).status).toBe(202);
+    const [mine] = await poll(hub, alice), [theirs] = await poll(hub, bob);
+    expect([(await poll(hub, alice)).length, mine!.webhookId, mine!.payload.sender]).toEqual([1, a.webhook.id, { login: "for-alice" }]);
+    expect([(await poll(hub, bob)).length, theirs!.webhookId, theirs!.payload.sender]).toEqual([1, b.webhook.id, { login: "for-bob" }]);
+    // Nor by id, nor for an admin, whose overview only counts.
+    for (const action of ["claim", "release"]) expect((await call(hub, "POST", `/api/events/${mine!.id}/${action}`, { key: bob.key, body: { handler: "x", deviceId: "d" } })).status).toBe(404);
+    expect((await call(hub, "GET", "/api/events/recent", { key: alice.key })).json.events).toHaveLength(1);
+    for (const key of [boss.key, hub.adminKey]) for (const url of ["/api/events/recent", "/api/admin/overview", "/api/admin/users"]) {
+      const seen = await call(hub, "GET", url, { key });
+      expect(seen.text).not.toContain("for-alice");
+      expect(seen.text).not.toContain(a.webhook.id);
+      expect(seen.text).not.toContain(path(a.webhook));
+    }
+  });
 
-    // Unauthenticated rejected.
-    expect((await call(hub, "GET", "/api/webhook-sources")).status).toBe(401);
+  test("a deleted address and a paused one are gone for the sender; so are those of a disabled user", async () => {
+    const hub = makeHub(), alice = await createUser(hub, "alice@example.com"), made = await create(hub, alice, { name: "PRs", kind: "github" });
+    const patch = (body: Json) => call(hub, "PATCH", `/api/webhooks/${made.webhook.id}`, { key: alice.key, body });
+    expect(HubWebhookSchema.parse((await patch({ enabled: false })).json.webhook).enabled).toBe(false);
+    expect((await github(hub, made, pull())).status).toBe(404);
+    await patch({ enabled: true, name: "Renamed" });
+    expect((await github(hub, made, pull())).status).toBe(202);
+    expect((await list(hub, alice))[0]).toMatchObject({ name: "Renamed", url: made.webhook.url });
+    const disable = (disabled: boolean) => call(hub, "PATCH", `/api/admin/users/${alice.userId}`, { key: hub.adminKey, body: { disabled } });
+    await disable(true);
+    expect((await github(hub, made, pull())).status).toBe(404);
+    await disable(false);
+    expect((await call(hub, "DELETE", `/api/webhooks/${made.webhook.id}`, { key: alice.key })).status).toBe(200);
+    expect((await github(hub, made, pull())).status).toBe(404);
+    expect((await call(hub, "DELETE", `/api/webhooks/${made.webhook.id}`, { key: alice.key })).status).toBe(404);
+    const next = await create(hub, alice, { name: "PRs", kind: "github" });
+    expect(next.webhook.url).not.toBe(made.webhook.url);
+    // The ways in that belonged to nobody, or could not be paused, are gone.
+    for (const url of ["/hooks/org/x", "/hooks/x", "/webhooks/github-prs"]) expect((await call(hub, "POST", url, { body: {} })).status).toBe(404);
+  });
 
-    // Non-admin cannot create shared source.
-    const deniedShared = await call(hub, "POST", "/api/webhook-sources", {
-      key: alice.key,
-      body: { name: "Org GitHub", kind: "github", scope: "shared" },
-    });
-    expect(deniedShared.status).toBe(403);
-
-    // Bootstrap admin key cannot create personal source (no user identity).
-    const deniedPersonal = await call(hub, "POST", "/api/webhook-sources", {
-      key: hub.adminKey,
-      body: { name: "Bootstrap Personal", kind: "generic", scope: "personal" },
-    });
-    expect(deniedPersonal.status).toBe(403);
-
-    // Admin creates a shared GitHub source with auto-slug and auto-generated secret.
-    const createGh = await call(hub, "POST", "/api/webhook-sources", {
-      key: hub.adminKey,
-      body: { name: "Org GitHub PRs", kind: "github", scope: "shared", generateSecret: true },
-    });
-    expect(createGh.status).toBe(201);
-    expect(createGh.json.source).toMatchObject({
-      slug: "org-github-prs",
-      name: "Org GitHub PRs",
-      kind: "github",
-      scope: "shared",
-      hasSecret: true,
-      enabled: true,
-      webhookUrl: "https://hub.example.test/webhooks/org-github-prs",
-    });
-    expect(createGh.json.source.secret).toBeUndefined();
-    expect(typeof createGh.json.secret).toBe("string");
-    expect((createGh.json.secret as string).length).toBeGreaterThan(20);
-    const ghSecret = createGh.json.secret as string;
-    const ghId = createGh.json.source.id as string;
-
-    // Duplicate explicit slug returns 409; invalid slug returns 400.
-    expect(
-      (
-        await call(hub, "POST", "/api/webhook-sources", {
-          key: hub.adminKey,
-          body: { name: "Dup", slug: "org-github-prs", kind: "github", scope: "shared" },
-        })
-      ).status,
-    ).toBe(409);
-    expect(
-      (
-        await call(hub, "POST", "/api/webhook-sources", {
-          key: alice.key,
-          body: { name: "Bad", slug: "x", kind: "generic" },
-        })
-      ).status,
-    ).toBe(400);
-
-    // Prototype-pollution externalIdPath is rejected at creation time.
-    expect(
-      (
-        await call(hub, "POST", "/api/webhook-sources", {
-          key: alice.key,
-          body: { name: "Bad Path", kind: "generic", externalIdPath: "data.__proto__.polluted" },
-        })
-      ).status,
-    ).toBe(400);
-
-    // Alice creates a personal Generic source with explicit secret.
-    const createAlice = await call(hub, "POST", "/api/webhook-sources", {
-      key: alice.key,
-      body: {
-        name: "Alice Linear",
-        slug: "alice-linear",
-        kind: "generic",
-        secret: "lin_secret_123",
-        signatureHeader: "X-Linear-Signature",
-        defaultTopic: "linear.issue",
-        linkKind: "linear_issue",
-        externalIdPath: "data.identifier",
-      },
-    });
-    expect(createAlice.status).toBe(201);
-    expect(createAlice.json.secret).toBe("lin_secret_123");
-    expect(createAlice.json.source).toMatchObject({
-      slug: "alice-linear",
-      scope: "personal",
-      userId: alice.userId,
-      hasSecret: true,
-      signatureHeader: "x-linear-signature",
-      defaultTopic: "linear.issue",
-      linkKind: "linear_issue",
-      externalIdPath: "data.identifier",
-    });
-    const aliceSourceId = createAlice.json.source.id as string;
-
-    // Visibility: Alice sees shared + hers; Bob sees shared only; Admin sees all; NEVER leaks secret.
-    const listAlice = await call(hub, "GET", "/api/webhook-sources", { key: alice.key });
-    expect(listAlice.status).toBe(200);
-    expect(listAlice.json.sources.map((s: { slug: string }) => s.slug).sort()).toEqual(["alice-linear", "org-github-prs"]);
-    expect(listAlice.text).not.toContain(ghSecret);
-    expect(listAlice.text).not.toContain("lin_secret_123");
-
-    const listBob = await call(hub, "GET", "/api/webhook-sources", { key: bob.key });
-    expect(listBob.json.sources.map((s: { slug: string }) => s.slug)).toEqual(["org-github-prs"]);
-
-    const listAdmin = await call(hub, "GET", "/api/webhook-sources", { key: carolAdmin.key });
-    expect(listAdmin.json.sources.map((s: { slug: string }) => s.slug).sort()).toEqual(["alice-linear", "org-github-prs"]);
-
-    // Permissions on PATCH / DELETE: Bob cannot modify Alice's personal or shared sources.
-    expect((await call(hub, "PATCH", `/api/webhook-sources/${aliceSourceId}`, { key: bob.key, body: { name: "Hacked" } })).status).toBe(403);
-    expect((await call(hub, "PATCH", `/api/webhook-sources/${ghId}`, { key: bob.key, body: { enabled: false } })).status).toBe(403);
-    expect((await call(hub, "DELETE", `/api/webhook-sources/${aliceSourceId}`, { key: bob.key })).status).toBe(403);
-
-    // Owner can PATCH her own source; secret is never echoed back.
-    const patchAlice = await call(hub, "PATCH", `/api/webhook-sources/${aliceSourceId}`, {
-      key: alice.key,
-      body: { name: "Alice Linear v2", enabled: false, secret: "lin_rotated_456", defaultTopic: "linear.v2" },
-    });
-    expect(patchAlice.status).toBe(200);
-    expect(patchAlice.json.source).toMatchObject({ name: "Alice Linear v2", enabled: false, hasSecret: true, defaultTopic: "linear.v2" });
-    expect(patchAlice.text).not.toContain("lin_rotated_456");
-
-    // Clearing secret sets hasSecret: false.
-    const clearSecret = await call(hub, "PATCH", `/api/webhook-sources/${aliceSourceId}`, {
-      key: alice.key,
-      body: { secret: null },
-    });
-    expect(clearSecret.status).toBe(200);
-    expect(clearSecret.json.source.hasSecret).toBe(false);
-
-    // Owner deletes her source; admin deletes shared source.
-    expect((await call(hub, "DELETE", `/api/webhook-sources/${aliceSourceId}`, { key: alice.key })).status).toBe(200);
-    expect((await call(hub, "DELETE", `/api/webhook-sources/${aliceSourceId}`, { key: alice.key })).status).toBe(404);
-    expect((await call(hub, "DELETE", `/api/webhook-sources/${ghId}`, { key: carolAdmin.key })).status).toBe(200);
+  test("a new secret keeps the address, and the old one stops at once", async () => {
+    const hub = makeHub(), alice = await createUser(hub, "alice@example.com"), made = await create(hub, alice, { name: "PRs", kind: "github" });
+    const res = await call(hub, "POST", `/api/webhooks/${made.webhook.id}/secret`, { key: alice.key, body: {} });
+    const next = HubWebhookWithSecretSchema.parse(res.json);
+    expect([res.status, next.webhook.url, next.secret === made.secret]).toEqual([200, made.webhook.url, false]);
+    expect((await github(hub, made, pull())).status).toBe(401);
+    expect((await github(hub, made, pull(), { secret: next.secret! })).status).toBe(202);
+    const slack = await create(hub, alice, { name: "S", kind: "slack", slackSecret: SLACK_SECRET });
+    expect((await call(hub, "POST", `/api/webhooks/${slack.webhook.id}/secret`, { key: alice.key, body: {} })).status).toBe(400);
+    expect((await call(hub, "POST", `/api/webhooks/${slack.webhook.id}/secret`, { key: alice.key, body: { slackSecret: "another-secret" } })).status).toBe(200);
+    expect((await call(hub, "POST", `/api/webhooks/${made.webhook.id}/secret`, { key: alice.key, body: { slackSecret: "another-secret" } })).status).toBe(400);
   });
 });
 
-describe("public durable webhook ingress (POST /webhooks/:slug)", () => {
-  test("GitHub: HMAC verification, ping, PR merged topic, comments/reviews externalId, dedupe, and offline durability", async () => {
-    const hub = makeHub();
-    const alice = await createUser(hub, "alice@example.com");
+describe("one user's computers", () => {
+  const claim = async (hub: HubServer, user: User, id: string, handler: string, deviceId: string) => (await call(hub, "POST", `/api/events/${id}/claim`, { key: user.key, body: { handler, deviceId } })).json.claimed as boolean;
 
-    const created = await call(hub, "POST", "/api/webhook-sources", {
-      key: hub.adminKey,
-      body: { name: "GitHub Main", slug: "gh-main", kind: "github", scope: "shared", secret: "gh_secret_abc" },
-    });
-    expect(created.status).toBe(201);
-    const sourceId = created.json.source.id as string;
-
-    // Unknown slug -> 404.
-    expect((await call(hub, "POST", "/webhooks/nonexistent", { body: {} })).status).toBe(404);
-
-    // Missing or bad signature -> 401 (even for ping).
-    expect(
-      (
-        await call(hub, "POST", "/webhooks/gh-main", {
-          body: JSON.stringify({ zen: "Keep it logically awesome." }),
-          headers: { "content-type": "application/json", "x-github-event": "ping" },
-        })
-      ).status,
-    ).toBe(401);
-    expect(
-      (
-        await call(hub, "POST", "/webhooks/gh-main", {
-          body: JSON.stringify({ zen: "Keep it logically awesome." }),
-          headers: {
-            "content-type": "application/json",
-            "x-github-event": "ping",
-            "x-hub-signature-256": "sha256=deadbeef",
-          },
-        })
-      ).status,
-    ).toBe(401);
-
-    // Signed ping returns 200 { ok: true, pong: true } and does NOT enqueue noise.
-    const pingBody = JSON.stringify({ zen: "Design for failure.", hook_id: 1 });
-    const ping = await call(hub, "POST", "/webhooks/gh-main", {
-      body: pingBody,
-      headers: {
-        "content-type": "application/json",
-        "x-github-event": "ping",
-        "x-github-delivery": "deliv-ping",
-        "x-hub-signature-256": githubSig("gh_secret_abc", pingBody),
-      },
-    });
-    expect(ping.status).toBe(200);
-    expect(ping.json).toEqual({ ok: true, pong: true });
-    expect(hub.store.countEvents()).toBe(0);
-
-    // PR merged -> topic "github.pull_request.merged" + PR externalId.
-    const mergedBody = JSON.stringify({
-      action: "closed",
-      repository: { full_name: "acme/helm" },
-      pull_request: { number: 42, merged: true, title: "Ship durable webhooks" },
-    });
-    const merged = await call(hub, "POST", "/webhooks/gh-main", {
-      body: mergedBody,
-      headers: {
-        "content-type": "application/json",
-        "x-github-event": "pull_request",
-        "x-github-delivery": "deliv-merge-42",
-        "x-hub-signature-256": githubSig("gh_secret_abc", mergedBody),
-      },
-    });
-    expect(merged.status).toBe(202);
-    expect(merged.json).toMatchObject({ ok: true, queued: true, deduped: false });
-    const mergedEventId = merged.json.eventId as string;
-
-    // Duplicate delivery collapses with deduped: true and same eventId.
-    const mergedDup = await call(hub, "POST", "/webhooks/gh-main", {
-      body: mergedBody,
-      headers: {
-        "content-type": "application/json",
-        "x-github-event": "pull_request",
-        "x-github-delivery": "deliv-merge-42",
-        "x-hub-signature-256": githubSig("gh_secret_abc", mergedBody),
-      },
-    });
-    expect(mergedDup.status).toBe(202);
-    expect(mergedDup.json).toMatchObject({ ok: true, queued: true, deduped: true, eventId: mergedEventId });
-
-    // PR closed WITHOUT merge -> topic "github.pull_request.closed".
-    const closedBody = JSON.stringify({
-      action: "closed",
-      repository: { full_name: "acme/helm" },
-      pull_request: { number: 43, merged: false },
-    });
-    const closed = await call(hub, "POST", "/webhooks/gh-main", {
-      body: closedBody,
-      headers: {
-        "content-type": "application/json",
-        "x-github-event": "pull_request",
-        "x-github-delivery": "deliv-close-43",
-        "x-hub-signature-256": githubSig("gh_secret_abc", closedBody),
-      },
-    });
-    expect(closed.status).toBe(202);
-
-    // PR issue_comment.created extracts externalId via issue.pull_request + issue.number.
-    const commentBody = JSON.stringify({
-      action: "created",
-      repository: { full_name: "acme/helm" },
-      issue: { number: 99, pull_request: { url: "https://api.github.com/repos/acme/helm/pulls/99" } },
-      comment: { id: 501, body: "LGTM!" },
-    });
-    const comment = await call(hub, "POST", "/webhooks/gh-main", {
-      body: commentBody,
-      headers: {
-        "content-type": "application/json",
-        "x-github-event": "issue_comment",
-        "x-github-delivery": "deliv-comment-501",
-        "x-hub-signature-256": githubSig("gh_secret_abc", commentBody),
-      },
-    });
-    expect(comment.status).toBe(202);
-
-    // pull_request_review.submitted and pull_request_review_comment.created.
-    const reviewBody = JSON.stringify({
-      action: "submitted",
-      repository: { full_name: "acme/helm" },
-      pull_request: { number: 99 },
-      review: { id: 777, state: "approved" },
-    });
-    await call(hub, "POST", "/webhooks/gh-main", {
-      body: reviewBody,
-      headers: {
-        "content-type": "application/json",
-        "x-github-event": "pull_request_review",
-        "x-github-delivery": "deliv-review-777",
-        "x-hub-signature-256": githubSig("gh_secret_abc", reviewBody),
-      },
-    });
-
-    // Pod comes online later and polls all 4 queued events in order!
-    const polled = await call(hub, "GET", "/api/events/poll?deviceId=alice-mac&afterSeq=0", { key: alice.key });
-    expect(polled.status).toBe(200);
-    const events = polled.json.events.map((e: unknown) => HubQueuedEventSchema.parse(e));
-    expect(events).toHaveLength(4);
-
-    expect(events[0]).toMatchObject({
-      id: mergedEventId,
-      topic: "github.pull_request.merged",
-      source: "github",
-      scope: "shared",
-      dedupeKey: "deliv-merge-42",
-    });
-    expect(events[0].headers).toMatchObject({
-      "x-helm-webhook-slug": "gh-main",
-      "x-helm-webhook-kind": "github",
-      "x-helm-link-kind": "github_pr",
-      "x-helm-external-id": "acme/helm#42",
-      "x-github-event": "pull_request",
-      "x-github-delivery": "deliv-merge-42",
-    });
-    expect(hub.store.getEvent(mergedEventId)?.sourceId).toBe(sourceId);
-
-    expect(events[1].topic).toBe("github.pull_request.closed");
-    expect(events[2].topic).toBe("github.issue_comment.created");
-    expect(events[2].headers["x-helm-external-id"]).toBe("acme/helm#99");
-    expect(events[3].topic).toBe("github.pull_request_review.submitted");
-    expect(events[3].headers["x-helm-external-id"]).toBe("acme/helm#99");
-
-    // Disabling the source causes subsequent deliveries to return 404.
-    await call(hub, "PATCH", `/api/webhook-sources/${sourceId}`, { key: hub.adminKey, body: { enabled: false } });
-    expect(
-      (
-        await call(hub, "POST", "/webhooks/gh-main", {
-          body: pingBody,
-          headers: { "content-type": "application/json", "x-github-event": "ping", "x-hub-signature-256": githubSig("gh_secret_abc", pingBody) },
-        })
-      ).status,
-    ).toBe(404);
+  test("an event is handled once, and the computer with the chat gets it whoever comes first", async () => {
+    const hub = makeHub(), alice = await createUser(hub, "alice@example.com"), made = await create(hub, alice, { name: "PRs", kind: "github" });
+    const { linked, unlinked } = HUB_EVENT_HANDLERS;
+    await github(hub, made, pull(1)); await github(hub, made, pull(2));
+    const [first, second] = await poll(hub, alice, "laptop");
+    expect((await poll(hub, alice, "desktop")).map((e) => e.id)).toEqual([first!.id, second!.id]);
+    // The one with the chat was first: nobody else touches it.
+    expect(await claim(hub, alice, first!.id, linked, "laptop")).toBe(true);
+    expect(await claim(hub, alice, first!.id, linked, "laptop")).toBe(true);
+    expect(await claim(hub, alice, first!.id, linked, "desktop")).toBe(false);
+    expect(await claim(hub, alice, first!.id, unlinked, "desktop")).toBe(false);
+    // One without was first: the chat still gets it, once.
+    expect(await claim(hub, alice, second!.id, unlinked, "desktop")).toBe(true);
+    expect(await claim(hub, alice, second!.id, unlinked, "server")).toBe(false);
+    expect(await claim(hub, alice, second!.id, linked, "laptop")).toBe(true);
+    // Let go after a failure, another may take it.
+    expect((await call(hub, "POST", `/api/events/${second!.id}/release`, { key: alice.key, body: { handler: linked, deviceId: "laptop" } })).json.released).toBe(true);
+    expect(await claim(hub, alice, second!.id, linked, "server")).toBe(true);
+    // Automations are apart from that, each once.
+    expect([await claim(hub, alice, first!.id, "pr-triage", "laptop"), await claim(hub, alice, first!.id, "pr-triage", "desktop")]).toEqual([true, false]);
   });
 
-  test("Slack: v0 HMAC + timestamp replay window, instant url_verification, and durable event_callback queueing", async () => {
-    const hub = makeHub();
-    const alice = await createUser(hub, "alice@example.com");
-
-    const created = await call(hub, "POST", "/api/webhook-sources", {
-      key: hub.adminKey,
-      body: { name: "Slack Events", slug: "slack-main", kind: "slack", scope: "shared", secret: "slack_signing_secret" },
-    });
-    expect(created.status).toBe(201);
-    const sourceId = created.json.source.id as string;
-
-    const nowSec = Math.floor(Date.now() / 1000);
-    const challengeBody = JSON.stringify({ type: "url_verification", token: "tok", challenge: "challenge_xyz_123" });
-
-    // Stale timestamp (> 5 min old) rejected with 401.
-    const staleTs = nowSec - 400;
-    expect(
-      (
-        await call(hub, "POST", "/webhooks/slack-main", {
-          body: challengeBody,
-          headers: {
-            "content-type": "application/json",
-            "x-slack-request-timestamp": String(staleTs),
-            "x-slack-signature": slackSig("slack_signing_secret", staleTs, challengeBody),
-          },
-        })
-      ).status,
-    ).toBe(401);
-
-    // Invalid signature rejected with 401.
-    expect(
-      (
-        await call(hub, "POST", "/webhooks/slack-main", {
-          body: challengeBody,
-          headers: {
-            "content-type": "application/json",
-            "x-slack-request-timestamp": String(nowSec),
-            "x-slack-signature": "v0=badbadbad",
-          },
-        })
-      ).status,
-    ).toBe(401);
-
-    // Valid url_verification responds 200 { challenge } immediately without queueing.
-    const verifyRes = await call(hub, "POST", "/webhooks/slack-main", {
-      body: challengeBody,
-      headers: {
-        "content-type": "application/json",
-        "x-slack-request-timestamp": String(nowSec),
-        "x-slack-signature": slackSig("slack_signing_secret", nowSec, challengeBody),
-      },
-    });
-    expect(verifyRes.status).toBe(200);
-    expect(verifyRes.json).toEqual({ challenge: "challenge_xyz_123" });
-    expect(hub.store.countEvents()).toBe(0);
-
-    // Valid event_callback returns 200 immediately, queues durably with channel:thread_ts and event_id dedupe.
-    const evBody = JSON.stringify({
-      type: "event_callback",
-      event_id: "Ev012345",
-      event: {
-        type: "app_mention",
-        channel: "C12345",
-        thread_ts: "1700000000.000100",
-        ts: "1700000005.000200",
-        text: "<@U_BOT> please check PR #42",
-      },
-    });
-    const evRes = await call(hub, "POST", "/webhooks/slack-main", {
-      body: evBody,
-      headers: {
-        "content-type": "application/json",
-        "x-slack-request-timestamp": String(nowSec),
-        "x-slack-signature": slackSig("slack_signing_secret", nowSec, evBody),
-      },
-    });
-    expect(evRes.status).toBe(200);
-    expect(evRes.json).toMatchObject({ ok: true, queued: true, deduped: false });
-
-    // Retry with same event_id collapses.
-    const evDup = await call(hub, "POST", "/webhooks/slack-main", {
-      body: evBody,
-      headers: {
-        "content-type": "application/json",
-        "x-slack-request-timestamp": String(nowSec),
-        "x-slack-signature": slackSig("slack_signing_secret", nowSec, evBody),
-      },
-    });
-    expect(evDup.status).toBe(200);
-    expect(evDup.json).toMatchObject({ ok: true, queued: true, deduped: true, eventId: evRes.json.eventId });
-
-    // Top-level message without thread_ts uses ts.
-    const msgBody = JSON.stringify({
-      type: "event_callback",
-      event_id: "Ev012346",
-      event: { type: "message", channel: "C999", ts: "1700000100.000500", text: "hi" },
-    });
-    await call(hub, "POST", "/webhooks/slack-main", {
-      body: msgBody,
-      headers: {
-        "content-type": "application/json",
-        "x-slack-request-timestamp": String(nowSec),
-        "x-slack-signature": slackSig("slack_signing_secret", nowSec, msgBody),
-      },
-    });
-
-    const polled = await call(hub, "GET", "/api/events/poll?deviceId=alice-mac", { key: alice.key });
-    expect(polled.json.events).toHaveLength(2);
-    expect(polled.json.events[0]).toMatchObject({
-      topic: "slack.app_mention",
-      source: "slack",
-      dedupeKey: "Ev012345",
-    });
-    expect(polled.json.events[0].headers).toMatchObject({
-      "x-helm-webhook-slug": "slack-main",
-      "x-helm-webhook-kind": "slack",
-      "x-helm-link-kind": "slack_thread",
-      "x-helm-external-id": "C12345:1700000000.000100",
-    });
-    expect(hub.store.getEvent(evRes.json.eventId)?.sourceId).toBe(sourceId);
-    expect(polled.json.events[1].headers["x-helm-external-id"]).toBe("C999:1700000100.000500");
-  });
-
-  test("Generic: Bearer & HMAC auth, subpath topics, externalIdPath extraction, non-JSON raw fallback, and 413 cap", async () => {
-    const hub = makeHub({ maxWebhookBytes: 512 });
-    const alice = await createUser(hub, "alice@example.com");
-
-    const created = await call(hub, "POST", "/api/webhook-sources", {
-      key: alice.key,
-      body: {
-        name: "Linear Issues",
-        slug: "linear-issues",
-        kind: "generic",
-        secret: "gen_secret_789",
-        signatureHeader: "x-linear-sig",
-        defaultTopic: "linear",
-        linkKind: "linear_issue",
-        externalIdPath: "issue.identifier",
-      },
-    });
-    expect(created.status).toBe(201);
-
-    const payload1 = JSON.stringify({ action: "update", issue: { identifier: "ENG-101", title: "Fix bug" } });
-
-    // Rejected without Bearer or valid HMAC.
-    expect((await call(hub, "POST", "/webhooks/linear-issues", { body: payload1, headers: { "content-type": "application/json" } })).status).toBe(401);
-    expect(
-      (
-        await call(hub, "POST", "/webhooks/linear-issues", {
-          body: payload1,
-          headers: { "content-type": "application/json", authorization: "Bearer wrong" },
-        })
-      ).status,
-    ).toBe(401);
-
-    // Accepted with Bearer secret (and Authorization header is NOT stored in event headers).
-    const rBearer = await call(hub, "POST", "/webhooks/linear-issues", {
-      body: payload1,
-      headers: {
-        "content-type": "application/json",
-        authorization: "Bearer gen_secret_789",
-        "idempotency-key": "lin-delivery-1",
-      },
-    });
-    expect(rBearer.status).toBe(202);
-    expect(rBearer.json).toMatchObject({ ok: true, queued: true, deduped: false });
-
-    // Accepted with raw HMAC in custom signatureHeader + subpath topic.
-    const payload2 = JSON.stringify({ issue: { identifier: "ENG-202" } });
-    const rRawHmac = await call(hub, "POST", "/webhooks/linear-issues/issue/created", {
-      body: payload2,
-      headers: {
-        "content-type": "application/json",
-        "x-linear-sig": hmacHex("gen_secret_789", payload2),
-        "x-delivery-id": "lin-delivery-2",
-      },
-    });
-    expect(rRawHmac.status).toBe(202);
-
-    // Accepted with sha256= HMAC prefix + non-JSON body fallback.
-    const rawBody = "plain text build finished";
-    const rPlain = await call(hub, "POST", "/webhooks/linear-issues", {
-      body: rawBody,
-      headers: {
-        "content-type": "text/plain",
-        "x-linear-sig": `sha256=${hmacHex("gen_secret_789", rawBody)}`,
-      },
-    });
-    expect(rPlain.status).toBe(202);
-
-    // Oversized body rejected with 413.
-    const bigBody = JSON.stringify({ pad: "x".repeat(1000) });
-    expect(
-      (
-        await call(hub, "POST", "/webhooks/linear-issues", {
-          body: bigBody,
-          headers: { "content-type": "application/json", authorization: "Bearer gen_secret_789" },
-        })
-      ).status,
-    ).toBe(413);
-
-    // Unsigned generic source with default fallback topic `webhook.<slug>` and default linkKind `webhook`.
-    await call(hub, "POST", "/api/webhook-sources", {
-      key: alice.key,
-      body: { name: "Build Alerts", slug: "build-alerts", kind: "generic" },
-    });
-    const rUnsigned = await call(hub, "POST", "/webhooks/build-alerts", { body: { status: "green" } });
-    expect(rUnsigned.status).toBe(202);
-
-    // Poll Alice's events and verify headers, topics, externalIds, and no leaked secrets.
-    const polled = await call(hub, "GET", "/api/events/poll?deviceId=alice-dev", { key: alice.key });
-    expect(polled.json.events).toHaveLength(4);
-
-    expect(polled.json.events[0]).toMatchObject({
-      topic: "linear",
-      source: "linear-issues",
-      scope: "personal",
-      dedupeKey: "lin-delivery-1",
-    });
-    expect(polled.json.events[0].headers).toMatchObject({
-      "x-helm-webhook-slug": "linear-issues",
-      "x-helm-webhook-kind": "generic",
-      "x-helm-link-kind": "linear_issue",
-      "x-helm-external-id": "ENG-101",
-    });
-    expect(polled.json.events[0].headers.authorization).toBeUndefined();
-
-    expect(polled.json.events[1].topic).toBe("linear.issue.created");
-    expect(polled.json.events[1].headers["x-helm-external-id"]).toBe("ENG-202");
-    expect(polled.json.events[1].dedupeKey).toBe("lin-delivery-2");
-
-    expect(polled.json.events[2].payload).toEqual({ raw: rawBody });
-    expect(polled.json.events[2].headers["x-helm-external-id"]).toBe("linear-issues");
-
-    expect(polled.json.events[3].topic).toBe("webhook.build-alerts");
-    expect(polled.json.events[3].headers).toMatchObject({
-      "x-helm-webhook-slug": "build-alerts",
-      "x-helm-webhook-kind": "generic",
-      "x-helm-link-kind": "webhook",
-      "x-helm-external-id": "build-alerts",
-    });
-  });
-
-  test("claim release allows failover on transient pod error while keeping /hooks/* backward compatible", async () => {
-    const hub = makeHub();
-    const alice = await createUser(hub, "alice@example.com");
-    const bob = await createUser(hub, "bob@example.com");
-
-    await call(hub, "POST", "/api/webhook-sources", {
-      key: hub.adminKey,
-      body: { name: "Shared Alerts", slug: "shared-alerts", kind: "generic", scope: "shared" },
-    });
-    const queued = await call(hub, "POST", "/webhooks/shared-alerts", { body: { alert: "disk_full" } });
-    expect(queued.status).toBe(202);
-    const eventId = queued.json.eventId as string;
-
-    // Alice claims; Bob loses claim.
-    const c1 = await call(hub, "POST", `/api/events/${eventId}/claim`, {
-      key: alice.key,
-      body: { automationId: "hub:webhook:shared-alerts", deviceId: "alice-laptop" },
-    });
-    expect(c1.json).toEqual({ claimed: true, claimedBy: "alice-laptop" });
-
-    const c2 = await call(hub, "POST", `/api/events/${eventId}/claim`, {
-      key: bob.key,
-      body: { automationId: "hub:webhook:shared-alerts", deviceId: "bob-laptop" },
-    });
-    expect(c2.json).toEqual({ claimed: false, claimedBy: "alice-laptop" });
-
-    // Bob cannot release Alice's claim.
-    const bobRelease = await call(hub, "POST", `/api/events/${eventId}/release`, {
-      key: bob.key,
-      body: { automationId: "hub:webhook:shared-alerts", deviceId: "bob-laptop" },
-    });
-    expect(bobRelease.status).toBe(200);
-    expect(bobRelease.json).toEqual({ ok: true, released: false });
-
-    // Alice releases her own claim after a transient failure.
-    const aliceRelease = await call(hub, "POST", `/api/events/${eventId}/release`, {
-      key: alice.key,
-      body: { automationId: "hub:webhook:shared-alerts", deviceId: "alice-laptop" },
-    });
-    expect(aliceRelease.status).toBe(200);
-    expect(aliceRelease.json).toEqual({ ok: true, released: true });
-
-    // Now Bob can claim and process the event!
-    const c3 = await call(hub, "POST", `/api/events/${eventId}/claim`, {
-      key: bob.key,
-      body: { automationId: "hub:webhook:shared-alerts", deviceId: "bob-laptop" },
-    });
-    expect(c3.json).toEqual({ claimed: true, claimedBy: "bob-laptop" });
-
-    // Existing /hooks/* routes stay 100% intact.
-    const legacy = await call(hub, "POST", `/hooks/org/${hub.orgHookToken}/legacy/test`, { body: { ok: true } });
-    expect(legacy.status).toBe(202);
-    expect(legacy.json).toMatchObject({ ok: true, topic: "legacy.test", scope: "shared" });
+  test("each has its own place in the queue", async () => {
+    const hub = makeHub(), alice = await createUser(hub, "alice@example.com"), made = await create(hub, alice, { name: "PRs", kind: "github" });
+    for (let n = 1; n <= 3; n++) await github(hub, made, pull(n));
+    const page = await call(hub, "GET", "/api/events/poll?deviceId=laptop&limit=2", { key: alice.key });
+    expect([page.json.events.length, page.json.remainingCount, page.json.nextSeq]).toEqual([2, 1, page.json.events[1].seq]);
+    const ack = (lastSeq: number) => call(hub, "POST", "/api/events/ack", { key: alice.key, body: { deviceId: "laptop", lastSeq } });
+    await ack(page.json.nextSeq); await ack(1);
+    expect(await poll(hub, alice)).toHaveLength(1);
+    expect(await poll(hub, alice, "desktop")).toHaveLength(3);
+    expect((await call(hub, "GET", "/api/events/poll?deviceId=d")).status).toBe(401);
+    expect((await call(hub, "GET", "/api/events/poll", { key: alice.key })).status).toBe(400);
   });
 });
 
-describe("dashboard Webhooks panel runtime execution", () => {
-  test("renders webhook sources, waiting/claimed badges, creates a source with one-time secret reveal, toggles and deletes cleanly", async () => {
-    const hub = makeHub();
-    const alice = await createUser(hub, "alice@example.com");
+describe("what comes in (POST /webhooks/<address>)", () => {
+  test("GitHub: signature, ping, topics, PR ids and repeated deliveries", async () => {
+    const hub = makeHub(), alice = await createUser(hub, "alice@example.com"), made = await create(hub, alice, { name: "PRs", kind: "github" });
+    for (const signature of ["", "sha256=", `sha256=${"0".repeat(64)}`, sign(made.secret, JSON.stringify(pull()))]) expect((await github(hub, made, pull(), { signature })).status).toBe(401);
+    expect((await github(hub, made, { zen: "x" }, { event: "ping" })).json).toEqual({ ok: true, pong: true });
+    expect(await poll(hub, alice)).toEqual([]);
 
-    // Seed one GitHub webhook source and two events (one unclaimed, one claimed).
-    const seeded = await call(hub, "POST", "/api/webhook-sources", {
-      key: hub.adminKey,
-      body: { name: "Seeded GitHub", slug: "seeded-gh", kind: "github", scope: "shared", secret: "seed-secret-never-shown" },
-    });
-    const ev1 = await call(hub, "POST", "/webhooks/seeded-gh", {
-      body: JSON.stringify({ action: "closed", repository: { full_name: "acme/app" }, pull_request: { number: 7, merged: true } }),
-      headers: {
-        "content-type": "application/json",
-        "x-github-event": "pull_request",
-        "x-hub-signature-256": githubSig(
-          "seed-secret-never-shown",
-          JSON.stringify({ action: "closed", repository: { full_name: "acme/app" }, pull_request: { number: 7, merged: true } }),
-        ),
-      },
-    });
-    expect(ev1.status).toBe(202);
+    const first = await github(hub, made, pull(), { delivery: "d1" }), again = await github(hub, made, pull(), { delivery: "d1" });
+    expect([first.status, first.json.deduped, again.json.deduped, again.json.eventId === first.json.eventId]).toEqual([202, false, true, true]);
+    await github(hub, made, { ...pull(), action: "closed", pull_request: { number: 7, merged: true } });
+    await github(hub, made, { action: "created", repository: { full_name: "acme/app" }, issue: { number: 8, pull_request: {} } }, { event: "issue_comment" });
+    await github(hub, made, { action: "created", repository: { full_name: "acme/app" }, issue: { number: 9 } }, { event: "issue_comment" });
+    await github(hub, made, { action: "completed", repository: { full_name: "acme/app" }, check_run: { pull_requests: [{ number: 5 }] } }, { event: "check_run" });
+    expect((await poll(hub, alice)).map((e) => [e.topic, e.headers["x-helm-external-id"]])).toEqual([
+      ["github.pull_request.opened", "acme/app#7"], ["github.pull_request.merged", "acme/app#7"], ["github.issue_comment.created", "acme/app#8"],
+      ["github.issue_comment.created", undefined], ["github.check_run.completed", "acme/app#5"],
+    ]);
+  });
 
-    const ev2 = await call(hub, "POST", "/webhooks/seeded-gh", {
-      body: JSON.stringify({ action: "opened", repository: { full_name: "acme/app" }, pull_request: { number: 8, merged: false } }),
-      headers: {
-        "content-type": "application/json",
-        "x-github-event": "pull_request",
-        "x-hub-signature-256": githubSig(
-          "seed-secret-never-shown",
-          JSON.stringify({ action: "opened", repository: { full_name: "acme/app" }, pull_request: { number: 8, merged: false } }),
-        ),
-      },
-    });
-    await call(hub, "POST", `/api/events/${ev2.json.eventId}/claim`, {
-      key: alice.key,
-      body: { automationId: "hub:github", deviceId: "alice-laptop" },
-    });
+  test("a sender's own x-helm headers and credentials are not kept", async () => {
+    const hub = makeHub(), alice = await createUser(hub, "alice@example.com"), made = await create(hub, alice, { name: "Any", kind: "generic" });
+    const res = await call(hub, "POST", path(made.webhook), { key: made.secret, body: { a: 1 }, headers: { "x-helm-external-id": "acme/app#1", "x-helm-webhook-kind": "slack", "x-helm-link-kind": "github_pr", cookie: "c", "x-other": "kept" } });
+    expect(res.status).toBe(202);
+    const [event] = await poll(hub, alice);
+    expect(event!.headers).toMatchObject({ "x-helm-webhook-kind": "generic", "x-helm-webhook-id": made.webhook.id, "x-helm-webhook-name": "Any", "x-other": "kept" });
+    expect([event!.headers["x-helm-external-id"], event!.headers["x-helm-link-kind"], event!.headers.authorization, event!.headers.cookie]).toEqual([undefined, "webhook", undefined, undefined]);
+  });
 
+  test("Slack: its signature within five minutes, its address check, and thread ids", async () => {
+    const hub = makeHub(), alice = await createUser(hub, "alice@example.com"), { webhook } = await create(hub, alice, { name: "S", kind: "slack", slackSecret: SLACK_SECRET });
+    const send = (body: Json, ts = Math.floor(Date.now() / 1000), secret = SLACK_SECRET) => {
+      const raw = JSON.stringify(body);
+      return call(hub, "POST", path(webhook), { body: raw, headers: { "content-type": "application/json", "x-slack-request-timestamp": String(ts), "x-slack-signature": `v0=${sign(secret, `v0:${ts}:${raw}`)}` } });
+    };
+    const message = { type: "event_callback", event_id: "Ev1", event: { type: "message", channel: "C1", ts: "1.2", thread_ts: "1.0", text: "hi" } };
+    expect((await send({ type: "url_verification", challenge: "c" }, undefined, "wrong-secret")).status).toBe(401);
+    expect((await send({ type: "url_verification", challenge: "c" })).json).toEqual({ challenge: "c" });
+    expect((await send(message, Math.floor(Date.now() / 1000) - 600)).status).toBe(401);
+    expect((await send(message)).status).toBe(200);
+    expect((await send(message)).json.deduped).toBe(true);
+    // A mention comes twice, with an id each.
+    expect((await send({ ...message, event_id: "Ev2", event: { ...message.event, type: "app_mention" } })).json.deduped).toBe(false);
+    const [first, copy] = await poll(hub, alice);
+    expect([first, copy].map((e) => [e!.topic, e!.headers["x-helm-external-id"], e!.headers["x-helm-same-as"]])).toEqual([["slack.message", "C1:1.0", undefined], ["slack.app_mention", "C1:1.0", first!.id]]);
+  });
+
+  test("any other sender: always a secret, by signature, bearer or in the address; topics, ids, odd bodies and size", async () => {
+    const hub = makeHub({ maxWebhookBytes: 200 }), alice = await createUser(hub, "alice@example.com");
+    const made = await create(hub, alice, { name: "Linear Issues!", kind: "generic", linkKind: "linear_issue", externalIdPath: "issue.identifier", signatureHeader: "Linear-Signature" });
+    const raw = JSON.stringify({ issue: { identifier: "ENG-42" } }), post = (headers: Record<string, string>, body: string = raw, tail = "") => call(hub, "POST", path(made.webhook) + tail, { body, headers });
+    expect((await post({})).status).toBe(401);
+    expect((await post({ authorization: "Bearer nope" })).status).toBe(401);
+    expect((await post({ "linear-signature": sign("nope", raw) })).status).toBe(401);
+    expect((await post({ "linear-signature": sign(made.secret, raw) })).status).toBe(202);
+    expect((await post({ authorization: `Bearer ${made.secret}` }, raw, "/issue/created")).status).toBe(202);
+    // `https://helm:<secret>@hub/...`, for senders that can neither sign nor set a header.
+    expect((await post({ authorization: `Basic ${btoa(`helm:${made.secret}`)}` }, "plain text")).status).toBe(202);
+    expect((await post({ authorization: `Bearer ${made.secret}` }, JSON.stringify({ big: "x".repeat(300) }))).status).toBe(413);
+    const events = await poll(hub, alice);
+    expect(events.map((e) => [e.topic, e.headers["x-helm-external-id"], e.headers["x-helm-link-kind"]])).toEqual([
+      ["webhook.linear-issues", "ENG-42", "linear_issue"], ["webhook.linear-issues.issue.created", "ENG-42", "linear_issue"], ["webhook.linear-issues", undefined, "linear_issue"],
+    ]);
+    expect(events[2]!.payload).toEqual({ raw: "plain text" });
+    const topic = await create(hub, alice, { name: "T", kind: "generic", defaultTopic: "ci" });
+    await call(hub, "POST", `${path(topic.webhook)}/build/failed`, { key: topic.secret, body: {} });
+    expect((await poll(hub, alice)).at(-1)!.topic).toBe("ci.build.failed");
+  });
+
+  test("a failure puts no address in the log or a crash report", async () => {
+    const seen: string[] = [], hub = makeHub({ log: (line) => { seen.push(line); }, reportError: (error, context) => { seen.push(String(error), JSON.stringify(context)); } });
+    const alice = await createUser(hub, "alice@example.com"), made = await create(hub, alice, { name: "PRs", kind: "github" });
+    hub.store.enqueueEvent = () => { throw new Error("disk full"); };
+    expect((await github(hub, made, pull())).status).toBe(500);
+    expect(seen.join("\n")).toContain("disk full");
+    expect(seen.join("\n")).not.toContain(path(made.webhook).split("/")[2]!);
+  });
+
+  test("an id path never reaches outside the payload", () => {
+    const sample = { issue: { identifier: "ENG-42", count: 7 } };
+    expect(["issue.identifier", "issue.count", "missing.path", "__proto__.toString", "issue.constructor.name", "toString"].map((p) => extractDotPath(sample, p))).toEqual(["ENG-42", "7", null, null, null, null]);
+  });
+});
+
+describe("the dashboard", () => {
+  async function open(hub: HubServer, key: string) {
+    const asked: string[] = [], answer = { yes: true };
+    let pending = 0;
     const html = renderDashboardHtml();
     expect(html).not.toContain("${");
     expect(html).not.toMatch(/\son(?:click|change|submit|input)=/i);
@@ -803,7 +323,7 @@ describe("dashboard Webhooks panel runtime execution", () => {
     const rootEl = { id: "app", innerHTML: "" };
     const toastEl = { id: "toast", textContent: "", classList: { add() {}, remove() {} } };
     const listeners: Record<string, ((ev: unknown) => void)[]> = {};
-    const storage = new Map<string, string>([["helm-hub-key", hub.adminKey]]);
+    const storage = new Map<string, string>([["helm-hub-key", key]]);
     const location = { origin: "https://hub.example.test", hash: "#events" };
 
     const win: Record<string, unknown> = {
@@ -816,9 +336,10 @@ describe("dashboard Webhooks panel runtime execution", () => {
       navigator: { clipboard: { writeText: async () => {} } },
       addEventListener: (type: string, fn: (ev: unknown) => void) => { (listeners[type] ??= []).push(fn); },
       history: { replaceState: (_s: unknown, _t: string, nextHash: string) => { location.hash = nextHash; } },
-      confirm: () => true,
+      confirm: (text: string) => { asked.push(text); return answer.yes; },
       fetch: async (path: string, init?: { method?: string; headers?: Record<string, string>; body?: string }) => {
-        return hub.app.request(path, { method: init?.method ?? "GET", headers: new Headers(init?.headers), body: init?.body });
+        pending++;
+        return Promise.resolve(hub.app.request(path, { method: init?.method ?? "GET", headers: new Headers(init?.headers), body: init?.body })).finally(() => { pending--; });
       },
       setTimeout,
       clearTimeout,
@@ -865,67 +386,72 @@ describe("dashboard Webhooks panel runtime execution", () => {
     win.document = doc;
 
     vm.runInContext(script, vm.createContext(win));
+    // Until nothing is on its way to the Hub any more, for a few turns in a row.
     const flush = async () => {
-      for (let i = 0; i < 12; i++) await new Promise((r) => setTimeout(r, 5));
+      for (let quiet = 0; quiet < 5; quiet = pending ? 0 : quiet + 1) await new Promise((r) => setTimeout(r, 2));
     };
     await flush();
 
-    // Events tab renders configured source, copyable URL, waiting/claimed status, and NEVER raw secret.
-    expect(viewEl.innerHTML).not.toContain("color:var(--danger)");
-    expect(viewEl.innerHTML).not.toContain("is not defined");
-    expect(viewEl.innerHTML).toContain("Seeded GitHub");
-    expect(viewEl.innerHTML).toContain("https://hub.example.test/webhooks/seeded-gh");
-    expect(viewEl.innerHTML).not.toContain("seed-secret-never-shown");
-    expect(viewEl.innerHTML).toContain("waiting for pod");
-    expect(viewEl.innerHTML).toContain("claimed ×1");
-    expect(viewEl.innerHTML).toContain("github.pull_request.merged");
-
-    // Submit the create-webhook-source form to create a Slack source with auto-generated secret.
-    const fakeForm = {
-      id: "create-webhook-source",
-      kind: { value: "slack" },
-      name: { value: "Team Slack" },
-      slug: { value: "team-slack" },
-      scope: { value: "shared" },
-      secret: { value: "" },
-      generateSecret: { checked: true },
-      signatureHeader: { value: "" },
-      defaultTopic: { value: "" },
-      linkKind: { value: "" },
-      externalIdPath: { value: "" },
+    const act = async (dataset: Record<string, string>) => {
+      const button = { dataset, closest: (selector: string) => selector.includes("[data-act]") ? button : null };
+      for (const fn of listeners.click ?? []) fn({ target: button, preventDefault() {} });
+      await flush();
     };
-    for (const fn of listeners.submit ?? []) fn({ target: fakeForm, preventDefault() {} });
-    await flush();
-
-    expect(viewEl.innerHTML).toContain("webhook-secret-reveal");
-    expect(viewEl.innerHTML).toContain("https://hub.example.test/webhooks/team-slack");
-    expect(viewEl.innerHTML).toContain("whsec_");
-
-    // Dismiss the one-time secret reveal and confirm the raw secret is gone from DOM.
-    const dismissBtn = {
-      dataset: { act: "dismiss-wh-reveal" },
-      closest: (sel: string) => (sel.includes("[data-act]") ? dismissBtn : null),
+    const submit = async (id: string, fields: Record<string, string>) => {
+      for (const fn of listeners.submit ?? []) fn({ target: { id, ...Object.fromEntries(Object.entries(fields).map(([name, value]) => [name, { value }])) }, preventDefault() {} });
+      await flush();
     };
-    for (const fn of listeners.click ?? []) fn({ target: dismissBtn, preventDefault() {} });
-    await flush();
-    expect(viewEl.innerHTML).not.toContain("whsec_");
+    return { asked, answer, act, submit, seen: () => viewEl.innerHTML, unload: () => { let stopped = false; for (const fn of listeners.beforeunload ?? []) fn({ preventDefault() { stopped = true; } }); return stopped; } };
+  }
 
-    // Toggle seeded source disabled via real click handler.
-    const toggleBtn = {
-      dataset: { act: "wh-toggle", wh: seeded.json.source.id, enabled: "1" },
-      closest: (sel: string) => (sel.includes("[data-act]") ? toggleBtn : null),
-    };
-    for (const fn of listeners.click ?? []) fn({ target: toggleBtn, preventDefault() {} });
-    await flush();
-    expect(hub.store.getWebhookSourceById(seeded.json.source.id)?.enabled).toBe(false);
+  test("a person makes, renews, pauses, deletes and makes again their own webhook, and is told before losing a secret", async () => {
+    const hub = makeHub(), alice = await createUser(hub, "alice@example.com"), page = await open(hub, alice.key);
+    expect(page.seen()).toContain("No webhooks yet");
+    await page.submit("create-webhook", { kind: "github", name: "PRs <b>" });
+    const [made] = hub.store.listWebhooks(alice.userId);
+    expect(page.seen()).toContain(made!.secret);
+    expect(page.seen()).toContain(`https://hub.example.test/webhooks/${made!.address}`);
+    expect(page.seen()).toContain("PRs &lt;b&gt;");
+    // Not copied: putting it away, and closing the page, ask first.
+    expect(page.unload()).toBe(true);
+    page.answer.yes = false; await page.act({ act: "wh-secret-done" });
+    expect(page.asked.at(-1)).toContain("not copied the secret");
+    expect(page.seen()).toContain(made!.secret);
+    page.answer.yes = true; await page.act({ copy: made!.secret }); await page.act({ act: "wh-secret-done" });
+    expect([page.asked.length, page.unload(), page.seen().includes(made!.secret)]).toEqual([1, false, false]);
 
-    // Delete seeded source via real click handler.
-    const deleteBtn = {
-      dataset: { act: "wh-delete", wh: seeded.json.source.id, slug: "seeded-gh" },
-      closest: (sel: string) => (sel.includes("[data-act]") ? deleteBtn : null),
-    };
-    for (const fn of listeners.click ?? []) fn({ target: deleteBtn, preventDefault() {} });
-    await flush();
-    expect(hub.store.getWebhookSourceById(seeded.json.source.id)).toBeNull();
+    const row = { wh: made!.id, kind: "github", name: made!.name };
+    await page.act({ act: "wh-secret", ...row });
+    expect(page.asked.at(-1)).toContain("old one stops working at once");
+    const renewed = hub.store.getWebhook(alice.userId, made!.id)!;
+    expect([renewed.secret === made!.secret, renewed.address === made!.address, page.seen().includes(renewed.secret)]).toEqual([false, true, true]);
+    await page.act({ copy: renewed.secret }); await page.act({ act: "wh-toggle", ...row, enabled: "1" });
+    expect(page.seen()).toContain("paused");
+    await page.act({ act: "wh-delete", ...row });
+    expect([hub.store.listWebhooks(alice.userId).length, page.seen().includes("Create again"), page.seen().includes(renewed.secret)]).toEqual([0, true, false]);
+    await page.act({ act: "wh-again" });
+    expect(page.seen()).toContain('value="PRs &lt;b&gt;"');
+  });
+
+  test("made again, a webhook keeps its options; signing out asks about a secret, and leaves nothing for the next person", async () => {
+    const hub = makeHub(), alice = await createUser(hub, "alice@example.com"), options = { defaultTopic: "linear.issue", linkKind: "linear_issue", externalIdPath: "data.id", signatureHeader: "linear-signature" };
+    const { webhook } = await create(hub, alice, { name: "Linear", kind: "generic", ...options }), page = await open(hub, alice.key);
+    await page.act({ act: "wh-delete", wh: webhook.id, kind: "generic", name: "Linear" }); await page.act({ act: "wh-again" });
+    for (const value of ["Linear", ...Object.values(options)]) expect(page.seen()).toContain(`value="${value}"`);
+    await page.submit("create-webhook", { kind: "generic", name: "Linear", ...options });
+    const [again] = hub.store.listWebhooks(alice.userId);
+    expect(again).toMatchObject(options);
+    page.answer.yes = false; await page.act({ act: "logout" });
+    expect([page.asked.at(-1)!.includes("not copied"), page.seen().includes(again!.secret)]).toEqual([true, true]);
+  });
+
+  test("an admin sees nobody's webhooks or events, and can delete one by its address", async () => {
+    const hub = makeHub(), alice = await createUser(hub, "alice@example.com"), made = await create(hub, alice, { name: "Secret project", kind: "github" });
+    await github(hub, made, pull(7, { title: "for-alice" }));
+    const page = await open(hub, hub.adminKey);
+    for (const text of ["Secret project", "for-alice", path(made.webhook)]) expect(page.seen()).not.toContain(text);
+    expect(page.seen()).toContain("Webhooks belong to a person");
+    await page.submit("delete-any-webhook", { address: made.webhook.url });
+    expect(await list(hub, alice)).toEqual([]);
   });
 });

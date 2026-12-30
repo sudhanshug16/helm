@@ -3,7 +3,7 @@ import type { Context } from "hono";
 import type { z } from "zod";
 import type { HubAuth } from "./auth";
 import type { HubBlobStore } from "./blob-store";
-import type { HubStore, HubUser } from "./db";
+import type { HubStore } from "./db";
 
 export const HUB_VERSION = "0.1.0";
 
@@ -41,7 +41,6 @@ export interface HubContext {
   reposDir: string;
   /** Public base URL (no trailing slash) used in webhook / git URLs; mutable so `listen()` can fill it in. */
   publicUrl: string;
-  orgHookToken: string;
   upstreamKeys: Partial<Record<ProxyProvider, string>>;
   upstreamBases: Partial<Record<ProxyProvider, string>>;
   fetch: FetchLike;
@@ -71,8 +70,6 @@ export function getOAuthSessions(ctx: HubContext, nowMs: number = Date.now()): M
   return ctx.oauthSessions;
 }
 
-export const webhookBaseUrl = (ctx: HubContext, user: HubUser): string => `${ctx.publicUrl}/hooks/${user.webhookToken}`;
-export const orgWebhookBaseUrl = (ctx: HubContext): string => `${ctx.publicUrl}/hooks/org/${ctx.orgHookToken}`;
 export const gitUserRepoUrl = (ctx: HubContext, userId: string): string => `${ctx.publicUrl}/git/users/${userId}.git`;
 export const gitOrgRepoUrl = (ctx: HubContext): string => `${ctx.publicUrl}/git/org/shared.git`;
 

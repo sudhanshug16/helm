@@ -119,9 +119,7 @@ export function TriggerBadges({ triggers }: { triggers: AutomationTrigger[] }) {
   return <ul className="flex flex-col gap-1.5">{triggers.map((trigger, index) => <li key={index} title={triggerLabel(trigger)} className="flex flex-wrap items-center gap-2 text-sm">
     {trigger.kind === "manual" && <><Pill><Hand size={10} /> Manual</Pill><span className="text-fg-3">Run from Helm</span></>}
     {trigger.kind === "webhook" && <><Pill tone="info"><Webhook size={10} /> Webhook</Pill>
-      <code className="font-mono text-xs text-fg">{trigger.topicPattern}</code>
-      <Pill tone={trigger.dedupe === "once_globally" ? "warn" : "quiet"} title={trigger.dedupe === "once_globally" ? "Exactly one device in the org handles each event" : "Each user's pod handles the event"}>
-        {trigger.dedupe === "once_globally" ? "Once globally" : "Per user"}</Pill></>}
+      <code className="font-mono text-xs text-fg">{trigger.topicPattern}</code></>}
     {trigger.kind === "cron" && <><Pill tone="ok"><Clock size={10} /> Cron</Pill>
       <code className="font-mono text-xs text-fg">{trigger.expression}</code>
       {trigger.timezone && <span className="text-xs text-fg-3">{trigger.timezone}</span>}</>}
@@ -335,17 +333,13 @@ function TriggerEditor({ triggers, onChange, disabled }: { triggers: AutomationT
     {triggers.map((trigger, index) => <div key={index} className="flex flex-wrap items-center gap-2">
       <select className="field h-7 w-[120px] text-sm" aria-label="Trigger kind" disabled={disabled} value={trigger.kind} onChange={(e) => {
         const kind = e.target.value as AutomationTrigger["kind"];
-        set(index, kind === "webhook" ? { kind, topicPattern: "service.event.*", dedupe: "per_user" } : kind === "cron" ? { kind, expression: "0 9 * * 1-5" } : { kind: "manual" });
+        set(index, kind === "webhook" ? { kind, topicPattern: "service.event.*" } : kind === "cron" ? { kind, expression: "0 9 * * 1-5" } : { kind: "manual" });
       }}>
         <option value="manual">Manual</option><option value="webhook">Webhook</option><option value="cron">Cron</option>
       </select>
       {trigger.kind === "webhook" && <>
         <input className="field h-7 min-w-[160px] flex-1 font-mono text-xs" aria-label="Topic pattern" disabled={disabled} value={trigger.topicPattern}
           placeholder="noscrubs.scrubber.*" onChange={(e) => set(index, { ...trigger, topicPattern: e.target.value })} />
-        <select className="field h-7 w-[140px] text-sm" aria-label="Dedupe" disabled={disabled} value={trigger.dedupe}
-          onChange={(e) => set(index, { ...trigger, dedupe: e.target.value as "per_user" | "once_globally" })}>
-          <option value="per_user">Per user</option><option value="once_globally">Once globally</option>
-        </select>
       </>}
       {trigger.kind === "cron" && <>
         <input className="field h-7 min-w-[140px] flex-1 font-mono text-xs" aria-label="Cron expression" disabled={disabled} value={trigger.expression}

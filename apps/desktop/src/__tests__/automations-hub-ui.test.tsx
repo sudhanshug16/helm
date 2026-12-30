@@ -264,7 +264,7 @@ describe("AppSandboxFrame", () => {
 });
 
 const identity = {
-  userId: "usr_1", email: "sam@team.dev", name: "Sam", role: "admin" as const, webhookToken: "wh_tok", webhookBaseUrl: "https://hub.team.dev/hooks/wh_tok",
+  userId: "usr_1", email: "sam@team.dev", name: "Sam", role: "admin" as const,
   gitUserRepoUrl: "https://hub.team.dev/git/sam.git", gitOrgRepoUrl: "https://hub.team.dev/git/org.git", allowedProviders: ["anthropic", "openai"], monthlyTokenLimit: 5_000_000,
 };
 const hubStatus: HubStatus = {
@@ -281,13 +281,9 @@ describe("HubSettings", () => {
     expect(SETTINGS_TABS.find((tab) => tab.id === "hub")).toMatchObject({ label: "Helm Hub" });
   });
 
-  test("renders the universal webhook URL, proxy toggles, throttling, and issues", () => {
+  test("renders proxy toggles, throttling, and issues", () => {
     const html = renderToStaticMarkup(<HubSettings initial={{ status: hubStatus, issues: [issue] }} />);
     expect(html).toContain("Connected");
-    expect(html).toContain("Universal Webhook URL");
-    expect(html).toContain("https://hub.team.dev/hooks/wh_tok");
-    expect(html).toContain("Copy webhook URL");
-    expect(html).toContain("/noscrubs/scrubber.deactivated");
     expect(html).toContain("Proxy LLM requests through Hub");
     expect(html).toContain("Proxy Dictation requests through Hub");
     expect(inputTag(html, "proxyLlm")).toContain("checked");
@@ -543,7 +539,7 @@ const summary = (input: Parameters<typeof AutomationManifestSchema.parse>[0], ex
 });
 const uiAutomation = summary({ id: "scrubbers", name: "Scrubber Admin", kind: "ui", description: "ActiveAdmin replacement" }, { lastRunStatus: "ok", recentNPlusOneCount: 3 });
 const headless = summary({ id: "deactivation-alert", name: "Deactivation Alert", kind: "headless", scope: "shared",
-  triggers: [{ kind: "webhook", topicPattern: "noscrubs.scrubber.*", dedupe: "once_globally" }, { kind: "cron", expression: "0 9 * * 1-5" }], requiredMcps: ["backend", "slack"] });
+  triggers: [{ kind: "webhook", topicPattern: "noscrubs.scrubber.*" }, { kind: "cron", expression: "0 9 * * 1-5" }], requiredMcps: ["backend", "slack"] });
 const run: AutomationRunRecord = {
   runId: "run_9", automationId: "deactivation-alert", automationName: "Deactivation Alert", triggerKind: "webhook", status: "ok",
   startedAt: "2026-12-10T10:00:00.000Z", finishedAt: "2026-12-10T10:00:01.000Z", durationMs: 1000,
@@ -570,7 +566,6 @@ describe("AutomationsWorkspace", () => {
     expect(html.split('role="tab" ').find((chunk) => chunk.split("</button>")[0]!.endsWith("</svg>Overview"))).toStartWith('aria-selected="true"');
     expect(html).toContain('role="tablist" aria-label="Deactivation Alert sections"');
     expect(html).toContain("noscrubs.scrubber.*");
-    expect(html).toContain("Once globally");
     expect(html).toContain("0 9 * * 1-5");
     expect(html).toContain("slack");
     expect(html).toContain("Max calls per tool");

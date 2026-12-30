@@ -24,7 +24,6 @@ services:
       HELM_HUB_PUBLIC_URL: ${HELM_HUB_PUBLIC_URL:-http://localhost:4343}
       # Empty → generated into /data/admin-key.txt on first boot.
       HELM_HUB_ADMIN_KEY: ${HELM_HUB_ADMIN_KEY:-}
-      HELM_HUB_ORG_HOOK_TOKEN: ${HELM_HUB_ORG_HOOK_TOKEN:-}
       # Optional custom Antigravity OAuth client (built-in defaults work out of the box).
       HELM_HUB_ANTIGRAVITY_CLIENT_ID: ${HELM_HUB_ANTIGRAVITY_CLIENT_ID:-}
       HELM_HUB_ANTIGRAVITY_CLIENT_SECRET: ${HELM_HUB_ANTIGRAVITY_CLIENT_SECRET:-}

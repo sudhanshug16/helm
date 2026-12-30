@@ -1,5 +1,5 @@
 import { afterAll, describe, expect, test } from "bun:test";
-import { DEFAULT_MAIN_AGENT_ID, type HubQueuedEvent } from "@helm/protocol";
+import { DEFAULT_MAIN_AGENT_ID, HUB_EVENT_HANDLERS, newId, type HubQueuedEvent, type HubWebhookId } from "@helm/protocol";
 import { HubClient, HUB_LAST_EVENT_SEQ_KEY } from "../hub/client";
 import { HubEventRouter } from "../hub/event-router";
 import { hmacSha256Hex } from "../util/crypto";
@@ -8,20 +8,12 @@ import { startHub } from "./hub-helper";
 
 afterAll(cleanupDirs);
 
-async function createAdminUser(hubUrl: string, adminKey: string, email: string): Promise<string> {
-  const res = await fetch(`${hubUrl}/api/admin/users`, {
-    method: "POST",
-    headers: { authorization: `Bearer ${adminKey}`, "content-type": "application/json" },
-    body: JSON.stringify({ email, role: "admin" }),
-  });
-  expect(res.status).toBe(201);
-  return ((await res.json()) as { apiKey: { key: string } }).apiKey.key;
-}
+const WEBHOOK = newId("hubWebhook") as HubWebhookId;
 
-async function connectPodToHub(t: TestDaemon, hubUrl: string, apiKey: string) {
+async function connectPodToHub(t: TestDaemon, hubUrl: string, apiKey: string, config: { syncData?: boolean } = {}) {
   t.daemon.secrets.set("hub_api_key", apiKey);
   const status = await t.rpc("hub.configure", {
-    config: { url: hubUrl, apiKeyRef: "secret:hub_api_key", enabled: true },
+    config: { url: hubUrl, apiKeyRef: "secret:hub_api_key", enabled: true, ...config },
   });
   expect(status.connected).toBe(true);
 }
@@ -29,75 +21,34 @@ async function connectPodToHub(t: TestDaemon, hubUrl: string, apiKey: string) {
 describe("Helm Hub durable event router & hub.webhooks.* RPCs", () => {
   test("hub.webhooks.* CRUD and end-to-end durable routing for GitHub (incl. PR merged), Slack, and Generic webhooks", async () => {
     const h = await startHub("member@example.com");
-    const adminApiKey = await createAdminUser(h.hub.ctx.publicUrl, h.hub.adminKey, "admin@example.com");
     const t = await startDaemon({
       script: [{ text: "Handled Hub event." }],
       config: { slack: { botUserId: "UHELMBOT", ownerUserId: "UOWNER" } },
     });
 
     try {
-      await connectPodToHub(t, h.hub.ctx.publicUrl, adminApiKey);
+      await connectPodToHub(t, h.hub.ctx.publicUrl, h.memberKey);
       const { core } = t.daemon;
 
       // 1. hub.webhooks.create / list / update / delete over daemon RPC.
-      const ghCreated = await t.rpc("hub.webhooks.create", {
-        name: "GitHub PRs",
-        slug: "github-prs",
-        kind: "github",
-        scope: "shared",
-        generateSecret: true,
-      });
+      const ghCreated = await t.rpc("hub.webhooks.create", { name: "GitHub PRs", kind: "github" });
       expect(ghCreated.secret).toBeTruthy();
-      expect(ghCreated.source).toMatchObject({
-        slug: "github-prs",
-        kind: "github",
-        scope: "shared",
-        hasSecret: true,
-        enabled: true,
-        webhookUrl: `${h.hub.ctx.publicUrl}/webhooks/github-prs`,
-      });
+      expect(ghCreated.webhook).toMatchObject({ name: "GitHub PRs", kind: "github", enabled: true });
+      expect(ghCreated.webhook.url).toStartWith(`${h.hub.ctx.publicUrl}/webhooks/`);
+      const slackSecret = "slack-signing-secret";
+      const slackCreated = await t.rpc("hub.webhooks.create", { name: "Slack Team", kind: "slack", slackSecret });
+      expect(slackCreated.secret).toBeUndefined();
+      const linearCreated = await t.rpc("hub.webhooks.create", { name: "Linear Issues", kind: "generic", linkKind: "linear_issue", externalIdPath: "data.identifier" });
 
-      const slackCreated = await t.rpc("hub.webhooks.create", {
-        name: "Slack Team",
-        slug: "slack-team",
-        kind: "slack",
-        scope: "shared",
-        generateSecret: true,
-      });
-      expect(slackCreated.secret).toBeTruthy();
-
-      const linearCreated = await t.rpc("hub.webhooks.create", {
-        name: "Linear Issues",
-        slug: "linear-hook",
-        kind: "generic",
-        scope: "personal",
-        linkKind: "linear_issue",
-        externalIdPath: "data.identifier",
-        generateSecret: true,
-      });
-      expect(linearCreated.secret).toBeTruthy();
-
-      const tempSource = await t.rpc("hub.webhooks.create", {
-        name: "Temp Hook",
-        slug: "temp-hook",
-        kind: "generic",
-        scope: "personal",
-      });
-
+      const temp = await t.rpc("hub.webhooks.create", { name: "Temp", kind: "generic" });
+      const renewed = await t.rpc("hub.webhooks.newSecret", { id: temp.webhook.id });
+      expect([renewed.webhook.url === temp.webhook.url, renewed.secret === temp.secret]).toEqual([true, false]);
       const listed = await t.rpc("hub.webhooks.list", {});
-      expect(listed.sources).toHaveLength(4);
-      // Secrets are never returned by list.
-      expect(JSON.stringify(listed)).not.toContain(ghCreated.secret);
-
-      const patched = await t.rpc("hub.webhooks.update", {
-        id: tempSource.source.id,
-        enabled: false,
-        name: "Temp Disabled",
-      });
-      expect(patched.source).toMatchObject({ name: "Temp Disabled", enabled: false });
-
-      expect(await t.rpc("hub.webhooks.delete", { id: tempSource.source.id })).toEqual({ deleted: true });
-      expect(await t.rpc("hub.webhooks.delete", { id: tempSource.source.id })).toEqual({ deleted: false });
+      expect(listed.webhooks).toHaveLength(4);
+      for (const secret of [ghCreated.secret, slackSecret, renewed.secret]) expect(JSON.stringify(listed)).not.toContain(secret);
+      expect((await t.rpc("hub.webhooks.update", { id: temp.webhook.id, enabled: false, name: "Paused" })).webhook).toMatchObject({ name: "Paused", enabled: false });
+      expect(await t.rpc("hub.webhooks.delete", { id: temp.webhook.id })).toEqual({ deleted: true });
+      expect(await t.rpc("hub.webhooks.delete", { id: temp.webhook.id })).toEqual({ deleted: false });
 
       // 2. Attach links to threads BEFORE webhooks hit Hub (simulating an offline pod catching up later).
       const ghTask = core.createTask({ title: "Fix hub router", status: "working" });
@@ -141,23 +92,23 @@ describe("Helm Hub durable event router & hub.webhooks.* RPCs", () => {
         watchEnabled: true,
       });
 
-      // Also attach a webhook-slug watcher on a second chat AND add a create_task routing rule for EventBus.
-      const slugChat = core.createThread({
+      // Also link a second chat to the whole webhook AND add a create_task routing rule for EventBus.
+      const allChat = core.createThread({
         roleId: DEFAULT_MAIN_AGENT_ID,
         kind: "side_chat",
         title: "All Linear events",
       });
       core.attachThreadLink({
-        threadId: slugChat.id,
+        threadId: allChat.id,
         kind: "webhook",
-        externalId: "linear-hook",
+        externalId: linearCreated.webhook.id,
         watchEnabled: true,
       });
       await t.rpc("routing.rules.upsert", {
         rule: {
           name: "Linear P0 rule",
           source: "webhook",
-          matchPattern: "linear-hook:*P0*",
+          matchPattern: "Linear Issues:*P0*",
           targetRoleId: DEFAULT_MAIN_AGENT_ID,
           action: "create_task",
           priority: 100,
@@ -167,7 +118,7 @@ describe("Helm Hub durable event router & hub.webhooks.* RPCs", () => {
       // 3. Send signed webhooks to Hub while pod has NOT polled yet!
       const postGh = async (event: string, delivery: string, payload: unknown) => {
         const body = JSON.stringify(payload);
-        const res = await fetch(ghCreated.source.webhookUrl, {
+        const res = await fetch(ghCreated.webhook.url, {
           method: "POST",
           headers: {
             "content-type": "application/json",
@@ -208,12 +159,12 @@ describe("Helm Hub durable event router & hub.webhooks.* RPCs", () => {
       const postSlack = async (payload: unknown) => {
         const body = JSON.stringify(payload);
         const ts = String(Math.floor(Date.now() / 1000));
-        const res = await fetch(slackCreated.source.webhookUrl, {
+        const res = await fetch(slackCreated.webhook.url, {
           method: "POST",
           headers: {
             "content-type": "application/json",
             "x-slack-request-timestamp": ts,
-            "x-slack-signature": `v0=${hmacSha256Hex(slackCreated.secret, `v0:${ts}:${body}`)}`,
+            "x-slack-signature": `v0=${hmacSha256Hex(slackSecret, `v0:${ts}:${body}`)}`,
           },
           body,
         });
@@ -250,7 +201,7 @@ describe("Helm Hub durable event router & hub.webhooks.* RPCs", () => {
         summary: "P0 regression on checkout",
         data: { identifier: "ENG-77", state: "Urgent" },
       });
-      const linearRes = await fetch(linearCreated.source.webhookUrl, {
+      const linearRes = await fetch(linearCreated.webhook.url, {
         method: "POST",
         headers: {
           "content-type": "application/json",
@@ -282,15 +233,15 @@ describe("Helm Hub durable event router & hub.webhooks.* RPCs", () => {
       const slackEvents = core.events.list({ source: "slack" }).items;
       expect(slackEvents.some((e) => e.channelOrRepo === "C-GENERAL" && e.summary.includes("General channel update"))).toBe(true);
 
-      // Verify Generic webhook delivered to BOTH `(linear_issue, ENG-77)` chat AND `(webhook, linear-hook)` chat AND fired EventBus create_task rule!
-      const linearMsgs = core.listThreadMessages(linearChat.id).items.filter((m) => m.authorId === "hub-webhook:linear-hook");
+      // Verify Generic webhook delivered to BOTH `(linear_issue, ENG-77)` chat AND `(webhook, <its id>)` chat AND fired EventBus create_task rule!
+      const linearMsgs = core.listThreadMessages(linearChat.id).items.filter((m) => m.authorId === `hub-webhook:${linearCreated.webhook.id}`);
       expect(linearMsgs).toHaveLength(1);
       expect(linearMsgs[0]!.content).toContain("P0 regression on checkout");
       expect(linearMsgs[0]!.content).toContain("linear_issue: ENG-77");
 
-      const slugMsgs = core.listThreadMessages(slugChat.id).items.filter((m) => m.authorId === "hub-webhook:linear-hook");
-      expect(slugMsgs).toHaveLength(1);
-      expect(slugMsgs[0]!.content).toContain("P0 regression on checkout");
+      const allMsgs = core.listThreadMessages(allChat.id).items.filter((m) => m.authorId === `hub-webhook:${linearCreated.webhook.id}`);
+      expect(allMsgs).toHaveLength(1);
+      expect(allMsgs[0]!.content).toContain("P0 regression on checkout");
 
       const createdTasks = core.listTasks({ query: "P0 regression" }).items;
       expect(createdTasks.length).toBeGreaterThanOrEqual(1);
@@ -305,85 +256,138 @@ describe("Helm Hub durable event router & hub.webhooks.* RPCs", () => {
     }
   });
 
-  test("shared Hub event claims deduplicate across two pods; transient failure releases claim and does NOT advance cursor", async () => {
-    const h = await startHub("pod1@example.com");
-    const adminApiKey = await createAdminUser(h.hub.ctx.publicUrl, h.hub.adminKey, "admin@example.com");
-    const podA = await startDaemon({ script: [{ text: "ok A" }] });
-    const podB = await startDaemon({ script: [{ text: "ok B" }] });
+  const replies = () => Array.from({ length: 6 }, () => ({ text: "ok" }));
+  let commentId = 0;
+  const comment = (number: number, body: string) => ({
+    action: "created", repository: { full_name: "acme/app" }, sender: { login: "alice" },
+    issue: { number, pull_request: {} }, comment: { id: ++commentId, body, user: { login: "alice" } },
+  });
+  type Target = { webhook: { url: string }; secret: string };
+  async function send(target: Target, event: string, payload: object) {
+    const raw = JSON.stringify(payload);
+    const res = await fetch(target.webhook.url, {
+      method: "POST", body: raw,
+      headers: { "content-type": "application/json", "x-github-event": event, "x-github-delivery": crypto.randomUUID(), "x-hub-signature-256": `sha256=${hmacSha256Hex(target.secret, raw)}` },
+    });
+    expect(res.status).toBe(202);
+  }
+  const sendComment = (target: Target, number: number, body: string) => send(target, "issue_comment", comment(number, body));
+  const linkPr = (t: TestDaemon, number: number) => {
+    const chat = t.daemon.core.createThread({ roleId: DEFAULT_MAIN_AGENT_ID, kind: "side_chat", title: `PR ${number}` });
+    t.daemon.core.attachThreadLink({ threadId: chat.id, kind: "github_pr", externalId: `acme/app#${number}`, watchEnabled: true });
+    return () => t.daemon.core.threads.transcript(chat.id).filter((m) => m.authorId === "github-pr-watcher").map((m) => m.content.split("\n\n")[1]);
+  };
+  const settle = async (...pods: TestDaemon[]) => { for (const t of pods) for (const run of t.daemon.core.listActiveRuns()) await t.daemon.runtime.waitForRun(run.id); };
 
+  test("two computers of one person: the one with the chat gets the event whoever polls first, once, also after a failure", async () => {
+    const h = await startHub("me@example.com");
+    const [laptop, desktop] = [await startDaemon({ script: replies() }), await startDaemon({ script: replies() })];
     try {
-      await connectPodToHub(podA, h.hub.ctx.publicUrl, adminApiKey);
-      await connectPodToHub(podB, h.hub.ctx.publicUrl, h.memberKey);
+      // Their chats stay apart. With sync on, both would know the chat, and one of them alone would poll.
+      for (const t of [laptop, desktop]) await connectPodToHub(t, h.hub.ctx.publicUrl, h.memberKey, { syncData: false });
+      const target = await laptop.rpc("hub.webhooks.create", { name: "PRs", kind: "github" });
+      const events = (t: TestDaemon) => t.daemon.core.events.list({ source: "github" }).items.length;
 
-      const src = await podA.rpc("hub.webhooks.create", {
-        name: "Shared GitHub",
-        slug: "shared-gh",
-        kind: "github",
-        scope: "shared",
-        generateSecret: true,
-      });
+      // The computer without the chat polls first. The other one still gets it.
+      const onLaptop = linkPr(laptop, 1);
+      await sendComment(target, 1, "first");
+      expect(await desktop.daemon.hubClient.pollEvents()).toBe(1);
+      expect(await laptop.daemon.hubClient.pollEvents()).toBe(1);
+      expect(onLaptop()).toEqual(["first"]);
 
-      // Attach same PR link on BOTH pods so if both processed the shared event, both would post.
-      const chatA = podA.daemon.core.createThread({ roleId: DEFAULT_MAIN_AGENT_ID, kind: "side_chat", title: "PR 12" });
-      podA.daemon.core.attachThreadLink({ threadId: chatA.id, kind: "github_pr", externalId: "acme/app#12", watchEnabled: true });
-      const chatB = podB.daemon.core.createThread({ roleId: DEFAULT_MAIN_AGENT_ID, kind: "side_chat", title: "PR 12" });
-      podB.daemon.core.attachThreadLink({ threadId: chatB.id, kind: "github_pr", externalId: "acme/app#12", watchEnabled: true });
+      // The computer with the chat polls first. The other one leaves it alone.
+      const before = events(desktop);
+      await sendComment(target, 1, "second");
+      await laptop.daemon.hubClient.pollEvents(); await desktop.daemon.hubClient.pollEvents();
+      expect([onLaptop(), events(desktop)]).toEqual([["first", "second"], before]);
 
-      const payload = {
-        action: "created",
-        repository: { full_name: "acme/app" },
-        sender: { login: "alice" },
-        issue: { number: 12, pull_request: {} },
-        comment: { id: 1201, body: "Shared PR comment", user: { login: "alice" } },
-      };
-      const raw = JSON.stringify(payload);
-      const ingest = await fetch(src.source.webhookUrl, {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          "x-github-event": "issue_comment",
-          "x-github-delivery": "shared-d-1",
-          "x-hub-signature-256": `sha256=${hmacSha256Hex(src.secret, raw)}`,
-        },
-        body: raw,
-      });
-      expect(ingest.status).toBe(202);
-
-      // Inject a transient failure on podA's first handling attempt!
-      const origHandle = podA.daemon.github.handleParsedEvent.bind(podA.daemon.github);
-      let failOnce = true;
-      (podA.daemon.github as any).handleParsedEvent = (...args: Parameters<typeof origHandle>) => {
-        if (failOnce) {
-          failOnce = false;
-          throw new Error("transient sqlite busy");
-        }
-        return origHandle(...args);
-      };
-
-      // Pod A polls -> claims `hub:github` -> fails transiently -> releases claim -> does NOT advance lastEventSeq!
-      const failedPoll = await podA.daemon.hubClient.pollEvents();
-      expect(failedPoll).toBe(0);
-      expect(podA.daemon.core.settings.get<number>(HUB_LAST_EVENT_SEQ_KEY, 0)).toBe(0);
-      expect(podA.daemon.core.listThreadMessages(chatA.id).items).toHaveLength(0);
-
-      // Because podA released its claim on transient failure, podB CAN now claim & process the shared event!
-      const podBPoll = await podB.daemon.hubClient.pollEvents();
-      expect(podBPoll).toBe(1);
-      expect(podB.daemon.core.listThreadMessages(chatB.id).items.filter((m) => m.authorId === "github-pr-watcher")).toHaveLength(1);
-
-      // When podA retries, the claim is now held by podB -> podA skips cleanly and advances its cursor without double-delivering!
-      const podARetry = await podA.daemon.hubClient.pollEvents();
-      expect(podARetry).toBe(1);
-      expect(podA.daemon.core.settings.get<number>(HUB_LAST_EVENT_SEQ_KEY, 0)).toBeGreaterThan(0);
-      expect(podA.daemon.core.listThreadMessages(chatA.id).items.filter((m) => m.authorId === "github-pr-watcher")).toHaveLength(0);
-
-      for (const run of [...podA.daemon.core.listActiveRuns(), ...podB.daemon.core.listActiveRuns()]) {
-        await (podA.daemon.core.runs.get(run.id) ? podA : podB).daemon.runtime.waitForRun(run.id);
-      }
+      // Both have a chat for it, and the first one fails: it lets go, keeps its place, and the other takes it.
+      const [here, there] = [linkPr(laptop, 2), linkPr(desktop, 2)];
+      const place = laptop.daemon.core.settings.get<number>(HUB_LAST_EVENT_SEQ_KEY, 0), handle = laptop.daemon.github.handleParsedEvent.bind(laptop.daemon.github);
+      (laptop.daemon.github as any).handleParsedEvent = () => { (laptop.daemon.github as any).handleParsedEvent = handle; throw new Error("database busy"); };
+      await sendComment(target, 2, "third");
+      expect(await laptop.daemon.hubClient.pollEvents()).toBe(0);
+      expect(laptop.daemon.core.settings.get<number>(HUB_LAST_EVENT_SEQ_KEY, 0)).toBe(place);
+      expect([await desktop.daemon.hubClient.pollEvents(), await laptop.daemon.hubClient.pollEvents()]).toEqual([1, 1]);
+      expect([here(), there()]).toEqual([[], ["third"]]);
+      await settle(laptop, desktop);
     } finally {
-      await podA.stop();
-      await podB.stop();
-      await h.stop();
+      await laptop.stop(); await desktop.stop(); await h.stop();
+    }
+  });
+
+  test("tasks and links are brought up to date on every computer, whoever polls first; only one tells a chat, and only what came after it was linked", async () => {
+    const h = await startHub("me@example.com");
+    const [first, second] = [await startDaemon({ script: replies() }), await startDaemon({ script: replies() })];
+    try {
+      for (const t of [first, second]) await connectPodToHub(t, h.hub.ctx.publicUrl, h.memberKey, { syncData: false });
+      const target = await first.rpc("hub.webhooks.create", { name: "PRs", kind: "github" });
+      const both = async () => { await first.daemon.hubClient.pollEvents(); await second.daemon.hubClient.pollEvents(); };
+      const { core } = second.daemon, pull = (number: number, extra: object) => ({ number, title: `PR ${number}`, head: { sha: "1234567abc", ref: "b" }, base: { ref: "main" }, html_url: `https://github.com/acme/app/pull/${number}`, ...extra });
+      const event = (action: string, number: number, extra: object = {}) => send(target, "pull_request", { action, repository: { full_name: "acme/app" }, sender: { login: "alice" }, pull_request: pull(number, extra) });
+
+      // A new PR that names a task the first computer doesn't have.
+      const task = core.createTask({ title: "Fix it", status: "working" });
+      await event("opened", 5, { title: `${task.key} fix it` }); await both();
+      expect(core.tasks.get(task.id)!.pr).toMatchObject({ repo: "acme/app", number: 5 });
+
+      // The task here, the chat there.
+      const chat = linkPr(first, 5);
+      await sendComment(target, 5, "for the chat"); await second.daemon.hubClient.pollEvents(); await first.daemon.hubClient.pollEvents();
+      expect(chat()).toEqual(["for the chat"]);
+
+      // A link nobody watches still learns of the merge, and its task ships.
+      const quiet = core.createTask({ title: "Quiet", status: "working" }), side = core.createThread({ roleId: DEFAULT_MAIN_AGENT_ID, kind: "side_chat", title: "Quiet", taskId: quiet.id });
+      const link = core.attachThreadLink({ threadId: side.id, kind: "github_pr", externalId: "acme/app#8", watchEnabled: false }).link;
+      await event("closed", 8, { merged: true }); await both();
+      expect([core.getThreadLink(link.id)!.status, core.tasks.get(quiet.id)!.status]).toEqual(["merged", "shipped"]);
+
+      // Opened again after it shipped, a task stays open when a computer that is behind sees the merge.
+      const again = core.createTask({ title: "Again", status: "working" });
+      core.updateTask(again.id, { pr: { ...core.tasks.get(task.id)!.pr!, number: 6 } }, "owner");
+      core.moveTaskStatus(again.id, "ready"); core.moveTaskStatus(again.id, "shipped"); core.moveTaskStatus(again.id, "working");
+      await event("closed", 6, { merged: true, merged_at: "2026-01-01T00:00:00Z" }); await both();
+      expect(core.tasks.get(again.id)!.status).toBe("working");
+
+      // Slack sends a mention twice. One computer answers the two.
+      const slack = await first.rpc("hub.webhooks.create", { name: "S", kind: "slack", slackSecret: "slack-signing-secret" });
+      const mention = async (type: string) => {
+        const raw = JSON.stringify({ type: "event_callback", team_id: "T", event_id: type, event: { type, user: "U", text: "hello there", channel: "C1", ts: "1700000000.000100" } }), ts = String(Math.floor(Date.now() / 1000));
+        expect((await fetch(slack.webhook.url, { method: "POST", body: raw, headers: { "content-type": "application/json", "x-slack-request-timestamp": ts, "x-slack-signature": `v0=${hmacSha256Hex("slack-signing-secret", `v0:${ts}:${raw}`)}` } })).status).toBe(200);
+      };
+      const heard = () => [first, second].map((t) => t.daemon.core.events.list({ source: "slack" }).items.length);
+      await mention("message"); await first.daemon.hubClient.pollEvents(); await mention("app_mention"); await second.daemon.hubClient.pollEvents(); await first.daemon.hubClient.pollEvents();
+      expect(heard()).toEqual([1, 0]);
+
+      // A chat linked later doesn't get what went before, from a computer that is behind.
+      await sendComment(target, 9, "long ago"); await first.daemon.hubClient.pollEvents();
+      h.hub.store.raw.run("UPDATE hub_events SET received_at = '2026-01-01T00:00:00.000Z' WHERE payload_json LIKE '%long ago%'");
+      const late = linkPr(second, 9);
+      await sendComment(target, 9, "from now on"); await second.daemon.hubClient.pollEvents();
+      expect(late()).toEqual(["from now on"]);
+      await settle(first, second);
+    } finally {
+      await first.stop(); await second.stop(); await h.stop();
+    }
+  });
+
+  test("two people on the same repo each get what their own webhook took in, and nothing of the other's", async () => {
+    const h = await startHub("alice@example.com");
+    const made = await fetch(`${h.hub.ctx.publicUrl}/api/admin/users`, { method: "POST", headers: { authorization: `Bearer ${h.hub.adminKey}`, "content-type": "application/json" }, body: JSON.stringify({ email: "bob@example.com", role: "admin" }) });
+    const bobKey = ((await made.json()) as { apiKey: { key: string } }).apiKey.key;
+    const [alice, bob] = [await startDaemon({ script: replies() }), await startDaemon({ script: replies() })];
+    try {
+      await connectPodToHub(alice, h.hub.ctx.publicUrl, h.memberKey); await connectPodToHub(bob, h.hub.ctx.publicUrl, bobKey);
+      const [hers, his] = [await alice.rpc("hub.webhooks.create", { name: "PRs", kind: "github" }), await bob.rpc("hub.webhooks.create", { name: "PRs", kind: "github" })];
+      expect((await bob.rpc("hub.webhooks.list", {})).webhooks.map((w: { id: string }) => w.id)).toEqual([his.webhook.id]);
+      expect((await bob.rpcRaw("hub.webhooks.update", { id: hers.webhook.id, enabled: false })).body).toMatchObject({ ok: false, error: { code: "not_found" } });
+      const [aliceSaw, bobSaw] = [linkPr(alice, 1), linkPr(bob, 1)];
+      await sendComment(hers, 1, "for alice"); await sendComment(his, 1, "for bob");
+      expect([await bob.daemon.hubClient.pollEvents(), await alice.daemon.hubClient.pollEvents()]).toEqual([1, 1]);
+      expect([aliceSaw(), bobSaw()]).toEqual([["for alice"], ["for bob"]]);
+      await settle(alice, bob);
+    } finally {
+      await alice.stop(); await bob.stop(); await h.stop();
     }
   });
 
@@ -393,9 +397,9 @@ describe("Helm Hub durable event router & hub.webhooks.* RPCs", () => {
       const { core } = t.daemon;
       const acks: number[] = [];
       const events: HubQueuedEvent[] = [
-        { seq: 10, id: "evt_10", topic: "custom.ok", source: "demo", scope: "personal", payload: {}, headers: {}, receivedAt: "2026-12-26T00:00:00Z" },
-        { seq: 11, id: "evt_11", topic: "custom.boom", source: "demo", scope: "personal", payload: {}, headers: {}, receivedAt: "2026-12-26T00:01:00Z" },
-        { seq: 12, id: "evt_12", topic: "custom.later", source: "demo", scope: "personal", payload: {}, headers: {}, receivedAt: "2026-12-26T00:02:00Z" },
+        { seq: 10, id: "evt_10", topic: "custom.ok", source: "demo", webhookId: WEBHOOK, payload: {}, headers: {}, receivedAt: "2026-12-26T00:00:00Z" },
+        { seq: 11, id: "evt_11", topic: "custom.boom", source: "demo", webhookId: WEBHOOK, payload: {}, headers: {}, receivedAt: "2026-12-26T00:01:00Z" },
+        { seq: 12, id: "evt_12", topic: "custom.later", source: "demo", webhookId: WEBHOOK, payload: {}, headers: {}, receivedAt: "2026-12-26T00:02:00Z" },
       ];
       let fail11 = true;
       const handled: string[] = [];
@@ -409,8 +413,6 @@ describe("Helm Hub durable event router & hub.webhooks.* RPCs", () => {
               email: "a@b.c",
               name: "A",
               role: "member",
-              webhookToken: "wt",
-              webhookBaseUrl: "https://hub.test/hooks/wt",
               gitUserRepoUrl: "https://hub.test/git/u1.git",
               gitOrgRepoUrl: "https://hub.test/git/org.git",
               allowedProviders: [],
@@ -466,7 +468,7 @@ describe("Helm Hub durable event router & hub.webhooks.* RPCs", () => {
     }
   });
 
-  test("HubEventRouter unit: releases claim when handler throws and skips unhandled /hooks/* events cleanly", async () => {
+  test("HubEventRouter lets go of an event when a handler throws, and marks a chat only after it got the message", async () => {
     const t = await startDaemon();
     try {
       const released: Array<{ eventId: string; key: string }> = [];
@@ -494,26 +496,13 @@ describe("Helm Hub durable event router & hub.webhooks.* RPCs", () => {
           id: "evt_fail",
           topic: "github.issue_comment.created",
           source: "github",
-          scope: "shared",
+          webhookId: WEBHOOK,
           payload: {},
-          headers: { "x-github-event": "issue_comment" },
+          headers: { "x-github-event": "issue_comment", "x-helm-webhook-kind": "github" },
           receivedAt: "2026-12-26T00:00:00Z",
         }),
       ).rejects.toThrow("db locked");
-      expect(released).toEqual([{ eventId: "evt_fail", key: "hub:github" }]);
-
-      // Legacy `/hooks/*` event with no webhook-source headers returns unhandled cleanly.
-      const res = await router.handleEvent({
-        seq: 2,
-        id: "evt_legacy",
-        topic: "noscrubs.scrubber.deactivated",
-        source: "noscrubs",
-        scope: "personal",
-        payload: { scrubberId: "s1" },
-        headers: {},
-        receivedAt: "2026-12-26T00:00:00Z",
-      });
-      expect(res).toEqual({ route: "unhandled" });
+      expect(released).toEqual([{ eventId: "evt_fail", key: HUB_EVENT_HANDLERS.unlinked }]);
 
       // Transient sendToThread failure in routeSlack & routeGeneric must NOT markSeen before delivery succeeds,
       // so subsequent retries deliver cleanly.
@@ -563,7 +552,7 @@ describe("Helm Hub durable event router & hub.webhooks.* RPCs", () => {
         id: "evt_slack_retry",
         topic: "slack.message",
         source: "slack",
-        scope: "shared" as const,
+        webhookId: WEBHOOK,
         payload: {
           type: "event_callback",
           team_id: "T1",
@@ -571,7 +560,7 @@ describe("Helm Hub durable event router & hub.webhooks.* RPCs", () => {
           event: { type: "message", user: "U1", text: "Retry me", channel: "C-RETRY", ts: "1700000901.000100", thread_ts: "1700000900.000100" },
         },
         headers: { "x-helm-webhook-kind": "slack" },
-        receivedAt: "2026-12-26T00:00:00Z",
+        receivedAt: new Date().toISOString(),
       };
       await expect(retryRouter.handleEvent(slackEv)).rejects.toThrow("transient send failure");
       expect(t.daemon.core.threadLinks.hasSeen(slackLink.id, "slack:C-RETRY:1700000901.000100")).toBe(false);
@@ -586,15 +575,14 @@ describe("Helm Hub durable event router & hub.webhooks.* RPCs", () => {
         dedupeKey: "gen-retry-1",
         topic: "linear.issue.updated",
         source: "webhook",
-        scope: "shared" as const,
+        webhookId: WEBHOOK,
         payload: { summary: "Retry generic event" },
         headers: {
           "x-helm-webhook-kind": "generic",
-          "x-helm-webhook-slug": "linear-hook",
           "x-helm-link-kind": "linear_issue",
           "x-helm-external-id": "ENG-RETRY",
         },
-        receivedAt: "2026-12-26T00:00:00Z",
+        receivedAt: new Date().toISOString(),
       };
       await expect(retryRouter.handleEvent(genericEv)).rejects.toThrow("transient send failure");
       expect(t.daemon.core.threadLinks.hasSeen(genericLink.id, "wh:gen-retry-1")).toBe(false);

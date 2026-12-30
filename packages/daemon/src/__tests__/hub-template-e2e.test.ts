@@ -85,7 +85,6 @@ describe("Helm Hub ↔ daemon (live end-to-end)", () => {
       const created = await hubCall(hub, "POST", "/api/admin/users", hub.adminKey, { email: "dev@acme.test", name: "Dev" });
       expect(created.status).toBe(201);
       const memberKey = created.json.apiKey.key as string;
-      const webhookToken = created.json.user.webhookToken as string;
       const userId = created.json.user.id as string;
       expect((await hubCall(hub, "PUT", "/api/admin/template", memberKey, TEMPLATE)).status).toBe(403);
       expect((await hubCall(hub, "PUT", "/api/admin/template", hub.adminKey, TEMPLATE)).status).toBe(200);
@@ -197,8 +196,9 @@ describe("Helm Hub ↔ daemon (live end-to-end)", () => {
         manifest: { id: "build-watch", name: "Build Watch", kind: "headless", triggers: [{ kind: "webhook", topicPattern: "ci.build.*" }] },
         code: "export async function run(ctx) { await ctx.kv.set('last', ctx.event.payload.branch); return { branch: ctx.event.payload.branch, topic: ctx.event.topic } }",
       });
-      const hook = await fetch(`${hub.ctx.publicUrl}/hooks/${webhookToken}/ci/build/failed`, {
-        method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ branch: "main" }),
+      const { webhook, secret } = await d.rpc("hub.webhooks.create", { name: "CI", kind: "generic", defaultTopic: "ci" });
+      const hook = await fetch(`${webhook.url}/build/failed`, {
+        method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${secret}` }, body: JSON.stringify({ branch: "main" }),
       });
       expect(hook.status).toBeLessThan(300);
       expect(await d.daemon.hubClient.pollEvents()).toBe(1);
