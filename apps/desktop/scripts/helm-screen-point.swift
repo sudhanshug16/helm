@@ -7,13 +7,15 @@
 //   {"id":1,"cmd":"perm"}                       -> {"id":1,"ok":true,"trusted":true}
 //   {"id":2,"cmd":"prompt"}                     -> {"id":2,"ok":true,"trusted":false}   (shows the macOS prompt)
 //   {"id":3,"cmd":"hit","x":123,"y":456,"helmPid":42,"ignoreWindowIds":[9001]}
-//     -> {"id":3,"ok":true,"hit":{appName,bundleId,pid,windowTitle,windowId,role,title,description,value,
-//                                  bounds:{x,y,width,height},snippet,contextText,helm}}
+//     -> {"id":3,"ok":true,"hit":{appName,bundleId,pid,windowTitle,role,title,description,value,
+//                                  bounds:{x,y,width,height},snippet,contextText}}
+//     -> {"id":3,"ok":true,"hit":{"helm":true}}                          (Helm's own window is there)
 //     -> {"id":3,"ok":true,"hit":null}                                   (nothing under the point)
 //     -> {"id":3,"ok":false,"code":"not_trusted","error":"…"}            (Accessibility not granted)
 //   {"id":4,"cmd":"front","helmPid":42,"ignoreWindowIds":[9001]}
-//     -> {"id":4,"ok":true,"hit":{appName,bundleId,pid,windowId,windowTitle,role:"AXWindow",bounds,
-//                                  snippet,contextText,url,helm}}         (the frontmost app's window)
+//     -> {"id":4,"ok":true,"hit":{appName,bundleId,pid,windowTitle,role:"AXWindow",bounds,
+//                                  snippet,contextText,url}}              (the frontmost app's window)
+//     -> {"id":4,"ok":true,"hit":{"helm":true}}                          (that window is Helm's own)
 //     Never fails with not_trusted: without Accessibility it still names the app and its window's bounds.
 //   On start it prints {"event":"ready","trusted":<bool>}.
 //
@@ -24,7 +26,7 @@
 // hit-test would always return Helm. Instead the helper walks the on-screen window list front to
 // back (skipping `ignoreWindowIds`, i.e. the overlay), finds the owning app of the topmost window
 // under the point, and hit-tests *that app's* AX tree. When the topmost window is Helm's own
-// (`helmPid`) it returns `{helm:true, windowId}` so Electron can hit-test its live DOM instead.
+// (`helmPid`) it returns only `{helm:true}`: Helm's windows are never read.
 //
 // Exits when stdin reaches EOF or the parent process dies, so it never outlives Helm.
 import AppKit
@@ -281,7 +283,6 @@ func buildContext(for element: AXUIElement, role: String) -> String {
 
 struct WindowHit {
   let pid: pid_t
-  let windowId: Int
   let title: String?
   let ownerName: String?
 }
@@ -305,7 +306,6 @@ func topWindow(at point: CGPoint, ignoring ignored: Set<Int>) -> WindowHit? {
     guard let pid = (info[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value else { continue }
     return WindowHit(
       pid: pid,
-      windowId: windowId,
       title: info[kCGWindowName as String] as? String,
       ownerName: info[kCGWindowOwnerName as String] as? String
     )
@@ -345,7 +345,7 @@ func handleHit(id: Any, request: [String: Any]) {
   let window = topWindow(at: point, ignoring: ignored)
 
   if let window, window.pid == helmPid {
-    let helmHit: [String: Any] = ["helm": true, "pid": Int(window.pid), "windowId": window.windowId]
+    let helmHit: [String: Any] = ["helm": true]
     emit(["id": id, "ok": true, "hit": helmHit])
     return
   }
@@ -393,7 +393,6 @@ func handleHit(id: Any, request: [String: Any]) {
   ]
   if let name = running?.localizedName ?? window?.ownerName { fields["appName"] = name }
   if let bundleId = running?.bundleIdentifier { fields["bundleId"] = bundleId }
-  if let windowId = window?.windowId { fields["windowId"] = windowId }
   if let wt = windowTitle(of: element) ?? window?.title { fields["windowTitle"] = clip(oneLine(wt), 300) }
   if let title { fields["title"] = clip(title, maxFieldChars) }
   if let value { fields["value"] = clip(value, maxFieldChars) }
@@ -433,7 +432,6 @@ func frontWindow(ignoring ignored: Set<Int>) -> FrontWindow? {
     if bounds.width < 80 || bounds.height < 60 { continue }
     let hit = WindowHit(
       pid: pid,
-      windowId: windowId,
       title: info[kCGWindowName as String] as? String,
       ownerName: info[kCGWindowOwnerName as String] as? String
     )
@@ -521,7 +519,7 @@ func handleFront(id: Any, request: [String: Any]) {
   }
   let pid = front.hit.pid
   if pid == helmPid {
-    let helmHit: [String: Any] = ["helm": true, "pid": Int(pid), "windowId": front.hit.windowId]
+    let helmHit: [String: Any] = ["helm": true]
     emit(["id": id, "ok": true, "hit": helmHit])
     return
   }
@@ -531,7 +529,7 @@ func handleFront(id: Any, request: [String: Any]) {
     "x": Double(front.bounds.origin.x), "y": Double(front.bounds.origin.y),
     "width": Double(front.bounds.size.width), "height": Double(front.bounds.size.height),
   ]
-  var fields: [String: Any] = ["pid": Int(pid), "windowId": front.hit.windowId, "role": "AXWindow", "bounds": bounds]
+  var fields: [String: Any] = ["pid": Int(pid), "role": "AXWindow", "bounds": bounds]
   if let name = running?.localizedName ?? front.hit.ownerName { fields["appName"] = name }
   if let bundleId = running?.bundleIdentifier { fields["bundleId"] = bundleId }
   var title = front.hit.title

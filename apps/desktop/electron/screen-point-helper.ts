@@ -35,10 +35,9 @@ export interface ScreenPointElementHit {
   url?: string;
 }
 
-/** The topmost window under the cursor (or the front window) belongs to Helm: hit-test its DOM instead. */
+/** The topmost window under the cursor (or the front window) belongs to Helm: nothing to ask about. */
 export interface ScreenPointHelmHit {
   helm: true;
-  windowId?: number;
 }
 
 export type ScreenPointHit = ScreenPointElementHit | ScreenPointHelmHit;
@@ -98,9 +97,7 @@ export function normalizeBounds(raw: unknown): PointRect | undefined {
 export function normalizeHit(raw: unknown): ScreenPointHit | null {
   if (!raw || typeof raw !== "object") return null;
   const value = raw as Record<string, unknown>;
-  if (value.helm === true) {
-    return { helm: true, ...(int(value.windowId) !== undefined && { windowId: int(value.windowId) }) };
-  }
+  if (value.helm === true) return { helm: true };
   const bounds = normalizeBounds(value.bounds);
   const hit: ScreenPointElementHit = { role: str(value.role, 60) ?? "AXUnknown" };
   const fields = {

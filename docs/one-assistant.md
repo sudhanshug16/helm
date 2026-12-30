@@ -18,7 +18,7 @@ Expand **View work** in the originating chat to inspect progress, answer a quest
 
 ## Attention and privacy
 
-Inside Helm, the composer reads the visible tab or page directly. For other apps on a Mac, their text needs the Accessibility permission and screenshots need Screen Recording. Ask Helm never asks for either on its own; without them it shares the app name and whatever else is available. On Linux with Wayland, other apps are not captured automatically because every capture would open a system picker. Password fields are left out of the captured text, but a screenshot shows whatever was visible.
+Over a window of the Helm app itself, such as setup or the clip recorder, the composer opens without any context. For other apps on a Mac, their text needs the Accessibility permission and screenshots need Screen Recording. Ask Helm never asks for either on its own; without them it shares the app name and whatever else is available. On Linux with Wayland, other apps are not captured automatically because every capture would open a system picker. Password fields are left out of the captured text, but a screenshot shows whatever was visible.
 
 The desktop app can show an in-app notice for a reply to your request while you are elsewhere. Quiet Time suppresses routine completion notices. Background runs never send their own completion notice. Blockers return to the originating conversation. Requests for secure input keep their existing controls.
 

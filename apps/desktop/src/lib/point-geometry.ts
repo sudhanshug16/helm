@@ -40,10 +40,6 @@ export function intersectRect(a: PointRect, b: PointRect): PointRect {
   return { x, y, width: Math.max(0, right - x), height: Math.max(0, bottom - y) };
 }
 
-export function rectContains(rect: PointRect, point: PointXY): boolean {
-  return point.x >= rect.x && point.y >= rect.y && point.x < rect.x + rect.width && point.y < rect.y + rect.height;
-}
-
 const clamp = (value: number, min: number, max: number) => Math.min(Math.max(value, min), Math.max(min, max));
 
 /** Keep `rect` inside `area` (shrinking it when it is larger than `area`), with an optional margin. */

@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -13,13 +13,14 @@ import {
 } from "../lib/point-context";
 import { useHelmStore, type HelmState } from "../store/useHelmStore";
 import { buildScreenPointRequest, normalizeHit, parseScreenPointLine, ScreenPointHelperError, type ScreenPointHit } from "../../electron/screen-point-helper";
-import { buildDomScreenContextScript, DOM_CONTEXT_MAX, POINT_POPOVER_HTML } from "../../electron/screen-point-html";
+import { POINT_POPOVER_HTML } from "../../electron/screen-point-html";
 import { EVENTS } from "../../electron/channels";
-import { installDom, type TestDom } from "./helpers/dom";
+import type { FrontmostWindowInfo } from "../../electron/dictation";
 
 installMockElectron();
 const electron = await import("electron") as unknown as Record<string, Record<string, unknown>>;
-const { ScreenPointManager, targetFromDomScreen, targetFromFrontWindow } = await import("../../electron/screen-point");
+const { ScreenPointManager, targetFromFrontWindow } = await import("../../electron/screen-point");
+const { parseFrontmostWindowOutput } = await import("../../electron/dictation");
 
 const wait = (ms = 0) => new Promise<void>((resolve) => setTimeout(resolve, ms));
 async function until(check: () => boolean, ms = 1500) {
@@ -99,7 +100,7 @@ describe("helper `front` command", () => {
     expect(normalizeHit(raw)).toEqual(raw);
     expect(normalizeHit({ ...raw, contextText: "x".repeat(9000), url: "https://a.test/" })).toMatchObject({ contextText: expect.stringMatching(/^x{5999}…$/), url: "https://a.test/" });
     expect(normalizeHit({ ...raw, url: "file:///etc/passwd" })).toEqual(raw);
-    expect(parseScreenPointLine('{"id":4,"ok":true,"hit":{"helm":true,"pid":42,"windowId":7}}')).toMatchObject({ hit: { helm: true, windowId: 7 } });
+    expect(parseScreenPointLine('{"id":4,"ok":true,"hit":{"helm":true}}')).toMatchObject({ hit: { helm: true } });
     expect(parseScreenPointLine('{"id":4,"ok":false,"code":"bad_cmd","error":"Unknown cmd."}')).toMatchObject({ ok: false, code: "bad_cmd" });
   });
 
@@ -112,86 +113,9 @@ describe("helper `front` command", () => {
     expect(fn).toContain("isSecure(focused)");
   });
 
-  test("targets fall back to the surface / display when nothing more is known", () => {
+  test("a target falls back to the display when nothing more is known", () => {
     const rect = { x: 10, y: 20, width: 300, height: 200 };
-    expect(targetFromDomScreen(null, { kind: "tab", rect, tabId: 3, title: "Orders", url: "https://www.shop.test/a" }))
-      .toEqual({ kind: "screen", source: "helm-tab", bounds: rect, appName: "shop.test", windowTitle: "Orders", tabId: 3, url: "https://www.shop.test/a" });
-    expect(targetFromDomScreen({ title: "Helm", heading: "Work", url: "file:///x" }, { kind: "shell", rect }))
-      .toEqual({ kind: "screen", source: "helm-shell", bounds: rect, appName: "Helm", windowTitle: "Work" });
     expect(targetFromFrontWindow({}, rect)).toEqual({ kind: "screen", source: "os", bounds: rect });
-  });
-});
-
-/* ------------------------------ visible text ------------------------------ */
-
-describe("buildDomScreenContextScript", () => {
-  let dom: TestDom;
-  beforeAll(async () => { dom = await installDom(); });
-  afterEach(() => dom.cleanup());
-  afterAll(() => dom.restore());
-
-  type Result = { title: string; url: string; heading: string; selection: string; contextText: string };
-  /** happy-dom has no layout: `data-y` / `data-h` place an element, everything else fills the viewport. */
-  function read(html: string, before?: () => void): Result {
-    document.title = "Orders";
-    document.body.innerHTML = html;
-    before?.();
-    const proto = HTMLElement.prototype as unknown as { getBoundingClientRect: () => unknown };
-    const original = proto.getBoundingClientRect;
-    proto.getBoundingClientRect = function (this: HTMLElement) {
-      const top = Number(this.dataset.y ?? 0), height = Number(this.dataset.h ?? 600);
-      return { left: 0, top, right: 800, bottom: top + height, width: 800, height };
-    };
-    const markup = document.body.innerHTML;
-    try {
-      const run = new Function("window", "document", "location", "performance", `return ${buildDomScreenContextScript()};`);
-      return run(Object.assign(window, { innerWidth: 800, innerHeight: 600 }), document, { href: "https://shop.test/orders" }, { now: () => 0 }) as Result;
-    } finally {
-      proto.getBoundingClientRect = original;
-      expect(document.body.innerHTML).toBe(markup); // reading never changes the page
-    }
-  }
-
-  test("reads what is on screen: dialogs, then main, then the rest", () => {
-    const result = read(`
-      <nav><a aria-current="page" title="Work  ⌘2">Work 3</a></nav>
-      <main><h1>Orders</h1><p>Order   #4821\n refunded</p><p data-y="900" data-h="40">Below the fold</p></main>
-      <div role="dialog"><p>Delete this order?</p></div>`);
-    expect(result).toMatchObject({ title: "Orders", url: "https://shop.test/orders", heading: "Work", selection: "" });
-    expect(result.contextText.split("\n")).toEqual(["Delete this order?", "Orders", "Order #4821 refunded", "Work 3"]);
-  });
-
-  test("leaves out scripts, hidden and aria-hidden content, and secrets", () => {
-    const { contextText } = read(`<main>
-      <script>var token = 1;</script><style>.a{}</style><noscript>enable js</noscript><svg><text>icon</text></svg>
-      <p aria-hidden="true">decor</p><p style="display:none">gone</p><p style="visibility:hidden">invisible</p>
-      <input value="Ada"><input type="password" value="hunter2"><input autocomplete="cc-number" value="4242"><input name="api_secret" value="sk_1">
-      <iframe src="https://other.test"></iframe><p>Shown</p></main>`);
-    expect(contextText).toContain("Ada");
-    expect(contextText).toContain("Shown");
-    for (const leaked of ["token", ".a{}", "enable js", "icon", "decor", "gone", "invisible", "hunter2", "4242", "sk_1"]) expect(contextText).not.toContain(leaked);
-  });
-
-  test("starts a long list at the rows on screen", () => {
-    const rows = Array.from({ length: 400 }, (_, i) => `<p data-y="${(i - 300) * 60}" data-h="60">Row ${i}</p>`).join("");
-    const measured = new Set<Element>();
-    const { contextText } = read(rows, () => {
-      for (const p of document.querySelectorAll("p")) Object.defineProperty(p, "dataset", { get() { measured.add(this); return { y: this.getAttribute("data-y"), h: "60" }; } });
-    });
-    expect(contextText.split("\n")).toEqual(Array.from({ length: 10 }, (_, i) => `Row ${300 + i}`));
-    expect(measured.size).toBeLessThan(120);
-  });
-
-  test("puts the selection first and stays within the cap", () => {
-    const { contextText, selection } = read(`<textarea>alpha beta gamma</textarea>${"<p>long line of text to fill the page</p><p>another line</p>".repeat(400)}`, () => {
-      const area = document.querySelector("textarea")!;
-      area.focus();
-      area.setSelectionRange(6, 10);
-    });
-    expect(selection).toBe("beta");
-    expect(contextText.startsWith("Selected text: beta\n")).toBe(true);
-    expect(contextText.length).toBeLessThanOrEqual(DOM_CONTEXT_MAX);
-    expect(contextText.length).toBeGreaterThan(DOM_CONTEXT_MAX - 100);
   });
 });
 
@@ -209,19 +133,18 @@ const image = (width: number, height: number): FakeImage => ({
 });
 
 type Sent = [string, any];
-function contents(answer: () => unknown = () => null) {
+function contents() {
   const sent: Sent[] = [];
-  const scripts: string[] = [];
-  const captures: object[] = [];
-  const self = {
-    sent, scripts, captures,
-    isDestroyed: () => false, getZoomFactor: () => 1,
+  /** Every attempt to read or picture the page itself. */
+  const reads: string[] = [];
+  return {
+    sent, reads,
+    isDestroyed: () => false,
     send: (channel: string, payload: unknown) => { sent.push([channel, structuredClone(payload)]); },
-    executeJavaScript: async (code: string) => { scripts.push(`main:${code}`); return answer(); },
-    executeJavaScriptInIsolatedWorld: async (world: number, [{ code }]: [{ code: string }]) => { scripts.push(`${world}:${code}`); return answer(); },
-    capturePage: async (rect: { width: number; height: number }): Promise<FakeImage> => { captures.push(rect); return image(rect.width, rect.height); },
+    executeJavaScript: async () => { reads.push("script"); return { contextText: "Helm's own text" }; },
+    executeJavaScriptInIsolatedWorld: async () => { reads.push("script"); return { contextText: "Helm's own text" }; },
+    capturePage: async () => { reads.push("picture"); return image(400, 300); },
   };
-  return self;
 }
 function fakeWindow(id: number, page = contents()) {
   let destroyed = false;
@@ -238,14 +161,14 @@ afterAll(() => rmSync(dir, { recursive: true, force: true }));
 const shots = () => (existsSync(dir) ? readdirSync(dir) : []);
 
 interface HarnessOptions {
-  focused?: "main" | "popout";
-  tab?: boolean;
+  /** One of Helm's own windows (setup, the recorder panel) has focus. */
+  focused?: boolean;
   platform?: NodeJS.Platform;
-  page?: () => unknown;
   front?: () => Promise<ScreenPointHit | null>;
+  hit?: ScreenPointHit;
   helperAvailable?: boolean;
   screenGranted?: boolean;
-  frontmost?: () => Promise<{ appName?: string; windowTitle?: string }>;
+  frontmost?: () => Promise<FrontmostWindowInfo>;
   showThread?: (threadId: string) => boolean;
 }
 
@@ -270,20 +193,20 @@ afterEach(() => {
 });
 
 function harness(opts: HarnessOptions = {}) {
-  const main = fakeWindow(11, contents(opts.page));
-  const popout = fakeWindow(12, contents(opts.page));
+  const main = fakeWindow(11);
+  const own = fakeWindow(12);
   const popover = fakeWindow(99);
-  const tab = contents(opts.page);
+  const overlay = fakeWindow(98);
   const helperCalls: unknown[] = [];
   const helper = {
     available: opts.helperAvailable ?? true, trusted: true, stops: 0,
     front: async (extra: unknown) => { helperCalls.push(["front", extra]); return opts.front ? opts.front() : null; },
-    hit: async (x: number, y: number) => { helperCalls.push(["hit", x, y]); return { role: "AXRow", appName: "Mail", windowTitle: "Inbox", contextText: "Dana: quotes?", bounds: { x: 5, y: 5, width: 50, height: 20 } }; },
+    hit: async (x: number, y: number) => { helperCalls.push(["hit", x, y]); return opts.hit ?? { role: "AXRow", appName: "Mail", windowTitle: "Inbox", contextText: "Dana: quotes?", bounds: { x: 5, y: 5, width: 50, height: 20 } }; },
     permission: async () => true, stop() { this.stops++; }, dispose() {},
   };
   Object.assign(electron.BrowserWindow!, {
-    getFocusedWindow: () => (opts.focused === "main" ? main : opts.focused === "popout" ? popout : null),
-    getAllWindows: () => [main, popout, popover],
+    getFocusedWindow: () => (opts.focused ? own : null),
+    getAllWindows: () => [main, own, popover],
   });
   Object.assign(electron.screen!, { getCursorScreenPoint: () => ({ x: 400, y: 300 }), getDisplayNearestPoint: () => display, getDisplayMatching: () => display });
   electron.desktopCapturer!.getSources = async () => { sourceCalls++; return [{ display_id: "1", thumbnail: image(1600, 1000) }]; };
@@ -293,19 +216,18 @@ function harness(opts: HarnessOptions = {}) {
 
   const manager = new ScreenPointManager({
     mainWindow: () => main as never, preloadPath: "/x/preload.cjs", platform: opts.platform ?? "darwin", helper: helper as never, screenshotDir: dir,
-    isShellWindow: (win) => win === popout as never,
-    surfaces: () => (opts.tab ? [{ window: main as never, contents: tab as never, viewBounds: { x: 200, y: 40, width: 1000, height: 760 }, tabId: 7, appId: "app_admin", appName: "Admin", title: "Orders", url: "https://admin.test/orders" }] : []),
     showThread: opts.showThread ?? (() => {}),
     frontmostWindow: opts.frontmost ?? (async () => ({})),
   });
   managers.push(manager);
-  (manager as unknown as { createPointWindow: (s: unknown, b: unknown, kind: string) => FakeWindow }).createPointWindow = (_s, _b, kind) => (kind === "popover" ? popover : fakeWindow(98));
+  (manager as unknown as { createPointWindow: (s: unknown, b: unknown, kind: string) => FakeWindow }).createPointWindow = (_s, _b, kind) => (kind === "popover" ? popover : overlay);
   // The pages load at once: their state arrives as `screenPointState` events.
   (manager as unknown as { setState: (win: FakeWindow | undefined, state: unknown) => void }).setState = (win, state) => win?.webContents.send(EVENTS.screenPointState, state);
   const states = () => popover.webContents.sent.filter(([channel]) => channel === EVENTS.screenPointState).map(([, state]) => state as PointPopoverState);
   const invoke = (op: string, extra: object = {}) => manager.handleInvoke(popover.webContents as never, { op, ...extra }) as Promise<{ ok: boolean } | undefined>;
+  const pointer = (op: string, extra: object = {}) => manager.handleInvoke(overlay.webContents as never, { op, ...extra });
   return {
-    manager, main, popout, popover, tab, helper, helperCalls, states, invoke,
+    manager, main, own, popover, helper, helperCalls, states, invoke, pointer,
     state: () => states().at(-1)!,
     settled: () => until(() => !states().at(-1)!.capturing),
     submits: () => main.webContents.sent.filter(([channel]) => channel === EVENTS.pointAskSubmit).map(([, payload]) => payload as DesktopPointAskSubmit),
@@ -313,41 +235,17 @@ function harness(opts: HarnessOptions = {}) {
 }
 
 const slackFront: ScreenPointHit = {
-  appName: "Slack", bundleId: "com.slack", pid: 5, windowId: 77, windowTitle: "#ops - Slack", role: "AXWindow",
+  appName: "Slack", bundleId: "com.slack", pid: 5, windowTitle: "#ops - Slack", role: "AXWindow",
   bounds: { x: 200, y: 100, width: 900, height: 700 }, contextText: "Dana: can you reply?",
 };
 
 describe("⌘J attaches what is on screen", () => {
-  test("a focused Helm Web App tab: visible text + capturePage, read in the isolated world", async () => {
-    const h = harness({ focused: "main", tab: true, page: () => ({ title: "Orders", url: "https://admin.test/orders?id=1", contextText: "Order #1", selection: "" }) });
-    expect(await h.manager.start()).toEqual({ ok: true });
-    // The composer is up before anything was read.
-    expect(h.states()[0]).toMatchObject({ kind: "plain", capturing: true });
-    await h.settled();
-    expect(h.state()).toMatchObject({ kind: "screen", appLabel: "Admin", snippet: "Orders", summary: 'Admin · "Orders"', clearable: true, thumb: "data:image/png;base64,64x40" });
-    expect(h.tab.scripts).toHaveLength(1);
-    expect(h.tab.scripts[0]).toStartWith("1999:");
-    expect(h.tab.captures).toEqual([{ x: 0, y: 0, width: 1000, height: 760 }]);
-    expect(h.main.webContents.scripts).toEqual([]);
-    expect(h.helperCalls).toEqual([]);
-    expect(sourceCalls).toBe(0);
-
-    expect(await h.invoke("send", { text: "Refund it" })).toEqual({ ok: true });
-    const [sent] = h.submits();
-    expect(sent!.target).toEqual({
-      kind: "screen", source: "helm-tab", bounds: { x: 300, y: 90, width: 1000, height: 760 }, appName: "Admin", windowTitle: "Orders", contextText: "Order #1",
-      tabId: 7, appId: "app_admin", url: "https://admin.test/orders?id=1",
-    });
-    expect(new Uint8Array(sent!.screenshot!.bytes!)).toEqual(PNG);
-    expect(sent!.screenshot).not.toHaveProperty("thumbDataUrl");
-  });
-
   test("a composer opened for a web page reads nothing on screen", async () => {
-    const h = harness({ focused: "main", tab: true, page: () => ({ contextText: "private" }), front: async () => slackFront });
+    const h = harness({ front: async () => slackFront });
     expect(await h.manager.start({ readScreen: false })).toEqual({ ok: true });
     await Bun.sleep(30);
     expect(h.state()).toMatchObject({ kind: "plain", capturing: false });
-    expect([h.tab.scripts, h.tab.captures, h.main.webContents.scripts, h.helperCalls, sourceCalls, shots()]).toEqual([[], [], [], [], 0, []]);
+    expect([h.helperCalls, sourceCalls, shots()]).toEqual([[], 0, []]);
     await h.invoke("send", { text: "Hello" });
     expect(h.submits()[0]!.target).toBeUndefined();
   });
@@ -367,29 +265,97 @@ describe("⌘J attaches what is on screen", () => {
     expect(h.popover.isDestroyed()).toBe(true);
   });
 
-  test("Helm's own page, in the main window and in a pop-out", async () => {
-    for (const focused of ["main", "popout"] as const) {
-      const h = harness({ focused, page: () => ({ title: "Helm", heading: "Work", contextText: "To do 4" }) });
-      await h.manager.start();
+  /** Nothing attached, nothing pictured, nothing read from Helm's pages, and the question goes out plain. */
+  const expectNothing = async (h: ReturnType<typeof harness>) => {
+    expect(h.state()).toMatchObject({ kind: "plain", appLabel: "Ask Helm", summary: "", snippet: "" });
+    expect(h.state().thumb).toBeUndefined();
+    expect([sourceCalls, shots(), h.own.webContents.reads, h.main.webContents.reads]).toEqual([0, [], [], []]);
+    expect(await h.invoke("send", { text: "Hello" })).toEqual({ ok: true });
+    expect(Object.keys(h.submits()[0]!).sort()).toEqual(["sessionId", "text"]);
+  };
+
+  test("over a window of Helm's own (setup, the recorder panel) there is no context and no screenshot", async () => {
+    const named = async () => ({ pid: process.pid, appName: "Helm", windowTitle: "Set Up Helm" });
+    const cases: HarnessOptions[] = [
+      { focused: true, front: async () => ({ helm: true }) },
+      { focused: true, front: async () => slackFront }, // a floating panel over another app
+      { focused: true, helperAvailable: false, frontmost: named },
+      { focused: true, front: async () => { throw new ScreenPointHelperError("timeout", "Slow."); }, frontmost: named },
+      { focused: true, platform: "linux", helperAvailable: false, frontmost: named },
+      { focused: true, platform: "win32", helperAvailable: false },
+      // In front without Electron calling it focused.
+      { front: async () => ({ helm: true }) },
+      { helperAvailable: false, frontmost: named },
+      { front: async () => { throw new ScreenPointHelperError("timeout", "Slow."); }, frontmost: named },
+      { front: async () => { throw new ScreenPointHelperError("bad_cmd", "Unknown cmd."); }, hit: { helm: true }, frontmost: named },
+      { helperAvailable: false, frontmost: async () => ({ pid: process.pid, appName: "Helm", windowTitle: "Helm Point & Ask" }) }, // the composer above it
+      { platform: "linux", helperAvailable: false, frontmost: named },
+    ];
+    for (const opts of cases) {
+      const h = harness(opts);
+      expect(await h.manager.start()).toEqual({ ok: true });
       await h.settled();
-      expect(h.state()).toMatchObject({ kind: "screen", appLabel: "Helm", summary: "Helm · Work", icon: "helm" });
-      const page = h[focused].webContents;
-      expect(page.scripts[0]).toStartWith("main:");
-      expect(page.captures).toHaveLength(1);
+      await expectNothing(h);
       h.manager.closeSession("closed");
     }
   });
 
-  test("another app through the helper: its text and a crop of its window", async () => {
+  test("pointing at a window of Helm's own finds nothing to pick", async () => {
+    for (const opts of [{ hit: { helm: true } }, { platform: "linux", helperAvailable: false }] satisfies HarnessOptions[]) {
+      const h = harness({ focused: true, front: async () => ({ helm: true }), ...opts });
+      await h.manager.start();
+      await h.settled();
+      await h.invoke("point");
+      const found = await h.pointer("hit", { x: 400, y: 300 }) as Record<string, unknown>;
+      expect(found).not.toHaveProperty("token");
+      expect(found).not.toHaveProperty("appLabel");
+      expect(await h.pointer("select", { token: 1 })).toEqual({ ok: false });
+      await h.pointer("cancel");
+      await expectNothing(h);
+      h.manager.closeSession("closed");
+    }
+  });
+
+  test("pointing at another app: its element, or a region named after it, with a crop of the screen", async () => {
     const h = harness({ front: async () => slackFront });
     await h.manager.start();
     await h.settled();
+    await h.invoke("point");
+    const { token, appLabel } = await h.pointer("hit", { x: 10, y: 10 }) as { token: number; appLabel: string };
+    expect(appLabel).toBe("Mail");
+    crops.length = 0;
+    expect(await h.pointer("select", { token })).toEqual({ ok: true });
+    expect(crops).toEqual([{ x: 5, y: 5, width: 50, height: 20 }]);
+    await h.invoke("send", { text: "Who?" });
+    expect(h.submits()[0]).toMatchObject({ target: { kind: "element", source: "os", appName: "Mail", contextText: "Dana: quotes?" }, screenshot: { width: 50, height: 20 } });
+    h.manager.closeSession("closed");
+
+    const region = harness({ front: async () => slackFront });
+    await region.manager.start();
+    await region.settled();
+    await region.invoke("point");
+    crops.length = 0;
+    expect(await region.pointer("select-region", { rect: { x: 20, y: 30, width: 300, height: 200 } })).toEqual({ ok: true });
+    expect(crops).toEqual([{ x: 20, y: 30, width: 300, height: 200 }]);
+    await region.invoke("send", { text: "What is this?" });
+    expect(region.submits()[0]!.target).toEqual({ kind: "region", source: "region", bounds: { x: 20, y: 30, width: 300, height: 200 }, appName: "Mail", windowTitle: "Inbox" });
+  });
+
+  test("another app through the helper: its text and a crop of its window", async () => {
+    const h = harness({ front: async () => slackFront });
+    expect(await h.manager.start()).toEqual({ ok: true });
+    // The composer is up before anything was read.
+    expect(h.states()[0]).toMatchObject({ kind: "plain", capturing: true });
+    await h.settled();
     expect(h.helperCalls).toEqual([["front", { helmPid: process.pid, ignoreWindowIds: [99] }]]);
     expect(h.helper.stops).toBeGreaterThan(0);
-    expect(h.state()).toMatchObject({ kind: "screen", appLabel: "Slack", summary: 'Slack · "#ops"', icon: "chat" });
+    expect(h.state()).toMatchObject({ kind: "screen", appLabel: "Slack", snippet: "#ops", summary: 'Slack · "#ops"', icon: "chat", clearable: true, thumb: "data:image/png;base64,64x40" });
     expect(crops).toEqual([{ x: 200, y: 100, width: 900, height: 700 }]);
     await h.invoke("send", { text: "Draft a reply" });
-    expect(h.submits()[0]).toMatchObject({ target: { source: "os", contextText: "Dana: can you reply?" }, screenshot: { width: 900, height: 700 } });
+    const [sent] = h.submits();
+    expect(sent).toMatchObject({ target: { source: "os", contextText: "Dana: can you reply?" }, screenshot: { width: 900, height: 700 } });
+    expect(new Uint8Array(sent!.screenshot!.bytes!)).toEqual(PNG);
+    expect(sent!.screenshot).not.toHaveProperty("thumbDataUrl");
   });
 
   test("without Accessibility there is still a named window and its screenshot; without Screen Recording, no capture at all", async () => {
@@ -410,13 +376,6 @@ describe("⌘J attaches what is on screen", () => {
     expect(denied.state().thumb).toBeUndefined();
   });
 
-  test("the helper says Helm is in front: read Helm's page", async () => {
-    const h = harness({ front: async () => ({ helm: true, windowId: 11 }), page: () => ({ heading: "Chat", contextText: "hello" }) });
-    await h.manager.start();
-    await h.settled();
-    expect(h.state().summary).toBe("Helm · Chat");
-  });
-
   test("an older helper falls back to what is under the cursor; a missing one to the frontmost app", async () => {
     const old = harness({ front: async () => { throw new ScreenPointHelperError("bad_cmd", "Unknown cmd."); } });
     await old.manager.start();
@@ -425,14 +384,20 @@ describe("⌘J attaches what is on screen", () => {
     expect(old.state().summary).toBe('Mail · "Inbox"');
     expect(crops).toEqual([{ x: 0, y: 0, width: 1600, height: 1000 }]); // the element's bounds are not the window's
 
-    const missing = harness({ helperAvailable: false, frontmost: async () => ({ appName: "Finder", windowTitle: "Downloads" }) });
+    const missing = harness({ helperAvailable: false, frontmost: async () => ({ pid: process.pid + 1, appName: "Finder", windowTitle: "Downloads" }) });
     await missing.manager.start();
     await missing.settled();
     expect(missing.state().summary).toBe('Finder · "Downloads"');
   });
 
+  test("the front app as macOS prints it: process id, name and title, each left out when unknown", () => {
+    expect(parseFrontmostWindowOutput("42\nFinder\nDownloads")).toEqual({ pid: 42, appName: "Finder", windowTitle: "Downloads" });
+    expect(parseFrontmostWindowOutput("42\nFinder\n")).toEqual({ pid: 42, appName: "Finder" });
+    expect(parseFrontmostWindowOutput("missing value\nFinder\nmissing value")).toEqual({ appName: "Finder" });
+  });
+
   test("Linux: never opens the Wayland screen picker, and ignores the composer's own window", async () => {
-    const x11 = harness({ platform: "linux", frontmost: async () => ({ windowTitle: "Helm Point & Ask" }) });
+    const x11 = harness({ platform: "linux", frontmost: async () => ({ pid: process.pid, windowTitle: "Helm Point & Ask" }) });
     await x11.manager.start();
     await x11.settled();
     expect(sourceCalls).toBe(1);

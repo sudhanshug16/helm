@@ -23,11 +23,11 @@ import {
 } from "../lib/point-geometry";
 import { buildPointChatSnapshot, fileUrl, reservedHotkeys } from "../lib/point-ask";
 import { MessageRow } from "../components/ThreadMessages";
-import { buildDomHitScript, POINT_MARKDOWN_JS, POINT_OVERLAY_HTML, POINT_POPOVER_HTML } from "../../electron/screen-point-html";
+import { POINT_MARKDOWN_JS, POINT_OVERLAY_HTML, POINT_POPOVER_HTML } from "../../electron/screen-point-html";
 
 installMockElectron();
 const {
-  ScreenPointManager, pointShortcutCollision, parseMediaSourceWindowId, safeExternalUrl, sanitizeChatSnapshot, targetFromDomHit, targetFromOsHit,
+  ScreenPointManager, pointShortcutCollision, parseMediaSourceWindowId, safeExternalUrl, sanitizeChatSnapshot, targetFromOsHit,
   COMPOSE_SIZE, CHAT_SIZE,
 } = await import("../../electron/screen-point");
 
@@ -109,8 +109,8 @@ describe("ScreenPointHelper protocol", () => {
       hit: { appName: "Slack", pid: 501, role: "AXGroup", value: "I'll write back to all three", bounds: { x: 412, y: 388, width: 640, height: 56 } },
     });
     expect((hit as unknown as { hit: Record<string, unknown> }).hit.title).toBeUndefined(); // blank strings dropped
-    expect(parseScreenPointLine('{"id":5,"ok":true,"hit":{"helm":true,"pid":9,"windowId":77}}')).toEqual({
-      kind: "response", id: 5, ok: true, hit: { helm: true, windowId: 77 },
+    expect(parseScreenPointLine('{"id":5,"ok":true,"hit":{"helm":true}}')).toEqual({
+      kind: "response", id: 5, ok: true, hit: { helm: true },
     });
     expect(parseScreenPointLine('{"id":6,"ok":true,"hit":null}')).toEqual({ kind: "response", id: 6, ok: true, hit: null });
   });
@@ -350,108 +350,15 @@ describe("<helm_point_context>", () => {
 });
 
 describe("Point targets + mini-chat state", () => {
-  const surface = { kind: "tab" as const, rect: { x: 100, y: 80, width: 1200, height: 700 }, tabId: 7, appId: "app_admin", appName: "Admin", title: "Orders", url: "https://admin.acme.test/orders" };
-
-  test("DOM hits map viewport CSS px → screen points (zoom aware, clipped to the tab)", () => {
-    const target = targetFromDomHit({
-      rect: { x: 10, y: 20, width: 2000, height: 40 }, role: "row", title: "", snippet: "Order #4821", contextText: "Element text:\nOrder #4821",
-      docTitle: "Orders — Admin", url: "https://admin.acme.test/orders?id=4821",
-    }, surface, 1.25)!;
-    expect(target).toMatchObject({
-      kind: "element", source: "helm-tab", tabId: 7, appId: "app_admin", appName: "Admin", url: "https://admin.acme.test/orders?id=4821",
-      windowTitle: "Orders — Admin", role: "row", snippet: "Order #4821",
-    });
-    expect(target.bounds).toEqual({ x: 112.5, y: 105, width: 1187.5, height: 50 });
-    const shell = targetFromDomHit({ rect: { x: 0, y: 0, width: 50, height: 20 }, role: "button", snippet: "Create task", url: "file:///index.html" }, { kind: "shell", rect: surface.rect });
-    expect(shell).toMatchObject({ source: "helm-shell", appName: "Helm" });
-    expect(shell?.url).toBeUndefined();
-    expect(shell?.tabId).toBeUndefined();
-    expect(targetFromDomHit(null, surface)).toBeUndefined();
-    expect(targetFromDomHit({ rect: { x: 5000, y: 5000, width: 10, height: 10 } }, surface)).toBeUndefined();
-  });
-
-  test("OS hits need bounds; the DOM hit-test script is valid JS that never reads password values", () => {
+  test("OS hits need bounds; the overlay and composer keep their look and wording", () => {
     expect(targetFromOsHit({ role: "AXButton" })).toBeUndefined();
     expect(targetFromOsHit({ role: "AXButton", appName: "Calendar", title: "Launch review", bounds: { x: 1, y: 2, width: 3, height: 4 } }))
       .toMatchObject({ kind: "element", source: "os", appName: "Calendar", title: "Launch review" });
-    const script = buildDomHitScript(10.4, 20.6);
-    expect(() => new Function(`return ${script};`)).not.toThrow();
-    expect(script).toContain("const X = 10, Y = 21");
-    expect(script).toContain("password|hidden");
-    expect(buildDomHitScript(Number.NaN, 1)).toContain("const X = -1");
     expect(POINT_OVERLAY_HTML).toContain("border: 1.5px solid var(--hl)");
     expect(POINT_OVERLAY_HTML).toContain("cubic-bezier(0.22, 1, 0.36, 1)");
     expect(POINT_POPOVER_HTML).toContain("Ask anything about this&#x2026;");
     expect(POINT_POPOVER_HTML).toContain("Open in Ardia");
     expect(POINT_POPOVER_HTML).toContain("border-radius: 18px");
-  });
-
-  test("DOM hit-test captures surrounding item and Before/After through nested wrapper divs", () => {
-    type Rect = { left: number; top: number; width: number; height: number };
-    class FakeEl {
-      parentElement: FakeEl | null = null;
-      children: FakeEl[] = [];
-      value = "";
-      type = "";
-      constructor(public tagName: string, public className = "", public ownText = "", public attrs: Record<string, string> = {}, public rect: Rect = { left: 0, top: 0, width: 600, height: 40 }) {}
-      add(...kids: FakeEl[]) { for (const k of kids) { k.parentElement = this; this.children.push(k); } return this; }
-      get childElementCount() { return this.children.length; }
-      get innerText(): string { return this.children.length ? this.children.map((c) => c.innerText).filter(Boolean).join("\n") : this.ownText; }
-      get textContent() { return this.innerText; }
-      get previousElementSibling(): FakeEl | null { const sib = this.parentElement?.children; return sib ? sib[sib.indexOf(this) - 1] ?? null : null; }
-      get nextElementSibling(): FakeEl | null { const sib = this.parentElement?.children; return sib ? sib[sib.indexOf(this) + 1] ?? null : null; }
-      getBoundingClientRect() { return this.rect; }
-      getAttribute(k: string) { return this.attrs[k] ?? null; }
-      hasAttribute(k: string) { return k in this.attrs; }
-      closest(sel: string) { let n: FakeEl | null = this; while (n) { if (n.tagName.toLowerCase() === sel) return n; n = n.parentElement; } return null; }
-    }
-    const el = (tag: string, cls = "", text = "", attrs: Record<string, string> = {}) => new FakeEl(tag, cls, text, attrs);
-    const run = (body: FakeEl, target: FakeEl) => {
-      const doc = { body, documentElement: new FakeEl("HTML"), title: "Feed", elementFromPoint: () => target, getSelection: () => ({ toString: () => "" }) };
-      const fn = new Function("document", "innerWidth", "innerHeight", "location", `return ${buildDomHitScript(100, 100)};`);
-      return fn(doc, 1000, 800, { href: "https://app.example/feed" }) as { contextText: string; role: string };
-    };
-
-    // A virtualized feed: each entry is row > inner > content > [author, body > p]; the pointed <p> has no siblings.
-    const bodyEl = el("BODY");
-    const feed = el("DIV", "feed", "", { "aria-label": "Team feed" });
-    feed.rect = { left: 0, top: 0, width: 1000, height: 3000 };
-    bodyEl.add(feed);
-    const msgs = [["Ana", "Kickoff notes are up"], ["Ben", "Reviewed the draft"], ["Cy", "Can we ship Friday?"], ["Dee", "Friday works for me"], ["Eli", "I will update the plan"], ["Fay", "Thanks all"]];
-    let target!: FakeEl;
-    for (const [who, what] of msgs) {
-      const p = el("P", "", what);
-      feed.add(el("DIV", "row").add(el("DIV", "inner").add(el("DIV", "content").add(el("SPAN", "author", who!), el("DIV", "body").add(p)))));
-      if (who === "Cy") target = p;
-    }
-    const pw = el("INPUT"); pw.type = "password"; pw.value = "hunter2";
-    feed.add(pw);
-    const hit = run(bodyEl, target);
-    const ctx = hit.contextText;
-    expect(ctx).toContain("Element text:\nCan we ship Friday?");
-    expect(ctx).toContain("Surrounding item:\nCy\nCan we ship Friday?");
-    expect(ctx).toContain("Before:\n- Ana Kickoff notes are up\n- Ben Reviewed the draft");
-    expect(ctx).toContain("After:\n- Dee Friday works for me\n- Eli I will update the plan\n- Fay Thanks all");
-    expect(ctx).toContain("Inside: Team feed");
-    expect(ctx).not.toContain("hunter2");
-    expect(ctx.indexOf("Before:")).toBeLessThan(ctx.indexOf("After:"));
-
-    // Semantic list items nested inside a classless wrapper: neighbours come from the <li> level.
-    const body2 = el("BODY");
-    const list = el("UL");
-    list.rect = { left: 0, top: 0, width: 1000, height: 3000 };
-    body2.add(el("DIV").add(list));
-    let button!: FakeEl;
-    for (const name of ["Fix login bug", "Add dark mode", "Bump deps"]) {
-      const b = el("BUTTON", "", "Open", { "aria-label": `Open ${name}` });
-      list.add(el("LI").add(el("DIV").add(el("DIV").add(el("SPAN", "", name), b))));
-      if (name === "Add dark mode") button = b;
-    }
-    const hit2 = run(body2, button);
-    expect(hit2.role).toBe("button");
-    expect(hit2.contextText).toContain("Surrounding item:\nAdd dark mode\nOpen");
-    expect(hit2.contextText).toContain("Before:\n- Fix login bug Open");
-    expect(hit2.contextText).toContain("After:\n- Bump deps Open");
   });
 
   test("mini-chat snapshot: question without its block, live stream, tool status, waiting and failures", () => {

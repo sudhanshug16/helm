@@ -3,18 +3,15 @@
  * you are in.
  *
  * Flow:
- * 1. A global hotkey (default `CommandOrControl+J`), the Command Palette or a tray menu calls
+ * 1. A global hotkey (default `CommandOrControl+J`), the menu bar item or "Try it" in Settings calls
  *    {@link ScreenPointManager.start}: the floating composer opens at once (a non-activating panel on
- *    macOS, so the app you were in stays active) and what you were looking at is attached behind it:
- *    - a Helm window: the visible Browser / Web App tab, else Helm's own UI (visible DOM text + `capturePage`);
- *    - another app: its front window (`helm-screen-point front` on macOS), cropped from a screen capture.
+ *    macOS, so the app you were in stays active) and what you were looking at is attached behind it: the front
+ *    window of another app (`helm-screen-point front` on macOS), cropped from a screen capture. Over a window of
+ *    Helm's own (setup, the recorder panel) nothing is attached.
  *    The composer's × drops that context. Nothing leaves this computer until a question is sent.
  * 2. "Point at screen" replaces it with something specific: a transparent, content-protected overlay
- *    covers the display. Hovering hit-tests what is under the cursor:
- *    - macOS: the on-demand `helm-screen-point` Accessibility helper (`screen-point-helper.ts`),
- *      which also reports when the topmost window is Helm's own;
- *    - Helm windows (any OS): the live DOM of the visible Browser / Web App tab (isolated world) or
- *      the shell, so in-Helm snapping works on Linux / Windows and without Accessibility.
+ *    covers the display. On macOS, hovering hit-tests what is under the cursor with the on-demand
+ *    `helm-screen-point` Accessibility helper (`screen-point-helper.ts`); Helm's own windows are never a target.
  *    Click snaps to the highlighted element; a drag > 8px selects any rectangle instead.
  * 3. On selection the highlight stays anchored (click-through), a cropped screenshot is saved, and
  *    a floating composer opens below it (clamped to the work area). Enter hands the question to
@@ -41,20 +38,17 @@ import {
 } from "../src/lib/point-context";
 import {
   composeCardHeight, intersectRect, placePopover, POINT_CHAT_CARD, POINT_COMPOSE_CARD, POINT_POPOVER_GAP, popoverWindowSize,
-  rectContains, resizePopover, toLocalRect, type PopoverPlacement,
+  resizePopover, toLocalRect, type PopoverPlacement,
 } from "../src/lib/point-geometry";
 import { formatAcceleratorLabel, isSingleModifierShortcut, shortcutsCollide } from "../src/lib/shortcut-recorder";
 import { EVENTS } from "./channels";
 import { diag } from "./diagnostics";
 import { detectFrontmostWindow, type FrontmostWindowInfo } from "./dictation";
 import { preventPanelActivation } from "./mac-panel";
-import { buildDomHitScript, buildDomScreenContextScript, POINT_OVERLAY_HTML, POINT_POPOVER_HTML } from "./screen-point-html";
+import { POINT_OVERLAY_HTML, POINT_POPOVER_HTML } from "./screen-point-html";
 import { normalizeBounds, ScreenPointHelper, ScreenPointHelperError, findScreenPointBinary, type ScreenPointElementHit } from "./screen-point-helper";
 import { dataDir } from "./pods";
 
-/** Isolated JS world for DOM hit-tests inside web pages (page scripts cannot see or spoof it). */
-const POINT_WORLD_ID = 1999;
-const DOM_HIT_TIMEOUT_MS = 450;
 /** How long Enter waits for the screen context that is still being read. */
 const AUTO_CAPTURE_SEND_WAIT_MS = 1200;
 const POPOVER_TITLE = "Helm Point & Ask";
@@ -83,27 +77,12 @@ export function parseMediaSourceWindowId(id: string | undefined): number | undef
   return match ? Number(match[1]) : undefined;
 }
 
-/** A Helm surface the DOM hit-test ran on (screen rect in DIP). */
-export interface PointSurfaceInfo {
-  kind: "tab" | "shell";
-  rect: PointRect;
-  tabId?: number;
-  appId?: string;
-  appName?: string;
-  title?: string;
-  url?: string;
-}
-
 const text = (value: unknown, max = 600): string | undefined => {
   if (typeof value !== "string") return undefined;
   const trimmed = value.trim();
   if (!trimmed) return undefined;
   return trimmed.length > max ? `${trimmed.slice(0, max - 1)}…` : trimmed;
 };
-
-function hostOf(url: string | undefined): string | undefined {
-  try { return url ? new URL(url).hostname.replace(/^www\./, "") || undefined : undefined; } catch { return undefined; }
-}
 
 /** Links from the mini-chat open in the default browser only when they are plain web / mail URLs. */
 export function safeExternalUrl(raw: unknown): string | undefined {
@@ -114,59 +93,6 @@ export function safeExternalUrl(raw: unknown): string | undefined {
   } catch {
     return undefined;
   }
-}
-
-/** DOM hit-test result (viewport CSS px) → screen-space target, clipped to the surface. */
-export function targetFromDomHit(raw: unknown, surface: PointSurfaceInfo, zoom = 1): PointTarget | undefined {
-  if (!raw || typeof raw !== "object") return undefined;
-  const value = raw as Record<string, unknown>;
-  const rect = normalizeBounds(value.rect);
-  if (!rect) return undefined;
-  const z = Number.isFinite(zoom) && zoom > 0 ? zoom : 1;
-  const bounds = intersectRect(
-    { x: surface.rect.x + rect.x * z, y: surface.rect.y + rect.y * z, width: rect.width * z, height: rect.height * z },
-    surface.rect,
-  );
-  if (bounds.width < 2 || bounds.height < 2) return undefined;
-  const shellUi = surface.kind === "shell";
-  const url = shellUi ? undefined : text(value.url, 2000) ?? surface.url;
-  const docTitle = text(value.docTitle, 300);
-  return {
-    kind: "element",
-    source: shellUi ? "helm-shell" : "helm-tab",
-    bounds,
-    appName: shellUi ? "Helm" : surface.appName ?? hostOf(url) ?? docTitle ?? "Helm Browser",
-    ...((docTitle ?? surface.title) && { windowTitle: docTitle ?? surface.title }),
-    ...(text(value.role, 60) && { role: text(value.role, 60) }),
-    ...(text(value.title) && { title: text(value.title) }),
-    ...(text(value.snippet, 120) && { snippet: text(value.snippet, 120) }),
-    ...(text(value.contextText, 6000) && { contextText: text(value.contextText, 6000) }),
-    ...(!shellUi && surface.tabId !== undefined && { tabId: surface.tabId }),
-    ...(!shellUi && surface.appId && { appId: surface.appId }),
-    ...(url && { url }),
-  };
-}
-
-/** {@link buildDomScreenContextScript} result → the whole surface as a target (the page may not have answered). */
-export function targetFromDomScreen(raw: unknown, surface: PointSurfaceInfo): PointTarget {
-  const value = raw && typeof raw === "object" ? raw as Record<string, unknown> : {};
-  const shellUi = surface.kind === "shell";
-  const url = shellUi ? undefined : text(value.url, 2000) ?? surface.url;
-  const title = shellUi ? text(value.heading, 80) : text(value.title, 300) ?? text(surface.title, 300);
-  const snippet = text(value.selection, 120)?.replace(/\s+/g, " ");
-  const contextText = text(value.contextText, 6000);
-  return {
-    kind: "screen",
-    source: shellUi ? "helm-shell" : "helm-tab",
-    bounds: surface.rect,
-    appName: shellUi ? "Helm" : surface.appName ?? hostOf(url) ?? "Helm Browser",
-    ...(title && { windowTitle: title }),
-    ...(snippet && { snippet }),
-    ...(contextText && { contextText }),
-    ...(!shellUi && surface.tabId !== undefined && { tabId: surface.tabId }),
-    ...(!shellUi && surface.appId && { appId: surface.appId }),
-    ...(url && { url }),
-  };
 }
 
 /** The front window of another app → a screen target; `display` stands in when its bounds are unknown. */
@@ -230,18 +156,12 @@ export function sanitizeChatSnapshot(raw: unknown, sessionId: string): PointChat
 
 /* --------------------------------- manager -------------------------------- */
 
-interface Surface extends PointSurfaceInfo {
-  window: BrowserWindow;
-  contents: WebContents;
-}
-
 interface Resolved {
   target?: PointTarget;
-  surface?: Surface;
   hint?: PointHoverResult["hint"];
 }
 
-interface Selection { target: PointTarget; surface?: Surface; screenshot?: PointScreenshot }
+interface Selection { target: PointTarget; screenshot?: PointScreenshot }
 
 /** One background read of the screen the composer opened over. */
 interface AutoCapture {
@@ -257,7 +177,7 @@ interface PointSession {
   popover?: BrowserWindow;
   /** Helm window that had focus when pointing started (refocused on cancel). */
   helmWindowAtStart?: BrowserWindow;
-  hits: Map<number, { target: PointTarget; surface?: Surface }>;
+  hits: Map<number, PointTarget>;
   nextToken: number;
   selected?: Selection;
   /** The screen is still being read. Cleared by pointing, × and sending, after which late results are dropped. */
@@ -281,13 +201,6 @@ export interface ScreenPointManagerOptions {
   mainWindow: () => BrowserWindow | undefined;
   /** Show the chat in Ardia. */
   showThread: (threadId: string) => void;
-  /** Visible Helm tab views. */
-  surfaces?: () => Array<{
-    window: BrowserWindow; contents: WebContents; viewBounds: PointRect;
-    tabId: number; appId?: string; appName?: string; title: string; url: string;
-  }>;
-  /** Popped-out Helm section windows: like the main window, their own page is Helm UI. */
-  isShellWindow?: (win: BrowserWindow) => boolean;
   /** Frontmost app + window title when the macOS helper cannot tell (tests replace it). */
   frontmostWindow?: (platform: NodeJS.Platform) => Promise<FrontmostWindowInfo>;
   /** `dist-electron/screen-point-preload.cjs`. */
@@ -702,7 +615,7 @@ export class ScreenPointManager {
     if (this.session !== session || session.selected) return {};
     if (!found.target) return found.hint ? { hint: found.hint } : {};
     const token = session.nextToken++;
-    session.hits.set(token, { target: found.target, ...(found.surface && { surface: found.surface }) });
+    session.hits.set(token, found.target);
     for (const key of session.hits.keys()) {
       if (session.hits.size <= 24) break;
       session.hits.delete(key);
@@ -719,24 +632,19 @@ export class ScreenPointManager {
     };
   }
 
-  /** What is under a global point: Helm DOM, an OS element, or nothing (+ a hint). */
+  /** What is under a global point: an OS element, or nothing (+ a hint). Never a window of Helm's own. */
   private async resolveAt(session: PointSession, point: { x: number; y: number }): Promise<Resolved> {
     if (this.isMac && this.helper.available) {
       try {
         const hit = await this.helper.hit(point.x, point.y, { helmPid: process.pid, ignoreWindowIds: this.ownWindowIds(session) });
-        if (!hit) return {};
-        if (hit.helm) return (await this.helmHit(this.windowById(hit.windowId), point)) ?? {};
+        if (!hit || hit.helm) return {};
         const target = targetFromOsHit(hit);
         return target ? { target } : {};
       } catch (error) {
         if (error instanceof ScreenPointHelperError && error.code === "not_trusted") return { hint: "accessibility" };
-        // Missing / crashed / slow helper: fall back to Helm-only snapping below.
+        // Missing / crashed / slow helper: drag-to-select still works.
       }
     }
-    // Without the Accessibility helper the window stacking order is unknown: only snap inside the
-    // Helm window that was focused when pointing started; anywhere else is drag-to-select.
-    const inHelm = await this.helmHit(session.helmWindowAtStart, point);
-    if (inHelm) return inHelm;
     return { hint: this.isMac && this.helper.available ? undefined : "region-only" };
   }
 
@@ -748,11 +656,6 @@ export class ScreenPointManager {
       if (id !== undefined) ids.push(id);
     }
     return ids;
-  }
-
-  private windowById(windowId: number | undefined): BrowserWindow | undefined {
-    if (windowId === undefined) return this.opts.mainWindow();
-    return BrowserWindow.getAllWindows().find((win) => !win.isDestroyed() && parseMediaSourceWindowId(safe(() => win.getMediaSourceId())) === windowId);
   }
 
   /* ----------------------------- screen context --------------------------- */
@@ -787,90 +690,49 @@ export class ScreenPointManager {
 
   private async autoCaptureContext(session: PointSession, run: AutoCapture): Promise<void> {
     const live = () => this.session === session && session.autoCapture === run;
-    const attach = (target: PointTarget, surface?: Surface, screenshot?: PointScreenshot) => {
+    const attach = (target: PointTarget, screenshot?: PointScreenshot) => {
       if (!live()) {
         this.discardScreenshot(screenshot);
         return;
       }
-      this.attachScreen(session, { target, ...(surface && { surface }), ...(screenshot && { screenshot }) });
+      this.attachScreen(session, { target, ...(screenshot && { screenshot }) });
     };
-    const readSurface = async (surface: Surface) => {
-      const shot = this.capture(session, surface.rect, { surface, quiet: true }).catch(() => undefined);
-      const target = targetFromDomScreen(await this.readScreenText(surface), surface);
-      attach(target, surface);
-      const screenshot = await shot;
-      if (screenshot) attach(target, surface, screenshot);
-    };
-
-    const focused = this.screenSurface(session.helmWindowAtStart);
-    if (focused) return readSurface(focused);
-
+    if (session.helmWindowAtStart) return;
     const front = await this.frontWindow(session, live);
-    if (!live()) return;
-    if (front.helm) {
-      const surface = this.screenSurface(front.window) ?? this.screenSurface(this.opts.mainWindow());
-      return surface ? readSurface(surface) : undefined;
-    }
+    if (!live() || !front) return;
     // The front window may be on another display than the cursor.
-    const display = (front.hit.bounds && safe(() => screen.getDisplayMatching(roundRect(front.hit.bounds!)))) || session.display;
-    const target = targetFromFrontWindow(front.hit, display.bounds);
+    const display = (front.bounds && safe(() => screen.getDisplayMatching(roundRect(front.bounds!)))) || session.display;
+    const target = targetFromFrontWindow(front, display.bounds);
     const named = Boolean(target.appName || target.windowTitle || target.contextText);
     if (named) attach(target);
     const screenshot = await this.capture(session, intersectRect(target.bounds, display.bounds), { display, quiet: true });
-    if (screenshot) attach(target, undefined, screenshot);
+    if (screenshot) attach(target, screenshot);
   }
 
-  /** The visible page of a Helm window: its Browser / Web App tab, else Helm's own UI. */
-  private screenSurface(win: BrowserWindow | undefined): Surface | undefined {
-    if (!win || win.isDestroyed() || !win.isVisible() || win.isMinimized()) return undefined;
-    const surfaces = this.surfacesFor(win);
-    if (!surfaces.some((item) => item.kind === "shell") && this.opts.isShellWindow?.(win)) {
-      surfaces.push({ kind: "shell", window: win, contents: win.webContents, rect: win.getContentBounds(), appName: "Helm" });
-    }
-    const usable = surfaces.filter((item) => !item.contents.isDestroyed() && item.rect.width >= 2 && item.rect.height >= 2);
-    return usable.find((item) => item.kind === "tab") ?? usable[0];
-  }
-
-  private async readScreenText(surface: Surface): Promise<unknown> {
-    return this.runInSurface(surface, buildDomScreenContextScript());
-  }
-
-  /** Run a read-only script in a Helm surface: isolated from the page's own scripts in tabs. Null when it fails or stalls. */
-  private async runInSurface(surface: Surface, code: string): Promise<unknown> {
-    try {
-      const run = surface.kind === "tab"
-        ? surface.contents.executeJavaScriptInIsolatedWorld(POINT_WORLD_ID, [{ code }])
-        : surface.contents.executeJavaScript(code);
-      return await withTimeout(Promise.resolve(run), DOM_HIT_TIMEOUT_MS);
-    } catch {
-      return null;
-    }
-  }
-
-  /** The front window when no Helm window had focus. Every field is best-effort. */
-  private async frontWindow(session: PointSession, live: () => boolean): Promise<{ helm: true; window?: BrowserWindow } | { helm?: false; hit: Partial<ScreenPointElementHit> }> {
+  /** The front window of another app; undefined when it is Helm's own. Every field is best-effort. */
+  private async frontWindow(session: PointSession, live: () => boolean): Promise<Partial<ScreenPointElementHit> | undefined> {
     if (this.isMac && this.helper.available) {
       const own = { helmPid: process.pid, ignoreWindowIds: this.ownWindowIds(session) };
       try {
         const hit = await this.helper.front(own);
-        if (hit?.helm) return { helm: true, window: this.windowById(hit.windowId) };
-        return { hit: hit ?? {} };
+        return hit?.helm ? undefined : hit ?? {};
       } catch (error) {
         // A helper from an older build: what is under the cursor is the closest it can tell.
         if (live() && error instanceof ScreenPointHelperError && error.code === "bad_cmd" && await this.helper.permission().catch(() => false) && live()) {
           const cursor = screen.getCursorScreenPoint();
           const hit = await this.helper.hit(cursor.x, cursor.y, own).catch(() => null);
-          if (hit && !hit.helm) return { hit: { appName: hit.appName, bundleId: hit.bundleId, pid: hit.pid, windowTitle: hit.windowTitle, contextText: hit.contextText, role: "AXWindow" } };
+          if (hit && !hit.helm) return { appName: hit.appName, bundleId: hit.bundleId, pid: hit.pid, windowTitle: hit.windowTitle, contextText: hit.contextText, role: "AXWindow" };
         }
       } finally {
         // Zero idle cost while you type. Once this read is given up the helper may be serving the pointer.
         if (live()) this.helper.stop();
       }
-      if (!live()) return { hit: {} };
+      if (!live()) return undefined;
     }
     const info = await (this.opts.frontmostWindow ?? detectFrontmostWindow)(this.platform).catch((): FrontmostWindowInfo => ({}));
-    // Where focus follows the composer, it can already be the active window itself.
-    return { hit: info.windowTitle === POPOVER_TITLE ? {} : { ...info } };
+    // Where focus follows the composer, it can already be the active window itself. On macOS it never makes Helm the front app.
+    if (!this.isMac && info.windowTitle === POPOVER_TITLE) return {};
+    return info.pid === process.pid ? undefined : info;
   }
 
   /** Whether a screen capture can run without asking the owner anything (Wayland opens a picker every time). */
@@ -915,38 +777,10 @@ export class ScreenPointManager {
     if (screenshot) safe(() => rmSync(screenshot.path, { force: true }));
   }
 
-  private surfacesFor(win: BrowserWindow): Surface[] {
-    const content = win.getContentBounds();
-    const tabs: Surface[] = (this.opts.surfaces?.() ?? []).filter((item) => item.window === win).map((item) => ({
-      kind: "tab",
-      window: win,
-      contents: item.contents,
-      rect: { x: content.x + item.viewBounds.x, y: content.y + item.viewBounds.y, width: item.viewBounds.width, height: item.viewBounds.height },
-      tabId: item.tabId,
-      ...(item.appId && { appId: item.appId }),
-      ...(item.appName && { appName: item.appName }),
-      title: item.title,
-      url: item.url,
-    }));
-    const main = this.opts.mainWindow();
-    const shellSurface: Surface[] = win === main ? [{ kind: "shell", window: win, contents: win.webContents, rect: content, appName: "Helm" }] : [];
-    return [...tabs, ...shellSurface];
-  }
-
-  private async helmHit(win: BrowserWindow | undefined, point: { x: number; y: number }): Promise<Resolved | undefined> {
-    if (!win || win.isDestroyed() || !win.isVisible() || win.isMinimized()) return undefined;
-    const surface = this.surfacesFor(win).find((item) => rectContains(item.rect, point));
-    if (!surface || surface.contents.isDestroyed()) return undefined;
-    const zoom = safe(() => surface.contents.getZoomFactor()) ?? 1;
-    const code = buildDomHitScript((point.x - surface.rect.x) / zoom, (point.y - surface.rect.y) / zoom);
-    const target = targetFromDomHit(await this.runInSurface(surface, code), surface, zoom);
-    return target ? { target, surface } : { surface };
-  }
-
   private async selectToken(session: PointSession, token: number): Promise<{ ok: boolean }> {
-    const hit = session.hits.get(token);
-    if (!hit || session.selected) return { ok: false };
-    await this.beginCompose(session, hit.target, hit.surface);
+    const target = session.hits.get(token);
+    if (!target || session.selected) return { ok: false };
+    await this.beginCompose(session, target);
     return { ok: true };
   }
 
@@ -957,32 +791,21 @@ export class ScreenPointManager {
     const origin = session.display.bounds;
     const bounds = intersectRect({ x: origin.x + local.x, y: origin.y + local.y, width: local.width, height: local.height }, origin);
     if (bounds.width < 4 || bounds.height < 4) return { ok: false };
-    // Best-effort: name the app / Helm tab under the region's centre.
-    const under = await this.resolveAt(session, { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 }).catch((): Resolved => ({}));
-    // No element under the centre (empty page area): still name the Helm tab / window it is over.
-    const base: Partial<PointTarget> | undefined = under.target ?? (under.surface && {
-      appName: under.surface.kind === "shell" ? "Helm" : under.surface.appName ?? hostOf(under.surface.url),
-      ...(under.surface.title && { windowTitle: under.surface.title }),
-      ...(under.surface.kind === "tab" && { source: "helm-tab" as const, tabId: under.surface.tabId, appId: under.surface.appId, url: under.surface.url }),
-    });
+    // Best-effort: name the app under the region's centre.
+    const { target: under } = await this.resolveAt(session, { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 }).catch((): Resolved => ({}));
     const target: PointTarget = {
       kind: "region",
       source: "region",
       bounds,
-      ...(base?.appName && { appName: base.appName }),
-      ...(base?.windowTitle && { windowTitle: base.windowTitle }),
-      ...(base?.source === "helm-tab" && base.tabId !== undefined && { tabId: base.tabId }),
-      ...(base?.source === "helm-tab" && base.appId && { appId: base.appId }),
-      ...(base?.source === "helm-tab" && base.url && { url: base.url }),
+      ...(under?.appName && { appName: under.appName }),
+      ...(under?.windowTitle && { windowTitle: under.windowTitle }),
     };
-    const surface = under.surface && rectContains(under.surface.rect, { x: bounds.x, y: bounds.y })
-      && rectContains(under.surface.rect, { x: bounds.x + bounds.width - 1, y: bounds.y + bounds.height - 1 }) ? under.surface : undefined;
-    await this.beginCompose(session, target, surface);
+    await this.beginCompose(session, target);
     return { ok: true };
   }
 
-  private async beginCompose(session: PointSession, target: PointTarget, surface?: Surface): Promise<void> {
-    session.selected = { target, ...(surface && { surface }) };
+  private async beginCompose(session: PointSession, target: PointTarget): Promise<void> {
+    session.selected = { target };
     this.discardScreenshot(session.beforePoint?.screenshot);
     session.beforePoint = undefined;
     session.hits.clear();
@@ -997,7 +820,7 @@ export class ScreenPointManager {
         anchor: toLocalRect(intersectRect(target.bounds, session.display.bounds), origin),
       } satisfies PointOverlayState);
     }
-    const screenshot = await this.capture(session, intersectRect(target.bounds, session.display.bounds), { surface }).catch((error) => {
+    const screenshot = await this.capture(session, intersectRect(target.bounds, session.display.bounds)).catch((error) => {
       diag.warn("app", "point & ask screenshot failed", { error: error instanceof Error ? error.message : String(error) });
       return undefined;
     });
@@ -1138,22 +961,14 @@ export class ScreenPointManager {
   /* ------------------------------ screenshot ----------------------------- */
 
   /**
-   * Save a PNG of a screen rect: from the Helm page itself when `surface` is given, else cropped from `display`.
-   * `quiet`: nobody asked for this capture, so skip any way of taking it that would prompt the owner.
+   * Save a PNG of a screen rect, cropped from `display`.
+   * `quiet`: nobody asked for this capture, so skip it when taking it would prompt the owner.
    */
   private async capture(
-    session: PointSession, rect: PointRect, { surface, display = session.display, quiet }: { surface?: Surface; display?: Display; quiet?: boolean } = {},
+    session: PointSession, rect: PointRect, { display = session.display, quiet }: { display?: Display; quiet?: boolean } = {},
   ): Promise<PointScreenshot | undefined> {
-    if (rect.width < 2 || rect.height < 2) return undefined;
-    let image: NativeImage | undefined;
-    if (surface && !surface.contents.isDestroyed()) {
-      const local = intersectRect(
-        { x: Math.round(rect.x - surface.rect.x), y: Math.round(rect.y - surface.rect.y), width: Math.round(rect.width), height: Math.round(rect.height) },
-        { x: 0, y: 0, width: Math.round(surface.rect.width), height: Math.round(surface.rect.height) },
-      );
-      if (local.width >= 2 && local.height >= 2) image = await withTimeout(surface.contents.capturePage(local), 1500).catch(() => undefined);
-    }
-    if ((!image || image.isEmpty()) && (!quiet || this.canCaptureScreenQuietly())) image = await this.captureScreen(session, rect, display);
+    if (rect.width < 2 || rect.height < 2 || quiet && !this.canCaptureScreenQuietly()) return undefined;
+    let image = await this.captureScreen(session, rect, display);
     if (!image || image.isEmpty()) return undefined;
 
     const size = image.getSize();
@@ -1228,10 +1043,3 @@ function safe<T>(fn: () => T): T | undefined {
 const roundRect = (rect: PointRect): PointRect => ({ x: Math.round(rect.x), y: Math.round(rect.y), width: Math.round(rect.width), height: Math.round(rect.height) });
 
 const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
-
-function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
-  return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new Error("timeout")), ms);
-    promise.then((value) => { clearTimeout(timer); resolve(value); }, (error) => { clearTimeout(timer); reject(error); });
-  });
-}

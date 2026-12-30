@@ -2,8 +2,8 @@ import { create } from "zustand";
 
 /**
  * Point & Ask: what the owner pointed at on screen, and the `<helm_point_context>` block that
- * carries it to the agent. The question stays first; the block follows with the source app /
- * Helm tab, the element's role + text, surrounding context and a screenshot path. `ThreadMessages`
+ * carries it to the agent. The question stays first; the block follows with the source app,
+ * the element's role + text, surrounding context and a screenshot path. `ThreadMessages`
  * folds the block into a "Pointed at …" / "Viewing …" chip, like `<helm_view_context>`.
  *
  * Shared by the Electron main process (`electron/screen-point.ts`) and the renderer.
@@ -11,19 +11,19 @@ import { create } from "zustand";
 
 export interface PointRect { x: number; y: number; width: number; height: number }
 
-/** Where a point target came from. */
+/** Where a point target came from. Only `os` and `region` are made now; the `helm-*` ones are in older chats. */
 export type PointSource =
   /** Any OS app, via the macOS Accessibility helper. */
   | "os"
-  /** A Helm Browser / Web App tab (live DOM hit-test), in the main window or a popped-out window. */
+  /** A tab of the browser Helm used to have. */
   | "helm-tab"
-  /** Helm's own UI (the React shell). */
+  /** Helm's own window. */
   | "helm-shell"
   /** A dragged rectangle (no element). */
   | "region";
 
 export interface PointTarget {
-  /** `screen`: the whole Helm view / OS window that was in front when Ask Helm opened. */
+  /** `screen`: the whole window that was in front when Ask Helm opened. */
   kind: "element" | "region" | "screen";
   source: PointSource;
   /** Global screen rect in logical points / DIP (top-left origin). */
@@ -40,10 +40,10 @@ export interface PointTarget {
   snippet?: string;
   /** Element + surrounding context, capped (~4 KB). */
   contextText?: string;
-  /** Helm tabs only. */
+  /** `helm-tab` only. */
   tabId?: number;
   appId?: string;
-  /** The page's address: Helm tabs, or a browser's front page when macOS reports it. */
+  /** The page's address: a browser's front page when macOS reports it. */
   url?: string;
 }
 
