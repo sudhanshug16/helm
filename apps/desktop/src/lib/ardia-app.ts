@@ -7,7 +7,9 @@ import { useHelmStore } from "../store/useHelmStore";
 import { finishClipRecording, startClipRecording, type ClipRecordOptions } from "./clip-recorder";
 import { getDesktopBridge } from "./desktop-bridge";
 import { getCachedDictationConfig, isSpoolInUse, retryLocalSpool, setTemporaryMic, syncDictationShortcut } from "./dictation-recorder";
-import { enumerateLiveAudioInputs, forgetMicForCurrentSetup, micChoice, rememberMicForCurrentSetup } from "./mic-profiles";
+import {
+  deleteManualMicProfile, enumerateLiveAudioInputs, forgetMicForCurrentSetup, micChoice, readMicProfiles, rememberMicForCurrentSetup, saveManualMicProfile, selectMicProfileMode,
+} from "./mic-profiles";
 import { getLastPointAskRegistration, syncPointAsk } from "./point-ask";
 import { usePointAskPref } from "./point-context";
 import { setAppWindowShown } from "./on-screen";
@@ -71,11 +73,25 @@ async function retryRecording(id: string) {
   return { ok: true };
 }
 
-async function setMicrophone(deviceId: string | null) {
+type MicrophoneChange = { deviceId: string | null } | { setup: string } | { name: string; deviceId: string } | { forget: string };
+async function changeMicrophone(change: MicrophoneChange) {
   const devices = await enumerateLiveAudioInputs();
-  const mic = devices.find((device) => device.deviceId === deviceId);
-  if (deviceId && !mic) throw new Error("That microphone is no longer connected.");
-  const profiles = mic ? rememberMicForCurrentSetup(devices, mic) : forgetMicForCurrentSetup(devices);
+  const apply = () => {
+    if ("forget" in change) return deleteManualMicProfile(change.forget);
+    if ("setup" in change) {
+      if (!readMicProfiles().manualProfiles[change.setup]) throw new Error("That name is no longer here.");
+      return selectMicProfileMode(change.setup);
+    }
+    if (change.deviceId === null) return forgetMicForCurrentSetup(devices);
+    const mic = devices.find((device) => device.deviceId === change.deviceId);
+    if (!mic) throw new Error("That microphone is no longer connected.");
+    if (!("name" in change)) return rememberMicForCurrentSetup(devices, mic);
+    // The same name again means this microphone from now on, not two of that name.
+    const same = Object.entries(readMicProfiles().manualProfiles).find(([, { name }]) => name.toLowerCase() === change.name.toLowerCase());
+    if (same) deleteManualMicProfile(same[0]);
+    return saveManualMicProfile(change.name, mic).state;
+  };
+  const profiles = apply();
   // One picked in the pill "for now" would hide this choice.
   setTemporaryMic(null);
   return micChoice(devices, profiles);
@@ -110,7 +126,8 @@ export async function answerAppCall(method: string, params: unknown): Promise<un
       return spoolApi().deleteSpool(id);
     }
     case "microphone.get": return micChoice(await enumerateLiveAudioInputs());
-    case "microphone.set": return setMicrophone((params as { deviceId: string | null }).deviceId);
+    case "microphone.set": case "microphone.name": return changeMicrophone(params as MicrophoneChange);
+    case "microphone.forget": return changeMicrophone({ forget: (params as { setup: string }).setup });
     case "pointAsk.get": return { config: usePointAskPref.getState().config, registration: getLastPointAskRegistration() ?? null };
     case "pointAsk.set": return inTurn(async () => {
       const { enabled, shortcut } = params as { enabled: boolean; shortcut: string };

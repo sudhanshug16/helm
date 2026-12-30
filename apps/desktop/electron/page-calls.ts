@@ -26,7 +26,7 @@ export interface PageCallDeps {
   reveal: (path: string) => void;
 }
 
-export type PageCall = "hotkeys.pause" | "recordings.list" | "recordings.retry" | "recordings.delete" | "microphone.get" | "microphone.set"
+export type PageCall = "hotkeys.pause" | "recordings.list" | "recordings.retry" | "recordings.delete" | "microphone.get" | "microphone.set" | "microphone.name" | "microphone.forget"
   | "recorder.open" | "clips.export" | "telemetry.get" | "telemetry.set" | "diagnostics.get" | "cloudFolder.open";
 
 export function pageCalls(deps: PageCallDeps): Pick<AppCallHandlers, PageCall> {
@@ -38,6 +38,8 @@ export function pageCalls(deps: PageCallDeps): Pick<AppCallHandlers, PageCall> {
     "recordings.delete": ask("recordings.delete"),
     "microphone.get": ask("microphone.get"),
     "microphone.set": ask("microphone.set"),
+    "microphone.name": ask("microphone.name"),
+    "microphone.forget": ask("microphone.forget"),
     "recorder.open": () => deps.openRecorder(),
     "clips.export": (input: Parameters<PageCallDeps["exportClip"]>[0]) => deps.exportClip(input),
     "telemetry.get": () => deps.telemetry.status(),

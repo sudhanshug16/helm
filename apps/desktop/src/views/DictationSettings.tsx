@@ -193,25 +193,40 @@ function AppMicrophone() {
   const notify = useHelmStore((s) => s.notify);
   const ready = useHelmApp((state) => state.state === "ready");
   const [choice, setChoice] = useState<MicrophoneChoice>();
+  const [naming, setNaming] = useState<string>();
   const action = useAction();
   const load = useCallback(() => { void appMicrophone.get().then(setChoice, () => {}); }, []);
   useWhenLooking(ready, load);
   if (!ready || !choice) return null;
-  const { devices, chosen } = choice;
+  const { devices, setups, chosen } = choice;
+  const setup = setups.find((item) => item.id === chosen?.setup);
   const gone = chosen && !chosen.deviceId;
+  const change = (run: () => Promise<MicrophoneChoice>) => action.run(async () => {
+    try { setChoice(await run()); setNaming(undefined); } catch (error) { notify(errorText(error)); load(); }
+  });
   return <Panel title="Microphone" icon={Mic}>
     <div className="flex flex-col gap-2 p-4 text-xs" data-app-microphone>
-      {devices.length === 0 && !chosen ? <p className="text-fg-3">Allow the microphone for Helm in Permissions to choose one here.</p> : <>
-        <select aria-label="Microphone for dictation" className="field h-8 text-xs" disabled={action.busy} value={gone ? "gone" : chosen?.deviceId ?? ""}
-          onChange={(e) => void action.run(async () => {
-            try { setChoice(await appMicrophone.set(e.target.value || null)); } catch (error) { notify(errorText(error)); load(); }
-          })}>
+      {devices.length === 0 && !chosen && setups.length === 0 ? <p className="text-fg-3">Allow the microphone for Helm in Permissions to choose one here.</p> : <>
+        <select aria-label="Microphone for dictation" className="field h-8 text-xs" disabled={action.busy} value={setup ? `setup:${setup.id}` : gone ? "gone" : chosen?.deviceId ?? ""}
+          onChange={(e) => {
+            const value = e.target.value;
+            void change(() => appMicrophone.set(value.startsWith("setup:") ? { setup: value.slice(6) } : { deviceId: value || null }));
+          }}>
           <option value="">Automatic</option>
-          {gone && <option value="gone" disabled>{chosen.label} (not connected)</option>}
+          {gone && !setup && <option value="gone" disabled>{chosen.label} (not connected)</option>}
           {devices.map((mic) => <option key={mic.deviceId} value={mic.deviceId}>{mic.label}</option>)}
+          {setups.length > 0 && <optgroup label="By name">{setups.map(({ id, name, label }) => <option key={id} value={`setup:${id}`}>{name} · {label}</option>)}</optgroup>}
         </select>
-        <p className="text-fg-3">{chosen?.profile ? `Set by your profile “${chosen.profile}”. Another choice ends that.`
+        <p className="text-fg-3">{setup ? `Used until you choose another, whatever is plugged in.${gone ? ` ${chosen.label} isn't connected now.` : ""}`
           : "Remembered for the devices connected now. To switch only for the moment, use the pill that appears while you dictate."}</p>
+        {setup ? <button type="button" className="btn btn-sm self-start" disabled={action.busy} onClick={() => void change(() => appMicrophone.forget(setup.id))}>Remove “{setup.name}”</button>
+          : chosen?.deviceId && (naming === undefined
+            ? <button type="button" className="btn btn-sm self-start" onClick={() => setNaming("")}>Give it a name…</button>
+            : <form className="flex gap-2" onSubmit={(e) => { e.preventDefault(); if (naming.trim()) void change(() => appMicrophone.name(naming.trim(), chosen.deviceId!)); }}>
+              <input autoFocus aria-label="Name for this microphone" className="field h-8 flex-1 text-xs" maxLength={40} placeholder="Home, Office…" value={naming}
+                onChange={(e) => setNaming(e.target.value)} onKeyDown={(e) => { if (e.key === "Escape") setNaming(undefined); }} />
+              <button type="submit" className="btn btn-sm h-8" disabled={action.busy || !naming.trim()}>Save</button>
+            </form>)}
       </>}
     </div>
   </Panel>;

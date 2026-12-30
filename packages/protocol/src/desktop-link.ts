@@ -29,7 +29,10 @@ export const DESKTOP_CALLS = {
   "recordings.delete": Recording,
   /** Which microphone dictation should prefer. Only names; nothing listens. */
   "microphone.get": None,
-  "microphone.set": z.object({ deviceId: z.string().min(1).max(256).nullable() }).strict(),
+  "microphone.set": z.union([z.object({ deviceId: z.string().min(1).max(256).nullable() }).strict(), z.object({ setup: z.string().min(1).max(64) }).strict()]),
+  /** Keeps a microphone under a name, such as "Home", and chooses it. */
+  "microphone.name": z.object({ name: z.string().trim().min(1).max(40), deviceId: z.string().min(1).max(256) }).strict(),
+  "microphone.forget": z.object({ setup: z.string().min(1).max(64) }).strict(),
   "pointAsk.get": None,
   "pointAsk.set": z.object({ enabled: z.boolean(), shortcut: z.string().max(64) }).strict(),
   "pointAsk.start": None,
@@ -49,8 +52,12 @@ export const DESKTOP_CALLS = {
 } as const;
 /** Answer to `recordings.list`. */
 export interface SavedRecording { id: string; createdAt: string; durationMs: number; status: "recording" | "pending" | "completed" | "failed"; error?: string; busy?: boolean }
-/** Answer to `microphone.get` and `.set`. No `chosen`: Helm picks. `profile`: chosen by a named profile made in an older version. */
-export interface MicrophoneChoice { devices: { deviceId: string; label: string }[]; chosen?: { label: string; deviceId?: string; profile?: string } }
+/** Answer to the `microphone` calls. No `chosen`: Helm picks. `setup`: chosen by name, and kept whatever else is plugged in. */
+export interface MicrophoneChoice {
+  devices: { deviceId: string; label: string }[];
+  setups: { id: string; name: string; label: string }[];
+  chosen?: { label: string; deviceId?: string; setup?: string };
+}
 /** Answer to `dictation.hotkey`. `permission`: macOS doesn't let Helm hear it yet. `restart`: it does, but only after Helm was opened again. `unusable`: this key can't work on this computer. */
 export interface DictationHotkey { shortcut: string; state: "off" | "on" | "permission" | "restart" | "failed" | "unusable"; error?: string }
 export type DesktopCall = keyof typeof DESKTOP_CALLS;

@@ -104,7 +104,9 @@ export const appRecordings = {
 };
 export const appMicrophone = {
   get: () => callApp<MicrophoneChoice>("microphone.get"),
-  set: (deviceId: string | null) => callApp<MicrophoneChoice>("microphone.set", { deviceId }),
+  set: (choice: { deviceId: string | null } | { setup: string }) => callApp<MicrophoneChoice>("microphone.set", choice),
+  name: (name: string, deviceId: string) => callApp<MicrophoneChoice>("microphone.name", { name, deviceId }),
+  forget: (setup: string) => callApp<MicrophoneChoice>("microphone.forget", { setup }),
 };
 export const appTelemetry = {
   get: () => callApp<DesktopTelemetryStatus>("telemetry.get"),

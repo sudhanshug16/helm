@@ -201,10 +201,11 @@ export function forgetMicForCurrentSetup(devices: readonly AudioInputDevice[]): 
 
 /** The choice as Settings in Ardia shows it. */
 export function micChoice(devices: readonly AudioInputDevice[], state: MicProfilesState = readMicProfiles()): MicrophoneChoice {
-  const { preferred, device, mode, profileName } = resolveActiveMic(devices, state);
+  const { preferred, device } = resolveActiveMic(devices, state);
   return {
     devices: realAudioInputs(devices),
-    ...(preferred && { chosen: { label: preferred.micLabel, ...(device && { deviceId: device.deviceId }), ...(mode === "manual" && profileName && { profile: profileName }) } }),
+    setups: Object.entries(state.manualProfiles).map(([id, { name, micLabel }]) => ({ id, name, label: micLabel })).sort((a, b) => a.name.localeCompare(b.name)),
+    ...(preferred && { chosen: { label: preferred.micLabel, ...(device && { deviceId: device.deviceId }), ...(state.manualProfileId && { setup: state.manualProfileId }) } }),
   };
 }
 

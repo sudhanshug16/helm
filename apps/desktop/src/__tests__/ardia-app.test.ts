@@ -1,3 +1,4 @@
+import type { MicrophoneChoice } from "@helm/protocol";
 import "./helpers/local-storage";
 import { afterAll, beforeEach, expect, jest, test } from "bun:test";
 import { DictationConfig } from "@helm/protocol";
@@ -91,13 +92,34 @@ test("saved recordings: listed without sound or words, retried in the background
 
 test("the preferred microphone is set and forgotten for the devices connected now", async () => {
   const devices = inputs.map(({ deviceId, label }) => ({ deviceId, label }));
-  expect(await answerAppCall("microphone.get", {})).toEqual({ devices });
-  expect(await answerAppCall("microphone.set", { deviceId: "b" })).toEqual({ devices, chosen: { label: "Headset", deviceId: "b" } });
+  expect(await answerAppCall("microphone.get", {})).toEqual({ devices, setups: [] });
+  expect(await answerAppCall("microphone.set", { deviceId: "b" })).toEqual({ devices, setups: [], chosen: { label: "Headset", deviceId: "b" } });
   expect(await answerAppCall("microphone.get", {})).toMatchObject({ chosen: { deviceId: "b" } });
   await expect(answerAppCall("microphone.set", { deviceId: "gone" })).rejects.toThrow("no longer connected");
-  expect(await answerAppCall("microphone.set", { deviceId: null })).toEqual({ devices });
+  expect(await answerAppCall("microphone.set", { deviceId: null })).toEqual({ devices, setups: [] });
 });
 
 test("anything else is unknown", async () => {
   await expect(answerAppCall("dictation.start", {})).rejects.toThrow("Unknown call");
+});
+
+test("a named microphone is chosen by name, stays when the devices change, and one name means one microphone", async () => {
+  const devices = [{ deviceId: "a", label: "Desk Mic" }, { deviceId: "b", label: "Headset" }];
+  const live = [...devices];
+  Object.defineProperty(navigator, "mediaDevices", { configurable: true, value: { enumerateDevices: async () => live.map((device) => ({ ...device, kind: "audioinput" })) } });
+  const named = await answerAppCall("microphone.name", { name: "Home", deviceId: "a" }) as MicrophoneChoice;
+  const home = named.setups[0]!.id;
+  expect(named).toEqual({ devices, setups: [{ id: home, name: "Home", label: "Desk Mic" }], chosen: { label: "Desk Mic", deviceId: "a", setup: home } });
+  // Unplugged: still chosen, and said to be away.
+  live.shift();
+  expect((await answerAppCall("microphone.get", {}) as MicrophoneChoice).chosen).toEqual({ label: "Desk Mic", setup: home });
+  live.unshift(devices[0]!);
+  // Another choice ends it, but the name stays to go back to.
+  const other = await answerAppCall("microphone.set", { deviceId: "b" }) as MicrophoneChoice;
+  expect([other.chosen, other.setups.length]).toEqual([{ label: "Headset", deviceId: "b" }, 1]);
+  expect((await answerAppCall("microphone.set", { setup: home }) as MicrophoneChoice).chosen?.setup).toBe(home);
+  const again = await answerAppCall("microphone.name", { name: "home", deviceId: "b" }) as MicrophoneChoice;
+  expect(again.setups.map(({ name, label }) => [name, label])).toEqual([["home", "Headset"]]);
+  await expect(answerAppCall("microphone.set", { setup: home })).rejects.toThrow("no longer here");
+  expect((await answerAppCall("microphone.forget", { setup: again.setups[0]!.id }) as MicrophoneChoice).setups).toEqual([]);
 });

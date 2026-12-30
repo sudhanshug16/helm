@@ -20,7 +20,7 @@ beforeAll(async () => {
 });
 beforeEach(() => {
   asked = []; rpc = [];
-  answers = { "recordings.list": [], "microphone.get": { devices: [] }, "dictation.sync": null, "dictation.hotkey": { shortcut: "RightOption", state: "on" }, "hotkeys.pause": null,
+  answers = { "recordings.list": [], "microphone.get": { devices: [], setups: [] }, "dictation.sync": null, "dictation.hotkey": { shortcut: "RightOption", state: "on" }, "hotkeys.pause": null,
     "pointAsk.get": { config: { enabled: true, shortcut: "Command+J" }, registration: null }, "telemetry.get": { configured: true, enabled: true, active: true } };
   globalThis.fetch = (async (_url: string, init: { body: string }) => {
     const { method, params } = JSON.parse(init.body);
@@ -81,8 +81,8 @@ test("the hotkey shown is the app's own, not this browser's, and says what it ne
 
 test("failed recordings and the microphone come from the app", async () => {
   answers["recordings.list"] = [{ id: "r1", createdAt: new Date().toISOString(), durationMs: 4000, status: "failed", error: "No network" }];
-  answers["microphone.get"] = { devices: [{ deviceId: "a", label: "Desk Mic" }], chosen: { label: "Headset" } };
-  answers["microphone.set"] = { devices: [{ deviceId: "a", label: "Desk Mic" }], chosen: { label: "Desk Mic", deviceId: "a" } };
+  answers["microphone.get"] = { devices: [{ deviceId: "a", label: "Desk Mic" }], setups: [], chosen: { label: "Headset" } };
+  answers["microphone.set"] = { devices: [{ deviceId: "a", label: "Desk Mic" }], setups: [], chosen: { label: "Desk Mic", deviceId: "a" } };
   answers["recordings.retry"] = { ok: true };
   const { container } = await dom.mount(<DictationSettings />);
   await settle();
@@ -93,6 +93,23 @@ test("failed recordings and the microphone come from the app", async () => {
   await click(button(container, "Retry"));
   expect(asked).toContainEqual(["recordings.retry", { id: "r1" }]);
   expect(container.textContent).toContain("Transcribing…");
+});
+
+test("a microphone gets a name in the same place, and can be chosen and removed by it", async () => {
+  const devices = [{ deviceId: "a", label: "Desk Mic" }], home = { devices, setups: [{ id: "h", name: "Home", label: "Desk Mic" }], chosen: { label: "Desk Mic", deviceId: "a", setup: "h" } };
+  answers["microphone.get"] = { devices, setups: [], chosen: { label: "Desk Mic", deviceId: "a" } };
+  answers["microphone.name"] = home;
+  answers["microphone.forget"] = answers["microphone.get"];
+  const { container } = await dom.mount(<DictationSettings />);
+  await settle();
+  await click(button(container, "Give it a name…"));
+  const input = container.querySelector<HTMLInputElement>('[aria-label="Name for this microphone"]')!;
+  await act(async () => { Object.getOwnPropertyDescriptor((window as any).HTMLInputElement.prototype, "value")!.set!.call(input, "Home"); input.dispatchEvent(new (window as any).Event("input", { bubbles: true })); await Bun.sleep(10); });
+  await act(async () => { input.form!.dispatchEvent(new (window as any).Event("submit", { bubbles: true, cancelable: true })); await Bun.sleep(30); });
+  expect(asked).toContainEqual(["microphone.name", { name: "Home", deviceId: "a" }]);
+  expect(container.querySelector<HTMLSelectElement>('[aria-label="Microphone for dictation"]')!.value).toBe("setup:h");
+  await click(button(container, "Remove “Home”"));
+  expect(asked).toContainEqual(["microphone.forget", { setup: "h" }]);
 });
 
 test("general: no window switch; crash reporting and diagnostics work through the app", async () => {
