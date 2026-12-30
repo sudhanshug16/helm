@@ -43,28 +43,31 @@ const SCRIPT = `(() => {
     bridge.request("slack-connect", null).then(tell, () => tell({ error: "Couldn't connect Slack. Try again." }));
   }, true);
   ask();
-  // Someone who presses Chat types at once. What they type before the page has its field waits here and goes in first.
+  // Someone who presses Chat types at once. What they type while the page has no field yet, or is just drawing it anew,
+  // waits here and goes in as soon as there is one.
   if (window !== window.top || location.hash !== "#new") return;
   let early = "";
+  const put = () => {
+    const field = early && document.querySelector("[data-draft-chat] textarea");
+    if (!field) return;
+    const words = early; early = "";
+    field.focus(); field.setSelectionRange(field.value.length, field.value.length);
+    document.execCommand("insertText", false, words);
+  };
   const type = (event) => {
+    if (location.hash !== "#new") return stop();
     if (!event.isTrusted || event.isComposing || ![document.body, document.documentElement].includes(event.target)) return;
     // Option on a Mac and AltGr elsewhere make characters. With a plain letter or digit they are shortcuts.
     if (event.metaKey || ((event.ctrlKey || event.altKey) && !event.getModifierState("AltGraph") && (event.ctrlKey || /^[a-z0-9]$/i.test(event.key)))) return;
-    if (event.key === "Backspace") early = early.slice(0, -1); else if (event.key.length === 1) early += event.key; else return;
-    event.preventDefault();
+    if (event.key === "Backspace" && early) early = early.slice(0, -1); else if (event.key.length === 1) early += event.key; else return;
+    event.preventDefault(); put();
   };
-  const watch = new MutationObserver(() => {
-    const field = document.querySelector("[data-draft-chat] textarea");
-    if (!field) return;
-    watch.disconnect(); removeEventListener("keydown", type, true);
-    if (!early) return;
-    field.focus(); field.setSelectionRange(field.value.length, field.value.length);
-    document.execCommand("insertText", false, early);
-  });
+  const stop = () => removeEventListener("keydown", type, true);
   addEventListener("keydown", type, true);
+  const watch = new MutationObserver(put);
   watch.observe(document, { childList: true, subtree: true });
-  // A page that is this slow keeps its keys. What was typed still goes in when the field comes.
-  setTimeout(() => removeEventListener("keydown", type, true), 10000);
+  // A slower page keeps its keys from then on. What was typed still goes in when the field comes.
+  setTimeout(() => { stop(); if (!early) watch.disconnect(); }, 10000);
 })();`;
 
 /** Runs on Helm's own pages only: tells them the theme, hands them the key for the Helm app and opens Helm's other places when they ask. */
