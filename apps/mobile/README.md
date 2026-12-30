@@ -2,7 +2,7 @@
 
 From the monorepo root, run `bun install` followed by `bun run --filter @helm/mobile dev`. Pair a Helm pod from the Device tab to load your board and chat.
 
-Build the native Android app with `bun run expo prebuild --platform android` followed by `bun run android` from this directory. The only build flavor is `sideload`, which includes direct SMS and Accessibility Service. A native build is required for the Android Control Bridge. The workspace build command exports JavaScript bundles for Android, iOS, and web.
+Build the native Android app with `bun run expo prebuild --platform android` followed by `bun run android` from this directory. The build includes direct SMS and Accessibility Service. A native build is required for the Android Control Bridge. The workspace build command exports JavaScript bundles for Android, iOS, and web.
 
 ## Pod endpoints
 

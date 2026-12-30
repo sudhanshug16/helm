@@ -50,7 +50,7 @@ class HelmAndroidControlModule : Module() {
       } else {
         val intent = when (kind) {
           "notification" -> Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)
-          "accessibility" -> Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).takeIf { BuildConfig.SIDELOAD }
+          "accessibility" -> Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)
           "overlay" -> Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${context.packageName}"))
           "ime" -> Intent(Settings.ACTION_INPUT_METHOD_SETTINGS)
           else -> null
@@ -85,13 +85,12 @@ class HelmAndroidControlModule : Module() {
     }.runOnQueue(Queues.MAIN)
 
     AsyncFunction("getAccessibilityTree") {
-      if (BuildConfig.SIDELOAD) HelmAccessibilityService.instance?.snapshot() else null
+      HelmAccessibilityService.instance?.snapshot()
     }.runOnQueue(Queues.MAIN)
 
     AsyncFunction("performAccessibilityAction") { ref: String ->
-      if (BuildConfig.SIDELOAD) HelmAccessibilityService.instance?.perform(ref)
+      HelmAccessibilityService.instance?.perform(ref)
         ?: DeviceEvents.failed("Accessibility Service is disabled")
-      else DeviceEvents.failed("Accessibility requires Helm's sideload build")
     }.runOnQueue(Queues.MAIN)
 
     AsyncFunction("configureEventForwarding") { settings: Map<String, Any>? ->
@@ -190,14 +189,12 @@ class HelmAndroidControlModule : Module() {
     }
     return mapOf(
       "isSupported" to true,
-      "flavor" to if (BuildConfig.SIDELOAD) "sideload" else "play",
       "notificationListener" to notificationAllowed,
       "smsAvailable" to HelmSmsManager.supported(context),
       "smsReceive" to HelmSmsManager.allowed(context, Manifest.permission.RECEIVE_SMS),
       "smsRead" to HelmSmsManager.allowed(context, Manifest.permission.READ_SMS),
       "smsSend" to HelmSmsManager.allowed(context, Manifest.permission.SEND_SMS),
-      "accessibilityAvailable" to BuildConfig.SIDELOAD,
-      "accessibilityService" to (BuildConfig.SIDELOAD && HelmAccessibilityService.instance != null),
+      "accessibilityService" to (HelmAccessibilityService.instance != null),
       "microphone" to granted(Manifest.permission.RECORD_AUDIO),
       "overlayPermission" to Settings.canDrawOverlays(context),
       "voiceImeEnabled" to runCatching {

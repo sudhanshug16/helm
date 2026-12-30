@@ -6,24 +6,10 @@ plugins {
 group = 'dev.helm.androidcontrol'
 version = '0.1.0'
 
-def helmFlavor = providers.gradleProperty('helm.buildFlavor').orElse(providers.environmentVariable('HELM_BUILD_FLAVOR')).getOrElse('sideload')
-if (helmFlavor != 'sideload') {
-  throw new GradleException("HELM_BUILD_FLAVOR must be sideload")
-}
-
 android {
   namespace 'dev.helm.androidcontrol'
   defaultConfig {
     versionCode 1
     versionName '0.1.0'
-    buildConfigField 'boolean', 'SIDELOAD', (helmFlavor == 'sideload').toString()
-  }
-  buildFeatures {
-    buildConfig true
-  }
-  sourceSets {
-    if (helmFlavor == 'sideload') {
-      main.res.srcDir 'src/sideload/res'
-    }
   }
 }

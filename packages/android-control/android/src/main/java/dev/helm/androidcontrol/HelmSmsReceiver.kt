@@ -7,7 +7,7 @@ import android.provider.Telephony
 
 class HelmSmsReceiver : BroadcastReceiver() {
   override fun onReceive(context: Context, intent: Intent) {
-    if (!BuildConfig.SIDELOAD || intent.action != Telephony.Sms.Intents.SMS_RECEIVED_ACTION) return
+    if (intent.action != Telephony.Sms.Intents.SMS_RECEIVED_ACTION) return
     val parts = Telephony.Sms.Intents.getMessagesFromIntent(intent)
     val first = parts.firstOrNull() ?: return
     val from = first.displayOriginatingAddress ?: return

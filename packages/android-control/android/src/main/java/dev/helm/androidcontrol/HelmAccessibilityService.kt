@@ -20,7 +20,7 @@ class HelmAccessibilityService : AccessibilityService() {
   private var windowId = -1
   private var windowPackage: String? = null
 
-  override fun onServiceConnected() { if (BuildConfig.SIDELOAD) instance = this }
+  override fun onServiceConnected() { instance = this }
   override fun onAccessibilityEvent(event: AccessibilityEvent) { clear() }
   override fun onInterrupt() { clear() }
 
@@ -115,7 +115,7 @@ class HelmAccessibilityService : AccessibilityService() {
    * caller can fall back to the clipboard.
    */
   internal fun insertTextIntoFocusedField(text: String): Boolean {
-    if (!BuildConfig.SIDELOAD || text.isEmpty() || text.length > 4_000) return false
+    if (text.isEmpty() || text.length > 4_000) return false
     val node = findFocus(AccessibilityNodeInfo.FOCUS_INPUT)
       ?: rootInActiveWindow?.let { root -> try { root.findFocus(AccessibilityNodeInfo.FOCUS_INPUT) } finally { root.recycle() } }
       ?: return false

@@ -58,7 +58,7 @@ internal object EventOutbox {
       val token = it["token"] as? String ?: error("Pod token is required")
       require(endpointAllowed(endpoint)) { "Use HTTPS or a private IP for Android event ingress" }
       require(token.isNotBlank() && token.none { char -> char.isWhitespace() }) { "Pod token is invalid" }
-      Destination(endpoint, token, it["notifications"] == true, BuildConfig.SIDELOAD && it["sms"] == true,
+      Destination(endpoint, token, it["notifications"] == true, it["sms"] == true,
         (it["allowedPackages"] as? List<*>)?.filterIsInstance<String>()?.toSet().orEmpty())
     }
     synchronized(lock) {

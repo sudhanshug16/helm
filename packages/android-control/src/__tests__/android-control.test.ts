@@ -73,8 +73,8 @@ describe("Helm Voice native bridge", () => {
     const listeners = new Map<string, Listener>();
     const record = (name: string, result: unknown) => async (...args: unknown[]) => { calls.push([name, ...args]); return result; };
     const capabilities = {
-      isSupported: true, flavor: "sideload", notificationListener: false, smsAvailable: true, smsReceive: false, smsRead: false,
-      smsSend: false, accessibilityAvailable: true, accessibilityService: true, microphone: true, overlayPermission: true,
+      isSupported: true, notificationListener: false, smsAvailable: true, smsReceive: false, smsRead: false,
+      smsSend: false, accessibilityService: true, microphone: true, overlayPermission: true,
       voiceImeEnabled: true, voiceImeSelected: false, voiceOverlayRunning: false, voiceConfigured: true,
     };
     const native = {

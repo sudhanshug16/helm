@@ -23,7 +23,7 @@ internal object HelmSmsManager {
     "receivedAt" to DeviceEvents.timestamp(time)
   )
 
-  fun supported(context: Context): Boolean = BuildConfig.SIDELOAD &&
+  fun supported(context: Context): Boolean =
     context.packageManager.hasSystemFeature(PackageManager.FEATURE_TELEPHONY) &&
     context.getSystemService(SmsManager::class.java) != null
 

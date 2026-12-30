@@ -9,7 +9,7 @@
     "ios": "expo run:ios",
     "build": "expo export --output-dir dist --max-workers 2",
     "test": "bun test",
-    "check:android": "bun scripts/check-android-flavors.ts",
+    "check:android": "bun scripts/check-android-config.ts",
     "typecheck": "../../node_modules/.bin/tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {

@@ -56,7 +56,7 @@ jobs:
           bun run --cwd packages/daemon build:binary
           scripts/release/smoke-helmd.sh packages/daemon/dist/bin/helmd "$HELM_BUILD_VERSION"
 
-      - name: Check Android sideload config
+      - name: Check Android config
         run: bun run --cwd apps/mobile check:android
 
   test:

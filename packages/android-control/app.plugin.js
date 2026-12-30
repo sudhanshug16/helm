@@ -1,4 +1,4 @@
-const { AndroidConfig, withAndroidManifest, withGradleProperties } = require("expo/config-plugins");
+const { AndroidConfig, withAndroidManifest } = require("expo/config-plugins");
 
 const permission = (name) => `android.permission.${name}`;
 const smsPermissions = ["READ_SMS", "RECEIVE_SMS", "SEND_SMS"].map(permission);
@@ -56,17 +56,8 @@ function dedupePermissions(entries) {
   });
 }
 
-/** @type {import("expo/config-plugins").ConfigPlugin<{ flavor?: "sideload" } | undefined>} */
-module.exports = (config, options) => {
-  const flavor = options?.flavor ?? process.env.HELM_BUILD_FLAVOR ?? "sideload";
-  if (flavor !== "sideload") throw new Error("HELM_BUILD_FLAVOR must be sideload");
-
-  config = withGradleProperties(config, (mod) => {
-    mod.modResults = mod.modResults.filter((entry) => entry.type !== "property" || entry.key !== "helm.buildFlavor");
-    mod.modResults.push({ type: "property", key: "helm.buildFlavor", value: flavor });
-    return mod;
-  });
-
+/** @type {import("expo/config-plugins").ConfigPlugin} */
+module.exports = (config) => {
   return withAndroidManifest(config, (mod) => {
     const manifest = mod.modResults.manifest;
     const app = manifest.application?.[0];
@@ -78,31 +69,28 @@ module.exports = (config, options) => {
 
     permissions.push(...voicePermissions.map((name) => ({ $: { "android:name": name } })));
     services.push(...voiceServices.map((entry) => structuredClone(entry)));
-
-    if (flavor === "sideload") {
-      permissions.push(...smsPermissions.map((name) => ({ $: { "android:name": name } })));
-      services.push({
-        $: {
-          "android:name": service,
-          "android:label": "Helm Accessibility",
-          "android:exported": "true",
-          "android:permission": "android.permission.BIND_ACCESSIBILITY_SERVICE",
-        },
-        "intent-filter": [action("android.accessibilityservice.AccessibilityService")],
-        "meta-data": [{ $: {
-          "android:name": "android.accessibilityservice",
-          "android:resource": "@xml/helm_accessibility_service",
-        } }],
-      });
-      receivers.push({
-        $: {
-          "android:name": receiver,
-          "android:exported": "true",
-          "android:permission": "android.permission.BROADCAST_SMS",
-        },
-        "intent-filter": [action("android.provider.Telephony.SMS_RECEIVED")],
-      });
-    }
+    permissions.push(...smsPermissions.map((name) => ({ $: { "android:name": name } })));
+    services.push({
+      $: {
+        "android:name": service,
+        "android:label": "Helm Accessibility",
+        "android:exported": "true",
+        "android:permission": "android.permission.BIND_ACCESSIBILITY_SERVICE",
+      },
+      "intent-filter": [action("android.accessibilityservice.AccessibilityService")],
+      "meta-data": [{ $: {
+        "android:name": "android.accessibilityservice",
+        "android:resource": "@xml/helm_accessibility_service",
+      } }],
+    });
+    receivers.push({
+      $: {
+        "android:name": receiver,
+        "android:exported": "true",
+        "android:permission": "android.permission.BROADCAST_SMS",
+      },
+      "intent-filter": [action("android.provider.Telephony.SMS_RECEIVED")],
+    });
 
     manifest["uses-permission"] = dedupePermissions(permissions);
     app.service = services;

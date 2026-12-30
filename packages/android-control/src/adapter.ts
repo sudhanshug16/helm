@@ -29,8 +29,8 @@ export interface NativeAndroidControl {
 }
 
 const unsupported: AndroidCapabilities = {
-  isSupported: false, flavor: null, notificationListener: false, smsAvailable: false, smsReceive: false,
-  smsRead: false, smsSend: false, accessibilityAvailable: false, accessibilityService: false,
+  isSupported: false, notificationListener: false, smsAvailable: false, smsReceive: false,
+  smsRead: false, smsSend: false, accessibilityService: false,
   microphone: false, overlayPermission: false, voiceImeEnabled: false, voiceImeSelected: false,
   voiceOverlayRunning: false, voiceConfigured: false,
 };

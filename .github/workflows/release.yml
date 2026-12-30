@@ -587,7 +587,6 @@ jobs:
     timeout-minutes: 60
     env:
       VERSION: ${{ needs.prepare.outputs.version }}
-      HELM_BUILD_FLAVOR: sideload
       # app.config.ts derives `version` and a monotonic android.versionCode from this, so each APK
       # installs over the previous release.
       HELM_RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
@@ -615,7 +614,7 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
-      - name: Check Expo Android config per flavor
+      - name: Check Expo Android config
         run: bun run --cwd apps/mobile check:android
 
       - name: Prebuild Android project
@@ -626,7 +625,6 @@ jobs:
         run: |
           bunx expo prebuild --platform android --no-install --clean
           printf '\norg.gradle.caching=true\norg.gradle.parallel=true\norg.gradle.jvmargs=-Xmx4g -XX:MaxMetaspaceSize=1g\n' >> android/gradle.properties
-          grep -qx 'helm.buildFlavor=sideload' android/gradle.properties
           ndk_version="$(sed -n 's/.*ndkVersion.*"\([0-9][0-9.]*\)".*/\1/p' android/build.gradle | head -n1)"
           ndk_version="${ndk_version:-27.1.12297006}"
           sdk_root="${ANDROID_HOME:-/usr/local/lib/android/sdk}"

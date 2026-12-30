@@ -57,13 +57,11 @@ export type PermissionKind = "notification" | "sms" | "accessibility" | "microph
 
 export interface AndroidCapabilities {
   isSupported: boolean;
-  flavor: "play" | "sideload" | null;
   notificationListener: boolean;
   smsAvailable: boolean;
   smsReceive: boolean;
   smsRead: boolean;
   smsSend: boolean;
-  accessibilityAvailable: boolean;
   accessibilityService: boolean;
   /** RECORD_AUDIO granted. */
   microphone: boolean;

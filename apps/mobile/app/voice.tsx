@@ -298,7 +298,7 @@ export default function VoiceScreen() {
                 <SetupRow
                   title="Accessibility auto-insert" ok={Boolean(capabilities?.accessibilityService)} okLabel="On" offLabel="Clipboard fallback"
                   detail={capabilities?.accessibilityService ? undefined : "Without the accessibility service, text is copied for you to paste."}
-                  action={capabilities?.accessibilityService || !capabilities?.accessibilityAvailable ? undefined
+                  action={capabilities?.accessibilityService ? undefined
                     : <Button size="sm" label="Enable" loading={busy === "perm-accessibility"} onPress={permission("accessibility")} />}
                 />
                 <View style={s.actions}>

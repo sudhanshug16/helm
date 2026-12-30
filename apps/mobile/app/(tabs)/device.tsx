@@ -107,7 +107,7 @@ export default function Device() {
     { key: "notifications", title: "Notification Listener", permission: "notification", available: true, granted: capabilities?.notificationListener ?? false },
     { key: "sms", title: "SMS Bridge", permission: "sms", available: capabilities?.smsAvailable ?? false,
       granted: Boolean(capabilities?.smsReceive && capabilities.smsSend) },
-    { key: "accessibility", title: "Accessibility Service", permission: "accessibility", available: capabilities?.accessibilityAvailable ?? false,
+    { key: "accessibility", title: "Accessibility Service", permission: "accessibility", available: true,
       granted: capabilities?.accessibilityService ?? false },
   ];
   const voicePermissions: { title: string; permission: PermissionKind; granted: boolean; detail: string }[] = [
@@ -216,7 +216,7 @@ export default function Device() {
         <Text style={s.muted}>{theme.mode === "system" ? `Following your phone (${theme.scheme})` : `Always ${theme.mode}`}</Text>
       </Panel>
 
-      <SectionHeader title="Android Control Bridge" detail={native ? "Sideload build" : undefined} />
+      <SectionHeader title="Android Control Bridge" />
       <Panel>
         {native ? (
           <>
@@ -226,7 +226,7 @@ export default function Device() {
                 <View style={s.spread}>
                   <View style={{ flex: 1, gap: 3 }}>
                     <Text style={s.label}>{feature.title}</Text>
-                    <Text style={s.muted}>{!feature.available ? "Unavailable on this build or device" : feature.granted ? "Android permission granted" : "Android permission required"}</Text>
+                    <Text style={s.muted}>{!feature.available ? "Unavailable on this device" : feature.granted ? "Android permission granted" : "Android permission required"}</Text>
                   </View>
                   <Switch
                     accessibilityLabel={feature.title}

@@ -1,9 +1,9 @@
 /**
- * Verifies the Android config generated for each HELM_BUILD_FLAVOR without writing `android/`:
+ * Verifies the generated Android config without writing `android/`:
  * evaluates the Expo config (including the @helm/android-control plugin) in introspection mode and
- * asserts the resulting AndroidManifest and gradle.properties.
+ * asserts the resulting AndroidManifest.
  *
- *   bun scripts/check-android-flavors.ts
+ *   bun scripts/check-android-config.ts
  */
 import { join } from "node:path";
 
@@ -16,7 +16,6 @@ type Introspected = {
     modResults: {
       android: {
         manifest: { manifest: { "uses-permission"?: Named[]; application?: (Named & { service?: Service[]; receiver?: Named[] })[] } };
-        gradleProperties: { type: string; key?: string; value?: string }[];
       };
     };
   };
@@ -33,8 +32,8 @@ const voiceIme = "dev.helm.androidcontrol.HelmVoiceImeService";
 const voiceOverlay = "dev.helm.androidcontrol.HelmVoiceOverlayService";
 const voiceTile = "dev.helm.androidcontrol.HelmVoiceTileService";
 
-function introspect(flavor: string, releaseVersion?: string): { code: number; stdout: string; stderr: string } {
-  const env: Record<string, string | undefined> = { ...process.env, CI: "1", EXPO_NO_TELEMETRY: "1", HELM_BUILD_FLAVOR: flavor };
+function introspect(releaseVersion?: string): { code: number; stdout: string; stderr: string } {
+  const env: Record<string, string | undefined> = { ...process.env, CI: "1", EXPO_NO_TELEMETRY: "1" };
   if (releaseVersion === undefined) delete env.HELM_RELEASE_VERSION;
   else env.HELM_RELEASE_VERSION = releaseVersion;
   const result = Bun.spawnSync([process.execPath, expoCli, "config", "--type", "introspect", "--json"], { cwd: root, env });
@@ -46,10 +45,9 @@ const check = (ok: boolean, message: string) => {
   if (!ok) failures.push(message);
 };
 
-const flavor = "sideload";
-const sideloadRun = introspect(flavor);
-if (sideloadRun.code !== 0) throw new Error(`expo config failed for ${flavor} (exit ${sideloadRun.code}):\n${sideloadRun.stderr}`);
-const config = JSON.parse(sideloadRun.stdout) as Introspected;
+const baseRun = introspect();
+if (baseRun.code !== 0) throw new Error(`expo config failed (exit ${baseRun.code}):\n${baseRun.stderr}`);
+const config = JSON.parse(baseRun.stdout) as Introspected;
 const android = config._internal.modResults.android;
 const manifest = android.manifest.manifest;
 const app = manifest.application?.[0];
@@ -57,33 +55,31 @@ const names = (entries: Named[] | undefined) => (entries ?? []).map((entry) => e
 const permissions = names(manifest["uses-permission"]);
 const services = names(app?.service);
 const receivers = names(app?.receiver);
-const gradleFlavor = android.gradleProperties.filter((entry) => entry.type === "property" && entry.key === "helm.buildFlavor");
 
-check(config.android?.package === "dev.helm.mobile", `${flavor}: android.package is ${config.android?.package}`);
-check(app?.$["android:usesCleartextTraffic"] === "true", `${flavor}: usesCleartextTraffic is not enabled`);
-check(gradleFlavor.length === 1 && gradleFlavor[0]?.value === flavor, `${flavor}: gradle.properties helm.buildFlavor is ${JSON.stringify(gradleFlavor)}`);
-for (const permission of sms) check(permissions.includes(permission), `${flavor}: ${permission} missing`);
-check(new Set(permissions).size === permissions.length, `${flavor}: duplicate uses-permission entries`);
-check(services.includes(accessibility), `${flavor}: ${accessibility} missing`);
-check(receivers.includes(smsReceiver), `${flavor}: ${smsReceiver} missing`);
+check(config.android?.package === "dev.helm.mobile", `android.package is ${config.android?.package}`);
+check(app?.$["android:usesCleartextTraffic"] === "true", "usesCleartextTraffic is not enabled");
+for (const permission of sms) check(permissions.includes(permission), `${permission} missing`);
+check(new Set(permissions).size === permissions.length, "duplicate uses-permission entries");
+check(services.includes(accessibility), `${accessibility} missing`);
+check(receivers.includes(smsReceiver), `${smsReceiver} missing`);
 
 // Helm Voice: keyboard (IME), floating bubble (microphone foreground service) and Quick Settings tile.
-for (const permission of voicePermissions) check(permissions.includes(permission), `${flavor}: ${permission} missing`);
-check(new Set(services).size === services.length, `${flavor}: duplicate service entries`);
+for (const permission of voicePermissions) check(permissions.includes(permission), `${permission} missing`);
+check(new Set(services).size === services.length, "duplicate service entries");
 const findService = (name: string) => app?.service?.find((entry) => entry.$["android:name"] === name);
 const actions = (entry: Service | undefined) => (entry?.["intent-filter"] ?? []).flatMap((filter) => names(filter.action));
 const ime = findService(voiceIme);
-check(ime?.$["android:permission"] === "android.permission.BIND_INPUT_METHOD", `${flavor}: ${voiceIme} missing or not guarded by BIND_INPUT_METHOD`);
-check(actions(ime).includes("android.view.InputMethod"), `${flavor}: ${voiceIme} lacks the android.view.InputMethod intent-filter`);
+check(ime?.$["android:permission"] === "android.permission.BIND_INPUT_METHOD", `${voiceIme} missing or not guarded by BIND_INPUT_METHOD`);
+check(actions(ime).includes("android.view.InputMethod"), `${voiceIme} lacks the android.view.InputMethod intent-filter`);
 check(ime?.["meta-data"]?.some((entry) => entry.$["android:name"] === "android.view.im" && entry.$["android:resource"] === "@xml/helm_voice_ime") === true,
-  `${flavor}: ${voiceIme} lacks android.view.im metadata`);
+  `${voiceIme} lacks android.view.im metadata`);
 const overlay = findService(voiceOverlay);
-check(overlay?.$["android:foregroundServiceType"] === "microphone", `${flavor}: ${voiceOverlay} missing or not a microphone foreground service`);
-check(overlay?.$["android:exported"] === "false", `${flavor}: ${voiceOverlay} must not be exported`);
+check(overlay?.$["android:foregroundServiceType"] === "microphone", `${voiceOverlay} missing or not a microphone foreground service`);
+check(overlay?.$["android:exported"] === "false", `${voiceOverlay} must not be exported`);
 const tile = findService(voiceTile);
-check(tile?.$["android:permission"] === "android.permission.BIND_QUICK_SETTINGS_TILE", `${flavor}: ${voiceTile} missing or not guarded by BIND_QUICK_SETTINGS_TILE`);
-check(actions(tile).includes("android.service.quicksettings.action.QS_TILE"), `${flavor}: ${voiceTile} lacks the QS_TILE intent-filter`);
-console.log(`${flavor}: ${permissions.length} permissions, services=[${services.join(", ")}], receivers=[${receivers.join(", ")}]`);
+check(tile?.$["android:permission"] === "android.permission.BIND_QUICK_SETTINGS_TILE", `${voiceTile} missing or not guarded by BIND_QUICK_SETTINGS_TILE`);
+check(actions(tile).includes("android.service.quicksettings.action.QS_TILE"), `${voiceTile} lacks the QS_TILE intent-filter`);
+console.log(`${permissions.length} permissions, services=[${services.join(", ")}], receivers=[${receivers.join(", ")}]`);
 
 // HELM_RELEASE_VERSION drives `version` and a monotonic Android versionCode (default 0.1.0 → 10000).
 for (const [releaseVersion, expectedVersion, expectedCode] of [
@@ -92,7 +88,7 @@ for (const [releaseVersion, expectedVersion, expectedCode] of [
   ["v1.2.3", "1.2.3", 10_020_003],
   ["1.2.3-beta.1", "1.2.3-beta.1", 10_020_003],
 ] as const) {
-  const run = introspect("sideload", releaseVersion);
+  const run = introspect(releaseVersion);
   if (run.code !== 0) throw new Error(`expo config failed for HELM_RELEASE_VERSION=${releaseVersion} (exit ${run.code}):\n${run.stderr}`);
   const config = JSON.parse(run.stdout) as Introspected;
   check(config.version === expectedVersion, `HELM_RELEASE_VERSION=${releaseVersion}: version is ${config.version}, expected ${expectedVersion}`);
@@ -100,14 +96,11 @@ for (const [releaseVersion, expectedVersion, expectedCode] of [
   console.log(`HELM_RELEASE_VERSION=${releaseVersion ?? "(unset)"}: version ${config.version}, versionCode ${config.android?.versionCode}`);
 }
 for (const invalid of ["not-a-version", "201.0.0", "0.1000.0", "0.1.10000"]) {
-  check(introspect("sideload", invalid).code !== 0, `HELM_RELEASE_VERSION=${invalid} must be rejected`);
+  check(introspect(invalid).code !== 0, `HELM_RELEASE_VERSION=${invalid} must be rejected`);
 }
-
-// The @helm/android-control plugin throws on unknown flavors; the Expo CLI exits non-zero (it does not echo the message).
-check(introspect("bogus").code !== 0, "an invalid HELM_BUILD_FLAVOR must be rejected");
 
 if (failures.length) {
-  console.error(`Android flavor check failed:\n- ${failures.join("\n- ")}`);
+  console.error(`Android config check failed:\n- ${failures.join("\n- ")}`);
   process.exit(1);
 }
-console.log("Android sideload config OK (sideload + voice permissions/services, release version/versionCode, invalid flavor/version rejected)");
+console.log("Android config OK (SMS, accessibility and voice permissions/services, release version/versionCode, invalid version rejected)");
