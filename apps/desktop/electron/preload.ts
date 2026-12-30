@@ -87,6 +87,7 @@ const bridge: HiddenPageBridge = {
     onDictate: (listener) => subscribe(EVENTS.pointAskDictate, listener),
     onClosed: (listener) => subscribe(EVENTS.pointAskClosed, listener),
   },
+  setUpdate: (update) => ipcRenderer.send(IPC.updateState, update),
   setAppBadge: (count) => ipcRenderer.send(IPC.appBadge, count),
   notice: (text) => ipcRenderer.send(IPC.appNotice, text),
 };

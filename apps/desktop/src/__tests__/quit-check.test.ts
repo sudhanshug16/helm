@@ -6,9 +6,13 @@ test("Quit asks only for chats this computer's helmd is working on", async () =>
   const run = (podId: string, threadId: string) => ({ podId, threadId });
   const helmd = Bun.serve({ port: 0, hostname: "127.0.0.1", async fetch(request) {
     if (new URL(request.url).pathname === "/health") return Response.json({ service: "helmd", podId: "here" });
-    seen.push([request.headers.get("authorization"), (await request.json() as { method: string; params: unknown }).params]);
+    const { method, params } = await request.json() as { method: string; params: { threadId: string } };
+    // A title being written runs too, in a thread helmd keeps to itself; a worker belongs to the chat that sent it.
+    if (method === "threads.get") return params.threadId === "title" ? Response.json({ ok: false, error: { code: "not_found" } })
+      : Response.json({ ok: true, result: { thread: { id: params.threadId, ...(params.threadId === "worker" && { handoff: {}, parentThreadId: "a" }) } } });
+    seen.push([request.headers.get("authorization"), params]);
     // Two runs in one chat, one in another, and one on the person's other computer.
-    return Response.json({ ok: true, result: { items: [run("here", "a"), run("here", "a"), run("here", "b"), run("laptop", "c")] } });
+    return Response.json({ ok: true, result: { items: [run("here", "a"), run("here", "a"), run("here", "b"), run("here", "worker"), run("here", "title"), run("laptop", "c")] } });
   } });
   try {
     expect(await chatsAtWork(`http://127.0.0.1:${helmd.port}`, "owner")).toBe(2);

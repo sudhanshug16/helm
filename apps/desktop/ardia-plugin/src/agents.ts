@@ -227,7 +227,7 @@ async function connect() {
 }
 
 /** The last ordinary window: Little Ardia has no sidebar, so a tab there would be one nobody sees. */
-async function mainWindow(): Promise<string> {
+export async function mainWindow(): Promise<string> {
   const all = (ardiaWindows() as { id: string; focused: boolean; private: boolean }[]).filter((window) => !window.private);
   for (const { id } of all.sort((a, b) => Number(b.focused) - Number(a.focused))) {
     const { kind } = (await call("windows.get", { window: id })) as { kind: string };

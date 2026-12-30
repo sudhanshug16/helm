@@ -87,8 +87,7 @@ async function changeMicrophone(change: MicrophoneChange) {
     if (!mic) throw new Error("That microphone is no longer connected.");
     if (!("name" in change)) return rememberMicForCurrentSetup(devices, mic);
     // The same name again means this microphone from now on, not two of that name.
-    const same = Object.entries(readMicProfiles().manualProfiles).find(([, { name }]) => name.toLowerCase() === change.name.toLowerCase());
-    if (same) deleteManualMicProfile(same[0]);
+    for (const [id, { name }] of Object.entries(readMicProfiles().manualProfiles)) if (name.toLowerCase() === change.name.toLowerCase()) deleteManualMicProfile(id);
     return saveManualMicProfile(change.name, mic).state;
   };
   const profiles = apply();
@@ -113,6 +112,11 @@ export async function answerAppCall(method: string, params: unknown): Promise<un
     case "dictation.sync": return inTurn(syncHotkeys);
     /** From the app itself, never from a page: it is not in `DESKTOP_CALLS`. */
     case "engine.ready": useHelmStore.getState().retryNow(); return null;
+    /** The menu bar item's own line. */
+    case "update.install": {
+      const { callSystem, updateStatus } = useHelmStore.getState();
+      return callSystem("system.update_apply", { scope: "client", targetVersion: updateStatus?.latestVersion });
+    }
     /** These three too come only from the app: its recorder panel, and a quit while it records. */
     case "clips.devices": return clipDevices();
     case "clips.start": await startClipRecording(params as ClipRecordOptions); return null;

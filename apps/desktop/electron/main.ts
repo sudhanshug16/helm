@@ -6,7 +6,7 @@
  * that is never shown (`src/background.ts`) records and talks to helmd for the hotkeys.
  */
 import { flushMainSentry, initMainSentry } from "./sentry";
-import type { DesktopArdiaStatus } from "../src/lib/desktop-bridge";
+import type { AppUpdate, DesktopArdiaStatus } from "../src/lib/desktop-bridge";
 import { placeUrl } from "../src/lib/places-url";
 import type { SetupAction } from "../src/lib/setup-state";
 import { hasModifier, isSingleModifierShortcut } from "../src/lib/shortcut-recorder";
@@ -64,6 +64,8 @@ let setup: SetupController | undefined;
 let quitting = false;
 /** Chats with something new, and questions for a secret. */
 let unread = 0;
+/** A newer Helm that can be installed from the menu bar item. */
+let update: AppUpdate | undefined;
 /** An update is being installed: no new recording until the restart. */
 let updating = false;
 
@@ -246,6 +248,8 @@ function createPage(): BrowserWindow {
     dictationManager?.updateHud({ phase: "idle", level: 0, durationMs: 0 });
     clipsManager?.updateHud({ phase: "idle" });
     unread = 0;
+    update = undefined;
+    tray?.refresh();
     for (const answer of pageAnswers.values()) answer({ ok: false, error: "Helm had to start its recorder again. Try once more." });
     if (reason !== "clean-exit") again(reason);
   });
@@ -394,6 +398,11 @@ function registerIpc(): void {
   });
 
   registerTelemetryIpc(handle, telemetry);
+  ipcMain.on(IPC.updateState, (event, next: AppUpdate | undefined) => {
+    if (!fromPage(event)) return;
+    update = next && typeof next.version === "string" ? { version: next.version.slice(0, 40), installing: next.installing === true } : undefined;
+    tray?.refresh();
+  });
   ipcMain.on(IPC.appBadge, (event, count) => {
     if (!fromPage(event) || !Number.isSafeInteger(count) || count === unread) return;
     unread = Math.max(0, count);
@@ -468,8 +477,11 @@ function registerIpc(): void {
 }
 
 let askingToQuit = false;
-/** Quit, chosen by the person. A logout or an update doesn't come through here and is never held up. */
-async function quitFromMenu(): Promise<void> {
+/**
+ * Quit or restart, chosen by the person. A logout or an update doesn't come through here and is never held up; neither does
+ * Quit in the Dock, which can't be told from a logout. (The Dock icon is only there with the setup window.)
+ */
+async function quitFromMenu(restart = false): Promise<void> {
   if (askingToQuit) return;
   askingToQuit = true;
   try {
@@ -479,6 +491,7 @@ async function quitFromMenu(): Promise<void> {
       const { response } = await dialog.showMessageBox({ type: "none", buttons: ["Quit", "Cancel"], defaultId: 1, cancelId: 1, ...quitQuestion(chats) });
       if (response !== 0) return;
     }
+    if (restart) app.relaunch();
     app.quit();
   } finally { askingToQuit = false; }
 }
@@ -641,7 +654,7 @@ if (!app.requestSingleInstanceLock()) {
       fixHotkey: () => {
         const { state, shortcut } = dictation().hotkey;
         if (state === "permission") void permissions().requestOsPermission("accessibility");
-        else if (state === "restart") { app.relaunch(); app.quit(); }
+        else if (state === "restart") void quitFromMenu(true);
         else if (state === "failed" && isSingleModifierShortcut(shortcut)) void dictation().retryHotkey();
         else void openInArdia(placeUrl(pageUrl, { place: "settings", tab: "dictation" }));
       },
@@ -650,7 +663,9 @@ if (!app.requestSingleInstanceLock()) {
       showUnsentClips: () => { if (clipsManager) void shell.openPath(clipsManager.spoolsDir); },
       setUp: () => { void setup?.refresh().then(() => setup?.show(true)); },
       quit: () => { void quitFromMenu(); },
-      unread: () => unread,
+      unread: () => engine.facts.state === "failed" ? 0 : unread,
+      update: () => update,
+      installUpdate: () => { void askPage("update.install", {}, 30_000).catch((error: unknown) => notice(`Helm could not update: ${error instanceof Error ? error.message : String(error)}`)); },
     });
     appLink = new AppLinkClient({
       url: localUrl(), version: app.getVersion(), platform: process.platform, token: () => readOwnerToken(), key: () => ardia?.key,

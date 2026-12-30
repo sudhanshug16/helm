@@ -1,5 +1,6 @@
 import type { DictationHotkey } from "@helm/protocol";
-import type { DesktopClipHudState } from "../lib/desktop-bridge";
+import type { AppUpdate, DesktopClipHudState } from "../lib/desktop-bridge";
+import { appUpdate } from "../lib/desktop-updates";
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -202,7 +203,7 @@ test("an Ardia that doesn't open is said in the window", async () => {
 });
 
 test("the menu bar item has six things and no way to a window of Helm's", () => {
-  const host = { appRoot: "", view: () => undefined, engine: () => ready, connected: () => true, opensAtLogin: () => true, setOpensAtLogin() {}, openArdia() {}, setUp() {}, quit() {}, unread: () => 0,
+  const host = { appRoot: "", view: () => undefined, engine: () => ready, connected: () => true, opensAtLogin: () => true, setOpensAtLogin() {}, openArdia() {}, setUp() {}, quit() {}, unread: () => 0, update: () => undefined, installUpdate() {},
     clip: () => undefined, recordClip() {}, clipCommand() {}, unsentClips: () => 0, showUnsentClips() {},
     hotkey: () => ({ shortcut: "RightOption", state: "on" as const }), fixHotkey() {} };
   expect(trayTemplate(host).flatMap((item) => item.label ?? [])).toEqual(["Helm is running", "Record a Clip…", "Open Ardia", "Set Up…", "Open at Login", "Quit Helm"]);
@@ -213,7 +214,7 @@ test("the menu bar item has six things and no way to a window of Helm's", () => 
 
 test("a dictation key that doesn't work is said in the menu bar item, in one line that helps", () => {
   let pressed = 0;
-  const host = { appRoot: "", view: () => undefined, engine: () => ready, connected: () => true, opensAtLogin: () => undefined, setOpensAtLogin() {}, openArdia() {}, setUp() {}, quit() {}, unread: () => 0, fixHotkey: () => { pressed++; },
+  const host = { appRoot: "", view: () => undefined, engine: () => ready, connected: () => true, opensAtLogin: () => undefined, setOpensAtLogin() {}, openArdia() {}, setUp() {}, quit() {}, unread: () => 0, update: () => undefined, installUpdate() {}, fixHotkey: () => { pressed++; },
     clip: () => undefined, recordClip() {}, clipCommand() {}, unsentClips: () => 0, showUnsentClips() {} };
   const lines = (hotkey: DictationHotkey) => trayTemplate({ ...host, hotkey: () => hotkey }).flatMap((item) => item.label ?? []);
   const key = process.platform === "darwin" ? "Right Option" : "Right Alt";
@@ -228,9 +229,27 @@ test("a dictation key that doesn't work is said in the menu bar item, in one lin
   expect(pressed).toBe(1);
 });
 
+test("a newer Helm is one line in the menu bar item, which installs it; without one there is no line", () => {
+  let pressed = 0;
+  const lines = (update: AppUpdate | undefined) => trayTemplate({
+    appRoot: "", view: () => undefined, engine: () => ready, connected: () => true, opensAtLogin: () => undefined, setOpensAtLogin() {}, openArdia() {}, setUp() {}, quit() {}, unread: () => 0, clip: () => undefined, recordClip() {}, clipCommand() {},
+    unsentClips: () => 0, showUnsentClips() {}, hotkey: () => ({ shortcut: "RightOption", state: "on" as const }), fixHotkey() {}, update: () => update, installUpdate: () => { pressed++; },
+  }).filter((item) => /Updat/.test(item.label ?? ""));
+  expect(lines(undefined)).toEqual([]);
+  const [ready1] = lines({ version: "0.2.2", installing: false });
+  expect([ready1!.label, ready1!.enabled]).toEqual(["Update to 0.2.2", true]);
+  (ready1!.click as () => void)();
+  expect(pressed).toBe(1);
+  expect(lines({ version: "0.2.2", installing: true })[0]).toMatchObject({ label: "Updating to 0.2.2…", enabled: false });
+  const client = { clientId: "c", version: "0.2.1", platform: "darwin-arm64", canSelfUpdate: true } as never, status = { latestVersion: "0.2.2", pods: [], clients: [] } as never;
+  expect(appUpdate({ updateStatus: status, updateClient: client })).toEqual({ version: "0.2.2", installing: false });
+  expect(appUpdate({ updateStatus: status, updateClient: client, clientUpdating: "0.2.2" })).toEqual({ version: "0.2.2", installing: true });
+  expect([appUpdate({ updateStatus: null }), appUpdate({ updateStatus: { latestVersion: "0.2.1", pods: [], clients: [] } as never, updateClient: client })]).toEqual([undefined, undefined]);
+});
+
 test("the menu bar item shows a recording, with Stop at the top, and recordings that were not sent", () => {
   const pressed: string[] = [];
-  const host = { appRoot: "", view: () => undefined, engine: () => ready, connected: () => true, opensAtLogin: () => undefined, setOpensAtLogin() {}, openArdia() {}, setUp() {}, quit() {}, unread: () => 0,
+  const host = { appRoot: "", view: () => undefined, engine: () => ready, connected: () => true, opensAtLogin: () => undefined, setOpensAtLogin() {}, openArdia() {}, setUp() {}, quit() {}, unread: () => 0, update: () => undefined, installUpdate() {},
     recordClip() {}, clipCommand: (action: string) => { pressed.push(action); }, unsentClips: () => 0, showUnsentClips() {}, hotkey: () => ({ shortcut: "RightOption", state: "on" as const }), fixHotkey() {} };
   const labels = (clip: DesktopClipHudState) => trayTemplate({ ...host, clip: () => clip }).flatMap((item) => item.label ?? []);
   expect(labels({ phase: "recording", durationMs: 1000 })).toEqual(["Recording a clip", "Stop Recording", "Pause", "Discard Recording", "Open Ardia", "Set Up…", "Quit Helm"]);

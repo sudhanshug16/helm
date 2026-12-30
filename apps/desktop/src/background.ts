@@ -5,6 +5,7 @@
 import { dockBadgeCount } from "./lib/attention";
 import { installArdiaApp } from "./lib/ardia-app";
 import { getDesktopBridge } from "./lib/desktop-bridge";
+import { appUpdate } from "./lib/desktop-updates";
 import { clipCommand, recoverClips } from "./lib/clip-recorder";
 import { cancelDictation, handleDictationHotkey, isDictationRecording, refreshDictationMics, switchDictationMic, syncDictationShortcut } from "./lib/dictation-recorder";
 import { probePod } from "./lib/pod-config";
@@ -50,6 +51,9 @@ setInterval(() => { if (helmdHere(useHelmStore.getState())) void recoverClips();
 
 let session = -1;
 let shownUnread = 0;
+let wantedUnread = 0;
+let unreadTimer: ReturnType<typeof setTimeout> | undefined;
+let shownUpdate: ReturnType<typeof appUpdate>;
 useHelmStore.subscribe((state, before) => {
   if (state.mode === "live" && state.session !== session) {
     session = state.session;
@@ -59,7 +63,15 @@ useHelmStore.subscribe((state, before) => {
   if (helmdHere(state) && !helmdHere(before)) void recoverClips();
   // Quiet on the menu bar item, as the app has no Dock icon to put it on.
   const unread = state.mode === "live" ? dockBadgeCount({ ...state, webApps: [] }) : 0;
-  if (unread !== shownUnread) { shownUnread = unread; getDesktopBridge()?.setAppBadge?.(unread); }
+  if (unread !== wantedUnread) {
+    // A reply in the chat being read counts for a moment, until its page says it was read.
+    const more = unread > shownUnread;
+    wantedUnread = unread;
+    clearTimeout(unreadTimer);
+    unreadTimer = setTimeout(() => { if (unread !== shownUnread) { shownUnread = unread; getDesktopBridge()?.setAppBadge?.(unread); } }, more ? 1500 : 0);
+  }
+  const update = state.mode === "live" ? appUpdate(state) : undefined;
+  if (JSON.stringify(update) !== JSON.stringify(shownUpdate)) { shownUpdate = update; getDesktopBridge()?.setUpdate?.(update); }
   if (state.notices.length) {
     for (const text of state.notices) getDesktopBridge()?.notice?.(text);
     useHelmStore.setState({ notices: [], noticeActions: [] });

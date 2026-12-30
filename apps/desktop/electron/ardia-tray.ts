@@ -4,7 +4,7 @@ import { join } from "node:path";
 import type { DictationHotkey } from "@helm/protocol";
 import type { EngineFacts, SetupView } from "../src/lib/setup-state";
 import { formatAcceleratorLabel, isSingleModifierShortcut } from "../src/lib/shortcut-recorder";
-import type { DesktopClipHudState } from "../src/lib/desktop-bridge";
+import type { AppUpdate, DesktopClipHudState } from "../src/lib/desktop-bridge";
 import { CLIP_SHORTCUT } from "./clips";
 
 export interface ArdiaTrayHost {
@@ -27,6 +27,8 @@ export interface ArdiaTrayHost {
   unsentClips: () => number;
   showUnsentClips: () => void;
   quit: () => void;
+  update: () => AppUpdate | undefined;
+  installUpdate: () => void;
   /** Chats with something new. */
   unread: () => number;
 }
@@ -60,6 +62,7 @@ export function hotkeyProblem({ shortcut, state }: DictationHotkey): string | un
 
 export function trayTemplate(host: ArdiaTrayHost): MenuItemConstructorOptions[] {
   const login = host.opensAtLogin(), problem = hotkeyProblem(host.hotkey());
+  const update = host.update();
   const clip = host.clip(), unsent = host.unsentClips();
   return [
     { label: clip ? clip.phase === "paused" ? "Recording is paused" : "Recording a clip" : trayStatus(host.engine(), host.connected(), host.view()), enabled: false },
@@ -76,6 +79,7 @@ export function trayTemplate(host: ArdiaTrayHost): MenuItemConstructorOptions[] 
     { label: "Set Up…", click: host.setUp },
     ...(login === undefined ? [] : [{ label: "Open at Login", type: "checkbox" as const, checked: login, click: () => host.setOpensAtLogin(!login) }]),
     { type: "separator" },
+    ...(update ? [{ label: update.installing ? `Updating to ${update.version}…` : `Update to ${update.version}`, enabled: !update.installing, click: host.installUpdate }] : []),
     { label: "Quit Helm", click: host.quit },
   ];
 }

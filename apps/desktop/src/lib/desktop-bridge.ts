@@ -596,6 +596,8 @@ export interface HelmDesktopBridge {
     isFullScreen?(): Promise<boolean>;
     onFullScreenChange?(listener: (fullScreen: boolean) => void): () => void;
   };
+  /** A newer Helm this app can install by itself, for the menu bar item. */
+  setUpdate?(update: AppUpdate | undefined): void;
   /** How many chats have something new; shown on the menu bar item. */
   setAppBadge?(count: number): void;
   /** Validate (and optionally open in the system browser) an http(s) URL without credentials. */
@@ -696,6 +698,8 @@ export function desktopPlatform(): "mac" | "desktop" | "web" {
   return bridge.platform === "darwin" ? "mac" : "desktop";
 }
 
+export interface AppUpdate { version: string; installing: boolean }
+
 /** The parts the hidden page has (`electron/preload.ts`). The others belonged to the window Helm had before Ardia. */
-export type HiddenPageBridge = Pick<HelmDesktopBridge, "platform" | "pods" | "updates" | "dictation" | "clips" | "telemetry" | "ardia" | "pointAsk" | "notice" | "setAppBadge">
+export type HiddenPageBridge = Pick<HelmDesktopBridge, "platform" | "pods" | "updates" | "dictation" | "clips" | "telemetry" | "ardia" | "pointAsk" | "notice" | "setAppBadge" | "setUpdate">
   & { permissions: Pick<DesktopPermissionsApi, "getSnapshot" | "requestOs" | "openOsSettings"> };

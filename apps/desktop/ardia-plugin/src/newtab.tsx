@@ -9,6 +9,8 @@ import { helm } from "./store";
 export default function NewTabPage(_props: {}, cx: ViewContext<{}>) {
   const wired = cx.useRef(false);
   if (!wired.current) { wired.current = true; helm.views.add(() => cx.notify()); }
+  // A private window is Ardia's own: chats are kept, and nothing of it should be.
+  if (helm.inPrivate) return <div class="relative w-full h-full"><NativeSlot class="w-full h-full" /></div>;
   const shortcut = askShortcut();
   const selected = isDark() ? "bg-[#333a42]" : "bg-[#ffffff]";
   // Without a live Helm these would only lead to a dead page.

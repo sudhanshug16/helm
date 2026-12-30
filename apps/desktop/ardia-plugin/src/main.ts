@@ -4,7 +4,7 @@ import { call } from "ardia/browser";
 import { changed, snapshot } from "ardia/state";
 import { changed as themeChanged } from "ardia/theme";
 import { get, set } from "ardia/storage";
-import { handOver, startAgents, stopAgents } from "./agents";
+import { mainWindow, handOver, startAgents, stopAgents } from "./agents";
 import { chatIcon } from "./icons";
 import { anew, boardUrl, chatOf, chatUrl, newChatUrl, pageOf, tabFor, type Closed } from "./model";
 import { isNewTab, NEW_TAB, openNewTab, openPlace, refreshPlaces } from "./places";
@@ -122,17 +122,19 @@ async function sync() {
       if (settled.length < missing.length) setTimeout(() => void sync(), SETTLE);
       missing = settled;
     }
-    if (missing.length) {
-      await restoreLayout({ tabs: missing.map((thread) => {
+    // Named, as it would be the window in front, and that may be a private one.
+    const windowId = missing.length || first ? await mainWindow().catch(() => undefined) : undefined;
+    if (missing.length && windowId) {
+      await restoreLayout({ windowId, tabs: missing.map((thread) => {
         const title = model.title(thread);
         return { url: chatUrl(base, thread.id), title, favicon: chatIcon(thread.id, title) };
       }) });
       for (const tab of list()) track(tab);
     }
-    if (first) {
+    if (first && windowId) {
       first = false;
       if (!list().some((tab: Tab) => tab.url === boardUrl(base))) {
-        await restoreLayout({ tabs: [{ url: boardUrl(base), title: "Work", favicon: chatIcon("board", "kanban"), pinKind: "tile", homeUrl: boardUrl(base) }] });
+        await restoreLayout({ windowId, tabs: [{ url: boardUrl(base), title: "Work", favicon: chatIcon("board", "kanban"), pinKind: "tile", homeUrl: boardUrl(base) }] });
       }
       await set("seeded", true);
     }
@@ -259,6 +261,12 @@ async function start() {
   helm.named = ((await get("named")) as Record<string, string> | null) ?? {};
   first = !(await get("seeded"));
   helm.link.onChange(() => { helm.changed(); void sync(); });
+  // One view is drawn in all windows, and isn't told in which. So the window in front decides.
+  const front = () => {
+    const now = !!(active() as Tab | null)?.private;
+    if (now !== helm.inPrivate) { helm.inPrivate = now; helm.changed(); }
+  };
+  front(); activeChanged.on(front);
   activeChanged.on(() => { if (isNewTab((active() as Tab | null)?.url ?? "-")) void refreshPlaces(); });
   opened.on(track);
   updated.on(track);

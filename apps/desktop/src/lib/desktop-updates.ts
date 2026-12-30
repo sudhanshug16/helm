@@ -1,3 +1,4 @@
+import type { AppUpdate } from "./desktop-bridge";
 import { isNewerVersion, newId, type ClientUpdateRegistration, type MeshUpdateStatus, type PodUpdateState, type UpdateClientCommand, type UpdatePhase } from "@helm/protocol";
 import pkg from "../../package.json";
 import { getDesktopBridge, type DesktopClientInfo } from "./desktop-bridge";
@@ -67,6 +68,13 @@ export const desktopUpdates: DesktopUpdateRuntime = {
 export function canUpdateClient(status: MeshUpdateStatus, client: ClientUpdateRegistration): boolean {
   return client.canSelfUpdate && isNewerVersion(status.latestVersion, client.version) &&
     (status.desktopPlatforms?.includes(client.platform) ?? true);
+}
+
+/** The update this app can put in by itself, if there is one. */
+export function appUpdate({ updateStatus, updateClient, clientUpdating }: { updateStatus: MeshUpdateStatus | null; updateClient?: ClientUpdateRegistration; clientUpdating?: string }): AppUpdate | undefined {
+  if (clientUpdating) return { version: clientUpdating, installing: true };
+  if (!updateStatus?.latestVersion || !updateClient || !canUpdateClient(updateStatus, updateClient)) return undefined;
+  return { version: updateStatus.latestVersion, installing: false };
 }
 
 export function mergePodUpdate(status: MeshUpdateStatus, pod: PodUpdateState): MeshUpdateStatus {

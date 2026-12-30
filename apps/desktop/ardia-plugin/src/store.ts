@@ -12,6 +12,8 @@ type Store = {
   named: Record<string, string>;
   /** How wide Ardia's sidebar is. */
   sidebar: number;
+  /** A private window is in front. */
+  inPrivate: boolean;
 };
 const place = globalThis as unknown as { __helm?: Store };
 export const helm: Store = place.__helm ??= {
@@ -25,5 +27,5 @@ export const helm: Store = place.__helm ??= {
   shortcut: "", clips: false, asked: 0,
   /** The title each chat's tab was last seen with. */
   named: {},
-  sidebar: 240,
+  sidebar: 240, inPrivate: false,
 };
