@@ -1,4 +1,4 @@
-import type { DictationConfig, DictationEngine } from "@helm/protocol";
+import { dictationShortcut, type DictationConfig, type DictationEngine } from "@helm/protocol";
 import {
   getDesktopBridge, type DesktopDictationHudState, type DesktopDictationMicState, type DesktopShortcutRegistration,
 } from "./desktop-bridge";
@@ -230,7 +230,7 @@ export async function syncDictationShortcut(config?: DictationConfig): Promise<D
     }
   }
   cachedConfig = cfg;
-  const result = await desktop.configureShortcut({ enabled: cfg.enabled, shortcut: cfg.shortcut });
+  const result = await desktop.configureShortcut({ enabled: cfg.enabled, shortcut: dictationShortcut(cfg, getDesktopBridge()!.platform) });
   lastShortcutRegistration = result;
   return result;
 }

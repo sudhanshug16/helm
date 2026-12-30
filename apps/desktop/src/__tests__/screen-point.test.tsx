@@ -593,22 +593,22 @@ describe("Point & Ask hotkey", () => {
   const dictation = { enabled: true, shortcut: "Alt+Space" };
 
   test("reserved hotkeys come from enabled Dictation only", () => {
-    expect(reservedHotkeys(dictation)).toEqual([
+    expect(reservedHotkeys(dictation, "darwin")).toEqual([
       { label: "Dictate & Paste", shortcut: "Alt+Space" },
     ]);
-    expect(reservedHotkeys({ ...dictation, enabled: false })).toEqual([]);
-    expect(reservedHotkeys({ enabled: true, shortcut: "RightOption" })).toEqual([{ label: "Dictate & Paste", shortcut: "RightOption" }]);
-    expect(pointShortcutCollision("Command+Shift+Space", reservedHotkeys(dictation), true)).toBeUndefined();
-    expect(pointShortcutCollision("Alt+Shift+Space", reservedHotkeys(dictation), true)).toBeUndefined();
+    expect(reservedHotkeys({ ...dictation, enabled: false }, "darwin")).toEqual([]);
+    expect(reservedHotkeys({ enabled: true }, "darwin")).toEqual([{ label: "Dictate & Paste", shortcut: "RightOption" }]);
+    expect(pointShortcutCollision("Command+Shift+Space", reservedHotkeys(dictation, "darwin"), true)).toBeUndefined();
+    expect(pointShortcutCollision("Alt+Shift+Space", reservedHotkeys(dictation, "darwin"), true)).toBeUndefined();
   });
 
   test("registers the default hotkey and re-registers only when it changes", () => {
     const manager = make();
-    const reg = manager.configure({ enabled: true, shortcut: "Alt+Shift+Space", reserved: reservedHotkeys(dictation) });
+    const reg = manager.configure({ enabled: true, shortcut: "Alt+Shift+Space", reserved: reservedHotkeys(dictation, "darwin") });
     expect(reg).toEqual({ ok: true, registered: true, shortcut: "Alt+Shift+Space" });
     expect(mockGlobalShortcuts.has("Alt+Shift+Space")).toBe(true);
     // Same input (e.g. agents changed) → no churn.
-    expect(manager.configure({ enabled: true, shortcut: "Alt+Shift+Space", reserved: reservedHotkeys(dictation), agents: [{ id: "a", name: "Ops" }] })).toBe(reg);
+    expect(manager.configure({ enabled: true, shortcut: "Alt+Shift+Space", reserved: reservedHotkeys(dictation, "darwin"), agents: [{ id: "a", name: "Ops" }] })).toBe(reg);
     manager.configure({ enabled: true, shortcut: "Control+Alt+P" });
     expect(mockGlobalShortcuts.has("Alt+Shift+Space")).toBe(false);
     expect(mockGlobalShortcuts.has("Control+Alt+P")).toBe(true);
@@ -618,10 +618,10 @@ describe("Point & Ask hotkey", () => {
 
   test("reserves only Dictation and refuses, bare modifiers and taken accelerators", () => {
     const manager = make();
-    const vsDictation = manager.configure({ enabled: true, shortcut: "Alt+Space", reserved: reservedHotkeys(dictation) });
+    const vsDictation = manager.configure({ enabled: true, shortcut: "Alt+Space", reserved: reservedHotkeys(dictation, "darwin") });
     expect(vsDictation).toMatchObject({ ok: false, registered: false, errorCode: "conflict" });
     expect(vsDictation.error).toContain("Dictate & Paste");
-    const free = manager.configure({ enabled: true, shortcut: "Command+Shift+Space", reserved: reservedHotkeys(dictation) });
+    const free = manager.configure({ enabled: true, shortcut: "Command+Shift+Space", reserved: reservedHotkeys(dictation, "darwin") });
     expect(free).toMatchObject({ ok: true, registered: true });
     expect(mockGlobalShortcuts.size).toBe(1);
     expect(manager.configure({ enabled: true, shortcut: "RightOption" })).toMatchObject({ ok: false, errorCode: "unsupported" });

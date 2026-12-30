@@ -75,13 +75,12 @@ export type ModifierHotkeyStartResult = { ok: true } | { ok: false; code: string
 export interface ModifierHotkeyMonitorOptions {
   findBinary?: () => string | undefined;
   spawnProcess?: (binary: string, args: string[]) => ChildProcess;
-  /** Called after `ready` when the helper exits or reports an error on its own. */
-  onFailure?: (code: string, error: string) => void;
+  /** The app has the Accessibility permission, which the helper can use too. */
+  trusted?: () => boolean;
 }
 
 export class ModifierHotkeyMonitor {
   private child?: ChildProcess;
-  private keyCode?: number;
   private settlePending?: (result: ModifierHotkeyStartResult) => void;
 
   constructor(private readonly opts: ModifierHotkeyMonitorOptions = {}) {}
@@ -90,9 +89,8 @@ export class ModifierHotkeyMonitor {
     return Boolean(this.child);
   }
 
-  /** Spawn the helper for `keyCode`; resolves once it reports `ready` (or fails / times out). */
-  start(keyCode: number, onAction: (action: ModifierHotkeyAction) => void): Promise<ModifierHotkeyStartResult> {
-    if (this.child && this.keyCode === keyCode) return Promise.resolve({ ok: true });
+  /** Spawn the helper for `keyCode`; resolves once it reports `ready` (or fails / times out). `onLost`: it worked and then ended by itself. */
+  start(keyCode: number, onAction: (action: ModifierHotkeyAction) => void, onLost?: (code: string, error: string) => void): Promise<ModifierHotkeyStartResult> {
     this.stop();
     const binary = (this.opts.findBinary ?? findModifierHotkeyBinary)();
     if (!binary) {
@@ -105,12 +103,11 @@ export class ModifierHotkeyMonitor {
 
     let child: ChildProcess;
     try {
-      child = (this.opts.spawnProcess ?? defaultSpawn)(binary, [String(keyCode)]);
+      child = (this.opts.spawnProcess ?? defaultSpawn)(binary, [String(keyCode), ...(this.opts.trusted?.() ? ["trusted"] : [])]);
     } catch (error) {
       return Promise.resolve({ ok: false, code: "spawn_failed", error: error instanceof Error ? error.message : String(error) });
     }
     this.child = child;
-    this.keyCode = keyCode;
 
     return new Promise((resolve) => {
       let settled = false;
@@ -137,7 +134,7 @@ export class ModifierHotkeyMonitor {
             settle({ ok: false, code: event.code, error: event.message });
             // The helper exits after reporting an error; detach so its exit isn't reported twice.
             this.stop();
-            if (wasSettled) this.opts.onFailure?.(event.code, event.message);
+            if (wasSettled) onLost?.(event.code, event.message);
             return;
           }
           const action = modifierHotkeyAction(event);
@@ -147,16 +144,14 @@ export class ModifierHotkeyMonitor {
       child.on("error", (error) => {
         if (this.child !== child) return;
         this.child = undefined;
-        this.keyCode = undefined;
-        if (settled) this.opts.onFailure?.("spawn_failed", error.message);
+        if (settled) onLost?.("spawn_failed", error.message);
         settle({ ok: false, code: "spawn_failed", error: error.message });
       });
       child.on("exit", (code, signal) => {
         if (this.child !== child) return; // stopped on purpose
         this.child = undefined;
-        this.keyCode = undefined;
         const error = `Modifier-key hotkey helper exited (${signal ?? `code ${code}`})${stderr.trim() ? `: ${stderr.trim()}` : ""}`;
-        if (settled) this.opts.onFailure?.("exited", error);
+        if (settled) onLost?.("exited", error);
         settle({ ok: false, code: "exited", error });
       });
     });
@@ -165,7 +160,6 @@ export class ModifierHotkeyMonitor {
   stop(): void {
     const child = this.child;
     this.child = undefined;
-    this.keyCode = undefined;
     this.settlePending?.({ ok: false, code: "stopped", error: "Modifier-key hotkey was stopped." });
     if (!child) return;
     try { child.stdin?.end(); } catch { /* ignore */ }

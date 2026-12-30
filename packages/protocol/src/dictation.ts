@@ -35,10 +35,17 @@ export const DictationSnippet = z.object({
 });
 export type DictationSnippet = z.infer<typeof DictationSnippet>;
 
+/** The hotkey in use. `platform`: of the Helm app, which listens for it, and not of helmd or of the page that shows it. */
+export const dictationShortcut = (config: { shortcut?: string | undefined }, platform: string): string =>
+  config.shortcut ?? (platform === "darwin" ? "RightOption" : "Alt+Space");
+
 export const DictationConfig = z.object({
   enabled: z.boolean().default(true),
-  /** Global Electron accelerator (e.g. `Alt+Space`, `CommandOrControl+Shift+D`). */
-  shortcut: z.string().trim().min(1).max(60).default("Alt+Space"),
+  /**
+   * Global hotkey: an Electron accelerator, or on a Mac one modifier such as `RightOption`. Left out until somebody chooses
+   * one, as the usual key depends on the computer the Helm app runs on: {@link dictationShortcut}.
+   */
+  shortcut: z.string().trim().min(1).max(60).optional(),
   provider: DictationProvider.default("auto"),
   /** Optional transcription model override (e.g. `whisper-large-v3-turbo`, `gpt-4o-mini-transcribe`, `gemini-2.5-flash`). */
   model: z.string().trim().min(1).max(120).optional(),

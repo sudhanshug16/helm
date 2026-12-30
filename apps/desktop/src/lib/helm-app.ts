@@ -3,7 +3,7 @@
  * Only settings and a few visible actions, never a capture: see `DESKTOP_CALLS` in `@helm/protocol`.
  */
 import { useEffect } from "react";
-import { APP_KEY_HEADER, type DesktopCall, type MicrophoneChoice, type SavedRecording } from "@helm/protocol";
+import { APP_KEY_HEADER, type DesktopCall, type DictationHotkey, type MicrophoneChoice, type SavedRecording } from "@helm/protocol";
 import { create } from "zustand";
 import { isBrowserTab } from "./browser-tab-flag";
 import type {
@@ -75,6 +75,7 @@ export const appPermissions: Pick<DesktopPermissionsApi, "getSnapshot" | "reques
   requestOs: (kind) => callApp("permissions.request", { kind }),
   openOsSettings: (kind) => callApp("permissions.openSettings", { kind }),
 };
+export const appDictationHotkey = () => callApp<DictationHotkey>("dictation.hotkey");
 export const appDictationSync = () => callApp<DesktopShortcutRegistration | null>("dictation.sync").then((value) => value ?? undefined);
 export type AppPointAsk = { config: PointAskConfig; registration: DesktopPointAskRegistration | null };
 export const appPointAsk = {

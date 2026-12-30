@@ -18,6 +18,8 @@ export const DESKTOP_CALLS = {
   "permissions.request": Os,
   "permissions.openSettings": Os,
   "dictation.sync": None,
+  /** Whether the hotkey works, and what it needs if not. */
+  "dictation.hotkey": None,
   /** While a page records a new hotkey. Ends by itself after a few seconds. */
   "hotkeys.pause": z.object({ on: z.boolean() }).strict(),
   /** Dictations kept on this computer because they could not be transcribed: time, length and reason, never sound or words. */
@@ -42,6 +44,8 @@ export const DESKTOP_CALLS = {
 export interface SavedRecording { id: string; createdAt: string; durationMs: number; status: "recording" | "pending" | "completed" | "failed"; error?: string; busy?: boolean }
 /** Answer to `microphone.get` and `.set`. No `chosen`: Helm picks. `profile`: chosen by a named profile made in an older version. */
 export interface MicrophoneChoice { devices: { deviceId: string; label: string }[]; chosen?: { label: string; deviceId?: string; profile?: string } }
+/** Answer to `dictation.hotkey`. `permission`: macOS doesn't let Helm hear it yet. `restart`: it does, but only after Helm was opened again. `unusable`: this key can't work on this computer. */
+export interface DictationHotkey { shortcut: string; state: "off" | "on" | "permission" | "restart" | "failed" | "unusable"; error?: string }
 export type DesktopCall = keyof typeof DESKTOP_CALLS;
 export const isDesktopCall = (name: unknown): name is DesktopCall => typeof name === "string" && Object.hasOwn(DESKTOP_CALLS, name);
 

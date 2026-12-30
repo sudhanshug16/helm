@@ -42,7 +42,7 @@ export function PointAskSettings({ dictation, isMac }: { dictation: DictationCon
     if (!remote || !appReady) return;
     void appPointAsk.get().then(({ config: current, registration }) => { setConfig(current); setNotice(registration && !registration.ok ? registration.error : undefined); }).catch(() => {});
   }, [remote, appReady, setConfig]);
-  const reserved = reservedHotkeys(dictation);
+  const reserved = reservedHotkeys(dictation, isMac ? "darwin" : "other");
 
 
   const hotkeyLabel = config.enabled && config.shortcut ? formatAcceleratorLabel(config.shortcut, isMac) : undefined;

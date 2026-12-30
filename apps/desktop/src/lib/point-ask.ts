@@ -4,7 +4,7 @@
  * store's existing connection, and streams the reply back to the popover by watching the store
  * (messages, streaming deltas, runs) — no second SSE / WebSocket connection.
  */
-import { PendingId, type Attachment, type ThreadId, type ThreadMessage } from "@helm/protocol";
+import { dictationShortcut, PendingId, type Attachment, type ThreadId, type ThreadMessage } from "@helm/protocol";
 import { applyEvent, defaultRoleOf, errorText, upsert, useHelmStore, type HelmState } from "../store/useHelmStore";
 import {
   getDesktopBridge,
@@ -32,11 +32,8 @@ import { resolveTheme, useThemePref } from "./theme";
 /* ------------------------------ configuration ----------------------------- */
 
 /** The Dictate & Paste hotkey, which Point & Ask must not reuse. */
-export function reservedHotkeys(dictation: { enabled?: boolean; shortcut?: string } | undefined): DesktopReservedShortcut[] {
-  if (!dictation?.enabled) return [];
-  return [
-    { label: "Dictate & Paste", shortcut: dictation.shortcut?.trim() ?? "" },
-  ].filter((entry) => entry.shortcut);
+export function reservedHotkeys(dictation: { enabled?: boolean; shortcut?: string } | undefined, platform: string): DesktopReservedShortcut[] {
+  return dictation?.enabled ? [{ label: "Dictate & Paste", shortcut: dictationShortcut(dictation, platform) }] : [];
 }
 
 let lastRegistration: DesktopPointAskRegistration | undefined;
@@ -56,7 +53,7 @@ export async function syncPointAsk(config: PointAskConfig = readPointAskConfig()
     lastRegistration = await api.configure({
       enabled: config.enabled,
       shortcut: config.shortcut,
-      reserved: reservedHotkeys(dictation),
+      reserved: reservedHotkeys(dictation, getDesktopBridge()!.platform),
       agents: preferred ? [{ id: preferred.id, name: "Helm" }] : [],
       ...(preferred && { agentRoleId: preferred.id }),
       dictationAvailable: dictation?.enabled === true,

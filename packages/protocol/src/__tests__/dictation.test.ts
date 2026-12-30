@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { DictationConfig, DictationConfigPatch, mergeDictationConfig } from "../dictation";
+import { DictationConfig, DictationConfigPatch, dictationShortcut, mergeDictationConfig } from "../dictation";
 
 describe("DictationConfig Talk to Agent fields", () => {
   test("defaults keep the agent hotkey off, always target Helm, and stay fire-and-forget", () => {
@@ -9,7 +9,12 @@ describe("DictationConfig Talk to Agent fields", () => {
     expect("agentRoleId" in DictationConfig.parse({ agentRoleId: "agt_builder" })).toBe(false);
     expect(config.agentOpenOnSend).toBe(false);
     // Existing dictation defaults are untouched.
-    expect(config.shortcut).toBe("Alt+Space");
+    // Not chosen yet: the Helm app's own system decides, whatever helmd or the page runs on.
+    expect(config.shortcut).toBeUndefined();
+    expect([dictationShortcut(config, "darwin"), dictationShortcut(config, "linux"), dictationShortcut(config, "win32")]).toEqual(["RightOption", "Alt+Space", "Alt+Space"]);
+    expect(dictationShortcut({ shortcut: "Alt+D" }, "darwin")).toBe("Alt+D");
+    // Saving something else doesn't choose one.
+    expect(mergeDictationConfig(config, { polish: false }).shortcut).toBeUndefined();
     expect(config.autoPaste).toBe(true);
   });
 

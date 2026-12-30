@@ -1,7 +1,9 @@
 /** Helm's menu bar item: all there is to see of the app once it is set up. */
 import { Menu, Tray, nativeImage, type MenuItemConstructorOptions } from "electron";
 import { join } from "node:path";
+import type { DictationHotkey } from "@helm/protocol";
 import type { EngineFacts, SetupView } from "../src/lib/setup-state";
+import { formatAcceleratorLabel, isSingleModifierShortcut } from "../src/lib/shortcut-recorder";
 
 export interface ArdiaTrayHost {
   appRoot: string;
@@ -12,6 +14,9 @@ export interface ArdiaTrayHost {
   setOpensAtLogin: (on: boolean) => void;
   openArdia: () => void;
   setUp: () => void;
+  hotkey: () => DictationHotkey;
+  /** Does what {@link hotkeyProblem} says. */
+  fixHotkey: () => void;
   quit: () => void;
 }
 
@@ -23,10 +28,21 @@ export function trayStatus(engine: EngineFacts, connected: boolean, view?: Setup
   return "Helm isn't set up yet";
 }
 
+/** One line for a dictation key that doesn't work, which a press on it helps with. */
+export function hotkeyProblem({ shortcut, state }: DictationHotkey): string | undefined {
+  const key = formatAcceleratorLabel(shortcut, process.platform === "darwin").replace(/ \(.*\)$/, "");
+  if (state === "permission") return `${key} Needs Accessibility…`;
+  if (state === "restart") return `Restart Helm to Use ${key}`;
+  if (state === "failed") return isSingleModifierShortcut(shortcut) ? `${key} Stopped Working. Try Again` : `${key} Is Used by Another App…`;
+  if (state === "unusable") return `${key} Can't Be Used Here. Choose Another…`;
+  return undefined;
+}
+
 export function trayTemplate(host: ArdiaTrayHost): MenuItemConstructorOptions[] {
-  const login = host.opensAtLogin();
+  const login = host.opensAtLogin(), problem = hotkeyProblem(host.hotkey());
   return [
     { label: trayStatus(host.engine(), host.connected(), host.view()), enabled: false },
+    ...(problem ? [{ label: problem, click: host.fixHotkey }] : []),
     { type: "separator" },
     { label: "Open Ardia", click: host.openArdia },
     { label: "Set Up…", click: host.setUp },

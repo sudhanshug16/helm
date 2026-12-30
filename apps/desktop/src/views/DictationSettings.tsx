@@ -28,6 +28,7 @@ import {
 import {
   DEFAULT_DICTATION_POLISH_PROMPT,
   DictationConfig,
+  dictationShortcut,
   type DictationConfigPatch,
   type DictationHistoryEntry,
   type DictationPolishProvider,
@@ -42,7 +43,7 @@ import { useShallow } from "zustand/react/shallow";
 import { EmptyState, Panel, Pill, Segmented, Spinner, Toggle, useAction } from "../components/ui";
 import { clearActivityHistory, setActivitySharingEnabled, useActivitySharing } from "../lib/activity-sharing";
 import { isBrowserTab } from "../lib/browser-tab-flag";
-import { appDictationSync, appMicrophone, appRecordings, holdAppHotkeys, useHelmApp } from "../lib/helm-app";
+import { appDictationHotkey, appDictationSync, appMicrophone, appRecordings, holdAppHotkeys, useHelmApp } from "../lib/helm-app";
 import { getDesktopBridge } from "../lib/desktop-bridge";
 import { classifyDictationIssue } from "../lib/dictation-issues";
 import { getDraft, useDraft } from "../lib/drafts";
@@ -394,7 +395,10 @@ export function DictationSettings() {
   const [shortcutNeedsPermission, setShortcutNeedsPermission] = useState(() => getLastShortcutRegistration()?.errorCode === "permission_denied");
 
 
-  const isMac = typeof navigator !== "undefined" && /mac/i.test(navigator.platform || navigator.userAgent);
+  // The keys are those of the computer the Helm app listens on.
+  const appPlatform = useHelmApp((state) => state.status?.platform);
+  const isMac = appPlatform ? appPlatform === "darwin" : typeof navigator !== "undefined" && /mac/i.test(navigator.platform || navigator.userAgent);
+  const shortcut = dictationShortcut(config, isMac ? "darwin" : "other");
   const shortcutPresets = isMac ? [...MAC_SHORTCUT_PRESETS, ...SHORTCUT_PRESETS] : SHORTCUT_PRESETS;
 
 
@@ -447,6 +451,25 @@ export function DictationSettings() {
     }
   }, [remote, desktopDict, notify]);
   useWhenLooking(remote && appReady, loadSpools);
+
+  const [hotkeyProblem, setHotkeyProblem] = useState<{ text: string; permission: boolean }>();
+  /** What the field itself said last comes first. */
+  const notice = shortcutNotice ?? hotkeyProblem?.text, needsPermission = shortcutNotice ? shortcutNeedsPermission : hotkeyProblem?.permission;
+  /** The app knows whether the hotkey works, and it can change by itself: a permission is given, or its helper ends. */
+  const loadHotkey = useCallback(() => {
+    void appDictationHotkey().then(({ state, error }) => {
+      // Off: a new one is being pressed right now, or dictation is off.
+      if (state === "off") return;
+      setHotkeyProblem(state === "on" ? undefined : { text: error ?? "This hotkey doesn't work right now.", permission: state === "permission" });
+    }, () => {});
+  }, []);
+  useWhenLooking(remote && appReady, loadHotkey);
+  const loadHotkeyRef = useRef(loadHotkey);
+  useEffect(() => {
+    if (!remote || !appReady) return;
+    const timer = setInterval(() => { if (document.visibilityState === "visible") loadHotkey(); }, 2000);
+    return () => clearInterval(timer);
+  }, [remote, appReady, loadHotkey]);
 
   const refresh = useCallback(async () => {
     try {
@@ -512,8 +535,9 @@ export function DictationSettings() {
         notify(`Saved, but the Helm app has not taken it yet: ${errorText(error)}`);
         return;
       }
-      setShortcutNotice(reg && !reg.registered && res.config.enabled ? (reg.error ?? `Could not register ${formatAcceleratorLabel(res.config.shortcut, isMac)}`) : undefined);
+      setShortcutNotice(reg && !reg.registered && res.config.enabled ? (reg.error ?? `Could not register ${formatAcceleratorLabel(dictationShortcut(res.config, isMac ? "darwin" : "other"), isMac)}`) : undefined);
       setShortcutNeedsPermission(reg?.errorCode === "permission_denied");
+      if (remote) { setShortcutNotice(undefined); loadHotkeyRef.current(); }
       void syncPointAsk();
     }
     if (toast) notify(toast);
@@ -755,7 +779,7 @@ export function DictationSettings() {
             <HotkeyField
               kind="dictate"
               label="Global hotkey (works in any OS app)"
-              value={config.shortcut}
+              value={shortcut}
               isMac={isMac}
               presets={shortcutPresets}
               recordingPrompt={isMac ? "Press any shortcut or tap Right Option (⌥) — Esc to cancel" : "Press any shortcut — Esc to cancel"}
@@ -763,13 +787,13 @@ export function DictationSettings() {
               onRecordingChange={pauseHotkeys}
               onNotice={(notice) => { setShortcutNotice(notice); setShortcutNeedsPermission(false); }}
             >
-              {isSingleModifierShortcut(config.shortcut) && !shortcutNotice && (
-                <span className="text-2xs text-fg-3">Tap to start or stop · hold to talk, release to finish. {formatAcceleratorLabel(config.shortcut, isMac)} + another key still works normally.</span>
+              {isSingleModifierShortcut(shortcut) && !notice && (
+                <span className="text-2xs text-fg-3">Tap to start or stop · hold to talk, release to finish. {formatAcceleratorLabel(shortcut, isMac)} + another key still works normally.</span>
               )}
-              {shortcutNotice && (
+              {notice && (
                 <div className="flex flex-wrap items-center gap-1.5 text-2xs text-warn" data-shortcut-error>
-                  <span>{shortcutNotice}</span>
-                  {shortcutNeedsPermission && (
+                  <span>{notice}</span>
+                  {needsPermission && (
                     <button type="button" className="btn btn-sm" onClick={() => openSettings("permissions")}>
                       <ShieldCheck size={11} /> Open Settings → Permissions
                     </button>
@@ -1440,7 +1464,7 @@ export function DictationSettings() {
 
           {history.length === 0 && failedSpools.length === 0 ? (
             <EmptyState compact icon={Mic} title="No dictations yet">
-              Press <span className="font-mono">{formatAcceleratorLabel(config.shortcut, isMac)}</span> from any app{remote ? "" : " or click Test Dictation"}. Every recording streams safely to disk so nothing is ever lost.
+              Press <span className="font-mono">{formatAcceleratorLabel(shortcut, isMac)}</span> from any app{remote ? "" : " or click Test Dictation"}. Every recording streams safely to disk so nothing is ever lost.
             </EmptyState>
           ) : (
             history.slice(0, 20).map((entry) => (

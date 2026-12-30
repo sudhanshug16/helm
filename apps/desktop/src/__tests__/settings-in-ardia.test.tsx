@@ -20,7 +20,7 @@ beforeAll(async () => {
 });
 beforeEach(() => {
   asked = []; rpc = [];
-  answers = { "recordings.list": [], "microphone.get": { devices: [] }, "dictation.sync": null, "hotkeys.pause": null,
+  answers = { "recordings.list": [], "microphone.get": { devices: [] }, "dictation.sync": null, "dictation.hotkey": { shortcut: "RightOption", state: "on" }, "hotkeys.pause": null,
     "pointAsk.get": { config: { enabled: true, shortcut: "Command+J" }, registration: null }, "telemetry.get": { configured: true, enabled: true, active: true } };
   globalThis.fetch = (async (_url: string, init: { body: string }) => {
     const { method, params } = JSON.parse(init.body);
@@ -28,7 +28,7 @@ beforeEach(() => {
     return method in answers ? Response.json({ result: answers[method] }) : Response.json({ error: "Unknown call." }, { status: 400 });
   }) as never;
   useHelmApp.setState({ state: "ready", status: { version: "1", platform: "darwin" } });
-  const config = DictationConfig.parse({ enabled: true, shortcut: "Alt+Space" });
+  const config = DictationConfig.parse({ enabled: true });
   useHelmStore.setState({ notices: [], callSystem: (async (method: string, params: any) => {
     rpc.push([method, params]);
     if (method === "dictation.get") return { config, status: null, history: [] };
@@ -54,12 +54,29 @@ test("dictation: every change reaches the app, a recorded hotkey pauses the live
   asked = [];
   await click([...container.querySelectorAll("label")].find((node) => node.textContent?.includes("Restore clipboard"))?.querySelector("input") ?? undefined);
   expect(rpc.some(([method]) => method === "dictation.set")).toBe(true);
-  expect(names()).toEqual(["dictation.sync"]);
+  expect(names()).toEqual(["dictation.sync", "dictation.hotkey"]);
   asked = [];
   await click(container.querySelector("[data-shortcut-capture]"));
-  expect(asked).toEqual([["hotkeys.pause", { on: true }]]);
+  expect(asked.filter(([method]) => method !== "dictation.hotkey")).toEqual([["hotkeys.pause", { on: true }]]);
   await unmount(); await settle();
   expect(asked.at(-1)).toEqual(["hotkeys.pause", { on: false }]);
+});
+
+test("the hotkey shown is the app's own, not this browser's, and says what it needs until it works", async () => {
+  answers["dictation.hotkey"] = { shortcut: "RightOption", state: "permission", error: "macOS doesn't let Helm hear this key yet." };
+  const { container } = await dom.mount(<DictationSettings />);
+  await settle();
+  // The app runs on a Mac; nothing was chosen, and helmd and this page may be anywhere.
+  expect(container.querySelector("[data-shortcut-recorder]")?.textContent).toContain("Right Option");
+  expect(container.querySelector("[data-shortcut-error]")?.textContent).toContain("doesn't let Helm hear this key yet");
+  expect(button(container, "Permissions")).toBeTruthy();
+  // Pressing a new one and giving up: the key still doesn't work, and that still shows.
+  await click(container.querySelector("[data-shortcut-capture]"));
+  await act(async () => { container.querySelector("[data-shortcut-capture]")!.dispatchEvent(new (window as any).KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true })); await Bun.sleep(30); });
+  expect(container.querySelector("[data-shortcut-error]")?.textContent).toContain("doesn't let Helm hear this key yet");
+  answers["dictation.hotkey"] = { shortcut: "RightOption", state: "on" };
+  await act(async () => { await Bun.sleep(2100); });
+  expect(container.querySelector("[data-shortcut-error]")).toBeNull();
 });
 
 test("failed recordings and the microphone come from the app", async () => {

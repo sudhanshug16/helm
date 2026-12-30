@@ -1,3 +1,4 @@
+import type { DictationHotkey } from "@helm/protocol";
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -200,11 +201,27 @@ test("an Ardia that doesn't open is said in the window", async () => {
 });
 
 test("the menu bar item has five things and no way to a window of Helm's", () => {
-  const host = { appRoot: "", view: () => undefined, engine: () => ready, connected: () => true, opensAtLogin: () => true, setOpensAtLogin() {}, openArdia() {}, setUp() {}, quit() {} };
+  const host = { appRoot: "", view: () => undefined, engine: () => ready, connected: () => true, opensAtLogin: () => true, setOpensAtLogin() {}, openArdia() {}, setUp() {}, quit() {}, hotkey: () => ({ shortcut: "RightOption", state: "on" as const }), fixHotkey() {} };
   expect(trayTemplate(host).flatMap((item) => item.label ?? [])).toEqual(["Helm is running", "Open Ardia", "Set Up…", "Open at Login", "Quit Helm"]);
   expect(trayStatus({ state: "failed", port: 4242 }, true)).toBe("Helm isn't running");
   expect(trayStatus(ready, false)).toBe("Helm isn't set up yet");
   expect(trayStatus(ready, false, setupView(facts({ connected: false })))).toBe("Helm is running");
+});
+
+test("a dictation key that doesn't work is said in the menu bar item, in one line that helps", () => {
+  let pressed = 0;
+  const host = { appRoot: "", view: () => undefined, engine: () => ready, connected: () => true, opensAtLogin: () => undefined, setOpensAtLogin() {}, openArdia() {}, setUp() {}, quit() {}, fixHotkey: () => { pressed++; } };
+  const lines = (hotkey: DictationHotkey) => trayTemplate({ ...host, hotkey: () => hotkey }).flatMap((item) => item.label ?? []);
+  const key = process.platform === "darwin" ? "Right Option" : "Right Alt";
+  expect(lines({ shortcut: "RightOption", state: "permission" })).toEqual(["Helm is running", `${key} Needs Accessibility…`, "Open Ardia", "Set Up…", "Quit Helm"]);
+  expect(lines({ shortcut: "RightOption", state: "restart" })[1]).toBe(`Restart Helm to Use ${key}`);
+  expect(lines({ shortcut: "RightOption", state: "failed" })[1]).toBe(`${key} Stopped Working. Try Again`);
+  // Trying again would not help.
+  expect(lines({ shortcut: "RightOption", state: "unusable" })[1]).toBe(`${key} Can't Be Used Here. Choose Another…`);
+  expect(lines({ shortcut: "Alt+Space", state: "failed" })[1]).toContain("Is Used by Another App…");
+  for (const state of ["on", "off"] as const) expect(lines({ shortcut: "RightOption", state })).toEqual(["Helm is running", "Open Ardia", "Set Up…", "Quit Helm"]);
+  (trayTemplate({ ...host, hotkey: () => ({ shortcut: "RightOption", state: "permission" }) })[1]!.click as () => void)();
+  expect(pressed).toBe(1);
 });
 
 test("the app has two pages, and neither is Helm's interface", () => {

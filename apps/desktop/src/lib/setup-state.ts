@@ -89,7 +89,7 @@ export function setupView(facts: SetupFacts): SetupView {
   const { ardiaFound, ardiaRunning, plugin, connected, turnedOn, permissions, permissionsSkipped } = facts;
   const problem = problemOf(facts.engine);
   const rows: SetupView["permissions"] = !permissions ? [] : [
-    { kind: "accessibility", title: "Accessibility", text: "Type what you dictate into any app", granted: permissions.accessibility },
+    { kind: "accessibility", title: "Accessibility", text: "Use the Right Option key and type what you say", granted: permissions.accessibility },
     { kind: "microphone", title: "Microphone", text: "Hear you when you dictate", granted: permissions.microphone },
     { kind: "screen", title: "Screen Recording", text: permissions.screen ? "Let ⌘J see what you point at" : "For what you point at. Allowed? Reopen Helm.", granted: permissions.screen },
   ];

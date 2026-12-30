@@ -1,6 +1,6 @@
 // helm-modifier-key: turns a bare modifier key (e.g. Right Option) into Helm Dictation hotkey events.
 //
-//   helm-modifier-key <keyCode>
+//   helm-modifier-key <keyCode> [trusted]      trusted: Helm itself has the Accessibility permission
 //
 // Electron's globalShortcut cannot bind a lone modifier, so Helm Desktop spawns this listen-only
 // CGEventTap helper and reads newline-delimited JSON from stdout:
@@ -8,7 +8,9 @@
 //   {"event":"toggle"}      clean quick tap (no other key/modifier/click while held)
 //   {"event":"hold_start"}  held for >= 350 ms with nothing else pressed (push-to-talk start)
 //   {"event":"hold_end"}    released after hold_start
-//   {"event":"error",...}   e.g. code "permission_denied" (exits non-zero)
+//   {"event":"error",...}   e.g. code "permission_denied", or "restart_needed" when the permission is there but
+//                           macOS still says no (exits non-zero)
+// It never asks macOS for a permission: Helm starts it again and again until it works, and asks only on a press.
 // Exits when stdin reaches EOF or the parent process dies, so it never outlives Helm.
 import ApplicationServices
 import CoreGraphics
@@ -23,7 +25,9 @@ func emit(_ fields: [String: Any]) {
 
 var targetKeyCode: Int64 = -1
 let holdMs = 350
+var helmIsTrusted = false
 for arg in CommandLine.arguments.dropFirst() {
+  if arg == "trusted" { helmIsTrusted = true }
   if let code = Int64(arg) { targetKeyCode = code }
 }
 
@@ -41,6 +45,15 @@ guard let targetMask = familyMasks[targetKeyCode] else {
   emit(["event": "error", "code": "bad_key", "message": "Usage: helm-modifier-key <keyCode 54-63>"])
   exit(2)
 }
+
+func denied() -> Never {
+  emit([
+    "event": "error", "code": "permission_denied",
+    "message": "macOS doesn't let Helm hear this key yet. Allow Accessibility for Helm.",
+  ])
+  exit(3)
+}
+func mayListen() -> Bool { AXIsProcessTrusted() || CGPreflightListenEventAccess() }
 
 final class ModifierMonitor {
   static let modifierMasks: CGEventFlags = [.maskAlternate, .maskCommand, .maskShift, .maskControl, .maskSecondaryFn]
@@ -129,6 +142,8 @@ final class ModifierMonitor {
   func handleEvent(type: CGEventType, event: CGEvent) {
     switch type {
     case .tapDisabledByTimeout, .tapDisabledByUserInput:
+      // Also what comes when the permission is taken away.
+      if type == .tapDisabledByUserInput && !mayListen() { denied() }
       if let tap = eventTap { CGEvent.tapEnable(tap: tap, enable: true) }
     case .flagsChanged:
       handleFlagsChanged(event)
@@ -158,16 +173,17 @@ let callback: CGEventTapCallBack = { _, type, event, userInfo in
 let interesting: [CGEventType] = [.flagsChanged, .keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown]
 let mask = interesting.reduce(CGEventMask(0)) { $0 | (CGEventMask(1) << CGEventMask($1.rawValue)) }
 
+// Creating the tap without a permission would open macOS's own question.
+guard helmIsTrusted || mayListen() else { denied() }
 guard let tap = CGEvent.tapCreate(
   tap: .cgSessionEventTap, place: .headInsertEventTap, options: .listenOnly,
   eventsOfInterest: mask, callback: callback, userInfo: Unmanaged.passUnretained(monitor).toOpaque()
 ) else {
-  _ = CGRequestListenEventAccess() // registers Helm in System Settings → Input Monitoring
   emit([
-    "event": "error", "code": "permission_denied",
-    "message": "Grant Accessibility or Input Monitoring permission in System Settings to use a single modifier key.",
+    "event": "error", "code": "restart_needed",
+    "message": "macOS lets Helm hear this key only after Helm was opened again.",
   ])
-  exit(3)
+  exit(4)
 }
 monitor.eventTap = tap
 if let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0) {

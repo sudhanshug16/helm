@@ -1,6 +1,6 @@
 /**
  * System-wide Helm Dictation (Wispr Flow alternative) for Electron main process:
- * - Global hotkey registration (`Alt+Space` default, customizable; bare modifiers like Right Option on macOS via `modifier-hotkey.ts`)
+ * - Global hotkey registration (`dictationShortcut` in `@helm/protocol` unless one was chosen; bare modifiers like Right Option on macOS via `modifier-hotkey.ts`)
  * - Crash-safe incremental audio spooling to `~/.helm/dictation/recordings/` (2s chunks appended directly to disk so 10m+ recordings are never lost)
  * - Non-focus-stealing draggable floating HUD (Dictation Pill) that remembers its last position, with an
  *   in-pill microphone switcher (temporary override, switchable mid-recording)
@@ -13,6 +13,7 @@ import { join } from "node:path";
 import {
   app, BrowserWindow, clipboard, globalShortcut, powerSaveBlocker, screen, shell, systemPreferences, type WebContents,
 } from "electron";
+import type { DictationHotkey } from "@helm/protocol";
 import type {
   DesktopDictationHudState, DesktopDictationPermissions, DesktopDictationSpool,
 } from "../src/lib/desktop-bridge";
@@ -152,7 +153,16 @@ export interface DictationManagerOptions {
   powerSaveBlocker?: Pick<Electron.PowerSaveBlocker, "start" | "stop" | "isStarted">;
   /** Destroy the hidden Dictation HUD window after this many idle ms (0 disables; default 60s). */
   hudIdleDestroyMs?: number;
+  /** The hotkey began or stopped working. */
+  onHotkey?: () => void;
+  /** Waits between looks for a permission, and before the first restart of a helper that ended (tests). */
+  hotkeyWaits?: { permission: number; restart: number };
 }
+
+/** A helper that keeps ending is left alone after this many restarts in a row. */
+const HELPER_RESTARTS = 5;
+/** Running this long, it counts as healthy again. */
+const HELPER_HEALTHY_MS = 60_000;
 
 const DEFAULT_HUD_IDLE_DESTROY_MS = 60_000;
 
@@ -175,6 +185,13 @@ export interface DictationShortcutRegistration {
 }
 
 type HotkeyResult = { registered: boolean; error?: string; errorCode?: string };
+
+function hotkeyStatusOf(shortcut: string, { registered, error, errorCode }: HotkeyResult): DictationHotkey {
+  if (registered) return { shortcut, state: "on" };
+  const state = errorCode === "permission_denied" ? "permission" : errorCode === "restart_needed" ? "restart"
+    : errorCode === "missing_helper" || errorCode === "unsupported_platform" ? "unusable" : "failed";
+  return { shortcut, state, ...(error && { error }) };
+}
 
 type HudDisplay = Pick<Electron.Display, "id" | "workArea">;
 type HudPosition = { displayId: number; left: number; top: number };
@@ -236,6 +253,12 @@ export class DictationManager {
   private sleepBlockerId?: number;
   private disposed = false;
   private shortcutGeneration = 0;
+  private wantedShortcut: DictationShortcutInput = { enabled: false, shortcut: "" };
+  private hotkeyStatus: DictationHotkey = { shortcut: "", state: "off" };
+  private hotkeyTimer?: ReturnType<typeof setTimeout>;
+  private helperEnds = 0;
+  private holding = false;
+  private helperSince = 0;
 
   constructor(private readonly win: BrowserWindow, private readonly opts: DictationManagerOptions = {}) {
     this.spoolDir = opts.spoolDir ?? join(dataDir() ?? join(homedir(), ".helm"), "dictation", "recordings");
@@ -244,10 +267,7 @@ export class DictationManager {
     this.platform = opts.platform ?? process.platform;
     this.modifierMonitor = opts.modifierMonitor ?? new ModifierHotkeyMonitor({
       findBinary: () => findModifierHotkeyBinary(opts.appRoot),
-      onFailure: (code, error) => {
-        console.warn(`[dictation] modifier hotkey stopped (${code}): ${error}`);
-        diag.warn("dictation", "modifier hotkey stopped", { code, error });
-      },
+      trusted: () => systemPreferences.isTrustedAccessibilityClient(false),
     });
   }
 
@@ -258,13 +278,23 @@ export class DictationManager {
    * modifier (tap toggles, hold is push-to-talk).
    */
   async configureShortcut(input: DictationShortcutInput): Promise<DictationShortcutRegistration> {
+    // helmd came back, or another setting was saved: a key that works stays as it is, also while it is held down.
+    if (input.enabled && this.hotkeyStatus.state === "on" && this.hotkeyStatus.shortcut === (input.shortcut ?? "").trim()) {
+      return { ok: true, registered: true, shortcut: this.hotkeyStatus.shortcut };
+    }
     const generation = ++this.shortcutGeneration;
     this.unregisterShortcut();
+    this.wantedShortcut = input;
+    this.helperEnds = 0;
     const accel = (input.shortcut ?? "").trim();
-    if (!input.enabled || this.disposed) return { ok: true, registered: false, shortcut: accel };
+    if (!input.enabled || this.disposed) {
+      this.setHotkey({ shortcut: accel, state: "off" });
+      return { ok: true, registered: false, shortcut: accel };
+    }
 
     const result: HotkeyResult = accel ? await this.registerHotkey(accel, generation) : { registered: false };
     const ok = !accel || result.registered;
+    if (generation === this.shortcutGeneration) this.setHotkey(accel ? hotkeyStatusOf(accel, result) : { shortcut: "", state: "off" });
     diag[ok ? "info" : "warn"]("dictation", "hotkeys configured", {
       shortcut: accel, registered: result.registered, errorCode: result.errorCode, error: result.error,
     });
@@ -275,6 +305,18 @@ export class DictationManager {
       ...(result.error && { error: result.error }),
       ...(result.errorCode && { errorCode: result.errorCode }),
     };
+  }
+
+  /** Whether the hotkey works right now. */
+  get hotkey(): DictationHotkey { return this.hotkeyStatus; }
+
+  /** After it was given up on, or another app let go of the keys. */
+  async retryHotkey(): Promise<void> { await this.configureShortcut(this.wantedShortcut); }
+
+  private setHotkey(next: DictationHotkey): void {
+    if (JSON.stringify(next) === JSON.stringify(this.hotkeyStatus)) return;
+    this.hotkeyStatus = next;
+    this.opts.onHotkey?.();
   }
 
   private async registerHotkey(accel: string, generation: number): Promise<HotkeyResult> {
@@ -302,16 +344,61 @@ export class DictationManager {
         error: `${formatAcceleratorLabel(shortcut, isMac)} on its own only works as a hotkey on macOS. Pick a key combination like Alt+Space instead.`,
       };
     }
-    const result = await this.modifierMonitor.start(keyCode, (action) => {
-      void this.triggerToggle(action);
+    return this.listenForModifier(shortcut, keyCode, generation);
+  }
+
+  private async listenForModifier(shortcut: string, keyCode: number, generation: number): Promise<HotkeyResult> {
+    const result = await this.modifierMonitor.start(keyCode, (action) => { void this.triggerToggle(action); }, (code, error) => {
+      if (generation !== this.shortcutGeneration) return;
+      diag.warn("dictation", "modifier hotkey stopped", { code, error });
+      this.endHold();
+      const restarting = this.listenAgain(shortcut, keyCode, generation, code);
+      // One that is back in a second or two is no news.
+      if (!restarting || code === "permission_denied") this.setHotkey(hotkeyStatusOf(shortcut, { registered: false, error, errorCode: code }));
     });
     if (generation !== this.shortcutGeneration) {
       return { registered: false, errorCode: "superseded", error: "Hotkey changed while registering." };
     }
-    return result.ok ? { registered: true } : { registered: false, error: result.error, errorCode: result.code };
+    if (result.ok) { this.helperSince = Date.now(); return { registered: true }; }
+    this.listenAgain(shortcut, keyCode, generation, result.code);
+    return { registered: false, error: result.error, errorCode: result.code };
+  }
+
+  /**
+   * The helper that hears a bare modifier isn't running. Without a permission it is tried until the permission is there,
+   * which asks macOS nothing. One that ended, or that macOS refuses all the same, is started again a few times. False when nothing more will happen by itself.
+   */
+  private listenAgain(shortcut: string, keyCode: number, generation: number, code: string): boolean {
+    const waits = this.opts.hotkeyWaits ?? { permission: 3000, restart: 1000 };
+    let wait = waits.permission;
+    if (code === "missing_helper") return false;
+    if (code !== "permission_denied") {
+      if (this.helperSince && Date.now() - this.helperSince > HELPER_HEALTHY_MS) this.helperEnds = 0;
+      this.helperSince = 0;
+      if (this.helperEnds >= HELPER_RESTARTS) return false;
+      wait = waits.restart * 2 ** this.helperEnds++;
+    }
+    clearTimeout(this.hotkeyTimer);
+    this.hotkeyTimer = setTimeout(() => {
+      void this.listenForModifier(shortcut, keyCode, generation).then((result) => {
+        if (generation !== this.shortcutGeneration) return;
+        if (result.registered) diag.info("dictation", "modifier hotkey works again", { shortcut, after: code });
+        this.setHotkey(hotkeyStatusOf(shortcut, result));
+      });
+    }, wait);
+    this.hotkeyTimer.unref?.();
+    return true;
+  }
+
+  /** The key was held down to talk, and nobody is left to hear it come up: the microphone must not stay open. */
+  private endHold(): void {
+    if (!this.holding) return;
+    void this.triggerToggle("stop");
   }
 
   private unregisterShortcut(): void {
+    this.endHold();
+    clearTimeout(this.hotkeyTimer);
     this.modifierMonitor.stop();
     if (this.accelerator) {
       try { globalShortcut.unregister(this.accelerator); } catch { /* ignore */ }
@@ -349,6 +436,7 @@ export class DictationManager {
 
   private triggerToggle(action: ModifierHotkeyAction = "toggle"): Promise<void> {
     if (this.disposed || this.win.isDestroyed()) return Promise.resolve();
+    this.holding = action === "start";
     const helmFocused = Boolean(this.focusedHelmWindow());
     const run = this.opts.runCommand ?? runCommand;
     let warmSystemEvents = false;

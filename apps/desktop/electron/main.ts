@@ -9,7 +9,7 @@ import { flushMainSentry, initMainSentry } from "./sentry";
 import type { DesktopArdiaStatus } from "../src/lib/desktop-bridge";
 import { placeUrl } from "../src/lib/places-url";
 import type { SetupAction } from "../src/lib/setup-state";
-import { hasModifier } from "../src/lib/shortcut-recorder";
+import { hasModifier, isSingleModifierShortcut } from "../src/lib/shortcut-recorder";
 import { convertSlackDeepLink } from "../src/lib/web-app-routing";
 import { parseChatDebugUri } from "@helm/protocol";
 import { BrowserWindow, Menu, Notification, app, ipcMain, nativeTheme, session, shell, webContents } from "electron";
@@ -186,6 +186,7 @@ const appCalls = (): AppCallHandlers => ({
   "permissions.request": ({ kind }) => permissions().requestOsPermission(kind),
   "permissions.openSettings": ({ kind }) => permissions().openOsPermissionSettings(kind),
   "dictation.sync": () => askPage("dictation.sync", {}),
+  "dictation.hotkey": () => dictation().hotkey,
   "pointAsk.get": () => askPage("pointAsk.get", {}),
   "pointAsk.set": (input: { enabled: boolean; shortcut: string }) => {
     // Turning a key off, or keeping the one the person has, is always fine.
@@ -505,6 +506,7 @@ if (!app.requestSingleInstanceLock()) {
     rewritePageOrigin();
     page = createPage();
     dictationManager = new DictationManager(page, {
+      onHotkey: () => tray?.refresh(),
       appRoot: appRoot(),
       hudPreloadPath: join(appRoot(), "dist-electron/dictation-hud-preload.cjs"),
       // Text is never typed into the setup window.
@@ -542,6 +544,14 @@ if (!app.requestSingleInstanceLock()) {
       opensAtLogin: () => (canOpenAtLogin() ? app.getLoginItemSettings().openAtLogin : undefined),
       setOpensAtLogin: (value) => { app.setLoginItemSettings({ openAtLogin: value }); ardia?.remember("loginSet"); tray?.refresh(); },
       openArdia: () => { void openArdia().then(async (opened) => { if (!opened) { await setup?.refresh(); setup?.show(true); } }); },
+      hotkey: () => dictation().hotkey,
+      fixHotkey: () => {
+        const { state, shortcut } = dictation().hotkey;
+        if (state === "permission") void permissions().requestOsPermission("accessibility");
+        else if (state === "restart") { app.relaunch(); app.quit(); }
+        else if (state === "failed" && isSingleModifierShortcut(shortcut)) void dictation().retryHotkey();
+        else void openInArdia(placeUrl(pageUrl, { place: "settings", tab: "dictation" }));
+      },
       setUp: () => { void setup?.refresh().then(() => setup?.show(true)); },
       quit: () => app.quit(),
     });
