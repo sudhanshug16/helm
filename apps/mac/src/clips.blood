@@ -1,22 +1,896 @@
 /// Recording a clip: the panel, the pill, the camera bubble, sending and exporting (`electron/clips.ts`, `clip-panel.ts`).
 ///
-/// Not built yet: README.md lists what it owes.
+/// Everything is decided here. `native/Clips.m` shows what it is told and `native/ClipCapture.m` records; both answer with
+/// messages. `clip_files.blood` has what is on disk and the way to helmd.
 namespace helm.clips
 
-pub struct State {}
+pub shareable extern service Native {
+    /// The recorder panel, as `Panel` below. Empty: away.
+    fn panel(json: [u8]) = "helm_clips_panel"
+    /// Brings it to the front, with no button that has the keyboard.
+    fn front() = "helm_clips_front"
+    /// Asks macOS what there is to record. Comes back as `seen`; small pictures go to the panel by themselves.
+    fn look() = "helm_clips_look"
+    /// `screen`, `microphone` or `camera`. 1: allowed, 0: never asked, 2: refused. Asks nobody.
+    fn right(kind: [u8]) -> i32 = "helm_clips_right"
+    /// Asks the person, or opens the place in System Settings once macOS doesn't ask any more. Comes back as `allowed`.
+    fn allow(kind: [u8]) = "helm_clips_allow"
+    /// Opens screen, camera and microphone, as `Plan` says. Comes back as `opened` or `broken`.
+    fn open(json: [u8]) = "helm_clips_open"
+    /// Begins to write. `piece` every two seconds, `tick` while it runs, `gone` when what is recorded has ended.
+    fn roll(json: [u8]) = "helm_clips_roll"
+    fn pause(on: i32) = "helm_clips_pause"
+    /// Ends it and lets go of everything. Comes back as `stopped`, once nothing is written any more.
+    fn stop(save: i32) = "helm_clips_stop"
+    /// The pill with the time and the buttons, as `Pill` below. Empty: away.
+    fn pill(json: [u8]) = "helm_clips_pill"
+    /// The camera's round picture on the screen: `Circle`. Empty: away.
+    fn bubble(json: [u8]) = "helm_clips_bubble"
+    /// ⇧⌘2 in every app. 0: another app has it.
+    fn key() -> i32 = "helm_clips_key"
+    /// Asks where to save a file. Comes back as `place`, empty when it was cancelled.
+    fn place(json: [u8]) = "helm_clips_place"
+    fn copy(text: [u8]) = "helm_clips_copy"
+    /// Makes an MP4 again, whole and quick to open, cut when `to` isn't 0. Waits: only in `work`.
+    fn remake(from: [u8], to: [u8], start_ms: u64, end_ms: u64) -> i32 = "helm_clips_remake"
+}
+
+// --- What there is, and what was chosen ---------------------------------------------------------------------------------
+
+@derive(std.Json, Eq)
+pub struct Device { pub id: str = "", pub name: str = "" }
+
+@derive(std.Json, Eq)
+pub struct Source {
+    pub id: str = ""
+    pub name: str = ""
+    pub screen: bool = false
+    /// In pixels.
+    pub w: u64 = 0
+    pub h: u64 = 0
+}
+
+@derive(std.Json, Eq)
+pub struct Seen {
+    pub screen: bool = false
+    pub sources: Vec<Source> = []
+    pub mics: Vec<Device> = []
+    pub cams: Vec<Device> = []
+}
+
+/// Kept for the next clip in `clips/choices.json`. What to record is chosen each time.
+@derive(std.Json, Eq)
+pub struct Choices {
+    /// `both`, `screen` or `camera`.
+    pub mode: str = "both"
+    pub mic: bool = true
+    /// Empty: the one macOS uses.
+    @std.Json(rename: "micId") pub mic_id: str = ""
+    @std.Json(rename: "camId") pub cam_id: str = ""
+    pub corner: str = "bottom-left"
+    pub sound: bool = false
+    pub countdown: u64 = 3
+    pub transcript: bool = true
+    /// `on` or `off` only once the person has chosen. Until then a clip goes to the Hub when one is connected.
+    pub hub: str = ""
+}
+
+/// One recording, from the press on Record on. A restart does the same again.
+@derive(std.Json, Eq)
+pub struct Plan {
+    pub id: str = ""
+    /// Empty: only the camera.
+    pub source: str = ""
+    pub w: u64 = 0
+    pub h: u64 = 0
+    pub camera: bool = false
+    pub cam: str = ""
+    pub mic: bool = false
+    @std.Json(rename: "micId") pub mic_id: str = ""
+    pub sound: bool = false
+    pub corner: str = ""
+    pub countdown: u64 = 0
+    pub name: str = ""
+    pub title: str = ""
+    pub transcript: bool = false
+    pub hub: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum Phase {
+    Idle
+    /// macOS asks the person for the microphone or the camera.
+    Asking
+    /// Screen, camera and microphone are being opened.
+    Opening
+    Counting
+    Recording
+    Paused
+    /// Stopped, and the last of it is being written.
+    Saving
+}
+
+priv struct Sending { id: str, fresh: bool }
+
+pub struct State {
+    pub phase: Phase = .Idle
+    priv choices: Choices = Choices {}
+    priv seen: Seen = Seen {}
+    /// The source that is marked, the title being typed, More, and why the last try failed.
+    priv source: str = ""
+    priv title: str = ""
+    priv more: bool = false
+    priv error: str = ""
+    priv has_hub: bool = false
+    priv panel: bool = false
+    priv shown_at: u64 = 0
+    priv plan: Plan = Plan {}
+    /// How many were begun, so that no two have the same name.
+    priv made: u64 = 0
+    /// Started by Restart: there is no panel to go back to.
+    priv again: bool = false
+    /// The size of what is recorded, once it is open.
+    priv w: u64 = 0
+    priv h: u64 = 0
+    priv left: u64 = 0
+    priv ms: u64 = 0
+    priv level: u64 = 0
+    /// Why it could not be written any more.
+    priv torn: str = ""
+    priv sends: Vec<Sending> = []
+    priv sending: bool = false
+    priv steps: Vec<Step> = []
+    priv stepping: bool = false
+    /// How many that were left over have been sent, and not said yet.
+    priv late: u64 = 0
+    priv unsent: u64 = 0
+    /// Another file is being saved.
+    priv exporting: bool = false
+    priv ending: bool = false
+}
 pub fn State.new() -> State { State {} }
 
-pub fn hear(mut _app: helm.App, _msg: helm.Msg) needs { helm.Quick } {}
+/// From the press on Record until the clip is in Clips. An update waits for it.
+pub fn busy(app: helm.App) -> bool { app.clips.phase != .Idle || app.clips.sends.any({ s => s.fresh }) }
+
+/// After the panel appears a press does nothing for this long: a page can open it right under the pointer.
+pub const GUARD_MS: u64 = 500
+/// A camera, or a prompt of macOS, that takes longer is given up on.
+priv const START_MS: u64 = 60_000
+/// One that helmd refused, such as for a full disk, is tried again.
+priv const AGAIN_MS: u64 = 300_000
+
+pub fn hear(mut app: helm.App, msg: helm.Msg) needs { helm.Quick } { provide { Native } { take(mut app, msg) } }
+
+fn take(mut app: helm.App, msg: helm.Msg) needs { helm.Quick, Native } {
+    match msg.kind {
+        "started" => begin(mut app)
+        "ending" => end(mut app)
+        // helmd is there: at the start, and each time it comes back.
+        "link" => if msg.data == "up" { recover(mut app) }
+        "again" => { if app.link.up { recover(mut app) }; app.after(AGAIN_MS, "clips", "again", "") }
+        "key" => if is_on(app) { stop(mut app) } else { show(mut app) }
+        "menu" => match msg.data {
+            "record" => show(mut app)
+            "unsent" => reveal_unsent(app)
+            action => press(mut app, action)
+        }
+        "pill" => press(mut app, msg.data)
+
+        "seen" => see(mut app, msg.data)
+        "hub" => { app.clips.has_hub = msg.data == "yes"; draw_panel(app) }
+        "pick" => pick(mut app, msg.data)
+        "record" => record(mut app)
+        "allow" => { Native.allow("screen") }
+        "allowed" => allowed(mut app, msg.data)
+        // Windows were opened or closed, or macOS allowed the screen in the meantime.
+        "focus" => if app.clips.panel { Native.look() }
+        "closed" => { app.clips.panel = false; app.clips.error = ""; app.clips.title = ""; Native.panel("") }
+
+        "opened" | "broken" | "tick" | "piece" | "gone" | "torn" | "stopped" => {
+            let e = std.json.decode<Event>(msg.data) catch { std.json.Bad { .. } => return }
+            recorded(mut app, msg.kind, e)
+        }
+        "count" => count(mut app)
+        "slow" => if app.clips.phase == .Opening { give_up(mut app, "The screen, camera or microphone did not answer. Try again, or choose another one.") }
+
+        "send" => sent(mut app, std.json.decode<Sent>(msg.data) ?? Sent {})
+        "follow" => followed(mut app, std.json.decode<Step>(msg.data) ?? Step {})
+        "place" => placed(mut app, msg.data)
+        "export" => exported(mut app, msg.data)
+        _ if msg.kind.starts_with("look-at ") => can_export(mut app, msg.kind[8..msg.kind.len()], msg.data)
+        _ => {}
+    }
+}
 
 /// Slow work, on a thread of its own. What it gives comes back to `hear` under the same kind.
-pub fn work(_config: helm.Config, _job: helm.Job) -> str needs { helm.Quick, http.Client } { "" }
+pub fn work(config: helm.Config, job: helm.Job) -> str needs { helm.Quick, http.Client, std.sys.Net } {
+    provide { Native } {
+        match job.kind {
+            "send" => std.json.encode(send(config, job.data))
+            "follow" => { let step: Step = std.json.decode<Step>(job.data) ?? Step {}; std.json.encode(follow(config, step)) }
+            "hub" => {
+                let status = helm.helmd.rpc(config, "hub.status", "{}", 5_000).unwrap_or("{}")
+                let on = std.json.Cursor.new(status).bool_or("connected", false) catch { std.json.Bad { .. } => false }
+                if on { "yes" } else { "no" }
+            }
+            "export" => { let e: Export = std.json.decode<Export>(job.data) ?? Export {}; let out = e.clone(); out.error = export(config, e); std.json.encode(out) }
+            _ if job.kind.starts_with("look-at ") => { let e: Export = std.json.decode<Export>(job.data) ?? Export {}; std.json.encode(look_at(config, e)) }
+            _ => ""
+        }
+    }
+}
 
-pub fn call(mut _app: helm.App, _call: helm.Call) -> helm.Reply needs { helm.Quick } { .No("This version of the Helm app can't do that yet.") }
+priv fn begin(mut app: helm.App) needs { helm.Quick, Native } {
+    let text = std.sys.Fs.read_text("${app.config.own}/clips/choices.json") catch { _ => "{}" }
+    app.clips.choices = std.json.decode<Choices>(text) ?? Choices {}
+    // A test build must not take the person's own key.
+    if app.config.bundle == helm.RELEASED && Native.key() == 0 { helm.log.warn(app.config, "clips", "the clip shortcut belongs to another app", "") }
+    recount(mut app)
+    app.after(AGAIN_MS, "clips", "again", "")
+}
+
+/// Something to tell the person, with a click that leads to Clips. For the notices module.
+priv fn say(mut app: helm.App, text: str) needs { helm.Quick } {
+    helm.log.info(app.config, "clips", "notice", "")
+    app.tell("notices", "say", "{\"text\":${helm.quote(text)},\"section\":\"clips\"}")
+}
+
+// --- The panel ----------------------------------------------------------------------------------------------------------
+
+@derive(std.Json, Eq)
+pub struct Row {
+    pub id: str
+    pub label: str
+    pub icon: str = ""
+    /// `list`, `switch` or `text`.
+    pub kind: str
+    pub options: Vec<Device> = []
+    pub hint: str = ""
+}
+@derive(std.Json, Eq)
+pub struct Value { pub id: str, pub value: str }
+
+/// What the panel looks like. A change of `values` alone leaves its controls, and the keyboard, where they are.
+@derive(std.Json, Eq)
+pub struct Panel {
+    pub modes: Vec<Device> = []
+    pub sources: Vec<Source> = []
+    /// Instead of the sources, with a button under it when there is one.
+    pub note: str = ""
+    pub button: str = ""
+    pub rows: Vec<Row> = []
+    pub more: bool = false
+    pub error: str = ""
+    pub values: Vec<Value> = []
+}
+
+priv const CORNERS: [(str, str); 4] = [("bottom-left", "Bottom left"), ("bottom-right", "Bottom right"), ("top-left", "Top left"), ("top-right", "Top right")]
+priv fn some(id: str, name: str) -> Device { Device { id: id.clone(), name: name.clone() } }
+
+/// One that was unplugged since is left out, and shown as macOS's own choice.
+pub fn known(list: [Device], id: str) -> str { for d in list { if d.id == id { return id.clone() } }; "" }
+
+priv fn devices(list: [Device], label: str, off: bool) -> Vec<Device> {
+    let out: Vec<Device> = [some("", "Same as the system")]
+    let n = 0u64
+    for d in list { n += 1; out.push(some(d.id, if d.name.is_empty() { "$label $n" } else { d.name })) }
+    if off { out.push(some("off", "Off")) }
+    out
+}
+
+/// Whether a press on Record can do anything.
+pub fn State.ready(s: State) -> bool { s.choices.mode == "camera" || (s.seen.screen && s.picked().is_some()) }
+priv fn State.picked(s: State) -> Option<Source> {
+    for x in s.seen.sources { if x.id == s.source { return .Some(x.clone()) } }
+    .None
+}
+/// On by default when a Hub is connected, unless the person said no.
+priv fn State.to_hub(s: State) -> bool { s.has_hub && s.choices.hub != "off" }
+
+priv fn flag(on: bool) -> str { if on { "1" } else { "" } }
+priv fn put(mut p: Panel, id: str, value: str) { p.values.push(Value { id: id.clone(), value: value.clone() }) }
+
+pub fn State.panel(s: State) -> Panel {
+    let c = s.choices
+    let p = Panel { more: s.more, error: s.error.clone() }
+    p.modes = [some("both", "Screen and Camera"), some("screen", "Screen"), some("camera", "Camera")]
+    if c.mode == "camera" { p.note = "Your screen won’t be recorded." }
+    else if !s.seen.screen { p.note = "Allow Helm to record your screen in macOS. You may need to reopen Helm."; p.button = "Allow" }
+    else if s.seen.sources.is_empty() { p.note = "No screen or window found." }
+    else { p.sources = s.seen.sources.clone() }
+
+    put(mut p, "mode", c.mode)
+    put(mut p, "source", s.source)
+    p.rows.push(Row { id: "mic", label: "Microphone", icon: "mic", kind: "list", options: devices(s.seen.mics, "Microphone", true) })
+    put(mut p, "mic", if c.mic { known(s.seen.mics, c.mic_id) } else { "off" })
+    if c.mode != "screen" {
+        p.rows.push(Row { id: "cam", label: "Camera", icon: "video", kind: "list", options: devices(s.seen.cams, "Camera", false) })
+        put(mut p, "cam", known(s.seen.cams, c.cam_id))
+    }
+    if c.mode != "camera" {
+        p.rows.push(Row { id: "sound", label: "Computer sound", icon: "speaker.wave.2", kind: "switch" })
+        put(mut p, "sound", flag(c.sound))
+    }
+    if s.more {
+        if c.mode == "both" {
+            let corners: Vec<Device> = []
+            for x in CORNERS { corners.push(some(x.0, x.1)) }
+            p.rows.push(Row { id: "corner", label: "Camera corner", kind: "list", options: corners })
+            put(mut p, "corner", c.corner)
+        }
+        p.rows.push(Row { id: "countdown", label: "Countdown", kind: "list", options: [some("0", "Off"), some("3", "3 seconds"), some("5", "5 seconds")] })
+        put(mut p, "countdown", "${c.countdown}")
+        p.rows.push(Row { id: "transcript", label: "Transcript", kind: "switch" })
+        put(mut p, "transcript", flag(c.transcript))
+        if s.has_hub {
+            p.rows.push(Row { id: "hub", label: "Share link on the Hub", kind: "switch" })
+            put(mut p, "hub", flag(s.to_hub()))
+        }
+        p.rows.push(Row { id: "title", label: "Title", kind: "text", hint: "Named by date" })
+        put(mut p, "title", s.title)
+    }
+    put(mut p, "record", if s.phase == .Asking { "Starting…" } else { "Record" })
+    put(mut p, "ready", flag(s.ready()))
+    p
+}
+
+priv fn draw_panel(app: helm.App) needs { Native } { if app.clips.panel { Native.panel(std.json.encode(app.clips.panel())) } }
+
+/// Opens it, or brings it forward. Never records. True when a clip is being recorded already.
+fn show(mut app: helm.App) -> bool needs { helm.Quick, Native } {
+    if is_on(app) || app.clips.phase == .Asking { return true }
+    if app.clips.ending { return false }
+    if !app.clips.panel { app.work("clips", "hub", "") }
+    app.clips.panel = true
+    // Also when it was open already: a page may have brought it forward under the pointer.
+    app.clips.shown_at = app.now
+    draw_panel(app)
+    Native.front()
+    Native.look()
+    false
+}
+
+priv fn see(mut app: helm.App, json: str) needs { Native } {
+    app.clips.seen = std.json.decode<Seen>(json) ?? Seen {}
+    if app.clips.picked().is_none() { app.clips.source = if app.clips.seen.sources.is_empty() { "" } else { app.clips.seen.sources[0].id.clone() } }
+    draw_panel(app)
+}
+
+@derive(std.Json) priv struct Pick { id: str = "", value: str = "" }
+/// The person changed something in the panel.
+priv fn pick(mut app: helm.App, json: str) needs { helm.Quick, Native } {
+    let p = std.json.decode<Pick>(json) ?? Pick {}
+    let before = app.clips.choices.clone()
+    let on = p.value == "1"
+    match p.id {
+        "mode" => if p.value == "both" || p.value == "screen" || p.value == "camera" { app.clips.choices.mode = p.value.clone() }
+        "source" => app.clips.source = p.value.clone()
+        "mic" => { app.clips.choices.mic = p.value != "off"; if p.value != "off" { app.clips.choices.mic_id = p.value.clone() } }
+        "cam" => app.clips.choices.cam_id = p.value.clone()
+        "sound" => app.clips.choices.sound = on
+        "corner" => app.clips.choices.corner = p.value.clone()
+        "countdown" => app.clips.choices.countdown = std.num.parse_u64(p.value) ?? 3
+        "transcript" => app.clips.choices.transcript = on
+        "hub" => app.clips.choices.hub = if on { "on" } else { "off" }
+        // Typed. The panel has it already.
+        "title" => { app.clips.title = p.value.clone(); return }
+        "more" => app.clips.more = !app.clips.more
+        _ => return
+    }
+    if app.clips.choices != before {
+        let file = "${app.config.own}/clips/choices.json"
+        helm.Mac.private_file(file)
+        let _: Option<()> = try std.sys.Fs.write_atomic(file, std.json.encode(app.clips.choices))
+    }
+    draw_panel(app)
+}
+
+// --- Starting -----------------------------------------------------------------------------------------------------------
+
+/// What will be recorded, by what the panel shows.
+pub fn State.plan(s: State) -> Plan {
+    let c = s.choices
+    let screen = c.mode != "camera"
+    let p = Plan {
+        camera: c.mode != "screen", cam: known(s.seen.cams, c.cam_id), mic: c.mic, mic_id: known(s.seen.mics, c.mic_id), sound: screen && c.sound,
+        corner: c.corner.clone(), countdown: std.num.min(c.countdown, 5), title: s.title.trim(), transcript: c.transcript, hub: s.to_hub(), name: "Camera",
+    }
+    if !screen { return p }
+    if s.picked() is .Some(x) {
+        p.source = x.id.clone()
+        p.name = x.name.clone()
+        let (w, h) = frame_size(x.w, x.h, p.camera)
+        p.w = w
+        p.h = h
+    }
+    p
+}
+
+/// The size of the video. With the camera in it the picture is put together here, 30 times a second, so it is Full HD at most.
+/// Always even, as H.264 wants.
+pub fn frame_size(w: u64, h: u64, both: bool) -> (u64, u64) {
+    let most: (f64, f64) = if both { (1920.0, 1080.0) } else { (2880.0, 1800.0) }
+    if w == 0 || h == 0 { return (1280, 720) }
+    let (fw, fh) = (w.to_f64(), h.to_f64())
+    let scale = std.num.min(1.0, std.num.min(most.0 / fw, most.1 / fh))
+    let even = { v: f64 => (v * scale / 2.0 + 0.5).to_u64() * 2 }
+    (std.num.max(320, even(fw)), std.num.max(180, even(fh)))
+}
+
+priv fn record(mut app: helm.App) needs { helm.Quick, Native } {
+    if !app.clips.panel || app.clips.phase == .Asking || is_on(app) { return }
+    // Someone pressing again and again has not seen the panel yet.
+    if app.now - app.clips.shown_at < GUARD_MS { app.clips.shown_at = app.now; return }
+    if !app.clips.ready() { return }
+    if app.clips.phase == .Saving { app.clips.error = "The last clip is still being saved."; draw_panel(app); return }
+    app.clips.error = ""
+    app.clips.again = false
+    app.clips.plan = app.clips.plan()
+    ask_or_open(mut app)
+}
+
+/// macOS is asked for what this clip uses and nothing else, before anything is recorded.
+priv fn ask_or_open(mut app: helm.App) needs { helm.Quick, Native } {
+    for kind in ["microphone", "camera"] {
+        let wanted = if kind == "microphone" { app.clips.plan.mic } else { app.clips.plan.camera }
+        if wanted && Native.right(kind) != 1 {
+            app.clips.phase = .Asking
+            draw_panel(app)
+            Native.allow(kind)
+            return
+        }
+    }
+    open(mut app)
+}
+
+priv fn allowed(mut app: helm.App, kind: str) needs { helm.Quick, Native } {
+    if app.clips.phase != .Asking { if app.clips.panel { Native.look() }; return }
+    app.clips.phase = .Idle
+    // Closed while macOS asked: nothing is recorded any more.
+    if !app.clips.panel { return }
+    if Native.right(kind) == 1 { ask_or_open(mut app); return }
+    helm.log.warn(app.config, "clips", "macOS refused", "{\"kind\":${helm.quote(kind)}}")
+    app.clips.error = "macOS doesn’t let Helm use the $kind."
+    draw_panel(app)
+}
+
+priv fn open(mut app: helm.App) needs { helm.Quick, Native } {
+    let ms = (std.sys.Clock.wall().ns / 1_000_000).to_u64()
+    app.clips.made += 1
+    app.clips.plan.id = "spool_${ms}_${app.clips.made}"
+    app.clips.phase = .Opening
+    app.clips.ms = 0
+    app.clips.level = 0
+    app.clips.torn = ""
+    // Away before the first picture is taken. What was chosen stays, for a start that fails.
+    app.clips.panel = false
+    Native.panel("")
+    changed(mut app)
+    app.after(START_MS, "clips", "slow", "")
+    Native.open(std.json.encode(app.clips.plan))
+}
+
+/// It could not start. The panel comes back with the reason.
+priv fn give_up(mut app: helm.App, why: str) needs { helm.Quick, Native } {
+    helm.log.warn(app.config, "clips", "recording did not start", "{\"error\":${helm.quote(why)}}")
+    let again = app.clips.again
+    drop(mut app)
+    if again { say(mut app, "Could not record: $why"); return }
+    app.clips.error = why.clone()
+    let _ = show(mut app)
+}
+
+/// Ends what was opened or recorded and keeps nothing. Its files go once nobody writes them any more.
+priv fn drop(mut app: helm.App) needs { helm.Quick, Native } {
+    app.cancel("clips", "slow")
+    app.cancel("clips", "count")
+    app.clips.phase = .Idle
+    Native.stop(0)
+    Native.bubble("")
+    changed(mut app)
+}
+
+// --- While it records ---------------------------------------------------------------------------------------------------
+
+/// Anything between Record and Stop.
+fn is_on(app: helm.App) -> bool {
+    match app.clips.phase { .Opening | .Counting | .Recording | .Paused => true, _ => false }
+}
+
+/// What the recorder says. Which fields there are depends on the kind.
+@derive(std.Json)
+pub struct Event {
+    pub id: str = ""
+    pub why: str = ""
+    pub w: u64 = 0
+    pub h: u64 = 0
+    /// Where the bubble goes: the recorded screen, or the one with the pointer without its menu bar and Dock.
+    pub area: Area = Area {}
+    /// macOS gave no computer sound although it was asked for.
+    pub silent: bool = false
+    pub ms: u64 = 0
+    pub bytes: u64 = 0
+    /// Of the microphone, 0 to 100.
+    pub level: u64 = 0
+}
+@derive(std.Json, Copy, Eq)
+pub struct Area { pub x: i64 = 0, pub y: i64 = 0, pub w: u64 = 0, pub h: u64 = 0 }
+
+priv fn recorded(mut app: helm.App, kind: str, e: Event) needs { helm.Quick, Native } {
+    // An earlier one, given up on or started again.
+    if e.id != app.clips.plan.id || app.clips.phase == .Idle || app.clips.phase == .Asking {
+        if kind == "stopped" { delete_spool(app.config, e.id) }
+        return
+    }
+    let running = app.clips.phase == .Recording || app.clips.phase == .Paused
+    match kind {
+        "opened" => if app.clips.phase == .Opening {
+            app.cancel("clips", "slow")
+            app.clips.w = e.w
+            app.clips.h = e.h
+            if app.clips.plan.camera { Native.bubble(std.json.encode(floating(e.area, app.clips.plan.corner))) }
+            if e.silent { say(mut app, "This clip has no computer sound: the system doesn’t let Helm record it.") }
+            if app.clips.plan.countdown == 0 { roll(mut app); return }
+            app.clips.phase = .Counting
+            app.clips.left = app.clips.plan.countdown
+            changed(mut app)
+            app.after(1000, "clips", "count", "")
+        }
+        "broken" | "gone" => if running { stop(mut app) } else if app.clips.phase != .Saving { give_up(mut app, if e.why.is_empty() { "What was to be recorded is gone." } else { e.why }) }
+        "tick" => if app.clips.phase == .Recording {
+            let second = app.clips.ms / 1000
+            app.clips.ms = e.ms
+            app.clips.level = e.level
+            draw_pill(app)
+            if second != e.ms / 1000 { app.menu_changed() }
+        }
+        "piece" => {
+            let .Some(s) = read_spool(app.config, e.id) else { return }
+            s.ms = std.num.max(s.ms, e.ms)
+            s.bytes = e.bytes
+            // A full disk is noticed here or by the recorder, whoever is first.
+            try { write_spool(app.config, s)? } catch { std.sys.IoError { .. } => torn(mut app, "the disk can't be written") }
+        }
+        "torn" => torn(mut app, e.why)
+        "stopped" => stopped(mut app, e)
+        _ => {}
+    }
+}
+
+priv fn count(mut app: helm.App) needs { helm.Quick, Native } {
+    if app.clips.phase != .Counting { return }
+    app.clips.left -= 1
+    if app.clips.left == 0 { roll(mut app); return }
+    changed(mut app)
+    app.after(1000, "clips", "count", "")
+}
+
+/// What the recorder needs to know to write.
+@derive(std.Json)
+priv struct Roll { video: str, sound: str, picture: str, circle: Circle, w: u64, h: u64 }
+
+/// From here on it records.
+priv fn roll(mut app: helm.App) needs { helm.Quick, Native } {
+    let p = app.clips.plan.clone()
+    let dir = folder(app.config, p.id)
+    let now = std.sys.Clock.wall()
+    let at = std.time.local(now) catch { std.sys.IoError { .. } => std.time.utc(now) }
+    let s = Spool {
+        id: p.id.clone(), title: if p.title.is_empty() { default_title(p.name, at) } else { helm.cut(p.title, 190) }, created: std.time.format_rfc3339(now),
+        source: helm.cut(p.name, 160), camera: p.camera, clip: "clp_${ulid((now.ns / 1_000_000).to_u64(), random())}", transcript: p.transcript && p.mic, hub: p.hub,
+        width: app.clips.w, height: app.clips.h,
+    }
+    let video = "$dir/${video_name(s.mime)}"
+    // Only this person may read them, and the folder.
+    helm.Mac.private_file(video)
+    if p.mic { helm.Mac.private_file("$dir/audio.wav") }
+    helm.Mac.private_file("$dir/thumb.png")
+    helm.Mac.private_file("$dir/meta.json")
+    try { write_spool(app.config, s)? } catch { std.sys.IoError { .. } => { give_up(mut app, "It can’t be written to this computer. Is the disk full?"); return } }
+    let circle = if p.camera && !p.source.is_empty() { bubble(app.clips.w, app.clips.h, p.corner) } else { Circle {} }
+    Native.roll(std.json.encode(Roll { video, sound: if p.mic { "$dir/audio.wav" } else { "" }, picture: "$dir/thumb.png", circle, w: app.clips.w, h: app.clips.h }))
+    app.clips.phase = .Recording
+    helm.log.info(app.config, "clips", "recording started", "{\"spool\":${helm.quote(p.id)},\"camera\":${p.camera},\"mic\":${p.mic},\"sound\":${p.sound}}")
+    changed(mut app)
+}
+
+/// A button in the pill, or a line in the menu.
+priv fn press(mut app: helm.App, action: str) needs { helm.Quick, Native } {
+    let running = app.clips.phase == .Recording || app.clips.phase == .Paused
+    match action {
+        "stop" => stop(mut app)
+        "pause" => if running {
+            let on = app.clips.phase == .Recording
+            app.clips.phase = if on { Phase.Paused } else { Phase.Recording }
+            app.clips.level = 0
+            Native.pause(if on { 1 } else { 0 })
+            changed(mut app)
+        }
+        // Stop came first: the clip is being saved.
+        "discard" => if is_on(app) { helm.log.info(app.config, "clips", "recording discarded", ""); drop(mut app) }
+        "restart" => if running { drop(mut app); app.clips.again = true; open(mut app) }
+        _ => {}
+    }
+}
+
+priv fn stop(mut app: helm.App) needs { helm.Quick, Native } {
+    match app.clips.phase {
+        // Nothing is recorded yet.
+        .Opening | .Counting => drop(mut app)
+        .Recording | .Paused => {
+            app.clips.phase = .Saving
+            Native.stop(1)
+            Native.bubble("")
+            changed(mut app)
+        }
+        _ => {}
+    }
+}
+
+/// The first piece that can't be written ends it. Nothing is added after the gap.
+priv fn torn(mut app: helm.App, why: str) needs { helm.Quick, Native } {
+    if !app.clips.torn.is_empty() { return }
+    app.clips.torn = if why.is_empty() { "the disk can’t be written" } else { why.clone() }
+    helm.log.error(app.config, "clips", "a piece could not be written", "{\"error\":${helm.quote(app.clips.torn)}}")
+    stop(mut app)
+}
+
+priv fn stopped(mut app: helm.App, e: Event) needs { helm.Quick, Native } {
+    // By itself, as when the recorder failed.
+    if app.clips.phase != .Saving { stop(mut app) }
+    app.clips.phase = .Idle
+    if !app.clips.torn.is_empty() { let why = app.clips.torn.clone(); say(mut app, "The recording ended early, as it could not be written to this computer: $why") }
+    let found = read_spool(app.config, e.id)
+    if e.bytes == 0 || found.is_none() {
+        delete_spool(app.config, e.id)
+        if app.clips.torn.is_empty() { say(mut app, "Could not record: nothing came from the screen or the camera.") }
+        settle(mut app)
+        return
+    }
+    if found is .Some(s) {
+        let t = s.clone()
+        t.ms = std.num.max(500, e.ms)
+        t.bytes = e.bytes
+        t.status = "saved"
+        // Without this it is sent all the same, with what the last piece said.
+        let _: Option<()> = try write_spool(app.config, t)
+    }
+    helm.log.info(app.config, "clips", "recording stopped", "{\"spool\":${helm.quote(e.id)},\"ms\":${e.ms},\"bytes\":${e.bytes}}")
+    // Before those that were left over, but after the one under way.
+    let _: Option<()> = try app.clips.sends.insert(if app.clips.sending { 1 } else { 0 }, Sending { id: e.id.clone(), fresh: true })
+    pump(mut app)
+    settle(mut app)
+}
+
+// --- The pill and the bubble --------------------------------------------------------------------------------------------
+
+@derive(std.Json, Eq)
+pub struct Pill {
+    /// Only words, a number and Cancel.
+    pub counting: bool = false
+    pub paused: bool = false
+    pub label: str = ""
+    pub time: str = ""
+    pub level: u64 = 0
+}
+
+pub fn clock(ms: u64) -> str { let s = "${100 + ms / 1000 % 60}"; "${ms / 60_000}:${s[1..3]}" }
+
+pub fn State.pill(s: State) -> Option<Pill> {
+    match s.phase {
+        .Opening => .Some(Pill { counting: true, label: "Starting…" })
+        .Counting => .Some(Pill { counting: true, label: "Recording in", time: "${s.left}" })
+        .Recording => .Some(Pill { label: "Recording", time: clock(s.ms), level: s.level })
+        .Paused => .Some(Pill { paused: true, label: "Paused", time: clock(s.ms) })
+        _ => .None
+    }
+}
+priv fn draw_pill(app: helm.App) needs { Native } { if app.clips.pill() is .Some(p) { Native.pill(std.json.encode(p)) } else { Native.pill("") } }
+priv fn changed(mut app: helm.App) needs { Native } { draw_pill(app); app.menu_changed() }
+
+@derive(std.Json, Copy, Eq, Show)
+pub struct Circle { pub x: i64 = 0, pub y: i64 = 0, pub r: u64 = 0 }
+
+priv fn rounded(v: f64) -> u64 { (v + 0.5).to_u64() }
+
+/// Where the camera's picture is in a frame of this size: its middle and its radius.
+pub fn bubble(w: u64, h: u64, corner: str) -> Circle {
+    let r = rounded(std.num.min(w, h).to_f64() * 0.11)
+    let edge = rounded(r.to_f64() * 0.35) + r
+    Circle {
+        x: (if corner.ends_with("right") { w - std.num.min(w, edge) } else { edge }).to_i64(),
+        y: (if corner.starts_with("top") { edge } else { h - std.num.min(h, edge) }).to_i64(), r,
+    }
+}
+
+/// The same place on the screen. A little smaller than the one in the video, which covers it should macOS record it after all.
+pub fn floating(a: Area, corner: str) -> Circle {
+    let c = bubble(a.w, a.h, corner)
+    Circle { x: a.x + c.x, y: a.y + c.y, r: std.num.max(1, (c.r.to_f64() * 0.94).to_u64()) }
+}
+
+// --- Sending ------------------------------------------------------------------------------------------------------------
+
+/// Recordings that a crash, a quit or a stopped helmd left on this computer.
+fn recover(mut app: helm.App) needs { helm.Quick } {
+    for s in list_spools(app.config) {
+        if !s.open() || (app.clips.phase != .Idle && s.id == app.clips.plan.id) { continue }
+        if s.status == "uploaded" { plan_steps(mut app, s, false, true) }
+        else if !app.clips.sends.any({ x => x.id == s.id }) { app.clips.sends.push(Sending { id: s.id.clone(), fresh: false }) }
+    }
+    pump(mut app)
+}
+
+/// One recording and one step at a time: the third slow thread stays free for others.
+priv fn pump(mut app: helm.App) needs { helm.Quick } {
+    if !app.clips.sending && app.clips.sends.len() > 0 {
+        app.clips.sending = true
+        let id = app.clips.sends[0].id.clone()
+        app.work("clips", "send", id)
+    }
+    if !app.clips.stepping && app.clips.steps.len() > 0 {
+        app.clips.stepping = true
+        let step = std.json.encode(app.clips.steps[0])
+        app.work("clips", "follow", step)
+    }
+    recount(mut app)
+}
+
+fn sent(mut app: helm.App, r: Sent) needs { helm.Quick } {
+    app.clips.sending = false
+    let i = app.clips.sends.find_index { x => x.id == r.id } ?? { return }
+    let was = app.clips.sends.remove(i) catch { NotFound {} => return }
+    if read_spool(app.config, r.id) is .Some(found) {
+        let s = found.clone()
+        s.status = if r.ok { "uploaded" } else { "error" }
+        s.error = r.error.clone()
+        if r.ok && !r.sound { s.transcript = false }
+        let _: Option<()> = try write_spool(app.config, s)
+        if r.ok {
+            plan_steps(mut app, s, was.fresh, false)
+            if was.fresh && !app.clips.ending { helm.ardia.open_page(mut app, "clips", "clip=${s.clip}") }
+        }
+    }
+    if r.ok && !was.fresh { app.clips.late += 1 }
+    if !r.ok {
+        helm.log.warn(app.config, "clips", "a recording was not sent", "{\"spool\":${helm.quote(r.id)},\"error\":${helm.quote(r.error)}}")
+        // When it ended early that was said already.
+        if was.fresh && app.clips.torn.is_empty() {
+            say(mut app, if r.helmd { "The clip is saved on this computer, but not in Clips yet: ${r.error}" } else { "The clip is saved on this computer. It goes to Clips as soon as Helm’s engine runs again." })
+        }
+    }
+    if app.clips.sends.is_empty() && app.clips.late > 0 {
+        let n = app.clips.late
+        app.clips.late = 0
+        say(mut app, if n == 1 { "A recording that was only saved on this computer is now in Clips." } else { "$n recordings that were only saved on this computer are now in Clips." })
+    }
+    prune(app.config, list_spools(app.config))
+    pump(mut app)
+    settle(mut app)
+}
+
+/// `again`: asked for before, and cut off. The clip may be deleted by now.
+priv fn plan_steps(mut app: helm.App, s: Spool, fresh: bool, again: bool) {
+    for what in ["transcript", "hub"] {
+        if !(if what == "hub" { s.hub } else { s.transcript }) { continue }
+        if app.clips.steps.any({ x => x.id == s.id && x.what == what }) { continue }
+        app.clips.steps.push(Step { id: s.id.clone(), clip: s.clip.clone(), what: what.clone(), fresh, again })
+    }
+}
+
+fn followed(mut app: helm.App, r: Step) needs { helm.Quick, Native } {
+    app.clips.stepping = false
+    app.clips.steps.retain { x => !(x.id == r.id && x.what == r.what) }
+    if r.done {
+        if read_spool(app.config, r.id) is .Some(found) {
+            let s = found.clone()
+            if r.what == "hub" { s.hub = false } else { s.transcript = false }
+            let _: Option<()> = try write_spool(app.config, s)
+        }
+    }
+    if !r.link.is_empty() && r.fresh { Native.copy(r.link) }
+    if !r.say.is_empty() { say(mut app, if !r.link.is_empty() && r.fresh { "${r.say} · link copied" } else { r.say }) }
+    pump(mut app)
+}
+
+priv fn recount(mut app: helm.App) needs { helm.Quick } {
+    let n = 0u64
+    for s in list_spools(app.config) {
+        if s.status == "uploaded" || (app.clips.phase != .Idle && s.id == app.clips.plan.id) { continue }
+        if app.clips.sends.any({ x => x.fresh && x.id == s.id }) { continue }
+        n += 1
+    }
+    if n != app.clips.unsent { app.clips.unsent = n; app.menu_changed() }
+}
+
+/// Their folder in Finder, with the newest marked.
+priv fn reveal_unsent(app: helm.App) needs { helm.Quick } {
+    for s in list_spools(app.config) { if s.status != "uploaded" { helm.Mac.reveal(folder(app.config, s.id)); return } }
+}
+
+// --- Ending -------------------------------------------------------------------------------------------------------------
+
+/// A clip under way is stopped, saved and sent before the app ends.
+priv fn end(mut app: helm.App) needs { helm.Quick, Native } {
+    app.clips.ending = true
+    app.clips.panel = false
+    Native.panel("")
+    if app.clips.phase == .Asking { app.clips.phase = .Idle }
+    stop(mut app)
+    if busy(app) { app.hold("clips") }
+}
+priv fn settle(mut app: helm.App) { if app.clips.ending && !busy(app) { app.release("clips") } }
+
+// --- Calls from Helm's pages --------------------------------------------------------------------------------------------
+
+pub fn call(mut app: helm.App, call: helm.Call) -> helm.Reply needs { helm.Quick } {
+    provide { Native } {
+        if call.method == "recorder.open" { return .Now("{\"recording\":${show(mut app)}}") }
+        let e = std.json.decode<Export>(call.params) catch { std.json.Bad { .. } => return .No("That can't be saved.") }
+        if !is_clip(e.id) || (e.format != "mp4" && e.format != "webm") { return .No("That can't be saved.") }
+        if app.clips.exporting { return .No("Helm is still saving another file.") }
+        app.clips.exporting = true
+        let e = Export { mime: "", title: "", path: "", error: "", ..e }
+        app.work("clips", "look-at ${call.id}", std.json.encode(e))
+        .Later
+    }
+}
+
+/// The page is told now: the person picks the file in the app's own dialog, which can take longer than a page waits.
+priv fn can_export(mut app: helm.App, id: str, json: str) needs { helm.Quick, Native } {
+    let e = std.json.decode<Export>(json) ?? Export { error: "That can't be saved." }
+    if !e.error.is_empty() { app.clips.exporting = false; helm.link.refuse(mut app, id, e.error); return }
+    helm.link.answer(mut app, id, "{\"ok\":true}")
+    Native.place("{\"name\":${helm.quote("${file_name(e.title)}.${e.format}")},\"format\":${helm.quote(e.format)},\"keep\":$json}")
+}
+
+/// `keep` of the question above, with the path in it. Without one the person changed their mind.
+priv fn placed(mut app: helm.App, json: str) needs { helm.Quick } {
+    let e = std.json.decode<Export>(json) ?? Export {}
+    if e.path.is_empty() || app.clips.ending { app.clips.exporting = false; return }
+    app.work("clips", "export", json)
+}
+
+priv fn exported(mut app: helm.App, json: str) needs { helm.Quick } {
+    app.clips.exporting = false
+    let e = std.json.decode<Export>(json) ?? Export { error: "it was lost" }
+    if e.error.is_empty() { helm.Mac.reveal(e.path); return }
+    helm.log.error(app.config, "clips", "export failed", "")
+    say(mut app, "Could not save the video: ${e.error}")
+}
+
+// --- The menu bar item --------------------------------------------------------------------------------------------------
 
 /// What the menu's first line says while a clip is recorded, else empty.
-pub fn under_way(_app: helm.App) -> str { "" }
+pub fn under_way(app: helm.App) -> str { if app.clips.phase == .Paused { "Recording is paused" } else if is_on(app) { "Recording a clip" } else { "" } }
+
 /// The time beside the menu bar item while a clip is recorded, else empty.
-pub fn title(_app: helm.App) -> str { "" }
+pub fn title(app: helm.App) -> str {
+    match app.clips.phase {
+        .Opening => "…"
+        .Counting => "${app.clips.left}…"
+        .Recording => "● ${clock(app.clips.ms)}"
+        .Paused => "Paused ${clock(app.clips.ms)}"
+        _ => ""
+    }
+}
+
 /// Stop, Pause and Discard, only while a clip is recorded.
-pub fn menu_recording(_app: helm.App) -> Vec<helm.Item> { [] }
-pub fn menu(_app: helm.App) -> Vec<helm.Item> { [helm.Item { key: "2", shift: true, ..helm.Item.press("clips", "record", "Record a Clip…") }] }
+pub fn menu_recording(app: helm.App) -> Vec<helm.Item> {
+    if !is_on(app) { return [] }
+    let out = [helm.Item.press("clips", "stop", "Stop Recording")]
+    if app.clips.phase == .Recording { out.push(helm.Item.press("clips", "pause", "Pause")) }
+    if app.clips.phase == .Paused { out.push(helm.Item.press("clips", "pause", "Resume")) }
+    out.push(helm.Item.press("clips", "discard", "Discard Recording"))
+    out.push(helm.Item.gap())
+    out
+}
+
+pub fn menu(app: helm.App) -> Vec<helm.Item> {
+    let out: Vec<helm.Item> = []
+    if !is_on(app) { out.push(helm.Item { key: "2", shift: true, ..helm.Item.press("clips", "record", "Record a Clip…") }) }
+    let n = app.clips.unsent
+    if n > 0 { out.push(helm.Item.press("clips", "unsent", if n == 1 { "Show Recording Not in Clips Yet" } else { "Show $n Recordings Not in Clips Yet" })) }
+    out
+}

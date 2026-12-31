@@ -1,0 +1,569 @@
+/// A recording on disk, and its way into Clips: `clips/spools/<id>/` in the app's folder has `meta.json`, the video, the
+/// microphone's sound for the transcript, and a picture. All of it is the slow half of the clips module: `work` calls it.
+namespace helm.clips
+
+/// `meta.json`. The Electron app wrote the same, so what it could not send is sent by this one.
+@derive(std.Json, Eq)
+pub struct Spool {
+    pub id: str = ""
+    pub title: str = ""
+    @std.Json(rename: "createdAt") pub created: str = ""
+    @std.Json(rename: "durationMs") pub ms: u64 = 0
+    @std.Json(rename: "mimeType") pub mime: str = "video/mp4"
+    pub bytes: u64 = 0
+    /// `recording`, `saved`, `error` or `uploaded`.
+    pub status: str = "recording"
+    @std.Json(rename: "sourceName", omit_empty: true) pub source: str = ""
+    @std.Json(rename: "hasCamera") pub camera: bool = false
+    /// The id it has in Clips. Made here and not by helmd, so that sending it twice makes one clip.
+    @std.Json(rename: "clipId") pub clip: str = ""
+    /// Still to be done once it is sent.
+    @std.Json(rename: "autoTranscribe") pub transcript: bool = false
+    @std.Json(rename: "uploadToHub") pub hub: bool = false
+    pub width: u64 = 0
+    pub height: u64 = 0
+    @std.Json(omit_empty: true) pub error: str = ""
+}
+
+/// Whether anything is left to do for it.
+pub fn Spool.open(s: Spool) -> bool { s.status != "uploaded" || s.transcript || s.hub }
+
+/// The recorder writes MP4. Recordings of the Electron app are WebM.
+pub fn video_name(mime: str) -> str { if mime.starts_with("video/webm") { "raw.webm" } else { "raw.mp4" } }
+
+/// As many finished recordings stay on this computer as well.
+priv const KEPT: u64 = 30
+
+pub fn spools(c: helm.Config) -> str { "${c.own}/clips/spools" }
+pub fn folder(c: helm.Config, id: str) -> str { "${spools(c)}/$id" }
+
+/// Only letters, digits, `_` and `-`: it becomes a folder's name.
+pub fn is_id(id: str) -> bool {
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-') { return false }
+    }
+    !id.is_empty()
+}
+
+pub fn read_spool(c: helm.Config, id: str) -> Option<Spool> needs { std.sys.Fs } {
+    if !is_id(id) { return .None }
+    let text = std.sys.Fs.read_text("${folder(c, id)}/meta.json") catch { _ => return .None }
+    let s = std.json.decode<Spool>(text) catch { std.json.Bad { .. } => return .None }
+    if s.id == id { .Some(s) } else { .None }
+}
+
+pub fn write_spool(c: helm.Config, s: Spool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic("${folder(c, s.id)}/meta.json", std.json.encode(s))?
+}
+
+/// Every recording there is, the newest first. One without a picture in it yet doesn't count.
+pub fn list_spools(c: helm.Config) -> Vec<Spool> needs { std.sys.Fs } {
+    let out: Vec<Spool> = []
+    let found = std.sys.Fs.list(spools(c)) catch { std.sys.IoError { .. } => return [] }
+    for e in found {
+        let .Some(s) = read_spool(c, e.name) else { continue }
+        if size_of("${folder(c, s.id)}/${video_name(s.mime)}") > 0 { out.push(s) }
+    }
+    out.sort_by { a, b => std.Ord.cmp(b.created, a.created) }
+    out
+}
+
+pub fn size_of(path: str) -> u64 needs { std.sys.Fs } {
+    let s = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return 0 }
+    s.len
+}
+
+pub fn delete_spool(c: helm.Config, id: str) needs { std.sys.Fs } {
+    if is_id(id) { let _: Option<()> = try std.sys.Fs.remove_tree(folder(c, id)) }
+}
+
+/// Lets go of what was sent long ago. `all`: the newest first.
+pub fn prune(c: helm.Config, all: [Spool]) needs { std.sys.Fs } {
+    let n = 0u64
+    for s in all {
+        if s.open() { continue }
+        n += 1
+        if n > KEPT { delete_spool(c, s.id) }
+    }
+}
+
+// --- Names --------------------------------------------------------------------------------------------------------------
+
+priv const CROCKFORD: str = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+
+/// As `ulid()` of the protocol: the time in milliseconds, then 80 random bits, 5 a letter. `random` has 16 bytes.
+pub fn ulid(ms: u64, random: [u8]) -> str {
+    let head: Vec<u8> = []
+    let t = ms
+    for _ in 0..10 { head.push(CROCKFORD.byte(t % 32)); t = t / 32 }
+    let out = std.bytes.Bytes.new()
+    for i in 0..10 { out.push_byte(head[9 - i]) }
+    for i in 0..16 { out.push_byte(CROCKFORD.byte(if i < random.len() { random[i].to_u64() % 32 } else { 0 })) }
+    out.to_str() ?? ""
+}
+
+/// 16 bytes nobody can guess. The core has no `std.sys.Random`.
+priv fn random() -> Vec<u8> needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open("/dev/urandom", .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.read_exact_at(fd, 0, 16)?
+    } catch { std.sys.IoError { .. } => [] }
+}
+
+/// What a clip is called when nobody named it: what was recorded, and when.
+pub fn default_title(source: str, at: std.time.DateTime) -> str {
+    let h = at.time.hour.to_u64()
+    let half = if h < 12 { "AM" } else { "PM" }
+    let h12 = if h % 12 == 0 { 12 } else { h % 12 }
+    let when = "${std.time.format_civil(at, "%b")} ${at.date.day}, $h12:${std.time.format_civil(at, "%M")} $half"
+    // helmd takes titles of 200 letters at most, and a browser window can have a longer one.
+    if source.trim().is_empty() { when } else { "${helm.cut(source.trim(), 120)} · $when" }
+}
+
+/// A clip's title as a file name: only what a file system refuses is changed.
+pub fn file_name(title: str) -> str {
+    let out = ""
+    let dash = false
+    for c in title.chars() {
+        let u: u32 = c
+        if u == 58 { out.push("."); dash = false; continue }
+        // \ / * ? " < > | and control characters.
+        if u < 32 || u == 92 || u == 47 || u == 42 || u == 63 || u == 34 || u == 60 || u == 62 || u == 124 {
+            if !dash { out.push("-") }
+            dash = true
+            continue
+        }
+        out.push_char(c)
+        dash = false
+    }
+    let from = 0u64
+    while from < out.len() && (out.byte(from) == '.' || out.byte(from) == ' ') { from += 1 }
+    let name = out[from..out.len()].trim()
+    let short = ""
+    let n = 0u64
+    for c in name.chars() { if n == 120 { break }; short.push_char(c); n += 1 }
+    if short.is_empty() { "Clip" } else { short }
+}
+
+// --- Sending ------------------------------------------------------------------------------------------------------------
+
+/// MAX_CLIP_UPLOAD_BYTES of the protocol.
+priv const MOST: u64 = 2_147_483_648
+priv fn in_mb(bytes: u64) -> str { "${(bytes + 1_048_575) / 1_048_576} MB" }
+
+/// What became of sending one.
+@derive(std.Json, Eq)
+pub struct Sent {
+    pub id: str = ""
+    pub ok: bool = false
+    pub error: str = ""
+    /// helmd answered at all.
+    pub helmd: bool = false
+    /// The clip has the microphone's sound, so it can have a transcript.
+    pub sound: bool = false
+}
+
+/// The recorder leaves these sizes out until it knows them, and a crash leaves them out for good.
+pub fn wav_header(data: u64) -> Vec<u8> {
+    let h = std.bytes.Bytes.new()
+    let size = std.num.min(data, 4_294_967_000).to_u32()
+    h.push_str("RIFF"); h.push_u32_le(36 + size); h.push_str("WAVEfmt ")
+    h.push_u32_le(16); h.push_u16_le(1); h.push_u16_le(1); h.push_u32_le(16_000); h.push_u32_le(32_000); h.push_u16_le(2); h.push_u16_le(16)
+    h.push_str("data"); h.push_u32_le(size)
+    std.bytes.Bytes.into_vec(move h)
+}
+
+priv fn finish_wav(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let size = size_of(path)
+    if size <= 44 { return }
+    let fd = std.sys.Fs.open(path, .ReadWrite)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let _ = std.sys.Fs.write_at(fd, 0, wav_header(size - 44))?
+}
+
+/// The recorder writes the video in pieces, so that a crash loses two seconds at most. A player finds its way through one
+/// that is whole much faster. When this fails, the pieces are sent as they are.
+priv fn tidy(video: str) needs { std.sys.Fs, Native } {
+    let whole = "$video.whole.mp4"
+    let _: Option<()> = try std.sys.Fs.remove(whole)
+    if Native.remake(video, whole, 0, 0) == 1 && size_of(whole) > 0 {
+        let _: Option<()> = try std.sys.Fs.rename(whole, video)
+    } else { let _: Option<()> = try std.sys.Fs.remove(whole) }
+}
+
+/// Sends one recording to this computer's helmd. It stays on disk whatever happens.
+priv fn send(c: helm.Config, id: str) -> Sent needs { helm.Quick, Native, http.Client, std.sys.Net } {
+    let .Some(s) = read_spool(c, id) else { return Sent { id: id.clone(), error: "The recording is gone." } }
+    let dir = folder(c, id)
+    let video = "$dir/${video_name(s.mime)}"
+    if size_of(video) == 0 { return Sent { id: id.clone(), error: "Recorded video file is empty" } }
+    if s.mime == "video/mp4" { tidy(video) }
+    let _: Option<()> = try finish_wav("$dir/audio.wav")
+
+    let sound = size_of("$dir/audio.wav") > 44
+    let parts: Vec<Part> = [Part { name: "meta", text: details(s) }, Part { name: "video", file: file_of(s.mime), mime: s.mime.clone(), path: video.clone(), size: size_of(video) }]
+    if sound { parts.push(Part { name: "audio", file: "audio.wav", mime: "audio/wav", path: "$dir/audio.wav", size: size_of("$dir/audio.wav") }) }
+    let picture = size_of("$dir/thumb.png")
+    if picture > 0 { parts.push(Part { name: "thumb", file: "thumb.png", mime: "image/png", path: "$dir/thumb.png", size: picture }) }
+    let all = 0u64
+    for p in parts { all += p.size }
+    if all > MOST {
+        return Sent { id: id.clone(), helmd: true, error: "This clip is too large for a pod (${in_mb(all)}, the most is ${in_mb(MOST)}). It is still saved on this computer." }
+    }
+
+    let from = std.sys.Clock.now()
+    let got = upload(c.port, helm.helmd.token(c), parts, STALL_MS) catch { _ => return Sent { id: id.clone(), helmd: is_there(c), error: "The pod stopped responding during the upload." } }
+    if got.status < 200 || got.status >= 300 {
+        helm.log.error(c, "clips", "upload refused", "{\"spool\":${helm.quote(id)},\"status\":${got.status}}")
+        return Sent { id: id.clone(), helmd: true, error: refusal(got) }
+    }
+    helm.log.info(c, "clips", "upload done", "{\"spool\":${helm.quote(id)},\"bytes\":$all,\"ms\":${(std.sys.Clock.now() - from) / 1_000_000}}")
+    Sent { id: id.clone(), ok: true, helmd: true, sound }
+}
+
+priv fn file_of(mime: str) -> str { if mime.starts_with("video/webm") { "video.webm" } else { "video.mp4" } }
+
+@derive(std.Json)
+priv struct Details {
+    id: str, title: str
+    @std.Json(rename: "durationMs") ms: u64
+    @std.Json(omit_empty: true) width: Option<u64>
+    @std.Json(omit_empty: true) height: Option<u64>
+    @std.Json(rename: "mimeType") mime: str
+    @std.Json(rename: "hasCamera") camera: bool
+    @std.Json(rename: "sourceName", omit_empty: true) source: str
+}
+/// The `meta` part, as `ClipUploadMeta` of the daemon wants it.
+pub fn details(s: Spool) -> str {
+    let some = { n: u64 => if n > 0 { Option.Some(n) } else { Option.None } }
+    std.json.encode(Details { id: s.clip.clone(), title: s.title.clone(), ms: s.ms, width: some(s.width), height: some(s.height), mime: s.mime.clone(), camera: s.camera, source: s.source.clone() })
+}
+
+/// Why helmd refused, in words the person can act on.
+pub fn refusal(a: helm.helmd.Answer) -> str {
+    let why = std.json.Cursor.new(a.body).str_or("error", "") catch { std.json.Bad { .. } => "" }
+    let more = if why.is_empty() { helm.cut(a.body.trim(), 300) } else { why }
+    if more.is_empty() { "Pod upload failed (${a.status})" } else { "Pod upload failed (${a.status}): $more" }
+}
+
+pub fn is_there(c: helm.Config) -> bool needs { http.Client } {
+    let a = helm.helmd.send(c.port, "/health", "", "", 1000) catch { _ => return false }
+    helm.helmd.is_health(a)
+}
+
+pub struct Part {
+    pub name: str
+    pub text: str = ""
+    /// A file instead of `text`.
+    pub path: str = ""
+    pub file: str = ""
+    pub mime: str = ""
+    pub size: u64 = 0
+}
+
+/// What comes before a part in `multipart/form-data`.
+pub fn part_head(p: Part, boundary: str) -> str {
+    let file = if p.path.is_empty() { "" } else { "; filename=\"${p.file}\"\r\nContent-Type: ${p.mime}" }
+    "--$boundary\r\nContent-Disposition: form-data; name=\"${p.name}\"$file\r\n\r\n"
+}
+pub fn body_length(parts: [Part], boundary: str) -> u64 {
+    let n = "--$boundary--\r\n".len()
+    for p in parts { n += part_head(p, boundary).len() + (if p.path.is_empty() { p.text.len() } else { p.size }) + 2 }
+    n
+}
+
+/// Bodies over this wait for an early refusal first; for smaller ones the wait would be noticeable.
+priv const ASK_FIRST: u64 = 67_108_864
+priv const ASK_FIRST_MS: u64 = 2_000
+/// No progress in either direction for this long means helmd is dead. A slow upload keeps going.
+priv const STALL_MS: u64 = 120_000
+
+/// A connection to helmd that sends and listens at the same time.
+priv linear struct Wire { fd: std.os.Fd, stall_ms: u64, got: std.bytes.Bytes, over: bool }
+
+/// Sends files as a form, reading them only as fast as helmd takes them. `http.Client` wants a whole body in memory, and a
+/// clip can be 2 GB. A refusal that comes early ends it: the rest need not be sent.
+pub fn upload(port: u16, token: str, parts: [Part], stall_ms: u64) -> helm.helmd.Answer needs { std.sys.Net, std.sys.Fs, std.sys.Clock } fails { helm.helmd.Fault } {
+    let boundary = "----helm-${std.sys.Clock.wall().ns}"
+    let length = body_length(parts, boundary)
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 5, nsec: 0 })) catch { std.sys.IoError { .. } => fail .Refused }
+    let w = Wire { fd: move fd, stall_ms, got: std.bytes.Bytes.new(), over: false }
+    let sent = send_form(mut w, port, token, parts, boundary, length)
+    // Also after a connection that broke: what helmd said before counts more.
+    if sent || w.got.len() > 0 { listen(mut w) }
+    let Wire { fd, stall_ms: _, got, over: _ } = move w
+    let _: Option<()> = try std.sys.Net.close(move fd)
+    parse_answer(got) ?? { fail .Silent }
+}
+
+priv fn send_form(mut w: Wire, port: u16, token: str, parts: [Part], boundary: str, length: u64) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let _: Option<()> = try std.sys.Net.set_nonblocking(w.fd, true)
+    let head = "POST /api/clips/upload HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nAuthorization: Bearer $token\r\nContent-Type: multipart/form-data; boundary=$boundary\r\nContent-Length: $length\r\nConnection: close\r\n\r\n"
+    if !put(mut w, std.bytes.of_str(head)) { return false }
+    if length > ASK_FIRST {
+        let until = std.sys.Clock.now() + ASK_FIRST_MS * 1_000_000
+        while std.sys.Clock.now() < until { if hear_back(mut w) { return true }; std.time.sleep(std.time.millis(10)) }
+    }
+    for p in parts {
+        if !put(mut w, std.bytes.of_str(part_head(p, boundary))) { return false }
+        if p.path.is_empty() { if !put(mut w, std.bytes.of_str(p.text)) { return false } }
+        else if !put_file(mut w, p) { return false }
+        if !put(mut w, std.bytes.of_str("\r\n")) { return false }
+    }
+    put(mut w, std.bytes.of_str("--$boundary--\r\n"))
+}
+
+/// False when the file ends early or can't be read: helmd then sees a body that is too short, and makes no clip of it.
+priv fn put_file(mut w: Wire, p: Part) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let file = std.sys.Fs.open(p.path, .Read) catch { std.sys.IoError { .. } => return false }
+    defer std.sys.Fs.close_quiet(move file)
+    let piece = std.bytes.Bytes.new()
+    let at = 0u64
+    while at < p.size && w.got.len() == 0 {
+        piece.clear()
+        let n = std.sys.Fs.read_at(file, at, std.num.min(262_144, p.size - at), mut piece) catch { std.sys.IoError { .. } => return false }
+        if n == 0 || !put(mut w, piece.view_of()) { return false }
+        at += n
+    }
+    true
+}
+
+/// Whether helmd has begun to answer.
+priv fn hear_back(mut w: Wire) -> bool needs { std.sys.Net } {
+    if w.got.len() > 0 || w.over { return true }
+    let _ = std.sys.Net.recv_upto(w.fd, mut w.got, 65_536) catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => return false
+        std.sys.IoError { .. } => { w.over = true; return true }
+    }
+    true
+}
+
+/// True when all of it is sent, or helmd has answered and the rest doesn't matter.
+priv fn put(mut w: Wire, bytes: [u8]) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let tx = std.bytes.Bytes.new()
+    tx.push_bytes(bytes)
+    let at = 0u64
+    let last = std.sys.Clock.now()
+    while at < tx.len() {
+        if hear_back(mut w) { return w.got.len() > 0 }
+        let n = std.sys.Net.send_from(w.fd, tx, at) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => 0
+            std.sys.IoError { .. } => { listen(mut w); return false }
+        }
+        if n > 0 { at += n; last = std.sys.Clock.now(); continue }
+        if std.sys.Clock.now() - last > w.stall_ms * 1_000_000 { return false }
+        std.time.sleep(std.time.millis(2))
+    }
+    true
+}
+
+/// Reads until the answer is whole, helmd hangs up, or nothing comes any more.
+priv fn listen(mut w: Wire) needs { std.sys.Net, std.sys.Clock } {
+    let last = std.sys.Clock.now()
+    while !w.over && !is_whole(w.got) && w.got.len() < 1_048_576 {
+        let n = std.sys.Net.recv_upto(w.fd, mut w.got, 65_536) catch {
+            std.sys.IoError { kind: .WouldBlock, .. } => {
+                if std.sys.Clock.now() - last > w.stall_ms * 1_000_000 { return }
+                std.time.sleep(std.time.millis(2))
+                continue
+            }
+            std.sys.IoError { .. } => return
+        }
+        if n == 0 { w.over = true }
+        last = std.sys.Clock.now()
+    }
+}
+
+priv fn is_whole(got: std.bytes.Bytes) -> bool {
+    let text = std.text.from_utf8_lossy(got.view_of())
+    let end = text.find("\r\n\r\n") catch { NotFound {} => return false }
+    for line in std.text.ascii_lower_str(text[0..end]).lines() {
+        if line.starts_with("content-length:") {
+            let n = std.num.parse_u64(line[15..line.len()].trim()) catch { _ => return false }
+            return got.len() >= end + 4 + n
+        }
+    }
+    false
+}
+
+pub fn parse_answer(got: std.bytes.Bytes) -> Option<helm.helmd.Answer> {
+    let text = std.text.from_utf8_lossy(got.view_of())
+    if !text.starts_with("HTTP/1.") || text.len() < 12 { return .None }
+    let status = std.num.parse_u64(text[9..12]) catch { _ => return .None }
+    let end = text.find("\r\n\r\n") catch { NotFound {} => return .None }
+    .Some(helm.helmd.Answer { status: status.to_u16(), body: text[end + 4..text.len()] })
+}
+
+// --- What follows once it is sent ---------------------------------------------------------------------------------------
+
+/// One thing left to do for a clip helmd has: its transcript, or its link on the Hub.
+@derive(std.Json, Eq)
+pub struct Step {
+    pub id: str = ""
+    pub clip: str = ""
+    /// `transcript` or `hub`.
+    pub what: str = ""
+    /// Just recorded: the link is copied.
+    pub fresh: bool = false
+    /// Asked for before, and cut off. The clip may be deleted by now.
+    pub again: bool = false
+    /// Filled in by the work: helmd answered, so it isn't asked again. The clip's page says why and can try again.
+    pub done: bool = false
+    pub link: str = ""
+    pub say: str = ""
+}
+
+priv fn follow(c: helm.Config, step: Step) -> Step needs { http.Client, std.sys.Fs } {
+    let out = step.clone()
+    // One that was deleted needs nothing more.
+    if step.again && !helm.helmd.rpc(c, "clips.get", "{\"id\":${helm.quote(step.clip)}}", 10_000).is_ok() { out.done = is_there(c); return out }
+    let params = "{\"id\":${helm.quote(step.clip)}}"
+    let method = if step.what == "hub" { "clips.publishToHub" } else { "clips.transcribe" }
+    match helm.helmd.rpc(c, method, params, 660_000) {
+        .Ok(result) => {
+            out.done = true
+            if step.what == "hub" {
+                let (title, link) = published(result)
+                out.link = link
+                out.say = "Uploaded “$title” to Hub"
+            }
+        }
+        .Err(why) => {
+            // One that was stopped meanwhile is asked again later.
+            out.done = is_there(c)
+            if step.what == "hub" { out.say = "Hub upload failed (clip is still saved on your pod): $why" }
+        }
+    }
+    out
+}
+
+pub fn published(result: str) -> (str, str) {
+    try {
+        let clip = std.json.Cursor.new(result).field("clip")?
+        let title = clip.str_or("title", "")?
+        let link = try { clip.field("hubShare")?.str_or("watchUrl", "")? } catch { std.json.Bad { .. } => "" }
+        (title, link)
+    } catch { std.json.Bad { .. } => ("", "") }
+}
+
+// --- Saving one as a file -----------------------------------------------------------------------------------------------
+
+/// `clips.export` of the protocol.
+@derive(std.Json, Eq)
+pub struct Export {
+    pub id: str = ""
+    pub format: str = ""
+    @std.Json(rename: "trimStartMs") pub from: u64 = 0
+    @std.Json(rename: "trimEndMs") pub to: Option<u64> = .None
+    /// Filled in on the way: what the clip is, where the file goes, and what went wrong.
+    pub mime: str = ""
+    pub title: str = ""
+    pub path: str = ""
+    pub error: str = ""
+}
+
+/// `clp_` and a ULID, as `ClipId` of the protocol. It becomes part of an address.
+pub fn is_clip(id: str) -> bool {
+    if id.len() != 30 || !id.starts_with("clp_") { return false }
+    for i in 4..30 { if !CROCKFORD.contains(id[i..i + 1]) { return false } }
+    true
+}
+
+pub fn Export.trims(e: Export) -> bool { e.from > 0 || e.to.is_some() }
+priv fn Export.from_mp4(e: Export) -> bool { !e.mime.starts_with("video/webm") }
+/// macOS can cut an MP4 by itself, but knows nothing of WebM.
+pub fn Export.needs_ffmpeg(e: Export) -> bool {
+    if e.from_mp4() { e.format != "mp4" } else { e.format != "webm" || e.trims() }
+}
+
+/// Which clip it is, and whether this computer can make that file. helmd is asked, as what a page says isn't trusted.
+priv fn look_at(c: helm.Config, wanted: Export) -> Export needs { helm.Quick, http.Client } {
+    let e = wanted.clone()
+    let found = helm.helmd.rpc(c, "clips.get", "{\"id\":${helm.quote(e.id)}}", 10_000)
+    let .Ok(result) = found else { e.error = "That clip is no longer there."; return e }
+    try {
+        let clip = std.json.Cursor.new(result).field("clip")?
+        e.title = clip.str_or("title", "")?
+        e.mime = clip.str_or("mimeType", "video/webm")?
+    } catch { std.json.Bad { .. } => { e.error = "That clip is no longer there."; return e } }
+    if e.needs_ffmpeg() && !ffmpeg(c, ["-version"], 2_500_000_000).is_ok() {
+        e.error = "This needs ffmpeg: brew install ffmpeg. The whole ${if e.from_mp4() { "MP4" } else { "WebM" }} works without it."
+    }
+    e
+}
+
+/// What ffmpeg said last when it failed. An app opened from Finder doesn't have Homebrew in its PATH.
+priv fn ffmpeg(c: helm.Config, args: [str], limit_ns: u64) -> Result<(), str> needs { std.sys.Process } {
+    let path = helm.engine.search_path(helm.engine.env_value(c.env, "PATH"), c.home)
+    // The program is looked for in this app's own PATH, not in the one it is given.
+    let run = std.sys.command("/usr/bin/env")
+    run.args.push("ffmpeg")
+    for a in args { run.args.push(a.clone()) }
+    run.env = .Some(helm.engine.with_env(c.env, [("PATH", path)]))
+    std.sys.timeout(mut run, limit_ns)
+    let out = std.sys.Process.run_status(run) catch { std.sys.IoError { .. } => return .Err("ffmpeg stopped") }
+    if out.status is .Code { code: 0 } { return .Ok(()) }
+    let why = out.stderr.trim()
+    .Err(if why.is_empty() { "ffmpeg stopped" } else { helm.cut(why, 300) })
+}
+
+/// A trimmed video is encoded again: a plain copy can only begin at a key frame, seconds off.
+pub fn export_args(source: str, target: str, format: str, from: u64, to: Option<u64>) -> Vec<str> {
+    let args: Vec<str> = ["-y", "-nostdin", "-loglevel", "error"]
+    if from > 0 { args.push("-ss"); args.push(seconds(from)) }
+    args.push("-i"); args.push(source.clone())
+    if to is .Some(end) { if end > from { args.push("-t"); args.push(seconds(end - from)) } }
+    // H.264 takes even sizes only, and an old clip of a window can have any.
+    let how: Vec<str> = if format == "mp4" { ["-vf", "scale=trunc(iw/2)*2:trunc(ih/2)*2", "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-c:a", "aac", "-movflags", "+faststart"] }
+        else { ["-c:v", "libvpx", "-deadline", "realtime", "-cpu-used", "5", "-crf", "10", "-b:v", "6M", "-c:a", "libopus"] }
+    for a in how { args.push(a.clone()) }
+    args.push(target.clone())
+    args
+}
+priv fn seconds(ms: u64) -> str {
+    let rest = "${1000 + ms % 1000}"
+    "${ms / 1000}.${rest[1..4]}"
+}
+
+/// Reads the clip from helmd, 8 MB at a time, and makes the file. Gives what went wrong, or nothing.
+priv fn export(c: helm.Config, e: Export) -> str needs { helm.Quick, Native, http.Client } {
+    // On the disk of the clips, not of the target: that may be a stick.
+    let kept = "${spools(c)}/.export-${std.sys.Clock.wall().ns}.${if e.from_mp4() { "mp4" } else { "webm" }}"
+    let why = download(c, e.id, kept)
+    let said = if !why.is_empty() { why }
+        else if e.needs_ffmpeg() { match ffmpeg(c, export_args(kept, e.path, e.format, e.from, e.to), 3_600_000_000_000) { .Ok(()) => "", .Err(why) => why } }
+        else if e.trims() { let _: Option<()> = try std.sys.Fs.remove(e.path); if Native.remake(kept, e.path, e.from, e.to ?? 0) == 1 { "" } else { "macOS could not cut the video" } }
+        else { try { let _ = std.sys.Fs.copy_file(kept, e.path)?; "" } catch { std.sys.IoError { .. } => "the file could not be written" } }
+    let _: Option<()> = try std.sys.Fs.remove(kept)
+    said
+}
+
+priv const PIECE: u64 = 8_388_608
+priv fn download(c: helm.Config, id: str, path: str) -> str needs { http.Client, std.sys.Fs } {
+    let token = helm.helmd.token(c)
+    let file = std.sys.Fs.open(path, .Truncate) catch { std.sys.IoError { .. } => return "the disk could not be written" }
+    defer std.sys.Fs.close_quiet(move file)
+    let at = 0u64
+    loop {
+        let req = http.ClientRequest.get("http://127.0.0.1:${c.port}/clips/$id/video").with_max_response_bytes(PIECE * 2)
+        let req = (move req).with_header("Range", "bytes=$at-${at + PIECE - 1}") catch { _ => return "the clip could not be read" }
+        let req = if token.is_empty() { move req } else { (move req).with_bearer(token) catch { _ => return "the clip could not be read" } }
+        let got = http.Client.execute(req) catch { _ => return "the clip could not be read" }
+        if got.status != 206 { return "the clip could not be read (${got.status})" }
+        let size = whole_size(got.header("content-range") ?? "")
+        let bytes = got.bytes()
+        if size == 0 || bytes.len() == 0 { return "the clip could not be read" }
+        try { std.sys.Fs.write_all(file, bytes)? } catch { std.sys.IoError { .. } => return "the disk could not be written" }
+        at += bytes.len()
+        if at >= size { return "" }
+    }
+}
+
+/// The last number of `bytes 0-99/1234`.
+pub fn whole_size(range: str) -> u64 {
+    let w = range.split("/")
+    if w.len() != 2 { return 0 }
+    std.num.parse_u64(w[1].trim()) ?? 0
+}
