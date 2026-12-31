@@ -99,6 +99,10 @@ async function ask(threadId: string, content: string): Promise<void> {
   expect(await t.daemon.runtime.waitForRun(runId)).toMatchObject({ status: "completed" });
 }
 
+/** An event that wakes the chat, queued behind whatever runs there. */
+const event = (threadId: string, content: string): string =>
+  t.daemon.core.sendToThread(threadId, { authorType: "system", authorId: "github", authorName: "GitHub", content, delivery: "followup", wake: true }).runId!;
+
 describe.each(Object.entries(HARNESSES))("%s", (name, { config, prompts }) => {
   test("a resumed session gets what another pod wrote and did, once, whenever it arrives", async () => {
     const { core, runtime } = t.daemon;
@@ -136,6 +140,69 @@ describe.each(Object.entries(HARNESSES))("%s", (name, { config, prompts }) => {
     for (const text of ["second question", "third question", ": cloud answer"]) expect(fourth).not.toContain(text);
     expect(runtime.acp?.sessionInfo(chat.id)?.sessionId).toBe(session!);
   }, 30_000);
+
+  test("two messages that arrive during the sync each get their own turn", async () => {
+    const { core } = t.daemon;
+    core.upsertRole({ role: template(config) });
+    const chat = core.createThread({ title: "Two events" });
+    const before = prompts().length;
+    const runs = [event(chat.id, "EVENT-ONE"), event(chat.id, "EVENT-TWO")];
+    for (const id of runs) expect(await t.daemon.runtime.waitForRun(id)).toMatchObject({ status: "completed" });
+    const [one, two, ...rest] = prompts().slice(before);
+    expect(rest).toEqual([]);
+    expect(one).toContain("EVENT-ONE");
+    expect(one).not.toContain("EVENT-TWO");
+    expect(two).toContain("EVENT-TWO");
+    expect(two).not.toContain("EVENT-ONE");
+  }, 20_000);
+});
+
+test("follow-ups queued behind a busy run each deliver their own message, also when one is stopped", async () => {
+  const { core, runtime } = t.daemon;
+  core.upsertRole({ role: template(HARNESSES.acp!.config) });
+  const { prompts } = HARNESSES.acp!;
+  const chat = core.createThread({ title: "Busy" });
+  const before = prompts().length;
+  const busy = event(chat.id, "SLOW job");
+  await until(() => prompts().length === before + 1);
+  const one = event(chat.id, "SLOW EVENT-ONE");
+  const two = event(chat.id, "EVENT-TWO");
+  await t.rpc("runs.cancel", { runId: busy });
+  await until(() => prompts().length === before + 2);
+  expect(prompts().at(-1)).toContain("EVENT-ONE");
+  expect(prompts().at(-1)).not.toContain("EVENT-TWO");
+  await until(() => runtime.liveMessages().some((m) => m.runId === one && m.text));
+  await t.rpc("runs.cancel", { runId: one });
+  expect(await runtime.waitForRun(two)).toMatchObject({ status: "completed" });
+  expect(prompts()).toHaveLength(before + 3);
+  expect(prompts().at(-1)).toContain("EVENT-TWO");
+  expect(prompts().at(-1)).not.toContain("EVENT-ONE");
+}, 20_000);
+
+test("a direct-API follow-up reads its own message last, and not the one queued behind it", async () => {
+  const { core, runtime } = t.daemon;
+  core.upsertRole({ role: helmAgentTemplate() });
+  const asked: { role: string; text: string }[][] = [];
+  let release = () => {};
+  const held = new Promise<void>((r) => (release = r));
+  t.llm.setScript(async (req) => {
+    asked.push(req.messages.map((m) => ({ role: m.role, text: JSON.stringify(m.content) })));
+    const n = asked.length;
+    if (n === 1) await held;
+    return { text: `answer ${n}` };
+  });
+  const chat = core.createThread({ title: "Direct" });
+  event(chat.id, "first job");
+  await until(() => asked.length === 1);
+  const runs = [event(chat.id, "EVENT-ONE"), event(chat.id, "EVENT-TWO")];
+  release();
+  for (const id of runs) expect(await runtime.waitForRun(id)).toMatchObject({ status: "completed" });
+  expect(asked).toHaveLength(3);
+  expect(JSON.stringify(asked[1])).not.toContain("EVENT-TWO");
+  for (const [i, text] of [[1, "EVENT-ONE"], [2, "EVENT-TWO"]] as const) {
+    expect(asked[i]!.at(-1)).toMatchObject({ role: "user", text: expect.stringContaining(text) });
+    expect(asked[i]!.at(-2)).toMatchObject({ role: "assistant", text: expect.stringContaining(`answer ${i}`) });
+  }
 });
 
 test("a harness run queued behind another reads what arrived while it waited", async () => {

@@ -973,10 +973,10 @@ export class AgentRuntime {
       const thread = core.getThread(run.threadId);
       if (!original || !thread) throw new Error("run role or thread no longer exists");
       if (thread.kind === "system_internal") throw new Error("internal threads run only through AgentRuntime.complete()");
-      const history = core.threads.recentTranscript(thread.id, MAX_HISTORY);
+      const { history, wake } = this.turnHistory(run);
       const role = routeChat(original, thread, history);
       if (role.modelConfig.model !== run.model) core.runs.setRoutedModel(run.id, role.modelConfig.model);
-      const hop = this.hopFor(run, history);
+      const hop = this.hopFor(run, wake, history);
       this.hops.set(run.id, hop);
       if (hop > (this.deps.maxHops ?? 6)) {
         core.updateRunStatus(run.id, "failed", { error: `agent-to-agent hop limit reached (${hop})` });
@@ -986,7 +986,7 @@ export class AgentRuntime {
       const release = await this.lockThread(thread.id);
       try {
         if (!ready()) return;
-        const latest = core.threads.recentTranscript(thread.id, MAX_HISTORY);
+        const latest = this.turnHistory(run).history;
         if (role.modelConfig.provider === "acp") {
           await this.executeAcp(run, role, thread, latest);
           return;
@@ -1059,13 +1059,35 @@ export class AgentRuntime {
     if (run && !isTerminalRunStatus(run.status)) core.updateRunStatus(runId, "failed", { error: errorMessage(e).slice(0, 1000) });
   }
 
-  private hopFor(run: AgentRun, history: PromptMessage[]): number {
-    // Wakes from outside (an inbound event or schedule, a T3 Code result) start a new chain. The wake message
-    // is found by id, not position: an earlier run's reply can land after it while this run is queued.
+  /**
+   * The transcript for one turn, and the message that queued it. Each queued run answers its own message, so those of
+   * runs still waiting on this pod are left for them: taking them here would leave those runs with nothing to do.
+   * This run's message goes after the replies written while it waited, which did not answer it.
+   */
+  private turnHistory(run: AgentRun): { history: PromptMessage[]; wake?: PromptMessage } {
+    const { core } = this.deps;
+    const history = core.threads.recentTranscript(run.threadId, MAX_HISTORY);
+    const isReply = (m: PromptMessage) => m.authorType === "agent" && !!m.runId && core.runs.get(m.runId)?.threadId === run.threadId;
+    const wakeOf = (r: AgentRun) => {
+      const id = core.threads.wakeMessageId(r);
+      const m = history.findLast((m) => m.id === id);
+      // A run queued without a message (a retry) only continues the chat.
+      return m && !isReply(m) ? m : undefined;
+    };
+    const wake = wakeOf(run);
+    const waiting = core.listActiveRuns().filter((r) =>
+      r.id !== run.id && r.threadId === run.threadId && r.podId === core.podId && r.status === "queued");
+    const held = new Set(waiting.map(wakeOf));
+    const turn = history.filter((m) => m === wake || !held.has(m));
+    const at = wake ? turn.indexOf(wake) : -1;
+    const lastReply = turn.findLastIndex(isReply);
+    if (at >= 0 && at < lastReply) turn.splice(lastReply, 0, ...turn.splice(at, 1));
+    return { history: turn, wake };
+  }
+
+  private hopFor(run: AgentRun, wake: PromptMessage | undefined, history: PromptMessage[]): number {
+    // Wakes from outside (an inbound event or schedule, a T3 Code result) start a new chain.
     // A background chat's report is agent work, so it keeps counting.
-    const order = (id: string) => id.slice(id.lastIndexOf("_") + 1);
-    const wake = history.reduce<PromptMessage | undefined>(
-      (w, m) => (order(m.id) < order(run.id) && (!w || order(m.id) > order(w.id)) ? m : w), undefined);
     // Task status changes and failed runs are caused by agents too, so they keep counting.
     const event = run.triggerEventId ? this.deps.core.events.getEvent(run.triggerEventId) : undefined;
     const agentCaused = event?.source === "internal" && /^(task\.status\.|run\.failed$)/.test(event.channelOrRepo);
