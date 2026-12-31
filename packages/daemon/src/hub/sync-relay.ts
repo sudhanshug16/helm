@@ -92,6 +92,8 @@ export class HubSyncRelay {
   private initialTimer?: ReturnType<typeof setTimeout>;
   private running = false;
   private inflight?: Promise<HubSyncRunResult>;
+  /** The pass that starts once `inflight` ends, for callers that asked during it. */
+  private next?: Promise<HubSyncRunResult>;
   private meshInflight?: Promise<HubMeshDirectoryResponse | null>;
   private syncKeyCache?: string;
 
@@ -158,6 +160,7 @@ export class HubSyncRelay {
         });
         return;
       }
+      if (this.inflight) return;
       void this.syncNow().catch((err) => {
         this.lastError = errorMessage(err);
         this.deps.logger?.warn("hub sync relay tick failed", { error: this.lastError });
@@ -185,9 +188,22 @@ export class HubSyncRelay {
     }
   }
 
-  /** Ensure the local Cloud folder exists and run one full sync pass (deduped single-flight). */
+  /**
+   * Run one full sync pass that starts now or later. A pass already under way may be past the step the caller needs
+   * (messages go first, files last), so everyone who asks during it shares the one that follows.
+   */
   syncNow(): Promise<HubSyncRunResult> {
-    if (this.inflight) return this.inflight;
+    if (!this.inflight) return this.startSync();
+    this.next ??= this.inflight
+      .catch(() => undefined)
+      .then(() => {
+        this.next = undefined;
+        return this.inflight ?? this.startSync();
+      });
+    return this.next;
+  }
+
+  private startSync(): Promise<HubSyncRunResult> {
     const run = this.runFullSync().finally(() => {
       if (this.inflight === run) this.inflight = undefined;
     });

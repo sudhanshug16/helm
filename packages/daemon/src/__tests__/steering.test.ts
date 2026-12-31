@@ -176,6 +176,16 @@ describe("prompt helpers", () => {
     expect(long).toContain("- …51 earlier calls");
     expect(long).toContain("step 149");
     expect(long).not.toContain("SECRET_OUTPUT");
+
+    // Past the limit a reply still says that it used tools, or one that holds nothing else would vanish.
+    stored.set("msg_3", calls(30));
+    stored.set("msg_4", calls(30));
+    const newest = msg("msg_6", "newest there", { runId: "run_cloud" as RunId });
+    stored.set("msg_6", calls(100));
+    expect(promptLines({ history: [...history, newest], role, thread }, { seen: new Set(["msg_1"]), runs: new Set(["run_own"]) }, core).slice(0, 2)).toEqual([
+      `[msg_3] ${there}: answered there\n[Tools you used there]\n- …30 earlier calls not listed`,
+      `[msg_4] ${there}: [Tools you used there]\n- …30 earlier calls not listed`,
+    ]);
     stored.clear();
   });
 

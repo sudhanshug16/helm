@@ -107,14 +107,14 @@ export function markSeen(cursor: SessionCursor, history: readonly { id: string }
 const MAX_REMOTE_TOOL_CALLS = 100;
 const REMOTE_TOOL_CALL_CHARS = 160;
 
-/** What an own reply did on another pod, one line per call without outputs. Keeps the newest `max` calls. */
+/** What an own reply did on another pod, one line per call without outputs. Lists the newest `max` calls and counts the rest. */
 function remoteToolLines(calls: readonly ToolCall[], max: number): string {
-  const shown = calls.slice(-max);
+  const shown = calls.slice(Math.max(0, calls.length - max));
   const lines = shown.map((c) => {
     const input = toolInputLine(c.input, REMOTE_TOOL_CALL_CHARS);
     return `- ${c.tool}${input ? ` ${input}` : ""}${c.status === "succeeded" ? "" : ` (${c.status})`}`;
   });
-  if (shown.length < calls.length) lines.unshift(`- …${calls.length - shown.length} earlier calls`);
+  if (shown.length < calls.length) lines.unshift(`- …${calls.length - shown.length} earlier calls not listed`);
   return `[Tools you used there]\n${lines.join("\n")}`;
 }
 
@@ -154,12 +154,12 @@ export function promptTurn(
   const pending = fresh ? input.history : input.history.filter((m) => !cursor.seen.has(m.id) && !produced(m));
   const tools = new Map<string, string>();
   let left = MAX_REMOTE_TOOL_CALLS;
-  for (let i = pending.length - 1; i >= 0 && left > 0; i--) {
+  for (let i = pending.length - 1; i >= 0; i--) {
     const m = pending[i]!;
     const calls = remotePod(m) ? core.threads.getMessage(m.id)?.toolCalls : undefined;
     if (!calls?.length) continue;
     tools.set(m.id, remoteToolLines(calls, left));
-    left -= calls.length;
+    left = Math.max(0, left - calls.length);
   }
   const fmt = (m: PromptMessage): string => {
     const o = origin(m);

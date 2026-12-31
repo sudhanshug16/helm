@@ -179,3 +179,48 @@ test("a run stopped, or a role changed, by the sync right before the turn takes 
   expect(lines(LOGS.claude)).toHaveLength(before);
   beforeTurn = () => {};
 });
+
+test("a run that another pod took over during the sync, or while it waited its turn, does not run here too", async () => {
+  const { core, runtime } = t.daemon;
+  core.upsertRole({ role: helmAgentTemplate() });
+  const asked: string[] = [];
+  let release = () => {};
+  const held = new Promise<void>((r) => (release = r));
+  t.llm.setScript(async (req) => {
+    asked.push(JSON.stringify(req.messages));
+    if (asked.length === 1) await held;
+    return { text: "answered here" };
+  });
+  const takeOver = (threadId: string, model?: string) => {
+    pull(cloud, core);
+    if (model) cloud.upsertRole({ role: { ...helmAgentTemplate(), modelConfig: { ...helmAgentTemplate().modelConfig, model } } });
+    const run = cloud.listActiveRuns().find((r) => r.threadId === threadId && r.status === "queued")!;
+    // Nothing moves a run yet, so write the change another pod would send.
+    (cloud.runs as any).ctx.oplog.commit("agent_runs", run.id, "patch", { pod_id: cloud.podId });
+    pull(core, cloud);
+  };
+  const settled = (runId: string) => until(() => !(runtime as any).active.has(runId));
+
+  // While it waits behind another run.
+  const chat = core.createThread({ title: "Taken over" });
+  const first = await t.rpc("threads.send", { threadId: chat.id, content: "first" });
+  await until(() => asked.length === 1);
+  const waiting = await t.rpc("threads.send", { threadId: chat.id, content: "second", delivery: "followup" });
+  await Bun.sleep(50);
+  takeOver(chat.id);
+  release();
+  expect(await runtime.waitForRun(first.runId)).toMatchObject({ status: "completed" });
+  await settled(waiting.runId);
+  expect(core.runs.get(waiting.runId)).toMatchObject({ status: "queued", podId: cloud.podId });
+
+  // During the sync, which also changes the model: this pod leaves the run's record alone.
+  const other = core.createThread({ title: "Taken over in the sync" });
+  beforeTurn = () => takeOver(other.id, "another-model");
+  const moved = await t.rpc("threads.send", { threadId: other.id, content: "third" });
+  const { model } = core.runs.get(moved.runId)!;
+  await settled(moved.runId);
+  beforeTurn = () => {};
+  expect(core.getRole(core.getDefaultRoleId()!)!.modelConfig.model).toBe("another-model");
+  expect(core.runs.get(moved.runId)).toMatchObject({ status: "queued", podId: cloud.podId, model });
+  expect(asked).toHaveLength(1);
+}, 20_000);
