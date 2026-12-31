@@ -1,0 +1,14 @@
+namespace helm.link
+
+test "a key fits only when it is the same, and none never fits" {
+    assert same_key("abc", "abc")
+    assert !same_key("abd", "abc")
+    assert !same_key("ab", "abc")
+    assert !same_key("", "")
+}
+
+test "nothing that starts a recording is on the list" {
+    assert known_call("app.status")
+    assert known_call("recorder.open")
+    for m in ["dictation.start", "recorder.start", "screen.capture", "App.status", ""] { assert !known_call(m) }
+}

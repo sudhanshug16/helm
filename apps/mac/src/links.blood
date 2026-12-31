@@ -1,0 +1,12 @@
+/// Addresses other apps hand to Helm: `helm://`, web pages while Helm is the default browser, `slack://`; and the folders a page may open
+/// (`electron/deep-links.ts`, `default-browser.ts`, `page-calls.ts`).
+///
+/// Not built yet: README.md lists what it owes.
+namespace helm.links
+
+pub fn hear(mut _app: helm.App, _msg: helm.Msg) needs { helm.Quick } {}
+
+/// Slow work, on a thread of its own. What it gives comes back to `hear` under the same kind.
+pub fn work(_config: helm.Config, _job: helm.Job) -> str needs { helm.Quick, http.Client } { "" }
+
+pub fn call(mut _app: helm.App, _call: helm.Call) -> helm.Reply needs { helm.Quick } { .No("This version of the Helm app can't do that yet.") }

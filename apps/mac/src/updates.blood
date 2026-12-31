@@ -1,0 +1,15 @@
+/// Helm's own updates (`electron/updater.ts`). Downloads go through NSURLSession, never Blood's TLS.
+///
+/// Not built yet: README.md lists what it owes.
+namespace helm.updates
+
+pub struct State {}
+pub fn State.new() -> State { State {} }
+
+pub fn hear(mut _app: helm.App, _msg: helm.Msg) needs { helm.Quick } {}
+
+/// Slow work, on a thread of its own. What it gives comes back to `hear` under the same kind.
+pub fn work(_config: helm.Config, _job: helm.Job) -> str needs { helm.Quick, http.Client } { "" }
+
+/// The one line about updates. None in a build that can't put one in.
+pub fn menu(_app: helm.App) -> Vec<helm.Item> { [] }

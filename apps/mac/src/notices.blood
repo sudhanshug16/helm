@@ -1,0 +1,9 @@
+/// Helm's notifications, and where a click on one goes (`electron/notices.ts`).
+///
+/// Not built yet: README.md lists what it owes.
+namespace helm.notices
+
+pub struct State {}
+pub fn State.new() -> State { State {} }
+
+pub fn hear(mut _app: helm.App, _msg: helm.Msg) needs { helm.Quick } {}

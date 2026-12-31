@@ -1,0 +1,248 @@
+// The app itself: the queue between AppKit and the Blood core, starting, opening links, asking a question, and ending.
+#import "Helm.h"
+#import <fcntl.h>
+#import <sys/file.h>
+#import <unistd.h>
+
+#pragma mark - The core's one queue
+
+static NSCondition *gate;
+static NSMutableArray<NSData *> *waiting;
+
+__attribute__((constructor)) static void makeQueue(void) {
+    gate = [NSCondition new];
+    waiting = [NSMutableArray new];
+}
+
+static void put(NSData *message) {
+    [gate lock];
+    [waiting addObject:message];
+    [gate signal];
+    [gate unlock];
+}
+
+void HelmPost(NSString *to, NSString *kind, NSString *data) {
+    // Neither a module's name nor a kind has a NUL in it, so the first two end the names.
+    NSMutableData *message = [NSMutableData new];
+    [message appendData:[to dataUsingEncoding:NSUTF8StringEncoding]];
+    [message appendBytes:"" length:1];
+    [message appendData:[kind dataUsingEncoding:NSUTF8StringEncoding]];
+    [message appendBytes:"" length:1];
+    [message appendData:[data ?: @"" dataUsingEncoding:NSUTF8StringEncoding allowLossyConversion:YES]];
+    put(message);
+}
+
+void HelmPostJSON(NSString *to, NSString *kind, id json) {
+    NSData *data = [NSJSONSerialization dataWithJSONObject:json options:NSJSONWritingFragmentsAllowed error:nil];
+    HelmPost(to, kind, [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding]);
+}
+
+/// Blood's own threads post here too, so that everything the core hears comes in one order.
+void helm_post(const uint8_t *message, size_t length) { @autoreleasepool { put([NSData dataWithBytes:message length:length]); } }
+
+/// Waits for the next message, at most `timeout_ms`, or for ever when that is negative. 0: none came. Negative: it needs
+/// a buffer of that many bytes, and is still there.
+int64_t helm_next(int64_t timeout_ms, uint8_t *out, size_t room) { @autoreleasepool {
+    NSDate *until = timeout_ms < 0 ? NSDate.distantFuture : [NSDate dateWithTimeIntervalSinceNow:timeout_ms / 1000.0];
+    [gate lock];
+    while (!waiting.count && [gate waitUntilDate:until]) {}
+    NSData *message = waiting.firstObject;
+    int64_t length = (int64_t)message.length;
+    if (message && message.length <= room) {
+        [message getBytes:out length:message.length];
+        [waiting removeObjectAtIndex:0];
+    } else length = -length;
+    [gate unlock];
+    return length;
+}}
+
+#pragma mark - Helpers
+
+NSString *HelmText(const uint8_t *bytes, size_t length) {
+    return length ? ([[NSString alloc] initWithBytes:bytes length:length encoding:NSUTF8StringEncoding] ?: @"") : @"";
+}
+id HelmJSON(const uint8_t *bytes, size_t length) {
+    if (!length) return nil;
+    return [NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:bytes length:length] options:NSJSONReadingFragmentsAllowed error:nil];
+}
+int64_t HelmGive(NSString *text, uint8_t *out, size_t room) {
+    NSData *data = [text ?: @"" dataUsingEncoding:NSUTF8StringEncoding];
+    if (data.length <= room) [data getBytes:out length:data.length];
+    return (int64_t)data.length;
+}
+// Not the main dispatch queue: that one stands still for as long as a block of it shows a dialog.
+void HelmMain(dispatch_block_t work) {
+    CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, work);
+    CFRunLoopWakeUp(CFRunLoopGetMain());
+}
+void HelmMainSync(dispatch_block_t work) {
+    if (NSThread.isMainThread) { work(); return; }
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    HelmMain(^{ work(); dispatch_semaphore_signal(done); });
+    dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+}
+
+#pragma mark - The app
+
+@interface HelmApp : NSObject <NSApplicationDelegate>
+@end
+static HelmApp *delegate;
+/// macOS asked the app to end, as at a logout, and waits for the answer.
+static BOOL asked;
+
+@implementation HelmApp
+- (void)applicationWillFinishLaunching:(NSNotification *)note { (void)note; HelmTrayStart(); }
+- (void)applicationDidFinishLaunching:(NSNotification *)note {
+    // The event that started the app says whether that was macOS at login.
+    NSAppleEventDescriptor *event = NSAppleEventManager.sharedAppleEventManager.currentAppleEvent;
+    BOOL login = event.eventID == kAEOpenApplication && [event paramDescriptorForKeyword:keyAEPropData].enumCodeValue == keyAELaunchedAsLogInItem;
+    BOOL link = ![note.userInfo[NSApplicationLaunchIsDefaultLaunchKey] boolValue];
+    HelmPost(@"app", @"started", login ? @"login" : link ? @"link" : @"");
+}
+- (void)application:(NSApplication *)app openURLs:(NSArray<NSURL *> *)urls {
+    (void)app;
+    for (NSURL *url in urls) HelmPost(@"app", @"link", url.absoluteString);
+}
+- (BOOL)applicationShouldHandleReopen:(NSApplication *)app hasVisibleWindows:(BOOL)visible { (void)app; (void)visible; HelmPost(@"app", @"reopened", @""); return NO; }
+- (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)app { (void)app; return NO; }
+- (BOOL)applicationSupportsSecureRestorableState:(NSApplication *)app { (void)app; return YES; }
+- (NSApplicationTerminateReply)applicationShouldTerminate:(NSApplication *)app {
+    (void)app;
+    asked = YES;
+    HelmPost(@"app", @"ending", @"");
+    return NSTerminateLater;
+}
+- (void)quit:(id)sender { (void)sender; HelmPost(@"app", @"quit", @""); }
+@end
+
+/// Only seen while a window of Helm's is in front, but Copy, Paste and Close need it.
+static NSMenu *mainMenu(void) {
+    NSString *name = NSBundle.mainBundle.infoDictionary[@"CFBundleName"] ?: @"Helm";
+    NSMenu *bar = [NSMenu new];
+    NSMenu *(^add)(NSString *) = ^(NSString *title) {
+        NSMenuItem *item = [bar addItemWithTitle:title action:nil keyEquivalent:@""];
+        return item.submenu = [[NSMenu alloc] initWithTitle:title];
+    };
+    NSMenu *own = add(name);
+    [own addItemWithTitle:[@"About " stringByAppendingString:name] action:@selector(orderFrontStandardAboutPanel:) keyEquivalent:@""];
+    [own addItem:NSMenuItem.separatorItem];
+    [own addItemWithTitle:[@"Hide " stringByAppendingString:name] action:@selector(hide:) keyEquivalent:@"h"];
+    [own addItemWithTitle:@"Hide Others" action:@selector(hideOtherApplications:) keyEquivalent:@"h"].keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagOption;
+    [own addItem:NSMenuItem.separatorItem];
+    [own addItemWithTitle:@"Quit Helm" action:@selector(quit:) keyEquivalent:@"q"].target = delegate;
+    NSMenu *edit = add(@"Edit");
+    [edit addItemWithTitle:@"Undo" action:@selector(undo:) keyEquivalent:@"z"];
+    [edit addItemWithTitle:@"Redo" action:@selector(redo:) keyEquivalent:@"Z"];
+    [edit addItem:NSMenuItem.separatorItem];
+    [edit addItemWithTitle:@"Cut" action:@selector(cut:) keyEquivalent:@"x"];
+    [edit addItemWithTitle:@"Copy" action:@selector(copy:) keyEquivalent:@"c"];
+    [edit addItemWithTitle:@"Paste" action:@selector(paste:) keyEquivalent:@"v"];
+    [edit addItemWithTitle:@"Select All" action:@selector(selectAll:) keyEquivalent:@"a"];
+    NSMenu *window = add(@"Window");
+    [window addItemWithTitle:@"Close" action:@selector(performClose:) keyEquivalent:@"w"];
+    [window addItemWithTitle:@"Minimize" action:@selector(performMiniaturize:) keyEquivalent:@"m"];
+    return bar;
+}
+
+/// Only one Helm at a time per data folder. False: another one has it and was brought up instead, so this one must end.
+int32_t helm_only_one(const uint8_t *folder, size_t length) { @autoreleasepool {
+    NSString *path = [HelmText(folder, length) stringByAppendingPathComponent:@"app.lock"];
+    // Never closed: macOS lets go of it when the app ends, however that happens. A child must not keep it.
+    int lock = open(path.fileSystemRepresentation, O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+    if (lock < 0 || !flock(lock, LOCK_EX | LOCK_NB)) return 1;
+    NSURL *own = NSBundle.mainBundle.bundleURL;
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    [NSWorkspace.sharedWorkspace openApplicationAtURL:own configuration:[NSWorkspaceOpenConfiguration configuration]
+        completionHandler:^(NSRunningApplication *app, NSError *error) { (void)app; (void)error; dispatch_semaphore_signal(done); }];
+    dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+    return 0;
+}}
+
+/// Gives the main thread to AppKit. It doesn't come back: `helm_exit` ends the program.
+void helm_run(void) { @autoreleasepool {
+    NSApplication *app = NSApplication.sharedApplication;
+    app.activationPolicy = NSApplicationActivationPolicyAccessory;
+    delegate = [HelmApp new];
+    app.delegate = delegate;
+    app.mainMenu = mainMenu();
+    // A test build can be told things from outside, as if a menu line was pressed: scripts/tell.m. The real app never listens.
+    char own[PATH_MAX];
+    if (![NSBundle.mainBundle.bundleIdentifier isEqualToString:@"dev.helm.desktop"] && realpath(NSBundle.mainBundle.bundlePath.fileSystemRepresentation, own)) {
+        NSString *path = @(own);
+        [NSDistributedNotificationCenter.defaultCenter addObserverForName:@"dev.helm.mac.test.tell" object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+            // Which app is meant comes first: test builds of several checkouts may run at once.
+            NSArray<NSString *> *words = [note.object componentsSeparatedByString:@"\n"];
+            if (words.count > 3 && [words[0] isEqualToString:path])
+                HelmPost(words[1], words[2], [[words subarrayWithRange:NSMakeRange(3, words.count - 3)] componentsJoinedByString:@"\n"]);
+        }];
+    }
+    [app run];
+}}
+
+/// The core is done: helmd is stopped, and whatever had to be saved is.
+void helm_exit(void) {
+    HelmMain(^{
+        if (asked) [NSApp replyToApplicationShouldTerminate:YES];
+        exit(0);
+    });
+}
+
+/// It can't run at all.
+void helm_fail(const uint8_t *why, size_t length) { @autoreleasepool {
+    fprintf(stderr, "%s\n", HelmText(why, length).UTF8String);
+    exit(1);
+}}
+
+/// Facts about this app from its bundle: "version", "id", "resources", or a key of its Info.plist.
+int64_t helm_bundle(const uint8_t *what, size_t length, uint8_t *out, size_t room) { @autoreleasepool {
+    NSString *name = HelmText(what, length);
+    NSBundle *own = NSBundle.mainBundle;
+    if ([name isEqualToString:@"resources"]) return HelmGive(own.resourcePath, out, room);
+    if ([name isEqualToString:@"id"]) return HelmGive(own.bundleIdentifier, out, room);
+    if ([name isEqualToString:@"path"]) return HelmGive(own.bundlePath, out, room);
+    id value = own.infoDictionary[[name isEqualToString:@"version"] ? @"CFBundleShortVersionString" : name];
+    return HelmGive([value isKindOfClass:NSString.class] ? value : [value description], out, room);
+}}
+
+/// A question with two buttons, over everything. `{to, kind, title, text, yes, no}`; `kind` comes back with "yes" or "no".
+/// Return presses the second button, the safe one.
+void helm_ask(const uint8_t *json, size_t length) { @autoreleasepool {
+    NSDictionary *question = HelmJSON(json, length);
+    HelmMain(^{
+        NSAlert *alert = [NSAlert new];
+        alert.messageText = question[@"title"] ?: @"";
+        alert.informativeText = question[@"text"] ?: @"";
+        NSButton *yes = [alert addButtonWithTitle:question[@"yes"] ?: @"OK"], *no = [alert addButtonWithTitle:question[@"no"] ?: @"Cancel"];
+        yes.keyEquivalent = @"";
+        no.keyEquivalent = @"\r";
+        [NSApp activateIgnoringOtherApps:YES];
+        BOOL said = [alert runModal] == NSAlertFirstButtonReturn;
+        HelmPost(question[@"to"], question[@"kind"], said ? @"yes" : @"no");
+    });
+}}
+
+/// Opens an address in one app, or just brings that app up when `url` is empty. `app`: a bundle id, or a path.
+/// `to` hears `kind` with "yes" or "no".
+void helm_open_in(const uint8_t *app, size_t app_length, const uint8_t *url, size_t url_length, const uint8_t *to, size_t to_length, const uint8_t *kind, size_t kind_length) { @autoreleasepool {
+    NSString *name = HelmText(app, app_length), *address = HelmText(url, url_length), *who = HelmText(to, to_length), *what = HelmText(kind, kind_length);
+    NSURL *place = [name hasPrefix:@"/"] ? [NSURL fileURLWithPath:name] : [NSWorkspace.sharedWorkspace URLForApplicationWithBundleIdentifier:name];
+    NSURL *link = address.length ? [NSURL URLWithString:address] : nil;
+    if (!place || (address.length && !link)) { HelmPost(who, what, @"no"); return; }
+    void (^done)(NSRunningApplication *, NSError *) = ^(NSRunningApplication *opened, NSError *error) { HelmPost(who, what, opened && !error ? @"yes" : @"no"); };
+    NSWorkspaceOpenConfiguration *how = [NSWorkspaceOpenConfiguration configuration];
+    if (link) [NSWorkspace.sharedWorkspace openURLs:@[link] withApplicationAtURL:place configuration:how completionHandler:done];
+    else [NSWorkspace.sharedWorkspace openApplicationAtURL:place configuration:how completionHandler:done];
+}}
+
+void helm_private_file(const uint8_t *path, size_t length) { @autoreleasepool {
+    NSString *file = HelmText(path, length);
+    [NSFileManager.defaultManager createDirectoryAtPath:file.stringByDeletingLastPathComponent withIntermediateDirectories:YES
+        attributes:@{NSFilePosixPermissions: @0700} error:nil];
+    int made = open(file.fileSystemRepresentation, O_CREAT | O_WRONLY | O_CLOEXEC, 0600);
+    if (made >= 0) close(made);
+}}
+
+/// Shows a folder or a file in Finder. Never starts anything.
+void helm_reveal(const uint8_t *path, size_t length) { @autoreleasepool {
+    [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:HelmText(path, length)]]];
+}}

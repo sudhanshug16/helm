@@ -1,0 +1,41 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- scripts/build.sh sets the id, the name and the version. -->
+<plist version="1.0">
+<dict>
+  <key>CFBundleExecutable</key><string>Helm</string>
+  <key>CFBundleIdentifier</key><string>dev.helm.desktop</string>
+  <key>CFBundleName</key><string>Helm</string>
+  <key>CFBundleDisplayName</key><string>Helm</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <key>CFBundleShortVersionString</key><string>0.0.0</string>
+  <key>CFBundleVersion</key><string>0.0.0</string>
+  <key>CFBundleIconFile</key><string>icon</string>
+  <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
+  <key>LSMinimumSystemVersion</key><string>15.0</string>
+  <!-- Only a menu bar item: no Dock icon, except while the setup window is open. -->
+  <key>LSUIElement</key><true/>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSPrincipalClass</key><string>NSApplication</string>
+  <key>NSHumanReadableCopyright</key><string>Copyright © Helm</string>
+  <!-- helm:// for links to a chat; http and https so that macOS lets Helm be the default browser. Not in a test build. -->
+  <key>CFBundleURLTypes</key>
+  <array>
+    <dict>
+      <key>CFBundleTypeRole</key><string>Editor</string>
+      <key>CFBundleURLName</key><string>Helm</string>
+      <key>CFBundleURLSchemes</key><array><string>helm</string></array>
+    </dict>
+    <dict>
+      <key>CFBundleTypeRole</key><string>Viewer</string>
+      <key>CFBundleURLName</key><string>Web URL</string>
+      <key>CFBundleURLSchemes</key><array><string>http</string><string>https</string></array>
+    </dict>
+  </array>
+  <key>NSMicrophoneUsageDescription</key><string>Helm listens only while you dictate or record a clip.</string>
+  <key>NSCameraUsageDescription</key><string>Helm shows you in a clip when you record with the camera.</string>
+  <key>NSAudioCaptureUsageDescription</key><string>Helm records this Mac's sound in a clip when you turn it on.</string>
+  <key>NSAppleEventsUsageDescription</key><string>Helm Dictation uses Apple Events to paste dictated text into your active app.</string>
+</dict>
+</plist>

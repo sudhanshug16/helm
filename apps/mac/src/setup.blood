@@ -1,0 +1,19 @@
+/// The setup window, and putting Helm's plugin into Ardia (`electron/setup.ts`, `ardia-setup.ts`, `src/lib/setup-state.ts`).
+///
+/// Not built yet: README.md lists what it owes.
+namespace helm.setup
+
+pub struct State {
+    /// Everything Helm needs is there.
+    pub done: bool = false
+    pub ardia_found: bool = false
+}
+pub fn State.new() -> State { State {} }
+
+pub fn hear(mut _app: helm.App, _msg: helm.Msg) needs { helm.Quick } {}
+
+/// Slow work, on a thread of its own. What it gives comes back to `hear` under the same kind.
+pub fn work(_config: helm.Config, _job: helm.Job) -> str needs { helm.Quick, http.Client } { "" }
+
+/// "Set Up…" in the menu.
+pub fn menu(_app: helm.App) -> Vec<helm.Item> { [helm.Item.press("setup", "show", "Set Up…")] }

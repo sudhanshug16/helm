@@ -1,0 +1,22 @@
+/// Recording a clip: the panel, the pill, the camera bubble, sending and exporting (`electron/clips.ts`, `clip-panel.ts`).
+///
+/// Not built yet: README.md lists what it owes.
+namespace helm.clips
+
+pub struct State {}
+pub fn State.new() -> State { State {} }
+
+pub fn hear(mut _app: helm.App, _msg: helm.Msg) needs { helm.Quick } {}
+
+/// Slow work, on a thread of its own. What it gives comes back to `hear` under the same kind.
+pub fn work(_config: helm.Config, _job: helm.Job) -> str needs { helm.Quick, http.Client } { "" }
+
+pub fn call(mut _app: helm.App, _call: helm.Call) -> helm.Reply needs { helm.Quick } { .No("This version of the Helm app can't do that yet.") }
+
+/// What the menu's first line says while a clip is recorded, else empty.
+pub fn under_way(_app: helm.App) -> str { "" }
+/// The time beside the menu bar item while a clip is recorded, else empty.
+pub fn title(_app: helm.App) -> str { "" }
+/// Stop, Pause and Discard, only while a clip is recorded.
+pub fn menu_recording(_app: helm.App) -> Vec<helm.Item> { [] }
+pub fn menu(_app: helm.App) -> Vec<helm.Item> { [helm.Item { key: "2", shift: true, ..helm.Item.press("clips", "record", "Record a Clip…") }] }

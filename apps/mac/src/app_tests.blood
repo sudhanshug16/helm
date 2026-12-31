@@ -1,0 +1,74 @@
+namespace helm
+
+priv fn some_app() -> App { App.new(Config { bundle: "dev.helm.mac.test", version: "1.2.3", home: "/Users/a", port: 4342 }) }
+
+test "what a module tells is heard first, then timers, each once" {
+    let app = some_app()
+    app.after(50, "a", "later", "")
+    app.tell("b", "now", "x")
+    let .Some(first) = app.next() else { assert false; return }
+    assert first.kind == "now"
+    assert app.next().is_none()
+    assert app.idle_ms() == 50
+    app.now = 50
+    let .Some(second) = app.next() else { assert false; return }
+    assert second.kind == "later"
+    assert app.next().is_none()
+    assert app.idle_ms() == -1
+}
+
+test "a timer set again replaces the first, and can be taken back" {
+    let app = some_app()
+    app.after(50, "a", "tick", "1")
+    app.after(90, "a", "tick", "2")
+    assert app.idle_ms() == 90
+    app.cancel("a", "tick")
+    assert app.idle_ms() == -1
+}
+
+test "the app waits for whoever holds it" {
+    let app = some_app()
+    app.hold("clips")
+    app.hold("clips")
+    assert app.holds.len() == 1
+    app.release("clips")
+    assert app.holds.is_empty()
+    let .Some(m) = app.next() else { assert false; return }
+    assert m.to == "quit"
+}
+
+test "a message is three parts, and the last may hold anything" {
+    let m = parse(b"tray\0menu\0a\0b")
+    assert m.to == "tray"
+    assert m.kind == "menu"
+    assert m.data == "a\0b"
+    assert parse(b"broken").to == ""
+}
+
+test "long text is cut at a letter" {
+    assert cut("short", 10) == "short"
+    assert cut("äöüäöü", 4) == "äöü…"
+}
+
+test "the menu, from top to bottom" {
+    let app = some_app()
+    let labels = helm.tray.lines(app, 0).map { i => i.label.clone() }
+    assert labels == ["Helm is starting…", "", "Record a Clip…", "Open Ardia", "Set Up…", "Open at Login", "", "Quit Helm"]
+    app.engine.facts = helm.engine.Facts { phase: .Ready }
+    assert helm.tray.status(app) == "Helm isn't set up yet"
+    app.link.browser = true
+    assert helm.tray.status(app) == "Helm 1.2.3 is running"
+    app.engine.facts = helm.engine.Facts { phase: .Failed, reason: .PortTaken }
+    assert helm.tray.status(app) == "Helm can’t start"
+    // Not in a test build.
+    assert !helm.tray.lines(app, -1).any({ i => i.label == "Open at Login" })
+}
+
+test "a test build knows the real folders" {
+    assert is_real("/Users/a/.helm", "/Users/a")
+    assert is_real("/Users/a/x/../.helm/", "/Users/a")
+    assert is_real("/users/a/.Helm/logs", "/Users/a")
+    assert is_real("/Users/a/Library/Application Support/Helm", "/Users/a")
+    assert !is_real("/Users/a/.helm-test", "/Users/a")
+    assert !is_real("/tmp/helm", "/Users/a")
+}

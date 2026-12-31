@@ -1,0 +1,18 @@
+namespace helm.quit
+
+test "only chats of this computer count, each once" {
+    let runs = "{\"items\":[{\"podId\":\"a\",\"threadId\":\"t1\"},{\"podId\":\"a\",\"threadId\":\"t1\"},{\"podId\":\"b\",\"threadId\":\"t2\"}]}"
+    assert threads_here(runs, "a") == ["t1"]
+    assert threads_here("broken", "a") == []
+}
+
+test "work that was handed on belongs to the chat it came from" {
+    assert chat_of("{\"thread\":{\"id\":\"t2\",\"parentThreadId\":\"t1\",\"handoff\":{}}}") == "t1"
+    assert chat_of("{\"thread\":{\"id\":\"t2\",\"parentThreadId\":\"t1\"}}") == "t2"
+    assert chat_of("{}") == ""
+}
+
+test "the question says how many" {
+    assert question(1).contains("Helm is working in a chat.")
+    assert question(3).contains("Helm is working in 3 chats.")
+}

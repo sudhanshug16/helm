@@ -1,0 +1,12 @@
+/// Keys that work in every app: combinations, a lone modifier, and Escape while something is on screen (`electron/modifier-hotkey.ts`).
+/// Dictation, Ask Helm and clips ask here for theirs; each hears `key` when it is pressed.
+///
+/// Not built yet: README.md lists what it owes.
+namespace helm.hotkeys
+
+pub struct State {}
+pub fn State.new() -> State { State {} }
+
+pub fn hear(mut _app: helm.App, _msg: helm.Msg) needs { helm.Quick } {}
+
+pub fn call(mut _app: helm.App, _call: helm.Call) -> helm.Reply needs { helm.Quick } { .No("This version of the Helm app can't do that yet.") }

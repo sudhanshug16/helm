@@ -1,0 +1,126 @@
+/// Ending the app: asks first when chats would be cut off, lets everyone finish, stops the helmd the app started.
+namespace helm.quit
+
+@derive(Copy, Eq)
+priv enum Step { Runs, Asks, Ends, Gone }
+
+pub struct State {
+    priv step: Step = .Runs
+    /// Helm starts again afterwards.
+    priv again: bool = false
+    priv over: bool = false
+}
+pub fn State.new() -> State { State {} }
+
+/// Nothing is heard any more.
+pub fn is_over(app: helm.App) -> bool { app.quit.over }
+
+/// How long a recording may take to be saved.
+priv const LONGEST_MS: u64 = 25_000
+
+pub fn hear(mut app: helm.App, msg: helm.Msg) needs { helm.Quick } {
+    match msg.kind {
+        "menu" | "quit" => ask(mut app, false)
+        "restart" => ask(mut app, true)
+        // From macOS, as at a logout, or an update that is in place: never held up by a question.
+        "ending" => end(mut app)
+        "chats" => {
+            if app.quit.step != .Asks { return }
+            let n = std.num.parse_u64(msg.data) ?? 0
+            if n == 0 { end(mut app); return }
+            helm.log.info(app.config, "app", "asks before it quits", "{\"chats\":$n}")
+            helm.Mac.ask(question(n))
+        }
+        "answer" => if app.quit.step == .Asks { if msg.data == "yes" { end(mut app) } else { app.quit.step = .Runs } }
+        "released" | "late" => {
+            if app.quit.step != .Ends || (app.holds.len() > 0 && msg.kind == "released") { return }
+            app.quit.step = .Gone
+            app.cancel("quit", "late")
+            app.end_link()
+            app.order(.Stop)
+        }
+        // helmd has ended.
+        "stopped" => {
+            if app.quit.again { relaunch(app.config) }
+            helm.log.info(app.config, "app", "ended", "")
+            app.quit.over = true
+            helm.Mac.exit()
+        }
+        _ => {}
+    }
+}
+
+priv fn ask(mut app: helm.App, again: bool) {
+    if app.quit.step != .Runs { return }
+    app.quit.step = .Asks
+    app.quit.again = again
+    // A helmd that something else started goes on without the app.
+    if app.engine.facts.owned { app.work("quit", "chats", "") } else { app.tell("quit", "chats", "0") }
+}
+
+priv fn end(mut app: helm.App) needs { helm.Quick } {
+    if app.quit.step == .Ends || app.quit.step == .Gone { return }
+    app.quit.step = .Ends
+    helm.log.info(app.config, "app", "quitting", "")
+    app.after(LONGEST_MS, "quit", "late", "")
+    // Whoever has something to save calls `app.hold` when it hears this.
+    app.tell("*", "ending", "")
+    app.tell("quit", "released", "")
+}
+
+pub fn question(chats: u64) -> str {
+    let title = if chats == 1 { "Helm is working in a chat." } else { "Helm is working in $chats chats." }
+    "{\"to\":\"quit\",\"kind\":\"answer\",\"title\":${helm.quote(title)},\"text\":\"If you quit now, that work stops.\",\"yes\":\"Quit\",\"no\":\"Cancel\"}"
+}
+
+/// How many chats this computer's helmd is working on. One that doesn't answer has none to lose.
+pub fn work(config: helm.Config) -> str needs { http.Client, std.sys.Fs, std.sys.Clock } {
+    // Somebody waits in front of the menu: what isn't known by then doesn't count.
+    let until = std.sys.Clock.now() + 3_000_000_000
+    let health = helm.helmd.send(config.port, "/health", "", "", 1000) catch { _ => return "0" }
+    let pod = std.json.Cursor.new(health.body).str_or("podId", "") ?? ""
+    let .Ok(runs) = helm.helmd.rpc(config, "runs.list", "{\"status\":[\"running\",\"waiting_input\"],\"limit\":100}", 1000) else { return "0" }
+    // Work handed on belongs to the chat it came from, and helmd doesn't give out threads of its own.
+    let chats: Vec<str> = []
+    for thread in threads_here(runs, pod) {
+        if std.sys.Clock.now() > until { break }
+        let .Ok(found) = helm.helmd.rpc(config, "threads.get", "{\"threadId\":${helm.quote(thread)}}", 1000) else { continue }
+        let chat = chat_of(found)
+        if !chat.is_empty() && !chats.contains(chat) { chats.push(chat) }
+    }
+    "${chats.len()}"
+}
+
+@derive(std.Json) priv struct Run { @std.Json(rename: "podId") pod: str = "", @std.Json(rename: "threadId") thread: str = "" }
+@derive(std.Json) priv struct Runs { items: Vec<Run> = [] }
+/// Runs of the person's other computers are in the list too, and go on there.
+pub fn threads_here(runs: str, pod: str) -> Vec<str> {
+    let all = std.json.decode<Runs>(runs) catch { std.json.Bad { .. } => return [] }
+    let out: Vec<str> = []
+    for r in all.items { if r.pod == pod && !r.thread.is_empty() && !out.contains(r.thread) { out.push(r.thread.clone()) } }
+    out
+}
+pub fn chat_of(found: str) -> str {
+    try {
+        let t = std.json.Cursor.new(found).field("thread")?
+        let parent = t.str_or("parentThreadId", "") ?? ""
+        let handed = (try t.get_field("handoff")) is .Ok(.Some(_))
+        if handed && !parent.is_empty() { parent } else { t.str_or("id", "")? }
+    } catch { std.json.Bad { .. } => "" }
+}
+
+/// A shell that outlives the app waits for its end, then opens it again without bringing Ardia up.
+priv fn relaunch(config: helm.Config) needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let c = std.sys.command("/bin/sh")
+    let script = "i=0; while kill -0 \"$$1\" 2>/dev/null && [ \"$$i\" -lt 600 ]; do sleep 0.1; i=$$((i+1)); done; exec /usr/bin/open -n \"$$2\" --args --helm-quiet"
+    for a in ["-c", script, "helm-restart", "${std.sys.Process.pid()}", config.path.clone()] { c.args.push(a.clone()) }
+    let how = std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: false, reset_sigpipe: true, detached: true }
+    match try std.sys.spawn_io(c, how) {
+        .Ok(child) => {
+            if (move child).detach() is .Err(e) { let std.sys.IoDetachError { child, .. } = move e; (move child).abort() }
+        }
+        .Err(e) => helm.log.error(config, "app", "could not start again", "{\"error\":${helm.quote("$e")}}")
+    }
+}
+
+pub fn menu() -> Vec<helm.Item> { [helm.Item.press("quit", "quit", "Quit Helm")] }

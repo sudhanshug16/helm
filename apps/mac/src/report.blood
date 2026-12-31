@@ -1,0 +1,17 @@
+/// Crash reports, whether they are sent, and what Copy Diagnostics copies (`electron/sentry.ts`, `telemetry.ts`, `diagnostics.ts`).
+///
+/// Not built yet: README.md lists what it owes.
+namespace helm.report
+
+pub struct State {}
+pub fn State.new() -> State { State {} }
+
+pub fn hear(mut _app: helm.App, _msg: helm.Msg) needs { helm.Quick } {}
+
+/// Slow work, on a thread of its own. What it gives comes back to `hear` under the same kind.
+pub fn work(_config: helm.Config, _job: helm.Job) -> str needs { helm.Quick, http.Client } { "" }
+
+pub fn call(mut _app: helm.App, _call: helm.Call) -> helm.Reply needs { helm.Quick } { .No("This version of the Helm app can't do that yet.") }
+
+/// What helmd has to know about crash reports, as names and values.
+pub fn helmd_env(_config: helm.Config) -> Vec<(str, str)> { [] }

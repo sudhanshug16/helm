@@ -1,0 +1,65 @@
+/// Talking to this computer's helmd over plain HTTP. All of it waits, so only work and the engine's own thread may use it.
+namespace helm.helmd
+
+pub struct Answer {
+    pub status: u16
+    pub body: str
+}
+
+/// Why there was no answer. The difference decides what the person is told: see `helm.engine`.
+@derive(Copy, Eq, Show)
+pub enum Fault {
+    /// Nothing listens on the port.
+    Refused
+    /// Something took the call and never answered.
+    Silent
+    /// Something answered, but not with HTTP, or with far too much.
+    Garbled
+}
+
+/// The most a page of helmd's may be here. Nothing the app asks for is near it.
+priv const MOST: u64 = 16_777_216
+
+/// `body` empty: GET, else POST with JSON.
+pub fn send(port: u16, path: str, token: str, body: str, timeout_ms: u64) -> Answer needs { http.Client } fails { Fault } {
+    let url = "http://127.0.0.1:$port$path"
+    let req = if body.is_empty() { http.ClientRequest.get(url) } else { http.ClientRequest.post(url).with_json_body(body) }
+    let req = req.with_timeout(http.ClientTimeout { connect_ms: timeout_ms, headers_ms: timeout_ms, idle_ms: timeout_ms, total_ms: timeout_ms }).with_max_response_bytes(MOST)
+    let req = if token.is_empty() { move req } else { (move req).with_bearer(token) catch { _ => fail .Garbled } }
+    let got = http.Client.execute(req) catch {
+        http.ClientError.Request { kind, .. } => fail match kind {
+            .Timeout { .. } | .Cancelled | .Transport { .. } => Fault.Silent
+            .Connect { .. } | .Dns { .. } => Fault.Refused
+            _ => Fault.Garbled
+        }
+        http.ClientError.Response { .. } => fail .Garbled
+    }
+    Answer { status: got.status, body: got.text() catch { _ => fail .Garbled } }
+}
+
+/// One of helmd's calls: its `result` as JSON, or what went wrong.
+pub fn rpc(config: helm.Config, method: str, params: str, timeout_ms: u64) -> Result<str, str> needs { http.Client, std.sys.Fs } {
+    let body = "{\"id\":\"app\",\"method\":${helm.quote(method)},\"params\":$params}"
+    let got = send(config.port, "/api/rpc", token(config), body, timeout_ms) catch { _ => return .Err("Helm's engine didn't answer.") }
+    let c = std.json.Cursor.new(got.body)
+    if (try c.get_field("result")) is .Ok(.Some(result)) { return .Ok(raw(result)) }
+    let why = try { c.field("error")?.str_or("message", "")? } catch { std.json.Bad { .. } => "" }
+    .Err(if why.is_empty() { "Helm's engine couldn't do that (${got.status})." } else { why })
+}
+
+/// The JSON a cursor is at, as text.
+pub fn raw(c: std.json.Cursor) -> str {
+    let bytes = c.raw() catch { std.json.Bad { .. } => return "null" }
+    std.text.from_utf8_slice(bytes) ?? "null"
+}
+
+/// helmd's owner token. Read each time: helmd makes it at its first start. Empty when there is none. Never logged.
+pub fn token(config: helm.Config) -> str needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("${config.data}/credentials.json") catch { _ => return "" }
+    std.json.Cursor.new(text).str_or("ownerToken", "") ?? ""
+}
+
+/// Whether `body` is what helmd says at `/health`.
+pub fn is_health(a: Answer) -> bool {
+    a.status == 200 && (std.json.Cursor.new(a.body).str_or("service", "") ?? "") == "helmd"
+}

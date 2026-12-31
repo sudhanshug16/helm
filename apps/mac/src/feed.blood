@@ -1,0 +1,17 @@
+/// What helmd tells everyone: chats with something new, notices, the newest version, settings (the store of `src/background.ts`).
+///
+/// Not built yet: README.md lists what it owes.
+namespace helm.feed
+
+pub struct State {}
+pub fn State.new() -> State { State {} }
+
+pub fn hear(mut _app: helm.App, _msg: helm.Msg) needs { helm.Quick } {}
+
+/// Slow work, on a thread of its own. What it gives comes back to `hear` under the same kind.
+pub fn work(_config: helm.Config, _job: helm.Job) -> str needs { helm.Quick, http.Client } { "" }
+
+/// How many chats have something new, or wait for the person.
+pub fn count(_app: helm.App) -> u64 { 0 }
+/// Those chats by name, then Show All Chats and Mark All as Read, and a line between.
+pub fn menu(_app: helm.App) -> Vec<helm.Item> { [] }

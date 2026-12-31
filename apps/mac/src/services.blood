@@ -1,0 +1,48 @@
+/// What the core and its threads can reach. The `helm_*` functions are in native/.
+namespace helm
+
+/// The bundle id of the app people have. Any other one is a test build, which keeps to itself.
+pub const RELEASED: str = "dev.helm.desktop"
+
+/// AppKit's side. Every function may be called from any thread and returns at once, except `next`, `only_one` and `run`.
+pub shareable extern service Mac {
+    fn post(message: [u8]) = "helm_post"
+    fn next(timeout_ms: i64, mut out: [u8]) -> i64 = "helm_next"
+    fn run() = "helm_run"
+    fn exit() = "helm_exit"
+    fn fail(why: [u8]) = "helm_fail"
+    fn only_one(folder: [u8]) -> i32 = "helm_only_one"
+    fn bundle(what: [u8], mut out: [u8]) -> i64 = "helm_bundle"
+    fn ask(json: [u8]) = "helm_ask"
+    fn open_in(app: [u8], url: [u8], to: [u8], kind: [u8]) = "helm_open_in"
+    /// Makes an empty file only this person can read, and its folders, unless it is there.
+    fn private_file(path: [u8]) = "helm_private_file"
+    fn reveal(path: [u8]) = "helm_reveal"
+    fn tray_menu(json: [u8]) = "helm_tray_menu"
+    fn tray_title(title: [u8], tip: [u8]) = "helm_tray_title"
+    fn login_get() -> i32 = "helm_login_get"
+    fn login_set(on: i32) -> i32 = "helm_login_set"
+}
+
+/// Tells the core something from another thread.
+pub shareable service Core { fn post(to: str, kind: str, data: str) }
+pub layer Core.Live: Core needs { Mac } {
+    fn post(to: str, kind: str, data: str) { Mac.post("$to\0$kind\0$data") }
+}
+
+/// What a module may use in `hear`, on the core's thread. No `http.Client`: the core never
+/// waits for anybody. `work` has it as well, on a thread of its own.
+pub layer Quick = { Mac, Core.Live, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess }
+
+/// What the threads need together. `main` provides it.
+layer helm.All = { Quick, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Threads, http.HostLookup, tls.Tls }
+/// Plain HTTP, to this computer. TLS is off altogether: anything further away goes through NSURLSession.
+pub const HTTP: http.ClientFetchConfig = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+
+/// A fact from the bundle, see `helm_bundle`.
+pub fn bundle(what: str) -> str needs { Mac } {
+    let room: Vec<u8> = Vec.filled(4096, 0)
+    let n = Mac.bundle(what, mut room)
+    if n <= 0 || n > 4096 { return "" }
+    std.text.from_utf8_slice(room[0..n.to_u64()]) ?? ""
+}
