@@ -62,7 +62,7 @@ useHelmStore.subscribe((state, before) => {
   // helmd is here: at the start, and each time it comes back.
   if (helmdHere(state) && !helmdHere(before)) void recoverClips();
   // Quiet on the menu bar item, as the app has no Dock icon to put it on.
-  if (state.threads !== before.threads || state.secretRequests !== before.secretRequests || state.mode !== before.mode) {
+  if (state.threads !== before.threads || state.secretRequests !== before.secretRequests || state.tasks !== before.tasks || state.mode !== before.mode) {
     const items = state.mode === "live" ? news(state) : [], now = JSON.stringify(items);
     if (now !== wantedNews) {
       wantedNews = now;

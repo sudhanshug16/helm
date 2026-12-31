@@ -44,6 +44,21 @@ export function chatLabel(thread: Thread, firstMessage?: string, task?: Pick<Tas
   return { title: question || source || thread.title || "Untitled chat", source: question ? source : undefined };
 }
 
+const KEYED = /^((?:Branch · )*)(T-[1-9]\d*): (.+)$/s;
+/**
+ * A chat's title where room is short: a tab, a notification, the menu. Without the task key Helm put before it
+ * ("T-554: QR codes"), and that key by itself. A title that only looks like it, such as a first line someone typed, stays.
+ * `task`: the chat's own task, when it is loaded; a finished one often isn't, and its chat keeps the title Helm gave it.
+ * The plugin has a copy (`ardia-plugin/src/model.ts`).
+ */
+export function withoutTaskKey(title: string, thread: Pick<Thread, "taskId">, task?: Pick<Task, "key" | "title">): { title: string; key?: string } {
+  const [, lead = "", key, rest = ""] = KEYED.exec(title) ?? [];
+  if (!key || !thread.taskId) return { title };
+  // A branch is named after its chat, and keeps that name when the task gets another.
+  const branch = !!lead || rest.endsWith(" (branch)");
+  return !task || (key === task.key && (rest === task.title || branch)) ? { title: lead + rest, key } : { title };
+}
+
 /** Title for a chat started from a blank draft: its first non-empty line (no attached context), ~60 chars; without text, its first file's name. */
 export function draftChatTitle(content: string, max = 60, attachments: readonly Pick<Attachment, "name">[] = []): string {
   const visible = stripHelmContext(content);

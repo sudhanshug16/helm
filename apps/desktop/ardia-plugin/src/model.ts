@@ -37,8 +37,11 @@ export class Model {
     } else if (event.request?.id && /^secret_request\./.test(event.type)) {
       if (event.request.status === "pending") this.asks.set(event.request.id, event.request);
       else this.asks.delete(event.request.id);
-    } else if (event.task?.id && /^task\./.test(event.type)) this.tasks.set(event.task.id, event.task);
-    else return false;
+    } else if (event.task?.id && /^task\./.test(event.type)) {
+      // Helm's pages know no finished ones either, and both have to call a chat the same.
+      if (LANDED.has(event.task.status)) this.tasks.delete(event.task.id);
+      else this.tasks.set(event.task.id, event.task);
+    } else return false;
     return true;
   }
 
@@ -46,8 +49,16 @@ export class Model {
     return thread.status === "active" && !thread.handoff && thread.kind !== "system_internal";
   }
 
-  /** Helm's `chatLabel` (apps/desktop/src/lib/chat-list.ts). */
+  /** The name of a chat's tab: `label` without the task key Helm put before it. Helm's `withoutTaskKey`. */
   title(thread: Thread): string {
+    const label = this.label(thread), [, lead = "", key, rest = ""] = /^((?:Branch · )*)(T-[1-9]\d*): (.+)$/s.exec(label) ?? [];
+    if (!key || !thread.taskId) return label;
+    const task = this.tasks.get(thread.taskId), branch = !!lead || rest.endsWith(" (branch)");
+    return !task || (key === task.key && (rest === task.title || branch)) ? lead + rest : label;
+  }
+
+  /** Helm's `chatLabel` (apps/desktop/src/lib/chat-list.ts). The chat's icon goes by it too. */
+  label(thread: Thread): string {
     const task = thread.taskId ? this.tasks.get(thread.taskId) : undefined;
     const source = /^(?:Point & )?Ask · (.+)$/i.exec(thread.title)?.[1];
     const generic = !!source || !thread.title || thread.title === "Main";
