@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { HelmCore } from "@helm/core";
 import { DEFAULT_MAIN_AGENT_ID } from "@helm/protocol";
-import { promptTurn } from "../acp/prompt";
+import { newCursor, promptTurn } from "../acp/prompt";
 import { toLlmHistory } from "../agents/runtime";
 
 describe("prompt history", () => {
@@ -27,8 +27,8 @@ describe("prompt history", () => {
       expect(full.some((m) => m.toolCalls.length)).toBe(true);
       expect(recent.some((m) => "toolCalls" in m)).toBe(false);
       const build = (history: typeof recent) => JSON.stringify([
-        promptTurn({ history, role, thread }, { fresh: true }, core).lines,
-        promptTurn({ history, role, thread }, { fresh: false, lastMessageId: full[150]!.id }, core).lines,
+        promptTurn({ history, role, thread }, newCursor(), core).lines,
+        promptTurn({ history, role, thread }, { seen: new Set(full.slice(0, 151).map((m) => m.id)), runs: new Set() }, core).lines,
         toLlmHistory(history, role, thread, core),
       ]);
       expect(build(recent)).toBe(build(full));
