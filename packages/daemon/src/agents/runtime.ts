@@ -291,6 +291,8 @@ export class AgentRuntime {
   private readonly states = new Map<string, RunState>();
   private readonly active = new Set<string>();
   private readonly hops = new Map<string, number>();
+  /** Ids of steering messages left for a queued run, until a run reads them. */
+  private readonly unread = new Set<string>();
   /** Live text / tool-call trace per active run, fed by the same stream events the chat UIs render. */
   private readonly live = new Map<string, LiveTrace>();
   private unsubscribe?: () => void;
@@ -602,7 +604,7 @@ export class AgentRuntime {
     if (!runs.length || runs.some((r) => r.podId !== core.podId)) return undefined;
     const running = runs.find((r) => r.status === "running");
     const queued = runs.find((r) => r.status === "queued");
-    if (!running) return queued ? { runId: queued.id } : undefined;
+    if (!running) return queued && this.leaveFor(queued, message);
     const state = this.states.get(running.id);
     if (state) {
       state.steer.push(message);
@@ -621,12 +623,12 @@ export class AgentRuntime {
     });
     if (native) {
       void native.then(
-        (ok) => { if (!ok) this.interruptForSteer(threadId, running.id); },
-        () => this.interruptForSteer(threadId, running.id),
+        (ok) => { if (!ok) this.interruptForSteer(message, running.id); },
+        () => this.interruptForSteer(message, running.id),
       );
       return { runId: running.id };
     }
-    return this.interruptForSteer(threadId, running.id);
+    return this.interruptForSteer(message, running.id);
   }
 
   /**
@@ -634,8 +636,9 @@ export class AgentRuntime {
    * tool calls are kept) and start a continuation run that the per-thread lock admits as soon as the
    * stopped turn unwinds. Reuses a run already queued on the thread instead of adding another.
    */
-  private interruptForSteer(threadId: string, runningId: string): { runId: RunId } | undefined {
+  private interruptForSteer(message: ThreadMessage, runningId: string): { runId: RunId } | undefined {
     const { core, logger } = this.deps;
+    const { threadId } = message;
     const running = core.runs.get(runningId);
     if (running && !isTerminalRunStatus(running.status)) {
       try {
@@ -645,14 +648,19 @@ export class AgentRuntime {
       }
     }
     const queued = core.listActiveRuns().find((r) => r.threadId === threadId && r.status === "queued");
-    if (queued) return { runId: queued.id };
+    if (queued) return this.leaveFor(queued, message);
     const thread = core.getThread(threadId);
     if (!thread || thread.status !== "active") return undefined;
     const agentId = running?.agentId ?? core.getDefaultRoleId();
     if (!agentId) return undefined;
     const next = core.startRun({ agentId, threadId, taskId: thread.taskId, targetPodId: core.podId });
     logger.info("steering interrupted the active turn", { area: "steer", interruptedRunId: runningId, runId: next.id });
-    return { runId: next.id };
+    return this.leaveFor(next, message);
+  }
+
+  private leaveFor(run: AgentRun, message: ThreadMessage): { runId: RunId } {
+    this.unread.add(message.id);
+    return { runId: run.id };
   }
 
   /** Serialize runs per thread: resolves with the release once earlier runs finished. */
@@ -987,6 +995,7 @@ export class AgentRuntime {
       try {
         if (!ready()) return;
         const latest = this.turnHistory(run).history;
+        for (const m of latest) this.unread.delete(m.id);
         if (role.modelConfig.provider === "acp") {
           await this.executeAcp(run, role, thread, latest);
           return;
@@ -1062,7 +1071,8 @@ export class AgentRuntime {
   /**
    * The transcript for one turn, and the message that queued it. Each queued run answers its own message, so those of
    * runs still waiting on this pod are left for them: taking them here would leave those runs with nothing to do.
-   * This run's message goes after the replies written while it waited, which did not answer it.
+   * Replies written while this run waited answered neither its message nor the steering messages left for it after
+   * that, so they go before those.
    */
   private turnHistory(run: AgentRun): { history: PromptMessage[]; wake?: PromptMessage } {
     const { core } = this.deps;
@@ -1079,10 +1089,11 @@ export class AgentRuntime {
       r.id !== run.id && r.threadId === run.threadId && r.podId === core.podId && r.status === "queued");
     const held = new Set(waiting.map(wakeOf));
     const turn = history.filter((m) => m === wake || !held.has(m));
-    const at = wake ? turn.indexOf(wake) : -1;
+    if (!wake) return { history: turn };
+    const at = turn.indexOf(wake);
     const lastReply = turn.findLastIndex(isReply);
-    if (at >= 0 && at < lastReply) turn.splice(lastReply, 0, ...turn.splice(at, 1));
-    return { history: turn, wake };
+    const unanswered = (m: PromptMessage, i: number) => i === at || i > lastReply || (i > at && this.unread.has(m.id));
+    return { history: [...turn.filter((m, i) => !unanswered(m, i)), ...turn.filter(unanswered)], wake };
   }
 
   private hopFor(run: AgentRun, wake: PromptMessage | undefined, history: PromptMessage[]): number {
