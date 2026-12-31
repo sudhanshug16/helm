@@ -6,6 +6,9 @@ namespace helm.permissions
 pub struct State {}
 pub fn State.new() -> State { State {} }
 
+/// Only its name so far, as in hotkeys.blood: `to` hears `back` when the person has answered.
+pub fn ask(mut _app: helm.App, _kind: str, _to: str, _back: str) needs { helm.Quick } {}
+
 pub fn hear(mut _app: helm.App, _msg: helm.Msg) needs { helm.Quick } {}
 
 /// Slow work, on a thread of its own. What it gives comes back to `hear` under the same kind.

@@ -7,6 +7,14 @@ namespace helm.hotkeys
 pub struct State {}
 pub fn State.new() -> State { State {} }
 
+/// Only the names other modules use so far. The real ones come with the rest of this module, and take the place of these.
+@derive(Copy, Eq, Show)
+pub enum Health { Off, On }
+pub struct Hotkey { pub who: str, pub shortcut: str = "", pub state: Health = .Off, pub code: str = "", pub error: str = "" }
+pub fn want(mut _app: helm.App, _who: str, _shortcut: str) needs { helm.Quick } {}
+pub fn escape(mut _app: helm.App, _who: str, _on: bool) needs { helm.Quick } {}
+pub fn state_of(_app: helm.App, who: str) -> Hotkey { Hotkey { who: who.clone() } }
+
 pub fn hear(mut _app: helm.App, _msg: helm.Msg) needs { helm.Quick } {}
 
 pub fn call(mut _app: helm.App, _call: helm.Call) -> helm.Reply needs { helm.Quick } { .No("This version of the Helm app can't do that yet.") }

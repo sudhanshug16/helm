@@ -89,7 +89,8 @@ what every module needs, in a commit of its own.
 
 ### A module's native part
 
-- C functions named `helm_<module>_…`, declared in your Blood file as a `shareable extern service` of your own. Text is
+- C functions named `helm_<module>_…`, declared in your Blood file as a `shareable extern service` of your own, which goes into
+  `Natives` in `src/services.blood`. Yes and no in JSON are `@YES` and `@NO`: `@(a == b)` is a number, which Blood refuses. Text is
   `(const uint8_t *, size_t)`, in Blood `[u8]`. More than three values go as one JSON object.
 - They are called from the core's thread. Whatever touches AppKit goes through `HelmMain`.
 - Results come back with `HelmPost(module, kind, data)`, from any thread.
@@ -191,14 +192,24 @@ test needs no Accessibility. `try.ts` takes a free port and new folders, so seve
 - Puts the text into the app in front with ⌘V and gives the clipboard back; copies only, and says so, without Accessibility.
 - The menu's line for a key that doesn't work. `dictation.*`, `recordings.*`, `microphone.*`.
 
-### point: Ask Helm (`screen-point.ts`, `screen-point-helper.ts`, `screen-point-html.ts`, `src/lib/point-ask.ts`, `point-context.ts`)
+### point: Ask Helm (`screen-point.ts`, `screen-point-helper.ts`, `screen-point-html.ts`, `src/lib/point-ask.ts`, `point-context.ts`): done, waits for `hotkeys`; not tried with Accessibility or Screen Recording
 
 - ⌘J opens the composer at once, over any app, without coming to the front. What was in front is read behind it: app, window,
-  text, address, a picture of 1600 pixels at most. `×` drops it. Not read when a page opened it (`pointAsk.start`).
-- Point at screen: an overlay that marks what is under the pointer through Accessibility, or a dragged rectangle.
-- Sends the question with its context and picture as a message to helmd, once even when tried again; shows the answer as it comes;
-  the chat then goes on in Ardia. Agent choice, dictation into the composer, copy, links in the browser.
-- Not in any screenshot. Follows light and dark. Keeps 40 pictures. `pointAsk.get`, `.set`, `.start`.
+  text, address, a picture of 1600 pixels at most. `×` drops it. Not read when a page opened it (`pointAsk.start`), nor over a
+  window of Helm's own. Return waits 1.2 seconds at most for it.
+- Point at screen: an overlay that marks what is under the pointer through Accessibility, or a dragged rectangle, which works
+  without. Escape brings back what was attached before.
+- Sends the question with its context and picture as the first message of a new chat, once even when tried again, and then opens
+  that chat in Ardia, where the answer comes. What went wrong is said beside the question. Dictation into the composer.
+- Without a permission it reads or pictures less, and never makes macOS ask. Keeps 40 pictures. Follows light and dark.
+- `pointAsk.get`, `.set`, `.start`. The key is in `ask.json` in the app's folder.
+- Left out on purpose: the small chat with the streamed answer, Copy and links. Electron's app closes it for Ardia as soon as the
+  question is in, so nobody sees it. The agent choice, too: there is one Helm.
+- What it wants of others. `hotkeys`: `want(app, "point", key)`, then the kind `key`; `escape(app, "point", on)`, then `escape`;
+  `state_of(app, "point")`. `permissions`: `ask(app, "accessibility", "point", "allowed")`, which also opens System Settings.
+  Only the names are there. `dictation`: tells `point` the kind `dictation` with `yes` or `no`; hears `ask` with `point`, to
+  start or stop; gives the text as `said`.
+- A test build writes what native was told to `point.jsonl` in its folder.
 
 ### clips (`clips.ts`, `clip-panel.ts`, `clip-hud-html.ts`, `clip-camera-bubble.ts`, `multipart-upload.ts`, `src/lib/clip-recorder.ts`)
 
