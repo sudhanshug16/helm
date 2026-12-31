@@ -1,4 +1,4 @@
-import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import { act } from "react";
 import {
   helmAgentTemplate, nowIso, RunPlacement, type AgentRole, type AgentRun, type HelmStreamEvent, type MessageId, type PodId, type PodNode, type RunId, type Thread, type ThreadId,
@@ -6,6 +6,7 @@ import {
 } from "@helm/protocol";
 import { ActiveRunBar } from "../components/ActiveRunBar";
 import { ChatPane } from "../components/ChatPane";
+import { LiveSessionRail } from "../components/LiveSessionRail";
 import { groupTranscriptItems, ThreadMessages, ToolCallRow } from "../components/ThreadMessages";
 import { applyEvent, mergeRuns, useHelmStore, type HelmState } from "../store/useHelmStore";
 import { startDraftChat } from "../views/AgentsView";
@@ -43,6 +44,11 @@ const message = (n: number, over: Partial<ThreadMessage> = {}): ThreadMessage =>
   content: "", attachments: [], toolCalls: [], createdAt: new Date(Date.UTC(2026, 11, 31, 10, 0, n)).toISOString(), ...over,
 });
 
+const inBothThemes = (name: string, tests: () => void) => describe.each(["light", "dark"])(`${name} (%s)`, (theme) => {
+  beforeEach(() => { document.documentElement.dataset.theme = theme; });
+  tests();
+});
+
 /** This page belongs to the laptop. */
 const show = (patch: Partial<HelmState> = {}) => renderState({
   mode: "live", origin: "http://127.0.0.1:4242", connectedPodId: laptop, roles: [role], threads: [chat()], messages: { [threadId]: [] },
@@ -52,7 +58,7 @@ const receive = (event: HelmStreamEvent) => act(async () => { useHelmStore.setSt
 const text = (root: ParentNode, selector: string) => root.querySelector(selector)?.textContent;
 const items = (root: ParentNode) => [...root.querySelectorAll('[role="menuitemradio"]')].map((item) => `${item.textContent}${item.getAttribute("aria-checked") === "true" ? " ✓" : ""}`);
 
-describe("Run on", () => {
+inBothThemes("Run on", () => {
   const pane = (over: Partial<Parameters<typeof ChatPane>[0]> = {}) => <ChatPane threadId={threadId} composerKey={threadId} role={role} body={<div />} send={async () => {}} {...over} />;
 
   test("lists Auto and every computer, marks the ones that are off, and keeps the chat on the one chosen", async () => {
@@ -106,7 +112,7 @@ describe("Run on", () => {
   });
 });
 
-describe("Settings: the order of computers", () => {
+inBothThemes("Settings: the order of computers", () => {
   const order = (root: ParentNode) => [...root.querySelectorAll("[data-computer]")].map((item) => item.getAttribute("data-computer"));
   const elsewhere = "pod_01E1SEWHERE0000000000000AA" as PodId;
 
@@ -140,7 +146,7 @@ describe("Settings: the order of computers", () => {
   });
 });
 
-describe("What the chat says about computers", () => {
+inBothThemes("What the chat says about computers", () => {
   test("waiting for a computer that is away, and working again when it is back", async () => {
     show({ runs: [run({ podId: desk, status: "queued" })], threads: [chat({ pinnedPodId: desk })] });
     for (const docked of [true, false]) {
@@ -168,6 +174,20 @@ describe("What the chat says about computers", () => {
     expect(container.textContent).toContain("Thinking…");
   });
 
+  test("the Session panel says the same about chats and work handed on", async () => {
+    const other = "thr_01C0NT1NV1TY00000000000001" as ThreadId, otherRun = "run_01C0NT1NV1TY00000000000001" as RunId;
+    show({
+      threads: [chat(), chat({ id: other, title: "Hotels", parentThreadId: threadId, handoff: { originRunId: runId, skill: "general", effort: "low" } })],
+      runs: [run({ summary: "Reading" }), run({ id: otherRun, threadId: other, podId: desk })], checkingRuns: [runId],
+    });
+    const { container } = await dom.mount(<LiveSessionRail threadId={threadId} />);
+    const now = () => [text(container, `[data-session-run="${runId}"] [data-session-now]`), text(container, `[data-session-handoff="${other}"] [data-session-now]`)];
+    expect(now()).toEqual(["Checking with your other computers…", "Waiting for desk"]);
+    await receive({ type: "run.checking", runIds: [] });
+    await receive({ type: "pod.status", podId: desk, status: "online" });
+    expect(now()).toEqual(["Reading", "Thinking…"]);
+  });
+
   test("what the first computer wrote stays as an earlier part, and the line between says where it went on", async () => {
     const first = message(1, { podId: laptop, content: "Looked at flights.", toolCalls: [tool("a")] });
     const cut = message(2, { podId: laptop, toolCalls: [tool("b")] });
@@ -177,9 +197,8 @@ describe("What the chat says about computers", () => {
       .toEqual(["a", "message", "b", "moved", "c", "message"]);
 
     show({ messages: { [threadId]: [first, cut, then] }, runs: [run({ podId: cloud, epoch: 2, status: "completed" })] });
-    for (const theme of ["light", "dark"]) {
-      document.documentElement.dataset.theme = theme;
-      const { container, unmount } = await dom.mount(<ThreadMessages threadId={threadId} hideRoutineTools={theme === "dark"} />);
+    for (const hideRoutineTools of [false, true]) {
+      const { container, unmount } = await dom.mount(<ThreadMessages threadId={threadId} hideRoutineTools={hideRoutineTools} />);
       const lines = container.querySelectorAll("[data-run-moved]");
       expect([...lines].map((line) => line.textContent)).toEqual(["Went on on cloud-pod after this machine went to sleep"]);
       const all = container.textContent!;
@@ -192,7 +211,7 @@ describe("What the chat says about computers", () => {
   });
 });
 
-describe("A run on another computer", () => {
+inBothThemes("A run on another computer", () => {
   const reply = message(1).id;
 
   test("shows its text and tool calls as they come, and Stop stops it", async () => {

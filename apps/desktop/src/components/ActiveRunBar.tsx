@@ -4,7 +4,7 @@ import { isTerminalRunStatus, type AgentRun, type T3CodeWatch, type TaskId, type
 import { useShallow } from "zustand/react/shallow";
 import { useIsDeveloperMode } from "../lib/dev-mode";
 import { podMachineLabel } from "../lib/pod-config";
-import { runWaits } from "../lib/run-place";
+import { runPause } from "../lib/run-place";
 import { runDuration, textLabel } from "../lib/presentation";
 import { isT3WatchLive, t3WatchesForThread, t3WatchPhase, t3WatchSummary } from "../lib/t3-watches";
 import { upsert, useHelmStore, type HelmState } from "../store/useHelmStore";
@@ -71,9 +71,7 @@ export function ActiveRunBar({ threadId, taskId, docked = false }: { threadId: T
   const rawT3 = useHelmStore(useShallow(selectActiveT3Watches(threadId)));
   const t3 = developerMode ? rawT3 : EMPTY_WATCHES;
   const call = useHelmStore((state) => state.call);
-  const checking = useHelmStore((state) => !!run && state.checkingRuns.includes(run.id));
-  const waits = useHelmStore((state) => !!run && !checking && runWaits(state, run));
-  const kept = useHelmStore((state) => !!run && state.threads.find((thread) => thread.id === threadId)?.pinnedPodId === run.podId);
+  const pause = useHelmStore(useShallow((state) => runPause(state, run)));
   const stop = useAction();
   const goOn = useAction();
   const hasLiveTicker = Boolean(run) || (docked && t3.some(isT3WatchLive));
@@ -93,14 +91,10 @@ export function ActiveRunBar({ threadId, taskId, docked = false }: { threadId: T
     });
   };
 
-  /** Why nothing happens in this run now, when that is about computers. */
-  const pause = checking ? { text: "Checking with your other computers…", why: "One of them may have gone on with this while this computer slept." }
-    : waits && machine ? { text: `Waiting for ${machine.label}`, why: kept ? `This chat runs only on ${machine.label}.` : `It goes on when ${machine.label} is back, or on another computer that can do it.` }
-    : undefined;
   const summary = run && (pause ? <>
-    <Dot tone="warn" pulse={checking} />
-    <span data-run-pause={checking ? "checking" : "waiting"} className="min-w-0 flex-1 truncate text-xs text-fg-2" title={pause.why}>{pause.text}</span>
-    {checking && <button type="button" data-continue-here disabled={goOn.busy} title="If another computer went on with this, both may do the same steps."
+    <Dot tone="warn" pulse={pause.checking} />
+    <span data-run-pause={pause.checking ? "checking" : "waiting"} className="min-w-0 flex-1 truncate text-xs text-fg-2" title={pause.why}>{pause.text}</span>
+    {pause.checking && <button type="button" data-continue-here disabled={goOn.busy} title="If another computer went on with this, both may do the same steps."
       className={cx("inline-flex shrink-0 items-center gap-1.5 border border-line bg-surface text-xs font-medium text-fg-2 transition-colors hover:bg-hover hover:text-fg disabled:opacity-50",
         docked ? "h-6 rounded-md px-2" : "h-7 rounded-full px-2.5")}
       onClick={() => void goOn.run(async () => { await useHelmStore.getState().callSystem("runs.continue_here", { runId: run.id }); })}>

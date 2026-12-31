@@ -1,5 +1,6 @@
 import { isTerminalRunStatus, type AgentRun, type PodId, type RunPlacement, type ThreadMessage } from "@helm/protocol";
 import type { HelmState } from "../store/useHelmStore";
+import { podMachineLabel, type PodLabelState } from "./pod-config";
 
 /** The computers in the owner's order: the ones it names, then the rest by id, as `pickPod` goes through them. */
 export function computerOrder(placement: RunPlacement, podIds: readonly PodId[]): RunPlacement["order"] {
@@ -19,9 +20,15 @@ export function moveComputer(order: RunPlacement["order"], shown: readonly strin
 export const podAway = (state: Pick<HelmState, "pods" | "connectedPodId">, podId: string): boolean =>
   podId !== state.connectedPodId && state.pods.find((pod) => pod.id === podId)?.status === "offline";
 
-/** Nobody works on this run now: the computer that has it is away. */
-export const runWaits = (state: Pick<HelmState, "pods" | "connectedPodId">, run: AgentRun): boolean =>
-  !isTerminalRunStatus(run.status) && podAway(state, run.podId);
+/** Why nothing happens in this run now, when that is about computers. */
+export function runPause(state: Pick<HelmState, "pods" | "connectedPodId" | "checkingRuns" | "threads"> & PodLabelState, run: AgentRun | undefined): { checking: boolean; text: string; why: string } | undefined {
+  if (!run || isTerminalRunStatus(run.status)) return undefined;
+  if (state.checkingRuns.includes(run.id)) return { checking: true, text: "Checking with your other computers…", why: "One of them may have gone on with this while this computer slept." };
+  if (!podAway(state, run.podId)) return undefined;
+  const { label } = podMachineLabel(run.podId, state)!;
+  const pinned = state.threads.find((thread) => thread.id === run.threadId)?.pinnedPodId === run.podId;
+  return { checking: false, text: `Waiting for ${label}`, why: pinned ? `This chat runs only on ${label}.` : `It goes on when ${label} is back, or on another computer that can do it.` };
+}
 
 /** A live run that went on elsewhere and has not said anything there yet. After that, the transcript itself shows where it moved. */
 export function freshMove(run: AgentRun, messages: readonly ThreadMessage[], movedRuns: Record<string, string>): { from: string; to: string } | undefined {
