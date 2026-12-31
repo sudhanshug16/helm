@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { isTerminalRunStatus, type AgentRunStatus } from "./agents";
 import { ToolCall } from "./common";
 import { MessageId, PodId, RunId, ThreadId } from "./ids";
 
@@ -27,6 +28,12 @@ export const MAX_RUN_EPOCH = 5;
 /** Per text and per tool value kept in a checkpoint, and for a whole checkpoint. */
 export const CHECKPOINT_VALUE_CHARS = 8_000;
 export const CHECKPOINT_MAX_CHARS = 1_000_000;
+/** The largest beat a witness reads. Checkpoints that do not fit wait for the next beat. */
+export const RUN_BEAT_MAX_BYTES = 8 * 1024 * 1024;
+/** What a witness keeps at most. Ended runs go first, then the ones nobody worked on for longest. */
+export const WITNESS_MAX_RUNS = 2_000;
+export const WITNESS_MAX_PODS = 200;
+export const WITNESS_MAX_CHARS = 32_000_000;
 
 /** One thing a run did, in order. A later version of the same `id` replaces it (more text, a tool's result). */
 export const RunStep = z.discriminatedUnion("kind", [
@@ -73,6 +80,11 @@ export const RunBeatResponse = z.object({
   lost: z.array(RunHolder),
   /** Other pods' checkpoints newer than `have`. */
   checkpoints: z.array(RunCheckpoint),
+  /**
+   * The newest op this witness has from each pod, when it keeps an op log: a pod that has older ones pulls at once,
+   * a pod that has newer ones pushes.
+   */
+  opsCursor: z.record(z.string(), z.number()).optional(),
 });
 export type RunBeatResponse = z.infer<typeof RunBeatResponse>;
 
@@ -109,6 +121,10 @@ export const outranks = (a: RunHold, b: RunHold): boolean => a.epoch > b.epoch |
 interface WitnessedRun {
   holder: RunHolder;
   checkpoint?: RunCheckpoint;
+  /** Size of `checkpoint` as JSON. */
+  chars: number;
+  /** How it ended. Kept, so that nobody who missed the end claims the run and does it again. */
+  ended?: AgentRunStatus;
   at: number;
 }
 
@@ -138,19 +154,33 @@ export class RunWitness {
     return { pods: this.podList(), lost, checkpoints };
   }
 
-  /** The first claim of an epoch wins; the same pod may ask twice. */
+  /** The first claim of an epoch wins; the same pod may ask twice. Nobody gets a run that ended. */
   claim(req: RunClaimRequest): RunClaimResponse {
-    const holder = this.runs.get(req.runId)?.holder;
-    if (holder && (holder.epoch > req.epoch || (holder.epoch === req.epoch && holder.podId !== req.podId))) return { ok: false, holder };
+    const run = this.runs.get(req.runId);
+    const holder = run?.holder;
+    if (holder && (run.ended || holder.epoch > req.epoch || (holder.epoch === req.epoch && holder.podId !== req.podId))) return { ok: false, holder };
     return { ok: true, holder: this.hold(req).holder };
+  }
+
+  /** What an op says about a run: who had it when the op was written, and maybe that it ended. */
+  learn(by: RunHolder, status?: AgentRunStatus): void {
+    const ended = status && isTerminalRunStatus(status) ? status : undefined;
+    if (!ended && by.epoch === 1) return; // where every run starts
+    const run = this.hold(by);
+    // A run that went on elsewhere is not over because its old holder says so, but a cancellation always counts.
+    if (!ended || (ended !== "cancelled" && outranks(run.holder, by))) return;
+    run.ended = ended;
+    run.checkpoint = undefined;
+    run.chars = 0;
   }
 
   record(c: RunCheckpoint): boolean {
     const run = this.hold({ runId: c.runId, epoch: c.epoch, podId: c.podId });
-    if (run.holder.epoch !== c.epoch || run.holder.podId !== c.podId) return false;
+    if (run.ended || run.holder.epoch !== c.epoch || run.holder.podId !== c.podId) return false;
     const known = run.checkpoint;
     if (known && known.epoch === c.epoch && known.podId === c.podId && known.rev >= c.rev) return false;
     run.checkpoint = c;
+    run.chars = JSON.stringify(c).length;
     return true;
   }
 
@@ -168,18 +198,34 @@ export class RunWitness {
     this.runs.delete(runId);
   }
 
-  /** Drop runs nobody worked on, and pods nobody heard from, for this long. */
+  get empty(): boolean {
+    return !this.runs.size && !this.pods.size;
+  }
+
+  /** Drop runs nobody worked on, and pods nobody heard from, for this long, and what is over the WITNESS_MAX_ limits. */
   prune(maxAgeMs = 24 * 3_600_000): void {
     const before = this.now() - maxAgeMs;
-    for (const [id, r] of this.runs) if (r.at < before) this.runs.delete(id);
-    for (const [id, p] of this.pods) if (p.at < before) this.pods.delete(id);
+    let runs = 0;
+    let chars = 0;
+    for (const [id, r] of [...this.runs].sort(([, a], [, b]) => Number(!!a.ended) - Number(!!b.ended) || b.at - a.at)) {
+      if (r.at < before || ++runs > WITNESS_MAX_RUNS) this.runs.delete(id);
+      else if ((chars += r.chars) > WITNESS_MAX_CHARS) {
+        r.checkpoint = undefined;
+        r.chars = 0;
+      }
+    }
+    let pods = 0;
+    for (const [id, p] of [...this.pods].sort(([, a], [, b]) => b.at - a.at)) if (p.at < before || ++pods > WITNESS_MAX_PODS) this.pods.delete(id);
   }
 
   /** The run with whoever holds it now that `by` says it does. */
   private hold(by: RunHolder): WitnessedRun {
     let run = this.runs.get(by.runId);
-    if (!run) this.runs.set(by.runId, run = { holder: by, at: this.now() });
-    else if (outranks(by, run.holder)) run.holder = by;
+    if (!run) this.runs.set(by.runId, run = { holder: by, chars: 0, at: this.now() });
+    else if (outranks(by, run.holder)) {
+      run.holder = by;
+      if (run.ended !== "cancelled") run.ended = undefined;
+    }
     if (run.holder.podId === by.podId && run.holder.epoch === by.epoch) run.at = this.now();
     return run;
   }

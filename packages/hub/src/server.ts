@@ -7,6 +7,7 @@ import { resolveBlobStore, type HubBlobStore } from "./blob-store";
 import { HUB_VERSION, PROXY_PROVIDERS, type FetchLike, type HubContext, type ProxyProvider } from "./context";
 import { renderDashboardHtml } from "./dashboard";
 import { HubStore } from "./db";
+import { RunWitnesses } from "./run-witnesses";
 import { adminRoutes } from "./routes/admin";
 import { clipRoutes, DEFAULT_MAX_CLIP_BYTES } from "./routes/clips";
 import {
@@ -114,6 +115,7 @@ export function createHubServer(opts: HubServerOptions): HubServer {
     maxSyncFileBytes: opts.maxSyncFileBytes ?? (Number(env.HELM_HUB_MAX_SYNC_FILE_BYTES) > 0 ? Number(env.HELM_HUB_MAX_SYNC_FILE_BYTES) : DEFAULT_MAX_SYNC_FILE_BYTES),
     blobStore: opts.blobStore ?? resolveBlobStore(dataDir, env),
     activeTransfers: new Map(),
+    runWitnesses: new RunWitnesses(store),
     log,
   };
 

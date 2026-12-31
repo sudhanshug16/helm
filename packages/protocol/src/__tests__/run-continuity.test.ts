@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { newId, pickPod, RunBeatRequest, RunPlacement, RunWitness, type PodId, type RunCheckpoint } from "../index";
+import { newId, pickPod, RunBeatRequest, RunPlacement, RunWitness, WITNESS_MAX_CHARS, WITNESS_MAX_PODS, WITNESS_MAX_RUNS, type PodId, type RunCheckpoint } from "../index";
 
 const laptop = newId("pod") as PodId;
 const server = newId("pod") as PodId;
@@ -57,6 +57,55 @@ describe("run witness", () => {
     w.prune(1_000);
     expect(w.checkpoint(busy.runId)).toEqual(busy);
     expect(w.claim({ runId: idle.runId, epoch: 2, podId: laptop }).ok).toBe(true);
+  });
+
+  test("a run that ended goes to nobody, but one that went on elsewhere is not over because its old holder says so", () => {
+    const w = new RunWitness();
+    const c = checkpoint();
+    w.beat(beat({ checkpoints: [c] }));
+    w.learn({ runId: c.runId, epoch: 1, podId: laptop }, "running");
+    expect(w.checkpoint(c.runId)).toEqual(c);
+    w.learn({ runId: c.runId, epoch: 1, podId: laptop }, "completed");
+    expect(w.record({ ...c, rev: 2 })).toBe(false);
+    expect(w.checkpoint(c.runId)).toBeUndefined();
+    expect(w.claim({ runId: c.runId, epoch: 2, podId: server }).ok).toBe(false);
+
+    // It had gone on at a pod that could not ask this witness.
+    const later = { ...c, podId: server, epoch: 2 };
+    expect(w.record(later)).toBe(true);
+    w.learn({ runId: c.runId, epoch: 1, podId: laptop }, "completed");
+    expect(w.checkpoint(c.runId)).toEqual(later);
+    w.learn({ runId: c.runId, epoch: 1, podId: laptop }, "cancelled");
+    expect(w.checkpoint(c.runId)).toBeUndefined();
+  });
+
+  test("a cancelled run stays cancelled, also for a pod that took it over without knowing", () => {
+    const w = new RunWitness();
+    const { runId } = checkpoint();
+    w.learn({ runId, epoch: 1, podId: laptop }, "cancelled");
+    w.learn({ runId, epoch: 2, podId: server }, "queued");
+    expect(w.record(checkpoint({ runId, podId: server, epoch: 2 }))).toBe(false);
+    expect(w.claim({ runId, epoch: 3, podId: laptop }).ok).toBe(false);
+  });
+
+  test("a witness keeps a limited number of runs, pods and characters: what is worked on now stays", () => {
+    let now = 0;
+    const w = new RunWitness(() => now);
+    const text = (chars: number) => [{ kind: "text" as const, id: "t", messageId: newId("message") as never, text: "x".repeat(chars) }];
+    const [old, busy] = [checkpoint({ steps: text(WITNESS_MAX_CHARS / 2) }), checkpoint({ steps: text(WITNESS_MAX_CHARS / 2) })];
+    w.record(old);
+    now = 1;
+    w.record(busy);
+    w.prune();
+    expect(w.checkpoint(old.runId)).toBeUndefined();
+    expect(w.checkpoint(busy.runId)).toEqual(busy);
+
+    now = 2;
+    for (let i = 0; i < WITNESS_MAX_RUNS; i++) w.learn({ runId: newId("run") as RunCheckpoint["runId"], epoch: 1, podId: laptop }, "completed");
+    for (let i = 0; i <= WITNESS_MAX_PODS; i++) w.saw(newId("pod"));
+    w.prune();
+    expect(w.checkpoint(busy.runId)).toEqual(busy);
+    expect(w.podList()).toHaveLength(WITNESS_MAX_PODS);
   });
 
   test("the answer has only what the reader does not have, never its own", () => {
