@@ -4,6 +4,7 @@ import { mcpServerInventory } from "./agents/mcp-access";
 import { HubClient, redactSecrets } from "./hub/client";
 import { HubEventRouter } from "./hub/event-router";
 import { HubSyncRelay } from "./hub/sync-relay";
+import { setupToolsFromEnv } from "./hub/tool-config";
 import {
   DEFAULT_MAX_SYNC_FILE_BYTES,
   listWorkspaceDirectory,
@@ -69,7 +70,6 @@ import { authenticateMesh, authenticateOwner, isAllowedOrigin, isLoopbackAddress
 import { CdpBrowserPod, type CdpTransport } from "./browser/cdp-browser";
 import { WebAppsStore } from "./browser/web-apps";
 import { ArdiaHub, BrowserError, RETIRED_EXTENSION, type HubSocket } from "./browser/ardia-hub";
-import { PlaywrightPod } from "./browser/playwright-pod";
 import { BrowserRouteRequest, BrowserRouter } from "./browser/router";
 import { HELMD_VERSION, httpUrl, isAutoHost, localConnectHost, resolveConfig, storeMeshToken, type DaemonConfig, type DaemonConfigInput } from "./config";
 import { EventBus } from "./events/bus";
@@ -138,7 +138,6 @@ export interface HelmDaemonOptions {
   fetch?: typeof fetch;
   cdpBrowser?: CdpBrowserPod;
   cdpTransport?: CdpTransport;
-  playwrightLoader?: () => Promise<unknown>;
   /** Memory Writer settle debounce per thread (default 30s). */
   memoryWriterSettleMs?: number;
   /** Wait after the last synced row of old memory before it is copied (default 5s). */
@@ -268,9 +267,10 @@ export class HelmDaemon {
   readonly sharedPods: SharedPodConfigStore;
   readonly ardiaHub: ArdiaHub;
   readonly appLink: AppLink;
-  readonly playwright: PlaywrightPod;
   readonly webApps: WebAppsStore;
   readonly cdpBrowser: CdpBrowserPod;
+  /** Blood Browser (`HELM_PUBLIC_BROWSER_URL`), for signed-out public pages. */
+  readonly publicBrowser?: CdpBrowserPod;
   readonly browser: BrowserRouter;
   readonly android: AndroidCommandQueue;
   readonly secretRequests: SecretRequestManager;
@@ -433,28 +433,23 @@ export class HelmDaemon {
       appUrl: (appId) => this.webApps.listApps().find((app) => app.id === appId)?.url,
     });
     this.appLink = new AppLink({ ownerToken: () => this.config.ownerToken, publish: (event) => this.hub.publish(event) });
-    this.playwright = new PlaywrightPod({
-      profileDir: join(this.config.dataDir, "browser-profile"),
-      headless: this.config.playwrightHeadless,
-      enabled: this.config.enablePlaywright,
-      logger: this.logger,
-      loader: opts.playwrightLoader,
-      idleTimeoutMs: env.HELM_PLAYWRIGHT_IDLE_MS !== undefined ? Number(env.HELM_PLAYWRIGHT_IDLE_MS) : undefined,
-    });
     this.webApps = new WebAppsStore(this.core);
-    this.cdpBrowser = opts.cdpBrowser ?? new CdpBrowserPod({
+    const podBrowser = {
       profileDir: join(this.config.dataDir, "browser-profile"),
       headless: this.config.playwrightHeadless,
-      enabled: this.config.enablePlaywright,
       webApps: this.webApps,
-      transport: opts.cdpTransport,
+      idleMs: Number(env.HELM_PLAYWRIGHT_IDLE_MS) || undefined,
       env,
-    });
+    };
+    this.cdpBrowser = opts.cdpBrowser ?? new CdpBrowserPod({ ...podBrowser, enabled: this.config.enablePlaywright, transport: opts.cdpTransport });
+    const blood = { url: env.HELM_PUBLIC_BROWSER_URL?.trim(), token: env.HELM_PUBLIC_BROWSER_TOKEN?.trim() };
+    if (blood.url && blood.token) this.publicBrowser = new CdpBrowserPod({ ...podBrowser, blood: { url: blood.url, token: blood.token } });
+    else if (blood.url) this.logger.warn("HELM_PUBLIC_BROWSER_URL is set without HELM_PUBLIC_BROWSER_TOKEN: public pages open in Chromium");
     this.browser = new BrowserRouter({
       podId: this.core.podId,
       hub: this.ardiaHub,
-      playwright: this.playwright,
       cdpBrowser: this.cdpBrowser,
+      publicBrowser: this.publicBrowser,
       peers: () => this.mesh,
       logger: this.logger,
     });
@@ -622,7 +617,8 @@ export class HelmDaemon {
     registerClipsTools(this.tools, this.clips);
     this.attachments = new AttachmentStore(persistent ? join(this.config.dataDir, "attachments") : join(tmpdir(), `helm-attachments-${crypto.randomUUID()}`));
     // Zero-config Cloud Pod bootstrap (HELM_HUB_URL + HELM_HUB_API_KEY) or prior `helm hub login` (`<dataDir>/hub-cli.json`).
-    if (!this.hubClient.bootstrapFromEnv(env, this.secrets) && persistent) {
+    if (this.hubClient.bootstrapFromEnv(env)) setupToolsFromEnv(env);
+    else if (persistent) {
       this.hubClient.bootstrapFromCliCredentials(this.config.dataDir, this.secrets);
     }
     this.hubSync = new HubSyncRelay({
@@ -660,6 +656,7 @@ export class HelmDaemon {
       core: this.core,
       browser: this.browser,
       cdpBrowser: this.cdpBrowser,
+      publicBrowser: this.publicBrowser,
       webApps: this.webApps,
       ardiaHub: this.ardiaHub,
       mcp: this.mcpClients,
@@ -1340,7 +1337,7 @@ export class HelmDaemon {
     this.internalEvents.start(this.opts.background !== false);
     this.runtime.start();
     this.t3McpWatcher.start();
-    await Promise.all([this.cdpBrowser.detect(), this.playwright.detect(), this.setupTailscale()]);
+    await Promise.all([this.cdpBrowser.detect(), this.setupTailscale()]);
     this.mesh.registerSelf();
     this.mesh.electAnchor();
     this.reconcileMesh();
@@ -1424,7 +1421,7 @@ export class HelmDaemon {
     await this.t3McpWatcher.stop();
     this.mcpClients.close();
     this.mcpOAuth.close();
-    await Promise.all([this.cdpBrowser.stop(), this.playwright.close()]);
+    await Promise.all([this.cdpBrowser.stop(), this.publicBrowser?.stop()]);
     for (const { server } of this.servers.splice(0)) server.stop(true);
     this.server = undefined;
     if (this.config.dbPath === ":memory:") this.attachments.destroy();
@@ -1670,7 +1667,7 @@ export class HelmDaemon {
         browser: {
           capabilities: this.browser.localCapabilities(),
           ardia: this.ardiaHub.status(),
-          managedPlaywright: { available: this.cdpBrowser.available || this.playwright.available, running: this.cdpBrowser.running || this.playwright.running },
+          managedPlaywright: { available: this.cdpBrowser.available, running: this.cdpBrowser.running },
         },
         peers: this.mesh.peerStates(),
         pods: this.core.listPods().pods.map((p) => ({ id: p.id, name: p.name, status: p.status, isAnchor: p.isAnchor, browsers: p.capabilities.browsers })),

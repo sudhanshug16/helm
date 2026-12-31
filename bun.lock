@@ -97,12 +97,6 @@
         "hono": "^4.10.4",
         "zod": "^4.6.7",
       },
-      "peerDependencies": {
-        "playwright": ">=1.45",
-      },
-      "optionalPeers": [
-        "playwright",
-      ],
     },
     "packages/hub": {
       "name": "@helm/hub",

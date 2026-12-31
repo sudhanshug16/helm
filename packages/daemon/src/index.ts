@@ -18,7 +18,6 @@ export * from "./events/connectors/webhook";
 export * from "./events/connectors/cron";
 export * from "./mesh/sync-manager";
 export * from "./browser/ardia-hub";
-export * from "./browser/playwright-pod";
 export * from "./browser/router";
 export * from "./android/command-queue";
 export * from "./tools/mcp-client";

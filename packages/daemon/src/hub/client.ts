@@ -200,6 +200,8 @@ export class HubClient {
   private polling?: Promise<number>;
   private syncing?: Promise<void>;
   private running = false;
+  /** A Cloud Pod's Hub and its own key for it (`bootstrapFromEnv`). */
+  private envConnection?: { url: string; apiKey: string };
 
   constructor(private readonly deps: HubClientDeps) {
     this.fetchImpl = deps.fetch ?? globalThis.fetch.bind(globalThis);
@@ -235,6 +237,7 @@ export class HubClient {
   }
 
   private apiKey(config: HubConfig = this.getConfig()): string | undefined {
+    if (this.envConnection && normalizeUrl(config.url) === this.envConnection.url) return this.envConnection.apiKey;
     try {
       return this.deps.secrets.resolveRef(config.apiKeyRef);
     } catch {
@@ -254,28 +257,22 @@ export class HubClient {
   }
 
   /**
-   * Zero-config Cloud Pod bootstrap: when `HELM_HUB_URL` + `HELM_HUB_API_KEY` are supplied
-   * in the container environment and Hub is not yet configured, store the key and enable Hub sync.
+   * Zero-config Cloud Pod bootstrap: `HELM_HUB_URL` + `HELM_HUB_API_KEY` connect this pod, whatever its data says. The key
+   * is used from there and not stored: stored secrets are shared with the owner's other computers, and this one is the pod's.
    */
-  bootstrapFromEnv(
-    env: Record<string, string | undefined>,
-    secretWriter: { set(name: string, value: string): unknown },
-  ): boolean {
+  bootstrapFromEnv(env: Record<string, string | undefined>): boolean {
     const url = env.HELM_HUB_URL?.trim();
     const apiKey = env.HELM_HUB_API_KEY?.trim();
     if (!url || !apiKey) return false;
+    this.envConnection = { url: normalizeUrl(url), apiKey };
     const cur = this.getConfig();
-    if (cur.url && cur.enabled && this.apiKey(cur)) return false;
-    const secretName = (cur.apiKeyRef || DEFAULT_HUB_API_KEY_REF).replace(/^secret:/, "") || "hub_api_key";
-    secretWriter.set(secretName, apiKey);
-    const next = mergeHubConfig(cur, {
-      url: normalizeUrl(url),
-      apiKeyRef: `secret:${secretName}`,
+    if (cur.enabled && normalizeUrl(cur.url) === this.envConnection.url) return true;
+    this.deps.core.settings.set(HUB_SETTING_KEY, mergeHubConfig(cur, {
+      url: this.envConnection.url,
       enabled: true,
       syncData: env.HELM_HUB_SYNC !== "0",
       cloudFolderEnabled: env.HELM_CLOUD_FOLDER_SYNC !== "0",
-    });
-    this.deps.core.settings.set(HUB_SETTING_KEY, next);
+    }));
     return true;
   }
 

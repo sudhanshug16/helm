@@ -32,8 +32,6 @@ export function binaryBuildArgs(version: string, extra: string[] = []): string[]
     "--bytecode",
     "--format=esm",
     "--no-optimize-bytecode",
-    "--external",
-    "playwright",
     `--define=__HELM_VERSION__:${JSON.stringify(version)}`,
   ];
   if (!extra.some((arg) => arg === "--outfile" || arg.startsWith("--outfile="))) args.push("--outfile=dist/bin/helmd");

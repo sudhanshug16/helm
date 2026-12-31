@@ -1,5 +1,6 @@
 # Regional Cloud Pod Agent image (runs on each regional AWS EC2 host).
-FROM oven/bun:1-debian
+# It works through the host's Docker socket and gives folders to the pods' user, so it runs as root.
+FROM oven/bun:1.4.3-debian
 
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl docker-cli \
   && command -v docker \
@@ -9,8 +10,11 @@ WORKDIR /app
 COPY package.json bun.lock tsconfig.base.json ./
 COPY packages/protocol packages/protocol
 COPY packages/hub packages/hub
+COPY deploy/cloud-pods/seccomp.json deploy/cloud-pods/
 
-RUN bun install --frozen-lockfile --ignore-scripts
+RUN bun install --frozen-lockfile --ignore-scripts --filter @helm/hub
 
 EXPOSE 4444
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+  CMD curl -s -o /dev/null http://127.0.0.1:4444/agent/health || exit 1
 CMD ["bun", "run", "packages/hub/src/cloud-agent/cli.ts"]

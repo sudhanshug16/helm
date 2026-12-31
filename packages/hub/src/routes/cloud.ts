@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { Hono, type Context } from "hono";
 import { z } from "zod";
-import { issueApiKey, requireUser, type HubEnv } from "../auth";
+import { issueApiKey, requireUser, sha256Hex, type HubEnv } from "../auth";
 import { parseJsonBody, type HubContext } from "../context";
 import type { HubUser } from "../db";
 import type { StoredCloudHost, StoredCloudPod } from "../sync-cloud-store";
@@ -226,8 +226,8 @@ async function callCloudAgent(
 }
 
 /**
- * Ensure a user has a provisioned Cloud Pod on the nearest available regional host.
- * Idempotent: returns the existing pod if already running (unless `forceEnsure` asks the agent to reconcile).
+ * Ensure a user has a running Cloud Pod with today's settings, on the nearest available regional host. The host's agent
+ * leaves a pod that is already right as it is, and one whose agents are at work until they are done.
  */
 export async function ensureUserCloudPod(
   ctx: HubContext,
@@ -236,18 +236,12 @@ export async function ensureUserCloudPod(
     requestedRegion?: string | null;
     timezone?: string | null;
     countryCode?: string | null;
-    callerHubApiKey?: string;
-    forceEnsure?: boolean;
   } = {},
 ): Promise<{ pod: StoredCloudPod; provisioned: boolean; host: StoredCloudHost }> {
   const existing = ctx.store.syncCloud.getCloudPodByUser(user.id);
-  if (existing && !opts.forceEnsure && existing.status === "running") {
-    const host = ctx.store.syncCloud.getCloudHost(existing.hostId);
-    if (host) return { pod: existing, provisioned: false, host };
-  }
-
+  // A pod stays where its files are, also on a host that takes no new ones.
   let host: StoredCloudHost | null = existing ? ctx.store.syncCloud.getCloudHost(existing.hostId) : null;
-  if (!host || !host.enabled) {
+  if (!host) {
     const hosts = ctx.store.syncCloud.listCloudHosts({ enabledOnly: true });
     const counts = ctx.store.syncCloud.countPodsByHost();
     host = selectBestCloudHost(hosts, counts, {
@@ -265,14 +259,10 @@ export async function ensureUserCloudPod(
   const containerName = existing?.containerName ?? containerNameForUser(user.id);
   const syncKey = ctx.store.syncCloud.ensureUserSyncKey(user.id);
 
-  // Supply the Cloud Pod with a dedicated Hub API key on first provisioning so it can sync + call Hub `/p/<slug>` autonomously.
-  let podHubApiKey = opts.callerHubApiKey;
-  if (!podHubApiKey) {
-    const issued = issueApiKey(ctx.store, user.id, `cloud-pod-${host.region}`, undefined, {
-      isAdminKey: (candidate) => ctx.auth.isAdminKey(candidate),
-    });
-    podHubApiKey = issued.key;
-  }
+  // Its own Hub key, for sync and `/p/<slug>`. Always the same one, because another would be a change of settings.
+  const hubApiKey = existing?.hubApiKey && ctx.store.findActiveKeyByHash(sha256Hex(existing.hubApiKey))
+    ? existing.hubApiKey
+    : issueApiKey(ctx.store, user.id, `cloud-pod-${host.region}`, undefined, { isAdminKey: (candidate) => ctx.auth.isAdminKey(candidate) }).key;
 
   // Record provisioning state before calling the agent so concurrent calls see it cleanly.
   ctx.store.syncCloud.upsertCloudPod({
@@ -281,15 +271,16 @@ export async function ensureUserCloudPod(
     region: host.region,
     containerName,
     ownerToken,
-    status: "provisioning",
+    hubApiKey,
+    status: existing?.status === "running" ? "running" : "provisioning",
     lastError: null,
   });
 
-  // Collect enabled built-in `/p/<slug>` providers so the Cloud Pod pre-wires CLIs cleanly.
+  // The built-in `/p/<slug>` providers its coding CLIs are pointed at.
   const providers = ctx.store
     .listProviders()
     .filter((p) => p.enabled)
-    .map((p) => ({ slug: p.slug, type: p.type, name: p.name }));
+    .map((p) => ({ slug: p.slug, type: p.type }));
 
   try {
     const resp = await callCloudAgent(ctx, host, "POST", "/agent/pods/ensure", {
@@ -300,7 +291,7 @@ export async function ensureUserCloudPod(
       ownerToken,
       syncKey,
       hubUrl: ctx.publicUrl,
-      hubApiKey: podHubApiKey,
+      hubApiKey,
       providers,
     });
     if (!resp.ok) {
@@ -314,6 +305,7 @@ export async function ensureUserCloudPod(
       region: host.region,
       containerName,
       ownerToken,
+      hubApiKey,
       status: "running",
       lastError: null,
       lastSeenAt: new Date().toISOString(),
@@ -326,13 +318,23 @@ export async function ensureUserCloudPod(
   }
 }
 
-/** Resolve the user's Cloud Pod & host for HTTP or WebSocket proxying. */
-export function resolveProxyTarget(ctx: HubContext, userId: string): { pod: StoredCloudPod; host: StoredCloudHost } | null {
+/** The user's Cloud Pod and its host. */
+function resolveProxyTarget(ctx: HubContext, userId: string): { pod: StoredCloudPod; host: StoredCloudHost } | null {
   const pod = ctx.store.syncCloud.getCloudPodByUser(userId);
   if (!pod) return null;
   const host = ctx.store.syncCloud.getCloudHost(pod.hostId);
   if (!host) return null;
   return { pod, host };
+}
+
+/** Where a request for the user's pod goes. One that isn't running is started first, and one that isn't there is made. */
+export async function proxyTarget(ctx: HubContext, user: HubUser, headers: Headers): Promise<{ pod: StoredCloudPod; host: StoredCloudHost }> {
+  const target = resolveProxyTarget(ctx, user.id);
+  if (target?.pod.status === "running") return target;
+  return ensureUserCloudPod(ctx, user, {
+    timezone: headers.get("x-helm-timezone"),
+    countryCode: headers.get("cf-ipcountry"),
+  });
 }
 
 /** Extract bearer/query Hub key from a request (supports `?token=` for SSE/WebSocket/browser downloads). */
@@ -437,7 +439,7 @@ export function cloudRoutes(ctx: HubContext): Hono<HubEnv> {
       /* empty body allowed */
     }
     try {
-      const { pod, provisioned } = await ensureUserCloudPod(ctx, user, { requestedRegion: region, forceEnsure: true });
+      const { pod, provisioned } = await ensureUserCloudPod(ctx, user, { requestedRegion: region });
       return c.json({ pod: ctx.store.syncCloud.sanitizeCloudPod(pod, ctx.publicUrl), provisioned }, provisioned ? 201 : 200);
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : String(err) }, 502);
@@ -478,6 +480,8 @@ export function cloudRoutes(ctx: HubContext): Hono<HubEnv> {
       ctx.log(`cloud agent delete warning for ${userId}: ${err instanceof Error ? err.message : String(err)}`);
     }
     ctx.store.syncCloud.deleteCloudPodByUser(userId);
+    const key = ctx.store.findActiveKeyByHash(sha256Hex(target.pod.hubApiKey));
+    if (key) ctx.store.revokeKey(key.id);
     return c.json({ ok: true });
   });
 
@@ -542,18 +546,11 @@ export function cloudRoutes(ctx: HubContext): Hono<HubEnv> {
       return c.json({ error: "a user Hub API key is required for /pods/me" }, 401);
     }
     const user = principal.user;
-    let target = resolveProxyTarget(ctx, user.id);
-    if (!target) {
-      // Auto-provision seamlessly if a regional host is available.
-      try {
-        const ensured = await ensureUserCloudPod(ctx, user, {
-          timezone: c.req.header("x-helm-timezone") ?? undefined,
-          countryCode: c.req.header("cf-ipcountry") ?? undefined,
-        });
-        target = { pod: ensured.pod, host: ensured.host };
-      } catch (err) {
-        return c.json({ error: err instanceof Error ? err.message : "cloud pod unavailable" }, 503);
-      }
+    let target: { pod: StoredCloudPod; host: StoredCloudHost };
+    try {
+      target = await proxyTarget(ctx, user, c.req.raw.headers);
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : "cloud pod unavailable" }, 503);
     }
 
     const reqUrl = new URL(c.req.url);

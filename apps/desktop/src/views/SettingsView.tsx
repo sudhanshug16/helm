@@ -39,7 +39,7 @@ function Kpi({ label, value, detail, tone }: { label: string; value: string; det
 type MeshStatus = DaemonSystemOutput<"mesh.status">;
 type JoinInfo = DaemonSystemOutput<"mesh.join_info">;
 
-const browserLabel = { chrome_extension: "Ardia", managed_playwright: "Playwright" } as const;
+const browserLabel = { chrome_extension: "Ardia", managed_playwright: "Chromium" } as const;
 const podTone = (status?: PodNode["status"]): Tone => status === "online" ? "ok" : status === "degraded" ? "warn" : "quiet";
 
 interface PodRow {

@@ -49,6 +49,8 @@ export interface StoredCloudPod {
   region: string;
   containerName: string;
   ownerToken: string;
+  /** The pod's own Hub key. */
+  hubApiKey: string;
   status: HubCloudPodStatus;
   lastError: string | null;
   lastSeenAt: string | null;
@@ -104,6 +106,7 @@ interface CloudPodRow {
   region: string;
   container_name: string;
   owner_token: string;
+  hub_api_key: string;
   status: HubCloudPodStatus;
   last_error: string | null;
   last_seen_at: string | null;
@@ -176,6 +179,7 @@ function toCloudPod(r: CloudPodRow): StoredCloudPod {
     region: r.region,
     containerName: r.container_name,
     ownerToken: r.owner_token,
+    hubApiKey: r.hub_api_key,
     status: r.status,
     lastError: r.last_error,
     lastSeenAt: r.last_seen_at,
@@ -681,6 +685,7 @@ export class HubSyncCloudStore {
     region: string;
     containerName: string;
     ownerToken: string;
+    hubApiKey: string;
     status: HubCloudPodStatus;
     lastError?: string | null;
     lastSeenAt?: string | null;
@@ -690,11 +695,11 @@ export class HubSyncCloudStore {
     const id = existing?.id ?? newHubId("cpod");
     this.db
       .query(
-        `INSERT INTO hub_cloud_pods (id, user_id, host_id, region, container_name, owner_token, status, last_error, last_seen_at, created_at, updated_at)
-         VALUES ($id, $user, $host, $region, $container, $token, $status, $err, $seen, $now, $now)
+        `INSERT INTO hub_cloud_pods (id, user_id, host_id, region, container_name, owner_token, hub_api_key, status, last_error, last_seen_at, created_at, updated_at)
+         VALUES ($id, $user, $host, $region, $container, $token, $key, $status, $err, $seen, $now, $now)
          ON CONFLICT(user_id) DO UPDATE SET
            host_id = excluded.host_id, region = excluded.region, container_name = excluded.container_name,
-           owner_token = excluded.owner_token, status = excluded.status, last_error = excluded.last_error,
+           owner_token = excluded.owner_token, hub_api_key = excluded.hub_api_key, status = excluded.status, last_error = excluded.last_error,
            last_seen_at = COALESCE(excluded.last_seen_at, hub_cloud_pods.last_seen_at), updated_at = excluded.updated_at`,
       )
       .run({
@@ -704,6 +709,7 @@ export class HubSyncCloudStore {
         region: input.region.trim().toLowerCase(),
         container: input.containerName,
         token: input.ownerToken,
+        key: input.hubApiKey,
         status: input.status,
         err: input.lastError ?? null,
         seen: input.lastSeenAt ?? null,

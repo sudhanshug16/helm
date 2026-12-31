@@ -520,6 +520,15 @@ CREATE TABLE hub_event_claims (
 );
 `,
   },
+  {
+    // The Hub key a Cloud Pod works with, kept so that its settings stay the same from one ensure to the next.
+    // "stopped" has every pod set up again, with that key, the next time it is used.
+    version: 14,
+    sql: `
+ALTER TABLE hub_cloud_pods ADD COLUMN hub_api_key TEXT NOT NULL DEFAULT '';
+UPDATE hub_cloud_pods SET status = 'stopped';
+`,
+  },
 ];
 
 export const nowIso = (): string => new Date().toISOString();

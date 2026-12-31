@@ -12,9 +12,8 @@ import { clipRoutes, DEFAULT_MAX_CLIP_BYTES } from "./routes/clips";
 import {
   CLOUD_AGENT_TOKEN_HEADER,
   cloudRoutes,
-  ensureUserCloudPod,
   extractProxyHubKey,
-  resolveProxyTarget,
+  proxyTarget,
 } from "./routes/cloud";
 import { debugRoutes } from "./routes/debug";
 import { eventRoutes } from "./routes/events";
@@ -185,20 +184,14 @@ export function createHubServer(opts: HubServerOptions): HubServer {
               if (!principal || principal.kind !== "user") {
                 return new Response(JSON.stringify({ error: "unauthorized" }), { status: 401, headers: { "content-type": "application/json" } });
               }
-              let target = resolveProxyTarget(ctx, principal.user.id);
-              if (!target) {
-                try {
-                  const ensured = await ensureUserCloudPod(ctx, principal.user, {
-                    timezone: req.headers.get("x-helm-timezone") ?? undefined,
-                    countryCode: req.headers.get("cf-ipcountry") ?? undefined,
-                  });
-                  target = { pod: ensured.pod, host: ensured.host };
-                } catch (err) {
-                  return new Response(JSON.stringify({ error: err instanceof Error ? err.message : "cloud pod unavailable" }), {
-                    status: 503,
-                    headers: { "content-type": "application/json" },
-                  });
-                }
+              let target: Awaited<ReturnType<typeof proxyTarget>>;
+              try {
+                target = await proxyTarget(ctx, principal.user, req.headers);
+              } catch (err) {
+                return new Response(JSON.stringify({ error: err instanceof Error ? err.message : "cloud pod unavailable" }), {
+                  status: 503,
+                  headers: { "content-type": "application/json" },
+                });
               }
               const suffix = reqUrl.pathname.replace(/^\/pods\/me/, "") || "/ws";
               const fwdSearch = new URLSearchParams(reqUrl.search);
