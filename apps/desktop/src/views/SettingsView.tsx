@@ -18,6 +18,7 @@ import { HabitsSettings } from "./HabitsSettings";
 import { MemoryView } from "./MemoryView";
 import { PermissionsSettings } from "./PermissionsSettings";
 import { QuietTimeSettings } from "./QuietTimeSettings";
+import { RunPlacementSettings } from "./RunPlacementSettings";
 import { HubSettings } from "./HubSettings";
 import { InternalModelSettings } from "./InternalModelSettings";
 import { GeneralSettings } from "./SettingsGeneral";
@@ -408,7 +409,7 @@ export const SETTINGS_TABS = [
   { id: "quiet", label: "Quiet Time", icon: MoonStar, description: "Hold non-urgent interruptions during set hours. Agents keep working." },
   { id: "permissions", label: "Permissions", icon: Lock, description: "What macOS lets the Helm app use: microphone, camera, screen and Accessibility." },
   { id: "dictation", label: "Dictation", icon: Mic, description: "System-wide voice-to-text, smart cleanup, personal dictionary, and recordings to try again. The Helm app does the listening." },
-  { id: "pods", label: "Pods & Mesh", icon: Server, description: "Paired pods, mesh sync, and browser routing." },
+  { id: "pods", label: "Pods & Mesh", icon: Server, description: "Paired pods, which computer works, mesh sync, and browser routing." },
   { id: "hub", label: "Helm Hub", icon: Cloud, description: "Team server: API key, LLM / dictation proxy, shared scripts, and issue reports." },
   { id: "integrations", label: "Integrations", icon: Plug, description: "Event connectors, routing rules, pending events, and MCP servers." },
   { id: "skills", label: "Skills", icon: BookOpen, description: "On-demand runbooks Helm reads when a task matches, including the built-in browser, builder and general worker skills." },
@@ -426,7 +427,7 @@ function SettingsPage({ tab }: { tab: SettingsTab }) {
     case "memory": return <MemoryView embedded />;
     case "permissions": return <PermissionsSettings />;
     case "dictation": return <DictationSettings />;
-    case "pods": return <><PodsPanel /><BrowserControlPanel /></>;
+    case "pods": return <><PodsPanel /><RunPlacementSettings /><BrowserControlPanel /></>;
     case "hub": return <HubSettings />;
     case "integrations": return <IntegrationsSettings />;
     case "skills": return <SkillsSettings />;

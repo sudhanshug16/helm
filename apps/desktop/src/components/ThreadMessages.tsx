@@ -1,7 +1,7 @@
 import { createContext, memo, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent, type ReactNode, type RefObject } from "react";
 import { createPortal } from "react-dom";
 import type { LucideIcon } from "lucide-react";
-import { AlertTriangle, AppWindow, ArrowDown, ArrowUpRight, Check, ChevronDown, ChevronRight, Copy, Crosshair, ExternalLink, Eye, FilePenLine, FileText, GitBranch, Globe, History, ListTodo, MessageSquare, Quote, RotateCcw, Search, Sparkles, Terminal, Wrench } from "lucide-react";
+import { AlertTriangle, AppWindow, ArrowDown, ArrowUpRight, Check, ChevronDown, ChevronRight, Copy, Crosshair, ExternalLink, Eye, FilePenLine, FileText, GitBranch, Globe, History, Laptop, ListTodo, MessageSquare, Quote, RotateCcw, Search, Sparkles, Terminal, Wrench } from "lucide-react";
 import { isTerminalRunStatus, type AgentRun, type T3CodeWatch, type Thread, type ThreadId, type ThreadMessage, type ToolCall } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { isHandoffActive } from "../lib/attention";
@@ -17,6 +17,7 @@ import {
 } from "../lib/composer-quotes";
 import { dateTime, formatTokenCount, isMac, latestRun, runTokenUsage, shortTime } from "../lib/presentation";
 import { podMachineLabel, type PodMachineLabel } from "../lib/pod-config";
+import { freshMove } from "../lib/run-place";
 import { useIsDeveloperMode } from "../lib/dev-mode";
 import { parsePointContext } from "../lib/point-context";
 import {
@@ -128,6 +129,13 @@ function ToolElapsed({ call }: { call: ToolCall }) {
   const end = call.finishedAt ? Date.parse(call.finishedAt) : running ? Math.max(now, start) : NaN;
   const label = formatToolDuration(end - start);
   return label ? <span data-tool-elapsed className="shrink-0 text-2xs text-fg-3 tnum">{label}</span> : null;
+}
+
+/** The one line that says that a turn changed computers. */
+function RunMovedRow({ from, to }: { from: string; to: string }) {
+  const before = usePodMachineLabel(from), after = usePodMachineLabel(to);
+  return <p data-run-moved title={`${before?.title} → ${after?.title}`} className="flex min-w-0 items-center gap-1.5 text-xs text-fg-3">
+    <Laptop size={12} className="shrink-0" /><span className="min-w-0 truncate">Went on on {after?.label} after {before?.label} went to sleep</span></p>;
 }
 
 /** Called when a disclosure in the transcript was opened, filled or closed, so following the newest reply does not move what is being read. */
@@ -255,7 +263,8 @@ function ToolCallInspector({ call, source }: { call: ToolCall; source?: ToolCall
   useResized(true, !!whole, loadError);
   return <div className="mt-1 mb-1.5 ml-2 flex min-w-0 flex-col gap-2.5 rounded-lg border border-line bg-code p-3 font-mono text-2xs leading-[1.55] animate-fade-in">
     <p className="font-sans text-2xs text-fg-3">{call.tool} · {toolStatusLabel[call.status]}{call.startedAt ? ` · ${dateTime(call.startedAt)}` : ""}</p>
-    {!whole && (loadError
+    {/* A live call has no message to load them from yet: its pod sends large values only with the finished reply. */}
+    {!whole && (!source ? <p data-tool-details="later" className="font-sans text-fg-3 select-none">The details come with the finished reply.</p> : loadError
       ? <div role="alert" data-tool-details="failed" className="flex items-center gap-2 font-sans text-fg-2 select-none">
         <span className="min-w-0 flex-1">{online ? `Could not load the details. ${loadError}` : "Not connected. The details load when the pod is back."}</span>
         <button type="button" className="btn h-6 shrink-0 px-2 text-2xs" onClick={retry}><RotateCcw size={11} /> Retry</button>
@@ -379,12 +388,15 @@ export function ToolCallsGroup({ calls, sources, between = false, flush = false,
 
 export type TranscriptItem =
   | { kind: "message"; message: ThreadMessage }
-  | { kind: "tools"; key: string; anchorIds: string[]; calls: ToolCall[]; sources: ToolCallSource[] };
+  | { kind: "tools"; key: string; anchorIds: string[]; calls: ToolCall[]; sources: ToolCallSource[] }
+  /** The turn went on on another computer here. */
+  | { kind: "moved"; key: string; from: string; to: string; createdAt: string };
 
 /**
  * Split a sorted message list into conversational messages and grouped tool-call rows placed
  * chronologically BEFORE the response they produced. Consecutive tool-only messages merge cleanly
  * with the following message's pre-response tools so tool traffic never breaks up the conversation.
+ * What a turn did on one computer stays apart from what it did on the next one.
  */
 export function groupTranscriptItems(messages: readonly ThreadMessage[]): TranscriptItem[] {
   const out: TranscriptItem[] = [];
@@ -401,7 +413,13 @@ export function groupTranscriptItems(messages: readonly ThreadMessage[]): Transc
     }
     out.push({ kind: "tools", key, anchorIds: anchorId ? [anchorId] : [], calls: [...calls], sources });
   };
+  const podOfRun = new Map<string, string>();
   for (const message of messages) {
+    if (message.authorType === "agent" && message.runId && message.podId) {
+      const from = podOfRun.get(message.runId);
+      if (from && from !== message.podId) out.push({ kind: "moved", key: `moved:${message.id}`, from, to: message.podId, createdAt: message.createdAt });
+      podOfRun.set(message.runId, message.podId);
+    }
     const toolOnly = !message.content.trim() && message.attachments.length === 0 && message.toolCalls.length > 0;
     if (toolOnly) {
       pushTools(message.id, message, message.id);
@@ -1311,6 +1329,7 @@ export function ThreadMessages({
   const timelineItems = useMemo(() => groupTranscriptItems(items), [items]);
   const visibleTimelineItems = useMemo(() => {
     return timelineItems.filter((entry) => {
+      if (entry.kind === "moved") return true;
       if (entry.kind === "message" && !developerMode && isT3CodeEvent(entry.message) && !isHandoffResult(entry.message)) {
         return false;
       }
@@ -1331,7 +1350,7 @@ export function ThreadMessages({
     const out: ChronologicalEntry[] = visibleTimelineItems.map((entry, idx) => ({
       kind: "timeline",
       entry,
-      createdAt: entry.kind === "message" ? entry.message.createdAt : (entry.sources[0]?.createdAt ?? ""),
+      createdAt: entry.kind === "message" ? entry.message.createdAt : entry.kind === "moved" ? entry.createdAt : (entry.sources[0]?.createdAt ?? ""),
       order: idx,
     }));
     if (!threadId) return out;
@@ -1395,6 +1414,9 @@ export function ThreadMessages({
     }
     return new Map([...byRun.values()].flatMap((entry) => entry.last ? [[entry.last, entry.tools] as const] : []));
   }, [items]);
+  const movedRuns = useHelmStore((state) => state.movedRuns);
+  const moved = useMemo(() => allRuns.flatMap((run) => run.threadId === threadId ? freshMove(run, items, movedRuns) ?? [] : [])[0],
+    [allRuns, threadId, items, movedRuns]);
   // Hide the banner once a newer message (e.g. the owner's follow-up) landed after the failure.
   const showFailure = failedRun && !items.some((message) => message.createdAt > (failedRun.finishedAt ?? failedRun.startedAt ?? ""));
 
@@ -1439,6 +1461,7 @@ export function ThreadMessages({
       return <SettledT3Row key={`t3:${item.watch.id}`} watch={item.watch} timestamp={item.createdAt} />;
     }
     const { entry } = item;
+    if (entry.kind === "moved") return <RunMovedRow key={entry.key} from={entry.from} to={entry.to} />;
     if (entry.kind === "tools") {
       const opensTurn = !lastAuthor?.startsWith("agent:");
       if (opensTurn) lastAuthor = AGENT_TURN;
@@ -1463,6 +1486,7 @@ export function ThreadMessages({
     {!items.length && !chronologicalEntries.length && !pending.length && !showFailure && (emptyState ?? <ChatWelcome compact slug={agentSlug} title={`Start a conversation${agentName ? ` with ${agentName}` : ""}`}>
       Ask a question, hand off work, or paste context. Replies stream in live.</ChatWelcome>)}
     {rows}
+    {moved && <RunMovedRow {...moved} />}
     {pending.map((id, index) => <StreamingRow key={id} id={id} slug={agentSlug} name={agentName} continued={index > 0 || streamingContinues} last={index === pending.length - 1} />)}
     {showFailure && <FailedRunBanner run={failedRun} />}
   </div>;

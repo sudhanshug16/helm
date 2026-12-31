@@ -14,7 +14,7 @@ import type { SetupAction } from "../src/lib/setup-state";
 import { hasModifier, isSingleModifierShortcut } from "../src/lib/shortcut-recorder";
 import { convertSlackDeepLink } from "../src/lib/web-app-routing";
 import { parseChatDebugUri } from "@helm/protocol";
-import { BrowserWindow, Menu, Notification, app, clipboard, dialog, ipcMain, nativeTheme, session, shell, webContents } from "electron";
+import { BrowserWindow, Menu, Notification, app, clipboard, dialog, ipcMain, nativeTheme, powerMonitor, session, shell, webContents } from "electron";
 import { execFile } from "node:child_process";
 import { homedir, release } from "node:os";
 import { existsSync } from "node:fs";
@@ -31,10 +31,12 @@ import { buildDesktopDiagnostics, diag, diagnosticsLogDir, initDiagnostics, urlS
 import { collectProcessMemory, redactMemorySnapshot } from "./process-memory";
 import { DictationManager } from "./dictation";
 import { Engine } from "./engine";
+import { helmdRpc } from "./helmd-rpc";
 import { frontmostAppName, preventPanelActivation } from "./mac-panel";
 import { noticePlace, Notices } from "./notices";
 import { helmdCloudFolder, pageCalls } from "./page-calls";
 import { PermissionsManager } from "./permissions-manager";
+import { watchPower } from "./power";
 import { readOwnerToken, readSharedPodConfig, writeSharedPodConfig } from "./pods";
 import { ensureCliInPathAuto, getCliInstallStatus, installCliInPath } from "./cli-install";
 import { chatsAtWork, quitQuestion } from "./quit-check";
@@ -742,6 +744,10 @@ if (!app.requestSingleInstanceLock()) {
 
     void engine.start();
     appLink.start();
+    watchPower(powerMonitor, (method) => {
+      diag.info("app", method);
+      return helmdRpc(localUrl(), readOwnerToken(), method, {});
+    });
     // Started by a link, Helm goes where the link says. Otherwise setup or Ardia, but nothing at login or after an update.
     const linked = openLink(deepLinkFromArgv(process.argv) ?? webUrlFromArgv(process.argv), "argv");
     const quiet = linked || process.argv.includes(QUIET_START) || (process.platform === "darwin" && app.getLoginItemSettings().wasOpenedAtLogin);

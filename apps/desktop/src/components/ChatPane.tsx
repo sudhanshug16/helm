@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { Globe, Link2, X } from "lucide-react";
-import type { AgentRole, Attachment, MessageDelivery, MessageId, PodBrowserTab, TaskId, ThreadId, ThreadMessage, WebApp } from "@helm/protocol";
+import type { AgentRole, Attachment, MessageDelivery, MessageId, PodBrowserTab, PodId, TaskId, ThreadId, ThreadMessage, WebApp } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { movePendingAttachments, useBlockStrayFileDrops, useFileDrop } from "../lib/attachments";
 import { pulseCitationHighlight } from "../lib/citation-highlight";
@@ -10,13 +10,14 @@ import { formatMessageWithTabContext, sortTabs, tabContextLabel, urlHost } from 
 import { useIsDeveloperMode } from "../lib/dev-mode";
 import { clearSendId, moveDraft, sendIdFor } from "../lib/drafts";
 import { uploadWhenLive } from "../lib/when-live";
-import { useHelmStore } from "../store/useHelmStore";
+import { applyEvent, useHelmStore } from "../store/useHelmStore";
 import { ActiveRunBar, selectActiveT3Watches, selectLiveRun } from "./ActiveRunBar";
 import { DropOverlay } from "./Attachments";
 import { BackgroundWork, selectActiveHandoffs } from "./BackgroundWork";
 import type { ActiveCitationEdit } from "./ComposerQuotes";
 import { ModelSwitcher } from "./ModelSwitcher";
 import { useNewChatLine } from "./NewChatLine";
+import { RunOnPicker } from "./RunOnPicker";
 import { selectThreadSecretRequests } from "./SecretRequestCard";
 import { ThreadMessages } from "./ThreadMessages";
 import { Composer, cx, useDismiss, type ComposerSeed } from "./ui";
@@ -87,6 +88,8 @@ export type ChatPaneSendOptions = {
   raw: string;
   /** The message's id: the same when this draft is sent again after a failure. Pass it on to the pod. */
   messageId: MessageId;
+  /** The computer chosen for the chat this message starts. */
+  pinnedPodId?: PodId;
 };
 
 /**
@@ -128,7 +131,7 @@ export function ChatPane({
   hideRoutineTools?: boolean;
   /** Replaces the interactive composer (e.g. for archived threads) while keeping live run status visible when present. */
   readOnlyBar?: ReactNode;
-  /** Center `emptyState` and the real Composer (with a subtle breathing halo) together in the canvas when `!threadId`. */
+  /** A blank draft: `send` starts a new chat. Center `emptyState` and the real Composer (with a subtle breathing halo) together in the canvas when `!threadId`. */
   centeredWelcome?: boolean;
   /** Under the Composer of that centered welcome. */
   belowWelcome?: ReactNode;
@@ -146,6 +149,14 @@ export function ChatPane({
   const [choice, setChoice] = useState<TabContextChoice>(undefined);
   // An attached tab belongs to one conversation: a new one starts over.
   useEffect(() => { setChoice(undefined); }, [composerKey]);
+  const pinned = useHelmStore((state) => threadId && state.threads.find((thread) => thread.id === threadId)?.pinnedPodId);
+  const [draftPod, setDraftPod] = useState<PodId>();
+  useEffect(() => { setDraftPod(undefined); }, [composerKey]);
+  const runOn = async (podId: PodId | undefined) => {
+    if (!threadId) { setDraftPod(podId); return; }
+    const { thread } = await useHelmStore.getState().call("threads.setPod", { threadId, podId: podId ?? null });
+    useHelmStore.setState((state) => applyEvent(state, { type: "thread.updated", thread }));
+  };
 
   const draftKey = composerDraftKey(threadId, composerKey);
   const [activeCitationEdit, setActiveCitationEdit] = useState<ActiveCitationEdit | null>(null);
@@ -162,6 +173,7 @@ export function ChatPane({
     try {
       const sent = await send(content, {
         ...(opts?.delivery ? { delivery: opts.delivery } : {}), ...(opts?.attachments?.length ? { attachments: opts.attachments } : {}), raw: text, messageId,
+        ...(!threadId && draftPod && { pinnedPodId: draftPod }),
       });
       clearSendId(draftKey, messageId);
       return sent;
@@ -233,7 +245,10 @@ export function ChatPane({
     : <Composer key={composerKey} draftKey={draftKey} autoFocus={autoFocus} seed={seed} running={running} disabled={archived}
       placeholder={placeholder}
       hint={line ?? (hasTabs ? <TabContextChip choice={choice} onChange={setChoice} /> : undefined)}
-      actions={role && <ModelSwitcher role={role} compact disabled={archived} />}
+      actions={<>
+        {(threadId || centeredWelcome) && <RunOnPicker value={threadId ? pinned : draftPod} onPick={runOn} disabled={archived} />}
+        {role && <ModelSwitcher role={role} compact disabled={archived} />}
+      </>}
       bannerStack={bannerStack}
       onJumpToCitation={jumpToCitation}
       activeCitationEdit={activeCitationEdit}

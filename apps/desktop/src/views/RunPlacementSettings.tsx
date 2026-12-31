@@ -1,0 +1,56 @@
+import { ArrowDown, ArrowUp, Laptop, ListOrdered, TextCursorInput } from "lucide-react";
+import type { PodId, RunPlacement } from "@helm/protocol";
+import { useShallow } from "zustand/react/shallow";
+import { cx, Panel, useAction } from "../components/ui";
+import { computerName } from "../lib/pod-config";
+import { computerOrder, moveComputer, podAway } from "../lib/run-place";
+import { useHelmStore } from "../store/useHelmStore";
+
+/** The order of computers for chats set to Auto, and for going on with a turn whose computer went to sleep. */
+export function RunPlacementSettings() {
+  const state = useHelmStore(useShallow(({ pods, podNames, podConfig, origin, connectedPodId, placement, notLoaded, call }) =>
+    ({ pods, podNames, podConfig, origin, connectedPodId, placement, notLoaded, call })));
+  const { pods, placement, call } = state;
+  const saving = useAction();
+  if (pods.length < 2) return null;
+
+  const order = computerOrder(placement, pods.map((pod) => pod.id));
+  const shown = order.filter((item) => item === "here" || pods.some((pod) => pod.id === item));
+  // Until the real order is here, saving would replace it with the standard one.
+  const loaded = !state.notLoaded.includes("placement");
+  const move = (item: string, by: -1 | 1) => void saving.run(async () => {
+    if (!loaded) return;
+    const next: RunPlacement = { order: moveComputer(order, shown, item, by) };
+    useHelmStore.setState({ placement: next });
+    try {
+      useHelmStore.setState({ placement: (await call("runPlacement.set", { placement: next })).placement });
+    } catch (error) {
+      useHelmStore.setState({ placement });
+      throw error;
+    }
+  });
+  const label = (item: "here" | PodId) => item === "here" ? "The computer you write on" : computerName(item, state);
+
+  return <Panel title="Which computer works" icon={ListOrdered}>
+    <p className="border-b border-line px-4 py-3 text-xs text-fg-3">
+      In a chat set to Auto, the first computer here that is online takes your message. When it goes to sleep in the middle of a turn, the next one goes on with it.
+    </p>
+    <ol data-run-placement className="flex flex-col">{shown.map((item, index) => {
+      const Icon = item === "here" ? TextCursorInput : Laptop;
+      // Never `disabled`: the button that was just pressed keeps the focus, also at the end of the list.
+      const arrow = (by: -1 | 1) => {
+        const Arrow = by === -1 ? ArrowUp : ArrowDown;
+        const end = !loaded || !shown[index + by];
+        return <button type="button" aria-label={`Move ${label(item)} ${by === -1 ? "up" : "down"}`} aria-disabled={end || undefined}
+          className={cx("icon-btn size-7", end && "opacity-30")} onClick={() => { if (!end) move(item, by); }}><Arrow size={13} /></button>;
+      };
+      return <li key={item} data-computer={item} className="flex items-center gap-3 border-b border-line px-4 py-2 last:border-0">
+        <span className="w-4 shrink-0 text-right text-xs text-fg-3 tnum">{index + 1}</span>
+        <Icon size={14} className="shrink-0 text-fg-3" />
+        <span className="min-w-0 flex-1 truncate text-sm font-medium">{label(item)}</span>
+        {item !== "here" && podAway(state, item) && <span className="shrink-0 text-xs text-fg-3">Offline</span>}
+        <span className="flex shrink-0 items-center gap-0.5">{arrow(-1)}{arrow(1)}</span>
+      </li>;
+    })}</ol>
+  </Panel>;
+}

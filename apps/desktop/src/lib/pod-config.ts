@@ -208,6 +208,12 @@ export function localPodId(state: Pick<PodLabelState, "origin" | "connectedPodId
   return undefined;
 }
 
+/** The computer's name where it stands alone, in a list or on a button. */
+export function computerName(podId: string, state: PodLabelState): string {
+  const { label, isLocal } = podMachineLabel(podId, state)!;
+  return isLocal ? "This machine" : label;
+}
+
 /** Resolve any `podId` to its quiet machine label (`"this machine"` for the local computer, else pod name). */
 export function podMachineLabel(podId: string | undefined, state: PodLabelState): PodMachineLabel | undefined {
   if (!podId) return undefined;

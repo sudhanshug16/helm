@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type MouseEvent, type ReactNode } from "react";
 import { Activity, Archive, ArchiveRestore, ArrowUpRight, Bell, Boxes, Brain, Check, CheckCheck, ChevronDown, ChevronUp, FolderOpen, GitBranch, GitPullRequest, Link2, ListChecks, ListFilter, ListTodo, MessageSquare, Pencil, Plus, Search, Sparkles, SquareKanban, X } from "lucide-react";
-import { isCanonicalProjectThread, isPRReadyToShip, isTerminalRunStatus, type Attachment, type Project, type ThreadSearchHit, type AgentRole, type Task, type Thread, type ThreadBulkAction, type ThreadId, type ThreadMessage, type MessageDelivery, type MessageId } from "@helm/protocol";
+import { isCanonicalProjectThread, isPRReadyToShip, isTerminalRunStatus, type Attachment, type Project, type ThreadSearchHit, type AgentRole, type Task, type Thread, type ThreadBulkAction, type ThreadId, type ThreadMessage, type MessageDelivery, type MessageId, type PodId } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
 import { CopyDebugLinkButton } from "../components/CopyDebugLinkButton";
 import { AgentForm } from "../components/AgentForm";
@@ -156,9 +156,9 @@ export function LinkedTaskHeader({ task, title, expanded, onToggle }: { task?: T
  * Create a side chat from a blank draft's first message and send that message (waking Helm):
  * titled from the typed text (or its first file), the thread and message land in the store right away.
  */
-export async function startDraftChat(call: HelmCall, content: string, message = content, attachments: Attachment[] = [], messageId?: MessageId): Promise<Thread> {
+export async function startDraftChat(call: HelmCall, content: string, message = content, attachments: Attachment[] = [], messageId?: MessageId, pinnedPodId?: PodId): Promise<Thread> {
   const { thread } = await call("threads.create", {
-    ...(messageId && { id: chatIdFor(messageId) }), kind: "side_chat", title: draftChatTitle(content, undefined, attachments),
+    ...(messageId && { id: chatIdFor(messageId) }), kind: "side_chat", title: draftChatTitle(content, undefined, attachments), ...(pinnedPodId && { pinnedPodId }),
   });
   useHelmStore.setState((state) => ({ threads: upsert(state.threads, thread) }));
   const sent = await postMessage(call, { threadId: thread.id, content: message, wake: true, ...(attachments.length ? { attachments } : {}), ...(messageId && { messageId }) });
@@ -225,7 +225,7 @@ function ChatCanvas({ canvasRef, role, thread, project, projectMemoryCount = 0, 
   /** A blank `+ New chat` draft: no thread yet; the first message creates and opens the side chat. */
   draft?: boolean;
   /** Send the draft's first message (`content` as typed, `message` with any attached tab context). */
-  onStartDraft?: (content: string, message: string, attachments: Attachment[] | undefined, messageId: MessageId) => Promise<boolean>;
+  onStartDraft?: (content: string, message: string, attachments: Attachment[] | undefined, messageId: MessageId, pinnedPodId?: PodId) => Promise<boolean>;
   activityFilter: ChatActivityFilter;
   onToggleActivityFilter: () => void;
   sessionButton?: ReactNode;
@@ -306,7 +306,7 @@ function ChatCanvas({ canvasRef, role, thread, project, projectMemoryCount = 0, 
     composerKey={thread?.id ?? (draft ? "draft" : role?.id)}
     composerDataAttrs={thread ? undefined : { "data-start-chat": draft ? undefined : "", "data-draft-chat": draft ? "" : undefined }}
     send={(content, opts) => thread ? sendChatMessage(call, thread.id, content, opts)
-      : draft && onStartDraft ? onStartDraft(opts.raw, content, opts.attachments, opts.messageId) : startChat(content, opts.attachments, opts.messageId)} />
+      : draft && onStartDraft ? onStartDraft(opts.raw, content, opts.attachments, opts.messageId, opts.pinnedPodId) : startChat(content, opts.attachments, opts.messageId)} />
     : <div className="grid min-h-0 flex-1 place-items-center overflow-y-auto">
       <EmptyState icon={MessageSquare} title="Chat">Connect Helm to start chatting.</EmptyState>
     </div>;
@@ -687,9 +687,9 @@ export function AgentsView() {
     showCreated(thread);
   };
   /** First message from a blank `+ New chat` draft: create the side chat titled from it, send it, open it. False: it stays in the field. */
-  const startDraft = async (content: string, message: string, attachments: Attachment[] | undefined, messageId: MessageId) => {
+  const startDraft = async (content: string, message: string, attachments: Attachment[] | undefined, messageId: MessageId, pinnedPodId?: PodId) => {
     if (!await readyToSend()) return false;
-    showCreated(await startDraftChat(call, content, message, attachments, messageId));
+    showCreated(await startDraftChat(call, content, message, attachments, messageId, pinnedPodId));
     return true;
   };
   const unarchive = async (thread: Thread) => {
