@@ -20,6 +20,7 @@ function calls(folder: string, fails = "") {
     openArdia: async (url) => { opened.push(url); return !fails; },
     openPath: async (path) => { opened.push(path); return fails; },
     reveal: (path) => { shown.push(path); },
+    search: { toggle: async (opening) => { app.push(opening); return { open: true }; }, more: (more) => { app.push(more); } },
   });
   return { handlers, opened, shown, asked, app };
 }

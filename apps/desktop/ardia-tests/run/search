@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Ctrl+P: the Helm app's search panel over a real Ardia, with a real keyboard (e2e/e2e-search.mjs). About a minute.
+set -uo pipefail
+. "$(dirname -- "$0")/../tools/env.sh"; cd -- "$tests"
+ready
+app-scratch stop; ardia-scratch stop $a; helmd-scratch stop
+rm -rf "${run:?}/${a:?}/data" "${own:?}/home" "$own/opened"
+pages
+helmd-scratch start | tail -1; BARE=1 ardia-scratch start $a; app-scratch start $a
+# The app adds Helm by itself, and Ardia takes a new plugin at its start.
+for _ in $(seq 200); do [[ -e $run/$a/data/config/plugins/helm/plugin.json ]] && break; sleep .1; done; sleep .3
+KEEPX=1 ardia-scratch stop $a; BARE=1 ardia-scratch start $a
+HELMD_DATA=$(cat "$helmd/data") timeout 240 node e2e/e2e-search.mjs; bad=$?
+app-scratch stop; exit $bad

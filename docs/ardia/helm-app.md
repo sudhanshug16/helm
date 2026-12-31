@@ -91,13 +91,32 @@ Compared with the released Helm:
 
 MP4 and trimmed files still need ffmpeg on the computer.
 
+## Search (⌘P)
+
+⌘P, or Ctrl+P on Linux, opens Helm's search over the browser window in front: chats (archived ones and the words inside them
+too), Work's tasks, projects, Apps, automations, clips, memory, Helm's places, commands and settings pages, and Ardia's open
+tabs and bookmarks. Each thing shows once, and one that has a tab goes to that tab. With nothing typed it lists where the
+person was last. Arrows and Enter choose; Esc, ⌘P again or a click elsewhere close it, and the keyboard is where it was. Web
+search and addresses stay with ⌘L.
+
+- **It is a window of the app** (`electron/search-panel.ts`), made at the start and only hidden. A plugin of Ardia 0.2.53 has no
+  text field that can take the keyboard over a web page.
+- **The plugin has the key,** registered while it runs: in `plugin.json` a new shortcut would have Ardia ask for approval again.
+  Print keeps its place in Ardia's menu, which still shows ⌘P beside it. ⌘P is Print again in private windows, when the app
+  isn't there, and when it doesn't answer within 1.5 seconds. On a local file
+  that one press does nothing, as no plugin may touch such a page; the next one prints.
+- **Tabs and bookmarks** come with the call that opens the panel, and nothing can ask for them. helmd passes them on, the panel
+  forgets them when it closes, and no log or file has them. Private tabs, and any tab of a private window, stay in Ardia. A
+  choice goes back as an id only.
+- **Under X11** a page has the keyboard to itself and no plugin hears a key, so a script in the pages passes Ctrl+P on. A page
+  opened in the first seconds after Ardia's start, or one still loading, doesn't have it: there it is Print, or nothing.
+
 ## What Ardia does instead
 
 Nothing is built for these. The settings are Ardia's.
 
 | In Helm's old window | In Ardia |
 | --- | --- |
-| Command palette | The command bar (⌘L, ⌘T): Helm's places are commands in it, chats with a tab are found by title, chats opened before through the history, and "h" with a space asks Helm. Chats, projects and Apps that were never opened are found in All Chats and Apps |
 | Web Apps, with their badges | Tabs and bookmarks. Settings › Tabs › Badges shows a count when the site writes it in its title, as "(3) Inbox"; off at first, and only while the page is loaded. There are no menu bar icons per site |
 | Moving idle chats away | Settings › Tabs › close unused tabs after a time; off at first. A chat with something new, at work or waiting for you comes back by itself and stays unread. Tabs unused for 4 hours sleep either way |
 | Tabs from other devices | Settings › General › Sync |
@@ -113,7 +132,7 @@ Nothing is built for these. The settings are Ardia's.
 | Connecting to a pod on another computer | Pages always use this computer's helmd. Pods can still be paired in Settings › Pods & Mesh |
 | Asking about the page beside a chat | Ask Helm (⌘J) over the page, or Let Helm Use This Tab |
 | Own shortcuts for Helm's places, C for a new task from anywhere, the jump to the next waiting chat | The places are commands. C works on the Work page |
-| A list of projects | A project is found by its chat in All Chats |
+| A list of projects | A project is found with ⌘P |
 | Back and Forward between Helm's places | Each place has its own tab |
 | Marks for T3 Code threads in the sidebar (Developer Mode) | They are in All Chats and at the top of the chat |
 | Warning at every quit | It asks only when chats would be cut off |
@@ -129,5 +148,7 @@ On Linux with a real Ardia 0.2.53 and a real Electron app: the suites listed in 
 
 Not on a Mac, where it is used: no Dock icon, the menu bar item, the title bar and focus of the setup window, the
 permission steps, opening at login, whether "Open Ardia" can go straight to its plugins page (it did not on Linux),
-finding out whether Ardia runs, recording from a page that was never shown, and restarting after an update. For clips: the permission prompts, recording the
+finding out whether Ardia runs, recording from a page that was never shown, and restarting after an update. For search: that ⌘P
+reaches the plugin before the page and the Print menu, the panel over a full-screen window and on a second display, and that
+Ardia stays the app in front. For clips: the permission prompts, recording the
 screen with ScreenCaptureKit, computer sound, and the panel, pill and bubble staying out of the picture.

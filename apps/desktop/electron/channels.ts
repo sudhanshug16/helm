@@ -41,6 +41,10 @@ export const IPC = {
   recorderStart: "helm:recorder:start",
   recorderPermission: "helm:recorder:permission",
   recorderClose: "helm:recorder:close",
+  /** The search panel (electron/search-preload.ts). */
+  searchFind: "helm:search:find",
+  searchChoose: "helm:search:choose",
+  searchClose: "helm:search:close",
   /** Hidden page → main: a line for the person, shown as a notification. */
   appNotice: "helm:app:notice",
   noticeRead: "helm:app:notice-read",
@@ -58,6 +62,11 @@ export const IPC = {
 
 /** Main → renderer events. */
 export const EVENTS = {
+  /** To the search panel: the browser's tabs, then its bookmarks, Helm's own things, and that it is gone. */
+  searchOpen: "helm:search:open",
+  searchMore: "helm:search:more",
+  searchItems: "helm:search:items",
+  searchClosed: "helm:search:closed",
   dictationToggle: "helm-dictation-toggle",
   dictationCancel: "helm-dictation-cancel",
   /** Main → hidden page: a mic was picked in the Dictation Pill (`{ deviceId: string | null }`). */

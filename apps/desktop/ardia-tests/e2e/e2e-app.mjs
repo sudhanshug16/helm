@@ -18,8 +18,8 @@ async function shell(expression, match = (item) => item.url.includes("/dist/back
   return answer.result.result.value;
 }
 const click = (text) => `(() => { const b = [...document.querySelectorAll("button")].find((x) => x.textContent.trim() === ${JSON.stringify(text)} && !x.disabled); if (!b) return false; b.click(); return true; })()`;
-/** The app's own pages. Helm's interface must never be one of them. */
-const windows = async () => (await (await fetch(`${DEBUG}/json`)).json()).filter((item) => item.type === "page").map((item) => item.url.replace(/.*\/dist\//, "").replace(/[?#].*/, ""));
+/** The app's own pages, but for the search panel, which is always there and hidden. Helm's interface must never be one of them. */
+const windows = async () => (await (await fetch(`${DEBUG}/json`)).json()).filter((item) => item.type === "page").map((item) => item.url.replace(/.*\/dist\//, "").replace(/[?#].*/, "")).filter((page) => page !== "search.html");
 const opened = () => { try { return readFileSync(`${runDir}/opened`, "utf8").trim().split("\n"); } catch { return []; } };
 const composer = (item) => item.url.startsWith("data:text/html");
 const link = async () => (await fetch(`${HELM}/api/desktop/status`)).json();

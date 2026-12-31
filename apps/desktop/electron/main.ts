@@ -9,6 +9,7 @@ import { flushMainSentry, initMainSentry } from "./sentry";
 import type { AppUpdate, DesktopArdiaStatus, UpdateCheck } from "../src/lib/desktop-bridge";
 import type { NewsItem } from "../src/lib/attention";
 import { placeUrl, type HelmPlace } from "../src/lib/places-url";
+import type { SearchTarget } from "../src/lib/search-list";
 import type { SetupAction } from "../src/lib/setup-state";
 import { hasModifier, isSingleModifierShortcut } from "../src/lib/shortcut-recorder";
 import { convertSlackDeepLink } from "../src/lib/web-app-routing";
@@ -37,6 +38,7 @@ import { PermissionsManager } from "./permissions-manager";
 import { readOwnerToken, readSharedPodConfig, writeSharedPodConfig } from "./pods";
 import { ensureCliInPathAuto, getCliInstallStatus, installCliInPath } from "./cli-install";
 import { chatsAtWork, quitQuestion } from "./quit-check";
+import { SearchPanel, SEARCH_WINDOW } from "./search-panel";
 import { SetupController } from "./setup";
 import { LOCAL_PORT, Sidecar, findBundledHelmdBinary, findHelmdBinary, localUrl } from "./sidecar";
 import { ScreenPointManager } from "./screen-point";
@@ -210,7 +212,7 @@ const appCalls = (): AppCallHandlers => ({
   "logs.open": async () => { const dir = diagnosticsLogDir(); return !!dir && !(await shell.openPath(dir)); },
   ...pageCalls({
     openRecorder: () => need(clipPanel, "The recorder").show(), exportClip: (input) => clips().exportClip(input),
-    askShell: askPage, telemetry, diagnostics, openArdia, cloudFolder: () => helmdCloudFolder(localUrl(), readOwnerToken()),
+    askShell: askPage, telemetry, diagnostics, openArdia, search: searchPanel, cloudFolder: () => helmdCloudFolder(localUrl(), readOwnerToken()),
     openPath: (path) => shell.openPath(path), reveal: (path) => shell.showItemInFolder(path),
   }),
 });
@@ -226,6 +228,36 @@ const loadPage = (win: BrowserWindow, file: string, query: Record<string, string
   for (const [name, value] of Object.entries(query)) url.searchParams.set(name, value);
   return win.loadURL(url.toString());
 };
+
+/** The search panel, kept ready and hidden (`search-panel.ts`). */
+function createSearchPanel(): BrowserWindow {
+  const mac = process.platform === "darwin";
+  const win = new BrowserWindow({
+    title: "Search", show: false, ...SEARCH_WINDOW, frame: false, transparent: true, backgroundColor: "#00000000", hasShadow: false,
+    resizable: false, minimizable: false, maximizable: false, fullscreenable: false, skipTaskbar: true, alwaysOnTop: true,
+    // On Linux a window manager leaves this kind where it is put, also one that tiles.
+    type: mac ? "panel" : "splash", webPreferences: { ...pagePreferences("search-preload.cjs"), backgroundThrottling: false },
+  });
+  // As with Ask Helm: over every desktop and a full-screen browser, and Helm doesn't come to the front.
+  if (mac) preventPanelActivation(win, { appRoot: appRoot() });
+  win.setAlwaysOnTop(true, "screen-saver");
+  win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true, skipTransformProcessType: true });
+  win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  win.webContents.on("will-navigate", (event) => event.preventDefault());
+  void loadPage(win, "search.html").catch((error: unknown) => diag.warn("app", "the search panel did not load", { error: String(error) }));
+  return win;
+}
+
+async function goTo(target: SearchTarget): Promise<void> {
+  // The plugin opens a bookmark too: given to Ardia from outside, an address gets a small window of its own.
+  if ("tab" in target || "bookmark" in target) { if (!(await appLink?.showTab("tab" in target ? target.tab : target.bookmark))) diag.warn("app", "what was chosen in search is gone"); }
+  else if ("project" in target) await showChatInArdia(await askPage("search.project", { projectId: target.project }) as string);
+  else if ("action" in target) { if (target.action === "ask") pointAsk().start({ readScreen: false }); else need(clipPanel, "The recorder").show(); }
+  else if (target.place.place === "chat" && !target.place.messageId) await showChatInArdia(target.place.id);
+  else await openInArdia(placeUrl(pageUrl, target.place));
+}
+
+const searchPanel = new SearchPanel({ createWindow: createSearchPanel, ask: askPage, base: () => pageUrl, choose: goTo });
 
 let pageFailures = 0;
 /** Must never be on screen: it has nothing to see. It is started again when it crashes, since the hotkeys live in it. */
@@ -638,6 +670,8 @@ if (!app.requestSingleInstanceLock()) {
       recording: () => !!clipsManager?.recording, cancel: () => clipsManager?.command("cancel"), updating: () => updating,
     });
     clipPanel.registerIpc(ipcMain);
+    searchPanel.registerIpc(ipcMain);
+    void searchPanel.warm();
     clipsManager = new ClipsManager(app.getPath("userData"), {
       page: () => page, origin: localUrl(), token: () => readOwnerToken(), openPanel: openRecorder, onChange: () => tray?.refresh(), notice, appRoot: appRoot(),
     });

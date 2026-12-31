@@ -6,6 +6,7 @@ import { changed as themeChanged } from "ardia/theme";
 import { get, set } from "ardia/storage";
 import { unwrapRow, wrapRow } from "./row-slots";
 import { bringForward, mainWindow, handOver, startAgents, stopAgents } from "./agents";
+import { openSearch, searchKey, startSearch } from "./search";
 import { chatIcon } from "./icons";
 import { anew, boardUrl, chatOf, chatUrl, newChatUrl, pageOf, tabFor, type Closed } from "./model";
 import { isNewTab, NEW_TAB, openNewTab, openPlace, refreshPlaces } from "./places";
@@ -168,7 +169,7 @@ helm.openFolder = async () => {
 /** helmd says nothing when the app comes or goes. */
 async function findApp() {
   const there = await helm.link.appThere().catch(() => false);
-  if (there !== helm.app) { helm.app = there; helm.changed(); }
+  if (there !== helm.app) { helm.app = there; helm.changed(); searchKey(); }
 }
 
 /** `navigate` in ardia/tabs leaves a loaded page where it is when only what follows the # changes. */
@@ -246,7 +247,7 @@ helm.link.onPage = (url) => helm.show(url, undefined, true);
 
 command.on((event: { command: string }) => {
   const run = { "helm.newChat": newChat, "helm.settings": helm.settings, "helm.board": showBoard, "helm.apps": () => openPlace("apps"),
-    "helm.chats": () => openPlace("chats"), "helm.clips": () => openPlace("clips"), "helm.handOver": handOver, "helm.stopAgents": stopAgents, "helm.silence": () => silence(true), "helm.sound": () => silence(false), "helm.look": useLook, "helm.lookBack": restoreLook }[event.command];
+    "helm.chats": () => openPlace("chats"), "helm.clips": () => openPlace("clips"), "helm.handOver": handOver, "helm.stopAgents": stopAgents, "helm.search": openSearch, "helm.silence": () => silence(true), "helm.sound": () => silence(false), "helm.look": useLook, "helm.lookBack": restoreLook }[event.command];
   run?.().catch((error) => console.warn(`[helm] ${event.command}`, String(error)));
 });
 
@@ -282,18 +283,23 @@ async function start() {
     if (event.settingsChanged || event.changedTabs.length || event.removedTabs.length || event.changedWindows.length) helm.redrawBookmarks?.();
   });
   themeChanged.on(() => { helm.redrawBookmarks?.(); helm.changed(); });
+  startSearch();
   void registerSlot({ slot: "settings.section", key: "general", mode: "append", view: "src/ardia-settings.tsx" }).catch((error) => console.warn("[helm] line in Ardia's settings", String(error)));
   await completeLook().catch((error) => console.warn("[helm] look", String(error)));
   await showBookmarks().catch((error) => console.warn("[helm] bookmark selection", String(error)));
   closedChats = ((await get("closed")) as Record<string, Closed> | null) ?? {};
   helm.named = ((await get("named")) as Record<string, string> | null) ?? {};
   first = !(await get("seeded"));
-  helm.link.onChange(() => { helm.changed(); void sync(); });
-  setInterval(() => void findApp(), 5000);
+  let was = helm.link.state;
+  helm.link.onChange(() => {
+    helm.changed(); void sync();
+    if (helm.link.state !== was) { was = helm.link.state; void findApp(); }
+  });
+  void findApp(); setInterval(() => void findApp(), 5000);
   // One view is drawn in all windows, and isn't told in which. So the window in front decides.
   const front = () => {
     const now = !!(active() as Tab | null)?.private;
-    if (now !== helm.inPrivate) { helm.inPrivate = now; helm.changed(); }
+    if (now !== helm.inPrivate) { helm.inPrivate = now; helm.changed(); searchKey(); }
   };
   front(); activeChanged.on(front);
   activeChanged.on(() => { if (isNewTab((active() as Tab | null)?.url ?? "-")) void refreshPlaces(); });

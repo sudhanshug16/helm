@@ -67,6 +67,7 @@ export class AppLink {
     const timer = setTimeout(() => this.showing.delete(requestId), SHOW_MS);
     this.showing.set(requestId, { id: frame.id, socket, timer });
     this.opts.publish(frame.type === "show_chat" ? { type: "desktop.show_chat", requestId, threadId: frame.threadId }
+      : frame.type === "show_tab" ? { type: "desktop.show_tab", requestId, tab: frame.tab }
       : { type: "desktop.show_page", requestId, path: frame.path });
   }
 

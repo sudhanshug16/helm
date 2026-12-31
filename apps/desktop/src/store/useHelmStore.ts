@@ -794,6 +794,7 @@ export function applyEvent(state: HelmStore, event: HelmStreamEvent): Partial<He
     // For Helm's browser plugin.
     case "desktop.show_chat":
     case "desktop.show_page":
+    case "desktop.show_tab":
     case "heartbeat":
       return {};
   }

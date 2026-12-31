@@ -51,6 +51,21 @@ export const DESKTOP_CALLS = {
   "cloudFolder.open": None,
   /** Ardia's own settings window, and nothing the page could name. */
   "browserSettings.open": None,
+  /**
+   * Opens the search panel over the browser window that asks, or closes it. The plugin hands over the tabs with it, because
+   * nothing may be able to ask the browser for them. They are relayed, never stored or logged, and gone when the panel closes.
+   * `frame`: where that window is, x, y, width and height. `sent`: when the key was pressed, on this computer's clock.
+   */
+  "search.open": z.object({
+    sent: z.number(),
+    frame: z.tuple([z.number(), z.number(), z.number(), z.number()]).optional(), dark: z.boolean(),
+    tabs: z.array(z.object({ id: z.string().min(1).max(100), title: z.string().max(300), url: z.string().max(2000), at: z.number().optional(), here: z.boolean().optional() }).strict()).max(3000),
+  }).strict(),
+  /** What the browser takes a moment to read: its bookmarks, and when Helm's own pages were last visited. */
+  "search.more": z.object({
+    bookmarks: z.array(z.object({ id: z.string().min(1).max(100), title: z.string().max(300), url: z.string().max(2000) }).strict()).max(5000),
+    visits: z.array(z.object({ url: z.string().max(2000), at: z.number() }).strict()).max(500),
+  }).strict(),
 } as const;
 /** Answer to `recordings.list`. */
 export interface SavedRecording { id: string; createdAt: string; durationMs: number; status: "recording" | "pending" | "completed" | "failed"; error?: string; busy?: boolean }
@@ -71,6 +86,8 @@ export const APP_KEY_HEADER = "x-helm-app-key";
 /** Helm app → its own helmd, over `/ws/desktop`. */
 export const DesktopLinkUp = z.discriminatedUnion("type", [
   z.object({ type: z.literal("hello"), token: z.string().min(1), version: z.string().max(64), platform: z.string().max(32) }),
+  /** An open tab or a bookmark, by the id the plugin gave with `search.open` or `search.more`. */
+  z.object({ type: z.literal("show_tab"), id: z.string().min(1).max(64), tab: z.string().min(1).max(100) }),
   z.object({ type: z.literal("result"), id: z.string(), ok: z.boolean(), result: z.unknown().optional(), error: z.string().max(2000).optional() }),
   z.object({ type: z.literal("show_chat"), id: z.string().min(1).max(64), threadId: ThreadId }),
   /** One of Helm's own pages: the part of its address after the host (`placeUrl` in the app). */

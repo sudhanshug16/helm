@@ -1,0 +1,22 @@
+@import "tailwindcss" source(none);
+
+:root { --ink: #192431; --secondary: #526376; --page: #f6f8fa; --card: #fff; --shade: rgb(25 36 49 / 10%); --shadow: rgb(25 36 49 / 24%); color-scheme: light; }
+:root[data-theme="dark"] { --ink: #f3f4f6; --secondary: #aab6c3; --page: #23282f; --card: #3c444e; --shade: rgb(0 0 0 / 20%); --shadow: rgb(0 0 0 / 50%); color-scheme: dark; }
+html, body { background: transparent; overflow: hidden; }
+body { color: var(--ink); font: 13.5px/20px system-ui, sans-serif; user-select: none; }
+
+/* The clear edge is part of the window: `EDGE` in electron/search-panel.ts. */
+.edge { height: 100vh; padding: 32px; }
+.card { display: flex; flex-direction: column; max-height: 100%; border-radius: 16px; background: var(--page); box-shadow: 0 10px 26px -6px var(--shadow), 0 0 3px var(--shade); overflow: hidden; }
+label { display: flex; align-items: center; gap: 11px; flex: none; height: 54px; padding: 0 20px; color: var(--secondary); }
+input { flex: 1; min-width: 0; height: 100%; font-size: 16px; color: var(--ink); background: none; outline: none; }
+input::placeholder { color: var(--secondary); opacity: .75; }
+
+.list { overflow-y: auto; padding: 0 8px 8px; scrollbar-width: none; }
+h2 { padding: 8px 12px 4px; font-size: 11.5px; line-height: 16px; color: var(--secondary); }
+.row { display: flex; align-items: center; gap: 11px; height: 36px; padding: 0 12px; border-radius: 10px; scroll-margin: 28px 0 8px; }
+.row svg { flex: none; color: var(--secondary); }
+.row[aria-selected="true"] { background: var(--card); box-shadow: 0 1px 4px var(--shade); }
+.title { flex: 0 1 auto; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.detail { flex: 1 1 0; min-width: 72px; margin-left: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: right; color: var(--secondary); font-size: 12.5px; }
+p { padding: 4px 20px 20px; color: var(--secondary); }

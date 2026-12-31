@@ -91,7 +91,9 @@ test("addresses are read without URL, which the plugin runtime does not have in 
 
 test("no other DevTools call reads cookies or storage, and no step can name a method of its own", () => {
   const files = readdirSync(src, { recursive: true }).map(String).filter((name) => /\.tsx?$/.test(name));
-  expect(files.filter((name) => /["']ardia\/cdp["']/.test(read(name))).sort()).toEqual(["agents.ts", "silent.ts", "slack.ts"]);
+  expect(files.filter((name) => /["']ardia\/cdp["']/.test(read(name))).sort()).toEqual(["agents.ts", "search.ts", "silent.ts", "slack.ts"]);
+  // Search asks a page to print, and nothing else.
+  expect(read("search.ts").match(/\bsend\(.*/g)).toEqual(['send(session, "Runtime.evaluate", { expression: "setTimeout(() => print())" }).catch(() => {}).then(() => detach(session)).catch(() => {});']);
   // Silent notifications run one of two fixed scripts in a page, and take nothing back.
   expect(read("silent.ts").match(/\bsend\(.*/g)).toEqual(['send(session, "Runtime.evaluate", { expression: isSilent(siteOf(tab.url)) ? SILENT_PAGE : LOUD_PAGE }, null); } finally { await detach(session); }']);
   const secret = /["'`](Network|Storage|DOMStorage|IndexedDB|CacheStorage|Fetch|Target)\.\w+/;

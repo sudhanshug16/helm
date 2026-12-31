@@ -34,7 +34,7 @@ await suite([
     start({ NO_ARDIA: "1" });
     await until("window", async () => await now() === "ardia", 20000); assert.ok(await healthy());
     await sleep(700); app.shot(`${shots}/setup-1-ardia.png`);
-    assert.deepEqual((await targets()).map((item) => item.url.replace(/.*\/dist\//, "").replace(/\?.*/, "")).sort(), ["background.html", "setup.html"]);
+    assert.deepEqual((await targets()).map((item) => item.url.replace(/.*\/dist\//, "").replace(/\?.*/, "")).sort(), ["background.html", "search.html", "setup.html"]);
     assert.ok(!existsSync(`${config}/helm.json`));
   }],
   ["Ardia arrives: Helm adds itself and asks to be turned on", async () => {

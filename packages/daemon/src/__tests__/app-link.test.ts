@@ -61,14 +61,14 @@ test("only listed calls with the right details are relayed, and none of them cap
   await wait(() => app.got.length);
   for (const body of [{ method: "dictation.start" }, { method: "toString" }, { method: "clips.start" }, { method: "clips.setup" }, { method: "recorder.open", params: { start: true } }, { method: "microphone.name", params: { name: " ", deviceId: "a" } }, { method: "microphone.set", params: { deviceId: "a", setup: "b" } }, { method: "clips.export", params: { id: "../x", format: "mp4" } },
     { method: "clips.export", params: { id: "clp_01JAAAAAAAAAAAAAAAAAAAAAAA", format: "mp4", path: "/tmp/x" } }, { method: "app.setMode", params: { ardia: false } }, { method: "recordings.retry", params: { id: "../x" } }, { method: "cloudFolder.open", params: { path: "/" } }, { method: "browserSettings.open", params: { url: "ardia://settings/passwords" } },
-    { method: "permissions.request", params: { kind: "disk" } }, { method: "app.status", params: { extra: 1 } }, {}]) {
+    { method: "permissions.request", params: { kind: "disk" } }, { method: "app.status", params: { extra: 1 } }, { method: "search.open", params: { sent: 1, dark: true, tabs: [{ id: "1", title: "", url: "", cookies: "x" }] } }, { method: "search.tabs" }, {}]) {
     expect((await call(body)).status).toBe(400);
   }
   expect(app.got.some((frame) => frame.type === "call")).toBe(false);
   // Adding to this list needs a look at docs/app-link.md in helm-for-ardia: no call may start a capture.
   expect(Object.keys(DESKTOP_CALLS).sort()).toEqual(["app.status", "browserSettings.open", "cli.install", "cli.status", "clips.export", "cloudFolder.open", "diagnostics.get", "dictation.hotkey", "dictation.sync",
     "hotkeys.pause", "logs.open", "microphone.forget", "microphone.get", "microphone.name", "microphone.set", "permissions.get", "permissions.openSettings", "permissions.request",
-    "pointAsk.get", "pointAsk.set", "pointAsk.start", "recorder.open", "recordings.delete", "recordings.list", "recordings.retry", "telemetry.get", "telemetry.set"]);
+    "pointAsk.get", "pointAsk.set", "pointAsk.start", "recorder.open", "recordings.delete", "recordings.list", "recordings.retry", "search.more", "search.open", "telemetry.get", "telemetry.set"]);
 });
 
 test("only the app itself can sign in, and never a page", async () => {
@@ -130,4 +130,33 @@ test("a chat to show reaches only clients that asked for it, and the app hears i
   app.socket.send(JSON.stringify({ type: "show_page", id: "p2", path: "//evil.example/app/" }));
   await new Promise((done) => { app.socket.onclose = done; });
   expect(plugin.filter((item) => item.type === "desktop.show_page")).toHaveLength(1);
+});
+
+test("the browser's tabs go to the app and nowhere else, and an open tab is shown by its id alone", async () => {
+  daemon = await startDaemon();
+  const heard: string[] = [];
+  for (const topics of [[], ["thread", "desktop"]]) {
+    const socket = new WebSocket(`${daemon.url.replace("http", "ws")}/ws`);
+    sockets.push(socket);
+    socket.onmessage = (event) => { heard.push(String(event.data)); };
+    await new Promise((done) => { socket.onopen = done; });
+    socket.send(JSON.stringify({ kind: "subscribe", topics }));
+  }
+  const app = await dial(OWNER_TOKEN);
+  await wait(() => app.got.length && heard.length >= 2);
+  const said: string[] = [], keep = { log: console.log, info: console.info, warn: console.warn, error: console.error };
+  for (const name of Object.keys(keep) as (keyof typeof keep)[]) console[name] = (...words: unknown[]) => { said.push(Bun.inspect(words)); };
+  try {
+    const answer = call({ method: "search.open", params: { sent: 1, dark: false, tabs: [{ id: "t1", title: "zebracrossing", url: "https://zebracrossing.test/" }] } });
+    await wait(() => app.got.some((frame) => frame.type === "call"));
+    app.answer({ open: true });
+    // Nothing comes back but that it is open.
+    expect(await (await answer).json()).toEqual({ result: { open: true } });
+    app.socket.send(JSON.stringify({ type: "show_tab", id: "s1", tab: "t1" }));
+    await wait(() => heard.some((text) => text.includes("desktop.show_tab")));
+  } finally { Object.assign(console, keep); }
+  expect(heard.filter((text) => text.includes("desktop.show_tab"))).toHaveLength(1);
+  const kept = daemon.daemon.core.db.raw.serialize().toString("latin1");
+  expect(kept).toContain("CREATE TABLE");
+  expect([...heard, ...said, kept].filter((text) => text.includes("zebracrossing"))).toEqual([]);
 });

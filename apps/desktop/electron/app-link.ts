@@ -136,7 +136,10 @@ export class AppLinkClient {
     return this.show({ type: "show_page", path: pathname + search + hash }, timeoutMs);
   }
 
-  private show(what: { type: "show_chat"; threadId: Extract<DesktopLinkUp, { type: "show_chat" }>["threadId"] } | { type: "show_page"; path: string }, timeoutMs = 1500): Promise<boolean> {
+  /** One of the tabs or bookmarks the plugin gave for the search panel. */
+  showTab(tab: string, timeoutMs?: number): Promise<boolean> { return this.show({ type: "show_tab", tab }, timeoutMs); }
+
+  private show(what: { type: "show_chat"; threadId: Extract<DesktopLinkUp, { type: "show_chat" }>["threadId"] } | { type: "show_page"; path: string } | { type: "show_tab"; tab: string }, timeoutMs = 1500): Promise<boolean> {
     if (!this.ready) return Promise.resolve(false);
     const id = `show_${++this.counter}`;
     return new Promise((resolve) => {

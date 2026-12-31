@@ -301,14 +301,14 @@ test("the menu bar item shows a recording, with Stop at the top, and recordings 
   expect(trayTemplate({ ...host, clip: () => undefined, unsentClips: () => 2 }).flatMap((item) => item.label ?? [])).toContain("Show 2 Recordings Not in Clips Yet");
 });
 
-test("the app has three pages, and none is Helm's interface", () => {
+test("the app has four pages, and none is Helm's interface", () => {
   const read = (path: string) => readFileSync(join(import.meta.dir, "../..", path), "utf8");
   const main = read("electron/main.ts");
-  expect([...main.matchAll(/loadPage\(win, "([^"]+)"/g)].map((found) => found[1]).sort()).toEqual(["background.html", "recorder.html", "setup.html"]);
-  expect(main.match(/new BrowserWindow\(/g)).toHaveLength(3);
+  expect([...main.matchAll(/loadPage\(win, "([^"]+)"/g)].map((found) => found[1]).sort()).toEqual(["background.html", "recorder.html", "search.html", "setup.html"]);
+  expect(main.match(/new BrowserWindow\(/g)).toHaveLength(4);
   // It draws the picture of a clip on a timer, and nobody ever sees it.
   expect(main).toMatch(/pagePreferences\("preload\.cjs"\), backgroundThrottling: false/);
   expect(main).not.toMatch(/index\.html"\)\s*,\s*\{ query|BrowserManager|page\??\.(show|focus|restore)\(/);
   expect(read("src/background.ts")).not.toMatch(/AppShell|PopoutShell|react-dom/);
-  expect(read("src/setup.tsx") + read("src/components/SetupWindow.tsx") + read("src/recorder.tsx") + read("src/components/RecorderPanel.tsx")).not.toMatch(/useHelmStore|helmDesktop/);
+  expect(read("src/setup.tsx") + read("src/components/SetupWindow.tsx") + read("src/recorder.tsx") + read("src/components/RecorderPanel.tsx") + read("src/search.tsx") + read("src/components/SearchPanel.tsx")).not.toMatch(/useHelmStore|helmDesktop/);
 });

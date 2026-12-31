@@ -76,3 +76,20 @@ test("without a token it waits instead of connecting", async () => {
   expect(app.got).toEqual([]);
   expect(await client!.showChat("x")).toBe(false);
 });
+
+test("the browser's tabs are taken only with the right key, and are not in the app's log", async () => {
+  const app = link(), said: string[] = [], keep = { log: console.log, info: console.info, warn: console.warn, error: console.error };
+  await wait(() => app.got.length);
+  for (const name of Object.keys(keep) as (keyof typeof keep)[]) console[name] = (...words: unknown[]) => { said.push(Bun.inspect(words)); };
+  try {
+    const params = { sent: 1, dark: false, tabs: [{ id: "t1", title: "zebracrossing", url: "https://zebracrossing.test/" }] };
+    app.send({ type: "call", id: "1", method: "search.open", params, key: "wrong" });
+    app.send({ type: "call", id: "2", method: "search.open", params, key: "right" });
+    await wait(() => app.results().length === 2);
+  } finally { Object.assign(console, keep); }
+  expect(app.ran).toEqual(["search.open"]);
+  expect(said.join()).not.toContain("zebracrossing");
+  void client!.showTab("t1");
+  await wait(() => app.got.some((frame) => frame.type === "show_tab"));
+  expect(app.got.at(-1)).toMatchObject({ type: "show_tab", tab: "t1" });
+});

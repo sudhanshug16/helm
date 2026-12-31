@@ -34,6 +34,7 @@ Ask Helm (Cmd+J) makes a chat  --app-->  helmd  --desktop.show event-->  plugin 
 | `telemetry.get`, `.set`, `diagnostics.get` | Crash reporting, and the report a person copies |
 | `logs.open`, `cloudFolder.open` | Show the log folder, or Helm's Cloud folder |
 | `browserSettings.open` | Opens Ardia's own settings window: always `ardia://settings` |
+| `search.open`, `.more` | From the plugin: opens or closes the search panel, and gives it the browser's tabs and bookmarks. The answer says only whether it is open ([helm-app.md](helm-app.md#search-p)) |
 
 The list is `DESKTOP_CALLS` in `packages/protocol/src/desktop-link.ts`.
 
@@ -51,8 +52,8 @@ could still put the panel under the pointer just as it asks for a click, so for 
 brought forward a press does nothing, and no button in it has the keyboard at first. Stopping, discarding and reading a
 recording are not calls either.
 
-**So the worst a hostile caller can do is change a setting the person can see, or open an empty composer, the recorder
-panel or a save dialog.** It cannot start the microphone or a screen capture. This matters on a Mac: a program without microphone permission must not be
+**So the worst a hostile caller can do is change a setting the person can see, or open an empty composer, the search
+panel, the recorder panel or a save dialog.** It cannot start the microphone or a screen capture. This matters on a Mac: a program without microphone permission must not be
 able to borrow Helm's.
 
 ## Who may call

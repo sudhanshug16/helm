@@ -64,6 +64,7 @@ run/silent                   # notifications without the system's sound, as the 
 run/slack                    # Connect Slack, against a stand-in
 run/agents-live              # agents' tools in Ardia's tabs
 run/setup; run/app           # the Helm app: a new person's setup, then settings, Ask Helm and links
+run/search                   # Ctrl+P with a real keyboard: from a chat, a page and the New Tab, choosing, and Print
 run/clips record; run/clips recover
 ```
 
