@@ -537,12 +537,15 @@ function extractHttpErrorMessage(body: unknown): string | undefined {
   return undefined;
 }
 
-async function syncToLocalDaemon(url: string, apiKey: string, deps: HubCliDeps): Promise<"synced" | "skipped"> {
-  if (deps.daemonUrl === null) return "skipped";
+type DaemonAnswer = { ok?: boolean; error?: { code?: string; message?: string } };
+
+/** Calls the helmd of this computer. Undefined when there is none, or it does not answer. */
+async function askLocalDaemon(deps: HubCliDeps, method: string, params: Record<string, unknown>, timeoutMs = 2500): Promise<DaemonAnswer | undefined> {
+  if (deps.daemonUrl === null) return undefined;
   const dataDir = resolveDataDir(deps);
   const env = resolveEnv(deps);
   const credsFile = join(dataDir, "credentials.json");
-  if (!deps.daemonUrl && !existsSync(credsFile) && !env.HELM_TOKEN) return "skipped";
+  if (!deps.daemonUrl && !existsSync(credsFile) && !env.HELM_TOKEN) return undefined;
 
   const doFetch = deps.fetch ?? globalThis.fetch.bind(globalThis);
   try {
@@ -554,27 +557,22 @@ async function syncToLocalDaemon(url: string, apiKey: string, deps: HubCliDeps):
       token = token ?? cfg.ownerToken;
     }
 
-    const rpc = async (method: string, params: Record<string, unknown>) => {
-      const res = await doFetch(`${baseUrl}/api/rpc`, {
-        method: "POST",
-        headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
-        body: JSON.stringify({ id: `helm-cli-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, method, params }),
-        signal: AbortSignal.timeout(2500),
-      });
-      if (!res.ok) return false;
-      const body = (await res.json().catch(() => undefined)) as { ok?: boolean } | undefined;
-      return !!body?.ok;
-    };
-
-    const setOk = await rpc("secrets.set", { name: "hub_api_key", value: apiKey });
-    if (!setOk) return "skipped";
-    const cfgOk = await rpc("hub.configure", {
-      config: { url: normalizeHubUrl(url), apiKeyRef: "secret:hub_api_key", enabled: true },
+    const res = await doFetch(`${baseUrl}/api/rpc`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${token}` },
+      body: JSON.stringify({ id: `helm-cli-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`, method, params }),
+      signal: AbortSignal.timeout(timeoutMs),
     });
-    return cfgOk ? "synced" : "skipped";
+    return (await res.json()) as DaemonAnswer;
   } catch {
-    return "skipped";
+    return undefined;
   }
+}
+
+async function syncToLocalDaemon(url: string, apiKey: string, deps: HubCliDeps): Promise<"synced" | "skipped"> {
+  if (!(await askLocalDaemon(deps, "secrets.set", { name: "hub_api_key", value: apiKey }))?.ok) return "skipped";
+  const configured = await askLocalDaemon(deps, "hub.configure", { config: { url: normalizeHubUrl(url), apiKeyRef: "secret:hub_api_key", enabled: true } });
+  return configured?.ok ? "synced" : "skipped";
 }
 
 /* ----------------------------- Arg Parsing ----------------------------- */
@@ -873,6 +871,11 @@ async function cmdLogin(args: string[], deps: HubCliDeps, out: (s: string) => vo
   const invite = parseHubJoinLink(rawUrl);
   if (invite) {
     if (key || adminKey) throw new Error("An invite link needs no key.");
+    if (!boolFlag(flags, "--no-daemon-sync")) {
+      // Before the link is used up: Helm on this computer may hold the chats of someone else.
+      const { error } = (await askLocalDaemon(deps, "hub.invite", { link: invite.link }, 25_000)) ?? {};
+      if (error?.code === "conflict") throw new Error(error.message);
+    }
     key = (await requestHubJoin(invite, HubInviteAcceptedSchema, { accept: { deviceName: hostname().slice(0, 80) || "Computer" }, fetch: fetchImpl })).key;
     rawUrl = invite.hubUrl;
   }

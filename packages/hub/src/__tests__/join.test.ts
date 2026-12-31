@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { Hono } from "hono";
 import { parseHubJoinLink, type HubPerson } from "@helm/protocol";
 import { issueApiKey, type HubEnv } from "../auth";
+import { createCloudAgentServer, type EnsureContainerInput } from "../cloud-agent/server";
 import { startCloudPod } from "../cloud-start";
 import type { FetchLike } from "../context";
 import { createDownloads, RELEASES_PAGE, systemOf } from "../downloads";
@@ -234,9 +235,66 @@ describe("the always-on container", () => {
     expect((await me()).json.cloudPod.status).toBe("running");
 
     expect((await call(hub, "DELETE", `/api/admin/cloud/pods/${sam.userId}`, { key: hub.adminKey })).status).toBe(200);
+    const keys = () => hub.store.listKeys(sam.userId).filter((key) => key.label.startsWith("cloud-pod-") && !key.revokedAt);
+    expect(keys()).toEqual([]);
     await me();
+    // A phone asks its container for a sign of life all day.
+    expect((await call(hub, "GET", "/pods/me/health", { key: sam.key })).json).toEqual({ error: "An admin removed your always-on container." });
+    const server = hub.listen(0, "127.0.0.1");
+    expect((await fetch(`http://127.0.0.1:${server.port}/pods/me/ws?token=${sam.key}`, { headers: { connection: "Upgrade", upgrade: "websocket" } })).status).toBe(503);
     await Bun.sleep(20);
     expect(hub.store.syncCloud.getCloudPodByUser(sam.userId)).toBeNull();
+    expect(calls).toEqual(["POST /agent/pods/ensure", `DELETE /agent/pods/${sam.userId}`]);
+
+    // Until someone asks for it. From then on it is kept running like any other.
+    expect((await call(hub, "POST", "/api/cloud/pod/ensure", { key: sam.key, body: {} })).status).toBe(201);
+    expect((await call(hub, "GET", "/pods/me/health", { key: sam.key })).status).toBe(200);
+    expect(keys()).toHaveLength(1);
+  });
+
+  test("a try that left a container behind does not leave it with a key that is over", async () => {
+    // Containers as Docker keeps them: one has the environment it was made with, and starting it again does not change that.
+    const containers = new Map<string, { key: string; running: boolean }>();
+    let made = 0;
+    const dir = mkdtempSync(join(tmpdir(), "helm-agent-join-"));
+    const agent = createCloudAgentServer({
+      region: host.region, agentToken: host.agentToken, stateDir: join(dir, "state"), podsRootDir: join(dir, "pods"), log: () => {},
+      runtime: {
+        async ensure({ containerName, hubApiKey }: EnsureContainerInput) {
+          const old = containers.get(containerName);
+          if (old) { old.running = true; return; }
+          const failed = made++ === 0;
+          containers.set(containerName, { key: hubApiKey, running: !failed });
+          if (failed) throw new Error("docker run failed: port is already allocated");
+        },
+        async restart() {},
+        async stop() {},
+        async remove(name) { containers.delete(name); },
+        async inspectStatus(name) { const at = containers.get(name); return at ? at.running ? "running" : "stopped" : "missing"; },
+      },
+    });
+    const hub = startHub(async (req) => agent.fetch(req));
+    try {
+      const sam = await createUser(hub, "sam@acme.test");
+      await call(hub, "POST", "/api/admin/cloud/hosts", { key: hub.adminKey, body: host });
+      const status = () => hub.store.syncCloud.getCloudPodByUser(sam.userId)?.status;
+      await call(hub, "GET", "/api/me", { key: sam.key });
+      await until(() => status() === "error");
+      const [first] = [...containers.values()].map((each) => each.key);
+
+      startCloudPod(hub.ctx, hub.store.getUser(sam.userId)!, {}, Date.now() + 11 * 60_000);
+      // A phone that joins at the same moment waits for the same start.
+      expect((await call(hub, "POST", "/api/cloud/pod/ensure", { key: sam.key, body: {} })).status).toBe(200);
+      expect(status()).toBe("running");
+      expect(made).toBe(2);
+      const [{ key, running }] = [...containers.values()] as [{ key: string; running: boolean }];
+      expect(running).toBe(true);
+      expect((await call(hub, "GET", "/api/me", { key })).status).toBe(200);
+      expect((await call(hub, "GET", "/api/me", { key: first! })).status).toBe(401);
+    } finally {
+      await agent.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   test("a server that refuses does not hold anyone up, is asked again later, and no key is left behind", async () => {

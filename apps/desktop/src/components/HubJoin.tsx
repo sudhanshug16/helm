@@ -51,13 +51,15 @@ export function JoinHubPanel({ api, status, onJoined }: { api: HubAutomationsApi
   }
 
   if (status?.configured && !opened) return null;
+  // A link of someone else on the same Hub does not get this far: the daemon refuses it.
   const other = status?.configured && invite && hostOf(status.url) !== hostOf(invite.hubUrl) ? hostOf(status.url) : undefined;
+  const was = other && status?.identity?.email;
   return <Panel title="Join your company" icon={LogIn}>
     <div className="flex flex-col gap-3 p-4">
       {invite ? <>
         <p className="text-sm text-fg">Join <span className="font-semibold">{invite.hubName}</span> at <span className="font-mono">{hostOf(invite.hubUrl)}</span> as {invite.name || invite.email}{invite.name && <span className="text-fg-3"> ({invite.email})</span>}?</p>
         <p className="text-xs text-fg-2">Helm keeps your chats, tasks, files and secrets in sync through this Hub. Join only if you know this address.</p>
-        {other && <p className="text-xs text-warn">This computer leaves {other}.</p>}
+        {other && <p className="text-xs text-warn">This computer leaves {other}{was && `, where you are ${was}`}. Everything in this Helm goes to {invite.email}.</p>}
         <div className="flex gap-2">
           <button type="button" className="btn btn-primary" disabled={joining.busy} onClick={() => void joining.run(join)}>{joining.busy && <Spinner size={12} className="text-primary-ink" />} Join</button>
           <button type="button" className="btn" disabled={joining.busy} onClick={cancel}>Cancel</button>

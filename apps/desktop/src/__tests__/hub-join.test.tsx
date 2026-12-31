@@ -78,13 +78,24 @@ describe("a join link", () => {
 
   test("on a computer that is on another Hub it says what it leaves, and Cancel keeps everything", async () => {
     const { api, calls } = fakeApi({ "hub.invite": invite });
-    const on = status({ configured: true, connected: true, url: "https://old.example" });
+    const on = status({ configured: true, connected: true, url: "https://old.example", identity: { ...identity, email: "sam@home.example" } });
     useHelmStore.setState({ hubJoinLink: LINK });
     const { container } = await dom.mount(<JoinHubPanel api={api} status={on} onJoined={() => {}} />);
-    expect(container.textContent).toContain("This computer leaves old.example.");
+    expect(container.textContent).toContain("This computer leaves old.example, where you are sam@home.example. Everything in this Helm goes to sam@acme.test.");
     await click(button(container, "Cancel"));
     expect(container.textContent).toBe("");
     expect(calls.map(([method]) => method)).toEqual(["hub.invite"]);
+  });
+
+  test("of someone else on the same Hub shows why, and no way to join", async () => {
+    const why = "This link is for bob@acme.test, but this Helm holds the chats and secrets of sam@acme.test.";
+    const { api } = fakeApi({ "hub.invite": new Error(why) });
+    useHelmStore.setState({ hubJoinLink: LINK });
+    const { container } = await dom.mount(<JoinHubPanel api={api} status={status({ configured: true, connected: true, url: invite.hubUrl, identity })} onJoined={() => {}} />);
+    expect(container.querySelector('[role="alert"]')?.textContent).toBe(why);
+    expect([...container.querySelectorAll("button")].map((each) => each.textContent?.trim())).not.toContain("Join");
+    await click(button(container, "Cancel"));
+    expect(container.textContent).toBe("");
   });
 
   test("can be pasted, and a dead one says so", async () => {

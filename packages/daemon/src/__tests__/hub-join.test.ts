@@ -4,9 +4,11 @@ import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { HubMasterTemplateInput } from "@helm/protocol";
+import { issueApiKey, sha256Hex } from "../../../hub/src/auth";
 import { createHubServer } from "../../../hub/src/server";
+import { HubClient } from "../hub/client";
 import { hubCliCredentialsPath, runHubCli } from "../hub/cli-hub";
-import { cleanupDirs, startDaemon, type TestDaemon } from "./helpers";
+import { cleanupDirs, OWNER_TOKEN, startDaemon, type TestDaemon } from "./helpers";
 
 const cleanups: (() => unknown)[] = [];
 afterEach(async () => { for (const undo of cleanups.splice(0).reverse()) await undo(); });
@@ -19,6 +21,7 @@ const TEMPLATE: HubMasterTemplateInput = {
   habits: [{ id: "plain", text: "Write to customers in plain language." }],
 };
 
+/** A Hub with invites for Sam (`link`, once) and for whoever `inviteFor` names. */
 async function startHub() {
   const dataDir = mkdtempSync(join(tmpdir(), "helm-hub-join-"));
   const hub = createHubServer({ dataDir, dbPath: ":memory:", env: {}, log: () => {} });
@@ -26,26 +29,36 @@ async function startHub() {
     hub.fetch(new Request(`http://hub.local${path}`, { method, headers: { authorization: `Bearer ${hub.adminKey}`, "content-type": "application/json" }, body: JSON.stringify(body) }));
   let accepted = 0;
   const token = "inviteToken_0123456789";
+  const invites = new Map([[token, { name: "Sam", email: "sam@acme.test" }]]);
   const server = Bun.serve({
     hostname: "127.0.0.1", port: 0,
     async fetch(req) {
       const { pathname } = new URL(req.url);
       if (!pathname.startsWith("/api/invites/")) return hub.fetch(req);
-      if (accepted || !pathname.startsWith(`/api/invites/${token}`)) return Response.json({ error: "gone" }, { status: 410 });
-      if (req.method === "GET") return Response.json({ hubName: "Acme", name: "Sam", email: "sam@acme.test", expiresAt: new Date(Date.now() + 60_000).toISOString() });
+      const asked = pathname.split("/")[3]!, person = invites.get(asked);
+      if (!person) return Response.json({ error: "gone" }, { status: 410 });
+      if (req.method === "GET") return Response.json({ hubName: "Acme", ...person, expiresAt: new Date(Date.now() + 60_000).toISOString() });
       accepted++;
+      invites.delete(asked);
       const { deviceName } = await req.json() as { deviceName: string };
-      const made = await (await admin("POST", "/api/admin/users", { email: "sam@acme.test", name: "Sam", keyLabel: deviceName })).json() as { apiKey: { key: string } };
-      return Response.json({ hubUrl: "https://somewhere-else.example", key: made.apiKey.key });
+      const user = hub.store.getUserByEmail(person.email) ?? hub.store.createUser({ ...person, role: "member", allowedProviders: [], monthlyTokenLimit: null });
+      return Response.json({ hubUrl: "https://somewhere-else.example", key: issueApiKey(hub.store, user.id, deviceName).key });
     },
   });
   hub.ctx.publicUrl = `http://127.0.0.1:${server.port}`;
   cleanups.push(async () => { await server.stop(true); await hub.close(); rmSync(dataDir, { recursive: true, force: true }); });
   expect((await admin("PUT", "/api/admin/template", TEMPLATE)).status).toBe(200);
-  return { hub, url: hub.ctx.publicUrl, link: `${hub.ctx.publicUrl}/join/${token}`, accepted: () => accepted };
+  const inviteFor = (name: string) => {
+    const next = `${name}Token_0123456789`;
+    invites.set(next, { name, email: `${name.toLowerCase()}@acme.test` });
+    return `${hub.ctx.publicUrl}/join/${next}`;
+  };
+  return { hub, url: hub.ctx.publicUrl, link: `${hub.ctx.publicUrl}/join/${token}`, inviteFor, accepted: () => accepted };
 }
 async function computer(): Promise<TestDaemon> {
-  const daemon = await startDaemon();
+  const files = mkdtempSync(join(tmpdir(), "helm-join-files-"));
+  cleanups.push(() => rmSync(files, { recursive: true, force: true }));
+  const daemon = await startDaemon({ env: { HELM_CLOUD_WORKSPACE_DIR: files } });
   cleanups.push(() => daemon.stop());
   return daemon;
 }
@@ -91,6 +104,80 @@ describe("joining a Hub with a link", () => {
     expect((await other.rpc("hub.status")).configured).toBe(false);
     expect(other.daemon.secrets.has("hub_api_key")).toBe(false);
   }, 30_000);
+
+  test("a link of someone else on the same Hub is refused before it is used, also after a restart and from the command line", async () => {
+    const { link, inviteFor, accepted, hub } = await startHub();
+    const sams = await computer();
+    await sams.rpc("hub.join", { link });
+    const bobs = inviteFor("Bob");
+    // What this Helm knows of its account when the Hub signed it out, or it just started.
+    (sams.daemon.hubClient as unknown as { identityCache: null }).identityCache = null;
+    for (const method of ["hub.invite", "hub.join"]) {
+      const { body } = await sams.rpcRaw(method, { link: bobs });
+      expect(body).toMatchObject({ ok: false, error: { code: "conflict", message: expect.stringContaining("This link is for bob@acme.test, but this Helm holds the chats and secrets of sam@acme.test.") } });
+    }
+    const homeDir = mkdtempSync(join(tmpdir(), "helm-cli-join-"));
+    cleanups.push(() => rmSync(homeDir, { recursive: true, force: true }));
+    const lines: string[] = [];
+    const say = (line: string) => { lines.push(line); };
+    const deps = { homeDir, dataDir: join(homeDir, ".helm"), env: {}, daemonUrl: sams.url, daemonToken: OWNER_TOKEN, stdout: say, stderr: say };
+    expect(await runHubCli(["login", bobs], deps)).not.toBe(0);
+    expect(lines.join("\n")).toContain("holds the chats and secrets of sam@acme.test");
+    expect(accepted()).toBe(1);
+    expect(hub.store.getUserByEmail("bob@acme.test")).toBeNull();
+    // Sam's own link still works, for example after this computer was signed out.
+    expect(await sams.rpc("hub.join", { link: inviteFor("Sam") })).toMatchObject({ connected: true, identity: { email: "sam@acme.test" } });
+  }, 30_000);
+
+  test("each computer keeps its own key when they sync, so one can be signed out", async () => {
+    const { link, hub } = await startHub();
+    const [first, second] = [await computer(), await computer()];
+    await first.rpc("hub.join", { link });
+    await second.rpc("hub.join", { link: (await first.rpc("hub.deviceLink")).url });
+    first.daemon.secrets.set("goes_along", "yes");
+    for (const pod of [first, second, first]) await pod.daemon.hubSync.syncNow();
+    expect(second.daemon.secrets.resolveRef("secret:goes_along")).toBe("yes");
+    const [mine, lost] = [first, second].map((pod) => pod.daemon.secrets.resolveRef("secret:hub_api_key")!);
+    expect(mine).not.toBe(lost);
+    hub.store.revokeKey(hub.store.findActiveKeyByHash(sha256Hex(lost!))!.id);
+    await Promise.all([first, second].map((pod) => pod.daemon.hubClient.refreshIdentity()));
+    expect([first, second].map((pod) => pod.daemon.hubClient.isConnected)).toEqual([true, false]);
+  }, 30_000);
+
+  test("a computer that moves to another Hub leaves the keys of the old account behind", async () => {
+    const [old, next] = [await startHub(), await startHub()];
+    const [moving, there] = [await computer(), await computer()];
+    await moving.rpc("hub.join", { link: old.link });
+    await moving.daemon.hubSync.syncNow();
+
+    await there.rpc("hub.join", { link: next.link });
+    there.daemon.secrets.set("tracker_login", "signed-in");
+    await there.daemon.hubSync.syncNow();
+    await moving.rpc("hub.join", { link: next.inviteFor("Sam") });
+    expect((await moving.daemon.hubSync.syncNow()).secrets).toMatchObject({ merged: true });
+    expect(moving.daemon.secrets.resolveRef("secret:tracker_login")).toBe("signed-in");
+  }, 30_000);
+
+  test("the first computer of an account on a new Hub does not bring the mesh token of the old account", async () => {
+    const [old, next] = [await startHub(), await startHub()];
+    const pod = await computer();
+    const token = async (hub: typeof old) => {
+      await pod.rpc("hub.join", { link: hub.link });
+      return (await pod.daemon.hubSync.announceMesh())!.meshToken;
+    };
+    expect(await token(old)).not.toBe(await token(next));
+  }, 30_000);
+
+  test("a new container uses the key it was started with, not the one an earlier container stored", async () => {
+    const { url } = await startHub();
+    const pod = await computer();
+    const start = (key: string) => {
+      const client = new HubClient({ core: pod.daemon.core, secrets: pod.daemon.secrets });
+      client.bootstrapFromEnv({ HELM_HUB_URL: url, HELM_HUB_API_KEY: key }, pod.daemon.secrets);
+      return client.getActiveConnection()?.apiKey;
+    };
+    expect([start("hk_first"), start("hk_second")]).toEqual(["hk_first", "hk_second"]);
+  });
 
   test("helm hub login takes the link", async () => {
     const { link, url } = await startHub();

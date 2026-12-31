@@ -55,6 +55,8 @@ import type { HubProxiedDictationProvider } from "../dictation/service";
 import { errorMessage, type Logger } from "../util/log";
 
 export const HUB_DEVICE_ID_KEY = "local.hub.deviceId";
+/** Whose chats and secrets this computer holds: the account it was last connected to. */
+const HUB_ACCOUNT_KEY = "local.hub.account";
 export const HUB_LAST_EVENT_SEQ_KEY = "local.hub.lastEventSeq";
 
 export interface HubProxyOverride {
@@ -275,7 +277,8 @@ export class HubClient {
     const apiKey = env.HELM_HUB_API_KEY?.trim();
     if (!url || !apiKey) return false;
     const cur = this.getConfig();
-    if (cur.url && cur.enabled && this.apiKey(cur)) return false;
+    // The container's own key wins over what it stored: the Hub gives it a new one with each new container.
+    if (cur.url && cur.enabled && this.apiKey(cur) === apiKey) return false;
     const secretName = (cur.apiKeyRef || DEFAULT_HUB_API_KEY_REF).replace(/^secret:/, "") || "hub_api_key";
     secretWriter.set(secretName, apiKey);
     const next = mergeHubConfig(cur, {
@@ -362,15 +365,23 @@ export class HubClient {
 
   /* ------------------------------ joining ------------------------------ */
 
-  /** Who a join link is for. Reading it does not use it up. */
+  /**
+   * Who a join link is for. Reading it does not use it up. Refuses a link of another person on the same Hub: this
+   * computer would send them everything it holds, and anyone can put their own link on a page.
+   */
   async readJoinLink(raw: string): Promise<HubInvite & { hubUrl: string }> {
     const link = this.joinLink(raw);
     const invite = await requestHubJoin(link, HubInviteSchema, { fetch: this.fetchImpl }).catch(joinFailed);
+    const account = this.deps.core.settings.get<{ url: string; email: string } | null>(HUB_ACCOUNT_KEY, null);
+    if (account?.url === link.hubUrl && account.email.toLowerCase() !== invite.email.toLowerCase()) {
+      throw new HelmError("conflict", `This link is for ${invite.email}, but this Helm holds the chats and secrets of ${account.email}. Ask for a link of your own. If someone else uses this computer too, they need their own user account on it.`);
+    }
     return { ...invite, hubUrl: link.hubUrl };
   }
 
   /** Trades a join link for a key of this computer, and connects with it. */
   async join(raw: string, deviceName: string, secretWriter: { set(name: string, value: string): unknown }): Promise<HubStatus> {
+    await this.readJoinLink(raw);
     const link = this.joinLink(raw);
     const { key } = await requestHubJoin(link, HubInviteAcceptedSchema, { accept: { deviceName: deviceName.slice(0, 80) }, fetch: this.fetchImpl }).catch(joinFailed);
     secretWriter.set(DEFAULT_HUB_API_KEY_REF.replace(/^secret:/, ""), key);
@@ -461,6 +472,8 @@ export class HubClient {
       this.identityCache = HubIdentitySchema.parse(await this.request<unknown>(base, "/api/me"));
       this.connected = true;
       this.lastError = null;
+      const account = { url: base.url, email: this.identityCache.email };
+      if (!Bun.deepEquals(this.deps.core.settings.get(HUB_ACCOUNT_KEY, null), account)) this.deps.core.settings.set(HUB_ACCOUNT_KEY, account);
       if (!wasConnected) this.deps.logger?.info("hub connected", { area: "hub", host: hostOf(base.url) });
     } catch (e) {
       this.connected = false;

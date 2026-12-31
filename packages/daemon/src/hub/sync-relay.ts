@@ -76,7 +76,8 @@ export interface HubSyncRelayDeps {
   mesh?: HubMeshSyncHooks;
 }
 
-const SYNC_KEY_SECRET_NAME = "hub_sync_key";
+/** The Hub whose account this computer's mesh token belongs to. */
+const MESH_HUB_KEY = "local.hub.meshHub";
 const HUB_SYNC_INTERVAL_MS = 15_000;
 const OP_PAGE_LIMIT = 500;
 const OP_PAGE_BYTES = 1_000_000;
@@ -90,7 +91,7 @@ export class HubSyncRelay {
   private running = false;
   private inflight?: Promise<HubSyncRunResult>;
   private meshInflight?: Promise<HubMeshDirectoryResponse | null>;
-  private syncKeyCache?: string;
+  private syncKey?: { url: string; apiKey: string; value: string };
 
   private lastSyncedAt: string | null = null;
   private lastOpSyncAt: string | null = null;
@@ -213,6 +214,9 @@ export class HubSyncRelay {
     const hooks = this.deps.mesh;
     if (!hooks) return null;
     const self = hooks.getSelfInfo();
+    // On another Hub the old account's token stays out, or the new account would take it over and both share one mesh.
+    const meshHub = this.deps.core.settings.get<string | null>(MESH_HUB_KEY, null);
+    const ownToken = !meshHub || meshHub === conn.url;
     const { status, data } = await this.hubJson<unknown>(conn, "/api/mesh/announce", {
       method: "POST",
       body: {
@@ -223,13 +227,14 @@ export class HubSyncRelay {
         os: self.os,
         arch: self.arch,
         version: self.version,
-        ...(self.currentMeshToken.length >= 16 ? { currentMeshToken: self.currentMeshToken } : {}),
+        ...(ownToken && self.currentMeshToken.length >= 16 ? { currentMeshToken: self.currentMeshToken } : {}),
       },
       allowStatus: [404, 405],
     });
     if (status === 404 || status === 405) return null;
     const parsed = HubMeshDirectoryResponseSchema.parse(data);
     await hooks.applyDirectory(parsed);
+    if (meshHub !== conn.url) this.deps.core.settings.set(MESH_HUB_KEY, conn.url);
     return parsed;
   }
 
@@ -423,23 +428,12 @@ export class HubSyncRelay {
     return { status: res.status, data: parsed as T };
   }
 
+  /** What the secrets of the account are encrypted with. Never stored, because another account has another one. */
   private async ensureSyncKey(conn: { url: string; apiKey: string }): Promise<string> {
-    if (this.syncKeyCache) return this.syncKeyCache;
-    const env = this.deps.env ?? process.env;
-    const fromEnv = env.HELM_SYNC_KEY?.trim();
-    if (fromEnv) {
-      this.syncKeyCache = fromEnv;
-      return fromEnv;
-    }
-    const stored = this.deps.secrets.resolveRef(`secret:${SYNC_KEY_SECRET_NAME}`);
-    if (stored) {
-      this.syncKeyCache = stored;
-      return stored;
-    }
+    if (this.syncKey?.url === conn.url && this.syncKey.apiKey === conn.apiKey) return this.syncKey.value;
     const { data } = await this.hubJson<{ syncKey?: string }>(conn, "/api/sync/key");
     if (!data.syncKey) throw new Error("Hub did not return a per-user syncKey");
-    this.deps.secrets.set(SYNC_KEY_SECRET_NAME, data.syncKey);
-    this.syncKeyCache = data.syncKey;
+    this.syncKey = { ...conn, value: data.syncKey };
     return data.syncKey;
   }
 
