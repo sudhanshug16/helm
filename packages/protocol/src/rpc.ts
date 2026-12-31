@@ -111,6 +111,7 @@ import { Project, ProjectCreateInput, ProjectUpdateInput } from "./projects";
 import { Skill, SkillId, SkillSlug, SkillUpsertInput } from "./skills";
 import { BrowserCapability, BrowserTabInfo, PeerSyncProgress, PodNode, PodStatus } from "./mesh";
 import { QuietTimeConfig } from "./quiet-time";
+import { RunPlacement } from "./run-continuity";
 import { HabitId, HabitUpsertInput, UserHabit } from "./habits";
 import { InternalModelConfig, InternalModelConfigPatch, InternalModelMode } from "./internal-model";
 import { T3CodeConfig, T3CodeConfigPatch, T3CodeConnectInput, T3CodeStatus, T3CodeWatch } from "./t3-code";
@@ -1056,6 +1057,8 @@ export const RpcMethods = {
       projectId: ProjectId.optional(),
       parentThreadId: ThreadId.optional(),
       branchFromMessageId: MessageId.optional(),
+      /** Run this chat only on that computer. A chat with a parent takes the parent's when this is missing. Not for a `task_thread`: use `threads.setPod`. */
+      pinnedPodId: PodId.optional(),
     }),
     z.object({ thread: Thread }),
     "Open a side chat or task thread, optionally branched from a message.",
@@ -1126,6 +1129,11 @@ export const RpcMethods = {
     z.object({ thread: Thread }),
     "Restore an archived thread to active, keeping its last-activity time.",
   ),
+  "threads.setPod": method(
+    z.object({ threadId: ThreadId, podId: PodId.nullable() }),
+    z.object({ thread: Thread }),
+    "Run a chat only on one computer, or (`podId: null`) let the owner's order decide. A turn that is already queued or running stays where it is.",
+  ),
   "threads.linkTask": method(
     z.object({ threadId: ThreadId, taskId: TaskId.nullable() }),
     z.object({ thread: Thread, task: Task.optional() }),
@@ -1179,6 +1187,8 @@ export const RpcMethods = {
     "List agent runs.",
   ),
   "runs.cancel": method(z.object({ runId: RunId }), z.object({ run: AgentRun }), "Cancel a run."),
+  "runPlacement.get": method(Empty, z.object({ placement: RunPlacement }), "Read the order of computers that take a turn."),
+  "runPlacement.set": method(z.object({ placement: RunPlacement }), z.object({ placement: RunPlacement }), "Set the order of computers that take a turn."),
 
   /* quiet time */
   "quietTime.get": method(Empty, z.object({ config: QuietTimeConfig }), "Read quiet-time settings."),

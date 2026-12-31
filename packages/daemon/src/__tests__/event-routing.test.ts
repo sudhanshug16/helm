@@ -201,6 +201,7 @@ test("an explicit internal rule wakes a role and its failed run cannot emit anot
     expect(followUp).toMatchObject({ agentId: role.id, triggerEventId: event?.id });
     worker.pullFrom(core);
     expect(worker.events.getEvent(event!.id)).toBeUndefined();
+    worker.moveRun(followUp!.id, { podId: worker.podId, epoch: 2 });
     worker.updateRunStatus(followUp!.id, "failed", { error: "second" });
     core.pullFrom(worker);
     expect(core.runs.get(followUp!.id)?.status).toBe("failed");

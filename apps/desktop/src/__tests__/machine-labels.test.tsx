@@ -44,6 +44,7 @@ function run(overrides: Partial<AgentRun> = {}): AgentRun {
     agentId: "agt_00000000000000000000000001" as AgentRun["agentId"],
     threadId,
     podId: podCloud,
+    epoch: 1,
     status: "completed",
     model: "gemini-4-neon",
     inputTokens: 0,

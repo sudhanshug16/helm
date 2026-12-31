@@ -1,6 +1,7 @@
 import {
   AgentRunStatus,
   isTerminalRunStatus,
+  MAX_RUN_EPOCH,
   newId,
   TERMINAL_RUN_STATUSES,
   type AgentId,
@@ -12,6 +13,7 @@ import {
   type ThreadId,
 } from "@helm/protocol";
 import type { SqlParam } from "../db/database";
+import type { Fields } from "../oplog/sync";
 import { badRequest, conflict, notFound } from "../util/errors";
 import { compact, decodeCursor, opt, pageResult, placeholders } from "../util/rows";
 import { nowOf, type CoreContext } from "./context";
@@ -23,6 +25,7 @@ interface RunRow {
   thread_id: string;
   task_id: string | null;
   pod_id: string;
+  epoch: number;
   status: string;
   model: string;
   input_tokens: number;
@@ -44,6 +47,7 @@ const runFromRow = (r: RunRow): AgentRun =>
     threadId: r.thread_id as ThreadId,
     taskId: opt(r.task_id) as TaskId | undefined,
     podId: r.pod_id as PodId,
+    epoch: r.epoch,
     status: r.status as AgentRunStatus,
     model: r.model,
     inputTokens: r.input_tokens,
@@ -57,18 +61,28 @@ const runFromRow = (r: RunRow): AgentRun =>
     error: opt(r.error),
   });
 
-export interface StartRunInput {
+export interface NewRunInput {
   agentId: string;
   threadId: string;
   taskId?: string;
   model?: string;
   triggerEventId?: string;
-  targetPodId?: PodId;
+  podId: PodId;
   /** `queued` (default) or `running` (stamps startedAt). */
   status?: "queued" | "running";
 }
 
-export interface TokenUsageDelta {
+/** The epoch in which the writer got the run. A write from an older one is refused, also when the run came back to this pod. */
+interface HeldEpoch {
+  epoch?: number;
+}
+
+export interface RunStatusExtra extends HeldEpoch {
+  summary?: string;
+  error?: string;
+}
+
+export interface TokenUsageDelta extends HeldEpoch {
   inputTokens?: number;
   outputTokens?: number;
   cachedTokens?: number;
@@ -120,7 +134,7 @@ export class RunRepository {
     return r;
   }
 
-  start(input: StartRunInput): AgentRun {
+  start(input: NewRunInput): AgentRun {
     const role = this.roles.require(input.agentId);
     if (!this.ctx.db.get("SELECT 1 FROM threads WHERE id = ?", input.threadId)) throw notFound("thread", input.threadId);
     const id = newId("run");
@@ -131,7 +145,8 @@ export class RunRepository {
       agent_id: role.id,
       thread_id: input.threadId,
       task_id: input.taskId ?? null,
-      pod_id: input.targetPodId ?? role.preferredPodId ?? this.ctx.podId,
+      pod_id: input.podId,
+      epoch: 1,
       status,
       model: input.model ?? role.modelConfig.model,
       input_tokens: 0,
@@ -149,8 +164,42 @@ export class RunRepository {
   }
 
   setRoutedModel(id: string, model: string): void {
+    const run = this.requireHeld(id);
+    if (run.status === "queued" && run.model !== model) this.write(run, { model });
+  }
+
+  /** Every write names the hold it was made under: `RunClock` in the op log orders by it. */
+  private write(run: Pick<AgentRun, "id" | "podId" | "epoch">, fields: Fields): AgentRun {
+    this.ctx.oplog.commit("agent_runs", run.id, "patch", { ...fields, pod_id: run.podId, epoch: run.epoch });
+    return this.require(run.id);
+  }
+
+  /** The run, if this pod has it (since `epoch`, when given). */
+  private requireHeld(id: string, epoch?: number): AgentRun {
     const run = this.require(id);
-    if (run.status === "queued" && run.model !== model) this.ctx.oplog.commit("agent_runs", id, "patch", { model });
+    if (run.podId !== this.ctx.podId || (epoch !== undefined && epoch !== run.epoch)) {
+      throw conflict(`run ${id} went on elsewhere: ${run.podId} has it (epoch ${run.epoch})`);
+    }
+    return run;
+  }
+
+  /**
+   * Give a run to `podId`, or start it again on the pod that has it: it is queued there under the higher `epoch`.
+   * After `MAX_RUN_EPOCH` starts without an end it fails instead.
+   */
+  move(id: string, to: { podId: PodId; epoch: number }): AgentRun {
+    return this.ctx.db.tx(() => {
+      const run = this.require(id);
+      if (isTerminalRunStatus(run.status)) throw conflict(`run ${id} already ${run.status}`);
+      if (to.epoch <= run.epoch) throw conflict(`run ${id} is already at epoch ${run.epoch}, on ${run.podId}`);
+      const broken = to.epoch > MAX_RUN_EPOCH;
+      return this.write({ id: run.id, ...to }, {
+        status: broken ? "failed" : "queued",
+        finished_at: broken ? nowOf(this.ctx) : null,
+        error: broken ? `started ${MAX_RUN_EPOCH} times without finishing` : null,
+        summary: null,
+      });
+    });
   }
 
   /** Add token usage (deltas) and the resulting cost to a run. */
@@ -159,34 +208,38 @@ export class RunRepository {
       if (v !== undefined && (!Number.isFinite(v) || v < 0)) throw badRequest("token / cost deltas must be non-negative");
     }
     return this.ctx.db.tx(() => {
-      const run = this.require(id);
+      const run = this.requireHeld(id, delta.epoch);
       const inT = delta.inputTokens ?? 0;
       const outT = delta.outputTokens ?? 0;
       const cachedT = delta.cachedTokens ?? 0;
-      this.ctx.oplog.commit("agent_runs", id, "patch", {
+      return this.write(run, {
         input_tokens: run.inputTokens + inT,
         output_tokens: run.outputTokens + outT,
         cached_tokens: run.cachedTokens + cachedT,
         estimated_cost_usd: Math.round((run.estimatedCostUsd + (delta.costUsd ?? 0)) * 1e8) / 1e8,
       });
-      return this.get(id) as AgentRun;
     });
   }
 
-  /** Transition a run. Terminal runs are immutable. */
-  updateStatus(id: string, status: AgentRunStatus, extra: { summary?: string; error?: string } = {}): AgentRun {
-    return this.ctx.db.tx(() => {
-      const run = this.require(id);
-      if (isTerminalRunStatus(run.status)) throw conflict(`run ${id} already ${run.status}`);
-      const now = nowOf(this.ctx);
-      this.ctx.oplog.commit("agent_runs", id, "patch", {
-        status,
-        started_at: run.startedAt ?? (status === "queued" ? undefined : now),
-        finished_at: isTerminalRunStatus(status) ? now : undefined,
-        summary: extra.summary,
-        error: extra.error,
-      });
-      return this.get(id) as AgentRun;
+  /** Transition a run this pod has. Terminal runs are immutable. */
+  updateStatus(id: string, status: AgentRunStatus, extra: RunStatusExtra = {}): AgentRun {
+    return this.ctx.db.tx(() => this.transition(this.requireHeld(id, extra.epoch), status, extra));
+  }
+
+  /** Any pod may stop a run, whoever has it. */
+  cancel(id: string): AgentRun {
+    return this.ctx.db.tx(() => this.transition(this.require(id), "cancelled"));
+  }
+
+  private transition(run: AgentRun, status: AgentRunStatus, extra: RunStatusExtra = {}): AgentRun {
+    if (isTerminalRunStatus(run.status)) throw conflict(`run ${run.id} already ${run.status}`);
+    const now = nowOf(this.ctx);
+    return this.write(run, {
+      status,
+      started_at: run.startedAt ?? (status === "queued" ? undefined : now),
+      finished_at: isTerminalRunStatus(status) ? now : undefined,
+      summary: extra.summary,
+      error: extra.error,
     });
   }
 

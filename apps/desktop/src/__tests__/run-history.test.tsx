@@ -15,7 +15,7 @@ const at = (minute: number) => new Date(base + minute * 60_000).toISOString();
 
 const makeRun = (minute: number, overrides: Partial<AgentRun> = {}): AgentRun => ({
   id: newId("run"), agentId, threadId: newId("thread"), podId, status: "completed", model: `model-${minute % 3}`,
-  inputTokens: 1000, outputTokens: 200, cachedTokens: 0, estimatedCostUsd: 0.01, startedAt: at(minute), finishedAt: at(minute + 1), ...overrides,
+  epoch: 1, inputTokens: 1000, outputTokens: 200, cachedTokens: 0, estimatedCostUsd: 0.01, startedAt: at(minute), finishedAt: at(minute + 1), ...overrides,
 });
 const makeThread = (overrides: Partial<Thread> = {}): Thread => ({
   id: newId("thread"), roleId: agentId, title: "Synthetic chat", kind: "side_chat", status: "active",

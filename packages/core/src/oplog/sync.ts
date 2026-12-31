@@ -7,6 +7,7 @@ import {
   isTerminalRunStatus,
   newId,
   OpLogEntry,
+  outranks,
   tickHlc,
   type AgentRunStatus,
   type Hlc,
@@ -122,8 +123,54 @@ function actionRuleText(habit: Record<string, FieldValue>): string {
 
 type BeforeProjection = (table: SyncedTable, entityId: string) => void;
 
-const runStatusRank = (status: FieldValue | undefined): number =>
-  status === "cancelled" ? 2 : isTerminalRunStatus(status as AgentRunStatus) ? 1 : 0;
+/**
+ * When a run's field was written, and by which holder of the run. A later hold wins over any time, so what a pod still
+ * writes after it lost the run changes nothing, in whatever order the ops arrive.
+ * Stored like the plain HLC of other tables, with the hold added once the run has moved: `<hlc>@<epoch>@<pod>`.
+ */
+interface RunClock {
+  hlc: string;
+  epoch: number;
+  podId: PodId;
+}
+
+const NOT_MOVED = "" as PodId; // only one pod ever has epoch 1
+const runClockText = (c: RunClock): string => (c.epoch > 1 ? `${c.hlc}@${c.epoch}@${c.podId}` : c.hlc);
+function parseRunClock(text: string): RunClock {
+  const [hlc = "", epoch, podId] = text.split("@");
+  return epoch ? { hlc, epoch: Number(epoch), podId: podId as PodId } : { hlc, epoch: 1, podId: NOT_MOVED };
+}
+function runClockOf(op: OpLogEntry, fields: Record<string, FieldValue>): RunClock {
+  const epoch = Number(fields.epoch ?? 1);
+  return { hlc: op.hlc, epoch, podId: epoch > 1 ? (fields.pod_id as PodId) : NOT_MOVED };
+}
+const laterRunWrite = (a: RunClock, b: RunClock): boolean => outranks(a, b) || (!outranks(b, a) && a.hlc > b.hlc);
+
+/** Whether status `a` replaces status `b`: a cancellation always does, then the later hold, then an end over anything before it. */
+function runStatusWins(a: { status: FieldValue; clock: RunClock }, b: { status: FieldValue; clock: RunClock }): boolean {
+  const cancelled = Number(a.status === "cancelled") - Number(b.status === "cancelled");
+  if (cancelled) return cancelled > 0;
+  if (outranks(a.clock, b.clock) || outranks(b.clock, a.clock)) return outranks(a.clock, b.clock);
+  const ended = Number(isTerminalRunStatus(a.status as AgentRunStatus)) - Number(isTerminalRunStatus(b.status as AgentRunStatus));
+  return ended ? ended > 0 : a.clock.hlc > b.clock.hlc;
+}
+
+/** Fold an op about a run into `doc` and `clocks`. */
+function mergeRun(op: OpLogEntry, fields: Record<string, FieldValue>, doc: Record<string, FieldValue>, clocks: Record<string, string>): void {
+  const clock = runClockOf(op, fields);
+  for (const [field, value] of Object.entries(fields)) {
+    if (field === "id" || field === "status" || field === "finished_at") continue;
+    if (clocks[field] && !laterRunWrite(clock, parseRunClock(clocks[field]))) continue;
+    doc[field] = value;
+    clocks[field] = runClockText(clock);
+  }
+  if (fields.status === undefined) return;
+  if (clocks.status && !runStatusWins({ status: fields.status, clock }, { status: doc.status ?? null, clock: parseRunClock(clocks.status) })) return;
+  // When it ended belongs to how it ended.
+  doc.status = fields.status;
+  doc.finished_at = fields.finished_at ?? null;
+  clocks.status = clocks.finished_at = runClockText(clock);
+}
 
 /** Column values carried in op payloads: SQLite scalars only (JSON columns are pre-serialized text). */
 export type FieldValue = string | number | null;
@@ -184,7 +231,8 @@ const isSyncedTable = (t: unknown): t is SyncedTable =>
 /**
  * The replication engine. Every mutation of a synced table is committed as a
  * hash-chained, HLC-stamped `OpLogEntry` and then applied by one deterministic
- * materializer — a last-writer-wins register per (entity, field) keyed by HLC.
+ * materializer — a last-writer-wins register per (entity, field) keyed by HLC
+ * (for `agent_runs` by who holds the run first, see `RunClock`).
  * Local commits and remote ops take the identical path, so a single pod and a
  * Tailscale mesh of pods converge with the same code.
  */
@@ -474,17 +522,13 @@ export class OpLogEngine {
 
     if (op.kind === "delete") {
       if (!deletedHlc || op.hlc > deletedHlc) deletedHlc = op.hlc;
+    } else if (table === "agent_runs") {
+      mergeRun(op, payload.fields, doc, clocks);
     } else {
-      const statusRank = table === "agent_runs" && typeof payload.fields.status === "string"
-        ? runStatusRank(payload.fields.status) - runStatusRank(doc.status)
-        : 0;
       for (const [field, value] of Object.entries(payload.fields)) {
         if (field === pk) continue;
-        // A remote cancellation can predate this pod's latest live update.
-        const statusField = field === "status" || (field === "finished_at" && value !== null);
         const prev = clocks[field];
-        if (statusField && statusRank < 0) continue;
-        if ((statusField && statusRank > 0) || !prev || op.hlc > prev) {
+        if (!prev || op.hlc > prev) {
           doc[field] = value;
           clocks[field] = op.hlc;
         }

@@ -25,7 +25,7 @@ afterEach(() => { useHelmStore.setState(initial, true); });
 
 const run = (overrides: Partial<AgentRun> = {}): AgentRun => ({
   id: newId("run"), agentId: newId("agent"), threadId: newId("thread"), podId: newId("pod"), status: "running", model: "test-model",
-  inputTokens: 0, outputTokens: 0, cachedTokens: 0, estimatedCostUsd: 0, startedAt: "2026-12-08T10:00:00.000Z", ...overrides,
+  epoch: 1, inputTokens: 0, outputTokens: 0, cachedTokens: 0, estimatedCostUsd: 0, startedAt: "2026-12-08T10:00:00.000Z", ...overrides,
 });
 
 const message = (threadId: ThreadId, n: number): ThreadMessage => ({

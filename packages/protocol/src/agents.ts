@@ -68,7 +68,6 @@ export const AgentRole = z.object({
   defaultDomain: TaskDomain.default("hybrid"),
   systemInstructions: z.string().min(1),
   modelConfig: ModelConfig,
-  preferredPodId: PodId.optional(),
   podOverrides: z.record(z.string(), z.object({
     acpCwd: z.string().optional(),
     acpCommand: z.string().optional(),
@@ -125,6 +124,8 @@ export const Thread = z
       effort: SkillEffort,
     }).optional(),
     branchFromMessageId: MessageId.optional(),
+    /** The only computer that may run this chat. Without it the owner's order decides (`RunPlacement`). */
+    pinnedPodId: PodId.optional(),
     status: ThreadStatus.default("active"),
     autoArchiveOnTaskLand: z.boolean().default(false),
     unreadCount: z.number().int().nonnegative().default(0),
@@ -185,7 +186,9 @@ export const AgentRun = z.object({
   agentId: AgentId,
   threadId: ThreadId,
   taskId: TaskId.optional(),
+  /** The pod that works on it now. A run can move to another one, or start again on the same one: then `epoch` grows. */
   podId: PodId,
+  epoch: z.number().int().positive().default(1),
   status: AgentRunStatus,
   model: z.string(),
   inputTokens: z.number().int().nonnegative().default(0),

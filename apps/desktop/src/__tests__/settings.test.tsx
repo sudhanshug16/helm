@@ -171,12 +171,12 @@ describe("SettingsView", () => {
       {
         id: "run_00000000000000000000000001" as const, agentId: "agt_00000000000000000000000001" as const, threadId: "thr_00000000000000000000000001" as const,
         podId: "pod_00000000000000000000000001" as const, status: "completed" as const, model: "claude-opus-4-6",
-        inputTokens: 1200, outputTokens: 300, cachedTokens: 0, estimatedCostUsd: 0.42, startedAt: now, finishedAt: now,
+        epoch: 1, inputTokens: 1200, outputTokens: 300, cachedTokens: 0, estimatedCostUsd: 0.42, startedAt: now, finishedAt: now,
       },
       {
         id: "run_00000000000000000000000002" as const, agentId: "agt_00000000000000000000000001" as const, threadId: "thr_00000000000000000000000001" as const,
         podId: "pod_00000000000000000000000001" as const, status: "running" as const, model: "gpt-5.4",
-        inputTokens: 500, outputTokens: 100, cachedTokens: 0, estimatedCostUsd: 0, startedAt: now,
+        epoch: 1, inputTokens: 500, outputTokens: 100, cachedTokens: 0, estimatedCostUsd: 0, startedAt: now,
       },
     ];
     const prevRuns = initial.runs;

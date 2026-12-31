@@ -115,6 +115,7 @@ export function createRpcHandlers(core: HelmCore): RpcHandlers<RpcContext> {
       return { ok: true as const };
     },
     "threads.unarchive": async (p) => ({ thread: core.unarchiveThread(p.threadId) }),
+    "threads.setPod": async (p) => ({ thread: core.setThreadPod(p.threadId, p.podId) }),
     "threads.linkTask": async (p) => {
       const { thread, task } = core.linkThreadToTask(p.threadId, p.taskId);
       return task ? { thread, task } : { thread };
@@ -135,6 +136,8 @@ export function createRpcHandlers(core: HelmCore): RpcHandlers<RpcContext> {
     "agents.upsert": async (p) => core.upsertRole(p),
     "runs.list": async (p) => core.listRuns(p),
     "runs.cancel": async (p) => ({ run: core.cancelRun(p.runId) }),
+    "runPlacement.get": async () => ({ placement: core.getRunPlacement() }),
+    "runPlacement.set": async (p) => ({ placement: core.setRunPlacement(p.placement) }),
 
     "quietTime.get": async () => ({ config: core.getQuietTime() }),
     "quietTime.set": async (p) => ({ config: core.setQuietTime(p.config) }),

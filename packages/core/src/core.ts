@@ -9,10 +9,13 @@ import {
   helmAgentTemplate,
   RETIRED_INSTRUCTION_HASHES,
   newId,
+  pickPod,
   projectThreadId,
   PROTOCOL_VERSION,
   QuietTimeConfig,
   REPLICATION_EVENT_LIMIT,
+  RUN_PLACEMENT_SETTING_KEY,
+  RunPlacement,
   type AgentId,
   type AgentRole,
   type AgentRun,
@@ -62,7 +65,7 @@ import { ProjectRepository } from "./repositories/projects";
 import { SkillStore } from "./skills/skill-store";
 import { HabitStore } from "./habits/habit-store";
 import { RoleRepository } from "./repositories/roles";
-import { RunRepository, type StartRunInput, type TokenUsageDelta } from "./repositories/runs";
+import { RunRepository, type RunStatusExtra, type NewRunInput, type TokenUsageDelta } from "./repositories/runs";
 import { getLocalMeta, setLocalMeta, SettingsRepository } from "./repositories/settings";
 import {
   TaskRepository,
@@ -79,6 +82,9 @@ import { systemClock, type Clock } from "./util/clock";
 import { badRequest, conflict, HelmError, notFound } from "./util/errors";
 
 export const HELM_CORE_VERSION = "0.1.0";
+
+/** `targetPodId`: the pod that must take the run, whatever the chat or the owner's order say. */
+export type StartRunInput = Omit<NewRunInput, "podId"> & { targetPodId?: PodId };
 
 /** `HelmCore.setSteerHandler`: route a steering message to a thread's active run(s). */
 export type SteerHandler = (input: { thread: Thread; message: ThreadMessage; activeRuns: AgentRun[] }) => { runId: AgentRun["id"] } | undefined;
@@ -731,6 +737,13 @@ export class HelmCore {
     return thread;
   }
 
+  /** Keep a chat on one computer (`null`: the owner's order decides) and emit `thread.updated`. */
+  setThreadPod(threadId: string, podId: PodId | null): Thread {
+    const thread = this.threads.setPod(threadId, podId);
+    this.emit({ type: "thread.updated", thread });
+    return thread;
+  }
+
   /** Mass mark read / archive / unarchive in one transaction; emits `thread.updated` per changed thread. */
   bulkUpdateThreads(threadIds: readonly string[], action: ThreadBulkAction): Thread[] {
     const changed = this.threads.bulk(threadIds, action);
@@ -892,9 +905,26 @@ export class HelmCore {
     return seeded.rule ? { created: true, role: seeded.role, rule: seeded.rule } : { created: true, role: seeded.role };
   }
 
-  startRun(input: StartRunInput): AgentRun {
+  /** The computers that take a turn, in the owner's order (replicated setting). */
+  getRunPlacement(): RunPlacement {
+    return RunPlacement.parse(this.settings.get(RUN_PLACEMENT_SETTING_KEY, {}));
+  }
+
+  setRunPlacement(placement: RunPlacement): RunPlacement {
+    return this.settings.set(RUN_PLACEMENT_SETTING_KEY, RunPlacement.parse(placement));
+  }
+
+  /** Where a new run of this chat goes: its own computer, even when that one is away, else the first one online in the owner's order. */
+  private podForThread(threadId: string): PodId {
+    const pinned = this.threads.get(threadId)?.pinnedPodId;
+    if (pinned) return pinned;
+    const online = this.mesh.listPods().pods.filter((pod) => pod.status !== "offline").map((pod) => pod.id);
+    return pickPod(this.getRunPlacement(), [...new Set([this.podId, ...online])], this.podId) as PodId;
+  }
+
+  startRun({ targetPodId, ...input }: StartRunInput): AgentRun {
     return this.db.tx(() => {
-      const run = this.runs.start(input);
+      const run = this.runs.start({ ...input, podId: targetPodId ?? this.podForThread(input.threadId) });
       if (run.taskId) {
         this.addBreadcrumb({
           taskId: run.taskId,
@@ -909,32 +939,54 @@ export class HelmCore {
     });
   }
 
+  /**
+   * A pod goes on with a run: `podId` took it over, or starts it again after a restart. The caller has claimed `epoch`.
+   * The run is queued there and `run.started` says so on that pod; for everyone else it is the same run, updated.
+   */
+  moveRun(runId: string, to: { podId: PodId; epoch: number }): AgentRun {
+    return this.db.tx(() => {
+      const run = this.runs.move(runId, to);
+      if (isTerminalRunStatus(run.status)) this.runEnded(run);
+      else this.emit({ type: run.podId === this.podId ? "run.started" : "run.updated", run });
+      return run;
+    });
+  }
+
   updateRunTokens(runId: string, delta: TokenUsageDelta): AgentRun {
     const run = this.runs.updateTokens(runId, delta);
     this.emit({ type: "run.updated", run });
     return run;
   }
 
-  updateRunStatus(runId: string, status: AgentRunStatus, extra: { summary?: string; error?: string } = {}): AgentRun {
+  /** Only the pod that has the run may say how it goes. `cancelRun` works from anywhere. */
+  updateRunStatus(runId: string, status: AgentRunStatus, extra: RunStatusExtra = {}): AgentRun {
     return this.db.tx(() => {
       const run = this.runs.updateStatus(runId, status, extra);
-      const terminal = run.finishedAt !== undefined;
-      if (terminal && run.taskId) {
-        this.addBreadcrumb({
-          taskId: run.taskId,
-          kind: "agent_run_finished",
-          label: `Run ${run.id} ${run.status}${run.summary ? `: ${run.summary}` : ""}`,
-          actorId: run.agentId,
-          payload: { runId: run.id, status: run.status, costUsd: run.estimatedCostUsd },
-        });
-      }
-      this.emit({ type: terminal ? "run.finished" : "run.updated", run });
+      if (isTerminalRunStatus(run.status)) this.runEnded(run);
+      else this.emit({ type: "run.updated", run });
       return run;
     });
   }
 
   cancelRun(runId: string): AgentRun {
-    return this.updateRunStatus(runId, "cancelled");
+    return this.db.tx(() => {
+      const run = this.runs.cancel(runId);
+      this.runEnded(run);
+      return run;
+    });
+  }
+
+  private runEnded(run: AgentRun): void {
+    if (run.taskId) {
+      this.addBreadcrumb({
+        taskId: run.taskId,
+        kind: "agent_run_finished",
+        label: `Run ${run.id} ${run.status}${run.summary ? `: ${run.summary}` : ""}`,
+        actorId: run.agentId,
+        payload: { runId: run.id, status: run.status, costUsd: run.estimatedCostUsd },
+      });
+    }
+    this.emit({ type: "run.finished", run });
   }
 
   listRuns(q: Parameters<RunRepository["list"]>[0] = {}) {
@@ -1245,7 +1297,8 @@ export class HelmCore {
           const run = this.runs.get(id);
           if (!run) break;
           if (isTerminalRunStatus(run.status) && before?.status !== run.status) events.push({ type: "run.finished", run });
-          else if (!before || (run.status === "queued" && before.status !== run.status)) events.push({ type: "run.started", run });
+          // A run that moved starts on its new pod only.
+          else if (!before || (run.status === "queued" && run.podId === this.podId && before.epoch !== run.epoch)) events.push({ type: "run.started", run });
           else events.push({ type: "run.updated", run });
           // Events about internal runs never reach clients, but `runs.list` returns them.
           if (this.threads.get(run.threadId)?.kind === "system_internal") needsReload = true;

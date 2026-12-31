@@ -40,6 +40,7 @@ interface ThreadRow {
   parent_thread_id: string | null;
   handoff_json: string | null;
   branch_from_message_id: string | null;
+  pinned_pod_id: string | null;
   status: string;
   auto_archive_on_task_land: number;
   unread_count: number;
@@ -92,6 +93,7 @@ const threadFromRow = (r: ThreadRow): Thread =>
     handoff: r.handoff_json ? JSON.parse(r.handoff_json) : undefined,
     parentThreadId: opt(r.parent_thread_id) as ThreadId | undefined,
     branchFromMessageId: opt(r.branch_from_message_id) as MessageId | undefined,
+    pinnedPodId: opt(r.pinned_pod_id) as PodId | undefined,
     status: r.status as ThreadStatus,
     autoArchiveOnTaskLand: r.auto_archive_on_task_land === 1,
     unreadCount: r.unread_count,
@@ -164,6 +166,8 @@ export interface CreateThreadInput {
   parentThreadId?: string;
   handoff?: Thread["handoff"];
   branchFromMessageId?: string;
+  /** The only pod that may run it; default the parent thread's. */
+  pinnedPodId?: PodId;
   /** Defaults to the role's `autoArchiveSideChats` for side chats linked to a task. */
   autoArchiveOnTaskLand?: boolean;
 }
@@ -442,7 +446,7 @@ export class ThreadRepository {
       throw notFound("project", input.projectId);
     }
     return this.ctx.db.tx(() => {
-      if (input.parentThreadId) this.require(input.parentThreadId);
+      const parent = input.parentThreadId ? this.require(input.parentThreadId) : undefined;
       const now = nowOf(this.ctx);
       const autoArchive =
         input.autoArchiveOnTaskLand ?? (kind === "side_chat" && !!input.taskId && Boolean(role?.autoArchiveSideChats));
@@ -466,6 +470,7 @@ export class ThreadRepository {
         ...(input.handoff && { handoff_json: JSON.stringify(input.handoff) }),
         parent_thread_id: input.parentThreadId ?? null,
         branch_from_message_id: input.branchFromMessageId ?? null,
+        pinned_pod_id: input.pinnedPodId ?? parent?.pinnedPodId ?? null,
         status: "active",
         auto_archive_on_task_land: autoArchive ? 1 : 0,
         unread_count: 0,
@@ -739,6 +744,13 @@ export class ThreadRepository {
     this.roles.require(roleId);
     const now = nowOf(this.ctx);
     this.ctx.oplog.commit("threads", threadId, "patch", { role_id: roleId, updated_at: now });
+    return this.require(threadId);
+  }
+
+  /** Let only `podId` run the chat, or any pod (`null`). `updated_at` is kept, as in `setTitle`. */
+  setPod(threadId: string, podId: PodId | null): Thread {
+    this.require(threadId);
+    this.ctx.oplog.commit("threads", threadId, "patch", { pinned_pod_id: podId });
     return this.require(threadId);
   }
 

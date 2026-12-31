@@ -1110,6 +1110,14 @@ export const MIGRATIONS: readonly Migration[] = [
   { version: 16, name: "T3 Code watch status and title", sql: M016_T3_WATCH_STATUS },
   { version: 17, name: "project context chats and generic thread links", sql: M017_PROJECTS_AND_THREAD_LINKS },
   { version: 18, name: "message origin pod id", sql: M018_MESSAGE_POD_ID },
+  {
+    version: 19,
+    name: "runs that move and chats kept on one computer",
+    sql: `
+      ALTER TABLE agent_runs ADD COLUMN epoch INTEGER NOT NULL DEFAULT 1;
+      ALTER TABLE threads ADD COLUMN pinned_pod_id TEXT;
+    `,
+  },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1]?.version ?? 0;
