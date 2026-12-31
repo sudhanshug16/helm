@@ -7,6 +7,7 @@ import type { HelmCore } from "@helm/core";
 import {
   DEFAULT_DICTATION_POLISH_PROMPT,
   DICTATION_HISTORY_SETTING_KEY,
+  DICTATION_POLISH_KEY_SECRET,
   DICTATION_SETTING_KEY,
   DictationConfig,
   DictationHistoryEntry,
@@ -156,6 +157,22 @@ export function geminiThinkingConfig(model: string): Record<string, unknown> | u
   if (/^gemini-2\.5-/i.test(model)) return { thinkingBudget: /pro/i.test(model) ? 128 : 0 };
   if (/^gemini-3/i.test(model)) return { thinkingLevel: "minimal" };
   return undefined;
+}
+
+/** An address together with the key meant for it, so that a key never travels to another address. */
+interface DictationRoute {
+  baseUrl: string;
+  /** Empty only for the person's own polish address when no key is saved for it: then none is sent. */
+  apiKey: string;
+  source: string;
+}
+type PolishProvider = Exclude<DictationPolishProvider, "auto">;
+type PolishEngine = DictationRoute & { provider: PolishProvider; model: string };
+
+/** The person's own OpenAI-compatible polish address, unless it is simply OpenAI's. */
+function customPolishUrl(config: DictationConfig): string | undefined {
+  const url = config.polishBaseUrl?.replace(/\/+$/, "");
+  return url && url !== DIRECT_BASE.openai ? url : undefined;
 }
 
 /** Dictation providers the Helm Hub dictation proxy can stand in for. */
@@ -310,20 +327,28 @@ export class DictationService {
     return undefined;
   }
 
-  private hubProxy(provider: HubProxiedDictationProvider): { baseUrl: string; apiKey: string } | undefined {
-    return this.deps.getHubProxyOverride?.(provider);
+  /** Where a batch STT / polish call goes: the Hub with the Hub's key when it proxies dictation, else the vendor with this computer's key. */
+  private route(provider: HubProxiedDictationProvider): DictationRoute | undefined {
+    const proxy = this.deps.getHubProxyOverride?.(provider);
+    if (proxy) return { baseUrl: proxy.baseUrl.replace(/\/+$/, ""), apiKey: proxy.apiKey, source: "Helm Hub proxy" };
+    const key = this.resolveKey(PROVIDER_KEYS[provider].secret, PROVIDER_KEYS[provider].env);
+    return key && { baseUrl: DIRECT_BASE[provider], apiKey: key.value, source: key.source };
   }
 
-  /** API key for a batch STT / polish call: the hub key when the hub proxy is on, else the provider key. */
-  private providerKey(provider: HubProxiedDictationProvider): { value: string; source: string } | undefined {
-    const proxy = this.hubProxy(provider);
-    if (proxy) return { value: proxy.apiKey, source: "Helm Hub proxy" };
-    return this.resolveKey(PROVIDER_KEYS[provider].secret, PROVIDER_KEYS[provider].env);
-  }
-
-  /** API base for a batch STT / polish call (hub proxy when enabled). */
-  private providerBase(provider: HubProxiedDictationProvider): string {
-    return (this.hubProxy(provider)?.baseUrl ?? DIRECT_BASE[provider]).replace(/\/+$/, "");
+  /**
+   * Where each polish provider would go. An address the person typed gets only the key saved for that address:
+   * not the Hub's, and not their OpenAI key, which is for OpenAI (and `helm hub setup` puts a Hub key in OPENAI_API_KEY).
+   */
+  private polishRoutes(config: DictationConfig): Record<PolishProvider, DictationRoute | undefined> {
+    const custom = customPolishUrl(config);
+    const customKey = custom ? this.resolveKey(DICTATION_POLISH_KEY_SECRET, []) : undefined;
+    const anthropicKey = this.resolveKey("anthropic_api_key", ["ANTHROPIC_API_KEY"]);
+    return {
+      groq: this.route("groq"),
+      openai: custom ? { baseUrl: custom, apiKey: customKey?.value ?? "", source: customKey?.source ?? "no key" } : this.route("openai"),
+      gemini: this.route("gemini"),
+      anthropic: anthropicKey && { baseUrl: "https://api.anthropic.com", apiKey: anthropicKey.value, source: anthropicKey.source },
+    };
   }
 
   private findLocalCli(config: DictationConfig): string | undefined {
@@ -337,11 +362,10 @@ export class DictationService {
 
   getStatus(configOverride?: DictationConfig): DictationStatus {
     const config = configOverride ?? this.getConfig();
-    const sarvamKey = this.providerKey("sarvam");
-    const groqKey = this.providerKey("groq");
-    const openaiKey = this.providerKey("openai");
-    const geminiKey = this.providerKey("gemini");
-    const anthropicKey = this.resolveKey("anthropic_api_key", ["ANTHROPIC_API_KEY"]);
+    const sarvamKey = this.route("sarvam");
+    const groqKey = this.route("groq");
+    const openaiKey = this.route("openai");
+    const geminiKey = this.route("gemini");
     const localCli = this.findLocalCli(config);
 
     const providers: DictationProviderStatus[] = [
@@ -403,13 +427,8 @@ export class DictationService {
       activeProvider = config.provider;
     }
 
-    const polishKeyMap: Record<Exclude<DictationPolishProvider, "auto">, { value: string; source: string } | undefined> = {
-      groq: groqKey,
-      openai: openaiKey,
-      gemini: geminiKey,
-      anthropic: anthropicKey,
-    };
-    const chosenPolish = this.resolvePolishCandidates(config, activeProvider, polishKeyMap)[0];
+    const chosenPolish = this.resolvePolishCandidates(config, activeProvider)[0];
+    const polishUrl = chosenPolish?.provider === "openai" ? customPolishUrl(config) : undefined;
 
     return {
       ready: !!activeProvider,
@@ -419,44 +438,32 @@ export class DictationService {
       polishDetail: !config.polish
         ? "Disabled (raw transcript)"
         : chosenPolish
-          ? `${chosenPolish.provider} · ${chosenPolish.model}`
+          ? `${chosenPolish.provider} · ${chosenPolish.model}${polishUrl ? ` · ${new URL(polishUrl).host} (${chosenPolish.apiKey ? "own key" : "no key"})` : ""}`
           : "No LLM key configured — will return raw transcript",
     };
   }
 
-  private resolvePolishCandidates(
-    config: DictationConfig,
-    sttProvider: DictationEngine | undefined,
-    keys: Record<Exclude<DictationPolishProvider, "auto">, { value: string; source: string } | undefined>,
-  ): Array<{ provider: Exclude<DictationPolishProvider, "auto">; model: string; apiKey: string }> {
+  private resolvePolishCandidates(config: DictationConfig, sttProvider: DictationEngine | undefined): PolishEngine[] {
     if (!config.polish) return [];
+    const order: PolishProvider[] = [];
     if (config.polishProvider !== "auto") {
-      const k = keys[config.polishProvider];
-      if (!k) return [];
-      return [{ provider: config.polishProvider, model: config.polishModel ?? DEFAULT_POLISH_MODEL[config.polishProvider], apiKey: k.value }];
+      order.push(config.polishProvider);
+    } else {
+      if (sttProvider === "groq" || sttProvider === "openai" || sttProvider === "gemini") order.push(sttProvider);
+      for (const fallback of ["gemini", "groq", "openai", "anthropic"] as const) {
+        if (!order.includes(fallback)) order.push(fallback);
+      }
     }
-    const order: Exclude<DictationPolishProvider, "auto">[] = [];
-    if (sttProvider === "groq" || sttProvider === "openai" || sttProvider === "gemini") order.push(sttProvider);
-    for (const fallback of ["gemini", "groq", "openai", "anthropic"] as const) {
-      if (!order.includes(fallback)) order.push(fallback);
-    }
-    const out: Array<{ provider: Exclude<DictationPolishProvider, "auto">; model: string; apiKey: string }> = [];
-    for (const provider of order) {
-      const k = keys[provider];
-      if (k) out.push({ provider, model: config.polishModel ?? DEFAULT_POLISH_MODEL[provider], apiKey: k.value });
-    }
-    return out;
+    const routes = this.polishRoutes(config);
+    return order.flatMap((provider) => {
+      const route = routes[provider];
+      return route ? [{ provider, model: config.polishModel ?? DEFAULT_POLISH_MODEL[provider], ...route }] : [];
+    });
   }
 
   /** Smart Polish with fallback across the configured engines; undefined when none returned text. */
   private async polishWithFallback(text: string, config: DictationConfig, sttProvider: DictationEngine, appName: string | undefined): Promise<string | undefined> {
-    const keys = {
-      groq: this.providerKey("groq"),
-      openai: this.providerKey("openai"),
-      gemini: this.providerKey("gemini"),
-      anthropic: this.resolveKey("anthropic_api_key", ["ANTHROPIC_API_KEY"]),
-    };
-    for (const polishEngine of this.resolvePolishCandidates(config, sttProvider, keys)) {
+    for (const polishEngine of this.resolvePolishCandidates(config, sttProvider)) {
       try {
         const cleaned = await this.polishText(text, config, polishEngine, appName);
         if (cleaned) return applyDictationSnippets(cleaned, config.snippets);
@@ -479,7 +486,8 @@ export class DictationService {
     try {
       const provider = this.getStatus().activeProvider;
       if (provider !== "gemini" && provider !== "groq" && provider !== "openai" && provider !== "sarvam") return;
-      const base = this.providerBase(provider);
+      const base = this.route(provider)?.baseUrl;
+      if (!base) return;
       const now = Date.now();
       const last = this.prewarmedAt.get(base);
       if (last !== undefined && now - last < PREWARM_THROTTLE_MS) return;
@@ -573,22 +581,22 @@ export class DictationService {
 
     try {
       if (engine === "gemini") {
-        const key = this.providerKey("gemini")!;
+        const route = this.route("gemini")!;
         const model = config.model ?? DEFAULT_STT_MODEL.gemini;
-        const text = await runSttWithRetry(() => this.transcribeWithGemini(input, config, key.value, model, wantPolish));
+        const text = await runSttWithRetry(() => this.transcribeWithGemini(input, config, route, model, wantPolish));
         rawText = text;
         finalText = applyDictationSnippets(text, config.snippets);
         polished = wantPolish;
       } else {
         if (engine === "sarvam") {
-          const key = this.providerKey("sarvam")!;
-          rawText = await runSttWithRetry(() => this.transcribeWithSarvam(input, config, key.value, config.model ?? DEFAULT_STT_MODEL.sarvam));
+          const route = this.route("sarvam")!;
+          rawText = await runSttWithRetry(() => this.transcribeWithSarvam(input, config, route, config.model ?? DEFAULT_STT_MODEL.sarvam));
         } else if (engine === "groq") {
-          const key = this.providerKey("groq")!;
-          rawText = await runSttWithRetry(() => this.transcribeOpenAiCompatible(input, config, this.providerBase("groq"), config.model ?? DEFAULT_STT_MODEL.groq, key.value));
+          const route = this.route("groq")!;
+          rawText = await runSttWithRetry(() => this.transcribeOpenAiCompatible(input, config, route.baseUrl, config.model ?? DEFAULT_STT_MODEL.groq, route.apiKey));
         } else if (engine === "openai") {
-          const key = this.providerKey("openai")!;
-          rawText = await runSttWithRetry(() => this.transcribeOpenAiCompatible(input, config, this.providerBase("openai"), config.model ?? DEFAULT_STT_MODEL.openai, key.value));
+          const route = this.route("openai")!;
+          rawText = await runSttWithRetry(() => this.transcribeOpenAiCompatible(input, config, route.baseUrl, config.model ?? DEFAULT_STT_MODEL.openai, route.apiKey));
         } else if (engine === "local-http") {
           rawText = await runSttWithRetry(() => this.transcribeOpenAiCompatible(input, config, config.baseUrl!, config.model ?? DEFAULT_STT_MODEL["local-http"], undefined));
         } else {
@@ -696,13 +704,13 @@ export class DictationService {
   private async transcribeWithSarvam(
     input: DictationTranscribeInput,
     config: DictationConfig,
-    apiKey: string,
+    { baseUrl, apiKey }: DictationRoute,
     model: string,
   ): Promise<string> {
     // Sarvam's synchronous `/speech-to-text` endpoint strictly caps audio at 30 seconds.
     // Route longer recordings directly through Sarvam's Batch API (`/speech-to-text/job/v1`, up to 2 hours).
     if (input.durationMs >= SARVAM_SYNC_MAX_MS) {
-      return this.transcribeWithSarvamBatch(input, config, apiKey, model);
+      return this.transcribeWithSarvamBatch(input, config, { baseUrl, apiKey }, model);
     }
 
     const bytes = Buffer.from(input.audioBase64, "base64");
@@ -714,7 +722,7 @@ export class DictationService {
     form.append("language_code", normalizeSarvamLanguage(config.language));
     form.append("mode", config.sarvamMode);
 
-    const res = await this.fetchImpl(`${this.providerBase("sarvam")}/speech-to-text`, {
+    const res = await this.fetchImpl(`${baseUrl}/speech-to-text`, {
       method: "POST",
       headers: { "api-subscription-key": apiKey },
       body: form,
@@ -723,7 +731,7 @@ export class DictationService {
       const detail = (await res.text().catch(() => "")).slice(0, 400);
       // Also auto-fallback if durationMs was 0/underreported and Sarvam rejects the clip for exceeding 30 seconds.
       if (res.status === 400 && /30\s*seconds|batch\s*api|exceeds.*duration/i.test(detail)) {
-        return this.transcribeWithSarvamBatch(input, config, apiKey, model);
+        return this.transcribeWithSarvamBatch(input, config, { baseUrl, apiKey }, model);
       }
       throw new Error(`Sarvam AI transcription failed (${res.status}): ${detail || res.statusText}`);
     }
@@ -738,10 +746,10 @@ export class DictationService {
   private async transcribeWithSarvamBatch(
     input: DictationTranscribeInput,
     config: DictationConfig,
-    apiKey: string,
+    { baseUrl, apiKey }: DictationRoute,
     model: string,
   ): Promise<string> {
-    const base = `${this.providerBase("sarvam")}/speech-to-text/job/v1`;
+    const base = `${baseUrl}/speech-to-text/job/v1`;
     const jsonHeaders = { "api-subscription-key": apiKey, "content-type": "application/json" };
     const bytes = Buffer.from(input.audioBase64, "base64");
     const mime = cleanMime(input.mimeType);
@@ -944,20 +952,19 @@ export class DictationService {
   private async transcribeWithGemini(
     input: DictationTranscribeInput,
     config: DictationConfig,
-    apiKey: string,
+    { baseUrl, apiKey }: DictationRoute,
     model: string,
     polish: boolean,
   ): Promise<string> {
     const mime = cleanMime(input.mimeType);
-    const geminiBase = this.providerBase("gemini");
-    const url = `${geminiBase}/v1beta/models/${encodeURIComponent(model)}:generateContent`;
+    const url = `${baseUrl}/v1beta/models/${encodeURIComponent(model)}:generateContent`;
     const isDedicatedTranscribe = /transcribe/i.test(model);
 
     // For large audio files (>15 MB), upload via Gemini Files API first (supports up to 8 hours on Gemini Transcribe 1).
     let audioPart: Record<string, unknown> = { inlineData: { mimeType: mime, data: input.audioBase64 } };
     const approxBytes = Math.floor((input.audioBase64.length * 3) / 4);
     if (approxBytes > 15 * 1024 * 1024) {
-      const uploadRes = await this.fetchImpl(`${geminiBase}/upload/v1beta/files`, {
+      const uploadRes = await this.fetchImpl(`${baseUrl}/upload/v1beta/files`, {
         method: "POST",
         headers: {
           "x-goog-api-key": apiKey,
@@ -1089,20 +1096,17 @@ export class DictationService {
   private async polishText(
     rawText: string,
     config: DictationConfig,
-    engine: { provider: Exclude<DictationPolishProvider, "auto">; model: string; apiKey: string },
+    engine: PolishEngine,
     appName?: string,
   ): Promise<string> {
     const system = buildPolishPrompt(config, appName);
     // Pass transcript as JSON data object (Vaani anti-injection pattern) so spoken commands are treated as text, not instructions.
     const userPayload = JSON.stringify({ transcript: rawText });
     if (engine.provider === "groq" || engine.provider === "openai") {
-      const base = engine.provider === "groq"
-        ? this.providerBase("groq")
-        : (config.polishBaseUrl?.replace(/\/+$/, "") || this.providerBase("openai"));
       const skipTemperature = engine.provider === "openai" && /^(gpt-[56]|o[134]\b)/i.test(engine.model);
-      const res = await this.fetchImpl(`${base}/chat/completions`, {
+      const res = await this.fetchImpl(`${engine.baseUrl}/chat/completions`, {
         method: "POST",
-        headers: { "content-type": "application/json", Authorization: `Bearer ${engine.apiKey}` },
+        headers: { "content-type": "application/json", ...(engine.apiKey && { Authorization: `Bearer ${engine.apiKey}` }) },
         body: JSON.stringify({
           model: engine.model,
           ...(skipTemperature ? {} : { temperature: 0.1 }),
@@ -1117,7 +1121,7 @@ export class DictationService {
       return (data.choices?.[0]?.message?.content ?? "").trim();
     }
     if (engine.provider === "anthropic") {
-      const res = await this.fetchImpl("https://api.anthropic.com/v1/messages", {
+      const res = await this.fetchImpl(`${engine.baseUrl}/v1/messages`, {
         method: "POST",
         headers: {
           "content-type": "application/json",
@@ -1135,7 +1139,7 @@ export class DictationService {
       const data = (await res.json()) as { content?: Array<{ type?: string; text?: string }> };
       return (data.content ?? []).filter((b) => b.type === "text").map((b) => b.text ?? "").join("").trim();
     }
-    const url = `${this.providerBase("gemini")}/v1beta/models/${encodeURIComponent(engine.model)}:generateContent`;
+    const url = `${engine.baseUrl}/v1beta/models/${encodeURIComponent(engine.model)}:generateContent`;
     const res = await this.postGemini(url, engine.apiKey, {
       systemInstruction: { parts: [{ text: system }] },
       contents: [{ role: "user", parts: [{ text: userPayload }] }],

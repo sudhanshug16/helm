@@ -3,6 +3,7 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { HelmCore } from "@helm/core";
+import type { DictationConfigPatch } from "@helm/protocol";
 import { ToolRegistry } from "../agents/tool-registry";
 import { SecretStore } from "../secrets";
 import {
@@ -380,6 +381,78 @@ describe("Helm Dictation service", () => {
     } finally {
       core.close();
     }
+  });
+
+  describe("a polish address the person typed", () => {
+    const POLISH_URL = "https://polish.other.example/v1";
+    const HUB = "https://hub.test/proxy/dictation";
+
+    /** Dictate once with every key this computer could have, and return each request's address and whole header set. */
+    async function dictate(opts: { config: DictationConfigPatch; hub: boolean; polishKey?: string; status?: number }) {
+      const core = new HelmCore({ path: ":memory:" });
+      try {
+        const calls: { url: string; auth: string | null; headers: string }[] = [];
+        const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
+          const headers = new Headers(init?.headers);
+          calls.push({ url: String(input), auth: headers.get("authorization"), headers: JSON.stringify([...headers]) });
+          if (String(input).endsWith("/audio/transcriptions")) return Response.json({ text: "ship it" });
+          return Response.json({ choices: [{ message: { content: "Ship it." } }] }, { status: opts.status ?? 200 });
+        }) as typeof fetch;
+        const secrets = new SecretStore(undefined, {});
+        secrets.set("openai_api_key", "sk-vault");
+        if (opts.polishKey) secrets.set("dictation_polish_api_key", opts.polishKey);
+        const svc = new DictationService({
+          core, secrets, env: { OPENAI_API_KEY: "hk_FROM_SHELL" }, fetch: fetchImpl, retryDelayMs: 1,
+          getHubProxyOverride: (p) => opts.hub ? { baseUrl: `${HUB}/${p}/v1`, apiKey: "hk_PERSON" } : undefined,
+        });
+        const { status } = svc.setConfig({ provider: "openai", ...opts.config });
+        const result = await svc.transcribe({ audioBase64: SAMPLE_AUDIO, mimeType: "audio/webm", durationMs: 1000 });
+        return { calls, result, status };
+      } finally {
+        core.close();
+      }
+    }
+
+    for (const polishProvider of ["openai", "auto"] as const) {
+      for (const hub of [true, false]) {
+        test(`gets neither the Hub's key nor OpenAI's (${polishProvider}, Hub ${hub ? "on" : "off"})`, async () => {
+          const { calls, result, status } = await dictate({ config: { polishProvider, polishBaseUrl: POLISH_URL }, hub });
+          expect(calls[0]).toMatchObject(hub
+            ? { url: `${HUB}/openai/v1/audio/transcriptions`, auth: "Bearer hk_PERSON" }
+            : { url: "https://api.openai.com/v1/audio/transcriptions", auth: "Bearer sk-vault" });
+          expect(calls).toHaveLength(2);
+          expect(calls[1]!.url).toBe(`${POLISH_URL}/chat/completions`);
+          expect(calls[1]!.headers).not.toMatch(/hk_|sk-|authorization/i);
+          expect(result.text).toBe("Ship it.");
+          expect(status.polishDetail).toContain("polish.other.example (no key)");
+        });
+      }
+    }
+
+    test("gets the key saved for it, and only that address does", async () => {
+      const { calls, status } = await dictate({ config: { polishBaseUrl: `${POLISH_URL}/` }, hub: true, polishKey: "own-polish-key" });
+      expect(calls.map(({ url, auth }) => ({ url, auth }))).toEqual([
+        { url: `${HUB}/openai/v1/audio/transcriptions`, auth: "Bearer hk_PERSON" },
+        { url: `${POLISH_URL}/chat/completions`, auth: "Bearer own-polish-key" },
+      ]);
+      expect(status.polishDetail).toContain("polish.other.example (own key)");
+    });
+
+    test("when it fails, the next engine is asked at its own address with its own key", async () => {
+      const { calls } = await dictate({ config: { polishBaseUrl: POLISH_URL }, hub: true, polishKey: "own-polish-key", status: 401 });
+      expect(calls.length).toBeGreaterThan(2);
+      for (const call of calls) {
+        const toHub = call.url.startsWith(`${HUB}/`);
+        expect(call.headers.includes("hk_PERSON")).toBe(toHub);
+        expect(call.headers.includes("own-polish-key")).toBe(call.url.startsWith(`${POLISH_URL}/`));
+      }
+    });
+
+    test("OpenAI's own address counts as no address: the Hub or OpenAI polishes as usual", async () => {
+      const config = { polishBaseUrl: "https://api.openai.com/v1/" };
+      expect((await dictate({ config, hub: true })).calls[1]).toMatchObject({ url: `${HUB}/openai/v1/chat/completions`, auth: "Bearer hk_PERSON" });
+      expect((await dictate({ config, hub: false })).calls[1]).toMatchObject({ url: "https://api.openai.com/v1/chat/completions", auth: "Bearer sk-vault" });
+    });
   });
 
   test("Gemini Transcribe 1 sends native audioTranscriptionConfig (SMART/VERBATIM + customVocabulary)", async () => {

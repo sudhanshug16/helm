@@ -28,6 +28,7 @@ import {
 import {
   DEFAULT_DICTATION_POLISH_PROMPT,
   DictationConfig,
+  DICTATION_POLISH_KEY_SECRET,
   dictationShortcut,
   type DictationConfigPatch,
   type DictationHistoryEntry,
@@ -578,14 +579,15 @@ export function DictationSettings() {
     void action.run(() => savePatch({ shortcut }, `Hotkey set to ${formatAcceleratorLabel(shortcut, isMac)}`));
   };
 
-  const saveSecretKey = async (secretName: string, providerId: DictationProvider) => {
+  const saveSecretKey = async (secretName: string, providerId?: DictationProvider) => {
     const val = (keyDrafts[secretName] ?? "").trim();
     if (!val) return;
     setSavingKey(secretName);
     try {
       await callSystem("secrets.set", { name: secretName, value: val });
       setKeyDrafts((prev) => ({ ...prev, [secretName]: "" }));
-      await savePatch({ provider: providerId }, `Saved ${secretName} & selected ${providerId}`);
+      if (providerId) await savePatch({ provider: providerId }, `Saved ${secretName} & selected ${providerId}`);
+      else notify(`Saved ${secretName}`);
       await refresh();
     } catch (e) {
       notify(errorText(e));
@@ -1135,6 +1137,29 @@ export function DictationSettings() {
                   </div>
                 </label>
               </div>
+              {config.polishBaseUrl && (
+                <label className="flex flex-col gap-1 text-xs">
+                  <span className="text-fg-2">Key for that URL (optional). Your OpenAI and Hub keys are never sent to it.</span>
+                  <div className="flex gap-1.5">
+                    <input
+                      type="password"
+                      className="field h-7 min-w-0 flex-1 font-mono text-2xs"
+                      placeholder={`Paste ${DICTATION_POLISH_KEY_SECRET}`}
+                      value={keyDrafts[DICTATION_POLISH_KEY_SECRET] ?? ""}
+                      onChange={(e) => setKeyDrafts((prev) => ({ ...prev, [DICTATION_POLISH_KEY_SECRET]: e.target.value }))}
+                      onKeyDown={(e) => { if (e.key === "Enter") void saveSecretKey(DICTATION_POLISH_KEY_SECRET); }}
+                    />
+                    <button
+                      type="button"
+                      className="btn btn-sm h-7"
+                      disabled={savingKey === DICTATION_POLISH_KEY_SECRET || !(keyDrafts[DICTATION_POLISH_KEY_SECRET] ?? "").trim()}
+                      onClick={() => void saveSecretKey(DICTATION_POLISH_KEY_SECRET)}
+                    >
+                      <KeyRound size={11} /> Save
+                    </button>
+                  </div>
+                </label>
+              )}
 
               <div className="flex items-center justify-between pt-1">
                 <button type="button" className="text-xs text-fg-2 hover:text-fg" onClick={() => setPromptEditorOpen((v) => !v)}>
