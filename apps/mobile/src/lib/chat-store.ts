@@ -41,30 +41,63 @@ export interface ChatRows {
 
 export interface Ahead { cursor: SyncCursor; since: number }
 
-/** Chats on the phone's disk: threads, messages, the last run of each thread, how far they are synced, and unsent messages. */
-export class ChatStore {
-  private readonly sql: Sql;
-  /** False when nothing can be kept, so chats must come from the pod each time. */
-  readonly durable: boolean;
+const reason = (error: unknown) => error instanceof Error ? error.message : String(error);
+const isDamage = (error: unknown) => /malformed|not a database/i.test(reason(error));
 
-  constructor(sql: Sql | undefined, now = Date.now()) {
+/**
+ * Chats on the phone's disk: threads, messages, the last run of each thread, how far they are synced, and unsent messages.
+ *
+ * Any page of the file can be damaged, and much of it is read while the app starts, which must not fail for it. So a read
+ * that fails is not an error here: from then on this is a store that keeps nothing. Unsent messages are kept as long as
+ * their own table can be used.
+ */
+export class ChatStore {
+  private readonly sql: { chats: Sql; unsent: Sql };
+
+  constructor(sql: Sql = NO_SQL, now = Date.now()) {
+    this.sql = { chats: sql, unsent: sql };
     try {
-      sql?.exec(SCHEMA);
-      sql?.run("DELETE FROM messages WHERE created_at < ?", [new Date(now - KEEP_DAYS * 86_400_000).toISOString()]);
-      sql?.run("UPDATE threads SET paged = 0 WHERE paged = 1 AND NOT EXISTS (SELECT 1 FROM messages WHERE thread_id = threads.id)", []);
+      sql.exec(SCHEMA);
+      sql.run("DELETE FROM messages WHERE created_at < ?", [new Date(now - KEEP_DAYS * 86_400_000).toISOString()]);
+      sql.run("UPDATE threads SET paged = 0 WHERE paged = 1 AND NOT EXISTS (SELECT 1 FROM messages WHERE thread_id = threads.id)", []);
     } catch (error) {
-      // Damaged, or the phone is full. This runs while the app starts, which must not fail for it.
-      console.warn("Helm chats are not kept on this phone:", error instanceof Error ? error.message : error);
-      sql = undefined;
+      // Damaged, or the phone is full.
+      this.giveUp("chats", error);
     }
-    this.sql = sql ?? NO_SQL;
-    this.durable = sql !== undefined;
+  }
+
+  /** False when nothing can be kept, so chats must come from the pod each time. It can become false at any call. */
+  get durable(): boolean {
+    return this.sql.chats !== NO_SQL;
+  }
+
+  private giveUp(part: "chats" | "unsent", error: unknown) {
+    console.warn(`Helm ${part === "chats" ? "chats" : "unsent messages"} are not kept on this phone:`, reason(error));
+    this.sql[part] = NO_SQL;
+  }
+
+  private read<T>(sql: string, params: readonly Value[] = [], part: "chats" | "unsent" = "chats"): T[] {
+    try {
+      return this.sql[part].all<{ json: string }>(sql, params).map((row) => JSON.parse(row.json) as T);
+    } catch (error) {
+      this.giveUp(part, error);
+      return [];
+    }
+  }
+
+  /** Throws when the phone is full, say, but not for a damaged file: trying again would not help. */
+  private write(task: (sql: Sql) => void, part: "chats" | "unsent" = "chats"): void {
+    try {
+      task(this.sql[part]);
+    } catch (error) {
+      if (!isDamage(error)) throw error;
+      this.giveUp(part, error);
+    }
   }
 
   /** What this phone holds, as `threads.changes` takes it. It leaves out what came from a pod that was behind: see `ahead`. */
   cursor(): SyncCursor | undefined {
-    const row = this.sql.all<{ value: string }>("SELECT value FROM meta WHERE key = 'cursor'")[0];
-    return row && JSON.parse(row.value) as SyncCursor;
+    return this.read<SyncCursor>("SELECT value AS json FROM meta WHERE key = 'cursor'")[0];
   }
 
   /**
@@ -72,21 +105,16 @@ export class ChatStore {
    * was meanwhile: see `ChatSync`.
    */
   ahead(): Ahead | undefined {
-    const row = this.sql.all<{ value: string }>("SELECT value FROM meta WHERE key = 'ahead'")[0];
-    return row && JSON.parse(row.value) as Ahead;
+    return this.read<Ahead>("SELECT value AS json FROM meta WHERE key = 'ahead'")[0];
   }
 
   /** Forgets `ahead`, and with it whatever the phone holds beyond `behind`, so that it comes again. */
   settle(behind: SyncCursor): void {
     const cursor = Object.fromEntries(Object.entries(this.cursor() ?? {}).map(([podId, seq]) => [podId, Math.min(seq, behind[podId] ?? seq)]));
-    this.sql.tx(() => {
-      this.sql.run("DELETE FROM meta WHERE key = 'ahead'", []);
-      this.setMeta("cursor", cursor);
-    });
-  }
-
-  private setMeta(key: "cursor" | "ahead", value: SyncCursor | Ahead) {
-    this.sql.run("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", [key, JSON.stringify(value)]);
+    this.write((sql) => sql.tx(() => {
+      sql.run("DELETE FROM meta WHERE key = 'ahead'", []);
+      setMeta(sql, "cursor", cursor);
+    }));
   }
 
   /**
@@ -94,10 +122,10 @@ export class ChatStore {
    * from a pod that lacks something the phone has, so a thread it last saw earlier than the phone did is not taken.
    */
   save(rows: ChatRows, { cursor, ahead, replace, behind }: { cursor?: SyncCursor; ahead?: Ahead; replace?: boolean; behind?: boolean } = {}): void {
-    this.sql.tx(() => {
-      if (replace) this.dropChats();
+    this.write((sql) => sql.tx(() => {
+      if (replace) dropChats(sql);
       for (const thread of rows.threads ?? []) {
-        this.sql.run(
+        sql.run(
           `INSERT INTO threads (id, status, unread, updated_at, json) VALUES (?, ?, ?, ?, ?)
            ON CONFLICT(id) DO UPDATE SET status = excluded.status, unread = excluded.unread, updated_at = excluded.updated_at, json = excluded.json
            ${behind ? "WHERE excluded.updated_at >= threads.updated_at" : ""}`,
@@ -106,81 +134,81 @@ export class ChatStore {
       }
       for (const message of rows.messages ?? []) {
         const kept = { ...message, toolCalls: message.toolCalls.map((call) => previewToolCall(call, TOOL_PREVIEW_REQUEST_CHARS)) };
-        this.sql.run("INSERT OR REPLACE INTO messages (id, thread_id, created_at, json) VALUES (?, ?, ?, ?)",
+        sql.run("INSERT OR REPLACE INTO messages (id, thread_id, created_at, json) VALUES (?, ?, ?, ?)",
           [message.id, message.threadId, message.createdAt, JSON.stringify(kept)]);
       }
       for (const run of rows.runs ?? []) {
         if (isLastRun(this.run(run.threadId), run)) {
-          this.sql.run("INSERT OR REPLACE INTO runs (thread_id, json) VALUES (?, ?)", [run.threadId, JSON.stringify(run)]);
+          sql.run("INSERT OR REPLACE INTO runs (thread_id, json) VALUES (?, ?)", [run.threadId, JSON.stringify(run)]);
         }
       }
-      if (cursor) this.setMeta("cursor", cursor);
-      if (ahead) this.setMeta("ahead", ahead);
-    });
+      if (cursor) setMeta(sql, "cursor", cursor);
+      if (ahead) setMeta(sql, "ahead", ahead);
+    }));
   }
 
   /** Stores the newest page of a chat. From then on changes keep its history without gaps. */
   savePage(threadId: ThreadId, messages: readonly ThreadMessage[]): void {
     this.save({ messages });
-    this.sql.run("UPDATE threads SET paged = 1 WHERE id = ?", [threadId]);
+    this.write((sql) => sql.run("UPDATE threads SET paged = 1 WHERE id = ?", [threadId]));
   }
 
   /** Newest first, like `threads.list`. */
   threads(status: ThreadStatus, limit: number): Thread[] {
-    return this.parse<Thread>("SELECT json FROM threads WHERE status = ? ORDER BY updated_at DESC, id DESC LIMIT ?", [status, limit]);
+    return this.read<Thread>("SELECT json FROM threads WHERE status = ? ORDER BY updated_at DESC, id DESC LIMIT ?", [status, limit]);
   }
 
   thread(id: string): Thread | undefined {
-    return this.parse<Thread>("SELECT json FROM threads WHERE id = ?", [id])[0];
+    return this.read<Thread>("SELECT json FROM threads WHERE id = ?", [id])[0];
   }
 
   /** Newest first, like `threads.messages`. */
   messages(threadId: string, limit = SHOWN): ThreadMessage[] {
-    return this.parse<ThreadMessage>("SELECT json FROM messages WHERE thread_id = ? ORDER BY created_at DESC, id DESC LIMIT ?", [threadId, limit]);
+    return this.read<ThreadMessage>("SELECT json FROM messages WHERE thread_id = ? ORDER BY created_at DESC, id DESC LIMIT ?", [threadId, limit]);
   }
 
   run(threadId: string): AgentRun | undefined {
-    return this.parse<AgentRun>("SELECT json FROM runs WHERE thread_id = ?", [threadId])[0];
+    return this.read<AgentRun>("SELECT json FROM runs WHERE thread_id = ?", [threadId])[0];
   }
 
   runs(): AgentRun[] {
-    return this.parse<AgentRun>("SELECT json FROM runs", []);
+    return this.read<AgentRun>("SELECT json FROM runs");
   }
 
   /** Active chats whose messages are not here yet: every unread one, then the `recent` newest. */
   unpaged(recent: number): ThreadId[] {
-    return this.sql.all<{ id: ThreadId }>(
-      `SELECT id FROM threads WHERE paged = 0 AND status = 'active' AND (unread > 0
+    return this.read<Thread>(
+      `SELECT json FROM threads WHERE paged = 0 AND status = 'active' AND (unread > 0
          OR id IN (SELECT id FROM threads WHERE status = 'active' ORDER BY updated_at DESC, id DESC LIMIT ?))
-       ORDER BY unread > 0 DESC, updated_at DESC`, [recent]).map((row) => row.id);
+       ORDER BY unread > 0 DESC, updated_at DESC`, [recent]).map((thread) => thread.id);
   }
 
   /** Forgets every chat (not unsent messages): the phone has no pod any more. */
   clear(): void {
-    this.sql.tx(() => this.dropChats());
-  }
-
-  private dropChats() {
-    for (const table of ["threads", "messages", "runs", "meta"]) this.sql.run(`DELETE FROM ${table}`, []);
+    this.write((sql) => sql.tx(() => dropChats(sql)));
   }
 
   /* Unsent messages (see `ChatOutbox`), oldest first. */
 
   outbox(): OutboxEntry[] {
-    return this.parse<OutboxEntry>("SELECT json FROM outbox ORDER BY id", []);
+    return this.read<OutboxEntry>("SELECT json FROM outbox ORDER BY id", [], "unsent");
   }
 
   putOutbox(entry: OutboxEntry): void {
-    this.sql.run("INSERT OR REPLACE INTO outbox (id, json) VALUES (?, ?)", [entry.id, JSON.stringify(entry)]);
+    this.write((sql) => sql.run("INSERT OR REPLACE INTO outbox (id, json) VALUES (?, ?)", [entry.id, JSON.stringify(entry)]), "unsent");
   }
 
   removeOutbox(id: string): void {
-    this.sql.run("DELETE FROM outbox WHERE id = ?", [id]);
+    this.write((sql) => sql.run("DELETE FROM outbox WHERE id = ?", [id]), "unsent");
   }
+}
 
-  private parse<T>(sql: string, params: readonly Value[]): T[] {
-    return this.sql.all<{ json: string }>(sql, params).map((row) => JSON.parse(row.json) as T);
-  }
+function setMeta(sql: Sql, key: "cursor" | "ahead", value: SyncCursor | Ahead) {
+  sql.run("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", [key, JSON.stringify(value)]);
+}
+
+function dropChats(sql: Sql) {
+  for (const table of ["threads", "messages", "runs", "meta"]) sql.run(`DELETE FROM ${table}`, []);
 }
 
 /** Whether `run` is what a chat shows as its last run, given the one it shows now. Run ids sort by when they were made. */

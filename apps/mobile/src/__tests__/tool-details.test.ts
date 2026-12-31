@@ -9,7 +9,8 @@ import { TOOL_BUDGET_CHARS } from "../lib/tool-preview";
 // A real daemon and the real screen: slow on a busy machine, so wait longer than the usual 5 seconds before failing.
 setDefaultTimeout(30_000);
 
-const { pod } = await import("../lib/helm");
+const { pod, streamStore } = await import("../lib/helm");
+const { HelmCore: Core } = await import("../../../../packages/core/src/index");
 const { ThreadConversation } = await import("../components/ThreadConversation");
 
 interface TestDaemon { url: string; stop(): Promise<void>; daemon: { core: HelmCore; hub: { publish(event: unknown): unknown } } }
@@ -184,4 +185,28 @@ test("a pod that predates the budget sends every value, and no row needs a reque
     await shows("old output A");
     expect(sentOf("threads.message")).toEqual([]);
   } finally { globalThis.fetch = outer; }
+});
+
+test("a reply that reached the pod in one large pull shows in the open chat", async () => {
+  await openChat();
+  streamStore.start();
+  const { core } = daemon.daemon;
+  const cloud = new Core();
+  try {
+    const threadId = core.listThreads({ limit: 1 }).items[0]!.id;
+    cloud.pullFrom(core);
+    // The run's progress, and then its answer: over the number of ops that come with events.
+    for (let i = 0; i < 60; i++) cloud.retitleThread(threadId, `Title ${i}`);
+    cloud.replyToThread(threadId, { content: "answer from the other machine", authorType: "agent", authorId: "agt" });
+    core.applyRemoteOps(cloud.exportOpsPage(core.getSyncCursor(), 500).ops);
+    await shows("answer from the other machine");
+    // The first sync downloads whole chats, a later one only what changed.
+    for (let i = 0; i < 60; i++) cloud.retitleThread(threadId, `Again ${i}`);
+    cloud.replyToThread(threadId, { content: "and one more", authorType: "agent", authorId: "agt" });
+    core.applyRemoteOps(cloud.exportOpsPage(core.getSyncCursor(), 500).ops);
+    await shows("and one more");
+  } finally {
+    streamStore.stop();
+    cloud.close();
+  }
 });

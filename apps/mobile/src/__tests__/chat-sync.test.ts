@@ -180,6 +180,40 @@ test("a pod of another mesh replaces every chat", async () => {
   expect(titles(t.store)).not.toContain("Mine");
 });
 
+test("messages that came to the pod without events are handed on with the sync that brings them, and live ones at once", async () => {
+  const [laptop, cloud] = [newCore(), newCore()];
+  const thread = laptop.createThread({ title: "Shared", kind: "side_chat" });
+  mesh(laptop, cloud);
+  const t = phone(laptop);
+  await t.catchUp();
+  const arrived: string[] = [];
+  const off = t.sync.onMessages((messages) => arrived.push(...messages.map((message) => message.content)));
+  say(cloud, thread.id, "the reply");
+  mesh(laptop, cloud);
+  await t.catchUp();
+  await t.catchUp();
+  expect(arrived).toEqual(["the reply"]);
+  t.emit({ type: "message.created", message: say(laptop, thread.id, "live") });
+  expect(arrived).toEqual(["the reply", "live"]);
+  off();
+  t.emit({ type: "message.created", message: say(laptop, thread.id, "after leaving") });
+  expect(arrived).toHaveLength(2);
+});
+
+test("a file that turns out to be damaged during a sync: the chats come from the pod, and it doesn't ask for ever", async () => {
+  const core = newCore();
+  for (let i = 0; i < 3; i++) core.createThread({ title: `T${i}`, kind: "side_chat" });
+  const sql = openSql();
+  const t = phone(core, sql);
+  t.hooks.onPage = (page) => {
+    page.more = true;
+    sql.tx = () => { throw new Error("database disk image is malformed"); };
+  };
+  const page = await t.sync.rpc("threads.list", { status: "active", limit: 10 });
+  expect(page.items.map((thread) => thread.title).sort()).toEqual(expect.arrayContaining(["T0", "T1", "T2"]));
+  expect(t.methods()).toEqual(["threads.changes", "threads.list"]);
+});
+
 test("live events are stored at once; removing the last pod removes its chats", async () => {
   const core = newCore();
   const t = phone(core);

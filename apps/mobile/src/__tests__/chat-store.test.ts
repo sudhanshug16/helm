@@ -1,9 +1,11 @@
 import { afterEach, expect, test } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { Database } from "bun:sqlite";
+import { closeSync, mkdtempSync, openSync, rmSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { newId, type ThreadId } from "@helm/protocol";
 import { ChatStore } from "../lib/chat-store";
+import { HelmStreamStore } from "../lib/stream-store";
 import { messageFixture, runFixture, threadFixture } from "./helpers/fixtures";
 import { openSql } from "./helpers/sql";
 
@@ -110,4 +112,50 @@ test("a damaged file doesn't stop the app: nothing is kept", () => {
   expect(store.durable).toBe(false);
   store.save({ threads: [threadFixture()] }, { cursor: { pod_a: 1 } });
   expect(store.threads("active", 10)).toEqual([]);
+});
+
+test("damage anywhere in the file doesn't stop the app, now or later, and unsent messages outlive it unless it hit them", () => {
+  const dir = mkdtempSync(join(tmpdir(), "helm-phone-"));
+  dirs.push(dir);
+  const make = (path: string) => {
+    const sql = openSql(path);
+    const store = new ChatStore(sql, NOW);
+    for (let i = 0; i < 40; i++) {
+      const thread = threadFixture({ updatedAt: at(i) });
+      store.save({ threads: [thread], messages: [messageFixture({ threadId: thread.id, createdAt: at(i) })], runs: [runFixture({ threadId: thread.id })] }, { cursor: { pod_a: i + 1 } });
+      store.putOutbox({ id: newId("message"), threadId: thread.id, content: "unsent", files: [], createdAt: at(i), state: "waiting" });
+    }
+    sql.close();
+    const db = new Database(path);
+    const parts = db.query("SELECT name, tbl_name AS part, rootpage AS page FROM sqlite_master WHERE rootpage > 0").all() as { name: string; part: string; page: number }[];
+    const { page_size: size } = db.query("PRAGMA page_size").get() as { page_size: number };
+    db.close();
+    return { parts, size };
+  };
+  const { parts } = make(join(dir, "whole.db"));
+  expect(new Set(parts.map(({ part }) => part))).toEqual(new Set(["meta", "threads", "messages", "runs", "outbox"]));
+  for (const { name, part } of parts) {
+    const path = join(dir, `${name}.db`);
+    const { parts, size } = make(path);
+    const file = openSync(path, "r+");
+    writeSync(file, new Uint8Array(size).fill(0xff), 0, size, (parts.find((other) => other.name === name)!.page - 1) * size);
+    closeSync(file);
+
+    // What the app does while it loads.
+    const store = new ChatStore(openSql(path), NOW);
+    const pod = { getSnapshot: () => ({ revision: 1, state: "offline", streaming: false }) };
+    new HelmStreamStore(pod as never, undefined, undefined, () => store.cursor() && { threads: store.threads("active", 100), runs: store.runs() });
+    const unsent = store.outbox().length;
+    // And then with what a pod sends, for a chat it has and for a new one.
+    const thread = threadFixture();
+    store.save({ threads: [thread], messages: [messageFixture({ threadId: thread.id })], runs: [runFixture({ threadId: thread.id })] }, { cursor: { pod_a: 99 } });
+    store.savePage(thread.id, []);
+    store.messages(thread.id);
+    store.unpaged(20);
+    store.settle({ pod_a: 1 });
+    store.clear();
+    store.putOutbox({ id: newId("message"), threadId: thread.id, content: "later", files: [], createdAt: at(1), state: "waiting" });
+    if (part !== "outbox") expect([name, unsent, store.outbox().length]).toEqual([name, 40, 41]);
+    else expect([name, store.durable]).toEqual([name, true]);
+  }
 });

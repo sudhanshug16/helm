@@ -7,7 +7,7 @@ import {
 } from "./ThreadPrimitives";
 import { Banner, Button, EmptyState, useUi } from "./ui";
 import { canUseFiles } from "../lib/device-files";
-import { chats, errorText, outbox, streamStore, useHelm, useOutbox, usePodNames, useThreadLive } from "../lib/helm";
+import { chats, chatSync, errorText, outbox, streamStore, useHelm, useOutbox, usePodNames, useThreadLive } from "../lib/helm";
 import type { LocalFile, OutboxEntry } from "../lib/outbox";
 import { resolveMobilePodLabel, type LiveStream } from "../lib/stream-store";
 import { useThemeColors } from "../lib/theme";
@@ -87,12 +87,10 @@ export function ThreadConversation({ threadId, roleName, topContent, readOnly = 
     return () => { active = false; };
   }, [connection.revision, connection.streaming, live, pod, threadId]);
 
-  useEffect(() => pod.onEvent((event) => {
-    if (event.type === "message.created" && event.message.threadId === threadId) {
-      const message = event.message;
-      setMessages((current) => mergeMessages(current, [message]));
-    }
-  }), [pod, threadId]);
+  useEffect(() => chatSync.onMessages((arrived) => {
+    const here = arrived.filter((message) => message.threadId === threadId);
+    if (here.length) setMessages((current) => mergeMessages(current, here));
+  }), [threadId]);
 
   const newestId = messages[0]?.id;
   useEffect(() => {

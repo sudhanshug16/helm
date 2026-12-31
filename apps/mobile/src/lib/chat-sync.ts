@@ -1,4 +1,4 @@
-import type { AgentRun, HelmStreamEvent, RpcInput, RpcMethod, RpcOutput, SyncCursor, ThreadStatus } from "@helm/protocol";
+import type { AgentRun, HelmStreamEvent, RpcInput, RpcMethod, RpcOutput, SyncCursor, ThreadMessage, ThreadStatus } from "@helm/protocol";
 import type { ChatStore } from "./chat-store";
 import { PodRpcError, type PodClient } from "./pod-client";
 import type { StreamPod } from "./stream-store";
@@ -21,6 +21,7 @@ export class ChatSync implements StreamPod {
   private behind = false;
   private prefetching?: Promise<void>;
   private off?: () => void;
+  private readonly messageListeners = new Set<(messages: readonly ThreadMessage[]) => void>();
 
   constructor(
     private readonly pod: SyncPod,
@@ -32,14 +33,26 @@ export class ChatSync implements StreamPod {
   getSnapshot = () => this.pod.getSnapshot();
   subscribe = (listener: () => void) => this.pod.subscribe(listener);
   onEvent = (listener: (event: HelmStreamEvent) => void) => this.pod.onEvent(listener);
+  /** Every message that reaches the phone: a pod sends no event for one that came to it in a large batch, but the next sync brings it. */
+  onMessages = (listener: (messages: readonly ThreadMessage[]) => void) => {
+    this.messageListeners.add(listener);
+    const off = this.pod.onEvent((event) => { if (event.type === "message.created") listener([event.message]); });
+    return () => {
+      this.messageListeners.delete(listener);
+      off();
+    };
+  };
   callSystem: PodClient["callSystem"] = (method, input, signal) => this.pod.callSystem(method, input, signal);
 
   async rpc<M extends RpcMethod>(method: M, input: RpcInput<M>): Promise<RpcOutput<M>> {
-    if (method !== "threads.list" || !this.store.durable) return this.pod.rpc(method, input);
-    await this.sync();
-    const { status = "active", limit = 100 } = input as { status?: ThreadStatus; limit?: number };
-    const items = this.store.threads(status, limit + 1);
-    return { items: items.slice(0, limit), ...(items.length > limit && { nextCursor: "more" }) } as RpcOutput<M>;
+    if (method === "threads.list" && this.store.durable) {
+      await this.sync();
+      const { status = "active", limit = 100 } = input as { status?: ThreadStatus; limit?: number };
+      const items = this.store.threads(status, limit + 1);
+      // Unless the store turned out to be damaged.
+      if (this.store.durable) return { items: items.slice(0, limit), ...(items.length > limit && { nextCursor: "more" }) } as RpcOutput<M>;
+    }
+    return this.pod.rpc(method, input);
   }
 
   start() {
@@ -116,7 +129,8 @@ export class ChatSync implements StreamPod {
    */
   private async pull(): Promise<void> {
     const { revision } = this.pod.getSnapshot();
-    for (let more = true; more;) {
+    // Without a store there is no cursor, and each page would be the first.
+    for (let more = true; more && this.store.durable;) {
       const ahead = this.store.ahead();
       const cursor = ahead?.cursor ?? this.store.cursor();
       const page = await this.pod.rpc("threads.changes", {
@@ -132,9 +146,14 @@ export class ChatSync implements StreamPod {
       this.store.save(page, {
         behind, replace: page.full, ...(behind ? { ahead: { cursor: page.cursor, since: ahead?.since ?? Date.now() } } : { cursor: page.cursor }),
       });
+      this.handOn(page.messages);
       this.onRuns(page.runs.filter((run) => this.store.run(run.threadId)?.id === run.id));
       more = page.more;
     }
+  }
+
+  private handOn(messages: readonly ThreadMessage[]) {
+    if (messages.length) this.messageListeners.forEach((listener) => listener(messages));
   }
 
   /** Best effort: whatever is missing is downloaded when its chat is opened, or after the next sync. */
@@ -153,7 +172,9 @@ export class ChatSync implements StreamPod {
           throw error;
         });
         if (this.pod.getSnapshot().revision !== revision) return;
-        if (page) this.store.savePage(threadId, page.items);
+        if (!page) continue;
+        this.store.savePage(threadId, page.items);
+        this.handOn(page.items);
       }
     } catch {
       // Offline again.

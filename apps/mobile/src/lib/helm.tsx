@@ -29,7 +29,7 @@ const outbox = new ChatOutbox(pod, chats, outboxFiles(pod));
 const dictation = new DictationController(pod, bridge);
 let initialized: Promise<void> | undefined;
 
-export { pod, bridge, chats, outbox, streamStore, dictation };
+export { pod, bridge, chats, chatSync, outbox, streamStore, dictation };
 export const errorText = (error: unknown) => error instanceof Error ? error.message : "Something went wrong";
 
 /* ------------------------------------------------------------------------ */
