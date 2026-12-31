@@ -123,3 +123,26 @@ test("a named microphone is chosen by name, stays when the devices change, and o
   await expect(answerAppCall("microphone.set", { setup: home })).rejects.toThrow("no longer here");
   expect((await answerAppCall("microphone.forget", { setup: again.setups[0]!.id }) as MicrophoneChoice).setups).toEqual([]);
 });
+
+test("a check for updates says what there is, and keeps it for the menu and the settings", async () => {
+  const before = useHelmStore.getState(), status = (latestVersion?: string, desktopPlatforms?: string[]) => ({ repo: "a/b", autoUpdate: false, pods: [], clients: [], ...(latestVersion && { latestVersion }), ...(desktopPlatforms && { desktopPlatforms }) });
+  let answer: unknown; const asked: unknown[] = [];
+  useHelmStore.setState({ updateClient: { clientId: "c", clientKind: "desktop", version: "0.2.1", platform: "darwin-arm64", canSelfUpdate: true } as never, callSystem: (async (method: string) => { asked.push(method); return answer; }) as never });
+  const check = async (next: unknown) => { answer = next; return answerAppCall("update.check", {}); };
+  expect(await check(status("0.2.1"))).toEqual({ latest: "0.2.1", newer: false, fits: false });
+  expect(await check(status("0.2.2"))).toEqual({ latest: "0.2.2", newer: true, fits: true });
+  expect(useHelmStore.getState().updateStatus?.latestVersion).toBe("0.2.2");
+  expect(await check(status("0.2.3", ["linux-x64"]))).toEqual({ latest: "0.2.3", newer: true, fits: false });
+  expect(new Set(asked)).toEqual(new Set(["system.update_check"]));
+  useHelmStore.setState({ updateClient: before.updateClient, updateStatus: before.updateStatus });
+});
+
+test("Mark All as Read leaves a chat alone that waits for an answer", async () => {
+  const before = useHelmStore.getState(), thread = (id: string) => ({ id, title: id, status: "active", kind: "side_chat", unreadCount: 1, updatedAt: "2026-01-01" });
+  const calls: unknown[] = [];
+  useHelmStore.setState({ threads: [thread("a"), thread("b"), thread("w")] as never, secretRequests: [{ status: "pending", threadId: "w", title: "Key" }] as never, bulkUpdateThreads: (async (...input: unknown[]) => { calls.push(input); return { updated: 2, threadIds: [] }; }) as never });
+  await answerAppCall("news.read", {});
+  expect(calls).toEqual([[["b", "a"], "mark_read"]]);
+  useHelmStore.setState({ threads: [] }); await answerAppCall("news.read", {}); expect(calls).toHaveLength(1);
+  useHelmStore.setState({ threads: before.threads, secretRequests: before.secretRequests, bulkUpdateThreads: before.bulkUpdateThreads });
+});

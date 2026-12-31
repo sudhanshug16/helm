@@ -6,7 +6,8 @@
  * that is never shown (`src/background.ts`) records and talks to helmd for the hotkeys.
  */
 import { flushMainSentry, initMainSentry } from "./sentry";
-import type { AppUpdate, DesktopArdiaStatus } from "../src/lib/desktop-bridge";
+import type { AppUpdate, DesktopArdiaStatus, UpdateCheck } from "../src/lib/desktop-bridge";
+import type { NewsItem } from "../src/lib/attention";
 import { placeUrl, type HelmPlace } from "../src/lib/places-url";
 import type { SetupAction } from "../src/lib/setup-state";
 import { hasModifier, isSingleModifierShortcut } from "../src/lib/shortcut-recorder";
@@ -20,7 +21,7 @@ import { join } from "node:path";
 import { EVENTS, IPC } from "./channels";
 import { AppLinkClient, type AppCallHandlers } from "./app-link";
 import { ArdiaSetup, ardiaRuns, findArdiaApp, hasArdia, openArdiaCommand, runOpenCommand } from "./ardia-setup";
-import { ArdiaTray } from "./ardia-tray";
+import { ArdiaTray, CHECK_FAILED, updateNotice } from "./ardia-tray";
 import { ClipPanel } from "./clip-panel";
 import { ClipsManager } from "./clips";
 import { deepLinkFromArgv, normalizeDeepLink, registerHelmProtocol } from "./deep-links";
@@ -62,7 +63,7 @@ let appLink: AppLinkClient | undefined;
 let setup: SetupController | undefined;
 let quitting = false;
 /** Chats with something new, and questions for a secret. */
-let unread = 0;
+let news: NewsItem[] = [];
 /** A newer Helm that can be installed from the menu bar item. */
 let update: AppUpdate | undefined;
 /** An update is being installed: no new recording until the restart. */
@@ -246,7 +247,7 @@ function createPage(): BrowserWindow {
     // A recording ends with the page: give Escape and the display's sleep back, and take the pill away.
     dictationManager?.updateHud({ phase: "idle", level: 0, durationMs: 0 });
     clipsManager?.updateHud({ phase: "idle" });
-    unread = 0;
+    news = [];
     update = undefined;
     tray?.refresh();
     for (const answer of pageAnswers.values()) answer({ ok: false, error: "Helm had to start its recorder again. Try once more." });
@@ -374,6 +375,24 @@ const notices = new Notices({
 });
 const notice = (text: string, at?: HelmPlace) => notices.show(text, at);
 
+let checkingForUpdate = false;
+/** The menu closes on the click, so the answer comes as a notice. */
+async function checkForUpdate(): Promise<void> {
+  if (checkingForUpdate) return;
+  checkingForUpdate = true;
+  tray?.refresh();
+  try {
+    // helmd itself gives up after half a minute.
+    notice(updateNotice(await askPage("update.check", {}, 40_000) as UpdateCheck, app.getVersion()), { place: "settings", tab: "updates" });
+  } catch (error) {
+    diag.warn("app", "update check failed", { error: error instanceof Error ? error.message : String(error) });
+    notice(CHECK_FAILED, { place: "settings", tab: "updates" });
+  } finally {
+    checkingForUpdate = false;
+    tray?.refresh();
+  }
+}
+
 /** Memory of the app's own processes. */
 function captureMemorySnapshot() {
   const known = webContents.getAllWebContents().flatMap((contents) => {
@@ -406,11 +425,13 @@ function registerIpc(): void {
     update = next && typeof next.version === "string" ? { version: next.version.slice(0, 40), installing: next.installing === true } : undefined;
     tray?.refresh();
   });
-  ipcMain.on(IPC.appBadge, (event, count) => {
-    if (!fromPage(event) || !Number.isSafeInteger(count) || count === unread) return;
-    unread = Math.max(0, count);
+  ipcMain.on(IPC.appNews, (event, items) => {
+    if (!fromPage(event) || !Array.isArray(items)) return;
+    news = items.slice(0, 500).flatMap((item): NewsItem[] => (item?.kind === "new" || item?.kind === "waiting") && typeof item.title === "string"
+      && (item.id === undefined || /^[\w-]{1,100}$/.test(String(item.id))) ? [{ kind: item.kind, title: item.title.slice(0, 300), ...(item.id && { id: String(item.id) }) }] : []);
     tray?.refresh();
   });
+
   handle(IPC.podsRead, () => readSharedPodConfig());
   handle(IPC.podsWrite, (configJson: unknown) => {
     if (typeof configJson !== "string") throw new Error("Invalid pod config.");
@@ -659,7 +680,13 @@ if (!app.requestSingleInstanceLock()) {
       showUnsentClips: () => { if (clipsManager) void shell.openPath(clipsManager.spoolsDir); },
       setUp: () => { void setup?.refresh().then(() => setup?.show(true)); },
       quit: () => { void quitFromMenu(); },
-      unread: () => engine.facts.state === "failed" ? 0 : unread,
+      news: () => engine.facts.state === "failed" ? [] : news,
+      openNews: ({ id }) => { if (id) void showChatInArdia(id); else void openInArdia(placeUrl(pageUrl, { place: "settings", tab: "secrets" })); },
+      showAllChats: () => { void openInArdia(placeUrl(pageUrl, { place: "chats" })); },
+      markAllRead: () => { void askPage("news.read", {}).catch((error: unknown) => notice(`The chats could not be marked as read: ${error instanceof Error ? error.message : String(error)}`)); },
+      version: app.getVersion(),
+      canUpdate: getClientInfo({ version: app.getVersion(), isPackaged: app.isPackaged, execPath: process.execPath }).canSelfUpdate,
+      checkingForUpdate: () => checkingForUpdate, checkForUpdate: () => { void checkForUpdate(); },
       update: () => update,
       installUpdate: () => { void askPage("update.install", {}, 30_000).catch((error: unknown) => notice(`Helm could not update: ${error instanceof Error ? error.message : String(error)}`, { place: "settings", tab: "updates" })); },
     });

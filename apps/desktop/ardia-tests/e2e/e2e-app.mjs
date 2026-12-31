@@ -151,6 +151,24 @@ await suite([
     rmSync(folder); renameSync(`${folder}-away`, folder); await until("quiet again", () => foot() === there);
     run("app-scratch", ["stop"]); await until("gone with the app", () => foot() !== there); app.shot(`${app.dir}/f-folder-gone.png`); run("app-scratch", ["start", app.name]); await until("back with the app", () => foot() === there);
   }],
+  ["the menu bar item names the chats it counts, and opens one on a press", async () => {
+    const menu = () => { try { return JSON.parse(readFileSync(`${runDir}/tray.json`, "utf8")); } catch { return { tip: "", rows: [] }; } }, press = (label) => writeFileSync(`${runDir}/tray.click`, label);
+    const names = () => { const labels = menu().rows.map((row) => row.type === "separator" ? "-" : row.label); return labels.slice(1, labels.indexOf("Record a Clip…")).filter((label) => label !== "-"); };
+    const says = (...expected) => until(expected.join(", ") || "nothing new", () => { try { assert.deepEqual(names(), expected); return true; } catch { return false; } }).catch((error) => { throw new Error(`${error.message}: ${JSON.stringify(names())}`); });
+    await app.call("activate_tab", { tab: (await app.tabs()).find((tab) => tab.pinned).id });
+    for (const { id } of (await rpc("threads.list", { limit: 200, status: "active" })).items) await rpc("threads.markRead", { threadId: id });
+    await says("Waiting for You", "Email triage"); assert.equal(menu().tip, "Helm: 1 new"); assert.match(menu().rows[0].label, /^Helm \d.* is running$/);
+    const { id: odd } = await seed({ op: "chat", text: "Q&A_plan for the offsite" }); await seed({ op: "say", id: odd, text: "Two questions." }); await seed({ op: "say", id: ids.login, text: "Fixed." });
+    // The desktop marks a letter with "_", so a real one is doubled.
+    await says("Waiting for You", "Email triage", "New", "Fix the login bug", "Q&A__plan for the offsite", "Mark All as Read"); assert.equal(menu().tip, "Helm: 3 new");
+    const count = opened().length; press("Q&A__plan for the offsite"); await until("its chat", async () => (await app.chat(odd))[0]?.active); await until("Ardia", () => opened().length > count);
+    await says("Waiting for You", "Email triage", "New", "Fix the login bug", "Mark All as Read");
+    await seed({ op: "say", id: ids.budget, text: "Done." }); await says("Waiting for You", "Email triage", "New", "Quarterly budget", "Fix the login bug", "Mark All as Read");
+    press("Mark All as Read"); await says("Waiting for You", "Email triage"); assert.equal(await unread(ids.login), 0);
+    for (let i = 1; i <= 9; i++) { const { id } = await seed({ op: "chat", text: `Job ${i}` }); await seed({ op: "say", id, text: "Done." }); }
+    await says("Waiting for You", "Email triage", "New", ...[9, 8, 7, 6, 5, 4, 3].map((i) => `Job ${i}`), "Show All Chats", "Mark All as Read"); assert.equal(menu().tip, "Helm: 10 new");
+    press("Show All Chats"); await until("all chats", async () => /#history$/.test((await app.active()).url)); press("Mark All as Read"); await says("Waiting for You", "Email triage");
+  }],
   ["with Ardia deleted, only the setup window opens", async () => {
     run("app-scratch", ["stop"]); run("app-scratch", ["start", app.name], { NO_ARDIA: "1" });
     await until("window", async () => (await windows()).includes("setup.html"), 20000); assert.deepEqual((await windows()).sort(), ["background.html", "setup.html"]);

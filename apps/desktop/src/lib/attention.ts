@@ -56,7 +56,26 @@ export function isHandoffActive(
     || secretRequests.some((req) => req.status === "pending" && req.threadId === thread.id);
 }
 
-/** The number beside the menu bar item: chats with something new, and secrets asked for. */
-export function newsCount({ threads, secretRequests }: { threads: readonly Thread[]; secretRequests: readonly SecretRequest[] }): number {
-  return threads.filter((thread) => isListedChat(thread) && thread.unreadCount > 0).length + secretRequests.filter((request) => request.status === "pending").length;
+/** One line in the menu bar item's menu. Without an `id` it is a question that belongs to no chat. */
+export interface NewsItem { kind: "waiting" | "new"; id?: string; title: string }
+
+/** The chat a question shows in: the one it was asked in, the one that handed the work out, or the one of its task. */
+function askedIn(request: SecretRequest, threads: readonly Thread[]): Thread | undefined {
+  const asked = threads.find((thread) => thread.id === request.threadId);
+  const chat = asked?.handoff && asked.parentThreadId ? threads.find((thread) => thread.id === asked.parentThreadId) : asked;
+  return [chat, request.taskId && threads.find((thread) => thread.taskId === request.taskId && isListedChat(thread))].find((thread): thread is Thread => !!thread && isListedChat(thread));
+}
+
+/** What the number beside the menu bar item counts, each chat once: those that wait for the person, then those with something new, newest first. */
+export function news({ threads, secretRequests }: { threads: readonly Thread[]; secretRequests: readonly SecretRequest[] }): NewsItem[] {
+  const waiting = new Map<string, Thread>(), loose: NewsItem[] = [];
+  for (const request of secretRequests) {
+    if (request.status !== "pending") continue;
+    const chat = askedIn(request, threads);
+    if (chat) waiting.set(chat.id, chat);
+    else loose.push({ kind: "waiting", title: request.title });
+  }
+  const lines = (kind: NewsItem["kind"], chats: Thread[]): NewsItem[] =>
+    chats.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || b.id.localeCompare(a.id)).map(({ id, title }) => ({ kind, id, title: title || "Chat" }));
+  return [...lines("waiting", [...waiting.values()]), ...loose, ...lines("new", threads.filter((thread) => isListedChat(thread) && thread.unreadCount > 0 && !waiting.has(thread.id)))];
 }

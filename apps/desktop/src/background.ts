@@ -3,7 +3,7 @@
  * dictation, Ask Helm and the app's updates talk to helmd through the store.
  */
 import { AppNotices } from "./lib/app-notices";
-import { newsCount } from "./lib/attention";
+import { news } from "./lib/attention";
 import { installArdiaApp } from "./lib/ardia-app";
 import { getDesktopBridge } from "./lib/desktop-bridge";
 import { appUpdate } from "./lib/desktop-updates";
@@ -50,9 +50,9 @@ setInterval(() => { if (helmdHere(useHelmStore.getState())) void recoverClips();
 
 const notices = new AppNotices(getDesktopBridge);
 let session = -1;
-let shownUnread = 0;
-let wantedUnread = 0;
-let unreadTimer: ReturnType<typeof setTimeout> | undefined;
+let shownNews = "[]", shownCount = 0;
+let wantedNews = "[]";
+let newsTimer: ReturnType<typeof setTimeout> | undefined;
 let shownUpdate: ReturnType<typeof appUpdate>;
 useHelmStore.subscribe((state, before) => {
   if (state.mode === "live" && state.session !== session) {
@@ -62,13 +62,14 @@ useHelmStore.subscribe((state, before) => {
   // helmd is here: at the start, and each time it comes back.
   if (helmdHere(state) && !helmdHere(before)) void recoverClips();
   // Quiet on the menu bar item, as the app has no Dock icon to put it on.
-  const unread = state.mode === "live" ? newsCount(state) : 0;
-  if (unread !== wantedUnread) {
-    // A reply in the chat being read counts for a moment, until its page says it was read.
-    const more = unread > shownUnread;
-    wantedUnread = unread;
-    clearTimeout(unreadTimer);
-    unreadTimer = setTimeout(() => { if (unread !== shownUnread) { shownUnread = unread; getDesktopBridge()?.setAppBadge(unread); } }, more ? 1500 : 0);
+  if (state.threads !== before.threads || state.secretRequests !== before.secretRequests || state.mode !== before.mode) {
+    const items = state.mode === "live" ? news(state) : [], now = JSON.stringify(items);
+    if (now !== wantedNews) {
+      wantedNews = now;
+      clearTimeout(newsTimer);
+      // A reply in the chat being read counts for a moment, until its page says it was read.
+      newsTimer = setTimeout(() => { if (now !== shownNews) { shownNews = now; shownCount = items.length; getDesktopBridge()?.setNews(items); } }, items.length > shownCount ? 1500 : 0);
+    }
   }
   const update = state.mode === "live" ? appUpdate(state) : undefined;
   if (JSON.stringify(update) !== JSON.stringify(shownUpdate)) { shownUpdate = update; getDesktopBridge()?.setUpdate(update); }

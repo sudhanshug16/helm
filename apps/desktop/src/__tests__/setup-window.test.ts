@@ -13,7 +13,7 @@ import { setupView, type EngineFacts, type SetupFacts } from "../lib/setup-state
 import { installMockElectron } from "./mock-electron";
 
 installMockElectron();
-const { trayStatus, trayTemplate, trayTitle } = await import("../../electron/ardia-tray");
+const { CalmMenu, menuTitle, newsLines, trayStatus, trayTemplate, trayTitle, updateNotice } = await import("../../electron/ardia-tray");
 
 const ready: EngineFacts = { state: "ready", port: 4242 };
 const facts = (more: Partial<SetupFacts> = {}): SetupFacts => ({
@@ -202,56 +202,94 @@ test("an Ardia that doesn't open is said in the window", async () => {
   setup.dispose();
 });
 
-test("the menu bar item has six things and no way to a window of Helm's", () => {
-  const host = { appRoot: "", view: () => undefined, engine: () => ready, connected: () => true, opensAtLogin: () => true, setOpensAtLogin() {}, openArdia() {}, setUp() {}, quit() {}, unread: () => 0, update: () => undefined, installUpdate() {},
-    clip: () => undefined, recordClip() {}, clipCommand() {}, unsentClips: () => 0, showUnsentClips() {},
-    hotkey: () => ({ shortcut: "RightOption", state: "on" as const }), fixHotkey() {} };
-  expect(trayTemplate(host).flatMap((item) => item.label ?? [])).toEqual(["Helm is running", "Record a Clip…", "Open Ardia", "Set Up…", "Open at Login", "Quit Helm"]);
-  expect(trayStatus({ state: "failed", port: 4242 }, true)).toBe("Helm isn't running");
-  expect(trayStatus(ready, false)).toBe("Helm isn't set up yet");
-  expect(trayStatus(ready, false, setupView(facts({ connected: false })))).toBe("Helm is running");
+type MenuHost = Parameters<typeof trayTemplate>[0];
+const menuHost: MenuHost = {
+  appRoot: "", version: "0.2.1", view: () => undefined, engine: () => ready, connected: () => true, opensAtLogin: () => undefined, setOpensAtLogin() {}, openArdia() {}, setUp() {}, quit() {},
+  news: () => [], openNews() {}, showAllChats() {}, markAllRead() {}, canUpdate: true, update: () => undefined, installUpdate() {}, checkingForUpdate: () => false, checkForUpdate() {},
+  clip: () => undefined, recordClip() {}, clipCommand() {}, unsentClips: () => 0, showUnsentClips() {}, hotkey: () => ({ shortcut: "RightOption", state: "on" }), fixHotkey() {},
+};
+const labelsOf = (host: Partial<MenuHost> = {}) => trayTemplate({ ...menuHost, ...host }).flatMap((item) => item.label ?? []);
+
+test("the menu bar item says that Helm runs, and has no way to a window of Helm's", () => {
+  expect(labelsOf({ opensAtLogin: () => true })).toEqual(["Helm 0.2.1 is running", "Record a Clip…", "Open Ardia", "Set Up…", "Open at Login", "Check for Updates…", "Quit Helm"]);
+  expect(trayStatus({ state: "failed", port: 4242 }, true, undefined, "0.2.1")).toBe("Helm isn't running");
+  expect(trayStatus(ready, false, undefined, "0.2.1")).toBe("Helm isn't set up yet");
+  expect(trayStatus(ready, false, setupView(facts({ connected: false })), "0.2.1")).toBe("Helm 0.2.1 is running");
 });
 
 test("a dictation key that doesn't work is said in the menu bar item, in one line that helps", () => {
   let pressed = 0;
-  const host = { appRoot: "", view: () => undefined, engine: () => ready, connected: () => true, opensAtLogin: () => undefined, setOpensAtLogin() {}, openArdia() {}, setUp() {}, quit() {}, unread: () => 0, update: () => undefined, installUpdate() {}, fixHotkey: () => { pressed++; },
-    clip: () => undefined, recordClip() {}, clipCommand() {}, unsentClips: () => 0, showUnsentClips() {} };
+  const host = { ...menuHost, canUpdate: false, fixHotkey: () => { pressed++; } };
   const lines = (hotkey: DictationHotkey) => trayTemplate({ ...host, hotkey: () => hotkey }).flatMap((item) => item.label ?? []);
   const key = process.platform === "darwin" ? "Right Option" : "Right Alt";
-  expect(lines({ shortcut: "RightOption", state: "permission" })).toEqual(["Helm is running", `${key} Needs Accessibility…`, "Record a Clip…", "Open Ardia", "Set Up…", "Quit Helm"]);
+  expect(lines({ shortcut: "RightOption", state: "permission" })).toEqual(["Helm 0.2.1 is running", `${key} Needs Accessibility…`, "Record a Clip…", "Open Ardia", "Set Up…", "Quit Helm"]);
   expect(lines({ shortcut: "RightOption", state: "restart" })[1]).toBe(`Restart Helm to Use ${key}`);
   expect(lines({ shortcut: "RightOption", state: "failed" })[1]).toBe(`${key} Stopped Working. Try Again`);
   // Trying again would not help.
   expect(lines({ shortcut: "RightOption", state: "unusable" })[1]).toBe(`${key} Can't Be Used Here. Choose Another…`);
   expect(lines({ shortcut: "Alt+Space", state: "failed" })[1]).toContain("Is Used by Another App…");
-  for (const state of ["on", "off"] as const) expect(lines({ shortcut: "RightOption", state })).toEqual(["Helm is running", "Record a Clip…", "Open Ardia", "Set Up…", "Quit Helm"]);
+  for (const state of ["on", "off"] as const) expect(lines({ shortcut: "RightOption", state })).toEqual(["Helm 0.2.1 is running", "Record a Clip…", "Open Ardia", "Set Up…", "Quit Helm"]);
   (trayTemplate({ ...host, hotkey: () => ({ shortcut: "RightOption", state: "permission" }) })[1]!.click as () => void)();
   expect(pressed).toBe(1);
 });
 
-test("a newer Helm is one line in the menu bar item, which installs it; without one there is no line", () => {
-  let pressed = 0;
-  const lines = (update: AppUpdate | undefined) => trayTemplate({
-    appRoot: "", view: () => undefined, engine: () => ready, connected: () => true, opensAtLogin: () => undefined, setOpensAtLogin() {}, openArdia() {}, setUp() {}, quit() {}, unread: () => 0, clip: () => undefined, recordClip() {}, clipCommand() {},
-    unsentClips: () => 0, showUnsentClips() {}, hotkey: () => ({ shortcut: "RightOption", state: "on" as const }), fixHotkey() {}, update: () => update, installUpdate: () => { pressed++; },
-  }).filter((item) => /Updat/.test(item.label ?? ""));
-  expect(lines(undefined)).toEqual([]);
-  const [ready1] = lines({ version: "0.2.2", installing: false });
-  expect([ready1!.label, ready1!.enabled]).toEqual(["Update to 0.2.2", true]);
-  (ready1!.click as () => void)();
-  expect(pressed).toBe(1);
-  expect(lines({ version: "0.2.2", installing: true })[0]).toMatchObject({ label: "Updating to 0.2.2…", enabled: false });
+test("there is always one line about updates, and only a build that can't have any has none", () => {
+  const pressed: string[] = [];
+  const line = (host: Partial<MenuHost>) => trayTemplate({ ...menuHost, installUpdate: () => { pressed.push("install"); }, checkForUpdate: () => { pressed.push("check"); }, ...host }).filter((item) => /Updat/.test(item.label ?? ""));
+  const update = (installing: boolean): Partial<MenuHost> => ({ update: (): AppUpdate => ({ version: "0.2.2", installing }) });
+  const lines = [line({}), line({ checkingForUpdate: () => true }), line(update(false)), line({ ...update(false), checkingForUpdate: () => true }), line(update(true))];
+  expect(lines.map((all) => all.map(({ label, enabled }) => [label, enabled ?? true]))).toEqual([
+    [["Check for Updates…", true]], [["Checking for Updates…", false]], [["Update to 0.2.2", true]], [["Update to 0.2.2", true]], [["Updating to 0.2.2…", false]],
+  ]);
+  for (const [item] of [lines[0]!, lines[2]!]) (item!.click as () => void)();
+  expect(pressed).toEqual(["check", "install"]);
+  expect(line({ canUpdate: false })).toEqual([]);
   const client = { clientId: "c", version: "0.2.1", platform: "darwin-arm64", canSelfUpdate: true } as never, status = { latestVersion: "0.2.2", pods: [], clients: [] } as never;
   expect(appUpdate({ updateStatus: status, updateClient: client })).toEqual({ version: "0.2.2", installing: false });
   expect(appUpdate({ updateStatus: status, updateClient: client, clientUpdating: "0.2.2" })).toEqual({ version: "0.2.2", installing: true });
   expect([appUpdate({ updateStatus: null }), appUpdate({ updateStatus: { latestVersion: "0.2.1", pods: [], clients: [] } as never, updateClient: client })]).toEqual([undefined, undefined]);
 });
 
+test("what a check found is said in plain words", () => {
+  expect(updateNotice({ latest: "0.2.1", newer: false, fits: false }, "0.2.1")).toBe("Helm 0.2.1 is the newest version.");
+  expect(updateNotice({ latest: "0.2.2", newer: true, fits: true }, "0.2.1")).toBe("Helm 0.2.2 is out. You can update from Helm's menu or in its settings.");
+  expect(updateNotice({ latest: "0.2.2", newer: true, fits: false }, "0.2.1")).toContain("no download for this computer yet");
+});
+
+test("the menu names the chats its number counts, and a press opens one", () => {
+  const opened: (string | undefined)[] = [], one = (kind: "new" | "waiting", id: string | undefined, title: string) => ({ kind, title, ...(id && { id }) });
+  expect(labelsOf({ news: () => [one("new", "a", "Budget")] }).slice(0, 5)).toEqual(["Helm 0.2.1 is running", "New", "Budget", "Mark All as Read", "Record a Clip…"]);
+  const both = [one("waiting", "w", "Staging key"), one("waiting", undefined, "API key"), one("new", "a", "Same"), one("new", "b", "Same")];
+  expect(labelsOf({ news: () => both }).slice(1, 8)).toEqual(["Waiting for You", "Staging key", "API key", "New", "Same", "Same", "Mark All as Read"]);
+  for (const item of newsLines({ ...menuHost, news: () => both, openNews: ({ id }) => { opened.push(id); } })) if (item.click && !/Mark/.test(item.label!)) (item.click as () => void)();
+  expect(opened).toEqual(["w", undefined, "a", "b"]);
+  // Nobody reads away what waits for them.
+  expect(labelsOf({ news: () => [one("waiting", "w", "Staging key")] })).not.toContain("Mark All as Read");
+  const many = Array.from({ length: 12 }, (_, i) => one("new", `c${i}`, `Chat ${i}`)), labels = labelsOf({ news: () => many });
+  expect(labels.filter((label) => /^Chat /.test(label))).toHaveLength(8); expect(labels.slice(10, 12)).toEqual(["Show All Chats", "Mark All as Read"]); expect(trayTitle(undefined, many.length)).toBe("12");
+  // While a clip is recorded its controls stay first.
+  expect(labelsOf({ clip: () => ({ phase: "recording" }), news: () => many.slice(0, 1) }).slice(1, 6)).toEqual(["Stop Recording", "Pause", "Discard Recording", "New", "Chat 0"]);
+});
+
+test("a title fits in a menu, whatever is in it", () => {
+  expect(menuTitle("Q&A &  R\nplans")).toBe("Q&&A && R plans"); expect(menuTitle("  ")).toBe("Chat");
+  const long = menuTitle("Compare the prices of three hosting offers for the new site"); expect(long).toBe("Compare the prices of three hosting offers…"); expect([...long].length).toBeLessThanOrEqual(44);
+  // Letters that belong together are never cut apart.
+  expect(menuTitle("नमस्ते ".repeat(12)).endsWith("…")).toBe(true); expect(menuTitle("👩‍👩‍👧".repeat(50))).toBe(`${"👩‍👩‍👧".repeat(43)}…`);
+});
+
+test("a menu that is open stays: a new one waits until it is closed, and only the last one counts", () => {
+  const set: string[] = [], menu = new CalmMenu<string>((next) => { set.push(next); });
+  menu.want("a"); menu.want("a"); menu.want("b"); expect(set).toEqual(["a", "b"]);
+  menu.opened(); menu.want("c"); menu.want("d"); expect(set).toEqual(["a", "b"]); menu.closed(); expect(set).toEqual(["a", "b", "d"]);
+  menu.opened(); menu.want("e"); menu.want("d"); menu.closed(); expect(set).toEqual(["a", "b", "d"]);
+  menu.closed(); menu.want("f"); expect(set.at(-1)).toBe("f");
+});
+
 test("the menu bar item shows a recording, with Stop at the top, and recordings that were not sent", () => {
   const pressed: string[] = [];
-  const host = { appRoot: "", view: () => undefined, engine: () => ready, connected: () => true, opensAtLogin: () => undefined, setOpensAtLogin() {}, openArdia() {}, setUp() {}, quit() {}, unread: () => 0, update: () => undefined, installUpdate() {},
-    recordClip() {}, clipCommand: (action: string) => { pressed.push(action); }, unsentClips: () => 0, showUnsentClips() {}, hotkey: () => ({ shortcut: "RightOption", state: "on" as const }), fixHotkey() {} };
-  const labels = (clip: DesktopClipHudState) => trayTemplate({ ...host, clip: () => clip }).flatMap((item) => item.label ?? []);
+  const host = { ...menuHost, clipCommand: (action: string) => { pressed.push(action); } };
+  const labels = (clip: DesktopClipHudState) => trayTemplate({ ...host, canUpdate: false, clip: () => clip }).flatMap((item) => item.label ?? []);
   expect(labels({ phase: "recording", durationMs: 1000 })).toEqual(["Recording a clip", "Stop Recording", "Pause", "Discard Recording", "Open Ardia", "Set Up…", "Quit Helm"]);
   expect(labels({ phase: "paused" })).toEqual(["Recording is paused", "Stop Recording", "Resume", "Discard Recording", "Open Ardia", "Set Up…", "Quit Helm"]);
   for (const phase of ["starting", "countdown"] as const) expect(labels({ phase })).toEqual(["Recording a clip", "Stop Recording", "Discard Recording", "Open Ardia", "Set Up…", "Quit Helm"]);

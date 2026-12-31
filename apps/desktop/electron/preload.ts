@@ -78,7 +78,7 @@ const bridge: HelmDesktopBridge = {
     onClosed: (listener) => subscribe(EVENTS.pointAskClosed, listener),
   },
   setUpdate: (update) => ipcRenderer.send(IPC.updateState, update),
-  setAppBadge: (count) => ipcRenderer.send(IPC.appBadge, count),
+  setNews: (items) => ipcRenderer.send(IPC.appNews, items),
   notice: (notice) => ipcRenderer.send(IPC.appNotice, notice),
   noticeRead: (threadId) => ipcRenderer.send(IPC.noticeRead, threadId),
 };

@@ -2,10 +2,12 @@
  * The Helm app's hidden page: answers the calls Helm's pages in Ardia make through helmd (`electron/app-link.ts` has
  * already checked them) about what lives here: dictation, its saved recordings and microphones, and Ask Helm.
  */
-import type { SavedRecording } from "@helm/protocol";
+import { isNewerVersion, type SavedRecording, type ThreadId } from "@helm/protocol";
 import { useHelmStore } from "../store/useHelmStore";
+import { news } from "./attention";
 import { finishClipRecording, startClipRecording, type ClipRecordOptions } from "./clip-recorder";
-import { getDesktopBridge } from "./desktop-bridge";
+import { getDesktopBridge, type UpdateCheck } from "./desktop-bridge";
+import { canUpdateClient } from "./desktop-updates";
 import { getCachedDictationConfig, isSpoolInUse, retryLocalSpool, setTemporaryMic, syncDictationShortcut } from "./dictation-recorder";
 import {
   deleteManualMicProfile, enumerateLiveAudioInputs, forgetMicForCurrentSetup, micChoice, readMicProfiles, rememberMicForCurrentSetup, saveManualMicProfile, selectMicProfileMode,
@@ -116,6 +118,18 @@ export async function answerAppCall(method: string, params: unknown): Promise<un
     case "update.install": {
       const { callSystem, updateStatus } = useHelmStore.getState();
       return callSystem("system.update_apply", { scope: "client", targetVersion: updateStatus?.latestVersion });
+    }
+    /** What the menu lists as new. A chat that waits for an answer stays as it is. */
+    case "news.read": {
+      const ids = news(useHelmStore.getState()).flatMap((item) => item.kind === "new" && item.id ? [item.id as ThreadId] : []);
+      if (ids.length) await useHelmStore.getState().bulkUpdateThreads(ids, "mark_read");
+      return null;
+    }
+    case "update.check": {
+      const updateStatus = await useHelmStore.getState().callSystem("system.update_check", {});
+      useHelmStore.setState({ updateStatus });
+      const { updateClient } = useHelmStore.getState();
+      return { latest: updateStatus.latestVersion ?? null, newer: isNewerVersion(updateStatus.latestVersion, updateClient?.version), fits: !!updateClient && canUpdateClient(updateStatus, updateClient) } satisfies UpdateCheck;
     }
     /** These three too come only from the app: its recorder panel, and a quit while it records. */
     case "clips.devices": return clipDevices();

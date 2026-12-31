@@ -26,8 +26,9 @@ start)
   mkdir -p "$run/bin"; printf '#!/bin/bash\necho "$1" >>"%s/folders"\n' "$run" >"$run/bin/xdg-open"; chmod +x "$run/bin/xdg-open"
   # NO_ARDIA=1: Ardia was deleted.
   [[ -z ${NO_ARDIA:-} ]] || mv "$run/ardia" "$run/ardia-gone"
-  # Takes the notifications the app sends, one line each in notify.log.
-  : >"$run/notify.log"; first=(sh -c '/usr/bin/python3 -I "$0" "$1" & shift; sleep .7; exec "$@"' "$tests/e2e/notifyd.py" "$run/notify.log")
+  # Takes the notifications the app sends, one line each in notify.log, and has a tray for its menu: tray.json.
+  : >"$run/notify.log"; rm -f "$run"/tray.*
+  first=(sh -c '/usr/bin/python3 -I "$0" "$1" & /usr/bin/python3 -I "$2" "$3" & shift 3; sleep .7; exec "$@"' "$tests/e2e/notifyd.py" "$run/notify.log" "$tests/e2e/trayd.py" "$run/tray")
   setsid env -i HOME="$run/home" USER=scratch PATH="$run/bin:/usr/bin:/bin" TMPDIR="$run/tmp" LANG=C.UTF-8 DISPLAY=":$(cat "$all/$name/display")" XDG_SESSION_TYPE=x11 \
     XDG_RUNTIME_DIR="$run/rt" XDG_CONFIG_HOME="$run/home/.config" HELM_REGISTER_PROTOCOL=0 HELM_DATA_DIR="$data/helm" HELM_LOCAL_PORT=$port HELM_TELEMETRY=0 DO_NOT_TRACK=1 \
     HELM_ARDIA_CONFIG="$all/$name/data/config" HELM_ARDIA_APP="$run/ardia" HELM_ARDIA_PROCESS="helm-scratch=$name( |\$)" \

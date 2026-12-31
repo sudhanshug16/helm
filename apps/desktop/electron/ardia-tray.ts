@@ -2,9 +2,10 @@
 import { Menu, Tray, nativeImage, type MenuItemConstructorOptions } from "electron";
 import { join } from "node:path";
 import type { DictationHotkey } from "@helm/protocol";
+import type { NewsItem } from "../src/lib/attention";
 import type { EngineFacts, SetupView } from "../src/lib/setup-state";
 import { formatAcceleratorLabel, isSingleModifierShortcut } from "../src/lib/shortcut-recorder";
-import type { AppUpdate, DesktopClipHudState } from "../src/lib/desktop-bridge";
+import type { AppUpdate, DesktopClipHudState, UpdateCheck } from "../src/lib/desktop-bridge";
 import { CLIP_SHORTCUT } from "./clips";
 
 export interface ArdiaTrayHost {
@@ -27,10 +28,18 @@ export interface ArdiaTrayHost {
   unsentClips: () => number;
   showUnsentClips: () => void;
   quit: () => void;
+  version: string;
+  /** False for a build that can't put in an update: it gets no line about one. */
+  canUpdate: boolean;
   update: () => AppUpdate | undefined;
   installUpdate: () => void;
-  /** Chats with something new. */
-  unread: () => number;
+  checkingForUpdate: () => boolean;
+  checkForUpdate: () => void;
+  /** The chats the number counts: see `news` in the hidden page. */
+  news: () => readonly NewsItem[];
+  openNews: (item: NewsItem) => void;
+  showAllChats: () => void;
+  markAllRead: () => void;
 }
 
 const clock = (ms = 0) => `${Math.floor(ms / 60_000)}:${String(Math.floor(ms / 1000) % 60).padStart(2, "0")}`;
@@ -43,10 +52,10 @@ export function trayTitle(clip: DesktopClipHudState | undefined, unread: number)
 }
 
 /** One plain line that says whether anything needs the person. */
-export function trayStatus(engine: EngineFacts, connected: boolean, view?: SetupView): string {
+export function trayStatus(engine: EngineFacts, connected: boolean, view: SetupView | undefined, version: string): string {
   if (engine.state === "failed") return view?.problem?.title ?? "Helm isn't running";
   if (engine.state === "starting") return "Helm is starting…";
-  if (connected || view?.done) return "Helm is running";
+  if (connected || view?.done) return `Helm ${version} is running`;
   return "Helm isn't set up yet";
 }
 
@@ -60,12 +69,49 @@ export function hotkeyProblem({ shortcut, state }: DictationHotkey): string | un
   return undefined;
 }
 
+const LISTED = 8, TITLE = 44;
+/** A chat's title as a menu shows it: one line, not too long, and an "&" that stays one instead of marking a letter. */
+export function menuTitle(title: string): string {
+  const letters = [...new Intl.Segmenter().segment(title.replace(/\s+/g, " ").trim())].map((item) => item.segment);
+  return (letters.length > TITLE ? `${letters.slice(0, TITLE - 1).join("").trimEnd()}…` : letters.join("") || "Chat").replaceAll("&", "&&");
+}
+
+/** What is new, by name. Nothing at all when there is nothing. */
+export function newsLines(host: Pick<ArdiaTrayHost, "news" | "openNews" | "showAllChats" | "markAllRead">): MenuItemConstructorOptions[] {
+  const all = host.news(), listed = all.slice(0, LISTED);
+  if (!all.length) return [];
+  const part = (kind: NewsItem["kind"], heading: string): MenuItemConstructorOptions[] => {
+    const items = listed.filter((item) => item.kind === kind);
+    // The id is only there so that another chat of the same name makes another menu.
+    return items.length ? [{ label: heading, enabled: false }, ...items.map((item, index) => ({ id: item.id ?? `question-${index}`, label: menuTitle(item.title), click: () => host.openNews(item) }))] : [];
+  };
+  const more = [
+    ...(all.length > LISTED ? [{ label: "Show All Chats", click: host.showAllChats }] : []),
+    ...(all.some((item) => item.kind === "new") ? [{ label: "Mark All as Read", click: host.markAllRead }] : []),
+  ];
+  return [...part("waiting", "Waiting for You"), ...part("new", "New"), { type: "separator" }, ...(more.length ? [...more, { type: "separator" as const }] : [])];
+}
+
+export const CHECK_FAILED = "Helm could not look for an update. Is this computer online? You can try again from Helm's menu.";
+/** What a check found, in words. A click on it leads to Settings › Updates, and never installs by itself. */
+export function updateNotice({ latest, newer, fits }: UpdateCheck, version: string): string {
+  if (!newer) return `Helm ${version} is the newest version.`;
+  return fits ? `Helm ${latest} is out. You can update from Helm's menu or in its settings.` : `Helm ${latest} is out, but there is no download for this computer yet.`;
+}
+
+/** The one line about updates, always there. */
+export function updateLine(host: Pick<ArdiaTrayHost, "canUpdate" | "update" | "installUpdate" | "checkingForUpdate" | "checkForUpdate">): MenuItemConstructorOptions[] {
+  if (!host.canUpdate) return [];
+  const update = host.update();
+  if (update) return [{ label: update.installing ? `Updating to ${update.version}…` : `Update to ${update.version}`, enabled: !update.installing, click: host.installUpdate }];
+  return [host.checkingForUpdate() ? { label: "Checking for Updates…", enabled: false } : { label: "Check for Updates…", click: host.checkForUpdate }];
+}
+
 export function trayTemplate(host: ArdiaTrayHost): MenuItemConstructorOptions[] {
   const login = host.opensAtLogin(), problem = hotkeyProblem(host.hotkey());
-  const update = host.update();
   const clip = host.clip(), unsent = host.unsentClips();
   return [
-    { label: clip ? clip.phase === "paused" ? "Recording is paused" : "Recording a clip" : trayStatus(host.engine(), host.connected(), host.view()), enabled: false },
+    { label: clip ? clip.phase === "paused" ? "Recording is paused" : "Recording a clip" : trayStatus(host.engine(), host.connected(), host.view(), host.version), enabled: false },
     ...(problem ? [{ label: problem, click: host.fixHotkey }] : []),
     { type: "separator" },
     ...(clip ? [
@@ -73,20 +119,50 @@ export function trayTemplate(host: ArdiaTrayHost): MenuItemConstructorOptions[] 
       ...(clip.phase === "countdown" || clip.phase === "starting" ? [] : [{ label: clip.phase === "paused" ? "Resume" : "Pause", click: () => host.clipCommand("toggle-pause") }]),
       { label: "Discard Recording", click: () => host.clipCommand("cancel") },
       { type: "separator" as const },
-    ] : [{ label: "Record a Clip…", accelerator: CLIP_SHORTCUT, registerAccelerator: false, click: host.recordClip }]),
+    ] : []),
+    ...newsLines(host),
+    ...(clip ? [] : [{ label: "Record a Clip…", accelerator: CLIP_SHORTCUT, registerAccelerator: false, click: host.recordClip }]),
     ...(unsent ? [{ label: unsent === 1 ? "Show Recording Not in Clips Yet" : `Show ${unsent} Recordings Not in Clips Yet`, click: host.showUnsentClips }] : []),
     { label: "Open Ardia", click: host.openArdia },
     { label: "Set Up…", click: host.setUp },
     ...(login === undefined ? [] : [{ label: "Open at Login", type: "checkbox" as const, checked: login, click: () => host.setOpensAtLogin(!login) }]),
     { type: "separator" },
-    ...(update ? [{ label: update.installing ? `Updating to ${update.version}…` : `Update to ${update.version}`, enabled: !update.installing, click: host.installUpdate }] : []),
+    ...updateLine(host),
     { label: "Quit Helm", click: host.quit },
   ];
 }
 
+/** Setting a menu closes the one a person has open. So a new one waits until that is closed, and an unchanged one is never set. */
+export class CalmMenu<T> {
+  private shown = "";
+  private open = false;
+  private waiting?: T;
+  constructor(private readonly set: (menu: T) => void) {}
+  want(menu: T): void {
+    if (this.open) { this.waiting = menu; return; }
+    const shown = JSON.stringify(menu);
+    if (shown === this.shown) return;
+    this.shown = shown;
+    this.set(menu);
+  }
+  opened(): void { this.open = true; }
+  closed(): void {
+    this.open = false;
+    const next = this.waiting;
+    this.waiting = undefined;
+    if (next) this.want(next);
+  }
+}
+
 export class ArdiaTray {
   private readonly tray: Tray;
-  private shown = "";
+  private readonly menu = new CalmMenu<MenuItemConstructorOptions[]>((template) => {
+    const menu = Menu.buildFromTemplate(template);
+    menu.on("menu-will-show", () => this.menu.opened());
+    // After the click that closed it has been handled.
+    menu.on("menu-will-close", () => setTimeout(() => { if (!this.tray.isDestroyed()) this.menu.closed(); }, 0));
+    this.tray.setContextMenu(menu);
+  });
   constructor(private readonly host: ArdiaTrayHost) {
     const image = nativeImage.createFromPath(join(host.appRoot, "assets/icons/icon.png"));
     this.tray = new Tray(image.isEmpty() ? nativeImage.createEmpty() : image.resize({ width: 18, height: 18 }));
@@ -95,12 +171,10 @@ export class ArdiaTray {
   }
   refresh(): void {
     if (this.tray.isDestroyed()) return;
-    const clip = this.host.clip(), title = trayTitle(clip, this.host.unread());
+    const clip = this.host.clip(), title = trayTitle(clip, this.host.news().length);
     this.tray.setTitle(title && ` ${title}`, { fontType: "monospacedDigit" });
     this.tray.setToolTip(!title ? "Helm" : clip ? `Helm: ${title}` : `Helm: ${title} new`);
-    // Only when an item changed: a new menu closes the one the person has open, and the time changes every second.
-    const template = trayTemplate(this.host), shown = JSON.stringify(template);
-    if (shown !== this.shown) { this.shown = shown; this.tray.setContextMenu(Menu.buildFromTemplate(template)); }
+    this.menu.want(trayTemplate(this.host));
   }
   destroy(): void { this.tray.destroy(); }
 }

@@ -1,6 +1,7 @@
 import type { DiagLogEntry } from "@helm/protocol";
 import type { PointAgentOption, PointChatSnapshot, PointScreenshot, PointTarget } from "./point-context";
 import type { OsPermissionsSnapshot } from "./permissions";
+import type { NewsItem } from "./attention";
 import type { HelmPlace } from "./places-url";
 
 /**
@@ -315,8 +316,8 @@ export interface HelmDesktopBridge {
   platform: string;
   /** A newer Helm this app can install by itself, for the menu bar item. */
   setUpdate(update: AppUpdate | undefined): void;
-  /** How many chats have something new; shown on the menu bar item. */
-  setAppBadge(count: number): void;
+  /** What the number beside the menu bar item counts, and its menu lists. */
+  setNews(items: NewsItem[]): void;
   pods: { read(): Promise<unknown>; write(configJson: string): Promise<void> };
   updates: {
     clientInfo(): Promise<DesktopClientInfo>;
@@ -350,4 +351,6 @@ export function getDesktopBridge(): HelmDesktopBridge | undefined {
   return typeof window !== "undefined" ? window.helmDesktop : undefined;
 }
 
+/** What a check for updates found. `fits`: this app can put the newer one in. */
+export interface UpdateCheck { latest: string | null; newer: boolean; fits: boolean }
 export interface AppUpdate { version: string; installing: boolean }

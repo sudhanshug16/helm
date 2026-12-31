@@ -4,6 +4,17 @@ Helm's interface is Ardia. The Helm app has a menu bar item, one small setup win
 
 ![Setup](setup-window.png)
 
+
+## The menu bar item
+
+- **The number counts chats, and the menu names them,** from one list (`news` in `attention.ts`): first those that wait for an answer,
+  then those with something new, the newest first. A chat counts once. Eight at most, then Show All Chats. A press opens the
+  chat as a click on its notification does. Mark All as Read leaves the waiting ones.
+- **One line about updates,** always there: check, checking, update to, updating. What a check found comes as a notification, as the menu
+  is closed by then; a click on that leads to Settings › Updates and installs nothing. A build that can't update itself has no such line.
+- **An open menu stays.** Setting a new one closes it on a Mac, so changes wait until it is closed. On Linux Electron doesn't tell that
+  it is open, and the desktop changes the lines in place.
+
 ## What a person sees
 
 - **Setup window** (440 × 420): Install Ardia, Add Helm to Ardia (done by the app), Turn Helm on, and on a Mac the
@@ -42,8 +53,8 @@ microphone. When it crashes it is loaded again; its messages to the person are s
 | Signing in to Slack | Settings › Integrations, from the Slack tab in Ardia ([how](agents-bridge.md#connect-slack)) |
 | Failed dictations: list, retry, delete | Settings › Dictation |
 | Choosing the microphone, and keeping one under a name such as Home | Settings › Dictation |
-| Unread count on the Dock icon | Beside the menu bar item |
-| The Update button | A line in the menu bar item, only when a newer Helm is there |
+| Unread count on the Dock icon | Beside the menu bar item, which lists those chats |
+| The Update button | A line in the menu bar item: Check for Updates, or the newer Helm that is there |
 | Crash reporting, diagnostics, Cloud folder | Settings |
 | Recording a clip, camera bubble | The app's recorder panel ([below](#recording-a-clip)) |
 | Trimmed and MP4 export | The clip's page. The app asks where to put the file |

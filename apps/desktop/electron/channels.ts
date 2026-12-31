@@ -4,7 +4,7 @@ export const IPC = {
   podsWrite: "helm:pods:write",
   clientInfo: "helm:updates:client-info",
   applyUpdate: "helm:updates:apply",
-  appBadge: "helm:app:badge",
+  appNews: "helm:app:news",
   dictationConfigureShortcut: "helm:dictation:configure-shortcut",
   dictationUpdateHud: "helm:dictation:update-hud",
   dictationStartSpool: "helm:dictation:start-spool",
