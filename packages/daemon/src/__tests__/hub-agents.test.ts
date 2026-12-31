@@ -208,6 +208,12 @@ describe("agents on the Hub's accounts", () => {
 
     // No reference in the config: the key saved under the vendor's name is this computer's own.
     expect(await ask({ provider: "openai", model: "gpt-6.3-astra" })).toEqual(["api.openai.com sk-own"]);
+    // Neither does an internal request name one.
+    Object.assign((s.t.daemon.runtime as unknown as { deps: { llm: LlmRouter } }).deps, { llm: router });
+    s.t.daemon.runtime.setInternalModel({ mode: "cloud", provider: "openai", model: "gpt-6.3-astra", apiKeyEnvOrRef: null, fallback: false });
+    asked.length = 0;
+    await s.t.daemon.runtime.complete({ purpose: "test", system: "Be brief.", user: "hi" });
+    expect(asked).toEqual(["api.openai.com sk-own"]);
     for (const config of [claude, { ...claude, apiKeyEnvOrRef: "secret:anthropic_api_key" }]) {
       s.t.daemon.secrets.set("anthropic_api_key", `sk-revoked-${config === claude}`);
       expect(await ask(config)).toEqual([`api.anthropic.com sk-revoked-${config === claude}`, "hub"]);
