@@ -7,7 +7,7 @@
  * with their name, such as `crash`. Not a *.test.ts: CI's Linux machines can't run it.
  */
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -112,7 +112,76 @@ const call = async (method: string, key: string) => {
   return await answer.json() as { result?: any; error?: string };
 };
 
+/** One of helmd's calls, as the app makes them. */
+const rpc = async (method: string, params: object) => {
+  const token = JSON.parse(read(join(data(), "credentials.json"))).ownerToken as string;
+  const answer = await fetch(`${origin}/api/rpc`, { method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${token}` }, body: JSON.stringify({ id: "try", method, params }) });
+  return (await answer.json() as { result?: any }).result;
+};
+/** The recordings on this computer, newest last. */
+const spools = () => {
+  const dir = join(own(), "clips/spools");
+  return (existsSync(dir) ? readdirSync(dir) : []).filter((id) => existsSync(join(dir, id, "meta.json")))
+    .map((id) => ({ ...JSON.parse(read(join(dir, id, "meta.json"))) as { id: string; status: string; clipId: string; durationMs: number; width: number }, dir: join(dir, id) }));
+};
+/** Presses Record in the panel. The pictures and the tone are the app's own: macOS is asked for nothing. */
+async function record(mode: "both" | "screen" | "camera"): Promise<void> {
+  say("clips", "menu", "record");
+  for (const [id, value] of [["mode", mode], ["countdown", "0"], ["transcript", ""]]) say("clips", "pick", JSON.stringify({ id, value }));
+  await wait(800);
+  say("clips", "record");
+  await until("it records", () => menu().includes("Stop Recording") && spools().some((spool) => spool.status === "recording"));
+}
+
 const parts: Record<string, () => Promise<void>> = {
+  /** A clip from Record to Clips: on the disk while it runs, a pause that isn't in it, and Restart and Discard leave nothing. */
+  async clip() {
+    env.HELM_CLIPS_PRETEND = "1";
+    start(); await ready();
+    await record("both");
+    say("clips", "pill", "restart");
+    await until("one recording, not two", () => spools().length === 1 && menu().includes("Pause"));
+    await until("a piece on the disk", () => Bun.file(join(spools()[0]!.dir, "raw.mp4")).size > 10_000);
+    say("clips", "pill", "pause");
+    await until("the menu says so", () => menu().includes("Resume"));
+    await wait(3000);
+    say("clips", "pill", "pause");
+    await wait(2500);
+    say("clips", "key");
+    await until("it is in Clips", async () => (await rpc("clips.list", {})).clips?.length === 1);
+    await until("it is known as sent", () => spools()[0]!.status === "uploaded");
+    const [clip] = (await rpc("clips.list", {})).clips, [spool] = spools();
+    check(`what helmd has (${JSON.stringify(clip)})`, clip.id === spool!.clipId && clip.mimeType === "video/mp4" && clip.hasAudio && clip.hasThumbnail && clip.width === 1670 && clip.height === 1080);
+    check(`its length, without the pause (${clip.durationMs})`, clip.durationMs > 4000 && clip.durationMs < 8000);
+    if (process.env.KEEP) cpSync(join(own(), "clips"), process.env.KEEP, { recursive: true });
+    await record("screen");
+    say("clips", "menu", "discard");
+    await until("nothing is left of it", () => spools().length === 1 && menu().includes("Record a Clip…"));
+  },
+  /** The app is killed while it records. The next one sends what is there. */
+  async clipcrash() {
+    env.HELM_CLIPS_PRETEND = "1";
+    start(); await ready();
+    await record("camera");
+    await until("two pieces on the disk", () => spools()[0]!.durationMs > 4000);
+    process.kill(appPid()!, "SIGKILL");
+    await until("it is gone", () => !appPid());
+    open(); await ready();
+    await until("it is in Clips", async () => (await rpc("clips.list", {})).clips?.length === 1);
+    const [clip] = (await rpc("clips.list", {})).clips;
+    check(`its length (${clip.durationMs})`, clip.durationMs > 4000 && clip.hasAudio);
+    if (process.env.KEEP) cpSync(join(own(), "clips"), process.env.KEEP, { recursive: true });
+  },
+  /** Quit while it records: the clip is saved and sent first. */
+  async clipquit() {
+    env.HELM_CLIPS_PRETEND = "1";
+    start(); await ready();
+    await record("screen");
+    await wait(2500);
+    say("app", "ending");
+    await until("the app and its helmd end", () => !appPid() && !helmdPid(), 20_000);
+    check(`it was sent (${JSON.stringify(spools())})`, spools()[0]?.status === "uploaded");
+  },
   async start() {
     start(); await ready();
     check("the menu", JSON.stringify(menu().slice(1)) === JSON.stringify(["", "Record a Clip…", "Open Ardia", "Set Up…", "", "Quit Helm"]));
