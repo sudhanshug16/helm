@@ -15,7 +15,7 @@ const work = mkdtempSync(join(tmpdir(), "helm-missed-"));
 const BIN = join(work, "bin");
 const LOGS = { codex: join(work, "codex.log"), acp: join(work, "acp.log"), claude: join(work, "claude.log") };
 
-/** `claude -p --output-format stream-json` stand-in: logs stdin and args, answers at once. */
+/** `claude -p --output-format stream-json` stand-in: logs stdin and args, answers at once. HANG streams, then takes a while to stop. */
 const MOCK_CLAUDE = String.raw`
 import { appendFileSync } from "node:fs";
 const args = process.argv.slice(2);
@@ -25,6 +25,11 @@ appendFileSync(process.env.MOCK_CLAUDE_LOG, JSON.stringify({ args, text }) + "\n
 const at = (name) => args.indexOf(name) >= 0 ? args[args.indexOf(name) + 1] : undefined;
 const out = (o) => process.stdout.write(JSON.stringify({ ...o, session_id: at("--session-id") ?? at("--resume") }) + "\n");
 out({ type: "system", subtype: "init", model: "mock" });
+if (text.includes("HANG")) {
+  process.on("SIGINT", () => setTimeout(() => process.exit(130), 300));
+  out({ type: "stream_event", event: { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "partial" } } });
+  await new Promise((r) => setTimeout(r, 30_000));
+}
 out({ type: "assistant", message: { id: "m1", role: "assistant", content: [{ type: "text", text: "laptop answer" }] } });
 out({ type: "result", subtype: "success", is_error: false, result: "laptop answer", total_cost_usd: 0 });
 `;
@@ -99,6 +104,10 @@ async function ask(threadId: string, content: string): Promise<void> {
   expect(await t.daemon.runtime.waitForRun(runId)).toMatchObject({ status: "completed" });
 }
 
+/** An event that wakes the chat, queued behind whatever runs there. */
+const event = (threadId: string, content: string): string =>
+  t.daemon.core.sendToThread(threadId, { authorType: "system", authorId: "github", authorName: "GitHub", content, delivery: "followup", wake: true }).runId!;
+
 describe.each(Object.entries(HARNESSES))("%s", (name, { config, prompts }) => {
   test("a resumed session gets what another pod wrote and did, once, whenever it arrives", async () => {
     const { core, runtime } = t.daemon;
@@ -136,6 +145,147 @@ describe.each(Object.entries(HARNESSES))("%s", (name, { config, prompts }) => {
     for (const text of ["second question", "third question", ": cloud answer"]) expect(fourth).not.toContain(text);
     expect(runtime.acp?.sessionInfo(chat.id)?.sessionId).toBe(session!);
   }, 30_000);
+
+  test("two messages that arrive during the sync each get their own turn", async () => {
+    const { core } = t.daemon;
+    core.upsertRole({ role: template(config) });
+    const chat = core.createThread({ title: "Two events" });
+    const before = prompts().length;
+    const runs = [event(chat.id, "EVENT-ONE"), event(chat.id, "EVENT-TWO")];
+    for (const id of runs) expect(await t.daemon.runtime.waitForRun(id)).toMatchObject({ status: "completed" });
+    const [one, two, ...rest] = prompts().slice(before);
+    expect(rest).toEqual([]);
+    expect(one).toContain("EVENT-ONE");
+    expect(one).not.toContain("EVENT-TWO");
+    expect(two).toContain("EVENT-TWO");
+    expect(two).not.toContain("EVENT-ONE");
+  }, 20_000);
+});
+
+test("follow-ups queued behind a busy run each deliver their own message, also when one is stopped", async () => {
+  const { core, runtime } = t.daemon;
+  core.upsertRole({ role: template(HARNESSES.acp!.config) });
+  const { prompts } = HARNESSES.acp!;
+  const chat = core.createThread({ title: "Busy" });
+  const before = prompts().length;
+  const busy = event(chat.id, "SLOW job");
+  await until(() => prompts().length === before + 1);
+  const one = event(chat.id, "SLOW EVENT-ONE");
+  const two = event(chat.id, "EVENT-TWO");
+  await t.rpc("runs.cancel", { runId: busy });
+  await until(() => prompts().length === before + 2);
+  expect(prompts().at(-1)).toContain("EVENT-ONE");
+  expect(prompts().at(-1)).not.toContain("EVENT-TWO");
+  await until(() => runtime.liveMessages().some((m) => m.runId === one && m.text));
+  await t.rpc("runs.cancel", { runId: one });
+  expect(await runtime.waitForRun(two)).toMatchObject({ status: "completed" });
+  expect(prompts()).toHaveLength(before + 3);
+  expect(prompts().at(-1)).toContain("EVENT-TWO");
+  expect(prompts().at(-1)).not.toContain("EVENT-ONE");
+}, 20_000);
+
+/** The texts in `prompt`, in the order it has them. */
+const order = (prompt: string, ...texts: string[]): string[] => {
+  for (const text of texts) expect(prompt).toContain(text);
+  return [...texts].sort((a, b) => prompt.indexOf(a) - prompt.indexOf(b));
+};
+const streaming = (runId: string) => until(() => t.daemon.runtime.liveMessages().some((m) => m.runId === runId && m.text));
+
+test("two steering messages sent while Claude is still stopping keep their order", async () => {
+  const { core, runtime } = t.daemon;
+  core.upsertRole({ role: template(HARNESSES["claude-cli"]!.config) });
+  const chat = core.createThread({ title: "Steered twice" });
+  const first = await t.rpc("threads.send", { threadId: chat.id, content: "HANG job" });
+  await streaming(first.runId);
+  const red = await t.rpc("threads.send", { threadId: chat.id, content: "OWNER-1 use red" });
+  await Bun.sleep(20);
+  const blue = await t.rpc("threads.send", { threadId: chat.id, content: "OWNER-2 no, use blue" });
+  expect(blue.runId).toBe(red.runId);
+  expect(await runtime.waitForRun(red.runId)).toMatchObject({ status: "completed" });
+  // The stopped turn's text was stored after both messages, which is what used to swap them.
+  expect(core.threads.transcript(chat.id).map((m) => m.content)).toEqual(["HANG job", "OWNER-1 use red", "OWNER-2 no, use blue", "partial", "laptop answer"]);
+  expect(order(HARNESSES["claude-cli"]!.prompts().at(-1)!, "OWNER-2", "OWNER-1")).toEqual(["OWNER-1", "OWNER-2"]);
+}, 20_000);
+
+test.each(["acp", "codex-app-server"])("%s: an owner who steers after an event was queued has the last word", async (name) => {
+  const { core, runtime } = t.daemon;
+  const { config, prompts } = HARNESSES[name]!;
+  core.upsertRole({ role: template(config) });
+  const chat = core.createThread({ title: "Event, then owner" });
+  const busy = event(chat.id, "SLOW NOSTEER job");
+  await streaming(busy);
+  const one = event(chat.id, "EVENT-ONE");
+  const two = event(chat.id, "EVENT-TWO");
+  await t.rpc("threads.send", { threadId: chat.id, content: "OWNER ignore events" });
+  expect(await runtime.waitForRun(one)).toMatchObject({ status: "completed" });
+  expect(await runtime.waitForRun(two)).toMatchObject({ status: "completed" });
+  const [forOne, forTwo] = prompts().slice(-2);
+  expect(order(forOne!, "OWNER", "EVENT-ONE")).toEqual(["EVENT-ONE", "OWNER"]);
+  expect(forOne).not.toContain("EVENT-TWO");
+  // The first run took the owner's message, so the second has only its own.
+  expect(forTwo).toContain("EVENT-TWO");
+  for (const text of ["OWNER", "EVENT-ONE"]) expect(forTwo).not.toContain(text);
+}, 20_000);
+
+test("a steering message whose queued run is stopped reaches the next run, still as the newest", async () => {
+  const { core, runtime } = t.daemon;
+  core.upsertRole({ role: template(HARNESSES["claude-cli"]!.config) });
+  const chat = core.createThread({ title: "Steered, then stopped" });
+  const busy = event(chat.id, "HANG job");
+  await streaming(busy);
+  const one = event(chat.id, "EVENT-ONE");
+  const two = event(chat.id, "EVENT-TWO");
+  const sent = await t.rpc("threads.send", { threadId: chat.id, content: "OWNER ignore events" });
+  expect(sent.runId).toBe(one);
+  await t.rpc("runs.cancel", { runId: one });
+  expect(await runtime.waitForRun(two)).toMatchObject({ status: "completed" });
+  expect(order(HARNESSES["claude-cli"]!.prompts().at(-1)!, "OWNER", "EVENT-TWO")).toEqual(["EVENT-TWO", "OWNER"]);
+}, 20_000);
+
+test("a message steered into the running turn is not put after the event that waited behind that turn", async () => {
+  const { core, runtime } = t.daemon;
+  core.upsertRole({ role: helmAgentTemplate() });
+  const asked: string[][] = [];
+  t.llm.setScript(async (req) => {
+    asked.push(req.messages.map((m) => JSON.stringify(m.content)));
+    const n = asked.length;
+    if (n === 1) await new Promise((_, reject) => req.signal!.addEventListener("abort", () => reject(new Error("aborted")), { once: true }));
+    return { text: `answer ${n}` };
+  });
+  const chat = core.createThread({ title: "Direct, steered" });
+  const busy = event(chat.id, "first job");
+  await until(() => asked.length === 1);
+  const one = event(chat.id, "EVENT-ONE");
+  expect(await t.rpc("threads.send", { threadId: chat.id, content: "OWNER use blue" })).toMatchObject({ runId: busy, steered: true });
+  expect(await runtime.waitForRun(one)).toMatchObject({ status: "completed" });
+  expect(asked).toHaveLength(3);
+  expect(order(asked[2]!.join("\n"), "EVENT-ONE", "answer 2", "OWNER")).toEqual(["OWNER", "answer 2", "EVENT-ONE"]);
+});
+
+test("a direct-API follow-up reads its own message last, and not the one queued behind it", async () => {
+  const { core, runtime } = t.daemon;
+  core.upsertRole({ role: helmAgentTemplate() });
+  const asked: { role: string; text: string }[][] = [];
+  let release = () => {};
+  const held = new Promise<void>((r) => (release = r));
+  t.llm.setScript(async (req) => {
+    asked.push(req.messages.map((m) => ({ role: m.role, text: JSON.stringify(m.content) })));
+    const n = asked.length;
+    if (n === 1) await held;
+    return { text: `answer ${n}` };
+  });
+  const chat = core.createThread({ title: "Direct" });
+  event(chat.id, "first job");
+  await until(() => asked.length === 1);
+  const runs = [event(chat.id, "EVENT-ONE"), event(chat.id, "EVENT-TWO")];
+  release();
+  for (const id of runs) expect(await runtime.waitForRun(id)).toMatchObject({ status: "completed" });
+  expect(asked).toHaveLength(3);
+  expect(JSON.stringify(asked[1])).not.toContain("EVENT-TWO");
+  for (const [i, text] of [[1, "EVENT-ONE"], [2, "EVENT-TWO"]] as const) {
+    expect(asked[i]!.at(-1)).toMatchObject({ role: "user", text: expect.stringContaining(text) });
+    expect(asked[i]!.at(-2)).toMatchObject({ role: "assistant", text: expect.stringContaining(`answer ${i}`) });
+  }
 });
 
 test("a harness run queued behind another reads what arrived while it waited", async () => {
@@ -179,3 +329,47 @@ test("a run stopped, or a role changed, by the sync right before the turn takes 
   expect(lines(LOGS.claude)).toHaveLength(before);
   beforeTurn = () => {};
 });
+
+test("a run that another pod took over during the sync, or while it waited its turn, does not run here too", async () => {
+  const { core, runtime } = t.daemon;
+  core.upsertRole({ role: helmAgentTemplate() });
+  const asked: string[] = [];
+  let release = () => {};
+  const held = new Promise<void>((r) => (release = r));
+  t.llm.setScript(async (req) => {
+    asked.push(JSON.stringify(req.messages));
+    if (asked.length === 1) await held;
+    return { text: "answered here" };
+  });
+  const takeOver = (threadId: string, model?: string) => {
+    pull(cloud, core);
+    if (model) cloud.upsertRole({ role: { ...helmAgentTemplate(), modelConfig: { ...helmAgentTemplate().modelConfig, model } } });
+    const run = cloud.listActiveRuns().find((r) => r.threadId === threadId && r.status === "queued")!;
+    cloud.moveRun(run.id, { podId: cloud.podId, epoch: run.epoch + 1 });
+    pull(core, cloud);
+  };
+  const settled = (runId: string) => until(() => !runtime.activeRunIds.includes(runId));
+
+  // While it waits behind another run.
+  const chat = core.createThread({ title: "Taken over" });
+  const first = await t.rpc("threads.send", { threadId: chat.id, content: "first" });
+  await until(() => asked.length === 1);
+  const waiting = await t.rpc("threads.send", { threadId: chat.id, content: "second", delivery: "followup" });
+  await Bun.sleep(50);
+  takeOver(chat.id);
+  release();
+  expect(await runtime.waitForRun(first.runId)).toMatchObject({ status: "completed" });
+  await settled(waiting.runId);
+  expect(core.runs.get(waiting.runId)).toMatchObject({ status: "queued", podId: cloud.podId });
+
+  // During the sync, which also changes the model: this pod leaves the run's record alone.
+  const other = core.createThread({ title: "Taken over in the sync" });
+  beforeTurn = () => takeOver(other.id, "another-model");
+  const moved = await t.rpc("threads.send", { threadId: other.id, content: "third" });
+  const { model } = core.runs.get(moved.runId)!;
+  await settled(moved.runId);
+  beforeTurn = () => {};
+  expect(core.getRole(core.getDefaultRoleId()!)!.modelConfig.model).toBe("another-model");
+  expect(core.runs.get(moved.runId)).toMatchObject({ status: "queued", podId: cloud.podId, model });
+  expect(asked).toHaveLength(1);
+}, 20_000);

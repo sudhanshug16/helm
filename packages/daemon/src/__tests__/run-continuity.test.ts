@@ -143,6 +143,7 @@ describe("a turn goes on on another computer", () => {
     expect(plain(cloud, threadId)).toEqual(expected as never);
     // The new session knows what happened, and what nobody knows.
     const asked = JSON.stringify(cloud.llm.requests.at(-1)!.messages);
+    expect(asked.indexOf("Write to Ada")).toBeLessThan(asked.indexOf("Writing to Ada."));
     for (const part of ['on the computer \\"laptop\\"', "UNKNOWN result", "send_letter to: Ada", "Writing to Ada.", "ask the owner"]) expect(asked).toContain(part);
 
     openLid(laptop);

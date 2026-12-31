@@ -94,6 +94,8 @@ export class HubSyncRelay {
   private inflight?: Promise<HubSyncRunResult>;
   private opsInflight?: Promise<{ pulled: number; pushed: number }>;
   private opsNext?: Promise<{ pulled: number; pushed: number }>;
+  /** The pass that starts once `inflight` ends, for callers that asked during it. */
+  private next?: Promise<HubSyncRunResult>;
   private meshInflight?: Promise<HubMeshDirectoryResponse | null>;
   private syncKeyCache?: string;
 
@@ -160,6 +162,7 @@ export class HubSyncRelay {
         });
         return;
       }
+      if (this.inflight) return;
       void this.syncNow().catch((err) => {
         this.lastError = errorMessage(err);
         this.deps.logger?.warn("hub sync relay tick failed", { error: this.lastError });
@@ -187,9 +190,22 @@ export class HubSyncRelay {
     }
   }
 
-  /** Ensure the local Cloud folder exists and run one full sync pass (deduped single-flight). */
+  /**
+   * Run one full sync pass that starts now or later. A pass already under way may be past the step the caller needs
+   * (messages go first, files last), so everyone who asks during it shares the one that follows.
+   */
   syncNow(): Promise<HubSyncRunResult> {
-    if (this.inflight) return this.inflight;
+    if (!this.inflight) return this.startSync();
+    this.next ??= this.inflight
+      .catch(() => undefined)
+      .then(() => {
+        this.next = undefined;
+        return this.inflight ?? this.startSync();
+      });
+    return this.next;
+  }
+
+  private startSync(): Promise<HubSyncRunResult> {
     const run = this.runFullSync().finally(() => {
       if (this.inflight === run) this.inflight = undefined;
     });
@@ -309,8 +325,7 @@ export class HubSyncRelay {
     if (!cfg.enabled || cfg.syncData === false || !this.deps.hubClient.getActiveConnection()) return null;
     try {
       const wait = await this.waitForInFlightUploads({ timeoutMs });
-      // A sync that is already going may be past the ops.
-      await Promise.all([this.syncNow().catch(() => undefined), this.syncOps().catch(() => undefined)]);
+      await this.syncNow().catch(() => undefined);
       return { folderPath: this.getCloudFolderPath(), activeTransfers: wait.remaining };
     } catch {
       return null;

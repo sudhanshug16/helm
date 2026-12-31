@@ -244,7 +244,7 @@ export class RunContinuity {
   }
 
   /** Not a run that some pod left behind long ago: its pod is there, or another one will go on with it. */
-  private waitsOrWorks(run: AgentRun): boolean {
+  waitsOrWorks(run: AgentRun): boolean {
     return run.podId === this.deps.core.podId || this.online().includes(run.podId) || this.checkpointOf(run) !== undefined || freshlyQueued(run);
   }
 

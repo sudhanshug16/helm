@@ -330,6 +330,21 @@ export class ThreadRepository {
   }
 
   /**
+   * The message a run was queued for: the last one its thread got, on the pod that queued it, before the run. The op
+   * log has that order. Times and ids do not: two events share a millisecond, and clients choose ids on their own clock.
+   */
+  wakeMessageId(run: { id: string; threadId: string }): string | undefined {
+    const table = this.require(run.threadId).kind === "task_thread" ? "task_messages" : "thread_messages";
+    return this.ctx.db.get<{ id: string }>(
+      `SELECT m.id FROM ${table} m
+       JOIN op_log r ON r.entity_id = ? AND r.kind = 'upsert'
+       JOIN op_log o ON o.entity_id = m.id AND o.kind = 'append' AND o.pod_id = r.pod_id AND o.pod_seq < r.pod_seq
+       WHERE m.thread_id = ? ORDER BY o.pod_seq DESC LIMIT 1`,
+      run.id, run.threadId,
+    )?.id;
+  }
+
+  /**
    * Up to `limit` messages that follow `afterId` in `transcript()` order, without attachments or tool calls.
    * No `afterId` starts at the beginning; one that is not in this thread falls back to every message with a greater id.
    */

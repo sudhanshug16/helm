@@ -11,6 +11,7 @@ import {
 } from "../files/cloud-folder-sync";
 import { HelmDaemon } from "../server";
 import { createLogger } from "../util/log";
+import { until } from "./helpers";
 
 const dirs: string[] = [];
 const cleanups: (() => Promise<void>)[] = [];
@@ -94,7 +95,8 @@ describe("PlaywrightPod lazy idle shutdown", () => {
 });
 
 describe("ops pulled from Helm Hub", () => {
-  test("clients reload once for a pull their events do not cover, and not for one they do", async () => {
+  /** Two pods of one account on a local Hub; `fetch` is the target's. */
+  async function twoPods(targetFetch?: typeof fetch) {
     const hub = createHubServer({ dataDir: tempDir("helm-hub-reload-"), dbPath: ":memory:" });
     const hubUrl = `http://127.0.0.1:${hub.listen(0, "127.0.0.1").port}`;
     cleanups.push(() => hub.close());
@@ -104,19 +106,69 @@ describe("ops pulled from Helm Hub", () => {
       body: JSON.stringify({ email: "dev@example.com", name: "Dev" }),
     });
     const { apiKey } = (await userRes.json()) as { apiKey: { key: string } };
-    const pod = async () => {
+    const pod = async (podFetch?: typeof fetch) => {
       const daemon = new HelmDaemon({
         config: { host: "127.0.0.1", port: 0, dataDir: tempDir("helm-pod-reload-"), tailscale: false, enablePlaywright: false },
         env: { HELM_HUB_URL: hubUrl, HELM_HUB_API_KEY: apiKey.key, HELM_CLOUD_WORKSPACE_DIR: tempDir("helm-ws-reload-") },
         background: false,
         logger: createLogger("silent"),
+        fetch: podFetch,
       });
       await daemon.start();
       cleanups.push(() => daemon.stop());
       return daemon;
     };
-    const source = await pod();
-    const target = await pod();
+    return { source: await pod(), target: await pod(targetFetch) };
+  }
+
+  test("a turn, and the flush after one, get their own pass when a sync is already moving files", async () => {
+    // Holds the target's sync once it is past its messages.
+    let atFiles: (() => void) | undefined;
+    let release = () => {};
+    let held = Promise.resolve();
+    const { source, target } = await twoPods((async (input: string | URL | Request, init?: RequestInit) => {
+      if (atFiles && String(input).includes("/api/sync/files/manifest?namespace=workspace")) {
+        atFiles();
+        atFiles = undefined;
+        await held;
+      }
+      return fetch(input, init);
+    }) as typeof fetch);
+    const thread = source.core.createThread({ title: "Synthetic chat" });
+    await source.hubSync.syncNow();
+    await target.hubSync.syncNow();
+    const holdSync = async () => {
+      held = new Promise((r) => (release = r));
+      const reached = new Promise<void>((r) => (atFiles = r));
+      void target.hubSync.syncNow();
+      await reached;
+    };
+    const say = (daemon: HelmDaemon, content: string) => daemon.core.replyToThread(thread.id, { content, authorType: "agent", authorId: thread.roleId });
+    const said = (daemon: HelmDaemon) => daemon.core.threads.transcript(thread.id).map((m) => m.content);
+
+    // The other pod answers while this one's sync is moving files, and a turn starts here.
+    await holdSync();
+    say(source, "from the other pod");
+    await source.hubSync.syncNow();
+    const ready = target.hubSync.prepareForAgentTurn();
+    await Bun.sleep(50);
+    release();
+    await ready;
+    expect(said(target)).toEqual(["from the other pod"]);
+
+    // The turn ends during another sync: its reply still leaves this pod.
+    await holdSync();
+    say(target, "from this pod");
+    target.hubSync.flushAfterAgentTurn();
+    release();
+    await until(async () => {
+      await source.hubSync.syncNow();
+      return said(source).includes("from this pod");
+    });
+  }, 30_000);
+
+  test("clients reload once for a pull their events do not cover, and not for one they do", async () => {
+    const { source, target } = await twoPods();
     const thread = source.core.createThread({ title: "Synthetic chat" });
     await source.hubSync.syncNow();
     await target.hubSync.syncNow();
