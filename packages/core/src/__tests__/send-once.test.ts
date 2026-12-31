@@ -125,6 +125,15 @@ describe("a repeated message id", () => {
   });
 });
 
+test("a queued run knows its own message, whatever the clocks and ids say", () => {
+  const core = pod();
+  const threadId = chat(core);
+  // All in one millisecond, with ids from clients whose clocks are ahead and behind.
+  const sent = [undefined, newId("message", Date.now() + 60_000), newId("message", 1), undefined].map((id) =>
+    core.sendToThread(threadId, { ...(id && { id }), authorType: "owner", authorId: "owner", content: "go", delivery: "followup" }));
+  for (const { message, runId } of sent) expect(core.threads.wakeMessageId({ id: runId!, threadId })).toBe(message.id);
+});
+
 describe("a message id already in use", () => {
   test("cannot read, move or overwrite a message of another chat or author", () => {
     const core = pod();

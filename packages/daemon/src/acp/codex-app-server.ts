@@ -45,7 +45,7 @@ import { errorMessage } from "../util/log";
 import { abortError, InternalBackendUnavailableError, InternalToolUseError, type InternalCompletionRequest, type InternalCompletionResult } from "./bare-session";
 import { sortEfforts, toReasoningEffort } from "./models";
 import { findExecutable, type Env } from "./presets";
-import { nextCursor, promptKey, promptTurn, steeredCursor, volatileBlock, type VolatileCursor } from "./prompt";
+import { markSeen, newCursor, promptKey, promptTurn, volatileBlock, type SessionCursor, type VolatileCursor } from "./prompt";
 import { preview, updateRunSummary, type AcpRunnerOptions, type AcpTurnInput, type AcpTurnResult } from "./runner";
 
 /* -------------------------------------------------------------------------- */
@@ -498,7 +498,7 @@ interface Conn {
   lastUsed: number;
 }
 
-interface Session extends VolatileCursor {
+interface Session extends VolatileCursor, SessionCursor {
   threadId: string;
   key: string;
   conn: Conn;
@@ -507,10 +507,6 @@ interface Session extends VolatileCursor {
   /** Model / effort the thread started with (restored when the role goes back to "Harness default"). */
   startModel?: string;
   startEffort?: string;
-  /** Last thread message the Codex thread has processed. */
-  lastMessageId?: string;
-  /** The previous turn was cancelled / failed before it finished. */
-  interrupted?: boolean;
   usageTotal?: CodexTokenUsageBreakdown;
   lastUsed: number;
 }
@@ -539,7 +535,7 @@ interface Turn {
   lastSummaryAt: number;
   thinking: boolean;
   lastError?: string;
-  /** Thread messages delivered into this turn with `turn/steer` (the session cursor moves past them). */
+  /** Thread messages delivered into this turn with `turn/steer` (the session has seen them). */
   steered: Set<string>;
   usageStart?: CodexTokenUsageBreakdown;
   usageEnd?: CodexTokenUsageBreakdown;
@@ -912,20 +908,17 @@ export class CodexAppServerRunner {
     if (!latest || isTerminalRunStatus(latest.status)) return cancelled();
     conn.turns.set(session.codexThreadId, turn);
     this.turnsByRun.set(input.run.id, turn);
-    const startSeen = input.history.at(-1)?.id;
-    // Messages steered into the turn were processed by it too: the cursor moves past them.
-    // Without any, it stays at `startSeen`, so the transcript (every message, with its tool output) is not read.
-    const seen = () => turn.steered.size ? steeredCursor(core.threads.transcript(input.thread.id), startSeen, turn.steered, turn.runId) : startSeen;
     // Partial output of a cancelled turn: persisted by the runtime so streamed tool calls survive Stop.
     const partial = (): AcpTurnResult => {
       const text = this.turnText(turn);
       session.interrupted = true;
-      session.lastMessageId = nextCursor(session.lastMessageId, seen(), { completed: false, producedOutput: !!text || turn.toolCalls.size > 0 });
+      if (text || turn.toolCalls.size) markSeen(session, input.history, turn.steered);
       return { text, messageId, toolCalls: finalizeCancelledToolCalls([...turn.toolCalls.values()]), stopReason: "cancelled" };
     };
     try {
       const params = this.turnStartParams(session, input);
       session.interrupted = false;
+      session.runs.add(turn.runId);
       const res = await conn.proc.request<{ turn: CodexTurn }>("turn/start", params, { timeoutMs: this.timeout() });
       if (res?.turn?.id) {
         turn.turnId = res.turn.id;
@@ -942,7 +935,7 @@ export class CodexAppServerRunner {
       }
       // Items carried on the completed turn fill any agent message whose deltas never arrived.
       for (const item of done.items ?? []) if (item?.type === "agentMessage") this.onAgentMessageCompleted(turn, item);
-      session.lastMessageId = nextCursor(session.lastMessageId, seen(), { completed: true, producedOutput: true });
+      markSeen(session, input.history, turn.steered);
       return { text: this.turnText(turn), messageId, toolCalls, stopReason: "end_turn" };
     } catch (e) {
       if (turn.cancelled) return partial();
@@ -974,9 +967,9 @@ export class CodexAppServerRunner {
   }
 
   private buildPrompt(session: Session, input: AcpTurnInput): { text: string; imagePaths: string[] } {
-    const fresh = !session.lastMessageId;
+    const fresh = !session.seen.size;
     const { resolveAttachment } = this.opts;
-    const { lines, messages } = promptTurn(input, { fresh, lastMessageId: session.lastMessageId, interrupted: session.interrupted }, this.opts.core, resolveAttachment);
+    const { lines, messages } = promptTurn(input, session, this.opts.core, resolveAttachment);
     // The stable prompt is the thread's developer instructions; memory / context ride on the turn when they change.
     const memory = volatileBlock(input, session, session.lastMemoryRev === undefined && !session.lastVolatileHash);
     const body = fresh ? `## Thread ${input.thread.id}\n${lines.join("\n\n")}` : lines.join("\n\n");
@@ -1088,7 +1081,10 @@ export class CodexAppServerRunner {
     const codexThreadId = res?.thread?.id;
     if (!codexThreadId) throw new Error(`Codex: ${resume ? "thread/resume" : "thread/start"} returned no thread id`);
     const model = input.role.modelConfig.model;
+    const { seen, runs } = resume ?? newCursor();
     const session: Session = {
+      seen,
+      runs,
       threadId: input.thread.id,
       key,
       conn,
@@ -1096,7 +1092,6 @@ export class CodexAppServerRunner {
       cwd,
       ...(resume?.startModel ? { startModel: resume.startModel } : !model || model === ACP_DEFAULT_MODEL ? (res.model ? { startModel: res.model } : {}) : {}),
       ...(resume?.startEffort ? { startEffort: resume.startEffort } : !input.role.modelConfig.effort && res.reasoningEffort ? { startEffort: res.reasoningEffort } : {}),
-      ...(resume?.lastMessageId ? { lastMessageId: resume.lastMessageId } : {}),
       ...(resume?.usageTotal ? { usageTotal: resume.usageTotal } : {}),
       ...(resume?.lastMemoryRev !== undefined ? { lastMemoryRev: resume.lastMemoryRev } : {}),
       ...(resume?.lastVolatileHash ? { lastVolatileHash: resume.lastVolatileHash } : {}),

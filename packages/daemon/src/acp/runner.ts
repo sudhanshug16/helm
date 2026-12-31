@@ -37,7 +37,7 @@ import { BareAcpPool, InternalBackendUnavailableError, type BareAcpLaunchConfig,
 import { ClaudeCliRunner } from "./claude-cli";
 import { CodexAppServerRunner, type CodexInternalRequest } from "./codex-app-server";
 import { findExecutable, resolveAcpLaunch, type AcpLaunch, type Env } from "./presets";
-import { nextCursor, promptKey, promptTurn, volatileBlock, type VolatileCursor } from "./prompt";
+import { markSeen, newCursor, promptKey, promptTurn, volatileBlock, type SessionCursor, type VolatileCursor } from "./prompt";
 import { mcpStdioProxyLaunch } from "./proxy-launch";
 
 export interface AcpRunnerOptions {
@@ -90,19 +90,15 @@ interface Conn {
   lastUsed: number;
 }
 
-interface Session extends VolatileCursor {
+interface Session extends VolatileCursor, SessionCursor {
   key: string;
   conn: Conn;
   sessionId: string;
   caps: Pick<AcpNewSessionResult, "configOptions" | "models" | "modes">;
   model: string;
   effort?: AgentRole["modelConfig"]["effort"];
-  /** Last thread message the agent has processed. */
-  lastMessageId?: string;
   /** The session already received Helm's context block (first prompt sent). */
   primed?: boolean;
-  /** The previous turn was cancelled before it finished. */
-  interrupted?: boolean;
   lastCostUsd: number;
   lastUsed: number;
 }
@@ -392,18 +388,18 @@ export class AcpRunner {
     const prompt = this.buildPrompt(session, input);
     session.primed = true;
     session.interrupted = false;
-    const lastSeen = input.history.at(-1)?.id;
+    session.runs.add(turn.runId);
     const startCost = session.lastCostUsd;
     // Partial output of a cancelled turn: persisted by the runtime so streamed tool calls survive Stop.
     const partial = (): AcpTurnResult => {
       session.interrupted = true;
-      session.lastMessageId = nextCursor(session.lastMessageId, lastSeen, { completed: false, producedOutput: !!turn.text.trim() || turn.toolCalls.size > 0 });
+      if (turn.text.trim() || turn.toolCalls.size) markSeen(session, input.history);
       return { text: turn.text.trim(), messageId, toolCalls: finalizeCancelledToolCalls([...turn.toolCalls.values()]), stopReason: "cancelled" };
     };
     try {
       const res = await acp.prompt(conn.proc, session.sessionId, prompt);
       if (turn.cancelled || res?.stopReason === "cancelled") return partial();
-      session.lastMessageId = nextCursor(session.lastMessageId, lastSeen, { completed: true, producedOutput: true });
+      markSeen(session, input.history);
       const usage = res?.usage ?? undefined;
       const costUsd = Math.max(0, session.lastCostUsd - startCost);
       if (usage || costUsd) {
@@ -432,7 +428,7 @@ export class AcpRunner {
   private buildPrompt(session: Session, input: AcpTurnInput): AcpContentBlock[] {
     const fresh = !session.primed;
     const { resolveAttachment } = this.opts;
-    const { lines, messages } = promptTurn(input, { fresh: !session.lastMessageId, lastMessageId: session.lastMessageId, interrupted: session.interrupted }, this.opts.core, resolveAttachment);
+    const { lines, messages } = promptTurn(input, session, this.opts.core, resolveAttachment);
     const blocks: AcpContentBlock[] = [];
     const memory = volatileBlock(input, session, fresh);
     if (fresh) {
@@ -502,6 +498,7 @@ export class AcpRunner {
     }
     if (!res?.sessionId) throw new Error(`${launch.label}: session/new returned no sessionId`);
     const session: Session = {
+      ...newCursor(),
       key,
       conn,
       sessionId: res.sessionId,

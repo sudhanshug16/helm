@@ -636,6 +636,7 @@ export class HelmDaemon {
       fetch: opts.fetch,
       logger: this.logger,
       onOpsApplied: () => this.reconcileMesh(),
+      onProgress: (progress) => this.hub.publish({ type: "mesh.sync.progress", progress }),
       mesh: {
         getSelfInfo: () => {
           const advertised = this.advertisedUrl;

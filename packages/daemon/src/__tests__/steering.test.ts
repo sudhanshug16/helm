@@ -1,9 +1,9 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { ACP_DEFAULT_ALLOWED_TOOLS, type AgentRole, type AgentRoleTemplate, type HelmStreamEvent, type RunId, type ThreadId, type ThreadMessage, helmAgentTemplate } from "@helm/protocol";
+import { ACP_DEFAULT_ALLOWED_TOOLS, type AgentRole, type AgentRoleTemplate, type HelmStreamEvent, type RunId, type ThreadId, type ThreadMessage, type ToolCall, helmAgentTemplate } from "@helm/protocol";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { messageOrigins, nextCursor, promptLines } from "../acp/prompt";
+import { markSeen, messageOrigins, newCursor, promptLines } from "../acp/prompt";
 import { CANCELLED_TOOL_CALL_ERROR, finalizeCancelledToolCalls } from "../agents/tool-call-stream";
 import { cleanupDirs, startDaemon, until, type TestDaemon } from "./helpers";
 
@@ -95,9 +95,13 @@ afterAll(async () => {
 
 describe("prompt helpers", () => {
   const role = { id: "agt_1" } as Pick<AgentRole, "id">;
-  const runs = new Map<string, { threadId: string }>([["run_own", { threadId: "thr_c" }], ["run_parent", { threadId: "thr_p" }], ["run_fork_src", { threadId: "thr_src" }]]);
+  const runs = new Map<string, { threadId: string; podId?: string }>([["run_own", { threadId: "thr_c" }], ["run_cloud", { threadId: "thr_c", podId: "pod_cloud" }], ["run_parent", { threadId: "thr_p" }], ["run_fork_src", { threadId: "thr_src" }]]);
+  const stored = new Map<string, ToolCall[]>();
   const core = {
+    podId: "pod_here",
+    podName: (id: string) => (id === "pod_cloud" ? "cloud" : undefined),
     runs: { get: (id: string) => runs.get(id) },
+    threads: { getMessage: (id: string) => ({ toolCalls: stored.get(id) ?? [] }) },
     getThread: (id: string) => (id === "thr_fork" ? { id, parentThreadId: "thr_src", branchFromMessageId: "msg_x" } : { id }),
   } as any;
   const msg = (id: string, content: string, extra: Partial<ThreadMessage> = {}) =>
@@ -122,24 +126,76 @@ describe("prompt helpers", () => {
       msg("msg_2", "my earlier answer", { runId: "run_own" as RunId }),
       msg("msg_3", "URGENT: stop", { runId: "run_parent" as RunId }),
     ];
-    const lines = promptLines({ history, role, thread: { id: "thr_c" } }, { fresh: false, lastMessageId: "msg_1" }, core);
+    const cursor = { seen: new Set(["msg_1"]), runs: new Set(["run_own"]) };
+    const lines = promptLines({ history, role, thread: { id: "thr_c" } }, cursor, core);
     expect(lines).toEqual(["[msg_3] Orchestrator (agent, from another thread thr_p): URGENT: stop"]);
-    const fresh = promptLines({ history, role, thread: { id: "thr_c" } }, { fresh: true }, core);
+    const fresh = promptLines({ history, role, thread: { id: "thr_c" } }, newCursor(), core);
     expect(fresh).toEqual([
       "[msg_1] Owner (owner): M1 owner asks",
       "[msg_2] Orchestrator (agent, you): my earlier answer",
       "[msg_3] Orchestrator (agent, from another thread thr_p): URGENT: stop",
     ]);
-    const interrupted = promptLines({ history: history.slice(0, 2), role, thread: { id: "thr_c" } }, { fresh: false, lastMessageId: "msg_1", interrupted: true }, core);
+    const interrupted = promptLines({ history: history.slice(0, 2), role, thread: { id: "thr_c" } }, { ...cursor, interrupted: true }, core);
     expect(interrupted[0]).toMatch(/previous turn was stopped/);
     expect(interrupted.at(-1)).toBe("[system] Continue.");
   });
 
-  test("cursor: completed turns advance; cancelled turns advance only once they produced output", () => {
-    expect(nextCursor("msg_0", "msg_1", { completed: true, producedOutput: false })).toBe("msg_1");
-    expect(nextCursor("msg_0", "msg_1", { completed: false, producedOutput: true })).toBe("msg_1");
-    expect(nextCursor("msg_0", "msg_1", { completed: false, producedOutput: false })).toBe("msg_0");
-    expect(nextCursor(undefined, "msg_1", { completed: false, producedOutput: false })).toBeUndefined();
+  test("a session gets every own reply it did not produce itself, marked with the pod it was made on and what it did there", () => {
+    const thread = { id: "thr_c" as ThreadId };
+    const calls = (n: number, status: ToolCall["status"] = "succeeded"): ToolCall[] =>
+      Array.from({ length: n }, (_, i) => ({ id: `c${i}`, tool: "acp.execute", input: { title: "Bash", input: { command: `step ${i}` } }, output: "SECRET_OUTPUT", status }));
+    stored.set("msg_3", calls(2));
+    stored.set("msg_4", calls(1, "failed"));
+    const history = [
+      msg("msg_1", "ask", { authorType: "owner", authorId: "owner", authorName: "Owner" }),
+      msg("msg_2", "answered here", { runId: "run_own" as RunId }),
+      msg("msg_3", "answered there", { runId: "run_cloud" as RunId }),
+      // Stopped there before it wrote anything.
+      msg("msg_4", "", { runId: "run_cloud" as RunId }),
+      msg("msg_5", "answered here by another harness", { runId: "run_other_harness" as RunId }),
+    ];
+    const session = { seen: new Set(["msg_1"]), runs: new Set(["run_own"]) };
+    const there = 'Orchestrator (agent, you, your earlier reply on another machine "cloud")';
+    const lines = promptLines({ history, role, thread }, session, core);
+    expect(lines).toEqual([
+      `[msg_3] ${there}: answered there\n[Tools you used there]\n- acp.execute title: Bash, input: {"command":"step 0"}\n- acp.execute title: Bash, input: {"command":"step 1"}`,
+      `[msg_4] ${there}: [Tools you used there]\n- acp.execute title: Bash, input: {"command":"step 0"} (failed)`,
+      "[msg_5] Orchestrator (agent, you): answered here by another harness",
+    ]);
+    // The transcript a fresh session starts from says it too.
+    expect(promptLines({ history, role, thread }, newCursor(), core)).toEqual([
+      "[msg_1] Owner (owner): ask", "[msg_2] Orchestrator (agent, you): answered here", ...lines,
+    ]);
+    markSeen(session, history);
+    expect(promptLines({ history, role, thread }, session, core)).toEqual(["[system] Continue."]);
+
+    // Long work stays compact: the newest calls, across the whole prompt.
+    stored.set("msg_3", calls(150));
+    const long = promptLines({ history, role, thread }, newCursor(), core).join("\n");
+    expect(long.match(/- acp\.execute/g)).toHaveLength(100);
+    expect(long).toContain("- …51 earlier calls");
+    expect(long).toContain("step 149");
+    expect(long).not.toContain("SECRET_OUTPUT");
+
+    // Past the limit a reply still says that it used tools, or one that holds nothing else would vanish.
+    stored.set("msg_3", calls(30));
+    stored.set("msg_4", calls(30));
+    const newest = msg("msg_6", "newest there", { runId: "run_cloud" as RunId });
+    stored.set("msg_6", calls(100));
+    expect(promptLines({ history: [...history, newest], role, thread }, { seen: new Set(["msg_1"]), runs: new Set(["run_own"]) }, core).slice(0, 2)).toEqual([
+      `[msg_3] ${there}: answered there\n[Tools you used there]\n- …30 earlier calls not listed`,
+      `[msg_4] ${there}: [Tools you used there]\n- …30 earlier calls not listed`,
+    ]);
+    stored.clear();
+  });
+
+  test("a message that lands before the last one a session read is still delivered; a steered one is not repeated", () => {
+    const say = (id: string) => msg(id, `text ${id}`, { authorType: "owner", authorId: "owner", authorName: "Owner" });
+    const session = newCursor();
+    // m4 was steered into the turn, m3 was posted during it but never delivered, m1 synced in later.
+    markSeen(session, [say("m2")], ["m4"]);
+    const lines = promptLines({ history: ["m1", "m2", "m3", "m4"].map(say), role, thread: { id: "thr_c" } }, session, core);
+    expect(lines).toEqual(["[m1] Owner (owner): text m1", "[m3] Owner (owner): text m3"]);
   });
 
   test("finalizeCancelledToolCalls settles in-flight calls as failed and keeps finished ones", () => {
