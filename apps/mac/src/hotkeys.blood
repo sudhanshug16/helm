@@ -1,12 +1,507 @@
 /// Keys that work in every app: combinations, a lone modifier, and Escape while something is on screen (`electron/modifier-hotkey.ts`).
-/// Dictation, Ask Helm and clips ask here for theirs; each hears `key` when it is pressed.
 ///
-/// Not built yet: README.md lists what it owes.
+/// Who wants a key calls `want`, and hears `key` when it is pressed: "toggle" for a combination or a quick tap, "start" and
+/// "stop" around a lone modifier that is held. `hotkey` means that the key began or stopped working: read it with `state_of`.
 namespace helm.hotkeys
 
-pub struct State {}
+/// Carbon for combinations and Escape, an event tap that only listens for a lone modifier.
+pub shareable extern service Native {
+    /// 0: taken. Anything else is macOS's own number for why not.
+    fn on(id: u32, code: u32, mods: u32) -> i32 = "helm_hotkeys_on"
+    fn off(id: u32) = "helm_hotkeys_off"
+    /// 0: listens. 1: macOS doesn't allow it yet. 2: it does, but only after Helm was opened again. Never asks for anything.
+    fn listen(code: u32) -> i32 = "helm_hotkeys_listen"
+    fn deaf() = "helm_hotkeys_deaf"
+}
+
+@derive(Copy, Eq, Show)
+pub enum Health {
+    Off
+    On
+    /// macOS doesn't let Helm hear it yet.
+    Permission
+    /// It does, but only after Helm was opened again.
+    Restart
+    Failed
+    /// This key can't work here.
+    Unusable
+}
+
+/// Somebody's key, and whether it works.
+pub struct Hotkey {
+    pub who: str
+    pub shortcut: str = ""
+    pub state: Health = .Off
+    /// `taken`, `conflict`, `unsupported`, `invalid`, `permission_denied` or `restart_needed`.
+    pub code: str = ""
+    pub error: str = ""
+    /// What macOS has, while it has it.
+    priv id: u32 = 0
+}
+
+pub struct State {
+    priv all: Vec<Hotkey> = []
+    /// A page records a new key.
+    priv paused: bool = false
+    /// The lone modifier that is listened for, or 0, and for whom.
+    priv lone: u32 = 0
+    priv lone_who: str = ""
+    priv tap: Tap = Tap {}
+    /// How often the tap ended by itself, and since when it worked.
+    priv ends: u64 = 0
+    priv since: u64 = 0
+    /// Who wants Escape, the newest last.
+    priv escapes: Vec<str> = []
+    priv count: u32 = 10
+}
 pub fn State.new() -> State { State {} }
 
-pub fn hear(mut _app: helm.App, _msg: helm.Msg) needs { helm.Quick } {}
+/// A page that keeps recording a key asks again well before this.
+priv const PAUSE_MS: u64 = 8_000
+priv const PERMISSION_MS: u64 = 3_000
+priv const RESTART_MS: u64 = 1_000
+/// One that keeps ending is left alone after this many restarts in a row.
+priv const RESTARTS: u64 = 5
+/// Working this long, it counts as healthy again.
+priv const HEALTHY_MS: u64 = 60_000
+priv const ESCAPE: u32 = 1
 
-pub fn call(mut _app: helm.App, _call: helm.Call) -> helm.Reply needs { helm.Quick } { .No("This version of the Helm app can't do that yet.") }
+// --- What other modules call ---------------------------------------------------------------------------------------------
+
+/// `who` wants this key from now on, or none when it is empty. One that works already stays as it is, also while it is held.
+pub fn want(mut app: helm.App, who: str, shortcut: str) needs { helm.Quick } {
+    let new = shortcut.trim()
+    let at = match app.hotkeys.all.find_index({ h => h.who == who }) {
+        .Some(i) => i
+        .None => { app.hotkeys.all.push(Hotkey { who: who.clone() }); app.hotkeys.all.len() - 1 }
+    }
+    if app.hotkeys.all[at].shortcut != new {
+        drop_key(mut app, at)
+        app.hotkeys.all[at].shortcut = new
+    }
+    app.hotkeys.ends = 0
+    settle(mut app)
+}
+
+/// After it was given up on, or another app let go of the keys.
+pub fn retry(mut app: helm.App) needs { helm.Quick } { app.hotkeys.ends = 0; settle(mut app) }
+
+pub fn state_of(app: helm.App, who: str) -> Hotkey {
+    for h in app.hotkeys.all { if h.who == who { return h.clone() } }
+    Hotkey { who: who.clone() }
+}
+
+/// Escape belongs to `who` while something of its is on screen, and it hears `escape`. Everybody else loses it, so not longer.
+pub fn escape(mut app: helm.App, who: str, on: bool) needs { helm.Quick } {
+    let had = app.hotkeys.escapes.len() > 0
+    app.hotkeys.escapes.retain { e => e != who }
+    if on { app.hotkeys.escapes.push(who.clone()) }
+    let has = app.hotkeys.escapes.len() > 0
+    if had == has { return }
+    if has { let _ = Native.on(ESCAPE, 53, 0) } else { Native.off(ESCAPE) }
+}
+
+/// As the menu and Settings write it: `Right Option (⌥)`, `⌥ Space`.
+pub fn label(shortcut: str) -> str {
+    if lone_modifier(shortcut) is .Some(m) { return m.label.clone() }
+    let out: Vec<str> = []
+    for part in shortcut.split("+") {
+        let p = part.trim()
+        if p.is_empty() { continue }
+        out.push(match std.text.ascii_lower_str(p) {
+            "commandorcontrol" | "cmdorctrl" | "command" | "cmd" | "super" | "meta" => "⌘"
+            "control" | "ctrl" => "⌃"
+            "alt" | "option" => "⌥"
+            "shift" => "⇧"
+            "return" => "↵"
+            "backspace" => "⌫"
+            "up" => "↑"
+            "down" => "↓"
+            "left" => "←"
+            "right" => "→"
+            _ => if p.len() == 1 { std.text.ascii_upper_str(p) } else { p }
+        })
+    }
+    if out.is_empty() { "Not set" } else { std.text.join(out, " ") }
+}
+
+pub fn is_lone_modifier(shortcut: str) -> bool { lone_modifier(shortcut).is_some() }
+
+/// For `DictationHotkey` in the protocol.
+pub fn word(s: Health) -> str {
+    match s { .Off => "off", .On => "on", .Permission => "permission", .Restart => "restart", .Failed => "failed", .Unusable => "unusable" }
+}
+
+// --- Messages and calls --------------------------------------------------------------------------------------------------
+
+pub fn hear(mut app: helm.App, msg: helm.Msg) needs { helm.Quick } {
+    match msg.kind {
+        "pressed" => {
+            let id = (std.num.parse_u64(msg.data) ?? 0).to_u32()
+            if id == ESCAPE {
+                if app.hotkeys.escapes.len() > 0 { let who = app.hotkeys.escapes[app.hotkeys.escapes.len() - 1].clone(); app.tell(who, "escape", "") }
+                return
+            }
+            let .Some(i) = app.hotkeys.all.find_index({ h => h.id == id && id != 0 }) else { return }
+            let who = app.hotkeys.all[i].who.clone()
+            app.tell(who, "key", "toggle")
+        }
+        // The lone modifier's side: which modifiers are down now, or that something else was pressed.
+        "flags" => {
+            let w = msg.data.split(" ")
+            if w.len() < 2 || app.hotkeys.lone == 0 { return }
+            let code = (std.num.parse_u64(w[0]) ?? 0).to_u32()
+            let now = app.now
+            let lone = app.hotkeys.lone
+            let what = app.hotkeys.tap.flags(lone, code, std.num.parse_u64(w[1]) ?? 0, now)
+            did(mut app, what)
+        }
+        "other" => if app.hotkeys.tap.other() { app.cancel("hotkeys", "held") }
+        "held" => if app.hotkeys.tap.held() { tell_lone(mut app, "start") }
+        "lost" => lost(mut app, msg.data)
+        "again" => listen_again(mut app)
+        "resume" => {
+            app.hotkeys.paused = false
+            settle(mut app)
+            // The page may have closed after it saved another one.
+            app.tell("dictation", "sync", "")
+        }
+        "ending" => {
+            drop_all(mut app)
+            Native.off(ESCAPE)
+        }
+        _ => {}
+    }
+}
+
+pub fn call(mut app: helm.App, call: helm.Call) -> helm.Reply needs { helm.Quick } {
+    app.cancel("hotkeys", "resume")
+    if std.json.Cursor.new(call.params).bool_or("on", false) ?? false {
+        app.hotkeys.paused = true
+        drop_all(mut app)
+        app.after(PAUSE_MS, "hotkeys", "resume", "")
+        return .Now("null")
+    }
+    app.hotkeys.paused = false
+    settle(mut app)
+    // The page has saved the new key, so its settings are read again before the answer.
+    helm.dictation.sync(mut app, call.id)
+    .Later
+}
+
+// --- Which keys macOS should have ----------------------------------------------------------------------------------------
+
+/// Why somebody can't have a key at all, before macOS is asked.
+priv struct No { state: Health, code: str, error: str }
+
+/// Who comes first when two want the same.
+priv fn rank(who: str) -> u64 { match who { "clips" => 0, "dictation" => 1, _ => 2 } }
+priv fn title(who: str) -> str { match who { "clips" => "Record a Clip", "dictation" => "Dictate & Paste", _ => "Ask Helm" } }
+
+/// Two of Helm's own can't be the same, and typing must stay typing.
+fn refuse(all: [Hotkey], at: u64) -> Option<No> {
+    let h = all[at]
+    let name = label(h.shortcut)
+    for other in all {
+        if other.who == h.who || rank(other.who) >= rank(h.who) || !same(other.shortcut, h.shortcut) { continue }
+        return .Some(No { state: .Failed, code: "conflict", error: "$name is already your ${title(other.who)} hotkey. Pick a different key for ${title(h.who)}." })
+    }
+    if is_lone_modifier(h.shortcut) {
+        if h.who == "dictation" { return .None }
+        return .Some(No { state: .Unusable, code: "unsupported", error: "${title(h.who)} needs a key combination (like ⌥ ⇧ Space), not $name on its own." })
+    }
+    let .Some(c) = read(h.shortcut) else { return .Some(No { state: .Failed, code: "invalid", error: "$name isn't a key Helm knows." }) }
+    if c.plain && c.mods & (COMMAND | CONTROL | OPTION) == 0 {
+        return .Some(No { state: .Failed, code: "invalid", error: "Use a key combination with Cmd, Ctrl or Option." })
+    }
+    .None
+}
+
+/// Makes macOS have what is wanted now. Whoever's key changed its state hears `hotkey`.
+priv fn settle(mut app: helm.App) needs { helm.Quick } {
+    if app.hotkeys.paused { return }
+    // First what has to go, as its keys may be somebody else's now.
+    for i in 0..app.hotkeys.all.len() {
+        if app.hotkeys.all[i].state == .On && refuse(app.hotkeys.all, i).is_some() { drop_key(mut app, i) }
+    }
+    for i in 0..app.hotkeys.all.len() {
+        if app.hotkeys.all[i].state == .On { continue }
+        let shortcut = app.hotkeys.all[i].shortcut.clone()
+        if shortcut.is_empty() { set(mut app, i, .Off, "", ""); continue }
+        if refuse(app.hotkeys.all, i) is .Some(no) { set(mut app, i, no.state, no.code, no.error); continue }
+        if lone_modifier(shortcut) is .Some(m) { listen(mut app, i, m.code); continue }
+        let c = read(shortcut) ?? Combo { code: 0, mods: 0, plain: true }
+        app.hotkeys.count += 1
+        let id = app.hotkeys.count
+        let said = Native.on(id, c.code, c.mods)
+        if said == 0 { app.hotkeys.all[i].id = id; set(mut app, i, .On, "", "") }
+        else { set(mut app, i, .Failed, "taken", "${label(shortcut)} is already claimed by another app.") }
+    }
+}
+
+priv fn drop_all(mut app: helm.App) needs { helm.Quick } { for i in 0..app.hotkeys.all.len() { drop_key(mut app, i) } }
+
+/// macOS gives the key back to everybody.
+priv fn drop_key(mut app: helm.App, i: u64) needs { helm.Quick } {
+    let id = app.hotkeys.all[i].id
+    if id != 0 { Native.off(id) }
+    app.hotkeys.all[i].id = 0
+    if app.hotkeys.lone != 0 && app.hotkeys.all[i].who == app.hotkeys.lone_who {
+        Native.deaf()
+        end_hold(mut app)
+        app.hotkeys.lone = 0
+        app.cancel("hotkeys", "again")
+    }
+    app.hotkeys.all[i].state = .Off
+    app.hotkeys.all[i].code = ""
+    app.hotkeys.all[i].error = ""
+}
+
+priv fn set(mut app: helm.App, i: u64, state: Health, code: str, error: str) needs { helm.Quick } {
+    let h = app.hotkeys.all[i].clone()
+    app.hotkeys.all[i].state = state
+    app.hotkeys.all[i].code = code.clone()
+    app.hotkeys.all[i].error = error.clone()
+    if h.state == state && h.code == code { return }
+    let more = if code.is_empty() { "" } else { ",\"code\":${helm.quote(code)}" }
+    let data = "{\"who\":${helm.quote(h.who)},\"shortcut\":${helm.quote(h.shortcut)},\"state\":\"${word(state)}\"$more}"
+    if state == .On || state == .Off { helm.log.info(app.config, "hotkeys", "hotkey", data) } else { helm.log.warn(app.config, "hotkeys", "hotkey", data) }
+    app.tell(h.who, "hotkey", "")
+    app.menu_changed()
+}
+
+// --- A lone modifier -----------------------------------------------------------------------------------------------------
+
+priv fn listen(mut app: helm.App, i: u64, code: u32) needs { helm.Quick } {
+    app.hotkeys.lone = code
+    app.hotkeys.lone_who = app.hotkeys.all[i].who.clone()
+    app.hotkeys.tap = Tap {}
+    match Native.listen(code) {
+        0 => { app.hotkeys.since = app.now; set(mut app, i, .On, "", "") }
+        1 => { set(mut app, i, .Permission, "permission_denied", DENIED); app.after(PERMISSION_MS, "hotkeys", "again", "") }
+        _ => { set(mut app, i, .Restart, "restart_needed", "macOS lets Helm hear this key only after Helm was opened again."); let _ = later(mut app) }
+    }
+}
+priv const DENIED: str = "macOS doesn't let Helm hear this key yet. Allow Accessibility for Helm."
+
+/// Tries again after 1, 2, 4 … seconds. False when nothing more will happen by itself.
+priv fn later(mut app: helm.App) -> bool {
+    let h = app.hotkeys.since
+    if h != 0 && app.now - h > HEALTHY_MS { app.hotkeys.ends = 0 }
+    app.hotkeys.since = 0
+    if app.hotkeys.ends >= RESTARTS { return false }
+    app.after(RESTART_MS << app.hotkeys.ends, "hotkeys", "again", "")
+    app.hotkeys.ends += 1
+    true
+}
+
+priv fn listen_again(mut app: helm.App) needs { helm.Quick } {
+    if app.hotkeys.paused { return }
+    let .Some(i) = lone_at(app) else { return }
+    let code = app.hotkeys.lone
+    listen(mut app, i, code)
+}
+
+/// It worked, and then macOS ended it.
+priv fn lost(mut app: helm.App, why: str) needs { helm.Quick } {
+    let .Some(i) = lone_at(app) else { return }
+    Native.deaf()
+    helm.log.warn(app.config, "hotkeys", "modifier hotkey stopped", "{\"why\":${helm.quote(why)}}")
+    end_hold(mut app)
+    if why == "denied" { set(mut app, i, .Permission, "permission_denied", DENIED); app.after(PERMISSION_MS, "hotkeys", "again", ""); return }
+    // One that is back in a second or two is no news.
+    if !later(mut app) { set(mut app, i, .Failed, "exited", "macOS stopped telling Helm about this key.") }
+}
+
+/// Held down to talk, and nobody is left to hear it come up: the microphone must not stay open.
+priv fn end_hold(mut app: helm.App) {
+    app.cancel("hotkeys", "held")
+    if app.hotkeys.tap.holding { tell_lone(mut app, "stop") }
+    app.hotkeys.tap = Tap {}
+}
+
+priv fn lone_at(app: helm.App) -> Option<u64> {
+    if app.hotkeys.lone == 0 { return .None }
+    app.hotkeys.all.find_index({ h => h.who == app.hotkeys.lone_who })
+}
+priv fn tell_lone(mut app: helm.App, what: str) { let who = app.hotkeys.lone_who.clone(); app.tell(who, "key", what) }
+
+priv fn did(mut app: helm.App, what: Did) {
+    match what {
+        .Nothing => {}
+        .Down => app.after(HOLD_MS, "hotkeys", "held", "")
+        .Up => app.cancel("hotkeys", "held")
+        .Toggle => { app.cancel("hotkeys", "held"); tell_lone(mut app, "toggle") }
+        .Stop => tell_lone(mut app, "stop")
+    }
+}
+
+/// Held this long with nothing else pressed, it is push-to-talk.
+pub const HOLD_MS: u64 = 350
+priv const TAP_MS: u64 = 1_500
+
+/// One modifier key on its own, as `helm-modifier-key.swift` read it.
+pub struct Tap {
+    priv down: bool = false
+    priv at: u64 = 0
+    /// Another key, modifier or click came while it was down: ⌥E, ⌥←, ⌥-click.
+    priv mixed: bool = false
+    pub holding: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum Did { Nothing, Down, Up, Toggle, Stop }
+
+/// The modifiers are `flags` now, and the key `code` made that change.
+pub fn Tap.flags(mut t: Tap, target: u32, code: u32, flags: u64, now: u64) -> Did {
+    if code != target { t.other(); return .Nothing }
+    let family = family_of(target)
+    let down = flags & family != 0
+    let sibling = false
+    let (own, both) = sides(target)
+    if down && both != 0 {
+        // Left and right have bits of their own. A keyboard that sends none is taken to change each time.
+        if flags & both != 0 { down = flags & own != 0; sibling = flags & (both ^ own) != 0 } else { down = !t.down }
+    }
+    if down && !t.down {
+        if flags & MODIFIERS & ~family != 0 || sibling { return .Nothing }
+        t.down = true
+        t.at = now
+        t.mixed = false
+        t.holding = false
+        return .Down
+    }
+    if down || !t.down { return .Nothing }
+    t.down = false
+    if t.holding { t.holding = false; return .Stop }
+    if !t.mixed && now - t.at < TAP_MS { .Toggle } else { .Up }
+}
+
+/// True when a hold that hasn't begun must not begin any more.
+pub fn Tap.other(mut t: Tap) -> bool {
+    if !t.down { return false }
+    t.mixed = true
+    !t.holding
+}
+
+/// The time is up. True when this is the start of a hold.
+pub fn Tap.held(mut t: Tap) -> bool {
+    if !t.down || t.mixed || t.holding { return false }
+    t.holding = true
+    true
+}
+
+// CGEventFlags: one bit per kind of modifier, and lower ones for the left and the right key (NX_DEVICE*KEYMASK).
+priv const F_SHIFT: u64 = 0x20000
+priv const F_CONTROL: u64 = 0x40000
+priv const F_OPTION: u64 = 0x80000
+priv const F_COMMAND: u64 = 0x100000
+priv const F_FN: u64 = 0x800000
+priv const MODIFIERS: u64 = 0x9E0000
+
+priv fn family_of(code: u32) -> u64 {
+    match code { 58 | 61 => F_OPTION, 54 | 55 => F_COMMAND, 56 | 60 => F_SHIFT, 59 | 62 => F_CONTROL, _ => F_FN }
+}
+/// The key's own bit, and both of its family.
+priv fn sides(code: u32) -> (u64, u64) {
+    match code {
+        59 => (0x01, 0x2001)
+        62 => (0x2000, 0x2001)
+        56 => (0x02, 0x06)
+        60 => (0x04, 0x06)
+        55 => (0x08, 0x18)
+        54 => (0x10, 0x18)
+        58 => (0x20, 0x60)
+        61 => (0x40, 0x60)
+        _ => (0, 0)
+    }
+}
+
+pub struct Lone { pub label: str, pub code: u32 }
+priv fn lone_modifier(shortcut: str) -> Option<Lone> {
+    let (label, code): (str, u32) = match shortcut.trim() {
+        "RightOption" => ("Right Option (⌥)", 61)
+        "LeftOption" => ("Left Option (⌥)", 58)
+        "RightCommand" => ("Right Command (⌘)", 54)
+        "LeftCommand" => ("Left Command (⌘)", 55)
+        "RightControl" => ("Right Control (⌃)", 62)
+        "LeftControl" => ("Left Control (⌃)", 59)
+        "RightShift" => ("Right Shift (⇧)", 60)
+        "LeftShift" => ("Left Shift (⇧)", 56)
+        "Fn" => ("Fn (🌐)", 63)
+        _ => return .None
+    }
+    .Some(Lone { label, code })
+}
+
+// --- Combinations, written as Electron's accelerators --------------------------------------------------------------------
+
+// Carbon's modifier bits.
+pub const COMMAND: u32 = 0x100
+pub const SHIFT: u32 = 0x200
+pub const OPTION: u32 = 0x800
+pub const CONTROL: u32 = 0x1000
+
+@derive(Copy, Eq, Show)
+pub struct Combo {
+    /// The key's place on the keyboard, as Carbon counts.
+    pub code: u32
+    pub mods: u32
+    /// It types something, so it must not be taken without a modifier.
+    pub plain: bool
+}
+
+/// `CommandOrControl+Shift+2` and the like; nothing when a part of it is unknown.
+pub fn read(shortcut: str) -> Option<Combo> {
+    let parts = shortcut.split("+")
+    let mods: u32 = 0
+    let key: Option<(u32, bool)> = .None
+    for part in parts {
+        let p = std.text.ascii_lower_str(part.trim())
+        let m: u32 = match p {
+            "commandorcontrol" | "cmdorctrl" | "command" | "cmd" | "super" | "meta" => COMMAND
+            "control" | "ctrl" => CONTROL
+            "alt" | "option" | "altgr" => OPTION
+            "shift" => SHIFT
+            _ => 0
+        }
+        if m != 0 { mods = mods | m; continue }
+        if key.is_some() { return .None }
+        let .Some(k) = key_code(p) else { return .None }
+        key = .Some(k)
+    }
+    let .Some(k) = key else { return .None }
+    .Some(Combo { code: k.0, mods, plain: k.1 })
+}
+
+/// Whether one press would set off both.
+pub fn same(a: str, b: str) -> bool {
+    if a.trim().is_empty() || b.trim().is_empty() { return false }
+    if is_lone_modifier(a) || is_lone_modifier(b) { return a.trim() == b.trim() }
+    let .Some(x) = read(a) else { return false }
+    let .Some(y) = read(b) else { return false }
+    x.code == y.code && x.mods == y.mods
+}
+
+/// Keys by their place on an American keyboard, as the page that records them names them. The second: whether it types.
+priv fn key_code(name: str) -> Option<(u32, bool)> {
+    let typing: i32 = match name {
+        "a" => 0, "s" => 1, "d" => 2, "f" => 3, "h" => 4, "g" => 5, "z" => 6, "x" => 7, "c" => 8, "v" => 9
+        "b" => 11, "q" => 12, "w" => 13, "e" => 14, "r" => 15, "y" => 16, "t" => 17, "o" => 31, "u" => 32, "i" => 34
+        "p" => 35, "l" => 37, "j" => 38, "k" => 40, "n" => 45, "m" => 46
+        "1" => 18, "2" => 19, "3" => 20, "4" => 21, "6" => 22, "5" => 23, "9" => 25, "7" => 26, "8" => 28, "0" => 29
+        "=" | "plus" => 24, "-" => 27, "]" => 30, "[" => 33, "'" => 39, ";" => 41, "\\" => 42, "," => 43, "/" => 44, "." => 47, "`" => 50
+        "space" => 49, "tab" => 48, "return" | "enter" => 36, "backspace" => 51, "delete" => 117, "escape" | "esc" => 53
+        "up" => 126, "down" => 125, "left" => 123, "right" => 124, "home" => 115, "end" => 119, "pageup" => 116, "pagedown" => 121
+        "insert" => 114, "num0" => 82, "num1" => 83, "num2" => 84, "num3" => 85, "num4" => 86, "num5" => 87, "num6" => 88, "num7" => 89
+        "num8" => 91, "num9" => 92, "numdec" => 65, "nummult" => 67, "numadd" => 69, "numdiv" => 75, "numsub" => 78
+        _ => -1
+    }
+    if typing >= 0 { return .Some((typing.to_u32(), true)) }
+    let f: i32 = match name {
+        "f1" => 122, "f2" => 120, "f3" => 99, "f4" => 118, "f5" => 96, "f6" => 97, "f7" => 98, "f8" => 100, "f9" => 101, "f10" => 109
+        "f11" => 103, "f12" => 111, "f13" => 105, "f14" => 107, "f15" => 113, "f16" => 106, "f17" => 64, "f18" => 79, "f19" => 80, "f20" => 90
+        _ => return .None
+    }
+    .Some((f.to_u32(), false))
+}

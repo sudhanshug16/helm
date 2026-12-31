@@ -180,26 +180,38 @@ What it says is decided in `src/setup_view.blood`, what happens in `src/setup.bl
   which `dictation` hears `asked`. Never ask macOS another way: this one asks once, however many want to know.
 - `permissions.get`, `.request`, `.openSettings`.
 
-### hotkeys (`modifier-hotkey.ts`, `scripts/helm-modifier-key.swift`, the `globalShortcut` parts)
+### hotkeys (`modifier-hotkey.ts`, `scripts/helm-modifier-key.swift`, the `globalShortcut` parts): done, a lone modifier not tried
 
-- Combinations through Carbon's `RegisterEventHotKey`; a lone modifier (Right Option) as tap and hold through an event tap; Escape
-  only while something is up that it closes.
-- Says on, permission, restart, failed or unusable; tries again when a permission arrives, restarts a tap that ended, 5 times.
+- Who wants a key calls `helm.hotkeys.want(mut app, who, shortcut)`, written as Electron's accelerators are, and hears `key`:
+  `toggle`, or `start` and `stop` around a lone modifier that is held for 350 ms. `helm.hotkeys.escape(mut app, who, on)` while
+  something is up that Escape closes; `who` hears `escape`.
+- `hotkey` means that a key began or stopped working: `helm.hotkeys.state_of`. On, permission, restart, failed or unusable; tried
+  again when a permission arrives, and up to 5 times when the tap ended.
 - `hotkeys.pause`: all rest while a page records a new one, 8 seconds at most.
-- Two of Helm's own keys can't be the same. A key without a modifier is refused.
-- The event tap can live in the app itself now. The helper process was needed because Electron couldn't.
+- Two of Helm's own keys can't be the same. A key that types something is refused without ⌘, ⌃ or ⌥.
+- The event tap is in the app itself. The helper process was needed because Electron couldn't. A test build isn't allowed to hear a
+  lone modifier, so tap and hold are only tested as logic.
 
-### dictation (`dictation.ts`, `dictation-hud-html.ts`, `src/lib/dictation-recorder.ts`, `mic-profiles.ts`, `dictation-audio.ts`)
+### dictation (`dictation.ts`, `dictation-hud-html.ts`, `src/lib/dictation-recorder.ts`, `mic-profiles.ts`, `dictation-audio.ts`): done, not tried with a real microphone
+
+`dictation.blood` decides; `mics.blood` is the choice of the microphone, `recordings.blood` the files, `pill.blood` where the pill goes,
+`sound.blood` silence and speed, `transcribe.blood` what helmd is sent.
 
 - Tap toggles, hold talks. Escape cancels. Says at once when helmd isn't there. Keeps the display awake.
 - The pill: over full-screen apps, never takes the keyboard, dragged and remembered per display, level bars, time, notes, the
   microphone list; gone 1.4 seconds after done, 3.2 after an error. Hidden from no screenshot, unlike the clip controls.
-- Sound goes to `~/.helm/dictation/recordings` every 2 seconds, so a crash loses nothing. Keeps 30 finished ones.
+- Sound goes to `~/.helm/dictation/recordings` every 2 seconds, as a WAV file that is whole after each, so a crash loses nothing. It is
+  made into a small M4A before it is sent. Keeps 30 finished ones, and all that couldn't be written down.
 - Stops 380 ms after the key (80 when it was quiet already). Pieces are sent at pauses, for cloud engines, and polished at the end.
-- Microphone: the one remembered for the devices connected now, or a named one; one picked in the pill counts for now; unplugged
-  while recording, the next one goes on in the same recording.
-- Puts the text into the app in front with ⌘V and gives the clipboard back; copies only, and says so, without Accessibility.
+- Microphone: the one remembered for the devices connected now, or a named one (`microphones.json`); one picked in the pill counts
+  for now; unplugged while recording, the next one goes on in the same recording.
+- Puts the text into the app in front with ⌘V and gives the clipboard back, pictures too; copies only, and says so, without
+  Accessibility. When macOS would ask about reading the clipboard each time, the text stays on it.
 - The menu's line for a key that doesn't work. `dictation.*`, `recordings.*`, `microphone.*`.
+- For another module: `app.tell("dictation", "ask", who)`, and `who` hears `said` with the words. `point` hears `dictation` with "yes" or
+  "no" when the settings change.
+- Left out: "Raw 16kHz capture" turned off, which had Chromium take out noise and even out the volume. It is always raw.
+- `HELM_DICTATION_SOUND`, only in a test build, is a WAV file that is listened to instead of a microphone. The clipboard is one of its own then.
 
 ### point: Ask Helm (`screen-point.ts`, `screen-point-helper.ts`, `screen-point-html.ts`, `src/lib/point-ask.ts`, `point-context.ts`)
 

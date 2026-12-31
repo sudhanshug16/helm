@@ -1,0 +1,138 @@
+/// Dictations on disk, in `dictation/recordings` of helmd's folder: the sound, and a `.json` with what became of it. The sound is
+/// written while somebody talks, so nothing of a long one is lost, whatever happens (`startSpool` … in `electron/dictation.ts`).
+namespace helm.recordings
+
+/// The same names as before, so older recordings can still be tried again.
+@derive(std.Json, Eq)
+pub struct Meta {
+    pub id: str = ""
+    /// `recording`, `pending`, `completed` or `failed`.
+    pub status: str = ""
+    @std.Json(rename: "audioPath") pub path: str = ""
+    @std.Json(rename: "mimeType") pub mime: str = ""
+    pub bytes: u64 = 0
+    @std.Json(rename: "durationMs") pub ms: u64 = 0
+    @std.Json(rename: "appName", omit_empty) pub app: str = ""
+    @std.Json(rename: "createdAt") pub created: str = ""
+    @std.Json(rename: "updatedAt") pub updated: str = ""
+    @std.Json(omit_empty) pub text: str = ""
+    @std.Json(rename: "rawText", omit_empty) pub raw: str = ""
+    @std.Json(omit_empty) pub error: str = ""
+}
+
+/// How many finished ones stay.
+priv const KEEP: u64 = 30
+
+pub fn folder(config: helm.Config) -> str { "${config.data}/dictation/recordings" }
+priv fn page(config: helm.Config, id: str) -> str { "${folder(config)}/$id.json" }
+pub fn sound(config: helm.Config, id: str) -> str { "${folder(config)}/$id.wav" }
+/// The same, made small.
+pub fn packed(config: helm.Config, id: str) -> str { "${folder(config)}/$id.m4a" }
+
+/// An id becomes a file's name.
+pub fn is_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 80 { return false }
+    for i in 0..id.len() { let b = id.byte(i); if !(std.text.is_ascii_alnum(b) || b == '_' || b == '-') { return false } }
+    true
+}
+
+priv fn stamp() -> str needs { std.sys.Clock } {
+    let t = std.sys.Clock.wall()
+    std.time.format_rfc3339(std.time.Timestamp { ns: t.ns - t.ns % 1_000_000 })
+}
+
+pub fn read(config: helm.Config, id: str) -> Option<Meta> needs { std.sys.Fs } {
+    if !is_id(id) { return .None }
+    let text = std.sys.Fs.read_text(page(config, id)) catch { _ => return .None }
+    let m = std.json.decode<Meta>(text) catch { std.json.Bad { .. } => return .None }
+    if m.id == id { .Some(m) } else { .None }
+}
+pub fn write(config: helm.Config, m: Meta) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let new = m.clone()
+    new.updated = stamp()
+    let path = page(config, m.id)
+    let done: Option<()> = try { own_file("$path.new", std.json.encode(new))?; std.sys.Fs.rename("$path.new", path)? }
+    done.is_some()
+}
+
+/// Only this person can read it.
+priv fn own_file(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 0o600)?
+    defer std.sys.Fs.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, bytes)?
+}
+
+/// The files of a new one. None: the disk doesn't want it.
+pub fn start(config: helm.Config, id: str, app: str) -> Option<Meta> needs { std.sys.Fs, std.sys.Clock } {
+    let path = sound(config, id)
+    let begun: Option<()> = try { std.sys.Fs.make_dir_all(folder(config))?; own_file(path, helm.sound.head(0))? }
+    if begun.is_none() { return .None }
+    let m = Meta { id: id.clone(), status: "recording", path, mime: "audio/wav", app: app.clone(), created: stamp() }
+    if write(config, m) { .Some(m) } else { .None }
+}
+
+/// Puts more sound after the `had` bytes that are there. What was written only in part counts as not written.
+pub fn add(m: Meta, had: u64, more: [u8]) -> bool needs { std.sys.Fs } {
+    let done: Option<()> = try {
+        let fd = std.sys.Fs.open(m.path, .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move fd)
+        put(fd, helm.sound.HEAD + had, more)?
+        // A file that ends here, however the app does, is a whole one.
+        put(fd, 0, helm.sound.head((had + more.len()) / 2))?
+    }
+    done.is_some()
+}
+priv fn put(fd: std.os.Fd, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n = 0u64
+    while n < bytes.len() {
+        let went = std.sys.Fs.write_at(fd, at + n, bytes[n..bytes.len()])?
+        if went == 0 { fail std.sys.IoError { kind: .Other { code: 5 }, path: "" } }
+        n += went
+    }
+}
+
+/// The samples from `from` to `to` of one still being made.
+pub fn piece(path: str, from: u64, to: u64) -> Vec<i16> needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(path, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        helm.sound.samples(std.sys.Fs.read_exact_at(fd, helm.sound.HEAD + from * 2, (to - from) * 2)?)
+    } catch { std.sys.IoError { .. } => [] }
+}
+
+/// The newest first.
+pub fn all(config: helm.Config) -> Vec<Meta> needs { std.sys.Fs } {
+    let out: Vec<Meta> = []
+    let files = std.sys.Fs.list(folder(config)) catch { std.sys.IoError { .. } => return out }
+    for f in files {
+        if !f.name.ends_with(".json") { continue }
+        let .Some(m) = read(config, f.name[0..f.name.len() - 5]) else { continue }
+        if std.sys.Fs.exists(m.path) ?? false { out.push(m) }
+    }
+    out.sort_by { a, b => std.text.cmp(b.created, a.created) }
+    out
+}
+
+pub fn delete(config: helm.Config, id: str) needs { std.sys.Fs } {
+    if !is_id(id) { return }
+    if read(config, id) is .Some(m) { if m.path.starts_with("${folder(config)}/$id.") { remove(m.path) } }
+    remove(sound(config, id))
+    remove(packed(config, id))
+    remove(page(config, id))
+}
+pub fn remove(path: str) needs { std.sys.Fs } { let _: Option<()> = try std.sys.Fs.remove(path) }
+
+/// What became of it.
+pub fn finish(config: helm.Config, id: str, change: |mut Meta| -> ()) needs { std.sys.Fs, std.sys.Clock } {
+    let .Some(m) = read(config, id) else { return }
+    change(mut m)
+    let _ = write(config, m)
+    if m.status != "completed" { return }
+    let n = 0u64
+    for other in all(config) {
+        if other.status != "completed" { continue }
+        n += 1
+        if n > KEEP { delete(config, other.id) }
+    }
+}
+pub fn size(path: str) -> u64 needs { std.sys.Fs } { try { std.sys.Fs.stat(path)?.len } catch { std.sys.IoError { .. } => 0 } }

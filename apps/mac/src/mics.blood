@@ -1,0 +1,172 @@
+/// Which microphone dictation uses: the one chosen for the devices that are connected now, or one kept under a name
+/// ("Home") that stays chosen whatever else is plugged in (`src/lib/mic-profiles.ts`). One picked in the pill counts for now.
+namespace helm.mics
+
+@derive(std.Json, Eq)
+pub struct Mic {
+    /// macOS's own, the same each time the device is connected.
+    @std.Json(rename: "deviceId") pub id: str = ""
+    pub label: str = ""
+}
+
+@derive(std.Json, Eq)
+pub struct Kept {
+    /// The devices it was chosen for, or an id of its own when it has a name from the person.
+    pub key: str = ""
+    pub name: str = ""
+    pub mic: Mic = Mic {}
+}
+
+/// `microphones.json` in the app's folder.
+@derive(std.Json, Eq)
+pub struct Saved {
+    pub setups: Vec<Kept> = []
+    pub named: Vec<Kept> = []
+    /// Which of `named` is chosen. Empty: whatever fits the devices.
+    pub chosen: str = ""
+}
+
+/// Without macOS's helpers for several devices at once, and each device once.
+pub fn real(all: [Mic]) -> Vec<Mic> {
+    let out: Vec<Mic> = []
+    for m in all {
+        let low = std.text.ascii_lower_str(m.label)
+        if m.id.is_empty() || low.contains("cadefaultdeviceaggregate") || low.contains("private aggregate") || out.any({ o => o.id == m.id }) { continue }
+        out.push(Mic { id: m.id.clone(), label: name(m.label) })
+    }
+    out
+}
+pub fn name(label: str) -> str { if label.trim().is_empty() { "Microphone" } else { label.trim() } }
+
+pub struct Setup { pub key: str, pub label: str }
+/// These devices together, whatever order they come in.
+pub fn setup(mics: [Mic]) -> Setup {
+    if mics.len() == 0 { return Setup { key: "default", label: "This Computer" } }
+    let names: Vec<str> = []
+    for m in mics { names.push(m.label.clone()) }
+    names.sort_by { a, b => std.text.cmp(std.text.ascii_lower_str(a), std.text.ascii_lower_str(b)) }
+    let parts: Vec<str> = []
+    let i = 0u64
+    while i < names.len() {
+        let n = 1u64
+        while i + n < names.len() && names[i + n] == names[i] { n += 1 }
+        parts.push(if n > 1 { "${names[i]} × $n" } else { names[i].clone() })
+        i += n
+    }
+    let more = if parts.len() > 3 { " +${parts.len() - 3}" } else { "" }
+    let first: Vec<str> = []
+    for p in parts { if first.len() < 3 { first.push(p.clone()) } }
+    Setup { key: std.text.ascii_lower_str(std.text.join(names, "|")), label: "${std.text.join(first, " + ")}$more" }
+}
+
+/// What dictation listens to.
+pub struct Pick {
+    /// Without the one picked for now. None: whatever macOS uses.
+    pub usual: Option<Mic> = .None
+    pub mic: Option<Mic> = .None
+    /// `mic` was picked for now, and isn't the usual one.
+    pub for_now: bool = false
+    /// Chosen by the person, but not connected.
+    pub missing: Option<Kept> = .None
+}
+
+pub fn pick(mics: [Mic], saved: Saved, now: Option<Mic>) -> Pick {
+    let usual: Option<Mic> = .None
+    let missing: Option<Kept> = .None
+    match preferred(mics, saved) {
+        .Some(k) => {
+            usual = find(mics, k.mic)
+            if usual.is_none() { missing = .Some(k.clone()) }
+        }
+        .None => if mics.len() > 0 { usual = .Some(mics[0].clone()) }
+    }
+    if now is .Some(want) {
+        if find(mics, want) is .Some(m) {
+            let same = match usual { .Some(u) => u.id == m.id, .None => false }
+            if !same { return Pick { usual, mic: .Some(m), for_now: true, missing } }
+        }
+    }
+    Pick { usual: usual.clone(), mic: usual, for_now: false, missing }
+}
+
+/// What the person chose for now, or for these devices.
+pub fn preferred(mics: [Mic], saved: Saved) -> Option<Kept> {
+    if !saved.chosen.is_empty() { for k in saved.named { if k.key == saved.chosen { return .Some(k.clone()) } } }
+    let key = setup(mics).key
+    for k in saved.setups { if k.key == key { return .Some(k.clone()) } }
+    .None
+}
+
+/// The same device, or one of the same name: some get a new id at another port.
+pub fn find(mics: [Mic], want: Mic) -> Option<Mic> {
+    for m in mics { if m.id == want.id { return .Some(m.clone()) } }
+    for m in mics { if std.text.eq_ignore_ascii_case(m.label, want.label) { return .Some(m.clone()) } }
+    .None
+}
+
+/// What a page asked to change. `made` is an id nobody has yet, for a new name.
+@derive(std.Json)
+priv struct Change { @std.Json(rename: "deviceId") id: Option<str> = .None, setup: Option<str> = .None, name: Option<str> = .None }
+
+/// Changes the choice, or says why not.
+pub fn change(mut saved: Saved, mics: [Mic], method: str, params: str, made: str) -> Option<str> {
+    let c = std.json.decode<Change>(params) catch { std.json.Bad { .. } => return .Some("Unknown call.") }
+    if method == "microphone.forget" {
+        let gone = c.setup ?? ""
+        saved.named.retain { k => k.key != gone }
+        if saved.chosen == gone { saved.chosen = "" }
+        return .None
+    }
+    if method == "microphone.set" && c.setup is .Some(key) {
+        if !saved.named.any({ k => k.key == key }) { return .Some("That name is no longer here.") }
+        saved.chosen = key.clone()
+        return .None
+    }
+    let here = setup(mics)
+    let .Some(id) = c.id else {
+        // Back to Helm's own pick for these devices.
+        saved.chosen = ""
+        saved.setups.retain { k => k.key != here.key }
+        return .None
+    }
+    let mic = Mic {}
+    for m in mics { if m.id == id { mic = m.clone() } }
+    if mic.id.is_empty() { return .Some("That microphone is no longer connected.") }
+    if method == "microphone.name" {
+        let name = (c.name ?? "").trim()
+        if name.is_empty() { return .Some("Give it a name.") }
+        // The same name again means this microphone from now on, not two of that name.
+        saved.named.retain { k => !std.text.eq_ignore_ascii_case(k.name, name) }
+        saved.named.push(Kept { key: made.clone(), name: helm.cut(name, 40), mic })
+        saved.chosen = made.clone()
+        return .None
+    }
+    saved.chosen = ""
+    saved.setups.retain { k => k.key != here.key }
+    saved.setups.push(Kept { key: here.key.clone(), name: here.label.clone(), mic })
+    .None
+}
+
+/// `MicrophoneChoice` in the protocol.
+pub fn answer(mics: [Mic], saved: Saved) -> str {
+    let named = saved.named.map { k => k.clone() }
+    named.sort_by { a, b => std.text.cmp(std.text.ascii_lower_str(a.name), std.text.ascii_lower_str(b.name)) }
+    let setups: Vec<str> = []
+    for k in named { setups.push("{\"id\":${helm.quote(k.key)},\"name\":${helm.quote(k.name)},\"label\":${helm.quote(k.mic.label)}}") }
+    let chosen = ""
+    if preferred(mics, saved) is .Some(k) {
+        let device = match find(mics, k.mic) { .Some(m) => ",\"deviceId\":${helm.quote(m.id)}", .None => "" }
+        let by_name = if !saved.chosen.is_empty() && k.key == saved.chosen { ",\"setup\":${helm.quote(k.key)}" } else { "" }
+        chosen = ",\"chosen\":{\"label\":${helm.quote(k.mic.label)}$device$by_name}"
+    }
+    "{\"devices\":${std.json.encode(mics.to_vec())},\"setups\":[${std.text.join(setups, ",")}]$chosen}"
+}
+
+pub fn load(config: helm.Config) -> Saved needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("${config.own}/microphones.json") catch { _ => return Saved {} }
+    std.json.decode<Saved>(text) catch { std.json.Bad { .. } => Saved {} }
+}
+pub fn save(config: helm.Config, saved: Saved) -> bool needs { std.sys.Fs } {
+    let done: Option<()> = try std.sys.Fs.write_atomic("${config.own}/microphones.json", std.json.encode(saved))
+    done.is_some()
+}
