@@ -1,14 +1,1092 @@
-/// Ask Helm, and pointing at the screen (`electron/screen-point.ts`).
+/// Ask Helm: a question over any app, with what is on screen, or what the person points at (`electron/screen-point.ts`,
+/// `src/lib/point-ask.ts`, `point-context.ts`, `point-geometry.ts`).
 ///
-/// Not built yet: README.md lists what it owes.
+/// 1. The key opens the composer at once, and the app in front stays in front. What was in front is read behind it: its
+///    name, title, text, address and a picture. The × drops that. Nothing leaves this computer until a question is sent.
+/// 2. "Point at screen" replaces it with one thing: an overlay marks what is under the pointer, or takes a dragged rectangle.
+/// 3. Return posts the question to helmd as a new chat, and the chat goes on in Ardia. What went wrong is said in the
+///    composer, where the question still is.
+///
+/// `native/Point.m` shows, reads and takes pictures. Everything is decided here: `take` turns one message into the next
+/// state and what native has to do (`Do`), so all of it can be tested without a screen.
+///
+/// All rectangles are macOS's points with the origin at the top left of the first screen.
 namespace helm.point
 
-pub struct State {}
+pub shareable extern service Native {
+    /// `what` is one of the words in `Do`, `data` JSON or text.
+    fn point_do(what: [u8], data: [u8]) = "helm_point_do"
+}
+
+/// How long Return waits for the screen that is still being read, and for the picture of something pointed at: there the
+/// picture may be all there is.
+priv const READ_WAIT_MS: u64 = 1200
+priv const PICTURE_WAIT_MS: u64 = 5000
+/// An app that doesn't tell Accessibility what it shows is given up on.
+priv const LOOK_MS: u64 = 900
+priv const KEEP_PICTURES: u64 = 40
+priv const LONGEST_QUESTION: u64 = 8000
+
+/// Something for native to do, and nothing else happens outside of the module's state.
+@derive(Eq)
+pub struct Do { pub what: str, pub data: str = "" }
+
+/// What the person chose, in `ask.json`.
+@derive(std.Json, Eq)
+pub struct Chosen {
+    pub enabled: bool = true
+    /// As Electron wrote it, such as `CommandOrControl+J`. Empty: no key.
+    pub shortcut: str = "CommandOrControl+J"
+}
+
+@derive(std.Json, Copy, Eq)
+pub struct Rect { pub x: f64 = 0.0, pub y: f64 = 0.0, pub width: f64 = 0.0, pub height: f64 = 0.0 }
+
+@derive(std.Json, Copy, Eq)
+pub struct Screen {
+    pub bounds: Rect = Rect {}
+    /// Without the menu bar and the Dock.
+    pub work: Rect = Rect {}
+}
+
+/// What the question is about.
+@derive(std.Json, Eq)
+pub struct Target {
+    /// `screen` (the window that was in front), `element` or `region`.
+    pub kind: str = ""
+    pub bounds: Rect = Rect {}
+    pub app: str = ""
+    pub bundle: str = ""
+    pub pid: i64 = 0
+    pub window: str = ""
+    pub role: str = ""
+    pub title: str = ""
+    pub about: str = ""
+    pub value: str = ""
+    /// One line of it, for the composer.
+    pub snippet: str = ""
+    /// What it says, and what is around it.
+    pub text: str = ""
+    /// Only when a browser tells it.
+    pub url: str = ""
+}
+
+@derive(std.Json, Eq)
+pub struct Picture { pub path: str = "", pub width: u64 = 0, pub height: u64 = 0, pub size: u64 = 0 }
+
+@derive(Eq)
+priv struct Picked { target: Target, picture: Picture = Picture {} }
+
+/// What native found when Ask Helm was opened.
+@derive(std.Json)
+priv struct Looked {
+    screens: Vec<Screen> = []
+    x: f64 = 0.0
+    y: f64 = 0.0
+    /// A window of Helm's own has the keyboard, such as setup.
+    own: bool = false
+    /// Milliseconds since 1970, and 16 letters nobody can guess, for ids.
+    at: u64 = 0
+    luck: str = ""
+}
+
+/// What is under the pointer, or in front.
+@derive(std.Json)
+priv struct Found {
+    no: u64 = 0
+    /// `yes`, `none`, `helm` (Helm's own, never read) or `untrusted` (no Accessibility).
+    is: str = "none"
+    target: Target = Target {}
+}
+
+@derive(std.Json)
+priv struct Shot { no: u64 = 0, picture: Picture = Picture {} }
+
+/// One question on its way, for `work`.
+@derive(std.Json)
+priv struct Sending {
+    session: str = ""
+    /// The message, for a picture that helmd took and for one that stays a file here.
+    stored: str = ""
+    local: str = ""
+    picture: Picture = Picture {}
+    picture_name: str = ""
+    title: str = ""
+    message: str = ""
+    /// Set when an earlier try got as far as making the chat.
+    thread: str = ""
+}
+
+@derive(std.Json)
+priv struct Sent { session: str = "", thread: str = "", error: str = "" }
+
+/// What the composer shows. Native knows nothing else about it.
+@derive(std.Json, Eq)
+pub struct View {
+    pub frame: Rect = Rect {}
+    /// `plain`: no context.
+    pub kind: str = "plain"
+    pub app: str = ""
+    pub detail: str = ""
+    pub tip: str = ""
+    pub pid: i64 = 0
+    pub picture: str = ""
+    pub reading: bool = false
+    pub can_drop: bool = false
+    pub can_point: bool = false
+    pub can_dictate: bool = false
+    pub hint: str = ""
+    pub busy: bool = false
+    pub error: str = ""
+    /// The chat is there, though the question isn't in it.
+    pub can_open: bool = false
+}
+
+/// What the overlay marks.
+@derive(std.Json, Eq)
+pub struct Mark {
+    pub screen: Rect = Rect {}
+    /// Picked: it stays marked, and the pointer goes through.
+    pub fixed: bool = false
+    pub bounds: Rect = Rect {}
+    pub app: str = ""
+    pub snippet: str = ""
+    pub pid: i64 = 0
+    /// Accessibility is missing: only rectangles can be picked.
+    pub untrusted: bool = false
+}
+
+@derive(Copy, Eq)
+priv enum Stage {
+    Closed
+    /// Native was asked where the pointer is.
+    Opens
+    Asks
+    Points
+}
+
+/// One Ask Helm, from the key to its end.
+priv struct Session {
+    stage: Stage = .Closed
+    /// The person's own key opened it, so the screen may be read. A page or the search can't have it read.
+    may_read: bool = false
+    id: str = ""
+    screens: Vec<Screen> = []
+    screen: Screen = Screen {}
+    at: u64 = 0
+    since: u64 = 0
+    luck: str = ""
+    picked: Option<Picked> = .None
+    /// The context from before "Point at screen". It comes back when nothing is picked.
+    before: Option<Picked> = .None
+    /// Still to come: what is in front, its text, and its picture.
+    front: bool = false
+    text: bool = false
+    shot: bool = false
+    shots: u64 = 0
+    /// Return was pressed before those came.
+    question: str = ""
+    busy: bool = false
+    /// A question went out, so its picture is kept.
+    sent: bool = false
+    error: str = ""
+    thread: str = ""
+    /// The id of a question that may have arrived: the same text again is posted once.
+    tried: str = ""
+    message: str = ""
+    tries: u64 = 0
+    /// Above what was picked, so it grows upwards.
+    above: bool = false
+    frame: Rect = Rect {}
+    /// While pointing.
+    pointing_since: u64 = 0
+    looks: u64 = 0
+    looking: bool = false
+    next: Option<(f64, f64)> = .None
+    under: Option<Target> = .None
+    untrusted: bool = false
+    area: Option<Rect> = .None
+    drags: bool = false
+}
+
+pub struct State {
+    pub chosen: Chosen = Chosen {}
+    /// Dictation is on, so the composer has a microphone.
+    priv can_dictate: bool = false
+    priv s: Session = Session {}
+    priv count: u64 = 0
+    priv todo: Vec<Do> = []
+    priv shown: View = View {}
+}
 pub fn State.new() -> State { State {} }
 
-pub fn hear(mut _app: helm.App, _msg: helm.Msg) needs { helm.Quick } {}
+pub fn hear(mut app: helm.App, msg: helm.Msg) needs { helm.Quick } {
+    if msg.kind == "started" { app.point.chosen = load(app.config); want_key(mut app) }
+    take(mut app, msg)
+    for d in std.mem.take(mut app.point.todo) {
+        match d.what {
+            "delete" => { let _: Option<()> = try std.sys.Fs.remove(d.data) }
+            "log" => helm.log.info(app.config, "app", "ask helm", d.data)
+            "escape" => helm.hotkeys.escape(mut app, "point", d.data == "on")
+            "allow" => helm.permissions.ask(mut app, "accessibility", "point", "allowed")
+            _ => Native.point_do(d.what, d.data)
+        }
+        // So that a test can see what is up. Looking at the screen would take Screen Recording.
+        if app.config.bundle != helm.RELEASED { note(app.config, d) }
+    }
+}
 
-/// Slow work, on a thread of its own. What it gives comes back to `hear` under the same kind.
-pub fn work(_config: helm.Config, _job: helm.Job) -> str needs { helm.Quick, http.Client } { "" }
+priv fn note(c: helm.Config, d: Do) needs { std.sys.Fs } {
+    // Text is the person's own.
+    if d.what == "log" || d.what == "insert" { return }
+    try {
+        let fd = std.sys.Fs.open("${c.own}/point.jsonl", .Append)?
+        defer std.sys.Fs.close_quiet(move fd)
+        std.sys.Fs.write_all(fd, "{\"what\":${helm.quote(d.what)},\"data\":${if d.data.starts_with("{") { d.data } else { helm.quote(d.data) }}}\n")?
+    } catch { std.sys.IoError { .. } => {} }
+}
 
-pub fn call(mut _app: helm.App, _call: helm.Call) -> helm.Reply needs { helm.Quick } { .No("This version of the Helm app can't do that yet.") }
+priv fn settings(c: helm.Config) -> str { "${c.own}/ask.json" }
+priv fn load(c: helm.Config) -> Chosen needs { std.sys.Fs } {
+    // A test build beside the real Helm must not take ⌘J from whoever has it.
+    let first = if c.bundle == helm.RELEASED { Chosen {} } else { Chosen { shortcut: "Control+Alt+Shift+J" } }
+    let text = std.sys.Fs.read_text(settings(c)) catch { _ => return first }
+    std.json.decode<Chosen>(text) catch { std.json.Bad { .. } => first }
+}
+
+pub fn call(mut app: helm.App, call: helm.Call) -> helm.Reply needs { helm.Quick } {
+    match call.method {
+        "pointAsk.get" => .Now(answer(app))
+        // A page can't have the screen read: only the person's own key does.
+        "pointAsk.start" => { app.tell("point", "start", ""); .Now("{\"ok\":true}") }
+        "pointAsk.set" => choose(mut app, call.params)
+        _ => .No("Unknown call.")
+    }
+}
+
+priv fn answer(app: helm.App) -> str {
+    let k = helm.hotkeys.state_of(app, "point")
+    let why = if k.code.is_empty() { "" } else { ",\"errorCode\":${helm.quote(k.code)},\"error\":${helm.quote(k.error)}" }
+    "{\"config\":${std.json.encode(app.point.chosen)},\"registration\":{\"ok\":${k.code.is_empty()},\"registered\":${k.state == .On},\"shortcut\":${helm.quote(app.point.chosen.shortcut)}$why}}"
+}
+
+priv fn choose(mut app: helm.App, params: str) -> helm.Reply needs { helm.Quick } {
+    let c = std.json.decode<Chosen>(params) catch { std.json.Bad { .. } => return .No("Unknown call.") }
+    c.shortcut = c.shortcut.trim()
+    // Turning the key off, or keeping the one there is, is always fine.
+    if c.enabled && !c.shortcut.is_empty() && !has_modifier(c.shortcut) && c.shortcut != app.point.chosen.shortcut {
+        return .No("Use a key combination with Cmd, Ctrl or Option.")
+    }
+    app.point.chosen = c
+    if (try std.sys.write_text(settings(app.config), std.json.encode(app.point.chosen))) is .Err(_) { helm.log.warn(app.config, "app", "could not save Ask Helm's key", "") }
+    want_key(mut app)
+    .Now(answer(app))
+}
+
+/// Shift alone isn't enough: such a key would be missing while typing.
+pub fn has_modifier(shortcut: str) -> bool {
+    let known: Vec<str> = ["cmd", "command", "ctrl", "control", "cmdorctrl", "commandorcontrol", "alt", "option", "altgr", "super", "meta"]
+    let parts = std.text.ascii_lower_str(shortcut).split("+")
+    for i in 0..parts.len() - 1 { if known.contains(parts[i].trim()) { return true } }
+    false
+}
+
+priv fn want_key(mut app: helm.App) needs { helm.Quick } {
+    let key = if app.point.chosen.enabled { app.point.chosen.shortcut.clone() } else { "" }
+    helm.hotkeys.want(mut app, "point", key)
+}
+
+priv fn act(mut app: helm.App, what: str, data: str) { app.point.todo.push(Do { what: what.clone(), data: data.clone() }) }
+/// What native should do, for tests.
+pub fn take_todo(mut app: helm.App) -> Vec<Do> { std.mem.take(mut app.point.todo) }
+
+/// One message. Changes only `app`: what has to happen outside is in `todo`.
+pub fn take(mut app: helm.App, msg: helm.Msg) {
+    match msg.kind {
+        "dictation" => { app.point.can_dictate = msg.data == "yes"; show(mut app) }
+        "key" => start(mut app, true)
+        "start" => start(mut app, false)
+        "looked" => looked(mut app, msg.data)
+        "ending" => close(mut app, "ended", false)
+        "send" => sent(mut app, msg.data)
+        "shot" => shot(mut app, msg.data)
+        _ => match app.point.s.stage {
+            .Asks => asks(mut app, msg)
+            .Points => points(mut app, msg)
+            _ => {}
+        }
+    }
+}
+
+// --- Opening and closing ------------------------------------------------------------------------------------------------
+
+priv fn start(mut app: helm.App, may_read: bool) {
+    match app.point.s.stage {
+        .Closed => {
+            app.point.s = Session { stage: .Opens, may_read }
+            act(mut app, "look", "")
+        }
+        .Opens => {}
+        // Already open: the keyboard goes there.
+        _ => act(mut app, "focus", "")
+    }
+}
+
+priv fn looked(mut app: helm.App, data: str) {
+    if app.point.s.stage != .Opens { return }
+    let l = std.json.decode<Looked>(data) catch { std.json.Bad { .. } => Looked {} }
+    if l.screens.is_empty() { app.point.s = Session {}; return }
+    app.point.count += 1
+    let screen = nearest(l.screens, l.x, l.y)
+    let reads = app.point.s.may_read && !l.own
+    let w = screen.work
+    app.point.s = Session {
+        stage: .Asks, id: "pt_${l.at}_${app.point.count}", screens: l.screens.clone(), screen, at: l.at, since: app.now, luck: l.luck.clone()
+        front: reads, text: reads
+        frame: rounded(Rect { x: w.x + (w.width - WIDTH) / 2.0, y: w.y + (w.height - SHORTEST) / 3.0, width: WIDTH, height: SHORTEST })
+    }
+    if reads {
+        // Before the composer has the keyboard.
+        act(mut app, "front", "")
+        app.after(LOOK_MS, "point", "late front", "")
+    }
+    show(mut app)
+}
+
+priv fn close(mut app: helm.App, why: str, back: bool) {
+    if app.point.s.stage == .Closed { return }
+    if !app.point.s.sent {
+        discard(mut app, app.point.s.picked)
+        discard(mut app, app.point.s.before)
+    }
+    for kind in ["late front", "late send", "late hit"] { app.cancel("point", kind) }
+    escape(mut app, false)
+    // `back`: a window of Helm's that had the keyboard gets it again.
+    act(mut app, "close", if back { "back" } else { "" })
+    log(mut app, "\"closed\":${helm.quote(why)},\"sent\":${app.point.s.sent}")
+    app.point.s = Session {}
+    app.point.shown = View {}
+}
+
+priv fn log(mut app: helm.App, fields: str) { act(mut app, "log", "{$fields}") }
+
+/// Escape works anywhere while the overlay is up, so nobody is trapped under it.
+priv fn escape(mut app: helm.App, on: bool) { act(mut app, "escape", if on { "on" } else { "off" }) }
+
+priv fn discard(mut app: helm.App, p: Option<Picked>) {
+    if p is .Some(p) && !p.picture.path.is_empty() { act(mut app, "delete", p.picture.path) }
+}
+
+// --- What was in front --------------------------------------------------------------------------------------------------
+
+priv fn reading(s: Session) -> bool { s.front || s.text || s.shot }
+
+/// Whatever still comes is dropped.
+priv fn stop_reading(mut app: helm.App) {
+    app.point.s.front = false
+    app.point.s.text = false
+    app.point.s.shot = false
+    app.cancel("point", "late front")
+}
+
+/// Nothing more is coming: a question that waited for it goes out.
+priv fn read_on(mut app: helm.App) {
+    if !reading(app.point.s) {
+        app.cancel("point", "late front")
+        if !app.point.s.question.is_empty() && !app.point.s.busy { post(mut app); return }
+    }
+    show(mut app)
+}
+
+/// The app in front and its window, which takes no permission. Its text follows as `text`.
+priv fn front(mut app: helm.App, data: str) {
+    if !app.point.s.front { return }
+    app.point.s.front = false
+    let f = std.json.decode<Found>(data) catch { std.json.Bad { .. } => Found {} }
+    if f.is == "helm" { app.point.s.text = false; read_on(mut app); return }
+    let t = cleaned(f.target)
+    t.kind = "screen"
+    // It may be on another screen than the pointer.
+    let screen = if empty(t.bounds) { app.point.s.screen } else { most_on(app.point.s.screens, t.bounds) }
+    if empty(t.bounds) { t.bounds = screen.bounds }
+    let area = intersect(t.bounds, screen.bounds)
+    app.point.s.picked = .Some(Picked { target: t })
+    shoot(mut app, area)
+    read_on(mut app)
+}
+
+priv fn front_text(mut app: helm.App, data: str) {
+    if !app.point.s.text { return }
+    app.point.s.text = false
+    let f = std.json.decode<Found>(data) catch { std.json.Bad { .. } => Found {} }
+    let more = cleaned(f.target)
+    if app.point.s.picked is .Some(p) {
+        let p = p.clone()
+        if !more.window.is_empty() { p.target.window = more.window.clone() }
+        p.target.snippet = more.snippet.clone()
+        p.target.text = more.text.clone()
+        p.target.url = more.url.clone()
+        app.point.s.picked = .Some(p)
+    }
+    read_on(mut app)
+}
+
+/// Native takes no picture, and asks for nothing, when Screen Recording isn't allowed.
+priv fn shoot(mut app: helm.App, area: Rect) {
+    if area.width < 2.0 || area.height < 2.0 { return }
+    app.point.s.shot = true
+    app.point.s.shots += 1
+    let path = "${app.config.data}/point/screenshots/${app.point.s.id}-${app.point.s.shots}.png"
+    act(mut app, "shoot", "{\"no\":${shot_no(app)},\"area\":${std.json.encode(area)},\"path\":${helm.quote(path)}}")
+}
+/// Never the same in two sessions: a late picture must not end up in the next one.
+priv fn shot_no(app: helm.App) -> u64 { app.point.count * 1000 + app.point.s.shots }
+
+priv fn shot(mut app: helm.App, data: str) {
+    let s = std.json.decode<Shot>(data) catch { std.json.Bad { .. } => return }
+    let there = !s.picture.path.is_empty()
+    if app.point.s.stage == .Closed || !app.point.s.shot || s.no != shot_no(app) {
+        if there { act(mut app, "delete", s.picture.path) }
+        return
+    }
+    app.point.s.shot = false
+    if there {
+        app.work("point", "prune", "")
+        if app.point.s.picked is .Some(p) { app.point.s.picked = .Some(Picked { target: p.target.clone(), picture: s.picture.clone() }) }
+    }
+    read_on(mut app)
+}
+
+// --- The composer -------------------------------------------------------------------------------------------------------
+
+priv fn asks(mut app: helm.App, msg: helm.Msg) {
+    match msg.kind {
+        "front" => front(mut app, msg.data)
+        "text" => front_text(mut app, msg.data)
+        "late front" => { app.point.s.front = false; app.point.s.text = false; read_on(mut app) }
+        "fit" => fit(mut app, msg.data)
+        "point" => point(mut app)
+        "drop" => {
+            if app.point.s.busy || !app.point.s.question.is_empty() { return }
+            stop_reading(mut app)
+            discard(mut app, app.point.s.picked)
+            app.point.s.picked = .None
+            show(mut app)
+        }
+        "ask" => ask(mut app, msg.data)
+        "late send" => if !app.point.s.question.is_empty() && !app.point.s.busy { post(mut app) }
+        "mic" => app.tell("dictation", "ask", "point")
+        // What was dictated. It goes after what is there.
+        "said" => if !msg.data.trim().is_empty() { act(mut app, "insert", helm.cut(msg.data.trim(), LONGEST_QUESTION)) }
+        "open" => {
+            if app.point.s.thread.is_empty() { return }
+            let thread = app.point.s.thread.clone()
+            helm.ardia.open_chat(mut app, thread)
+            close(mut app, "opened", false)
+        }
+        "close" => close(mut app, "closed", true)
+        _ => {}
+    }
+}
+
+/// What there is worth showing or sending: a screen nobody can name, without words and without a picture, is nothing.
+priv fn context(s: Session) -> Option<Picked> {
+    let .Some(p) = s.picked else { return .None }
+    let t = p.target
+    let named = !t.app.is_empty() || !t.window.is_empty() || !t.text.is_empty()
+    if t.kind == "screen" && !named && p.picture.path.is_empty() { .None } else { .Some(p.clone()) }
+}
+
+/// The composer as it should be now.
+pub fn view(app: helm.App) -> View {
+    let s = app.point.s
+    let waits = s.busy || !s.question.is_empty()
+    let v = View {
+        frame: s.frame, busy: waits, error: s.error.clone(), can_dictate: app.point.can_dictate, can_open: !s.thread.is_empty() && !waits
+        reading: reading(s), can_point: true, hint: "Ask Helm anything…"
+    }
+    if context(s) is .Some(p) {
+        let t = p.target
+        v.kind = t.kind.clone()
+        v.app = label(t)
+        v.tip = summary(t)
+        v.pid = t.pid
+        v.picture = p.picture.path.clone()
+        v.can_drop = t.kind == "screen"
+        v.can_point = t.kind == "screen"
+        v.detail = match t.kind {
+            "screen" => screen_detail(t, 90)
+            "region" => "Region · ${whole(t.bounds.width)} × ${whole(t.bounds.height)}"
+            _ => { let line = one(if t.snippet.is_empty() { t.title } else { t.snippet }, 90); if line.is_empty() { "" } else { "“$line”" } }
+        }
+        if t.kind != "screen" { v.hint = "Ask anything about this…" }
+    }
+    v
+}
+
+priv fn show(mut app: helm.App) {
+    if app.point.s.stage != .Asks { return }
+    let v = view(app)
+    if v == app.point.shown { return }
+    act(mut app, "show", std.json.encode(v))
+    app.point.shown = v
+}
+
+@derive(std.Json)
+priv struct Fit { height: f64 = 0.0, frame: Rect = Rect {} }
+
+/// The text has grown or shrunk. `frame` is where the person has dragged the composer to.
+priv fn fit(mut app: helm.App, data: str) {
+    let f = std.json.decode<Fit>(data) catch { std.json.Bad { .. } => return }
+    if empty(f.frame) { return }
+    let area = if app.point.s.screens.is_empty() { app.point.s.screen.work } else { most_on(app.point.s.screens, f.frame).work }
+    app.point.s.frame = resize(f.frame, card_height(f.height), area, app.point.s.above)
+    show(mut app)
+}
+
+// --- Pointing -----------------------------------------------------------------------------------------------------------
+
+priv fn point(mut app: helm.App) {
+    let s = app.point.s
+    if s.busy || !s.question.is_empty() || !view(app).can_point { return }
+    stop_reading(mut app)
+    app.point.s.before = context(app.point.s)
+    app.point.s.picked = .None
+    app.point.s.stage = .Points
+    app.point.s.pointing_since = app.now
+    app.point.s.looking = false
+    app.point.s.under = .None
+    app.point.s.next = .None
+    app.point.s.area = .None
+    app.point.s.drags = false
+    app.point.s.error = ""
+    escape(mut app, true)
+    mark(mut app)
+}
+
+priv fn mark(mut app: helm.App) {
+    let s = app.point.s
+    let m = Mark { screen: s.screen.bounds, untrusted: s.untrusted }
+    if s.under is .Some(t) {
+        m.bounds = intersect(t.bounds, s.screen.bounds)
+        m.app = label(t)
+        m.snippet = one(if t.snippet.is_empty() { t.title } else { t.snippet }, 60)
+        m.pid = t.pid
+    }
+    act(mut app, "mark", std.json.encode(m))
+}
+
+@derive(std.Json) priv struct Spot { x: f64 = 0.0, y: f64 = 0.0 }
+
+priv fn points(mut app: helm.App, msg: helm.Msg) {
+    match msg.kind {
+        "at" => {
+            let p = std.json.decode<Spot>(msg.data) catch { std.json.Bad { .. } => return }
+            if app.point.s.drags || app.point.s.area.is_some() { return }
+            // One look at a time; the newest place is next.
+            if app.point.s.looking { app.point.s.next = .Some((p.x, p.y)) } else { look(mut app, p.x, p.y) }
+        }
+        "hit" => {
+            let f = std.json.decode<Found>(msg.data) catch { std.json.Bad { .. } => return }
+            if app.point.s.looking && f.no == app.point.s.looks { hit(mut app, f) }
+        }
+        "late hit" => if app.point.s.looking { hit(mut app, Found { is: "slow" }) }
+        "drag" => { app.point.s.drags = true; app.point.s.under = .None; app.point.s.next = .None }
+        // Let go after hardly any way: nothing was meant.
+        "drag off" => { app.point.s.drags = false; mark(mut app) }
+        "pick" => if app.point.s.under is .Some(t) && app.point.s.area.is_none() { picked(mut app, t.clone()) }
+        "region" => dragged(mut app, msg.data)
+        // Another app came to the front. Right after it appeared that is only the overlay settling in.
+        "left" => if app.now >= app.point.s.pointing_since + 500 { cancel(mut app) }
+        "cancel" | "escape" => cancel(mut app)
+        // To System Settings: nothing of Helm's may be in the way there.
+        "allow" => { close(mut app, "accessibility", false); act(mut app, "allow", "") }
+        _ => {}
+    }
+}
+
+priv fn look(mut app: helm.App, x: f64, y: f64) {
+    app.point.s.looking = true
+    app.point.s.looks += 1
+    app.after(LOOK_MS, "point", "late hit", "")
+    act(mut app, "hit", "{\"no\":${app.point.s.looks},\"x\":$x,\"y\":$y}")
+}
+
+priv fn hit(mut app: helm.App, f: Found) {
+    app.point.s.looking = false
+    app.cancel("point", "late hit")
+    let t = cleaned(f.target)
+    t.kind = "element"
+    if app.point.s.area is .Some(area) {
+        // Only the name of the app under it is wanted.
+        let known = f.is == "yes"
+        picked(mut app, Target { kind: "region", bounds: area, app: if known { t.app.clone() } else { "" }, window: if known { t.window.clone() } else { "" }, pid: if known { t.pid } else { 0 } })
+        return
+    }
+    if !app.point.s.drags {
+        app.point.s.untrusted = f.is == "untrusted"
+        app.point.s.under = if f.is == "yes" && !empty(t.bounds) { .Some(t) } else { .None }
+        mark(mut app)
+    }
+    if app.point.s.next is .Some((x, y)) {
+        app.point.s.next = .None
+        look(mut app, x, y)
+    }
+}
+
+priv fn dragged(mut app: helm.App, data: str) {
+    let r = std.json.decode<Rect>(data) catch { std.json.Bad { .. } => Rect {} }
+    let area = intersect(r, app.point.s.screen.bounds)
+    app.point.s.drags = false
+    if area.width < 4.0 || area.height < 4.0 { mark(mut app); return }
+    if app.point.s.area.is_some() { return }
+    app.point.s.area = .Some(area)
+    app.point.s.next = .None
+    look(mut app, area.x + area.width / 2.0, area.y + area.height / 2.0)
+}
+
+priv fn stop_pointing(mut app: helm.App) {
+    app.cancel("point", "late hit")
+    escape(mut app, false)
+    app.point.s.stage = .Asks
+    app.point.s.under = .None
+    app.point.s.next = .None
+    app.point.s.looking = false
+    // It was hidden meanwhile, so it is shown whatever it was before.
+    app.point.shown = View {}
+}
+
+priv fn cancel(mut app: helm.App) {
+    stop_pointing(mut app)
+    app.point.s.picked = app.point.s.before.clone()
+    app.point.s.before = .None
+    act(mut app, "unmark", "")
+    show(mut app)
+}
+
+/// The mark stays where it is, and the composer comes up beside it with the unsent text.
+priv fn picked(mut app: helm.App, t: Target) {
+    stop_pointing(mut app)
+    discard(mut app, app.point.s.before)
+    app.point.s.before = .None
+    let screen = app.point.s.screen
+    let area = intersect(t.bounds, screen.bounds)
+    act(mut app, "mark", std.json.encode(Mark { screen: screen.bounds, fixed: true, bounds: area }))
+    let (frame, above) = place(t.bounds, app.point.s.frame.height, screen.work)
+    app.point.s.frame = frame
+    app.point.s.above = above
+    log(mut app, "\"picked\":${helm.quote(t.kind)},\"chars\":${t.text.len()}")
+    app.point.s.picked = .Some(Picked { target: t.clone() })
+    shoot(mut app, area)
+    show(mut app)
+}
+
+// --- Asking -------------------------------------------------------------------------------------------------------------
+
+priv fn ask(mut app: helm.App, text: str) {
+    let question = helm.cut(text.trim(), LONGEST_QUESTION)
+    if question.is_empty() || app.point.s.busy || !app.point.s.question.is_empty() { return }
+    app.point.s.question = question
+    app.point.s.error = ""
+    if reading(app.point.s) {
+        // Return was faster than the screen. After a moment it goes out with whatever is known by then.
+        let pointed = app.point.s.picked is .Some(p) && p.target.kind != "screen"
+        app.after(if pointed { PICTURE_WAIT_MS } else { READ_WAIT_MS }, "point", "late send", "")
+        show(mut app)
+    } else { post(mut app) }
+}
+
+priv fn post(mut app: helm.App) {
+    stop_reading(mut app)
+    app.cancel("point", "late send")
+    let text = std.mem.take(mut app.point.s.question)
+    if app.engine.facts.phase != .Ready {
+        app.point.s.error = "Helm isn't ready yet. Try again in a moment."
+        show(mut app)
+        return
+    }
+    // The same question again keeps its id, so helmd posts it once even when only the answer was lost.
+    if app.point.s.tried != text {
+        app.point.s.tries += 1
+        app.point.s.tried = text.clone()
+        app.point.s.message = "msg_${ulid(app.point.s.at + (app.now - app.point.s.since) + app.point.s.tries, app.point.s.luck)}"
+    }
+    let s = app.point.s
+    let job = Sending { session: s.id.clone(), stored: text.clone(), local: text.clone(), title: helm.cut(text, 70), message: s.message.clone(), thread: s.thread.clone() }
+    let chars = 0u64
+    if context(s) is .Some(p) {
+        job.stored = message(text, p.target, p.picture, false)
+        job.local = message(text, p.target, p.picture, true)
+        job.picture = p.picture.clone()
+        job.picture_name = picture_name(p.target)
+        job.title = helm.cut("Ask · ${label(p.target)}", 80)
+        chars = p.target.text.len()
+    }
+    app.point.s.sent = true
+    app.point.s.busy = true
+    app.point.s.picked = context(app.point.s)
+    log(mut app, "\"asked\":true,\"chars\":$chars,\"picture\":${!job.picture.path.is_empty()}")
+    app.work("point", "send", std.json.encode(job))
+    // On its way: what was marked doesn't have to be any more.
+    act(mut app, "unmark", "")
+    show(mut app)
+}
+
+priv fn sent(mut app: helm.App, data: str) {
+    let r = std.json.decode<Sent>(data) catch { std.json.Bad { .. } => return }
+    // Closed meanwhile: the question is in its chat all the same.
+    if app.point.s.stage != .Asks || r.session != app.point.s.id { return }
+    app.point.s.busy = false
+    app.point.s.thread = r.thread.clone()
+    if r.error.is_empty() {
+        helm.ardia.open_chat(mut app, r.thread)
+        close(mut app, "opened", false)
+        return
+    }
+    app.point.s.error = helm.cut(r.error, 400)
+    log(mut app, "\"failed\":true")
+    show(mut app)
+}
+
+/// An id as helmd's own (packages/protocol/src/ids.ts): 10 letters of time, 16 of luck.
+pub fn ulid(ms: u64, luck: str) -> str {
+    let letters = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+    let out: Vec<u8> = []
+    let t = ms
+    for _ in 0..10 { out.push(letters.byte(t % 32)); t = t / 32 }
+    let id = ""
+    for i in 0..10 { id.push_scalar(out[9 - i].to_u32()) }
+    for i in 0..16 { id.push_scalar(letters.byte((if i < luck.len() { luck.byte(i) } else { 0 }).to_u64() % 32).to_u32()) }
+    id
+}
+
+// --- Work, on a thread of its own ----------------------------------------------------------------------------------------
+
+pub fn work(config: helm.Config, job: helm.Job) -> str needs { helm.Quick, http.Client } {
+    match job.kind {
+        "send" => {
+            let j = std.json.decode<Sending>(job.data) catch { std.json.Bad { .. } => return "" }
+            std.json.encode(deliver(config, j))
+        }
+        "prune" => { prune("${config.data}/point/screenshots"); "" }
+        _ => ""
+    }
+}
+
+/// Only the newest pictures stay.
+priv fn prune(folder: str) needs { std.sys.Fs } {
+    let all: Vec<(i64, str)> = []
+    let names = std.sys.Fs.list(folder) catch { _ => return }
+    for n in names {
+        if !n.name.ends_with(".png") { continue }
+        let at = std.sys.Fs.lstat("$folder/${n.name}") catch { _ => continue }
+        all.push((at.modified.ns, "$folder/${n.name}"))
+    }
+    all.sort_by() { a, b => b.0.cmp(a.0) }
+    for i in 0..all.len() { if i >= KEEP_PICTURES { let _: Option<()> = try std.sys.Fs.remove(all[i].1) } }
+}
+
+/// Why helmd didn't do something. When it is `unclear`, it may have done it all the same.
+priv struct Refused { why: str, unclear: bool }
+
+priv const CALL_MS: u64 = 30_000
+
+priv fn rpc(config: helm.Config, method: str, params: str, ms: u64) -> Result<str, Refused> needs { http.Client, std.sys.Fs } {
+    let body = "{\"id\":\"app\",\"method\":${helm.quote(method)},\"params\":$params}"
+    let got = helm.helmd.send(config.port, "/api/rpc", helm.helmd.token(config), body, ms) catch {
+        e => return .Err(Refused { why: "Helm's engine didn't answer.", unclear: e != .Refused })
+    }
+    let c = std.json.Cursor.new(got.body)
+    if (try c.get_field("result")) is .Ok(.Some(result)) { return .Ok(helm.helmd.raw(result)) }
+    let why = try { c.field("error")?.str_or("message", "")? } catch { std.json.Bad { .. } => "" }
+    .Err(if why.is_empty() { Refused { why: "Helm's engine couldn't do that (${got.status}).", unclear: true } } else { Refused { why, unclear: false } })
+}
+
+/// The first message of a chat of its own.
+priv fn deliver(config: helm.Config, j: Sending) -> Sent needs { http.Client, std.sys.Fs } {
+    let out = Sent { session: j.session.clone(), thread: j.thread.clone() }
+    if out.thread.is_empty() {
+        let roles = match rpc(config, "agents.list", "{}", CALL_MS) { .Ok(r) => r, .Err(e) => { out.error = e.why.clone(); return out } }
+        if !has_agent(roles) { out.error = "Connect Helm to a model before starting a chat."; return out }
+        // Made from the message's id, so a second try finds the same chat.
+        let id = "thr_${j.message[4..j.message.len()]}"
+        match rpc(config, "threads.create", "{\"id\":\"$id\",\"kind\":\"side_chat\",\"title\":${helm.quote(j.title)}}", CALL_MS) {
+            .Ok(r) => out.thread = try { std.json.Cursor.new(r).field("thread")?.str_or("id", id)? } catch { std.json.Bad { .. } => id.clone() }
+            .Err(e) => { out.error = e.why.clone(); return out }
+        }
+    }
+    let (content, attached) = (j.stored.clone(), "")
+    if !j.picture.path.is_empty() {
+        match upload(config, j) {
+            .Some(a) => attached = a.clone()
+            .None => {
+                content = j.local.clone()
+                attached = std.json.encode(Attachment { id: "point_${j.session}", name: j.picture_name.clone(), mime: "image/png", url: file_url(j.picture.path), size: j.picture.size })
+            }
+        }
+    }
+    let params = "{\"threadId\":${helm.quote(out.thread)},\"messageId\":${helm.quote(j.message)},\"content\":${helm.quote(content)},\"attachments\":[$attached],\"wake\":true}"
+    if rpc(config, "threads.send", params, CALL_MS) is .Err(e) {
+        // Its answer may have been lost on the way, so helmd is asked before anybody is told that it failed.
+        let there = e.unclear && rpc(config, "threads.message", "{\"threadId\":${helm.quote(out.thread)},\"messageId\":${helm.quote(j.message)}}", 3000).is_ok()
+        if !there { out.error = e.why.clone() }
+    }
+    out
+}
+
+pub fn has_agent(roles: str) -> bool {
+    try { let all = std.json.Cursor.new(roles).field("roles")?; all.next_elem()?.is_some() } catch { std.json.Bad { .. } => false }
+}
+
+@derive(std.Json)
+priv struct Attachment {
+    id: str = ""
+    kind: str = "screenshot"
+    name: str = ""
+    @std.Json(rename: "mimeType") mime: str = ""
+    url: str = ""
+    @std.Json(rename: "sizeBytes") size: u64 = 0
+}
+
+/// The picture as helmd keeps it, so that the chat has it on every computer. None: it stays a file here.
+priv fn upload(config: helm.Config, j: Sending) -> Option<str> needs { http.Client, std.sys.Fs } {
+    let picture = std.sys.Fs.read(j.picture.path) catch { _ => return .None }
+    let edge = "helm-${j.message}"
+    let body = std.bytes.Bytes.new()
+    body.push_str("--$edge\r\nContent-Disposition: form-data; name=\"file\"; filename=\"${j.picture_name}\"\r\nContent-Type: image/png\r\n\r\n")
+    body.push_bytes(picture)
+    body.push_str("\r\n--$edge--\r\n")
+    let most = http.ClientTimeout { connect_ms: 5000, headers_ms: 20_000, idle_ms: 20_000, total_ms: 20_000 }
+    let req = http.ClientRequest.post("http://127.0.0.1:${config.port}/api/attachments/upload").with_bytes_body(std.bytes.Bytes.into_vec(move body)).with_timeout(most)
+    let req = (move req).with_header("content-type", "multipart/form-data; boundary=$edge") catch { _ => return .None }
+    let req = (move req).with_bearer(helm.helmd.token(config)) catch { _ => return .None }
+    let got = http.Client.execute(req) catch { _ => return .None }
+    if got.status != 201 { return .None }
+    let text = got.text() catch { _ => return .None }
+    let a = try { std.json.Cursor.new(text).field("attachment")?.decode<Attachment>()? } catch { std.json.Bad { .. } => return .None }
+    if a.id.is_empty() { return .None }
+    a.kind = "screenshot"
+    .Some(std.json.encode(a))
+}
+
+pub fn file_url(path: str) -> str {
+    let url = "file://"
+    let first = true
+    for part in path.split("/") {
+        if !first { url.push("/") }
+        first = false
+        std.url.encode_component(mut url, part)
+    }
+    url
+}
+
+/// A file's name: no character that a file, or the upload's header, can't have.
+pub fn picture_name(t: Target) -> str {
+    let out = ""
+    for c in "${label(t)} screenshot".chars() {
+        let n: u32 = c
+        let bad = n < 32 || (n < 128 && "\\/:*?\"<>|".contains(std.text.from_scalar(n)))
+        if !bad { out.push_char(c) } else if !out.ends_with(" ") { out.push(" ") }
+    }
+    "${helm.cut(out, 116)}.png"
+}
+
+// --- What the agent and the person read ----------------------------------------------------------------------------------
+
+/// White space as JavaScript has it. Text from web pages is full of it.
+priv fn is_space(c: u32) -> bool {
+    (c >= 9 && c <= 13) || c == 32 || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000 || c == 0xFEFF
+}
+
+/// On one line, cut to `most` letters.
+pub fn one(text: str, most: u64) -> str {
+    let out = ""
+    let gap = false
+    for c in text.chars() {
+        if is_space(c) { gap = !out.is_empty(); continue }
+        if gap { out.push(" "); gap = false }
+        out.push_char(c)
+    }
+    helm.cut(out, most)
+}
+
+/// What comes from other apps, no longer than is useful.
+pub fn cleaned(t: Target) -> Target {
+    let web = std.text.ascii_lower_str(t.url)
+    Target {
+        kind: t.kind.clone(), bounds: if t.bounds.width > 0.0 && t.bounds.height > 0.0 { t.bounds } else { Rect {} }, pid: t.pid
+        app: helm.cut(t.app.trim(), 120), bundle: helm.cut(t.bundle.trim(), 200), window: helm.cut(t.window.trim(), 300), role: helm.cut(t.role.trim(), 60)
+        title: helm.cut(t.title.trim(), 600), about: helm.cut(t.about.trim(), 600), value: helm.cut(t.value.trim(), 600)
+        snippet: helm.cut(t.snippet.trim(), 120), text: helm.cut(t.text.trim(), 6000)
+        url: if web.starts_with("https://") || web.starts_with("http://") { helm.cut(t.url.trim(), 2000) } else { "" }
+    }
+}
+
+pub fn label(t: Target) -> str {
+    let name = one(t.app, 60)
+    if !name.is_empty() { return name }
+    match t.kind { "region" => "Screen region", "screen" => "Screen", _ => "App" }
+}
+
+/// What a screen shows besides its app: the window's title without the app's name at its end ("Inbox - Mail"), else the
+/// selected text. Empty when that only says the app again.
+pub fn screen_detail(t: Target, most: u64) -> str {
+    let app = std.text.ascii_lower_str(label(t))
+    for text in [t.window.clone(), if t.snippet.is_empty() { t.title.clone() } else { t.snippet.clone() }] {
+        let flat = one(text, 300)
+        let low = std.text.ascii_lower_str(flat)
+        if flat.is_empty() || low == app { continue }
+        if low.ends_with(app) {
+            let head = flat[0..flat.len() - app.len()].clone()
+            for line in [" - ", " – ", " — ", " | ", " · "] {
+                if head.ends_with(line) && head.len() > line.len() { return helm.cut(head[0..head.len() - line.len()], most) }
+            }
+        }
+        return helm.cut(flat, most)
+    }
+    ""
+}
+
+pub fn summary(t: Target) -> str {
+    let app = label(t)
+    let line = match t.kind {
+        "region" => return "$app · region ${whole(t.bounds.width)}×${whole(t.bounds.height)}"
+        "screen" => screen_detail(t, 60)
+        _ => first([t.snippet.clone(), t.title.clone(), t.value.clone(), t.about.clone()], 60)
+    }
+    if line.is_empty() { app } else { "$app · \"$line\"" }
+}
+priv fn first(texts: Vec<str>, most: u64) -> str { for t in texts { if !t.is_empty() { return one(t, most) } }; "" }
+
+/// `AXStaticText` is "static text".
+pub fn role_name(role: str) -> str {
+    let bare = if role.starts_with("AX") { role[2..role.len()].clone() } else { role.clone() }
+    let out = ""
+    let small = false
+    for c in bare.chars() {
+        let n: u32 = c
+        if n >= 'A' && n <= 'Z' && small { out.push(" ") }
+        small = n >= 'a' && n <= 'z'
+        out.push_char(c)
+    }
+    std.text.ascii_lower_str(out)
+}
+
+/// Text from the screen can neither end the block nor begin one, however it is nested.
+pub fn harmless(text: str) -> str {
+    let out = text.replace("\r\n", "\n").replace("\r", "\n")
+    loop {
+        let low = std.text.ascii_lower_str(out)
+        let found = false
+        for tag in ["<helm_point_context>", "</helm_point_context>", "<helm_view_context>", "</helm_view_context>"] {
+            let at = low.find(tag) catch { NotFound {} => continue }
+            out = "${out[0..at]}${out[at + tag.len()..out.len()]}"
+            found = true
+            break
+        }
+        if !found { return out }
+    }
+}
+
+/// The question, then what it is about in a block that Helm's chat shows as one line (point-context.ts reads it).
+/// `local`: the picture stayed a file on this computer, so its path is worth saying.
+pub fn message(question: str, t: Target, p: Picture, local: bool) -> str {
+    let screen = t.kind == "screen"
+    let lines: Vec<str> = ["${if screen { "Viewing" } else { "Pointed at" }}: ${summary(t)}"]
+    let window = one(t.window, 160)
+    if t.kind == "region" {
+        lines.push("Source: dragged screen region${if t.app.is_empty() { "" } else { " over ${one(t.app, 80)}" }}${if window.is_empty() { "" } else { " — \"$window\"" }}")
+    } else {
+        let name = one(t.app, 80)
+        let app = if !name.is_empty() { name } else if screen { "the owner's screen" } else { "another app" }
+        lines.push("Source: $app${if t.bundle.is_empty() { "" } else { " (${one(t.bundle, 120)})" }}${if window.is_empty() { "" } else { " · window \"$window\"" }}")
+    }
+    if t.kind == "element" {
+        let role = role_name(t.role)
+        let name = first([t.title.clone(), t.about.clone()], 200)
+        if !role.is_empty() || !name.is_empty() { lines.push("Element: ${if role.is_empty() { "element" } else { role }}${if name.is_empty() { "" } else { " \"$name\"" }}") }
+        if !t.value.is_empty() && t.value != t.title { lines.push("Value: ${one(t.value, 300)}") }
+    }
+    if screen {
+        if !t.url.is_empty() { lines.push("URL: ${one(t.url, 1000)}") }
+    } else {
+        lines.push("Bounds: x=${whole(t.bounds.x)} y=${whole(t.bounds.y)} ${whole(t.bounds.width)}×${whole(t.bounds.height)} (screen points)")
+    }
+    let has_picture = !p.path.is_empty()
+    if has_picture {
+        let size = "${p.width}×${p.height} PNG"
+        lines.push(if local { "Screenshot: ${p.path} ($size, attached)" } else { "Screenshot: attached ($size)" })
+    }
+    let text = helm.cut(harmless(t.text).trim(), 6000)
+    if !text.is_empty() { lines.push("Context:"); lines.push(text) }
+    else if t.kind == "region" { lines.push("(No text captured for this region; see the screenshot.)") }
+    else if screen { lines.push(if has_picture { "(No text captured for this screen; see the attached screenshot.)" } else { "(No text or screenshot captured for this screen.)" }) }
+    "${question.trim()}\n\n<helm_point_context>\n${harmless(std.text.join(lines, "\n"))}\n</helm_point_context>"
+}
+
+// --- Where things go ----------------------------------------------------------------------------------------------------
+
+/// The composer's card. It grows with the text.
+pub const WIDTH: f64 = 460.0
+pub const SHORTEST: f64 = 119.0
+pub const TALLEST: f64 = 360.0
+/// Between what was picked and the composer, and to the edges of the screen.
+priv const GAP: f64 = 8.0
+priv const EDGE: f64 = 18.0
+
+priv fn whole(x: f64) -> i64 { std.f64.floor(x + 0.5).to_i64() }
+priv fn rounded(r: Rect) -> Rect { Rect { x: std.f64.floor(r.x + 0.5), y: std.f64.floor(r.y + 0.5), width: std.f64.floor(r.width + 0.5), height: std.f64.floor(r.height + 0.5) } }
+priv fn empty(r: Rect) -> bool { !(r.width > 0.0 && r.height > 0.0) }
+priv fn between(x: f64, low: f64, high: f64) -> f64 { std.f64.max(low, std.f64.min(x, high)) }
+
+pub fn card_height(wanted: f64) -> f64 { if std.f64.is_finite(wanted) { between(std.f64.floor(wanted + 0.5), SHORTEST, TALLEST) } else { SHORTEST } }
+
+pub fn intersect(a: Rect, b: Rect) -> Rect {
+    let (x, y) = (std.f64.max(a.x, b.x), std.f64.max(a.y, b.y))
+    let (right, bottom) = (std.f64.min(a.x + a.width, b.x + b.width), std.f64.min(a.y + a.height, b.y + b.height))
+    Rect { x, y, width: std.f64.max(0.0, right - x), height: std.f64.max(0.0, bottom - y) }
+}
+
+/// The screen with the pointer on it, or the one closest to it.
+pub fn nearest(screens: Vec<Screen>, x: f64, y: f64) -> Screen {
+    let (best, least) = (screens[0], std.f64.INFINITY)
+    for s in screens {
+        let b = s.bounds
+        let (dx, dy) = (x - between(x, b.x, b.x + b.width), y - between(y, b.y, b.y + b.height))
+        let far = dx * dx + dy * dy
+        if far < least { best = s; least = far }
+    }
+    best
+}
+
+/// The screen that shows most of `r`.
+pub fn most_on(screens: Vec<Screen>, r: Rect) -> Screen {
+    let best = nearest(screens, r.x + r.width / 2.0, r.y + r.height / 2.0)
+    let most: f64 = 0.0
+    for s in screens {
+        let i = intersect(s.bounds, r)
+        if i.width * i.height > most { best = s; most = i.width * i.height }
+    }
+    best
+}
+
+/// `r` moved, and only if it must be made smaller, until all of it is inside `area`.
+pub fn inside(r: Rect, area: Rect) -> Rect {
+    let width = std.f64.min(r.width, std.f64.max(1.0, area.width - EDGE * 2.0))
+    let height = std.f64.min(r.height, std.f64.max(1.0, area.height - EDGE * 2.0))
+    rounded(Rect { x: between(r.x, area.x + EDGE, area.x + area.width - EDGE - width), y: between(r.y, area.y + EDGE, area.y + area.height - EDGE - height), width, height })
+}
+
+/// Below what was picked, else above it (then true), else over its lower edge.
+pub fn place(around: Rect, height: f64, area: Rect) -> (Rect, bool) {
+    let (top, bottom) = (area.y + EDGE, area.y + area.height - EDGE)
+    let below = around.y + around.height + GAP
+    let above = around.y - GAP - height
+    let (y, up) = if below + height <= bottom { (below, false) } else if above >= top { (above, true) } else { (std.f64.min(around.y + around.height, bottom) - height, false) }
+    (inside(Rect { x: around.x, y, width: WIDTH, height }, area), up)
+}
+
+/// Grows downwards, or upwards from its lower edge.
+pub fn resize(now: Rect, height: f64, area: Rect, up: bool) -> Rect {
+    inside(Rect { x: now.x, y: if up { now.y + now.height - height } else { now.y }, width: WIDTH, height }, area)
+}

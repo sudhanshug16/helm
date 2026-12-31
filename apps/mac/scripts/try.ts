@@ -59,7 +59,8 @@ function pretend(how: string, before = () => {}): void {
   app = join(room, "Helm Test.app");
   const copied = run("cp", ["-c", "-R", built, app]);
   if (copied.status !== 0) throw new Error(copied.stderr);
-  rmSync(engine());
+  mkdirSync(join(engine(), ".."), { recursive: true });
+  rmSync(engine(), { force: true });
   writeFileSync(engine(), `#!${process.execPath}\n${pretended}`);
   chmodSync(engine(), 0o755);
   env.HELM_PRETEND = how;
@@ -111,19 +112,31 @@ Bun.serve({
     if (method === "hub.files.status") return Response.json({ result: { folderPath: "not/a/whole/path" } });
     if (method.startsWith("dictation.")) {
       const { audioBase64, ...rest } = params;
-      require("node:fs").appendFileSync(process.env.HELM_DATA_DIR + "/asked.jsonl", JSON.stringify({ method, ...rest, bytes: audioBase64 && Buffer.from(audioBase64, "base64").length }) + "\\n");
+      appendFileSync(process.env.HELM_DATA_DIR + "/asked.jsonl", JSON.stringify({ method, ...rest, bytes: audioBase64 && Buffer.from(audioBase64, "base64").length }) + "\\n");
       // A key nobody has, for the few seconds of a test.
       if (method === "dictation.get") return Response.json({ result: { config: { enabled: true, shortcut: "Control+Alt+Shift+F19", provider: "auto", polish: true, autoPaste: true, restoreClipboard: true }, status: { activeProvider: "groq" }, history: [] } });
       if (method === "dictation.prewarm") return Response.json({ result: {} });
       const text = how === "hears nothing" ? "" : method === "dictation.finalize" ? params.rawText + "." : params.skipHistory ? "piece" : "Hello there";
       return Response.json({ result: { text, rawText: text, provider: "groq", polished: !params.rawOnly, latencyMs: 5 } });
     }
+    if (/^(agents|threads\\.(create|send|message$))/.test(method)) appendFileSync(process.env.HELM_DATA_DIR + "/asked.jsonl", JSON.stringify({ method, ...params }) + "\\n");
+    if (method === "agents.list") return Response.json({ result: { roles: how === "nomodel" ? [] : [{ id: "agt_1" }] } });
+    if (method === "threads.create") return Response.json({ result: { thread: { id: params.id } } });
+    if (method === "threads.send") return how === "loses" ? new Response("gone", { status: 502 }) : Response.json({ result: { message: { id: params.messageId } } });
+    if (method === "threads.message") return Response.json({ result: { message: { id: params.messageId } } });
     if (method === "runs.list") return Response.json({ result: { items: ["t1", "t2", "t3"].map((threadId) => ({ podId: "here", threadId })).concat({ podId: "elsewhere", threadId: "t9" }) } });
     return Response.json({ result: { thread: threads[params.threadId] } });
   },
   websocket: { message(socket, text) { link = socket; if (!text.includes("pretended")) heard(text); if (how !== "refuses" && JSON.parse(text).token === "pretended") socket.send('{"type":"ready"}'); } },
 });
 `;
+
+/** What Ask Helm told its native part, the last of each kind, and what reached the pretended helmd. */
+const lines = (path: string) => read(path).split("\n").filter(Boolean).map((line) => JSON.parse(line));
+const pointed = (what: string) => lines(join(own(), "point.jsonl")).filter((line: any) => line.what === what).map((line: any) => line.data);
+const posted = (method: string) => asked().filter((line) => line.method === method);
+const running = () => until("Helm runs", () => log().some((line) => line.msg === "engine" && line.data?.state === "ready"));
+const inFront = () => run("lsappinfo", ["front"]).stdout.trim();
 
 /** A page's call to the app, as helmd relays it. The browser's key is what `ardia.json` says. */
 const call = async (method: string, key: string, params: object = {}) => {
@@ -305,6 +318,55 @@ const parts: Record<string, () => Promise<void>> = {
     say("engine", "restart");
     await until("another helmd", async () => helmdPid() && helmdPid() !== first && await healthy());
     await until("the menu is as before", () => menu()[0] === "Helm isn't set up yet");
+  },
+  /**
+   * Ask Helm. The composer and the overlay are on screen for a moment and take the keyboard, so nobody should be typing.
+   * Without Accessibility and Screen Recording, which a test never asks for: no text, no picture.
+   */
+  async point() {
+    pretend("works"); await running();
+    const front = inFront();
+    say("point", "start");
+    await until("the composer", () => pointed("show").length === 1);
+    check("nothing is read when a page opens it", !pointed("front").length);
+    say("point", "point");
+    await until("the overlay", () => pointed("mark").length);
+    const { screen } = pointed("mark")[0];
+    say("point", "at", JSON.stringify({ x: screen.x + 300, y: screen.y + 300 }));
+    await until("a look at what is there", () => pointed("mark").length > 1);
+    say("point", "region", JSON.stringify({ x: screen.x + 200, y: screen.y + 200, width: 300, height: 200 }));
+    await until("the composer beside the rectangle", () => pointed("show").at(-1).kind === "region");
+    check("below it", pointed("show").at(-1).frame.y === screen.y + 408 && pointed("mark").at(-1).fixed);
+    check(`the app in front stays there (${front}, ${inFront()})`, inFront() === front);
+    say("point", "ask", "What is this?");
+    await until("the question", () => posted("threads.send").length === 1);
+    const [sent] = posted("threads.send"), [made] = posted("threads.create");
+    check("a chat with an id of its own", /^thr_[0-9A-HJKMNP-TV-Z]{26}$/.test(made.id) && made.kind === "side_chat" && sent.threadId === made.id && sent.messageId === made.id.replace("thr_", "msg_"));
+    check("what it is about", /^What is this\?\n\n<helm_point_context>\nPointed at: .* · region 300×200\n/.test(sent.content) && sent.wake === true);
+    await until("it goes on in Ardia", () => log().some((line) => line.msg === "could not open Ardia") && pointed("close").length === 1);
+    // With its key: what is in front is read. Then dropped again.
+    const shown = pointed("show").length;
+    say("point", "key");
+    await until("what is in front", () => pointed("show").length > shown && pointed("show").at(-1).kind === "screen" && !pointed("show").at(-1).reading);
+    check("it is another app's, and can be dropped", pointed("show").at(-1).pid > 0 && pointed("show").at(-1).pid !== appPid() && pointed("show").at(-1).can_drop);
+    say("point", "drop");
+    await until("nothing attached", () => pointed("show").at(-1).kind === "plain");
+    say("point", "close");
+    await until("it is closed", () => pointed("close").length === 2);
+  },
+  /** No model yet: the composer says so, and nothing is sent. */
+  async nomodel() {
+    pretend("nomodel"); await running();
+    say("point", "start"); say("point", "ask", "Hello?");
+    await until("it says so", () => pointed("show").at(-1)?.error === "Connect Helm to a model before starting a chat.");
+    check("the question stays", !pointed("close").length && !posted("threads.create").length);
+  },
+  /** helmd took the question, but its answer got lost: that isn't a failure. */
+  async loses() {
+    pretend("loses"); await running();
+    say("point", "start"); say("point", "ask", "Hello?");
+    await until("the chat is opened all the same", () => pointed("close").length);
+    check("sent once, and looked for", posted("threads.send").length === 1 && posted("threads.message").length === 1);
   },
   /** Without Ardia, Open Ardia brings up setup and leaves nothing hanging. */
   async ardia() {
