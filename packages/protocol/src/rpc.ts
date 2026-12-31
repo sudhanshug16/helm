@@ -411,6 +411,10 @@ export const DaemonSystemMethods = {
     "Start a Helm run: post `content` and / or `attachments` to a thread (or Helm's main chat / a new task side chat) and wake it. With neither it re-wakes the thread, unless a run is already queued or running there. `agent` is legacy and ignored.",
   ),
   "runs.get": method(z.object({ runId: RunId }), z.object({ run: AgentRun }), "Fetch one run."),
+  "runs.continue_here": method(z.object({ runId: RunId }), z.object({}),
+    "Go on with a run this pod holds still (see the `run.checking` event) without waiting for another computer's answer."),
+  "power.sleeping": method(Empty, z.object({}), "The Helm app: this computer is about to sleep."),
+  "power.woke": method(Empty, z.object({}), "The Helm app: this computer woke up."),
   "cli.list": method(Empty, z.object({
     clis: z.array(z.object({ name: z.string(), path: z.string(), description: z.string(), custom: z.boolean() })),
   }), "Discovered and registered CLIs."),
@@ -1396,6 +1400,11 @@ export const HelmStreamEvent = z.discriminatedUnion("type", [
   z.object({ type: z.literal("run.started"), run: AgentRun }),
   z.object({ type: z.literal("run.updated"), run: AgentRun }),
   z.object({ type: z.literal("run.finished"), run: AgentRun }),
+  /**
+   * Runs this pod holds still since it woke up, until another computer says whether they are still its own. Always the
+   * whole list; empty: none. Also sent to every new subscriber while there are any.
+   */
+  z.object({ type: z.literal("run.checking"), runIds: z.array(RunId) }),
   z.object({ type: z.literal("memory.matter.updated"), matter: Matter }),
   z.object({ type: z.literal("event.received"), event: InboundEvent }),
   z.object({ type: z.literal("connector.status"), connectorId: ConnectorId, status: ConnectorStatus }),

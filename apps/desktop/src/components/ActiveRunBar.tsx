@@ -4,6 +4,7 @@ import { isTerminalRunStatus, type AgentRun, type T3CodeWatch, type TaskId, type
 import { useShallow } from "zustand/react/shallow";
 import { useIsDeveloperMode } from "../lib/dev-mode";
 import { podMachineLabel } from "../lib/pod-config";
+import { runWaits } from "../lib/run-place";
 import { runDuration, textLabel } from "../lib/presentation";
 import { isT3WatchLive, t3WatchesForThread, t3WatchPhase, t3WatchSummary } from "../lib/t3-watches";
 import { upsert, useHelmStore, type HelmState } from "../store/useHelmStore";
@@ -70,7 +71,11 @@ export function ActiveRunBar({ threadId, taskId, docked = false }: { threadId: T
   const rawT3 = useHelmStore(useShallow(selectActiveT3Watches(threadId)));
   const t3 = developerMode ? rawT3 : EMPTY_WATCHES;
   const call = useHelmStore((state) => state.call);
+  const checking = useHelmStore((state) => !!run && state.checkingRuns.includes(run.id));
+  const waits = useHelmStore((state) => !!run && !checking && runWaits(state, run));
+  const kept = useHelmStore((state) => !!run && state.threads.find((thread) => thread.id === threadId)?.pinnedPodId === run.podId);
   const stop = useAction();
+  const goOn = useAction();
   const hasLiveTicker = Boolean(run) || (docked && t3.some(isT3WatchLive));
   const [now, setNow] = useState(() => Date.now());
   useEffect(() => {
@@ -88,6 +93,27 @@ export function ActiveRunBar({ threadId, taskId, docked = false }: { threadId: T
     });
   };
 
+  /** Why nothing happens in this run now, when that is about computers. */
+  const pause = checking ? { text: "Checking with your other computers…", why: "One of them may have gone on with this while this computer slept." }
+    : waits && machine ? { text: `Waiting for ${machine.label}`, why: kept ? `This chat runs only on ${machine.label}.` : `It goes on when ${machine.label} is back, or on another computer that can do it.` }
+    : undefined;
+  const summary = run && (pause ? <>
+    <Dot tone="warn" pulse={checking} />
+    <span data-run-pause={checking ? "checking" : "waiting"} className="min-w-0 flex-1 truncate text-xs text-fg-2" title={pause.why}>{pause.text}</span>
+    {checking && <button type="button" data-continue-here disabled={goOn.busy} title="If another computer went on with this, both may do the same steps."
+      className={cx("inline-flex shrink-0 items-center gap-1.5 border border-line bg-surface text-xs font-medium text-fg-2 transition-colors hover:bg-hover hover:text-fg disabled:opacity-50",
+        docked ? "h-6 rounded-md px-2" : "h-7 rounded-full px-2.5")}
+      onClick={() => void goOn.run(async () => { await useHelmStore.getState().callSystem("runs.continue_here", { runId: run.id }); })}>
+      {goOn.busy && <Spinner size={10} />} Go on here</button>}
+  </> : <>
+    <Dot tone={runTone[run.status] ?? "quiet"} pulse={run.status === "running"} />
+    {run.status !== "running" && !!run.summary?.trim() && <span className="shrink-0 text-xs font-medium text-fg-2">{textLabel(run.status)}</span>}
+    <span className="min-w-0 flex-1 truncate text-xs text-fg-2" title={run.summary}>{run.summary?.trim() || idleSummary[run.status] || "Working…"}</span>
+    {machine && <span data-run-machine={machine.isLocal ? "local" : "remote"} title={machine.title}
+      className="max-w-[140px] shrink-0 truncate text-2xs text-fg-3">{machine.label}</span>}
+    <span className="shrink-0 text-2xs text-fg-3 tnum">{runDuration(run, now)}</span>
+  </>);
+
   if (docked) {
     return <div data-active-run-stack="docked" className="flex flex-col animate-fade-in">
       {secrets.length > 0 && <div data-pinned-secrets className="flex max-h-[46vh] flex-col gap-2 overflow-y-auto border-b border-line bg-surface/60 px-3 py-2.5">
@@ -101,12 +127,7 @@ export function ActiveRunBar({ threadId, taskId, docked = false }: { threadId: T
       </div>}
       {run && <div role="status" aria-live="polite" data-run-bar={run.status}
         className="flex h-9 min-w-0 items-center gap-2.5 border-b border-line bg-info-soft/45 pr-2 pl-3.5 animate-fade-in">
-        <Dot tone={runTone[run.status] ?? "quiet"} pulse={run.status === "running"} />
-        {run.status !== "running" && !!run.summary?.trim() && <span className="shrink-0 text-xs font-medium text-fg-2">{textLabel(run.status)}</span>}
-        <span className="min-w-0 flex-1 truncate text-xs text-fg-2" title={run.summary}>{run.summary?.trim() || idleSummary[run.status] || "Working…"}</span>
-        {machine && <span data-run-machine={machine.isLocal ? "local" : "remote"} title={machine.title}
-          className="max-w-[140px] shrink-0 truncate text-2xs text-fg-3">{machine.label}</span>}
-        <span className="shrink-0 text-2xs text-fg-3 tnum">{runDuration(run, now)}</span>
+        {summary}
         <button type="button" disabled={stop.busy} title="Stop this run" aria-label="Stop this run"
           className="inline-flex h-6 shrink-0 items-center gap-1.5 rounded-md border border-line bg-surface/90 px-2 text-xs font-medium text-fg-2 transition-colors hover:border-[color-mix(in_srgb,var(--c-bad)_35%,transparent)] hover:bg-bad-soft hover:text-bad disabled:opacity-50"
           onClick={stopRun}>{stop.busy ? <Spinner size={10} /> : <Square size={8} fill="currentColor" />} Stop</button>
@@ -121,12 +142,7 @@ export function ActiveRunBar({ threadId, taskId, docked = false }: { threadId: T
     </div>}
     {run && <div role="status" aria-live="polite" data-run-bar={run.status}
       className="flex h-9 min-w-0 items-center gap-2.5 mx-2 rounded-full border border-line bg-raised/90 pr-1 pl-3.5 shadow-card backdrop-blur-md animate-rise-in">
-      <Dot tone={runTone[run.status] ?? "quiet"} pulse={run.status === "running"} />
-      {run.status !== "running" && !!run.summary?.trim() && <span className="shrink-0 text-xs font-medium text-fg-2">{textLabel(run.status)}</span>}
-      <span className="min-w-0 flex-1 truncate text-xs text-fg-2" title={run.summary}>{run.summary?.trim() || idleSummary[run.status] || "Working…"}</span>
-      {machine && <span data-run-machine={machine.isLocal ? "local" : "remote"} title={machine.title}
-        className="max-w-[140px] shrink-0 truncate text-2xs text-fg-3">{machine.label}</span>}
-      <span className="shrink-0 text-2xs text-fg-3 tnum">{runDuration(run, now)}</span>
+      {summary}
       <button type="button" disabled={stop.busy} title="Stop this run" aria-label="Stop this run"
         className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-full border border-line bg-surface px-2.5 text-xs font-medium text-fg-2 transition-colors hover:border-[color-mix(in_srgb,var(--c-bad)_35%,transparent)] hover:bg-bad-soft hover:text-bad disabled:opacity-50"
         onClick={stopRun}>{stop.busy ? <Spinner size={10} /> : <Square size={8} fill="currentColor" />} Stop</button>

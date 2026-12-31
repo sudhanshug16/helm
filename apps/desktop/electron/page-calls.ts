@@ -7,6 +7,7 @@ import { basename, isAbsolute } from "node:path";
 import type { DesktopDiagnosticsBundle } from "../src/lib/desktop-bridge";
 import type { AppCallHandlers } from "./app-link";
 import { diag } from "./diagnostics";
+import { helmdRpc } from "./helmd-rpc";
 import type { TelemetryController } from "./telemetry";
 import type { SearchMore, SearchOpening } from "../src/lib/search-state";
 
@@ -77,12 +78,8 @@ export function pageCalls(deps: PageCallDeps): Pick<AppCallHandlers, PageCall> {
 
 /** Asks this computer's helmd where its synced folder is. */
 export async function helmdCloudFolder(origin: string, token: string | undefined): Promise<string> {
-  const answer = await fetch(`${origin}/api/rpc`, {
-    method: "POST", redirect: "error", signal: AbortSignal.timeout(5000),
-    headers: { "content-type": "application/json", ...(token && { authorization: `Bearer ${token}` }) },
-    body: JSON.stringify({ id: "cloud-folder", method: "hub.files.status", params: {} }),
-  }).then((response) => response.json(), () => undefined) as { result?: { folderPath?: unknown } } | undefined;
-  const folder = answer?.result?.folderPath;
+  const status = await helmdRpc<{ folderPath?: unknown }>(origin, token, "hub.files.status", {}, 5000).catch(() => undefined);
+  const folder = status?.folderPath;
   if (typeof folder !== "string" || !isAbsolute(folder)) throw new Error("Helm could not tell where the Cloud folder is.");
   return folder;
 }

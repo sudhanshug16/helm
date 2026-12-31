@@ -2,7 +2,7 @@ import { backgroundOrigin } from "../lib/background-page";
 import { isBrowserTab, openPlaceTab, tabIsNewChat, tabThread } from "../lib/browser-tab-flag";
 import { placeSection, type HelmPlace } from "../lib/places-url";
 import {
-  DEFAULT_MAIN_AGENT_ID, isQuietTime, isNewerVersion, nowIso, ProjectId, projectThreadId, QuietTimeConfig, type AgentId, type Attachment, type AgentRole, type AgentRun, AgentRunStatus, type Breadcrumb,
+  DEFAULT_MAIN_AGENT_ID, isQuietTime, isNewerVersion, nowIso, ProjectId, projectThreadId, QuietTimeConfig, RunPlacement, type AgentId, type Attachment, type AgentRole, type AgentRun, AgentRunStatus, type Breadcrumb,
   type ClientUpdateRegistration, type ConnectorConfig, type EventRoutingRule, type HelmStreamEvent, type InboundEvent, type LiveMessage,
   type Matter, type McpServerConfig, type SecretRequest, type MeshUpdateStatus, type PeerSyncProgress, type PodNode, type PodUpdateState,
   type Project, type ProjectCreateInput, type ProjectUpdateInput, type Skill, type SkillId, type SkillUpsertInput, type RpcInput, type RpcMethod, type Task, type TaskId,
@@ -93,6 +93,8 @@ interface Snapshot {
   rules: EventRoutingRule[];
   events: InboundEvent[];
   quiet: QuietTimeConfig;
+  /** The order of computers that take a turn (`runPlacement.get`). */
+  placement: RunPlacement;
   /** Live op-log sync progress per peer URL (`mesh.sync_status` + `mesh.sync.progress`). */
   syncProgress: Record<string, PeerSyncProgress>;
   updateStatus: MeshUpdateStatus | null;
@@ -110,7 +112,7 @@ interface Snapshot {
 
 const emptySnapshot = (): Snapshot => ({
   projects: [], skills: [], tasks: [], threads: [], threadLinks: [], roles: [], defaultRoleId: undefined, runs: [], allRuns: false, habits: [], matters: [],
-  pods: [], podNames: {}, connectors: [], rules: [], events: [], quiet: QuietTimeConfig.parse({}),
+  pods: [], podNames: {}, connectors: [], rules: [], events: [], quiet: QuietTimeConfig.parse({}), placement: RunPlacement.parse({}),
   syncProgress: {}, updateStatus: null, mcpServers: [], secretRequests: [], t3Watches: [],
   webApps: [], browserTabs: [],
 });
@@ -118,6 +120,7 @@ const emptySnapshot = (): Snapshot => ({
 const clearedView = () => ({
   taskId: undefined, threadId: undefined, messageId: undefined, memoryEntity: undefined, breadcrumbs: {}, messages: {}, streaming: {},
   messageCursors: {}, runCursors: {}, toolDetails: {}, history: { shipped: undefined, archived: undefined }, counts: {},
+  movedRuns: {}, checkingRuns: [],
 });
 
 export type ProjectModalState = { mode: "create" } | { mode: "edit"; id: ProjectId };
@@ -345,6 +348,10 @@ interface HelmStore extends Snapshot {
    */
   toolDetails: Record<string, Record<string, ToolCall>>;
   streaming: Record<string, StreamingMessage>;
+  /** Live runs that changed computers while this page looked on: run id → the computer that had it before. */
+  movedRuns: Record<string, string>;
+  /** Runs the connected pod holds still until another computer has answered (`run.checking`). */
+  checkingRuns: AgentRun["id"][];
   history: Record<HistoryStatus, Task[] | undefined>;
   counts: Partial<Record<HistoryStatus, number>>;
   call: HelmTransport["call"];
@@ -444,13 +451,28 @@ const MISSING_RETRY_MS = 3000;
 const activeRunStatuses = AgentRunStatus.options.filter((status) => !isTerminalRunStatus(status));
 
 /**
- * Add fetched runs. A finished run never changes back, and live ones are kept current by events, so a reply that was
- * overtaken by an event on its way here must not bring an older state back.
+ * Add fetched runs. Live ones are kept current by events, so a reply that was overtaken by an event on its way here must
+ * not bring an older state back. Only a higher epoch (the run changed computers) or its end is always news.
  */
 export function mergeRuns(current: AgentRun[], fetched: readonly AgentRun[]): AgentRun[] {
   const merged = new Map(current.map((run) => [run.id, run]));
-  for (const run of fetched) if (isTerminalRunStatus(run.status) || !merged.has(run.id)) merged.set(run.id, run);
+  for (const run of fetched) {
+    const known = merged.get(run.id);
+    if (!known || run.epoch > known.epoch || (isTerminalRunStatus(run.status) && (run.epoch === known.epoch || run.status === "cancelled"))) merged.set(run.id, run);
+  }
   return [...merged.values()];
+}
+
+/** The computer `run` was on until now, when it just moved to another one. */
+function movedFrom(state: Pick<HelmState, "runs">, run: AgentRun): string | undefined {
+  const known = state.runs.find((item) => item.id === run.id);
+  return known && run.epoch > known.epoch && run.podId !== known.podId ? known.podId : undefined;
+}
+
+/** `movedRuns` after `runs` came in. */
+function noteMoves(state: Pick<HelmState, "runs" | "movedRuns">, runs: readonly AgentRun[]): Record<string, string> {
+  const moved = runs.flatMap((run) => { const from = movedFrom(state, run); return from ? [[run.id, from] as const] : []; });
+  return moved.length ? { ...state.movedRuns, ...Object.fromEntries(moved) } : state.movedRuns;
 }
 
 const everyRun = (rpc: HelmTransport, signal?: AbortSignal) =>
@@ -529,7 +551,7 @@ function repeatDropped(rpc: SnapshotTransport, signal: AbortSignal): SnapshotTra
  */
 const essentialParts = {
   threads: "chats", runs: "agent runs", projects: "projects", secretRequests: "secret requests", webApps: "Web Apps", matters: "memory",
-  quiet: "Quiet Time", rules: "routing rules", connectors: "connectors", mcpServers: "MCP servers",
+  quiet: "Quiet Time", placement: "the order of your computers", rules: "routing rules", connectors: "connectors", mcpServers: "MCP servers",
 };
 export type EssentialPart = keyof typeof essentialParts;
 const partNames = (parts: readonly EssentialPart[]) =>
@@ -548,6 +570,7 @@ export async function snapshotParts(
     threads: async () => ({ threads: await allPages((cursor) => call("threads.list", { cursor, limit: 500, includeQuestions: true })) }),
     runs: async () => ({ runs: await (opts.allRuns ? everyRun(rpc, signal) : liveRuns(rpc, signal, opts.knownRuns ?? [])) }),
     quiet: async () => ({ quiet: (await call("quietTime.get", {})).config }),
+    placement: async () => ({ placement: (await call("runPlacement.get", {})).placement }),
     rules: async () => ({ rules: (await call("routing.rules.list", {})).rules }),
     connectors: async () => ({ connectors: (await call("connectors.list", {})).connectors }),
     mcpServers: async () => ({ mcpServers: (await rpc.callSystem("mcp.servers.list", {}, signal)).servers }),
@@ -733,10 +756,13 @@ export function applyEvent(state: HelmStore, event: HelmStreamEvent): Partial<He
     case "run.started":
     case "run.updated": {
       const { run } = event;
-      // A run that ended without finalizing its reply (cancelled mid-tool-call) must not leave a live row behind.
-      const orphaned = isTerminalRunStatus(run.status) && Object.values(state.streaming).some((item) => item.runId === run.id);
+      // A run that ended without finalizing its reply (cancelled mid-tool-call) must not leave a live row behind. Nor may
+      // one the connected pod lost: what it had written since its last saved step is not part of the reply.
+      const lost = !!state.connectedPodId && movedFrom(state, run) === state.connectedPodId;
+      const orphaned = (isTerminalRunStatus(run.status) || lost) && Object.values(state.streaming).some((item) => item.runId === run.id);
       return {
         runs: upsert(state.runs, run),
+        movedRuns: noteMoves(state, [run]),
         ...(orphaned && { streaming: Object.fromEntries(Object.entries(state.streaming).filter(([, item]) => item.runId !== run.id)) }),
       };
     }
@@ -749,6 +775,8 @@ export function applyEvent(state: HelmStore, event: HelmStreamEvent): Partial<He
         ...(notice && { notices: [...state.notices.slice(-2), notice] }),
       };
     }
+    case "run.checking":
+      return { checkingRuns: event.runIds };
     case "habit.updated":
       return { habits: upsert(state.habits, event.habit) };
     case "habit.deleted":
@@ -910,7 +938,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     ...emptySnapshot(),
     podConfig: readCachedPodConfig(), origin: ownPod(), mode: "idle", probing: false, hasToken: false, session: 0, streamOnline: false, notLoaded: [], section: "board",
     popoutTarget, ...popoutView(popoutTarget),
-    breadcrumbs: {}, messages: {}, messageCursors: {}, runCursors: {}, toolDetails: {}, streaming: {}, history: { shipped: undefined, archived: undefined }, counts: {}, notices: [], settingsTab: "general", appsMode: "apps",
+    breadcrumbs: {}, messages: {}, messageCursors: {}, runCursors: {}, toolDetails: {}, streaming: {}, movedRuns: {}, checkingRuns: [], history: { shipped: undefined, archived: undefined }, counts: {}, notices: [], settingsTab: "general", appsMode: "apps",
     chatListFilter: "active", chatDraft: popoutTarget?.section === "agents" && tabIsNewChat(),
     openChatTabs: readOpenChatTabs(),
     overlayModalCount: 0,
@@ -1317,7 +1345,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
           retryLater(missing);
           set((state) => ({ ...data, notLoaded: state.notLoaded.filter((part) => missing.includes(part)),
             // Keep the finished runs loaded so far; only the pod knows which ones are still live.
-            ...(data.runs && { runs: mergeRuns(state.runs.filter((run) => isTerminalRunStatus(run.status)), data.runs) }),
+            ...(data.runs && { movedRuns: noteMoves(state, data.runs), runs: mergeRuns(state.runs.filter((run) => isTerminalRunStatus(run.status)), data.runs) }),
             ...(data.syncProgress && { syncProgress: mergeSyncProgress(state.syncProgress, data.syncProgress) }) }));
           useDeveloperMode.getState().setDetectedT3(hasDetectedT3(get()));
           if (only) return;
@@ -1370,7 +1398,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
             offline: () => set({ streamOnline: false }),
             reconnect: () => {
               deltas.flush();
-              set(({ streaming }) => ({ streaming: Object.fromEntries(Object.entries(streaming).map(([id, item]) => [id, { ...item, cut: true }])) }));
+              set(({ streaming }) => ({ checkingRuns: [], streaming: Object.fromEntries(Object.entries(streaming).map(([id, item]) => [id, { ...item, cut: true }])) }));
               if (get().mode === "live") void refreshOnce();
             },
           });
