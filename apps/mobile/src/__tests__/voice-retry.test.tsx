@@ -86,8 +86,7 @@ for (const [name, Surface, stop] of surfaces) {
   });
 }
 
-test("a chat whose pod is away does not promise to send the draft by itself", async () => {
+test("a chat whose pod is away says that messages wait on the phone", async () => {
   screen = await openScreen(<ThreadConversation threadId={newId("thread")} />);
-  await shows("Your draft stays in the box. Send it once the pod reconnects.");
-  expect(screen.text()).not.toContain("will send");
+  await shows("Messages wait on this phone and are sent when a pod answers.");
 });

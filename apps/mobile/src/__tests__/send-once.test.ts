@@ -10,19 +10,20 @@ import { FakeSocket, healthFixture, inboundEventFixture, installRpc, messageFixt
 setDefaultTimeout(30_000);
 
 const { ThreadConversation } = await import("../components/ThreadConversation");
-const { pod } = await import("../lib/helm");
+const { outbox, pod, streamStore } = await import("../lib/helm");
 const { PodRpcError } = await import("../lib/pod-client");
 
 const originalSocket = globalThis.WebSocket;
 const threadId = newId("thread") as ThreadId;
+const pods = [["Laptop", "online"], ["Studio", "offline"]].map(([name, status]) => ({
+  id: newId("pod"), name, status, baseUrl: "http://100.64.0.2:4242", capabilities: { os: "macos", arch: "arm64" }, lastHeartbeatAt: new Date().toISOString(), version: "1",
+}));
 let screen: Awaited<ReturnType<typeof openScreen>> | undefined;
 let rpc: ReturnType<typeof installRpc>;
-let sends: { messageId?: string; content: string }[];
+let sends: { messageId?: string; content: string; targetPodId?: string }[];
 let stored: Map<string, ReturnType<typeof messageFixture>>;
 /** "all": the reply and every later request are lost too. */
 let lose: "request" | "reply" | "all" | undefined;
-let settled = 0;
-const { sendMessage } = pod;
 
 const originalCrypto = Object.getOwnPropertyDescriptor(globalThis, "crypto")!;
 beforeEach(async () => {
@@ -34,6 +35,7 @@ beforeEach(async () => {
     "system.health": () => healthFixture(),
     "threads.messages": () => ({ items: [] }),
     "threads.markRead": () => ({ ok: true }),
+    "mesh.pods.list": () => ({ pods }),
     "threads.send": (params) => {
       const input = params as { messageId?: MessageId; content: string };
       sends.push(input);
@@ -59,14 +61,15 @@ beforeEach(async () => {
   }) as typeof fetch;
   await pod.addPod("https://helm.example", "token");
   pod.start();
-  pod.sendMessage = (input) => sendMessage.call(pod, input).finally(() => { settled++; });
+  outbox.start();
   await until(() => pod.getSnapshot().state === "online");
 });
 afterEach(async () => {
   Object.defineProperty(globalThis, "crypto", originalCrypto);
   await screen?.close();
   screen = undefined;
-  pod.sendMessage = sendMessage;
+  outbox.stop();
+  outbox.getEntries().forEach((entry) => outbox.discard(entry.id));
   await pod.forget();
   pod.stop();
   rpc.restore();
@@ -87,72 +90,91 @@ async function write(text: string) {
   await until(() => value() === text);
 }
 const press = () => screen!.labelled("Send")[0]!.press!();
-/** One press on Send, until its outcome is known and on screen. */
-async function tap() {
-  const before = settled;
-  press();
-  await until(() => settled > before);
-  await Bun.sleep(10);
-  await until(() => screen!.labelled("Send")[0]!.dataset.busy !== "true");
-}
+const shows = (text: string) => until(() => screen!.text().includes(text));
 
-test("reply lost: the text stays, and the second tap finds the message already there", async () => {
+test("reply lost: the message waits in the chat, and sending it again finds it already there", async () => {
   await open();
   await write("hello");
   lose = "all";
-  await tap();
-  expect(value()).toBe("hello");
+  press();
+  await until(() => value() === "");
+  await shows("Waiting to send · Network request failed");
   lose = undefined;
-  await tap();
+  screen!.labelled("Send now")[0]!.press!();
+  await until(() => !screen!.text().includes("Waiting to send"));
   expect(sends).toHaveLength(2);
   expect(sends[1]!.messageId).toBe(sends[0]!.messageId!);
   expect(stored.size).toBe(1);
-  expect(value()).toBe("");
+  expect(screen!.text()).toContain("hello");
   // The same words afterwards are another message.
   await write("hello");
-  await tap();
-  expect(stored.size).toBe(2);
+  press();
+  await until(() => stored.size === 2);
 });
 
-test("only the reply lost: the message is found, so nothing is reported and nothing is left to send", async () => {
+test("only the reply lost: the message is found, so nothing waits", async () => {
   await open();
   await write("hello");
   lose = "reply";
-  await tap();
-  // Only a send that worked empties the field.
-  expect(value()).toBe("");
+  press();
+  await until(() => outbox.getEntries().length === 0);
   expect(rpc.calls.map((call) => call.method)).toContain("threads.message");
   expect(sends).toHaveLength(1);
 });
 
-test("request lost: the second tap delivers it", async () => {
+test("written offline: it says so, and goes out once the pod is back", async () => {
   await open();
+  const answer = globalThis.fetch;
+  globalThis.fetch = (async () => { throw new TypeError("Network request failed"); }) as unknown as typeof fetch;
+  await pod.refreshHealth();
   await write("hello");
-  lose = "request";
-  await tap();
-  expect(stored.size).toBe(0);
-  lose = undefined;
-  await tap();
-  expect(stored.size).toBe(1);
+  press();
+  await shows("Waiting to send");
+  expect(sends).toHaveLength(0);
+  globalThis.fetch = answer;
+  await pod.refreshHealth();
+  await until(() => stored.size === 1 && outbox.getEntries().length === 0);
+  expect(sends).toHaveLength(1);
+});
+
+test("Run on: a named machine goes with the message, also when it was written offline; Auto names none", async () => {
+  streamStore.start();
+  try {
+    await open();
+    await until(() => screen!.labelled("Run on: Auto").length === 1);
+    await write("anywhere");
+    press();
+    await until(() => stored.size === 1);
+    screen!.labelled("Run on: Auto")[0]!.press!();
+    await until(() => screen!.labelled("Studio").length === 1);
+    expect(screen!.text()).toContain("The run waits until this machine takes it.");
+    screen!.labelled("Auto")[0]!.press!();
+    const answer = globalThis.fetch;
+    globalThis.fetch = (async () => { throw new TypeError("Network request failed"); }) as unknown as typeof fetch;
+    await pod.refreshHealth();
+    await shows("Pod offline");
+    // The machines stay known while the pod is away.
+    screen!.labelled("Studio")[0]!.press!();
+    await until(() => screen!.labelled("Run on: Studio").length === 1);
+    await write("there");
+    press();
+    await shows("Waiting to send");
+    globalThis.fetch = answer;
+    await pod.refreshHealth();
+    await until(() => stored.size === 2);
+    expect(sends.map((send) => [send.content, send.targetPodId])).toEqual([["anywhere", undefined], ["there", pods[1]!.id]]);
+  } finally {
+    streamStore.stop();
+  }
 });
 
 test("a double tap sends once", async () => {
   await open();
   await write("hello");
   press();
-  await tap();
-  await until(() => value() === "");
+  press();
+  await until(() => value() === "" && outbox.getEntries().length === 0);
   expect(sends).toHaveLength(1);
-});
-
-test("other text, or the same words after clearing the field, is a new message", async () => {
-  await open();
-  lose = "all";
-  for (const text of ["yes", "yes please", "", "yes please"]) {
-    await write(text);
-    if (text) await tap();
-  }
-  expect(new Set(sends.map((send) => send.messageId)).size).toBe(3);
 });
 
 test("the pod never got the message: the failure is reported", async () => {

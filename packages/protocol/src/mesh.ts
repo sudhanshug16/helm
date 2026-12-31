@@ -40,6 +40,10 @@ export const PodNode = z.object({
 });
 export type PodNode = z.infer<typeof PodNode>;
 
+/** How much of the op log somebody holds: `{ [podId]: last sequence number seen }`. It means the same on every pod. */
+export const SyncCursor = z.record(z.string(), z.number().int().nonnegative());
+export type SyncCursor = z.infer<typeof SyncCursor>;
+
 /* ------------------------------------------------------------------------ */
 /* Mesh pairing                                                             */
 /* ------------------------------------------------------------------------ */

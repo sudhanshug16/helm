@@ -1,9 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
 import {
   chmodSync,
+  closeSync,
   existsSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
   renameSync,
@@ -247,6 +249,17 @@ function setExecutable(path: string, executable: boolean): void {
   const mode = statSync(path).mode & 0o777;
   const next = executable ? mode | ((mode & 0o444) >> 2) : mode & ~0o111;
   if (next !== mode) chmodSync(path, next);
+}
+
+/** Takes a name for a new file, by creating it empty. False when the disk has that name, in any spelling it treats as the same. */
+export function claimNewFile(path: string): boolean {
+  try {
+    closeSync(openSync(path, "wx"));
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "EEXIST") return false;
+    throw err;
+  }
 }
 
 export interface LocalFile {

@@ -25,6 +25,7 @@ import javax.crypto.spec.GCMParameterSpec
 internal object EventOutbox {
   private const val KEY_ALIAS = "helm-event-outbox"
   private const val JOB_ID = 42142
+  private const val INGRESS_ROUTE = "/api/events/android"
   private const val MAX_EVENTS = 50
   private const val EVENT_TTL_MS = 24 * 60 * 60 * 1_000L
   private val lock = Any()
@@ -56,7 +57,7 @@ internal object EventOutbox {
     val destination = settings?.let {
       val endpoint = it["endpoint"] as? String ?: error("Pod ingress URL is required")
       val token = it["token"] as? String ?: error("Pod token is required")
-      require(endpointAllowed(endpoint)) { "Use HTTPS or a private IP for Android event ingress" }
+      require(PodAddress.allows(endpoint, INGRESS_ROUTE)) { "Use HTTPS or a private IP for Android event ingress" }
       require(token.isNotBlank() && token.none { char -> char.isWhitespace() }) { "Pod token is invalid" }
       Destination(endpoint, token, it["notifications"] == true, it["sms"] == true,
         (it["allowedPackages"] as? List<*>)?.filterIsInstance<String>()?.toSet().orEmpty())
@@ -120,21 +121,6 @@ internal object EventOutbox {
     synchronized(lock) {
       if (read(context)?.events?.isNotEmpty() == true) schedule(context)
     }
-  }
-
-  private fun endpointAllowed(value: String): Boolean {
-    val url = runCatching { URI(value) }.getOrNull() ?: return false
-    val host = url.host?.lowercase() ?: return false
-    if (url.rawUserInfo != null || url.rawQuery != null || url.rawFragment != null ||
-      url.rawPath != "/api/events/android") return false
-    if (url.scheme == "https") return true
-    if (url.scheme != "http") return false
-    if (host == "localhost" || host == "[::1]") return true
-    val parts = host.split('.').map { it.toIntOrNull()?.takeIf { n -> n in 0..255 } ?: return false }
-    if (parts.size != 4) return false
-    val (first, second) = parts
-    return first == 10 || first == 127 || (first == 192 && second == 168) ||
-      (first == 172 && second in 16..31) || (first == 100 && second in 64..127)
   }
 
   private fun post(destination: Destination, event: Event): Int {

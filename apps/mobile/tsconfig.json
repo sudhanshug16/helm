@@ -2,7 +2,9 @@
   "extends": "../../tsconfig.base.json",
   "compilerOptions": {
     "jsx": "react-jsx",
-    "lib": ["ES2023", "DOM"]
+    "lib": ["ES2023", "DOM"],
+    // `expo-file-system/legacy` (file uploads from disk) ships as source that breaks this rule.
+    "verbatimModuleSyntax": false
   },
   "include": ["app.config.ts", "app/**/*.tsx", "src/**/*.ts", "src/**/*.tsx", "scripts/**/*.ts"]
 }

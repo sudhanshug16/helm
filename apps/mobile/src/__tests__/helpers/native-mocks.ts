@@ -4,6 +4,7 @@
  */
 import { mock } from "bun:test";
 import { createElement, useEffect, type ReactNode } from "react";
+import { openSql } from "./sql";
 
 export const storage = new Map<string, string>();
 export const secure = new Map<string, string>();
@@ -97,7 +98,15 @@ mock.module("expo-audio", () => ({
   requestRecordingPermissionsAsync: async () => ({ granted: true }),
   setAudioModeAsync: async () => undefined,
 }));
-mock.module("expo-file-system", () => ({ File: class {} }));
+mock.module("expo-file-system", () => ({ File: class {}, Directory: class {}, Paths: {} }));
+mock.module("expo-file-system/legacy", () => ({ FileSystemUploadType: { BINARY_CONTENT: 0, MULTIPART: 1 }, uploadAsync: async () => ({ status: 500, body: "" }) }));
+mock.module("expo-document-picker", () => ({ getDocumentAsync: async () => ({ canceled: true, assets: null }) }));
+mock.module("expo-sqlite", () => ({
+  openDatabaseSync: () => {
+    const db = openSql();
+    return { execSync: db.exec, runSync: db.run, getAllSync: db.all, withTransactionSync: db.tx };
+  },
+}));
 
 export function resetNative() {
   storage.clear();

@@ -109,7 +109,7 @@ import {
 } from "./memory";
 import { Project, ProjectCreateInput, ProjectUpdateInput } from "./projects";
 import { Skill, SkillId, SkillSlug, SkillUpsertInput } from "./skills";
-import { BrowserCapability, BrowserTabInfo, PeerSyncProgress, PodNode, PodStatus } from "./mesh";
+import { BrowserCapability, BrowserTabInfo, PeerSyncProgress, PodNode, PodStatus, SyncCursor } from "./mesh";
 import { QuietTimeConfig } from "./quiet-time";
 import { HabitId, HabitUpsertInput, UserHabit } from "./habits";
 import { InternalModelConfig, InternalModelConfigPatch, InternalModelMode } from "./internal-model";
@@ -1116,6 +1116,32 @@ export const RpcMethods = {
       steered: z.boolean().optional() }),
     "Post a message to a thread and optionally wake its agent. While a run is active the owner's message steers it by default (`delivery: \"followup\"` queues it after the run instead).",
   ),
+  "threads.changes": method(
+    z.object({
+      /** What the client already holds, as `cursor` returned it, from this pod or any other of the same mesh. */
+      cursor: SyncCursor.optional(),
+      /** How many op log entries one page may cover. */
+      limit: z.number().int().min(1).max(5000).default(2000),
+      toolPreviewChars: ToolPreviewChars,
+      toolBudgetChars: z.number().int().nonnegative().optional(),
+    }),
+    z.object({
+      /** The cursor was missing or is not from this mesh: `threads` and `runs` are the newest ones and replace what the client holds. */
+      full: z.boolean(),
+      threads: z.array(Thread),
+      messages: z.array(ThreadMessage),
+      runs: z.array(AgentRun),
+      /** What the client holds once it stored this page. */
+      cursor: SyncCursor,
+      more: z.boolean(),
+      /**
+       * Pods whose op log this pod has less of than the cursor says, with how much it has. When there are any, a thread or
+       * run here can be older than the client's copy.
+       */
+      behind: SyncCursor,
+    }),
+    "Threads, messages and runs changed since a cursor, in pages. The cursor counts op log entries per pod, so it stays valid across restarts and on every pod of the mesh. Without one: the newest threads and runs, whose messages `threads.messages` has.",
+  ),
   "threads.search": method(
     z.object({
       query: z.string().trim().min(1).max(200),
@@ -1273,6 +1299,7 @@ export const RpcMethods = {
     }),
     "List known pods.",
   ),
+  "mesh.cursor": method(Empty, z.object({ cursor: SyncCursor }), "How much of every pod's op log this pod holds, to tell which pod has the newest data."),
 } as const;
 
 export type RpcMethodMap = typeof RpcMethods;

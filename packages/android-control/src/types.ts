@@ -117,7 +117,7 @@ export interface VoiceSnippet {
 
 /** Native Helm Voice settings, stored encrypted (AndroidKeyStore). */
 export interface VoiceSettings {
-  /** Pod origin (`https://…` or a private/Tailscale IP over http); `/api/rpc` is accepted and stripped. */
+  /** Pod address: `https://…` or a private/Tailscale IP over http, with `/pods/me` for a Cloud Pod. */
   podOrigin: string;
   token: string;
   mode?: VoiceMode;

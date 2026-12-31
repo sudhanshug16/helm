@@ -5,6 +5,7 @@ import { HubClient, redactSecrets } from "./hub/client";
 import { HubEventRouter } from "./hub/event-router";
 import { HubSyncRelay } from "./hub/sync-relay";
 import {
+  claimNewFile,
   listWorkspaceDirectory,
   normalizeRelativePosixPath,
   resolveSafeLocalPath,
@@ -53,7 +54,7 @@ import {
 } from "@helm/protocol";
 import type { Server, ServerWebSocket } from "bun";
 import { Hono, type Context } from "hono";
-import { mkdirSync, statSync } from "node:fs";
+import { mkdirSync, rmSync, statSync } from "node:fs";
 import { arch, platform, tmpdir } from "node:os";
 import { join } from "node:path";
 import { discoverAcpAgents } from "./acp/discover";
@@ -1784,6 +1785,7 @@ export class HelmDaemon {
       }
     });
 
+    // Only for new files: a phone's list of the folder can be old, and what it replaced would be gone on every machine.
     app.put("/api/files/content", async (c) => {
       if (!owner(c)) return unauthorized(c);
       const rawPath = c.req.query("path");
@@ -1799,13 +1801,23 @@ export class HelmDaemon {
           yield chunk;
         }
       };
+      let claimed = false;
+      let taken = false;
       try {
         this.hubSync.requireCloudFolder();
-        const sizeBytes = await saveFile(abs, chunks(), { beforeReplace: () => this.hubSync.requireCloudFolder() });
+        const sizeBytes = await saveFile(abs, chunks(), {
+          beforeReplace: () => {
+            this.hubSync.requireCloudFolder();
+            claimed ||= claimNewFile(abs); // once: this runs again when Windows has the file locked
+            taken = !claimed;
+            if (taken) throw new Error(`${clean} already exists`);
+          },
+        });
         void this.hubSync.syncNow().catch(() => undefined);
         return c.json({ ok: true, path: clean, sizeBytes }, 201);
       } catch (e) {
-        return c.json({ error: errorMessage(e) }, 409);
+        if (claimed) rmSync(abs, { force: true });
+        return c.json({ error: errorMessage(e), exists: taken || undefined }, 409);
       }
     });
 
