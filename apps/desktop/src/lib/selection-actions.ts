@@ -8,6 +8,8 @@
 
 export const SELECTION_MULTI_CLICK_INTERVAL_MS = 500;
 const SELECTION_SCROLL_SETTLE_MS = 150;
+/** The window lost the focus for good, and not only for a moment. */
+const SELECTION_BLUR_MS = 200;
 const SELECTION_TOOLBAR_GAP = 6;
 const SELECTION_TOOLBAR_MARGIN = 8;
 /** Where the cursor lands inside the toolbar: on its first action (`Cite`), past border and padding. */
@@ -136,6 +138,8 @@ export function observeSelectionActions({
   let timer: ReturnType<typeof setTimeout> | null = null;
   let frame: number | null = null;
   let touch = false;
+  let away: ReturnType<typeof setTimeout> | null = null;
+  let returning = false;
 
   const isActionTarget = (target: EventTarget | null) =>
     target !== null && (getActionElement?.()?.contains(target as Node) ?? false);
@@ -259,15 +263,28 @@ export function observeSelectionActions({
     }
   };
   const onFocusIn = (event: FocusEvent) => {
+    // What had the focus gets it again together with the window: nobody went anywhere.
+    if (returning) return;
     if (isActionTarget(event.target)) cancel();
     else if (!pointerDown && getActionElement?.()) dismiss();
   };
   const onBlur = () => {
-    const restore = (!dismissed && restorable) || Boolean(getActionElement?.());
-    dismiss();
-    restoreOnFocus = restore;
+    // Ardia can take the focus and give it straight back: in the middle of a drag, which goes on and still counts, and just
+    // before a press arrives. Without Cite in that moment the press would land on the text under it.
+    if (pointerDown || away !== null) return;
+    away = setTimeout(() => {
+      away = null;
+      if (pointerDown) return;
+      const restore = (!dismissed && restorable) || Boolean(getActionElement?.());
+      dismiss();
+      restoreOnFocus = restore;
+    }, SELECTION_BLUR_MS);
   };
   const onFocus = () => {
+    returning = true;
+    setTimeout(() => { returning = false; }, 0);
+    if (away !== null) clearTimeout(away);
+    away = null;
     if (!restoreOnFocus) return;
     restoreOnFocus = dismissed = false;
     schedule(0, release);
@@ -328,6 +345,7 @@ export function observeSelectionActions({
     },
     dispose() {
       cancel();
+      if (away !== null) clearTimeout(away);
       doc.removeEventListener("pointerdown", onPointerDown, true);
       doc.removeEventListener("mousedown", onMouseDownFallback, true);
       element.removeEventListener("pointerdown", onSelectionStart);

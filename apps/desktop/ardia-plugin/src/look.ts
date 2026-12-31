@@ -10,6 +10,8 @@ const LOOK = {
   tabLayout: "sidebar", autoHideTabs: false, sidebarWidth: 222, balancedTopApps: false,
   elementOutlines: false, selectedTabGlow: "soft", selectedTopApp: "fill", extendWebsiteColor: false,
   showSidebarButton: false, showTabMenuButton: false, showBookmarks: false, showClearButton: false, showProfileDots: false,
+  // Its "Search" above selected text lies over Cite in a chat.
+  showSelectionSearch: false,
 };
 type Saved = { settings: Record<string, unknown>; profile: string; color: string; theme: unknown; blueTheme?: unknown };
 
@@ -20,6 +22,19 @@ export async function showBookmarks() {
     bookmarks = await registerSlot({ slot: "sidebar.pinned", key: saved.profile, mode: "append",
       view: "src/bookmarks.tsx", props: { profile: saved.profile } });
   }
+}
+
+/**
+ * What was added to the look since it was put on: set once, with what was there before kept for "Restore My Look". Someone who
+ * changes it back later keeps that.
+ */
+export async function completeLook() {
+  const saved = await get("look") as Saved | null;
+  const added = saved ? Object.keys(LOOK).filter((key) => !(key in saved.settings)) : [];
+  if (!saved || !added.length) return;
+  const before = await call("settings.get", { keys: added }) as Record<string, unknown>;
+  await set("look", { ...saved, settings: { ...before, ...saved.settings } } satisfies Saved);
+  await call("settings.set", { values: Object.fromEntries(Object.entries(LOOK).filter(([key]) => added.includes(key))) });
 }
 
 export async function useLook() {

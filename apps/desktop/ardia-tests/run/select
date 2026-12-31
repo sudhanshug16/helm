@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Selecting in a chat with a real mouse, and Cite (e2e/e2e-select.mjs). About a minute.
+set -uo pipefail
+. "$(dirname -- "$0")/../tools/env.sh"; cd -- "$tests"
+ready
+ardia-scratch stop $a; helmd-scratch stop; rm -rf "${run:?}/${a:?}/data"
+helmd-scratch start | tail -1; ardia-scratch start $a
+timeout 240 node e2e/e2e-select.mjs; bad=$?
+plugin_quiet $a || bad=1
+ardia-scratch stop $a; helmd-scratch stop; exit $bad

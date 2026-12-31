@@ -9,7 +9,7 @@ import { bringForward, mainWindow, handOver, startAgents, stopAgents } from "./a
 import { chatIcon } from "./icons";
 import { anew, boardUrl, chatOf, chatUrl, newChatUrl, pageOf, tabFor, type Closed } from "./model";
 import { isNewTab, NEW_TAB, openNewTab, openPlace, refreshPlaces } from "./places";
-import { restoreLook, showBookmarks, useLook } from "./look";
+import { completeLook, restoreLook, showBookmarks, useLook } from "./look";
 import { offerAsk } from "./ask";
 import { silence, startSilent } from "./silent";
 import { connectSlack } from "./slack";
@@ -268,6 +268,7 @@ async function start() {
     if (event.settingsChanged || event.changedTabs.length || event.removedTabs.length || event.changedWindows.length) helm.redrawBookmarks?.();
   });
   themeChanged.on(() => { helm.redrawBookmarks?.(); helm.changed(); });
+  await completeLook().catch((error) => console.warn("[helm] look", String(error)));
   await showBookmarks().catch((error) => console.warn("[helm] bookmark selection", String(error)));
   closedChats = ((await get("closed")) as Record<string, Closed> | null) ?? {};
   helm.named = ((await get("named")) as Record<string, string> | null) ?? {};

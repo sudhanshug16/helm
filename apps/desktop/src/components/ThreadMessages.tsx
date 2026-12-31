@@ -24,6 +24,7 @@ import {
   observeSelectionActions,
   resolveSelectionToolbarMaxWidth,
   resolveSelectionToolbarPosition,
+  SELECTION_MULTI_CLICK_INTERVAL_MS,
   selectionClipRects,
   type SelectionPoint,
 } from "../lib/selection-actions";
@@ -31,6 +32,7 @@ import { parseTalkToAgentContext, type ParsedTalkContext } from "../lib/talk-con
 import { t3WatchesForThread, t3WatchPhase, t3WatchShortLabel, type T3WatchPhase } from "../lib/t3-watches";
 import { formatToolCall, type ToolFormatKind } from "../lib/tool-format";
 import { whenOnScreen } from "../lib/on-screen";
+import { carrySelection, restoreSelection, selectedIn } from "../lib/transcript-selection";
 import { errorText, markThreadRead, toolDetailsKey, useHelmStore, type HelmState, type StreamingMessage } from "../store/useHelmStore";
 import { MessageAttachments } from "./Attachments";
 import { openT3Link, t3WatchTitle } from "./T3Status";
@@ -734,6 +736,8 @@ export const MessageRow = memo(function MessageRow({ message, fallbackSlug, focu
   continued?: boolean;
 }) {
   const isAgent = message.authorType === "agent";
+  const row = useRef<HTMLElement>(null);
+  useLayoutEffect(() => { if (row.current) restoreSelection(message.id, row.current); }, [message.id]);
   const slug = useHelmStore((state) => isAgent ? state.roles.find((item) => item.id === message.authorId)?.slug ?? fallbackSlug : undefined);
   const run = useHelmStore((state) => message.runId ? state.runs.find((item) => item.id === message.runId) : undefined);
   const machine = usePodMachineLabel(message.podId ?? run?.podId);
@@ -794,7 +798,7 @@ export const MessageRow = memo(function MessageRow({ message, fallbackSlug, focu
   }
 
   // Agent / system turns: editorial full-width prose, no bubble.
-  return <article id={message.id} tabIndex={-1} data-citation-source={message.id} data-message-role={message.authorType} data-message-author={isAgent ? undefined : authorName}
+  return <article ref={row} id={message.id} tabIndex={-1} data-citation-source={message.id} data-message-role={message.authorType} data-message-author={isAgent ? undefined : authorName}
     className={cx("group/msg flex min-w-0 flex-col outline-none", focused && "-mx-3 rounded-xl bg-info-soft px-3 py-2")}>
     {!continued && <AuthorLine slug={slug} name={authorName} system={message.authorType === "system"} />}
     {toolCalls}
@@ -870,10 +874,15 @@ const StreamingRow = memo(function StreamingRow({ id, slug, name, continued = fa
   last?: boolean;
 }) {
   const stream = useHelmStore((state) => state.streaming[id]);
+  const row = useRef<HTMLElement>(null);
+  useLayoutEffect(() => {
+    const article = row.current;
+    return () => { if (article) carrySelection(id, article); };
+  }, [id]);
   const blocks = useMemo(() => stream ? streamBlocks(stream) : [], [stream]);
   const busy = blocks.some((block) => block.kind === "tools" && block.calls.some(toolCallUnsettled));
   const tail = blocks.at(-1);
-  return <article aria-live="polite" aria-busy="true" data-streaming className="flex min-w-0 flex-col">
+  return <article ref={row} aria-live="polite" aria-busy="true" data-streaming className="flex min-w-0 flex-col">
     {!continued && <AuthorLine slug={slug} name={name ?? "Agent"} live />}
     {!blocks.length && <ThinkingIndicator />}
     {blocks.map((block) => block.kind === "text"
@@ -1271,11 +1280,28 @@ export function ThreadMessages({
   const pending = useMemo(() => view.pendingIds ? view.pendingIds.split("\n") : [], [view.pendingIds]);
   const timeline = useRef<HTMLDivElement>(null);
   const nearBottom = useRef(true);
+  /** When the button was let go, or Infinity while it is down: a second click may follow. */
+  const pressed = useRef(0);
   const older = useAction();
   const [atBottom, setAtBottom] = useState(true);
   useEffect(() => {
-    if (nearBottom.current && timeline.current) timeline.current.scrollTop = timeline.current.scrollHeight;
+    const node = timeline.current;
+    if (!node || !nearBottom.current) return;
+    // Never under a pointer that selects, or away from what is selected. It follows again with the next words after that.
+    if (Date.now() < pressed.current + SELECTION_MULTI_CLICK_INTERVAL_MS || selectedIn(node)) setAtBottom(node.scrollHeight - node.scrollTop - node.clientHeight < 80);
+    else { node.scrollTop = node.scrollHeight; setAtBottom(true); }
   }, [threadId, messagesForThread, streamed, failedRun]);
+  useEffect(() => {
+    const node = timeline.current;
+    if (!node) return;
+    const down = (event: PointerEvent) => { if (event.button === 0) pressed.current = Infinity; }, up = () => { if (pressed.current === Infinity) pressed.current = Date.now(); };
+    node.addEventListener("pointerdown", down);
+    for (const name of ["pointerup", "pointercancel"]) window.addEventListener(name, up, true);
+    return () => {
+      node.removeEventListener("pointerdown", down);
+      for (const name of ["pointerup", "pointercancel"]) window.removeEventListener(name, up, true);
+    };
+  }, []);
   useEffect(() => {
     if (focusMessageId && messagesForThread?.some((message) => message.id === focusMessageId)) {
       document.getElementById(focusMessageId)?.scrollIntoView({ block: "center" });
@@ -1393,6 +1419,7 @@ export function ThreadMessages({
 
   const jumpToLatest = () => {
     const node = timeline.current;
+    if (node && selectedIn(node)) window.getSelection()?.removeAllRanges();
     nearBottom.current = true;
     setAtBottom(true);
     node?.scrollTo({ top: node.scrollHeight, behavior: "smooth" });

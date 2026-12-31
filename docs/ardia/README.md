@@ -48,6 +48,7 @@ run/feel                     # real mouse and keyboard: address, gear, asking fr
 run/browse                   # Browse / Chat: one tab between the New Tab and an empty chat
 run/newchat                  # New Chat while Helm isn't running yet
 run/rows                     # the marks in the sidebar: their room, the title before them, names, drags, menu
+run/select                   # selecting and Cite in a long, busy chat
 run/places                   # going between chats, Work, apps, history and settings
 run/keep; run/keep ways      # bookmarks unpinned by accident
 run/tidy                     # Ardia closing unused chats, and private windows

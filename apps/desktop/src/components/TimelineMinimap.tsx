@@ -178,7 +178,8 @@ export function TimelineMinimap({ messages, scroller, activeId }: {
           data-minimap-role={isOwner ? "owner" : "agent"}
           data-minimap-active={isActive ? "true" : undefined}
           aria-label={preview}
-          onMouseEnter={(e) => showHover(message, turnNumber, e.currentTarget)}
+          // Not under a drag that selects up to the edge.
+          onMouseEnter={(e) => { if (!e.buttons) showHover(message, turnNumber, e.currentTarget); }}
           onFocus={(e) => showHover(message, turnNumber, e.currentTarget)}
           onBlur={clearHover}
           onClick={() => jump(message.id)}

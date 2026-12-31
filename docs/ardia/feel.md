@@ -108,6 +108,26 @@ That button takes the mark's place under the pointer, so nothing moves. All mark
 
 `run/rows` measures this in pictures of the real sidebar, light and dark.
 
+## Selecting and citing
+
+Measured in a chat of twenty long answers with three jobs running and an answer streaming in. The ticking times redraw only the
+bar they are in, never a message. What broke selecting was this:
+
+| | Before | Now |
+| --- | --- | --- |
+| At the newest words while an answer streams in: the list moves under a drag | 8 to 12 times | never |
+| Selected by a drag over a paragraph of 159 characters then | 337 to 421 | 159 |
+| A part of an answer is selected when the answer ends | selection gone | stays |
+| Cite after a drag that is the first press in a page, 6 tries | 0 | 6 |
+
+- The list follows an answer again once nothing is selected. "Jump to latest" shows meanwhile.
+- **On Linux a press takes the focus from the page for a moment and gives it back**, before the page hears of the press. Cite used
+  to go in that moment, so a press on it landed on the text below. It now goes only when the focus stays away for 200 ms.
+- Ardia's own "Search" over selected text lies where Cite is, so Helm's look turns it off. A look that was on before that gets it once,
+  at the next start; someone who turns it on again keeps it. "Restore My Look" gives back what was there.
+
+`run/select` does this with a real mouse.
+
 ## Speed
 
 Time from opening a chat's page to its messages on screen, middle of several runs, on Linux with software drawing.
