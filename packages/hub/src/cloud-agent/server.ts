@@ -193,7 +193,6 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
       "--user", "65534:65534", "--read-only", "--tmpfs", "/tmp", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
       "--memory", "1g", "--cpus", "1", "--pids-limit", "256",
     ],
-    command: ["cdp", "--page-memory-mb=512"],
     env: { BLOOD_BROWSER_TOKEN: rec.browserToken },
     envFile: join(envDir, "browser.env"),
   });

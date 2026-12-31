@@ -15,7 +15,6 @@ export interface ContainerSpec {
   image: string;
   /** `docker run` options, besides the name and the environment. */
   options: string[];
-  command?: string[];
   env: Record<string, string>;
   /** Where the environment is written for Docker to read, so that no secret is in an argument. */
   envFile: string;
@@ -39,7 +38,7 @@ export class Containers {
   /** The image counts by its id, so that a rebuilt `:latest` is another one. Undefined when the image isn't here. */
   private async fingerprint(spec: ContainerSpec): Promise<string | undefined> {
     const image = await this.docker(["image", "inspect", "-f", "{{.Id}}", spec.image]);
-    return image.ok ? sha256Hex(JSON.stringify([image.stdout, spec.options, spec.command ?? [], spec.env])) : undefined;
+    return image.ok ? sha256Hex(JSON.stringify([image.stdout, spec.options, spec.env])) : undefined;
   }
 
   private async state(name: string): Promise<{ running: boolean; fingerprint: string } | undefined> {
@@ -70,7 +69,7 @@ export class Containers {
     writeFileSync(spec.envFile, Object.entries(spec.env).map(([name, value]) => `${name}=${value.replace(/[\r\n]+/g, " ")}\n`).join(""), { mode: 0o600 });
     await this.must([
       "run", "-d", "--pull", "never", "--name", spec.name, "--label", `${LABEL}=${fingerprint}`, ...spec.options, "--env-file", spec.envFile,
-      spec.image, ...(spec.command ?? []),
+      spec.image,
     ]);
     return true;
   }

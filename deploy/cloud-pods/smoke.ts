@@ -100,6 +100,9 @@ async function main(): Promise<void> {
   const shot = await tool("helm_browser_action", { tabId: opened.tab.tabId, action: { kind: "screenshot" } });
   check("helmd takes a screenshot in Chromium", shot.engine === "chromium" && shot.screenshot?.base64.length > 1000, shot.error);
 
+  const page = await tool("helm_browser_open", { mode: "public", url: "https://example.com/" });
+  check("a public page opens in the pod's own Blood Browser", page.engine === "blood" && page.tab.title === "Example Domain", page);
+
   await checkBloodBrowser();
 
   await inPod("echo kept > ~/smoke && echo kept > /workspace/smoke");

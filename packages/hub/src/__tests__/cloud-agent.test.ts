@@ -75,7 +75,7 @@ test("the public browser is pinned, unprivileged, limited and has no folders, po
   await call("POST", "/agent/pods/ensure", ENSURE);
   const options = optionsOf(docker, BROWSER);
   expect(BROWSER_IMAGE).toMatch(/@sha256:[0-9a-f]{64}$/);
-  expect(options).toContain(BROWSER_IMAGE);
+  expect(options).toEndWith(BROWSER_IMAGE); // As its image starts it: with an option that it refuses, like --page-memory-mb, it never comes up.
   for (const option of ["--user 65534:65534", "--read-only", "--cap-drop ALL", "--security-opt no-new-privileges", "--memory 1g", "--pids-limit 256"]) expect(options).toContain(option);
   expect(options).not.toMatch(/ -v | -p |--publish|--volume|--allow-private-networks/);
   const { env } = docker.containers.get(BROWSER)!;
