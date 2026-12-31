@@ -133,7 +133,11 @@ interface FileAnswer {
 function attachmentIdsIn(payload: OpLogEntry["payload"]): string[] {
   const json = (payload.fields as { attachments_json?: unknown } | undefined)?.attachments_json;
   if (typeof json !== "string" || json === "[]") return [];
-  return (JSON.parse(json) as Attachment[]).flatMap((attachment) => uploadedAttachmentId(attachment) ?? []);
+  try {
+    return (JSON.parse(json) as Attachment[]).flatMap((attachment) => uploadedAttachmentId(attachment) ?? []);
+  } catch {
+    return []; // from another pod, and no reason to hold up every op after it
+  }
 }
 
 function refusal(res: Response, answer: FileAnswer): Error {
