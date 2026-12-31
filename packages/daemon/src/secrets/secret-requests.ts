@@ -2,7 +2,7 @@ import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { HelmError, type HelmCore } from "@helm/core";
-import { SecretRequest, type SecretRequestStatus, type ThreadId } from "@helm/protocol";
+import { SecretRequest, type AgentRun, type SecretRequestStatus, type ThreadId } from "@helm/protocol";
 import type { z } from "zod";
 import type { SecretStore } from "../secrets";
 import type { EventHub } from "../stream/event-hub";
@@ -18,6 +18,8 @@ type RequestResult =
 type RequestInput = Omit<z.input<typeof SecretRequest>, "id" | "status" | "createdAt" | "resolvedAt">;
 
 interface Waiter {
+  /** The run that asked, as it was then. */
+  run?: AgentRun;
   finish(result: RequestResult): void;
 }
 
@@ -31,7 +33,22 @@ export class SecretRequestManager {
     private readonly core: HelmCore,
     private readonly secrets: SecretStore,
     private readonly hub: EventHub,
-  ) {}
+  ) {
+    // Another computer went on with the run, or it started again: it asks again there.
+    this.unsubscribe = core.subscribe((event) => {
+      if (event.type !== "run.started" && event.type !== "run.updated") return;
+      for (const [id, { run }] of this.waiters) {
+        if (run?.id === event.run.id && !this.holds(run)) this.cancel(id, "The run went on elsewhere.");
+      }
+    });
+  }
+
+  private readonly unsubscribe: () => void;
+
+  private holds(run: AgentRun): boolean {
+    const now = this.core.runs.get(run.id);
+    return now?.podId === run.podId && now.epoch === run.epoch;
+  }
 
   list({ status, threadId }: { status?: SecretRequestStatus[]; threadId?: ThreadId } = {}): SecretRequest[] {
     return [...this.requests.values()].reverse().filter((request) =>
@@ -73,11 +90,12 @@ export class SecretRequestManager {
       timer.unref();
       this.requests.set(request.id, request);
       this.waiters.set(request.id, {
+        run,
         finish: (result) => {
           clearTimeout(timer);
           signal?.removeEventListener("abort", abort);
-          if (run && this.core.runs.get(run.id)?.status === "waiting_input") {
-            this.core.updateRunStatus(run.id, "running", { summary: run.summary ?? "" });
+          if (run && this.holds(run) && this.core.runs.get(run.id)?.status === "waiting_input") {
+            this.core.updateRunStatus(run.id, "running", { epoch: run.epoch, summary: run.summary ?? "" });
           }
           resolve(result);
         },
@@ -148,6 +166,7 @@ export class SecretRequestManager {
 
   stop(): void {
     this.stopped = true;
+    this.unsubscribe();
     for (const id of this.waiters.keys()) this.cancel(id, "The daemon is stopping.");
     for (const path of this.files.keys()) this.removeFiles(path);
   }

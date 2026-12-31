@@ -2,7 +2,7 @@ import { afterAll, expect, test } from "bun:test";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { dirname } from "node:path";
 import { HelmCore } from "@helm/core";
-import { DaemonSystemMethods, DEFAULT_MAIN_AGENT_ID } from "@helm/protocol";
+import { DaemonSystemMethods, DEFAULT_MAIN_AGENT_ID, newId, type PodId } from "@helm/protocol";
 import { SecretStore } from "../secrets";
 import { SecretRequestManager } from "../secrets/secret-requests";
 import { EventHub } from "../stream/event-hub";
@@ -148,6 +148,25 @@ test("cancelling a run clears the card and preserves its terminal status", async
   } finally {
     stream.close();
     await t.stop();
+  }
+});
+
+test("the card goes away when another computer went on with the run, which stays as that one left it", async () => {
+  const core = new HelmCore();
+  const manager = new SecretRequestManager(core, new SecretStore(undefined, {}), new EventHub());
+  try {
+    core.ensureDefaultMainAgent();
+    const run = core.startRun({ agentId: DEFAULT_MAIN_AGENT_ID, threadId: core.ensureRoleMainThread(DEFAULT_MAIN_AGENT_ID).id });
+    core.updateRunStatus(run.id, "running");
+    const waiting = manager.createAndWait({ ...card, runId: run.id, roleId: DEFAULT_MAIN_AGENT_ID, delivery: "secretRef" });
+    const elsewhere = newId("pod") as PodId;
+    core.moveRun(run.id, { podId: elsewhere, epoch: 2 });
+    expect(await Promise.race([waiting, Bun.sleep(500)])).toMatchObject({ status: "cancelled" });
+    expect(manager.list()).toMatchObject([{ status: "cancelled" }]);
+    expect(core.runs.get(run.id)).toMatchObject({ podId: elsewhere, status: "queued" });
+  } finally {
+    manager.stop();
+    core.close();
   }
 });
 
