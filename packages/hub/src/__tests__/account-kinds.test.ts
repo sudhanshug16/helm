@@ -319,6 +319,53 @@ describe("what the user is told", () => {
   });
 });
 
+describe("dictation is not a second way to the models", () => {
+  const BASES = { openai: "http://openai.fake", groq: "http://groq.fake", gemini: "http://gemini.fake", sarvam: "http://sarvam.fake" };
+  const SPEECH = [
+    "POST /openai/v1/audio/transcriptions", "POST /groq/v1/audio/transcriptions",
+    "POST /gemini/v1beta/models/gemini-transcribe-1:generateContent", "POST /gemini/upload/v1beta/files",
+    "POST /sarvam/speech-to-text", "POST /sarvam/speech-to-text/job/v1", "POST /sarvam/speech-to-text/job/v1/upload-files",
+    "POST /sarvam/speech-to-text/job/v1/job-1/start", "GET /sarvam/speech-to-text/job/v1/job-1/status", "POST /sarvam/speech-to-text/job/v1/download-files",
+  ];
+  const MODEL = ["POST /openai/v1/chat/completions", "POST /groq/v1/chat/completions", "POST /gemini/v1beta/models/gemini-3.5-flash:generateContent"];
+  const NEVER = [
+    "POST /openai/v1/responses", "POST /openai/v1/embeddings", "POST /openai/v1/images/generations", "POST /openai/v1/completions", "GET /openai/v1/models",
+    "GET /gemini/v1beta/models", "POST /gemini/v1beta/models/gemini-3.5-flash:streamGenerateContent", "POST /gemini/v1beta/models/gemini-3.5-flash:embedContent",
+    "POST /gemini/v1beta/models/gemini-3.5-flash%2ftranscribe:generateContent", "POST /sarvam/v1/chat/completions",
+  ];
+
+  test("speech to text is open to everybody, polishing follows the account kind and the budget, the rest is refused", async () => {
+    const { hub, seen } = setup(undefined, { upstreamBases: BASES, upstreamKeys: { openai: "o", groq: "q", gemini: "g", sarvam: "s" } });
+    const user = await createUser(hub, "m@example.com");
+    const statuses = async (requests: string[]) => {
+      const out: number[] = [];
+      for (const request of requests) {
+        const [method, path] = request.split(" ") as [string, string];
+        out.push((await call(hub, method, `/proxy/dictation${path}`, { key: user.key, ...(method === "POST" ? { body: { model: "x" } } : {}) })).status);
+      }
+      return out;
+    };
+    const all = (requests: string[], status: number) => requests.map(() => status);
+
+    expect(await statuses([...SPEECH, ...MODEL])).toEqual(all([...SPEECH, ...MODEL], 200));
+    expect(seen).toHaveLength(SPEECH.length + MODEL.length);
+    expect(await statuses(NEVER)).toEqual(all(NEVER, 400));
+    expect(seen).toHaveLength(SPEECH.length + MODEL.length);
+
+    for (const [patch, status] of [
+      [{ accountAccess: "subscription" }, 403],
+      [{ accountAccess: "any", limit5hUsd: 0 }, 429],
+    ] as const) {
+      hub.store.updateUser(user.userId, patch);
+      seen.length = 0;
+      expect(await statuses([...MODEL, ...NEVER])).toEqual(all([...MODEL, ...NEVER], status));
+      expect(seen).toHaveLength(0);
+      expect(await statuses(SPEECH)).toEqual(all(SPEECH, 200));
+      expect(seen).toHaveLength(SPEECH.length);
+    }
+  });
+});
+
 test("the dashboard adds keys, picks the first kind and sets each user's accounts", () => {
   const html = readFileSync(join(import.meta.dir, "..", "dashboard.ts"), "utf8");
   for (const part of ['data-add-key="', 'name="firstKind"', 'name="accountAccess"', 'data-access-for="', "patch.accountAccess", "The key is not shown again."]) expect(html).toContain(part);

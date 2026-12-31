@@ -13,7 +13,7 @@ Every provider you add in Helm Hub gets its own explicit URL so there is never a
 | `antigravity` | `https://<hub>/p/<slug>` | Gemini REST (`/v1beta/models/...`, `/v1beta/models`) | Antigravity CLI (`agy`), Gemini CLI / SDKs |
 | `openai_compatible` | `https://<hub>/p/<slug>/v1` | OpenAI Chat / Responses (`/v1/*`) | OpenCode (`opencode`), OpenRouter / Groq / vLLM / any OpenAI-compatible tool |
 
-> Legacy `/proxy/llm/<provider>/*` and `/proxy/dictation/<provider>/*` routes remain live for Helm's own LLM & dictation proxy and enforce the same per-user USD budgets.
+> Legacy `/proxy/llm/<provider>/*` and `/proxy/dictation/<provider>/*` routes remain live for Helm's own LLM & dictation proxy and enforce the same per-user USD budgets, except for turning speech into text (see [Company API keys](#company-api-keys)).
 
 ---
 
@@ -109,7 +109,8 @@ helm hub user accounts dev@example.com api_key      # may use: any (default), su
 ```
 
 - The kind that is used first serves every request until none of its accounts is left; then the other kind takes over.
-- A user who may use only one kind never gets the other. Moving everybody to API keys changes nothing on their computers. It also covers the Hub's own vendor keys behind `/proxy/llm`.
+- A user who may use only one kind never gets the other. Moving everybody to API keys changes nothing on their computers. It also covers the Hub's own vendor keys behind `/proxy/llm` and `/proxy/dictation`.
+- `/proxy/dictation` serves only what dictation needs. Turning speech into text (audio transcription at OpenAI and Groq, Sarvam, and Gemini's transcribe models) stays open to a user who may use only subscriptions or whose USD budget is used up. Polishing the text, or dictating with a general Gemini model, does not: such a user gets the text as it was heard, and must pick a transcribe model for Gemini.
 - Usage, budgets, failover and pauses are the same for both. With a key, the request goes to the public API as the client wrote it, without the headers and changes a subscription needs, and model lists come from the public API.
 - A key without credit is treated like a subscription at its limit: the next account takes over, and the key is tried again after ten minutes.
 - A key is never shown again after it was saved.

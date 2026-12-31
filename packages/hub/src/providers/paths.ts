@@ -18,17 +18,44 @@ const METERED = {
 };
 export type MeteredVendor = keyof typeof METERED;
 
+/**
+ * What dictation asks of a vendor, and nothing else: `/proxy/dictation` is not a second way to its models. Turning speech
+ * into text is open to everybody who may dictate. `model` is a general model (it polishes the text, or listens with a
+ * prompt of its own), so it follows the same account and budget rules as `/proxy/llm`.
+ */
+const DICTATION = {
+  openai: { speech: "POST /v1/audio/transcriptions", model: "POST /v1/chat/completions" },
+  groq: { speech: "POST /v1/audio/transcriptions", model: "POST /v1/chat/completions" },
+  gemini: {
+    speech: `POST /v1beta/models/[\\w.-]*transcribe[\\w.-]*:generateContent|POST /upload/v1beta/files`,
+    model: `POST /v1beta/models/${ID}:generateContent`,
+  },
+  sarvam: { speech: METERED.sarvam, model: null },
+};
+export type DictationVendor = keyof typeof DICTATION;
+
+const request = (method: string, path: string): string => `${method.toUpperCase() === "HEAD" ? "GET" : method.toUpperCase()} ${path}`;
+export const notServed = (method: string, path: string): string => `${request(method, path)} is not available on the Hub`;
+const matches = (allowed: string | null, asked: string): boolean => allowed !== null && new RegExp(`^(${allowed})$`).test(asked);
+
+/** What a dictation request is for; `null` when dictation has no use for it. `path` is compared as sent. */
+export function dictationUse(vendor: DictationVendor, method: string, path: string): "speech" | "model" | null {
+  const asked = request(method, path);
+  if (matches(DICTATION[vendor].speech, asked)) return "speech";
+  return matches(DICTATION[vendor].model, asked) ? "model" : null;
+}
+
 /** Throws unless a shared account of `vendor` may serve this. `path` is compared as sent, so an encoded slash never passes. */
 export function assertMetered(vendor: MeteredVendor, method: string, path: string, body?: BodyInput): void {
-  const verb = method.toUpperCase() === "HEAD" ? "GET" : method.toUpperCase();
-  if (!new RegExp(`^(${METERED[vendor]})$`).test(`${verb} ${path}`)) throw new Error(`${verb} ${path} is not available on the Hub`);
-  if (path !== "/v1/responses" || verb !== "POST") return;
-  let request: unknown;
+  const asked = request(method, path);
+  if (!matches(METERED[vendor], asked)) throw new Error(notServed(method, path));
+  if (asked !== "POST /v1/responses") return;
+  let sent: unknown;
   try {
-    request = JSON.parse(decodeBodyToText(body) ?? "");
+    sent = JSON.parse(decodeBodyToText(body) ?? "");
   } catch {
     // Refused below.
   }
-  if (!isRecord(request)) throw new Error("The request body must be a JSON object");
-  if (request.background) throw new Error("Background responses are not available on the Hub");
+  if (!isRecord(sent)) throw new Error("The request body must be a JSON object");
+  if (sent.background) throw new Error("Background responses are not available on the Hub");
 }
