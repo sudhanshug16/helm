@@ -93,6 +93,57 @@ describe("PlaywrightPod lazy idle shutdown", () => {
   });
 });
 
+describe("ops pulled from Helm Hub", () => {
+  test("clients reload once for a pull their events do not cover, and not for one they do", async () => {
+    const hub = createHubServer({ dataDir: tempDir("helm-hub-reload-"), dbPath: ":memory:" });
+    const hubUrl = `http://127.0.0.1:${hub.listen(0, "127.0.0.1").port}`;
+    cleanups.push(() => hub.close());
+    const userRes = await fetch(`${hubUrl}/api/admin/users`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${hub.adminKey}`, "content-type": "application/json" },
+      body: JSON.stringify({ email: "dev@example.com", name: "Dev" }),
+    });
+    const { apiKey } = (await userRes.json()) as { apiKey: { key: string } };
+    const pod = async () => {
+      const daemon = new HelmDaemon({
+        config: { host: "127.0.0.1", port: 0, dataDir: tempDir("helm-pod-reload-"), tailscale: false, enablePlaywright: false },
+        env: { HELM_HUB_URL: hubUrl, HELM_HUB_API_KEY: apiKey.key, HELM_CLOUD_WORKSPACE_DIR: tempDir("helm-ws-reload-") },
+        background: false,
+        logger: createLogger("silent"),
+      });
+      await daemon.start();
+      cleanups.push(() => daemon.stop());
+      return daemon;
+    };
+    const source = await pod();
+    const target = await pod();
+    const thread = source.core.createThread({ title: "Synthetic chat" });
+    await source.hubSync.syncNow();
+    await target.hubSync.syncNow();
+    await source.hubSync.syncNow();
+
+    const phases: string[] = [];
+    let messages = 0;
+    target.hub.subscribe(({ event }) => {
+      if (event.type === "mesh.sync.progress" && event.progress.peerUrl === "mesh:incoming") phases.push(`${event.progress.phase} ${event.progress.appliedOps}`);
+      if (event.type === "message.created") messages++;
+    });
+    const deliver = async (count: number) => {
+      phases.length = messages = 0;
+      for (let i = 0; i < count; i++) source.core.replyToThread(thread.id, { content: `m${i}`, authorType: "agent", authorId: thread.roleId });
+      await source.hubSync.syncNow();
+      return (await target.hubSync.syncNow()).opLog.pulled;
+    };
+    // Over one page of the Hub and over the limit of ops that stream as events.
+    const pulled = await deliver(600);
+    expect(pulled).toBeGreaterThanOrEqual(600);
+    expect(phases).toEqual([`applying ${pulled}`, `idle ${pulled}`]);
+    expect(target.core.threads.messageCount(thread.id)).toBe(600);
+    await deliver(1);
+    expect({ phases, messages }).toEqual({ phases: [], messages: 1 });
+  }, 30_000);
+});
+
 describe("Two-pod end-to-end sync through Helm Hub (OpLog + encrypted secrets + attachments + ~/Helm/Cloud)", () => {
   test("syncs tasks, AES-256-GCM secrets, chat attachments, and workspace files with conflict preservation", async () => {
     const hub = createHubServer({ dataDir: tempDir("helm-hub-e2e-"), dbPath: ":memory:" });

@@ -299,7 +299,7 @@ export class AgentRuntime {
   private readonly internalRuns = new Map<string, AbortController>();
   /** `${roleId}:${purpose}` → hidden `system_internal` thread id. */
   private readonly internalThreads = new Map<string, string>();
-  /** Per-thread serialization of direct-API runs (a follow-up waits for the active run). */
+  /** Per-thread serialization of runs (a follow-up waits for the active run). */
   private readonly threadLocks = new Map<string, Promise<void>>();
   /** Runs roles whose provider is `acp` through local ACP harnesses. */
   readonly acp?: AcpRunner;
@@ -655,7 +655,7 @@ export class AgentRuntime {
     return { runId: next.id };
   }
 
-  /** Serialize direct-API runs per thread: resolves with the release once earlier runs finished. */
+  /** Serialize runs per thread: resolves with the release once earlier runs finished. */
   private async lockThread(threadId: string): Promise<() => void> {
     const prev = this.threadLocks.get(threadId) ?? Promise.resolve();
     let unlock!: () => void;
@@ -957,11 +957,18 @@ export class AgentRuntime {
   async execute(runId: string): Promise<void> {
     const { core, logger } = this.deps;
     if (this.active.has(runId)) return;
-    const run = core.runs.get(runId);
-    if (!run || isTerminalRunStatus(run.status) || run.podId !== core.podId) return;
-    if (run.status !== "queued") return;
+    const ready = (): AgentRun | undefined => {
+      const run = core.runs.get(runId);
+      return run?.status === "queued" && run.podId === core.podId ? run : undefined;
+    };
+    if (!ready()) return;
     this.active.add(runId);
     try {
+      // Seamless laptop <-> Cloud Pod handoff: wait briefly for any in-flight uploads from other devices and pull
+      // what they wrote. It can bring in messages, settings or a Stop, so everything about the turn is read after it.
+      await this.deps.cloudWorkspace?.prepareForTurn().catch(() => undefined);
+      const run = ready();
+      if (!run) return;
       const original = core.getRole(run.agentId);
       const thread = core.getThread(run.threadId);
       if (!original || !thread) throw new Error("run role or thread no longer exists");
@@ -975,19 +982,15 @@ export class AgentRuntime {
         core.updateRunStatus(run.id, "failed", { error: `agent-to-agent hop limit reached (${hop})` });
         return;
       }
-      // Seamless laptop <-> Cloud Pod handoff: wait briefly for any in-flight uploads from other devices
-      // and pull latest synced workspace files before handing off to the agent.
-      await this.deps.cloudWorkspace?.prepareForTurn().catch(() => undefined);
-      if (role.modelConfig.provider === "acp") {
-        await this.executeAcp(run, role, thread, history);
-        return;
-      }
-      // A follow-up queued behind an active direct-API run on this thread starts only once it finished.
+      // A follow-up queued behind an active run on this thread starts only once it finished, with what arrived meanwhile.
       const release = await this.lockThread(thread.id);
       try {
-        const current = core.runs.get(run.id);
-        if (!current || current.status !== "queued") return;
+        if (!ready()) return;
         const latest = core.threads.recentTranscript(thread.id, MAX_HISTORY);
+        if (role.modelConfig.provider === "acp") {
+          await this.executeAcp(run, role, thread, latest);
+          return;
+        }
         core.updateRunStatus(run.id, "running");
         const state: RunState = {
           run,

@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { HelmCore, SyncCursor } from "@helm/core";
+import { receivedSyncProgress, type HelmCore, type SyncCursor } from "@helm/core";
 import {
   DEFAULT_USER_STORAGE_QUOTA_BYTES,
   HubFleetSyncStatusSchema,
@@ -12,6 +12,7 @@ import {
   type HubSyncFileEntry,
   type HubSyncFileNamespace,
   type OpLogEntry,
+  type PeerSyncProgress,
 } from "@helm/protocol";
 import {
   decryptSecretsPayload,
@@ -72,6 +73,8 @@ export interface HubSyncRelayDeps {
   fetch?: typeof fetch;
   logger?: Logger;
   onOpsApplied?: (count: number) => void;
+  /** Tells clients to reload after a pull their events do not cover (as `MeshSyncManager` does). */
+  onProgress?: (progress: PeerSyncProgress) => void;
   /** Automatic account-scoped pod mesh discovery via Helm Hub. */
   mesh?: HubMeshSyncHooks;
 }
@@ -447,19 +450,28 @@ export class HubSyncRelay {
   private async syncOpLog(conn: { url: string; apiKey: string }): Promise<{ pulled: number; pushed: number }> {
     let pulled = 0;
     let pushed = 0;
+    let received = 0;
+    let needsReload = false;
     const core = this.deps.core;
 
-    for (let page = 0; page < 100; page++) {
-      const cursor = encodeURIComponent(JSON.stringify(core.getSyncCursor()));
-      const { data } = await this.hubJson<{ ops?: OpLogEntry[]; hasMore?: boolean }>(
-        conn,
-        `/api/sync/ops?cursor=${cursor}&limit=${OP_PAGE_LIMIT}`,
-      );
-      const ops = Array.isArray(data.ops) ? data.ops : [];
-      if (ops.length === 0) break;
-      const res = core.applyRemoteOps(ops, { reportBulkProgress: false });
-      pulled += res.applied;
-      if (!data.hasMore || (res.applied === 0 && res.duplicates === 0)) break;
+    try {
+      for (let page = 0; page < 100; page++) {
+        const cursor = encodeURIComponent(JSON.stringify(core.getSyncCursor()));
+        const { data } = await this.hubJson<{ ops?: OpLogEntry[]; hasMore?: boolean }>(
+          conn,
+          `/api/sync/ops?cursor=${cursor}&limit=${OP_PAGE_LIMIT}`,
+        );
+        const ops = Array.isArray(data.ops) ? data.ops : [];
+        if (ops.length === 0) break;
+        const res = core.applyRemoteOps(ops, { reportBulkProgress: false });
+        received += ops.length;
+        pulled += res.applied;
+        needsReload ||= !!res.needsReload;
+        if (!data.hasMore || (res.applied === 0 && res.duplicates === 0)) break;
+      }
+    } finally {
+      // Once per pull, and also when a later page failed: the pages before it are applied.
+      if (needsReload) for (const p of receivedSyncProgress(received, pulled, new Date().toISOString())) this.deps.onProgress?.(p);
     }
     if (pulled > 0) this.deps.onOpsApplied?.(pulled);
 

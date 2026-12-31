@@ -3,7 +3,6 @@ import { ACP_DEFAULT_ALLOWED_TOOLS, type AgentRole, type AgentRoleTemplate, type
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { steeredCursor } from "../acp/prompt";
 import { cleanupDirs, sleep, startDaemon, until, type TestDaemon } from "./helpers";
 
 /**
@@ -134,22 +133,6 @@ afterAll(async () => {
   await t.stop();
   cleanupDirs();
   rmSync(work, { recursive: true, force: true });
-});
-
-describe("prompt helpers for steering", () => {
-  test("steeredCursor moves over steered messages and stops at the first undelivered one", () => {
-    const h = [
-      { id: "m1", content: "start" },
-      { id: "m2", content: "steer A" },
-      { id: "m3", content: "partial", runId: "run_1" },
-      { id: "m4", content: "steer B" },
-      { id: "m5", content: "follow-up" },
-      { id: "m6", content: "steer C" },
-    ];
-    expect(steeredCursor(h, "m1", new Set(), "run_1")).toBe("m1");
-    expect(steeredCursor(h, "m1", new Set(["m2", "m4", "m6"]), "run_1")).toBe("m4");
-    expect(steeredCursor(h, "m1", new Set(["m5"]), "run_1")).toBe("m1");
-  });
 });
 
 describe("codex app-server: native turn/steer", () => {

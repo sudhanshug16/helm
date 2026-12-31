@@ -45,7 +45,7 @@ import { childEnv } from "../util/child-path";
 import { errorMessage } from "../util/log";
 import type { AcpStopReason } from "./client";
 import { findExecutable, type Env } from "./presets";
-import { nextCursor, promptKey, promptTurn, volatileBlock, type PromptCore, type VolatileCursor } from "./prompt";
+import { markSeen, newCursor, promptKey, promptTurn, volatileBlock, type PromptCore, type SessionCursor, type VolatileCursor } from "./prompt";
 import { preview, updateRunSummary, type AcpRunnerOptions, type AcpTurnInput, type AcpTurnResult } from "./runner";
 
 export const CLAUDE_CLI_COMMAND = "claude";
@@ -293,13 +293,9 @@ export function buildClaudeCliArgs(a: ClaudeCliArgsInput): string[] {
 
 /* ---------------------------------- runner ---------------------------------- */
 
-interface Session extends VolatileCursor {
+interface Session extends VolatileCursor, SessionCursor {
   key: string;
   claudeSessionId: string;
-  /** Last thread message the Claude session has processed. */
-  lastMessageId?: string;
-  /** The previous turn was cancelled / failed before it finished. */
-  interrupted?: boolean;
   /** Last non-zero `total_cost_usd` reported for this Claude session. */
   lastCostUsd: number;
   pid: number;
@@ -459,7 +455,6 @@ export class ClaudeCliRunner {
     try {
       writeFileSync(mcpConfigPath, JSON.stringify(this.mcpConfig(input)), { mode: 0o600 });
       chmodSync(mcpConfigPath, 0o600);
-      const lastSeen = input.history.at(-1)?.id;
       let attempt = await this.attempt(turn, input, { command, cwd, env, key, mcpConfigPath, config });
       if (attempt.resumeMissing && !turn.cancelled) {
         // The stored Claude transcript is gone (deleted / other machine): start a fresh session once.
@@ -474,7 +469,7 @@ export class ClaudeCliRunner {
         const s = this.sessions.get(input.thread.id);
         if (s) {
           s.interrupted = true;
-          s.lastMessageId = nextCursor(s.lastMessageId, lastSeen, { completed: false, producedOutput: !!text || toolCalls.length > 0 });
+          if (text || toolCalls.length) markSeen(s, input.history);
         }
         return { text, messageId, toolCalls: finalizeCancelledToolCalls(toolCalls), stopReason: "cancelled" };
       }
@@ -499,7 +494,7 @@ export class ClaudeCliRunner {
         throw new Error(`Claude Code failed: ${detail}`.slice(0, 1000));
       }
       if (session) {
-        session.lastMessageId = nextCursor(session.lastMessageId, lastSeen, { completed: true, producedOutput: true });
+        markSeen(session, input.history);
         session.interrupted = false;
       }
       // `result` is the text after the last tool call. Everything before it was progress ("Let me check…"),
@@ -543,7 +538,7 @@ export class ClaudeCliRunner {
       effort: l.config.effort,
       ...(fresh ? { newSessionId, appendSystemPrompt: helmSystemPrompt(input.system) } : { resumeSessionId: existing.claudeSessionId }),
     });
-    const base = buildClaudePrompt(input, fresh ? {} : { lastMessageId: existing.lastMessageId, interrupted: existing.interrupted }, this.opts.core, this.opts.resolveAttachment);
+    const base = buildClaudePrompt(input, existing ?? newCursor(), this.opts.core, this.opts.resolveAttachment);
     // Memory / context changes ride on the next prompt of the same Claude session (never a reset).
     const volatile: VolatileCursor = fresh ? {} : { lastMemoryRev: existing.lastMemoryRev, lastVolatileHash: existing.lastVolatileHash };
     const memory = volatileBlock(input, volatile, fresh);
@@ -562,9 +557,15 @@ export class ClaudeCliRunner {
         s.pid = child.pid ?? s.pid;
         s.lastMemoryRev = volatile.lastMemoryRev;
         s.lastVolatileHash = volatile.lastVolatileHash;
+        s.runs.add(turn.runId);
         return;
       }
+      // A resumed session can come back under a new id: it still knows what `existing` did.
+      const { seen, runs } = existing ?? newCursor();
+      runs.add(turn.runId);
       this.sessions.set(input.thread.id, {
+        seen,
+        runs,
         key: l.key,
         claudeSessionId: sessionId,
         ...(volatile.lastMemoryRev !== undefined ? { lastMemoryRev: volatile.lastMemoryRev } : {}),
@@ -719,21 +720,17 @@ export function helmSystemPrompt(system: string): string {
   ].join("\n");
 }
 
-/**
- * stdin prompt: the whole thread on a fresh session, else only messages after `lastMessageId` minus
- * this thread's own prior replies (same-role messages sent from other threads are always delivered).
- */
+/** stdin prompt: the whole thread on a fresh session, else only what the Claude session has not taken in (see `promptTurn`). */
 export function buildClaudePrompt(
   input: Pick<AcpTurnInput, "history" | "role" | "thread">,
-  cursor: { lastMessageId?: string; interrupted?: boolean },
+  cursor: SessionCursor,
   core: PromptCore,
   resolveAttachment?: AttachmentResolver,
 ): string {
-  const fresh = !cursor.lastMessageId;
-  const { lines, messages } = promptTurn(input, { fresh, ...cursor }, core, resolveAttachment);
+  const { lines, messages } = promptTurn(input, cursor, core, resolveAttachment);
   // Text input works on every CLI version: Claude Code opens images, PDFs and text files itself.
   if (resolveAttachment && messages.some((m) => m.attachments?.some((a) => resolveAttachment(a)))) lines.push(CLAUDE_ATTACHMENT_NOTE);
-  return fresh ? `## Thread ${input.thread.id}\n${lines.join("\n\n")}` : lines.join("\n\n");
+  return !cursor.seen.size ? `## Thread ${input.thread.id}\n${lines.join("\n\n")}` : lines.join("\n\n");
 }
 
 /* ------------------------------- model listing ------------------------------- */

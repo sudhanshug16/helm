@@ -95,7 +95,7 @@ test("helm_thread_branch forks history into a parallel thread of the same agent;
     expect(origin(all.at(-1)!)).toBe("same_role_elsewhere");
     const llm = JSON.stringify(toLlmHistory(all, role, forkThread, core));
     expect(llm).toContain(`from another thread ${parent.threadId}): try a cheaper option`);
-    const lines = promptLines({ history: all, role, thread: forkThread }, { fresh: false, lastMessageId: copied.at(-1)!.id }, core);
+    const lines = promptLines({ history: all, role, thread: forkThread }, { seen: new Set(copied.map((m) => m.id)), runs: new Set() }, core);
     expect(lines.join("\n")).toContain("try a cheaper option");
   } finally {
     await t.stop();
