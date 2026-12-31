@@ -7,3 +7,7 @@ pub struct State {}
 pub fn State.new() -> State { State {} }
 
 pub fn hear(mut _app: helm.App, _msg: helm.Msg) needs { helm.Quick } {}
+
+/// Only the names other modules use so far. The real ones come with the rest of this module, and take the place of these.
+pub struct Notice { pub text: str = "", pub section: str = "", pub hash: str = "" }
+pub fn show(mut _app: helm.App, _n: Notice) needs { helm.Quick } {}

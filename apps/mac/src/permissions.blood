@@ -12,3 +12,6 @@ pub fn hear(mut _app: helm.App, _msg: helm.Msg) needs { helm.Quick } {}
 pub fn work(_config: helm.Config, _job: helm.Job) -> str needs { helm.Quick, http.Client } { "" }
 
 pub fn call(mut _app: helm.App, _call: helm.Call) -> helm.Reply needs { helm.Quick } { .No("This version of the Helm app can't do that yet.") }
+
+/// Only the name other modules use so far. The real one comes with the rest of this module, and takes the place of this.
+pub fn ask(mut app: helm.App, kind: str, to: str, back: str) needs { helm.Quick } { app.tell(to, back, kind) }

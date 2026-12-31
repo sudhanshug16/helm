@@ -7,7 +7,7 @@
  * with their name, such as `crash`. Not a *.test.ts: CI's Linux machines can't run it.
  */
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -73,6 +73,8 @@ async function end(): Promise<void> {
     for (const pid of [appPid(), helmdPid()]) if (pid) process.kill(pid, "SIGKILL");
   });
   if (room) rmSync(room, { recursive: true, force: true });
+  if (env.HELM_DICTATION_SOUND) rmSync(env.HELM_DICTATION_SOUND, { force: true });
+  delete env.HELM_DICTATION_SOUND;
 }
 const ready = () => until("Helm runs and has its link", () => log().some((line) => line.msg === "engine" && line.data?.state === "ready") && menu()[0]?.startsWith("Helm"));
 const check = (what: string, ok: unknown) => { if (!ok) throw new Error(`Wrong: ${what}\nmenu: ${JSON.stringify(menu())}`); };
@@ -95,6 +97,15 @@ Bun.serve({
     if (pathname === "/ws/desktop") return server.upgrade(request) ? undefined : new Response("no", { status: 400 });
     if (pathname === "/app/") return new Response("Helm", { status: how === "nopages" ? 404 : 200 });
     const { method, params } = await request.json();
+    if (method.startsWith("dictation.")) {
+      const { audioBase64, ...rest } = params;
+      require("node:fs").appendFileSync(process.env.HELM_DATA_DIR + "/asked.jsonl", JSON.stringify({ method, ...rest, bytes: audioBase64 && Buffer.from(audioBase64, "base64").length }) + "\\n");
+      // A key nobody has, for the few seconds of a test.
+      if (method === "dictation.get") return Response.json({ result: { config: { enabled: true, shortcut: "Control+Alt+Shift+F19", provider: "auto", polish: true, autoPaste: true, restoreClipboard: true }, status: { activeProvider: "groq" }, history: [] } });
+      if (method === "dictation.prewarm") return Response.json({ result: {} });
+      const text = how === "hears nothing" ? "" : method === "dictation.finalize" ? params.rawText + "." : params.skipHistory ? "piece" : "Hello there";
+      return Response.json({ result: { text, rawText: text, provider: "groq", polished: !params.rawOnly, latencyMs: 5 } });
+    }
     if (method === "runs.list") return Response.json({ result: { items: ["t1", "t2", "t3"].map((threadId) => ({ podId: "here", threadId })).concat({ podId: "elsewhere", threadId: "t9" }) } });
     return Response.json({ result: { thread: threads[params.threadId] } });
   },
@@ -103,19 +114,39 @@ Bun.serve({
 `;
 
 /** A page's call to the app, as helmd relays it. The browser's key is what `ardia.json` says. */
-const call = async (method: string, key: string) => {
+const call = async (method: string, key: string, params: object = {}) => {
   const token = JSON.parse(read(join(data(), "credentials.json"))).ownerToken as string;
   const answer = await fetch(`http://helm.localhost:${PORT}/api/desktop/call`, {
     method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${token}`, origin: `http://helm.localhost:${PORT}`, "x-helm-app-key": key },
-    body: JSON.stringify({ method, params: {} }),
+    body: JSON.stringify({ method, params }),
   });
   return await answer.json() as { result?: any; error?: string };
 };
 
+/** Dictates `sound`: seconds of a tone, or of silence when negative. Nothing listens to a microphone, and the person's clipboard stays. */
+function pretendSound(...sound: number[]): void {
+  const samples = sound.flatMap((seconds) => Array.from({ length: Math.abs(seconds) * 16_000 }, (_, i) => seconds < 0 ? 0 : Math.round(9000 * Math.sin(i * 0.09))));
+  const file = Buffer.alloc(44 + samples.length * 2);
+  samples.forEach((sample, i) => file.writeInt16LE(sample, 44 + i * 2));
+  env.HELM_DICTATION_SOUND = join(tmpdir(), `helm-mac-try-sound-${process.pid}.wav`);
+  writeFileSync(env.HELM_DICTATION_SOUND, file);
+}
+const pill = () => { try { return JSON.parse(read(join(own(), "pill.json"))) as { phase: string; label: string; mic: string; rows: { id: string; label: string }[] }; } catch { return undefined; } };
+const recordings = () => join(data(), "dictation/recordings");
+const saved = () => { try { return readdirSync(recordings()).filter((name) => name.endsWith(".json")).map((name) => JSON.parse(readFileSync(join(recordings(), name), "utf8"))); } catch { return []; } };
+const asked = () => read(join(data(), "asked.jsonl")).split("\n").filter(Boolean).map((line) => JSON.parse(line));
+const press = () => say("dictation", "key", "toggle");
+const listens = () => until("it listens", () => pill()?.phase === "listening", 5000);
+const says = (label: string) => until(`the pill says ${label}`, () => pill()?.label === label, 8000);
+const clipboard = () => run("osascript", ["-l", "JavaScript", "-e", 'ObjC.import("AppKit"); ObjC.unwrap($.NSPasteboard.pasteboardWithName("dev.helm.mac.test").stringForType("public.utf8-plain-text"))']).stdout.trim();
+const helmRuns = () => until("Helm runs", () => log().some((line) => line.msg === "engine" && line.data?.state === "ready") && log().some((line) => line.msg === "hotkey"));
+
 const parts: Record<string, () => Promise<void>> = {
   async start() {
     start(); await ready();
-    check("the menu", JSON.stringify(menu().slice(1)) === JSON.stringify(["", "Record a Clip…", "Open Ardia", "Set Up…", "", "Quit Helm"]));
+    // macOS doesn't let a test build hear a lone modifier, and it isn't asked to.
+    await until("the key's line", () => menu().includes("Right Option Needs Accessibility…"), 5000);
+    check("the menu", JSON.stringify(menu().slice(1)) === JSON.stringify(["Right Option Needs Accessibility…", "", "Record a Clip…", "Open Ardia", "Set Up…", "", "Quit Helm"]));
     check("helmd's folder", existsSync(join(data(), "credentials.json")));
     check("one helmd", pids(engine()).length === 1);
   },
@@ -247,6 +278,96 @@ const parts: Record<string, () => Promise<void>> = {
     say("quit", "restart");
     await until("another one runs", () => appPid() && appPid() !== first, 15_000);
     await until("it came up quietly", () => log().filter((line) => line.msg === "Helm launched").length === 2);
+  },
+  /** From the key to the clipboard. Pasting takes Accessibility, so it says that it only copied. */
+  async dictate() {
+    pretendSound(20); pretend("dictates"); await helmRuns();
+    check("the key works", log().some((line) => line.msg === "hotkey" && line.data.state === "on"));
+    const from = Date.now();
+    press(); await listens();
+    console.log(`      the pill was there after ${Date.now() - from} ms`);
+    await until("sound on disk", () => saved()[0]?.bytes > 44, 4000);
+    check("only this person can read it", (statSync(saved()[0].audioPath).mode & 0o777) === 0o600);
+    press();
+    await says("Copied · Enable Accessibility to paste");
+    check(`the clipboard (${clipboard()})`, clipboard() === "Hello there");
+    const [made] = saved(), whole = asked().find((line) => line.method === "dictation.transcribe");
+    check(`the recording (${JSON.stringify(made)})`, made.status === "completed" && made.text === "Hello there" && made.mimeType === "audio/mp4" && existsSync(made.audioPath));
+    check("the large one is gone", readdirSync(recordings()).filter((name) => name.endsWith(".wav")).length === 0);
+    check(`what was sent (${JSON.stringify(whole)})`, whole.mimeType === "audio/wav" && whole.durationMs < made.durationMs && whole.audioPath === made.audioPath && whole.entryId === made.id);
+    await until("the pill goes", () => read(join(own(), "pill.json")) === "", 3000);
+  },
+  /** Nobody spoke: the whole recording is sent, made small, in case somebody did. */
+  async silence() {
+    pretendSound(-20); pretend("hears nothing"); await helmRuns();
+    press(); await listens(); await wait(1000); press();
+    await says("No speech detected");
+    const sent = asked().find((line) => line.method === "dictation.transcribe");
+    check(`what was sent (${JSON.stringify(sent)})`, sent.mimeType === "audio/mp4" && sent.bytes > 500 && sent.bytes === statSync(saved()[0].audioPath).size);
+    check("the clipboard wasn't touched", !log().some((line) => line.msg === "insert text"));
+  },
+  /** What was said before a pause is sent while somebody talks on. */
+  async pieces() {
+    pretendSound(4, -1, 20); pretend("dictates"); await helmRuns();
+    press(); await listens();
+    await until("a piece", () => asked().some((line) => line.skipHistory), 8000);
+    await wait(700); press();
+    await until("all of it", () => asked().some((line) => line.method === "dictation.finalize"));
+    const last = asked().find((line) => line.method === "dictation.finalize");
+    check(`put together (${JSON.stringify(last)})`, last.rawText === "piece piece" && last.provider === "groq" && last.mimeType === "audio/mp4");
+    await says("Copied · Enable Accessibility to paste");
+    check("polished once", clipboard() === "piece piece." && asked().filter((line) => line.skipHistory).every((line) => line.rawOnly));
+  },
+  /** Another microphone while it listens, one that doesn't open, one that is pulled out, and Escape. */
+  async microphones() {
+    pretendSound(30); pretend("dictates"); await helmRuns();
+    press(); await listens();
+    say("dictation", "pill", "pick pretend-broken");
+    await says("Couldn't open Broken Microphone · still on Pretended Microphone");
+    say("dictation", "pill", "pick pretend-2");
+    await until("the other one", () => pill()?.mic === "Temporary mic: Pretended Headset", 3000);
+    say("dictation", "gone");
+    await says("Mic disconnected · using Pretended Microphone");
+    check("one recording", saved().length === 1);
+    // What Carbon's Escape says.
+    say("hotkeys", "pressed", "1");
+    await until("nothing is left", () => saved().length === 0 && read(join(own(), "pill.json")) === "", 3000);
+    check("nothing was sent", !asked().some((line) => line.method === "dictation.transcribe"));
+  },
+  /** The app is killed in the middle: what was said is still there, and is tried again from Settings. */
+  async killed() {
+    pretendSound(20); pretend("dictates"); await helmRuns();
+    press(); await listens();
+    await until("sound on disk", () => saved()[0]?.bytes > 44, 4000);
+    process.kill(appPid()!, "SIGKILL");
+    const [left] = saved(), file = readFileSync(left.audioPath);
+    check("a whole WAV file", left.status === "recording" && file.readUInt32LE(40) === file.length - 44);
+    await until("the app is gone", () => !appPid());
+  },
+  /** With a real helmd: the calls Settings makes, and a dictation no engine can write down. */
+  async settings() {
+    const key = "k".repeat(43);
+    pretendSound(20); prepare();
+    writeFileSync(join(own(), "ardia.json"), JSON.stringify({ added: true, key }));
+    open(); await ready();
+    const get = async (method: string, params?: object) => { const answer = await call(method, key, params); check(`${method}: ${JSON.stringify(answer)}`, answer.result !== undefined || answer.error); return answer; };
+    const sync = await get("dictation.sync");
+    check(`the key (${JSON.stringify(sync)})`, sync.result.shortcut === "RightOption" && sync.result.errorCode === "permission_denied");
+    check("its state", (await get("dictation.hotkey")).result.state === "permission");
+    check("resting", (await get("hotkeys.pause", { on: true })).result === null && (await get("dictation.hotkey")).result.state === "off");
+    check("back", (await get("hotkeys.pause", { on: false })).result.shortcut === "RightOption" && (await get("dictation.hotkey")).result.state === "permission");
+    check("microphones", (await get("microphone.get")).result.devices.length === 3);
+    const { chosen } = (await get("microphone.name", { name: "Home", deviceId: "pretend-2" })).result;
+    check("a name", chosen.deviceId === "pretend-2" && JSON.parse(read(join(own(), "microphones.json"))).named[0].name === "Home");
+    check("forgotten", !(await get("microphone.forget", { setup: chosen.setup })).result.chosen);
+    check("one that isn't there", /no longer connected/.test((await get("microphone.set", { deviceId: "x" })).error ?? ""));
+    press(); await listens(); await wait(1200); press();
+    await says("Saved locally · Retry in Dictation");
+    const [left] = (await get("recordings.list")).result;
+    check(`the list (${JSON.stringify(left)})`, left.status === "failed" && left.error && left.durationMs > 1000);
+    check("again", (await get("recordings.retry", { id: left.id })).result.ok);
+    await until("it was tried", () => log().some((line) => line.msg === "recording tried again"));
+    check("deleted", (await get("recordings.delete", { id: left.id })).result.ok && (await get("recordings.list")).result.length === 0 && saved().length === 0);
   },
   /** Opening it twice leaves one. */
   async twice() {

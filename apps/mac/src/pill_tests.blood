@@ -1,0 +1,38 @@
+namespace helm.pill
+
+priv fn two() -> Screens { Screens { all: [Screen { id: 1, x: 0, y: 25, width: 1440, height: 800 }, Screen { id: 2, x: 1440, y: 0, width: 1920, height: 1080 }], here: 1 } }
+
+test "at the middle of the lower edge of the screen in use" {
+    assert place(two(), .None) == Point { x: 1440 + 780, y: 1080 - 78 }
+}
+
+test "where it was dragged to, on that screen only" {
+    let s = two()
+    let left = remember(s, Point { x: 1500, y: 40 })
+    assert left == Place { screen: 2, left: 60.0, top: 40.0 }
+    assert place(s, .Some(left)) == Point { x: 1500, y: 40 }
+    s.here = 0
+    assert place(s, .Some(left)) == Point { x: 540, y: 25 + 722 }
+    // The screen got smaller.
+    s.here = 1
+    s.all[1] = Screen { id: 2, x: 1440, y: 0, width: 400, height: 90 }
+    assert place(s, .Some(Place { screen: 2, left: 900.0, top: -5.0 })) == Point { x: 1480, y: 0 }
+}
+
+test "the list goes to where there is room" {
+    let s = two()
+    let h = list_height(3, false)
+    assert h == 114
+    assert list_height(20, true) == 235
+    assert list_height(0, false) == 54
+    assert !goes_up(s, Point { x: 100, y: 100 }, h)
+    assert goes_up(s, Point { x: 100, y: 747 }, h)
+    s.all = [Screen { id: 1, x: 0, y: 0, width: 800, height: 200 }]
+    assert !goes_up(s, Point { x: 0, y: 40 }, h)
+}
+
+test "a clock" {
+    assert clock(0) == "0:00"
+    assert clock(65_900) == "1:05"
+    assert clock(3_600_000) == "60:00"
+}

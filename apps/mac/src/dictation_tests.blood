@@ -1,0 +1,378 @@
+namespace helm.dictation
+
+priv const TWO: str = "[{\"deviceId\":\"built\",\"label\":\"MacBook Air Microphone\"},{\"deviceId\":\"usb\",\"label\":\"Studio Mic\"}]"
+
+priv fn some_app() -> helm.App {
+    let app = helm.App.new(helm.Config { bundle: "dev.helm.mac.test", data: "/d", own: "/o", port: 4342 })
+    app.now = 100_000
+    app.link.up = true
+    app.dictation.may = 3
+    app.dictation.front = "Notes"
+    app.dictation.mics = std.json.decode<Vec<helm.mics.Mic>>(TWO) catch { std.json.Bad { .. } => return app }
+    app.dictation.config = .Some(Config { engine: "groq" })
+    app
+}
+priv fn take_todo(mut app: helm.App) -> Vec<Do> { std.mem.take(mut app.dictation.todo) }
+priv fn tell(mut app: helm.App, kind: str, data: str) -> Vec<Do> needs { std.sys.Fs, std.sys.Clock } {
+    step(mut app, helm.Msg { to: "dictation", kind: kind.clone(), data: data.clone() })
+    take_todo(mut app)
+}
+/// Lets time pass, and what was to happen by then.
+priv fn wait(mut app: helm.App, ms: u64) -> Vec<Do> needs { std.sys.Fs, std.sys.Clock } {
+    let until = app.now + ms
+    let all: Vec<Do> = []
+    loop {
+        while app.next() is .Some(m) { if m.to == "dictation" { step(mut app, m); all.append_move(take_todo(mut app)) } }
+        let left = app.idle_ms()
+        if left < 0 || app.now + left.to_u64() > until { break }
+        app.now += left.to_u64()
+    }
+    app.now = until
+    all
+}
+priv fn opened(app: helm.App, id: str, label: str) -> str { "{\"n\":${app.dictation.count},\"ok\":true,\"id\":\"$id\",\"label\":\"$label\",\"why\":\"\"}" }
+priv fn refused(app: helm.App, id: str, label: str, why: str) -> str { "{\"n\":${app.dictation.count},\"ok\":false,\"id\":\"$id\",\"label\":\"$label\",\"why\":\"$why\"}" }
+priv fn loud(ms: u64) -> Vec<u8> { let out: Vec<u8> = []; for i in 0..ms * 16 { out.push(0); out.push(if i % 2 == 0 { 0x20 } else { 0xE0 }) }; out }
+priv fn silent(ms: u64) -> Vec<u8> { Vec.filled(ms * 32, 0) }
+priv fn talks(mut app: helm.App, sound: [u8], ms: u64) needs { std.sys.Fs, std.sys.Clock } { heard(mut app, sound); let _ = wait(mut app, ms) }
+/// Pressed, and the microphone is there.
+priv fn listening() -> helm.App needs { std.sys.Fs, std.sys.Clock } {
+    let app = some_app()
+    let _ = tell(mut app, "key", "toggle")
+    let said = opened(app, "built", "MacBook Air Microphone")
+    let _ = tell(mut app, "mic", said)
+    app
+}
+priv fn jobs(mut app: helm.App, kind: str) -> Vec<str> { let out: Vec<str> = []; for j in app.take_jobs() { if j.kind == kind { out.push(j.data.clone()) } }; out }
+priv fn notices(all: [Do]) -> Vec<str> { let out: Vec<str> = []; for d in all { if d is .Notice { text, .. } { out.push(text.clone()) } }; out }
+priv fn only(app: helm.App) -> helm.recordings.Meta needs { std.sys.Fs } { let all = helm.recordings.all(app.config); if all.len() == 1 { all[0].clone() } else { helm.recordings.Meta {} } }
+priv fn done(id: str, text: str) -> str { std.json.encode(helm.transcribe.Done { id: id.clone(), ok: true, route: "wav", said: helm.transcribe.Said { text: text.clone(), raw: text.clone(), provider: "groq" } }) }
+
+test "from the key to the words" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let app = some_app()
+        let first = tell(mut app, "key", "toggle")
+        assert first.contains(.Listen { n: 1, id: "built" })
+        assert app.dictation.stage == .Opens
+        let said = opened(app, "built", "MacBook Air Microphone")
+        let begun = tell(mut app, "mic", said)
+        assert begun.contains(.Escape { on: true })
+        assert begun.contains(.Awake { on: true })
+        assert view(app).label == "Listening"
+        talks(mut app, loud(900), 900)
+        // Long quiet before the key, so there is no last word to wait for.
+        talks(mut app, silent(300), 300)
+        assert view(app).time == "0:01"
+        let stopped = tell(mut app, "key", "toggle")
+        assert stopped.contains(.Escape { on: false })
+        assert view(app).label == "Finishing…"
+        assert !wait(mut app, 70).contains(.Quiet { n: 2 })
+        assert wait(mut app, 20).contains(.Quiet { n: 2 })
+        let _ = tell(mut app, "closed", "2")
+        assert view(app).label == "Transcribing & polishing…"
+        let kept = only(app)
+        assert kept.status == "pending"
+        assert kept.app == "Notes"
+        assert kept.bytes == 44 + 1200 * 32
+        let asked = jobs(mut app, "whole")
+        assert asked.len() == 1
+        let task = std.json.decode<helm.transcribe.Task>(asked[0])?
+        assert task.samples == 1200 * 16
+        assert !task.whole
+        let insert = tell(mut app, "whole", done(task.id, "Hello there"))
+        assert insert.contains(.Insert { json: "{\"text\":\"Hello there\",\"paste\":true,\"back\":true}" })
+        assert only(app).text == "Hello there"
+        assert only(app).status == "completed"
+        let over = tell(mut app, "inserted", "pasted")
+        assert over.contains(.Awake { on: false })
+        assert view(app).label == "Pasted"
+        assert app.dictation.stage == .Idle
+        let _ = wait(mut app, 1_300)
+        assert app.dictation.seen
+        let _ = wait(mut app, 200)
+        assert !app.dictation.seen
+    }
+}
+
+test "the last word is waited for when somebody still talks" {
+    assert drain(Take { heard: true, spoke_at: 1000 }, 1100) == 380
+    assert drain(Take { heard: true, spoke_at: 1000 }, 1180) == 80
+    assert drain(Take {}, 1180) == 380
+}
+
+test "held it is push-to-talk, and a second start changes nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let app = some_app()
+        assert tell(mut app, "key", "stop").is_empty()
+        let _ = tell(mut app, "key", "start")
+        assert tell(mut app, "key", "start").is_empty()
+        let said = opened(app, "built", "x")
+        let _ = tell(mut app, "mic", said)
+        assert tell(mut app, "key", "start").is_empty()
+        assert app.dictation.stage == .Listens
+        let _ = tell(mut app, "key", "stop")
+        assert app.dictation.stage == .Drains
+        assert tell(mut app, "key", "toggle").is_empty()
+    }
+}
+
+test "without helmd it says so at once" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let app = some_app()
+        app.link.up = false
+        assert tell(mut app, "key", "toggle") == [.Notice { text: "Dictation needs Helm's engine, which isn't running.", tab: "" }]
+        assert app.dictation.stage == .Idle
+    }
+}
+
+test "pressed again before the microphone was there" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let app = some_app()
+        let _ = tell(mut app, "key", "toggle")
+        let late = opened(app, "built", "x")
+        assert tell(mut app, "key", "toggle").contains(.Quiet { n: 2 })
+        assert tell(mut app, "mic", late).is_empty()
+        assert app.dictation.stage == .Idle
+        assert helm.recordings.all(app.config).is_empty()
+    }
+}
+
+test "macOS asks the first time, and a no is said" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let app = some_app()
+        app.dictation.may = 0
+        assert tell(mut app, "key", "toggle").contains(.Ask)
+        app.dictation.may = 3
+        assert tell(mut app, "asked", "microphone").contains(.Listen { n: 1, id: "built" })
+        let _ = tell(mut app, "key", "toggle")
+        app.dictation.may = 2
+        assert notices(tell(mut app, "key", "toggle")) == ["Microphone permission needed. Allow it for Helm in Settings → Permissions."]
+        assert view(app).phase == "error"
+        assert view(app).label == "Microphone access denied"
+    }
+}
+
+test "Escape throws it away, and only while it listens" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let app = listening()
+        talks(mut app, loud(2_500), 2_500)
+        assert only(app).status == "recording"
+        let all = tell(mut app, "escape", "")
+        assert all.contains(.Escape { on: false })
+        assert all.contains(.Quiet { n: 2 })
+        assert helm.recordings.all(app.config).is_empty()
+        assert app.dictation.stage == .Idle
+        assert tell(mut app, "escape", "").is_empty()
+    }
+}
+
+test "the sound is on disk every two seconds" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let app = listening()
+        talks(mut app, loud(1_900), 1_900)
+        assert only(app).bytes == 0
+        talks(mut app, loud(200), 200)
+        assert only(app).bytes == 44 + 2_100 * 32
+        assert only(app).ms == 2_100
+        // The app ends in the middle.
+        heard(mut app, loud(100))
+        let _ = tell(mut app, "ending", "")
+        assert only(app).status == "pending"
+        assert only(app).bytes == 44 + 2_200 * 32
+        assert list(app).contains("\"status\":\"pending\"")
+    }
+}
+
+test "what was said before a pause is written down while somebody talks on" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let app = listening()
+        let id = app.dictation.take.id.clone()
+        talks(mut app, loud(4_000), 4_000)
+        assert jobs(mut app, "piece").is_empty()
+        talks(mut app, silent(800), 800)
+        let first = jobs(mut app, "piece")
+        assert first.len() == 1
+        let p = std.json.decode<helm.transcribe.Piece>(first[0])?
+        assert p.from == 0 && p.to == 4_800 * 16 && p.raw_only && p.least == 400
+        talks(mut app, loud(1_000), 1_000)
+        let _ = tell(mut app, "key", "toggle")
+        let _ = wait(mut app, 500)
+        let _ = tell(mut app, "closed", "2")
+        // The rest is a piece too, and all is put together once both are back.
+        let tail = std.json.decode<helm.transcribe.Piece>(jobs(mut app, "piece")[0])?
+        assert tail.n == 1 && tail.from == 4_800 * 16 && tail.least == 150
+        let _ = tell(mut app, "piece", "{\"id\":\"$id\",\"n\":1,\"ok\":true,\"said\":{\"text\":\"and two\",\"rawText\":\"and two\",\"provider\":\"groq\"}}")
+        assert jobs(mut app, "whole").is_empty()
+        let _ = tell(mut app, "piece", "{\"id\":\"$id\",\"n\":0,\"ok\":true,\"said\":{\"text\":\"One\",\"rawText\":\"one\",\"provider\":\"groq\"}}")
+        let t = std.json.decode<helm.transcribe.Task>(jobs(mut app, "whole")[0])?
+        assert t.words == "one and two"
+        assert t.provider == "groq"
+        assert !t.polished && !t.whole
+    }
+}
+
+test "one piece that went wrong means the whole recording" {
+    let t = helm.transcribe.Task {}
+    join([Part { done: true, ok: true, said: helm.transcribe.Said { raw: "one", provider: "groq" } }, Part { done: true }], mut t)
+    assert t.provider == ""
+    let polished = helm.transcribe.Task {}
+    join([Part { done: true, ok: true, said: helm.transcribe.Said { text: "One.", raw: "one", provider: "gemini", polished: true } }, Part { done: true, ok: true }], mut polished)
+    assert polished.words == "One."
+    assert polished.polished
+}
+
+test "engines on this computer get it in one piece" {
+    assert !in_pieces(Config { provider: "local-cli" })
+    assert !in_pieces(Config { engine: "local-http" })
+    assert in_pieces(Config {})
+    assert polished_at_the_end(Config { engine: "groq" })
+    assert !polished_at_the_end(Config { provider: "gemini" })
+    assert !polished_at_the_end(Config { engine: "groq", polish: false })
+}
+
+test "a recording that couldn't be written down is kept" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let app = listening()
+        let id = app.dictation.take.id.clone()
+        talks(mut app, loud(500), 500)
+        let _ = tell(mut app, "key", "toggle")
+        let _ = wait(mut app, 500)
+        let _ = tell(mut app, "closed", "2")
+        assert list(app) == "[]"
+        let all = tell(mut app, "whole", std.json.encode(helm.transcribe.Done { id: id.clone(), error: "No engine is set up." }))
+        assert view(app).label == "Saved locally · Retry in Dictation"
+        assert notices(all) == ["Dictation saved safely to disk (No engine is set up.). Retry anytime in Settings → Dictation or ask an agent."]
+        assert only(app).status == "failed"
+        assert list(app).contains("\"error\":\"No engine is set up.\"")
+        // Tried again, and it worked.
+        app.dictation.retrying.push(id.clone())
+        assert list(app).contains("\"busy\":true")
+        let _ = tell(mut app, "retry", done(id, "Hello"))
+        assert list(app) == "[]"
+        assert only(app).text == "Hello"
+        assert only(app).error == ""
+    }
+}
+
+test "when the disk takes nothing, the sound still arrives" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let app = listening()
+        helm.recordings.delete(app.config, app.dictation.take.id)
+        talks(mut app, loud(2_500), 2_500)
+        let _ = tell(mut app, "key", "toggle")
+        let _ = wait(mut app, 500)
+        let _ = tell(mut app, "closed", "2")
+        let t = std.json.decode<helm.transcribe.Task>(jobs(mut app, "whole")[0])?
+        assert std.enc.base64_decode_vec(t.rest, .Standard)?.len() == 2_500 * 32
+        let id = app.dictation.take.id.clone()
+        let _ = tell(mut app, "whole", std.json.encode(helm.transcribe.Done { id, error: "offline" }))
+        assert view(app).label == "Transcription failed"
+    }
+}
+
+test "words for another module don't go into the app in front" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let app = some_app()
+        let _ = tell(mut app, "ask", "point")
+        let said = opened(app, "built", "x")
+        let _ = tell(mut app, "mic", said)
+        assert app.dictation.take.app == "Point & Ask"
+        talks(mut app, loud(300), 300)
+        let _ = tell(mut app, "key", "toggle")
+        let _ = wait(mut app, 500)
+        let _ = tell(mut app, "closed", "2")
+        let id = app.dictation.take.id.clone()
+        let all = tell(mut app, "whole", done(id, "What is this"))
+        assert !all.any({ d => d is .Insert { .. } })
+        assert view(app).label == "Inserted"
+        let .Some(m) = app.next() else { assert false; return }
+        assert m.to == "point" && m.kind == "said" && m.data == "What is this"
+    }
+}
+
+test "nothing said" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let app = listening()
+        let _ = tell(mut app, "key", "toggle")
+        let _ = wait(mut app, 500)
+        let _ = tell(mut app, "closed", "2")
+        assert view(app).label == "No speech detected"
+        assert helm.recordings.all(app.config).is_empty()
+    }
+}
+
+test "another microphone in the middle, and one that doesn't open" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let app = listening()
+        let _ = tell(mut app, "pill", "mics")
+        assert view(app).list > 0
+        assert view(app).rows == [helm.pill.Row { id: "", label: "MacBook Air Microphone", on: true, tag: "Default" }, helm.pill.Row { id: "usb", label: "Studio Mic", on: false, tag: "" }]
+        assert tell(mut app, "pill", "pick usb").contains(.Listen { n: 2, id: "usb" })
+        assert view(app).list == 0
+        assert view(app).switching
+        let no = refused(app, "built", "MacBook Air Microphone", "busy")
+        let _ = tell(mut app, "mic", no)
+        let _ = wait(mut app, 70)
+        assert view(app).label == "Couldn't open Studio Mic · still on MacBook Air Microphone"
+        assert view(app).note == "Couldn't open Studio Mic"
+        assert app.dictation.now.is_none()
+        let _ = tell(mut app, "pill", "pick usb")
+        let yes = opened(app, "usb", "Studio Mic")
+        let _ = tell(mut app, "mic", yes)
+        assert view(app).for_now
+        assert view(app).mic == "Temporary mic: Studio Mic"
+        assert view(app).rows[1].tag == "Temp"
+        // The usual one again.
+        assert tell(mut app, "pill", "pick ").contains(.Listen { n: 4, id: "built" })
+    }
+}
+
+test "the microphone is pulled out" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let app = listening()
+        talks(mut app, loud(300), 300)
+        assert tell(mut app, "gone", "").contains(.Listen { n: 2, id: "usb" })
+        let yes = opened(app, "usb", "Studio Mic")
+        assert notices(tell(mut app, "mic", yes)) == ["Microphone disconnected — switched to Studio Mic. Still recording."]
+        assert app.dictation.stage == .Listens
+        app.dictation.mics = [helm.mics.Mic { id: "usb", label: "Studio Mic" }]
+        // The last one: what was said is kept.
+        assert notices(tell(mut app, "gone", "")) == ["Microphone disconnected — finishing & saving your recording."]
+        assert wait(mut app, 0).contains(.Quiet { n: 3 })
+    }
+}
+
+test "a named microphone that isn't there isn't replaced in silence" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let app = some_app()
+        app.dictation.saved = helm.mics.Saved { chosen: "p", named: [helm.mics.Kept { key: "p", name: "Home", mic: helm.mics.Mic { id: "x", label: "Yeti" } }] }
+        let all = tell(mut app, "key", "toggle")
+        assert notices(all) == ["Preferred microphone \"Yeti\" (Home) is disconnected. Pick another one, or Automatic, in Settings → Dictation."]
+        assert app.dictation.stage == .Idle
+    }
+}
+
+test "helmd's settings, and only the last answer counts" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let c = parse_config("{\"config\":{\"enabled\":true,\"provider\":\"auto\",\"polish\":false,\"autoPaste\":false,\"restoreClipboard\":true,\"dictionary\":[]},\"status\":{\"ready\":true,\"activeProvider\":\"sarvam\"},\"history\":[]}")
+        assert c == Config { engine: "sarvam", polish: false, paste: false }
+        let app = some_app()
+        sync(mut app, "c1")
+        sync(mut app, "c2")
+        assert tell(mut app, "config", "1 {\"shortcut\":\"F5\"}").is_empty()
+        assert tell(mut app, "config", "2 {\"shortcut\":\"F6\"}") == [.Key]
+        assert (app.dictation.config ?? Config {}).shortcut == "F6"
+        // helmd is gone: the key stays.
+        sync(mut app, "c3")
+        assert tell(mut app, "config", "3") == [.Key]
+        assert (app.dictation.config ?? Config {}).shortcut == "F6"
+    }
+}
+
+test "the menu's line for a key that doesn't work" {
+    assert problem("RightOption", .Permission) == "Right Option Needs Accessibility…"
+    assert problem("RightOption", .Restart) == "Restart Helm to Use Right Option"
+    assert problem("RightOption", .Failed) == "Right Option Stopped Working. Try Again"
+    assert problem("Alt+Space", .Failed) == "⌥ Space Is Used by Another App…"
+    assert problem("Alt+Space", .On) == ""
+}

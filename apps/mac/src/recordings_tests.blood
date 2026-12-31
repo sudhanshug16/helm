@@ -1,0 +1,56 @@
+namespace helm.recordings
+
+priv fn some() -> helm.Config { helm.Config { data: "/d" } }
+
+test "a recording is a whole file after each piece" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let c = some()
+        std.sys.Fs.make_dir_all(folder(c))?
+        let .Some(m) = start(c, "dct_1", "Notes") else { assert false; return }
+        assert m.status == "recording"
+        assert add(m, 0, helm.sound.wav([1, 2, 3])[44..50])
+        assert add(m, 6, helm.sound.wav([4])[44..46])
+        assert std.sys.Fs.read(m.path)? == helm.sound.wav([1, 2, 3, 4])
+        assert piece(m.path, 1, 3) == [2, 3]
+        assert piece(m.path, 3, 9) == []
+    }
+}
+
+test "thirty finished ones stay, and all that aren't finished" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let c = some()
+        std.sys.Fs.make_dir_all(folder(c))?
+        for i in 0..33 {
+            let id = "dct_${100 + i}"
+            let .Some(m) = start(c, id, "") else { assert false; return }
+            m.created = "2027-01-01T00:00:${10 + i}Z"
+            assert write(c, m)
+            finish(c, id, { mut m => m.status = if i == 0 { "failed" } else { "completed" } })
+        }
+        let left = all(c)
+        assert left.len() == 31
+        assert left[0].id == "dct_132"
+        assert left[30].id == "dct_100"
+        assert !std.sys.Fs.exists(sound(c, "dct_101"))?
+        delete(c, "dct_100")
+        assert read(c, "dct_100").is_none()
+    }
+}
+
+test "older recordings are read, and only names that are ids" {
+    provide { std.sys.MemFs, std.sys.Clock.Live } {
+        let c = some()
+        std.sys.Fs.make_dir_all(folder(c))?
+        std.sys.write_text("${folder(c)}/dct_old.json", "{\"id\":\"dct_old\",\"status\":\"failed\",\"audioPath\":\"/d/dictation/recordings/dct_old.webm\",\"mimeType\":\"audio/webm;codecs=opus\",\"bytes\":3,\"durationMs\":1200,\"createdAt\":\"2026-12-01T10:00:00.000Z\",\"updatedAt\":\"2026-12-01T10:00:00.000Z\",\"error\":\"offline\"}")?
+        assert all(c).is_empty()
+        std.sys.write_text("${folder(c)}/dct_old.webm", "abc")?
+        let .Some(m) = read(c, "dct_old") else { assert false; return }
+        assert m.error == "offline"
+        assert m.ms == 1200
+        assert all(c).len() == 1
+        delete(c, "dct_old")
+        assert !std.sys.Fs.exists("${folder(c)}/dct_old.webm")?
+    }
+    assert !is_id("../x")
+    assert !is_id("")
+}
