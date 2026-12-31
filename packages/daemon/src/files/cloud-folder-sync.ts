@@ -252,6 +252,7 @@ function setExecutable(path: string, executable: boolean): void {
 export interface LocalFile {
   relPath: string;
   absPath: string;
+  /** Empty when the scan was told not to read a file of this size. */
   sha256: string;
   sizeBytes: number;
   mtimeMs: number;
@@ -273,11 +274,14 @@ export interface LocalScan {
 const SETTLED_MS = 2_000;
 const LEFTOVER_MS = 24 * 60 * 60 * 1000;
 
+const IN_THE_WAY = "Another file or folder here is in its way.";
+
 function reasonFor(err: unknown): string {
   const code = (err as NodeJS.ErrnoException)?.code;
   if (code === "EACCES" || code === "EPERM") return "Helm is not allowed to read it.";
   if (code === "EBUSY") return "Another app has it locked.";
   if (code === "ENOENT") return new FileChangedError().message;
+  if (code === "EEXIST" || code === "ENOTDIR") return IN_THE_WAY; // a file where a folder should be
   return err instanceof Error ? err.message : String(err);
 }
 
@@ -287,7 +291,7 @@ function reasonFor(err: unknown): string {
  */
 export async function scanLocalDirectory(
   rootDir: string,
-  opts: { maxBytes?: number; known?: HashCache; platform?: NodeJS.Platform } = {},
+  opts: { maxBytes?: number; known?: HashCache; platform?: NodeJS.Platform; shouldHash?: (sizeBytes: number) => boolean } = {},
 ): Promise<LocalScan> {
   const maxBytes = opts.maxBytes ?? MAX_SYNC_FILE_BYTES;
   const scan: LocalScan = { files: new Map(), skipped: new Map(), hashes: byPath() };
@@ -319,15 +323,15 @@ export async function scanLocalDirectory(
           }
           const stamp = stampOf(abs);
           const known = opts.known?.[rel];
-          let sha256: string;
+          let sha256 = "";
           if (known && sameStamp(known, stamp)) {
             sha256 = known.sha256;
-          } else {
+          } else if (opts.shouldHash?.(st.size) ?? true) {
             sha256 = await hashFile(abs, st.size);
             if (!sameStamp(stampOf(abs), stamp)) throw new FileChangedError();
           }
           if (!stamp) throw new FileChangedError();
-          if (Date.now() - Math.max(stamp.mtimeMs, stamp.ctimeMs) > SETTLED_MS) scan.hashes[rel] = { ...stamp, sha256 };
+          if (sha256 && Date.now() - Math.max(stamp.mtimeMs, stamp.ctimeMs) > SETTLED_MS) scan.hashes[rel] = { ...stamp, sha256 };
           scan.files.set(rel, {
             relPath: rel,
             absPath: abs,
@@ -371,6 +375,8 @@ function pruneEmptyParents(dir: string, rootDir: string): void {
 interface SyncBase {
   sha256: string;
   executable: boolean;
+  /** The file's name here, where its folder is spelled with other upper and lower case than on the Hub. */
+  here?: string;
 }
 
 interface SyncState {
@@ -384,12 +390,10 @@ interface SyncState {
 /** A record without a prototype, so that a file named `constructor` is not found in it. */
 const byPath = <T>(entries: Record<string, T> = {}): Record<string, T> => Object.assign(Object.create(null), entries);
 
-function loadState(stateFile: string): { state: SyncState; saved: string } {
+function loadState(stateFile: string): SyncState {
   const state: SyncState = { dir: "", folderId: null, files: byPath(), hashes: byPath() };
-  let saved = "";
   try {
-    saved = readFileSync(stateFile, "utf8");
-    const parsed = JSON.parse(saved) as Partial<SyncState> | null;
+    const parsed = JSON.parse(readFileSync(stateFile, "utf8")) as Partial<SyncState> | null;
     // Without a record of the last sync nothing can count as deleted.
     if (parsed && typeof parsed.dir === "string" && parsed.files && parsed.hashes) {
       Object.assign(state, parsed, { files: byPath(parsed.files), hashes: byPath(parsed.hashes) });
@@ -397,16 +401,40 @@ function loadState(stateFile: string): { state: SyncState; saved: string } {
   } catch {
     /* none yet, or unreadable */
   }
-  return { state, saved };
+  return state;
 }
 
-function saveState(stateFile: string, state: SyncState, saved: string): void {
+function saveState(stateFile: string, state: SyncState): void {
   const text = JSON.stringify(state);
-  if (text === saved) return;
+  try {
+    if (text === readFileSync(stateFile, "utf8")) return;
+  } catch {
+    /* none yet */
+  }
   mkdirSync(dirname(stateFile), { recursive: true, mode: 0o700 });
   const tmp = `${stateFile}.${process.pid}.tmp`;
   writeFileSync(tmp, text, { mode: 0o600 });
   renameSync(tmp, stateFile);
+}
+
+/**
+ * Save what a pass changed since `before`. Another pass, over files of other sizes, may have saved its own changes meanwhile; those stay.
+ * `scanned` is every file that is there.
+ */
+function savePass(stateFile: string, state: SyncState, before: Record<string, SyncBase>, scanned: ReadonlySet<string>): SyncState {
+  const saved = loadState(stateFile);
+  // The folder was set up again, or another one was chosen, while this pass ran.
+  if (saved.dir !== state.dir || saved.folderId !== state.folderId) return saved;
+  for (const path of new Set([...Object.keys(before), ...Object.keys(state.files)])) {
+    const now = state.files[path];
+    if (JSON.stringify(now) === JSON.stringify(before[path])) continue;
+    if (now) saved.files[path] = now;
+    else delete saved.files[path];
+  }
+  for (const path of Object.keys(saved.hashes)) if (!scanned.has(path)) delete saved.hashes[path];
+  Object.assign(saved.hashes, state.hashes);
+  saveState(stateFile, saved);
+  return saved;
 }
 
 function readMarker(dir: string): string | null {
@@ -424,12 +452,12 @@ function requireFolder(dir: string, state: SyncState): void {
 
 /** Throws `CloudFolderUnavailableError` when the folder that was synced before is not at `dir` now. */
 export function requireCloudFolder(dir: string, stateFile: string): void {
-  requireFolder(dir, loadState(stateFile).state);
+  requireFolder(dir, loadState(stateFile));
 }
 
 /** Whether this pod had the file at the last sync. If it is not there now, it was deleted here. */
 export function wasSyncedHere(stateFile: string, relPath: string): boolean {
-  return loadState(stateFile).state.files[relPath] !== undefined;
+  return loadState(stateFile).files[relPath] !== undefined;
 }
 
 /** Recognise the folder, or start afresh in one that is new to this pod (or when `restore` asks for that): then nothing counts as deleted. */
@@ -480,12 +508,19 @@ export interface DirectorySyncResult {
   problems: SyncProblem[];
   /** So many files are gone from this folder at once that they were not deleted on the Hub. Pass this as `confirmDeletes` to do it. */
   heldDeletes: number;
+  /** `maxMs` was up before everything was looked at. */
+  unfinished: boolean;
+  /** The sizes of files over `sizes.upTo` that have still to sync. */
+  larger: number[];
 }
 
 /** Gone at once: 100 files, half the folder, or all of it. More likely a mistake than a wish, so it takes a confirmation. */
 function isMassDelete(gone: number, known: number): boolean {
   return gone >= 100 || (gone >= 10 && gone * 2 >= known) || (gone >= 3 && gone === known);
 }
+
+/** Names with one key are one file where upper and lower case (and the way an accent is written) make no difference: macOS and Windows. */
+const nameKey = (relPath: string) => relPath.normalize("NFC").toLowerCase();
 
 /**
  * Perform one deterministic 3-way (local vs remote vs last-synced base) sync pass between
@@ -510,18 +545,30 @@ export async function syncDirectoryWithHub(opts: {
   deletedOnPurpose?: (relPath: string) => boolean;
   /** Set the folder up again: bring back what is missing instead of deleting it. */
   restoreMissing?: boolean;
+  /** Only files over `over` and up to `upTo` bytes. Passes over different sizes may run at the same time. Deletes on the Hub count as size 0. */
+  sizes?: { over: number; upTo: number };
+  /** Start no further file once this much time went into syncing, so that the next pass can put newer, smaller ones first. */
+  maxMs?: number;
 }): Promise<DirectorySyncResult> {
   const { namespace, localDir, transport } = opts;
   const platform = opts.platform ?? process.platform;
-  const { state, saved } = loadState(opts.stateFile);
+  const sizes = opts.sizes ?? { over: -1, upTo: Infinity };
+  const isMine = (sizeBytes: number) => sizeBytes > sizes.over && sizeBytes <= sizes.upTo;
+  const state = loadState(opts.stateFile);
   if (opts.noLocalDeletes) mkdirSync(localDir, { recursive: true });
-  else claimFolder(localDir, state, opts.restoreMissing === true);
+  else {
+    claimFolder(localDir, state, opts.restoreMissing === true);
+    saveState(opts.stateFile, state);
+  }
   const base = state.files;
-  const result: DirectorySyncResult = { uploaded: 0, downloaded: 0, deleted: 0, conflicts: 0, fileCount: 0, problems: [], heldDeletes: 0 };
+  const before = { ...base };
+  let scanned: ReadonlySet<string> = new Set(Object.keys(state.hashes));
+  const result: DirectorySyncResult = { uploaded: 0, downloaded: 0, deleted: 0, conflicts: 0, fileCount: 0, problems: [], heldDeletes: 0, unfinished: false, larger: [] };
 
   try {
-    const scan = await scanLocalDirectory(localDir, { maxBytes: opts.maxBytes, known: state.hashes, platform });
+    const scan = await scanLocalDirectory(localDir, { maxBytes: opts.maxBytes, known: state.hashes, platform, shouldHash: isMine });
     state.hashes = scan.hashes;
+    scanned = new Set(scan.files.keys());
     for (const [path, message] of scan.skipped) result.problems.push({ path, message });
     const manifest = await transport.listManifest(namespace);
     const remoteMap = new Map(manifest.map((entry) => [entry.path, entry]));
@@ -543,12 +590,6 @@ export async function syncDirectoryWithHub(opts: {
       }
       return false;
     };
-    // Small ones first, so a video doesn't hold up everything else.
-    const sizeOf = (path: string) => Math.max(scan.files.get(path)?.sizeBytes ?? 0, remoteMap.get(path)?.sizeBytes ?? 0);
-    const paths = [...new Set([...scan.files.keys(), ...remoteMap.keys(), ...Object.keys(base)])]
-      .filter((path) => !shouldIgnoreSyncPath(path) && !wasSkipped(path))
-      .sort((a, b) => sizeOf(a) - sizeOf(b));
-
     const localPath = (relPath: string): string => {
       const path = resolveSafeLocalPath(localDir, relPath, platform);
       if (!path) throw new Error("Its name can't be used on this device.");
@@ -561,27 +602,138 @@ export async function syncDirectoryWithHub(opts: {
     const isDeletedHere = (relPath: string, remote: HubSyncFileEntry | undefined) =>
       !opts.noLocalDeletes && !scan.files.has(relPath) && isAlive(remote) && !changedSince(remote, base[relPath]);
 
-    const gone = paths.filter((path) => isDeletedHere(path, remoteMap.get(path)) && !opts.deletedOnPurpose?.(path));
+    /** Deleted elsewhere, and not touched here. */
+    const isDeletedElsewhere = (relPath: string, local: LocalFile, remote: HubSyncFileEntry | undefined) =>
+      !opts.noLocalDeletes && !!remote && !isAlive(remote) && !!base[relPath] && !changedSince(local, base[relPath]);
+
+    /** The path a file has here, before upper and lower case come into it. */
+    const nameHere = (relPath: string) => toLocalRelativeSegments(relPath, platform)?.join("/") ?? relPath;
+    const keyOf = (relPath: string) => nameKey(nameHere(relPath));
+    const byKey = new Map([...scan.files.keys()].map((path) => [keyOf(path), path]));
+    // Every spelling of a name counts as one size, so that one pass has them all.
+    const sizeByKey = new Map<string, number>();
+    for (const file of [...[...scan.files].map(([path, { sizeBytes }]) => ({ path, sizeBytes })), ...manifest.filter(isAlive)]) {
+      sizeByKey.set(keyOf(file.path), Math.max(sizeByKey.get(keyOf(file.path)) ?? 0, file.sizeBytes));
+    }
+
+    const inTheWay = (relPath: string) => new Error((byKey.get(keyOf(relPath)) ?? relPath) === relPath
+      ? IN_THE_WAY
+      : "Another file here has the same name but for upper and lower case. Rename one of them.");
+
+    /** Gives a file here, and the folders it is in, the upper and lower case of `relPath`. */
+    const respell = (file: LocalFile, here: string, relPath: string): LocalFile => {
+      requireSameFolder();
+      if (!sameStamp(stampOf(file.absPath), file.stamp)) throw new FileChangedError();
+      const from = here.split("/");
+      const to = nameHere(relPath).split("/");
+      to.forEach((name, i) => {
+        if (name !== from[i]) renameSync(join(localDir, ...to.slice(0, i), from[i]!), join(localDir, ...to.slice(0, i + 1)));
+      });
+      const absPath = join(localDir, ...to);
+      const stamp = stampOf(absPath);
+      if (!stamp) throw new FileChangedError();
+      return { ...file, absPath, stamp };
+    };
+
+    // Where upper and lower case make no difference, a file of the Hub's can be here under another spelling of its name. It is one file: either
+    // the owner respelled it here, and the Hub follows, or this folder takes the Hub's spelling.
+    const respelledHere = new Map<string, string>();
+    const leftAlone = new Set<string>();
+    for (const path of new Set([...remoteMap.keys(), ...Object.keys(base)])) {
+      const here = byKey.get(keyOf(path));
+      const file = here !== undefined && here !== path && !scan.files.has(path) ? scan.files.get(here) : undefined;
+      if (!file || here === undefined || shouldIgnoreSyncPath(path) || wasSkipped(path)) continue;
+      const found = resolveSafeLocalPath(localDir, path, platform);
+      if (!found || stampOf(found)?.ino !== file.stamp.ino) continue; // two files, where case does make a difference
+      const remote = remoteMap.get(path);
+      const prev = base[path];
+      const isHereOnHub = isAlive(remoteMap.get(here));
+      let same = file;
+      if (prev?.here === here) {
+        // Only its folder is spelled differently, and has been all along.
+        if (!isAlive(remote) && isHereOnHub) continue;
+      } else if (!isAlive(remote)) {
+        continue;
+      } else if (prev && !changedSince(remote, prev) && (isHereOnHub || !base[here])) {
+        respelledHere.set(path, here);
+        continue;
+      } else if (isHereOnHub) {
+        continue; // the Hub has both, and there is room for one
+      } else {
+        const sizeBytes = sizeByKey.get(keyOf(path)) ?? 0;
+        try {
+          if (isMine(sizeBytes)) same = respell(file, here, path);
+          else if (sizeBytes > sizes.upTo) result.larger.push(sizeBytes);
+        } catch (err) {
+          if (err instanceof CloudFolderUnavailableError) throw err;
+          result.problems.push({ path, message: reasonFor(err) });
+        }
+        if (same === file) {
+          leftAlone.add(path).add(here);
+          continue;
+        }
+      }
+      scan.files.delete(here);
+      scan.files.set(path, { ...same, relPath: path });
+      const agreed = prev ?? base[here];
+      if (agreed) base[path] = agreed;
+      delete base[here];
+    }
+
+    // Small ones first, and before that what needs no transfer: a deleted file may have to make room for a folder of its name.
+    const sizeOf = (path: string) => {
+      const remote = remoteMap.get(path);
+      const local = scan.files.get(path);
+      const isDelete = local ? isDeletedElsewhere(path, local, remote) : !isAlive(remote) || isDeletedHere(path, remote);
+      return isDelete ? 0 : sizeByKey.get(keyOf(path)) ?? 0;
+    };
+    const paths = [...new Set([...scan.files.keys(), ...remoteMap.keys(), ...Object.keys(base)])]
+      .filter((path) => !shouldIgnoreSyncPath(path) && !wasSkipped(path) && !leftAlone.has(path))
+      // An old spelling goes from the Hub after the new one is there.
+      .sort((a, b) => Number(respelledHere.has(a)) - Number(respelledHere.has(b)) || sizeOf(a) - sizeOf(b));
+
+    const gone = paths.filter((path) => isDeletedHere(path, remoteMap.get(path)) && !respelledHere.has(path) && !opts.deletedOnPurpose?.(base[path]?.here ?? path));
     if (isMassDelete(gone.length, Object.keys(base).length) && gone.length > (opts.confirmDeletes ?? 0)) result.heldDeletes = gone.length;
     const held = new Set(result.heldDeletes ? gone : []);
 
+    const foldersHere = new Map<string, string>();
+    /** How a folder is spelled here. */
+    const folderHere = (dir: string): string => {
+      let here = foldersHere.get(dir);
+      if (here === undefined) {
+        const parent = dir.includes("/") ? `${folderHere(dirname(dir))}/` : "";
+        const name = dir.slice(dir.lastIndexOf("/") + 1);
+        let names: string[] = [];
+        try { names = readdirSync(join(localDir, parent)); } catch { /* gone by now */ }
+        here = parent + (names.includes(name) ? name : names.find((n) => nameKey(n) === nameKey(name)) ?? name);
+        foldersHere.set(dir, here);
+      }
+      return here;
+    };
+    const agree = (relPath: string, { sha256, executable }: SyncBase) => {
+      const name = nameHere(relPath);
+      const here = name.includes("/") ? `${folderHere(dirname(name))}${name.slice(name.lastIndexOf("/"))}` : name;
+      base[relPath] = { sha256, executable, ...(here !== name && { here }) };
+    };
+
     const push = async (relPath: string, file: LocalFile, expectedVersion: number, executable: boolean) => {
       const stored = await transport.uploadFile(namespace, { ...file, relPath, executable }, expectedVersion);
-      base[relPath] = { sha256: file.sha256, executable: stored.executable };
+      agree(relPath, { sha256: file.sha256, executable: stored.executable });
       result.uploaded += 1;
     };
 
     /** Puts the Hub's content in place of `local`, which may first move aside to `keepAs`. */
     const pull = async (relPath: string, local: LocalFile | undefined, keepAs?: string) => {
-      const dest = localPath(relPath);
+      const dest = local?.absPath ?? localPath(relPath);
       requireSameFolder();
+      if (!local && stampOf(dest)) throw inTheWay(relPath);
       const stored = await transport.downloadFile(namespace, relPath, async (file, chunks) => {
         await saveFile(dest, chunks, {
           ...file,
           beforeReplace: () => {
             requireSameFolder();
             const now = stampOf(dest);
-            if (!local && now) throw new Error("Another file or folder here is in its way.");
+            if (!local && now) throw inTheWay(relPath);
             if (keepAs) {
               if (now && !lstatSync(dest).isFile()) throw new FileChangedError();
               if (now) renameSync(dest, keepAs);
@@ -591,12 +743,12 @@ export async function syncDirectoryWithHub(opts: {
         return file;
       });
       if (!stored) throw new Error("The Hub doesn't have its content any more.");
-      base[relPath] = { sha256: stored.sha256, executable: stored.executable };
+      agree(relPath, stored);
       result.downloaded += 1;
     };
 
     const syncPath = async (relPath: string, remote: HubSyncFileEntry | undefined): Promise<void> => {
-      const local = scan.files.get(relPath);
+      let local = scan.files.get(relPath);
       const prev = base[relPath];
 
       if (!local) {
@@ -606,7 +758,11 @@ export async function syncDirectoryWithHub(opts: {
           await pull(relPath, undefined);
         } else if (!held.has(relPath)) {
           requireSameFolder();
-          if (stampOf(localPath(relPath))) throw new Error("Another file or folder here is in its way.");
+          const path = localPath(relPath);
+          const spelling = respelledHere.get(relPath);
+          if (spelling !== undefined) {
+            if (!base[spelling]) return; // the new spelling is not on the Hub yet
+          } else if (stampOf(path) && !lstatSync(path).isDirectory()) throw inTheWay(relPath); // a folder in its place: the file is gone
           await transport.deleteFile(namespace, relPath, remote.version);
           delete base[relPath];
           result.deleted += 1;
@@ -614,9 +770,13 @@ export async function syncDirectoryWithHub(opts: {
         return;
       }
 
+      if (!local.sha256) {
+        local = { ...local, sha256: await hashFile(local.absPath, local.sizeBytes) };
+        if (!sameStamp(stampOf(local.absPath), local.stamp)) throw new FileChangedError();
+      }
+
       if (!isAlive(remote)) {
-        if (remote && prev && !changedSince(local, prev) && !opts.noLocalDeletes) {
-          // Deleted elsewhere, and not touched here.
+        if (isDeletedElsewhere(relPath, local, remote)) {
           requireSameFolder();
           if (!sameStamp(stampOf(local.absPath), local.stamp)) throw new FileChangedError();
           rmSync(local.absPath, { force: true });
@@ -637,7 +797,7 @@ export async function syncDirectoryWithHub(opts: {
           if (!sameStamp(stampOf(local.absPath), local.stamp)) throw new FileChangedError();
           setExecutable(local.absPath, remote.executable);
         }
-        base[relPath] = { sha256: remote.sha256, executable: remote.executable };
+        agree(relPath, remote);
         return;
       }
 
@@ -659,8 +819,21 @@ export async function syncDirectoryWithHub(opts: {
         });
     };
 
+    const startedAt = Date.now();
     for (const relPath of paths) {
       let remote = remoteMap.get(relPath);
+      const sizeBytes = sizeOf(relPath);
+      if (sizeBytes > sizes.upTo) {
+        const local = scan.files.get(relPath);
+        const prev = base[relPath];
+        if (!local?.sha256 || !isAlive(remote) || changedSince(local, prev) || changedSince(remote, prev)) result.larger.push(sizeBytes);
+      }
+      if (!isMine(sizeBytes) || result.unfinished) continue;
+      // Only after some progress, so that files which fail every time don't keep the rest from their turn. Deletes all go in one pass: an answer is for one.
+      if (sizeBytes > 0 && opts.maxMs !== undefined && Date.now() - startedAt > opts.maxMs && result.uploaded + result.downloaded + result.deleted > 0) {
+        result.unfinished = true;
+        continue;
+      }
       for (let attempt = 1; ; attempt++) {
         try {
           await syncPath(relPath, remote);
@@ -677,10 +850,9 @@ export async function syncDirectoryWithHub(opts: {
       }
     }
   } finally {
-    saveState(opts.stateFile, state, saved);
+    result.fileCount = Object.keys(savePass(opts.stateFile, state, before, scanned).files).length;
   }
 
-  result.fileCount = Object.keys(base).length;
   return result;
 }
 

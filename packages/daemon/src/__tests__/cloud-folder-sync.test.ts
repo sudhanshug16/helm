@@ -379,3 +379,169 @@ test("a deleted file comes back on every pod when the Hub restores it", async ()
   await b.sync();
   expect([a.read("plan.md"), b.read("plan.md")]).toEqual(["v1", "v1"]);
 });
+
+test("a file replaced by a folder of its name, and the other way round", async () => {
+  const { a, b } = await twoPods({ report: "a longer text", "docs/x.txt": "x", "other.txt": "o" });
+  rmSync(a.path("report"));
+  a.write("report/x.txt", "in it");
+  rmSync(a.path("docs"), { recursive: true });
+  a.write("docs", "now a file");
+  for (const pod of [a, b]) {
+    expect(await pod.sync()).toMatchObject({ deleted: 2, conflicts: 0, problems: [] });
+    expect(pod.files()).toEqual(["docs", "other.txt", "report/x.txt"]);
+  }
+  expect([...onHub().keys()].sort()).toEqual(["docs", "other.txt", "report/x.txt"]);
+});
+
+test("a file replaced by a folder while it was edited elsewhere: both stay, and it says why", async () => {
+  const { a, b } = await twoPods({ report: "v1", "other.txt": "o" });
+  rmSync(a.path("report"));
+  a.write("report/x.txt", "in it");
+  b.write("report", "edited on b");
+  await a.sync();
+  for (let i = 0; i < 2; i++) for (const pod of [b, a]) {
+    expect(await pod.sync()).toMatchObject({ deleted: 0, problems: [{ message: "Another file or folder here is in its way." }] });
+  }
+  expect([a.read("report/x.txt"), b.read("report")]).toEqual(["in it", "edited on b"]);
+});
+
+/** macOS and Windows; the disks of Linux tell `Notes.txt` and `notes.txt` apart. */
+const caseMakesNoDifference = (() => {
+  const dir = mkdtempSync(join(tmpdir(), "helm-Case-"));
+  try { return existsSync(dir.toUpperCase().replace(tmpdir().toUpperCase(), tmpdir())); } finally { rmSync(dir, { recursive: true }); }
+})();
+
+describe.skipIf(!caseMakesNoDifference)("names that differ only in upper and lower case", () => {
+  const idle = { uploaded: 0, downloaded: 0, deleted: 0, conflicts: 0, problems: [], heldDeletes: 0 };
+  const settle = async (...pods: Pod[]) => {
+    for (let i = 0; i < 3; i++) for (const pod of pods) await pod.sync();
+    for (const pod of pods) expect(await pod.sync()).toMatchObject(idle);
+  };
+
+  test("a respelled file is still one file, and later edits arrive both ways", async () => {
+    const { a, b } = await twoPods({ "Notes.txt": "v1", "other.txt": "o" });
+    renameSync(a.path("Notes.txt"), a.path("notes.txt"));
+    expect(await a.sync()).toMatchObject({ uploaded: 1, deleted: 1, problems: [] });
+    expect([...onHub().keys()].sort()).toEqual(["notes.txt", "other.txt"]);
+    expect(await b.sync()).toMatchObject({ conflicts: 0, problems: [] });
+    expect(b.files()).toEqual(["notes.txt", "other.txt"]);
+
+    a.write("notes.txt", "from a");
+    await a.sync();
+    await b.sync();
+    expect(b.read("notes.txt")).toBe("from a");
+    b.write("notes.txt", "from b");
+    await b.sync();
+    await a.sync();
+    expect(a.read("notes.txt")).toBe("from b");
+    await settle(a, b);
+  });
+
+  test("a respelled folder takes its files along without a question", async () => {
+    const { a, b } = await twoPods(Object.fromEntries(Array.from({ length: 12 }, (_, i) => [`Docs/Sub/${i}.txt`, String(i)])));
+    renameSync(a.path("Docs"), a.path("docs"));
+    const expected = Array.from({ length: 12 }, (_, i) => `docs/Sub/${i}.txt`).sort();
+    expect(await a.sync()).toMatchObject({ deleted: 12, heldDeletes: 0, problems: [] });
+    expect([...onHub().keys()].sort()).toEqual(expected);
+    b.write("Docs/Sub/3.txt", "edited on b");
+    expect(await b.sync()).toMatchObject({ conflicts: 0, problems: [] });
+    expect(b.files()).toEqual(expected);
+    await a.sync();
+    expect(a.read("docs/Sub/3.txt")).toBe("edited on b");
+    await settle(a, b);
+  });
+
+  test("respelled here while it was edited elsewhere: the edit arrives", async () => {
+    const { a, b } = await twoPods({ "Notes.txt": "v1", "other.txt": "o" });
+    renameSync(a.path("Notes.txt"), a.path("notes.txt"));
+    b.write("Notes.txt", "edited on b");
+    await b.sync();
+    expect(await a.sync()).toMatchObject({ conflicts: 0, problems: [] });
+    expect(a.read("notes.txt")).toBe("edited on b");
+    await settle(a, b);
+    expect(onHub().size).toBe(2);
+  });
+
+  test("respelled differently on both", async () => {
+    const { a, b } = await twoPods({ "Notes.txt": "v1", "other.txt": "o" });
+    renameSync(a.path("Notes.txt"), a.path("notes.txt"));
+    renameSync(b.path("Notes.txt"), b.path("NOTES.txt"));
+    await settle(a, b);
+    expect([a.files(), b.files()]).toEqual([["notes.txt", "other.txt"], ["notes.txt", "other.txt"]]);
+  });
+
+  test("two new files with one name keep both contents", async () => {
+    const a = new Pod("a"), b = new Pod("b");
+    a.write("Todo.md", "from a");
+    b.write("todo.md", "from b");
+    await settle(a, b);
+    expect([a.contents(), b.contents()]).toEqual([["from a", "from b"], ["from a", "from b"]]);
+  });
+
+  test("two folders made apart stay as each device spells them", async () => {
+    const a = new Pod("a"), b = new Pod("b");
+    a.write("Docs/a.txt", "a");
+    b.write("docs/b.txt", "b");
+    await settle(a, b);
+    expect([...onHub().keys()].sort()).toEqual(["Docs/a.txt", "docs/b.txt"]);
+    expect([a.files(), b.files()]).toEqual([["Docs/a.txt", "Docs/b.txt"], ["docs/a.txt", "docs/b.txt"]]);
+    a.write("Docs/b.txt", "edited on a");
+    rmSync(b.path("docs/a.txt"));
+    await settle(a, b);
+    expect([a.contents(), b.contents()]).toEqual([["edited on a"], ["edited on a"]]);
+  });
+
+  test("the Hub has both, from a device that can: one syncs, the other is named", async () => {
+    const { a } = await twoPods({ "Notes.txt": "one", "other.txt": "o" });
+    const sha256 = new Bun.CryptoHasher("sha256").update("two").digest("hex");
+    await fetch(`${conn.url}/api/sync/files/content?namespace=workspace&path=notes.txt&expectedVersion=0&sha256=${sha256}`, { method: "PUT", headers: { authorization: `Bearer ${conn.apiKey}` }, body: "two" });
+    for (let i = 0; i < 2; i++) {
+      expect(await a.sync()).toMatchObject({ ...idle, problems: [{ path: "notes.txt", message: expect.stringContaining("upper and lower case") }] });
+    }
+    expect([a.read("Notes.txt"), onHub().size]).toEqual(["one", 3]);
+  });
+});
+
+describe("passes over files of different sizes", () => {
+  const small = { sizes: { over: -1, upTo: 10 } }, large = { sizes: { over: 10, upTo: Infinity } };
+
+  test("one while the other runs: both are remembered", async () => {
+    const a = new Pod("a");
+    a.write("video.mp4", "more than ten bytes");
+    expect(await a.sync(small)).toMatchObject({ uploaded: 0, larger: [19] });
+    a.write("early.txt", "early");
+    a.meanwhile = { on: UPLOAD, run: async () => { expect(await a.sync(small)).toMatchObject({ uploaded: 1 }); } };
+    expect(await a.sync(large)).toMatchObject({ uploaded: 1, fileCount: 2 });
+    expect([...onHub().keys()].sort()).toEqual(["early.txt", "video.mp4"]);
+    await Bun.sleep(2_100); // a hash is remembered once the file has settled
+    await a.sync(large);
+    expect(await a.sync(small)).toMatchObject({ uploaded: 0, larger: [] });
+
+    rmSync(a.path("early.txt"));
+    rmSync(a.path("video.mp4"));
+    a.write("new.txt", "new");
+    expect(await a.sync({ ...small, confirmDeletes: 2 })).toMatchObject({ uploaded: 1, deleted: 2 });
+  });
+
+  test("when the time is up, the next pass takes what is new and smaller first", async () => {
+    const a = new Pod("a");
+    a.write("2.txt", "22");
+    a.write("3.txt", "333");
+    a.meanwhile = { on: UPLOAD, run: () => Bun.sleep(5) };
+    expect(await a.sync({ maxMs: 0 })).toMatchObject({ uploaded: 1, unfinished: true });
+    a.write("1.txt", "1");
+    a.meanwhile = { on: UPLOAD, run: () => Bun.sleep(5) };
+    expect(await a.sync({ maxMs: 0 })).toMatchObject({ uploaded: 1, unfinished: true });
+    expect([...onHub().keys()].sort()).toEqual(["1.txt", "2.txt"]);
+    expect(await a.sync({ maxMs: 0 })).toMatchObject({ uploaded: 1, unfinished: false });
+  });
+});
+
+test.skipIf(caseMakesNoDifference)("where upper and lower case do make a difference, two spellings are two files", async () => {
+  const { a, b } = await twoPods({ "Notes.txt": "one", "notes.txt": "two", "other.txt": "o" });
+  renameSync(a.path("Notes.txt"), a.path("NOTES.txt"));
+  await a.sync();
+  expect(await b.sync()).toMatchObject({ conflicts: 0, problems: [] });
+  expect(b.files()).toEqual(["NOTES.txt", "notes.txt", "other.txt"]);
+  expect(b.contents()).toEqual(["o", "one", "two"]);
+});

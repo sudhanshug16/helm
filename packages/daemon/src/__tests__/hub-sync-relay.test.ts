@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHubServer } from "../../../hub/src/server";
@@ -274,5 +274,122 @@ describe("Two-pod end-to-end sync through Helm Hub (OpLog + encrypted secrets + 
     await podB.hubSync.prepareForAgentTurn(3000);
     expect(existsSync(join(wsB, "handoff.csv"))).toBe(true);
     expect(readFileSync(join(wsB, "handoff.csv"), "utf8")).toBe("col1,col2\n1,2\n");
+  });
+});
+
+/** A pod with a Hub of its own, where the upload of `path` waits for `release`. */
+async function podWithHeldUpload(path: string) {
+  const hub = createHubServer({ dataDir: tempDir("helm-hub-held-"), dbPath: ":memory:" });
+  const hubUrl = `http://127.0.0.1:${hub.listen(0, "127.0.0.1").port}`;
+  cleanups.push(() => hub.close());
+  const made = (await (await fetch(`${hubUrl}/api/admin/users`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${hub.adminKey}`, "content-type": "application/json" },
+    body: JSON.stringify({ email: "owner@example.com" }),
+  })).json()) as { user: { id: string }; apiKey: { key: string } };
+  const dir = tempDir("helm-cloud-held-");
+  const pod = new HelmDaemon({
+    config: { host: "127.0.0.1", port: 0, dataDir: tempDir("helm-pod-held-"), tailscale: false, enablePlaywright: false },
+    env: { HELM_HUB_URL: hubUrl, HELM_HUB_API_KEY: made.apiKey.key, HELM_CLOUD_WORKSPACE_DIR: dir },
+    background: false,
+    seedMainAgent: false,
+    logger: createLogger("silent"),
+  });
+  await pod.start();
+  cleanups.push(() => pod.stop());
+
+  const started = Promise.withResolvers<void>(), released = Promise.withResolvers<void>();
+  cleanups.push(async () => released.resolve());
+  const relay = pod.hubSync as unknown as { fetchImpl: (input: string, init?: RequestInit) => Promise<Response> };
+  const real = relay.fetchImpl;
+  relay.fetchImpl = async (input, init) => {
+    const url = new URL(input);
+    if (init?.method === "PUT" && url.searchParams.get("path") === path) {
+      started.resolve();
+      await released.promise;
+    }
+    return real(input, init);
+  };
+  const onHub = (namespace: "workspace" | "attachments") => hub.store.syncCloud.listSyncFiles(made.user.id, namespace, false).map((f) => f.path).sort();
+  return { pod, dir, conn: { url: hubUrl, apiKey: made.apiKey.key }, relay, onHub, started: started.promise, release: released.resolve };
+}
+
+describe("what an agent's turn waits for", () => {
+  test("not for a large file on its way from another device", async () => {
+    const { pod, dir, conn } = await podWithHeldUpload("none");
+    const headers = { authorization: `Bearer ${conn.apiKey}` };
+    await fetch(`${conn.url}/api/sync/transfers`, {
+      method: "POST",
+      headers: { ...headers, "content-type": "application/json" },
+      body: JSON.stringify({ transferId: "tx_video", namespace: "workspace", path: "video.mp4", direction: "upload", podId: "laptop", podName: "Laptop", bytesDone: 0, totalBytes: 2 * 1024 ** 3, state: "active" }),
+    });
+    const sha256 = new Bun.CryptoHasher("sha256").update("report").digest("hex");
+    await fetch(`${conn.url}/api/sync/files/content?namespace=workspace&path=report.md&podId=laptop&expectedVersion=0&sha256=${sha256}`, { method: "PUT", headers, body: "report" });
+
+    const startedAt = Date.now();
+    await pod.hubSync.prepareForAgentTurn(4_000);
+    expect(Date.now() - startedAt).toBeLessThan(1_900);
+    expect(readFileSync(join(dir, "report.md"), "utf8")).toBe("report");
+    expect(pod.hubSync.promptSection()).toContain("Laptop uploading video.mp4 (0%)");
+  });
+
+  test("not for a Hub that doesn't answer", async () => {
+    const { pod, relay } = await podWithHeldUpload("none");
+    relay.fetchImpl = () => new Promise(() => {});
+    const waited = pod.hubSync.prepareForAgentTurn(100).then(() => "started");
+    expect(await Promise.race([waited, Bun.sleep(3_000)])).toBe("started");
+  });
+});
+
+test("opening a file while the Cloud folder's disk is gone puts nothing in its place", async () => {
+  const { pod, dir, conn } = await podWithHeldUpload("none");
+  await pod.hubSync.syncNow();
+  const sha256 = new Bun.CryptoHasher("sha256").update("new").digest("hex");
+  await fetch(`${conn.url}/api/sync/files/content?namespace=workspace&path=notes/new.md&podId=phone&expectedVersion=0&sha256=${sha256}`, { method: "PUT", headers: { authorization: `Bearer ${conn.apiKey}` }, body: "new" });
+  const open = () => fetch(`${pod.url}/api/files/content?path=notes/new.md`, { headers: { authorization: `Bearer ${pod.config.ownerToken}` } });
+
+  renameSync(dir, `${dir}-unmounted`);
+  dirs.push(`${dir}-unmounted`);
+  const res = await open();
+  expect([res.status, existsSync(dir)]).toEqual([409, false]);
+  expect(await res.text()).toContain("missing");
+
+  renameSync(`${dir}-unmounted`, dir);
+  expect(await (await open()).text()).toBe("new");
+});
+
+describe("a file on its way to the Hub doesn't hold up others", () => {
+  test("while a video uploads, new files and chat attachments sync at once", async () => {
+    const { pod, dir, onHub, started, release } = await podWithHeldUpload("video.mp4");
+    writeFileSync(join(dir, "video.mp4"), "");
+    truncateSync(join(dir, "video.mp4"), 9 * 1024 * 1024);
+    await pod.hubSync.syncNow();
+    await started;
+    expect(pod.hubSync.getStatus().syncing).toBe(true);
+
+    writeFileSync(join(dir, "report.md"), "report");
+    const image = pod.attachments.save({ bytes: new Uint8Array([1, 2, 3]), name: "image.png", mimeType: "image/png" });
+    await pod.hubSync.prepareForAgentTurn();
+    expect(onHub("workspace")).toEqual(["report.md"]);
+    expect(onHub("attachments")).toContain(`${image.id}.meta.json`);
+    expect(onHub("attachments")).toHaveLength(2);
+
+    release();
+    for (let i = 0; i < 200 && pod.hubSync.getStatus().syncing; i++) await Bun.sleep(25);
+    expect(onHub("workspace")).toEqual(["report.md", "video.mp4"]);
+    expect((await pod.hubSync.syncNow()).status).toMatchObject({ fileCount: 2, problems: [], lastError: null });
+  });
+
+  test("a file made while a pass runs is part of the sync asked for after it", async () => {
+    const { pod, dir, onHub, started, release } = await podWithHeldUpload("first.txt");
+    writeFileSync(join(dir, "first.txt"), "first");
+    const first = pod.hubSync.syncNow();
+    await started;
+    writeFileSync(join(dir, "report.md"), "report");
+    const second = pod.hubSync.syncNow();
+    release();
+    expect((await second).files.uploaded).toBe(2);
+    await first;
+    expect(onHub("workspace")).toEqual(["first.txt", "report.md"]);
   });
 });

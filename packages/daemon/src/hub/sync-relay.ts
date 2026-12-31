@@ -31,6 +31,7 @@ import {
   syncDirectoryWithHub,
   VersionConflictError,
   wasSyncedHere,
+  type DirectorySyncResult,
   type HubFileTransport,
 } from "../files/cloud-folder-sync";
 import type { HubClient } from "./client";
@@ -84,6 +85,13 @@ export interface HubSyncRelayDeps {
 
 const SYNC_KEY_SECRET_NAME = "hub_sync_key";
 const HUB_SYNC_INTERVAL_MS = 15_000;
+/**
+ * Files sync in lanes by size, one file at a time in each, so that a report never waits for a video. The first lane is what `syncNow` waits for;
+ * the others run on their own.
+ */
+const LANES_UP_TO = [8 * 1024 ** 2, 128 * 1024 ** 2, Infinity];
+/** After this long a lane looks at the folders again, and takes what is new and smaller first. */
+const ROUND_MS = 10_000;
 const OP_PAGE_LIMIT = 500;
 const OP_PAGE_BYTES = 1_000_000;
 
@@ -122,6 +130,10 @@ export class HubSyncRelay {
   private initialTimer?: ReturnType<typeof setTimeout>;
   private running = false;
   private inflight?: Promise<HubSyncRunResult>;
+  /** `syncNow` was called during a round, which may have looked at the folders already: another one follows, with these options. */
+  private next?: HubSyncOptions;
+  /** The lanes for larger files that are at work. */
+  private readonly lanes = new Set<number>();
   private recordsInflight?: Promise<Pick<HubSyncRunResult, "opLog" | "secrets">>;
   private meshInflight?: Promise<HubMeshDirectoryResponse | null>;
   private syncKeyCache?: string;
@@ -136,7 +148,7 @@ export class HubSyncRelay {
   private quotaBytes = DEFAULT_USER_STORAGE_QUOTA_BYTES;
   private storageBackend: "s3" | "local" = "local";
   private activeTransfers: HubActiveTransfer[] = [];
-  private problems: SyncProblem[] = [];
+  private readonly problems = new Map<number, SyncProblem[]>();
   private decision: HubCloudFolderStatus["decision"] = null;
   /** Paths deleted through Helm since the last sync: these need no confirmation. */
   private readonly deletedPaths = new Set<string>();
@@ -161,11 +173,13 @@ export class HubSyncRelay {
   getStatus(): HubCloudFolderStatus {
     const cfg = this.deps.hubClient.getConfig();
     const active = this.deps.hubClient.getActiveConnection();
+    // What can't be read is found in every lane.
+    const problems = [...new Map([...this.problems.values()].flat().map((problem) => [problem.path, problem])).values()];
     return {
       enabled: cfg.enabled && cfg.syncData !== false && cfg.cloudFolderEnabled !== false,
       configured: !!active,
       folderPath: this.getCloudFolderPath(),
-      syncing: !!this.inflight,
+      syncing: !!this.inflight || this.lanes.size > 0,
       fileCount: this.fileCount,
       attachmentCount: this.attachmentCount,
       usedBytes: this.usedBytes,
@@ -176,8 +190,8 @@ export class HubSyncRelay {
       lastOpSyncAt: this.lastOpSyncAt,
       lastSecretsSyncAt: this.lastSecretsSyncAt,
       lastError: this.lastError,
-      problems: this.problems.slice(0, MAX_LISTED_PROBLEMS),
-      problemCount: this.problems.length,
+      problems: problems.slice(0, MAX_LISTED_PROBLEMS),
+      problemCount: problems.length,
       decision: this.decision,
     };
   }
@@ -196,7 +210,7 @@ export class HubSyncRelay {
         });
         return;
       }
-      // While a large file is on its way, chats and secrets go on syncing.
+      // While many files are on their way, chats and secrets go on syncing.
       const conn = this.deps.hubClient.getActiveConnection();
       void (this.inflight && conn ? this.syncRecords(conn) : this.syncNow()).catch((err) => {
         this.lastError = errorMessage(err);
@@ -225,17 +239,11 @@ export class HubSyncRelay {
     }
   }
 
-  /** Ensure the local Cloud folder exists and run one full sync pass (deduped single-flight). */
-  async syncNow(opts: HubSyncOptions = {}): Promise<HubSyncRunResult> {
-    const answers = opts.confirmDeletes !== undefined || opts.restoreMissing;
-    // The answer to a question is for a pass of its own.
-    while (this.inflight && answers) await this.inflight.catch(() => undefined);
-    if (this.inflight) return this.inflight;
-    const run = this.runFullSync(opts).finally(() => {
-      if (this.inflight === run) this.inflight = undefined;
-    });
-    this.inflight = run;
-    return run;
+  /** Sync everything that is there now, but for files over the first of `LANES_UP_TO`: those follow on their own. */
+  syncNow(opts: HubSyncOptions = {}): Promise<HubSyncRunResult> {
+    if (this.inflight) this.next = { ...this.next, ...opts };
+    else this.inflight = this.runRounds(opts);
+    return this.inflight;
   }
 
   /**
@@ -304,7 +312,7 @@ export class HubSyncRelay {
    * Wait briefly if another pod in the fleet is currently uploading a file (either a specific path
    * or any workspace file) so agents & handoffs never mistakenly see "file missing".
    */
-  async waitForInFlightUploads(opts: { path?: string; timeoutMs?: number; pollMs?: number } = {}): Promise<{
+  async waitForInFlightUploads(opts: { path?: string; maxBytes?: number; timeoutMs?: number; pollMs?: number } = {}): Promise<{
     waitedMs: number;
     remaining: HubActiveTransfer[];
   }> {
@@ -321,6 +329,7 @@ export class HubSyncRelay {
           t.direction === "upload" &&
           t.namespace === "workspace" &&
           t.podId !== selfPodId &&
+          t.totalBytes <= (opts.maxBytes ?? Infinity) &&
           (!opts.path || t.path === opts.path),
       );
 
@@ -342,20 +351,18 @@ export class HubSyncRelay {
 
   /**
    * Seamless laptop <-> Cloud Pod handoff barrier called right before an agent turn starts:
-   * 1. Waits briefly if another device is mid-upload of workspace files.
+   * 1. Waits briefly if another device is mid-upload of a small workspace file. Of larger ones the prompt says that they are on their way.
    * 2. Runs an incremental Hub sync so newly uploaded files are already on local disk (`/workspace` or `~/Helm/Cloud`).
+   * The turn starts after `timeoutMs` at the latest, also when many files are on their way or the Hub doesn't answer.
    */
-  async prepareForAgentTurn(timeoutMs = 10_000): Promise<{ folderPath: string; activeTransfers: HubActiveTransfer[] } | null> {
+  async prepareForAgentTurn(timeoutMs = 10_000): Promise<void> {
     const cfg = this.deps.hubClient.getConfig();
-    if (!cfg.enabled || cfg.syncData === false || !this.deps.hubClient.getActiveConnection()) return null;
-    try {
-      const wait = await this.waitForInFlightUploads({ timeoutMs });
-      // A large file may take minutes; the turn doesn't wait for it.
-      await Promise.race([this.syncNow().catch(() => undefined), sleep(timeoutMs)]);
-      return { folderPath: this.getCloudFolderPath(), activeTransfers: wait.remaining };
-    } catch {
-      return null;
-    }
+    if (!cfg.enabled || cfg.syncData === false || !this.deps.hubClient.getActiveConnection()) return;
+    const sync = async () => {
+      await this.waitForInFlightUploads({ maxBytes: LANES_UP_TO[0], timeoutMs: timeoutMs / 2 });
+      await this.syncNow();
+    };
+    await Promise.race([sync().catch(() => undefined), sleep(timeoutMs)]);
   }
 
   /** Fire-and-forget immediate flush after an agent turn finishes so created files sync before a laptop closes. */
@@ -402,6 +409,7 @@ export class HubSyncRelay {
   async ensureWorkspaceFileReady(relPath: string, timeoutMs = 12_000): Promise<boolean> {
     const conn = this.deps.hubClient.getActiveConnection();
     if (!conn) return false;
+    this.requireCloudFolder();
     await this.waitForInFlightUploads({ path: relPath, timeoutMs });
     const dest = resolveSafeLocalPath(this.getCloudFolderPath(), relPath);
     if (!dest) return false;
@@ -777,12 +785,35 @@ export class HubSyncRelay {
     return this.recordsInflight;
   }
 
-  private async runFullSync(opts: HubSyncOptions): Promise<HubSyncRunResult> {
+  /**
+   * Sync rounds until everything that was there when `syncNow` was last called is through. Each round looks at the folders anew, so a small
+   * file made meanwhile goes before the larger ones that still wait.
+   */
+  private async runRounds(opts: HubSyncOptions): Promise<HubSyncRunResult> {
+    let total: HubSyncRunResult | undefined;
+    try {
+      for (;;) {
+        this.next = undefined as HubSyncOptions | undefined;
+        try {
+          const { result, unfinished } = await this.runRound(opts);
+          total = total ? addResults(total, result) : result;
+          if (!unfinished && !this.next) return total;
+        } catch (err) {
+          if (!this.next) throw err;
+        }
+        opts = this.next ?? {};
+      }
+    } finally {
+      // Not in a `finally` of the promise: a call between the last look at `next` and that would be lost.
+      this.inflight = undefined;
+    }
+  }
+
+  private async runRound(opts: HubSyncOptions): Promise<{ result: HubSyncRunResult; unfinished: boolean }> {
     const conn = this.deps.hubClient.getActiveConnection();
     if (!conn) {
       throw new Error("Helm Hub is not configured or disabled");
     }
-    const cfg = this.deps.hubClient.getConfig();
     try {
       // Account-scoped auto-mesh discovery (non-fatal so older Hub servers still sync data cleanly).
       if (this.deps.mesh) {
@@ -791,65 +822,121 @@ export class HubSyncRelay {
         });
       }
       const { opLog, secrets } = await this.syncRecords(conn);
-      const transport = this.fileTransport(conn);
-
-      const attRes = await syncDirectoryWithHub({
-        namespace: "attachments",
-        localDir: this.deps.attachmentsDir,
-        stateFile: join(this.deps.dataDir, "hub-sync-attachments.json"),
-        podId: this.deps.core.podId,
-        transport,
-        noLocalDeletes: true,
-      });
-      const problems = attRes.problems.map(({ path, message }) => ({ path: `Chat attachment ${path}`, message }));
-      let decision: HubCloudFolderStatus["decision"] = null;
-      this.attachmentCount = Math.floor(attRes.fileCount / 2);
-
-      let files = { uploaded: 0, downloaded: 0, deleted: 0, conflicts: 0 };
-      if (cfg.cloudFolderEnabled !== false) {
-        const deletedPaths = [...this.deletedPaths];
-        const wsRes = await syncDirectoryWithHub({
-          namespace: "workspace",
-          localDir: this.getCloudFolderPath(),
-          stateFile: this.workspaceStateFile,
-          podId: this.deps.core.podId,
-          transport,
-          ...opts,
-          deletedOnPurpose: (relPath) => deletedPaths.some((path) => relPath === path || relPath.startsWith(`${path}/`)),
-        });
-        for (const path of deletedPaths) this.deletedPaths.delete(path);
-        problems.push(...wsRes.problems);
-        if (wsRes.heldDeletes) decision = { kind: "deletes", count: wsRes.heldDeletes };
-        this.fileCount = wsRes.fileCount;
-        files = {
-          uploaded: wsRes.uploaded,
-          downloaded: wsRes.downloaded,
-          deleted: wsRes.deleted,
-          conflicts: wsRes.conflicts,
-        };
+      const { attachments, files, unfinished, larger } = await this.syncFiles(conn, 0, opts);
+      for (let lane = 1; lane < LANES_UP_TO.length; lane++) {
+        if (larger.some((size) => size > LANES_UP_TO[lane - 1]! && size <= LANES_UP_TO[lane]!)) this.startLane(lane);
+        else if (!this.lanes.has(lane)) this.problems.delete(lane);
       }
 
       this.lastSyncedAt = new Date().toISOString();
-      this.problems = problems;
-      this.decision = decision;
-      this.lastError = decision
-        ? `${decision.count} files are gone from the Cloud folder. They were not deleted on your other devices, because that many at once can be a mistake.`
+      this.decision = files?.heldDeletes ? { kind: "deletes", count: files.heldDeletes } : null;
+      this.lastError = this.decision
+        ? `${this.decision.count} files are gone from the Cloud folder. They were not deleted on your other devices, because that many at once can be a mistake.`
         : null;
       return {
-        ok: true,
-        opLog,
-        secrets,
-        attachments: { uploaded: attRes.uploaded, downloaded: attRes.downloaded },
-        files,
-        status: this.getStatus(),
+        result: {
+          ok: true,
+          opLog,
+          secrets,
+          attachments: { uploaded: attachments.uploaded, downloaded: attachments.downloaded },
+          files: {
+            uploaded: files?.uploaded ?? 0,
+            downloaded: files?.downloaded ?? 0,
+            deleted: files?.deleted ?? 0,
+            conflicts: files?.conflicts ?? 0,
+          },
+          status: this.getStatus(),
+        },
+        unfinished,
       };
     } catch (err) {
       this.lastError = errorMessage(err);
       if (err instanceof CloudFolderUnavailableError) {
         this.decision = { kind: "folder", count: 0 };
-        this.problems = [];
+        this.problems.clear();
       }
       throw err;
     }
   }
+
+  /** The larger files of one lane, on their own: nothing waits for them. */
+  private startLane(lane: number): void {
+    if (this.lanes.has(lane)) return;
+    this.lanes.add(lane);
+    void (async () => {
+      try {
+        for (let unfinished = true; unfinished;) {
+          const cfg = this.deps.hubClient.getConfig();
+          const conn = this.deps.hubClient.getActiveConnection();
+          if (!cfg.enabled || cfg.syncData === false || !conn) return;
+          ({ unfinished } = await this.syncFiles(conn, lane));
+        }
+      } catch (err) {
+        this.problems.set(lane, [{ path: `Files over ${LANES_UP_TO[lane - 1]! / 1024 ** 2} MB`, message: errorMessage(err) }]);
+        this.deps.logger?.warn("syncing larger files with the hub failed", { error: errorMessage(err) });
+      } finally {
+        this.lanes.delete(lane);
+      }
+    })();
+  }
+
+  /** One pass over the attachments and the Cloud folder, for the files of one lane. */
+  private async syncFiles(conn: { url: string; apiKey: string }, lane: number, opts: HubSyncOptions = {}) {
+    const common = {
+      podId: this.deps.core.podId,
+      transport: this.fileTransport(conn),
+      sizes: { over: LANES_UP_TO[lane - 1] ?? -1, upTo: LANES_UP_TO[lane]! },
+      maxMs: ROUND_MS,
+    };
+    const attachments = await syncDirectoryWithHub({
+      ...common,
+      namespace: "attachments",
+      localDir: this.deps.attachmentsDir,
+      stateFile: join(this.deps.dataDir, "hub-sync-attachments.json"),
+      noLocalDeletes: true,
+    });
+    this.attachmentCount = Math.floor(attachments.fileCount / 2);
+
+    let files: DirectorySyncResult | null = null;
+    if (this.deps.hubClient.getConfig().cloudFolderEnabled !== false) {
+      const deletedPaths = [...this.deletedPaths];
+      files = await syncDirectoryWithHub({
+        ...common,
+        ...opts,
+        namespace: "workspace",
+        localDir: this.getCloudFolderPath(),
+        stateFile: this.workspaceStateFile,
+        deletedOnPurpose: (relPath) => deletedPaths.some((path) => relPath === path || relPath.startsWith(`${path}/`)),
+      });
+      // Deletes are all in the first lane.
+      if (lane === 0) for (const path of deletedPaths) this.deletedPaths.delete(path);
+      this.fileCount = files.fileCount;
+    }
+    this.problems.set(lane, [
+      ...attachments.problems.map(({ path, message }) => ({ path: `Chat attachment ${path}`, message })),
+      ...(files?.problems ?? []),
+    ]);
+    return {
+      attachments,
+      files,
+      unfinished: attachments.unfinished || (files?.unfinished ?? false),
+      larger: [...attachments.larger, ...(files?.larger ?? [])],
+    };
+  }
+}
+
+function addResults(a: HubSyncRunResult, b: HubSyncRunResult): HubSyncRunResult {
+  return {
+    ok: true,
+    opLog: { pulled: a.opLog.pulled + b.opLog.pulled, pushed: a.opLog.pushed + b.opLog.pushed },
+    secrets: { merged: a.secrets.merged || b.secrets.merged, applied: a.secrets.applied + b.secrets.applied, deleted: a.secrets.deleted + b.secrets.deleted },
+    attachments: { uploaded: a.attachments.uploaded + b.attachments.uploaded, downloaded: a.attachments.downloaded + b.attachments.downloaded },
+    files: {
+      uploaded: a.files.uploaded + b.files.uploaded,
+      downloaded: a.files.downloaded + b.files.downloaded,
+      deleted: a.files.deleted + b.files.deleted,
+      conflicts: a.files.conflicts + b.files.conflicts,
+    },
+    status: b.status,
+  };
 }

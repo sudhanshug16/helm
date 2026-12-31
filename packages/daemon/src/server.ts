@@ -1764,8 +1764,10 @@ export class HelmDaemon {
       } catch {
         ready = false;
       }
-      if (!ready) {
-        await this.hubSync.ensureWorkspaceFileReady(clean);
+      try {
+        if (!ready) await this.hubSync.ensureWorkspaceFileReady(clean);
+      } catch (e) {
+        return c.json({ error: errorMessage(e) }, 409);
       }
       try {
         const st = statSync(abs);
