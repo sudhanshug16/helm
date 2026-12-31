@@ -616,6 +616,7 @@ export class HubSyncRelay {
     return {
       listManifest: async (namespace: HubSyncFileNamespace) => {
         const { data } = await this.hubJson<{
+          userId?: string;
           files?: HubSyncFileEntry[];
           usedBytes?: number;
           quotaBytes?: number;
@@ -625,13 +626,14 @@ export class HubSyncRelay {
           conn,
           `/api/sync/files/manifest?namespace=${encodeURIComponent(namespace)}&includeDeleted=1`,
         );
+        if (!data.userId || !Array.isArray(data.files)) throw new HubUnavailableError("Helm Hub did not say which files it has.");
         if (typeof data.usedBytes === "number") this.usedBytes = data.usedBytes;
         if (typeof data.quotaBytes === "number") this.quotaBytes = data.quotaBytes;
         if (data.storageBackend) this.storageBackend = data.storageBackend;
         if (namespace === "workspace" && Array.isArray(data.activeTransfers)) {
           this.activeTransfers = data.activeTransfers;
         }
-        return Array.isArray(data.files) ? data.files : [];
+        return { hub: `${conn.url} ${data.userId}`, files: data.files };
       },
       uploadFile: (namespace, file, expectedVersion) =>
         this.withTransfer(conn, { namespace, path: file.relPath, direction: "upload", totalBytes: file.sizeBytes }, async (progress) => {

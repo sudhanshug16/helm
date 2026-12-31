@@ -355,6 +355,7 @@ export function syncRoutes(ctx: HubContext): Hono<HubEnv> {
     const quotaBytes = ctx.store.syncCloud.getUserStorageQuotaBytes(user.id);
     const activeTransfers = listActiveTransfers(ctx, user.id).filter((t) => t.namespace === ns);
     return c.json({
+      userId: user.id,
       namespace: ns,
       files,
       activeTransfers,

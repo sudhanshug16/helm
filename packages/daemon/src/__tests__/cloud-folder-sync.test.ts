@@ -10,21 +10,32 @@ import { HubSyncRelay, type HubSyncRelayDeps } from "../hub/sync-relay";
 /** The real sync function and transport of two pods, against a real Hub on a port of its own. */
 let root: string, hub: HubServer, conn: { url: string; apiKey: string }, userId: string;
 
-beforeEach(async () => {
-  root = mkdtempSync(join(tmpdir(), "helm-cloud-folder-"));
-  hub = createHubServer({ dataDir: join(root, "hub"), dbPath: ":memory:" });
-  const url = `http://127.0.0.1:${hub.listen(0, "127.0.0.1").port}`;
+const hubs: HubServer[] = [];
+
+/** From here on the pods use this Hub. */
+async function useNewHub() {
+  hub = createHubServer({ dataDir: join(root, `hub${hubs.length}`), dbPath: ":memory:" });
+  hubs.push(hub);
+  await useNewAccount(`http://127.0.0.1:${hub.listen(0, "127.0.0.1").port}`, "owner@example.com");
+}
+
+async function useNewAccount(url: string, email: string) {
   const made = (await (await fetch(`${url}/api/admin/users`, {
     method: "POST",
     headers: { authorization: `Bearer ${hub.adminKey}`, "content-type": "application/json" },
-    body: JSON.stringify({ email: "owner@example.com" }),
+    body: JSON.stringify({ email }),
   })).json()) as { user: { id: string }; apiKey: { key: string } };
   userId = made.user.id;
   conn = { url, apiKey: made.apiKey.key };
+}
+
+beforeEach(async () => {
+  root = mkdtempSync(join(tmpdir(), "helm-cloud-folder-"));
+  await useNewHub();
 });
 
 afterEach(async () => {
-  await hub.close();
+  for (const used of hubs.splice(0)) await used.close();
   rmSync(root, { recursive: true, force: true });
 });
 
@@ -209,6 +220,79 @@ describe("a folder that is gone", () => {
     a.dir = join(root, "new-location");
     expect(await a.sync()).toMatchObject({ downloaded: 3, deleted: 0 });
     expect(onHub().size).toBe(3);
+  });
+});
+
+describe("what was synced with one Hub or account says nothing about another", () => {
+  const files = Object.fromEntries(Array.from({ length: 15 }, (_, i) => [`f${i}.md`, `mine ${i}`]));
+  const others = [
+    { name: "another Hub", choose: useNewHub },
+    { name: "another account on the same Hub", choose: () => useNewAccount(conn.url, "second@example.com") },
+  ];
+
+  for (const { name, choose } of others) {
+    test(`${name}: its deletes take nothing here`, async () => {
+      const { a } = await twoPods(files);
+      await choose();
+      const other = new Pod("other");
+      for (const path of Object.keys(files)) other.write(path, "theirs");
+      await other.sync();
+      for (const path of Object.keys(files)) rmSync(other.path(path));
+      await other.sync({ confirmDeletes: 15 });
+      expect(onHub().size).toBe(0);
+
+      expect(await a.sync()).toMatchObject({ deleted: 0, uploaded: 15, problems: [] });
+      expect(a.contents()).toEqual(Object.values(files).sort());
+      expect(onHub().size).toBe(15);
+      // From here on a delete is one again.
+      rmSync(a.path("f0.md"));
+      expect((await a.sync()).deleted).toBe(1);
+      await other.sync();
+      expect(other.files()).toHaveLength(14);
+      rmSync(other.path("f1.md"));
+      await other.sync();
+      expect((await a.sync()).deleted).toBe(1);
+      expect(a.files()).toHaveLength(13);
+    });
+
+    test(`${name}: what is gone here stays there, and an edit there stays beside the one here`, async () => {
+      const { a } = await twoPods({ "gone.md": "same", "plan.md": "v1" });
+      await choose();
+      const other = new Pod("other");
+      other.write("gone.md", "same");
+      other.write("plan.md", "theirs");
+      await other.sync();
+      rmSync(a.path("gone.md"));
+
+      expect(await a.sync()).toMatchObject({ deleted: 0, conflicts: 1 });
+      expect(a.contents()).toEqual(["same", "theirs", "v1"]);
+      expect(onHub().has("gone.md")).toBe(true);
+    });
+  }
+
+  test("passes over files of different sizes, one of which began before the change", async () => {
+    const { a } = await twoPods({ "small.md": "s", "large.bin": "x".repeat(100) });
+    const small = { over: -1, upTo: 10 }, large = { over: 10, upTo: Infinity };
+    await useNewHub();
+    a.meanwhile = { on: MANIFEST, run: () => a.sync({ sizes: small }) };
+    expect(await a.sync({ sizes: large })).toMatchObject({ uploaded: 1, fileCount: 2 });
+    rmSync(a.path("small.md"));
+    expect((await a.sync()).deleted).toBe(1);
+  });
+
+  test("an answer that is no list of files changes nothing", async () => {
+    const { a } = await twoPods({ "1.txt": "1" });
+    const hubConn = conn;
+    const portal = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => new Response("<html>Sign in to this network</html>") });
+    try {
+      conn = { ...hubConn, url: `http://127.0.0.1:${portal.port}` };
+      await expect(a.sync()).rejects.toThrow("did not say which files");
+    } finally {
+      await portal.stop(true);
+    }
+    conn = hubConn;
+    rmSync(a.path("1.txt"));
+    expect((await a.sync()).deleted).toBe(1);
   });
 });
 

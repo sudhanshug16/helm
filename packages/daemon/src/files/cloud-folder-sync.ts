@@ -383,6 +383,8 @@ interface SyncState {
   /** The folder this is about, and the id in its {@link CLOUD_FOLDER_MARKER}. */
   dir: string;
   folderId: string | null;
+  /** The Hub and account that `files` was agreed with ({@link HubFileTransport.listManifest}). */
+  hub: string;
   files: Record<string, SyncBase>;
   hashes: HashCache;
 }
@@ -391,7 +393,7 @@ interface SyncState {
 const byPath = <T>(entries: Record<string, T> = {}): Record<string, T> => Object.assign(Object.create(null), entries);
 
 function loadState(stateFile: string): SyncState {
-  const state: SyncState = { dir: "", folderId: null, files: byPath(), hashes: byPath() };
+  const state: SyncState = { dir: "", folderId: null, hub: "", files: byPath(), hashes: byPath() };
   try {
     const parsed = JSON.parse(readFileSync(stateFile, "utf8")) as Partial<SyncState> | null;
     // Without a record of the last sync nothing can count as deleted.
@@ -423,8 +425,8 @@ function saveState(stateFile: string, state: SyncState): void {
  */
 function savePass(stateFile: string, state: SyncState, before: Record<string, SyncBase>, scanned: ReadonlySet<string>): SyncState {
   const saved = loadState(stateFile);
-  // The folder was set up again, or another one was chosen, while this pass ran.
-  if (saved.dir !== state.dir || saved.folderId !== state.folderId) return saved;
+  // The folder was set up again, or another folder or Hub was chosen, while this pass ran.
+  if (saved.dir !== state.dir || saved.folderId !== state.folderId || saved.hub !== state.hub) return saved;
   for (const path of new Set([...Object.keys(before), ...Object.keys(state.files)])) {
     const now = state.files[path];
     if (JSON.stringify(now) === JSON.stringify(before[path])) continue;
@@ -487,7 +489,8 @@ type RemoteContent = Pick<HubSyncFileEntry, "mtimeMs" | "executable"> & { sha256
 
 /** Uploads and deletes name the version they replace (0: none) and throw `VersionConflictError` when the Hub has another. */
 export interface HubFileTransport {
-  listManifest(namespace: HubSyncFileNamespace): Promise<HubSyncFileEntry[]>;
+  /** `hub` tells one account on one Hub from every other. */
+  listManifest(namespace: HubSyncFileNamespace): Promise<{ hub: string; files: HubSyncFileEntry[] }>;
   uploadFile(
     namespace: HubSyncFileNamespace,
     file: { relPath: string; absPath: string; sha256: string; sizeBytes: number; mtimeMs: number; executable: boolean },
@@ -526,8 +529,8 @@ const nameKey = (relPath: string) => relPath.normalize("NFC").toLowerCase();
  * Perform one deterministic 3-way (local vs remote vs last-synced base) sync pass between
  * `localDir` and Helm Hub's `namespace` store.
  *
- * Deleting and overwriting need proof: a file counts as deleted only when it was synced before, the folder is still the same one, and nothing
- * is at its path; it is replaced only while it is what was looked at. A file that cannot be synced becomes a problem and doesn't stop the rest.
+ * Deleting and overwriting need proof: a file counts as deleted only when it was synced before with this Hub and account, the folder is still
+ * the same one, and nothing is at its path; it is replaced only while it is what was looked at. A file that cannot be synced becomes a problem and doesn't stop the rest.
  */
 export async function syncDirectoryWithHub(opts: {
   namespace: HubSyncFileNamespace;
@@ -570,7 +573,18 @@ export async function syncDirectoryWithHub(opts: {
     state.hashes = scan.hashes;
     scanned = new Set(scan.files.keys());
     for (const [path, message] of scan.skipped) result.problems.push({ path, message });
-    const manifest = await transport.listManifest(namespace);
+    const { hub, files: manifest } = await transport.listManifest(namespace);
+    if (state.hub !== hub) {
+      // What was agreed with another Hub or account says nothing about this one: nothing counts as deleted, here or there.
+      for (const path of Object.keys(base)) {
+        delete base[path];
+        delete before[path];
+      }
+      state.hub = hub;
+      const saved = loadState(opts.stateFile);
+      // Unless a pass over files of other sizes was here first.
+      if (saved.hub !== hub) saveState(opts.stateFile, { ...saved, hub, files: byPath() });
+    }
     const remoteMap = new Map(manifest.map((entry) => [entry.path, entry]));
 
     if (platform === "win32") {

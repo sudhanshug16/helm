@@ -1086,6 +1086,8 @@ export const HubSyncFileVersionSchema = HubSyncFileEntrySchema.pick({ path: true
 export type HubSyncFileVersion = z.infer<typeof HubSyncFileVersionSchema>;
 
 export const HubSyncManifestSchema = z.object({
+  /** Whose files these are. A pod starts afresh when it is not the account it synced with before. */
+  userId: z.string().min(1),
   namespace: HubSyncFileNamespaceSchema,
   files: z.array(HubSyncFileEntrySchema),
   activeTransfers: z.array(HubActiveTransferSchema).optional(),
