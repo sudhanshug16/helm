@@ -73,7 +73,6 @@ beforeAll(async () => {
   t.daemon.hubSync.prepareForAgentTurn = async () => {
     await Bun.sleep(5);
     beforeTurn();
-    return null;
   };
   cloud = new HelmCore();
   cloud.registerPod({

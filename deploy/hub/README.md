@@ -56,6 +56,7 @@ docker compose exec helm-hub cat /data/admin-key.txt   # bootstrap admin key
   ```sh
   docker run --rm -v helm-hub_helm-hub-data:/data -v /tmp:/backup alpine tar czf /backup/helm-hub-data.tgz -C /data .
   ```
+  After putting a backup back, synced files that changed since stay on the devices: they go to the Hub again, or are kept as a `.conflict-` copy beside the backup's version. Files deleted since the backup come back.
 - **Upgrade:** `git pull && docker compose up -d --build helm-hub`
 - **To database version 13 (webhooks of one user each):** back up first; there is no way back but the backup. On its first start the Hub drops the old webhooks with their secrets, the events still queued, and who had taken them. Users, keys, clips, providers, usage, repos and synced data stay. The addresses `/webhooks/<name>`, `/hooks/<token>` and `/hooks/org/<token>` answer 404 from then on, and `HELM_HUB_ORG_HOOK_TOKEN` is no longer read. Helm apps from before this version call the Hub not connected and get no events until they are updated.
 - **Logs:** `docker compose logs -f --tail=100 helm-hub`

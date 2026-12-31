@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
-import { HubConfigSchema, HubMasterTemplateSchema, AutomationManifestSchema, type HubTemplateApplyResult, AutomationSourceSchema, type HubStatus, type IssueReport, type AutomationRunRecord, type AutomationSummary, type AutomationUiRenderResult, type AutomationUiSpec, nowIso, newId } from "@helm/protocol";
+import { HubConfigSchema, HubMasterTemplateSchema, AutomationManifestSchema, type HubCloudFolderStatus, type HubTemplateApplyResult, AutomationSourceSchema, type HubStatus, type IssueReport, type AutomationRunRecord, type AutomationSummary, type AutomationUiRenderResult, type AutomationUiSpec, nowIso, newId } from "@helm/protocol";
 import { ConfirmActionModal, AppUiRenderer, TelemetryStrip } from "../components/AppUiRenderer";
 import { buildSandboxDocument, createSandboxBridge, AppSandboxFrame, SANDBOX_CSP } from "../components/AppSandboxFrame";
 import { IssueFiledNotice, IssueReportModal } from "../components/IssueReportModal";
@@ -22,7 +22,7 @@ import {
 } from "../lib/automations";
 import { useHelmStore, type HelmState } from "../store/useHelmStore";
 import {
-  ALL_SNAPSHOT_SECTIONS, bumpTemplateVersion, hubPatch, HubSettings, HubTemplatePanel, HubTemplateSnapshotPanel, mergeSnapshotIntoTemplate, snapshotInclude, templateApplySummary,
+  ALL_SNAPSHOT_SECTIONS, bumpTemplateVersion, CloudFolderProblems, hubPatch, HubSettings, HubTemplatePanel, HubTemplateSnapshotPanel, mergeSnapshotIntoTemplate, snapshotInclude, templateApplySummary,
   templateCounts, type HubTemplateState,
 } from "../views/HubSettings";
 import { AutomationsWorkspace } from "../views/AutomationsView";
@@ -274,6 +274,18 @@ const issue: IssueReport = {
 };
 
 describe("HubSettings", () => {
+  test("a Cloud folder that waits for an answer says why, offers the choices, and names the files that are not synced", () => {
+    const status = {
+      enabled: true, configured: true, folderPath: "/f", syncing: false, fileCount: 1, attachmentCount: 0, lastSyncedAt: null, lastOpSyncAt: null, lastSecretsSyncAt: null,
+      lastError: "12 files are gone", problems: [{ path: "render.mp4", message: "Too large to sync" }], problemCount: 3,
+    };
+    const show = (decision: HubCloudFolderStatus["decision"]) => renderToStaticMarkup(<CloudFolderProblems status={{ ...status, decision }} busy={false} onAnswer={() => {}} />);
+    const deletes = show({ kind: "deletes", count: 12 });
+    for (const text of ["12 files are gone", "Bring them back", "Delete 12 files everywhere", "render.mp4", "Too large to sync", "3 files are not synced", "and 2 more"]) expect(deletes).toContain(text);
+    expect(show({ kind: "folder", count: 0 })).toContain("Set up the folder again");
+    expect(show(null)).not.toContain("<button");
+  });
+
   test("Settings rail has a Helm Hub tab", () => {
     expect(SETTINGS_TABS.find((tab) => tab.id === "hub")).toMatchObject({ label: "Helm Hub" });
   });

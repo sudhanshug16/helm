@@ -9,6 +9,7 @@ import {
   type HubMeshPeer,
   type HubSyncFileEntry,
   type HubSyncFileNamespace,
+  type HubSyncFileVersion,
   type OpLogEntry,
 } from "@helm/protocol";
 import { newHubId, nowIso } from "./db";
@@ -17,6 +18,10 @@ import { newHubId, nowIso } from "./db";
  * Storage helpers for Hub's multi-device sync relay (OpLog, AES-256-GCM secrets,
  * unified workspace/attachment file manifests) and multi-region AWS Cloud Pods.
  */
+
+/** How long replaced and deleted files can be brought back. */
+const KEPT_VERSIONS_MS = 30 * 24 * 60 * 60 * 1000;
+const KEPT_VERSIONS_PER_PATH = 20;
 
 export interface StoredSyncSecrets {
   userId: string;
@@ -75,6 +80,7 @@ interface SyncFileRow {
   sha256: string | null;
   size_bytes: number;
   mtime_ms: number;
+  executable: number;
   version: number;
   deleted: number;
   updated_by_pod_id: string | null;
@@ -143,6 +149,7 @@ function toSyncFile(r: SyncFileRow): HubSyncFileEntry {
     sha256: r.sha256,
     sizeBytes: r.size_bytes,
     mtimeMs: r.mtime_ms,
+    executable: r.executable === 1,
     version: r.version,
     deleted: r.deleted === 1,
     updatedByPodId: r.updated_by_pod_id,
@@ -483,76 +490,106 @@ export class HubSyncCloudStore {
     return row ? toSyncFile(row) : null;
   }
 
-  upsertSyncFile(input: {
+  /**
+   * Replaces what is at a path, or deletes it (`content: null`), if its version is still `expectedVersion` (0: nothing was ever there).
+   * What was there is kept, see {@link dropOldVersions}. On a mismatch nothing changes and `current` says what is there.
+   */
+  writeSyncFile(input: {
     userId: string;
     namespace: HubSyncFileNamespace;
     path: string;
-    sha256: string;
-    sizeBytes: number;
-    mtimeMs: number;
+    expectedVersion: number;
+    content: { sha256: string; sizeBytes: number; mtimeMs: number; executable: boolean } | null;
     updatedByPodId?: string | null;
-  }): HubSyncFileEntry {
-    const now = nowIso();
-    const existing = this.getSyncFile(input.userId, input.namespace, input.path);
-    const nextVersion = (existing?.version ?? 0) + 1;
-    this.db
-      .query(
-        `INSERT INTO hub_sync_files (user_id, namespace, path, sha256, size_bytes, mtime_ms, version, deleted, updated_by_pod_id, updated_at)
-         VALUES ($user, $ns, $path, $sha, $size, $mtime, $version, 0, $pod, $now)
-         ON CONFLICT(user_id, namespace, path) DO UPDATE SET
-           sha256 = excluded.sha256, size_bytes = excluded.size_bytes, mtime_ms = excluded.mtime_ms,
-           version = excluded.version, deleted = 0, updated_by_pod_id = excluded.updated_by_pod_id, updated_at = excluded.updated_at`,
-      )
-      .run({
-        user: input.userId,
-        ns: input.namespace,
-        path: input.path,
-        sha: input.sha256,
-        size: input.sizeBytes,
-        mtime: Math.round(input.mtimeMs),
-        version: nextVersion,
-        pod: input.updatedByPodId ?? null,
-        now,
-      });
-    return this.getSyncFile(input.userId, input.namespace, input.path)!;
+  }): { ok: true; entry: HubSyncFileEntry } | { ok: false; current: HubSyncFileEntry | null } {
+    const { userId, namespace, path, content } = input;
+    return this.db.transaction(() => {
+      const existing = this.getSyncFile(userId, namespace, path);
+      if ((existing?.version ?? 0) !== input.expectedVersion) return { ok: false as const, current: existing };
+      const now = nowIso();
+      if (existing?.sha256 && existing.sha256 !== content?.sha256) {
+        this.db
+          .query(
+            `INSERT INTO hub_sync_file_versions (user_id, namespace, path, version, sha256, size_bytes, mtime_ms, executable, replaced_at)
+             SELECT user_id, namespace, path, version, sha256, size_bytes, mtime_ms, executable, $now FROM hub_sync_files
+             WHERE user_id = $user AND namespace = $ns AND path = $path`,
+          )
+          .run({ user: userId, ns: namespace, path, now });
+      }
+      this.db
+        .query(
+          `INSERT INTO hub_sync_files (user_id, namespace, path, sha256, size_bytes, mtime_ms, executable, version, deleted, updated_by_pod_id, updated_at)
+           VALUES ($user, $ns, $path, $sha, $size, $mtime, $executable, $version, $deleted, $pod, $now)
+           ON CONFLICT(user_id, namespace, path) DO UPDATE SET
+             sha256 = excluded.sha256, size_bytes = excluded.size_bytes, mtime_ms = excluded.mtime_ms, executable = excluded.executable,
+             version = excluded.version, deleted = excluded.deleted, updated_by_pod_id = excluded.updated_by_pod_id, updated_at = excluded.updated_at`,
+        )
+        .run({
+          user: userId,
+          ns: namespace,
+          path,
+          sha: content?.sha256 ?? null,
+          size: content?.sizeBytes ?? 0,
+          mtime: Math.round(content?.mtimeMs ?? Date.now()),
+          executable: content?.executable ? 1 : 0,
+          version: input.expectedVersion + 1,
+          deleted: content ? 0 : 1,
+          pod: input.updatedByPodId ?? null,
+          now,
+        });
+      return { ok: true as const, entry: this.getSyncFile(userId, namespace, path)! };
+    })();
   }
 
-  markSyncFileDeleted(input: {
-    userId: string;
-    namespace: HubSyncFileNamespace;
-    path: string;
-    mtimeMs?: number;
-    updatedByPodId?: string | null;
-  }): HubSyncFileEntry {
-    const now = nowIso();
-    const existing = this.getSyncFile(input.userId, input.namespace, input.path);
-    const nextVersion = (existing?.version ?? 0) + 1;
-    this.db
+  /** What the Hub still has of replaced and deleted files, newest first; of one path when given. */
+  listSyncFileVersions(userId: string, namespace: HubSyncFileNamespace, path?: string): HubSyncFileVersion[] {
+    const rows = this.db
       .query(
-        `INSERT INTO hub_sync_files (user_id, namespace, path, sha256, size_bytes, mtime_ms, version, deleted, updated_by_pod_id, updated_at)
-         VALUES ($user, $ns, $path, NULL, 0, $mtime, $version, 1, $pod, $now)
-         ON CONFLICT(user_id, namespace, path) DO UPDATE SET
-           sha256 = NULL, size_bytes = 0, mtime_ms = excluded.mtime_ms,
-           version = excluded.version, deleted = 1, updated_by_pod_id = excluded.updated_by_pod_id, updated_at = excluded.updated_at`,
+        `SELECT * FROM hub_sync_file_versions WHERE user_id = $user AND namespace = $ns AND ($path IS NULL OR path = $path)
+         ORDER BY replaced_at DESC, path ASC, version DESC`,
       )
-      .run({
-        user: input.userId,
-        ns: input.namespace,
-        path: input.path,
-        mtime: Math.round(input.mtimeMs ?? Date.now()),
-        version: nextVersion,
-        pod: input.updatedByPodId ?? null,
-        now,
-      });
-    return this.getSyncFile(input.userId, input.namespace, input.path)!;
+      .all({ user: userId, ns: namespace, path: path ?? null }) as (SyncFileRow & { sha256: string; replaced_at: string })[];
+    return rows.map((r) => ({
+      path: r.path,
+      version: r.version,
+      sha256: r.sha256,
+      sizeBytes: r.size_bytes,
+      mtimeMs: r.mtime_ms,
+      executable: r.executable === 1,
+      replacedAt: r.replaced_at,
+    }));
   }
 
-  /** Whether any live file row across all users still references `sha256` (safe GC check). */
+  /**
+   * Forgets a user's replaced content after 30 days. Sooner only where a file that changes all the time would fill the disk: a path keeps its
+   * newest 20, and all of it together may take as much room as the user's quota. Returns the hashes that lost a use.
+   */
+  dropOldVersions(userId: string, nowMs = Date.now()): string[] {
+    const rows = this.db
+      .query(
+        `DELETE FROM hub_sync_file_versions WHERE rowid IN (
+           SELECT id FROM (
+             SELECT rowid AS id, replaced_at,
+               ROW_NUMBER() OVER (PARTITION BY namespace, path ORDER BY version DESC) AS nth,
+               SUM(size_bytes) OVER (ORDER BY replaced_at DESC, rowid DESC) AS total
+             FROM hub_sync_file_versions WHERE user_id = $user
+           ) WHERE nth > $perPath OR total > $quota OR replaced_at < $oldest
+         ) RETURNING sha256`,
+      )
+      .all({
+        user: userId,
+        perPath: KEPT_VERSIONS_PER_PATH,
+        quota: this.getUserStorageQuotaBytes(userId),
+        oldest: new Date(nowMs - KEPT_VERSIONS_MS).toISOString(),
+      }) as { sha256: string }[];
+    return [...new Set(rows.map((r) => r.sha256))];
+  }
+
+  /** Whether any file, or any kept version of one, of any user still needs this content. */
   isBlobReferenced(sha256: string): boolean {
-    const row = this.db
-      .query("SELECT 1 AS hit FROM hub_sync_files WHERE sha256 = ? AND deleted = 0 LIMIT 1")
-      .get(sha256) as { hit: number } | null;
-    return row !== null;
+    return this.db
+      .query("SELECT 1 FROM hub_sync_files WHERE sha256 = $sha UNION ALL SELECT 1 FROM hub_sync_file_versions WHERE sha256 = $sha LIMIT 1")
+      .get({ sha: sha256 }) !== null;
   }
 
   // -- Multi-region Cloud Pod Hosts ----------------------------------------
