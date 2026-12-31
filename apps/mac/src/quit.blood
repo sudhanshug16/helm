@@ -24,6 +24,8 @@ pub fn hear(mut app: helm.App, msg: helm.Msg) needs { helm.Quick } {
         "restart" => ask(mut app, true)
         // From macOS, as at a logout, or an update that is in place: never held up by a question.
         "ending" => end(mut app)
+        // The new version is in place, and is what starts again.
+        "updated" => { app.quit.again = true; end(mut app) }
         "chats" => {
             if app.quit.step != .Asks { return }
             let n = std.num.parse_u64(msg.data) ?? 0

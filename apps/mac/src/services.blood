@@ -31,7 +31,7 @@ pub layer Core.Live: Core needs { Mac } {
 }
 
 /// The modules' own native parts. `main` provides each of them, too.
-pub layer Natives = { helm.report.Native }
+pub layer Natives = { helm.report.Native, helm.install.Native }
 
 /// What a module may use in `hear`, on the core's thread. No `http.Client`: the core never
 /// waits for anybody. `work` has it as well, on a thread of its own.

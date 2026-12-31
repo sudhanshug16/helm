@@ -1,9 +1,17 @@
 /// Helm's notifications, and where a click on one goes (`electron/notices.ts`).
 ///
-/// Not built yet: README.md lists what it owes.
+/// Not built yet: README.md lists what it owes. `show` is what others call; until it is built, the words are only in the log.
 namespace helm.notices
 
+pub struct Notice {
+    pub text: str = ""
+    /// What it is about: one of Helm's pages, as `helm.ardia.open_page` takes it.
+    pub section: str = ""
+    pub hash: str = ""
+}
 pub struct State {}
 pub fn State.new() -> State { State {} }
+
+pub fn show(mut app: helm.App, n: Notice) needs { helm.Quick } { helm.log.info(app.config, "app", "notification", "{\"text\":${helm.quote(n.text)}}") }
 
 pub fn hear(mut _app: helm.App, _msg: helm.Msg) needs { helm.Quick } {}
