@@ -40,7 +40,7 @@ priv fn wait(mut app: helm.App, ms: u64) needs { helm.Quick, Recorder } {
     while app.next() is .Some(m) { if m.to == "clips" { take(mut app, m) } }
 }
 /// What the person was told since.
-priv fn told(mut app: helm.App) -> str { let out = ""; while app.next() is .Some(m) { if m.to == "notices" { out.push(m.data) } }; out }
+priv fn told(mut app: helm.App) -> str { std.mem.take(mut app.clips.said) }
 priv fn event(app: helm.App, more: str) -> str { "{\"id\":${helm.quote(app.clips.plan.id)}$more}" }
 priv const OPENED: str = ",\"w\":1670,\"h\":1080,\"area\":{\"x\":0,\"y\":0,\"w\":1728,\"h\":1117}"
 priv fn jobs(mut app: helm.App, kind: str) -> Vec<str> { let out: Vec<str> = []; for j in app.take_jobs() { if j.kind == kind { out.push(j.data.clone()) } }; out }

@@ -11,5 +11,8 @@ pub fn hear(mut _app: helm.App, _msg: helm.Msg) needs { helm.Quick } {}
 /// Slow work, on a thread of its own. What it gives comes back to `hear` under the same kind.
 pub fn work(_config: helm.Config, _job: helm.Job) -> str needs { helm.Quick, http.Client } { "" }
 
+/// No recording may begin now: a restart follows.
+pub fn under_way(_app: helm.App) -> bool { false }
+
 /// The one line about updates. None in a build that can't put one in.
 pub fn menu(_app: helm.App) -> Vec<helm.Item> { [] }

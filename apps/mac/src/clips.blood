@@ -181,6 +181,8 @@ pub struct State {
     /// Another file is being saved.
     priv exporting: bool = false
     priv ending: bool = false
+    /// The last thing the person was told.
+    priv said: str = ""
 }
 pub fn State.new() -> State { State {} }
 
@@ -262,10 +264,10 @@ priv fn begin(mut app: helm.App) needs { helm.Quick, Recorder } {
     app.after(AGAIN_MS, "clips", "again", "")
 }
 
-/// Something to tell the person, with a click that leads to Clips. For the notices module.
+/// Something to tell the person, with a click that leads to Clips.
 priv fn say(mut app: helm.App, text: str) needs { helm.Quick, Recorder } {
-    helm.log.info(app.config, "clips", "notice", "")
-    app.tell("notices", "say", "{\"text\":${helm.quote(text)},\"section\":\"clips\"}")
+    app.clips.said = text.clone()
+    helm.notices.show(mut app, helm.notices.Notice { text: text.clone(), section: "clips" })
 }
 
 // --- The panel ----------------------------------------------------------------------------------------------------------
@@ -369,10 +371,13 @@ pub fn State.panel(s: State) -> Panel {
 
 priv fn draw_panel(app: helm.App) needs { Recorder } { if app.clips.panel { Recorder.panel(std.json.encode(app.clips.panel())) } }
 
+priv const UPDATING: str = "Helm is being updated. Try again in a moment."
+
 /// Opens it, or brings it forward. Never records. True when a clip is being recorded already.
 fn show(mut app: helm.App) -> bool needs { helm.Quick, Recorder } {
     if is_on(app) || app.clips.phase == .Asking { return true }
     if app.clips.ending { return false }
+    if helm.updates.under_way(app) { say(mut app, UPDATING); return false }
     if !app.clips.panel { app.work("clips", "hub", "") }
     app.clips.panel = true
     // Also when it was open already: a page may have brought it forward under the pointer.
@@ -456,7 +461,8 @@ priv fn record(mut app: helm.App) needs { helm.Quick, Recorder } {
     // Someone pressing again and again has not seen the panel yet.
     if app.now - app.clips.shown_at < GUARD_MS { app.clips.shown_at = app.now; return }
     if !app.clips.ready() { return }
-    if app.clips.phase == .Saving { app.clips.error = "The last clip is still being saved."; draw_panel(app); return }
+    let no = if app.clips.phase == .Saving { "The last clip is still being saved." } else if helm.updates.under_way(app) { UPDATING } else { "" }
+    if !no.is_empty() { app.clips.error = no.clone(); draw_panel(app); return }
     app.clips.error = ""
     app.clips.again = false
     app.clips.plan = app.clips.plan()
@@ -860,6 +866,7 @@ priv fn settle(mut app: helm.App) { if app.clips.ending && !busy(app) { app.rele
 pub fn call(mut app: helm.App, call: helm.Call) -> helm.Reply needs { helm.Quick } { provide { Recorder.Live } { answer(mut app, call) } }
 
 fn answer(mut app: helm.App, call: helm.Call) -> helm.Reply needs { helm.Quick, Recorder } {
+    if call.method == "recorder.open" && helm.updates.under_way(app) { return .No(UPDATING) }
     if call.method == "recorder.open" { return .Now("{\"recording\":${show(mut app)}}") }
     let e = std.json.decode<Export>(call.params) catch { std.json.Bad { .. } => return .No("That can't be saved.") }
     if !is_clip(e.id) || (e.format != "mp4" && e.format != "webm") { return .No("That can't be saved.") }

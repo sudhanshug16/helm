@@ -7,7 +7,7 @@
  * with their name, such as `crash`. Not a *.test.ts: CI's Linux machines can't run it.
  */
 import { spawnSync } from "node:child_process";
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, readFileSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -53,8 +53,8 @@ function prepare(): void {
 }
 function start(): void { prepare(); open(); }
 /** A copy of the app whose helmd is a small script, for what the real one doesn't do on demand. */
-function pretend(how: string): void {
-  prepare();
+function pretend(how: string, prepared = false): void {
+  if (!prepared) prepare();
   app = join(room, "Helm Test.app");
   const copied = run("cp", ["-c", "-R", built, app]);
   if (copied.status !== 0) throw new Error(copied.stderr);
@@ -88,12 +88,22 @@ if (how === "stubborn") process.on("SIGTERM", () => {});
 await Bun.write(process.env.HELM_DATA_DIR + "/credentials.json", JSON.stringify({ ownerToken: "pretended" }));
 const threads = { t1: { id: "t1" }, t2: { id: "t2", parentThreadId: "t1", handoff: {} }, t3: { id: "t3" } };
 Bun.serve({
-  port: Number(process.env.HELM_PORT), hostname: "127.0.0.1",
+  port: Number(process.env.HELM_PORT), hostname: "127.0.0.1", maxRequestBodySize: 2 ** 31,
   async fetch(request, server) {
     const { pathname } = new URL(request.url);
     if (pathname === "/health") return Response.json({ service: "helmd", podId: "here" });
     if (pathname === "/ws/desktop") return server.upgrade(request) ? undefined : new Response("no", { status: 400 });
     if (pathname === "/app/") return new Response("Helm", { status: how === "nopages" ? 404 : 200 });
+    // What a clip meets: a full disk, said before the body is there, then a helmd that ends in the middle, then a good one.
+    if (pathname === "/api/clips/upload") {
+      const seen = process.env.HELM_DATA_DIR + "/uploads", n = (await Bun.file(seen).exists() ? await Bun.file(seen).text() : "").length;
+      await Bun.write(seen, "x".repeat(n + 1));
+      if (n === 0) return Response.json({ error: "This pod's disk is almost full." }, { status: 507 });
+      if (n === 1) { await request.body.getReader().read(); process.exit(4); }
+      const form = await request.formData();
+      await Bun.write(process.env.HELM_DATA_DIR + "/got", form.get("video").size + " " + JSON.parse(form.get("meta")).id);
+      return Response.json({ clip: { id: "clp_1" } });
+    }
     const { method, params } = await request.json();
     if (method === "runs.list") return Response.json({ result: { items: ["t1", "t2", "t3"].map((threadId) => ({ podId: "here", threadId })).concat({ podId: "elsewhere", threadId: "t9" }) } });
     return Response.json({ result: { thread: threads[params.threadId] } });
@@ -171,6 +181,24 @@ const parts: Record<string, () => Promise<void>> = {
     const [clip] = (await rpc("clips.list", {})).clips;
     check(`its length (${clip.durationMs})`, clip.durationMs > 4000 && clip.hasAudio);
     if (process.env.KEEP) cpSync(join(own(), "clips"), process.env.KEEP, { recursive: true });
+  },
+  /** A recording of the Electron app, too large to be sent at once: refused, cut off, and then sent by itself. */
+  async clipsend() {
+    prepare();
+    const dir = join(own(), "clips/spools/spool_old"), id = "clp_01JAAAAAAAAAAAAAAAAAAAAAAA", size = 300 * 1024 * 1024;
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "meta.json"), JSON.stringify({ id: "spool_old", title: "Old", createdAt: "2026-12-30T10:00:00Z", durationMs: 9000, mimeType: "video/webm;codecs=vp9,opus", bytes: size, status: "saved", hasCamera: false, hasAudio: false, videoPath: "/x", clipId: id }));
+    writeFileSync(join(dir, "raw.webm"), "");
+    truncateSync(join(dir, "raw.webm"), size); // Takes no disk space.
+    pretend("clips", true);
+    await until("the refusal", () => log().some((line) => line.msg === "a recording was not sent" && /Pod upload failed \(507\): This pod's disk is almost full/.test(line.data.error)));
+    await until("the menu counts it", () => menu().includes("Show Recording Not in Clips Yet"));
+    check("it is still here", existsSync(join(dir, "raw.webm")) && spools()[0]!.status === "error");
+    say("clips", "again");
+    await until("it is sent once helmd is back", () => existsSync(join(data(), "got")), 60_000);
+    check(`all of it (${read(join(data(), "got"))})`, read(join(data(), "got")) === `${size} ${id}`);
+    await until("it is known as sent", () => spools()[0]!.status === "uploaded" && !menu().includes("Show Recording Not in Clips Yet"));
+    check("the cut off one was said", log().filter((line) => line.msg === "a recording was not sent").length === 2);
   },
   /** Quit while it records: the clip is saved and sent first. */
   async clipquit() {

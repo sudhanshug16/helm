@@ -149,7 +149,7 @@ test needs no Accessibility. `try.ts` takes a free port and new folders, so seve
 
 ### tray (`ardia-tray.ts`): done, with the lines of the modules that exist; Open at Login not tried
 
-- Record a Clip… and Set Up… are there, but do nothing until `clips` and `setup` are built.
+- Set Up… is there, but does nothing until `setup` is built.
 
 - The order of all lines, the status line, the title beside the picture and its tooltip, Open at Login. An open menu stays.
 
@@ -200,19 +200,27 @@ test needs no Accessibility. `try.ts` takes a free port and new folders, so seve
   the chat then goes on in Ardia. Agent choice, dictation into the composer, copy, links in the browser.
 - Not in any screenshot. Follows light and dark. Keeps 40 pictures. `pointAsk.get`, `.set`, `.start`.
 
-### clips (`clips.ts`, `clip-panel.ts`, `clip-hud-html.ts`, `clip-camera-bubble.ts`, `multipart-upload.ts`, `src/lib/clip-recorder.ts`)
+### clips (`clips.ts`, `clip-panel.ts`, `clip-hud-html.ts`, `clip-camera-bubble.ts`, `multipart-upload.ts`, `src/lib/clip-recorder.ts`): done, not tried with a real screen, camera or microphone
 
+- Rules in `src/clips.blood`; what is on disk, sending and exporting in `src/clip_files.blood`; windows and the key in
+  `native/Clips.m`; recording in `native/ClipCapture.m`. The rules reach the native part through `Recorder`, which a test replaces.
 - The panel: screen or window with pictures, camera, microphone, computer sound, countdown, title, transcript, Hub. Remembers all
-  but screen and title. For half a second after it appears a press does nothing.
-- ⇧⌘2 opens it, or stops the recording. Pill with time, Pause, Restart, Discard, Stop; menu lines and title; the display stays awake.
+  but screen and title (`clips/choices.json`). For half a second after it appears a press does nothing.
+- ⇧⌘2 opens it, or stops the recording. Only the released app takes the key. Pill with time, Pause, Restart, Discard, Stop; menu
+  lines and title; the display stays awake.
 - Camera bubble while recording, and in the picture once. The app's own windows are never recorded or offered.
-- Every 2 seconds to disk. Quit saves first (`app.hold`). A closed window, Stop Sharing or a full disk ends and saves.
+- Clips are MP4 (H.264 and AAC) now, not WebM: Apple's encoder makes nothing else, and helmd, the pages and the Hub take both. It
+  goes to the disk in whole pieces of two seconds, so what a crash leaves can be played. Before it is sent it is written once more in
+  the usual form, without encoding it again.
+- Quit saves and sends first (`app.hold`). A closed window, Stop Sharing or a full disk ends and saves.
 - Sends to `/api/clips/upload` with an id of its own, so twice makes one; then transcript and Hub; what is left over is sent when
-  helmd is back, and every 5 minutes. The menu counts what isn't sent and opens its folder.
-- Clips today are WebM (VP8 or VP9 with Opus) and helmd, the pages and the export expect that. Apple's encoder makes MP4: **what
-  helmd takes has to be settled first.**
-- `clips.export`: reads the clip from helmd by id, asks where in its own dialog, copies the WebM or runs ffmpeg for MP4 and trims.
+  helmd is back, and every 5 minutes. The menu counts what isn't sent and opens its folder. What Electron's app left in the same
+  folder is sent too.
+- `clips.export`: reads the clip from helmd by id, asks where in its own dialog. macOS itself copies and trims an MP4; everything
+  with WebM needs ffmpeg.
 - `recorder.open` only shows the panel.
+- Not as in Electron's: the microphone is recorded as it is, without Chromium's echo and noise removal.
+- `HELM_CLIPS_PRETEND=1` lets a test build record pictures and a tone it makes itself: `try.ts clip clipcrash clipquit clipsend`.
 
 ### search (`search-panel.ts`, `src/lib/search-*.ts`)
 
