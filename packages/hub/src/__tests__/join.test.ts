@@ -231,7 +231,9 @@ describe("the always-on container", () => {
     expect((await call(hub, "POST", "/api/admin/cloud/hosts", { key: hub.adminKey, body: host })).status).toBe(201);
     await Promise.all([me(), me(), me()]);
     await until(() => hub.store.syncCloud.getCloudPodByUser(sam.userId)?.status === "running");
-    expect(calls).toEqual(["POST /agent/pods/ensure"]);
+    // Whatever an earlier container left there goes first.
+    const started = [`DELETE /agent/pods/${sam.userId}`, "POST /agent/pods/ensure"];
+    expect(calls).toEqual(started);
     expect((await me()).json.cloudPod.status).toBe("running");
 
     expect((await call(hub, "DELETE", `/api/admin/cloud/pods/${sam.userId}`, { key: hub.adminKey })).status).toBe(200);
@@ -244,7 +246,7 @@ describe("the always-on container", () => {
     expect((await fetch(`http://127.0.0.1:${server.port}/pods/me/ws?token=${sam.key}`, { headers: { connection: "Upgrade", upgrade: "websocket" } })).status).toBe(503);
     await Bun.sleep(20);
     expect(hub.store.syncCloud.getCloudPodByUser(sam.userId)).toBeNull();
-    expect(calls).toEqual(["POST /agent/pods/ensure", `DELETE /agent/pods/${sam.userId}`]);
+    expect(calls).toEqual([...started, `DELETE /agent/pods/${sam.userId}`]);
 
     // Until someone asks for it. From then on it is kept running like any other.
     expect((await call(hub, "POST", "/api/cloud/pod/ensure", { key: sam.key, body: {} })).status).toBe(201);
@@ -252,9 +254,10 @@ describe("the always-on container", () => {
     expect(keys()).toHaveLength(1);
   });
 
-  test("a try that left a container behind does not leave it with a key that is over", async () => {
-    // Containers as Docker keeps them: one has the environment it was made with, and starting it again does not change that.
+  /** A server whose containers are kept as Docker keeps them: one has the environment it was made with, and starting it again does not change that. */
+  function startAgent() {
     const containers = new Map<string, { key: string; running: boolean }>();
+    const fail = { run: false, rm: false };
     let made = 0;
     const dir = mkdtempSync(join(tmpdir(), "helm-agent-join-"));
     const agent = createCloudAgentServer({
@@ -263,43 +266,95 @@ describe("the always-on container", () => {
         async ensure({ containerName, hubApiKey }: EnsureContainerInput) {
           const old = containers.get(containerName);
           if (old) { old.running = true; return; }
-          const failed = made++ === 0;
-          containers.set(containerName, { key: hubApiKey, running: !failed });
-          if (failed) throw new Error("docker run failed: port is already allocated");
+          made++;
+          containers.set(containerName, { key: hubApiKey, running: !fail.run });
+          if (fail.run) throw new Error("docker run failed: port is already allocated");
         },
         async restart() {},
         async stop() {},
-        async remove(name) { containers.delete(name); },
+        async remove(name) { if (fail.rm) throw new Error("docker rm failed: device is busy"); containers.delete(name); },
         async inspectStatus(name) { const at = containers.get(name); return at ? at.running ? "running" : "stopped" : "missing"; },
       },
     });
-    const hub = startHub(async (req) => agent.fetch(req));
-    try {
-      const sam = await createUser(hub, "sam@acme.test");
-      await call(hub, "POST", "/api/admin/cloud/hosts", { key: hub.adminKey, body: host });
-      const status = () => hub.store.syncCloud.getCloudPodByUser(sam.userId)?.status;
-      await call(hub, "GET", "/api/me", { key: sam.key });
-      await until(() => status() === "error");
-      const [first] = [...containers.values()].map((each) => each.key);
+    agents.push({ agent, dir });
+    return { agent, containers, fail, made: () => made };
+  }
+  const agents: { agent: ReturnType<typeof createCloudAgentServer>; dir: string }[] = [];
+  afterEach(async () => { for (const { agent, dir } of agents.splice(0)) { await agent.close(); rmSync(dir, { recursive: true, force: true }); } });
 
+  test("a try that left a container behind does not leave it with a key that is over", async () => {
+    const { agent, containers, fail, made } = startAgent();
+    fail.run = true;
+    const hub = startHub(async (req) => agent.fetch(req));
+    const sam = await createUser(hub, "sam@acme.test");
+    await call(hub, "POST", "/api/admin/cloud/hosts", { key: hub.adminKey, body: host });
+    const status = () => hub.store.syncCloud.getCloudPodByUser(sam.userId)?.status;
+    await call(hub, "GET", "/api/me", { key: sam.key });
+    await until(() => status() === "error");
+    const [first] = [...containers.values()].map((each) => each.key);
+
+    fail.run = false;
+    startCloudPod(hub.ctx, hub.store.getUser(sam.userId)!, {}, Date.now() + 11 * 60_000);
+    // A phone that joins at the same moment waits for the same start.
+    expect((await call(hub, "POST", "/api/cloud/pod/ensure", { key: sam.key, body: {} })).status).toBe(200);
+    expect(status()).toBe("running");
+    expect(made()).toBe(2);
+    const [{ key, running }] = [...containers.values()] as [{ key: string; running: boolean }];
+    expect(running).toBe(true);
+    expect((await call(hub, "GET", "/api/me", { key })).status).toBe(200);
+    expect((await call(hub, "GET", "/api/me", { key: first! })).status).toBe(401);
+  });
+
+  test("a container that could not be removed stays on the list and keeps working, until it is replaced or its server is given up", async () => {
+    const { agent, containers, fail } = startAgent();
+    let down = false;
+    const hub = startHub(async (req) => { if (down) throw new Error("Unable to connect"); return agent.fetch(req); });
+    const sam = await createUser(hub, "sam@acme.test");
+    const { id: hostId } = (await call(hub, "POST", "/api/admin/cloud/hosts", { key: hub.adminKey, body: host })).json.host;
+    const ensure = () => call(hub, "POST", "/api/cloud/pod/ensure", { key: sam.key, body: {} });
+    const remove = () => call(hub, "DELETE", `/api/admin/cloud/pods/${sam.userId}`, { key: hub.adminKey });
+    const inside = () => [...containers.values()].map((each) => each.key);
+    const works = async (key: string) => (await call(hub, "GET", "/api/me", { key })).status === 200;
+    expect((await ensure()).status).toBe(201);
+    const [first] = inside();
+
+    for (const why of ["docker rm failed", "Unable to connect"]) {
+      down = why === "Unable to connect";
+      fail.rm = !down;
+      const answer = await remove();
+      expect(answer.status).toBe(502);
+      expect(answer.json.error).toContain("The container was not removed and may still run.");
+      expect(answer.json.error).toContain(why);
+      expect(hub.store.syncCloud.getCloudPodByUser(sam.userId)).toMatchObject({ status: "error", lastError: answer.json.error });
+      expect(await works(first!)).toBe(true);
+      // Nothing brings it back against the admin's wish.
       startCloudPod(hub.ctx, hub.store.getUser(sam.userId)!, {}, Date.now() + 11 * 60_000);
-      // A phone that joins at the same moment waits for the same start.
-      expect((await call(hub, "POST", "/api/cloud/pod/ensure", { key: sam.key, body: {} })).status).toBe(200);
-      expect(status()).toBe("running");
-      expect(made).toBe(2);
-      const [{ key, running }] = [...containers.values()] as [{ key: string; running: boolean }];
-      expect(running).toBe(true);
-      expect((await call(hub, "GET", "/api/me", { key })).status).toBe(200);
-      expect((await call(hub, "GET", "/api/me", { key: first! })).status).toBe(401);
-    } finally {
-      await agent.close();
-      rmSync(dir, { recursive: true, force: true });
+      expect(hub.ctx.ensuringPods.size).toBe(0);
     }
+
+    down = false;
+    expect((await ensure()).json.pod.status).toBe("running");
+    const [second] = inside();
+    expect(inside()).toHaveLength(1);
+    expect([await works(first!), await works(second!)]).toEqual([false, true]);
+
+    // A server that is gone for good can be given up. If it comes back, its old container is not taken for a new one.
+    down = true;
+    expect((await remove()).status).toBe(502);
+    await call(hub, "PATCH", `/api/admin/cloud/hosts/${hostId}`, { key: hub.adminKey, body: { enabled: false } });
+    expect((await remove()).status).toBe(200);
+    expect(hub.store.syncCloud.getCloudPodByUser(sam.userId)).toBeNull();
+    expect(await works(second!)).toBe(false);
+    down = false;
+    await call(hub, "PATCH", `/api/admin/cloud/hosts/${hostId}`, { key: hub.adminKey, body: { enabled: true } });
+    expect((await ensure()).status).toBe(201);
+    expect(inside()).toHaveLength(1);
+    expect(await works(inside()[0]!)).toBe(true);
   });
 
   test("a server that refuses does not hold anyone up, is asked again later, and no key is left behind", async () => {
     let full = true;
-    const hub = startHub(async () => full ? Response.json({ error: "disk full" }, { status: 500 }) : Response.json({ ok: true }));
+    const hub = startHub(async (req) => full && req.method === "POST" ? Response.json({ error: "disk full" }, { status: 500 }) : Response.json({ ok: true }));
     const sam = await createUser(hub, "sam@acme.test");
     await call(hub, "POST", "/api/admin/cloud/hosts", { key: hub.adminKey, body: host });
     expect((await call(hub, "GET", "/api/me", { key: sam.key })).status).toBe(200);

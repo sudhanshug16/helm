@@ -55,10 +55,10 @@ async function startHub() {
   };
   return { hub, url: hub.ctx.publicUrl, link: `${hub.ctx.publicUrl}/join/${token}`, inviteFor, accepted: () => accepted };
 }
-async function computer(): Promise<TestDaemon> {
+async function computer(fetch?: typeof globalThis.fetch): Promise<TestDaemon> {
   const files = mkdtempSync(join(tmpdir(), "helm-join-files-"));
   cleanups.push(() => rmSync(files, { recursive: true, force: true }));
-  const daemon = await startDaemon({ env: { HELM_CLOUD_WORKSPACE_DIR: files } });
+  const daemon = await startDaemon({ env: { HELM_CLOUD_WORKSPACE_DIR: files }, ...(fetch ? { fetch } : {}) });
   cleanups.push(() => daemon.stop());
   return daemon;
 }
@@ -127,6 +127,34 @@ describe("joining a Hub with a link", () => {
     expect(hub.store.getUserByEmail("bob@acme.test")).toBeNull();
     // Sam's own link still works, for example after this computer was signed out.
     expect(await sams.rpc("hub.join", { link: inviteFor("Sam") })).toMatchObject({ connected: true, identity: { email: "sam@acme.test" } });
+  }, 30_000);
+
+  test("another way to write the address of the same Hub does not get around that", async () => {
+    const { link, url, inviteFor, accepted } = await startHub();
+    // One Hub that answers on http and https, at its name with and without the dot.
+    const asked: string[] = [];
+    const sams = await computer(((input: string, init?: RequestInit) => {
+      const at = new URL(input);
+      if (!/^hub\.acme\.test\.?$/.test(at.hostname)) return fetch(input, init);
+      asked.push(at.protocol);
+      return fetch(`${url}${at.pathname.replace(/^\/+/, "/")}${at.search}`, init);
+    }) as typeof fetch);
+    const at = (base: string, to: string) => to.replace(url, base);
+    await sams.rpc("hub.join", { link: at("https://hub.acme.test", link) });
+    const key = sams.daemon.secrets.resolveRef("secret:hub_api_key");
+    const bobs = inviteFor("Bob");
+    const refused = async (to: string, why: string) => {
+      for (const method of ["hub.invite", "hub.join"]) {
+        expect((await sams.rpcRaw(method, { link: to })).body).toMatchObject({ ok: false, error: { code: "conflict", message: expect.stringContaining(why) } });
+      }
+    };
+    for (const base of ["https://hub.acme.test", "https://hub.acme.test.", "https://hub.acme.test/", "https://HUB.acme.test:443"]) await refused(at(base, bobs), "This link is for bob@acme.test");
+    // Not even their own link takes this computer from https to http, and nothing is asked over http.
+    for (const to of [bobs, inviteFor("Sam")]) await refused(at("http://hub.acme.test", to), "This link starts with http://");
+    expect(asked).not.toContain("http:");
+    expect(accepted()).toBe(1);
+    expect(sams.daemon.secrets.resolveRef("secret:hub_api_key")).toBe(key);
+    expect(await sams.rpc("hub.status")).toMatchObject({ url: "https://hub.acme.test", connected: true, identity: { email: "sam@acme.test" } });
   }, 30_000);
 
   test("each computer keeps its own key when they sync, so one can be signed out", async () => {

@@ -193,7 +193,7 @@ function normalizeUrl(url: string): string {
  * git sync of the automation workspace, and LLM / dictation proxy overrides.
  */
 
-/** Host only (never a path or query) for diagnostic logs. */
+/** Host only, never a path or query: for diagnostic logs, and to tell whether two addresses are the same Hub. */
 const hostOf = (url: string): string => {
   try { return new URL(url).host; } catch { return "(invalid url)"; }
 };
@@ -367,13 +367,18 @@ export class HubClient {
 
   /**
    * Who a join link is for. Reading it does not use it up. Refuses a link of another person on the same Hub: this
-   * computer would send them everything it holds, and anyone can put their own link on a page.
+   * computer would send them everything it holds, and anyone can put their own link on a page. The same Hub is the same
+   * host: http, another path or a dot at the end of the name reach it too.
    */
   async readJoinLink(raw: string): Promise<HubInvite & { hubUrl: string }> {
     const link = this.joinLink(raw);
-    const invite = await requestHubJoin(link, HubInviteSchema, { fetch: this.fetchImpl }).catch(joinFailed);
     const account = this.deps.core.settings.get<{ url: string; email: string } | null>(HUB_ACCOUNT_KEY, null);
-    if (account?.url === link.hubUrl && account.email.toLowerCase() !== invite.email.toLowerCase()) {
+    const sameHub = !!account && hostOf(account.url).replace(/\.$/, "") === hostOf(link.hubUrl).replace(/\.$/, "");
+    if (sameHub && account.url.startsWith("https:") && link.hubUrl.startsWith("http:")) {
+      throw new HelmError("conflict", `This link starts with http://, but this Helm reaches ${hostOf(account.url)} over https://. Ask for a new link.`);
+    }
+    const invite = await requestHubJoin(link, HubInviteSchema, { fetch: this.fetchImpl }).catch(joinFailed);
+    if (sameHub && account.email.toLowerCase() !== invite.email.toLowerCase()) {
       throw new HelmError("conflict", `This link is for ${invite.email}, but this Helm holds the chats and secrets of ${account.email}. Ask for a link of your own. If someone else uses this computer too, they need their own user account on it.`);
     }
     return { ...invite, hubUrl: link.hubUrl };

@@ -87,6 +87,20 @@ describe("a join link", () => {
     expect(calls.map(([method]) => method)).toEqual(["hub.invite"]);
   });
 
+  test("of someone else at the same address never looks harmless, and one of the same person says nothing", async () => {
+    const http = "http://hub.acme.test";
+    const { api } = fakeApi({ "hub.invite": { ...invite, hubUrl: http, email: "bob@acme.test" } });
+    const on = status({ configured: true, connected: true, url: invite.hubUrl, identity });
+    useHelmStore.setState({ hubJoinLink: LINK });
+    const { container } = await dom.mount(<JoinHubPanel api={api} status={on} onJoined={() => {}} />);
+    expect(container.textContent).toContain("where you are sam@acme.test. Everything in this Helm goes to bob@acme.test.");
+    await dom.cleanup();
+    useHelmStore.setState({ hubJoinLink: LINK });
+    const own = await dom.mount(<JoinHubPanel api={fakeApi({ "hub.invite": { ...invite, email: "Sam@acme.test" } }).api} status={on} onJoined={() => {}} />);
+    expect(own.container.textContent).toContain("Join Acme");
+    expect(own.container.textContent).not.toContain("Everything in this Helm goes to");
+  });
+
   test("of someone else on the same Hub shows why, and no way to join", async () => {
     const why = "This link is for bob@acme.test, but this Helm holds the chats and secrets of sam@acme.test.";
     const { api } = fakeApi({ "hub.invite": new Error(why) });

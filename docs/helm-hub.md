@@ -38,10 +38,10 @@ Helm Hub does **not** maintain a static model whitelist or require a Hub upgrade
 An admin makes an invite link on the Hub dashboard, under **People**, and sends it. The link opens a page with the right download and a button that opens Helm; Helm asks once and is connected. It then shows what the company set up: AI accounts, connectors to sign in to, habits and skills.
 
 - **Phone:** on a computer that has joined, open **Settings → Helm Hub → Show QR code** and point the phone's camera at it. The code works once, for 10 minutes. The phone works through the person's always-on container.
-- **Always-on container:** starts by itself once an admin has added a server under **Cloud Pods**. One an admin removed stays off until someone asks for it: with **Provision Cloud Pod** in Settings or on the dashboard, or by joining with a phone.
+- **Always-on container:** starts by itself once an admin has added a server under **Cloud Pods**. One an admin removed stays off until someone asks for it: with **Provision Cloud Pod** in Settings or on the dashboard, or by joining with a phone. If the server does not answer, the container stays on the list with an error; disable the server first when it is gone for good.
 - **People** shows who has joined, who is active and what each person spends. It never shows what someone wrote.
 
-Links hold a token that works once, never a key. Every phone, computer and container gets a key of its own, which stays on it. A Helm that already holds one person's chats does not take a link of someone else on the same Hub.
+Links hold a token that works once, never a key. Every phone, computer and container gets a key of its own, which stays on it. A Helm that already holds one person's chats does not take a link of someone else on the same Hub, nor an `http://` link to a Hub it reaches over `https://`.
 
 ### 2. Log in with the `helm` CLI
 

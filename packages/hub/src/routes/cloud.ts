@@ -226,6 +226,13 @@ async function callCloudAgent(
   return { ok: res.ok, status: res.status, json, text };
 }
 
+/** Takes a person's container off a host, with the keys it had. Their files stay. Throws when it may still be there. */
+async function removeContainer(ctx: HubContext, host: StoredCloudHost, userId: string): Promise<void> {
+  const removed = await callCloudAgent(ctx, host, "DELETE", `/agent/pods/${encodeURIComponent(userId)}`);
+  if (!removed.ok && removed.status !== 404) throw new Error(`Cloud host ${host.region} could not remove the container: ${String(removed.json.error ?? `HTTP ${removed.status}`).slice(0, 400)}`);
+  revokeContainerKeys(ctx, userId);
+}
+
 export interface EnsuredPod { pod: StoredCloudPod; provisioned: boolean; host: StoredCloudHost }
 
 interface EnsureOptions {
@@ -292,13 +299,10 @@ async function provisionCloudPod(ctx: HubContext, user: HubUser, opts: EnsureOpt
     .map((p) => ({ slug: p.slug, type: p.type, name: p.name }));
 
   try {
-    // A try that failed or was cut off can leave a container, which would start again with the key of that try. The
-    // container goes first, so that the new one has the new key. The person's files are outside it and stay.
-    if (existing?.status === "error" || existing?.status === "provisioning") {
-      const removed = await callCloudAgent(ctx, host, "DELETE", `/agent/pods/${encodeURIComponent(user.id)}`);
-      if (!removed.ok && removed.status !== 404) throw new Error(`Cloud host ${host.region} could not remove the old container: ${String(removed.json.error ?? `HTTP ${removed.status}`).slice(0, 400)}`);
-      revokeContainerKeys(ctx, user.id);
-    }
+    // The host keeps a container it already has, with the key that one was made with. Unless the Hub knows that container
+    // is good, it goes first: a try that failed, a host that was given up or an earlier removal can have left it there.
+    const good = existing?.hostId === host.id && (existing.status === "running" || existing.status === "stopped");
+    if (!good) await removeContainer(ctx, host, user.id);
     // The container has a key of its own, so it can sync and call Hub `/p/<slug>` by itself.
     const { key: podHubApiKey } = issueApiKey(ctx.store, user.id, `cloud-pod-${host.region}`, undefined, {
       isAdminKey: (candidate) => ctx.auth.isAdminKey(candidate),
@@ -496,12 +500,20 @@ export function cloudRoutes(ctx: HubContext): Hono<HubEnv> {
     const target = resolveProxyTarget(ctx, userId);
     if (!target) return c.json({ error: "cloud pod not found" }, 404);
     try {
-      await callCloudAgent(ctx, target.host, "DELETE", `/agent/pods/${encodeURIComponent(userId)}`);
+      await removeContainer(ctx, target.host, userId);
     } catch (err) {
-      ctx.log(`cloud agent delete warning for ${userId}: ${err instanceof Error ? err.message : String(err)}`);
+      const msg = err instanceof Error ? err.message : String(err);
+      ctx.log(`container of ${userId} was not removed: ${msg}`);
+      // It may still run, so it stays on the list with a key that works. A server that is gone for good would keep it
+      // there forever: once an admin has disabled that server, the container is given up and its keys end.
+      if (target.host.enabled) {
+        const error = `The container was not removed and may still run. Try again, or disable the server first if it is gone for good. (${msg})`;
+        ctx.store.syncCloud.updateCloudPodStatus(userId, "error", { lastError: error });
+        return c.json({ error }, 502);
+      }
+      revokeContainerKeys(ctx, userId);
     }
     ctx.store.syncCloud.deleteCloudPodByUser(userId);
-    revokeContainerKeys(ctx, userId);
     return c.json({ ok: true });
   });
 
