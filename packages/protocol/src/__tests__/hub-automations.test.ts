@@ -20,6 +20,7 @@ import {
 } from "../index";
 
 const identity = {
+  hubId: "hub_1",
   userId: "u_1",
   email: "dev@example.com",
   name: "Dev",

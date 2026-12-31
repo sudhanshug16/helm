@@ -261,7 +261,7 @@ describe("AppSandboxFrame", () => {
 });
 
 const identity = {
-  userId: "usr_1", email: "sam@team.dev", name: "Sam", role: "admin" as const,
+  hubId: "hub_1", userId: "usr_1", email: "sam@team.dev", name: "Sam", role: "admin" as const,
   gitUserRepoUrl: "https://hub.team.dev/git/sam.git", gitOrgRepoUrl: "https://hub.team.dev/git/org.git", allowedProviders: ["anthropic", "openai"], monthlyTokenLimit: 5_000_000,
 };
 const hubStatus: HubStatus = {

@@ -306,6 +306,8 @@ export class HelmDaemon {
   private heartbeatTimer?: ReturnType<typeof setInterval>;
   private retentionTimer?: ReturnType<typeof setInterval>;
   private readonly startedAt = Date.now();
+  /** This start took over a `helm hub login` made while helmd was not running. */
+  private tookCliLogin = false;
   private readonly streamId = crypto.randomUUID();
   private readonly env: Record<string, string | undefined>;
   private acpCache?: { at: number; agents: Promise<AcpAgentInfo[]> };
@@ -624,7 +626,7 @@ export class HelmDaemon {
     this.attachments = new AttachmentStore(persistent ? join(this.config.dataDir, "attachments") : join(tmpdir(), `helm-attachments-${crypto.randomUUID()}`));
     // Zero-config Cloud Pod bootstrap (HELM_HUB_URL + HELM_HUB_API_KEY) or prior `helm hub login` (`<dataDir>/hub-cli.json`).
     if (!this.hubClient.bootstrapFromEnv(env, this.secrets) && persistent) {
-      this.hubClient.bootstrapFromCliCredentials(this.config.dataDir, this.secrets);
+      this.tookCliLogin = this.hubClient.bootstrapFromCliCredentials(this.config.dataDir, this.secrets);
     }
     this.hubSync = new HubSyncRelay({
       core: this.core,
@@ -1215,13 +1217,18 @@ export class HelmDaemon {
     const status = await this.hubClient.join(link, this.config.podName, this.secrets);
     if (!status.connected) return status;
     void this.hubSync.announceMesh().catch(() => undefined);
+    await this.takeCompanyTemplate();
+    return this.hubClient.getStatus();
+  }
+
+  /** What the company set up, right after this pod got on its Hub. */
+  private async takeCompanyTemplate(): Promise<void> {
     try {
       await this.hubTemplateApply();
     } catch (e) {
       // A Hub without a template is fine, and a template that failed can be applied again from Settings.
       this.logger.info("hub template not applied after joining", { error: redactSecrets(errorMessage(e)) });
     }
-    return this.hubClient.getStatus();
   }
 
   /** `hub.template.get`: the org template from Helm Hub plus this pod's live onboarding checklist. */
@@ -1377,6 +1384,7 @@ export class HelmDaemon {
       this.githubPrWatcher.start();
       void this.slack.startSocketMode().catch((e) => this.logger.warn("slack startup failed", { error: errorMessage(e) }));
     }
+    if (this.tookCliLogin) void this.takeCompanyTemplate();
     this.heartbeatTimer = setInterval(() => this.hub.publish({ type: "heartbeat" }), HEARTBEAT_MS);
     this.logger.info("helmd listening", {
       area: "app", urls: this.listeners.map((l) => l.url), advertiseUrl: this.advertisedUrl, podId: this.core.podId, mode: this.mesh.mode,

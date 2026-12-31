@@ -29,7 +29,7 @@ import {
   type HubCloudPod,
   type HubCloudRegionInfo,
   type HubDeviceLink,
-  type HubInvite,
+  type HubInviteForPod,
   type HubJoinLink,
   type HubConfig,
   type HubConfigPatch,
@@ -57,6 +57,9 @@ import { errorMessage, type Logger } from "../util/log";
 export const HUB_DEVICE_ID_KEY = "local.hub.deviceId";
 /** Whose chats and secrets this computer holds: the account it was last connected to. */
 const HUB_ACCOUNT_KEY = "local.hub.account";
+interface HubAccount { hubId: string; url: string; email: string }
+/** The same person on the same Hub. */
+const sameAccount = (a: Omit<HubAccount, "url">, b: Omit<HubAccount, "url">): boolean => a.hubId === b.hubId && a.email.toLowerCase() === b.email.toLowerCase();
 export const HUB_LAST_EVENT_SEQ_KEY = "local.hub.lastEventSeq";
 
 export interface HubProxyOverride {
@@ -193,10 +196,15 @@ function normalizeUrl(url: string): string {
  * git sync of the automation workspace, and LLM / dictation proxy overrides.
  */
 
-/** Host only, never a path or query: for diagnostic logs, and to tell whether two addresses are the same Hub. */
+/** Host only, never a path or query: for messages and diagnostic logs. */
 const hostOf = (url: string): string => {
   try { return new URL(url).host; } catch { return "(invalid url)"; }
 };
+/** A Hub answers at several ports, and with a dot at the end of its name too. */
+const nameOf = (url: string): string => {
+  try { return new URL(url).hostname.replace(/\.$/, ""); } catch { return ""; }
+};
+
 export class HubClient {
   private readonly fetchImpl: typeof fetch;
   private readonly now: () => number;
@@ -294,7 +302,8 @@ export class HubClient {
 
   /**
    * Auto-bootstrap Hub from `<dataDir>/hub-cli.json` (written by `helm hub login`) when Hub has
-   * never been configured on this pod yet. Never overrides an existing or explicitly disabled config.
+   * never been configured on this pod yet. Never overrides an existing or explicitly disabled config, and never gives
+   * what this pod holds of one account to another one.
    */
   bootstrapFromCliCredentials(
     dataDir: string,
@@ -305,10 +314,15 @@ export class HubClient {
     const file = join(dataDir, "hub-cli.json");
     if (!existsSync(file)) return false;
     try {
-      const raw = JSON.parse(readFileSync(file, "utf8")) as { url?: unknown; apiKey?: unknown } | null;
+      const raw = JSON.parse(readFileSync(file, "utf8")) as { url?: unknown; apiKey?: unknown; account?: Partial<HubAccount> } | null;
       const url = typeof raw?.url === "string" ? raw.url.trim() : "";
       const apiKey = typeof raw?.apiKey === "string" ? raw.apiKey.trim() : "";
       if (!url || !apiKey) return false;
+      const holds = this.savedAccount();
+      if (holds && !sameAccount(holds, { hubId: raw?.account?.hubId ?? "", email: raw?.account?.email ?? "" })) {
+        this.deps.logger?.warn("`helm hub login` not taken over: it is for another account than the chats here. Join with a new link while helmd runs", { area: "hub", host: hostOf(url) });
+        return false;
+      }
       const secretName = (cur.apiKeyRef || DEFAULT_HUB_API_KEY_REF).replace(/^secret:/, "") || "hub_api_key";
       secretWriter.set(secretName, apiKey);
       const next = mergeHubConfig(cur, {
@@ -365,31 +379,50 @@ export class HubClient {
 
   /* ------------------------------ joining ------------------------------ */
 
+  private savedAccount(): HubAccount | null {
+    return this.deps.core.settings.get<HubAccount | null>(HUB_ACCOUNT_KEY, null);
+  }
+
+  private saveAccount(account: HubAccount): void {
+    if (!Bun.deepEquals(this.savedAccount(), account)) this.deps.core.settings.set(HUB_ACCOUNT_KEY, account);
+  }
+
   /**
-   * Who a join link is for. Reading it does not use it up. Refuses a link of another person on the same Hub: this
-   * computer would send them everything it holds, and anyone can put their own link on a page. The same Hub is the same
-   * host: http, another path or a dot at the end of the name reach it too.
+   * Who a join link is for, and which account this computer would leave. Reading it does not use it up. Refuses a link
+   * of another person on the same Hub: this computer would send them everything it holds, and anyone can put their own
+   * link on a page. The Hub says which one it is, since it can be reached at many addresses.
    */
-  async readJoinLink(raw: string): Promise<HubInvite & { hubUrl: string }> {
+  async readJoinLink(raw: string): Promise<HubInviteForPod> {
     const link = this.joinLink(raw);
-    const account = this.deps.core.settings.get<{ url: string; email: string } | null>(HUB_ACCOUNT_KEY, null);
-    const sameHub = !!account && hostOf(account.url).replace(/\.$/, "") === hostOf(link.hubUrl).replace(/\.$/, "");
-    if (sameHub && account.url.startsWith("https:") && link.hubUrl.startsWith("http:")) {
-      throw new HelmError("conflict", `This link starts with http://, but this Helm reaches ${hostOf(account.url)} over https://. Ask for a new link.`);
-    }
+    if (!this.savedAccount()) await this.refreshIdentity();
+    const { url } = this.getConfig();
+    // Without an answer from its Hub yet, this computer knows only where that is.
+    const account = this.savedAccount() ?? (url ? { hubId: "", url, email: "" } : null);
+    const refuseHttp = () => {
+      if (account?.url.startsWith("https:") && link.hubUrl.startsWith("http:")) {
+        throw new HelmError("conflict", `This link starts with http://, but this Helm reaches ${hostOf(account.url)} over https://. Ask for a new link.`);
+      }
+    };
+    // Before anything is asked over http.
+    if (account && nameOf(account.url) === nameOf(link.hubUrl)) refuseHttp();
     const invite = await requestHubJoin(link, HubInviteSchema, { fetch: this.fetchImpl }).catch(joinFailed);
-    if (sameHub && account.email.toLowerCase() !== invite.email.toLowerCase()) {
-      throw new HelmError("conflict", `This link is for ${invite.email}, but this Helm holds the chats and secrets of ${account.email}. Ask for a link of your own. If someone else uses this computer too, they need their own user account on it.`);
+    if (account?.hubId === invite.hubId) {
+      if (!sameAccount(account, invite)) {
+        throw new HelmError("conflict", `This link is for ${invite.email}, but this Helm holds the chats and secrets of ${account.email}. Ask for a link of your own. If someone else uses this computer too, they need their own user account on it.`);
+      }
+      refuseHttp();
     }
-    return { ...invite, hubUrl: link.hubUrl };
+    return { ...invite, hubUrl: link.hubUrl, leaves: account && !sameAccount(account, invite) ? { url: account.url, email: account.email } : null };
   }
 
   /** Trades a join link for a key of this computer, and connects with it. */
   async join(raw: string, deviceName: string, secretWriter: { set(name: string, value: string): unknown }): Promise<HubStatus> {
-    await this.readJoinLink(raw);
+    const { hubId, email } = await this.readJoinLink(raw);
     const link = this.joinLink(raw);
     const { key } = await requestHubJoin(link, HubInviteAcceptedSchema, { accept: { deviceName: deviceName.slice(0, 80) }, fetch: this.fetchImpl }).catch(joinFailed);
     secretWriter.set(DEFAULT_HUB_API_KEY_REF.replace(/^secret:/, ""), key);
+    // Now, not at the first connection: a Hub that does not answer at once has this computer all the same.
+    this.saveAccount({ hubId, url: link.hubUrl, email });
     // The address the person saw and agreed to, which just answered, not the one the reply names.
     return this.configure({ url: link.hubUrl, apiKeyRef: DEFAULT_HUB_API_KEY_REF, enabled: true });
   }
@@ -477,8 +510,7 @@ export class HubClient {
       this.identityCache = HubIdentitySchema.parse(await this.request<unknown>(base, "/api/me"));
       this.connected = true;
       this.lastError = null;
-      const account = { url: base.url, email: this.identityCache.email };
-      if (!Bun.deepEquals(this.deps.core.settings.get(HUB_ACCOUNT_KEY, null), account)) this.deps.core.settings.set(HUB_ACCOUNT_KEY, account);
+      this.saveAccount({ hubId: this.identityCache.hubId, url: base.url, email: this.identityCache.email });
       if (!wasConnected) this.deps.logger?.info("hub connected", { area: "hub", host: hostOf(base.url) });
     } catch (e) {
       this.connected = false;

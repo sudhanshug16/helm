@@ -17,7 +17,7 @@ function fakeHub(container: () => Response) {
     calls.push({ path, method: init.method ?? "GET", auth: new Headers(init.headers).get("authorization"), body: init.body ? JSON.parse(String(init.body)) : undefined });
     if (path === "/api/cloud/pod/ensure") return container();
     if (used || !path.startsWith(`/api/device-links/${TOKEN}`)) return Response.json({ error: "gone" }, { status: 404 });
-    if (init.method !== "POST") return Response.json({ hubName: "Acme", name: "Sam", email: "sam@acme.test", expiresAt: "2099-01-01T00:00:00.000Z" });
+    if (init.method !== "POST") return Response.json({ hubId: "hub_1", hubName: "Acme", name: "Sam", email: "sam@acme.test", expiresAt: "2099-01-01T00:00:00.000Z" });
     used = true;
     return Response.json({ hubUrl: "https://hub.acme.test", key: "hk_phone" });
   }) as unknown as typeof fetch;

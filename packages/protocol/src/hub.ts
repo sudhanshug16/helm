@@ -79,6 +79,8 @@ export type HubRole = z.infer<typeof HubRoleSchema>;
 
 /** Who this pod is on the hub, returned by the hub's `whoami`. */
 export const HubIdentitySchema = z.object({
+  /** Made once by each Hub: one Hub can have many addresses. */
+  hubId: z.string().min(1),
   userId: z.string().min(1),
   email: z.string(),
   name: z.string(),

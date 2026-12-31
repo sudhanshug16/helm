@@ -10,12 +10,22 @@ import { z } from "zod";
  * Both answer the same: `GET` says who the link is for, `POST …/accept` gives the key.
  */
 export const HubInviteSchema = z.object({
+  /** Which Hub this is, whatever address the link has. The same as `HubIdentity.hubId`. */
+  hubId: z.string().min(1),
   hubName: z.string().min(1),
   name: z.string(),
   email: z.string(),
   expiresAt: z.string(),
 });
 export type HubInvite = z.infer<typeof HubInviteSchema>;
+
+/** An invite as `hub.invite` answers it. */
+export const HubInviteForPodSchema = HubInviteSchema.extend({
+  hubUrl: z.string(),
+  /** The account this computer holds the chats and secrets of, when joining gives them to another one. No email: not known. */
+  leaves: z.object({ url: z.string(), email: z.string() }).nullable(),
+});
+export type HubInviteForPod = z.infer<typeof HubInviteForPodSchema>;
 
 export const HubInviteAcceptInputSchema = z.object({ deviceName: z.string().trim().min(1).max(80) });
 export const HubInviteAcceptedSchema = z.object({ hubUrl: z.string().min(1), key: z.string().min(1) });

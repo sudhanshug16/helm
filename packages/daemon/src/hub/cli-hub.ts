@@ -4,7 +4,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
-import { HUB_SETTING_KEY, HubInviteAcceptedSchema, parseHubJoinLink, requestHubJoin } from "@helm/protocol";
+import { HUB_SETTING_KEY, HubInviteAcceptedSchema, HubInviteForPodSchema, parseHubJoinLink, requestHubJoin, type HubJoinLink } from "@helm/protocol";
 import { HELMD_VERSION, httpUrl, localConnectHost, resolveConfig, writePrivateJson } from "../config";
 import { SecretStore } from "../secrets";
 import {
@@ -138,7 +138,7 @@ Environment:
 export const HUB_HELP = `helm hub — Connect to Helm Hub, manage providers/OAuth & local coding CLIs
 
 Usage:
-  helm hub login <invite link> [--no-daemon-sync]
+  helm hub login <invite link> [--yes] [--no-daemon-sync]
   helm hub login --url <url> --key <key> [--admin-key <key>] [--no-daemon-sync]
   helm hub status
   helm hub providers [--stats]
@@ -162,6 +162,8 @@ export interface HubCliCredentials {
   url: string;
   apiKey?: string;
   adminKey?: string;
+  /** Whose key `apiKey` is, so that helmd does not take it over when it holds the chats of someone else. */
+  account?: { hubId: string; email: string };
   updatedAt: string;
 }
 
@@ -192,6 +194,7 @@ interface BudgetWindow {
 }
 
 interface HubMeResponse {
+  hubId?: string;
   user?: {
     id?: string;
     userId?: string;
@@ -343,6 +346,7 @@ export function readStoredHubCliCredentials(deps: HubCliDeps = {}): HubCliCreden
       url: normalizeHubUrl(raw.url),
       ...(typeof raw.apiKey === "string" && raw.apiKey.trim() ? { apiKey: raw.apiKey.trim() } : {}),
       ...(typeof raw.adminKey === "string" && raw.adminKey.trim() ? { adminKey: raw.adminKey.trim() } : {}),
+      ...(raw.account ? { account: raw.account } : {}),
       updatedAt: typeof raw.updatedAt === "string" ? raw.updatedAt : "",
     };
   } catch {
@@ -356,6 +360,7 @@ export function saveHubCliCredentials(creds: HubCliCredentials, deps: HubCliDeps
     url: normalizeHubUrl(creds.url),
     ...(creds.apiKey ? { apiKey: creds.apiKey } : {}),
     ...(creds.adminKey ? { adminKey: creds.adminKey } : {}),
+    ...(creds.account ? { account: creds.account } : {}),
     updatedAt: creds.updatedAt,
   });
   return file;
@@ -537,7 +542,7 @@ function extractHttpErrorMessage(body: unknown): string | undefined {
   return undefined;
 }
 
-type DaemonAnswer = { ok?: boolean; error?: { code?: string; message?: string } };
+type DaemonAnswer = { ok?: boolean; result?: unknown; error?: { code?: string; message?: string } };
 
 /** Calls the helmd of this computer. Undefined when there is none, or it does not answer. */
 async function askLocalDaemon(deps: HubCliDeps, method: string, params: Record<string, unknown>, timeoutMs = 2500): Promise<DaemonAnswer | undefined> {
@@ -573,6 +578,27 @@ async function syncToLocalDaemon(url: string, apiKey: string, deps: HubCliDeps):
   if (!(await askLocalDaemon(deps, "secrets.set", { name: "hub_api_key", value: apiKey }))?.ok) return "skipped";
   const configured = await askLocalDaemon(deps, "hub.configure", { config: { url: normalizeHubUrl(url), apiKeyRef: "secret:hub_api_key", enabled: true } });
   return configured?.ok ? "synced" : "skipped";
+}
+
+/**
+ * Lets the helmd of this computer join, which checks whose chats it holds and takes what the company set up. False when
+ * no helmd answers; the link is not used then.
+ */
+async function joinWithLocalDaemon(link: HubJoinLink, yes: boolean, deps: HubCliDeps): Promise<boolean> {
+  const read = await askLocalDaemon(deps, "hub.invite", { link: link.link }, 45_000);
+  if (!read) return false;
+  if (!read.ok) throw new Error(read.error?.message ?? "Helm on this computer did not take the link.");
+  const { email, leaves } = HubInviteForPodSchema.parse(read.result);
+  if (leaves && !yes) {
+    const warning = `This computer leaves ${new URL(leaves.url).host}${leaves.email && `, where you are ${leaves.email}`}. Everything in Helm on this computer goes to ${email}.`;
+    if (!deps.promptLine && !process.stdin.isTTY) throw new Error(`${warning} Nothing was changed. Add --yes if you want this.`);
+    const answer = await (deps.promptLine ?? defaultPromptLine)(`${warning} Go on? (yes/no) `);
+    if (!/^y(es)?$/i.test(answer.trim())) throw new Error("Nothing was changed.");
+  }
+  const joined = await askLocalDaemon(deps, "hub.join", { link: link.link }, 120_000);
+  if (!joined) throw new Error("Helm on this computer did not answer in time. It may have joined: see Settings, Helm Hub.");
+  if (!joined.ok) throw new Error(joined.error?.message ?? "Helm on this computer could not join.");
+  return true;
 }
 
 /* ----------------------------- Arg Parsing ----------------------------- */
@@ -858,7 +884,7 @@ function waitForLoopbackCallback(opts: {
 async function cmdLogin(args: string[], deps: HubCliDeps, out: (s: string) => void): Promise<number> {
   const { positional, flags } = parseArgs(args);
   if (boolFlag(flags, "--help")) {
-    out("Usage: helm hub login <invite link>\n       helm hub login --url <url> --key <key> [--admin-key <key>] [--no-daemon-sync]");
+    out("Usage: helm hub login <invite link> [--yes] [--no-daemon-sync]\n       helm hub login --url <url> --key <key> [--admin-key <key>] [--no-daemon-sync]");
     return 0;
   }
 
@@ -866,17 +892,21 @@ async function cmdLogin(args: string[], deps: HubCliDeps, out: (s: string) => vo
   let rawUrl = stringFlag(flags, "--url") ?? positional[0];
   let key = stringFlag(flags, "--key", "--api-key") ?? positional[1];
   let adminKey = stringFlag(flags, "--admin-key");
+  let joinedByDaemon = false;
 
   if (!rawUrl) throw new Error("Give the invite link you were sent: helm hub login <invite link>");
   const invite = parseHubJoinLink(rawUrl);
   if (invite) {
     if (key || adminKey) throw new Error("An invite link needs no key.");
-    if (!boolFlag(flags, "--no-daemon-sync")) {
-      // Before the link is used up: Helm on this computer may hold the chats of someone else.
-      const { error } = (await askLocalDaemon(deps, "hub.invite", { link: invite.link }, 25_000)) ?? {};
-      if (error?.code === "conflict") throw new Error(error.message);
+    joinedByDaemon = !boolFlag(flags, "--no-daemon-sync") && await joinWithLocalDaemon(invite, boolFlag(flags, "--yes"), deps);
+    if (joinedByDaemon) {
+      out("Helm on this computer has joined. What your company set up, and what is left for you to do, is in Settings, Helm Hub.");
+      // One key per computer: this command uses the one helmd got.
+      key = (await readLocalDaemonHubFallback(deps)).apiKey;
+      if (!key) return 0;
+    } else {
+      key = (await requestHubJoin(invite, HubInviteAcceptedSchema, { accept: { deviceName: hostname().slice(0, 80) || "Computer" }, fetch: fetchImpl })).key;
     }
-    key = (await requestHubJoin(invite, HubInviteAcceptedSchema, { accept: { deviceName: hostname().slice(0, 80) || "Computer" }, fetch: fetchImpl })).key;
     rawUrl = invite.hubUrl;
   }
   let parsedUrl: URL;
@@ -902,6 +932,7 @@ async function cmdLogin(args: string[], deps: HubCliDeps, out: (s: string) => vo
 
   let verifiedUserSummary: string | undefined;
   let verifiedAdminSummary: string | undefined;
+  let account: HubCliCredentials["account"];
 
   if (key) {
     const me = await hubRequest<HubMeResponse>(hubUrl, "/api/me", { key, fetchImpl });
@@ -909,6 +940,7 @@ async function cmdLogin(args: string[], deps: HubCliDeps, out: (s: string) => vo
     const email = u.email ?? "";
     const name = u.name ?? "";
     const role = u.role ?? "member";
+    if (me.data.hubId && email) account = { hubId: me.data.hubId, email };
     verifiedUserSummary = name && email ? `${name} <${email}> (${role})` : email || `${role}`;
   }
 
@@ -921,7 +953,7 @@ async function cmdLogin(args: string[], deps: HubCliDeps, out: (s: string) => vo
   const sameHub = existing?.url === hubUrl;
   const nextCreds: HubCliCredentials = {
     url: hubUrl,
-    ...(key ? { apiKey: key } : sameHub && existing?.apiKey ? { apiKey: existing.apiKey } : {}),
+    ...(key ? { apiKey: key, account } : sameHub && existing?.apiKey ? { apiKey: existing.apiKey, account: existing.account } : {}),
     ...(adminKey ? { adminKey } : sameHub && existing?.adminKey ? { adminKey: existing.adminKey } : {}),
     updatedAt: (deps.now?.() ?? new Date()).toISOString(),
   };
@@ -932,7 +964,10 @@ async function cmdLogin(args: string[], deps: HubCliDeps, out: (s: string) => vo
   if (verifiedAdminSummary) out(`  Admin: ${verifiedAdminSummary}`);
   out(`  Saved: ${savedPath} (mode 0600)`);
 
-  if (key && !boolFlag(flags, "--no-daemon-sync")) {
+  if (invite) {
+    // A link never goes to helmd by another way than `hub.join`, which checks whose chats it holds.
+    if (!joinedByDaemon) out("  Helm is not connected on this computer yet. It connects when helmd starts, unless it is on a Hub or holds the chats of another account: then ask for a new link and run this again while helmd runs.");
+  } else if (key && !boolFlag(flags, "--no-daemon-sync")) {
     const syncState = await syncToLocalDaemon(hubUrl, key, deps);
     if (syncState === "synced") {
       out("  Daemon: synced Hub configuration to local helmd.");

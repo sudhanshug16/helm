@@ -40,7 +40,7 @@ afterEach(async () => {
 
 const TOKEN = "inviteToken_0123456789";
 /** `GET /api/invites/:token` as the accounts side answers it. */
-function pageWith(hub: HubServer, answer: () => Response = () => Response.json({ hubName: "Acme <Hub>", name: "Sam", email: "sam@acme.test", expiresAt: new Date(Date.now() + 3 * 86_400_000).toISOString() })) {
+function pageWith(hub: HubServer, answer: () => Response = () => Response.json({ hubId: "hub_1", hubName: "Acme <Hub>", name: "Sam", email: "sam@acme.test", expiresAt: new Date(Date.now() + 3 * 86_400_000).toISOString() })) {
   const asked: Request[] = [];
   const app = new Hono<HubEnv>().route("/", joinRoutes(hub.ctx, (req) => { asked.push(req); return answer(); }));
   return { asked, get: (path: string, ua = UA.mac) => app.request(path, { headers: { "user-agent": ua, "cf-connecting-ip": "203.0.113.9" } }) };
@@ -127,6 +127,32 @@ describe("a link for another device", () => {
       expect((await call(hub, method, path, method === "POST" ? { body: { deviceName: "Thief" } } : {})).status).toBe(404);
     }
     expect((await call(hub, "GET", new URL(url).pathname)).status).toBe(404);
+  });
+
+  test("ends with the device that made it", async () => {
+    const hub = startHub();
+    const sam = await createUser(hub, "sam@acme.test");
+    const { apiPath } = parseHubJoinLink((await call(hub, "POST", "/api/me/device-links", { key: sam.key })).json.url)!;
+    const own = hub.store.listKeys(sam.userId)[0]!;
+    issueApiKey(hub.store, sam.userId, "Another device");
+    expect((await call(hub, "GET", apiPath)).status).toBe(200);
+    hub.store.revokeKey(own.id);
+    expect((await call(hub, "GET", apiPath)).status).toBe(404);
+    expect((await call(hub, "POST", `${apiPath}/accept`, { body: { deviceName: "Thief" } })).status).toBe(404);
+  });
+
+  test("and the person's own account name the same Hub, and another Hub is another one", async () => {
+    const ids: string[][] = [];
+    for (const hub of [startHub(), startHub()]) {
+      const sam = await createUser(hub, "sam@acme.test");
+      const me = async () => (await call(hub, "GET", "/api/me", { key: sam.key })).json.hubId as string;
+      const { apiPath } = parseHubJoinLink((await call(hub, "POST", "/api/me/device-links", { key: sam.key })).json.url)!;
+      ids.push([await me(), (await call(hub, "GET", apiPath)).json.hubId, await me()]);
+    }
+    expect(ids[0]![0]).toStartWith("hub_");
+    expect(new Set(ids[0]).size).toBe(1);
+    expect(new Set(ids[1]).size).toBe(1);
+    expect(ids[0]![0]).not.toBe(ids[1]![0]!);
   });
 
   test("a new link ends the one before, and a disabled person's link is dead", async () => {

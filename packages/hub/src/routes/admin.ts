@@ -17,6 +17,7 @@ import {
   gitOrgRepoUrl,
   gitUserRepoUrl,
   HUB_VERSION,
+  hubId,
   intParam,
   parseJsonBody,
   PROXY_PROVIDERS,
@@ -97,6 +98,7 @@ export function adminRoutes(ctx: HubContext): Hono<HubEnv> {
     const cloudPod = storedPod ? ctx.store.syncCloud.sanitizeCloudPod(storedPod, ctx.publicUrl) : null;
     const preferredRegion = ctx.store.syncCloud.getUserPreferredRegion(user.id);
     const identity = HubIdentitySchema.parse({
+      hubId: hubId(ctx),
       userId: user.id,
       email: user.email,
       name: user.name,

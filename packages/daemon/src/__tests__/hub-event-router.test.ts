@@ -409,6 +409,7 @@ describe("Helm Hub durable event router & hub.webhooks.* RPCs", () => {
         if (u.pathname === "/api/me") {
           return new Response(
             JSON.stringify({
+              hubId: "hub_1",
               userId: "u1",
               email: "a@b.c",
               name: "A",

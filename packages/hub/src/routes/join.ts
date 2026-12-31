@@ -3,7 +3,7 @@ import { HubInviteAcceptInputSchema, HubInviteSchema, helmJoinUri, type HubInvit
 import { Hono, type Context } from "hono";
 import { issueApiKey, requireUser, sha256Hex, type HubEnv } from "../auth";
 import { CONTAINER_KEY } from "../cloud-start";
-import { parseJsonBody, type HubContext } from "../context";
+import { hubId, parseJsonBody, type HubContext } from "../context";
 import { createDownloads, systemOf } from "../downloads";
 import { joinPageHtml } from "../join-page";
 
@@ -44,22 +44,24 @@ export function joinRoutes(ctx: HubContext, ask: (req: Request) => Response | Pr
   app.get("/download/:system", async (c) => c.redirect(await download(c.req.param("system"))));
 
   /* Another device of the same person. Kept in memory: a link lives for minutes, and a person has one at a time. */
-  const links = new Map<string, { userId: string; expiresAt: number }>();
+  const links = new Map<string, { userId: string; keyId: string; expiresAt: number }>();
   const linkFor = (token: string) => {
     const hash = sha256Hex(token);
     const found = links.get(hash);
     const user = found && found.expiresAt > Date.now() ? ctx.store.getUser(found.userId) : null;
-    return found && user && !user.disabled ? { hash, user, expiresAt: found.expiresAt } : undefined;
+    // The link ends with the device that made it.
+    const signedOut = !found || ctx.store.getApiKey(found.keyId)?.revokedAt !== null;
+    return found && !signedOut && user && !user.disabled ? { hash, user, expiresAt: found.expiresAt } : undefined;
   };
   const gone = (c: Context) => c.json({ error: "this link no longer works" }, 404);
 
   app.post("/api/me/device-links", ctx.auth.requireAuth(), (c) => {
-    const user = requireUser(c);
-    if (user instanceof Response) return user;
+    const user = requireUser(c), principal = c.get("principal");
+    if (user instanceof Response || principal.kind !== "user") return user as Response;
     for (const [hash, link] of links) if (link.userId === user.id || link.expiresAt <= Date.now()) links.delete(hash);
     const token = randomBytes(24).toString("base64url");
     const expiresAt = Date.now() + DEVICE_LINK_MS;
-    links.set(sha256Hex(token), { userId: user.id, expiresAt });
+    links.set(sha256Hex(token), { userId: user.id, keyId: principal.keyId, expiresAt });
     c.header("Cache-Control", "no-store");
     return c.json({ url: `${ctx.publicUrl}/join/device/${token}`, expiresAt: new Date(expiresAt).toISOString() }, 201);
   });
@@ -68,7 +70,7 @@ export function joinRoutes(ctx: HubContext, ask: (req: Request) => Response | Pr
     const link = linkFor(c.req.param("token"));
     c.header("Cache-Control", "no-store");
     if (!link) return gone(c);
-    return c.json({ hubName: hubName(ctx), name: link.user.name, email: link.user.email, expiresAt: new Date(link.expiresAt).toISOString() } satisfies HubInvite);
+    return c.json({ hubId: hubId(ctx), hubName: hubName(ctx), name: link.user.name, email: link.user.email, expiresAt: new Date(link.expiresAt).toISOString() } satisfies HubInvite);
   });
 
   app.post("/api/device-links/:token/accept", async (c) => {

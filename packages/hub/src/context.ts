@@ -71,6 +71,15 @@ export function getOAuthSessions(ctx: HubContext, nowMs: number = Date.now()): M
   return ctx.oauthSessions;
 }
 
+/** Tells this Hub from any other one, at whatever address it is reached. Made the first time someone asks. */
+export function hubId(ctx: HubContext): string {
+  const stored = ctx.store.getSetting<string>("hub_id")?.value;
+  if (stored) return stored;
+  const id = `hub_${crypto.randomUUID()}`;
+  ctx.store.setSetting("hub_id", id);
+  return id;
+}
+
 export const gitUserRepoUrl = (ctx: HubContext, userId: string): string => `${ctx.publicUrl}/git/users/${userId}.git`;
 export const gitOrgRepoUrl = (ctx: HubContext): string => `${ctx.publicUrl}/git/org/shared.git`;
 

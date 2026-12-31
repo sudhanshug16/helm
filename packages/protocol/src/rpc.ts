@@ -35,7 +35,7 @@ import {
   IssueStatusSchema,
   AutomationRunStatusSchema,
 } from "./hub";
-import { HubDeviceLinkSchema, HubInviteSchema } from "./hub-join";
+import { HubDeviceLinkSchema, HubInviteForPodSchema } from "./hub-join";
 import {
   AutomationIdSchema,
   AutomationKindSchema,
@@ -668,7 +668,7 @@ export const DaemonSystemMethods = {
   ),
   "hub.invite": method(
     z.object({ link: z.string().trim().min(1).max(2_048) }),
-    HubInviteSchema.extend({ hubUrl: z.string() }),
+    HubInviteForPodSchema,
     "Read who a Helm Hub join link is for. Does not use the link up.",
   ),
   "hub.join": method(

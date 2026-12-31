@@ -21,7 +21,7 @@ const status = (over: Partial<HubStatus> = {}): HubStatus => ({
   configured: false, connected: false, url: "", identity: null, lastSyncAt: null, lastEventPollAt: null, queuedEventsProcessed: 0, error: null, config: HubConfigSchema.parse({}), ...over,
 });
 const identity = {
-  userId: "usr_1", email: "sam@acme.test", name: "Sam", role: "member" as const, gitUserRepoUrl: "", gitOrgRepoUrl: "", allowedProviders: [],
+  hubId: "hub_1",  userId: "usr_1", email: "sam@acme.test", name: "Sam", role: "member" as const, gitUserRepoUrl: "", gitOrgRepoUrl: "", allowedProviders: [],
 };
 function fakeApi(answers: Record<string, unknown>) {
   const calls: [string, unknown][] = [];
@@ -33,7 +33,7 @@ function fakeApi(answers: Record<string, unknown>) {
   }) as unknown as CallSystemFn;
   return { api: hubAutomationsApi(callSystem), calls };
 }
-const invite = { hubName: "Acme", name: "Sam", email: "sam@acme.test", expiresAt: "2099-01-01T00:00:00.000Z", hubUrl: "https://hub.acme.test" };
+const invite = { hubId: "hub_1", leaves: null, hubName: "Acme", name: "Sam", email: "sam@acme.test", expiresAt: "2099-01-01T00:00:00.000Z", hubUrl: "https://hub.acme.test" };
 
 describe("a join link", () => {
   test("is a deep link the app takes, and nothing else on helm://join is", () => {
@@ -77,28 +77,27 @@ describe("a join link", () => {
   });
 
   test("on a computer that is on another Hub it says what it leaves, and Cancel keeps everything", async () => {
-    const { api, calls } = fakeApi({ "hub.invite": invite });
-    const on = status({ configured: true, connected: true, url: "https://old.example", identity: { ...identity, email: "sam@home.example" } });
+    const { api, calls } = fakeApi({ "hub.invite": { ...invite, leaves: { url: "https://old.example", email: "sam@home.example" } } });
     useHelmStore.setState({ hubJoinLink: LINK });
-    const { container } = await dom.mount(<JoinHubPanel api={api} status={on} onJoined={() => {}} />);
+    // Also when the old Hub does not answer and the status names nobody.
+    const { container } = await dom.mount(<JoinHubPanel api={api} status={status({ configured: true, url: "https://old.example" })} onJoined={() => {}} />);
     expect(container.textContent).toContain("This computer leaves old.example, where you are sam@home.example. Everything in this Helm goes to sam@acme.test.");
     await click(button(container, "Cancel"));
     expect(container.textContent).toBe("");
     expect(calls.map(([method]) => method)).toEqual(["hub.invite"]);
   });
 
-  test("of someone else at the same address never looks harmless, and one of the same person says nothing", async () => {
-    const http = "http://hub.acme.test";
-    const { api } = fakeApi({ "hub.invite": { ...invite, hubUrl: http, email: "bob@acme.test" } });
-    const on = status({ configured: true, connected: true, url: invite.hubUrl, identity });
+  test("of the same person at another address of the Hub says nothing of leaving, and a Hub that never answered is named", async () => {
+    const on = status({ configured: true, connected: true, url: "https://hub.acme.test:8443", identity });
     useHelmStore.setState({ hubJoinLink: LINK });
-    const { container } = await dom.mount(<JoinHubPanel api={api} status={on} onJoined={() => {}} />);
-    expect(container.textContent).toContain("where you are sam@acme.test. Everything in this Helm goes to bob@acme.test.");
+    const own = await dom.mount(<JoinHubPanel api={fakeApi({ "hub.invite": invite }).api} status={on} onJoined={() => {}} />);
+    expect(own.container.textContent).toContain("Join Acme");
+    expect(own.container.textContent).not.toContain("This computer leaves");
     await dom.cleanup();
     useHelmStore.setState({ hubJoinLink: LINK });
-    const own = await dom.mount(<JoinHubPanel api={fakeApi({ "hub.invite": { ...invite, email: "Sam@acme.test" } }).api} status={on} onJoined={() => {}} />);
-    expect(own.container.textContent).toContain("Join Acme");
-    expect(own.container.textContent).not.toContain("Everything in this Helm goes to");
+    const { api } = fakeApi({ "hub.invite": { ...invite, leaves: { url: "https://old.example", email: "" } } });
+    const { container } = await dom.mount(<JoinHubPanel api={api} status={on} onJoined={() => {}} />);
+    expect(container.textContent).toContain("This computer leaves old.example. Everything in this Helm goes to sam@acme.test.");
   });
 
   test("of someone else on the same Hub shows why, and no way to join", async () => {
@@ -142,8 +141,14 @@ describe("what the company set up", () => {
   });
   const region = { region: "ap-south-1", label: "Mumbai", availableSlots: 3 };
 
+  test("the AI accounts are done only when Helm uses them", () => {
+    const item = (proxyLlm: boolean) => companyItems({ agents: ["Claude Team"], template: null, appliedVersion: null, status: status({ config: HubConfigSchema.parse({ proxyLlm }) }) })[0];
+    expect(item(true)).toMatchObject({ done: true, detail: "From your company, through the Hub" });
+    expect(item(false)).toMatchObject({ done: false, detail: expect.stringContaining("Turn on") });
+  });
+
   test("names agents, habits, skills and the container", () => {
-    const items = companyItems({ agents: ["Claude Team", "Codex"], template, appliedVersion: "1.0.0", status: status({ identity: { ...identity, cloudPod: null, availableRegions: [region] as never } }) });
+    const items = companyItems({ agents: ["Claude Team", "Codex"], template, appliedVersion: "1.0.0", status: status({ config: HubConfigSchema.parse({ proxyLlm: true }), identity: { ...identity, cloudPod: null, availableRegions: [region] as never } }) });
     expect(items.map(({ title, done }) => [title, done])).toEqual([["Claude Team, Codex", true], ["2 habits and 1 skill", true], ["Your always-on container", false]]);
     expect(items[2]!.detail).toBe("Starts by itself");
   });
