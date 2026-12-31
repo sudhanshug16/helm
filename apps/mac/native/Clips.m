@@ -62,7 +62,7 @@ static HelmClipPanel *makePanel(CGFloat width, CGFloat height, NSWindowLevel lev
 /// One press works while another app is in front, as in the panel and in the pill.
 @interface HelmClipButton : NSButton
 @property (nonatomic) NSColor *rest, *over;
-@property (nonatomic) BOOL inside;
+@property (nonatomic) BOOL inside, round;
 @end
 @implementation HelmClipButton
 - (BOOL)acceptsFirstMouse:(NSEvent *)event { (void)event; return YES; }
@@ -78,7 +78,7 @@ static HelmClipPanel *makePanel(CGFloat width, CGFloat height, NSWindowLevel lev
     NSColor *back = self.enabled ? (self.inside || self.highlighted ? self.over : self.rest) : color(0xe9eff4, 0x404953);
     if (back) {
         [back setFill];
-        CGFloat round = MIN(self.tag ?: 10, self.bounds.size.height / 2);
+        CGFloat round = self.round ? self.bounds.size.height / 2 : 10;
         [[NSBezierPath bezierPathWithRoundedRect:self.bounds xRadius:round yRadius:round] fill];
     }
     [super drawRect:rect];
@@ -376,6 +376,7 @@ static HelmClipPanel *recorder;
         } else if ([what isEqualToString:@"record"]) {
             [control setTitle:value];
             [control setEnabled:[values[@"ready"] length] > 0];
+            [control setContentTintColor:[control isEnabled] ? NSColor.whiteColor : quiet()];
         } else if ([control isKindOfClass:NSPopUpButton.class]) [control selectItemAtIndex:[control indexOfItemWithRepresentedObject:value]];
         else if ([control isKindOfClass:NSSwitch.class]) [control setState:value.length ? NSControlStateValueOn : NSControlStateValueOff];
         else if (![control currentEditor]) [control setStringValue:value];
@@ -553,11 +554,11 @@ static HelmClipButton *pauseButton, *restartButton, *discardButton, *stopButton;
     HelmClipButton *made = [HelmClipButton buttonWithTitle:title target:self action:@selector(pressed:)];
     made.identifier = what;
     made.bordered = NO;
-    made.tag = 17;
+    made.round = YES;
     made.font = [NSFont systemFontOfSize:13 weight:NSFontWeightSemibold];
     made.contentTintColor = color(0xf3f4f6, 0xf3f4f6);
     made.over = color(0x404953, 0x404953);
-    if (icon) { made.image = symbol(icon, 13); made.imagePosition = title.length ? NSImageLeading : NSImageOnly; }
+    if (icon) { made.image = symbol(icon, 13); made.imagePosition = title.length ? NSImageLeading : NSImageOnly; made.imageHugsTitle = YES; }
     [made.heightAnchor constraintEqualToConstant:34].active = YES;
     return made;
 }
