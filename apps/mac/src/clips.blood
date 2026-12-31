@@ -160,18 +160,16 @@ priv const START_MS: u64 = 60_000
 /// One that helmd refused, such as for a full disk, is tried again.
 priv const AGAIN_MS: u64 = 300_000
 
-pub fn hear(mut app: helm.App, msg: helm.Msg) needs { helm.Quick } { provide { Native } { take(mut app, msg) } }
-
-fn take(mut app: helm.App, msg: helm.Msg) needs { helm.Quick, Native } {
+pub fn hear(mut app: helm.App, msg: helm.Msg) needs { helm.Quick } {
     match msg.kind {
         "started" => begin(mut app)
         "ending" => end(mut app)
         // helmd is there: at the start, and each time it comes back.
         "link" => if msg.data == "up" { recover(mut app) }
         "again" => { if app.link.up { recover(mut app) }; app.after(AGAIN_MS, "clips", "again", "") }
-        "key" => if is_on(app) { stop(mut app) } else { show(mut app) }
+        "key" => if is_on(app) { stop(mut app) } else { let _ = show(mut app) }
         "menu" => match msg.data {
-            "record" => show(mut app)
+            "record" => { let _ = show(mut app) }
             "unsent" => reveal_unsent(app)
             action => press(mut app, action)
         }
@@ -205,23 +203,21 @@ fn take(mut app: helm.App, msg: helm.Msg) needs { helm.Quick, Native } {
 
 /// Slow work, on a thread of its own. What it gives comes back to `hear` under the same kind.
 pub fn work(config: helm.Config, job: helm.Job) -> str needs { helm.Quick, http.Client, std.sys.Net } {
-    provide { Native } {
-        match job.kind {
-            "send" => std.json.encode(send(config, job.data))
-            "follow" => { let step: Step = std.json.decode<Step>(job.data) ?? Step {}; std.json.encode(follow(config, step)) }
-            "hub" => {
-                let status = helm.helmd.rpc(config, "hub.status", "{}", 5_000).unwrap_or("{}")
-                let on = std.json.Cursor.new(status).bool_or("connected", false) catch { std.json.Bad { .. } => false }
-                if on { "yes" } else { "no" }
-            }
-            "export" => { let e: Export = std.json.decode<Export>(job.data) ?? Export {}; let out = e.clone(); out.error = export(config, e); std.json.encode(out) }
-            _ if job.kind.starts_with("look-at ") => { let e: Export = std.json.decode<Export>(job.data) ?? Export {}; std.json.encode(look_at(config, e)) }
-            _ => ""
+    match job.kind {
+        "send" => std.json.encode(send(config, job.data))
+        "follow" => { let step: Step = std.json.decode<Step>(job.data) ?? Step {}; std.json.encode(follow(config, step)) }
+        "hub" => {
+            let status = helm.helmd.rpc(config, "hub.status", "{}", 5_000).unwrap_or("{}")
+            let on = std.json.Cursor.new(status).bool_or("connected", false) catch { std.json.Bad { .. } => false }
+            if on { "yes" } else { "no" }
         }
+        "export" => { let e: Export = std.json.decode<Export>(job.data) ?? Export {}; let out = e.clone(); out.error = export(config, e); std.json.encode(out) }
+        _ if job.kind.starts_with("look-at ") => { let e: Export = std.json.decode<Export>(job.data) ?? Export {}; std.json.encode(look_at(config, e)) }
+        _ => ""
     }
 }
 
-priv fn begin(mut app: helm.App) needs { helm.Quick, Native } {
+priv fn begin(mut app: helm.App) needs { helm.Quick } {
     let text = std.sys.Fs.read_text("${app.config.own}/clips/choices.json") catch { _ => "{}" }
     app.clips.choices = std.json.decode<Choices>(text) ?? Choices {}
     // A test build must not take the person's own key.
@@ -289,7 +285,7 @@ priv fn State.picked(s: State) -> Option<Source> {
 priv fn State.to_hub(s: State) -> bool { s.has_hub && s.choices.hub != "off" }
 
 priv fn flag(on: bool) -> str { if on { "1" } else { "" } }
-priv fn put(mut p: Panel, id: str, value: str) { p.values.push(Value { id: id.clone(), value: value.clone() }) }
+priv fn value(mut p: Panel, id: str, now: str) { p.values.push(Value { id: id.clone(), value: now.clone() }) }
 
 pub fn State.panel(s: State) -> Panel {
     let c = s.choices
@@ -300,45 +296,45 @@ pub fn State.panel(s: State) -> Panel {
     else if s.seen.sources.is_empty() { p.note = "No screen or window found." }
     else { p.sources = s.seen.sources.clone() }
 
-    put(mut p, "mode", c.mode)
-    put(mut p, "source", s.source)
+    value(mut p, "mode", c.mode)
+    value(mut p, "source", s.source)
     p.rows.push(Row { id: "mic", label: "Microphone", icon: "mic", kind: "list", options: devices(s.seen.mics, "Microphone", true) })
-    put(mut p, "mic", if c.mic { known(s.seen.mics, c.mic_id) } else { "off" })
+    value(mut p, "mic", if c.mic { known(s.seen.mics, c.mic_id) } else { "off" })
     if c.mode != "screen" {
         p.rows.push(Row { id: "cam", label: "Camera", icon: "video", kind: "list", options: devices(s.seen.cams, "Camera", false) })
-        put(mut p, "cam", known(s.seen.cams, c.cam_id))
+        value(mut p, "cam", known(s.seen.cams, c.cam_id))
     }
     if c.mode != "camera" {
         p.rows.push(Row { id: "sound", label: "Computer sound", icon: "speaker.wave.2", kind: "switch" })
-        put(mut p, "sound", flag(c.sound))
+        value(mut p, "sound", flag(c.sound))
     }
     if s.more {
         if c.mode == "both" {
             let corners: Vec<Device> = []
             for x in CORNERS { corners.push(some(x.0, x.1)) }
             p.rows.push(Row { id: "corner", label: "Camera corner", kind: "list", options: corners })
-            put(mut p, "corner", c.corner)
+            value(mut p, "corner", c.corner)
         }
         p.rows.push(Row { id: "countdown", label: "Countdown", kind: "list", options: [some("0", "Off"), some("3", "3 seconds"), some("5", "5 seconds")] })
-        put(mut p, "countdown", "${c.countdown}")
+        value(mut p, "countdown", "${c.countdown}")
         p.rows.push(Row { id: "transcript", label: "Transcript", kind: "switch" })
-        put(mut p, "transcript", flag(c.transcript))
+        value(mut p, "transcript", flag(c.transcript))
         if s.has_hub {
             p.rows.push(Row { id: "hub", label: "Share link on the Hub", kind: "switch" })
-            put(mut p, "hub", flag(s.to_hub()))
+            value(mut p, "hub", flag(s.to_hub()))
         }
         p.rows.push(Row { id: "title", label: "Title", kind: "text", hint: "Named by date" })
-        put(mut p, "title", s.title)
+        value(mut p, "title", s.title)
     }
-    put(mut p, "record", if s.phase == .Asking { "Starting…" } else { "Record" })
-    put(mut p, "ready", flag(s.ready()))
+    value(mut p, "record", if s.phase == .Asking { "Starting…" } else { "Record" })
+    value(mut p, "ready", flag(s.ready()))
     p
 }
 
 priv fn draw_panel(app: helm.App) needs { Native } { if app.clips.panel { Native.panel(std.json.encode(app.clips.panel())) } }
 
 /// Opens it, or brings it forward. Never records. True when a clip is being recorded already.
-fn show(mut app: helm.App) -> bool needs { helm.Quick, Native } {
+fn show(mut app: helm.App) -> bool needs { helm.Quick } {
     if is_on(app) || app.clips.phase == .Asking { return true }
     if app.clips.ending { return false }
     if !app.clips.panel { app.work("clips", "hub", "") }
@@ -359,7 +355,7 @@ priv fn see(mut app: helm.App, json: str) needs { Native } {
 
 @derive(std.Json) priv struct Pick { id: str = "", value: str = "" }
 /// The person changed something in the panel.
-priv fn pick(mut app: helm.App, json: str) needs { helm.Quick, Native } {
+priv fn pick(mut app: helm.App, json: str) needs { helm.Quick } {
     let p = std.json.decode<Pick>(json) ?? Pick {}
     let before = app.clips.choices.clone()
     let on = p.value == "1"
@@ -414,11 +410,12 @@ pub fn frame_size(w: u64, h: u64, both: bool) -> (u64, u64) {
     if w == 0 || h == 0 { return (1280, 720) }
     let (fw, fh) = (w.to_f64(), h.to_f64())
     let scale = std.num.min(1.0, std.num.min(most.0 / fw, most.1 / fh))
-    let even = { v: f64 => (v * scale / 2.0 + 0.5).to_u64() * 2 }
-    (std.num.max(320, even(fw)), std.num.max(180, even(fh)))
+    (std.num.max(320, even(fw * scale)), std.num.max(180, even(fh * scale)))
 }
 
-priv fn record(mut app: helm.App) needs { helm.Quick, Native } {
+priv fn even(v: f64) -> u64 { (v / 2.0 + 0.5).to_u64() * 2 }
+
+priv fn record(mut app: helm.App) needs { helm.Quick } {
     if !app.clips.panel || app.clips.phase == .Asking || is_on(app) { return }
     // Someone pressing again and again has not seen the panel yet.
     if app.now - app.clips.shown_at < GUARD_MS { app.clips.shown_at = app.now; return }
@@ -431,7 +428,7 @@ priv fn record(mut app: helm.App) needs { helm.Quick, Native } {
 }
 
 /// macOS is asked for what this clip uses and nothing else, before anything is recorded.
-priv fn ask_or_open(mut app: helm.App) needs { helm.Quick, Native } {
+priv fn ask_or_open(mut app: helm.App) needs { helm.Quick } {
     for kind in ["microphone", "camera"] {
         let wanted = if kind == "microphone" { app.clips.plan.mic } else { app.clips.plan.camera }
         if wanted && Native.right(kind) != 1 {
@@ -444,7 +441,7 @@ priv fn ask_or_open(mut app: helm.App) needs { helm.Quick, Native } {
     open(mut app)
 }
 
-priv fn allowed(mut app: helm.App, kind: str) needs { helm.Quick, Native } {
+priv fn allowed(mut app: helm.App, kind: str) needs { helm.Quick } {
     if app.clips.phase != .Asking { if app.clips.panel { Native.look() }; return }
     app.clips.phase = .Idle
     // Closed while macOS asked: nothing is recorded any more.
@@ -455,7 +452,7 @@ priv fn allowed(mut app: helm.App, kind: str) needs { helm.Quick, Native } {
     draw_panel(app)
 }
 
-priv fn open(mut app: helm.App) needs { helm.Quick, Native } {
+priv fn open(mut app: helm.App) needs { helm.Quick } {
     let ms = (std.sys.Clock.wall().ns / 1_000_000).to_u64()
     app.clips.made += 1
     app.clips.plan.id = "spool_${ms}_${app.clips.made}"
@@ -472,7 +469,7 @@ priv fn open(mut app: helm.App) needs { helm.Quick, Native } {
 }
 
 /// It could not start. The panel comes back with the reason.
-priv fn give_up(mut app: helm.App, why: str) needs { helm.Quick, Native } {
+priv fn give_up(mut app: helm.App, why: str) needs { helm.Quick } {
     helm.log.warn(app.config, "clips", "recording did not start", "{\"error\":${helm.quote(why)}}")
     let again = app.clips.again
     drop(mut app)
@@ -482,7 +479,7 @@ priv fn give_up(mut app: helm.App, why: str) needs { helm.Quick, Native } {
 }
 
 /// Ends what was opened or recorded and keeps nothing. Its files go once nobody writes them any more.
-priv fn drop(mut app: helm.App) needs { helm.Quick, Native } {
+priv fn drop(mut app: helm.App) needs { helm.Quick } {
     app.cancel("clips", "slow")
     app.cancel("clips", "count")
     app.clips.phase = .Idle
@@ -517,7 +514,7 @@ pub struct Event {
 @derive(std.Json, Copy, Eq)
 pub struct Area { pub x: i64 = 0, pub y: i64 = 0, pub w: u64 = 0, pub h: u64 = 0 }
 
-priv fn recorded(mut app: helm.App, kind: str, e: Event) needs { helm.Quick, Native } {
+priv fn recorded(mut app: helm.App, kind: str, e: Event) needs { helm.Quick } {
     // An earlier one, given up on or started again.
     if e.id != app.clips.plan.id || app.clips.phase == .Idle || app.clips.phase == .Asking {
         if kind == "stopped" { delete_spool(app.config, e.id) }
@@ -558,7 +555,7 @@ priv fn recorded(mut app: helm.App, kind: str, e: Event) needs { helm.Quick, Nat
     }
 }
 
-priv fn count(mut app: helm.App) needs { helm.Quick, Native } {
+priv fn count(mut app: helm.App) needs { helm.Quick } {
     if app.clips.phase != .Counting { return }
     app.clips.left -= 1
     if app.clips.left == 0 { roll(mut app); return }
@@ -571,7 +568,7 @@ priv fn count(mut app: helm.App) needs { helm.Quick, Native } {
 priv struct Roll { video: str, sound: str, picture: str, circle: Circle, w: u64, h: u64 }
 
 /// From here on it records.
-priv fn roll(mut app: helm.App) needs { helm.Quick, Native } {
+priv fn roll(mut app: helm.App) needs { helm.Quick } {
     let p = app.clips.plan.clone()
     let dir = folder(app.config, p.id)
     let now = std.sys.Clock.wall()
@@ -596,7 +593,7 @@ priv fn roll(mut app: helm.App) needs { helm.Quick, Native } {
 }
 
 /// A button in the pill, or a line in the menu.
-priv fn press(mut app: helm.App, action: str) needs { helm.Quick, Native } {
+priv fn press(mut app: helm.App, action: str) needs { helm.Quick } {
     let running = app.clips.phase == .Recording || app.clips.phase == .Paused
     match action {
         "stop" => stop(mut app)
@@ -614,7 +611,7 @@ priv fn press(mut app: helm.App, action: str) needs { helm.Quick, Native } {
     }
 }
 
-priv fn stop(mut app: helm.App) needs { helm.Quick, Native } {
+priv fn stop(mut app: helm.App) needs { helm.Quick } {
     match app.clips.phase {
         // Nothing is recorded yet.
         .Opening | .Counting => drop(mut app)
@@ -629,14 +626,14 @@ priv fn stop(mut app: helm.App) needs { helm.Quick, Native } {
 }
 
 /// The first piece that can't be written ends it. Nothing is added after the gap.
-priv fn torn(mut app: helm.App, why: str) needs { helm.Quick, Native } {
+priv fn torn(mut app: helm.App, why: str) needs { helm.Quick } {
     if !app.clips.torn.is_empty() { return }
     app.clips.torn = if why.is_empty() { "the disk can’t be written" } else { why.clone() }
     helm.log.error(app.config, "clips", "a piece could not be written", "{\"error\":${helm.quote(app.clips.torn)}}")
     stop(mut app)
 }
 
-priv fn stopped(mut app: helm.App, e: Event) needs { helm.Quick, Native } {
+priv fn stopped(mut app: helm.App, e: Event) needs { helm.Quick } {
     // By itself, as when the recorder failed.
     if app.clips.phase != .Saving { stop(mut app) }
     app.clips.phase = .Idle
@@ -779,7 +776,7 @@ priv fn plan_steps(mut app: helm.App, s: Spool, fresh: bool, again: bool) {
     }
 }
 
-fn followed(mut app: helm.App, r: Step) needs { helm.Quick, Native } {
+fn followed(mut app: helm.App, r: Step) needs { helm.Quick } {
     app.clips.stepping = false
     app.clips.steps.retain { x => !(x.id == r.id && x.what == r.what) }
     if r.done {
@@ -812,7 +809,7 @@ priv fn reveal_unsent(app: helm.App) needs { helm.Quick } {
 // --- Ending -------------------------------------------------------------------------------------------------------------
 
 /// A clip under way is stopped, saved and sent before the app ends.
-priv fn end(mut app: helm.App) needs { helm.Quick, Native } {
+priv fn end(mut app: helm.App) needs { helm.Quick } {
     app.clips.ending = true
     app.clips.panel = false
     Native.panel("")
@@ -825,20 +822,18 @@ priv fn settle(mut app: helm.App) { if app.clips.ending && !busy(app) { app.rele
 // --- Calls from Helm's pages --------------------------------------------------------------------------------------------
 
 pub fn call(mut app: helm.App, call: helm.Call) -> helm.Reply needs { helm.Quick } {
-    provide { Native } {
-        if call.method == "recorder.open" { return .Now("{\"recording\":${show(mut app)}}") }
-        let e = std.json.decode<Export>(call.params) catch { std.json.Bad { .. } => return .No("That can't be saved.") }
-        if !is_clip(e.id) || (e.format != "mp4" && e.format != "webm") { return .No("That can't be saved.") }
-        if app.clips.exporting { return .No("Helm is still saving another file.") }
-        app.clips.exporting = true
-        let e = Export { mime: "", title: "", path: "", error: "", ..e }
-        app.work("clips", "look-at ${call.id}", std.json.encode(e))
-        .Later
-    }
+    if call.method == "recorder.open" { return .Now("{\"recording\":${show(mut app)}}") }
+    let e = std.json.decode<Export>(call.params) catch { std.json.Bad { .. } => return .No("That can't be saved.") }
+    if !is_clip(e.id) || (e.format != "mp4" && e.format != "webm") { return .No("That can't be saved.") }
+    if app.clips.exporting { return .No("Helm is still saving another file.") }
+    app.clips.exporting = true
+    let e = Export { mime: "", title: "", path: "", error: "", ..e }
+    app.work("clips", "look-at ${call.id}", std.json.encode(e))
+    .Later
 }
 
 /// The page is told now: the person picks the file in the app's own dialog, which can take longer than a page waits.
-priv fn can_export(mut app: helm.App, id: str, json: str) needs { helm.Quick, Native } {
+priv fn can_export(mut app: helm.App, id: str, json: str) needs { helm.Quick } {
     let e = std.json.decode<Export>(json) ?? Export { error: "That can't be saved." }
     if !e.error.is_empty() { app.clips.exporting = false; helm.link.refuse(mut app, id, e.error); return }
     helm.link.answer(mut app, id, "{\"ok\":true}")

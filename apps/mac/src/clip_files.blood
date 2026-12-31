@@ -117,7 +117,7 @@ pub fn default_title(source: str, at: std.time.DateTime) -> str {
     let h = at.time.hour.to_u64()
     let half = if h < 12 { "AM" } else { "PM" }
     let h12 = if h % 12 == 0 { 12 } else { h % 12 }
-    let when = "${std.time.format_civil(at, "%b")} ${at.date.day}, $h12:${std.time.format_civil(at, "%M")} $half"
+    let when = "${std.time.format_civil(at, "%b")} ${at.date.day.to_u64()}, $h12:${std.time.format_civil(at, "%M")} $half"
     // helmd takes titles of 200 letters at most, and a browser window can have a longer one.
     if source.trim().is_empty() { when } else { "${helm.cut(source.trim(), 120)} · $when" }
 }
@@ -194,7 +194,7 @@ priv fn tidy(video: str) needs { std.sys.Fs, Native } {
 }
 
 /// Sends one recording to this computer's helmd. It stays on disk whatever happens.
-priv fn send(c: helm.Config, id: str) -> Sent needs { helm.Quick, Native, http.Client, std.sys.Net } {
+priv fn send(c: helm.Config, id: str) -> Sent needs { helm.Quick, http.Client, std.sys.Net } {
     let .Some(s) = read_spool(c, id) else { return Sent { id: id.clone(), error: "The recording is gone." } }
     let dir = folder(c, id)
     let video = "$dir/${video_name(s.mime)}"
@@ -235,10 +235,10 @@ priv struct Details {
     @std.Json(rename: "hasCamera") camera: bool
     @std.Json(rename: "sourceName", omit_empty: true) source: str
 }
+priv fn unless_0(n: u64) -> Option<u64> { if n > 0 { .Some(n) } else { .None } }
 /// The `meta` part, as `ClipUploadMeta` of the daemon wants it.
 pub fn details(s: Spool) -> str {
-    let some = { n: u64 => if n > 0 { Option.Some(n) } else { Option.None } }
-    std.json.encode(Details { id: s.clip.clone(), title: s.title.clone(), ms: s.ms, width: some(s.width), height: some(s.height), mime: s.mime.clone(), camera: s.camera, source: s.source.clone() })
+    std.json.encode(Details { id: s.clip.clone(), title: s.title.clone(), ms: s.ms, width: unless_0(s.width), height: unless_0(s.height), mime: s.mime.clone(), camera: s.camera, source: s.source.clone() })
 }
 
 /// Why helmd refused, in words the person can act on.
@@ -379,7 +379,8 @@ priv fn listen(mut w: Wire) needs { std.sys.Net, std.sys.Clock } {
 priv fn is_whole(got: std.bytes.Bytes) -> bool {
     let text = std.text.from_utf8_lossy(got.view_of())
     let end = text.find("\r\n\r\n") catch { NotFound {} => return false }
-    for line in std.text.ascii_lower_str(text[0..end]).lines() {
+    let low = std.text.ascii_lower_str(text)
+    for line in low[0..end].lines() {
         if line.starts_with("content-length:") {
             let n = std.num.parse_u64(line[15..line.len()].trim()) catch { _ => return false }
             return got.len() >= end + 4 + n
@@ -393,7 +394,7 @@ pub fn parse_answer(got: std.bytes.Bytes) -> Option<helm.helmd.Answer> {
     if !text.starts_with("HTTP/1.") || text.len() < 12 { return .None }
     let status = std.num.parse_u64(text[9..12]) catch { _ => return .None }
     let end = text.find("\r\n\r\n") catch { NotFound {} => return .None }
-    .Some(helm.helmd.Answer { status: status.to_u16(), body: text[end + 4..text.len()] })
+    .Some(helm.helmd.Answer { status: status.to_u16(), body: text[end + 4..text.len()].clone() })
 }
 
 // --- What follows once it is sent ---------------------------------------------------------------------------------------
@@ -528,7 +529,7 @@ priv fn seconds(ms: u64) -> str {
 }
 
 /// Reads the clip from helmd, 8 MB at a time, and makes the file. Gives what went wrong, or nothing.
-priv fn export(c: helm.Config, e: Export) -> str needs { helm.Quick, Native, http.Client } {
+priv fn export(c: helm.Config, e: Export) -> str needs { helm.Quick, http.Client } {
     // On the disk of the clips, not of the target: that may be a stick.
     let kept = "${spools(c)}/.export-${std.sys.Clock.wall().ns}.${if e.from_mp4() { "mp4" } else { "webm" }}"
     let why = download(c, e.id, kept)
