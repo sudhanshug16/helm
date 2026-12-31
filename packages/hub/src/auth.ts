@@ -22,7 +22,13 @@ import { nowIso } from "./db";
 
 export type Principal = { kind: "admin" } | { kind: "user"; user: HubUser; keyId: string; /** The user's cloud container, not one of their devices. */ cloud: boolean };
 
-export type HubEnv = { Variables: { principal: Principal; /** This admin request is in the audit log already. */ audited: boolean } };
+export type HubEnv = { Variables: {
+  principal: Principal;
+  /** Checks the key of this request, now. Null when it is good, and then `principal` is as of now. */
+  checkKey: () => Response | null;
+  /** This admin request is in the audit log already. */
+  audited: boolean;
+} };
 
 export const API_KEY_PREFIX = "hk_";
 export const ADMIN_KEY_PREFIX = "hka_";
@@ -178,6 +184,15 @@ export class HubAuth {
     return this.store.getApiKey(keyId)?.revokedAt === null;
   }
 
+  private checkKey(c: Context<HubEnv>, key: string | null, need: { admin: boolean }): Response | null {
+    const principal = this.resolve(key);
+    if (!principal) return c.json(this.refusal(key), 401);
+    if (need.admin && !isAdmin(principal)) return c.json({ error: "admin access required" }, 403);
+    c.set("principal", principal);
+    c.set("checkKey", () => this.checkKey(c, key, need));
+    return null;
+  }
+
   /**
    * Middleware: any valid principal. `queryParam` additionally accepts the key
    * from a query parameter (Gemini SDKs send `?key=`); only the proxy uses it.
@@ -185,10 +200,8 @@ export class HubAuth {
   requireAuth(opts: { queryParam?: string } = {}): MiddlewareHandler<HubEnv> {
     return async (c, next) => {
       const fromQuery = opts.queryParam ? c.req.query(opts.queryParam)?.trim() : undefined;
-      const key = extractPresentedKey(c.req.raw) ?? (fromQuery || null);
-      const principal = this.resolve(key);
-      if (!principal) return c.json(this.refusal(key), 401);
-      c.set("principal", principal);
+      const refused = this.checkKey(c, extractPresentedKey(c.req.raw) ?? (fromQuery || null), { admin: false });
+      if (refused) return refused;
       await next();
     };
   }
@@ -199,11 +212,8 @@ export class HubAuth {
    */
   requireAdmin(opts: { changes?: boolean } = {}): MiddlewareHandler<HubEnv> {
     return async (c, next) => {
-      const key = extractPresentedKey(c.req.raw);
-      const principal = this.resolve(key);
-      if (!principal) return c.json(this.refusal(key), 401);
-      if (!isAdmin(principal)) return c.json({ error: "admin access required" }, 403);
-      c.set("principal", principal);
+      const refused = this.checkKey(c, extractPresentedKey(c.req.raw), { admin: true });
+      if (refused) return refused;
       await next();
       if (opts.changes !== false && c.req.method !== "GET" && c.res.ok && !c.get("audited")) this.audit(c, `${c.req.method} ${new URL(c.req.url).pathname}`);
     };
@@ -227,6 +237,12 @@ export const isAdmin = (p: Principal): boolean => p.kind === "admin" || (p.user.
 export const principalUser = (p: Principal): HubUser | null => (p.kind === "user" ? p.user : null);
 
 export const principalLabel = (p: Principal): string => (p.kind === "admin" ? "admin" : p.user.id);
+
+/**
+ * The answer when this request's key stopped since the request began, else null. A client can hold a request open for as
+ * long as it likes, so ask this after every wait for a body, right before what the request changes.
+ */
+export const stoppedMeanwhile = (c: Context): Response | null => (c as Context<HubEnv>).get("checkKey")?.() ?? null;
 
 /** Handler guard for routes that need a real user (not the server's admin key). */
 export function requireUser(c: Context<HubEnv>): HubUser | Response {

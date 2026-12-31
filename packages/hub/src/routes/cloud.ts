@@ -1,7 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { Hono, type Context } from "hono";
 import { z } from "zod";
-import { issueApiKey, requireUser, type HubEnv } from "../auth";
+import { issueApiKey, requireUser, stoppedMeanwhile, type HubEnv } from "../auth";
 import { parseJsonBody, type HubContext } from "../context";
 import type { HubUser } from "../db";
 import type { StoredCloudHost, StoredCloudPod } from "../sync-cloud-store";
@@ -238,16 +238,30 @@ export async function stopCloudPod(ctx: HubContext, userId: string): Promise<voi
   ctx.store.syncCloud.updateCloudPodStatus(userId, "stopped", { lastError: null });
 }
 
-/** Removes a user's container and stops its key. `data`: also its files on the host. Throws when the host does not do it. */
-export async function deleteCloudPod(ctx: HubContext, userId: string, opts: { data: boolean }): Promise<void> {
+/** Removes a user's container and stops its key. Its files stay on the host. Throws when the host does not do it. */
+async function deleteCloudPod(ctx: HubContext, userId: string): Promise<void> {
   const target = resolveProxyTarget(ctx, userId);
   if (!target) return;
-  const json = await askHost(ctx, target.host, userId, "DELETE", opts.data ? "?data=1" : "");
-  if (opts.data && json.dataDeleted !== true) throw new Error(`The cloud host ${target.host.region} runs a cloud agent that can't delete the container's files. Update it.`);
+  await askHost(ctx, target.host, userId, "DELETE", "");
   forgetCloudPod(ctx, userId);
 }
 
-export function forgetCloudPod(ctx: HubContext, userId: string): void {
+/**
+ * Removes a user's container, and their files from every host that has some, also of a container they no longer have.
+ * Throws when a host does not do it; the Hub still knows then which one has files.
+ */
+export async function deleteCloudFiles(ctx: HubContext, userId: string): Promise<void> {
+  const { syncCloud } = ctx.store;
+  const results = await Promise.allSettled(syncCloud.hostsWithFiles(userId).map(async (host) => {
+    const json = await askHost(ctx, host, userId, "DELETE", "?data=1");
+    if (json.dataDeleted !== true) throw new Error(`The cloud host ${host.region} runs a cloud agent that can't delete the container's files. Update it.`);
+    syncCloud.cloudFilesDeleted(userId, host.id);
+    if (syncCloud.getCloudPodByUser(userId)?.hostId === host.id) forgetCloudPod(ctx, userId);
+  }));
+  for (const result of results) if (result.status === "rejected") throw result.reason;
+}
+
+function forgetCloudPod(ctx: HubContext, userId: string): void {
   ctx.auth.stopKeys(cloudKeys(ctx, userId), "replaced");
   ctx.store.syncCloud.deleteCloudPodByUser(userId);
 }
@@ -266,7 +280,7 @@ async function askHost(ctx: HubContext, host: StoredCloudHost, userId: string, m
     problem = err instanceof Error ? err.message : String(err);
   }
   const message = `The cloud host ${host.region} did not do it: ${problem}`;
-  ctx.store.syncCloud.updateCloudPodStatus(userId, "error", { lastError: message });
+  if (ctx.store.syncCloud.getCloudPodByUser(userId)?.hostId === host.id) ctx.store.syncCloud.updateCloudPodStatus(userId, "error", { lastError: message });
   throw new Error(message);
 }
 
@@ -460,9 +474,14 @@ export function cloudRoutes(ctx: HubContext): Hono<HubEnv> {
     if ((counts.get(id) ?? 0) > 0) {
       return c.json({ error: "Cannot delete a cloud host that still has provisioned pods. Delete or migrate those pods first." }, 409);
     }
+    // Without the host nobody could delete these any more, not even with the person's account.
+    const left = ctx.store.syncCloud.filesOnHost(id);
+    if (left.length > 0 && c.req.query("forget") !== "1") {
+      return c.json({ error: `This host still has files from containers that were deleted, of: ${left.join(", ")}. They are deleted with those accounts, as long as the Hub knows the host.`, canForget: true }, 409);
+    }
     const host = ctx.store.syncCloud.getCloudHost(id);
     if (!host || !ctx.store.syncCloud.deleteCloudHost(id)) return c.json({ error: "cloud host not found" }, 404);
-    ctx.auth.audit(c, "Removed a cloud host", { detail: `${host.label} (${host.region})` });
+    ctx.auth.audit(c, "Removed a cloud host", { detail: `${host.label} (${host.region})${left.length > 0 ? `. Files stay on it, of: ${left.join(", ")}` : ""}` });
     return c.json({ ok: true });
   });
 
@@ -503,6 +522,8 @@ export function cloudRoutes(ctx: HubContext): Hono<HubEnv> {
     } catch {
       /* empty body allowed */
     }
+    const stopped = stoppedMeanwhile(c);
+    if (stopped) return stopped;
     try {
       const { pod, provisioned } = await ensureUserCloudPod(ctx, user, { requestedRegion: region, forceEnsure: true });
       ctx.auth.audit(c, "Started the cloud container", { user, detail: pod.region });
@@ -540,7 +561,7 @@ export function cloudRoutes(ctx: HubContext): Hono<HubEnv> {
     return c.json({ pod: ctx.store.syncCloud.sanitizeCloudPod(ctx.store.syncCloud.getCloudPodByUser(user.id)!, ctx.publicUrl) });
   });
 
-  /** The container goes, its files on the host stay. `?forget=1`: for a host that is gone, only the Hub's own record goes. */
+  /** The container goes, its files on the host stay until the account is deleted. `?forget=1`: for a host that is gone, only the Hub's own record goes. */
   app.delete("/api/admin/cloud/pods/:userId", admin, async (c) => {
     const user = ctx.store.getUser(c.req.param("userId"));
     if (!user || !resolveProxyTarget(ctx, user.id)) return c.json({ error: "cloud pod not found" }, 404);
@@ -548,7 +569,7 @@ export function cloudRoutes(ctx: HubContext): Hono<HubEnv> {
     if (forget) forgetCloudPod(ctx, user.id);
     else {
       try {
-        await deleteCloudPod(ctx, user.id, { data: false });
+        await deleteCloudPod(ctx, user.id);
       } catch (err) {
         return c.json({ error: err instanceof Error ? err.message : String(err) }, 502);
       }
@@ -575,6 +596,8 @@ export function cloudRoutes(ctx: HubContext): Hono<HubEnv> {
     if (user instanceof Response) return user;
     let parsed: z.infer<typeof EnsurePodSchema> = {};
     const text = await c.req.text();
+    const stopped = stoppedMeanwhile(c);
+    if (stopped) return stopped;
     if (text.trim()) {
       try {
         const res = EnsurePodSchema.safeParse(JSON.parse(text));
@@ -651,12 +674,16 @@ export function cloudRoutes(ctx: HubContext): Hono<HubEnv> {
     headers.set("x-forwarded-host", reqUrl.host);
     headers.set("x-forwarded-proto", reqUrl.protocol.replace(/:$/, ""));
 
+    // A request that is still being sent does not reach the container whole when its key stops.
+    const cut = new AbortController();
+    const forget = ctx.auth.whenStopped(principal.keyId, () => cut.abort());
     const hasBody = !["GET", "HEAD"].includes(c.req.method.toUpperCase());
     const upstreamReq = new Request(upstreamUrl, {
       method: c.req.method,
       headers,
       body: hasBody ? c.req.raw.body : undefined,
       duplex: hasBody ? "half" : undefined,
+      signal: cut.signal,
     } as RequestInit);
 
     try {
@@ -674,7 +701,10 @@ export function cloudRoutes(ctx: HubContext): Hono<HubEnv> {
         headers: outHeaders,
       });
     } catch (err) {
+      if (cut.signal.aborted) return c.json(ctx.auth.refusal(rawKey), 401);
       return c.json({ error: `Cloud pod unreachable (${target.pod.region}): ${err instanceof Error ? err.message : String(err)}` }, 502);
+    } finally {
+      forget();
     }
   };
 

@@ -180,7 +180,7 @@ export function adminRoutes(ctx: HubContext): Hono<HubEnv> {
     const user = requireOwnDevice(c);
     if (user instanceof Response) return user;
     c.header("Cache-Control", "no-store");
-    const invite = makeInvite(ctx, user.id, DEVICE_INVITE_TTL_MS);
+    const invite = makeInvite(ctx, user.id, DEVICE_INVITE_TTL_MS, requireKeyId(c));
     ctx.auth.audit(c, "Made an invite for another device", { user });
     return c.json({ invite }, 201);
   });
@@ -308,6 +308,7 @@ export function adminRoutes(ctx: HubContext): Hono<HubEnv> {
     const user = ctx.store.getUser(c.req.param("id"));
     if (!user) return c.json({ error: "user not found" }, 404);
     if (!user.disabled) return c.json({ error: "This account is not disabled." }, 409);
+    if (ctx.deletingAccounts.has(user.id)) return c.json({ error: "This account is being deleted right now, and part of its data may be gone. If that does not work out, for example because a cloud host does not answer, you can enable it then." }, 409);
     ctx.auth.audit(c, "Enabled the account again and made an invite", { user });
     c.header("Cache-Control", "no-store");
     return c.json(enableAccount(ctx, user.id));

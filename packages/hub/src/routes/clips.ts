@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, renameSync, rmSync, statSync, writeFileSync } fr
 import { join } from "node:path";
 import { HubClipSchema, HubClipUploadMetaSchema, type HubClip } from "@helm/protocol";
 import { Hono, type Context } from "hono";
-import { isAdmin, principalUser, requireUser, type HubEnv } from "../auth";
+import { isAdmin, principalUser, requireUser, stoppedMeanwhile, type HubEnv } from "../auth";
 import { intParam, type HubContext } from "../context";
 import { newHubId, nowIso, type HubClipRecord } from "../db";
 
@@ -27,6 +27,9 @@ function videoExt(mimeType: string): string {
   if (base === "video/quicktime") return "mov";
   return "webm";
 }
+
+/** By the name the Hub gave the file, never as what its uploader said it is. */
+const VIDEO_TYPES: Record<string, string> = { mp4: "video/mp4", mov: "video/quicktime", webm: "video/webm" };
 
 export const clipDir = (ctx: HubContext, id: string): string => join(ctx.dataDir, "clips", id.replace(/[^A-Za-z0-9_-]/g, ""));
 
@@ -195,15 +198,20 @@ export function clipRoutes(ctx: HubContext): Hono<HubEnv> {
     const thumb = form.get("thumb");
     const thumbBlob = thumb instanceof Blob && thumb.size > 0 && thumb.size <= MAX_THUMB_BYTES ? thumb : undefined;
 
+    const videoBytes = new Uint8Array(await video.arrayBuffer());
+    const thumbBytes = thumbBlob && new Uint8Array(await thumbBlob.arrayBuffer());
+    const stopped = stoppedMeanwhile(c);
+    if (stopped) return stopped;
+
     const existing = meta.data.podClipId ? ctx.store.getClipByPodClipId(user.id, meta.data.podClipId) : null;
     const id = existing?.id ?? newHubId("hcl");
     const dir = clipDir(ctx, id);
     mkdirSync(dir, { recursive: true });
     const videoFile = `video.${videoExt(meta.data.mimeType)}`;
-    writeAtomic(join(dir, videoFile), new Uint8Array(await video.arrayBuffer()));
+    writeAtomic(join(dir, videoFile), videoBytes);
     if (existing && existing.videoFile !== videoFile) rmSync(join(dir, existing.videoFile), { force: true });
-    if (thumbBlob) writeAtomic(join(dir, "thumb.png"), new Uint8Array(await thumbBlob.arrayBuffer()));
-    const hasThumbnail = thumbBlob !== undefined || (existing?.hasThumbnail ?? false);
+    if (thumbBytes) writeAtomic(join(dir, "thumb.png"), thumbBytes);
+    const hasThumbnail = thumbBytes !== undefined || (existing?.hasThumbnail ?? false);
 
     const now = nowIso();
     const stored = ctx.store.upsertClip({
@@ -279,7 +287,7 @@ export function clipRoutes(ctx: HubContext): Hono<HubEnv> {
     const clip = shared(c.req.param("token"));
     const path = clip ? join(clipDir(ctx, clip.id), clip.videoFile) : "";
     if (!clip || !existsSync(path)) return c.text("Clip video not found", 404);
-    return serveFile(path, clip.mimeType || "video/webm", c.req.header("range"));
+    return serveFile(path, VIDEO_TYPES[clip.videoFile.split(".").pop() ?? ""] ?? "application/octet-stream", c.req.header("range"));
   });
 
   app.get("/c/:token/thumb", (c) => {

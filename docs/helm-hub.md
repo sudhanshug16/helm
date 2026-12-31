@@ -145,9 +145,9 @@ In **Hub Dashboard → Usage** (and `GET /api/admin/usage/overview` / `GET /api/
 **One key per device.** Every computer, phone or tool has a key of its own, with a name and when it was last used. In Helm (**Settings → Helm Hub → Your devices**) or in the dashboard (**Your account**) you can:
 
 - add a device, with a link that works once within an hour
-- sign out a device you lost or gave away; its key stops at once and for good, what it has open is cut, and it no longer syncs with your other computers
+- sign out a device you lost or gave away; its key stops at once and for good, what it has open is cut, a link it made for another device stops too, and it no longer syncs with your other computers
 
-An admin sees the names of your devices and can sign one out too. A signed-out device shows why. What was already copied to it stays on it: the Hub cannot wipe a computer. If it was stolen, also change the passwords and keys you had in Helm's secrets.
+An admin sees the names of your devices and can sign one out too. A signed-out device shows why. What was already copied to it stays on it: the Hub cannot wipe a computer. If it was stolen, also change the passwords and keys you had in Helm's secrets, and sign out devices in the list that you do not know: whoever had it could add one before you signed it out.
 
 Your cloud container has a key of its own. It never has admin rights, also when you are an admin, and it cannot add or sign out devices.
 
@@ -155,7 +155,7 @@ Your cloud container has a key of its own. It never has admin rights, also when 
 
 **The log.** Under **Your account** you see what was done to your account, when and by whom: invites, devices signed in and out, resets, changed limits, your container stopped or started. Admins have an **Audit log** of everything admins changed on the Hub.
 
-**Leaving the company.** When an admin disables an account, its keys, open connections, running agents in the cloud container, webhooks, and public clip and debug links stop at once. If the cloud host does not answer, the Hub tries again every minute, and the container's key has stopped anyway. The data stays for 30 days, in case it was a mistake, and is then deleted: chats, files, secrets, clips, automations, webhooks, issue reports and the cloud container with its files. An admin can also delete it at once. What stays is what the account spent, under an id without a name, and the audit log, which has the email address. Backups of the server are not touched. Helm on the person's own computers keeps what it has there.
+**Leaving the company.** When an admin disables an account, its keys, open connections, running agents in the cloud container, webhooks, and public clip and debug links stop at once. If the cloud host does not answer, the Hub tries again every minute, and the container's key has stopped anyway. The data stays for 30 days, in case it was a mistake, and is then deleted: chats, files, secrets, clips, automations, webhooks, issue reports and the cloud container with its files, on every cloud host that has some, also from a container that was deleted earlier. An admin can also delete it at once. If a cloud host does not answer, the account stays disabled and the Hub tries again every minute; an admin can still enable it between two tries, but part of the data may be gone. While a deletion runs, nobody can enable the account. What stays is what the account spent, under an id without a name, and the audit log, which has the email address. Backups of the server are not touched. Helm on the person's own computers keeps what it has there.
 
 ## What the people who run the Hub can still read
 

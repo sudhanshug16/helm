@@ -232,6 +232,7 @@ const SCRIPT = `
     if (!res.ok) {
       var err = new Error(json.error || "HTTP " + res.status);
       err.issues = json.issues || null;
+      err.canForget = json.canForget === true;
       throw err;
     }
     return json;
@@ -1929,7 +1930,11 @@ const SCRIPT = `
       }
       if (act === "cloud-host-delete") {
         if (!confirm("Remove this regional Cloud Host from Hub?")) return;
-        await api("DELETE", "/api/admin/cloud/hosts/" + encodeURIComponent(el.dataset.host));
+        var hostPath = "/api/admin/cloud/hosts/" + encodeURIComponent(el.dataset.host);
+        try { await api("DELETE", hostPath); } catch (e) {
+          if (!e.canForget || !confirm(e.message + " Is the host gone for good, or do you delete the files there yourself? Then the Hub can remove it now.")) throw e;
+          await api("DELETE", hostPath + "?forget=1");
+        }
         toast("Host removed");
         return render();
       }

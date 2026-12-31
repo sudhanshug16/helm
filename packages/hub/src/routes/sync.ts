@@ -11,7 +11,7 @@ import {
 } from "@helm/protocol";
 import { Hono } from "hono";
 import { z } from "zod";
-import { requireKeyId, requireUser, type HubEnv } from "../auth";
+import { requireKeyId, requireUser, stoppedMeanwhile, type HubEnv } from "../auth";
 import { withBlob } from "../blob-store";
 import { intParam, parseJsonBody, type HubContext } from "../context";
 
@@ -363,8 +363,13 @@ export function syncRoutes(ctx: HubContext): Hono<HubEnv> {
     const mtimeMs = Number.isFinite(rawMtime) && rawMtime > 0 ? rawMtime : Date.now();
     const podId = c.req.query("podId")?.trim() || null;
 
-    const { entry, replaced } = await withBlob(sha256, async () => {
+    const saved = await withBlob(sha256, async () => {
       await blobStore.put(sha256, buf);
+      const stopped = stoppedMeanwhile(c);
+      if (stopped) {
+        if (!ctx.store.syncCloud.isBlobReferenced(sha256)) await blobStore.delete(sha256);
+        return stopped;
+      }
       const replaced = ctx.store.syncCloud.getSyncFile(user.id, ns, relPath)?.sha256;
       return { replaced, entry: ctx.store.syncCloud.upsertSyncFile({
         userId: user.id,
@@ -376,6 +381,8 @@ export function syncRoutes(ctx: HubContext): Hono<HubEnv> {
         updatedByPodId: podId,
       }) };
     });
+    if (saved instanceof Response) return saved;
+    const { entry, replaced } = saved;
     if (replaced && replaced !== sha256) await dropUnusedBlob(replaced);
 
     // Clear any in-flight upload lease for this exact path from this pod once committed.

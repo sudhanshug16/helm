@@ -1,6 +1,6 @@
 import type { HubUsageKind, HubUserBudgetStatus } from "@helm/protocol";
 import { Hono, type Context } from "hono";
-import { isAdmin, requireUser, type HubEnv } from "../auth";
+import { isAdmin, requireUser, stoppedMeanwhile, type HubEnv } from "../auth";
 import { monthStart, type HubUser, type RollingBudgetCheckResult } from "../db";
 import { intParam, type HubContext, type ProxyProvider } from "../context";
 import { estimateCacheSavingsUsd, estimateCostUsd } from "../pricing";
@@ -436,6 +436,8 @@ export function proxyRoutes(ctx: HubContext): Hono<HubEnv> {
     const hasBody = req.method !== "GET" && req.method !== "HEAD";
     const body = hasBody ? await req.arrayBuffer() : null;
     const requested = await inspectRequest(provider, rest, req, body);
+    const stopped = stoppedMeanwhile(c);
+    if (stopped) return stopped;
     const acc = newUsageAccumulator(requested.model, requested.serviceTier);
     const telemetry: RequestTelemetry = { upstream: "direct", statusCode: 0, startedAt: Date.now(), ttftMs: null };
 

@@ -185,7 +185,7 @@ export const HubClipUploadMetaSchema = z.object({
   durationMs: z.number().int().nonnegative().default(0),
   width: z.number().int().positive().optional(),
   height: z.number().int().positive().optional(),
-  mimeType: z.string().trim().min(1).max(100).default("video/webm"),
+  mimeType: z.string().trim().max(100).regex(/^video\/(webm|mp4|quicktime)\s*(;|$)/i, "a clip is a webm, mp4 or quicktime video").default("video/webm"),
   trimStartMs: z.number().int().nonnegative().default(0),
   trimEndMs: z.number().int().nonnegative().optional(),
 });

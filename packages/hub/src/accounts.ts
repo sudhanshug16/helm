@@ -4,7 +4,7 @@ import type { HubContext } from "./context";
 import type { HubApiKey, HubInvite, HubUser } from "./db";
 import { rmSync } from "node:fs";
 import { clipDir } from "./routes/clips";
-import { deleteCloudPod, ensureUserCloudPod, stopCloudPod } from "./routes/cloud";
+import { deleteCloudFiles, ensureUserCloudPod, stopCloudPod } from "./routes/cloud";
 import { userRepoPath } from "./routes/git";
 
 /**
@@ -22,10 +22,13 @@ export const KEEP_DISABLED_MS = 30 * DAY_MS;
 
 const messageOf = (err: unknown): string => (err instanceof Error ? err.message : String(err));
 
-/** A one-time link. The token is behind the `#`, so it is in no server's or proxy's log. The invite before it stops. */
-export function makeInvite(ctx: HubContext, userId: string, ttlMs: number): { url: string; expiresAt: string } {
+/**
+ * A one-time link. The token is behind the `#`, so it is in no server's or proxy's log. The invite before it stops.
+ * `keyId`: the device that makes it, if one does. The invite stops with that device.
+ */
+export function makeInvite(ctx: HubContext, userId: string, ttlMs: number, keyId: string | null = null): { url: string; expiresAt: string } {
   const token = randomToken();
-  const { expiresAt } = ctx.store.putInvite(userId, sha256Hex(token), new Date(Date.now() + ttlMs).toISOString());
+  const { expiresAt } = ctx.store.putInvite(userId, sha256Hex(token), new Date(Date.now() + ttlMs).toISOString(), keyId);
   return { url: `${ctx.publicUrl}/invite#${token}`, expiresAt };
 }
 
@@ -50,9 +53,9 @@ export function acceptInvite(ctx: HubContext, token: string, deviceName: string)
     return issueApiKey(ctx.store, user.id, deviceName);
   })();
   if (!made) return { error: "This invite link was already used." };
-  // Stopped with the account. It comes back with a key of its own.
-  if (ctx.store.syncCloud.getCloudPodByUser(user.id)?.status === "stopped") {
-    void ensureUserCloudPod(ctx, user).catch((err: unknown) => ctx.log(`could not start the cloud container of ${user.id} again: ${messageOf(err)}`));
+  // The container's key stopped with the account. It comes back with a new one.
+  if (ctx.store.syncCloud.getCloudPodByUser(user.id) && !ctx.store.activeKeys(user.id).some((k) => k.kind === "cloud")) {
+    void ensureUserCloudPod(ctx, user, { forceEnsure: true }).catch((err: unknown) => ctx.log(`could not start the cloud container of ${user.id} again: ${messageOf(err)}`));
   }
   return { user, ...made };
 }
@@ -63,12 +66,17 @@ export function signOutDevice(ctx: HubContext, key: HubApiKey, why: "person" | "
   if (key.kind === "device") ctx.store.syncCloud.renewMesh(key.userId, [key.id]);
 }
 
-/** Stops everything that acts for a user: keys, what is open, the invite and the cloud container. */
-async function stopAccount(ctx: HubContext, userId: string, why: "reset" | "disabled"): Promise<{ containerError?: string }> {
+/** Stops every key of a user, with what is open, and the invite. */
+function signOutAll(ctx: HubContext, userId: string, why: "reset" | "disabled"): void {
   const keys = ctx.store.activeKeys(userId).map((k) => k.id);
   ctx.store.deleteInvite(userId);
   ctx.auth.stopKeys(keys, why);
   ctx.store.syncCloud.renewMesh(userId, keys);
+}
+
+/** Stops everything that acts for a user: that, and the cloud container. */
+async function stopAccount(ctx: HubContext, userId: string, why: "reset" | "disabled"): Promise<{ containerError?: string }> {
+  signOutAll(ctx, userId, why);
   try {
     await stopCloudPod(ctx, userId);
     return {};
@@ -90,7 +98,7 @@ export async function disableAccount(ctx: HubContext, userId: string) {
   return { deleteAt, ...(await stopAccount(ctx, userId, "disabled")) };
 }
 
-/** The keys from before stay stopped. */
+/** The keys from before stay stopped. Not for an account in `deletingAccounts`. */
 export function enableAccount(ctx: HubContext, userId: string): { invite: { url: string; expiresAt: string } } {
   ctx.auth.stopKeys(ctx.store.activeKeys(userId).map((k) => k.id), "disabled");
   ctx.store.setUserDisabled(userId, false, null);
@@ -99,14 +107,23 @@ export function enableAccount(ctx: HubContext, userId: string): { invite: { url:
 
 /**
  * Deletes the account with everything the Hub and its cloud hosts have of it. When that fails half way, for example
- * because a cloud host does not answer, the account stays, disabled and due, and `sweepAccounts` tries again.
+ * because a cloud host does not answer, the account stays, disabled and due, and `sweepAccounts` tries again. While it
+ * runs nobody can enable the account: part of the data may be gone already.
  */
-export async function deleteAccount(ctx: HubContext, userId: string): Promise<void> {
+export function deleteAccount(ctx: HubContext, userId: string): Promise<void> {
+  const running = ctx.deletingAccounts.get(userId);
+  if (running) return running;
+  const mine = removeEverything(ctx, userId).finally(() => ctx.deletingAccounts.delete(userId));
+  ctx.deletingAccounts.set(userId, mine);
+  return mine;
+}
+
+async function removeEverything(ctx: HubContext, userId: string): Promise<void> {
   ctx.store.setUserDisabled(userId, true, new Date().toISOString());
-  await stopAccount(ctx, userId, "disabled");
-  // One that is just starting ends up stopped, and is there to delete then.
+  signOutAll(ctx, userId, "disabled");
+  // A container that is just starting ends up stopped, and is there to delete then.
   await ctx.ensuringPods.get(userId)?.catch(() => undefined);
-  await deleteCloudPod(ctx, userId, { data: true });
+  await deleteCloudFiles(ctx, userId);
   for (const clip of ctx.store.listClips(userId)) rmSync(clipDir(ctx, clip.id), { recursive: true, force: true });
   rmSync(userRepoPath(ctx, userId), { recursive: true, force: true });
   const { syncCloud } = ctx.store;
@@ -119,17 +136,20 @@ export async function deleteAccount(ctx: HubContext, userId: string): Promise<vo
 
 /** Every minute: containers of disabled users that did not stop, and accounts whose time is up. */
 export async function sweepAccounts(ctx: HubContext, now = Date.now()): Promise<void> {
-  for (const user of ctx.store.listUsers()) {
-    if (!user.disabled) continue;
-    const before = ctx.store.syncCloud.getCloudPodByUser(user.id)?.lastError;
+  for (const { id } of ctx.store.listUsers()) {
+    // As of now: the one before may have taken a while, and an admin may have enabled this one since.
+    const user = ctx.store.getUser(id);
+    if (!user?.disabled || ctx.deletingAccounts.has(id)) continue;
     try {
       if (user.deleteAt && Date.parse(user.deleteAt) <= now) {
         await deleteAccount(ctx, user.id);
         ctx.store.addAudit({ actorId: null, actor: "Helm Hub", action: "Deleted the disabled account and its data", userId: user.id, user: user.email, detail: "" });
       } else await stopCloudPod(ctx, user.id);
+      ctx.sweepErrors.delete(id);
     } catch (err) {
       const message = messageOf(err);
-      if (message !== before) ctx.log(`account ${user.id}: ${message}`);
+      if (message !== ctx.sweepErrors.get(id)) ctx.log(`account ${id}: ${message}`);
+      ctx.sweepErrors.set(id, message);
     }
   }
 }

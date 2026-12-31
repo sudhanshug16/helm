@@ -34,7 +34,7 @@ const log = async (hub: HubServer, key: string) => (await call(hub, "GET", "/api
 /** A Hub with one cloud host: the real agent, with containers that are only a list. */
 async function hubWithCloud(opts: { upstream?: (req: Request) => Promise<Response> } = {}) {
   const root = tempDir(), containers = new Map<string, "running" | "stopped">();
-  const host = { down: false, beforeEnsured: async () => {} };
+  const host = { down: false, beforeEnsured: async () => {}, beforeRemoved: async () => {} };
   const agent = createCloudAgentServer({
     region: "ap-south-1", agentToken: "agent-token", stateDir: join(root, "state"), podsRootDir: join(root, "pods"), workspacesRootDir: join(root, "efs"), log: () => {},
     fetch: opts.upstream,
@@ -42,7 +42,7 @@ async function hubWithCloud(opts: { upstream?: (req: Request) => Promise<Respons
       async ensure(input) { await host.beforeEnsured(); containers.set(input.containerName, "running"); },
       async restart(name) { containers.set(name, "running"); },
       async stop(name) { if (containers.has(name)) containers.set(name, "stopped"); },
-      async remove(name) { containers.delete(name); },
+      async remove(name) { await host.beforeRemoved(); containers.delete(name); },
       async inspectStatus(name) { return containers.get(name) ?? "missing"; },
     },
   });
@@ -124,6 +124,114 @@ describe("a key is its user's alone", () => {
       ["The server's admin key", "Made the account and an invite", "member"],
     ]);
     expect((await log(hub, bob.key)).every((e) => e.user === "bob@example.com")).toBe(true);
+  });
+
+  test("an invite that a device made stops with that device, and not with another one", async () => {
+    const hub = makeHub(), alice = await createUser(hub, "alice@example.com");
+    const invite = async (key: string) => (await call(hub, "POST", "/api/me/invites", { key })).json.invite.url as string;
+    const accept = (url: string) => call(hub, "POST", "/api/invites/accept", { body: { token: parseHubInviteLink(url)!.token, deviceName: "Again" } });
+    const id = (label: string) => hub.store.activeKeys(alice.userId).find((k) => k.label === label)!.id;
+    for (const by of ["person", "admin"]) {
+      const stolen = await acceptInvite(hub, await invite(alice.key), "Stolen"), kept = await invite(stolen);
+      const path = by === "person" ? `/api/me/keys/${id("Stolen")}` : `/api/admin/keys/${id("Stolen")}`;
+      expect((await call(hub, "DELETE", path, { key: by === "person" ? alice.key : hub.adminKey })).status).toBe(200);
+      expect((await accept(kept)).status).toBe(410);
+    }
+    await acceptInvite(hub, await invite(alice.key), "Old");
+    const mine = await invite(alice.key);
+    await call(hub, "DELETE", `/api/me/keys/${id("Old")}`, { key: alice.key });
+    expect((await accept(mine)).status).toBe(201);
+  });
+
+  test("a request held open until after its key stopped changes nothing", async () => {
+    const { hub, ensure } = await hubWithCloud();
+    const alice = await createUser(hub, "alice@example.com"), boss = await createUser(hub, "boss@example.com", { role: "admin" });
+    await ensure(alice.key);
+    const clip = new FormData();
+    clip.set("video", new Blob([new Uint8Array([1])]), "v.webm");
+    const upload = new Request("http://x", { method: "POST", body: clip }), multipart = upload.headers.get("content-type")!;
+    const op = { seq: 1, podId: "pod_01J0000000000000000000000A", hlc: "1730000000001.0000.pod_01J0000000000000000000000A", opId: "op_01J00000000000000000000001", kind: "upsert", entityId: "task_1", payload: {}, prevHash: "0".repeat(64), hash: "a".repeat(64) };
+    const requests: [key: string, method: string, path: string, body: unknown, type?: string][] = [
+      [alice.key, "POST", "/api/me/keys", { label: "Thief" }],
+      [alice.key, "POST", "/api/sync/ops", { ops: [op] }],
+      [alice.key, "POST", "/api/sync/secrets", { expectedVersion: 0, encrypted: { v: 1, iv: "a", tag: "b", ciphertext: "c" } }],
+      [alice.key, "PUT", "/api/sync/files/content?namespace=workspace&path=a.txt", "late"],
+      [alice.key, "POST", "/api/clips", new Uint8Array(await upload.arrayBuffer()), multipart],
+      [alice.key, "POST", "/api/cloud/pod/ensure", {}],
+      [alice.key, "POST", "/api/webhooks", { name: "PRs", kind: "github" }],
+      [alice.key, "POST", "/api/issues", { kind: "helm_bug", severity: "low", title: "x", description: "" }],
+      [boss.key, "POST", "/api/admin/users", { email: "friend@example.com", role: "admin" }],
+    ];
+    const held = requests.map(([key, method, path, body, type]) => {
+      let finish = () => {};
+      const bytes = body instanceof Uint8Array ? body : new TextEncoder().encode(typeof body === "string" ? body : JSON.stringify(body));
+      const stream = new ReadableStream<Uint8Array>({ start(c) {
+        c.enqueue(bytes.slice(0, 1));
+        finish = () => { try { c.enqueue(bytes.slice(1)); c.close(); } catch { /* the Hub hung up */ } };
+      } });
+      const res = Promise.resolve(hub.fetch(new Request(`http://hub.local${path}`, { method, headers: { authorization: `Bearer ${key}`, "content-type": type ?? "application/json" }, body: stream, duplex: "half" } as RequestInit)));
+      return { path, res, finish };
+    });
+    await Bun.sleep(20);
+    for (const { userId } of [alice, boss]) expect((await admin(hub, "POST", `/api/admin/users/${userId}/reset`)).status).toBe(200);
+    for (const { finish } of held) finish();
+    for (const { path, res } of held) expect([path, (await res).status]).toEqual([path, 401]);
+    expect(hub.store.activeKeys(alice.userId)).toEqual([]);
+    const count = (table: string) => (hub.store.raw.query(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n;
+    expect(["hub_sync_ops", "hub_sync_secrets", "hub_sync_files", "hub_clips", "hub_webhooks", "hub_issues"].map((t) => [t, count(t)]).filter(([, n]) => n !== 0)).toEqual([]);
+    expect(hub.store.listUsers()).toHaveLength(2);
+    expect((readdirSync(join(hub.dir, "sync-blobs"), { recursive: true }) as string[]).filter((f) => f.includes("/"))).toEqual([]);
+  });
+
+  test("a request to the container that is held open until after its key stopped does not get there whole", async () => {
+    const hub = makeHub({ fetch: (req) => fetch(req) }), alice = await createUser(hub, "alice@example.com");
+    const got: string[] = [];
+    let started = () => {};
+    const pod = Bun.serve({ port: 0, hostname: "127.0.0.1", async fetch(req) { started(); got.push(await req.text().catch(() => "cut")); return new Response("done"); } });
+    cleanups.push(() => pod.stop(true));
+    const host = hub.store.syncCloud.createCloudHost({ region: "r1", label: "R", endpointUrl: `http://127.0.0.1:${pod.port}`, agentToken: "agent-token" });
+    hub.store.syncCloud.upsertCloudPod({ userId: alice.userId, hostId: host.id, region: "r1", containerName: "c", ownerToken: "owner-token", status: "running" });
+    const run = (between: () => Promise<unknown>) => hub.fetch(new Request("http://hub.local/pods/me/api/run", { method: "POST", headers: { authorization: `Bearer ${alice.key}` }, duplex: "half", body: new ReadableStream<Uint8Array>({ async start(c) {
+      c.enqueue(new TextEncoder().encode("first "));
+      await between();
+      try { c.enqueue(new TextEncoder().encode("second")); c.close(); } catch { /* the Hub hung up */ }
+    } }) } as RequestInit));
+    expect((await run(async () => {})).status).toBe(200);
+    expect(got).toEqual(["first second"]);
+    const there = new Promise<void>((resolve) => { started = resolve; });
+    const key = hub.store.activeKeys(alice.userId)[0]!.id;
+    const res = await run(async () => { await there; await admin(hub, "DELETE", `/api/admin/keys/${key}`); await Bun.sleep(50); });
+    expect([res.status, (await res.json() as Json).code]).toEqual([401, "signed_out"]);
+    await Bun.sleep(50);
+    expect(got.filter((body) => body === "first second")).toHaveLength(1);
+  });
+
+  test("a push held open until after its key stopped changes no repository", async () => {
+    const hub = makeHub(), alice = await createUser(hub, "alice@example.com"), path = `/git/users/${alice.userId}.git`;
+    const git = (args: string[], stdin?: string) => Bun.spawnSync(["git", ...args], { stdin: stdin === undefined ? "ignore" : Buffer.from(stdin), env: { PATH: process.env.PATH, HOME: "/nonexistent", GIT_CONFIG_NOSYSTEM: "1", GIT_AUTHOR_NAME: "a", GIT_AUTHOR_EMAIL: "a@example.com", GIT_COMMITTER_NAME: "a", GIT_COMMITTER_EMAIL: "a@example.com" } }).stdout;
+    const work = tempDir();
+    git(["init", "--quiet", work]);
+    const tree = git(["-C", work, "mktree"], "").toString().trim(), commit = git(["-C", work, "commit-tree", tree, "-m", "x"]).toString().trim();
+    const pack = git(["-C", work, "pack-objects", "--stdout"], `${commit}\n${tree}\n`);
+    const command = `${"0".repeat(40)} ${commit} refs/heads/main\0 report-status\n`;
+    const body = Buffer.concat([Buffer.from(`${(command.length + 4).toString(16).padStart(4, "0")}${command}0000`), pack]);
+    const refs = () => git(["-C", join(hub.dir, "repos", "users", `${alice.userId}.git`), "for-each-ref"]).toString();
+    const push = async (between: () => Promise<unknown>) => {
+      const stream = new ReadableStream<Uint8Array>({ async start(c) {
+        c.enqueue(body.subarray(0, -10));
+        await between();
+        try { c.enqueue(body.subarray(-10)); c.close(); } catch { /* the Hub hung up */ }
+      } });
+      const res = await hub.fetch(new Request(`http://hub.local${path}/git-receive-pack`, { method: "POST", headers: { authorization: `Bearer ${alice.key}`, "content-type": "application/x-git-receive-pack-request" }, body: stream, duplex: "half" } as RequestInit));
+      await res.text().catch(() => "");
+    };
+    await push(async () => { await Bun.sleep(50); await admin(hub, "POST", `/api/admin/users/${alice.userId}/reset`); await Bun.sleep(50); });
+    await Bun.sleep(200);
+    expect(refs()).toBe("");
+    // The same push is a good one while the key works.
+    alice.key = await acceptInvite(hub, (await admin(hub, "POST", `/api/admin/users/${alice.userId}/reset`)).json.invite.url);
+    await push(async () => {});
+    expect(refs()).toContain("refs/heads/main");
   });
 
   test("a device that is signed out also loses its place in the mesh, and the mesh gets a new token", async () => {
@@ -297,6 +405,74 @@ describe("leaving", () => {
     expect((await admin(hub, "DELETE", `/api/admin/users/${bob.userId}`)).status).toBe(200);
     expect(hub.store.getUser(bob.userId)).toBeNull();
   });
+
+  test("the files of a container that was deleted or forgotten before go with the account, from every host", async () => {
+    const { hub, host, root, ensure } = await hubWithCloud(), path = "/api/admin/cloud/hosts";
+    for (const forget of [false, true]) {
+      const alice = await createUser(hub, `alice-${forget}@example.com`), files = join(root, "pods", alice.userId);
+      await ensure(alice.key);
+      host.down = forget;
+      expect((await admin(hub, "DELETE", `/api/admin/cloud/pods/${alice.userId}${forget ? "?forget=1" : ""}`)).status).toBe(200);
+      expect(existsSync(join(files, "pod.env"))).toBe(true);
+      // The Hub does not let go of the host either, without being told to.
+      const hostId = hub.store.syncCloud.listCloudHosts()[0]!.id;
+      const kept = await admin(hub, "DELETE", `${path}/${hostId}`);
+      expect([kept.status, kept.json.canForget, kept.json.error]).toEqual([409, true, expect.stringContaining(`alice-${forget}@example.com`)]);
+      host.down = true;
+      expect((await admin(hub, "DELETE", `/api/admin/users/${alice.userId}`)).status).toBe(502);
+      expect(hub.store.getUser(alice.userId)).not.toBeNull();
+      host.down = false;
+      await sweepAccounts(hub.ctx);
+      expect([hub.store.getUser(alice.userId), existsSync(files)]).toEqual([null, false]);
+    }
+    // A host that is gone for good does not keep an account from being deleted.
+    const bob = await createUser(hub, "bob@example.com"), hostId = hub.store.syncCloud.listCloudHosts()[0]!.id;
+    await ensure(bob.key);
+    host.down = true;
+    await admin(hub, "DELETE", `/api/admin/cloud/pods/${bob.userId}?forget=1`);
+    expect((await admin(hub, "DELETE", `${path}/${hostId}?forget=1`)).status).toBe(200);
+    expect((await admin(hub, "GET", "/api/admin/audit")).json.entries[0]).toMatchObject({ action: "Removed a cloud host", detail: expect.stringContaining("bob@example.com") });
+    expect((await admin(hub, "DELETE", `/api/admin/users/${bob.userId}`)).status).toBe(200);
+  });
+
+  test("an account can't be enabled while it is being deleted, and is safe once it is enabled", async () => {
+    const { hub, host, containers, ensure } = await hubWithCloud(), alice = await createUser(hub, "alice@example.com");
+    const path = `/api/admin/users/${alice.userId}`, later = Date.now() + KEEP_DISABLED_MS + 60_000;
+    await ensure(alice.key);
+    await admin(hub, "POST", `${path}/disable`);
+    let answer = (_: "deleted" | "failed") => {};
+    const asked = () => new Promise<void>((resolve) => {
+      host.beforeRemoved = () => new Promise((ok, no) => { answer = (how) => how === "deleted" ? ok() : no(new Error("disk is busy")); resolve(); });
+    });
+    let waiting = asked();
+    let sweep = sweepAccounts(hub.ctx, later);
+    await waiting;
+    const early = await admin(hub, "POST", `${path}/enable`);
+    expect([early.status, early.json.error, early.json.invite]).toEqual([409, expect.stringContaining("being deleted right now"), undefined]);
+    answer("failed");
+    await sweep;
+    host.beforeRemoved = async () => {};
+
+    // It did not work out, and the admin changed their mind.
+    const on = await admin(hub, "POST", `${path}/enable`);
+    expect(on.status).toBe(200);
+    await sweepAccounts(hub.ctx, later);
+    const key = await acceptInvite(hub, on.json.invite.url);
+    expect((await me(hub, key)).status).toBe(200);
+    await hub.ctx.ensuringPods.get(alice.userId);
+    expect([...containers.values()]).toEqual(["running"]);
+
+    // One whose turn comes after a slow one, and who was enabled meanwhile, stays.
+    const bob = await createUser(hub, "bob@example.com");
+    for (const { userId } of [alice, bob]) await admin(hub, "POST", `/api/admin/users/${userId}/disable`);
+    waiting = asked();
+    sweep = sweepAccounts(hub.ctx, later);
+    await waiting;
+    expect((await admin(hub, "POST", `/api/admin/users/${bob.userId}/enable`)).status).toBe(200);
+    answer("deleted");
+    await sweep;
+    expect([hub.store.getUser(alice.userId), hub.store.getUser(bob.userId)?.disabled]).toEqual([null, false]);
+  });
 });
 
 describe("how far an admin reaches", () => {
@@ -348,6 +524,28 @@ describe("how far an admin reaches", () => {
     expect(page.headers.get("set-cookie")).toBeNull();
   });
 
+  test("nothing that somebody uploaded, or a provider answered, runs as the Hub", async () => {
+    const page = "<script>steal()</script>", html = { "content-type": "text/html" };
+    const hub = makeHub({ upstreamKeys: { openai: "sk" }, upstreamBases: { openai: "http://openai.fake" }, fetch: async () => new Response(page, { headers: html }) });
+    const alice = await createUser(hub, "alice@example.com");
+    const upload = (mimeType: string) => {
+      const clip = new FormData();
+      clip.set("meta", JSON.stringify({ mimeType }));
+      clip.set("video", new Blob([page]), "v.webm");
+      return call(hub, "POST", "/api/clips", { key: alice.key, body: clip });
+    };
+    for (const type of ["text/html", "image/svg+xml", "video/webm+html"]) expect((await upload(type)).status).toBe(400);
+    const watch = new URL((await upload("video/webm;codecs=vp9,opus")).json.clip.watchUrl).pathname;
+    // One from before the Hub looked at the type.
+    hub.store.raw.query("UPDATE hub_clips SET mime_type = 'text/html'").run();
+    const video = await call(hub, "GET", `${watch}/video`);
+    expect([video.status, video.headers.get("content-type"), video.headers.get("content-security-policy")]).toEqual([200, "video/webm", "sandbox"]);
+    const answer = await call(hub, "GET", `/proxy/llm/openai/v1/files/x?key=${alice.key}`);
+    expect([answer.text, answer.headers.get("content-security-policy")]).toEqual([page, "sandbox"]);
+    // The Hub's own pages do run.
+    for (const path of ["/dashboard", "/invite", watch]) expect((await call(hub, "GET", path)).headers.get("content-security-policy")).toContain("script-src 'unsafe-inline'");
+  });
+
   test("whatever an admin changes is in the audit log, which only admins read whole", async () => {
     const { hub } = await hubWithCloud(), boss = await createUser(hub, "boss@example.com", { role: "admin" }), alice = await createUser(hub, "alice@example.com");
     const as = (method: string, path: string, body?: unknown) => call(hub, method, path, { key: boss.key, body });
@@ -397,8 +595,12 @@ test("a Hub from before: every key and account stays, and who was disabled then 
   for (const [id, label, key] of [["key_1", "initial", "hk_old"], ["key_2", "", "my-own-key"], ["key_3", "cloud-pod-ap-south-1", "hk_cloud"]] as const) {
     db.query("INSERT INTO hub_api_keys (id, user_id, label, key_prefix, key_hash, created_at) VALUES (?, 'usr_a', ?, 'x', ?, ?)").run(id, label, sha256Hex(key), then);
   }
+  // Two hosts, one with the container she has, one with files of a container that was deleted.
+  for (const region of ["ap-south-1", "eu-west-1", "us-east-1"]) db.query("INSERT INTO hub_cloud_hosts (id, region, label, endpoint_url, agent_token, created_at, updated_at) VALUES (?1, ?1, ?1, ?1, 'token', ?2, ?2)").run(region, then);
+  db.query("INSERT INTO hub_cloud_pods (id, user_id, host_id, region, container_name, owner_token, status, created_at, updated_at) VALUES ('p', 'usr_a', 'us-east-1', 'us-east-1', 'c', 't', 'running', ?1, ?1)").run(then);
   db.close();
   const hub = makeHub({ dataDir: dir });
+  expect(hub.store.syncCloud.hostsWithFiles("usr_a").map((h) => h.id).sort()).toEqual(["ap-south-1", "us-east-1"]);
   for (const key of ["hk_old", "my-own-key", "hk_cloud"]) expect((await me(hub, key)).status).toBe(200);
   expect((await call(hub, "GET", "/api/me/keys", { key: "hk_old" })).json.keys.map((k: Json) => k.kind)).toEqual(["device", "device", "cloud"]);
   expect((await call(hub, "GET", "/api/admin/users", { key: "hk_cloud" })).status).toBe(403);

@@ -154,6 +154,7 @@ export function gitRoutes(ctx: HubContext): Hono<HubEnv> {
 
     const principal = ctx.auth.resolveRequest(c.req.raw);
     if (!principal) return challenge();
+    c.set("principal", principal);
 
     const push = isPushRequest(rest, url.search.slice(1));
     let repoPath: string;
@@ -164,7 +165,6 @@ export function gitRoutes(ctx: HubContext): Hono<HubEnv> {
       if (push && !isAdmin(principal)) return c.json({ error: "only admins can push to the shared automations" }, 403);
       repoPath = orgRepoPath(ctx);
       if (push && c.req.method === "POST") {
-        c.set("principal", principal);
         ctx.auth.audit(c, "Pushed to the shared automations");
       }
     }
@@ -192,18 +192,20 @@ export function gitRoutes(ctx: HubContext): Hono<HubEnv> {
 
     const proc = Bun.spawn(["git", "http-backend"], { env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
 
-    // Pump the request body into the CGI's stdin concurrently with reading stdout.
+    // Pump the request body into the CGI's stdin concurrently with reading stdout. When the key stops meanwhile, git sees
+    // the end of a push that is not complete, and changes nothing.
+    const incoming = req.method !== "GET" && req.method !== "HEAD" ? req.body?.getReader() : undefined;
+    const forget = principal.kind === "user" ? ctx.auth.whenStopped(principal.keyId, () => void incoming?.cancel().catch(() => undefined)) : () => {};
     const pump = (async () => {
       try {
-        if (req.body && req.method !== "GET" && req.method !== "HEAD") {
-          for await (const chunk of req.body) {
-            proc.stdin.write(chunk);
-            await proc.stdin.flush();
-          }
+        for (let chunk = await incoming?.read(); chunk && !chunk.done; chunk = await incoming?.read()) {
+          proc.stdin.write(chunk.value);
+          await proc.stdin.flush();
         }
       } catch {
         // client went away; let git see EOF
       } finally {
+        forget();
         try {
           await proc.stdin.end();
         } catch {

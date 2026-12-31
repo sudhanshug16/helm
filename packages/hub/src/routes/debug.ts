@@ -8,7 +8,7 @@ import {
   type ChatDebugSnapshot,
 } from "@helm/protocol";
 import { Hono, type Context } from "hono";
-import { isAdmin, principalUser, requireUser, type HubEnv } from "../auth";
+import { isAdmin, principalUser, requireUser, stoppedMeanwhile, type HubEnv } from "../auth";
 import type { HubContext } from "../context";
 import { nowIso, type HubDebugSnapshotRecord } from "../db";
 import { escapeHtml, newShareToken, SHARE_TOKEN_RE } from "./clips";
@@ -133,6 +133,8 @@ export function debugRoutes(ctx: HubContext): Hono<HubEnv> {
     const declared = Number(c.req.header("content-length") ?? "0");
     if (Number.isFinite(declared) && declared > CHAT_DEBUG_MAX_BYTES) return c.json({ error: `debug snapshot too large (max ${CHAT_DEBUG_MAX_BYTES} bytes)` }, 413);
     const body = await c.req.text();
+    const stopped = stoppedMeanwhile(c);
+    if (stopped) return stopped;
     if (Buffer.byteLength(body, "utf8") > CHAT_DEBUG_MAX_BYTES) return c.json({ error: `debug snapshot too large (max ${CHAT_DEBUG_MAX_BYTES} bytes)` }, 413);
     let json: unknown;
     try {

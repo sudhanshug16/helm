@@ -723,7 +723,22 @@ export class HubSyncCloudStore {
         seen: input.lastSeenAt ?? null,
         now,
       });
+    this.db.query("INSERT OR IGNORE INTO hub_cloud_files (user_id, host_id) VALUES (?, ?)").run(input.userId, input.hostId);
     return this.getCloudPodByUser(input.userId)!;
+  }
+
+  /** The hosts that have files of a user, also from a container they no longer have. */
+  hostsWithFiles(userId: string): StoredCloudHost[] {
+    return (this.db.query("SELECT h.* FROM hub_cloud_hosts h JOIN hub_cloud_files f ON f.host_id = h.id WHERE f.user_id = ?").all(userId) as CloudHostRow[]).map(toCloudHost);
+  }
+
+  /** The email addresses of everybody who has files on a host. */
+  filesOnHost(hostId: string): string[] {
+    return (this.db.query("SELECT u.email FROM hub_users u JOIN hub_cloud_files f ON f.user_id = u.id WHERE f.host_id = ? ORDER BY u.email").all(hostId) as { email: string }[]).map((r) => r.email);
+  }
+
+  cloudFilesDeleted(userId: string, hostId: string): void {
+    this.db.query("DELETE FROM hub_cloud_files WHERE user_id = ? AND host_id = ?").run(userId, hostId);
   }
 
   getCloudPodByUser(userId: string): StoredCloudPod | null {

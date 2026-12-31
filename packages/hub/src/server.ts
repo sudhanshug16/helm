@@ -90,6 +90,8 @@ function endWithKey(auth: HubAuth): MiddlewareHandler<HubEnv> {
     const { body } = c.res;
     if (principal?.kind !== "user" || !body) return;
     const { keyId } = principal;
+    // That the key has stopped is an answer it still gets.
+    if (c.res.status === 401 && !auth.isActive(keyId)) return;
     const reader = body.getReader();
     let forget = () => {};
     const guarded = new ReadableStream<Uint8Array>({
@@ -155,6 +157,8 @@ export function createHubServer(opts: HubServerOptions): HubServer {
     blobStore: opts.blobStore ?? resolveBlobStore(dataDir, env),
     activeTransfers: new Map(),
     ensuringPods: new Map(),
+    deletingAccounts: new Map(),
+    sweepErrors: new Map(),
     log,
   };
 
@@ -174,6 +178,13 @@ export function createHubServer(opts: HubServerOptions): HubServer {
   });
   app.notFound((c) => c.json({ error: "not found" }, 404));
 
+  // The dashboard keeps its user's key where any page of this origin can read it. So only the Hub's own pages, which say
+  // what they need, run here: nothing that somebody uploaded, or that a provider answered.
+  app.use(async (c, next) => {
+    await next();
+    if (!c.res.headers.has("content-security-policy")) c.res.headers.set("content-security-policy", "sandbox");
+  });
+
   app.get("/", (c) => c.redirect("/dashboard"));
   app.get("/healthz", (c) => c.json({ ok: true, service: "helm-hub", version: HUB_VERSION }));
   app.get("/dashboard", (c) => {
@@ -187,7 +198,7 @@ export function createHubServer(opts: HubServerOptions): HubServer {
     return c.html(renderDashboardHtml());
   });
 
-  for (const path of ["/pods/me", "/pods/me/*", "/p/*", "/proxy/*"]) app.use(path, endWithKey(auth));
+  for (const path of ["/pods/me", "/pods/me/*", "/p/*", "/proxy/*", "/git/*"]) app.use(path, endWithKey(auth));
 
   app.route("/", adminRoutes(ctx));
   app.route("/", eventRoutes(ctx));

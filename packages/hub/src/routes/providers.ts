@@ -7,7 +7,7 @@ import {
 } from "@helm/protocol";
 import { Hono, type Context } from "hono";
 import { z } from "zod";
-import { constantTimeEquals, isAdmin, requireUser, type HubEnv } from "../auth";
+import { constantTimeEquals, isAdmin, requireUser, stoppedMeanwhile, type HubEnv } from "../auth";
 import { getOAuthSessions, parseJsonBody, type HubContext, type HubOAuthSession } from "../context";
 import {
   monthStart,
@@ -216,6 +216,8 @@ async function parseOptionalJsonBody<S extends z.ZodType>(
   schema: S,
 ): Promise<{ ok: true; data: z.output<S> } | { ok: false; response: Response }> {
   const text = await c.req.text();
+  const stopped = stoppedMeanwhile(c);
+  if (stopped) return { ok: false, response: stopped };
   if (!text.trim()) {
     const parsed = schema.safeParse({});
     if (!parsed.success) return { ok: false, response: c.json({ error: "invalid request body", issues: parsed.error.issues }, 400) };
@@ -473,6 +475,8 @@ export function providerRoutes(ctx: HubContext): Hono<HubEnv> {
     const bodyBuf = hasBody ? await req.arrayBuffer() : null;
     const bodyBytes = bodyBuf ? new Uint8Array(bodyBuf) : null;
     const requested = await inspectRequest(provider.type, rest, req, bodyBuf);
+    const stopped = stoppedMeanwhile(c);
+    if (stopped) return stopped;
     const acc = newUsageAccumulator(requested.model, requested.serviceTier);
     const startedAt = Date.now();
     const upstreamTag = `native:${provider.type}`;

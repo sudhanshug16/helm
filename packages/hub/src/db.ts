@@ -537,8 +537,19 @@ CREATE TABLE hub_invites (
   token_hash TEXT NOT NULL UNIQUE,
   created_at TEXT NOT NULL,
   expires_at TEXT NOT NULL,
-  used_at TEXT
+  used_at TEXT,
+  key_id TEXT
 );
+
+-- Which hosts have files of a user. The files stay when a container is deleted, so this outlives hub_cloud_pods.
+-- Of containers deleted before this only the region is known, from their keys.
+CREATE TABLE hub_cloud_files (
+  user_id TEXT NOT NULL REFERENCES hub_users(id) ON DELETE CASCADE,
+  host_id TEXT NOT NULL REFERENCES hub_cloud_hosts(id) ON DELETE CASCADE,
+  PRIMARY KEY (user_id, host_id)
+);
+INSERT INTO hub_cloud_files SELECT user_id, host_id FROM hub_cloud_pods;
+INSERT OR IGNORE INTO hub_cloud_files SELECT k.user_id, h.id FROM hub_api_keys k JOIN hub_cloud_hosts h ON k.label = 'cloud-pod-' || h.region;
 
 CREATE TABLE hub_audit_log (
   seq INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1741,10 +1752,11 @@ export class HubStore {
 
   // -- invites ---------------------------------------------------------------
 
-  putInvite(userId: string, tokenHash: string, expiresAt: string): HubInvite {
+  /** `keyId`: the device that made it. Null when an admin did. */
+  putInvite(userId: string, tokenHash: string, expiresAt: string, keyId: string | null): HubInvite {
     this.raw
-      .query("INSERT OR REPLACE INTO hub_invites (user_id, token_hash, created_at, expires_at, used_at) VALUES (?, ?, ?, ?, NULL)")
-      .run(userId, tokenHash, nowIso(), expiresAt);
+      .query("INSERT OR REPLACE INTO hub_invites (user_id, token_hash, created_at, expires_at, used_at, key_id) VALUES (?, ?, ?, ?, NULL, ?)")
+      .run(userId, tokenHash, nowIso(), expiresAt, keyId);
     return this.getInvite(userId)!;
   }
 
@@ -1824,8 +1836,9 @@ export class HubStore {
     return rows.map(toKey);
   }
 
-  /** Use `HubAuth.stopKeys`, which also closes what the key has open. */
+  /** Also stops the invite made with it, if nobody used that yet. Use `HubAuth.stopKeys`, which closes what the key has open too. */
   revokeKey(id: string, why: KeyStopReason): void {
+    this.raw.query("DELETE FROM hub_invites WHERE key_id = ? AND used_at IS NULL").run(id);
     this.raw.query("UPDATE hub_api_keys SET revoked_at = ?, revoked_why = ? WHERE id = ? AND revoked_at IS NULL").run(nowIso(), why, id);
   }
 
