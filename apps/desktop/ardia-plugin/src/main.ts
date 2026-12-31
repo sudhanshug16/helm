@@ -268,6 +268,7 @@ async function start() {
     if (event.settingsChanged || event.changedTabs.length || event.removedTabs.length || event.changedWindows.length) helm.redrawBookmarks?.();
   });
   themeChanged.on(() => { helm.redrawBookmarks?.(); helm.changed(); });
+  void registerSlot({ slot: "settings.section", key: "general", mode: "append", view: "src/ardia-settings.tsx" }).catch((error) => console.warn("[helm] line in Ardia's settings", String(error)));
   await completeLook().catch((error) => console.warn("[helm] look", String(error)));
   await showBookmarks().catch((error) => console.warn("[helm] bookmark selection", String(error)));
   closedChats = ((await get("closed")) as Record<string, Closed> | null) ?? {};

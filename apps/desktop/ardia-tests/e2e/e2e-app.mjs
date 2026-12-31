@@ -132,6 +132,14 @@ await suite([
     await app.call("activate_tab", { tab: (await app.chat(ids.login))[0].id }); await until("gone", () => gone(note));
     await sleep(1000); const count = notes().length; await answer(ids.login); await until("read", async () => await unread(ids.login) === 0); await sleep(3500); assert.deepEqual(notes().slice(count).filter((item) => item.body), []);
   }],
+  ["Browser in Helm's settings opens Ardia's own, and the line Helm there leads back", async () => {
+    await app.command("helm.settings"); const tab = (await until("settings", async () => { const now = await app.active(); return /section:settings/.test(now.url) && now; })).id, count = opened().length, before = (await app.tabs()).length;
+    await until("pressed", () => page(app, tab, click("Browser")), 15000); await until("asked", () => opened().slice(count).includes("open ardia://settings")); await sleep(1500); app.shot(`${app.dir}/f-ardia-settings.png`);
+    assert.equal((await app.tabs()).length, before, "no tab: Chromium's settings are not meant"); assert.equal((await app.active()).id, tab);
+    // At the end of General, in Ardia's own window over the other one.
+    await app.call("activate_tab", { tab: (await app.tabs()).find((item) => item.pinned).id }); app.keys("wheel", 820, 500, 60); await sleep(900); app.shot(`${app.dir}/f-ardia-settings-end.png`); app.keys("click", 820, 728);
+    await until("Helm's settings", async () => (await app.active()).id === tab); assert.equal((await app.tabs()).length, before);
+  }],
   ["with Ardia deleted, only the setup window opens", async () => {
     run("app-scratch", ["stop"]); run("app-scratch", ["start", app.name], { NO_ARDIA: "1" });
     await until("window", async () => (await windows()).includes("setup.html"), 20000); assert.deepEqual((await windows()).sort(), ["background.html", "setup.html"]);

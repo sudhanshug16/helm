@@ -11,7 +11,7 @@ import { SecretRequestsStrip } from "../components/SecretRequestCard";
 import { cx, Dot, EmptyState, Modal, Panel, Pill, ProgressBar, Segmented, Spinner, useAction, ViewHeader, type Tone } from "../components/ui";
 import { urlHost } from "../lib/browser";
 import { useIsDeveloperMode } from "../lib/dev-mode";
-import { useHelmAppLink } from "../lib/helm-app";
+import { openBrowserSettings, useHelmApp, useHelmAppLink } from "../lib/helm-app";
 import { age, compact, recentRuns, runDuration, shortTime, syncedText, syncStatsText, textLabel, usd } from "../lib/presentation";
 import { DictationSettings } from "./DictationSettings";
 import { HabitsSettings } from "./HabitsSettings";
@@ -436,6 +436,9 @@ function SettingsPage({ tab }: { tab: SettingsTab }) {
   }
 }
 
+const NAV_ENTRY = "group flex h-[30px] shrink-0 items-center gap-2.5 rounded-md px-2 text-[13px] font-medium whitespace-nowrap transition-colors duration-100 md:w-full";
+const NAV_REST = "text-fg-2 hover:bg-hover hover:text-fg";
+
 /** Settings: a sub-page rail on the left, one page at a time on the right. */
 export function SettingsView() {
   const { tab, openSettings } = useHelmStore(useShallow((state) => ({ tab: state.settingsTab, openSettings: state.openSettings })));
@@ -445,6 +448,8 @@ export function SettingsView() {
 export function SettingsLayout({ tab, onSelect }: { tab: SettingsTab; onSelect: (tab: SettingsTab) => void }) {
   const developerMode = useIsDeveloperMode();
   useHelmAppLink();
+  const browserSettings = useHelmApp((state) => state.state === "ready");
+  const browser = useAction();
   const visibleTabs = SETTINGS_TABS.filter((item) => developerMode || item.id !== "harnesses");
   useEffect(() => {
     if (!developerMode && tab === "harnesses") onSelect("general");
@@ -463,12 +468,16 @@ export function SettingsLayout({ tab, onSelect }: { tab: SettingsTab; onSelect: 
         {visibleTabs.map(({ id, label, icon: Icon }) => {
           const active = id === current.id;
           return <button key={id} type="button" onClick={() => onSelect(id)} aria-current={active ? "page" : undefined}
-            className={cx("group flex h-[30px] shrink-0 items-center gap-2.5 rounded-md px-2 text-[13px] font-medium whitespace-nowrap transition-colors duration-100 md:w-full",
-              active ? "bg-active text-fg" : "text-fg-2 hover:bg-hover hover:text-fg")}>
+            className={cx(NAV_ENTRY, active ? "bg-active text-fg" : NAV_REST)}>
             <Icon size={15} strokeWidth={active ? 2 : 1.75} className={active ? "text-fg" : "text-fg-3 group-hover:text-fg-2"} />
             <span className="text-left">{label}</span>
           </button>;
         })}
+        {browserSettings && <button type="button" disabled={browser.busy} onClick={() => void browser.run(openBrowserSettings)} title="Tabs, passwords, privacy, shortcuts" aria-label="Browser settings, in Ardia" className={cx(NAV_ENTRY, NAV_REST)}>
+          <Globe size={15} strokeWidth={1.75} className="text-fg-3 group-hover:text-fg-2" />
+          <span className="text-left">Browser</span>
+          <ArrowUpRight size={13} aria-hidden className="text-fg-3 md:ml-auto" />
+        </button>}
       </nav>
       <ResizeHandle
         orientation="vertical"

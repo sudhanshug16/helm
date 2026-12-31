@@ -113,4 +113,6 @@ export const appTelemetry = {
 };
 /** The app's part of the diagnostics bundle. */
 export const appDiagnostics = () => callApp<DesktopDiagnosticsBundle>("diagnostics.get");
+/** Ardia's own settings. A page can't open them, and to a plugin `ardia://settings` is Chromium's page. */
+export const openBrowserSettings = () => callApp<{ ok: true }>("browserSettings.open");
 export const openAppCloudFolder = () => callApp<{ ok: true }>("cloudFolder.open");

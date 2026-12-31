@@ -33,6 +33,7 @@ Ask Helm (Cmd+J) makes a chat  --app-->  helmd  --desktop.show event-->  plugin 
 | `cli.status`, `.install` | The `helm` command |
 | `telemetry.get`, `.set`, `diagnostics.get` | Crash reporting, and the report a person copies |
 | `logs.open`, `cloudFolder.open` | Show the log folder, or Helm's Cloud folder |
+| `browserSettings.open` | Opens Ardia's own settings window: always `ardia://settings` |
 
 The list is `DESKTOP_CALLS` in `packages/protocol/src/desktop-link.ts`.
 

@@ -17,6 +17,7 @@ function calls(folder: string, fails = "") {
     telemetry: { status: () => ({ enabled: true }) as never, setEnabled: (enabled) => ({ enabled }) as never },
     diagnostics: () => ({ appVersion: "1" }) as never,
     cloudFolder: async () => folder,
+    openArdia: async (url) => { opened.push(url); return !fails; },
     openPath: async (path) => { opened.push(path); return fails; },
     reveal: (path) => { shown.push(path); },
   });
@@ -70,4 +71,11 @@ test("a page can open the recorder panel, and that is all: nothing reaches the p
   expect(await handlers["recorder.open"]({})).toEqual({ recording: false });
   await handlers["clips.export"]({ id: "clp_1", format: "mp4" });
   expect([asked, app]).toEqual([[], ["panel", { id: "clp_1", format: "mp4" }]]);
+});
+
+test("the browser's settings: always the same address", async () => {
+  const app = calls(dir);
+  expect(await app.handlers["browserSettings.open"]({ url: "https://example.com" })).toEqual({ ok: true });
+  expect(app.opened).toEqual(["ardia://settings"]);
+  await expect(calls(dir, "no").handlers["browserSettings.open"]({}) as Promise<unknown>).rejects.toThrow("didn't open");
 });

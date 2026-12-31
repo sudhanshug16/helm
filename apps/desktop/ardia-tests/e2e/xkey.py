@@ -25,6 +25,11 @@ elif sys.argv[2] == "move":
     # Two steps, so the window sees the pointer move and not only arrive.
     for x_, y_ in zip(map(int, sys.argv[3::2]), map(int, sys.argv[4::2])):
         for off in (3, 0): t.XTestFakeMotionEvent(d, -1, x_ + off, y_, 0); flush()
+elif sys.argv[2] == "wheel":
+    # Down, over X Y, N notches.
+    t.XTestFakeMotionEvent(d, -1, int(sys.argv[3]), int(sys.argv[4]), 0); flush()
+    for _ in range(int(sys.argv[5])):
+        for down in (1, 0): t.XTestFakeButtonEvent(d, 5, down, 0); flush()
 elif sys.argv[2] == "drop": t.XTestFakeButtonEvent(d, 1, 0, 0); flush()
 elif sys.argv[2] in ("drag", "swift", "hold"):
     x0, y0, x1, y1 = map(int, sys.argv[3:7]); t.XTestFakeMotionEvent(d, -1, x0, y0, 0); flush(); t.XTestFakeButtonEvent(d, 1, 1, 0); flush()

@@ -60,13 +60,13 @@ test("only listed calls with the right details are relayed, and none of them cap
   const app = await dial(OWNER_TOKEN);
   await wait(() => app.got.length);
   for (const body of [{ method: "dictation.start" }, { method: "toString" }, { method: "clips.start" }, { method: "clips.setup" }, { method: "recorder.open", params: { start: true } }, { method: "microphone.name", params: { name: " ", deviceId: "a" } }, { method: "microphone.set", params: { deviceId: "a", setup: "b" } }, { method: "clips.export", params: { id: "../x", format: "mp4" } },
-    { method: "clips.export", params: { id: "clp_01JAAAAAAAAAAAAAAAAAAAAAAA", format: "mp4", path: "/tmp/x" } }, { method: "app.setMode", params: { ardia: false } }, { method: "recordings.retry", params: { id: "../x" } }, { method: "cloudFolder.open", params: { path: "/" } },
+    { method: "clips.export", params: { id: "clp_01JAAAAAAAAAAAAAAAAAAAAAAA", format: "mp4", path: "/tmp/x" } }, { method: "app.setMode", params: { ardia: false } }, { method: "recordings.retry", params: { id: "../x" } }, { method: "cloudFolder.open", params: { path: "/" } }, { method: "browserSettings.open", params: { url: "ardia://settings/passwords" } },
     { method: "permissions.request", params: { kind: "disk" } }, { method: "app.status", params: { extra: 1 } }, {}]) {
     expect((await call(body)).status).toBe(400);
   }
   expect(app.got.some((frame) => frame.type === "call")).toBe(false);
   // Adding to this list needs a look at docs/app-link.md in helm-for-ardia: no call may start a capture.
-  expect(Object.keys(DESKTOP_CALLS).sort()).toEqual(["app.status", "cli.install", "cli.status", "clips.export", "cloudFolder.open", "diagnostics.get", "dictation.hotkey", "dictation.sync",
+  expect(Object.keys(DESKTOP_CALLS).sort()).toEqual(["app.status", "browserSettings.open", "cli.install", "cli.status", "clips.export", "cloudFolder.open", "diagnostics.get", "dictation.hotkey", "dictation.sync",
     "hotkeys.pause", "logs.open", "microphone.forget", "microphone.get", "microphone.name", "microphone.set", "permissions.get", "permissions.openSettings", "permissions.request",
     "pointAsk.get", "pointAsk.set", "pointAsk.start", "recorder.open", "recordings.delete", "recordings.list", "recordings.retry", "telemetry.get", "telemetry.set"]);
 });

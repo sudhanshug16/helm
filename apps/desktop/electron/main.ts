@@ -209,7 +209,7 @@ const appCalls = (): AppCallHandlers => ({
   "logs.open": async () => { const dir = diagnosticsLogDir(); return !!dir && !(await shell.openPath(dir)); },
   ...pageCalls({
     openRecorder: () => need(clipPanel, "The recorder").show(), exportClip: (input) => clips().exportClip(input),
-    askShell: askPage, telemetry, diagnostics, cloudFolder: () => helmdCloudFolder(localUrl(), readOwnerToken()),
+    askShell: askPage, telemetry, diagnostics, openArdia, cloudFolder: () => helmdCloudFolder(localUrl(), readOwnerToken()),
     openPath: (path) => shell.openPath(path), reveal: (path) => shell.showItemInFolder(path),
   }),
 });

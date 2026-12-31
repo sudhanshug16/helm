@@ -8,6 +8,7 @@ import { useHelmStore } from "../store/useHelmStore";
 import { ClipsView } from "../views/ClipsView";
 import { DictationSettings } from "../views/DictationSettings";
 import { GeneralSettings } from "../views/SettingsGeneral";
+import { SettingsLayout } from "../views/SettingsView";
 import { installDom, type TestDom } from "./helpers/dom";
 
 let dom: TestDom, asked: [string, any][], answers: Record<string, unknown>, rpc: [string, any][];
@@ -202,4 +203,15 @@ test("Clips: a clip that opens as soon as it is recorded shows up, and so does i
   await act(async () => { document.dispatchEvent(new (window as any).Event("visibilitychange")); await Bun.sleep(30); });
   await click(button(container, "MP4"));
   expect(asked).toEqual([["clips.export", { id: "clp_1", format: "mp4", trimStartMs: 2000, trimEndMs: 5000 }]]);
+});
+
+test("the browser's own settings: one entry, only with the Helm app there, and nothing in the request", async () => {
+  const entry = (root: ParentNode) => root.querySelector<HTMLButtonElement>('nav button[aria-label="Browser settings, in Ardia"]'), selected: string[] = [];
+  answers = { "app.status": { version: "1", platform: "darwin" }, "browserSettings.open": { ok: true } };
+  const { container } = await dom.mount(<SettingsLayout tab="general" onSelect={(tab) => selected.push(tab)} />);
+  await settle(); asked = [];
+  expect(entry(container)?.textContent).toBe("Browser"); expect(entry(container)?.title).toBe("Tabs, passwords, privacy, shortcuts");
+  await click(entry(container)); await settle();
+  expect(asked.filter(([method]) => method !== "app.status")).toEqual([["browserSettings.open", {}]]); expect(selected).toEqual([]);
+  await act(async () => { useHelmApp.setState({ state: "offline" }); }); expect(entry(container)).toBeNull();
 });

@@ -49,6 +49,8 @@ export const DESKTOP_CALLS = {
   "telemetry.set": z.object({ enabled: z.boolean() }).strict(),
   "diagnostics.get": None,
   "cloudFolder.open": None,
+  /** Ardia's own settings window, and nothing the page could name. */
+  "browserSettings.open": None,
 } as const;
 /** Answer to `recordings.list`. */
 export interface SavedRecording { id: string; createdAt: string; durationMs: number; status: "recording" | "pending" | "completed" | "failed"; error?: string; busy?: boolean }
