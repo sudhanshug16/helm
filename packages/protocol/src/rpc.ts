@@ -752,7 +752,12 @@ export const DaemonSystemMethods = {
     "Read fleet-wide live upload/download transfers and 20 GB storage quota usage from Helm Hub.",
   ),
   "hub.files.syncNow": method(
-    Empty,
+    z.object({
+      /** Delete the files that are gone from this folder everywhere, if there are no more than this. */
+      confirmDeletes: z.number().int().positive().optional(),
+      /** Set the folder up again and bring back everything the Hub has; nothing is deleted. */
+      restoreMissing: z.boolean().optional(),
+    }).default({}),
     z.object({
       ok: z.literal(true),
       opLog: z.object({ pulled: z.number().int().nonnegative(), pushed: z.number().int().nonnegative() }),

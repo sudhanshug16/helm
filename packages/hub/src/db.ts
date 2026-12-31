@@ -520,6 +520,28 @@ CREATE TABLE hub_event_claims (
 );
 `,
   },
+  {
+    // Synced files: whether they can be run, and what was replaced or deleted, so it can be brought back.
+    version: 14,
+    sql: `
+ALTER TABLE hub_sync_files ADD COLUMN executable INTEGER NOT NULL DEFAULT 0;
+
+CREATE TABLE hub_sync_file_versions (
+  user_id TEXT NOT NULL REFERENCES hub_users(id) ON DELETE CASCADE,
+  namespace TEXT NOT NULL,
+  path TEXT NOT NULL,
+  version INTEGER NOT NULL,
+  sha256 TEXT NOT NULL,
+  size_bytes INTEGER NOT NULL,
+  mtime_ms INTEGER NOT NULL,
+  executable INTEGER NOT NULL,
+  replaced_at TEXT NOT NULL,
+  PRIMARY KEY (user_id, namespace, path, version)
+);
+CREATE INDEX hub_sync_file_versions_sha ON hub_sync_file_versions(sha256);
+CREATE INDEX hub_sync_files_sha ON hub_sync_files(sha256);
+`,
+  },
 ];
 
 export const nowIso = (): string => new Date().toISOString();

@@ -1,18 +1,20 @@
-import { createHash } from "node:crypto";
+import { rmSync } from "node:fs";
 import {
   HubMeshAnnounceRequestSchema,
   HubSyncFileNamespaceSchema,
   HubSyncTransferDirectionSchema,
   HubSyncTransferStateSchema,
+  MAX_SYNC_FILE_BYTES,
   normalizePodUrl,
   OpLogEntry,
   type HubActiveTransfer,
+  type HubSyncFileEntry,
   type HubSyncFileNamespace,
 } from "@helm/protocol";
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import { z } from "zod";
 import { requireUser, type HubEnv } from "../auth";
-import { LocalBlobStore, type HubBlobStore } from "../blob-store";
+import { LocalBlobStore, receiveUpload, removeLeftoverUploads, type HubBlobStore } from "../blob-store";
 import { intParam, parseJsonBody, type HubContext } from "../context";
 
 /**
@@ -25,9 +27,9 @@ import { intParam, parseJsonBody, type HubContext } from "../context";
  *   Desktop/Mobile show active uploads/downloads and agents wait instead of seeing "file missing".
  */
 
-export const DEFAULT_MAX_SYNC_FILE_BYTES = 50 * 1024 * 1024;
 const MAX_OPS_PUSH = 1_000;
 const TRANSFER_TTL_MS = 60_000;
+const CLEAN_UP_EVERY_MS = 60 * 60 * 1000;
 
 const PushOpsSchema = z.object({
   ops: z.array(OpLogEntry).max(MAX_OPS_PUSH),
@@ -56,6 +58,13 @@ const TransferReportSchema = z.object({
   state: HubSyncTransferStateSchema.default("active"),
 });
 
+const VersionQuerySchema = z.object({ expectedVersion: z.coerce.number().int().nonnegative() });
+const UploadQuerySchema = VersionQuerySchema.extend({
+  sha256: z.string().regex(/^[0-9a-f]{64}$/),
+  mtimeMs: z.coerce.number().positive().optional().catch(undefined),
+  executable: z.enum(["0", "1"]).default("0").transform((v) => v === "1"),
+});
+
 /**
  * Validate and canonicalize a relative POSIX sync path (`foo/bar.txt`).
  * Rejects traversal (`..`), absolute paths, drive letters, NUL/control chars, and empty segments.
@@ -79,6 +88,14 @@ function parseNamespace(raw: string | undefined): HubSyncFileNamespace | null {
   return parsed.success ? parsed.data : null;
 }
 
+/** The file a request is about, or the answer that says it names none. */
+function fileTarget(c: Context<HubEnv>): { namespace: HubSyncFileNamespace; path: string } | Response {
+  const namespace = parseNamespace(c.req.query("namespace"));
+  if (!namespace) return c.json({ error: "invalid namespace" }, 400);
+  const path = normalizeSyncPath(c.req.query("path"));
+  return path ? { namespace, path } : c.json({ error: "invalid file path" }, 400);
+}
+
 function listActiveTransfers(ctx: HubContext, userId: string, nowMs = Date.now()): HubActiveTransfer[] {
   const map = ctx.activeTransfers?.get(userId);
   if (!map) return [];
@@ -97,9 +114,37 @@ function listActiveTransfers(ctx: HubContext, userId: string, nowMs = Date.now()
 export function syncRoutes(ctx: HubContext): Hono<HubEnv> {
   const app = new Hono<HubEnv>();
   const auth = ctx.auth.requireAuth();
-  const maxFileBytes = ctx.maxSyncFileBytes ?? DEFAULT_MAX_SYNC_FILE_BYTES;
+  const maxFileBytes = ctx.maxSyncFileBytes ?? MAX_SYNC_FILE_BYTES;
   const blobStore: HubBlobStore = ctx.blobStore ?? new LocalBlobStore(ctx.dataDir);
   if (!ctx.activeTransfers) ctx.activeTransfers = new Map();
+  removeLeftoverUploads(ctx.dataDir);
+
+  /** One at a time per content: a clean-up may not delete what an upload is just about to use. */
+  const blobQueues = new Map<string, Promise<unknown>>();
+  const withBlob = <T>(sha256: string, work: () => Promise<T>): Promise<T> => {
+    const run = (blobQueues.get(sha256) ?? Promise.resolve()).catch(() => undefined).then(work);
+    blobQueues.set(sha256, run);
+    const done = () => { if (blobQueues.get(sha256) === run) blobQueues.delete(sha256); };
+    run.then(done, done);
+    return run;
+  };
+
+  const cleanedAt = new Map<string, number>();
+  /** Removes kept versions that are too old, and content nothing uses any more: after each change, and hourly for who only looks. */
+  const cleanUp = async (userId: string, changed: boolean): Promise<void> => {
+    const now = Date.now();
+    if (!changed && now - (cleanedAt.get(userId) ?? 0) < CLEAN_UP_EVERY_MS) return;
+    cleanedAt.set(userId, now);
+    try {
+      for (const sha256 of ctx.store.syncCloud.dropOldVersions(userId, now)) {
+        await withBlob(sha256, async () => {
+          if (!ctx.store.syncCloud.isBlobReferenced(sha256)) await blobStore.delete(sha256);
+        });
+      }
+    } catch (err) {
+      ctx.log(`could not remove old file versions: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
 
   // -- Account-scoped automatic pod mesh directory -------------------------
 
@@ -298,12 +343,13 @@ export function syncRoutes(ctx: HubContext): Hono<HubEnv> {
 
   // -- Unified workspace + attachments file sync (S3 or local blob store) --
 
-  app.get("/api/sync/files/manifest", auth, (c) => {
+  app.get("/api/sync/files/manifest", auth, async (c) => {
     const user = requireUser(c);
     if (user instanceof Response) return user;
     const ns = parseNamespace(c.req.query("namespace"));
     if (!ns) return c.json({ error: "invalid namespace (expected workspace or attachments)" }, 400);
     const includeDeleted = c.req.query("includeDeleted") !== "0";
+    await cleanUp(user.id, false);
     const files = ctx.store.syncCloud.listSyncFiles(user.id, ns, includeDeleted);
     const usedBytes = ctx.store.syncCloud.getUserStorageUsedBytes(user.id);
     const quotaBytes = ctx.store.syncCloud.getUserStorageQuotaBytes(user.id);
@@ -319,72 +365,78 @@ export function syncRoutes(ctx: HubContext): Hono<HubEnv> {
     });
   });
 
+  // Every write names the version it replaces (`expectedVersion`, 0 for a new path), so nobody overwrites a change they have not seen.
   app.put("/api/sync/files/content", auth, async (c) => {
     const user = requireUser(c);
     if (user instanceof Response) return user;
-    const ns = parseNamespace(c.req.query("namespace"));
-    if (!ns) return c.json({ error: "invalid namespace" }, 400);
-    const relPath = normalizeSyncPath(c.req.query("path"));
-    if (!relPath) return c.json({ error: "invalid file path" }, 400);
-
-    const contentLength = Number(c.req.header("content-length") ?? "0");
-    if (Number.isFinite(contentLength) && contentLength > maxFileBytes) {
-      return c.json({ error: `file exceeds maximum sync size (${Math.round(maxFileBytes / (1024 * 1024))} MiB)` }, 413);
-    }
-    const buf = new Uint8Array(await c.req.arrayBuffer());
-    if (buf.byteLength > maxFileBytes) {
-      return c.json({ error: `file exceeds maximum sync size (${Math.round(maxFileBytes / (1024 * 1024))} MiB)` }, 413);
-    }
-
-    // Enforce per-user storage quota (default 20 GiB; accounts for replacing an existing file at this path).
-    const quotaBytes = ctx.store.syncCloud.getUserStorageQuotaBytes(user.id);
-    const usedWithoutThis = ctx.store.syncCloud.getUserStorageUsedBytes(user.id, { namespace: ns, path: relPath });
-    if (usedWithoutThis + buf.byteLength > quotaBytes) {
-      return c.json(
-        {
-          error: "storage_quota_exceeded",
-          message: `Storage quota exceeded (${(usedWithoutThis / (1024 ** 3)).toFixed(2)} GiB / ${(quotaBytes / (1024 ** 3)).toFixed(1)} GiB used)`,
-          usedBytes: usedWithoutThis,
-          quotaBytes,
-          remainingBytes: Math.max(0, quotaBytes - usedWithoutThis),
-        },
-        413,
-      );
-    }
-
-    const sha256 = createHash("sha256").update(buf).digest("hex");
-    await blobStore.put(sha256, buf);
-
-    const rawMtime = Number(c.req.query("mtimeMs") ?? "");
-    const mtimeMs = Number.isFinite(rawMtime) && rawMtime > 0 ? rawMtime : Date.now();
+    const target = fileTarget(c);
+    if (target instanceof Response) return target;
+    const query = UploadQuerySchema.safeParse(c.req.query());
+    if (!query.success) return c.json({ error: "expectedVersion and the sha256 of the content are required" }, 400);
+    const { expectedVersion, sha256, mtimeMs, executable } = query.data;
     const podId = c.req.query("podId")?.trim() || null;
+    const store = ctx.store.syncCloud;
 
-    const entry = ctx.store.syncCloud.upsertSyncFile({
-      userId: user.id,
-      namespace: ns,
-      path: relPath,
-      sha256,
-      sizeBytes: buf.byteLength,
-      mtimeMs,
-      updatedByPodId: podId,
-    });
+    const tooLarge = () => c.json({ error: `The file is too large to sync: the Hub takes up to ${Math.round(maxFileBytes / (1024 * 1024))} MB.` }, 413);
+    const conflict = (current: HubSyncFileEntry | null) => c.json({ error: "the file changed on the Hub", current }, 409);
+    const overQuota = (sizeBytes: number) => {
+      const quotaBytes = store.getUserStorageQuotaBytes(user.id);
+      const usedBytes = store.getUserStorageUsedBytes(user.id, target);
+      if (usedBytes + sizeBytes <= quotaBytes) return null;
+      return c.json({
+        error: "storage_quota_exceeded",
+        message: `Storage quota exceeded (${(usedBytes / 1024 ** 3).toFixed(2)} GiB / ${(quotaBytes / 1024 ** 3).toFixed(1)} GiB used)`,
+        usedBytes,
+        quotaBytes,
+        remainingBytes: Math.max(0, quotaBytes - usedBytes),
+      }, 413);
+    };
 
-    // Clear any in-flight upload lease for this exact path from this pod once committed.
-    const map = ctx.activeTransfers?.get(user.id);
-    if (map) {
-      for (const [tid, rec] of map) {
-        if (rec.transfer.namespace === ns && rec.transfer.path === relPath && rec.transfer.direction === "upload" && (!podId || rec.transfer.podId === podId)) {
-          map.delete(tid);
-        }
-      }
+    // Refuse what can be refused before the content is sent. The write below decides.
+    const declaredBytes = Number(c.req.header("content-length")) || 0;
+    if (declaredBytes > maxFileBytes) return tooLarge();
+    const before = store.getSyncFile(user.id, target.namespace, target.path);
+    if ((before?.version ?? 0) !== expectedVersion) return conflict(before);
+    const refused = overQuota(declaredBytes);
+    if (refused) return refused;
+
+    let upload: Awaited<ReturnType<typeof receiveUpload>>;
+    try {
+      upload = await receiveUpload(ctx.dataDir, c.req.raw.body, maxFileBytes);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === "ENOSPC") return c.json({ error: "The Hub's disk is full." }, 507);
+      if (c.req.raw.signal.aborted) return c.json({ error: "the upload was broken off" }, 400);
+      throw err;
     }
-
-    return c.json({
-      ok: true,
-      entry,
-      usedBytes: usedWithoutThis + buf.byteLength,
-      quotaBytes,
-    });
+    if (!upload) return tooLarge();
+    try {
+      if (upload.sha256 !== sha256) return c.json({ error: "The file changed while it was being uploaded." }, 422);
+      return await withBlob(sha256, async () => {
+        const refused = overQuota(upload.sizeBytes);
+        if (refused) return refused;
+        await blobStore.put(sha256, upload.path);
+        const written = store.writeSyncFile({
+          userId: user.id,
+          ...target,
+          expectedVersion,
+          content: { sha256, sizeBytes: upload.sizeBytes, mtimeMs: mtimeMs ?? Date.now(), executable },
+          updatedByPodId: podId,
+        });
+        if (!written.ok) {
+          if (!store.isBlobReferenced(sha256)) await blobStore.delete(sha256);
+          return conflict(written.current);
+        }
+        // The upload is no longer in flight.
+        const transfers = ctx.activeTransfers?.get(user.id);
+        for (const [id, { transfer }] of transfers ?? []) {
+          if (transfer.namespace === target.namespace && transfer.path === target.path && transfer.direction === "upload" && (!podId || transfer.podId === podId)) transfers!.delete(id);
+        }
+        return c.json({ ok: true, entry: written.entry, usedBytes: store.getUserStorageUsedBytes(user.id), quotaBytes: store.getUserStorageQuotaBytes(user.id) });
+      });
+    } finally {
+      rmSync(upload.path, { force: true });
+      await cleanUp(user.id, true);
+    }
   });
 
   app.get("/api/sync/files/content", auth, async (c) => {
@@ -416,6 +468,7 @@ export function syncRoutes(ctx: HubContext): Hono<HubEnv> {
         "x-helm-file-sha256": entry.sha256,
         "x-helm-file-version": String(entry.version),
         "x-helm-file-mtime": String(entry.mtimeMs),
+        "x-helm-file-executable": entry.executable ? "1" : "0",
         "cache-control": "private, max-age=60",
       },
     });
@@ -424,22 +477,55 @@ export function syncRoutes(ctx: HubContext): Hono<HubEnv> {
   app.delete("/api/sync/files/entry", auth, async (c) => {
     const user = requireUser(c);
     if (user instanceof Response) return user;
+    const target = fileTarget(c);
+    if (target instanceof Response) return target;
+    const query = VersionQuerySchema.safeParse(c.req.query());
+    if (!query.success) return c.json({ error: "expectedVersion is required" }, 400);
+    const written = ctx.store.syncCloud.writeSyncFile({
+      userId: user.id,
+      ...target,
+      expectedVersion: query.data.expectedVersion,
+      content: null,
+      updatedByPodId: c.req.query("podId")?.trim() || null,
+    });
+    if (!written.ok) return c.json({ error: "the file changed on the Hub", current: written.current }, 409);
+    await cleanUp(user.id, true);
+    return c.json({ ok: true, entry: written.entry });
+  });
+
+  // -- Replaced and deleted files, kept for 30 days ------------------------
+
+  app.get("/api/sync/files/versions", auth, (c) => {
+    const user = requireUser(c);
+    if (user instanceof Response) return user;
     const ns = parseNamespace(c.req.query("namespace"));
     if (!ns) return c.json({ error: "invalid namespace" }, 400);
-    const relPath = normalizeSyncPath(c.req.query("path"));
-    if (!relPath) return c.json({ error: "invalid file path" }, 400);
-    const podId = c.req.query("podId")?.trim() || null;
-    const prev = ctx.store.syncCloud.getSyncFile(user.id, ns, relPath);
-    const entry = ctx.store.syncCloud.markSyncFileDeleted({
+    const path = c.req.query("path");
+    const relPath = path === undefined ? undefined : normalizeSyncPath(path);
+    if (relPath === null) return c.json({ error: "invalid file path" }, 400);
+    return c.json({ versions: ctx.store.syncCloud.listSyncFileVersions(user.id, ns, relPath) });
+  });
+
+  /** Makes a kept version the current one again; what it replaces is kept in its turn. Pods pick it up like any other change. */
+  app.post("/api/sync/files/restore", auth, async (c) => {
+    const user = requireUser(c);
+    if (user instanceof Response) return user;
+    const target = fileTarget(c);
+    if (target instanceof Response) return target;
+    const store = ctx.store.syncCloud;
+    const wanted = Number(c.req.query("version"));
+    const kept = store.listSyncFileVersions(user.id, target.namespace, target.path).find((v) => v.version === wanted);
+    if (!kept) return c.json({ error: "the Hub no longer has that version" }, 404);
+    if (store.getUserStorageUsedBytes(user.id, target) + kept.sizeBytes > store.getUserStorageQuotaBytes(user.id)) return c.json({ error: "storage_quota_exceeded" }, 413);
+    const written = store.writeSyncFile({
       userId: user.id,
-      namespace: ns,
-      path: relPath,
-      updatedByPodId: podId,
+      ...target,
+      expectedVersion: store.getSyncFile(user.id, target.namespace, target.path)?.version ?? 0,
+      content: kept,
     });
-    if (prev?.sha256 && !ctx.store.syncCloud.isBlobReferenced(prev.sha256)) {
-      await blobStore.delete(prev.sha256);
-    }
-    return c.json({ ok: true, entry });
+    if (!written.ok) return c.json({ error: "the file changed on the Hub", current: written.current }, 409);
+    await cleanUp(user.id, true);
+    return c.json({ ok: true, entry: written.entry });
   });
 
   return app;

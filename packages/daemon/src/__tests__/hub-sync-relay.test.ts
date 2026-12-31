@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHubServer } from "../../../hub/src/server";
@@ -195,6 +195,39 @@ describe("Two-pod end-to-end sync through Helm Hub (OpLog + encrypted secrets + 
     expect(putRes.status).toBe(201);
     expect(existsSync(join(wsB, "mobile-upload.txt"))).toBe(true);
 
+    // A whole folder deleted from the phone is meant, so it needs no second confirmation.
+    const files = (method: string, path: string, body?: string) => fetch(`${podB.url}/api/files/${path}`, { method, body, headers: { authorization: `Bearer ${podB.config.ownerToken}` } });
+    mkdirSync(join(wsB, "many"));
+    for (let i = 0; i < 12; i++) writeFileSync(join(wsB, "many", `${i}.txt`), String(i));
+    await podB.hubSync.syncNow().then(() => podB.hubSync.syncNow());
+    expect((await files("DELETE", "entry?path=many")).status).toBe(200);
+    await podB.hubSync.syncNow().then(() => podB.hubSync.syncNow());
+    expect(podB.hubSync.getStatus()).toMatchObject({ decision: null, lastError: null, problems: [] });
+    expect(hub.store.syncCloud.listSyncFiles(hub.store.getUserByEmail("dev@noscrubs.io")!.id, "workspace", false).filter((f) => f.path.startsWith("many/"))).toEqual([]);
+
+    // The same files gone without Helm: Settings shows it, and asks.
+    for (let i = 0; i < 12; i++) writeFileSync(join(wsB, `loose${i}.txt`), String(i));
+    await podB.hubSync.syncNow();
+    for (let i = 0; i < 12; i++) rmSync(join(wsB, `loose${i}.txt`));
+    const held = await podB.hubSync.syncNow();
+    expect(held.status).toMatchObject({ decision: { kind: "deletes", count: 12 }, lastError: expect.stringContaining("12 files are gone") });
+    expect((await podB.hubSync.syncNow({ confirmDeletes: 12 })).files.deleted).toBe(12);
+    expect(podB.hubSync.getStatus()).toMatchObject({ decision: null, lastError: null });
+
+    // Deleted here but not yet on the Hub: reading it doesn't bring it back.
+    rmSync(join(wsB, "mobile-upload.txt"));
+    expect((await files("GET", "content?path=mobile-upload.txt")).status).toBe(404);
+
+    // The folder is gone: nothing writes to where it was, and it says so.
+    renameSync(wsB, `${wsB}-unmounted`);
+    expect(podB.hubSync.syncNow()).rejects.toThrow("nothing was deleted");
+    await podB.hubSync.syncNow().catch(() => undefined);
+    expect(podB.hubSync.getStatus()).toMatchObject({ decision: { kind: "folder" }, lastError: expect.stringContaining("missing") });
+    expect([(await files("PUT", "content?path=x.txt", "x")).status, (await files("GET", "list?path=")).status, (await files("DELETE", "entry?path=notes")).status]).toEqual([409, 400, 409]);
+    expect(existsSync(wsB)).toBe(false);
+    renameSync(`${wsB}-unmounted`, wsB);
+    await podB.hubSync.syncNow();
+
     // 4. Test on-demand attachment pull before periodic sync tick!
     const att2 = podA.attachments.save({
       bytes: new Uint8Array([1, 2, 3, 4]),
@@ -231,7 +264,7 @@ describe("Two-pod end-to-end sync through Helm Hub (OpLog + encrypted secrets + 
 
     // Simulate Laptop finishing upload 120ms later while Pod B waits in prepareForAgentTurn!
     setTimeout(() => {
-      void fetch(`${hubUrl}/api/sync/files/content?namespace=workspace&path=handoff.csv&podId=${encodeURIComponent(podA.core.podId)}`, {
+      void fetch(`${hubUrl}/api/sync/files/content?namespace=workspace&path=handoff.csv&podId=${encodeURIComponent(podA.core.podId)}&expectedVersion=0&sha256=${new Bun.CryptoHasher("sha256").update("col1,col2\n1,2\n").digest("hex")}`, {
         method: "PUT",
         headers: { authorization: `Bearer ${apiKey.key}` },
         body: "col1,col2\n1,2\n",

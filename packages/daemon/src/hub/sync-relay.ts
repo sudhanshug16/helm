@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { HelmCore, SyncCursor } from "@helm/core";
 import {
@@ -12,6 +12,7 @@ import {
   type HubSyncFileEntry,
   type HubSyncFileNamespace,
   type OpLogEntry,
+  type SyncProblem,
 } from "@helm/protocol";
 import {
   decryptSecretsPayload,
@@ -20,11 +21,16 @@ import {
 } from "../mesh/secrets-sync";
 import type { SecretStore } from "../secrets";
 import {
-  DEFAULT_MAX_SYNC_FILE_BYTES,
+  CloudFolderUnavailableError,
   defaultCloudFolderPath,
+  HubUnavailableError,
+  readFileChunks,
+  requireCloudFolder,
   resolveSafeLocalPath,
+  saveFile,
   syncDirectoryWithHub,
-  writeFileAtomicSafe,
+  VersionConflictError,
+  wasSyncedHere,
   type HubFileTransport,
 } from "../files/cloud-folder-sync";
 import type { HubClient } from "./client";
@@ -81,6 +87,33 @@ const HUB_SYNC_INTERVAL_MS = 15_000;
 const OP_PAGE_LIMIT = 500;
 const OP_PAGE_BYTES = 1_000_000;
 
+/** How often a running transfer is reported; the Hub forgets one it hears nothing of for a minute. */
+const TRANSFER_REPORT_MS = 10_000;
+/** How many unsynced files the status names. */
+const MAX_LISTED_PROBLEMS = 50;
+
+/** What the Hub answers to an upload or a delete. */
+interface FileAnswer {
+  entry?: HubSyncFileEntry;
+  usedBytes?: number;
+  quotaBytes?: number;
+  current?: HubSyncFileEntry | null;
+  message?: string;
+  error?: string;
+}
+
+function refusal(res: Response, answer: FileAnswer): Error {
+  if (res.status === 409) return new VersionConflictError(answer.current ?? null);
+  return new Error(answer.message ?? answer.error ?? `Helm Hub answered HTTP ${res.status}.`);
+}
+
+export interface HubSyncOptions {
+  /** Delete the files that are gone from the Cloud folder everywhere, if there are no more than this. */
+  confirmDeletes?: number;
+  /** Set the Cloud folder up again and bring back what the Hub has. */
+  restoreMissing?: boolean;
+}
+
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
 export class HubSyncRelay {
@@ -89,6 +122,7 @@ export class HubSyncRelay {
   private initialTimer?: ReturnType<typeof setTimeout>;
   private running = false;
   private inflight?: Promise<HubSyncRunResult>;
+  private recordsInflight?: Promise<Pick<HubSyncRunResult, "opLog" | "secrets">>;
   private meshInflight?: Promise<HubMeshDirectoryResponse | null>;
   private syncKeyCache?: string;
 
@@ -102,6 +136,10 @@ export class HubSyncRelay {
   private quotaBytes = DEFAULT_USER_STORAGE_QUOTA_BYTES;
   private storageBackend: "s3" | "local" = "local";
   private activeTransfers: HubActiveTransfer[] = [];
+  private problems: SyncProblem[] = [];
+  private decision: HubCloudFolderStatus["decision"] = null;
+  /** Paths deleted through Helm since the last sync: these need no confirmation. */
+  private readonly deletedPaths = new Set<string>();
 
   constructor(private readonly deps: HubSyncRelayDeps) {
     this.fetchImpl = deps.fetch ?? globalThis.fetch.bind(globalThis);
@@ -138,6 +176,9 @@ export class HubSyncRelay {
       lastOpSyncAt: this.lastOpSyncAt,
       lastSecretsSyncAt: this.lastSecretsSyncAt,
       lastError: this.lastError,
+      problems: this.problems.slice(0, MAX_LISTED_PROBLEMS),
+      problemCount: this.problems.length,
+      decision: this.decision,
     };
   }
 
@@ -155,7 +196,9 @@ export class HubSyncRelay {
         });
         return;
       }
-      void this.syncNow().catch((err) => {
+      // While a large file is on its way, chats and secrets go on syncing.
+      const conn = this.deps.hubClient.getActiveConnection();
+      void (this.inflight && conn ? this.syncRecords(conn) : this.syncNow()).catch((err) => {
         this.lastError = errorMessage(err);
         this.deps.logger?.warn("hub sync relay tick failed", { error: this.lastError });
       });
@@ -183,9 +226,12 @@ export class HubSyncRelay {
   }
 
   /** Ensure the local Cloud folder exists and run one full sync pass (deduped single-flight). */
-  syncNow(): Promise<HubSyncRunResult> {
+  async syncNow(opts: HubSyncOptions = {}): Promise<HubSyncRunResult> {
+    const answers = opts.confirmDeletes !== undefined || opts.restoreMissing;
+    // The answer to a question is for a pass of its own.
+    while (this.inflight && answers) await this.inflight.catch(() => undefined);
     if (this.inflight) return this.inflight;
-    const run = this.runFullSync().finally(() => {
+    const run = this.runFullSync(opts).finally(() => {
       if (this.inflight === run) this.inflight = undefined;
     });
     this.inflight = run;
@@ -304,7 +350,8 @@ export class HubSyncRelay {
     if (!cfg.enabled || cfg.syncData === false || !this.deps.hubClient.getActiveConnection()) return null;
     try {
       const wait = await this.waitForInFlightUploads({ timeoutMs });
-      await this.syncNow().catch(() => undefined);
+      // A large file may take minutes; the turn doesn't wait for it.
+      await Promise.race([this.syncNow().catch(() => undefined), sleep(timeoutMs)]);
       return { folderPath: this.getCloudFolderPath(), activeTransfers: wait.remaining };
     } catch {
       return null;
@@ -359,11 +406,38 @@ export class HubSyncRelay {
     const dest = resolveSafeLocalPath(this.getCloudFolderPath(), relPath);
     if (!dest) return false;
     if (existsSync(dest)) return true;
-    const transport = this.fileTransport(conn);
-    const bytes = await transport.downloadFile("workspace", relPath);
-    if (!bytes) return false;
-    await writeFileAtomicSafe(dest, bytes, Date.now());
+    // It was here and was deleted: the Hub just hasn't heard yet.
+    if (wasSyncedHere(this.workspaceStateFile, relPath)) return false;
+    await this.fileTransport(conn).downloadFile("workspace", relPath, async (file, chunks) => {
+      await saveFile(dest, chunks, {
+        ...file,
+        beforeReplace: () => {
+          this.requireCloudFolder();
+          if (existsSync(dest)) throw new Error("the file is there by now");
+        },
+      });
+    }).catch((err: unknown) => {
+      this.deps.logger?.warn("could not fetch a Cloud folder file from the Hub", { error: errorMessage(err) });
+    });
     return existsSync(dest);
+  }
+
+  private get workspaceStateFile(): string {
+    return join(this.deps.dataDir, "hub-sync-workspace.json");
+  }
+
+  /** Throws when the synced Cloud folder is not where it was, so nothing is written to what is there instead. */
+  requireCloudFolder(): void {
+    requireCloudFolder(this.getCloudFolderPath(), this.workspaceStateFile);
+  }
+
+  /** Delete a file or folder in the Cloud folder because the owner asked Helm to; it is then deleted on every device. */
+  deleteCloudEntry(relPath: string): void {
+    this.requireCloudFolder();
+    const path = resolveSafeLocalPath(this.getCloudFolderPath(), relPath);
+    if (!path) throw new Error("invalid path");
+    rmSync(path, { recursive: true, force: true });
+    this.deletedPaths.add(relPath);
   }
 
   private async reportTransfer(
@@ -551,107 +625,121 @@ export class HubSyncRelay {
         }
         return Array.isArray(data.files) ? data.files : [];
       },
-      uploadFile: async (namespace, relPath, bytes, mtimeMs) => {
-        const transferId = `up_${crypto.randomUUID()}`;
-        await this.reportTransfer(conn, {
-          transferId,
-          namespace,
-          path: relPath,
-          direction: "upload",
-          bytesDone: 0,
-          totalBytes: bytes.byteLength,
-          state: "active",
-        });
-        try {
+      uploadFile: (namespace, file, expectedVersion) =>
+        this.withTransfer(conn, { namespace, path: file.relPath, direction: "upload", totalBytes: file.sizeBytes }, async (progress) => {
           const qs = new URLSearchParams({
             namespace,
-            path: relPath,
-            mtimeMs: String(Math.round(mtimeMs)),
+            path: file.relPath,
+            expectedVersion: String(expectedVersion),
+            sha256: file.sha256,
+            mtimeMs: String(Math.round(file.mtimeMs)),
+            executable: file.executable ? "1" : "0",
             podId,
           });
-          const res = await this.fetchImpl(`${conn.url}/api/sync/files/content?${qs.toString()}`, {
-            method: "PUT",
-            headers: {
-              authorization: `Bearer ${conn.apiKey}`,
-              "content-type": "application/octet-stream",
+          const chunks = readFileChunks(file.absPath, file.sizeBytes);
+          let readError: unknown;
+          const body = new ReadableStream<Uint8Array>({
+            async pull(controller) {
+              try {
+                const next = await chunks.next();
+                if (next.done) return controller.close();
+                progress(next.value.byteLength);
+                controller.enqueue(next.value);
+              } catch (err) {
+                readError = err;
+                controller.error(err);
+              }
             },
-            body: Buffer.from(bytes),
+            async cancel() { await chunks.return(undefined); },
           });
-          if (!res.ok) {
-            const errBody = await res.json().catch(() => ({})) as { message?: string; error?: string };
-            throw new Error(errBody.message ?? errBody.error ?? `upload ${relPath} failed (HTTP ${res.status})`);
+          let res: Response;
+          try {
+            res = await this.fetchFile(`${conn.url}/api/sync/files/content?${qs}`, {
+              method: "PUT",
+              headers: { authorization: `Bearer ${conn.apiKey}`, "content-type": "application/octet-stream", "content-length": String(file.sizeBytes) },
+              body,
+              duplex: "half",
+            } as RequestInit);
+          } catch (err) {
+            throw readError ?? err;
+          } finally {
+            await chunks.return(undefined);
           }
-          const json = (await res.json()) as { entry: HubSyncFileEntry; usedBytes?: number; quotaBytes?: number };
-          if (typeof json.usedBytes === "number") this.usedBytes = json.usedBytes;
-          if (typeof json.quotaBytes === "number") this.quotaBytes = json.quotaBytes;
-          await this.reportTransfer(conn, {
-            transferId,
-            namespace,
-            path: relPath,
-            direction: "upload",
-            bytesDone: bytes.byteLength,
-            totalBytes: bytes.byteLength,
-            state: "completed",
-          });
-          return json.entry;
-        } catch (err) {
-          await this.reportTransfer(conn, {
-            transferId,
-            namespace,
-            path: relPath,
-            direction: "upload",
-            bytesDone: 0,
-            totalBytes: bytes.byteLength,
-            state: "failed",
-          });
-          throw err;
-        }
-      },
-      downloadFile: async (namespace, relPath) => {
-        const transferId = `dn_${crypto.randomUUID()}`;
-        await this.reportTransfer(conn, {
-          transferId,
-          namespace,
-          path: relPath,
-          direction: "download",
-          bytesDone: 0,
-          totalBytes: 0,
-          state: "active",
-        });
-        try {
-          const qs = new URLSearchParams({ namespace, path: relPath });
-          const res = await this.fetchImpl(`${conn.url}/api/sync/files/content?${qs.toString()}`, {
+          const answer = (await res.json().catch(() => ({}))) as FileAnswer;
+          if (!res.ok) throw refusal(res, answer);
+          if (typeof answer.usedBytes === "number") this.usedBytes = answer.usedBytes;
+          if (typeof answer.quotaBytes === "number") this.quotaBytes = answer.quotaBytes;
+          return answer.entry!;
+        }),
+      downloadFile: (namespace, relPath, receive) =>
+        this.withTransfer(conn, { namespace, path: relPath, direction: "download", totalBytes: 0 }, async (progress) => {
+          const res = await this.fetchFile(`${conn.url}/api/sync/files/content?${new URLSearchParams({ namespace, path: relPath })}`, {
             headers: { authorization: `Bearer ${conn.apiKey}` },
           });
-          if (res.status === 404) {
-            await this.reportTransfer(conn, { transferId, namespace, path: relPath, direction: "download", bytesDone: 0, totalBytes: 0, state: "completed" });
-            return null;
+          if (res.status === 404) return null;
+          if (!res.ok) throw refusal(res, (await res.json().catch(() => ({}))) as FileAnswer);
+          const content = res.body;
+          const total = Number(res.headers.get("content-length")) || 0;
+          const chunks = async function* () {
+            for await (const chunk of content ?? []) { // an empty file has no body
+              progress(chunk.byteLength, total);
+              yield chunk;
+            }
+          };
+          try {
+            return await receive({
+              sha256: res.headers.get("x-helm-file-sha256") ?? "",
+              mtimeMs: Number(res.headers.get("x-helm-file-mtime")),
+              executable: res.headers.get("x-helm-file-executable") === "1",
+            }, chunks());
+          } finally {
+            await content?.cancel().catch(() => undefined);
           }
-          if (!res.ok) throw new Error(`download ${relPath} failed (HTTP ${res.status})`);
-          const buf = new Uint8Array(await res.arrayBuffer());
-          await this.reportTransfer(conn, {
-            transferId,
-            namespace,
-            path: relPath,
-            direction: "download",
-            bytesDone: buf.byteLength,
-            totalBytes: buf.byteLength,
-            state: "completed",
-          });
-          return buf;
-        } catch (err) {
-          await this.reportTransfer(conn, { transferId, namespace, path: relPath, direction: "download", bytesDone: 0, totalBytes: 0, state: "failed" });
-          throw err;
-        }
-      },
-      deleteFile: async (namespace, relPath) => {
-        const qs = new URLSearchParams({ namespace, path: relPath, podId });
-        const { data } = await this.hubJson<{ entry: HubSyncFileEntry }>(conn, `/api/sync/files/entry?${qs.toString()}`, {
-          method: "DELETE",
-        });
-        return data.entry;
+        }),
+      deleteFile: async (namespace, relPath, expectedVersion) => {
+        const qs = new URLSearchParams({ namespace, path: relPath, expectedVersion: String(expectedVersion), podId });
+        const res = await this.fetchFile(`${conn.url}/api/sync/files/entry?${qs}`, { method: "DELETE", headers: { authorization: `Bearer ${conn.apiKey}` } });
+        const answer = (await res.json().catch(() => ({}))) as FileAnswer;
+        if (!res.ok) throw refusal(res, answer);
+        return answer.entry!;
       },
     };
+  }
+
+  private async fetchFile(url: string, init: RequestInit): Promise<Response> {
+    let res: Response;
+    try {
+      res = await this.fetchImpl(url, init);
+    } catch (err) {
+      throw new HubUnavailableError(`Helm Hub can't be reached: ${errorMessage(err)}`);
+    }
+    if (res.status === 401 || res.status === 403) throw new HubUnavailableError(`Helm Hub refused this pod's key (HTTP ${res.status})`);
+    return res;
+  }
+
+  /** Tells the other pods about a transfer while it runs, so they wait for the file. */
+  private async withTransfer<T>(
+    conn: { url: string; apiKey: string },
+    transfer: { namespace: HubSyncFileNamespace; path: string; direction: "upload" | "download"; totalBytes: number },
+    run: (progress: (bytes: number, totalBytes?: number) => void) => Promise<T>,
+  ): Promise<T> {
+    const report = { ...transfer, transferId: `${transfer.direction}_${crypto.randomUUID()}`, bytesDone: 0 };
+    await this.reportTransfer(conn, { ...report, state: "active" });
+    let reportedAt = Date.now();
+    let state: "completed" | "failed" = "failed";
+    try {
+      const result = await run((bytes, totalBytes) => {
+        report.bytesDone += bytes;
+        if (totalBytes) report.totalBytes = totalBytes;
+        if (Date.now() - reportedAt < TRANSFER_REPORT_MS) return;
+        reportedAt = Date.now();
+        void this.reportTransfer(conn, { ...report, state: "active" });
+      });
+      state = "completed";
+      return result;
+    } finally {
+      await this.reportTransfer(conn, { ...report, state });
+    }
   }
 
   /**
@@ -664,22 +752,32 @@ export class HubSyncRelay {
     const transport = this.fileTransport(conn);
     try {
       const metaName = `${attachmentId}.meta.json`;
-      const metaBytes = await transport.downloadFile("attachments", metaName);
+      const metaBytes = await transport.downloadFile("attachments", metaName, async (_file, chunks) => Buffer.concat(await Array.fromAsync(chunks)));
       if (!metaBytes) return false;
-      const meta = JSON.parse(new TextDecoder().decode(metaBytes)) as { file?: string };
+      const meta = JSON.parse(metaBytes.toString("utf8")) as { file?: string };
       if (!meta.file || meta.file.includes("/") || meta.file.includes("..")) return false;
-      const payloadBytes = await transport.downloadFile("attachments", meta.file);
-      if (!payloadBytes) return false;
       mkdirSync(this.deps.attachmentsDir, { recursive: true, mode: 0o700 });
-      writeFileSync(join(this.deps.attachmentsDir, meta.file), payloadBytes, { mode: 0o600 });
+      const payload = join(this.deps.attachmentsDir, meta.file);
+      const saved = await transport.downloadFile("attachments", meta.file, async ({ sha256 }, chunks) => {
+        await saveFile(payload, chunks, { sha256, mode: 0o600 });
+        return true;
+      });
+      if (!saved) return false;
       writeFileSync(join(this.deps.attachmentsDir, metaName), metaBytes, { mode: 0o600 });
-      return existsSync(join(this.deps.attachmentsDir, meta.file));
+      return existsSync(payload);
     } catch {
       return false;
     }
   }
 
-  private async runFullSync(): Promise<HubSyncRunResult> {
+  /** The OpLog and the secrets: small, and never held up by files. */
+  private syncRecords(conn: { url: string; apiKey: string }): Promise<Pick<HubSyncRunResult, "opLog" | "secrets">> {
+    this.recordsInflight ??= (async () => ({ opLog: await this.syncOpLog(conn), secrets: await this.syncSecrets(conn) }))()
+      .finally(() => { this.recordsInflight = undefined; });
+    return this.recordsInflight;
+  }
+
+  private async runFullSync(opts: HubSyncOptions): Promise<HubSyncRunResult> {
     const conn = this.deps.hubClient.getActiveConnection();
     if (!conn) {
       throw new Error("Helm Hub is not configured or disabled");
@@ -692,8 +790,7 @@ export class HubSyncRelay {
           this.deps.logger?.warn("hub auto-mesh announce failed", { error: errorMessage(err) });
         });
       }
-      const opLog = await this.syncOpLog(conn);
-      const secrets = await this.syncSecrets(conn);
+      const { opLog, secrets } = await this.syncRecords(conn);
       const transport = this.fileTransport(conn);
 
       const attRes = await syncDirectoryWithHub({
@@ -702,21 +799,27 @@ export class HubSyncRelay {
         stateFile: join(this.deps.dataDir, "hub-sync-attachments.json"),
         podId: this.deps.core.podId,
         transport,
-        maxBytes: DEFAULT_MAX_SYNC_FILE_BYTES,
         noLocalDeletes: true,
       });
+      const problems = attRes.problems.map(({ path, message }) => ({ path: `Chat attachment ${path}`, message }));
+      let decision: HubCloudFolderStatus["decision"] = null;
       this.attachmentCount = Math.floor(attRes.fileCount / 2);
 
       let files = { uploaded: 0, downloaded: 0, deleted: 0, conflicts: 0 };
       if (cfg.cloudFolderEnabled !== false) {
+        const deletedPaths = [...this.deletedPaths];
         const wsRes = await syncDirectoryWithHub({
           namespace: "workspace",
           localDir: this.getCloudFolderPath(),
-          stateFile: join(this.deps.dataDir, "hub-sync-workspace.json"),
+          stateFile: this.workspaceStateFile,
           podId: this.deps.core.podId,
           transport,
-          maxBytes: DEFAULT_MAX_SYNC_FILE_BYTES,
+          ...opts,
+          deletedOnPurpose: (relPath) => deletedPaths.some((path) => relPath === path || relPath.startsWith(`${path}/`)),
         });
+        for (const path of deletedPaths) this.deletedPaths.delete(path);
+        problems.push(...wsRes.problems);
+        if (wsRes.heldDeletes) decision = { kind: "deletes", count: wsRes.heldDeletes };
         this.fileCount = wsRes.fileCount;
         files = {
           uploaded: wsRes.uploaded,
@@ -727,7 +830,11 @@ export class HubSyncRelay {
       }
 
       this.lastSyncedAt = new Date().toISOString();
-      this.lastError = null;
+      this.problems = problems;
+      this.decision = decision;
+      this.lastError = decision
+        ? `${decision.count} files are gone from the Cloud folder. They were not deleted on your other devices, because that many at once can be a mistake.`
+        : null;
       return {
         ok: true,
         opLog,
@@ -738,6 +845,10 @@ export class HubSyncRelay {
       };
     } catch (err) {
       this.lastError = errorMessage(err);
+      if (err instanceof CloudFolderUnavailableError) {
+        this.decision = { kind: "folder", count: 0 };
+        this.problems = [];
+      }
       throw err;
     }
   }

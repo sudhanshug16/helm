@@ -520,6 +520,33 @@ export function HubTemplateSnapshotPanel({ api, hubUrl, isAdmin, connected, init
   </Panel>;
 }
 
+/** What keeps the Cloud folder from syncing, and what the owner can answer. */
+export function CloudFolderProblems({ status, busy, onAnswer }: {
+  status: HubCloudFolderStatus;
+  busy: boolean;
+  onAnswer: (answer: { confirmDeletes?: number; restoreMissing?: boolean }) => void;
+}) {
+  const { decision, problems, problemCount } = status;
+  return <>
+    {status.lastError && <p className="text-xs text-bad selectable">{status.lastError}</p>}
+    {decision && <div className="flex flex-wrap gap-2">
+      <button type="button" className="btn h-7 px-2.5 text-xs" disabled={busy} onClick={() => onAnswer({ restoreMissing: true })}>
+        {decision.kind === "folder" ? "Set up the folder again" : "Bring them back"}
+      </button>
+      {decision.kind === "deletes" && <button type="button" className="btn btn-danger h-7 px-2.5 text-xs" disabled={busy} onClick={() => onAnswer({ confirmDeletes: decision.count })}>
+        Delete {formatInt(decision.count)} files everywhere
+      </button>}
+    </div>}
+    {problemCount > 0 && <details className="text-xs text-fg-2">
+      <summary className="cursor-pointer">{formatInt(problemCount)} {problemCount === 1 ? "file is" : "files are"} not synced</summary>
+      <ul className="mt-1 flex max-h-48 flex-col gap-1 overflow-y-auto">
+        {problems.map(({ path, message }) => <li key={path} className="selectable"><span className="font-mono text-fg">{path}</span> <span className="text-fg-3">{message}</span></li>)}
+        {problemCount > problems.length && <li className="text-fg-3">and {formatInt(problemCount - problems.length)} more</li>}
+      </ul>
+    </details>}
+  </>;
+}
+
 /** Settings → Helm Hub: connection, proxying, sync throttling, and issue reports. */
 export function HubSettings({ initial, api: apiOverride }: {
   initial?: { status?: HubStatus; issues?: IssueReport[]; template?: HubTemplateState; templateApply?: HubTemplateApplyResult; snapshot?: SnapshotPanelInitial };
@@ -653,13 +680,14 @@ export function HubSettings({ initial, api: apiOverride }: {
     }
   }
 
-  async function syncFilesNow() {
+  async function syncFilesNow(answer: { confirmDeletes?: number; restoreMissing?: boolean } = {}) {
     try {
-      const res = await callSystem("hub.files.syncNow", {});
+      const res = await callSystem("hub.files.syncNow", answer);
       setFilesStatus(res.status);
-      notify(`Synced · ↑${res.files.uploaded} ↓${res.files.downloaded} files · ↑${res.opLog.pushed} ↓${res.opLog.pulled} ops`);
+      notify(res.status.lastError ?? `Synced · ↑${res.files.uploaded} ↓${res.files.downloaded} files · ↑${res.opLog.pushed} ↓${res.opLog.pulled} ops`);
     } catch (reason) {
       notify(errorText(reason));
+      void loadCloudAndFiles();
     }
   }
 
@@ -788,7 +816,7 @@ export function HubSettings({ initial, api: apiOverride }: {
           <button type="button" className="btn h-7 px-2.5 text-xs" onClick={() => void openLocalCloudFolder()}>
             <FolderOpen size={12} /> Open folder
           </button>
-          <button type="button" className="btn h-7 px-2.5 text-xs" disabled={filesSyncAct.busy || !status?.configured} onClick={() => void filesSyncAct.run(syncFilesNow)}>
+          <button type="button" className="btn h-7 px-2.5 text-xs" disabled={filesSyncAct.busy || !status?.configured} onClick={() => void filesSyncAct.run(() => syncFilesNow())}>
             {filesSyncAct.busy ? <Spinner size={12} /> : <RefreshCw size={12} />} Sync now
           </button>
         </div>
@@ -826,7 +854,7 @@ export function HubSettings({ initial, api: apiOverride }: {
             )}
           </div>
         )}
-        {filesStatus?.lastError && <p className="text-xs text-bad selectable">{filesStatus.lastError}</p>}
+        {filesStatus && <CloudFolderProblems status={filesStatus} busy={filesSyncAct.busy} onAnswer={(answer) => void filesSyncAct.run(() => syncFilesNow(answer))} />}
       </div>
     </Panel>
 

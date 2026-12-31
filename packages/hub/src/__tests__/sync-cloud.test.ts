@@ -1,10 +1,12 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { OpLogEntry } from "@helm/protocol";
 import { createCloudAgentServer, type EnsureContainerInput, type PodContainerRuntime } from "../cloud-agent/server";
 import { CLOUD_AGENT_TOKEN_HEADER, selectBestCloudHost } from "../routes/cloud";
+import { S3BlobStore } from "../blob-store";
 import { createHubServer, type HubServer } from "../server";
 
 const dirs: string[] = [];
@@ -53,6 +55,10 @@ async function createUser(hub: HubServer, email: string, name = "Test User") {
   expect(res.status).toBe(201);
   return (await res.json()) as { user: { id: string; email: string }; apiKey: { key: string } };
 }
+
+const sha256 = (content: string | Uint8Array) => createHash("sha256").update(content).digest("hex");
+/** What an upload of `content` in place of version `expectedVersion` has to say. */
+const upload = (content: string | Uint8Array, expectedVersion = 0) => `&expectedVersion=${expectedVersion}&sha256=${sha256(content)}`;
 
 describe("Hub Sync Relay (OpLog + encrypted secrets + workspace/attachment files)", () => {
   test("OpLog push/pull is idempotent and scoped per user", async () => {
@@ -173,7 +179,7 @@ describe("Hub Sync Relay (OpLog + encrypted secrets + workspace/attachment files
 
     // Upload a workspace file and an attachment file.
     const putWs = await hub.fetch(
-      new Request("http://hub.local/api/sync/files/content?namespace=workspace&path=reports/q4.md&mtimeMs=1700000000000", {
+      new Request(`http://hub.local/api/sync/files/content?namespace=workspace&path=reports/q4.md&mtimeMs=1700000000000${upload("# Q4 Summary\nAll green.")}`, {
         method: "PUT",
         headers: { authorization: `Bearer ${alice.apiKey.key}` },
         body: "# Q4 Summary\nAll green.",
@@ -185,7 +191,7 @@ describe("Hub Sync Relay (OpLog + encrypted secrets + workspace/attachment files
     expect(wsEntry.version).toBe(1);
 
     const putAtt = await hub.fetch(
-      new Request("http://hub.local/api/sync/files/content?namespace=attachments&path=att_12345678.png", {
+      new Request(`http://hub.local/api/sync/files/content?namespace=attachments&path=att_12345678.png${upload(new Uint8Array([137, 80, 78, 71]))}`, {
         method: "PUT",
         headers: { authorization: `Bearer ${alice.apiKey.key}` },
         body: new Uint8Array([137, 80, 78, 71]),
@@ -217,7 +223,7 @@ describe("Hub Sync Relay (OpLog + encrypted secrets + workspace/attachment files
 
     // Tombstone delete marks file deleted and returns 404 on content fetch.
     const del = await hub.fetch(
-      new Request("http://hub.local/api/sync/files/entry?namespace=workspace&path=reports/q4.md", {
+      new Request("http://hub.local/api/sync/files/entry?namespace=workspace&path=reports/q4.md&expectedVersion=1", {
         method: "DELETE",
         headers: { authorization: `Bearer ${alice.apiKey.key}` },
       }),
@@ -235,7 +241,7 @@ describe("Hub Sync Relay (OpLog + encrypted secrets + workspace/attachment files
     const s3Objects = new Map<string, Uint8Array>();
     const fakeS3 = {
       kind: "s3" as const,
-      async put(sha: string, bytes: Uint8Array) { s3Objects.set(sha, new Uint8Array(bytes)); },
+      async put(sha: string, path: string) { s3Objects.set(sha, new Uint8Array(readFileSync(path))); },
       async get(sha: string) {
         const b = s3Objects.get(sha);
         return b ? { body: new Uint8Array(b), sizeBytes: b.byteLength } : null;
@@ -290,7 +296,7 @@ describe("Hub Sync Relay (OpLog + encrypted secrets + workspace/attachment files
 
     // Upload 12 bytes succeeds into fakeS3 and clears matching active transfer automatically.
     const okPut = await hub.fetch(
-      new Request("http://hub.local/api/sync/files/content?namespace=workspace&path=a.txt&podId=pod_mac", {
+      new Request(`http://hub.local/api/sync/files/content?namespace=workspace&path=a.txt&podId=pod_mac${upload("123456789012")}`, {
         method: "PUT",
         headers: { authorization: `Bearer ${alice.apiKey.key}` },
         body: "123456789012",
@@ -306,7 +312,7 @@ describe("Hub Sync Relay (OpLog + encrypted secrets + workspace/attachment files
 
     // Replacing a.txt with 15 bytes fits within 20-byte quota (doesn't double-count old 12 bytes).
     const replacePut = await hub.fetch(
-      new Request("http://hub.local/api/sync/files/content?namespace=workspace&path=a.txt", {
+      new Request(`http://hub.local/api/sync/files/content?namespace=workspace&path=a.txt${upload("123456789012345", 1)}`, {
         method: "PUT",
         headers: { authorization: `Bearer ${alice.apiKey.key}` },
         body: "123456789012345",
@@ -316,7 +322,7 @@ describe("Hub Sync Relay (OpLog + encrypted secrets + workspace/attachment files
 
     // Uploading a second 10-byte file exceeds 20 bytes (15 + 10 = 25 > 20) -> 413 storage_quota_exceeded!
     const overPut = await hub.fetch(
-      new Request("http://hub.local/api/sync/files/content?namespace=workspace&path=b.txt", {
+      new Request(`http://hub.local/api/sync/files/content?namespace=workspace&path=b.txt${upload("1234567890")}`, {
         method: "PUT",
         headers: { authorization: `Bearer ${alice.apiKey.key}` },
         body: "1234567890",
@@ -477,5 +483,127 @@ describe("Multi-region Cloud Pods, nearest-region placement & Cloud Agent proxy"
       headers: { [CLOUD_AGENT_TOKEN_HEADER]: "wrong" },
     });
     expect(unauthAgent.status).toBe(401);
+  });
+});
+
+describe("synced files are never lost", () => {
+  const DAY = 24 * 60 * 60 * 1000;
+  async function files(opts: Partial<Parameters<typeof createHubServer>[0]> = {}) {
+    const dataDir = tempDir("helm-hub-versions-");
+    const hub = createHubServer({ dataDir, dbPath: ":memory:", ...opts });
+    cleanups.push(() => hub.close());
+    const { user, apiKey } = await createUser(hub, "alice@example.com");
+    const send = async (method: string, route: string, body?: string | ReadableStream) => {
+      const res = await hub.fetch(new Request(`http://hub.local/api/sync/files/${route}`, { method, headers: { authorization: `Bearer ${apiKey.key}` }, body, duplex: "half" } as RequestInit));
+      const text = await res.text();
+      return { status: res.status, text, headers: res.headers, json: (text.startsWith("{") ? JSON.parse(text) : {}) as any };
+    };
+    return {
+      hub, userId: user.id, dataDir, send,
+      put: (text: string, expectedVersion: number, more = "") => send("PUT", `content?namespace=workspace&path=a.txt${upload(text, expectedVersion)}${more}`, text),
+      get: () => send("GET", "content?namespace=workspace&path=a.txt"),
+      blobs: () => existsSync(join(dataDir, "sync-blobs")) ? (readdirSync(join(dataDir, "sync-blobs"), { recursive: true }) as string[]).filter((f) => f.includes("/")).length : 0,
+      uploads: () => existsSync(join(dataDir, "sync-uploads")) ? readdirSync(join(dataDir, "sync-uploads")) : [],
+    };
+  }
+
+  test("a write that names another version changes nothing and answers with what is there", async () => {
+    const f = await files();
+    expect((await f.put("one", 0, "&executable=1")).json.entry).toMatchObject({ version: 1, executable: true });
+    for (const wrong of [0, 2]) {
+      const refused = await f.put("two", wrong);
+      expect([refused.status, refused.json.current.version]).toEqual([409, 1]);
+      const kept = await f.send("DELETE", `entry?namespace=workspace&path=a.txt&expectedVersion=${wrong}`);
+      expect([kept.status, kept.json.current.sha256]).toEqual([409, sha256("one")]);
+    }
+    expect((await f.send("PUT", `content?namespace=workspace&path=a.txt&sha256=${sha256("two")}`, "two")).status).toBe(400);
+    expect((await f.send("DELETE", "entry?namespace=workspace&path=a.txt")).status).toBe(400);
+
+    // Two that both saw version 1: the first to arrive whole wins, though the other began earlier.
+    let finish = () => {};
+    const slow = new ReadableStream({ start(c) { finish = () => { c.enqueue(new TextEncoder().encode("slow")); c.close(); }; } });
+    const pending = f.send("PUT", `content?namespace=workspace&path=a.txt${upload("slow", 1)}`, slow);
+    expect((await f.put("fast", 1)).status).toBe(200);
+    finish();
+    expect((await pending).status).toBe(409);
+    expect((await f.get()).text).toBe("fast");
+    expect([f.blobs(), f.uploads()]).toEqual([2, []]); // "one", which is kept, and "fast"
+  });
+
+  test("content that is not what was announced, or too much of it, is not stored", async () => {
+    const f = await files({ maxSyncFileBytes: 10 });
+    expect((await f.send("PUT", `content?namespace=workspace&path=a.txt${upload("told")}`, "sent")).status).toBe(422);
+    const body = new ReadableStream({ start(c) { for (let i = 0; i < 4; i++) c.enqueue(new TextEncoder().encode("12345")); c.close(); } });
+    expect((await f.send("PUT", `content?namespace=workspace&path=a.txt${upload("12345".repeat(4))}`, body)).status).toBe(413);
+    expect([(await f.get()).status, f.blobs(), f.uploads()]).toEqual([404, 0, []]);
+  });
+
+  test("replaced and deleted content can be brought back for 30 days, then it goes", async () => {
+    const f = await files();
+    await f.put("one", 0);
+    await f.put("two", 1);
+    await f.send("DELETE", "entry?namespace=workspace&path=a.txt&expectedVersion=2");
+    const list = async () => (await f.send("GET", "versions?namespace=workspace&path=a.txt")).json.versions.map((v: { version: number }) => v.version);
+    expect(await list()).toEqual([2, 1]);
+
+    const restored = await f.send("POST", "restore?namespace=workspace&path=a.txt&version=1");
+    expect(restored.json.entry).toMatchObject({ version: 4, deleted: false, sha256: sha256("one") });
+    expect((await f.get()).text).toBe("one");
+    expect((await f.send("POST", "restore?namespace=workspace&path=a.txt&version=9")).status).toBe(404);
+
+    const { syncCloud } = f.hub.store;
+    expect(syncCloud.dropOldVersions(f.userId, Date.now() + 29 * DAY)).toEqual([]);
+    expect(syncCloud.dropOldVersions(f.userId, Date.now() + 31 * DAY).sort()).toEqual([sha256("one"), sha256("two")].sort());
+    expect([syncCloud.isBlobReferenced(sha256("one")), syncCloud.isBlobReferenced(sha256("two"))]).toEqual([true, false]);
+  });
+
+  test("a file that changes all the time keeps its newest 20 versions, and the rest leaves the disk", async () => {
+    const f = await files();
+    for (let i = 0; i < 25; i++) expect((await f.put(`text ${i}`, i)).status).toBe(200);
+    expect((await f.send("GET", "versions?namespace=workspace")).json.versions).toHaveLength(20);
+    expect(f.blobs()).toBe(21);
+  });
+
+  test("another user can neither see nor restore them", async () => {
+    const f = await files();
+    await f.put("one", 0);
+    await f.put("two", 1);
+    const bob = await createUser(f.hub, "bob@example.com");
+    const ask = (method: string, route: string) => f.hub.fetch(new Request(`http://hub.local/api/sync/files/${route}`, { method, headers: { authorization: `Bearer ${bob.apiKey.key}` } }));
+    expect(await (await ask("GET", "versions?namespace=workspace")).json()).toEqual({ versions: [] });
+    expect((await ask("POST", "restore?namespace=workspace&path=a.txt&version=1")).status).toBe(404);
+  });
+
+  test("S3 gets a large file in parts and gives it back", async () => {
+    const objects = new Map<string, Uint8Array>(), parts = new Map<string, Uint8Array>();
+    const s3 = Bun.serve({
+      port: 0, hostname: "127.0.0.1",
+      async fetch(req) {
+        const url = new URL(req.url), key = url.pathname, part = url.searchParams.get("partNumber");
+        const object = objects.get(key);
+        if (req.method === "HEAD") return new Response(null, object ? { headers: { "content-length": String(object.byteLength), etag: '"e"' } } : { status: 404 });
+        if (req.method === "GET") return object ? new Response(Buffer.from(object)) : new Response(null, { status: 404 });
+        if (req.method === "DELETE") { objects.delete(key); return new Response(null, { status: 204 }); }
+        if (req.method === "PUT") { (part ? parts : objects).set(part ?? key, new Uint8Array(await req.arrayBuffer())); return new Response(null, { headers: { etag: `"${part}"` } }); }
+        if (url.searchParams.has("uploads")) return new Response("<InitiateMultipartUploadResult><Bucket>b</Bucket><Key>k</Key><UploadId>u</UploadId></InitiateMultipartUploadResult>");
+        await req.text();
+        objects.set(key, Buffer.concat([...parts].sort(([a], [b]) => Number(a) - Number(b)).map(([, bytes]) => bytes)));
+        return new Response('<CompleteMultipartUploadResult><ETag>"x"</ETag></CompleteMultipartUploadResult>');
+      },
+    });
+    cleanups.push(() => s3.stop(true));
+    const store = new S3BlobStore({ bucket: "b", endpoint: `http://127.0.0.1:${s3.port}`, accessKeyId: "test", secretAccessKey: "test" });
+    const path = join(tempDir("helm-hub-s3-parts-"), "file");
+    for (const size of [0, 5, 20 * 1024 * 1024]) {
+      const bytes = new Uint8Array(size).map((_, i) => (i * 31) % 251);
+      writeFileSync(path, bytes);
+      await store.put(sha256(bytes), path);
+      const got = await store.get(sha256(bytes));
+      expect(got?.sizeBytes).toBe(size);
+      expect(sha256(new Uint8Array(await new Response(got!.body).arrayBuffer()))).toBe(sha256(bytes));
+    }
+    expect(parts.size).toBeGreaterThan(1);
+    await store.delete(sha256(new Uint8Array(0)));
+    expect(await store.get(sha256(new Uint8Array(0)))).toBeNull();
   });
 });
