@@ -7,10 +7,10 @@ import { resetNative } from "./helpers/native-mocks";
 import type { HelmStreamEvent, Thread } from "@helm/protocol";
 import { HelmCore } from "../../../../packages/core/src/index";
 import { ChatStore } from "../lib/chat-store";
-import { ChatSync } from "../lib/chat-sync";
 import { HelmStreamStore } from "../lib/stream-store";
 import { openSql } from "./helpers/sql";
 
+const { ChatSync } = await import("../lib/chat-sync");
 const { PodClient } = await import("../lib/pod-client");
 
 interface TestDaemon {
