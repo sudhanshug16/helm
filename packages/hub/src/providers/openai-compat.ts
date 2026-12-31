@@ -1,3 +1,4 @@
+import { assertMetered } from "./paths";
 import {
   cloneSanitizedHeaders,
   normalizeBodyBytes,
@@ -60,6 +61,7 @@ export function joinOpenAiCompatUrl(baseUrl: string, path: string, search?: stri
 export function buildOpenAiCompatForwardRequest(params: OpenAiCompatForwardRequestParams): UpstreamForwardPlan {
   const url = joinOpenAiCompatUrl(params.config.baseUrl, params.path, params.search);
   const method = params.method.toUpperCase();
+  assertMetered("openai", method, `/v1${`/${params.path}`.replace(/^\/+/, "/").replace(/^\/v1(?=\/)/, "").replace(/\/+$/, "")}`, params.bodyBytes);
 
   const headers = cloneSanitizedHeaders(params.incomingHeaders);
   if (params.config.apiKey?.trim()) {

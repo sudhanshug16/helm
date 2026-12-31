@@ -40,12 +40,11 @@ import { abortError, InternalBackendUnavailableError, InternalToolUseError, type
 import { messageOrigins, steeringLine, type PromptCore } from "../acp/prompt";
 import { AcpRunner, type AcpRunnerOptions } from "../acp/runner";
 import { hasPromptContent, inlineAttachments, promptImagePaths, withAttachments, type AttachmentResolver } from "../attachments/prompt";
-import { LlmError, type LlmBlock, type LlmMessage, type LlmRouter, type LlmToolDef } from "../llm/router";
+import { CLOUD_CREDENTIAL_REFS, LlmError, type LlmBlock, type LlmMessage, type LlmRouter, type LlmToolDef } from "../llm/router";
 import type { EventHub } from "../stream/event-hub";
 import { errorMessage, type Logger } from "../util/log";
 import { chatInstructions, routeChat } from "./chat-routing";
 import {
-  CLOUD_CREDENTIAL_REFS,
   INTERNAL_FALLBACK_ORDER,
   InternalCompleteError,
   parseStructured,
@@ -878,8 +877,8 @@ export class AgentRuntime {
         ...(config.baseUrl ? { baseUrl: config.baseUrl } : {}),
       } as ModelConfig;
       if (provider === "openai-compatible" && !config.baseUrl) continue;
-      const refs = config.apiKeyEnvOrRef ? [config.apiKeyEnvOrRef] : CLOUD_CREDENTIAL_REFS[provider];
-      for (const ref of [undefined, ...refs]) {
+      const refs = config.apiKeyEnvOrRef ? [config.apiKeyEnvOrRef] : [undefined, ...CLOUD_CREDENTIAL_REFS[provider]];
+      for (const ref of refs) {
         const cfg = ref ? { ...baseCfg, apiKeyEnvOrRef: ref } : baseCfg;
         if (llm.canServe(cfg)) return cfg;
       }

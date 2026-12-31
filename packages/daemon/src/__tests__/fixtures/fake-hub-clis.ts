@@ -2,8 +2,8 @@
 /**
  * Fake `claude`, `codex` and `gemini` (first argument) for the Hub tests. Each one appends what it received to
  * $FAKE_CLI_LOG and really asks the address it was given for a reply, as the real one does. Its own login is the file
- * $HOME/<name>-login: `ok`, `expired` when the vendor no longer accepts it, or `moved` when it is another account
- * now, which cannot read what a session has from the one before.
+ * $HOME/<name>-login: `ok`, `expired` when the vendor no longer accepts it, `moved` when it is another account
+ * now, which cannot read what a session has from the one before, or (Gemini) `asks` when it wants a sign-in instead.
  */
 import { appendFileSync, existsSync, readFileSync } from "node:fs";
 
@@ -99,16 +99,31 @@ function codex(): void {
   });
 }
 
+/** The login Gemini CLI uses: what a settings file names, the system's before the person's, wins over the environment. */
+function geminiAuth(): string {
+  for (const file of [env.GEMINI_CLI_SYSTEM_SETTINGS_PATH, `${env.HOME}/.gemini/settings.json`]) {
+    const type = file && existsSync(file) ? JSON.parse(readFileSync(file, "utf8")).security?.auth?.selectedType : undefined;
+    if (type) return type;
+  }
+  return env.GEMINI_API_KEY ? "gemini-api-key" : "oauth-personal";
+}
+
 function gemini(): void {
+  const byKey = geminiAuth() === "gemini-api-key";
   rpc(async (method, params) => {
     switch (method) {
       case "initialize": return { protocolVersion: 1, agentCapabilities: { mcpCapabilities: { http: true } } };
       case "session/new":
-        if (!env.GEMINI_API_KEY && login === "none") throw new Error("Not logged in");
+        if (!byKey && login === "none") throw new Error("Not logged in");
+        if (!byKey && login === "asks") {
+          // No line end, and no answer until somebody presses a key.
+          process.stdout.write("\nOpening authentication page in your browser. Do you want to continue? [Y/n]: ");
+          return new Promise(() => {});
+        }
         return { sessionId: `gem_${process.pid}` };
       case "session/prompt": {
         log("turn", { stdin: params.prompt.map((b: { text?: string }) => b.text ?? "").join("\n") });
-        const res = env.GOOGLE_GEMINI_BASE_URL
+        const res = byKey
           ? await ask(`${env.GOOGLE_GEMINI_BASE_URL}/v1beta/models/gemini-4-neon:generateContent`, { "x-goog-api-key": env.GEMINI_API_KEY! }, { contents: [{ role: "user", parts: [{ text: "hi" }] }] })
           : ownReply("Not logged in");
         if ("error" in res) throw new Error(res.error);

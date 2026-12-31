@@ -20,7 +20,7 @@ afterEach(async () => {
 });
 
 type Cli = "claude" | "codex" | "gemini";
-type Login = "ok" | "expired" | "moved";
+type Login = "ok" | "expired" | "moved" | "asks";
 const PRESET: Record<Cli, Exclude<AcpPreset, "custom">> = { claude: "claude-acp", codex: "codex-acp", gemini: "gemini-acp" };
 const TYPE = { claude: "claude", codex: "codex", gemini: "antigravity" } as const;
 interface Seen { cli: Cli; what: string; args: string[]; env: Record<string, string>; stdin: string; params?: any }
@@ -58,7 +58,14 @@ async function setup(opts: { accounts?: Cli[]; logins?: Partial<Record<Cli, Logi
     writeFileSync(join(bin, cli), `#!/bin/sh\nexec "${process.execPath}" "${join(import.meta.dir, "fixtures", "fake-hub-clis.ts")}" ${cli} "$@"\n`);
     chmodSync(join(bin, cli), 0o755);
   }
-  const login = (cli: Cli, state: Login) => writeFileSync(join(home, `${cli}-login`), state);
+  const login = (cli: Cli, state: Login) => {
+    writeFileSync(join(home, `${cli}-login`), state);
+    if (cli !== "gemini") return;
+    // What the real one leaves behind after a sign-in with Google.
+    mkdirSync(join(home, ".gemini"), { recursive: true });
+    writeFileSync(join(home, ".gemini", "oauth_creds.json"), "{}");
+    writeFileSync(join(home, ".gemini", "settings.json"), JSON.stringify({ security: { auth: { selectedType: "oauth-personal" } } }));
+  };
   for (const [cli, state] of Object.entries(opts.logins ?? {})) login(cli as Cli, state);
 
   const hub = createHubServer({
@@ -137,6 +144,24 @@ describe("agents on the Hub's accounts", () => {
     expect((await s.say(s.thread("codex"), "again")).replies).toEqual(["paid by API key"]);
   }, 30_000);
 
+  test("the commands an agent runs do not get the Hub's key", async () => {
+    const s = await setup();
+    for (const cli of ["codex", "gemini"] as const) await s.say(s.thread(cli), "hello");
+    // Codex gives its commands everything in its environment, apart from what these settings empty.
+    for (const c of s.turns("codex")) {
+      const tokens = Object.keys(c.env).filter((name) => /^HELM_.*TOKEN/.test(name));
+      expect(tokens.sort()).toEqual(["HELM_CODEX_HUB_TOKEN", "HELM_CODEX_MCP_TOKEN"]);
+      for (const name of tokens) expect(c.args).toContain(`shell_environment_policy.set.${name}=""`);
+    }
+    const { env } = s.turns("gemini")[0]!;
+    const text = readFileSync(env.GEMINI_CLI_SYSTEM_SETTINGS_PATH!, "utf8");
+    expect(text).not.toContain(s.key);
+    const redaction = JSON.parse(text).security.environmentVariableRedaction;
+    expect(redaction).toMatchObject({ enabled: true, blocked: ["GEMINI_API_KEY"] });
+    expect(redaction.allowed).toContain("PATH");
+    expect(redaction.allowed).not.toContain("GEMINI_API_KEY");
+  }, 30_000);
+
   test("internal requests, model lists and direct API calls use it too", async () => {
     const s = await setup();
     for (const patch of [{ mode: "codex", model: "gpt-6.3-astra" }, { mode: "acp", model: ACP_DEFAULT_MODEL, acpPreset: "gemini-acp" }] as const) {
@@ -153,6 +178,52 @@ describe("agents on the Hub's accounts", () => {
     await expect(ask()).rejects.toThrow("Your 5-hour budget on the Hub is used up");
     await s.configure({ agentMode: "never" });
     expect(router.canServe(DEFAULT_FLAGSHIP_MODEL)).toBe(false);
+  }, 30_000);
+
+  test("a direct API key of the computer goes first; one the vendor refuses gives way to the Hub", async () => {
+    const s = await setup();
+    const asked: string[] = [];
+    let accepted = "sk-own";
+    const router = new LlmRouter({
+      secrets: s.t.daemon.secrets, hub: s.t.daemon.hubClient,
+      fetch: (async (input: string | URL | Request, init?: RequestInit) => {
+        const req = new Request(input as string, init);
+        if (req.url.startsWith(s.hub.ctx.publicUrl)) {
+          asked.push("hub");
+          return fetch(req);
+        }
+        const key = req.headers.get("x-api-key") ?? req.headers.get("authorization")!.replace("Bearer ", "");
+        asked.push(`${new URL(req.url).host} ${key}`);
+        return key === accepted ? vendor(req) : Response.json({ error: { message: "invalid x-api-key" } }, { status: 401 });
+      }) as typeof fetch,
+    });
+    const ask = async (config: Parameters<LlmRouter["complete"]>[0]["config"]) => {
+      asked.length = 0;
+      await router.complete({ system: "Be brief.", messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }], tools: [], config });
+      return [...asked];
+    };
+    const { apiKeyEnvOrRef: _, ...claude } = DEFAULT_FLAGSHIP_MODEL;
+    s.t.daemon.secrets.set("openai_api_key", "sk-own");
+    s.t.daemon.secrets.set("anthropic_api_key", "sk-revoked");
+
+    // No reference in the config: the key saved under the vendor's name is this computer's own.
+    expect(await ask({ provider: "openai", model: "gpt-6.3-astra" })).toEqual(["api.openai.com sk-own"]);
+    for (const config of [claude, { ...claude, apiKeyEnvOrRef: "secret:anthropic_api_key" }]) {
+      s.t.daemon.secrets.set("anthropic_api_key", `sk-revoked-${config === claude}`);
+      expect(await ask(config)).toEqual([`api.anthropic.com sk-revoked-${config === claude}`, "hub"]);
+      // Known by now: not tried again.
+      expect(await ask(config)).toEqual(["hub"]);
+    }
+    accepted = "sk-new";
+    s.t.daemon.secrets.set("anthropic_api_key", "sk-new");
+    expect(await ask(claude)).toEqual(["api.anthropic.com sk-new"]);
+
+    await s.configure({ agentMode: "hub_first" });
+    expect(await ask({ provider: "openai", model: "gpt-6.3-astra" })).toEqual(["hub"]);
+    await s.configure({ agentMode: "never" });
+    s.t.daemon.secrets.set("anthropic_api_key", "sk-revoked");
+    await expect(ask(claude)).rejects.toThrow("invalid x-api-key");
+    expect(asked).toEqual(["api.anthropic.com sk-revoked"]);
   }, 30_000);
 
   test("the computer's own login goes first, unless this computer prefers the Hub or never uses it", async () => {
@@ -177,8 +248,10 @@ describe("agents on the Hub's accounts", () => {
   }, 30_000);
 
   test("a login the vendor refuses: the same turn goes on with the Hub", async () => {
-    const s = await setup({ logins: { claude: "expired", codex: "expired" } });
-    for (const cli of ["claude", "codex"] as const) {
+    const s = await setup({ logins: { claude: "expired", codex: "expired", gemini: "expired" }, probeHarnesses: true });
+    const listed = () => s.t.daemon.core.listPods().pods.find((p) => p.id === s.t.daemon.core.podId)!.capabilities.harnesses;
+    await until(() => listed().length === 3 && listed().every((h) => h.via === "own"));
+    for (const cli of ["claude", "codex", "gemini"] as const) {
       const id = s.thread(cli);
       expect(await s.say(id, "first")).toEqual({ status: "completed", error: undefined, replies: ["paid by subscription"] });
       expect(s.turns(cli)).toHaveLength(2);
@@ -186,6 +259,34 @@ describe("agents on the Hub's accounts", () => {
       expect((await s.say(id, "second")).replies).toEqual(["paid by subscription"]);
       expect(s.turns(cli)).toHaveLength(3);
     }
+    // The other pods hear it too.
+    await until(() => listed().every((h) => h.via === "hub"));
+  }, 30_000);
+
+  test("Gemini: a sign-in question or a login named in its settings does not keep a turn from the Hub", async () => {
+    const s = await setup({ logins: { gemini: "asks" } });
+    expect(await s.say(s.thread("gemini"), "hi")).toEqual({ status: "completed", error: undefined, replies: ["paid by subscription"] });
+    await s.configure({ agentMode: "never" });
+    expect((await s.say(s.thread("gemini"), "hi")).error).toContain("sign in first");
+    s.login("gemini", "ok");
+    expect((await s.say(s.thread("gemini"), "hi")).replies).toEqual(["gemini with its own login"]);
+    await s.configure({ agentMode: "hub_first" });
+    expect((await s.say(s.thread("gemini"), "hi")).replies).toEqual(["paid by subscription"]);
+    expect(JSON.parse(readFileSync(join(s.home, ".gemini", "settings.json"), "utf8")).security.auth.selectedType).toBe("oauth-personal");
+  }, 30_000);
+
+  test("internal requests: a login refused only when asked gives way to the Hub", async () => {
+    const s = await setup({ logins: { gemini: "expired" } });
+    s.t.daemon.runtime.setInternalModel({ mode: "acp", model: ACP_DEFAULT_MODEL, acpPreset: "gemini-acp", fallback: false });
+    expect((await s.t.daemon.runtime.complete({ purpose: "test", system: "Be brief.", user: "hi" })).text).toBe("paid by subscription");
+  }, 30_000);
+
+  test("without the Hub, a harness whose login is refused is not offered to the other pods", async () => {
+    const s = await setup({ logins: { gemini: "expired" }, connect: false, probeHarnesses: true });
+    const listed = () => s.t.daemon.core.listPods().pods.find((p) => p.id === s.t.daemon.core.podId)!.capabilities.harnesses;
+    await until(() => listed().length === 1);
+    expect((await s.say(s.thread("gemini"), "hi")).error).toContain("Not logged in");
+    await until(() => listed().length === 0);
   }, 30_000);
 
   test("a chat that changes logins starts a new session with everything said so far", async () => {

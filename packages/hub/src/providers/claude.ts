@@ -1,3 +1,4 @@
+import { assertMetered } from "./paths";
 import {
   asFiniteNumber,
   clampPercent,
@@ -364,19 +365,23 @@ function injectClaudeCodeSystemBlock(bodyText: string): string {
   return JSON.stringify({ ...parsed, system: nextSystem });
 }
 
-/** `/messages` and `/models` are served with and without `/v1`. */
-function claudeApiPath(path: string): string {
-  const absolute = path.startsWith("/") ? path : `/${path}`;
-  return /^\/(messages|models)(\/|$)/.test(absolute) ? `/v1${absolute}` : absolute;
+/** `/messages` and `/models` are served with and without `/v1`. Throws for anything a shared account may not be asked. */
+function claudeApiPath(path: string, method: string): string {
+  const absolute = (path.startsWith("/") ? path : `/${path}`).replace(/\/+$/, "");
+  const full = /^\/(messages|models)(\/|$)/.test(absolute) ? `/v1${absolute}` : absolute;
+  assertMetered("anthropic", method, full);
+  return full;
 }
+
+/** The key has no credit left, or is at the limit set for it: HTTP 402, or 400 with "Your credit balance is too low" or "You have reached your specified API usage limits". */
+export const isOutOfCreditError = (status: number, text: string): boolean => status === 402 || /credit balance is too low|reached your specified API usage limits/i.test(text);
 
 /**
  * The same request paid with an Anthropic API key. The caller's headers and body go through as they are, apart from
  * the beta that turns on subscription sign-in: nothing of what a subscription needs is added.
  */
 export function buildClaudeApiKeyRequest(params: Omit<ClaudeForwardRequestParams, "accessToken" | "sessionId"> & { apiKey: string }): UpstreamForwardPlan {
-  const path = claudeApiPath(params.path);
-  if (!/^\/v1\/(messages|models)(\/|$)/.test(path)) throw new Error(`${path} is not available with an API key`);
+  const path = claudeApiPath(params.path, params.method);
   const headers = cloneSanitizedHeaders(params.incomingHeaders);
   headers.set("x-api-key", params.apiKey);
   if (!headers.has("anthropic-version")) headers.set("anthropic-version", CLAUDE_ANTHROPIC_VERSION);
@@ -399,7 +404,7 @@ export function buildClaudeApiKeyRequest(params: Omit<ClaudeForwardRequestParams
  */
 export function buildClaudeForwardRequest(params: ClaudeForwardRequestParams): UpstreamForwardPlan {
   const base = (params.baseUrl ?? CLAUDE_API_BASE_URL).replace(/\/+$/, "");
-  const normalizedPath = claudeApiPath(params.path);
+  const normalizedPath = claudeApiPath(params.path, params.method);
 
   const isMessagesEndpoint =
     normalizedPath === "/v1/messages" || normalizedPath === "/v1/messages/count_tokens";

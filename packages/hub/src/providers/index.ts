@@ -4,6 +4,7 @@ export * from "./codex";
 export * from "./antigravity";
 export * from "./openai-compat";
 export * from "./access";
+export * from "./paths";
 
 import type { ProviderType } from "./types";
 

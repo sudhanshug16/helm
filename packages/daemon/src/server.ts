@@ -354,6 +354,7 @@ export class HelmDaemon {
         agentMode: () => this.hubClient.agentMode(),
         agentProvider: (type, maxAgeMs) => this.hubClient.agentProvider(type, maxAgeMs),
       },
+      onRefused: () => void this.checkHarnesses(),
     });
     this.acpModels = new AcpModelRegistry({ access: this.harnessAccess, clientVersion: HELMD_VERSION, logger: this.logger });
     this.secrets = new SecretStore(persistent ? join(this.config.dataDir, "secrets.json") : undefined, env, this.logger);
@@ -1445,6 +1446,7 @@ export class HelmDaemon {
     this.internalEvents.stop();
     this.autoCorrector.stop();
     this.runtime.stop();
+    this.harnessAccess.stop();
     this.secretRequests.stop();
     this.mesh.stop();
     this.cron.stop();

@@ -43,6 +43,7 @@ import {
   fetchClaudeUsageStats,
   fetchCodexUsageStats,
   isForeignReasoningError,
+  isOutOfCreditError,
   isSubscriptionProvider,
   isTokenExpiringSoon,
   parseAntigravityActionModel,
@@ -93,6 +94,8 @@ import {
 
 const OAUTH_SESSION_TTL_MS = 15 * 60_000;
 const DEFAULT_COOLDOWN_MS = 60_000;
+/** A key without credit is tried again after this, as somebody may have paid. */
+const OUT_OF_CREDIT_COOLDOWN_MS = 10 * 60_000;
 const STATS_CACHE_TTL_MS = 60_000;
 
 const CreateProviderBodySchema = z.object({
@@ -919,10 +922,18 @@ export function providerRoutes(ctx: HubContext): Hono<HubEnv> {
         return accountRefused();
       }
 
-      // Reasoning of another account or key, from before this conversation changed accounts: go on without it.
-      if (upstream.status === 400 && provider.type === "codex" && bodyBytes) {
+      if ((upstream.status === 400 || upstream.status === 402) && bodyBytes) {
         const text = await upstream.text();
-        const trimmed = isForeignReasoningError(text) ? withoutEncryptedReasoning(bodyBytes) : null;
+        // An API key without credit is what a subscription at its limit is, but Anthropic does not answer 429 for it.
+        if (provider.type === "claude" && isOutOfCreditError(upstream.status, text)) {
+          ctx.store.markProviderAccountError(account.id, "Out of credit", new Date(Date.now() + OUT_OF_CREDIT_COOLDOWN_MS).toISOString());
+          if (hasMore) continue;
+          recordNativeUsage(user, provider, account.id, acc, { statusCode: upstream.status, startedAt, ttftMs: null });
+          const now = providerAccess(ctx.store, user, provider);
+          return now.state === "ready" ? accountRefused() : refuse(c, provider, now);
+        }
+        // Reasoning of another account or key, from before this conversation changed accounts: go on without it.
+        const trimmed = provider.type === "codex" && isForeignReasoningError(text) ? withoutEncryptedReasoning(bodyBytes) : null;
         if (trimmed) {
           bodyBytes = trimmed as Uint8Array<ArrayBuffer>;
           try {

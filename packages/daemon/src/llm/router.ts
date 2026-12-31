@@ -1,4 +1,5 @@
-import type { HubAgentMode, ModelProvider } from "@helm/protocol";
+import type { HubAgentMode, InternalCloudProvider, ModelProvider } from "@helm/protocol";
+import { isLoginError } from "../acp/access";
 import type { SecretStore } from "../secrets";
 import { estimateCostUsd, DEFAULT_PRICING, type Price } from "./pricing";
 import { AnthropicProvider } from "./providers/anthropic";
@@ -36,6 +37,18 @@ type Credential = { apiKey?: string | undefined; baseUrl?: string; viaHub?: bool
 
 const HUB_PROXIED: ReadonlySet<string> = new Set<HubProxiedLlmProvider>(["anthropic", "openai", "gemini", "openrouter"]);
 
+/** Where a vendor's key is looked for when the model config names none (secret first, then env). */
+export const CLOUD_CREDENTIAL_REFS: Readonly<Record<InternalCloudProvider, string[]>> = {
+  openai: ["secret:openai_api_key", "env:OPENAI_API_KEY"],
+  anthropic: ["secret:anthropic_api_key", "env:ANTHROPIC_API_KEY"],
+  gemini: ["secret:gemini_api_key", "env:GEMINI_API_KEY"],
+  openrouter: ["secret:openrouter_api_key", "env:OPENROUTER_API_KEY"],
+  "openai-compatible": ["secret:openai_compatible_api_key"],
+};
+
+/** An own key the vendor refused is left alone this long. A new key is tried at once. */
+const REFUSED_MS = 10 * 60_000;
+
 /**
  * Flagship-first model router: one `complete()` for every provider, native
  * `fetch` streaming adapters, credentials resolved only from `env:` /
@@ -45,6 +58,8 @@ export class LlmRouter {
   private readonly providers = new Map<string, LlmProvider>();
   private readonly pricing: Record<string, Price>;
   private readonly fetchImpl: typeof fetch;
+  /** Own keys the vendor refused, and until when they are left alone. */
+  private readonly refused = new Map<string, number>();
 
   constructor(private readonly opts: LlmRouterOptions) {
     this.fetchImpl = opts.fetch ?? globalThis.fetch.bind(globalThis);
@@ -70,12 +85,19 @@ export class LlmRouter {
     if (this.mayUseHub(req.config)) await this.opts.hub?.refreshLlm(10_000);
     const cred = this.credential(req.config);
     if (cred.missing) throw new LlmError(cred.missing, undefined, req.config.provider);
-    if (cred.baseUrl) req = { ...req, config: { ...req.config, baseUrl: cred.baseUrl } };
     let res;
     try {
-      res = await provider.complete(req, { apiKey: cred.apiKey, fetch: this.fetchImpl });
+      res = await provider.complete(cred.baseUrl ? { ...req, config: { ...req.config, baseUrl: cred.baseUrl } } : req, { apiKey: cred.apiKey, fetch: this.fetchImpl });
     } catch (e) {
-      if (!cred.viaHub || req.signal?.aborted) throw e;
+      if (req.signal?.aborted) throw e;
+      if (!cred.viaHub) {
+        if (!cred.apiKey || !isLoginError(e)) throw e;
+        this.refused.set(cred.apiKey, Date.now() + REFUSED_MS);
+        if (!this.mayUseHub(req.config)) throw e;
+        await this.opts.hub?.refreshLlm(10_000);
+        if (this.credential(req.config).viaHub) return this.complete(req);
+        throw e;
+      }
       // The Hub knows better than a status code why it stopped the request.
       await this.opts.hub?.refreshLlm(0);
       const now = this.opts.hub?.llmRoute(req.config.provider as HubProxiedLlmProvider);
@@ -100,15 +122,21 @@ export class LlmRouter {
   private mayUseHub(config: LlmRequest["config"]): boolean {
     const mode = this.opts.hub?.agentMode() ?? "never";
     if (mode === "never" || config.baseUrl || !HUB_PROXIED.has(config.provider)) return false;
-    return mode === "hub_first" || !this.ownKey(config).apiKey;
+    const { apiKey } = this.ownKey(config);
+    return mode === "hub_first" || !apiKey || (this.refused.get(apiKey) ?? 0) > Date.now();
   }
 
   private ownKey(config: LlmRequest["config"]): Credential {
-    try {
-      return { apiKey: this.opts.secrets.resolveRef(config.apiKeyEnvOrRef) };
-    } catch (e) {
-      return { missing: (e as Error).message };
+    if (config.apiKeyEnvOrRef) {
+      try {
+        return { apiKey: this.opts.secrets.resolveRef(config.apiKeyEnvOrRef) };
+      } catch (e) {
+        return { missing: (e as Error).message };
+      }
     }
+    // A key found by the vendor's name only ever goes to that vendor, not to an address in the config.
+    const refs = config.baseUrl ? [] : (CLOUD_CREDENTIAL_REFS[config.provider as InternalCloudProvider] ?? []);
+    return { apiKey: refs.map((ref) => this.opts.secrets.resolveRef(ref)).find((key) => key) };
   }
 
   private credential(config: LlmRequest["config"]): Credential {

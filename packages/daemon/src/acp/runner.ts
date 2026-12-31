@@ -34,7 +34,7 @@ import {
   type AcpToolCallFields,
 } from "./client";
 import { BareAcpPool, InternalBackendUnavailableError, type BareAcpLaunchConfig, type InternalCompletionRequest, type InternalCompletionResult } from "./bare-session";
-import { isLoginError, sameLaunch, type HarnessAccess, type HarnessLaunch } from "./access";
+import { isLoginError, sameLaunch, StartedWorkError, type HarnessAccess, type HarnessLaunch } from "./access";
 import { ClaudeCliRunner } from "./claude-cli";
 import { CodexAppServerRunner, type CodexInternalRequest } from "./codex-app-server";
 import { findExecutable, resolveAcpLaunch, type AcpLaunch, type Env } from "./presets";
@@ -372,7 +372,26 @@ export class AcpRunner {
     if (!current || current.podId !== core.podId || current.status !== "queued") return cancelled();
     core.updateRunStatus(current.id, "running");
 
-    const session = await this.ensureSession(input);
+    const preset = this.harnessPreset(input.role);
+    let login = await this.opts.access.launch(preset);
+    try {
+      return await this.turnOn(input, login, messageId);
+    } catch (e) {
+      const next = preset && preset !== "custom" && !(e instanceof StartedWorkError) && isLoginError(e) ? await this.opts.access.afterRefusedLogin(preset, login) : undefined;
+      if (!next) throw await this.opts.access.explain(preset, login, e);
+      login = next;
+      this.dropAcpSession(input.thread.id);
+    }
+    try {
+      return await this.turnOn(input, login, messageId);
+    } catch (e) {
+      throw await this.opts.access.explain(preset, login, e);
+    }
+  }
+
+  private async turnOn(input: AcpTurnInput, login: HarnessLaunch, messageId: MessageId): Promise<AcpTurnResult> {
+    const { core } = this.opts;
+    const session = await this.openSession(input, login);
     const conn = session.conn;
     const turn: Turn = {
       runId: input.run.id,
@@ -390,7 +409,7 @@ export class AcpRunner {
       hadToolSinceText: false,
     };
     const latest = core.runs.get(input.run.id);
-    if (!latest || isTerminalRunStatus(latest.status)) return cancelled();
+    if (!latest || isTerminalRunStatus(latest.status)) return { text: "", messageId, toolCalls: [], stopReason: "cancelled" };
     conn.turns.set(session.sessionId, turn);
     this.turnsByRun.set(input.run.id, turn);
     const prompt = this.buildPrompt(session, input);
@@ -424,7 +443,7 @@ export class AcpRunner {
       if (turn.cancelled) return partial();
       session.interrupted = true;
       if (!conn.proc.alive) this.dropAcpSession(input.thread.id);
-      throw await this.opts.access.explain(this.harnessPreset(input.role), conn.login, e);
+      throw turn.text || turn.toolCalls.size ? new StartedWorkError(errorMessage(e)) : e;
     } finally {
       turn.abort.abort();
       conn.turns.delete(session.sessionId);
@@ -470,18 +489,6 @@ export class AcpRunner {
   private harnessPreset(role: AgentRole): AgentRole["modelConfig"]["acpPreset"] {
     const config = { ...role.modelConfig, ...role.podOverrides?.[this.opts.core.podId] };
     return config.acpCommand ? undefined : config.acpPreset;
-  }
-
-  private async ensureSession(input: AcpTurnInput): Promise<Session> {
-    const preset = this.harnessPreset(input.role);
-    const login = await this.opts.access.launch(preset);
-    try {
-      return await this.openSession(input, login);
-    } catch (e) {
-      const next = preset && preset !== "custom" && isLoginError(errorMessage(e)) ? await this.opts.access.afterRefusedLogin(preset, login) : undefined;
-      if (!next) throw await this.opts.access.explain(preset, login, e);
-      return this.openSession(input, next);
-    }
   }
 
   private async openSession(input: AcpTurnInput, login: HarnessLaunch): Promise<Session> {

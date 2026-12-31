@@ -161,50 +161,17 @@ export class BareAcpSession {
       launch = await race(this.opts.access.launch(harness));
       if (this.launch && !sameLaunch(this.launch, launch)) this.recycle();
       this.launch = launch;
+      const stop = (tool: string) => rejectStop(new InternalToolUseError(tool));
       try {
-        await race((this.starting ??= this.start(launch)));
+        return await this.askOn(launch, req, race, stop);
       } catch (e) {
-        const next = harness && harness !== "custom" && isLoginError(errorMessage(e)) ? await race(this.opts.access.afterRefusedLogin(harness, launch)) : undefined;
+        const refused = harness && harness !== "custom" && !req.signal.aborted && !(e instanceof InternalToolUseError) && isLoginError(e);
+        const next = refused ? await race(this.opts.access.afterRefusedLogin(harness, launch)) : undefined;
         if (!next) throw e;
         this.recycle();
         this.launch = launch = next;
-        await race((this.starting = this.start(launch)));
+        return await this.askOn(launch, req, race, stop);
       }
-      const proc = this.proc;
-      const sessionId = this.sessionId;
-      if (!proc || !sessionId) throw new Error(`${this.label}: no session`);
-      const prompt = [
-        this.turns > 0 ? "[New independent request. Ignore every earlier request and reply in this session.]\n" : "",
-        req.system,
-        "",
-        req.user,
-      ].join("\n").trim();
-      this.active = { text: "", onToolUse: (tool) => rejectStop(new InternalToolUseError(tool)) };
-      const costBefore = this.costSeen;
-      const res = await race(acp.prompt(proc, sessionId, [{ type: "text", text: prompt }]));
-      const text = this.active.text;
-      this.active = undefined;
-      this.turns++;
-      this.promptChars += prompt.length;
-      if (res?.stopReason === "cancelled") throw new Error(`${this.label} cancelled the request`);
-      if (res?.stopReason === "refusal") throw new Error(`${this.label} declined the request`);
-      const u = res?.usage ?? undefined;
-      const costUsd = Math.max(0, this.costSeen - costBefore);
-      if (this.turns >= (this.opts.recycleAfter ?? BARE_ACP_RECYCLE_TURNS) || this.promptChars >= BARE_ACP_PROMPT_BUDGET) this.recycle();
-      return {
-        text,
-        harness: `acp:${this.label}`,
-        ...(u || costUsd
-          ? {
-              usage: {
-                inputTokens: (u?.inputTokens ?? 0) + (u?.cachedWriteTokens ?? 0),
-                outputTokens: (u?.outputTokens ?? 0) + (u?.thoughtTokens ?? 0),
-                cachedTokens: u?.cachedReadTokens ?? 0,
-                costUsd,
-              },
-            }
-          : {}),
-      };
     } catch (e) {
       // Fresh process + session next time (tool use, cancelled, stuck, crashed, or sign-in needed).
       this.active = undefined;
@@ -214,6 +181,45 @@ export class BareAcpSession {
     } finally {
       req.signal.removeEventListener("abort", onAbort);
     }
+  }
+
+  private async askOn(launch: HarnessLaunch, req: InternalCompletionRequest, race: <T>(p: Promise<T>) => Promise<T>, onToolUse: (tool: string) => void): Promise<InternalCompletionResult> {
+    await race((this.starting ??= this.start(launch)));
+    const proc = this.proc;
+    const sessionId = this.sessionId;
+    if (!proc || !sessionId) throw new Error(`${this.label}: no session`);
+    const prompt = [
+      this.turns > 0 ? "[New independent request. Ignore every earlier request and reply in this session.]\n" : "",
+      req.system,
+      "",
+      req.user,
+    ].join("\n").trim();
+    this.active = { text: "", onToolUse };
+    const costBefore = this.costSeen;
+    const res = await race(acp.prompt(proc, sessionId, [{ type: "text", text: prompt }]));
+    const text = this.active.text;
+    this.active = undefined;
+    this.turns++;
+    this.promptChars += prompt.length;
+    if (res?.stopReason === "cancelled") throw new Error(`${this.label} cancelled the request`);
+    if (res?.stopReason === "refusal") throw new Error(`${this.label} declined the request`);
+    const u = res?.usage ?? undefined;
+    const costUsd = Math.max(0, this.costSeen - costBefore);
+    if (this.turns >= (this.opts.recycleAfter ?? BARE_ACP_RECYCLE_TURNS) || this.promptChars >= BARE_ACP_PROMPT_BUDGET) this.recycle();
+    return {
+      text,
+      harness: `acp:${this.label}`,
+      ...(u || costUsd
+        ? {
+            usage: {
+              inputTokens: (u?.inputTokens ?? 0) + (u?.cachedWriteTokens ?? 0),
+              outputTokens: (u?.outputTokens ?? 0) + (u?.thoughtTokens ?? 0),
+              cachedTokens: u?.cachedReadTokens ?? 0,
+              costUsd,
+            },
+          }
+        : {}),
+    };
   }
 
   private async start({ env, args }: HarnessLaunch): Promise<void> {

@@ -169,6 +169,80 @@ describe("API keys next to subscriptions", () => {
     expect(seen.at(-1)!.headers.get("x-api-key")).toBe("sk-ant-api03-second-key");
   });
 
+  test("a shared account serves only what is answered and metered at once", async () => {
+    const { hub, seen, provider, subscription, addKey } = setup(undefined, { upstreamKeys: { anthropic: "a", openai: "o", gemini: "g" } });
+    const claude = provider("claude");
+    provider("codex");
+    hub.store.createProvider({ slug: "compat", name: "Compat", type: "openai_compatible", config: { baseUrl: "http://compat.fake/v1", apiKey: "sk-compat" } });
+    await addKey("claude", ANTHROPIC_KEY);
+    await addKey("codex", OPENAI_KEY);
+    const user = await createUser(hub, "m@example.com");
+    const refused = async (paths: string[]) => {
+      for (const request of paths) {
+        const [method, path] = request.split(" ") as [string, string];
+        // `fetch` would tidy up `..` itself; the encoded slash is what reaches the Hub.
+        const res = await call(hub, method, path, { key: user.key, ...(method === "POST" ? { body: MESSAGE } : {}) });
+        expect([request, res.status]).toEqual([request, 400]);
+      }
+      expect(seen).toHaveLength(0);
+    };
+    const anthropic = (base: string) => [
+      `POST ${base}/v1/messages/batches`, `GET ${base}/v1/messages/batches`, `GET ${base}/v1/messages/batches/msgbatch_1/results`,
+      `POST ${base}/v1/messages/batches/msgbatch_1/cancel`, `DELETE ${base}/v1/messages/batches/msgbatch_1`, `GET ${base}/v1/messages/..%2ffiles`, `GET ${base}/v1/files`,
+    ];
+    const openai = (base: string) => [`GET ${base}/v1/responses/resp_1`, `DELETE ${base}/v1/responses/resp_1`, `GET ${base}/v1/responses/..%2ffiles`, `GET ${base}/v1/files`, `GET ${base}/v1/batches`];
+    await refused([...anthropic("/p/claude"), ...anthropic("/proxy/llm/anthropic"), ...openai("/p/codex"), ...openai("/p/compat"), ...openai("/proxy/llm/openai"), ...openai("/proxy/dictation/openai")]);
+    await refused(["GET /proxy/llm/gemini/v1beta/files", "POST /proxy/dictation/gemini/v1beta/models/x:batchGenerateContent", "GET /proxy/dictation/gemini/v1beta/cachedContents"]);
+    // Paid for, but its tokens are only told to whoever asks for the stored response later.
+    for (const base of ["/p/codex", "/p/compat", "/proxy/llm/openai"]) {
+      expect((await call(hub, "POST", `${base}/v1/responses`, { key: user.key, body: { model: "gpt-6.3-astra", input: "hi", background: true } })).status).toBe(400);
+    }
+    expect(seen).toHaveLength(0);
+
+    subscription(claude.id);
+    await call(hub, "PATCH", `/api/admin/users/${user.userId}`, { key: hub.adminKey, body: { accountAccess: "subscription" } });
+    await refused(anthropic("/p/claude"));
+    expect((await call(hub, "POST", "/p/claude/v1/messages/count_tokens", { key: user.key, body: MESSAGE })).status).toBe(200);
+  });
+
+  test("a key without credit fails over like one at its limit", async () => {
+    const { hub, seen, provider, subscription, addKey } = setup((s) =>
+      s.headers.get("x-api-key") === ANTHROPIC_KEY
+        ? Response.json({ type: "error", error: { type: "invalid_request_error", message: "Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits." } }, { status: 400 })
+        : s.headers.get("x-api-key") === "sk-ant-api03-capped-key"
+          ? Response.json({ type: "error", error: { type: "invalid_request_error", message: "You have reached your specified API usage limits. You will regain access on 2027-02-01 at 00:00 UTC." } }, { status: 400 })
+          : undefined);
+    const p = provider("claude", "api_key");
+    const broke = (await addKey("claude", ANTHROPIC_KEY)).json.account.id as string;
+    await addKey("claude", "sk-ant-api03-capped-key");
+    const user = await createUser(hub, "m@example.com");
+    const send = () => call(hub, "POST", "/p/claude/v1/messages", { key: user.key, body: MESSAGE });
+
+    const alone = await send();
+    expect(alone.status).toBe(429);
+    expect(alone.json.error.message).toBe("Every Claude account on your Hub has reached its limit.");
+    expect(hub.store.getProviderAccount(broke)).toMatchObject({ lastError: "Out of credit", cooldownUntil: expect.any(String) });
+    expect(seen).toHaveLength(2);
+
+    subscription(p.id);
+    expect((await send()).status).toBe(200);
+    // Both keys are left alone for a while.
+    expect(seen).toHaveLength(3);
+  });
+
+  test("a request the vendor finds wrong is not blamed on the key", async () => {
+    const wrong = { type: "error", error: { type: "invalid_request_error", message: "max_tokens: Field required" } };
+    const { hub, seen, provider, addKey } = setup(() => Response.json(wrong, { status: 400 }));
+    provider("claude");
+    const id = (await addKey("claude", ANTHROPIC_KEY)).json.account.id as string;
+    await addKey("claude", "sk-ant-api03-second-key");
+    const user = await createUser(hub, "m@example.com");
+    const res = await call(hub, "POST", "/p/claude/v1/messages", { key: user.key, body: MESSAGE });
+    expect([res.status, res.json]).toEqual([400, wrong]);
+    expect(seen).toHaveLength(1);
+    expect(hub.store.getProviderAccount(id)?.cooldownUntil).toBeNull();
+  });
+
   test("a conversation stays with its account, and goes on when another one cannot read its reasoning", async () => {
     const { hub, seen, provider, subscription } = setup((s) => {
       if (s.body.input?.some((i: Json) => i.type === "reasoning" && i.encrypted_content !== s.headers.get("chatgpt-account-id"))) {

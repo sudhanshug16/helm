@@ -4,6 +4,7 @@ import { isAdmin, requireUser, type HubEnv } from "../auth";
 import { monthStart, type HubUser, type RollingBudgetCheckResult } from "../db";
 import { intParam, type HubContext, type ProxyProvider } from "../context";
 import { accountKindAllowed, budgetMessage } from "../providers/access";
+import { assertMetered } from "../providers/paths";
 import { estimateCacheSavingsUsd, estimateCostUsd } from "../pricing";
 import { normalizeTzOffset, usageAnalytics, usageLogs, type UsageFilter } from "../usage-analytics";
 
@@ -443,6 +444,11 @@ export function proxyRoutes(ctx: HubContext): Hono<HubEnv> {
 
     const hasBody = req.method !== "GET" && req.method !== "HEAD";
     const body = hasBody ? await req.arrayBuffer() : null;
+    try {
+      assertMetered(provider, req.method, rest, body);
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 400);
+    }
     const requested = await inspectRequest(provider, rest, req, body);
     const acc = newUsageAccumulator(requested.model, requested.serviceTier);
     const telemetry: RequestTelemetry = { upstream: "direct", statusCode: 0, startedAt: Date.now(), ttftMs: null };

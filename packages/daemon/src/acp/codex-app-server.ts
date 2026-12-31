@@ -43,7 +43,7 @@ import { promptImagePaths } from "../attachments/prompt";
 import { childEnv } from "../util/child-path";
 import { errorMessage } from "../util/log";
 import { abortError, InternalBackendUnavailableError, InternalToolUseError, type InternalCompletionRequest, type InternalCompletionResult } from "./bare-session";
-import { isForeignHistoryError, isLoginError, sameLaunch, type HarnessLaunch } from "./access";
+import { hideFromCodexCommands, isForeignHistoryError, isLoginError, sameLaunch, StartedWorkError, type HarnessLaunch } from "./access";
 import { sortEfforts, toReasoningEffort } from "./models";
 import { findExecutable, type Env } from "./presets";
 import { nextCursor, promptKey, promptTurn, steeredCursor, volatileBlock, type VolatileCursor } from "./prompt";
@@ -495,7 +495,7 @@ export async function codexSignedIn(opts: { command: string; env: Env; clientVer
 /* Turn runner                                                                */
 /* -------------------------------------------------------------------------- */
 
-/** Env var (in the app-server's own env) holding the bearer token for Helm's MCP endpoint. Contains `TOKEN` so Codex's default shell env policy keeps it out of agent commands. */
+/** Env var (in the app-server's own env) holding the bearer token for Helm's MCP endpoint. Kept out of the commands the agent runs (`hideFromCodexCommands`). */
 export const CODEX_MCP_TOKEN_ENV = "HELM_CODEX_MCP_TOKEN";
 
 export interface CodexAppServerRunnerOptions extends AcpRunnerOptions {
@@ -567,9 +567,6 @@ interface Turn {
   fail: (e: Error) => void;
   completed: Promise<CodexTurn>;
 }
-
-/** A turn failed after it had already answered or used a tool: it must not be run a second time. */
-class StartedWorkError extends Error {}
 
 /** An in-flight `completeInternal` turn on its own ephemeral Codex thread. */
 interface InternalTurn {
@@ -690,7 +687,7 @@ export class CodexAppServerRunner {
       return await this.internalTurn(req, await this.connection(login));
     } catch (e) {
       if (req.signal.aborted || e instanceof InternalToolUseError) throw e;
-      const next = isLoginError(errorMessage(e)) ? await this.opts.access.afterRefusedLogin("codex-acp", login) : undefined;
+      const next = isLoginError(e) ? await this.opts.access.afterRefusedLogin("codex-acp", login) : undefined;
       if (!next) throw await this.opts.access.explain("codex-acp", login, e);
       login = next;
       return this.internalTurn(req, await this.connection(login));
@@ -1193,7 +1190,7 @@ export class CodexAppServerRunner {
     const spawnedAt = Date.now();
     const proc = new CodexAppServerProcess({
       command,
-      args: [...(this.opts.args ?? APP_SERVER_ARGS), ...login.args],
+      args: [...(this.opts.args ?? APP_SERVER_ARGS), ...hideFromCodexCommands(CODEX_MCP_TOKEN_ENV), ...login.args],
       cwd: process.cwd(),
       env,
       onRequest: (method, params) => this.onServerRequest(conn, method, params),
