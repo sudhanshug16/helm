@@ -229,17 +229,16 @@ export function clipRoutes(ctx: HubContext): Hono<HubEnv> {
   });
 
   app.get("/api/clips", auth, (c) => {
-    const principal = c.get("principal");
+    const user = requireUser(c);
+    if (user instanceof Response) return user;
     const limit = Math.max(1, intParam(c.req.query("limit"), 100, 500));
-    const userId = isAdmin(principal) ? c.req.query("userId") || undefined : principalUser(principal)?.id;
-    return c.json({ clips: ctx.store.listClips({ userId, limit }).map((clip) => toHubClip(ctx, clip)) });
+    return c.json({ clips: ctx.store.listClips(user.id, limit).map((clip) => toHubClip(ctx, clip)) });
   });
 
+  /** One of the caller's own clips; another user's is as good as missing, also for an admin. */
   const owned = (c: Context<HubEnv>): HubClipRecord | null => {
-    const principal = c.get("principal");
     const clip = ctx.store.getClip(c.req.param("id") ?? "");
-    if (!clip || (!isAdmin(principal) && clip.userId !== principalUser(principal)?.id)) return null;
-    return clip;
+    return clip && clip.userId === principalUser(c.get("principal"))?.id ? clip : null;
   };
 
   app.get("/api/clips/:id", auth, (c) => {
@@ -248,10 +247,13 @@ export function clipRoutes(ctx: HubContext): Hono<HubEnv> {
   });
 
   app.delete("/api/clips/:id", auth, (c) => {
-    const clip = owned(c);
+    const own = owned(c);
+    // An admin may delete one whose public link they came across, by the end of that link.
+    const clip = own ?? (isAdmin(c.get("principal")) ? shared(c.req.param("id")) : null);
     if (!clip) return c.json({ error: "clip not found" }, 404);
     ctx.store.deleteClip(clip.id);
     rmSync(clipDir(ctx, clip.id), { recursive: true, force: true });
+    if (!own) ctx.auth.audit(c, "Deleted a shared clip", { user: ctx.store.getUser(clip.userId), detail: clip.title });
     return c.json({ deleted: true });
   });
 

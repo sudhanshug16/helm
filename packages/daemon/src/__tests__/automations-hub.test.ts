@@ -276,7 +276,7 @@ describe("AutomationStore", () => {
     const store = new AutomationStore({ dataDir: dir, configSnapshot: () => ({ podName: "test" }) });
     store.save({ manifest: manifest(), code: "export async function run() { return 1 }" });
     const identity = {
-      userId: "usr_1", email: "a@b.c", name: "A", role: "member", gitUserRepoUrl: `file://${userRepo}`, gitOrgRepoUrl: `file://${orgRepo}`, allowedProviders: [],
+      userId: "usr_1", email: "a@b.c", name: "A", role: "admin", gitUserRepoUrl: `file://${userRepo}`, gitOrgRepoUrl: `file://${orgRepo}`, allowedProviders: [],
     } satisfies HubIdentity;
     const config = { url: "https://hub", apiKeyRef: "secret:hub_api_key", enabled: true, proxyLlm: false, proxyDictation: false,
       syncIntervalSec: 30, eventPollIntervalSec: 10, maxEventsPerBatch: 10, maxEventsPerMinute: 30 };
@@ -291,6 +291,15 @@ describe("AutomationStore", () => {
     expect(store.get("demo")?.manifest.scope).toBe("shared");
     const orgLog = Bun.spawnSync(["git", "log", "--format=%s", "main"], { cwd: orgRepo }).stdout.toString();
     expect(orgLog).toContain("feat(automation): publish demo");
+
+    // A member's changes to what the team shares stay on their computer, and publishing says so before it moves anything.
+    const member = { config, apiKey: "hk_supersecretkey123", identity: { ...identity, role: "member" as const } };
+    store.save({ manifest: { ...manifest(), id: "mine" }, code: "export async function run() { return 1 }" });
+    await expect(store.publishToShared("mine", member)).rejects.toThrow("Only a Hub admin");
+    expect(store.get("mine")?.manifest.scope).toBe("personal");
+    store.toggle("demo", false);
+    expect(await store.syncWithHub(config, member.apiKey, member.identity)).toMatchObject({ ok: true, shared: { pulled: true, pushed: false } });
+    expect(Bun.spawnSync(["git", "show", "main:demo/automation.json"], { cwd: orgRepo }).stdout.toString()).toContain('"enabled": true');
 
     for (const cfg of [join(dir, "workspace/.git/config"), join(dir, "workspace/automations/shared/.git/config")]) {
       expect(readFileSync(cfg, "utf8")).not.toContain("hk_supersecretkey123");
@@ -314,7 +323,7 @@ describe("AutomationStore", () => {
     const store = new AutomationStore({ dataDir: tmp(), gitAsync: slowRemote });
     store.save({ manifest: manifest(), code: "export async function run() { return 1 }" });
     const identity = {
-      userId: "usr_1", email: "a@b.c", name: "A", role: "member", gitUserRepoUrl: "https://hub/git/user.git", gitOrgRepoUrl: "https://hub/git/org.git", allowedProviders: [],
+      userId: "usr_1", email: "a@b.c", name: "A", role: "admin", gitUserRepoUrl: "https://hub/git/user.git", gitOrgRepoUrl: "https://hub/git/org.git", allowedProviders: [],
     } satisfies HubIdentity;
     const config = { url: "https://hub", apiKeyRef: "secret:hub_api_key", enabled: true, proxyLlm: false, proxyDictation: false,
       syncIntervalSec: 30, eventPollIntervalSec: 10, maxEventsPerBatch: 10, maxEventsPerMinute: 30 };

@@ -4,12 +4,16 @@ import { HelmError, type HelmCore } from "@helm/core";
 import {
   DEFAULT_HUB_API_KEY_REF,
   HUB_SETTING_KEY,
+  HubAuditEntrySchema,
   HubClipSchema,
   HubCloudPodSchema,
   HubCloudRegionInfoSchema,
   HubConfigSchema,
+  HubDeviceSchema,
   HubEventClaimResponseSchema,
   HubIdentitySchema,
+  HubInviteAcceptedSchema,
+  HubInviteLinkSchema,
   HubQueuedEventSchema,
   HubWebhookCreateInputSchema,
   HubWebhookNewSecretInputSchema,
@@ -18,15 +22,19 @@ import {
   HubWebhookWithSecretSchema,
   IssueReportInputSchema,
   mergeHubConfig,
+  parseHubInviteLink,
   ulid,
+  type HubAuditEntry,
   type HubClip,
   type HubClipUploadMeta,
   type HubCloudPod,
   type HubCloudRegionInfo,
   type HubConfig,
   type HubConfigPatch,
+  type HubDevice,
   type HubEventClaimResponse,
   type HubIdentity,
+  type HubInviteLink,
   type HubAutomationRunReport,
   type HubQueuedEvent,
   type HubStatus,
@@ -63,7 +71,11 @@ export interface HubTestResult {
 
 export interface HubClientDeps {
   core: Pick<HelmCore, "settings" | "clock" | "issues">;
-  secrets: { resolveRef(ref: string | undefined): string | undefined };
+  secrets: { resolveRef(ref: string | undefined): string | undefined; set(name: string, value: string): void };
+  /** What this computer is called in the person's list of devices. */
+  deviceName?: () => string;
+  /** The Hub refused this computer's key, and said why. Called once per reason. */
+  onSignedOut?: (message: string) => void;
   fetch?: typeof fetch;
   logger?: Logger;
   /** Monotonic-ish ms clock for throttling (tests inject). */
@@ -129,7 +141,8 @@ export function topicMatches(pattern: string, topic: string): boolean {
 
 /** A non-2xx hub response; the message is already redacted. */
 class HubHttpError extends Error {
-  constructor(readonly status: number, message: string) {
+  /** `signedOut`: the Hub knows this computer's key and has stopped it; the message is for the person. */
+  constructor(readonly status: number, message: string, readonly signedOut = false) {
     super(message);
   }
 }
@@ -185,6 +198,17 @@ function normalizeUrl(url: string): string {
 const hostOf = (url: string): string => {
   try { return new URL(url).host; } catch { return "(invalid url)"; }
 };
+
+/** Why the Hub refused this computer's key, when it says so (`{ error, code }`). An unknown key gets no reason. */
+function refusalOf(body: string): string | undefined {
+  try {
+    const { error, code } = JSON.parse(body) as { error?: unknown; code?: unknown };
+    return typeof code === "string" && typeof error === "string" ? error.slice(0, 300) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export class HubClient {
   private readonly fetchImpl: typeof fetch;
   private readonly now: () => number;
@@ -192,6 +216,7 @@ export class HubClient {
   private identityCache: HubIdentity | null = null;
   private connected = false;
   private lastError: string | null = null;
+  private signedOut: string | null = null;
   private lastSyncAt: string | null = null;
   private lastEventPollAt: string | null = null;
   private processed = 0;
@@ -265,7 +290,8 @@ export class HubClient {
     const apiKey = env.HELM_HUB_API_KEY?.trim();
     if (!url || !apiKey) return false;
     const cur = this.getConfig();
-    if (cur.url && cur.enabled && this.apiKey(cur)) return false;
+    // The container's own key wins over what it stored: the Hub gives it a new one with each new container.
+    if (cur.url && cur.enabled && this.apiKey(cur) === apiKey) return false;
     const secretName = (cur.apiKeyRef || DEFAULT_HUB_API_KEY_REF).replace(/^secret:/, "") || "hub_api_key";
     secretWriter.set(secretName, apiKey);
     const next = mergeHubConfig(cur, {
@@ -280,15 +306,15 @@ export class HubClient {
   }
 
   /**
-   * Auto-bootstrap Hub from `<dataDir>/hub-cli.json` (written by `helm hub login`) when Hub has
-   * never been configured on this pod yet. Never overrides an existing or explicitly disabled config.
+   * Auto-bootstrap Hub from `<dataDir>/hub-cli.json` (written by `helm hub login`) when this computer has no key yet:
+   * the settings may have come from another one, the key never does. Never overrides a key or a Hub that is switched off.
    */
   bootstrapFromCliCredentials(
     dataDir: string,
     secretWriter: { set(name: string, value: string): unknown },
   ): boolean {
     const cur = this.getConfig();
-    if (cur.url) return false;
+    if (cur.url && (!cur.enabled || this.apiKey(cur))) return false;
     const file = join(dataDir, "hub-cli.json");
     if (!existsSync(file)) return false;
     try {
@@ -350,9 +376,45 @@ export class HubClient {
     return this.getStatus();
   }
 
+  /* ----------------------------- account ------------------------------ */
+
+  /** Signs this computer in with a one-time invite link. The key goes straight into the secret store, and is shown to nobody. */
+  async join(invite: string): Promise<HubStatus> {
+    const link = parseHubInviteLink(invite);
+    if (!link) throw new HelmError("bad_request", "That is not an invite link. It looks like https://hub.example.com/invite#…, with all that comes after the #.");
+    let key: string;
+    try {
+      const accepted = await this.request<unknown>({ url: link.hubUrl }, "/api/invites/accept", { method: "POST", body: { token: link.token, deviceName: (this.deps.deviceName?.() || "Helm").slice(0, 80) } });
+      key = HubInviteAcceptedSchema.parse(accepted).apiKey.key;
+    } catch (e) {
+      throw e instanceof HubHttpError && e.status === 410 ? new HelmError("bad_request", e.message) : this.toHelmError(e);
+    }
+    this.deps.secrets.set(DEFAULT_HUB_API_KEY_REF.replace(/^secret:/, ""), key);
+    return this.configure({ url: link.hubUrl, apiKeyRef: DEFAULT_HUB_API_KEY_REF, enabled: true });
+  }
+
+  async account(): Promise<{ devices: HubDevice[]; log: HubAuditEntry[] }> {
+    return this.asHelmError(async () => {
+      const [keys, audit] = await Promise.all([this.requestJson<{ keys: unknown }>("/api/me/keys"), this.requestJson<{ entries: unknown }>("/api/me/audit")]);
+      return { devices: HubDeviceSchema.array().parse(keys.keys), log: HubAuditEntrySchema.array().parse(audit.entries) };
+    });
+  }
+
+  async signOutDevice(id: string): Promise<{ ok: true }> {
+    return this.asHelmError(async () => {
+      await this.requestJson(`/api/me/keys/${encodeURIComponent(id)}`, { method: "DELETE" });
+      return { ok: true };
+    });
+  }
+
+  /** For another device of the same person. */
+  inviteDevice(): Promise<HubInviteLink> {
+    return this.asHelmError(async () => HubInviteLinkSchema.parse((await this.requestJson<{ invite: unknown }>("/api/me/invites", { method: "POST", body: {} })).invite));
+  }
+
   /* ------------------------------ HTTP ------------------------------ */
 
-  private async request<T>(base: { url: string; apiKey: string }, path: string, init: { method?: string; body?: unknown; timeout?: { ms: number; message: string } } = {}): Promise<T> {
+  private async request<T>(base: { url: string; apiKey?: string }, path: string, init: { method?: string; body?: unknown; timeout?: { ms: number; message: string } } = {}): Promise<T> {
     const controller = new AbortController();
     const { ms, message } = init.timeout ?? { ms: 15_000, message: "hub request timed out" };
     const timer = setTimeout(() => controller.abort(new Error(message)), ms);
@@ -361,7 +423,7 @@ export class HubClient {
       const res = await this.fetchImpl(`${base.url}${path}`, {
         method: init.method ?? "GET",
         headers: {
-          authorization: `Bearer ${base.apiKey}`,
+          ...(base.apiKey !== undefined && { authorization: `Bearer ${base.apiKey}` }),
           accept: "application/json",
           ...(init.body !== undefined && !isForm ? { "content-type": "application/json" } : {}),
         },
@@ -369,7 +431,11 @@ export class HubClient {
         signal: controller.signal,
       });
       if (!res.ok) {
-        const detail = redactSecrets((await res.text().catch(() => "")).slice(0, 300));
+        const text = await res.text().catch(() => "");
+        const told = res.status === 401 ? refusalOf(text) : undefined;
+        if (told) throw new HubHttpError(401, told, true);
+        if (res.status === 410) throw new HubHttpError(410, String((JSON.parse(text) as { error?: unknown }).error ?? "This link does not work any more."));
+        const detail = redactSecrets(text.slice(0, 300));
         throw new HubHttpError(res.status, `hub ${init.method ?? "GET"} ${path} failed (${res.status})${detail ? `: ${detail}` : ""}`);
       }
       const text = await res.text();
@@ -411,11 +477,16 @@ export class HubClient {
     try {
       this.identityCache = HubIdentitySchema.parse(await this.request<unknown>(base, "/api/me"));
       this.connected = true;
-      this.lastError = null;
+      this.lastError = this.signedOut = null;
       if (!wasConnected) this.deps.logger?.info("hub connected", { area: "hub", host: hostOf(base.url) });
     } catch (e) {
       this.connected = false;
       const error = redactSecrets(errorMessage(e));
+      if (e instanceof HubHttpError && e.signedOut) {
+        this.identityCache = null;
+        if (this.signedOut !== error) this.deps.onSignedOut?.(error);
+        this.signedOut = error;
+      }
       if (wasConnected || this.lastError !== error) this.deps.logger?.warn(wasConnected ? "hub disconnected" : "hub connect failed", { area: "hub", host: hostOf(base.url), error });
       this.lastError = error;
     }
@@ -762,7 +833,7 @@ export class HubClient {
     return { ok: body.ok !== false, released: Boolean(body.released) };
   }
 
-  private async webhooks<T>(run: () => Promise<T>): Promise<T> {
+  private async asHelmError<T>(run: () => Promise<T>): Promise<T> {
     try {
       return await run();
     } catch (e) {
@@ -772,23 +843,23 @@ export class HubClient {
 
   /** The signed-in user's own webhooks. */
   listWebhooks(): Promise<{ webhooks: HubWebhook[] }> {
-    return this.webhooks(async () => ({ webhooks: HubWebhookSchema.array().parse((await this.requestJson<{ webhooks: unknown }>("/api/webhooks")).webhooks) }));
+    return this.asHelmError(async () => ({ webhooks: HubWebhookSchema.array().parse((await this.requestJson<{ webhooks: unknown }>("/api/webhooks")).webhooks) }));
   }
 
   createWebhook(input: HubWebhookCreateInput): Promise<HubWebhookWithSecret> {
     const body = HubWebhookCreateInputSchema.parse(input);
-    return this.webhooks(async () => HubWebhookWithSecretSchema.parse(await this.requestJson("/api/webhooks", { method: "POST", body })));
+    return this.asHelmError(async () => HubWebhookWithSecretSchema.parse(await this.requestJson("/api/webhooks", { method: "POST", body })));
   }
 
   updateWebhook(input: HubWebhookUpdateInput): Promise<{ webhook: HubWebhook }> {
     const { id, ...body } = HubWebhookUpdateInputSchema.parse(input);
-    return this.webhooks(async () => ({ webhook: HubWebhookSchema.parse((await this.requestJson<{ webhook: unknown }>(`/api/webhooks/${id}`, { method: "PATCH", body })).webhook) }));
+    return this.asHelmError(async () => ({ webhook: HubWebhookSchema.parse((await this.requestJson<{ webhook: unknown }>(`/api/webhooks/${id}`, { method: "PATCH", body })).webhook) }));
   }
 
   /** A new secret at the same address. The old one stops at once. */
   newWebhookSecret(input: HubWebhookNewSecretInput): Promise<HubWebhookWithSecret> {
     const { id, ...body } = HubWebhookNewSecretInputSchema.parse(input);
-    return this.webhooks(async () => HubWebhookWithSecretSchema.parse(await this.requestJson(`/api/webhooks/${id}/secret`, { method: "POST", body })));
+    return this.asHelmError(async () => HubWebhookWithSecretSchema.parse(await this.requestJson(`/api/webhooks/${id}/secret`, { method: "POST", body })));
   }
 
   async deleteWebhook(id: string): Promise<{ deleted: boolean }> {

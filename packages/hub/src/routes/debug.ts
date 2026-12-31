@@ -176,6 +176,7 @@ export function debugRoutes(ctx: HubContext): Hono<HubEnv> {
     const record = SHARE_TOKEN_RE.test(token) ? ctx.store.getDebugSnapshot(token) : null;
     if (!record || (!isAdmin(principal) && record.userId !== principalUser(principal)?.id)) return c.json({ error: "debug snapshot not found" }, 404);
     ctx.store.deleteDebugSnapshot(token);
+    if (record.userId !== principalUser(principal)?.id) ctx.auth.audit(c, "Deleted a chat's debug link", { user: ctx.store.getUser(record.userId) });
     return c.json({ deleted: true });
   });
 

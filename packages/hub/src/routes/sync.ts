@@ -11,8 +11,8 @@ import {
 } from "@helm/protocol";
 import { Hono } from "hono";
 import { z } from "zod";
-import { requireUser, type HubEnv } from "../auth";
-import { LocalBlobStore, type HubBlobStore } from "../blob-store";
+import { requireKeyId, requireUser, type HubEnv } from "../auth";
+import { withBlob } from "../blob-store";
 import { intParam, parseJsonBody, type HubContext } from "../context";
 
 /**
@@ -98,8 +98,13 @@ export function syncRoutes(ctx: HubContext): Hono<HubEnv> {
   const app = new Hono<HubEnv>();
   const auth = ctx.auth.requireAuth();
   const maxFileBytes = ctx.maxSyncFileBytes ?? DEFAULT_MAX_SYNC_FILE_BYTES;
-  const blobStore: HubBlobStore = ctx.blobStore ?? new LocalBlobStore(ctx.dataDir);
+  const { blobStore } = ctx;
   if (!ctx.activeTransfers) ctx.activeTransfers = new Map();
+
+  /** What no file has any more. A failure leaves content nobody can reach, and is not the caller's problem. */
+  const dropUnusedBlob = (sha256: string) => withBlob(sha256, async () => {
+    if (!ctx.store.syncCloud.isBlobReferenced(sha256)) await blobStore.delete(sha256);
+  }).catch((err: unknown) => ctx.log(`could not delete unused file content: ${err instanceof Error ? err.message : String(err)}`));
 
   // -- Account-scoped automatic pod mesh directory -------------------------
 
@@ -118,7 +123,7 @@ export function syncRoutes(ctx: HubContext): Hono<HubEnv> {
       }
     }
     const meshToken = ctx.store.syncCloud.ensureUserMeshToken(user.id, body.data.currentMeshToken);
-    ctx.store.syncCloud.upsertMeshPeer(user.id, {
+    ctx.store.syncCloud.upsertMeshPeer(user.id, requireKeyId(c), {
       podId: body.data.podId,
       podName: body.data.podName,
       advertiseUrl,
@@ -353,21 +358,25 @@ export function syncRoutes(ctx: HubContext): Hono<HubEnv> {
     }
 
     const sha256 = createHash("sha256").update(buf).digest("hex");
-    await blobStore.put(sha256, buf);
 
     const rawMtime = Number(c.req.query("mtimeMs") ?? "");
     const mtimeMs = Number.isFinite(rawMtime) && rawMtime > 0 ? rawMtime : Date.now();
     const podId = c.req.query("podId")?.trim() || null;
 
-    const entry = ctx.store.syncCloud.upsertSyncFile({
-      userId: user.id,
-      namespace: ns,
-      path: relPath,
-      sha256,
-      sizeBytes: buf.byteLength,
-      mtimeMs,
-      updatedByPodId: podId,
+    const { entry, replaced } = await withBlob(sha256, async () => {
+      await blobStore.put(sha256, buf);
+      const replaced = ctx.store.syncCloud.getSyncFile(user.id, ns, relPath)?.sha256;
+      return { replaced, entry: ctx.store.syncCloud.upsertSyncFile({
+        userId: user.id,
+        namespace: ns,
+        path: relPath,
+        sha256,
+        sizeBytes: buf.byteLength,
+        mtimeMs,
+        updatedByPodId: podId,
+      }) };
     });
+    if (replaced && replaced !== sha256) await dropUnusedBlob(replaced);
 
     // Clear any in-flight upload lease for this exact path from this pod once committed.
     const map = ctx.activeTransfers?.get(user.id);
@@ -436,9 +445,7 @@ export function syncRoutes(ctx: HubContext): Hono<HubEnv> {
       path: relPath,
       updatedByPodId: podId,
     });
-    if (prev?.sha256 && !ctx.store.syncCloud.isBlobReferenced(prev.sha256)) {
-      await blobStore.delete(prev.sha256);
-    }
+    if (prev?.sha256) await dropUnusedBlob(prev.sha256);
     return c.json({ ok: true, entry });
   });
 

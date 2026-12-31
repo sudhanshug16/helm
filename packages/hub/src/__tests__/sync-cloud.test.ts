@@ -6,6 +6,7 @@ import type { OpLogEntry } from "@helm/protocol";
 import { createCloudAgentServer, type EnsureContainerInput, type PodContainerRuntime } from "../cloud-agent/server";
 import { CLOUD_AGENT_TOKEN_HEADER, selectBestCloudHost } from "../routes/cloud";
 import { createHubServer, type HubServer } from "../server";
+import { createUser as newUser } from "./helpers";
 
 const dirs: string[] = [];
 const cleanups: (() => Promise<void>)[] = [];
@@ -43,15 +44,8 @@ function sampleOp(podId: string, seq: number): OpLogEntry {
 }
 
 async function createUser(hub: HubServer, email: string, name = "Test User") {
-  const res = await hub.fetch(
-    new Request("http://hub.local/api/admin/users", {
-      method: "POST",
-      headers: { authorization: `Bearer ${hub.adminKey}`, "content-type": "application/json" },
-      body: JSON.stringify({ email, name }),
-    }),
-  );
-  expect(res.status).toBe(201);
-  return (await res.json()) as { user: { id: string; email: string }; apiKey: { key: string } };
+  const { userId, key } = await newUser(hub, email, { name });
+  return { user: { id: userId, email }, apiKey: { key } };
 }
 
 describe("Hub Sync Relay (OpLog + encrypted secrets + workspace/attachment files)", () => {
@@ -419,12 +413,7 @@ describe("Multi-region Cloud Pods, nearest-region placement & Cloud Agent proxy"
     expect(regHost.status).toBe(201);
 
     // 4. Create a user and call POST /api/cloud/pod/ensure with Asia/Kolkata timezone.
-    const userRes = await fetch(`${hubUrl}/api/admin/users`, {
-      method: "POST",
-      headers: { authorization: `Bearer ${hub.adminKey}`, "content-type": "application/json" },
-      body: JSON.stringify({ email: "sudhanshu@noscrubs.io", name: "Sudhanshu" }),
-    });
-    const { apiKey } = (await userRes.json()) as { apiKey: { key: string } };
+    const { apiKey } = await createUser(hub, "dev@example.com", "Dev");
 
     const ensureRes = await fetch(`${hubUrl}/api/cloud/pod/ensure`, {
       method: "POST",

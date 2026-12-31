@@ -1,0 +1,68 @@
+import { useCallback, useEffect, useState } from "react";
+import { Copy, KeyRound, Plus } from "lucide-react";
+import type { DaemonSystemOutput, HubInviteLink } from "@helm/protocol";
+import { formatDate } from "../lib/automations";
+import type { HubAutomationsApi } from "../lib/helm-client";
+import { errorText } from "../store/useHelmStore";
+import { Panel, Pill, Spinner, useAction, useCopy } from "./ui";
+
+export type HubAccount = DaemonSystemOutput<"hub.account">;
+
+/** Settings → Helm Hub: the person's devices, a link for another one, and what was done to their account. */
+export function HubAccountPanel({ api, initial }: { api: HubAutomationsApi; initial?: HubAccount }) {
+  const [account, setAccount] = useState<HubAccount | undefined>(initial);
+  const [invite, setInvite] = useState<HubInviteLink>();
+  const [confirming, setConfirming] = useState<string>();
+  const [error, setError] = useState("");
+  const inviting = useAction(), signingOut = useAction();
+  const { copied, copy } = useCopy();
+
+  const load = useCallback(async () => {
+    try {
+      setAccount(await api.hubAccount());
+      setError("");
+    } catch (reason) {
+      setError(errorText(reason));
+    }
+  }, [api]);
+  useEffect(() => { if (!initial) void load(); }, [initial, load]);
+
+  return <Panel title="Your devices" icon={KeyRound} actions={<button type="button" className="btn h-7 px-2.5 text-xs" disabled={inviting.busy}
+    onClick={() => void inviting.run(async () => { setInvite(await api.hubInviteDevice()); await load(); })}>
+    {inviting.busy ? <Spinner size={12} /> : <Plus size={12} />} Add a device</button>}>
+    <div className="flex flex-col gap-3 p-4">
+      <p className="text-sm text-fg-2">Every device has a key of its own on Helm Hub. Sign one out when you lose it or give it away. Your admin sees this list, but never a key.</p>
+      {invite && <div className="flex flex-col gap-1.5 rounded-lg border border-line bg-field/40 p-3">
+        <p className="text-xs text-fg-2">Paste this link in Helm on the other device, under Settings, Helm Hub, or open it in a browser there. It works once, until {formatDate(invite.expiresAt)}, and signs in whoever has it.</p>
+        <div className="flex min-w-0 items-center gap-2">
+          <code className="min-w-0 flex-1 truncate font-mono text-xs text-fg selectable" title={invite.url}>{invite.url}</code>
+          <button type="button" className="btn h-7 shrink-0 px-2.5 text-xs" onClick={() => copy(invite.url)}><Copy size={12} />{copied ? "Copied" : "Copy"}</button>
+        </div>
+      </div>}
+      {error && <p role="alert" className="text-xs text-bad selectable">{error}</p>}
+      {!account && !error && <div className="grid h-12 place-items-center"><Spinner /></div>}
+      {account && <ul className="flex flex-col rounded-lg border border-line">
+        {account.devices.map((device) => <li key={device.id} className="flex items-center gap-3 border-b border-line px-3 py-2 last:border-0">
+          <div className="min-w-0 flex-1">
+            <p className="flex min-w-0 items-center gap-1.5 text-sm text-fg"><span className="truncate">{device.label || "Unnamed"}</span>
+              {device.current && <Pill tone="ok">This one</Pill>}{device.kind === "cloud" && <Pill>Cloud container</Pill>}</p>
+            <p className="text-2xs text-fg-3">{device.lastUsedAt ? `Last used ${formatDate(device.lastUsedAt)}` : "Never used"}</p>
+          </div>
+          {confirming === device.id
+            ? <button type="button" className="btn h-7 px-2.5 text-xs text-bad" disabled={signingOut.busy}
+                onClick={() => void signingOut.run(async () => { await api.hubSignOutDevice(device.id); setConfirming(undefined); await load(); })}>
+                {signingOut.busy && <Spinner size={12} />} Sign out for good</button>
+            : <button type="button" className="btn h-7 px-2.5 text-xs" aria-label={`Sign out ${device.label}`} onClick={() => setConfirming(device.id)}>Sign out</button>}
+        </li>)}
+      </ul>}
+      {!!account?.log.length && <details>
+        <summary className="cursor-pointer text-xs text-fg-2">What was done to your account</summary>
+        <ul className="mt-2 flex flex-col gap-1.5">
+          {account.log.map((entry) => <li key={entry.seq} className="text-xs text-fg-2">
+            <span className="text-fg-3 tnum">{formatDate(entry.at)}</span> · {entry.actor}: <span className="text-fg">{entry.action}</span>{entry.detail && ` (${entry.detail})`}
+          </li>)}
+        </ul>
+      </details>}
+    </div>
+  </Panel>;
+}

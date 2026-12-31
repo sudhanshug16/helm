@@ -3,11 +3,12 @@ import {
   IssueReportInputSchema,
   IssueReportSchema,
   IssueStatusSchema,
+  type HubAutomationRunReport,
   type IssueReport,
 } from "@helm/protocol";
 import { Hono } from "hono";
 import { z } from "zod";
-import { isAdmin, principalUser, type HubEnv } from "../auth";
+import { isAdmin, principalUser, requireUser, type HubEnv } from "../auth";
 import { newHubId, nowIso } from "../db";
 import { intParam, parseJsonBody, type HubContext } from "../context";
 
@@ -35,6 +36,10 @@ const IssueCreateSchema = IssueReportInputSchema.extend({
 
 const IssuePatchSchema = z.object({ status: IssueStatusSchema });
 
+/** A run as an admin sees another user's: how it went and what it cost, not the texts, which may quote that person's data. */
+export const withoutContent = (run: HubAutomationRunReport): HubAutomationRunReport =>
+  ({ ...run, error: null, nPlusOneWarnings: run.nPlusOneWarnings.map((w) => ({ ...w, message: "" })) });
+
 export function telemetryRoutes(ctx: HubContext): Hono<HubEnv> {
   const app = new Hono<HubEnv>();
   const auth = ctx.auth.requireAuth();
@@ -43,13 +48,12 @@ export function telemetryRoutes(ctx: HubContext): Hono<HubEnv> {
     const body = await parseJsonBody(c, RunsBodySchema);
     if (!body.ok) return body.response;
     const runs = Array.isArray(body.data) ? body.data : "runs" in body.data ? body.data.runs : [body.data];
-    const user = principalUser(c.get("principal"));
+    const user = requireUser(c);
+    if (user instanceof Response) return user;
     let accepted = 0;
     let duplicates = 0;
     for (const run of runs) {
-      // Users can only report their own runs; the bootstrap admin key may attribute freely.
-      const report = user ? { ...run, userId: user.id } : run;
-      if (ctx.store.insertRun(report)) accepted++;
+      if (ctx.store.insertRun({ ...run, userId: user.id })) accepted++;
       else duplicates++;
     }
     return c.json({ ok: true, accepted, duplicates }, 201);
@@ -60,7 +64,7 @@ export function telemetryRoutes(ctx: HubContext): Hono<HubEnv> {
     const limit = Math.max(1, intParam(c.req.query("limit"), 50, 500));
     const userId = isAdmin(principal) ? c.req.query("userId") || undefined : principalUser(principal)?.id;
     const runs = ctx.store.listRuns({ userId, automationId: c.req.query("automationId") || undefined, limit });
-    return c.json({ runs: runs.map((r) => HubAutomationRunReportSchema.parse(r)) });
+    return c.json({ runs: runs.map((r) => HubAutomationRunReportSchema.parse(r.userId === principalUser(principal)?.id ? r : withoutContent(r))) });
   });
 
   app.post("/api/issues", auth, async (c) => {
@@ -70,7 +74,7 @@ export function telemetryRoutes(ctx: HubContext): Hono<HubEnv> {
     const input = body.data;
     if (input.id) {
       const existing = ctx.store.getIssue(input.id);
-      if (existing && (existing.userId ?? null) !== (user?.id ?? null) && !isAdmin(c.get("principal"))) {
+      if (existing && (existing.userId ?? null) !== (user?.id ?? null)) {
         return c.json({ error: "issue id belongs to another user" }, 409);
       }
     }
@@ -109,6 +113,9 @@ export function telemetryRoutes(ctx: HubContext): Hono<HubEnv> {
     const body = await parseJsonBody(c, IssuePatchSchema);
     if (!body.ok) return body.response;
     const updated = ctx.store.setIssueStatus(issue.id, body.data.status);
+    if (issue.userId !== principalUser(principal)?.id) {
+      ctx.auth.audit(c, "Changed an issue report", { user: issue.userId ? ctx.store.getUser(issue.userId) : null, detail: `${issue.title}: ${body.data.status}` });
+    }
     return c.json({ issue: IssueReportSchema.parse(updated) });
   });
 

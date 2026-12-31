@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Server, ServerWebSocket } from "bun";
 import { Hono } from "hono";
@@ -106,6 +106,8 @@ const HOP_HEADERS = new Set([
   "upgrade",
   "host",
 ]);
+
+const safeDirOf = (userId: string): string => userId.replace(/[^a-zA-Z0-9_-]/g, "_");
 
 /** Run a Docker CLI command cleanly and throw a concise error on non-zero exit. */
 async function runDocker(args: string[]): Promise<{ ok: boolean; stdout: string; stderr: string; exitCode: number }> {
@@ -348,7 +350,7 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
       persist();
     }
 
-    const safeUserDir = input.userId.replace(/[^a-zA-Z0-9_-]/g, "_");
+    const safeUserDir = safeDirOf(input.userId);
     const userDataRoot = join(opts.podsRootDir, safeUserDir);
     const dataDir = join(userDataRoot, "data");
     const workspaceDir = workspacesRootDir === opts.podsRootDir
@@ -357,21 +359,24 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
     mkdirSync(dataDir, { recursive: true, mode: 0o700 });
     mkdirSync(workspaceDir, { recursive: true, mode: 0o700 });
     const envFilePath = join(userDataRoot, "pod.env");
-    writeFileSync(
-      envFilePath,
-      buildPodEnvFile({
-        userName: input.userName,
-        userEmail: input.userEmail,
-        ownerToken: input.ownerToken,
-        syncKey: input.syncKey,
-        hubUrl: input.hubUrl,
-        hubApiKey: input.hubApiKey,
-        providers: input.providers,
-      }),
-      { mode: 0o600 },
-    );
+    const envFile = buildPodEnvFile({
+      userName: input.userName,
+      userEmail: input.userEmail,
+      ownerToken: input.ownerToken,
+      syncKey: input.syncKey,
+      hubUrl: input.hubUrl,
+      hubApiKey: input.hubApiKey,
+      providers: input.providers,
+    });
+    const changed = existsSync(envFilePath) && readFileSync(envFilePath, "utf8") !== envFile;
 
     try {
+      if (changed) {
+        // A container keeps the environment it was made with, so its new Hub key needs a new container. Its files are outside it.
+        await runtime.stop(rec.containerName);
+        await runtime.remove(rec.containerName);
+      }
+      writeFileSync(envFilePath, envFile, { mode: 0o600 });
       await runtime.ensure({
         userId: input.userId,
         userEmail: input.userEmail,
@@ -420,15 +425,18 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
     }
   });
 
+  /** `?data=1`: also the user's files, for an account that is deleted. */
   app.delete("/agent/pods/:userId", async (c) => {
     const userId = c.req.param("userId");
+    const withData = c.req.query("data") === "1";
     const rec = pods.get(userId);
-    if (!rec) return c.json({ error: "pod not found" }, 404);
+    if (!rec && !withData) return c.json({ error: "pod not found" }, 404);
     try {
-      await runtime.remove(rec.containerName);
+      if (rec) await runtime.remove(rec.containerName);
+      if (withData) for (const root of new Set([opts.podsRootDir, workspacesRootDir])) rmSync(join(root, safeDirOf(userId)), { recursive: true, force: true });
       pods.delete(userId);
       persist();
-      return c.json({ ok: true });
+      return c.json({ ok: true, dataDeleted: withData });
     } catch (err) {
       return c.json({ error: err instanceof Error ? err.message : String(err) }, 500);
     }

@@ -4,6 +4,7 @@ import type { z } from "zod";
 import type { HubAuth } from "./auth";
 import type { HubBlobStore } from "./blob-store";
 import type { HubStore } from "./db";
+import type { EnsuredPod } from "./routes/cloud";
 
 export const HUB_VERSION = "0.1.0";
 
@@ -42,8 +43,6 @@ export interface HubContext {
   upstreamKeys: Partial<Record<ProxyProvider, string>>;
   upstreamBases: Partial<Record<ProxyProvider, string>>;
   fetch: FetchLike;
-  /** Whether non-admin users may push to `org/shared.git`. */
-  orgRepoWritable: boolean;
   /** Max accepted webhook body, bytes. */
   maxWebhookBytes: number;
   /** Max accepted clip video upload (`POST /api/clips`), bytes. */
@@ -51,9 +50,11 @@ export interface HubContext {
   /** Max accepted sync file upload (`PUT /api/sync/files/content`), bytes. */
   maxSyncFileBytes?: number;
   /** Content-addressed blob store (S3 when `HELM_HUB_S3_BUCKET` is set, else local disk). */
-  blobStore?: HubBlobStore;
+  blobStore: HubBlobStore;
   /** Live fleet-wide in-flight transfers per user (`userId -> Map<transferId, { transfer, expiresAt }>`). */
   activeTransfers?: Map<string, Map<string, { transfer: HubActiveTransfer; expiresAt: number }>>;
+  /** Cloud containers being started right now, per user. */
+  ensuringPods: Map<string, Promise<EnsuredPod>>;
   log: (message: string) => void;
   /** Pending admin OAuth sessions keyed by `sessionId`. Lazily created via `getOAuthSessions(ctx)`. */
   oauthSessions?: Map<string, HubOAuthSession>;

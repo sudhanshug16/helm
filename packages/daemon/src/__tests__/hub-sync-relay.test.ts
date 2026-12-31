@@ -11,6 +11,7 @@ import {
 } from "../files/cloud-folder-sync";
 import { HelmDaemon } from "../server";
 import { createLogger } from "../util/log";
+import { makeMember } from "./hub-helper";
 
 const dirs: string[] = [];
 const cleanups: (() => Promise<void>)[] = [];
@@ -100,12 +101,7 @@ describe("Two-pod end-to-end sync through Helm Hub (OpLog + encrypted secrets + 
     cleanups.push(() => hub.close());
     const hubUrl = `http://127.0.0.1:${hubSrv.port}`;
 
-    const userRes = await fetch(`${hubUrl}/api/admin/users`, {
-      method: "POST",
-      headers: { authorization: `Bearer ${hub.adminKey}`, "content-type": "application/json" },
-      body: JSON.stringify({ email: "dev@noscrubs.io", name: "Dev" }),
-    });
-    const { apiKey } = (await userRes.json()) as { apiKey: { key: string } };
+    const apiKey = { key: await makeMember(hub, { email: "dev@example.com", name: "Dev" }) };
 
     const wsA = tempDir("helm-cloud-ws-a-");
     const wsB = tempDir("helm-cloud-ws-b-");
@@ -151,7 +147,7 @@ describe("Two-pod end-to-end sync through Helm Hub (OpLog + encrypted secrets + 
 
     // Verify Hub stored secrets strictly encrypted (plaintext never present in Hub DB!).
     const rawSec = hub.store.syncCloud.getSyncSecrets(
-      hub.store.getUserByEmail("dev@noscrubs.io")!.id,
+      hub.store.getUserByEmail("dev@example.com")!.id,
     );
     expect(rawSec).not.toBeNull();
     expect(JSON.stringify(rawSec!.envelope)).not.toContain("sk_live_super_secret_123");

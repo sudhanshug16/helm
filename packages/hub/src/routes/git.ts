@@ -1,7 +1,7 @@
 import { existsSync, mkdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { Hono } from "hono";
-import { isAdmin, principalLabel, type HubEnv } from "../auth";
+import { isAdmin, principalLabel, principalUser, type HubEnv } from "../auth";
 import type { HubContext } from "../context";
 
 /**
@@ -9,6 +9,9 @@ import type { HubContext } from "../context";
  *
  *   /git/users/<userId>.git/*   — a user's personal automations repo
  *   /git/org/shared.git/*       — the org's shared automations repo
+ *
+ * Everybody pulls the org's repo, and only admins push to it: what is in it runs on everybody's computers. A personal
+ * repo is for its user alone, also when an admin asks, for the same reason.
  *
  * Auth is HTTP Basic (any username; password = a Hub API key or the admin
  * key). The protocol itself is delegated to `git http-backend` (CGI).
@@ -155,13 +158,15 @@ export function gitRoutes(ctx: HubContext): Hono<HubEnv> {
     const push = isPushRequest(rest, url.search.slice(1));
     let repoPath: string;
     if (target.kind === "user") {
-      if (!ctx.store.getUser(target.userId)) return c.json({ error: "unknown repository" }, 404);
-      const owner = principal.kind === "user" && principal.user.id === target.userId;
-      if (!owner && !isAdmin(principal)) return c.json({ error: "forbidden" }, 403);
+      if (principalUser(principal)?.id !== target.userId) return c.json({ error: "forbidden" }, 403);
       repoPath = userRepoPath(ctx, target.userId);
     } else {
-      if (push && !ctx.orgRepoWritable && !isAdmin(principal)) return c.json({ error: "org repo is read-only for members" }, 403);
+      if (push && !isAdmin(principal)) return c.json({ error: "only admins can push to the shared automations" }, 403);
       repoPath = orgRepoPath(ctx);
+      if (push && c.req.method === "POST") {
+        c.set("principal", principal);
+        ctx.auth.audit(c, "Pushed to the shared automations");
+      }
     }
     ensureBareRepo(repoPath);
 

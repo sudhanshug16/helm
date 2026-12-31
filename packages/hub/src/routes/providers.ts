@@ -237,6 +237,7 @@ async function parseOptionalJsonBody<S extends z.ZodType>(
 export function providerRoutes(ctx: HubContext): Hono<HubEnv> {
   const app = new Hono<HubEnv>();
   const admin = ctx.auth.requireAdmin();
+  const look = ctx.auth.requireAdmin({ changes: false });
   /** Per-HubServer singleflight refresh lock so concurrent requests never double-spend rotating refresh tokens. */
   const refreshLock = new SingleflightRefreshLock();
 
@@ -960,6 +961,8 @@ export function providerRoutes(ctx: HubContext): Hono<HubEnv> {
       enabled: input.enabled,
       config: input.config,
     });
+    // The address is where people's prompts go from now on.
+    ctx.auth.audit(c, "Added a provider", { detail: [created.slug, created.config.baseUrl].filter(Boolean).join(", ") });
     return c.json({ provider: ctx.store.summarizeProvider(created, ctx.publicUrl, true) }, 201);
   });
 
@@ -996,17 +999,20 @@ export function providerRoutes(ctx: HubContext): Hono<HubEnv> {
       enabled: patch.enabled,
       config: nextConfig,
     });
+    ctx.auth.audit(c, "Changed a provider", { detail: [updated?.slug, updated?.config.baseUrl, updated?.enabled ? "" : "off"].filter(Boolean).join(", ") });
     return c.json({ provider: updated ? ctx.store.summarizeProvider(updated, ctx.publicUrl, true) : null });
   });
 
   app.delete("/api/admin/providers/:id", admin, (c) => {
-    if (!ctx.store.deleteProvider(c.req.param("id"))) return c.json({ error: "provider not found" }, 404);
+    const provider = ctx.store.getProvider(c.req.param("id"));
+    if (!provider || !ctx.store.deleteProvider(provider.id)) return c.json({ error: "provider not found" }, 404);
+    ctx.auth.audit(c, "Deleted a provider", { detail: provider.slug });
     return c.json({ ok: true });
   });
 
   // -- admin OAuth login & account management --------------------------------
 
-  app.post("/api/admin/providers/:id/oauth/start", admin, async (c) => {
+  app.post("/api/admin/providers/:id/oauth/start", look, async (c) => {
     const provider = ctx.store.getProvider(c.req.param("id"));
     if (!provider) return c.json({ error: "provider not found" }, 404);
     if (!isSubscriptionProvider(provider.type)) {
@@ -1134,6 +1140,7 @@ export function providerRoutes(ctx: HubContext): Hono<HubEnv> {
       expiresAt: tokens.expiresAt ?? null,
       metadata: tokens.metadata,
     });
+    ctx.auth.audit(c, "Connected a provider account", { detail: `${provider.slug}, ${stored.label}` });
 
     // Best-effort initial quota snapshot; never fail login if quota poll errors.
     const finalAccount = await pollAccountQuota(provider, stored, { force: true }).catch(() => stored);
@@ -1142,7 +1149,7 @@ export function providerRoutes(ctx: HubContext): Hono<HubEnv> {
     return c.json({ account: sanitizeProviderAccount(finalAccount) }, 201);
   });
 
-  app.post("/api/admin/providers/:id/accounts/:accountId/refresh", admin, async (c) => {
+  app.post("/api/admin/providers/:id/accounts/:accountId/refresh", look, async (c) => {
     const provider = ctx.store.getProvider(c.req.param("id"));
     if (!provider) return c.json({ error: "provider not found" }, 404);
     if (!isSubscriptionProvider(provider.type)) {
@@ -1176,6 +1183,7 @@ export function providerRoutes(ctx: HubContext): Hono<HubEnv> {
       disabled,
       ...(clearCooldown ? { cooldownUntil: null, lastError: null } : {}),
     });
+    ctx.auth.audit(c, "Changed a provider account", { detail: `${provider.slug}, ${existing.label}` });
     return c.json({ account: updated ? sanitizeProviderAccount(updated) : null });
   });
 
@@ -1185,10 +1193,11 @@ export function providerRoutes(ctx: HubContext): Hono<HubEnv> {
     const existing = ctx.store.getProviderAccount(c.req.param("accountId"));
     if (!existing || existing.providerId !== provider.id) return c.json({ error: "account not found" }, 404);
     ctx.store.deleteProviderAccount(existing.id);
+    ctx.auth.audit(c, "Removed a provider account", { detail: `${provider.slug}, ${existing.label}` });
     return c.json({ ok: true });
   });
 
-  app.post("/api/admin/providers/:id/stats/refresh", admin, async (c) => {
+  app.post("/api/admin/providers/:id/stats/refresh", look, async (c) => {
     const provider = ctx.store.getProvider(c.req.param("id"));
     if (!provider) return c.json({ error: "provider not found" }, 404);
     const accounts = ctx.store.listProviderAccounts(provider.id);

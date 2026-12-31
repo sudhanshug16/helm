@@ -1,11 +1,12 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHubServer } from "../../../hub/src/server";
 import { HelmDaemon } from "../server";
 import { createLogger } from "../util/log";
 import { until } from "./helpers";
+import { makeMember } from "./hub-helper";
 
 const dirs: string[] = [];
 const cleanups: (() => Promise<void>)[] = [];
@@ -32,14 +33,7 @@ describe("Automatic pod mesh formation from Helm Hub account", () => {
     cleanups.push(() => hub.close());
     const hubUrl = `http://127.0.0.1:${hubSrv.port}`;
 
-    const mkUser = async (email: string, name: string) => {
-      const res = await fetch(`${hubUrl}/api/admin/users`, {
-        method: "POST",
-        headers: { authorization: `Bearer ${hub.adminKey}`, "content-type": "application/json" },
-        body: JSON.stringify({ email, name }),
-      });
-      return ((await res.json()) as { apiKey: { key: string } }).apiKey.key;
-    };
+    const mkUser = (email: string, name: string) => makeMember(hub, { email, name });
 
     const keyOwner = await mkUser("owner@noscrubs.io", "Owner");
     const keyOther = await mkUser("other@noscrubs.io", "Other");
@@ -113,5 +107,52 @@ describe("Automatic pod mesh formation from Helm Hub account", () => {
     expect(mac.mesh.peerStates()).toHaveLength(0);
     await mac.hubSync.announceMesh();
     expect(mac.mesh.peerStates()).toHaveLength(0);
+  });
+
+  test("a computer that is signed out leaves the mesh of the others, and never gets their new token", async () => {
+    const hub = createHubServer({ dataDir: tempDir("helm-hub-signout-"), dbPath: ":memory:", env: {}, log: () => {} });
+    hub.listen(0, "127.0.0.1");
+    cleanups.push(() => hub.close());
+    const hubUrl = hub.ctx.publicUrl;
+    const key = await makeMember(hub, { email: "owner@example.com" });
+    const start = async (podName: string) => {
+      const daemon = new HelmDaemon({
+        config: { host: "127.0.0.1", port: 0, dataDir: tempDir(`helm-pod-${podName}-`), podName, tailscale: false, enablePlaywright: false },
+        env: {}, background: false, seedMainAgent: false, allowLoopbackHubMesh: true, logger: createLogger("silent"),
+      });
+      await daemon.start();
+      cleanups.push(() => daemon.stop());
+      return daemon;
+    };
+    const invite = async () => ((await (await fetch(`${hubUrl}/api/me/invites`, { method: "POST", headers: { authorization: `Bearer ${key}` } })).json()) as { invite: { url: string } }).invite.url;
+    const [kept, lost] = [await start("kept"), await start("lost")];
+    for (const pod of [kept, lost]) { await pod.hubClient.join(await invite()); await pod.hubSync.announceMesh(); }
+    await kept.hubSync.announceMesh();
+    await until(() => kept.mesh.peerStates().some((p) => p.podId === lost.core.podId) && kept.core.listPods().pods.some((p) => p.id === lost.core.podId), 5_000);
+    const sharedToken = kept.config.meshToken;
+    expect(lost.config.meshToken).toBe(sharedToken);
+
+    const { devices } = await kept.hubClient.account();
+    expect(devices.map((d) => [d.label, !!d.current])).toEqual([["Test device", false], ["kept", true], ["lost", false]]);
+    await kept.hubClient.signOutDevice(devices.find((d) => d.label === "lost")!.id);
+    await kept.hubSync.announceMesh();
+    expect(kept.config.meshToken).not.toBe(sharedToken);
+    expect(kept.mesh.peerStates()).toEqual([]);
+    expect(kept.core.listPods().pods.map((p) => p.id)).toEqual([kept.core.podId]);
+    expect(readFileSync(join(kept.config.dataDir, "pods.json"), "utf8")).not.toContain(lost.core.podId);
+    expect((await kept.hubClient.account()).log[0]).toMatchObject({ actor: "owner@example.com", action: "Signed out a device", detail: "lost" });
+
+    // The one that was signed out is told why, once, and can sign in again with an invite.
+    const told: string[] = [];
+    lost.hub.publish = ((publish) => (event) => { if (event.type === "hub.signed_out") told.push(event.message); return publish(event); })(lost.hub.publish.bind(lost.hub));
+    await lost.hubClient.refreshIdentity();
+    await lost.hubClient.refreshIdentity();
+    expect(told).toEqual([expect.stringContaining("signed out of Helm Hub from another of your devices")]);
+    expect(lost.hubClient.isConnected).toBe(false);
+    await lost.hubClient.join(await invite());
+    await lost.hubSync.announceMesh();
+    await kept.hubSync.announceMesh();
+    expect(lost.config.meshToken).toBe(kept.config.meshToken);
+    expect(kept.mesh.peerStates().map((p) => p.podId ?? p.baseUrl)).toHaveLength(1);
   });
 });

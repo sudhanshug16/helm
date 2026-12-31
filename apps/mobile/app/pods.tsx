@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { AppState, KeyboardAvoidingView, Platform, RefreshControl, ScrollView, Switch, Text, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
-import type { DaemonSystemOutput } from "@helm/protocol";
+import { HubInviteAcceptedSchema, parseHubInviteLink, type DaemonSystemOutput } from "@helm/protocol";
 import {
   BackHeader, Banner, Button, Chip, Feedback, Field, ModalSheet, Panel, SectionHeader, StatusDot, monoFont, useUi, type Tone,
 } from "../src/components/ui";
@@ -128,9 +128,18 @@ export default function PodsScreen() {
     setCloudError(undefined);
     setBusy("cloud-add");
     try {
-      const base = cloudForm.hubUrl.trim().replace(/\/+$/, "");
-      const apiKey = cloudForm.apiKey.trim();
-      if (!base || !apiKey) throw new Error("Enter your Helm Hub URL and API key");
+      const invite = parseHubInviteLink(cloudForm.apiKey);
+      const base = invite?.hubUrl ?? cloudForm.hubUrl.trim().replace(/\/+$/, "");
+      let apiKey = cloudForm.apiKey.trim();
+      if (!base || !apiKey) throw new Error("Enter an invite link, or your Helm Hub URL and this phone's key");
+      if (invite) {
+        const joined = await fetch(`${base}/api/invites/accept`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ token: invite.token, deviceName: Platform.OS === "ios" ? "iPhone" : "Android phone" }) });
+        const made = (await joined.json()) as { error?: string };
+        if (!joined.ok) throw new Error(made.error ?? `Hub returned HTTP ${joined.status}`);
+        apiKey = HubInviteAcceptedSchema.parse(made).apiKey.key;
+        // The link works once. Kept here, the key is still there when what follows fails.
+        setCloudForm({ hubUrl: base, apiKey });
+      }
       const tz = (() => { try { return Intl.DateTimeFormat().resolvedOptions().timeZone; } catch { return undefined; } })();
       const res = await fetch(`${base}/api/cloud/pod/ensure`, {
         method: "POST",
@@ -367,7 +376,7 @@ export default function PodsScreen() {
         <Text style={s.muted}>Auto-provisions your nearest AWS Cloud Pod and connects directly over HTTPS — no Tailscale required.</Text>
         <Field label="Helm Hub URL" placeholder="https://helm.noscrubs.dev" value={cloudForm.hubUrl}
           onChangeText={(hubUrl) => setCloudForm((now) => ({ ...now, hubUrl }))} autoCapitalize="none" autoCorrect={false} keyboardType="url" />
-        <Field label="Hub API key" placeholder="hk_…" value={cloudForm.apiKey}
+        <Field label="Invite link or this phone's key" placeholder="https://…/invite#… or hk_…" value={cloudForm.apiKey}
           onChangeText={(apiKey) => setCloudForm((now) => ({ ...now, apiKey }))} secureTextEntry autoCapitalize="none" autoCorrect={false} />
         <Feedback text={cloudError} error />
       </ModalSheet>

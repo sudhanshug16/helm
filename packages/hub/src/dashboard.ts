@@ -197,8 +197,8 @@ const SCRIPT = `
   var esc = HU.esc, usd = HU.usd, ago = HU.ago, resetIn = HU.resetIn;
   // Providers tab state: cached providers, active inline OAuth flows, inline edit drawers, stats refresh flags.
   var prov = { items: null, statsById: {}, oauth: {}, editOpen: {}, loadingStats: {}, loadingAllStats: false, addType: "claude", addSlug: "" };
-  // Users & personal API keys inline forms state.
-  var usrKeys = { users: null, meKeys: null, addOpen: {}, renameOpen: {}, addErr: {}, meAddOpen: false, meAddErr: "" };
+  // The person's own devices: what was loaded, and which inline forms are open.
+  var devices = { list: null, renameOpen: {}, addOpen: false, addErr: "" };
   // What the form for a new webhook starts with.
   var wh = { kind: "github", name: "" }, webhooks = [];
   // Usage tab: range preset, dimension filters, chart metric, recent-requests page, bird's-eye + quota stats.
@@ -298,62 +298,78 @@ const SCRIPT = `
     return list.map(function (p) { return '<span class="chip">' + esc(p) + "</span>"; }).join("");
   }
 
+  /** What is shown once: an invite link, or a key the person made for a device of their own. */
   function revealBannerHtml() {
-    if (!state.reveal) return "";
     var r = state.reveal;
-    return '<div class="reveal" id="api-key-reveal"><h4>Save this API key now — it will not be shown again</h4>' +
-      (r.email ? copyLine("User", r.email) : "") +
-      (r.label ? copyLine("Key name", r.label) : "") +
-      copyLine("API key", r.key) +
-      (r.gitUserRepoUrl ? copyLine("Automations repo", r.gitUserRepoUrl) : "") +
-      '<div style="margin-top:8px"><button type="button" class="btn small" data-act="dismiss-reveal">I saved it</button></div></div>';
+    if (!r) return "";
+    return '<div class="reveal" id="reveal"><h4>' + esc(r.title) + "</h4>" + (r.text ? '<div class="muted" style="margin-bottom:6px">' + esc(r.text) + "</div>" : "") +
+      copyLine(r.invite ? "Invite link" : "API key", r.invite ? r.invite.url : r.key) +
+      '<div style="margin-top:8px"><button type="button" class="btn small" data-act="dismiss-reveal">Done</button></div></div>';
+  }
+  function until(iso) { return new Date(iso).toLocaleString(); }
+  function revealInvite(email, res, before) {
+    state.reveal = {
+      invite: res.invite, title: "Send this link to " + email,
+      text: (before ? before + " " : "") + "It works once, until " + until(res.invite.expiresAt) + ", and signs in whoever opens it. Send it to that person only." +
+        (res.containerError ? " Their cloud container has not stopped yet, the Hub keeps trying: " + res.containerError : ""),
+    };
   }
 
+  /** Scope is "me", or "admin" for somebody else's device, which an admin can only sign out. */
   function renderKeyRow(k, scope) {
-    var title = (k.label || "unnamed") + " · last used " + (k.lastUsedAt || "never");
-    if (usrKeys.renameOpen[k.id]) {
+    if (scope === "me" && devices.renameOpen[k.id]) {
       return '<div class="usr-key-row">' +
-        '<form class="usr-key-rename" data-rename-key="' + esc(k.id) + '" data-key-scope="' + esc(scope) + '">' +
-          '<input class="field" name="label" maxlength="80" value="' + esc(k.label || "") + '" placeholder="Key name / label">' +
+        '<form class="usr-key-rename" data-rename-key="' + esc(k.id) + '">' +
+          '<input class="field" name="label" maxlength="80" value="' + esc(k.label || "") + '" placeholder="Name of the device" required>' +
           '<button type="submit" class="btn primary small">Save</button>' +
-          '<button type="button" class="btn small ghost" data-act="key-rename-cancel" data-key="' + esc(k.id) + '" data-key-scope="' + esc(scope) + '">Cancel</button>' +
+          '<button type="button" class="btn small ghost" data-act="key-rename-cancel" data-key="' + esc(k.id) + '">Cancel</button>' +
         "</form></div>";
     }
-    return '<div class="usr-key-row" title="' + esc(title) + '">' +
-      '<span class="usr-key-lbl">' + (k.label ? esc(k.label) : '<span class="muted">unnamed</span>') + "</span>" +
-      '<span class="mono muted">' + esc(k.prefix) + "…</span>" +
+    return '<div class="usr-key-row" title="' + esc("Key " + k.prefix + "…, made " + until(k.createdAt)) + '">' +
+      '<span class="usr-key-lbl">' + (k.label ? esc(k.label) : '<span class="muted">unnamed</span>') +
+        (k.kind === "cloud" ? ' <span class="badge">cloud container</span>' : "") + (k.current ? ' <span class="badge ok">this one</span>' : "") + "</span>" +
+      '<span class="muted">' + (k.lastUsedAt ? "used " + ago(k.lastUsedAt) : "never used") + "</span>" +
       '<span class="usr-key-actions">' +
-        '<button type="button" class="btn small ghost" data-act="key-rename-open" data-key="' + esc(k.id) + '" data-key-scope="' + esc(scope) + '">Rename</button>' +
-        '<button type="button" class="btn small danger ghost" data-act="revoke" data-key="' + esc(k.id) + '" data-key-scope="' + esc(scope) + '" title="Revoke">Revoke</button>' +
+        (scope === "me" && k.kind !== "cloud" ? '<button type="button" class="btn small ghost" data-act="key-rename-open" data-key="' + esc(k.id) + '">Rename</button>' : "") +
+        '<button type="button" class="btn small danger ghost" data-act="revoke" data-key="' + esc(k.id) + '" data-name="' + esc(k.label) + '" data-key-scope="' + esc(scope) + '">Sign out</button>' +
       "</span></div>";
   }
 
-  function renderCreateKeyForm(userId, email, scope) {
-    var err = scope === "me" ? usrKeys.meAddErr : (usrKeys.addErr[userId] || "");
-    return '<form class="usr-key-form" data-create-key="' + esc(userId) + '" data-email="' + esc(email || "") + '" data-key-scope="' + esc(scope) + '">' +
-      '<input class="field" name="label" maxlength="80" placeholder="Key name / label (e.g. MacBook, Claude Code)">' +
-      '<input class="field mono" name="key" autocomplete="off" spellcheck="false" placeholder="Leave blank to auto-generate hk_...">' +
-      (err ? '<div class="usr-key-err">' + esc(err) + "</div>" : "") +
-      '<div class="form-row">' +
-        '<button type="submit" class="btn primary small">Create key</button>' +
-        '<button type="button" class="btn small ghost" data-act="key-form-toggle" data-user="' + esc(userId) + '" data-key-scope="' + esc(scope) + '">Cancel</button>' +
-      "</div></form>";
+  function renderDevicesCard() {
+    var list = devices.list || [];
+    return card("Your devices", list.length, '<div class="body">' +
+      (list.length ? '<div class="usr-keys-list">' + list.map(function (k) { return renderKeyRow(k, "me"); }).join("") + "</div>" : "") +
+      (devices.addOpen
+        ? '<form class="usr-key-form" id="create-key"><input class="field" name="label" maxlength="80" placeholder="Name of the device or tool" required>' +
+          (devices.addErr ? '<div class="usr-key-err">' + esc(devices.addErr) + "</div>" : "") +
+          '<div class="form-row"><button type="submit" class="btn primary small">Make the key</button><button type="button" class="btn small ghost" data-act="key-form-toggle">Cancel</button></div></form>'
+        : '<div class="form-row"><button type="button" class="btn small primary" data-act="device-invite">Add a device</button>' +
+          '<button type="button" class="btn small ghost" data-act="key-form-toggle">Make a key for a tool or a phone</button></div>') + "</div>");
   }
 
-  function renderMeKeysCard(keys, user) {
-    var list = keys && keys.length
-      ? '<div class="usr-keys-list">' + keys.map(function (k) { return renderKeyRow(k, "me"); }).join("") + "</div>"
-      : '<div class="muted" style="margin-bottom:8px">No active API keys</div>';
-    var addUi = usrKeys.meAddOpen
-      ? renderCreateKeyForm(user ? user.id : "me", user ? user.email : "", "me")
-      : '<button type="button" class="btn small" data-act="key-form-toggle" data-user="me" data-key-scope="me">+ New key</button>';
-    return card("Your API keys", keys ? keys.length : 0, '<div class="body">' + list + addUi + "</div>");
-  }
-
-  function paintMeKeys() {
-    var host = document.getElementById("me-keys-root");
-    if (host && usrKeys.meKeys) host.innerHTML = renderMeKeysCard(usrKeys.meKeys, state.session && state.session.user);
+  function paintDevices() {
+    var host = document.getElementById("devices-root");
+    if (host && devices.list) host.innerHTML = renderDevicesCard();
     else render();
+  }
+
+  function auditTable(entries, withUser) {
+    return table([{ label: "When" }, { label: "Who" }, { label: "What" }].concat(withUser ? [{ label: "Account" }] : []), entries.map(function (e) {
+      return '<tr><td class="dim" style="white-space:nowrap" title="' + esc(until(e.at)) + '">' + ago(e.at) + "</td><td>" + esc(e.actor) + "</td><td>" + esc(e.action) +
+        (e.detail ? '<div class="muted">' + esc(e.detail) + "</div>" : "") + "</td>" + (withUser ? "<td>" + esc(e.user || "") + "</td>" : "") + "</tr>";
+    }), "Nothing yet");
+  }
+
+  async function viewAccount() {
+    var res = await Promise.all([api("GET", "/api/me/keys"), api("GET", "/api/me/audit"), api("GET", "/api/me")]);
+    devices.list = res[0].keys;
+    return revealBannerHtml() + '<div id="devices-root">' + renderDevicesCard() + '</div><div style="height:14px"></div>' +
+      card("What was done to your account", null, auditTable(res[1].entries, false)) + '<div style="height:14px"></div>' +
+      card("Your endpoints", null, '<div class="body">' + copyLine("Personal automations repo", res[2].gitUserRepoUrl) + copyLine("Shared automations repo", res[2].gitOrgRepoUrl) + "</div>");
+  }
+
+  async function viewAudit() {
+    return card("Audit log", null, auditTable((await api("GET", "/api/admin/audit?limit=500")).entries, true));
   }
 
   async function viewOverview() {
@@ -381,13 +397,10 @@ const SCRIPT = `
       api("GET", "/api/me"),
       api("GET", "/api/usage"),
       api("GET", "/api/telemetry/runs?limit=10"),
-      api("GET", "/api/me/keys"),
     ]);
     var me = meRes[0];
     var myUsage = meRes[1];
     var runs = meRes[2];
-    var myKeys = Array.isArray(meRes[3].keys) ? meRes[3].keys : [];
-    usrKeys.meKeys = myKeys;
     var limit = me.monthlyTokenLimit;
     var used = myUsage.quota ? myUsage.quota.usedThisMonth : 0;
     var lim = me.budget || me.limits || null;
@@ -400,17 +413,13 @@ const SCRIPT = `
     if (w7 && w7.limitUsd != null) {
       budgetKpis += kpi("7d USD budget", usd(w7.spentUsd || 0), "of " + usd(w7.limitUsd) + (w7.resetAt ? " · resets in " + resetIn(w7.resetAt) : ""), w7.spentUsd >= w7.limitUsd ? "danger" : w7.spentUsd >= w7.limitUsd * 0.8 ? "warn" : "");
     }
-    return revealBannerHtml() +
-      '<div class="grid kpis">' +
+    return '<div class="grid kpis">' +
       kpi("Tokens · month", num(used), limit != null ? "of " + num(limit) + " limit" : "no limit", limit != null && used >= limit ? "danger" : "") +
       kpi("Est. spend · month", usd(myUsage.totals.estimatedCostUsd), num(myUsage.totals.requests) + " requests") +
       budgetKpis +
       kpi("Recent runs", num(runs.runs.length), "") +
       kpi("Providers", me.allowedProviders.length ? esc(me.allowedProviders.join(", ")) : "all", "allowed") +
-      "</div>" +
-      '<div id="me-keys-root">' + renderMeKeysCard(myKeys, state.session && state.session.user) + '</div><div style="height:14px"></div>' +
-      card("Your endpoints", null, '<div class="body">' + copyLine("Personal automations repo", me.gitUserRepoUrl) + copyLine("Shared automations repo", me.gitOrgRepoUrl) + "</div>") +
-      '<div style="height:14px"></div>' + card("Recent runs", runs.runs.length, runsTable(runs.runs));
+      "</div>" + card("Recent runs", runs.runs.length, runsTable(runs.runs));
   }
 
   // ---- Built-in Providers & OAuth Accounts ----------------------------------
@@ -692,35 +701,29 @@ const SCRIPT = `
         '<select class="field" name="role" style="flex:0 0 120px"><option value="member">member</option><option value="admin">admin</option></select>' +
         '<input class="field" name="providers" placeholder="Allowed providers (comma, blank = all)">' +
       "</div>" +
-      '<div class="usr-create-label">Optional initial API key (leave blank to auto-generate hk_...)</div>' +
-      '<div class="form-row">' +
-        '<input class="field" name="keyLabel" maxlength="80" placeholder="Key name / label (e.g. MacBook, default: initial)">' +
-        '<input class="field mono" name="key" autocomplete="off" spellcheck="false" placeholder="Leave blank to auto-generate hk_...">' +
-      "</div>" +
       '<div class="usr-create-label">Optional USD &amp; token budgets (blank = unlimited)</div>' +
       '<div class="form-row">' +
         '<input class="field" name="limit5hUsd" type="number" min="0" step="0.01" placeholder="5h USD Limit ($)">' +
         '<input class="field" name="limitWeeklyUsd" type="number" min="0" step="0.01" placeholder="Weekly (7d) USD Limit ($)">' +
         '<input class="field" name="limitMonthlyUsd" type="number" min="0" step="0.01" placeholder="Monthly USD Limit ($)">' +
         '<input class="field" name="limit" type="number" min="0" placeholder="Monthly token limit">' +
-        '<button class="btn primary" type="submit">Create user</button>' +
+        '<button class="btn primary" type="submit">Create user and invite</button>' +
       "</div></form></div>");
     html += '<div style="height:14px"></div>';
-    html += card("Users & API keys", users.length, table(
-      [{ label: "User" }, { label: "Role" }, { label: "Active keys" }, { label: "USD & token limits" }, { label: "Tokens · month", num: true }, { label: "Est. cost", num: true }, { label: "" }],
+    html += card("Users", users.length, table(
+      [{ label: "User" }, { label: "Role" }, { label: "Devices" }, { label: "USD & token limits" }, { label: "Tokens · month", num: true }, { label: "Est. cost", num: true }, { label: "" }],
       users.map(function (u) {
         var tokens = u.usage.inputTokens + u.usage.outputTokens;
         var summary = formatUserLimitsSummary(u);
         var keyList = u.keys.length
           ? '<div class="usr-keys-list">' + u.keys.map(function (k) { return renderKeyRow(k, "admin"); }).join("") + "</div>"
-          : '<div class="muted" style="margin-bottom:6px">none</div>';
-        var addKeyUi = usrKeys.addOpen[u.id]
-          ? renderCreateKeyForm(u.id, u.email, "admin")
-          : '<div><button type="button" class="btn small ghost" data-act="key-form-toggle" data-user="' + esc(u.id) + '" data-email="' + esc(u.email) + '" data-key-scope="admin">+ New key</button></div>';
-        return '<tr><td><div><strong>' + esc(u.name) + "</strong> " + (u.disabled ? '<span class="badge danger">disabled</span>' : "") + '</div><div class="muted">' + esc(u.email) + '</div><div class="mono muted">' + esc(u.id) + "</div>" +
+          : u.disabled ? "" : '<div class="muted">Nobody is signed in' + (u.invite && !u.invite.usedAt ? ". Invited until " + esc(until(u.invite.expiresAt)) : "") + "</div>";
+        var btn = function (act, label, tone) { return '<button type="button" class="btn small ' + (tone || "") + '" data-act="' + act + '" data-user="' + esc(u.id) + '" data-email="' + esc(u.email) + '">' + label + "</button>"; };
+        var gone = !u.disabled ? "" : '<div class="muted">' + (u.deleteAt ? "Everything is deleted on " + esc(until(u.deleteAt)) : "The data stays until you delete the account") + "</div>";
+        return '<tr><td><div><strong>' + esc(u.name) + "</strong> " + (u.disabled ? '<span class="badge danger">disabled</span>' : "") + '</div><div class="muted">' + esc(u.email) + '</div><div class="mono muted">' + esc(u.id) + "</div>" + gone +
           (u.allowedProviders.length ? '<div class="muted">providers: ' + esc(u.allowedProviders.join(", ")) + "</div>" : "") + "</td>" +
           '<td><span class="badge ' + (u.role === "admin" ? "accent" : "") + '">' + esc(u.role) + "</span></td>" +
-          "<td>" + keyList + addKeyUi + "</td>" +
+          "<td>" + keyList + "</td>" +
           '<td><div class="usr-limits-summary">' + esc(summary) + "</div>" +
             '<div class="usr-limits-grid">' +
               '<label class="usr-lim-field"><span>5h USD ($)</span><input class="field" type="number" min="0" step="0.01" data-limit-5h-for="' + esc(u.id) + '" value="' + esc(u.limit5hUsd == null ? "" : u.limit5hUsd) + '" placeholder="∞"></label>' +
@@ -731,23 +734,18 @@ const SCRIPT = `
             '<label class="usr-lim-field" style="margin-top:5px"><span>Allowed providers</span><input class="field" data-providers-for="' + esc(u.id) + '" value="' + esc((u.allowedProviders || []).join(", ")) + '" placeholder="all (comma-separated slugs)"></label>' +
             '<div class="usr-limits-foot"><button type="button" class="btn small" data-act="save-limit" data-user="' + esc(u.id) + '">Save limits</button></div></td>' +
           '<td class="num">' + num(tokens) + '</td><td class="num">' + usd(u.usage.estimatedCostUsd) + "</td>" +
-          '<td style="white-space:nowrap"><button type="button" class="btn small ' + (u.disabled ? "" : "danger") + '" data-act="toggle-user" data-user="' + esc(u.id) + '" data-disabled="' + (u.disabled ? "1" : "0") + '">' + (u.disabled ? "Enable" : "Disable") + "</button></td></tr>";
+          '<td><div class="usr-key-actions" style="flex-wrap:wrap">' + (u.disabled
+            ? btn("user-enable", "Enable") + btn("user-delete", "Delete now", "danger")
+            : btn("user-reset", u.keys.length ? "Reset" : "New invite") + btn("user-disable", "Disable", "danger")) + "</div></td></tr>";
       }),
       "No users yet — create the first one above"
     ));
     return html;
   }
 
-  function paintUsers() {
-    var host = document.getElementById("users-root");
-    if (host && usrKeys.users) host.innerHTML = renderUsersHtml(usrKeys.users);
-    else render();
-  }
-
   async function viewUsers() {
     var data = await api("GET", "/api/admin/users");
-    usrKeys.users = Array.isArray(data.users) ? data.users : [];
-    return '<div id="users-root">' + renderUsersHtml(usrKeys.users) + "</div>";
+    return renderUsersHtml(data.users);
   }
 
   // ---- Usage analytics (HelmUsage renders; this wires data + events) ---------
@@ -1332,13 +1330,14 @@ const SCRIPT = `
       '<div style="height:14px"></div>' + card("User Cloud Pods", pods.length, podsTable);
   }
 
-  var VIEWS = { overview: viewOverview, providers: viewProviders, users: viewUsers, cloud: viewCloud, usage: viewUsage, automations: viewAutomations, events: viewEvents, issues: viewIssues, template: viewTemplate };
-  var LABELS = { overview: "Overview", providers: "Providers", users: "Users & keys", cloud: "Cloud Pods", usage: "Usage", automations: "Automations & runs", events: "Events", issues: "Issues", template: "Master Template" };
-  var ADMIN_TABS = { providers: true, users: true };
+  var VIEWS = { overview: viewOverview, account: viewAccount, providers: viewProviders, users: viewUsers, cloud: viewCloud, usage: viewUsage, automations: viewAutomations, events: viewEvents, issues: viewIssues, template: viewTemplate, audit: viewAudit };
+  var LABELS = { overview: "Overview", account: "Your account", providers: "Providers", users: "Users", cloud: "Cloud Pods", usage: "Usage", automations: "Automations & runs", events: "Events", issues: "Issues", template: "Master Template", audit: "Audit log" };
+  var ADMIN_TABS = { providers: true, users: true, audit: true };
+  function hasTab(t) { return ADMIN_TABS[t] ? state.session.isAdmin : t === "account" ? !!state.session.user : true; }
 
   function shell() {
     var s = state.session;
-    var tabs = Object.keys(VIEWS).filter(function (t) { return !ADMIN_TABS[t] || s.isAdmin; });
+    var tabs = Object.keys(VIEWS).filter(hasTab);
     root.innerHTML = '<header class="top"><div class="wrap"><div class="brand"><div class="brand-mark"></div>Helm Hub <small>v' + esc(s.hubVersion) + "</small></div>" +
       '<div class="spacer"></div><div class="who">' + (s.user ? esc(s.user.name) + ' <span class="muted">' + esc(s.user.email) + "</span>" : "Bootstrap admin") +
       (s.isAdmin ? ' <span class="badge accent">admin</span>' : "") + '<button class="btn small" data-act="refresh">Refresh</button><button class="btn small ghost" data-act="logout">Sign out</button></div></div></header>' +
@@ -1348,7 +1347,7 @@ const SCRIPT = `
 
   async function render() {
     if (!state.session) return renderLogin();
-    if (ADMIN_TABS[state.tab] && !state.session.isAdmin) state.tab = "overview";
+    if (!hasTab(state.tab)) state.tab = "overview";
     shell();
     var view = document.getElementById("view");
     try {
@@ -1362,7 +1361,7 @@ const SCRIPT = `
   function renderLogin(err) {
     root.innerHTML = '<div class="wrap"><div class="login"><div class="brand" style="margin-bottom:18px"><div class="brand-mark"></div>Helm Hub</div>' +
       "<h1>Sign in</h1><p>Paste your Hub API key or the admin key. It stays in this tab's session storage only.</p>" +
-      '<form id="login" class="form-row"><input class="field" name="key" type="password" autocomplete="off" placeholder="API key (hk_… or custom) or admin key" required><button class="btn primary" type="submit">Connect</button></form>' +
+      '<form id="login" class="form-row"><input class="field" name="key" type="password" autocomplete="off" placeholder="API key (hk_…) or admin key" required><button class="btn primary" type="submit">Connect</button></form>' +
       '<div class="err">' + esc(err || "") + "</div></div></div>";
   }
 
@@ -1404,44 +1403,26 @@ const SCRIPT = `
         limitMonthlyUsd: parseOptNum(form.limitMonthlyUsd && form.limitMonthlyUsd.value),
       };
       if (form.name.value.trim()) body.name = form.name.value.trim();
-      if (form.keyLabel && form.keyLabel.value.trim()) body.keyLabel = form.keyLabel.value.trim();
-      if (form.key && form.key.value.trim()) body.key = form.key.value.trim();
       try {
         var res = await api("POST", "/api/admin/users", body);
-        state.reveal = { email: res.user.email, label: res.apiKey.label, key: res.apiKey.key, gitUserRepoUrl: res.gitUserRepoUrl };
+        revealInvite(res.user.email, res);
         toast("User created");
         render();
       } catch (e) { toast(e.message); }
-    } else if (form.dataset && form.dataset.createKey) {
+    } else if (form.id === "create-key") {
       ev.preventDefault();
-      var kScope = form.dataset.keyScope || "admin";
-      var kUserId = form.dataset.createKey;
-      var kBody = { label: form.label ? form.label.value.trim() : "" };
-      var exactKey = form.key ? form.key.value.trim() : "";
-      if (exactKey) kBody.key = exactKey;
-      var endpoint = kScope === "me" ? "/api/me/keys" : "/api/admin/users/" + encodeURIComponent(kUserId) + "/keys";
       try {
-        var kRes = await api("POST", endpoint, kBody);
-        if (kScope === "me") { usrKeys.meAddOpen = false; usrKeys.meAddErr = ""; }
-        else { delete usrKeys.addOpen[kUserId]; delete usrKeys.addErr[kUserId]; }
-        state.reveal = { email: form.dataset.email || (state.session && state.session.user ? state.session.user.email : ""), label: kRes.apiKey.label, key: kRes.apiKey.key };
-        toast("API key created");
+        var kRes = await api("POST", "/api/me/keys", { label: form.label.value.trim() });
+        devices.addOpen = false; devices.addErr = "";
+        state.reveal = { key: kRes.apiKey.key, title: "The key for " + kRes.apiKey.label, text: "Save it now, it is not shown again. Your admin can't see it either." };
         render();
-      } catch (e) {
-        if (kScope === "me") { usrKeys.meAddErr = e.message; paintMeKeys(); }
-        else { usrKeys.addErr[kUserId] = e.message; paintUsers(); }
-        toast(e.message);
-      }
+      } catch (e) { devices.addErr = e.message; paintDevices(); }
     } else if (form.dataset && form.dataset.renameKey) {
       ev.preventDefault();
-      var rKeyId = form.dataset.renameKey;
-      var rScope = form.dataset.keyScope || "admin";
-      var nextLabel = form.label ? form.label.value.trim() : "";
-      var rEndpoint = (rScope === "me" ? "/api/me/keys/" : "/api/admin/keys/") + encodeURIComponent(rKeyId);
       try {
-        await api("PATCH", rEndpoint, { label: nextLabel });
-        delete usrKeys.renameOpen[rKeyId];
-        toast("Key renamed");
+        await api("PATCH", "/api/me/keys/" + encodeURIComponent(form.dataset.renameKey), { label: form.label.value.trim() });
+        delete devices.renameOpen[form.dataset.renameKey];
+        toast("Renamed");
         render();
       } catch (e) { toast(e.message); }
     } else if (form.id === "create-provider") {
@@ -1726,7 +1707,7 @@ const SCRIPT = `
         saveKey(null); state.key = null; state.session = null; state.reveal = null; state.webhookSecret = null; state.webhookDeleted = null;
         tpl.draft = null; tpl.saved = null; tpl.errors = {};
         prov.items = null; prov.statsById = {}; prov.oauth = {}; prov.editOpen = {}; prov.loadingStats = {}; prov.loadingAllStats = false;
-        usrKeys.users = null; usrKeys.meKeys = null; usrKeys.addOpen = {}; usrKeys.renameOpen = {}; usrKeys.addErr = {}; usrKeys.meAddOpen = false; usrKeys.meAddErr = "";
+        state.reveal = null; devices = { list: null, renameOpen: {}, addOpen: false, addErr: "" };
         wh = { kind: "github", name: "" }; webhooks = [];
         usage.data = null; usage.logs = null; usage.overview = null; usage.providerStats = null; usage.me = null; usage.offset = 0;
         return renderLogin();
@@ -1886,33 +1867,20 @@ const SCRIPT = `
       if (act === "template-save") return saveTemplate();
       if (act === "issue-status") { await api("PATCH", "/api/issues/" + encodeURIComponent(el.dataset.issue), { status: el.dataset.status }); toast("Issue " + el.dataset.status); return render(); }
       if (act === "revoke") {
-        if (!confirm("Revoke this API key? Pods using it will lose access.")) return;
-        var delScope = el.dataset.keyScope || "admin";
-        await api("DELETE", (delScope === "me" ? "/api/me/keys/" : "/api/admin/keys/") + encodeURIComponent(el.dataset.key));
-        delete usrKeys.renameOpen[el.dataset.key];
-        toast("Key revoked");
+        var own = el.dataset.keyScope === "me";
+        if (!confirm("Sign out " + (el.dataset.name || "this device") + "? Its key stops now and for good.")) return;
+        await api("DELETE", (own ? "/api/me/keys/" : "/api/admin/keys/") + encodeURIComponent(el.dataset.key));
+        toast("Signed out");
         return render();
       }
-      if (act === "key-form-toggle") {
-        var tScope = el.dataset.keyScope || "admin";
-        if (tScope === "me") {
-          usrKeys.meAddOpen = !usrKeys.meAddOpen;
-          usrKeys.meAddErr = "";
-          return paintMeKeys();
-        }
-        var tUid = el.dataset.user;
-        if (usrKeys.addOpen[tUid]) delete usrKeys.addOpen[tUid]; else usrKeys.addOpen[tUid] = true;
-        delete usrKeys.addErr[tUid];
-        return paintUsers();
+      if (act === "device-invite") {
+        var link = await api("POST", "/api/me/invites", {});
+        state.reveal = { invite: link.invite, title: "Open this on your other device", text: "Or paste it in Helm there, under Settings, Helm Hub. It works once, until " + until(link.invite.expiresAt) + ", and signs in whoever opens it." };
+        return render();
       }
-      if (act === "key-rename-open") {
-        usrKeys.renameOpen[el.dataset.key] = true;
-        return (el.dataset.keyScope === "me" ? paintMeKeys() : paintUsers());
-      }
-      if (act === "key-rename-cancel") {
-        delete usrKeys.renameOpen[el.dataset.key];
-        return (el.dataset.keyScope === "me" ? paintMeKeys() : paintUsers());
-      }
+      if (act === "key-form-toggle") { devices.addOpen = !devices.addOpen; devices.addErr = ""; return paintDevices(); }
+      if (act === "key-rename-open") { devices.renameOpen[el.dataset.key] = true; return paintDevices(); }
+      if (act === "key-rename-cancel") { delete devices.renameOpen[el.dataset.key]; return paintDevices(); }
       if (act === "save-limit") {
         var uid = el.dataset.user;
         var inputTok = document.querySelector('[data-limit-for="' + uid + '"]');
@@ -1928,8 +1896,25 @@ const SCRIPT = `
         await api("PATCH", "/api/admin/users/" + encodeURIComponent(uid), patch);
         toast("Limits saved"); return render();
       }
-      if (act === "toggle-user") {
-        await api("PATCH", "/api/admin/users/" + encodeURIComponent(el.dataset.user), { disabled: el.dataset.disabled !== "1" });
+      if (act === "user-reset") {
+        if (!confirm("Reset the account of " + el.dataset.email + "? Every device of theirs is signed out now, their cloud container stops, and you get a new invite link to send them. They see this in their log.")) return;
+        revealInvite(el.dataset.email, await api("POST", "/api/admin/users/" + encodeURIComponent(el.dataset.user) + "/reset", {}), "Their devices are signed out.");
+        return render();
+      }
+      if (act === "user-enable") {
+        revealInvite(el.dataset.email, await api("POST", "/api/admin/users/" + encodeURIComponent(el.dataset.user) + "/enable", {}), "The account works again. Their old devices stay signed out.");
+        return render();
+      }
+      if (act === "user-disable") {
+        if (!confirm("Disable " + el.dataset.email + "? Their devices are signed out now and their cloud container stops. Their data is deleted after 30 days.")) return;
+        var off = await api("POST", "/api/admin/users/" + encodeURIComponent(el.dataset.user) + "/disable", {});
+        toast(off.containerError ? "Disabled. The cloud container has not stopped yet, the Hub keeps trying." : "Disabled");
+        return render();
+      }
+      if (act === "user-delete") {
+        if (prompt("This deletes the chats, files, secrets, clips and cloud container of " + el.dataset.email + " now. There is no way back. Type the email address to go on.") !== el.dataset.email) return;
+        await api("DELETE", "/api/admin/users/" + encodeURIComponent(el.dataset.user));
+        toast("Deleted");
         return render();
       }
       if (act === "cloud-host-health") {
@@ -1968,7 +1953,11 @@ const SCRIPT = `
       }
       if (act === "cloud-pod-delete") {
         if (!confirm("Delete this user's Cloud Pod container?")) return;
-        await api("DELETE", "/api/admin/cloud/pods/" + encodeURIComponent(el.dataset.user));
+        var podPath = "/api/admin/cloud/pods/" + encodeURIComponent(el.dataset.user);
+        try { await api("DELETE", podPath); } catch (e) {
+          if (!confirm(e.message + " Is that host gone for good? Then the Hub can forget the container. If the host still runs, the container and its files stay there.")) return;
+          await api("DELETE", podPath + "?forget=1");
+        }
         toast("Cloud Pod deleted");
         return render();
       }

@@ -100,6 +100,46 @@ export const HubIdentitySchema = z.object({
 });
 export type HubIdentity = z.infer<typeof HubIdentitySchema>;
 
+/** One key of a user: the device that has it, or their cloud container. The key itself is shown only when it is made. */
+export const HubDeviceSchema = z.object({
+  id: z.string(),
+  label: z.string(),
+  kind: z.enum(["device", "cloud"]),
+  /** The first characters of the key. */
+  prefix: z.string(),
+  createdAt: z.string(),
+  lastUsedAt: z.string().nullable(),
+  /** The one that asks. */
+  current: z.boolean().optional(),
+});
+export type HubDevice = z.infer<typeof HubDeviceSchema>;
+
+/** Something done to an account, or by an admin. `actor` and `user` are email addresses, `action` is a plain sentence. */
+export const HubAuditEntrySchema = z.object({
+  seq: z.number().int(),
+  at: z.string(),
+  actorId: z.string().nullable(),
+  actor: z.string(),
+  action: z.string(),
+  userId: z.string().nullable(),
+  user: z.string().nullable(),
+  detail: z.string(),
+});
+export type HubAuditEntry = z.infer<typeof HubAuditEntrySchema>;
+
+/** A one-time link that signs in one device. */
+export const HubInviteLinkSchema = z.object({ url: z.string(), expiresAt: z.string() });
+export type HubInviteLink = z.infer<typeof HubInviteLinkSchema>;
+
+/** The Hub and the token of an invite link (`https://hub.example.com/invite#<token>`), or undefined for anything else. */
+export function parseHubInviteLink(text: string): { hubUrl: string; token: string } | undefined {
+  const m = /^(https?:\/\/[^\s#?]+)\/invite\/?#([A-Za-z0-9_-]{20,200})$/.exec(text.trim());
+  return m ? { hubUrl: m[1]!, token: m[2]! } : undefined;
+}
+
+/** What a Hub answers to an accepted invite. */
+export const HubInviteAcceptedSchema = z.object({ hubUrl: z.string(), email: z.string(), name: z.string(), apiKey: z.object({ key: z.string().min(1) }) });
+
 export const HubStatusSchema = z.object({
   configured: z.boolean(),
   connected: z.boolean(),

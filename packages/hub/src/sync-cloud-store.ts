@@ -220,8 +220,18 @@ export class HubSyncCloudStore {
     return reread?.mesh_token ?? candidate;
   }
 
+  /**
+   * After a device lost its key: its place in the mesh goes, and the mesh gets a token which that device does not have.
+   * The person's other devices take it over with their next announce.
+   */
+  renewMesh(userId: string, stoppedKeyIds: readonly string[]): void {
+    for (const id of stoppedKeyIds) this.db.query("DELETE FROM hub_mesh_peers WHERE user_id = ? AND key_id = ?").run(userId, id);
+    this.db.query("UPDATE hub_users SET mesh_token = ? WHERE id = ?").run(`hmt_${randomBytes(32).toString("base64url")}`, userId);
+  }
+
   upsertMeshPeer(
     userId: string,
+    keyId: string,
     peer: {
       podId: string;
       podName: string;
@@ -236,9 +246,10 @@ export class HubSyncCloudStore {
     this.db
       .query(
         `INSERT INTO hub_mesh_peers
-           (user_id, pod_id, pod_name, advertise_url, tailscale_ip, os, arch, version, last_seen_at)
-         VALUES ($user, $podId, $podName, $advertiseUrl, $tailscaleIp, $os, $arch, $version, $now)
+           (user_id, pod_id, key_id, pod_name, advertise_url, tailscale_ip, os, arch, version, last_seen_at)
+         VALUES ($user, $podId, $keyId, $podName, $advertiseUrl, $tailscaleIp, $os, $arch, $version, $now)
          ON CONFLICT(user_id, pod_id) DO UPDATE SET
+           key_id = excluded.key_id,
            pod_name = CASE WHEN excluded.pod_name <> '' THEN excluded.pod_name ELSE hub_mesh_peers.pod_name END,
            advertise_url = excluded.advertise_url,
            tailscale_ip = excluded.tailscale_ip,
@@ -250,6 +261,7 @@ export class HubSyncCloudStore {
       .run({
         user: userId,
         podId: peer.podId,
+        keyId,
         podName: peer.podName,
         advertiseUrl: peer.advertiseUrl,
         tailscaleIp: peer.tailscaleIp ?? null,
@@ -547,12 +559,14 @@ export class HubSyncCloudStore {
     return this.getSyncFile(input.userId, input.namespace, input.path)!;
   }
 
-  /** Whether any live file row across all users still references `sha256` (safe GC check). */
-  isBlobReferenced(sha256: string): boolean {
-    const row = this.db
-      .query("SELECT 1 AS hit FROM hub_sync_files WHERE sha256 = ? AND deleted = 0 LIMIT 1")
-      .get(sha256) as { hit: number } | null;
-    return row !== null;
+  /** The blobs of a user's files, to be removed with the account. */
+  userBlobs(userId: string): string[] {
+    return (this.db.query("SELECT DISTINCT sha256 FROM hub_sync_files WHERE user_id = ? AND sha256 IS NOT NULL").all(userId) as { sha256: string }[]).map((r) => r.sha256);
+  }
+
+  /** Whether any live file of anybody, `except` one user, still has this content. */
+  isBlobReferenced(sha256: string, except = ""): boolean {
+    return this.db.query("SELECT 1 FROM hub_sync_files WHERE sha256 = ? AND deleted = 0 AND user_id <> ? LIMIT 1").get(sha256, except) !== null;
   }
 
   // -- Multi-region Cloud Pod Hosts ----------------------------------------
