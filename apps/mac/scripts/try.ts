@@ -137,6 +137,14 @@ const lines = (path: string) => read(path).split("\n").filter(Boolean).map((line
 const pointed = (what: string) => lines(join(own(), "point.jsonl")).filter((line: any) => line.what === what).map((line: any) => line.data);
 const posted = (method: string) => asked().filter((line) => line.method === method);
 const running = () => until("Helm runs", () => log().some((line) => line.msg === "engine" && line.data?.state === "ready"));
+/** Has the app draw its own windows into build/pictures/<name>. */
+async function picture(name: string): Promise<void> {
+  const folder = join(mac, "build/pictures", name);
+  rmSync(folder, { recursive: true, force: true });
+  mkdirSync(folder, { recursive: true });
+  say("app", "draw", folder);
+  await until("a picture", () => readdirSync(folder).length, 3000);
+}
 const inFront = () => run("lsappinfo", ["front"]).stdout.trim();
 
 /** A page's call to the app, as helmd relays it. The browser's key is what `ardia.json` says. */
@@ -658,7 +666,7 @@ const parts: Record<string, () => Promise<void>> = {
       check(`the report (${got[0]})`, got[0]!.startsWith("/api/7/envelope/") && got[0]!.includes('"release":"helm@0.9.0"') && !got[0]!.includes("index 5"));
       await until("the link", async () => (await call("app.status", key)).result, 3000);
       const facts = (await call("diagnostics.get", key)).result;
-      check(`diagnostics (${JSON.stringify(facts)?.slice(0, 300)})`, facts?.platform === "darwin" && facts.memory.totalMB > 1 && facts.mainEntries.length > 2);
+      check(`diagnostics (${JSON.stringify(facts)?.slice(0, 300)})`, facts?.platform === "darwin" && facts.memory.totalMB > 1 && facts.mainEntries.length > 2 && JSON.stringify(facts).includes('"accessibility":'));
       check("reports are on", (await call("telemetry.get", key)).result?.active === true);
       check("reports are off", (await call("telemetry.set", key, { enabled: false })).result?.active === false);
       say("app", "ending");
@@ -669,6 +677,36 @@ const parts: Record<string, () => Promise<void>> = {
       await wait(500);
       check("nothing was sent", got.length === 1);
     } finally { delete env.HELM_SENTRY_DSN; void sentry.stop(true); }
+  },
+  /** Two modules at once: what is said goes into the question. Escape ends the dictation and leaves the question open. */
+  async spoken() {
+    pretendSound(20); pretend("dictates"); await helmRuns();
+    say("point", "start");
+    await until("the composer has a microphone", () => pointed("show").at(-1)?.can_dictate);
+    say("point", "mic"); await listens();
+    say("hotkeys", "pressed", "1");
+    await until("dictation is over", () => read(join(own(), "pill.json")) === "", 3000);
+    check("the composer is still there", !pointed("close").length);
+    say("point", "mic"); await listens(); await wait(800);
+    await picture("composer");
+    say("point", "mic");
+    await says("Inserted");
+    check(`the words are in it (${pointed("insert")})`, pointed("insert").join() === String("Hello there".length));
+    check("not on the clipboard", !log().some((line) => line.msg === "insert text"));
+    say("point", "close");
+    await until("the composer goes", () => pointed("close").length === 1, 3000);
+  },
+  /** How the windows look: pictures the app makes of its own, in build/pictures. */
+  async looks() {
+    pretend("works", () => { env.HELM_ARDIA_APP = ardia(); });
+    await until("setup asks for Ardia", () => step() === "ardia");
+    await wait(500); await picture("setup-ardia");
+    installArdia();
+    await until("Helm is in Ardia", () => step() === "enable", 5000);
+    await wait(500); await picture("setup-enable");
+    await tells({ type: "browser", connected: true });
+    await until("the permissions step", () => step() === "permissions", 5000);
+    await wait(500); await picture("setup-permissions");
   },
   /** Opening it twice leaves one. */
   async twice() {

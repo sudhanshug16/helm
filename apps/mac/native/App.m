@@ -158,6 +158,19 @@ int32_t helm_only_one(const uint8_t *folder, size_t length) { @autoreleasepool {
     return 0;
 }}
 
+/// Test builds only: a picture of each of the app's own windows, drawn by the app itself. So nothing of the screen is read, and
+/// macOS has nothing to ask. What macOS puts behind a window (its blur) and its shadow are missing.
+static void drawWindows(NSString *folder) {
+    for (NSWindow *window in NSApp.windows) {
+        NSView *view = window.contentView.superview ?: window.contentView;
+        if (!window.visible || NSIsEmptyRect(view.bounds)) continue;
+        NSBitmapImageRep *picture = [view bitmapImageRepForCachingDisplayInRect:view.bounds];
+        [view cacheDisplayInRect:view.bounds toBitmapImageRep:picture];
+        NSString *name = [NSString stringWithFormat:@"%@-%ld.png", window.className, (long)window.windowNumber];
+        [[picture representationUsingType:NSBitmapImageFileTypePNG properties:@{}] writeToFile:[folder stringByAppendingPathComponent:name] atomically:YES];
+    }
+}
+
 /// Gives the main thread to AppKit. It doesn't come back: `helm_exit` ends the program.
 void helm_run(void) { @autoreleasepool {
     NSApplication *app = NSApplication.sharedApplication;
@@ -172,7 +185,9 @@ void helm_run(void) { @autoreleasepool {
         [NSDistributedNotificationCenter.defaultCenter addObserverForName:@"dev.helm.mac.test.tell" object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
             // Which app is meant comes first: test builds of several checkouts may run at once.
             NSArray<NSString *> *words = [note.object componentsSeparatedByString:@"\n"];
-            if (words.count > 3 && [words[0] isEqualToString:path])
+            if (words.count < 4 || ![words[0] isEqualToString:path]) return;
+            if ([words[2] isEqualToString:@"draw"]) drawWindows(words[3]);
+            else
                 HelmPost(words[1], words[2], [[words subarrayWithRange:NSMakeRange(3, words.count - 3)] componentsJoinedByString:@"\n"]);
         }];
     }

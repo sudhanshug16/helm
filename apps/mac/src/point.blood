@@ -237,12 +237,13 @@ pub fn hear(mut app: helm.App, msg: helm.Msg) needs { helm.Quick } {
 }
 
 priv fn note(c: helm.Config, d: Do) needs { std.sys.Fs } {
+    if d.what == "log" { return }
     // Text is the person's own.
-    if d.what == "log" || d.what == "insert" { return }
+    let data = if d.what == "insert" { "${d.data.len()}" } else if d.data.starts_with("{") { d.data.clone() } else { helm.quote(d.data) }
     try {
         let fd = std.sys.Fs.open("${c.own}/point.jsonl", .Append)?
         defer std.sys.Fs.close_quiet(move fd)
-        std.sys.Fs.write_all(fd, "{\"what\":${helm.quote(d.what)},\"data\":${if d.data.starts_with("{") { d.data } else { helm.quote(d.data) }}}\n")?
+        std.sys.Fs.write_all(fd, "{\"what\":${helm.quote(d.what)},\"data\":${data}}\n")?
     } catch { std.sys.IoError { .. } => {} }
 }
 

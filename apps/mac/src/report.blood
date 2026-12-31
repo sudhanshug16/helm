@@ -36,11 +36,7 @@ pub fn hear(mut app: helm.App, msg: helm.Msg) needs { helm.Quick } {
 pub fn work(config: helm.Config, job: helm.Job) -> str needs { helm.Quick, http.Client } {
     match job.kind {
         "crash" => { look(config); "" }
-        "diagnostics" => {
-            // As the permissions module gives them to a page. It has none to give before it is built.
-            let os = helm.permissions.work(config, helm.Job { to: "permissions", kind: "status", data: "" })
-            "${job.data}\n${diagnostics(config, if os.is_empty() { "null" } else { os })}"
-        }
+        "diagnostics" => "${job.data}\n${diagnostics(config, std.json.encode(helm.permissions.status()))}"
         _ => ""
     }
 }

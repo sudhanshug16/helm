@@ -13,8 +13,14 @@ blood check && blood test        in this folder
 bun test apps/mac                the list of calls against the protocol's
 ```
 
-Without helmd and the web folder the bundle is 1.7 MB: 0.8 MB program, 0.6 MB icon, the rest Ardia's plugin. At rest it has
-14 MB of memory (`footprint`) and used no measurable processor time in half a minute.
+Measured on macOS 27 (Apple silicon) with every module here but clips, search and feed:
+
+| | The app alone | helmd and its pages | Together | Electron's, 0.2.15 |
+| --- | --- | --- | --- | --- |
+| On disk | 2.6 MB: 1.7 program, 0.6 icon, 0.4 Ardia's plugin | 82.8 MB, of which 80 is helmd | 85.4 MB | 350.6 MB |
+| Compressed `.dmg` | 1.6 MB | | 38.5 MB | 155.0 MB |
+| Memory at rest (`footprint`) | 22 MB | 39 MB, with no chats in it | 61 MB | not measured |
+| Processor time in a minute at rest | 0.04 s | 0.13 s | 0.17 s | not measured |
 
 ## How it is built
 
@@ -116,9 +122,59 @@ test needs no Accessibility. `try.ts` takes a free port and new folders, so seve
 `pretend` runs the app with a small script as helmd, for what the real one doesn't do on demand; `scripts/ardia.m` is a pretended
 Ardia that writes down what it is opened with.
 
+`build/tell "build/Helm Test.app" app draw <folder>` has the app draw its own windows into pictures there, without the blur behind them,
+so nothing on the screen is read and macOS has nothing to ask. `try.ts looks` and `spoken` leave some in `build/pictures`.
+
+Ask Helm's key is ⌃⌥⇧J in a test build, so that ⌘J stays with whoever has it.
+
 ## What Electron's app does, and who owes it
 
-`done` is in this folder. Everything else is still only in `apps/desktop/electron`, and stays there until the whole list is done.
+**done**: built here and run in the test app or by `blood test`. **not tried**: built, but the part named was never run, mostly because
+macOS asks a person for it. **missing**: still only in `apps/desktop/electron`, which stays until nothing here is missing.
+
+| Behaviour | State | Not tried, or what is owed |
+| --- | --- | --- |
+| Start, watch, restart and stop the bundled helmd; use one that runs; say why it can't | done | |
+| The link to helmd, and calls from Helm's pages with key, list and limit | done | |
+| One Helm at a time; opening it again | done | |
+| Ask before Quit while chats work; save first; logout | done | A real logout |
+| Open Ardia, a chat, a page | done | not tried with a real Ardia, only with a pretended one |
+| Menu bar item: status line, order of lines, title, tooltip | done | Looked at through `menu.json`, not by opening it |
+| Open at Login | not tried | Only a released build does it |
+| Setup window: steps, problems, ticking, closing by itself | done | Clicked by hand, Tab, Return, VoiceOver, the Dock icon |
+| Put the plugin into Ardia with its key, keep it current, notice changed or foreign copies | done | not tried with a real Ardia |
+| Permissions: read their state | done | |
+| Permissions: ask, open System Settings | not tried | |
+| `helm` and `helmd` commands | done | `/usr/local/bin`, and asking for an administrator |
+| `helm://` and web links, a click on a notification, Cloud folder, Ardia's settings | done | not tried: macOS handing over a link, being the default browser, Finder with the Cloud folder |
+| `slack://` links | left out | macOS never gave them to Helm |
+| Tell helmd that the Mac sleeps and wakes (new) | done | A real sleep |
+| Keys that work everywhere: combinations, conflicts, pausing | done | A key pressed by hand |
+| A lone modifier (Right Option), tap and hold | not tried | Needs Accessibility |
+| Escape for the dictation, then for the overlay | done | A key pressed by hand |
+| Dictation: pill, pieces, retry, recordings kept, silence, engine missing | done | Tried with a sound file. Dragging the pill, full-screen apps, several displays |
+| Dictation: listening to a microphone, changing and unplugging it | not tried | Tried with pretended ones only |
+| Dictation: paste into the app in front and give the clipboard back | not tried | Needs Accessibility. Copying only is done |
+| Dictation with "Raw 16kHz capture" off | left out | It is always raw |
+| Ask Helm: the composer, the question as a new chat, errors, no double sending | done | Typing by hand, a full-screen app, a second display |
+| Ask Helm: speak the question | done | Tried with a sound file |
+| Ask Helm: a dragged rectangle | done | Dragging by hand |
+| Ask Helm: text, address and elements of the app in front | not tried | Needs Accessibility |
+| Ask Helm: the picture | not tried | Needs Screen Recording. Nor whether its windows stay out of other pictures |
+| Ask Helm: the answer in the small window, the choice of an agent | left out | See `point` below |
+| Record a clip: panel, screen, window, camera, microphone, sound, pill, ⇧⌘2 | **missing** | `clips`. The line in the menu does nothing |
+| Send clips, send what is left over, export and trim | **missing** | `clips` |
+| Search panel (⌘P in Ardia) | **missing** | `search`. Ardia prints instead |
+| The number beside the menu bar item, chats by name, Mark All as Read | **missing** | `feed` |
+| Notifications: showing one, leading to its place | not tried | A test build writes it to a file |
+| Notifications for replies, waiting chats and failed runs | **missing** | `feed` decides when |
+| Updates from the menu: find, download, check, swap, restart, put back | done | not tried: GitHub itself, `gh`, a Developer ID, `/Applications`, coming from the Electron app |
+| "Update entire network" and automatic updates | **missing** | `feed` has to pass on helmd's command |
+| An update waits for a recording | not tried | Waits for `clips` |
+| Crash reports with their switch, diagnostics, a cleaned log | done | A real crash of the app; `logs.open`. Hangs and caught errors are no longer reported |
+| Release: build, sign, notarize as an extra file | not tried | The job has never run on GitHub |
+| Remembered microphones, Ask Helm's key, the recorder's last choices | **not carried over** | They are in the hidden page's storage |
+| Linux | stays Electron | This app is for Macs with Apple silicon, as the released one is |
 
 ### engine: helmd (`sidecar.ts`, `engine.ts`): done
 
@@ -141,7 +197,8 @@ Ardia that writes down what it is opened with.
   whether the plugin is there.
 - Refuses a call without the right key, one that isn't on the list, and more than 40 in 10 seconds. Logs names only.
 - `show_chat`, `show_page`, `show_tab`, with 1.5 seconds to answer.
-- `app.status` is answered. The other calls answer "This version of the Helm app can't do that yet." until their module is there.
+- `clips.export`, `recorder.open`, `search.open` and `search.more` answer "This version of the Helm app can't do that yet." until their
+  module is there.
 
 ### ardia: bringing up Ardia (`main.ts`): done, not tried with a real Ardia
 
@@ -215,7 +272,7 @@ What it says is decided in `src/setup_view.blood`, what happens in `src/setup.bl
 - Left out: "Raw 16kHz capture" turned off, which had Chromium take out noise and even out the volume. It is always raw.
 - `HELM_DICTATION_SOUND`, only in a test build, is a WAV file that is listened to instead of a microphone. The clipboard is one of its own then.
 
-### point: Ask Helm (`screen-point.ts`, `screen-point-helper.ts`, `screen-point-html.ts`, `src/lib/point-ask.ts`, `point-context.ts`): done, waits for `hotkeys`; not tried with Accessibility or Screen Recording
+### point: Ask Helm (`screen-point.ts`, `screen-point-helper.ts`, `screen-point-html.ts`, `src/lib/point-ask.ts`, `point-context.ts`): done, not tried with Accessibility or Screen Recording
 
 - ⌘J opens the composer at once, over any app, without coming to the front. What was in front is read behind it: app, window,
   text, address, a picture of 1600 pixels at most. `×` drops it. Not read when a page opened it (`pointAsk.start`), nor over a
@@ -228,13 +285,9 @@ What it says is decided in `src/setup_view.blood`, what happens in `src/setup.bl
 - `pointAsk.get`, `.set`, `.start`. The key is in `ask.json` in the app's folder.
 - Left out on purpose: the small chat with the streamed answer, Copy and links. Electron's app closes it for Ardia as soon as the
   question is in, so nobody sees it. The agent choice, too: there is one Helm.
-- What it wants of others. `hotkeys`: `want(app, "point", key)`, then the kind `key`; `escape(app, "point", on)`, then `escape`;
-  `state_of(app, "point")`. `permissions`: `ask(app, "accessibility", "point", "allowed")`, which also opens System Settings.
-  Only the names are there. `dictation`: tells `point` the kind `dictation` with `yes` or `no`; hears `ask` with `point`, to
-  start or stop; gives the text as `said`.
 - A test build writes what native was told to `point.jsonl` in its folder.
 
-### clips (`clips.ts`, `clip-panel.ts`, `clip-hud-html.ts`, `clip-camera-bubble.ts`, `multipart-upload.ts`, `src/lib/clip-recorder.ts`)
+### clips (`clips.ts`, `clip-panel.ts`, `clip-hud-html.ts`, `clip-camera-bubble.ts`, `multipart-upload.ts`, `src/lib/clip-recorder.ts`): missing
 
 - The panel: screen or window with pictures, camera, microphone, computer sound, countdown, title, transcript, Hub. Remembers all
   but screen and title. For half a second after it appears a press does nothing.
@@ -248,14 +301,14 @@ What it says is decided in `src/setup_view.blood`, what happens in `src/setup.bl
 - `clips.export`: reads the clip from helmd by id, asks where in its own dialog, copies the WebM or runs ffmpeg for MP4 and trims.
 - `recorder.open` only shows the panel.
 
-### search (`search-panel.ts`, `src/lib/search-*.ts`)
+### search (`search-panel.ts`, `src/lib/search-*.ts`): missing
 
 - The panel over the upper part of Ardia's window, without Helm coming to the front; Esc, ⌘P or a click elsewhere closes it.
 - Too late after 1.4 seconds: then the browser prints. Tabs and bookmarks are forgotten when it closes, and never logged.
 - Helm's lists, helmd's search as one types, and going to a tab, page, project, chat or action. `search.open`, `search.more`.
 - It is a React page today (`src/search.tsx`). A `WKWebView` in a panel could show the same page.
 
-### feed: what helmd tells everyone (`src/background.ts`, `src/lib/attention.ts`, `store/useHelmStore.ts`)
+### feed: what helmd tells everyone (`src/background.ts`, `src/lib/attention.ts`, `store/useHelmStore.ts`): missing
 
 - helmd's event stream with the last number seen, so nothing is missed. Others use it: `notices`, `updates`, `dictation`, `point`.
 - Chats that wait and chats with something new, each once, 8 in the menu, then Show All Chats; Mark All as Read leaves the
@@ -301,7 +354,7 @@ What it says is decided in `src/setup_view.blood`, what happens in `src/setup.bl
   start looks for both after ten seconds and sends an envelope of its own. So a crash is told at the next start, and only
   crashes are: no hangs, no errors that were caught. Addresses without names in them need the symbols of that build.
 - `src/clean.blood` cleans every log line, and diagnostics once more, by the rules of `redactDiagText`.
-- `diagnostics.get`: versions, memory, the last 300 log lines, and permissions once `permissions.work` answers `status`. `logs.open`.
+- `diagnostics.get`: versions, memory, permissions, the last 300 log lines. `logs.open`.
 
 ### Releases (`.github/workflows/release.yml`, job `mac-app`)
 
