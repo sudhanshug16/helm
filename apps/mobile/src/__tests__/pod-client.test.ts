@@ -428,12 +428,84 @@ test("auto-failover switches to the fastest healthy pod when the active pod goes
   pod.start();
 
   await waitFor(() => pod.getSettings()?.url === "https://fast.example", 2_000);
-  expect(storage.get(ORIGIN_KEY)).toBe("https://fast.example");
+  // It only stands in: the owner's choice stays.
+  expect(storage.get(ORIGIN_KEY)).toBe("https://down.example");
   await waitFor(() => pod.getSnapshot().state === "online");
   const byUrl = new Map(pod.getPods().map((entry) => [entry.url, entry]));
   expect(typeof byUrl.get("https://fast.example")!.lastLatencyMs).toBe("number");
   expect(byUrl.get("https://slow.example")!.lastLatencyMs!).toBeGreaterThanOrEqual(byUrl.get("https://fast.example")!.lastLatencyMs!);
   expect(byUrl.get("https://broken.example")!.lastError).toBe("Also down");
+});
+
+test("the pod with the newest data stands in, and the chosen one takes over again once it has all the phone has", async () => {
+  let laptopUp = false;
+  let laptop: Record<string, number> = { a: 10, b: 1 };
+  const rpc = installRpc({
+    "system.health": async (_params, url) => {
+      if (url.startsWith("https://laptop.example") && !laptopUp) throw new Error("Asleep");
+      if (url.startsWith("https://fresh.example")) await sleep(40);
+      return healthFixture();
+    },
+    "mesh.cursor": (_params, url) => {
+      if (url.startsWith("https://laptop.example")) {
+        if (!laptopUp) throw new Error("Asleep");
+        return { cursor: laptop };
+      }
+      return { cursor: url.startsWith("https://fresh.example") ? { a: 12, b: 5 } : { a: 11, b: 1 } };
+    },
+  });
+  restoreFetch = rpc.restore;
+  const pod = client();
+  pod.known = () => ({ a: 12, b: 5 });
+  await pod.addPod("https://laptop.example", "a");
+  await pod.addPod("https://stale.example", "b", undefined, false);
+  await pod.addPod("https://fresh.example", "c", undefined, false);
+  pod.start();
+  const url = () => pod.getSettings()?.url;
+  await waitFor(() => url() === "https://fresh.example" && pod.getSnapshot().state === "online", 2_000);
+
+  // Back, but it lacks what the phone already shows.
+  laptopUp = true;
+  const cursors = () => rpc.calls.filter((call) => call.method === "mesh.cursor" && call.url.startsWith("https://laptop.example")).length;
+  const poll = async () => { const before = cursors(); await pod.refreshHealth(); await waitFor(() => cursors() > before); await sleep(10); };
+  await poll();
+  expect(url()).toBe("https://fresh.example");
+
+  // Up to date, but an answer from the other pod is still on its way.
+  laptop = { a: 12, b: 6 };
+  let finish = () => {};
+  const upload = pod.transfer(() => new Promise<void>((resolve) => { finish = resolve; }));
+  await poll();
+  expect(url()).toBe("https://fresh.example");
+  finish();
+  await upload;
+  await poll();
+  await waitFor(() => url() === "https://laptop.example");
+});
+
+test("a chosen pod that keeps answering is used again even if it never catches up", async () => {
+  let up = false;
+  const rpc = installRpc({
+    "system.health": (_params, url) => { if (url.startsWith("https://laptop.example") && !up) throw new Error("Asleep"); return healthFixture(); },
+    "mesh.cursor": () => ({ cursor: { a: 1 } }),
+  });
+  restoreFetch = rpc.restore;
+  const pod = client();
+  pod.known = () => ({ a: 9 });
+  await pod.addPod("https://laptop.example", "a");
+  await pod.addPod("https://cloud.example", "b", undefined, false);
+  pod.start();
+  await waitFor(() => pod.getSettings()?.url === "https://cloud.example" && pod.getSnapshot().state === "online", 2_000);
+  up = true;
+  await pod.refreshHealth();
+  await sleep(20);
+  expect(pod.getSettings()?.url).toBe("https://cloud.example");
+  const realNow = Date.now;
+  try {
+    Date.now = () => realNow() + 3 * 60_000;
+    await pod.refreshHealth();
+    await waitFor(() => pod.getSettings()?.url === "https://laptop.example");
+  } finally { Date.now = realNow; }
 });
 
 test("with auto-failover off the client stays on the offline active pod", async () => {

@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useState } from "react";
-import { Linking, Pressable, RefreshControl, ScrollView, Share, Text, View } from "react-native";
+import { Pressable, RefreshControl, ScrollView, Share, Text, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import type { HubFleetSyncStatus, WorkspaceFileEntry } from "@helm/protocol";
 import {
   BackHeader, Banner, Button, Chip, Feedback, Field, ModalSheet, Panel, monoFont, useUi,
 } from "../src/components/ui";
+import { canUseFiles, pickFiles, saveToPhone, uploadToCloud } from "../src/lib/device-files";
+import { freeName, mimeTypeOf } from "../src/lib/file-names";
 import { errorText, usePods } from "../src/lib/helm";
 import { useThemeColors } from "../src/lib/theme";
 
@@ -81,13 +83,38 @@ export default function CloudFilesScreen() {
   }
 
   async function downloadEntry(entry: WorkspaceFileEntry) {
-    const settings = pod.getSettings();
-    if (!settings) return;
-    const url = `${settings.url}/api/files/content?path=${encodeURIComponent(entry.path)}&token=${encodeURIComponent(settings.token)}`;
+    if (busy) return;
+    setBusy(`save-${entry.path}`);
     try {
-      await Linking.openURL(url);
+      const place = await saveToPhone(pod, `/api/files/content?path=${encodeURIComponent(entry.path)}`, entry.name, mimeTypeOf(entry.name));
+      setFeedback(place ? { text: `Saved ${entry.name} to ${place}` } : undefined);
     } catch (err) {
       setFeedback({ text: errorText(err), error: true });
+    } finally {
+      setBusy(undefined);
+    }
+  }
+
+  async function uploadPicked(kind: "photos" | "files") {
+    if (busy) return;
+    setBusy(kind);
+    try {
+      const files = await pickFiles(kind);
+      const taken = new Set(entries.map((entry) => entry.name));
+      for (const [index, file] of files.entries()) {
+        setFeedback({ text: `Uploading ${index + 1} of ${files.length}: ${file.name}` });
+        const name = freeName(file.name, taken);
+        await uploadToCloud(pod, dir ? `${dir}/${name}` : name, file);
+        taken.add(name);
+      }
+      if (files.length) {
+        await loadDir(dir);
+        setFeedback({ text: `Uploaded ${files.length} file${files.length === 1 ? "" : "s"}` });
+      }
+    } catch (err) {
+      setFeedback({ text: errorText(err), error: true });
+    } finally {
+      setBusy(undefined);
     }
   }
 
@@ -105,7 +132,7 @@ export default function CloudFilesScreen() {
         const text = await res.text();
         await Share.share({ title: entry.name, message: text });
       } else {
-        await downloadEntry(entry);
+        throw new Error("Only text can be shared. Save the file to the phone instead.");
       }
     } catch (err) {
       setFeedback({ text: errorText(err), error: true });
@@ -198,7 +225,9 @@ export default function CloudFilesScreen() {
 
             <Panel>
               <View style={s.actions}>
-                <Button size="sm" tone="primary" label="+ New note/file" onPress={() => { setNameInput(""); setBodyInput(""); setCreating("file"); }} />
+                {canUseFiles ? <Button size="sm" tone="primary" label="Upload photos" loading={busy === "photos"} onPress={() => void uploadPicked("photos")} /> : null}
+                {canUseFiles ? <Button size="sm" tone="primary" label="Upload files" loading={busy === "files"} onPress={() => void uploadPicked("files")} /> : null}
+                <Button size="sm" label="+ New note" onPress={() => { setNameInput(""); setBodyInput(""); setCreating("file"); }} />
                 <Button size="sm" label="+ Folder" onPress={() => { setNameInput(""); setCreating("folder"); }} />
                 <Button size="sm" label="Sync now" loading={busy === "sync"} onPress={() => void syncNow()} />
               </View>
@@ -224,10 +253,10 @@ export default function CloudFilesScreen() {
                 <Text style={s.muted}>{loading ? "Loading…" : `${entries.length} item${entries.length === 1 ? "" : "s"}`}</Text>
               </View>
               {entries.length === 0 && !loading ? (
-                <Text style={s.muted}>No files in this folder yet. Drop files in ~/Helm/Cloud on your computer or tap + New note/file above.</Text>
+                <Text style={s.muted}>No files in this folder yet. Drop files in ~/Helm/Cloud on your computer or upload them above.</Text>
               ) : entries.map((entry) => (
                 <View key={entry.path} style={[s.stack, s.divider]}>
-                  <Pressable onPress={() => entry.kind === "dir" ? setDir(entry.path) : void downloadEntry(entry)}>
+                  <Pressable onPress={() => entry.kind === "dir" ? setDir(entry.path) : void downloadEntry(entry)} disabled={entry.kind === "file" && !canUseFiles}>
                     <View style={s.spread}>
                       <View style={{ flex: 1, gap: 2 }}>
                         <Text style={s.label} numberOfLines={1}>{entry.kind === "dir" ? `📁 ${entry.name}` : `📄 ${entry.name}`}</Text>
@@ -240,7 +269,7 @@ export default function CloudFilesScreen() {
                   </Pressable>
                   {entry.kind === "file" ? (
                     <View style={s.actions}>
-                      <Button size="sm" tone="primary" label="Download" onPress={() => void downloadEntry(entry)} />
+                      <Button size="sm" tone="primary" label="Save to phone" loading={busy === `save-${entry.path}`} disabled={!canUseFiles} onPress={() => void downloadEntry(entry)} />
                       <Button size="sm" label="Share" loading={busy === `share-${entry.path}`} onPress={() => void shareEntry(entry)} />
                       <Button
                         size="sm"
@@ -261,7 +290,7 @@ export default function CloudFilesScreen() {
       <ModalSheet
         visible={creating !== null}
         onClose={() => setCreating(null)}
-        title={creating === "folder" ? "New folder" : "Upload text / note file"}
+        title={creating === "folder" ? "New folder" : "New note"}
         footer={(
           <View style={[s.actions, { justifyContent: "flex-end" }]}>
             <Button label="Cancel" onPress={() => setCreating(null)} />

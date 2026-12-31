@@ -1,15 +1,17 @@
 import { memo, useEffect, useRef, useState } from "react";
 import { Linking, Pressable, Text, TextInput, View } from "react-native";
-import type { AgentRun, MessageId, SecretRequest, ThreadMessage, ToolCall } from "@helm/protocol";
+import type { AgentRun, Attachment, MessageId, SecretRequest, ThreadMessage, ToolCall } from "@helm/protocol";
 import { copyText } from "../lib/clipboard";
+import { canUseFiles, saveToPhone } from "../lib/device-files";
 import { joinDictatedText } from "../lib/dictation";
-import { errorText, useDictation, useHelm } from "../lib/helm";
+import { errorText, pod, useDictation, useHelm } from "../lib/helm";
+import type { LocalFile, OutboxEntry } from "../lib/outbox";
 import type { LiveStream } from "../lib/stream-store";
 import { splitSystemNote } from "../lib/system-note";
 import { useThemeColors, type ThemeColors } from "../lib/theme";
 import { toolDetails } from "../lib/tool-preview";
 import { MarkdownText, safeLinkUrl } from "./MarkdownText";
-import { Banner, Button, StatusDot, VoiceWaveform, monoFont } from "./ui";
+import { Banner, Button, Chip, StatusDot, VoiceWaveform, monoFont } from "./ui";
 
 export function formatElapsed(ms: number): string {
   const total = Math.max(0, Math.floor(ms / 1000));
@@ -286,6 +288,34 @@ function TypingDots() {
   );
 }
 
+/** An attachment of a message. A tap saves one that a pod keeps to the phone. */
+function AttachmentChip({ attachment }: { attachment: Pick<Attachment, "kind" | "name" | "url" | "mimeType"> }) {
+  const c = useThemeColors();
+  const [state, setState] = useState<{ busy?: boolean; text?: string; error?: boolean }>({});
+  const path = canUseFiles && attachment.url?.startsWith("/api/attachments/") ? attachment.url : undefined;
+  async function save() {
+    if (!path || state.busy) return;
+    setState({ busy: true, text: "Saving…" });
+    try {
+      const place = await saveToPhone(pod, path, attachment.name, attachment.mimeType ?? "application/octet-stream");
+      setState(place ? { text: `Saved to ${place}` } : {});
+    } catch (error) {
+      setState({ text: errorText(error), error: true });
+    }
+  }
+  return (
+    <Pressable
+      disabled={!path} onPress={() => void save()} accessibilityRole={path ? "button" : undefined}
+      accessibilityLabel={path ? `Save ${attachment.name} to this phone` : attachment.name}
+      style={({ pressed }) => ({ flexDirection: "row", alignItems: "center", gap: 4, backgroundColor: c.panelAlt, borderRadius: 8, borderWidth: 1, borderColor: c.line, paddingHorizontal: 8, paddingVertical: 4, opacity: pressed ? 0.6 : 1 })}
+    >
+      <Text style={{ color: c.muted, fontSize: 11 }}>{attachment.kind === "image" || attachment.kind === "screenshot" ? "▣" : "📎"}</Text>
+      <Text numberOfLines={1} style={{ color: c.text, fontSize: 12, maxWidth: 180 }}>{attachment.name}</Text>
+      {state.text ? <Text numberOfLines={2} style={{ color: state.error ? c.red : c.muted, fontSize: 11, flexShrink: 1 }}>· {state.text}</Text> : null}
+    </Pressable>
+  );
+}
+
 /** One message bubble (owner right, agent left, system centered) with markdown, tool calls and attachments. */
 export const MessageBubble = memo(function MessageBubble({ message, streaming = false, roleName, machineLabel, onLoadDetails }: {
   message: { id: string } & Pick<ThreadMessage, "authorType" | "authorName" | "content" | "createdAt"> & Partial<Pick<ThreadMessage, "attachments" | "toolCalls">>;
@@ -339,12 +369,7 @@ export const MessageBubble = memo(function MessageBubble({ message, streaming = 
         {streaming && message.content ? <Text style={{ color: c.accent, fontSize: 14 }}>▍</Text> : null}
         {attachments.length > 0 && (
           <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
-            {attachments.map((attachment) => (
-              <View key={attachment.id} style={{ flexDirection: "row", alignItems: "center", gap: 4, backgroundColor: c.panelAlt, borderRadius: 8, borderWidth: 1, borderColor: c.line, paddingHorizontal: 8, paddingVertical: 4 }}>
-                <Text style={{ color: c.muted, fontSize: 11 }}>{attachment.kind === "image" || attachment.kind === "screenshot" ? "▣" : "📎"}</Text>
-                <Text numberOfLines={1} style={{ color: c.text, fontSize: 12, maxWidth: 180 }}>{attachment.name}</Text>
-              </View>
-            ))}
+            {attachments.map((attachment) => <AttachmentChip key={attachment.id} attachment={attachment} />)}
           </View>
         )}
       </Pressable>
@@ -360,6 +385,26 @@ export const MessageBubble = memo(function MessageBubble({ message, streaming = 
     </View>
   );
 });
+
+/** A message still on its way to a pod (`ChatOutbox`), with what the owner can do about it. */
+export function UnsentMessage({ entry, onRetry, onDiscard }: { entry: OutboxEntry; onRetry: () => void; onDiscard: () => void }) {
+  const c = useThemeColors();
+  const failed = entry.state === "failed";
+  const status = failed ? "Not sent" : entry.state === "sending" ? "Sending…" : "Waiting to send";
+  return (
+    <View style={{ gap: 4 }}>
+      <MessageBubble message={{
+        id: entry.id, authorType: "owner", authorName: "", content: entry.content, createdAt: entry.createdAt,
+        attachments: entry.files.map((file) => ({ id: file.uri, kind: file.mimeType.startsWith("image/") ? "image" : "file", name: file.name })),
+      }} />
+      <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-end", alignItems: "center", gap: 8 }}>
+        <Text accessibilityLiveRegion="polite" style={{ color: failed ? c.red : c.muted, fontSize: 12, flexShrink: 1 }}>{status}{entry.note ? ` · ${entry.note}` : ""}</Text>
+        {failed || (entry.triedPodUrl && entry.state === "waiting") ? <Button label={failed ? "Retry" : "Send now"} size="sm" onPress={onRetry} /> : null}
+        {entry.state !== "sending" ? <Button label="Discard" size="sm" tone="ghost" onPress={onDiscard} /> : null}
+      </View>
+    </View>
+  );
+}
 
 /** Streaming assistant bubble built from `useThreadLive(threadId).live`. */
 export function LiveMessageBubble({ live, roleName }: { live: LiveStream; roleName?: string }) {
@@ -380,18 +425,25 @@ export function LiveMessageBubble({ live, roleName }: { live: LiveStream; roleNa
 /* ------------------------------------------------------------------------ */
 
 /**
- * Multiline composer with a mic (in-app dictation; live waveform + timer + Cancel/Done) and Send.
- * Dictation inserts the polished transcript.
+ * Multiline composer with a mic (in-app dictation; live waveform + timer + Cancel/Done), files from the phone, the
+ * machine to run on, and Send. Dictation inserts the polished transcript.
  */
 export function VoiceComposer({
-  value, onChangeText, onSend, sending = false, placeholder = "Message", disabled = false,
+  value, onChangeText, onSend, placeholder = "Message", disabled = false, offline = false, files = [], onRemoveFile, onAttach, runOn, onRunOn,
 }: {
   value: string;
   onChangeText: (text: string) => void;
   onSend: () => void;
-  sending?: boolean;
   placeholder?: string;
   disabled?: boolean;
+  /** Dictation needs a pod; writing and sending do not. */
+  offline?: boolean;
+  files?: readonly LocalFile[];
+  onRemoveFile?: (file: LocalFile) => void;
+  onAttach?: () => void;
+  /** The machine the next message runs on, shown while there is a choice (`onRunOn`). */
+  runOn?: string;
+  onRunOn?: () => void;
 }) {
   const c = useThemeColors();
   const dictation = useDictation();
@@ -429,7 +481,8 @@ export function VoiceComposer({
     if (!(await controller.startRecording("dictate")) && controller.getSnapshot().phase !== "error") setOwns(false);
   }
 
-  const canSend = Boolean(value.trim()) && !sending && !disabled && !recording && !working;
+  const canSend = Boolean(value.trim() || files.length) && !disabled && !recording && !working;
+  const noMic = disabled || offline || working || otherBusy;
   return (
     <View style={{ gap: 8, paddingHorizontal: 12, paddingTop: 8, paddingBottom: 10, borderTopWidth: 1, borderTopColor: c.line, backgroundColor: c.bg }}>
       {recording && (
@@ -459,7 +512,24 @@ export function VoiceComposer({
           ) : undefined}
         />
       )}
+      {(files.length > 0 || onRunOn) && (
+        <View style={{ flexDirection: "row", flexWrap: "wrap", gap: 6 }}>
+          {onRunOn ? <Chip label={`Run on: ${runOn}`} disabled={disabled} onPress={onRunOn} /> : null}
+          {files.map((file) => <Chip key={file.uri} label={`${file.name}  ✕`} onPress={() => onRemoveFile?.(file)} />)}
+        </View>
+      )}
       <View style={{ flexDirection: "row", alignItems: "flex-end", gap: 8 }}>
+        {onAttach ? (
+          <Pressable
+            accessibilityRole="button" accessibilityLabel="Attach photos or files" disabled={disabled} onPress={onAttach}
+            style={({ pressed }) => ({
+              width: 44, height: 44, borderRadius: 22, alignItems: "center", justifyContent: "center", borderWidth: 1,
+              backgroundColor: c.panelAlt, borderColor: c.line, opacity: disabled ? 0.45 : pressed ? 0.7 : 1,
+            })}
+          >
+            <Text style={{ fontSize: 20, color: c.text }}>+</Text>
+          </Pressable>
+        ) : null}
         <TextInput
           value={value}
           onChangeText={onChangeText}
@@ -473,26 +543,26 @@ export function VoiceComposer({
         <Pressable
           accessibilityRole="button"
           accessibilityLabel={recording ? "Stop recording" : "Dictate"}
-          disabled={disabled || working || otherBusy}
+          disabled={noMic}
           onPress={() => void mic()}
           style={({ pressed }) => ({
             width: 44, height: 44, borderRadius: 22, alignItems: "center", justifyContent: "center", borderWidth: 1,
             backgroundColor: recording ? c.redDark : c.panelAlt,
             borderColor: recording ? c.red : c.line,
-            opacity: disabled || working || otherBusy ? 0.45 : pressed ? 0.7 : 1,
+            opacity: noMic ? 0.45 : pressed ? 0.7 : 1,
           })}
         >
           <Text style={{ fontSize: 18, color: recording ? c.red : c.text }}>{recording ? "■" : "🎙"}</Text>
         </Pressable>
         <Pressable
-          accessibilityRole="button" accessibilityLabel="Send" accessibilityState={{ disabled: !canSend, busy: sending }}
+          accessibilityRole="button" accessibilityLabel="Send" accessibilityState={{ disabled: !canSend }}
           disabled={!canSend} onPress={onSend}
           style={({ pressed }) => ({
             width: 44, height: 44, borderRadius: 22, alignItems: "center", justifyContent: "center",
             backgroundColor: c.primary, opacity: !canSend ? 0.35 : pressed ? 0.7 : 1,
           })}
         >
-          <Text style={{ fontSize: 18, fontWeight: "800", color: c.primaryInk }}>{sending ? "…" : "↑"}</Text>
+          <Text style={{ fontSize: 18, fontWeight: "800", color: c.primaryInk }}>↑</Text>
         </Pressable>
       </View>
     </View>

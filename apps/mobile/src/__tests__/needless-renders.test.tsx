@@ -28,12 +28,14 @@ beforeEach(async () => {
   health = { ...healthFixture(), uptimeSec: 60 };
   reachable = true;
   const at = new Date(START).toISOString();
+  const trip = threadFixture({ title: "Trip", updatedAt: at });
   rpc = installRpc({
     "system.health": () => { if (!reachable) throw new Error("Pod is away"); return health; },
     "secrets.requests.list": () => ({ items: [] }),
     "runs.list": () => ({ items: [] }),
     "tasks.list": () => ({ items: [], counts: {} }),
-    "threads.list": () => ({ items: [threadFixture({ title: "Trip", updatedAt: at })] }),
+    "threads.changes": () => ({ full: true, threads: [trip], messages: [], runs: [], cursor: { pod_a: 1 }, more: false, behind: false }),
+    "threads.messages": () => ({ items: [] }),
     "studio.list": () => ({ items: [{
       id: "app_12345678", slug: "notes", name: "Notes", description: "", icon: "N", updatedAt: at, createdAt: at,
       draftRevision: 1, publishedRevision: 1, publishedAt: at, hasUnpublishedChanges: false,

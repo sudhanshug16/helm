@@ -221,7 +221,7 @@ export function Chip({ label, selected = false, onPress, tone = "neutral", disab
   if (!onPress) return <View style={base}>{body}</View>;
   return (
     <Pressable
-      accessibilityRole="button" accessibilityState={{ selected, disabled }} disabled={disabled} onPress={onPress}
+      accessibilityRole="button" accessibilityLabel={label} accessibilityState={{ selected, disabled }} disabled={disabled} onPress={onPress}
       style={({ pressed }) => [base, { opacity: disabled ? 0.45 : pressed ? 0.7 : 1 }]}
     >{body}</Pressable>
   );
