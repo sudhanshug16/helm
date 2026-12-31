@@ -209,7 +209,7 @@ test needs no Accessibility. `try.ts` takes a free port and new folders, so seve
 - ⇧⌘2 opens it, or stops the recording. Only the released app takes the key. Pill with time, Pause, Restart, Discard, Stop; menu
   lines and title; the display stays awake.
 - Camera bubble while recording, and in the picture once. The app's own windows are never recorded or offered.
-- Clips are MP4 (H.264 and AAC) now, not WebM: Apple's encoder makes nothing else, and helmd, the pages and the Hub take both. It
+- Clips are MP4 (H.264 and AAC) now, not WebM: Apple's encoder makes nothing else, and helmd and the Hub store both. **Not checked: that Ardia plays H.264.** It
   goes to the disk in whole pieces of two seconds, so what a crash leaves can be played. Before it is sent it is written once more in
   the usual form, without encoding it again.
 - Quit saves and sends first (`app.hold`). A closed window, Stop Sharing or a full disk ends and saves.
