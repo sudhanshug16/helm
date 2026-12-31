@@ -701,6 +701,7 @@ export class HubSyncRelay {
               sha256: res.headers.get("x-helm-file-sha256") ?? "",
               mtimeMs: Number(res.headers.get("x-helm-file-mtime")),
               executable: res.headers.get("x-helm-file-executable") === "1",
+              version: Number(res.headers.get("x-helm-file-version")),
             }, chunks());
           } finally {
             await content?.cancel().catch(() => undefined);

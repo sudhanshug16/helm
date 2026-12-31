@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { HubSyncFileEntry } from "@helm/protocol";
@@ -14,10 +14,28 @@ const hubs: HubServer[] = [];
 
 /** From here on the pods use this Hub. */
 async function useNewHub() {
-  hub = createHubServer({ dataDir: join(root, `hub${hubs.length}`), dbPath: ":memory:" });
-  hubs.push(hub);
+  startHub(`hub${hubs.length}`);
   await useNewAccount(`http://127.0.0.1:${hub.listen(0, "127.0.0.1").port}`, "owner@example.com");
 }
+
+function startHub(name: string) {
+  hub = createHubServer({ dataDir: join(root, name) });
+  hubs.push(hub);
+}
+
+/** Stop the Hub, copy its /data or put a copy back, and start it again at the same address. */
+async function whileHubIsStopped(copy: (data: string, backup: string) => void) {
+  await hub.close();
+  copy(join(root, "hub0"), join(root, "backup"));
+  hubs.pop();
+  startHub("hub0");
+  hub.listen(Number(new URL(conn.url).port), "127.0.0.1");
+}
+const backUpHub = () => whileHubIsStopped((data, backup) => cpSync(data, backup, { recursive: true }));
+const putHubBack = () => whileHubIsStopped((data, backup) => {
+  rmSync(data, { recursive: true });
+  cpSync(backup, data, { recursive: true });
+});
 
 async function useNewAccount(url: string, email: string) {
   const made = (await (await fetch(`${url}/api/admin/users`, {
@@ -92,6 +110,12 @@ async function twoPods(files: Record<string, string>) {
   expect(b.files()).toEqual(Object.keys(files).sort());
   return { a, b };
 }
+
+/** macOS and Windows; the disks of Linux tell `Notes.txt` and `notes.txt` apart. */
+const caseMakesNoDifference = (() => {
+  const dir = mkdtempSync(join(tmpdir(), "helm-Case-"));
+  try { return existsSync(dir.toUpperCase().replace(tmpdir().toUpperCase(), tmpdir())); } finally { rmSync(dir, { recursive: true }); }
+})();
 
 describe("what is there but can't be read is not deleted", () => {
   test("a file that grew over the limit, a link, and a name other devices can't have", async () => {
@@ -296,6 +320,84 @@ describe("what was synced with one Hub or account says nothing about another", (
   });
 });
 
+describe("a Hub that is put back to a backup", () => {
+  test("takes nothing here that is newer: changed, made again, or new since", async () => {
+    const { a, b } = await twoPods({ "plan.md": "v1", "gone.md": "old", "same.md": "same" });
+    rmSync(a.path("gone.md"));
+    await a.sync();
+    await backUpHub();
+    a.write("plan.md", "v2 a week of work");
+    a.write("gone.md", "made again");
+    a.write("new.md", "new");
+    await a.sync();
+    await b.sync();
+    expect(b.contents()).toEqual(["made again", "new", "same", "v2 a week of work"]);
+
+    await putHubBack();
+    expect(await a.sync()).toMatchObject({ deleted: 0, conflicts: 1, problems: [] });
+    expect(await b.sync()).toMatchObject({ deleted: 0, problems: [] });
+    for (const pod of [a, b]) {
+      expect(pod.read("plan.md")).toBe("v1");
+      expect(new Set(pod.contents())).toEqual(new Set(["v1", "v2 a week of work", "made again", "new", "same"]));
+    }
+    expect(onHub().has("gone.md")).toBe(true);
+    // From here on a delete is one again.
+    rmSync(a.path("gone.md"));
+    expect((await a.sync()).deleted).toBe(1);
+    await b.sync();
+    expect(b.files()).not.toContain("gone.md");
+  });
+
+  test("and has counted up to the same version again, with something else", async () => {
+    const { a, b } = await twoPods({ "plan.md": "v1", "other.md": "o" });
+    await backUpHub();
+    a.write("plan.md", "from a");
+    await a.sync();
+    await putHubBack();
+    b.write("plan.md", "from b");
+    await b.sync();
+    expect(await a.sync()).toMatchObject({ conflicts: 1, problems: [] });
+    expect(a.contents()).toEqual(["from a", "from b", "o"]);
+  });
+
+  test("what is gone here since comes back rather than going there too", async () => {
+    const { a } = await twoPods({ "plan.md": "v1", "other.md": "o" });
+    await backUpHub();
+    for (const text of ["v2", "v1"]) {
+      a.write("plan.md", text);
+      await a.sync();
+    }
+    rmSync(a.path("plan.md"));
+    await putHubBack();
+    expect(await a.sync()).toMatchObject({ downloaded: 1, deleted: 0 });
+  });
+
+  test("while passes over files of different sizes run: what one agrees on anew, the other keeps", async () => {
+    const { a } = await twoPods({ "small.md": "v1" });
+    await backUpHub();
+    a.write("small.md", "v2");
+    await a.sync();
+    await putHubBack();
+    a.write("large.bin", "more than ten bytes");
+    a.meanwhile = { on: UPLOAD, run: () => a.sync({ sizes: { over: -1, upTo: 10 } }) };
+    await a.sync({ sizes: { over: 10, upTo: Infinity } });
+    rmSync(a.path("small.md"));
+    expect(await a.sync()).toMatchObject({ deleted: 1, downloaded: 0 });
+  });
+
+  test.skipIf(!caseMakesNoDifference)("from before a file was respelled", async () => {
+    const { a } = await twoPods({ "Notes.txt": "v1", "other.txt": "o" });
+    await backUpHub();
+    renameSync(a.path("Notes.txt"), a.path("notes.txt"));
+    await a.sync();
+    a.write("notes.txt", "v2 a week of work");
+    await a.sync();
+    await putHubBack();
+    expect(await a.sync()).toMatchObject({ conflicts: 1, problems: [] });
+    expect(a.contents()).toEqual(["o", "v1", "v2 a week of work"]);
+  });
+});
+
 describe("two pods change one file at the same time", () => {
   test("neither edit is lost when both looked before either wrote", async () => {
     const { a, b } = await twoPods({ "plan.md": "v1" });
@@ -489,12 +591,6 @@ test("a file replaced by a folder while it was edited elsewhere: both stay, and 
   expect([a.read("report/x.txt"), b.read("report")]).toEqual(["in it", "edited on b"]);
 });
 
-/** macOS and Windows; the disks of Linux tell `Notes.txt` and `notes.txt` apart. */
-const caseMakesNoDifference = (() => {
-  const dir = mkdtempSync(join(tmpdir(), "helm-Case-"));
-  try { return existsSync(dir.toUpperCase().replace(tmpdir().toUpperCase(), tmpdir())); } finally { rmSync(dir, { recursive: true }); }
-})();
-
 describe.skipIf(!caseMakesNoDifference)("names that differ only in upper and lower case", () => {
   const idle = { uploaded: 0, downloaded: 0, deleted: 0, conflicts: 0, problems: [], heldDeletes: 0 };
   const settle = async (...pods: Pod[]) => {
@@ -533,6 +629,22 @@ describe.skipIf(!caseMakesNoDifference)("names that differ only in upper and low
     await a.sync();
     expect(a.read("docs/Sub/3.txt")).toBe("edited on b");
     await settle(a, b);
+  });
+
+  test("respelled and edited elsewhere after many versions: still no conflict when the edit arrives a pass later", async () => {
+    const { a, b } = await twoPods({ "Notes.txt": "v1", "other.txt": "o" });
+    for (const text of ["v2", "v3"]) {
+      a.write("Notes.txt", text);
+      await a.sync();
+    }
+    await b.sync();
+    renameSync(a.path("Notes.txt"), a.path("notes.txt"));
+    a.write("notes.txt", "v4");
+    await a.sync();
+    b.meanwhile = { on: DOWNLOAD, run: () => { throw new Error("the connection broke"); } };
+    await b.sync().catch(() => undefined);
+    expect(await b.sync()).toMatchObject({ downloaded: 1, conflicts: 0, problems: [] });
+    expect(b.contents()).toEqual(["o", "v4"]);
   });
 
   test("respelled here while it was edited elsewhere: the edit arrives", async () => {

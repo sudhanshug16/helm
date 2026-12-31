@@ -375,6 +375,8 @@ function pruneEmptyParents(dir: string, rootDir: string): void {
 interface SyncBase {
   sha256: string;
   executable: boolean;
+  /** The Hub's version of the path. The Hub only counts up, unless it is put back to a backup. */
+  version: number;
   /** The file's name here, where its folder is spelled with other upper and lower case than on the Hub. */
   here?: string;
 }
@@ -431,7 +433,8 @@ function savePass(stateFile: string, state: SyncState, before: Record<string, Sy
     const now = state.files[path];
     if (JSON.stringify(now) === JSON.stringify(before[path])) continue;
     if (now) saved.files[path] = now;
-    else delete saved.files[path];
+    // Unless the other pass has agreed on it anew.
+    else if (JSON.stringify(saved.files[path]) === JSON.stringify(before[path])) delete saved.files[path];
   }
   for (const path of Object.keys(saved.hashes)) if (!scanned.has(path)) delete saved.hashes[path];
   Object.assign(saved.hashes, state.hashes);
@@ -485,7 +488,7 @@ export function buildConflictPath(relPosix: string, podTag: string, nowMs = Date
   return `${stem}.conflict-${tag}-${stamp}${ext}`;
 }
 
-type RemoteContent = Pick<HubSyncFileEntry, "mtimeMs" | "executable"> & { sha256: string };
+type RemoteContent = Pick<HubSyncFileEntry, "mtimeMs" | "executable" | "version"> & { sha256: string };
 
 /** Uploads and deletes name the version they replace (0: none) and throw `VersionConflictError` when the Hub has another. */
 export interface HubFileTransport {
@@ -529,8 +532,9 @@ const nameKey = (relPath: string) => relPath.normalize("NFC").toLowerCase();
  * Perform one deterministic 3-way (local vs remote vs last-synced base) sync pass between
  * `localDir` and Helm Hub's `namespace` store.
  *
- * Deleting and overwriting need proof: a file counts as deleted only when it was synced before with this Hub and account, the folder is still
- * the same one, and nothing is at its path; it is replaced only while it is what was looked at. A file that cannot be synced becomes a problem and doesn't stop the rest.
+ * Deleting and overwriting need proof: a file counts as deleted only when it was synced before with this Hub and account, neither the Hub was
+ * put back to a backup nor the folder replaced since, and nothing is at its path; it is replaced only while it is what was looked at. A file
+ * that cannot be synced becomes a problem and doesn't stop the rest.
  */
 export async function syncDirectoryWithHub(opts: {
   namespace: HubSyncFileNamespace;
@@ -586,6 +590,14 @@ export async function syncDirectoryWithHub(opts: {
       if (saved.hub !== hub) saveState(opts.stateFile, { ...saved, hub, files: byPath() });
     }
     const remoteMap = new Map(manifest.map((entry) => [entry.path, entry]));
+    const changedSince = (now: { sha256: string | null; executable: boolean | undefined }, prev: SyncBase | undefined) =>
+      !prev || now.sha256 !== prev.sha256 || (now.executable ?? prev.executable) !== prev.executable;
+    for (const [path, prev] of Object.entries(base)) {
+      // The Hub was put back to a backup from before this was agreed. What it has now is not a newer change, so nothing is agreed on.
+      const remote = remoteMap.get(path);
+      const version = remote?.version ?? 0; // the Hub remembers what is deleted, so a path it doesn't know is one it forgot
+      if (version < prev.version || (remote && version === prev.version && changedSince(remote, prev))) delete base[path];
+    }
 
     if (platform === "win32") {
       // Windows can't have every name, so a file may be here under another one. It is still the same file.
@@ -611,8 +623,6 @@ export async function syncDirectoryWithHub(opts: {
     };
     const requireSameFolder = () => { if (!opts.noLocalDeletes) requireFolder(localDir, state); };
     const isAlive = (remote: HubSyncFileEntry | undefined): remote is HubSyncFileEntry & { sha256: string } => !!remote && !remote.deleted && !!remote.sha256;
-    const changedSince = (now: { sha256: string; executable: boolean | undefined }, prev: SyncBase | undefined) =>
-      !prev || now.sha256 !== prev.sha256 || (now.executable ?? prev.executable) !== prev.executable;
     const isDeletedHere = (relPath: string, remote: HubSyncFileEntry | undefined) =>
       !opts.noLocalDeletes && !scan.files.has(relPath) && isAlive(remote) && !changedSince(remote, base[relPath]);
 
@@ -689,8 +699,7 @@ export async function syncDirectoryWithHub(opts: {
       }
       scan.files.delete(here);
       scan.files.set(path, { ...same, relPath: path });
-      const agreed = prev ?? base[here];
-      if (agreed) base[path] = agreed;
+      if (!prev && base[here]) base[path] = { ...base[here], version: 0 }; // each path has versions of its own
       delete base[here];
     }
 
@@ -724,15 +733,15 @@ export async function syncDirectoryWithHub(opts: {
       }
       return here;
     };
-    const agree = (relPath: string, { sha256, executable }: SyncBase) => {
+    const agree = (relPath: string, { sha256, executable, version }: SyncBase) => {
       const name = nameHere(relPath);
       const here = name.includes("/") ? `${folderHere(dirname(name))}${name.slice(name.lastIndexOf("/"))}` : name;
-      base[relPath] = { sha256, executable, ...(here !== name && { here }) };
+      base[relPath] = { sha256, executable, version, ...(here !== name && { here }) };
     };
 
     const push = async (relPath: string, file: LocalFile, expectedVersion: number, executable: boolean) => {
       const stored = await transport.uploadFile(namespace, { ...file, relPath, executable }, expectedVersion);
-      agree(relPath, { sha256: file.sha256, executable: stored.executable });
+      agree(relPath, { ...stored, sha256: file.sha256 });
       result.uploaded += 1;
     };
 
