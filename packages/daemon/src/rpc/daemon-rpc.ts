@@ -73,9 +73,9 @@ export const DaemonMethods = {
     if (!d.continuity.continueHere(p.runId)) throw new HelmError("conflict", "This run is not held still.");
     return {};
   }),
-  "power.sleeping": system(DaemonSystemMethods["power.sleeping"], (_p, d, ctx) => {
+  "power.sleeping": system(DaemonSystemMethods["power.sleeping"], async (_p, d, ctx) => {
     localOnly(ctx);
-    d.continuity.sleeping();
+    await d.continuity.sleeping();
     return {};
   }),
   "power.woke": system(DaemonSystemMethods["power.woke"], (_p, d, ctx) => {

@@ -110,6 +110,10 @@ export const RunPlacement = z.object({
 });
 export type RunPlacement = z.infer<typeof RunPlacement>;
 
+/** A computer that can work on chats, for lists: also one that only the Hub connects, which is no `PodNode` here. */
+export const RunComputer = z.object({ podId: PodId, online: z.boolean() });
+export type RunComputer = z.infer<typeof RunComputer>;
+
 type RunHold = Pick<RunHolder, "epoch" | "podId">;
 
 /**

@@ -7,6 +7,7 @@ import {
 import { ActiveRunBar } from "../components/ActiveRunBar";
 import { ChatPane } from "../components/ChatPane";
 import { LiveSessionRail } from "../components/LiveSessionRail";
+import { RunOnPicker } from "../components/RunOnPicker";
 import { groupTranscriptItems, ThreadMessages, ToolCallRow } from "../components/ThreadMessages";
 import { applyEvent, mergeRuns, useHelmStore, type HelmState } from "../store/useHelmStore";
 import { startDraftChat } from "../views/AgentsView";
@@ -49,10 +50,13 @@ const inBothThemes = (name: string, tests: () => void) => describe.each(["light"
   tests();
 });
 
+const PODS = [pod(laptop, "macbook"), pod(cloud, "cloud-pod"), pod(desk, "desk", "offline")];
+const computersOf = (pods: readonly PodNode[]) => pods.map(({ id, status }) => ({ podId: id, online: status === "online" }));
+
 /** This page belongs to the laptop. */
 const show = (patch: Partial<HelmState> = {}) => renderState({
   mode: "live", origin: "http://127.0.0.1:4242", connectedPodId: laptop, roles: [role], threads: [chat()], messages: { [threadId]: [] },
-  pods: [pod(laptop, "macbook"), pod(cloud, "cloud-pod"), pod(desk, "desk", "offline")], ...patch,
+  pods: PODS, computers: computersOf(patch.pods ?? PODS), ...patch,
 });
 const receive = (event: HelmStreamEvent) => act(async () => { useHelmStore.setState((state) => applyEvent(state, event)); });
 const text = (root: ParentNode, selector: string) => root.querySelector(selector)?.textContent;
@@ -86,7 +90,7 @@ inBothThemes("Run on", () => {
     await click(button(container, "Run on: Auto"));
     await press(container.querySelector("[role=menu]")!, "Escape");
     expect(container.querySelector("[role=menu]")).toBeNull();
-    await act(async () => useHelmStore.setState({ pods: [pod(laptop, "macbook")] }));
+    await act(async () => useHelmStore.setState({ computers: [{ podId: laptop, online: true }] }));
     expect(container.querySelector("[data-run-on]")).toBeNull();
   });
 
@@ -155,9 +159,21 @@ inBothThemes("What the chat says about computers", () => {
       expect(container.querySelector("[data-run-pause]")!.getAttribute("title")).toBe("This chat runs only on desk.");
       expect(container.querySelector("[data-continue-here]")).toBeNull();
     }
-    await receive({ type: "pod.status", podId: desk, status: "online" });
+    await receive({ type: "run.computers", computers: PODS.map(({ id }) => ({ podId: id, online: true })) });
     expect(document.querySelector("[data-run-pause]")).toBeNull();
     expect(document.body.textContent).toContain("Queued…");
+  });
+
+  test("a computer that only the Hub connects is offered and waited for like any other", async () => {
+    show({
+      pods: [pod(laptop, "macbook")], podNames: { [desk]: "desk" }, computers: [{ podId: laptop, online: true }, { podId: desk, online: false }],
+      runs: [run({ podId: desk, status: "queued" })],
+    });
+    const { container } = await dom.mount(<><ActiveRunBar threadId={threadId} docked /><RunPlacementSettings /><RunOnPicker onPick={() => {}} /></>);
+    expect(text(container, "[data-run-pause=waiting]")).toBe("Waiting for desk");
+    expect(text(container, `[data-computer="${desk}"]`)).toContain("Offline");
+    await click(button(container, "Run on: Auto"));
+    expect(items(container)).toContain("deskOffline");
   });
 
   test("checking after the computer woke up, with a way to go on here, until the pod says it is settled", async () => {
@@ -184,7 +200,7 @@ inBothThemes("What the chat says about computers", () => {
     const now = () => [text(container, `[data-session-run="${runId}"] [data-session-now]`), text(container, `[data-session-handoff="${other}"] [data-session-now]`)];
     expect(now()).toEqual(["Checking with your other computers…", "Waiting for desk"]);
     await receive({ type: "run.checking", runIds: [] });
-    await receive({ type: "pod.status", podId: desk, status: "online" });
+    await receive({ type: "run.computers", computers: PODS.map(({ id }) => ({ podId: id, online: true })) });
     expect(now()).toEqual(["Reading", "Thinking…"]);
   });
 

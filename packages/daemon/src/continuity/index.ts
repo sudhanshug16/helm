@@ -19,6 +19,7 @@ import {
   type RunCheckpoint,
   type RunClaimRequest,
   type RunClaimResponse,
+  type RunComputer,
   type RunHolder,
   type Thread,
 } from "@helm/protocol";
@@ -98,6 +99,10 @@ export class RunContinuity {
   private readonly given = new Map<string, RunCheckpoint>();
   private readonly goneSince = new Map<string, number>();
   private readonly triedSync = new Map<string, { state: string; at: number }>();
+  /** Pods that were online since this one started, by what the witnesses said. */
+  private readonly met = new Set<string>();
+  /** The computers clients know, as JSON. */
+  private announced?: string;
   private readonly unsubs: (() => void)[] = [];
   private timer?: ReturnType<typeof setInterval>;
   private nudgeTimer?: ReturnType<typeof setTimeout>;
@@ -145,7 +150,7 @@ export class RunContinuity {
       }),
       core.oplog.subscribe((entry, origin) => this.onOp(entry, origin)),
     );
-    core.setPodPicker((thread) => this.podFor(thread));
+    core.setRunPlaces({ pick: (thread) => this.podFor(thread), computers: () => this.computers() });
     this.recover();
     if (!loop) return;
     this.lastTick = Date.now();
@@ -163,7 +168,7 @@ export class RunContinuity {
     clearInterval(this.timer);
     clearTimeout(this.nudgeTimer);
     clearTimeout(this.pushTimer);
-    this.deps.core.setPodPicker(undefined);
+    this.deps.core.setRunPlaces(undefined);
     for (const unsub of this.unsubs.splice(0)) unsub();
     this.save();
     this.stopped = true;
@@ -261,21 +266,39 @@ export class RunContinuity {
 
   /** Pods that can take a turn now: this one, the ones it reaches, and the ones only the Hub reaches. */
   online(): string[] {
-    const registry = this.deps.core.listPods().pods.filter((pod) => pod.status !== "offline").map((pod) => pod.id);
+    const registry = this.deps.core.mesh.listPods().pods.filter((pod) => pod.status !== "offline").map((pod) => pod.id);
     return [...new Set([...this.witnesses.online(), ...registry.filter((podId) => !this.witnesses.gone(podId))])];
+  }
+
+  /** For lists: every computer this pod knows, also one that only the Hub connects and that sleeps now. */
+  private computers(): RunComputer[] {
+    const { core } = this.deps;
+    for (const podId of this.witnesses.online()) this.met.add(podId);
+    const online = new Set(this.online());
+    return [...new Set([...core.mesh.listPods().pods.map((pod) => pod.id as string), ...this.met])].map((podId) => ({ podId: podId as PodId, online: online.has(podId) }));
+  }
+
+  /** Tell the registry who is gone, and clients who came or went. */
+  private announceComputers(): void {
+    const { core, hub } = this.deps;
+    for (const { id, status } of core.mesh.listPods().pods) if (id !== core.podId && status !== "offline" && this.witnesses.gone(id)) core.podGone(id);
+    const computers = this.computers();
+    const state = JSON.stringify(computers);
+    if (this.announced !== undefined && this.announced !== state) hub.publish({ type: "run.computers", computers });
+    this.announced = state;
   }
 
   /* --------------------------------- sleep ---------------------------------- */
 
-  /** The Helm app: this computer is about to sleep. */
-  sleeping(): void {
+  /** The Helm app: this computer is about to sleep. Resolves when the others know, or do not answer in time. */
+  async sleeping(): Promise<void> {
     if (this.stopped || this.asleep) return;
     let end!: () => void;
     const over = new Promise<void>((done) => { end = done; });
     this.asleep = { ticks: 0, over, end };
     // Stopped first, then told: nobody may go on with a run while it still works here.
     this.holdAll();
-    void this.beat({ now: true });
+    await within(this.beat({ now: true }), LAST_WORDS_MS);
   }
 
   /** The Helm app: this computer woke up. */
@@ -541,6 +564,8 @@ export class RunContinuity {
       const { epoch, pod_id, status } = (entry.payload.fields ?? {}) as { epoch?: number; pod_id?: PodId; status?: AgentRun["status"] };
       this.witness.learn({ runId: entry.entityId as AgentRun["id"], epoch: epoch ?? 1, podId: pod_id ?? entry.podId }, status);
     }
+    // The agent changed: say with the next tick whether this pod can run it.
+    if (entry.payload.table === "agent_roles") this.lastHousekeeping = 0;
     if (origin !== "local" || !this.timer) return;
     this.pushTimer ??= setTimeout(() => {
       this.pushTimer = undefined;
@@ -608,7 +633,7 @@ export class RunContinuity {
   private async takeOver(): Promise<void> {
     if (this.stopped || this.asleep || this.held.size || !this.timer) return;
     const { core } = this.deps;
-    for (const { id } of core.listPods().pods) if (id !== core.podId && this.witnesses.gone(id)) core.podGone(id);
+    this.announceComputers();
     if (this.taking) return;
     this.taking = true;
     try {
@@ -664,7 +689,7 @@ export class RunContinuity {
     };
     if (!unchanged()) return false;
     const claim = { runId: run.id, podId: core.podId, epoch: Math.max(holder.epoch, run.epoch) + 1 };
-    const answer = await this.witnesses.claim(claim, holder.podId);
+    const answer = await this.witnesses.claim(claim);
     if (!answer?.ok || !unchanged()) return false;
     this.goneSince.delete(run.id);
     logger.info("going on with a turn of another computer", { area: "continuity", runId: run.id, from: holder.podId, epoch: claim.epoch, steps: checkpoint?.steps.length ?? 0 });

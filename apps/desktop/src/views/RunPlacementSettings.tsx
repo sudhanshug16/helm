@@ -8,14 +8,14 @@ import { useHelmStore } from "../store/useHelmStore";
 
 /** The order of computers for chats set to Auto, and for going on with a turn whose computer went to sleep. */
 export function RunPlacementSettings() {
-  const state = useHelmStore(useShallow(({ pods, podNames, podConfig, origin, connectedPodId, placement, notLoaded, call }) =>
-    ({ pods, podNames, podConfig, origin, connectedPodId, placement, notLoaded, call })));
-  const { pods, placement, call } = state;
+  const state = useHelmStore(useShallow(({ pods, podNames, computers, podConfig, origin, connectedPodId, placement, notLoaded, call }) =>
+    ({ pods, podNames, computers, podConfig, origin, connectedPodId, placement, notLoaded, call })));
+  const { computers, placement, call } = state;
   const saving = useAction();
-  if (pods.length < 2) return null;
+  if (computers.length < 2) return null;
 
-  const order = computerOrder(placement, pods.map((pod) => pod.id));
-  const shown = order.filter((item) => item === "here" || pods.some((pod) => pod.id === item));
+  const order = computerOrder(placement, computers.map((computer) => computer.podId));
+  const shown = order.filter((item) => item === "here" || computers.some((computer) => computer.podId === item));
   // Until the real order is here, saving would replace it with the standard one.
   const loaded = !state.notLoaded.includes("placement");
   const move = (item: string, by: -1 | 1) => void saving.run(async () => {

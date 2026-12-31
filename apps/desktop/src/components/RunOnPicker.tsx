@@ -9,19 +9,19 @@ import { cx, Dot, Spinner, useAction, useDismiss } from "./ui";
 
 /** Which computer runs this chat: Auto (the owner's order) or one of them. Nothing to choose with a single computer. */
 export function RunOnPicker({ value, onPick, disabled = false }: { value?: PodId; onPick: (podId: PodId | undefined) => unknown; disabled?: boolean }) {
-  const state = useHelmStore(useShallow(({ pods, podNames, podConfig, origin, connectedPodId, placement, openSettings }) =>
-    ({ pods, podNames, podConfig, origin, connectedPodId, placement, openSettings })));
-  const { pods, placement, connectedPodId } = state;
+  const state = useHelmStore(useShallow(({ pods, podNames, computers, podConfig, origin, connectedPodId, placement, openSettings }) =>
+    ({ pods, podNames, computers, podConfig, origin, connectedPodId, placement, openSettings })));
+  const { placement, connectedPodId } = state;
   const [open, setOpen] = useState(false);
   const root = useRef<HTMLDivElement>(null);
   const saving = useAction();
   useDismiss(root, open, setOpen);
-  if (pods.length < 2 && !value) return null;
+  if (state.computers.length < 2 && !value) return null;
 
-  const known = [...new Set([...pods.map((pod) => pod.id), ...(value ? [value] : [])])];
+  const known = [...new Set([...state.computers.map((computer) => computer.podId), ...(value ? [value] : [])])];
   const computers = computerOrder(placement, known).filter((id): id is PodId => id !== "here" && known.includes(id));
   const inText = (podId: string) => podMachineLabel(podId, state)!.label;
-  const away = (podId: PodId) => podAway(state, podId) || !pods.some((pod) => pod.id === podId);
+  const away = (podId: PodId) => podAway(state, podId);
   const next = pickPod(placement, computers.filter((podId) => !away(podId)), connectedPodId);
   const label = value ? computerName(value, state) : "Auto";
   const waits = value && `This chat runs only on ${inText(value)}. When that computer sleeps, the chat waits for it.`;

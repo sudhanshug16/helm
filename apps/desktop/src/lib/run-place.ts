@@ -17,11 +17,12 @@ export function moveComputer(order: RunPlacement["order"], shown: readonly strin
   return [...rest.slice(0, at), moving, ...rest.slice(at)];
 }
 
-export const podAway = (state: Pick<HelmState, "pods" | "connectedPodId">, podId: string): boolean =>
-  podId !== state.connectedPodId && state.pods.find((pod) => pod.id === podId)?.status === "offline";
+/** Nobody reaches this computer now. One the list does not name was not heard for long. */
+export const podAway = (state: Pick<HelmState, "computers" | "connectedPodId">, podId: string): boolean =>
+  podId !== state.connectedPodId && state.computers.length > 0 && !state.computers.some((computer) => computer.podId === podId && computer.online);
 
 /** Why nothing happens in this run now, when that is about computers. */
-export function runPause(state: Pick<HelmState, "pods" | "connectedPodId" | "checkingRuns" | "threads"> & PodLabelState, run: AgentRun | undefined): { checking: boolean; text: string; why: string } | undefined {
+export function runPause(state: Pick<HelmState, "computers" | "connectedPodId" | "checkingRuns" | "threads"> & PodLabelState, run: AgentRun | undefined): { checking: boolean; text: string; why: string } | undefined {
   if (!run || isTerminalRunStatus(run.status)) return undefined;
   if (state.checkingRuns.includes(run.id)) return { checking: true, text: "Checking with your other computers…", why: "One of them may have gone on with this while this computer slept." };
   if (!podAway(state, run.podId)) return undefined;

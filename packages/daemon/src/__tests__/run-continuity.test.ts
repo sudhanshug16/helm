@@ -48,8 +48,15 @@ async function pod(name: string, opts: PodOptions = {}): Promise<TestDaemon> {
   let self = "";
   const guarded = (async (input: Parameters<typeof fetch>[0], init?: RequestInit) => {
     const to = new URL(input instanceof Request ? input.url : String(input)).origin;
-    if (cutOff.has(self) || cutOff.has(to)) throw new Error("network is unreachable");
-    return fetch(input, init);
+    // A computer that sleeps refuses nothing: there is just no answer, until the caller gives up.
+    for (let slept = false; ; slept = true) {
+      if (!cutOff.has(self) && !cutOff.has(to)) {
+        if (slept) throw new Error("connection reset");
+        return fetch(input, init);
+      }
+      init?.signal?.throwIfAborted();
+      await Bun.sleep(20);
+    }
   }) as typeof fetch;
   const t = await startDaemon({
     script: opts.script,
@@ -410,6 +417,13 @@ describe("computers that only the Hub connects", () => {
     expect(letters).toEqual(["Ada"]);
   }, 30_000);
 
+  test("the others hear at once what a computer can run after the agent changed", async () => {
+    const [laptop, cloud] = await pair();
+    await Bun.sleep(300);
+    laptop.daemon.core.upsertRole({ role: { ...helmAgentTemplate(), modelConfig: ACP } });
+    await until(() => laptop.daemon.core.settings.get<{ harnesses: string[] }>(`run_pod.${podId(cloud)}`, { harnesses: [] }).harnesses.includes(`command:${process.execPath}`));
+  }, 20_000);
+
   test("a chat kept on the first computer of the owner's order runs there", async () => {
     const hub = await startHub("placement@example.com");
     closers.push(hub.stop);
@@ -417,9 +431,17 @@ describe("computers that only the Hub connects", () => {
     const cloud = await onHub(hub, "cloud", { script: [{ text: "from the cloud" }] });
     await until(() => phone.daemon.core.settings.get(`run_pod.${podId(cloud)}`, null) && phone.daemon.continuity.online().includes(podId(cloud)), 8_000);
     phone.daemon.core.setRunPlacement({ order: [podId(cloud), "here"] });
-    expect(phone.daemon.core.listPods().pods.map((p) => p.id)).not.toContain(podId(cloud));
+    // It is no pod here, but clients can still offer it, and say so when it sleeps.
+    const listed = () => phone.daemon.core.listPods();
+    expect(listed().pods.map((p) => p.id)).not.toContain(podId(cloud));
+    expect(listed()).toMatchObject({ podNames: { [podId(cloud)]: "cloud" }, computers: [{ podId: podId(phone), online: true }, { podId: podId(cloud), online: true }] });
     const { runId } = await say(phone, "Hello");
     await until(() => runOn(phone, runId)?.status === "completed");
     expect(runOn(phone, runId)).toMatchObject({ podId: podId(cloud), epoch: 1, summary: "from the cloud" });
+    const news: HelmStreamEvent[] = [];
+    phone.daemon.hub.subscribe(({ event }) => void news.push(event));
+    await cloud.rpc("power.sleeping");
+    await until(() => news.some((e) => e.type === "run.computers" && e.computers.some((c) => c.podId === podId(cloud) && !c.online)));
+    expect(listed().computers).toContainEqual({ podId: podId(cloud), online: false });
   }, 20_000);
 });

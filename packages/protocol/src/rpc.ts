@@ -111,7 +111,7 @@ import { Project, ProjectCreateInput, ProjectUpdateInput } from "./projects";
 import { Skill, SkillId, SkillSlug, SkillUpsertInput } from "./skills";
 import { BrowserCapability, BrowserTabInfo, PeerSyncProgress, PodNode, PodStatus } from "./mesh";
 import { QuietTimeConfig } from "./quiet-time";
-import { RunPlacement } from "./run-continuity";
+import { RunComputer, RunPlacement } from "./run-continuity";
 import { HabitId, HabitUpsertInput, UserHabit } from "./habits";
 import { InternalModelConfig, InternalModelConfigPatch, InternalModelMode } from "./internal-model";
 import { T3CodeConfig, T3CodeConfigPatch, T3CodeConnectInput, T3CodeStatus, T3CodeWatch } from "./t3-code";
@@ -1279,6 +1279,8 @@ export const RpcMethods = {
       pods: z.array(PodNode),
       /** Display names for all known pods (live mesh peers + replicated `mesh.pod.*` identities). */
       podNames: z.record(z.string(), z.string()).optional(),
+      /** Every computer of this account, with this one: the pods above, and those only the Hub connects. */
+      computers: z.array(RunComputer),
     }),
     "List known pods.",
   ),
@@ -1405,6 +1407,8 @@ export const HelmStreamEvent = z.discriminatedUnion("type", [
    * whole list; empty: none. Also sent to every new subscriber while there are any.
    */
   z.object({ type: z.literal("run.checking"), runIds: z.array(RunId) }),
+  /** A computer came or went. Always the whole list, as in `mesh.pods.list`. */
+  z.object({ type: z.literal("run.computers"), computers: z.array(RunComputer) }),
   z.object({ type: z.literal("memory.matter.updated"), matter: Matter }),
   z.object({ type: z.literal("event.received"), event: InboundEvent }),
   z.object({ type: z.literal("connector.status"), connectorId: ConnectorId, status: ConnectorStatus }),

@@ -167,10 +167,15 @@ export class Witnesses {
     return this.deps.own.podList().map((p) => ({ ...p, silentMs: Math.min(p.silentMs, awakeMs) }));
   }
 
-  /** Exchange ops with every witness within reach. */
+  /** Exchange ops with every witness that can answer. */
   async sync(): Promise<void> {
+    await Promise.all(this.answering().map((w) => w.sync().catch(() => undefined)));
+  }
+
+  /** Witnesses within reach. Not a pod that sleeps: it would keep everybody waiting until the request times out. */
+  private answering(): Witness[] {
     const reachable = new Set([...this.reachable()].map(([id]) => id));
-    await Promise.all(this.deps.targets().filter((w) => reachable.has(w.id)).map((w) => w.sync().catch(() => undefined)));
+    return this.deps.targets().filter((w) => reachable.has(w.id) && !(w.podId && this.gone(w.podId)));
   }
 
   /**
@@ -216,9 +221,8 @@ export class Witnesses {
    * Ask for a run: the Hub decides alone when it can be reached, else every other pod within reach and this one must
    * agree. Undefined: nobody could decide now, try again.
    */
-  async claim(hold: RunHolder, from: string): Promise<RunClaimResponse | undefined> {
-    const reachable = new Set([...this.reachable()].map(([id]) => id));
-    const targets = this.deps.targets().filter((w) => reachable.has(w.id) && w.podId !== from);
+  async claim(hold: RunHolder): Promise<RunClaimResponse | undefined> {
+    const targets = this.answering();
     const hub = targets.find((w) => w.id === "hub");
     for (const witness of hub ? [hub] : targets) {
       try {

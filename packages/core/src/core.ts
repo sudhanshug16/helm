@@ -16,6 +16,7 @@ import {
   REPLICATION_EVENT_LIMIT,
   RUN_PLACEMENT_SETTING_KEY,
   RunPlacement,
+  type RunComputer,
   type AgentId,
   type AgentRole,
   type AgentRun,
@@ -915,19 +916,19 @@ export class HelmCore {
   }
 
   /**
-   * Chooses the pod for a new run (installed by the daemon, which knows more than the registry: pods behind the Hub,
-   * who has the harness and the folder, who works on this chat now).
+   * Installed by the daemon, which knows more than the registry: pods behind the Hub, who has the harness and the
+   * folder, who works on this chat now. `pick` chooses the pod for a new run.
    */
-  private podPicker?: (thread: Thread) => PodId;
+  private runPlaces?: { pick: (thread: Thread) => PodId; computers: () => RunComputer[] };
 
-  setPodPicker(fn: ((thread: Thread) => PodId) | undefined): void {
-    this.podPicker = fn;
+  setRunPlaces(places: HelmCore["runPlaces"]): void {
+    this.runPlaces = places;
   }
 
   /** Where a new run of this chat goes: its own computer, even when that one is away, else the first one online in the owner's order. */
   private podForThread(threadId: string): PodId {
     const thread = this.threads.get(threadId);
-    if (thread && this.podPicker) return this.podPicker(thread);
+    if (thread && this.runPlaces) return this.runPlaces.pick(thread);
     const pinned = thread?.pinnedPodId;
     if (pinned) return pinned;
     const online = this.mesh.listPods().pods.filter((pod) => pod.status !== "offline").map((pod) => pod.id);
@@ -1242,8 +1243,9 @@ export class HelmCore {
     return undefined;
   }
 
-  listPods(): { pods: PodNode[]; podNames: Record<string, string> } {
-    return { pods: this.mesh.listPods().pods, podNames: this.podNames() };
+  listPods(): { pods: PodNode[]; podNames: Record<string, string>; computers: RunComputer[] } {
+    const { pods } = this.mesh.listPods();
+    return { pods, podNames: this.podNames(), computers: this.runPlaces?.computers() ?? pods.map((pod) => ({ podId: pod.id, online: pod.status !== "offline" })) };
   }
 
   /** Forget a peer pod from this pod's local registry (never this pod itself). */

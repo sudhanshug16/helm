@@ -25,7 +25,7 @@ function healthPod(name: string) {
     "system.health": () => ({ ok: true, podId, version: "test", protocolVersion: PROTOCOL_VERSION, uptimeSec: 1 }),
     "tasks.list": () => ({ items: [] }),
     "agents.list": () => ({ roles: [] }),
-    "mesh.pods.list": () => ({ pods: [node()] }),
+    "mesh.pods.list": () => ({ pods: [node()], computers: [] }),
   };
   const server = Bun.serve({
     hostname: "127.0.0.1",

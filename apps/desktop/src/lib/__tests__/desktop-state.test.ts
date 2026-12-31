@@ -103,7 +103,7 @@ function mockPod({ token, seedDefaults = false }: { token?: string; seedDefaults
       return { ok: true, link };
     },
     "runs.list": () => page([]),
-    "mesh.pods.list": () => ({ pods: [] }),
+    "mesh.pods.list": () => ({ pods: [], computers: [] }),
     "quietTime.get": () => ({ config: QuietTimeConfig.parse({}) }),
     "routing.rules.list": () => ({ rules: [] }),
     "connectors.list": () => ({ connectors: [] }),
