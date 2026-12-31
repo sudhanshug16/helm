@@ -15,6 +15,13 @@ import { mergeMessages, messageDetails, messagePage } from "../lib/tool-preview"
 
 type Row = { kind: "unsent"; key: string; entry: OutboxEntry } | { kind: "live"; key: string; live: LiveStream } | { kind: "message"; key: string; message: ThreadMessage };
 
+/** What the button of an unsent message does now. Offline, a waiting one can only wait. */
+function retryLabel(entry: OutboxEntry, online: boolean): string | undefined {
+  if (entry.state === "failed") return "Retry";
+  if (entry.state === "sending" || !online || !entry.triedPodUrl) return undefined;
+  return outbox.mayBeElsewhere(entry) ? "Send anyway" : "Send now";
+}
+
 /**
  * Live conversation for one thread on the canonical agent runtime: history from the phone's disk, then from the pod
  * (`threads.messages`), streaming bubble + live tool calls, run status with Stop (`runs.cancel`), Retry (`run.dispatch`),
@@ -207,7 +214,7 @@ export function ThreadConversation({ threadId, roleName, topContent, readOnly = 
             : <View style={{ paddingVertical: 32, alignItems: "center" }}><ActivityIndicator color={c.muted} /></View>
         }
         renderItem={({ item }) => item.kind === "unsent"
-          ? <UnsentMessage entry={item.entry} onRetry={() => outbox.retry(item.entry.id)} onDiscard={() => outbox.discard(item.entry.id)} />
+          ? <UnsentMessage entry={item.entry} retryLabel={retryLabel(item.entry, live)} onRetry={() => outbox.retry(item.entry.id)} onDiscard={() => outbox.discard(item.entry.id)} />
           : item.kind === "live"
           ? <LiveMessageBubble live={item.live} roleName={roleName} />
           : <MessageBubble message={item.message} roleName={item.message.authorType === "agent" ? roleName : undefined}

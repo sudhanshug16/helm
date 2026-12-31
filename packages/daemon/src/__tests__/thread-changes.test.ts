@@ -39,7 +39,7 @@ test("only the owner gets changes, and a cursor brings just what is new", async 
   const raw = await call("threads.changes", { cursor: first.cursor }, OWNER_TOKEN);
   expect(raw.headers.get("content-encoding")).toBe("gzip");
   const next = await changes({ cursor: first.cursor });
-  expect(next).toMatchObject({ full: false, more: false, behind: false });
+  expect(next).toMatchObject({ full: false, more: false, behind: {} });
   expect(next.messages.map((item) => item.id)).toEqual([message.id]);
   const cursor = await call("mesh.cursor", {}, OWNER_TOKEN);
   expect(((await cursor.json()) as { result: unknown }).result).toEqual({ cursor: next.cursor });

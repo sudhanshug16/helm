@@ -5,6 +5,7 @@ import { HubClient, redactSecrets } from "./hub/client";
 import { HubEventRouter } from "./hub/event-router";
 import { HubSyncRelay } from "./hub/sync-relay";
 import {
+  claimNewFile,
   DEFAULT_MAX_SYNC_FILE_BYTES,
   listWorkspaceDirectory,
   normalizeRelativePosixPath,
@@ -1780,6 +1781,7 @@ export class HelmDaemon {
       }
     });
 
+    // Only for new files: a phone's list of the folder can be old, and what it replaced would be gone on every machine.
     app.put("/api/files/content", async (c) => {
       if (!owner(c)) return unauthorized(c);
       const rawPath = c.req.query("path");
@@ -1791,7 +1793,13 @@ export class HelmDaemon {
       if (buf.byteLength > DEFAULT_MAX_SYNC_FILE_BYTES) {
         return c.json({ error: `File exceeds ${Math.round(DEFAULT_MAX_SYNC_FILE_BYTES / (1024 * 1024))} MiB limit` }, 413);
       }
-      await writeFileAtomicSafe(abs, buf, Date.now());
+      if (!claimNewFile(abs)) return c.json({ error: `${clean} already exists`, exists: true }, 409);
+      try {
+        await writeFileAtomicSafe(abs, buf, Date.now());
+      } catch (e) {
+        rmSync(abs, { force: true });
+        throw e;
+      }
       void this.hubSync.syncNow().catch(() => undefined);
       return c.json({ ok: true, path: clean, sizeBytes: buf.byteLength }, 201);
     });

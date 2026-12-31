@@ -387,7 +387,13 @@ export const MessageBubble = memo(function MessageBubble({ message, streaming = 
 });
 
 /** A message still on its way to a pod (`ChatOutbox`), with what the owner can do about it. */
-export function UnsentMessage({ entry, onRetry, onDiscard }: { entry: OutboxEntry; onRetry: () => void; onDiscard: () => void }) {
+export function UnsentMessage({ entry, retryLabel, onRetry, onDiscard }: {
+  entry: OutboxEntry;
+  /** Without one there is nothing to retry now. */
+  retryLabel?: string;
+  onRetry: () => void;
+  onDiscard: () => void;
+}) {
   const c = useThemeColors();
   const failed = entry.state === "failed";
   const status = failed ? "Not sent" : entry.state === "sending" ? "Sending…" : "Waiting to send";
@@ -399,7 +405,7 @@ export function UnsentMessage({ entry, onRetry, onDiscard }: { entry: OutboxEntr
       }} />
       <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "flex-end", alignItems: "center", gap: 8 }}>
         <Text accessibilityLiveRegion="polite" style={{ color: failed ? c.red : c.muted, fontSize: 12, flexShrink: 1 }}>{status}{entry.note ? ` · ${entry.note}` : ""}</Text>
-        {failed || (entry.triedPodUrl && entry.state === "waiting") ? <Button label={failed ? "Retry" : "Send now"} size="sm" onPress={onRetry} /> : null}
+        {retryLabel ? <Button label={retryLabel} size="sm" onPress={onRetry} /> : null}
         {entry.state !== "sending" ? <Button label="Discard" size="sm" tone="ghost" onPress={onDiscard} /> : null}
       </View>
     </View>

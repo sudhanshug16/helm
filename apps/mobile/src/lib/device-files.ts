@@ -4,6 +4,7 @@ import { getDocumentAsync } from "expo-document-picker";
 import { Directory, File, Paths } from "expo-file-system";
 import { FileSystemUploadType, uploadAsync, type FileSystemUploadOptions } from "expo-file-system/legacy";
 import { Platform, Share } from "react-native";
+import { freeName } from "./file-names";
 import type { LocalFile, OutboxFiles } from "./outbox";
 import { PodRpcError, type PodClient } from "./pod-client";
 
@@ -30,16 +31,29 @@ async function upload(pod: TransferPod, path: string, file: LocalFile, options: 
   } as FileSystemUploadOptions));
   const answer: unknown = (() => { try { return JSON.parse(body); } catch { return undefined; } })();
   if (status >= 200 && status < 300) return answer;
-  const error = (answer as { error?: unknown } | undefined)?.error;
+  const { error, exists } = (answer ?? {}) as { error?: unknown; exists?: unknown };
   const text = typeof error === "string" ? error : `Upload failed (HTTP ${status})`;
+  if (exists === true) throw new PodRpcError("conflict", text);
   throw status >= 400 && status < 500 && status !== 401 && status !== 408 && status !== 429 ? new PodRpcError("bad_request", text) : new Error(text);
 }
 
-/** Puts a file in the Cloud folder (`PUT /api/files/content`). */
-export async function uploadToCloud(pod: TransferPod, path: string, file: LocalFile): Promise<void> {
-  await upload(pod, `/api/files/content?path=${encodeURIComponent(path)}`, file, {
-    httpMethod: "PUT", uploadType: FileSystemUploadType.BINARY_CONTENT, headers: { "Content-Type": "application/octet-stream" },
-  });
+/**
+ * Puts a file in a Cloud folder (`PUT /api/files/content`) under its own name, or a similar one that is free. `taken` are
+ * the names known to be used, and gains this one. The pod refuses any other that exists, and the next is tried.
+ */
+export async function uploadToCloud(pod: TransferPod, dir: string, file: LocalFile, taken: Set<string>): Promise<void> {
+  for (;;) {
+    const name = freeName(file.name, taken);
+    taken.add(name);
+    try {
+      await upload(pod, `/api/files/content?path=${encodeURIComponent(dir ? `${dir}/${name}` : name)}`, file, {
+        httpMethod: "PUT", uploadType: FileSystemUploadType.BINARY_CONTENT, headers: { "Content-Type": "application/octet-stream" },
+      });
+      return;
+    } catch (error) {
+      if (!(error instanceof PodRpcError && error.code === "conflict")) throw error;
+    }
+  }
 }
 
 async function uploadAttachment(pod: TransferPod, file: LocalFile): Promise<Attachment> {

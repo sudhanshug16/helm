@@ -1,13 +1,17 @@
 /** The phone's catch-up against real cores: what it stores must end up as the pods have it, whichever pod answers. */
 import { afterEach, expect, test } from "bun:test";
-import { helmAgentTemplate, type HelmStreamEvent, type RpcInput, type RpcMethod } from "@helm/protocol";
+import { helmAgentTemplate, type HelmStreamEvent, type RpcInput, type RpcMethod, type RpcOutput } from "@helm/protocol";
 import { HelmCore, createRpcHandlers, dispatchRpc } from "../../../../packages/core/src/index";
 import { ChatStore, type Sql } from "../lib/chat-store";
 import { ChatSync } from "../lib/chat-sync";
 import { openSql } from "./helpers/sql";
 
 const open: HelmCore[] = [];
-afterEach(() => { for (const core of open.splice(0)) core.close(); });
+const realNow = Date.now;
+afterEach(() => {
+  Date.now = realNow;
+  for (const core of open.splice(0)) core.close();
+});
 function newCore() {
   const core = new HelmCore();
   open.push(core);
@@ -23,7 +27,7 @@ function phone(core: HelmCore, sql: Sql | undefined = openSql()) {
   const listeners = new Set<() => void>();
   const events = new Set<(event: HelmStreamEvent) => void>();
   const calls: { method: string; params: unknown }[] = [];
-  const hooks: { onReply?: (method: string) => void } = {};
+  const hooks: { onReply?: (method: string) => void; onPage?: (page: RpcOutput<"threads.changes">) => void } = {};
   const pod = {
     getSnapshot: () => snapshot,
     subscribe: (listener: () => void) => { listeners.add(listener); return () => { listeners.delete(listener); }; },
@@ -34,6 +38,7 @@ function phone(core: HelmCore, sql: Sql | undefined = openSql()) {
       const reply = await dispatchRpc(createRpcHandlers(current), { id: "1", method, params });
       hooks.onReply?.(method);
       if (!reply.ok) throw new Error(reply.error.message);
+      if (method === "threads.changes") hooks.onPage?.(reply.result as RpcOutput<"threads.changes">);
       return reply.result;
     },
   };
@@ -120,6 +125,44 @@ test("a pod that is behind still brings its news, and once it caught up the chat
   expect(t.store.thread(thread.id)).toMatchObject({ title: "New title", unreadCount: 1 });
   expect(t.store.thread(thread.id)).toEqual(cloud.getThread(thread.id)!);
   expect(t.store.cursor()).toEqual(cloud.getSyncCursor());
+});
+
+test("changes no pod has any more: nothing is downloaded twice meanwhile, and after a day the phone goes on without them", async () => {
+  const [laptop, cloud] = [newCore(), newCore()];
+  const thread = laptop.createThread({ title: "Shared", kind: "side_chat" });
+  mesh(laptop, cloud);
+  const sql = openSql();
+  // Written on the laptop just before it is gone for good.
+  const lost = say(laptop, thread.id, "only on the laptop");
+  await phone(laptop, sql).catchUp();
+  const start = Date.now();
+  /** The app starts, after ten more messages. Returns how many it downloads. */
+  const launch = async (hours: number) => {
+    Date.now = () => start + hours * 3_600_000;
+    for (let i = 0; i < 10; i++) say(cloud, thread.id, `${hours} ${i}`);
+    const t = phone(cloud, sql);
+    let messages = 0;
+    t.hooks.onPage = (page) => { messages += page.messages.length; };
+    await t.catchUp();
+    return messages;
+  };
+  expect([await launch(1), await launch(2), await launch(3)]).toEqual([10, 10, 10]);
+  // Once more everything since then, now as the cloud has it.
+  await launch(26);
+  const { store } = phone(cloud, sql);
+  expect(store.cursor()).toEqual(cloud.getSyncCursor());
+  expect(store.thread(thread.id)).toEqual(cloud.getThread(thread.id)!);
+  expect(store.messages(thread.id, 100)).toHaveLength(41);
+  expect(await launch(27)).toBe(10);
+  expect(store.cursor()).toEqual(cloud.getSyncCursor());
+
+  // The laptop was only away: what it had comes again, in the right state.
+  mesh(laptop, cloud);
+  const back = phone(cloud, sql);
+  await back.catchUp();
+  expect(back.store.cursor()).toEqual(cloud.getSyncCursor());
+  expect(back.store.thread(thread.id)).toEqual(cloud.getThread(thread.id)!);
+  expect(back.store.messages(thread.id, 100).map((message) => message.id)).toContain(lost.id);
 });
 
 test("a pod of another mesh replaces every chat", async () => {

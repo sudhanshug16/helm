@@ -9,11 +9,15 @@ const splitName = (name: string) => /^(.+?)(\.[^.]+)?$/.exec(name)!;
 
 export const mimeTypeOf = (name: string): string => TYPES[splitName(name)[2]?.slice(1).toLowerCase() ?? ""] ?? "application/octet-stream";
 
-/** `name`, or "name (2).ext" when the folder has it already: uploading never replaces a file. */
-export function freeName(name: string, taken: ReadonlySet<string>): string {
+/** Macs treat names as the same that differ only in case or in how an accent is stored. */
+const sameName = (name: string) => name.normalize("NFC").toLowerCase();
+
+/** `name`, or "name (2).ext" when the folder has it already. */
+export function freeName(name: string, taken: Iterable<string>): string {
+  const used = new Set([...taken].map(sameName));
   const [, base, extension = ""] = splitName(name);
   for (let count = 1; ; count++) {
     const free = count === 1 ? name : `${base} (${count})${extension}`;
-    if (!taken.has(free)) return free;
+    if (!used.has(sameName(free))) return free;
   }
 }

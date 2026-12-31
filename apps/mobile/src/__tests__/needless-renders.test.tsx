@@ -34,7 +34,7 @@ beforeEach(async () => {
     "secrets.requests.list": () => ({ items: [] }),
     "runs.list": () => ({ items: [] }),
     "tasks.list": () => ({ items: [], counts: {} }),
-    "threads.changes": () => ({ full: true, threads: [trip], messages: [], runs: [], cursor: { pod_a: 1 }, more: false, behind: false }),
+    "threads.changes": () => ({ full: true, threads: [trip], messages: [], runs: [], cursor: { pod_a: 1 }, more: false, behind: {} }),
     "threads.messages": () => ({ items: [] }),
     "studio.list": () => ({ items: [{
       id: "app_12345678", slug: "notes", name: "Notes", description: "", icon: "N", updatedAt: at, createdAt: at,

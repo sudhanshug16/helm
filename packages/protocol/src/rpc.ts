@@ -1129,8 +1129,11 @@ export const RpcMethods = {
       /** What the client holds once it stored this page. */
       cursor: SyncCursor,
       more: z.boolean(),
-      /** This pod lacks something the client already has, so a thread or run here can be older than the client's copy. */
-      behind: z.boolean(),
+      /**
+       * Pods whose op log this pod has less of than the cursor says, with how much it has. When there are any, a thread or
+       * run here can be older than the client's copy.
+       */
+      behind: SyncCursor,
     }),
     "Threads, messages and runs changed since a cursor, in pages. The cursor counts op log entries per pod, so it stays valid across restarts and on every pod of the mesh. Without one: the newest threads and runs, whose messages `threads.messages` has.",
   ),

@@ -1,4 +1,4 @@
-import type { AgentRun, HelmStreamEvent, RpcInput, RpcMethod, RpcOutput, SyncCursor, ThreadStatus } from "@helm/protocol";
+import type { AgentRun, HelmStreamEvent, RpcInput, RpcMethod, RpcOutput, ThreadStatus } from "@helm/protocol";
 import type { ChatStore } from "./chat-store";
 import type { PodClient } from "./pod-client";
 import type { StreamPod } from "./stream-store";
@@ -7,6 +7,8 @@ import { TOOL_BUDGET_CHARS, TOOL_PREVIEW_REQUEST_CHARS, messagePage } from "./to
 type SyncPod = Pick<PodClient, "getSnapshot" | "subscribe" | "onEvent" | "rpc" | "callSystem">;
 /** Read chats whose messages are downloaded ahead, so they open offline too. Unread ones always are. */
 const RECENT_CHATS = 20;
+/** How long the phone waits for pods to catch up with it, before it takes what they have: see `pull`. */
+const WAIT_FOR_PODS_MS = 24 * 60 * 60_000;
 
 /**
  * Keeps `ChatStore` up to date: live events while connected, and after any gap whatever changed since the stored cursor.
@@ -16,8 +18,6 @@ export class ChatSync implements StreamPod {
   private running?: Promise<void>;
   /** Asked for again while `running`: what prompted that may be missing from its answer. */
   private next?: Promise<void>;
-  /** How far this phone got on a pod that lacks something the phone has. Never stored: see `pull`. */
-  private ahead?: { revision: number; cursor: SyncCursor };
   private behind = false;
   private prefetching = false;
   private off?: () => void;
@@ -90,25 +90,31 @@ export class ChatSync implements StreamPod {
   }
 
   /**
-   * A pod that is `behind` sends threads without the changes it lacks. The phone takes what it can, but does not store
-   * that it has them: once that pod caught up, the same changes come again, complete.
+   * A pod that is `behind` sends threads without the changes it lacks. The phone takes what it can and continues from
+   * there (`ahead`), but its cursor stays: once a pod has everything, the same changes come again, complete.
+   *
+   * No pod ever may, when the machine that made a change is gone. After `WAIT_FOR_PODS_MS` the cursor therefore goes back
+   * to what the pod does have, which brings the rest as that pod has it. Should the missing changes turn up after all,
+   * they are new to that cursor and come too.
    */
   private async pull(): Promise<void> {
     const { revision } = this.pod.getSnapshot();
-    if (this.ahead?.revision !== revision) this.ahead = undefined;
     for (let more = true; more;) {
-      const cursor = this.ahead?.cursor ?? this.store.cursor();
+      const ahead = this.store.ahead();
+      const cursor = ahead?.cursor ?? this.store.cursor();
       const page = await this.pod.rpc("threads.changes", {
         ...(cursor && { cursor }), toolPreviewChars: TOOL_PREVIEW_REQUEST_CHARS, toolBudgetChars: TOOL_BUDGET_CHARS,
       });
       if (this.pod.getSnapshot().revision !== revision) return;
-      this.behind = page.behind;
-      if (!page.behind && this.ahead) {
-        this.ahead = undefined;
+      const behind = Object.keys(page.behind).length > 0;
+      if (ahead && (!behind || Date.now() - ahead.since >= WAIT_FOR_PODS_MS)) {
+        this.store.settle(page.behind);
         continue;
       }
-      this.store.save(page, { behind: page.behind, replace: page.full, ...(!page.behind && { cursor: page.cursor }) });
-      if (page.behind) this.ahead = { revision, cursor: page.cursor };
+      this.behind = behind;
+      this.store.save(page, {
+        behind, replace: page.full, ...(behind ? { ahead: { cursor: page.cursor, since: ahead?.since ?? Date.now() } } : { cursor: page.cursor }),
+      });
       this.onRuns(page.runs.filter((run) => this.store.run(run.threadId)?.id === run.id));
       more = page.more;
     }

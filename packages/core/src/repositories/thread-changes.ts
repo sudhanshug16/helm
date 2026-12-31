@@ -9,7 +9,7 @@ export interface ThreadChanges {
   runs: AgentRun[];
   cursor: SyncCursor;
   more: boolean;
-  behind: boolean;
+  behind: SyncCursor;
 }
 
 /** Threads of each status in an answer without a usable cursor. Older ones come when they change. */
@@ -53,7 +53,7 @@ export function threadChanges(core: HelmCore, q: { cursor?: SyncCursor; limit: n
     full: false,
     threads: [...threads.values()], messages: [...messages.values()], runs: [...runs.values()],
     ...walked,
-    behind: Object.entries(cursor).some(([podId, seq]) => seq > (own[podId] ?? 0)),
+    behind: Object.fromEntries(Object.entries(cursor).filter(([podId, seq]) => seq > (own[podId] ?? 0)).map(([podId]) => [podId, own[podId] ?? 0])),
   };
 }
 
@@ -63,6 +63,6 @@ function newest(core: HelmCore, cursor: SyncCursor): ThreadChanges {
   const listed = new Set(threads.map((thread) => thread.id));
   return {
     full: true, threads, messages: [], runs: [...runs.values()].filter((run) => listed.has(run.threadId)),
-    cursor, more: false, behind: false,
+    cursor, more: false, behind: {},
   };
 }

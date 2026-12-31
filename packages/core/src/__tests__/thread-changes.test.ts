@@ -46,7 +46,7 @@ test("without a cursor: the newest threads and runs, then only what changed", as
   expect(first).toMatchObject({ full: true, more: false, messages: [] });
   expect(ids(first.threads)).toEqual(expect.arrayContaining([quiet.id, busy.id]));
 
-  expect(await changes(core, { cursor: first.cursor })).toMatchObject({ full: false, threads: [], messages: [], runs: [], more: false, behind: false });
+  expect(await changes(core, { cursor: first.cursor })).toMatchObject({ full: false, threads: [], messages: [], runs: [], more: false, behind: {} });
 
   const message = say(core, busy.id, "after");
   const run = core.startRun({ agentId: core.getDefaultRoleId()!, threadId: busy.id });
@@ -97,15 +97,16 @@ test("a cursor survives a restart, and means the same on another pod of the mesh
 
   const two = say(b, thread.id, "two");
   const onB = await changes(b, { cursor });
-  expect(onB).toMatchObject({ full: false, behind: false });
+  expect(onB).toMatchObject({ full: false, behind: {} });
   expect(ids(onB.messages)).toEqual([two.id]);
 
   // `a` has not heard of "two" yet: it says so, and does not take it out of the client's cursor.
   const onA = await changes(a, { cursor: onB.cursor });
-  expect(onA).toMatchObject({ full: false, messages: [], behind: true });
+  expect(onA).toMatchObject({ full: false, messages: [] });
+  expect(onA.behind).toEqual({ [b.podId]: a.getSyncCursor()[b.podId]! });
   expect(onA.cursor[b.podId]).toBe(onB.cursor[b.podId]!);
   syncPair(a, b);
-  expect(await changes(a, { cursor: onB.cursor })).toMatchObject({ behind: false });
+  expect((await changes(a, { cursor: onB.cursor })).behind).toEqual({});
 });
 
 test("a cursor from another mesh starts over", async () => {

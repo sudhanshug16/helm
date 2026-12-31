@@ -1,8 +1,10 @@
 import { createHash } from "node:crypto";
 import {
+  closeSync,
   existsSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
   renameSync,
@@ -137,6 +139,18 @@ export async function writeFileAtomicSafe(destPath: string, bytes: Uint8Array, m
     } catch {
       /* best effort */
     }
+  }
+}
+
+/** Takes a name for a new file, by creating it empty. False when the disk has that name, in any spelling it treats as the same. */
+export function claimNewFile(path: string): boolean {
+  mkdirSync(dirname(path), { recursive: true });
+  try {
+    closeSync(openSync(path, "wx"));
+    return true;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "EEXIST") return false;
+    throw err;
   }
 }
 

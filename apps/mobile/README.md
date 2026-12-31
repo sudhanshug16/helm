@@ -16,7 +16,7 @@ The workspace uses HTTPS for public origins and accepts HTTP on private IPv4 LAN
 ## Chats on the phone
 
 - `src/lib/chat-store.ts` keeps threads, messages, each thread's last run and unsent messages in SQLite (`expo-sqlite`; a browser keeps nothing). Messages leave the phone after 60 days.
-- `src/lib/chat-sync.ts` asks `threads.changes` for what is new on every connect and return to the app. Its cursor counts op log entries per pod, so it survives restarts and works on every pod of the mesh. Then it downloads the messages of unread and recent chats.
+- `src/lib/chat-sync.ts` asks `threads.changes` for what is new on every connect and return to the app. Its cursor counts op log entries per pod, so it survives restarts and works on every pod of the mesh. It does not move while the pod lacks something the phone has, for at most a day: the machine that made the change may be gone. Then it downloads the messages of unread and recent chats.
 - `src/lib/outbox.ts` sends chat messages, and keeps them on disk until a pod has them. A message keeps its id on every attempt, and one that a pod may already have is not sent to another pod unless the owner says so.
 - `src/lib/pod-choice.ts` picks the pod that stands in while the chosen one is unreachable: the one with the newest data. `PodClient` goes back when the chosen pod has everything the phone has, or has answered for two minutes.
-- `src/lib/device-files.ts` picks, uploads and saves files. On Android the owner picks the folder for saved files once.
+- `src/lib/device-files.ts` picks, uploads and saves files. An upload never replaces a file: the pod refuses a name that exists, and the phone tries the next one. On Android the owner picks the folder for saved files once.

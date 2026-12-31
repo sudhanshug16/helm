@@ -39,6 +39,8 @@ export interface ChatRows {
   runs?: readonly AgentRun[];
 }
 
+export interface Ahead { cursor: SyncCursor; since: number }
+
 /** Chats on the phone's disk: threads, messages, the last run of each thread, how far they are synced, and unsent messages. */
 export class ChatStore {
   private readonly sql: Sql;
@@ -60,10 +62,32 @@ export class ChatStore {
   }
 
   /**
+   * How far the phone got on pods that lacked something it has, and since when it has had to (ms). `cursor` stays where it
+   * was meanwhile: see `ChatSync`.
+   */
+  ahead(): Ahead | undefined {
+    const row = this.sql.all<{ value: string }>("SELECT value FROM meta WHERE key = 'ahead'")[0];
+    return row && JSON.parse(row.value) as Ahead;
+  }
+
+  /** Forgets `ahead`, and with it whatever the phone holds beyond `behind`, so that it comes again. */
+  settle(behind: SyncCursor): void {
+    const cursor = Object.fromEntries(Object.entries(this.cursor() ?? {}).map(([podId, seq]) => [podId, Math.min(seq, behind[podId] ?? seq)]));
+    this.sql.tx(() => {
+      this.sql.run("DELETE FROM meta WHERE key = 'ahead'", []);
+      this.setMeta("cursor", cursor);
+    });
+  }
+
+  private setMeta(key: "cursor" | "ahead", value: SyncCursor | Ahead) {
+    this.sql.run("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", [key, JSON.stringify(value)]);
+  }
+
+  /**
    * Stores rows and, with them, how far they bring the phone. `replace` first drops every chat. `behind`: the rows come
    * from a pod that lacks something the phone has, so a thread it last saw earlier than the phone did is not taken.
    */
-  save(rows: ChatRows, { cursor, replace, behind }: { cursor?: SyncCursor; replace?: boolean; behind?: boolean } = {}): void {
+  save(rows: ChatRows, { cursor, ahead, replace, behind }: { cursor?: SyncCursor; ahead?: Ahead; replace?: boolean; behind?: boolean } = {}): void {
     this.sql.tx(() => {
       if (replace) this.dropChats();
       for (const thread of rows.threads ?? []) {
@@ -84,7 +108,8 @@ export class ChatStore {
           this.sql.run("INSERT OR REPLACE INTO runs (thread_id, json) VALUES (?, ?)", [run.threadId, JSON.stringify(run)]);
         }
       }
-      if (cursor) this.sql.run("INSERT OR REPLACE INTO meta (key, value) VALUES ('cursor', ?)", [JSON.stringify(cursor)]);
+      if (cursor) this.setMeta("cursor", cursor);
+      if (ahead) this.setMeta("ahead", ahead);
     });
   }
 

@@ -90,9 +90,20 @@ export class ChatOutbox {
     return entry;
   }
 
-  /** Sends a failed message again, or one that waits for a pod it may have reached: the owner decides that it did not. */
+  /** Whether another pod than the connected one may have this message. Then `retry` sends it here too. */
+  mayBeElsewhere({ triedPodUrl }: OutboxEntry): boolean {
+    return triedPodUrl !== undefined && triedPodUrl !== this.pod.getSnapshot().url && this.pod.getPods().some((pod) => pod.url === triedPodUrl);
+  }
+
+  /**
+   * Sends a failed or waiting message now. One that another pod may have goes to this pod as well, because the owner
+   * decides that the other does not have it. That needs a pod to answer: offline there is nothing to decide yet.
+   */
   retry(id: MessageId) {
-    this.patch(id, { state: "waiting", triedPodUrl: undefined, note: undefined });
+    const entry = this.entries.find((candidate) => candidate.id === id);
+    if (!entry || entry.state === "sending") return;
+    const sendHere = this.pod.getSnapshot().state === "online" && this.mayBeElsewhere(entry);
+    this.patch(id, { state: "waiting", note: undefined, ...(sendHere && { triedPodUrl: undefined }) });
     this.pausedUntil = 0;
     void this.flush();
   }
@@ -144,7 +155,7 @@ export class ChatOutbox {
   private async attempt(entry: OutboxEntry): Promise<boolean> {
     const { id, threadId, content, targetPodId } = entry;
     const { url } = this.pod.getSnapshot();
-    const triedElsewhere = entry.triedPodUrl !== undefined && entry.triedPodUrl !== url && this.pod.getPods().some((pod) => pod.url === entry.triedPodUrl);
+    const triedElsewhere = this.mayBeElsewhere(entry);
     try {
       if (triedElsewhere) {
         const { message } = await this.pod.rpc("threads.message", { threadId, messageId: id });

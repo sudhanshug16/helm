@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Pressable, RefreshControl, ScrollView, Share, Text, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import type { HubFleetSyncStatus, WorkspaceFileEntry } from "@helm/protocol";
@@ -6,14 +6,26 @@ import {
   BackHeader, Banner, Button, Chip, Feedback, Field, ModalSheet, Panel, monoFont, useUi,
 } from "../src/components/ui";
 import { canUseFiles, pickFiles, saveToPhone, uploadToCloud } from "../src/lib/device-files";
-import { freeName, mimeTypeOf } from "../src/lib/file-names";
+import { mimeTypeOf } from "../src/lib/file-names";
 import { errorText, usePods } from "../src/lib/helm";
+import type { PodClient } from "../src/lib/pod-client";
 import { useThemeColors } from "../src/lib/theme";
 
 function formatBytes(n: number): string {
   if (n < 1024) return `${n} B`;
   if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
   return `${(n / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+async function listFolder(pod: PodClient, dir: string): Promise<WorkspaceFileEntry[]> {
+  const settings = pod.getSettings();
+  if (!settings) return [];
+  const res = await fetch(`${settings.url}/api/files/list${dir ? `?path=${encodeURIComponent(dir)}` : ""}`, {
+    headers: { authorization: `Bearer ${settings.token}` },
+  });
+  const json = (await res.json()) as { entries?: WorkspaceFileEntry[]; error?: string };
+  if (!res.ok) throw new Error(json.error ?? `HTTP ${res.status}`);
+  return Array.isArray(json.entries) ? json.entries : [];
 }
 
 export default function CloudFilesScreen() {
@@ -23,7 +35,11 @@ export default function CloudFilesScreen() {
   const online = connection.state === "online";
 
   const [dir, setDir] = useState("");
-  const [entries, setEntries] = useState<WorkspaceFileEntry[]>([]);
+  /** The folder on screen. A list of another one, which arrives late, is dropped. */
+  const shownDir = useRef(dir);
+  shownDir.current = dir;
+  const [listing, setListing] = useState<{ dir: string; entries: WorkspaceFileEntry[] }>({ dir, entries: [] });
+  const entries = listing.dir === dir ? listing.entries : [];
   const [fleetStatus, setFleetStatus] = useState<HubFleetSyncStatus | null>(null);
   const [loading, setLoading] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
@@ -35,23 +51,17 @@ export default function CloudFilesScreen() {
   const [confirmDelete, setConfirmDelete] = useState<string>();
 
   const loadDir = useCallback(async (targetDir: string) => {
-    const settings = pod.getSettings();
-    if (!settings) return;
     setLoading(true);
     try {
-      const qs = targetDir ? `?path=${encodeURIComponent(targetDir)}` : "";
-      const res = await fetch(`${settings.url}/api/files/list${qs}`, {
-        headers: { authorization: `Bearer ${settings.token}` },
-      });
-      const json = (await res.json()) as { entries?: WorkspaceFileEntry[]; error?: string };
-      if (!res.ok) throw new Error(json.error ?? `HTTP ${res.status}`);
-      setEntries(Array.isArray(json.entries) ? json.entries : []);
+      const listed = await listFolder(pod, targetDir);
+      if (shownDir.current !== targetDir) return;
+      setListing({ dir: targetDir, entries: listed });
       setFeedback(undefined);
       void pod.callSystem("hub.sync.fleetStatus", {}).then((st) => setFleetStatus(st)).catch(() => undefined);
     } catch (err) {
-      setFeedback({ text: errorText(err), error: true });
+      if (shownDir.current === targetDir) setFeedback({ text: errorText(err), error: true });
     } finally {
-      setLoading(false);
+      if (shownDir.current === targetDir) setLoading(false);
     }
   }, [pod]);
 
@@ -100,17 +110,15 @@ export default function CloudFilesScreen() {
     setBusy(kind);
     try {
       const files = await pickFiles(kind);
-      const taken = new Set(entries.map((entry) => entry.name));
+      if (!files.length) return;
+      // Not the list on screen, which can be as old as the picker was open.
+      const taken = new Set((await listFolder(pod, dir)).map((entry) => entry.name));
       for (const [index, file] of files.entries()) {
         setFeedback({ text: `Uploading ${index + 1} of ${files.length}: ${file.name}` });
-        const name = freeName(file.name, taken);
-        await uploadToCloud(pod, dir ? `${dir}/${name}` : name, file);
-        taken.add(name);
+        await uploadToCloud(pod, dir, file, taken);
       }
-      if (files.length) {
-        await loadDir(dir);
-        setFeedback({ text: `Uploaded ${files.length} file${files.length === 1 ? "" : "s"}` });
-      }
+      await loadDir(dir);
+      setFeedback({ text: `Uploaded ${files.length} file${files.length === 1 ? "" : "s"}` });
     } catch (err) {
       setFeedback({ text: errorText(err), error: true });
     } finally {
@@ -227,8 +235,8 @@ export default function CloudFilesScreen() {
               <View style={s.actions}>
                 {canUseFiles ? <Button size="sm" tone="primary" label="Upload photos" loading={busy === "photos"} onPress={() => void uploadPicked("photos")} /> : null}
                 {canUseFiles ? <Button size="sm" tone="primary" label="Upload files" loading={busy === "files"} onPress={() => void uploadPicked("files")} /> : null}
-                <Button size="sm" label="+ New note" onPress={() => { setNameInput(""); setBodyInput(""); setCreating("file"); }} />
-                <Button size="sm" label="+ Folder" onPress={() => { setNameInput(""); setCreating("folder"); }} />
+                <Button size="sm" label="+ New note" onPress={() => { setNameInput(""); setBodyInput(""); setFeedback(undefined); setCreating("file"); }} />
+                <Button size="sm" label="+ Folder" onPress={() => { setNameInput(""); setFeedback(undefined); setCreating("folder"); }} />
                 <Button size="sm" label="Sync now" loading={busy === "sync"} onPress={() => void syncNow()} />
               </View>
               {fleetStatus ? (
@@ -299,6 +307,7 @@ export default function CloudFilesScreen() {
           </View>
         )}
       >
+        {feedback?.error ? <Feedback {...feedback} /> : null}
         <Field label={creating === "folder" ? "Folder name" : "File name"} placeholder={creating === "folder" ? "reports" : "note.md"}
           value={nameInput} onChangeText={setNameInput} autoCapitalize="none" autoCorrect={false} />
         {creating === "file" ? (

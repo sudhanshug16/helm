@@ -138,6 +138,31 @@ test("another pod takes over: a message the first one may have is not sent there
   expect(t.outbox.getEntries()).toEqual([]);
 });
 
+test("retrying while no other pod answers never sends to two pods", async () => {
+  const t = setup();
+  t.world.answer = "lost";
+  const { id } = t.outbox.send({ threadId, content: "one" });
+  await settle();
+  // To the same pod: at once, and still known to be there.
+  t.outbox.retry(id);
+  await settle();
+  expect(t.sends.map((send) => send.url)).toEqual([LAPTOP, LAPTOP]);
+  expect(t.outbox.getEntries()).toMatchObject([{ state: "waiting", triedPodUrl: LAPTOP }]);
+  t.world.answer = undefined;
+  // Offline, and while the phone still looks whether the next pod answers.
+  for (const next of [{ state: "offline" }, { state: "checking", url: CLOUD }]) {
+    await t.set(next);
+    t.outbox.retry(id);
+    await settle();
+  }
+  await t.set({ state: "online" });
+  await t.set({});
+  expect(t.sends).toHaveLength(2);
+  expect(t.stored.get(CLOUD)!.size).toBe(0);
+  expect(t.outbox.getEntries()).toMatchObject([{ state: "waiting", triedPodUrl: LAPTOP }]);
+  expect(t.outbox.mayBeElsewhere(t.outbox.getEntries()[0]!)).toBe(true);
+});
+
 test("the owner can send it anyway, and a pod that was removed holds nothing back", async () => {
   for (const release of [(t: ReturnType<typeof setup>, id: MessageId) => t.outbox.retry(id), (t: ReturnType<typeof setup>) => { t.world.saved = [CLOUD]; }]) {
     const t = setup();

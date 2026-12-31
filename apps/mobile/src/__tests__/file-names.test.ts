@@ -7,6 +7,9 @@ test("an upload never takes the name of a file that is already there", () => {
   expect(freeName("notes", taken)).toBe("notes (2)");
   expect(freeName(".env", taken)).toBe(".env (2)");
   expect(freeName("new.tar.gz", taken)).toBe("new.tar.gz");
+  // One file on a Mac.
+  expect(freeName("img.JPG", taken)).toBe("img (3).JPG");
+  expect(freeName("caf\u00e9.txt", ["cafe\u0301.txt"])).toBe("caf\u00e9 (2).txt");
 });
 
 test("saved files get a type the system knows", () => {
