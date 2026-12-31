@@ -201,7 +201,7 @@ describe("Hub Sync Relay (OpLog + encrypted secrets + workspace/attachment files
 
     // Manifest separates workspace and attachments namespaces.
     const wsManifest = (await (
-      await hub.fetch(new Request("http://hub.local/api/sync/files/manifest?namespace=workspace", { headers: { authorization: `Bearer ${alice.apiKey.key}` } }))
+      await hub.fetch(new Request("http://hub.local/api/sync/files/manifest?namespace=workspace&versioned=1", { headers: { authorization: `Bearer ${alice.apiKey.key}` } }))
     ).json()) as { files: { path: string }[] };
     expect(wsManifest.files.map((f) => f.path)).toEqual(["reports/q4.md"]);
 
@@ -528,6 +528,16 @@ describe("synced files are never lost", () => {
     expect((await pending).status).toBe(409);
     expect((await f.get()).text).toBe("fast");
     expect([f.blobs(), f.uploads()]).toEqual([2, []]); // "one", which is kept, and "fast"
+  });
+
+  test("a pod from before versions gets no list of files, but is told to update", async () => {
+    const f = await files();
+    await f.put("one", 0);
+    for (const namespace of ["workspace", "attachments"]) {
+      const refused = await f.send("GET", `manifest?namespace=${namespace}&includeDeleted=1`);
+      expect([refused.status, refused.json]).toEqual([400, { error: "Update Helm on this computer to sync files with this Hub." }]);
+    }
+    expect((await f.send("GET", "manifest?namespace=workspace&versioned=1")).json.files).toHaveLength(1);
   });
 
   test("content that is not what was announced, or too much of it, is not stored", async () => {

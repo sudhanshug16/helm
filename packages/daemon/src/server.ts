@@ -698,7 +698,9 @@ export class HelmDaemon {
       cloudWorkspace: {
         prepareForTurn: () => this.hubSync.prepareForAgentTurn(),
         flushAfterTurn: () => this.hubSync.flushAfterAgentTurn(),
+        fetchAttachments: (messages) => this.hubSync.fetchAttachments(messages),
         promptSection: () => this.hubSync.promptSection(),
+        turnNotice: () => this.hubSync.turnNotice(),
       },
       promptAugment: (role, thread) => this.t3Code.promptSection(role, thread),
       clis: () => ({ missing: this.cli.missingKnown() }),

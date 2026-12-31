@@ -132,6 +132,8 @@ export interface PromptInput {
   history: PromptMessage[];
   role: Pick<AgentRole, "id">;
   thread: Pick<Thread, "id">;
+  /** Something Helm has to say about this turn only, which a resumed session has to hear too. */
+  notice?: string;
 }
 
 /** {@link promptLines} plus the messages they came from, so a harness can send their images natively too. */
@@ -180,6 +182,7 @@ export function promptTurn(
   if (!fresh && cursor.interrupted) {
     lines.push("[system] Your previous turn was stopped before it finished. Read the messages below and follow the newest instructions.");
   }
+  if (input.notice) lines.push(`[system] ${input.notice}`);
   lines.push(...msgs.map(fmt));
   if (!msgs.length) {
     lines.push(fresh ? "[system] You were started without a message. Check your tasks and continue." : "[system] Continue.");

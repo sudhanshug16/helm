@@ -94,33 +94,33 @@ describe("PlaywrightPod lazy idle shutdown", () => {
   });
 });
 
-describe("ops pulled from Helm Hub", () => {
-  /** Two pods of one account on a local Hub; `fetch` is the target's. */
-  async function twoPods(targetFetch?: typeof fetch) {
-    const hub = createHubServer({ dataDir: tempDir("helm-hub-reload-"), dbPath: ":memory:" });
-    const hubUrl = `http://127.0.0.1:${hub.listen(0, "127.0.0.1").port}`;
-    cleanups.push(() => hub.close());
-    const userRes = await fetch(`${hubUrl}/api/admin/users`, {
-      method: "POST",
-      headers: { authorization: `Bearer ${hub.adminKey}`, "content-type": "application/json" },
-      body: JSON.stringify({ email: "dev@example.com", name: "Dev" }),
+/** Two pods of one account on a local Hub; each may have its own `fetch`. */
+async function twoPods(targetFetch?: typeof fetch, sourceFetch?: typeof fetch) {
+  const hub = createHubServer({ dataDir: tempDir("helm-hub-reload-"), dbPath: ":memory:" });
+  const hubUrl = `http://127.0.0.1:${hub.listen(0, "127.0.0.1").port}`;
+  cleanups.push(() => hub.close());
+  const userRes = await fetch(`${hubUrl}/api/admin/users`, {
+    method: "POST",
+    headers: { authorization: `Bearer ${hub.adminKey}`, "content-type": "application/json" },
+    body: JSON.stringify({ email: "dev@example.com", name: "Dev" }),
+  });
+  const { apiKey } = (await userRes.json()) as { apiKey: { key: string } };
+  const pod = async (podFetch?: typeof fetch) => {
+    const daemon = new HelmDaemon({
+      config: { host: "127.0.0.1", port: 0, dataDir: tempDir("helm-pod-reload-"), tailscale: false, enablePlaywright: false },
+      env: { HELM_HUB_URL: hubUrl, HELM_HUB_API_KEY: apiKey.key, HELM_CLOUD_WORKSPACE_DIR: tempDir("helm-ws-reload-") },
+      background: false,
+      logger: createLogger("silent"),
+      fetch: podFetch,
     });
-    const { apiKey } = (await userRes.json()) as { apiKey: { key: string } };
-    const pod = async (podFetch?: typeof fetch) => {
-      const daemon = new HelmDaemon({
-        config: { host: "127.0.0.1", port: 0, dataDir: tempDir("helm-pod-reload-"), tailscale: false, enablePlaywright: false },
-        env: { HELM_HUB_URL: hubUrl, HELM_HUB_API_KEY: apiKey.key, HELM_CLOUD_WORKSPACE_DIR: tempDir("helm-ws-reload-") },
-        background: false,
-        logger: createLogger("silent"),
-        fetch: podFetch,
-      });
-      await daemon.start();
-      cleanups.push(() => daemon.stop());
-      return daemon;
-    };
-    return { source: await pod(), target: await pod(targetFetch) };
-  }
+    await daemon.start();
+    cleanups.push(() => daemon.stop());
+    return daemon;
+  };
+  return { source: await pod(sourceFetch), target: await pod(targetFetch) };
+}
 
+describe("ops pulled from Helm Hub", () => {
   test("a turn, and the flush after one, have their messages synced while a sync is moving files", async () => {
     // Holds the target's sync once it is past its messages.
     let atFiles: (() => void) | undefined;
@@ -362,7 +362,7 @@ describe("Two-pod end-to-end sync through Helm Hub (OpLog + encrypted secrets + 
     await podB.hubSync.getFleetStatus();
     const prompt = podB.hubSync.promptSection() ?? "";
     expect(prompt).toContain(wsB);
-    expect(prompt).toContain("Laptop uploading handoff.csv (50%)");
+    expect(podB.hubSync.turnNotice()).toContain("handoff.csv (Laptop is uploading it, 50%)");
 
     // Simulate Laptop finishing upload 120ms later while Pod B waits in prepareForAgentTurn!
     setTimeout(() => {
@@ -432,7 +432,7 @@ describe("what an agent's turn waits for", () => {
     await pod.hubSync.prepareForAgentTurn(4_000);
     expect(Date.now() - startedAt).toBeLessThan(1_900);
     expect(readFileSync(join(dir, "report.md"), "utf8")).toBe("report");
-    expect(pod.hubSync.promptSection()).toContain("Laptop uploading video.mp4 (0%)");
+    expect(pod.hubSync.turnNotice()).toContain("video.mp4 (Laptop is uploading it, 0%)");
   });
 
   test("not for a Hub that doesn't answer", async () => {
@@ -500,5 +500,130 @@ describe("a file on its way to the Hub doesn't hold up others", () => {
     expect((await second).files.uploaded).toBe(2);
     await first;
     expect(onHub("workspace")).toEqual(["first.txt", "report.md"]);
+  });
+});
+
+describe("what a message or a turn needs from another machine", () => {
+  /** `fetch` that holds the requests `held` picks until `release`, and notes them. */
+  function holding(held: (method: string, url: URL) => boolean) {
+    const reached = Promise.withResolvers<void>(), released = Promise.withResolvers<void>();
+    cleanups.push(async () => released.resolve());
+    const requests: string[] = [];
+    const held_ = async (input: string | URL | Request, init?: RequestInit) => {
+      const url = new URL(String(input));
+      if (held(init?.method ?? "GET", url)) {
+        requests.push(url.searchParams.get("path") ?? url.pathname);
+        reached.resolve();
+        await released.promise;
+      }
+      return fetch(input, init);
+    };
+    return { fetch: held_ as typeof fetch, requests, reached: reached.promise, release: released.resolve };
+  }
+  const attach = (daemon: HelmDaemon, name: string, sizeBytes: number) => daemon.attachments.save({ bytes: new Uint8Array(sizeBytes).fill(7), name });
+  const say = (daemon: HelmDaemon, thread: { id: string; roleId: string }, attachments: ReturnType<typeof attach>[]) =>
+    daemon.core.replyToThread(thread.id, { content: "see the file", authorType: "owner", authorId: "owner", attachments });
+  const settled = (daemon: HelmDaemon) => until(() => !daemon.hubSync.getStatus().syncing, 15_000);
+
+  test("a file of 10 MB attached on one machine is there for the turn on another", async () => {
+    const { source, target } = await twoPods();
+    const thread = source.core.createThread({ title: "Synthetic chat" });
+    const pdf = attach(source, "report.pdf", 10 * 1024 ** 2);
+    say(source, thread, [pdf]);
+    await source.hubSync.syncNow();
+    await settled(source);
+
+    await target.hubSync.prepareForAgentTurn();
+    await target.hubSync.fetchAttachments(target.core.threads.transcript(thread.id));
+    expect(target.attachments.resolve(pdf)).toMatchObject({ name: "report.pdf", sizeBytes: 10 * 1024 ** 2 });
+  }, 40_000);
+
+  test("a message leaves with the files attached to it, also while other files are on their way", async () => {
+    const files = holding((_, url) => url.pathname === "/api/sync/files/manifest");
+    const { source, target } = await twoPods(undefined, files.fetch);
+    void source.hubSync.syncNow().catch(() => undefined);
+    await files.reached;
+    const thread = source.core.createThread({ title: "Synthetic chat" });
+    const photo = attach(source, "photo.jpg", 200 * 1024);
+    say(source, thread, [photo]);
+    void source.hubSync.syncNow().catch(() => undefined);
+
+    const messages = () => (target.core.getThread(thread.id) ? target.core.threads.transcript(thread.id) : []);
+    await until(async () => {
+      await target.hubSync.prepareForAgentTurn();
+      return messages().length > 0;
+    }, 10_000);
+    await target.hubSync.fetchAttachments(messages(), 1_000);
+    expect(target.attachments.resolve(photo)?.sizeBytes).toBe(200 * 1024);
+  }, 40_000);
+
+  test("a message doesn't wait long for a slow upload; the turn does, and the file goes up once", async () => {
+    let slow = "";
+    const upload = holding((method, url) => method === "PUT" && url.searchParams.get("path") === slow);
+    const { source, target } = await twoPods(undefined, upload.fetch);
+    const thread = source.core.createThread({ title: "Synthetic chat" });
+    const video = attach(source, "clip.mp4", 9 * 1024 ** 2);
+    slow = `${video.id}.mp4`;
+    say(source, thread, [video]);
+    await source.hubSync.syncNow();
+    await target.hubSync.syncNow();
+    // As if it were old: only the upload that is under way tells that the file is coming.
+    const messages = target.core.threads.transcript(thread.id).map((m) => ({ ...m, createdAt: "2026-01-01T00:00:00.000Z" }));
+    expect(messages).toHaveLength(1);
+    let isReady = false;
+    const turn = target.hubSync.fetchAttachments(messages).then(() => { isReady = true; });
+    await Bun.sleep(1_000);
+    expect(isReady).toBe(false);
+    upload.release();
+    await turn;
+    expect(target.attachments.resolve(video)?.sizeBytes).toBe(9 * 1024 ** 2);
+    await settled(source);
+    expect(upload.requests).toEqual([slow]);
+  }, 40_000);
+
+  test("a turn doesn't wait for a file that nobody uploads", async () => {
+    const { target } = await twoPods();
+    const startedAt = Date.now();
+    await target.hubSync.fetchAttachments([{ createdAt: "2026-01-01T00:00:00.000Z", attachments: [{ id: "a", kind: "file", name: "gone.pdf", url: "/api/attachments/att_0123456789" }] }]);
+    expect(Date.now() - startedAt).toBeLessThan(5_000);
+  }, 40_000);
+
+  test("the agent is told of a large file that is still to be downloaded, until it is here", async () => {
+    const download = holding((method, url) => method === "GET" && url.searchParams.get("path") === "data.csv");
+    const { source, target } = await twoPods(download.fetch);
+    writeFileSync(join(source.hubSync.getCloudFolderPath(), "data.csv"), new Uint8Array(12 * 1024 ** 2));
+    await source.hubSync.syncNow();
+    await settled(source);
+
+    await target.hubSync.prepareForAgentTurn();
+    expect(target.hubSync.turnNotice()).toContain("data.csv (12.0 MB, to be downloaded)");
+    download.release();
+    await settled(target);
+    expect(existsSync(join(target.hubSync.getCloudFolderPath(), "data.csv"))).toBe(true);
+    expect(target.hubSync.turnNotice()).toBeUndefined();
+
+    // A newer version of a file that is here counts as well.
+    writeFileSync(join(source.hubSync.getCloudFolderPath(), "data.csv"), new Uint8Array(13 * 1024 ** 2));
+    await source.hubSync.syncNow();
+    await settled(source);
+    const relay = target.hubSync as unknown as { fetchImpl: typeof fetch };
+    const again = holding((method, url) => method === "GET" && url.searchParams.get("path") === "data.csv");
+    relay.fetchImpl = again.fetch;
+    await target.hubSync.prepareForAgentTurn();
+    expect(target.hubSync.turnNotice()).toContain("data.csv (13.0 MB, to be downloaded)");
+    again.release();
+    await settled(target);
+  }, 60_000);
+
+  test("with a Hub from before versions, files stop and both the owner and the agent are told what to update", async () => {
+    const { target } = await twoPods((async (input: string | URL | Request, init?: RequestInit) => {
+      const res = await fetch(input, init);
+      if (!String(input).includes("/api/sync/files/manifest")) return res;
+      const { userId: _, ...old } = (await res.json()) as Record<string, unknown>;
+      return Response.json(old);
+    }) as typeof fetch);
+    await expect(target.hubSync.syncNow()).rejects.toThrow("Update the Hub");
+    expect(target.hubSync.getStatus().lastError).toContain("This Helm Hub is older than Helm on this computer");
+    expect(target.hubSync.turnNotice()).toContain("Update the Hub");
   });
 });

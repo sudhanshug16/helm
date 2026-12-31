@@ -70,6 +70,8 @@ export interface AcpTurnInput {
   volatile?: string;
   /** `HelmCore.memoryRev` when this turn's `volatile` was built. */
   memoryRev?: number;
+  /** See {@link PromptInput}. */
+  notice?: string;
   requester: ToolContext["requester"];
 }
 

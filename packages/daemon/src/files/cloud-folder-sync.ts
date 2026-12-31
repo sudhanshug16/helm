@@ -196,7 +196,7 @@ export async function* readFileChunks(path: string, sizeBytes: number): AsyncGen
   }
 }
 
-async function hashFile(path: string, sizeBytes: number): Promise<string> {
+export async function hashFile(path: string, sizeBytes: number): Promise<string> {
   const hash = createHash("sha256");
   for await (const chunk of readFileChunks(path, sizeBytes)) hash.update(chunk);
   return hash.digest("hex");
@@ -583,6 +583,8 @@ export async function syncDirectoryWithHub(opts: {
   restoreMissing?: boolean;
   /** Only files over `over` and up to `upTo` bytes. Passes over different sizes may run at the same time. Deletes on the Hub count as size 0. */
   sizes?: { over: number; upTo: number };
+  /** Is told, before anything is transferred, which files of any size are not here yet in the Hub's version. */
+  onExpected?: (files: { path: string; sizeBytes: number }[]) => void;
   /** Start no further file once this much time went into syncing, so that the next pass can put newer, smaller ones first. */
   maxMs?: number;
 }): Promise<DirectorySyncResult> {
@@ -878,6 +880,13 @@ export async function syncDirectoryWithHub(opts: {
           result.problems.push({ path: copy, message: reasonFor(err) }); // a new file for the next pass
         });
     };
+
+    opts.onExpected?.(paths.flatMap((path) => {
+      const remote = remoteMap.get(path);
+      const prev = base[path];
+      const isExpected = isAlive(remote) && (scan.files.has(path) ? !!prev && changedSince(remote, prev) : !isDeletedHere(path, remote));
+      return isExpected ? [{ path, sizeBytes: remote.sizeBytes }] : [];
+    }));
 
     const startedAt = Date.now();
     for (const relPath of paths) {

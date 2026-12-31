@@ -1,7 +1,7 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { HelmCore } from "@helm/core";
 import { ACP_DEFAULT_ALLOWED_TOOLS, helmAgentTemplate, type AgentRoleTemplate, type ModelConfig, type ToolCall } from "@helm/protocol";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { cleanupDirs, startDaemon, until, type TestDaemon } from "./helpers";
@@ -108,6 +108,31 @@ const event = (threadId: string, content: string): string =>
   t.daemon.core.sendToThread(threadId, { authorType: "system", authorId: "github", authorName: "GitHub", content, delivery: "followup", wake: true }).runId!;
 
 describe.each(Object.entries(HARNESSES))("%s", (name, { config, prompts }) => {
+  test("a file attached on another machine is fetched before the prompt, and a resumed session hears what is still on its way", async () => {
+    const { core, hubSync, attachments } = t.daemon;
+    core.upsertRole({ role: template(config) });
+    const chat = core.createThread({ title: "Chat with files" });
+    await ask(chat.id, "first question");
+    const pdf = attachments.save({ bytes: new Uint8Array([1, 2, 3]), name: "report.pdf" });
+    const { path } = attachments.get(pdf.id)!;
+    renameSync(path, `${path}.elsewhere`);
+    const { fetchAttachments, turnNotice } = hubSync;
+    hubSync.fetchAttachments = async (messages) => {
+      if (messages.some((m) => m.attachments.some((a) => a.id === pdf.id))) renameSync(`${path}.elsewhere`, path);
+    };
+    hubSync.turnNotice = () => "NOTICE data.csv is still to be downloaded";
+    try {
+      const { runId } = await t.rpc("threads.send", { threadId: chat.id, content: "read this", attachments: [pdf] });
+      expect(await t.daemon.runtime.waitForRun(runId)).toMatchObject({ status: "completed" });
+    } finally {
+      Object.assign(hubSync, { fetchAttachments, turnNotice });
+    }
+    const prompt = prompts().at(-1)!;
+    expect(prompt).toContain(`saved at: ${path}`);
+    expect(prompt).toContain("[system] NOTICE data.csv is still to be downloaded");
+    expect(prompt).not.toContain("first question");
+  });
+
   test("a resumed session gets what another pod wrote and did, once, whenever it arrives", async () => {
     const { core, runtime } = t.daemon;
     expect(runtime.harnessFor(core.upsertRole({ role: template(config) }).role)).toBe(name as never);

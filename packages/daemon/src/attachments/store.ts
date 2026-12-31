@@ -56,6 +56,18 @@ export function attachmentMimeType(name: string, declared?: string): string {
   return extname(name) ? Bun.file(name).type.split(";", 1)[0]!.trim().toLowerCase() || DEFAULT_MIME : DEFAULT_MIME;
 }
 
+/** The id of a file that was uploaded to a pod, from the attachment that names it. */
+export function uploadedAttachmentId(attachment: Pick<Attachment, "url">): string | undefined {
+  if (!attachment.url) return undefined;
+  try {
+    const url = new URL(attachment.url, "http://pod.invalid");
+    const id = url.protocol === "http:" || url.protocol === "https:" ? URL_PATH.exec(url.pathname)?.[1] : undefined;
+    return id && isAttachmentId(id) ? id : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /** Pod-local chat uploads: `<dir>/<id>.<ext>` next to `<dir>/<id>.meta.json`. */
 export class AttachmentStore {
   constructor(readonly dir: string, private readonly maxBytes = MAX_ATTACHMENT_BYTES) {}
@@ -109,8 +121,7 @@ export class AttachmentStore {
         const stat = statSync(path);
         return stat.isFile() ? { path, name: attachment.name, mimeType: attachmentMimeType(path, attachment.mimeType), sizeBytes: stat.size } : undefined;
       }
-      if (url.protocol !== "http:" && url.protocol !== "https:") return undefined;
-      const id = URL_PATH.exec(url.pathname)?.[1];
+      const id = uploadedAttachmentId(attachment);
       return id ? this.get(id) : undefined;
     } catch {
       return undefined;

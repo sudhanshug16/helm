@@ -328,8 +328,12 @@ export class AgentRuntime {
       /** Pre-turn handoff sync barrier, prompt workspace context, and post-turn flush for Hub Cloud Workspace. */
       cloudWorkspace?: {
         prepareForTurn: () => Promise<unknown>;
+        /** Brings the files attached to these messages here. */
+        fetchAttachments: (messages: readonly PromptMessage[]) => Promise<unknown>;
         flushAfterTurn: () => void;
         promptSection: () => string | undefined;
+        /** What the agent should know about the synced folder in this turn, such as files that are still on their way. */
+        turnNotice: () => string | undefined;
       };
       acp?: Omit<AcpRunnerOptions, "core" | "hub" | "logger" | "resolveAttachment">;
     },
@@ -993,11 +997,13 @@ export class AgentRuntime {
       // A follow-up queued behind an active run on this thread starts only once it finished, with what arrived meanwhile.
       const release = await this.lockThread(thread.id);
       try {
+        await this.deps.cloudWorkspace?.fetchAttachments(this.turnHistory(run).history).catch(() => undefined);
         if (!ready()) return;
         const latest = this.turnHistory(run).history;
+        const notice = this.deps.cloudWorkspace?.turnNotice();
         for (const m of latest) this.unread.delete(m.id);
         if (role.modelConfig.provider === "acp") {
-          await this.executeAcp(run, role, thread, latest);
+          await this.executeAcp(run, role, thread, latest, notice);
           return;
         }
         core.updateRunStatus(run.id, "running");
@@ -1006,7 +1012,7 @@ export class AgentRuntime {
           role,
           thread,
           requester: requesterOf(latest),
-          system: joinSystemPrompt(this.systemPrompt(role, thread)),
+          system: [joinSystemPrompt(this.systemPrompt(role, thread)), notice].filter(Boolean).join("\n\n"),
           tools: this.deps.tools.forRole(role, thread.id).map((t) => ({ name: t.name, description: t.description, inputSchema: toolJsonSchema(t) })),
           messages: toLlmHistory(latest, role, thread, core, this.deps.resolveAttachment),
           toolCalls: [],
@@ -1031,7 +1037,7 @@ export class AgentRuntime {
   }
 
   /** One ACP turn: the harness owns the tool loop; Helm streams, grants permission requests, and records the reply. */
-  private async executeAcp(run: AgentRun, role: AgentRole, thread: Thread, history: PromptMessage[]): Promise<void> {
+  private async executeAcp(run: AgentRun, role: AgentRole, thread: Thread, history: PromptMessage[], notice?: string): Promise<void> {
     const { core } = this.deps;
     if (!this.acp) throw new Error("ACP agents are not enabled on this daemon");
     const prompt = this.systemPrompt(role, thread);
@@ -1043,6 +1049,7 @@ export class AgentRuntime {
       system: prompt.stable,
       volatile: prompt.volatile,
       memoryRev: core.memoryRev,
+      notice,
       requester: requesterOf(history),
     });
     const now = core.runs.get(run.id);

@@ -348,6 +348,8 @@ export function syncRoutes(ctx: HubContext): Hono<HubEnv> {
     if (user instanceof Response) return user;
     const ns = parseNamespace(c.req.query("namespace"));
     if (!ns) return c.json({ error: "invalid namespace (expected workspace or attachments)" }, 400);
+    // A pod that doesn't name versions couldn't upload. With the list it would still download, delete, and make a new conflict copy each time.
+    if (c.req.query("versioned") !== "1") return c.json({ error: "Update Helm on this computer to sync files with this Hub." }, 400);
     const includeDeleted = c.req.query("includeDeleted") !== "0";
     await cleanUp(user.id, false);
     const files = ctx.store.syncCloud.listSyncFiles(user.id, ns, includeDeleted);
