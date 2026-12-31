@@ -4,6 +4,7 @@ import { call } from "ardia/browser";
 import { changed, snapshot } from "ardia/state";
 import { changed as themeChanged } from "ardia/theme";
 import { get, set } from "ardia/storage";
+import { unwrapRow, wrapRow } from "./row-slots";
 import { mainWindow, handOver, startAgents, stopAgents } from "./agents";
 import { chatIcon } from "./icons";
 import { anew, boardUrl, chatOf, chatUrl, newChatUrl, pageOf, tabFor, type Closed } from "./model";
@@ -21,7 +22,7 @@ type Saved = { id: string; title: string; customTitle: string | null; pinKind: "
 
 /** tab id -> chat id, for every open chat tab. */
 const chats = new Map<string, string>();
-const rows = new Map<string, Promise<number>>();
+const rows = new Map<string, Promise<number[]>>();
 let closedChats: Record<string, Closed> = {};
 let first = true;
 /** Archived chats the person opened again on purpose: their tabs stay. */
@@ -60,14 +61,13 @@ function track(tab: Tab) {
   // Only active chats are loaded, so an unknown one may be archived too. Known as active, sync() forgets it here.
   if (thread?.status !== "active") kept.add(chat);
   if (closedChats[chat]) { delete closedChats[chat]; void set("closed", closedChats); }
-  rows.set(tab.id, registerSlot({ slot: "sidebar.tabRow", key: tab.id, mode: "wrap", view: "src/row.tsx", props: { tabId: tab.id, chat } }));
+  rows.set(tab.id, wrapRow(tab.id, "src/row.tsx", { chat }));
 }
 
 function drop(id: string) {
   chats.delete(id);
-  const row = rows.get(id);
+  unwrapRow(id, rows.get(id));
   rows.delete(id);
-  row?.then((handle) => unregister(handle)).catch(() => {});
 }
 
 /** Tiles already given the new name, so one that can't take it isn't tried again and again. */
@@ -247,11 +247,21 @@ async function start() {
   // Helm's sidebar always stays.
   await bindAction("toggleSidebar", "helm.keepSidebar", "replace").catch((error: unknown) => console.warn("[helm]", String(error)));
   const measure = () => {
-    const { sidebarWidth } = (snapshot({ include: ["settings"] }) as { settings: { sidebarWidth: number } }).settings;
-    if (sidebarWidth !== helm.sidebar) { helm.sidebar = sidebarWidth; helm.changed(); }
+    const { sidebarWidth, interfaceScale: scale = 1, sidebarTextSize: size, minimalismMode: small } = (snapshot({ include: ["settings"] }) as {
+      settings: { sidebarWidth: number; interfaceScale?: number; sidebarTextSize?: string | number; minimalismMode?: boolean } }).settings;
+    const text = (typeof size === "number" ? size : { large: 15, larger: 17 }[size ?? ""] ?? 13) / 13;
+    const width = sidebarWidth * scale, rows = { scale, text, height: Math.round((small ? 28 : 34) * text), icon: Math.round((small ? 14 : 16) * text / 2) * 2 };
+    if (width === helm.sidebar && JSON.stringify(rows) === JSON.stringify(helm.rows)) return;
+    helm.sidebar = width; helm.rows = rows; helm.changed();
   };
   measure();
+  const readThemes = () => {
+    const { profiles } = snapshot({ include: ["profiles"] }) as { profiles: Record<string, { theme?: unknown }> };
+    helm.themed = new Set(Object.keys(profiles).filter((id) => profiles[id]!.theme)); helm.changed();
+  };
+  readThemes();
   changed.on((event) => {
+    if (event.topics.includes("profiles")) readThemes();
     if (event.settingsChanged) measure();
     if (event.changedWindows.length) void keepSidebar(event.changedWindows).catch(() => {});
     if (event.settingsChanged || event.changedTabs.length || event.removedTabs.length || event.changedWindows.length) helm.redrawBookmarks?.();
@@ -271,6 +281,17 @@ async function start() {
   activeChanged.on(() => { if (isNewTab((active() as Tab | null)?.url ?? "-")) void refreshPlaces(); });
   opened.on(track);
   updated.on(track);
+  let building: ReturnType<typeof setTimeout> | undefined;
+  helm.rebuild = () => {
+    clearTimeout(building);
+    // After the row has its new width. A row view that comes and goes, for a tab there is none of, is what makes Ardia do it.
+    building = setTimeout(() => {
+      registerSlot({ slot: "sidebar.tabRow", key: "helm-none", mode: "append", view: "src/ended.tsx" }).then((handle) => unregister(handle)).catch(() => {});
+    }, 40);
+  };
+  // Ardia draws its own part of a row again by itself, a view of ours only when asked.
+  updated.on(({ id }: Tab) => helm.marked.get(id)?.());
+  activeChanged.on(() => { for (const redraw of helm.marked.values()) redraw(); });
   tabClosed.on(({ id }: { id: string }) => {
     const chat = chats.get(id);
     drop(id);

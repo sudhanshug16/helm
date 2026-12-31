@@ -1,15 +1,16 @@
 // Agents in Ardia's tabs: this plugin's end of helmd's `/ws/chrome-ext`. See docs/ardia/agents-bridge.md for which tabs and why.
 import { attach, detach, detached, event as cdpEvent, send as cdpSend } from "ardia/cdp";
 import { call, windows as ardiaWindows } from "ardia/browser";
-import { notify, registerSlot, unregister } from "ardia/chrome";
+import { notify } from "ardia/chrome";
 import { closed as socketClosed, close as closeSocket, message, send, websocket } from "ardia/net";
 import { activate, active, activeChanged, close, closed, list, navigate, open, updated } from "ardia/tabs";
 import { checkAddress, runStep, type Dialog, type Step } from "./agent-actions";
+import { unwrapRow, wrapRow } from "./row-slots";
 import { helm } from "./store";
 
 type Tab = { id: string; url: string; title: string; favicon: string | null; active: boolean; private: boolean; loading: boolean; asleep: boolean; discarded: boolean; unloaded: boolean };
 /** A tab agents may use. `opened`: an agent opened it, so an agent may close it. */
-type Held = { number: number; opened: boolean; at: string; paused: boolean; busy: boolean; row?: Promise<number>; told?: string };
+type Held = { number: number; opened: boolean; at: string; paused: boolean; busy: boolean; row?: Promise<number[]>; told?: string };
 type Session = { id: number; idle?: ReturnType<typeof setTimeout>; dialog?: Dialog; onDialog?: (dialog: Dialog) => void };
 
 const IDLE_MS = 30_000;
@@ -48,7 +49,7 @@ function usable(id: string): Tab {
 
 function hold(tab: Tab, opened: boolean): Held {
   const item: Held = { number: next++, opened, at: new Date().toISOString(), paused: false, busy: false };
-  item.row = registerSlot({ slot: "sidebar.tabRow", key: tab.id, mode: "wrap", view: "src/agent-row.tsx", props: { tabId: tab.id } });
+  item.row = wrapRow(tab.id, "src/agent-row.tsx", {});
   held.set(tab.id, item);
   return item;
 }
@@ -57,7 +58,7 @@ function letGo(id: string, tell?: string) {
   const item = held.get(id);
   if (!item) return;
   held.delete(id);
-  item.row?.then((handle) => unregister(handle)).catch(() => {});
+  unwrapRow(id, item.row);
   void endSession(id);
   if (tell) say({ type: "revoke_tab", tabId: item.number, reason: tell });
 }

@@ -14,7 +14,8 @@ tabs in it, brought there by a manifest 3 plugin. No fork of Ardia.
   `plugin.json`, `NOTICE` and `src/` may lie in it. helmd uses the page scripts in its `src/shared`, too.
 - Every open chat is an ordinary Ardia tab on `<helmd>/app/`, so order, dragging, closing, search and ⌘1-9 are Ardia's own.
 - The plugin keeps a live link to helmd. It adds a sleeping tab for a chat that is new, running, waiting or unread, and
-  draws one mark at the end of its row: a moving circle is running, an amber square waiting, a blue dot unread.
+  draws one mark at the end of its row: a thin turning ring is running, an amber disc with an exclamation mark waiting, a
+  blue dot unread. See "Marks in the sidebar" in [feel.md](feel.md).
 - It reads helmd's address from `helm.json` in Ardia's config folder, which the app writes. Without it the plugin does nothing.
 - `src/icon-data.ts` is made from Helm's own icon table: `bun run --cwd apps/desktop build:ardia-icons`.
 
@@ -46,6 +47,7 @@ run/all                      # chats as tabs, keys and the look
 run/feel                     # real mouse and keyboard: address, gear, asking from a New Tab
 run/browse                   # Browse / Chat: one tab between the New Tab and an empty chat
 run/newchat                  # New Chat while Helm isn't running yet
+run/rows                     # the marks in the sidebar: their room, the title before them, names, drags, menu
 run/places                   # going between chats, Work, apps, history and settings
 run/keep; run/keep ways      # bookmarks unpinned by accident
 run/tidy                     # Ardia closing unused chats, and private windows

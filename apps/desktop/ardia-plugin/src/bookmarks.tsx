@@ -32,7 +32,8 @@ export default function Bookmarks({ profile }: Props, cx: ViewContext<Props>) {
   const cells = [...new Set(tiles.map((item) => item.folderId ?? item.id))];
   const index = cells.indexOf(tab.id);
   // Ardia's unbalanced grid uses 9pt side insets, a 50pt minimum, 6pt gaps and 41pt tiles.
-  const gap = 6, height = 41, room = sidebarWidth - 2 * 9 + gap;
+  const { scale, text, icon } = helm.rows, at = (points: number) => `${points * scale}px`;
+  const gap = 6, height = Math.round(41 * text), room = sidebarWidth - 2 * 9 + gap;
   const columns = Math.min(cells.length, Math.floor(room / (50 + gap)));
   const pitch = Math.floor(room / columns);
   const left = Math.floor((room % columns) / 2) + index % columns * pitch;
@@ -41,8 +42,8 @@ export default function Bookmarks({ profile }: Props, cx: ViewContext<Props>) {
   const fill = isDark() ? "bg-[#535d70]" : "bg-[#ffffff]";
   return (
     <div class="relative w-full">
-      <div class={`absolute left-[${left}px] top-[${top}px] w-[${pitch - gap}px] h-[${height}px] rounded-[10px] flex items-center justify-center shadow-sm ${fill}`}>
-        <Favicon url={tab.url} favicon={tab.favicon ?? undefined} title={tab.title} size={16} />
+      <div class={`absolute left-[${at(left)}] top-[${at(top)}] w-[${at(pitch - gap)}] h-[${at(height)}] rounded-[${at(10)}] flex items-center justify-center shadow-sm ${fill}`}>
+        <Favicon url={tab.url} favicon={tab.favicon ?? undefined} title={tab.title} size={icon * scale} />
       </div>
     </div>
   );

@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# The marks at the end of a chat's row, and Ardia's own row under them (e2e/e2e-rows.mjs). PICTURES=<folder> keeps its pictures there.
+set -uo pipefail
+. "$(dirname -- "$0")/../tools/env.sh"; cd -- "$tests"
+ready ffmpeg
+ardia-scratch stop $a; helmd-scratch stop; rm -rf "${run:?}/${a:?}/data"
+pages
+helmd-scratch start | tail -1; ardia-scratch start $a
+timeout 230 node e2e/e2e-rows.mjs; bad=$?
+plugin_quiet $a || bad=1
+[[ -n ${KEEP_UP:-} ]] || { ardia-scratch stop $a; helmd-scratch stop; }; exit $bad

@@ -86,6 +86,28 @@ This Site's Notifications Sound" switch the site of the tab on screen, and are k
 `run/silent` reads what reaches the desktop, the silent hint included. The Mac's sound, and tabs that use the Safari
 engine, were not tried.
 
+## Marks in the sidebar
+
+A mark has the end of the row to itself: a title that is too long ends before it, just where it ends beside Ardia's close button.
+That button takes the mark's place under the pointer, so nothing moves. All marks have one size and one place.
+
+- Unread and waiting are for the person: a filled mark, and a heavier title in full ink, except on the chosen row,
+  where the person already is. Running is a thin ring, and its title stays as it is. Shape tells the three apart as well as colour.
+- A row with a mark is still Ardia's own row, only shorter (`ended.tsx`), so its menu, drags, name field and selection stay. Ardia has
+  no setting for a heavier title: the plugin lays the same title over it twice more, a little to the right.
+- Only one mark shows. Ardia's own ring while a page loads, and the number it reads from a title like "3 new messages", are cut
+  off where ours is. A tab agents use shows Ardia's ring while it loads.
+- Ardia draws the light shape of the chosen row by the width the row had when the sidebar was last built. The plugin has it
+  built once more when a mark on that row comes or goes. In a profile with a theme of its own that shape is see-through, and two
+  pieces of it would show where they meet: it ends before the mark there.
+- Ardia loses what the pointer does in the moment it draws a plugin's view anew, and a turning mark is drawn seven times a second.
+  So a view around the row that is never drawn again listens for the pointer (`pointer.tsx`).
+- Sizes follow Ardia's interface scale, sidebar text size and minimalism mode.
+- Several rows chosen at once: the shape of one with a mark ends before the mark. The plugin isn't told which are chosen.
+- A new name for an unread or waiting chat that isn't chosen: the old one lies over the field until the first key.
+
+`run/rows` measures this in pictures of the real sidebar, light and dark.
+
 ## Speed
 
 Time from opening a chat's page to its messages on screen, middle of several runs, on Linux with software drawing.
