@@ -33,6 +33,10 @@ type Store = {
   inPrivate: boolean;
   /** Names of bookmarks that were just put back: keep.ts. */
   kept: string[];
+  /** The Helm app is there, so the folder can be opened. */
+  app: boolean;
+  /** The folder didn't open: said at the foot of the sidebar for a few seconds. */
+  noFolder: boolean; openFolder(): Promise<void>;
 };
 const place = globalThis as unknown as { __helm?: Store };
 export const helm: Store = place.__helm ??= {
@@ -46,5 +50,5 @@ export const helm: Store = place.__helm ??= {
   shortcut: "", clips: false, asked: 0,
   /** The title each chat's tab was last seen with. */
   named: {},
-  sidebar: 240, themed: new Set(), inPrivate: false, kept: [],
+  sidebar: 240, themed: new Set(), inPrivate: false, kept: [], app: false, noFolder: false, openFolder: async () => {},
 };

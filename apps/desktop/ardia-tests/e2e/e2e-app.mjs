@@ -1,6 +1,7 @@
 // The real Helm app beside a real Ardia: settings from a page, Ask Helm by hotkey, and links. (Setup: e2e-setup.mjs)
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { ardia, cache, HELM, named, page, rpc, run, seed, sleep, suite, unread, until } from "./lib.mjs";
 const slot = Number(process.env.SLOT ?? 0), app = ardia(process.env.NAME ?? named("d1")), DEBUG = `http://127.0.0.1:${47248 + 10 * slot}`;
 const base = `${cache}/run`, runDir = `${base}/app${slot || ""}`, config = `${app.dir}/data/config`, PAGE = HELM.replace("127.0.0.1", "helm.localhost");
@@ -139,6 +140,16 @@ await suite([
     // At the end of General, in Ardia's own window over the other one.
     await app.call("activate_tab", { tab: (await app.tabs()).find((item) => item.pinned).id }); app.keys("wheel", 820, 500, 60); await sleep(900); app.shot(`${app.dir}/f-ardia-settings-end.png`); app.keys("click", 820, 728);
     await until("Helm's settings", async () => (await app.active()).id === tab); assert.equal((await app.tabs()).length, before);
+  }],
+  ["the folder beside Helm's mark opens Helm's folder, says it when that fails, and goes with the app", async () => {
+    const folders = () => { try { return readFileSync(`${runDir}/folders`, "utf8").trim().split("\n"); } catch { return []; } };
+    // Two pictures of the foot of the sidebar are the same where nothing changed there.
+    const foot = () => { app.shot(`${app.dir}/crop.png`); return execFileSync("ffmpeg", ["-v", "error", "-i", `${app.dir}/crop.png`, "-vf", "crop=170:34:128:818", "-f", "rawvideo", "-pix_fmt", "gray", "-"]).toString("base64"); };
+    rmSync(`${runDir}/folders`, { force: true }); await app.command("helm.look"); await until("the app", async () => (await link()).connected); /* The plugin looks every five seconds. */ await sleep(7000); app.keys("move", 700, 300); await sleep(300); const there = foot(); app.shot(`${app.dir}/f-folder.png`);
+    app.keys("click", 145, 835); const [folder] = await until("the file manager", () => folders().length && folders()); assert.ok(existsSync(folder), folder); assert.match(folder, /cloud/i);
+    renameSync(folder, `${folder}-away`); writeFileSync(folder, "a file in its place"); app.keys("click", 145, 835); app.keys("move", 700, 300); await until("said so", () => foot() !== there); app.shot(`${app.dir}/f-folder-failed.png`); assert.equal(folders().length, 1);
+    rmSync(folder); renameSync(`${folder}-away`, folder); await until("quiet again", () => foot() === there);
+    run("app-scratch", ["stop"]); await until("gone with the app", () => foot() !== there); app.shot(`${app.dir}/f-folder-gone.png`); run("app-scratch", ["start", app.name]); await until("back with the app", () => foot() === there);
   }],
   ["with Ardia deleted, only the setup window opens", async () => {
     run("app-scratch", ["stop"]); run("app-scratch", ["start", app.name], { NO_ARDIA: "1" });

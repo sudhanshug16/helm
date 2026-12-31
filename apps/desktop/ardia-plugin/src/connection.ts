@@ -75,6 +75,13 @@ export class Connection {
     return JSON.parse(answer.body ?? "{}").result;
   }
 
+  /** Whether the Helm app is there to be asked. */
+  async appThere(): Promise<boolean> {
+    if (this.state !== "live" || !this.appKey) return false;
+    const answer = await fetch(`${this.api}/api/desktop/status`, { headers: this.headers(), timeoutMs: 4000 }).catch(() => null);
+    return answer?.status === 200 && JSON.parse(answer.body ?? "{}").connected === true;
+  }
+
   private async connect() {
     this.early = [];
     this.socket = 0;

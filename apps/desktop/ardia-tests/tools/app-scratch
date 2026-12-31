@@ -22,11 +22,13 @@ start)
   else data=$(cat "$helmd/data"); rm -f "$run/home/.local/bin/helmd"; fi
   # Stands in for /usr/bin/open: brings the scratch Ardia forward and opens the address in it.
   printf '#!/bin/bash\necho "open ${1:-}" >>"%s/opened"\n[[ -z ${1:-} ]] || NAME=%s SLOT=%s HELM_ARDIA_CACHE=%s /usr/bin/python3 "%s/ardia-ctl" open_url "{\\"url\\":\\"$1\\"}" >/dev/null\n' "$run" "$name" "${SLOT:-}" "$cache" "$tests/tools" >"$run/ardia"; chmod +x "$run/ardia"
+  # Stands in for the file manager: notes the folder it is asked to show.
+  mkdir -p "$run/bin"; printf '#!/bin/bash\necho "$1" >>"%s/folders"\n' "$run" >"$run/bin/xdg-open"; chmod +x "$run/bin/xdg-open"
   # NO_ARDIA=1: Ardia was deleted.
   [[ -z ${NO_ARDIA:-} ]] || mv "$run/ardia" "$run/ardia-gone"
   # Takes the notifications the app sends, one line each in notify.log.
   : >"$run/notify.log"; first=(sh -c '/usr/bin/python3 -I "$0" "$1" & shift; sleep .7; exec "$@"' "$tests/e2e/notifyd.py" "$run/notify.log")
-  setsid env -i HOME="$run/home" USER=scratch PATH=/usr/bin:/bin TMPDIR="$run/tmp" LANG=C.UTF-8 DISPLAY=":$(cat "$all/$name/display")" XDG_SESSION_TYPE=x11 \
+  setsid env -i HOME="$run/home" USER=scratch PATH="$run/bin:/usr/bin:/bin" TMPDIR="$run/tmp" LANG=C.UTF-8 DISPLAY=":$(cat "$all/$name/display")" XDG_SESSION_TYPE=x11 \
     XDG_RUNTIME_DIR="$run/rt" XDG_CONFIG_HOME="$run/home/.config" HELM_REGISTER_PROTOCOL=0 HELM_DATA_DIR="$data/helm" HELM_LOCAL_PORT=$port HELM_TELEMETRY=0 DO_NOT_TRACK=1 \
     HELM_ARDIA_CONFIG="$all/$name/data/config" HELM_ARDIA_APP="$run/ardia" HELM_ARDIA_PROCESS="helm-scratch=$name( |\$)" \
     dbus-run-session -- "${first[@]}" "$electron" "$app" --ozone-platform=x11 --password-store=basic --remote-debugging-port=$debug ${APP_FLAGS:-} ${LINK:-} ${QUIET:+--helm-quiet} >"$run/log" 2>&1 &

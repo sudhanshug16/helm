@@ -23,6 +23,9 @@ tabs in it, brought there by a manifest 3 plugin. No fork of Ardia.
 person's own settings and colours back. Helm paints a neutral face on the selected bookmark in a single window; folders,
 splits, several windows and minimalism mode keep Ardia's own.
 
+**At the foot of the sidebar** Helm's mark opens its settings, and the folder beside it opens Helm's folder in the system's file
+manager, made if it isn't there. The folder shows only while the Helm app is connected.
+
 **Settings** start in Helm: the entry "Browser" there opens Ardia's own, by way of the Helm app, so it shows only while the app is
 connected. A page can't open them, and for a plugin `ardia://settings` is Chromium's page. At the end of General in Ardia's settings a
 line "Helm" leads back, while helmd runs. On a Mac the browser window then comes in front of Ardia's settings; on Linux Ardia keeps

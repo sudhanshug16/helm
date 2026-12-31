@@ -157,6 +157,20 @@ helm.newChat = newChat;
 
 helm.settings = () => openPlace("settings");
 
+/** Helm's folder in the system's own file manager. The Helm app knows where it is, and makes it when it isn't there. */
+let hideNote: ReturnType<typeof setTimeout> | undefined;
+helm.openFolder = async () => {
+  clearTimeout(hideNote);
+  const failed = await helm.link.app("cloudFolder.open").then(() => false, (error) => { console.warn("[helm] folder", String(error)); return true; });
+  if (failed !== helm.noFolder) { helm.noFolder = failed; helm.changed(); }
+  if (failed) { hideNote = setTimeout(() => { helm.noFolder = false; helm.changed(); }, 6000); void findApp(); }
+};
+/** helmd says nothing when the app comes or goes. */
+async function findApp() {
+  const there = await helm.link.appThere().catch(() => false);
+  if (there !== helm.app) { helm.app = there; helm.changed(); }
+}
+
 /** `navigate` in ardia/tabs leaves a loaded page where it is when only what follows the # changes. */
 const go = (tab: string, url: string) => call("tabs.navigate", { tab, url });
 
@@ -275,6 +289,7 @@ async function start() {
   helm.named = ((await get("named")) as Record<string, string> | null) ?? {};
   first = !(await get("seeded"));
   helm.link.onChange(() => { helm.changed(); void sync(); });
+  setInterval(() => void findApp(), 5000);
   // One view is drawn in all windows, and isn't told in which. So the window in front decides.
   const front = () => {
     const now = !!(active() as Tab | null)?.private;
