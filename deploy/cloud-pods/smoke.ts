@@ -111,6 +111,8 @@ async function main(): Promise<void> {
   check("a pod can be stopped", !(await inspect(pod)).State.Running);
   await kept("a stop, and using it starts it");
   const before = (await inspect(pod)).Id;
+  // As a Chromium leaves it that was killed in a container of another name.
+  await inPod("ln -sfn another-container-42 /data/browser-profile/SingletonLock");
   await tagPodImage(2);
   // Again and again, because a pod whose agents are at work is left alone.
   await until("a new image makes a new container", async () => {
@@ -119,6 +121,8 @@ async function main(): Promise<void> {
   });
   check("the new container has the new image", (await inspect(pod)).Config.Labels.smoke === "2");
   await kept("a new image");
+  const reopened = await tool("helm_browser_open", { mode: "public", url: "http://127.0.0.1:4242/health" });
+  check("Chromium opens the profile that a killed one left locked", reopened.engine === "chromium", reopened);
 }
 
 /** The pinned Blood Browser with Helm's own client. One that may open private addresses, because the page is on this machine. */

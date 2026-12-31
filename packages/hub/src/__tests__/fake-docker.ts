@@ -49,6 +49,11 @@ export class FakeDocker {
         if (!container || (args[0] === "start" && this.stuck === name)) return no("cannot start it");
         container.running = args[0] !== "stop";
         return ok();
+      case "rename":
+        if (!this.containers.has(args[1]!) || container) return no("cannot rename it");
+        this.containers.set(name, this.containers.get(args[1]!)!);
+        this.containers.delete(args[1]!);
+        return ok();
       case "rm":
         return this.containers.delete(name) ? ok() : no("No such container");
     }

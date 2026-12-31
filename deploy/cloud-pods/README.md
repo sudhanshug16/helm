@@ -13,7 +13,7 @@ The Cloud Pod Agent (`packages/hub/src/cloud-agent`) makes two containers for ea
 
 - **Browsers.** helmd finds Blood Browser through `HELM_PUBLIC_BROWSER_URL` (its CDP address) and `HELM_PUBLIC_BROWSER_TOKEN`. When it can't show a page (`packages/daemon/src/browser/public-page.ts` has the rule), the page opens in Chromium instead and the agent is told why. Blood Browser's encryption is unaudited, so agents are told never to type secrets there, and helmd refuses to type into its password fields. Chromium runs beside helmd, as the same user, and closes after 10 minutes without use. Only its own sandbox is between a hostile page in it and what is in `/data`, including the vault.
 - **Coding CLIs.** When the Hub has a Claude or Codex provider, helmd points the CLI at it when it starts, with the pod's own Hub key. Otherwise the CLI uses its own login.
-- **Updates.** The agent replaces a container whose image or settings changed: when it starts, every five minutes, and when its owner uses or ensures the pod, each time only if no agent is working in it. Restart does it at once, also for a pod that hangs. The files stay. A new version of Blood Browser is downloaded first, within the same five minutes.
+- **Updates.** The agent replaces a container whose image or settings changed: when it starts, every five minutes, and when its owner uses or ensures the pod, each time only if nothing is at work in it: no agent, App Builder edit, app action or automation. Restart does it at once, also for a pod that hangs. The files stay. A new version of Blood Browser is downloaded first, within the same five minutes.
 - **Stopped pods** start again when somebody uses them.
 
 ## Storage Split
@@ -33,7 +33,14 @@ The Cloud Pod Agent (`packages/hub/src/cloud-agent`) makes two containers for ea
 
 It prints the command that builds the images and starts the agent; run that again to update. Then configure `HELM_HUB_S3_BUCKET` on `helm.noscrubs.dev` and register the host in **Helm Hub → Cloud Pods** (`https://helm.noscrubs.dev/dashboard#cloud`).
 
-Update the Hub and the agent together. A pod from before they knew each other's settings is set up again, on its old files, the next time its owner uses it. Only what is in `/data` and `/workspace` is kept: those pods had their home folder inside the container, so anything the CLIs saved there (logins, sessions) goes with it. Copy it out first (`docker cp helm-pod-<user>:/root <folder>`) if you want it.
+Update the Hub and the agent together. A pod from before they knew each other's settings is set up again, on its old files, the next time its owner uses it. Those pods also had files inside the container: what agents made in chats without a folder is in `/app`, and the CLIs' logins and sessions are in `/root`. The new pod doesn't have these, so the old container is not removed but stopped and kept as `helm-pod-<user>-old`. Don't start it: it would use the same `/data` as the new one. On the host:
+
+```bash
+docker diff helm-pod-<user>-old | grep -E '^[AC] /(app|root)'   # what was added or changed in it
+docker cp helm-pod-<user>-old:/app/<folder> /mnt/helm-efs/<user>/workspace/
+chown -R 1000:1000 /mnt/helm-efs/<user>/workspace/<folder>
+docker rm helm-pod-<user>-old                                   # when nothing in it is needed any more
+```
 
 ## Test
 

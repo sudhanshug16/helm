@@ -1,5 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BROWSER_IMAGE, createCloudAgentServer, type CloudAgentOptions } from "../cloud-agent/server";
@@ -25,14 +25,14 @@ function setup(over: Partial<CloudAgentOptions> = {}) {
   const root = mkdtempSync(join(tmpdir(), "helm-cloud-agent-"));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const docker = new FakeDocker();
-  const state: { activeRuns: number; health?: () => Promise<void> } = { activeRuns: 0 };
+  const state: { activeRuns: number; activeJobs?: number; health?: () => Promise<void> } = { activeRuns: 0 };
   const make = () => {
     const agent = createCloudAgentServer({
       region: "test", agentToken: TOKEN, stateDir: join(root, "state"), podsRootDir: join(root, "pods"), docker: docker.run, log: () => {}, startTimeoutMs: 50,
       fetch: async (req) => {
         if (!docker.containers.get(POD)?.running) throw new Error("connection refused");
         if (req.url.endsWith("/health")) await state.health?.();
-        return Response.json({ path: new URL(req.url).pathname, activeRuns: state.activeRuns, body: await req.text() });
+        return Response.json({ path: new URL(req.url).pathname, activeRuns: state.activeRuns, activeJobs: state.activeJobs, body: await req.text() });
       },
       ...over,
     });
@@ -109,7 +109,7 @@ test("asking again changes nothing; a new image or other settings make a new con
   expect(docker.containers.get(POD)!.env).toContain("HELM_HUB_TOOLS=\n");
 });
 
-test("the agent itself moves running pods to a new image, but not while agents work in them, and leaves stopped ones", async () => {
+test("the agent itself moves running pods to a new image, but not while there is work in them, and leaves stopped ones", async () => {
   const { docker, state, call, make } = setup();
   await call("POST", "/agent/pods/ensure", ENSURE);
   docker.images["helm-cloud-pod:latest"] = "sha256:two";
@@ -117,7 +117,10 @@ test("the agent itself moves running pods to a new image, but not while agents w
   const { agent } = make(); // Restarted: it knows its pods from its own file.
   await agent.reconcile();
   expect(docker.did("run")).toEqual([BROWSER, POD]);
-  state.activeRuns = 0;
+  Object.assign(state, { activeRuns: 0, activeJobs: 1 }); // An App Builder edit or an automation.
+  await agent.reconcile();
+  expect(docker.did("run")).toEqual([BROWSER, POD]);
+  state.activeJobs = 0;
   await agent.reconcile();
   expect(docker.did("run")).toEqual([BROWSER, POD, POD]);
 
@@ -125,6 +128,42 @@ test("the agent itself moves running pods to a new image, but not while agents w
   docker.containers.get(POD)!.running = false;
   await agent.reconcile();
   expect(docker.containers.get(POD)!.running).toBe(false);
+});
+
+test("a container from before the pod's files were all kept outside it is not removed, only stopped and renamed", async () => {
+  const { docker, call } = setup();
+  const old = () => docker.containers.set(POD, { running: true, label: "", args: [], env: "old" });
+  old();
+  expect((await call("POST", "/agent/pods/ensure", ENSURE)).status).toBe(200);
+  expect(docker.containers.get(`${POD}-old`)).toMatchObject({ running: false, env: "old" });
+  expect(docker.containers.get(POD)!.env).toContain("HELM_TOKEN=");
+  expect(docker.did("rm")).toEqual([]);
+
+  // Only that one is kept: the next has all its files outside.
+  docker.images["helm-cloud-pod:latest"] = "sha256:two";
+  await call("POST", "/agent/pods/ensure", ENSURE);
+  expect([...docker.containers.keys()].sort()).toEqual([POD, BROWSER, `${POD}-old`].sort());
+
+  // Not removed with the pod either, nor lost to a second one.
+  old();
+  expect((await call("DELETE", "/agent/pods/u1")).status).toBe(500);
+  docker.containers.delete(`${POD}-old`);
+  expect((await call("DELETE", "/agent/pods/u1")).status).toBe(200);
+  expect([...docker.containers.keys()]).toEqual([`${POD}-old`]);
+});
+
+test("a new container can open the Chromium profile that a killed one left locked", async () => {
+  const { root, docker, call } = setup();
+  await call("POST", "/agent/pods/ensure", ENSURE);
+  const profile = join(root, "pods/u1/data/browser-profile");
+  mkdirSync(profile);
+  writeFileSync(join(profile, "Cookies"), "");
+  symlinkSync("0123456789ab-42", join(profile, "SingletonLock")); // The old container's hostname and Chromium's pid in it.
+  docker.images["helm-cloud-pod:latest"] = "sha256:two";
+  await call("POST", "/agent/pods/ensure", ENSURE);
+  expect(docker.did("run")).toEqual([BROWSER, POD, POD]);
+  expect(lstatSync(join(profile, "SingletonLock"), { throwIfNoEntry: false })).toBeUndefined();
+  expect(existsSync(join(profile, "Cookies"))).toBe(true);
 });
 
 test("a pod works on without its image, but none is made without one", async () => {

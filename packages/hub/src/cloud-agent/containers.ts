@@ -28,7 +28,7 @@ const LABEL = "helm.spec";
 
 /** Containers kept as their specs say: a new image, option or environment makes a new container. */
 export class Containers {
-  constructor(private readonly docker: DockerCommand) {}
+  constructor(private readonly docker: DockerCommand, private readonly log: (msg: string) => void) {}
 
   private async must(args: string[]): Promise<string> {
     const res = await this.docker(args);
@@ -65,10 +65,7 @@ export class Containers {
     }
     if (!fingerprint) throw new Error(`the image ${spec.image} is not on this host`);
     if (state?.running && !(await mayReplace())) return false;
-    if (state) {
-      await this.must(["stop", spec.name]);
-      await this.must(["rm", spec.name]);
-    }
+    if (state) await this.retire(spec.name, state.fingerprint);
     await spec.prepare?.();
     writeFileSync(spec.envFile, Object.entries(spec.env).map(([name, value]) => `${name}=${value.replace(/[\r\n]+/g, " ")}\n`).join(""), { mode: 0o600 });
     await this.must([
@@ -76,6 +73,17 @@ export class Containers {
       spec.image, ...(spec.command ?? []),
     ]);
     return true;
+  }
+
+  /**
+   * Stops a container and removes it. One without our label is from before the pod's files were all kept outside it, so
+   * it has some that are nowhere else: it stays, stopped, under another name.
+   */
+  private async retire(name: string, fingerprint: string): Promise<void> {
+    await this.must(["stop", name]);
+    if (fingerprint) return void (await this.must(["rm", name]));
+    await this.must(["rename", name, `${name}-old`]);
+    this.log(`kept the old container of ${name} as ${name}-old, because it may have files that are nowhere else (see deploy/cloud-pods/README.md)`);
   }
 
   /** Downloads the image unless it is here. */
@@ -92,7 +100,8 @@ export class Containers {
   }
 
   async remove(name: string): Promise<void> {
-    if ((await this.status(name)) !== "missing") await this.must(["rm", "-f", name]);
+    const state = await this.state(name);
+    if (state) await this.retire(name, state.fingerprint);
   }
 
   async ensureNetwork(name: string, subnet: string): Promise<void> {

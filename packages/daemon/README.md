@@ -78,7 +78,7 @@ ACP roles need no model credentials. For direct API roles, model credentials are
 
 | Route | Auth | Contract |
 |---|---|---|
-| `GET /health`, `GET /api/health` | public subset; full details with owner auth | pod, version, uptime, active runs, browser, peers, anchor |
+| `GET /health`, `GET /api/health` | public subset; full details with owner auth | pod, version, uptime, active runs and other work, browser, peers, anchor |
 | `POST /api/rpc` | owner | `RpcRequest` → `RpcResponse` for all protocol `RpcMethods`, plus the daemon methods below. Large lists and pages are gzipped for callers on other machines that accept it (`src/util/rpc-gzip.ts`). |
 | `GET /app/` | none; the page signs in like any other client | Helm's interface, when `HELM_WEB_DIR` is set |
 | `GET /ws/events` (Helm's pages and the Ardia plugin), `GET /ws` (phone) | owner (loopback, bearer header, or `?token=`) | `HelmServerFrame` hello, then `subscribe {topics, sinceSeq}` with replay; `rpc` frames; heartbeat every 25 s |

@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { chownSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { chownSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Server, ServerWebSocket } from "bun";
 import { Hono } from "hono";
@@ -126,7 +126,7 @@ export interface CloudAgentServer {
   app: Hono;
   fetch: (req: Request) => Response | Promise<Response>;
   listen(port?: number, hostname?: string): Server<AgentWsData>;
-  /** Moves running pods that no agent is working in to the current image and settings. */
+  /** Moves running pods that are not at work to the current image and settings. */
   reconcile(): Promise<void>;
   close(): Promise<void>;
 }
@@ -138,9 +138,9 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
   mkdirSync(workspacesRootDir, { recursive: true, mode: 0o700 });
 
   const stateFile = join(opts.stateDir, "pods.json");
-  const containers = new Containers(opts.docker ?? runDocker);
   const fetchImpl = opts.fetch ?? ((req: Request) => fetch(req));
   const log = opts.log ?? ((m: string) => console.error(`[helm-cloud-agent:${opts.region}] ${m}`));
+  const containers = new Containers(opts.docker ?? runDocker, log);
   const basePort = opts.basePort ?? 45000;
   const maxPods = opts.maxPods ?? 100;
   const podImage = opts.podImage ?? "helm-cloud-pod:latest";
@@ -214,6 +214,9 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
     prepare: async () => {
       await ownDir(dataDir);
       await ownDir(workspaceDir);
+      // A Chromium that was killed leaves its profile locked, in the name of a container that is gone. The next one would
+      // take that for another computer's and never open it.
+      rmSync(join(dataDir, "browser-profile/SingletonLock"), { force: true });
     },
   });
 
@@ -223,13 +226,13 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
     }));
 
   /**
-   * Whether the pod can be replaced without ending an agent's work. One that can't be reached has none, but one that is
+   * Whether the pod can be replaced without ending any work in it. One that can't be reached has none, but one that is
    * only slow to answer may have a lot.
    */
   const isIdle = async (rec: PodRecord): Promise<boolean> => {
     try {
-      const health = (await (await askHealth(rec)).json()) as { activeRuns?: number };
-      return !health.activeRuns;
+      const health = (await (await askHealth(rec)).json()) as { activeRuns?: number; activeJobs?: number };
+      return !health.activeRuns && !health.activeJobs;
     } catch (err) {
       return (err as Error).name !== "TimeoutError";
     }
@@ -276,7 +279,7 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
     return containers.ensure(podSpec(rec, envDir, join(envDir, "data"), join(workspacesRootDir, userDir, "workspace")), mayReplace);
   };
 
-  /** Has the pod run, on the current image and settings unless an agent is working in it. Inside a turn. */
+  /** Has the pod run, on the current image and settings unless it is at work. Inside a turn. */
   const bringUp = async (rec: PodRecord): Promise<void> => {
     await update(rec, async () => {
       // From here its requests wait for the new container, so that none starts work in the old one or is lost with it.

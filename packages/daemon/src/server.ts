@@ -1667,6 +1667,8 @@ export class HelmDaemon {
         mode: this.mesh.mode,
         anchorPodId: this.mesh.anchorPodId(),
         activeRuns: active.length,
+        /** Work without a run of its own, which stopping helmd would also cut off. */
+        activeJobs: this.studio.working + this.automationRunner.running,
         runs: active.map((r) => ({ id: r.id, agentId: r.agentId, status: r.status, costUsd: r.estimatedCostUsd })),
         browser: {
           capabilities: this.browser.localCapabilities(),

@@ -6,7 +6,7 @@ import { HUB_SETTING_KEY } from "@helm/protocol";
 import { podEnv } from "../../../hub/src/cloud-agent/server";
 import { resolveConfig } from "../config";
 import { setupToolsFromEnv } from "../hub/tool-config";
-import { cleanupDirs, OWNER_TOKEN, startDaemon } from "./helpers";
+import { cleanupDirs, OWNER_TOKEN, startDaemon, until } from "./helpers";
 
 /** What only a Cloud Pod has: its image and the environment the Cloud Pod Agent gives it. */
 
@@ -83,10 +83,36 @@ test("a pod starts, and sets up the other CLI, when a CLI's settings file is bro
   expect(readFileSync(join(home, ".codex/config.toml"), "utf8")).toContain("http://127.0.0.1:9/p/x/v1");
 });
 
+const workIn = async ({ daemon }: Awaited<ReturnType<typeof startDaemon>>) =>
+  (await (await fetch(`${daemon.url}/health`, { headers: { authorization: `Bearer ${OWNER_TOKEN}` } })).json()) as { activeRuns: number; activeJobs: number };
+
+test("a pod says it is at work during an App Builder edit and an automation", async () => {
+  const t = await startDaemon();
+  cleanups.push(() => t.stop());
+  const { studio, automationStore, automationRunner } = t.daemon;
+  expect(await workIn(t)).toMatchObject({ activeRuns: 0, activeJobs: 0 });
+
+  const edit = Promise.withResolvers<void>();
+  t.llm.setScript(async () => { await edit.promise; return { text: "{}" }; });
+  const { draft } = studio.create({ name: "Home" });
+  studio.jobs.ask({ appId: draft.id, anchor: { kind: "app" }, prompt: "Rename the app", baseRevision: draft.revision });
+  expect((await workIn(t)).activeJobs).toBe(1);
+
+  const step = Promise.withResolvers<void>();
+  automationStore.save({ manifest: { id: "slow", name: "Slow", kind: "headless" }, code: "export async function run(ctx) { await ctx.input.step; }" });
+  const run = automationRunner.run("slow", { input: { step: step.promise } });
+  expect((await workIn(t)).activeJobs).toBe(2);
+  step.resolve();
+  expect((await run).status).toBe("ok");
+  expect((await workIn(t)).activeJobs).toBe(1);
+  edit.resolve();
+  await until(async () => (await workIn(t)).activeJobs === 0);
+});
+
 test("a pod counts only its own runs as work, not those synced from other computers", async () => {
   const [laptop, pod] = [await startDaemon(), await startDaemon()];
   cleanups.push(() => laptop.stop(), () => pod.stop());
-  const activeRuns = async () => ((await (await fetch(`${pod.daemon.url}/health`, { headers: { authorization: `Bearer ${OWNER_TOKEN}` } })).json()) as { activeRuns: number }).activeRuns;
+  const activeRuns = async () => (await workIn(pod)).activeRuns;
   const start = ({ core }: typeof pod.daemon) => core.startRun({ agentId: core.roles.list()[0]!.id, threadId: core.createThread({ title: "x" }).id });
   for (const t of [laptop, pod]) t.daemon.runtime.stop(); // The runs stay queued.
   start(laptop.daemon);

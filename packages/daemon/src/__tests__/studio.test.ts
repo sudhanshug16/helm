@@ -908,6 +908,15 @@ describe("studio.live.action", () => {
     appId, pageId: ROLL, componentId: C.roster, revision: 1, params: { sessionId: 1 }, selectedIds: [11, 12], confirmed: true, ...extra,
   });
 
+  test("an action counts as work until it is done", async () => {
+    const { t } = await setup();
+    const { appId } = await publishExample(t);
+    const done = t.daemon.studio.liveAction(act(appId) as Parameters<typeof t.daemon.studio.liveAction>[0]);
+    expect(t.daemon.studio.working).toBe(1);
+    expect((await done).ok).toBe(true);
+    expect(t.daemon.studio.working).toBe(0);
+  });
+
   test("a confirmed action sends exactly one call with arguments from the published App", async () => {
     const { t, backend } = await setup();
     const { appId } = await publishExample(t);
