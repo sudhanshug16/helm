@@ -34,13 +34,13 @@ const log = async (hub: HubServer, key: string) => (await call(hub, "GET", "/api
 /** A Hub with one cloud host: the real agent, with containers that are only a list. */
 async function hubWithCloud(opts: { upstream?: (req: Request) => Promise<Response> } = {}) {
   const root = tempDir(), containers = new Map<string, "running" | "stopped">();
-  const host = { down: false, beforeEnsured: async () => {}, beforeRemoved: async () => {} };
+  const host = { down: false, beforeEnsured: async () => {}, beforeRemoved: async () => {}, beforeRestarted: async () => {} };
   const agent = createCloudAgentServer({
     region: "ap-south-1", agentToken: "agent-token", stateDir: join(root, "state"), podsRootDir: join(root, "pods"), workspacesRootDir: join(root, "efs"), log: () => {},
     fetch: opts.upstream,
     runtime: {
       async ensure(input) { await host.beforeEnsured(); containers.set(input.containerName, "running"); },
-      async restart(name) { containers.set(name, "running"); },
+      async restart(name) { await host.beforeRestarted(); containers.set(name, "running"); },
       async stop(name) { if (containers.has(name)) containers.set(name, "stopped"); },
       async remove(name) { await host.beforeRemoved(); containers.delete(name); },
       async inspectStatus(name) { return containers.get(name) ?? "missing"; },
@@ -215,14 +215,14 @@ describe("a key is its user's alone", () => {
     const pack = git(["-C", work, "pack-objects", "--stdout"], `${commit}\n${tree}\n`);
     const command = `${"0".repeat(40)} ${commit} refs/heads/main\0 report-status\n`;
     const body = Buffer.concat([Buffer.from(`${(command.length + 4).toString(16).padStart(4, "0")}${command}0000`), pack]);
-    const refs = () => git(["-C", join(hub.dir, "repos", "users", `${alice.userId}.git`), "for-each-ref"]).toString();
-    const push = async (between: () => Promise<unknown>) => {
+    const refs = (repo = join("users", `${alice.userId}.git`)) => git(["-C", join(hub.dir, "repos", repo), "for-each-ref"]).toString();
+    const push = async (between: () => Promise<unknown>, to = path, key = alice.key) => {
       const stream = new ReadableStream<Uint8Array>({ async start(c) {
         c.enqueue(body.subarray(0, -10));
         await between();
         try { c.enqueue(body.subarray(-10)); c.close(); } catch { /* the Hub hung up */ }
       } });
-      const res = await hub.fetch(new Request(`http://hub.local${path}/git-receive-pack`, { method: "POST", headers: { authorization: `Bearer ${alice.key}`, "content-type": "application/x-git-receive-pack-request" }, body: stream, duplex: "half" } as RequestInit));
+      const res = await hub.fetch(new Request(`http://hub.local${to}/git-receive-pack`, { method: "POST", headers: { authorization: `Bearer ${key}`, "content-type": "application/x-git-receive-pack-request" }, body: stream, duplex: "half" } as RequestInit));
       await res.text().catch(() => "");
     };
     await push(async () => { await Bun.sleep(50); await admin(hub, "POST", `/api/admin/users/${alice.userId}/reset`); await Bun.sleep(50); });
@@ -232,6 +232,15 @@ describe("a key is its user's alone", () => {
     alice.key = await acceptInvite(hub, (await admin(hub, "POST", `/api/admin/users/${alice.userId}/reset`)).json.invite.url);
     await push(async () => {});
     expect(refs()).toContain("refs/heads/main");
+
+    // So is a push to everybody's repo that is held open until its sender no longer is an admin.
+    const boss = await createUser(hub, "boss@example.com", { role: "admin" }), role = (to: string) => admin(hub, "PATCH", `/api/admin/users/${boss.userId}`, { role: to });
+    await push(async () => { await Bun.sleep(50); await role("member"); }, "/git/org/shared.git", boss.key);
+    await Bun.sleep(200);
+    expect(refs(join("org", "shared.git"))).toBe("");
+    await role("admin");
+    await push(async () => {}, "/git/org/shared.git", boss.key);
+    expect(refs(join("org", "shared.git"))).toContain("refs/heads/main");
   });
 
   test("a device that is signed out also loses its place in the mesh, and the mesh gets a new token", async () => {
@@ -246,6 +255,86 @@ describe("a key is its user's alone", () => {
     const after = (await announce(alice.key, "pod_kept", before)).json;
     expect(after.meshToken).not.toBe(before);
     expect(after.peers.map((p: Json) => p.podId)).toEqual(["pod_kept"]);
+  });
+
+  test("a device that is signed out can't go on with the container's key, which it could read there", async () => {
+    const { hub, host, containers, containerKey, ensure } = await hubWithCloud(), alice = await createUser(hub, "alice@example.com");
+    const add = async (label: string) => {
+      const key = (await call(hub, "POST", "/api/me/keys", { key: alice.key, body: { label } })).json.apiKey.key as string;
+      return { key, id: hub.store.activeKeys(alice.userId).find((k) => k.label === label)!.id };
+    };
+    const works = async () => [(await call(hub, "GET", "/api/sync/key", { key: containerKey(alice.userId) })).status, [...containers.values()]];
+    await ensure(alice.key);
+    for (const by of ["person", "admin"]) {
+      const lost = await add(`Lost ${by}`), read = containerKey(alice.userId);
+      await call(hub, "DELETE", by === "person" ? `/api/me/keys/${lost.id}` : `/api/admin/keys/${lost.id}`, { key: by === "person" ? alice.key : hub.adminKey });
+      expect((await call(hub, "GET", "/api/sync/key", { key: read })).status).toBe(401);
+      await hub.ctx.ensuringPods.get(alice.userId);
+      expect(containerKey(alice.userId)).not.toBe(read);
+      expect(await works()).toEqual([200, ["running"]]);
+    }
+
+    // Also when a container is just starting: the key it is given then is not the last one.
+    const lost = await add("Lost while it starts");
+    hub.store.syncCloud.updateCloudPodStatus(alice.userId, "error");
+    let go = () => {};
+    const waiting = new Promise<void>((started) => { host.beforeEnsured = () => new Promise((resolve) => { go = resolve; started(); }); });
+    const starting = ensure(alice.key);
+    await waiting;
+    const read = containerKey(alice.userId);
+    await call(hub, "DELETE", `/api/me/keys/${lost.id}`, { key: alice.key });
+    host.beforeEnsured = async () => {};
+    go();
+    expect((await starting).status).toBe(502);
+    await hub.ctx.ensuringPods.get(alice.userId);
+    expect(containerKey(alice.userId)).not.toBe(read);
+    expect(await works()).toEqual([200, ["running"]]);
+
+    // A host that is down keeps the old container for now, but its key has stopped. It gets the new one later, by itself.
+    const last = await add("Lost with the host down"), old = containerKey(alice.userId);
+    host.down = true;
+    await call(hub, "DELETE", `/api/me/keys/${last.id}`, { key: alice.key });
+    expect((await me(hub, old)).status).toBe(401);
+    await hub.ctx.ensuringPods.get(alice.userId)?.catch(() => {});
+    host.down = false;
+    await sweepAccounts(hub.ctx);
+    await hub.ctx.ensuringPods.get(alice.userId);
+    expect(await works()).toEqual([200, ["running"]]);
+    expect(hub.store.activeKeys(alice.userId).filter((k) => k.kind === "cloud")).toHaveLength(1);
+
+    // With no device left the container stops too, until the person is back.
+    await admin(hub, "DELETE", `/api/admin/keys/${hub.store.activeKeys(alice.userId).find((k) => k.kind === "device")!.id}`);
+    await Bun.sleep(20);
+    expect(await works()).toEqual([401, ["stopped"]]);
+  });
+
+  test("a container that was just restarting does not outlive a reset, and one without a key gets a new one", async () => {
+    const { hub, host, containers, containerKey, ensure } = await hubWithCloud(), alice = await createUser(hub, "alice@example.com");
+    await ensure(alice.key);
+    const reset = async () => (await admin(hub, "POST", `/api/admin/users/${alice.userId}/reset`)).json.invite.url as string;
+    for (const lostAnswer of [false, true]) {
+      let go = () => {};
+      const waiting = new Promise<void>((started) => { host.beforeRestarted = () => new Promise((resolve) => { go = resolve; started(); }); });
+      const real = hub.ctx.fetch;
+      if (lostAnswer) hub.ctx.fetch = async (req) => { const res = await real(req); if (req.url.endsWith("/restart")) throw new Error("connection lost"); return res; };
+      const restarting = call(hub, "POST", "/api/cloud/pod/restart", { key: alice.key });
+      await waiting;
+      const invite = await reset();
+      go();
+      expect((await restarting).status).toBe(502);
+      if (lostAnswer) await sweepAccounts(hub.ctx);
+      expect([...containers.values()]).toEqual(["stopped"]);
+      hub.ctx.fetch = real;
+      alice.key = await acceptInvite(hub, invite);
+      await hub.ctx.ensuringPods.get(alice.userId);
+      expect([...containers.values()]).toEqual(["running"]);
+    }
+    host.beforeRestarted = async () => {};
+    expect((await call(hub, "POST", "/api/cloud/pod/restart", { key: alice.key })).status).toBe(200);
+    await reset();
+    // An admin starts it again before she is back. It does not come up with the key that stopped.
+    expect((await admin(hub, "POST", `/api/admin/cloud/pods/${alice.userId}/restart`)).status).toBe(200);
+    expect((await me(hub, containerKey(alice.userId))).status).toBe(200);
   });
 
   test("a reset signs out every device, keeps the data, and is in the log of the person", async () => {
@@ -338,6 +427,28 @@ describe("leaving", () => {
     host.down = false;
     await sweepAccounts(hub.ctx);
     expect([...containers.values()]).toEqual(["stopped"]);
+  });
+
+  test("a container the Hub was told to forget is stopped when its host is back, and a new one there is not", async () => {
+    const { hub, host, containers, ensure } = await hubWithCloud(), alice = await createUser(hub, "alice@example.com");
+    const forget = () => admin(hub, "DELETE", `/api/admin/cloud/pods/${alice.userId}?forget=1`);
+    await ensure(alice.key);
+    host.down = true;
+    await forget();
+    await admin(hub, "POST", `/api/admin/users/${alice.userId}/disable`);
+    await sweepAccounts(hub.ctx);
+    expect([...containers.values()]).toEqual(["running"]);
+    host.down = false;
+    await sweepAccounts(hub.ctx);
+    expect([...containers.values()]).toEqual(["stopped"]);
+    expect(hub.store.syncCloud.forgottenPods()).toEqual([]);
+
+    const key = await acceptInvite(hub, (await admin(hub, "POST", `/api/admin/users/${alice.userId}/enable`)).json.invite.url);
+    await ensure(key);
+    await forget();
+    expect((await ensure(key)).status).toBe(201);
+    await sweepAccounts(hub.ctx);
+    expect([...containers.values()]).toEqual(["running"]);
   });
 
   test("a container that was just starting does not outlive the account", async () => {
@@ -525,7 +636,7 @@ describe("how far an admin reaches", () => {
   });
 
   test("nothing that somebody uploaded, or a provider answered, runs as the Hub", async () => {
-    const page = "<script>steal()</script>", html = { "content-type": "text/html" };
+    const page = "<script>steal()</script>", html = { "content-type": "text/html", "content-security-policy": "frame-ancestors 'none'" };
     const hub = makeHub({ upstreamKeys: { openai: "sk" }, upstreamBases: { openai: "http://openai.fake" }, fetch: async () => new Response(page, { headers: html }) });
     const alice = await createUser(hub, "alice@example.com");
     const upload = (mimeType: string) => {

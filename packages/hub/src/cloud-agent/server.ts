@@ -26,6 +26,8 @@ export interface EnsureContainerInput {
   hubApiKey: string;
   dataDir: string;
   workspaceDir: string;
+  /** Has `.claude` and `.codex`: the agents' sessions and logins, which outlive the container. */
+  homeDir: string;
   envFilePath: string;
   image: string;
   memoryLimit: string;
@@ -156,6 +158,10 @@ export function createDockerPodRuntime(): PodContainerRuntime {
         `${input.dataDir}:/data`,
         "-v",
         `${input.workspaceDir}:/workspace`,
+        "-v",
+        `${join(input.homeDir, ".claude")}:/root/.claude`,
+        "-v",
+        `${join(input.homeDir, ".codex")}:/root/.codex`,
         "--env-file",
         input.envFilePath,
         input.image,
@@ -358,6 +364,8 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
       : join(workspacesRootDir, safeUserDir, "workspace");
     mkdirSync(dataDir, { recursive: true, mode: 0o700 });
     mkdirSync(workspaceDir, { recursive: true, mode: 0o700 });
+    const homeDir = join(userDataRoot, "home");
+    for (const dir of [".claude", ".codex"]) mkdirSync(join(homeDir, dir), { recursive: true, mode: 0o700 });
     const envFilePath = join(userDataRoot, "pod.env");
     const envFile = buildPodEnvFile({
       userName: input.userName,
@@ -389,6 +397,7 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
         hubApiKey: input.hubApiKey,
         dataDir,
         workspaceDir,
+        homeDir,
         envFilePath,
         image: podImage,
         memoryLimit,

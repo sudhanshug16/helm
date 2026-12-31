@@ -149,7 +149,7 @@ In **Hub Dashboard → Usage** (and `GET /api/admin/usage/overview` / `GET /api/
 
 An admin sees the names of your devices and can sign one out too. A signed-out device shows why. What was already copied to it stays on it: the Hub cannot wipe a computer. If it was stolen, also change the passwords and keys you had in Helm's secrets, and sign out devices in the list that you do not know: whoever had it could add one before you signed it out.
 
-Your cloud container has a key of its own. It never has admin rights, also when you are an admin, and it cannot add or sign out devices.
+Your cloud container has a key of its own. It never has admin rights, also when you are an admin, and it cannot add or sign out devices. Anybody who can open a terminal in the container can read that key, so it stops with every device you sign out. The container then starts anew with another key: agents that run in it stop, and its files stay, with the sessions and logins of Claude and Codex. Programs you installed in it are gone. If its cloud host does not answer, the Hub tries again every minute. With no device left, the container stays off until you sign in again. Whoever had a lost device could also have changed files or automations in the container, and the Hub does not undo that: look through them if the device was stolen.
 
 **You lost every device.** An admin can **Reset** your account. All keys stop, the cloud container stops, and there is a new invite for you. Your data stays. Devices that still run are told about the reset.
 

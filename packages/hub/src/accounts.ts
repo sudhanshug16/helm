@@ -4,7 +4,7 @@ import type { HubContext } from "./context";
 import type { HubApiKey, HubInvite, HubUser } from "./db";
 import { rmSync } from "node:fs";
 import { clipDir } from "./routes/clips";
-import { deleteCloudFiles, ensureUserCloudPod, stopCloudPod } from "./routes/cloud";
+import { cloudKeys, deleteCloudFiles, ensureUserCloudPod, renewCloudPod, stopCloudPod, stopForgottenPods } from "./routes/cloud";
 import { userRepoPath } from "./routes/git";
 
 /**
@@ -54,16 +54,18 @@ export function acceptInvite(ctx: HubContext, token: string, deviceName: string)
   })();
   if (!made) return { error: "This invite link was already used." };
   // The container's key stopped with the account. It comes back with a new one.
-  if (ctx.store.syncCloud.getCloudPodByUser(user.id) && !ctx.store.activeKeys(user.id).some((k) => k.kind === "cloud")) {
+  if (ctx.store.syncCloud.getCloudPodByUser(user.id) && cloudKeys(ctx, user.id).length === 0) {
     void ensureUserCloudPod(ctx, user, { forceEnsure: true }).catch((err: unknown) => ctx.log(`could not start the cloud container of ${user.id} again: ${messageOf(err)}`));
   }
   return { user, ...made };
 }
 
-/** Signs one device out, for good. */
+/** Signs one device out, for good. The container's key goes with it, see `renewCloudPod`. */
 export function signOutDevice(ctx: HubContext, key: HubApiKey, why: "person" | "admin"): void {
   ctx.auth.stopKeys([key.id], why);
   if (key.kind === "device") ctx.store.syncCloud.renewMesh(key.userId, [key.id]);
+  const container = key.kind === "device" ? renewCloudPod(ctx, key.userId) : stopCloudPod(ctx, key.userId);
+  void container.catch((err: unknown) => ctx.log(`the cloud container of ${key.userId}, after a sign-out: ${messageOf(err)}`));
 }
 
 /** Stops every key of a user, with what is open, and the invite. */
@@ -134,22 +136,28 @@ async function removeEverything(ctx: HubContext, userId: string): Promise<void> 
   ctx.store.deleteUser(userId);
 }
 
-/** Every minute: containers of disabled users that did not stop, and accounts whose time is up. */
+/** Every minute: containers that run without a key that works, and accounts whose time is up. */
 export async function sweepAccounts(ctx: HubContext, now = Date.now()): Promise<void> {
+  const failed = (id: string, err: unknown) => {
+    const message = messageOf(err);
+    if (message !== ctx.sweepErrors.get(id)) ctx.log(`account ${id}: ${message}`);
+    ctx.sweepErrors.set(id, message);
+  };
   for (const { id } of ctx.store.listUsers()) {
     // As of now: the one before may have taken a while, and an admin may have enabled this one since.
     const user = ctx.store.getUser(id);
-    if (!user?.disabled || ctx.deletingAccounts.has(id)) continue;
+    if (!user || ctx.deletingAccounts.has(id) || ctx.ensuringPods.has(id) || (!user.disabled && cloudKeys(ctx, id).length > 0)) continue;
     try {
-      if (user.deleteAt && Date.parse(user.deleteAt) <= now) {
+      // Its host may take long to answer, which the other accounts do not wait for.
+      if (!user.disabled) void renewCloudPod(ctx, id).then(() => ctx.sweepErrors.delete(id), (err: unknown) => failed(id, err));
+      else if (user.deleteAt && Date.parse(user.deleteAt) <= now) {
         await deleteAccount(ctx, user.id);
         ctx.store.addAudit({ actorId: null, actor: "Helm Hub", action: "Deleted the disabled account and its data", userId: user.id, user: user.email, detail: "" });
       } else await stopCloudPod(ctx, user.id);
-      ctx.sweepErrors.delete(id);
+      if (user.disabled) ctx.sweepErrors.delete(id);
     } catch (err) {
-      const message = messageOf(err);
-      if (message !== ctx.sweepErrors.get(id)) ctx.log(`account ${id}: ${message}`);
-      ctx.sweepErrors.set(id, message);
+      failed(id, err);
     }
   }
+  await stopForgottenPods(ctx, failed);
 }

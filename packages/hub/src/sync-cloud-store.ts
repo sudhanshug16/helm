@@ -723,13 +723,23 @@ export class HubSyncCloudStore {
         seen: input.lastSeenAt ?? null,
         now,
       });
-    this.db.query("INSERT OR IGNORE INTO hub_cloud_files (user_id, host_id) VALUES (?, ?)").run(input.userId, input.hostId);
+    this.db.query("INSERT INTO hub_cloud_files (user_id, host_id) VALUES (?, ?) ON CONFLICT DO UPDATE SET forgotten_pod = 0").run(input.userId, input.hostId);
     return this.getCloudPodByUser(input.userId)!;
   }
 
   /** The hosts that have files of a user, also from a container they no longer have. */
   hostsWithFiles(userId: string): StoredCloudHost[] {
     return (this.db.query("SELECT h.* FROM hub_cloud_hosts h JOIN hub_cloud_files f ON f.host_id = h.id WHERE f.user_id = ?").all(userId) as CloudHostRow[]).map(toCloudHost);
+  }
+
+  /** Whether a host may still run a container of a user that the Hub has no record of any more. */
+  setPodForgotten(userId: string, hostId: string, forgotten: boolean): void {
+    this.db.query("UPDATE hub_cloud_files SET forgotten_pod = ? WHERE user_id = ? AND host_id = ?").run(forgotten ? 1 : 0, userId, hostId);
+  }
+
+  forgottenPods(): { userId: string; host: StoredCloudHost }[] {
+    const rows = this.db.query("SELECT f.user_id, h.* FROM hub_cloud_files f JOIN hub_cloud_hosts h ON h.id = f.host_id WHERE f.forgotten_pod = 1").all() as (CloudHostRow & { user_id: string })[];
+    return rows.map((row) => ({ userId: row.user_id, host: toCloudHost(row) }));
   }
 
   /** The email addresses of everybody who has files on a host. */

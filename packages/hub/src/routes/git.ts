@@ -192,13 +192,17 @@ export function gitRoutes(ctx: HubContext): Hono<HubEnv> {
 
     const proc = Bun.spawn(["git", "http-backend"], { env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
 
-    // Pump the request body into the CGI's stdin concurrently with reading stdout. When the key stops meanwhile, git sees
-    // the end of a push that is not complete, and changes nothing.
+    // Pump the request body into the CGI's stdin concurrently with reading stdout. When the key stops meanwhile, or an
+    // admin who pushes to the org's repo no longer is one, git sees the end of a push that is not complete, and changes nothing.
+    const allowed = () => {
+      const now = ctx.auth.resolveRequest(req);
+      return now !== null && (target.kind === "user" || !push || isAdmin(now));
+    };
     const incoming = req.method !== "GET" && req.method !== "HEAD" ? req.body?.getReader() : undefined;
     const forget = principal.kind === "user" ? ctx.auth.whenStopped(principal.keyId, () => void incoming?.cancel().catch(() => undefined)) : () => {};
     const pump = (async () => {
       try {
-        for (let chunk = await incoming?.read(); chunk && !chunk.done; chunk = await incoming?.read()) {
+        for (let chunk = await incoming?.read(); chunk && !chunk.done && allowed(); chunk = await incoming?.read()) {
           proc.stdin.write(chunk.value);
           await proc.stdin.flush();
         }
@@ -206,6 +210,7 @@ export function gitRoutes(ctx: HubContext): Hono<HubEnv> {
         // client went away; let git see EOF
       } finally {
         forget();
+        void incoming?.cancel().catch(() => undefined);
         try {
           await proc.stdin.end();
         } catch {

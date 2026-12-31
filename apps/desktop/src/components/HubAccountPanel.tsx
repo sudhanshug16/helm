@@ -31,7 +31,7 @@ export function HubAccountPanel({ api, initial }: { api: HubAutomationsApi; init
     onClick={() => void inviting.run(async () => { setInvite(await api.hubInviteDevice()); await load(); })}>
     {inviting.busy ? <Spinner size={12} /> : <Plus size={12} />} Add a device</button>}>
     <div className="flex flex-col gap-3 p-4">
-      <p className="text-sm text-fg-2">Every device has a key of its own on Helm Hub. Sign one out when you lose it or give it away. Your admin sees this list, but never a key.</p>
+      <p className="text-sm text-fg-2">Every device has a key of its own on Helm Hub. Sign one out when you lose it or give it away. A cloud container then starts anew, and agents that run in it stop. Your admin sees this list, but never a key.</p>
       {invite && <div className="flex flex-col gap-1.5 rounded-lg border border-line bg-field/40 p-3">
         <p className="text-xs text-fg-2">Paste this link in Helm on the other device, under Settings, Helm Hub, or open it in a browser there. It works once, until {formatDate(invite.expiresAt)}, and signs in whoever has it.</p>
         <div className="flex min-w-0 items-center gap-2">

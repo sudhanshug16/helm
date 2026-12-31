@@ -546,10 +546,11 @@ CREATE TABLE hub_invites (
 CREATE TABLE hub_cloud_files (
   user_id TEXT NOT NULL REFERENCES hub_users(id) ON DELETE CASCADE,
   host_id TEXT NOT NULL REFERENCES hub_cloud_hosts(id) ON DELETE CASCADE,
+  forgotten_pod INTEGER NOT NULL DEFAULT 0,
   PRIMARY KEY (user_id, host_id)
 );
-INSERT INTO hub_cloud_files SELECT user_id, host_id FROM hub_cloud_pods;
-INSERT OR IGNORE INTO hub_cloud_files SELECT k.user_id, h.id FROM hub_api_keys k JOIN hub_cloud_hosts h ON k.label = 'cloud-pod-' || h.region;
+INSERT INTO hub_cloud_files (user_id, host_id) SELECT user_id, host_id FROM hub_cloud_pods;
+INSERT OR IGNORE INTO hub_cloud_files (user_id, host_id) SELECT k.user_id, h.id FROM hub_api_keys k JOIN hub_cloud_hosts h ON k.label = 'cloud-pod-' || h.region;
 
 CREATE TABLE hub_audit_log (
   seq INTEGER PRIMARY KEY AUTOINCREMENT,

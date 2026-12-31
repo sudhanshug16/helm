@@ -1869,7 +1869,7 @@ const SCRIPT = `
       if (act === "issue-status") { await api("PATCH", "/api/issues/" + encodeURIComponent(el.dataset.issue), { status: el.dataset.status }); toast("Issue " + el.dataset.status); return render(); }
       if (act === "revoke") {
         var own = el.dataset.keyScope === "me";
-        if (!confirm("Sign out " + (el.dataset.name || "this device") + "? Its key stops now and for good.")) return;
+        if (!confirm("Sign out " + (el.dataset.name || "this device") + "? Its key stops now and for good. If you have a cloud container, it starts anew with another key, and agents that run in it stop.")) return;
         await api("DELETE", (own ? "/api/me/keys/" : "/api/admin/keys/") + encodeURIComponent(el.dataset.key));
         toast("Signed out");
         return render();
@@ -1960,7 +1960,7 @@ const SCRIPT = `
         if (!confirm("Delete this user's Cloud Pod container?")) return;
         var podPath = "/api/admin/cloud/pods/" + encodeURIComponent(el.dataset.user);
         try { await api("DELETE", podPath); } catch (e) {
-          if (!confirm(e.message + " Is that host gone for good? Then the Hub can forget the container. If the host still runs, the container and its files stay there.")) return;
+          if (!confirm(e.message + " Is that host gone for good? Then the Hub can forget the container. If the host answers again, the Hub stops the container. Its files stay there.")) return;
           await api("DELETE", podPath + "?forget=1");
         }
         toast("Cloud Pod deleted");

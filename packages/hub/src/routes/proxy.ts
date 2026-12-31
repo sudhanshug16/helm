@@ -83,8 +83,8 @@ const STRIPPED_REQUEST_HEADERS = [
   "accept-encoding",
 ];
 
-/** Upstream response headers we drop (body is re-framed / decoded by fetch). */
-export const STRIPPED_RESPONSE_HEADERS = ["content-encoding", "content-length", "transfer-encoding", "connection", "keep-alive", "set-cookie"];
+/** Upstream response headers we drop (body is re-framed / decoded by fetch). What a page may do here, only the Hub says (`server.ts`). */
+export const STRIPPED_RESPONSE_HEADERS = ["content-encoding", "content-length", "transfer-encoding", "connection", "keep-alive", "set-cookie", "content-security-policy"];
 
 /** Build a standardized HTTP 429 response when a user exceeds a rolling 5h / 7d / monthly USD budget. */
 export function budgetExceededResponse(
