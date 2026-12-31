@@ -1,0 +1,90 @@
+namespace helm.setup
+
+priv fn ready() -> helm.engine.Facts { helm.engine.Facts { phase: .Ready } }
+priv fn states(v: View) -> Vec<str> { v.steps.map { s => s.state.clone() } }
+priv fn all_granted() -> helm.permissions.Granted { helm.permissions.Granted { accessibility: true, microphone: true, screen: true } }
+
+test "one step after the other, each with its button" {
+    let f = Facts { engine: ready(), port: 4242 }
+    let v = view(f)
+    assert states(v) == ["now", "later", "later", "later"]
+    assert v.steps[0].button.act == "getArdia"
+    assert v.steps[1].text == ""
+    f.ardia_found = true
+    // Helm puts itself in, so there is nothing to press.
+    assert view(f).steps[1].text == "Helm is installing the plugin…"
+    assert view(f).steps[1].button.label == ""
+    f.plugin = .Added
+    assert view(f).current() == "enable"
+    assert view(f).steps[2].button.act == "openPlugins"
+    f.connected = true
+    let v = view(f)
+    assert states(v) == ["done", "done", "done", "now"]
+    assert v.rows.len() == 3
+    assert v.rows[1].button.act == "permission microphone"
+    assert v.skip.act == "skipPermissions"
+    assert !v.done
+    f.permissions_skipped = true
+    let v = view(f)
+    assert v.done && !v.has_problem()
+    assert v.button.act == "openArdia"
+    assert v.rows.is_empty()
+}
+
+test "nothing is ready before helmd is" {
+    let f = Facts { engine: helm.engine.Facts { phase: .Starting }, port: 4242, ardia_found: true, plugin: .Added, connected: true, turned_on: true, granted: all_granted() }
+    assert !view(f).done
+    assert view(f).current() == ""
+    f.engine = ready()
+    assert view(f).done
+}
+
+test "a closed Ardia is fine, a silent plugin in an open one is off" {
+    let f = Facts { engine: ready(), port: 4242, ardia_found: true, plugin: .Added, turned_on: true, granted: all_granted() }
+    assert view(f).done
+    f.ardia_running = true
+    assert view(f).current() == "enable"
+    // Never switched on: not ready, whether Ardia runs or not.
+    f.ardia_running = false
+    f.turned_on = false
+    assert view(f).current() == "enable"
+}
+
+test "taken out or in the way: the person puts Helm in" {
+    let f = Facts { engine: ready(), port: 4242, ardia_found: true, plugin: .Removed }
+    assert view(f).steps[1].text == "Helm was taken out of Ardia."
+    assert view(f).steps[1].button.act == "addPlugin"
+    f.plugin = .None
+    f.plugin_error = "No room."
+    assert view(f).steps[1].text == "No room."
+    assert view(f).steps[1].button.act == "addPlugin"
+    // A plugin that works is there, however it came there.
+    f.connected = true
+    assert view(f).current() == "permissions"
+}
+
+test "a problem stands instead of the steps" {
+    let f = Facts { engine: helm.engine.Facts { phase: .Failed, reason: .PortTaken, holder: "Node" }, port: 4711 }
+    let v = view(f)
+    assert v.has_problem() && v.steps.is_empty()
+    assert v.text == "Node is using port 4711. Quit it, then try again."
+    assert v.button.act == "tryAgain"
+    f.engine.holder = ""
+    assert view(f).text.starts_with("Another app is using")
+    f.engine.reason = .Stuck
+    assert view(f).button.act == "restartEngine"
+    for reason in [helm.engine.Reason.Missing, .Refused, .NoPages, .Stopped] {
+        f.engine.reason = reason
+        assert view(f).button.act == "tryAgain"
+        // The menu bar item says the same (tray.blood).
+        assert !view(f).title.is_empty()
+    }
+}
+
+test "Screen Recording says that Helm has to be opened again" {
+    let f = Facts { engine: ready(), port: 4242, connected: true }
+    assert view(f).rows[2].text.contains("Reopen Helm")
+    f.granted.screen = true
+    assert !view(f).rows[2].text.contains("Reopen Helm")
+    assert view(f).rows[2].granted
+}

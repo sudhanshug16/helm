@@ -107,7 +107,7 @@ priv fn slow(config: Config, jobs: std.sync.Receiver<Job>) needs { Quick, http.C
 
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, Mac, Core.Live, std.sys.Threads.Live, http.LiteralLookup, tls.Disabled } {
+    provide { std.sys.Host, Mac, Natives, Core.Live, std.sys.Threads.Live, http.LiteralLookup, tls.Disabled } {
         let config = match configure() {
             .Ok(c) => c
             .Err(why) => { std.sys.Stdio.eprintln(why); return 1 }

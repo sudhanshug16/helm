@@ -89,8 +89,9 @@ what every module needs, in a commit of its own.
 
 ### A module's native part
 
-- C functions named `helm_<module>_…`, declared in your Blood file as a `shareable extern service` of your own. Text is
-  `(const uint8_t *, size_t)`, in Blood `[u8]`. More than three values go as one JSON object.
+- C functions named `helm_<module>_…`, declared in your Blood file as a `shareable extern service Native` of your own, which goes
+  into the list `Natives` in `services.blood`. Text is `(const uint8_t *, size_t)`, in Blood `[u8]`. More than three values go as
+  one JSON object.
 - They are called from the core's thread. Whatever touches AppKit goes through `HelmMain`.
 - Results come back with `HelmPost(module, kind, data)`, from any thread.
 - No rules in Objective-C. It shows, captures and asks; what is shown and when is decided in Blood, where it can be tested.
@@ -102,12 +103,16 @@ Every build without `--release` is "Helm Test", `dev.helm.mac.test`: port 4342, 
 Login. It refuses to start with the real port or folders. Its helmd has `HOME` in the same place, no Tailscale and no crash
 reports. `HELM_DATA_DIR`, `HELM_APP_DIR` and `HELM_LOCAL_PORT` choose others.
 
+Its setup window stays behind the others and says what it shows in `setup.json`; it shows no notification, and writes the last one
+to `notice.json`.
+
 `HELM_ARDIA_APP` is another app's id or path instead of Ardia's, so that a test leaves the real one alone.
 
 It writes what the menu shows to `menu.json` in its folder, and can be told things as if somebody pressed them:
 `build/tell "build/Helm Test.app" quit menu quit` (`scripts/tell.m`, made by `try.ts`; the released app doesn't listen). So a
 test needs no Accessibility. `try.ts` takes a free port and new folders, so several checkouts can be tried at once. Its
-`pretend` runs the app with a small script as helmd, for what the real one doesn't do on demand.
+`pretend` runs the app with a small script as helmd, for what the real one doesn't do on demand; `scripts/ardia.m` is a pretended
+Ardia that writes down what it is opened with.
 
 ## What Electron's app does, and who owes it
 
@@ -149,11 +154,12 @@ test needs no Accessibility. `try.ts` takes a free port and new folders, so seve
 
 ### tray (`ardia-tray.ts`): done, with the lines of the modules that exist; Open at Login not tried
 
-- Record a Clip… and Set Up… are there, but do nothing until `clips` and `setup` are built.
-
+- Record a Clip… is there, but does nothing until `clips` is built.
 - The order of all lines, the status line, the title beside the picture and its tooltip, Open at Login. An open menu stays.
 
-### setup: the setup window (`setup.ts`, `ardia-setup.ts`, `src/lib/setup-state.ts`, `SetupWindow`)
+### setup: the setup window (`setup.ts`, `ardia-setup.ts`, `src/lib/setup-state.ts`, `SetupWindow`): done
+
+What it says is decided in `src/setup_view.blood`, what happens in `src/setup.blood`, the plugin's files are `src/plugin.blood`.
 
 - 440 × 420, ticks by itself every 1.5 seconds; a Dock icon only while it is open; closes 0.9 seconds after all is done.
 - Steps Install Ardia, Add Helm, Turn Helm on, permissions (can be skipped); problems instead of steps, with one button.
@@ -164,11 +170,15 @@ test needs no Accessibility. `try.ts` takes a free port and new folders, so seve
 - When the app is opened: Ardia if all is there, else this window; nothing at login, after an update, or when a link follows.
   Comes up when helmd fails later, once per failure. Afterwards opens what was wanted, or a new chat.
 - Sets Open at Login once, when setup is done. Sets `app.setup.done` and `ardia_found`, which `tray` and `link` read.
+- In a test build Ardia's config folder is `ardia-config` in the app's own folder.
+- Not tried: a real Ardia, the Dock icon, Open at Login.
 
-### permissions (`permissions-manager.ts`)
+### permissions (`permissions-manager.ts`): done, asking not tried
 
 - State of microphone, camera, screen, accessibility and notifications; asking for each; the way to its place in System Settings.
-- One prompt at a time. `permissions.get`, `.request`, `.openSettings`.
+- For other modules: `helm.permissions.now()`, `.media("camera")`, and `.ask(mut app, "microphone", "dictation", "asked")`, after
+  which `dictation` hears `asked`. Never ask macOS another way: this one asks once, however many want to know.
+- `permissions.get`, `.request`, `.openSettings`.
 
 ### hotkeys (`modifier-hotkey.ts`, `scripts/helm-modifier-key.swift`, the `globalShortcut` parts)
 
@@ -227,10 +237,18 @@ test needs no Accessibility. `try.ts` takes a free port and new folders, so seve
 - Chats that wait and chats with something new, each once, 8 in the menu, then Show All Chats; Mark All as Read leaves the
   waiting ones. A new one counts after 1.5 seconds, in case it is being read.
 
-### notices (`notices.ts`, `src/lib/app-notices.ts`)
+### notices (`notices.ts`, `src/lib/app-notices.ts`): showing them is done, not tried with macOS; `feed` decides when
 
-- System notifications that lead to their place. One per chat, replaced by a newer one, taken away once read here or elsewhere.
-- None for a reply that is being read while Ardia is in front. A failed run is always said.
+- `helm.notices.show(mut app, Notice { text, chat, … })`: one per chat, replaced by a newer one; a click leads to its place, also
+  after Helm was opened again. `read: true` for a reply on screen: then it is shown only while Ardia isn't in front.
+- `helm.notices.read(app, chat)` takes the one of a chat away, once that was read here or elsewhere.
+- `feed` still owes when: after 1.5 seconds, not for a reply that is being read, always for a failed run (`app-notices.ts`).
+
+### power: sleep and waking: done, real sleep not tried
+
+- Tells helmd `power.sleeping` and `power.woke`, one after the other and never both at once, so that the person's other computers
+  go on with its chats. The sleep waits for helmd's answer, 2 seconds at most. Waking is said again until helmd took it, 10 times.
+- A helmd that doesn't know these calls refuses them, and nothing else happens.
 
 ### updates (`updater.ts`, `src/lib/desktop-updates.ts`)
 
@@ -247,16 +265,19 @@ test needs no Accessibility. `try.ts` takes a free port and new folders, so seve
 - `diagnostics.get`: versions, permissions, memory, the last 300 log lines, cleaned. `logs.open`, `telemetry.get`, `.set`.
 - `src/log.blood` writes the lines already, to the same `logs/main.jsonl`. The cleaning (`redactDiagText`) is missing, so callers must stay careful.
 
-### cli: the `helm` command (`cli-install.ts`)
+### cli: the `helm` command (`cli-install.ts`): done, asking for an administrator not tried
 
-- Links `helm` and `helmd` into `~/.local/bin`, and `/usr/local/bin` when that can be written, at each start of a released build.
+- Links `helm` and `helmd` into `~/.local/bin`, and `/usr/local/bin` when that can be written, at each start.
   Never over somebody else's file. `cli.install` may ask for an administrator. `cli.status`.
+- A test build has `user-bin` and `system-bin` in its own folder instead, and never asks.
+- An app that macOS runs from a passing place (downloaded and never moved) makes no links: they would lead nowhere the next time.
 
-### links (`deep-links.ts`, `default-browser.ts`, `web-app-routing.ts`, `page-calls.ts`)
+### links (`deep-links.ts`, `default-browser.ts`, `page-calls.ts`): done, not tried with macOS handing over a link
 
-- `helm://chat/…` to its chat or App; `http(s)` to Ardia while Helm is the default browser, never with a password in it;
-  `slack://` as the web address. AppKit's `open` arrives here as the kind `open`.
+- `helm://chat/…` to its chat or App; `http(s)` to Ardia while Helm is the default browser, never with a password in it.
+  AppKit's `open` arrives here as the kind `open`. The released app takes `helm://` for itself at each start.
 - `cloudFolder.open`: the folder helmd names; one that looks like a file or an app is only shown. `browserSettings.open`.
+- Left out: `slack://`. macOS never gave it to Helm, which doesn't claim it.
 
 ### Gone with Electron
 

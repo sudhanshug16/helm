@@ -91,7 +91,7 @@ static HelmApp *delegate;
 static BOOL asked;
 
 @implementation HelmApp
-- (void)applicationWillFinishLaunching:(NSNotification *)note { (void)note; HelmTrayStart(); }
+- (void)applicationWillFinishLaunching:(NSNotification *)note { (void)note; HelmTrayStart(); HelmNoticesStart(); HelmPowerStart(); }
 - (void)applicationDidFinishLaunching:(NSNotification *)note {
     // The event that started the app says whether that was macOS at login.
     NSAppleEventDescriptor *event = NSAppleEventManager.sharedAppleEventManager.currentAppleEvent;

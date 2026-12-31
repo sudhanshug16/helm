@@ -1,0 +1,39 @@
+namespace helm.links
+
+priv fn leads(raw: str) -> str {
+    match read(raw) { .Chat(id) => "chat $id", .Page(id, page) => "page $id/$page", .Web(url) => url.clone(), .None => "" }
+}
+
+test "a chat's address leads to the chat or the App" {
+    assert leads("helm://chat/thread/thr_1") == "chat thr_1"
+    assert leads(" HELM://CHAT/thread/thr_1/?run=run_2#x ") == "chat thr_1"
+    assert leads("helm://chat/studio/app_1") == "page app_1/"
+    assert leads("helm://chat/studio/app_1?page=home&turn=t-1") == "page app_1/home"
+}
+
+test "an address that is anything else leads nowhere" {
+    for raw in ["", "helm://", "helm://chat", "helm://chat/thread", "helm://chat/thread/", "helm://settings/thread/x", "helm://chat/other/x", "helm://chat/thread/a/b"
+        "helm://chat/thread/..%2Fx", "helm://chat/thread/a%20b", "helm://chat/thread/a?run=../x", "helm://chat/studio/a?page=x%26y", "helm:chat/thread/a"
+        "javascript:alert(1)", "file:///etc/passwd", "ardia://settings", "slack://open"] {
+        assert leads(raw) == ""
+    }
+    let long = "helm://chat/thread/"
+    for _ in 0..129 { long.push("a") }
+    assert leads(long) == ""
+}
+
+test "a web address goes on as it is, but never with a password in it" {
+    assert leads("https://example.com/a/b?x=1#diff") == "https://example.com/a/b?x=1#diff"
+    assert leads("  http://localhost:3000/test  ") == "http://localhost:3000/test"
+    assert leads("https://user:pass@example.com/") == ""
+    assert leads("https://user@example.com/") == ""
+    let long = "https://example.com/"
+    for _ in 0..9000 { long.push("a") }
+    assert leads(long) == ""
+}
+
+test "a folder that looks like an app is never started" {
+    assert is_plain("/Users/a/Helm Cloud")
+    assert is_plain("/Users/a.b/Cloud")
+    assert !is_plain("/Applications/Some.app")
+}

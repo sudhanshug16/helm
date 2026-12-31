@@ -1,0 +1,8 @@
+namespace helm.notices
+
+test "a newer notice about the same thing takes the place of the older" {
+    assert Notice { text: "a", chat: "t1" }.key() == Notice { text: "b", chat: "t1", read: true }.key()
+    assert Notice { chat: "t1" }.key() != Notice { chat: "t2" }.key()
+    assert Notice { section: "settings", hash: "tab=updates" }.key() != Notice { section: "settings", hash: "tab=secrets" }.key()
+    assert Notice { text: "a" }.key() != Notice { text: "b" }.key()
+}

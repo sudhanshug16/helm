@@ -57,7 +57,10 @@ pub enum Order {
 pub fn hear(mut app: helm.App, msg: helm.Msg) needs { helm.Quick } {
     match msg.kind {
         "facts" => {
-            app.engine.facts = read(msg.data)
+            let next = read(msg.data)
+            // Nothing new, but somebody pressed a button in the setup window and waits for an answer.
+            if next == app.engine.facts { app.tell("setup", "engine-looked", ""); return }
+            app.engine.facts = next
             app.menu_changed()
             if app.engine.facts.phase == .Ready && !app.link.up { app.dial() }
             // For whoever waits for helmd, or has to tell the person: setup, ardia, updates.
@@ -498,6 +501,7 @@ pub fn run(config: helm.Config, times: Times, move orders: std.sync.Receiver<Ord
     }
     while !r.closing {
         let force = r.restart
+        let asked = force || r.again
         r.again = false
         r.restart = false
         let found = if force { r.force() } else { r.ensure() }
@@ -513,9 +517,9 @@ pub fn run(config: helm.Config, times: Times, move orders: std.sync.Receiver<Ord
         let wait = if next.phase == .Failed { wait_after(r.failures, next.reason, r.times) } else { r.times.watch_ms }
         if next != r.facts {
             r.log(if next.phase == .Failed { "warn" } else { "info" }, "engine", "{\"state\":${helm.quote(phase_word(next.phase))},\"reason\":${helm.quote(reason_word(next.reason))}}")
-            helm.Core.post("engine", "facts", write(next))
             r.facts = next
-        }
+        } else if !asked { r.rest(wait); continue }
+        helm.Core.post("engine", "facts", write(r.facts))
         r.rest(wait)
     }
     r.stop_own()

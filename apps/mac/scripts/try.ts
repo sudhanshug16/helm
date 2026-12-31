@@ -7,7 +7,7 @@
  * with their name, such as `crash`. Not a *.test.ts: CI's Linux machines can't run it.
  */
 import { spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -53,8 +53,9 @@ function prepare(): void {
 }
 function start(): void { prepare(); open(); }
 /** A copy of the app whose helmd is a small script, for what the real one doesn't do on demand. */
-function pretend(how: string): void {
+function pretend(how: string, before = () => {}): void {
   prepare();
+  before();
   app = join(room, "Helm Test.app");
   const copied = run("cp", ["-c", "-R", built, app]);
   if (copied.status !== 0) throw new Error(copied.stderr);
@@ -72,6 +73,8 @@ async function end(): Promise<void> {
   await until("the app ends", () => !appPid() && !helmdPid(), 12_000).catch(() => {
     for (const pid of [appPid(), helmdPid()]) if (pid) process.kill(pid, "SIGKILL");
   });
+  for (const pid of pids(join(ardia(), "Contents/MacOS/Ardia"))) process.kill(pid);
+  env.HELM_ARDIA_APP = "dev.helm.no-ardia";
   if (room) rmSync(room, { recursive: true, force: true });
 }
 const ready = () => until("Helm runs and has its link", () => log().some((line) => line.msg === "engine" && line.data?.state === "ready") && menu()[0]?.startsWith("Helm"));
@@ -82,7 +85,11 @@ const listen = (answer: string | undefined) => new Promise<Server>((done) => {
 });
 
 const pretended = `
+const { appendFileSync } = require("node:fs");
 const how = process.env.HELM_PRETEND;
+/** What the app said, for a test to read; and what the test wants it to hear, by a POST to /pretend. */
+const heard = (text) => appendFileSync(process.env.HELM_DATA_DIR + "/heard", text + "\\n");
+let link, woke = 0;
 if (how === "dies") { console.error("Error: pretended"); process.exit(3); }
 if (how === "stubborn") process.on("SIGTERM", () => {});
 await Bun.write(process.env.HELM_DATA_DIR + "/credentials.json", JSON.stringify({ ownerToken: "pretended" }));
@@ -94,11 +101,16 @@ Bun.serve({
     if (pathname === "/health") return Response.json({ service: "helmd", podId: "here" });
     if (pathname === "/ws/desktop") return server.upgrade(request) ? undefined : new Response("no", { status: 400 });
     if (pathname === "/app/") return new Response("Helm", { status: how === "nopages" ? 404 : 200 });
+    if (pathname === "/pretend") { link?.send(await request.text()); return new Response("ok"); }
     const { method, params } = await request.json();
+    heard(method);
+    if (method === "power.woke" && how === "wakes" && ++woke < 3) return new Response("not yet", { status: 503 });
+    if (method === "power.sleeping") await Bun.sleep(300);
+    if (method === "hub.files.status") return Response.json({ result: { folderPath: "not/a/whole/path" } });
     if (method === "runs.list") return Response.json({ result: { items: ["t1", "t2", "t3"].map((threadId) => ({ podId: "here", threadId })).concat({ podId: "elsewhere", threadId: "t9" }) } });
     return Response.json({ result: { thread: threads[params.threadId] } });
   },
-  websocket: { message(socket, text) { if (how !== "refuses" && JSON.parse(text).token === "pretended") socket.send('{"type":"ready"}'); } },
+  websocket: { message(socket, text) { link = socket; if (!text.includes("pretended")) heard(text); if (how !== "refuses" && JSON.parse(text).token === "pretended") socket.send('{"type":"ready"}'); } },
 });
 `;
 
@@ -111,6 +123,36 @@ const call = async (method: string, key: string) => {
   });
   return await answer.json() as { result?: any; error?: string };
 };
+
+/** What the setup window says and what the app told the pretended helmd, one a line. */
+const setup = () => { try { return JSON.parse(read(join(own(), "setup.json"))) as { view: any; busy: string; error: string }; } catch { return undefined; } };
+const step = () => setup()?.view.steps.find((one: { state: string }) => one.state === "now")?.id as string | undefined;
+const heard = () => read(join(data(), "heard")).split("\n").filter(Boolean);
+const tells = (frame: object) => fetch(`${origin}/pretend`, { method: "POST", body: JSON.stringify(frame) });
+/** A page's call by way of the pretended helmd, with the key the app gave the browser. */
+let asked = 0;
+async function asks(method: string, params: object = {}): Promise<{ ok: boolean; result?: any; error?: string }> {
+  const id = `call_${++asked}`, { key } = JSON.parse(read(join(own(), "ardia.json"))) as { key: string };
+  await tells({ type: "call", id, method, params, key });
+  const answer = () => heard().filter((line) => line.startsWith("{")).map((line) => JSON.parse(line)).find((frame) => frame.type === "result" && frame.id === id);
+  await until(`an answer to ${method}`, answer, 8000);
+  return answer();
+}
+/** The pretended Ardia of scripts/ardia.m, and what it was opened with. */
+const ardia = () => join(room, "Ardia.app");
+const opened = () => read(join(room, "opened")).split("\n").slice(0, -1);
+function installArdia(): void {
+  mkdirSync(join(ardia(), "Contents/MacOS"), { recursive: true });
+  const built = run("xcrun", ["clang", "-fobjc-arc", join(mac, "scripts/ardia.m"), "-framework", "AppKit", "-o", join(ardia(), "Contents/MacOS/Ardia")]);
+  if (built.status !== 0) throw new Error(built.stderr);
+  writeFileSync(join(ardia(), "Contents/Info.plist"), `<?xml version="1.0"?><plist version="1.0"><dict><key>CFBundleExecutable</key><string>Ardia</string>
+    <key>CFBundleIdentifier</key><string>dev.helm.mac.test.ardia</string><key>CFBundlePackageType</key><string>APPL</string><key>LSUIElement</key><true/></dict></plist>`);
+}
+/** Everything set up but the permissions, with the plugin switched on. */
+async function settle(how: string, ready = true): Promise<void> {
+  pretend(how, () => { env.HELM_ARDIA_APP = ardia(); installArdia(); if (ready) writeFileSync(join(own(), "ardia.json"), JSON.stringify({ permissionsSeen: true })); });
+  await until("Helm is in Ardia", () => step() === "enable");
+}
 
 const parts: Record<string, () => Promise<void>> = {
   async start() {
@@ -247,6 +289,106 @@ const parts: Record<string, () => Promise<void>> = {
     say("quit", "restart");
     await until("another one runs", () => appPid() && appPid() !== first, 15_000);
     await until("it came up quietly", () => log().filter((line) => line.msg === "Helm launched").length === 2);
+  },
+  /** From nothing to all done: Ardia comes, Helm puts itself in, the person switches it on and says Not Now to permissions. */
+  async setup() {
+    pretend("works", () => { env.HELM_ARDIA_APP = ardia(); });
+    await until("setup asks for Ardia", () => step() === "ardia");
+    // Somebody wants a chat meanwhile. It opens when all is there.
+    say("links", "open", "helm://chat/thread/thr_wanted?run=run_1");
+    await until("it can't", () => log().some((line) => line.msg === "could not open Ardia"), 25_000);
+    installArdia();
+    await until("Helm is in Ardia", () => step() === "enable", 5000);
+    const place = join(own(), "ardia-config"), address = JSON.parse(read(join(place, "helm.json"))) as { url: string; key: string };
+    check("the plugin", existsSync(join(place, "plugins/helm/plugin.json")) && existsSync(join(place, "plugins/helm/src/main.ts")));
+    check("the address and the key", address.url === `http://helm.localhost:${PORT}` && address.key.length === 43 && address.key === JSON.parse(read(join(own(), "ardia.json"))).key);
+    for (const file of [join(place, "helm.json"), join(own(), "ardia.json")]) check(`${file} is private`, (statSync(file).mode & 0o777) === 0o600);
+    say("setup", "act", "openPlugins");
+    await until("Ardia's plugin settings", () => opened().includes("ardia://settings/plugins"));
+    await tells({ type: "browser", connected: true });
+    await until("the permissions step", () => step() === "permissions", 5000);
+    check("its rows", setup()!.view.rows.length === 3 && setup()!.view.skip.act === "skipPermissions");
+    say("setup", "act", "skipPermissions");
+    await until("the window closes", () => !setup(), 5000);
+    check("the menu", menu()[0]?.endsWith("is running"));
+    // The plugin is asked first, and here it says nothing.
+    await until("the chat is asked for", () => heard().some((line) => line.includes("show_page") && line.includes("thr_wanted")), 3000);
+    await until("the chat opens", () => opened().some((url) => url.endsWith("#thread=thr_wanted")), 5000);
+    check("one window was opened", log().filter((line) => line.msg === "setup window opened").length === 1);
+  },
+  /** Taken out of Ardia, Helm says so and comes back only when the person wants it. */
+  async removed() {
+    await settle("works");
+    await tells({ type: "browser", connected: true });
+    await until("all is there", () => !setup());
+    await tells({ type: "browser", connected: false });
+    rmSync(join(own(), "ardia-config/plugins/helm"), { recursive: true });
+    say("setup", "menu", "show");
+    await until("setup says so", () => step() === "add" && /taken out/.test(setup()!.view.steps[1].text), 5000);
+    await wait(2500);
+    check("it didn't come back by itself", !existsSync(join(own(), "ardia-config/plugins/helm")));
+    say("setup", "act", "addPlugin");
+    await until("it is back, and has to be switched on again", () => step() === "enable", 5000);
+    check("the button rests", setup()!.busy === "");
+  },
+  /** helmd fails while everything is set up: the window comes up once, and goes when it works again. */
+  async trouble() {
+    await settle("works");
+    await tells({ type: "browser", connected: true });
+    await until("all is there", () => !setup());
+    await until("a new chat", () => opened().some((url) => url.endsWith("#new")));
+    process.kill(helmdPid()!, "SIGKILL");
+    writeFileSync(engine(), "#!/bin/sh\nexit 1\n");
+    await until("the window says so", () => setup()?.view.title === "Helm couldn’t start", 15_000);
+    check("a button", setup()!.view.button.act === "tryAgain");
+    writeFileSync(engine(), `#!${process.execPath}\n${pretended}`);
+    say("setup", "act", "tryAgain");
+    await until("helmd is back", healthy);
+    await until("the menu is as before", () => !/start/.test(menu()[0] ?? ""), 8000);
+    await tells({ type: "browser", connected: true });
+    await until("the window goes", () => !setup(), 8000);
+// Longer than it takes to ask the plugin and then open the address.
+    await wait(2500);
+    check("the person goes on where they were", opened().filter((url) => url.endsWith("#new")).length === 1);
+  },
+  /** Links from other apps, a click on a notification, and what a page may ask for. */
+  async links() {
+    await settle("works");
+    await tells({ type: "browser", connected: true });
+    await until("all is there", () => !setup());
+    await until("a new chat", () => opened().some((url) => url.endsWith("#new")));
+    say("links", "open", "https://example.com/a?b=1#c");
+    await until("a web page", () => opened().includes("https://example.com/a?b=1#c"));
+    check("the log has no whole address", !read(join(own(), "logs/main.jsonl")).includes("b=1"));
+    say("links", "open", "https://me:secret@example.com/");
+    say("links", "open", "file:///etc/passwd");
+    say("links", "open", "helm://chat/studio/app_1?page=home");
+    await until("an App", () => opened().some((url) => url.endsWith("section:apps&bare=1#app=app_1&page=home")));
+    check("nothing else", !opened().some((url) => /secret|passwd/.test(url)));
+    say("notices", "clicked", JSON.stringify({ chat: "thr_noticed" }));
+    await until("the chat of a notification", () => heard().some((line) => line.includes("show_chat") && line.includes("thr_noticed")), 3000);
+
+    check("Ardia's settings", (await asks("browserSettings.open")).result?.ok === true && opened().includes("ardia://settings"));
+    const folder = await asks("cloudFolder.open");
+    check(`a folder that isn't one (${JSON.stringify(folder)})`, folder.error === "Helm could not tell where the Cloud folder is.");
+    const allowed = await asks("permissions.get");
+    check(`permissions (${JSON.stringify(allowed)})`, allowed.result?.platform === "darwin" && typeof allowed.result.accessibility === "boolean" && ["not-determined", "denied", "granted"].includes(allowed.result.microphone)
+      && ["not-determined", "denied", "granted"].includes(allowed.result.notifications) && Date.parse(allowed.result.checkedAt) > 0);
+    check("an unknown permission", !(await asks("permissions.request", { kind: "contacts" })).ok);
+    check("a test notification", (await asks("permissions.request", { kind: "notifications" })).ok && /look like this/.test(read(join(own(), "notice.json"))));
+    const command = await asks("cli.status");
+    check(`the helm command (${JSON.stringify(command)})`, command.result?.supported && command.result.installedPath === join(own(), "user-bin/helm") && !command.result.inSystemPath);
+    check("its link", readlinkSync(join(own(), "user-bin/helm")) === realpathSync(engine()));
+  },
+  /** The Mac sleeps and wakes, as native/Power.m would say it: helmd hears both, in order, and waking again until it answers. */
+  async power() {
+    await settle("wakes");
+    say("power", "sleep");
+    say("power", "wake");
+    await until("helmd knows", () => heard().filter((line) => line === "power.woke").length === 3, 6000);
+    await wait(1500);
+    const said = heard().filter((line) => line.startsWith("power."));
+    check(`the order (${said})`, JSON.stringify(said) === JSON.stringify(["power.sleeping", "power.woke", "power.woke", "power.woke"]));
   },
   /** Opening it twice leaves one. */
   async twice() {

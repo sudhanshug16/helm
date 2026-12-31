@@ -23,3 +23,5 @@ void HelmMainSync(dispatch_block_t work);
 
 /// Called on the main thread before the app starts to run, once per file that needs it.
 void HelmTrayStart(void);
+void HelmNoticesStart(void);
+void HelmPowerStart(void);

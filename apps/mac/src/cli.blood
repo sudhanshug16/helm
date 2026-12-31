@@ -1,11 +1,157 @@
-/// The `helm` command (`electron/cli-install.ts`).
-///
-/// Not built yet: README.md lists what it owes.
+/// The `helm` command: links to the helmd in this app, in `~/.local/bin` and `/usr/local/bin`. Never over somebody else's
+/// file, such as Kubernetes' `helm`.
 namespace helm.cli
 
-pub fn hear(mut _app: helm.App, _msg: helm.Msg) needs { helm.Quick } {}
+pub struct Places {
+    /// helmd in this app. Empty when it can't be linked to.
+    pub binary: str = ""
+    pub system: str = ""
+    pub user: str = ""
+    /// May ask for an administrator.
+    pub asks: bool = false
+}
+
+/// A test build has folders of its own and never asks.
+priv fn places(c: helm.Config) -> Places needs { std.sys.Fs } {
+    let binary = "${c.resources}/bin/helmd"
+    let real = c.bundle == helm.RELEASED
+    Places {
+        // macOS runs a downloaded app that was never moved from a place that is gone the next time.
+        binary: if is_file(binary) && !binary.contains("/AppTranslocation/") { binary } else { "" }
+        system: if real { "/usr/local/bin".clone() } else { "${c.own}/system-bin" }
+        user: if real { "${c.home}/.local/bin" } else { "${c.own}/user-bin" }
+        asks: real
+    }
+}
+priv fn is_file(path: str) -> bool needs { std.sys.Fs } {
+    let s: Option<std.sys.Stat> = try std.sys.Fs.stat(path)
+    if s is .Some(s) { s.kind == .File && s.len > 0 } else { false }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Found {
+    Missing
+    /// Leads to this app's helmd already.
+    Same
+    /// Made by a Helm that was somewhere else. It may be replaced.
+    Helm
+    Foreign
+}
+pub fn look(link: str, binary: str) -> Found needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(link) ?? true) { return .Missing }
+    // A plain file isn't one of ours.
+    let to = std.sys.Fs.read_link(link) catch { std.sys.IoError { .. } => return .Foreign }
+    if !binary.is_empty() && to == binary { return .Same }
+    if helm.engine.is_helmd(to) { .Helm } else { .Foreign }
+}
+
+/// `DesktopCliInstallStatus` in the pages.
+@derive(std.Json)
+pub struct Status {
+    pub supported: bool
+    pub installed: bool
+    @std.Json(rename: "installedPath", omit_empty) pub installed_path: str = ""
+    @std.Json(rename: "linkedPaths") pub linked_paths: Vec<str> = []
+    @std.Json(rename: "binaryPath", omit_empty) pub binary_path: str = ""
+    @std.Json(rename: "inSystemPath") pub in_system_path: bool = false
+    @std.Json(rename: "conflictPath", omit_empty) pub conflict_path: str = ""
+    @std.Json(omit_empty) pub detail: str = ""
+}
+
+pub fn status(p: Places) -> Status needs { std.sys.Fs } {
+    let (system, user) = ("${p.system}/helm", "${p.user}/helm")
+    let (at_system, at_user) = (look(system, p.binary), look(user, p.binary))
+    let ours = if p.binary.is_empty() { Found.Helm } else { Found.Same }
+    let linked: Vec<str> = []
+    if at_system == ours { linked.push(system.clone()) }
+    if at_user == ours { linked.push(user.clone()) }
+    let s = Status {
+        supported: !p.binary.is_empty(), installed: linked.len() > 0, installed_path: if linked.len() > 0 { linked[0].clone() } else { "" }
+        linked_paths: linked, binary_path: p.binary.clone(), in_system_path: at_system == ours
+        conflict_path: if at_system == .Foreign { system.clone() } else if at_user == .Foreign { user.clone() } else { "" }
+    }
+    s.detail = if !s.supported { "Move Helm to Applications to use the helm command." }
+        else if s.in_system_path { "Linked at $system." }
+        else if at_system == .Foreign && at_user == .Same { "Linked at $user. Left existing $system untouched (another program owns it)." }
+        else if at_system == .Foreign { "Another program already owns $system (for example Kubernetes Helm)." }
+        else if at_user == .Same { "Linked at $user. Install in ${p.system} to make helm available in every shell automatically." }
+        else if at_user == .Foreign { "Another program already owns $user." }
+        else { "" }
+    s
+}
+
+/// Makes the links that need nobody's leave: in the person's own folder, and in the system's when that can be written.
+pub fn link(p: Places) needs { std.sys.Fs } {
+    if p.binary.is_empty() { return }
+    let _: Option<()> = try std.sys.Fs.make_dir_all(p.user)
+    // `/usr/local/bin` isn't made here: on a new Mac that takes an administrator.
+    for dir in [p.user.clone(), p.system.clone()] {
+        for name in ["helm", "helmd"] {
+            let at = "$dir/$name"
+            match look(at, p.binary) { .Missing | .Helm => {}, _ => continue }
+            // Put in place whole, so that there is no moment without one.
+            let next = "$dir/.$name.helm-new"
+            try {
+                std.sys.Fs.remove_tree(next)?
+                std.sys.Fs.symlink(p.binary, next)?
+                std.sys.Fs.rename(next, at)?
+            } catch { std.sys.IoError { .. } => {} }
+        }
+    }
+}
+
+/// `text` as one word for the shell, and as text for AppleScript.
+priv fn word(text: str) -> str { "'${text.replace("'", "'\\''")}'" }
+priv fn quoted(text: str) -> str { "\"${text.replace("\\", "\\\\").replace("\"", "\\\"")}\"" }
+
+/// What the administrator lets happen. Only for a place where nobody else's `helm` is.
+pub fn script(p: Places, with_helmd: bool) -> str {
+    let c = "mkdir -p ${word(p.system)} && ln -sfn ${word(p.binary)} ${word("${p.system}/helm")}"
+    if with_helmd { c.push(" && ln -sfn ${word(p.binary)} ${word("${p.system}/helmd")}") }
+    "do shell script ${quoted(c)} with administrator privileges"
+}
+
+/// From Settings: the system's folder too, with macOS asking for an administrator when that is needed.
+priv fn install(p: Places) -> Status needs { std.sys.Fs, std.sys.Process } {
+    link(p)
+    let s = status(p)
+    if !p.asks || !s.supported || s.in_system_path || look("${p.system}/helm", p.binary) == .Foreign { return s }
+    let helmd = look("${p.system}/helmd", p.binary)
+    let c = std.sys.command("/usr/bin/osascript")
+    for a in ["-e", script(p, helmd == .Missing || helmd == .Helm)] { c.args.push(a.clone()) }
+    std.sys.timeout(mut c, 120_000_000_000)
+    let wrong = match try std.sys.Process.run_status(c) {
+        .Ok(out) => if out.status == .Code(0) { "" } else if out.stderr.trim().is_empty() { "Authorization failed" } else { out.stderr.trim().clone() }
+        .Err(_) => "Authorization failed"
+    }
+    let after = status(p)
+    if !wrong.is_empty() {
+        after.detail = if !wrong.contains("-128") { "Could not link ${p.system}/helm: $wrong" }
+            else if after.installed { "Canceled. Still linked at ${after.installed_path}." } else { "Canceled." }
+    }
+    after
+}
+
+pub fn hear(mut app: helm.App, msg: helm.Msg) needs { helm.Quick } {
+    if msg.kind == "started" { app.work("cli", "linked", ""); return }
+    if msg.kind == "linked" { helm.log.info(app.config, "app", "auto-linked bundled cli", msg.data); return }
+    let w = msg.kind.split(" ")
+    if w.len() == 2 { helm.link.answer(mut app, w[1], msg.data) }
+}
 
 /// Slow work, on a thread of its own. What it gives comes back to `hear` under the same kind.
-pub fn work(_config: helm.Config, _job: helm.Job) -> str needs { helm.Quick, http.Client } { "" }
+pub fn work(config: helm.Config, job: helm.Job) -> str needs { helm.Quick, http.Client } {
+    let p = places(config)
+    if job.kind == "linked" {
+        link(p)
+        let s = status(p)
+        // For the log: no paths, they have the person's name in them.
+        return "{\"installed\":${s.installed},\"inSystemPath\":${s.in_system_path},\"conflict\":${!s.conflict_path.is_empty()}}"
+    }
+    std.json.encode(if job.kind.starts_with("install ") { install(p) } else { status(p) })
+}
 
-pub fn call(mut _app: helm.App, _call: helm.Call) -> helm.Reply needs { helm.Quick } { .No("This version of the Helm app can't do that yet.") }
+pub fn call(mut app: helm.App, call: helm.Call) -> helm.Reply needs { helm.Quick } {
+    app.work("cli", "${if call.method == "cli.install" { "install" } else { "status" }} ${call.id}", "")
+    .Later
+}

@@ -73,6 +73,7 @@ pub struct App {
     pub tray: helm.tray.State = helm.tray.State.new()
     pub setup: helm.setup.State = helm.setup.State.new()
     pub permissions: helm.permissions.State = helm.permissions.State.new()
+    pub power: helm.power.State = helm.power.State.new()
     pub hotkeys: helm.hotkeys.State = helm.hotkeys.State.new()
     pub dictation: helm.dictation.State = helm.dictation.State.new()
     pub point: helm.point.State = helm.point.State.new()

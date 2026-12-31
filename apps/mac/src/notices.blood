@@ -1,9 +1,56 @@
-/// Helm's notifications, and where a click on one goes (`electron/notices.ts`).
+/// Helm's notifications, and where a click on one goes. macOS keeps them: also one from before Helm was opened again leads
+/// to its place.
 ///
-/// Not built yet: README.md lists what it owes.
+/// `helm.notices.show(mut app, Notice { text: "Reply ready", chat: id, reply: true })`. A chat that was read takes its
+/// notification away: `helm.notices.read(chat)`.
 namespace helm.notices
+
+pub shareable extern service Native {
+    fn show(notice: [u8]) = "helm_notices_show"
+    fn drop(id: [u8]) = "helm_notices_drop"
+}
+
+@derive(std.Json)
+pub struct Notice {
+    pub text: str = ""
+    /// What it is about: a chat, or one of Helm's pages as `helm.ardia.open_page` takes it. Neither: a click brings up Ardia.
+    pub chat: str = ""
+    pub section: str = ""
+    pub hash: str = ""
+    /// The page of its chat has just shown it. That is enough when the person is looking at Ardia.
+    pub read: bool = false
+}
+
+/// A newer one about the same thing takes the place of the older.
+pub fn Notice.key(n: Notice) -> str {
+    if !n.chat.is_empty() { "chat:${n.chat}" } else if !n.section.is_empty() { "page:${n.section}#${n.hash}" } else { "text:${helm.cut(n.text, 400)}" }
+}
+
+/// What macOS gets to know. `at` comes back with a click.
+@derive(std.Json)
+priv struct Shown { id: str, body: str, at: Notice, unless_front: str }
 
 pub struct State {}
 pub fn State.new() -> State { State {} }
 
-pub fn hear(mut _app: helm.App, _msg: helm.Msg) needs { helm.Quick } {}
+pub fn show(mut app: helm.App, n: Notice) needs { helm.Quick } {
+    if n.text.trim().is_empty() { return }
+    let shown = std.json.encode(Shown {
+        id: n.key(), body: helm.cut(n.text, 400), at: Notice { chat: n.chat.clone(), section: n.section.clone(), hash: n.hash.clone() }
+        unless_front: if n.read { helm.ardia.program(app.config) } else { "" }
+    })
+    // A test build never makes macOS ask. What it would have shown is in its folder.
+    if app.config.bundle != helm.RELEASED { let _: Option<()> = try std.sys.write_text("${app.config.own}/notice.json", shown); return }
+    Native.show(shown)
+}
+
+pub fn read(app: helm.App, chat: str) needs { helm.Quick } { if app.config.bundle == helm.RELEASED { Native.drop(Notice { chat: chat.clone() }.key()) } }
+
+pub fn hear(mut app: helm.App, msg: helm.Msg) needs { helm.Quick } {
+    if msg.kind != "clicked" { return }
+    let at = std.json.decode<Notice>(msg.data) catch { std.json.Bad { .. } => Notice {} }
+    helm.log.info(app.config, "app", "notification clicked", "{\"place\":${helm.quote(if !at.chat.is_empty() { "chat" } else if at.section.is_empty() { "none" } else { at.section })}}")
+    if !at.chat.is_empty() { helm.ardia.open_chat(mut app, at.chat) }
+    else if !at.section.is_empty() { helm.ardia.open_page(mut app, at.section, at.hash) }
+    else { helm.ardia.open(mut app, "") }
+}

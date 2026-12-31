@@ -9,6 +9,7 @@ pub fn hear(mut app: helm.App, msg: helm.Msg) needs { helm.Quick } {
     if all || msg.to == "ardia" { helm.ardia.hear(mut app, msg) }
     if all || msg.to == "setup" { helm.setup.hear(mut app, msg) }
     if all || msg.to == "permissions" { helm.permissions.hear(mut app, msg) }
+    if all || msg.to == "power" { helm.power.hear(mut app, msg) }
     if all || msg.to == "hotkeys" { helm.hotkeys.hear(mut app, msg) }
     if all || msg.to == "dictation" { helm.dictation.hear(mut app, msg) }
     if all || msg.to == "point" { helm.point.hear(mut app, msg) }
@@ -30,6 +31,7 @@ pub fn work(config: helm.Config, job: helm.Job) -> str needs { helm.Quick, http.
         "quit" => helm.quit.work(config)
         "setup" => helm.setup.work(config, job)
         "permissions" => helm.permissions.work(config, job)
+        "power" => helm.power.work(config, job)
         "dictation" => helm.dictation.work(config, job)
         "point" => helm.point.work(config, job)
         "clips" => helm.clips.work(config, job)

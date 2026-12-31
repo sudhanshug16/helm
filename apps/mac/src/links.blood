@@ -1,12 +1,119 @@
-/// Addresses other apps hand to Helm: `helm://`, web pages while Helm is the default browser, `slack://`; and the folders a page may open
-/// (`electron/deep-links.ts`, `default-browser.ts`, `page-calls.ts`).
-///
-/// Not built yet: README.md lists what it owes.
+/// Addresses other apps hand to Helm: `helm://chat/…`, and web pages while Helm is the default browser. And the two things
+/// a page may open: the Cloud folder and Ardia's settings.
 namespace helm.links
 
-pub fn hear(mut _app: helm.App, _msg: helm.Msg) needs { helm.Quick } {}
+pub shareable extern service Native {
+    /// macOS gives `helm://` to this copy. `refused` follows if it doesn't.
+    fn register() = "helm_links_register"
+    fn folder(path: [u8]) -> i32 = "helm_links_folder"
+}
 
-/// Slow work, on a thread of its own. What it gives comes back to `hear` under the same kind.
-pub fn work(_config: helm.Config, _job: helm.Job) -> str needs { helm.Quick, http.Client } { "" }
+const MOST_CHAT: u64 = 1024
+const MOST_WEB: u64 = 8192
 
-pub fn call(mut _app: helm.App, _call: helm.Call) -> helm.Reply needs { helm.Quick } { .No("This version of the Helm app can't do that yet.") }
+pub enum Link {
+    Chat(str)
+    /// An App in the App Editor, and its page or nothing.
+    Page(str, str)
+    Web(str)
+    None
+}
+
+/// What an address from outside leads to. Anything else than the two kinds above leads nowhere.
+pub fn read(raw: str) -> Link {
+    let text = raw.trim()
+    let u = std.url.parse(text) catch { std.Malformed { .. } => return .None }
+    match u.scheme {
+        "helm" => if text.len() <= MOST_CHAT { chat(u) } else { .None }
+        "http" | "https" => if text.len() > MOST_WEB || u.host.is_empty() || !u.userinfo.is_empty() { .None } else { .Web(u.text.clone()) }
+        _ => .None
+    }
+}
+
+/// `helm://chat/thread/<id>[?run=…]` and `helm://chat/studio/<id>[?page=…&turn=…]`, as `parseChatDebugUri` has them.
+priv fn chat(u: std.url.Url) -> Link {
+    let way = u.path.split("/")
+    // The path starts with a slash, and may end with one.
+    if !std.text.eq_ignore_ascii_case(u.host, "chat") || way.len() < 3 || way.len() > 4 || (way.len() == 4 && !way[3].is_empty()) { return .None }
+    let id = ""
+    std.url.decode_segment(way[2], mut id) catch { std.Malformed { .. } => return .None }
+    if !is_id(id) { return .None }
+    let query = u.query ?? ""
+    match std.text.ascii_lower_str(way[1]) {
+        "thread" => if fits(query, "run") { .Chat(id) } else { .None }
+        "studio" => if fits(query, "page") && fits(query, "turn") { .Page(id, std.url.query_param(query, "page") ?? "") } else { .None }
+        _ => .None
+    }
+}
+/// Nothing that could mean more than a name where it ends up.
+priv fn is_id(text: str) -> bool {
+    if text.is_empty() || text.len() > 128 { return false }
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-') { return false }
+    }
+    true
+}
+priv fn fits(query: str, name: str) -> bool {
+    let value = std.url.query_param(query, name) ?? ""
+    value.is_empty() || is_id(value)
+}
+
+pub fn hear(mut app: helm.App, msg: helm.Msg) needs { helm.Quick } {
+    if msg.kind == "started" { if app.config.bundle == helm.RELEASED { Native.register() }; return }
+    if msg.kind == "refused" { helm.log.warn(app.config, "app", "could not register helm:// protocol handler", "{\"error\":${helm.quote(msg.data)}}"); return }
+    if msg.kind == "open" { open(mut app, msg.data); return }
+    // An answer a page waits for.
+    let w = msg.kind.split(" ")
+    if w.len() != 2 { return }
+    let why = match w[0] {
+        "settings" => if msg.data == "yes" { "" } else { "Ardia didn't open its settings." }
+        "folder" => msg.data.clone()
+        _ => return
+    }
+    if why.is_empty() { helm.link.answer(mut app, w[1], "{\"ok\":true}"); return }
+    helm.log.warn(app.config, "app", "could not open what a page asked for", "{\"what\":${helm.quote(w[0])},\"error\":${helm.quote(why)}}")
+    helm.link.refuse(mut app, w[1], why)
+}
+
+priv fn open(mut app: helm.App, raw: str) needs { helm.Quick } {
+    match read(raw) {
+        .Chat(id) => { said(app, "thread"); helm.ardia.open_chat(mut app, id) }
+        .Page(id, page) => { said(app, "studio"); helm.ardia.open_page(mut app, "apps", "app=$id${if page.is_empty() { "" } else { "&page=$page" }}") }
+        .Web(url) => {
+            let u = std.url.parse(url) catch { std.Malformed { .. } => return }
+            helm.log.info(app.config, "app", "web address passed to Ardia", "{\"url\":${helm.quote("${u.scheme}://${u.host}")}}")
+            helm.ardia.open(mut app, url)
+        }
+        .None => helm.log.warn(app.config, "app", "an address Helm doesn't open", "")
+    }
+}
+priv fn said(app: helm.App, kind: str) needs { helm.Quick } { helm.log.info(app.config, "app", "deep link received", "{\"kind\":${helm.quote(kind)}}") }
+
+/// Slow work, on a thread of its own. What it gives comes back to `hear` under the same kind. Empty: the folder is open.
+pub fn work(config: helm.Config, _job: helm.Job) -> str needs { helm.Quick, http.Client } {
+    let unknown = "Helm could not tell where the Cloud folder is."
+    let status = match helm.helmd.rpc(config, "hub.files.status", "{}", 5000) { .Ok(s) => s, .Err(_) => return unknown }
+    let folder = std.json.Cursor.new(status).str_or("folderPath", "") ?? ""
+    if !std.path.is_abs(folder) { return unknown }
+    let real = try {
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.resolve(folder)?
+    } catch { std.sys.IoError { .. } => return "The Cloud folder is not there." }
+    let kind: Option<std.sys.Stat> = try std.sys.Fs.stat(real)
+    if kind is .Some(s) { if s.kind != .Dir { return "The Cloud folder is not there." } } else { return "The Cloud folder is not there." }
+    if is_plain(real) { return if Native.folder(real) == 1 { "" } else { "The Cloud folder could not be opened." } }
+    helm.Mac.reveal(real)
+    ""
+}
+/// helmd's settings name that folder, and pages can change those. On a Mac a "folder" may be an app: it is shown, never started.
+pub fn is_plain(path: str) -> bool {
+    let w = path.split("/")
+    !w[w.len() - 1].contains(".")
+}
+
+pub fn call(mut app: helm.App, call: helm.Call) -> helm.Reply needs { helm.Quick } {
+    if call.method == "browserSettings.open" { helm.Mac.open_in(helm.ardia.program(app.config), "ardia://settings", "links", "settings ${call.id}") }
+    else { app.work("links", "folder ${call.id}", "") }
+    .Later
+}
