@@ -470,8 +470,12 @@ function registerIpc(): void {
     writeSharedPodConfig(configJson);
   });
   ipcMain.on(IPC.appNotice, (event, given) => {
-    if (fromPage(event) && typeof given?.text === "string") notices.show(given.text, noticePlace(given.at), given.read === true);
+    if (!fromPage(event) || typeof given?.text !== "string") return;
+    notices.show(given.text, noticePlace(given.at), given.read === true, given.asks === true);
+    // The page notes which questions were said, and Chromium takes its time to write that down. An update or a crash can be sooner.
+    if (given.asks === true) setTimeout(() => { if (!event.sender.isDestroyed()) event.sender.session.flushStorageData(); }, 300);
   });
+  ipcMain.on(IPC.noticeAnswered, (event, threadId) => { if (fromPage(event)) notices.answered(typeof threadId === "string" ? threadId : undefined); });
   ipcMain.on(IPC.noticeRead, (event, threadId) => { if (fromPage(event) && typeof threadId === "string") notices.chatRead(threadId); });
 
   const updaterHost = () => ({

@@ -62,21 +62,47 @@ export const shortTitle = (thread: Thread, tasks: readonly Task[]) => withoutTas
 /** One line in the menu bar item's menu. Without an `id` it is a question that belongs to no chat. */
 export interface NewsItem { kind: "waiting" | "new"; id?: string; title: string }
 
-/** The chat a question shows in: the one it was asked in, the one that handed the work out, or the one of its task. */
-function askedIn(request: SecretRequest, threads: readonly Thread[]): Thread | undefined {
-  const asked = threads.find((thread) => thread.id === request.threadId);
-  const chat = asked?.handoff && asked.parentThreadId ? threads.find((thread) => thread.id === asked.parentThreadId) : asked;
-  return [chat, request.taskId && threads.find((thread) => thread.taskId === request.taskId && isListedChat(thread))].find((thread): thread is Thread => !!thread && isListedChat(thread));
+const DAY = 86_400_000;
+const mark = (text: string) => { let value = 2166136261; for (let i = 0; i < text.length; i++) value = Math.imul(value ^ text.charCodeAt(i), 16777619); return (value >>> 0).toString(36); };
+
+/** Something an agent waits for: a form to fill in, or a run that waits on another computer, whose form isn't here. */
+export interface Question { id: string; chat?: Thread; title: string; /** It can only be answered on another computer. */ elsewhere?: true }
+type Asked = Pending & { threads: readonly Thread[]; runs: readonly AgentRun[] };
+
+/**
+ * The chat a question shows in: the one it was asked in, the one that handed the work out, or the one of its task (its own
+ * chat, else the oldest). The sidebar's mark follows the same rule (`Model.waitingChats` in the plugin).
+ */
+function askedIn({ threadId, taskId }: { threadId?: string; taskId?: string }, all: readonly Thread[]): Thread | undefined {
+  // The sidebar knows no archived ones.
+  const threads = all.filter((thread) => thread.status === "active");
+  let chat = threads.find((thread) => thread.id === threadId);
+  for (let up = 0; chat?.handoff && chat.parentThreadId && up < 10; up++) { const { parentThreadId } = chat; chat = threads.find((thread) => thread.id === parentThreadId); }
+  if (chat && isListedChat(chat)) return chat;
+  const own = (thread: Thread) => thread.kind === "task_thread" ? 0 : 1;
+  return taskId ? threads.filter((thread) => thread.taskId === taskId && isListedChat(thread)).sort((a, b) => own(a) - own(b) || a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id))[0] : undefined;
+}
+
+/** Everything that waits for the person: the sidebar's mark, the menu, its number and the notifications come from this. */
+export function questions({ threads, secretRequests, runs }: Asked, now = Date.now()): Question[] {
+  const pending = secretRequests.filter((request) => request.status === "pending"), here = new Set(pending.map((request) => request.runId));
+  return [
+    ...pending.map((request) => ({ id: request.id, chat: askedIn(request, threads), title: request.title })),
+    // On another computer. One that was switched off meanwhile never says that it is over, so an old one doesn't count.
+    ...runs.flatMap((run) => {
+      const chat = run.status === "waiting_input" && !here.has(run.id) && !(run.startedAt && now - Date.parse(run.startedAt) > DAY) ? askedIn(run, threads) : undefined;
+      // It can ask more than once. Its summary has the question, so that is only marked, never kept.
+      return chat ? [{ id: `run:${run.id}:${mark(run.summary ?? "")}`, chat, title: "", elsewhere: true as const }] : [];
+    }),
+  ];
 }
 
 /** What the number beside the menu bar item counts, each chat once: those that wait for the person, then those with something new, newest first. */
-export function news({ threads, secretRequests, tasks }: { threads: readonly Thread[]; secretRequests: readonly SecretRequest[]; tasks: readonly Task[] }): NewsItem[] {
-  const waiting = new Map<string, Thread>(), loose: NewsItem[] = [];
-  for (const request of secretRequests) {
-    if (request.status !== "pending") continue;
-    const chat = askedIn(request, threads);
+export function news(state: Asked & { tasks: readonly Task[] }): NewsItem[] {
+  const { threads, tasks } = state, waiting = new Map<string, Thread>(), loose: NewsItem[] = [];
+  for (const { chat, title } of questions(state)) {
     if (chat) waiting.set(chat.id, chat);
-    else loose.push({ kind: "waiting", title: request.title });
+    else loose.push({ kind: "waiting", title });
   }
   const lines = (kind: NewsItem["kind"], chats: Thread[]): NewsItem[] =>
     chats.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt) || b.id.localeCompare(a.id)).map((thread) => ({ kind, id: thread.id, title: shortTitle(thread, tasks) }));

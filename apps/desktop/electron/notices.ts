@@ -29,18 +29,18 @@ export function noticePlace(value: unknown): HelmPlace | undefined {
 const keyOf = (at: HelmPlace) => `${at.place}:${placeHash(at)}`;
 
 export class Notices {
-  private readonly held = new Map<string, ShownNotice>();
+  private readonly held = new Map<string, ShownNotice & { asks?: boolean }>();
   constructor(private readonly opts: NoticesOptions) {}
 
-  /** `read`: the page of its chat has just shown it, which is enough when the person is looking at Ardia. */
-  show(text: string, at?: HelmPlace, read = false): void {
+  /** `read`: the page of its chat has just shown it, which is enough when the person is looking at Ardia. `asks`: an agent waits for an answer there. */
+  show(text: string, at?: HelmPlace, read = false, asks = false): void {
     if (!text.trim() || (read && this.opts.ardiaInFront() !== false)) return;
     const body = text.slice(0, 400), notice = this.opts.make(body);
     if (!notice) return;
     // A newer one about the same thing takes the place of the older.
     const key = at ? keyOf(at) : body;
     this.drop(key);
-    this.held.set(key, notice);
+    this.held.set(key, Object.assign(notice, { asks }));
     for (const old of [...this.held.keys()].slice(0, -HELD)) this.held.delete(old);
     notice.on("click", () => {
       if (this.held.get(key) === notice) this.drop(key);
@@ -49,7 +49,17 @@ export class Notices {
     notice.show();
   }
 
-  chatRead(threadId: string): void { this.drop(keyOf({ place: "chat", id: threadId })); }
+  /** A question stays until it is answered. */
+  chatRead(threadId: string): void {
+    const key = keyOf({ place: "chat", id: threadId });
+    if (!this.held.get(key)?.asks) this.drop(key);
+  }
+
+  /** Nothing waits in that chat any more; without one, in the settings. */
+  answered(threadId?: string): void {
+    const key = keyOf(threadId ? { place: "chat", id: threadId } : { place: "settings", tab: "secrets" });
+    if (this.held.get(key)?.asks) this.drop(key);
+  }
 
   /** Never on "close": a system may say that when it only moves one from the corner to its list, where it can still be clicked. */
   private drop(key: string): void {

@@ -51,7 +51,7 @@ test("the icon doesn't change with the key gone", () => {
 
 test("the menu names the chat without the key too, whether the task is loaded or not", () => {
   const threads = [thread("T-554: QR self-serve for shops", { taskId: "t1", unreadCount: 1 })], ask = [{ id: "q", status: "pending", title: "A key", threadId: "c1" } as unknown as SecretRequest];
-  for (const tasks of [[task({ threadId: "c1" })], []]) for (const secretRequests of [[], ask]) expect(news({ threads, tasks, secretRequests }).map((item) => item.title)).toEqual(["QR self-serve for shops"]);
+  for (const tasks of [[task({ threadId: "c1" })], []]) for (const secretRequests of [[], ask]) expect(news({ threads, tasks, secretRequests, runs: [] }).map((item) => item.title)).toEqual(["QR self-serve for shops"]);
 });
 
 test("search shows the key at the end of the row, and finds the chat by it and by its number alone", async () => {

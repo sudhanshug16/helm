@@ -51,6 +51,8 @@ export const DESKTOP_CALLS = {
   "cloudFolder.open": None,
   /** Ardia's own settings window, and nothing the page could name. */
   "browserSettings.open": None,
+  /** A chat page: the chat it shows waits for the person, or no longer does. Its notification isn't needed then. */
+  "chat.onScreen": z.object({ threadId: ThreadId, on: z.boolean() }).strict(),
   /**
    * Opens the search panel over the browser window that asks, or closes it. The plugin hands over the tabs with it, because
    * nothing may be able to ask the browser for them. They are relayed, never stored or logged, and gone when the panel closes.

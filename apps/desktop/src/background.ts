@@ -13,6 +13,7 @@ import { probePod } from "./lib/pod-config";
 import { installPointAskBridge, syncPointAsk } from "./lib/point-ask";
 import { installRendererDiagnostics } from "./lib/renderer-diagnostics";
 import { initRendererSentry } from "./lib/sentry";
+import { WaitingNotices } from "./lib/waiting-notices";
 import { useHelmStore } from "./store/useHelmStore";
 
 installRendererDiagnostics(window);
@@ -48,7 +49,8 @@ const helmdHere = ({ mode, streamOnline }: Pick<ReturnType<typeof useHelmStore.g
 // One helmd refused, such as for a full disk, is tried again.
 setInterval(() => { if (helmdHere(useHelmStore.getState())) void recoverClips(); }, 5 * 60_000);
 
-const notices = new AppNotices(getDesktopBridge);
+const waiting = new WaitingNotices(getDesktopBridge, useHelmStore.getState);
+const notices = new AppNotices(getDesktopBridge, Date.now, (chat) => waiting.asks(chat));
 let session = -1;
 let shownNews = "[]", shownCount = 0;
 let wantedNews = "[]";
@@ -61,8 +63,10 @@ useHelmStore.subscribe((state, before) => {
   } else if (state.roles !== before.roles || state.defaultRoleId !== before.defaultRoleId) void syncPointAsk();
   // helmd is here: at the start, and each time it comes back.
   if (helmdHere(state) && !helmdHere(before)) void recoverClips();
+  const asked = state.threads !== before.threads || state.secretRequests !== before.secretRequests || state.runs !== before.runs || state.mode !== before.mode || state.notLoaded !== before.notLoaded;
+  if (asked) waiting.update();
   // Quiet on the menu bar item, as the app has no Dock icon to put it on.
-  if (state.threads !== before.threads || state.secretRequests !== before.secretRequests || state.tasks !== before.tasks || state.mode !== before.mode) {
+  if (asked || state.tasks !== before.tasks) {
     const items = state.mode === "live" ? news(state) : [], now = JSON.stringify(items);
     if (now !== wantedNews) {
       wantedNews = now;
