@@ -117,7 +117,7 @@ const recordAndSave = [
     await pill("pause"); await sleep(2500); await pill("stop");
     first = await until("clip", async () => (await clips())[0], 10000);
     await until("open in Ardia", async () => (await app.active()).url.includes(first.id), 10000);
-    assert.ok(opened() > count, "Ardia came forward");
+    await until("Ardia came forward", () => opened() > count);
     clipsTab = await app.active();
     await until("the clip's page", () => page(app, clipsTab.id, `document.querySelector('[data-clip-detail]')?.dataset.clipDetail === ${JSON.stringify(first.id)}`), 8000);
     await sleep(800); app.shot(`${shots}/clip.png`);
