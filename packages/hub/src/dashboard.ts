@@ -8,6 +8,7 @@
  */
 
 import { getHubMasterTemplateJsonSchema } from "@helm/protocol";
+import { PEOPLE_DASHBOARD_SCRIPT } from "./people-dashboard";
 import { STARTER_MASTER_TEMPLATE } from "./routes/template";
 import { TEMPLATE_FORM_SCRIPT, TEMPLATE_FORM_STYLE } from "./template-schema-form";
 import { USAGE_DASHBOARD_SCRIPT, USAGE_DASHBOARD_STYLE } from "./usage-dashboard";
@@ -203,6 +204,8 @@ const SCRIPT = `
   var wh = { kind: "github", name: "" }, webhooks = [];
   // Usage tab: range preset, dimension filters, chart metric, recent-requests page, bird's-eye + quota stats.
   var usage = { range: "30d", filters: {}, metric: "tokens", offset: 0, pageSize: 25, data: null, logs: null, overview: null, providerStats: null, me: null, seq: 0 };
+  // The invite link made last, shown until the page is left.
+  var invited = null;
   var root = document.getElementById("app");
 
   function num(n) { return Number(n || 0).toLocaleString(); }
@@ -1332,9 +1335,14 @@ const SCRIPT = `
       '<div style="height:14px"></div>' + card("User Cloud Pods", pods.length, podsTable);
   }
 
-  var VIEWS = { overview: viewOverview, providers: viewProviders, users: viewUsers, cloud: viewCloud, usage: viewUsage, automations: viewAutomations, events: viewEvents, issues: viewIssues, template: viewTemplate };
-  var LABELS = { overview: "Overview", providers: "Providers", users: "Users & keys", cloud: "Cloud Pods", usage: "Usage", automations: "Automations & runs", events: "Events", issues: "Issues", template: "Master Template" };
-  var ADMIN_TABS = { providers: true, users: true };
+  async function viewPeople() {
+    var data = await api("GET", "/api/admin/people");
+    return HelmPeople.html(data.people, invited, { esc: esc, usd: usd, ago: ago, num: num, kpi: kpi, card: card, table: table, copyLine: copyLine });
+  }
+
+  var VIEWS = { overview: viewOverview, providers: viewProviders, users: viewUsers, people: viewPeople, cloud: viewCloud, usage: viewUsage, automations: viewAutomations, events: viewEvents, issues: viewIssues, template: viewTemplate };
+  var LABELS = { overview: "Overview", providers: "Providers", users: "Users & keys", people: "People", cloud: "Cloud Pods", usage: "Usage", automations: "Automations & runs", events: "Events", issues: "Issues", template: "Master Template" };
+  var ADMIN_TABS = { providers: true, users: true, people: true };
 
   function shell() {
     var s = state.session;
@@ -1391,6 +1399,10 @@ const SCRIPT = `
     if (form.id === "login") {
       ev.preventDefault();
       connect(form.key.value.trim());
+    } else if (form.id === "invite-person") {
+      ev.preventDefault();
+      var who = { name: form.elements.name.value.trim(), email: form.elements.email.value.trim(), role: form.elements.role.value };
+      try { invited = Object.assign(who, await api("POST", "/api/admin/invites", who)); render(); } catch (e) { toast(e.message); }
     } else if (form.id === "create-user") {
       ev.preventDefault();
       var providers = parseCsvList(form.providers.value);
@@ -1715,7 +1727,7 @@ const SCRIPT = `
     if (!el) return;
     if (el.dataset.copy !== undefined) return copy(el.dataset.copy);
     if (el.dataset.tab) {
-      state.tab = el.dataset.tab;
+      state.tab = el.dataset.tab; invited = null;
       try { history.replaceState(null, "", state.tab === "usage" ? HU.stateToHash(usage.range, usage.filters) : "#" + state.tab); } catch (e) {}
       return render();
     }
@@ -1723,7 +1735,7 @@ const SCRIPT = `
     try {
       if (act === "logout") {
         if (!mayDropSecret()) return;
-        saveKey(null); state.key = null; state.session = null; state.reveal = null; state.webhookSecret = null; state.webhookDeleted = null;
+        saveKey(null); state.key = null; state.session = null; state.reveal = null; state.webhookSecret = null; state.webhookDeleted = null; invited = null;
         tpl.draft = null; tpl.saved = null; tpl.errors = {};
         prov.items = null; prov.statsById = {}; prov.oauth = {}; prov.editOpen = {}; prov.loadingStats = {}; prov.loadingAllStats = false;
         usrKeys.users = null; usrKeys.meKeys = null; usrKeys.addOpen = {}; usrKeys.renameOpen = {}; usrKeys.addErr = {}; usrKeys.meAddOpen = false; usrKeys.meAddErr = "";
@@ -2027,6 +2039,7 @@ export function renderDashboardHtml(): string {
 <script id="helm-template-schema" type="application/json">${inlineJson(getHubMasterTemplateJsonSchema())}</script>
 <script>${TEMPLATE_FORM_SCRIPT}
 ${USAGE_DASHBOARD_SCRIPT}
+${PEOPLE_DASHBOARD_SCRIPT}
 ${SCRIPT}</script>
 </body>
 </html>`;

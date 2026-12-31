@@ -1,0 +1,260 @@
+/**
+ * Joining: the page of an invite link, links for another device, downloads, who has joined, and the container that
+ * starts by itself. `/api/invites/*` is a small fake of its contract.
+ */
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { Hono } from "hono";
+import { parseHubJoinLink, type HubPerson } from "@helm/protocol";
+import { issueApiKey, type HubEnv } from "../auth";
+import { startCloudPod } from "../cloud-start";
+import type { FetchLike } from "../context";
+import { createDownloads, RELEASES_PAGE, systemOf } from "../downloads";
+import { timeLeft } from "../join-page";
+import { PEOPLE_DASHBOARD_SCRIPT } from "../people-dashboard";
+import { joinRoutes } from "../routes/join";
+import { createHubServer, type HubServer } from "../server";
+import { call, createUser } from "./helpers";
+
+const UA = {
+  mac: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/19.0 Safari/605.1.15",
+  linux: "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/150.0.0.0 Safari/537.36",
+  windows: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/150.0.0.0 Safari/537.36",
+  android: "Mozilla/5.0 (Linux; Android 16; Pixel 10) AppleWebKit/537.36 Chrome/150.0.0.0 Mobile Safari/537.36",
+  iphone: "Mozilla/5.0 (iPhone; CPU iPhone OS 19_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1",
+};
+
+const open: { hub: HubServer; dir: string }[] = [];
+function startHub(fetch: FetchLike = async () => new Response("{}", { status: 500 })): HubServer {
+  const dir = mkdtempSync(join(tmpdir(), "helm-hub-join-"));
+  const hub = createHubServer({ dataDir: dir, dbPath: ":memory:", publicUrl: "https://hub.acme.test", env: {}, log: () => {}, fetch });
+  open.push({ hub, dir });
+  return hub;
+}
+afterEach(async () => {
+  for (const { hub, dir } of open.splice(0)) { await hub.close(); rmSync(dir, { recursive: true, force: true }); }
+});
+
+const TOKEN = "inviteToken_0123456789";
+/** `GET /api/invites/:token` as the accounts side answers it. */
+function pageWith(hub: HubServer, answer: () => Response = () => Response.json({ hubName: "Acme <Hub>", name: "Sam", email: "sam@acme.test", expiresAt: new Date(Date.now() + 3 * 86_400_000).toISOString() })) {
+  const asked: Request[] = [];
+  const app = new Hono<HubEnv>().route("/", joinRoutes(hub.ctx, (req) => { asked.push(req); return answer(); }));
+  return { asked, get: (path: string, ua = UA.mac) => app.request(path, { headers: { "user-agent": ua, "cf-connecting-ip": "203.0.113.9" } }) };
+}
+
+describe("the page of an invite link", () => {
+  test("names the Hub and the person, offers the right download, and opens Helm with the link", async () => {
+    const { asked, get } = pageWith(startHub());
+    const res = await get(`/join/${TOKEN}`);
+    const html = await res.text();
+    expect(res.status).toBe(200);
+    expect(html).toContain("Join Acme &#60;Hub&#62;");
+    expect(html).not.toContain("<Hub>");
+    expect(html).toContain("sam@acme.test");
+    expect(html).toContain("for 3 days more");
+    expect(html).toContain('href="/download/mac"');
+    const helm = /href="(helm:[^"]+)"/.exec(html)![1]!;
+    expect(parseHubJoinLink(helm)).toEqual({ hubUrl: "https://hub.acme.test", link: `https://hub.acme.test/join/${TOKEN}`, apiPath: `/api/invites/${TOKEN}` });
+    // Only read, as the caller: a chat app that previews the link must not use it up.
+    expect(asked.map((req) => [req.method, new URL(req.url).pathname, req.headers.get("cf-connecting-ip")])).toEqual([["GET", `/api/invites/${TOKEN}`, "203.0.113.9"]]);
+    expect(res.headers.get("referrer-policy")).toBe("no-referrer");
+    expect(res.headers.get("cache-control")).toBe("no-store");
+    expect(res.headers.get("content-security-policy")).not.toContain("script-src");
+    expect(html).not.toContain("<script");
+  });
+
+  test("each system gets what exists for it", async () => {
+    const { get } = pageWith(startHub());
+    const body = async (ua: string) => (await get(`/join/${TOKEN}`, ua)).text();
+    expect(await body(UA.linux)).toContain('href="/download/linux"');
+    expect(await body(UA.android)).toContain('href="/download/android"');
+    expect(await body(UA.iphone)).toContain("no Helm download for iPhone");
+    const windows = await body(UA.windows);
+    expect(windows).toContain(`helmd hub login https://hub.acme.test/join/${TOKEN}`);
+    expect(windows).not.toContain('href="/download/');
+    expect(systemOf("Mozilla/5.0 (X11; Linux aarch64)")).toBe("other");
+    expect(systemOf("")).toBe("other");
+  });
+
+  test("a used, expired or unknown link says so, and a Hub in trouble does not blame the link's owner", async () => {
+    const hub = startHub();
+    const gone = await pageWith(hub, () => Response.json({ error: "gone" }, { status: 410 })).get(`/join/${TOKEN}`);
+    expect(gone.status).toBe(404);
+    expect(await gone.text()).toContain("This link no longer works");
+    expect((await pageWith(hub, () => new Response("oops", { status: 500 })).get(`/join/${TOKEN}`)).status).toBe(503);
+  });
+
+  test("time left reads well", () => {
+    const at = (ms: number) => timeLeft(new Date(1_000_000 + ms).toISOString(), 1_000_000);
+    expect([at(60_000), at(600_000), at(5 * 3_600_000), at(7 * 86_400_000), at(-5)]).toEqual(["1 minute", "10 minutes", "5 hours", "7 days", "1 minute"]);
+  });
+});
+
+describe("a link for another device", () => {
+  test("signs in one device as the same person, once, and holds no key", async () => {
+    const hub = startHub();
+    const sam = await createUser(hub, "sam@acme.test", { name: "Sam" });
+    expect((await call(hub, "POST", "/api/me/device-links")).status).toBe(401);
+    // The bootstrap admin key is nobody.
+    expect((await call(hub, "POST", "/api/me/device-links", { key: hub.adminKey })).status).toBe(403);
+
+    const made = await call(hub, "POST", "/api/me/device-links", { key: sam.key });
+    expect(made.status).toBe(201);
+    const url = made.json.url as string;
+    expect(url).not.toContain(sam.key);
+    expect(Date.parse(made.json.expiresAt) - Date.now()).toBeLessThanOrEqual(10 * 60_000);
+    const { apiPath } = parseHubJoinLink(url)!;
+
+    const page = await call(hub, "GET", new URL(url).pathname, { headers: { "user-agent": UA.android } });
+    expect(page.status).toBe(200);
+    expect(page.text).toContain("Download for Android");
+    expect(page.text).toContain("sam@acme.test");
+    expect((await call(hub, "GET", apiPath)).json).toMatchObject({ hubName: "hub.acme.test", name: "Sam", email: "sam@acme.test" });
+
+    expect((await call(hub, "POST", `${apiPath}/accept`, { body: { deviceName: "" } })).status).toBe(400);
+    const accepted = await call(hub, "POST", `${apiPath}/accept`, { body: { deviceName: "Pixel 10" } });
+    expect(accepted.status).toBe(200);
+    expect(accepted.json.hubUrl).toBe("https://hub.acme.test");
+    expect(accepted.json.key).not.toBe(sam.key);
+    expect((await call(hub, "GET", "/api/me", { key: accepted.json.key })).json.email).toBe("sam@acme.test");
+    expect((await call(hub, "GET", "/api/me/keys", { key: sam.key })).json.keys.map((key: { label: string }) => key.label)).toContain("Pixel 10");
+
+    for (const [method, path] of [["GET", apiPath], ["POST", `${apiPath}/accept`]] as const) {
+      expect((await call(hub, method, path, method === "POST" ? { body: { deviceName: "Thief" } } : {})).status).toBe(404);
+    }
+    expect((await call(hub, "GET", new URL(url).pathname)).status).toBe(404);
+  });
+
+  test("a new link ends the one before, and a disabled person's link is dead", async () => {
+    const hub = startHub();
+    const sam = await createUser(hub, "sam@acme.test");
+    const link = async () => parseHubJoinLink((await call(hub, "POST", "/api/me/device-links", { key: sam.key })).json.url)!.apiPath;
+    const first = await link(), second = await link();
+    expect((await call(hub, "GET", first)).status).toBe(404);
+    expect((await call(hub, "GET", second)).status).toBe(200);
+    await call(hub, "PATCH", `/api/admin/users/${sam.userId}`, { key: hub.adminKey, body: { disabled: true } });
+    expect((await call(hub, "POST", `${second}/accept`, { body: { deviceName: "Phone" } })).status).toBe(404);
+  });
+});
+
+describe("downloads", () => {
+  const asset = (version: string, name: string) => ({ name, browser_download_url: `https://github.com/sudhanshug16/helm/releases/download/v${version}/${name}` });
+  const releases = [
+    { draft: true, assets: [asset("0.3.0", "Helm_0.3.0_aarch64.dmg")] },
+    { assets: [asset("0.2.1", "Helm_0.2.1_amd64.AppImage"), asset("0.2.1", "Helm_0.2.1_amd64.AppImage.sha256"), asset("0.2.1", "helm-android-0.2.1-sideload.apk")] },
+    { assets: [asset("0.2.0", "Helm_0.2.0_aarch64.dmg"), asset("0.2.0", "Helm_0.2.0_amd64.AppImage"), { name: "Helm_0.2.0_amd64.deb", browser_download_url: "https://evil.example/x.deb" }] },
+  ];
+
+  test("go to the newest build of each system, asked for once", async () => {
+    let asked = 0;
+    const find = createDownloads(async () => { asked++; return Response.json(releases); });
+    expect(await find("mac")).toEndWith("/v0.2.0/Helm_0.2.0_aarch64.dmg");
+    expect(await find("linux")).toEndWith("/v0.2.1/Helm_0.2.1_amd64.AppImage");
+    expect(await find("android")).toEndWith("/helm-android-0.2.1-sideload.apk");
+    expect([await find("deb"), await find("windows"), await find("constructor")]).toEqual([RELEASES_PAGE, RELEASES_PAGE, RELEASES_PAGE]);
+    expect(asked).toBe(1);
+  });
+
+  test("fall back to the releases page when GitHub does not answer", async () => {
+    const res = await call(startHub(async () => { throw new Error("offline"); }), "GET", "/download/mac");
+    expect([res.status, res.headers.get("location")]).toEqual([302, RELEASES_PAGE]);
+  });
+});
+
+describe("who has joined", () => {
+  test("shows times and spend to admins only, and never contents", async () => {
+    const hub = startHub();
+    const sam = await createUser(hub, "sam@acme.test", { name: "Sam" });
+    await createUser(hub, "new@acme.test", { name: "Nia" });
+    expect((await call(hub, "GET", "/api/admin/people", { key: sam.key })).status).toBe(403);
+    const log = (daysAgo: number, estimatedCostUsd: number) => hub.store.logUsage({
+      userId: sam.userId, kind: "llm", provider: "anthropic", model: "m", inputTokens: 1, outputTokens: 1, audioSeconds: 0, estimatedCostUsd,
+      createdAt: new Date(Date.now() - daysAgo * 86_400_000).toISOString(),
+    });
+    log(1, 2); log(10, 5); log(40, 100);
+    // The container of someone who never joined asks the Hub all day.
+    const nia = hub.store.getUserByEmail("new@acme.test")!;
+    await call(hub, "GET", "/api/me", { key: issueApiKey(hub.store, nia.id, "cloud-pod-ap-south-1").key });
+
+    const people = (await call(hub, "GET", "/api/admin/people", { key: hub.adminKey })).json.people as HubPerson[];
+    const [s, n] = ["Sam", "Nia"].map((name) => people.find((person) => person.name === name)!);
+    expect(s).toMatchObject({ spend7dUsd: 2, spend30dUsd: 7, requests30d: 2, role: "member", cloudPod: null });
+    expect(s!.joinedAt).toBeString();
+    expect(s!.lastSeenAt).toBeString();
+    expect(n).toMatchObject({ joinedAt: null, lastSeenAt: null, lastAgentUseAt: null, spend30dUsd: 0 });
+  });
+
+  test("the People tab shows the invite link and everyone, biggest spend first", async () => {
+    const helpers = {
+      esc: (text: unknown) => String(text).replaceAll("<", "&lt;"), usd: (n: number) => `$${n}`, num: String, ago: () => "2d ago",
+      kpi: (...parts: unknown[]) => parts.join(" "), card: (title: string, _count: unknown, inner: string) => title + inner,
+      table: (_head: unknown, rows: string[]) => rows.join(""), copyLine: (label: string, value: string) => `${label}: ${value}`,
+    };
+    const { html } = new Function(`${PEOPLE_DASHBOARD_SCRIPT}; return HelmPeople;`)() as { html: (people: HubPerson[], invite: unknown, h: typeof helpers) => string };
+    const person = (name: string, more: Partial<HubPerson> = {}): HubPerson => ({
+      userId: name, name, email: "x@acme.test", role: "member", disabled: false, joinedAt: null, lastSeenAt: null, lastAgentUseAt: null, requests30d: 0, spend7dUsd: 0, spend30dUsd: 0, cloudPod: null, ...more,
+    });
+    const now = new Date().toISOString();
+    const shown = html([person("Nia"), person("<Sam", { joinedAt: now, spend30dUsd: 7 })], { name: "Kim", inviteUrl: "https://hub.acme.test/join/abc", expiresAt: now }, helpers);
+    expect(shown).toContain("Joined 1 of 2 people");
+    expect(shown).toContain("Send this link to Kim");
+    expect(shown).toContain("Invite link: https://hub.acme.test/join/abc");
+    expect(shown).toContain("Not yet");
+    expect(shown.indexOf("&lt;Sam")).toBeGreaterThan(0);
+    expect(shown.indexOf("&lt;Sam")).toBeLessThan(shown.indexOf("Nia"));
+    // The tab is on the dashboard, and its script still parses.
+    const page = (await call(startHub(), "GET", "/dashboard")).text;
+    expect(page).toContain('people: "People"');
+    const scripts = page.split("<script>").slice(1).map((part) => part.split("</script>")[0]!);
+    expect(scripts.length).toBeGreaterThan(0);
+    for (const script of scripts) new Function(script);
+  });
+});
+
+describe("the always-on container", () => {
+  const until = async (done: () => boolean) => { for (let i = 0; i < 200 && !done(); i++) await Bun.sleep(5); expect(done()).toBe(true); };
+  const host = { region: "ap-south-1", label: "Mumbai", endpointUrl: "http://agent.test:4300", agentToken: "agent-token-1" };
+
+  test("starts by itself once an admin gives a server, and stays off when an admin removes it", async () => {
+    const calls: string[] = [];
+    const hub = startHub(async (req) => { calls.push(`${req.method} ${new URL(req.url).pathname}`); return Response.json({ ok: true }); });
+    const sam = await createUser(hub, "sam@acme.test");
+    const me = () => call(hub, "GET", "/api/me", { key: sam.key });
+    expect((await me()).status).toBe(200);
+    await Bun.sleep(20);
+    expect(calls).toEqual([]);
+
+    expect((await call(hub, "POST", "/api/admin/cloud/hosts", { key: hub.adminKey, body: host })).status).toBe(201);
+    await Promise.all([me(), me(), me()]);
+    await until(() => hub.store.syncCloud.getCloudPodByUser(sam.userId)?.status === "running");
+    expect(calls).toEqual(["POST /agent/pods/ensure"]);
+    expect((await me()).json.cloudPod.status).toBe("running");
+
+    expect((await call(hub, "DELETE", `/api/admin/cloud/pods/${sam.userId}`, { key: hub.adminKey })).status).toBe(200);
+    await me();
+    await Bun.sleep(20);
+    expect(hub.store.syncCloud.getCloudPodByUser(sam.userId)).toBeNull();
+  });
+
+  test("a server that refuses does not hold anyone up, is asked again later, and no key is left behind", async () => {
+    let full = true;
+    const hub = startHub(async () => full ? Response.json({ error: "disk full" }, { status: 500 }) : Response.json({ ok: true }));
+    const sam = await createUser(hub, "sam@acme.test");
+    await call(hub, "POST", "/api/admin/cloud/hosts", { key: hub.adminKey, body: host });
+    expect((await call(hub, "GET", "/api/me", { key: sam.key })).status).toBe(200);
+    await until(() => hub.store.syncCloud.getCloudPodByUser(sam.userId)?.status === "error");
+    await call(hub, "GET", "/api/me", { key: sam.key });
+    await Bun.sleep(20);
+    const containerKeys = () => hub.store.listKeys(sam.userId).filter((key) => key.label.startsWith("cloud-pod-"));
+    expect(containerKeys()).toHaveLength(1);
+
+    full = false;
+    startCloudPod(hub.ctx, hub.store.getUser(sam.userId)!, {}, Date.now() + 11 * 60_000);
+    await until(() => hub.store.syncCloud.getCloudPodByUser(sam.userId)?.status === "running");
+    expect(containerKeys().filter((key) => !key.revokedAt)).toHaveLength(1);
+    expect(containerKeys()).toHaveLength(2);
+  });
+});

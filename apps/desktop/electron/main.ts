@@ -13,7 +13,7 @@ import type { SearchTarget } from "../src/lib/search-list";
 import type { SetupAction } from "../src/lib/setup-state";
 import { hasModifier, isSingleModifierShortcut } from "../src/lib/shortcut-recorder";
 import { convertSlackDeepLink } from "../src/lib/web-app-routing";
-import { parseChatDebugUri } from "@helm/protocol";
+import { parseChatDebugUri, parseHubJoinLink } from "@helm/protocol";
 import { BrowserWindow, Menu, Notification, app, clipboard, dialog, ipcMain, nativeTheme, session, shell, webContents } from "electron";
 import { execFile } from "node:child_process";
 import { homedir, release } from "node:os";
@@ -152,9 +152,16 @@ async function showChatInArdia(threadId: string): Promise<void> {
   if (!shown || !(await openArdia())) await openInArdia(placeUrl(pageUrl, { place: "chat", id: threadId }));
 }
 
-/** `helm://chat/...`, a web address from another app (Helm may still be the default browser), or `slack://`. */
+/** `helm://chat/...`, `helm://join?link=...`, a web address from another app (Helm may still be the default browser), or `slack://`. */
 function openLink(raw: string | undefined, source: string): boolean {
   const deep = normalizeDeepLink(raw);
+  const join = deep && parseHubJoinLink(deep);
+  if (join) {
+    // Any web page can open this, so nothing happens yet: Settings asks the person. The link itself is not logged.
+    diag.info("app", "join link received", { source });
+    void openInArdia(placeUrl(pageUrl, { place: "settings", tab: "hub", join: join.link }));
+    return true;
+  }
   const link = deep && parseChatDebugUri(deep);
   if (link) {
     diag.info("app", "deep link received", { source, kind: link.kind });

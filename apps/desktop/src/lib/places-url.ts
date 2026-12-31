@@ -10,7 +10,8 @@ export type HelmPlace =
   | { place: "apps"; id?: string; pageId?: string }
   /** `scripted`: Apps written as scripts; `automations`: the ones without a page. */
   | { place: "scripted" | "automations"; id?: string }
-  | { place: "settings"; tab?: string };
+  /** `join`: a Hub's join link, for the page to ask about. It leaves the address as soon as it was read. */
+  | { place: "settings"; tab?: string; join?: string };
 
 const SECTIONS = {
   chat: "agents", "new-chat": "agents", chats: "agents", board: "board", apps: "apps", scripted: "apps", automations: "apps",
@@ -31,7 +32,7 @@ export function placeHash(target: HelmPlace): string {
     case "scripted": case "automations": return item(target.place, target.id) || target.place;
     case "clips": return item("clip", target.id);
     case "memory": return item("matter", target.id);
-    case "settings": return item("tab", target.tab);
+    case "settings": return [item("tab", target.tab), item("join", target.join)].filter(Boolean).join("&");
   }
 }
 
@@ -60,7 +61,7 @@ export function parsePlaceHash(section: string, hash: string): HelmPlace | undef
     }
     case "clips": return { place: "clips", ...id("clip") };
     case "memory": return { place: "memory", ...id("matter") };
-    case "settings": { const tab = get("tab"); return { place: "settings", ...(tab && { tab }) }; }
+    case "settings": { const tab = get("tab"), join = get("join"); return { place: "settings", ...(tab && { tab }), ...(join && { join }) }; }
     default: return undefined;
   }
 }

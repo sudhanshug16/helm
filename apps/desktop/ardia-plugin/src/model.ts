@@ -145,7 +145,7 @@ const PAGES: Record<string, RegExp> = {
   apps: /^(?:(?:automations|scripted)(?:=[\w.-]{1,128})?|app=[\w-]{1,128}(?:&page=[\w-]{1,128})?)?$/,
   clips: /^(?:clip=[\w-]{1,128})?$/,
   memory: /^(?:matter=[\w-]{1,128})?$/,
-  settings: /^(?:tab=[a-z]{1,32})?$/,
+  settings: /^(?:tab=[a-z]{1,32}(?:&join=[\w.%~-]{1,1024})?)?$/,
 };
 export type PageKind = "chat" | "new" | "chats" | "board" | "apps" | "automations" | "clips" | "memory" | "settings";
 export type Page = { kind: PageKind; hash: string };

@@ -35,6 +35,7 @@ import {
   IssueStatusSchema,
   AutomationRunStatusSchema,
 } from "./hub";
+import { HubDeviceLinkSchema, HubInviteSchema } from "./hub-join";
 import {
   AutomationIdSchema,
   AutomationKindSchema,
@@ -665,12 +666,25 @@ export const DaemonSystemMethods = {
     z.object({ status: HubStatusSchema, eventsProcessed: z.number().int().nonnegative() }),
     "Immediately sync identity and automations with Helm Hub and poll queued events.",
   ),
+  "hub.invite": method(
+    z.object({ link: z.string().trim().min(1).max(2_048) }),
+    HubInviteSchema.extend({ hubUrl: z.string() }),
+    "Read who a Helm Hub join link is for. Does not use the link up.",
+  ),
+  "hub.join": method(
+    z.object({ link: z.string().trim().min(1).max(2_048) }),
+    HubStatusSchema,
+    "Join a Helm Hub with a join link: trade it for this pod's own key, connect, and add what the company's template has.",
+  ),
+  "hub.deviceLink": method(Empty, HubDeviceLinkSchema, "Make a link that signs in another phone or computer of this person. It works once, for a few minutes."),
   "hub.template.get": method(
     Empty,
     z.object({
       template: HubMasterTemplateSchema.nullable(),
       appliedVersion: z.string().nullable(),
       checklist: z.array(HubTemplateChecklistItemSchema),
+      /** Names of the AI accounts this person may use through the Hub. */
+      agents: z.array(z.string()),
       error: z.string().nullable().optional(),
     }),
     "Fetch the org's Master Template from Helm Hub with this pod's live onboarding checklist.",

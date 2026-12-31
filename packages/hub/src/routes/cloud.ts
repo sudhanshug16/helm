@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { Hono, type Context } from "hono";
 import { z } from "zod";
 import { issueApiKey, requireUser, type HubEnv } from "../auth";
+import { keepCloudPodOff } from "../cloud-start";
 import { parseJsonBody, type HubContext } from "../context";
 import type { HubUser } from "../db";
 import type { StoredCloudHost, StoredCloudPod } from "../sync-cloud-store";
@@ -478,6 +479,7 @@ export function cloudRoutes(ctx: HubContext): Hono<HubEnv> {
       ctx.log(`cloud agent delete warning for ${userId}: ${err instanceof Error ? err.message : String(err)}`);
     }
     ctx.store.syncCloud.deleteCloudPodByUser(userId);
+    keepCloudPodOff(ctx, userId);
     return c.json({ ok: true });
   });
 

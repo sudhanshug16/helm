@@ -581,6 +581,11 @@ export const HubTemplateMemorySchema = z.object({
 }).meta(ui("Memory", "Shared facts and notes every pod starts with."));
 export type HubTemplateMemory = z.infer<typeof HubTemplateMemorySchema>;
 
+export const HubTemplateHabitSchema = z.object({
+  id: itemId("Stable habit id.", "plain-language"),
+  text: z.string().trim().min(1).max(1000).meta(ui("Habit", undefined, { widget: "textarea", placeholder: "Write to customers in plain language, without jargon." })),
+}).meta(ui("Habit", undefined, { itemLabel: "Habit", summaryFields: ["text"] }));
+
 export const HubTemplateDictationSchema = z.object({
   defaultProvider: z.string().trim().min(1).optional().meta(ui("Transcription provider", "Only fills pods still on `auto`.", {
     placeholder: "auto", suggestions: ["sarvam", "groq", "openai", "gemini"],
@@ -634,6 +639,8 @@ export const HubMasterTemplateSchema = z.object({
   mcpServers: z.array(HubTemplateMcpServerSchema).default([]).meta(ui("MCP Servers", "Tools every pod registers; credentials stay per-teammate.", { itemLabel: "MCP Server", summaryFields: ["name", "transport", "url", "command"] })),
   recommendedHarnesses: z.array(HubTemplateHarnessSchema).default([]).meta(ui("Recommended Harnesses", "CLIs and coding harnesses checked on each device.", { itemLabel: "Harness", summaryFields: ["name", "command"] })),
   memory: HubTemplateMemorySchema.default({ facts: [], workingBlocks: [] }),
+  /** Skills travel as notes titled `guide:<name>`; habits are the short rules every agent follows. */
+  habits: z.array(HubTemplateHabitSchema).default([]).meta(ui("Habits", "How the company works, in plain sentences. Every teammate's agents follow them.", { itemLabel: "Habit", summaryFields: ["text"] })),
   dictation: HubTemplateDictationSchema.default({ dictionaryWords: [], snippets: [] }),
   /** Shared automation ids every teammate should have pinned. */
   pinnedSharedAutomations: z.array(z.string().trim().min(1)).default([]).meta(ui("Pinned shared scripts", "Shared scripted app / Automation ids every teammate should have.", { placeholder: "deactivation-alert" })),
@@ -703,6 +710,7 @@ export const HubTemplateApplyResultSchema = z.object({
   addedRoutingRules: z.number().int().nonnegative(),
   addedMcpServers: z.number().int().nonnegative(),
   addedMemoryItems: z.number().int().nonnegative(),
+  addedHabits: z.number().int().nonnegative(),
   addedDictionaryWords: z.number().int().nonnegative(),
   addedSnippets: z.number().int().nonnegative(),
   /** Template items skipped because they already exist, were customized, or were removed by the user. */

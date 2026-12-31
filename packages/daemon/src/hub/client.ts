@@ -5,6 +5,9 @@ import {
   DEFAULT_HUB_API_KEY_REF,
   HUB_SETTING_KEY,
   HubClipSchema,
+  HubDeviceLinkSchema,
+  HubInviteAcceptedSchema,
+  HubInviteSchema,
   HubCloudPodSchema,
   HubCloudRegionInfoSchema,
   HubConfigSchema,
@@ -18,11 +21,16 @@ import {
   HubWebhookWithSecretSchema,
   IssueReportInputSchema,
   mergeHubConfig,
+  parseHubJoinLink,
+  requestHubJoin,
   ulid,
   type HubClip,
   type HubClipUploadMeta,
   type HubCloudPod,
   type HubCloudRegionInfo,
+  type HubDeviceLink,
+  type HubInvite,
+  type HubJoinLink,
   type HubConfig,
   type HubConfigPatch,
   type HubEventClaimResponse,
@@ -133,6 +141,8 @@ class HubHttpError extends Error {
     super(message);
   }
 }
+
+const joinFailed = (e: unknown): never => { throw new HelmError("unavailable", errorMessage(e)); };
 
 /** Token bucket: `capacity` tokens refilled evenly over one minute. */
 export class TokenBucket {
@@ -348,6 +358,45 @@ export class HubClient {
     }
     if (this.running) this.schedule();
     return this.getStatus();
+  }
+
+  /* ------------------------------ joining ------------------------------ */
+
+  /** Who a join link is for. Reading it does not use it up. */
+  async readJoinLink(raw: string): Promise<HubInvite & { hubUrl: string }> {
+    const link = this.joinLink(raw);
+    const invite = await requestHubJoin(link, HubInviteSchema, { fetch: this.fetchImpl }).catch(joinFailed);
+    return { ...invite, hubUrl: link.hubUrl };
+  }
+
+  /** Trades a join link for a key of this computer, and connects with it. */
+  async join(raw: string, deviceName: string, secretWriter: { set(name: string, value: string): unknown }): Promise<HubStatus> {
+    const link = this.joinLink(raw);
+    const { key } = await requestHubJoin(link, HubInviteAcceptedSchema, { accept: { deviceName: deviceName.slice(0, 80) }, fetch: this.fetchImpl }).catch(joinFailed);
+    secretWriter.set(DEFAULT_HUB_API_KEY_REF.replace(/^secret:/, ""), key);
+    // The address the person saw and agreed to, which just answered, not the one the reply names.
+    return this.configure({ url: link.hubUrl, apiKeyRef: DEFAULT_HUB_API_KEY_REF, enabled: true });
+  }
+
+  private joinLink(raw: string): HubJoinLink {
+    const link = parseHubJoinLink(raw);
+    if (!link) throw new HelmError("bad_request", "That is not an invite link. It looks like https://hub.example.com/join/…");
+    return link;
+  }
+
+  /** A link that signs in another phone or computer of this person. Works once, for a few minutes. */
+  async deviceLink(): Promise<HubDeviceLink> {
+    try {
+      return HubDeviceLinkSchema.parse(await this.requestJson("/api/me/device-links", { method: "POST", body: {} }));
+    } catch (e) {
+      throw this.toHelmError(e);
+    }
+  }
+
+  /** Names of the AI accounts this person may use through the Hub. */
+  async agentNames(): Promise<string[]> {
+    const { items = [] } = await this.requestJson<{ items?: { name?: unknown; enabled?: unknown }[] }>("/api/providers");
+    return items.flatMap(({ name, enabled }) => typeof name === "string" && name && enabled !== false ? [name] : []);
   }
 
   /* ------------------------------ HTTP ------------------------------ */

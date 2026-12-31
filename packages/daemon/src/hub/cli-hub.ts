@@ -1,10 +1,10 @@
 import { Database } from "bun:sqlite";
 import { timingSafeEqual } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
+import { homedir, hostname } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
-import { HUB_SETTING_KEY } from "@helm/protocol";
+import { HUB_SETTING_KEY, HubInviteAcceptedSchema, parseHubJoinLink, requestHubJoin } from "@helm/protocol";
 import { HELMD_VERSION, httpUrl, localConnectHost, resolveConfig, writePrivateJson } from "../config";
 import { SecretStore } from "../secrets";
 import {
@@ -102,6 +102,7 @@ Usage:
   helm update [options]                 Update helm / helmd from GitHub Releases (--check, --version)
 
 Hub subcommands:
+  helm hub login <invite link>          Join a Hub with the link you were sent
   helm hub login --url <url> --key <key> [--admin-key <key>]
   helm hub status                       Show Hub identity, 5h/weekly spend, providers & local CLIs
   helm hub providers [--stats]          List /p/<slug> providers (or live quota stats with --stats)
@@ -137,6 +138,7 @@ Environment:
 export const HUB_HELP = `helm hub — Connect to Helm Hub, manage providers/OAuth & local coding CLIs
 
 Usage:
+  helm hub login <invite link> [--no-daemon-sync]
   helm hub login --url <url> --key <key> [--admin-key <key>] [--no-daemon-sync]
   helm hub status
   helm hub providers [--stats]
@@ -858,15 +860,22 @@ function waitForLoopbackCallback(opts: {
 async function cmdLogin(args: string[], deps: HubCliDeps, out: (s: string) => void): Promise<number> {
   const { positional, flags } = parseArgs(args);
   if (boolFlag(flags, "--help")) {
-    out("Usage: helm hub login --url <url> --key <key> [--admin-key <key>] [--no-daemon-sync]");
+    out("Usage: helm hub login <invite link>\n       helm hub login --url <url> --key <key> [--admin-key <key>] [--no-daemon-sync]");
     return 0;
   }
 
-  const rawUrl = stringFlag(flags, "--url") ?? positional[0];
+  const fetchImpl = deps.fetch ?? globalThis.fetch.bind(globalThis);
+  let rawUrl = stringFlag(flags, "--url") ?? positional[0];
   let key = stringFlag(flags, "--key", "--api-key") ?? positional[1];
   let adminKey = stringFlag(flags, "--admin-key");
 
-  if (!rawUrl) throw new Error("Missing --url <hubUrl>. Usage: helm hub login --url <url> --key <key>");
+  if (!rawUrl) throw new Error("Give the invite link you were sent: helm hub login <invite link>");
+  const invite = parseHubJoinLink(rawUrl);
+  if (invite) {
+    if (key || adminKey) throw new Error("An invite link needs no key.");
+    key = (await requestHubJoin(invite, HubInviteAcceptedSchema, { accept: { deviceName: hostname().slice(0, 80) || "Computer" }, fetch: fetchImpl })).key;
+    rawUrl = invite.hubUrl;
+  }
   let parsedUrl: URL;
   try {
     parsedUrl = new URL(rawUrl);
@@ -888,7 +897,6 @@ async function cmdLogin(args: string[], deps: HubCliDeps, out: (s: string) => vo
     key = undefined;
   }
 
-  const fetchImpl = deps.fetch ?? globalThis.fetch.bind(globalThis);
   let verifiedUserSummary: string | undefined;
   let verifiedAdminSummary: string | undefined;
 
@@ -936,7 +944,7 @@ async function cmdLogin(args: string[], deps: HubCliDeps, out: (s: string) => vo
 async function cmdStatus(deps: HubCliDeps, out: (s: string) => void): Promise<number> {
   const creds = await loadHubCliCredentials(deps);
   if (!creds) {
-    throw new Error("Not logged in to Helm Hub. Run 'helm hub login --url <url> --key <key>' first.");
+    throw new Error("Not logged in to Helm Hub. Run 'helm hub login <invite link>' first.");
   }
 
   const fetchImpl = deps.fetch ?? globalThis.fetch.bind(globalThis);
@@ -1012,7 +1020,7 @@ async function cmdProviders(args: string[], deps: HubCliDeps, out: (s: string) =
 
   const creds = await loadHubCliCredentials(deps);
   if (!creds) {
-    throw new Error("Not logged in to Helm Hub. Run 'helm hub login --url <url> --key <key>' first.");
+    throw new Error("Not logged in to Helm Hub. Run 'helm hub login <invite link>' first.");
   }
   const fetchImpl = deps.fetch ?? globalThis.fetch.bind(globalThis);
   const now = deps.now?.() ?? new Date();
@@ -1123,7 +1131,7 @@ async function cmdProvider(args: string[], deps: HubCliDeps, out: (s: string) =>
 
   const creds = await loadHubCliCredentials(deps);
   if (!creds) {
-    throw new Error("Not logged in to Helm Hub. Run 'helm hub login --url <url> --key <key>' first.");
+    throw new Error("Not logged in to Helm Hub. Run 'helm hub login <invite link>' first.");
   }
   const adminKey = creds.adminKey ?? creds.apiKey!;
 
@@ -1191,7 +1199,7 @@ async function cmdAuth(args: string[], deps: HubCliDeps, out: (s: string) => voi
 
   const creds = await loadHubCliCredentials(deps);
   if (!creds) {
-    throw new Error("Not logged in to Helm Hub. Run 'helm hub login --url <url> --key <key>' first.");
+    throw new Error("Not logged in to Helm Hub. Run 'helm hub login <invite link>' first.");
   }
   const adminKey = creds.adminKey ?? creds.apiKey!;
   const fetchImpl = deps.fetch ?? globalThis.fetch.bind(globalThis);
@@ -1308,7 +1316,7 @@ async function cmdSetup(args: string[], deps: HubCliDeps, out: (s: string) => vo
 
   const creds = await loadHubCliCredentials(deps);
   if (!creds) {
-    throw new Error("Not logged in to Helm Hub. Run 'helm hub login --url <url> --key <key>' first.");
+    throw new Error("Not logged in to Helm Hub. Run 'helm hub login <invite link>' first.");
   }
   if (!creds.apiKey) {
     throw new Error(

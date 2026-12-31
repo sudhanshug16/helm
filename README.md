@@ -52,7 +52,7 @@ See [docs/installation.md](docs/installation.md) for the complete platform matri
 
 ```sh
 # Standalone Hub client (no local daemon required)
-helm hub login --url https://hub.example.com --key hk_...
+helm hub login https://hub.example.com/join/...   # the invite link you were sent
 helm hub status                       # identity, 5h/weekly USD spend, providers, local CLIs
 helm hub providers --stats            # explicit /p/<slug> URLs & live subscription quota
 helm hub setup all                    # configure claude, codex, agy (+ shell profile; pass --no-shell to skip)

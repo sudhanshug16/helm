@@ -8,6 +8,7 @@ import type {
   HubTemplateExportResult, IssueReport, IssueStatus,
 } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
+import { AddDevicePanel, companyItems, JoinHubPanel } from "../components/HubJoin";
 import { IssueReportModal } from "../components/IssueReportModal";
 import { useMcpOAuthSignIn } from "../components/McpOAuth";
 import { cx, EmptyState, openInHelm, Panel, Pill, Spinner, Toggle, useAction, useCopy, type Tone } from "../components/ui";
@@ -141,6 +142,7 @@ export function templateApplySummary(result: HubTemplateApplyResult): string {
     [result.addedRoutingRules, "routing rule", "routing rules"],
     [result.addedMcpServers, "MCP server", "MCP servers"],
     [result.addedMemoryItems, "memory item", "memory items"],
+    [result.addedHabits, "habit", "habits"],
     [result.addedDictionaryWords, "dictation word", "dictation words"],
     [result.addedSnippets, "snippet", "snippets"],
   ];
@@ -160,6 +162,7 @@ export function templateCounts(template: HubMasterTemplate): { label: string; va
 
 const checklistKindLabel: Record<string, string> = {
   web_app: "Site", secret: "Secret", harness: "Harness", mcp: "MCP", permission: "Permission", custom: "Step", automation: "Script", error: "Error",
+  agents: "AI", habits: "Habits", container: "Container",
 };
 
 /** Template MCP servers each teammate signs in to with OAuth 2.1 (HTTP + `oauth` not disabled). */
@@ -200,9 +203,9 @@ function ChecklistRow({ item, draft, saving, onDraft, onSaveSecret, oauth }: {
   </li>;
 }
 
-/** Settings → Helm Hub → the org's Master Template with a live onboarding checklist and Apply / Sync. */
-export function HubTemplatePanel({ api, initial, initialApply, connected = true }: {
-  api: HubAutomationsApi; initial?: HubTemplateState; initialApply?: HubTemplateApplyResult; connected?: boolean;
+/** Settings → Helm Hub → what the company set up, and what is left for the person to do. */
+export function HubTemplatePanel({ api, status, initial, initialApply, connected = true }: {
+  api: HubAutomationsApi; status?: HubStatus; initial?: HubTemplateState; initialApply?: HubTemplateApplyResult; connected?: boolean;
 }) {
   const notify = useHelmStore((state) => state.notify);
   const [state, setState] = useState<HubTemplateState | undefined>(initial);
@@ -261,11 +264,12 @@ export function HubTemplatePanel({ api, initial, initialApply, connected = true 
 
   const template = state?.template ?? null;
   const oauthServers = useMemo(() => templateOAuthServerIds(template), [template]);
-  const checklist = state?.checklist ?? [];
+  // What is left to do comes first.
+  const checklist = [...state ? companyItems({ ...state, status }) : [], ...state?.checklist ?? []].sort((a, b) => Number(a.done) - Number(b.done));
   const done = checklist.filter((item) => item.done).length;
   const outdated = !!template && state?.appliedVersion !== template.version;
 
-  return <Panel title="Org Master Template & Onboarding Checklist" icon={LayoutTemplate} actions={<>
+  return <Panel title="Set up by your company" icon={LayoutTemplate} actions={<>
     <button type="button" className="btn h-7 px-2.5 text-xs" aria-label="Refresh template" disabled={refreshing.busy || !connected}
       onClick={() => void refreshing.run(() => load().catch((reason) => setError(errorText(reason))))}>
       {refreshing.busy ? <Spinner size={12} /> : <RefreshCw size={12} />}</button>
@@ -276,11 +280,11 @@ export function HubTemplatePanel({ api, initial, initialApply, connected = true 
   </>}>
     {error || state?.error ? <p role="alert" className="p-4 text-xs text-bad selectable">{error || state?.error}</p>
       : !state ? <div className="grid h-20 place-items-center"><Spinner /></div>
-      : !template ? <EmptyState compact icon={LayoutTemplate} title="No Master Template yet">
-          Your Hub admin can publish one from the Hub dashboard → Master Template. It bundles sites, routing rules, MCP servers, shared memory and dictation words for every teammate.
+      : !template && !checklist.length ? <EmptyState compact icon={LayoutTemplate} title="Nothing here yet">
+          A Hub admin can add sites, connectors, habits and skills for everyone in the Hub dashboard, under Master Template.
         </EmptyState>
       : <div className="flex flex-col">
-          <div className="flex flex-col gap-3 p-4">
+          {template && <div className="flex flex-col gap-3 p-4">
             <div className="flex min-w-0 flex-wrap items-center gap-2">
               <span className="text-sm font-semibold text-fg">{template.name}</span>
               <Pill tone="info">v{template.version}</Pill>
@@ -299,10 +303,10 @@ export function HubTemplatePanel({ api, initial, initialApply, connected = true 
               {lastApply.skippedExisting > 0 && <span className="text-fg-3">· {formatInt(lastApply.skippedExisting)} already present or customized</span>}
             </p>}
             <p className="text-2xs text-fg-3">Applying only adds what is missing. Anything you renamed, edited or removed stays the way you left it.</p>
-          </div>
+          </div>}
           <div className="flex items-center gap-2 border-t border-line px-4 py-2 text-xs text-fg-2">
             <ClipboardCheck size={13} className="text-fg-3" />
-            <span className="font-medium text-fg">Onboarding Checklist</span>
+            <span className="font-medium text-fg">Your list</span>
             <span className="ml-auto tnum">{formatInt(done)} of {formatInt(checklist.length)} done</span>
           </div>
           {checklist.length
@@ -314,7 +318,7 @@ export function HubTemplatePanel({ api, initial, initialApply, connected = true 
                   oauth={item.kind === "mcp" && !item.done && item.refId && oauthServers.has(item.refId)
                     ? { signingIn: oauthFlow.busyId === item.refId, onSignIn: () => void oauthFlow.signIn(item.refId as string) } : undefined} />)}
               </ul>
-            : <p className="border-t border-line px-4 py-3 text-xs text-fg-3">Nothing to set up — this template has no onboarding steps.</p>}
+            : <p className="border-t border-line px-4 py-3 text-xs text-fg-3">Nothing left for you to do.</p>}
         </div>}
   </Panel>;
 }
@@ -677,6 +681,11 @@ export function HubSettings({ initial, api: apiOverride }: {
   }
 
   return <>
+    <JoinHubPanel api={api} status={status} onJoined={(next) => { setStatus(next); setDraft(hubDraft(next)); setDirty(false); setTest(undefined); setTemplateRev((n) => n + 1); void loadCloudAndFiles(); }} />
+    {(status?.connected || initial?.template) && <HubTemplatePanel key={templateRev} api={api} status={status} connected={!!status?.connected}
+      {...(initial?.template && templateRev === 0 ? { initial: initial.template } : {})} {...(initial?.templateApply && templateRev === 0 ? { initialApply: initial.templateApply } : {})} />}
+    {status?.connected && <AddDevicePanel api={api} />}
+
     <Panel title="Connection" icon={Cloud} actions={<Pill tone={badge.tone}>{badge.label}</Pill>}>
       <div className="flex flex-col gap-4 p-4">
         <p className="text-sm text-fg-2">Helm Hub is your team's optional server: shared identity, webhooks that wake your Automations, shared scripted apps and Automations, LLM / dictation proxying, and issue reports.</p>
@@ -717,9 +726,6 @@ export function HubSettings({ initial, api: apiOverride }: {
         {status?.identity && !test && <p className="flex items-center gap-2 text-xs text-fg-3">Signed in as <IdentityLine identity={status.identity} /></p>}
       </div>
     </Panel>
-
-    {(status?.connected || initial?.template) && <HubTemplatePanel key={templateRev} api={api} connected={!!status?.connected}
-      {...(initial?.template && templateRev === 0 ? { initial: initial.template } : {})} {...(initial?.templateApply && templateRev === 0 ? { initialApply: initial.templateApply } : {})} />}
 
     {(status?.configured || initial?.snapshot) && <HubTemplateSnapshotPanel api={api} hubUrl={hubUrl} isAdmin={identity?.role === "admin"} connected={!!status?.connected}
       {...(initial?.snapshot ? { initial: initial.snapshot } : {})} onPublished={() => setTemplateRev((n) => n + 1)} />}

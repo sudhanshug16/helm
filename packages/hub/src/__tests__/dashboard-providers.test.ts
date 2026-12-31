@@ -57,7 +57,7 @@ describe("dashboard HTML: Providers tab, OAuth controls, USD limits & strict CSP
     // Providers tab registered right after overview and gated to admins alongside users.
     expect(html).toContain('var VIEWS = { overview: viewOverview, providers: viewProviders, users: viewUsers');
     expect(html).toContain('providers: "Providers"');
-    expect(html).toContain('var ADMIN_TABS = { providers: true, users: true }');
+    expect(html).toContain('var ADMIN_TABS = { providers: true, users: true, people: true }');
 
     // Add Provider form with type selector, slug input, live /p/<slug> preview, and conditional fields.
     expect(html).toContain('id="create-provider"');

@@ -22,7 +22,7 @@ import {
   PROXY_PROVIDERS,
   type HubContext,
 } from "../context";
-import { ensureUserCloudPod } from "./cloud";
+import { startCloudPod } from "../cloud-start";
 import { ensureBareRepo, userRepoPath } from "./git";
 
 /** Users, API keys, fleet overview (admin) and `GET /api/me` (any user). */
@@ -87,25 +87,13 @@ export function adminRoutes(ctx: HubContext): Hono<HubEnv> {
 
   // -- identity ---------------------------------------------------------------
 
-  app.get("/api/me", ctx.auth.requireAuth(), async (c) => {
+  app.get("/api/me", ctx.auth.requireAuth(), (c) => {
     const user = requireUser(c);
     if (user instanceof Response) return user;
+    startCloudPod(ctx, user, { timezone: c.req.header("x-helm-timezone"), countryCode: c.req.header("cf-ipcountry") });
     const budget = ctx.store.userBudgetStatus(user);
-    let storedPod = ctx.store.syncCloud.getCloudPodByUser(user.id);
+    const storedPod = ctx.store.syncCloud.getCloudPodByUser(user.id);
     const regions = ctx.store.syncCloud.listAvailableRegions();
-    // Auto-provision a Cloud Pod seamlessly when requested (`?ensureCloudPod=1`) or on login if hosts exist and user has none yet.
-    const wantEnsure = c.req.query("ensureCloudPod") === "1" || c.req.header("x-helm-ensure-cloud-pod") === "1";
-    if (!storedPod && wantEnsure && regions.some((r) => r.availableSlots > 0)) {
-      try {
-        const ensured = await ensureUserCloudPod(ctx, user, {
-          timezone: c.req.header("x-helm-timezone") ?? undefined,
-          countryCode: c.req.header("cf-ipcountry") ?? undefined,
-        });
-        storedPod = ensured.pod;
-      } catch (err) {
-        ctx.log(`auto-provision cloud pod skipped for ${user.id}: ${err instanceof Error ? err.message : String(err)}`);
-      }
-    }
     const cloudPod = storedPod ? ctx.store.syncCloud.sanitizeCloudPod(storedPod, ctx.publicUrl) : null;
     const preferredRegion = ctx.store.syncCloud.getUserPreferredRegion(user.id);
     const identity = HubIdentitySchema.parse({

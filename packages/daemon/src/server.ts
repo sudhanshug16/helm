@@ -44,6 +44,7 @@ import {
   type HelmStreamEvent,
   type HubMasterTemplate,
   type HubTemplateApplyResult,
+  type HubStatus,
   type HubTemplateChecklistItem,
   type HubTemplateExportInput,
   type HubTemplateExportResult,
@@ -1209,14 +1210,28 @@ export class HelmDaemon {
     };
   }
 
+  /** `hub.join`: this pod gets its own key, connects, and takes what the company set up. */
+  async hubJoin(link: string): Promise<HubStatus> {
+    const status = await this.hubClient.join(link, this.config.podName, this.secrets);
+    if (!status.connected) return status;
+    void this.hubSync.announceMesh().catch(() => undefined);
+    try {
+      await this.hubTemplateApply();
+    } catch (e) {
+      // A Hub without a template is fine, and a template that failed can be applied again from Settings.
+      this.logger.info("hub template not applied after joining", { error: redactSecrets(errorMessage(e)) });
+    }
+    return this.hubClient.getStatus();
+  }
+
   /** `hub.template.get`: the org template from Helm Hub plus this pod's live onboarding checklist. */
-  async hubTemplateGet(): Promise<{ template: HubMasterTemplate | null; appliedVersion: string | null; checklist: HubTemplateChecklistItem[]; error: string | null }> {
+  async hubTemplateGet(): Promise<{ template: HubMasterTemplate | null; appliedVersion: string | null; checklist: HubTemplateChecklistItem[]; agents: string[]; error: string | null }> {
     const appliedVersion = readAppliedState(this.core)?.version ?? null;
     try {
-      const template = await fetchHubTemplate(this.hubClient);
-      return { template, appliedVersion, checklist: template ? evaluateTemplateChecklist(template, this.hubTemplateDeps()) : [], error: null };
+      const [template, agents] = await Promise.all([fetchHubTemplate(this.hubClient), this.hubClient.agentNames()]);
+      return { template, appliedVersion, checklist: template ? evaluateTemplateChecklist(template, this.hubTemplateDeps()) : [], agents, error: null };
     } catch (e) {
-      return { template: null, appliedVersion, checklist: [], error: redactSecrets(e instanceof Error ? e.message : String(e)) };
+      return { template: null, appliedVersion, checklist: [], agents: [], error: redactSecrets(e instanceof Error ? e.message : String(e)) };
     }
   }
 

@@ -53,7 +53,7 @@ const MAX_DICTIONARY = 200;
 const MAX_SNIPPETS = 100;
 
 export interface HubTemplateDeps {
-  core: Pick<HelmCore, "settings" | "roles" | "matters" | "skills" | "oldMemory" | "clock" | "listRoutingRules" | "upsertRoutingRule" | "getDefaultRoleId">;
+  core: Pick<HelmCore, "settings" | "roles" | "matters" | "skills" | "habits" | "oldMemory" | "clock" | "listRoutingRules" | "upsertRoutingRule" | "getDefaultRoleId">;
   webApps: { listApps(): WebApp[]; upsertApp(input: WebAppUpsertInput): unknown };
   mcp: { get(id: string): McpServerConfig | undefined; register(input: unknown): McpServerConfig };
   /** OAuth sign-in state per MCP server, for servers the template marks `oauth`. */
@@ -260,7 +260,7 @@ export interface ApplyHubTemplateOptions {
 
 /**
  * Apply the Master Template: add missing web apps, routing rules, MCP
- * servers, memory and dictation vocabulary. Never overwrites or deletes; items
+ * servers, memory, habits and dictation vocabulary. Never overwrites or deletes; items
  * this pod already applied once (even if since removed) are skipped.
  */
 export async function applyHubMasterTemplate(
@@ -275,7 +275,7 @@ export async function applyHubMasterTemplate(
   const failures: HubTemplateChecklistItem[] = [];
   const counts = {
     addedWebApps: 0, addedRoutingRules: 0, addedMcpServers: 0,
-    addedMemoryItems: 0, addedDictionaryWords: 0, addedSnippets: 0, skippedExisting: 0,
+    addedMemoryItems: 0, addedHabits: 0, addedDictionaryWords: 0, addedSnippets: 0, skippedExisting: 0,
   };
   const skip = (key: string) => {
     applied.add(key);
@@ -425,6 +425,17 @@ export async function applyHubMasterTemplate(
         evidence: { sourceKind: "migration", sourceKey: source, body, metadata: { by: TEMPLATE_AUTHOR, title: block.title } },
       }, { seed: true });
     })) counts.addedMemoryItems++;
+  }
+
+  /* habits: one the person has already, even archived, is not added again */
+  const habits = new Set(core.habits.list({ includeArchived: true }).map((habit) => habit.contextSummary));
+  for (const habit of template.habits) {
+    const key = `habit:${habit.id}`;
+    if (applied.has(key) || habits.has(habit.text)) {
+      skip(key);
+      continue;
+    }
+    if (attempt(key, `habit ${habit.id}`, () => { if (!dryRun) core.habits.seed(`hub-template:habit:${habit.id}`, habit.text); })) counts.addedHabits++;
   }
 
   /* dictation */

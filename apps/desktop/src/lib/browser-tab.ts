@@ -103,7 +103,10 @@ function goTo(want: HelmPlace) {
     if (want.id) state.openAutomation(want.id, want.place === "scripted" ? "ui" : "headless");
     else state.setAppsMode(want.place);
   } else if (want.place === "memory") { if (want.id) state.openMatter(want.id); }
-  else if (want.place === "settings") state.openSettings((want.tab ?? "general") as SettingsTab);
+  else if (want.place === "settings") {
+    if (want.join) useHelmStore.setState({ hubJoinLink: want.join });
+    state.openSettings((want.tab ?? "general") as SettingsTab);
+  }
 }
 
 /** Icons by the words of a chat's title, as its tab would have. */
@@ -134,6 +137,8 @@ export function useBrowserTab(target: PopoutTarget) {
           last = before ? placeHash(before) : "";
           const want = parsePlaceHash(section, window.location.hash);
           if (want) goTo(want);
+          // A join link must leave the address, even when the page was on that tab already.
+          if (want?.place === "settings" && want.join) last = "";
         }
         const now = useHelmStore.getState(), shown = shownPlace(section, now);
         const detail = shown && "id" in shown && shown.id && section !== "board" ? now.viewDetail?.title : undefined;

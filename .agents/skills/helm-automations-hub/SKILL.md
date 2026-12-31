@@ -104,7 +104,7 @@ Automations live in `<dataDir>/workspace/automations/{personal,shared}/<id>/` (`
 
 ## Helm Hub Master Template & Proxy
 
-- Org onboarding templates live on Helm Hub (`GET /api/template`, `PUT /api/admin/template`) and apply **idempotently & non-destructively** via `hub.template.apply` (Web Apps, Routing Rules, MCP Servers with `${secret:key}` header/env interpolation, Seed Memory, Dictation dictionary words/snippets, Harness & Onboarding Checklist).
+- Org onboarding templates live on Helm Hub (`GET /api/template`, `PUT /api/admin/template`) and apply **idempotently & non-destructively** via `hub.template.apply` (Web Apps, Routing Rules, MCP Servers with `${secret:key}` header/env interpolation, Seed Memory, Habits, Dictation dictionary words/snippets, Harness & Onboarding Checklist).
 - LLM proxy routes (`/proxy/llm/{anthropic,openai,gemini,openrouter}/*`) and dictation routes (`/proxy/dictation/{sarvam,gemini,groq,openai}/*`) use the Hub's direct vendor keys (`deploy/hub/docker-compose.yml`). Subscription accounts and other OpenAI-compatible providers are at `/p/<slug>` (`routes/providers.ts`).
 
 ## Evolving the System (Checklist)

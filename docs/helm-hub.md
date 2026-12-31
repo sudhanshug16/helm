@@ -33,12 +33,25 @@ Helm Hub does **not** maintain a static model whitelist or require a Hub upgrade
 
 ## Step-by-step setup
 
-### 1. Log in with the `helm` CLI
+### 1. Invite people
+
+An admin makes an invite link on the Hub dashboard, under **People**, and sends it. The link opens a page with the right download and a button that opens Helm; Helm asks once and is connected. It then shows what the company set up: AI accounts, connectors to sign in to, habits and skills.
+
+- **Phone:** on a computer that has joined, open **Settings → Helm Hub → Show QR code** and point the phone's camera at it. The code works once, for 10 minutes. The phone works through the person's always-on container.
+- **Always-on container:** starts by itself once an admin has added a server under **Cloud Pods**. One an admin removed stays off until someone asks for it.
+- **People** shows who has joined, who is active and what each person spends. It never shows what someone wrote.
+
+Links hold a token that works once, never a key.
+
+### 2. Log in with the `helm` CLI
 
 Install the CLI first ([docs/installation.md](installation.md#cli--daemon-only--headless-linux)). You do **not** need `helm d` running.
 
 ```sh
-# Regular team member (personal hk_... or custom API key from Hub Dashboard → Users & keys)
+# With the invite link you were sent
+helm hub login https://hub.example.com/join/...
+
+# With a key from Hub Dashboard → Users & keys
 helm hub login --url https://hub.example.com --key <your-hub-api-key>
 
 # Admin who will also add providers & connect OAuth accounts
@@ -52,7 +65,7 @@ helm hub status
 helm hub providers --stats
 ```
 
-### 2. Add providers & connect OAuth subscriptions (admins)
+### 3. Add providers & connect OAuth subscriptions (admins)
 
 You can manage providers either from the **Hub Dashboard** (`https://<hub>/dashboard#providers`) or from the CLI:
 
@@ -82,7 +95,7 @@ helm hub auth claude-team --no-browser
 
 > **Antigravity OAuth defaults:** Antigravity ships with built-in Consumer and Unified desktop OAuth defaults (zero setup). If you ever need custom Google OAuth client credentials, pass `--client-id` / `--client-secret` on `helm hub provider add antigravity`, edit the provider in the Dashboard, or set `HELM_HUB_ANTIGRAVITY_CLIENT_ID` / `HELM_HUB_ANTIGRAVITY_CLIENT_SECRET` on the Hub server.
 
-### 3. Configure local coding CLIs (`helm hub setup`)
+### 4. Configure local coding CLIs (`helm hub setup`)
 
 Configure one tool, all detected tools, or preview changes first with `--dry-run`:
 
