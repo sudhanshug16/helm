@@ -5,5 +5,5 @@ set -uo pipefail
 ready
 ardia-scratch stop $a; helmd-scratch stop; rm -rf "${run:?}/${a:?}/data"
 helmd-scratch start | tail -1; ardia-scratch start $a
-timeout 60 node e2e/e2e-tidy.mjs; bad=$?
+timeout 240 node e2e/e2e-tidy.mjs; bad=$?
 ardia-scratch stop $a; helmd-scratch stop; exit $bad

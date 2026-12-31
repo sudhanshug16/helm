@@ -11,8 +11,9 @@ export const HELM = `http://127.0.0.1:${47242 + 10 * slot}`;
 /** An instance name of this slot. */
 export const named = (name) => slot ? `${name}s${slot}` : name;
 export const run = (tool, args, env = {}) => execFileSync(`${root}tools/${tool}`, args, { encoding: "utf8", env: { ...process.env, ...env }, stdio: ["ignore", "pipe", "inherit"] });
-export async function until(what, check, ms = 6000) {
-  const end = Date.now() + ms; let last;
+/** Waits for it, and longer than it should take: a computer short of memory takes 7 seconds for one page. How fast it is, is measured elsewhere. */
+export async function until(what, check, ms = 0) {
+  const end = Date.now() + Math.max(ms, 20000); let last;
   for (;;) {
     try { last = await check(); if (last) return last; } catch (error) { last = error; }
     if (Date.now() > end) throw new Error(`never happened: ${what} (${last instanceof Error ? last.message : JSON.stringify(last)})`);

@@ -11,5 +11,5 @@ rm -rf "${run:?}/${a:?}/data" "${own:?}/home" "${own:?}/opened"; mkdir -p "$cach
 ffmpeg -y -loglevel error -f lavfi -i "sine=frequency=700:duration=30" -ac 1 -ar 48000 "$own/tone.wav"
 export APP_FLAGS="--use-fake-device-for-media-stream --use-file-for-fake-audio-capture=$own/tone.wav"
 helmd-scratch start | tail -1; BARE=1 ardia-scratch start $a; app-scratch start $a
-PART=${1:-record} timeout 120 node e2e/e2e-clips.mjs; bad=$?
+PART=${1:-record} timeout 240 node e2e/e2e-clips.mjs; bad=$?
 app-scratch stop; exit $bad

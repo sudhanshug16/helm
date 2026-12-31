@@ -11,8 +11,8 @@ helmd-scratch start | tail -1; ardia-scratch start $a; ardia-scratch start $b
 out=$(mktemp -d); trap 'rm -rf "$out"' EXIT
 pids=(); names=()
 go() { names+=("$1"); shift; "$@" >"$out/${#names[@]}" 2>&1 & pids+=($!); }
-go chats timeout 60 node e2e/e2e-chats.mjs
-go keys timeout 60 node e2e/e2e-keys.mjs
+go chats timeout 240 node e2e/e2e-chats.mjs
+go keys timeout 240 node e2e/e2e-keys.mjs
 bad=0; for i in "${!pids[@]}"; do wait "${pids[$i]}" || bad=1; echo "== ${names[$i]}"; cat "$out/$((i + 1))"; done
 plugin_quiet $a $b || bad=1
 # Left running, it would join the next test's helmd and be taken for that test's own Ardia.

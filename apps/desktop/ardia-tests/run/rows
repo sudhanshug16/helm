@@ -6,6 +6,6 @@ ready ffmpeg
 ardia-scratch stop $a; helmd-scratch stop; rm -rf "${run:?}/${a:?}/data"
 pages
 helmd-scratch start | tail -1; ardia-scratch start $a
-timeout 230 node e2e/e2e-rows.mjs; bad=$?
+timeout 240 node e2e/e2e-rows.mjs; bad=$?
 plugin_quiet $a || bad=1
 [[ -n ${KEEP_UP:-} ]] || { ardia-scratch stop $a; helmd-scratch stop; }; exit $bad

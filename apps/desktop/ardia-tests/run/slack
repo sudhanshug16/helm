@@ -10,7 +10,7 @@ node e2e/slackserver.mjs $port "$cert" & web=$!
 helmd-scratch start | tail -1
 ARDIA_FLAGS="--host-resolver-rules=MAP * 127.0.0.1:$port, EXCLUDE 127.0.0.1, EXCLUDE *.localhost
 --ignore-certificate-errors" ardia-scratch start $a
-timeout 90 node e2e/e2e-slack.mjs; bad=$?
+timeout 240 node e2e/e2e-slack.mjs; bad=$?
 kill $web; ardia-scratch stop $a; helmd-scratch stop
 plugin_quiet $a || bad=1
 # The values must be in no log and nowhere in the plugin's own storage.

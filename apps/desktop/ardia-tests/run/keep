@@ -7,6 +7,6 @@ ready
 ardia-scratch stop $a; helmd-scratch stop; rm -rf "${run:?}/${a:?}/data"
 pages
 helmd-scratch start | tail -1; ardia-scratch start $a
-PART=${1:-} timeout 80 node e2e/e2e-keep.mjs; bad=$?
+PART=${1:-} timeout 240 node e2e/e2e-keep.mjs; bad=$?
 plugin_quiet $a || bad=1
 ardia-scratch stop $a; helmd-scratch stop; exit $bad

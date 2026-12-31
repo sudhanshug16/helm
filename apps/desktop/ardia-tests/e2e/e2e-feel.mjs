@@ -92,6 +92,6 @@ await suite([
   }],
   ["a chat can still be dragged to another place", async () => {
     const order = async () => (await app.tabs()).filter((tab) => !tab.pinned).map((tab) => tab.id).join(), before = await order();
-    const from = await row((await chatOf(ids.budget)).id), to = await row((await chatOf(ids.login)).id); app.keys("drag", ...from, ...to); await until("moved", async () => await order() !== before);
+    const from = await row((await chatOf(ids.budget)).id), to = await row((await chatOf(ids.login)).id); /* Past the middle of that row: on it, before or after is a toss-up. */ app.keys("swift", ...from, to[0], to[1] + Math.sign(to[1] - from[1]) * 12); await until("moved", async () => await order() !== before);
   }],
 ]);

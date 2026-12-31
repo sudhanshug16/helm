@@ -8,5 +8,5 @@ app-scratch stop; ardia-scratch stop $a; helmd-scratch stop
 rm -rf "${run:?}/${a:?}/data" "${own:?}/home" "$own/own" "$own/opened" "$own/broken"
 # Only its display: Ardia comes later.
 BARE=1 ardia-scratch start $a >/dev/null; KEEPX=1 ardia-scratch stop $a; rm -rf "$run/$a/data/config/plugins/helm"
-timeout 150 node e2e/e2e-setup.mjs; bad=$?
+timeout 240 node e2e/e2e-setup.mjs; bad=$?
 app-scratch stop; ardia-scratch stop $a; exit $bad

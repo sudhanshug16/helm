@@ -7,7 +7,7 @@ export PAGES_PORT=${PAGES_PORT:-4392}
 ardia-scratch stop $a; helmd-scratch stop; rm -rf "${run:?}/${a:?}/data"
 pages "$PAGES_PORT"
 helmd-scratch start | tail -1; ardia-scratch start $a
-timeout 100 node e2e/e2e-agents.mjs; bad=$?
+timeout 240 node e2e/e2e-agents.mjs; bad=$?
 grep -hE 'ardia_shell.*\[helm\]|plugins::v3.*(WARN|skipped)' "$run/$a/app.log" | grep -vE '\] ready$' | tail -5
 [[ -n ${KEEP_UP:-} ]] || { ardia-scratch stop $a; helmd-scratch stop; }
 exit $bad

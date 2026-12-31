@@ -5,6 +5,6 @@ set -uo pipefail
 ready
 ardia-scratch stop $a; helmd-scratch stop; rm -rf "${run:?}/${a:?}/data"
 helmd-scratch start | tail -1; ardia-scratch start $a
-timeout 60 node e2e/e2e-feel.mjs; bad=$?
+timeout 240 node e2e/e2e-feel.mjs; bad=$?
 plugin_quiet $a || bad=1
 exit $bad

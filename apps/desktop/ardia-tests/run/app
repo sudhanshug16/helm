@@ -7,5 +7,5 @@ app-scratch stop; ardia-scratch stop $a; helmd-scratch stop
 rm -rf "${run:?}/${a:?}/data" "${own:?}/home" "$own/opened"
 pages
 helmd-scratch start | tail -1; BARE=1 ardia-scratch start $a; app-scratch start $a
-timeout 100 node e2e/e2e-app.mjs; bad=$?
+timeout 240 node e2e/e2e-app.mjs; bad=$?
 app-scratch stop; exit $bad
