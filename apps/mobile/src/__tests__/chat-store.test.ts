@@ -103,3 +103,11 @@ test("without a database nothing is kept and nothing fails", () => {
   store.save({ threads: [threadFixture()] }, { cursor: { pod_a: 1 } });
   expect([store.durable, store.threads("active", 5), store.cursor()]).toEqual([false, [], undefined]);
 });
+
+test("a damaged file doesn't stop the app: nothing is kept", () => {
+  const damaged = { ...openSql(), run: () => { throw new Error("database disk image is malformed"); } };
+  const store = new ChatStore(damaged, NOW);
+  expect(store.durable).toBe(false);
+  store.save({ threads: [threadFixture()] }, { cursor: { pod_a: 1 } });
+  expect(store.threads("active", 10)).toEqual([]);
+});

@@ -3,8 +3,11 @@ import { afterEach, expect, test } from "bun:test";
 import { helmAgentTemplate, type HelmStreamEvent, type RpcInput, type RpcMethod, type RpcOutput } from "@helm/protocol";
 import { HelmCore, createRpcHandlers, dispatchRpc } from "../../../../packages/core/src/index";
 import { ChatStore, type Sql } from "../lib/chat-store";
-import { ChatSync } from "../lib/chat-sync";
+import "./helpers/native-mocks";
 import { openSql } from "./helpers/sql";
+
+const { ChatSync } = await import("../lib/chat-sync");
+const { PodRpcError } = await import("../lib/pod-client");
 
 const open: HelmCore[] = [];
 const realNow = Date.now;
@@ -37,7 +40,7 @@ function phone(core: HelmCore, sql: Sql | undefined = openSql()) {
       calls.push({ method, params });
       const reply = await dispatchRpc(createRpcHandlers(current), { id: "1", method, params });
       hooks.onReply?.(method);
-      if (!reply.ok) throw new Error(reply.error.message);
+      if (!reply.ok) throw new PodRpcError(reply.error.code, reply.error.message);
       if (method === "threads.changes") hooks.onPage?.(reply.result as RpcOutput<"threads.changes">);
       return reply.result;
     },
@@ -211,4 +214,41 @@ test("chat lists come from the phone after a sync, and from the pod when nothing
 
   const web = new ChatSync({ ...t.sync, rpc: async (method: string) => ({ items: [], nextCursor: method }) } as never, new ChatStore(undefined));
   expect(await web.rpc("threads.list", {})).toEqual({ items: [], nextCursor: "threads.list" });
+});
+
+test("one chat that the pod doesn't have yet doesn't keep the others from being downloaded", async () => {
+  const [laptop, cloud] = [newCore(), newCore()];
+  const shared = laptop.createThread({ title: "Shared", kind: "side_chat" });
+  say(laptop, shared.id, "hello");
+  mesh(laptop, cloud);
+  const newer = laptop.createThread({ title: "Only on the laptop", kind: "side_chat" });
+  say(laptop, newer.id, "news");
+  const t = phone(laptop);
+  t.hooks.onReply = (method) => { if (method === "threads.messages") throw new Error("Network request failed"); };
+  await t.catchUp();
+  t.hooks.onReply = undefined;
+  t.use(cloud);
+  await t.catchUp();
+  expect(t.store.messages(shared.id).map((m) => m.content)).toEqual(["hello"]);
+});
+
+test("what the phone holds includes what came as live events, also from a pod that is behind", async () => {
+  const [laptop, cloud] = [newCore(), newCore()];
+  const thread = laptop.createThread({ title: "Shared", kind: "side_chat" });
+  mesh(laptop, cloud);
+  say(laptop, thread.id, "not on the cloud yet");
+  const t = phone(laptop);
+  await t.catchUp();
+  t.use(cloud);
+  await t.catchUp();
+  t.emit({ type: "message.created", message: say(cloud, thread.id, "live") });
+  const held = (await t.sync.known())!;
+  expect([held[laptop.podId], held[cloud.podId]]).toEqual([laptop.getSyncCursor()[laptop.podId], cloud.getSyncCursor()[cloud.podId]]);
+});
+
+test("a full disk doesn't keep an event from the chat on screen", () => {
+  const sql = openSql();
+  const t = phone(newCore(), sql);
+  sql.close();
+  expect(() => t.emit({ type: "thread.updated", thread: newCore().createThread({ title: "x" }), changed: [] } as unknown as HelmStreamEvent)).not.toThrow();
 });

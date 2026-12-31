@@ -101,7 +101,7 @@ export function toLocalRelativeSegments(relPosix: string, platform: NodeJS.Platf
   });
 }
 
-/** Resolve `relPosix` strictly inside `rootDir` (rejecting any symlink or `..` escape). */
+/** Resolve `relPosix` strictly inside `rootDir` (rejecting any `..` escape). It looks only at the text: see {@link isBehindLink}. */
 export function resolveSafeLocalPath(rootDir: string, relPosix: string, platform: NodeJS.Platform = process.platform): string | null {
   const segments = toLocalRelativeSegments(relPosix, platform);
   if (!segments) return null;
@@ -110,6 +110,15 @@ export function resolveSafeLocalPath(rootDir: string, relPosix: string, platform
   const rel = relative(root, full);
   if (!rel || rel.startsWith("..") || rel.includes(`..${sep}`)) return null;
   return full;
+}
+
+/** Whether a folder on the way from `rootDir` to `path` is a link, so that `path` is somewhere else. */
+export function isBehindLink(rootDir: string, path: string): boolean {
+  const root = resolve(rootDir);
+  for (let dir = dirname(path); dir !== root && dir.startsWith(root + sep); dir = dirname(dir)) {
+    if (lstatSync(dir, { throwIfNoEntry: false })?.isSymbolicLink()) return true;
+  }
+  return false;
 }
 
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
@@ -136,6 +145,13 @@ export class VersionConflictError extends Error {
 export class FileChangedError extends Error {
   constructor() {
     super("It changed while it was being synced. The next sync takes the new content.");
+  }
+}
+
+/** The Hub lists the file, but its content is gone: the Hub was put back to a backup, and the content is kept elsewhere (S3). */
+class MissingContentError extends Error {
+  constructor() {
+    super("The Hub doesn't have its content any more.");
   }
 }
 
@@ -763,6 +779,8 @@ export async function syncDirectoryWithHub(opts: {
       const dest = local?.absPath ?? localPath(relPath);
       requireSameFolder();
       if (!local && stampOf(dest)) throw inTheWay(relPath);
+      // The scan names the link as it is spelled here, which can be another way than on the Hub.
+      if (isBehindLink(localDir, dest)) throw new Error("Its folder is a link here. Links are not synced.");
       const stored = await transport.downloadFile(namespace, relPath, async (file, chunks) => {
         await saveFile(dest, chunks, {
           ...file,
@@ -778,7 +796,7 @@ export async function syncDirectoryWithHub(opts: {
         });
         return file;
       });
-      if (!stored) throw new Error("The Hub doesn't have its content any more.");
+      if (!stored) throw new MissingContentError();
       agree(relPath, stored);
       result.downloaded += 1;
     };
@@ -843,7 +861,13 @@ export async function syncDirectoryWithHub(opts: {
       // Changed on both sides: what is here moves to a copy beside it, and the Hub's takes its place.
       let copy = buildConflictPath(relPath, opts.podId);
       for (let n = 2; stampOf(localPath(copy)); n++) copy = buildConflictPath(relPath, opts.podId).replace(/(\.conflict-[^./]+)/, `$1-${n}`);
-      await pull(relPath, local, localPath(copy));
+      try {
+        await pull(relPath, local, localPath(copy));
+      } catch (err) {
+        // What is here is all there is of it.
+        if (err instanceof MissingContentError) return push(relPath, local, remote.version, local.executable ?? remote.executable);
+        throw err;
+      }
       result.conflicts += 1;
       const kept = stampOf(localPath(copy));
       if (!kept) return;

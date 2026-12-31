@@ -23,7 +23,7 @@ function setup(sql: Sql = openSql()) {
   const sends: { url: string; id: MessageId; content: string; targetPodId?: string; attachments: string[] }[] = [];
   const stored = new Map<string, Map<string, ReturnType<typeof messageFixture>>>([[LAPTOP, new Map()], [CLOUD, new Map()]]);
   const events: HelmStreamEvent[] = [];
-  const files = { kept: 0, discarded: 0, uploads: [] as string[] };
+  const files = { kept: 0, discarded: 0, uploads: [] as string[], during: undefined as undefined | (() => Promise<void>) };
   const world = {
     /** `lost`: the pod stores it, but the phone gets no answer. */
     answer: undefined as undefined | "lost" | Error, saved: [LAPTOP, CLOUD],
@@ -57,6 +57,7 @@ function setup(sql: Sql = openSql()) {
     discard: () => { files.discarded++; },
     upload: async (file) => {
       files.uploads.push(`${snapshot.url} ${file.name}`);
+      await files.during?.();
       return { id: `att_${file.name}`, kind: "file", name: file.name };
     },
   });
@@ -222,5 +223,20 @@ test("files are kept with the message, uploaded once per pod, and cleaned up aft
   t.world.answer = undefined;
   await t.set({});
   expect(t.sends.at(-1)!.attachments).toEqual(["a.png", "b.pdf"]);
-  expect(t.files).toEqual({ kept: 2, discarded: 2, uploads: [`${LAPTOP} a.png`, `${LAPTOP} b.pdf`] });
+  expect(t.files).toMatchObject({ kept: 2, discarded: 2, uploads: [`${LAPTOP} a.png`, `${LAPTOP} b.pdf`] });
+});
+
+test("the pod changes between two files: each pod only counts as having what went to it", async () => {
+  const t = setup();
+  await t.set({ state: "offline" });
+  t.outbox.send({ threadId, content: "two files", files: ["one", "two"].map((name) => ({ uri: name, name, mimeType: "text/plain" })) });
+  t.files.during = async () => { t.files.during = undefined; await t.set({ url: CLOUD }); };
+  await t.set({ state: "online" });
+  await t.set({ url: LAPTOP });
+  await settle();
+  // Wherever it ended up, that pod has both files.
+  expect(t.sends).toHaveLength(1);
+  const [{ url, attachments }] = t.sends as [(typeof t.sends)[number]];
+  expect(attachments).toEqual(["one", "two"]);
+  expect(t.files.uploads).toEqual(expect.arrayContaining([`${url} one`, `${url} two`]));
 });

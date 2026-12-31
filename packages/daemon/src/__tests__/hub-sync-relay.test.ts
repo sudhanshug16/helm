@@ -458,6 +458,13 @@ test("opening a file while the Cloud folder's disk is gone puts nothing in its p
 
   renameSync(`${dir}-unmounted`, dir);
   expect(await (await open()).text()).toBe("new");
+
+  // While it isn't synced, it is a folder like any other, which may be made anew.
+  rmSync(dir, { recursive: true });
+  await pod.hubClient.configure({ cloudFolderEnabled: false });
+  const headers = { authorization: `Bearer ${pod.config.ownerToken}` };
+  expect((await fetch(`${pod.url}/api/files/list?path=`, { headers })).status).toBe(200);
+  expect((await fetch(`${pod.url}/api/files/content?path=a.txt`, { method: "PUT", headers, body: "a" })).status).toBe(201);
 });
 
 describe("a file on its way to the Hub doesn't hold up others", () => {

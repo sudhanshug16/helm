@@ -27,6 +27,7 @@ import {
   HubUnavailableError,
   readFileChunks,
   requireCloudFolder,
+  isBehindLink,
   resolveSafeLocalPath,
   saveFile,
   syncDirectoryWithHub,
@@ -389,12 +390,14 @@ export class HubSyncRelay {
     });
   }
 
+  private get syncsCloudFolder(): boolean {
+    const cfg = this.deps.hubClient.getConfig();
+    return cfg.enabled && cfg.syncData !== false && cfg.cloudFolderEnabled !== false && !!this.deps.hubClient.getActiveConnection();
+  }
+
   /** Volatile system prompt context so agents always write deliverables to the synced folder and translate cross-OS paths cleanly. */
   promptSection(): string | undefined {
-    const cfg = this.deps.hubClient.getConfig();
-    if (!cfg.enabled || cfg.syncData === false || cfg.cloudFolderEnabled === false || !this.deps.hubClient.getActiveConnection()) {
-      return undefined;
-    }
+    if (!this.syncsCloudFolder) return undefined;
     const folder = this.getCloudFolderPath();
     const lines = [
       "## Synced Cloud Workspace (seamless cross-device handoff)",
@@ -428,6 +431,7 @@ export class HubSyncRelay {
     const dest = resolveSafeLocalPath(this.getCloudFolderPath(), relPath);
     if (!dest) return false;
     if (existsSync(dest)) return true;
+    if (isBehindLink(this.getCloudFolderPath(), dest)) return false;
     // It was here and was deleted: the Hub just hasn't heard yet.
     if (wasSyncedHere(this.workspaceStateFile, relPath)) return false;
     await this.fileTransport(conn).downloadFile("workspace", relPath, async (file, chunks) => {
@@ -448,8 +452,9 @@ export class HubSyncRelay {
     return join(this.deps.dataDir, "hub-sync-workspace.json");
   }
 
-  /** Throws when the synced Cloud folder is not where it was, so nothing is written to what is there instead. */
+  /** Throws when the synced Cloud folder is not where it was, so nothing is written to what is there instead. A folder that isn't synced is just a folder. */
   requireCloudFolder(): void {
+    if (!this.syncsCloudFolder) return;
     requireCloudFolder(this.getCloudFolderPath(), this.workspaceStateFile);
   }
 

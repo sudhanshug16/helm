@@ -51,6 +51,8 @@ export default function CloudFilesScreen() {
   const [confirmDelete, setConfirmDelete] = useState<string>();
 
   const loadDir = useCallback(async (targetDir: string) => {
+    // An upload or a delete that ends after the owner went to another folder.
+    if (shownDir.current !== targetDir) return;
     setLoading(true);
     try {
       const listed = await listFolder(pod, targetDir);

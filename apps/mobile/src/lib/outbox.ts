@@ -164,13 +164,16 @@ export class ChatOutbox {
       }
       this.patch(id, { state: "sending", note: undefined });
       const attachments: Attachment[] = [];
+      const moved = () => this.pod.getSnapshot().url !== url;
       for (const [index, file] of entry.files.entries()) {
+        // Uploads go to the pod that is active when they start.
+        if (moved()) break;
         const uploaded = file.uploaded?.podUrl === url ? file.uploaded : { podUrl: url, attachment: await this.files.upload(file) };
         attachments.push(uploaded.attachment);
         const files = this.entries.find((candidate) => candidate.id === id)!.files;
         this.patch(id, { files: files.map((known, at) => at === index ? { ...known, uploaded } : known) });
       }
-      if (this.pod.getSnapshot().url !== url) {
+      if (moved()) {
         this.patch(id, { state: "waiting" });
         return false;
       }

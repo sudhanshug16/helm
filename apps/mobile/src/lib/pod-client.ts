@@ -222,7 +222,7 @@ export class PodClient {
   /** Requests to the active pod that have no answer yet. */
   private inFlight = 0;
   /** What the phone holds, to tell whether a pod has newer or older data. */
-  known: () => SyncCursor | undefined = () => undefined;
+  known: () => Promise<SyncCursor | undefined> = async () => undefined;
   private meshSync?: Promise<number>;
   private lastMeshSyncAt = new Map<string, number>();
   private lastSeq?: number;
@@ -545,7 +545,10 @@ export class PodClient {
       const cursor = await this.podCursor(chosenUrl).catch(() => undefined);
       if (this.settings !== settings || this.chosenUrl !== chosenUrl) return;
       this.chosenBackAt = cursor && (this.chosenBackAt ?? Date.now());
-      if (!cursor || this.inFlight || !(covers(cursor, this.known() ?? {}) || Date.now() - this.chosenBackAt! >= RETURN_ANYWAY_MS)) return;
+      if (!cursor) return;
+      const known = await this.known() ?? {};
+      if (this.settings !== settings || this.chosenUrl !== chosenUrl || this.inFlight) return;
+      if (!covers(cursor, known) && Date.now() - this.chosenBackAt! < RETURN_ANYWAY_MS) return;
       this.use(chosen);
     } catch {
       // Its token is gone, or its address no longer validates: the other pod stays.

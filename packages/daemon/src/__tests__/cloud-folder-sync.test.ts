@@ -360,6 +360,19 @@ describe("a Hub that is put back to a backup", () => {
     expect(a.contents()).toEqual(["from a", "from b", "o"]);
   });
 
+  test("without the content, which is kept elsewhere (S3): what is here goes to the Hub", async () => {
+    const { a, b } = await twoPods({ "plan.md": "v1", "other.md": "o" });
+    await backUpHub();
+    a.write("plan.md", "v2 a week of work");
+    await a.sync();
+    await putHubBack();
+    rmSync(join(root, "hub0", "sync-blobs"), { recursive: true });
+    expect(await a.sync()).toMatchObject({ uploaded: 1, conflicts: 0, problems: [] });
+    await b.sync();
+    expect([a, b].map((pod) => pod.read("plan.md"))).toEqual(["v2 a week of work", "v2 a week of work"]);
+    expect(a.files()).toEqual(["other.md", "plan.md"]);
+  });
+
   test("what is gone here since comes back rather than going there too", async () => {
     const { a } = await twoPods({ "plan.md": "v1", "other.md": "o" });
     await backUpHub();
@@ -615,6 +628,17 @@ describe.skipIf(!caseMakesNoDifference)("names that differ only in upper and low
     await a.sync();
     expect(a.read("notes.txt")).toBe("from b");
     await settle(a, b);
+  });
+
+  test("a link is a link however the Hub spells it: nothing is written behind it", async () => {
+    const { a, b } = await twoPods({ "keep.txt": "keep" });
+    mkdirSync(join(root, "outside"));
+    symlinkSync(join(root, "outside"), a.path("Docs"));
+    b.write("docs/new.txt", "new");
+    await b.sync();
+    const { downloaded, problems } = await a.sync();
+    expect([downloaded, problems.map((p) => p.path).sort()]).toEqual([0, ["Docs", "docs/new.txt"]]);
+    expect(readdirSync(join(root, "outside"))).toEqual([]);
   });
 
   test("a respelled folder takes its files along without a question", async () => {

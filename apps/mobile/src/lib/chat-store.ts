@@ -44,18 +44,24 @@ export interface Ahead { cursor: SyncCursor; since: number }
 /** Chats on the phone's disk: threads, messages, the last run of each thread, how far they are synced, and unsent messages. */
 export class ChatStore {
   private readonly sql: Sql;
-
-  constructor(sql: Sql | undefined, now = Date.now()) {
-    this.sql = sql ?? NO_SQL;
-    /** False when nothing can be kept, so chats must come from the pod each time. */
-    this.durable = sql !== undefined;
-    this.sql.exec(SCHEMA);
-    this.sql.run("DELETE FROM messages WHERE created_at < ?", [new Date(now - KEEP_DAYS * 86_400_000).toISOString()]);
-    this.sql.run("UPDATE threads SET paged = 0 WHERE paged = 1 AND NOT EXISTS (SELECT 1 FROM messages WHERE thread_id = threads.id)", []);
-  }
+  /** False when nothing can be kept, so chats must come from the pod each time. */
   readonly durable: boolean;
 
-  /** What this phone holds, as `threads.changes` takes it. */
+  constructor(sql: Sql | undefined, now = Date.now()) {
+    try {
+      sql?.exec(SCHEMA);
+      sql?.run("DELETE FROM messages WHERE created_at < ?", [new Date(now - KEEP_DAYS * 86_400_000).toISOString()]);
+      sql?.run("UPDATE threads SET paged = 0 WHERE paged = 1 AND NOT EXISTS (SELECT 1 FROM messages WHERE thread_id = threads.id)", []);
+    } catch (error) {
+      // Damaged, or the phone is full. This runs while the app starts, which must not fail for it.
+      console.warn("Helm chats are not kept on this phone:", error instanceof Error ? error.message : error);
+      sql = undefined;
+    }
+    this.sql = sql ?? NO_SQL;
+    this.durable = sql !== undefined;
+  }
+
+  /** What this phone holds, as `threads.changes` takes it. It leaves out what came from a pod that was behind: see `ahead`. */
   cursor(): SyncCursor | undefined {
     const row = this.sql.all<{ value: string }>("SELECT value FROM meta WHERE key = 'cursor'")[0];
     return row && JSON.parse(row.value) as SyncCursor;

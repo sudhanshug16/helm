@@ -21,8 +21,8 @@ const pod = new PodClient();
 const bridge = new AndroidBridge(pod);
 /** Chats on this phone's disk. */
 const chats = new ChatStore(openDb());
-pod.known = () => chats.cursor();
 const chatSync = new ChatSync(pod, chats, (runs) => runs.forEach((run) => streamStore.handle({ type: "run.updated", run })));
+pod.known = () => chatSync.known();
 const streamStore: HelmStreamStore = new HelmStreamStore(chatSync, undefined, undefined, () => chats.cursor()
   && { threads: chats.threads("active", THREAD_LIST_LIMIT), runs: chats.runs() });
 const outbox = new ChatOutbox(pod, chats, outboxFiles(pod));

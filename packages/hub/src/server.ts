@@ -58,7 +58,7 @@ export interface HubServerOptions {
   maxWebhookBytes?: number;
   /** Max clip video upload in bytes (default 1 GiB, or `HELM_HUB_MAX_CLIP_BYTES`). */
   maxClipBytes?: number;
-  /** Max synced file upload in bytes (default 50 MiB, or `HELM_HUB_MAX_SYNC_FILE_BYTES`). */
+  /** Max synced file upload in bytes (default 2 GiB, or `HELM_HUB_MAX_SYNC_FILE_BYTES`). */
   maxSyncFileBytes?: number;
   /** Override blob storage backend (defaults to S3 when `HELM_HUB_S3_BUCKET` is set, else local disk). */
   blobStore?: HubBlobStore;

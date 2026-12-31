@@ -456,7 +456,7 @@ test("the pod with the newest data stands in, and the chosen one takes over agai
   });
   restoreFetch = rpc.restore;
   const pod = client();
-  pod.known = () => ({ a: 12, b: 5 });
+  pod.known = async () => ({ a: 12, b: 5 });
   await pod.addPod("https://laptop.example", "a");
   await pod.addPod("https://stale.example", "b", undefined, false);
   await pod.addPod("https://fresh.example", "c", undefined, false);
@@ -491,7 +491,7 @@ test("a chosen pod that keeps answering is used again even if it never catches u
   });
   restoreFetch = rpc.restore;
   const pod = client();
-  pod.known = () => ({ a: 9 });
+  pod.known = async () => ({ a: 9 });
   await pod.addPod("https://laptop.example", "a");
   await pod.addPod("https://cloud.example", "b", undefined, false);
   pod.start();

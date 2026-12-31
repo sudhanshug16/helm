@@ -1,6 +1,6 @@
-import type { AgentRun, HelmStreamEvent, RpcInput, RpcMethod, RpcOutput, ThreadStatus } from "@helm/protocol";
+import type { AgentRun, HelmStreamEvent, RpcInput, RpcMethod, RpcOutput, SyncCursor, ThreadStatus } from "@helm/protocol";
 import type { ChatStore } from "./chat-store";
-import type { PodClient } from "./pod-client";
+import { PodRpcError, type PodClient } from "./pod-client";
 import type { StreamPod } from "./stream-store";
 import { TOOL_BUDGET_CHARS, TOOL_PREVIEW_REQUEST_CHARS, messagePage } from "./tool-preview";
 
@@ -19,7 +19,7 @@ export class ChatSync implements StreamPod {
   /** Asked for again while `running`: what prompted that may be missing from its answer. */
   private next?: Promise<void>;
   private behind = false;
-  private prefetching = false;
+  private prefetching?: Promise<void>;
   private off?: () => void;
 
   constructor(
@@ -60,7 +60,24 @@ export class ChatSync implements StreamPod {
     this.off = undefined;
   }
 
+  /** All the phone holds, with what live events brought since the last sync. `undefined` when it holds nothing. */
+  async known(): Promise<SyncCursor | undefined> {
+    if (!this.store.durable) return undefined;
+    await this.sync().catch(() => undefined);
+    await this.prefetching;
+    return this.store.ahead()?.cursor ?? this.store.cursor();
+  }
+
   private record(event: HelmStreamEvent) {
+    try {
+      this.keep(event);
+    } catch (error) {
+      // The phone is full, say. The chat on screen still gets the event, and the next sync brings it again.
+      console.warn("Helm could not keep a chat on this phone:", error instanceof Error ? error.message : error);
+    }
+  }
+
+  private keep(event: HelmStreamEvent) {
     const { behind } = this;
     switch (event.type) {
       case "thread.created":
@@ -121,20 +138,25 @@ export class ChatSync implements StreamPod {
   }
 
   /** Best effort: whatever is missing is downloaded when its chat is opened, or after the next sync. */
-  private async prefetch() {
-    if (this.prefetching || !this.store.durable) return;
-    this.prefetching = true;
+  private prefetch() {
+    if (!this.store.durable) return;
+    this.prefetching ??= this.loadPages().finally(() => { this.prefetching = undefined; });
+  }
+
+  private async loadPages() {
     const { revision } = this.pod.getSnapshot();
     try {
       for (const threadId of this.store.unpaged(RECENT_CHATS)) {
-        const { items } = await this.pod.rpc("threads.messages", messagePage(threadId));
+        const page = await this.pod.rpc("threads.messages", messagePage(threadId)).catch((error: unknown) => {
+          // This pod doesn't have that chat yet. It may have the others.
+          if (error instanceof PodRpcError) return undefined;
+          throw error;
+        });
         if (this.pod.getSnapshot().revision !== revision) return;
-        this.store.savePage(threadId, items);
+        if (page) this.store.savePage(threadId, page.items);
       }
     } catch {
       // Offline again.
-    } finally {
-      this.prefetching = false;
     }
   }
 }
