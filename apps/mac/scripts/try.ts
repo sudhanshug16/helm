@@ -53,7 +53,7 @@ function prepare(): void {
 }
 function start(): void { prepare(); open(); }
 /** A copy of the app whose helmd is a small script, for what the real one doesn't do on demand. */
-function pretend(how: string, before = () => {}): void {
+function pretend(how: string, before = () => {}, start = true): void {
   prepare();
   before();
   app = join(room, "Helm Test.app");
@@ -64,7 +64,7 @@ function pretend(how: string, before = () => {}): void {
   writeFileSync(engine(), `#!${process.execPath}\n${pretended}`);
   chmodSync(engine(), 0o755);
   env.HELM_PRETEND = how;
-  open();
+  if (start) open();
 }
 /** No such app: a test never brings up the person's own Ardia. */
 const env: Record<string, string> = { HELM_ARDIA_APP: "dev.helm.no-ardia", HELM_LOCAL_PORT: String(PORT) };
@@ -124,6 +124,7 @@ Bun.serve({
     if (method === "threads.create") return Response.json({ result: { thread: { id: params.id } } });
     if (method === "threads.send") return how === "loses" ? new Response("gone", { status: 502 }) : Response.json({ result: { message: { id: params.messageId } } });
     if (method === "threads.message") return Response.json({ result: { message: { id: params.messageId } } });
+    if (method.startsWith("system.update_")) return Response.json({ result: { repo: "example/helm", latestVersion: "9.9.9", autoUpdate: false, desktopPlatforms: ["darwin-arm64"], pods: [{ phase: "available" }], clients: [] } });
     if (method === "runs.list") return Response.json({ result: { items: ["t1", "t2", "t3"].map((threadId) => ({ podId: "here", threadId })).concat({ podId: "elsewhere", threadId: "t9" }) } });
     return Response.json({ result: { thread: threads[params.threadId] } });
   },
@@ -193,7 +194,57 @@ const press = () => say("dictation", "key", "toggle");
 const listens = () => until("it listens", () => pill()?.phase === "listening", 5000);
 const says = (label: string) => until(`the pill says ${label}`, () => pill()?.label === label, 8000);
 const clipboard = () => run("osascript", ["-l", "JavaScript", "-e", 'ObjC.import("AppKit"); ObjC.unwrap($.NSPasteboard.pasteboardWithName("dev.helm.mac.test").stringForType("public.utf8-plain-text"))']).stdout.trim();
-const helmRuns = () => until("Helm runs", () => log().some((line) => line.msg === "engine" && line.data?.state === "ready") && log().some((line) => line.msg === "hotkey"));
+const helmRuns = () => until("Helm runs", () => log().some((line) => line.msg === "engine" && line.data?.state === "ready") && log().some((line) => line.msg === "hotkey" && line.data.who === "dictation"));
+/** GitHub with one release: the built app as 9.9.9. The connection breaks once, in the middle of the disk image. */
+function github(right = true) {
+  const next = join(room, "next/Helm Test.app"), image = join(room, "next.dmg"), name = "Helm_9.9.9_aarch64.dmg";
+  mkdirSync(join(room, "next"));
+  for (const [program, args] of [
+    ["cp", ["-c", "-R", built, next]],
+    ["plutil", ["-replace", "CFBundleShortVersionString", "-string", "9.9.9", join(next, "Contents/Info.plist")]],
+    ["codesign", ["--force", "--sign", "-", "--options", "runtime", "--timestamp=none", "--entitlements", join(mac, "Helm.entitlements"), next]],
+    ["hdiutil", ["create", "-quiet", "-srcfolder", join(room, "next"), "-format", "ULFO", image]],
+  ] as const) { const did = run(program, [...args]); if (did.status !== 0) throw new Error(`${program}: ${did.stderr}`); }
+  const bytes = readFileSync(image), half = bytes.length >> 1, asked: string[] = [];
+  const sum = new Bun.CryptoHasher("sha256").update(right ? bytes : "something else").digest("hex");
+  const server = createServer((socket) => {
+    socket.on("error", () => {});
+    socket.once("data", (data) => {
+      const head = data.toString(), path = head.split(" ")[1]!, from = Number(/^range: bytes=(\d+)-/im.exec(head)?.[1] ?? 0);
+      asked.push(`${path.split("/").pop()} ${from}`);
+      const say = (status: string, more: string, body: Uint8Array | string) => { socket.write(`HTTP/1.1 ${status}\r\netag: "a"\r\nconnection: close\r\n${more}\r\n\r\n`); socket.end(body); };
+      if (path === "/example/helm/releases/download/v9.9.9/SHA256SUMS.txt") say("200 OK", `content-length: ${66 + name.length}`, `${sum}  ${name}`);
+      else if (path !== `/example/helm/releases/download/v9.9.9/${name}`) say("404 Not Found", "content-length: 0", "");
+      else if (!from) say("200 OK", `content-length: ${bytes.length}`, bytes.subarray(0, half));
+      else say("206 Partial Content", `content-length: ${bytes.length - from}\r\ncontent-range: bytes ${from}-${bytes.length - 1}/${bytes.length}`, bytes.subarray(from));
+    });
+  });
+  return new Promise<{ asked: string[]; close: () => void }>((done) => server.listen(0, "127.0.0.1", () => {
+    env.HELM_UPDATE_FROM = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    done({ asked, close: () => { server.close(); delete env.HELM_UPDATE_FROM; } });
+  }));
+}
+const installed = () => run("plutil", ["-extract", "CFBundleShortVersionString", "raw", join(app, "Contents/Info.plist")]).stdout.trim();
+
+async function update(meanwhile?: () => void): Promise<void> {
+  pretend("works", undefined, false);
+  const server = await github();
+  try {
+    open();
+    await until("the menu offers it", () => menu().includes("Update to 9.9.9"));
+    const first = appPid();
+    say("updates", "menu", "install");
+    await until("the menu says so", () => menu().includes("Updating to 9.9.9…"), 5000);
+    if (meanwhile) { await until("it goes in", () => log().some((line) => line.msg === "installing the update"), 60_000); meanwhile(); }
+    await until("the new one runs", () => appPid() && appPid() !== first && log().some((line) => line.msg === "Helm launched" && line.data.version === "9.9.9"), 60_000);
+    check(`only the rest was asked for again (${server.asked})`, server.asked.length === 3 && /dmg 0$/.test(server.asked[1]!) && !/ 0$/.test(server.asked[2]!));
+    check("the version in place", installed() === "9.9.9");
+    check(`nothing is left (${readdirSync(room)})`, !existsSync(join(own(), "update")) && !readdirSync(room).some((name) => name.endsWith(".helm-update")));
+    await until("its own helmd is up, without Ardia", async () => await healthy() && log().filter((line) => line.msg === "engine" && line.data?.state === "ready").length === 2);
+    // It is the newest now, so nothing is offered. This helmd is the real one.
+    check("nothing more to update", !menu().includes("Update to 9.9.9"));
+  } finally { server.close(); }
+}
 
 const parts: Record<string, () => Promise<void>> = {
   async start() {
@@ -439,7 +490,7 @@ const parts: Record<string, () => Promise<void>> = {
     await until("the menu is as before", () => !/start/.test(menu()[0] ?? ""), 8000);
     await tells({ type: "browser", connected: true });
     await until("the window goes", () => !setup(), 8000);
-// Longer than it takes to ask the plugin and then open the address.
+    // Longer than it takes to ask the plugin and then open the address.
     await wait(2500);
     check("the person goes on where they were", opened().filter((url) => url.endsWith("#new")).length === 1);
   },
@@ -485,7 +536,7 @@ const parts: Record<string, () => Promise<void>> = {
   /** From the key to the clipboard. Pasting takes Accessibility, so it says that it only copied. */
   async dictate() {
     pretendSound(20); pretend("dictates"); await helmRuns();
-    check("the key works", log().some((line) => line.msg === "hotkey" && line.data.state === "on"));
+    check("the key works", log().some((line) => line.msg === "hotkey" && line.data.who === "dictation" && line.data.state === "on"));
     const from = Date.now();
     press(); await listens();
     console.log(`      the pill was there after ${Date.now() - from} ms`);
@@ -571,6 +622,53 @@ const parts: Record<string, () => Promise<void>> = {
     check("again", (await get("recordings.retry", { id: left.id })).result.ok);
     await until("it was tried", () => log().some((line) => line.msg === "recording tried again"));
     check("deleted", (await get("recordings.delete", { id: left.id })).result.ok && (await get("recordings.list")).result.length === 0 && saved().length === 0);
+  },
+  /** A new version: found, downloaded over a connection that breaks, put in the place of a copy of the app, and started. */
+  update: () => update(),
+  /** Quit while the new version goes in: that is finished first, and then Helm starts again instead of ending. */
+  hurried: () => update(() => say("app", "ending")),
+  /** A download that isn't what the release says is never put in. */
+  async tampered() {
+    pretend("works", undefined, false);
+    const server = await github(false);
+    try {
+      open();
+      await until("the menu offers it", () => menu().includes("Update to 9.9.9"));
+      const first = appPid();
+      say("updates", "menu", "install");
+      await until("it is refused", () => log().some((line) => line.msg === "update failed" && /isn't what the release says/.test(line.data.error)), 60_000);
+      check("the old one still runs", appPid() === first && installed() !== "9.9.9" && menu().includes("Update to 9.9.9"));
+      check("nothing is left", !existsSync(join(own(), "update")));
+    } finally { server.close(); }
+  },
+  /** What a crash left behind is sent at the next start, once, and not when that is turned off. */
+  async reports() {
+    const got: string[] = [];
+    const sentry = Bun.serve({ port: 0, hostname: "127.0.0.1", async fetch(request) { got.push(`${new URL(request.url).pathname}\n${await request.text()}`); return Response.json({}); } });
+    env.HELM_SENTRY_DSN = `http://key@127.0.0.1:${sentry.port}/7`;
+    const left = "Helm 0.9.0\nblood trap: bounds_check in helm:helm.x at src/x.blood:2: index 5 out of bounds for len 2\n";
+    const key = "k".repeat(43);
+    try {
+      prepare();
+      mkdirSync(join(own(), "logs"));
+      writeFileSync(join(own(), "logs/errors.log"), left);
+      writeFileSync(join(own(), "ardia.json"), JSON.stringify({ added: true, key }));
+      open(); await ready();
+      await until("the report", () => got.length === 1, 20_000);
+      check(`the report (${got[0]})`, got[0]!.startsWith("/api/7/envelope/") && got[0]!.includes('"release":"helm@0.9.0"') && !got[0]!.includes("index 5"));
+      await until("the link", async () => (await call("app.status", key)).result, 3000);
+      const facts = (await call("diagnostics.get", key)).result;
+      check(`diagnostics (${JSON.stringify(facts)?.slice(0, 300)})`, facts?.platform === "darwin" && facts.memory.totalMB > 1 && facts.mainEntries.length > 2);
+      check("reports are on", (await call("telemetry.get", key)).result?.active === true);
+      check("reports are off", (await call("telemetry.set", key, { enabled: false })).result?.active === false);
+      say("app", "ending");
+      await until("the app ends", () => !appPid() && !helmdPid(), 12_000);
+      writeFileSync(join(own(), "logs/errors.log"), left.replace("0.9.0", "0.9.1"));
+      open();
+      await until("the crash is noted", () => log().filter((line) => line.msg === "Helm had crashed").length === 2, 20_000);
+      await wait(500);
+      check("nothing was sent", got.length === 1);
+    } finally { delete env.HELM_SENTRY_DSN; void sentry.stop(true); }
   },
   /** Opening it twice leaves one. */
   async twice() {

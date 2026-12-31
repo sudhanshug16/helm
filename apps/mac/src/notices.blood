@@ -1,8 +1,8 @@
 /// Helm's notifications, and where a click on one goes. macOS keeps them: also one from before Helm was opened again leads
 /// to its place.
 ///
-/// `helm.notices.show(mut app, Notice { text: "Reply ready", chat: id, reply: true })`. A chat that was read takes its
-/// notification away: `helm.notices.read(chat)`.
+/// `helm.notices.show(mut app, Notice { text: "Reply ready", chat: id, read: true })`. A chat that was read takes its
+/// notification away: `helm.notices.read(app, chat)`.
 namespace helm.notices
 
 pub shareable extern service Native {

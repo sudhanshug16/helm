@@ -1,0 +1,80 @@
+namespace helm.report
+
+priv const DSN: str = "https://abc@o1.example.com/42"
+
+test "nothing is sent without an address, or when it is turned off" {
+    let c = helm.Config { version: "1.2.3", bundle: helm.RELEASED, own: "/own", sentry: DSN }
+    assert status(c, true).contains("\"configured\":true,\"enabled\":true,\"active\":true,\"environment\":\"production\",\"release\":\"helm@1.2.3\"")
+    assert status(c, false).contains("\"active\":false")
+    assert dsn(helm.Config { env: ["HELM_TELEMETRY=off"], ..c.clone() }) == ""
+    assert dsn(helm.Config { env: ["DO_NOT_TRACK=1"], ..c.clone() }) == ""
+    assert dsn(helm.Config { env: ["DO_NOT_TRACK=0", "HELM_SENTRY_DSN= x "], ..c.clone() }) == "x"
+}
+
+test "helmd follows the same choice, and has an address of its own" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        let c = helm.Config { own: "/own", sentry: DSN }
+        std.sys.Fs.make_dir_all("/own")?
+        assert helmd_env(c) == [("HELM_SENTRY_DSN", DSN.clone()), ("HELM_TELEMETRY", "1")]
+        assert helmd_env(helm.Config { sentry_helmd: "https://other", ..c.clone() })[0].1 == "https://other"
+        assert save(c, false)
+        assert !is_enabled(c)
+        assert helmd_env(c) == [("HELM_TELEMETRY", "0")]
+        assert save(c, true)
+        assert is_enabled(c)
+        assert helmd_env(helm.Config { own: "/own" }) == [("HELM_TELEMETRY", "0")]
+        std.sys.write_text("/own/telemetry.json", "broken")?
+        assert is_enabled(c)
+    }
+}
+
+test "a trap says where it was, and not with which values" {
+    let .Some(c) = trap("Helm 1.2.3\nblood trap: bounds_check in helm:helm.x.y at x.blood:2: index 5 out of bounds for len 2\nbacktrace:\n  #0 0x1\n") else { assert false; return }
+    assert c.kind == "bounds_check"
+    assert c.version == "1.2.3"
+    assert c.detail == "in helm:helm.x.y at x.blood:2"
+    assert c.id.len() == 32
+    assert c.frames == ["{\"function\":\"helm:helm.x.y\",\"filename\":\"x.blood\",\"lineno\":2,\"in_app\":true}"]
+    assert trap("Helm 1.2.3\nsome warning\n").is_none()
+    assert trap("").is_none()
+    let .Some(short) = trap("blood trap: ") else { assert false; return }
+    assert short.detail == ""
+}
+
+test "macOS's report becomes a crash of this app only" {
+    let head = "{\"app_name\":\"Helm\",\"app_version\":\"1.2.3\",\"bundleID\":\"dev.helm.desktop\",\"incident_id\":\"1B4B488A-5E45-4740-9C1F-842B3A487E96\"}"
+    let body = "{\n\"exception\":{\"type\":\"EXC_BAD_ACCESS\",\"signal\":\"SIGSEGV\"},\"faultingThread\":1,\"threads\":[{\"frames\":[]},{\"frames\":[{\"imageOffset\":16,\"imageIndex\":0},{\"imageOffset\":1,\"symbol\":\"start\",\"imageIndex\":1},{\"imageIndex\":9}]}],\"usedImages\":[{\"base\":4096,\"size\":100,\"uuid\":\"u-1\",\"name\":\"Helm\",\"CFBundleIdentifier\":\"dev.helm.desktop\"},{\"base\":8192,\"size\":5,\"uuid\":\"u-2\",\"name\":\"dyld\"}]}"
+    let .Some(c) = from_ips("$head\n$body", helm.RELEASED) else { assert false; return }
+    assert c.id == "1b4b488a5e4547409c1f842b3a487e96"
+    assert c.kind == "EXC_BAD_ACCESS"
+    assert c.frames.len() == 2
+    assert c.frames[0] == "{\"package\":\"Helm\",\"instruction_addr\":\"0x1010\",\"in_app\":true}"
+    assert c.frames[1].contains("\"function\":\"start\"")
+    assert c.images.len() == 1
+    assert from_ips("$head\n$body", "dev.helm.mac.test").is_none()
+    assert from_ips("$head\n{", helm.RELEASED).is_none()
+    assert from_ips("", helm.RELEASED).is_none()
+
+    let sent = envelope(c, helm.Config { version: "2.0.0", bundle: helm.RELEASED }, "27.0.1", std.time.Timestamp { ns: 5_000_000_000 })
+    let lines = sent.lines()
+    let event = std.json.Cursor.new(lines[2])
+    assert event.str_or("release", "")? == "helm@1.2.3"
+    assert event.u64_or("timestamp", 0)? == 5
+    let first = event.field("exception")?.field("values")?.index(0)?.field("stacktrace")?.field("frames")?.index(0)?
+    assert first.str_or("function", "")? == "start"
+}
+
+test "an address for crash reports" {
+    let .Some(t) = target(DSN) else { assert false; return }
+    assert t.0 == "https://o1.example.com/api/42/envelope/"
+    assert t.1.contains("sentry_key=abc,")
+    let .Some(own) = target("http://k@127.0.0.1:9/sentry/7") else { assert false; return }
+    assert own.0 == "http://127.0.0.1:9/sentry/api/7/envelope/"
+    for bad in ["", "abc", "https://", "https://host/1", "https://k@host", "https://k@host/", "ftp://k@h/1"] { assert target(bad).is_none() }
+}
+
+priv fn line(n: str) -> str { "{\"ts\":\"t\",\"level\":\"info\",\"area\":\"app\",\"msg\":\"$n\"}" }
+test "the log's last lines, without what is broken" {
+    assert log_lines(line("1"), "{\"ts\":\"to\n${line("2")}\n${line("3")}\n{}\n", 2) == [line("2"), line("3")]
+    assert log_lines("", line("/Users/ann/x"), 5)[0].contains("/Users/<user>/x")
+}

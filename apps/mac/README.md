@@ -7,7 +7,7 @@ Written in [Blood](https://blood-lang.org) 0.0.28 (`package.blood` holds that ve
 Objective-C layer for what only Apple's frameworks offer.
 
 ```
-scripts/build.sh                 a test build: build/Helm Test.app
+scripts/build.sh                 a test build: build/Helm Test.app (--release --dmg: what a release has)
 bun scripts/try.ts [part]        runs it for real, with its own helmd, folders and port
 blood check && blood test        in this folder
 bun test apps/mac                the list of calls against the protocol's
@@ -70,6 +70,8 @@ what every module needs, in a commit of its own.
 | `app.menu_changed()` | Your lines are read again |
 | `app.hold(who)`, `app.release(who)` | The app doesn't end while something has to be saved. Hold when you hear `ending`; 25 seconds at most |
 | `helm.link.answer(mut app, id, json)`, `.refuse(mut app, id, why)` | Answers a call for which `call` gave `.Later` |
+| `helm.notices.show(mut app, Notice { … })` | A notification. A click on it leads to its place |
+| `helm.updates.under_way(app)` | An update is going in and a restart follows: no recording may begin |
 | `helm.ardia.open(…)`, `open_chat`, `open_page` | Brings something up in Ardia, in the tab that has it |
 | `helm.helmd.rpc(config, method, params, ms)` | One of helmd's calls. Only in `work` |
 | `helm.log.info/warn/error(config, area, msg, json)` | The app's log. Never a key, a token, spoken or written words, or a whole address |
@@ -89,7 +91,7 @@ what every module needs, in a commit of its own.
 
 ### A module's native part
 
-- C functions named `helm_<module>_â¦`, declared in your Blood file as a `shareable extern service Native` of your own, which goes
+- C functions named `helm_<module>_…`, declared in your Blood file as a `shareable extern service Native` of your own, which goes
   into the list `Natives` in `services.blood`. Text is `(const uint8_t *, size_t)`, in Blood `[u8]`. More than three values go as
   one JSON object. Yes and no in JSON are `@YES` and `@NO`: `@(a == b)` is a number, which Blood refuses.
 - They are called from the core's thread. Whatever touches AppKit goes through `HelmMain`.
@@ -272,20 +274,39 @@ What it says is decided in `src/setup_view.blood`, what happens in `src/setup.bl
   go on with its chats. The sleep waits for helmd's answer, 2 seconds at most. Waking is said again until helmd took it, 10 times.
 - A helmd that doesn't know these calls refuses them, and nothing else happens.
 
-### updates (`updater.ts`, `src/lib/desktop-updates.ts`)
+### updates (`updater.ts`, `src/lib/desktop-updates.ts`): done, but the event stream still has to be joined
 
-- The one line in the menu: check, checking, update to, updating. What a check found comes as a notification.
-- Downloads the disk image from Helm's GitHub releases only, checks `SHA256SUMS.txt`, then the signature, swaps the app while
-  holding the shared lock, puts the old one back if that fails, and starts again quietly. Falls back to `gh`.
-- Waits for a recording; the app doesn't quit in between. Only for `/Applications/Helm.app`.
+- `src/updates.blood` decides, `src/install.blood` does the slow part, `src/lock.blood` is the lock shared with helmd's updater.
+- The one line in the menu: check, checking, update to, updating. What a check found comes as a notification. An answer of
+  helmd's that didn't reach GitHub counts as "could not look"; Electron's app then said "is the newest version".
+- What is new comes from helmd (`system.update_status`): when the link comes up, and every hour. The press on the line starts the
+  update by itself; Electron's app sent it around through helmd.
+- Downloads the disk image from Helm's GitHub releases only, through `NSURLSession`, and goes on where a broken connection
+  stopped. Checks `SHA256SUMS.txt`, then the signature, swaps the app while holding the lock, puts the old one back if that fails,
+  and starts again quietly. Falls back to `gh` for a private repository.
+- As before, any whole signature will do, also an ad hoc one. An app without any is refused now: it couldn't run anyway.
+- Waits for a recording. Quit during the swap waits for it, and then Helm starts again. Only for `/Applications/Helm.app`.
+- **For `feed`:** end the address of `/ws/events` with `helm.updates.registration(config, pod)`, and tell `updates` the event
+  `system.update.client_command` as `command` (its `command` as JSON) and `system.update.status` as `status` (its `status`).
+  Without that, "Update entire network" and automatic updates don't reach this app.
+- Left out: progress in percent, which only the hidden page got; locks from before they had owners.
+- A test build updates itself only from `HELM_UPDATE_FROM`, a pretended GitHub on this computer (`try.ts update`).
 - Whoever updates from the Electron app gets this one through the Electron app's updater: the bundle's name, id and place must stay.
 
-### report (`sentry.ts`, `telemetry.ts`, `diagnostics.ts`, `process-memory.ts`)
+### report (`sentry.ts`, `telemetry.ts`, `diagnostics.ts`, `process-memory.ts`): done
 
-- Crash reports with a switch that stops them at once (`telemetry.json`), cleaned of anything personal; the same choice for helmd
-  through `helmd_env`. No Sentry in this app yet: its Cocoa SDK, or envelopes of our own through `NSURLSession`.
-- `diagnostics.get`: versions, permissions, memory, the last 300 log lines, cleaned. `logs.open`, `telemetry.get`, `.set`.
-- `src/log.blood` writes the lines already, to the same `logs/main.jsonl`. The cleaning (`redactDiagText`) is missing, so callers must stay careful.
+- Crash reports with a switch that counts at once (`telemetry.json`); the same choice for helmd through `helmd_env`. Where they
+  go comes from the build (`HELM_SENTRY_DSN`, `HELM_BACKEND_SENTRY_DSN` for `build.sh`) or the environment.
+- No Sentry in the app. A trap's last words are in `logs/errors.log`, and macOS writes a report of any other crash; the next
+  start looks for both after ten seconds and sends an envelope of its own. So a crash is told at the next start, and only
+  crashes are: no hangs, no errors that were caught. Addresses without names in them need the symbols of that build.
+- `src/clean.blood` cleans every log line, and diagnostics once more, by the rules of `redactDiagText`.
+- `diagnostics.get`: versions, memory, the last 300 log lines, and permissions once `permissions.work` answers `status`. `logs.open`.
+
+### Releases (`.github/workflows/release.yml`, job `mac-app`)
+
+- Builds, signs, notarizes and checks this app with every release, as the artifact `mac-app-darwin-arm64` of that run. It isn't
+  published, and nobody gets it by an update. For the switch: put its disk image in the place of the one of `release-desktop`.
 
 ### cli: the `helm` command (`cli-install.ts`): done, asking for an administrator not tried
 

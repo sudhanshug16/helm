@@ -6,6 +6,7 @@ Package {
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "semver", source: .Blood }
     ]
     // What http's own packages may do. The app gives them tls.Disabled: only plain HTTP to this computer.
     grants: [

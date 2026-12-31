@@ -1,0 +1,255 @@
+/// Getting a new Helm and putting it in the old one's place (`electron/updater.ts`). All of it is slow, so only the updates
+/// module's `work` calls it. What goes wrong is said in words the person can read, and leaves the old app where it was.
+namespace helm.install
+
+pub shareable extern service Native {
+    fn fetch(ask: [u8], mut out: [u8]) -> i64 = "helm_updates_fetch"
+    fn sha256(path: [u8], mut out: [u8]) -> i64 = "helm_updates_sha256"
+}
+
+/// Why there is no update, for the person.
+pub struct Failed { pub why: str }
+
+/// What a program did. `code` is -1 when it couldn't start, took too long or was killed.
+pub struct Ran { pub code: i64 = 0, pub out: str = "", pub err: str = "" }
+
+/// One request for a file, or for the rest of it after `from` bytes.
+@derive(std.Json)
+pub struct Ask { pub url: str, pub path: str, pub from: u64, pub silence_ms: u64, pub most_ms: u64 }
+@derive(std.Json)
+pub struct Got {
+    pub status: u64 = 0
+    /// Where the answer came from, after every redirect.
+    pub url: str = ""
+    pub etag: str = ""
+    pub range: str = ""
+    /// Of the whole answer, or 0 when the server didn't say.
+    pub size: u64 = 0
+    /// How many bytes were written.
+    pub got: u64 = 0
+    pub error: str = ""
+}
+
+/// What tests replace.
+pub shareable service Tools {
+    fn run(program: str, args: [str], env: [str], seconds: u64) -> Ran
+    fn fetch(ask: Ask) -> Got
+    /// Empty when the file can't be read.
+    fn sha256(path: str) -> str
+}
+pub layer Tools.Live: Tools needs { Native, std.sys.Process } {
+    fn run(program: str, args: [str], env: [str], seconds: u64) -> Ran {
+        let c = std.sys.command(program)
+        for a in args { c.args.push(a.clone()) }
+        if env.len() > 0 { c.env = .Some(env.to_vec()) }
+        std.sys.timeout(mut c, seconds * 1_000_000_000)
+        let out = std.sys.Process.run_status(c) catch { std.sys.IoError { kind, .. } => return Ran { code: -1, err: std.text.show(kind) } }
+        Ran { code: if out.status is .Code { code } { code.to_i64() } else { -1 }, out: out.stdout, err: out.stderr }
+    }
+    fn fetch(ask: Ask) -> Got {
+        let room: Vec<u8> = Vec.filled(16_384, 0)
+        let n = Native.fetch(std.json.encode(ask), mut room)
+        if n <= 0 || n > 16_384 { return Got { error: "The answer couldn't be read." } }
+        std.json.decode<Got>(std.text.from_utf8_lossy(room[0..n.to_u64()])) catch { std.json.Bad { .. } => Got { error: "The answer couldn't be read." } }
+    }
+    fn sha256(path: str) -> str {
+        let room: Vec<u8> = Vec.filled(64, 0)
+        if Native.sha256(path, mut room) == 64 { std.text.from_utf8_lossy(room) } else { "" }
+    }
+}
+
+layer helm.install.Needs = { Tools, std.sys.Fs, std.sys.Process, std.sys.Clock }
+
+/// Which release, and which app it takes the place of.
+pub struct Want {
+    /// `owner/repo` on GitHub.
+    pub repo: str = ""
+    /// Without the `v`.
+    pub version: str = ""
+    pub target: str = ""
+}
+/// The names of `desktopAssets` in packages/daemon/src/updates/release-client.ts. This app is only built for Apple silicon.
+pub fn asset(version: str) -> str { "Helm_${version}_aarch64.dmg" }
+pub const SUMS: str = "SHA256SUMS.txt"
+
+/// Everything of an update that is on its way. Made anew each time.
+pub fn stage(c: helm.Config) -> str { "${c.own}/update" }
+
+// --- Downloading --------------------------------------------------------------------------------------------------------
+
+pub struct Limits {
+    /// The longest wait for an answer, or for the next piece.
+    pub silence_ms: u64 = 60_000
+    /// 180 MB in three hours is about 140 kbit/s.
+    pub most_ms: u64 = 10_800_000
+    /// The wait before the first new try. Later ones wait longer.
+    pub retry_ms: u64 = 5_000
+}
+/// New tries in a row that may bring nothing.
+priv const MOST_FAILURES: u64 = 3
+priv const CHANGED: str = "The file changed during the download, or the server can't go on with one."
+priv const TOO_LONG: str = "The download took too long."
+
+priv fn now_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+/// A file from a server. When the connection breaks, only the rest is asked for. What it holds is not checked here.
+pub fn fetch(url: str, path: str, limits: Limits) needs { Tools, std.sys.Clock } fails { Failed } {
+    let until = now_ms() + limits.most_ms
+    let (have, size, etag, failures) = (0u64, 0u64, "", 0u64)
+    loop {
+        let now = now_ms()
+        if now >= until { fail Failed { why: TOO_LONG.clone() } }
+        let got = Tools.fetch(Ask { url: url.clone(), path: path.clone(), from: have, silence_ms: limits.silence_ms, most_ms: until - now })
+        if url.starts_with("https://") && !got.url.is_empty() && !got.url.starts_with("https://") { fail Failed { why: "The download left HTTPS." } }
+        let why = got.error.clone()
+        if have == 0 {
+            if got.status != 200 && why.is_empty() { why = "The server answered ${got.status}." }
+            size = got.size
+            etag = got.etag.clone()
+        } else if got.status == 206 && (got.range != "bytes $have-${size - 1}/$size" || got.etag != etag) {
+            fail Failed { why: CHANGED.clone() }
+        } else if got.status != 206 && why.is_empty() { why = CHANGED.clone() }
+        have += got.got
+        if got.got > 0 { failures = 0 }
+        if why.is_empty() {
+            if have >= size { if have == 0 { fail Failed { why: "The download is empty." } }; return }
+            why = "The download ended early."
+        }
+        failures += 1
+        // Only a file of known length can be gone on with. One that never started fails at once.
+        if have == 0 || size == 0 || failures > MOST_FAILURES { fail Failed { why: why } }
+        std.time.sleep(std.time.millis((failures * limits.retry_ms).to_i64()))
+    }
+}
+
+/// The one checksum of `name` in a `SHA256SUMS.txt`.
+pub fn checksum(sums: str, name: str) -> str fails { Failed } {
+    let found = ""
+    for line in sums.lines() {
+        let f: Vec<str> = []
+        for w in line.replace("\t", " ").split(" ") { if !w.trim().is_empty() { f.push(w.trim().clone()) } }
+        if f.len() != 2 || (f[1] != name && f[1] != "*$name") || !is_sha256(f[0]) { continue }
+        if !found.is_empty() { fail Failed { why: "The release has two checksums for $name." } }
+        found = std.text.ascii_lower_str(f[0])
+    }
+    if found.is_empty() { fail Failed { why: "The release has no checksum for $name." } }
+    found
+}
+priv fn is_sha256(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')) { return false }
+    }
+    s.len() == 64
+}
+
+/// GitHub. A test build has one of its own, on this computer.
+priv fn server(c: helm.Config) -> str {
+    let own = if c.bundle == helm.RELEASED { "" } else { helm.engine.env_value(c.env, "HELM_UPDATE_FROM") }
+    if own.is_empty() { "https://github.com" } else { own }
+}
+
+/// One file of the release, into the stage. For a private repository GitHub's own program may have a login.
+priv fn part(c: helm.Config, want: Want, name: str, limits: Limits) needs { helm.install.Needs } fails { Failed } {
+    let path = "${stage(c)}/$name"
+    let why = try { fetch("${server(c)}/${want.repo}/releases/download/v${want.version}/$name", path, limits)?; return } catch { Failed { why } => why }
+    if c.bundle != helm.RELEASED { fail Failed { why: why } }
+    let _: Option<()> = try std.sys.Fs.remove(path)
+    // An app opened from Finder doesn't know where the person's programs are.
+    let dirs = helm.engine.search_path(helm.engine.env_value(c.env, "PATH"), c.home)
+    let more: Vec<(str, str)> = [("PATH", dirs.clone()), ("GH_PROMPT_DISABLED", "1")]
+    let token = helm.engine.env_value(c.env, "HELM_GITHUB_TOKEN")
+    if !token.is_empty() { more.push(("GH_TOKEN", token)) }
+    let args = ["release", "download", "v${want.version}", "--repo", "github.com/${want.repo}", "--pattern", name.clone(), "--dir", stage(c)]
+    for d in dirs.split(":") {
+        if !(std.sys.Fs.exists("$d/gh") ?? false) { continue }
+        if Tools.run("$d/gh", args, helm.engine.with_env(c.env, more), 600).code == 0 { return }
+        break
+    }
+    fail Failed { why }
+}
+
+/// The disk image of a release, checked, in the stage.
+pub fn download(c: helm.Config, want: Want) needs { helm.install.Needs } fails { Failed } { download_within(c, want, Limits {})? }
+pub fn download_within(c: helm.Config, want: Want, limits: Limits) needs { helm.install.Needs } fails { Failed } {
+    tidy(c)
+    try { std.sys.Fs.create_dir_mode(stage(c), 448)? } catch { std.sys.IoError { kind, .. } => fail Failed { why: "Helm couldn't make room for the download: ${std.text.show(kind)}." } }
+    try { checked(c, want, limits)? } catch { Failed { why } => { tidy(c); fail Failed { why } } }
+}
+priv fn checked(c: helm.Config, want: Want, limits: Limits) needs { helm.install.Needs } fails { Failed } {
+    let name = asset(want.version)
+    part(c, want, SUMS, Limits { most_ms: std.num.min(limits.most_ms, 30_000), ..limits.clone() })?
+    let sums = std.sys.Fs.read_text("${stage(c)}/$SUMS") catch { _ => fail Failed { why: "The release's checksums can't be read." } }
+    let right = checksum(sums, name)?
+    part(c, want, name, limits)?
+    if Tools.sha256("${stage(c)}/$name") != right { fail Failed { why: "The download isn't what the release says it is." } }
+}
+
+/// Nothing is left of an update, also of one that was cut off.
+pub fn tidy(c: helm.Config) needs { helm.install.Needs } {
+    let dir = stage(c)
+    if !(std.sys.Fs.exists(dir) ?? false) { return }
+    // A disk image that is still open can't be deleted, nor what is in it.
+    if (std.sys.Fs.list("$dir/mount") ?? []).len() > 0 { let _ = Tools.run("/usr/bin/hdiutil", ["detach", "-force", "$dir/mount"], [], 60) }
+    let _: Option<()> = try std.sys.Fs.remove_tree(dir)
+}
+
+// --- Putting it in ------------------------------------------------------------------------------------------------------
+
+/// A program that has to do its work. What it says about a failure is for the person, too.
+priv fn must(program: str, args: [str], seconds: u64) -> str needs { Tools } fails { Failed } {
+    let r = Tools.run(program, args, [], seconds)
+    if r.code == 0 { return r.out }
+    let path = program.split("/")
+    fail Failed { why: "${path[path.len() - 1]} failed: ${words(r.err)}" }
+}
+
+/// What a program complained about, without its warnings: a newer macOS wants another program than hdiutil, and says so first.
+priv fn words(err: str) -> str {
+    let out: Vec<str> = []
+    for line in err.lines() { if !line.contains("WARNING:") && !line.trim().is_empty() { out.push(line.trim().clone()) } }
+    helm.cut(std.text.join(out, " "), 300)
+}
+
+/// The downloaded app in the place of the old one. A version that is there by then and isn't older stays: helmd may have been
+/// quicker.
+pub fn put_in(c: helm.Config, want: Want) needs { helm.install.Needs } fails { Failed } {
+    let mount = "${stage(c)}/mount"
+    defer tidy(c)
+    mounted(c, want, mount)?
+}
+priv fn mounted(c: helm.Config, want: Want, mount: str) needs { helm.install.Needs } fails { Failed } {
+    try { std.sys.Fs.make_dir_all(mount)? } catch { std.sys.IoError { kind, .. } => fail Failed { why: "Helm couldn't open the download: ${std.text.show(kind)}." } }
+    let _ = must("/usr/bin/hdiutil", ["attach", "-nobrowse", "-readonly", "-mountpoint", mount.clone(), "${stage(c)}/${asset(want.version)}"], 600)?
+    defer unmount(mount)
+    let lock = helm.lock.take(want.target)?
+    defer helm.lock.release(lock, want.target)
+    swap(want, mount, lock.dir)?
+}
+priv fn unmount(mount: str) needs { Tools } {
+    if Tools.run("/usr/bin/hdiutil", ["detach", mount.clone()], [], 60).code != 0 {
+        let _ = Tools.run("/usr/bin/hdiutil", ["detach", "-force", mount.clone()], [], 60)
+    }
+}
+
+priv fn swap(want: Want, mount: str, lock: str) needs { helm.install.Needs } fails { Failed } {
+    let there = must("/usr/libexec/PlistBuddy", ["-c", "Print :CFBundleShortVersionString", "${want.target}/Contents/Info.plist"], 30)?
+    if helm.updates.is_at_least(there.trim(), want.version) { return }
+    let new = "$lock/Helm.app"
+    let _ = must("/usr/bin/ditto", ["$mount/${helm.lock.name(want.target)}", new.clone()], 600)?
+    // Nothing else is taken off. It fails when there was no quarantine.
+    let _ = Tools.run("/usr/bin/xattr", ["-dr", "com.apple.quarantine", new.clone()], [], 600)
+    // Any whole signature will do, also an ad hoc one. A changed or unsigned app won't.
+    let sign = Tools.run("/usr/bin/codesign", ["--verify", "--deep", "--strict", new.clone()], [], 600)
+    if sign.code != 0 { fail Failed { why: "The signature of the new Helm isn't right: ${words(sign.err)}" } }
+    exchange(new, want.target, "$lock/${helm.lock.PREVIOUS}")?
+}
+
+/// Between the two renames nothing else is done, and when the second fails the old app goes back.
+pub fn exchange(new: str, target: str, old: str) needs { std.sys.Fs } fails { Failed } {
+    try { std.sys.Fs.rename(target, old)? } catch { std.sys.IoError { kind, .. } => fail Failed { why: "macOS didn't let Helm be replaced: ${std.text.show(kind)}." } }
+    try { std.sys.Fs.rename(new, target)? } catch { std.sys.IoError { kind, .. } => {
+        let back: Option<()> = try std.sys.Fs.rename(old, target)
+        fail Failed { why: "The new Helm couldn't be put in: ${std.text.show(kind)}.${if back.is_some() { "" } else { " The old one is at $old." }}" }
+    } }
+}
