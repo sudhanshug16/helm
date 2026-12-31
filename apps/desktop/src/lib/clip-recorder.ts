@@ -744,7 +744,7 @@ export function recoverClips(): Promise<void> {
         await bridge.markSpool({ id: spool.id, ...(spool.status === "uploaded" ? deleted && { autoTranscribe: false as const, uploadToHub: false as const } : { status: "error" as const, error: error instanceof Error ? error.message : String(error) }) }).catch(() => {});
       }
     }
-    if (sent) useHelmStore.getState().notify(sent === 1 ? "A recording that was only saved on this computer is now in Clips." : `${sent} recordings that were only saved on this computer are now in Clips.`);
+    if (sent) useHelmStore.getState().notify(sent === 1 ? "A recording that was only saved on this computer is now in Clips." : `${sent} recordings that were only saved on this computer are now in Clips.`, { place: "clips" });
   })().catch(() => {}).finally(() => { recovering = undefined; });
   return recovering;
 }

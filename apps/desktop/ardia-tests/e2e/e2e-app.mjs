@@ -1,6 +1,6 @@
 // The real Helm app beside a real Ardia: settings from a page, Ask Helm by hotkey, and links. (Setup: e2e-setup.mjs)
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, renameSync, statSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { ardia, cache, HELM, named, page, rpc, run, seed, sleep, suite, unread, until } from "./lib.mjs";
 const slot = Number(process.env.SLOT ?? 0), app = ardia(process.env.NAME ?? named("d1")), DEBUG = `http://127.0.0.1:${47248 + 10 * slot}`;
 const base = `${cache}/run`, runDir = `${base}/app${slot || ""}`, config = `${app.dir}/data/config`, PAGE = HELM.replace("127.0.0.1", "helm.localhost");
@@ -24,6 +24,11 @@ const composer = (item) => item.url.startsWith("data:text/html");
 const link = async () => (await fetch(`${HELM}/api/desktop/status`)).json();
 /** The plugin talks to helmd. */
 const pluginIn = async () => (await rpc("browser.status")).ardia.connected;
+/** What the app asked the system to show, and what it took away again. */
+const notes = () => readFileSync(`${runDir}/notify.log`, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line)), gone = (note) => notes().some((item) => item.closed === note.id);
+/** The person asks something, and the agent answers. */
+const answer = async (id) => { await seed({ op: "asked", id, text: "How far is it?" }); const run = await seed({ op: "run", id }); await sleep(500); await seed({ op: "say", id, text: "Done." }); await seed({ op: "done", id: run.id }); };
+const reply = async (id) => { const count = notes().length; await answer(id); return until("a notification", () => notes().slice(count).find((note) => note.body)); };
 const settingsTab = async () => (await app.tabs()).find((tab) => tab.url.includes("section:settings"));
 
 await suite([
@@ -105,6 +110,27 @@ await suite([
       const count = opened().length; send(url); await until(url, () => opened().length > count); assert.match(opened().at(-1), expected);
     }
     assert.deepEqual(await windows(), ["background.html"]);
+  }],
+  ["a click on a notification goes to its chat: in an open tab, a sleeping one, and one that was closed", async () => {
+    const away = async () => { await app.call("activate_tab", { tab: (await app.tabs()).find((tab) => tab.pinned).id }); await sleep(500); };
+    const click = async (id, note) => {
+      const count = opened().length, tab = (await app.chat(id))[0]?.id; writeFileSync(`${runDir}/notify.log.click`, `${note.id}`);
+      await until("its chat", async () => (await app.chat(id))[0]?.active); await until("Ardia brought forward", () => opened().length > count);
+      const now = await app.chat(id); assert.equal(now.length, 1); assert.equal(now[0].window, (await app.tabs()).find((other) => other.pinned).window, "in the window with the sidebar"); if (tab) assert.equal(now[0].id, tab);
+    };
+    await app.call("activate_tab", { tab: (await app.chat(ids.login))[0].id }); await until("read", async () => await unread(ids.login) === 0); await away();
+    const first = await reply(ids.login), second = await reply(ids.login); assert.match(second.body, /^Reply ready · Fix the login bug/);
+    await until("the older one gone", () => gone(first)); assert.ok(!gone(second)); await click(ids.login, second); await until("read", async () => await unread(ids.login) === 0); await until("gone", () => gone(second));
+    await away(); const { id: fresh } = await seed({ op: "chat", text: "Train tickets" }); const third = await reply(fresh); assert.equal((await until("its sleeping tab", async () => (await app.chat(fresh))[0])).page, "idle"); await click(fresh, third);
+    // Closing the tab of an unread chat reads it, and takes its notification away.
+    await until("read", async () => await unread(fresh) === 0); await away(); const { id: job } = await seed({ op: "run", id: fresh }); await sleep(500); const count = notes().length; await seed({ op: "failed", id: job, text: "no space left" });
+    const failed = await until("a failed run", () => notes().slice(count).find((note) => note.body)); assert.equal(failed.body, "Agent run failed: no space left");
+    await app.call("close_tab", { tab: (await app.chat(fresh))[0].id }); await until("closed", async () => !(await app.chat(fresh)).length); /* No hand is faster than Ardia takes the tab away. */ await sleep(1000); await click(fresh, failed);
+  }],
+  ["reading a chat takes its notification away, and one on screen gets none", async () => {
+    await app.call("activate_tab", { tab: (await app.tabs()).find((tab) => tab.pinned).id }); const note = await reply(ids.login); assert.ok(!gone(note));
+    await app.call("activate_tab", { tab: (await app.chat(ids.login))[0].id }); await until("gone", () => gone(note));
+    await sleep(1000); const count = notes().length; await answer(ids.login); await until("read", async () => await unread(ids.login) === 0); await sleep(3500); assert.deepEqual(notes().slice(count).filter((item) => item.body), []);
   }],
   ["with Ardia deleted, only the setup window opens", async () => {
     run("app-scratch", ["stop"]); run("app-scratch", ["start", app.name], { NO_ARDIA: "1" });

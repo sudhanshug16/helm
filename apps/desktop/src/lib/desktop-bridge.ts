@@ -1,6 +1,7 @@
 import type { DiagLogEntry } from "@helm/protocol";
 import type { PointAgentOption, PointChatSnapshot, PointScreenshot, PointTarget } from "./point-context";
 import type { OsPermissionsSnapshot } from "./permissions";
+import type { HelmPlace } from "./places-url";
 
 /**
  * The typed API Helm Desktop's Electron preload exposes as `window.helmDesktop`
@@ -307,6 +308,9 @@ export interface DesktopArdiaApi {
   answer(input: { id: string; ok: boolean; result?: unknown; error?: string }): void;
 }
 
+/** `at`: the place it is about, never an address. `read`: the page of that chat has just shown it. */
+export interface SystemNotice { text: string; at?: HelmPlace; read?: boolean }
+
 export interface HelmDesktopBridge {
   platform: string;
   /** A newer Helm this app can install by itself, for the menu bar item. */
@@ -328,7 +332,9 @@ export interface HelmDesktopBridge {
   /** Helm inside the Ardia browser. */
   ardia?: DesktopArdiaApi;
   /** A line for the person, as a system notification: the hidden page has nowhere else to say it. */
-  notice?(text: string): void;
+  notice?(notice: SystemNotice): void;
+  /** That chat was read: its notification can go. */
+  noticeRead?(threadId: string): void;
   /** Point & Ask: point at anything on screen and ask an agent about it. */
   pointAsk?: DesktopPointAskApi;
 }

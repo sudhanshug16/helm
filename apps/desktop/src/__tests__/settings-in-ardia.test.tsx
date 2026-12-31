@@ -158,7 +158,7 @@ test("Slack: the page only waits for the plugin's answer, and Disconnect needs n
     // A page that could start it by itself could be made to.
     expect(posted).toEqual([]);
     await act(async () => { window.dispatchEvent(new (window as any).MessageEvent("message", { data: { helmSlack: { workspaces: [{ teamId: "T1", name: "Acme" }] } }, origin: window.location.origin, source: window })); await Bun.sleep(20); });
-    expect(useHelmStore.getState().notices.at(-1)).toBe("Connected to Acme.");
+    expect(useHelmStore.getState().notices.at(-1)?.text).toBe("Connected to Acme.");
     await click(button(container, "Disconnect"));
     expect(rpc.map(([method]) => method)).toContain("slack.session.clear");
   } finally { window.postMessage = real; }
@@ -174,10 +174,10 @@ test("Clips: Record only opens the app's panel, and says so when the app isn't t
   expect(useHelmStore.getState().notices).toEqual([]);
   answers["recorder.open"] = { recording: true };
   await click(container.querySelector("[data-record-clip]"));
-  expect(useHelmStore.getState().notices.at(-1)).toBe("A clip is already being recorded.");
+  expect(useHelmStore.getState().notices.at(-1)?.text).toBe("A clip is already being recorded.");
   globalThis.fetch = (async () => Response.json({ error: "The Helm app is not running." }, { status: 503 })) as never;
   await click(container.querySelector("[data-record-clip]"));
-  expect(useHelmStore.getState().notices.at(-1)).toBe("The Helm app is not running.");
+  expect(useHelmStore.getState().notices.at(-1)?.text).toBe("The Helm app is not running.");
 });
 
 test("Clips: a clip that opens as soon as it is recorded shows up, and so does its transcript; files are saved by the app with the trim", async () => {

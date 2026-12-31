@@ -167,7 +167,7 @@ describe("SecretRequestCard", () => {
     expect(calls).toEqual([{ method: "secrets.requests.submit", params: { id: request.id, values: { api_key: "lin_api_SECRET" } } }]);
     const state = useHelmStore.getState();
     expect(state.secretRequests.map(({ id }) => id)).toEqual([keep.id]);
-    expect(state.notices).toEqual(["Credentials submitted securely"]);
+    expect(state.notices.map((item) => item.text)).toEqual(["Credentials submitted securely"]);
     expect(JSON.stringify({ ...state, call: undefined, callSystem: undefined })).not.toContain("lin_api_SECRET");
   });
 

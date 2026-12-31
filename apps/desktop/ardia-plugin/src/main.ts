@@ -5,7 +5,7 @@ import { changed, snapshot } from "ardia/state";
 import { changed as themeChanged } from "ardia/theme";
 import { get, set } from "ardia/storage";
 import { unwrapRow, wrapRow } from "./row-slots";
-import { mainWindow, handOver, startAgents, stopAgents } from "./agents";
+import { bringForward, mainWindow, handOver, startAgents, stopAgents } from "./agents";
 import { chatIcon } from "./icons";
 import { anew, boardUrl, chatOf, chatUrl, newChatUrl, pageOf, tabFor, type Closed } from "./model";
 import { isNewTab, NEW_TAB, openNewTab, openPlace, refreshPlaces } from "./places";
@@ -170,17 +170,18 @@ async function showIn(url: string, from?: Tab | null, tabId?: string, pin?: "til
       // A tab that comes on screen in the same moment can keep its old address.
       for (let i = 0; i < 15 && (list() as Tab[]).find((tab) => tab.id === id)?.url !== url; i++) await new Promise((done) => setTimeout(done, 10));
     }
-    await activate(id);
+    await bringForward(id);
   } else if (tabId) await go(tabId, isNewTab((list() as Tab[]).find((tab) => tab.id === tabId)?.url ?? "-") ? anew(url) : url);
-  else await open(url, pin ? { pin } : from ? { after: from.id, windowId: from.windowId, profile: from.profile } : {});
+  else await open(url, pin ? { pin } : from ? { after: from.id, windowId: from.windowId, profile: from.profile } : { windowId: await mainWindow().catch(() => undefined) });
 }
 
 helm.show = async (url, tabId, outside = false) => {
   const page = pageOf(helm.link.base, url);
   if (!page) throw new Error("not one of Helm's places");
   const tabs = list() as Tab[], here = tabs.find((tab) => tab.id === tabId) ?? active() as Tab | null;
-  // The app doesn't know which window is in front: what it asks for never belongs in a private one.
-  const from = outside && here?.private ? tabs.find((tab) => !tab.private) ?? null : here;
+  // The app doesn't know which window is in front: what it asks for never belongs in a private one, or in one without a sidebar.
+  const windowId = outside ? await mainWindow().catch(() => undefined) : undefined;
+  const from = outside ? tabs.find((tab) => tab.active && tab.windowId === windowId) ?? null : here;
   if (page.kind === "new" && !from?.private) await newChat();
   else if (page.kind === "chat") await beside(() => showIn(url, from, tabId));
   else await showIn(url, from, tabId);

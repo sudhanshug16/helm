@@ -104,7 +104,7 @@ describe("parts of a pod's data that fail to load", () => {
     await connect((pod) => pod.failing.add("threads.list").add("projects.list"));
     expect([...store().notLoaded].sort()).toEqual(["projects", "threads"]);
     expect(store().notices).toHaveLength(1);
-    expect(store().notices[0]).toMatch(/Could not load .*chats.* from this pod/);
+    expect(store().notices[0]?.text).toMatch(/Could not load .*chats.* from this pod/);
     const tasksAsked = pod.count("tasks.list");
     pod.failing.clear();
     const live = makeThread("Arrived live");

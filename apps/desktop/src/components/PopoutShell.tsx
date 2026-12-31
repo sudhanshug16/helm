@@ -74,7 +74,7 @@ export function PopoutShell({ target }: { target: PopoutTarget }) {
   }, [notices, dismissNotice]);
 
   const toast = notices.length > 0 && typeof document !== "undefined" && createPortal(
-    <Toast text={notices[0]!} onDismiss={dismissNotice} />, [...document.querySelectorAll("dialog[open]")].at(-1) ?? document.body);
+    <Toast text={notices[0]!.text} onDismiss={dismissNotice} />, [...document.querySelectorAll("dialog[open]")].at(-1) ?? document.body);
 
   const Agents = early.Agents ?? AgentsView, Settings = early.Settings ?? SettingsView;
   const view = section === "board" ? <BoardView addFocus={boardFocus} />

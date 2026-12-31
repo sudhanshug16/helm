@@ -682,7 +682,7 @@ export async function startDictation(options: DictationStartOptions = {}): Promi
 
 function failStart(detail: string, message: string): void {
   emit({ phase: "error", detail, durationMs: 0, level: 0, lastError: { message } });
-  useHelmStore.getState().notify(message);
+  useHelmStore.getState().notify(message, { place: "settings", tab: "dictation" });
 }
 
 async function openSession(options: DictationStartOptions, aborted: () => boolean): Promise<void> {
@@ -990,7 +990,7 @@ async function finishDictation(session: ActiveSession, options: { tailDrainMs?: 
         emit({ phase: "done", durationMs, level: 0, detail: "Pasted", lastError: undefined });
       } else if (inserted.needsAccessibility) {
         emit({ phase: "done", durationMs, level: 0, detail: "Copied · Enable Accessibility to paste", lastError: undefined });
-        useHelmStore.getState().notify("Transcript copied. Allow Accessibility in Settings → Permissions for auto-paste.");
+        useHelmStore.getState().notify("Transcript copied. Allow Accessibility in Settings → Permissions for auto-paste.", { place: "settings", tab: "permissions" });
       } else {
         emit({ phase: "done", durationMs, level: 0, detail: "Copied to clipboard", lastError: undefined });
       }
@@ -1014,6 +1014,7 @@ async function finishDictation(session: ActiveSession, options: { tailDrainMs?: 
       session.spooled
         ? `Dictation saved safely to disk (${message}). Retry anytime in Settings → Dictation or ask an agent.`
         : `Dictation failed: ${message}`,
+      { place: "settings", tab: "dictation" },
     );
   }
 }

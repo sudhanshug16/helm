@@ -1,5 +1,5 @@
 """Stands in for the desktop's notifications on a scratch Ardia's own D-Bus: writes each one it is asked to show as a line of JSON."""
-import dbus, dbus.service, json, sys
+import dbus, dbus.service, json, os, sys
 from dbus.mainloop.glib import DBusGMainLoop
 from gi.repository import GLib
 DBusGMainLoop(set_as_default=True)
@@ -23,4 +23,12 @@ class Desktop(dbus.service.Object):
     def GetCapabilities(self): return ["body", "actions", "sound"]
     @dbus.service.method(NAME, out_signature="ssss")
     def GetServerInformation(self): return ("test", "test", "1", "1.2")
-bus = dbus.SessionBus(); held = dbus.service.BusName(NAME, bus); Desktop(bus, "/org/freedesktop/Notifications"); GLib.MainLoop().run()
+# A number written to <file>.click is a person's click on that one.
+def clicks():
+    try:
+        with open(sys.argv[1] + ".click") as file: asked = file.read().split()
+        os.remove(sys.argv[1] + ".click")
+        for id in asked: desktop.ActionInvoked(dbus.UInt32(int(id)), "default")
+    except FileNotFoundError: pass
+    return True
+bus = dbus.SessionBus(); held = dbus.service.BusName(NAME, bus); desktop = Desktop(bus, "/org/freedesktop/Notifications"); GLib.timeout_add(100, clicks); GLib.MainLoop().run()

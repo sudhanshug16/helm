@@ -53,6 +53,8 @@ Bun.serve({
     if (op === "ids") return Response.json(ids);
     if (op === "chat") return Response.json({ id: chat(text!).id });
     if (op === "say") say(id!, text!);
+    else if (op === "asked") core.replyToThread(id!, { authorType: "owner", authorId: "owner", authorName: "Owner", content: text! });
+    else if (op === "failed") core.updateRunStatus(id!, "failed", { error: text! });
     else if (op === "title") core.retitleThread(id!, text!);
     else if (op === "wait") wait(id!);
     else if (op === "run") return Response.json({ id: core.startRun({ agentId: agent, threadId: id!, status: "running" }).id });

@@ -24,10 +24,12 @@ start)
   printf '#!/bin/bash\necho "open ${1:-}" >>"%s/opened"\n[[ -z ${1:-} ]] || NAME=%s SLOT=%s HELM_ARDIA_CACHE=%s /usr/bin/python3 "%s/ardia-ctl" open_url "{\\"url\\":\\"$1\\"}" >/dev/null\n' "$run" "$name" "${SLOT:-}" "$cache" "$tests/tools" >"$run/ardia"; chmod +x "$run/ardia"
   # NO_ARDIA=1: Ardia was deleted.
   [[ -z ${NO_ARDIA:-} ]] || mv "$run/ardia" "$run/ardia-gone"
+  # Takes the notifications the app sends, one line each in notify.log.
+  : >"$run/notify.log"; first=(sh -c '/usr/bin/python3 -I "$0" "$1" & shift; sleep .7; exec "$@"' "$tests/e2e/notifyd.py" "$run/notify.log")
   setsid env -i HOME="$run/home" USER=scratch PATH=/usr/bin:/bin TMPDIR="$run/tmp" LANG=C.UTF-8 DISPLAY=":$(cat "$all/$name/display")" XDG_SESSION_TYPE=x11 \
     XDG_RUNTIME_DIR="$run/rt" XDG_CONFIG_HOME="$run/home/.config" HELM_REGISTER_PROTOCOL=0 HELM_DATA_DIR="$data/helm" HELM_LOCAL_PORT=$port HELM_TELEMETRY=0 DO_NOT_TRACK=1 \
     HELM_ARDIA_CONFIG="$all/$name/data/config" HELM_ARDIA_APP="$run/ardia" HELM_ARDIA_PROCESS="helm-scratch=$name( |\$)" \
-    dbus-run-session -- "$electron" "$app" --ozone-platform=x11 --password-store=basic --remote-debugging-port=$debug ${APP_FLAGS:-} ${LINK:-} ${QUIET:+--helm-quiet} >"$run/log" 2>&1 &
+    dbus-run-session -- "${first[@]}" "$electron" "$app" --ozone-platform=x11 --password-store=basic --remote-debugging-port=$debug ${APP_FLAGS:-} ${LINK:-} ${QUIET:+--helm-quiet} >"$run/log" 2>&1 &
   echo $! >"$run/pid"
   for _ in $(seq 100); do curl -s -m1 -o /dev/null "http://127.0.0.1:$debug/json" && break; sleep .1; done; echo "app started for $name" ;;
 again) # what opening Helm a second time does

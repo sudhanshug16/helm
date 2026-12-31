@@ -43,6 +43,7 @@ export const IPC = {
   recorderClose: "helm:recorder:close",
   /** Hidden page → main: a line for the person, shown as a notification. */
   appNotice: "helm:app:notice",
+  noticeRead: "helm:app:notice-read",
   /** Hidden page → main: whether a newer Helm is there, for the menu bar item. */
   updateState: "helm:updates:state",
   /** Hidden page → main: the answer to `EVENTS.ardiaCall`. */

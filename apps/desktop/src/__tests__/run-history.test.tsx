@@ -343,7 +343,7 @@ describe("a background answer whose originating run is old", () => {
     const message = answer("completed");
     await waitFor(() => store().notices.length, "notice");
     await Bun.sleep(50);
-    expect(store().notices).toEqual(["Your reply is ready in Chat"]);
+    expect(store().notices.map((item) => item.text)).toEqual(["Your reply is ready in Chat"]);
     expect(store().messages[main.id]!.filter((item) => item.id === message.id)).toHaveLength(1);
     expect(pod.calls.filter(({ method }) => method === "runs.get")).toHaveLength(1);
   });

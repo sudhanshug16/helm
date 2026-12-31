@@ -188,7 +188,7 @@ describe("helm://chat deep links", () => {
   test("an unknown thread still navigates but tells the user it isn't on this pod", () => {
     useHelmStore.setState({ mode: "live", threads: [], notices: [] });
     useHelmStore.getState().openDeepLink(`helm://chat/thread/${THREAD}`);
-    expect(useHelmStore.getState().notices.at(-1)).toContain("isn’t on the connected pod");
+    expect(useHelmStore.getState().notices.at(-1)?.text).toContain("isn’t on the connected pod");
   });
 
   test("Electron main: argv parsing and protocol registration policy", () => {

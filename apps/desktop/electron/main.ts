@@ -7,7 +7,7 @@
  */
 import { flushMainSentry, initMainSentry } from "./sentry";
 import type { AppUpdate, DesktopArdiaStatus } from "../src/lib/desktop-bridge";
-import { placeUrl } from "../src/lib/places-url";
+import { placeUrl, type HelmPlace } from "../src/lib/places-url";
 import type { SetupAction } from "../src/lib/setup-state";
 import { hasModifier, isSingleModifierShortcut } from "../src/lib/shortcut-recorder";
 import { convertSlackDeepLink } from "../src/lib/web-app-routing";
@@ -29,7 +29,8 @@ import { buildDesktopDiagnostics, diag, diagnosticsLogDir, initDiagnostics, urlS
 import { collectProcessMemory, redactMemorySnapshot } from "./process-memory";
 import { DictationManager } from "./dictation";
 import { Engine } from "./engine";
-import { preventPanelActivation } from "./mac-panel";
+import { frontmostAppName, preventPanelActivation } from "./mac-panel";
+import { noticePlace, Notices } from "./notices";
 import { helmdCloudFolder, pageCalls } from "./page-calls";
 import { PermissionsManager } from "./permissions-manager";
 import { readOwnerToken, readSharedPodConfig, writeSharedPodConfig } from "./pods";
@@ -362,12 +363,16 @@ const permissions = () => need(permissionsManager, "Permissions");
 const clips = () => need(clipsManager, "Clips");
 const pointAsk = () => need(screenPointManager, "Ask Helm");
 
-function notice(text: string): void {
-  if (!text.trim() || !Notification.isSupported()) return;
-  const shown = new Notification({ title: "Helm", body: text.slice(0, 400) });
-  shown.on("click", () => { void openArdia(); });
-  shown.show();
-}
+const notices = new Notices({
+  make: (body) => Notification.isSupported() ? new Notification({ title: "Helm", body }) : undefined,
+  open: (at) => {
+    diag.info("app", "notification clicked", { place: at?.place ?? "none" });
+    if (at?.place === "chat") void showChatInArdia(at.id);
+    else void (at ? openInArdia(placeUrl(pageUrl, at)) : openArdia());
+  },
+  ardiaInFront: () => { const front = frontmostAppName({ appRoot: appRoot() }); return front === undefined ? undefined : /^Ardia\b/.test(front); },
+});
+const notice = (text: string, at?: HelmPlace) => notices.show(text, at);
 
 /** Memory of the app's own processes. */
 function captureMemorySnapshot() {
@@ -411,7 +416,10 @@ function registerIpc(): void {
     if (typeof configJson !== "string") throw new Error("Invalid pod config.");
     writeSharedPodConfig(configJson);
   });
-  ipcMain.on(IPC.appNotice, (event, text) => { if (fromPage(event) && typeof text === "string") notice(text); });
+  ipcMain.on(IPC.appNotice, (event, given) => {
+    if (fromPage(event) && typeof given?.text === "string") notices.show(given.text, noticePlace(given.at), given.read === true);
+  });
+  ipcMain.on(IPC.noticeRead, (event, threadId) => { if (fromPage(event) && typeof threadId === "string") notices.chatRead(threadId); });
 
   const updaterHost = () => ({
     version: app.getVersion(), isPackaged: app.isPackaged, execPath: process.execPath,
@@ -653,7 +661,7 @@ if (!app.requestSingleInstanceLock()) {
       quit: () => { void quitFromMenu(); },
       unread: () => engine.facts.state === "failed" ? 0 : unread,
       update: () => update,
-      installUpdate: () => { void askPage("update.install", {}, 30_000).catch((error: unknown) => notice(`Helm could not update: ${error instanceof Error ? error.message : String(error)}`)); },
+      installUpdate: () => { void askPage("update.install", {}, 30_000).catch((error: unknown) => notice(`Helm could not update: ${error instanceof Error ? error.message : String(error)}`, { place: "settings", tab: "updates" })); },
     });
     appLink = new AppLinkClient({
       url: localUrl(), version: app.getVersion(), platform: process.platform, token: () => readOwnerToken(), key: () => ardia?.key,

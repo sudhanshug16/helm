@@ -79,7 +79,8 @@ const bridge: HelmDesktopBridge = {
   },
   setUpdate: (update) => ipcRenderer.send(IPC.updateState, update),
   setAppBadge: (count) => ipcRenderer.send(IPC.appBadge, count),
-  notice: (text) => ipcRenderer.send(IPC.appNotice, text),
+  notice: (notice) => ipcRenderer.send(IPC.appNotice, notice),
+  noticeRead: (threadId) => ipcRenderer.send(IPC.noticeRead, threadId),
 };
 
 contextBridge.exposeInMainWorld("helmDesktop", bridge);

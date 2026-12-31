@@ -1,5 +1,6 @@
 import type { ClipRecord, HubStatus } from "@helm/protocol";
 import type { CallSystemFn } from "./helm-client";
+import type { HelmPlace } from "./places-url";
 
 /**
  * Clips ↔ Helm Hub: when the pod is connected to a Hub, finished recordings are published there
@@ -40,7 +41,7 @@ export function resolveClipHubUpload(input: { hubConnected: boolean; pref: ClipH
 
 export interface PublishClipDeps {
   callSystem: CallSystemFn;
-  notify: (message: string) => void;
+  notify: (message: string, at?: HelmPlace) => void;
   /** Clipboard writer for the Hub link (default `navigator.clipboard.writeText`). */
   copy?: (text: string) => Promise<void>;
   /** Copy the Hub link to the clipboard on success (default true). */
@@ -67,11 +68,11 @@ export async function publishClipToHub(clip: Pick<ClipRecord, "id" | "title">, d
         copied = true;
       } catch { /* clipboard may be unavailable (window unfocused) */ }
     }
-    deps.notify(copied ? `Uploaded "${res.clip.title}" to Hub · link copied` : `Uploaded "${res.clip.title}" to Hub`);
+    deps.notify(copied ? `Uploaded "${res.clip.title}" to Hub · link copied` : `Uploaded "${res.clip.title}" to Hub`, { place: "clips", id: clip.id });
     return { ok: true, clip: res.clip };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
-    deps.notify(`Hub upload failed (clip is still saved on your pod): ${message}`);
+    deps.notify(`Hub upload failed (clip is still saved on your pod): ${message}`, { place: "clips", id: clip.id });
     let latest: ClipRecord | undefined;
     try { latest = (await deps.callSystem("clips.get", { id: clip.id })).clip; } catch { /* pod unreachable */ }
     return { ok: false, error: message, ...(latest ? { clip: latest } : {}) };

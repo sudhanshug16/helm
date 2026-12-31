@@ -370,7 +370,7 @@ test("quick add creates a working task on the live pod and dispatches it to a ta
     const received = await waitFor(() => useHelmStore.getState().messages[pod.threads[0]!.id], "dispatched message");
     expect(received).toHaveLength(1);
     expect(received[0]?.id).toBe(pod.messages[0]!.id);
-    expect(useHelmStore.getState().notices.at(-1)).toContain("dispatched");
+    expect(useHelmStore.getState().notices.at(-1)?.text).toContain("dispatched");
   } finally {
     pod.stop();
   }

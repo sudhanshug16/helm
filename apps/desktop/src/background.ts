@@ -2,6 +2,7 @@
  * The Helm app's hidden page. Nobody sees it. It exists because recording a microphone needs a page, and because
  * dictation, Ask Helm and the app's updates talk to helmd through the store.
  */
+import { AppNotices } from "./lib/app-notices";
 import { newsCount } from "./lib/attention";
 import { installArdiaApp } from "./lib/ardia-app";
 import { getDesktopBridge } from "./lib/desktop-bridge";
@@ -47,6 +48,7 @@ const helmdHere = ({ mode, streamOnline }: Pick<ReturnType<typeof useHelmStore.g
 // One helmd refused, such as for a full disk, is tried again.
 setInterval(() => { if (helmdHere(useHelmStore.getState())) void recoverClips(); }, 5 * 60_000);
 
+const notices = new AppNotices(getDesktopBridge);
 let session = -1;
 let shownUnread = 0;
 let wantedUnread = 0;
@@ -70,8 +72,9 @@ useHelmStore.subscribe((state, before) => {
   }
   const update = state.mode === "live" ? appUpdate(state) : undefined;
   if (JSON.stringify(update) !== JSON.stringify(shownUpdate)) { shownUpdate = update; getDesktopBridge()?.setUpdate(update); }
+  if (state.session === before.session) notices.threads(before.threads, state.threads);
   if (state.notices.length) {
-    for (const text of state.notices) getDesktopBridge()?.notice?.(text);
+    for (const notice of state.notices) notices.send(notice);
     useHelmStore.setState({ notices: [] });
   }
 });

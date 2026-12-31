@@ -149,6 +149,9 @@ export type StreamSegment =
   | { kind: "tool"; toolCallId: string };
 
 /** A reply still streaming from the pod, keyed by its message id; finalized by `message.created`. */
+/** A line for the person. In a page it is a toast, from the app a system notification. `at`: the place it is about. `reply`: it says no more than what is in that chat. */
+export interface Notice { text: string; at?: HelmPlace; reply?: boolean }
+
 export interface StreamingMessage {
   threadId: ThreadId;
   runId: AgentRun["id"];
@@ -326,7 +329,7 @@ interface HelmStore extends Snapshot {
   clientUpdating?: string;
   clientUpdateProgress?: ClientUpdateProgress;
   clientUpdateError?: string;
-  notices: string[];
+  notices: Notice[];
   breadcrumbs: Record<string, Breadcrumb[]>;
   messages: Record<string, ThreadMessage[]>;
   /**
@@ -372,7 +375,8 @@ interface HelmStore extends Snapshot {
   openThread(id: ThreadId, messageId?: ThreadMessage["id"], opts?: { forceStandalone?: boolean }): void;
   /** Open Settings, optionally on a sub-page (keeps the last sub-page otherwise). */
   openSettings(tab?: SettingsTab): void;
-  notify(text: string): void;
+  /** `at`: the place it is about, where a click on the system notification of it goes. */
+  notify(text: string, at?: HelmPlace, reply?: boolean): void;
   dismissNotice(): void;
   loadTask(id: TaskId): Promise<void>;
   /** Load a chat's newest messages and the runs they show. */
@@ -606,26 +610,25 @@ export function withoutSecretRequest(items: SecretRequest[], id: string): Secret
 }
 
 /** Only alert once, at the originating conversation. Never toast internal progress. */
-export function chatNotice(state: HelmState, run: AgentRun): string | undefined {
+export function chatNotice(state: HelmState, run: AgentRun): Notice | undefined {
   const previous = state.runs.find(item => item.id === run.id);
   if (previous && isTerminalRunStatus(previous.status)) return;
   const thread = state.threads.find(t => t.id === run.threadId);
   if (thread?.handoff || run.triggerEventId || run.status === "cancelled") return;
-  if (run.status === "failed") return isBrowserTab() && state.threadId !== run.threadId ? undefined : failedRunNotice(run);
+  if (run.status === "failed") return isBrowserTab() && state.threadId !== run.threadId ? undefined : { text: failedRunNotice(run), ...(thread && { at: chatPlace(thread) }) };
   if (!previous || run.status !== "completed" || !thread || state.threads.some(t => t.handoff?.originRunId === run.id)) return;
   return completionNotice(state, thread, run);
 }
 
-function completionNotice(state: HelmState, thread: Thread, run: AgentRun) {
+const chatPlace = (thread: Thread): HelmPlace => ({ place: "chat", id: thread.id });
+
+function completionNotice(state: HelmState, thread: Thread, run: AgentRun): Notice | undefined {
   // Every open chat tab would show it, and the browser's sidebar already marks the chat.
   if (isBrowserTab()) return;
-  const viewingMain = !state.threadId && thread.kind === "role_main";
-  if (state.section === "agents" && (state.threadId === thread.id || viewingMain) ||
-      state.section === "board" && thread.taskId && state.taskId === thread.taskId) return;
   const request = state.messages[thread.id]?.findLast(m => m.authorType !== "agent");
   if (request?.authorType !== "owner" || run.triggerEventId) return;
   try { if (isQuietTime(state.quiet)) return; } catch { return; }
-  return thread.kind === "role_main" ? "Your reply is ready in Chat" : `Reply ready · ${thread.title || "Chat"}`;
+  return { text: thread.kind === "role_main" ? "Your reply is ready in Chat" : `Reply ready · ${thread.title || "Chat"}`, at: chatPlace(thread), reply: true };
 }
 
 /** The background handoff whose answer `message` is, when it is news to the chat that started it. */
@@ -638,10 +641,10 @@ function handoffAnswered(state: HelmState, message: ThreadMessage) {
   return parent && { run, parent, originRunId: source.handoff.originRunId };
 }
 
-function handoffNotice(state: HelmState, answered: NonNullable<ReturnType<typeof handoffAnswered>>) {
+function handoffNotice(state: HelmState, answered: NonNullable<ReturnType<typeof handoffAnswered>>): Notice | undefined {
   const origin = state.runs.find((run) => run.id === answered.originRunId);
   if (!origin || origin.triggerEventId || isBrowserTab() && state.threadId !== answered.parent.id) return;
-  return answered.run.status === "failed" ? "Background work needs attention in Chat" : completionNotice(state, answered.parent, origin);
+  return answered.run.status === "failed" ? { text: "Background work needs attention in Chat", at: chatPlace(answered.parent) } : completionNotice(state, answered.parent, origin);
 }
 
 export function applyEvent(state: HelmStore, event: HelmStreamEvent): Partial<HelmStore> {
@@ -825,7 +828,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     const { session } = get();
     await loadRuns([answered.originRunId]);
     const notice = session === get().session && handoffNotice(get(), answered);
-    if (notice) get().notify(notice);
+    if (notice) get().notify(notice.text, notice.at, notice.reply);
   };
   /** One page of a chat's own runs, newest first. A failure only leaves its runs out. */
   const loadRunPage = async (threadId: ThreadId, cursor?: string) => {
@@ -900,7 +903,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     const before = get().podConfig;
     set({ podConfig: config });
     if (JSON.stringify(before) === JSON.stringify(config)) return;
-    void savePodConfig(config).catch((error) => get().notify(`Could not save the pod list: ${errorText(error)}`));
+    void savePodConfig(config).catch((error) => get().notify(`Could not save the pod list: ${errorText(error)}`, { place: "settings", tab: "pods" }));
   };
   return {
     ...emptySnapshot(),
@@ -1198,7 +1201,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
     },
     setAppsMode: (appsMode) => set({ appsMode }),
     openSettings: (tab) => void (leave({ place: "settings", tab }) || set((state) => ({ section: "settings", settingsTab: tab ?? state.settingsTab }))),
-    notify: (text) => set((state) => ({ notices: [...state.notices.slice(-2), text] })),
+    notify: (text, at, reply) => set((state) => ({ notices: [...state.notices.slice(-2), { text, ...(at && { at }), ...(reply && { reply }) }] })),
     dismissNotice: () => set((state) => ({ notices: state.notices.slice(1) })),
     stop: () => {
       epoch++;
@@ -1257,7 +1260,7 @@ export const useHelmStore = create<HelmStore>()((set, get) => {
         set({ clientUpdating: command.targetVersion, clientUpdateProgress: { phase: "downloading", detail: `Starting v${command.targetVersion} update…` }, clientUpdateError: undefined });
         void updateRuntime.install(command, updateClient, (progress) => set({ clientUpdateProgress: progress })).catch((error) => {
           set({ clientUpdateError: errorText(error) });
-          get().notify(`Helm Desktop update failed. ${errorText(error)}`);
+          get().notify(`Helm Desktop update failed. ${errorText(error)}`, { place: "settings", tab: "updates" });
         }).finally(() => set({ clientUpdating: undefined, clientUpdateProgress: undefined }));
       };
       set({ ...emptySnapshot(), origin, mode: "connecting", probing: true, nextRetryAt: undefined, streamOnline: false,

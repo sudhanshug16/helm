@@ -42,7 +42,7 @@ describe("failed agent runs", () => {
     const failed = run({ status: "failed", error: "Provider returned 529: overloaded", finishedAt: "2026-12-08T10:01:00.000Z" });
     let state = receive(useHelmStore.getInitialState(), { type: "run.started", run: { ...failed, status: "running", error: undefined, finishedAt: undefined } });
     state = receive(state, { type: "run.finished", run: failed });
-    expect(state.notices).toEqual(["Agent run failed: Provider returned 529: overloaded"]);
+    expect(state.notices.map((item) => item.text)).toEqual(["Agent run failed: Provider returned 529: overloaded"]);
     expect(state.runs.find((item) => item.id === failed.id)).toMatchObject({ status: "failed", error: failed.error });
 
     // A replayed frame (e.g. after reconnect) does not toast again.
@@ -57,7 +57,7 @@ describe("failed agent runs", () => {
     globalThis.window = { ...before, location: { search: "?popout=section:agents&bare=1", hash: "" } } as unknown as typeof globalThis.window;
     try {
       expect(receive(base, { type: "run.finished", run: run({ status: "failed", error: "no" }) }).notices).toEqual([]);
-      expect(receive(base, { type: "run.finished", run: run({ status: "failed", error: "no", threadId }) }).notices).toEqual(["Agent run failed: no"]);
+      expect(receive(base, { type: "run.finished", run: run({ status: "failed", error: "no", threadId }) }).notices.map((item) => item.text)).toEqual(["Agent run failed: no"]);
     } finally { globalThis.window = before; }
   });
 
@@ -175,7 +175,7 @@ describe("board ergonomics", () => {
     expect(calls[0]!.params).toMatchObject({ status: "backlog" });
     expect(calls[0]!.params).not.toHaveProperty("description");
     expect(useHelmStore.getState().tasks.map(({ id }) => id)).toEqual([created.id]);
-    expect(useHelmStore.getState().notices.at(-1)).toBe("T-7 added to Backlog");
+    expect(useHelmStore.getState().notices.at(-1)?.text).toBe("T-7 added to Backlog");
   });
 
   test("due-date input round-trips local time", () => {
@@ -360,8 +360,8 @@ test("only the originating chat announces requested work once, and only when awa
   const away: HelmState = { ...initial, section: "board", defaultRoleId: main.roleId, threads: [main], runs: [origin],
     messages: { [main.id]: [{ ...message(main.id, 1), authorType: "owner" }] } };
   const finish = (state: HelmState, job = origin) => receive(state, { type: "run.finished", run: { ...job, status: "completed" } });
-  expect(finish(away).notices).toEqual(["Your reply is ready in Chat"]);
-  expect(finish({ ...away, section: "agents", threadId: undefined }).notices).toEqual([]);
+  expect(finish(away).notices.map((item) => item.text)).toEqual(["Your reply is ready in Chat"]);
+  expect(finish(away).notices[0]!.at).toEqual({ place: "chat", id: main.id });
   expect(finish(away, { ...origin, triggerEventId: newId("event") }).notices).toEqual([]);
   const hour = new Date().getUTCHours();
   expect(finish({ ...away, quiet: { ...initial.quiet, enabled: true, timezone: "UTC", startHour: hour, endHour: (hour + 2) % 24 } }).notices).toEqual([]);
@@ -375,5 +375,5 @@ test("only the originating chat announces requested work once, and only when awa
   const done = finish(delegated, worker);
   expect(done.notices).toEqual([]);
   const result = { type: "message.created" as const, message: { ...message(main.id, 2), runId: worker.id } };
-  expect(receive(receive(done, result), result).notices).toEqual(["Your reply is ready in Chat"]);
+  expect(receive(receive(done, result), result).notices.map((item) => item.text)).toEqual(["Your reply is ready in Chat"]);
 });

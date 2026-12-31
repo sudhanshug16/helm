@@ -236,7 +236,7 @@ export async function mainWindow(): Promise<string> {
 }
 
 /** `activate` alone only changes the tab inside its own window, which may be behind another. */
-async function bringForward(id: string) { await call("tabs.focus", { tab: id }).catch(() => activate(id)); }
+export async function bringForward(id: string) { await call("tabs.focus", { tab: id }).catch(() => activate(id)); }
 
 /** Keep helmd's picture of a shared tab current: agents look for a tab by its address and title. */
 function tell(id: string) {

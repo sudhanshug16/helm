@@ -93,7 +93,7 @@ describe("quickAdd sends the full prompt", () => {
       "board.dispatch": () => { throw new Error("Role not found"); },
     });
     expect(await useHelmStore.getState().quickAdd(prompt)).toEqual(created);
-    expect(useHelmStore.getState().notices.at(-1)).toContain("Dispatch failed: Role not found");
+    expect(useHelmStore.getState().notices.at(-1)?.text).toContain("Dispatch failed: Role not found");
   });
 });
 

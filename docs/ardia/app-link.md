@@ -76,3 +76,18 @@ its key or contents. A pod on another computer never gets this link: the app onl
 3. helmd tells the plugin. The plugin activates the chat's tab, making it if needed, and answers.
 4. The app brings Ardia to the front. With no answer in 1.5 seconds (Ardia closed, plugin off) it opens the chat's
    address in Ardia instead.
+
+## Notifications
+
+The app sends Helm's notifications, as a plugin's own can't be clicked (Ardia 0.2.53).
+
+- **Each one knows its place.** The hidden page names a kind and an id, such as a chat, a clip or a settings page, never an
+  address. A click goes there: a chat to its tab as under Cmd+J, in the last Ardia window with a sidebar. One without a place
+  brings Ardia to the front.
+- **One per chat.** A newer one replaces the older. Reading the chat, here or on another device, takes it away; so does closing
+  the tab of an unread chat, which reads it.
+- **None for a reply that is being read.** A chat on screen marks its reply as read at once, so the hidden page waits 1.5 seconds.
+  On a Mac Ardia must also be the app in front. A failed run is always said.
+- **The app holds on to them** (`electron/notices.ts`), the last 40. Electron loses the click on one that nothing holds.
+
+`run/app` clicks them for real, for an open, a sleeping and a closed tab.
