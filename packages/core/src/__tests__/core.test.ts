@@ -583,6 +583,17 @@ describe("pod status events", () => {
     t.advance(61_000); // heartbeat goes stale, so the pod reads as offline
     core.registerPod(peer);
     expect(seen).toEqual(["online", "degraded", "online", "online"]);
+
+    // Nobody hears it any more, or it said that it leaves: said once, and so is its return.
+    t.advance(61_000);
+    core.announcePods();
+    core.announcePods();
+    core.registerPod(peer);
+    core.podGone(peer.id);
+    core.podGone(peer.id);
+    expect(core.listPods().pods.find((p) => p.id === peer.id)?.status).toBe("offline");
+    core.registerPod(peer);
+    expect(seen.slice(4)).toEqual(["offline", "online", "offline", "online"]);
     core.close();
   });
 });

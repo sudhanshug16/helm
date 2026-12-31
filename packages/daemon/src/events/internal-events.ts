@@ -49,7 +49,7 @@ export class InternalEvents {
     });
     if (background) {
       this.overdueTimer = setInterval(() => this.checkOverdue(), OVERDUE_INTERVAL_MS);
-      this.peerTimer = setInterval(() => this.checkPeers(), PEER_CHECK_INTERVAL_MS);
+      this.peerTimer = setInterval(() => core.announcePods(), PEER_CHECK_INTERVAL_MS);
     }
   }
 

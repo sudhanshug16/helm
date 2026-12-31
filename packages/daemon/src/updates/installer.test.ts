@@ -73,6 +73,19 @@ test("a helmd inside Helm.app restarts into the bundled binary once the app is c
   expect(exited).toBe(true);
 });
 
+test("helmd knows that it comes back before the system stops it", async () => {
+  const { app, helmd } = await bundled(VERSION);
+  const calls: string[] = [];
+  const installer = new UpdateInstaller({} as ReleaseClient, {
+    platform: "darwin", arch: "arm64", home: join(app, ".."), execPath: helmd, env: { LAUNCH_JOB_NAME: "com.helm.helmd" },
+    run: async (command) => command.endsWith("PlistBuddy") ? VERSION : "running",
+    restarting: () => calls.push("restarting"),
+    detached: async (_command, args) => { calls.push(args.at(-1)!); },
+  });
+  await (await installer.installDaemon(release, daemonAsset(release, "darwin-arm64")!, new Map(), () => {}))();
+  expect(calls).toEqual(["restarting", `gui/${process.getuid?.()}/com.helm.helmd`]);
+});
+
 test("a helmd inside an outdated Helm.app refuses to update and leaves the bundle untouched", async () => {
   const { bin, helmd, installer, downloads } = await bundled("0.1.9");
   await expect(installer.installDaemon(release, daemonAsset(release, installer.platform)!, new Map(), () => {}))

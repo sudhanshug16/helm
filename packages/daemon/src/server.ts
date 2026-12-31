@@ -524,7 +524,7 @@ export class HelmDaemon {
         return response.json();
       },
       releases, settings: this.core.settings, repo: env.HELM_UPDATE_REPO?.trim() || undefined,
-      installer: new UpdateInstaller(releases, { env, shutdown: () => this.stop({ restarting: true }), ...opts.updateInstaller }),
+      installer: new UpdateInstaller(releases, { env, restarting: () => { this.restarting = true; }, shutdown: () => this.stop(), ...opts.updateInstaller }),
       publish: (event) => this.hub.publish(event),
     });
     // Studio Apps / personal Automations replicated by peers land in pod-local stores.
@@ -1474,14 +1474,17 @@ export class HelmDaemon {
     }
   }
 
+  /** A new helmd starts as soon as this one stops. */
+  private restarting = false;
+
   /** `restarting`: a new helmd starts right away and goes on with the running turns; otherwise other computers may. */
-  async stop(opts: { restarting?: boolean } = {}): Promise<void> {
+  async stop({ restarting = this.restarting }: { restarting?: boolean } = {}): Promise<void> {
     if (this.server) this.logger.info("helmd stopping", { area: "app", podId: this.core.podId, uptimeMs: Date.now() - this.startedAt });
     clearInterval(this.heartbeatTimer);
     clearInterval(this.retentionTimer);
     clearTimeout(this.tailscaleWatchTimer);
     this.tailscaleWatchTimer = undefined;
-    await this.continuity.stop(opts);
+    await this.continuity.stop({ restarting });
     for (const u of this.unsubs.splice(0)) u();
     this.updates.stop();
     this.internalEvents.stop();

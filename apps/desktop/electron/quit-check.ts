@@ -1,5 +1,5 @@
 /**
- * Before Quit in the menu: chats Helm is working on would be cut off, as the app takes its helmd with it. Nothing else is
+ * Before Quit in the menu: chats Helm is working on stop here, as the app takes its helmd with it. Nothing else is
  * lost by quitting (a clip is saved first, a dictation is kept, waiting chats start again), so nothing else asks.
  */
 import type { AgentRun, Thread } from "@helm/protocol";
@@ -22,5 +22,5 @@ export async function chatsAtWork(origin: string, token: string | undefined): Pr
 
 export const quitQuestion = (chats: number) => ({
   message: chats === 1 ? "Helm is working in a chat." : `Helm is working in ${chats} chats.`,
-  detail: "If you quit now, that work stops.",
+  detail: "If you quit now, Helm goes on with it on another of your computers, or here when you open Helm again.",
 });

@@ -30,6 +30,8 @@ export interface InstallerHooks {
   env?: NodeJS.ProcessEnv;
   run?: Run;
   detached?: Detached;
+  /** helmd is about to be stopped, by itself or by the system, and comes back right away. */
+  restarting?: () => void;
   shutdown?: () => Promise<void>;
   exit?: () => void;
 }
@@ -282,6 +284,7 @@ export class UpdateInstaller {
   }
 
   private async restartDaemon(target: string): Promise<void> {
+    this.hooks.restarting?.();
     if (this.os === "linux" && (this.env.INVOCATION_ID ||
         await this.run("systemctl", ["--user", "is-active", "helmd.service"]).catch(() => "") === "active")) {
       await this.detached("sh", ["-c", "sleep 0.4 && systemctl --user restart helmd.service"], { env: this.env });
@@ -306,6 +309,7 @@ export class UpdateInstaller {
   }
 
   private async restartWindows(target: string, binary: string, stage: string, relaunch = true): Promise<void> {
+    this.hooks.restarting?.();
     const quote = (s: string) => `'${s.replaceAll("'", "''")}'`;
     const args = (this.hooks.args ?? process.argv.slice(2)).map(windowsArgument).join(" ");
     const previous = join(stage, "previous.exe");

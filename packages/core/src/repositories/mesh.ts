@@ -116,6 +116,11 @@ export class MeshRepository {
     return this.getPod(podId) as PodNode;
   }
 
+  /** A pod that said it leaves, or that nobody hears any more. Its next heartbeat brings it back. */
+  setOffline(id: string): void {
+    this.ctx.db.run("UPDATE pods SET status = 'offline' WHERE id = ?", id);
+  }
+
   unregisterPod(id: string): boolean {
     return this.ctx.db.run("DELETE FROM pods WHERE id = ?", id).changes > 0;
   }

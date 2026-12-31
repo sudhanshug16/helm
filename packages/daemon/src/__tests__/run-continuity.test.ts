@@ -163,11 +163,15 @@ describe("a turn goes on on another computer", () => {
     const { threadId, runId } = await say(laptop, ticks(200, file));
     await until(() => lineCount(file) > 3 && cloud.daemon.continuity.witness.checkpoint(runId)?.steps.some((s) => s.kind === "tool"));
 
+    const news: string[] = [];
+    cloud.daemon.hub.subscribe(({ event }) => { if (event.type === "pod.status" && event.podId === podId(laptop)) news.push(event.status); });
     await laptop.rpc("power.sleeping");
     closeLid(laptop);
     await Bun.sleep(100);
     const lines = lineCount(file);
     await until(() => runOn(cloud, runId)?.status === "completed");
+    // An open chat can say which computer it waits for.
+    expect(news.at(-1)).toBe("offline");
     expect(lineCount(file)).toBe(lines);
     expect(plain(cloud, threadId).slice(1)).toEqual([
       { by: "agent", pod: podId(laptop), text: "Running it.", tools: [["sh-1", "failed", UNKNOWN_RESULT]] },

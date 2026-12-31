@@ -606,10 +606,12 @@ export class RunContinuity {
   /* -------------------------------- takeover -------------------------------- */
 
   private async takeOver(): Promise<void> {
-    if (this.taking || this.stopped || this.asleep || this.held.size || !this.timer) return;
+    if (this.stopped || this.asleep || this.held.size || !this.timer) return;
+    const { core } = this.deps;
+    for (const { id } of core.listPods().pods) if (id !== core.podId && this.witnesses.gone(id)) core.podGone(id);
+    if (this.taking) return;
     this.taking = true;
     try {
-      const { core } = this.deps;
       /** Chats with a run that stays where it is: what came after it has to wait as well. */
       const waiting = new Set<string>();
       for (const run of core.listActiveRuns()) {

@@ -1174,12 +1174,31 @@ export class HelmCore {
   /** Replicated setting prefix storing each pod's display name (`mesh.pod.<podId>`). */
   private static readonly POD_IDENTITY_PREFIX = "mesh.pod.";
 
+  /** The status of each pod that clients know. */
+  private readonly podStatuses = new Map<string, PodStatus>();
+
+  /** Say which pods came or went. A pod that falls silent writes nothing, so somebody has to look now and then. */
+  announcePods(): void {
+    for (const { id, status } of this.mesh.listPods().pods) {
+      if (this.podStatuses.get(id) === status) continue;
+      this.podStatuses.set(id, status);
+      this.emit({ type: "pod.status", podId: id, status });
+    }
+  }
+
+  /** This pod is gone before its heartbeat went stale: it said so, or no witness hears it. */
+  podGone(podId: string): void {
+    if ((this.mesh.getPod(podId)?.status ?? "offline") === "offline") return;
+    this.mesh.setOffline(podId);
+    this.announcePods();
+  }
+
   registerPod(input: RegisterPodInput): PodNode {
-    // Heartbeats re-register every few seconds: only a status change is news. A pod whose heartbeat
-    // went stale already reads as `offline` here, so its recovery is still announced.
+    // What a client may have read meanwhile: a pod whose heartbeat went stale already reads as `offline`.
     const before = this.mesh.getPod(input.id)?.status;
+    if (before) this.podStatuses.set(input.id, before);
     const pod = this.mesh.registerPod(input);
-    if (pod.status !== before) this.emit({ type: "pod.status", podId: pod.id, status: pod.status });
+    this.announcePods();
     // Replicate our own pod name through synced settings so peers syncing via Hub (not only direct
     // Tailscale mesh) and historical messages from offline pods still resolve to a readable name.
     if (pod.id === this.podId && pod.name.trim()) {
