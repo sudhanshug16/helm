@@ -170,7 +170,7 @@ test("a run stopped, or a role changed, by the sync right before the turn takes 
   const before = lines(LOGS.claude).length;
   beforeTurn = () => {
     pull(cloud, core);
-    for (const run of cloud.listActiveRuns()) if (run.threadId === chat.id) cloud.updateRunStatus(run.id, "cancelled");
+    for (const run of cloud.listActiveRuns()) if (run.threadId === chat.id) cloud.cancelRun(run.id);
     pull(core, cloud);
   };
   const { runId } = await t.rpc("threads.send", { threadId: chat.id, content: "never mind" });

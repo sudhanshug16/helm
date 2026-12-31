@@ -22,7 +22,6 @@ import {
   ACP_DEFAULT_MODEL,
   DIRECT_PROVIDER_MODELS,
   isNewerVersion,
-  isTerminalRunStatus,
   newId,
   ReasoningEffort,
   type AcpModelOption,
@@ -41,12 +40,13 @@ import { createInterface } from "node:readline";
 import { finalizeCancelledToolCalls, publishToolCall } from "../agents/tool-call-stream";
 import type { ToolContext } from "../agents/tool-registry";
 import type { AttachmentResolver } from "../attachments/prompt";
+import { killTrees, OWN_GROUP } from "../continuity/processes";
 import { childEnv } from "../util/child-path";
 import { errorMessage } from "../util/log";
 import type { AcpStopReason } from "./client";
 import { findExecutable, type Env } from "./presets";
 import { markSeen, newCursor, promptKey, promptTurn, volatileBlock, type PromptCore, type SessionCursor, type VolatileCursor } from "./prompt";
-import { preview, updateRunSummary, type AcpRunnerOptions, type AcpTurnInput, type AcpTurnResult } from "./runner";
+import { preview, stillRuns, updateRunSummary, type AcpRunnerOptions, type AcpTurnInput, type AcpTurnResult } from "./runner";
 
 export const CLAUDE_CLI_COMMAND = "claude";
 
@@ -349,8 +349,8 @@ export class ClaudeCliRunner {
     for (const turn of this.turnsByRun.values()) {
       turn.cancelled = true;
       turn.abort.abort();
-      turn.child?.kill("SIGKILL");
     }
+    killTrees(this.processes().map((p) => p.pid));
     this.sessions.clear();
   }
 
@@ -376,6 +376,19 @@ export class ClaudeCliRunner {
       ...(thread.taskId ? { taskId: thread.taskId } : {}),
       ...(turn ? { runId: turn.runId as ToolContext["runId"], requester: turn.requester, signal: turn.abort.signal } : {}),
     };
+  }
+
+  processes(): { pid: number; runIds: string[] }[] {
+    return [...this.turnsByRun.values()].flatMap((t) => (t.child?.pid ? [{ pid: t.child.pid, runIds: [t.runId] }] : []));
+  }
+
+  /** Kill the turn's process and everything it started. */
+  abandon(runId: string): void {
+    const turn = this.turnsByRun.get(runId);
+    if (!turn) return;
+    turn.cancelled = true;
+    turn.abort.abort();
+    if (turn.child?.pid) killTrees([turn.child.pid]);
   }
 
   /** SIGINT the turn's `claude` process, SIGKILL after the grace period; the turn resolves `cancelled`. */
@@ -422,7 +435,7 @@ export class ClaudeCliRunner {
     const cancelled = (toolCalls: ToolCall[] = []): AcpTurnResult => ({ text: "", messageId, toolCalls, stopReason: "cancelled" });
     const current = core.runs.get(input.run.id);
     if (!current || current.podId !== core.podId || current.status !== "queued") return cancelled();
-    core.updateRunStatus(current.id, "running");
+    core.updateRunStatus(current.id, "running", { epoch: input.run.epoch });
 
     const env = this.env();
     const command = this.resolveCommand(env);
@@ -446,8 +459,7 @@ export class ClaudeCliRunner {
       lastSummaryAt: 0,
       thinking: false,
     };
-    const latest = core.runs.get(input.run.id);
-    if (!latest || isTerminalRunStatus(latest.status)) return cancelled();
+    if (!stillRuns(core, input.run)) return cancelled();
     this.turnsByRun.set(input.run.id, turn);
 
     const dir = mkdtempSync(join(tmpdir(), "helm-claude-"));
@@ -482,6 +494,7 @@ export class ClaudeCliRunner {
       if (res.usage || costUsd) {
         const u = res.usage ?? {};
         core.updateRunTokens(input.run.id, {
+          epoch: input.run.epoch,
           inputTokens: (u.input_tokens ?? 0) + (u.cache_creation_input_tokens ?? 0),
           outputTokens: u.output_tokens ?? 0,
           cachedTokens: u.cache_read_input_tokens ?? 0,
@@ -543,7 +556,7 @@ export class ClaudeCliRunner {
     const volatile: VolatileCursor = fresh ? {} : { lastMemoryRev: existing.lastMemoryRev, lastVolatileHash: existing.lastVolatileHash };
     const memory = volatileBlock(input, volatile, fresh);
     const prompt = memory ? `${memory}\n\n${base}` : base;
-    const child = spawn(l.command, args, { cwd: l.cwd, env: childEnv(l.env, l.command), stdio: ["pipe", "pipe", "pipe"] });
+    const child = spawn(l.command, args, { cwd: l.cwd, env: childEnv(l.env, l.command), stdio: ["pipe", "pipe", "pipe"], ...OWN_GROUP });
     const spawnedAt = Date.now();
     this.opts.logger.info("claude turn started", { area: "harness", harness: "claude", command: l.command, pid: child.pid, model: l.config.model, resume: !fresh });
     turn.child = child;

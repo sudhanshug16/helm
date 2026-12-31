@@ -132,6 +132,8 @@ export interface PromptInput {
   history: PromptMessage[];
   role: Pick<AgentRole, "id">;
   thread: Pick<Thread, "id">;
+  /** Last line of the prompt: how to go on with a run that began elsewhere or before a restart. */
+  goOn?: string;
 }
 
 /** {@link promptLines} plus the messages they came from, so a harness can send their images natively too. */
@@ -181,7 +183,8 @@ export function promptTurn(
     lines.push("[system] Your previous turn was stopped before it finished. Read the messages below and follow the newest instructions.");
   }
   lines.push(...msgs.map(fmt));
-  if (!msgs.length) {
+  if (input.goOn) lines.push(input.goOn);
+  else if (!msgs.length) {
     lines.push(fresh ? "[system] You were started without a message. Check your tasks and continue." : "[system] Continue.");
   }
   return { lines, messages: msgs };

@@ -39,7 +39,13 @@ import {
   HelmClientFrame,
   MAX_CLIP_UPLOAD_BYTES,
   APP_KEY_HEADER,
+  HUB_RUN_BEAT_PATH,
+  HUB_RUN_CLAIM_PATH,
+  MESH_RUN_BEAT_PATH,
+  MESH_RUN_CLAIM_PATH,
   PROTOCOL_VERSION,
+  RunBeatRequest,
+  RunClaimRequest,
   type HelmServerFrame,
   type HelmStreamEvent,
   type HubMasterTemplate,
@@ -57,6 +63,9 @@ import { mkdirSync, rmSync, statSync } from "node:fs";
 import { arch, platform, tmpdir } from "node:os";
 import { join } from "node:path";
 import { discoverAcpAgents } from "./acp/discover";
+import { runTiming, RunContinuity, type RunTiming } from "./continuity";
+import { Computers, harnessRuns } from "./continuity/computers";
+import { WitnessBusy, type Witness } from "./continuity/witnesses";
 import { AcpModelRegistry } from "./acp/models";
 import { chooseMainAgentModel } from "./agents/default-agent";
 import { AgentRuntime, isSystemInternalEvent } from "./agents/runtime";
@@ -174,6 +183,8 @@ export interface HelmDaemonOptions {
   readGhToken?: () => Promise<string | undefined>;
   /** Report an unhandled HTTP handler error (5xx) to crash reporting (`observability.ts`). */
   reportError?: (error: unknown, context: { method: string; path: string }) => void;
+  /** How often this pod beats, and when it takes over (tests shorten these). Given: also without `background`. */
+  runTiming?: Partial<RunTiming>;
   /** Test-only: allow loopback `advertiseUrl`s in Hub automatic mesh discovery. */
   allowLoopbackHubMesh?: boolean;
 }
@@ -188,7 +199,8 @@ export interface DaemonListener {
 }
 
 type WsData =
-  | { kind: "events"; topics?: Set<string>; unsub?: () => void; client?: ClientUpdateRegistration; backlog?: EventBacklog }
+  /** `local`: from this computer. */
+  | { kind: "events"; local: boolean; topics?: Set<string>; unsub?: () => void; client?: ClientUpdateRegistration; backlog?: EventBacklog }
   | { kind: "ardia" }
   /** Helm's former Chrome extension. */
   | { kind: "retired" }
@@ -243,6 +255,8 @@ export class HelmDaemon {
   /** Files attached to chat messages (`<dataDir>/attachments`; a temp dir for in-memory pods). */
   readonly attachments: AttachmentStore;
   readonly runtime: AgentRuntime;
+  /** Turns that go on when a computer sleeps or stops. */
+  readonly continuity: RunContinuity;
   /** Live model / effort discovery for local ACP harnesses (`acp.models`). */
   readonly acpModels: AcpModelRegistry;
   /** Background Memory Writer: distills finished conversations and inbound events into Matters. */
@@ -510,7 +524,7 @@ export class HelmDaemon {
         return response.json();
       },
       releases, settings: this.core.settings, repo: env.HELM_UPDATE_REPO?.trim() || undefined,
-      installer: new UpdateInstaller(releases, { env, shutdown: () => this.stop(), ...opts.updateInstaller }),
+      installer: new UpdateInstaller(releases, { env, shutdown: () => this.stop({ restarting: true }), ...opts.updateInstaller }),
       publish: (event) => this.hub.publish(event),
     });
     // Studio Apps / personal Automations replicated by peers land in pod-local stores.
@@ -686,7 +700,17 @@ export class HelmDaemon {
       mcpClients: this.mcpClients,
       mcpOAuthStatus: (serverId) => this.mcpOAuth.status(serverId),
     });
+    const computers = new Computers({
+      core: this.core,
+      canRun: (config) => harnessRuns(config, { env, llm: this.llm }),
+      cloudFolder: () => {
+        const cloud = this.hubSync.getStatus();
+        return cloud.enabled && cloud.configured ? cloud.folderPath : undefined;
+      },
+    });
     this.runtime = new AgentRuntime({
+      continuity: () => this.continuity,
+      roleHere: (role) => computers.roleHere(role),
       core: this.core,
       hub: this.hub,
       llm: this.llm,
@@ -725,6 +749,19 @@ export class HelmDaemon {
         env,
       },
     });
+    this.continuity = new RunContinuity({
+      core: this.core,
+      hub: this.hub,
+      logger: this.logger,
+      podName: this.config.podName,
+      dir: persistent ? join(this.config.dataDir, "runs") : undefined,
+      runtime: () => this.runtime,
+      computers,
+      targets: () => this.runWitnesses(),
+      toolProcesses: () => this.cli.processes(),
+      watched: () => this.watchers > 0,
+      timing: runTiming(env, opts.runTiming),
+    });
     this.memoryWriter = new MemoryWriter({
       core: this.core,
       complete: (input) => this.runtime.complete(input),
@@ -751,6 +788,46 @@ export class HelmDaemon {
     };
     return handlers;
   }
+
+  /** Who keeps an eye on this pod's running turns: the Hub, and every pod within direct reach. */
+  private runWitnesses(): Witness[] {
+    const post = async (send: Promise<Response>): Promise<unknown> => {
+      const res = await send;
+      if (res.status === 429 || res.status === 413) throw new WitnessBusy(`HTTP ${res.status}`);
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      return res.json();
+    };
+    const out: Witness[] = [];
+    const hub = this.hubClient.getConfig();
+    const conn = hub.enabled && hub.syncData !== false ? this.hubClient.getActiveConnection() : undefined;
+    if (conn) {
+      const paths = { beat: HUB_RUN_BEAT_PATH, claim: HUB_RUN_CLAIM_PATH };
+      out.push({
+        id: "hub",
+        post: (what, body, timeoutMs) => post((this.opts.fetch ?? fetch)(`${conn.url}${paths[what]}`, {
+          method: "POST", signal: AbortSignal.timeout(timeoutMs), body: JSON.stringify(body),
+          headers: { "content-type": "application/json", authorization: `Bearer ${conn.apiKey}` },
+        })),
+        sync: () => this.hubSync.syncOps(),
+      });
+    }
+    const paths = { beat: MESH_RUN_BEAT_PATH, claim: MESH_RUN_CLAIM_PATH };
+    const known = new Set<string>([this.core.podId]);
+    for (const { baseUrl, podId } of this.mesh.peerStates()) {
+      if (podId && known.has(podId)) continue; // one pod, two addresses
+      if (podId) known.add(podId);
+      out.push({
+        id: baseUrl,
+        ...(podId && { podId }),
+        post: (what, body, timeoutMs) => post(this.mesh.postToPeer(baseUrl, paths[what], body, timeoutMs)),
+        sync: () => this.mesh.catchUp(baseUrl),
+      });
+    }
+    return out;
+  }
+
+  /** Sockets that follow this pod's events: somebody looks at its chats. */
+  private watchers = 0;
 
   /** Base URL this pod is reachable at (advertised to peers). */
   get url(): string {
@@ -1340,6 +1417,7 @@ export class HelmDaemon {
     await this.seedMainAgent();
     this.internalEvents.start(this.opts.background !== false);
     this.runtime.start();
+    this.continuity.start(this.opts.background !== false || !!this.opts.runTiming);
     this.t3McpWatcher.start();
     await Promise.all([this.cdpBrowser.detect(), this.playwright.detect(), this.setupTailscale()]);
     this.mesh.registerSelf();
@@ -1396,12 +1474,14 @@ export class HelmDaemon {
     }
   }
 
-  async stop(): Promise<void> {
+  /** `restarting`: a new helmd starts right away and goes on with the running turns; otherwise other computers may. */
+  async stop(opts: { restarting?: boolean } = {}): Promise<void> {
     if (this.server) this.logger.info("helmd stopping", { area: "app", podId: this.core.podId, uptimeMs: Date.now() - this.startedAt });
     clearInterval(this.heartbeatTimer);
     clearInterval(this.retentionTimer);
     clearTimeout(this.tailscaleWatchTimer);
     this.tailscaleWatchTimer = undefined;
+    await this.continuity.stop(opts);
     for (const u of this.unsubs.splice(0)) u();
     this.updates.stop();
     this.internalEvents.stop();
@@ -1446,7 +1526,7 @@ export class HelmDaemon {
         platform: q.get("clientPlatform"), hostname: q.get("clientHostname") ?? undefined,
         canSelfUpdate: q.get("canSelfUpdate") === "true",
       });
-      if (server.upgrade(req, { data: { kind: "events", client: metadata.success ? metadata.data : undefined } })) return undefined;
+      if (server.upgrade(req, { data: { kind: "events", local: isLoopbackAddress(ip) && isLoopbackHost(req.headers.get("host")), client: metadata.success ? metadata.data : undefined } })) return undefined;
       return new Response("Expected WebSocket upgrade", { status: 426 });
     }
     if (url.pathname === "/ws/chrome-ext") {
@@ -1560,16 +1640,24 @@ export class HelmDaemon {
       data.topics = new Set(frame.topics);
       this.appLink.plugin(ws, data.topics.has("desktop"));
       const missed = frame.sinceSeq === undefined ? [] : this.hub.replay(frame.sinceSeq, data.topics);
-      const live: HelmStreamEvent = { type: "message.live", messages: this.runtime.liveMessages() };
-      if (matchesTopics(live, data.topics)) missed.push({ kind: "event", seq: this.hub.lastSeq, at: new Date().toISOString(), event: live });
+      const live: HelmStreamEvent = { type: "message.live", messages: [...this.runtime.liveMessages(), ...this.continuity.liveMessages()] };
+      const held = this.continuity.heldEvent();
+      for (const event of held.runIds.length ? [live, held] : [live]) {
+        if (matchesTopics(event, data.topics)) missed.push({ kind: "event", seq: this.hub.lastSeq, at: new Date().toISOString(), event });
+      }
       if (data.backlog) for (const f of missed) data.backlog.queue.push(f);
       else if (missed.length) data.backlog = { queue: missed, liveChars: 0 };
-      data.unsub = this.hub.subscribe((f, json) => {
+      const unsub = this.hub.subscribe((f, json) => {
         if (f.event.type === "system.update.client_command" &&
             (!data.client?.canSelfUpdate || data.client.clientKind !== "desktop" ||
              (f.event.command.targetClientIds && !f.event.command.targetClientIds.includes(data.client.clientId)))) return;
         if (matchesTopics(f.event, data.topics)) this.sendLive(ws, data, json());
       });
+      this.watchers++;
+      data.unsub = () => {
+        unsub();
+        this.watchers--;
+      };
       if (data.client) this.updates.registerClient(data.client, ws);
       // Last, so that a socket closed from here has everything above to clean up.
       this.flushBacklog(ws, data);
@@ -1582,7 +1670,7 @@ export class HelmDaemon {
         for (const t of frame.topics) data.topics?.delete(t);
       }
     } else if (frame.kind === "rpc") {
-      void handleRpc(this, frame.request, { actorId: "owner", actorType: "owner", actorName: "Owner", updateClientId: data.client?.clientId }).then((response) =>
+      void handleRpc(this, frame.request, { actorId: "owner", actorType: "owner", actorName: "Owner", local: data.local, updateClientId: data.client?.clientId }).then((response) =>
         this.sendFrame(ws, { kind: "rpc_result", response }),
       );
     }
@@ -1925,6 +2013,7 @@ export class HelmDaemon {
       const clientId = ClientId.safeParse(c.req.header("x-helm-client-id"));
       const response = await handleRpc(this, body, {
         actorId: "owner", actorType: "owner", actorName: "Owner", updateClientId: clientId.success ? clientId.data : undefined, signal: c.req.raw.signal,
+        local: isLoopbackAddress(c.env?.ip) && isLoopbackHost(c.req.header("host") ?? null),
       });
       const status = response.id ? 200 : 400;
       if (!isCompressible(call?.method) || isLocalCaller(c.req.raw.headers, c.env?.ip, this.tailscaleIp)) return c.json(response, status);
@@ -2099,6 +2188,20 @@ export class HelmDaemon {
       const parsed = HeartbeatBody.safeParse(r.body);
       if (!parsed.success) return c.json({ error: parsed.error.message }, 400);
       return signedJson(c, this.mesh.acceptHeartbeat(parsed.data, "heartbeat", { remoteIp: c.env?.ip }));
+    });
+    app.post(MESH_RUN_BEAT_PATH, async (c) => {
+      const r = await meshBody(c);
+      if (!r.ok) return r.res;
+      const parsed = RunBeatRequest.safeParse(r.body);
+      if (!parsed.success) return c.json({ error: parsed.error.message }, 400);
+      return signedJson(c, this.continuity.answerBeat(parsed.data));
+    });
+    app.post(MESH_RUN_CLAIM_PATH, async (c) => {
+      const r = await meshBody(c);
+      if (!r.ok) return r.res;
+      const parsed = RunClaimRequest.safeParse(r.body);
+      if (!parsed.success) return c.json({ error: parsed.error.message }, 400);
+      return signedJson(c, this.continuity.answerClaim(parsed.data));
     });
     app.post(MESH_SECRETS_PATH, async (c) => {
       const r = await meshBody(c);

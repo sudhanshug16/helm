@@ -914,9 +914,21 @@ export class HelmCore {
     return this.settings.set(RUN_PLACEMENT_SETTING_KEY, RunPlacement.parse(placement));
   }
 
+  /**
+   * Chooses the pod for a new run (installed by the daemon, which knows more than the registry: pods behind the Hub,
+   * who has the harness and the folder, who works on this chat now).
+   */
+  private podPicker?: (thread: Thread) => PodId;
+
+  setPodPicker(fn: ((thread: Thread) => PodId) | undefined): void {
+    this.podPicker = fn;
+  }
+
   /** Where a new run of this chat goes: its own computer, even when that one is away, else the first one online in the owner's order. */
   private podForThread(threadId: string): PodId {
-    const pinned = this.threads.get(threadId)?.pinnedPodId;
+    const thread = this.threads.get(threadId);
+    if (thread && this.podPicker) return this.podPicker(thread);
+    const pinned = thread?.pinnedPodId;
     if (pinned) return pinned;
     const online = this.mesh.listPods().pods.filter((pod) => pod.status !== "offline").map((pod) => pod.id);
     return pickPod(this.getRunPlacement(), [...new Set([this.podId, ...online])], this.podId) as PodId;
@@ -942,9 +954,11 @@ export class HelmCore {
   /**
    * A pod goes on with a run: `podId` took it over, or starts it again after a restart. The caller has claimed `epoch`.
    * The run is queued there and `run.started` says so on that pod; for everyone else it is the same run, updated.
+   * `before` writes what the run did so far, in the same transaction: whoever sees the move sees that too.
    */
-  moveRun(runId: string, to: { podId: PodId; epoch: number }): AgentRun {
-    return this.db.tx(() => {
+  moveRun(runId: string, to: { podId: PodId; epoch: number }, before?: () => void): AgentRun {
+    return this.atomically(() => {
+      before?.();
       const run = this.runs.move(runId, to);
       if (isTerminalRunStatus(run.status)) this.runEnded(run);
       else this.emit({ type: run.podId === this.podId ? "run.started" : "run.updated", run });

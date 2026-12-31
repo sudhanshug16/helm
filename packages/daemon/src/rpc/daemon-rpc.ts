@@ -9,7 +9,8 @@ import { McpOAuthError } from "../tools/mcp-oauth";
 import { inspectChat, publishChatDebug } from "../debug/chat-debug";
 import { SlackSessionError } from "../slack/session";
 
-type DaemonRpcContext = RpcContext & { updateClientId?: string; signal?: AbortSignal };
+/** `local`: the call comes from this computer itself. */
+type DaemonRpcContext = RpcContext & { updateClientId?: string; signal?: AbortSignal; local?: boolean };
 
 interface DaemonMethod<I extends z.ZodType = z.ZodType> {
   input: I;
@@ -42,6 +43,11 @@ const system = <I extends z.ZodType, O extends z.ZodType>(
   handler: (params: z.output<I>, daemon: HelmDaemon, ctx: DaemonRpcContext) => z.output<O> | Promise<z.output<O>>,
 ) => m(spec.input, spec.description, async (params, daemon, ctx) => spec.output.parse(await handler(params, daemon, ctx)));
 
+/** Only for the Helm app on this computer: another one cannot know when this one sleeps. */
+const localOnly = (ctx: DaemonRpcContext): void => {
+  if (!ctx.local) throw new HelmError("forbidden", "Only from this computer.");
+};
+
 /**
  * Daemon-level RPC methods (beyond the protocol's `RpcMethods`): agent
  * dispatch, browser status and Sites, MCP / CLI management, mesh
@@ -61,6 +67,21 @@ export const DaemonMethods = {
     const run = d.core.runs.get(p.runId);
     if (!run) throw new HelmError("not_found", `run not found: ${p.runId}`);
     return { run };
+  }),
+  "runs.continue_here": system(DaemonSystemMethods["runs.continue_here"], (p, d, ctx) => {
+    localOnly(ctx);
+    if (!d.continuity.continueHere(p.runId)) throw new HelmError("conflict", "This run is not held still.");
+    return {};
+  }),
+  "power.sleeping": system(DaemonSystemMethods["power.sleeping"], (_p, d, ctx) => {
+    localOnly(ctx);
+    d.continuity.sleeping();
+    return {};
+  }),
+  "power.woke": system(DaemonSystemMethods["power.woke"], (_p, d, ctx) => {
+    localOnly(ctx);
+    d.continuity.woke();
+    return {};
   }),
 
   "tools.list": m(Empty, "Canonical Helm tool surface (same as /mcp and agents).", (_p, d) => ({

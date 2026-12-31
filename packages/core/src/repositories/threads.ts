@@ -182,6 +182,8 @@ export interface PostMessageInput {
   toolCalls?: ToolCall[];
   runId?: string;
   createdAt?: string;
+  /** The pod whose work this is, when another one writes it down: the pod that went on with a run stores what the first one did. */
+  podId?: PodId;
 }
 
 export interface PostTaskMessageInput extends PostMessageInput {
@@ -608,6 +610,7 @@ export class ThreadRepository {
         attachments_json: toJson(parsedAttachments),
         tool_calls_json: toJson(input.toolCalls ?? []),
         run_id: input.runId ?? null,
+        pod_id: input.podId,
         copied_from_message_id: null,
         created_at: at,
       });
@@ -637,6 +640,7 @@ export class ThreadRepository {
         attachments_json: toJson((input.attachments ?? []).map((a) => Attachment.parse(a))),
         tool_calls_json: input.toolCalls?.length ? toJson(input.toolCalls) : undefined,
         run_id: input.runId ?? null,
+        pod_id: input.podId,
         created_at: at,
       });
       this.touch(thread, input.authorType, at);

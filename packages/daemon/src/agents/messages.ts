@@ -1,5 +1,5 @@
 import type { HelmCore } from "@helm/core";
-import type { MessageId, ThreadMessage, ToolCall } from "@helm/protocol";
+import type { MessageId, PodId, ThreadMessage, ToolCall } from "@helm/protocol";
 
 export interface AgentMessageInput {
   content: string;
@@ -7,6 +7,8 @@ export interface AgentMessageInput {
   authorName: string;
   runId?: string;
   toolCalls?: ToolCall[];
+  /** The pod that did this, when another one stores it. */
+  podId?: PodId;
 }
 
 /**

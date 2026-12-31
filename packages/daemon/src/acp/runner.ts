@@ -16,6 +16,7 @@ import { finalizeCancelledToolCalls, publishToolCall } from "../agents/tool-call
 import type { ToolContext } from "../agents/tool-registry";
 import { promptImages, type AttachmentResolver } from "../attachments/prompt";
 import type { EventHub } from "../stream/event-hub";
+import { killTrees } from "../continuity/processes";
 import { errorMessage, type Logger } from "../util/log";
 import {
   ACP_ERRORS,
@@ -71,6 +72,8 @@ export interface AcpTurnInput {
   /** `HelmCore.memoryRev` when this turn's `volatile` was built. */
   memoryRev?: number;
   requester: ToolContext["requester"];
+  /** What the run did before it moved here or was started again (`goOnNote`); the last thing the harness reads. */
+  goOn?: string;
 }
 
 export interface AcpTurnResult {
@@ -305,6 +308,28 @@ export class AcpRunner {
     return true;
   }
 
+  /** Every harness process, with the runs it works on now. */
+  processes(): { pid: number; runIds: string[] }[] {
+    const own = [...this.conns.values()].map((c) => ({ pid: c.proc.pid, runIds: [...c.turns.values()].map((t) => t.runId) }));
+    return [...own, ...this.codex.processes(), ...this.claude.processes()];
+  }
+
+  /** Other runs in the harness process of `runId`. */
+  sharing(runId: string): string[] {
+    return this.processes().find((p) => p.runIds.includes(runId))?.runIds.filter((id) => id !== runId) ?? [];
+  }
+
+  /** Kill the harness process of a run and everything it started, now. Its turn returns as cancelled. */
+  abandon(runId: string): void {
+    this.codex.abandon(runId);
+    this.claude.abandon(runId);
+    const turn = this.turnsByRun.get(runId);
+    if (!turn) return;
+    this.releaseTurn(turn);
+    const conn = [...this.conns.values()].find((c) => [...c.turns.values()].includes(turn));
+    if (conn) killTrees([conn.proc.pid]);
+  }
+
   /**
    * Native mid-turn steering: deliver a message into the run's live turn without stopping it. Only
    * `codex app-server` supports this (`turn/steer`); resolves false when Codex rejected it. Returns
@@ -362,7 +387,7 @@ export class AcpRunner {
     const cancelled = (): AcpTurnResult => ({ text: "", messageId, toolCalls: [], stopReason: "cancelled" });
     const current = core.runs.get(input.run.id);
     if (!current || current.podId !== core.podId || current.status !== "queued") return cancelled();
-    core.updateRunStatus(current.id, "running");
+    core.updateRunStatus(current.id, "running", { epoch: input.run.epoch });
 
     const session = await this.ensureSession(input);
     const conn = session.conn;
@@ -381,8 +406,7 @@ export class AcpRunner {
       thinking: false,
       hadToolSinceText: false,
     };
-    const latest = core.runs.get(input.run.id);
-    if (!latest || isTerminalRunStatus(latest.status)) return cancelled();
+    if (!stillRuns(core, input.run)) return cancelled();
     conn.turns.set(session.sessionId, turn);
     this.turnsByRun.set(input.run.id, turn);
     const prompt = this.buildPrompt(session, input);
@@ -404,6 +428,7 @@ export class AcpRunner {
       const costUsd = Math.max(0, session.lastCostUsd - startCost);
       if (usage || costUsd) {
         core.updateRunTokens(input.run.id, {
+          epoch: input.run.epoch,
           inputTokens: (usage?.inputTokens ?? 0) + (usage?.cachedWriteTokens ?? 0),
           outputTokens: (usage?.outputTokens ?? 0) + (usage?.thoughtTokens ?? 0),
           cachedTokens: usage?.cachedReadTokens ?? 0,
@@ -838,6 +863,12 @@ export class AcpRunner {
 }
 
 /* -------------------------------------------------------------------------- */
+
+/** The run did not end, move or start again since `run` was read. */
+export function stillRuns(core: HelmCore, run: AgentRun): boolean {
+  const now = core.runs.get(run.id);
+  return now?.podId === core.podId && now.epoch === run.epoch && !isTerminalRunStatus(now.status);
+}
 
 /** Live run telemetry via the run summary (`run.updated`), throttled. Shared by every harness runner. */
 export function updateRunSummary(core: HelmCore, turn: { runId: string; lastSummaryAt: number }, summary: string, important: boolean): void {

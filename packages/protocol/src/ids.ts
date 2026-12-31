@@ -50,6 +50,10 @@ function randomChars(n: number): number[] {
   return Array.from(crypto.getRandomValues(new Uint8Array(n)), (b) => b & 31);
 }
 
+/** When an id was made, in ms. */
+export const idTime = (id: string): number =>
+  [...id.slice(id.lastIndexOf("_") + 1).slice(0, 10)].reduce((ms, char) => ms * 32 + CROCKFORD.indexOf(char), 0);
+
 /**
  * Monotonic ULID: strictly increasing across calls in this process. If `now`
  * is the same as or earlier than the previous call (same ms or clock skew),

@@ -92,6 +92,8 @@ export class HubSyncRelay {
   private initialTimer?: ReturnType<typeof setTimeout>;
   private running = false;
   private inflight?: Promise<HubSyncRunResult>;
+  private opsInflight?: Promise<{ pulled: number; pushed: number }>;
+  private opsNext?: Promise<{ pulled: number; pushed: number }>;
   private meshInflight?: Promise<HubMeshDirectoryResponse | null>;
   private syncKeyCache?: string;
 
@@ -307,7 +309,8 @@ export class HubSyncRelay {
     if (!cfg.enabled || cfg.syncData === false || !this.deps.hubClient.getActiveConnection()) return null;
     try {
       const wait = await this.waitForInFlightUploads({ timeoutMs });
-      await this.syncNow().catch(() => undefined);
+      // A sync that is already going may be past the ops.
+      await Promise.all([this.syncNow().catch(() => undefined), this.syncOps().catch(() => undefined)]);
       return { folderPath: this.getCloudFolderPath(), activeTransfers: wait.remaining };
     } catch {
       return null;
@@ -444,6 +447,23 @@ export class HubSyncRelay {
     this.deps.secrets.set(SYNC_KEY_SECRET_NAME, data.syncKey);
     this.syncKeyCache = data.syncKey;
     return data.syncKey;
+  }
+
+  /**
+   * Exchange ops with the Hub now, without secrets and files. A call during another one waits for a round of its own,
+   * so what was written before the call is always part of it.
+   */
+  syncOps(): Promise<{ pulled: number; pushed: number }> {
+    if (this.opsInflight) {
+      return this.opsNext ??= this.opsInflight.catch(() => undefined).then(() => {
+        this.opsNext = undefined;
+        return this.syncOps();
+      });
+    }
+    const conn = this.deps.hubClient.getActiveConnection();
+    if (!conn) return Promise.reject(new Error("Helm Hub is not connected"));
+    const run = this.syncOpLog(conn).finally(() => { this.opsInflight = undefined; });
+    return this.opsInflight = run;
   }
 
   /** Step 1: Bidirectional OpLog sync through Hub. */
@@ -704,7 +724,7 @@ export class HubSyncRelay {
           this.deps.logger?.warn("hub auto-mesh announce failed", { error: errorMessage(err) });
         });
       }
-      const opLog = await this.syncOpLog(conn);
+      const opLog = await this.syncOps();
       const secrets = await this.syncSecrets(conn);
       const transport = this.fileTransport(conn);
 

@@ -188,6 +188,11 @@ export class RunWitness {
     return this.runs.get(runId)?.checkpoint;
   }
 
+  /** The newest checkpoint of every run that is not over. */
+  checkpoints(): RunCheckpoint[] {
+    return [...this.runs.values()].flatMap((run) => run.checkpoint ?? []);
+  }
+
   podList(): RunBeatResponse["pods"] {
     const now = this.now();
     return [...this.pods].map(([podId, p]) => ({ podId: podId as PodId, ...(p.name ? { name: p.name } : {}), silentMs: Math.max(0, now - p.at), leaving: p.leaving }));

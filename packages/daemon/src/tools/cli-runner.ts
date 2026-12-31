@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { writePrivateJson } from "../config";
+import { killTrees, OWN_GROUP } from "../continuity/processes";
 import { buildChildPath, childEnv } from "../util/child-path";
 
 /** `which` over the enriched PATH, so Homebrew/user-installed CLIs resolve under a GUI/launchd daemon. */
@@ -141,7 +142,15 @@ export class CliRunner {
     return path ? { name, path, description: KNOWN_CLIS[name] ?? "", custom: false } : undefined;
   }
 
-  async run(input: { cli: string; args?: string[]; cwd?: string; stdin?: string; timeoutMs?: number }): Promise<CliRunResult> {
+  private readonly running = new Set<number>();
+
+  /** Processes started by `run` that are still going. */
+  processes(): number[] {
+    return [...this.running];
+  }
+
+  /** `signal`: the run that asked for it was stopped or went on elsewhere. */
+  async run(input: { cli: string; args?: string[]; cwd?: string; stdin?: string; timeoutMs?: number }, signal?: AbortSignal): Promise<CliRunResult> {
     const info = this.resolve(input.cli);
     if (!info && which(input.cli)) throw new Error(`CLI ${input.cli} is on this pod but not registered with Helm: run it in your shell instead, or ask the owner to register it.`);
     if (!info) {
@@ -156,7 +165,12 @@ export class CliRunner {
       stdout: "pipe",
       stderr: "pipe",
       env: childEnv({ ...process.env, NO_COLOR: "1", GH_PROMPT_DISABLED: "1", GIT_TERMINAL_PROMPT: "0" }, info.path),
+      ...OWN_GROUP,
     });
+    this.running.add(proc.pid);
+    const kill = () => killTrees([proc.pid]);
+    signal?.addEventListener("abort", kill, { once: true });
+    if (signal?.aborted) kill();
     let timedOut = false;
     const timer = setTimeout(() => {
       timedOut = true;
@@ -167,6 +181,8 @@ export class CliRunner {
       new Response(proc.stderr as ReadableStream).text(),
     ]);
     const exitCode = await proc.exited;
+    this.running.delete(proc.pid);
+    signal?.removeEventListener("abort", kill);
     clearTimeout(timer);
     const truncated = stdout.length > MAX_OUTPUT || stderr.length > MAX_OUTPUT;
     return {

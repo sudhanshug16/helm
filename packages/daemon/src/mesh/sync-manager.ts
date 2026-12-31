@@ -119,7 +119,7 @@ const iso = (ms: number) => new Date(ms).toISOString();
  * Whether the holder of `ours` has ops the holder of `theirs` lacks, for any
  * origin pod. A pod missing from `theirs` counts as never seen.
  */
-const isAhead = (ours: SyncCursor, theirs: SyncCursor): boolean =>
+export const isAhead = (ours: SyncCursor, theirs: SyncCursor): boolean =>
   Object.entries(ours).some(([pod, seq]) => seq > (theirs[pod] ?? 0));
 
 /** A heartbeat cursor we can compare. Older pods omit it, which parses as `{}`. */
@@ -732,6 +732,15 @@ export class SyncManager implements BrowserPeerDirectory {
     });
     done.catch(() => undefined);
     return { handshake: run.handshake, done, progress: () => ({ ...run.progress }) };
+  }
+
+  /** Exchange ops with one peer now, quietly. */
+  async catchUp(baseUrl: string): Promise<void> {
+    const peer = this.peers.get(baseUrl);
+    if (!peer) return;
+    // A round that is already going may be past the ops this is about.
+    await peer.running?.done.catch(() => undefined);
+    await this.syncPeer(peer).done;
   }
 
   /** Sync with every peer now (tests / `mesh.sync` RPC). */

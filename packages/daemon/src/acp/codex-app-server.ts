@@ -22,7 +22,6 @@
  */
 import {
   ACP_DEFAULT_MODEL,
-  isTerminalRunStatus,
   newId,
   type AcpModelOption,
   type AgentRole,
@@ -40,13 +39,14 @@ import { join } from "node:path";
 import { finalizeCancelledToolCalls, publishToolCall } from "../agents/tool-call-stream";
 import type { ToolContext } from "../agents/tool-registry";
 import { promptImagePaths } from "../attachments/prompt";
+import { killTrees, OWN_GROUP } from "../continuity/processes";
 import { childEnv } from "../util/child-path";
 import { errorMessage } from "../util/log";
 import { abortError, InternalBackendUnavailableError, InternalToolUseError, type InternalCompletionRequest, type InternalCompletionResult } from "./bare-session";
 import { sortEfforts, toReasoningEffort } from "./models";
 import { findExecutable, type Env } from "./presets";
 import { markSeen, newCursor, promptKey, promptTurn, volatileBlock, type SessionCursor, type VolatileCursor } from "./prompt";
-import { preview, updateRunSummary, type AcpRunnerOptions, type AcpTurnInput, type AcpTurnResult } from "./runner";
+import { preview, stillRuns, updateRunSummary, type AcpRunnerOptions, type AcpTurnInput, type AcpTurnResult } from "./runner";
 
 /* -------------------------------------------------------------------------- */
 /* Wire types (subset of `codex app-server generate-ts`, codex-cli 0.176.0)    */
@@ -188,6 +188,7 @@ export class CodexAppServerProcess {
         stdin: "pipe",
         stdout: "pipe",
         stderr: "pipe",
+        ...OWN_GROUP,
       });
     } catch (e) {
       throw new Error(`failed to start \`${opts.command} ${args.join(" ")}\`: ${(e as Error).message}`);
@@ -847,6 +848,18 @@ export class CodexAppServerRunner {
     );
   }
 
+  processes(): { pid: number; runIds: string[] }[] {
+    return this.conn?.proc.alive ? [{ pid: this.conn.proc.pid, runIds: [...this.conn.turns.values()].map((t) => t.runId) }] : [];
+  }
+
+  /** Kill the app-server of a run's turn and everything it started. */
+  abandon(runId: string): void {
+    const turn = this.turnsByRun.get(runId);
+    if (!turn) return;
+    this.releaseTurn(turn);
+    if (this.conn?.turns.get(turn.codexThreadId) === turn) killTrees([this.conn.proc.pid]);
+  }
+
   /** Cancel the Codex turn for a Helm run: `turn/interrupt`, hard-kill after a grace period. */
   cancel(runId: string): boolean {
     const turn = this.turnsByRun.get(runId);
@@ -873,7 +886,7 @@ export class CodexAppServerRunner {
     const cancelled = (toolCalls: ToolCall[] = []): AcpTurnResult => ({ text: "", messageId, toolCalls, stopReason: "cancelled" });
     const current = core.runs.get(input.run.id);
     if (!current || current.podId !== core.podId || current.status !== "queued") return cancelled();
-    core.updateRunStatus(current.id, "running");
+    core.updateRunStatus(current.id, "running", { epoch: input.run.epoch });
 
     const session = await this.ensureSession(input);
     const conn = session.conn;
@@ -904,8 +917,7 @@ export class CodexAppServerRunner {
       fail,
       completed,
     };
-    const latest = core.runs.get(input.run.id);
-    if (!latest || isTerminalRunStatus(latest.status)) return cancelled();
+    if (!stillRuns(core, input.run)) return cancelled();
     conn.turns.set(session.codexThreadId, turn);
     this.turnsByRun.set(input.run.id, turn);
     // Partial output of a cancelled turn: persisted by the runtime so streamed tool calls survive Stop.
