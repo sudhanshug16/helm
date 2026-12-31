@@ -18,6 +18,8 @@ import type { StoredCloudHost, StoredCloudPod } from "../sync-cloud-store";
  */
 
 export const CLOUD_AGENT_TOKEN_HEADER = "x-helm-agent-token";
+/** On the agent's answer when it has no such pod, to tell that from a 404 of the pod's own. */
+export const CLOUD_AGENT_NO_POD_HEADER = "x-helm-agent-no-pod";
 
 interface LatLon {
   lat: number;
@@ -582,6 +584,11 @@ export function cloudRoutes(ctx: HubContext): Hono<HubEnv> {
 
     try {
       const upstreamRes = await ctx.fetch(upstreamReq);
+      if (upstreamRes.headers.has(CLOUD_AGENT_NO_POD_HEADER)) {
+        // The host lost it, such as with a new disk. Not running, so the next request has it made again.
+        ctx.store.syncCloud.updateCloudPodStatus(user.id, "stopped", { lastError: null });
+        return c.json({ error: "Your Cloud Pod has to be set up again. Try once more." }, 503);
+      }
       const outHeaders = new Headers();
       upstreamRes.headers.forEach((value, key) => {
         if (!HOP_HEADERS.has(key.toLowerCase())) outHeaders.set(key, value);

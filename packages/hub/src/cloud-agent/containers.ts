@@ -36,10 +36,10 @@ export class Containers {
     return res.stdout;
   }
 
-  /** The image counts by its id, so that a rebuilt `:latest` is another one. */
-  private async fingerprint(spec: ContainerSpec): Promise<string> {
-    const image = spec.image.includes("@sha256:") ? spec.image : await this.must(["image", "inspect", "-f", "{{.Id}}", spec.image]);
-    return sha256Hex(JSON.stringify([image, spec.options, spec.command ?? [], spec.env]));
+  /** The image counts by its id, so that a rebuilt `:latest` is another one. Undefined when the image isn't here. */
+  private async fingerprint(spec: ContainerSpec): Promise<string | undefined> {
+    const image = await this.docker(["image", "inspect", "-f", "{{.Id}}", spec.image]);
+    return image.ok ? sha256Hex(JSON.stringify([image.stdout, spec.options, spec.command ?? [], spec.env])) : undefined;
   }
 
   private async state(name: string): Promise<{ running: boolean; fingerprint: string } | undefined> {
@@ -56,14 +56,14 @@ export class Containers {
 
   /** Has the container run as `spec` says. One that runs as an older spec is replaced only if `mayReplace` agrees. True when it was started. */
   async ensure(spec: ContainerSpec, mayReplace: () => Promise<boolean>): Promise<boolean> {
-    // First, because it fails when the image is missing: the old container must still be there then.
     const fingerprint = await this.fingerprint(spec);
     const state = await this.state(spec.name);
-    if (state?.fingerprint === fingerprint) {
+    // One whose image is gone still works, and there is nothing to replace it with.
+    if (state && (!fingerprint || state.fingerprint === fingerprint)) {
       if (state.running) return false;
-      await this.must(["start", spec.name]);
-      return true;
+      if ((await this.docker(["start", spec.name])).ok) return true;
     }
+    if (!fingerprint) throw new Error(`the image ${spec.image} is not on this host`);
     if (state?.running && !(await mayReplace())) return false;
     if (state) {
       await this.must(["stop", spec.name]);
@@ -72,10 +72,15 @@ export class Containers {
     await spec.prepare?.();
     writeFileSync(spec.envFile, Object.entries(spec.env).map(([name, value]) => `${name}=${value.replace(/[\r\n]+/g, " ")}\n`).join(""), { mode: 0o600 });
     await this.must([
-      "run", "-d", "--name", spec.name, "--label", `${LABEL}=${fingerprint}`, ...spec.options, "--env-file", spec.envFile,
+      "run", "-d", "--pull", "never", "--name", spec.name, "--label", `${LABEL}=${fingerprint}`, ...spec.options, "--env-file", spec.envFile,
       spec.image, ...(spec.command ?? []),
     ]);
     return true;
+  }
+
+  /** Downloads the image unless it is here. */
+  async pull(image: string): Promise<void> {
+    if (!(await this.docker(["image", "inspect", image])).ok) await this.must(["pull", "-q", image]);
   }
 
   async restart(name: string): Promise<void> {

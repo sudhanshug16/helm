@@ -11,9 +11,9 @@ The Cloud Pod Agent (`packages/hub/src/cloud-agent`) makes two containers for ea
 | `helm-pod-<user>` | `Dockerfile.pod`: helmd, Claude Code, Codex and Chromium | As user 1000 without new privileges, published on `127.0.0.1` only. `seccomp.json` is Docker's default profile plus the user namespaces Chromium's sandbox needs. Nothing gets in without a token, not even from inside. |
 | `helm-pod-<user>-browser` | [Blood Browser](https://github.com/context-dot-dev/blood-browser), pinned by digest in `server.ts`, for signed-out public pages | As nobody, read-only, no capabilities, folders, secrets or published port, 1 GB of memory. It wants a token and refuses private addresses. |
 
-- **Browsers.** helmd finds Blood Browser through `HELM_PUBLIC_BROWSER_URL` (its CDP address) and `HELM_PUBLIC_BROWSER_TOKEN`. When it can't show a page (`packages/daemon/src/browser/public-page.ts` has the rule), the page opens in Chromium instead and the agent is told why. Blood Browser's encryption is unaudited, so agents are told never to type secrets there, and helmd refuses to type into its password fields. Chromium runs beside helmd and closes after 10 minutes without use.
+- **Browsers.** helmd finds Blood Browser through `HELM_PUBLIC_BROWSER_URL` (its CDP address) and `HELM_PUBLIC_BROWSER_TOKEN`. When it can't show a page (`packages/daemon/src/browser/public-page.ts` has the rule), the page opens in Chromium instead and the agent is told why. Blood Browser's encryption is unaudited, so agents are told never to type secrets there, and helmd refuses to type into its password fields. Chromium runs beside helmd, as the same user, and closes after 10 minutes without use. Only its own sandbox is between a hostile page in it and what is in `/data`, including the vault.
 - **Coding CLIs.** When the Hub has a Claude or Codex provider, helmd points the CLI at it when it starts, with the pod's own Hub key. Otherwise the CLI uses its own login.
-- **Updates.** The agent replaces a container whose image or settings changed: when it starts, every five minutes, and when its owner uses or ensures the pod, each time only if no agent is working in it. Restart does it at once. The files stay.
+- **Updates.** The agent replaces a container whose image or settings changed: when it starts, every five minutes, and when its owner uses or ensures the pod, each time only if no agent is working in it. Restart does it at once, also for a pod that hangs. The files stay. A new version of Blood Browser is downloaded first, within the same five minutes.
 - **Stopped pods** start again when somebody uses them.
 
 ## Storage Split
@@ -33,7 +33,7 @@ The Cloud Pod Agent (`packages/hub/src/cloud-agent`) makes two containers for ea
 
 It prints the command that builds the images and starts the agent; run that again to update. Then configure `HELM_HUB_S3_BUCKET` on `helm.noscrubs.dev` and register the host in **Helm Hub → Cloud Pods** (`https://helm.noscrubs.dev/dashboard#cloud`).
 
-Update the Hub and the agent together. A pod from before they knew each other's settings is set up again, on its old files, the next time its owner uses it.
+Update the Hub and the agent together. A pod from before they knew each other's settings is set up again, on its old files, the next time its owner uses it. Only what is in `/data` and `/workspace` is kept: those pods had their home folder inside the container, so anything the CLIs saved there (logins, sessions) goes with it. Copy it out first (`docker cp helm-pod-<user>:/root <folder>`) if you want it.
 
 ## Test
 

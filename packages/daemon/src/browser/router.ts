@@ -66,6 +66,9 @@ const isStopped = (error: unknown): boolean => error instanceof BrowserError && 
  * terminal, non-failover outcome — the human is driving that tab.
  */
 export class BrowserRouter {
+  /** The pod's own browser that got the last page. With mode auto, an action without a tabId is meant for that page. */
+  private lastOpened?: CdpBrowserPod;
+
   constructor(
     private readonly opts: {
       podId: PodId;
@@ -112,7 +115,10 @@ export class BrowserRouter {
       try {
         ({ tab: { tabId } } = await publicBrowser.openTab(tab));
         why = await publicBrowser.checkPublicPage(tabId);
-        if (!why) return { ...(await publicBrowser.updateTab({ tabId })), engine: publicBrowser.engine, note: BLOOD_NOTE };
+        if (!why) {
+          this.lastOpened = publicBrowser;
+          return { ...(await publicBrowser.updateTab({ tabId })), engine: publicBrowser.engine, note: BLOOD_NOTE };
+        }
       } catch (e) {
         if (isStopped(e)) throw e;
         why = (e as Error).message;
@@ -123,7 +129,9 @@ export class BrowserRouter {
     }
     try {
       const note = why && `Opened in the pod's Chromium, not in Blood Browser: ${why}. This is a new tab with Chromium's own cookies; nothing was carried over.`;
-      return { ...(await cdpBrowser.openTab(tab)), engine: cdpBrowser.engine, ...(note && { note }) };
+      const opened = await cdpBrowser.openTab(tab);
+      this.lastOpened = cdpBrowser;
+      return { ...opened, engine: cdpBrowser.engine, ...(note && { note }) };
     } catch (e) {
       if (!why || isStopped(e)) throw e;
       throw new BrowserError(`${(e as Error).message}. Blood Browser didn't show the page either: ${why}`, "unavailable");
@@ -212,7 +220,8 @@ export class BrowserRouter {
       return { ...result, podId: this.opts.podId, via: "chrome_extension", tabId: tab.tabId };
     }
     const { cdpBrowser, publicBrowser } = this.opts;
-    const inBlood = req.tabId !== undefined ? publicBrowser?.hasTab(req.tabId) : req.mode === "public";
+    const inBlood = req.tabId !== undefined ? publicBrowser?.hasTab(req.tabId)
+      : req.mode === "public" || (req.mode === "auto" && !!publicBrowser?.hasTab() && this.lastOpened === publicBrowser);
     const browser = inBlood ? publicBrowser : cdpBrowser;
     if (!browser) throw new BrowserError("Blood Browser is not on this pod", "unavailable");
     if (!(await browser.detect()).available) throw new BrowserError("Managed browser unavailable on this pod", "unavailable");

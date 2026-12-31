@@ -25,12 +25,13 @@ function setup(over: Partial<CloudAgentOptions> = {}) {
   const root = mkdtempSync(join(tmpdir(), "helm-cloud-agent-"));
   cleanups.push(() => rmSync(root, { recursive: true, force: true }));
   const docker = new FakeDocker();
-  const state = { activeRuns: 0 };
+  const state: { activeRuns: number; health?: () => Promise<void> } = { activeRuns: 0 };
   const make = () => {
     const agent = createCloudAgentServer({
       region: "test", agentToken: TOKEN, stateDir: join(root, "state"), podsRootDir: join(root, "pods"), docker: docker.run, log: () => {}, startTimeoutMs: 50,
       fetch: async (req) => {
         if (!docker.containers.get(POD)?.running) throw new Error("connection refused");
+        if (req.url.endsWith("/health")) await state.health?.();
         return Response.json({ path: new URL(req.url).pathname, activeRuns: state.activeRuns, body: await req.text() });
       },
       ...over,
@@ -55,6 +56,7 @@ test("a pod runs without new privileges, with Chromium's sandbox allowed, and is
   const options = optionsOf(docker, POD);
   const seccomp = options.match(/seccomp=(\S+)/)![1]!;
   expect(JSON.parse(readFileSync(seccomp, "utf8")).syscalls[0]).toMatchObject({ names: ["clone", "setns", "unshare"], action: "SCMP_ACT_ALLOW" });
+  expect(options).toMatch(/helm\.seccomp=[0-9a-f]{64}/); // So that a change in the file makes a new container.
   expect(options).toContain("--security-opt no-new-privileges");
   expect(options).toContain(`-v ${join(root, "pods/u1/data")}:/data -v ${join(root, "pods/u1/workspace")}:/workspace`);
   expect(options).toContain("-p 127.0.0.1:45000:4242");
@@ -125,12 +127,119 @@ test("the agent itself moves running pods to a new image, but not while agents w
   expect(docker.containers.get(POD)!.running).toBe(false);
 });
 
-test("an image that is gone doesn't take the pod with it", async () => {
+test("a pod works on without its image, but none is made without one", async () => {
   const { docker, call } = setup();
   await call("POST", "/agent/pods/ensure", ENSURE);
   docker.images = {};
-  expect(await call("POST", "/agent/pods/ensure", ENSURE)).toMatchObject({ status: 500, body: { error: expect.stringContaining("No such image") } });
-  expect(docker.containers.get(POD)!.running).toBe(true);
+  expect((await call("POST", "/agent/pods/ensure", { ...ENSURE, providers: [] })).status).toBe(200);
+  await call("POST", "/agent/pods/u1/stop", {});
+  expect((await call("GET", "/agent/proxy/u1/api/a")).status).toBe(200);
+  expect(docker.did("run")).toEqual([BROWSER, POD]);
+  docker.containers.clear();
+  expect(await call("POST", "/agent/pods/ensure", ENSURE)).toMatchObject({ status: 500, body: { error: expect.stringContaining("helm-cloud-pod:latest is not on this host") } });
+});
+
+test("the public browser is downloaded apart from starting pods, which work without it until then", async () => {
+  const { docker, call, agent } = setup();
+  delete docker.images[BROWSER_IMAGE];
+  expect((await call("POST", "/agent/pods/ensure", ENSURE)).status).toBe(200);
+  expect([...docker.containers.keys()]).toEqual([POD]);
+  await agent.reconcile();
+  expect(docker.did("pull")).toEqual([BROWSER_IMAGE]);
+  expect([...docker.containers.keys()]).toEqual([POD, BROWSER]);
+});
+
+test("a pod that is slow to answer may be at work and is not replaced, one that can't be reached is", async () => {
+  const { docker, state, call, agent } = setup();
+  await call("POST", "/agent/pods/ensure", ENSURE);
+  docker.images["helm-cloud-pod:latest"] = "sha256:two";
+  state.health = async () => { throw new DOMException("The operation timed out.", "TimeoutError"); };
+  await agent.reconcile();
+  expect(docker.did("run")).toEqual([BROWSER, POD]);
+  expect((await call("GET", "/agent/proxy/u1/api/a")).status).toBe(200); // Requests still go to it.
+  state.health = async () => { if (docker.did("run").length === 2) throw new Error("connection reset"); };
+  await agent.reconcile();
+  expect(docker.did("run")).toEqual([BROWSER, POD, POD]);
+});
+
+test("restart helps a pod that hangs", async () => {
+  const { docker, state, call } = setup();
+  await call("POST", "/agent/pods/ensure", ENSURE);
+  state.health = async () => { if (!docker.did("restart").length) throw new DOMException("The operation timed out.", "TimeoutError"); };
+  expect((await call("POST", "/agent/pods/u1/restart", {})).status).toBe(200);
+  expect(docker.did("restart")).toEqual([POD]);
+});
+
+test("a container that Docker can't start again is made anew", async () => {
+  const { docker, call } = setup();
+  await call("POST", "/agent/pods/ensure", ENSURE);
+  await call("POST", "/agent/pods/u1/stop", {});
+  docker.stuck = POD;
+  expect((await call("GET", "/agent/proxy/u1/api/a")).status).toBe(200);
+  expect(docker.did("run")).toEqual([BROWSER, POD, POD]);
+});
+
+/** Holds the first `docker <command>` on the pod. Resolves when it is reached, with what lets it go on. */
+const holdAt = (docker: FakeDocker, command: string) => new Promise<() => void>((reached) => {
+  docker.before = (args) => {
+    if (args[0] !== command || args.at(-1) !== POD) return;
+    docker.before = undefined;
+    return new Promise<void>((go) => reached(go));
+  };
+});
+
+test("what is sent to a pod while it is being replaced waits for the new container", async () => {
+  const { docker, call, agent } = setup();
+  await call("POST", "/agent/pods/ensure", ENSURE);
+  docker.images["helm-cloud-pod:latest"] = "sha256:two";
+  const held = holdAt(docker, "rm");
+  const update = agent.reconcile();
+  const go = await held; // The old container is stopped.
+  const sent = call("POST", "/agent/proxy/u1/api/chat", { text: "hi" });
+  await Bun.sleep(5);
+  go();
+  expect(await sent).toMatchObject({ status: 200, body: { path: "/api/chat", body: '{"text":"hi"}' } });
+  await update;
+});
+
+test("a request during the deletion of a pod doesn't bring it back, and one to set it up again does", async () => {
+  const { docker, call } = setup();
+  await call("POST", "/agent/pods/ensure", ENSURE);
+  let held = holdAt(docker, "rm");
+  let deleted = call("DELETE", "/agent/pods/u1");
+  let go = await held;
+  const used = call("GET", "/agent/proxy/u1/api/a");
+  await Bun.sleep(5);
+  go();
+  expect((await deleted).status).toBe(200);
+  expect((await used).status).toBe(502);
+  expect(docker.containers.size + docker.networks.size).toBe(0);
+
+  await call("POST", "/agent/pods/ensure", ENSURE);
+  held = holdAt(docker, "rm");
+  deleted = call("DELETE", "/agent/pods/u1");
+  go = await held;
+  const again = call("POST", "/agent/pods/ensure", ENSURE);
+  await Bun.sleep(5);
+  go();
+  expect([(await deleted).status, (await again).status]).toEqual([200, 200]);
+  expect([...docker.containers.keys()]).toEqual([BROWSER, POD]);
+  expect((await call("GET", "/agent/pods")).body).toMatchObject({ pods: [{ userId: "u1", status: "running" }] });
+});
+
+test("an update that waited for new settings uses them, not the ones it began with", async () => {
+  const { docker, call, agent } = setup();
+  await call("POST", "/agent/pods/ensure", ENSURE);
+  const held = holdAt(docker, "inspect");
+  const update = agent.reconcile();
+  const go = await held;
+  const changed = call("POST", "/agent/pods/ensure", { ...ENSURE, hubApiKey: "hk_new_key" });
+  const second = agent.reconcile();
+  await Bun.sleep(5);
+  go();
+  await Promise.all([update, changed, second]);
+  expect(docker.containers.get(POD)!.env).toContain("HELM_HUB_API_KEY=hk_new_key\n");
+  expect(docker.did("run")).toEqual([BROWSER, POD, POD]);
 });
 
 test("a stopped pod starts when somebody uses it, once for all who do", async () => {

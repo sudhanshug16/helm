@@ -211,12 +211,16 @@ export class HubClient {
 
   /* ------------------------------ config ------------------------------ */
 
-  /** Saved config with this pod's local `deviceId` filled in. */
+  /** The settings all of the owner's computers share. */
+  private savedConfig(): HubConfig {
+    const parsed = HubConfigSchema.safeParse(this.deps.core.settings.get<unknown>(HUB_SETTING_KEY, undefined) ?? {});
+    return parsed.success ? parsed.data : HubConfigSchema.parse({});
+  }
+
+  /** Saved config with what is this pod's own filled in: its `deviceId`, and in a Cloud Pod its Hub. */
   getConfig(): HubConfig {
-    const raw = this.deps.core.settings.get<unknown>(HUB_SETTING_KEY, undefined);
-    const parsed = HubConfigSchema.safeParse(raw ?? {});
-    const config = parsed.success ? parsed.data : HubConfigSchema.parse({});
-    return { ...config, deviceId: this.deviceId(config.deviceId) };
+    const config = this.savedConfig();
+    return { ...config, ...(this.envConnection && { url: this.envConnection.url, enabled: true }), deviceId: this.deviceId(config.deviceId) };
   }
 
   /** Stable per-pod device id (`dev_<ULID>`), kept in local (non-replicated) settings. */
@@ -257,22 +261,14 @@ export class HubClient {
   }
 
   /**
-   * Zero-config Cloud Pod bootstrap: `HELM_HUB_URL` + `HELM_HUB_API_KEY` connect this pod, whatever its data says. The key
-   * is used from there and not stored: stored secrets are shared with the owner's other computers, and this one is the pod's.
+   * Zero-config Cloud Pod bootstrap: `HELM_HUB_URL` + `HELM_HUB_API_KEY` connect this pod, whatever its data says. Neither
+   * is stored: settings and secrets are shared with the owner's other computers, which have a connection of their own.
    */
   bootstrapFromEnv(env: Record<string, string | undefined>): boolean {
     const url = env.HELM_HUB_URL?.trim();
     const apiKey = env.HELM_HUB_API_KEY?.trim();
     if (!url || !apiKey) return false;
     this.envConnection = { url: normalizeUrl(url), apiKey };
-    const cur = this.getConfig();
-    if (cur.enabled && normalizeUrl(cur.url) === this.envConnection.url) return true;
-    this.deps.core.settings.set(HUB_SETTING_KEY, mergeHubConfig(cur, {
-      url: this.envConnection.url,
-      enabled: true,
-      syncData: env.HELM_HUB_SYNC !== "0",
-      cloudFolderEnabled: env.HELM_CLOUD_FOLDER_SYNC !== "0",
-    }));
     return true;
   }
 
@@ -325,11 +321,11 @@ export class HubClient {
   /** Apply a settings patch (deviceId goes to local settings), then reconnect. */
   async configure(patch: HubConfigPatch): Promise<HubStatus> {
     const current = this.getConfig();
-    const next = mergeHubConfig(current, patch);
     if (patch.deviceId === null) this.deps.core.settings.set(HUB_DEVICE_ID_KEY, null);
     else if (patch.deviceId) this.deps.core.settings.set(HUB_DEVICE_ID_KEY, patch.deviceId);
-    const { deviceId: _local, ...shared } = next;
+    const { deviceId: _local, ...shared } = mergeHubConfig(this.savedConfig(), patch);
     this.deps.core.settings.set(HUB_SETTING_KEY, shared);
+    const next = this.getConfig();
     this.bucket.setCapacity(next.maxEventsPerMinute);
     const changedEndpoint = normalizeUrl(current.url) !== normalizeUrl(next.url) || current.apiKeyRef !== next.apiKeyRef;
     if (changedEndpoint) {

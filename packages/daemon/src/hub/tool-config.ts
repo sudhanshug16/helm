@@ -1177,15 +1177,20 @@ export function unsetupTool(tool: CodingTool, input: ToolUnsetupInput = {}): Too
  * Points a Cloud Pod's coding CLIs at its Hub: `HELM_HUB_TOOLS=claude=<slug>,codex=<slug>`, with the pod's own Hub key.
  * A CLI that isn't listed any more gets back what it had, such as a login of its own. In their settings files rather than
  * in `ANTHROPIC_*` / `OPENAI_*`, because Codex ignores those and helmd would send the Hub's key to the vendors.
+ * A settings file that can't be read is left alone, for `failed` to report.
  */
-export function setupToolsFromEnv(env: Record<string, string | undefined>): void {
+export function setupToolsFromEnv(env: Record<string, string | undefined>, failed: (tool: CodingTool, error: Error) => void): void {
   const { HELM_HUB_TOOLS: list, HELM_HUB_URL: hubUrl, HELM_HUB_API_KEY: apiKey } = env;
   if (list === undefined || !hubUrl || !apiKey) return;
   const slugs = new Map(list.split(",").map((entry) => entry.split("=") as [string, string | undefined]));
   const saved = loadCliToolsState({ env }).tools;
   for (const tool of ["claude", "codex"] as const) {
     const slug = slugs.get(tool);
-    if (slug) setupTool(tool, { env, hubUrl, slug, apiKey });
-    else if (saved[tool]) unsetupTool(tool, { env });
+    try {
+      if (slug) setupTool(tool, { env, hubUrl, slug, apiKey });
+      else if (saved[tool]) unsetupTool(tool, { env });
+    } catch (error) {
+      failed(tool, error as Error);
+    }
   }
 }

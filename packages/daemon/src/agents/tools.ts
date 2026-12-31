@@ -984,7 +984,8 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
       "Open a URL, or open a saved Web App by appId. The modes are different browsers that share no cookies or logins:\n" +
       "- public: Blood Browser, a light browser for signed-out public pages, on computers that have it. Its encryption is unaudited: " +
       "NEVER type a password, code, key or other secret there. A page it can't show (the site blocks it or asks for a captcha, it stays blank, " +
-      "or it has audio or video) opens in managed-pod instead, and `note` says why.\n" +
+      "or it has audio or video) opens in managed-pod instead, and `note` says why. " +
+      "So the address may be loaded twice: for links that work once or carry a login (magic links, password resets, private shares) choose managed-pod.\n" +
       "- managed-pod: the pod's own Chromium, without the owner's logins; focuses the tab. For signing in, forms with private data, media and downloads.\n" +
       "- user-chrome: a tab in the owner's own browser, Ardia, signed in with their sessions; opens in the BACKGROUND and never steals the owner's focus unless activate: true. " +
       "Fails with \"Ardia is not connected\" when their Ardia isn't open on this computer: ask them to open it for pages that need their login.\n" +
@@ -1049,7 +1050,7 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
     name: "helm_browser_action",
     title: "Browser action",
     description:
-      "Act in a browser: snapshot_aria (returns [ref=...] handles; <select>s list their options), click/hover/type/press by ref, select (pick a native <select> option by value or label — use instead of click/type on dropdowns), navigate, screenshot, dialog (accept/dismiss an open alert/confirm/prompt; a result carrying `dialog` means one is open and the page waits for it). mode: user-chrome (the tabs agents may use in the owner's Ardia), managed-pod (the pod's Chromium), public (Blood Browser, signed out: NEVER type passwords or secrets there, its encryption is unaudited), auto (the first, else managed-pod). Pass the tabId from helm_browser_open: a tab is always acted on in the browser it is in, whatever the mode. Without a tabId it fails over to other computers of the owner; when none has Ardia connected, user-chrome fails with \"Ardia is not connected\".",
+      "Act in a browser: snapshot_aria (returns [ref=...] handles; <select>s list their options), click/hover/type/press by ref, select (pick a native <select> option by value or label — use instead of click/type on dropdowns), navigate, screenshot, dialog (accept/dismiss an open alert/confirm/prompt; a result carrying `dialog` means one is open and the page waits for it). mode: user-chrome (the tabs agents may use in the owner's Ardia), managed-pod (the pod's Chromium), public (Blood Browser, signed out: NEVER type passwords or secrets there, its encryption is unaudited), auto (the first, else the pod's browser that the last page was opened in). Pass the tabId from helm_browser_open: a tab is always acted on in the browser it is in, whatever the mode. Without a tabId it fails over to other computers of the owner; when none has Ardia connected, user-chrome fails with \"Ardia is not connected\".",
     input: z.object({
       mode: BrowserMode.default("auto"),
       affinityPodId: z.string().optional(),

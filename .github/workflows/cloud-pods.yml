@@ -5,7 +5,11 @@ on:
   push:
     paths:
       - ".github/workflows/cloud-pods.yml"
+      - "package.json"
       - "bun.lock"
+      - "tsconfig.base.json"
+      - "packages/*/package.json"
+      - "apps/desktop/ardia-plugin/src/shared/**"
       - "deploy/cloud-pods/**"
       - "packages/daemon/scripts/build-binary.ts"
       - "packages/daemon/src/browser/**"

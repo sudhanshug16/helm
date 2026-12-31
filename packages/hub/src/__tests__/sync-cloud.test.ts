@@ -481,6 +481,11 @@ describe("Multi-region Cloud Pods, nearest-region placement & Cloud Agent proxy"
     expect(JSON.parse(wsMessages[0]!)).toEqual({ kind: "hello", auth: `Bearer ${ownerToken}` });
     expect(wsMessages[1]).toBe("echo:ping-cloud");
 
+    // The host lost its pods, such as with a new disk: the pod is made again, on the request after the one that finds out.
+    await fetch(`${agentSrv.url}agent/pods/${me.userId}`, { method: "DELETE", headers: { [CLOUD_AGENT_TOKEN_HEADER]: agentToken } });
+    const use = async () => (await fetch(`${hubUrl}/pods/me/api/health`, { headers: { authorization: `Bearer ${apiKey.key}` } })).status;
+    expect([await use(), await use()]).toEqual([503, 200]);
+
     // 7. Reject unauthenticated agent request directly.
     const unauthAgent = await fetch(`${agentUrl}/agent/health`, {
       headers: { [CLOUD_AGENT_TOKEN_HEADER]: "wrong" },

@@ -131,6 +131,25 @@ test("nothing is typed into a password field in Blood Browser", async () => {
     expect(await browser.action({ requestId: newId("browserAction"), tabId, action: BrowserAction.parse(action) })).toMatchObject({ ok: false, error: expect.stringContaining("password field") });
   }
   expect(blood.calls.filter(({ method }) => method.startsWith("Input."))).toEqual([]);
+  // Also when the field is inside a web component, whose host has the focus as far as the page can see.
+  const script = blood.commands("Runtime.evaluate").map(({ params }) => String(params.expression)).find((text) => text.includes("activeElement"))!;
+  const focusOn = (activeElement: unknown) => new Function("document", `return ${script}`)({ activeElement });
+  expect(focusOn({ shadowRoot: { activeElement: { type: "password" } } })).toBe(true);
+  expect(focusOn({ type: "text" })).toBe(false);
+  expect(focusOn(null)).toBe(false);
+});
+
+test("without a tabId, an action is for the page that was opened last, in whichever browser it is", async () => {
+  const { call } = await startWithBoth(startBrowser());
+  const act = async () => (await call("helm_browser_action", { action: { kind: "snapshot_aria" } })).output;
+  const { tab } = (await call("helm_browser_open", { url: "https://news.example/" })).output;
+  expect(await act()).toMatchObject({ engine: "blood", tabId: tab.tabId, url: "https://news.example/" });
+  await call("helm_browser_open", { url: "https://shop.example/", mode: "managed-pod" });
+  expect(await act()).toMatchObject({ engine: "chromium", url: "https://shop.example/" });
+  await call("helm_browser_open", { url: "https://news.example/" });
+  await call("helm_browser_close", { tabId: tab.tabId });
+  await call("helm_browser_close", { tabId: tab.tabId + 1 });
+  expect(await act()).toMatchObject({ engine: "chromium", url: "https://shop.example/" });
 });
 
 test("an address opens in Blood Browser, is acted on there, and says so", async () => {

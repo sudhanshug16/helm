@@ -4,8 +4,8 @@ import { join } from "node:path";
 import type { Server, ServerWebSocket } from "bun";
 import { Hono } from "hono";
 import { z } from "zod";
-import { constantTimeEquals } from "../auth";
-import { CLOUD_AGENT_TOKEN_HEADER } from "../routes/cloud";
+import { constantTimeEquals, sha256Hex } from "../auth";
+import { CLOUD_AGENT_NO_POD_HEADER, CLOUD_AGENT_TOKEN_HEADER } from "../routes/cloud";
 import { Containers, runDocker, type ContainerSpec, type DockerCommand } from "./containers";
 
 /**
@@ -204,6 +204,7 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
     options: [
       "--restart", "unless-stopped", "--init", "--network", networkOf(rec),
       "--security-opt", "no-new-privileges", "--security-opt", `seccomp=${POD_SECCOMP}`,
+      "--label", `helm.seccomp=${sha256Hex(readFileSync(POD_SECCOMP, "utf8"))}`, // The path stays the same when the file changes.
       "--memory", memoryLimit, "--cpus", cpuLimit, "--pids-limit", "512",
       "-p", `127.0.0.1:${rec.port}:4242`,
       "-v", `${dataDir}:/data`, "-v", `${workspaceDir}:/workspace`,
@@ -221,13 +222,16 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
       headers: { authorization: `Bearer ${rec.ownerToken}` }, signal: AbortSignal.timeout(5000),
     }));
 
-  /** Whether the pod can be replaced without ending an agent's work. One that doesn't answer has none. */
+  /**
+   * Whether the pod can be replaced without ending an agent's work. One that can't be reached has none, but one that is
+   * only slow to answer may have a lot.
+   */
   const isIdle = async (rec: PodRecord): Promise<boolean> => {
     try {
       const health = (await (await askHealth(rec)).json()) as { activeRuns?: number };
       return !health.activeRuns;
-    } catch {
-      return true;
+    } catch (err) {
+      return (err as Error).name !== "TimeoutError";
     }
   };
 
@@ -249,9 +253,15 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
     return turn;
   };
 
-  /** Has the pod run on the current image and settings. True when its container was started. */
-  const bringUp = (rec: PodRecord, when: "idle" | "now" = "idle"): Promise<boolean> => inTurn(rec.userId, async () => {
-    const mayReplace = async () => when === "now" || (await isIdle(rec));
+  /** The pod as it is now, for use inside a turn: it may have been deleted or changed while the turn was waited for. */
+  const current = (userId: string): PodRecord => {
+    const rec = pods.get(userId);
+    if (!rec) throw new Error("the pod was deleted");
+    return rec;
+  };
+
+  /** Makes, starts or replaces the pod's containers, inside a turn. True when the pod's own was started. */
+  const update = async (rec: PodRecord, mayReplace: () => Promise<boolean>): Promise<boolean> => {
     const userDir = rec.userId.replace(/[^a-zA-Z0-9_-]/g, "_");
     const envDir = join(opts.podsRootDir, userDir);
     mkdirSync(envDir, { recursive: true, mode: 0o700 });
@@ -263,30 +273,45 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
     } catch (err) {
       log(`no public browser for ${rec.userId}, its pages open in the pod's Chromium: ${errorText(err)}`);
     }
-    const started = await containers.ensure(podSpec(rec, envDir, join(envDir, "data"), join(workspacesRootDir, userDir, "workspace")), mayReplace);
+    return containers.ensure(podSpec(rec, envDir, join(envDir, "data"), join(workspacesRootDir, userDir, "workspace")), mayReplace);
+  };
+
+  /** Has the pod run, on the current image and settings unless an agent is working in it. Inside a turn. */
+  const bringUp = async (rec: PodRecord): Promise<void> => {
+    await update(rec, async () => {
+      // From here its requests wait for the new container, so that none starts work in the old one or is lost with it.
+      const wasAwake = awake.delete(rec.userId);
+      const idle = await isIdle(rec);
+      if (!idle && wasAwake) awake.add(rec.userId);
+      return idle;
+    });
     await waitHealthy(rec);
     awake.add(rec.userId);
-    return started;
-  });
+  };
 
-  const waking = new Map<string, Promise<unknown>>();
-  const wake = async (rec: PodRecord): Promise<void> => {
-    if (awake.has(rec.userId)) return;
-    let turn = waking.get(rec.userId);
+  const waking = new Map<string, Promise<void>>();
+  const wake = async (userId: string): Promise<void> => {
+    if (awake.has(userId)) return;
+    let turn = waking.get(userId);
     if (!turn) {
-      turn = bringUp(rec).finally(() => waking.delete(rec.userId));
-      waking.set(rec.userId, turn);
+      turn = inTurn(userId, () => bringUp(current(userId))).finally(() => waking.delete(userId));
+      waking.set(userId, turn);
     }
     await turn;
   };
 
   const reconcile = async (): Promise<void> => {
-    for (const rec of [...pods.values()]) {
+    // Here and not when a pod starts, which must not wait for a download.
+    await containers.pull(BROWSER_IMAGE).catch((err) => log(`could not get the public browser: ${errorText(err)}`));
+    for (const userId of [...pods.keys()]) {
       try {
-        // A stopped pod stays so. It gets the current image when it is used.
-        if ((await containers.status(rec.containerName)) === "running") await bringUp(rec);
+        await inTurn(userId, async () => {
+          const rec = pods.get(userId);
+          // A stopped pod stays so. It gets the current image when it is used.
+          if (rec && (await containers.status(rec.containerName)) === "running") await bringUp(rec);
+        });
       } catch (err) {
-        log(`could not update the pod of ${rec.userId}: ${errorText(err)}`);
+        log(`could not update the pod of ${userId}: ${errorText(err)}`);
       }
     }
   };
@@ -334,22 +359,24 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
       return c.json({ error: "invalid body", issues: parsed.error.issues }, 400);
     }
     const input = parsed.data;
-    const known = pods.get(input.userId);
-    if (!known && pods.size >= maxPods) {
+    if (!pods.has(input.userId) && pods.size >= maxPods) {
       return c.json({ error: `host capacity reached (${maxPods} pods)` }, 507);
     }
-    const now = new Date().toISOString();
-    const rec: PodRecord = {
-      ...input,
-      port: known?.port ?? allocatePort(),
-      browserToken: known?.browserToken ?? randomBytes(32).toString("hex"),
-      createdAt: known?.createdAt ?? now,
-      updatedAt: now,
-    };
-    pods.set(input.userId, rec);
-    persist();
     try {
-      await bringUp(rec);
+      await inTurn(input.userId, async () => {
+        const known = pods.get(input.userId);
+        const now = new Date().toISOString();
+        const rec: PodRecord = {
+          ...input,
+          port: known?.port ?? allocatePort(),
+          browserToken: known?.browserToken ?? randomBytes(32).toString("hex"),
+          createdAt: known?.createdAt ?? now,
+          updatedAt: now,
+        };
+        pods.set(input.userId, rec);
+        persist();
+        await bringUp(rec);
+      });
       return c.json({ ok: true, region: opts.region });
     } catch (err) {
       log(`ensure failed for ${input.userId}: ${errorText(err)}`);
@@ -357,60 +384,48 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
     }
   });
 
-  app.post("/agent/pods/:userId/restart", async (c) => {
-    const rec = pods.get(c.req.param("userId"));
-    if (!rec) return c.json({ error: "pod not found" }, 404);
-    try {
-      if (!(await bringUp(rec, "now"))) {
-        await inTurn(rec.userId, async () => {
-          await containers.restart(rec.containerName);
-          await waitHealthy(rec);
+  /** A change that somebody asked for, to a pod that is there. */
+  const changePod = (path: string, method: "POST" | "DELETE", change: (rec: PodRecord) => Promise<void>) =>
+    app.on(method, path, async (c) => {
+      const userId = c.req.param("userId")!;
+      if (!pods.has(userId)) return c.json({ error: "pod not found" }, 404);
+      try {
+        await inTurn(userId, async () => {
+          const rec = current(userId);
+          awake.delete(userId);
+          await change(rec);
         });
+        return c.json({ ok: true });
+      } catch (err) {
+        return c.json({ error: errorText(err) }, 500);
       }
-      return c.json({ ok: true });
-    } catch (err) {
-      return c.json({ error: errorText(err) }, 500);
-    }
+    });
+
+  // Also for a pod that hangs, so nothing is asked of it first.
+  changePod("/agent/pods/:userId/restart", "POST", async (rec) => {
+    if (!(await update(rec, async () => true))) await containers.restart(rec.containerName);
+    await waitHealthy(rec);
+    awake.add(rec.userId);
   });
 
-  app.post("/agent/pods/:userId/stop", async (c) => {
-    const rec = pods.get(c.req.param("userId"));
-    if (!rec) return c.json({ error: "pod not found" }, 404);
-    try {
-      await inTurn(rec.userId, async () => {
-        awake.delete(rec.userId);
-        await containers.stop(rec.containerName);
-        await containers.stop(browserOf(rec));
-      });
-      return c.json({ ok: true });
-    } catch (err) {
-      return c.json({ error: errorText(err) }, 500);
-    }
+  changePod("/agent/pods/:userId/stop", "POST", async (rec) => {
+    await containers.stop(rec.containerName);
+    await containers.stop(browserOf(rec));
   });
 
-  app.delete("/agent/pods/:userId", async (c) => {
-    const rec = pods.get(c.req.param("userId"));
-    if (!rec) return c.json({ error: "pod not found" }, 404);
-    try {
-      await inTurn(rec.userId, async () => {
-        awake.delete(rec.userId);
-        await containers.remove(rec.containerName);
-        await containers.remove(browserOf(rec));
-        await containers.removeNetwork(networkOf(rec));
-        pods.delete(rec.userId);
-        persist();
-      });
-      return c.json({ ok: true });
-    } catch (err) {
-      return c.json({ error: errorText(err) }, 500);
-    }
+  changePod("/agent/pods/:userId", "DELETE", async (rec) => {
+    await containers.remove(rec.containerName);
+    await containers.remove(browserOf(rec));
+    await containers.removeNetwork(networkOf(rec));
+    pods.delete(rec.userId);
+    persist();
   });
 
   // Internal HTTP / SSE proxy to the user's container loopback port.
   app.all("/agent/proxy/:userId/*", async (c) => {
     const userId = c.req.param("userId");
     const rec = pods.get(userId);
-    if (!rec) return c.json({ error: "pod not found on this host" }, 404);
+    if (!rec) return c.json({ error: "pod not found on this host" }, 404, { [CLOUD_AGENT_NO_POD_HEADER]: "1" });
     const reqUrl = new URL(c.req.url);
     const prefix = `/agent/proxy/${encodeURIComponent(userId)}`;
     const rawPrefix = `/agent/proxy/${userId}`;
@@ -431,7 +446,7 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
     const hasBody = !["GET", "HEAD"].includes(c.req.method.toUpperCase());
     for (let attempt = 1; ; attempt++) {
       try {
-        await wake(rec);
+        await wake(userId);
         const res = await fetchImpl(new Request(targetUrl, {
           method: c.req.method,
           headers,
@@ -476,7 +491,7 @@ export function createCloudAgentServer(opts: CloudAgentOptions): CloudAgentServe
             const rec = pods.get(userId);
             if (!rec) return new Response("pod not found", { status: 404 });
             try {
-              await wake(rec);
+              await wake(userId);
             } catch (err) {
               return new Response(`container unreachable: ${errorText(err)}`, { status: 502 });
             }

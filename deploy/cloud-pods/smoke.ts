@@ -51,6 +51,7 @@ async function main(): Promise<void> {
   await $`docker build -t helm-cloud-pod:built -f deploy/cloud-pods/Dockerfile.pod .`;
   await tagPodImage(1);
   console.log(`pod image: ${Math.round(Number(await $`docker image inspect -f ${"{{.Size}}"} ${IMAGE}`.text()) / 1e6)} MB`);
+  await $`docker pull -q ${BROWSER_IMAGE}`; // The agent does this by itself, but a pod made before it is done has no public browser yet.
   await $`docker ${compose} up -d --build`.env(composeEnv);
   await until("the Hub answers", async () => (await fetch(`${hub}/healthz`)).ok);
   await until("the agent answers", async () => (await fetch("http://127.0.0.1:4444/agent/health")).status === 401);

@@ -617,7 +617,10 @@ export class HelmDaemon {
     registerClipsTools(this.tools, this.clips);
     this.attachments = new AttachmentStore(persistent ? join(this.config.dataDir, "attachments") : join(tmpdir(), `helm-attachments-${crypto.randomUUID()}`));
     // Zero-config Cloud Pod bootstrap (HELM_HUB_URL + HELM_HUB_API_KEY) or prior `helm hub login` (`<dataDir>/hub-cli.json`).
-    if (this.hubClient.bootstrapFromEnv(env)) setupToolsFromEnv(env);
+    if (this.hubClient.bootstrapFromEnv(env)) {
+      // A CLI without the Hub is a nuisance. A pod that doesn't start because of it can't be repaired from anywhere.
+      setupToolsFromEnv(env, (tool, error) => this.logger.warn(`${tool} is not set up for the Hub`, { error: error.message }));
+    }
     else if (persistent) {
       this.hubClient.bootstrapFromCliCredentials(this.config.dataDir, this.secrets);
     }
@@ -1653,7 +1656,8 @@ export class HelmDaemon {
         uptimeSec: Math.round((Date.now() - this.startedAt) / 1000),
       };
       if (!owner(c)) return c.json(base);
-      const active = this.core.listActiveRuns();
+      // Its own: runs are synced, and what other computers work on says nothing about this one.
+      const active = this.core.listActiveRuns().filter((run) => run.podId === this.core.podId);
       return c.json({
         ...base,
         name: cfg.podName,

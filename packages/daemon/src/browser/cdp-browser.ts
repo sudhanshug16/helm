@@ -30,7 +30,8 @@ type History = { currentIndex: number; entries: { id: number; url: string }[] };
 type Command = <T = unknown>(method: string, params?: Record<string, unknown>) => Promise<T>;
 
 const IS_PASSWORD_BODY = "return el.type === 'password';";
-const FOCUS_IS_PASSWORD = "document.activeElement?.type === 'password'";
+/** The focus inside a web component is behind its shadow root. */
+const FOCUS_IS_PASSWORD = "(() => { let el = document.activeElement; while (el?.shadowRoot?.activeElement) el = el.shadowRoot.activeElement; return el?.type === 'password'; })()";
 
 function navigationUrl(raw: string): string {
   const input = raw.trim();
@@ -88,7 +89,8 @@ export class CdpBrowserPod {
 
   get available(): boolean { return this.detection?.available ?? false; }
   get running(): boolean { return !!this.transport; }
-  hasTab(tabId: number): boolean { return this.tabs.has(tabId); }
+  /** Without a tabId: whether it has any. */
+  hasTab(tabId?: number): boolean { return tabId === undefined ? this.tabs.size > 0 : this.tabs.has(tabId); }
 
   private async connect(): Promise<CdpTransport> {
     if (this.stopping) throw new BrowserError("Browser is stopping", "unavailable");
