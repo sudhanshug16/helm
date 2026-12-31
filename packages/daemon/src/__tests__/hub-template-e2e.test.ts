@@ -159,14 +159,14 @@ describe("Helm Hub ↔ daemon (live end-to-end)", () => {
       expect(dict.dictionary).toEqual(["kubernetes", "Helm", "Terraform"]);
       expect(dict.snippets).toEqual([{ trigger: "my standup", replacement: "Yesterday / Today / Blockers" }]);
       expect(dict).toMatchObject({ provider: "groq", polishProvider: "anthropic", polishModel: "claude-haiku-5-5" });
-      expect((await d.rpc("hub.status")).config).toMatchObject({ proxyDictation: true, proxyLlm: true });
+      expect((await d.rpc("hub.status")).config).toMatchObject({ proxyDictation: true, agentMode: "own_first" });
       expect((await d.rpc("hub.template.get")).appliedVersion).toBe("2.1.0");
 
       // -- User customizations and deletions survive a re-sync.
       await d.rpc("browser.apps.delete", { id: "chat" });
       await d.rpc("dictation.set", { config: { dictionary: ["kubernetes", "Helm"], provider: "auto" } });
       await d.rpc("mcp.servers.remove", { id: "local-db" });
-      await d.rpc("hub.configure", { config: { proxyDictation: false, proxyLlm: false } });
+      await d.rpc("hub.configure", { config: { proxyDictation: false } });
 
       const second = (await d.rpc("hub.template.apply", {})).result;
       expect(second).toMatchObject({
@@ -176,7 +176,7 @@ describe("Helm Hub ↔ daemon (live end-to-end)", () => {
       expect((await d.rpc("browser.apps.list")).apps.map((a: { id: string }) => a.id)).toEqual(["my-docs"]);
       expect((await d.rpc("dictation.get")).config).toMatchObject({ dictionary: ["kubernetes", "Helm"], provider: "auto" });
       expect((await d.rpc("mcp.servers.list")).servers.map((s: { id: string }) => s.id)).toEqual(["tracker"]);
-      expect((await d.rpc("hub.status")).config).toMatchObject({ proxyDictation: false, proxyLlm: false });
+      expect((await d.rpc("hub.status")).config).toMatchObject({ proxyDictation: false });
       expect(core.listRoutingRules().rules.filter((r) => r.name === "GitHub PRs")).toHaveLength(1);
       expect(remembered()).toHaveLength(3);
 

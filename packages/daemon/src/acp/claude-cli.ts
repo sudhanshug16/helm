@@ -44,6 +44,7 @@ import type { AttachmentResolver } from "../attachments/prompt";
 import { childEnv } from "../util/child-path";
 import { errorMessage } from "../util/log";
 import type { AcpStopReason } from "./client";
+import { isForeignHistoryError, isLoginError, type HarnessLaunch } from "./access";
 import { findExecutable, type Env } from "./presets";
 import { nextCursor, promptKey, promptTurn, volatileBlock, type PromptCore, type VolatileCursor } from "./prompt";
 import { preview, updateRunSummary, type AcpRunnerOptions, type AcpTurnInput, type AcpTurnResult } from "./runner";
@@ -142,6 +143,8 @@ export function parseClaudeStreamLine(line: string): ClaudeStreamEvent[] {
       return [];
     }
     case "assistant": {
+      // Claude Code's own words about an error, not the model's: the result carries them too.
+      if (m.message?.model === "<synthetic>") return [];
       const content = Array.isArray(m.message?.content) ? m.message.content : [];
       const out: ClaudeStreamEvent[] = [];
       const text = content
@@ -316,6 +319,16 @@ function turnCostUsd(session: Session | undefined, total: number | undefined, ve
   return total - baseline;
 }
 
+type Attempt = { result?: Extract<ClaudeStreamEvent, { kind: "result" }>; exit: string; stderr: string; resumeMissing: boolean; version?: string };
+
+/** What a failed attempt says went wrong; `undefined` when it finished. */
+function attemptError(a: Attempt): string | undefined {
+  const res = a.result;
+  if (!res) return `Claude Code exited (${a.exit}) without a result${a.stderr ? `: ${a.stderr.trim().slice(-1000)}` : ""}`;
+  if (!res.isError && (res.subtype === "success" || res.subtype === "error_max_turns")) return undefined;
+  return `Claude Code failed: ${res.errors.join("; ") || res.text || res.subtype}`.slice(0, 1000);
+}
+
 interface Turn {
   runId: string;
   thread: AcpTurnInput["thread"];
@@ -402,10 +415,8 @@ export class ClaudeCliRunner {
     return true;
   }
 
-  private env(): Env {
-    const env = { ...(this.opts.env ?? process.env) };
-    // Never leak Helm's own credentials into third-party agent processes.
-    for (const k of Object.keys(env)) if (/^HELM_.*(TOKEN|SECRET|KEY)/.test(k)) delete env[k];
+  private env(login: HarnessLaunch): Env {
+    const env = { ...login.env };
     // Chats often resume after the default 5-minute prompt cache has expired. Claude Code ranks this below its
     // other cache TTL controls, so those still win: https://code.claude.com/docs/en/prompt-caching#choose-the-ttl-yourself
     if (env.ENABLE_PROMPT_CACHING_1H === undefined) env.ENABLE_PROMPT_CACHING_1H = "1";
@@ -428,13 +439,14 @@ export class ClaudeCliRunner {
     if (!current || current.podId !== core.podId || current.status !== "queued") return cancelled();
     core.updateRunStatus(current.id, "running");
 
-    const env = this.env();
-    const command = this.resolveCommand(env);
+    let login = await this.opts.access.launch("claude-acp");
+    const command = this.resolveCommand(login.env);
     const config = { ...input.role.modelConfig, ...input.role.podOverrides?.[core.podId] };
     const cwd = config.acpCwd ?? process.cwd();
-    const key = JSON.stringify([command, cwd, input.role.id, input.role.systemInstructions, input.role.allowedTools, input.role.allowedMcpServers, promptKey(input.system)]);
+    // The login is part of it: a session made with another one is not resumed, the thread is sent again instead.
+    const keyFor = (l: HarnessLaunch) => JSON.stringify([command, cwd, l.login, input.role.id, input.role.systemInstructions, input.role.allowedTools, input.role.allowedMcpServers, promptKey(input.system)]);
     const existing = this.sessions.get(input.thread.id);
-    if (existing && existing.key !== key) this.dropSession(input.thread.id);
+    if (existing && existing.key !== keyFor(login)) this.dropSession(input.thread.id);
 
     const turn: Turn = {
       runId: input.run.id,
@@ -460,12 +472,25 @@ export class ClaudeCliRunner {
       writeFileSync(mcpConfigPath, JSON.stringify(this.mcpConfig(input)), { mode: 0o600 });
       chmodSync(mcpConfigPath, 0o600);
       const lastSeen = input.history.at(-1)?.id;
-      let attempt = await this.attempt(turn, input, { command, cwd, env, key, mcpConfigPath, config });
-      if (attempt.resumeMissing && !turn.cancelled) {
-        // The stored Claude transcript is gone (deleted / other machine): start a fresh session once.
-        this.opts.logger.info("claude session not found; starting a fresh one", { threadId: input.thread.id });
+      const run = () => this.attempt(turn, input, { command, cwd, env: this.env(login), key: keyFor(login), mcpConfigPath, config });
+      const startOver = (reason: string) => {
+        this.opts.logger.info(`${reason}; starting a fresh claude session`, { threadId: input.thread.id });
         this.dropSession(input.thread.id);
-        attempt = await this.attempt(turn, input, { command, cwd, env, key, mcpConfigPath, config });
+        turn.text = turn.assistantText = "";
+        turn.streamed = false;
+        return run();
+      };
+      const resumed = this.hasSession(input.thread.id);
+      let attempt = await run();
+      // The stored Claude transcript is gone (deleted / other machine): start a fresh session once.
+      if (attempt.resumeMissing && !turn.cancelled) attempt = await startOver("claude session not found");
+      const refused = attemptError(attempt);
+      if (refused && !turn.cancelled && !turn.toolCalls.size) {
+        const next = isLoginError(refused) ? await this.opts.access.afterRefusedLogin("claude-acp", login) : undefined;
+        if (next) {
+          login = next;
+          if (!turn.cancelled) attempt = await startOver("own Claude login refused");
+        } else if (resumed && isForeignHistoryError(refused)) attempt = await startOver("claude session belongs to another login");
       }
       const toolCalls = [...turn.toolCalls.values()];
       if (turn.cancelled) {
@@ -478,10 +503,9 @@ export class ClaudeCliRunner {
         }
         return { text, messageId, toolCalls: finalizeCancelledToolCalls(toolCalls), stopReason: "cancelled" };
       }
+      const failure = attemptError(attempt);
       const res = attempt.result;
-      if (!res) {
-        throw new Error(`Claude Code exited (${attempt.exit}) without a result${attempt.stderr ? `: ${attempt.stderr.trim().slice(-1000)}` : ""}`);
-      }
+      if (!res) throw await this.opts.access.explain("claude-acp", login, new Error(failure));
       const session = this.sessions.get(input.thread.id);
       const costUsd = turnCostUsd(session, res.costUsd, attempt.version);
       if (res.usage || costUsd) {
@@ -493,10 +517,9 @@ export class ClaudeCliRunner {
           costUsd,
         });
       }
-      if (res.isError || (res.subtype !== "success" && res.subtype !== "error_max_turns")) {
+      if (failure) {
         if (session) session.interrupted = true;
-        const detail = res.errors.join("; ") || res.text || res.subtype;
-        throw new Error(`Claude Code failed: ${detail}`.slice(0, 1000));
+        throw await this.opts.access.explain("claude-acp", login, new Error(failure));
       }
       if (session) {
         session.lastMessageId = nextCursor(session.lastMessageId, lastSeen, { completed: true, producedOutput: true });
@@ -533,7 +556,7 @@ export class ClaudeCliRunner {
     turn: Turn,
     input: AcpTurnInput,
     l: { command: string; cwd: string; env: Env; key: string; mcpConfigPath: string; config: AgentRole["modelConfig"] },
-  ): Promise<{ result?: Extract<ClaudeStreamEvent, { kind: "result" }>; exit: string; stderr: string; resumeMissing: boolean; version?: string }> {
+  ): Promise<Attempt> {
     const existing = this.sessions.get(input.thread.id);
     const fresh = !existing;
     const newSessionId = fresh ? randomUUID() : undefined;

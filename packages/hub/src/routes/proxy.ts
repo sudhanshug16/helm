@@ -3,6 +3,7 @@ import { Hono, type Context } from "hono";
 import { isAdmin, requireUser, type HubEnv } from "../auth";
 import { monthStart, type HubUser, type RollingBudgetCheckResult } from "../db";
 import { intParam, type HubContext, type ProxyProvider } from "../context";
+import { accountKindAllowed, budgetMessage } from "../providers/access";
 import { estimateCacheSavingsUsd, estimateCostUsd } from "../pricing";
 import { normalizeTzOffset, usageAnalytics, usageLogs, type UsageFilter } from "../usage-analytics";
 
@@ -45,6 +46,16 @@ const ROUTES: Record<"llm" | "dictation", ProxyProvider[]> = {
   llm: ["anthropic", "openai", "gemini", "openrouter"],
   dictation: ["sarvam", "gemini", "groq", "openai"],
 };
+
+/** Whether a user may use a vendor of `/proxy/<kind>/<vendor>`. Those are the Hub's own API keys. */
+function vendorAllowed(user: HubUser, kind: "llm" | "dictation", vendor: ProxyProvider): boolean {
+  if (kind === "llm" && !accountKindAllowed(user.accountAccess, "api_key")) return false;
+  return !user.allowedProviders.length || user.allowedProviders.some((p) => p === vendor || p === `${kind}:${vendor}` || p === `${kind}/${vendor}` || p === "*");
+}
+
+/** LLM vendors with a key on this Hub that the user may use. */
+export const allowedVendors = (ctx: HubContext, user: HubUser): ProxyProvider[] =>
+  ROUTES.llm.filter((vendor) => ctx.upstreamKeys[vendor] && vendorAllowed(user, "llm", vendor));
 
 /** Put `key` in the header `provider`'s API expects. */
 function setUpstreamAuth(headers: Headers, provider: ProxyProvider, key: string): void {
@@ -91,12 +102,12 @@ export function budgetExceededResponse(
   c: Context<HubEnv>,
   check: Extract<RollingBudgetCheckResult, { allowed: false }>,
 ): Response {
-  const windowLabel = check.window === "5h" ? "5-hour" : check.window === "7d" ? "weekly (7-day)" : "monthly";
   c.header("Retry-After", String(check.retryAfterSeconds));
   c.header("x-helm-ratelimit-window", check.window);
   if (check.resetAt) c.header("x-helm-ratelimit-reset", check.resetAt);
   return c.json(
     {
+      type: "error",
       error: {
         type: "hub_rate_limit_exceeded",
         window: check.window,
@@ -104,7 +115,7 @@ export function budgetExceededResponse(
         limitUsd: check.limitUsd,
         resetAt: check.resetAt,
         retryAfterSeconds: check.retryAfterSeconds,
-        message: `USD budget exceeded for ${windowLabel} window ($${check.spentUsd.toFixed(4)} / $${check.limitUsd.toFixed(2)})`,
+        message: budgetMessage(check),
       },
     },
     429,
@@ -398,10 +409,7 @@ export function proxyRoutes(ctx: HubContext): Hono<HubEnv> {
     const user = requireUser(c);
     if (user instanceof Response) return user;
 
-    if (user.allowedProviders.length > 0) {
-      const allowed = user.allowedProviders.some((p) => p === provider || p === `${kind}:${provider}` || p === `${kind}/${provider}` || p === "*");
-      if (!allowed) return c.json({ error: `provider '${provider}' is not allowed for this user` }, 403);
-    }
+    if (!vendorAllowed(user, kind, provider)) return c.json({ error: `provider '${provider}' is not allowed for this user` }, 403);
     const budgetCheck = kind === "llm" ? ctx.store.checkUserRollingBudget(user) : null;
     if (budgetCheck && !budgetCheck.allowed) {
       return budgetExceededResponse(c, budgetCheck);

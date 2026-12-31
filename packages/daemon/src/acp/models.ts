@@ -11,10 +11,11 @@ import { mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { errorMessage } from "../util/log";
+import type { HarnessAccess } from "./access";
 import { probeClaudeCliModels } from "./claude-cli";
 import { ACP_ERRORS, AcpProcess, AcpRpcError, acp, type AcpConfigOption, type AcpNewSessionResult } from "./client";
 import { probeCodexAppServerModels, withTimeout } from "./codex-app-server";
-import { findExecutable, resolveAcpLaunch, type Env } from "./presets";
+import { findExecutable, resolveAcpLaunch } from "./presets";
 
 export interface AcpModelsQuery {
   preset: AcpPreset;
@@ -24,7 +25,7 @@ export interface AcpModelsQuery {
 }
 
 export interface AcpModelRegistryOptions {
-  env: Env;
+  access: HarnessAccess;
   clientVersion: string;
   /** Hard limit for one probe (spawn → initialize → session/new). Default 20s. */
   timeoutMs?: number;
@@ -116,8 +117,7 @@ export function parseAcpModels(preset: AcpPreset, res: AcpNewSessionResult | nul
  * Throws on any failure (missing binary, sign-in needed, timeout).
  */
 export async function probeAcpModels(query: AcpModelsQuery, opts: AcpModelRegistryOptions): Promise<Parsed & { label: string }> {
-  const env: Env = { ...opts.env };
-  for (const k of Object.keys(env)) if (/^HELM_.*(TOKEN|SECRET|KEY)/.test(k)) delete env[k];
+  const { env, args } = await opts.access.launch(query.command ? undefined : query.preset);
   const timeoutMs = opts.timeoutMs ?? 20_000;
   if (!query.command) {
     if (query.preset === "codex-acp") {
@@ -126,6 +126,7 @@ export async function probeAcpModels(query: AcpModelsQuery, opts: AcpModelRegist
       if (codex) {
         return probeCodexAppServerModels({
           command: codex.path,
+          args: ["app-server", "--stdio", ...args],
           env,
           timeoutMs,
           clientVersion: opts.clientVersion,
@@ -158,7 +159,7 @@ export async function probeAcpModels(query: AcpModelsQuery, opts: AcpModelRegist
   try {
     proc = new AcpProcess({
       command: launch.command,
-      args: launch.args,
+      args: [...launch.args, ...args],
       cwd: launch.cwd,
       env,
       handlers: {

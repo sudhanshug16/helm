@@ -5,6 +5,8 @@ import { DEFAULT_FLAGSHIP_MODEL, HelmServerFrame, type HelmStreamEvent } from "@
 import { MockLlmProvider, type LlmRequest, type MockScript } from "../llm/router";
 import { CHAT_TITLE_SYSTEM } from "../agents/chat-titler";
 import { createHelmDaemon, type HelmDaemon, type HelmDaemonOptions } from "../server";
+import { HarnessAccess } from "../acp/access";
+import type { Env } from "../acp/presets";
 import { silentLogger } from "../util/log";
 import type { DaemonConfigInput } from "../config";
 
@@ -32,6 +34,9 @@ export function withInternalStub(script: MockScript, stub: InternalStub): MockSc
     return script[Math.min(n, script.length - 1)] ?? { text: "" };
   };
 }
+
+/** Harnesses run with the computer's own login: no Hub. */
+export const ownAccess = (env: Env): HarnessAccess => new HarnessAccess({ env, clientVersion: "test", logger: silentLogger });
 
 export interface TestDaemon {
   daemon: HelmDaemon;

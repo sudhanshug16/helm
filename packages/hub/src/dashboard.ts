@@ -467,7 +467,24 @@ const SCRIPT = `
     if (quota.error) html += '<div class="prov-acct-err">Quota error: ' + esc(quota.error) + "</div>";
     return html;
   }
+  function takesKeys(type) { return type === "claude" || type === "codex"; }
+  function firstKindOptions(kind) {
+    return '<option value="subscription"' + (kind === "api_key" ? "" : " selected") + '>Subscriptions first</option><option value="api_key"' + (kind === "api_key" ? " selected" : "") + ">API keys first</option>";
+  }
+  function accessOptions(access) {
+    return [["any", "Subscriptions and API keys"], ["subscription", "Subscriptions only"], ["api_key", "API keys only"]].map(function (o) {
+      return '<option value="' + o[0] + '"' + ((access || "any") === o[0] ? " selected" : "") + ">" + o[1] + "</option>";
+    }).join("");
+  }
+  function renderKeyForm(p) {
+    return '<form class="prov-foot" data-add-key="' + esc(p.id) + '">' +
+      '<input class="field" name="apiKey" type="password" autocomplete="off" required placeholder="' + (p.type === "claude" ? "Anthropic API key (sk-ant-api...)" : "OpenAI API key (sk-...)") + '">' +
+      '<input class="field" style="flex:0 1 200px" name="label" maxlength="120" placeholder="Name (optional)">' +
+      '<button type="submit" class="btn small">Add API key</button>' +
+      '<span class="muted" style="font-size:12px">The key is not shown again.</span></form>';
+  }
   function renderAccountRow(p, a) {
+    var isKey = a.kind === "api_key";
     var nowMs = Date.now();
     var inCooldown = a.cooldownUntil && Date.parse(a.cooldownUntil) > nowMs;
     var statusHtml = a.disabled
@@ -483,18 +500,19 @@ const SCRIPT = `
       '<div class="prov-acct-head">' +
         '<strong>' + esc(title) + "</strong>" +
         (a.email && a.email !== title ? '<span class="muted">' + esc(a.email) + "</span>" : "") +
+        (isKey ? '<span class="badge">API key</span>' : "") +
         (plan ? '<span class="badge accent">' + esc(plan) + "</span>" : "") +
         (a.projectId ? '<span class="mono muted" title="Cloud project">proj: ' + esc(a.projectId) + "</span>" : "") +
         statusHtml +
         '<span class="spacer"></span>' +
         '<div class="prov-acct-actions">' +
           (inCooldown ? '<button type="button" class="btn small" data-act="acct-clear-cooldown" data-prov="' + esc(p.id) + '" data-acct="' + esc(a.id) + '">Clear cooldown</button>' : "") +
-          '<button type="button" class="btn small" data-act="acct-refresh" data-prov="' + esc(p.id) + '" data-acct="' + esc(a.id) + '">Refresh token</button>' +
+          (isKey ? "" : '<button type="button" class="btn small" data-act="acct-refresh" data-prov="' + esc(p.id) + '" data-acct="' + esc(a.id) + '">Refresh token</button>') +
           '<button type="button" class="btn small" data-act="acct-toggle" data-prov="' + esc(p.id) + '" data-acct="' + esc(a.id) + '" data-disabled="' + (a.disabled ? "1" : "0") + '">' + (a.disabled ? "Enable" : "Disable") + "</button>" +
           '<button type="button" class="btn small danger" data-act="acct-delete" data-prov="' + esc(p.id) + '" data-acct="' + esc(a.id) + '">Delete</button>' +
         "</div></div>" +
       (a.lastError ? '<div class="prov-acct-err">' + esc(a.lastError) + "</div>" : "") +
-      renderQuotaBars(a.quota, p.type) +
+      (isKey ? "" : renderQuotaBars(a.quota, p.type)) +
       (a.lastUsedAt || a.quotaUpdatedAt ? '<div class="prov-qmeta">' +
         (a.lastUsedAt ? "Last used " + ago(a.lastUsedAt) : "") +
         (a.lastUsedAt && a.quotaUpdatedAt ? " · " : "") +
@@ -541,6 +559,10 @@ const SCRIPT = `
         '<input class="field" name="oauthClientId" placeholder="Custom OAuth client ID (optional — uses built-in default)" value="' + esc(cfg.oauthClientId || "") + '">' +
         '<input class="field" name="oauthClientSecret" type="password" autocomplete="off" placeholder="' + (cfg.hasOAuthClientSecret ? "Custom OAuth secret configured (leave blank to keep)" : "Custom OAuth client secret (optional)") + '">' +
         "</div>";
+    }
+    if (takesKeys(p.type)) {
+      inner += '<div class="form-row"><select class="field" name="firstKind" aria-label="Which accounts are used first" style="flex:0 1 240px">' + firstKindOptions(cfg.firstKind) + "</select>" +
+        '<span class="muted" style="font-size:12px">The other kind takes over when none of these is left.</span></div>';
     }
     if (p.type === "openai_compatible") {
       inner += '<div class="form-row">' +
@@ -596,15 +618,16 @@ const SCRIPT = `
       "</div>";
     } else {
       body += '<div class="form-row" style="justify-content:space-between;margin-bottom:4px">' +
-        '<div style="font-size:12.5px;color:var(--text-2)"><strong>Subscription accounts</strong> · ' +
+        '<div style="font-size:12.5px;color:var(--text-2)"><strong>' + (takesKeys(p.type) ? "Accounts" : "Subscription accounts") + '</strong> · ' +
           num(p.activeAccountCount != null ? p.activeAccountCount : accounts.filter(function (a) { return !a.disabled; }).length) + " active of " + num(accounts.length) +
+          (takesKeys(p.type) ? " · " + (cfg.firstKind === "api_key" ? "API keys first" : "subscriptions first") : "") +
           (p.type === "antigravity" && cfg.clientVariant ? ' · <span class="badge">' + esc(cfg.clientVariant) + "</span>" : "") +
           (p.type === "antigravity" && cfg.hasOAuthClientSecret ? ' · <span class="badge ok">OAuth client configured</span>' : "") +
         "</div></div>";
       body += accounts.length
         ? '<div class="prov-accts">' + accounts.map(function (a) { return renderAccountRow(p, a); }).join("") + "</div>"
-        : '<div class="empty" style="padding:16px">No OAuth accounts connected yet. Connect one below to start routing through /p/' + esc(p.slug) + ".</div>";
-      body += renderOAuthPanel(p);
+        : '<div class="empty" style="padding:16px">No accounts yet. Connect one below to start routing through /p/' + esc(p.slug) + ".</div>";
+      body += renderOAuthPanel(p) + (takesKeys(p.type) ? renderKeyForm(p) : "");
     }
     body += "</div>";
     return '<div class="card prov-card" data-provider-id="' + esc(p.id) + '">' + head + body + "</div>";
@@ -617,8 +640,8 @@ const SCRIPT = `
     return card("Add Provider", null, '<div class="body"><form id="create-provider" class="prov-form">' +
       '<div class="form-row">' +
         '<select class="field" name="type" data-prov-type-select="1" style="flex:0 1 240px">' +
-          '<option value="claude"' + (t === "claude" ? " selected" : "") + '>Claude (Anthropic subscription)</option>' +
-          '<option value="codex"' + (t === "codex" ? " selected" : "") + '>Codex (OpenAI subscription)</option>' +
+          '<option value="claude"' + (t === "claude" ? " selected" : "") + '>Claude (Anthropic subscriptions and API keys)</option>' +
+          '<option value="codex"' + (t === "codex" ? " selected" : "") + '>Codex (OpenAI subscriptions and API keys)</option>' +
           '<option value="antigravity"' + (t === "antigravity" ? " selected" : "") + '>Antigravity (Google / Gemini subscription)</option>' +
           '<option value="openai_compatible"' + (t === "openai_compatible" ? " selected" : "") + '>OpenAI-Compatible (API key + base URL)</option>' +
         "</select>" +
@@ -646,7 +669,7 @@ const SCRIPT = `
     var activeAccts = items.reduce(function (s, p) { return s + (p.activeAccountCount != null ? p.activeAccountCount : (p.accounts || []).filter(function (a) { return !a.disabled; }).length); }, 0);
     var html = '<div class="grid kpis">' +
       kpi("Configured providers", num(enabledProviders) + ' <span class="muted" style="font-size:15px">/ ' + num(totalProviders) + "</span>", "enabled on /p/<slug>") +
-      kpi("Subscription accounts", num(activeAccts) + ' <span class="muted" style="font-size:15px">/ ' + num(totalAccts) + "</span>", "active across OAuth pools") +
+      kpi("Accounts", num(activeAccts) + ' <span class="muted" style="font-size:15px">/ ' + num(totalAccts) + "</span>", "active in all providers") +
       "</div>";
     html += '<div class="prov-banner">' +
       '<span>Each provider exposes an explicit URL <code>' + esc(provOrigin()) + '/p/&lt;slug&gt;</code> so coding CLIs and SDKs target the exact provider directly.</span>' +
@@ -691,6 +714,7 @@ const SCRIPT = `
         '<input class="field" name="name" placeholder="Name (optional)">' +
         '<select class="field" name="role" style="flex:0 0 120px"><option value="member">member</option><option value="admin">admin</option></select>' +
         '<input class="field" name="providers" placeholder="Allowed providers (comma, blank = all)">' +
+        '<select class="field" name="accountAccess" aria-label="Accounts this user may use" style="flex:0 1 210px">' + accessOptions() + "</select>" +
       "</div>" +
       '<div class="usr-create-label">Optional initial API key (leave blank to auto-generate hk_...)</div>' +
       '<div class="form-row">' +
@@ -729,6 +753,7 @@ const SCRIPT = `
               '<label class="usr-lim-field"><span>Mo Tokens</span><input class="field" type="number" min="0" data-limit-for="' + esc(u.id) + '" value="' + esc(u.monthlyTokenLimit == null ? "" : u.monthlyTokenLimit) + '" placeholder="∞"></label>' +
             "</div>" +
             '<label class="usr-lim-field" style="margin-top:5px"><span>Allowed providers</span><input class="field" data-providers-for="' + esc(u.id) + '" value="' + esc((u.allowedProviders || []).join(", ")) + '" placeholder="all (comma-separated slugs)"></label>' +
+            '<label class="usr-lim-field" style="margin-top:5px"><span>Accounts</span><select class="field" data-access-for="' + esc(u.id) + '">' + accessOptions(u.accountAccess) + "</select></label>" +
             '<div class="usr-limits-foot"><button type="button" class="btn small" data-act="save-limit" data-user="' + esc(u.id) + '">Save limits</button></div></td>' +
           '<td class="num">' + num(tokens) + '</td><td class="num">' + usd(u.usage.estimatedCostUsd) + "</td>" +
           '<td style="white-space:nowrap"><button type="button" class="btn small ' + (u.disabled ? "" : "danger") + '" data-act="toggle-user" data-user="' + esc(u.id) + '" data-disabled="' + (u.disabled ? "1" : "0") + '">' + (u.disabled ? "Enable" : "Disable") + "</button></td></tr>";
@@ -1398,6 +1423,7 @@ const SCRIPT = `
         email: form.email.value.trim(),
         role: form.role.value,
         allowedProviders: providers,
+        accountAccess: form.accountAccess ? form.accountAccess.value : "any",
         monthlyTokenLimit: parseOptNum(form.limit.value),
         limit5hUsd: parseOptNum(form.limit5hUsd && form.limit5hUsd.value),
         limitWeeklyUsd: parseOptNum(form.limitWeeklyUsd && form.limitWeeklyUsd.value),
@@ -1468,6 +1494,16 @@ const SCRIPT = `
         toast("Provider /p/" + slug + " added");
         render();
       } catch (e) { toast(e.message); }
+    } else if (form.dataset && form.dataset.addKey) {
+      ev.preventDefault();
+      var keyBody = { apiKey: form.apiKey.value.trim() };
+      if (form.label.value.trim()) keyBody.label = form.label.value.trim();
+      form.apiKey.value = "";
+      try {
+        await api("POST", "/api/admin/providers/" + encodeURIComponent(form.dataset.addKey) + "/accounts", keyBody);
+        toast("API key added");
+        render();
+      } catch (e) { toast(e.message); }
     } else if (form.dataset && form.dataset.editProvider) {
       ev.preventDefault();
       var pid = form.dataset.editProvider;
@@ -1483,6 +1519,7 @@ const SCRIPT = `
         if (form.oauthClientId && form.oauthClientId.value.trim()) eCfg.oauthClientId = form.oauthClientId.value.trim();
         if (form.oauthClientSecret && form.oauthClientSecret.value.trim()) eCfg.oauthClientSecret = form.oauthClientSecret.value.trim();
       }
+      if (form.firstKind) eCfg.firstKind = form.firstKind.value;
       if (Object.keys(eCfg).length) patch.config = eCfg;
       try {
         await api("PATCH", "/api/admin/providers/" + encodeURIComponent(pid), patch);
@@ -1832,7 +1869,7 @@ const SCRIPT = `
         return render();
       }
       if (act === "acct-delete") {
-        if (!confirm("Remove this OAuth account from the provider pool?")) return;
+        if (!confirm("Remove this account from the provider?")) return;
         await api("DELETE", "/api/admin/providers/" + encodeURIComponent(el.dataset.prov) + "/accounts/" + encodeURIComponent(el.dataset.acct));
         toast("Account removed");
         return render();
@@ -1925,6 +1962,8 @@ const SCRIPT = `
         if (input7d) patch.limitWeeklyUsd = parseOptNum(input7d.value);
         if (inputMo) patch.limitMonthlyUsd = parseOptNum(inputMo.value);
         if (inputProv) patch.allowedProviders = parseCsvList(inputProv.value);
+        var inputAccess = document.querySelector('[data-access-for="' + uid + '"]');
+        if (inputAccess) patch.accountAccess = inputAccess.value;
         await api("PATCH", "/api/admin/users/" + encodeURIComponent(uid), patch);
         toast("Limits saved"); return render();
       }

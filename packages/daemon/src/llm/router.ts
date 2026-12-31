@@ -1,4 +1,4 @@
-import type { ModelProvider } from "@helm/protocol";
+import type { HubAgentMode, ModelProvider } from "@helm/protocol";
 import type { SecretStore } from "../secrets";
 import { estimateCostUsd, DEFAULT_PRICING, type Price } from "./pricing";
 import { AnthropicProvider } from "./providers/anthropic";
@@ -15,15 +15,25 @@ export interface LlmRouterOptions {
   fetch?: typeof fetch;
   /** Replace or add providers by id (tests register a `MockLlmProvider` as `anthropic`). */
   providers?: Partial<Record<ModelProvider | string, LlmProvider>>;
-  /**
-   * Helm Hub LLM proxy: when it returns an override for a provider, requests whose model
-   * config has no explicit `baseUrl` go to the hub proxy with the hub API key.
-   */
-  getHubProxyOverride?: (provider: HubProxiedLlmProvider) => { baseUrl: string; apiKey: string } | undefined;
+  /** Helm Hub, for requests whose model config names no `baseUrl` of its own. */
+  hub?: HubLlm;
 }
 
-/** Providers the Helm Hub LLM proxy can stand in for. */
+/** Vendors whose API Helm Hub can stand in for. */
 export type HubProxiedLlmProvider = "anthropic" | "openai" | "gemini" | "openrouter";
+export type HubLlmRoute = { ready: true; baseUrl: string; apiKey: string; unreachable?: string } | { ready: false; message: string };
+
+export interface HubLlm {
+  agentMode(): HubAgentMode;
+  /** From the Hub's last answer; `undefined` when no Hub is connected. */
+  llmRoute(provider: HubProxiedLlmProvider): HubLlmRoute | undefined;
+  /** Ask the Hub again, unless its last answer is younger than this. */
+  refreshLlm(maxAgeMs: number): Promise<void>;
+}
+
+/** The credential of one request: this computer's own, the Hub, or why there is none. */
+type Credential = { apiKey?: string | undefined; baseUrl?: string; viaHub?: boolean; missing?: string };
+
 const HUB_PROXIED: ReadonlySet<string> = new Set<HubProxiedLlmProvider>(["anthropic", "openai", "gemini", "openrouter"]);
 
 /**
@@ -57,39 +67,55 @@ export class LlmRouter {
     }
     const provider = this.providers.get(req.config.provider);
     if (!provider) throw new LlmError(`no provider registered for ${req.config.provider}`);
-    const proxy = this.hubProxy(req);
-    if (proxy) req = { ...req, config: { ...req.config, baseUrl: proxy.baseUrl } };
-    let apiKey: string | undefined = proxy?.apiKey;
-    if (!proxy) {
-      try {
-        apiKey = this.opts.secrets.resolveRef(req.config.apiKeyEnvOrRef);
-      } catch (e) {
-        throw new LlmError((e as Error).message, undefined, req.config.provider);
-      }
+    if (this.mayUseHub(req.config)) await this.opts.hub?.refreshLlm(10_000);
+    const cred = this.credential(req.config);
+    if (cred.missing) throw new LlmError(cred.missing, undefined, req.config.provider);
+    if (cred.baseUrl) req = { ...req, config: { ...req.config, baseUrl: cred.baseUrl } };
+    let res;
+    try {
+      res = await provider.complete(req, { apiKey: cred.apiKey, fetch: this.fetchImpl });
+    } catch (e) {
+      if (!cred.viaHub || req.signal?.aborted) throw e;
+      // The Hub knows better than a status code why it stopped the request.
+      await this.opts.hub?.refreshLlm(0);
+      const now = this.opts.hub?.llmRoute(req.config.provider as HubProxiedLlmProvider);
+      const reason = now?.ready ? now.unreachable : now?.message;
+      throw reason ? new LlmError(reason, undefined, req.config.provider) : e;
     }
-    const res = await provider.complete(req, { apiKey, fetch: this.fetchImpl });
     return { ...res, costUsd: estimateCostUsd(res.model || req.config.model, res.usage, this.pricing) };
   }
 
   /**
    * Whether `config` can be served without a network probe: a registered provider plus a resolvable
-   * credential (or the Hub proxy, or an `openai-compatible` base URL that may need no key).
+   * credential (its own or the Hub's, or an `openai-compatible` base URL that may need no key).
    */
   canServe(config: LlmRequest["config"]): boolean {
     if (!this.providers.has(config.provider) || config.provider === "acp") return false;
-    if (this.hubProxy({ config, system: "", messages: [], tools: [] })) return true;
     if (config.provider === "openai-compatible" && config.baseUrl) return true;
+    const cred = this.credential(config);
+    return !cred.missing && !!cred.apiKey;
+  }
+
+  /** The Hub comes into question: its kind of API, no address of its own, and no own key that goes first. */
+  private mayUseHub(config: LlmRequest["config"]): boolean {
+    const mode = this.opts.hub?.agentMode() ?? "never";
+    if (mode === "never" || config.baseUrl || !HUB_PROXIED.has(config.provider)) return false;
+    return mode === "hub_first" || !this.ownKey(config).apiKey;
+  }
+
+  private ownKey(config: LlmRequest["config"]): Credential {
     try {
-      return !!this.opts.secrets.resolveRef(config.apiKeyEnvOrRef);
-    } catch {
-      return false;
+      return { apiKey: this.opts.secrets.resolveRef(config.apiKeyEnvOrRef) };
+    } catch (e) {
+      return { missing: (e as Error).message };
     }
   }
 
-  /** Hub proxy override for this request, unless the model pins its own `baseUrl`. */
-  private hubProxy(req: LlmRequest): { baseUrl: string; apiKey: string } | undefined {
-    if (!this.opts.getHubProxyOverride || req.config.baseUrl || !HUB_PROXIED.has(req.config.provider)) return undefined;
-    return this.opts.getHubProxyOverride(req.config.provider as HubProxiedLlmProvider);
+  private credential(config: LlmRequest["config"]): Credential {
+    const own = this.ownKey(config);
+    const route = this.mayUseHub(config) ? this.opts.hub?.llmRoute(config.provider as HubProxiedLlmProvider) : undefined;
+    if (route?.ready) return { apiKey: route.apiKey, baseUrl: route.baseUrl, viaHub: true };
+    return route && !own.apiKey ? { missing: route.message } : own;
   }
 }
 

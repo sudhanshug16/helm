@@ -1,4 +1,4 @@
-import { HubIdentitySchema, HubRoleSchema } from "@helm/protocol";
+import { HubAccountAccessSchema, HubIdentitySchema, HubRoleSchema } from "@helm/protocol";
 import { Hono } from "hono";
 import { z } from "zod";
 import {
@@ -36,6 +36,7 @@ const CreateUserSchema = z.object({
   name: z.string().trim().max(120).optional(),
   role: HubRoleSchema.default("member"),
   allowedProviders: ProvidersSchema.default([]),
+  accountAccess: HubAccountAccessSchema.default("any"),
   monthlyTokenLimit: LimitSchema.default(null),
   limit5hUsd: UsdLimitSchema.default(null),
   limitWeeklyUsd: UsdLimitSchema.default(null),
@@ -48,6 +49,7 @@ const PatchUserSchema = z.object({
   name: z.string().trim().min(1).max(120).optional(),
   role: HubRoleSchema.optional(),
   allowedProviders: ProvidersSchema.optional(),
+  accountAccess: HubAccountAccessSchema.optional(),
   monthlyTokenLimit: LimitSchema.optional(),
   limit5hUsd: UsdLimitSchema.optional(),
   limitWeeklyUsd: UsdLimitSchema.optional(),
@@ -221,6 +223,7 @@ export function adminRoutes(ctx: HubContext): Hono<HubEnv> {
           name: input.name || (input.email.split("@")[0] ?? input.email),
           role: input.role,
           allowedProviders: input.allowedProviders,
+          accountAccess: input.accountAccess,
           monthlyTokenLimit: input.monthlyTokenLimit,
           limit5hUsd: input.limit5hUsd,
           limitWeeklyUsd: input.limitWeeklyUsd,

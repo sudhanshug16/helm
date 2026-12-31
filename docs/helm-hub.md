@@ -17,6 +17,24 @@ Every provider you add in Helm Hub gets its own explicit URL so there is never a
 
 ---
 
+## Agents in Helm need no setup
+
+Once a computer is connected to the Hub (**Settings → Helm Hub**), the agents Helm runs there use the Hub's accounts by themselves. Helm starts Claude Code, Codex and Gemini CLI with the Hub's address and the person's Hub key in the environment of that one process, and sends direct API calls and its own background requests the same way. It writes nothing to `~/.claude`, `~/.codex` or `~/.gemini`, and the key is never in a process's arguments.
+
+**Settings → Helm Hub → AI accounts** decides, for each computer:
+
+| Choice | What happens |
+| --- | --- |
+| Its own logins, then the Hub (default) | A harness that is signed in here uses that login. The Hub is used where there is none, or the vendor refuses it. |
+| The Hub, then its own logins | The Hub is used first, and the computer's login when the Hub cannot help. |
+| Only its own logins | The Hub's accounts are never used here. |
+
+Helm picks the provider by its type (`claude` for Claude Code and the Anthropic API, `codex` for Codex and the OpenAI API, `antigravity` for Gemini CLI and the Gemini API), the first one the person may use that is ready. When none is there, one is paused, or a budget is used up, the chat says so. Antigravity's own CLI (`agy`) and OpenCode can only be pointed at another address in their settings files, so Helm runs them with their own login only.
+
+Each pod tells the others which harnesses it can run, and by whose login (`capabilities.harnesses`).
+
+---
+
 ## Zero-cache live model discovery
 
 Helm Hub does **not** maintain a static model whitelist or require a Hub upgrade when labs launch new models:
@@ -80,9 +98,26 @@ helm hub auth agy-main
 helm hub auth claude-team --no-browser
 ```
 
+#### Company API keys
+
+A `claude` or `codex` provider holds Anthropic or OpenAI API keys next to its subscriptions, behind the same address. Add them in the Dashboard, or:
+
+```sh
+helm hub add-key claude-team --label "Company"      # asks for the key; or pipe it in
+helm hub provider first claude-team api_key         # used first: subscription (default) or api_key
+helm hub user accounts dev@example.com api_key      # may use: any (default), subscription or api_key
+```
+
+- The kind that is used first serves every request until none of its accounts is left; then the other kind takes over.
+- A user who may use only one kind never gets the other. Moving everybody to API keys changes nothing on their computers. It also covers the Hub's own vendor keys behind `/proxy/llm`.
+- Usage, budgets, failover and pauses are the same for both. With a key, the request goes to the public API as the client wrote it, without the headers and changes a subscription needs, and model lists come from the public API.
+- A key is never shown again after it was saved.
+
 > **Antigravity OAuth defaults:** Antigravity ships with built-in Consumer and Unified desktop OAuth defaults (zero setup). If you ever need custom Google OAuth client credentials, pass `--client-id` / `--client-secret` on `helm hub provider add antigravity`, edit the provider in the Dashboard, or set `HELM_HUB_ANTIGRAVITY_CLIENT_ID` / `HELM_HUB_ANTIGRAVITY_CLIENT_SECRET` on the Hub server.
 
 ### 3. Configure local coding CLIs (`helm hub setup`)
+
+Only for CLIs you start yourself, outside Helm. Agents in Helm do not need it.
 
 Configure one tool, all detected tools, or preview changes first with `--dry-run`:
 
@@ -122,6 +157,7 @@ helm hub unsetup all
 
 In **Hub Dashboard → Users & keys**, admins can set per-user spend guardrails:
 
+- **Accounts** — subscriptions and API keys, or only one of them
 - **5-hour rolling USD limit (`limit5hUsd`)** — matches subscription 5-hour windows
 - **Weekly (7-day) rolling USD limit (`limitWeeklyUsd`)** — matches weekly subscription caps
 - **Optional monthly USD limit (`limitMonthlyUsd`)** & legacy monthly token limit

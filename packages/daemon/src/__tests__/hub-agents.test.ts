@@ -1,0 +1,259 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { ACP_DEFAULT_MODEL, DEFAULT_FLAGSHIP_MODEL, type AcpPreset, type HubAccountKind, type HubConfigPatch } from "@helm/protocol";
+import { chmodSync, mkdirSync, mkdtempSync, existsSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+// A real Helm Hub, imported by path so the daemon keeps no package dependency on @helm/hub.
+import { createHubServer } from "../../../hub/src/server";
+import { LlmRouter } from "../llm/router";
+import { cleanupDirs, startDaemon, until } from "./helpers";
+
+/**
+ * Agents use the Hub's accounts with no login of their own: a real Hub in this process, fake vendors behind it, and
+ * fake CLIs that log what Helm gave them.
+ */
+
+const cleanups: (() => Promise<unknown> | unknown)[] = [];
+afterEach(async () => {
+  while (cleanups.length) await cleanups.pop()?.();
+  cleanupDirs();
+});
+
+type Cli = "claude" | "codex" | "gemini";
+type Login = "ok" | "expired" | "moved";
+const PRESET: Record<Cli, Exclude<AcpPreset, "custom">> = { claude: "claude-acp", codex: "codex-acp", gemini: "gemini-acp" };
+const TYPE = { claude: "claude", codex: "codex", gemini: "antigravity" } as const;
+interface Seen { cli: Cli; what: string; args: string[]; env: Record<string, string>; stdin: string; params?: any }
+
+const sse = (events: { type: string; [more: string]: unknown }[]) =>
+  new Response(events.map((e) => `event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
+
+/** What the vendors answer: which account paid. */
+function vendor(req: Request): Response {
+  const key = `${req.headers.get("x-api-key") ?? ""} ${req.headers.get("authorization") ?? ""}`;
+  const text = `paid by ${key.includes("sk-") ? "API key" : "subscription"}`;
+  const usage = { input_tokens: 1000, output_tokens: 100 };
+  const path = new URL(req.url).pathname;
+  if (path.includes("messages")) {
+    return sse([
+      { type: "message_start", message: { id: "m", type: "message", role: "assistant", model: "claude-sonnet-5-5", content: [], usage } },
+      { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } },
+      { type: "content_block_delta", index: 0, delta: { type: "text_delta", text } },
+      { type: "content_block_stop", index: 0 },
+      { type: "message_delta", delta: { stop_reason: "end_turn" }, usage },
+      { type: "message_stop" },
+    ]);
+  }
+  if (path.includes("responses")) return sse([{ type: "response.completed", response: { id: "r", model: "gpt-6.3-astra", output: [{ type: "message", content: [{ type: "output_text", text }] }], usage } }]);
+  return Response.json({ response: { candidates: [{ content: { role: "model", parts: [{ text }] }, finishReason: "STOP" }], usageMetadata: { promptTokenCount: 1000, candidatesTokenCount: 100 } } });
+}
+
+async function setup(opts: { accounts?: Cli[]; logins?: Partial<Record<Cli, Login>>; connect?: boolean; probeHarnesses?: boolean } = {}) {
+  const work = mkdtempSync(join(tmpdir(), "helm-hub-agents-"));
+  cleanups.push(() => rmSync(work, { recursive: true, force: true }));
+  const [bin, home, log] = [join(work, "bin"), join(work, "home"), join(work, "cli.log")];
+  mkdirSync(bin);
+  mkdirSync(home);
+  for (const cli of Object.keys(PRESET)) {
+    writeFileSync(join(bin, cli), `#!/bin/sh\nexec "${process.execPath}" "${join(import.meta.dir, "fixtures", "fake-hub-clis.ts")}" ${cli} "$@"\n`);
+    chmodSync(join(bin, cli), 0o755);
+  }
+  const login = (cli: Cli, state: Login) => writeFileSync(join(home, `${cli}-login`), state);
+  for (const [cli, state] of Object.entries(opts.logins ?? {})) login(cli as Cli, state);
+
+  const hub = createHubServer({
+    dataDir: join(work, "hub"), env: {}, log: () => {}, fetch: async (req) => vendor(req),
+    upstreamBases: { anthropic: "http://anthropic.fake", openai: "http://openai.fake" },
+  });
+  hub.listen(0);
+  cleanups.push(() => hub.close());
+  const admin = async (method: string, path: string, body?: unknown) => {
+    const res = await fetch(`${hub.ctx.publicUrl}${path}`, { method, headers: { authorization: `Bearer ${hub.adminKey}`, "content-type": "application/json" }, ...(body ? { body: JSON.stringify(body) } : {}) });
+    expect(res.status).toBeLessThan(300);
+    return (await res.json()) as any;
+  };
+  const created = await admin("POST", "/api/admin/users", { email: "m@example.com" });
+  const [userId, key] = [created.user.id as string, created.apiKey.key as string];
+  for (const cli of opts.accounts ?? (["claude", "codex", "gemini"] as const)) {
+    const p = hub.store.createProvider({ slug: `team-${cli}`, name: cli, type: TYPE[cli] });
+    hub.store.createProviderAccount({ providerId: p.id, label: "seat", email: "seat@example.com", accountId: "acct", projectId: "proj", accessToken: "oauth_seat", expiresAt: new Date(Date.now() + 86_400_000).toISOString() });
+  }
+
+  const t = await startDaemon({
+    env: { PATH: bin, HOME: home, FAKE_CLI_LOG: log, HUB_KEY: key, HELM_TOKEN: "must-not-leak" },
+    probeHarnesses: opts.probeHarnesses ?? false,
+  });
+  cleanups.push(() => t.stop());
+  const configure = (config: HubConfigPatch) => t.rpc("hub.configure", { config });
+  if (opts.connect !== false) expect((await configure({ url: hub.ctx.publicUrl, apiKeyRef: "env:HUB_KEY", enabled: true })).connected).toBe(true);
+
+  const chats = new Map<string, Cli>();
+  const thread = (cli: Cli) => {
+    const { id } = t.daemon.core.createThread({ roleId: t.daemon.core.getDefaultRoleId()!, kind: "side_chat", title: cli });
+    chats.set(id, cli);
+    return id;
+  };
+  /** One turn: what the chat shows. */
+  const say = async (threadId: string, content: string) => {
+    const helm = t.daemon.core.getRole(t.daemon.core.getDefaultRoleId()!)!;
+    t.daemon.core.upsertRole({ id: helm.id, role: { ...helm, modelConfig: { provider: "acp", model: ACP_DEFAULT_MODEL, acpPreset: PRESET[chats.get(threadId)!], acpCwd: work } } });
+    const { runId } = await t.rpc("threads.send", { threadId, content });
+    const run = await t.daemon.runtime.waitForRun(runId);
+    const replies = t.daemon.core.threads.transcript(threadId).filter((m) => m.runId === runId && m.authorType === "agent");
+    return { status: run.status, error: run.error, replies: replies.map((m) => m.content) };
+  };
+  const seen = (cli?: Cli) => (existsSync(log) ? readFileSync(log, "utf8").trim().split("\n").map((l) => JSON.parse(l) as Seen) : []).filter((s) => !cli || s.cli === cli);
+  const turns = (cli: Cli) => seen(cli).filter((s) => s.what === "turn");
+  const allow = (accountAccess: "any" | HubAccountKind) => admin("PATCH", `/api/admin/users/${userId}`, { accountAccess });
+  /** Forget the Hub's last answer, as ten seconds would. */
+  const later = () => t.daemon.hubClient.refreshLlm(0);
+  return { t, hub, home, key, userId, admin, allow, configure, thread, say, seen, turns, login, later };
+}
+
+describe("agents on the Hub's accounts", () => {
+  test("no login: every harness runs with the Hub, given only to its own process", async () => {
+    const s = await setup();
+    for (const cli of ["claude", "codex", "gemini"] as const) expect(await s.say(s.thread(cli), "hello")).toEqual({ status: "completed", error: undefined, replies: ["paid by subscription"] });
+
+    const url = s.hub.ctx.publicUrl;
+    const [claude, codex, gemini] = [s.turns("claude")[0]!, s.turns("codex")[0]!, s.turns("gemini")[0]!];
+    expect(claude.env).toMatchObject({ ANTHROPIC_BASE_URL: `${url}/p/team-claude`, ANTHROPIC_AUTH_TOKEN: s.key, CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST: "1" });
+    expect(codex.args.join(" ")).toContain(`base_url="${url}/p/team-codex/v1"`);
+    expect(codex.env.HELM_CODEX_HUB_TOKEN).toBe(s.key);
+    expect(gemini.env).toMatchObject({ GOOGLE_GEMINI_BASE_URL: `${url}/p/team-gemini`, GEMINI_API_KEY: s.key });
+    for (const c of s.seen()) {
+      // Other users of the computer can read a process's arguments, not its environment.
+      expect(c.args.join(" ")).not.toContain(s.key);
+      expect(JSON.stringify(c.env)).not.toContain("must-not-leak");
+    }
+    for (const own of [".claude", ".claude.json", ".codex", ".gemini"]) expect(existsSync(join(s.home, own))).toBe(false);
+
+    // Everybody to API keys: nothing changes on the computer, not even in a running chat.
+    await s.admin("POST", "/api/admin/providers/team-claude/accounts", { apiKey: "sk-ant-api03-company" });
+    await s.admin("POST", "/api/admin/providers/team-codex/accounts", { apiKey: "sk-proj-company" });
+    await s.allow("api_key");
+    await s.later();
+    expect((await s.say(s.thread("claude"), "again")).replies).toEqual(["paid by API key"]);
+    expect((await s.say(s.thread("codex"), "again")).replies).toEqual(["paid by API key"]);
+  }, 30_000);
+
+  test("internal requests, model lists and direct API calls use it too", async () => {
+    const s = await setup();
+    for (const patch of [{ mode: "codex", model: "gpt-6.3-astra" }, { mode: "acp", model: ACP_DEFAULT_MODEL, acpPreset: "gemini-acp" }] as const) {
+      s.t.daemon.runtime.setInternalModel({ ...patch, fallback: false });
+      expect((await s.t.daemon.runtime.complete({ purpose: "test", system: "Be brief.", user: "hi" })).text).toBe("paid by subscription");
+    }
+    expect((await s.t.daemon.acpModels.get({ preset: "codex-acp" })).models.map((m) => m.id)).toContain("gpt-6.3-astra");
+
+    const router = new LlmRouter({ secrets: s.t.daemon.secrets, hub: s.t.daemon.hubClient });
+    const ask = () => router.complete({ system: "Be brief.", messages: [{ role: "user", content: [{ type: "text", text: "hi" }] }], tools: [], config: DEFAULT_FLAGSHIP_MODEL });
+    expect(router.canServe(DEFAULT_FLAGSHIP_MODEL)).toBe(true);
+    expect((await ask()).content).toEqual([{ type: "text", text: "paid by subscription" }]);
+    s.hub.store.updateUser(s.userId, { limit5hUsd: 0 });
+    await expect(ask()).rejects.toThrow("Your 5-hour budget on the Hub is used up");
+    await s.configure({ agentMode: "never" });
+    expect(router.canServe(DEFAULT_FLAGSHIP_MODEL)).toBe(false);
+  }, 30_000);
+
+  test("the computer's own login goes first, unless this computer prefers the Hub or never uses it", async () => {
+    const s = await setup({ logins: { claude: "ok", codex: "ok" } });
+    for (const cli of ["claude", "codex"] as const) expect((await s.say(s.thread(cli), "hi")).replies).toEqual([`${cli} with its own login`]);
+    expect(s.turns("claude")[0]!.env.ANTHROPIC_BASE_URL).toBeUndefined();
+    expect(JSON.stringify(s.seen())).not.toContain("team-claude");
+
+    const status = await s.configure({ agentMode: "hub_first" });
+    expect(status.config.agentMode).toBe("hub_first");
+    // Only for this computer: what the other pods get does not carry it.
+    expect(JSON.stringify(s.t.daemon.core.settings.get("integration.hub", {}))).not.toContain("agentMode");
+    for (const cli of ["claude", "codex"] as const) expect((await s.say(s.thread(cli), "hi")).replies).toEqual(["paid by subscription"]);
+    // The Hub cannot help: back to the own login.
+    s.hub.store.updateProvider("team-claude", { enabled: false });
+    await s.later();
+    expect((await s.say(s.thread("claude"), "hi")).replies).toEqual(["claude with its own login"]);
+
+    await s.configure({ agentMode: "never" });
+    expect((await s.say(s.thread("codex"), "hi")).replies).toEqual(["codex with its own login"]);
+    expect((await s.say(s.thread("gemini"), "hi")).status).toBe("failed");
+  }, 30_000);
+
+  test("a login the vendor refuses: the same turn goes on with the Hub", async () => {
+    const s = await setup({ logins: { claude: "expired", codex: "expired" } });
+    for (const cli of ["claude", "codex"] as const) {
+      const id = s.thread(cli);
+      expect(await s.say(id, "first")).toEqual({ status: "completed", error: undefined, replies: ["paid by subscription"] });
+      expect(s.turns(cli)).toHaveLength(2);
+      // Known by now: not tried again.
+      expect((await s.say(id, "second")).replies).toEqual(["paid by subscription"]);
+      expect(s.turns(cli)).toHaveLength(3);
+    }
+  }, 30_000);
+
+  test("a chat that changes logins starts a new session with everything said so far", async () => {
+    const s = await setup({ logins: { claude: "ok", codex: "ok" } });
+    const ids = { claude: s.thread("claude"), codex: s.thread("codex") };
+    for (const cli of ["claude", "codex"] as const) await s.say(ids[cli], "the word is plum");
+    await s.configure({ agentMode: "hub_first" });
+    for (const cli of ["claude", "codex"] as const) {
+      expect((await s.say(ids[cli], "which word?")).replies).toEqual(["paid by subscription"]);
+      const last = s.turns(cli).at(-1)!;
+      expect(last.stdin).toContain("the word is plum");
+      expect(last.stdin).toContain("which word?");
+      // Same login again: now it goes on where it was.
+      await s.say(ids[cli], "sure?");
+      expect(s.turns(cli).at(-1)!.stdin).not.toContain("the word is plum");
+    }
+    expect(s.turns("claude")[1]!.args).not.toContain("--resume");
+    expect(s.turns("claude")[2]!.args).toContain("--resume");
+    expect(s.seen("codex").filter((c) => c.what === "thread/resume")).toEqual([]);
+  }, 30_000);
+
+  test("history of another account that this one cannot read does not break the chat", async () => {
+    const s = await setup({ logins: { claude: "ok", codex: "ok" } });
+    for (const cli of ["claude", "codex"] as const) {
+      const id = s.thread(cli);
+      await s.say(id, "the word is plum");
+      // Somebody signed in to another account in a terminal.
+      s.login(cli, "moved");
+      expect(await s.say(id, "which word?")).toEqual({ status: "completed", error: undefined, replies: [`${cli} with its own login`] });
+      expect(s.turns(cli)).toHaveLength(3);
+      expect(s.turns(cli)[2]!.stdin).toContain("the word is plum");
+    }
+  }, 30_000);
+
+  test("why the Hub cannot help is said in the chat", async () => {
+    const s = await setup({ accounts: ["claude", "codex"] });
+    const fails = async (cli: Cli) => {
+      const r = await s.say(s.thread(cli), "hi");
+      expect(r.status).toBe("failed");
+      return r.error!;
+    };
+    expect(await fails("gemini")).toBe("Your Hub has no Antigravity for you. Whoever runs the Hub can add it.");
+    // Paused and used up after the last answer: the Hub refuses the request itself.
+    s.hub.store.updateProvider("team-claude", { enabled: false });
+    expect(await fails("claude")).toBe("Claude is paused on your Hub.");
+    s.hub.store.updateUser(s.userId, { limit5hUsd: 0 });
+    expect(await fails("codex")).toStartWith("Your 5-hour budget on the Hub is used up ($0.00 of $0.00).");
+    await s.later();
+    const before = s.turns("codex").length;
+    expect(await fails("codex")).toStartWith("Your 5-hour budget on the Hub is used up");
+    expect(s.turns("codex")).toHaveLength(before);
+    s.hub.store.updateUser(s.userId, { limit5hUsd: null });
+    s.hub.store.updateProvider("team-claude", { enabled: true });
+    await s.later();
+    await s.hub.close();
+    for (const cli of ["claude", "codex"] as const) expect(await fails(cli)).toBe("Helm Hub cannot be reached right now.");
+  }, 30_000);
+
+  test("the pod tells the others which harnesses it can run, and by whose login", async () => {
+    const s = await setup({ logins: { claude: "ok" }, accounts: ["codex"], connect: false, probeHarnesses: true });
+    const listed = () => s.t.daemon.core.listPods().pods.find((p) => p.id === s.t.daemon.core.podId)!.capabilities.harnesses;
+    await until(() => listed().length === 1);
+    expect(listed()).toEqual([{ preset: "claude-acp", via: "own" }]);
+    await s.configure({ url: s.hub.ctx.publicUrl, apiKeyRef: "env:HUB_KEY", enabled: true });
+    await until(() => listed().length === 2);
+    expect(listed()).toEqual([{ preset: "claude-acp", via: "own" }, { preset: "codex-acp", via: "hub" }]);
+    s.hub.store.updateProvider("team-codex", { enabled: false });
+    await s.later();
+    await until(() => listed().length === 1);
+  }, 30_000);
+});

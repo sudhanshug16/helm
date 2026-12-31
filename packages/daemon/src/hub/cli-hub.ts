@@ -4,7 +4,8 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
-import { HUB_SETTING_KEY } from "@helm/protocol";
+import { Writable } from "node:stream";
+import { HUB_API_KEY_PROVIDER_TYPES, HUB_SETTING_KEY, HubAccountAccessSchema, HubAccountKindSchema, type HubAccountKind } from "@helm/protocol";
 import { HELMD_VERSION, httpUrl, localConnectHost, resolveConfig, writePrivateJson } from "../config";
 import { SecretStore } from "../secrets";
 import {
@@ -107,6 +108,7 @@ Hub subcommands:
   helm hub providers [--stats]          List /p/<slug> providers (or live quota stats with --stats)
   helm hub provider add <type> <slug>   Create a provider (claude|codex|antigravity|openai_compatible)
   helm hub auth <slug> [--label <lbl>]  Connect an OAuth subscription account via browser loopback
+  helm hub add-key <slug>               Add a company API key to a claude or codex provider
   helm hub setup [tool|all]             Configure claude, codex, antigravity (agy), or openai
   helm hub unsetup [tool|all]           Restore local coding CLI configs cleanly
 
@@ -144,6 +146,12 @@ Usage:
                         [--name <name>] [--base-url <url>] [--api-key <key>]
                         [--models m1,m2] [--variant consumer|unified]
   helm hub auth <slug> [--label <label>] [--variant consumer|unified] [--no-browser]
+  helm hub add-key <slug> [--label <label>]
+                        Asks for an Anthropic or OpenAI API key (or reads it from a pipe)
+  helm hub provider first <slug> <subscription|api_key>
+                        Which accounts of a claude or codex provider are used first
+  helm hub user accounts <email> <any|subscription|api_key>
+                        Which accounts a user's requests may use
   helm hub setup [claude|codex|antigravity|openai|all]
                  [--provider <slug>] [--no-shell] [--dry-run]
   helm hub unsetup [claude|codex|antigravity|openai|all] [--dry-run]
@@ -174,6 +182,8 @@ export interface HubCliDeps {
   which?: (cmd: string) => string | null;
   openBrowser?: (url: string) => Promise<boolean> | boolean;
   promptLine?: (prompt: string) => Promise<string>;
+  /** Asks without showing what is typed. */
+  promptSecret?: (prompt: string) => Promise<string>;
   oauthTimeoutMs?: number;
   /** Override local daemon URL for testing daemon sync / fallback; pass null to disable local daemon access. */
   daemonUrl?: string | null;
@@ -279,6 +289,7 @@ interface HubProviderStatsItem {
   enabled: boolean;
   accounts: Array<{
     id: string;
+    kind?: HubAccountKind;
     label?: string;
     email?: string | null;
     planType?: string | null;
@@ -745,6 +756,21 @@ async function defaultPromptLine(prompt: string): Promise<string> {
   }
 }
 
+async function defaultPromptSecret(prompt: string): Promise<string> {
+  if (!process.stdin.isTTY) return (await Bun.stdin.text()).trim();
+  process.stdout.write(prompt);
+  const rl = createInterface({ input: process.stdin, output: new Writable({ write: (_chunk, _enc, done) => done() }), terminal: true });
+  try {
+    return await new Promise<string>((resolve) => {
+      rl.once("line", (answer) => resolve(answer.trim()));
+      rl.once("close", () => resolve(""));
+    });
+  } finally {
+    rl.close();
+    process.stdout.write("\n");
+  }
+}
+
 function constantTimeEqual(a: string, b: string): boolean {
   const bufA = Buffer.from(a);
   const bufB = Buffer.from(b);
@@ -1032,12 +1058,12 @@ async function cmdProviders(args: string[], deps: HubCliDeps, out: (s: string) =
       const activeCount = p.accounts.filter((a) => !a.disabled).length;
       out(`${p.slug} (${p.name}) · ${p.type} · ${p.enabled ? "enabled" : "disabled"} · ${activeCount}/${p.accounts.length} active · ${creds.url}/p/${p.slug}`);
       if (p.accounts.length === 0) {
-        out("  (no OAuth accounts connected)");
+        out("  (no accounts yet)");
         continue;
       }
       for (const acct of p.accounts) {
         const who = acct.email || acct.label || acct.id;
-        const plan = acct.planType ? ` (${acct.planType})` : "";
+        const plan = acct.kind === "api_key" ? " (API key)" : acct.planType ? ` (${acct.planType})` : "";
         const status = acct.disabled ? "disabled" : "active";
         out(`  • ${who}${plan} [${status}]`);
         const windows = acct.quota?.windows ?? [];
@@ -1096,8 +1122,16 @@ async function cmdProvider(args: string[], deps: HubCliDeps, out: (s: string) =>
   if (sub === "list" || sub === "ls") {
     return cmdProviders(args.slice(1), deps, out);
   }
+  if (sub === "first") {
+    const [slug, rawKind] = args.slice(1);
+    const kind = HubAccountKindSchema.safeParse(rawKind);
+    if (!slug || !kind.success) throw new Error("Usage: helm hub provider first <slug> <subscription|api_key>");
+    await adminRequest(deps, "PATCH", `/api/admin/providers/${encodeURIComponent(slug)}`, { config: { firstKind: kind.data } });
+    out(`'${slug}' now uses ${kind.data === "api_key" ? "API keys" : "subscriptions"} first`);
+    return 0;
+  }
   if (sub !== "add") {
-    throw new Error(`Unknown provider subcommand '${sub}'. Expected 'add' or 'list'.`);
+    throw new Error(`Unknown provider subcommand '${sub}'. Expected 'add', 'first' or 'list'.`);
   }
 
   const { positional, flags } = parseArgs(args.slice(1));
@@ -1138,6 +1172,9 @@ async function cmdProvider(args: string[], deps: HubCliDeps, out: (s: string) =>
   if (type === "openai_compatible" && !baseUrl) {
     throw new Error("openai_compatible provider requires --base-url <url>.");
   }
+  if (apiKey && type !== "openai_compatible") {
+    throw new Error(`--api-key is only for openai_compatible providers. Create '${slug}' without it, then run 'helm hub add-key ${slug}'.`);
+  }
   if (variant && variant !== "consumer" && variant !== "unified") {
     throw new Error(`Invalid --variant '${variant}'. Expected 'consumer' or 'unified'.`);
   }
@@ -1172,8 +1209,45 @@ async function cmdProvider(args: string[], deps: HubCliDeps, out: (s: string) =>
   out(`Created provider '${provider.slug}' (${provider.type})`);
   out(`  Endpoint: ${providerEndpoint(creds.url, provider)}`);
   if (type !== "openai_compatible") {
-    out(`  Next:     helm hub auth ${provider.slug}`);
+    out(`  Next:     helm hub auth ${provider.slug}${HUB_API_KEY_PROVIDER_TYPES.includes(type) ? ` (subscription) or helm hub add-key ${provider.slug} (API key)` : ""}`);
   }
+  return 0;
+}
+
+/** One request with the admin key (or an admin's own key). */
+async function adminRequest<T>(deps: HubCliDeps, method: string, path: string, body?: unknown): Promise<T> {
+  const creds = await loadHubCliCredentials(deps);
+  if (!creds) throw new Error("Not logged in to Helm Hub. Run 'helm hub login --url <url> --key <key>' first.");
+  const fetchImpl = deps.fetch ?? globalThis.fetch.bind(globalThis);
+  return (await hubRequest<T>(creds.url, path, { method, key: creds.adminKey ?? creds.apiKey!, body, fetchImpl })).data;
+}
+
+async function cmdAddKey(args: string[], deps: HubCliDeps, out: (s: string) => void): Promise<number> {
+  const { positional, flags } = parseArgs(args);
+  const [slug, extra] = positional;
+  // A key among the arguments would end up in the shell's history and in every process list.
+  if (extra || flags["--api-key"] || flags["--key"]) throw new Error("Do not put the API key on the command line. Run 'helm hub add-key <slug>' and paste it when asked, or pipe it in.");
+  if (!slug || boolFlag(flags, "--help")) {
+    out("Usage: helm hub add-key <slug> [--label <label>]");
+    return slug || boolFlag(flags, "--help") ? 0 : 1;
+  }
+  const label = stringFlag(flags, "--label");
+  const apiKey = await (deps.promptSecret ?? defaultPromptSecret)(`API key for '${slug}' (not shown): `);
+  if (!apiKey) throw new Error("No API key given.");
+  const { account } = await adminRequest<OAuthCompleteResponse>(deps, "POST", `/api/admin/providers/${encodeURIComponent(slug)}/accounts`, { apiKey, ...(label ? { label } : {}) });
+  out(`Added API key '${account?.label ?? "API key"}' to '${slug}'. It is not shown again.`);
+  return 0;
+}
+
+async function cmdUser(args: string[], deps: HubCliDeps, out: (s: string) => void): Promise<number> {
+  const [sub, email, rawAccess] = args;
+  const access = HubAccountAccessSchema.safeParse(rawAccess);
+  if (sub !== "accounts" || !email || !access.success) throw new Error("Usage: helm hub user accounts <email> <any|subscription|api_key>");
+  const { users } = await adminRequest<{ users: { id: string; email: string }[] }>(deps, "GET", "/api/admin/users");
+  const user = users.find((u) => u.email.toLowerCase() === email.toLowerCase());
+  if (!user) throw new Error(`No user with the email '${email}' on this Hub.`);
+  await adminRequest(deps, "PATCH", `/api/admin/users/${encodeURIComponent(user.id)}`, { accountAccess: access.data });
+  out(`${user.email} may now use ${{ any: "subscriptions and API keys", subscription: "subscriptions only", api_key: "API keys only" }[access.data]}`);
   return 0;
 }
 
@@ -1451,6 +1525,10 @@ export async function runHubCli(args: string[], deps: HubCliDeps = {}): Promise<
         return await cmdProvider(args.slice(1), deps, out);
       case "auth":
         return await cmdAuth(args.slice(1), deps, out);
+      case "add-key":
+        return await cmdAddKey(args.slice(1), deps, out);
+      case "user":
+        return await cmdUser(args.slice(1), deps, out);
       case "setup":
         return await cmdSetup(args.slice(1), deps, out);
       case "unsetup":

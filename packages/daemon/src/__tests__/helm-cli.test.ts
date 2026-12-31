@@ -3,6 +3,8 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, 
 import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+// A real Helm Hub, imported by path so the daemon keeps no package dependency on @helm/hub.
+import { createHubServer } from "../../../hub/src/server";
 import { HELMD_VERSION } from "../config";
 import {
   hubCliCredentialsPath,
@@ -1130,4 +1132,34 @@ describe("helm hub CLI end-to-end against fake Hub server", () => {
     expect(status.stdout).toContain(`Helm Hub: ${hub.url}`);
     expect(status.stdout).toContain("Alice <alice@acme.com>");
   });
+});
+
+test("helm hub adds API keys, picks the kind used first and sets a user's accounts on a real Hub", async () => {
+  const home = makeTempHome();
+  const hub = createHubServer({ dataDir: join(home, "hub"), env: {}, log: () => {}, fetch: async () => Response.json({}) });
+  hub.listen(0);
+  cleanups.push(() => void hub.close());
+  const { run } = makeCliRunner(home, { env: { HOME: home, HELM_HUB_URL: hub.ctx.publicUrl, HELM_HUB_ADMIN_KEY: hub.adminKey } });
+  const key = "sk-ant-api03-company-key";
+  const user = hub.store.createUser({ email: "dev@example.com", name: "Dev", role: "member", allowedProviders: [], monthlyTokenLimit: null });
+
+  // A key on the command line would stay in the shell's history.
+  expect((await run(["provider", "add", "claude", "team", "--api-key", key])).stderr).toContain("helm hub add-key team");
+  expect((await run(["provider", "add", "claude", "team"])).stdout).toContain("helm hub add-key team (API key)");
+  expect((await run(["add-key", "team", key])).stderr).toContain("Do not put the API key on the command line");
+  expect(hub.store.listProviderAccounts(hub.store.getProvider("team")!.id)).toEqual([]);
+
+  const added = await run(["add-key", "team", "--label", "Company"], { promptSecret: async () => key });
+  expect(added).toMatchObject({ code: 0, stdout: "Added API key 'Company' to 'team'. It is not shown again." });
+  expect(hub.store.listProviderAccounts(hub.store.getProvider("team")!.id)).toMatchObject([{ kind: "api_key", label: "Company", accessToken: key }]);
+  const stats = await run(["providers", "--stats"]);
+  expect(stats.stdout).toContain("Company (API key) [active]");
+  expect(stats.stdout).not.toContain(key);
+
+  expect((await run(["provider", "first", "team", "api_key"])).code).toBe(0);
+  expect(hub.store.getProvider("team")!.config.firstKind).toBe("api_key");
+  expect((await run(["provider", "first", "team", "both"])).code).toBe(1);
+  expect((await run(["user", "accounts", "Dev@example.com", "api_key"])).stdout).toBe("dev@example.com may now use API keys only");
+  expect(hub.store.getUser(user.id)!.accountAccess).toBe("api_key");
+  expect((await run(["user", "accounts", "nobody@example.com", "any"])).stderr).toContain("No user with the email");
 });

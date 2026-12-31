@@ -35,7 +35,7 @@ describe("Hub contracts", () => {
       url: "",
       apiKeyRef: "secret:hub_api_key",
       enabled: false,
-      proxyLlm: false,
+      agentMode: "own_first",
       proxyDictation: false,
       syncIntervalSec: 30,
       eventPollIntervalSec: 10,
@@ -47,8 +47,8 @@ describe("Hub contracts", () => {
 
   test("mergeHubConfig applies patches and clears deviceId with null", () => {
     const base = HubConfigSchema.parse({ url: "https://hub.example.com", deviceId: "dev-1" });
-    const merged = mergeHubConfig(base, { enabled: true, proxyLlm: true });
-    expect(merged).toMatchObject({ url: "https://hub.example.com", enabled: true, proxyLlm: true, deviceId: "dev-1" });
+    const merged = mergeHubConfig(base, { enabled: true, agentMode: "never" });
+    expect(merged).toMatchObject({ url: "https://hub.example.com", enabled: true, agentMode: "never", deviceId: "dev-1" });
     expect(mergeHubConfig(merged, { deviceId: null }).deviceId).toBeUndefined();
   });
 

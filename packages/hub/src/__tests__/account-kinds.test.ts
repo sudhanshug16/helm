@@ -1,0 +1,251 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { HubProviderListSchema } from "@helm/protocol";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { createHubServer, type HubServerOptions } from "../server";
+import { call, createUser, type Json } from "./helpers";
+
+/** Subscriptions and company API keys behind the same `/p/<slug>` address. */
+
+const cleanups: (() => Promise<void> | void)[] = [];
+afterEach(async () => {
+  while (cleanups.length) await cleanups.pop()?.();
+});
+
+const ANTHROPIC_KEY = "sk-ant-api03-company-key";
+const OPENAI_KEY = "sk-proj-company-key";
+
+interface Seen { url: string; headers: Headers; body: Json }
+
+function setup(answer: (seen: Seen) => Response | undefined = () => undefined, opts: Partial<HubServerOptions> = {}) {
+  const seen: Seen[] = [];
+  const dir = mkdtempSync(join(tmpdir(), "helm-hub-kinds-"));
+  const hub = createHubServer({
+    dataDir: dir,
+    env: {},
+    log: () => {},
+    upstreamBases: { anthropic: "http://anthropic.fake", openai: "http://openai.fake" },
+    fetch: async (req) => {
+      const text = await req.text();
+      const s = { url: req.url, headers: req.headers, body: (text ? JSON.parse(text) : {}) as Json };
+      seen.push(s);
+      return answer(s) ?? Response.json({ id: "x", model: "claude-sonnet-4-6", usage: { input_tokens: 1000, output_tokens: 100 } });
+    },
+    ...opts,
+  });
+  cleanups.push(async () => { await hub.close(); rmSync(dir, { recursive: true, force: true }); });
+  const provider = (type: "claude" | "codex", firstKind?: "subscription" | "api_key") =>
+    hub.store.createProvider({ slug: type, name: type, type, ...(firstKind ? { config: { firstKind } } : {}) });
+  const subscription = (providerId: string, accessToken = "oauth_token") =>
+    hub.store.createProviderAccount({ providerId, label: "seat", email: `${accessToken}@example.com`, accountId: accessToken, accessToken });
+  const addKey = (slug: string, apiKey: string, label?: string) =>
+    call(hub, "POST", `/api/admin/providers/${slug}/accounts`, { key: hub.adminKey, body: { apiKey, ...(label ? { label } : {}) } });
+  const access = async (key: string) => HubProviderListSchema.parse((await call(hub, "GET", "/api/providers", { key })).json);
+  return { hub, seen, provider, subscription, addKey, access };
+}
+
+/** What Claude Code sends when its address is the Hub. */
+const CLAUDE_CODE = { "user-agent": "claude-cli/2.1.358 (external, sdk-cli)", "anthropic-beta": "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14", "x-app": "cli" };
+const MESSAGE = { model: "claude-sonnet-4-6", system: "Be brief.", messages: [{ role: "user", content: "hi" }] };
+
+describe("API keys next to subscriptions", () => {
+  test("an added key is never given back, and only fits its own vendor", async () => {
+    const { hub, provider, addKey } = setup();
+    provider("claude");
+    provider("codex");
+    hub.store.createProvider({ slug: "agy", name: "Agy", type: "antigravity" });
+
+    const added = await addKey("claude", ANTHROPIC_KEY, "Company");
+    expect(added.status).toBe(201);
+    expect(added.json.account).toMatchObject({ kind: "api_key", label: "Company" });
+    expect((await addKey("claude", ANTHROPIC_KEY)).status).toBe(409);
+    expect((await addKey("claude", OPENAI_KEY)).status).toBe(400);
+    expect((await addKey("claude", "sk-ant-oat01-a-login-token")).status).toBe(400);
+    expect((await addKey("codex", ANTHROPIC_KEY)).status).toBe(400);
+    expect((await addKey("codex", OPENAI_KEY)).status).toBe(201);
+    expect((await addKey("agy", OPENAI_KEY)).status).toBe(400);
+    const member = await createUser(hub, "m@example.com");
+    expect((await call(hub, "POST", "/api/admin/providers/claude/accounts", { key: member.key, body: { apiKey: ANTHROPIC_KEY } })).status).toBe(403);
+
+    for (const path of ["/api/admin/providers", "/api/admin/providers/claude", "/api/admin/providers/stats?refresh=1", "/api/providers"]) {
+      const res = await call(hub, "GET", path, { key: hub.adminKey });
+      expect(res.status).toBe(200);
+      expect(added.text + res.text).not.toContain("company-key");
+    }
+  });
+
+  test("Claude: the key gets the caller's request as it is, a subscription gets what sign-in needs", async () => {
+    const { hub, seen, provider, subscription, addKey } = setup();
+    const p = provider("claude", "api_key");
+    const seat = subscription(p.id);
+    const keyId = (await addKey("claude", ANTHROPIC_KEY)).json.account.id as string;
+    const user = await createUser(hub, "m@example.com");
+
+    expect((await call(hub, "POST", "/p/claude/v1/messages", { key: user.key, body: MESSAGE, headers: CLAUDE_CODE })).status).toBe(200);
+    expect(seen[0]!.url).toBe("http://anthropic.fake/v1/messages");
+    expect(seen[0]!.headers.get("x-api-key")).toBe(ANTHROPIC_KEY);
+    expect(seen[0]!.headers.get("authorization")).toBeNull();
+    expect(seen[0]!.headers.get("anthropic-beta")).toBe("claude-code-20250219,interleaved-thinking-2025-05-14");
+    expect(seen[0]!.body).toEqual(MESSAGE);
+
+    // Helm's own direct API call: no Claude Code disguise with a key.
+    await call(hub, "POST", "/p/claude/v1/messages", { key: user.key, body: MESSAGE });
+    expect(seen[1]!.body).toEqual(MESSAGE);
+    expect(seen[1]!.headers.get("anthropic-beta")).toBeNull();
+    expect(seen[1]!.headers.get("x-app")).toBeNull();
+
+    await call(hub, "GET", "/p/claude/v1/models", { key: user.key });
+    expect(seen[2]!.url).toBe("http://anthropic.fake/v1/models");
+    expect((await call(hub, "GET", "/p/claude/api/oauth/usage", { key: user.key })).status).toBe(400);
+    expect(seen).toHaveLength(3);
+
+    // The same computer, moved to subscriptions on the Hub.
+    await call(hub, "PATCH", `/api/admin/users/${user.userId}`, { key: hub.adminKey, body: { accountAccess: "subscription" } });
+    await call(hub, "POST", "/p/claude/v1/messages", { key: user.key, body: MESSAGE });
+    expect(seen[3]!.url).toStartWith("https://api.anthropic.com/v1/messages");
+    expect(seen[3]!.headers.get("authorization")).toBe("Bearer oauth_token");
+    expect(seen[3]!.headers.get("x-api-key")).toBeNull();
+    expect(seen[3]!.headers.get("anthropic-beta")).toContain("oauth-2025-04-20");
+
+    // Metered the same way, each on its own account.
+    const rows = hub.store.raw.query("SELECT account_id, input_tokens, estimated_cost_usd AS cost FROM hub_usage_logs ORDER BY rowid").all() as Json[];
+    expect(rows.map((r) => r.account_id)).toEqual([keyId, keyId, seat.id]);
+    expect(rows.every((r) => r.input_tokens === 1000 && r.cost > 0)).toBe(true);
+  });
+
+  test("Codex: the key goes to the public API without ChatGPT's headers, body changes and model list", async () => {
+    const { hub, seen, provider, addKey } = setup();
+    provider("codex");
+    await addKey("codex", OPENAI_KEY);
+    const user = await createUser(hub, "m@example.com");
+    const body = { model: "gpt-6.3-astra", input: "hi", max_output_tokens: 50 };
+
+    await call(hub, "POST", "/p/codex/v1/responses", { key: user.key, body, headers: { "chatgpt-account-id": "acct_1", originator: "helm" } });
+    expect(seen[0]!.url).toBe("http://openai.fake/v1/responses");
+    expect(seen[0]!.headers.get("authorization")).toBe(`Bearer ${OPENAI_KEY}`);
+    expect(seen[0]!.headers.get("chatgpt-account-id")).toBeNull();
+    expect(seen[0]!.body).toEqual(body);
+
+    await call(hub, "GET", "/p/codex/v1/models?client_version=0.180.0", { key: user.key });
+    expect(seen[1]!.url).toBe("http://openai.fake/v1/models");
+  });
+
+  test("the first kind is used until it is at its limit, then the other one takes over", async () => {
+    const { hub, seen, provider, subscription, addKey } = setup((s) =>
+      s.headers.get("authorization") === "Bearer oauth_token" ? new Response("{}", { status: 429, headers: { "retry-after": "600" } }) : undefined);
+    const p = provider("claude");
+    await addKey("claude", ANTHROPIC_KEY);
+    subscription(p.id);
+    const user = await createUser(hub, "m@example.com");
+    const send = () => call(hub, "POST", "/p/claude/v1/messages", { key: user.key, body: MESSAGE });
+
+    expect((await send()).status).toBe(200);
+    expect(seen.map((s) => new URL(s.url).host)).toEqual(["api.anthropic.com", "anthropic.fake"]);
+    expect((await send()).status).toBe(200);
+    expect(seen).toHaveLength(3);
+
+    // Somebody who may not use keys waits for the subscription, and is told so.
+    await call(hub, "PATCH", `/api/admin/users/${user.userId}`, { key: hub.adminKey, body: { accountAccess: "subscription" } });
+    const waiting = await send();
+    expect(waiting.status).toBe(429);
+    expect(waiting.json.error).toMatchObject({ type: "hub_busy", message: "Every Claude account on your Hub has reached its limit." });
+    expect(waiting.headers.get("x-should-retry")).toBe("false");
+    expect(seen).toHaveLength(3);
+  });
+
+  test("a key the vendor refuses fails over, and alone gives a plain answer instead of 'log in'", async () => {
+    const { hub, seen, provider, addKey } = setup((s) => (s.headers.get("x-api-key") === ANTHROPIC_KEY ? new Response("{}", { status: 401 }) : undefined));
+    provider("claude");
+    const bad = (await addKey("claude", ANTHROPIC_KEY)).json.account.id as string;
+    const user = await createUser(hub, "m@example.com");
+    const send = () => call(hub, "POST", "/p/claude/v1/messages", { key: user.key, body: MESSAGE });
+    const refused = await send();
+    expect(refused.status).toBe(502);
+    expect(refused.json.error.message).toContain("could not sign in to Claude");
+    expect(hub.store.getProviderAccount(bad)?.lastError).toContain("401");
+    await addKey("claude", "sk-ant-api03-second-key");
+    expect((await send()).status).toBe(200);
+    expect(seen.at(-1)!.headers.get("x-api-key")).toBe("sk-ant-api03-second-key");
+  });
+
+  test("a conversation stays with its account, and goes on when another one cannot read its reasoning", async () => {
+    const { hub, seen, provider, subscription } = setup((s) => {
+      if (s.body.input?.some((i: Json) => i.type === "reasoning" && i.encrypted_content !== s.headers.get("chatgpt-account-id"))) {
+        return Response.json({ error: { code: "invalid_encrypted_content", message: "The encrypted content could not be verified." } }, { status: 400 });
+      }
+      return new Response('data: {"type":"response.completed","response":{"id":"r","usage":{"input_tokens":1,"output_tokens":1}}}\n\n', { headers: { "content-type": "text/event-stream" } });
+    });
+    const p = provider("codex");
+    const [a, b] = [subscription(p.id, "acct_a"), subscription(p.id, "acct_b")];
+    const user = await createUser(hub, "m@example.com");
+    const turn = (session: string, input: Json[]) =>
+      call(hub, "POST", "/p/codex/v1/responses", { key: user.key, headers: { "session-id": session }, body: { model: "gpt-6.3-astra", stream: true, input } });
+    const said = { type: "message", role: "user", content: "hi" };
+    const used = () => seen.at(-1)!.headers.get("chatgpt-account-id");
+
+    await turn("s1", [said]);
+    expect(used()).toBe("acct_a");
+    await turn("s2", [said]);
+    expect(used()).toBe("acct_b");
+    await turn("s1", [said, { type: "reasoning", encrypted_content: "acct_a" }]);
+    expect(used()).toBe("acct_a");
+    expect(seen).toHaveLength(3);
+
+    hub.store.updateProviderAccount(a.id, { disabled: true });
+    expect((await turn("s1", [said, { type: "reasoning", encrypted_content: "acct_a" }])).status).toBe(200);
+    expect(used()).toBe("acct_b");
+    expect(seen.at(-1)!.body.input).toEqual([said]);
+    expect(b.id).not.toBe(a.id);
+  });
+});
+
+describe("what the user is told", () => {
+  test("paused, empty, not for this kind, budget: the same words in the list and in the refusal", async () => {
+    const { hub, seen, provider, subscription, access } = setup();
+    const claude = provider("claude");
+    const codex = provider("codex");
+    const user = await createUser(hub, "m@example.com");
+    const list = async () => Object.fromEntries((await access(user.key)).items.map((i) => [i.slug, i.access]));
+    const refusal = async (slug: string, path = "/v1/messages") => (await call(hub, "POST", `/p/${slug}${path}`, { key: user.key, body: MESSAGE })).json.error;
+
+    expect((await list()).claude).toEqual({ state: "no_account", message: "Claude on your Hub has no account yet.", resetAt: null });
+    const seat = subscription(claude.id);
+    subscription(codex.id);
+    expect((await list()).claude!.state).toBe("ready");
+
+    hub.store.updateUser(user.userId, { accountAccess: "api_key" });
+    expect((await list()).claude!.message).toBe("Claude on your Hub has no API key for you.");
+    hub.store.updateUser(user.userId, { accountAccess: "any" });
+
+    hub.store.updateProviderAccount(seat.id, { disabled: true });
+    expect((await list()).claude!.message).toBe("Every Claude account on your Hub is paused.");
+    hub.store.updateProviderAccount(seat.id, { disabled: false });
+    hub.store.updateProvider("claude", { enabled: false });
+    expect((await list()).claude!.message).toBe("Claude is paused on your Hub.");
+    expect((await refusal("claude")).message).toBe("Claude is paused on your Hub.");
+    hub.store.updateProvider("claude", { enabled: true });
+
+    hub.store.updateUser(user.userId, { limit5hUsd: 0 });
+    const spent = "Your 5-hour budget on the Hub is used up ($0.00 of $0.00).";
+    expect((await list()).codex).toMatchObject({ state: "budget_used", message: spent });
+    expect((await refusal("claude")).message).toBe(spent);
+    // The Codex CLI stops at once only for this type; otherwise it would wait silently until the budget is back.
+    expect(await refusal("codex", "/v1/responses")).toMatchObject({ type: "usage_limit_reached", message: spent });
+    expect(seen).toHaveLength(0);
+  });
+
+  test("vendor keys are listed for those who may use them", async () => {
+    const { hub, access } = setup(undefined, { upstreamKeys: { gemini: "g", sarvam: "s" } });
+    const user = await createUser(hub, "m@example.com");
+    expect((await access(user.key)).vendors).toEqual(["gemini"]);
+    hub.store.updateUser(user.userId, { accountAccess: "subscription" });
+    expect((await access(user.key)).vendors).toEqual([]);
+    expect((await call(hub, "POST", "/proxy/llm/gemini/v1beta/models/x:generateContent", { key: user.key, body: {} })).status).toBe(403);
+  });
+});
+
+test("the dashboard adds keys, picks the first kind and sets each user's accounts", () => {
+  const html = readFileSync(join(import.meta.dir, "..", "dashboard.ts"), "utf8");
+  for (const part of ['data-add-key="', 'name="firstKind"', 'name="accountAccess"', 'data-access-for="', "patch.accountAccess", "The key is not shown again."]) expect(html).toContain(part);
+});

@@ -1,6 +1,11 @@
 import { Database } from "bun:sqlite";
 import { randomBytes } from "node:crypto";
 import {
+  HUB_API_KEY_PROVIDER_TYPES,
+  HubAccountAccessSchema,
+  HubAccountKindSchema,
+  type HubAccountAccess,
+  type HubAccountKind,
   type HubAutomationRunReport,
   type HubBirdseyeProviderBreakdown,
   type HubBirdseyeUsageOverview,
@@ -520,6 +525,14 @@ CREATE TABLE hub_event_claims (
 );
 `,
   },
+  {
+    // Company API keys next to subscriptions, and which of the two each user may use.
+    version: 14,
+    sql: `
+ALTER TABLE hub_provider_accounts ADD COLUMN kind TEXT NOT NULL DEFAULT 'subscription';
+ALTER TABLE hub_users ADD COLUMN account_access TEXT NOT NULL DEFAULT 'any';
+`,
+  },
 ];
 
 export const nowIso = (): string => new Date().toISOString();
@@ -535,6 +548,8 @@ export interface HubUser {
   name: string;
   role: HubRole;
   allowedProviders: string[];
+  /** Which kinds of provider account this user's requests may use. */
+  accountAccess: HubAccountAccess;
   monthlyTokenLimit: number | null;
   limit5hUsd: number | null;
   limitWeeklyUsd: number | null;
@@ -558,11 +573,13 @@ export interface HubProvider {
 export interface HubProviderAccount {
   id: string;
   providerId: string;
+  kind: HubAccountKind;
   label: string;
   email: string | null;
   accountId: string | null;
   projectId: string | null;
   planType: string | null;
+  /** The OAuth access token, or the vendor's API key of an `api_key` account. */
   accessToken: string;
   refreshToken: string | null;
   idToken: string | null;
@@ -595,6 +612,7 @@ export interface UpdateProviderPatch {
 
 export interface CreateProviderAccountInput {
   providerId: string;
+  kind?: HubAccountKind | undefined;
   label?: string | undefined;
   email?: string | null | undefined;
   accountId?: string | null | undefined;
@@ -763,6 +781,7 @@ interface UserRow {
   name: string;
   role: string;
   allowed_providers_json: string;
+  account_access: string;
   monthly_token_limit: number | null;
   limit_5h_usd: number | null;
   limit_weekly_usd: number | null;
@@ -786,6 +805,7 @@ interface ProviderRow {
 interface ProviderAccountRow {
   id: string;
   provider_id: string;
+  kind: string;
   label: string;
   email: string | null;
   account_id: string | null;
@@ -945,6 +965,7 @@ const toUser = (r: UserRow): HubUser => ({
   name: r.name,
   role: r.role === "admin" ? "admin" : "member",
   allowedProviders: parseJson<string[]>(r.allowed_providers_json, []),
+  accountAccess: HubAccountAccessSchema.parse(r.account_access),
   monthlyTokenLimit: r.monthly_token_limit,
   limit5hUsd: r.limit_5h_usd ?? null,
   limitWeeklyUsd: r.limit_weekly_usd ?? null,
@@ -968,6 +989,7 @@ const toProvider = (r: ProviderRow): HubProvider => ({
 const toProviderAccount = (r: ProviderAccountRow): HubProviderAccount => ({
   id: r.id,
   providerId: r.provider_id,
+  kind: HubAccountKindSchema.parse(r.kind),
   label: r.label,
   email: r.email,
   accountId: r.account_id,
@@ -993,6 +1015,7 @@ export function sanitizeProviderAccount(account: HubProviderAccount): HubProvide
   return {
     id: account.id,
     providerId: account.providerId,
+    kind: account.kind,
     label: account.label,
     email: account.email,
     accountId: account.accountId,
@@ -1023,6 +1046,7 @@ export function summarizeProviderConfig(provider: Pick<HubProvider, "type" | "co
   if (provider.type === "antigravity" || provider.config.oauthClientSecret !== undefined) {
     out.hasOAuthClientSecret = Boolean(provider.config.oauthClientSecret && provider.config.oauthClientSecret.length > 0);
   }
+  if (HUB_API_KEY_PROVIDER_TYPES.includes(provider.type)) out.firstKind = provider.config.firstKind ?? "subscription";
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
@@ -1586,6 +1610,7 @@ export class HubStore {
     name: string;
     role: HubRole;
     allowedProviders: string[];
+    accountAccess?: HubAccountAccess;
     monthlyTokenLimit: number | null;
     limit5hUsd?: number | null;
     limitWeeklyUsd?: number | null;
@@ -1596,9 +1621,9 @@ export class HubStore {
     // `webhook_token` is a leftover SQLite can't drop without rebuilding this table. Nothing reads it.
     this.raw
       .query(
-        `INSERT INTO hub_users (id, email, name, role, webhook_token, allowed_providers_json, monthly_token_limit,
+        `INSERT INTO hub_users (id, email, name, role, webhook_token, allowed_providers_json, account_access, monthly_token_limit,
            limit_5h_usd, limit_weekly_usd, limit_monthly_usd, disabled, created_at, updated_at)
-         VALUES ($id, $email, $name, $role, $id, $providers, $limit, $limit5h, $limitWeekly, $limitMonthly, 0, $now, $now)`,
+         VALUES ($id, $email, $name, $role, $id, $providers, $access, $limit, $limit5h, $limitWeekly, $limitMonthly, 0, $now, $now)`,
       )
       .run({
         id,
@@ -1606,6 +1631,7 @@ export class HubStore {
         name: input.name,
         role: input.role,
         providers: JSON.stringify(input.allowedProviders),
+        access: input.accountAccess ?? "any",
         limit: input.monthlyTokenLimit,
         limit5h: input.limit5hUsd ?? null,
         limitWeekly: input.limitWeeklyUsd ?? null,
@@ -1634,7 +1660,7 @@ export class HubStore {
     patch: Partial<
       Pick<
         HubUser,
-        "name" | "role" | "allowedProviders" | "monthlyTokenLimit" | "limit5hUsd" | "limitWeeklyUsd" | "limitMonthlyUsd" | "disabled"
+        "name" | "role" | "allowedProviders" | "accountAccess" | "monthlyTokenLimit" | "limit5hUsd" | "limitWeeklyUsd" | "limitMonthlyUsd" | "disabled"
       >
     >,
   ): HubUser | null {
@@ -1645,7 +1671,7 @@ export class HubStore {
     this.raw
       .query(
         `UPDATE hub_users SET name = $name, role = $role, allowed_providers_json = $providers,
-           monthly_token_limit = $limit, limit_5h_usd = $limit5h, limit_weekly_usd = $limitWeekly,
+           account_access = $access, monthly_token_limit = $limit, limit_5h_usd = $limit5h, limit_weekly_usd = $limitWeekly,
            limit_monthly_usd = $limitMonthly, disabled = $disabled, updated_at = $now WHERE id = $id`,
       )
       .run({
@@ -1653,6 +1679,7 @@ export class HubStore {
         name: next.name,
         role: next.role,
         providers: JSON.stringify(next.allowedProviders),
+        access: next.accountAccess,
         limit: next.monthlyTokenLimit,
         limit5h: next.limit5hUsd,
         limitWeekly: next.limitWeeklyUsd,
@@ -2268,17 +2295,28 @@ export class HubStore {
     ).map(toProviderAccount);
   }
 
-  /** Enabled, non-cooled-down accounts for a provider ordered least-recently-used first. */
-  selectAvailableProviderAccounts(providerId: string, now: Date = new Date()): HubProviderAccount[] {
+  /**
+   * Accounts a request may use now, best first: the provider's first kind before the other one, then the account that
+   * served the same session before, then the least recently used.
+   */
+  selectAvailableProviderAccounts(
+    providerId: string,
+    now: Date = new Date(),
+    opts: { access?: HubAccountAccess; firstKind?: HubAccountKind | undefined; sessionAccountId?: string | undefined } = {},
+  ): HubProviderAccount[] {
     const nowMs = now.getTime();
+    const access = opts.access ?? "any";
+    const firstKind = opts.firstKind ?? "subscription";
+    const rank = (a: HubProviderAccount) => (a.kind === firstKind ? 0 : 2) + (a.id === opts.sessionAccountId ? 0 : 1);
     return this.listProviderAccounts(providerId)
       .filter((a) => {
-        if (a.disabled) return false;
+        if (a.disabled || (access !== "any" && a.kind !== access)) return false;
         if (!a.cooldownUntil) return true;
         const cd = Date.parse(a.cooldownUntil);
         return Number.isNaN(cd) || cd <= nowMs;
       })
       .sort((a, b) => {
+        if (rank(a) !== rank(b)) return rank(a) - rank(b);
         if (!a.lastUsedAt && !b.lastUsedAt) return a.createdAt.localeCompare(b.createdAt);
         if (!a.lastUsedAt) return -1;
         if (!b.lastUsedAt) return 1;
@@ -2298,12 +2336,12 @@ export class HubStore {
     this.raw
       .query(
         `INSERT INTO hub_provider_accounts (
-           id, provider_id, label, email, account_id, project_id, plan_type,
+           id, provider_id, kind, label, email, account_id, project_id, plan_type,
            access_token, refresh_token, id_token, expires_at, metadata_json,
            quota_json, quota_updated_at, disabled, created_at, updated_at
          )
          VALUES (
-           $id, $providerId, $label, $email, $accountId, $projectId, $planType,
+           $id, $providerId, $kind, $label, $email, $accountId, $projectId, $planType,
            $accessToken, $refreshToken, $idToken, $expiresAt, $metadata,
            $quota, $quotaUpdatedAt, $disabled, $now, $now
          )`,
@@ -2311,6 +2349,7 @@ export class HubStore {
       .run({
         id,
         providerId: input.providerId,
+        kind: input.kind ?? "subscription",
         label: (input.label ?? "").trim(),
         email: input.email ?? null,
         accountId: input.accountId ?? null,

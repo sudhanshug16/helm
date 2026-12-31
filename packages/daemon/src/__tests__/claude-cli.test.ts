@@ -12,7 +12,7 @@ import {
 } from "../acp/claude-cli";
 import type { AcpTurnInput } from "../acp/runner";
 import { silentLogger } from "../util/log";
-import { until } from "./helpers";
+import { ownAccess, until } from "./helpers";
 
 const work = mkdtempSync(join(tmpdir(), "helm-claude-cli-"));
 const BIN = join(work, "bin");
@@ -119,6 +119,7 @@ function harness(env: Record<string, string> = {}, extra: { cancelGraceMs?: numb
     getThread: () => undefined,
     startRun: () => undefined,
   };
+  const cliEnv: Record<string, string> = { PATH: BIN, HOME: work, MOCK_CLAUDE_LOG: LOG, HELM_OWNER_TOKEN: "leak-me-not", ...env };
   const runner = new ClaudeCliRunner({
     core: core as any,
     hub: { publish: (e: HelmStreamEvent) => (events.push(e), {} as any) } as any,
@@ -126,7 +127,7 @@ function harness(env: Record<string, string> = {}, extra: { cancelGraceMs?: numb
     mcpUrl: () => "http://127.0.0.1:4545/mcp",
     ownerToken: "owner-secret",
     clientVersion: "test",
-    env: { PATH: BIN, HOME: work, MOCK_CLAUDE_LOG: LOG, HELM_OWNER_TOKEN: "leak-me-not", ...env },
+    access: ownAccess(cliEnv),
     command: CLAUDE,
     cancelGraceMs: extra.cancelGraceMs ?? 2000,
   });
@@ -166,7 +167,7 @@ function harness(env: Record<string, string> = {}, extra: { cancelGraceMs?: numb
     system,
     requester: { type: "owner", id: "owner", name: "Owner" } as AcpTurnInput["requester"],
   });
-  return { runner, events, statuses, tokens, role, thread, say, turn, foreignRun };
+  return { runner, env: cliEnv, events, statuses, tokens, role, thread, say, turn, foreignRun };
 }
 
 beforeEach(() => rmSync(LOG, { force: true }));
@@ -370,7 +371,7 @@ describe("ClaudeCliRunner", () => {
     const user = { FORCE_PROMPT_CACHING_5M: "1", CLAUDE_CODE_PROMPT_CACHE_TTL: "5m", CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL: "5m", ANTHROPIC_BASE_URL: "http://gateway.invalid" };
     const run = async (extra: Record<string, string>) => {
       const h = harness({ ...user, ...extra });
-      const source = (h.runner as any).opts.env;
+      const source = h.env;
       const before = { ...source };
       h.say("hi");
       await h.runner.runTurn(h.turn());
@@ -441,7 +442,7 @@ describe("ClaudeCliRunner", () => {
     expect(res).toMatchObject({ stopReason: "cancelled", text: "Working" });
     // The runtime persists run 1's partial reply under the run id.
     h.say(res.text, "agent", "role_1", input.run.id);
-    (h.runner as any).opts.env.MOCK_CLAUDE_MODE = "normal";
+    h.env.MOCK_CLAUDE_MODE = "normal";
     expect((await h.runner.runTurn(h.turn())).stopReason).toBe("end_turn");
     const stdin = calls()[1]!.stdin;
     expect(stdin).toContain(`[${m2.id}]`);
@@ -460,7 +461,7 @@ describe("ClaudeCliRunner", () => {
     expect(h.runner.cancel(input.run.id)).toBe(true);
     const res = await p;
     expect(res).toMatchObject({ stopReason: "cancelled", text: "", toolCalls: [] });
-    (h.runner as any).opts.env.MOCK_CLAUDE_MODE = "normal";
+    h.env.MOCK_CLAUDE_MODE = "normal";
     expect((await h.runner.runTurn(h.turn())).stopReason).toBe("end_turn");
     const second = calls()[1]!;
     expect(second.args).toContain("--resume");
@@ -536,7 +537,7 @@ describe("ClaudeCliRunner cost per run", () => {
   const costHarness = (version?: string) => harness({ MOCK_CLAUDE_LEDGER: LEDGER, ...(version ? { MOCK_CLAUDE_VERSION: version } : {}) });
   /** Run one turn whose true cost is `cost`; returns the cost recorded on its run. */
   const spend = async (h: Harness, cost: number, opts: { mode?: "error"; version?: string; system?: string } = {}) => {
-    const env = (h.runner as any).opts.env;
+    const env = h.env;
     env.MOCK_CLAUDE_COST = String(cost);
     env.MOCK_CLAUDE_MODE = opts.mode ?? "normal";
     if (opts.version) env.MOCK_CLAUDE_VERSION = opts.version;

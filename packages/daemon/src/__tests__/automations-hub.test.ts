@@ -1,6 +1,6 @@
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import { HelmCore } from "@helm/core";
-import { DEFAULT_FLAGSHIP_MODEL, HUB_SETTING_KEY, McpServerConfig, helmAgentTemplate, newId, type HubIdentity, type HubQueuedEvent, type HubWebhookId, type AutomationManifestInput } from "@helm/protocol";
+import { HUB_SETTING_KEY, McpServerConfig, helmAgentTemplate, newId, type HubIdentity, type HubQueuedEvent, type HubWebhookId, type AutomationManifestInput } from "@helm/protocol";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,7 +8,6 @@ import { appsAndAutomationsPromptSection, serverGuardFor } from "../agents/autom
 import { mcpAccessDeniedMessage, mcpServerInventory } from "../agents/mcp-access";
 import { DictationService } from "../dictation/service";
 import { HubClient, redactSecrets, TokenBucket, topicMatches } from "../hub/client";
-import { LlmRouter, MockLlmProvider, type LlmRequest, type ProviderContext } from "../llm/router";
 import { AutomationCronRunner } from "../automations/cron";
 import { findNPlusOneCalls, lintAutomationCode } from "../automations/lint";
 import { AutomationRunner } from "../automations/runner";
@@ -278,7 +277,7 @@ describe("AutomationStore", () => {
     const identity = {
       userId: "usr_1", email: "a@b.c", name: "A", role: "member", gitUserRepoUrl: `file://${userRepo}`, gitOrgRepoUrl: `file://${orgRepo}`, allowedProviders: [],
     } satisfies HubIdentity;
-    const config = { url: "https://hub", apiKeyRef: "secret:hub_api_key", enabled: true, proxyLlm: false, proxyDictation: false,
+    const config = { url: "https://hub", apiKeyRef: "secret:hub_api_key", enabled: true, agentMode: "own_first" as const, proxyDictation: false,
       syncIntervalSec: 30, eventPollIntervalSec: 10, maxEventsPerBatch: 10, maxEventsPerMinute: 30 };
     const res = await store.syncWithHub(config, "hk_supersecretkey123", identity);
     expect(res).toMatchObject({ ok: true, personal: { pushed: true }, shared: { pushed: true } });
@@ -316,7 +315,7 @@ describe("AutomationStore", () => {
     const identity = {
       userId: "usr_1", email: "a@b.c", name: "A", role: "member", gitUserRepoUrl: "https://hub/git/user.git", gitOrgRepoUrl: "https://hub/git/org.git", allowedProviders: [],
     } satisfies HubIdentity;
-    const config = { url: "https://hub", apiKeyRef: "secret:hub_api_key", enabled: true, proxyLlm: false, proxyDictation: false,
+    const config = { url: "https://hub", apiKeyRef: "secret:hub_api_key", enabled: true, agentMode: "own_first" as const, proxyDictation: false,
       syncIntervalSec: 30, eventPollIntervalSec: 10, maxEventsPerBatch: 10, maxEventsPerMinute: 30 };
 
     let ticks = 0;
@@ -832,43 +831,15 @@ describe("HubClient", () => {
     expect(ran.map((r) => r.eventId)).toEqual(["evt_1", "evt_1", "evt_3", "evt_4", "evt_5", "evt_5"]);
   });
 
-  test("LLM and dictation proxy overrides", async () => {
+  test("dictation proxy override", async () => {
     const { client } = hubSetup();
-    expect(client.getLlmProxyOverride("anthropic")).toBeUndefined();
-    await client.configure({ url: "https://hub.test", apiKeyRef: "env:HUB_KEY", enabled: true, proxyLlm: true });
-    expect(client.getLlmProxyOverride("anthropic")).toEqual({ baseUrl: "https://hub.test/proxy/llm/anthropic", apiKey: "hk_test_key_123" });
-    expect(client.getLlmProxyOverride("openai")).toEqual({ baseUrl: "https://hub.test/proxy/llm/openai/v1", apiKey: "hk_test_key_123" });
-    expect(client.getLlmProxyOverride("gemini")).toBeUndefined(); // not in allowedProviders
+    await client.configure({ url: "https://hub.test", apiKeyRef: "env:HUB_KEY", enabled: true });
     expect(client.getDictationProxyOverride("sarvam")).toBeUndefined();
     await client.configure({ proxyDictation: true });
     expect(client.getDictationProxyOverride("sarvam")).toEqual({ baseUrl: "https://hub.test/proxy/dictation/sarvam", apiKey: "hk_test_key_123" });
     expect(client.getDictationProxyOverride("groq")).toEqual({ baseUrl: "https://hub.test/proxy/dictation/groq/v1", apiKey: "hk_test_key_123" });
     expect(topicMatches("noscrubs/scrubber.deactivated", "noscrubs.scrubber.deactivated")).toBe(true);
     expect(topicMatches("noscrubs/*", "noscrubs.scrubber")).toBe(true);
-    await client.configure({ enabled: false });
-    expect(client.getLlmProxyOverride("anthropic")).toBeUndefined();
-  });
-
-  test("LlmRouter routes through the hub proxy unless the model pins a baseUrl", async () => {
-    const seen: { baseUrl?: string; apiKey?: string }[] = [];
-    class Capture extends MockLlmProvider {
-      override async complete(req: LlmRequest, ctx?: ProviderContext) {
-        seen.push({ baseUrl: req.config.baseUrl, apiKey: ctx?.apiKey });
-        return super.complete(req);
-      }
-    }
-    const router = new LlmRouter({
-      secrets: new SecretStore(undefined, { ANTHROPIC_API_KEY: "local-key" }),
-      providers: { anthropic: new Capture([{ text: "ok" }], { id: "anthropic" }) },
-      getHubProxyOverride: (p) => ({ baseUrl: `https://hub.test/proxy/llm/${p}`, apiKey: "hk_test_key_123" }),
-    });
-    const base = { system: "", messages: [], tools: [] };
-    await router.complete({ ...base, config: { ...DEFAULT_FLAGSHIP_MODEL, provider: "anthropic", apiKeyEnvOrRef: "env:ANTHROPIC_API_KEY" } });
-    await router.complete({ ...base, config: { ...DEFAULT_FLAGSHIP_MODEL, provider: "anthropic", baseUrl: "https://custom.example/v1", apiKeyEnvOrRef: "env:ANTHROPIC_API_KEY" } });
-    expect(seen).toEqual([
-      { baseUrl: "https://hub.test/proxy/llm/anthropic", apiKey: "hk_test_key_123" },
-      { baseUrl: "https://custom.example/v1", apiKey: "local-key" },
-    ]);
   });
 
   test("DictationService sends Groq transcription through the hub proxy", async () => {
@@ -983,7 +954,7 @@ describe("daemon RPC", () => {
     const passthrough = globalThis.fetch;
     const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) =>
       String(input).startsWith("https://hub.test") ? hub.fetchImpl(input, init) : passthrough(input, init)) as typeof fetch;
-    const t = await startDaemon({ fetch: fetchImpl, env: { HUB_KEY: "hk_test_key_123" } });
+    const t = await startDaemon({ fetch: fetchImpl, env: { HUB_KEY: "hk_test_key_123", ANTHROPIC_API_KEY: "own-key" } });
     try {
       await t.rpc("hub.configure", { config: { url: "https://hub.test", apiKeyRef: "env:HUB_KEY", enabled: true } });
       expect((await t.rpc("hub.status")).connected).toBe(true);

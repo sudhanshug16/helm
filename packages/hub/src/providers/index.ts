@@ -3,6 +3,7 @@ export * from "./claude";
 export * from "./codex";
 export * from "./antigravity";
 export * from "./openai-compat";
+export * from "./access";
 
 import type { ProviderType } from "./types";
 

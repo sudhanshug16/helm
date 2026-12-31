@@ -732,7 +732,7 @@ describe("master template schema-driven form", () => {
   test("renders every section of the real template from the schema (no field list)", () => {
     const schema = getHubMasterTemplateJsonSchema();
     const lay = form.layout(schema);
-    expect(lay.general).toEqual(["version", "name", "description", "proxyLlm"]); // updatedAt is readOnly
+    expect(lay.general).toEqual(["version", "name", "description"]); // updatedAt is readOnly
     const props = Object.keys((schema as { properties: object }).properties);
     expect([...lay.general, ...lay.sections, "updatedAt"].sort()).toEqual([...props].sort());
 

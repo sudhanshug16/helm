@@ -21,6 +21,7 @@ import {
   type AcpNewSessionResult,
   type AcpRequestPermissionParams,
 } from "./client";
+import { isLoginError, sameLaunch, type HarnessAccess, type HarnessLaunch } from "./access";
 import { resolveAcpLaunch, type Env } from "./presets";
 
 /** One internal completion request (already bounded by the caller's signal / timeout). */
@@ -73,7 +74,7 @@ export interface BareAcpLaunchConfig {
 }
 
 export interface BareAcpSessionOptions {
-  env: Env;
+  access: HarnessAccess;
   clientVersion: string;
   logger: Logger;
   /** Purpose label (temp dir prefix, diagnostics). */
@@ -95,6 +96,8 @@ export class BareAcpSession {
   private sessionId?: string;
   private cwd?: string;
   private starting?: Promise<void>;
+  /** Login the running process was started with. */
+  private launch?: HarnessLaunch;
   private turns = 0;
   private promptChars = 0;
   private costSeen = 0;
@@ -136,6 +139,7 @@ export class BareAcpSession {
     this.sessionId = undefined;
     this.cwd = undefined;
     this.starting = undefined;
+    this.launch = undefined;
     this.turns = 0;
     this.promptChars = 0;
     this.costSeen = 0;
@@ -150,8 +154,22 @@ export class BareAcpSession {
     const onAbort = () => rejectStop(abortError(req.signal));
     req.signal.addEventListener("abort", onAbort, { once: true });
     const race = <T>(p: Promise<T>) => Promise.race([p, stopped]);
+    // An own command brings its own login.
+    const harness = this.config.acpCommand ? undefined : this.config.acpPreset;
+    let launch: HarnessLaunch | undefined;
     try {
-      await race((this.starting ??= this.start()));
+      launch = await race(this.opts.access.launch(harness));
+      if (this.launch && !sameLaunch(this.launch, launch)) this.recycle();
+      this.launch = launch;
+      try {
+        await race((this.starting ??= this.start(launch)));
+      } catch (e) {
+        const next = harness && harness !== "custom" && isLoginError(errorMessage(e)) ? await race(this.opts.access.afterRefusedLogin(harness, launch)) : undefined;
+        if (!next) throw e;
+        this.recycle();
+        this.launch = launch = next;
+        await race((this.starting = this.start(launch)));
+      }
       const proc = this.proc;
       const sessionId = this.sessionId;
       if (!proc || !sessionId) throw new Error(`${this.label}: no session`);
@@ -191,14 +209,14 @@ export class BareAcpSession {
       // Fresh process + session next time (tool use, cancelled, stuck, crashed, or sign-in needed).
       this.active = undefined;
       this.recycle();
-      throw e;
+      if (!launch || req.signal.aborted || e instanceof InternalToolUseError || e instanceof InternalBackendUnavailableError) throw e;
+      throw await this.opts.access.explain(harness, launch, e);
     } finally {
       req.signal.removeEventListener("abort", onAbort);
     }
   }
 
-  private async start(): Promise<void> {
-    const env = stripHelmSecretsEnv(this.opts.env);
+  private async start({ env, args }: HarnessLaunch): Promise<void> {
     const safePurpose = this.opts.purpose.replace(/[^\w-]/g, "_").slice(0, 40) || "internal";
     const cwd = mkdtempSync(join(tmpdir(), `helm-internal-${safePurpose}-`));
     this.cwd = cwd;
@@ -221,7 +239,7 @@ export class BareAcpSession {
     try {
       proc = new AcpProcess({
         command: launch.command,
-        args: launch.args,
+        args: [...launch.args, ...args],
         cwd: launch.cwd,
         env,
         handlers: {

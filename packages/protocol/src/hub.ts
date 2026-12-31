@@ -15,14 +15,20 @@ export const HUB_SETTING_KEY = "integration.hub";
 /** Default secret reference for the hub API key (never stored inline). */
 export const DEFAULT_HUB_API_KEY_REF = "secret:hub_api_key";
 
+/**
+ * Whether the agents Helm runs on this computer may use the Hub's AI accounts: only where the computer has no working
+ * login of its own, before its own login, or never. Kept per computer, never synced.
+ */
+export const HubAgentModeSchema = z.enum(["own_first", "hub_first", "never"]);
+export type HubAgentMode = z.infer<typeof HubAgentModeSchema>;
+
 export const HubConfigSchema = z.object({
   /** Hub base URL (e.g. `https://hub.example.com`); empty when not configured. */
   url: z.string().trim().default(""),
   /** Secret reference (`secret:` / `env:`) to the hub API key. */
   apiKeyRef: z.string().trim().min(1).default(DEFAULT_HUB_API_KEY_REF),
   enabled: z.boolean().default(false),
-  /** Route LLM calls through the hub's provider proxy (central keys + accounting). */
-  proxyLlm: z.boolean().default(false),
+  agentMode: HubAgentModeSchema.default("own_first"),
   /** Route dictation transcription through the hub's proxy. */
   proxyDictation: z.boolean().default(false),
   syncIntervalSec: z.number().int().positive().default(30),
@@ -47,7 +53,7 @@ export const HubConfigPatchSchema = z.object({
   url: z.string().trim().optional(),
   apiKeyRef: z.string().trim().min(1).optional(),
   enabled: z.boolean().optional(),
-  proxyLlm: z.boolean().optional(),
+  agentMode: HubAgentModeSchema.optional(),
   proxyDictation: z.boolean().optional(),
   syncIntervalSec: z.number().int().positive().optional(),
   eventPollIntervalSec: z.number().int().positive().optional(),
@@ -590,7 +596,7 @@ export const HubTemplateDictationSchema = z.object({
   })),
   defaultPolishModel: z.string().trim().min(1).max(120).optional().meta(ui("Polish model", "Only fills pods without a polish model.", { placeholder: "gpt-4.1-mini" })),
   /** Route dictation through the hub's transcription proxy (only turned on when the pod hasn't). */
-  proxyViaHub: z.boolean().optional().meta(ui("Proxy dictation via Hub", "Turn on Hub transcription proxying (and LLM proxying unless `Proxy LLM via Hub` says otherwise).")),
+  proxyViaHub: z.boolean().optional().meta(ui("Proxy dictation via Hub", "Turn on Hub transcription proxying.")),
   dictionaryWords: z.array(z.string().trim().min(1).max(80)).default([])
     .meta(ui("Dictionary words", "Names, repos and product terms dictation should spell right. Paste a list to add many.", { placeholder: "Kubernetes" })),
   snippets: z.array(z.object({
@@ -627,8 +633,6 @@ export const HubMasterTemplateSchema = z.object({
   name: z.string().trim().min(1).max(120).default("Workspace Template").meta(ui("Name", undefined, { placeholder: "Workspace Template" })),
   description: z.string().max(2000).optional().meta(ui("Description", "Shown to teammates in Settings → Helm Hub.", { widget: "textarea" })),
   updatedAt: z.string().optional().meta(ui("Updated at", "Stamped by the Hub on save.", { readOnly: true })),
-  /** Route direct-API LLM requests through the hub proxy (built-in `/p/<slug>` providers or vendor keys). Defaults to `dictation.proxyViaHub` when unset; only turned on once per pod. */
-  proxyLlm: z.boolean().optional().meta(ui("Proxy LLM via Hub", "Route direct-API LLM calls through the Hub proxy. Unset = follow `Proxy dictation via Hub`.")),
   webApps: z.array(HubTemplateWebAppSchema).default([]).meta(ui("Web Apps", "Sidebar web apps every teammate gets.", { itemLabel: "Web App", summaryFields: ["name", "url"] })),
   routingRules: z.array(HubTemplateRoutingRuleSchema).default([]).meta(ui("Routing Rules", "Which inbound events wake Helm.", { itemLabel: "Routing Rule", summaryFields: ["name", "source", "pattern"] })),
   mcpServers: z.array(HubTemplateMcpServerSchema).default([]).meta(ui("MCP Servers", "Tools every pod registers; credentials stay per-teammate.", { itemLabel: "MCP Server", summaryFields: ["name", "transport", "url", "command"] })),
@@ -660,7 +664,6 @@ export const HubTemplateExportIncludeSchema = z.object({
   mcpServers: z.boolean().optional(),
   memory: z.boolean().optional(),
   dictation: z.boolean().optional(),
-  proxyLlm: z.boolean().optional(),
   proxyDictation: z.boolean().optional(),
   onboardingSteps: z.boolean().optional(),
 });
@@ -737,6 +740,26 @@ export const isValidProviderSlug = (slug: string): boolean => HUB_PROVIDER_SLUG_
 export const HubProviderProtocolSchema = z.enum(["anthropic", "openai-responses", "gemini", "openai"]);
 export type HubProviderProtocol = z.infer<typeof HubProviderProtocolSchema>;
 
+/** What pays for a request: a subscription someone signed in to, or a company API key. */
+export const HubAccountKindSchema = z.enum(["subscription", "api_key"]);
+export type HubAccountKind = z.infer<typeof HubAccountKindSchema>;
+
+/** Which kinds of account a user's requests may use. */
+export const HubAccountAccessSchema = z.enum(["any", ...HubAccountKindSchema.options]);
+export type HubAccountAccess = z.infer<typeof HubAccountAccessSchema>;
+
+/** Provider types that hold API keys next to subscriptions. */
+export const HUB_API_KEY_PROVIDER_TYPES: readonly HubProviderType[] = ["claude", "codex"];
+
+/** Whether the asking user can use a provider now and, when not, why in words for the chat. */
+export const HubProviderAccessSchema = z.object({
+  state: z.enum(["ready", "paused", "no_account", "busy", "budget_used"]),
+  message: z.string(),
+  /** When it works again by itself, if that is known. */
+  resetAt: z.string().nullable(),
+});
+export type HubProviderAccess = z.infer<typeof HubProviderAccessSchema>;
+
 /** Wire protocol served at `/p/<slug>` for a given provider type. */
 export function hubProviderProtocol(type: HubProviderType): HubProviderProtocol {
   switch (type) {
@@ -777,6 +800,8 @@ export const HubProviderConfigSchema = z.object({
   clientVariant: z.enum(["consumer", "unified"]).optional(),
   oauthClientId: z.string().trim().optional(),
   oauthClientSecret: z.string().optional(),
+  /** `claude` / `codex`: the kind of account used first; the other one takes over when none of it is left. */
+  firstKind: HubAccountKindSchema.optional(),
 });
 export type HubProviderConfig = z.infer<typeof HubProviderConfigSchema>;
 
@@ -824,6 +849,7 @@ export type ProviderQuotaSnapshot = z.infer<typeof ProviderQuotaSnapshotSchema>;
 export const HubProviderAccountSummarySchema = z.object({
   id: z.string().min(1),
   providerId: z.string().min(1),
+  kind: HubAccountKindSchema,
   label: z.string(),
   email: z.string().nullable(),
   accountId: z.string().nullable(),
@@ -849,6 +875,7 @@ export const HubProviderConfigSummarySchema = z.object({
   clientVariant: z.string().optional(),
   oauthClientId: z.string().optional(),
   hasOAuthClientSecret: z.boolean().optional(),
+  firstKind: HubAccountKindSchema.optional(),
 });
 export type HubProviderConfigSummary = z.infer<typeof HubProviderConfigSummarySchema>;
 
@@ -866,10 +893,20 @@ export const HubProviderSummarySchema = z.object({
   accountCount: tokenCount,
   activeAccountCount: tokenCount,
   accounts: z.array(HubProviderAccountSummarySchema).optional(),
+  /** For the user who asks; absent for the admin key. */
+  access: HubProviderAccessSchema.optional(),
   createdAt: z.string(),
   updatedAt: z.string(),
 });
 export type HubProviderSummary = z.infer<typeof HubProviderSummarySchema>;
+
+/** `GET /api/providers`. */
+export const HubProviderListSchema = z.object({
+  items: z.array(HubProviderSummarySchema),
+  /** Vendors behind `/proxy/llm/<vendor>` the asking user may use. */
+  vendors: z.array(z.string()),
+});
+export type HubProviderList = z.infer<typeof HubProviderListSchema>;
 
 /** Live spend vs. limit for one user budget window (rolling 5h, rolling 7d, or calendar month). */
 export const HubUserBudgetWindowSchema = z.object({
