@@ -3,7 +3,7 @@ namespace helm
 
 /// Another port and other folders only for a copy that runs beside the real one.
 priv fn configure() -> Result<Config, str> needs { Mac, std.sys.Env, std.sys.Clock } {
-    let c = Config { version: bundle("version"), bundle: bundle("id"), path: bundle("path"), resources: bundle("resources") }
+    let c = Config { version: bundle("version"), bundle: bundle("id"), path: bundle("path"), resources: bundle("resources"), sentry: bundle("HelmSentryDSN"), sentry_helmd: bundle("HelmBackendSentryDSN") }
     c.home = std.sys.Env.var("HOME") ?? ""
     c.since = std.sys.Clock.now() / 1_000_000
     for v in std.sys.Env.vars_bytes() { c.env.push("${std.text.from_utf8_lossy(v.key)}=${std.text.from_utf8_lossy(v.value)}") }
@@ -107,13 +107,14 @@ priv fn slow(config: Config, jobs: std.sync.Receiver<Job>) needs { Quick, http.C
 
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, Mac, Core.Live, std.sys.Threads.Live, http.LiteralLookup, tls.Disabled } {
+    provide { std.sys.Host, Mac, Natives, Core.Live, std.sys.Threads.Live, http.LiteralLookup, tls.Disabled } {
         let config = match configure() {
             .Ok(c) => c
             .Err(why) => { std.sys.Stdio.eprintln(why); return 1 }
         }
         Mac.private_file("${config.own}/logs/main.jsonl")
         if Mac.only_one(config.own) == 0 { return 0 }
+        helm.report.watch(config)
         try { run(config)? } catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Helm couldn't start its threads."); return 1 } }
         0
     }

@@ -30,9 +30,12 @@ pub layer Core.Live: Core needs { Mac } {
     fn post(to: str, kind: str, data: str) { Mac.post("$to\0$kind\0$data") }
 }
 
+/// The modules' own native parts. `main` provides each of them, too.
+pub layer Natives = { helm.report.Native }
+
 /// What a module may use in `hear`, on the core's thread. No `http.Client`: the core never
 /// waits for anybody. `work` has it as well, on a thread of its own.
-pub layer Quick = { Mac, Core.Live, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess }
+pub layer Quick = { Mac, Natives, Core.Live, std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess }
 
 /// What the threads need together. `main` provides it.
 layer helm.All = { Quick, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Threads, http.HostLookup, tls.Tls }

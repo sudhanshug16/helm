@@ -31,6 +31,9 @@ pub struct Config {
     pub since: u64 = 0
     /// Started again after an update, or by macOS at login: nothing comes to the front.
     pub quiet: bool = false
+    /// Where crash reports of the app and of helmd go, from the build. Empty: nowhere.
+    pub sentry: str = ""
+    pub sentry_helmd: str = ""
 }
 
 /// Where Helm's own pages are.

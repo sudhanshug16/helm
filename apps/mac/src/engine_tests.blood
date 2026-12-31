@@ -31,14 +31,17 @@ test "a name is in the environment once, with the new value" {
 }
 
 test "a test build's helmd keeps to itself" {
-    let c = helm.Config { bundle: "dev.helm.mac.test", data: "/t/helmd", home: "/Users/a", port: 4342, env: ["HOME=/Users/a"] }
-    let env = helmd_env(c, false)
-    assert env_value(env, "HELM_TAILSCALE") == "0"
-    assert env_value(env, "HOME") == "/t/helmd/home"
-    assert env_value(env, "HELM_DATA_DIR") == "/t/helmd"
-    let real = helmd_env(helm.Config { bundle: helm.RELEASED, env: ["HOME=/Users/a"], ..c }, true)
-    assert env_value(real, "HELM_TAILSCALE") == ""
-    assert env_value(real, "HOME") == "/Users/a"
+    provide { std.sys.MemFs } {
+        let c = helm.Config { bundle: "dev.helm.mac.test", data: "/t/helmd", home: "/Users/a", port: 4342, env: ["HOME=/Users/a"] }
+        let env = helmd_env(c, false)
+        assert env_value(env, "HELM_TAILSCALE") == "0"
+        assert env_value(env, "HELM_TELEMETRY") == "0"
+        assert env_value(env, "HOME") == "/t/helmd/home"
+        assert env_value(env, "HELM_DATA_DIR") == "/t/helmd"
+        let real = helmd_env(helm.Config { bundle: helm.RELEASED, env: ["HOME=/Users/a"], ..c }, true)
+        assert env_value(real, "HELM_TAILSCALE") == ""
+        assert env_value(real, "HOME") == "/Users/a"
+    }
 }
 
 test "the reason fits what is on the port" {

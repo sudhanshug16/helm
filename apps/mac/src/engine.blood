@@ -195,15 +195,15 @@ pub fn env_value(env: [str], name: str) -> str {
 }
 
 /// What helmd gets to know from the app.
-pub fn helmd_env(c: helm.Config, has_pages: bool) -> Vec<str> {
+pub fn helmd_env(c: helm.Config, has_pages: bool) -> Vec<str> needs { std.sys.Fs } {
     let more: Vec<(str, str)> = [
         ("HELM_PORT", "${c.port}"), ("HELM_HOST", "auto"), ("HELM_DATA_DIR", c.data.clone())
         ("PATH", search_path(env_value(c.env, "PATH"), c.home))
     ]
     // Helm's interface as plain files, for helmd to serve at /app/.
     if has_pages { more.push(("HELM_WEB_DIR", "${c.resources}/web")) }
-    // A test build's helmd stays on this computer, tells nobody anything, and finds nothing of the person's.
-    if c.bundle != helm.RELEASED { for m in [("HELM_TAILSCALE", "0"), ("HELM_TELEMETRY", "0"), ("HOME", "${c.data}/home")] { more.push(m.clone()) } }
+    // A test build's helmd stays on this computer and finds nothing of the person's.
+    if c.bundle != helm.RELEASED { for m in [("HELM_TAILSCALE", "0"), ("HOME", "${c.data}/home")] { more.push(m.clone()) } }
     for m in helm.report.helmd_env(c) { more.push(m.clone()) }
     with_env(c.env, more)
 }
