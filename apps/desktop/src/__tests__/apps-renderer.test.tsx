@@ -869,7 +869,16 @@ describe("AppPageView SSR & interactive DOM behavior", () => {
       docHash: "hash_det",
       fetchedAt: new Date(NOW).toISOString(),
       offline: false,
-      connections: [],
+      connections: [
+        {
+          slot: "laundry",
+          name: "Laundry",
+          why: "Orders",
+          state: "matched",
+          boundConnectionId: "laundry",
+          candidates: [{ id: "laundry", name: "Laundry" }],
+        },
+      ],
       warnings: [],
       sources: {
         [Q_ORDER_ONE]: { queryId: Q_ORDER_ONE, status: "ok", rows: [order] },
@@ -1084,7 +1093,16 @@ describe("AppPageView SSR & interactive DOM behavior", () => {
       docHash: "hash_ops",
       fetchedAt: new Date(NOW).toISOString(),
       offline: false,
-      connections: [],
+      connections: [
+        {
+          slot: "laundry",
+          name: "Laundry",
+          why: "Orders",
+          state: "matched",
+          boundConnectionId: "laundry",
+          candidates: [{ id: "laundry", name: "Laundry" }],
+        },
+      ],
       warnings: [],
       sources: {
         [Q_ORDERS]: { queryId: Q_ORDERS, status: "ok", rows: makeLaundryOrders(8) },
@@ -1138,7 +1156,16 @@ describe("AppPageView SSR & interactive DOM behavior", () => {
       docHash: "hash_det",
       fetchedAt: new Date(NOW).toISOString(),
       offline: false,
-      connections: [],
+      connections: [
+        {
+          slot: "laundry",
+          name: "Laundry",
+          why: "Orders",
+          state: "matched",
+          boundConnectionId: "laundry",
+          candidates: [{ id: "laundry", name: "Laundry" }],
+        },
+      ],
       warnings: [],
       sources: { [Q_ORDER_ONE]: { queryId: Q_ORDER_ONE, status: "ok", rows: [order] } },
     };

@@ -15,15 +15,19 @@ import {
   type ToolCall,
 } from "@helm/protocol";
 import { parseDate } from "../../lib/dates";
-import { formatRemoteFieldValue, useFieldFormDraft } from "../../lib/drafts";
+import { formatRemoteFieldValue, useFieldFormDraft, type DraftOwner } from "../../lib/drafts";
 import { errorText, useHelm } from "../../lib/helm";
 import { useTheme, type ThemeColors } from "../../lib/theme";
 import { MarkdownText } from "./MarkdownText";
 import {
   createViewDraftGate,
+  createViewIssueGate,
   createViewLinkGate,
+  MAX_VIEW_ISSUE_CHARS,
+  type PendingIssueRequest,
   type PendingLinkRequest,
   type ViewDraftGate,
+  type ViewIssueGate,
   type ViewLinkGate,
 } from "./sandbox-gate";
 import { badgeToneFor, humanizeValue } from "../apps/types";
@@ -67,6 +71,8 @@ export interface MobileUiPartProps {
   onOpenLink?: (url: string) => void;
   /** Place text from an interactive view into the chat composer as a draft (never auto-sent). */
   onDraftMessage?: (text: string) => void;
+  /** Invoked ONLY after the person reads/edits Helm's own "Tell the owner" line and taps Send. */
+  onFlagIssue?: (input: { title: string; detail: string }) => void;
   onRunAction?: (input: {
     uiId: ChatUi["id"];
     action: string;
@@ -208,7 +214,8 @@ export function buildMobileSandboxDocument(opts: {
         return Promise.resolve({ queued: true });
       },
       openLink: function(url) { sendOut({ jsonrpc: "2.0", id: ++seq, method: "ui/open-link", params: { url: String(url) } }); return Promise.resolve(); },
-      sendMessage: function(text) { sendOut({ jsonrpc: "2.0", id: ++seq, method: "ui/message", params: { role: "user", content: { type: "text", text: String(text) } } }); return Promise.resolve(); }
+      sendMessage: function(text) { sendOut({ jsonrpc: "2.0", id: ++seq, method: "ui/message", params: { role: "user", content: { type: "text", text: String(text) } } }); return Promise.resolve(); },
+      flagIssue: function(draft) { sendOut({ __helmApp: true, nonce: NONCE, id: ++seq, type: "flagIssue", draft: draft || {} }); return Promise.resolve({ pending: true }); }
     };
     Object.defineProperty(window, "helmApp", { value: api, writable: false, configurable: false });
     window.addEventListener("error", function(ev) {
@@ -331,6 +338,7 @@ function formatCell(value: unknown, kind?: string): string {
 interface NativeBlockCtx {
   busy: boolean;
   draftKeyPrefix?: string;
+  draftOwner?: DraftOwner;
   onAction: (action: string, payload?: Payload) => void;
 }
 
@@ -457,7 +465,11 @@ function NativeFormBlock({ block, ctx, blockIndex }: { block: Extract<Automation
     [block.fields],
   );
   const draftKey = ctx.draftKeyPrefix ? `${ctx.draftKeyPrefix}.form.${blockIndex}.${block.action}` : undefined;
-  const { values, remoteChanges, setField, useRemoteValue, clearSubmitted } = useFieldFormDraft(draftKey, savedDefaults);
+  const { values, remoteChanges, setField, useRemoteValue, clearSubmitted } = useFieldFormDraft(
+    draftKey,
+    savedDefaults,
+    { ...(ctx.draftOwner ? { owner: ctx.draftOwner } : {}) },
+  );
   const [error, setError] = useState<string>();
   const submit = () => {
     for (const f of block.fields) {
@@ -598,6 +610,7 @@ export function UiPart({
   ui,
   onOpenLink,
   onDraftMessage,
+  onFlagIssue,
   onRunAction,
   onKeepAsApp,
   WebViewComponent,
@@ -616,6 +629,8 @@ export function UiPart({
   const [status, setStatus] = useState<{ text: string; error?: boolean }>();
   const [pendingConfirm, setPendingConfirm] = useState<MobilePendingConfirm>();
   const [pendingLink, setPendingLink] = useState<PendingLinkRequest | null>(null);
+  const [pendingIssue, setPendingIssue] = useState<PendingIssueRequest | null>(null);
+  const [issueText, setIssueText] = useState("");
   const [webHeight, setWebHeight] = useState(() =>
     Math.max(CHAT_UI_MIN_HEIGHT, Math.min(CHAT_UI_MAX_HEIGHT, ui.payload.height ?? 240)),
   );
@@ -623,11 +638,15 @@ export function UiPart({
   const bootedRef = useRef(false);
   const linkGateRef = useRef<ViewLinkGate>(createViewLinkGate());
   const draftGateRef = useRef<ViewDraftGate>(createViewDraftGate());
+  const issueGateRef = useRef<ViewIssueGate>(createViewIssueGate());
 
   useEffect(() => {
     setPendingLink(null);
+    setPendingIssue(null);
+    setIssueText("");
     linkGateRef.current = createViewLinkGate();
     draftGateRef.current = createViewDraftGate();
+    issueGateRef.current = createViewIssueGate();
   }, [nonce]);
 
   const confirmPendingLink = useCallback(() => {
@@ -641,6 +660,20 @@ export function UiPart({
   const cancelPendingLink = useCallback(() => {
     linkGateRef.current.cancel();
     setPendingLink(null);
+  }, []);
+
+  const confirmPendingIssue = useCallback(() => {
+    const confirmed = issueGateRef.current.confirm(issueText);
+    if (!confirmed) return;
+    setPendingIssue(null);
+    setIssueText("");
+    onFlagIssue?.({ title: confirmed.title, detail: confirmed.text });
+  }, [issueText, onFlagIssue]);
+
+  const cancelPendingIssue = useCallback(() => {
+    issueGateRef.current.cancel();
+    setPendingIssue(null);
+    setIssueText("");
   }, []);
 
   const blockedDomains = useMemo(
@@ -723,6 +756,15 @@ export function UiPart({
     if (outcome.kind === "draft") onDraftMessage(outcome.text);
   }, [onDraftMessage]);
 
+  const requestIssue = useCallback((rawDraft: unknown) => {
+    if (!onFlagIssue) return;
+    const outcome = issueGateRef.current.request(rawDraft);
+    if (outcome.kind === "prompt") {
+      setPendingIssue(outcome.issue);
+      setIssueText(outcome.issue.text);
+    }
+  }, [onFlagIssue]);
+
   const handleSandboxMessage = useCallback((raw: string) => {
     let data: unknown;
     try { data = JSON.parse(raw); } catch { return; }
@@ -739,6 +781,8 @@ export function UiPart({
         requestLink(msg.url);
       } else if (msg.type === "sendMessage" && typeof msg.text === "string") {
         requestDraft(msg.text);
+      } else if (msg.type === "flagIssue") {
+        requestIssue(msg.draft);
       }
       return;
     }
@@ -758,7 +802,7 @@ export function UiPart({
         }
       }
     }
-  }, [nonce, requestDraft, requestLink, triggerAction]);
+  }, [nonce, requestDraft, requestIssue, requestLink, triggerAction]);
 
   const sandboxDoc = useMemo(() => {
     if ((ui.kind !== "html" && ui.kind !== "mcp_app") || !ui.payload.html?.trim()) return undefined;
@@ -817,6 +861,12 @@ export function UiPart({
       const ctx: NativeBlockCtx = {
         busy,
         draftKeyPrefix: `chat.ui.${ui.id}`,
+        ...(ui.payload.app ? {
+          draftOwner: {
+            appId: ui.payload.app.appId,
+            ...(ui.payload.app.appId.startsWith("app_h") ? { company: "company" } : {}),
+          },
+        } : {}),
         onAction: (action, payload) => { void triggerAction(action, payload); },
       };
       return (
@@ -837,6 +887,7 @@ export function UiPart({
             onTouchStart={() => {
               linkGateRef.current.noteUserClick();
               draftGateRef.current.noteUserClick();
+              issueGateRef.current.noteUserClick();
             }}
           >
             <NativeWebView
@@ -888,6 +939,36 @@ export function UiPart({
                 <View style={[s.actions, { justifyContent: "flex-end" }]}>
                   <Button label="Cancel" onPress={cancelPendingLink} />
                   <Button tone="primary" label="Open" onPress={confirmPendingLink} />
+                </View>
+              </View>
+            ) : null}
+            {pendingIssue ? (
+              <View
+                accessibilityRole="summary"
+                accessibilityLabel="Tell the owner"
+                style={{
+                  borderTopWidth: 1,
+                  borderTopColor: c.line,
+                  backgroundColor: c.panelAlt,
+                  borderRadius: 10,
+                  paddingHorizontal: 10,
+                  paddingVertical: 8,
+                  gap: 8,
+                }}
+              >
+                <Text style={{ color: c.text, fontSize: 12, fontWeight: "700" }}>Tell the owner</Text>
+                <TextInput
+                  value={issueText}
+                  onChangeText={(next) => setIssueText(next.slice(0, MAX_VIEW_ISSUE_CHARS))}
+                  maxLength={MAX_VIEW_ISSUE_CHARS}
+                  accessibilityLabel="Note for the owner"
+                  placeholder="Write a short note…"
+                  placeholderTextColor={c.muted}
+                  style={[s.input, { minHeight: 40, fontSize: 13 }]}
+                />
+                <View style={[s.actions, { justifyContent: "flex-end" }]}>
+                  <Button label="Cancel" onPress={cancelPendingIssue} />
+                  <Button tone="primary" label="Send" disabled={!issueText.trim()} onPress={confirmPendingIssue} />
                 </View>
               </View>
             ) : null}

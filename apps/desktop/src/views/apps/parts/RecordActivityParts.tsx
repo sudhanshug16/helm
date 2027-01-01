@@ -10,7 +10,7 @@ import {
 } from "@helm/protocol";
 import { cx, Spinner } from "../../../components/ui";
 import { clearSentDraft, useDraft } from "../../../lib/drafts";
-import { cleanPlainError, formatDateTimeHuman, formatFreshness, initialsOf, newActionRequestId } from "./format";
+import { cleanPlainError, formatDateTimeHuman, formatFreshness, initialsOf } from "./format";
 import { SkeletonBar } from "./PartErrorCard";
 import type { AppPageContext } from "./types";
 
@@ -224,6 +224,14 @@ export function RecordHistoryPart({
 // Record Comments
 // ---------------------------------------------------------------------------
 
+function boundConnectionNameForSlot(ctx: AppPageContext, slot: string): string | undefined {
+  const connections = ctx.pageResult?.connections ?? ctx.previousResult?.connections;
+  const match = connections?.find((c) => c.slot === slot);
+  if (!match || match.state !== "matched" || !match.boundConnectionId) return undefined;
+  const bound = match.candidates.find((c) => c.id === match.boundConnectionId);
+  return bound?.name?.trim() || match.boundConnectionId;
+}
+
 export function RecordCommentsPart({
   ctx,
   componentId,
@@ -238,7 +246,10 @@ export function RecordCommentsPart({
   const [items, setItems] = useState<CommentEntry[] | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [draft, setDraft] = useDraft(commentDraftKey, "");
+  const [draft, setDraft] = useDraft(commentDraftKey, "", {
+    appId: ctx.doc.id,
+    ...(ctx.company ? { company: ctx.company } : {}),
+  });
   const [posting, setPosting] = useState(false);
   const [postError, setPostError] = useState<string | null>(null);
 
@@ -264,7 +275,8 @@ export function RecordCommentsPart({
     void load();
   }, [load]);
 
-  const connectionName = ctx.doc.connections?.[component.connection]?.name ?? component.connection;
+  // Always display the person's own bound connection name, never the app author's slot label.
+  const boundConnectionName = boundConnectionNameForSlot(ctx, component.connection);
 
   const submitComment = async (e?: FormEvent) => {
     e?.preventDefault();
@@ -276,23 +288,27 @@ export function RecordCommentsPart({
     setPosting(true);
     setPostError(null);
     try {
-      // Pressing "Send comment to <tool>" IS the explicit confirmation for the exact
-      // visible text in this native Helm composer — no second dialog needed.
-      // Code parts cannot reach this path because their bridge always binds their own
-      // `code` componentId and starts unconfirmed.
-      const res = await ctx.sendRawAction({
-        appId: ctx.doc.id,
-        componentId,
+      // Always start unconfirmed: the daemon skips the second dialog ONLY when the tool is
+      // non-destructive, asks for no confirmation itself, the person's own bound connection name
+      // was shown on this button, and the record is the one on this page.
+      const res = await ctx.runAction({
         actionKey,
-        requestId: newActionRequestId(),
+        label: "Add comment",
+        anchor: `comment:${componentId}`,
+        componentId,
         args: { recordId, text },
-        params: ctx.params,
-        confirmed: true,
-        dryRun: ctx.mode === "changing",
-        ...(ctx.mode === "changing" ? { draftDoc: ctx.doc } : {}),
+        ...(boundConnectionName ? { shownConnectionName: boundConnectionName } : {}),
+        confirmHint: {
+          title: `Add comment on ${component.resource} ${recordId}?`,
+          message: `Posts "${text.slice(0, 120)}" to ${component.resource} #${recordId}.`,
+          confirmLabel: "Add comment",
+        },
       });
+      if (!res) {
+        // Person cancelled the confirmation sheet — keep the draft intact.
+        return;
+      }
       if (res.status === "dry_run") {
-        ctx.notify("Trying out: nothing is sent.", "info");
         return;
       }
       if (res.status === "uncertain") {
@@ -422,7 +438,7 @@ export function RecordCommentsPart({
                   disabled={!draft.trim() || posting}
                 >
                   {posting ? <Spinner size={12} /> : <Send size={12} aria-hidden />}
-                  Send comment to {connectionName}
+                  {boundConnectionName ? `Send comment to ${boundConnectionName}` : "Send comment"}
                 </button>
               </div>
               {postError && (

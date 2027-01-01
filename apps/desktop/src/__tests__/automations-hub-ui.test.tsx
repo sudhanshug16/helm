@@ -229,7 +229,7 @@ describe("AppSandboxFrame", () => {
     const results: unknown[] = [];
     const handle = createSandboxBridge({
       nonce: "good", automationId: "custom", api, getFrame: () => frame, getParams: () => ({ q: "x" }),
-      onToast: (message) => toasts.push(message), onFlagIssue: (draft) => flags.push(draft), onResult: (value) => results.push(value),
+      onToast: (message) => toasts.push(message), onIssueRequest: (issue) => flags.push(issue), onResult: (value) => results.push(value),
     });
 
     // Another window (or a nested frame) can't drive the bridge.
@@ -250,7 +250,7 @@ describe("AppSandboxFrame", () => {
     expect(await handle({ source: frame, data: { __helmApp: true, nonce: "good", id: 9, type: "toast", message: "Archived", tone: "ok" } })).toBe("handled");
     expect(toasts).toEqual(["Archived"]);
     expect(await handle({ source: frame, data: { __helmApp: true, nonce: "good", id: 10, type: "flagIssue", draft: { title: "Broken", kind: "automation_bug", evil: () => 1 } } })).toBe("handled");
-    expect(flags).toEqual([{ title: "Broken", kind: "automation_bug", automationId: "custom" }]);
+    expect(flags).toEqual([{ text: "Broken", draft: { title: "Broken", kind: "automation_bug", automationId: "custom" } }]);
 
     expect(await handle({ source: frame, data: { __helmApp: true, nonce: "good", id: 11, type: "eval" } })).toBe("rejected");
     expect(posted.at(-1)).toMatchObject({ id: 11, ok: false, nonce: "good" });

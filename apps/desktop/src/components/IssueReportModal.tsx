@@ -40,8 +40,9 @@ export function IssueReportModal({ context, onClose, onFiled, api: apiOverride, 
   const [severity, setSeverity] = useState<IssueSeverity>(draft.severity ?? "medium");
   // Kept per reported thing, so text about one run never shows up in a report about another. Cancel discards it.
   const scope = ["issue", draft.automationId, draft.runId, draft.mcpServerId, draft.mcpTool].filter(Boolean).join(".");
-  const [title, setTitle, clearTitle] = useDraft(`${scope}.title`, draft.title);
-  const [description, setDescription, clearDescription] = useDraft(`${scope}.description`, draft.description);
+  const issueOwner = useMemo(() => ({ company: "company" }), []);
+  const [title, setTitle, clearTitle] = useDraft(`${scope}.title`, draft.title, issueOwner);
+  const [description, setDescription, clearDescription] = useDraft(`${scope}.description`, draft.description, issueOwner);
   const discard = () => { clearTitle(); clearDescription(); };
   const [automationId, setAutomationId] = useState(draft.automationId ?? "");
   const [runId, setRunId] = useState(draft.runId ?? "");

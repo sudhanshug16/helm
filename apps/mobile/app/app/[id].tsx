@@ -25,6 +25,7 @@ import {
 import {
   Banner, Button, EmptyState, Feedback, ListRow, ModalSheet, useUi,
 } from "../../src/components/ui";
+import { resolveAppDraftCompany, tagAppDraftsCompany } from "../../src/lib/drafts";
 import { errorText, useHelm, usePolled } from "../../src/lib/helm";
 import { useThemeColors } from "../../src/lib/theme";
 
@@ -243,6 +244,7 @@ export default function AppInUseScreen() {
       }
 
       if (res.status === "uncertain") {
+        trigger.onError?.(res);
         setPendingAction({
           trigger,
           confirm: {
@@ -259,6 +261,7 @@ export default function AppInUseScreen() {
       }
 
       if (res.status === "error" || !res.ok) {
+        trigger.onError?.(res);
         if (res.fieldErrors && trigger.onFieldErrors) {
           trigger.onFieldErrors(res.fieldErrors);
           setPendingAction(undefined);
@@ -310,11 +313,13 @@ export default function AppInUseScreen() {
           row: trigger.row,
           params: entry?.params,
           confirmed,
+          ...(trigger.shownConnectionName ? { shownConnectionName: trigger.shownConnectionName } : {}),
         });
         handleActionOutcome(trigger, res, requestId);
       } catch (cause) {
         const msg = errorText(cause);
         if (confirmed) {
+          trigger.onError?.({ ok: false, status: "uncertain", requestId, message: msg });
           // Network or timeout AFTER confirming: never silently retry!
           setPendingAction({
             trigger,
@@ -328,6 +333,7 @@ export default function AppInUseScreen() {
             },
           });
         } else {
+          trigger.onError?.({ ok: false, status: "error", requestId, message: msg });
           setFeedback({ text: msg, error: true });
         }
       } finally {
@@ -425,6 +431,21 @@ export default function AppInUseScreen() {
   /* Host passed to every part renderer                                     */
   /* ---------------------------------------------------------------------- */
 
+  const appCompany = useMemo(
+    () =>
+      resolveAppDraftCompany({
+        appId,
+        origin: summary?.origin,
+        isCompanyApp: Boolean(summary?.origin),
+        connections: pageData?.connections,
+      }),
+    [appId, pageData?.connections, summary?.origin],
+  );
+
+  useEffect(() => {
+    if (appCompany) tagAppDraftsCompany(appId, appCompany);
+  }, [appCompany, appId]);
+
   const host = useMemo<MobileAppHost | undefined>(() => {
     if (!activeDoc || !entry) return undefined;
     const currentPageData = pageData && pageData.pageId === entry.pageId ? pageData : undefined;
@@ -437,6 +458,7 @@ export default function AppInUseScreen() {
       appId,
       doc: activeDoc,
       isCompanyApp: Boolean(summary?.origin),
+      ...(appCompany ? { company: appCompany } : {}),
       pageData: currentPageData,
       loading,
       offline: !online || Boolean(currentPageData?.offline),
@@ -525,19 +547,28 @@ export default function AppInUseScreen() {
       },
       loadRecordHistory: async (input) => (await pod.appsApi().recordHistory(input)).items,
       loadRecordComments: async (input) => (await pod.appsApi().recordComments(input)).items,
-      postRecordComment: async ({ componentId, recordId, text }) => {
+      postRecordComment: async ({ componentId, recordId, text, shownConnectionName }) => {
         const actionKey = appActionId({ kind: "recordComment", componentId });
         if (!actionKey) {
           return { ok: false, status: "error", requestId: newActionRequestId(), message: "This comment box isn't wired up anymore." };
         }
-        return pod.appsApi().action({
-          appId,
-          componentId,
-          actionKey,
-          requestId: newActionRequestId(),
-          args: { recordId, text },
-          params: entry?.params,
-          confirmed: true,
+        return new Promise<AppsActionResult>((resolve) => {
+          let settled = false;
+          const finish = (res: AppsActionResult) => {
+            if (settled) return;
+            settled = true;
+            resolve(res);
+          };
+          runAction({
+            actionKey,
+            label: "Add comment",
+            componentId,
+            args: { recordId, text },
+            ...(shownConnectionName ? { shownConnectionName } : {}),
+            onDone: finish,
+            onError: finish,
+            onCancel: () => finish({ ok: false, status: "error", requestId: newActionRequestId(), message: "" }),
+          });
         });
       },
       lookupRecords: async ({ connection: conn, resource }) => {
@@ -552,7 +583,7 @@ export default function AppInUseScreen() {
       },
     };
   }, [
-    activeDoc, appId, appSavedAt, entry, loading, online, openAutoRecordPage, pageData, pageSavedAt,
+    activeDoc, appCompany, appId, appSavedAt, entry, loading, online, openAutoRecordPage, pageData, pageSavedAt,
     pod, router, runAction, selection, summary?.origin, updateState,
   ]);
 
@@ -941,12 +972,16 @@ export default function AppInUseScreen() {
       <ConfirmActionSheet
         pending={pendingAction?.confirm}
         busy={acting}
-        onCancel={() => setPendingAction(undefined)}
+        onCancel={() => {
+          pendingAction?.trigger.onCancel?.();
+          setPendingAction(undefined);
+        }}
         onConfirm={() => {
           if (!pendingAction) return;
           void invokeAction(pendingAction.trigger, pendingAction.confirm.requestId, true);
         }}
         onCheckResult={() => {
+          pendingAction?.trigger.onCancel?.();
           setPendingAction(undefined);
           setReloadTick((n) => n + 1);
         }}

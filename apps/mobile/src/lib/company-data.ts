@@ -15,6 +15,10 @@ export interface MobileCompanyPurgeContext {
   reason: MobileCompanyPurgeReason;
   /** The pod URL being disconnected or signed out from; omit to purge across all pods. */
   podUrl?: string;
+  /** Company identifier (Hub URL) being left, if known. */
+  company?: string;
+  /** Known company app ids to clear even if untagged. */
+  companyAppIds?: Iterable<string>;
   pod?: Pick<PodClient, "clearResponseCache">;
   chats?: Pick<ChatStore, "clearUis">;
   streamStore?: Pick<HelmStreamStore, "clearCompanyViews">;
@@ -61,7 +65,12 @@ export const MOBILE_COMPANY_DATA_STORES: readonly MobileCompanyDataEntry[] = [
     medium: "disk",
     what: "Saved form, comment, and share drafts belonging to company apps",
     storagePrefix: DRAFT_STORAGE_PREFIX,
-    clear: ({ reason }) => clearCompanyAppDrafts({ includeAllAppDrafts: reason === "disconnect" }),
+    clear: ({ reason, company, companyAppIds }) =>
+      clearCompanyAppDrafts({
+        ...(company ? { company } : {}),
+        ...(companyAppIds ? { companyAppIds } : {}),
+        includeAllAppDrafts: reason === "disconnect",
+      }),
   },
   {
     id: "chat-ui-disk-cache",

@@ -50,8 +50,14 @@ export interface ActionTrigger {
   };
   /** Optional callback to receive field errors (for forms). */
   onFieldErrors?: (errors: Record<string, string>) => void;
+  /** Exact bound connection name displayed on a native comment Send button (verified by daemon). */
+  shownConnectionName?: string;
   /** Optional callback once action succeeds. */
   onDone?: (result: AppsActionResult) => void;
+  /** Optional callback when action errors or becomes uncertain. */
+  onError?: (result: AppsActionResult) => void;
+  /** Optional callback when user cancels the confirmation sheet. */
+  onCancel?: () => void;
 }
 
 /** Everything a mobile part renderer needs from the app screen. */
@@ -59,6 +65,8 @@ export interface MobileAppHost {
   appId: AppId;
   doc: AppDoc;
   isCompanyApp: boolean;
+  /** Company identifier when this app comes from a company or uses company tools. */
+  company?: string;
   pageData?: AppsPageResult;
   loading: boolean;
   offline: boolean;
@@ -84,7 +92,7 @@ export interface MobileAppHost {
   bindSlot: (slot: string, connectionId: string) => Promise<void>;
   loadRecordHistory: (input: { connection: string; resource: string; recordId: string }) => Promise<{ id: string; at: string; by: string; summary: string; details?: Record<string, unknown> }[]>;
   loadRecordComments: (input: { connection: string; resource: string; recordId: string }) => Promise<{ id: string; at: string; by: string; text: string }[]>;
-  postRecordComment?: (input: { componentId: ComponentId; recordId: string; text: string }) => Promise<AppsActionResult>;
+  postRecordComment?: (input: { componentId: ComponentId; recordId: string; text: string; shownConnectionName?: string }) => Promise<AppsActionResult>;
   /** Lookup records for a form's record picker field. */
   lookupRecords: (input: { connection: string; resource: string; search?: string }) => Promise<StudioRow[]>;
   /** Upload or read a photo/file for a form field. */

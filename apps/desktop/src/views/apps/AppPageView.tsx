@@ -29,6 +29,7 @@ import {
   type StudioLink,
   type StudioRow,
 } from "@helm/protocol";
+import { resolveAppDraftCompany, tagAppDraftsCompany } from "../../lib/drafts";
 import { cx, Spinner } from "../../components/ui";
 import {
   appMenuPages,
@@ -718,6 +719,7 @@ export function AppPageView(props: AppPageViewProps) {
         ...(opts.row ? { row: opts.row } : {}),
         params: currentEntry.params,
         confirmed: false,
+        ...(opts.shownConnectionName ? { shownConnectionName: opts.shownConnectionName } : {}),
         dryRun: mode === "changing",
         ...(mode === "changing" ? { draftDoc: rootDoc } : {}),
       };
@@ -990,6 +992,21 @@ export function AppPageView(props: AppPageViewProps) {
     [activeDoc.components, wrapPart],
   );
 
+  const appCompany = useMemo(
+    () =>
+      resolveAppDraftCompany({
+        appId: rootDoc.id,
+        origin,
+        isCompanyApp,
+        connections: (pageResult ?? previousResult)?.connections,
+      }),
+    [isCompanyApp, origin, pageResult, previousResult, rootDoc.id],
+  );
+
+  useEffect(() => {
+    if (appCompany) tagAppDraftsCompany(rootDoc.id, appCompany);
+  }, [appCompany, rootDoc.id]);
+
   const ctx: AppPageContext = {
     doc: activeDoc,
     pageId: activePageId,
@@ -998,6 +1015,7 @@ export function AppPageView(props: AppPageViewProps) {
     offline: isOffline,
     loading,
     isCompanyApp,
+    ...(appCompany ? { company: appCompany } : {}),
     origin,
     params: currentEntry.params,
     filters,

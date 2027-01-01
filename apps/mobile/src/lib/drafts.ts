@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import AsyncStorage from "@react-native-async-storage/async-storage";
 
 /**
@@ -10,10 +10,94 @@ import AsyncStorage from "@react-native-async-storage/async-storage";
  */
 
 export const DRAFT_STORAGE_PREFIX = "helm.draft.";
+export const DRAFT_OWNER_STORAGE_PREFIX = "helm.draft.owner.";
 export const MAX_DRAFTS = 200;
 export const MAX_STORED_DRAFT_LENGTH = 64 * 1024;
 
+export interface DraftOwner {
+  /** App id this draft belongs to, when typed inside an app or its share sheet. */
+  appId?: string;
+  /**
+   * Company identifier (normalized Hub URL, hub id, or `"company"` when the app comes from
+   * a company or uses company tools). Leaving that company clears all drafts tagged with it.
+   */
+  company?: string;
+}
+
+/** Normalize a company/Hub identifier for consistent matching across drafts and leave events. */
+export function normalizeCompanyId(company: string | null | undefined): string | undefined {
+  if (typeof company !== "string") return undefined;
+  const trimmed = company.trim().replace(/\/+$/, "").toLowerCase();
+  return trimmed || undefined;
+}
+
+/**
+ * Determine which company (if any) an app's drafts belong to:
+ * - Installed or shared company apps (`origin.hubUrl` / `origin.hubAppId` / `isCompanyApp` / `app_h*`), AND
+ * - The person's own apps made from or using company tools (any connection candidate with `fromCompany: true`).
+ */
+export function resolveAppDraftCompany(opts: {
+  appId?: string;
+  origin?: { hubUrl?: string; hubAppId?: string } | null;
+  isCompanyApp?: boolean;
+  connections?: readonly {
+    state?: string;
+    boundConnectionId?: string;
+    candidates?: readonly { id?: string; fromCompany?: boolean }[];
+  }[];
+  company?: string | null;
+}): string | undefined {
+  const fromOrigin = normalizeCompanyId(opts.origin?.hubUrl);
+  if (fromOrigin) return fromOrigin;
+  const usesCompanyTool = (opts.connections ?? []).some((conn) => {
+    if (!conn.candidates?.length) return false;
+    if (conn.boundConnectionId) {
+      const bound = conn.candidates.find((cand) => cand.id === conn.boundConnectionId);
+      if (bound?.fromCompany) return true;
+    }
+    return conn.candidates.some((cand) => cand.fromCompany);
+  });
+  if (opts.origin?.hubAppId || opts.isCompanyApp || usesCompanyTool || opts.appId?.startsWith("app_h")) {
+    return normalizeCompanyId(opts.company) ?? "company";
+  }
+  return undefined;
+}
+
+function cleanOwner(owner: DraftOwner | undefined): DraftOwner | undefined {
+  if (!owner) return undefined;
+  const appId = owner.appId?.trim() || undefined;
+  const company = normalizeCompanyId(owner.company);
+  if (!appId && !company) return undefined;
+  return { ...(appId ? { appId } : {}), ...(company ? { company } : {}) };
+}
+
+function parseOwnerJson(raw: string | null | undefined): DraftOwner | undefined {
+  if (!raw) return undefined;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+    const rec = parsed as Record<string, unknown>;
+    return cleanOwner({
+      ...(typeof rec.appId === "string" ? { appId: rec.appId } : {}),
+      ...(typeof rec.company === "string" ? { company: rec.company } : {}),
+    });
+  } catch {
+    return undefined;
+  }
+}
+
+function mergeOwner(existing: DraftOwner | undefined, incoming: DraftOwner | undefined): DraftOwner | undefined {
+  const next = cleanOwner(incoming);
+  if (!next) return existing;
+  if (!existing) return next;
+  return cleanOwner({
+    appId: next.appId ?? existing.appId,
+    company: next.company ?? existing.company,
+  });
+}
+
 const drafts = new Map<string, string>();
+const draftOwners = new Map<string, DraftOwner>();
 const touchedInSession = new Set<string>();
 const listeners = new Map<string, Set<() => void>>();
 let webRestored = false;
@@ -40,6 +124,12 @@ function restoreWeb() {
     for (let i = 0; i < store.length; i++) {
       const name = store.key(i);
       if (!name?.startsWith(DRAFT_STORAGE_PREFIX)) continue;
+      if (name.startsWith(DRAFT_OWNER_STORAGE_PREFIX)) {
+        const key = name.slice(DRAFT_OWNER_STORAGE_PREFIX.length);
+        const owner = parseOwnerJson(store.getItem(name));
+        if (owner && !draftOwners.has(key) && !touchedInSession.has(key)) draftOwners.set(key, owner);
+        continue;
+      }
       const key = name.slice(DRAFT_STORAGE_PREFIX.length);
       const value = store.getItem(name);
       if (value !== null && !drafts.has(key) && !touchedInSession.has(key)) drafts.set(key, value);
@@ -59,6 +149,12 @@ export async function hydrateMobileDrafts(): Promise<void> {
     const pairs = await AsyncStorage.multiGet(draftKeys);
     for (const [fullKey, value] of pairs) {
       if (value === null) continue;
+      if (fullKey.startsWith(DRAFT_OWNER_STORAGE_PREFIX)) {
+        const key = fullKey.slice(DRAFT_OWNER_STORAGE_PREFIX.length);
+        const owner = parseOwnerJson(value);
+        if (owner && !touchedInSession.has(key) && !draftOwners.has(key)) draftOwners.set(key, owner);
+        continue;
+      }
       const key = fullKey.slice(DRAFT_STORAGE_PREFIX.length);
       if (touchedInSession.has(key) || drafts.has(key)) continue;
       drafts.set(key, value);
@@ -99,8 +195,26 @@ function mirror(key: string, value: string | undefined) {
   }
 }
 
+function mirrorOwner(key: string, owner: DraftOwner | undefined) {
+  const fullKey = DRAFT_OWNER_STORAGE_PREFIX + key;
+  try {
+    if (!owner) webStorage()?.removeItem(fullKey);
+    else webStorage()?.setItem(fullKey, JSON.stringify(owner));
+  } catch {
+    // Best-effort web mirror.
+  }
+  try {
+    if (!owner) void AsyncStorage.removeItem(fullKey).catch(() => undefined);
+    else void AsyncStorage.setItem(fullKey, JSON.stringify(owner)).catch(() => undefined);
+  } catch {
+    // Best-effort native mirror.
+  }
+}
+
 function remove(key: string) {
   touchedInSession.add(key);
+  if (draftOwners.delete(key)) mirrorOwner(key, undefined);
+  else mirrorOwner(key, undefined);
   if (!drafts.delete(key)) {
     mirror(key, undefined);
     return;
@@ -109,9 +223,14 @@ function remove(key: string) {
   emit(key);
 }
 
-function store(key: string, value: string) {
+function store(key: string, value: string, owner?: DraftOwner) {
   ensureHydrated();
   touchedInSession.add(key);
+  const merged = mergeOwner(draftOwners.get(key), owner);
+  if (merged) {
+    draftOwners.set(key, merged);
+    mirrorOwner(key, merged);
+  }
   const changed = drafts.get(key) !== value;
   drafts.delete(key);
   drafts.set(key, value);
@@ -129,9 +248,45 @@ export function getDraft(key: string): string | undefined {
   return drafts.get(key);
 }
 
-export function setDraft(key: string, value: string): void {
+/** Read the recorded app/company owner of a draft, if any. */
+export function getDraftOwner(key: string): DraftOwner | undefined {
+  ensureHydrated();
+  return draftOwners.get(key);
+}
+
+/** Attach or update app/company ownership on an existing draft. */
+export function setDraftOwner(key: string, owner: DraftOwner | undefined): void {
+  ensureHydrated();
+  if (!drafts.has(key)) return;
+  const merged = mergeOwner(draftOwners.get(key), owner);
+  if (!merged) return;
+  draftOwners.set(key, merged);
+  mirrorOwner(key, merged);
+}
+
+/**
+ * Mark all existing drafts for `appId` as belonging to `company` (e.g. after sharing an app
+ * or once its connections reveal a company tool).
+ */
+export function tagAppDraftsCompany(appId: string, company?: string): void {
+  ensureHydrated();
+  const norm = normalizeCompanyId(company) ?? "company";
+  for (const key of drafts.keys()) {
+    const existing = draftOwners.get(key);
+    const keyAppId = APP_DRAFT_RE.exec(key)?.[1];
+    if (existing?.appId === appId || keyAppId === appId) {
+      const merged = mergeOwner(existing, { appId, company: norm });
+      if (merged) {
+        draftOwners.set(key, merged);
+        mirrorOwner(key, merged);
+      }
+    }
+  }
+}
+
+export function setDraft(key: string, value: string, owner?: DraftOwner): void {
   if (value === "") clearDraft(key);
-  else store(key, value);
+  else store(key, value, owner);
 }
 
 export function clearDraft(key: string): void {
@@ -142,6 +297,10 @@ export function clearDraft(key: string): void {
 export function clearAllDrafts(): void {
   ensureHydrated();
   for (const key of [...drafts.keys()]) remove(key);
+  for (const key of [...draftOwners.keys()]) {
+    draftOwners.delete(key);
+    mirrorOwner(key, undefined);
+  }
   touchedInSession.clear();
   webRestored = false;
   asyncHydrateStarted = false;
@@ -150,22 +309,36 @@ export function clearAllDrafts(): void {
 const APP_DRAFT_RE = /^app\.(?:form|comment|share)\.([^.]+)/;
 
 /**
- * Clear saved form, comment, and share drafts belonging to company apps (memory, web sessionStorage, and AsyncStorage).
- * Company-installed apps have deterministic `app_h...` ids; pass `companyAppIds` to include others,
- * or `includeAllAppDrafts: true` when disconnecting a pod completely.
+ * Clear saved drafts belonging to a company (memory, web sessionStorage, and AsyncStorage):
+ * - Any draft tagged with that `company` (including user-created apps shared with the company
+ *   and personal apps made from or using company tools),
+ * - Any draft matching `companyAppIds` or installed company app prefix `app_h*`,
+ * - Any share-to-company draft (`app.share.*`),
+ * - Or every app/chat-view/issue draft when `includeAllAppDrafts: true` (pod disconnect).
  */
 export async function clearCompanyAppDrafts(opts: {
+  company?: string;
   companyAppIds?: Iterable<string>;
   includeAllAppDrafts?: boolean;
 } = {}): Promise<void> {
   restoreWeb();
+  const targetCompany = normalizeCompanyId(opts.company);
   const extra = new Set(opts.companyAppIds ?? []);
-  const shouldClear = (key: string): boolean => {
+  const shouldClear = (key: string, ownerOverride?: DraftOwner): boolean => {
+    const owner = ownerOverride ?? draftOwners.get(key);
     const m = APP_DRAFT_RE.exec(key);
-    if (!m) return false;
-    if (opts.includeAllAppDrafts) return true;
-    const appId = m[1]!;
-    return appId.startsWith("app_h") || extra.has(appId);
+    const appId = owner?.appId ?? m?.[1];
+    const ownerCompany = normalizeCompanyId(owner?.company);
+    if (opts.includeAllAppDrafts) {
+      return Boolean(appId || ownerCompany || m || key.startsWith("chat.ui.") || key.startsWith("issue."));
+    }
+    if (ownerCompany !== undefined) {
+      if (targetCompany) return ownerCompany === targetCompany || ownerCompany === "company";
+      return true;
+    }
+    if (key.startsWith("app.share.")) return true;
+    if (appId && (appId.startsWith("app_h") || extra.has(appId))) return true;
+    return false;
   };
   for (const key of [...drafts.keys()]) {
     if (shouldClear(key)) remove(key);
@@ -176,21 +349,53 @@ export async function clearCompanyAppDrafts(opts: {
       const toRemove: string[] = [];
       for (let i = 0; i < store.length; i++) {
         const name = store.key(i);
-        if (name?.startsWith(DRAFT_STORAGE_PREFIX) && shouldClear(name.slice(DRAFT_STORAGE_PREFIX.length))) {
+        if (!name?.startsWith(DRAFT_STORAGE_PREFIX)) continue;
+        if (name.startsWith(DRAFT_OWNER_STORAGE_PREFIX)) {
+          const key = name.slice(DRAFT_OWNER_STORAGE_PREFIX.length);
+          const storedOwner = parseOwnerJson(store.getItem(name));
+          if (shouldClear(key, storedOwner)) toRemove.push(name);
+          continue;
+        }
+        const key = name.slice(DRAFT_STORAGE_PREFIX.length);
+        const storedOwner = parseOwnerJson(store.getItem(DRAFT_OWNER_STORAGE_PREFIX + key));
+        if (shouldClear(key, storedOwner)) {
           toRemove.push(name);
+          toRemove.push(DRAFT_OWNER_STORAGE_PREFIX + key);
         }
       }
-      for (const name of toRemove) store.removeItem(name);
+      for (const name of new Set(toRemove)) store.removeItem(name);
     } catch {
       // Best-effort
     }
   }
   try {
     const allKeys = await AsyncStorage.getAllKeys();
-    const doomed = allKeys.filter(
-      (k) => k.startsWith(DRAFT_STORAGE_PREFIX) && shouldClear(k.slice(DRAFT_STORAGE_PREFIX.length)),
-    );
-    if (doomed.length > 0) await AsyncStorage.multiRemove(doomed);
+    const draftKeys = allKeys.filter((k) => k.startsWith(DRAFT_STORAGE_PREFIX));
+    if (draftKeys.length > 0) {
+      const ownerKeys = draftKeys.filter((k) => k.startsWith(DRAFT_OWNER_STORAGE_PREFIX));
+      const storedOwners = new Map<string, DraftOwner>();
+      if (ownerKeys.length > 0) {
+        const ownerPairs = await AsyncStorage.multiGet(ownerKeys);
+        for (const [fullKey, raw] of ownerPairs) {
+          const parsed = parseOwnerJson(raw);
+          if (parsed) storedOwners.set(fullKey.slice(DRAFT_OWNER_STORAGE_PREFIX.length), parsed);
+        }
+      }
+      const doomed = new Set<string>();
+      for (const fullKey of draftKeys) {
+        if (fullKey.startsWith(DRAFT_OWNER_STORAGE_PREFIX)) {
+          const key = fullKey.slice(DRAFT_OWNER_STORAGE_PREFIX.length);
+          if (shouldClear(key, storedOwners.get(key))) doomed.add(fullKey);
+        } else {
+          const key = fullKey.slice(DRAFT_STORAGE_PREFIX.length);
+          if (shouldClear(key, storedOwners.get(key))) {
+            doomed.add(fullKey);
+            doomed.add(DRAFT_OWNER_STORAGE_PREFIX + key);
+          }
+        }
+      }
+      if (doomed.size > 0) await AsyncStorage.multiRemove([...doomed]);
+    }
   } catch {
     // Best-effort
   }
@@ -215,14 +420,23 @@ function useStoredDraft(key: string | undefined): string | undefined {
 
 export type SetDraft<T> = (next: T | ((prev: T) => T)) => void;
 
-export function useDraft(key: string | undefined, initial = ""): [string, SetDraft<string>, () => void] {
+export function useDraft(key: string | undefined, initial = "", owner?: DraftOwner): [string, SetDraft<string>, () => void] {
   const [local, setLocal] = useState(initial);
   const stored = useStoredDraft(key);
+  const ownerAppId = owner?.appId;
+  const ownerCompany = owner?.company;
+  const ownerRef = useRef<DraftOwner | undefined>(owner);
+  ownerRef.current = owner;
+  useEffect(() => {
+    if (key !== undefined && (ownerAppId || ownerCompany)) {
+      setDraftOwner(key, { ...(ownerAppId ? { appId: ownerAppId } : {}), ...(ownerCompany ? { company: ownerCompany } : {}) });
+    }
+  }, [key, ownerAppId, ownerCompany]);
   const set = useCallback<SetDraft<string>>((next) => {
     if (key === undefined) { setLocal(next); return; }
     const value = typeof next === "function" ? next(getDraft(key) ?? initial) : next;
     if (value === initial) clearDraft(key);
-    else store(key, value);
+    else store(key, value, ownerRef.current);
   }, [key, initial]);
   const clear = useCallback(() => {
     if (key === undefined) setLocal(initial);
@@ -298,9 +512,18 @@ export interface FieldFormDraftResult {
 export function useFieldFormDraft(
   key: string | undefined,
   savedValues: Record<string, unknown>,
-  opts: { savedReady?: boolean } = {},
+  opts: { savedReady?: boolean; owner?: DraftOwner } = {},
 ): FieldFormDraftResult {
   const savedReady = opts.savedReady !== false;
+  const ownerAppId = opts.owner?.appId;
+  const ownerCompany = opts.owner?.company;
+  const ownerRef = useRef<DraftOwner | undefined>(opts.owner);
+  ownerRef.current = opts.owner;
+  useEffect(() => {
+    if (key !== undefined && (ownerAppId || ownerCompany)) {
+      setDraftOwner(key, { ...(ownerAppId ? { appId: ownerAppId } : {}), ...(ownerCompany ? { company: ownerCompany } : {}) });
+    }
+  }, [key, ownerAppId, ownerCompany]);
   const [localMap, setLocalMap] = useState<FieldDraftMap>({});
   const rawStored = useStoredDraft(key);
   const draftMap = useMemo(
@@ -338,7 +561,7 @@ export function useFieldFormDraft(
       const prev = parseFieldDraftMap(getDraft(key));
       const next = updater(prev);
       if (Object.keys(next).length === 0) clearDraft(key);
-      else store(key, JSON.stringify(next));
+      else store(key, JSON.stringify(next), ownerRef.current);
     },
     [key],
   );

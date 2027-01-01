@@ -2,7 +2,7 @@ import { useMemo, useState } from "react";
 import { AlertCircle, Check, Eye, Globe, ShieldAlert, Users } from "lucide-react";
 import { staticCheckApp, type AppDoc, type AppSummary, type HubUserRole } from "@helm/protocol";
 import { cx, Modal, Spinner } from "../../components/ui";
-import { formatRemoteFieldValue, useFieldFormDraft } from "../../lib/drafts";
+import { formatRemoteFieldValue, resolveAppDraftCompany, tagAppDraftsCompany, useFieldFormDraft } from "../../lib/drafts";
 import { summarizeAppAccess } from "./app-helpers";
 
 export interface ShareSheetProps {
@@ -36,7 +36,13 @@ export function ShareSheet({ summary, doc, userRole, companyName, defaultChangeW
     }),
     [doc.name, summary.about, doc.description, defaultChangeWords],
   );
-  const { values, remoteChanges, setField, useRemoteValue, clearForm } = useFieldFormDraft(`app.share.${doc.id}`, savedValues);
+  const shareCompany = resolveAppDraftCompany({ appId: doc.id, origin: summary.origin, isCompanyApp: true }) ?? "company";
+  const shareOwner = useMemo(() => ({ appId: doc.id, company: shareCompany }), [doc.id, shareCompany]);
+  const { values, remoteChanges, setField, useRemoteValue, clearForm } = useFieldFormDraft(
+    `app.share.${doc.id}`,
+    savedValues,
+    { owner: shareOwner },
+  );
   const name = String(values.name ?? "");
   const about = String(values.about ?? "");
   const audience = values.audience === "opt_in" ? "opt_in" : "everybody";
@@ -60,6 +66,7 @@ export function ShareSheet({ summary, doc, userRole, companyName, defaultChangeW
         ...(isUpdate && changeWords.trim() ? { words: changeWords.trim() } : {}),
       });
       clearForm();
+      tagAppDraftsCompany(doc.id, shareCompany);
       setResult(res);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Couldn't share right now. Try again.");

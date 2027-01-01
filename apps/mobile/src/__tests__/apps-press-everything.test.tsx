@@ -37,8 +37,8 @@ beforeEach(() => {
   globalThis.WebSocket = FakeSocket as unknown as typeof WebSocket;
 });
 
-afterEach(() => {
-  screen?.close();
+afterEach(async () => {
+  await screen?.close();
   screen = undefined;
   rpc?.restore();
   rpc = undefined;

@@ -100,6 +100,13 @@ export const CodePartSlot = memo(function CodePartSlot({
         <UiPart
           ui={syntheticUi}
           onRunAction={handleUiAction}
+          onFlagIssue={({ title, detail }) => {
+            host.tellOwner({
+              componentId: cid,
+              title: title || `${component.title ?? "Custom view"} issue`,
+              detail,
+            });
+          }}
         />
         {declaredActions.length > 0 ? (
           <View style={s.actions}>

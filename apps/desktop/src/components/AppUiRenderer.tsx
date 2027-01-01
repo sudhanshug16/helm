@@ -8,7 +8,7 @@ import {
   rowActionPayload, sortRows, telemetryParts, uiTone, uiToneBg, uiToneSoft, uiToneText, validateFields,
   type FieldValues, type PendingAction, type SortDir,
 } from "../lib/automations";
-import { formatRemoteFieldValue, useFieldFormDraft } from "../lib/drafts";
+import { formatRemoteFieldValue, useFieldFormDraft, type DraftOwner } from "../lib/drafts";
 import { cx, EmptyState, Markdown, Modal, Pill, Spinner } from "./ui";
 
 type Payload = Record<string, unknown>;
@@ -20,6 +20,7 @@ interface RenderCtx {
   params: Payload;
   busy: boolean;
   draftKeyPrefix?: string;
+  draftOwner?: DraftOwner;
 }
 
 /* ------------------------------ confirm ------------------------------ */
@@ -290,7 +291,11 @@ function DetailBlock({ block, ctx }: { block: Extract<AutomationUiBlock, { type:
 function FormBlock({ block, ctx, blockIndex }: { block: Extract<AutomationUiBlock, { type: "form" }>; ctx: RenderCtx; blockIndex: number }) {
   const savedDefaults = useMemo(() => fieldDefaults(block.fields), [block.fields]);
   const draftKey = ctx.draftKeyPrefix ? `${ctx.draftKeyPrefix}.form.${blockIndex}.${block.action}` : undefined;
-  const { values, remoteChanges, setField, useRemoteValue, clearSubmitted } = useFieldFormDraft(draftKey, savedDefaults);
+  const { values, remoteChanges, setField, useRemoteValue, clearSubmitted } = useFieldFormDraft(
+    draftKey,
+    savedDefaults,
+    { ...(ctx.draftOwner ? { owner: ctx.draftOwner } : {}) },
+  );
   const [errors, setErrors] = useState<Record<string, string>>({});
   const submit = (event: FormEvent) => {
     event.preventDefault();
@@ -705,7 +710,7 @@ function Block({ block, ctx, blockIndex }: { block: AutomationUiBlock; ctx: Rend
 }
 
 /** Renders a structured `AutomationUiSpec` with Helm's UI Kit. */
-export function AppUiRenderer({ spec, telemetry, durationMs, params = {}, busy = false, error, onAction, onParamsChange, onFlagIssue, hideTitle = false, draftKeyPrefix }: {
+export function AppUiRenderer({ spec, telemetry, durationMs, params = {}, busy = false, error, onAction, onParamsChange, onFlagIssue, hideTitle = false, draftKeyPrefix, draftOwner }: {
   spec: AutomationUiSpec; telemetry?: AutomationRunTelemetry; durationMs?: number;
   params?: Payload; busy?: boolean; error?: string | null;
   onAction: AutomationActionHandler; onParamsChange: (params: Payload) => unknown;
@@ -715,11 +720,14 @@ export function AppUiRenderer({ spec, telemetry, durationMs, params = {}, busy =
   hideTitle?: boolean;
   /** Stable prefix for persisting form block drafts across chat switches and reloads. */
   draftKeyPrefix?: string;
+  /** App/company ownership recorded alongside persisted form drafts. */
+  draftOwner?: DraftOwner;
 }) {
   const [pending, setPending] = useState<PendingAction>();
   const ctx: RenderCtx = {
     busy, params, onParamsChange,
     ...(draftKeyPrefix ? { draftKeyPrefix } : {}),
+    ...(draftOwner ? { draftOwner } : {}),
     request: (next) => dispatchUiAction(next, { confirm: setPending, run: onAction }),
   };
   const hasHeader = hideTitle || spec.blocks[0]?.type === "header";

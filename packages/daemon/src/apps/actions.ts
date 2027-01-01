@@ -208,6 +208,8 @@ interface ResolvedActionSpec {
   after?: AppActionAfter;
   fromCodePart: boolean;
   selectionCount: number;
+  isRecordComment?: boolean;
+  isPageRecord?: boolean;
   form?: AppFormComponent;
   batchAction?: StudioBatchAction;
 }
@@ -502,6 +504,16 @@ function resolveActionTarget(
     if (rawRecId === undefined || rawRecId === null || rawRecId === "") {
       return { ok: false, message: "Missing record id for this comment." };
     }
+    const hasConstRecordId = Boolean(comp.recordId && "const" in comp.recordId);
+    const pageParamId = comp.recordId && "param" in comp.recordId
+      ? params[comp.recordId.param]
+      : (params.id ?? params.recordId);
+    const isPageRecord =
+      !hasConstRecordId &&
+      pageParamId !== undefined &&
+      pageParamId !== null &&
+      String(pageParamId) !== "" &&
+      String(pageParamId) === String(rawRecId);
     const idVal = typeof rawRecId === "string" && /^\d+$/.test(rawRecId) ? Number(rawRecId) : rawRecId;
     return {
       ok: true,
@@ -518,6 +530,8 @@ function resolveActionTarget(
         after: { refresh: true },
         fromCodePart: false,
         selectionCount: 1,
+        isRecordComment: true,
+        isPageRecord,
       },
     };
   }
@@ -696,7 +710,11 @@ async function runAppActionInner(
   // 2. Match connection slot
   const matches = matchAppConnections(doc, slotBindings, deps);
   const slotMatch = matches.find((m) => m.slot === spec.connectionSlot);
-  const connLabel = slotMatch?.name ?? spec.connectionSlot;
+  const boundCandidate = slotMatch?.boundConnectionId
+    ? slotMatch.candidates.find((c) => c.id === slotMatch.boundConnectionId)
+    : undefined;
+  const boundConnName = boundCandidate?.name?.trim() || slotMatch?.boundConnectionId;
+  const connLabel = boundConnName || slotMatch?.name || spec.connectionSlot;
   if (!slotMatch || slotMatch.state !== "matched" || !slotMatch.boundConnectionId) {
     const msg =
       slotMatch?.state === "needs_signin"
@@ -755,6 +773,7 @@ async function runAppActionInner(
 
   const isReadOnly = toolDef.annotations?.readOnlyHint === true;
   const isDestructive = toolDef.annotations?.destructiveHint === true;
+  const serverConfirm = Boolean(toolUiMeta(toolDef).confirm);
   const isUndoable = !isDestructive && toolUndoableHint(toolDef);
   const summary = {
     connection: connLabel,
@@ -778,10 +797,24 @@ async function runAppActionInner(
   }
 
   // 5. Confirmation gate:
-  // - Non-read-only tools ALWAYS ask unless undoable + opted in + NOT from a code part + NOT destructive.
+  // - Non-read-only tools ALWAYS ask unless:
+  //   (a) a native record comment where the tool is not destructive, asks for no confirmation itself,
+  //       the UI showed the person's own bound connection name, and the record is the one on the page; or
+  //   (b) undoable + opted in + NOT from a code part + NOT destructive + no server confirm prompt.
+  const canSkipCommentConfirm =
+    spec.isRecordComment === true &&
+    !spec.fromCodePart &&
+    !isDestructive &&
+    !serverConfirm &&
+    spec.isPageRecord === true &&
+    typeof input.shownConnectionName === "string" &&
+    input.shownConnectionName.trim().length > 0 &&
+    input.shownConnectionName.trim() === boundConnName;
+
   const canSkipConfirm =
     isReadOnly ||
-    (isUndoable && !isDestructive && !spec.fromCodePart && spec.confirm?.skipIfUndoable === true);
+    canSkipCommentConfirm ||
+    (isUndoable && !isDestructive && !serverConfirm && !spec.fromCodePart && spec.confirm?.skipIfUndoable === true);
 
   if (!canSkipConfirm && input.confirmed !== true) {
     const confirm = buildConfirmationCopy(spec, toolDef, connLabel, input.row);

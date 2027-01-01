@@ -245,7 +245,7 @@ export function HubSettings({ initial, api: apiOverride, mode = "full" }: {
     setError("");
     try {
       const next = await api.hubConfigure(hubPatch(draft), draft.apiKey.trim());
-      if (!next.config.enabled) clearCompanyAppDrafts();
+      if (!next.config.enabled) clearCompanyAppDrafts({ company: status?.url || next.config.url || undefined });
       setStatus(next);
       setDraft(hubDraft(next));
       setDirty(false);

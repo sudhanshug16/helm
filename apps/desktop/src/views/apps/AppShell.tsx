@@ -350,11 +350,18 @@ export function AppShell({
       row?: Record<string, unknown>;
       rowIds?: string[];
       args?: Record<string, unknown>;
+      params?: Record<string, unknown>;
       confirmed?: boolean;
+      shownConnectionName?: string;
       requestId: string;
     },
     opts: { dryRun?: boolean; draftDoc?: AppDoc } = {},
   ): Promise<AppsActionResult> => {
+    const mergedParams = req.params && Object.keys(req.params).length > 0
+      ? req.params
+      : Object.keys(pageParams).length > 0
+        ? pageParams
+        : undefined;
     return api.action({
       appId: doc.id,
       actionKey: req.actionKey,
@@ -363,8 +370,9 @@ export function AppShell({
       ...(req.args ? { args: req.args } : {}),
       ...(req.rowIds ? { rowIds: req.rowIds } : {}),
       ...(req.row ? { row: req.row } : {}),
-      ...(Object.keys(pageParams).length > 0 ? { params: pageParams } : {}),
+      ...(mergedParams ? { params: mergedParams } : {}),
       ...(req.confirmed ? { confirmed: true } : {}),
+      ...(req.shownConnectionName ? { shownConnectionName: req.shownConnectionName } : {}),
       ...(opts.dryRun ? { dryRun: true } : {}),
       ...(opts.draftDoc ? { draftDoc: opts.draftDoc } : {}),
     });
