@@ -4,19 +4,29 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   APP_SCHEMA_VERSION,
+  buildMakeItLivePrompt,
   canonicalAppDoc,
   createBlankApp,
+  newStudioId,
+  normalizeQueryResult,
+  readField,
+  staticCheckApp,
   type AppDoc,
   type AppId,
+  type ChatUi,
   type ChatUiId,
+  type ChatUiSourceRef,
   type ComponentId,
   type ItemId,
   type PageId,
   type QueryId,
+  type StudioRow,
+  type ThreadId,
 } from "@helm/protocol";
 import { createHubServer } from "../../../hub/src/server";
 import { HelmDaemon } from "../server";
-import { keepChatUiAsApp, parseMetricDisplay } from "../agents/app-tools";
+import { chatUiToAppDoc, keepChatUiAsApp, parseMetricDisplay } from "../agents/app-tools";
+import { formatStatHeadline, htmlReadsRuntimeData, verifyColumnMatchesRows } from "../agents/live-proof";
 import { createLaundryMcpServer } from "./fixtures/laundry-mcp";
 
 const tempDirs: string[] = [];
@@ -354,19 +364,21 @@ describe("xd/first-make regressions", () => {
       ctx,
     );
     expect(mcpRes.status).toBe("ok");
+    const rushRaw = ((mcpRes as { output: { result?: { items?: Record<string, unknown>[] } } }).output.result?.items ?? []);
+    expect(rushRaw.length).toBeGreaterThan(0);
 
     const shown = await daemon.tools.invoke(
       "helm_show",
       {
-        title: "Today's Late Rush Orders",
-        fallback: "5 rush orders totaling $218.50.",
+        title: "Today's Rush Orders",
+        fallback: `${rushRaw.length} rush orders totaling $218.50.`,
         kind: "blocks",
         blocks: [
-          { type: "header", title: "Today's Late Rush Orders", subtitle: "Orders flagged rush or past pickup target" },
+          { type: "header", title: "Today's Rush Orders", subtitle: "Orders flagged rush or past pickup target" },
           {
             type: "metrics",
             items: [
-              { label: "Late rush orders", value: 5 },
+              { label: "Rush orders", value: rushRaw.length },
               { label: "Total value", value: "$218.50" },
               { label: "Zones affected", value: 3 },
             ],
@@ -378,7 +390,11 @@ describe("xd/first-make regressions", () => {
               { key: "status", label: "Status", kind: "badge" },
               { key: "priority", label: "Priority", kind: "badge" },
             ],
-            rows: [{ order_number: "LD-100001", status: "washing", priority: "rush" }],
+            rows: rushRaw.slice(0, 3).map((r) => ({
+              order_number: r.order_number,
+              status: r.status,
+              priority: r.priority,
+            })),
           },
         ],
       },
@@ -395,28 +411,40 @@ describe("xd/first-make regressions", () => {
     expect(kept.isSnapshot).toBe(false);
     // Description comes from header subtitle, NOT "Kept from chat view ..."
     expect(kept.doc.description).toBe("Orders flagged rush or past pickup target");
-    // Has a live query backed by freshfold orders with priority=rush filter!
+    // Has a live list query backed by freshfold orders with priority=rush filter + live filtered aggregate for Rush orders!
     const queries = Object.values(kept.doc.queries);
-    expect(queries).toHaveLength(1);
-    expect(queries[0]).toMatchObject({
-      kind: "list",
-      connection: "freshfold",
-      resource: "orders",
-      filters: [expect.objectContaining({ field: "priority", op: "eq", value: { const: "rush" } })],
-    });
+    expect(queries.some((q) =>
+      q.kind === "list" &&
+      q.connection === "freshfold" &&
+      q.resource === "orders" &&
+      q.filters?.some((f) => f.field === "priority" && f.op === "eq"),
+    )).toBe(true);
+    expect(queries.some((q) =>
+      q.kind === "aggregate" &&
+      !q.via &&
+      q.resource === "orders" &&
+      q.metrics.includes("count"),
+    )).toBe(true);
     // Has a real table component (NOT a frozen code card titled "Kept view")!
     const comps = Object.values(kept.doc.components);
     expect(comps.some((c) => c.type === "table")).toBe(true);
     expect(comps.some((c) => c.type === "code")).toBe(false);
-    // Preserves $218.50 currency prefix and 2 decimals!
+    // Proven Rush orders stat is live (has query, NO snapshotAt); unproven stats carry snapshotAt!
+    const rushStat = comps.find((c) => c.type === "widget" && c.kind === "stat" && c.label === "Rush orders");
+    expect(rushStat?.type === "widget" && rushStat.kind === "stat" && Boolean(rushStat.query)).toBe(true);
+    expect(rushStat?.type === "widget" && rushStat.kind === "stat" && rushStat.snapshotAt).toBeUndefined();
     const moneyStat = comps.find((c) => c.type === "widget" && c.kind === "stat" && c.label === "Total value");
     expect(moneyStat).toMatchObject({ value: 218.5, prefix: "$", decimals: 2 });
+    expect(moneyStat?.type === "widget" && moneyStat.kind === "stat" && Boolean(moneyStat.snapshotAt)).toBe(true);
+    const zonesStat = comps.find((c) => c.type === "widget" && c.kind === "stat" && c.label === "Zones affected");
+    expect(zonesStat?.type === "widget" && zonesStat.kind === "stat" && Boolean(zonesStat.snapshotAt)).toBe(true);
 
-    // Loading the kept app page executes LIVE against FreshFold MCP!
+    // Loading the kept app page executes ALL live queries against FreshFold MCP!
     const page = await daemon.apps.runtime.page({ appId: kept.summary.id, pageId: kept.doc.homePageId, fresh: true });
-    const qid = Object.keys(kept.doc.queries)[0]!;
-    expect(page.sources[qid]?.status).toBe("ok");
-    expect((page.sources[qid]?.rows?.length ?? 0)).toBeGreaterThan(0);
+    for (const qid of Object.keys(kept.doc.queries)) {
+      expect(page.sources[qid]?.status).toBe("ok");
+      expect((page.sources[qid]?.rows?.length ?? 0)).toBeGreaterThan(0);
+    }
 
     // 2. Non-live static view (no tool provenance) -> honest snapshotAt, NO "Kept view" title, $218.50 preserved
     const thread2 = daemon.core.createThread({ title: "Manual table" });
@@ -452,5 +480,654 @@ describe("xd/first-make regressions", () => {
     expect(parseMetricDisplay("$218.50")).toEqual({ value: 218.5, prefix: "$", decimals: 2 });
     expect(parseMetricDisplay("98.4%")).toEqual({ value: 98.4, decimals: 1, unit: "%" });
     expect(parseMetricDisplay("All clear")).toEqual({ text: "All clear" });
+  });
+
+  test("Strict live proof with fake AI + laundry MCP: count, sum, filtered count, renamed column, colliding field names, equal-by-chance, HTML, and Make it live proof", async () => {
+    const laundry = createLaundryMcpServer({ orderCount: 16, driverCount: 8, customerCount: 12 });
+    const laundryUrl = laundry.listen();
+    cleanups.push(() => laundry.close());
+
+    const dataDir = makeTempDir("helm-live-proof-");
+    const daemon = new HelmDaemon({
+      config: { port: 0, dataDir, dbPath: ":memory:", podName: "live-proof", enablePlaywright: false },
+      env: { HOME: dataDir, HELM_DATA_DIR: dataDir },
+      coreOptions: { seedDefaults: true },
+    });
+    cleanups.push(() => daemon.stop());
+
+    daemon.mcpClients.register({
+      id: "freshfold",
+      name: "FreshFold Laundry",
+      transport: "http",
+      url: laundryUrl,
+      enabled: true,
+    });
+    await daemon.mcpClients.discoverTools("freshfold");
+
+    const requester = { type: "owner" as const, id: "owner", name: "Maya" };
+
+    // A. Count + Sum + Renamed columns + Cut list + Equal-by-chance metric (realistic fake-AI turn)
+    const tAll = daemon.core.createThread({ title: "All orders audit" });
+    const ctxAll = { threadId: tAll.id, requester };
+    const allRes = await daemon.tools.invoke(
+      "mcp_call",
+      { server: "freshfold", tool: "records_query", arguments: { resource: "orders", pageSize: 50 } },
+      ctxAll,
+    );
+    expect(allRes.status).toBe("ok");
+    const allRows = ((allRes as { output: { result?: { items?: Record<string, unknown>[] } } }).output.result?.items ?? []);
+    expect(allRows).toHaveLength(16);
+    const totalBags = allRows.reduce((s, r) => s + Number(r.bags_count ?? 0), 0);
+
+    const shownAll = await daemon.tools.invoke(
+      "helm_show",
+      {
+        title: "Laundry Orders",
+        fallback: `16 orders, ${totalBags} total bags.`,
+        kind: "blocks",
+        blocks: [
+          {
+            type: "metrics",
+            items: [
+              { label: "Total orders", value: 16 },
+              { label: "Total bags count", value: totalBags },
+              // Equal by chance to 16 orders, different meaning -> MUST NOT become live!
+              { label: "Zones affected", value: 16 },
+              // Extra qualifier "late" not in unfiltered query -> MUST NOT become live!
+              { label: "Late orders", value: 16 },
+            ],
+          },
+          {
+            type: "table",
+            title: "Top Orders",
+            columns: [
+              { key: "order", label: "Order" },
+              { key: "bags", label: "Bags count", kind: "number" },
+              { key: "state", label: "Status", kind: "badge" },
+            ],
+            rows: allRows.slice(0, 4).map((r) => ({
+              order: r.order_number,
+              bags: r.bags_count,
+              state: r.status,
+            })),
+          },
+        ],
+      },
+      ctxAll,
+    );
+    expect(shownAll.status).toBe("ok");
+    const uiAllId = /^shown as (ui_[A-Za-z0-9]+)/.exec(String((shownAll as { output: unknown }).output))?.[1] as ChatUiId;
+    const keptAll = keepChatUiAsApp(
+      { core: daemon.core, apps: daemon.apps, attachments: daemon.attachments, mcpClients: daemon.mcpClients },
+      { chatUiId: uiAllId },
+    );
+    expect(staticCheckApp(keptAll.doc).ok).toBe(true);
+    expect(keptAll.isSnapshot).toBe(false);
+
+    const liveTbl = Object.values(keptAll.doc.components).find((c) => c.type === "table");
+    expect(liveTbl?.type).toBe("table");
+    if (liveTbl?.type === "table") {
+      expect(liveTbl.columns.map((c) => c.field)).toEqual(["order_number", "bags_count", "status"]);
+    }
+
+    const statByLabel = (doc: typeof keptAll.doc, lbl: string) =>
+      Object.values(doc.components).find((c) => c.type === "widget" && c.kind === "stat" && c.label === lbl);
+    const totalOrdersStat = statByLabel(keptAll.doc, "Total orders");
+    const totalBagsStat = statByLabel(keptAll.doc, "Total bags count");
+    const zonesStat = statByLabel(keptAll.doc, "Zones affected");
+    const lateStat = statByLabel(keptAll.doc, "Late orders");
+
+    expect(totalOrdersStat?.type === "widget" && totalOrdersStat.kind === "stat" && totalOrdersStat.valueField).toBe("count");
+    expect(totalOrdersStat?.type === "widget" && totalOrdersStat.kind === "stat" && totalOrdersStat.snapshotAt).toBeUndefined();
+    expect(totalBagsStat?.type === "widget" && totalBagsStat.kind === "stat" && totalBagsStat.valueField).toBe("sum:bags_count");
+    expect(totalBagsStat?.type === "widget" && totalBagsStat.kind === "stat" && totalBagsStat.snapshotAt).toBeUndefined();
+    expect(zonesStat?.type === "widget" && zonesStat.kind === "stat" && zonesStat.query).toBeUndefined();
+    expect(zonesStat?.type === "widget" && zonesStat.kind === "stat" && Boolean(zonesStat.snapshotAt)).toBe(true);
+    expect(lateStat?.type === "widget" && lateStat.kind === "stat" && lateStat.query).toBeUndefined();
+    expect(lateStat?.type === "widget" && lateStat.kind === "stat" && Boolean(lateStat.snapshotAt)).toBe(true);
+
+    // Execute live against laundry MCP and verify exact count & sum!
+    const liveAllPage = await daemon.apps.runtime.page({ appId: keptAll.summary.id, pageId: keptAll.doc.homePageId, fresh: true });
+    const aggQid = totalOrdersStat?.type === "widget" && totalOrdersStat.kind === "stat" ? totalOrdersStat.query! : undefined;
+    expect(aggQid).toBeTruthy();
+    expect(liveAllPage.sources[aggQid!]?.status).toBe("ok");
+    expect(liveAllPage.sources[aggQid!]?.rows?.[0]?.count).toBe(16);
+    expect(liveAllPage.sources[aggQid!]?.rows?.[0]?.["sum:bags_count"]).toBe(totalBags);
+
+    // B. Filtered count + Reordered rows rejected
+    const tRush = daemon.core.createThread({ title: "Rush filtered" });
+    const ctxRush = { threadId: tRush.id, requester };
+    const rushRes = await daemon.tools.invoke(
+      "mcp_call",
+      {
+        server: "freshfold",
+        tool: "records_query",
+        arguments: { resource: "orders", filters: [{ field: "priority", op: "eq", value: "rush" }], pageSize: 50 },
+      },
+      ctxRush,
+    );
+    const rushRows = ((rushRes as { output: { result?: { items?: Record<string, unknown>[] } } }).output.result?.items ?? []);
+    expect(rushRows.length).toBeGreaterThan(1);
+
+    const shownReordered = await daemon.tools.invoke(
+      "helm_show",
+      {
+        title: "Rush Orders",
+        fallback: `${rushRows.length} rush orders.`,
+        kind: "blocks",
+        blocks: [
+          { type: "metrics", items: [{ label: "Rush orders", value: rushRows.length }] },
+          {
+            type: "table",
+            title: "Reordered Rush",
+            columns: [{ key: "order_number", label: "Order" }],
+            rows: [...rushRows].reverse().slice(0, 3).map((r) => ({ order_number: r.order_number })),
+          },
+        ],
+      },
+      ctxRush,
+    );
+    const uiReorderedId = /^shown as (ui_[A-Za-z0-9]+)/.exec(String((shownReordered as { output: unknown }).output))?.[1] as ChatUiId;
+    const keptReordered = keepChatUiAsApp(
+      { core: daemon.core, apps: daemon.apps, attachments: daemon.attachments, mcpClients: daemon.mcpClients },
+      { chatUiId: uiReorderedId },
+    );
+    expect(Object.values(keptReordered.doc.components).some((c) => c.type === "table")).toBe(false);
+    expect(Object.values(keptReordered.doc.components).some((c) => c.type === "code" && Boolean(c.snapshotAt))).toBe(true);
+    const rushCountStat = statByLabel(keptReordered.doc, "Rush orders");
+    expect(rushCountStat?.type === "widget" && rushCountStat.kind === "stat" && rushCountStat.valueField).toBe("count");
+
+    // C. Two tools with the same field name (`total`) + Equal by chance (`5 = 5` under another field name)
+    const nowIso = "2026-01-02T03:10:00.000Z";
+    const mkUi = (blocks: NonNullable<ChatUi["payload"]["blocks"]>): ChatUi => ({
+      id: "ui_test0001" as ChatUiId,
+      threadId: tAll.id as ThreadId,
+      title: "Ops Check",
+      fallback: "Summary",
+      kind: "blocks",
+      payload: { blocks },
+      createdAt: nowIso,
+    });
+
+    const twoToolsDifferent = chatUiToAppDoc(
+      mkUi([{ type: "metrics", items: [{ label: "Total", value: 5 }] }]),
+      {
+        sources: [
+          { server: "freshfold", tool: "summary_a", recordedAnswer: { total: 5 }, declared: false },
+          { server: "freshfold", tool: "summary_b", recordedAnswer: { total: 12 }, declared: false },
+        ],
+      },
+    );
+    const pickedQ = Object.values(twoToolsDifferent.doc.queries)[0];
+    expect(pickedQ?.kind === "tool" && pickedQ.tool).toBe("summary_a");
+
+    const twoToolsTied = chatUiToAppDoc(
+      mkUi([{ type: "metrics", items: [{ label: "Total", value: 5 }] }]),
+      {
+        sources: [
+          { server: "freshfold", tool: "summary_a", recordedAnswer: { total: 5 }, declared: false },
+          { server: "freshfold", tool: "summary_b", recordedAnswer: { total: 5 }, declared: false },
+        ],
+      },
+    );
+    expect(Object.keys(twoToolsTied.doc.queries)).toHaveLength(0);
+    expect(twoToolsTied.isSnapshot).toBe(true);
+
+    const equalByChance = chatUiToAppDoc(
+      mkUi([{ type: "metrics", items: [{ label: "Late rush orders", value: 5 }] }]),
+      {
+        sources: [
+          { server: "freshfold", tool: "driver_stats", recordedAnswer: { driver_count: 5 }, declared: false },
+        ],
+      },
+    );
+    expect(Object.keys(equalByChance.doc.queries)).toHaveLength(0);
+    expect(equalByChance.isSnapshot).toBe(true);
+
+    // D. HTML views (Rule 2): live ONLY when declared AND really reads window.helmApp.initialData
+    const makeHtmlUi = (html: string, sources: ChatUiSourceRef[]): ChatUi => ({
+      id: "ui_html0001" as ChatUiId,
+      threadId: tAll.id as ThreadId,
+      title: "Live HTML",
+      fallback: "HTML view",
+      kind: "html",
+      payload: { html, sources },
+      createdAt: nowIso,
+    });
+    const htmlLive = chatUiToAppDoc(
+      makeHtmlUi(
+        `<div id="out"></div><script>const d = window.helmApp.initialData; document.getElementById('out').textContent = JSON.stringify(d.sources.data);</script>`,
+        [{ server: "freshfold", tool: "daily_summary", declared: true, recordedAnswer: { ok: true } }],
+      ),
+    );
+    expect(htmlLive.isSnapshot).toBe(false);
+    expect(Object.keys(htmlLive.doc.queries)).toHaveLength(1);
+
+    const htmlHardcoded = chatUiToAppDoc(
+      makeHtmlUi(
+        `<div><h1>5 rush orders</h1><p>$218.50</p></div>`,
+        [{ server: "freshfold", tool: "daily_summary", declared: true, recordedAnswer: { ok: true } }],
+      ),
+    );
+    expect(htmlHardcoded.isSnapshot).toBe(true);
+    expect(Object.keys(htmlHardcoded.doc.queries)).toHaveLength(0);
+
+    const htmlUndeclared = chatUiToAppDoc(
+      makeHtmlUi(
+        `<div id="out"></div><script>document.getElementById('out').textContent = String(window.helmApp.initialData.sources.data);</script>`,
+        [{ server: "freshfold", tool: "daily_summary", declared: false, recordedAnswer: { ok: true } }],
+      ),
+    );
+    expect(htmlUndeclared.isSnapshot).toBe(true);
+    expect(Object.keys(htmlUndeclared.doc.queries)).toHaveLength(0);
+    expect(htmlReadsRuntimeData(`<script>// window.helmApp.initialData\ndocument.body.textContent='5';</script>`)).toBe(false);
+
+    // E. "Make it live" prompt + proof check in `helm_app_change` (Rule 4)
+    const tLiveFix = daemon.core.createThread({ title: "Make it live test" });
+    const ctxLiveFix = { threadId: tLiveFix.id, requester };
+    await daemon.tools.invoke(
+      "mcp_call",
+      {
+        server: "freshfold",
+        tool: "records_query",
+        arguments: { resource: "orders", filters: [{ field: "priority", op: "eq", value: "rush" }], pageSize: 50 },
+      },
+      ctxLiveFix,
+    );
+    const shownMixed = await daemon.tools.invoke(
+      "helm_show",
+      {
+        title: "Dispatch Desk",
+        fallback: `Express queue: ${rushRows.length}`,
+        kind: "blocks",
+        blocks: [
+          { type: "metrics", items: [{ label: "Express queue", value: rushRows.length }] },
+          {
+            type: "table",
+            title: "Rush Table",
+            columns: [{ key: "order_number", label: "Order" }],
+            rows: rushRows.slice(0, 2).map((r) => ({ order_number: r.order_number })),
+          },
+        ],
+      },
+      ctxLiveFix,
+    );
+    const uiMixedId = /^shown as (ui_[A-Za-z0-9]+)/.exec(String((shownMixed as { output: unknown }).output))?.[1] as ChatUiId;
+    const keptMixed = keepChatUiAsApp(
+      { core: daemon.core, apps: daemon.apps, attachments: daemon.attachments, mcpClients: daemon.mcpClients },
+      { chatUiId: uiMixedId },
+    );
+
+    const prompt = buildMakeItLivePrompt(keptMixed.doc);
+    expect(prompt).toContain("Express queue");
+    expect(prompt).toContain("freshfold.records_query");
+    expect(prompt).toContain("could not prove it");
+
+    const frozenEntry = Object.entries(keptMixed.doc.components).find(
+      ([, c]) => c.type === "widget" && c.kind === "stat" && c.label === "Express queue",
+    )!;
+    const frozenStatId = frozenEntry[0] as ComponentId;
+    const pageId = keptMixed.doc.homePageId;
+
+    // 1. Fake AI wires WRONG source (unfiltered count = 16 instead of rush count = 4) -> REJECTED with "Could not prove it"!
+    const wrongQid = newStudioId("query") as QueryId;
+    const wrongChange = await daemon.tools.invoke(
+      "helm_app_change",
+      {
+        appId: keptMixed.summary.id,
+        ops: [
+          {
+            op: "upsertQuery",
+            queryId: wrongQid,
+            query: { kind: "aggregate", pageId, connection: "freshfold", resource: "orders", metrics: ["count"] },
+          },
+          {
+            op: "updateComponent",
+            componentId: frozenStatId,
+            component: { type: "widget", kind: "stat", label: "Express queue", query: wrongQid, valueField: "count", value: rushRows.length },
+          },
+        ],
+      },
+      ctxLiveFix,
+    );
+    expect(wrongChange.status).toBe("ok");
+    const wrongOut = (wrongChange as { output: Record<string, unknown> }).output;
+    expect(wrongOut.ok).toBe(false);
+    expect(wrongOut.proven).toBe(false);
+    expect(String(wrongOut.error)).toMatch(/could not prove it/i);
+    const afterWrong = daemon.apps.store.get(keptMixed.summary.id).doc;
+    const statAfterWrong = afterWrong.components[frozenStatId];
+    expect(statAfterWrong?.type === "widget" && statAfterWrong.kind === "stat" && Boolean(statAfterWrong.snapshotAt)).toBe(true);
+    expect(statAfterWrong?.type === "widget" && statAfterWrong.kind === "stat" && statAfterWrong.query).toBeUndefined();
+
+    // 2. Fake AI wires RIGHT source (filtered rush count = rushRows.length) -> PROVEN, snapshotAt cleared, keptFrom cleaned!
+    const rightQid = newStudioId("query") as QueryId;
+    const rightChange = await daemon.tools.invoke(
+      "helm_app_change",
+      {
+        appId: keptMixed.summary.id,
+        ops: [
+          {
+            op: "upsertQuery",
+            queryId: rightQid,
+            query: {
+              kind: "aggregate",
+              pageId,
+              connection: "freshfold",
+              resource: "orders",
+              filters: [{ id: newStudioId("item") as ItemId, field: "priority", op: "eq", value: { const: "rush" } }],
+              metrics: ["count"],
+            },
+          },
+          {
+            op: "updateComponent",
+            componentId: frozenStatId,
+            component: { type: "widget", kind: "stat", label: "Express queue", query: rightQid, valueField: "count", value: rushRows.length },
+          },
+        ],
+      },
+      ctxLiveFix,
+    );
+    expect(rightChange.status).toBe("ok");
+    const rightOut = (rightChange as { output: Record<string, unknown> }).output;
+    expect(rightOut.ok).toBe(true);
+    expect((rightOut.liveProof as { proven?: boolean })?.proven).toBe(true);
+    const afterRight = daemon.apps.store.get(keptMixed.summary.id).doc;
+    const statAfterRight = afterRight.components[frozenStatId];
+    expect(statAfterRight?.type === "widget" && statAfterRight.kind === "stat" && statAfterRight.query).toBe(rightQid);
+    expect(statAfterRight?.type === "widget" && statAfterRight.kind === "stat" && statAfterRight.snapshotAt).toBeUndefined();
+    expect(afterRight.keptFrom).toBeUndefined();
+  });
+
+  test("Random property test (300 made-up views): no live part may ever differ from what was seen at the moment of keeping", () => {
+    let seed = 20270102;
+    const rand = () => {
+      seed |= 0;
+      seed = (seed + 0x6d2b79f5) | 0;
+      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+    const pick = <T,>(arr: readonly T[]): T => arr[Math.floor(rand() * arr.length)]!;
+    const randInt = (lo: number, hi: number) => lo + Math.floor(rand() * (hi - lo + 1));
+
+    const resources = ["orders", "customers", "drivers", "routes"] as const;
+    const statuses = ["scheduled", "washing", "ready", "delivered", "cancelled"] as const;
+    const priorities = ["standard", "rush"] as const;
+    const zones = ["north", "south", "east", "west"] as const;
+    const fakeLabels = ["Zones affected", "Late rush orders", "SLA breaches", "VIP escalations", "Idle vans"] as const;
+    const createdAt = "2026-01-02T03:10:00.000Z";
+
+    let totalLiveTables = 0;
+    let totalLiveStats = 0;
+    let totalLiveHtml = 0;
+
+    for (let v = 0; v < 300; v++) {
+      const resource = pick(resources);
+      const rowCount = randInt(0, 8);
+      const isFiltered = rand() < 0.5;
+      const filterPriority = pick(priorities);
+      const isTruncated = rand() < 0.2;
+      const hasMore = !isTruncated && rand() < 0.2;
+
+      const recordedRows: StudioRow[] = Array.from({ length: rowCount }, (_, i) => ({
+        id: i + 1,
+        order_number: `ORD-${1000 + v * 10 + i}`,
+        status: pick(statuses),
+        priority: isFiltered ? filterPriority : pick(priorities),
+        bags: randInt(1, 6),
+        amount: Number((randInt(10, 90) + pick([0, 0.25, 0.5, 0.75])).toFixed(2)),
+        zone: pick(zones),
+      }));
+
+      const recordedTotal = hasMore ? rowCount + randInt(3, 15) : rowCount;
+      const listArgs: Record<string, unknown> = {
+        resource,
+        ...(isFiltered ? { filters: [{ field: "priority", op: "eq", value: filterPriority }] } : {}),
+        pageSize: 20,
+      };
+      const listSource: ChatUiSourceRef = {
+        server: "freshfold",
+        tool: "records_query",
+        arguments: listArgs,
+        declared: rand() < 0.3,
+        sampleKeys: ["id", "order_number", "status", "priority", "bags", "amount", "zone"],
+        recordedAnswer: {
+          items: recordedRows,
+          ...(hasMore ? { hasMore: true, total: recordedTotal } : { hasMore: false, total: recordedTotal }),
+          ...(isTruncated ? { _truncated: true } : {}),
+        },
+      };
+
+      const summaryValA = randInt(0, 20);
+      const summaryValB = rand() < 0.4 ? summaryValA : summaryValA + randInt(1, 9);
+      const summarySourceA: ChatUiSourceRef = {
+        server: "freshfold",
+        tool: "summary_a",
+        declared: rand() < 0.2,
+        recordedAnswer: {
+          active_count: summaryValA,
+          total_revenue: Number((randInt(50, 500) + 0.5).toFixed(2)),
+          driver_count: rowCount,
+        },
+      };
+      const summarySourceB: ChatUiSourceRef = {
+        server: "freshfold",
+        tool: "summary_b",
+        declared: false,
+        recordedAnswer: {
+          active_count: summaryValB,
+          total_revenue: Number((randInt(50, 500) + 0.25).toFixed(2)),
+        },
+      };
+
+      const sources: ChatUiSourceRef[] = [listSource];
+      if (rand() < 0.7) sources.push(summarySourceA);
+      if (rand() < 0.5) sources.push(summarySourceB);
+
+      if (v % 6 === 0) {
+        const mode = v % 4;
+        const html =
+          mode === 0
+            ? `<div id="app"></div><script>const s = window.helmApp.initialData.sources; document.getElementById('app').textContent = JSON.stringify(s);</script>`
+            : mode === 1
+              ? `<div><h1>${rowCount} items</h1><p>$199.00</p></div>`
+              : mode === 2
+                ? `<div id="app"></div><script>// window.helmApp.initialData\ndocument.getElementById('app').textContent = 'hardcoded';</script>`
+                : `<div id="app"></div><script>document.getElementById('app').textContent = window.helmApp.initialData.sources.data;</script>`;
+        const htmlSources: ChatUiSourceRef[] =
+          mode === 3
+            ? [{ ...summarySourceA, declared: false }]
+            : [{ ...summarySourceA, declared: mode === 0 || mode === 1 }];
+        const ui: ChatUi = {
+          id: `ui_rand${String(v).padStart(4, "0")}` as ChatUiId,
+          threadId: "thr_rand0001" as ThreadId,
+          title: `HTML View ${v}`,
+          fallback: "HTML view",
+          kind: "html",
+          payload: { html, sources: htmlSources },
+          createdAt,
+        };
+        const { doc } = chatUiToAppDoc(ui, { sources: htmlSources });
+        expect(staticCheckApp(doc).ok).toBe(true);
+        const codePart = Object.values(doc.components).find((c) => c.type === "code");
+        expect(codePart?.type).toBe("code");
+        if (codePart?.type === "code") {
+          const isLive = Object.keys(codePart.sources ?? {}).length > 0;
+          if (isLive) {
+            totalLiveHtml++;
+            expect(mode).toBe(0);
+            expect(htmlReadsRuntimeData(codePart.html ?? "")).toBe(true);
+            expect(codePart.snapshotAt).toBeUndefined();
+          } else {
+            expect(codePart.snapshotAt).toBe(createdAt);
+          }
+        }
+        continue;
+      }
+
+      const sumBags = recordedRows.reduce((acc, r) => acc + Number(r.bags), 0);
+      const sumAmount = Number(recordedRows.reduce((acc, r) => acc + Number(r.amount), 0).toFixed(2));
+      const metricItems: { label: string; value: string | number }[] = [
+        {
+          label: isFiltered ? `${filterPriority} ${resource}` : `Total ${resource}`,
+          value: rand() < 0.7 ? recordedTotal : recordedTotal + randInt(1, 5),
+        },
+        {
+          label: isFiltered ? `${filterPriority} bags` : "Total bags",
+          value: rand() < 0.7 ? sumBags : sumBags + randInt(1, 4),
+        },
+        {
+          label: isFiltered ? `${filterPriority} amount` : "Total amount",
+          value: `$${(rand() < 0.6 ? sumAmount : sumAmount + 12.5).toFixed(2)}`,
+        },
+        {
+          label: "Active count",
+          value: rand() < 0.7 ? summaryValA : summaryValA + 3,
+        },
+        {
+          label: pick(fakeLabels),
+          value: pick([rowCount, recordedTotal, summaryValA, sumBags]),
+        },
+      ];
+
+      const tableVariant = v % 6;
+      let shownRows: Record<string, unknown>[] = [];
+      let shownCols: { key: string; label: string; kind?: "text" | "number" | "badge" | "date" | "mono" }[] = [
+        { key: "order_number", label: "Order" },
+        { key: "status", label: "Status", kind: "badge" },
+        { key: "bags", label: "Bags", kind: "number" },
+      ];
+
+      if (tableVariant === 0) {
+        shownRows = recordedRows.map((r) => ({ order_number: r.order_number, status: r.status, bags: r.bags }));
+      } else if (tableVariant === 1) {
+        const cut = Math.max(0, Math.min(rowCount, randInt(1, 4)));
+        shownRows = recordedRows.slice(0, cut).map((r) => ({ order_number: r.order_number, status: r.status, bags: r.bags }));
+      } else if (tableVariant === 2) {
+        shownCols = [
+          { key: "order", label: "Order" },
+          { key: "state", label: "Status", kind: "badge" },
+          { key: "qty", label: "Bags", kind: "number" },
+        ];
+        shownRows = recordedRows.slice(0, Math.min(rowCount, 4)).map((r) => ({
+          order: r.order_number,
+          state: r.status,
+          qty: r.bags,
+        }));
+      } else if (tableVariant === 3 && rowCount >= 2) {
+        shownRows = [...recordedRows].reverse().map((r) => ({ order_number: r.order_number, status: r.status, bags: r.bags }));
+      } else if (tableVariant === 4 && rowCount >= 1) {
+        shownRows = recordedRows.map((r, idx) => ({
+          order_number: idx === 0 ? "ORD-FAKE-999" : r.order_number,
+          status: r.status,
+          bags: r.bags,
+        }));
+      } else {
+        shownRows = [
+          ...recordedRows.map((r) => ({ order_number: r.order_number, status: r.status, bags: r.bags })),
+          { order_number: "ORD-EXTRA", status: "ready", bags: 9 },
+        ];
+      }
+
+      const ui: ChatUi = {
+        id: `ui_rand${String(v).padStart(4, "0")}` as ChatUiId,
+        threadId: "thr_rand0001" as ThreadId,
+        title: isFiltered ? `${filterPriority} ${resource}` : `All ${resource}`,
+        fallback: "Random view",
+        kind: "blocks",
+        payload: {
+          blocks: [
+            { type: "metrics", items: metricItems },
+            { type: "table", title: "Records", rowIdKey: shownCols[0]!.key, columns: shownCols, rows: shownRows },
+          ],
+          sources,
+        },
+        createdAt,
+      };
+
+      const { doc } = chatUiToAppDoc(ui, { sources });
+      expect(staticCheckApp(doc).ok).toBe(true);
+
+      const evaluateDocQuery = (qid: QueryId): StudioRow[] => {
+        const q = doc.queries[qid]!;
+        if (q.kind === "aggregate" && !q.via) {
+          const matchingList = listSource.recordedAnswer as { items: StudioRow[]; total?: number; hasMore?: boolean; _truncated?: boolean };
+          const row: StudioRow = {};
+          for (const metric of q.metrics) {
+            if (metric === "count") {
+              row.count = typeof matchingList.total === "number" ? matchingList.total : matchingList.items.length;
+            } else if (metric.startsWith("sum:")) {
+              const f = metric.slice(4);
+              row[metric] = matchingList.items.reduce((acc, r) => acc + Number(r[f] ?? 0), 0);
+            }
+          }
+          return [row];
+        }
+        const matchedSrc = sources.find((s) =>
+          q.kind === "list"
+            ? s.tool === "records_query" && s.arguments?.resource === q.resource
+            : q.kind === "tool"
+              ? s.tool === q.tool
+              : false,
+        );
+        expect(matchedSrc).toBeDefined();
+        const norm = normalizeQueryResult(q, matchedSrc!.recordedAnswer);
+        expect(norm.status).toBe("ok");
+        return norm.status === "ok" ? norm.rows : [];
+      };
+
+      for (const comp of Object.values(doc.components)) {
+        if (comp.type === "table" && comp.query) {
+          totalLiveTables++;
+          const liveRows = evaluateDocQuery(comp.query);
+          expect(shownRows.length).toBeLessThanOrEqual(liveRows.length);
+          if (shownRows.length === 0) expect(liveRows.length).toBe(0);
+          expect(comp.columns.length).toBe(shownCols.length);
+          for (let ci = 0; ci < comp.columns.length; ci++) {
+            const studioCol = comp.columns[ci]!;
+            const origCol = shownCols[ci]!;
+            expect(
+              verifyColumnMatchesRows(
+                liveRows,
+                shownRows,
+                origCol.key,
+                origCol.label,
+                origCol.kind,
+                studioCol.field,
+                studioCol.format,
+              ),
+            ).toBe(true);
+          }
+        }
+
+        if (comp.type === "widget" && comp.kind === "stat") {
+          const origItem = metricItems.find((m) => m.label === comp.label)!;
+          expect(origItem).toBeDefined();
+          if (comp.query) {
+            totalLiveStats++;
+            expect(comp.snapshotAt).toBeUndefined();
+            expect((fakeLabels as readonly string[]).includes(comp.label)).toBe(false);
+            const liveRows = evaluateDocQuery(comp.query);
+            expect(liveRows.length).toBeGreaterThan(0);
+            const liveRaw = readField(liveRows[0], comp.valueField!);
+            const parsedExpected = parseMetricDisplay(origItem.value);
+            const expectedText = formatStatHeadline(parsedExpected.value ?? parsedExpected.text, parsedExpected);
+            const actualText = formatStatHeadline(liveRaw, {
+              prefix: comp.prefix,
+              decimals: comp.decimals,
+              text: comp.text,
+            });
+            expect(actualText).toBe(expectedText);
+          } else {
+            expect(comp.snapshotAt).toBe(createdAt);
+          }
+        }
+      }
+    }
+
+    expect(totalLiveTables).toBeGreaterThan(60);
+    expect(totalLiveStats).toBeGreaterThan(150);
+    expect(totalLiveHtml).toBeGreaterThan(8);
   });
 });

@@ -1,7 +1,7 @@
 import { useEffect, useId, useRef, useState } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { ArrowUpRight, ChevronRight, RefreshCw, RotateCcw, Search, Star } from "lucide-react";
+import { ArrowUpRight, ChevronRight, Clock, RefreshCw, RotateCcw, Search, Star } from "lucide-react";
 import {
   isStudioRecordWidget,
   readField,
@@ -19,7 +19,7 @@ import { cx, Spinner } from "../../../components/ui";
 import { describeLinkTarget } from "../auto-nav";
 import { CollectionPart, RecordWidgetPart } from "./CalendarBoardPart";
 import { ChartPart } from "./ChartPart";
-import { formatNumber, humanizeState, resolveActionArgs } from "./format";
+import { formatNumber, formatSnapshotStamp, humanizeState, resolveActionArgs } from "./format";
 import { MapPart } from "./MapPart";
 import { InlineActionErrorBar, PartErrorCard, SkeletonBar } from "./PartErrorCard";
 import type { AppPageContext } from "./types";
@@ -398,6 +398,8 @@ function MetricWidget({
   const raw = bound !== undefined && bound !== null && bound !== "" ? bound : c.value;
   const num = toNum(raw);
   const tone = c.tone ?? (c.kind === "progress" ? "accent" : "neutral");
+  const showPartSnapshot = Boolean(c.snapshotAt && !c.query && !ctx.shellShowsSnapshotBanner);
+  const snapshotLabel = showPartSnapshot ? formatSnapshotStamp(c.snapshotAt) : undefined;
 
   if (c.kind === "stat") {
     const compact = ctx.containerWidth > 0 && ctx.containerWidth < 560;
@@ -445,6 +447,15 @@ function MetricWidget({
           {displayValue}
           {c.unit && <span className="ml-0.5 text-[0.55em] font-medium text-fg-3">{c.unit}</span>}
         </span>
+        {snapshotLabel && (
+          <span
+            className="mt-1 inline-flex items-center gap-1 text-[11px] text-fg-3"
+            data-part-snapshot={componentId}
+          >
+            <Clock size={10} className="shrink-0" aria-hidden />
+            <span className="truncate">{snapshotLabel}</span>
+          </span>
+        )}
       </div>
     );
   }
@@ -470,6 +481,15 @@ function MetricWidget({
       >
         <div className={cx("h-full rounded-full transition-[width] duration-300", TONE_FILL[tone])} style={{ width: `${pct}%` }} />
       </div>
+      {snapshotLabel && (
+        <span
+          className="inline-flex items-center gap-1 text-[11px] text-fg-3"
+          data-part-snapshot={componentId}
+        >
+          <Clock size={10} className="shrink-0" aria-hidden />
+          <span className="truncate">{snapshotLabel}</span>
+        </span>
+      )}
     </div>
   );
 }

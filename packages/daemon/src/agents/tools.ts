@@ -45,8 +45,7 @@ import type { SlackWorkspaceClient } from "../slack/client";
 import { registerSlackTools } from "../slack/tools";
 import type { CliRunner } from "../tools/cli-runner";
 import { captureMcpAppUi, isToolVisibleToModel } from "../tools/mcp-apps";
-import { recordChatToolProvenance } from "./chat-ui-tools";
-import { isReadOnlyMcpTool } from "../apps/look";
+import { boundRecordedAnswer, recordChatToolProvenance } from "./chat-ui-tools";
 import { decodeMcpResult } from "../automations/runner";
 import type { McpCallResult, McpClientManager } from "../tools/mcp-client";
 import { T3_IDLE_STATUSES, t3ActiveRun, t3LaunchInfo, t3McpPayload, t3ObservedOutcome, t3ThreadMetadata, type T3McpWatcher } from "../integrations/t3-mcp-watcher";
@@ -1197,12 +1196,17 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
             const discovered = await s.mcp.discoverTools(i.server).catch(() => []);
             cached = discovered.find((t) => t.name === i.tool);
           }
-          // Record read-only tool provenance so `helm_show` + "Keep as app" builds a live app.
+          // Record strictly read-only tool provenance (with bounded recordedAnswer) so `helm_show` + "Keep as app" can prove liveness.
           const isRecordsRead = i.tool === "records_query" || i.tool === "records_get" || i.tool === "records_aggregate";
-          if (isRecordsRead || (cached && isReadOnlyMcpTool(cached))) {
+          const isStrictlyReadOnly =
+            isRecordsRead ||
+            (cached?.annotations?.readOnlyHint === true && cached?.annotations?.destructiveHint !== true);
+          if (isStrictlyReadOnly) {
             let sampleKeys: string[] | undefined;
+            let recordedAnswer: unknown;
             try {
               const decoded = decodeMcpResult(raw);
+              recordedAnswer = boundRecordedAnswer(decoded);
               const rows = Array.isArray(decoded)
                 ? decoded
                 : decoded && typeof decoded === "object" && Array.isArray((decoded as Record<string, unknown>).rows)
@@ -1223,6 +1227,7 @@ export function registerCoreTools(reg: ToolRegistry, s: ToolServices): void {
                 tool: i.tool,
                 ...(i.arguments && Object.keys(i.arguments).length ? { arguments: i.arguments } : {}),
                 ...(sampleKeys?.length ? { sampleKeys } : {}),
+                ...(recordedAnswer !== undefined ? { recordedAnswer } : {}),
               },
             );
           }

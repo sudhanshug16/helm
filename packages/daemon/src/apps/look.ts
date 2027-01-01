@@ -412,11 +412,12 @@ function lookupJoinedRow(
   parentRow: Record<string, unknown>,
 ): Record<string, unknown> | undefined {
   const q = doc.queries[joinQueryId];
-  if (!q || (q.kind !== "lookup" && q.kind !== "aggregate")) return undefined;
-  const parentKey = readPath(parentRow, q.via.parentField);
+  if (!q || (q.kind !== "lookup" && q.kind !== "aggregate") || !q.via) return undefined;
+  const via = q.via;
+  const parentKey = readPath(parentRow, via.parentField);
   if (parentKey === undefined || parentKey === null) return undefined;
   const rows = sources[joinQueryId]?.rows ?? [];
-  return rows.find((r) => String(readPath(r, q.via.field) ?? r.group ?? "") === String(parentKey));
+  return rows.find((r) => String(readPath(r, via.field) ?? r.group ?? "") === String(parentKey));
 }
 
 // ---------------------------------------------------------------------------

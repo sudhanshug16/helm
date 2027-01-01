@@ -1199,7 +1199,7 @@ export async function runAppPage(
     cacheKey: { userId: string; appId: string; pageId: string; queryId: string; argsHash: string },
   ): Promise<AppSourceState> => {
     let parentRows: readonly StudioRow[] | null | undefined;
-    if (q.kind === "lookup" || q.kind === "aggregate") {
+    if ((q.kind === "lookup" || q.kind === "aggregate") && q.via) {
       const parent = sources[q.via.parent];
       parentRows = parent && (parent.status === "ok" || parent.status === "cached") ? (parent.rows ?? []) : null;
     }

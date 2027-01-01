@@ -14,6 +14,7 @@ import {
   type ComponentId,
   type ItemId,
   type PageId,
+  type QueryId,
   type ThreadId,
 } from "@helm/protocol";
 import { AppsHome } from "../views/apps/AppsHome";
@@ -477,7 +478,8 @@ describe("xd/first-make UI regressions", () => {
     });
 
     // AppShell header shows snapshot stamp + Make it live instead of "Updated just now"
-    const snapDoc = makeSnapshotDoc(new Date(2027, 0, 2, 3, 10, 0).toISOString());
+    const snapAt = new Date(2027, 0, 2, 3, 10, 0).toISOString();
+    const snapDoc = makeSnapshotDoc(snapAt);
     const shellHtml = renderToStaticMarkup(
       createElement(AppShell, {
         api: {} as any,
@@ -492,5 +494,95 @@ describe("xd/first-make UI regressions", () => {
     expect(shellHtml).toContain("From 2 January, 03:10");
     expect(shellHtml).toContain("Make it live");
     expect(shellHtml).not.toContain("Updated just now");
+    // Whole-app snapshot does NOT duplicate per-part snapshot stamp inside the code part
+    expect(shellHtml.match(/From 2 January, 03:10/g)?.length).toBe(1);
+
+    // Mixed app (live table + live stat + frozen stat): header shows Updated + Make it live,
+    // while ONLY the frozen stat shows its own quiet "From 2 January, 03:10"!
+    const mixedPage = "pg_mixed1" as PageId;
+    const mixedListQ = "qry_mlist1" as QueryId;
+    const mixedAggQ = "qry_magg1" as QueryId;
+    const mixedDoc: AppDoc = canonicalAppDoc({
+      schemaVersion: APP_SCHEMA_VERSION,
+      id: "app_mixed001" as AppId,
+      name: "Rush Dispatch Desk",
+      description: "Live rush orders with frozen summary metrics",
+      revision: 0,
+      connections: { freshfold: { name: "FreshFold", template: "freshfold", why: "Orders" } },
+      homePageId: mixedPage,
+      pages: { [mixedPage]: { name: "Home", components: ["cmp_mcols1" as ComponentId, "cmp_mtbl1" as ComponentId] } },
+      components: {
+        ["cmp_mcols1" as ComponentId]: {
+          type: "columns",
+          columns: [
+            { id: "col_m1" as ItemId, children: ["cmp_mlive1" as ComponentId] },
+            { id: "col_m2" as ItemId, children: ["cmp_mfroz1" as ComponentId] },
+          ],
+        },
+        ["cmp_mlive1" as ComponentId]: {
+          type: "widget",
+          kind: "stat",
+          label: "Rush orders",
+          query: mixedAggQ,
+          valueField: "count",
+          value: 4,
+        },
+        ["cmp_mfroz1" as ComponentId]: {
+          type: "widget",
+          kind: "stat",
+          label: "Late rush orders",
+          value: 5,
+          snapshotAt: snapAt,
+        },
+        ["cmp_mtbl1" as ComponentId]: {
+          type: "table",
+          title: "Rush Orders",
+          query: mixedListQ,
+          columns: [{ id: "col_ord1" as ItemId, field: "order_number", label: "Order" }],
+          emptyText: "No rush orders.",
+          errorText: "Couldn't load.",
+        },
+      },
+      queries: {
+        [mixedListQ]: { kind: "list", pageId: mixedPage, connection: "freshfold", resource: "orders" },
+        [mixedAggQ]: { kind: "aggregate", pageId: mixedPage, connection: "freshfold", resource: "orders", metrics: ["count"] },
+      },
+      keptFrom: {
+        at: snapAt,
+        sources: [{ server: "freshfold", tool: "records_query", arguments: { resource: "orders" }, summary: "returned 4 rows" }],
+        unprovenParts: [{ componentId: "cmp_mfroz1" as ComponentId, label: "Late rush orders", kind: "stat", expectedValue: "5" }],
+      },
+    });
+    const mixedPageData = {
+      appId: mixedDoc.id,
+      pageId: mixedPage,
+      docHash: "hm1",
+      fetchedAt: new Date(2027, 0, 2, 3, 12, 0).toISOString(),
+      offline: false,
+      connections: [],
+      warnings: [],
+      sources: {
+        [mixedListQ]: { queryId: mixedListQ, status: "ok" as const, rows: [{ id: 1, order_number: "ORD-1001" }] },
+        [mixedAggQ]: { queryId: mixedAggQ, status: "ok" as const, rows: [{ count: 4 }] },
+      },
+    };
+    const mixedHtml = renderToStaticMarkup(
+      createElement(AppShell, {
+        api: {} as any,
+        initialSummary: makeSummary(mixedDoc),
+        initialDoc: mixedDoc,
+        initialVersionId: "ver_m1" as any,
+        initialPageData: mixedPageData,
+        now: new Date(2027, 0, 2, 3, 12, 5).getTime(),
+        onBack: () => {},
+        onDeleted: () => {},
+        onChanged: () => {},
+      }),
+    );
+    expect(mixedHtml).toContain("Updated just now");
+    expect(mixedHtml).toContain("Make it live");
+    expect(mixedHtml).toContain('data-part-snapshot="cmp_mfroz1"');
+    expect(mixedHtml).not.toContain('data-part-snapshot="cmp_mlive1"');
+    expect(mixedHtml).toContain("From 2 January, 03:10");
   });
 });

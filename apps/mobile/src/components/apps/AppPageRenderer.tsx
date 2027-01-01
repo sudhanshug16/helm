@@ -21,7 +21,7 @@ import { MediaPart } from "./MediaPart";
 import { PartErrorCard } from "./PartErrorCard";
 import { TablePart } from "./TablePart";
 import {
-  actionKeyFor, badgeToneFor, displayValue, formatNumber, humanizeValue, present, sourceRows,
+  actionKeyFor, badgeToneFor, displayValue, formatNumber, formatSnapshotStamp, humanizeValue, present, sourceRows,
   toNumber, toneColor, toneOf, type InputValues, type MobileAppHost,
 } from "./types";
 
@@ -699,6 +699,8 @@ function WidgetPart({ host, cid, widget }: { host: MobileAppHost; cid: Component
       const raw = bound !== undefined ? bound : widget.value;
       const n = toNumber(raw);
       const ink = toneColor(c, widget.tone);
+      const showPartSnapshot = Boolean(widget.snapshotAt && !widget.query && !host.shellShowsSnapshotBanner);
+      const snapshotLabel = showPartSnapshot ? formatSnapshotStamp(widget.snapshotAt) : undefined;
       if (widget.kind === "stat") {
         const formattedVal =
           n !== undefined
@@ -720,6 +722,7 @@ function WidgetPart({ host, cid, widget }: { host: MobileAppHost; cid: Component
               {formattedVal}
               {widget.unit ? <Text style={{ fontSize: 15, color: c.muted }}> {widget.unit}</Text> : null}
             </Text>
+            {snapshotLabel ? <Text style={[s.muted, { fontSize: 11, marginTop: 2 }]}>{snapshotLabel}</Text> : null}
           </View>
         );
       }
@@ -734,6 +737,7 @@ function WidgetPart({ host, cid, widget }: { host: MobileAppHost; cid: Component
           <View accessibilityRole="progressbar" style={{ height: 8, borderRadius: 4, backgroundColor: c.panelAlt, overflow: "hidden" }}>
             <View style={{ width: `${percent}%`, height: "100%", borderRadius: 4, backgroundColor: toneColor(c, widget.tone ?? "accent") }} />
           </View>
+          {snapshotLabel ? <Text style={[s.muted, { fontSize: 11 }]}>{snapshotLabel}</Text> : null}
         </View>
       );
     }

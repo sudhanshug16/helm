@@ -26,6 +26,8 @@ const { default: AppInUseScreen } = await import("../../app/app/[id]");
 const { default: CompanySettingsScreen } = await import("../../app/company");
 const { default: DeviceScreen } = await import("../../app/(tabs)/device");
 const { primaryRowLabel, humanizeValue, displayValue } = await import("../components/apps/types");
+const { AppPageRenderer } = await import("../components/apps/AppPageRenderer");
+import type { MobileAppHost } from "../components/apps/types";
 const { saveAppDocCache, saveAppPageCache, saveAppsListCache, saveCompanyStatusCache } = await import("../components/apps/offline-cache");
 const { pod } = await import("../lib/helm");
 
@@ -893,4 +895,84 @@ test("Company settings screen renders first steps, items, what's new, approvals,
   screen.labelled("Approve")[0]!.press!();
   await until(() => decided.length === 1);
   expect(decided[0]).toMatchObject({ id: "apr_1", approve: true });
+});
+
+test("Mobile mixed kept app shows per-part 'From …' stamp on frozen stats and omits duplicates when whole app is snapshot", async () => {
+  const snapIso = new Date(2027, 0, 2, 3, 10, 0).toISOString();
+  const mixedDoc: AppDoc = {
+    schemaVersion: 1,
+    id: APP_ID,
+    name: "Rush Dispatch Desk",
+    revision: 1,
+    homePageId: "pg_home01",
+    connections: { laundry: { name: "FreshFold", template: "freshfold", why: "Orders" } },
+    pages: {
+      pg_home01: {
+        name: "Home",
+        components: ["cmp_live01", "cmp_froz01"],
+      },
+    },
+    queries: {
+      qry_cnt01: { kind: "aggregate", pageId: "pg_home01", connection: "laundry", resource: "orders", metrics: ["count"] },
+    },
+    components: {
+      cmp_live01: { type: "widget", kind: "stat", label: "Rush orders", query: "qry_cnt01", valueField: "count", value: 4 },
+      cmp_froz01: { type: "widget", kind: "stat", label: "Late rush orders", value: 5, snapshotAt: snapIso },
+    },
+  };
+
+  const baseHost: MobileAppHost = {
+    appId: APP_ID,
+    doc: mixedDoc,
+    isCompanyApp: false,
+    loading: false,
+    offline: false,
+    pageData: {
+      appId: APP_ID,
+      pageId: "pg_home01",
+      docHash: "h1",
+      fetchedAt: NOW,
+      offline: false,
+      connections: [],
+      warnings: [],
+      sources: {
+        qry_cnt01: { queryId: "qry_cnt01", status: "ok", rows: [{ count: 4 }] },
+      },
+    },
+    entry: { pageId: "pg_home01", params: {}, state: {} },
+    params: {},
+    inputs: () => undefined,
+    setInputs: () => undefined,
+    setPage: () => undefined,
+    setSort: () => undefined,
+    resolve: () => ({ kind: "disabled", reason: "none" }),
+    follow: () => undefined,
+    selected: () => [],
+    toggleSelected: () => undefined,
+    clearSelected: () => undefined,
+    runAction: () => undefined,
+    refresh: () => undefined,
+    reset: () => undefined,
+    retrySource: () => undefined,
+    fixWithHelm: () => undefined,
+    tellOwner: () => undefined,
+    bindSlot: async () => undefined,
+    loadRecordHistory: async () => [],
+    loadRecordComments: async () => [],
+    lookupRecords: async () => [],
+  };
+
+  // Mixed app (shellShowsSnapshotBanner = false): frozen stat shows its own "From 2 January, 03:10"
+  screen = await openScreen(createElement(AppPageRenderer, { host: { ...baseHost, shellShowsSnapshotBanner: false } }));
+  await until(() => screen!.text().includes("Rush orders"));
+  expect(screen.text()).toContain("Late rush orders");
+  expect(screen.text()).toContain("From 2 January, 03:10");
+  await screen.close();
+
+  // Whole-app snapshot (shellShowsSnapshotBanner = true): part does NOT duplicate "From 2 January, 03:10"
+  screen = await openScreen(createElement(AppPageRenderer, { host: { ...baseHost, shellShowsSnapshotBanner: true } }));
+  await until(() => screen!.text().includes("Rush orders"));
+  expect(screen.text()).not.toContain("From 2 January, 03:10");
+  await screen.close();
+  screen = undefined;
 });

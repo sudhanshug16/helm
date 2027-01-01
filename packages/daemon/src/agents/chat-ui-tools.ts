@@ -28,42 +28,107 @@ export const HELM_SHOW_PROMPT_RULE =
 
 const UI_BLOB_PREFIX = "att_ui_";
 
-/** Recent successful read-only MCP tool calls keyed by runId or threadId so `helm_show` records provenance. */
+/** Recent successful read-only MCP tool calls keyed by runId (strictly isolated per run) or threadId when no runId exists. */
 const recentToolProvenance = new Map<string, ChatUiSourceRef[]>();
 const MAX_PROVENANCE_KEYS = 200;
+const MAX_RECORDED_ANSWER_BYTES = 32_768;
+
+function truncateRecordedValue(value: unknown, maxArrayItems: number, depth = 0): { value: unknown; truncated: boolean } {
+  if (value === null || value === undefined) return { value: value ?? null, truncated: false };
+  if (typeof value === "boolean") return { value, truncated: false };
+  if (typeof value === "number") return { value: Number.isFinite(value) ? value : null, truncated: false };
+  if (typeof value === "string") {
+    return value.length > 400
+      ? { value: value.slice(0, 400), truncated: true }
+      : { value, truncated: false };
+  }
+  if (depth >= 4) return { value: null, truncated: true };
+  if (Array.isArray(value)) {
+    const truncatedLen = value.length > maxArrayItems;
+    const sliced = value.slice(0, maxArrayItems);
+    let truncated = truncatedLen;
+    const out = sliced.map((item) => {
+      const res = truncateRecordedValue(item, Math.min(maxArrayItems, 20), depth + 1);
+      if (res.truncated) truncated = true;
+      return res.value;
+    });
+    return { value: out, truncated };
+  }
+  if (typeof value === "object") {
+    const entries = Object.entries(value as Record<string, unknown>);
+    const truncatedKeys = entries.length > 50;
+    let truncated = truncatedKeys;
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of entries.slice(0, 50)) {
+      const res = truncateRecordedValue(v, maxArrayItems, depth + 1);
+      if (res.truncated) truncated = true;
+      out[k] = res.value;
+    }
+    return { value: out, truncated };
+  }
+  return { value: null, truncated: true };
+}
+
+/** Bound a read-only tool's decoded answer so it can be kept safely with the ChatUi view for proof checking. */
+export function boundRecordedAnswer(raw: unknown): unknown {
+  if (raw === undefined || raw === null) return undefined;
+  for (const maxItems of [100, 40, 15, 5]) {
+    const res = truncateRecordedValue(raw, maxItems, 0);
+    let candidate: unknown = res.value;
+    if (res.truncated && candidate && typeof candidate === "object" && !Array.isArray(candidate)) {
+      candidate = { ...(candidate as Record<string, unknown>), _truncated: true };
+    } else if (res.truncated && Array.isArray(candidate)) {
+      candidate = { rows: candidate, _truncated: true };
+    }
+    try {
+      if (Buffer.byteLength(JSON.stringify(candidate), "utf8") <= MAX_RECORDED_ANSWER_BYTES) {
+        return candidate;
+      }
+    } catch {
+      return undefined;
+    }
+  }
+  return undefined;
+}
+
+function provenanceKey(ctx: { threadId?: string; runId?: string }): string | undefined {
+  if (ctx.runId) return `run:${ctx.runId}`;
+  if (ctx.threadId) return `thread:${ctx.threadId}`;
+  return undefined;
+}
+
+function canonicalArgsKey(args: Record<string, unknown> | undefined): string {
+  if (!args || typeof args !== "object") return "{}";
+  const keys = Object.keys(args).sort();
+  const ordered: Record<string, unknown> = {};
+  for (const k of keys) ordered[k] = args[k];
+  return JSON.stringify(ordered);
+}
 
 export function recordChatToolProvenance(
   ctx: { threadId?: string; runId?: string },
   source: ChatUiSourceRef,
 ): void {
-  const keys = [ctx.runId ? `run:${ctx.runId}` : undefined, ctx.threadId ? `thread:${ctx.threadId}` : undefined].filter(
-    (k): k is string => Boolean(k),
-  );
-  for (const key of keys) {
-    const list = recentToolProvenance.get(key) ?? [];
-    const sig = `${source.server}:${source.tool}:${JSON.stringify(source.arguments ?? {})}`;
-    const filtered = list.filter((s) => `${s.server}:${s.tool}:${JSON.stringify(s.arguments ?? {})}` !== sig);
-    filtered.push(source);
-    if (filtered.length > 8) filtered.splice(0, filtered.length - 8);
-    recentToolProvenance.delete(key);
-    recentToolProvenance.set(key, filtered);
-    if (recentToolProvenance.size > MAX_PROVENANCE_KEYS) {
-      const oldest = recentToolProvenance.keys().next().value;
-      if (oldest) recentToolProvenance.delete(oldest);
-    }
+  const key = provenanceKey(ctx);
+  if (!key) return;
+  const list = recentToolProvenance.get(key) ?? [];
+  const sig = `${source.server}:${source.tool}:${canonicalArgsKey(source.arguments)}`;
+  const filtered = list.filter((s) => `${s.server}:${s.tool}:${canonicalArgsKey(s.arguments)}` !== sig);
+  filtered.push(source);
+  if (filtered.length > 8) filtered.splice(0, filtered.length - 8);
+  recentToolProvenance.delete(key);
+  recentToolProvenance.set(key, filtered);
+  if (recentToolProvenance.size > MAX_PROVENANCE_KEYS) {
+    const oldest = recentToolProvenance.keys().next().value;
+    if (oldest) recentToolProvenance.delete(oldest);
   }
 }
 
 export function readChatToolProvenance(ctx: { threadId?: string; runId?: string }): ChatUiSourceRef[] {
-  if (ctx.runId) {
-    const fromRun = recentToolProvenance.get(`run:${ctx.runId}`);
-    if (fromRun?.length) return fromRun.map((s) => structuredClone(s));
-  }
-  if (ctx.threadId) {
-    const fromThread = recentToolProvenance.get(`thread:${ctx.threadId}`);
-    if (fromThread?.length) return fromThread.map((s) => structuredClone(s));
-  }
-  return [];
+  const key = provenanceKey(ctx);
+  if (!key) return [];
+  const list = recentToolProvenance.get(key);
+  return list?.length ? list.map((s) => structuredClone(s)) : [];
 }
 
 /**
@@ -149,10 +214,29 @@ export function registerChatUiTools(tools: ToolRegistry, deps: ChatUiToolDeps): 
       const warnings = [...checked.value.warnings];
       const payload: ChatUiPayload = { ...checked.value.payload };
 
-      // Attach recent read-only MCP tool provenance from this turn so "Keep as app" stays live.
-      if ((kind === "blocks" || kind === "html") && (!payload.sources || payload.sources.length === 0)) {
+      // Attach/enrich same-run read-only MCP tool provenance (with bounded recordedAnswer) so "Keep as app" can prove liveness.
+      if (kind === "blocks" || kind === "html") {
         const prov = readChatToolProvenance({ threadId: ctx.threadId, runId: ctx.runId });
-        if (prov.length > 0) payload.sources = prov;
+        if (payload.sources && payload.sources.length > 0) {
+          payload.sources = payload.sources.map((decl) => {
+            const declArgs = canonicalArgsKey(decl.arguments);
+            const exact = prov.find(
+              (p) => p.server === decl.server && p.tool === decl.tool && canonicalArgsKey(p.arguments) === declArgs,
+            );
+            const sameTool = prov.filter((p) => p.server === decl.server && p.tool === decl.tool);
+            const match = exact ?? (sameTool.length === 1 && !decl.arguments ? sameTool[0] : undefined);
+            return {
+              ...decl,
+              declared: decl.declared ?? true,
+              ...(match?.sampleKeys && !decl.sampleKeys ? { sampleKeys: match.sampleKeys } : {}),
+              ...(match?.recordedAnswer !== undefined && decl.recordedAnswer === undefined
+                ? { recordedAnswer: match.recordedAnswer }
+                : {}),
+            };
+          });
+        } else if (prov.length > 0) {
+          payload.sources = prov.map((p) => ({ ...p, declared: false }));
+        }
       }
 
       // Check declared actions against registered tools / MCP servers so the agent hears if a button would fail.

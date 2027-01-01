@@ -34,6 +34,7 @@ import {
   StudioSortSchema,
   STUDIO_LIMITS,
   STUDIO_READ_TOOLS,
+  isJoinedQuery,
   isStudioRecordWidget,
   studioQueryFilters,
 } from "./apps";
@@ -318,13 +319,17 @@ export function buildQueryCall(
     }
     case "lookup":
     case "aggregate": {
+      if (q.kind === "aggregate" && !q.via) {
+        return call({ ...common(), metrics: q.metrics });
+      }
+      const via = q.via!;
       if (ctx.parentRows === null) return { kind: "skip", reason: "parent_unavailable" };
-      const keys = distinctKeys(ctx.parentRows ?? [], q.via.parentField);
+      const keys = distinctKeys(ctx.parentRows ?? [], via.parentField);
       if (keys.length === 0) return { kind: "skip", reason: "no_parent_rows" };
       if (keys.length > STUDIO_LIMITS.maxPageSize) throw new Error(`Joined query ${queryId} got ${keys.length} keys; at most ${STUDIO_LIMITS.maxPageSize}.`);
-      const join = [{ field: q.via.field, op: "in" as const, value: keys }];
-      if (q.kind === "aggregate") return call({ ...common(join), group_by: [q.via.field], metrics: q.metrics, limit: keys.length });
-      const joinColumn = q.via.field.split(".")[0] ?? q.via.field;
+      const join = [{ field: via.field, op: "in" as const, value: keys }];
+      if (q.kind === "aggregate") return call({ ...common(join), group_by: [via.field], metrics: q.metrics, limit: keys.length });
+      const joinColumn = via.field.split(".")[0] ?? via.field;
       const fields = q.fields && !q.fields.includes(joinColumn) ? [...q.fields, joinColumn] : q.fields;
       return call({
         ...common(join),
@@ -395,7 +400,7 @@ const joinIndexCache = new WeakMap<readonly StudioRow[], Map<string, Map<string,
 export function joinedRow(doc: AppDoc, queryId: QueryId, results: StudioQueryResults, parentRow: StudioRow): StudioRow | undefined {
   const q = doc.queries[queryId];
   const result = results[queryId];
-  if (!q || (q.kind !== "lookup" && q.kind !== "aggregate") || result?.status !== "ok") return undefined;
+  if (!q || (q.kind !== "lookup" && q.kind !== "aggregate") || !q.via || result?.status !== "ok") return undefined;
   let byField = joinIndexCache.get(result.rows);
   if (!byField) joinIndexCache.set(result.rows, (byField = new Map()));
   let index = byField.get(q.via.field);
@@ -665,13 +670,18 @@ export function sampleQueryResults(
       } else if (q.kind === "get") {
         const id = "const" in q.id ? q.id.const : opts.params?.[q.id.param];
         results[queryId] = { status: "ok", rows: [makeRow(queryId, q, 0, typeof id === "string" || typeof id === "number" ? { id } : {})] };
+      } else if (q.kind === "aggregate" && !q.via) {
+        const row: StudioRow = {};
+        for (const metric of q.metrics) row[metric] = Math.floor(random() * 20);
+        results[queryId] = { status: "ok", rows: [row] };
       } else {
-        const parent = results[q.via.parent];
+        const via = q.via!;
+        const parent = results[via.parent];
         if (parent?.status !== "ok") {
           results[queryId] = { status: "skipped", reason: "parent_unavailable" };
           continue;
         }
-        const keys = distinctKeys(parent.rows, q.via.parentField);
+        const keys = distinctKeys(parent.rows, via.parentField);
         if (keys.length === 0) {
           results[queryId] = { status: "skipped", reason: "no_parent_rows" };
           continue;
@@ -679,8 +689,8 @@ export function sampleQueryResults(
         results[queryId] = {
           status: "ok",
           rows: keys.map((key, i) => {
-            if (q.kind === "lookup") return makeRow(queryId, q, i, { [q.via.field]: key });
-            const row: StudioRow = { [q.via.field]: key };
+            if (q.kind === "lookup") return makeRow(queryId, q, i, { [via.field]: key });
+            const row: StudioRow = { [via.field]: key };
             for (const metric of q.metrics) row[metric] = Math.floor(random() * 20);
             return row;
           }),
@@ -702,7 +712,7 @@ function pathsReadOnPage(doc: AppDoc, pageId: PageId) {
     if (!set) byQuery.set(queryId, (set = new Set()));
     set.add(path);
   };
-  for (const q of Object.values(doc.queries)) if (q.pageId === pageId && (q.kind === "lookup" || q.kind === "aggregate")) read(q.via.parent, q.via.parentField);
+  for (const q of Object.values(doc.queries)) if (q.pageId === pageId && isJoinedQuery(q)) read(q.via.parent, q.via.parentField);
   for (const componentId of pageAllComponentIds(doc, pageId)) {
     const c = doc.components[componentId];
     if (!c) continue;

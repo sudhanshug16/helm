@@ -6,6 +6,7 @@ import {
   componentChildSlots,
   componentParentMap,
   isContainerComponent,
+  isJoinedQuery,
   isRecordsQuery,
   type PageId,
   pageAllComponentIds,
@@ -233,7 +234,7 @@ export function planPageQueries(doc: AppDoc, pageId: PageId): StudioQueryPlan {
   const ids = entries(doc.queries).filter(([, q]) => q.pageId === pageId).map(([id]) => id);
   const parentOf = (id: QueryId): QueryId | null => {
     const q = doc.queries[id];
-    return q && (q.kind === "lookup" || q.kind === "aggregate") ? q.via.parent : null;
+    return q && isJoinedQuery(q) ? q.via.parent : null;
   };
   const stages: QueryId[][] = [];
   const done = new Set<QueryId>();
@@ -460,7 +461,7 @@ export function validateApp(doc: AppDoc, ctx: StudioValidateContext = {}): Studi
       return;
     }
     if (q.kind === "aggregate") {
-      if (field !== q.via.field && !q.metrics.includes(field)) {
+      if ((q.via ? field !== q.via.field : true) && !q.metrics.includes(field)) {
         add("error", "field_not_loaded", `"${field}" is not a metric or group key of the aggregate.`, path, at);
       }
       return;
@@ -521,7 +522,7 @@ export function validateApp(doc: AppDoc, ctx: StudioValidateContext = {}): Studi
       }
     }
     if (q.kind === "list" && q.sort?.field.includes(".")) add("error", "unsafe_sort", "Sort only on the resource's own fields.", `${base}.sort.field`, at);
-    if (q.kind === "lookup" || q.kind === "aggregate") {
+    if (isJoinedQuery(q)) {
       const parent = doc.queries[q.via.parent];
       if (!parent) add("error", "dangling_ref", `Parent query ${q.via.parent} does not exist.`, `${base}.via.parent`, at);
       else if (parent.pageId !== q.pageId) add("error", "cross_page_ref", "A joined query must be on its parent's page.", `${base}.via.parent`, at);
@@ -557,7 +558,7 @@ export function validateApp(doc: AppDoc, ctx: StudioValidateContext = {}): Studi
           if (!filterFieldKnown(meta, rm, filter.field)) add("blocker", "unknown_field", `"${filter.field}" is not a filterable field of ${q.resource}.`, `${base}.filters.${i}.field`, at);
         });
         if (q.kind === "list" && q.sort && !hasColumn(rm, q.sort.field)) add("blocker", "unknown_field", `"${q.sort.field}" is not a field of ${q.resource}.`, `${base}.sort.field`, at);
-        if ((q.kind === "lookup" || q.kind === "aggregate") && !filterFieldKnown(meta, rm, q.via.field)) {
+        if (isJoinedQuery(q) && !filterFieldKnown(meta, rm, q.via.field)) {
           add("blocker", "unknown_field", `"${q.via.field}" is not a filterable field of ${q.resource}.`, `${base}.via.field`, at);
         }
         if (q.kind === "aggregate") {
@@ -690,7 +691,7 @@ export function validateApp(doc: AppDoc, ctx: StudioValidateContext = {}): Studi
   const inputsRead = new Set<ComponentId>();
   for (const q of Object.values(doc.queries)) {
     for (const ref of queryInputValues(q)) if ("input" in ref.value) inputsRead.add(ref.value.input);
-    if (q.kind === "lookup" || q.kind === "aggregate") referenced.add(q.via.parent);
+    if (isJoinedQuery(q)) referenced.add(q.via.parent);
   }
   const tableOfQuery = new Map<QueryId, ComponentId>();
 
@@ -720,7 +721,14 @@ export function validateApp(doc: AppDoc, ctx: StudioValidateContext = {}): Studi
       const queryId = "query" in component ? component.query : undefined;
       const bindings = studioFieldBindings(component);
       if (queryId || bindings.length) {
-        const q = ownQuery(queryId, ["list", "get", "tool", "script"], `${base}.query`, "list or record query");
+        const allowedKinds: readonly StudioQuery["kind"][] =
+          component.type === "widget" && (component.kind === "stat" || component.kind === "progress")
+            ? ["list", "get", "tool", "script", "aggregate"]
+            : ["list", "get", "tool", "script"];
+        const q = ownQuery(queryId, allowedKinds, `${base}.query`, "list or record query");
+        if (q?.kind === "aggregate" && q.via) {
+          add("error", "wrong_query_kind", "Joined aggregate queries can only feed a table column; omit `via` for a page-level metric aggregate.", `${base}.query`, ids);
+        }
         if (q && queryId) {
           for (const [key, field] of bindings) checkRowPath(q, queryId, field, `${base}.${key}`, ids);
         }
@@ -954,7 +962,7 @@ export function validateApp(doc: AppDoc, ctx: StudioValidateContext = {}): Studi
             const source = doc.queries[column.from];
             if (!source) add("error", "dangling_ref", `Query ${column.from} does not exist.`, `${path}.from`, ids);
             else if (source.kind !== "lookup" && source.kind !== "aggregate") add("error", "wrong_query_kind", "A column source must be a lookup or aggregate.", `${path}.from`, ids);
-            else if (source.via.parent !== mainId) add("error", "invalid_join", "A column source must join this table's query.", `${path}.from`, ids);
+            else if (!source.via || source.via.parent !== mainId) add("error", "invalid_join", "A column source must join this table's query.", `${path}.from`, ids);
             else checkRowPath(source, column.from, column.field, `${path}.field`, ids);
             if (column.sortable) add("error", "unsafe_sort", "Only the table's own fields can be sortable.", `${path}.sortable`, ids);
           } else if (q && mainId) {

@@ -40,6 +40,10 @@ export const ChatUiSourceRef = z.object({
   arguments: z.record(z.string(), z.unknown()).optional(),
   resultPath: z.string().trim().min(1).max(200).optional(),
   sampleKeys: z.array(z.string()).max(60).optional(),
+  /** Bounded copy of the tool's recorded answer from the same run, used to prove liveness on Keep. */
+  recordedAnswer: z.unknown().optional(),
+  /** True when the agent explicitly declared this source on `helm_show`. */
+  declared: z.boolean().optional(),
 });
 export type ChatUiSourceRef = z.infer<typeof ChatUiSourceRef>;
 
@@ -252,7 +256,12 @@ export function validateHelmShowInput(raw: unknown): HelmShowValidationResult {
     sources = [];
     for (let i = 0; i < Math.min(raw.sources.length, 8); i++) {
       const parsed = ChatUiSourceRef.safeParse(raw.sources[i]);
-      if (parsed.success) sources.push(parsed.data);
+      if (parsed.success) {
+        sources.push({
+          ...parsed.data,
+          declared: parsed.data.declared ?? true,
+        });
+      }
     }
   }
 

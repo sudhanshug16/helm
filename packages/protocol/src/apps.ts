@@ -251,11 +251,11 @@ export const StudioLookupQuerySchema = z.strictObject({
   fields: fields.optional(),
   includes: names.optional(),
 });
-/** One grouped aggregate over the parent's visible ids (`records_aggregate`, grouped by `via.field`). */
+/** Aggregate over `resource` (`records_aggregate`), either grouped by `via.field` or ungrouped when `via` is omitted. */
 export const StudioAggregateQuerySchema = z.strictObject({
   kind: z.literal("aggregate"),
   ...queryBase,
-  via: StudioJoinSchema,
+  via: StudioJoinSchema.optional(),
   scopes: names.optional(),
   filters: filters.optional(),
   metrics: z.array(StudioMetricSchema).min(1).max(STUDIO_LIMITS.maxMetrics),
@@ -316,6 +316,11 @@ export type StudioRecordsQuery = StudioListQuery | StudioLookupQuery | StudioAgg
 
 export function isRecordsQuery(q: StudioQuery): q is StudioRecordsQuery {
   return q.kind === "list" || q.kind === "lookup" || q.kind === "aggregate" || q.kind === "get";
+}
+
+/** True when a query is joined to a parent list query via `q.via`. */
+export function isJoinedQuery(q: StudioQuery): q is StudioLookupQuery | (StudioAggregateQuery & { via: StudioJoin }) {
+  return (q.kind === "lookup" || q.kind === "aggregate") && Boolean(q.via);
 }
 
 /** Filters of a query (`get`, `tool` and `script` have no records filters array). */
@@ -774,11 +779,15 @@ export const StudioWidgetComponentSchema = z.discriminatedUnion("kind", [
     tone,
   }),
   z.strictObject({
-    ...widget, kind: z.enum(["progress", "stat"]), query, valueField, tone,
+    ...widget, kind: z.enum(["progress", "stat"]), query,
+    valueField: z.union([StudioFieldPathSchema, StudioMetricSchema]).optional(),
+    tone,
     value: z.number().finite().optional(), max: z.number().positive().optional(), unit: z.string().max(20).optional(),
     prefix: z.string().max(12).optional(),
     decimals: z.number().int().min(0).max(6).optional(),
     text: z.string().max(80).optional(),
+    /** ISO timestamp when kept as a non-live snapshot from chat (shown honestly as "From …"). */
+    snapshotAt: z.string().max(64).optional(),
   }),
   z.strictObject({
     ...widget, kind: z.enum(["list", "cards", "kanban"]), query, labelField, valueField, categoryField, link,
@@ -893,6 +902,35 @@ export const StudioPageSchema = z.strictObject({
 });
 export type StudioPage = z.infer<typeof StudioPageSchema>;
 
+export const AppKeptSourceSummarySchema = z.strictObject({
+  server: z.string().trim().min(1).max(64),
+  tool: z.string().trim().min(1).max(128),
+  arguments: z.record(z.string(), z.unknown()).optional(),
+  resultPath: z.string().trim().min(1).max(200).optional(),
+  summary: z.string().max(600).optional(),
+});
+export type AppKeptSourceSummary = z.infer<typeof AppKeptSourceSummarySchema>;
+
+export const AppKeptUnprovenPartSchema = z.strictObject({
+  componentId: ComponentIdSchema,
+  label: z.string().trim().min(1).max(120),
+  kind: z.enum(["stat", "progress", "table", "chart", "detail", "html", "code"]),
+  expectedValue: z.string().max(200).optional(),
+  expectedColumns: z.array(z.string().max(80)).max(30).optional(),
+  expectedRows: z.array(z.record(z.string(), z.unknown())).max(50).optional(),
+  reason: z.string().max(300).optional(),
+});
+export type AppKeptUnprovenPart = z.infer<typeof AppKeptUnprovenPartSchema>;
+
+/** Provenance retained when an app was kept from chat, so "Make it live" knows exact frozen parts & tool answers. */
+export const AppKeptContextSchema = z.strictObject({
+  at: z.string().max(64),
+  chatUiId: z.string().max(64).optional(),
+  sources: z.array(AppKeptSourceSummarySchema).max(8),
+  unprovenParts: z.array(AppKeptUnprovenPartSchema).max(40),
+});
+export type AppKeptContext = z.infer<typeof AppKeptContextSchema>;
+
 export const AppDocSchema = z.strictObject({
   schemaVersion: z.literal(APP_SCHEMA_VERSION),
   id: AppIdSchema,
@@ -910,8 +948,73 @@ export const AppDocSchema = z.strictObject({
   /** Declared actions (used by `code` parts and action buttons). */
   actions: z.record(ActionIdSchema, AppActionSchema).optional(),
   definitions: z.record(DefinitionIdSchema, StudioDefinitionSchema).optional(),
+  /** Optional chat-keep provenance used by "Make it live" and live proof checks. */
+  keptFrom: AppKeptContextSchema.optional(),
 });
 export type AppDoc = z.infer<typeof AppDocSchema>;
+
+/** Collect snapshot parts on an app (parts with `snapshotAt` that are not bound to a live query/source). */
+export function appSnapshotParts(doc: AppDoc): { componentId: ComponentId; label: string; snapshotAt: string; kind: "code" | "stat" | "progress" }[] {
+  const out: { componentId: ComponentId; label: string; snapshotAt: string; kind: "code" | "stat" | "progress" }[] = [];
+  for (const [cid, c] of Object.entries(doc.components) as [ComponentId, StudioComponent][]) {
+    if (c.type === "code" && c.snapshotAt && Object.keys(c.sources ?? {}).length === 0) {
+      out.push({ componentId: cid, label: c.title || doc.name, snapshotAt: c.snapshotAt, kind: "code" });
+    } else if (c.type === "widget" && (c.kind === "stat" || c.kind === "progress") && c.snapshotAt && !c.query) {
+      out.push({ componentId: cid, label: c.label, snapshotAt: c.snapshotAt, kind: c.kind });
+    }
+  }
+  return out;
+}
+
+/** Build a ready Changing-chat request naming the exact frozen parts and tool answers they came from. */
+export function buildMakeItLivePrompt(doc: AppDoc, targetComponentId?: ComponentId): string {
+  const kept = doc.keptFrom;
+  const snapParts = appSnapshotParts(doc);
+  const chosenUnproven = kept?.unprovenParts.filter(
+    (p) => !targetComponentId || p.componentId === targetComponentId,
+  ) ?? [];
+  const chosenSnaps = snapParts.filter(
+    (p) => !targetComponentId || p.componentId === targetComponentId,
+  );
+
+  const lines: string[] = [];
+  if (targetComponentId) {
+    const one = chosenUnproven[0] ?? chosenSnaps[0];
+    lines.push(`Make "${one?.label ?? doc.name}" live in "${doc.name}" by wiring it to the right live read-only source.`);
+  } else {
+    lines.push(`Make the frozen parts of "${doc.name}" live by wiring each one to the right live read-only source.`);
+  }
+
+  if (chosenUnproven.length > 0) {
+    lines.push("", "Parts to make live:");
+    for (const p of chosenUnproven) {
+      const details: string[] = [p.kind, p.componentId];
+      if (p.expectedValue) details.push(`shown value: ${p.expectedValue}`);
+      if (p.expectedColumns?.length) details.push(`columns: ${p.expectedColumns.join(", ")}`);
+      if (p.expectedRows?.length) details.push(`${p.expectedRows.length} shown row${p.expectedRows.length === 1 ? "" : "s"}`);
+      lines.push(`- ${p.label} (${details.join(" · ")})${p.reason ? ` — ${p.reason}` : ""}`);
+    }
+  } else if (chosenSnaps.length > 0) {
+    lines.push("", "Parts to make live:");
+    for (const p of chosenSnaps) {
+      lines.push(`- ${p.label} (${p.kind} · ${p.componentId})`);
+    }
+  }
+
+  if (kept?.sources.length) {
+    lines.push("", "Tool answers from when this view was shown:");
+    for (const s of kept.sources) {
+      const argsStr = s.arguments && Object.keys(s.arguments).length ? JSON.stringify(s.arguments) : "{}";
+      lines.push(`- ${s.server}.${s.tool}(${argsStr})${s.summary ? ` -> ${s.summary}` : ""}`);
+    }
+  }
+
+  lines.push(
+    "",
+    "Use `helm_app_change` to add the right live source(s) and remove `snapshotAt` on the updated part(s). Helm will check that the live result matches what was shown — if it cannot be proven, say plainly \"could not prove it\".",
+  );
+  return lines.join("\n");
+}
 
 /** A blank, valid app: one empty Home page at revision 0. */
 export function createBlankApp(input: { name: string; id?: AppId; homePageId?: PageId; description?: string; icon?: string }): AppDoc {
@@ -1127,6 +1230,7 @@ export function canonicalAppDoc(doc: AppDoc): AppDoc {
     queries,
     ...(actions ? { actions } : {}),
     ...(definitions ? { definitions } : {}),
+    ...(withIds.keptFrom ? { keptFrom: withIds.keptFrom } : {}),
   };
   return JSON.parse(canonicalJson(out)) as AppDoc;
 }

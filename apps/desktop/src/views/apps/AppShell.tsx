@@ -17,6 +17,8 @@ import {
   Trash2,
 } from "lucide-react";
 import {
+  appSnapshotParts,
+  buildMakeItLivePrompt,
   type AppConnectionMatch,
   type AppDoc,
   type AppId,
@@ -456,14 +458,14 @@ export function AppShell({
     summary.origin && summary.hasNews && (hasSourceErrors || pageError),
   );
   const isOffline = offlineState || Boolean(pageData?.offline);
-  const snapshotAt = useMemo(() => {
-    if (Object.keys(displayDoc.queries).length > 0) return undefined;
-    for (const c of Object.values(displayDoc.components)) {
-      if (c.type === "code" && c.snapshotAt && Object.keys(c.sources ?? {}).length === 0) {
-        return c.snapshotAt;
-      }
-    }
-    return undefined;
+  const { snapshotAt, hasMixedSnapshotParts } = useMemo(() => {
+    const snaps = appSnapshotParts(displayDoc);
+    if (snaps.length === 0) return { snapshotAt: undefined, hasMixedSnapshotParts: false };
+    const hasLive = Object.keys(displayDoc.queries).length > 0;
+    return {
+      snapshotAt: hasLive ? undefined : snaps[0]!.snapshotAt,
+      hasMixedSnapshotParts: hasLive,
+    };
   }, [displayDoc]);
   const updatedLabel = snapshotAt
     ? formatSnapshotStamp(snapshotAt)
@@ -612,7 +614,7 @@ export function AppShell({
               onClick={() => {
                 setPreviewVersion(undefined);
                 setEditorPrompt({
-                  text: `Make "${doc.name}" live by connecting it to a real data tool instead of keeping a snapshot (${updatedLabel}).`,
+                  text: buildMakeItLivePrompt(displayDoc),
                   autoSend: false,
                   nonce: Date.now(),
                 });
@@ -625,16 +627,37 @@ export function AppShell({
               Make it live
             </button>
           ) : (
-            <button
-              type="button"
-              aria-label="Refresh"
-              title={updatedLabel ? `${updatedLabel} · Refresh` : "Refresh"}
-              disabled={pageLoading}
-              onClick={() => void loadPage({ fresh: true })}
-              className="icon-btn size-8"
-            >
-              {pageLoading ? <Spinner size={13} /> : <RefreshCw size={14} />}
-            </button>
+            <>
+              {hasMixedSnapshotParts && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPreviewVersion(undefined);
+                    setEditorPrompt({
+                      text: buildMakeItLivePrompt(displayDoc),
+                      autoSend: false,
+                      nonce: Date.now(),
+                    });
+                    setMode("change");
+                  }}
+                  className="btn h-8 px-2.5 text-xs"
+                  data-header-make-live
+                >
+                  <Sparkles size={12} />
+                  Make it live
+                </button>
+              )}
+              <button
+                type="button"
+                aria-label="Refresh"
+                title={updatedLabel ? `${updatedLabel} · Refresh` : "Refresh"}
+                disabled={pageLoading}
+                onClick={() => void loadPage({ fresh: true })}
+                className="icon-btn size-8"
+              >
+                {pageLoading ? <Spinner size={13} /> : <RefreshCw size={14} />}
+              </button>
+            </>
           )}
 
           <button

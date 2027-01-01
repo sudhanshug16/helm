@@ -1,6 +1,6 @@
 import { useCallback, useMemo, useRef, useState } from "react";
 import { Clock, RefreshCw, Sparkles, TriangleAlert } from "lucide-react";
-import type { ActionId, AppCodeComponent, ComponentId } from "@helm/protocol";
+import { buildMakeItLivePrompt, type ActionId, type AppCodeComponent, type ComponentId } from "@helm/protocol";
 import { AppSandboxFrame } from "../../../components/AppSandboxFrame";
 import { cx } from "../../../components/ui";
 import { formatSnapshotStamp, resolveActionArgs } from "./format";
@@ -158,7 +158,7 @@ export function CodePart({
                 onClick={() =>
                   ctx.onAskHelmToFix?.({
                     componentId,
-                    message: `Make "${component.title || ctx.doc.name}" live by connecting it to a real data tool instead of keeping a snapshot (${snapshotLabel}).`,
+                    message: buildMakeItLivePrompt(ctx.doc, componentId),
                   })
                 }
               >

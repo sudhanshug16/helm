@@ -5,7 +5,7 @@ import {
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useLocalSearchParams, useRouter, type Href } from "expo-router";
 import {
-  resolveLink, resolvePageParams,
+  appSnapshotParts, buildMakeItLivePrompt, resolveLink, resolvePageParams,
   type AppDoc, type AppId, type AppSummary, type AppVersionId, type AppsActionResult, type AppsPageResult,
   type ComponentId, type ConflictResolutionAnswer, type PageId, type QueryId, type StudioLink, type StudioRow,
 } from "@helm/protocol";
@@ -19,7 +19,7 @@ import {
 } from "../../src/components/apps/offline-cache";
 import { ShareAppSheet } from "../../src/components/apps/ShareAppSheet";
 import {
-  newActionRequestId, shortClockTime, timeAgo,
+  formatSnapshotStamp, newActionRequestId, shortClockTime, timeAgo,
   type ActionTrigger, type FootActionItem, type MobileAppHost, type NavEntry, type PageNavState, type RowId,
 } from "../../src/components/apps/types";
 import {
@@ -502,12 +502,14 @@ export default function AppInUseScreen() {
       refresh: () => setReloadTick((n) => n + 1),
       reset: () => updateState((state) => ({ ...state, inputs: {}, pages: {} })),
       retrySource: () => setReloadTick((n) => n + 1),
-      fixWithHelm: ({ componentId, label, detail }) => {
+      fixWithHelm: ({ componentId, label, detail, prompt }) => {
         setChangeFocus({ componentId, label });
         setChangePrompt(
-          detail
-            ? `Please fix the "${label ?? "broken"}" part on this page. It showed: ${detail}`
-            : `Please fix the "${label ?? "broken"}" part on this page.`,
+          prompt
+            ? prompt
+            : detail
+              ? `Please fix the "${label ?? "broken"}" part on this page. It showed: ${detail}`
+              : `Please fix the "${label ?? "broken"}" part on this page.`,
         );
         setChangeOpen(true);
       },
@@ -630,14 +632,31 @@ export default function AppInUseScreen() {
     || entry?.auto
     || (page && Object.values(page.params ?? {}).some((p) => p.required !== false)),
   );
+  const { wholeAppSnapshotAt, hasMixedSnapshotParts } = useMemo(() => {
+    if (!activeDoc) return { wholeAppSnapshotAt: undefined, hasMixedSnapshotParts: false };
+    const snaps = appSnapshotParts(activeDoc);
+    if (snaps.length === 0) return { wholeAppSnapshotAt: undefined, hasMixedSnapshotParts: false };
+    const hasLive = Object.keys(activeDoc.queries).length > 0;
+    return {
+      wholeAppSnapshotAt: hasLive ? undefined : snaps[0]!.snapshotAt,
+      hasMixedSnapshotParts: hasLive,
+    };
+  }, [activeDoc]);
+
   const isOffline = !online || Boolean(pageData?.offline);
   const lastUpdatedIso = pageData?.fetchedAt ?? pageSavedAt ?? appSavedAt;
   const appTitle = summary?.name ?? doc?.name ?? "App";
-  const headerSubtitle = page && navigablePages.length > 1
-    ? `${page.name}${lastUpdatedIso ? ` · ${timeAgo(lastUpdatedIso)}` : ""}`
-    : lastUpdatedIso
-      ? `Updated ${timeAgo(lastUpdatedIso)}`
-      : undefined;
+  const headerSubtitle = wholeAppSnapshotAt
+    ? formatSnapshotStamp(wholeAppSnapshotAt)
+    : page && navigablePages.length > 1
+      ? `${page.name}${lastUpdatedIso ? ` · ${timeAgo(lastUpdatedIso)}` : ""}`
+      : lastUpdatedIso
+        ? `Updated ${timeAgo(lastUpdatedIso)}`
+        : undefined;
+  const renderHost = useMemo(
+    () => (host ? { ...host, shellShowsSnapshotBanner: Boolean(wholeAppSnapshotAt) } : undefined),
+    [host, wholeAppSnapshotAt],
+  );
 
   return (
     <SafeAreaView style={s.safe} edges={["top", "left", "right"]}>
@@ -703,15 +722,29 @@ export default function AppInUseScreen() {
         )}
 
         <View style={{ flexDirection: "row", alignItems: "center", gap: 4, flexShrink: 0 }}>
-          <Button
-            size="sm"
-            tone="ghost"
-            label="↻"
-            accessibilityLabel="Refresh"
-            loading={loading || refreshing}
-            disabled={isOffline}
-            onPress={() => void refreshAll()}
-          />
+          {activeDoc && (wholeAppSnapshotAt || hasMixedSnapshotParts) ? (
+            <Button
+              size="sm"
+              label="Make it live"
+              disabled={isOffline}
+              onPress={() => {
+                setChangeFocus(undefined);
+                setChangePrompt(buildMakeItLivePrompt(activeDoc));
+                setChangeOpen(true);
+              }}
+            />
+          ) : null}
+          {!wholeAppSnapshotAt ? (
+            <Button
+              size="sm"
+              tone="ghost"
+              label="↻"
+              accessibilityLabel="Refresh"
+              loading={loading || refreshing}
+              disabled={isOffline}
+              onPress={() => void refreshAll()}
+            />
+          ) : null}
           {doc ? (
             <Button
               size="sm"
@@ -839,7 +872,7 @@ export default function AppInUseScreen() {
           ) : null}
 
           {/* Main page content */}
-          {host ? <AppPageRenderer host={host} /> : null}
+          {renderHost ? <AppPageRenderer host={renderHost} /> : null}
         </ScrollView>
 
         {/* Record actions pinned at the foot of the phone screen for thumb reach */}
