@@ -268,6 +268,26 @@ export function PartErrorCard({
   const err = source.error;
   if (!err) return null;
 
+  const connMatch = connectionSlot
+    ? ctx.pageResult?.connections?.find((c) => c.slot === connectionSlot)
+    : undefined;
+  const waitingConsent = connMatch?.state === "needs_consent" || connMatch?.state === "ambiguous";
+  if (waitingConsent) {
+    return (
+      <div
+        data-part-waiting-consent={connectionSlot}
+        data-part-id={componentId}
+        className="flex min-h-[76px] flex-col items-center justify-center rounded-xl border border-line bg-surface/55 px-4 py-5 text-center"
+      >
+        <p className="text-xs text-fg-3">
+          {connMatch.name
+            ? `Allow access to ${connMatch.name} above to load this.`
+            : "Allow access above to load this."}
+        </p>
+      </div>
+    );
+  }
+
   const connName = connectionSlot ? (ctx.doc.connections?.[connectionSlot]?.name ?? connectionSlot) : undefined;
   const meta = errorCopy(err.kind, connName);
   const plain = toPlainError(err.message, {
@@ -383,7 +403,7 @@ export function PartErrorCard({
             }
           >
             <Sparkles size={12} aria-hidden />
-            {err.kind === "changed" ? "Fix with Helm" : "Ask Helm to fix it"}
+            Ask Helm to fix it
           </button>
         )}
         {showTellOwner && (
@@ -434,6 +454,11 @@ export function StaleDataStrip({
   const [showDetails, setShowDetails] = useState(false);
   const err = source.error;
   if (!err) return null;
+
+  const connMatch = connectionSlot
+    ? ctx.pageResult?.connections?.find((c) => c.slot === connectionSlot)
+    : undefined;
+  if (connMatch?.state === "needs_consent" || connMatch?.state === "ambiguous") return null;
 
   const connName = connectionSlot ? (ctx.doc.connections?.[connectionSlot]?.name ?? connectionSlot) : undefined;
   const from = source.fetchedAt ? formatClockTime(source.fetchedAt, ctx.now) : undefined;
@@ -502,7 +527,7 @@ export function StaleDataStrip({
               }
             >
               <Sparkles size={10} aria-hidden />
-              Fix with Helm
+              Ask Helm to fix it
             </button>
           )}
           {(err.canTellOwner || ctx.isCompanyApp) && (

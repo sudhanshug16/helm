@@ -716,7 +716,7 @@ describe("Computer security rules", () => {
     const needsConfirm = await runtime.action({
       appId: created.summary.id,
       componentId: cmtCompId,
-      actionKey: "add_comment",
+      actionKey: cmtCompId,
       requestId: "req_cmt_confirm_1",
       args: { recordId: "101", text: "Confirmed comment" },
       confirmed: false,
@@ -727,7 +727,7 @@ describe("Computer security rules", () => {
     const confirmed = await runtime.action({
       appId: created.summary.id,
       componentId: cmtCompId,
-      actionKey: "add_comment",
+      actionKey: cmtCompId,
       requestId: "req_cmt_confirm_1",
       args: { recordId: "101", text: "Confirmed comment" },
       confirmed: true,

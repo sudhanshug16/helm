@@ -1,7 +1,7 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { ActivityIndicator, Pressable, ScrollView, Switch, Text, TextInput, View } from "react-native";
 import {
-  isStudioRecordWidget, readField, resolveStudioProps, studioWidgetOptions,
+  appActionId, isStudioRecordWidget, readField, resolveStudioProps, studioWidgetOptions,
   type AppColumnsComponent, type AppDialogComponent, type AppSectionComponent, type AppTabsComponent,
   type ComponentId, type QueryId, type StudioCustomComponent, type StudioFormat, type StudioInputValue,
   type StudioLink, type StudioRecordWidget, type StudioRow, type StudioWidgetComponent,
@@ -21,7 +21,7 @@ import { MediaPart } from "./MediaPart";
 import { PartErrorCard } from "./PartErrorCard";
 import { TablePart } from "./TablePart";
 import {
-  actionKeyFor, badgeToneFor, displayValue, formatNumber, humanizeValue, present, sourceRows,
+  badgeToneFor, displayValue, formatNumber, humanizeValue, present, sourceRows,
   toNumber, toneColor, toneOf, type InputValues, type MobileAppHost,
 } from "./types";
 
@@ -668,16 +668,17 @@ function WidgetPart({ host, cid, widget }: { host: MobileAppHost; cid: Component
       }
       if (widget.action === "tool") {
         const declared = widget.actionId ? host.doc.actions?.[widget.actionId] : widget.toolAction;
+        const actionKey = appActionId({ kind: "button", componentId: cid, component: widget });
         return (
           <View style={{ alignItems: "flex-start" }}>
             <Button
               tone={tone}
               label={widget.label}
-              disabled={host.offline || !declared}
+              disabled={host.offline || !declared || !actionKey}
               onPress={() => {
-                if (!declared) return;
+                if (!declared || !actionKey) return;
                 host.runAction({
-                  actionKey: actionKeyFor(cid, "button"),
+                  actionKey,
                   label: declared.label || widget.label,
                   tone: declared.tone,
                   componentId: cid,
@@ -872,7 +873,7 @@ export function PartNode({ host, cid, depth = 0 }: { host: MobileAppHost; cid: C
     case "dialog": return <DialogContainer host={host} component={component} depth={depth} />;
     case "code": return <CodePartSlot host={host} cid={cid} component={component} />;
     case "recordHistory": return <RecordHistoryPart host={host} component={component} />;
-    case "recordComments": return <RecordCommentsPart host={host} component={component} />;
+    case "recordComments": return <RecordCommentsPart host={host} cid={cid} component={component} />;
     case "media": return <MediaPart host={host} cid={cid} component={component} />;
     case "widget": return <WidgetPart host={host} cid={cid} widget={component} />;
     case "custom": return <CustomPart host={host} cid={cid} instance={component} />;

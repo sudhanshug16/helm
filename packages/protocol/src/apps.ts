@@ -391,6 +391,13 @@ export const AppActionAfterSchema = z.strictObject({
 });
 export type AppActionAfter = z.infer<typeof AppActionAfterSchema>;
 
+export const StudioRowConditionSchema = z.strictObject({
+  field: StudioFieldPathSchema,
+  op: z.enum(["eq", "neq", "in", "not_in", "is_null", "not_null"]),
+  value: ScalarOrList.optional(),
+});
+export type StudioRowCondition = z.infer<typeof StudioRowConditionSchema>;
+
 /** An action invoked by a button, table row, detail header, form, or declared `code` part. */
 export const AppActionSchema = z.strictObject({
   id: ItemIdSchema.optional(),
@@ -400,6 +407,8 @@ export const AppActionSchema = z.strictObject({
   input: z.record(StudioNameSchema, AppActionValueSchema),
   /** Optional `get` query on the page whose fields confirm text may reference. */
   record: QueryIdSchema.optional(),
+  /** Optional row conditions: only show/run this action on rows where every condition holds. */
+  when: z.array(StudioRowConditionSchema).max(STUDIO_LIMITS.maxConditions).optional(),
   confirm: AppActionConfirmSchema.optional(),
   after: AppActionAfterSchema.optional(),
   tone: z.enum(["neutral", "accent", "danger"]).optional(),
@@ -426,13 +435,6 @@ export const StudioColumnSchema = z.strictObject({
   link: StudioLinkSchema.optional(),
 });
 export type StudioColumn = z.infer<typeof StudioColumnSchema>;
-
-export const StudioRowConditionSchema = z.strictObject({
-  field: StudioFieldPathSchema,
-  op: z.enum(["eq", "neq", "in", "not_in", "is_null", "not_null"]),
-  value: ScalarOrList.optional(),
-});
-export type StudioRowCondition = z.infer<typeof StudioRowConditionSchema>;
 
 export const StudioTimeWindowSchema = z.strictObject({
   field: StudioFieldPathSchema,
@@ -466,6 +468,8 @@ export const StudioRowButtonSchema = z.strictObject({
   label: z.string().trim().min(1).max(40),
   link: StudioLinkSchema.optional(),
   action: AppActionSchema.optional(),
+  /** Optional row conditions: only show this button on rows where every condition holds. */
+  when: z.array(StudioRowConditionSchema).max(STUDIO_LIMITS.maxConditions).optional(),
   tone: z.enum(["neutral", "accent", "danger"]).optional(),
 }).refine((b) => Boolean(b.link || b.action), "A row button needs a link or an action");
 export type StudioRowButton = z.infer<typeof StudioRowButtonSchema>;
@@ -1105,6 +1109,7 @@ export type AppPressableTarget =
   | { kind: "detailAction"; action: AppAction }
   | { kind: "form"; componentId: ComponentId }
   | { kind: "button"; componentId: ComponentId; component: Extract<StudioWidgetComponent, { kind: "button" }> }
+  | { kind: "recordComment"; componentId: ComponentId }
   | { kind: "codeAction"; actionId: ActionId }
   | { kind: "action"; actionId: ActionId };
 
@@ -1122,6 +1127,7 @@ export function appActionId(target: AppPressableTarget): string | undefined {
     case "detailAction":
       return target.action.id;
     case "form":
+    case "recordComment":
       return target.componentId;
     case "button":
       return target.component.actionId ?? target.component.toolAction?.id ?? target.componentId;

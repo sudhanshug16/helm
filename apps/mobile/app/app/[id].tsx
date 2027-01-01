@@ -5,7 +5,7 @@ import {
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useLocalSearchParams, useRouter, type Href } from "expo-router";
 import {
-  resolveLink, resolvePageParams,
+  appActionId, resolveLink, resolvePageParams,
   type AppDoc, type AppId, type AppSummary, type AppVersionId, type AppsActionResult, type AppsPageResult,
   type ComponentId, type ConflictResolutionAnswer, type PageId, type QueryId, type StudioLink, type StudioRow,
 } from "@helm/protocol";
@@ -525,6 +525,21 @@ export default function AppInUseScreen() {
       },
       loadRecordHistory: async (input) => (await pod.appsApi().recordHistory(input)).items,
       loadRecordComments: async (input) => (await pod.appsApi().recordComments(input)).items,
+      postRecordComment: async ({ componentId, recordId, text }) => {
+        const actionKey = appActionId({ kind: "recordComment", componentId });
+        if (!actionKey) {
+          return { ok: false, status: "error", requestId: newActionRequestId(), message: "This comment box isn't wired up anymore." };
+        }
+        return pod.appsApi().action({
+          appId,
+          componentId,
+          actionKey,
+          requestId: newActionRequestId(),
+          args: { recordId, text },
+          params: entry?.params,
+          confirmed: true,
+        });
+      },
       lookupRecords: async ({ connection: conn, resource }) => {
         const auto = await pod.appsApi().autoPage({ connection: conn, resource, kind: "list" });
         const firstSource = Object.values(auto.sources)[0];

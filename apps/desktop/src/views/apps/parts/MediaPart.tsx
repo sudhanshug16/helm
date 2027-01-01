@@ -7,7 +7,7 @@ import {
   type ComponentId,
 } from "@helm/protocol";
 import { cx } from "../../../components/ui";
-import { PartErrorCard, SkeletonBar } from "./PartErrorCard";
+import { PartErrorCard, SkeletonBar, StaleDataStrip } from "./PartErrorCard";
 import type { AppPageContext } from "./types";
 
 /**
@@ -126,11 +126,21 @@ export function MediaPart({
     const name = fileNameFromUrl(url, component.label);
     const host = hostFromUrl(url);
     return (
-      <div
-        data-app-part="media-file"
-        data-part-id={componentId}
-        className="flex items-center gap-3 rounded-xl border border-line bg-surface px-3.5 py-2.5 shadow-card"
-      >
+      <div className="flex flex-col gap-2">
+        {source?.error && (
+          <StaleDataStrip
+            ctx={ctx}
+            source={source}
+            componentId={componentId}
+            {...(connSlot ? { connectionSlot: connSlot } : {})}
+            title={component.label}
+          />
+        )}
+        <div
+          data-app-part="media-file"
+          data-part-id={componentId}
+          className="flex items-center gap-3 rounded-xl border border-line bg-surface px-3.5 py-2.5 shadow-card"
+        >
         <span className="grid size-9 shrink-0 place-items-center rounded-lg bg-field text-fg-2 shadow-[inset_0_0_0_1px_var(--c-line)]">
           <FileText size={16} aria-hidden />
         </span>
@@ -151,6 +161,7 @@ export function MediaPart({
           {component.downloadable ? <Download size={12} aria-hidden /> : <ExternalLink size={12} aria-hidden />}
           {component.downloadable ? "Download" : "Open"}
         </a>
+        </div>
       </div>
     );
   }
@@ -181,6 +192,15 @@ export function MediaPart({
       data-part-id={componentId}
       className={cx("m-0 flex flex-col gap-1.5 transition-opacity", source?.refreshing && "opacity-60")}
     >
+      {source?.error && (
+        <StaleDataStrip
+          ctx={ctx}
+          source={source}
+          componentId={componentId}
+          {...(connSlot ? { connectionSlot: connSlot } : {})}
+          title={component.label}
+        />
+      )}
       <div className="group relative overflow-hidden rounded-xl border border-line bg-field" style={{ height }}>
         <img
           src={url}

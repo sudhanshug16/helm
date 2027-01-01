@@ -924,15 +924,15 @@ describe("Interactive journey & failure recovery (happy-dom)", () => {
     const errBox = view.container.querySelector("[data-part-error]")!;
     expect(errBox.textContent).toContain("Needs update");
     expect(errBox.textContent).toContain("Try again");
-    expect(errBox.textContent).toContain("Fix with Helm");
+    expect(errBox.textContent).toContain("Ask Helm to fix it");
     expect(errBox.textContent).toContain("Tell the owner");
 
     // Clicking "Tell the owner" calls apps.flagIssue
     await click(button(errBox, "Tell the owner"));
     expect(calls).toContain(`apps.flagIssue:${doc.id}`);
 
-    // Clicking "Fix with Helm" enters Changing mode with the problem prefilled in chat
-    await click(button(errBox, "Fix with Helm"));
+    // Clicking "Ask Helm to fix it" enters Changing mode with the problem prefilled in chat
+    await click(button(errBox, "Ask Helm to fix it"));
     expect(view.container.querySelector("[data-app-editor]")).toBeTruthy();
   });
 

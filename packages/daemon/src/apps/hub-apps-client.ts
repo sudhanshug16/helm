@@ -7,7 +7,6 @@ import {
   HubAppReleaseWireSchema,
   HubApprovalItemSchema,
   HubAppsCatalogueWireSchema,
-  HubCatalogueAppSchema,
   looksTechnicalError,
   SetupItemKindSchema,
   toPlainError,

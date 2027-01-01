@@ -6,12 +6,15 @@ import {
   type AppAction,
   type AppActionAfter,
   type AppActionConfirm,
+  appActionId,
   type AppActionValue,
   type AppDoc,
   type AppFormComponent,
   type AppsActionInput,
   type AppsActionResult,
   HELM_MCP_META_KEY,
+  isActionVisibleForRow,
+  isRowButtonVisible,
   looksTechnicalError,
   readField,
   renderConfirmText,
@@ -304,20 +307,22 @@ function resolveActionTarget(
   const rowIds = input.rowIds ? [...new Set(input.rowIds)] : undefined;
 
   const comp = input.componentId ? doc.components[input.componentId] : undefined;
+  const key = input.actionKey;
 
   // 1. Code part: ONLY declared actions listed in `component.actions` are permitted!
   if (comp?.type === "code") {
-    const requestedId = (input.actionId ?? input.actionKey) as ActionId;
+    const requestedId = (input.actionId ?? key) as ActionId;
     const allowedIds = comp.actions ?? [];
-    if (!allowedIds.includes(requestedId)) {
+    const matchedId = allowedIds.find((id) => appActionId({ kind: "codeAction", actionId: id }) === requestedId);
+    if (!matchedId) {
       return {
         ok: false,
-        message: `This custom part is not allowed to run "${requestedId}". Only declared actions attached to this part can run.`,
+        message: "This custom view is not allowed to run that action. Only declared actions attached to this part can run.",
       };
     }
-    const action = doc.actions?.[requestedId];
+    const action = doc.actions?.[matchedId];
     if (!action) {
-      return { ok: false, message: `Action "${requestedId}" does not exist in this app.` };
+      return { ok: false, message: "This button isn't wired up anymore. Ask Helm to fix it." };
     }
     return {
       ok: true,
@@ -335,7 +340,7 @@ function resolveActionTarget(
   }
 
   // 2. Form submission
-  if (comp?.type === "form") {
+  if (comp?.type === "form" && input.componentId && appActionId({ kind: "form", componentId: input.componentId }) === key) {
     const resolved: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(comp.fixedInput ?? {})) {
       const val = resolveActionValue(v, { params, args, row, rowIds });
@@ -372,11 +377,13 @@ function resolveActionTarget(
     };
   }
 
-  // 3. Table component: batchAction or rowButton action
-  if (comp?.type === "table") {
-    if (input.actionKey === "batch" || (comp.batchAction && rowIds && rowIds.length > 0 && !comp.rowButtons?.some((b) => b.id === input.actionKey || b.label === input.actionKey))) {
+  // 3. Table component: batchAction or rowButton action (matched strictly via shared appActionId)
+  if (comp?.type === "table" && input.componentId) {
+    if (
+      comp.batchAction &&
+      appActionId({ kind: "batch", componentId: input.componentId, batchAction: comp.batchAction }) === key
+    ) {
       const batch = comp.batchAction;
-      if (!batch) return { ok: false, message: "This table does not have a batch action." };
       const ids = rowIds ?? [];
       if (ids.length === 0) return { ok: false, message: "Select at least one row first." };
       const max = batch.maxSelected ?? STUDIO_LIMITS.maxSelection;
@@ -406,14 +413,12 @@ function resolveActionTarget(
       };
     }
     const btn = (comp.rowButtons ?? []).find(
-      (b, idx) =>
-        b.action &&
-        (b.id === input.actionKey ||
-          b.action.id === input.actionKey ||
-          b.label === input.actionKey ||
-          input.actionKey === `rowButton:${idx}`),
+      (b) => b.action && appActionId({ kind: "rowButton", button: b }) === key,
     );
     if (btn?.action) {
+      if (row && !isRowButtonVisible(btn, row)) {
+        return { ok: false, message: "This action isn't available for this item." };
+      }
       return {
         ok: true,
         spec: {
@@ -433,9 +438,12 @@ function resolveActionTarget(
   // 4. Detail component action
   if (comp?.type === "detail") {
     const act = (comp.actions ?? []).find(
-      (a, idx) => a.id === input.actionKey || a.label === input.actionKey || input.actionKey === `detailAction:${idx}`,
+      (a) => appActionId({ kind: "detailAction", action: a }) === key,
     );
     if (act) {
+      if (row && !isActionVisibleForRow(act, row)) {
+        return { ok: false, message: "This action isn't available for this item." };
+      }
       return {
         ok: true,
         spec: {
@@ -453,7 +461,13 @@ function resolveActionTarget(
   }
 
   // 5. Widget button action
-  if (comp?.type === "widget" && comp.kind === "button" && comp.action === "tool") {
+  if (
+    comp?.type === "widget" &&
+    comp.kind === "button" &&
+    comp.action === "tool" &&
+    input.componentId &&
+    appActionId({ kind: "button", componentId: input.componentId, component: comp }) === key
+  ) {
     const act = comp.toolAction ?? (comp.actionId ? doc.actions?.[comp.actionId] : undefined);
     if (act) {
       return {
@@ -474,7 +488,11 @@ function resolveActionTarget(
 
   // 5b. Record comments write action: adding a comment goes through the exact same
   // confirmed, slot-matched, ledger-guarded action path as every other write.
-  if (comp?.type === "recordComments") {
+  if (
+    comp?.type === "recordComments" &&
+    input.componentId &&
+    appActionId({ kind: "recordComment", componentId: input.componentId }) === key
+  ) {
     if (comp.allowAdd === false) {
       return { ok: false, message: "Adding comments is turned off on this part." };
     }
@@ -505,8 +523,11 @@ function resolveActionTarget(
   }
 
   // 6. Top-level declared action (`doc.actions[actionId]`)
-  const topId = (input.actionId ?? input.actionKey) as ActionId;
-  const declared = doc.actions?.[topId];
+  const topId = (input.actionId ?? key) as ActionId;
+  const declared =
+    doc.actions?.[topId] && appActionId({ kind: "action", actionId: topId }) === topId
+      ? doc.actions[topId]
+      : undefined;
   if (declared) {
     return {
       ok: true,
@@ -523,7 +544,7 @@ function resolveActionTarget(
     };
   }
 
-  return { ok: false, message: `Action "${input.actionKey}" was not found in this app.` };
+  return { ok: false, message: "This button isn't wired up anymore. Ask Helm to fix it." };
 }
 
 function boundedJson(value: unknown): unknown {

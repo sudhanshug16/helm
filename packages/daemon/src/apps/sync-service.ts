@@ -780,7 +780,7 @@ export class AppSyncService {
         try {
           const latest = deps.core.apps.get(app.id);
           if (!latest || latest.headVersionId !== committedVersionId) return;
-          if (latest.news && latest.news.release === release.number && !latest.news.dismissedAt) {
+          if (latest.news && latest.news.release === release.release && !latest.news.dismissedAt) {
             deps.core.apps.setNews(app.id, { ...latest.news, words: refined.words });
           }
           if (latest.conflicts.length > 0 && refined.conflicts.length > 0) {

@@ -21,7 +21,9 @@ import {
   X,
 } from "lucide-react";
 import {
+  appActionId,
   cellValue,
+  isRowButtonVisible,
   isRowSelectable,
   renderConfirmText,
   resolveLink,
@@ -207,6 +209,8 @@ export function TablePart({
       const id = rowIdOf(table, row);
       const rowKey = id === undefined ? `idx:${rowIndex}` : stableRowKey(id);
       if (btn.action) {
+        const actionKey = appActionId({ kind: "rowButton", button: btn });
+        if (!actionKey) return;
         const label = rowDisplayLabel(ctx.doc, table, row, ctx.studioResults, ctx.now);
         const args = resolveActionArgs(btn.action.input, {
           params: ctx.params,
@@ -220,7 +224,7 @@ export function TablePart({
           ? renderConfirmText(btn.action.confirm.message, { count: 1, record: row })
           : `This will run “${btn.action.label}” for ${label}.`;
         void ctx.runAction({
-          actionKey: `row:${componentId}:${btn.id ?? btn.label}`,
+          actionKey,
           label: btn.action.label,
           anchor: `row:${componentId}:${rowKey}`,
           componentId,
@@ -269,9 +273,11 @@ export function TablePart({
         ? `${renderConfirmText(batchAction.confirm.message, { count: validSelectedIds.length, ...(firstRow ? { record: firstRow } : {}) })} (${named})`
         : `Applies to ${named}.`;
 
+      const batchActionKey = appActionId({ kind: "batch", componentId, batchAction });
+      if (!batchActionKey) return;
       void ctx
         .runAction({
-          actionKey: `batch:${componentId}:${batchAction.tool}`,
+          actionKey: batchActionKey,
           label: batchAction.label,
           anchor: `batch:${componentId}`,
           componentId,
@@ -673,26 +679,27 @@ export function TablePart({
                                 onClick={(e) => e.stopPropagation()}
                               >
                                 <div className="flex items-center justify-end gap-1.5">
-                                  {rowButtons.map((btn, bIdx) => (
-                                    <button
-                                      key={btn.id ?? `${btn.label}-${bIdx}`}
-                                      type="button"
-                                      className={cx(
-                                        "btn h-6 px-2 text-xs",
-                                        btn.tone === "accent"
-                                          ? "btn-primary"
-                                          : btn.tone === "danger"
+                                  {rowButtons
+                                    .filter((btn) => isRowButtonVisible(btn, row))
+                                    .map((btn, bIdx) => (
+                                      <button
+                                        key={btn.id ?? `${btn.label}-${bIdx}`}
+                                        type="button"
+                                        data-row-button={appActionId({ kind: "rowButton", button: btn }) ?? btn.label}
+                                        className={cx(
+                                          "btn h-6 px-2 text-xs",
+                                          btn.tone === "danger"
                                             ? "btn-danger"
-                                            : "",
-                                      )}
-                                      onClick={(e: MouseEvent<HTMLButtonElement>) => {
-                                        e.stopPropagation();
-                                        runRowButton(btn, row, idx, e.currentTarget);
-                                      }}
-                                    >
-                                      {btn.label}
-                                    </button>
-                                  ))}
+                                            : "text-fg-2 hover:text-fg",
+                                        )}
+                                        onClick={(e: MouseEvent<HTMLButtonElement>) => {
+                                          e.stopPropagation();
+                                          runRowButton(btn, row, idx, e.currentTarget);
+                                        }}
+                                      >
+                                        {btn.label}
+                                      </button>
+                                    ))}
                                   {rowLink && (
                                     <button
                                       type="button"
@@ -1147,29 +1154,36 @@ function NarrowCardsList({
       <RefreshHairline active={refreshing} />
 
       {sortableCols.length > 0 && (
-        <div className="flex flex-wrap items-center gap-1.5 text-xs">
-          <span className="text-fg-3">Sort:</span>
-          {sortableCols.map((col) => {
-            const active = sort?.field === col.field ? sort.dir : undefined;
-            return (
-              <button
-                key={col.id ?? col.field}
-                type="button"
-                aria-pressed={Boolean(active)}
-                className={cx(
-                  "inline-flex h-6 items-center gap-1 rounded-md border px-2 text-2xs font-medium",
-                  active
-                    ? "border-line-2 bg-active text-fg"
-                    : "border-line bg-field text-fg-2 hover:text-fg",
-                )}
-                onClick={() => ctx.toggleTableSort(queryId, col.field)}
-              >
-                <span>{col.label}</span>
-                {active === "asc" && <ArrowUp size={10} aria-hidden />}
-                {active === "desc" && <ArrowDown size={10} aria-hidden />}
-              </button>
-            );
-          })}
+        <div className="flex items-center gap-1.5 text-xs" data-narrow-sort>
+          <label className="relative inline-flex items-center">
+            <span className="sr-only">Sort by</span>
+            <select
+              aria-label="Sort by"
+              className="field h-7 w-auto max-w-[200px] pr-7 pl-2.5 text-xs font-medium text-fg-2"
+              value={sort?.field ?? ""}
+              onChange={(e) => {
+                const field = e.target.value;
+                if (field) ctx.toggleTableSort(queryId, field);
+              }}
+            >
+              {!sort && <option value="">Sort…</option>}
+              {sortableCols.map((col) => (
+                <option key={col.id ?? col.field} value={col.field}>
+                  Sort: {col.label}
+                </option>
+              ))}
+            </select>
+          </label>
+          {sort && (
+            <button
+              type="button"
+              className="btn h-7 px-2 text-xs text-fg-2 hover:text-fg"
+              aria-label={`Sort direction: ${sort.dir === "asc" ? "ascending" : "descending"}`}
+              onClick={() => ctx.toggleTableSort(queryId, sort.field)}
+            >
+              {sort.dir === "asc" ? <ArrowUp size={12} aria-hidden /> : <ArrowDown size={12} aria-hidden />}
+            </button>
+          )}
         </div>
       )}
 
@@ -1279,30 +1293,33 @@ function NarrowCardsList({
                 )}
 
                 {/* Row actions */}
-                {rowButtons.length > 0 && (
-                  <div
-                    className="flex flex-wrap items-center gap-1.5 border-t border-line pt-2"
-                    onClick={(e) => e.stopPropagation()}
-                  >
-                    {rowButtons.map((btn, bIdx) => (
-                      <button
-                        key={btn.id ?? `${btn.label}-${bIdx}`}
-                        type="button"
-                        className={cx(
-                          "btn h-7 px-2.5 text-xs",
-                          btn.tone === "accent"
-                            ? "btn-primary"
-                            : btn.tone === "danger"
+                {(() => {
+                  const visibleButtons = rowButtons.filter((btn) => isRowButtonVisible(btn, row));
+                  if (visibleButtons.length === 0) return null;
+                  return (
+                    <div
+                      className="flex flex-wrap items-center gap-1.5 border-t border-line pt-2"
+                      onClick={(e) => e.stopPropagation()}
+                    >
+                      {visibleButtons.map((btn, bIdx) => (
+                        <button
+                          key={btn.id ?? `${btn.label}-${bIdx}`}
+                          type="button"
+                          data-row-button={appActionId({ kind: "rowButton", button: btn }) ?? btn.label}
+                          className={cx(
+                            "btn h-7 px-2.5 text-xs",
+                            btn.tone === "danger"
                               ? "btn-danger"
-                              : "",
-                        )}
-                        onClick={(e) => onRowButton(btn, row, idx, e.currentTarget)}
-                      >
-                        {btn.label}
-                      </button>
-                    ))}
-                  </div>
-                )}
+                              : "text-fg-2 hover:text-fg",
+                          )}
+                          onClick={(e) => onRowButton(btn, row, idx, e.currentTarget)}
+                        >
+                          {btn.label}
+                        </button>
+                      ))}
+                    </div>
+                  );
+                })()}
 
                 {rowError && (
                   <div onClick={(e) => e.stopPropagation()}>

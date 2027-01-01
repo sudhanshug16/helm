@@ -153,7 +153,7 @@ describe("Desktop app errors and stale-row display", () => {
     expect(strip).toBeTruthy();
     expect(strip?.textContent).toContain("Customer");
     const repairBtn = [...strip!.querySelectorAll("button")].find((b) =>
-      /fix with helm|let the agent repair it/i.test(b.textContent ?? ""),
+      /ask helm to fix it/i.test(b.textContent ?? ""),
     );
     expect(repairBtn).toBeTruthy();
     await act(async () => repairBtn!.click());

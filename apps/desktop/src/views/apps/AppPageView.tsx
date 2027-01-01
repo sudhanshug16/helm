@@ -50,7 +50,7 @@ import { DetailPart } from "./parts/DetailPart";
 import { FilterPart } from "./parts/FilterPart";
 import {
   cleanPlainError,
-  formatFreshness,
+  effectivePageFreshness,
   newActionRequestId,
 } from "./parts/format";
 import { FormPart } from "./parts/FormPart";
@@ -100,6 +100,8 @@ export interface AppPageViewProps {
   hideHeader?: boolean;
   /** Embed directly inside a parent scroll shell (omits outer scroll `<main>`, duplicate offline/changing banners). */
   embedded?: boolean;
+  /** Suppress the top fetch error banner when an outer shell already renders one. */
+  suppressPageError?: boolean;
   /** Optional extra controls placed on the right side of the header (used by A6). */
   headerExtra?: ReactNode;
   /** Optional wrapper around each rendered part (used by A6's Changing mode). */
@@ -145,6 +147,7 @@ export function AppPageView(props: AppPageViewProps) {
     siteNames,
     hideHeader = false,
     embedded = false,
+    suppressPageError = false,
     headerExtra,
     wrapPart,
     emptyPage,
@@ -176,27 +179,44 @@ export function AppPageView(props: AppPageViewProps) {
     },
   ]);
 
-  // Sync external `doc.id` or controlled `pageId` changes cleanly.
-  const prevRootRef = useRef({ appId: rootDoc.id, pageId: props.pageId });
+  // Sync external `doc.id` or controlled `pageId` / `params` changes cleanly without
+  // clobbering internal drill-in history when the parent echoes our own navigation.
+  const paramsKey = JSON.stringify(props.params ?? {});
+  const prevRootRef = useRef({ appId: rootDoc.id, pageId: props.pageId, paramsKey });
   useEffect(() => {
     const appChanged = prevRootRef.current.appId !== rootDoc.id;
     const controlledPageChanged = props.pageId !== undefined && prevRootRef.current.pageId !== props.pageId;
-    if (appChanged || controlledPageChanged) {
-      prevRootRef.current = { appId: rootDoc.id, pageId: props.pageId };
-      setStack([
-        {
-          kind: "page",
-          appId: rootDoc.id,
-          pageId: props.pageId ?? rootDoc.homePageId,
-          params: props.params ?? {},
-        },
-      ]);
+    const controlledParamsChanged = prevRootRef.current.paramsKey !== paramsKey;
+    if (appChanged || controlledPageChanged || controlledParamsChanged) {
+      prevRootRef.current = { appId: rootDoc.id, pageId: props.pageId, paramsKey };
+      setPageFetchError(null);
+      setStack((prev) => {
+        const top = prev[prev.length - 1];
+        const targetPageId = props.pageId ?? rootDoc.homePageId;
+        if (
+          !appChanged &&
+          top &&
+          top.kind === "page" &&
+          top.pageId === targetPageId &&
+          JSON.stringify(top.params ?? {}) === paramsKey
+        ) {
+          return prev;
+        }
+        return [
+          {
+            kind: "page",
+            appId: rootDoc.id,
+            pageId: targetPageId,
+            params: props.params ?? {},
+          },
+        ];
+      });
       setFilters({});
       setPaging({});
       setAnchorErrors({});
       setAutoDoc(null);
     }
-  }, [rootDoc.id, rootDoc.homePageId, props.pageId, props.params]);
+  }, [rootDoc.id, rootDoc.homePageId, props.pageId, props.params, paramsKey]);
 
   const currentEntry = stack[stack.length - 1]!;
   const [autoDoc, setAutoDoc] = useState<{ doc: AppDoc; pageId: PageId } | null>(null);
@@ -444,6 +464,7 @@ export function AppPageView(props: AppPageViewProps) {
       setPaging({});
       setAnchorErrors({});
       setAutoDoc(null);
+      setPageFetchError(null);
       setPageResult(cache.getLatestForPage(rootDoc.id, pageId));
     },
     [cache, onNavigate, rootDoc.id],
@@ -457,6 +478,7 @@ export function AppPageView(props: AppPageViewProps) {
       setPaging({});
       setAnchorErrors({});
       setAutoDoc(null);
+      setPageFetchError(null);
       setPageResult(cache.getLatestForPage(rootDoc.id, pageId));
       onNavigate?.(entry);
     },
@@ -1024,7 +1046,7 @@ export function AppPageView(props: AppPageViewProps) {
   const previousEntry = stack.length > 1 ? stack[stack.length - 2] : undefined;
   const backLabel = previousEntry ? navEntryTitle(rootDoc, previousEntry) : "Apps";
   const showBack = stack.length > 1 || Boolean(onBack);
-  const freshness = formatFreshness(pageResult?.fetchedAt ?? previousResult?.fetchedAt, now);
+  const freshness = effectivePageFreshness(pageResult ?? previousResult, now);
   const pendingConnections = (pageResult?.connections ?? []).filter((c) => c.state !== "matched");
 
   return (
@@ -1103,15 +1125,15 @@ export function AppPageView(props: AppPageViewProps) {
 
           <div className="flex shrink-0 items-center gap-1.5">
             {freshness && !narrow && (
-              <span className="text-2xs text-fg-3 tnum" data-freshness>
-                Updated {freshness}
+              <span className={cx("text-2xs tnum", freshness.isStale ? "text-warn" : "text-fg-3")} data-freshness>
+                {freshness.label}
               </span>
             )}
             <button
               type="button"
               className="icon-btn size-7"
               aria-label="Refresh page"
-              title={freshness ? `Updated ${freshness} · Click to refresh` : "Refresh"}
+              title={freshness ? `${freshness.label} · Click to refresh` : "Refresh"}
               disabled={loading}
               onClick={() => void fetchPage({ fresh: true })}
             >
@@ -1168,11 +1190,16 @@ export function AppPageView(props: AppPageViewProps) {
       )}
 
       {/* Sticky page-level connection error banner (when online fetch fails) */}
-      {pageFetchError && !isOffline && (
+      {pageFetchError && !isOffline && !suppressPageError && (
         <div
           role="alert"
           data-page-error-banner
-          className="sticky top-0 z-30 flex flex-wrap items-center gap-2 border-b border-[color-mix(in_srgb,var(--c-bad)_28%,transparent)] bg-bad-soft/90 px-4 py-2 text-xs text-fg backdrop-blur-sm"
+          className={cx(
+            "flex flex-wrap items-center gap-2 text-xs text-fg",
+            embedded
+              ? "mb-3 rounded-xl border border-[color-mix(in_srgb,var(--c-bad)_28%,transparent)] bg-bad-soft/90 px-4 py-2.5"
+              : "sticky top-0 z-30 border-b border-[color-mix(in_srgb,var(--c-bad)_28%,transparent)] bg-bad-soft/90 px-4 py-2 backdrop-blur-sm",
+          )}
         >
           <span className="min-w-0 flex-1 font-medium">{pageFetchError}</span>
           <button

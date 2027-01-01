@@ -1,14 +1,14 @@
 import { useMemo, useState } from "react";
 import { ActivityIndicator, Pressable, Text, TextInput, View } from "react-native";
 import {
-  isRowSelectable, renderConfirmText, rowIdOf,
+  appActionId, isRowButtonVisible, isRowSelectable, renderConfirmText, rowIdOf,
   type ComponentId, type StudioColumn, type StudioRow, type StudioTableComponent,
 } from "@helm/protocol";
 import { useThemeColors } from "../../lib/theme";
 import { Button, Chip, EmptyState, ModalSheet, monoFont, useUi } from "../ui";
 import { ConnectionPromptCard, PartErrorCard } from "./PartErrorCard";
 import {
-  actionKeyFor, badgeToneFor, connectionForSlot, displayValue, present, primaryRowLabel,
+  badgeToneFor, connectionForSlot, displayValue, present, primaryRowLabel,
   readTableCell, sourceRows, type MobileAppHost,
 } from "./types";
 
@@ -105,8 +105,10 @@ export function TablePart({
         ? primaryRowLabel(host.doc, component, firstRow, sources)
         : `${idList.length} selected items`;
     const recordRow = action.record ? sourceRows(sources[action.record])?.[0] : undefined;
+    const actionKey = appActionId({ kind: "batch", componentId: cid, batchAction: action });
+    if (!actionKey) return;
     host.runAction({
-      actionKey: actionKeyFor(cid, "batch"),
+      actionKey,
       label: action.label,
       tone: action.tone,
       componentId: cid,
@@ -391,49 +393,54 @@ export function TablePart({
                 </View>
 
                 {/* Row buttons sit outside the rowLink Pressable so clicks never conflict on web or native */}
-                {component.rowButtons && component.rowButtons.length > 0 ? (
-                  <View style={[s.actions, { paddingTop: 2 }]}>
-                    {component.rowButtons.map((btn, btnIdx) => {
-                      if (btn.action) {
-                        const act = btn.action;
-                        return (
-                          <Button
-                            key={btn.id ?? btnIdx}
-                            size="sm"
-                            tone={btn.tone === "danger" ? "danger" : btn.tone === "accent" ? "primary" : "normal"}
-                            label={btn.label}
-                            disabled={host.offline}
-                            onPress={() =>
-                              host.runAction({
-                                actionKey: actionKeyFor(cid, "rowButton", btn.id ?? String(btnIdx)),
-                                label: act.label,
-                                tone: act.tone ?? btn.tone,
-                                componentId: cid,
-                                row,
-                                rowIds: id !== undefined ? [String(id)] : undefined,
-                                targetLabel: rowTitle,
-                                confirm: act.confirm,
-                              })
-                            }
-                          />
-                        );
-                      }
-                      if (btn.link) {
-                        const link = btn.link;
-                        return (
-                          <Button
-                            key={btn.id ?? btnIdx}
-                            size="sm"
-                            tone={btn.tone === "danger" ? "danger" : btn.tone === "accent" ? "primary" : "normal"}
-                            label={`${btn.label} →`}
-                            onPress={() => host.follow(link, row)}
-                          />
-                        );
-                      }
-                      return null;
-                    })}
-                  </View>
-                ) : null}
+                {(() => {
+                  const visibleButtons = (component.rowButtons ?? []).filter((btn) => isRowButtonVisible(btn, row));
+                  if (visibleButtons.length === 0) return null;
+                  return (
+                    <View style={[s.actions, { paddingTop: 2 }]}>
+                      {visibleButtons.map((btn, btnIdx) => {
+                        if (btn.action) {
+                          const act = btn.action;
+                          const actionKey = appActionId({ kind: "rowButton", button: btn });
+                          return (
+                            <Button
+                              key={btn.id ?? btnIdx}
+                              size="sm"
+                              tone={btn.tone === "danger" ? "danger" : "normal"}
+                              label={btn.label}
+                              disabled={host.offline || !actionKey}
+                              onPress={() => {
+                                if (!actionKey) return;
+                                host.runAction({
+                                  actionKey,
+                                  label: act.label,
+                                  tone: act.tone ?? btn.tone,
+                                  componentId: cid,
+                                  row,
+                                  targetLabel: rowTitle,
+                                  confirm: act.confirm,
+                                });
+                              }}
+                            />
+                          );
+                        }
+                        if (btn.link) {
+                          const link = btn.link;
+                          return (
+                            <Button
+                              key={btn.id ?? btnIdx}
+                              size="sm"
+                              tone={btn.tone === "danger" ? "danger" : "normal"}
+                              label={`${btn.label} →`}
+                              onPress={() => host.follow(link, row)}
+                            />
+                          );
+                        }
+                        return null;
+                      })}
+                    </View>
+                  );
+                })()}
               </View>
             );
           })}
