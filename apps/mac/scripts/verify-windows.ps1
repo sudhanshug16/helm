@@ -93,10 +93,11 @@ public static class HelmWinProbe {
             // DataDirectory[10] = IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG (offset 112 + 10*8 = 192 in PE32+)
             fs.Seek(optOff + 112 + 10 * 8, SeekOrigin.Begin);
             uint lcRva = br.ReadUInt32();
-            uint lcSize = br.ReadUInt32();
+            uint lcDirSize = br.ReadUInt32();
 
+            // IMAGE_LOAD_CONFIG_DIRECTORY64: Size at +0x00 (DWORD), DependentLoadFlags at +0x4E (WORD).
             ushort depFlags = 0;
-            if (lcRva != 0 && lcSize >= 0xF6) {
+            if (lcRva != 0 && lcDirSize >= 4) {
                 int secOff = optOff + optSize;
                 for (int i = 0; i < numSections; i++) {
                     fs.Seek(secOff + i * 40 + 8, SeekOrigin.Begin);
@@ -105,11 +106,15 @@ public static class HelmWinProbe {
                     uint rawSize = br.ReadUInt32();
                     uint rawPtr = br.ReadUInt32();
                     uint span = Math.Max(vsize, rawSize);
-                    if (lcRva >= vaddr && lcRva + 0xF6 <= vaddr + span) {
-                        long filePos = rawPtr + (lcRva - vaddr) + 0xF4;
-                        if (filePos + 2 <= fs.Length) {
-                            fs.Seek(filePos, SeekOrigin.Begin);
-                            depFlags = br.ReadUInt16();
+                    if (lcRva >= vaddr && lcRva + 0x50 <= vaddr + span) {
+                        long lcFilePos = rawPtr + (lcRva - vaddr);
+                        if (lcFilePos + 0x50 <= fs.Length) {
+                            fs.Seek(lcFilePos, SeekOrigin.Begin);
+                            uint structSize = br.ReadUInt32();
+                            if (structSize >= 0x50) {
+                                fs.Seek(lcFilePos + 0x4E, SeekOrigin.Begin);
+                                depFlags = br.ReadUInt16();
+                            }
                         }
                         break;
                     }
