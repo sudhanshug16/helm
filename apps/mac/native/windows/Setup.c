@@ -74,12 +74,14 @@ static LRESULT CALLBACK setup_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         }
         case WM_DRAWITEM: {
             const DRAWITEMSTRUCT *dis = (const DRAWITEMSTRUCT *)lParam;
-            if (dis && dis->CtlID >= SETUP_BTN_BASE && dis->CtlID < SETUP_BTN_BASE + (UINT)btn_count) {
-                int idx = (int)(dis->CtlID - SETUP_BTN_BASE);
-                HelmWinTheme btn_th = cur_theme;
-                if (has_now_card) btn_th.bg = cur_theme.card;
-                HelmWinDrawFluentButton(dis, &btn_th, HelmWinDpiForHwnd(hwnd), btn_primary[idx]);
-                return TRUE;
+            if (dis && dis->CtlID >= SETUP_BTN_BASE && btn_count > 0) {
+                UINT idx = dis->CtlID - SETUP_BTN_BASE;
+                if (idx < (UINT)btn_count && idx < SETUP_MAX_BTNS) {
+                    HelmWinTheme btn_th = cur_theme;
+                    if (has_now_card) btn_th.bg = cur_theme.card;
+                    HelmWinDrawFluentButton(dis, &btn_th, HelmWinDpiForHwnd(hwnd), btn_primary[idx]);
+                    return TRUE;
+                }
             }
             break;
         }
@@ -97,9 +99,12 @@ static LRESULT CALLBACK setup_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             return 0;
         case WM_COMMAND: {
             UINT id = (UINT)LOWORD(wParam);
-            if (HIWORD(wParam) == BN_CLICKED && id >= SETUP_BTN_BASE && id < SETUP_BTN_BASE + (UINT)btn_count) {
-                const char *act = btn_acts[id - SETUP_BTN_BASE];
-                if (act[0]) HelmWinPost("setup", "act", act);
+            if (HIWORD(wParam) == BN_CLICKED && id >= SETUP_BTN_BASE && btn_count > 0) {
+                UINT idx = id - SETUP_BTN_BASE;
+                if (idx < (UINT)btn_count && idx < SETUP_MAX_BTNS) {
+                    const char *act = btn_acts[idx];
+                    if (act[0]) HelmWinPost("setup", "act", act);
+                }
             }
             return 0;
         }
@@ -109,6 +114,8 @@ static LRESULT CALLBACK setup_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
         case WM_DESTROY:
             setup_hwnd = NULL;
             btn_count = 0;
+            if (bg_brush) { DeleteObject(bg_brush); bg_brush = NULL; }
+            if (card_brush) { DeleteObject(card_brush); card_brush = NULL; }
             if (!programmatic_close) HelmWinPost("setup", "closed", "");
             return 0;
         default:
@@ -174,7 +181,7 @@ static void ensure_setup_window(void) {
         wc.lpfnWndProc = setup_wndproc;
         wc.hInstance = inst;
         wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
-        wc.hIcon = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR);
+        wc.hIcon = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR | LR_SHARED);
         wc.lpszClassName = SETUP_CLASS;
         RegisterClassExW(&wc);
         setup_class_reg = true;
@@ -395,6 +402,7 @@ void HelmWinSetupRefreshTheme(void) {
 }
 
 void helm_setup_show(const uint8_t *json, size_t length) {
+    if (length > 512u * 1024u) return;
     SetupArg *a = (SetupArg *)malloc(sizeof(SetupArg));
     if (!a) return;
     a->json = (char *)malloc(length + 1);

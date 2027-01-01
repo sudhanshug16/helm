@@ -229,3 +229,63 @@ test("ensureSiblingHelmSymlink creates helm -> helmd beside standalone helmd and
   expect((await lstat(join(root, "helm"))).isSymbolicLink()).toBe(false);
   expect(await readFile(join(root, "helm"), "utf8")).toBe("kubernetes helm");
 });
+
+test("Windows daemon installer rejects unsigned or mismatched-publisher replacement of a signed helmd, uses System32 PowerShell, re-checks SHA-256, and respects the update lock", async () => {
+  const root = await mkdtemp(join(tmpdir(), "helm-win-daemon-test-"));
+  temp.push(root);
+  const target = join(root, "helmd.exe");
+  await writeFile(target, "MZold-helmd");
+  const winRelease: Release = {
+    repo: "sudhanshug16/helm", version: VERSION, tag: TAG,
+    url: `https://github.com/sudhanshug16/helm/releases/tag/${TAG}`, stable: true,
+    assets: new Map([["helmd.exe", { name: "helmd.exe", url: `https://github.com/sudhanshug16/helm/releases/download/${TAG}/helmd.exe` }]]),
+  };
+  const asset = winRelease.assets.get("helmd.exe")!;
+  const fakeDownload = {
+    downloadVerified: async (_r: Release, _a: unknown, _s: ReadonlyMap<string, string>, path: string) => {
+      await writeFile(path, "MZnew-helmd-payload");
+    },
+  } as unknown as ReleaseClient;
+
+  // 1. Unsigned replacement of signed helmd is rejected.
+  const rejectUnsigned = new UpdateInstaller(fakeDownload, {
+    platform: "win32", arch: "x64", home: root, execPath: target, env: { SystemRoot: "C:\\Windows" },
+    run: async (cmd) => {
+      expect(cmd).toBe("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+      return JSON.stringify({ curSigned: true, curStatus: "Valid", curSubject: "CN=Helm", nextSigned: false, nextStatus: "NotSigned", nextSubject: "" });
+    },
+  });
+  await expect(rejectUnsigned.installDaemon(winRelease, asset, new Map(), () => {})).rejects.toThrow("unsigned and cannot replace a signed helmd");
+
+  // 2. Different publisher replacing signed helmd is rejected.
+  const rejectOtherPub = new UpdateInstaller(fakeDownload, {
+    platform: "win32", arch: "x64", home: root, execPath: target, env: { SystemRoot: "C:\\Windows" },
+    run: async () => JSON.stringify({ curSigned: true, curStatus: "Valid", curSubject: "CN=Helm", nextSigned: true, nextStatus: "Valid", nextSubject: "CN=Evil" }),
+  });
+  await expect(rejectOtherPub.installDaemon(winRelease, asset, new Map(), () => {})).rejects.toThrow("different publisher");
+
+  // 3. Valid same-publisher replacement succeeds, invokes System32 PowerShell, and re-verifies SHA-256 before File.Replace.
+  const spawned: { cmd: string; script: string }[] = [];
+  const allowSigned = new UpdateInstaller(fakeDownload, {
+    platform: "win32", arch: "x64", home: root, execPath: target, env: { SystemRoot: "C:\\Windows" },
+    run: async () => JSON.stringify({ curSigned: true, curStatus: "Valid", curSubject: "CN=Helm", nextSigned: true, nextStatus: "Valid", nextSubject: "CN=Helm" }),
+    detached: async (cmd, args) => {
+      const idx = args.indexOf("-EncodedCommand");
+      const script = idx >= 0 ? Buffer.from(args[idx + 1]!, "base64").toString("utf16le") : "";
+      spawned.push({ cmd, script });
+    },
+  });
+  const restart = await allowSigned.installDaemon(winRelease, asset, new Map(), () => {}, { relaunch: false });
+  await restart();
+  expect(spawned).toHaveLength(1);
+  expect(spawned[0]!.cmd).toBe("C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+  expect(spawned[0]!.script).toContain("Get-FileHash");
+  expect(spawned[0]!.script).toContain("[System.IO.File]::Replace");
+
+  // 4. Held lock from a live PID prevents a second concurrent Windows daemon update.
+  const lockDir = join(root, ".helmd.exe.helm-update");
+  await mkdir(join(lockDir, "owner.claim"), { recursive: true });
+  await writeFile(join(lockDir, "owner"), JSON.stringify({ token: "live", pid: process.pid, host: "", boot: "" }));
+  await expect(allowSigned.installDaemon(winRelease, asset, new Map(), () => {})).rejects.toThrow("Another update is already in progress");
+  await rm(lockDir, { recursive: true, force: true });
+}, 15_000);

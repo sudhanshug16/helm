@@ -6,6 +6,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+#define HELM_JSON_MAX_INPUT (16u * 1024u * 1024u)
+#define HELM_JSON_MAX_DEPTH 1024
+
 static const char *skip_ws(const char *p, const char *end) {
     while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) p++;
     return p;
@@ -79,7 +82,7 @@ static const char *parse_json_str(const char *p, const char *end, char *out, siz
                                 cp = 0x10000 + (((cp - 0xD800) << 10) | (lo - 0xDC00));
                             }
                         }
-                        push_utf8(out, cap, &n, cp);
+                        if (cp != 0) push_utf8(out, cap, &n, cp);
                     }
                     continue;
                 }
@@ -108,8 +111,12 @@ static const char *skip_json_val(const char *p, const char *end) {
                 p = next ? next : end;
                 continue;
             }
-            if (*p == '{' || *p == '[') depth++;
-            else if (*p == '}' || *p == ']') depth--;
+            if (*p == '{' || *p == '[') {
+                if (depth >= HELM_JSON_MAX_DEPTH) return end;
+                depth++;
+            } else if (*p == '}' || *p == ']') {
+                depth--;
+            }
             p++;
         }
         return p;
@@ -119,7 +126,7 @@ static const char *skip_json_val(const char *p, const char *end) {
 }
 
 int HelmParseMenuJson(const char *json, size_t len, HelmMenuItem *out, int max_items) {
-    if (!json || !out || max_items <= 0) return 0;
+    if (!json || !out || max_items <= 0 || len == 0 || len > HELM_JSON_MAX_INPUT) return 0;
     const char *p = json;
     const char *end = json + len;
     int count = 0;
@@ -167,7 +174,7 @@ int HelmParseMenuJson(const char *json, size_t len, HelmMenuItem *out, int max_i
 }
 
 bool HelmParseJsonString(const char *json, size_t len, const char *key, char *out, size_t cap) {
-    if (!json || !key || !out || cap == 0) return false;
+    if (!json || !key || !out || cap == 0 || len == 0 || len > HELM_JSON_MAX_INPUT) return false;
     const char *p = json;
     const char *end = json + len;
     p = skip_ws(p, end);
@@ -192,7 +199,7 @@ bool HelmParseJsonString(const char *json, size_t len, const char *key, char *ou
 }
 
 bool HelmParseJsonRaw(const char *json, size_t len, const char *key, char *out, size_t cap) {
-    if (!json || !key || !out || cap == 0) return false;
+    if (!json || !key || !out || cap == 0 || len == 0 || len > HELM_JSON_MAX_INPUT) return false;
     const char *p = json;
     const char *end = json + len;
     p = skip_ws(p, end);
@@ -229,7 +236,9 @@ bool HelmParseJsonU64(const char *json, size_t len, const char *key, uint64_t *o
     if (raw[0] < '0' || raw[0] > '9') return false;
     uint64_t v = 0;
     for (size_t i = 0; raw[i] >= '0' && raw[i] <= '9'; i++) {
-        v = v * 10u + (uint64_t)(raw[i] - '0');
+        uint64_t d = (uint64_t)(raw[i] - '0');
+        if (v > (UINT64_MAX - d) / 10u) return false;
+        v = v * 10u + d;
     }
     *out = v;
     return true;
@@ -245,7 +254,7 @@ bool HelmParseJsonBool(const char *json, size_t len, const char *key, bool *out)
 }
 
 bool HelmParseJsonSlice(const char *json, size_t len, const char *key, const char **val_out, size_t *val_len_out) {
-    if (!json || !key || !val_out || !val_len_out) return false;
+    if (!json || !key || !val_out || !val_len_out || len == 0 || len > HELM_JSON_MAX_INPUT) return false;
     const char *p = json;
     const char *end = json + len;
     p = skip_ws(p, end);

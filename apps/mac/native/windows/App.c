@@ -1,14 +1,86 @@
-// Windows core glue: SRWLOCK/CONDITION_VARIABLE message queue, single-instance lock, console/session shutdown,
-// Win32 GetMessageW main loop, bundle metadata, private files, IANA timezone hour (icu.dll), and login item.
+// Windows core glue: SRWLOCK/CONDITION_VARIABLE message queue, single-instance lock with authenticated handover token,
+// private file DACLs, tamper-proof release mode detection, DLL search hardening, Win32 GetMessageW main loop,
+// bundle metadata, IANA timezone hour (icu.dll from System32), and login item.
 #include "HelmWin.h"
 #include "HelmCommon.h"
 #include "MenuJson.h"
 
+#include <aclapi.h>
+#include <bcrypt.h>
 #include <objbase.h>
+#include <sddl.h>
 #include <shellapi.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+#ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
+#define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800
+#endif
+
+// Embedded Win32 RT_RCDATA resource ID injected by build-windows.ps1 -Release ("release").
+#define HELM_BUILD_MODE_RES_ID 100
+
+typedef BOOL (WINAPI *fn_SetDefaultDllDirectories)(DWORD);
+
+void HelmWinHardenDllSearchOrder(void) {
+    static volatile LONG done = 0;
+    if (InterlockedCompareExchange(&done, 1, 0) != 0) return;
+    SetDllDirectoryW(L"");
+    HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+    if (k32) {
+        fn_SetDefaultDllDirectories fn =
+            (fn_SetDefaultDllDirectories)(void *)GetProcAddress(k32, "SetDefaultDllDirectories");
+        if (fn) fn(LOAD_LIBRARY_SEARCH_SYSTEM32);
+    }
+}
+
+// --- Private owner-only NTFS DACL (Current User + SYSTEM + Administrators, inheritance blocked) -------------------------
+
+void HelmWinSetPrivateDacl(const wchar_t *path) {
+    if (!path || !path[0]) return;
+    HANDLE tok = NULL;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) return;
+
+    DWORD cb = 0;
+    GetTokenInformation(tok, TokenUser, NULL, 0, &cb);
+    if (cb == 0 || cb > 65536) { CloseHandle(tok); return; }
+
+    PTOKEN_USER tu = (PTOKEN_USER)malloc(cb);
+    if (!tu) { CloseHandle(tok); return; }
+    if (!GetTokenInformation(tok, TokenUser, tu, cb, &cb)) {
+        free(tu);
+        CloseHandle(tok);
+        return;
+    }
+    CloseHandle(tok);
+
+    LPWSTR user_sid_str = NULL;
+    if (ConvertSidToStringSidW(tu->User.Sid, &user_sid_str) && user_sid_str) {
+        // Protected DACL ("D:P"): only current user, SYSTEM, and Administrators get Full Control.
+        wchar_t sddl[512];
+        int n = _snwprintf(sddl, 512, L"D:P(A;;FA;;;%s)(A;;FA;;;SY)(A;;FA;;;BA)", user_sid_str);
+        LocalFree(user_sid_str);
+        if (n > 0 && n < 512) {
+            PSECURITY_DESCRIPTOR sd = NULL;
+            if (ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, SDDL_REVISION_1, &sd, NULL) && sd) {
+                BOOL dacl_present = FALSE, dacl_defaulted = FALSE;
+                PACL dacl = NULL;
+                if (GetSecurityDescriptorDacl(sd, &dacl_present, &dacl, &dacl_defaulted) && dacl_present && dacl) {
+                    wchar_t mutable_path[4096];
+                    wcsncpy(mutable_path, path, 4095);
+                    mutable_path[4095] = L'\0';
+                    SetNamedSecurityInfoW(
+                        mutable_path, SE_FILE_OBJECT,
+                        DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                        NULL, NULL, dacl, NULL);
+                }
+                LocalFree(sd);
+            }
+        }
+    }
+    free(tu);
+}
 
 // --- UTF-8 <-> UTF-16 & path helpers ------------------------------------------------------------------------------------
 
@@ -47,7 +119,6 @@ void HelmWinMkdirP(const wchar_t *dir) {
         tmp[i] = (dir[i] == L'/') ? L'\\' : dir[i];
     }
     size_t start = 0;
-    // Skip drive prefix "C:\" or UNC prefix "\\server\share\"
     if (n >= 3 && tmp[1] == L':' && tmp[2] == L'\\') {
         start = 3;
     } else if (n >= 2 && tmp[0] == L'\\' && tmp[1] == L'\\') {
@@ -170,19 +241,28 @@ int64_t helm_next(int64_t timeout_ms, uint8_t *out, size_t room) {
     return len;
 }
 
-// --- Single instance & shutdown signals ---------------------------------------------------------------------------------
+// --- Single instance, authenticated handover token & shutdown signals ---------------------------------------------------
 
-// Windows LockFileEx is mandatory: lock byte offset 1 exclusively so another instance can still read the 'e'
-// ("ending") marker at byte offset 0 without hitting ERROR_LOCK_VIOLATION.
 static HANDLE  lock_handle = INVALID_HANDLE_VALUE;
 static wchar_t lock_folder[4096] = L"";
 static DWORD   main_thread_id = 0;
 static volatile LONG stopping = 0;
+static SRWLOCK handover_mu = SRWLOCK_INIT;
+static char    handover_token[65] = "";
 
 static bool is_handover_url(const char *arg) {
-    return strncmp(arg, "helm://", 7) == 0 ||
-           strncmp(arg, "http://", 7) == 0 ||
-           strncmp(arg, "https://", 8) == 0;
+    if (!arg || !arg[0]) return false;
+    bool scheme_ok = strncmp(arg, "helm://", 7) == 0 ||
+                     strncmp(arg, "http://", 7) == 0 ||
+                     strncmp(arg, "https://", 8) == 0;
+    if (!scheme_ok) return false;
+    size_t len = strlen(arg);
+    if (len >= 8192) return false;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)arg[i];
+        if (c <= 0x20 || c == '"' || c == 0x7F) return false;
+    }
+    return true;
 }
 
 static bool read_startup_args(char *url_out, size_t url_cap, bool *quiet_out) {
@@ -191,13 +271,19 @@ static bool read_startup_args(char *url_out, size_t url_cap, bool *quiet_out) {
     int argc = 0;
     LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (!argv) return false;
+    bool after_dashdash = false;
     for (int i = 1; i < argc; i++) {
         char arg[8192];
         if (HelmWinWideToUtf8(argv[i], arg, sizeof(arg)) == 0) continue;
-        if (strcmp(arg, "--helm-quiet") == 0) {
+        if (!after_dashdash && strcmp(arg, "--") == 0) {
+            after_dashdash = true;
+            continue;
+        }
+        if (!after_dashdash && strcmp(arg, "--helm-quiet") == 0) {
             if (quiet_out) *quiet_out = true;
         } else if (url_out && url_out[0] == '\0' && is_handover_url(arg)) {
             snprintf(url_out, url_cap, "%s", arg);
+            if (after_dashdash) break;
         }
     }
     LocalFree(argv);
@@ -211,13 +297,26 @@ static void instance_hwnd_path(const wchar_t *folder, wchar_t *out, size_t wcap)
 
 void HelmWinWriteInstanceHwnd(HWND hwnd) {
     if (!lock_folder[0] || !hwnd) return;
+    uint8_t rnd[32];
+    if (BCryptGenRandom(NULL, rnd, sizeof(rnd), BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) {
+        return;
+    }
+    char tok[65];
+    for (int i = 0; i < 32; i++) snprintf(tok + i * 2, 3, "%02x", rnd[i]);
+    tok[64] = '\0';
+
+    AcquireSRWLockExclusive(&handover_mu);
+    memcpy(handover_token, tok, sizeof(handover_token));
+    ReleaseSRWLockExclusive(&handover_mu);
+
     wchar_t path[4096];
     instance_hwnd_path(lock_folder, path, 4096);
-    HANDLE h = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+    HANDLE h = CreateFileW(path, GENERIC_WRITE, FILE_SHARE_READ,
                            NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
     if (h == INVALID_HANDLE_VALUE) return;
-    char buf[64];
-    int n = snprintf(buf, sizeof(buf), "%llu\n", (unsigned long long)(uintptr_t)hwnd);
+    HelmWinSetPrivateDacl(path);
+    char buf[128];
+    int n = snprintf(buf, sizeof(buf), "%llu %s\n", (unsigned long long)(uintptr_t)hwnd, tok);
     if (n > 0) {
         DWORD written = 0;
         WriteFile(h, buf, (DWORD)n, &written, NULL);
@@ -227,27 +326,60 @@ void HelmWinWriteInstanceHwnd(HWND hwnd) {
 }
 
 void HelmWinClearInstanceHwnd(void) {
+    AcquireSRWLockExclusive(&handover_mu);
+    SecureZeroMemory(handover_token, sizeof(handover_token));
+    ReleaseSRWLockExclusive(&handover_mu);
     if (!lock_folder[0]) return;
     wchar_t path[4096];
     instance_hwnd_path(lock_folder, path, 4096);
     DeleteFileW(path);
 }
 
-static HWND read_instance_hwnd(const wchar_t *folder) {
+bool HelmWinVerifyHandoverToken(const char *token, size_t len) {
+    if (!token || len != 64) return false;
+    char expected[65];
+    AcquireSRWLockShared(&handover_mu);
+    memcpy(expected, handover_token, sizeof(expected));
+    ReleaseSRWLockShared(&handover_mu);
+    if (expected[0] == '\0') return false;
+    unsigned char diff = 0;
+    for (size_t i = 0; i < 64; i++) {
+        diff |= (unsigned char)(token[i] ^ expected[i]);
+    }
+    SecureZeroMemory(expected, sizeof(expected));
+    return diff == 0;
+}
+
+static HWND read_instance_hwnd_and_token(const wchar_t *folder, char token_out[65]) {
+    token_out[0] = '\0';
     wchar_t path[4096];
     instance_hwnd_path(folder, path, 4096);
     HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (h == INVALID_HANDLE_VALUE) return NULL;
-    char buf[64] = "";
+    char buf[160] = "";
     DWORD got = 0;
     BOOL ok = ReadFile(h, buf, sizeof(buf) - 1, &got, NULL);
     CloseHandle(h);
     if (!ok || got == 0) return NULL;
     buf[got] = '\0';
+
+    char *sp = strchr(buf, ' ');
+    if (!sp) return NULL;
+    *sp = '\0';
     unsigned long long raw = strtoull(buf, NULL, 10);
     HWND target = (HWND)(uintptr_t)raw;
-    return (target && IsWindow(target)) ? target : NULL;
+    if (!target || !IsWindow(target)) return NULL;
+    wchar_t cls[64] = L"";
+    if (GetClassNameW(target, cls, 64) <= 0 || wcscmp(cls, L"HelmTrayWindow") != 0) return NULL;
+
+    const char *tok = sp + 1;
+    size_t tlen = 0;
+    while (tok[tlen] && tok[tlen] != '\r' && tok[tlen] != '\n' && tok[tlen] != ' ') tlen++;
+    if (tlen != 64) return NULL;
+    memcpy(token_out, tok, 64);
+    token_out[64] = '\0';
+    return target;
 }
 
 static void handover_to_existing(const wchar_t *folder) {
@@ -257,26 +389,37 @@ static void handover_to_existing(const wchar_t *folder) {
     if (quiet && url[0] == '\0') return;
 
     HWND target = NULL;
+    char tok[65] = "";
     for (int i = 0; i < 20; i++) {
-        target = read_instance_hwnd(folder);
+        target = read_instance_hwnd_and_token(folder, tok);
         if (target) break;
         Sleep(50);
     }
-    if (!target) return;
+    if (!target || tok[0] == '\0') return;
 
     COPYDATASTRUCT cds;
     memset(&cds, 0, sizeof(cds));
+    char *payload = NULL;
     if (url[0]) {
+        size_t ulen = strlen(url);
+        if (ulen >= sizeof(url)) return;
+        size_t plen = 64 + 1 + ulen;
+        payload = (char *)malloc(plen);
+        if (!payload) return;
+        memcpy(payload, tok, 64);
+        payload[64] = '\0';
+        memcpy(payload + 65, url, ulen);
         cds.dwData = HELM_COPYDATA_LINK;
-        cds.cbData = (DWORD)strlen(url);
-        cds.lpData = url;
+        cds.cbData = (DWORD)plen;
+        cds.lpData = payload;
     } else {
         cds.dwData = HELM_COPYDATA_REOPEN;
-        cds.cbData = 0;
-        cds.lpData = NULL;
+        cds.cbData = 64;
+        cds.lpData = tok;
     }
     DWORD_PTR res = 0;
     SendMessageTimeoutW(target, WM_COPYDATA, 0, (LPARAM)&cds, SMTO_ABORTIFHUNG, 2000, &res);
+    free(payload);
 }
 
 static void write_lock_marker(HANDLE h, char ch) {
@@ -301,6 +444,7 @@ static char read_lock_marker(HANDLE h) {
 }
 
 int32_t helm_only_one(const uint8_t *folder, size_t length) {
+    HelmWinHardenDllSearchOrder();
     if (!folder || length == 0 || length >= 3800) return 1;
     wchar_t wdir[4096];
     size_t wn = HelmWinUtf8ToWide((const char *)folder, length, wdir, 4000);
@@ -396,7 +540,8 @@ static void cleanup_old_binaries(void) {
 typedef BOOL (WINAPI *fn_SetProcessDpiAwarenessContext)(DPI_AWARENESS_CONTEXT);
 
 void helm_run(void) {
-    CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    HelmWinHardenDllSearchOrder();
+    bool com_inited = SUCCEEDED(CoInitializeEx(NULL, COINIT_APARTMENTTHREADED));
     HMODULE u32 = GetModuleHandleW(L"user32.dll");
     if (u32) {
         fn_SetProcessDpiAwarenessContext fn =
@@ -428,8 +573,10 @@ void helm_run(void) {
         DispatchMessageW(&msg);
     }
 
+    HelmWinDictationStop();
     HelmWinTrayStop();
-    CoUninitialize();
+    HelmWinUiCleanup();
+    if (com_inited) CoUninitialize();
     if (lock_handle != INVALID_HANDLE_VALUE) {
         CloseHandle(lock_handle);
         lock_handle = INVALID_HANDLE_VALUE;
@@ -454,7 +601,7 @@ void helm_fail(const uint8_t *why, size_t length) {
     ExitProcess(1);
 }
 
-// --- Bundle / env metadata & helpers ------------------------------------------------------------------------------------
+// --- Bundle / env metadata & tamper-proof release detection -------------------------------------------------------------
 
 bool HelmWinGetEnvUtf8(const wchar_t *name, char *out, size_t cap) {
     wchar_t wval[4096];
@@ -489,14 +636,8 @@ static bool read_resource_file(const wchar_t *res_dir, const wchar_t *name, char
     return out[0] != '\0';
 }
 
-static bool get_resources_dir_wide(wchar_t *out, size_t wcap) {
-    wchar_t wenv[4096] = L"";
-    DWORD n = GetEnvironmentVariableW(L"HELM_RESOURCES_DIR", wenv, 4096);
-    if (n > 0 && n < 4096) {
-        wcsncpy(out, wenv, wcap - 1);
-        out[wcap - 1] = L'\0';
-        return true;
-    }
+// Always resolves resources relative to this executable's own directory (ignores HELM_RESOURCES_DIR).
+static bool get_exe_resources_dir_wide(wchar_t *out, size_t wcap) {
     wchar_t wexe[4096];
     if (!HelmWinGetExePathWide(wexe, 4000)) return false;
     wchar_t *sep = wcsrchr(wexe, L'\\');
@@ -516,16 +657,47 @@ static bool get_resources_dir_wide(wchar_t *out, size_t wcap) {
     return true;
 }
 
+static bool has_embedded_release_marker(void) {
+    HMODULE mod = GetModuleHandleW(NULL);
+    if (!mod) return false;
+    HRSRC hr = FindResourceW(mod, MAKEINTRESOURCEW(HELM_BUILD_MODE_RES_ID), RT_RCDATA);
+    if (!hr) return false;
+    DWORD sz = SizeofResource(mod, hr);
+    HGLOBAL hd = LoadResource(mod, hr);
+    if (!hd || sz < 7 || sz > 64) return false;
+    const char *p = (const char *)LockResource(hd);
+    if (!p) return false;
+    return (sz >= 7 && memcmp(p, "release", 7) == 0);
+}
+
+// Tamper-proof release check:
+// 1. Embedded PE RT_RCDATA marker ("release", injected by build-windows.ps1 -Release) -> ALWAYS true.
+// 2. Exe-adjacent resources\BUNDLE_ID == "dev.helm.desktop" -> ALWAYS true (ignores env overrides).
+// 3. Only if neither marks this binary as a release build, consult HELM_BUNDLE_ID / HELM_RESOURCES_DIR for tests.
 bool HelmWinIsReleased(void) {
+    if (has_embedded_release_marker()) return true;
     char id[128] = "";
+    wchar_t exe_res[4096] = L"";
+    if (get_exe_resources_dir_wide(exe_res, 4096) && read_resource_file(exe_res, L"BUNDLE_ID", id, sizeof(id))) {
+        if (strcmp(id, "dev.helm.desktop") == 0) return true;
+    }
     if (HelmWinGetEnvUtf8(L"HELM_BUNDLE_ID", id, sizeof(id))) {
         return strcmp(id, "dev.helm.desktop") == 0;
     }
-    wchar_t res[4096] = L"";
-    if (get_resources_dir_wide(res, 4096) && read_resource_file(res, L"BUNDLE_ID", id, sizeof(id))) {
-        return strcmp(id, "dev.helm.desktop") == 0;
-    }
     return false;
+}
+
+static bool get_resources_dir_wide(wchar_t *out, size_t wcap) {
+    if (!HelmWinIsReleased()) {
+        wchar_t wenv[4096] = L"";
+        DWORD n = GetEnvironmentVariableW(L"HELM_RESOURCES_DIR", wenv, 4096);
+        if (n > 0 && n < 4096) {
+            wcsncpy(out, wenv, wcap - 1);
+            out[wcap - 1] = L'\0';
+            return true;
+        }
+    }
+    return get_exe_resources_dir_wide(out, wcap);
 }
 
 static bool get_exe_path_utf8(char *out, size_t cap) {
@@ -541,17 +713,19 @@ int64_t helm_bundle(const uint8_t *what, size_t length, uint8_t *out, size_t roo
     memcpy(key, what, length);
     key[length] = '\0';
 
+    bool released = HelmWinIsReleased();
     wchar_t res_w[4096] = L"";
     bool has_res = get_resources_dir_wide(res_w, 4096);
     char buf[4096];
 
     if (strcmp(key, "version") == 0) {
-        if (HelmWinGetEnvUtf8(L"HELM_VERSION", buf, sizeof(buf))) return HelmGiveBytes(buf, strlen(buf), out, room);
+        if (!released && HelmWinGetEnvUtf8(L"HELM_VERSION", buf, sizeof(buf))) return HelmGiveBytes(buf, strlen(buf), out, room);
         if (has_res && read_resource_file(res_w, L"VERSION", buf, sizeof(buf))) return HelmGiveBytes(buf, strlen(buf), out, room);
         snprintf(buf, sizeof(buf), "0.0.0-windows-trial");
         return HelmGiveBytes(buf, strlen(buf), out, room);
     }
     if (strcmp(key, "id") == 0) {
+        if (released) return HelmGiveBytes("dev.helm.desktop", 16, out, room);
         if (HelmWinGetEnvUtf8(L"HELM_BUNDLE_ID", buf, sizeof(buf))) return HelmGiveBytes(buf, strlen(buf), out, room);
         if (has_res && read_resource_file(res_w, L"BUNDLE_ID", buf, sizeof(buf))) return HelmGiveBytes(buf, strlen(buf), out, room);
         snprintf(buf, sizeof(buf), "dev.helm.windows.test");
@@ -561,7 +735,7 @@ int64_t helm_bundle(const uint8_t *what, size_t length, uint8_t *out, size_t roo
         return HelmGiveBytes("x64", 3, out, room);
     }
     if (strcmp(key, "install") == 0) {
-        if (HelmWinGetEnvUtf8(L"HELM_INSTALL_KIND", buf, sizeof(buf))) return HelmGiveBytes(buf, strlen(buf), out, room);
+        if (!released && HelmWinGetEnvUtf8(L"HELM_INSTALL_KIND", buf, sizeof(buf))) return HelmGiveBytes(buf, strlen(buf), out, room);
         if (has_res && read_resource_file(res_w, L"INSTALL_KIND", buf, sizeof(buf))) return HelmGiveBytes(buf, strlen(buf), out, room);
         return HelmGiveBytes("windows", 7, out, room);
     }
@@ -610,10 +784,13 @@ void helm_private_file(const uint8_t *path, size_t length) {
         OPEN_ALWAYS,
         FILE_ATTRIBUTE_NORMAL,
         NULL);
-    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    if (h != INVALID_HANDLE_VALUE) {
+        CloseHandle(h);
+        HelmWinSetPrivateDacl(wpath);
+    }
 }
 
-// --- IANA timezone current hour via Windows built-in icu.dll (Windows 10 1903+ / Windows 11) ----------------------------
+// --- IANA timezone current hour via Windows built-in icu.dll (loaded strictly from System32) ----------------------------
 
 typedef uint16_t HelmUChar;
 typedef int32_t  HelmUErrorCode;
@@ -642,7 +819,7 @@ static bool ensure_icu(void) {
     AcquireSRWLockExclusive(&icu_mu);
     if (!icu_probed) {
         icu_probed = true;
-        HMODULE mod = LoadLibraryW(L"icu.dll");
+        HMODULE mod = LoadLibraryExW(L"icu.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
         if (mod) {
             p_ucal_canon = (fn_ucal_getCanonicalTimeZoneID)(void *)GetProcAddress(mod, "ucal_getCanonicalTimeZoneID");
             p_ucal_open = (fn_ucal_open)(void *)GetProcAddress(mod, "ucal_open");
@@ -684,7 +861,6 @@ int32_t helm_hour(const uint8_t *zone, size_t length) {
     int32_t cn = p_ucal_canon((const HelmUChar *)wtz, (int32_t)wn, canon, 128, &is_system, &status);
     if (status > 0 || !is_system || cn <= 0) return -1;
 
-    // UCAL_GREGORIAN = 1, UCAL_HOUR_OF_DAY = 11.
     status = 0;
     HelmUCalendar *cal = p_ucal_open(canon, cn, "en_US", 1, &status);
     if (status > 0 || !cal) {

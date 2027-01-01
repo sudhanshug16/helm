@@ -1,4 +1,5 @@
 import { execFile, spawn, type SpawnOptions } from "node:child_process";
+import { createHash } from "node:crypto";
 import { createWriteStream, existsSync, readFileSync, realpathSync, readdirSync } from "node:fs";
 import { chmod, lstat, mkdir, mkdtemp, readlink, rename, rm, stat, symlink, unlink, writeFile } from "node:fs/promises";
 import { homedir, tmpdir } from "node:os";
@@ -163,31 +164,39 @@ export class UpdateInstaller {
       }
       throw new Error(`helmd is bundled inside ${basename(appBundle)}; update Helm Desktop so macOS code signing stays intact.`);
     }
-    const stage = await mkdtemp(join(dirname(target), ".helmd-update-"));
     let deferred = false;
+    const stage = await mkdtemp(join(dirname(target), ".helmd-update-"));
     try {
-      const download = join(stage, asset.name);
-      await this.download(release, asset, sums, download, progress);
-      const binary = join(stage, this.os === "win32" ? "helmd.exe" : "helmd");
-      progress("installing", `Installing helmd ${release.tag}`);
-      if (/\.(?:zip|tar\.gz)$/.test(asset.name)) {
-        await extractBinary(download, basename(binary), binary);
-      } else {
-        await rename(download, binary);
-      }
-      if (!(await stat(binary)).size) throw new Error("The release contains an empty helmd executable");
-      await chmod(binary, 0o755);
-      if (this.os === "win32") {
-        deferred = true;
-        const relaunch = options.relaunch !== false;
-        return async () => {
-          try { await this.restartWindows(target, binary, stage, relaunch); }
-          catch (error) { await rm(stage, { recursive: true, force: true }); throw error; }
-        };
-      }
-      await rename(binary, target);
-      await ensureSiblingHelmSymlink(target, this.os);
-      return () => this.restartDaemon(target);
+      return await withUpdateLock(target, { platform: this.os, run: this.run, busyMessage: "Another update is already in progress." }, async () => {
+        const download = join(stage, asset.name);
+        await this.download(release, asset, sums, download, progress);
+        const binary = join(stage, this.os === "win32" ? "helmd.exe" : "helmd");
+        progress("installing", `Installing helmd ${release.tag}`);
+        if (/\.(?:zip|tar\.gz)$/.test(asset.name)) {
+          await extractBinary(download, basename(binary), binary, this.os, this.env);
+        } else {
+          await rename(download, binary);
+        }
+        if (!(await stat(binary)).size) throw new Error("The release contains an empty helmd executable");
+        await chmod(binary, 0o755);
+        if (this.os === "win32") {
+          const head = readFileSync(binary).subarray(0, 2);
+          if (head.length < 2 || head[0] !== 0x4d || head[1] !== 0x5a) {
+            throw new Error("The release does not contain a valid Windows executable");
+          }
+          await this.verifyWindowsAuthenticode(target, binary);
+          const binaryHash = createHash("sha256").update(readFileSync(binary)).digest("hex");
+          deferred = true;
+          const relaunch = options.relaunch !== false;
+          return async () => {
+            try { await this.restartWindows(target, binary, binaryHash, stage, relaunch); }
+            catch (error) { await rm(stage, { recursive: true, force: true }); throw error; }
+          };
+        }
+        await rename(binary, target);
+        await ensureSiblingHelmSymlink(target, this.os);
+        return () => this.restartDaemon(target);
+      });
     } finally {
       if (!deferred) await rm(stage, { recursive: true, force: true });
     }
@@ -313,7 +322,44 @@ export class UpdateInstaller {
     return name && `gui/${process.getuid?.()}/${name}`;
   }
 
-  private async restartWindows(target: string, binary: string, stage: string, relaunch = true): Promise<void> {
+  private windowsPowerShell(): string {
+    const sysRoot = this.env.SystemRoot || this.env.WINDIR || "C:\\Windows";
+    return `${sysRoot.replace(/[\\/]+$/, "")}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe`;
+  }
+
+  /**
+   * Enforces Authenticode signing continuity on Windows: once the installed `helmd.exe` is signed,
+   * an unsigned, invalidly-signed, or differently-signed binary must never replace it.
+   */
+  private async verifyWindowsAuthenticode(target: string, nextBinary: string): Promise<void> {
+    const quote = (s: string) => `'${s.replaceAll("'", "''")}'`;
+    const script = [
+      "$ErrorActionPreference = 'Stop'",
+      `$c = Get-AuthenticodeSignature -LiteralPath ${quote(target)}`,
+      `$n = Get-AuthenticodeSignature -LiteralPath ${quote(nextBinary)}`,
+      "@{ curSigned = ($null -ne $c.SignerCertificate); curStatus = [string]$c.Status; curSubject = [string]($c.SignerCertificate.Subject); nextSigned = ($null -ne $n.SignerCertificate); nextStatus = [string]$n.Status; nextSubject = [string]($n.SignerCertificate.Subject) } | ConvertTo-Json -Compress",
+    ].join("\n");
+    const raw = await this.run(this.windowsPowerShell(), [
+      "-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64"),
+    ]);
+    let info: { curSigned?: boolean; curSubject?: string; nextSigned?: boolean; nextStatus?: string; nextSubject?: string };
+    try {
+      info = JSON.parse(raw) as typeof info;
+    } catch {
+      throw new Error("Could not verify Windows Authenticode signature for helmd update");
+    }
+    if (info.curSigned) {
+      if (!info.nextSigned) throw new Error("The update is unsigned and cannot replace a signed helmd.");
+      if (info.nextStatus !== "Valid") throw new Error(`The update's Authenticode signature is not valid (${info.nextStatus ?? "unknown"}).`);
+      if (!info.curSubject || !info.nextSubject || info.curSubject.toLowerCase() !== info.nextSubject.toLowerCase()) {
+        throw new Error("The update was signed by a different publisher than the installed helmd.");
+      }
+    } else if (info.nextSigned && info.nextStatus !== "Valid") {
+      throw new Error(`The update has an invalid Authenticode signature (${info.nextStatus ?? "unknown"}).`);
+    }
+  }
+
+  private async restartWindows(target: string, binary: string, expectedSha256: string, stage: string, relaunch = true): Promise<void> {
     this.hooks.restarting?.();
     const quote = (s: string) => `'${s.replaceAll("'", "''")}'`;
     const args = (this.hooks.args ?? process.argv.slice(2)).map(windowsArgument).join(" ");
@@ -324,6 +370,9 @@ export class UpdateInstaller {
       `Wait-Process -Id ${process.pid} -Timeout 45 -ErrorAction SilentlyContinue`,
       `if (Get-Process -Id ${process.pid} -ErrorAction SilentlyContinue) { exit 1 }`,
       "try {",
+      // Re-verify SHA-256 right before swapping to eliminate TOCTOU between check and use.
+      `  $actual = (Get-FileHash -LiteralPath ${quote(binary)} -Algorithm SHA256).Hash.ToLowerInvariant()`,
+      `  if ($actual -ne ${quote(expectedSha256.toLowerCase())}) { throw 'Staged helmd binary changed before replacement' }`,
       `  [System.IO.File]::Replace(${quote(binary)}, ${quote(target)}, ${quote(previous)})`,
       ...(start ? [`  ${start}`] : []),
       "} catch {",
@@ -334,7 +383,7 @@ export class UpdateInstaller {
       `  Remove-Item -LiteralPath ${quote(stage)} -Recurse -Force -ErrorAction SilentlyContinue`,
       "}",
     ].join("\n");
-    await this.detached("powershell.exe", ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], {
+    await this.detached(this.windowsPowerShell(), ["-NoProfile", "-NonInteractive", "-EncodedCommand", Buffer.from(script, "utf16le").toString("base64")], {
       env: this.env, windowsHide: true,
     });
     if (!relaunch) return;
@@ -344,8 +393,10 @@ export class UpdateInstaller {
   }
 }
 
-async function extractBinary(archive: string, member: string, path: string): Promise<void> {
-  const child = spawn(process.platform === "win32" ? "tar.exe" : "tar", ["-xOf", archive, member], {
+async function extractBinary(archive: string, member: string, path: string, os: string = process.platform, env: NodeJS.ProcessEnv = process.env): Promise<void> {
+  const sysRoot = env.SystemRoot || env.WINDIR || "C:\\Windows";
+  const tarCmd = os === "win32" ? `${sysRoot.replace(/[\\/]+$/, "")}\\System32\\tar.exe` : "tar";
+  const child = spawn(tarCmd, ["-xOf", archive, member], {
     stdio: ["ignore", "pipe", "ignore"],
   });
   const exit = new Promise<void>((resolve, reject) => {

@@ -1,7 +1,10 @@
 // Windows updates & crash reporting:
-// - helm_updates_fetch: TLS-verified resumable HTTP/HTTPS download via WinHTTP (supports system proxy & Range resume).
-// - helm_updates_sha256: streaming SHA-256 via Windows CNG (BCrypt).
-// - helm_report_watch / helm_report_facts / helm_report_send: shared stderr log, RtlGetVersion + WorkingSetSize, Sentry POST.
+// - helm_updates_fetch: TLS-verified resumable HTTP/HTTPS download via WinHTTP (supports system proxy & Range resume,
+//   bounded size, opens output file only after valid 200/206 status, refuses reparse points).
+// - helm_updates_sha256: streaming SHA-256 via Windows CNG (BCrypt) with long-path (`\\?\`) support.
+// - helm_updates_unpack: TOCTOU-free SHA-256-verified pure-C ZIP unpack on a single locked HANDLE.
+// - helm_updates_check_sig: Authenticode verification via WinVerifyTrust + CryptQueryObject (loaded from System32).
+// - helm_report_watch / helm_report_facts / helm_report_send: private stderr log, RtlGetVersion + WorkingSetSize, Sentry POST.
 #include "HelmWin.h"
 #include "HelmCommon.h"
 #include "MenuJson.h"
@@ -11,17 +14,29 @@
 #include <fcntl.h>
 #include <io.h>
 #include <psapi.h>
+#include <softpub.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <wincrypt.h>
 #include <winhttp.h>
+#include <wintrust.h>
 
+#ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
+#define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800
+#endif
 #ifndef WINHTTP_OPTION_REDIRECT_POLICY
 #define WINHTTP_OPTION_REDIRECT_POLICY 88
 #endif
 #ifndef WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP
 #define WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP 0x1
 #endif
+#ifndef WTD_CACHE_ONLY_URL_RETRIEVAL
+#define WTD_CACHE_ONLY_URL_RETRIEVAL 0x00001000
+#endif
+
+#define UPDATES_MAX_DOWNLOAD_BYTES (512ULL * 1024ULL * 1024ULL)
+#define UPDATES_MAX_REPORT_BYTES   (10u * 1024u * 1024u)
 
 static size_t json_escape(const char *s, char *out, size_t cap) {
     size_t n = 0;
@@ -71,9 +86,13 @@ int64_t helm_updates_sha256(const uint8_t *path, size_t length, uint8_t *out, si
     if (wn == 0) return 0;
     for (size_t i = 0; i < wn; i++) if (wpath[i] == L'/') wpath[i] = L'\\';
 
+    wchar_t *long_path = (wchar_t *)malloc(8192 * sizeof(wchar_t));
+    if (!long_path) return 0;
+    bool lp_ok = HelmWinZipToLongPath(wpath, long_path, 8192);
     HANDLE fh = CreateFileW(
-        wpath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        lp_ok ? long_path : wpath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+    free(long_path);
     if (fh == INVALID_HANDLE_VALUE) return 0;
 
     BCRYPT_ALG_HANDLE alg = NULL;
@@ -111,16 +130,168 @@ done:
     return ret;
 }
 
+// --- Authenticode signature inspection & enforcement (WinVerifyTrust + CryptQueryObject) --------------------------------
+
+typedef LONG (WINAPI *fn_WinVerifyTrust)(HWND, GUID *, LPVOID);
+typedef BOOL (WINAPI *fn_CryptQueryObject)(DWORD, const void *, DWORD, DWORD, DWORD, DWORD *, DWORD *, DWORD *, HCERTSTORE *, HCRYPTMSG *, const void **);
+typedef BOOL (WINAPI *fn_CryptMsgGetParam)(HCRYPTMSG, DWORD, DWORD, void *, DWORD *);
+typedef PCCERT_CONTEXT (WINAPI *fn_CertFindCertificateInStore)(HCERTSTORE, DWORD, DWORD, DWORD, const void *, PCCERT_CONTEXT);
+typedef DWORD (WINAPI *fn_CertNameToStrW)(DWORD, PCERT_NAME_BLOB, DWORD, LPWSTR, DWORD);
+typedef BOOL (WINAPI *fn_CertFreeCertificateContext)(PCCERT_CONTEXT);
+typedef BOOL (WINAPI *fn_CertCloseStore)(HCERTSTORE, DWORD);
+typedef BOOL (WINAPI *fn_CryptMsgClose)(HCRYPTMSG);
+
+typedef struct SigInfo {
+    bool    has_sig;
+    bool    trusted;
+    wchar_t subject[512];
+} SigInfo;
+
+static bool inspect_authenticode(const wchar_t *file_path, SigInfo *out) {
+    memset(out, 0, sizeof(*out));
+    if (!file_path || !file_path[0]) return false;
+
+    HMODULE wt = LoadLibraryExW(L"wintrust.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    HMODULE cr = LoadLibraryExW(L"crypt32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!wt || !cr) {
+        if (cr) FreeLibrary(cr);
+        if (wt) FreeLibrary(wt);
+        return false;
+    }
+
+    fn_WinVerifyTrust p_wvt = (fn_WinVerifyTrust)(void *)GetProcAddress(wt, "WinVerifyTrust");
+    fn_CryptQueryObject p_cqo = (fn_CryptQueryObject)(void *)GetProcAddress(cr, "CryptQueryObject");
+    fn_CryptMsgGetParam p_cmgp = (fn_CryptMsgGetParam)(void *)GetProcAddress(cr, "CryptMsgGetParam");
+    fn_CertFindCertificateInStore p_cfcis = (fn_CertFindCertificateInStore)(void *)GetProcAddress(cr, "CertFindCertificateInStore");
+    fn_CertNameToStrW p_cnts = (fn_CertNameToStrW)(void *)GetProcAddress(cr, "CertNameToStrW");
+    fn_CertFreeCertificateContext p_cfcc = (fn_CertFreeCertificateContext)(void *)GetProcAddress(cr, "CertFreeCertificateContext");
+    fn_CertCloseStore p_ccs = (fn_CertCloseStore)(void *)GetProcAddress(cr, "CertCloseStore");
+    fn_CryptMsgClose p_cmc = (fn_CryptMsgClose)(void *)GetProcAddress(cr, "CryptMsgClose");
+    if (!p_wvt || !p_cqo || !p_cmgp || !p_cfcis || !p_cnts || !p_cfcc || !p_ccs || !p_cmc) {
+        FreeLibrary(cr);
+        FreeLibrary(wt);
+        return false;
+    }
+
+    // 1. Check whether the PE file carries an embedded Authenticode PKCS#7 signature and extract its signer subject DN.
+    HCERTSTORE hStore = NULL;
+    HCRYPTMSG hMsg = NULL;
+    DWORD enc = 0, ctype = 0, ftype = 0;
+    if (p_cqo(CERT_QUERY_OBJECT_FILE, file_path,
+              CERT_QUERY_CONTENT_FLAG_PKCS7_SIGNED_EMBED,
+              CERT_QUERY_FORMAT_FLAG_BINARY,
+              0, &enc, &ctype, &ftype, &hStore, &hMsg, NULL)) {
+        out->has_sig = true;
+        DWORD cb_si = 0;
+        if (p_cmgp(hMsg, CMSG_SIGNER_INFO_PARAM, 0, NULL, &cb_si) && cb_si > 0 && cb_si < 65536) {
+            PCMSG_SIGNER_INFO psi = (PCMSG_SIGNER_INFO)malloc(cb_si);
+            if (psi) {
+                if (p_cmgp(hMsg, CMSG_SIGNER_INFO_PARAM, 0, psi, &cb_si)) {
+                    CERT_INFO ci;
+                    memset(&ci, 0, sizeof(ci));
+                    ci.Issuer = psi->Issuer;
+                    ci.SerialNumber = psi->SerialNumber;
+                    PCCERT_CONTEXT cert = p_cfcis(hStore, X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
+                                                  0, CERT_FIND_SUBJECT_CERT, &ci, NULL);
+                    if (cert) {
+                        p_cnts(X509_ASN_ENCODING, &cert->pCertInfo->Subject, CERT_X500_NAME_STR,
+                               out->subject, (DWORD)(sizeof(out->subject) / sizeof(out->subject[0])));
+                        p_cfcc(cert);
+                    }
+                }
+                free(psi);
+            }
+        }
+        if (hStore) p_ccs(hStore, 0);
+        if (hMsg) p_cmc(hMsg);
+    }
+
+    // 2. Verify cryptographic integrity and Windows trust chain via WinVerifyTrust.
+    if (out->has_sig) {
+        WINTRUST_FILE_INFO fi;
+        memset(&fi, 0, sizeof(fi));
+        fi.cbStruct = sizeof(fi);
+        fi.pcwszFilePath = file_path;
+
+        WINTRUST_DATA wtd;
+        memset(&wtd, 0, sizeof(wtd));
+        wtd.cbStruct = sizeof(wtd);
+        wtd.dwUIChoice = WTD_UI_NONE;
+        wtd.fdwRevocationChecks = WTD_REVOKE_NONE;
+        wtd.dwUnionChoice = WTD_CHOICE_FILE;
+        wtd.pFile = &fi;
+        wtd.dwStateAction = WTD_STATEACTION_VERIFY;
+        wtd.dwProvFlags = WTD_SAFER_FLAG | WTD_CACHE_ONLY_URL_RETRIEVAL;
+
+        GUID action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+        LONG st = p_wvt((HWND)INVALID_HANDLE_VALUE, &action, &wtd);
+        out->trusted = (st == ERROR_SUCCESS);
+
+        wtd.dwStateAction = WTD_STATEACTION_CLOSE;
+        p_wvt((HWND)INVALID_HANDLE_VALUE, &action, &wtd);
+    }
+
+    FreeLibrary(cr);
+    FreeLibrary(wt);
+    return true;
+}
+
+int64_t helm_updates_check_sig(const uint8_t *cur, size_t cur_len,
+                               const uint8_t *next, size_t next_len,
+                               uint8_t *out, size_t room) {
+    if (!cur || cur_len == 0 || cur_len >= 3800 || !next || next_len == 0 || next_len >= 3800) {
+        const char *msg = "Invalid executable path for signature verification.";
+        return HelmGiveBytes(msg, strlen(msg), out, room);
+    }
+    wchar_t wcur[4096], wnext[4096];
+    if (HelmWinUtf8ToWide((const char *)cur, cur_len, wcur, 4096) == 0 ||
+        HelmWinUtf8ToWide((const char *)next, next_len, wnext, 4096) == 0) {
+        const char *msg = "Invalid UTF-8 path for signature verification.";
+        return HelmGiveBytes(msg, strlen(msg), out, room);
+    }
+    for (size_t i = 0; wcur[i]; i++) if (wcur[i] == L'/') wcur[i] = L'\\';
+    for (size_t i = 0; wnext[i]; i++) if (wnext[i] == L'/') wnext[i] = L'\\';
+
+    SigInfo cur_sig, next_sig;
+    if (!inspect_authenticode(wcur, &cur_sig) || !inspect_authenticode(wnext, &next_sig)) {
+        const char *msg = "Windows signature verification service could not be loaded.";
+        return HelmGiveBytes(msg, strlen(msg), out, room);
+    }
+
+    // Rule: Once the installed app is signed, an unsigned, untrusted, or differently-signed package
+    // MUST NEVER replace it. Even on an unsigned build, reject a package carrying a tampered/invalid signature.
+    if (cur_sig.has_sig) {
+        if (!next_sig.has_sig) {
+            const char *msg = "The update is unsigned and cannot replace a signed Helm.";
+            return HelmGiveBytes(msg, strlen(msg), out, room);
+        }
+        if (!next_sig.trusted) {
+            const char *msg = "The update's Authenticode signature is invalid or untrusted.";
+            return HelmGiveBytes(msg, strlen(msg), out, room);
+        }
+        if (!cur_sig.subject[0] || !next_sig.subject[0] || _wcsicmp(cur_sig.subject, next_sig.subject) != 0) {
+            const char *msg = "The update was signed by a different publisher than the installed Helm.";
+            return HelmGiveBytes(msg, strlen(msg), out, room);
+        }
+    } else if (next_sig.has_sig && !next_sig.trusted) {
+        const char *msg = "The update has an invalid or untrusted Authenticode signature.";
+        return HelmGiveBytes(msg, strlen(msg), out, room);
+    }
+
+    return 0; // Allowed
+}
+
 // --- Resumable HTTP/HTTPS download via WinHTTP --------------------------------------------------------------------------
 
 static bool query_header_utf8(HINTERNET req, DWORD level, char *out, size_t cap) {
     if (!out || cap == 0) return false;
     out[0] = '\0';
     wchar_t wbuf[512];
-    DWORD bytes = sizeof(wbuf);
+    DWORD bytes = sizeof(wbuf) - sizeof(wchar_t);
     if (!WinHttpQueryHeaders(req, level, WINHTTP_HEADER_NAME_BY_INDEX, wbuf, &bytes, WINHTTP_NO_HEADER_INDEX)) {
         return false;
     }
+    wbuf[511] = L'\0';
     HelmWinWideToUtf8(wbuf, out, cap);
     return out[0] != '\0';
 }
@@ -130,7 +301,7 @@ int64_t helm_updates_fetch(const uint8_t *json, size_t length, uint8_t *out, siz
     char path[4096] = "";
     uint64_t from = 0, silence_ms = 60000, most_ms = 600000;
 
-    if (json && length > 0) {
+    if (json && length > 0 && length <= 65536) {
         HelmParseJsonString((const char *)json, length, "url", url, sizeof(url));
         HelmParseJsonString((const char *)json, length, "path", path, sizeof(path));
         HelmParseJsonU64((const char *)json, length, "from", &from);
@@ -158,6 +329,10 @@ int64_t helm_updates_fetch(const uint8_t *json, size_t length, uint8_t *out, siz
         snprintf(err_msg, sizeof(err_msg), "That isn't an allowed download address.");
         goto reply;
     }
+    if (from > UPDATES_MAX_DOWNLOAD_BYTES) {
+        snprintf(err_msg, sizeof(err_msg), "Resume offset exceeds download limit.");
+        goto reply;
+    }
 
     wchar_t wurl[2048];
     HelmWinUtf8ToWide(url, strlen(url), wurl, 2048);
@@ -183,24 +358,6 @@ int64_t helm_updates_fetch(const uint8_t *json, size_t length, uint8_t *out, siz
         goto reply;
     }
     for (size_t i = 0; i < wn; i++) if (wpath[i] == L'/') wpath[i] = L'\\';
-    wchar_t *sep = wcsrchr(wpath, L'\\');
-    if (sep && sep > wpath) {
-        *sep = L'\0';
-        HelmWinMkdirP(wpath);
-        *sep = L'\\';
-    }
-
-    fh = CreateFileW(wpath, GENERIC_WRITE, FILE_SHARE_READ, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
-    if (fh == INVALID_HANDLE_VALUE) {
-        win_err_text(GetLastError(), err_msg, sizeof(err_msg));
-        goto reply;
-    }
-    LARGE_INTEGER seek_pos;
-    seek_pos.QuadPart = (LONGLONG)from;
-    if (!SetFilePointerEx(fh, seek_pos, NULL, FILE_BEGIN) || !SetEndOfFile(fh)) {
-        win_err_text(GetLastError(), err_msg, sizeof(err_msg));
-        goto reply;
-    }
 
     hSession = WinHttpOpen(L"Helm/1.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
                            WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
@@ -249,8 +406,9 @@ int64_t helm_updates_fetch(const uint8_t *json, size_t length, uint8_t *out, siz
                         WINHTTP_HEADER_NAME_BY_INDEX, &status_code, &cb_status, WINHTTP_NO_HEADER_INDEX);
 
     wchar_t wfinal[2048] = L"";
-    DWORD cb_final = sizeof(wfinal);
+    DWORD cb_final = sizeof(wfinal) - sizeof(wchar_t);
     if (WinHttpQueryOption(hRequest, WINHTTP_OPTION_URL, wfinal, &cb_final) && wfinal[0]) {
+        wfinal[2047] = L'\0';
         HelmWinWideToUtf8(wfinal, final_url, sizeof(final_url));
     } else {
         snprintf(final_url, sizeof(final_url), "%s", url);
@@ -270,6 +428,34 @@ int64_t helm_updates_fetch(const uint8_t *json, size_t length, uint8_t *out, siz
 
     DWORD wanted = from > 0 ? 206u : 200u;
     if (status_code == wanted) {
+        if (reported_size > UPDATES_MAX_DOWNLOAD_BYTES) {
+            snprintf(err_msg, sizeof(err_msg), "The download exceeds the maximum allowed size.");
+            goto reply;
+        }
+        wchar_t *sep = wcsrchr(wpath, L'\\');
+        if (sep && sep > wpath) {
+            *sep = L'\0';
+            HelmWinMkdirP(wpath);
+            *sep = L'\\';
+        }
+        DWORD attr = GetFileAttributesW(wpath);
+        if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_REPARSE_POINT)) {
+            snprintf(err_msg, sizeof(err_msg), "Refusing to write download to a reparse point.");
+            goto reply;
+        }
+        fh = CreateFileW(wpath, GENERIC_WRITE, FILE_SHARE_READ, NULL, OPEN_ALWAYS,
+                         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, NULL);
+        if (fh == INVALID_HANDLE_VALUE) {
+            win_err_text(GetLastError(), err_msg, sizeof(err_msg));
+            goto reply;
+        }
+        LARGE_INTEGER seek_pos;
+        seek_pos.QuadPart = (LONGLONG)from;
+        if (!SetFilePointerEx(fh, seek_pos, NULL, FILE_BEGIN) || !SetEndOfFile(fh)) {
+            win_err_text(GetLastError(), err_msg, sizeof(err_msg));
+            goto reply;
+        }
+
         uint8_t buf[65536];
         for (;;) {
             if (GetTickCount64() >= deadline) {
@@ -289,6 +475,10 @@ int64_t helm_updates_fetch(const uint8_t *json, size_t length, uint8_t *out, siz
                 break;
             }
             if (nread == 0) break;
+            if (from + got_bytes + (uint64_t)nread > UPDATES_MAX_DOWNLOAD_BYTES) {
+                snprintf(err_msg, sizeof(err_msg), "The download exceeded the maximum allowed size.");
+                break;
+            }
             DWORD written = 0;
             if (!WriteFile(fh, buf, nread, &written, NULL) || written != nread) {
                 win_err_text(GetLastError(), err_msg, sizeof(err_msg));
@@ -344,16 +534,18 @@ void helm_report_watch(const uint8_t *path, size_t len) {
         fprintf(stderr, "[helm-win] could not open errors.log (error=%lu)\n", (unsigned long)GetLastError());
         return;
     }
+    HelmWinSetPrivateDacl(wpath);
     LARGE_INTEGER zero;
     memset(&zero, 0, sizeof(zero));
     SetFilePointerEx(h, zero, NULL, FILE_END);
     int fd = _open_osfhandle((intptr_t)h, _O_WRONLY | _O_APPEND);
     if (fd >= 0) {
-        _dup2(fd, 2);
+        if (_dup2(fd, 2) == 0) {
+            intptr_t osf = _get_osfhandle(2);
+            if (osf != -1) SetStdHandle(STD_ERROR_HANDLE, (HANDLE)osf);
+            setvbuf(stderr, NULL, _IONBF, 0);
+        }
         _close(fd);
-        intptr_t osf = _get_osfhandle(2);
-        if (osf != -1) SetStdHandle(STD_ERROR_HANDLE, (HANDLE)osf);
-        setvbuf(stderr, NULL, _IONBF, 0);
     } else {
         CloseHandle(h);
     }
@@ -407,7 +599,7 @@ int32_t helm_report_send(const uint8_t *url, size_t url_len,
                          const uint8_t *auth, size_t auth_len,
                          const uint8_t *body, size_t body_len) {
     char u[1024] = "", a[512] = "";
-    if (!url || url_len == 0 || url_len >= sizeof(u) || auth_len >= sizeof(a)) return 0;
+    if (!url || url_len == 0 || url_len >= sizeof(u) || auth_len >= sizeof(a) || body_len > UPDATES_MAX_REPORT_BYTES) return 0;
     memcpy(u, url, url_len); u[url_len] = '\0';
     if (auth && auth_len) { memcpy(a, auth, auth_len); a[auth_len] = '\0'; }
 
@@ -462,15 +654,27 @@ int32_t helm_report_send(const uint8_t *url, size_t url_len,
     return (int32_t)status_code;
 }
 
-int32_t helm_updates_unpack(const uint8_t *zip, size_t zip_len, const uint8_t *dst, size_t dst_len) {
+int32_t helm_updates_unpack(const uint8_t *zip, size_t zip_len,
+                            const uint8_t *sha256, size_t sha256_len,
+                            const uint8_t *dst, size_t dst_len) {
     if (!zip || zip_len == 0 || !dst || dst_len == 0) return 0;
     wchar_t wzip[4096], wdst[4096];
     if (HelmWinUtf8ToWide((const char *)zip, zip_len, wzip, 4096) == 0) return 0;
     if (HelmWinUtf8ToWide((const char *)dst, dst_len, wdst, 4096) == 0) return 0;
     for (size_t i = 0; wzip[i]; i++) if (wzip[i] == L'/') wzip[i] = L'\\';
     for (size_t i = 0; wdst[i]; i++) if (wdst[i] == L'/') wdst[i] = L'\\';
+
+    char expect[65] = "";
+    if (sha256 && sha256_len == 64) {
+        memcpy(expect, sha256, 64);
+        expect[64] = '\0';
+    } else if (sha256_len != 0) {
+        return 0;
+    }
+
     char err[256] = "";
-    if (!HelmWinZipExtract(wzip, 0, 0, wdst, false, NULL, NULL, err, sizeof(err))) {
+    if (!HelmWinZipExtractVerified(wzip, 0, 0, expect[0] ? expect : NULL, wdst, false,
+                                   NULL, NULL, NULL, NULL, err, sizeof(err))) {
         fprintf(stderr, "[helm-win] helm_updates_unpack failed: %s\n", err);
         fflush(stderr);
         return 0;

@@ -160,7 +160,12 @@ pub fn hear(mut app: helm.App, msg: helm.Msg) needs { helm.Quick } {
         "ending" => app.updates.ending = true
         "download" => {
             if app.updates.step != .Downloading { return }
-            if !msg.data.is_empty() { failed(mut app, msg.data); return }
+            if msg.data.starts_with("sha256:") {
+                app.updates.want.sha256 = msg.data[7..msg.data.len()].clone()
+            } else if !msg.data.is_empty() {
+                failed(mut app, msg.data)
+                return
+            }
             app.updates.step = .Waiting
             app.tell("updates", "go", "")
         }
@@ -198,20 +203,29 @@ pub fn work(config: helm.Config, job: helm.Job) -> str needs { helm.Quick, http.
         "check" => helm.helmd.rpc(config, "system.update_check", "{}", 40_000).unwrap_or("")
         _ => provide { helm.install.Tools.Live } {
             let w = job.data.split(" ")
-            let want = helm.install.Want { repo: w[0].clone(), version: if w.len() > 1 { w[1].clone() } else { "" }, target: target(config) }
+            let want = helm.install.Want {
+                repo: w[0].clone()
+                version: if w.len() > 1 { w[1].clone() } else { "" }
+                target: target(config)
+                sha256: if w.len() > 2 { w[2].clone() } else { "" }
+            }
             try {
                 match job.kind {
-                    "download" => helm.install.download(config, want)?
-                    "install" => helm.install.put_in(config, want)?
-                    _ => helm.install.tidy(config)
+                    "download" => {
+                        let digest = helm.install.download(config, want)?
+                        "sha256:$digest"
+                    }
+                    "install" => { helm.install.put_in(config, want)?; "" }
+                    _ => { helm.install.tidy(config); "" }
                 }
-                ""
             } catch { helm.install.Failed { why } => why }
         }
     }
 }
-/// Neither a repository nor a version has a space in it.
-priv fn job(want: helm.install.Want) -> str { "${want.repo} ${want.version}" }
+/// Neither a repository, version nor sha256 has a space in it.
+priv fn job(want: helm.install.Want) -> str {
+    if want.sha256.is_empty() { "${want.repo} ${want.version}" } else { "${want.repo} ${want.version} ${want.sha256}" }
+}
 
 priv fn begin(mut app: helm.App, want: helm.install.Want) needs { helm.Quick } {
     // A second click, or helmd says it twice.

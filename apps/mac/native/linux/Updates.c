@@ -455,7 +455,16 @@ int32_t helm_report_send(const uint8_t *url, size_t url_len,
     return (int32_t)status;
 }
 
-int32_t helm_updates_unpack(const uint8_t *zip, size_t zip_len, const uint8_t *dst, size_t dst_len) {
-    (void)zip; (void)zip_len; (void)dst; (void)dst_len;
+int32_t helm_updates_unpack(const uint8_t *zip, size_t zip_len,
+                            const uint8_t *sha256, size_t sha256_len,
+                            const uint8_t *dst, size_t dst_len) {
+    (void)zip; (void)zip_len; (void)sha256; (void)sha256_len; (void)dst; (void)dst_len;
+    return 0;
+}
+
+int64_t helm_updates_check_sig(const uint8_t *cur, size_t cur_len,
+                               const uint8_t *next, size_t next_len,
+                               uint8_t *out, size_t room) {
+    (void)cur; (void)cur_len; (void)next; (void)next_len; (void)out; (void)room;
     return 0;
 }

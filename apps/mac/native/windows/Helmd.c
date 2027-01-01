@@ -57,9 +57,10 @@ static bool ipv6_takes_loopback(const UCHAR addr[16]) {
 static void collect_tcp_v4(u_short target_port, DWORD *pids, int *count) {
     DWORD size = 0;
     DWORD rc = GetExtendedTcpTable(NULL, &size, FALSE, AF_INET, TCP_TABLE_OWNER_PID_LISTENER, 0);
-    if (rc != ERROR_INSUFFICIENT_BUFFER || size == 0) return;
+    if (rc != ERROR_INSUFFICIENT_BUFFER || size < sizeof(MIB_TCPTABLE_OWNER_PID)) return;
     PMIB_TCPTABLE_OWNER_PID table = NULL;
     for (int attempt = 0; attempt < 3; attempt++) {
+        if (size < sizeof(MIB_TCPTABLE_OWNER_PID)) return;
         table = (PMIB_TCPTABLE_OWNER_PID)malloc(size);
         if (!table) return;
         rc = GetExtendedTcpTable(table, &size, FALSE, AF_INET, TCP_TABLE_OWNER_PID_LISTENER, 0);
@@ -82,9 +83,10 @@ static void collect_tcp_v4(u_short target_port, DWORD *pids, int *count) {
 static void collect_tcp_v6(u_short target_port, DWORD *pids, int *count) {
     DWORD size = 0;
     DWORD rc = GetExtendedTcpTable(NULL, &size, FALSE, AF_INET6, TCP_TABLE_OWNER_PID_LISTENER, 0);
-    if (rc != ERROR_INSUFFICIENT_BUFFER || size == 0) return;
+    if (rc != ERROR_INSUFFICIENT_BUFFER || size < sizeof(MIB_TCP6TABLE_OWNER_PID)) return;
     PMIB_TCP6TABLE_OWNER_PID table = NULL;
     for (int attempt = 0; attempt < 3; attempt++) {
+        if (size < sizeof(MIB_TCP6TABLE_OWNER_PID)) return;
         table = (PMIB_TCP6TABLE_OWNER_PID)malloc(size);
         if (!table) return;
         rc = GetExtendedTcpTable(table, &size, FALSE, AF_INET6, TCP_TABLE_OWNER_PID_LISTENER, 0);

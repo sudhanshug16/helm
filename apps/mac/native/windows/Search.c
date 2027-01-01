@@ -183,6 +183,11 @@ static LRESULT CALLBACK search_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARA
         case WM_CLOSE:
             HelmWinPost("search", "close", "");
             return 0;
+        case WM_DESTROY:
+            search_hwnd = NULL;
+            if (bg_brush) { DeleteObject(bg_brush); bg_brush = NULL; }
+            if (edit_brush) { DeleteObject(edit_brush); edit_brush = NULL; }
+            return 0;
         default:
             break;
     }
@@ -257,8 +262,8 @@ static void render_search_from_json(const char *json, size_t len) {
     int y = (int)HelmParseJsonNumber(json, len, "y", 120);
     int w = (int)HelmParseJsonNumber(json, len, "w", 640);
     int h = (int)HelmParseJsonNumber(json, len, "h", 420);
-    if (w < 300) w = 640;
-    if (h < 160) h = 420;
+    if (w < 300 || w > 2400) w = 640;
+    if (h < 160 || h > 1600) h = 420;
     ensure_search_window(x, y, w, h);
     if (!search_hwnd) return;
 
@@ -376,6 +381,7 @@ void HelmWinSearchRefreshTheme(void) {
 }
 
 void helm_search_show(const uint8_t *json, size_t length) {
+    if (length > 4u * 1024u * 1024u) return;
     SearchArg *a = (SearchArg *)malloc(sizeof(SearchArg));
     if (!a) return;
     a->json = (char *)malloc(length + 1);
