@@ -425,6 +425,8 @@ async function raceWithDeadline<T>(
   label: string,
   signal?: AbortSignal,
 ): Promise<T> {
+  // Always observe the underlying promise so an early abort/timeout never triggers an unhandled rejection.
+  promise.catch(() => {});
   if (signal?.aborted) throw new Error("Page load was cancelled.");
   const remaining = deadline - Date.now();
   if (remaining <= 0) throw new Error(`${label} timed out`);

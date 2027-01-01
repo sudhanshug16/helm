@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useMemo } from "react";
 import { ActivityIndicator, Pressable, Text, View } from "react-native";
 import { appActionId, isActionVisibleForRow, readField, type ComponentId, type StudioDetailComponent, type StudioFormat, type StudioLink, type StudioRow } from "@helm/protocol";
 import { useThemeColors } from "../../lib/theme";
@@ -79,7 +79,10 @@ export function DetailPart({
   const titleVal = row && component.titleField ? readField(row, component.titleField) : undefined;
   const titleText = present(titleVal) ? displayValue(titleVal) : undefined;
 
-  const visibleActions = row ? (component.actions ?? []).filter((act) => isActionVisibleForRow(act, row)) : [];
+  const visibleActions = useMemo(
+    () => (row ? (component.actions ?? []).filter((act) => isActionVisibleForRow(act, row)) : []),
+    [component.actions, row],
+  );
 
   // Register this record's actions for the sticky bottom bar on the phone screen.
   const registerFoot = host.registerFootActions;

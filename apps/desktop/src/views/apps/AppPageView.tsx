@@ -417,19 +417,16 @@ export function AppPageView(props: AppPageViewProps) {
   // Navigation helpers
   const goBack = useCallback(() => {
     if (stack.length > 1) {
-      setStack((prev) => {
-        const next = prev.slice(0, -1);
-        const top = next[next.length - 1];
-        if (top) onNavigate?.(top);
-        return next;
-      });
+      const top = stack[stack.length - 2];
+      setStack((prev) => prev.slice(0, -1));
       setAnchorErrors({});
       setAutoDoc(null);
       setPageFetchError(null);
+      if (top) onNavigate?.(top);
     } else if (onBack) {
       onBack();
     }
-  }, [onBack, onNavigate, stack.length]);
+  }, [onBack, onNavigate, stack]);
 
   // Escape pops the navigation stack when no dialog or text field owns focus.
   useEffect(() => {
@@ -450,14 +447,13 @@ export function AppPageView(props: AppPageViewProps) {
 
   const navigateToPage = useCallback(
     (pageId: PageId, params: AppPageParams = {}, fromRow?: string) => {
+      const entry: AppNavEntry = { kind: "page", appId: rootDoc.id, pageId, params };
       setStack((prev) => {
         const updated = [...prev];
         if (fromRow && updated.length > 0) {
           updated[updated.length - 1] = { ...updated[updated.length - 1]!, focusRow: fromRow };
         }
-        const entry: AppNavEntry = { kind: "page", appId: rootDoc.id, pageId, params };
         updated.push(entry);
-        onNavigate?.(entry);
         return updated;
       });
       setFilters({});
@@ -466,6 +462,7 @@ export function AppPageView(props: AppPageViewProps) {
       setAutoDoc(null);
       setPageFetchError(null);
       setPageResult(cache.getLatestForPage(rootDoc.id, pageId));
+      onNavigate?.(entry);
     },
     [cache, onNavigate, rootDoc.id],
   );
