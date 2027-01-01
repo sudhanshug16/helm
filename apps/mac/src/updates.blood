@@ -41,8 +41,8 @@ pub fn State.new() -> State { State {} }
 priv const LOOK_MS: u64 = 900_000
 /// Opening the menu starts a quiet check when the last check is at least this old.
 priv const STALE_MS: u64 = 300_000
-/// Its own, so that helmd never hands it the Electron app's file (`desktopCommandAssets`).
-priv const PLATFORM: str = "darwin-arm64-small"
+/// Platform name reported to helmd (`desktopCommandAssets`).
+priv const PLATFORM: str = "darwin-arm64"
 
 /// The app an update takes the place of. Empty: this one can't be updated from here.
 pub fn target(c: helm.Config) -> str {

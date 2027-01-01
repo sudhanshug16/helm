@@ -267,9 +267,8 @@ describe("Helm installer", () => {
     const log = join(fixture.root, "mac.log");
     fixture.assets.set(macDaemon, fixture.assets.get(daemon)!);
     fixture.assets.set(dmg, Buffer.from("mock disk image"));
-    // The small app beside it is only put in by hand.
-    fixture.assets.set("Helm-Small_0.1.0_aarch64.dmg", Buffer.from("the small app"));
     fixture.publish();
+    fixture.shim("sw_vers", 'printf "%s\\n" "${MOCK_MACOS_VERSION:-15.4}"');
     fixture.shim("hdiutil", [
       'echo "$1" >> "$MAC_LOG"',
       'if [[ $1 == attach ]]; then',
@@ -288,6 +287,11 @@ describe("Helm installer", () => {
     writeFileSync(join(app, "old"), "old app");
 
     const mac = { MOCK_OS: "Darwin", MOCK_ARCH: "arm64", MAC_LOG: log };
+    expect(await fixture.run(["--app-dir", appDir], { ...mac, MOCK_MACOS_VERSION: "14.7.1" })).toMatchObject({
+      exitCode: 1,
+      stderr: expect.stringContaining("requires macOS 15 or newer (this Mac is running macOS 14.7.1)"),
+    });
+    expect(readdirSync(app)).toEqual(["old"]);
     expect(await fixture.run(["--app-dir", appDir], { ...mac, FAIL_XATTR: "1" })).toMatchObject({
       exitCode: 1,
       stderr: expect.stringContaining("Could not clear extended attributes on Helm.app"),
