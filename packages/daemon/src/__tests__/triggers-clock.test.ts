@@ -279,6 +279,71 @@ describe("without a Hub", () => {
     expect(studio.seen(made.id).slice(2)).toEqual(["12-09T09:00 laptop queued"]);
   });
 
+  /** Two computers, and a trigger that is at home at the studio. Each one's turns are counted before they meet again. */
+  const atTheStudio = (input: TriggerInput = {}) => {
+    const world = new World(["laptop", "studio"]);
+    const [laptop, studio] = world.computers as [Computer, Computer];
+    const made = studio.save(input);
+    meet(laptop.core, studio.core);
+    const turns = () => [laptop, studio].map((c) => c.runs(made.id).map((run) => `${run.dueAt?.slice(5, 16)} ${c.core.podName(run.podId)}`));
+    return { world, laptop, studio, made, turns };
+  };
+
+  test("a change on another computer does not move the home while that one sleeps, so nothing starts twice", async () => {
+    for (const change of [{ name: "Early" }, { say: "Look at the issues" }, { enabled: true }, { name: "Early", runOn: null }] as TriggerInput[]) {
+      const { world, laptop, studio, made, turns } = atTheStudio();
+      await world.until("2026-12-07T08:59");
+      studio.awake = false;
+      await world.until("2026-12-07T09:30");
+      expect(laptop.save({ ...change, id: made.id })).toMatchObject({ homePodId: studio.pod, waits: "Waits for studio, which does not answer." });
+      await world.pass(5 * MINUTE);
+      studio.awake = true;
+      await world.pass(MINUTE);
+      expect(turns()).toEqual([[], ["12-07T09:00 studio"]]);
+      meet(laptop.core, studio.core);
+      await world.until("2026-12-08T09:01");
+      expect(turns()).toEqual([["12-07T09:00 studio"], ["12-07T09:00 studio", "12-08T09:00 studio"]]);
+    }
+  });
+
+  test("nor while both are awake and the change has not arrived, whether the home counts as online or not", async () => {
+    for (const online of [false, true]) {
+      const { world, laptop, studio, made, turns } = atTheStudio();
+      studio.online = online;
+      laptop.save({ id: made.id, say: "Look at the issues" });
+      laptop.save({ id: made.id, when: { ...DAILY, cron: "0,30 9 * * *" } as When });
+      await world.until("2026-12-07T09:01");
+      expect(turns()).toEqual([[], ["12-07T09:00 studio"]]);
+      meet(laptop.core, studio.core);
+      await world.until("2026-12-07T09:31");
+      expect(turns()).toEqual([["12-07T09:00 studio"], ["12-07T09:00 studio", "12-07T09:30 studio"]]);
+    }
+  });
+
+  test("another order or chat moves the home only while it is there to hear of it", async () => {
+    for (const there of [false, true]) {
+      for (const move of ["order", "chat", "no longer only there"] as const) {
+        const { world, laptop, studio, made, turns } = atTheStudio();
+        if (move === "no longer only there") {
+          laptop.save({ id: made.id, runOn: { podId: laptop.pod, only: false } });
+          laptop.core.setThreadPod(made.threadId, studio.pod);
+          meet(laptop.core, studio.core);
+        }
+        studio.awake = there;
+        const chat = laptop.core.createThread({ title: "Plans" });
+        const input: TriggerInput = move === "order" ? { runOn: { podId: laptop.pod, only: false } } : move === "chat" ? { threadId: chat.id } : { runOn: null };
+        expect([move, laptop.save({ ...input, id: made.id }).homePodId]).toEqual([move, there ? laptop.pod : studio.pod]);
+        if (there) meet(laptop.core, studio.core);
+        await world.until("2026-12-07T09:30");
+        studio.awake = true;
+        await world.pass(MINUTE);
+        expect([move, turns()]).toEqual([move, there ? [["12-07T09:00 laptop"], []] : [[], ["12-07T09:00 studio"]]]);
+        // Asked for again when it is there, the order counts.
+        if (!there && move === "order") expect(laptop.save({ ...input, id: made.id }).homePodId).toBe(laptop.pod);
+      }
+    }
+  });
+
   test("S7: the home computer restarts at night while the other one sleeps for three days: every turn happens", async () => {
     const world = new World(["laptop", "server"]);
     const [laptop, server] = world.computers as [Computer, Computer];
