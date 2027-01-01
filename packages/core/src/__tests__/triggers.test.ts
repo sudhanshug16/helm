@@ -587,24 +587,28 @@ test("startOnce keeps messages written in the same millisecond in write order", 
   expect(core.threads.transcript(thread.id).map((m) => m.content)).toEqual(labels);
 });
 
-test("stillWanted returns false for an older queued due run once a newer multi-miss line covers it", () => {
-  const { cores: [a, b], trigger, thread } = pods(2, FAILED) as { cores: [HelmCore, HelmCore] } & ReturnType<typeof pods>;
+test("stillWanted suppresses an older queued due run only when a newer multi-miss line actually covers its slot", () => {
+  const { cores: [a, b], thread } = pods(2, FAILED) as { cores: [HelmCore, HelmCore] } & ReturnType<typeof pods>;
+  const every5 = a.saveTrigger({ name: "Every 5m", when: { kind: "repeat", cron: "*/5 * * * *", timezone: "UTC" }, say: "Tick", threadId: thread.id });
+  b.pullFrom(a);
   const t0 = new Date("2027-01-04T09:00:00.000Z");
   const t9 = new Date("2027-01-04T09:45:00.000Z");
-  // Pod A writes 09:00 offline; Pod B misses 09:00..09:45 as one multi-miss line.
-  const oldRun = a.startOnce({
-    threadId: thread.id, key: dueKey(trigger.id, t0), triggerId: trigger.id, dueAt: t0.toISOString(), podId: NOBODY,
-    message: { content: trigger.say, authorType: "system", authorId: trigger.id, authorName: trigger.name },
+  // Pod A writes 09:00 offline; Pod B misses 09:00..09:45 as one 10-slot multi-miss line.
+  const coveredRun = a.startOnce({
+    threadId: thread.id, key: dueKey(every5.id, t0), triggerId: every5.id, dueAt: t0.toISOString(), podId: NOBODY,
+    message: { content: every5.say, authorType: "system", authorId: every5.id, authorName: every5.name },
   })!;
-  expect(a.stillWanted(oldRun)).toBe(true);
-  b.missRun({ trigger, at: t9, error: "Missed 10 times since Mon 4 January, 9:00: no computer was there." });
+  expect(a.stillWanted(coveredRun)).toBe(true);
+  b.missRun({ trigger: every5, at: t9, error: "Missed 10 times since Mon 4 January, 9:00: no computer was there." });
   b.pullFrom(a);
-  expect(b.stillWanted(b.runs.require(oldRun.id))).toBe(false);
-  // A single-miss line for an earlier due time does not cancel a later queued due run.
-  const tLater = new Date("2027-01-04T10:00:00.000Z");
-  const laterRun = b.startOnce({
-    threadId: thread.id, key: dueKey(trigger.id, tLater), triggerId: trigger.id, dueAt: tLater.toISOString(), podId: NOBODY,
-    message: { content: trigger.say, authorType: "system", authorId: trigger.id, authorName: trigger.name },
+  expect(b.stillWanted(b.runs.require(coveredRun.id))).toBe(false);
+  // A queued 09:50 run followed by a 6-slot miss ending at 10:20 (covering 09:55..10:20 only) is NOT covered.
+  const t50 = new Date("2027-01-04T09:50:00.000Z");
+  const t1020 = new Date("2027-01-04T10:20:00.000Z");
+  const earlierQueued = b.startOnce({
+    threadId: thread.id, key: dueKey(every5.id, t50), triggerId: every5.id, dueAt: t50.toISOString(), podId: NOBODY,
+    message: { content: every5.say, authorType: "system", authorId: every5.id, authorName: every5.name },
   })!;
-  expect(b.stillWanted(laterRun)).toBe(true);
+  b.missRun({ trigger: every5, at: t1020, error: "Missed 6 times since Mon 4 January, 9:55: Helm Hub did not answer." });
+  expect(b.stillWanted(b.runs.require(earlierQueued.id))).toBe(true);
 });

@@ -319,12 +319,16 @@ export class RunRepository {
     return this.ctx.db.get<{ due_at: string | null }>("SELECT MAX(due_at) AS due_at FROM agent_runs WHERE trigger_id = ?", triggerId)?.due_at ?? undefined;
   }
 
-  /** True when a newer multi-miss line of this trigger already covers `dueAt` (e.g. a peer created `dueAt` offline before another pod wrote `Missed N times`). */
-  coveredByMiss(triggerId: string, dueAt: string): boolean {
-    return !!this.ctx.db.get(
-      "SELECT 1 FROM agent_runs WHERE trigger_id = ? AND status = 'skipped' AND due_at > ? AND error LIKE 'Missed % times %' LIMIT 1",
+  /** Multi-miss lines of this trigger with a due time strictly after `dueAt`. */
+  multiMissesAfter(triggerId: string, dueAt: string): { dueAt: string; count: number }[] {
+    const rows = this.ctx.db.all<{ due_at: string; error: string }>(
+      "SELECT due_at, error FROM agent_runs WHERE trigger_id = ? AND status = 'skipped' AND due_at > ? AND error LIKE 'Missed % times %'",
       triggerId, dueAt,
     );
+    return rows.flatMap((row) => {
+      const n = Number(/^Missed (\d+) times\b/.exec(row.error)?.[1]);
+      return Number.isFinite(n) && n > 1 ? [{ dueAt: row.due_at, count: n }] : [];
+    });
   }
 
   /**
