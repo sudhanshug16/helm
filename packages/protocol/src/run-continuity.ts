@@ -224,11 +224,14 @@ export const RunPlacement = z.object({
    * the message was sent on. A pod that is not listed comes last.
    */
   order: z.array(z.union([z.literal("here"), PodId])).default(["here"]),
+  /** Computers that run no agents: a turn goes past them, also one of a chat that was started there. */
+  off: z.array(PodId).default([]),
 });
 export type RunPlacement = z.infer<typeof RunPlacement>;
+export type RunPlacementInput = z.input<typeof RunPlacement>;
 
-/** A computer that can work on chats, for lists: also one that only the Hub connects, which is no `PodNode` here. */
-export const RunComputer = z.object({ podId: PodId, online: z.boolean() });
+/** A computer for lists: also one that only the Hub connects, which is no `PodNode` here. `off`: it runs no agents. */
+export const RunComputer = z.object({ podId: PodId, online: z.boolean(), off: z.literal(true).optional() });
 export type RunComputer = z.infer<typeof RunComputer>;
 
 /** Whether hold `a` stands above hold `b`: by epoch, then by pod id. */
@@ -437,8 +440,11 @@ export class RunWitness {
   }
 }
 
-/** The first pod of `online` in the owner's order; pods the order does not name come last, by id, so all pods agree. */
-export function pickPod(placement: RunPlacement, online: readonly string[], here?: string): string | undefined {
-  const order = placement.order.map((p) => (p === "here" ? here : p)).filter((p): p is string => !!p);
-  return order.find((p) => online.includes(p)) ?? [...online].sort()[0];
+/**
+ * The first pod of `online` in the owner's order; pods the order does not name come last, by id, so all pods agree.
+ * Undefined when none of them runs agents.
+ */
+export function pickPod({ order, off }: RunPlacement, online: readonly string[], here?: string): string | undefined {
+  const on = online.filter((p) => !off.some((podId) => podId === p));
+  return order.map((p) => (p === "here" ? here : p)).find((p) => !!p && on.includes(p)) ?? [...on].sort()[0];
 }

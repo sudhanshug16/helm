@@ -1115,6 +1115,7 @@ export const MIGRATIONS: readonly Migration[] = [
     name: "runs that move and chats kept on one computer",
     sql: `
       ALTER TABLE agent_runs ADD COLUMN epoch INTEGER NOT NULL DEFAULT 1;
+      ALTER TABLE agent_runs ADD COLUMN stays INTEGER NOT NULL DEFAULT 0;
       ALTER TABLE threads ADD COLUMN pinned_pod_id TEXT;
     `,
   },

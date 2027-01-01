@@ -17,6 +17,7 @@ import {
   RUN_PLACEMENT_SETTING_KEY,
   RunPlacement,
   type RunComputer,
+  type RunPlacementInput,
   type AgentId,
   type AgentRole,
   type AgentRun,
@@ -912,7 +913,7 @@ export class HelmCore {
     return RunPlacement.parse(this.settings.get(RUN_PLACEMENT_SETTING_KEY, {}));
   }
 
-  setRunPlacement(placement: RunPlacement): RunPlacement {
+  setRunPlacement(placement: RunPlacementInput): RunPlacement {
     return this.settings.set(RUN_PLACEMENT_SETTING_KEY, RunPlacement.parse(placement));
   }
 
@@ -933,7 +934,7 @@ export class HelmCore {
     const pinned = thread?.pinnedPodId;
     if (pinned) return pinned;
     const online = this.mesh.listPods().pods.filter((pod) => pod.status !== "offline").map((pod) => pod.id);
-    return pickPod(this.getRunPlacement(), [...new Set([this.podId, ...online])], this.podId) as PodId;
+    return (pickPod(this.getRunPlacement(), [...new Set([this.podId, ...online])], this.podId) ?? this.podId) as PodId;
   }
 
   startRun({ targetPodId, ...input }: StartRunInput): AgentRun {
@@ -958,7 +959,7 @@ export class HelmCore {
    * The run is queued there and `run.started` says so on that pod; for everyone else it is the same run, updated.
    * `before` writes what the run did so far, in the same transaction: whoever sees the move sees that too.
    */
-  moveRun(runId: string, to: { podId: PodId; epoch: number }, before?: () => void): AgentRun {
+  moveRun(runId: string, to: { podId: PodId; epoch: number; stays?: boolean }, before?: () => void): AgentRun {
     return this.atomically(() => {
       before?.();
       const run = this.runs.move(runId, to);

@@ -150,7 +150,8 @@ export function ToolCallGroup({ toolCalls, onLoadDetails }: { toolCalls: ToolCal
 /* Runs                                                                     */
 /* ------------------------------------------------------------------------ */
 
-export function runStatusLabel(run: Pick<AgentRun, "status">, activeToolName?: string): string {
+export function runStatusLabel(run: Pick<AgentRun, "status">, { activeToolName, waitsFor }: { activeToolName?: string; waitsFor?: string } = {}): string {
+  if (waitsFor) return `Waiting for ${waitsFor}`;
   switch (run.status) {
     case "queued": return "Queued";
     case "running": return activeToolName ? `Running ${activeToolName}…` : "Thinking…";
@@ -162,20 +163,20 @@ export function runStatusLabel(run: Pick<AgentRun, "status">, activeToolName?: s
 }
 
 /** Active run status with a live elapsed timer and Stop (`runs.cancel`). */
-export function ActiveRunBar({ run, activeToolName, machineLabel, onCancel, cancelling = false }: {
-  run: AgentRun; activeToolName?: string; machineLabel?: string; onCancel?: () => void; cancelling?: boolean;
+export function ActiveRunBar({ run, activeToolName, waitsFor, machineLabel, onCancel, cancelling = false }: {
+  run: AgentRun; activeToolName?: string; waitsFor?: string; machineLabel?: string; onCancel?: () => void; cancelling?: boolean;
 }) {
   const c = useThemeColors();
   const [mountedAt] = useState(() => Date.now());
   const now = useNow(true);
   const started = run.startedAt ? Date.parse(run.startedAt) : mountedAt;
-  const waiting = run.status === "waiting_input";
+  const waiting = run.status === "waiting_input" || !!waitsFor;
   const tone = waiting ? c.gold : run.status === "queued" ? c.muted : c.accent;
   return (
     <View accessibilityLiveRegion="polite" style={{ flexDirection: "row", alignItems: "center", gap: 10, paddingVertical: 8, paddingHorizontal: 12, borderRadius: 12, borderWidth: 1, borderColor: tone + "55", backgroundColor: c.panel }}>
       <StatusDot color={tone} pulse />
-      <Text numberOfLines={1} style={{ flex: 1, color: c.text, fontSize: 13, fontWeight: "700" }}>{runStatusLabel(run, activeToolName)}</Text>
-      {machineLabel ? <Text numberOfLines={1} style={{ color: c.muted, fontSize: 11, maxWidth: 110 }}>{machineLabel}</Text> : null}
+      <Text numberOfLines={1} style={{ flex: 1, color: c.text, fontSize: 13, fontWeight: "700" }}>{runStatusLabel(run, { activeToolName, waitsFor })}</Text>
+      {machineLabel && !waitsFor ? <Text numberOfLines={1} style={{ color: c.muted, fontSize: 11, maxWidth: 110 }}>{machineLabel}</Text> : null}
       <Text style={{ color: c.muted, fontSize: 12, fontVariant: ["tabular-nums"] }}>{formatElapsed(now - (Number.isFinite(started) ? started : mountedAt))}</Text>
       {onCancel && <Button label={cancelling ? "Stopping…" : "Stop"} size="sm" tone="danger" disabled={cancelling} onPress={onCancel} />}
     </View>

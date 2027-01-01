@@ -222,6 +222,9 @@ test("every pod picks the same one: the owner's order first, then by id", () => 
   const online = ["pod_b", "pod_a"];
   expect(pickPod(RunPlacement.parse({}), online, "pod_b")).toBe("pod_b");
   expect(pickPod(RunPlacement.parse({}), online)).toBe("pod_a");
-  expect(pickPod({ order: ["pod_x" as PodId, "pod_b" as PodId] }, online)).toBe("pod_b");
+  const placement: RunPlacement = { order: ["pod_x" as PodId, "pod_b" as PodId], off: [] };
+  expect(pickPod(placement, online)).toBe("pod_b");
+  expect(pickPod({ ...placement, off: ["pod_b" as PodId] }, online, "pod_b")).toBe("pod_a");
+  expect(pickPod({ ...placement, off: online as PodId[] }, online)).toBeUndefined();
   expect(pickPod(RunPlacement.parse({}), [])).toBeUndefined();
 });

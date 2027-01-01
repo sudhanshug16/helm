@@ -189,6 +189,8 @@ export const AgentRun = z.object({
   /** The pod that works on it now. A run can move to another one, or start again on the same one: then `epoch` grows. */
   podId: PodId,
   epoch: z.number().int().positive().default(1),
+  /** The agent said that it can only go on on `podId`: it waits for that computer, and nobody else takes it. */
+  stays: z.boolean().optional(),
   status: AgentRunStatus,
   model: z.string(),
   inputTokens: z.number().int().nonnegative().default(0),

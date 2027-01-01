@@ -27,14 +27,17 @@ export function runPause(state: Pick<HelmState, "computers" | "connectedPodId" |
   if (state.checkingRuns.includes(run.id)) return { checking: true, text: "Checking with your other computers…", why: "One of them may have gone on with this while this computer slept." };
   if (!podAway(state, run.podId)) return undefined;
   const { label } = podMachineLabel(run.podId, state)!;
+  const text = `Waiting for ${label}`;
+  if (run.stays) return { checking: false, text, why: `The agent needs what is only on ${label}. It goes on there by itself when ${label} is online again. You can write here meanwhile.` };
   const pinned = state.threads.find((thread) => thread.id === run.threadId)?.pinnedPodId === run.podId;
-  return { checking: false, text: `Waiting for ${label}`, why: pinned ? `This chat runs only on ${label}.` : `It goes on when ${label} is back, or on another computer that can do it.` };
+  return { checking: false, text, why: pinned ? `This chat runs only on ${label}.` : `It goes on when ${label} is back, or on another computer that can do it.` };
 }
 
 /** A live run that went on elsewhere and has not said anything there yet. After that, the transcript itself shows where it moved. */
-export function freshMove(run: AgentRun, messages: readonly ThreadMessage[], movedRuns: Record<string, string>): { from: string; to: string } | undefined {
-  if (run.epoch === 1 || isTerminalRunStatus(run.status)) return undefined;
-  const last = messages.findLast((message) => message.runId === run.id && message.authorType === "agent" && message.podId);
-  const from = last ? last.podId : movedRuns[run.id];
-  return from && from !== run.podId ? { from, to: run.podId } : undefined;
+export function freshMove(run: AgentRun, messages: readonly ThreadMessage[], movedRuns: Record<string, string>): { from: string; to: string; back: boolean } | undefined {
+  // One that waits for its computer did not go on yet.
+  if (run.epoch === 1 || isTerminalRunStatus(run.status) || (run.stays && run.status === "queued")) return undefined;
+  const parts = messages.filter((message) => message.runId === run.id && message.authorType === "agent" && message.podId);
+  const from = parts.length ? parts.at(-1)!.podId : movedRuns[run.id];
+  return from && from !== run.podId ? { from, to: run.podId, back: parts.some((message) => message.podId === run.podId) } : undefined;
 }

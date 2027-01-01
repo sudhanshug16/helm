@@ -66,7 +66,7 @@ inBothThemes("Run on", () => {
   const pane = (over: Partial<Parameters<typeof ChatPane>[0]> = {}) => <ChatPane threadId={threadId} composerKey={threadId} role={role} body={<div />} send={async () => {}} {...over} />;
 
   test("lists Auto and every computer, marks the ones that are off, and keeps the chat on the one chosen", async () => {
-    show({ placement: { order: [cloud, "here"] } });
+    show({ placement: { order: [cloud, "here"], off: [] } });
     const calls = fakeTransport({ "threads.setPod": ({ podId }: { podId: PodId | null }) => ({ thread: chat({ pinnedPodId: podId ?? undefined }) }) });
     const { container } = await dom.mount(pane());
     await click(button(container, "Run on: Auto"));
@@ -121,19 +121,35 @@ inBothThemes("Settings: the order of computers", () => {
   const elsewhere = "pod_01E1SEWHERE0000000000000AA" as PodId;
 
   test("moves a computer, saves the whole order, and leaves one it does not know where it was", async () => {
-    show({ placement: { order: ["here", elsewhere, cloud] } });
+    show({ placement: { order: ["here", elsewhere, cloud], off: [] } });
     const calls = fakeTransport({ "runPlacement.set": (params: { placement: RunPlacement }) => params });
     const { container } = await dom.mount(<RunPlacementSettings />);
     expect(order(container)).toEqual(["here", cloud, desk, laptop]);
     expect(text(container, `[data-computer="${desk}"]`)).toContain("Offline");
     await click(button(container, "Move cloud-pod up"));
     expect(order(container)).toEqual([cloud, "here", desk, laptop]);
-    expect(calls).toEqual([{ method: "runPlacement.set", params: { placement: { order: [cloud, "here", elsewhere, desk, laptop] } } }]);
+    expect(calls).toEqual([{ method: "runPlacement.set", params: { placement: { order: [cloud, "here", elsewhere, desk, laptop], off: [] } } }]);
     // Already first.
     await click(button(container, "Move cloud-pod up"));
     expect(calls).toHaveLength(1);
     await click(button(container, "Move The computer you write on down"));
     expect(order(container)).toEqual([cloud, desk, "here", laptop]);
+  });
+
+  test("a computer can be told to run no agents, and is no choice for a chat then", async () => {
+    show({ placement: { order: [cloud, "here"], off: [] } });
+    const calls = fakeTransport({ "runPlacement.set": (params: { placement: RunPlacement }) => params });
+    const { container } = await dom.mount(<><RunPlacementSettings /><RunOnPicker onPick={() => {}} /></>);
+    const toggle = container.querySelector<HTMLInputElement>(`[data-computer="${cloud}"] input`)!;
+    expect(toggle.checked).toBe(true);
+    await click(toggle);
+    expect(calls).toEqual([{ method: "runPlacement.set", params: { placement: { order: [cloud, "here"], off: [cloud] } } }]);
+    await click(button(container, "Run on: Auto"));
+    expect(items(container)).toEqual(["Autonow this machine ✓", "deskOffline", "This machine"]);
+    // One that is kept on it can see why nothing happens.
+    const kept = await dom.mount(<RunOnPicker value={cloud} onPick={() => {}} />);
+    await click(button(kept.container, "Run on: cloud-pod"));
+    expect(items(kept.container)).toContain("cloud-podRuns no agents ✓");
   });
 
   test("a refused change goes back, and an order that did not load is not written over", async () => {
@@ -176,6 +192,24 @@ inBothThemes("What the chat says about computers", () => {
     expect(items(container)).toContain("deskOffline");
   });
 
+  test("a turn that its agent sent back waits for that computer, and the chat says so once it goes on there", async () => {
+    const parts = [message(1, { podId: desk, content: "Sent the letter?" }), message(2, { podId: cloud, content: "We can go on when desk is online again." })];
+    const waits = run({ podId: desk, epoch: 3, stays: true, status: "queued" });
+    show({ runs: [waits], messages: { [threadId]: parts } });
+    const { container } = await dom.mount(<><ThreadMessages threadId={threadId} /><ActiveRunBar threadId={threadId} docked /></>);
+    const lines = () => [...container.querySelectorAll("[data-run-moved]")].map((line) => line.textContent);
+    expect(text(container, "[data-run-pause=waiting]")).toBe("Waiting for desk");
+    expect(container.querySelector("[data-run-pause]")!.getAttribute("title")).toContain("It goes on there by itself when desk is online again.");
+    expect(lines()).toEqual(["Went on on cloud-pod after desk went to sleep. Something may be left over on desk."]);
+    await receive({ type: "run.computers", computers: PODS.map(({ id }) => ({ podId: id, online: true })) });
+    await receive({ type: "run.updated", run: { ...waits, status: "running" } });
+    expect(container.querySelector("[data-run-pause]")).toBeNull();
+    expect(lines().at(-1)).toBe("Back on desk");
+    await receive({ type: "message.created", message: message(3, { podId: desk, content: "It is out." }) });
+    expect(lines()).toHaveLength(2);
+    expect(lines().at(-1)).toBe("Back on desk");
+  });
+
   test("checking after the computer woke up, with a way to go on here, until the pod says it is settled", async () => {
     show({ runs: [run()] });
     const calls = fakeTransport({ "runs.continue_here": () => ({}) });
@@ -216,7 +250,7 @@ inBothThemes("What the chat says about computers", () => {
     for (const hideRoutineTools of [false, true]) {
       const { container, unmount } = await dom.mount(<ThreadMessages threadId={threadId} hideRoutineTools={hideRoutineTools} />);
       const lines = container.querySelectorAll("[data-run-moved]");
-      expect([...lines].map((line) => line.textContent)).toEqual(["Went on on cloud-pod after this machine went to sleep"]);
+      expect([...lines].map((line) => line.textContent)).toEqual(["Went on on cloud-pod after this machine went to sleep. Something may be left over on this machine."]);
       const all = container.textContent!;
       expect(all.indexOf("Looked at flights.")).toBeLessThan(all.indexOf("Went on on"));
       expect(all.indexOf("Went on on")).toBeLessThan(all.indexOf("Booked the hotel."));
@@ -251,7 +285,7 @@ inBothThemes("A run on another computer", () => {
     await receive({ type: "message.delta", threadId, runId, messageId: reply, delta: "Never saved" });
     await receive({ type: "run.updated", run: run({ podId: cloud, epoch: 2, status: "queued" }) });
     expect(container.textContent).not.toContain("Never saved");
-    expect(text(container, "[data-run-moved]")).toBe("Went on on cloud-pod after this machine went to sleep");
+    expect(text(container, "[data-run-moved]")).toBe("Went on on cloud-pod after this machine went to sleep. Something may be left over on this machine.");
     await receive({ type: "message.delta", threadId, runId, messageId: message(2).id, delta: "New work" });
     expect(text(container, "[data-streaming]")).toContain("New work");
     // Once: when the new part is in the transcript, the line stands above that part.

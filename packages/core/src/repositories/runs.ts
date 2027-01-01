@@ -26,6 +26,7 @@ interface RunRow {
   task_id: string | null;
   pod_id: string;
   epoch: number;
+  stays: number;
   status: string;
   model: string;
   input_tokens: number;
@@ -48,6 +49,7 @@ const runFromRow = (r: RunRow): AgentRun =>
     taskId: opt(r.task_id) as TaskId | undefined,
     podId: r.pod_id as PodId,
     epoch: r.epoch,
+    stays: r.stays ? true : undefined,
     status: r.status as AgentRunStatus,
     model: r.model,
     inputTokens: r.input_tokens,
@@ -147,6 +149,7 @@ export class RunRepository {
       task_id: input.taskId ?? null,
       pod_id: input.podId,
       epoch: 1,
+      stays: 0,
       status,
       model: input.model ?? role.modelConfig.model,
       input_tokens: 0,
@@ -185,9 +188,9 @@ export class RunRepository {
 
   /**
    * Give a run to `podId`, or start it again on the pod that has it: it is queued there under the higher `epoch`.
-   * After `MAX_RUN_EPOCH` starts without an end it fails instead.
+   * After `MAX_RUN_EPOCH` starts without an end it fails instead. `stays`: nobody else may take it from that pod.
    */
-  move(id: string, to: { podId: PodId; epoch: number }): AgentRun {
+  move(id: string, { stays = false, ...to }: { podId: PodId; epoch: number; stays?: boolean }): AgentRun {
     return this.ctx.db.tx(() => {
       const run = this.require(id);
       if (isTerminalRunStatus(run.status)) throw conflict(`run ${id} already ${run.status}`);
@@ -195,6 +198,8 @@ export class RunRepository {
       const broken = to.epoch > MAX_RUN_EPOCH;
       return this.write({ id: run.id, ...to }, {
         status: broken ? "failed" : "queued",
+        // What only that computer has stays there, also when it starts again.
+        stays: stays || (run.stays && to.podId === run.podId) ? 1 : 0,
         finished_at: broken ? nowOf(this.ctx) : null,
         error: broken ? `started ${MAX_RUN_EPOCH} times without finishing` : null,
         summary: null,

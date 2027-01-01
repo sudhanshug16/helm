@@ -39,7 +39,7 @@ import { z } from "zod";
 import { abortError, InternalBackendUnavailableError, InternalToolUseError, type InternalCompletionResult, type InternalCompletionUsage } from "../acp/bare-session";
 import { messageOrigins, steeringLine, type PromptCore } from "../acp/prompt";
 import type { RunContinuity } from "../continuity";
-import { goOnNote } from "../continuity/earlier-part";
+import { goOnNote, waitsNote } from "../continuity/earlier-part";
 import { AcpRunner, type AcpRunnerOptions } from "../acp/runner";
 import { hasPromptContent, inlineAttachments, promptImagePaths, withAttachments, type AttachmentResolver } from "../attachments/prompt";
 import { LlmError, type LlmBlock, type LlmMessage, type LlmRouter, type LlmToolDef } from "../llm/router";
@@ -281,6 +281,13 @@ export interface LiveRunSnapshot {
   lastEventAt?: string;
 }
 
+class WentOnElsewhere extends Error {
+  override message = "the run went on elsewhere";
+}
+const wentOnElsewhere = (signal: AbortSignal): Promise<undefined> => new Promise((done) => {
+  signal.addEventListener("abort", () => { if (signal.reason instanceof WentOnElsewhere) done(undefined); }, { once: true });
+});
+
 /**
  * Flagship-first agent loop. Each run hydrates the role's instructions,
  * recent Matter summaries and thread history, then loops model
@@ -400,7 +407,7 @@ export class AgentRuntime {
   drop(runId: string): void {
     if (this.dropping.has(runId)) return;
     const { core } = this.deps;
-    this.states.get(runId)?.abort.abort(new Error("the run went on elsewhere"));
+    this.states.get(runId)?.abort.abort(new WentOnElsewhere());
     this.states.delete(runId);
     this.live.delete(runId);
     const others = this.acp?.sharing(runId) ?? [];
@@ -672,6 +679,7 @@ export class AgentRuntime {
     const running = runs.find((r) => r.status === "running");
     const queued = runs.find((r) => r.status === "queued");
     if (!running) return queued && this.leaveFor(queued, message);
+    this.deps.continuity().stayHere(running.id);
     const state = this.states.get(running.id);
     if (state) {
       state.steer.push(message);
@@ -1050,6 +1058,7 @@ export class AgentRuntime {
       const thread = core.getThread(run.threadId);
       if (!original || !thread) throw new Error("run role or thread no longer exists");
       if (thread.kind === "system_internal") throw new Error("internal threads run only through AgentRuntime.complete()");
+      if (!this.deps.continuity().allow(run, thread)) return;
       const { history, wake } = this.turnHistory(run);
       const role = this.deps.roleHere(routeChat(original, thread, history));
       if (role.modelConfig.model !== run.model) core.runs.setRoutedModel(run.id, role.modelConfig.model);
@@ -1071,7 +1080,8 @@ export class AgentRuntime {
         }
         startedAt = Date.now();
         const latest = this.turnHistory(run).history;
-        const notice = this.deps.cloudWorkspace?.turnNotice();
+        const waiting = this.deps.continuity().waitingBefore(run);
+        const notice = [this.deps.cloudWorkspace?.turnNotice(), waiting && waitsNote(core, waiting)].filter(Boolean).join("\n\n") || undefined;
         for (const m of latest) this.unread.delete(m.id);
         const note = goOnNote(core, run, latest, { synced: !!this.deps.cloudWorkspace?.promptSection(), behind: this.deps.continuity().filesBehind(run.id) });
         if (role.modelConfig.provider === "acp") {
@@ -1485,7 +1495,9 @@ export class AgentRuntime {
       } else {
         live();
         state.inflight = record;
-        const inv = await this.deps.tools.invoke(call.name, call.input, this.ctxFor(state));
+        // A tool that still hangs must not keep the chat from going on here later.
+        const inv = await Promise.race([this.deps.tools.invoke(call.name, call.input, this.ctxFor(state)), wentOnElsewhere(state.abort.signal)]);
+        if (!inv) return "parked";
         if (state.abort.signal.aborted) {
           // Cancelled while the tool ran: record its real outcome for the salvaged message.
           if (inv.status === "ok") Object.assign(record, { status: "succeeded", output: inv.output });
@@ -1547,6 +1559,7 @@ export class AgentRuntime {
       text = "";
     }
     if (text || state.toolCalls.length > 0) this.postReply(state, messageId, text, state.toolCalls);
+    if (this.deps.continuity().handBack(state.run)) return;
     const summary = (reason === "turn_limit" ? text : text.split("\n")[0] ?? "").slice(0, 280);
     core.updateRunStatus(state.run.id, "completed", summary ? { summary } : {});
     this.autoArchive(state, text);

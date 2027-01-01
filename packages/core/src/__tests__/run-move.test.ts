@@ -207,8 +207,8 @@ describe("which computer takes a turn", () => {
       if (!res.ok) throw new Error(res.error.message);
       return res.result as Record<string, any>;
     };
-    expect((await rpc("runPlacement.get")).placement).toEqual({ order: ["here"] });
-    const placement = { order: [b.podId, "here"] };
+    expect((await rpc("runPlacement.get")).placement).toEqual({ order: ["here"], off: [] });
+    const placement = { order: [b.podId, "here"], off: [a.podId] };
     expect((await rpc("runPlacement.set", { placement })).placement).toEqual(placement);
     const { thread } = await rpc("threads.create", { title: "Mine", pinnedPodId: a.podId });
     expect(thread.pinnedPodId).toBe(a.podId);

@@ -7,7 +7,7 @@ import {
 } from "./ThreadPrimitives";
 import { Banner, Button, EmptyState, useUi } from "./ui";
 import { canUseFiles } from "../lib/device-files";
-import { chats, chatSync, errorText, outbox, streamStore, useHelm, useOutbox, usePodNames, useThreadLive, useThreadPin } from "../lib/helm";
+import { chats, chatSync, errorText, outbox, streamStore, useHelm, useOutbox, usePodNames, useRunWaitsFor, useThreadLive, useThreadPin } from "../lib/helm";
 import type { LocalFile, OutboxEntry } from "../lib/outbox";
 import { resolveMobilePodLabel, type LiveStream } from "../lib/stream-store";
 import { useThemeColors } from "../lib/theme";
@@ -40,6 +40,7 @@ export function ThreadConversation({ threadId, roleName, topContent, readOnly = 
   const s = useUi();
   const { pod, connection, pods } = useHelm();
   const podNamesById = usePodNames();
+  const waitsFor = useRunWaitsFor();
   const machineLabelFor = useCallback((podId?: string) => resolveMobilePodLabel(podId, podNamesById, pods), [podNamesById, pods]);
   const live = connection.state === "online";
   const threadLive = useThreadLive(threadId);
@@ -228,7 +229,7 @@ export function ThreadConversation({ threadId, roleName, topContent, readOnly = 
       />
       <View style={{ paddingHorizontal: 12, gap: 8, paddingBottom: activeRun || failedRun || error || !live || readOnly ? 8 : 0 }}>
         {activeRun && (
-          <ActiveRunBar run={activeRun} activeToolName={threadLive.activeToolName} machineLabel={machineLabelFor(activeRun.podId)} cancelling={cancelling} onCancel={() => void cancelRun()} />
+          <ActiveRunBar run={activeRun} activeToolName={threadLive.activeToolName} waitsFor={waitsFor(activeRun)} machineLabel={machineLabelFor(activeRun.podId)} cancelling={cancelling} onCancel={() => void cancelRun()} />
         )}
         {failedRun && (
           <RunFailedBanner run={failedRun} machineLabel={machineLabelFor(failedRun.podId)} retrying={retrying} onRetry={() => void retry()} onDismiss={() => setDismissedRunId(failedRun.id)} />

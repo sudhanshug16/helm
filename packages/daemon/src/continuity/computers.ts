@@ -41,8 +41,9 @@ export class Computers {
     if (JSON.stringify(core.settings.get(key, null)) !== JSON.stringify(own)) core.settings.set(key, own);
   }
 
-  /** The pod has the harness of `role`, and its folder. */
+  /** The owner lets the pod run agents, and it has the harness of `role` and its folder. */
   canRun(podId: string, role: AgentRole): boolean {
+    if (this.deps.core.getRunPlacement().off.some((off) => off === podId)) return false;
     const config = configOn(podId, role);
     if (podId === this.deps.core.podId) return this.deps.canRun(config) && (!config.acpCwd || !!this.folderHere(config.acpCwd));
     const computer = this.computer(podId);

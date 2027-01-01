@@ -132,10 +132,11 @@ function ToolElapsed({ call }: { call: ToolCall }) {
 }
 
 /** The one line that says that a turn changed computers. */
-function RunMovedRow({ from, to }: { from: string; to: string }) {
+function RunMovedRow({ from, to, back }: { from: string; to: string; back: boolean }) {
   const before = usePodMachineLabel(from), after = usePodMachineLabel(to);
-  return <p data-run-moved title={`${before?.title} → ${after?.title}`} className="flex min-w-0 items-center gap-1.5 text-xs text-fg-3">
-    <Laptop size={12} className="shrink-0" /><span className="min-w-0 truncate">Went on on {after?.label} after {before?.label} went to sleep</span></p>;
+  return <p data-run-moved title={`${before?.title} → ${after?.title}`} className="flex min-w-0 items-start gap-1.5 text-xs text-fg-3">
+    <Laptop size={12} className="mt-0.5 shrink-0" /><span className="min-w-0">{back ? `Back on ${after?.label}`
+      : `Went on on ${after?.label} after ${before?.label} went to sleep. Something may be left over on ${before?.label}.`}</span></p>;
 }
 
 /** Called when a disclosure in the transcript was opened, filled or closed, so following the newest reply does not move what is being read. */
@@ -390,7 +391,7 @@ export type TranscriptItem =
   | { kind: "message"; message: ThreadMessage }
   | { kind: "tools"; key: string; anchorIds: string[]; calls: ToolCall[]; sources: ToolCallSource[] }
   /** The turn went on on another computer here. */
-  | { kind: "moved"; key: string; from: string; to: string; createdAt: string };
+  | { kind: "moved"; key: string; from: string; to: string; back: boolean; createdAt: string };
 
 /**
  * Split a sorted message list into conversational messages and grouped tool-call rows placed
@@ -413,12 +414,13 @@ export function groupTranscriptItems(messages: readonly ThreadMessage[]): Transc
     }
     out.push({ kind: "tools", key, anchorIds: anchorId ? [anchorId] : [], calls: [...calls], sources });
   };
-  const podOfRun = new Map<string, string>();
+  /** The computers each run was on, the present one last. */
+  const podsOfRun = new Map<string, string[]>();
   for (const message of messages) {
     if (message.authorType === "agent" && message.runId && message.podId) {
-      const from = podOfRun.get(message.runId);
-      if (from && from !== message.podId) out.push({ kind: "moved", key: `moved:${message.id}`, from, to: message.podId, createdAt: message.createdAt });
-      podOfRun.set(message.runId, message.podId);
+      const pods = podsOfRun.get(message.runId) ?? [], from = pods.at(-1), to: string = message.podId;
+      if (from && from !== to) out.push({ kind: "moved", key: `moved:${message.id}`, from, to, back: pods.includes(to), createdAt: message.createdAt });
+      if (from !== to) podsOfRun.set(message.runId, [...pods, to]);
     }
     const toolOnly = !message.content.trim() && message.attachments.length === 0 && message.toolCalls.length > 0;
     if (toolOnly) {
@@ -1461,7 +1463,7 @@ export function ThreadMessages({
       return <SettledT3Row key={`t3:${item.watch.id}`} watch={item.watch} timestamp={item.createdAt} />;
     }
     const { entry } = item;
-    if (entry.kind === "moved") return <RunMovedRow key={entry.key} from={entry.from} to={entry.to} />;
+    if (entry.kind === "moved") return <RunMovedRow key={entry.key} from={entry.from} to={entry.to} back={entry.back} />;
     if (entry.kind === "tools") {
       const opensTurn = !lastAuthor?.startsWith("agent:");
       if (opensTurn) lastAuthor = AGENT_TURN;

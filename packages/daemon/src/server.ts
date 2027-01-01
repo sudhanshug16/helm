@@ -1,5 +1,6 @@
 import { registerSelfConfigTools } from "./agents/self-config-tools";
 import { registerAutomationAndHubTools } from "./agents/automation-tools";
+import { registerWaitTool } from "./continuity/wait-tool";
 import { mcpServerInventory } from "./agents/mcp-access";
 import { HubClient, redactSecrets } from "./hub/client";
 import { HubEventRouter } from "./hub/event-router";
@@ -695,6 +696,7 @@ export class HelmDaemon {
       discoverAcp: (refresh) => this.discoverAcp(refresh),
       diagnostics: () => this.diagnostics(),
     });
+    registerWaitTool(this.tools, () => this.continuity);
     registerAutomationAndHubTools(this.tools, {
       core: this.core,
       store: this.automationStore,

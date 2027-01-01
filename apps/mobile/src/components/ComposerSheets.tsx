@@ -30,10 +30,10 @@ export function RunOnSheet({ visible, value, onPick, onClose }: {
   return (
     <ModalSheet visible={visible} onClose={onClose} title="Run on">
       <ListRow title="Auto" subtitle="Helm picks the computer, and another one goes on when it sleeps" right={mark(!value)} onPress={() => pick(null)} />
-      {computers.map(({ podId, online }) => (
+      {computers.filter(({ podId, off }) => !off || podId === value).map(({ podId, online, off }) => (
         <ListRow
           key={podId} title={resolveMobilePodLabel(podId, names, pods)!} left={<StatusDot tone={online ? "green" : "neutral"} />}
-          subtitle={online ? undefined : "Offline. The chat waits for this computer."}
+          subtitle={off ? "Runs no agents now. Choose another computer." : online ? undefined : "Offline. The chat waits for this computer."}
           right={mark(value === podId)} onPress={() => pick(podId)}
         />
       ))}

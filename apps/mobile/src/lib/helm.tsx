@@ -1,8 +1,8 @@
-import { useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import type { PropsWithChildren } from "react";
 import { AppState } from "react-native";
 import { useRootNavigationState, useRouter, type Href } from "expo-router";
-import type { PodId, ThreadId, ThreadStatus } from "@helm/protocol";
+import type { AgentRun, PodId, ThreadId, ThreadStatus } from "@helm/protocol";
 import { AndroidBridge } from "./android-bridge";
 import { ChatStore } from "./chat-store";
 import { ChatSync } from "./chat-sync";
@@ -12,7 +12,7 @@ import { openDb } from "./open-db";
 import { ChatOutbox, type OutboxEntry } from "./outbox";
 import { PodClient } from "./pod-client";
 import {
-  HelmStreamStore, useThreadLive as useStoreThreadLive, type Badges, type StreamSnapshot, type ThreadLive,
+  HelmStreamStore, runWaitsFor, useThreadLive as useStoreThreadLive, type Badges, type StreamSnapshot, type ThreadLive,
 } from "./stream-store";
 import { ThemeProvider } from "./theme";
 import { THREAD_LIST_LIMIT } from "./thread-list";
@@ -248,11 +248,19 @@ export function useOutbox(): readonly OutboxEntry[] {
   return useSyncExternalStore(outbox.subscribe, outbox.getEntries, outbox.getEntries);
 }
 
+const getAwayPods = () => streamStore.getSnapshot().awayPods;
 const getPodNames = () => streamStore.getSnapshot().podNamesById;
 
 /** Display names of all known pods (`podId -> name`), kept current by stream summary refreshes. */
 export function usePodNames(): Record<string, string> {
   return useSyncExternalStore(streamStore.subscribe, getPodNames, getPodNames);
+}
+
+/** Says which computer a run waits for, if it is away. */
+export function useRunWaitsFor(): (run: Pick<AgentRun, "podId">) => string | undefined {
+  const away = useSyncExternalStore(streamStore.subscribe, getAwayPods, getAwayPods);
+  const podNamesById = usePodNames();
+  return useCallback((run) => runWaitsFor(run, { awayPods: away, podNamesById }), [away, podNamesById]);
 }
 
 export function useBadges(): Badges {

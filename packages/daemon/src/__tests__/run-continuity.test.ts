@@ -1,6 +1,6 @@
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import { ACP_DEFAULT_ALLOWED_TOOLS, helmAgentTemplate, type AgentRun, type HelmStreamEvent, type MessageId, type ModelConfig, type PodId, type RunCheckpoint, type ThreadMessage } from "@helm/protocol";
-import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
@@ -39,6 +39,13 @@ afterEach(async () => {
 });
 afterAll(() => rmSync(work, { recursive: true, force: true }));
 
+/** Each pod has its own. */
+const cloudFolder = (name: string) => {
+  const dir = join(work, "cloud-folders", name);
+  mkdirSync(dir, { recursive: true });
+  return dir;
+};
+
 interface PodOptions {
   model?: ModelConfig;
   script?: MockScript;
@@ -65,7 +72,8 @@ async function pod(name: string, opts: PodOptions = {}): Promise<TestDaemon> {
     mainAgentModel: opts.model ?? API,
     fetch: guarded,
     runTiming: { ...TIMING, ...opts.timing },
-    env: { PATH: process.env.PATH, HOME: work },
+    // Never the real Cloud folder of whoever runs this.
+    env: { PATH: process.env.PATH, HOME: work, HELM_CLOUD_WORKSPACE_DIR: cloudFolder(name) },
     config: { podName: name, ...(opts.dataDir && { dataDir: opts.dataDir, dbPath: join(opts.dataDir, "helm.db") }) },
   });
   self = t.url;
@@ -164,7 +172,7 @@ describe("a turn goes on on another computer", () => {
     // The new session knows what happened, and what nobody knows.
     const asked = JSON.stringify(cloud.llm.requests.at(-1)!.messages);
     expect(asked.indexOf("Write to Ada")).toBeLessThan(asked.indexOf("Writing to Ada."));
-    for (const part of ['on the computer \\"laptop\\"', "UNKNOWN result", "send_letter to: Ada", "Writing to Ada.", "ask the owner"]) expect(asked).toContain(part);
+    for (const part of ['on the computer \\"laptop\\"', "UNKNOWN result", "send_letter to: Ada", "Writing to Ada.", "helm_wait_for_computer"]) expect(asked).toContain(part);
 
     openLid(laptop);
     tool.finish();
@@ -281,6 +289,110 @@ describe("a turn goes on on another computer", () => {
     await until(() => runOn(cloud, runId)?.status === "completed");
     expect(runOn(cloud, runId)).toMatchObject({ epoch: 1, podId: podId(laptop), summary: "laptop's own ending" });
   }, 20_000);
+
+  test("a chat kept on one computer runs there, also when its last turn still works on another one", async () => {
+    const letters: string[] = [];
+    const [laptop, cloud] = await pair({ script: [{ text: "read it on the laptop" }] }, { script: toolThenText });
+    const tool = slowTool(cloud, letters);
+    const { threadId, runId } = await say(cloud, "Write to Ada");
+    await until(() => letters.length === 1 && runOn(laptop, runId)?.status === "running");
+    await cloud.rpc("threads.setPod", { threadId, podId: podId(laptop) });
+    await until(() => laptop.daemon.core.getThread(threadId)?.pinnedPodId);
+    const { runId: next } = await laptop.rpc("threads.send", { threadId, content: "Read my local file" });
+    await Bun.sleep(700);
+    // It waits for the answer before it, but not on the other computer.
+    expect(runOn(laptop, next)).toMatchObject({ podId: podId(laptop), epoch: 1, status: "queued" });
+    tool.finish();
+    await until(() => runOn(laptop, next)?.status === "completed");
+    expect(runOn(laptop, next)).toMatchObject({ podId: podId(laptop), epoch: 1, summary: "read it on the laptop" });
+    expect(JSON.stringify(laptop.llm.requests.at(-1)!.messages)).toContain("laptop's own ending");
+  }, 20_000);
+
+  test("an agent that cannot know whether a step happened waits for the first computer, and ends the turn there", async () => {
+    const letters: string[] = [];
+    const script: MockScript = (req) => (JSON.stringify(req.messages).includes("You are back on") ? { text: "Ada has it: I looked." } : (toolThenText as Extract<MockScript, Function>)(req, 0));
+    const [laptop, cloud] = await pair({ script }, { script: [
+      { text: "The letter may be out already.", toolCalls: [{ id: "wait-1", name: "helm_wait_for_computer", input: {} }] },
+      { text: "We can go on when laptop is online again." },
+      { text: "It is sunny." },
+    ] });
+    slowTool(laptop, letters);
+    const { threadId, runId } = await say(laptop, "Write to Ada");
+    await until(() => letters.length === 1 && cloud.daemon.continuity.witness.checkpoint(runId)?.steps.some((s) => s.kind === "tool"));
+    await laptop.rpc("power.sleeping");
+    closeLid(laptop);
+
+    await until(() => runOn(cloud, runId)?.epoch === 3);
+    const note = JSON.stringify(cloud.llm.requests[0]!.messages);
+    expect(note).toContain("Something may be left over on");
+    expect(note).toContain("We can go on when laptop is online again.");
+    expect(note).toContain("UNKNOWN");
+    const waits = { podId: podId(laptop), epoch: 3, status: "queued", stays: true } as const;
+    expect(runOn(cloud, runId)).toMatchObject(waits);
+    expect(plain(cloud, threadId).at(-1)).toMatchObject({ pod: podId(cloud), text: "We can go on when laptop is online again." });
+
+    // The chat is not stuck meanwhile, and nobody takes the turn again.
+    const other = await cloud.rpc("threads.send", { threadId, content: "And the weather?" });
+    await until(() => runOn(cloud, other.runId)?.status === "completed");
+    expect(runOn(cloud, other.runId)).toMatchObject({ podId: podId(cloud), summary: "It is sunny." });
+    expect(cloud.llm.requests.at(-1)!.system).toContain('waits for the computer "laptop"');
+    await Bun.sleep(2 * TIMING.silentMs);
+    expect(runOn(cloud, runId)).toMatchObject(waits);
+
+    cutOff.clear();
+    await laptop.rpc("power.woke");
+    await until(() => runOn(cloud, runId)?.status === "completed");
+    expect(runOn(cloud, runId)).toMatchObject({ podId: podId(laptop), epoch: 3, summary: "Ada has it: I looked." });
+    await until(() => inSync(laptop, cloud));
+    expect(plain(laptop, threadId)).toEqual(plain(cloud, threadId));
+    expect(plain(laptop, threadId).filter((m) => m.by === "agent").map((m) => m.text).filter(Boolean))
+      .toEqual(["Writing to Ada.", "The letter may be out already.", "We can go on when laptop is online again.", "It is sunny.", "Ada has it: I looked."]);
+    expect(letters).toEqual(["Ada"]);
+    const back = JSON.stringify(laptop.llm.requests.at(-1)!.messages);
+    expect(back).toContain("until it had to wait for what is only here");
+    expect(back).not.toContain("helm_wait_for_computer");
+  }, 30_000);
+
+  test("a turn that came from nowhere has no computer to wait for", async () => {
+    const t = await pod("laptop", { script: [{ text: "", toolCalls: [{ id: "wait-1", name: "helm_wait_for_computer", input: {} }] }, { text: "done" }] });
+    const { threadId, runId } = await say(t, "Hi");
+    await until(() => runOn(t, runId)?.status === "completed");
+    expect(transcript(t, threadId).flatMap((m) => m.toolCalls)).toMatchObject([{ status: "failed", error: expect.stringContaining("none to wait for") }]);
+  });
+
+  test("a computer that runs no agents takes no turn: not a new one, not a moved one, and not one kept on it", async () => {
+    const letters: string[] = [];
+    const [laptop, cloud] = await pair({ script: toolThenText }, { script: [{ text: "from the cloud" }] });
+    slowTool(laptop, letters);
+    const off = async (...pods: TestDaemon[]) => {
+      laptop.daemon.core.setRunPlacement({ order: ["here"], off: pods.map(podId) });
+      await until(() => cloud.daemon.core.getRunPlacement().off.length === pods.length);
+    };
+    await until(() => laptop.daemon.core.settings.get(`run_pod.${podId(cloud)}`, null));
+    await off(laptop);
+    expect(laptop.daemon.core.listPods().computers.find((c) => c.podId === podId(laptop))).toMatchObject({ online: true, off: true });
+    const first = await say(laptop, "Hello");
+    await until(() => runOn(laptop, first.runId)?.status === "completed");
+    expect(runOn(laptop, first.runId)).toMatchObject({ podId: podId(cloud), summary: "from the cloud" });
+    const kept = await say(laptop, "Hello", { pinnedPodId: podId(laptop) });
+    await until(() => runOn(laptop, kept.runId)?.status === "failed");
+    expect(runOn(laptop, kept.runId)!.error).toContain("runs no agents");
+    // Named by whoever started it: it goes on to the next one.
+    const named = await laptop.rpc("threads.send", { threadId: laptop.daemon.core.createThread({ title: "Named" }).id, content: "Hi", targetPodId: podId(laptop) });
+    await until(() => runOn(laptop, named.runId)?.status === "completed");
+    expect(runOn(laptop, named.runId)).toMatchObject({ podId: podId(cloud), epoch: 2 });
+
+    await off(cloud);
+    const { runId } = await say(laptop, "Write to Ada");
+    await until(() => letters.length === 1 && cloud.daemon.continuity.witness.checkpoint(runId)?.steps.length);
+    await laptop.rpc("power.sleeping");
+    closeLid(laptop);
+    await Bun.sleep(1_000);
+    expect(runOn(cloud, runId)).toMatchObject({ podId: podId(laptop), epoch: 1 });
+    // A chat started on a computer that runs none waits for one that does.
+    const later = await say(cloud, "Anybody?");
+    expect(runOn(cloud, later.runId)).toMatchObject({ podId: podId(laptop), status: "queued" });
+  }, 30_000);
 
   test("a turn cancelled while its computer sleeps moves nowhere, and stops there", async () => {
     const file = join(work, "cancelled");

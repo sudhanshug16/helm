@@ -1,6 +1,6 @@
 import { useMemo, useSyncExternalStore } from "react";
 import {
-  REPLICATION_EVENT_LIMIT, type AgentRun, type HelmStreamEvent, type SecretRequest, type Thread, type ThreadStatus, type ToolCall,
+  REPLICATION_EVENT_LIMIT, type AgentRun, type HelmStreamEvent, type RunComputer, type SecretRequest, type Thread, type ThreadStatus, type ToolCall,
 } from "@helm/protocol";
 import type { PodClient } from "./pod-client";
 import { THREAD_LIST_LIMIT, applyThread, countUnread, type ThreadList } from "./thread-list";
@@ -41,6 +41,8 @@ export interface StreamSnapshot {
   badges: Badges;
   /** Display names for known pods (`mesh.pods.list`), kept stable across ticks unless changed. */
   podNamesById: Record<string, string>;
+  /** Computers that are off or asleep: a run on one of them waits. */
+  awayPods: readonly string[];
   summaryAt?: number;
 }
 
@@ -137,7 +139,7 @@ export class HelmStreamStore {
       // Whether a run still goes on, only the pod knows.
       lastRunByThread: Object.fromEntries((saved?.runs ?? []).filter((run) => !isActiveRun(run)).map((run) => [run.threadId, run])),
       pendingSecrets: [], threads: active ? { active } : {},
-      badges: active ? { ...emptyBadges, unreadThreads: countUnread(active) } : emptyBadges, podNamesById: {},
+      badges: active ? { ...emptyBadges, unreadThreads: countUnread(active) } : emptyBadges, podNamesById: {}, awayPods: [],
     };
   }
 
@@ -268,6 +270,9 @@ export class HelmStreamStore {
         if (known?.id !== event.run.id || known.status !== event.run.status) this.scheduleRefresh();
         return;
       }
+      case "run.computers":
+        this.set(withComputers(state, event.computers));
+        return;
       case "secret_request.created":
       case "secret_request.resolved": {
         const request = event.request;
@@ -526,6 +531,7 @@ export class HelmStreamStore {
       const keys = Object.keys(nextNames);
       const unchanged = keys.length === Object.keys(prev).length && keys.every((k) => prev[k] === nextNames[k]);
       if (!unchanged) state = { ...state, podNamesById: nextNames };
+      state = withComputers(state, meshPods.value.computers ?? []);
     }
     this.set(withBadges({ ...state, summaryAt: Date.now() }));
   }
@@ -611,6 +617,15 @@ export function useThreadLive(store: HelmStreamStore, threadId: string | undefin
 export function useBadges(store: HelmStreamStore): Badges {
   return useStreamSnapshot(store).badges;
 }
+
+function withComputers(state: StreamSnapshot, computers: readonly RunComputer[]): StreamSnapshot {
+  const awayPods = computers.filter((computer) => !computer.online).map((computer) => computer.podId);
+  return awayPods.join() === state.awayPods.join() ? state : { ...state, awayPods };
+}
+
+/** The computer that this run waits for, if it is away. */
+export const runWaitsFor = (run: Pick<AgentRun, "podId">, { awayPods, podNamesById }: Pick<StreamSnapshot, "awayPods" | "podNamesById">): string | undefined =>
+  awayPods.includes(run.podId) ? resolveMobilePodLabel(run.podId, podNamesById) : undefined;
 
 /** Resolve a `podId` to a display name on Mobile (phones never run `helmd`, so always show the machine name). */
 export function resolveMobilePodLabel(

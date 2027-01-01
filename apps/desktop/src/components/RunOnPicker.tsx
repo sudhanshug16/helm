@@ -18,13 +18,14 @@ export function RunOnPicker({ value, onPick, disabled = false }: { value?: PodId
   useDismiss(root, open, setOpen);
   if (state.computers.length < 2 && !value) return null;
 
-  const known = [...new Set([...state.computers.map((computer) => computer.podId), ...(value ? [value] : [])])];
+  const off = (podId: PodId) => placement.off.includes(podId);
+  const known = [...new Set([...state.computers.map((computer) => computer.podId).filter((podId) => !off(podId)), ...(value ? [value] : [])])];
   const computers = computerOrder(placement, known).filter((id): id is PodId => id !== "here" && known.includes(id));
   const inText = (podId: string) => podMachineLabel(podId, state)!.label;
   const away = (podId: PodId) => podAway(state, podId);
   const next = pickPod(placement, computers.filter((podId) => !away(podId)), connectedPodId);
   const label = value ? computerName(value, state) : "Auto";
-  const waits = value && `This chat runs only on ${inText(value)}. When that computer sleeps, the chat waits for it.`;
+  const waits = value && (off(value) ? `${inText(value)} runs no agents now. Choose another computer, or change that in Settings.` : `This chat runs only on ${inText(value)}. When that computer sleeps, the chat waits for it.`);
   const pick = (podId: PodId | undefined) => {
     setOpen(false);
     if (podId !== value) void saving.run(async () => { await onPick(podId); });
@@ -54,7 +55,7 @@ export function RunOnPicker({ value, onPick, disabled = false }: { value?: PodId
       className="absolute right-2 bottom-12 z-40 flex w-[264px] max-w-[calc(100%-16px)] flex-col gap-0.5 rounded-xl border border-line-2 bg-raised p-1.5 shadow-pop animate-pop-in">
       <p className="px-2 pt-1 pb-1.5 text-2xs text-fg-3">Run on</p>
       {row(undefined, "Auto", next && `now ${inText(next)}`)}
-      {computers.map((podId) => row(podId, computerName(podId, state), away(podId) ? "Offline" : undefined))}
+      {computers.map((podId) => row(podId, computerName(podId, state), off(podId) ? "Runs no agents" : away(podId) ? "Offline" : undefined))}
       <p className="mt-1 border-t border-line px-2 pt-2 pb-1 text-2xs leading-relaxed text-fg-3">
         {waits || <>Another computer goes on when this one sleeps. <button type="button" className="text-fg-2 underline-offset-2 hover:text-fg hover:underline"
           onClick={() => { setOpen(false); state.openSettings("pods"); }}>Change the order</button></>}

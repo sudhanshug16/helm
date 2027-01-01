@@ -6,7 +6,7 @@ import type { AgentRole, Thread, ThreadId } from "@helm/protocol";
 import { runStatusLabel } from "../../src/components/ThreadPrimitives";
 import { ThreadConversation } from "../../src/components/ThreadConversation";
 import { BackHeader, EmptyState, ListRow, ModalSheet, StatusDot } from "../../src/components/ui";
-import { VOICE_ROUTE, chats, errorText, useHelm, useThreadLive } from "../../src/lib/helm";
+import { VOICE_ROUTE, chats, errorText, useHelm, useRunWaitsFor, useThreadLive } from "../../src/lib/helm";
 import { useThemeColors } from "../../src/lib/theme";
 import { watchThread } from "../../src/lib/thread-watch";
 
@@ -20,6 +20,7 @@ export default function ThreadScreen() {
   const router = useRouter();
   const c = useThemeColors();
   const { pod, connection } = useHelm();
+  const waitsFor = useRunWaitsFor();
   const live = connection.state === "online";
   const threadLive = useThreadLive(threadId);
   const [thread, setThread] = useState<Thread | undefined>(() => chats.thread(threadId));
@@ -41,7 +42,7 @@ export default function ThreadScreen() {
   const roleName = role?.name;
   const title = thread?.title?.trim() || (roleName ? `${roleName} · New chat` : "Chat");
   const run = threadLive.activeRun;
-  const subtitle = [roleName, run ? runStatusLabel(run, threadLive.activeToolName) : undefined, thread?.status === "archived" ? "Archived" : undefined]
+  const subtitle = [roleName, run ? runStatusLabel(run, { activeToolName: threadLive.activeToolName, waitsFor: waitsFor(run) }) : undefined, thread?.status === "archived" ? "Archived" : undefined]
     .filter(Boolean).join(" · ");
 
   async function toggleArchive() {

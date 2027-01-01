@@ -1,7 +1,7 @@
 import { expect, test } from "bun:test";
-import { REPLICATION_EVENT_LIMIT, type HelmStreamEvent, type Thread } from "@helm/protocol";
+import { REPLICATION_EVENT_LIMIT, type HelmStreamEvent, type PodId, type Thread } from "@helm/protocol";
 import { messageFixture, now, runFixture, secretFixture, taskFixture, threadFixture, toolCallFixture } from "./helpers/fixtures";
-import { HelmStreamStore, resolveMobilePodLabel, selectThreadLive, threadLiveReader, type StreamPod } from "../lib/stream-store";
+import { HelmStreamStore, resolveMobilePodLabel, runWaitsFor, selectThreadLive, threadLiveReader, type StreamPod } from "../lib/stream-store";
 
 type Snapshot = ReturnType<StreamPod["getSnapshot"]>;
 
@@ -570,6 +570,7 @@ test("summary refresh learns pod names from mesh.pods.list and resolves machine 
     "mesh.pods.list": () => ({
       pods: [{ id: "pod_01MAC", name: "sudhanshu-mba.local" }],
       podNames: { pod_01CLOUD: "cloud-pod" },
+      computers: [{ podId: "pod_01MAC", online: false }, { podId: "pod_01CLOUD", online: true }],
     }),
   });
   const store = new HelmStreamStore(pod, 5);
@@ -582,5 +583,11 @@ test("summary refresh learns pod names from mesh.pods.list and resolves machine 
   expect(resolveMobilePodLabel("pod_01SAVED", names, [{ podId: "pod_01SAVED", name: "debian-vm" }])).toBe("debian-vm");
   expect(resolveMobilePodLabel("pod_01UNKNOWN999999999", names)).toBe("pod_01UNKNOW…");
   expect(resolveMobilePodLabel(undefined, names)).toBeUndefined();
+  // A run on a computer that is away waits for it, until the pod says that it is back.
+  const waitsFor = (podId: string) => runWaitsFor({ podId: podId as PodId }, store.getSnapshot());
+  expect(waitsFor("pod_01MAC")).toBe("sudhanshu-mba.local");
+  expect(waitsFor("pod_01CLOUD")).toBeUndefined();
+  store.handle({ type: "run.computers", computers: [{ podId: "pod_01MAC" as PodId, online: true }] });
+  expect(waitsFor("pod_01MAC")).toBeUndefined();
   store.stop();
 });
