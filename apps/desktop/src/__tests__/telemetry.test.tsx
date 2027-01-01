@@ -1,77 +1,10 @@
-import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { describe, expect, test } from "bun:test";
 import { renderToStaticMarkup } from "react-dom/server";
 import { REDACTED, createEventRateLimiter } from "@helm/protocol";
-import { TELEMETRY_FILE, TelemetryController, readTelemetryPref, writeTelemetryPref } from "../../electron/telemetry";
 import { ErrorBoundary, ErrorRecoveryScreen, errorSummary } from "../components/ErrorBoundary";
-import type { DesktopTelemetryStatus } from "../lib/desktop-bridge";
+import type { DesktopTelemetryStatus } from "../lib/helm-app";
 import { rendererSentryOptions } from "../lib/sentry";
 import { CrashReportingSettings, telemetryBadge } from "../views/SettingsGeneral";
-
-const DSN = "https://pub@o1.ingest.sentry.io/7";
-const dirs: string[] = [];
-const tempDir = () => { const dir = mkdtempSync(join(tmpdir(), "helm-telemetry-")); dirs.push(dir); return dir; };
-afterEach(() => { for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true }); });
-
-const controller = (dir: string, dsn: string | undefined = DSN, onActivate?: () => void) =>
-  new TelemetryController({ userDataDir: dir, dsn, release: "helm@1.2.3", environment: "production", ...(onActivate ? { onActivate } : {}) });
-
-describe("telemetry preference (userData/telemetry.json)", () => {
-  test("defaults to on, persists off, and survives a restart", () => {
-    const dir = tempDir();
-    expect(readTelemetryPref(dir)).toBeUndefined();
-    const first = controller(dir);
-    expect(first.status()).toEqual({ configured: true, enabled: true, active: true, environment: "production", release: "helm@1.2.3" });
-    expect(first.setEnabled(false)).toMatchObject({ enabled: false, active: false });
-    expect(JSON.parse(readFileSync(join(dir, TELEMETRY_FILE), "utf8")).enabled).toBe(false);
-    const restarted = controller(dir);
-    expect(restarted.enabled).toBe(false);
-    expect(restarted.active).toBe(false);
-  });
-
-  test("is never active without a DSN, even when enabled", () => {
-    const dir = tempDir();
-    const ctrl = controller(dir, "");
-    expect(ctrl.status()).toMatchObject({ configured: false, enabled: true, active: false });
-  });
-
-  test("ignores a corrupt preference file", () => {
-    const dir = tempDir();
-    writeFileSync(join(dir, TELEMETRY_FILE), "{not json");
-    expect(readTelemetryPref(dir)).toBeUndefined();
-    writeTelemetryPref(dir, true);
-    expect(readTelemetryPref(dir)).toBe(true);
-    expect(existsSync(join(dir, `${TELEMETRY_FILE}.${process.pid}.tmp`))).toBe(false);
-  });
-
-  test("re-enabling mid-session lazily activates the SDK once", () => {
-    const dir = tempDir();
-    writeTelemetryPref(dir, false);
-    let activations = 0;
-    const ctrl = controller(dir, DSN, () => { activations += 1; });
-    ctrl.setEnabled(true);
-    ctrl.setEnabled(true);
-    expect(activations).toBe(1);
-  });
-
-  test("sidecar env forwards the DSN only while active, else forces HELM_TELEMETRY=0", () => {
-    const dir = tempDir();
-    const ctrl = controller(dir);
-    expect(ctrl.sidecarEnv()).toEqual({ HELM_SENTRY_DSN: DSN, HELM_TELEMETRY: "1" });
-    ctrl.setEnabled(false);
-    expect(ctrl.sidecarEnv()).toEqual({ HELM_TELEMETRY: "0" });
-    expect(controller(tempDir(), "").sidecarEnv()).toEqual({ HELM_TELEMETRY: "0" });
-  });
-
-  test("main starts Sentry before the app is ready", () => {
-    const root = join(import.meta.dir, "../..");
-    const main = readFileSync(join(root, "electron/main.ts"), "utf8");
-    expect(main.indexOf("initMainSentry()")).toBeGreaterThan(-1);
-    expect(main.indexOf("initMainSentry()")).toBeLessThan(main.indexOf("app.whenReady()"));
-  });
-});
 
 describe("renderer Sentry options", () => {
   const event = () => ({
@@ -108,22 +41,6 @@ describe("renderer Sentry options", () => {
     expect(options.beforeBreadcrumb({ category: "console" })).toBeNull();
     expect(options.beforeBreadcrumb({ category: "ui.click" })).toBeNull();
     expect(options.beforeBreadcrumb({ category: "fetch" })).toEqual({ category: "fetch" });
-  });
-});
-
-describe("main bundle build", () => {
-  test("bakes HELM_SENTRY_DSN / HELM_BACKEND_SENTRY_DSN and strips Bun's debug id so sentry-cli can inject one", async () => {
-    const { mainBuildDefines, stripBunDebugId } = await import("../../scripts/build-electron-main");
-    expect(mainBuildDefines({})).toEqual({ __HELM_SENTRY_DSN__: '""', __HELM_BACKEND_SENTRY_DSN__: '""' });
-    expect(mainBuildDefines({
-      HELM_SENTRY_DSN: " https://k@o1.ingest.sentry.io/2 ",
-      HELM_BACKEND_SENTRY_DSN: " https://b@o1.ingest.sentry.io/3 ",
-    })).toEqual({
-      __HELM_SENTRY_DSN__: '"https://k@o1.ingest.sentry.io/2"',
-      __HELM_BACKEND_SENTRY_DSN__: '"https://b@o1.ingest.sentry.io/3"',
-    });
-    expect(stripBunDebugId("code();\n\n//# debugId=6E0A7EC6B68C26FE64756E2164756E21\n")).toBe("code();\n\n");
-    expect(stripBunDebugId("code();\n")).toBe("code();\n");
   });
 });
 

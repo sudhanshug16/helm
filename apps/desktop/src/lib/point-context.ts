@@ -1,3 +1,4 @@
+import { dictationShortcut } from "@helm/protocol";
 import { create } from "zustand";
 
 /**
@@ -5,9 +6,12 @@ import { create } from "zustand";
  * carries it to the agent. The question stays first; the block follows with the source app,
  * the element's role + text, surrounding context and a screenshot path. `ThreadMessages`
  * folds the block into a "Pointed at …" / "Viewing …" chip, like `<helm_view_context>`.
- *
- * Shared by the Electron main process (`electron/screen-point.ts`) and the renderer.
  */
+
+/** The Dictate & Paste hotkey, which Ask Helm must not reuse. */
+export function reservedHotkeys(dictation: { enabled?: boolean; shortcut?: string } | undefined, platform: string): Array<{ label: string; shortcut: string }> {
+  return dictation?.enabled ? [{ label: "Dictate & Paste", shortcut: dictationShortcut(dictation, platform) }] : [];
+}
 
 export interface PointRect { x: number; y: number; width: number; height: number }
 

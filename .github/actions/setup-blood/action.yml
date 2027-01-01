@@ -1,5 +1,5 @@
 name: Set up Blood
-description: The compiler of the small desktop app, in the one version that apps/mac/package.blood names, and the packages it uses (macOS arm64 and Linux x64/arm64).
+description: The compiler of the Helm desktop app, in the one version that apps/mac/package.blood names, and the packages it uses (macOS arm64 and Linux x64/arm64).
 runs:
   using: composite
   steps:

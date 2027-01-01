@@ -1,12 +1,9 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
 import { DIAG_LOG_CAP_NOTE, type DiagLogEntry, type PodDiagnosticsBundle } from "@helm/protocol";
 import { IssueReportModal } from "../components/IssueReportModal";
 import { DiagnosticsSection, diagnosticsIssueContext } from "../components/DiagnosticsSection";
-import type { DesktopDiagnosticsBundle } from "../lib/desktop-bridge";
+import type { DesktopDiagnosticsBundle } from "../lib/helm-app";
 import { buildDiagnosticsReport, collectDiagnosticsBundle, formatDiagnosticsBundle, type DiagnosticsBundleParts } from "../lib/diagnostics-bundle";
 import { useDeveloperMode } from "../lib/dev-mode";
 import type { CallSystemFn } from "../lib/helm-client";
@@ -14,20 +11,15 @@ import { attachmentCandidates, buildIssueInput } from "../lib/automations";
 import { installRendererDiagnostics, noteDiagnostic, rendererDiagnosticEntries, resetRendererDiagnostics } from "../lib/renderer-diagnostics";
 import { GeneralSettings } from "../views/SettingsGeneral";
 import { useHelmStore, type HelmState } from "../store/useHelmStore";
-import { buildDesktopDiagnostics, diag, diagTail, initDiagnostics, resetDiagnosticsForTests, urlSummary } from "../../electron/diagnostics";
-import { stderrErrorLines } from "../../electron/sidecar";
 import { restoreServerState } from "./helpers/store";
 
 const serverState = useHelmStore.getInitialState();
 const initial: HelmState = { ...serverState };
-const dirs: string[] = [];
 afterEach(() => {
   restoreServerState(serverState, initial);
   useHelmStore.setState(initial, true);
   resetRendererDiagnostics();
-  resetDiagnosticsForTests();
   useDeveloperMode.getState().resetForTests();
-  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true });
 });
 const noop = () => {};
 
@@ -159,35 +151,6 @@ describe("renderer diagnostics ring", () => {
     expect(entries).toHaveLength(100);
     expect(entries.at(-1)).toMatchObject({ msg: "note 149", data: { transcript: "[redacted 5 chars]" } });
     expect(installRendererDiagnostics(undefined)()).toBeUndefined();
-  });
-});
-
-describe("electron main diagnostics", () => {
-  test("memory before init, flushed to <userData>/logs/main.jsonl, redacted bundle", () => {
-    diag.info("app", "early entry before userData is known");
-    const userData = mkdtempSync(join(tmpdir(), "helm-userdata-"));
-    dirs.push(userData);
-    const dir = initDiagnostics(userData);
-    expect(dir).toBe(join(userData, "logs"));
-    diag.warn("browser", "link routed", { url: urlSummary("https://mail.example.com/inbox?auth=123#x"), decision: "browser-tab" });
-    diag.info("dictation", "recording stopped", { durationMs: 2100, audioBytes: 33_000, transcript: "dear diary", clipboard: "secret" });
-    const raw = readFileSync(join(dir, "main.jsonl"), "utf8");
-    expect(raw).toContain("early entry before userData is known");
-    expect(raw).toContain('"url":"https://mail.example.com"');
-    expect(raw).not.toMatch(/auth=123|dear diary|"secret"/);
-    expect(existsSync(join(dir, "main.prev.jsonl"))).toBe(false);
-
-    const bundle = buildDesktopDiagnostics({ appVersion: "1.0.0", electronVersion: "45.0.0", platform: "linux", arch: "x64", osPermissions: null });
-    expect(bundle.mainEntries.map((e) => e.msg)).toEqual(["early entry before userData is known", "link routed", "recording stopped"]);
-    expect(bundle).toMatchObject({ appVersion: "1.0.0", electronVersion: "45.0.0", platform: "linux", arch: "x64", osPermissions: null });
-    expect(diagTail(1)[0]?.data).toEqual({ durationMs: 2100, audioBytes: 33_000, transcript: "[redacted 10 chars]", clipboard: "[redacted 6 chars]" });
-    expect(urlSummary("not a url")).toBe("(invalid url)");
-  });
-
-  test("sidecar stderr filter keeps only error-looking lines", () => {
-    const tail = ['{"lvl":"info","msg":"ok"}', '{"lvl":"error","msg":"bind failed"}', "listen EADDRINUSE 127.0.0.1:4242", "plain line"].join("\n");
-    expect(stderrErrorLines(tail)).toEqual(['{"lvl":"error","msg":"bind failed"}', "listen EADDRINUSE 127.0.0.1:4242"]);
-    expect(stderrErrorLines(undefined)).toEqual([]);
   });
 });
 

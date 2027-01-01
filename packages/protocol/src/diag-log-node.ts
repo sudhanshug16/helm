@@ -1,7 +1,7 @@
 /**
  * Node / Bun file adapter for {@link RotatingDiagLog}. Deliberately not
  * re-exported from `@helm/protocol` (the browser bundle must stay `fs`-free):
- * import it as `@helm/protocol/diag-log-node` from helmd or Electron main.
+ * import it as `@helm/protocol/diag-log-node` from helmd.
  */
 import { appendFileSync, closeSync, fstatSync, mkdirSync, openSync, readSync, renameSync, statSync } from "node:fs";
 import { join } from "node:path";

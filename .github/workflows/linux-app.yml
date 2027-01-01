@@ -1,7 +1,7 @@
 name: Linux app
 
-# The Linux app without Electron (apps/mac with native/linux). Packaged under the normal Helm_<version>_amd64 names,
-# ready to take the place of Electron in release.yml once complete. Not part of CI yet: holds nothing up.
+# Helm's Linux app (apps/mac with native/linux), written in Blood. Separate from CI so cross-platform checks stay fast;
+# release.yml tests, builds, verifies, and checks handover for amd64 and arm64 before publishing.
 on:
   push:
     branches: [master]
@@ -19,12 +19,23 @@ permissions:
 
 env:
   BUN_VERSION: "1.4.3"
-  ELECTRON_SKIP_BINARY_DOWNLOAD: "1"
 
 jobs:
   linux-app:
-    name: Test and build (x64)
-    runs-on: ubuntu-latest
+    name: Test and build (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            target: x64
+            appimage_arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            target: arm64
+            appimage_arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 25
     env:
       HELM_BUILD_VERSION: 0.0.0-ci
@@ -35,7 +46,7 @@ jobs:
         with:
           bun-version: ${{ env.BUN_VERSION }}
 
-      - name: Install Linux build and D-Bus dependencies
+      - name: Install Linux build and runtime check dependencies
         run: |
           sudo apt-get update -qq
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
@@ -54,10 +65,10 @@ jobs:
         run: bun install --frozen-lockfile --filter @helm/desktop --filter @helm/daemon
 
       - name: Compile helmd and build its pages
-        run: apps/mac/scripts/prepare-linux.sh --arch amd64
+        run: apps/mac/scripts/prepare-linux.sh --arch ${{ matrix.arch }}
 
       - name: Build AppImage and .deb
-        run: apps/mac/scripts/build-linux.sh --release --version "$HELM_BUILD_VERSION" --arch amd64 --appimage --deb
+        run: apps/mac/scripts/build-linux.sh --release --version "$HELM_BUILD_VERSION" --arch ${{ matrix.arch }} --appimage --deb
 
       - name: Run private D-Bus, Wayland (sway), and Step 5 portal/dictation/recording tests
         run: |
@@ -65,8 +76,8 @@ jobs:
           bun apps/mac/scripts/try-wayland-linux.ts
           bun apps/mac/scripts/try-step5-linux.ts
 
-      - name: Verify packages and v0.2.25 Electron handover
+      - name: Verify packages and v0.2.25 handover
         run: |
-          apps/mac/scripts/verify-linux.sh "apps/mac/build/linux/Helm_${HELM_BUILD_VERSION}_amd64.AppImage" "$HELM_BUILD_VERSION" amd64
-          apps/mac/scripts/verify-linux.sh "apps/mac/build/linux/Helm_${HELM_BUILD_VERSION}_amd64.deb" "$HELM_BUILD_VERSION" amd64
-          bun apps/mac/scripts/try-handover-linux.ts "apps/mac/build/linux/Helm_${HELM_BUILD_VERSION}_amd64.AppImage" "apps/mac/build/linux/Helm_${HELM_BUILD_VERSION}_amd64.deb" "$HELM_BUILD_VERSION"
+          apps/mac/scripts/verify-linux.sh "apps/mac/build/linux/Helm_${HELM_BUILD_VERSION}_${{ matrix.appimage_arch }}.AppImage" "$HELM_BUILD_VERSION" ${{ matrix.arch }}
+          apps/mac/scripts/verify-linux.sh "apps/mac/build/linux/Helm_${HELM_BUILD_VERSION}_${{ matrix.arch }}.deb" "$HELM_BUILD_VERSION" ${{ matrix.arch }}
+          bun apps/mac/scripts/try-handover-linux.ts "apps/mac/build/linux/Helm_${HELM_BUILD_VERSION}_${{ matrix.appimage_arch }}.AppImage" "apps/mac/build/linux/Helm_${HELM_BUILD_VERSION}_${{ matrix.arch }}.deb" "$HELM_BUILD_VERSION"

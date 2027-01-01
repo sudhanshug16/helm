@@ -4,7 +4,7 @@
 #   scripts/build-linux.sh [--release] [--version X.Y.Z] [--arch amd64|arm64] [--resources DIR | --bare] [--appimage] [--deb]
 #
 # Without --release it builds a test copy (dev.helm.linux.test) with its own port and folders.
-# Release artifact names match release-client.ts and electron-builder.yml directly (replaces Electron when ready):
+# Release artifact names match release-client.ts and release.yml:
 #   Helm_<version>_amd64.AppImage · Helm_<version>_amd64.deb
 #   Helm_<version>_aarch64.AppImage · Helm_<version>_arm64.deb
 set -euo pipefail
@@ -114,7 +114,34 @@ if [ $make_appimage = 1 ]; then
   cat > "$appdir/AppRun" <<'EOF'
 #!/bin/sh
 HERE="$(dirname "$(readlink -f "$0")")"
-exec "$HERE/usr/bin/helm" "$@"
+BIN="$HERE/usr/bin/helm"
+if command -v ldd >/dev/null 2>&1; then
+  missing="$(ldd "$BIN" 2>/dev/null | awk '/=> not found/ { print "  - " $1 }')"
+  if [ -n "$missing" ]; then
+    msg="Helm cannot start because required Linux libraries are missing:
+$missing
+
+Install the required packages for your distribution:
+  Debian / Ubuntu:
+    sudo apt install libgtk-4-1 libgtk4-layer-shell0 libdbus-1-3 libcurl4 libx11-6 pipewire-bin ffmpeg wtype wl-clipboard grim
+  Fedora:
+    sudo dnf install gtk4 gtk4-layer-shell dbus-libs libcurl libX11 pipewire-utils ffmpeg wtype wl-clipboard grim
+  Arch Linux:
+    sudo pacman -S gtk4 gtk4-layer-shell dbus curl libx11 pipewire ffmpeg wtype wl-clipboard grim"
+    printf '%s\n' "$msg" >&2
+    if [ -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]; then
+      if command -v zenity >/dev/null 2>&1; then
+        zenity --error --title="Helm" --text="$msg" 2>/dev/null || true
+      elif command -v kdialog >/dev/null 2>&1; then
+        kdialog --error "$msg" --title "Helm" 2>/dev/null || true
+      elif command -v notify-send >/dev/null 2>&1; then
+        notify-send -u critical "Helm cannot start" "$msg" 2>/dev/null || true
+      fi
+    fi
+    exit 127
+  fi
+fi
+exec "$BIN" "$@"
 EOF
   chmod 0755 "$appdir/AppRun"
 
@@ -154,7 +181,7 @@ Priority: optional
 Architecture: $deb_arch
 Installed-Size: $installed_kb
 Depends: libgtk-4-1, libgtk4-layer-shell0, libdbus-1-3, libcurl4 | libcurl4t64, libx11-6, libc6
-Recommends: wtype, wl-clipboard, pipewire, ffmpeg, grim
+Recommends: pipewire-bin | pipewire, pipewire-audio | pulseaudio-utils, gstreamer1.0-tools, gstreamer1.0-pipewire, gstreamer1.0-plugins-good, gstreamer1.0-plugins-ugly | gstreamer1.0-plugins-bad, ffmpeg, wtype, wl-clipboard, grim, xdg-desktop-portal
 Maintainer: Helm <hello@helm.dev>
 Description: Helm Desktop
  Local companion for Helm pods and Ardia.

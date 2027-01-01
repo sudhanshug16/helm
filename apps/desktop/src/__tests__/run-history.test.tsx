@@ -3,7 +3,6 @@ import { act } from "react";
 import { isTerminalRunStatus, newId, nowIso, PROTOCOL_VERSION, type AgentRun, type HelmStreamEvent, type Thread, type ThreadMessage } from "@helm/protocol";
 import type { ServerWebSocket } from "bun";
 import { useDeveloperMode } from "../lib/dev-mode";
-import { buildPointChatSnapshot } from "../lib/point-ask";
 import { latestRun } from "../lib/presentation";
 import { mergeRuns, RECENT_RUNS, useHelmStore } from "../store/useHelmStore";
 import { button, installDom, type TestDom } from "./helpers/dom";
@@ -185,8 +184,6 @@ describe("reconnecting", () => {
     await store().loadMessages(thread.id);
     expect(loaded(old.id)).toEqual(old);
     expect(loaded(finishing.id)?.status).toBe("running");
-    const pointAsk = () => buildPointChatSnapshot({ state: store(), sessionId: "synthetic", threadId: finishing.threadId }).phase;
-    expect(pointAsk()).toBe("working");
 
     pod.runs.splice(pod.runs.indexOf(finishing), 1, { ...finishing, status: "failed", error: "Synthetic failure", finishedAt: at(5000) });
     pod.runs.splice(pod.runs.indexOf(vanishing), 1);
@@ -195,7 +192,6 @@ describe("reconnecting", () => {
     expect(loaded(old.id)).toEqual(old);
     expect(loaded(fresh!.id)).toBeDefined();
     expect(loaded(finishing.id)).toMatchObject({ status: "failed", error: "Synthetic failure" });
-    expect(pointAsk()).toBe("error");
     expect(loaded(vanishing.id)).toBeUndefined();
     expect(store().runs.filter((run) => !isTerminalRunStatus(run.status))).toEqual([]);
     expect(store().notices).toEqual([]);

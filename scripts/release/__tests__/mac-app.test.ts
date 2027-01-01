@@ -24,13 +24,32 @@ test("the Mac app ships under Helm_<version>_aarch64.dmg everywhere and omits He
   expect(text("apps/mac/Info.plist")).toContain("<key>LSMinimumSystemVersion</key><string>15.0</string>");
 });
 
-test("Release requires release-macos and tests the Blood app before building it", () => {
+test("Release requires release-macos and release-linux (amd64 + arm64), tests Blood first, and has no Electron", () => {
   const yaml = text(".github/workflows/release.yml");
-  const job = yaml.slice(yaml.indexOf("  release-macos:"), yaml.indexOf("  release-android:"));
-  expect(job).toContain("blood test\n");
-  expect(job.indexOf("blood test\n")).toBeLessThan(job.indexOf("apps/mac/scripts/build.sh"));
+  expect(yaml).not.toMatch(/electron/i);
+  const macJob = yaml.slice(yaml.indexOf("  release-macos:"), yaml.indexOf("  release-android:"));
+  expect(macJob).toContain("blood test\n");
+  expect(macJob.indexOf("blood test\n")).toBeLessThan(macJob.indexOf("apps/mac/scripts/build.sh"));
+
+  const linuxJob = yaml.slice(yaml.indexOf("  release-linux:"), yaml.indexOf("  release-macos:"));
+  expect(linuxJob).toContain("arch: amd64");
+  expect(linuxJob).toContain("arch: arm64");
+  expect(linuxJob).toContain("appimage_arch: amd64");
+  expect(linuxJob).toContain("appimage_arch: aarch64");
+  expect(linuxJob).not.toContain("Helm-Small");
+  expect(linuxJob).not.toContain("continue-on-error: true");
+  expect(linuxJob).toContain("blood test\n");
+  expect(linuxJob.indexOf("blood test\n")).toBeLessThan(linuxJob.indexOf("apps/mac/scripts/build-linux.sh"));
+  for (const check of ["try-linux.ts", "try-wayland-linux.ts", "try-step5-linux.ts", "verify-linux.sh", "try-handover-linux.ts"]) {
+    expect(linuxJob).toContain(check);
+  }
+
   const publish = yaml.slice(yaml.indexOf("  publish-release:"));
   expect(publish).toMatch(/needs:\s*\[[^\]]*release-macos[^\]]*\]/);
+  expect(publish).toMatch(/needs:\s*\[[^\]]*release-linux[^\]]*\]/);
+
+  const desktopPkg = text("apps/desktop/package.json");
+  expect(desktopPkg).not.toMatch(/electron/i);
 });
 
 test("the compiler is the version that the app names, with a checksum for it", () => {

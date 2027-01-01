@@ -1,19 +1,23 @@
-# Helm for macOS
+# Helm Desktop (macOS & Linux)
 
-Helm's Mac app, written in [Blood](https://blood-lang.org) 0.0.28 (`package.blood` holds that version; `~/.blood/bin/blood`) with a thin
-Objective-C layer for what only Apple's frameworks offer. It ships with every release as `Helm_<version>_aarch64.dmg` and requires a Mac
-with Apple silicon and macOS 15 or newer.
+Helm's single desktop app for macOS and Linux, written in [Blood](https://blood-lang.org) 0.0.28 (`package.blood` holds that version; `~/.blood/bin/blood`) with a thin native layer per platform: Objective-C/AppKit (`native/`) on macOS, and C with GTK4, `gtk4-layer-shell`, D-Bus, and PipeWire (`native/linux/`) on Linux.
 
-The menu bar item, the setup window, dictation, Ask Helm, the clip recorder, search, updates, and the bundled helmd. Helm's
-interface isn't here: it is web pages that helmd serves inside the Ardia browser ([docs/ardia](../../docs/ardia/README.md)).
+It ships with every release as:
+- **macOS (Apple silicon, macOS 15+):** `Helm_<version>_aarch64.dmg`
+- **Linux (`amd64` & `arm64`):** `Helm_<version>_amd64.AppImage`, `Helm_<version>_amd64.deb`, `Helm_<version>_aarch64.AppImage`, and `Helm_<version>_arm64.deb`
+
+The menu bar / tray item, setup window, dictation, Ask Helm, clip recorder, search, updates, sleep/wake handoff, and bundled `helmd`. Helm's interface isn't here: it is web pages that `helmd` serves inside the Ardia browser ([docs/ardia](../../docs/ardia/README.md)).
 
 ```
-scripts/build.sh                 a test build: build/Helm Test.app (--release --dmg: what a release has)
-bun scripts/try.ts [part]        runs it for real, with its own helmd, folders and port
+scripts/build.sh                 macOS test build: build/Helm Test.app (--release --dmg: release)
+scripts/build-linux.sh           Linux build (--release --version X --arch amd64|arm64 --appimage --deb)
+bun scripts/try.ts [part]        runs macOS app for real, with its own helmd, folders and port
+bun scripts/try-linux.ts         Linux private D-Bus check (also try-wayland-linux.ts, try-step5-linux.ts, try-handover-linux.ts)
 blood check && blood test        in this folder
-bun test apps/mac                the list of calls against the protocol's
-scripts/prepare.sh               helmd and its pages, which build.sh puts in
-scripts/install-blood.sh <dir>   the one compiler, as CI gets it
+bun test apps/mac                the list of calls and settings tabs against protocol & SettingsView
+scripts/prepare.sh               macOS helmd and web pages into apps/desktop/resources
+scripts/prepare-linux.sh         Linux helmd and web pages into apps/desktop/resources
+scripts/install-blood.sh <dir>   the pinned Blood compiler, as CI gets it
 ```
 
 ## Installing and verifying on a real Mac

@@ -7,8 +7,8 @@ Helm ships as an app for your computer (which bundles the `helm` / `helmd` binar
 | Platform | Desktop app | Standalone CLI & daemon (`helm` / `helmd`) | Installer command |
 | --- | --- | --- | --- |
 | **macOS Apple Silicon (`darwin-arm64`, macOS 15+)** | Yes (signed & notarized `.dmg`, native Blood + AppKit) | Yes (`helmd-<ver>-darwin-arm64.tar.gz`) | `curl -fsSL .../install.sh \| bash` |
-| **Linux `x86_64` (`linux-x64`)** | Yes (`.AppImage` & `.deb`) | Yes (`helmd-<ver>-linux-x64.tar.gz`) | `curl -fsSL .../install.sh \| bash` (or `--cli-only` / `--deb`) |
-| **Linux `arm64` (`linux-arm64`)** | — | Yes (`helmd-<ver>-linux-arm64.tar.gz`) | `curl -fsSL .../install.sh \| bash -s -- --cli-only` |
+| **Linux `x86_64` (`linux-x64`)** | Yes (`.AppImage` & `.deb`, native Blood + GTK4) | Yes (`helmd-<ver>-linux-x64.tar.gz`) | `curl -fsSL .../install.sh \| bash` (or `--cli-only` / `--deb`) |
+| **Linux `arm64` (`linux-arm64`)** | Yes (`.AppImage` & `.deb`, native Blood + GTK4) | Yes (`helmd-<ver>-linux-arm64.tar.gz`) | `curl -fsSL .../install.sh \| bash` (or `--cli-only` / `--deb`) |
 | **Windows `x64` (`windows-x64`)** | — | Yes, [by hand](#windows-x64) (`helmd-<ver>-windows-x64.zip`) | [GitHub Releases](https://github.com/sudhanshug16/helm/releases/latest) |
 | **Android** | Sideload `.apk` | — | [GitHub Releases](https://github.com/sudhanshug16/helm/releases/latest) |
 
@@ -29,20 +29,35 @@ The app has no main window. The first time it opens, a small setup window gets y
 
 After that the app is a menu bar item (**Set Up…** opens the window again). More in [docs/ardia](ardia/helm-app.md).
 
-### macOS (Apple Silicon) & Linux (`x86_64`)
+### macOS (Apple Silicon) & Linux (`x86_64` & `arm64`)
 
 ```sh
 # macOS (installs /Applications/Helm.app + ~/.local/bin/helm & helmd)
-# Linux x86_64 (installs ~/.local/bin/Helm.AppImage + ~/.local/bin/helm & helmd)
+# Linux x86_64 / arm64 (installs ~/.local/bin/Helm.AppImage + ~/.local/bin/helm & helmd)
 curl -fsSL https://raw.githubusercontent.com/sudhanshug16/helm/master/scripts/install.sh | bash
 ```
 
 Options:
-- **Debian / Ubuntu `.deb`:** `... | bash -s -- --deb`
+- **Debian / Ubuntu `.deb`:** `... | bash -s -- --deb` (pulls in required Linux libraries automatically via `apt`)
 - **Desktop app only:** `... | bash -s -- --desktop-only`
 - **User-local macOS app dir:** `... | bash -s -- --app-dir "$HOME/Applications"`
 
-Helm for macOS (`Helm_<version>_aarch64.dmg`, built from [apps/mac](../apps/mac/README.md)) is a native app written in Blood and requires Apple Silicon and macOS 15 or newer.
+Helm's desktop app (built from [apps/mac](../apps/mac/README.md)) is one native app written in Blood for both macOS and Linux:
+- **macOS:** `Helm_<version>_aarch64.dmg` (AppKit; requires Apple Silicon and macOS 15 or newer).
+- **Linux:** `Helm_<version>_amd64.AppImage` / `.deb` and `Helm_<version>_aarch64.AppImage` / `_arm64.deb` (GTK4 + `gtk4-layer-shell`, D-Bus, PipeWire).
+
+#### Linux runtime requirements
+
+The `.deb` package installs these dependencies automatically. When running the AppImage, Helm checks for required libraries on startup and prints the exact install command if anything is missing:
+
+- **Debian / Ubuntu:**
+  `sudo apt install libgtk-4-1 libgtk4-layer-shell0 libdbus-1-3 libcurl4 libx11-6 pipewire-bin ffmpeg wtype wl-clipboard grim`
+- **Fedora:**
+  `sudo dnf install gtk4 gtk4-layer-shell dbus-libs libcurl libX11 pipewire-utils ffmpeg wtype wl-clipboard grim`
+- **Arch Linux:**
+  `sudo pacman -S gtk4 gtk4-layer-shell dbus curl libx11 pipewire ffmpeg wtype wl-clipboard grim`
+
+(`wtype`, `wl-clipboard`, `grim`, `pipewire`, and `ffmpeg` power dictation, screen/audio recording, and Ask Helm on Wayland/Hyprland; without `wtype`, dictation copies text to your clipboard and says so on screen.)
 
 ### If you have Helm's Chrome extension
 
@@ -60,7 +75,7 @@ The Helm app bundles the compiled daemon/CLI binary inside the app bundle (on ma
 
 ## CLI / daemon-only & headless Linux
 
-Best for SSH devboxes, cloud VMs, Docker hosts, Raspberry Pi / AWS Graviton (`arm64`), or machines where you only want `helm hub` and/or a headless `helm d` pod. Requires **no GUI libraries, Electron, or display server** — only `curl`, `bash`, `tar`, and `sha256sum`.
+Best for SSH devboxes, cloud VMs, Docker hosts, Raspberry Pi / AWS Graviton (`arm64`), or machines where you only want `helm hub` and/or a headless `helm d` pod. Requires **no GUI libraries or display server** — only `curl`, `bash`, `tar`, and `sha256sum`.
 
 ```sh
 # Installs ~/.local/bin/helmd and ~/.local/bin/helm (works on Linux x86_64, Linux arm64, and macOS arm64)
