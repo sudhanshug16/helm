@@ -957,6 +957,7 @@ async function runAppActionInner(
         mode: "write",
         confirmed: input.confirmed === true,
         allowUndoableSkip: !spec.fromCodePart && spec.confirm?.skipIfUndoable === true,
+        allowCommentSkip: canSkipCommentConfirm,
         tools,
         meta: {
           idempotencyKey: input.requestId,
