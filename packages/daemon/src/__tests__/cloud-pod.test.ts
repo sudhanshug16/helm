@@ -60,19 +60,30 @@ test("the pod runs as a user, with its home on the data volume, and its agents s
   expect(image).not.toMatch(/no-sandbox|\|\| true/);
 });
 
-test("the images and the deploy command have every folder they are built from", () => {
-  const archived = read("deploy/cloud-pods/provision-aws.sh").match(/git archive HEAD -- (.+?) \\/)![1]!.split(" ");
+test("the images have every folder they are built from", () => {
   for (const name of ["pod", "agent"]) {
     const copied = [...read(`deploy/cloud-pods/Dockerfile.${name}`).matchAll(/^COPY (?!--from)(.+) \S+$/gm)].flatMap(([, from]) => from!.split(" "));
     const allowed = read(`deploy/cloud-pods/Dockerfile.${name}.dockerignore`).split("\n").filter((line) => line.startsWith("!")).map((line) => line.slice(1));
     const inside = (folders: string[]) => (path: string) => folders.some((folder) => path === folder || path.startsWith(`${folder}/`));
     expect(copied.length).toBeGreaterThan(4);
     expect(copied.filter((path) => !existsSync(join(ROOT, path)))).toEqual([]);
-    expect(copied.filter((path) => !inside(archived)(path))).toEqual([]);
     expect(copied.filter((path) => !inside(allowed)(path))).toEqual([]);
     // CI builds the images when one of these changes. Of the packages themselves it only follows what is about pods.
     const followed = (path: string) => [...read(".github/workflows/cloud-pods.yml").matchAll(/^ {6}- "(.+)"$/gm)].some(([, glob]) => new Bun.Glob(glob!).match(path) || glob === `${path}/**`);
     expect(copied.filter((path) => !/^packages\/\w+$/.test(path) && !followed(path))).toEqual([]);
+  }
+});
+
+test("whoever follows the commands gets a helmd that knows its version", () => {
+  for (const [file, command, version] of [
+    ["setup-host.sh", /docker build .*Dockerfile\.pod/g, '--build-arg "HELM_BUILD_VERSION=$VERSION"'],
+    ["Dockerfile.pod", /docker build .*Dockerfile\.pod/g, "--build-arg HELM_BUILD_VERSION="],
+    ["provision-aws.sh", /git archive .*setup-host\.sh.*/g, "--version"],
+    ["README.md", /git archive .*setup-host\.sh.*/g, "--version $(git describe --tags)"],
+    ["smoke.ts", /sudo .*setup-host\.sh.*/g, "--version ${VERSION}"],
+  ] as const) {
+    const commands = read(`deploy/cloud-pods/${file}`).match(command) ?? [];
+    expect([file, commands.length > 0, commands.filter((line) => !line.includes(version))]).toEqual([file, true, []]);
   }
 });
 
