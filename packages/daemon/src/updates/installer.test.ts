@@ -123,7 +123,7 @@ test("the Mac app installer only removes the quarantine attribute", async () => 
       // Stop before the macOS-only atomic swap; everything up to it ran through the hooks.
       if (command === "/usr/bin/pgrep") throw new Error("stop here");
       if (command === "/usr/bin/ditto") await appAt(args[1]!);
-      return command.endsWith("PlistBuddy") ? VERSION : command === "/bin/sh" ? "TeamIdentifier=ABCDE12345\n" : "";
+      return command.endsWith("PlistBuddy") ? (args[2]?.startsWith(root) ? VERSION : "0.1.0") : command === "/bin/sh" ? "TeamIdentifier=ABCDE12345\n" : "";
     },
   });
   const asset = { name: `Helm_${VERSION}_aarch64.dmg`, url: "https://example.invalid/Helm.dmg" };
@@ -149,7 +149,7 @@ test("the Mac app installer puts in only the same one of Helm's two apps, of tha
         if (command === "/usr/bin/codesign" && !signature) throw new Error("failed to satisfy specified code requirement");
         if (command === "/usr/bin/xattr") throw new Error("it goes in");
         if (command === "/usr/bin/pgrep") return "";
-        return command.endsWith("PlistBuddy") ? version : command === "/bin/sh" ? `Identifier=dev.helm.desktop\nTeamIdentifier=${team}\n` : "";
+        return command.endsWith("PlistBuddy") ? (args[2]?.startsWith(root) ? version : "0.1.0") : command === "/bin/sh" ? `Identifier=dev.helm.desktop\nTeamIdentifier=${team}\n` : "";
       },
     });
     const asset = { name: "Helm.dmg", url: "https://example.invalid/Helm.dmg" };
