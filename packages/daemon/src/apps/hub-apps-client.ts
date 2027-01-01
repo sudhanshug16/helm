@@ -4,7 +4,9 @@ import {
   HubAppIdSchema,
   HubApprovalItemSchema,
   HubCatalogueAppSchema,
+  looksTechnicalError,
   SetupItemKindSchema,
+  toPlainError,
   type AppDoc,
   type HubAppId,
   type HubApprovalItem,
@@ -14,7 +16,6 @@ import {
 } from "@helm/protocol";
 import { z } from "zod";
 import { redactSecrets } from "../hub/client";
-import { errorMessage } from "../util/log";
 
 /**
  * Typed HTTP client for Helm Hub's Apps Catalogue, Releases, Company Setup,
@@ -154,7 +155,7 @@ function refusalMessage(text: string): string | undefined {
   return undefined;
 }
 
-function mapHttpError(status: number, body: string, path: string): HelmError {
+function mapHttpError(status: number, body: string): HelmError {
   const refused = status === 401 ? refusalMessage(body) : undefined;
   if (refused) return new HelmError("forbidden", refused);
   let detail = "";
@@ -165,11 +166,12 @@ function mapHttpError(status: number, body: string, path: string): HelmError {
   } catch {
     detail = redactSecrets(body.slice(0, 200).trim());
   }
-  if (status === 400 || status === 422) return new HelmError("bad_request", detail || "Your company Hub could not accept that change.");
-  if (status === 401 || status === 403) return new HelmError("forbidden", detail || "You do not have permission for this on your company Hub.");
-  if (status === 404) return new HelmError("not_found", detail || `Not found on your company Hub (${path}).`);
-  if (status === 409) return new HelmError("conflict", detail || "Someone else updated this first. Try again.");
-  return new HelmError("unavailable", detail || "Your company Hub could not be reached right now.");
+  const plainDetail = detail && !looksTechnicalError(detail) ? detail : "";
+  if (status === 400 || status === 422) return new HelmError("bad_request", plainDetail || "Your company Hub could not accept that change.");
+  if (status === 401 || status === 403) return new HelmError("forbidden", plainDetail || "You do not have permission for this on your company Hub.");
+  if (status === 404) return new HelmError("not_found", plainDetail || "Not found on your company Hub.");
+  if (status === 409) return new HelmError("conflict", plainDetail || "Someone else updated this first. Try again.");
+  return new HelmError("unavailable", plainDetail || toPlainError(detail || `HTTP ${status}`, { subject: "your company Hub", isHub: true }).message);
 }
 
 export class HubAppsClient {
@@ -243,7 +245,8 @@ export class HubAppsClient {
       });
     } catch (e) {
       if (opts.signal?.aborted) throw new HelmError("unavailable", "Cancelled.");
-      throw new HelmError("unavailable", `Could not reach your company Hub right now (${redactSecrets(errorMessage(e))}).`);
+      const plain = toPlainError(e, { subject: "your company Hub", isHub: true, kind: "server_away" });
+      throw new HelmError("unavailable", plain.message);
     }
 
     if (res.status === 304 && cachedEtag) {
@@ -256,7 +259,7 @@ export class HubAppsClient {
         const refused = refusalMessage(text);
         if (refused) this.hub.onAuthRefused?.(refused);
       }
-      throw mapHttpError(res.status, text, path);
+      throw mapHttpError(res.status, text);
     }
 
     let parsed: unknown;

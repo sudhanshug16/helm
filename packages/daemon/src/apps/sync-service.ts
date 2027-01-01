@@ -820,6 +820,8 @@ export class AppSyncService {
       return { updated: false, hasConflicts: false };
     }
 
+    let committedVersionId: string | undefined;
+    const at = deps.core.clock().toISOString();
     const narrated = await narrateUpdate({
       itemName: parsedFinal.data.name,
       releaseWords: release.words,
@@ -829,12 +831,31 @@ export class AppSyncService {
       recallNotes,
       runtime: deps.runtime?.(),
       signal: opts.signal,
+      onRefined: (refined) => {
+        if (!committedVersionId) return;
+        try {
+          const latest = deps.core.apps.get(app.id);
+          if (!latest || latest.headVersionId !== committedVersionId) return;
+          if (latest.news && latest.news.release === release.number && !latest.news.dismissedAt) {
+            deps.core.apps.setNews(app.id, { ...latest.news, words: refined.words });
+          }
+          if (latest.conflicts.length > 0 && refined.conflicts.length > 0) {
+            const byId = new Map(refined.conflicts.map((c) => [c.id, c]));
+            const nextConflicts = latest.conflicts.map((c) => {
+              const updated = byId.get(c.id);
+              return updated ? { ...c, question: updated.question, options: updated.options } : c;
+            });
+            deps.core.apps.setConflicts(app.id, nextConflicts);
+          }
+        } catch {
+          // Best-effort background wording update; ignore if app moved on or daemon stopped.
+        }
+      },
     });
 
-    const at = deps.core.clock().toISOString();
     // Atomic commit: store base snapshot first (idempotent, never changes head), then commit new head version.
     deps.core.apps.putBaseSnapshot(app.id, newOrigin, theirsDoc, release.words);
-    deps.core.apps.commitVersion({
+    const committed = deps.core.apps.commitVersion({
       appId: app.id,
       doc: parsedFinal.data,
       by: "company",
@@ -848,6 +869,7 @@ export class AppSyncService {
       },
       at,
     });
+    committedVersionId = committed.version.id;
 
     setup.recordCompanyNews(release.number, `${parsedFinal.data.name}: ${narrated.words}`);
     return {

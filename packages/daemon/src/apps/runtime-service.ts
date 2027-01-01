@@ -99,7 +99,11 @@ export class AppRuntimeService {
     });
     if (deps.dataDir) {
       const dir = join(deps.dataDir, "apps-cache");
-      ensurePrivateDir0700(dir);
+      try {
+        ensurePrivateDir0700(dir);
+      } catch {
+        // An unwritable cache dir must never crash startup.
+      }
       this.issuesFilePath = join(dir, "flagged-issues.json");
     }
   }
@@ -554,7 +558,11 @@ export class AppRuntimeService {
       }
       existing.push(entry);
       if (existing.length > MAX_FLAGGED_ISSUES) existing = existing.slice(-MAX_FLAGGED_ISSUES);
-      writePrivateFile0600(this.issuesFilePath, JSON.stringify(existing));
+      try {
+        writePrivateFile0600(this.issuesFilePath, JSON.stringify(existing));
+      } catch {
+        // Best-effort local issue log; never crash when disk is full.
+      }
     }
 
     return { issueId, queuedForHub: entry.queuedForHub };

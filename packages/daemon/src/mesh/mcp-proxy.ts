@@ -244,11 +244,12 @@ export function createMeshAwareMcpFetch(opts: {
 }): { fetch: typeof fetch; relayPeerFor: (url: string) => string | undefined } {
   const ttl = 60_000;
   const now = opts.now ?? Date.now;
-  const cache = new Map<string, { peer: MeshPeerMatch; expiresAt: number }>();
+  const cache = new Map<string, { peer: MeshPeerMatch; cachedAt: number; expiresAt: number }>();
 
   const cached = (host: string) => {
     const hit = cache.get(host);
-    if (hit && hit.expiresAt > now()) return hit;
+    const t = now();
+    if (hit && hit.cachedAt <= t && hit.expiresAt > t) return hit;
     if (hit) cache.delete(host);
     return undefined;
   };
@@ -313,7 +314,8 @@ export function createMeshAwareMcpFetch(opts: {
         opts.logger?.warn("mcp mesh relay failed", { area: "mcp", host, peer: peer.podName, error: errorMessage(relayError) });
         throw error;
       }
-      cache.set(host, { peer, expiresAt: now() + ttl });
+      const t = now();
+      cache.set(host, { peer, cachedAt: t, expiresAt: t + ttl });
       opts.logger?.info("mcp request relayed via mesh peer loopback", { area: "mcp", host, peer: peer.podName, method, status: res.status });
       return res;
     }

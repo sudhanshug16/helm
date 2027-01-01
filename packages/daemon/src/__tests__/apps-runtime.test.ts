@@ -1227,10 +1227,11 @@ describe("Apps runtime: forms, free record pages, cache, changed tools, connecti
     const changes = await env.runtime.checkSchemaChanges();
     expect(changes.some((c) => c.tool === "zone_capacity_report" && c.kind === "changed")).toBe(true);
 
-    // Opening the page surfaces `errorKind: "changed"` + `schemaDiff` + `canFixWithHelm: true`
+    // Opening the page surfaces `errorKind: "changed"` + `schemaDiff` + `canFixWithHelm: true` while keeping last good rows
     const afterChange = await env.runtime.page({ appId: doc.id, pageId, fresh: true });
     const st = afterChange.sources.qry_cap1!;
-    expect(st.status).toBe("error");
+    expect(st.status).toBe("cached");
+    expect(st.rows?.length).toBeGreaterThan(0);
     expect(st.errorKind).toBe("changed");
     expect(st.schemaDiff).toContain("region_code");
     expect(st.canFixWithHelm).toBe(true);

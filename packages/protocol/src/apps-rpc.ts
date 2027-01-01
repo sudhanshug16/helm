@@ -156,6 +156,7 @@ export const AppSourceStateSchema = z.object({
   cached: z.boolean().optional(),
   errorKind: AppSourceErrorKindSchema.optional(),
   errorMessage: z.string().optional(),
+  errorDetails: z.string().optional(),
   schemaDiff: z.string().optional(),
   canRetry: z.boolean().optional(),
   canFixWithHelm: z.boolean().optional(),
