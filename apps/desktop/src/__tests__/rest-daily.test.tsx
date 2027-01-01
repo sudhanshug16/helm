@@ -1,9 +1,10 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import {
   chatPreview, cleanPreviewText, helmAgentTemplate, newId, nowIso, searchSnippet,
-  type AgentRole, type AgentRun, type PodId, type PodNode, type Project, type ProjectId, type RunId, type Thread, type ThreadId,
+  type AgentRole, type AgentRun, type PodId, type PodNode, type Project, type ProjectId, type RunId, type Task, type TaskId, type Thread, type ThreadId,
 } from "@helm/protocol";
 import { AgentsView } from "../views/AgentsView";
+import { BoardView } from "../views/BoardView";
 import { useHelmStore, type HelmState } from "../store/useHelmStore";
 import { button, click, installDom, type TestDom } from "./helpers/dom";
 import { fakeTransport, storeHarness } from "./helpers/store";
@@ -142,5 +143,79 @@ describe("Finding 15: clean previews and All chats filters", () => {
     // Clicking New chat opens a fresh draft.
     await click(button(container, "New chat"));
     expect(useHelmStore.getState().chatDraft).toBe(true);
+  });
+});
+
+describe("Findings 16 & 25: Work board columns, single Filter menu, and narrow quick-add", () => {
+  const makeTask = (n: number, over: Partial<Task> = {}): Task => ({
+    id: newId("task") as TaskId,
+    key: `T-${n}` as const,
+    title: `Task ${n}`,
+    description: "",
+    status: "backlog",
+    domain: "hybrid",
+    priority: "normal",
+    assigneeRoleIds: [],
+    labels: [],
+    createdBy: "owner",
+    createdAt: nowIso(),
+    updatedAt: nowIso(),
+    ...over,
+  });
+
+  test("collapses empty columns into narrow strips with their name, keeps populated columns flexible, and filters by project, priority, and label in one Filter menu", async () => {
+    const billing = makeProject("Billing");
+    const mobile = makeProject("Mobile");
+    const tasks = [
+      makeTask(1, { status: "backlog", title: "Stripe retry", projectId: billing.id, priority: "urgent", labels: ["finance"] }),
+      makeTask(2, { status: "working", title: "Push alerts", projectId: mobile.id, priority: "high", labels: ["ios"] }),
+      makeTask(3, { status: "ready", title: "Release notes", projectId: billing.id, priority: "low", labels: ["launch"] }),
+    ];
+    renderState({
+      mode: "live",
+      origin: "http://127.0.0.1:4242",
+      connectedPodId: mac,
+      roles: [role],
+      projects: [billing, mobile],
+      tasks,
+      counts: { active: 3, shipped: 0, archived: 0 },
+    } as Partial<HelmState>);
+    fakeTransport({});
+
+    const { container } = await dom.mount(<BoardView addFocus={0} />);
+    // Populated columns are expanded, empty ones (needs_decision, blocked, in_review, parked) collapse to narrow strips.
+    const collapsed = [...container.querySelectorAll("[data-board-column-collapsed]")].map((el) => el.getAttribute("data-board-column"));
+    expect(collapsed).toEqual(["needs_decision", "blocked", "in_review", "parked"]);
+    expect(container.querySelector('[data-board-column="blocked"]')?.textContent).toContain("Blocked");
+
+    // Clicking a collapsed strip expands it.
+    await click(container.querySelector<HTMLElement>('[data-board-column="blocked"] button')!);
+    expect(container.querySelector('[data-board-column="blocked"]')?.hasAttribute("data-board-column-collapsed")).toBe(false);
+
+    // Quick-add has concise placeholder and no invisible hint stealing space when empty.
+    const quickAdd = container.querySelector<HTMLTextAreaElement>('textarea[aria-label="New task"]')!;
+    expect(quickAdd.placeholder).toBe("Add a task — Helm will title and start it…");
+    expect(quickAdd.closest("form")?.textContent).not.toContain("create & dispatch");
+
+    // Open the single Filter menu and filter by Project, Priority, and Label.
+    await click(container.querySelector<HTMLElement>("[data-board-filter-trigger]")!);
+    const menu = container.querySelector<HTMLElement>("[data-board-filter-menu]")!;
+    expect(menu.textContent).toContain("Project");
+    expect(menu.textContent).toContain("Priority");
+    expect(menu.textContent).toContain("Label");
+
+    // Select Billing project -> only T-1 and T-3 remain.
+    await click([...menu.querySelectorAll<HTMLElement>('[role="menuitemradio"]')].find((el) => el.textContent?.includes("Billing"))!);
+    expect([...container.querySelectorAll("[data-task]")].map((el) => el.getAttribute("data-task"))).toEqual([tasks[0]!.id, tasks[2]!.id]);
+
+    // Also select Urgent priority -> only T-1 remains.
+    await click([...menu.querySelectorAll<HTMLElement>('[role="menuitemradio"]')].find((el) => el.textContent?.includes("Urgent"))!);
+    expect([...container.querySelectorAll("[data-task]")].map((el) => el.getAttribute("data-task"))).toEqual([tasks[0]!.id]);
+
+    // Also select ios label (mismatch) -> shows no matches with Clear filters action.
+    await click([...menu.querySelectorAll<HTMLElement>('[role="menuitemradio"]')].find((el) => el.textContent === "ios")!);
+    expect(container.querySelectorAll("[data-task]")).toHaveLength(0);
+    await click(button(container, "Clear filters"));
+    expect(container.querySelectorAll("[data-task]")).toHaveLength(3);
   });
 });
