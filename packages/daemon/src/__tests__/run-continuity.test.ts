@@ -388,7 +388,7 @@ describe("a turn goes on on another computer", () => {
     await until(() => letters.length === 1 && cloud.daemon.continuity.witness.checkpoint(runId)?.steps.length);
     await laptop.rpc("power.sleeping");
     closeLid(laptop);
-    await Bun.sleep(1_000);
+    await Bun.sleep(3_000);
     expect(runOn(cloud, runId)).toMatchObject({ podId: podId(laptop), epoch: 1 });
     // A chat started on a computer that runs none waits for one that does.
     const later = await say(cloud, "Anybody?");
