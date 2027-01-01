@@ -33,6 +33,15 @@ export const HARNESS_LABEL: Record<Harness, string> = {
   opencode: "OpenCode",
 };
 
+/** How a person installs or signs in to each local AI app on this computer. */
+export const HARNESS_SETUP: Record<Harness, { signInCommand: string; installUrl: string }> = {
+  "claude-acp": { signInCommand: "claude login", installUrl: "https://docs.anthropic.com/en/docs/claude-code/overview" },
+  "codex-acp": { signInCommand: "codex login", installUrl: "https://github.com/openai/codex" },
+  "antigravity-acp": { signInCommand: "agy auth login", installUrl: "https://antigravity.google" },
+  "gemini-acp": { signInCommand: "gemini", installUrl: "https://github.com/google-gemini/gemini-cli" },
+  opencode: { signInCommand: "opencode auth login", installUrl: "https://opencode.ai" },
+};
+
 /** A Hub provider this computer may use now, or why not in words for the chat. `unreachable`: the Hub said so earlier, but does not answer now. `absent`: it has none for this person. `at`: the one that is not ready. */
 export type HubAgentProvider = { ready: true; url: string; apiKey: string; unreachable?: string } | { ready: false; message: string; absent?: true; at?: { url: string; apiKey: string } };
 
@@ -258,6 +267,11 @@ export class HarnessAccess {
       }
     }));
     return (this.known = found.filter((h) => h !== undefined));
+  }
+
+  /** Whether the CLI for `preset` is found on this computer. */
+  isInstalled(preset: Harness): boolean {
+    return this.installed(preset);
   }
 
   private installed(preset: Harness): boolean {

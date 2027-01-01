@@ -19,9 +19,10 @@ export function useNewChatLine(on: boolean): { text?: string; line?: ReactNode }
   const takeBack = useWaiting((state) => state.takeBack);
   // The message goes nowhere once its field is gone: what is not on screen must not be sent. Its words are kept as a draft.
   useEffect(() => on ? () => useWaiting.getState().takeBack?.() : undefined, [on]);
-  const text = !on ? undefined : takeBack ? "Waiting for Helm… Keep this page open." : offline ? "Helm isn’t running." : undefined;
+  const showWaiting = Boolean(takeBack);
+  const text = showWaiting ? "Waiting for Helm… Keep this page open." : on && offline ? "Helm isn’t running." : undefined;
   // It is nearly always over in a blink, and the words would only flash.
   return text ? { text, line: <span data-new-chat-line className="animate-late"><span aria-hidden>{text}</span>
     {takeBack && <Act run={takeBack}>Take back</Act>}
-    {offline && <Act run={retryNow} disabled={probing}>Retry</Act>}</span> } : {};
+    {on && offline && <Act run={retryNow} disabled={probing}>Retry</Act>}</span> } : {};
 }

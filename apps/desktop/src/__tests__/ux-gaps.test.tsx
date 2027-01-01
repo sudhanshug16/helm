@@ -51,13 +51,14 @@ describe("failed agent runs", () => {
     expect(state.runs.filter((item) => item.id === failed.id)).toHaveLength(1);
   });
 
-  test("a browser tab only toasts a failure of its own chat, and never that a reply is ready", () => {
+  test("a browser tab suppresses duplicate failure toasts for the chat already on screen, and never toasts reply-ready", () => {
     const threadId = newId("thread"), before = globalThis.window;
     const base = { ...useHelmStore.getInitialState(), section: "agents" as const, threadId };
     globalThis.window = { ...before, location: { search: "?popout=section:agents&bare=1", hash: "" } } as unknown as typeof globalThis.window;
     try {
       expect(receive(base, { type: "run.finished", run: run({ status: "failed", error: "no" }) }).notices).toEqual([]);
-      expect(receive(base, { type: "run.finished", run: run({ status: "failed", error: "no", threadId }) }).notices.map((item) => item.text)).toEqual(["Turn failed: no"]);
+      // Already viewing `threadId` where FailedRunBanner is on screen -> no duplicate toast.
+      expect(receive(base, { type: "run.finished", run: run({ status: "failed", error: "no", threadId }) }).notices).toEqual([]);
     } finally { globalThis.window = before; }
   });
 

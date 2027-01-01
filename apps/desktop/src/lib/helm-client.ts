@@ -1,5 +1,5 @@
 import {
-  Attachment, DaemonSystemMethods, HelmServerFrame, LARGE_BODY_BYTES, newId, normalizePodUrl, parseRpcParams, PROTOCOL_VERSION, RpcMethods, RpcResponse,
+  Attachment, DaemonSystemMethods, HelmServerFrame, LARGE_BODY_BYTES, newId, normalizePodUrl, parseRpcParams, plainErrorMessage, PROTOCOL_VERSION, RpcMethods, RpcResponse,
   uploadLimitMs, uploadRequest,
   type DaemonSystemInput, type DaemonSystemMethod, type DaemonSystemOutput,
   type ClientUpdateRegistration, type HelmStreamEvent, type RpcErrorCode, type RpcInput, type RpcMethod, type RpcOutput,
@@ -318,9 +318,13 @@ export class HelmClient implements HelmTransport {
     const body = await response.json().catch(() => undefined) as { attachment?: unknown; error?: unknown } | undefined;
     if (response.status === 401) throw new HelmRpcError("unauthorized", this.token ? "The pairing token was rejected by this pod." : "This pod requires a pairing token.");
     // An older pod has no upload route.
-    if (response.status === 404) throw new Error("This pod can’t store attachments yet. Update Helm on it first.");
+    if (response.status === 404) throw new Error("This computer can’t store attachments yet. Update Helm on it first.");
+    if (response.status === 507) throw new Error(typeof body?.error === "string" ? body.error : "This computer's disk is full. Free up some space and try again.");
     const attachment = Attachment.safeParse(body?.attachment);
-    if (!response.ok || !attachment.success) throw new Error(typeof body?.error === "string" ? body.error : `Upload failed (HTTP ${response.status}).`);
+    if (!response.ok || !attachment.success) {
+      const rawErr = typeof body?.error === "string" ? body.error : `Upload failed (HTTP ${response.status}).`;
+      throw new Error(plainErrorMessage(rawErr, { fallback: rawErr }));
+    }
     return attachment.data;
   }
 
@@ -335,6 +339,15 @@ export class HelmClient implements HelmTransport {
   connect(callbacks: StreamCallbacks) {
     this.close();
     this.callbacks = callbacks;
+    this.openStream();
+  }
+
+  /** Try opening the event stream right away instead of waiting for backoff. */
+  reconnectNow() {
+    if (!this.callbacks) return;
+    if (this.socket && (this.socket.readyState === WebSocket.OPEN || this.socket.readyState === WebSocket.CONNECTING)) return;
+    clearTimeout(this.timer);
+    this.retries = 0;
     this.openStream();
   }
 

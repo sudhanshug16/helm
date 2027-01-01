@@ -32,11 +32,12 @@ export function PendingAttachments({ items, disabled = false, onRemove, onRetry 
         </li>;
       }
       return <li key={item.id} data-pending-attachment={item.status} title={failed ? item.error : item.name}
-        className={cx("flex h-14 max-w-[240px] min-w-0 items-center gap-2 rounded-lg border bg-surface pr-2 pl-3", failed ? "border-bad" : "border-line")}>
+        className={cx("flex min-h-14 min-w-0 items-center gap-2 rounded-lg border bg-surface pr-2 pl-3",
+          failed ? "max-w-[360px] border-bad py-2" : "h-14 max-w-[240px] border-line")}>
         {uploading ? <LoaderCircle size={16} role="status" aria-label={`Uploading ${item.name}`} className="shrink-0 animate-spin text-fg-3" />
           : failed ? <AlertTriangle size={16} className="shrink-0 text-bad" /> : <FileText size={16} className="shrink-0 text-fg-3" />}
         <span className="min-w-0 flex-1"><span className="block truncate text-xs font-medium text-fg">{item.name}</span>
-          <span className={cx("block truncate text-2xs", failed ? "text-bad" : "text-fg-3 tnum")}>{failed ? item.error : formatBytes(item.sizeBytes)}</span></span>
+          <span className={cx("block text-2xs", failed ? "line-clamp-2 break-words text-bad leading-[14px]" : "truncate text-fg-3 tnum")}>{failed ? item.error : formatBytes(item.sizeBytes)}</span></span>
         {failed && retry}
         {remove}
       </li>;

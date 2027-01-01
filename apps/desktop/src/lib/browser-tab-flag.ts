@@ -5,6 +5,91 @@ import { placeUrl, type HelmPlace } from "./places-url";
 export const isBrowserTab = (): boolean =>
   typeof window !== "undefined" && new URLSearchParams(window.location?.search ?? "").get("bare") === "1";
 
+export type HostShell = "checking" | "ardia" | "browser";
+
+let cachedHost: HostShell = "checking";
+let hostProbeStarted = false;
+const hostListeners = new Set<(host: HostShell) => void>();
+let standaloneNavigator: ((place: HelmPlace) => void) | undefined;
+
+function emitHost(next: HostShell) {
+  if (cachedHost === next) return;
+  cachedHost = next;
+  for (const fn of hostListeners) fn(next);
+}
+
+/** Reset cached host shell detection (for tests). */
+export function resetHostShellForTests(): void {
+  cachedHost = "checking";
+  hostProbeStarted = false;
+  standaloneNavigator = undefined;
+}
+
+/** Register the in-tab navigator used when running in a normal browser (outside Ardia). */
+export function setStandaloneNavigator(fn: ((place: HelmPlace) => void) | undefined): void {
+  standaloneNavigator = fn;
+}
+
+/** Navigate in-tab if running in standalone browser mode; returns true when handled. */
+export function navigateStandalone(target: HelmPlace): boolean {
+  if (cachedHost !== "browser" || !standaloneNavigator) return false;
+  standaloneNavigator(target);
+  return true;
+}
+
+export function getHostShell(): HostShell {
+  return cachedHost;
+}
+
+function startHostProbe(): void {
+  if (hostProbeStarted || typeof window === "undefined") return;
+  hostProbeStarted = true;
+  // Embedded iframes or pages inside Ardia never show the standalone browser navigation bar.
+  if (window !== window.top || (window as unknown as { ardiaPluginBridge?: unknown }).ardiaPluginBridge) {
+    emitHost("ardia");
+    return;
+  }
+  const hear = (event: MessageEvent) => {
+    if (event.source === window && event.origin === window.location.origin && event.data?.helmCanBrowse === true) {
+      clearTimeout(timer);
+      emitHost("ardia");
+    }
+  };
+  window.addEventListener("message", hear);
+  const timer = setTimeout(() => {
+    if (cachedHost === "checking") emitHost("browser");
+  }, 120);
+  try {
+    window.postMessage("helm-browse?", window.location.origin);
+  } catch {
+    clearTimeout(timer);
+    emitHost("browser");
+  }
+}
+
+/**
+ * Whether Helm is running inside Ardia (`"ardia"`) or in a normal web browser (`"browser"`).
+ * Inside Ardia nothing changes (no second navigation bar).
+ */
+export function useHostShell(): HostShell {
+  const [host, setHost] = useState<HostShell>(() => {
+    if (typeof window === "undefined") return "checking";
+    if (cachedHost !== "checking") return cachedHost;
+    if (window !== window.top || (window as unknown as { ardiaPluginBridge?: unknown }).ardiaPluginBridge) {
+      cachedHost = "ardia";
+      return "ardia";
+    }
+    return "checking";
+  });
+  useEffect(() => {
+    hostListeners.add(setHost);
+    startHostProbe();
+    setHost(cachedHost);
+    return () => { hostListeners.delete(setHost); };
+  }, []);
+  return host;
+}
+
 /** `ask`: words typed in the browser's address bar. `key` shows they were typed there, see `browser-tab.ts`. */
 export type ChatHash = { kind: "thread"; id: string; messageId?: string } | { kind: "history" } | { kind: "new"; ask?: string; key?: string } | undefined;
 export function parseChatHash(hash: string): ChatHash {

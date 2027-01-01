@@ -12,6 +12,7 @@ import {
 import { ClipId, ClipPublishToHubInput, ClipRecord, ClipTranscribeInput, ClipUpdateInput } from "./clips";
 import { ChatDebugInspectResultSchema, ChatDebugPublishResultSchema } from "./debug-chat";
 import {
+  HubAgentModeSchema,
   HubAuditEntrySchema,
   HubCloudFolderStatusSchema,
   HubCloudPodSchema,
@@ -446,6 +447,38 @@ export const DaemonSystemMethods = {
   }), "Discovered and registered CLIs."),
   "acp.discover": method(z.object({ refresh: z.boolean().default(false) }).default({ refresh: false }),
     z.object({ agents: z.array(AcpAgentInfo) }), "ACP agent harnesses detected on this pod (PATH, known locations, npx)."),
+  "ai.readiness": method(
+    z.object({ refresh: z.boolean().default(false) }).default({ refresh: false }),
+    z.object({
+      ready: z.boolean(),
+      currentModelReady: z.boolean(),
+      harnesses: z.array(z.object({
+        preset: z.enum(["claude-acp", "codex-acp", "antigravity-acp", "gemini-acp", "opencode"]),
+        label: z.string(),
+        installed: z.boolean(),
+        signedIn: z.boolean(),
+        viaHub: z.boolean(),
+        refused: z.boolean(),
+        signInCommand: z.string().optional(),
+        installUrl: z.string().optional(),
+      })),
+      apiProviders: z.array(z.object({
+        provider: z.enum(["anthropic", "openai", "gemini", "openrouter"]),
+        label: z.string(),
+        configured: z.boolean(),
+        viaHub: z.boolean(),
+        secretName: z.string(),
+        defaultModel: z.string(),
+      })),
+      company: z.object({
+        connected: z.boolean(),
+        mode: HubAgentModeSchema,
+        providesAi: z.boolean(),
+        message: z.string().optional(),
+      }),
+    }),
+    "What AI apps, company AI accounts, and API keys are ready on this computer right now.",
+  ),
   "acp.models": method(
     z.object({ preset: AcpPreset, command: z.string().min(1).optional(), args: z.array(z.string()).optional(), refresh: z.boolean().optional() }),
     AcpModelsResult,

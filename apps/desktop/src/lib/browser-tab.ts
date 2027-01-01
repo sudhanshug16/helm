@@ -90,10 +90,12 @@ export function shownPlace(section: string, state: Shown): HelmPlace | undefined
   }
 }
 
-/** Shows what the address asks for. */
+/** Shows what the address asks for, always in place on the currently mounted section. */
 function goTo(want: HelmPlace) {
   const state = useHelmStore.getState();
-  if (want.place === "board") state.openTask(want.id as TaskId | undefined);
+  if (want.place === "board") {
+    useHelmStore.setState({ taskId: want.id as TaskId | undefined, section: "board" });
+  }
   // An empty id closes the App or clip on screen.
   else if (want.place === "apps") {
     if (want.id || state.viewDetail) state.openStudioApp(want.id ?? "", want.pageId);
@@ -105,8 +107,11 @@ function goTo(want: HelmPlace) {
   } else if (want.place === "schedules") state.setAppsMode("schedules");
   else if (want.place === "memory") { if (want.id) state.openMatter(want.id); }
   else if (want.place === "settings") {
-    if (want.join) useHelmStore.setState({ hubJoinLink: want.join });
-    state.openSettings((want.tab ?? "general") as SettingsTab);
+    useHelmStore.setState({
+      section: "settings",
+      settingsTab: (want.tab ?? "general") as SettingsTab,
+      ...(want.join ? { hubJoinLink: want.join } : {}),
+    });
   }
 }
 
@@ -123,21 +128,27 @@ export function useBrowserTab(target: PopoutTarget) {
     if (/&again=1(?=&|$)/.test(window.location.search)) window.history.replaceState(null, "", window.location.pathname + window.location.search.replace(/&again=1(?=&|$)/, "") + window.location.hash);
     const { section } = target;
     const chat = section === "agents";
-    let opened = -1, last = "";
+    let opened = -1, last = "", applyingHash = false;
     const name = (title: string, place: HelmPlace["place"]) => {
       if (document.title !== title) document.title = title;
       const icon = PLACE_ICONS[place];
       if (icon) setFavicon(iconHref(...icon));
     };
     const sync = () => {
+      if (applyingHash) return;
       const state = useHelmStore.getState();
       if (!chat) {
         if (state.mode === "live" && opened !== state.session) {
           opened = state.session;
-          const before = shownPlace(section, state);
-          last = before ? placeHash(before) : "";
           const want = parsePlaceHash(section, window.location.hash);
-          if (want) goTo(want);
+          applyingHash = true;
+          try {
+            if (want) goTo(want);
+          } finally {
+            applyingHash = false;
+          }
+          const after = shownPlace(section, useHelmStore.getState());
+          last = after ? placeHash(after) : "";
           // A join link must leave the address, even when the page was on that tab already.
           if (want?.place === "settings" && want.join) last = "";
         }
@@ -193,7 +204,8 @@ export function useBrowserTab(target: PopoutTarget) {
     const theme = new MutationObserver(sync);
     theme.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
     window.addEventListener("hashchange", moved);
+    window.addEventListener("popstate", moved);
     const quiet = chat ? tellQuestionOnScreen() : undefined;
-    return () => { quiet?.(); theme.disconnect(); off(); window.removeEventListener("hashchange", moved); };
+    return () => { quiet?.(); theme.disconnect(); off(); window.removeEventListener("hashchange", moved); window.removeEventListener("popstate", moved); };
   }, [target]);
 }

@@ -155,6 +155,7 @@ export const DaemonMethods = {
   ),
 
   "acp.discover": system(DaemonSystemMethods["acp.discover"], async (p, d) => ({ agents: await d.discoverAcp(p.refresh) })),
+  "ai.readiness": system(DaemonSystemMethods["ai.readiness"], async (p, d) => d.aiReadiness(p.refresh)),
   "acp.models": system(DaemonSystemMethods["acp.models"], (p, d) => d.acpModels.get(p)),
 
   "mesh.status": system(DaemonSystemMethods["mesh.status"], (_p, d) => ({

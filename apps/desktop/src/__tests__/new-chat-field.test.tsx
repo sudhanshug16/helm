@@ -100,7 +100,7 @@ test("with helmd away: one line with Retry; a page that must sign in asks for th
   for (const issueCode of ["unauthorized", "forbidden"]) {
     await act(async () => useHelmStore.setState({ issueCode }));
     expect(root.querySelector("textarea")).toBeNull();
-    expect(root.textContent).toContain("Connect to your Helm pod");
+    expect(root.textContent).toContain(issueCode === "unauthorized" ? "Sign in to this computer" : "Helm isn’t running on this computer");
   }
 });
 
@@ -183,7 +183,7 @@ test("while it waits a starter prompt leaves the words alone; dictating is off u
   const root = await page(), mic = () => button(root, "Dictate message") as HTMLButtonElement;
   expect(mic().disabled).toBe(true);
   await send(root, "mine");
-  await click(button(root, "What needs my attention?"));
+  await click(button(root, "Plan my week"));
   expect(box(root).value).toBe("mine");
   await click(button(root, "Take back"));
   await goLive();
