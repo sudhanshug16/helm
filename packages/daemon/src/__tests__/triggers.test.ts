@@ -1,5 +1,5 @@
 import { afterAll, expect, test } from "bun:test";
-import { newId, SLACK_TRIGGER_ID, type PodId, type TriggerView } from "@helm/protocol";
+import { newId, SLACK_TRIGGER_ID, type AgentRun, type PodId, type TriggerView } from "@helm/protocol";
 import { cleanupDirs, startDaemon, type TestDaemon } from "./helpers";
 
 afterAll(() => cleanupDirs());
@@ -11,7 +11,7 @@ test("a schedule has a chat of its own, runs on request also when it is off, and
   const t = await startDaemon({ script: () => ({ text: "Done." }) });
   try {
     const made = await save(t, { name: "Morning", when: DAILY, say: "Look at the pull requests" });
-    expect(made).toMatchObject({ name: "Morning", enabled: true, threadId: `thr_${made.id.slice(4)}`, homePodId: t.daemon.core.podId, inWords: expect.any(String) });
+    expect(made).toMatchObject({ name: "Morning", enabled: true, threadId: `thr_${made.id.slice(4)}`, homePodId: t.daemon.core.podId, inWords: "Every day at 9:00 (UTC)", next: expect.stringMatching(/T09:00:00.000Z$/) });
     expect(t.daemon.core.getThread(made.threadId)).toMatchObject({ title: "Morning", kind: "side_chat" });
     // Without a name its chat is called like it.
     const unnamed = await save(t, { when: DAILY, say: "Read the mail\nand sort it" });
@@ -24,8 +24,8 @@ test("a schedule has a chat of its own, runs on request also when it is off, and
     expect(t.daemon.core.runs.require(runId).dueAt).toBeUndefined();
     expect(t.daemon.core.listThreadMessages(threadId).items.map((m) => [m.authorType, m.content])).toEqual([["agent", "Done."], ["system", "Look at the pull requests"]]);
     const { items } = await t.rpc("triggers.list");
-    expect(items.map((item: TriggerView) => item.name)).toEqual(["Morning", "Read the mail", "Slack"]);
-    expect(items[0]).toMatchObject({ enabled: false, lastRun: { id: runId, status: "completed" } });
+    expect(items.map((item: TriggerView) => item.name)).toEqual(["Read the mail", "Morning", "Slack"]); // By next time, then those without one.
+    expect(items[1]).toMatchObject({ enabled: false, lastRun: { id: runId, status: "completed" } });
     expect((await t.rpc("runs.list", { triggerId: made.id })).items.map((run: { id: string }) => run.id)).toEqual([runId]);
 
     expect(await t.rpc("triggers.delete", { id: made.id })).toEqual({ ok: true });
@@ -64,10 +64,33 @@ test("what cannot be done is refused, and leaves no chat behind", async () => {
   try {
     const chats = () => t.daemon.core.listThreads().items.length;
     const before = chats();
-    for (const input of [{ say: "Hi" }, { when: DAILY }, { when: DAILY, say: " " }, { id: newId("trigger"), name: "Gone" }]) await expect(save(t, input)).rejects.toThrow();
+    for (const input of [{ say: "Hi" }, { when: DAILY }, { when: DAILY, say: " " }, { id: newId("trigger"), name: "Gone" }, { when: { ...DAILY, cron: "* * * * *" }, say: "Hi" }]) await expect(save(t, input)).rejects.toThrow();
+    await expect(save(t, { when: { kind: "once", at: "2026-01-01T09:00:00Z", timezone: "UTC" }, say: "Hi" })).rejects.toThrow("This time is over already.");
     expect(chats()).toBe(before);
     await expect(t.rpc("triggers.runNow", { id: SLACK_TRIGGER_ID })).rejects.toThrow(/without an event/);
     await expect(t.rpc("triggers.delete", { id: newId("trigger") })).rejects.toThrow(/not_found/);
+  } finally {
+    await t.stop();
+  }
+});
+
+test("a reminder is done at its time, by this computer without a Hub, and its agent answers in the chat where it was asked", async () => {
+  const t = await startDaemon({ script: () => ({ text: "Call the bank now." }) });
+  try {
+    const { core, runtime, triggers } = t.daemon;
+    triggers.start();
+    const chat = core.createThread({ title: "Bank" });
+    const at = new Date(Date.now() + 600).toISOString();
+    const made = await save(t, { when: { kind: "once", at, timezone: "Asia/Kolkata" }, say: "Remind me to call the bank", threadId: chat.id });
+    expect(made.next).toBe(at);
+    const started = Promise.withResolvers<AgentRun>();
+    core.subscribe((e) => { if (e.type === "run.started") started.resolve(e.run); });
+    const run = await started.promise;
+    expect(run).toMatchObject({ triggerId: made.id, threadId: chat.id, dueAt: at, podId: core.podId });
+    expect(await runtime.waitForRun(run.id)).toMatchObject({ status: "completed" });
+    expect(core.listThreadMessages(chat.id).items.map((m) => m.content)).toEqual(["Call the bank now.", "Remind me to call the bank"]);
+    expect((await t.rpc("triggers.list")).items.find((item: TriggerView) => item.id === made.id)).toMatchObject({ lastRun: { id: run.id } });
+    expect(core.runs.list({ triggerId: made.id }).items).toHaveLength(1);
   } finally {
     await t.stop();
   }
