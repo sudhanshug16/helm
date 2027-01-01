@@ -439,6 +439,50 @@ describe("who goes on, and who does not", () => {
     expect(w.pods.map((p) => at(p, next))).toEqual(Array(3).fill("C3 completed"));
   });
 
+  test("a message that arrives right after its turn was given away is not started for a moment either", async () => {
+    // A is away. C is cut off from the Hub, and writes to A. B hears of it from C, and the Hub gives it to B.
+    const { w, A, B, C } = stage({ linked: (a, b) => a + b === 3 });
+    await w.play(MINUTE);
+    void A.helmd!.continuity.sleeping();
+    await w.play(SECOND);
+    A.sleep();
+    w.cut(C.id, "hub");
+    A.core.setRunPlacement({ order: [A.id] });
+    const next = C.core.startRun({ agentId: C.core.getDefaultRoleId()!, threadId: C.core.createThread({ title: "Chat" }).id, targetPodId: A.id }).id;
+    // Nothing of B comes through after the yes, so A can know only from the Hub.
+    let claimed = false;
+    w.delay = (from, _to, what) => (from === B.id && (claimed ||= what === "claim") && what !== "claim" ? 20 * SECOND : from === A.id && what === "ops" ? 2 * SECOND : 0);
+    await w.play(20 * SECOND, () => !!B.core.runs.get(next));
+    w.cut(B.id, C.id);
+    await w.play(20 * SECOND, () => !!B.core.runs.get(next) && at(B, next).startsWith("B3"));
+    openLid(w, A, true);
+    // B brought the Hub the message, but not yet that it has the turn. The Hub's next answers do not come through.
+    await w.play(20 * SECOND, () => !!A.core.runs.get(next));
+    w.cut("hub", A.id, true);
+    expect(at(A, next)).toBe("A1 queued");
+    await w.play(3 * SECOND);
+    expect(w.trail.some((line) => line.includes(`A starts ${next.slice(-4)}`))).toBe(false);
+    w.delay = () => 0;
+    w.heal();
+    await w.play(8 * MINUTE);
+    expect(w.pods.map((p) => at(p, next))).toEqual(Array(3).fill("B3 completed"));
+  });
+
+  test("a turn that its computer sent on without being heard stays with the one that the Hub gave it to", async () => {
+    const { w, A, B, C } = stage();
+    const runId = await begin(w, A);
+    w.cut(A.id, "hub");
+    await w.play(SECOND);
+    A.core.moveRun(runId, { podId: B.id, epoch: 2 });
+    firstInLine(C);
+    await w.play(8 * MINUTE);
+    expect(at(B, runId)).toBe("C3 completed");
+    w.heal();
+    await w.play(5 * MINUTE);
+    expect(w.pods.map((p) => at(p, runId))).toEqual(Array(3).fill("C3 completed"));
+    expect(w.trail.some((line) => line.includes("B starts"))).toBe(false);
+  });
+
   test("a claimer that vanishes before it begins keeps nobody from going on", async () => {
     const { w, A, B, C } = stage();
     const runId = await begin(w, A);
@@ -540,6 +584,17 @@ describe("who waits for nobody", () => {
     expect(at(B, runId)).toBe("B3 running");
   });
 
+  test("a single computer that says goodbye stops all the same, for another one may come any moment", async () => {
+    const { w, A } = stage({ pods: 1, work: ENDLESS });
+    const runId = await begin(w, A);
+    void A.helmd!.continuity.sleeping();
+    await w.play(SECOND);
+    expect(works(w, runId)).toBe("");
+    A.helmd!.continuity.woke();
+    await w.play(SECOND);
+    expect([held(A), works(w, runId)]).toEqual([0, "A"]);
+  });
+
   test("a Hub that never answered holds nobody up", async () => {
     const { w, A } = stage({ work: ENDLESS });
     w.hub.asleep = true;
@@ -561,6 +616,22 @@ describe("who waits for nobody", () => {
       await w.play(MINUTE);
       expect(at(B, next)).toMatch(/^[ABC]\d running$/);
     }
+  });
+
+  test("one that was taken off a Hub which did not hear it keeps its later turns, for those bring the Hub this news", async () => {
+    const { w, A, B } = stage({ linked: pair, work: ENDLESS });
+    await w.play(MINUTE);
+    w.cut(A.id, "hub");
+    A.usesHub = false;
+    await w.play(MINUTE);
+    const runId = A.say();
+    // All that B ever hears of it is that it waits for A, which would be reason enough.
+    await w.play(5 * SECOND, () => !!B.core.runs.get(runId));
+    expect(at(B, runId)).toBe("A1 queued");
+    w.cut(A.id, B.id);
+    w.cut(A.id, w.pods[2]!.id);
+    await w.play(5 * MINUTE);
+    expect([at(B, runId), works(w, runId)]).toEqual(["A1 queued", "A"]);
   });
 
   test("taken off a Hub that does not answer, a computer waits no longer", async () => {
@@ -604,9 +675,11 @@ function desk(post: (answer: unknown) => unknown = (answer) => answer) {
   const user = store.createUser({ email: "me@example.com", name: "Me", role: "member", allowedProviders: [], monthlyTokenLimit: null }).id;
   let keepers = new RunKeepers(store, () => time.now);
   const sent: number[] = [];
+  const bodies: RunBeatRequest[] = [];
   const hub: RunHub = { id: "hub", sync: async () => undefined, post: async (_what, body) => {
     const text = JSON.stringify(body);
     sent.push(text.length);
+    bodies.push(JSON.parse(text));
     return post(keepers.beat(user, JSON.parse(text) as RunBeatRequest));
   } };
   const clock = { now: () => time.now, after: () => () => undefined };
@@ -619,7 +692,7 @@ function desk(post: (answer: unknown) => unknown = (answer) => answer) {
     if ("late" in answer) throw new Error("late");
     return answer;
   };
-  return { time, sent, link, ask, restart: () => { keepers = new RunKeepers(store, () => time.now); } };
+  return { time, sent, bodies, link, ask, restart: () => { keepers = new RunKeepers(store, () => time.now); } };
 }
 const SAY_NOTHING: BeatBody = { podName: "A", working: [], ended: [], claims: [], checkpoints: [] };
 
@@ -676,4 +749,22 @@ test("a goodbye is the last word, also when a beat was under way", async () => {
   }
   await Promise.all([before, goodbye]);
   expect(ask(PODS[1]).pods[0]).toMatchObject({ podId: PODS[0], leaving: true });
+});
+
+test("a computer goes on without the Hub only after the Hub has heard that it will", async () => {
+  const { time, bodies, link, ask } = desk();
+  const hubLink = link(PODS[0]);
+  const beat = async () => { time.now += 2_000; await hubLink.beat(() => SAY_NOTHING, { bare: true }); return [bodies.at(-1)!.yields, hubLink.free]; };
+  // Until the Hub names somebody else, it says that it needs no answers.
+  expect(await beat()).toEqual([false, false]); // the Hub just started: it cannot tell yet
+  expect(await beat()).toEqual([true, false]);
+  time.now += 45_000;
+  expect(await beat()).toEqual([true, false]);
+  expect(await beat()).toEqual([false, true]);
+  ask(PODS[1]);
+  expect(await beat()).toEqual([false, false]);
+  expect(await beat()).toEqual([true, false]);
+  expect(hubLink.permits).toBe(true);
+  time.now += 30_000;
+  expect(hubLink.permits).toBe(false);
 });

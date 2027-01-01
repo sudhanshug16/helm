@@ -1068,13 +1068,10 @@ export class RunContinuity {
   /** Ask the Hub for a run that `from` has, and `use` it when it says yes. A claim that was not used is given back with the next beat. */
   private async claim(run: AgentRun, { epoch, podId }: RunClaimRequest["from"], use: (epoch: number) => void, still: () => boolean = () => true): Promise<boolean> {
     if (this.asleep || !this.hasStill(run) || !still()) return false;
-    const askedAt = this.now;
     this.claims.add(run.id);
     try {
       const answer = await this.link.claim({ ...run, runId: run.id }, { epoch, podId });
-      // The answer may have waited for a computer that slept: by now somebody else may have the run.
-      this.noticeSleep();
-      const ok = !!answer?.ok && !this.asleep && this.hasStill(run) && still() && this.now - askedAt < this.deps.timing.silentMs / 3;
+      const ok = !!answer?.ok && !this.asleep && this.hasStill(run) && still();
       if (ok) use(epoch + CLAIM_EPOCHS);
       else this.refused.set(run.id, { until: this.now + 2 * this.deps.timing.beatMs, ...(answer && !answer.ok && { holder: answer.holder }) });
       if (answer?.keeps) this.kept.set(run.id, podId);

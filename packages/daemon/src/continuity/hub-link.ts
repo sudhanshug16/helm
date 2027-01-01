@@ -32,8 +32,6 @@ export class HubLink {
   private parting?: Promise<void>;
   /** When the newest beat that was answered was sent. */
   private okAt = Number.NEGATIVE_INFINITY;
-  /** Only answers to beats sent since then count. */
-  private awakeSince: number;
   /** The newest beat that was answered, and the newest one that said `yields`, by their `sentAt`. */
   private answeredAt = 0;
   private yieldedAt = 0;
@@ -61,9 +59,7 @@ export class HubLink {
     leaves: () => void;
     /** Every answer, as it comes. */
     heard: (answer: RunBeatResponse, sentAt: number) => void;
-  }) {
-    this.awakeSince = this.now;
-  }
+  }) {}
 
   private get now(): number {
     return this.deps.clock.now();
@@ -207,16 +203,14 @@ export class HubLink {
     }
   }
 
-  /** This computer slept: what was said before counts for nothing. */
+  /** The network may be back with the computer: ask at once. */
   woke(): void {
-    this.awakeSince = this.now;
-    this.answer = undefined;
     this.retryAt = 0;
   }
 
   /** Rule 2. */
   get permits(): boolean {
-    return this.free || (this.okAt >= this.awakeSince && this.now - this.okAt < this.scaled(OWNER_STOPS_MS));
+    return this.free || this.now - this.okAt < this.scaled(OWNER_STOPS_MS);
   }
 
   /** The Hub answered a moment ago. */
