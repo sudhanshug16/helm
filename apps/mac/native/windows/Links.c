@@ -265,5 +265,12 @@ bool HelmWinLinksHandleCopyData(const COPYDATASTRUCT *cds) {
         helm_post((const uint8_t *)cds->lpData, cds->cbData);
         return true;
     }
+    if (cds->dwData == HELM_COPYDATA_DRAW && !HelmWinIsReleased() && cds->lpData && cds->cbData > 0 && cds->cbData < 2048) {
+        char spec[2048];
+        memcpy(spec, cds->lpData, cds->cbData);
+        spec[cds->cbData] = '\0';
+        HelmWinDrawRequest(spec);
+        return true;
+    }
     return false;
 }

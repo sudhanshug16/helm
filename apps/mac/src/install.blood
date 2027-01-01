@@ -5,6 +5,8 @@ namespace helm.install
 pub shareable extern service Native {
     fn fetch(ask: [u8], mut out: [u8]) -> i64 = "helm_updates_fetch"
     fn sha256(path: [u8], mut out: [u8]) -> i64 = "helm_updates_sha256"
+    /// Unpacks a ZIP archive to `dst` using UTF-16 Win32 APIs (Windows only; returns 1 on success).
+    fn unpack(zip: [u8], dst: [u8]) -> i32 = "helm_updates_unpack"
 }
 
 /// Why there is no update, for the person.
@@ -36,6 +38,7 @@ pub shareable service Tools {
     fn fetch(ask: Ask) -> Got
     /// Empty when the file can't be read.
     fn sha256(path: str) -> str
+    fn unpack(zip: str, dst: str) -> bool
 }
 pub layer Tools.Live: Tools needs { Native, std.sys.Process } {
     fn run(program: str, args: [str], env: [str], seconds: u64) -> Ran {
@@ -56,6 +59,7 @@ pub layer Tools.Live: Tools needs { Native, std.sys.Process } {
         let room: Vec<u8> = Vec.filled(64, 0)
         if Native.sha256(path, mut room) == 64 { std.text.from_utf8_lossy(room) } else { "" }
     }
+    fn unpack(zip: str, dst: str) -> bool { Native.unpack(zip, dst) == 1 }
 }
 
 layer helm.install.Needs = { Tools, std.sys.Fs, std.sys.Process, std.sys.Clock }
@@ -251,7 +255,7 @@ priv fn put_in_windows(c: helm.Config, want: Want) needs { helm.install.Needs } 
 
     let unpacked = "${stage(c)}/unpacked"
     try { std.sys.Fs.make_dir_all(unpacked)? } catch { std.sys.IoError { kind, .. } => fail Failed { why: "Helm couldn't unpack the download: ${std.text.show(kind)}." } }
-    let _ = must("tar.exe", ["-xf", zip.clone(), "-C", unpacked.clone()], 300)?
+    if !Tools.unpack(zip, unpacked) { fail Failed { why: "Helm couldn't unpack the Windows update archive." } }
 
     let new_exe = "$unpacked/helm.exe"
     let pe = std.bytes.Bytes.new()

@@ -38,6 +38,14 @@ static bool         dirty_title = false;
 // --- Programmatic 16x16 tray icon (no .rc resource compiler needed) -----------------------------------------------------
 
 static HICON create_helm_icon(void) {
+    // Prefer the multi-resolution Helm icon embedded into helm.exe (resource ID 1).
+    HICON embedded = (HICON)LoadImageW(
+        GetModuleHandleW(NULL), MAKEINTRESOURCEW(1), IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR);
+    if (embedded) {
+        tray_icon_owned = true;
+        return embedded;
+    }
     const int W = 16, H = 16;
     BITMAPV5HEADER bi;
     memset(&bi, 0, sizeof(bi));

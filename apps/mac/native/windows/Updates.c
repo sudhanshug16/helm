@@ -5,6 +5,7 @@
 #include "HelmWin.h"
 #include "HelmCommon.h"
 #include "MenuJson.h"
+#include "Zip.h"
 
 #include <bcrypt.h>
 #include <fcntl.h>
@@ -459,4 +460,20 @@ int32_t helm_report_send(const uint8_t *url, size_t url_len,
     if (hConnect) WinHttpCloseHandle(hConnect);
     WinHttpCloseHandle(hSession);
     return (int32_t)status_code;
+}
+
+int32_t helm_updates_unpack(const uint8_t *zip, size_t zip_len, const uint8_t *dst, size_t dst_len) {
+    if (!zip || zip_len == 0 || !dst || dst_len == 0) return 0;
+    wchar_t wzip[4096], wdst[4096];
+    if (HelmWinUtf8ToWide((const char *)zip, zip_len, wzip, 4096) == 0) return 0;
+    if (HelmWinUtf8ToWide((const char *)dst, dst_len, wdst, 4096) == 0) return 0;
+    for (size_t i = 0; wzip[i]; i++) if (wzip[i] == L'/') wzip[i] = L'\\';
+    for (size_t i = 0; wdst[i]; i++) if (wdst[i] == L'/') wdst[i] = L'\\';
+    char err[256] = "";
+    if (!HelmWinZipExtract(wzip, 0, 0, wdst, false, NULL, NULL, err, sizeof(err))) {
+        fprintf(stderr, "[helm-win] helm_updates_unpack failed: %s\n", err);
+        fflush(stderr);
+        return 0;
+    }
+    return 1;
 }

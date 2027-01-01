@@ -24,11 +24,12 @@
 #define WM_APP_UI_DISPATCH  (WM_APP + 6)
 #define WM_APP_HOTKEY_REQ   (WM_APP + 7)
 
-// WM_COPYDATA payload tags for second-instance handover & test click routing.
+// WM_COPYDATA payload tags for second-instance handover, test click routing & screenshot capture.
 #define HELM_COPYDATA_LINK         0x484C4E4Bu // "HLNK"
 #define HELM_COPYDATA_REOPEN       0x4852454Fu // "HREO"
 #define HELM_COPYDATA_NOTICE_CLICK 0x484E5443u // "HNTC"
 #define HELM_COPYDATA_SAY          0x48534159u // "HSAY" (non-released test builds only)
+#define HELM_COPYDATA_DRAW         0x48445257u // "HDRW" (non-released test builds only: render UI PNGs)
 
 // Posts raw packed message bytes to the Blood core queue (App.c).
 void helm_post(const uint8_t *message, size_t length);
@@ -56,16 +57,73 @@ size_t HelmWinWideToUtf8(const wchar_t *wide, char *out, size_t cap);
 // Creates parent directories recursively (handles drive roots like C:\ and both / and \).
 void HelmWinMkdirP(const wchar_t *dir);
 
-// Shared Win32 UI helpers (Ui.c).
+// Shared Win32 UI helpers & Windows 11 Fluent palette (Ui.c).
+typedef struct HelmWinTheme {
+    bool     dark;
+    COLORREF bg;
+    COLORREF card;
+    COLORREF surface;
+    COLORREF border;
+    COLORREF text;
+    COLORREF muted;
+    COLORREF accent;
+    COLORREF accent_text;
+    COLORREF sel_bg;
+    COLORREF btn_bg;
+    COLORREF btn_hover;
+    COLORREF btn_border;
+    COLORREF danger;
+    COLORREF success;
+} HelmWinTheme;
+
 typedef void (*HelmWinUiFn)(void *ctx);
 void  HelmWinUiDispatch(HelmWinUiFn fn, void *ctx);
 void  HelmWinUiHandleDispatch(LPARAM lParam);
 bool  HelmWinIsDarkMode(void);
+void  HelmWinSetDarkOverride(int mode); // -1 = system, 0 = light, 1 = dark (test builds)
+void  HelmWinSetDpiOverride(int dpi);   // 0 = system, 96/144/192 (test builds)
+void  HelmWinGetTheme(HelmWinTheme *out, bool force_dark);
+int   HelmWinDpiForHwnd(HWND hwnd);
+int   HelmWinScale(int px, int dpi);
 void  HelmWinStyleWindow(HWND hwnd, bool dark, bool exclude_capture, bool rounded);
 HFONT HelmWinUiFont(int style);
+HFONT HelmWinUiFontDpi(int style, int dpi);
+void  HelmWinFillRoundRect(HDC hdc, RECT rc, int radius, COLORREF fill, COLORREF border);
+void  HelmWinDrawFluentButton(const DRAWITEMSTRUCT *dis, const HelmWinTheme *th, int dpi, bool primary);
+void  HelmWinSetAccessibleName(HWND hwnd, const wchar_t *name);
+bool  HelmWinIsDialogHwnd(HWND hwnd);
 void  HelmWinPrimaryMonitorWork(RECT *bounds_out, RECT *work_out);
 bool  HelmWinCopyTextClipboard(const char *utf8, size_t len);
 bool  HelmWinWritePngBgra(const char *path_utf8, const uint8_t *bgra, int width, int height);
+bool  HelmWinCaptureHwndPng(HWND hwnd, const char *path_utf8);
+void  HelmWinDrawRequest(const char *spec_utf8);
+
+// Live camera preview feed into HelmClipsBubble (Pills.c).
+void  HelmWinClipsBubbleSetFrame(const uint8_t *bgra, int w, int h);
+// Theme/DPI refresh hooks for screenshot & WM_SETTINGCHANGE support.
+void  HelmWinSetupRefreshTheme(void);
+void  HelmWinSearchRefreshTheme(void);
+void  HelmWinPointRefreshTheme(void);
+void  HelmWinPillsRefreshTheme(void);
+
+// Bounded-timeout UI Automation inspection for Ask Helm (Uia.c).
+typedef struct HelmUiaResult {
+    bool  ok;
+    bool  is_helm;
+    bool  timed_out;
+    DWORD pid;
+    RECT  bounds;
+    char  app[256];
+    char  window[512];
+    char  role[64];
+    char  title[512];
+    char  value[1024];
+    char  snippet[256];
+    char  text[2048];
+    char  url[2048];
+} HelmUiaResult;
+void HelmWinUiaFront(HWND fg, HelmUiaResult *out, DWORD timeout_ms);
+void HelmWinUiaHit(POINT pt, HelmUiaResult *out, DWORD timeout_ms);
 
 // Win32 tray window + Shell_NotifyIconW + HMENU (Tray.c).
 void HelmWinTrayStart(void);

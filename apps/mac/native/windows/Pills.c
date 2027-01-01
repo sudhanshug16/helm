@@ -1,8 +1,8 @@
-// Native Win32 non-activating floating pills & panels:
-//   - HelmDictationPill (WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW, WDA_EXCLUDEFROMCAPTURE)
-//   - HelmClipsPanel (recorder setup window)
-//   - HelmClipsPill (non-activating recording bar)
-//   - HelmClipsBubble (non-activating circular camera overlay)
+// Windows 11 Fluent non-activating pills & Clips recorder panel:
+//   - HelmDictationPill (WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW, WDA_EXCLUDEFROMCAPTURE, live waveform)
+//   - HelmClipsPanel (Windows 11 Fluent recorder setup window, PerMonitorV2 DPI, Tab stops, UIA names)
+//   - HelmClipsPill (non-activating Windows 11 recording bar with accent Stop pill)
+//   - HelmClipsBubble (non-activating circular live webcam overlay)
 //   - helm_dictation_screens, helm_clips_copy, helm_clips_place (GetSaveFileNameW)
 #include "HelmWin.h"
 #include "HelmCommon.h"
@@ -13,10 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-typedef struct TextArg {
-    char  *buf;
-    size_t len;
-} TextArg;
+typedef struct TextArg { char *buf; size_t len; } TextArg;
 
 static TextArg *make_arg(const uint8_t *p, size_t len) {
     TextArg *a = (TextArg *)malloc(sizeof(TextArg));
@@ -33,21 +30,108 @@ static TextArg *make_arg(const uint8_t *p, size_t len) {
 // 1. Dictation Pill (never steals focus: WS_EX_NOACTIVATE + WM_MOUSEACTIVATE -> MA_NOACTIVATE)
 // ========================================================================================================================
 
-#define IDC_DP_LBL  5001
-#define IDC_DP_TIME 5002
-#define IDC_DP_MIC  5003
+#define IDC_DP_MIC 5003
 
 static const wchar_t *DP_CLASS = L"HelmDictationPill";
 static HWND dp_hwnd = NULL;
-static HWND dp_lbl = NULL;
-static HWND dp_time = NULL;
 static HWND dp_mic = NULL;
 static bool dp_class_reg = false;
+static HelmWinTheme dp_theme;
+static char dp_label[128] = "Listening";
+static char dp_time[32] = "";
+static char dp_phase[32] = "listening";
+static double dp_level = 0.2;
+static bool dp_has_mic = false;
+
+static void layout_dp(int dpi) {
+    if (!dp_hwnd) return;
+    int w = HelmWinScale(360, dpi), h = HelmWinScale(48, dpi);
+    RECT work;
+    HelmWinPrimaryMonitorWork(NULL, &work);
+    int x = work.left + ((work.right - work.left) - w) / 2;
+    int y = work.bottom - h - HelmWinScale(24, dpi);
+    SetWindowPos(dp_hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+    if (dp_mic) {
+        MoveWindow(dp_mic, w - HelmWinScale(68, dpi), HelmWinScale(10, dpi), HelmWinScale(56, dpi), HelmWinScale(28, dpi), TRUE);
+        SendMessageW(dp_mic, WM_SETFONT, (WPARAM)HelmWinUiFontDpi(3, dpi), TRUE);
+    }
+}
 
 static LRESULT CALLBACK dp_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
         case WM_MOUSEACTIVATE:
             return MA_NOACTIVATE;
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC hdc = BeginPaint(hwnd, &ps);
+            RECT rc;
+            GetClientRect(hwnd, &rc);
+            int dpi = HelmWinDpiForHwnd(hwnd);
+            HelmWinFillRoundRect(hdc, rc, HelmWinScale(12, dpi), dp_theme.bg, dp_theme.border);
+
+            // Status indicator dot (red listening / accent busy / green done / red error)
+            COLORREF dot_c = dp_theme.accent;
+            if (strcmp(dp_phase, "listening") == 0) dot_c = RGB(239, 68, 68);
+            else if (strcmp(dp_phase, "done") == 0) dot_c = dp_theme.success;
+            else if (strcmp(dp_phase, "error") == 0) dot_c = dp_theme.danger;
+            int dr = HelmWinScale(5, dpi);
+            int dx = HelmWinScale(18, dpi), dy = (rc.bottom - rc.top) / 2;
+            HBRUSH dbr = CreateSolidBrush(dot_c);
+            HPEN dpen = CreatePen(PS_SOLID, 1, dot_c);
+            HGDIOBJ ob = SelectObject(hdc, dbr);
+            HGDIOBJ op = SelectObject(hdc, dpen);
+            Ellipse(hdc, dx - dr, dy - dr, dx + dr, dy + dr);
+            SelectObject(hdc, op); SelectObject(hdc, ob);
+            DeleteObject(dpen); DeleteObject(dbr);
+
+            // Label
+            wchar_t wl[128];
+            HelmWinUtf8ToWide(dp_label, strlen(dp_label), wl, 128);
+            RECT lrc = { HelmWinScale(34, dpi), 0, rc.right - HelmWinScale(150, dpi), rc.bottom };
+            HGDIOBJ of = SelectObject(hdc, HelmWinUiFontDpi(1, dpi));
+            SetBkMode(hdc, TRANSPARENT);
+            SetTextColor(hdc, dp_theme.text);
+            DrawTextW(hdc, wl, -1, &lrc, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+            // Mini 5-bar live level meter while listening
+            if (strcmp(dp_phase, "listening") == 0) {
+                static const double scales[5] = { 0.45, 0.85, 1.0, 0.75, 0.50 };
+                int bx = rc.right - HelmWinScale(142, dpi);
+                HBRUSH mb = CreateSolidBrush(dp_theme.accent);
+                for (int i = 0; i < 5; i++) {
+                    double lv = dp_level * scales[i];
+                    if (lv < 0.15) lv = 0.15; if (lv > 1.0) lv = 1.0;
+                    int bh = HelmWinScale((int)(lv * 18.0), dpi);
+                    if (bh < 3) bh = 3;
+                    RECT bar = { bx + i * HelmWinScale(6, dpi), dy - bh / 2,
+                                 bx + i * HelmWinScale(6, dpi) + HelmWinScale(3, dpi), dy + bh / 2 };
+                    FillRect(hdc, &bar, mb);
+                }
+                DeleteObject(mb);
+            }
+
+            // Timer
+            if (dp_time[0]) {
+                wchar_t wt[32];
+                HelmWinUtf8ToWide(dp_time, strlen(dp_time), wt, 32);
+                RECT trc = { rc.right - HelmWinScale(106, dpi), 0, rc.right - HelmWinScale(74, dpi), rc.bottom };
+                SelectObject(hdc, HelmWinUiFontDpi(3, dpi));
+                SetTextColor(hdc, dp_theme.muted);
+                DrawTextW(hdc, wt, -1, &trc, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+            }
+
+            SelectObject(hdc, of);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_DRAWITEM: {
+            const DRAWITEMSTRUCT *dis = (const DRAWITEMSTRUCT *)lParam;
+            if (dis && dis->CtlID == IDC_DP_MIC) {
+                HelmWinDrawFluentButton(dis, &dp_theme, HelmWinDpiForHwnd(hwnd), false);
+                return TRUE;
+            }
+            break;
+        }
         case WM_COMMAND:
             if (HIWORD(wParam) == BN_CLICKED && LOWORD(wParam) == IDC_DP_MIC) {
                 HelmWinPost("dictation", "pill", "mics");
@@ -68,34 +152,23 @@ static void ensure_dp_window(void) {
         wc.lpfnWndProc = dp_wndproc;
         wc.hInstance = inst;
         wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
-        wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
         wc.lpszClassName = DP_CLASS;
         RegisterClassExW(&wc);
         dp_class_reg = true;
     }
-    RECT work;
-    HelmWinPrimaryMonitorWork(NULL, &work);
-    int w = 360, h = 48;
-    int x = work.left + ((work.right - work.left) - w) / 2;
-    int y = work.bottom - h - 24;
+    HelmWinGetTheme(&dp_theme, true);
     dp_hwnd = CreateWindowExW(
         WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
         DP_CLASS, L"Helm Dictation",
-        WS_POPUP | WS_BORDER,
-        x, y, w, h, NULL, NULL, inst, NULL);
+        WS_POPUP,
+        100, 100, 360, 48, NULL, NULL, inst, NULL);
     if (!dp_hwnd) return;
     HelmWinStyleWindow(dp_hwnd, true, true, true);
-
-    HFONT f = HelmWinUiFont(0);
-    dp_lbl = CreateWindowExW(0, L"STATIC", L"Listening...", WS_CHILD | WS_VISIBLE | SS_LEFT,
-                             14, 14, 200, 20, dp_hwnd, (HMENU)(UINT_PTR)IDC_DP_LBL, inst, NULL);
-    dp_time = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_RIGHT,
-                              220, 14, 60, 20, dp_hwnd, (HMENU)(UINT_PTR)IDC_DP_TIME, inst, NULL);
-    dp_mic = CreateWindowExW(0, L"BUTTON", L"Mic", WS_CHILD | BS_PUSHBUTTON,
-                             290, 10, 56, 28, dp_hwnd, (HMENU)(UINT_PTR)IDC_DP_MIC, inst, NULL);
-    SendMessageW(dp_lbl, WM_SETFONT, (WPARAM)f, TRUE);
-    SendMessageW(dp_time, WM_SETFONT, (WPARAM)f, TRUE);
-    SendMessageW(dp_mic, WM_SETFONT, (WPARAM)f, TRUE);
+    HelmWinSetAccessibleName(dp_hwnd, L"Helm Dictation status");
+    dp_mic = CreateWindowExW(0, L"BUTTON", L"Mic", WS_CHILD | BS_OWNERDRAW,
+                             0, 0, 10, 10, dp_hwnd, (HMENU)(UINT_PTR)IDC_DP_MIC, inst, NULL);
+    HelmWinSetAccessibleName(dp_mic, L"Choose microphone");
+    layout_dp(HelmWinDpiForHwnd(dp_hwnd));
 }
 
 static void render_dp_ui(void *raw) {
@@ -108,19 +181,21 @@ static void render_dp_ui(void *raw) {
     }
     ensure_dp_window();
     if (dp_hwnd) {
-        char phase[32] = "", label[128] = "", time_s[32] = "", mic[128] = "";
-        HelmParseJsonString(a->buf, a->len, "phase", phase, sizeof(phase));
-        HelmParseJsonString(a->buf, a->len, "label", label, sizeof(label));
-        HelmParseJsonString(a->buf, a->len, "time", time_s, sizeof(time_s));
+        HelmWinGetTheme(&dp_theme, true);
+        char mic[128] = "";
+        dp_phase[0] = dp_label[0] = dp_time[0] = '\0';
+        HelmParseJsonString(a->buf, a->len, "phase", dp_phase, sizeof(dp_phase));
+        HelmParseJsonString(a->buf, a->len, "label", dp_label, sizeof(dp_label));
+        HelmParseJsonString(a->buf, a->len, "time", dp_time, sizeof(dp_time));
         HelmParseJsonString(a->buf, a->len, "mic", mic, sizeof(mic));
-        wchar_t wl[128], wt[32];
-        const char *txt = label[0] ? label : phase;
-        HelmWinUtf8ToWide(txt, strlen(txt), wl, 128);
-        HelmWinUtf8ToWide(time_s, strlen(time_s), wt, 32);
-        SetWindowTextW(dp_lbl, wl);
-        SetWindowTextW(dp_time, wt);
-        ShowWindow(dp_mic, mic[0] ? SW_SHOW : SW_HIDE);
+        dp_level = HelmParseJsonNumber(a->buf, a->len, "level", 0.25);
+        if (!dp_label[0]) snprintf(dp_label, sizeof(dp_label), "%s", dp_phase[0] ? dp_phase : "Listening");
+        dp_has_mic = (mic[0] != '\0');
+        layout_dp(HelmWinDpiForHwnd(dp_hwnd));
+        ShowWindow(dp_mic, dp_has_mic ? SW_SHOW : SW_HIDE);
         ShowWindow(dp_hwnd, SW_SHOWNOACTIVATE);
+        InvalidateRect(dp_hwnd, NULL, TRUE);
+        UpdateWindow(dp_hwnd);
     }
     free(a->buf); free(a);
 }
@@ -130,12 +205,7 @@ void helm_dictation_pill(const uint8_t *view, size_t len) {
     if (a) HelmWinUiDispatch(render_dp_ui, a);
 }
 
-typedef struct ScreenAcc {
-    char  *buf;
-    size_t cap;
-    size_t used;
-    int    count;
-} ScreenAcc;
+typedef struct ScreenAcc { char *buf; size_t cap; size_t used; int count; } ScreenAcc;
 
 static BOOL CALLBACK enum_dict_mon(HMONITOR mon, HDC hdc, LPRECT lprc, LPARAM data) {
     (void)hdc; (void)lprc;
@@ -158,8 +228,7 @@ static BOOL CALLBACK enum_dict_mon(HMONITOR mon, HDC hdc, LPRECT lprc, LPARAM da
 
 int64_t helm_dictation_screens(uint8_t *out, size_t room) {
     char list[1024] = "";
-    ScreenAcc sa;
-    sa.buf = list; sa.cap = sizeof(list); sa.used = 0; sa.count = 0;
+    ScreenAcc sa = { list, sizeof(list), 0, 0 };
     EnumDisplayMonitors(NULL, NULL, enum_dict_mon, (LPARAM)&sa);
     if (sa.count == 0) {
         RECT b;
@@ -173,7 +242,7 @@ int64_t helm_dictation_screens(uint8_t *out, size_t room) {
 }
 
 // ========================================================================================================================
-// 2. Clips Recorder Panel, Clips Pill (non-activating), Camera Bubble, Save Dialog, Clipboard
+// 2. Clips Recorder Panel (Windows 11 Fluent), Clips Pill (non-activating), Live Camera Bubble, Save Dialog, Clipboard
 // ========================================================================================================================
 
 #define CP_BTN_BASE 6000u
@@ -187,7 +256,14 @@ static bool cp_class_reg = false;
 static bool cp_prog_close = false;
 static char cp_btn_id[CP_MAX_BTNS][64];
 static char cp_btn_val[CP_MAX_BTNS][128];
+static bool cp_btn_active[CP_MAX_BTNS];
 static int  cp_btn_count = 0;
+static HelmWinTheme cp_theme;
+static HBRUSH cp_bg_brush = NULL;
+static char  *cp_last_json = NULL;
+static size_t cp_last_len = 0;
+
+static void render_cp_from_json(const char *json, size_t len);
 
 static void post_clip_pick(const char *id, const char *val) {
     char json[384];
@@ -197,6 +273,36 @@ static void post_clip_pick(const char *id, const char *val) {
 
 static LRESULT CALLBACK cp_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
+        case WM_ERASEBKGND: {
+            HDC hdc = (HDC)wParam;
+            RECT rc;
+            GetClientRect(hwnd, &rc);
+            HBRUSH b = CreateSolidBrush(cp_theme.bg);
+            FillRect(hdc, &rc, b);
+            DeleteObject(b);
+            return 1;
+        }
+        case WM_CTLCOLORSTATIC: {
+            HDC hdc = (HDC)wParam;
+            SetTextColor(hdc, cp_theme.muted);
+            SetBkMode(hdc, TRANSPARENT);
+            return (LRESULT)(cp_bg_brush ? cp_bg_brush : GetStockObject(NULL_BRUSH));
+        }
+        case WM_DRAWITEM: {
+            const DRAWITEMSTRUCT *dis = (const DRAWITEMSTRUCT *)lParam;
+            if (dis) {
+                bool primary = (dis->CtlID == IDC_CP_REC || dis->CtlID == IDC_CP_ALL);
+                if (dis->CtlID >= CP_BTN_BASE && dis->CtlID < CP_BTN_BASE + (UINT)cp_btn_count) {
+                    primary = cp_btn_active[dis->CtlID - CP_BTN_BASE];
+                }
+                HelmWinDrawFluentButton(dis, &cp_theme, HelmWinDpiForHwnd(hwnd), primary);
+                return TRUE;
+            }
+            break;
+        }
+        case WM_DPICHANGED:
+            if (cp_last_json) render_cp_from_json(cp_last_json, cp_last_len);
+            return 0;
         case WM_COMMAND:
             if (HIWORD(wParam) == BN_CLICKED) {
                 UINT id = LOWORD(wParam);
@@ -225,8 +331,7 @@ static void find_panel_val(const char *json, size_t len, const char *id, char *o
     out[0] = '\0';
     const char *vs = NULL; size_t vl = 0;
     if (!HelmParseJsonSlice(json, len, "values", &vs, &vl) || vl < 2 || *vs != '[') return;
-    const char *cur = vs + 1, *end = vs + vl;
-    const char *is = NULL; size_t il = 0;
+    const char *cur = vs + 1, *end = vs + vl, *is = NULL; size_t il = 0;
     while (HelmJsonNextArrayElem(&cur, end, &is, &il)) {
         char k[64] = "";
         HelmParseJsonString(is, il, "id", k, sizeof(k));
@@ -237,19 +342,13 @@ static void find_panel_val(const char *json, size_t len, const char *id, char *o
     }
 }
 
-static void render_cp_ui(void *raw) {
-    TextArg *a = (TextArg *)raw;
-    if (!a) return;
-    if (a->len == 0) {
-        if (cp_hwnd && IsWindow(cp_hwnd)) {
-            cp_prog_close = true;
-            DestroyWindow(cp_hwnd);
-            cp_prog_close = false;
-        }
-        free(a->buf); free(a);
-        return;
-    }
+static void render_cp_from_json(const char *json, size_t len) {
+    if (!json || len == 0) return;
     HINSTANCE inst = GetModuleHandleW(NULL);
+    HelmWinGetTheme(&cp_theme, false);
+    if (cp_bg_brush) DeleteObject(cp_bg_brush);
+    cp_bg_brush = CreateSolidBrush(cp_theme.bg);
+
     if (!cp_hwnd || !IsWindow(cp_hwnd)) {
         if (!cp_class_reg) {
             WNDCLASSEXW wc;
@@ -258,7 +357,7 @@ static void render_cp_ui(void *raw) {
             wc.lpfnWndProc = cp_wndproc;
             wc.hInstance = inst;
             wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
-            wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
+            wc.hIcon = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON, 32, 32, LR_DEFAULTCOLOR);
             wc.lpszClassName = CP_CLASS;
             RegisterClassExW(&wc);
             cp_class_reg = true;
@@ -268,27 +367,32 @@ static void render_cp_ui(void *raw) {
         cp_hwnd = CreateWindowExW(
             0, CP_CLASS, L"Record a Clip",
             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU,
-            work.left + 120, work.top + 120, 420, 360, NULL, NULL, inst, NULL);
-        HelmWinStyleWindow(cp_hwnd, HelmWinIsDarkMode(), true, true);
+            work.left + 120, work.top + 120, 440, 360, NULL, NULL, inst, NULL);
+        HelmWinSetAccessibleName(cp_hwnd, L"Record a Clip");
     }
-    if (!cp_hwnd) { free(a->buf); free(a); return; }
+    if (!cp_hwnd) return;
+    HelmWinStyleWindow(cp_hwnd, cp_theme.dark, true, true);
 
+    int dpi = HelmWinDpiForHwnd(cp_hwnd);
     HWND ch = GetWindow(cp_hwnd, GW_CHILD);
     while (ch) { HWND nx = GetWindow(ch, GW_HWNDNEXT); DestroyWindow(ch); ch = nx; }
     cp_btn_count = 0;
 
-    HFONT f = HelmWinUiFont(0);
-    char rec_lbl[64] = "Record", ready_s[8] = "", note[256] = "", note_btn[64] = "";
-    find_panel_val(a->buf, a->len, "record", rec_lbl, sizeof(rec_lbl));
-    find_panel_val(a->buf, a->len, "ready", ready_s, sizeof(ready_s));
-    HelmParseJsonString(a->buf, a->len, "note", note, sizeof(note));
-    HelmParseJsonString(a->buf, a->len, "button", note_btn, sizeof(note_btn));
+    HFONT f_body = HelmWinUiFontDpi(0, dpi);
+    HFONT f_small = HelmWinUiFontDpi(3, dpi);
+    char rec_lbl[64] = "Record", ready_s[8] = "", cur_mode[32] = "", cur_src[128] = "", note[256] = "", note_btn[64] = "";
+    find_panel_val(json, len, "record", rec_lbl, sizeof(rec_lbl));
+    find_panel_val(json, len, "ready", ready_s, sizeof(ready_s));
+    find_panel_val(json, len, "mode", cur_mode, sizeof(cur_mode));
+    find_panel_val(json, len, "source", cur_src, sizeof(cur_src));
+    HelmParseJsonString(json, len, "note", note, sizeof(note));
+    HelmParseJsonString(json, len, "button", note_btn, sizeof(note_btn));
 
-    int y = 16;
+    int y = 18;
     const char *ms = NULL; size_t ml = 0;
-    if (HelmParseJsonSlice(a->buf, a->len, "modes", &ms, &ml) && ml >= 2 && *ms == '[') {
+    if (HelmParseJsonSlice(json, len, "modes", &ms, &ml) && ml >= 2 && *ms == '[') {
         const char *cur = ms + 1, *end = ms + ml, *is = NULL; size_t il = 0;
-        int mx = 16;
+        int mx = 18;
         while (HelmJsonNextArrayElem(&cur, end, &is, &il) && cp_btn_count < CP_MAX_BTNS) {
             char mid[64] = "", mname[64] = "";
             HelmParseJsonString(is, il, "id", mid, sizeof(mid));
@@ -296,62 +400,105 @@ static void render_cp_ui(void *raw) {
             int idx = cp_btn_count++;
             snprintf(cp_btn_id[idx], sizeof(cp_btn_id[idx]), "mode");
             snprintf(cp_btn_val[idx], sizeof(cp_btn_val[idx]), "%s", mid);
+            cp_btn_active[idx] = (strcmp(mid, cur_mode) == 0);
             wchar_t wn[64];
             HelmWinUtf8ToWide(mname, strlen(mname), wn, 64);
-            HWND b = CreateWindowExW(0, L"BUTTON", wn, WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                                     mx, y, 116, 28, cp_hwnd, (HMENU)(UINT_PTR)(CP_BTN_BASE + (UINT)idx), inst, NULL);
-            SendMessageW(b, WM_SETFONT, (WPARAM)f, TRUE);
-            mx += 124;
+            HWND b = CreateWindowExW(0, L"BUTTON", wn, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+                                     HelmWinScale(mx, dpi), HelmWinScale(y, dpi), HelmWinScale(124, dpi), HelmWinScale(32, dpi),
+                                     cp_hwnd, (HMENU)(UINT_PTR)(CP_BTN_BASE + (UINT)idx), inst, NULL);
+            SendMessageW(b, WM_SETFONT, (WPARAM)f_small, TRUE);
+            HelmWinSetAccessibleName(b, wn);
+            mx += 132;
         }
-        y += 38;
+        y += 44;
     }
 
     if (note[0]) {
         wchar_t wn[256];
         HelmWinUtf8ToWide(note, strlen(note), wn, 256);
-        HWND st = CreateWindowExW(0, L"STATIC", wn, WS_CHILD | WS_VISIBLE | SS_LEFT, 16, y, 376, 44, cp_hwnd, NULL, inst, NULL);
-        SendMessageW(st, WM_SETFONT, (WPARAM)f, TRUE);
+        HWND st = CreateWindowExW(0, L"STATIC", wn, WS_CHILD | WS_VISIBLE | SS_LEFT,
+                                  HelmWinScale(18, dpi), HelmWinScale(y, dpi), HelmWinScale(388, dpi), HelmWinScale(44, dpi),
+                                  cp_hwnd, NULL, inst, NULL);
+        SendMessageW(st, WM_SETFONT, (WPARAM)f_body, TRUE);
         y += 50;
         if (note_btn[0]) {
             wchar_t wb[64];
             HelmWinUtf8ToWide(note_btn, strlen(note_btn), wb, 64);
-            HWND ab = CreateWindowExW(0, L"BUTTON", wb, WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                                      16, y, 180, 30, cp_hwnd, (HMENU)(UINT_PTR)IDC_CP_ALL, inst, NULL);
-            SendMessageW(ab, WM_SETFONT, (WPARAM)f, TRUE);
-            y += 38;
+            HWND ab = CreateWindowExW(0, L"BUTTON", wb, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+                                      HelmWinScale(18, dpi), HelmWinScale(y, dpi), HelmWinScale(180, dpi), HelmWinScale(34, dpi),
+                                      cp_hwnd, (HMENU)(UINT_PTR)IDC_CP_ALL, inst, NULL);
+            SendMessageW(ab, WM_SETFONT, (WPARAM)f_body, TRUE);
+            HelmWinSetAccessibleName(ab, wb);
+            y += 42;
         }
     } else {
+        HWND hdr = CreateWindowExW(0, L"STATIC", L"Choose screen or window", WS_CHILD | WS_VISIBLE | SS_LEFT,
+                                   HelmWinScale(18, dpi), HelmWinScale(y, dpi), HelmWinScale(388, dpi), HelmWinScale(20, dpi),
+                                   cp_hwnd, NULL, inst, NULL);
+        SendMessageW(hdr, WM_SETFONT, (WPARAM)f_small, TRUE);
+        y += 24;
         const char *ss = NULL; size_t sl = 0;
-        if (HelmParseJsonSlice(a->buf, a->len, "sources", &ss, &sl) && sl >= 2 && *ss == '[') {
+        if (HelmParseJsonSlice(json, len, "sources", &ss, &sl) && sl >= 2 && *ss == '[') {
             const char *cur = ss + 1, *end = ss + sl, *is = NULL; size_t il = 0;
             int shown = 0;
-            while (HelmJsonNextArrayElem(&cur, end, &is, &il) && cp_btn_count < CP_MAX_BTNS && shown < 6) {
+            while (HelmJsonNextArrayElem(&cur, end, &is, &il) && cp_btn_count < CP_MAX_BTNS && shown < 5) {
                 char sid[128] = "", sname[128] = "";
                 HelmParseJsonString(is, il, "id", sid, sizeof(sid));
                 HelmParseJsonString(is, il, "name", sname, sizeof(sname));
                 int idx = cp_btn_count++;
                 snprintf(cp_btn_id[idx], sizeof(cp_btn_id[idx]), "source");
                 snprintf(cp_btn_val[idx], sizeof(cp_btn_val[idx]), "%s", sid);
+                cp_btn_active[idx] = (strcmp(sid, cur_src) == 0);
                 wchar_t wn[128];
-                HelmWinUtf8ToWide(sname[0] ? sname : sid, strlen(sname[0] ? sname : sid), wn, 128);
-                HWND b = CreateWindowExW(0, L"BUTTON", wn, WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                                         16, y, 376, 28, cp_hwnd, (HMENU)(UINT_PTR)(CP_BTN_BASE + (UINT)idx), inst, NULL);
-                SendMessageW(b, WM_SETFONT, (WPARAM)f, TRUE);
-                y += 34;
+                const char *lbl = sname[0] ? sname : sid;
+                HelmWinUtf8ToWide(lbl, strlen(lbl), wn, 128);
+                HWND b = CreateWindowExW(0, L"BUTTON", wn, WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+                                         HelmWinScale(18, dpi), HelmWinScale(y, dpi), HelmWinScale(388, dpi), HelmWinScale(32, dpi),
+                                         cp_hwnd, (HMENU)(UINT_PTR)(CP_BTN_BASE + (UINT)idx), inst, NULL);
+                SendMessageW(b, WM_SETFONT, (WPARAM)f_body, TRUE);
+                HelmWinSetAccessibleName(b, wn);
+                y += 38;
                 shown++;
             }
         }
     }
 
     wchar_t wr[64];
-    HelmWinUtf8ToWide(rec_lbl[0] ? rec_lbl : "Record", strlen(rec_lbl[0] ? rec_lbl : "Record"), wr, 64);
-    DWORD rstyle = WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON | (strcmp(ready_s, "1") == 0 ? 0 : WS_DISABLED);
-    HWND rb = CreateWindowExW(0, L"BUTTON", wr, rstyle, 268, y + 8, 124, 32, cp_hwnd, (HMENU)(UINT_PTR)IDC_CP_REC, inst, NULL);
-    SendMessageW(rb, WM_SETFONT, (WPARAM)f, TRUE);
+    const char *rlbl = rec_lbl[0] ? rec_lbl : "Record";
+    HelmWinUtf8ToWide(rlbl, strlen(rlbl), wr, 64);
+    DWORD rstyle = WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW | (strcmp(ready_s, "1") == 0 ? 0 : WS_DISABLED);
+    HWND rb = CreateWindowExW(0, L"BUTTON", wr, rstyle,
+                              HelmWinScale(276, dpi), HelmWinScale(y + 10, dpi), HelmWinScale(130, dpi), HelmWinScale(36, dpi),
+                              cp_hwnd, (HMENU)(UINT_PTR)IDC_CP_REC, inst, NULL);
+    SendMessageW(rb, WM_SETFONT, (WPARAM)HelmWinUiFontDpi(1, dpi), TRUE);
+    HelmWinSetAccessibleName(rb, wr);
 
-    SetWindowPos(cp_hwnd, NULL, 0, 0, 420, y + 92, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    RECT adj = { 0, 0, HelmWinScale(424, dpi), HelmWinScale(y + 62, dpi) };
+    AdjustWindowRectEx(&adj, (DWORD)GetWindowLongPtrW(cp_hwnd, GWL_STYLE), FALSE, (DWORD)GetWindowLongPtrW(cp_hwnd, GWL_EXSTYLE));
+    SetWindowPos(cp_hwnd, NULL, 0, 0, adj.right - adj.left, adj.bottom - adj.top, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
     ShowWindow(cp_hwnd, SW_SHOW);
-    free(a->buf); free(a);
+    InvalidateRect(cp_hwnd, NULL, TRUE);
+    UpdateWindow(cp_hwnd);
+}
+
+static void render_cp_ui(void *raw) {
+    TextArg *a = (TextArg *)raw;
+    if (!a) return;
+    if (a->len == 0) {
+        free(cp_last_json); cp_last_json = NULL; cp_last_len = 0;
+        if (cp_hwnd && IsWindow(cp_hwnd)) {
+            cp_prog_close = true;
+            DestroyWindow(cp_hwnd);
+            cp_prog_close = false;
+        }
+        free(a->buf); free(a);
+        return;
+    }
+    free(cp_last_json);
+    cp_last_json = a->buf;
+    cp_last_len = a->len;
+    free(a);
+    render_cp_from_json(cp_last_json, cp_last_len);
 }
 
 void helm_clips_panel(const uint8_t *json, size_t len) {
@@ -368,10 +515,8 @@ static void front_cp_ui(void *ctx) {
 }
 void helm_clips_front(void) { HelmWinUiDispatch(front_cp_ui, NULL); }
 
-// --- Clips Recording Pill (non-activating) ------------------------------------------------------------------------------
+// --- Clips Recording Pill (non-activating Windows 11 floating bar) ------------------------------------------------------
 
-#define IDC_CLP_LBL  6201
-#define IDC_CLP_TIME 6202
 #define IDC_CLP_PAUS 6203
 #define IDC_CLP_RSTR 6204
 #define IDC_CLP_DISC 6205
@@ -379,13 +524,72 @@ void helm_clips_front(void) { HelmWinUiDispatch(front_cp_ui, NULL); }
 
 static const wchar_t *CLP_CLASS = L"HelmClipsPill";
 static HWND clp_hwnd = NULL;
-static HWND clp_lbl = NULL, clp_time = NULL, clp_pause = NULL, clp_restart = NULL, clp_discard = NULL, clp_stop = NULL;
+static HWND clp_pause = NULL, clp_restart = NULL, clp_discard = NULL, clp_stop = NULL;
 static bool clp_class_reg = false;
+static HelmWinTheme clp_theme;
+static char clp_label[64] = "Recording", clp_time[32] = "0:00";
+static bool clp_paused = false, clp_counting = false;
+
+static void layout_clp(int dpi) {
+    if (!clp_hwnd) return;
+    int w = HelmWinScale(456, dpi), h = HelmWinScale(48, dpi);
+    RECT work;
+    HelmWinPrimaryMonitorWork(NULL, &work);
+    int x = work.left + ((work.right - work.left) - w) / 2;
+    int y = work.bottom - h - HelmWinScale(24, dpi);
+    SetWindowPos(clp_hwnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+    MoveWindow(clp_pause,   HelmWinScale(176, dpi), HelmWinScale(9, dpi), HelmWinScale(66, dpi), HelmWinScale(30, dpi), TRUE);
+    MoveWindow(clp_restart, HelmWinScale(246, dpi), HelmWinScale(9, dpi), HelmWinScale(66, dpi), HelmWinScale(30, dpi), TRUE);
+    MoveWindow(clp_discard, HelmWinScale(316, dpi), HelmWinScale(9, dpi), HelmWinScale(66, dpi), HelmWinScale(30, dpi), TRUE);
+    MoveWindow(clp_stop,    HelmWinScale(386, dpi), HelmWinScale(9, dpi), HelmWinScale(58, dpi), HelmWinScale(30, dpi), TRUE);
+}
 
 static LRESULT CALLBACK clp_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
         case WM_MOUSEACTIVATE:
             return MA_NOACTIVATE;
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC hdc = BeginPaint(hwnd, &ps);
+            RECT rc;
+            GetClientRect(hwnd, &rc);
+            int dpi = HelmWinDpiForHwnd(hwnd);
+            HelmWinFillRoundRect(hdc, rc, HelmWinScale(12, dpi), clp_theme.bg, clp_theme.border);
+
+            COLORREF dot_c = clp_paused ? RGB(245, 158, 11) : RGB(239, 68, 68);
+            int dr = HelmWinScale(5, dpi), dx = HelmWinScale(18, dpi), dy = (rc.bottom - rc.top) / 2;
+            HBRUSH dbr = CreateSolidBrush(dot_c);
+            HPEN dpen = CreatePen(PS_SOLID, 1, dot_c);
+            HGDIOBJ ob = SelectObject(hdc, dbr);
+            HGDIOBJ op = SelectObject(hdc, dpen);
+            Ellipse(hdc, dx - dr, dy - dr, dx + dr, dy + dr);
+            SelectObject(hdc, op); SelectObject(hdc, ob);
+            DeleteObject(dpen); DeleteObject(dbr);
+
+            wchar_t wl[64], wt[32];
+            HelmWinUtf8ToWide(clp_label, strlen(clp_label), wl, 64);
+            HelmWinUtf8ToWide(clp_time, strlen(clp_time), wt, 32);
+            HGDIOBJ of = SelectObject(hdc, HelmWinUiFontDpi(1, dpi));
+            SetBkMode(hdc, TRANSPARENT);
+            SetTextColor(hdc, clp_theme.text);
+            RECT lrc = { HelmWinScale(32, dpi), 0, HelmWinScale(120, dpi), rc.bottom };
+            DrawTextW(hdc, wl, -1, &lrc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            SelectObject(hdc, HelmWinUiFontDpi(0, dpi));
+            SetTextColor(hdc, clp_theme.muted);
+            RECT trc = { HelmWinScale(122, dpi), 0, HelmWinScale(170, dpi), rc.bottom };
+            DrawTextW(hdc, wt, -1, &trc, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+            SelectObject(hdc, of);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_DRAWITEM: {
+            const DRAWITEMSTRUCT *dis = (const DRAWITEMSTRUCT *)lParam;
+            if (dis) {
+                HelmWinDrawFluentButton(dis, &clp_theme, HelmWinDpiForHwnd(hwnd), dis->CtlID == IDC_CLP_STOP);
+                return TRUE;
+            }
+            break;
+        }
         case WM_COMMAND:
             if (HIWORD(wParam) == BN_CLICKED) {
                 switch (LOWORD(wParam)) {
@@ -412,33 +616,29 @@ static void ensure_clp_window(void) {
         wc.lpfnWndProc = clp_wndproc;
         wc.hInstance = inst;
         wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
-        wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
         wc.lpszClassName = CLP_CLASS;
         RegisterClassExW(&wc);
         clp_class_reg = true;
     }
-    RECT work;
-    HelmWinPrimaryMonitorWork(NULL, &work);
-    int w = 440, h = 48;
-    int x = work.left + ((work.right - work.left) - w) / 2;
-    int y = work.bottom - h - 24;
+    HelmWinGetTheme(&clp_theme, true);
     clp_hwnd = CreateWindowExW(
         WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
         CLP_CLASS, L"Helm Recording",
-        WS_POPUP | WS_BORDER,
-        x, y, w, h, NULL, NULL, inst, NULL);
+        WS_POPUP,
+        100, 100, 456, 48, NULL, NULL, inst, NULL);
     if (!clp_hwnd) return;
     HelmWinStyleWindow(clp_hwnd, true, true, true);
+    HelmWinSetAccessibleName(clp_hwnd, L"Helm Recording controls");
 
-    HFONT f = HelmWinUiFont(0);
-    clp_lbl     = CreateWindowExW(0, L"STATIC", L"Recording", WS_CHILD | WS_VISIBLE | SS_LEFT, 12, 14, 96, 20, clp_hwnd, (HMENU)(UINT_PTR)IDC_CLP_LBL, inst, NULL);
-    clp_time    = CreateWindowExW(0, L"STATIC", L"0:00",      WS_CHILD | WS_VISIBLE | SS_LEFT, 112, 14, 48, 20, clp_hwnd, (HMENU)(UINT_PTR)IDC_CLP_TIME, inst, NULL);
-    clp_pause   = CreateWindowExW(0, L"BUTTON", L"Pause",     WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 166, 10, 62, 28, clp_hwnd, (HMENU)(UINT_PTR)IDC_CLP_PAUS, inst, NULL);
-    clp_restart = CreateWindowExW(0, L"BUTTON", L"Restart",   WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 232, 10, 64, 28, clp_hwnd, (HMENU)(UINT_PTR)IDC_CLP_RSTR, inst, NULL);
-    clp_discard = CreateWindowExW(0, L"BUTTON", L"Discard",   WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 300, 10, 64, 28, clp_hwnd, (HMENU)(UINT_PTR)IDC_CLP_DISC, inst, NULL);
-    clp_stop    = CreateWindowExW(0, L"BUTTON", L"Stop",      WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON, 368, 10, 60, 28, clp_hwnd, (HMENU)(UINT_PTR)IDC_CLP_STOP, inst, NULL);
-    HWND all[] = { clp_lbl, clp_time, clp_pause, clp_restart, clp_discard, clp_stop };
-    for (size_t i = 0; i < sizeof(all) / sizeof(all[0]); i++) SendMessageW(all[i], WM_SETFONT, (WPARAM)f, TRUE);
+    clp_pause   = CreateWindowExW(0, L"BUTTON", L"Pause",   WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 10, 10, clp_hwnd, (HMENU)(UINT_PTR)IDC_CLP_PAUS, inst, NULL);
+    clp_restart = CreateWindowExW(0, L"BUTTON", L"Restart", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 10, 10, clp_hwnd, (HMENU)(UINT_PTR)IDC_CLP_RSTR, inst, NULL);
+    clp_discard = CreateWindowExW(0, L"BUTTON", L"Discard", WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 10, 10, clp_hwnd, (HMENU)(UINT_PTR)IDC_CLP_DISC, inst, NULL);
+    clp_stop    = CreateWindowExW(0, L"BUTTON", L"Stop",    WS_CHILD | WS_VISIBLE | BS_OWNERDRAW, 0, 0, 10, 10, clp_hwnd, (HMENU)(UINT_PTR)IDC_CLP_STOP, inst, NULL);
+    HelmWinSetAccessibleName(clp_pause,   L"Pause recording");
+    HelmWinSetAccessibleName(clp_restart, L"Restart recording");
+    HelmWinSetAccessibleName(clp_discard, L"Discard recording");
+    HelmWinSetAccessibleName(clp_stop,    L"Stop recording");
+    layout_clp(HelmWinDpiForHwnd(clp_hwnd));
 }
 
 static void render_clp_ui(void *raw) {
@@ -451,23 +651,23 @@ static void render_clp_ui(void *raw) {
     }
     ensure_clp_window();
     if (clp_hwnd) {
-        bool counting = false, paused = false;
-        char label[64] = "Recording", time_s[32] = "";
-        HelmParseJsonBool(a->buf, a->len, "counting", &counting);
-        HelmParseJsonBool(a->buf, a->len, "paused", &paused);
-        HelmParseJsonString(a->buf, a->len, "label", label, sizeof(label));
-        HelmParseJsonString(a->buf, a->len, "time", time_s, sizeof(time_s));
-        wchar_t wl[64], wt[32];
-        HelmWinUtf8ToWide(label[0] ? label : "Recording", strlen(label[0] ? label : "Recording"), wl, 64);
-        HelmWinUtf8ToWide(time_s, strlen(time_s), wt, 32);
-        SetWindowTextW(clp_lbl, wl);
-        SetWindowTextW(clp_time, wt);
-        SetWindowTextW(clp_pause, paused ? L"Resume" : L"Pause");
-        SetWindowTextW(clp_discard, counting ? L"Cancel" : L"Discard");
-        ShowWindow(clp_pause, counting ? SW_HIDE : SW_SHOW);
-        ShowWindow(clp_restart, counting ? SW_HIDE : SW_SHOW);
-        ShowWindow(clp_stop, counting ? SW_HIDE : SW_SHOW);
+        HelmWinGetTheme(&clp_theme, true);
+        clp_counting = false; clp_paused = false;
+        snprintf(clp_label, sizeof(clp_label), "Recording");
+        clp_time[0] = '\0';
+        HelmParseJsonBool(a->buf, a->len, "counting", &clp_counting);
+        HelmParseJsonBool(a->buf, a->len, "paused", &clp_paused);
+        HelmParseJsonString(a->buf, a->len, "label", clp_label, sizeof(clp_label));
+        HelmParseJsonString(a->buf, a->len, "time", clp_time, sizeof(clp_time));
+        SetWindowTextW(clp_pause, clp_paused ? L"Resume" : L"Pause");
+        SetWindowTextW(clp_discard, clp_counting ? L"Cancel" : L"Discard");
+        ShowWindow(clp_pause, clp_counting ? SW_HIDE : SW_SHOW);
+        ShowWindow(clp_restart, clp_counting ? SW_HIDE : SW_SHOW);
+        ShowWindow(clp_stop, clp_counting ? SW_HIDE : SW_SHOW);
+        layout_clp(HelmWinDpiForHwnd(clp_hwnd));
         ShowWindow(clp_hwnd, SW_SHOWNOACTIVATE);
+        InvalidateRect(clp_hwnd, NULL, TRUE);
+        UpdateWindow(clp_hwnd);
     }
     free(a->buf); free(a);
 }
@@ -477,14 +677,80 @@ void helm_clips_pill(const uint8_t *json, size_t len) {
     if (a) HelmWinUiDispatch(render_clp_ui, a);
 }
 
-// --- Clips Camera Bubble (circular non-activating overlay) --------------------------------------------------------------
+void HelmWinPillsRefreshTheme(void) {
+    if (cp_hwnd && IsWindow(cp_hwnd) && IsWindowVisible(cp_hwnd) && cp_last_json) {
+        render_cp_from_json(cp_last_json, cp_last_len);
+    }
+    if (dp_hwnd && IsWindow(dp_hwnd) && IsWindowVisible(dp_hwnd)) {
+        HelmWinGetTheme(&dp_theme, true);
+        layout_dp(HelmWinDpiForHwnd(dp_hwnd));
+        InvalidateRect(dp_hwnd, NULL, TRUE);
+        UpdateWindow(dp_hwnd);
+    }
+    if (clp_hwnd && IsWindow(clp_hwnd) && IsWindowVisible(clp_hwnd)) {
+        HelmWinGetTheme(&clp_theme, true);
+        layout_clp(HelmWinDpiForHwnd(clp_hwnd));
+        InvalidateRect(clp_hwnd, NULL, TRUE);
+        UpdateWindow(clp_hwnd);
+    }
+}
+
+// --- Clips Camera Bubble (circular non-activating live webcam overlay) --------------------------------------------------
 
 static const wchar_t *CB_CLASS = L"HelmClipsBubble";
-static HWND cb_hwnd = NULL;
-static bool cb_class_reg = false;
+static HWND    cb_hwnd = NULL;
+static bool    cb_class_reg = false;
+static SRWLOCK cb_mu = SRWLOCK_INIT;
+static uint8_t *cb_frame = NULL;
+static int     cb_fw = 0, cb_fh = 0;
+
+void HelmWinClipsBubbleSetFrame(const uint8_t *bgra, int w, int h) {
+    if (!bgra || w <= 0 || h <= 0) return;
+    size_t bytes = (size_t)w * (size_t)h * 4u;
+    AcquireSRWLockExclusive(&cb_mu);
+    if (cb_fw != w || cb_fh != h) {
+        free(cb_frame);
+        cb_frame = (uint8_t *)malloc(bytes);
+        cb_fw = w; cb_fh = h;
+    }
+    if (cb_frame) memcpy(cb_frame, bgra, bytes);
+    ReleaseSRWLockExclusive(&cb_mu);
+    if (cb_hwnd && IsWindow(cb_hwnd) && IsWindowVisible(cb_hwnd)) {
+        InvalidateRect(cb_hwnd, NULL, FALSE);
+    }
+}
 
 static LRESULT CALLBACK cb_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     if (msg == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
+    if (msg == WM_PAINT) {
+        PAINTSTRUCT ps;
+        HDC hdc = BeginPaint(hwnd, &ps);
+        RECT rc;
+        GetClientRect(hwnd, &rc);
+        int dw = rc.right - rc.left, dh = rc.bottom - rc.top;
+        AcquireSRWLockShared(&cb_mu);
+        if (cb_frame && cb_fw > 0 && cb_fh > 0) {
+            BITMAPINFO bi;
+            memset(&bi, 0, sizeof(bi));
+            bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+            bi.bmiHeader.biWidth = cb_fw;
+            bi.bmiHeader.biHeight = -cb_fh;
+            bi.bmiHeader.biPlanes = 1;
+            bi.bmiHeader.biBitCount = 32;
+            bi.bmiHeader.biCompression = BI_RGB;
+            SetStretchBltMode(hdc, HALFTONE);
+            int side = cb_fw < cb_fh ? cb_fw : cb_fh;
+            StretchDIBits(hdc, 0, 0, dw, dh, (cb_fw - side) / 2, (cb_fh - side) / 2, side, side,
+                          cb_frame, &bi, DIB_RGB_COLORS, SRCCOPY);
+        } else {
+            HBRUSH br = CreateSolidBrush(RGB(28, 30, 38));
+            FillRect(hdc, &rc, br);
+            DeleteObject(br);
+        }
+        ReleaseSRWLockShared(&cb_mu);
+        EndPaint(hwnd, &ps);
+        return 0;
+    }
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
@@ -497,6 +763,8 @@ static void render_cb_ui(void *raw) {
         return;
     }
     int r = (int)HelmParseJsonNumber(a->buf, a->len, "r", 64);
+    int cx = (int)HelmParseJsonNumber(a->buf, a->len, "x", 96);
+    int cy = (int)HelmParseJsonNumber(a->buf, a->len, "y", 500);
     if (r < 24) r = 64;
     if (!cb_hwnd || !IsWindow(cb_hwnd)) {
         HINSTANCE inst = GetModuleHandleW(NULL);
@@ -506,22 +774,24 @@ static void render_cb_ui(void *raw) {
             wc.cbSize = sizeof(wc);
             wc.lpfnWndProc = cb_wndproc;
             wc.hInstance = inst;
-            wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
             wc.lpszClassName = CB_CLASS;
             RegisterClassExW(&wc);
             cb_class_reg = true;
         }
-        RECT work;
-        HelmWinPrimaryMonitorWork(NULL, &work);
         cb_hwnd = CreateWindowExW(
             WS_EX_NOACTIVATE | WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
             CB_CLASS, L"Helm Camera",
             WS_POPUP,
-            work.left + 24, work.bottom - r * 2 - 24, r * 2, r * 2, NULL, NULL, inst, NULL);
+            cx - r, cy - r, r * 2, r * 2, NULL, NULL, inst, NULL);
         if (cb_hwnd) {
+            HelmWinStyleWindow(cb_hwnd, true, true, false);
             HRGN rgn = CreateEllipticRgn(0, 0, r * 2, r * 2);
             if (rgn) SetWindowRgn(cb_hwnd, rgn, TRUE);
         }
+    } else {
+        SetWindowPos(cb_hwnd, HWND_TOPMOST, cx - r, cy - r, r * 2, r * 2, SWP_NOACTIVATE);
+        HRGN rgn = CreateEllipticRgn(0, 0, r * 2, r * 2);
+        if (rgn) SetWindowRgn(cb_hwnd, rgn, TRUE);
     }
     if (cb_hwnd) ShowWindow(cb_hwnd, SW_SHOWNOACTIVATE);
     free(a->buf); free(a);

@@ -4,6 +4,7 @@
 #include "HelmCommon.h"
 #include "MenuJson.h"
 
+#include <objbase.h>
 #include <shellapi.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -392,7 +393,16 @@ static void cleanup_old_binaries(void) {
     }
 }
 
+typedef BOOL (WINAPI *fn_SetProcessDpiAwarenessContext)(DPI_AWARENESS_CONTEXT);
+
 void helm_run(void) {
+    CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+    HMODULE u32 = GetModuleHandleW(L"user32.dll");
+    if (u32) {
+        fn_SetProcessDpiAwarenessContext fn =
+            (fn_SetProcessDpiAwarenessContext)(void *)GetProcAddress(u32, "SetProcessDpiAwarenessContext");
+        if (fn) fn(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
     cleanup_old_binaries();
     main_thread_id = GetCurrentThreadId();
     HelmWinTrayStart();
@@ -410,11 +420,16 @@ void helm_run(void) {
     while (!InterlockedCompareExchange(&stopping, 0, 0)) {
         BOOL r = GetMessageW(&msg, NULL, 0, 0);
         if (r <= 0) break;
+        if (msg.hwnd && HelmWinIsDialogHwnd(msg.hwnd)) {
+            HWND dlg = GetAncestor(msg.hwnd, GA_ROOT);
+            if (dlg && IsDialogMessageW(dlg, &msg)) continue;
+        }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
 
     HelmWinTrayStop();
+    CoUninitialize();
     if (lock_handle != INVALID_HANDLE_VALUE) {
         CloseHandle(lock_handle);
         lock_handle = INVALID_HANDLE_VALUE;

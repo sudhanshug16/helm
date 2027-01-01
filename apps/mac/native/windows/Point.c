@@ -1,5 +1,5 @@
-// Native Win32 Ask Helm composer (`HelmPointComposer`), full-screen selection overlay (`HelmPointOverlay`,
-// excluded from capture via WDA_EXCLUDEFROMCAPTURE), active-window/hit inspection, and GDI BitBlt PNG capture.
+// Windows 11 Fluent Ask Helm composer (`HelmPointComposer`), full-screen selection overlay (`HelmPointOverlay`,
+// excluded from capture via WDA_EXCLUDEFROMCAPTURE), bounded-timeout UI Automation (`Uia.c`), and GDI BitBlt PNG capture.
 #include "HelmWin.h"
 #include "MenuJson.h"
 
@@ -25,6 +25,7 @@ static HWND    pt_hwnd = NULL;
 static HWND    pt_ctx = NULL;
 static HWND    pt_drop = NULL;
 static HWND    pt_pick = NULL;
+static HWND    pt_close = NULL;
 static HWND    pt_edit = NULL;
 static HWND    pt_mic = NULL;
 static HWND    pt_ask = NULL;
@@ -32,6 +33,11 @@ static HWND    pt_err = NULL;
 static HWND    pt_open = NULL;
 static WNDPROC pt_orig_edit = NULL;
 static bool    pt_class_reg = false;
+static HelmWinTheme pt_theme;
+static HBRUSH  pt_bg_brush = NULL;
+static HBRUSH  pt_edit_brush = NULL;
+static char   *pt_last_show = NULL;
+static size_t  pt_last_show_len = 0;
 
 static HWND    mk_hwnd = NULL;
 static bool    mk_class_reg = false;
@@ -41,6 +47,9 @@ static bool    mk_dragging = false;
 static POINT   mk_start = { 0, 0 };
 static POINT   mk_cur = { 0, 0 };
 static int     mk_vx = 0, mk_vy = 0;
+
+static void layout_pt_window(int dpi);
+static void apply_pt_show_json(const char *data, size_t data_len);
 
 static void pt_send_question(void) {
     if (!pt_edit) return;
@@ -61,6 +70,54 @@ static LRESULT CALLBACK pt_edit_proc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 
 static LRESULT CALLBACK pt_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
+        case WM_ERASEBKGND: {
+            HDC hdc = (HDC)wParam;
+            RECT rc;
+            GetClientRect(hwnd, &rc);
+            int dpi = HelmWinDpiForHwnd(hwnd);
+            HBRUSH b = CreateSolidBrush(pt_theme.bg);
+            FillRect(hdc, &rc, b);
+            DeleteObject(b);
+            HPEN pen = CreatePen(PS_SOLID, 1, pt_theme.border);
+            HGDIOBJ op = SelectObject(hdc, pen);
+            HGDIOBJ ob = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+            Rectangle(hdc, rc.left, rc.top, rc.right, rc.bottom);
+            SelectObject(hdc, ob);
+            SelectObject(hdc, op);
+            DeleteObject(pen);
+            // Rounded Fluent input card around EDIT box
+            RECT in_rc = { HelmWinScale(14, dpi), HelmWinScale(46, dpi),
+                           rc.right - HelmWinScale(148, dpi), HelmWinScale(82, dpi) };
+            HelmWinFillRoundRect(hdc, in_rc, HelmWinScale(8, dpi), pt_theme.card, pt_theme.border);
+            return 1;
+        }
+        case WM_CTLCOLOREDIT: {
+            HDC hdc = (HDC)wParam;
+            SetTextColor(hdc, pt_theme.text);
+            SetBkColor(hdc, pt_theme.card);
+            return (LRESULT)(pt_edit_brush ? pt_edit_brush : GetStockObject(NULL_BRUSH));
+        }
+        case WM_CTLCOLORSTATIC: {
+            HDC hdc = (HDC)wParam;
+            HWND ctl = (HWND)lParam;
+            SetTextColor(hdc, ctl == pt_err ? pt_theme.danger : pt_theme.muted);
+            SetBkMode(hdc, TRANSPARENT);
+            return (LRESULT)(pt_bg_brush ? pt_bg_brush : GetStockObject(NULL_BRUSH));
+        }
+        case WM_DRAWITEM: {
+            const DRAWITEMSTRUCT *dis = (const DRAWITEMSTRUCT *)lParam;
+            if (dis) {
+                bool primary = (dis->CtlID == IDC_PT_ASK || dis->CtlID == IDC_PT_OPEN);
+                HelmWinDrawFluentButton(dis, &pt_theme, HelmWinDpiForHwnd(hwnd), primary);
+                return TRUE;
+            }
+            break;
+        }
+        case WM_DPICHANGED: {
+            if (pt_last_show) apply_pt_show_json(pt_last_show, pt_last_show_len);
+            else layout_pt_window(HelmWinDpiForHwnd(hwnd));
+            return 0;
+        }
         case WM_COMMAND:
             if (HIWORD(wParam) == BN_CLICKED) {
                 switch (LOWORD(wParam)) {
@@ -83,6 +140,35 @@ static LRESULT CALLBACK pt_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
     }
 }
 
+static void layout_pt_window(int dpi) {
+    if (!pt_hwnd) return;
+    HFONT f_body  = HelmWinUiFontDpi(0, dpi);
+    HFONT f_small = HelmWinUiFontDpi(3, dpi);
+    HFONT f_bold  = HelmWinUiFontDpi(1, dpi);
+
+    MoveWindow(pt_ctx,   HelmWinScale(16, dpi),  HelmWinScale(14, dpi), HelmWinScale(328, dpi), HelmWinScale(22, dpi), TRUE);
+    MoveWindow(pt_drop,  HelmWinScale(348, dpi), HelmWinScale(10, dpi), HelmWinScale(28, dpi),  HelmWinScale(26, dpi), TRUE);
+    MoveWindow(pt_pick,  HelmWinScale(382, dpi), HelmWinScale(10, dpi), HelmWinScale(128, dpi), HelmWinScale(26, dpi), TRUE);
+    MoveWindow(pt_close, HelmWinScale(516, dpi), HelmWinScale(10, dpi), HelmWinScale(28, dpi),  HelmWinScale(26, dpi), TRUE);
+
+    MoveWindow(pt_edit,  HelmWinScale(22, dpi),  HelmWinScale(54, dpi), HelmWinScale(380, dpi), HelmWinScale(22, dpi), TRUE);
+    MoveWindow(pt_mic,   HelmWinScale(420, dpi), HelmWinScale(46, dpi), HelmWinScale(54, dpi),  HelmWinScale(36, dpi), TRUE);
+    MoveWindow(pt_ask,   HelmWinScale(480, dpi), HelmWinScale(46, dpi), HelmWinScale(64, dpi),  HelmWinScale(36, dpi), TRUE);
+
+    MoveWindow(pt_err,   HelmWinScale(16, dpi),  HelmWinScale(90, dpi), HelmWinScale(396, dpi), HelmWinScale(34, dpi), TRUE);
+    MoveWindow(pt_open,  HelmWinScale(420, dpi), HelmWinScale(90, dpi), HelmWinScale(124, dpi), HelmWinScale(30, dpi), TRUE);
+
+    SendMessageW(pt_ctx,   WM_SETFONT, (WPARAM)f_small, TRUE);
+    SendMessageW(pt_drop,  WM_SETFONT, (WPARAM)f_small, TRUE);
+    SendMessageW(pt_pick,  WM_SETFONT, (WPARAM)f_small, TRUE);
+    SendMessageW(pt_close, WM_SETFONT, (WPARAM)f_small, TRUE);
+    SendMessageW(pt_edit,  WM_SETFONT, (WPARAM)f_body,  TRUE);
+    SendMessageW(pt_mic,   WM_SETFONT, (WPARAM)f_small, TRUE);
+    SendMessageW(pt_ask,   WM_SETFONT, (WPARAM)f_bold,  TRUE);
+    SendMessageW(pt_err,   WM_SETFONT, (WPARAM)f_small, TRUE);
+    SendMessageW(pt_open,  WM_SETFONT, (WPARAM)f_small, TRUE);
+}
+
 static void ensure_pt_window(void) {
     if (pt_hwnd && IsWindow(pt_hwnd)) return;
     HINSTANCE inst = GetModuleHandleW(NULL);
@@ -93,11 +179,16 @@ static void ensure_pt_window(void) {
         wc.lpfnWndProc = pt_wndproc;
         wc.hInstance = inst;
         wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
-        wc.hbrBackground = (HBRUSH)(COLOR_WINDOW + 1);
         wc.lpszClassName = PT_CLASS;
         RegisterClassExW(&wc);
         pt_class_reg = true;
     }
+    HelmWinGetTheme(&pt_theme, false);
+    if (pt_bg_brush) DeleteObject(pt_bg_brush);
+    if (pt_edit_brush) DeleteObject(pt_edit_brush);
+    pt_bg_brush = CreateSolidBrush(pt_theme.bg);
+    pt_edit_brush = CreateSolidBrush(pt_theme.card);
+
     RECT work;
     HelmWinPrimaryMonitorWork(NULL, &work);
     int w = 560, h = 136;
@@ -106,38 +197,32 @@ static void ensure_pt_window(void) {
     pt_hwnd = CreateWindowExW(
         WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
         PT_CLASS, L"Ask Helm",
-        WS_POPUP | WS_BORDER,
+        WS_POPUP,
         x, y, w, h, NULL, NULL, inst, NULL);
     if (!pt_hwnd) return;
-    HelmWinStyleWindow(pt_hwnd, HelmWinIsDarkMode(), true, true);
+    HelmWinStyleWindow(pt_hwnd, pt_theme.dark, true, true);
+    HelmWinSetAccessibleName(pt_hwnd, L"Ask Helm");
 
-    HFONT f = HelmWinUiFont(0);
-    pt_ctx = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_LEFT | SS_ENDELLIPSIS,
-                             12, 12, 340, 22, pt_hwnd, (HMENU)(UINT_PTR)IDC_PT_CTX, inst, NULL);
-    pt_drop = CreateWindowExW(0, L"BUTTON", L"x", WS_CHILD | BS_PUSHBUTTON,
-                              356, 10, 24, 24, pt_hwnd, (HMENU)(UINT_PTR)IDC_PT_DROP, inst, NULL);
-    pt_pick = CreateWindowExW(0, L"BUTTON", L"Point at screen", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                              390, 10, 124, 24, pt_hwnd, (HMENU)(UINT_PTR)IDC_PT_PICK, inst, NULL);
-    HWND close_b = CreateWindowExW(0, L"BUTTON", L"x", WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
-                                   522, 10, 26, 24, pt_hwnd, (HMENU)(UINT_PTR)IDC_PT_CLOSE, inst, NULL);
+    pt_ctx   = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_LEFT | SS_ENDELLIPSIS, 0, 0, 10, 10, pt_hwnd, (HMENU)(UINT_PTR)IDC_PT_CTX, inst, NULL);
+    pt_drop  = CreateWindowExW(0, L"BUTTON", L"\x00D7", WS_CHILD | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 10, 10, pt_hwnd, (HMENU)(UINT_PTR)IDC_PT_DROP, inst, NULL);
+    pt_pick  = CreateWindowExW(0, L"BUTTON", L"Point at screen", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 10, 10, pt_hwnd, (HMENU)(UINT_PTR)IDC_PT_PICK, inst, NULL);
+    pt_close = CreateWindowExW(0, L"BUTTON", L"\x00D7", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 10, 10, pt_hwnd, (HMENU)(UINT_PTR)IDC_PT_CLOSE, inst, NULL);
+    pt_edit  = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL, 0, 0, 10, 10, pt_hwnd, (HMENU)(UINT_PTR)IDC_PT_EDIT, inst, NULL);
+    pt_mic   = CreateWindowExW(0, L"BUTTON", L"Mic", WS_CHILD | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 10, 10, pt_hwnd, (HMENU)(UINT_PTR)IDC_PT_MIC, inst, NULL);
+    pt_ask   = CreateWindowExW(0, L"BUTTON", L"Ask", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 10, 10, pt_hwnd, (HMENU)(UINT_PTR)IDC_PT_ASK, inst, NULL);
+    pt_err   = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | SS_LEFT, 0, 0, 10, 10, pt_hwnd, (HMENU)(UINT_PTR)IDC_PT_ERR, inst, NULL);
+    pt_open  = CreateWindowExW(0, L"BUTTON", L"Open in Ardia", WS_CHILD | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 10, 10, pt_hwnd, (HMENU)(UINT_PTR)IDC_PT_OPEN, inst, NULL);
 
-    pt_edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
-                              12, 44, 404, 30, pt_hwnd, (HMENU)(UINT_PTR)IDC_PT_EDIT, inst, NULL);
-    pt_mic = CreateWindowExW(0, L"BUTTON", L"Mic", WS_CHILD | BS_PUSHBUTTON,
-                             422, 44, 54, 30, pt_hwnd, (HMENU)(UINT_PTR)IDC_PT_MIC, inst, NULL);
-    pt_ask = CreateWindowExW(0, L"BUTTON", L"Ask", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON,
-                             482, 44, 66, 30, pt_hwnd, (HMENU)(UINT_PTR)IDC_PT_ASK, inst, NULL);
+    HelmWinSetAccessibleName(pt_drop,  L"Remove screen context");
+    HelmWinSetAccessibleName(pt_pick,  L"Point at screen");
+    HelmWinSetAccessibleName(pt_close, L"Close Ask Helm");
+    HelmWinSetAccessibleName(pt_edit,  L"Ask Helm question");
+    HelmWinSetAccessibleName(pt_mic,   L"Dictate question");
+    HelmWinSetAccessibleName(pt_ask,   L"Send question to Helm");
+    HelmWinSetAccessibleName(pt_open,  L"Open chat in Ardia");
 
-    pt_err = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | SS_LEFT,
-                             12, 86, 410, 36, pt_hwnd, (HMENU)(UINT_PTR)IDC_PT_ERR, inst, NULL);
-    pt_open = CreateWindowExW(0, L"BUTTON", L"Open in Ardia", WS_CHILD | BS_PUSHBUTTON,
-                              428, 86, 120, 28, pt_hwnd, (HMENU)(UINT_PTR)IDC_PT_OPEN, inst, NULL);
-
-    HWND ctrls[] = { pt_ctx, pt_drop, pt_pick, close_b, pt_edit, pt_mic, pt_ask, pt_err, pt_open };
-    for (size_t i = 0; i < sizeof(ctrls) / sizeof(ctrls[0]); i++) {
-        if (ctrls[i]) SendMessageW(ctrls[i], WM_SETFONT, (WPARAM)f, TRUE);
-    }
     pt_orig_edit = (WNDPROC)(void *)SetWindowLongPtrW(pt_edit, GWLP_WNDPROC, (LONG_PTR)(void *)pt_edit_proc);
+    layout_pt_window(HelmWinDpiForHwnd(pt_hwnd));
 }
 
 // --- Full-screen pointing / region overlay ------------------------------------------------------------------------------
@@ -162,10 +247,10 @@ static LRESULT CALLBACK mk_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             }
             OffsetRect(&r, -mk_vx, -mk_vy);
             if (r.right - r.left >= 4 && r.bottom - r.top >= 4) {
-                HBRUSH fill = CreateSolidBrush(RGB(99, 102, 241));
+                HBRUSH fill = CreateSolidBrush(RGB(0, 103, 192));
                 FillRect(hdc, &r, fill);
                 DeleteObject(fill);
-                HBRUSH border = CreateSolidBrush(RGB(180, 190, 255));
+                HBRUSH border = CreateSolidBrush(RGB(96, 205, 255));
                 FrameRect(hdc, &r, border);
                 DeleteObject(border);
             }
@@ -181,8 +266,7 @@ static LRESULT CALLBACK mk_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
         case WM_LBUTTONDOWN:
             if (!mk_fixed) {
                 mk_dragging = true;
-                POINT pt;
-                GetCursorPos(&pt);
+                POINT pt; GetCursorPos(&pt);
                 mk_start = mk_cur = pt;
                 SetCapture(hwnd);
                 HelmWinPost("point", "drag", "");
@@ -191,8 +275,7 @@ static LRESULT CALLBACK mk_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             break;
         case WM_MOUSEMOVE:
             if (!mk_fixed) {
-                POINT pt;
-                GetCursorPos(&pt);
+                POINT pt; GetCursorPos(&pt);
                 if (mk_dragging) {
                     mk_cur = pt;
                     InvalidateRect(hwnd, NULL, FALSE);
@@ -208,8 +291,7 @@ static LRESULT CALLBACK mk_wndproc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
             if (!mk_fixed && mk_dragging) {
                 mk_dragging = false;
                 ReleaseCapture();
-                POINT pt;
-                GetCursorPos(&pt);
+                POINT pt; GetCursorPos(&pt);
                 mk_cur = pt;
                 long x0 = mk_start.x < pt.x ? mk_start.x : pt.x;
                 long y0 = mk_start.y < pt.y ? mk_start.y : pt.y;
@@ -264,14 +346,9 @@ static void ensure_mk_window(void) {
     }
 }
 
-// --- Screen enumeration, active-window info, and screenshot thread ------------------------------------------------------
+// --- Screen enumeration, bounded UIA async workers, and screenshot thread -----------------------------------------------
 
-typedef struct MonList {
-    char  *buf;
-    size_t cap;
-    size_t used;
-    int    count;
-} MonList;
+typedef struct MonList { char *buf; size_t cap; size_t used; int count; } MonList;
 
 static BOOL CALLBACK enum_mon_cb(HMONITOR mon, HDC hdc, LPRECT lprc, LPARAM data) {
     (void)hdc; (void)lprc;
@@ -298,52 +375,131 @@ static size_t json_esc(const char *s, char *out, size_t cap) {
     for (size_t i = 0; s && s[i] && n + 6 < cap; i++) {
         unsigned char c = (unsigned char)s[i];
         if (c == '"' || c == '\\') { out[n++] = '\\'; out[n++] = (char)c; }
+        else if (c == '\n') { out[n++] = '\\'; out[n++] = 'n'; }
+        else if (c == '\r') { out[n++] = '\\'; out[n++] = 'r'; }
+        else if (c == '\t') { out[n++] = '\\'; out[n++] = 't'; }
         else if (c >= 0x20) { out[n++] = (char)c; }
     }
     if (cap) out[n] = '\0';
     return n;
 }
 
-static bool describe_window(HWND target, char *app_out, size_t app_cap, char *title_out, size_t title_cap, DWORD *pid_out, RECT *rc_out) {
-    app_out[0] = '\0';
-    title_out[0] = '\0';
-    *pid_out = 0;
-    if (!target || !IsWindow(target)) return false;
-    GetWindowThreadProcessId(target, pid_out);
-    GetWindowRect(target, rc_out);
-    wchar_t wt[256] = L"";
-    GetWindowTextW(target, wt, 256);
-    HelmWinWideToUtf8(wt, title_out, title_cap);
-    if (*pid_out) {
-        HANDLE proc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, *pid_out);
-        if (proc) {
-            wchar_t wp[4096] = L"";
-            DWORD wl = 4096;
-            if (QueryFullProcessImageNameW(proc, 0, wp, &wl) && wl > 0) {
-                const wchar_t *sep = wcsrchr(wp, L'\\');
-                HelmWinWideToUtf8(sep ? sep + 1 : wp, app_out, app_cap);
-            }
-            CloseHandle(proc);
-        }
+typedef struct FrontJob { HWND fg; } FrontJob;
+static DWORD WINAPI front_uia_thread(LPVOID raw) {
+    FrontJob *fj = (FrontJob *)raw;
+    HWND fg = fj ? fj->fg : NULL;
+    free(fj);
+
+    HelmUiaResult r;
+    HelmWinUiaFront(fg, &r, 450);
+    if (r.is_helm) {
+        HelmWinPost("point", "front", "{\"is\":\"helm\"}");
+        return 0;
     }
-    return app_out[0] != '\0' || title_out[0] != '\0';
+    if (r.timed_out) {
+        HelmWinPost("point", "front", "{\"is\":\"slow\"}");
+        HelmWinPost("point", "text", "{\"is\":\"slow\",\"target\":{}}");
+        return 0;
+    }
+    if (!r.app[0] && !r.window[0]) {
+        HelmWinPost("point", "front", "{\"is\":\"none\"}");
+        return 0;
+    }
+
+    char eapp[320], ewin[640], esnip[320], etext[2400], eurl[2400];
+    json_esc(r.app, eapp, sizeof(eapp));
+    json_esc(r.window, ewin, sizeof(ewin));
+    json_esc(r.snippet, esnip, sizeof(esnip));
+    json_esc(r.text, etext, sizeof(etext));
+    json_esc(r.url, eurl, sizeof(eurl));
+
+    char *fmsg = (char *)malloc(1600);
+    if (fmsg) {
+        snprintf(fmsg, 1600,
+                 "{\"is\":\"yes\",\"target\":{\"kind\":\"screen\",\"app\":\"%s\",\"window\":\"%s\",\"pid\":%lu,"
+                 "\"bounds\":{\"x\":%ld,\"y\":%ld,\"width\":%ld,\"height\":%ld}}}",
+                 eapp, ewin, (unsigned long)r.pid,
+                 (long)r.bounds.left, (long)r.bounds.top,
+                 (long)(r.bounds.right - r.bounds.left), (long)(r.bounds.bottom - r.bounds.top));
+        HelmWinPost("point", "front", fmsg);
+        free(fmsg);
+    }
+
+    char *tmsg = (char *)malloc(6400);
+    if (tmsg) {
+        snprintf(tmsg, 6400,
+                 "{\"is\":\"yes\",\"target\":{\"window\":\"%s\",\"snippet\":\"%s\",\"text\":\"%s\",\"url\":\"%s\"}}",
+                 ewin, esnip, etext, eurl);
+        HelmWinPost("point", "text", tmsg);
+        free(tmsg);
+    }
+    return 0;
 }
 
-typedef struct ShootArg {
-    int  no;
-    int  x, y, w, h;
-    char path[4096];
-} ShootArg;
+typedef struct HitJob { int no; POINT pt; } HitJob;
+static DWORD WINAPI hit_uia_thread(LPVOID raw) {
+    HitJob *hj = (HitJob *)raw;
+    if (!hj) return 0;
+    int no = hj->no;
+    POINT pt = hj->pt;
+    free(hj);
+
+    HelmUiaResult r;
+    HelmWinUiaHit(pt, &r, 400);
+    if (r.is_helm) {
+        char resp[96];
+        snprintf(resp, sizeof(resp), "{\"no\":%d,\"is\":\"helm\"}", no);
+        HelmWinPost("point", "hit", resp);
+        return 0;
+    }
+    if (r.timed_out) {
+        char resp[96];
+        snprintf(resp, sizeof(resp), "{\"no\":%d,\"is\":\"slow\"}", no);
+        HelmWinPost("point", "hit", resp);
+        return 0;
+    }
+    if (!r.ok && !r.app[0] && !r.window[0]) {
+        char resp[96];
+        snprintf(resp, sizeof(resp), "{\"no\":%d,\"is\":\"none\"}", no);
+        HelmWinPost("point", "hit", resp);
+        return 0;
+    }
+
+    char eapp[320], ewin[640], erole[96], etitle[640], eval[1200], esnip[320], etext[2400], eurl[2400];
+    json_esc(r.app, eapp, sizeof(eapp));
+    json_esc(r.window, ewin, sizeof(ewin));
+    json_esc(r.role, erole, sizeof(erole));
+    json_esc(r.title, etitle, sizeof(etitle));
+    json_esc(r.value, eval, sizeof(eval));
+    json_esc(r.snippet, esnip, sizeof(esnip));
+    json_esc(r.text, etext, sizeof(etext));
+    json_esc(r.url, eurl, sizeof(eurl));
+
+    char *resp = (char *)malloc(8192);
+    if (resp) {
+        snprintf(resp, 8192,
+                 "{\"no\":%d,\"is\":\"yes\",\"target\":{\"kind\":\"element\",\"app\":\"%s\",\"window\":\"%s\","
+                 "\"role\":\"%s\",\"title\":\"%s\",\"value\":\"%s\",\"snippet\":\"%s\",\"text\":\"%s\",\"url\":\"%s\","
+                 "\"pid\":%lu,\"bounds\":{\"x\":%ld,\"y\":%ld,\"width\":%ld,\"height\":%ld}}}",
+                 no, eapp, ewin, erole, etitle, eval, esnip, etext, eurl,
+                 (unsigned long)r.pid,
+                 (long)r.bounds.left, (long)r.bounds.top,
+                 (long)(r.bounds.right - r.bounds.left), (long)(r.bounds.bottom - r.bounds.top));
+        HelmWinPost("point", "hit", resp);
+        free(resp);
+    }
+    return 0;
+}
+
+typedef struct ShootArg { int no; int x, y, w, h; char path[4096]; } ShootArg;
 
 static DWORD WINAPI shoot_thread(LPVOID raw) {
     ShootArg *s = (ShootArg *)raw;
     if (!s) return 0;
     int w = s->w > 0 ? s->w : GetSystemMetrics(SM_CXSCREEN);
     int h = s->h > 0 ? s->h : GetSystemMetrics(SM_CYSCREEN);
-    if (w <= 0) w = 640;
-    if (h <= 0) h = 480;
-    if (w > 4096) w = 4096;
-    if (h > 4096) h = 4096;
+    if (w <= 0) w = 640; if (h <= 0) h = 480;
+    if (w > 4096) w = 4096; if (h > 4096) h = 4096;
 
     bool ok = false;
     HDC screen = GetDC(NULL);
@@ -352,7 +508,7 @@ static DWORD WINAPI shoot_thread(LPVOID raw) {
     memset(&bi, 0, sizeof(bi));
     bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
     bi.bmiHeader.biWidth = w;
-    bi.bmiHeader.biHeight = -h; // top-down
+    bi.bmiHeader.biHeight = -h;
     bi.bmiHeader.biPlanes = 1;
     bi.bmiHeader.biBitCount = 32;
     bi.bmiHeader.biCompression = BI_RGB;
@@ -393,12 +549,6 @@ static DWORD WINAPI shoot_thread(LPVOID raw) {
     return 0;
 }
 
-typedef struct PointArg {
-    char  *what;
-    char  *data;
-    size_t data_len;
-} PointArg;
-
 static unsigned long long wall_ms_now(void) {
     FILETIME ft;
     GetSystemTimeAsFileTime(&ft);
@@ -408,14 +558,81 @@ static unsigned long long wall_ms_now(void) {
     return (ui.QuadPart - 116444736000000000ULL) / 10000ULL;
 }
 
+static void apply_pt_show_json(const char *data, size_t data_len) {
+    ensure_pt_window();
+    if (!pt_hwnd) return;
+
+    HelmWinGetTheme(&pt_theme, false);
+    if (pt_bg_brush) DeleteObject(pt_bg_brush);
+    if (pt_edit_brush) DeleteObject(pt_edit_brush);
+    pt_bg_brush = CreateSolidBrush(pt_theme.bg);
+    pt_edit_brush = CreateSolidBrush(pt_theme.card);
+    HelmWinStyleWindow(pt_hwnd, pt_theme.dark, true, true);
+
+    int dpi = HelmWinDpiForHwnd(pt_hwnd);
+    layout_pt_window(dpi);
+
+    char app[128] = "", detail[256] = "", err[512] = "";
+    bool reading = false, can_drop = false, can_point = false, can_dictate = false, busy = false, can_open = false;
+    HelmParseJsonString(data, data_len, "app", app, sizeof(app));
+    HelmParseJsonString(data, data_len, "detail", detail, sizeof(detail));
+    HelmParseJsonString(data, data_len, "error", err, sizeof(err));
+    HelmParseJsonBool(data, data_len, "reading", &reading);
+    HelmParseJsonBool(data, data_len, "can_drop", &can_drop);
+    HelmParseJsonBool(data, data_len, "can_point", &can_point);
+    HelmParseJsonBool(data, data_len, "can_dictate", &can_dictate);
+    HelmParseJsonBool(data, data_len, "busy", &busy);
+    HelmParseJsonBool(data, data_len, "can_open", &can_open);
+
+    char badge[384] = "";
+    if (reading) snprintf(badge, sizeof(badge), "Reading screen...");
+    else if (app[0] && detail[0]) snprintf(badge, sizeof(badge), "%s  \xC2\xB7  %s", app, detail);
+    else if (app[0]) snprintf(badge, sizeof(badge), "%s", app);
+    else if (detail[0]) snprintf(badge, sizeof(badge), "%s", detail);
+    else snprintf(badge, sizeof(badge), "Ask Helm anything");
+
+    wchar_t wb[384], we[512];
+    HelmWinUtf8ToWide(badge, strlen(badge), wb, 384);
+    HelmWinUtf8ToWide(err, strlen(err), we, 512);
+    SetWindowTextW(pt_ctx, wb);
+    SetWindowTextW(pt_err, we);
+    ShowWindow(pt_drop, can_drop ? SW_SHOW : SW_HIDE);
+    ShowWindow(pt_pick, can_point ? SW_SHOW : SW_HIDE);
+    ShowWindow(pt_mic, can_dictate ? SW_SHOW : SW_HIDE);
+    ShowWindow(pt_open, can_open ? SW_SHOW : SW_HIDE);
+    ShowWindow(pt_err, err[0] ? SW_SHOW : SW_HIDE);
+    EnableWindow(pt_ask, busy ? FALSE : TRUE);
+    EnableWindow(pt_edit, busy ? FALSE : TRUE);
+
+    int fx = 200, fy = 120, fw = 560, fh = (err[0] || can_open) ? 136 : 98;
+    const char *fs = NULL; size_t fl = 0;
+    if (HelmParseJsonSlice(data, data_len, "frame", &fs, &fl)) {
+        fx = (int)HelmParseJsonNumber(fs, fl, "x", fx);
+        fy = (int)HelmParseJsonNumber(fs, fl, "y", fy);
+        int rw = (int)HelmParseJsonNumber(fs, fl, "width", fw);
+        int rh = (int)HelmParseJsonNumber(fs, fl, "height", fh);
+        if (rw >= 420) fw = rw;
+        if (rh >= 98) fh = rh;
+    }
+    SetWindowPos(pt_hwnd, HWND_TOPMOST, fx, fy, HelmWinScale(fw, dpi), HelmWinScale(fh, dpi), SWP_NOACTIVATE);
+    if (!IsWindowVisible(pt_hwnd)) {
+        ShowWindow(pt_hwnd, SW_SHOW);
+        SetForegroundWindow(pt_hwnd);
+        SetFocus(pt_edit);
+    }
+    InvalidateRect(pt_hwnd, NULL, TRUE);
+    UpdateWindow(pt_hwnd);
+}
+
+typedef struct PointArg { char *what; char *data; size_t data_len; } PointArg;
+
 static void point_do_ui(void *raw) {
     PointArg *a = (PointArg *)raw;
     if (!a) return;
 
     if (strcmp(a->what, "look") == 0) {
         char mons[2048] = "";
-        MonList ml;
-        ml.buf = mons; ml.cap = sizeof(mons); ml.used = 0; ml.count = 0;
+        MonList ml = { mons, sizeof(mons), 0, 0 };
         EnumDisplayMonitors(NULL, NULL, enum_mon_cb, (LPARAM)&ml);
         if (ml.count == 0) {
             RECT b, w;
@@ -442,56 +659,13 @@ static void point_do_ui(void *raw) {
                  mons, (long)cur.x, (long)cur.y, own ? "true" : "false", wall_ms_now(), luck);
         HelmWinPost("point", "looked", json);
     } else if (strcmp(a->what, "show") == 0) {
-        ensure_pt_window();
-        if (pt_hwnd) {
-            char app[128] = "", detail[256] = "", err[512] = "";
-            bool reading = false, can_drop = false, can_point = false, can_dictate = false, busy = false, can_open = false;
-            HelmParseJsonString(a->data, a->data_len, "app", app, sizeof(app));
-            HelmParseJsonString(a->data, a->data_len, "detail", detail, sizeof(detail));
-            HelmParseJsonString(a->data, a->data_len, "error", err, sizeof(err));
-            HelmParseJsonBool(a->data, a->data_len, "reading", &reading);
-            HelmParseJsonBool(a->data, a->data_len, "can_drop", &can_drop);
-            HelmParseJsonBool(a->data, a->data_len, "can_point", &can_point);
-            HelmParseJsonBool(a->data, a->data_len, "can_dictate", &can_dictate);
-            HelmParseJsonBool(a->data, a->data_len, "busy", &busy);
-            HelmParseJsonBool(a->data, a->data_len, "can_open", &can_open);
-
-            char badge[384] = "";
-            if (reading) snprintf(badge, sizeof(badge), "Reading screen...");
-            else if (app[0] && detail[0]) snprintf(badge, sizeof(badge), "%s - %s", app, detail);
-            else if (app[0]) snprintf(badge, sizeof(badge), "%s", app);
-            else if (detail[0]) snprintf(badge, sizeof(badge), "%s", detail);
-
-            wchar_t wb[384], we[512];
-            HelmWinUtf8ToWide(badge, strlen(badge), wb, 384);
-            HelmWinUtf8ToWide(err, strlen(err), we, 512);
-            SetWindowTextW(pt_ctx, wb);
-            SetWindowTextW(pt_err, we);
-            ShowWindow(pt_drop, can_drop ? SW_SHOW : SW_HIDE);
-            ShowWindow(pt_pick, can_point ? SW_SHOW : SW_HIDE);
-            ShowWindow(pt_mic, can_dictate ? SW_SHOW : SW_HIDE);
-            ShowWindow(pt_open, can_open ? SW_SHOW : SW_HIDE);
-            ShowWindow(pt_err, err[0] ? SW_SHOW : SW_HIDE);
-            EnableWindow(pt_ask, busy ? FALSE : TRUE);
-            EnableWindow(pt_edit, busy ? FALSE : TRUE);
-
-            const char *fs = NULL;
-            size_t fl = 0;
-            if (HelmParseJsonSlice(a->data, a->data_len, "frame", &fs, &fl)) {
-                int fx = (int)HelmParseJsonNumber(fs, fl, "x", 200);
-                int fy = (int)HelmParseJsonNumber(fs, fl, "y", 120);
-                int fw = (int)HelmParseJsonNumber(fs, fl, "width", 560);
-                int fh = (int)HelmParseJsonNumber(fs, fl, "height", 136);
-                if (fw >= 420 && fh >= 100) {
-                    SetWindowPos(pt_hwnd, HWND_TOPMOST, fx, fy, fw, fh, SWP_NOACTIVATE);
-                }
-            }
-            if (!IsWindowVisible(pt_hwnd)) {
-                ShowWindow(pt_hwnd, SW_SHOW);
-                SetForegroundWindow(pt_hwnd);
-                SetFocus(pt_edit);
-            }
+        free(pt_last_show);
+        pt_last_show = (char *)malloc(a->data_len + 1);
+        if (pt_last_show) {
+            memcpy(pt_last_show, a->data, a->data_len + 1);
+            pt_last_show_len = a->data_len;
         }
+        apply_pt_show_json(a->data, a->data_len);
     } else if (strcmp(a->what, "insert") == 0) {
         if (pt_edit && a->data && a->data[0]) {
             wchar_t cur[2048] = L"", add[1024] = L"", joined[3100] = L"";
@@ -539,60 +713,22 @@ static void point_do_ui(void *raw) {
             if (pt_edit) SetWindowTextW(pt_edit, L"");
         }
     } else if (strcmp(a->what, "front") == 0) {
-        HWND fg = GetForegroundWindow();
-        DWORD pid = 0;
-        RECT rc;
-        memset(&rc, 0, sizeof(rc));
-        char app[256] = "", title[512] = "";
-        if (describe_window(fg, app, sizeof(app), title, sizeof(title), &pid, &rc)) {
-            if (pid == GetCurrentProcessId()) {
-                HelmWinPost("point", "front", "{\"is\":\"helm\"}");
-            } else {
-                char eapp[320], etitle[640], msg[1200];
-                json_esc(app, eapp, sizeof(eapp));
-                json_esc(title, etitle, sizeof(etitle));
-                snprintf(msg, sizeof(msg),
-                         "{\"is\":\"yes\",\"target\":{\"kind\":\"screen\",\"app\":\"%s\",\"window\":\"%s\",\"pid\":%lu,"
-                         "\"bounds\":{\"x\":%ld,\"y\":%ld,\"width\":%ld,\"height\":%ld}}}",
-                         eapp, etitle, (unsigned long)pid,
-                         (long)rc.left, (long)rc.top, (long)(rc.right - rc.left), (long)(rc.bottom - rc.top));
-                HelmWinPost("point", "front", msg);
-                HelmWinPost("point", "text", "{\"is\":\"yes\",\"target\":{}}");
-            }
-        } else {
-            HelmWinPost("point", "front", "{\"is\":\"none\"}");
+        FrontJob *fj = (FrontJob *)calloc(1, sizeof(FrontJob));
+        if (fj) {
+            fj->fg = GetForegroundWindow();
+            HANDLE t = CreateThread(NULL, 0, front_uia_thread, fj, 0, NULL);
+            if (t) CloseHandle(t);
+            else free(fj);
         }
     } else if (strcmp(a->what, "hit") == 0) {
-        int no = (int)HelmParseJsonNumber(a->data, a->data_len, "no", 0);
-        POINT pt;
-        pt.x = (LONG)HelmParseJsonNumber(a->data, a->data_len, "x", 0);
-        pt.y = (LONG)HelmParseJsonNumber(a->data, a->data_len, "y", 0);
-        HWND w = WindowFromPoint(pt);
-        if (w) w = GetAncestor(w, GA_ROOT);
-        DWORD pid = 0;
-        RECT rc;
-        memset(&rc, 0, sizeof(rc));
-        char app[256] = "", title[512] = "";
-        if (w && describe_window(w, app, sizeof(app), title, sizeof(title), &pid, &rc)) {
-            if (pid == GetCurrentProcessId()) {
-                char resp[96];
-                snprintf(resp, sizeof(resp), "{\"no\":%d,\"is\":\"helm\"}", no);
-                HelmWinPost("point", "hit", resp);
-            } else {
-                char eapp[320], etitle[640], resp[1280];
-                json_esc(app, eapp, sizeof(eapp));
-                json_esc(title, etitle, sizeof(etitle));
-                snprintf(resp, sizeof(resp),
-                         "{\"no\":%d,\"is\":\"yes\",\"target\":{\"kind\":\"element\",\"app\":\"%s\",\"window\":\"%s\",\"pid\":%lu,"
-                         "\"bounds\":{\"x\":%ld,\"y\":%ld,\"width\":%ld,\"height\":%ld}}}",
-                         no, eapp, etitle, (unsigned long)pid,
-                         (long)rc.left, (long)rc.top, (long)(rc.right - rc.left), (long)(rc.bottom - rc.top));
-                HelmWinPost("point", "hit", resp);
-            }
-        } else {
-            char resp[96];
-            snprintf(resp, sizeof(resp), "{\"no\":%d,\"is\":\"none\"}", no);
-            HelmWinPost("point", "hit", resp);
+        HitJob *hj = (HitJob *)calloc(1, sizeof(HitJob));
+        if (hj) {
+            hj->no = (int)HelmParseJsonNumber(a->data, a->data_len, "no", 0);
+            hj->pt.x = (LONG)HelmParseJsonNumber(a->data, a->data_len, "x", 0);
+            hj->pt.y = (LONG)HelmParseJsonNumber(a->data, a->data_len, "y", 0);
+            HANDLE t = CreateThread(NULL, 0, hit_uia_thread, hj, 0, NULL);
+            if (t) CloseHandle(t);
+            else free(hj);
         }
     } else if (strcmp(a->what, "shoot") == 0) {
         ShootArg *s = (ShootArg *)calloc(1, sizeof(ShootArg));
@@ -615,6 +751,12 @@ static void point_do_ui(void *raw) {
     free(a->what);
     free(a->data);
     free(a);
+}
+
+void HelmWinPointRefreshTheme(void) {
+    if (pt_hwnd && IsWindow(pt_hwnd) && IsWindowVisible(pt_hwnd) && pt_last_show) {
+        apply_pt_show_json(pt_last_show, pt_last_show_len);
+    }
 }
 
 void helm_point_do(const uint8_t *what, size_t what_len, const uint8_t *data, size_t data_len) {

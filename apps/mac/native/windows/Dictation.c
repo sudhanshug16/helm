@@ -1,20 +1,39 @@
-// Windows dictation audio capture, active app inspection, sleep inhibit, text insertion, and M4A pack:
-//   - Mic enumeration via WinMM waveInGetNumDevs / waveInGetDevCapsW (+ HELM_TEST_AUDIO_FILE headless CI fixture)
-//   - 16 kHz mono 16-bit PCM capture via waveInOpen (or streaming WAV/PCM test fixture) into PCM ring buffer
-//   - Active foreground app name via GetForegroundWindow + QueryFullProcessImageNameW
-//   - Paste into active app via clipboard save/set/restore + SendInput(Ctrl+V) (or clipboard-only when paste=false)
-//   - Keep-awake via SetThreadExecutionState
-//   - WAV -> M4A pack via ffmpeg.exe when available on PATH
+// Windows dictation audio capture (WASAPI), hotplug notifications (IMMNotificationClient),
+// active app inspection, sleep inhibit, clipboard + SendInput Ctrl+V paste, and
+// Media Foundation WAV -> AAC M4A encoding (zero ffmpeg dependency).
+#ifndef COBJMACROS
+#define COBJMACROS
+#endif
 #include "HelmWin.h"
 #include "HelmCommon.h"
 #include "MenuJson.h"
 
-#include <mmsystem.h>
+#include <audioclient.h>
+#include <functiondiscoverykeys_devpkey.h>
+#include <initguid.h>
+#include <mfapi.h>
+#include <mfidl.h>
+#include <mfreadwrite.h>
+#include <mmdeviceapi.h>
+#include <objbase.h>
+#include <propvarutil.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-// --- Mic enumeration (shared with Clips.c) ------------------------------------------------------------------------------
+// Standard KS / WASAPI format subformat GUIDs (explicitly defined for pure C compilation).
+static const GUID HELM_KSDATAFORMAT_SUBTYPE_IEEE_FLOAT = {
+    0x00000003u, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 }
+};
+static const GUID HELM_KSDATAFORMAT_SUBTYPE_PCM = {
+    0x00000001u, 0x0000, 0x0010, { 0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71 }
+};
+
+#ifndef AUDCLNT_E_DEVICE_INVALIDATED
+#define AUDCLNT_E_DEVICE_INVALIDATED ((HRESULT)0x88890004L)
+#endif
+
+// --- JSON string escape helper ------------------------------------------------------------------------------------------
 
 static size_t append_json_str(char *dst, size_t cap, size_t used, const char *s) {
     if (used < cap) dst[used++] = '"';
@@ -27,42 +46,200 @@ static size_t append_json_str(char *dst, size_t cap, size_t used, const char *s)
     return used;
 }
 
+// --- WASAPI device hotplug watcher (IMMNotificationClient in pure C) ----------------------------------------------------
+
+static SRWLOCK active_mic_mu = SRWLOCK_INIT;
+static wchar_t active_mic_id[512] = L"";
+static HANDLE  notify_thread = NULL;
+
+typedef struct HelmMicNotify {
+    const IMMNotificationClientVtbl *lpVtbl;
+    LONG ref_count;
+} HelmMicNotify;
+
+static HRESULT STDMETHODCALLTYPE mn_qi(IMMNotificationClient *self, REFIID riid, void **ppv) {
+    if (!ppv) return E_POINTER;
+    if (IsEqualIID(riid, &IID_IUnknown) || IsEqualIID(riid, &IID_IMMNotificationClient)) {
+        *ppv = self;
+        InterlockedIncrement(&((HelmMicNotify *)self)->ref_count);
+        return S_OK;
+    }
+    *ppv = NULL;
+    return E_NOINTERFACE;
+}
+static ULONG STDMETHODCALLTYPE mn_addref(IMMNotificationClient *self) {
+    return (ULONG)InterlockedIncrement(&((HelmMicNotify *)self)->ref_count);
+}
+static ULONG STDMETHODCALLTYPE mn_release(IMMNotificationClient *self) {
+    ULONG r = (ULONG)InterlockedDecrement(&((HelmMicNotify *)self)->ref_count);
+    if (r == 0) free(self);
+    return r;
+}
+static void notify_device_change(LPCWSTR dev_id, bool removed) {
+    if (removed && dev_id) {
+        bool was_active = false;
+        AcquireSRWLockShared(&active_mic_mu);
+        if (active_mic_id[0] && _wcsicmp(active_mic_id, dev_id) == 0) was_active = true;
+        ReleaseSRWLockShared(&active_mic_mu);
+        if (was_active) HelmWinPost("dictation", "gone", "");
+    }
+    HelmWinPost("dictation", "devices", "");
+}
+static HRESULT STDMETHODCALLTYPE mn_state(IMMNotificationClient *s, LPCWSTR id, DWORD state) {
+    (void)s;
+    notify_device_change(id, state != DEVICE_STATE_ACTIVE);
+    return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE mn_added(IMMNotificationClient *s, LPCWSTR id) {
+    (void)s;
+    notify_device_change(id, false);
+    return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE mn_removed(IMMNotificationClient *s, LPCWSTR id) {
+    (void)s;
+    notify_device_change(id, true);
+    return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE mn_default(IMMNotificationClient *s, EDataFlow flow, ERole role, LPCWSTR id) {
+    (void)s; (void)role;
+    if (flow == eCapture) notify_device_change(id, false);
+    return S_OK;
+}
+static HRESULT STDMETHODCALLTYPE mn_prop(IMMNotificationClient *s, LPCWSTR id, const PROPERTYKEY key) {
+    (void)s; (void)id; (void)key;
+    return S_OK;
+}
+
+static const IMMNotificationClientVtbl MN_VTBL = {
+    mn_qi, mn_addref, mn_release, mn_state, mn_added, mn_removed, mn_default, mn_prop
+};
+
+static DWORD WINAPI mic_notify_thread_fn(LPVOID arg) {
+    (void)arg;
+    HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    bool com_inited = SUCCEEDED(hr);
+    IMMDeviceEnumerator *en = NULL;
+    if (SUCCEEDED(CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, &IID_IMMDeviceEnumerator, (void **)&en)) && en) {
+        HelmMicNotify *cb = (HelmMicNotify *)calloc(1, sizeof(HelmMicNotify));
+        if (cb) {
+            cb->lpVtbl = &MN_VTBL;
+            cb->ref_count = 1;
+            if (SUCCEEDED(IMMDeviceEnumerator_RegisterEndpointNotificationCallback(en, (IMMNotificationClient *)cb))) {
+                // Keep thread alive for process lifetime to deliver hotplug callbacks.
+                for (;;) Sleep(60000);
+            }
+            IMMNotificationClient_Release((IMMNotificationClient *)cb);
+        }
+        IMMDeviceEnumerator_Release(en);
+    }
+    if (com_inited) CoUninitialize();
+    return 0;
+}
+
+static void ensure_mic_watcher(void) {
+    static volatile LONG started = 0;
+    if (InterlockedCompareExchange(&started, 1, 0) == 0) {
+        notify_thread = CreateThread(NULL, 0, mic_notify_thread_fn, NULL, 0, NULL);
+        if (notify_thread) CloseHandle(notify_thread);
+    }
+}
+
+// --- WASAPI Microphone Enumeration (shared with Clips.c) ----------------------------------------------------------------
+
+static void read_device_friendly_name(IMMDevice *dev, char *out, size_t cap, const char *fallback) {
+    snprintf(out, cap, "%s", fallback ? fallback : "Microphone");
+    IPropertyStore *ps = NULL;
+    if (SUCCEEDED(IMMDevice_OpenPropertyStore(dev, STGM_READ, &ps)) && ps) {
+        PROPVARIANT pv;
+        PropVariantInit(&pv);
+        if (SUCCEEDED(IPropertyStore_GetValue(ps, &PKEY_Device_FriendlyName, &pv)) && pv.vt == VT_LPWSTR && pv.pwszVal) {
+            HelmWinWideToUtf8(pv.pwszVal, out, cap);
+        }
+        PropVariantClear(&pv);
+        IPropertyStore_Release(ps);
+    }
+}
+
 int64_t HelmWinEnumMics(char *out, size_t cap, bool clips_format) {
-    size_t used = 0;
-    used += (size_t)snprintf(out, cap, clips_format ? "[" : "{\"all\":[");
+    ensure_mic_watcher();
+    HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    bool com_inited = SUCCEEDED(hr);
+
+    char usual_id[512] = "";
+    char list_buf[7168] = "";
+    size_t lused = 0;
     int count = 0;
 
-    UINT n = waveInGetNumDevs();
-    for (UINT i = 0; i < n && count < 16; i++) {
-        WAVEINCAPSW caps;
-        memset(&caps, 0, sizeof(caps));
-        if (waveInGetDevCapsW(i, &caps, sizeof(caps)) != MMSYSERR_NOERROR) continue;
-        char label[256] = "";
-        HelmWinWideToUtf8(caps.szPname, label, sizeof(label));
-        if (!label[0]) snprintf(label, sizeof(label), "Microphone %u", i + 1);
-        char id[64];
-        snprintf(id, sizeof(id), "winmm:%u", i);
+    IMMDeviceEnumerator *en = NULL;
+    if (SUCCEEDED(CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, &IID_IMMDeviceEnumerator, (void **)&en)) && en) {
+        IMMDevice *def = NULL;
+        if (SUCCEEDED(IMMDeviceEnumerator_GetDefaultAudioEndpoint(en, eCapture, eConsole, &def)) && def) {
+            LPWSTR wid = NULL;
+            if (SUCCEEDED(IMMDevice_GetId(def, &wid)) && wid) {
+                HelmWinWideToUtf8(wid, usual_id, sizeof(usual_id));
+                CoTaskMemFree(wid);
+            }
+            IMMDevice_Release(def);
+        }
 
-        if (count > 0 && used + 2 < cap) out[used++] = ',';
-        used += (size_t)snprintf(out + used, cap - used, clips_format ? "{\"id\":" : "{\"deviceId\":");
-        used = append_json_str(out, cap, used, id);
-        used += (size_t)snprintf(out + used, cap - used, clips_format ? ",\"name\":" : ",\"label\":");
-        used = append_json_str(out, cap, used, label);
-        if (used + 2 < cap) out[used++] = '}';
-        count++;
+        IMMDeviceCollection *coll = NULL;
+        if (SUCCEEDED(IMMDeviceEnumerator_EnumAudioEndpoints(en, eCapture, DEVICE_STATE_ACTIVE, &coll)) && coll) {
+            UINT n = 0;
+            IMMDeviceCollection_GetCount(coll, &n);
+            for (UINT i = 0; i < n && count < 24; i++) {
+                IMMDevice *dev = NULL;
+                if (FAILED(IMMDeviceCollection_Item(coll, i, &dev)) || !dev) continue;
+                LPWSTR wid = NULL;
+                char id[512] = "", label[256] = "";
+                if (SUCCEEDED(IMMDevice_GetId(dev, &wid)) && wid) {
+                    HelmWinWideToUtf8(wid, id, sizeof(id));
+                    CoTaskMemFree(wid);
+                }
+                char fb[64];
+                snprintf(fb, sizeof(fb), "Microphone %u", i + 1);
+                read_device_friendly_name(dev, label, sizeof(label), fb);
+                IMMDevice_Release(dev);
+                if (!id[0]) continue;
+
+                if (count > 0 && lused + 2 < sizeof(list_buf)) list_buf[lused++] = ',';
+                lused += (size_t)snprintf(list_buf + lused, sizeof(list_buf) - lused,
+                                          clips_format ? "{\"id\":" : "{\"deviceId\":");
+                lused = append_json_str(list_buf, sizeof(list_buf), lused, id);
+                lused += (size_t)snprintf(list_buf + lused, sizeof(list_buf) - lused,
+                                          clips_format ? ",\"name\":" : ",\"label\":");
+                lused = append_json_str(list_buf, sizeof(list_buf), lused, label);
+                if (lused + 2 < sizeof(list_buf)) list_buf[lused++] = '}';
+                list_buf[lused] = '\0';
+                count++;
+            }
+            IMMDeviceCollection_Release(coll);
+        }
+        IMMDeviceEnumerator_Release(en);
     }
+
+    if (com_inited) CoUninitialize();
 
     if (count == 0 && !HelmWinIsReleased()) {
         char test_path[4096] = "";
         if (HelmWinGetEnvUtf8(L"HELM_TEST_AUDIO_FILE", test_path, sizeof(test_path)) ||
             HelmWinGetEnvUtf8(L"HELM_DICTATION_SOUND", test_path, sizeof(test_path))) {
-            used += (size_t)snprintf(out + used, cap - used,
-                clips_format ? "{\"id\":\"test-mic\",\"name\":\"Test Microphone\"}"
-                             : "{\"deviceId\":\"test-mic\",\"label\":\"Test Microphone\"}");
+            snprintf(list_buf, sizeof(list_buf),
+                     clips_format ? "{\"id\":\"test-mic\",\"name\":\"Test Microphone\"}"
+                                  : "{\"deviceId\":\"test-mic\",\"label\":\"Test Microphone\"}");
+            snprintf(usual_id, sizeof(usual_id), "test-mic");
         }
     }
 
-    used += (size_t)snprintf(out + used, cap - used, clips_format ? "]" : "]}");
+    size_t used = 0;
+    if (clips_format) {
+        used = (size_t)snprintf(out, cap, "[%s]", list_buf);
+    } else if (usual_id[0]) {
+        used += (size_t)snprintf(out, cap, "{\"usual\":");
+        used = append_json_str(out, cap, used, usual_id);
+        used += (size_t)snprintf(out + used, cap - used, ",\"all\":[%s]}", list_buf);
+    } else {
+        used = (size_t)snprintf(out, cap, "{\"all\":[%s]}", list_buf);
+    }
     return (int64_t)used;
 }
 
@@ -75,7 +252,7 @@ int64_t helm_dictation_mics(uint8_t *out, size_t room) {
 
 int32_t helm_dictation_may(void) { return 3; }
 
-// --- 16 kHz mono 16-bit PCM capture ring buffer -------------------------------------------------------------------------
+// --- 16 kHz mono 16-bit PCM capture ring buffer & WASAPI capture thread -------------------------------------------------
 
 #define PCM_CAP (512u * 1024u)
 static SRWLOCK       pcm_mu = SRWLOCK_INIT;
@@ -88,7 +265,7 @@ static volatile LONG cap_stop = 0;
 
 typedef struct ListenArg {
     uint64_t n;
-    char     id[256];
+    char     id[512];
 } ListenArg;
 
 static void push_pcm(const uint8_t *data, size_t len) {
@@ -110,10 +287,84 @@ static void push_pcm(const uint8_t *data, size_t len) {
     if (was_empty) HelmWinPost("dictation", "sound", "");
 }
 
+// Mixes one input frame to mono float [-1.0, 1.0].
+static float read_mono_sample(const uint8_t *frame, const WAVEFORMATEX *wf, bool is_float) {
+    int ch = wf->nChannels > 0 ? wf->nChannels : 1;
+    float sum = 0.0f;
+    if (is_float && wf->wBitsPerSample == 32) {
+        const float *fp = (const float *)frame;
+        for (int c = 0; c < ch; c++) sum += fp[c];
+    } else if (wf->wBitsPerSample == 16) {
+        const int16_t *sp = (const int16_t *)frame;
+        for (int c = 0; c < ch; c++) sum += (float)sp[c] / 32768.0f;
+    } else if (wf->wBitsPerSample == 32) {
+        const int32_t *ip = (const int32_t *)frame;
+        for (int c = 0; c < ch; c++) sum += (float)ip[c] / 2147483648.0f;
+    } else if (wf->wBitsPerSample == 24) {
+        for (int c = 0; c < ch; c++) {
+            const uint8_t *p = frame + c * 3;
+            int32_t v = ((int32_t)p[0] << 8) | ((int32_t)p[1] << 16) | ((int32_t)p[2] << 24);
+            sum += (float)(v >> 8) / 8388608.0f;
+        }
+    }
+    return sum / (float)ch;
+}
+
+static bool wave_is_float(const WAVEFORMATEX *wf) {
+    if (wf->wFormatTag == WAVE_FORMAT_IEEE_FLOAT) return true;
+    if (wf->wFormatTag == WAVE_FORMAT_EXTENSIBLE && wf->cbSize >= 22) {
+        const WAVEFORMATEXTENSIBLE *ex = (const WAVEFORMATEXTENSIBLE *)wf;
+        return IsEqualGUID(&ex->SubFormat, &HELM_KSDATAFORMAT_SUBTYPE_IEEE_FLOAT) ? true : false;
+    }
+    return false;
+}
+
+typedef struct Resampler {
+    double src_rate;
+    double phase;
+    float  prev;
+    bool   have_prev;
+} Resampler;
+
+static void resample_and_push(Resampler *rs, const uint8_t *data, UINT32 frames, bool silent, const WAVEFORMATEX *wf, bool is_float) {
+    if (frames == 0) return;
+    double step = rs->src_rate / 16000.0;
+    if (step <= 0.0) step = 1.0;
+
+    int16_t out[4096];
+    size_t out_n = 0;
+    size_t frame_bytes = wf->nBlockAlign > 0 ? wf->nBlockAlign : (size_t)(wf->nChannels * (wf->wBitsPerSample / 8));
+
+    for (UINT32 i = 0; i < frames; i++) {
+        float cur = silent ? 0.0f : read_mono_sample(data + (size_t)i * frame_bytes, wf, is_float);
+        if (!rs->have_prev) {
+            rs->prev = cur;
+            rs->have_prev = true;
+            continue;
+        }
+        while (rs->phase < 1.0) {
+            float v = rs->prev + (cur - rs->prev) * (float)rs->phase;
+            if (v > 1.0f) v = 1.0f;
+            if (v < -1.0f) v = -1.0f;
+            out[out_n++] = (int16_t)(v * 32767.0f);
+            if (out_n == 4096) {
+                push_pcm((const uint8_t *)out, out_n * sizeof(int16_t));
+                out_n = 0;
+            }
+            rs->phase += step;
+        }
+        rs->phase -= 1.0;
+        rs->prev = cur;
+    }
+    if (out_n > 0) {
+        push_pcm((const uint8_t *)out, out_n * sizeof(int16_t));
+    }
+}
+
 static DWORD WINAPI dict_capture_thread(LPVOID raw) {
     ListenArg *a = (ListenArg *)raw;
     uint64_t n = a->n;
-    char id[256];
+    char id[512];
     snprintf(id, sizeof(id), "%s", a->id);
     free(a);
 
@@ -134,7 +385,7 @@ static DWORD WINAPI dict_capture_thread(LPVOID raw) {
         uint8_t hdr[44];
         DWORD got = 0;
         if (ReadFile(fh, hdr, 44, &got, NULL) && got == 44 && memcmp(hdr, "RIFF", 4) == 0 && memcmp(hdr + 8, "WAVE", 4) == 0) {
-            // Skipped WAV header; positioned at PCM payload.
+            // Skipped WAV header.
         } else {
             LARGE_INTEGER zero; zero.QuadPart = 0;
             SetFilePointerEx(fh, zero, NULL, FILE_BEGIN);
@@ -143,7 +394,7 @@ static DWORD WINAPI dict_capture_thread(LPVOID raw) {
         snprintf(msg, sizeof(msg), "{\"n\":%llu,\"ok\":true,\"id\":\"test-mic\",\"label\":\"Test Microphone\",\"why\":\"\"}", (unsigned long long)n);
         HelmWinPost("dictation", "mic", msg);
 
-        uint8_t chunk[3200]; // 100 ms at 16 kHz mono s16le
+        uint8_t chunk[3200];
         while (!InterlockedCompareExchange(&cap_stop, 0, 0)) {
             DWORD r = 0;
             if (ReadFile(fh, chunk, sizeof(chunk), &r, NULL) && r > 0) {
@@ -159,78 +410,129 @@ static DWORD WINAPI dict_capture_thread(LPVOID raw) {
         return 0;
     }
 
-    // Real Windows hardware capture via WinMM waveInOpen (16 kHz mono 16-bit PCM).
-    UINT dev_id = WAVE_MAPPER;
-    if (strncmp(id, "winmm:", 6) == 0) {
-        dev_id = (UINT)strtoul(id + 6, NULL, 10);
-    }
+    // Real Windows hardware capture via WASAPI (IAudioClient + IAudioCaptureClient).
+    HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    bool com_inited = SUCCEEDED(hr);
 
-    WAVEFORMATEX wfx;
-    memset(&wfx, 0, sizeof(wfx));
-    wfx.wFormatTag = WAVE_FORMAT_PCM;
-    wfx.nChannels = 1;
-    wfx.nSamplesPerSec = 16000;
-    wfx.wBitsPerSample = 16;
-    wfx.nBlockAlign = 2;
-    wfx.nAvgBytesPerSec = 32000;
+    IMMDeviceEnumerator *en = NULL;
+    IMMDevice *dev = NULL;
+    IAudioClient *ac = NULL;
+    IAudioCaptureClient *cc = NULL;
+    WAVEFORMATEX *wf = NULL;
+    HANDLE ev = NULL;
+    bool invalidated = false;
 
-    HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
-    HWAVEIN hwi = NULL;
-    MMRESULT mm = waveInOpen(&hwi, dev_id, &wfx, (DWORD_PTR)ev, 0, CALLBACK_EVENT);
-    if (mm != MMSYSERR_NOERROR || !hwi) {
-        if (ev) CloseHandle(ev);
+    if (FAILED(CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL, &IID_IMMDeviceEnumerator, (void **)&en)) || !en) {
         char msg[256];
-        snprintf(msg, sizeof(msg), "{\"n\":%llu,\"ok\":false,\"id\":\"\",\"label\":\"\",\"why\":\"No Windows microphone could be opened (mm=%u)\"}",
-                 (unsigned long long)n, (unsigned int)mm);
+        snprintf(msg, sizeof(msg), "{\"n\":%llu,\"ok\":false,\"id\":\"\",\"label\":\"\",\"why\":\"WASAPI device enumerator unavailable\"}", (unsigned long long)n);
         HelmWinPost("dictation", "mic", msg);
-        return 0;
+        goto cleanup;
     }
 
-    char label[128] = "Windows Microphone";
-    WAVEINCAPSW caps;
-    memset(&caps, 0, sizeof(caps));
-    if (waveInGetDevCapsW(dev_id == WAVE_MAPPER ? 0 : dev_id, &caps, sizeof(caps)) == MMSYSERR_NOERROR) {
-        HelmWinWideToUtf8(caps.szPname, label, sizeof(label));
+    if (id[0]) {
+        wchar_t wid[512];
+        HelmWinUtf8ToWide(id, strlen(id), wid, 512);
+        IMMDeviceEnumerator_GetDevice(en, wid, &dev);
+    }
+    if (!dev) {
+        IMMDeviceEnumerator_GetDefaultAudioEndpoint(en, eCapture, eConsole, &dev);
+    }
+    if (!dev) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "{\"n\":%llu,\"ok\":false,\"id\":\"\",\"label\":\"\",\"why\":\"gone\"}", (unsigned long long)n);
+        HelmWinPost("dictation", "mic", msg);
+        goto cleanup;
     }
 
-    char msg[512];
-    snprintf(msg, sizeof(msg), "{\"n\":%llu,\"ok\":true,\"id\":\"%s\",\"label\":\"%s\",\"why\":\"\"}",
-             (unsigned long long)n, id[0] ? id : "winmm:default", label);
-    HelmWinPost("dictation", "mic", msg);
-
-    uint8_t bufs[4][3200];
-    WAVEHDR hdrs[4];
-    for (int i = 0; i < 4; i++) {
-        memset(&hdrs[i], 0, sizeof(hdrs[i]));
-        hdrs[i].lpData = (LPSTR)bufs[i];
-        hdrs[i].dwBufferLength = sizeof(bufs[i]);
-        waveInPrepareHeader(hwi, &hdrs[i], sizeof(WAVEHDR));
-        waveInAddBuffer(hwi, &hdrs[i], sizeof(WAVEHDR));
+    char actual_id[512] = "", label[256] = "Windows Microphone";
+    LPWSTR wactual = NULL;
+    if (SUCCEEDED(IMMDevice_GetId(dev, &wactual)) && wactual) {
+        HelmWinWideToUtf8(wactual, actual_id, sizeof(actual_id));
+        AcquireSRWLockExclusive(&active_mic_mu);
+        wcsncpy(active_mic_id, wactual, 511);
+        active_mic_id[511] = L'\0';
+        ReleaseSRWLockExclusive(&active_mic_mu);
+        CoTaskMemFree(wactual);
     }
-    waveInStart(hwi);
+    read_device_friendly_name(dev, label, sizeof(label), "Windows Microphone");
+
+    if (FAILED(IMMDevice_Activate(dev, &IID_IAudioClient, CLSCTX_ALL, NULL, (void **)&ac)) || !ac ||
+        FAILED(IAudioClient_GetMixFormat(ac, &wf)) || !wf) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "{\"n\":%llu,\"ok\":false,\"id\":\"\",\"label\":\"\",\"why\":\"Could not activate WASAPI microphone\"}", (unsigned long long)n);
+        HelmWinPost("dictation", "mic", msg);
+        goto cleanup;
+    }
+
+    ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+    hr = IAudioClient_Initialize(ac, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_EVENTCALLBACK,
+                                 1000000, 0, wf, NULL);
+    if (FAILED(hr) || FAILED(IAudioClient_SetEventHandle(ac, ev)) ||
+        FAILED(IAudioClient_GetService(ac, &IID_IAudioCaptureClient, (void **)&cc)) || !cc ||
+        FAILED(IAudioClient_Start(ac))) {
+        char msg[256];
+        snprintf(msg, sizeof(msg), "{\"n\":%llu,\"ok\":false,\"id\":\"\",\"label\":\"\",\"why\":\"WASAPI stream start failed (0x%08lx)\"}",
+                 (unsigned long long)n, (unsigned long)hr);
+        HelmWinPost("dictation", "mic", msg);
+        goto cleanup;
+    }
+
+    {
+        char msg[1024];
+        size_t u = (size_t)snprintf(msg, sizeof(msg), "{\"n\":%llu,\"ok\":true,\"id\":", (unsigned long long)n);
+        u = append_json_str(msg, sizeof(msg), u, actual_id);
+        u += (size_t)snprintf(msg + u, sizeof(msg) - u, ",\"label\":");
+        u = append_json_str(msg, sizeof(msg), u, label);
+        snprintf(msg + u, sizeof(msg) - u, ",\"why\":\"\"}");
+        HelmWinPost("dictation", "mic", msg);
+    }
+
+    Resampler rs;
+    memset(&rs, 0, sizeof(rs));
+    rs.src_rate = (double)wf->nSamplesPerSec;
+    bool is_float = wave_is_float(wf);
 
     HANDLE waits[2] = { ev, cap_stop_ev };
     while (!InterlockedCompareExchange(&cap_stop, 0, 0)) {
-        DWORD rc = WaitForMultipleObjects(cap_stop_ev ? 2 : 1, waits, FALSE, 250);
+        DWORD rc = WaitForMultipleObjects(cap_stop_ev ? 2 : 1, waits, FALSE, 200);
         if (rc == WAIT_OBJECT_0 + 1) break;
-        for (int i = 0; i < 4; i++) {
-            if (hdrs[i].dwFlags & WHDR_DONE) {
-                if (hdrs[i].dwBytesRecorded > 0) {
-                    push_pcm(bufs[i], hdrs[i].dwBytesRecorded);
-                }
-                if (!InterlockedCompareExchange(&cap_stop, 0, 0)) {
-                    hdrs[i].dwFlags &= ~WHDR_DONE;
-                    waveInAddBuffer(hwi, &hdrs[i], sizeof(WAVEHDR));
-                }
-            }
+
+        for (;;) {
+            UINT32 pkt = 0;
+            hr = IAudioCaptureClient_GetNextPacketSize(cc, &pkt);
+            if (hr == AUDCLNT_E_DEVICE_INVALIDATED) { invalidated = true; break; }
+            if (FAILED(hr) || pkt == 0) break;
+
+            BYTE *data = NULL;
+            UINT32 frames = 0;
+            DWORD flags = 0;
+            hr = IAudioCaptureClient_GetBuffer(cc, &data, &frames, &flags, NULL, NULL);
+            if (hr == AUDCLNT_E_DEVICE_INVALIDATED) { invalidated = true; break; }
+            if (FAILED(hr)) break;
+
+            resample_and_push(&rs, data, frames, (flags & AUDCLNT_BUFFERFLAGS_SILENT) != 0, wf, is_float);
+            IAudioCaptureClient_ReleaseBuffer(cc, frames);
         }
+        if (invalidated) break;
     }
 
-    waveInReset(hwi);
-    for (int i = 0; i < 4; i++) waveInUnprepareHeader(hwi, &hdrs[i], sizeof(WAVEHDR));
-    waveInClose(hwi);
+    IAudioClient_Stop(ac);
+
+cleanup:
+    AcquireSRWLockExclusive(&active_mic_mu);
+    active_mic_id[0] = L'\0';
+    ReleaseSRWLockExclusive(&active_mic_mu);
+
+    if (cc) IAudioCaptureClient_Release(cc);
+    if (ac) IAudioClient_Release(ac);
+    if (wf) CoTaskMemFree(wf);
+    if (dev) IMMDevice_Release(dev);
+    if (en) IMMDeviceEnumerator_Release(en);
     if (ev) CloseHandle(ev);
-    if (!InterlockedCompareExchange(&cap_stop, 0, 0)) HelmWinPost("dictation", "gone", "");
+    if (com_inited) CoUninitialize();
+    if (invalidated && !InterlockedCompareExchange(&cap_stop, 0, 0)) {
+        HelmWinPost("dictation", "gone", "");
+    }
     return 0;
 }
 
@@ -286,7 +588,7 @@ int64_t helm_dictation_sound(uint8_t *out, size_t room) {
     return (int64_t)take;
 }
 
-// --- Active app name, keep awake, text insertion (Clipboard + SendInput Ctrl+V), and WAV -> M4A pack --------------------
+// --- Active app name, keep awake, text insertion (Clipboard + SendInput Ctrl+V) -----------------------------------------
 
 int64_t helm_dictation_front(uint8_t *out, size_t room) {
     HWND fg = GetForegroundWindow();
@@ -314,6 +616,7 @@ void helm_dictation_awake(int32_t on) {
 typedef struct InsertArg {
     char *text;
     bool  paste;
+    bool  restore;
 } InsertArg;
 
 static wchar_t *save_clipboard_text(void) {
@@ -336,9 +639,12 @@ static wchar_t *save_clipboard_text(void) {
 
 static void restore_clipboard_text(const wchar_t *saved) {
     if (!saved) return;
-    char utf8[8192];
-    size_t n = HelmWinWideToUtf8(saved, utf8, sizeof(utf8));
+    size_t cap = wcslen(saved) * 4 + 16;
+    char *utf8 = (char *)malloc(cap);
+    if (!utf8) return;
+    size_t n = HelmWinWideToUtf8(saved, utf8, cap);
     if (n > 0) HelmWinCopyTextClipboard(utf8, n);
+    free(utf8);
 }
 
 static DWORD WINAPI insert_thread(LPVOID raw) {
@@ -348,7 +654,7 @@ static DWORD WINAPI insert_thread(LPVOID raw) {
     bool skip_send = !HelmWinIsReleased() && HelmWinGetEnvUtf8(L"HELM_DICTATION_NO_SENDINPUT", no_input, sizeof(no_input));
 
     if (a->paste && !skip_send) {
-        wchar_t *prev = save_clipboard_text();
+        wchar_t *prev = a->restore ? save_clipboard_text() : NULL;
         if (HelmWinCopyTextClipboard(a->text, strlen(a->text))) {
             INPUT in[4];
             memset(in, 0, sizeof(in));
@@ -385,40 +691,145 @@ void helm_dictation_insert(const uint8_t *json, size_t len) {
         HelmWinPost("dictation", "inserted", "copied");
         return;
     }
-    bool paste = true;
+    bool paste = true, restore = true;
     HelmParseJsonBool((const char *)json, len, "paste", &paste);
+    HelmParseJsonBool((const char *)json, len, "back", &restore);
     InsertArg *a = (InsertArg *)malloc(sizeof(InsertArg));
     if (!a) { free(text); return; }
     a->text = text;
     a->paste = paste;
+    a->restore = restore;
     HANDLE t = CreateThread(NULL, 0, insert_thread, a, 0, NULL);
     if (t) CloseHandle(t);
     else { free(a->text); free(a); }
 }
 
+// --- Native Media Foundation WAV (16 kHz mono s16le) -> AAC M4A encoder (zero ffmpeg!) ----------------------------------
+
 int32_t helm_dictation_pack(const uint8_t *from, size_t from_len, const uint8_t *to, size_t to_len, uint64_t head) {
-    (void)head;
     if (!from || from_len == 0 || !to || to_len == 0) return 0;
-    wchar_t ff[4096] = L"";
-    if (SearchPathW(NULL, L"ffmpeg.exe", NULL, 4096, ff, NULL) == 0) return 0;
 
     wchar_t wfrom[4096], wto[4096];
-    HelmWinUtf8ToWide((const char *)from, from_len, wfrom, 4096);
-    HelmWinUtf8ToWide((const char *)to, to_len, wto, 4096);
-    wchar_t cmd[9000];
-    _snwprintf(cmd, 9000, L"\"%s\" -y -v error -i \"%s\" -c:a aac -b:a 64k -movflags +faststart \"%s\"", ff, wfrom, wto);
-    cmd[8999] = L'\0';
+    if (HelmWinUtf8ToWide((const char *)from, from_len, wfrom, 4096) == 0) return 0;
+    if (HelmWinUtf8ToWide((const char *)to, to_len, wto, 4096) == 0) return 0;
+    for (size_t i = 0; wfrom[i]; i++) if (wfrom[i] == L'/') wfrom[i] = L'\\';
+    for (size_t i = 0; wto[i]; i++) if (wto[i] == L'/') wto[i] = L'\\';
 
-    STARTUPINFOW si;
-    PROCESS_INFORMATION pi;
-    memset(&si, 0, sizeof(si));
-    memset(&pi, 0, sizeof(pi));
-    si.cb = sizeof(si);
-    if (!CreateProcessW(NULL, cmd, NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) return 0;
-    WaitForSingleObject(pi.hProcess, 60000);
-    DWORD code = 1;
-    GetExitCodeProcess(pi.hProcess, &code);
-    CloseHandle(pi.hThread);
-    CloseHandle(pi.hProcess);
-    return code == 0 ? 1 : 0;
+    HANDLE fh = CreateFileW(wfrom, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (fh == INVALID_HANDLE_VALUE) return 0;
+    LARGE_INTEGER fsz;
+    if (!GetFileSizeEx(fh, &fsz) || (uint64_t)fsz.QuadPart <= head + 2) {
+        CloseHandle(fh);
+        return 0;
+    }
+    uint64_t pcm_bytes = (uint64_t)fsz.QuadPart - head;
+    uint8_t *src_raw = (uint8_t *)malloc((size_t)pcm_bytes);
+    if (!src_raw) { CloseHandle(fh); return 0; }
+    LARGE_INTEGER off; off.QuadPart = (LONGLONG)head;
+    SetFilePointerEx(fh, off, NULL, FILE_BEGIN);
+    size_t read_tot = 0;
+    while (read_tot < (size_t)pcm_bytes) {
+        DWORD chunk = ((size_t)pcm_bytes - read_tot > 65536u) ? 65536u : (DWORD)((size_t)pcm_bytes - read_tot);
+        DWORD got = 0;
+        if (!ReadFile(fh, src_raw + read_tot, chunk, &got, NULL) || got == 0) break;
+        read_tot += got;
+    }
+    CloseHandle(fh);
+    if (read_tot < 2) { free(src_raw); return 0; }
+
+    // Upsample 16 kHz mono s16le -> 44.1 kHz mono s16le (standard MF AAC encoder input rate).
+    size_t src_samples = read_tot / 2;
+    size_t dst_samples = (size_t)(((uint64_t)src_samples * 44100ULL) / 16000ULL);
+    if (dst_samples == 0) { free(src_raw); return 0; }
+    int16_t *dst_pcm = (int16_t *)malloc(dst_samples * sizeof(int16_t));
+    if (!dst_pcm) { free(src_raw); return 0; }
+    const int16_t *src_s16 = (const int16_t *)src_raw;
+    for (size_t i = 0; i < dst_samples; i++) {
+        double pos = (double)i * (16000.0 / 44100.0);
+        size_t i0 = (size_t)pos;
+        if (i0 >= src_samples) i0 = src_samples - 1;
+        size_t i1 = (i0 + 1 < src_samples) ? (i0 + 1) : i0;
+        double frac = pos - (double)i0;
+        dst_pcm[i] = (int16_t)((double)src_s16[i0] * (1.0 - frac) + (double)src_s16[i1] * frac);
+    }
+    free(src_raw);
+
+    HRESULT com_hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+    bool com_inited = SUCCEEDED(com_hr);
+    bool mf_up = SUCCEEDED(MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET));
+    int32_t ok = 0;
+
+    IMFAttributes *attrs = NULL;
+    IMFSinkWriter *writer = NULL;
+    IMFMediaType *out_type = NULL;
+    IMFMediaType *in_type = NULL;
+    DWORD stream_idx = 0;
+
+    if (!mf_up) goto done;
+
+    if (SUCCEEDED(MFCreateAttributes(&attrs, 2)) && attrs) {
+        IMFAttributes_SetGUID(attrs, &MF_TRANSCODE_CONTAINERTYPE, &MFTranscodeContainerType_MPEG4);
+        IMFAttributes_SetUINT32(attrs, &MF_MPEG4SINK_MOOV_BEFORE_MDAT, TRUE);
+    }
+    if (FAILED(MFCreateSinkWriterFromURL(wto, NULL, attrs, &writer)) || !writer) goto done;
+
+    if (FAILED(MFCreateMediaType(&out_type)) || !out_type) goto done;
+    IMFMediaType_SetGUID(out_type, &MF_MT_MAJOR_TYPE, &MFMediaType_Audio);
+    IMFMediaType_SetGUID(out_type, &MF_MT_SUBTYPE, &MFAudioFormat_AAC);
+    IMFMediaType_SetUINT32(out_type, &MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+    IMFMediaType_SetUINT32(out_type, &MF_MT_AUDIO_SAMPLES_PER_SECOND, 44100);
+    IMFMediaType_SetUINT32(out_type, &MF_MT_AUDIO_NUM_CHANNELS, 1);
+    IMFMediaType_SetUINT32(out_type, &MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 12000); // 96 kbps
+    if (FAILED(IMFSinkWriter_AddStream(writer, out_type, &stream_idx))) goto done;
+
+    if (FAILED(MFCreateMediaType(&in_type)) || !in_type) goto done;
+    IMFMediaType_SetGUID(in_type, &MF_MT_MAJOR_TYPE, &MFMediaType_Audio);
+    IMFMediaType_SetGUID(in_type, &MF_MT_SUBTYPE, &MFAudioFormat_PCM);
+    IMFMediaType_SetUINT32(in_type, &MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+    IMFMediaType_SetUINT32(in_type, &MF_MT_AUDIO_SAMPLES_PER_SECOND, 44100);
+    IMFMediaType_SetUINT32(in_type, &MF_MT_AUDIO_NUM_CHANNELS, 1);
+    IMFMediaType_SetUINT32(in_type, &MF_MT_AUDIO_BLOCK_ALIGNMENT, 2);
+    IMFMediaType_SetUINT32(in_type, &MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 88200);
+    if (FAILED(IMFSinkWriter_SetInputMediaType(writer, stream_idx, in_type, NULL))) goto done;
+
+    if (FAILED(IMFSinkWriter_BeginWriting(writer))) goto done;
+
+    size_t pos = 0;
+    const size_t chunk_samples = 4410; // 100 ms chunks
+    while (pos < dst_samples) {
+        size_t take = (dst_samples - pos > chunk_samples) ? chunk_samples : (dst_samples - pos);
+        DWORD cb = (DWORD)(take * sizeof(int16_t));
+        IMFMediaBuffer *mb = NULL;
+        IMFSample *sample = NULL;
+        if (FAILED(MFCreateMemoryBuffer(cb, &mb)) || !mb) break;
+        BYTE *ptr = NULL;
+        if (SUCCEEDED(IMFMediaBuffer_Lock(mb, &ptr, NULL, NULL))) {
+            memcpy(ptr, dst_pcm + pos, cb);
+            IMFMediaBuffer_Unlock(mb);
+            IMFMediaBuffer_SetCurrentLength(mb, cb);
+        }
+        if (SUCCEEDED(MFCreateSample(&sample)) && sample) {
+            IMFSample_AddBuffer(sample, mb);
+            LONGLONG ts = (LONGLONG)(((uint64_t)pos * 10000000ULL) / 44100ULL);
+            LONGLONG dur = (LONGLONG)(((uint64_t)take * 10000000ULL) / 44100ULL);
+            IMFSample_SetSampleTime(sample, ts);
+            IMFSample_SetSampleDuration(sample, dur);
+            IMFSinkWriter_WriteSample(writer, stream_idx, sample);
+            IMFSample_Release(sample);
+        }
+        IMFMediaBuffer_Release(mb);
+        pos += take;
+    }
+
+    if (SUCCEEDED(IMFSinkWriter_Finalize(writer))) ok = 1;
+
+done:
+    if (in_type) IMFMediaType_Release(in_type);
+    if (out_type) IMFMediaType_Release(out_type);
+    if (writer) IMFSinkWriter_Release(writer);
+    if (attrs) IMFAttributes_Release(attrs);
+    if (mf_up) MFShutdown();
+    if (com_inited) CoUninitialize();
+    free(dst_pcm);
+    return ok;
 }

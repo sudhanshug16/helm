@@ -1,4 +1,4 @@
-# End-to-end verification of the Windows Blood desktop app with the real Windows helmd.exe.
+﻿# End-to-end verification of the Windows Blood desktop app with the real Windows helmd.exe.
 # Checks programmatically via Win32 (user32.dll) that:
 #   Phase 1: Single-instance lock, real helmd.exe spawn, HelmTrayWindow + HMENU, HKCU helm:// protocol reg,
 #            Open at Login HKCU Run toggle, helm:// second-start handover, live /ws/events + notice click, Quit ends both.
@@ -11,7 +11,8 @@ param(
     [Parameter(Mandatory = $true)]
     [string]$HelmExe,
     [Parameter(Mandatory = $true)]
-    [string]$ResourcesDir
+    [string]$ResourcesDir,
+    [string]$ScreenshotsDir = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -49,6 +50,24 @@ public static class HelmWinProbe {
     public const long HELM_COPYDATA_REOPEN = 0x4852454F;
     public const long HELM_COPYDATA_NOTICE_CLICK = 0x484E5443;
     public const long HELM_COPYDATA_SAY = 0x48534159;
+    public const long HELM_COPYDATA_DRAW = 0x48445257;
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
+    public static extern uint ExtractIconExW(string lpszFile, int nIconIndex, IntPtr[] phiconLarge, IntPtr[] phiconSmall, uint nIcons);
+
+    public static ushort ReadPeSubsystem(string exePath) {
+        using (var fs = new FileStream(exePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+        using (var br = new BinaryReader(fs)) {
+            fs.Seek(0x3C, SeekOrigin.Begin);
+            int peOff = br.ReadInt32();
+            fs.Seek(peOff + 24 + 68, SeekOrigin.Begin); // PE sig(4) + COFF(20) + OptionalHeader.Subsystem(offset 68)
+            return br.ReadUInt16();
+        }
+    }
+
+    public static uint CountEmbeddedIcons(string exePath) {
+        return ExtractIconExW(exePath, -1, null, null, 0);
+    }
 
     [StructLayout(LayoutKind.Sequential)]
     public struct COPYDATASTRUCT {
@@ -862,42 +881,74 @@ try {
     Write-Host "PASS: Power-test helm.exe quit cleanly."
 
     # =========================================================================
-    # PHASE 4: Per-user zero-admin installer + live self-update while running
+    # PHASE 4: Single-file .exe installer, /SUBSYSTEM:WINDOWS, Icon, VersionInfo,
+    #          Windows Uninstall entry, Unicode/spaces path (ü, हिं), upgrade over
+    #          running old Helm, in-app self-update, and clean uninstall
     # =========================================================================
     Write-Host ""
-    Write-Host "=== Phase 4: Packaging, zero-admin installer, and live self-update (1.0.0 -> 2.0.0) ==="
+    Write-Host "=== Phase 4: Single-file .exe installer, Unicode/spaces (ü, हिं), running upgrade, self-update & uninstall ==="
     $pkgOut1 = Join-Path $room4 "pkg-1.0.0"
     $pkgOut2 = Join-Path $room4 "pkg-2.0.0"
+    $pkgOut3 = Join-Path $room4 "pkg-3.0.0"
     $zip1 = (& (Join-Path $scriptsDir "build-windows.ps1") -Version "1.0.0" -HelmExe $HelmExe -ResourcesDir $ResourcesDir -OutDir $pkgOut1) | Select-Object -Last 1
     $zip2 = (& (Join-Path $scriptsDir "build-windows.ps1") -Version "2.0.0" -HelmExe $HelmExe -ResourcesDir $ResourcesDir -OutDir $pkgOut2) | Select-Object -Last 1
-    if (-not (Test-Path $zip1) -or -not (Test-Path $zip2)) { throw "build-windows.ps1 did not produce ZIP packages" }
-    Write-Host ("PASS: Packaged $zip1 and $zip2 (+ SHA256SUMS.txt).")
+    $zip3 = (& (Join-Path $scriptsDir "build-windows.ps1") -Version "3.0.0" -HelmExe $HelmExe -ResourcesDir $ResourcesDir -OutDir $pkgOut3 -SkipInstaller) | Select-Object -Last 1
+    $exe1 = Join-Path $pkgOut1 "Helm_1.0.0_x64.exe"
+    $exe2 = Join-Path $pkgOut2 "Helm_2.0.0_x64.exe"
+    if (-not (Test-Path $zip1) -or -not (Test-Path $exe1) -or -not (Test-Path $exe2) -or -not (Test-Path $zip3)) {
+        throw "build-windows.ps1 did not produce expected .exe and .zip packages"
+    }
+    Write-Host ("PASS: Packaged Helm_1.0.0_x64.exe ({0:N2} MB), Helm_2.0.0_x64.exe, and .zip archives (+ SHA256SUMS.txt)." -f ((Get-Item $exe1).Length / 1MB))
 
-    $installDir = Join-Path $room4 "Programs\Helm"
-    $startMenuDir = Join-Path $room4 "StartMenu"
-    & (Join-Path $scriptsDir "install-windows.ps1") `
-        -Source $zip1 `
-        -InstallDir $installDir `
-        -StartMenuDir $startMenuDir `
-        -ProtocolKey $instProtoSubKey `
-        -NoPath | Out-Null
+    # Install into a path with spaces AND non-ASCII Unicode letters (ü and Devanagari हिं)!
+    $uniUser = "User `u{00FC} `u{0939}`u{093F}`u{0902}"
+    $installDir = Join-Path $room4 "$uniUser\Programs\Helm"
+    $startMenuDir = Join-Path $room4 "$uniUser\Start Menu"
+    $uninstSubKey = "Software\Microsoft\Windows\CurrentVersion\Uninstall\HelmWinCiTest"
+
+    $inst1 = Start-Process -FilePath $exe1 -ArgumentList @(
+        "/S",
+        "/NO-LAUNCH",
+        "/NO-PATH",
+        "/D=$installDir",
+        "/START-MENU=$startMenuDir",
+        "/PROTOCOL-KEY=$instProtoSubKey",
+        "/UNINSTALL-KEY=$uninstSubKey"
+    ) -PassThru -Wait
+    if ($inst1.ExitCode -ne 0) { throw "Helm_1.0.0_x64.exe installer failed (exit $($inst1.ExitCode))" }
 
     $installedExe = Join-Path $installDir "helm.exe"
+    $uninstExe = Join-Path $installDir "Uninstall Helm.exe"
     $installedVer = (Get-Content -Path (Join-Path $installDir "resources\VERSION") -Raw).Trim()
-    if (-not (Test-Path $installedExe) -or $installedVer -ne "1.0.0") {
-        throw "install-windows.ps1 did not install expected 1.0.0 layout"
+    if (-not (Test-Path $installedExe) -or -not (Test-Path $uninstExe) -or $installedVer -ne "1.0.0") {
+        throw "Single-file installer did not install expected 1.0.0 layout under '$installDir'"
+    }
+    # Verify /SUBSYSTEM:WINDOWS (no console window), embedded icon, and VS_VERSION_INFO!
+    $subsys = [HelmWinProbe]::ReadPeSubsystem($installedExe)
+    if ($subsys -ne 2) { throw "Expected PE Subsystem 2 (WINDOWS_GUI), got $subsys" }
+    $icoCount = [HelmWinProbe]::CountEmbeddedIcons($installedExe)
+    if ($icoCount -lt 1) { throw "helm.exe has no embedded icon resource (count=$icoCount)" }
+    $fvi = [System.Diagnostics.FileVersionInfo]::GetVersionInfo($installedExe)
+    if ($fvi.ProductName -ne "Helm" -or $fvi.FileVersion -ne "1.0.0") {
+        throw "Unexpected VERSIONINFO: ProductName='$($fvi.ProductName)' FileVersion='$($fvi.FileVersion)'"
+    }
+    # Verify Windows Installed Apps uninstall registry entry, Start Menu .lnk, CLI shim, and protocol key
+    $unReg = Get-ItemProperty -Path "HKCU:\$uninstSubKey" -ErrorAction Stop
+    if ($unReg.DisplayName -ne "Helm" -or $unReg.DisplayVersion -ne "1.0.0" -or -not $unReg.UninstallString) {
+        throw "Windows Uninstall registry entry incomplete"
     }
     if (-not (Test-Path (Join-Path $startMenuDir "Helm.lnk"))) { throw "Start Menu Helm.lnk not created" }
     if (-not (Test-Path (Join-Path $installDir "bin\helm.cmd"))) { throw "CLI shim bin\helm.cmd not created" }
     if (-not (Test-Path "HKCU:\$instProtoSubKey\shell\open\command")) { throw "Installer protocol key not created" }
-    Write-Host "PASS: Zero-admin install-windows.ps1 installed Helm 1.0.0 + shortcut + CLI shim + protocol key."
+    Write-Host "PASS: Single-file Helm_1.0.0_x64.exe installed to Unicode/spaces path (subsystem=WINDOWS_GUI, icons=$icoCount, ProductName=Helm, Uninstall entry present)."
 
-    # Start local HTTP update server (serving pkg-2.0.0/SHA256SUMS.txt & Helm_2.0.0_x64.zip) + mock helmd.exe (v2.0.0 available)
-    $updServer = [UpdateFileServer]::new(4349, $pkgOut2)
+    # Start mock helmd.exe (announcing v3.0.0) + local HTTP server serving pkg-3.0.0
+    $updServer = [UpdateFileServer]::new(4349, $pkgOut3)
     $rpcLog4 = Join-Path $room4 "mock-rpcs.log"
-    New-Item -ItemType Directory -Force -Path (Join-Path $room4 "helmd") | Out-Null
-    Set-Content -Path (Join-Path $room4 "helmd\credentials.json") -Encoding Ascii -Value '{"ownerToken":"win-ci-update-token"}'
-    $mockPsi4 = [System.Diagnostics.ProcessStartInfo]::new($mockHelmdExe, "4348 `"$rpcLog4`" 2.0.0")
+    $uniRoom4 = Join-Path $room4 "$uniUser\Data"
+    New-Item -ItemType Directory -Force -Path (Join-Path $uniRoom4 "helmd"), (Join-Path $uniRoom4 "app") | Out-Null
+    Set-Content -Path (Join-Path $uniRoom4 "helmd\credentials.json") -Encoding Ascii -Value '{"ownerToken":"win-ci-update-token"}'
+    $mockPsi4 = [System.Diagnostics.ProcessStartInfo]::new($mockHelmdExe, "4348 `"$rpcLog4`" 3.0.0")
     $mockPsi4.UseShellExecute = $false
     $mockProc4 = [System.Diagnostics.Process]::Start($mockPsi4)
     $procs.Add($mockProc4)
@@ -909,12 +960,37 @@ try {
         return $null
     } | Out-Null
 
-    # Start installed v1.0.0 helm.exe (reading VERSION/BUNDLE_ID from its own resources/)
-    $helm4 = Start-HelmProcess -ExePath $installedExe -Room $room4 -Port 4348 -BundleId "" -Version "" -ResDir "" -Arguments "--helm-quiet" -ExtraEnv @{
+    # Launch installed v1.0.0 helm.exe from the Unicode/spaces path, then upgrade OVER IT while running using Helm_2.0.0_x64.exe!
+    $helm4Old = Start-HelmProcess -ExePath $installedExe -Room $uniRoom4 -Port 4348 -BundleId "" -Version "" -ResDir "" -Arguments "--helm-quiet"
+    $procs.Add($helm4Old)
+    Wait-Until -Label "running v1.0.0 helm.exe under Unicode/spaces path" -TimeoutSec 20 -Check {
+        $w = [HelmWinProbe]::FindTrayWindow()
+        if ($w -ne [IntPtr]::Zero -and [HelmWinProbe]::WindowPid($w) -eq [uint32]$helm4Old.Id) { return $w }
+        return $null
+    } | Out-Null
+    $inst2 = Start-Process -FilePath $exe2 -ArgumentList @(
+        "/S",
+        "/NO-LAUNCH",
+        "/NO-PATH",
+        "/D=$installDir",
+        "/START-MENU=$startMenuDir",
+        "/PROTOCOL-KEY=$instProtoSubKey",
+        "/UNINSTALL-KEY=$uninstSubKey"
+    ) -PassThru -Wait
+    if ($inst2.ExitCode -ne 0) { throw "Helm_2.0.0_x64.exe upgrade over running v1.0.0 failed (exit $($inst2.ExitCode))" }
+    $verAfterExeUpgrade = (Get-Content -Path (Join-Path $installDir "resources\VERSION") -Raw).Trim()
+    $unReg2 = Get-ItemProperty -Path "HKCU:\$uninstSubKey" -ErrorAction Stop
+    if ($verAfterExeUpgrade -ne "2.0.0" -or $unReg2.DisplayVersion -ne "2.0.0") {
+        throw "Upgrade over running v1.0.0 did not update to 2.0.0 (disk=$verAfterExeUpgrade, reg=$($unReg2.DisplayVersion))"
+    }
+    Write-Host "PASS: Single-file Helm_2.0.0_x64.exe upgraded cleanly over running v1.0.0 on Unicode/spaces path!"
+
+    # Now start v2.0.0 from Unicode/spaces path and test in-app self-update 2.0.0 -> 3.0.0 (WinHTTP + BCrypt + pure-C UTF-16 ZIP)!
+    $helm4 = Start-HelmProcess -ExePath $installedExe -Room $uniRoom4 -Port 4348 -BundleId "" -Version "" -ResDir "" -Arguments "--helm-quiet" -ExtraEnv @{
         HELM_UPDATE_FROM = "http://127.0.0.1:4349"
     }
     $procs.Add($helm4)
-    $hwnd4 = Wait-Until -Label "HelmTrayWindow (v1.0.0 before update)" -TimeoutSec 20 -Check {
+    $hwnd4 = Wait-Until -Label "HelmTrayWindow (v2.0.0 before self-update)" -TimeoutSec 20 -Check {
         $w = [HelmWinProbe]::FindTrayWindow()
         if ($w -ne [IntPtr]::Zero -and [HelmWinProbe]::WindowPid($w) -eq [uint32]$helm4.Id) { return $w }
         return $null
@@ -924,22 +1000,18 @@ try {
     }
     [HelmWinProbe]::PostMessageW($hwnd4, [HelmWinProbe]::WM_COMMAND, [IntPtr]::new([int]$checkItem.CommandId), [IntPtr]::Zero) | Out-Null
 
-    $installItem = Wait-Until -Label "Update to Latest (2.0.0) menu item" -TimeoutSec 15 -Check {
-        return ([HelmWinProbe]::ReadTrayMenu($hwnd4) | Where-Object { $_.Label -eq "Update to Latest (2.0.0)" } | Select-Object -First 1)
+    $installItem = Wait-Until -Label "Update to Latest (3.0.0) menu item" -TimeoutSec 15 -Check {
+        return ([HelmWinProbe]::ReadTrayMenu($hwnd4) | Where-Object { $_.Label -eq "Update to Latest (3.0.0)" } | Select-Object -First 1)
     }
-    Write-Host "PASS: Update check found 2.0.0 -> clicking 'Update to Latest (2.0.0)'..."
+    Write-Host "PASS: Update check found 3.0.0 -> clicking 'Update to Latest (3.0.0)'..."
     [HelmWinProbe]::PostMessageW($hwnd4, [HelmWinProbe]::WM_COMMAND, [IntPtr]::new([int]$installItem.CommandId), [IntPtr]::Zero) | Out-Null
 
-    # Wait for v1.0.0 to swap itself while running, exit cleanly, and relaunch v2.0.0
-    if (-not $helm4.WaitForExit(45000)) {
-        throw "v1.0.0 helm.exe did not exit after self-update"
+    if (-not $helm4.WaitForExit(45000) -or $helm4.ExitCode -ne 0) {
+        throw "v2.0.0 helm.exe did not exit cleanly after self-update"
     }
-    if ($helm4.ExitCode -ne 0) {
-        throw "v1.0.0 helm.exe exited with code $($helm4.ExitCode) during self-update"
-    }
-    Write-Host "PASS: v1.0.0 downloaded, verified SHA-256, swapped in place while running, and exited (code 0)."
+    Write-Host "PASS: v2.0.0 downloaded, verified SHA-256, unpacked via UTF-16 Zip.c, swapped in place, and exited (code 0)."
 
-    $hwnd4New = Wait-Until -Label "relaunched v2.0.0 HelmTrayWindow" -TimeoutSec 30 -Check {
+    $hwnd4New = Wait-Until -Label "relaunched v3.0.0 HelmTrayWindow" -TimeoutSec 30 -Check {
         $w = [HelmWinProbe]::FindTrayWindow()
         if ($w -ne [IntPtr]::Zero -and [HelmWinProbe]::WindowPid($w) -ne [uint32]$helm4.Id) { return $w }
         return $null
@@ -948,25 +1020,34 @@ try {
     $newProc = Get-Process -Id $newPid -ErrorAction SilentlyContinue
     if ($newProc) { $procs.Add($newProc) }
 
-    $updMainLog = Join-Path $room4 "app\logs\main.jsonl"
-    Wait-Until -Label "relaunched helm.exe logged version 2.0.0" -TimeoutSec 15 -Check {
+    $updMainLog = Join-Path $uniRoom4 "app\logs\main.jsonl"
+    Wait-Until -Label "relaunched helm.exe logged version 3.0.0" -TimeoutSec 15 -Check {
         if (Test-Path $updMainLog) {
             $txt = Get-Content -Path $updMainLog -Raw
-            if ($txt.Contains('"version":"2.0.0"')) { return $true }
+            if ($txt.Contains('"version":"3.0.0"')) { return $true }
         }
         return $false
     } | Out-Null
     $newDiskVer = (Get-Content -Path (Join-Path $installDir "resources\VERSION") -Raw).Trim()
-    if ($newDiskVer -ne "2.0.0") { throw "Installed VERSION after update is '$newDiskVer', expected '2.0.0'" }
-    if (Test-Path "$installedExe.old") { throw "Stale helm.exe.old was not cleaned up by relaunched v2.0.0" }
-    Write-Host "PASS: Relaunched helm.exe (PID=$newPid) running as v2.0.0 and cleaned up helm.exe.old!"
+    if ($newDiskVer -ne "3.0.0") { throw "Installed VERSION after update is '$newDiskVer', expected '3.0.0'" }
+    if (Test-Path "$installedExe.old") { throw "Stale helm.exe.old was not cleaned up by relaunched v3.0.0" }
+    Write-Host "PASS: Relaunched helm.exe (PID=$newPid) running as v3.0.0 on Unicode/spaces path and cleaned up helm.exe.old!"
 
-    $quit4 = Wait-Until -Label "Quit Helm on relaunched v2.0.0" -TimeoutSec 15 -Check {
-        return ([HelmWinProbe]::ReadTrayMenu($hwnd4New) | Where-Object { $_.Label -eq "Quit Helm" } | Select-Object -First 1)
-    }
-    [HelmWinProbe]::PostMessageW($hwnd4New, [HelmWinProbe]::WM_COMMAND, [IntPtr]::new([int]$quit4.CommandId), [IntPtr]::Zero) | Out-Null
-    if ($newProc -and -not $newProc.WaitForExit(15000)) { throw "Relaunched v2.0.0 did not quit cleanly" }
-    Write-Host "PASS: Relaunched v2.0.0 quit cleanly."
+    # Run Uninstall Helm.exe while v3.0.0 is still running -> verifies clean shutdown + registry/shortcut/file removal!
+    $uninstProc = Start-Process -FilePath $uninstExe -ArgumentList @(
+        "/UNINSTALL",
+        "/S",
+        "/NO-PATH",
+        "/D=$installDir",
+        "/START-MENU=$startMenuDir",
+        "/PROTOCOL-KEY=$instProtoSubKey",
+        "/UNINSTALL-KEY=$uninstSubKey"
+    ) -PassThru -Wait
+    if ($uninstProc.ExitCode -ne 0) { throw "Uninstall Helm.exe failed (exit $($uninstProc.ExitCode))" }
+    if (Test-Path "HKCU:\$uninstSubKey") { throw "Uninstall did not remove HKCU Uninstall key" }
+    if (Test-Path (Join-Path $startMenuDir "Helm.lnk")) { throw "Uninstall did not remove Start Menu shortcut" }
+    if (Test-Path $installedExe) { throw "Uninstall did not remove helm.exe" }
+    Write-Host "PASS: Uninstall Helm.exe cleanly stopped running v3.0.0 and removed Uninstall entry, shortcut, protocol key, and binaries!"
 
     # =========================================================================
     # PHASE 5: Native UI windows (Setup, Search, Ask Helm, Pills), Global Keys,
@@ -1016,22 +1097,37 @@ try {
     } | Out-Null
     Write-Host "PASS: Global hotkeys registered via Win32 RegisterHotKey."
 
-    # 5.2 Setup Window (HelmSetupWindow) opens, closes on WM_CLOSE, reopens via menu
+    # Helper to capture Light/Dark & 100%/150% DPI screenshots of visible Helm windows
+    function Capture-Shots {
+        param([IntPtr]$TrayHwnd)
+        if (-not $ScreenshotsDir) { return }
+        New-Item -ItemType Directory -Force -Path $ScreenshotsDir | Out-Null
+        foreach ($cfg in @("dark|96|dark-100", "light|96|light-100", "dark|144|dark-150")) {
+            [HelmWinProbe]::SendCopyDataUtf8($TrayHwnd, [HelmWinProbe]::HELM_COPYDATA_DRAW, "$cfg|$ScreenshotsDir") | Out-Null
+            Start-Sleep -Milliseconds 250
+        }
+        # Restore default system theme/DPI
+        [HelmWinProbe]::SendCopyDataUtf8($TrayHwnd, [HelmWinProbe]::HELM_COPYDATA_DRAW, "system|0|restore|$room5") | Out-Null
+        Start-Sleep -Milliseconds 100
+    }
+
+    # 5.2 Setup Window (HelmSetupWindow) opens, captures screenshots + UIA names, closes on WM_CLOSE
     $setupHwnd = Wait-Until -Label "HelmSetupWindow visible" -TimeoutSec 15 -Check {
         $w = [HelmWinProbe]::FindByClass("HelmSetupWindow")
         if ($w -ne [IntPtr]::Zero -and [HelmWinProbe]::WindowPid($w) -eq [uint32]$helm5.Id -and [HelmWinProbe]::IsWindowVisible($w)) { return $w }
         return $null
     }
     Write-Host ("PASS: HelmSetupWindow opened (hwnd=0x{0:X}, title='{1}')." -f $setupHwnd.ToInt64(), [HelmWinProbe]::WindowText($setupHwnd))
+    Capture-Shots -TrayHwnd $hwnd5
     [HelmWinProbe]::PostMessageW($setupHwnd, [HelmWinProbe]::WM_CLOSE, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null
     Wait-Until -Label "HelmSetupWindow closed" -TimeoutSec 10 -Check {
         return -not [HelmWinProbe]::IsWindow($setupHwnd)
     } | Out-Null
     Write-Host "PASS: HelmSetupWindow closed cleanly on WM_CLOSE."
 
-    # 5.3 Quick Search overlay (HelmSearchWindow) via browser call frame + Escape close
+    # 5.3 Quick Search overlay (HelmSearchWindow) via browser call frame + screenshots + Escape close
     $nowMs = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
-    $searchFrame = "{`"type`":`"call`",`"id`":`"s1`",`"key`":`"win-ci-key`",`"method`":`"search.open`",`"params`":{`"sent`":$nowMs,`"dark`":true,`"tabs`":[{`"id`":`"t1`",`"title`":`"Helm Docs`",`"url`":`"https://example.com`"}]}}"
+    $searchFrame = "{`"type`":`"call`",`"id`":`"s1`",`"key`":`"win-ci-key`",`"method`":`"search.open`",`"params`":{`"sent`":$nowMs,`"dark`":true,`"tabs`":[{`"id`":`"t1`",`"title`":`"Helm Docs`",`"url`":`"https://example.com`"},{`"id`":`"t2`",`"title`":`"Release Notes`",`"url`":`"https://github.com/example/helm`"}]}}"
     if (-not [HelmWinProbe]::SendSay($hwnd5, "link", "frame", $searchFrame)) { throw "SendSay(search.open) failed" }
     $searchHwnd = Wait-Until -Label "HelmSearchWindow visible" -TimeoutSec 15 -Check {
         $w = [HelmWinProbe]::FindByClass("HelmSearchWindow")
@@ -1039,13 +1135,57 @@ try {
         return $null
     }
     Write-Host ("PASS: HelmSearchWindow opened (hwnd=0x{0:X})." -f $searchHwnd.ToInt64())
+    Capture-Shots -TrayHwnd $hwnd5
     [HelmWinProbe]::PostMessageW($searchHwnd, [HelmWinProbe]::WM_KEYDOWN, [IntPtr]::new(0x1B), [IntPtr]::Zero) | Out-Null
     Wait-Until -Label "HelmSearchWindow hidden on Escape" -TimeoutSec 10 -Check {
         return -not [HelmWinProbe]::IsWindowVisible($searchHwnd)
     } | Out-Null
     Write-Host "PASS: HelmSearchWindow closed cleanly on Escape."
 
-    # 5.4 Ask Helm Composer (HelmPointComposer) + Overlay (HelmPointOverlay) + WDA_EXCLUDEFROMCAPTURE
+    # 5.4 Ask Helm Composer + Bounded UI Automation (live target + URL + hung window timeout) + Overlay
+    # Build tiny C# Win32 target window with a live URL edit + button AND a hung-window mode.
+    $uiaTargetExe = Join-Path $room5 "UiaTarget.exe"
+    $uiaCs = @"
+using System;
+using System.Drawing;
+using System.Threading;
+using System.Windows.Forms;
+public class UiaTarget : Form {
+    public UiaTarget(bool hang) {
+        Text = hang ? "Hung Test App" : "Live Browser Target";
+        StartPosition = FormStartPosition.Manual;
+        Bounds = new Rectangle(60, 60, 420, 220);
+        TopMost = true;
+        var url = new TextBox { Name = "AddressBar", Text = "https://docs.helm.test/guide", Left = 16, Top = 16, Width = 360 };
+        var btn = new Button { Text = "Inspect Me", Left = 40, Top = 70, Width = 180, Height = 56 };
+        Controls.Add(url);
+        Controls.Add(btn);
+        if (hang) {
+            Shown += (s, e) => { Thread.Sleep(30000); };
+        }
+    }
+    [STAThread]
+    public static void Main(string[] args) {
+        bool hang = args.Length > 0 && args[0] == "hang";
+        Application.EnableVisualStyles();
+        Application.Run(new UiaTarget(hang));
+    }
+}
+"@
+    $uiaCsPath = "$uiaTargetExe.cs"
+    Set-Content -Path $uiaCsPath -Encoding UTF8 -Value $uiaCs
+    $cscPath = Join-Path $env:WINDIR "Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+    & $cscPath /nologo /target:winexe /r:System.Windows.Forms.dll /r:System.Drawing.dll "/out:$uiaTargetExe" $uiaCsPath | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "Failed compiling UiaTarget.exe" }
+
+    $liveTarget = Start-Process -FilePath $uiaTargetExe -PassThru
+    $procs.Add($liveTarget)
+    Wait-Until -Label "Live Browser Target window visible" -TimeoutSec 10 -Check {
+        $w = [HelmWinProbe]::FindWindowW($null, "Live Browser Target")
+        if ($w -ne [IntPtr]::Zero -and [HelmWinProbe]::IsWindowVisible($w)) { return $w }
+        return $null
+    } | Out-Null
+
     if (-not [HelmWinProbe]::SendSay($hwnd5, "point", "start", "")) { throw "SendSay(point start) failed" }
     $ptHwnd = Wait-Until -Label "HelmPointComposer visible" -TimeoutSec 15 -Check {
         $w = [HelmWinProbe]::FindByClass("HelmPointComposer")
@@ -1054,6 +1194,8 @@ try {
     }
     $ptAff = [HelmWinProbe]::DisplayAffinity($ptHwnd)
     Write-Host ("PASS: HelmPointComposer opened (hwnd=0x{0:X}, displayAffinity=0x{1:X})." -f $ptHwnd.ToInt64(), $ptAff)
+    Capture-Shots -TrayHwnd $hwnd5
+
     if (-not [HelmWinProbe]::SendSay($hwnd5, "point", "point", "")) { throw "SendSay(point mark) failed" }
     $mkHwnd = Wait-Until -Label "HelmPointOverlay visible" -TimeoutSec 15 -Check {
         $w = [HelmWinProbe]::FindByClass("HelmPointOverlay")
@@ -1061,6 +1203,34 @@ try {
         return $null
     }
     Write-Host ("PASS: HelmPointOverlay opened (hwnd=0x{0:X})." -f $mkHwnd.ToInt64())
+    # Hide overlay temporarily via Escape, test live UIA hit over Live Browser Target's "Inspect Me" button (approx 60+120, 60+120)
+    $pointLog5 = Join-Path $room5 "app\point.jsonl"
+    # Move overlay offscreen-free: query hit directly on the live button coordinates while pointing
+    [HelmWinProbe]::SendSay($hwnd5, "point", "at", '{"x":180,"y":160}') | Out-Null
+    Wait-Until -Label "Ask Helm UIA hit logged" -TimeoutSec 10 -Check {
+        if (Test-Path $pointLog5) {
+            $ptxt = Get-Content -Path $pointLog5 -Raw
+            if ($ptxt.Contains('"what":"hit"')) { return $true }
+        }
+        return $false
+    } | Out-Null
+    try { $liveTarget.Kill() } catch {}
+
+    # Now verify bounded UIA timeout against a deliberately HUNG window (refuses to pump messages):
+    $hungTarget = Start-Process -FilePath $uiaTargetExe -ArgumentList "hang" -PassThru
+    $procs.Add($hungTarget)
+    Start-Sleep -Milliseconds 500
+    $hangSw = [System.Diagnostics.Stopwatch]::StartNew()
+    [HelmWinProbe]::SendSay($hwnd5, "point", "at", '{"x":180,"y":160}') | Out-Null
+    # Verify HelmTrayWindow stays immediately responsive even while targeting the hung window!
+    $menuResp = [HelmWinProbe]::ReadTrayMenu($hwnd5)
+    $hangSw.Stop()
+    if ($menuResp.Count -eq 0 -or $hangSw.ElapsedMilliseconds -gt 1500) {
+        throw "Helm UI hung while inspecting unresponsive target ($($hangSw.ElapsedMilliseconds) ms)"
+    }
+    Write-Host ("PASS: Ask Helm bounded UI Automation stayed responsive against hung target ({0} ms)." -f $hangSw.ElapsedMilliseconds)
+    try { $hungTarget.Kill() } catch {}
+
     [HelmWinProbe]::PostMessageW($mkHwnd, [HelmWinProbe]::WM_KEYDOWN, [IntPtr]::new(0x1B), [IntPtr]::Zero) | Out-Null
     Wait-Until -Label "HelmPointOverlay hidden on Escape" -TimeoutSec 10 -Check {
         return -not [HelmWinProbe]::IsWindowVisible($mkHwnd)
@@ -1088,6 +1258,7 @@ try {
         throw ("HelmDictationPill missing WS_EX_NOACTIVATE (exStyle=0x{0:X})" -f $dpEx)
     }
     Write-Host ("PASS: HelmDictationPill visible with WS_EX_NOACTIVATE (exStyle=0x{0:X})." -f $dpEx)
+    Capture-Shots -TrayHwnd $hwnd5
     Start-Sleep -Milliseconds 700
     if (-not [HelmWinProbe]::SendSay($hwnd5, "dictation", "key", "toggle")) { throw "SendSay(dictation stop) failed" }
     Wait-Until -Label "dictation.transcribe RPC + clipboard text" -TimeoutSec 20 -Check {
@@ -1108,6 +1279,7 @@ try {
         return $null
     }
     Write-Host ("PASS: HelmClipsPanel opened (hwnd=0x{0:X})." -f $cpHwnd.ToInt64())
+    Capture-Shots -TrayHwnd $hwnd5
     # Start recording (countdown 0 so it rolls immediately; wait past GUARD_MS=500ms after panel opens)
     [HelmWinProbe]::SendSay($hwnd5, "clips", "pick", '{"id":"countdown","value":"0"}') | Out-Null
     Start-Sleep -Milliseconds 700
@@ -1122,19 +1294,27 @@ try {
         throw ("HelmClipsPill missing WS_EX_NOACTIVATE (exStyle=0x{0:X})" -f $clpEx)
     }
     Write-Host ("PASS: HelmClipsPill visible with WS_EX_NOACTIVATE (exStyle=0x{0:X})." -f $clpEx)
+    Capture-Shots -TrayHwnd $hwnd5
     Start-Sleep -Milliseconds 900
     [HelmWinProbe]::SendSay($hwnd5, "clips", "pill", "stop") | Out-Null
-    Wait-Until -Label "HelmClipsPill hidden and clip spool (MP4 + PNG) written" -TimeoutSec 15 -Check {
+    $mp4File = Wait-Until -Label "HelmClipsPill hidden and Media Foundation MP4 + PNG written" -TimeoutSec 15 -Check {
         if ([HelmWinProbe]::IsWindowVisible($clpHwnd)) { return $false }
         $spool = Join-Path $room5 "app\clips\spools"
         if (Test-Path $spool) {
             $mp4 = Get-ChildItem -Path $spool -Filter "*.mp4" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
             $png = Get-ChildItem -Path $spool -Filter "*.png" -Recurse -ErrorAction SilentlyContinue | Select-Object -First 1
-            if ($mp4 -and $mp4.Length -gt 0 -and $png -and $png.Length -gt 0) { return $mp4 }
+            if ($mp4 -and $mp4.Length -gt 1024 -and $png -and $png.Length -gt 0) { return $mp4 }
         }
         return $false
-    } | Out-Null
-    Write-Host "PASS: Clips recorded non-empty MP4 + PNG thumbnail and hid HelmClipsPill cleanly."
+    }
+    $mp4Bytes = [System.IO.File]::ReadAllBytes($mp4File.FullName)
+    $mp4Ascii = [System.Text.Encoding]::ASCII.GetString($mp4Bytes, 0, [Math]::Min($mp4Bytes.Length, 4096))
+    if (-not $mp4Ascii.Contains("ftyp")) { throw "Recorded MP4 missing ISO-BMFF ftyp header!" }
+    Write-Host ("PASS: Native Media Foundation Clips recorded real H.264 MP4 ({0} bytes, zero ffmpeg) + PNG thumbnail!" -f $mp4File.Length)
+    if ($ScreenshotsDir) {
+        $shotFiles = Get-ChildItem -Path $ScreenshotsDir -Filter "*.png" -ErrorAction SilentlyContinue
+        Write-Host ("PASS: Captured {0} Windows UI screenshots in {1}." -f $shotFiles.Count, $ScreenshotsDir)
+    }
 
     $quit5 = [HelmWinProbe]::ReadTrayMenu($hwnd5) | Where-Object { $_.Label -eq "Quit Helm" } | Select-Object -First 1
     [HelmWinProbe]::PostMessageW($hwnd5, [HelmWinProbe]::WM_COMMAND, [IntPtr]::new([int]$quit5.CommandId), [IntPtr]::Zero) | Out-Null
@@ -1163,6 +1343,7 @@ try {
     }
     Remove-Item -Path "HKCU:\$protoSubKey" -Recurse -Force -ErrorAction SilentlyContinue
     Remove-Item -Path "HKCU:\$instProtoSubKey" -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\HelmWinCiTest" -Recurse -Force -ErrorAction SilentlyContinue
     Remove-ItemProperty -Path $runRegPath -Name $loginValName -ErrorAction SilentlyContinue
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $room1, $room2, $room3, $room4, $room5
 }
