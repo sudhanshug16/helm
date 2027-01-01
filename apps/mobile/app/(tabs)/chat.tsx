@@ -301,11 +301,19 @@ export default function Chat() {
   );
 
   const queryTokens = search.trim().split(/\s+/).filter(Boolean);
+  const liveRuns = Object.values(activeRuns);
+  const workingCount = liveRuns.filter((run) => run.status !== "waiting_input" && !pauseFor(run)).length;
+  const waitingOfflineCount = liveRuns.filter((run) => Boolean(pauseFor(run))).length;
+  const liveSubtitle = workingCount > 0
+    ? `${workingCount} agent${workingCount === 1 ? "" : "s"} working`
+    : waitingOfflineCount > 0
+      ? `${waitingOfflineCount} waiting for an offline computer`
+      : "Talk to your agents";
 
   return (
     <Screen
       title="Chat"
-      subtitle={live ? (badges.activeRuns ? `${badges.activeRuns} agent${badges.activeRuns === 1 ? "" : "s"} working` : "Talk to your agents") : "Offline — showing cached chats"}
+      subtitle={live ? liveSubtitle : "Offline — showing cached chats"}
       rightAction={header}
       refreshing={refreshing}
       onRefresh={live ? () => void onRefresh() : undefined}

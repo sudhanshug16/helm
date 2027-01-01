@@ -239,7 +239,7 @@ function ScheduleListItem({ item, active, past, status, computerLabel, onSelect 
   item: TriggerView; active: boolean; past: boolean; status: ScheduleDisplayState; computerLabel?: string; onSelect: () => void;
 }) {
   const tz = triggerTimezone(item.when);
-  const nextLine = item.next ? formatScheduleTime(item.next, tz) : !item.enabled && !past ? "Off" : item.inWords;
+  const nextLine = item.next ? formatScheduleTime(item.next, tz) : item.inWords;
   return <button type="button" onClick={onSelect} aria-current={active ? "true" : undefined} data-schedule-id={item.id}
     className={cx("group flex w-full items-start gap-2.5 rounded-lg px-2.5 py-2 text-left transition-colors", active ? "bg-active" : "hover:bg-hover")}>
     <span className={cx("mt-0.5 grid size-7 shrink-0 place-items-center rounded-md border border-line bg-surface", active ? "text-fg" : "text-fg-3")}>
