@@ -1,20 +1,27 @@
-import { memo } from "react";
+import { memo, useCallback, useMemo } from "react";
 import { Text, View } from "react-native";
-import type { AppCodeComponent, ComponentId } from "@helm/protocol";
+import type { ActionId, AppCodeComponent, ChatUi, ChatUiId, ComponentId, ThreadId } from "@helm/protocol";
 import { useThemeColors } from "../../lib/theme";
-import { MarkdownText } from "../MarkdownText";
+import { MarkdownText } from "../chat/MarkdownText";
+import { UiPart, type MobileUiActionOutcome } from "../chat/UiPart";
 import { Button, Chip, useUi } from "../ui";
 import { actionKeyFor, type MobileAppHost } from "./types";
 
+function composeCodeHtml(component: AppCodeComponent): string {
+  const parts: string[] = [];
+  if (component.css?.trim()) parts.push(`<style>${component.css}</style>`);
+  if (component.html?.trim()) parts.push(component.html);
+  if (component.js?.trim()) parts.push(`<script>\n${component.js}\n</script>`);
+  return parts.join("\n");
+}
+
 /**
- * Slot for `code` parts on mobile.
+ * Sandboxed `code` part host on mobile backed by Helm's single mobile `UiPart` sandbox
+ * (from `xd/chat-4`: strict CSP WebView with opaque origin and nonce bridge).
  *
- * When `xd/chat-4`'s sandboxed WebView component lands on this branch, mount it here
- * passing `{ html, js, css, data, onAction }` — and keep this clean fallback for offline,
- * unsupported environments, or sandbox errors.
- *
- * Declared app actions (`component.actions`) are also surfaced below the fallback when present
- * and always run through Helm's confirm sheet (never auto-fired silently).
+ * Offline, or when WebView isn't linked (e.g. Expo Go / tests), cleanly shows the
+ * plain-text `component.fallback` summary plus any declared actions, which always
+ * run through Helm's confirm sheet (never auto-fired silently).
  */
 export const CodePartSlot = memo(function CodePartSlot({
   host,
@@ -27,9 +34,96 @@ export const CodePartSlot = memo(function CodePartSlot({
 }) {
   const s = useUi();
   const c = useThemeColors();
-  const declaredActions = (component.actions ?? [])
-    .map((actId) => ({ id: actId, action: host.doc.actions?.[actId] }))
-    .filter((entry): entry is { id: NonNullable<typeof entry.id>; action: NonNullable<typeof entry.action> } => Boolean(entry.action));
+  const declaredActions = useMemo(
+    () =>
+      (component.actions ?? [])
+        .map((actId) => ({ id: actId, action: host.doc.actions?.[actId] }))
+        .filter((entry): entry is { id: ActionId; action: NonNullable<typeof entry.action> } => Boolean(entry.action)),
+    [component.actions, host.doc.actions],
+  );
+
+  const html = useMemo(() => composeCodeHtml(component), [component.css, component.html, component.js]);
+
+  const dataSnapshot = useMemo(() => {
+    const sources: Record<string, unknown> = {};
+    for (const [name, qid] of Object.entries(component.sources ?? {})) {
+      const res = host.pageData?.results?.[qid];
+      sources[name] = res?.rows?.length ? res.rows : (res?.data ?? []);
+    }
+    return {
+      sources,
+      params: host.params,
+      actions: component.actions ?? [],
+    };
+  }, [component.actions, component.sources, host.pageData, host.params]);
+
+  const syntheticUi = useMemo<ChatUi>(
+    () => ({
+      id: `ui_code_${cid}` as ChatUiId,
+      threadId: `thr_app_${host.doc.id}` as ThreadId,
+      title: component.title ?? "Custom view",
+      fallback: component.fallback,
+      kind: "html",
+      payload: {
+        html,
+        data: dataSnapshot,
+        ...(component.height ? { height: component.height } : {}),
+      },
+      createdAt: new Date(0).toISOString(),
+    }),
+    [cid, component.fallback, component.height, component.title, dataSnapshot, host.doc.id, html],
+  );
+
+  const handleUiAction = useCallback(
+    async (input: { action: string; arguments: Record<string, unknown> }): Promise<MobileUiActionOutcome> => {
+      const match = declaredActions.find((d) => d.id === input.action);
+      if (!match) throw new Error("This view isn't allowed to run that action.");
+      host.runAction({
+        actionKey: actionKeyFor(cid, "codeAction", match.id),
+        label: match.action.label,
+        tone: match.action.tone,
+        componentId: cid,
+        actionId: match.id,
+        args: input.arguments,
+        confirm: match.action.confirm,
+      });
+      return { status: "ok", result: { queued: true } };
+    },
+    [cid, declaredActions, host],
+  );
+
+  if (!host.offline && html.trim().length > 0) {
+    return (
+      <View style={{ gap: 8 }}>
+        <UiPart
+          ui={syntheticUi}
+          onRunAction={handleUiAction}
+        />
+        {declaredActions.length > 0 ? (
+          <View style={s.actions}>
+            {declaredActions.map(({ id, action }) => (
+              <Button
+                key={id}
+                size="sm"
+                tone={action.tone === "danger" ? "danger" : action.tone === "accent" ? "primary" : "normal"}
+                label={action.label}
+                onPress={() =>
+                  host.runAction({
+                    actionKey: actionKeyFor(cid, "codeAction", id),
+                    label: action.label,
+                    tone: action.tone,
+                    componentId: cid,
+                    actionId: id,
+                    confirm: action.confirm,
+                  })
+                }
+              />
+            ))}
+          </View>
+        ) : null}
+      </View>
+    );
+  }
 
   return (
     <View

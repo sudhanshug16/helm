@@ -5,12 +5,13 @@ import {
 } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import {
+  deterministicId,
   pageAllComponentIds,
   type AppDoc, type ComponentId, type PageId, type StudioComponent, type ThreadId,
 } from "@helm/protocol";
 import { errorText, outbox, useHelm } from "../../lib/helm";
 import { useThemeColors } from "../../lib/theme";
-import { ThreadConversation } from "../ThreadConversation";
+import { ThreadConversation } from "../chat";
 import { Banner, Button, Chip, Feedback, useUi } from "../ui";
 
 const CHANGE_THREAD_PREFIX = "helm.apps.changeThread.v1.";
@@ -131,15 +132,17 @@ export function ChangeAppSheet({
     if (offline) return;
     setCreating(true);
     setError(undefined);
-    const key = `${CHANGE_THREAD_PREFIX}${doc.id}`;
+    const deterministicThreadId = deterministicId("thread", `app:${doc.id}:page:${pageId}`) as ThreadId;
+    const key = `${CHANGE_THREAD_PREFIX}${doc.id}.${pageId}`;
     try {
       const saved = await AsyncStorage.getItem(key);
-      if (saved) {
-        setThreadId(saved as ThreadId);
+      if (saved === deterministicThreadId) {
+        setThreadId(deterministicThreadId);
         return;
       }
       const { thread } = await pod.rpc("threads.create", {
-        title: `Change ${doc.name}`,
+        id: deterministicThreadId,
+        title: `${doc.name} · ${page?.name ?? "Home"}`,
         kind: "side_chat",
       });
       await AsyncStorage.setItem(key, thread.id);
@@ -149,7 +152,7 @@ export function ChangeAppSheet({
     } finally {
       setCreating(false);
     }
-  }, [doc.id, doc.name, offline, pod]);
+  }, [doc.id, doc.name, offline, page?.name, pageId, pod]);
 
   useEffect(() => {
     if (visible && !threadId && !offline) {

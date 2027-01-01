@@ -15,7 +15,6 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { isAttachmentId, type AttachmentStore } from "../attachments/store";
 import type { AppsService } from "../apps";
-import type { StudioService } from "../studio/service";
 import { isToolCallableByApp } from "../tools/mcp-apps";
 import type { McpClientManager } from "../tools/mcp-client";
 import { errorMessage } from "../util/log";
@@ -82,7 +81,6 @@ export interface ChatUiToolDeps {
   core: HelmCore;
   attachments: AttachmentStore;
   apps?: AppsService;
-  studio?: StudioService;
   mcpClients?: McpClientManager;
 }
 
@@ -128,89 +126,45 @@ export function registerChatUiTools(tools: ToolRegistry, deps: ChatUiToolDeps): 
       // For `kind: "app"`, verify the app/page exists and store an immutable snapshot of its data.
       if (kind === "app" && payload.app) {
         const snapshotAt = new Date().toISOString();
-        if (deps.apps) {
-          let loaded: ReturnType<AppsService["store"]["get"]>;
+        if (!deps.apps) throw new Error("Helm Apps are not available on this pod.");
+        let loaded: ReturnType<AppsService["store"]["get"]>;
+        try {
+          loaded = deps.apps.store.get(payload.app.appId);
+        } catch {
+          throw new Error(`Unknown app "${payload.app.appId}"; check apps with helm_app_list or pick kind "blocks" or "html".`);
+        }
+        const doc = loaded.doc;
+        const pageIds = Object.keys(doc.pages) as PageId[];
+        const pageId = payload.app.pageId ?? doc.homePageId ?? pageIds[0];
+        if (payload.app.pageId && !Object.prototype.hasOwnProperty.call(doc.pages, payload.app.pageId)) {
+          throw new Error(`App "${doc.name}" has no page "${payload.app.pageId}" (pages: ${pageIds.join(", ") || "none"}).`);
+        }
+        if (pageId) {
           try {
-            loaded = deps.apps.store.get(payload.app.appId);
-          } catch {
-            throw new Error(`Unknown app "${payload.app.appId}"; check apps with helm_app_list or pick kind "blocks" or "html".`);
-          }
-          const doc = loaded.doc;
-          const pageIds = Object.keys(doc.pages) as PageId[];
-          const pageId = payload.app.pageId ?? doc.homePageId ?? pageIds[0];
-          if (payload.app.pageId && !Object.prototype.hasOwnProperty.call(doc.pages, payload.app.pageId)) {
-            throw new Error(`App "${doc.name}" has no page "${payload.app.pageId}" (pages: ${pageIds.join(", ") || "none"}).`);
-          }
-          if (pageId) {
-            try {
-              const live = await deps.apps.runtime.page(
-                {
-                  appId: payload.app.appId,
-                  pageId,
-                  ...(payload.app.params ? { params: payload.app.params as Record<string, string | number | boolean> } : {}),
-                },
-                ctx.signal,
-              );
-              const candidate: ChatUiPayload = { ...payload, snapshot: live, snapshotAt };
-              if (Buffer.byteLength(JSON.stringify(candidate), "utf8") <= CHAT_UI_MAX_PAYLOAD_BYTES) {
-                payload.snapshot = live;
-                payload.snapshotAt = snapshotAt;
-              } else {
-                payload.snapshot = { appName: doc.name, pageId, truncated: true };
-                payload.snapshotAt = snapshotAt;
-                warnings.push("live app snapshot exceeded the 2 MB UI limit and was omitted; the view will refresh live or show fallback.");
-              }
-            } catch (e) {
-              payload.snapshot = { appName: doc.name, pageId, revision: doc.revision };
+            const live = await deps.apps.runtime.page(
+              {
+                appId: payload.app.appId,
+                pageId,
+                ...(payload.app.params ? { params: payload.app.params as Record<string, string | number | boolean> } : {}),
+              },
+              ctx.signal,
+            );
+            const candidate: ChatUiPayload = { ...payload, snapshot: live, snapshotAt };
+            if (Buffer.byteLength(JSON.stringify(candidate), "utf8") <= CHAT_UI_MAX_PAYLOAD_BYTES) {
+              payload.snapshot = live;
               payload.snapshotAt = snapshotAt;
-              const msg = errorMessage(e);
-              if (!/not available yet/i.test(msg)) {
-                warnings.push(`could not capture live app snapshot (${msg}); fallback will show until refreshed.`);
-              }
-            }
-          }
-        } else {
-          if (!deps.studio) throw new Error("Helm Apps are not available on this pod.");
-          let record: ReturnType<StudioService["get"]>;
-          try {
-            record = deps.studio.get(payload.app.appId);
-          } catch {
-            throw new Error(`Unknown app "${payload.app.appId}"; check apps first or pick kind "blocks" or "html".`);
-          }
-          const doc = record.published ?? record.draft;
-          const pageIds = Object.keys(doc.pages) as PageId[];
-          const pageId = payload.app.pageId ?? doc.homePageId ?? pageIds[0];
-          if (payload.app.pageId && !Object.prototype.hasOwnProperty.call(doc.pages, payload.app.pageId)) {
-            throw new Error(`App "${doc.name}" has no page "${payload.app.pageId}" (pages: ${pageIds.join(", ") || "none"}).`);
-          }
-          if (record.published && pageId) {
-            try {
-              const live = await deps.studio.livePage(
-                {
-                  appId: payload.app.appId,
-                  pageId,
-                  ...(payload.app.params ? { params: payload.app.params } : {}),
-                },
-                ctx.signal,
-              );
-              const candidate: ChatUiPayload = { ...payload, snapshot: live, snapshotAt };
-              if (Buffer.byteLength(JSON.stringify(candidate), "utf8") <= CHAT_UI_MAX_PAYLOAD_BYTES) {
-                payload.snapshot = live;
-                payload.snapshotAt = snapshotAt;
-              } else {
-                payload.snapshot = { appName: doc.name, pageId, truncated: true };
-                payload.snapshotAt = snapshotAt;
-                warnings.push("live app snapshot exceeded the 2 MB UI limit and was omitted; the view will refresh live or show fallback.");
-              }
-            } catch (e) {
-              payload.snapshot = { appName: doc.name, pageId, unavailable: errorMessage(e) };
+            } else {
+              payload.snapshot = { appName: doc.name, pageId, truncated: true };
               payload.snapshotAt = snapshotAt;
-              warnings.push(`could not capture live app snapshot (${errorMessage(e)}); fallback will show until refreshed.`);
+              warnings.push("live app snapshot exceeded the 2 MB UI limit and was omitted; the view will refresh live or show fallback.");
             }
-          } else {
-            payload.snapshot = { appName: doc.name, pageId, draftOnly: true };
+          } catch (e) {
+            payload.snapshot = { appName: doc.name, pageId, revision: doc.revision };
             payload.snapshotAt = snapshotAt;
-            warnings.push(`app "${doc.name}" is not published yet; publish it so the view can refresh live.`);
+            const msg = errorMessage(e);
+            if (!/not available yet/i.test(msg)) {
+              warnings.push(`could not capture live app snapshot (${msg}); fallback will show until refreshed.`);
+            }
           }
         }
       }

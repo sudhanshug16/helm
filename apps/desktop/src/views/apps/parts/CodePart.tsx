@@ -1,42 +1,22 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 import { RefreshCw, TriangleAlert } from "lucide-react";
 import type { ActionId, AppCodeComponent, ComponentId } from "@helm/protocol";
-import {
-  buildSandboxDocument,
-  newSandboxNonce,
-  SANDBOX_FLAGS,
-  SANDBOX_SHELL_URL,
-} from "../../../components/AppSandboxFrame";
+import { AppSandboxFrame } from "../../../components/AppSandboxFrame";
 import { cx } from "../../../components/ui";
 import { resolveActionArgs } from "./format";
 import { InlineActionErrorBar, RefreshHairline } from "./PartErrorCard";
 import type { AppPageContext } from "./types";
 
 /**
- * Sandboxed `code` part host:
- * - Works against today's `AppSandboxFrame` primitives (`SANDBOX_SHELL_URL`, `SANDBOX_FLAGS`, `buildSandboxDocument`)
- *   so switching to `xd/chat-4`'s unified sandbox on merge is a clean 1-file swap.
- * - Feeds named read-only page sources into `window.helmApp.initialData` (and updates via `helmapp:data` on refresh).
- * - Enforces contract `▸R`:
- *   1. May call ONLY declared actions listed in `component.actions` AND present in `doc.actions`.
- *   2. ALWAYS opens `ConfirmActionSheet` for non-read-only tools (even undoable ones) — never silent auto-writes.
- * - Shows `component.fallback` offline (when no cached data exists) or if the sandbox fails.
+ * Sandboxed `code` part host backed directly by Helm's single canonical `<AppSandboxFrame>`
+ * (from `xd/chat-4`: opaque origin, strict CSP, hang watchdog, live theme sync, auto-height,
+ * and MCP Apps + `window.helmApp` bridge).
+ *
+ * Enforces contract `▸R`:
+ * 1. May call ONLY declared actions listed in `component.actions` AND present in `doc.actions`.
+ * 2. ALWAYS opens `ConfirmActionSheet` for non-read-only tools (even undoable ones) — never silent auto-writes.
+ * 3. Shows `component.fallback` offline (when no cached data exists) or if the sandbox fails.
  */
-
-const isRecord = (v: unknown): v is Record<string, unknown> => Boolean(v) && typeof v === "object" && !Array.isArray(v);
-const MAX_PAYLOAD_BYTES = 256 * 1024;
-
-function sanitizePayload(value: unknown): Record<string, unknown> | undefined {
-  if (value === undefined) return {};
-  try {
-    const json = JSON.stringify(value);
-    if (json === undefined || json.length > MAX_PAYLOAD_BYTES) return undefined;
-    const parsed: unknown = JSON.parse(json);
-    return isRecord(parsed) ? parsed : undefined;
-  } catch {
-    return undefined;
-  }
-}
 
 export function composeCodePartHtml(component: AppCodeComponent): string {
   const parts: string[] = [];
@@ -61,7 +41,6 @@ export function CodePart({
   componentId: ComponentId;
   component: AppCodeComponent;
 }) {
-  const frameRef = useRef<HTMLIFrameElement>(null);
   const [sandboxError, setSandboxError] = useState<string | null>(null);
   const [reloadTick, setReloadTick] = useState(0);
 
@@ -89,127 +68,57 @@ export function CodePart({
   }, [ctx.pageResult, ctx.previousResult, ctx.params, ctx.mode, component.actions]);
 
   const html = useMemo(() => composeCodePartHtml(component), [component.html, component.css, component.js]);
-  const nonce = useMemo(() => newSandboxNonce(), [html, reloadTick]);
-  const deliveredRef = useRef(false);
   const latestRef = useRef({ ctx, component, dataSnapshot });
   latestRef.current = { ctx, component, dataSnapshot };
 
-  // Push fresh data to an already-loaded sandbox without reloading the iframe.
-  useEffect(() => {
-    if (!deliveredRef.current) return;
-    frameRef.current?.contentWindow?.postMessage(
-      { __helmAppReply: true, nonce, id: 0, ok: true, result: { data: dataSnapshot } },
-      "*",
-    );
-  }, [dataSnapshot, nonce]);
-
-  useEffect(() => {
-    deliveredRef.current = false;
-    const reply = (id: unknown, body: { ok: true; result?: unknown } | { ok: false; error: string }) => {
-      frameRef.current?.contentWindow?.postMessage({ __helmAppReply: true, nonce, id, ...body }, "*");
-    };
-
-    const onMessage = async (event: MessageEvent) => {
-      const frame = frameRef.current?.contentWindow;
-      if (!frame || event.source !== frame) return;
-      const msg = event.data;
-      if (isRecord(msg) && msg.__helmAppShell === "ready") {
-        if (deliveredRef.current) return;
-        deliveredRef.current = true;
-        const docHtml = buildSandboxDocument({
-          html,
-          initialData: latestRef.current.dataSnapshot,
-          nonce,
-        });
-        frame.postMessage({ __helmAppHost: "render", doc: docHtml }, "*");
-        return;
-      }
-      if (!isRecord(msg) || msg.__helmApp !== true) return;
-      if (msg.nonce !== nonce || typeof msg.id !== "number") return;
-
-      const { id } = msg;
+  const handleToolCall = useCallback(
+    async (rawActionName: string, payload: Record<string, unknown>) => {
       const current = latestRef.current;
-
-      try {
-        switch (msg.type) {
-          case "callAction": {
-            const actionName = typeof msg.action === "string" ? msg.action.trim() : "";
-            const allowed = current.component.actions ?? [];
-            const actionDef = current.ctx.doc.actions?.[actionName as ActionId];
-            if (!actionName || !allowed.includes(actionName as ActionId) || !actionDef) {
-              reply(id, { ok: false, error: "This view isn’t allowed to run that action." });
-              return;
-            }
-            const payload = sanitizePayload(msg.payload);
-            if (!payload) {
-              reply(id, { ok: false, error: "Invalid action data." });
-              return;
-            }
-            const resolvedArgs = {
-              ...resolveActionArgs(actionDef.input, {
-                params: current.ctx.params,
-                filters: current.ctx.filters,
-              }),
-              ...payload,
-            };
-            const res = await current.ctx.runAction({
-              actionKey: `code:${componentId}:${actionName}`,
-              label: actionDef.label,
-              anchor: `code:${componentId}`,
-              componentId,
-              actionId: actionName as ActionId,
-              actionDef,
-              args: resolvedArgs,
-              confirmHint: {
-                title: actionDef.confirm?.title ?? `${actionDef.label}?`,
-                ...(actionDef.confirm?.message ? { message: actionDef.confirm.message } : {}),
-                confirmLabel: actionDef.confirm?.confirmLabel ?? actionDef.label,
-                ...(actionDef.tone ? { tone: actionDef.tone } : {}),
-              },
-              // Contract ▸R: code parts always show confirm for non-read-only tools (even undo-able ones).
-              fromCodePart: true,
-            });
-            if (!res) {
-              reply(id, { ok: false, error: "Cancelled." });
-            } else if (res.ok || res.status === "dry_run") {
-              reply(id, { ok: true, result: { data: latestRef.current.dataSnapshot, result: res.result ?? null, status: res.status } });
-            } else {
-              reply(id, { ok: false, error: res.message ?? "Action failed." });
-            }
-            return;
-          }
-          case "refresh": {
-            await current.ctx.refresh(true);
-            reply(id, { ok: true, result: { data: latestRef.current.dataSnapshot } });
-            return;
-          }
-          case "toast": {
-            const text = typeof msg.message === "string" ? msg.message.slice(0, 200) : "";
-            if (text) current.ctx.notify(text);
-            reply(id, { ok: true });
-            return;
-          }
-          case "flagIssue": {
-            const draft = sanitizePayload(msg.draft) ?? {};
-            await current.ctx.onFlagIssue({
-              title: typeof draft.title === "string" && draft.title.trim() ? draft.title.slice(0, 200) : `${current.component.title ?? "Custom view"} issue`,
-              detail: typeof draft.description === "string" ? draft.description.slice(0, 2000) : undefined,
-              componentId,
-            });
-            reply(id, { ok: true });
-            return;
-          }
-          default:
-            reply(id, { ok: false, error: "Unsupported request." });
-        }
-      } catch (err) {
-        reply(id, { ok: false, error: err instanceof Error ? err.message : "Action failed." });
+      const actionName = rawActionName.trim();
+      const allowed = current.component.actions ?? [];
+      const actionDef = current.ctx.doc.actions?.[actionName as ActionId];
+      if (!actionName || !allowed.includes(actionName as ActionId) || !actionDef) {
+        throw new Error("This view isn’t allowed to run that action.");
       }
-    };
+      const resolvedArgs = {
+        ...resolveActionArgs(actionDef.input, {
+          params: current.ctx.params,
+          filters: current.ctx.filters,
+        }),
+        ...payload,
+      };
+      const res = await current.ctx.runAction({
+        actionKey: `code:${componentId}:${actionName}`,
+        label: actionDef.label,
+        anchor: `code:${componentId}`,
+        componentId,
+        actionId: actionName as ActionId,
+        actionDef,
+        args: resolvedArgs,
+        confirmHint: {
+          title: actionDef.confirm?.title ?? `${actionDef.label}?`,
+          ...(actionDef.confirm?.message ? { message: actionDef.confirm.message } : {}),
+          confirmLabel: actionDef.confirm?.confirmLabel ?? actionDef.label,
+          ...(actionDef.tone ? { tone: actionDef.tone } : {}),
+        },
+        // Contract ▸R: code parts always show confirm for non-read-only tools (even undo-able ones).
+        fromCodePart: true,
+      });
+      if (!res) {
+        throw new Error("Cancelled.");
+      }
+      if (res.ok || res.status === "dry_run") {
+        return { data: latestRef.current.dataSnapshot, result: res.result ?? null, status: res.status };
+      }
+      throw new Error(res.message ?? "Action failed.");
+    },
+    [componentId],
+  );
 
-    window.addEventListener("message", onMessage);
-    return () => window.removeEventListener("message", onMessage);
-  }, [componentId, html, nonce]);
+  const handleRefresh = useCallback(async () => {
+    await latestRef.current.ctx.refresh(true);
+    return { data: latestRef.current.dataSnapshot };
+  }, []);
 
   const height = component.height ?? 360;
   const actionError = ctx.getAnchorError(`code:${componentId}`);
@@ -226,7 +135,7 @@ export function CodePart({
           <h3 className="text-[13.5px] font-semibold tracking-[-0.01em] text-fg">{component.title}</h3>
           <button
             type="button"
-            className="icon-btn size-6"
+            className="icon-btn size-7"
             aria-label={`Reload ${component.title}`}
             title="Reload view"
             onClick={() => {
@@ -278,20 +187,29 @@ export function CodePart({
             "relative overflow-hidden rounded-xl border border-line bg-surface shadow-card transition-opacity",
             anyRefreshing && "opacity-65",
           )}
-          style={{ height }}
+          data-code-sandbox={componentId}
         >
           <RefreshHairline active={anyRefreshing} />
-          <iframe
-            ref={frameRef}
-            key={nonce}
-            title={component.title ?? "Custom view"}
-            src={SANDBOX_SHELL_URL}
-            sandbox={SANDBOX_FLAGS}
-            referrerPolicy="no-referrer"
-            loading="eager"
-            data-code-sandbox={componentId}
-            onError={() => setSandboxError("This view couldn’t start.")}
-            className="block h-full w-full border-0 bg-transparent"
+          <AppSandboxFrame
+            key={`${componentId}:${reloadTick}`}
+            automationId={`code:${componentId}`}
+            automationName={component.title ?? "Custom view"}
+            html={html}
+            initialData={dataSnapshot}
+            initialHeight={height}
+            hasTools={(component.actions?.length ?? 0) > 0}
+            onToolCall={handleToolCall}
+            onRefresh={handleRefresh}
+            onToast={(message) => latestRef.current.ctx.notify(message)}
+            onFlagIssue={(draft) => {
+              void latestRef.current.ctx.onFlagIssue({
+                title: draft.title?.trim() || `${latestRef.current.component.title ?? "Custom view"} issue`,
+                detail: draft.description,
+                componentId,
+              });
+            }}
+            onError={(message) => setSandboxError(message || "This view couldn’t start.")}
+            className="block w-full border-0 bg-transparent"
           />
           <noscript>{component.fallback}</noscript>
         </div>

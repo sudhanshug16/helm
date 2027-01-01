@@ -8,7 +8,7 @@ import {
 } from "@helm/protocol";
 import { parseDate } from "../../lib/dates";
 import { useThemeColors } from "../../lib/theme";
-import { MarkdownText } from "../MarkdownText";
+import { MarkdownText } from "../chat";
 import { Banner, Button, Chip, EmptyState, ModalSheet, StatusDot, monoFont, useUi } from "../ui";
 import { RecordCommentsPart, RecordHistoryPart } from "./ActivityParts";
 import { ChartPart } from "./ChartPart";

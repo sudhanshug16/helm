@@ -1212,18 +1212,6 @@ export const DaemonSystemMethods = {
     ]),
     "Invoke an action declared on an inline chat UI (or an MCP App's app-visible tool). Always checks chat permissions and returns confirm_required with Helm's own summary for non-read-only actions until confirmed.",
   ),
-  "apps.keep": method(
-    z.object({
-      uiId: ChatUiId,
-      name: z.string().trim().min(1).max(120).optional(),
-    }),
-    z.object({
-      status: z.enum(["created", "unavailable"]),
-      message: z.string(),
-      appId: AppIdSchema.optional(),
-    }),
-    "Keep an inline chat UI snapshot as a reusable Helm app (stubbed with a plain message until the new Apps workspace lands).",
-  ),
   "chats.export": method(
     z.object({
       threadId: ThreadId,

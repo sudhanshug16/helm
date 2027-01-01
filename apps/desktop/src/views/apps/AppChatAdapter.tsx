@@ -11,7 +11,7 @@ import {
   type ThreadMessage,
 } from "@helm/protocol";
 import { useShallow } from "zustand/react/shallow";
-import { ChatPane, type ChatPaneSendOptions } from "../../components/ChatPane";
+import { ChatSurface, type ChatSurfaceSendOptions } from "../../components/chat";
 import { selectLiveRun } from "../../components/ActiveRunBar";
 import { cx, type ComposerSeed } from "../../components/ui";
 import { postMessage } from "../../lib/post-message";
@@ -20,11 +20,7 @@ import { appPageThreadId, buildAppContextBlock, partKindLabel, partLabel, sugges
 
 /**
  * Single adapter file bridging the App Editor's side chat to Helm's canonical
- * Thread + AgentRun chat surface.
- *
- * Today this wraps `ChatPane` (`ThreadMessages` + `ActiveRunBar` + `Composer`).
- * When `xd/chat-2` lands, swap `<ChatPane ... />` below to `<ChatSurface size="side" ... />`
- * in this one file — no other A6 file imports chat internals directly.
+ * Thread + AgentRun chat surface (`ChatSurface size="side"`).
  */
 
 export interface AppChatAdapterProps {
@@ -104,7 +100,7 @@ export function AppChatAdapter({
   }, [latestRun?.status]);
 
   const send = useCallback(
-    async (content: string, opts: ChatPaneSendOptions) => {
+    async (content: string, opts: ChatSurfaceSendOptions) => {
       setSendError(undefined);
       const contextBlock = buildAppContextBlock({ doc, pageId, componentId: selectedId });
       const withContext = `${contextBlock}\n${content}`;
@@ -249,7 +245,8 @@ export function AppChatAdapter({
       )}
 
       <div className={cx("flex min-h-0 flex-1 flex-col")}>
-        <ChatPane
+        <ChatSurface
+          size="side"
           threadId={thread ? threadId : undefined}
           role={role}
           running={Boolean(liveRun)}

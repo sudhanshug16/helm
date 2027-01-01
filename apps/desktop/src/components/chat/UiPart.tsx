@@ -302,7 +302,7 @@ export function UiPart({
 
   // Keep-as-app state
   const [keepBusy, setKeepBusy] = useState(false);
-  const [keepStatus, setKeepStatus] = useState<string | undefined>();
+  const [keepStatus, setKeepStatus] = useState<{ text: string; appId?: string } | undefined>();
 
   // App snapshot refresh state
   const [refreshBusy, setRefreshBusy] = useState(false);
@@ -427,10 +427,11 @@ export function UiPart({
     try {
       const res = onKeepAsApp
         ? await onKeepAsApp(ui)
-        : await useHelmStore.getState().callSystem("apps.keep", { uiId: ui.id, name: ui.title });
-      setKeepStatus(res.message);
-    } catch {
-      setKeepStatus("Keeping chat views as apps is coming soon.");
+        : await useHelmStore.getState().callSystem("apps.keep", { chatUiId: ui.id, name: ui.title });
+      const savedName = res.summary?.name ?? res.doc?.name ?? ui.title;
+      setKeepStatus({ text: `Kept as “${savedName}”.`, appId: res.summary?.id });
+    } catch (err) {
+      setKeepStatus({ text: errorText(err) });
     } finally {
       setKeepBusy(false);
     }
@@ -451,15 +452,14 @@ export function UiPart({
           : undefined;
         let pageId = ref.pageId ?? snapPageId;
         if (!pageId) {
-          const rec = await useHelmStore.getState().callSystem("studio.get", { appId: ref.appId });
-          const doc = rec.published ?? rec.draft;
-          pageId = doc.homePageId ?? (Object.keys(doc.pages)[0] as NonNullable<ChatUiAppRef["pageId"]> | undefined);
+          const rec = await useHelmStore.getState().callSystem("apps.get", { appId: ref.appId });
+          pageId = rec.doc.homePageId ?? (Object.keys(rec.doc.pages)[0] as NonNullable<ChatUiAppRef["pageId"]> | undefined);
         }
         if (!pageId) throw new Error("No page available to refresh.");
-        const live = await useHelmStore.getState().callSystem("studio.live.page", {
+        const live = await useHelmStore.getState().callSystem("apps.page", {
           appId: ref.appId,
           pageId,
-          ...(ref.params ? { params: ref.params } : {}),
+          ...(ref.params ? { params: ref.params as Record<string, string | number | boolean> } : {}),
         });
         setAppSnapshot({ data: live, at: new Date().toISOString() });
       }
@@ -656,8 +656,19 @@ export function UiPart({
       )}
 
       {keepStatus && (
-        <div className="border-b border-line bg-info-soft px-3.5 py-2 text-xs text-fg-2" role="status" data-ui-keep-status>
-          {keepStatus}
+        <div className="flex items-center justify-between gap-2 border-b border-line bg-info-soft px-3.5 py-2 text-xs text-fg-2" role="status" data-ui-keep-status>
+          <span>{keepStatus.text}</span>
+          {keepStatus.appId && (
+            <button
+              type="button"
+              className="btn h-6 px-2 text-2xs"
+              onClick={() => {
+                useHelmStore.getState().openStudioApp(keepStatus.appId!);
+              }}
+            >
+              Open app
+            </button>
+          )}
         </div>
       )}
 

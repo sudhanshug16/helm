@@ -261,14 +261,6 @@ export const DaemonMethods = {
       mcpClients: d.mcpClients,
     }),
   ),
-  "apps.keep": system(DaemonSystemMethods["apps.keep"], (p, d) => {
-    const ui = d.core.chatUis.get(p.uiId);
-    if (!ui) throw new Error(`Unknown UI view "${p.uiId}".`);
-    return {
-      status: "unavailable" as const,
-      message: "Keeping chat views as apps is coming soon with the new Apps workspace.",
-    };
-  }),
   "chats.export": system(DaemonSystemMethods["chats.export"], (p, d) => {
     const thread = d.core.getThread(p.threadId);
     if (!thread || thread.kind === "system_internal") throw new HelmError("not_found", `thread not found: ${p.threadId}`);

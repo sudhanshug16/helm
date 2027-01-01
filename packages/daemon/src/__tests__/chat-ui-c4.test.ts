@@ -197,10 +197,10 @@ describe("MCP Apps (ui://), chats.uiAction, apps.keep, and played-harness helm_s
       await expect(t.rpc("chats.uiAction", { uiId: ui.id, action: "weather_model_only", arguments: {}, confirmed: true }))
         .rejects.toThrow(/cannot be called from a UI view/i);
 
-      // 4. apps.keep stub returns a plain friendly message
-      const kept = await t.rpc("apps.keep", { uiId: ui.id });
-      expect(kept.status).toBe("unavailable");
-      expect(kept.message.toLowerCase()).toContain("coming soon");
+      // 4. apps.keep turns the chat UI into a real saved app
+      const kept = await t.rpc("apps.keep", { chatUiId: ui.id });
+      expect(kept.summary.id).toMatch(/^app_/);
+      expect(kept.doc.name).toBeTruthy();
     } finally {
       server.stop(true);
       await t.stop();

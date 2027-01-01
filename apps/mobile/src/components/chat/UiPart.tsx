@@ -614,10 +614,11 @@ export function UiPart({
     try {
       const res = onKeepAsApp
         ? await onKeepAsApp(ui)
-        : await pod.callSystem("apps.keep", { uiId: ui.id, name: ui.title });
-      setStatus({ text: res.message });
-    } catch {
-      setStatus({ text: "Keeping chat views as apps is coming soon." });
+        : await pod.callSystem("apps.keep", { chatUiId: ui.id, name: ui.title });
+      const savedName = res.summary?.name ?? res.doc?.name ?? ui.title;
+      setStatus({ text: `Kept as “${savedName}”.` });
+    } catch (err) {
+      setStatus({ text: errorText(err), error: true });
     } finally {
       setBusy(false);
     }

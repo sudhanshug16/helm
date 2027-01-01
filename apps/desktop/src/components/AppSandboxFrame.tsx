@@ -281,6 +281,11 @@ export function bridgeScript(nonce: string, initialData: unknown, initialTheme: 
       applyTheme(data.theme, data.css);
       return;
     }
+    if (data.__helmAppData === true && data.nonce === NONCE) {
+      api.data = data.data;
+      try { window.dispatchEvent(new CustomEvent("helmapp:data", { detail: api.data })); } catch (e) {}
+      return;
+    }
     if (data.jsonrpc === "2.0" && data.method === "ping" && data.id !== undefined) {
       post({ jsonrpc: "2.0", id: data.id, result: {} });
       return;
@@ -450,6 +455,8 @@ export interface SandboxBridgeOptions {
   hasTools?: boolean;
   /** Chat / MCP Apps action callback (MUST enforce allowlist + parent confirmation on non-read-only!). */
   onToolCall?: (name: string, args: Record<string, unknown>) => Promise<unknown>;
+  /** Optional refresh callback for app code parts (`window.helmApp.refresh()`). */
+  onRefresh?: (params: Record<string, unknown>) => Promise<unknown>;
   onShellReady?: () => void;
   onBooted?: () => void;
   onPong?: (id: string | number) => void;
@@ -582,12 +589,17 @@ export function createSandboxBridge(options: SandboxBridgeOptions) {
             return "handled";
           }
           case "refresh": {
+            const params = plainJson(data.params);
+            if (!params) { replyHelm(id, { ok: false, error: "Invalid params." }); return "rejected"; }
+            if (options.onRefresh) {
+              const result = await options.onRefresh(params);
+              replyHelm(id, { ok: true, result });
+              return "handled";
+            }
             if (!options.api || !options.automationId) {
               replyHelm(id, { ok: false, error: "Refresh is not supported here." });
               return "rejected";
             }
-            const params = plainJson(data.params);
-            if (!params) { replyHelm(id, { ok: false, error: "Invalid params." }); return "rejected"; }
             const result = await options.api.automationsRenderUi({ id: options.automationId, params });
             options.onResult?.(result, params);
             replyHelm(id, result.error ? { ok: false, error: result.error } : { ok: true, result: frameResult(result) });
@@ -796,6 +808,7 @@ export interface AppSandboxFrameProps {
   hangTimeoutMs?: number;
   className?: string;
   onToolCall?: SandboxBridgeOptions["onToolCall"];
+  onRefresh?: SandboxBridgeOptions["onRefresh"];
   onOpenLink?: SandboxBridgeOptions["onOpenLink"];
   onSendMessage?: SandboxBridgeOptions["onSendMessage"];
   onDisplayModeChange?: SandboxBridgeOptions["onDisplayModeChange"];
@@ -827,6 +840,7 @@ export function AppSandboxFrame({
   hangTimeoutMs = 2_500,
   className,
   onToolCall,
+  onRefresh,
   onOpenLink,
   onSendMessage,
   onDisplayModeChange,
@@ -849,12 +863,12 @@ export function AppSandboxFrame({
 
   const latest = useRef({
     params, onResult, onToast, onFlagIssue, initialData, toolInput, toolResult,
-    onToolCall, onOpenLink, onSendMessage, onDisplayModeChange, onModelContext, onError, onHeightChange,
+    onToolCall, onRefresh, onOpenLink, onSendMessage, onDisplayModeChange, onModelContext, onError, onHeightChange,
     displayMode, minHeight, maxHeight, autoHeight,
   });
   latest.current = {
     params, onResult, onToast, onFlagIssue, initialData, toolInput, toolResult,
-    onToolCall, onOpenLink, onSendMessage, onDisplayModeChange, onModelContext, onError, onHeightChange,
+    onToolCall, onRefresh, onOpenLink, onSendMessage, onDisplayModeChange, onModelContext, onError, onHeightChange,
     displayMode, minHeight, maxHeight, autoHeight,
   };
 
@@ -862,6 +876,13 @@ export function AppSandboxFrame({
   const loadCount = useRef(0);
   const booted = useRef(false);
   const pendingPing = useRef<{ id: string; timer: ReturnType<typeof setTimeout> } | null>(null);
+
+  // Push live data updates into an already-loaded sandbox frame without reloading.
+  useEffect(() => {
+    const win = frame.current?.contentWindow;
+    if (!win || !delivered.current) return;
+    win.postMessage({ __helmAppData: true, nonce, data: initialData }, "*");
+  }, [initialData, nonce]);
 
   // Sync displayMode changes to the running frame.
   useEffect(() => {
@@ -935,6 +956,7 @@ export function AppSandboxFrame({
       getToolInput: () => latest.current.toolInput,
       getToolResult: () => latest.current.toolResult,
       ...(onToolCall ? { onToolCall: (name: string, args: Record<string, unknown>) => latest.current.onToolCall!(name, args) } : {}),
+      ...(onRefresh ? { onRefresh: (refreshParams: Record<string, unknown>) => latest.current.onRefresh!(refreshParams) } : {}),
       onShellReady: () => {
         if (delivered.current) {
           failFrame("The view attempted to navigate away.");
