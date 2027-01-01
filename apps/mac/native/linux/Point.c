@@ -6,10 +6,12 @@
 #include <gtk4-layer-shell.h>
 
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/random.h>
+#include <sys/stat.h>
 #include <time.h>
 
 // Composer widgets
@@ -261,6 +263,31 @@ typedef struct PointArg {
     size_t data_len;
 } PointArg;
 
+typedef struct ShootArg {
+    int  no;
+    int  x, y, w, h;
+    char path[4096];
+} ShootArg;
+
+static void *shoot_thread(void *raw) {
+    ShootArg *s = (ShootArg *)raw;
+    bool ok = HelmLinuxTakeScreenshot(s->path, s->x, s->y, s->w, s->h);
+    struct stat st;
+    if (ok && stat(s->path, &st) == 0 && st.st_size > 0) {
+        char resp[4352];
+        snprintf(resp, sizeof(resp),
+                 "{\"no\":%d,\"picture\":{\"path\":\"%s\",\"width\":%d,\"height\":%d,\"size\":%llu}}",
+                 s->no, s->path, s->w > 0 ? s->w : 1280, s->h > 0 ? s->h : 720, (unsigned long long)st.st_size);
+        HelmLinuxPost("point", "shot", resp);
+    } else {
+        char resp[64];
+        snprintf(resp, sizeof(resp), "{\"no\":%d}", s->no);
+        HelmLinuxPost("point", "shot", resp);
+    }
+    free(s);
+    return NULL;
+}
+
 static void point_do_ui(void *raw) {
     PointArg *a = (PointArg *)raw;
     if (!a) return;
@@ -372,19 +399,44 @@ static void point_do_ui(void *raw) {
         HelmLinuxUiNoteWindow("point_mark", false, mark_layer, "none", "");
         HelmLinuxUiNoteWindow("point", false, point_layer, "exclusive", "");
     } else if (strcmp(a->what, "front") == 0) {
-        // Step 5 upgrades this with Hyprland activewindow / X11 active window; cleanly reply none for now.
-        HelmLinuxPost("point", "front", "{\"is\":\"none\"}");
+        char resp[4096] = "";
+        if (HelmLinuxHyprIpc("j/activewindow", resp, sizeof(resp)) && resp[0] == '{') {
+            char cls[128] = "", title[256] = "";
+            HelmJsonFieldStr(resp, strlen(resp), "class", cls, sizeof(cls));
+            HelmJsonFieldStr(resp, strlen(resp), "title", title, sizeof(title));
+            if (cls[0] || title[0]) {
+                char msg[1024];
+                snprintf(msg, sizeof(msg), "{\"is\":\"yes\",\"target\":{\"app\":\"%s\",\"window\":\"%s\"}}",
+                         cls[0] ? cls : title, title);
+                HelmLinuxPost("point", "front", msg);
+                HelmLinuxPost("point", "text", "{\"is\":\"yes\",\"target\":{}}");
+            } else {
+                HelmLinuxPost("point", "front", "{\"is\":\"none\"}");
+            }
+        } else {
+            HelmLinuxPost("point", "front", "{\"is\":\"none\"}");
+        }
     } else if (strcmp(a->what, "hit") == 0) {
         int no = (int)HelmJsonFieldNum(a->data, a->data_len, "no", 0);
         char resp[64];
         snprintf(resp, sizeof(resp), "{\"no\":%d,\"is\":\"untrusted\"}", no);
         HelmLinuxPost("point", "hit", resp);
     } else if (strcmp(a->what, "shoot") == 0) {
-        // Step 5 wires org.freedesktop.portal.Screenshot / grim capture here.
-        int no = (int)HelmJsonFieldNum(a->data, a->data_len, "no", 0);
-        char resp[64];
-        snprintf(resp, sizeof(resp), "{\"no\":%d}", no);
-        HelmLinuxPost("point", "shot", resp);
+        ShootArg *s = calloc(1, sizeof(ShootArg));
+        if (s) {
+            s->no = (int)HelmJsonFieldNum(a->data, a->data_len, "no", 0);
+            HelmJsonFieldStr(a->data, a->data_len, "path", s->path, sizeof(s->path));
+            const char *as = NULL; size_t al = 0;
+            if (HelmJsonFieldRaw(a->data, a->data_len, "area", &as, &al)) {
+                s->x = (int)HelmJsonFieldNum(as, al, "x", 0);
+                s->y = (int)HelmJsonFieldNum(as, al, "y", 0);
+                s->w = (int)HelmJsonFieldNum(as, al, "width", 0);
+                s->h = (int)HelmJsonFieldNum(as, al, "height", 0);
+            }
+            pthread_t t;
+            if (pthread_create(&t, NULL, shoot_thread, s) == 0) pthread_detach(t);
+            else free(s);
+        }
     }
 
     free(a->what);

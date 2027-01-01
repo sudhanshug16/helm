@@ -53,6 +53,9 @@ Package {
                 "native/linux/Search.c"
                 "native/linux/Point.c"
                 "native/linux/Pills.c"
+                "native/linux/Hotkeys.c"
+                "native/linux/Dictation.c"
+                "native/linux/Clips.c"
                 "native/linux/Stubs.c"
             ]
             include_dirs: ["native/linux"]
@@ -65,7 +68,7 @@ Package {
                 "-I/usr/include/glib-2.0", "-I/usr/lib/glib-2.0/include", "-I/usr/lib/aarch64-linux-gnu/glib-2.0/include", "-I/usr/lib/x86_64-linux-gnu/glib-2.0/include"
             ]
             // gtk4-layer-shell MUST appear before gtk-4 so libgtk4-layer-shell interposes libwayland-client without LD_PRELOAD.
-            libs: ["gtk4-layer-shell", "gtk-4", "gio-2.0", "gobject-2.0", "glib-2.0", "cairo", "pango-1.0", "dbus-1", "curl"]
+            libs: ["gtk4-layer-shell", "gtk-4", "gio-2.0", "gobject-2.0", "glib-2.0", "cairo", "pango-1.0", "dbus-1", "curl", "X11"]
         }
         windows: Link {
             c_sources: [

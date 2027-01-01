@@ -40,7 +40,7 @@ jobs:
           sudo apt-get update -qq
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
             clang lld libdbus-1-dev libcurl4-openssl-dev libgtk-4-dev libgtk4-layer-shell-dev \
-            dbus sway wtype wl-clipboard squashfs-tools dpkg-dev binutils
+            libx11-dev dbus sway wtype wl-clipboard ffmpeg pipewire-bin squashfs-tools dpkg-dev binutils
 
       - uses: ./.github/actions/setup-blood
 
@@ -59,10 +59,11 @@ jobs:
       - name: Build AppImage and .deb
         run: apps/mac/scripts/build-linux.sh --release --version "$HELM_BUILD_VERSION" --arch amd64 --appimage --deb
 
-      - name: Run private D-Bus and headless Wayland (sway) integration tests
+      - name: Run private D-Bus, Wayland (sway), and Step 5 portal/dictation/recording tests
         run: |
           bun apps/mac/scripts/try-linux.ts
           bun apps/mac/scripts/try-wayland-linux.ts
+          bun apps/mac/scripts/try-step5-linux.ts
 
       - name: Verify packages and v0.2.25 Electron handover
         run: |

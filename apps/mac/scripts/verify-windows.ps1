@@ -40,9 +40,9 @@ public static class HelmWinProbe {
     public const uint MF_GRAYED = 0x0001;
     public const uint MF_CHECKED = 0x0008;
 
-    public const long HELM_COPYDATA_LINK = 0x484C4D01;
-    public const long HELM_COPYDATA_REOPEN = 0x484C4D02;
-    public const long HELM_COPYDATA_NOTICE_CLICK = 0x484C4D03;
+    public const long HELM_COPYDATA_LINK = 0x484C4E4B;
+    public const long HELM_COPYDATA_REOPEN = 0x4852454F;
+    public const long HELM_COPYDATA_NOTICE_CLICK = 0x484E5443;
 
     [StructLayout(LayoutKind.Sequential)]
     public struct COPYDATASTRUCT {

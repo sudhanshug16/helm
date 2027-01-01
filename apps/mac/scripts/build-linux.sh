@@ -153,7 +153,8 @@ Section: utils
 Priority: optional
 Architecture: $deb_arch
 Installed-Size: $installed_kb
-Depends: libgtk-4-1, libgtk4-layer-shell0, libdbus-1-3, libcurl4 | libcurl4t64, libc6
+Depends: libgtk-4-1, libgtk4-layer-shell0, libdbus-1-3, libcurl4 | libcurl4t64, libx11-6, libc6
+Recommends: wtype, wl-clipboard, pipewire, ffmpeg, grim
 Maintainer: Helm <hello@helm.dev>
 Description: Helm Desktop
  Local companion for Helm pods and Ardia.
