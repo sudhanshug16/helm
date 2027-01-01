@@ -1,9 +1,9 @@
 import { useCallback, useMemo, useRef, useState } from "react";
-import { RefreshCw, TriangleAlert } from "lucide-react";
-import { appActionId, type ActionId, type AppCodeComponent, type ComponentId } from "@helm/protocol";
+import { Clock, RefreshCw, Sparkles, TriangleAlert } from "lucide-react";
+import { appActionId, buildMakeItLivePrompt, type ActionId, type AppCodeComponent, type ComponentId } from "@helm/protocol";
 import { AppSandboxFrame } from "../../../components/AppSandboxFrame";
 import { cx } from "../../../components/ui";
-import { resolveActionArgs } from "./format";
+import { formatSnapshotStamp, resolveActionArgs } from "./format";
 import { InlineActionErrorBar, RefreshHairline } from "./PartErrorCard";
 import type { AppPageContext } from "./types";
 
@@ -124,6 +124,9 @@ export function CodePart({
 
   const height = component.height ?? 360;
   const actionError = ctx.getAnchorError(`code:${componentId}`);
+  const isStaticSnapshot = Boolean(component.snapshotAt && sourceEntries.length === 0);
+  const showPartSnapshotBar = isStaticSnapshot && !ctx.shellShowsSnapshotBanner;
+  const snapshotLabel = showPartSnapshotBar ? formatSnapshotStamp(component.snapshotAt) : undefined;
 
   return (
     <section
@@ -132,21 +135,54 @@ export function CodePart({
       data-part-id={componentId}
       className="relative flex min-w-0 flex-col gap-2"
     >
-      {component.title && (
-        <header className="flex items-center justify-between gap-2">
-          <h3 className="text-[13.5px] font-semibold tracking-[-0.01em] text-fg">{component.title}</h3>
-          <button
-            type="button"
-            className="icon-btn size-7"
-            aria-label={`Reload ${component.title}`}
-            title="Reload view"
-            onClick={() => {
-              setSandboxError(null);
-              setReloadTick((t) => t + 1);
-            }}
-          >
-            <RefreshCw size={12} />
-          </button>
+      {(component.title || showPartSnapshotBar) && (
+        <header className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex min-w-0 items-center gap-2">
+            {component.title && (
+              <h3 className="truncate text-[13.5px] font-semibold tracking-[-0.01em] text-fg">{component.title}</h3>
+            )}
+            {snapshotLabel && (
+              <span
+                className="inline-flex items-center gap-1 text-xs text-fg-3"
+                data-snapshot-stamp={componentId}
+              >
+                <Clock size={12} className="shrink-0" aria-hidden />
+                <span>{snapshotLabel}</span>
+              </span>
+            )}
+          </div>
+          <div className="flex items-center gap-1.5">
+            {showPartSnapshotBar && ctx.onAskHelmToFix && (
+              <button
+                type="button"
+                className="btn h-7 px-2.5 text-xs"
+                data-make-it-live={componentId}
+                onClick={() =>
+                  ctx.onAskHelmToFix?.({
+                    componentId,
+                    message: buildMakeItLivePrompt(ctx.doc, componentId),
+                  })
+                }
+              >
+                <Sparkles size={12} aria-hidden />
+                Make it live
+              </button>
+            )}
+            {!isStaticSnapshot && component.title && (
+              <button
+                type="button"
+                className="icon-btn size-7"
+                aria-label={`Reload ${component.title}`}
+                title="Reload view"
+                onClick={() => {
+                  setSandboxError(null);
+                  setReloadTick((t) => t + 1);
+                }}
+              >
+                <RefreshCw size={12} />
+              </button>
+            )}
+          </div>
         </header>
       )}
 

@@ -1,16 +1,17 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
 import { ArrowDown, ArrowUp, Copy, Plus, Search, Trash2, X } from "lucide-react";
-import type {
-  AppDoc,
-  AppOrigin,
-  AppsActionResult,
-  AppsPageResult,
-  ComponentId,
-  PageId,
-  QueryId,
-  StudioCatalogType,
-  StudioComponent,
-  StudioLink,
+import {
+  componentParentMap,
+  type AppDoc,
+  type AppOrigin,
+  type AppsActionResult,
+  type AppsPageResult,
+  type ComponentId,
+  type PageId,
+  type QueryId,
+  type StudioCatalogType,
+  type StudioComponent,
+  type StudioLink,
 } from "@helm/protocol";
 import { cx } from "../../components/ui";
 import { AppPageView, type AppPageApi } from "./AppPageView";
@@ -44,6 +45,8 @@ export interface AppPageCanvasProps {
   readOnlyPreview?: boolean;
   /** Is this app from the company (enables "Tell the owner" on part errors). */
   fromCompany?: boolean;
+  /** True when the surrounding AppShell header already renders the page-level snapshot stamp + "Make it live". */
+  shellShowsSnapshotBanner?: boolean;
   selectedId?: ComponentId;
   now?: number;
   onSelectPart?(componentId: ComponentId | undefined): void;
@@ -73,7 +76,15 @@ export interface AppPageCanvasProps {
 }
 
 /** Inline `+` popover between parts: short list of common parts + search. */
-function InlineInserter({ index, onInsert }: { index: number; onInsert(type: StudioCatalogType, index: number): void }) {
+function InlineInserter({
+  index,
+  dropUp = false,
+  onInsert,
+}: {
+  index: number;
+  dropUp?: boolean;
+  onInsert(type: StudioCatalogType, index: number): void;
+}) {
   const [open, setOpen] = useState(false);
   const [query, setQuery] = useState("");
   const ref = useRef<HTMLDivElement>(null);
@@ -138,7 +149,10 @@ function InlineInserter({ index, onInsert }: { index: number; onInsert(type: Stu
         <div
           role="dialog"
           aria-label="Add a part"
-          className="popover absolute top-full left-1/2 z-40 mt-1.5 w-[290px] max-w-[calc(100vw-32px)] -translate-x-1/2 rounded-xl border border-line-2 bg-raised p-2 shadow-pop"
+          className={cx(
+            "popover absolute left-1/2 z-40 w-[290px] max-w-[calc(100vw-32px)] -translate-x-1/2 rounded-xl border border-line-2 bg-raised p-2 shadow-pop",
+            dropUp ? "bottom-full mb-1.5" : "top-full mt-1.5",
+          )}
         >
           <div className="relative mb-2">
             <Search size={13} className="pointer-events-none absolute top-1/2 left-2.5 -translate-y-1/2 text-fg-3" />
@@ -198,6 +212,7 @@ export function AppPageCanvas(props: AppPageCanvasProps) {
     editing = false,
     readOnlyPreview = false,
     fromCompany = false,
+    shellShowsSnapshotBanner = false,
     selectedId,
     now,
     onSelectPart,
@@ -285,12 +300,12 @@ export function AppPageCanvas(props: AppPageCanvasProps) {
       },
       flagIssue: async (input, signal) => {
         const cur = latestRef.current;
+        if (cur.api) return cur.api.flagIssue(input, signal);
         if (cur.onTellOwner) {
           cur.onTellOwner(input.detail ?? input.title, input.componentId);
-          return { issueId: "iss_local", queuedForHub: false };
+          return { issueId: "iss_local", queuedForHub: true, hubStatus: "sent" as const };
         }
-        if (cur.api) return cur.api.flagIssue(input, signal);
-        return { issueId: "iss_local", queuedForHub: false };
+        return { issueId: "iss_local", queuedForHub: false, hubStatus: "no_hub" as const };
       },
       bindSlot: async (input, signal) => {
         const cur = latestRef.current;
@@ -305,6 +320,25 @@ export function AppPageCanvas(props: AppPageCanvasProps) {
     [origin, fromCompany],
   );
 
+  const parentMap = useMemo(() => (editing ? componentParentMap(doc) : undefined), [doc, editing]);
+
+  const siblingCountOf = (componentId: ComponentId): number => {
+    const placement = parentMap?.get(componentId);
+    if (!placement) return topIds.length;
+    const p = placement.parent;
+    if (p.kind === "page") return doc.pages[p.pageId]?.components.length ?? 0;
+    const container = doc.components[p.containerId];
+    if (!container) return 0;
+    if (p.kind === "column" && container.type === "columns") {
+      return container.columns.find((col) => col.id === p.slotId)?.children.length ?? 0;
+    }
+    if (p.kind === "tab" && container.type === "tabs") {
+      return container.tabs.find((tab) => tab.id === p.slotId)?.children.length ?? 0;
+    }
+    if (container.type === "section" || container.type === "dialog") return container.children.length;
+    return 0;
+  };
+
   const wrapChangingPart = (
     componentId: ComponentId,
     component: StudioComponent,
@@ -314,6 +348,11 @@ export function AppPageCanvas(props: AppPageCanvasProps) {
     const selected = selectedId === componentId;
     const isTopLevel = topIds.includes(componentId);
     const topIndex = isTopLevel ? topIds.indexOf(componentId) : -1;
+    const placement = parentMap?.get(componentId);
+    const siblingIndex = placement?.index ?? topIndex;
+    const siblingTotal = siblingCountOf(componentId);
+    const canMoveUp = siblingIndex > 0;
+    const canMoveDown = siblingIndex >= 0 && siblingIndex < siblingTotal - 1;
 
     const onPartKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
       if (!selected) return;
@@ -366,7 +405,7 @@ export function AppPageCanvas(props: AppPageCanvasProps) {
                 <button
                   type="button"
                   aria-label="Move up"
-                  disabled={topIndex === 0}
+                  disabled={!canMoveUp}
                   onClick={() => onMovePart(componentId, "up")}
                   className="icon-btn size-6 disabled:opacity-30"
                 >
@@ -375,7 +414,7 @@ export function AppPageCanvas(props: AppPageCanvasProps) {
                 <button
                   type="button"
                   aria-label="Move down"
-                  disabled={topIndex >= 0 && topIndex === topIds.length - 1}
+                  disabled={!canMoveDown}
                   onClick={() => onMovePart(componentId, "down")}
                   className="icon-btn size-6 disabled:opacity-30"
                 >
@@ -438,6 +477,7 @@ export function AppPageCanvas(props: AppPageCanvasProps) {
         initialData={pageData}
         hideHeader
         embedded
+        shellShowsSnapshotBanner={shellShowsSnapshotBanner}
         suppressPageError={suppressPageError}
         {...(now !== undefined ? { now } : {})}
         {...(editing ? { wrapPart: wrapChangingPart } : {})}
@@ -458,7 +498,7 @@ export function AppPageCanvas(props: AppPageCanvasProps) {
         }
         afterPage={
           editing && onInsertPart && topIds.length > 0 ? (
-            <InlineInserter index={topIds.length} onInsert={(type, idx) => onInsertPart(type, idx)} />
+            <InlineInserter index={topIds.length} dropUp onInsert={(type, idx) => onInsertPart(type, idx)} />
           ) : undefined
         }
         onNavigate={(entry) => {

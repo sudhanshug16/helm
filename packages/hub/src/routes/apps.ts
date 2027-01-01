@@ -1,4 +1,4 @@
-import { AppDocSchema, HubAppIdSchema, HubAppRecalledErrorSchema, sha256Hex } from "@helm/protocol";
+import { AppDocSchema, HubAppIdSchema, HubAppRecalledErrorSchema, findLocalOnlyAppFields, sha256Hex } from "@helm/protocol";
 import { Hono, type Context } from "hono";
 import { z } from "zod";
 import {
@@ -293,8 +293,21 @@ export function appRoutes(ctx: HubContext): Hono<HubEnv> {
   // -- share from Helm -------------------------------------------------------
 
   const handleShare = async (c: Context<HubEnv>, pathId?: string) => {
-    const body = await parseJsonBody(c, ShareBodySchema);
-    if (!body.ok) return body.response;
+    let rawBody: unknown;
+    try {
+      rawBody = await c.req.json();
+    } catch {
+      return c.json({ error: "request body must be JSON" }, 400);
+    }
+    const localOnly = findLocalOnlyAppFields(rawBody);
+    if (localOnly.length > 0) {
+      return c.json({ error: localOnly[0], issues: localOnly }, 400);
+    }
+    const parsed = ShareBodySchema.safeParse(rawBody);
+    if (!parsed.success) {
+      return c.json({ error: "invalid request body", issues: parsed.error.issues }, 400);
+    }
+    const body = { ok: true as const, data: parsed.data };
     const principal = c.get("principal");
     const authorUser = principalUser(principal);
     const hubAppId = pathId ?? body.data.hubAppId;

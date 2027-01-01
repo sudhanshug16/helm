@@ -5,6 +5,9 @@ import {
   APP_SANDBOX_FLAGS,
   escapeInlineScript,
   escapeInlineStyle,
+  hashAppDoc,
+  prepareAppDocForSharing,
+  sampleQueryResults,
   stripUnsafeSandboxTags,
   type AppDoc,
   type AppId,
@@ -50,6 +53,10 @@ export type LookTheme = "light" | "dark";
 
 export interface AppLookInput {
   appId: AppId;
+  /** Optional explicit document to render instead of reading from the local store (e.g. sanitized share doc). */
+  doc?: AppDoc;
+  /** When true, render strictly with deterministic synthetic sample data (zero live MCP queries or personal records). */
+  syntheticData?: boolean;
   pageId?: PageId;
   params?: Record<string, string | number | boolean>;
   filters?: Record<string, unknown>;
@@ -59,6 +66,48 @@ export interface AppLookInput {
   outputDir?: string;
   /** Optional filename prefix when saving inspection PNGs. */
   filePrefix?: string;
+}
+
+/**
+ * Build a deterministic, privacy-safe page render input for share screenshots.
+ * Always strips local-only `keptFrom` / `recordedAnswer` and populates every query
+ * with synthetic sample rows (never calling the author's live MCP servers).
+ */
+export function buildSharePreviewPageResult(
+  rawDoc: AppDoc,
+  pageId: PageId,
+): { doc: AppDoc; pageResult: AppsPageResult } {
+  const doc = prepareAppDocForSharing(rawDoc, { frozenParts: "include" });
+  const fetchedAt = "2026-01-01T09:00:00.000Z";
+  const sampled = sampleQueryResults(doc, pageId, { rows: 5 });
+  const sources: Record<string, AppSourceState> = {};
+  for (const [qid, res] of Object.entries(sampled)) {
+    if (res.status === "ok") {
+      sources[qid] = {
+        queryId: qid as QueryId,
+        status: "ok",
+        rows: res.rows,
+        total: res.rows.length,
+        ...(res.page !== undefined ? { page: res.page } : {}),
+        ...(res.pageSize !== undefined ? { pageSize: res.pageSize } : {}),
+        ...(res.hasMore !== undefined ? { hasMore: res.hasMore } : {}),
+        fetchedAt,
+      };
+    }
+  }
+  return {
+    doc,
+    pageResult: {
+      appId: doc.id,
+      pageId,
+      docHash: hashAppDoc(doc),
+      fetchedAt,
+      offline: false,
+      sources,
+      connections: [],
+      warnings: [],
+    },
+  };
 }
 
 export interface LookViewportReport {
@@ -420,11 +469,12 @@ function lookupJoinedRow(
   parentRow: Record<string, unknown>,
 ): Record<string, unknown> | undefined {
   const q = doc.queries[joinQueryId];
-  if (!q || (q.kind !== "lookup" && q.kind !== "aggregate")) return undefined;
-  const parentKey = readPath(parentRow, q.via.parentField);
+  if (!q || (q.kind !== "lookup" && q.kind !== "aggregate") || !q.via) return undefined;
+  const via = q.via;
+  const parentKey = readPath(parentRow, via.parentField);
   if (parentKey === undefined || parentKey === null) return undefined;
   const rows = sources[joinQueryId]?.rows ?? [];
-  return rows.find((r) => String(readPath(r, q.via.field) ?? r.group ?? "") === String(parentKey));
+  return rows.find((r) => String(readPath(r, via.field) ?? r.group ?? "") === String(parentKey));
 }
 
 // ---------------------------------------------------------------------------
@@ -1143,27 +1193,37 @@ export class AppLookService {
   }
 
   private async runLook(input: AppLookInput, signal?: AbortSignal): Promise<AppLookResult> {
-    const { doc } = this.opts.apps.store.get(input.appId);
-    const pageId = input.pageId ?? doc.homePageId;
-    const page = doc.pages[pageId];
+    const rawDoc = input.doc ?? this.opts.apps.store.get(input.appId).doc;
+    const pageId = input.pageId ?? rawDoc.homePageId;
+    const page = rawDoc.pages[pageId];
     if (!page) {
-      const known = Object.entries(doc.pages).map(([id, p]) => `${id} (${p.name})`).join(", ");
-      throw new HelmError("not_found", `Page "${pageId}" does not exist in "${doc.name}". Available pages: ${known}.`);
+      const known = Object.entries(rawDoc.pages).map(([id, p]) => `${id} (${p.name})`).join(", ");
+      throw new HelmError("not_found", `Page "${pageId}" does not exist in "${rawDoc.name}". Available pages: ${known}.`);
     }
     const size: LookSize = input.size ?? "both";
     const theme: LookTheme = input.theme ?? "light";
 
-    // 1. Fetch live data strictly through A4's AppsRuntimeService (single engine, zero duplicate runner).
-    const pageResult: AppsPageResult = await this.opts.apps.runtime.page(
-      {
-        appId: doc.id,
-        pageId,
-        fresh: true,
-        ...(input.params ? { params: input.params } : {}),
-        ...(input.filters ? { filters: input.filters } : {}),
-      },
-      signal,
-    );
+    // 1. Fetch data: either deterministic synthetic data (share screenshots — zero live records)
+    //    or live data strictly through A4's AppsRuntimeService (single engine, zero duplicate runner).
+    let doc: AppDoc;
+    let pageResult: AppsPageResult;
+    if (input.syntheticData) {
+      const preview = buildSharePreviewPageResult(rawDoc, pageId);
+      doc = preview.doc;
+      pageResult = preview.pageResult;
+    } else {
+      doc = rawDoc;
+      pageResult = await this.opts.apps.runtime.page(
+        {
+          appId: doc.id,
+          pageId,
+          fresh: true,
+          ...(input.params ? { params: input.params } : {}),
+          ...(input.filters ? { filters: input.filters } : {}),
+        },
+        signal,
+      );
+    }
 
     const sourceSummaries: LookSourceSummary[] = Object.values(pageResult.sources).map((s) => ({
       queryId: s.queryId,

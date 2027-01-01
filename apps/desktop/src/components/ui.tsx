@@ -406,7 +406,7 @@ type FailedSendAttempt = {
 export function Composer({
   placeholder, send, disabled = false, hint, actions, autoFocus = false, seed, running = false, commandsRunning = 0, draftKey, inputRef, uploadFile, attachRef,
   appendDraftRef, draftNote, onDismissDraftNote,
-  onJumpToCitation, activeCitationEdit, onActiveCitationEditChange, bannerStack, welcomeHalo = false, canDictate = true,
+  onJumpToCitation, activeCitationEdit, onActiveCitationEditChange, bannerStack, welcomeHalo = false, canDictate = true, compact = false,
 }: {
   placeholder: string; send: (text: string, opts?: { delivery?: ComposerDelivery; attachments?: Attachment[] }) => Promise<unknown>; disabled?: boolean; hint?: ReactNode; actions?: ReactNode; autoFocus?: boolean;
   /** Prefill (and focus) the field, e.g. from a starter prompt chip. */
@@ -440,6 +440,8 @@ export function Composer({
   welcomeHalo?: boolean;
   /** The pod is there to write down what is said. */
   canDictate?: boolean;
+  /** Narrow side-panel layout: omits the keyboard send hint so model picker and send button never clip. */
+  compact?: boolean;
 }) {
   const [value, setValue] = useDraft(draftKey);
   const [followup, setFollowup] = useState(false);
@@ -729,9 +731,17 @@ export function Composer({
       }}
       className="block max-h-[200px] min-h-[40px] w-full resize-none bg-transparent px-4 pt-3 pb-1 text-[14px] leading-[21px] text-fg outline-none placeholder:text-fg-3" />
     <footer className="flex min-h-11 items-center gap-2 pt-1 pr-2 pb-2 pl-3">
-      <span className="flex min-w-0 flex-1 basis-0 items-center gap-1.5 text-2xs text-fg-3">{hint ?? <span className="flex min-w-0 items-center gap-1.5 overflow-hidden whitespace-nowrap">{running && !disabled
-        ? <><Kbd>↵</Kbd> {followup ? "queue" : commandsRunning ? "send, commands go on" : "steer"} <span className="mx-0.5 opacity-50">·</span> <Kbd>{FOLLOWUP_SHORTCUT}</Kbd> follow-up</>
-        : <><Kbd>↵</Kbd> send <span className="mx-0.5 opacity-50">·</span> <Kbd>⇧↵</Kbd> newline</>}</span>}</span>
+      {(!compact || hint) && (
+        <span className="flex min-w-0 flex-1 basis-0 items-center gap-1.5 text-2xs text-fg-3">
+          {hint ?? (
+            <span className="flex min-w-0 items-center gap-1.5 overflow-hidden whitespace-nowrap">
+              {running && !disabled
+                ? <><Kbd>↵</Kbd> {followup ? "queue" : commandsRunning ? "send, commands go on" : "steer"} <span className="mx-0.5 opacity-50">·</span> <Kbd>{FOLLOWUP_SHORTCUT}</Kbd> follow-up</>
+                : <><Kbd>↵</Kbd> send <span className="mx-0.5 opacity-50">·</span> <Kbd>⇧↵</Kbd> newline</>}
+            </span>
+          )}
+        </span>
+      )}
       <div className="ml-auto flex min-w-0 items-center gap-1 [&>button]:shrink-0">
         {actions}
         {uploadFile && <>

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { Pressable, Text, TextInput, View } from "react-native";
-import type { AppDoc, AppOrigin } from "@helm/protocol";
+import { formatFrozenShareWarning, type AppDoc, type AppOrigin } from "@helm/protocol";
 import { formatRemoteFieldValue, useFieldFormDraft } from "../../lib/drafts";
 import { useThemeColors } from "../../lib/theme";
 import { Banner, Button, Feedback, ModalSheet, SegmentedControl, useUi } from "../ui";
@@ -24,13 +24,15 @@ export function ShareAppSheet({
   origin,
   offline,
   onShare,
+  onMakeLiveFirst,
   onClose,
 }: {
   visible: boolean;
   doc: AppDoc;
   origin: AppOrigin | null;
   offline: boolean;
-  onShare: (input: { name: string; about: string; audience: "everybody" | "opt_in"; words?: string }) => Promise<{ state: "waiting" | "live"; message: string; release: number }>;
+  onShare: (input: { name: string; about: string; audience: "everybody" | "opt_in"; words?: string; frozenParts?: "omit" | "include" }) => Promise<{ state: "waiting" | "live"; message: string; release: number }>;
+  onMakeLiveFirst?: () => void;
   onClose: () => void;
 }) {
   const s = useUi();
@@ -83,7 +85,9 @@ export function ShareAppSheet({
     return { reads: [...reads], writes: [...writes] };
   }, [doc]);
 
-  async function submit() {
+  const frozenWarning = useMemo(() => formatFrozenShareWarning(doc), [doc]);
+
+  async function submit(frozenParts?: "omit" | "include") {
     if (offline || busy || !name.trim()) return;
     setBusy(true);
     setResult(undefined);
@@ -93,6 +97,7 @@ export function ShareAppSheet({
         about: about.trim(),
         audience,
         ...(words.trim() ? { words: words.trim() } : {}),
+        ...(frozenParts ? { frozenParts } : {}),
       });
       clearForm();
       setResult({
@@ -115,20 +120,52 @@ export function ShareAppSheet({
       onClose={() => { if (!busy) onClose(); }}
       title={isUpdate ? "Share the new version" : "Share with the company"}
       footer={
-        <View style={[s.actions, { justifyContent: "flex-end" }]}>
-          <Button label="Cancel" disabled={busy} onPress={onClose} />
-          <Button
-            tone="primary"
-            label={isUpdate ? "Share the new version" : "Share"}
-            loading={busy}
-            disabled={offline || !name.trim()}
-            onPress={() => void submit()}
-          />
-        </View>
+        frozenWarning ? (
+          <View style={{ gap: 8 }}>
+            <Button
+              tone="primary"
+              label="Leave them out"
+              loading={busy}
+              disabled={offline || !name.trim()}
+              onPress={() => void submit("omit")}
+            />
+            <View style={[s.actions, { justifyContent: "space-between", flexWrap: "wrap" }]}>
+              <Button
+                label="Make them live first"
+                disabled={busy}
+                onPress={() => {
+                  onClose();
+                  onMakeLiveFirst?.();
+                }}
+              />
+              <Button
+                label="Share them as they are"
+                disabled={offline || busy || !name.trim()}
+                onPress={() => void submit("include")}
+              />
+              <Button label="Cancel" disabled={busy} onPress={onClose} />
+            </View>
+          </View>
+        ) : (
+          <View style={[s.actions, { justifyContent: "flex-end" }]}>
+            <Button label="Cancel" disabled={busy} onPress={onClose} />
+            <Button
+              tone="primary"
+              label={isUpdate ? "Share the new version" : "Share"}
+              loading={busy}
+              disabled={offline || !name.trim()}
+              onPress={() => void submit()}
+            />
+          </View>
+        )
       }
     >
       {offline ? (
         <Banner tone="gold" title="You're offline" body="Sharing needs your computer connected." />
+      ) : null}
+
+      {frozenWarning ? (
+        <Banner tone="gold" title="Saved data in this app" body={frozenWarning.sentence} />
       ) : null}
 
       <View style={{ gap: 6 }}>

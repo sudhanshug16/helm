@@ -255,11 +255,11 @@ export const StudioLookupQuerySchema = z.strictObject({
   fields: fields.optional(),
   includes: names.optional(),
 });
-/** One grouped aggregate over the parent's visible ids (`records_aggregate`, grouped by `via.field`). */
+/** Aggregate over `resource` (`records_aggregate`), either grouped by `via.field` or ungrouped when `via` is omitted. */
 export const StudioAggregateQuerySchema = z.strictObject({
   kind: z.literal("aggregate"),
   ...queryBase,
-  via: StudioJoinSchema,
+  via: StudioJoinSchema.optional(),
   scopes: names.optional(),
   filters: filters.optional(),
   metrics: z.array(StudioMetricSchema).min(1).max(STUDIO_LIMITS.maxMetrics),
@@ -320,6 +320,11 @@ export type StudioRecordsQuery = StudioListQuery | StudioLookupQuery | StudioAgg
 
 export function isRecordsQuery(q: StudioQuery): q is StudioRecordsQuery {
   return q.kind === "list" || q.kind === "lookup" || q.kind === "aggregate" || q.kind === "get";
+}
+
+/** True when a query is joined to a parent list query via `q.via`. */
+export function isJoinedQuery(q: StudioQuery): q is StudioLookupQuery | (StudioAggregateQuery & { via: StudioJoin }) {
+  return (q.kind === "lookup" || q.kind === "aggregate") && Boolean(q.via);
 }
 
 /** Filters of a query (`get`, `tool` and `script` have no records filters array). */
@@ -647,6 +652,8 @@ export const AppCodeComponentSchema = z.strictObject({
   /** Only declared app actions (`doc.actions`) may be called by this code part. */
   actions: z.array(ActionIdSchema).max(STUDIO_LIMITS.maxActions).optional(),
   height: z.number().int().min(80).max(1200).optional(),
+  /** ISO timestamp when kept as a non-live snapshot from chat (shown honestly with "Make it live"). */
+  snapshotAt: z.string().max(64).optional(),
   /** Plain-text fallback shown offline, in search, or if the sandbox throws. */
   fallback: z.string().trim().min(1).max(2000),
 });
@@ -781,8 +788,15 @@ export const StudioWidgetComponentSchema = z.discriminatedUnion("kind", [
     tone,
   }),
   z.strictObject({
-    ...widget, kind: z.enum(["progress", "stat"]), query, valueField, tone,
+    ...widget, kind: z.enum(["progress", "stat"]), query,
+    valueField: z.union([StudioFieldPathSchema, StudioMetricSchema]).optional(),
+    tone,
     value: z.number().finite().optional(), max: z.number().positive().optional(), unit: z.string().max(20).optional(),
+    prefix: z.string().max(12).optional(),
+    decimals: z.number().int().min(0).max(6).optional(),
+    text: z.string().max(80).optional(),
+    /** ISO timestamp when kept as a non-live snapshot from chat (shown honestly as "From …"). */
+    snapshotAt: z.string().max(64).optional(),
   }),
   z.strictObject({
     ...widget, kind: z.enum(["list", "cards", "kanban"]), query, labelField, valueField, categoryField, link,
@@ -897,6 +911,35 @@ export const StudioPageSchema = z.strictObject({
 });
 export type StudioPage = z.infer<typeof StudioPageSchema>;
 
+export const AppKeptSourceSummarySchema = z.strictObject({
+  server: z.string().trim().min(1).max(64),
+  tool: z.string().trim().min(1).max(128),
+  arguments: z.record(z.string(), z.unknown()).optional(),
+  resultPath: z.string().trim().min(1).max(200).optional(),
+  summary: z.string().max(600).optional(),
+});
+export type AppKeptSourceSummary = z.infer<typeof AppKeptSourceSummarySchema>;
+
+export const AppKeptUnprovenPartSchema = z.strictObject({
+  componentId: ComponentIdSchema,
+  label: z.string().trim().min(1).max(120),
+  kind: z.enum(["stat", "progress", "table", "chart", "detail", "html", "code"]),
+  expectedValue: z.string().max(200).optional(),
+  expectedColumns: z.array(z.string().max(80)).max(30).optional(),
+  expectedRows: z.array(z.record(z.string(), z.unknown())).max(50).optional(),
+  reason: z.string().max(300).optional(),
+});
+export type AppKeptUnprovenPart = z.infer<typeof AppKeptUnprovenPartSchema>;
+
+/** Provenance retained when an app was kept from chat, so "Make it live" knows exact frozen parts & tool answers. */
+export const AppKeptContextSchema = z.strictObject({
+  at: z.string().max(64),
+  chatUiId: z.string().max(64).optional(),
+  sources: z.array(AppKeptSourceSummarySchema).max(8),
+  unprovenParts: z.array(AppKeptUnprovenPartSchema).max(40),
+});
+export type AppKeptContext = z.infer<typeof AppKeptContextSchema>;
+
 export const AppDocSchema = z.strictObject({
   schemaVersion: z.literal(APP_SCHEMA_VERSION),
   id: AppIdSchema,
@@ -914,8 +957,303 @@ export const AppDocSchema = z.strictObject({
   /** Declared actions (used by `code` parts and action buttons). */
   actions: z.record(ActionIdSchema, AppActionSchema).optional(),
   definitions: z.record(DefinitionIdSchema, StudioDefinitionSchema).optional(),
+  /** Optional chat-keep provenance used by "Make it live" and live proof checks. */
+  keptFrom: AppKeptContextSchema.optional(),
 });
 export type AppDoc = z.infer<typeof AppDocSchema>;
+
+const SNAPSHOT_DATE_MONTHS = [
+  "January", "February", "March", "April", "May", "June",
+  "July", "August", "September", "October", "November", "December",
+] as const;
+
+export interface AppFrozenDataPart {
+  componentId: ComponentId;
+  label: string;
+  kind: "stat" | "progress" | "code";
+  snapshotAt?: string;
+}
+
+/** Collect snapshot parts on an app (parts with `snapshotAt` that are not bound to a live query/source). */
+export function appSnapshotParts(doc: AppDoc): { componentId: ComponentId; label: string; snapshotAt: string; kind: "code" | "stat" | "progress" }[] {
+  const out: { componentId: ComponentId; label: string; snapshotAt: string; kind: "code" | "stat" | "progress" }[] = [];
+  for (const [cid, c] of Object.entries(doc.components) as [ComponentId, StudioComponent][]) {
+    if (c.type === "code" && c.snapshotAt && Object.keys(c.sources ?? {}).length === 0) {
+      out.push({ componentId: cid, label: c.title || doc.name, snapshotAt: c.snapshotAt, kind: "code" });
+    } else if (c.type === "widget" && (c.kind === "stat" || c.kind === "progress") && c.snapshotAt && !c.query) {
+      out.push({ componentId: cid, label: c.label, snapshotAt: c.snapshotAt, kind: c.kind });
+    }
+  }
+  return out;
+}
+
+/**
+ * Collect every part on an app that embeds literal saved/frozen data (snapshot stats/progress,
+ * snapshot code parts, or unbound code parts containing kept chat data or literal HTML tables).
+ * Never over-warns on normal query filter constants or static copy/headings.
+ */
+export function appFrozenDataParts(doc: AppDoc): AppFrozenDataPart[] {
+  const out: AppFrozenDataPart[] = [];
+  const seen = new Set<ComponentId>();
+  const add = (part: AppFrozenDataPart) => {
+    if (seen.has(part.componentId)) return;
+    seen.add(part.componentId);
+    out.push(part);
+  };
+  for (const snap of appSnapshotParts(doc)) {
+    add(snap);
+  }
+  for (const [cid, c] of Object.entries(doc.components) as [ComponentId, StudioComponent][]) {
+    if (seen.has(cid)) continue;
+    if (c.type === "code" && Object.keys(c.sources ?? {}).length === 0) {
+      const hasKeptData = Boolean(c.js?.includes("__keptChatData") || c.html?.includes("__keptChatData"));
+      const hasSnapshotMarkup = Boolean(c.html && (/class=["'][^"']*snap-card/i.test(c.html) || /<table\b/i.test(c.html)));
+      if (hasKeptData || hasSnapshotMarkup) {
+        add({
+          componentId: cid,
+          label: c.title || doc.name,
+          kind: "code",
+          ...(c.snapshotAt ? { snapshotAt: c.snapshotAt } : {}),
+        });
+      }
+    }
+  }
+  return out;
+}
+
+function formatDayMonth(iso: string | undefined): string | undefined {
+  if (!iso) return undefined;
+  const d = new Date(iso);
+  if (!Number.isFinite(d.getTime())) return undefined;
+  return `${d.getDate()} ${SNAPSHOT_DATE_MONTHS[d.getMonth()] ?? ""}`;
+}
+
+/**
+ * Plain-English share warning naming frozen parts and the date they were saved.
+ * Returns null when the app has no frozen data parts.
+ */
+export function formatFrozenShareWarning(
+  doc: AppDoc,
+): { parts: AppFrozenDataPart[]; dateLabel?: string; sentence: string } | null {
+  const parts = appFrozenDataParts(doc);
+  if (parts.length === 0) return null;
+  const stamps = parts
+    .map((p) => p.snapshotAt)
+    .filter((s): s is string => Boolean(s))
+    .sort();
+  const dateLabel = formatDayMonth(stamps[0] ?? doc.keptFrom?.at);
+  const names = parts.map((p) => p.label).join(", ");
+  const sentence = dateLabel
+    ? `These parts hold numbers and rows saved on ${dateLabel} and everybody will see them: ${names}.`
+    : `These parts hold saved numbers and rows and everybody will see them: ${names}.`;
+  return { parts, ...(dateLabel ? { dateLabel } : {}), sentence };
+}
+
+/**
+ * Detect local-only chat/recording fields (`keptFrom`, `recordedAnswer`) anywhere in a raw or parsed AppDoc.
+ * Used by the Hub and Git pre-receive hook to refuse documents that still carry personal provenance.
+ */
+export function findLocalOnlyAppFields(raw: unknown): string[] {
+  const issues: string[] = [];
+  const seen = new Set<string>();
+  const walk = (val: unknown, path: string, depth: number) => {
+    if (depth > 16 || val === null || val === undefined || typeof val !== "object") return;
+    if (Array.isArray(val)) {
+      for (let i = 0; i < val.length; i++) walk(val[i], `${path}[${i}]`, depth + 1);
+      return;
+    }
+    for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+      const nextPath = path ? `${path}.${k}` : k;
+      if (k === "keptFrom" || k === "recordedAnswer") {
+        if (!seen.has(nextPath)) {
+          seen.add(nextPath);
+          issues.push(`Remove local-only field "${nextPath}" before sharing this app.`);
+        }
+        continue;
+      }
+      walk(v, nextPath, depth + 1);
+    }
+  };
+  walk(raw, "", 0);
+  return issues;
+}
+
+function deepStripLocalOnlyKeys<T>(val: T, depth = 0): T {
+  if (depth > 16 || val === null || val === undefined || typeof val !== "object") return val;
+  if (Array.isArray(val)) return val.map((item) => deepStripLocalOnlyKeys(item, depth + 1)) as unknown as T;
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+    if (k === "keptFrom" || k === "recordedAnswer") continue;
+    out[k] = deepStripLocalOnlyKeys(v, depth + 1);
+  }
+  return out as T;
+}
+
+/** Remove a component id from every page and container in `doc`, pruning containers that become empty. */
+function detachComponentAndPruneContainers(doc: AppDoc, targetIds: ReadonlySet<ComponentId>): void {
+  const removeIds = new Set<ComponentId>(targetIds);
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const page of Object.values(doc.pages)) {
+      const before = page.components.length;
+      page.components = page.components.filter((id) => !removeIds.has(id));
+      if (page.components.length !== before) changed = true;
+    }
+    for (const [cid, c] of Object.entries(doc.components) as [ComponentId, StudioComponent][]) {
+      if (removeIds.has(cid)) continue;
+      if (c.type === "section" || c.type === "dialog") {
+        const had = c.children.length;
+        c.children = c.children.filter((id) => !removeIds.has(id));
+        if (had > 0 && c.children.length === 0) {
+          removeIds.add(cid);
+          changed = true;
+        }
+      } else if (c.type === "columns") {
+        const hadPanels = c.columns.length;
+        for (const col of c.columns) col.children = col.children.filter((id) => !removeIds.has(id));
+        c.columns = c.columns.filter((col) => col.children.length > 0);
+        if (hadPanels > 0 && c.columns.length === 0) {
+          removeIds.add(cid);
+          changed = true;
+        }
+      } else if (c.type === "tabs") {
+        const hadTabs = c.tabs.length;
+        for (const tab of c.tabs) tab.children = tab.children.filter((id) => !removeIds.has(id));
+        c.tabs = c.tabs.filter((tab) => tab.children.length > 0);
+        if (hadTabs > 0 && c.tabs.length === 0) {
+          removeIds.add(cid);
+          changed = true;
+        }
+      }
+    }
+  }
+  for (const cid of removeIds) {
+    delete doc.components[cid];
+  }
+}
+
+/**
+ * The ONE canonical outbound sanitizer for an `AppDoc` leaving the person (sharing, Hub, Git, export).
+ * - Always strips `keptFrom` and any `recordedAnswer` fields.
+ * - When `frozenParts` is `"omit"` (the safe default), removes all frozen snapshot/data parts and prunes
+ *   containers left empty by their removal.
+ * - When `frozenParts` is `"include"`, keeps frozen parts as chosen by the user while still stripping
+ *   all local-only `keptFrom` / `recordedAnswer` metadata.
+ */
+export function prepareAppDocForSharing(
+  doc: AppDoc,
+  opts: { frozenParts?: "omit" | "include" } = {},
+): AppDoc {
+  const cleaned = deepStripLocalOnlyKeys(structuredClone(doc));
+  delete cleaned.keptFrom;
+
+  if ((opts.frozenParts ?? "omit") === "omit") {
+    const frozenIds = new Set(appFrozenDataParts(cleaned).map((p) => p.componentId));
+    if (frozenIds.size > 0) {
+      detachComponentAndPruneContainers(cleaned, frozenIds);
+    }
+  }
+
+  return canonicalAppDoc(cleaned);
+}
+
+const KEPT_FROM_META_KEYS = new Set([
+  "at", "chatUiId", "componentId", "kind", "label", "connection", "tool", "resource", "sampleKeys", "id",
+]);
+
+/**
+ * Scrub local-only fields (`keptFrom`, `recordedAnswer`) and any recorded personal values from
+ * `doc.keptFrom` out of outbound text (release notes, change lists, reported issue details).
+ */
+export function sanitizeOutboundAppText(text: string, doc?: AppDoc): string {
+  if (!text) return text;
+  let out = text
+    .replace(/"keptFrom"\s*:\s*(?:\{[\s\S]*?\}|\[[\s\S]*?\]|"[^"]*"|null)/gi, '"keptFrom":"[omitted]"')
+    .replace(/"recordedAnswer"\s*:\s*(?:\{[\s\S]*?\}|\[[\s\S]*?\]|"[^"]*"|null)/gi, '"recordedAnswer":"[omitted]"')
+    .replace(/\b(?:keptFrom|recordedAnswer)\b/g, "[omitted]");
+
+  if (doc?.keptFrom) {
+    const sensitive = new Set<string>();
+    const walk = (val: unknown, key: string, depth: number) => {
+      if (depth > 10 || val === null || val === undefined) return;
+      if (typeof val === "string") {
+        if (KEPT_FROM_META_KEYS.has(key)) return;
+        const trimmed = val.trim();
+        // Only redact specific literal strings (length >= 6) so we don't mangle ordinary short words/numbers.
+        if (trimmed.length >= 6) sensitive.add(trimmed);
+        return;
+      }
+      if (Array.isArray(val)) {
+        for (const item of val) walk(item, key, depth + 1);
+        return;
+      }
+      if (typeof val === "object") {
+        for (const [k, v] of Object.entries(val as Record<string, unknown>)) {
+          walk(v, k, depth + 1);
+        }
+      }
+    };
+    walk(doc.keptFrom, "", 0);
+    // Redact longest tokens first so substrings never leave fragments behind.
+    for (const token of [...sensitive].sort((a, b) => b.length - a.length)) {
+      if (out.includes(token)) {
+        out = out.split(token).join("[omitted]");
+      }
+    }
+  }
+  return out;
+}
+
+/** Build a ready Changing-chat request naming the exact frozen parts and tool answers they came from. */
+export function buildMakeItLivePrompt(doc: AppDoc, targetComponentId?: ComponentId): string {
+  const kept = doc.keptFrom;
+  const snapParts = appSnapshotParts(doc);
+  const chosenUnproven = kept?.unprovenParts.filter(
+    (p) => !targetComponentId || p.componentId === targetComponentId,
+  ) ?? [];
+  const chosenSnaps = snapParts.filter(
+    (p) => !targetComponentId || p.componentId === targetComponentId,
+  );
+
+  const lines: string[] = [];
+  if (targetComponentId) {
+    const one = chosenUnproven[0] ?? chosenSnaps[0];
+    lines.push(`Make "${one?.label ?? doc.name}" live in "${doc.name}" by wiring it to the right live read-only source.`);
+  } else {
+    lines.push(`Make the frozen parts of "${doc.name}" live by wiring each one to the right live read-only source.`);
+  }
+
+  if (chosenUnproven.length > 0) {
+    lines.push("", "Parts to make live:");
+    for (const p of chosenUnproven) {
+      const details: string[] = [p.kind, p.componentId];
+      if (p.expectedValue) details.push(`shown value: ${p.expectedValue}`);
+      if (p.expectedColumns?.length) details.push(`columns: ${p.expectedColumns.join(", ")}`);
+      if (p.expectedRows?.length) details.push(`${p.expectedRows.length} shown row${p.expectedRows.length === 1 ? "" : "s"}`);
+      lines.push(`- ${p.label} (${details.join(" · ")})${p.reason ? ` — ${p.reason}` : ""}`);
+    }
+  } else if (chosenSnaps.length > 0) {
+    lines.push("", "Parts to make live:");
+    for (const p of chosenSnaps) {
+      lines.push(`- ${p.label} (${p.kind} · ${p.componentId})`);
+    }
+  }
+
+  if (kept?.sources.length) {
+    lines.push("", "Tool answers from when this view was shown:");
+    for (const s of kept.sources) {
+      const argsStr = s.arguments && Object.keys(s.arguments).length ? JSON.stringify(s.arguments) : "{}";
+      lines.push(`- ${s.server}.${s.tool}(${argsStr})${s.summary ? ` -> ${s.summary}` : ""}`);
+    }
+  }
+
+  lines.push(
+    "",
+    "Use `helm_app_change` to add the right live source(s) and remove `snapshotAt` on the updated part(s). Helm will check that the live result matches what was shown — if it cannot be proven, say plainly \"could not prove it\".",
+  );
+  return lines.join("\n");
+}
 
 /** A blank, valid app: one empty Home page at revision 0. */
 export function createBlankApp(input: { name: string; id?: AppId; homePageId?: PageId; description?: string; icon?: string }): AppDoc {
@@ -1176,6 +1514,7 @@ export function canonicalAppDoc(doc: AppDoc): AppDoc {
     queries,
     ...(actions ? { actions } : {}),
     ...(definitions ? { definitions } : {}),
+    ...(withIds.keptFrom ? { keptFrom: withIds.keptFrom } : {}),
   };
   return JSON.parse(canonicalJson(out)) as AppDoc;
 }
@@ -1185,9 +1524,9 @@ export function canonicalAppJson(doc: AppDoc): string {
   return canonicalJson(canonicalAppDoc(doc));
 }
 
-/** Pretty 2-space canonical JSON string of `doc` (used for Git `app.json`). */
+/** Pretty 2-space canonical JSON string of `doc` (used for Git `app.json` and export; always strips local-only `keptFrom`). */
 export function prettyAppJson(doc: AppDoc): string {
-  return prettyCanonicalJson(canonicalAppDoc(doc));
+  return prettyCanonicalJson(prepareAppDocForSharing(doc, { frozenParts: "include" }));
 }
 
 /** SHA-256 hex digest of `canonicalAppJson(doc)`. */
