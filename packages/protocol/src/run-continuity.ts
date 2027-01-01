@@ -54,8 +54,8 @@ export const BEAT_RETRY_MS = POD_SILENT_MS / 9;
 export const SLEEP_GAP_MS = 10_000;
 /** What a claim adds to the epoch (rule 5). */
 export const CLAIM_EPOCHS = 2;
-/** A run that got this far without finishing is broken: it fails instead of going on again. */
-export const MAX_RUN_EPOCH = 10;
+/** A run that started this many times in a row without finishing a step is broken: it fails instead of going on again. */
+export const MAX_RUN_STALLS = 5;
 /** Per text and per tool value kept in a checkpoint, and for a whole checkpoint. */
 export const CHECKPOINT_VALUE_CHARS = 8_000;
 export const CHECKPOINT_MAX_CHARS = 1_000_000;

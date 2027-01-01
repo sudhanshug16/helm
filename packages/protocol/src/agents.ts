@@ -192,6 +192,8 @@ export const AgentRun = z.object({
   epoch: z.number().int().positive().default(1),
   /** The agent said that it can only go on on `podId`: it waits for that computer, and nobody else takes it. */
   stays: z.boolean().optional(),
+  /** Consecutive restarts or handovers without finishing a step. Resets to 0 when progress is made. */
+  stalls: z.number().int().nonnegative().optional(),
   status: AgentRunStatus,
   model: z.string(),
   inputTokens: z.number().int().nonnegative().default(0),

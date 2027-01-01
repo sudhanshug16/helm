@@ -611,6 +611,26 @@ describe("who goes on, and who does not", () => {
     await w.play(MINUTE);
     expect([held(A), ...[one, two, three].map((id) => at(A, id))]).toEqual([0, "A1 running", "A1 running", "A1 running"]);
   });
+
+  test("six ordinary handovers that each finish a step do not fail the turn", async () => {
+    const { w, A, B } = stage({ pods: 2, work: { steps: 20, stepMs: 3 * SECOND } });
+    const runId = await begin(w, A);
+    let [cur, other] = [A, B];
+    for (let i = 0; i < 6; i++) {
+      void cur.helmd!.continuity.sleeping();
+      await w.play(SECOND);
+      cur.sleep();
+      await w.play(15 * SECOND, () => other.core.runs.get(runId)?.podId === other.id && other.core.runs.get(runId)?.status === "running");
+      expect(other.core.runs.get(runId)!.podId).toBe(other.id);
+      // Let at least one step finish on `other` and reach the Hub before handing back.
+      await w.play(8 * SECOND);
+      openLid(w, cur, true);
+      await w.play(5 * SECOND);
+      [cur, other] = [other, cur];
+    }
+    await w.play(3 * MINUTE);
+    expect(cur.core.runs.get(runId)).toMatchObject({ status: "completed", epoch: 13 });
+  });
 });
 
 describe("who waits for nobody", () => {

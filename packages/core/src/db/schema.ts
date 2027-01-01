@@ -1153,6 +1153,13 @@ export const MIGRATIONS: readonly Migration[] = [
       ALTER TABLE threads ADD COLUMN pinned_pod_id TEXT;
     `,
   },
+  {
+    version: 21,
+    name: "count stalled starts separately from handovers",
+    sql: `
+      ALTER TABLE agent_runs ADD COLUMN stalls INTEGER NOT NULL DEFAULT 0;
+    `,
+  },
 ];
 
 export const LATEST_SCHEMA_VERSION = MIGRATIONS[MIGRATIONS.length - 1]?.version ?? 0;

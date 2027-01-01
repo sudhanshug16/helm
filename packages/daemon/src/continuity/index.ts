@@ -378,7 +378,7 @@ export class RunContinuity {
     const last = this.records.get(run.id)?.snapshot() ?? this.deps.store.load(run.id);
     const checkpoint = last?.epoch === run.epoch ? last : undefined;
     logger.info("turn starts again from its last step", { area: "continuity", runId: run.id, epoch, steps: checkpoint?.steps.length ?? 0 });
-    core.moveRun(run.id, { podId: core.podId, epoch }, () => postEarlierPart(core, run, checkpoint));
+    core.moveRun(run.id, { podId: core.podId, epoch, progressed: madeProgress(checkpoint) }, () => postEarlierPart(core, run, checkpoint));
   }
 
   /** The last turn of this chat before `run` (default: before a new one) that some pod works on, or will. */
@@ -458,7 +458,7 @@ export class RunContinuity {
     const to = thread.pinnedPodId ?? this.first(thread);
     const off = `"${this.deps.podName}" runs no agents (Settings, Pods & Mesh)`;
     if (to === core.podId) throw new Error(thread.pinnedPodId ? `${off}, and this chat is kept on it. Choose another computer under "Run on".` : `${off}, and no other computer can take this.`);
-    core.moveRun(run.id, { podId: to, epoch: run.epoch + 1 });
+    core.moveRun(run.id, { podId: to, epoch: run.epoch + 1, progressed: true });
     return false;
   }
 
@@ -486,7 +486,7 @@ export class RunContinuity {
     this.records.delete(run.id);
     this.deps.store.drop(run.id);
     this.deps.logger.info("a turn waits for the computer it came from", { area: "continuity", runId: run.id, podId });
-    this.deps.core.moveRun(run.id, { podId, epoch: run.epoch + 1, stays: true });
+    this.deps.core.moveRun(run.id, { podId, epoch: run.epoch + 1, stays: true, progressed: true });
     return true;
   }
 
@@ -1166,7 +1166,7 @@ export class RunContinuity {
       // Silent for long, it sends nothing any more.
       this.behind.set(run.id, { files: word?.unsent ?? [], until: word?.leaving ? this.now + FILES_WAIT_MS : 0 });
       logger.info("going on with a turn of another computer", { area: "continuity", runId: run.id, from: from.podId, epoch, steps: checkpoint?.steps.length ?? 0 });
-      core.moveRun(run.id, { podId: core.podId, epoch }, () => postEarlierPart(core, run, checkpoint));
+      core.moveRun(run.id, { podId: core.podId, epoch, progressed: madeProgress(checkpoint) }, () => postEarlierPart(core, run, checkpoint));
     });
   }
 
@@ -1201,4 +1201,12 @@ export class RunContinuity {
     }
     return 0;
   }
+}
+
+/** Whether a start finished at least one tool step, so moving it does not count as a stall. */
+function madeProgress(checkpoint: RunCheckpoint | undefined): boolean {
+  if (!checkpoint) return false;
+  return checkpoint.base > 0 || checkpoint.steps.some((step) =>
+    step.kind === "tool" && step.call.status !== "running" && step.call.status !== "pending",
+  );
 }

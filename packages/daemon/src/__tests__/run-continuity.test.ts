@@ -1,5 +1,5 @@
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
-import { ACP_DEFAULT_ALLOWED_TOOLS, helmAgentTemplate, MAX_RUN_EPOCH, newId, type AgentRun, type HelmStreamEvent, type MessageId, type ModelConfig, type PodId, type RunCheckpoint, type ThreadMessage } from "@helm/protocol";
+import { ACP_DEFAULT_ALLOWED_TOOLS, helmAgentTemplate, MAX_RUN_STALLS, newId, type AgentRun, type HelmStreamEvent, type MessageId, type ModelConfig, type PodId, type RunCheckpoint, type ThreadMessage } from "@helm/protocol";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -907,7 +907,7 @@ describe("a helmd that is started again", () => {
     await until(() => runOn(next, later)?.status === "completed");
   }, 20_000);
 
-  test("gives up on a turn that was started too often", async () => {
+  test("gives up on a turn that was started too often without progress", async () => {
     const dataDir = dir();
     const first = await pod("laptop", { dataDir, script: toolThenText });
     slowTool(first, []);
@@ -916,9 +916,9 @@ describe("a helmd that is started again", () => {
     const { core } = first.daemon;
     running.splice(running.indexOf(first), 1);
     first.daemon.runtime.stop();
-    for (let epoch = 2; epoch <= MAX_RUN_EPOCH; epoch++) core.moveRun(runId, { podId: core.podId, epoch });
+    for (let i = 1; i <= MAX_RUN_STALLS; i++) core.moveRun(runId, { podId: core.podId, epoch: 1 + i });
     await first.daemon.stop({ restarting: true });
-    // The helmd that was working on the last one died.
+    // The helmd that was working on the last one died before its tool finished.
     const db = await pod("laptop", { dataDir, script: toolThenText });
     slowTool(db, []);
     await until(() => runOn(db, runId)?.status === "running");
