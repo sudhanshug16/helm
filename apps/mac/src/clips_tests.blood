@@ -45,6 +45,9 @@ priv fn event(app: helm.App, more: str) -> str { "{\"id\":${helm.quote(app.clips
 priv const OPENED: str = ",\"w\":1670,\"h\":1080,\"area\":{\"x\":0,\"y\":0,\"w\":1728,\"h\":1117}"
 priv fn jobs(mut app: helm.App, kind: str) -> Vec<str> { let out: Vec<str> = []; for j in app.take_jobs() { if j.kind == kind { out.push(j.data.clone()) } }; out }
 
+/// What was begun of what follows once a clip is sent.
+priv fn steps(mut app: helm.App) -> Vec<str> { let out: Vec<str> = []; for j in jobs(mut app, "follow") { let s: Step = std.json.decode<Step>(j) ?? Step {}; out.push("${s.what} ${s.id}") }; out }
+
 /// The panel is open and shows what there is.
 priv fn with_panel(dir: str) -> helm.App needs { helm.Quick, Recorder } {
     let app = an_app(dir)
@@ -404,6 +407,67 @@ test "quitting saves and sends first" {
             assert app.clips.phase == .Idle
         }
         gone(dir)
+    }
+}
+
+test "the link of a clip waits for no transcript, and a new clip for none that was left over" {
+    provide { std.sys.Host, helm.Mac, helm.Natives, helm.Core.Live } {
+        let dir = temp()
+        provide { Pretend(dir) } {
+            let app = an_app(dir)
+            for s in [Spool { id: "old", created: "2027-01-01T11:00:00Z", clip: "clp_old", status: "uploaded", hub: true, transcript: true }, Spool { id: "older", created: "2027-01-01T10:00:00Z", clip: "clp_older", status: "uploaded", hub: true },
+                Spool { id: "new", clip: "clp_new", hub: true, transcript: true }] {
+                helm.Mac.private_file("${folder(app.config, s.id)}/raw.mp4")
+                std.sys.write_text("${folder(app.config, s.id)}/raw.mp4", "v")?
+                write_spool(app.config, s)?
+            }
+            tell(mut app, "link", "up")
+            // Both at once, and only one of a kind.
+            assert steps(mut app) == ["transcript old", "hub old"]
+            app.clips.sends[0].fresh = true
+            tell(mut app, "send", std.json.encode(Sent { id: "new", ok: true, helmd: true, sound: true }))
+            assert steps(mut app).is_empty()
+            // The transcript is still being made.
+            tell(mut app, "follow", std.json.encode(Step { id: "old", what: "hub", done: true }))
+            assert steps(mut app) == ["hub new"]
+            let _ = did(dir)
+            tell(mut app, "follow", std.json.encode(Step { id: "new", what: "hub", fresh: true, done: true, link: "https://hub/c", say: "Uploaded" }))
+            assert did(dir) == "copy https://hub/c"
+            assert steps(mut app) == ["hub older"]
+            let s = read_spool(app.config, "new") ?? Spool {}
+            assert !s.hub && s.transcript
+            tell(mut app, "follow", std.json.encode(Step { id: "old", what: "transcript", done: true }))
+            assert steps(mut app) == ["transcript new"]
+        }
+        gone(dir)
+    }
+}
+
+test "nothing is sent to a program that isn't helmd, whatever it says" {
+    provide { std.sys.Host, helm.Mac, helm.Natives, helm.Core.Live, http.LiteralLookup, tls.Disabled } {
+        provide { http.ClientFetch(helm.HTTP) } {
+            let dir = temp()
+            // This test has the port itself, and isn't called helmd.
+            let other = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            defer { let _: Option<()> = try std.sys.Net.close(move other) }
+            std.sys.Net.set_nonblocking(other, true)?
+            let c = helm.Config { bundle: "dev.helm.mac.test", home: dir.clone(), data: "$dir/helmd", own: "$dir/app", port: std.sys.Net.local_port(other)? }
+            helm.Mac.private_file("${c.data}/credentials.json")
+            std.sys.write_text("${c.data}/credentials.json", "{\"ownerToken\":\"made-up\"}")?
+            helm.Mac.private_file("${folder(c, "a")}/raw.webm")
+            std.sys.write_text("${folder(c, "a")}/raw.webm", "video")?
+            write_spool(c, Spool { id: "a", mime: "video/webm" })?
+            assert helm.helmd.holder(c.port).is_some()
+            let sent = send(c, "a")
+            assert !sent.ok && !sent.helmd && !sent.error.is_empty()
+            // Asked again once helmd is back.
+            for again in [false, true] { assert !follow(c, Step { id: "a", clip: "clp_a", what: "transcript", again }).done }
+            assert !download(c, "clp_a", "$dir/out").is_empty()
+            // Nobody even called.
+            let called = try { let fd = std.sys.Net.accept_nonblocking(other)?; std.sys.Net.close(move fd)?; true } catch { std.sys.IoError { .. } => false }
+            assert !called
+            gone(dir)
+        }
     }
 }
 

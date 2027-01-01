@@ -33,7 +33,7 @@ engine          Blood. The only one that starts, watches and stops helmd (src/en
 link            Blood. The WebSocket to helmd by which Helm's pages reach the app (src/socket.blood, src/link.blood)
 feed            Blood. The WebSocket with helmd's events (src/socket.blood, src/feed.blood)
 3 quick threads Blood. Requests and programs that are over in seconds: Quit's question, settings, the word before the Mac sleeps
-4 long threads  Blood. What may take minutes: sound that becomes words, a download
+5 long threads  Blood. What may take minutes: sound that becomes words, a download
 ```
 
 Everything the core hears comes through one queue, in one order: a press in the menu, a key, helmd's news, the result of slow
@@ -206,7 +206,8 @@ macOS asks a person for it. Nothing is only in `apps/desktop/electron` any more.
 - A port taken by another program, or by something that doesn't answer: nothing is started, the menu says so, and the port is
   taken as soon as it is free. macOS says who has it, for programs of the same person.
 - A program that only says what helmd says is another program, too. helmd's owner token goes out only while every program on the
-  port is called `helmd` or was started by this app (`helm.helmd.token`). It goes by the name: another program of the same person
+  port is called `helmd` or was started by this app (`helm.helmd.token`), and without a token nothing else is sent there either:
+  no recording, picture, question or sound. It goes by the name: another program of the same person
   that is called `helmd` too would get it. A helmd run from a checkout as `bun …` isn't used.
 - Ended by itself: started again after 2, 4, 8 … 60 seconds. More than 3 starts within a minute count as "keeps stopping".
 - Up, but without `/app/` (a helmd from elsewhere or of another version) or not letting the app in within 20 seconds: "Another
@@ -327,14 +328,15 @@ What it says is decided in `src/setup_view.blood`, what happens in `src/setup.bl
   mostly. In the last five minutes the pill counts down, then the recording ends and is sent.
 - Quit saves and sends first (`app.hold`). A closed window, Stop Sharing or a full disk ends and saves.
 - Discard and Restart note it in `meta.json` at once; the files go when the recorder has let go of them, or at the next start.
-- Sends to `/api/clips/upload` with an id of its own, so twice makes one; then transcript and Hub; what is left over is sent when
+- Sends to `/api/clips/upload` with an id of its own, so twice makes one; then transcript and Hub at once, so the link waits for no
+  words. A second clip's link waits for the one before it, where Electron's app uploads both together. What is left over is sent when
   helmd is back, and every 5 minutes. The menu counts what isn't sent and opens its folder. What Electron's app left in the same
   folder is sent too.
 - `clips.export`: reads the clip from helmd by id, asks where in its own dialog. macOS itself copies and trims an MP4; everything
   with WebM needs ffmpeg.
 - `recorder.open` only shows the panel.
 - Not as in Electron's: the microphone is recorded as it is, without Chromium's echo and noise removal.
-- `HELM_CLIPS_PRETEND=1` lets a test build record pictures and a tone it makes itself: `try.ts clip clipcrash clipquit clipsend clipfull`.
+- `HELM_CLIPS_PRETEND=1` lets a test build record pictures and a tone it makes itself: `try.ts clip clipcrash clipquit clipsend clipfull cliplink`.
 
 ### search (`search-panel.ts`, `src/lib/search-*.ts`, `SearchPanel.tsx`): done, not tried with a real Ardia
 

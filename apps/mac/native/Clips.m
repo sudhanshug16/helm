@@ -721,5 +721,9 @@ void helm_clips_place(const uint8_t *json, size_t length) { @autoreleasepool {
 
 void helm_clips_copy(const uint8_t *text, size_t length) { @autoreleasepool {
     NSString *what = HelmText(text, length);
-    HelmMain(^{ [NSPasteboard.generalPasteboard clearContents]; [NSPasteboard.generalPasteboard setString:what forType:NSPasteboardTypeString]; });
+    HelmMain(^{
+        NSPasteboard *board = HelmClipsPretend() ? [NSPasteboard pasteboardWithName:@"dev.helm.mac.test"] : NSPasteboard.generalPasteboard;
+        [board clearContents];
+        [board setString:what forType:NSPasteboardTypeString];
+    });
 }}

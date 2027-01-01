@@ -185,7 +185,7 @@ priv fn run(config: Config) needs { All } fails { std.sys.IoError } {
     // Two kinds, so that what takes minutes never holds up a small question.
     let threads: Vec<std.sys.Thread<()>> = []
     for _ in 0..3 { threads.push(start_slow(config, jobs)) }
-    for _ in 0..4 { threads.push(start_slow(config, long)) }
+    for _ in 0..5 { threads.push(start_slow(config, long)) }
     let core = start("helm core", Ways { config: config.clone(), engine: orders.sink(), link: link_out.sink(), feed: feed_out.sink(), link_waker: move link_waker, feed_waker: move feed_waker, jobs: jobs.sink(), long: long.sink() }, { move w =>
         core(move w)
     })

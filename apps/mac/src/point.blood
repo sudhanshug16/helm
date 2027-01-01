@@ -800,7 +800,8 @@ priv const CALL_MS: u64 = 30_000
 
 priv fn rpc(config: helm.Config, method: str, params: str, ms: u64) -> Result<str, Refused> needs { http.Client, helm.helmd.Native, std.sys.Fs } {
     let body = "{\"id\":\"app\",\"method\":${helm.quote(method)},\"params\":$params}"
-    let got = helm.helmd.send(config.port, "/api/rpc", helm.helmd.token(config), body, ms) catch {
+    let .Some(token) = helm.helmd.token(config) else { return .Err(Refused { why: "Helm's engine didn't answer.", unclear: false }) }
+    let got = helm.helmd.send(config.port, "/api/rpc", token, body, ms) catch {
         e => return .Err(Refused { why: "Helm's engine didn't answer.", unclear: e != .Refused })
     }
     let c = std.json.Cursor.new(got.body)
@@ -866,7 +867,8 @@ priv fn upload(config: helm.Config, j: Sending) -> Option<str> needs { http.Clie
     let most = http.ClientTimeout { connect_ms: 5000, headers_ms: 20_000, idle_ms: 20_000, total_ms: 20_000 }
     let req = http.ClientRequest.post("http://127.0.0.1:${config.port}/api/attachments/upload").with_bytes_body(std.bytes.Bytes.into_vec(move body)).with_timeout(most)
     let req = (move req).with_header("content-type", "multipart/form-data; boundary=$edge") catch { _ => return .None }
-    let req = (move req).with_bearer(helm.helmd.token(config)) catch { _ => return .None }
+    let .Some(token) = helm.helmd.token(config) else { return .None }
+    let req = (move req).with_bearer(token) catch { _ => return .None }
     let got = http.Client.execute(req) catch { _ => return .None }
     if got.status != 201 { return .None }
     let text = got.text() catch { _ => return .None }

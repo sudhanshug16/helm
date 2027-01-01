@@ -50,8 +50,7 @@ pub fn run(move w: Wire) needs { helm.socket.Needs } {
     let wait = FIRST_WAIT_MS
     let place = Place {}
     loop {
-        let token = helm.helmd.token(config)
-        if !token.is_empty() {
+        if helm.helmd.token(config) is .Some(token) {
             let was_in = false
             let stop = talk(which, config, token, out, mut poller, mut place, mut was_in)
             helm.Core.post(which.name(), "down", "")

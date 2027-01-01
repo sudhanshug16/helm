@@ -44,8 +44,7 @@ pub fn send(port: u16, path: str, token: str, body: str, timeout_ms: u64) -> Ans
 /// One of helmd's calls: its `result` as JSON, or what went wrong.
 pub fn rpc(config: helm.Config, method: str, params: str, timeout_ms: u64) -> Result<str, str> needs { http.Client, std.sys.Fs, Native } {
     let body = "{\"id\":\"app\",\"method\":${helm.quote(method)},\"params\":$params}"
-    let token = token(config)
-    if token.is_empty() { return .Err("Helm's engine didn't answer.") }
+    let .Some(token) = token(config) else { return .Err("Helm's engine didn't answer.") }
     let got = send(config.port, "/api/rpc", token, body, timeout_ms) catch { _ => return .Err("Helm's engine didn't answer.") }
     let c = std.json.Cursor.new(got.body)
     if (try c.get_field("result")) is .Ok(.Some(result)) { return .Ok(raw(result)) }
@@ -60,14 +59,23 @@ pub fn raw(c: std.json.Cursor) -> str {
 }
 
 /// helmd's owner token, for the one request that follows. It opens everything helmd has, so it is given out only while helmd has
-/// the port: another program could take that first, and say what helmd says at `/health`. Read each time: helmd makes it at its
-/// first start. Empty when there is none. Never logged.
-pub fn token(config: helm.Config) -> str needs { std.sys.Fs, Native } { token_for(config, holder(config.port)) }
-pub fn token_for(config: helm.Config, who: Option<Holder>) -> str needs { std.sys.Fs } {
-    let .Some(h) = who else { return "" }
-    if !h.trusted { return "" }
-    let text = std.sys.Fs.read_text("${config.data}/credentials.json") catch { _ => return "" }
-    std.json.Cursor.new(text).str_or("ownerToken", "") ?? ""
+/// the port: another program could take that first, and say what helmd says at `/health`. Without a token nothing else may be sent
+/// there either, no recording, picture or question: it would go to that program. Read each time: helmd makes it at its first
+/// start. Never logged.
+pub fn token(config: helm.Config) -> Option<str> needs { std.sys.Fs, Native } { token_for(config, holder(config.port)) }
+pub fn token_for(config: helm.Config, who: Option<Holder>) -> Option<str> needs { std.sys.Fs } {
+    let .Some(h) = who else { return .None }
+    if !h.trusted { return .None }
+    let text = std.sys.Fs.read_text("${config.data}/credentials.json") catch { _ => return .None }
+    let token = std.json.Cursor.new(text).str_or("ownerToken", "") ?? ""
+    if token.is_empty() { .None } else { .Some(token) }
+}
+
+/// Whether helmd itself has the port and answers.
+pub fn is_there(config: helm.Config) -> bool needs { http.Client, std.sys.Fs, Native } {
+    if token(config).is_none() { return false }
+    let a = send(config.port, "/health", "", "", 1000) catch { _ => return false }
+    is_health(a)
 }
 
 /// Whether `body` is what helmd says at `/health`.

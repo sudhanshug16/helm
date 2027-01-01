@@ -180,7 +180,7 @@ pub struct Sent {
     pub id: str = ""
     pub ok: bool = false
     pub error: str = ""
-    /// helmd answered at all.
+    /// helmd is there.
     pub helmd: bool = false
     /// The clip has the microphone's sound, so it can have a transcript.
     pub sound: bool = false
@@ -277,7 +277,9 @@ priv fn send(c: helm.Config, id: str) -> Sent needs { helm.Quick, http.Client, s
     let picture = size_of("$dir/thumb.png")
     if picture > 0 { parts.push(Part { name: "thumb", file: "thumb.png", mime: "image/png", path: "$dir/thumb.png", size: picture }) }
     let from = std.sys.Clock.now()
-    let got = upload(c.port, helm.helmd.token(c), parts, STALL_MS) catch { _ => return Sent { id: id.clone(), helmd: is_there(c), error: "The pod stopped responding during the upload." } }
+    // Nobody is there, or another program. The recording goes out when helmd is back.
+    let .Some(token) = helm.helmd.token(c) else { return Sent { id: id.clone(), error: "Helm’s engine isn’t running." } }
+    let got = upload(c.port, token, parts, STALL_MS) catch { _ => return Sent { id: id.clone(), helmd: helm.helmd.is_there(c), error: "The pod stopped responding during the upload." } }
     if got.status < 200 || got.status >= 300 {
         helm.log.error(c, "clips", "upload refused", "{\"spool\":${helm.quote(id)},\"status\":${got.status}}")
         return Sent { id: id.clone(), helmd: true, error: refusal(got) }
@@ -309,11 +311,6 @@ pub fn refusal(a: helm.helmd.Answer) -> str {
     let why = std.json.Cursor.new(a.body).str_or("error", "") catch { std.json.Bad { .. } => "" }
     let more = if why.is_empty() { helm.cut(a.body.trim(), 300) } else { why }
     if more.is_empty() { "Pod upload failed (${a.status})" } else { "Pod upload failed (${a.status}): $more" }
-}
-
-pub fn is_there(c: helm.Config) -> bool needs { http.Client } {
-    let a = helm.helmd.send(c.port, "/health", "", "", 1000) catch { _ => return false }
-    helm.helmd.is_health(a)
 }
 
 pub struct Part {
@@ -484,7 +481,7 @@ pub struct Step {
 priv fn follow(c: helm.Config, step: Step) -> Step needs { http.Client, std.sys.Fs, helm.helmd.Native } {
     let out = step.clone()
     // One that was deleted needs nothing more.
-    if step.again && !helm.helmd.rpc(c, "clips.get", "{\"id\":${helm.quote(step.clip)}}", 10_000).is_ok() { out.done = is_there(c); return out }
+    if step.again && !helm.helmd.rpc(c, "clips.get", "{\"id\":${helm.quote(step.clip)}}", 10_000).is_ok() { out.done = helm.helmd.is_there(c); return out }
     let params = "{\"id\":${helm.quote(step.clip)}}"
     let method = if step.what == "hub" { "clips.publishToHub" } else { "clips.transcribe" }
     match helm.helmd.rpc(c, method, params, 660_000) {
@@ -498,7 +495,7 @@ priv fn follow(c: helm.Config, step: Step) -> Step needs { http.Client, std.sys.
         }
         .Err(why) => {
             // One that was stopped meanwhile is asked again later.
-            out.done = is_there(c)
+            out.done = helm.helmd.is_there(c)
             if step.what == "hub" { out.say = "Hub upload failed (clip is still saved on your pod): $why" }
         }
     }
@@ -612,14 +609,14 @@ priv fn export(c: helm.Config, e: Export) -> str needs { helm.Quick, http.Client
 
 priv const PIECE: u64 = 8_388_608
 priv fn download(c: helm.Config, id: str, path: str) -> str needs { http.Client, std.sys.Fs, helm.helmd.Native } {
-    let token = helm.helmd.token(c)
     let file = std.sys.Fs.open(path, .Truncate) catch { std.sys.IoError { .. } => return "the disk could not be written" }
     defer std.sys.Fs.close_quiet(move file)
     let at = 0u64
     loop {
+        let .Some(token) = helm.helmd.token(c) else { return "Helm’s engine isn’t running" }
         let req = http.ClientRequest.get("http://127.0.0.1:${c.port}/clips/$id/video").with_max_response_bytes(PIECE * 2)
         let req = (move req).with_header("Range", "bytes=$at-${at + PIECE - 1}") catch { _ => return "the clip could not be read" }
-        let req = if token.is_empty() { move req } else { (move req).with_bearer(token) catch { _ => return "the clip could not be read" } }
+        let req = (move req).with_bearer(token) catch { _ => return "the clip could not be read" }
         let got = http.Client.execute(req) catch { _ => return "the clip could not be read" }
         if got.status != 206 { return "the clip could not be read (${got.status})" }
         let size = whole_size(got.header("content-range") ?? "")

@@ -176,7 +176,8 @@ pub struct State {
     priv sends: Vec<Sending> = []
     priv sending: bool = false
     priv steps: Vec<Step> = []
-    priv stepping: bool = false
+    /// What is done right now of `steps`, by its `what`.
+    priv stepping: Vec<str> = []
     /// How many that were left over have been sent, and not said yet.
     priv late: u64 = 0
     priv unsent: u64 = 0
@@ -782,16 +783,19 @@ fn recover(mut app: helm.App) needs { helm.Quick, Recorder } {
     pump(mut app)
 }
 
-/// One recording and one step at a time: the third slow thread stays free for others.
+/// One recording, one transcript and one link at a time, each without waiting for the others: a link is wanted at once, and
+/// words can take minutes. Two of the long threads stay free for what else there is.
 priv fn pump(mut app: helm.App) needs { helm.Quick, Recorder } {
     if !app.clips.sending && app.clips.sends.len() > 0 {
         app.clips.sending = true
         let id = app.clips.sends[0].id.clone()
         app.work_long("clips", "send", id)
     }
-    if !app.clips.stepping && app.clips.steps.len() > 0 {
-        app.clips.stepping = true
-        let step = std.json.encode(app.clips.steps[0])
+    for what in STEPS {
+        if app.clips.stepping.contains(what) { continue }
+        let i = app.clips.steps.find_index { x => x.what == what } ?? { continue }
+        app.clips.stepping.push(what.clone())
+        let step = std.json.encode(app.clips.steps[i])
         app.work_long("clips", "follow", step)
     }
     recount(mut app)
@@ -830,17 +834,22 @@ fn sent(mut app: helm.App, r: Sent) needs { helm.Quick, Recorder } {
     settle(mut app)
 }
 
-/// `again`: asked for before, and cut off. The clip may be deleted by now.
+/// What can follow once a clip is sent. Neither needs the other.
+priv const STEPS: [str; 2] = ["transcript", "hub"]
+
+/// `fresh`: just recorded, so it goes before what was left over. `again`: asked for before, and cut off. The clip may be deleted by now.
 priv fn plan_steps(mut app: helm.App, s: Spool, fresh: bool, again: bool) {
-    for what in ["transcript", "hub"] {
+    for what in STEPS {
         if !(if what == "hub" { s.hub } else { s.transcript }) { continue }
         if app.clips.steps.any({ x => x.id == s.id && x.what == what }) { continue }
-        app.clips.steps.push(Step { id: s.id.clone(), clip: s.clip.clone(), what: what.clone(), fresh, again })
+        let step = Step { id: s.id.clone(), clip: s.clip.clone(), what: what.clone(), fresh, again }
+        let most = app.clips.steps.len()
+        let _: Option<()> = try app.clips.steps.insert(if fresh { app.clips.steps.find_index { x => !x.fresh } ?? most } else { most }, step)
     }
 }
 
 fn followed(mut app: helm.App, r: Step) needs { helm.Quick, Recorder } {
-    app.clips.stepping = false
+    app.clips.stepping.retain { x => x != r.what }
     app.clips.steps.retain { x => !(x.id == r.id && x.what == r.what) }
     if r.done {
         if read_spool(app.config, r.id) is .Some(found) {

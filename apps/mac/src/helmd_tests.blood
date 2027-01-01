@@ -22,9 +22,9 @@ test "only helmd gets the owner's token" {
         std.sys.Fs.make_dir_all("/h")?
         std.sys.write_text("/h/credentials.json", "{\"ownerToken\":\"made-up\"}")?
         let c = helm.Config { data: "/h", port: 4342 }
-        assert token_for(c, read_holders("7 no /a/helmd\n")) == "made-up"
-        for other in ["7 no /a/node\n", "7 no /a/helmd\n8 no /a/node\n"] { assert token_for(c, read_holders(other)) == "" }
+        assert token_for(c, read_holders("7 no /a/helmd\n")) == .Some("made-up")
+        for other in ["7 no /a/node\n", "7 no /a/helmd\n8 no /a/node\n"] { assert token_for(c, read_holders(other)).is_none() }
         // Another person's program, which macOS doesn't show.
-        assert token_for(c, .None) == ""
+        assert token_for(c, .None).is_none()
     }
 }

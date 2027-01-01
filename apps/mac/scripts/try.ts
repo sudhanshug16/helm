@@ -126,14 +126,17 @@ Bun.serve({
     if (pathname === "/api/clips/upload") {
       const seen = process.env.HELM_DATA_DIR + "/uploads", n = (await Bun.file(seen).exists() ? await Bun.file(seen).text() : "").length;
       await Bun.write(seen, "x".repeat(n + 1));
-      if (n === 0) return Response.json({ error: "This pod's disk is almost full." }, { status: 507 });
-      if (n === 1) { await request.body.getReader().read(); process.exit(4); }
+      if (how === "clips" && n === 0) return Response.json({ error: "This pod's disk is almost full." }, { status: 507 });
+      if (how === "clips" && n === 1) { await request.body.getReader().read(); process.exit(4); }
       const form = await request.formData();
       await Bun.write(process.env.HELM_DATA_DIR + "/got", form.get("video").size + " " + JSON.parse(form.get("meta")).id);
       return Response.json({ clip: { id: "clp_1" } });
     }
     const { method, params } = await request.json();
     heard(method);
+    if (how === "writes slowly" && method === "hub.status") return Response.json({ result: { connected: true } });
+    if (how === "writes slowly" && method === "clips.transcribe") { await Bun.sleep(6000); heard("the words are there"); return Response.json({ result: {} }); }
+    if (method === "clips.publishToHub") return Response.json({ result: { clip: { title: "A clip", hubShare: { watchUrl: "https://hub.example/" + params.id } } } });
     if (method === "threads.search" && !params.query.includes("harbour")) return Response.json({ result: { items: [] } });
     if (method === "tasks.list" && params.query) return Response.json({ result: { items: [] } });
     if (how === "news" && lists[method]) return Response.json({ result: lists[method] });
@@ -326,9 +329,9 @@ const spools = () => {
     .map((id) => ({ ...JSON.parse(read(join(dir, id, "meta.json"))) as { id: string; status: string; clipId: string; durationMs: number; width: number }, dir: join(dir, id) }));
 };
 /** Presses Record in the panel. The pictures and the tone are the app's own: macOS is asked for nothing. */
-async function record(mode: "both" | "screen" | "camera"): Promise<void> {
+async function record(mode: "both" | "screen" | "camera", transcript = false): Promise<void> {
   say("clips", "menu", "record");
-  for (const [id, value] of [["mode", mode], ["countdown", "0"], ["transcript", ""]]) say("clips", "pick", JSON.stringify({ id, value }));
+  for (const [id, value] of [["mode", mode], ["countdown", "0"], ["transcript", transcript ? "1" : ""]]) say("clips", "pick", JSON.stringify({ id, value }));
   await wait(800);
   say("clips", "record");
   await until("it records", () => menu().includes("Stop Recording") && spools().some((spool) => spool.status === "recording"));
@@ -510,6 +513,21 @@ const parts: Record<string, () => Promise<void>> = {
     await until("it is sent once helmd is back", () => existsSync(join(data(), "got")), 60_000);
     check("it was made again only once", statSync(video).ino === first.ino);
   },
+  /** The link on the Hub is on the clipboard (one of the test's own) while the words of that clip, and of the one before, are still being written down. */
+  async cliplink() {
+    env.HELM_CLIPS_PRETEND = "1";
+    pretend("writes slowly");
+    await until("Helm runs", () => log().some((line) => line.msg === "engine" && line.data?.state === "ready"));
+    for (const n of [0, 1]) {
+      await record("screen", true);
+      await wait(1500);
+      say("clips", "key");
+      await until("it is known as sent", () => spools().filter((spool) => spool.status === "uploaded").length === n + 1);
+      await until("its link is copied", () => spools().some((spool) => clipboard() === `https://hub.example/${spool.clipId}`) && heard().filter((line) => line === "clips.publishToHub").length === n + 1, 2000);
+      check(`before the words (${heard()})`, heard().includes("clips.transcribe") && !heard().includes("the words are there"));
+    }
+    await until("both have their words", () => heard().filter((line) => line === "the words are there").length === 2, 15_000);
+  },
   /** Quit while it records: the clip is saved and sent first. */
   async clipquit() {
     env.HELM_CLIPS_PRETEND = "1";
@@ -546,10 +564,16 @@ const parts: Record<string, () => Promise<void>> = {
     } finally { other.close(); }
     await until("Helm takes the port", healthy);
   },
-  /** The same with one that says what helmd says. It never hears the owner's token. */
+  /** The same with one that says what helmd says. It never hears the owner's token, and never gets a recording or anything else. */
   async poser() {
     prepare();
+    env.HELM_CLIPS_PRETEND = "1";
     writeFileSync(join(data(), "credentials.json"), JSON.stringify({ ownerToken: "made-up" }));
+    // Sent before, and its words are still missing.
+    const old = join(own(), "clips/spools/spool_old");
+    mkdirSync(old, { recursive: true });
+    writeFileSync(join(old, "raw.mp4"), "video");
+    writeFileSync(join(old, "meta.json"), JSON.stringify({ id: "spool_old", createdAt: "2026-12-30T10:00:00Z", status: "uploaded", autoTranscribe: true, clipId: "clp_01JAAAAAAAAAAAAAAAAAAAAAAA" }));
     const asked: string[] = [];
     const poser = Bun.serve({ port: PORT, hostname: "127.0.0.1", async fetch(request) {
       asked.push(`${new URL(request.url).pathname} ${JSON.stringify([...request.headers])} ${await request.text()}`);
@@ -559,12 +583,22 @@ const parts: Record<string, () => Promise<void>> = {
       open();
       await until("the menu says so", () => menu()[0] === "Helm can’t start");
       say("power", "sleep"); say("power", "wake"); say("dictation", "link", "up"); say("updates", "look");
-      await wait(4000);
+      await record("screen");
+      await wait(2500);
+      say("clips", "key");
+      await until("the clip stays here", () => log().some((line) => line.msg === "a recording was not sent"));
+      await until("the person is told", () => /saved on this computer. It goes to Clips as soon as/.test(noticed()?.body ?? ""));
+      say("clips", "link", "up");
+      say("clips", "place", JSON.stringify({ id: "clp_01JAAAAAAAAAAAAAAAAAAAAAAA", format: "mp4", mime: "video/mp4", path: join(room, "out.mp4") }));
+      await until("no export either", () => log().some((line) => line.msg === "export failed"));
+      await wait(2000);
+      check(`nothing counts as done (${JSON.stringify(spools())})`, spools().every((spool) => spool.id === "spool_old" ? (spool as any).autoTranscribe : spool.status === "error") && spools().length === 2);
       check("nothing was started", !helmdPid());
       check(`only looks (${asked})`, asked.length && asked.every((one) => one.startsWith("/health ")) && !asked.some((one) => one.includes("made-up")));
     } finally { await poser.stop(true); }
     await until("Helm takes the port", healthy);
     await until("and its link", () => log().some((line) => line.msg === "engine" && line.data?.state === "ready"));
+    await until("the clip is sent", async () => (await rpc("clips.list", {})).clips?.length === 1 && spools().every((spool) => spool.status === "uploaded"));
   },
   /** The same with one that never answers. */
   async silent() {

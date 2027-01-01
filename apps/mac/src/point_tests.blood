@@ -462,3 +462,26 @@ test "the screen with the pointer, and the one with most of a window" {
     assert nearest(l, 9000.0, 100.0).bounds.x == 0.0
     assert most_on(l, Rect { x: -300.0, y: 0.0, width: 400.0, height: 300.0 }).bounds.x == -1920.0
 }
+
+test "no question and no picture goes to a program that isn't helmd" {
+    provide { std.sys.Host, helm.Mac, helm.Natives, helm.Core.Live, http.LiteralLookup, tls.Disabled } {
+        provide { http.ClientFetch(helm.HTTP) } {
+            let dir = "/tmp/helm-point-test-${std.sys.Clock.wall().ns}"
+            // This test has the port itself, and isn't called helmd.
+            let other = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+            defer { let _: Option<()> = try std.sys.Net.close(move other) }
+            std.sys.Net.set_nonblocking(other, true)?
+            let c = helm.Config { bundle: "dev.helm.mac.test", home: dir.clone(), data: dir.clone(), own: dir.clone(), port: std.sys.Net.local_port(other)? }
+            helm.Mac.private_file("$dir/credentials.json")
+            std.sys.write_text("$dir/credentials.json", "{\"ownerToken\":\"made-up\"}")?
+            std.sys.write_text("$dir/a.png", "picture")?
+            let j = Sending { session: "s", message: "msg_1", stored: "What is this?", local: "What is this?", picture: Picture { path: "$dir/a.png" }, picture_name: "a.png" }
+            assert upload(c, j).is_none()
+            assert deliver(c, j).error == "Helm's engine didn't answer."
+            // Nobody even called.
+            let called = try { let fd = std.sys.Net.accept_nonblocking(other)?; std.sys.Net.close(move fd)?; true } catch { std.sys.IoError { .. } => false }
+            assert !called
+            std.sys.Fs.remove_tree(dir)?
+        }
+    }
+}
