@@ -2,8 +2,6 @@ import type { MiddlewareHandler } from "hono";
 
 /** What a route may read into memory unless it says otherwise. Same as Bun's own default. */
 export const DEFAULT_MAX_BODY_BYTES = 128 * 1024 * 1024;
-/** Webhook bodies are read before their signature can be checked. GitHub, the largest sender, stops at 25 MB. */
-export const MAX_WEBHOOK_BODY_BYTES = 32 * 1024 * 1024;
 
 /**
  * Refuses a request body over `limitFor(path)` (`Infinity`: the route checks by itself) with 413: at once when its length is declared, otherwise as

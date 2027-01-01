@@ -5,6 +5,7 @@ import type { HelmDaemon } from "../server";
 import { modelForTurn } from "../agents/default-agent";
 import { toolJsonSchema } from "../agents/tool-registry";
 import { automationSummary } from "../agents/automation-tools";
+import { dispatchTask } from "../triggers/board";
 import { TriggerMethods } from "../triggers/rpc";
 import { MeshPeerError } from "../mesh/sync-manager";
 import { McpOAuthError } from "../tools/mcp-oauth";
@@ -43,7 +44,7 @@ const localOnly = (ctx: DaemonRpcContext): void => {
  */
 export const DaemonMethods = {
   ...TriggerMethods,
-  "board.dispatch": system(DaemonSystemMethods["board.dispatch"], (p, d) => d.bus.dispatchBoardTask(p.taskId, p.body, p.requestId)),
+  "board.dispatch": system(DaemonSystemMethods["board.dispatch"], (p, d) => dispatchTask(d.core, p)),
   "system.update_status": system(DaemonSystemMethods["system.update_status"], (_p, d) => d.updates.status()),
   "system.update_check": system(DaemonSystemMethods["system.update_check"], (_p, d) => d.updates.check()),
   "system.update_apply": system(DaemonSystemMethods["system.update_apply"], (p, d, ctx) => d.updates.apply(p, ctx.updateClientId)),

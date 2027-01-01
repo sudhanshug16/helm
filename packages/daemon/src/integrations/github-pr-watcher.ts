@@ -13,11 +13,13 @@ import {
   type Task,
   type TaskPRInfo,
   type TaskStatus,
+  type ThreadId,
   type ThreadLink,
 } from "@helm/protocol";
 import { parseCodexReviewState } from "../events/connectors/github";
 import { redactSecrets } from "../hub/client";
 import type { SecretStore } from "../secrets";
+import type { TriggerEvent, TriggerEvents } from "../triggers/events";
 import { errorMessage, type Logger } from "../util/log";
 
 type Raw = Record<string, unknown>;
@@ -97,6 +99,8 @@ export type GithubPrInboundEvent =
 
 export interface DeliverGithubPrEventsOptions {
   core: HelmCore;
+  /** Tells the linked chats. */
+  chats: Pick<TriggerEvents, "tell" | "told">;
   events: readonly GithubPrInboundEvent[];
   config?: GithubIntegrationConfig;
   selfLogin?: string;
@@ -104,8 +108,6 @@ export interface DeliverGithubPrEventsOptions {
   logger?: Logger;
   /** The chat links this is for, when not all of them. */
   only?: (link: ThreadLink) => boolean;
-  /** Keep links and tasks up to date, but post nothing: another computer of this person does. */
-  quiet?: boolean;
 }
 
 export interface DeliverGithubPrEventsResult {
@@ -113,7 +115,8 @@ export interface DeliverGithubPrEventsResult {
   merged: number;
   shippedTaskIds: string[];
   updatedLinkIds: string[];
-  notifiedThreadIds: string[];
+  /** The chats that have the message, also those that had it before. */
+  notifiedThreadIds: ThreadId[];
   runIds: string[];
 }
 
@@ -135,7 +138,9 @@ export interface GithubPrWatcherOptions {
   env?: NodeJS.ProcessEnv;
   fetch?: typeof fetch;
   logger?: Logger;
-  isAnchor?: () => boolean;
+  chats: DeliverGithubPrEventsOptions["chats"];
+  /** Whether this pod polls. */
+  leads: () => boolean;
   /** Reviewer login used to detect automated `codex-review-state:v1` markers. */
   reviewerLogin?: () => string | undefined;
   /** Override GitHub REST API base URL (tests). */
@@ -303,7 +308,7 @@ function clipBody(body: string): string {
   return `${trimmed.slice(0, MAX_BODY_CHARS)}…`;
 }
 
-function formatGithubPrMessage(ev: Exclude<GithubPrInboundEvent, { kind: "pr_state" }>): string {
+function formatGithubPrMessage(ev: ChatEvent): string {
   const ref = `${ev.repo}#${ev.prNumber}`;
   const urlLine = ev.url ? `\n\n${ev.url}` : "";
 
@@ -327,6 +332,24 @@ function formatGithubPrMessage(ev: Exclude<GithubPrInboundEvent, { kind: "pr_sta
   const bodyText = clipBody(ev.body);
   return `GitHub PR review (${state}) on ${ref} by @${ev.author}${bodyText ? `:\n\n${bodyText}` : "."}${urlLine}`;
 }
+
+type ChatEvent = Exclude<GithubPrInboundEvent, { kind: "pr_state" }>;
+
+const CHAT_TOPICS: Record<ChatEvent["kind"], string> = {
+  issue_comment: "github.issue_comment.created", review_comment: "github.pull_request_review_comment.created",
+  review: "github.pull_request_review.submitted", pr_merged: "github.pull_request.merged",
+};
+
+/** The same for one that came as a webhook and one that was polled, on every computer. */
+function chatEvent(core: HelmCore, ev: ChatEvent): TriggerEvent {
+  const at = ev.kind === "review" ? ev.submittedAt : ev.kind === "pr_merged" ? ev.mergedAt : ev.createdAt;
+  return {
+    key: chatKey(ev.key), topic: CHAT_TOPICS[ev.kind], about: ev.repo, at: at ?? core.clock().toISOString(),
+    author: { type: "system", id: "github-pr-watcher", name: "GitHub" }, text: formatGithubPrMessage(ev),
+  };
+}
+
+const chatKey = (key: string): string => `github:${key}`;
 
 function tasksForPrCaseInsensitive(core: HelmCore, repo: string, prNumber: number): Task[] {
   const repoLower = repo.toLowerCase();
@@ -369,17 +392,14 @@ export function shipTaskOnMerge(core: HelmCore, taskId: string, prNumber: number
 }
 
 /**
- * Shared canonical delivery pipeline for GitHub PR events across:
- * 1. Helm Hub durable webhooks (`HubEventRouter` -> `GithubConnector.handleParsedEvent`)
- * 2. Direct pod webhooks (`POST /api/webhooks/github` -> `GithubConnector.handleParsedEvent`)
- * 3. Optional pod-side REST polling (`GithubPrWatcher.pollNow`)
+ * What happens on pull requests, for the chats and tasks that are linked to them, from the webhooks of the owner's Hub
+ * (`GithubConnector.handleEvent`) and from polling (`GithubPrWatcher.pollNow`).
  *
- * All three share pod-local `thread_link_watch_state.seen_ids_json` (`ic:<id>`, `rc:<id>`,
- * `rv:<id>`, `pr_merged:<number>`) so overlapping webhook + polling deliveries never double-fire.
- * Every agent wake goes through `core.sendToThread(...)` -> canonical `AgentRuntime`.
+ * Both name a comment, a review or a merge by the same key, so a chat is told once, whichever way it came and whichever
+ * computer heard it.
  */
 export function deliverGithubPrEvents(opts: DeliverGithubPrEventsOptions): DeliverGithubPrEventsResult {
-  const { core, logger } = opts;
+  const { core, chats, logger } = opts;
   const config = opts.config ?? getGithubIntegrationConfig(core);
   const ignoredLogins = new Set(config.ignoreLogins.map((l) => l.trim().toLowerCase()).filter(Boolean));
   const selfLoginLower = config.ignoreSelf ? opts.selfLogin?.trim().toLowerCase() : undefined;
@@ -387,10 +407,20 @@ export function deliverGithubPrEvents(opts: DeliverGithubPrEventsOptions): Deliv
 
   const shippedTaskIds = new Set<string>();
   const updatedLinkIds = new Set<string>();
-  const notifiedThreadIds = new Set<string>();
+  const notifiedThreadIds = new Set<ThreadId>();
   const runIds: string[] = [];
   let delivered = 0;
   let merged = 0;
+
+  const has = (link: ThreadLink, ev: ChatEvent) => core.threadLinks.hasSeen(link.id, ev.key) || chats.told(link, chatKey(ev.key));
+  /** When it throws, the event is not done: it comes again, and the chats that have it are not told twice. */
+  const tell = (link: ThreadLink, ev: ChatEvent, wake: boolean) => {
+    const runId = chats.tell(link, chatEvent(core, ev), wake);
+    core.threadLinks.markSeen(link.id, [ev.key]);
+    delivered++;
+    notifiedThreadIds.add(link.threadId);
+    if (runId) runIds.push(runId);
+  };
 
   const filterScope = (links: ThreadLink[]): ThreadLink[] =>
     opts.only ? links.filter(opts.only) : links;
@@ -438,6 +468,12 @@ export function deliverGithubPrEvents(opts: DeliverGithubPrEventsOptions): Deliv
         };
       });
 
+      // Before the link says that it is merged, after which nobody tells it, and before the task ships, which puts side chats away.
+      for (const { link, wasWatched, wasActiveThread } of snapshots) {
+        if (has(link, ev)) notifiedThreadIds.add(link.threadId);
+        else if (wasWatched && wasActiveThread) tell(link, ev, config.wakeOnMerge);
+      }
+
       for (const { link } of snapshots) {
         try {
           core.updateThreadLink(link.id, {
@@ -461,35 +497,6 @@ export function deliverGithubPrEvents(opts: DeliverGithubPrEventsOptions): Deliv
           logger?.warn("could not mark github_pr thread link merged", {
             area: "github",
             linkId: link.id,
-            error: errorMessage(e),
-          });
-        }
-      }
-
-      // Notify active watched linked threads BEFORE `moveTaskStatus(..., "shipped")` can
-      // auto-archive side chats (`threads.reply` rejects archived threads).
-      for (const { link, wasWatched, wasActiveThread } of snapshots) {
-        if (opts.quiet || !wasWatched || !wasActiveThread) continue;
-        if (core.threadLinks.hasSeen(link.id, ev.key)) continue;
-        try {
-          const wake = Boolean(config.wakeOnMerge && core.getDefaultRoleId());
-          const sent = core.sendToThread(link.threadId, {
-            authorType: "system",
-            authorId: "github-pr-watcher",
-            authorName: "GitHub",
-            delivery: "followup",
-            wake,
-            content: formatGithubPrMessage(ev),
-          });
-          core.threadLinks.markSeen(link.id, [ev.key]);
-          delivered++;
-          notifiedThreadIds.add(link.threadId);
-          if (sent.runId) runIds.push(sent.runId);
-        } catch (e) {
-          logger?.warn("could not deliver GitHub PR merge notification", {
-            area: "github",
-            linkId: link.id,
-            threadId: link.threadId,
             error: errorMessage(e),
           });
         }
@@ -548,14 +555,17 @@ export function deliverGithubPrEvents(opts: DeliverGithubPrEventsOptions): Deliv
     }
 
     const watchedLinks = filterScope(core.threadLinks.findWatchedByKind("github_pr", externalId));
-    if (opts.quiet || !watchedLinks.length) continue;
+    if (!watchedLinks.length) continue;
 
     const isSelfOrIgnored =
       Boolean(selfLoginLower && authorLower === selfLoginLower) ||
       Boolean(authorLower && ignoredLogins.has(authorLower));
 
     for (const link of watchedLinks) {
-      if (core.threadLinks.hasSeen(link.id, ev.key)) continue;
+      if (has(link, ev)) {
+        notifiedThreadIds.add(link.threadId);
+        continue;
+      }
       if (isSelfOrIgnored) {
         core.threadLinks.markSeen(link.id, [ev.key]);
         continue;
@@ -568,29 +578,7 @@ export function deliverGithubPrEvents(opts: DeliverGithubPrEventsOptions): Deliv
           // best-effort metadata sync
         }
       }
-      try {
-        const wake = Boolean(config.autoWake && core.getDefaultRoleId());
-        const sent = core.sendToThread(link.threadId, {
-          authorType: "system",
-          authorId: "github-pr-watcher",
-          authorName: "GitHub",
-          delivery: "followup",
-          wake,
-          content: formatGithubPrMessage(ev),
-        });
-        core.threadLinks.markSeen(link.id, [ev.key]);
-        delivered++;
-        notifiedThreadIds.add(link.threadId);
-        if (sent.runId) runIds.push(sent.runId);
-      } catch (e) {
-        logger?.warn("could not deliver GitHub PR event to thread", {
-          area: "github",
-          linkId: link.id,
-          threadId: link.threadId,
-          key: ev.key,
-          error: errorMessage(e),
-        });
-      }
+      tell(link, ev, config.autoWake);
     }
   }
 
@@ -643,12 +631,8 @@ async function defaultReadGhToken(env: NodeJS.ProcessEnv): Promise<string | unde
 }
 
 /**
- * First-party GitHub PR integration & optional pod-side fallback poller.
- *
- * Primary path is Helm Hub durable webhooks (`HubEventRouter` -> `GithubConnector.handleParsedEvent`
- * -> `deliverGithubPrEvents`). When a repo doesn't have webhooks configured yet, this watcher can
- * optionally poll watched `github_pr` links via a PAT, `GITHUB_TOKEN`/`GH_TOKEN`, or local `gh` CLI.
- * Both paths share `thread_link_watch_state.seen_ids_json` so events never double-fire.
+ * The owner's GitHub account, and polling for the pull requests that chats are linked to, where a repository has no
+ * webhook: with a PAT, `GITHUB_TOKEN`/`GH_TOKEN`, or the login of the local `gh`.
  */
 export class GithubPrWatcher {
   private readonly fetchImpl: typeof fetch;
@@ -805,21 +789,14 @@ export class GithubPrWatcher {
     };
   }
 
-  /** Deliver a parsed webhook payload through the shared `deliverGithubPrEvents` pipeline. */
-  deliverWebhook(eventName: string, payload: Raw, delivery?: string, opts: Pick<DeliverGithubPrEventsOptions, "only" | "quiet"> = {}): DeliverGithubPrEventsResult {
-    const events = extractGithubPrEventsFromWebhook(eventName, payload, delivery);
-    if (!events.length) {
-      return { delivered: 0, merged: 0, shippedTaskIds: [], updatedLinkIds: [], notifiedThreadIds: [], runIds: [] };
-    }
-    return deliverGithubPrEvents({
-      core: this.deps.core,
-      events,
-      config: this.getConfig(),
-      selfLogin: this.cachedLogin,
-      reviewerLogin: this.deps.reviewerLogin?.(),
-      logger: this.deps.logger,
-      ...opts,
-    });
+  /** `only`: the links it is for. */
+  deliverWebhook(eventName: string, payload: Raw, delivery: string, only: (link: ThreadLink) => boolean): DeliverGithubPrEventsResult {
+    return this.deliver(extractGithubPrEventsFromWebhook(eventName, payload, delivery), this.getConfig(), only);
+  }
+
+  private deliver(events: readonly GithubPrInboundEvent[], config: GithubIntegrationConfig, only: (link: ThreadLink) => boolean): DeliverGithubPrEventsResult {
+    const { core, chats, logger, reviewerLogin } = this.deps;
+    return deliverGithubPrEvents({ core, chats, events, config, selfLogin: this.cachedLogin, reviewerLogin: reviewerLogin?.(), logger, only });
   }
 
   /** Trigger an immediate poll across all watched `github_pr` links (or a single `linkId`). */
@@ -990,15 +967,7 @@ export class GithubPrWatcher {
           });
         }
 
-        const res = deliverGithubPrEvents({
-          core: this.deps.core,
-          events,
-          config,
-          selfLogin: this.cachedLogin,
-          reviewerLogin: this.deps.reviewerLogin?.(),
-          logger: this.deps.logger,
-          only: (l) => l.id === link.id,
-        });
+        const res = this.deliver(events, config, (l) => l.id === link.id);
         delivered += res.delivered;
         this.deps.core.threadLinks.markSeen(link.id, [], {
           cursor: nowIso,
@@ -1048,7 +1017,7 @@ export class GithubPrWatcher {
     const config = this.getConfig();
     if (!config.enabled) return;
     this.pollTimer = setInterval(() => {
-      if (this.deps.isAnchor && !this.deps.isAnchor()) return;
+      if (!this.deps.leads()) return;
       void this.pollNow().catch(() => undefined);
     }, config.pollIntervalSec * 1000);
     (this.pollTimer as { unref?: () => void }).unref?.();

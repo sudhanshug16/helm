@@ -1,27 +1,23 @@
 import type { HelmCore } from "@helm/core";
 import { TASK_KEY_REGEX, type CiStatus, type ConnectorConfig, type Task, type TaskPRInfo, type TaskStatus } from "@helm/protocol";
-import { hmacSha256Hex, safeEqual } from "../../util/crypto";
-import type { SecretStore } from "../../secrets";
-import type { Logger } from "../../util/log";
-import {
-  deliverGithubPrEvents,
-  extractGithubPrEventsFromWebhook,
-  getGithubIntegrationConfig,
-  shipTaskOnMerge,
-  type DeliverGithubPrEventsOptions,
-  type DeliverGithubPrEventsResult,
-} from "../../integrations/github-pr-watcher";
-import type { BusIngestResult, EventBus } from "../bus";
-import { configString, connectorSecret, publishConnectorStatus } from "./config";
+import { getGithubIntegrationConfig, shipTaskOnMerge, type GithubPrWatcher } from "../../integrations/github-pr-watcher";
+import { linkedBy, type TriggerEvents } from "../../triggers/events";
+import { errorMessage, type Logger } from "../../util/log";
+import { configString, publishConnectorStatus, seedConnector } from "./config";
 
 type Raw = Record<string, unknown>;
 
 const OPEN_STATUSES = ["backlog", "working", "needs_decision", "blocked", "in_review", "parked", "ready"] as const satisfies readonly TaskStatus[];
 
-export interface GithubWebhookResult {
-  status: number;
-  body: Record<string, unknown>;
-  prDelivery?: DeliverGithubPrEventsResult;
+/** What one of the owner's GitHub webhooks took in. */
+export interface GithubWebhookEvent {
+  /** GitHub's own word for it, as in `pull_request`. */
+  name: string;
+  /** The Hub's, as in `github.pull_request.merged`. */
+  topic: string;
+  delivery: string;
+  receivedAt: string;
+  payload: Raw;
 }
 
 export interface CodexReviewState {
@@ -94,30 +90,21 @@ function checkKey(kind: "check_suite" | "check_run" | "workflow_run", run: Raw):
 }
 
 /**
- * GitHub webhook connector: `X-Hub-Signature-256` HMAC verification,
- * `X-GitHub-Delivery` dedupe, and zero-LLM task maintenance — linking PRs to
- * tasks by `T-N` key, tracking head SHA / CI status / automated review
- * cleanliness on `task.pr`, and shipping the task when its PR merges. The
- * normalized event then flows through the bus for any routing rules.
+ * What happens on GitHub, from the webhooks of the owner's Hub: keeps tasks and links up to date without a model (linking
+ * PRs to tasks by their `T-N` key, head, CI and automated review on `task.pr`, shipping a task when its PR merges), tells
+ * the chats that are linked to the PR, and starts triggers.
  */
 export class GithubConnector {
-  private current?: { id: string; secret?: string };
-
   constructor(
     private readonly opts: {
       core: HelmCore;
-      bus: EventBus;
+      events: TriggerEvents;
+      prs: Pick<GithubPrWatcher, "deliverWebhook">;
       logger: Logger;
-      secrets: SecretStore;
-      webhookSecret?: string;
       reviewerLogin?: string;
-      /** Optional shared PR event delivery pipeline (wired to `GithubPrWatcher.deliverWebhook`). */
-      deliverPrWebhook?: (eventName: string, payload: Raw, delivery: string, opts: Pick<DeliverGithubPrEventsOptions, "only" | "quiet">) => DeliverGithubPrEventsResult;
     },
   ) {
-    if (!opts.core.events.hasConnectorKind("github")) {
-      opts.bus.ensureConnector("github", "GitHub", { webhookSecret: "env:GITHUB_WEBHOOK_SECRET" });
-    }
+    seedConnector(opts.core, "github");
   }
 
   get connector(): ConnectorConfig | undefined {
@@ -129,135 +116,32 @@ export class GithubConnector {
     return (connector && configString(connector, "reviewerLogin")) ?? this.opts.reviewerLogin;
   }
 
-  private secret(connector: ConnectorConfig | undefined): string | undefined {
-    if (connector?.enabled) {
-      return connectorSecret(connector, "webhookSecret", this.opts.secrets, this.opts.webhookSecret);
-    }
-  }
-
+  /** Events of GitHub have come in, here or on another computer. */
   get configured(): boolean {
-    return !!this.secret(this.connector);
+    return this.connector?.status === "connected";
   }
 
-  reload(): void {
+  /** Once it returns, what follows from the event is stored. The same one again changes nothing. */
+  handleEvent({ name, topic, delivery, receivedAt, payload }: GithubWebhookEvent): void {
+    const { core, events, prs } = this.opts;
     const connector = this.connector;
-    const secret = this.secret(connector);
-    if (connector && (this.current?.id !== connector.id || this.current.secret !== secret)) {
-      publishConnectorStatus(this.opts.core, connector, connector.enabled ? "disconnected" : "disabled");
-    }
-    this.current = connector ? { id: connector.id, secret } : undefined;
-  }
-
-  stop(): void {
-    const connector = this.connector;
-    if (connector?.enabled) publishConnectorStatus(this.opts.core, connector, "disconnected");
-    this.current = undefined;
-  }
-
-  verify(rawBody: string, signature: string | null, secret = this.secret(this.connector)): boolean {
-    if (!secret || !signature) return false;
-    return safeEqual(`sha256=${hmacSha256Hex(secret, rawBody)}`, signature);
-  }
-
-  handle(rawBody: string, headers: Headers): GithubWebhookResult {
-    const connector = this.connector;
-    const secret = this.secret(connector);
-    if (!connector || !secret) return { status: 503, body: { error: "github webhook is disabled or missing a secret" } };
-    if (!this.verify(rawBody, headers.get("x-hub-signature-256"), secret)) return { status: 401, body: { error: "invalid signature" } };
-    const kind = headers.get("x-github-event") ?? "unknown";
-    const delivery = headers.get("x-github-delivery") ?? "";
-    if (!delivery) return { status: 400, body: { error: "missing X-GitHub-Delivery" } };
-    let payload: Raw;
-    try {
-      payload = JSON.parse(rawBody) as Raw;
-    } catch {
-      publishConnectorStatus(this.opts.core, connector, "error", "Invalid GitHub webhook JSON");
-      return { status: 400, body: { error: "invalid json" } };
-    }
-    publishConnectorStatus(this.opts.core, connector, "connected");
-    return this.handleParsedEvent(kind, delivery, payload);
-  }
-
-  /**
-   * Canonical GitHub event processing shared by direct pod webhooks (`POST /api/webhooks/github`)
-   * and Helm Hub durable webhook relay (`HubEventRouter`). Does not require a local webhook secret
-   * (Hub verifies signatures at ingress).
-   *
-   * `quiet`: this computer only brings its tasks and links up to date. Another one of this person's tells the chats and
-   * runs the routing rules.
-   */
-  handleParsedEvent(kind: string, delivery: string, payload: Raw, opts: Pick<DeliverGithubPrEventsOptions, "only" | "quiet"> = {}): GithubWebhookResult {
-    const eventName = kind.trim().toLowerCase() || "unknown";
-    if (eventName === "ping") return { status: 200, body: { ok: true, pong: true } };
-
-    const connector = this.connector ?? this.opts.bus.ensureConnector("github", "GitHub");
+    if (connector?.enabled) publishConnectorStatus(core, connector, "connected");
     const repo = String(((payload.repository ?? {}) as Raw).full_name ?? "");
-    const sender = (payload.sender ?? {}) as Raw;
-    const summary = this.summarize(eventName, payload);
-    const prNumber = (payload.pull_request as Raw | undefined)?.number;
-    const issueNumber = (payload.issue as Raw | undefined)?.number;
-    const dedupeKey = delivery || `${eventName}:${repo}:${String(prNumber ?? issueNumber ?? "")}:${crypto.randomUUID()}`;
-    const result: BusIngestResult | undefined = opts.quiet ? undefined : this.opts.bus.ingest({
-      source: "github",
-      connectorId: connector.id,
-      dedupeKey,
-      actorId: String(sender.login ?? ""),
-      actorName: String(sender.login ?? ""),
-      isOwner: false,
-      channelOrRepo: repo,
-      summary,
-      payload: { event: eventName, action: payload.action, delivery: dedupeKey, number: prNumber ?? issueNumber, prNumber, issueNumber },
-    });
-    if (result?.duplicate) return { status: 200, body: { ok: true, duplicate: true, eventId: result.event.id } };
-
-    const reviewer = (configString(connector, "reviewerLogin") ?? this.opts.reviewerLogin)?.trim().toLowerCase();
-    const isPrMerged =
-      eventName === "pull_request" &&
-      String(payload.action ?? "").toLowerCase() === "closed" &&
-      (payload.pull_request as Raw | undefined)?.merged === true;
-
-    const deliverPr = (): DeliverGithubPrEventsResult => {
-      if (this.opts.deliverPrWebhook) {
-        return this.opts.deliverPrWebhook(eventName, payload, dedupeKey, opts);
-      }
-      const events = extractGithubPrEventsFromWebhook(eventName, payload, dedupeKey);
-      if (!events.length) {
-        return { delivered: 0, merged: 0, shippedTaskIds: [], updatedLinkIds: [], notifiedThreadIds: [], runIds: [] };
-      }
-      return deliverGithubPrEvents({
-        core: this.opts.core,
-        events,
-        reviewerLogin: reviewer,
-        logger: this.opts.logger,
-        ...opts,
-      });
-    };
-
-    // On PR merge, deliver to `thread_links` BEFORE `applyToTasks` so active linked side chats are
-    // snapshotted and notified before `moveTaskStatus(..., "shipped")` auto-archives them.
-    let prDelivery: DeliverGithubPrEventsResult;
-    let updatedTasks: string[];
-    if (isPrMerged) {
-      prDelivery = deliverPr();
-      updatedTasks = this.applyToTasks(eventName, payload, repo, reviewer);
-    } else {
-      updatedTasks = this.applyToTasks(eventName, payload, repo, reviewer);
-      prDelivery = deliverPr();
-    }
-    const mergedUpdatedTasks = [...new Set([...updatedTasks, ...prDelivery.shippedTaskIds])];
-    return {
-      status: 200,
-      body: {
-        ok: true,
-        duplicate: false,
-        eventId: result?.event.id,
-        routed: result?.event.status,
-        runId: result?.runId,
-        updatedTasks: mergedUpdatedTasks,
-        ...(prDelivery.delivered ? { delivered: prDelivery.delivered } : {}),
-      },
-      prDelivery,
-    };
+    const sender = String(((payload.sender ?? {}) as Raw).login ?? "");
+    const pr = (payload.pull_request ?? {}) as Raw;
+    const tasks = () => this.applyToTasks(name, payload, repo, this.reviewerLogin?.trim().toLowerCase());
+    const chats = () => prs.deliverWebhook(name, payload, delivery, linkedBy(receivedAt));
+    // A merge ships the task, and that puts its chats away. They are told first.
+    const merged = name === "pull_request" && payload.action === "closed" && pr.merged === true;
+    if (!merged) tasks();
+    const { notifiedThreadIds } = chats();
+    if (merged) tasks();
+    const about = (payload.comment ?? payload.review ?? payload.pull_request ?? payload.issue ?? {}) as Raw;
+    events.offer({
+      key: `github:${delivery}`, topic, about: repo, at: receivedAt,
+      author: { type: "team_member", id: sender || "github", name: sender || "GitHub" },
+      text: `[github ${repo}] ${this.summarize(name, payload)}${typeof about.html_url === "string" ? `\n\n${about.html_url}` : ""}`,
+    }, new Set(notifiedThreadIds));
   }
 
   private summarize(kind: string, p: Raw): string {
@@ -400,7 +284,7 @@ export class GithubConnector {
         }
       }
     } catch (e) {
-      this.opts.logger.warn("github task update failed", { error: (e as Error).message });
+      this.opts.logger.warn("github task update failed", { error: errorMessage(e) });
     }
     return [...touched];
   }

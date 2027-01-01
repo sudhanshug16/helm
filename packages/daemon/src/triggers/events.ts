@@ -1,6 +1,6 @@
-import type { HelmCore } from "@helm/core";
-import type { RunId, ThreadId, ThreadLink } from "@helm/protocol";
-import type { Logger } from "../util/log";
+import { eventKey, sourceId, type HelmCore } from "@helm/core";
+import { matchesEvent, NOBODY, SLACK_MENTIONS_TRIGGER_ID, SLACK_TRIGGER_ID, type RunId, type ThreadId, type ThreadLink, type Trigger } from "@helm/protocol";
+import { errorMessage, type Logger } from "../util/log";
 import type { Desk } from "./desk";
 
 /** Something that happened, whoever heard of it. */
@@ -20,17 +20,73 @@ export interface TriggerEvent {
   causedBy?: RunId;
 }
 
+/** What happens in Helm itself starts at most this many turns of one trigger within an hour, so that no circle goes on for long. */
+const HELM_TURNS_AN_HOUR = 6;
+const fromHelm = (topic: string | undefined): boolean => !!topic?.startsWith("helm.");
+
+/** A chat gets what came after it was linked, and not what waited at the Hub since before. */
+export const linkedBy = (at: string) => (link: ThreadLink): boolean => Date.parse(link.createdAt) <= Date.parse(at) + 60_000;
+
 /** The one way in for events. */
 export class TriggerEvents {
   constructor(protected readonly deps: { core: HelmCore; desk: Desk; logger: Logger }) {}
 
-  /** Start every trigger that waits for it. `notIn`: chats that were told already because they are linked. */
-  offer(_event: TriggerEvent, _notIn?: ReadonlySet<ThreadId>): RunId[] {
-    return [];
+  /**
+   * Start every trigger that waits for it. `notIn`: chats that were told already because they are linked. When one trigger
+   * fails the others start all the same, and then it throws: offer it again, those that started do not start twice.
+   */
+  offer(event: TriggerEvent, notIn?: ReadonlySet<ThreadId>): RunId[] {
+    const { core, logger } = this.deps;
+    if (fromHelm(event.topic) && event.causedBy && core.startedByHelm(event.causedBy)) return [];
+    const started: RunId[] = [];
+    let failed: { error: unknown } | undefined;
+    for (const trigger of core.listTriggers()) {
+      if (!trigger.enabled || notIn?.has(trigger.threadId) || Date.parse(event.at) < Date.parse(trigger.since) || !matchesEvent(trigger.when, event)) continue;
+      try {
+        if (fromHelm(event.topic) && this.tooMany(trigger)) {
+          logger.warn("a trigger started too many turns in an hour; this event starts none", { trigger: trigger.id, topic: event.topic });
+          continue;
+        }
+        const run = this.start(trigger.threadId, eventKey(trigger.id, event.key), event, { triggerId: trigger.id });
+        if (run) started.push(run);
+      } catch (error) {
+        logger.warn("an event could not start a trigger", { trigger: trigger.id, topic: event.topic, error: errorMessage(error) });
+        failed ??= { error };
+      }
+    }
+    if (failed) throw failed.error;
+    return started;
   }
 
-  /** For a linked chat: the same message and turn, without a trigger. */
-  tell(_link: ThreadLink, _event: TriggerEvent, _wake?: boolean): RunId | undefined {
-    return undefined;
+  /** For a linked chat: the same message and turn, without a trigger. `wake` false, or no Helm here: only the message. */
+  tell(link: ThreadLink, event: TriggerEvent, wake = true): RunId | undefined {
+    return this.start(link.threadId, linkKey(link, event.key), event, { wake: wake && !!this.deps.core.getDefaultRoleId() });
+  }
+
+  /** The linked chat has it, from this computer or another one. */
+  told(link: ThreadLink, key: string): boolean {
+    return !!this.deps.core.threads.getMessage(sourceId("message", linkKey(link, key)));
+  }
+
+  /** The chats of the two triggers that only pass Slack messages on to Helm: not when a linked chat has the message. */
+  slackChats(): ThreadId[] {
+    return [SLACK_TRIGGER_ID, SLACK_MENTIONS_TRIGGER_ID].flatMap((id) => this.deps.core.getTrigger(id)?.threadId ?? []);
+  }
+
+  private start(threadId: ThreadId, key: string, { author, text, topic }: TriggerEvent, more: { triggerId?: Trigger["id"]; wake?: boolean }): RunId | undefined {
+    const { core, desk } = this.deps;
+    return core.startOnce({
+      threadId, key, topic, ...(desk.hubSetUp() && { podId: NOBODY }), ...more,
+      message: { content: text, authorType: author.type, authorId: author.id, authorName: author.name },
+    })?.id;
+  }
+
+  private tooMany({ id }: Trigger): boolean {
+    const { core } = this.deps;
+    const hour = new Date(core.clock().getTime() - 3_600_000).toISOString();
+    const { n } = core.db.get<{ n: number }>("SELECT COUNT(*) AS n FROM agent_runs WHERE trigger_id = ? AND created_at > ? AND topic LIKE 'helm.%'", id, hour)!;
+    return n >= HELM_TURNS_AN_HOUR;
   }
 }
+
+const linkKey = (link: ThreadLink, key: string): string => `${link.id}:${key}`;

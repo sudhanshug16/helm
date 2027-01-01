@@ -1,10 +1,8 @@
-import { DEFAULT_MAIN_AGENT_ID } from "@helm/protocol";
+import { DEFAULT_MAIN_AGENT_ID, SLACK_TRIGGER_ID } from "@helm/protocol";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import type { LlmRequest, MockTurn } from "../llm/router";
-import { hmacSha256Hex } from "../util/crypto";
 import { cleanupDirs, openStream, startDaemon, type TestDaemon } from "./helpers";
 
-const SLACK_SECRET = "slack-secret";
 let t: TestDaemon;
 let slackApi: ReturnType<typeof Bun.serve>;
 const posted: { channel: string; text: string; thread_ts?: string; auth: string | null }[] = [];
@@ -30,19 +28,12 @@ function supportScript(req: LlmRequest): MockTurn {
   return { text: r.isError ? `Could not complete: ${r.content}` : "Done — the customer has been updated." };
 }
 
+/** A message in C-SUPPORT, and the turn that it starts. */
 const slack = (user: string, text: string, ts: string) => {
-  const body = JSON.stringify({
-    type: "event_callback",
-    event_id: `Ev-${ts}`,
-    authorizations: [{ user_id: "UHELM", is_bot: true }],
-    event: { type: "message", user, text, channel: "C-SUPPORT", ts },
+  t.daemon.slack.handleEnvelope({
+    type: "event_callback", authorizations: [{ user_id: "UHELM", is_bot: true }], event: { type: "message", user, text, channel: "C-SUPPORT", ts },
   });
-  const now = String(Math.floor(Date.now() / 1000));
-  return fetch(`${t.url}/api/webhooks/slack`, {
-    method: "POST",
-    headers: { "x-slack-request-timestamp": now, "x-slack-signature": `v0=${hmacSha256Hex(SLACK_SECRET, `v0:${now}:${body}`)}`, "content-type": "application/json" },
-    body,
-  }).then((r) => r.json() as Promise<any>);
+  return t.daemon.core.runs.list({ triggerId: SLACK_TRIGGER_ID, limit: 1 }).items[0]!;
 };
 
 beforeAll(async () => {
@@ -61,7 +52,7 @@ beforeAll(async () => {
     coreOptions: { seedDefaults: true },
     script: supportScript,
     config: {
-      slack: { signingSecret: SLACK_SECRET, botToken: "xoxb-test", apiBaseUrl: `http://127.0.0.1:${slackApi.port}/api`, ownerUserId: "UOWNER", botUserId: "UHELM" },
+      slack: { botToken: "xoxb-test", apiBaseUrl: `http://127.0.0.1:${slackApi.port}/api`, ownerUserId: "UOWNER", botUserId: "UHELM" },
     },
   });
 });
@@ -79,7 +70,6 @@ describe("collaborative request → post → ship → auto-archive; habits steer
 
     const { roles } = await t.rpc("agents.list");
     const support = roles[0]; // Helm, the one agent
-    await t.rpc("routing.rules.upsert", { rule: { name: "support", source: "slack", matchPattern: "C-SUPPORT:**", targetRoleId: support.id, action: "wake_role" } });
 
     // A task in "ready" with a linked side chat that should auto-archive when it lands.
     const { task } = await t.rpc("tasks.create", { title: "Login bug for ACME", status: "working", ownerRoleId: support.id });
@@ -88,9 +78,8 @@ describe("collaborative request → post → ship → auto-archive; habits steer
     expect(side.autoArchiveOnTaskLand).toBe(true);
 
     // 1. A teammate asks in Slack. No mechanical approval pause: the agent posts and ships.
-    const ev = await slack("UTEAM", "Please tell ACME we're on it and ship T-1", "1700000001.000001");
-    expect(ev.runId).toMatch(/^run_/);
-    const done = await t.daemon.runtime.waitForRun(ev.runId);
+    const ev = slack("UTEAM", "Please tell ACME we're on it and ship T-1", "1700000001.000001");
+    const done = await t.daemon.runtime.waitForRun(ev.id);
     expect(done.status).toBe("completed");
     expect(posted.length).toBe(1);
     expect(posted[0]).toMatchObject({ channel: "C-SUPPORT", text: "We're on it and shipping the fix.", auth: "Bearer xoxb-test" });
@@ -110,16 +99,16 @@ describe("collaborative request → post → ship → auto-archive; habits steer
 
     // 2. The owner adds a plain-English habit; it is in the very next turn's prompt and the agent checks in first.
     const { habit } = await t.rpc("habits.upsert", { contextSummary: CHECK_IN_HABIT });
-    const ev2 = await slack("UOTHER", "Post an update too", "1700000003.000001");
-    const done2 = await t.daemon.runtime.waitForRun(ev2.runId);
+    const ev2 = slack("UOTHER", "Post an update too", "1700000003.000001");
+    const done2 = await t.daemon.runtime.waitForRun(ev2.id);
     expect(done2.status).toBe("completed");
     expect(posted.length).toBe(1);
     expect(t.daemon.core.threads.transcript(done2.threadId).at(-1)!.content).toContain("Should I post");
 
     // 3. Deleting the habit takes effect on the next turn too.
     await t.rpc("habits.delete", { id: habit.id });
-    const ev3 = await slack("UTEAM", "Can you update them again?", "1700000004.000001");
-    expect((await t.daemon.runtime.waitForRun(ev3.runId)).status).toBe("completed");
+    const ev3 = slack("UTEAM", "Can you update them again?", "1700000004.000001");
+    expect((await t.daemon.runtime.waitForRun(ev3.id)).status).toBe("completed");
     expect(posted.length).toBe(2);
     stream.close();
   });

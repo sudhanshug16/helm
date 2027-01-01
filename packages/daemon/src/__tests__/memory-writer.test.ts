@@ -34,7 +34,7 @@ function harness(
   planner: Planner,
   settleMs = 20,
   maxWaitMs?: number,
-  resolveSlackUsers?: (ids: readonly string[], teamId?: string) => Promise<Map<string, string>>,
+  resolveSlackUsers?: (ids: readonly string[]) => Promise<Map<string, string>>,
 ) {
   const core = new HelmCore({ seedDefaults: true });
   const calls: CompleteInput<unknown>[] = [];
@@ -260,7 +260,7 @@ describe("atomic applier", () => {
   });
 });
 
-describe("debounce, cursor, events", () => {
+describe("debounce and cursor", () => {
   test("per-thread settle timer coalesces bursts; cursor makes later passes incremental", async () => {
     const h = harness(() => create("Standup time", "Standup moved to 10:30"), 40);
     try {
@@ -320,22 +320,13 @@ describe("debounce, cursor, events", () => {
     }
   });
 
-  test("inbound events become event evidence; system_internal threads are ignored", async () => {
+  test("hidden chats are ignored", async () => {
     const h = harness(() => create("Acme escalation", "Acme reported checkout failures", [1]));
     try {
-      h.writer.start();
-      const r = h.core.ingestEvent({ source: "slack", connectorId: "conn_01J00000000000000000000000" as never, dedupeKey: "e1", actorName: "Dana", channelOrRepo: "#support", summary: "Acme says checkout fails for EU cards" });
-      expect(h.writer.pending()).toContain("events");
-      const out = await h.writer.flushEvents();
-      expect(out.status).toBe("applied");
-      const [m] = h.core.matters.list().items;
-      const ev = h.core.matters.require(m!.id).events[0]!;
-      expect(ev).toMatchObject({ sourceKind: "event", sourceKey: r.event.id });
-
       const hidden = h.core.createThread({ roleId: h.role.id, kind: "system_internal", title: "internal:memory_writer" });
       h.say(hidden.id, "Never deploy on Fridays");
       expect(await h.writer.flushThread(hidden.id)).toEqual({ status: "empty" });
-      expect(h.calls).toHaveLength(1);
+      expect(h.calls).toHaveLength(0);
     } finally {
       h.done();
     }
@@ -383,38 +374,25 @@ describe("debounce, cursor, events", () => {
     }
   });
 
-  test("inbound Slack events label teammate vs owner, resolve Slack user IDs, and strip hallucinated person:owner on non-owner events", async () => {
+  test("what teammates write in Slack is theirs: their names are looked up, and no memory of it alone is tagged with the owner", async () => {
     const h = harness(
-      () => create("Teammate knee injections", "Daniel will miss morning meeting", [1], {
+      () => create("Dana is away", "Dana will miss the morning meeting", [1], {
         associations: [
           { entityType: "person", entityId: "owner", state: "confirmed" },
-          { entityType: "person", entityId: "daniel", state: "confirmed" },
+          { entityType: "person", entityId: "dana", state: "confirmed" },
         ],
       }),
       20,
       undefined,
-      async (ids) => new Map(ids.map((id) => [id, id === "U09E7BBFRRD" ? "Daniel" : id === "U07MYV0TB0V" ? "Sudhanshu" : id])),
+      async (ids) => new Map(ids.map((id) => [id, id === "U00000DANA" ? "Dana" : id === "U0000OWNER" ? "Kim" : id])),
     );
     try {
-      h.writer.start();
-      const { connector: conn } = h.core.events.upsertConnector({ connector: { kind: "slack", name: "Slack", enabled: true, config: {} } });
-      h.core.ingestEvent({
-        source: "slack",
-        connectorId: conn.id,
-        dedupeKey: "C07URNKP9GW:1797519000.1",
-        actorId: "U09E7BBFRRD",
-        actorName: "U09E7BBFRRD",
-        isOwner: false,
-        channelOrRepo: "C07URNKP9GW",
-        summary: "<@U07MYV0TB0V> I'm getting 2/3 round of knee injections right now will likely miss morning meeting today.",
-        payload: { team: "T01DZ9UR2KW" },
-      });
-      const out = await h.writer.flushEvents();
-      expect(out.status).toBe("applied");
-      expect(h.calls[0]!.user).toContain("Daniel (teammate, NOT owner, slack C07URNKP9GW): @Sudhanshu I'm getting 2/3 round of knee injections");
-      const [matter] = h.core.matters.list().items;
-      expect(matter!.associations.some((a) => a.entityType === "person" && a.entityId === "owner")).toBe(false);
-      expect(matter!.associations.some((a) => a.entityType === "person" && a.entityId === "daniel")).toBe(true);
+      const th = h.thread();
+      h.core.replyToThread(th.id, { authorType: "team_member", authorId: "U00000DANA", authorName: "U00000DANA", content: "[slack C0000DEMO] <@U0000OWNER> I will miss the morning meeting today." });
+      expect((await h.writer.flushThread(th.id)).status).toBe("applied");
+      expect(h.calls[0]!.user).toContain("Dana (team_member): [slack C0000DEMO] @Kim I will miss the morning meeting");
+      const people = () => h.core.matters.list().items[0]!.associations.filter((a) => a.entityType === "person").map((a) => a.entityId);
+      expect(people()).toEqual(["dana"]);
     } finally {
       h.done();
     }

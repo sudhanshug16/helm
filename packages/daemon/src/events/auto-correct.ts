@@ -2,17 +2,16 @@ import type { HelmCore } from "@helm/core";
 import type { ConnectorConfig } from "@helm/protocol";
 import { SecretStore } from "../secrets";
 import type { Logger } from "../util/log";
-import type { EventBus } from "./bus";
 
 const CHECK_INTERVAL = 10 * 60_000;
 const STUCK_AFTER = 2 * 60_000;
 
 interface AutoCorrectServices {
   core: HelmCore;
-  bus: EventBus;
   secrets: SecretStore;
   logger: Logger;
-  isAnchor: () => boolean;
+  /** Whether this pod holds the Slack socket. */
+  leads: () => boolean;
   slackConnector: () => ConnectorConfig | undefined;
   reloadSlack: () => Promise<void>;
 }
@@ -28,14 +27,10 @@ export class AutoCorrector {
 
   start(): void {
     if (this.timer) return;
-    const { bus, core } = this.services;
-    const offIngest = bus.onIngest(({ event }) => {
-      if (event.source === "internal" && ["run.failed", "pod.offline"].includes(event.channelOrRepo)) this.scheduleCheck();
-    });
-    const offStatus = core.subscribe((event) => {
+    this.unsub = this.services.core.subscribe((event) => {
       if (event.type === "connector.status") this.observeSlack();
+      if ((event.type === "run.finished" && event.run.status === "failed") || (event.type === "pod.status" && event.status === "offline")) this.scheduleCheck();
     });
-    this.unsub = () => { offIngest(); offStatus(); };
     this.timer = setInterval(() => this.scheduleCheck(), CHECK_INTERVAL);
     this.timer.unref();
     this.scheduleCheck();
@@ -57,11 +52,11 @@ export class AutoCorrector {
   }
 
   private observeSlack(): ConnectorConfig | undefined {
-    const { slackConnector, secrets, isAnchor, core } = this.services;
+    const { slackConnector, secrets, leads, core } = this.services;
     const connector = slackConnector();
     const config = connector?.config;
     const ref = config?.appToken;
-    if (!isAnchor() || !connector?.enabled || !config || config.socketMode === false ||
+    if (!leads() || !connector?.enabled || !config || config.socketMode === false ||
         !["disconnected", "error", "connecting"].includes(connector.status) ||
         !SecretStore.isRef(ref) || !ref.startsWith("secret:") || !secrets.resolveRef(ref) ||
         Object.values(config).some((value) => SecretStore.isRef(value) && value.startsWith("secret:") && !secrets.resolveRef(value))) {
@@ -76,8 +71,8 @@ export class AutoCorrector {
   }
 
   async runCheck(): Promise<void> {
-    const { core, isAnchor, reloadSlack } = this.services;
-    if (this.checking || !isAnchor()) return;
+    const { core, leads, reloadSlack } = this.services;
+    if (this.checking || !leads()) return;
     this.checking = true;
     try {
       const connector = this.observeSlack();
