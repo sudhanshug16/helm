@@ -4,7 +4,8 @@ import { BrowserAction, newId, WEB_APPS_SETTING_KEY, type WebApp, helmAgentTempl
 import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { networkInterfaces, tmpdir } from "node:os";
 import { join } from "node:path";
-import { CdpBrowserPod, chromiumArgs, detectChromiumBinary, type CdpEvent, type CdpTransport } from "../browser/cdp-browser";
+import { CdpBrowserPod, MAX_TABS, chromiumArgs, detectChromiumBinary, type CdpEvent, type CdpTransport } from "../browser/cdp-browser";
+import { BrowserError } from "../browser/ardia-hub";
 import { launchChromium } from "../browser/cdp-transport";
 import { CLICK_POINT_BODY } from "../../../../apps/desktop/ardia-plugin/src/shared/action-scripts";
 import { SNAPSHOT_SCRIPT } from "../../../../apps/desktop/ardia-plugin/src/shared/aria-snapshot";
@@ -435,6 +436,82 @@ test("an unused browser closes after its idle time, but not under an action, and
   expect(browser.hasTab(tabId)).toBe(false);
   await browser.openTab();
   expect(browser.running).toBe(true);
+});
+
+/** A Chromium that ran out of processes: it lists its tabs and makes new ones, but no page answers, until it is started again. */
+function outOfProcesses(transport: MockCdp) {
+  const state = { broken: true, restarts: 0 };
+  const send = transport.send.bind(transport);
+  transport.send = async <T>(method: string, params?: Record<string, unknown>, sessionId?: string) => {
+    if (state.broken && sessionId) throw new BrowserError(`Browser command timed out: ${method}`, "timeout");
+    return send<T>(method, params, sessionId);
+  };
+  transport.close = async () => {
+    state.restarts++;
+    state.broken = false;
+    transport.targets.clear();
+  };
+  return state;
+}
+
+test("a Chromium in which even an empty page doesn't answer is started again, and the page opens in the new one", async () => {
+  const { browser, transport } = fixture();
+  const { tab: old } = await browser.openTab({ url: "https://example.com" });
+  const chromium = outOfProcesses(transport);
+  const { tab, tabs } = await browser.openTab({ url: "https://example.org" });
+  expect([tab.url, tabs.length, chromium.restarts]).toEqual(["https://example.org/", 1, 1]);
+  await expect(browser.action({ requestId: newId("browserAction"), tabId: old.tabId, action: BrowserAction.parse({ kind: "snapshot_aria" }) })).rejects.toMatchObject({ code: "no_tab" });
+  // It is tried once again, not for ever.
+  const again = outOfProcesses(transport);
+  transport.close = async () => { again.restarts++; };
+  await expect(browser.openTab({ url: "https://example.net" })).rejects.toThrow("timed out");
+  expect(again.restarts).toBe(2);
+});
+
+test("after a step that took too long only a broken Chromium is started again, not one with a busy page", async () => {
+  const { browser, transport } = fixture();
+  const { tab: { tabId } } = await browser.openTab({ url: "https://example.com" });
+  const step = () => browser.action({ requestId: newId("browserAction"), tabId, action: BrowserAction.parse({ kind: "snapshot_aria" }) });
+  const send = transport.send.bind(transport);
+  transport.send = async <T>(method: string, params?: Record<string, unknown>, sessionId?: string) => {
+    if (sessionId === "session-1") throw new BrowserError(`Browser command timed out: ${method}`, "timeout");
+    return send<T>(method, params, sessionId);
+  };
+  expect(await step()).toMatchObject({ ok: false, error: expect.stringContaining("timed out") });
+  await until(() => transport.commands("Target.closeTarget").length === 1); // the empty page it tried
+  expect([browser.hasTab(tabId), transport.targets.size]).toEqual([true, 1]);
+
+  const chromium = outOfProcesses(transport);
+  expect((await step()).ok).toBe(false);
+  await until(() => chromium.restarts === 1);
+  expect([browser.hasTab(tabId), browser.running]).toEqual([false, false]);
+  expect((await browser.openTab()).tabs).toHaveLength(1);
+});
+
+test("a page that crashed is closed and says so", async () => {
+  const { browser, transport } = fixture();
+  const { tab: { tabId } } = await browser.openTab({ url: "https://example.com" });
+  const step = browser.action({ requestId: newId("browserAction"), tabId, action: BrowserAction.parse({ kind: "wait", ms: 10_000 }) });
+  transport.emit("Target.targetCrashed", { targetId: "1", status: "crashed", errorCode: 1 });
+  expect(await step).toMatchObject({ ok: false, error: expect.stringContaining("The page crashed") });
+  expect([browser.hasTab(tabId), transport.targets.size]).toEqual([false, 0]);
+});
+
+test("the tab that nobody used for longest closes when there are too many, but no pinned one and none at work", async () => {
+  const { browser, transport } = fixture();
+  const open = async (input = {}) => (await browser.openTab(input)).tab.tabId;
+  const act = (tabId: number, kind: object) => browser.action({ requestId: newId("browserAction"), tabId, action: BrowserAction.parse(kind) });
+  const pinned = await open({ pinned: true });
+  const working = await open();
+  const used = await open();
+  const unused = await open();
+  while (transport.targets.size < MAX_TABS) await open();
+  await act(used, { kind: "snapshot_aria" });
+  const step = act(working, { kind: "wait", ms: 200 });
+  const opened = await open({ url: "https://example.com" });
+  expect(transport.targets.size).toBe(MAX_TABS);
+  expect([pinned, working, used, unused, opened].map((id) => browser.hasTab(id))).toEqual([true, true, true, false, true]);
+  expect((await step).ok).toBe(true);
 });
 
 test("press with a ref focuses that element before dispatching the key", async () => {

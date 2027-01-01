@@ -1,6 +1,7 @@
 import { accessSync, chmodSync, constants, mkdirSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
+import { BrowserError } from "./ardia-hub";
 
 type Env = Record<string, string | undefined>;
 
@@ -189,7 +190,7 @@ class SocketTransport implements CdpTransport {
       if (this.socket.readyState !== WebSocket.OPEN) return reject(new Error("Browser DevTools is disconnected"));
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        reject(new Error(`Browser command timed out: ${method}`));
+        reject(new BrowserError(`Browser command timed out: ${method}`, "timeout"));
       }, 15_000);
       this.pending.set(id, { resolve, reject, timer });
       try {
